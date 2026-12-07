@@ -1754,7 +1754,7 @@ func runCoordinator() (exitCode int) {
 
 	startRouteSnapshotJournalMirror(shutdownCtx, billingStore, moneySQLiteActivity, logger)
 	startRouteSnapshotJournalPruner(shutdownCtx, billingStore, moneySQLiteActivity, time.Duration(cfg.Storage.RouteSnapshotJournalMirroredGraceMinutes)*time.Minute, logger)
-	startSettlementAttemptOutputJournalMaterializer(shutdownCtx, billingStore, metricsHandle, cfg.Storage.AuditLogRetentionDays, logger)
+	startSettlementAttemptOutputJournalMaterializer(shutdownCtx, billingStore, metricsHandle, cfg.Storage.SettlementAttemptOutputJournalRetentionDays, logger)
 	billingStore.StartNightlyReconcile(shutdownCtx, cfg.Settlement)
 	billingStore.StartWeeklySettlement(shutdownCtx, cfg.Settlement)
 	billingStore.StartEvidenceRetention(shutdownCtx, func(report billing.EvidenceRetentionReport, err error) {
@@ -2245,13 +2245,14 @@ type settlementReceiptAuditOutboxDrainerConfig struct {
 }
 
 const (
-	moneySQLiteCheckpointPollInterval   = 30 * time.Second
-	moneySQLiteCheckpointIdleInterval   = 30 * time.Second
-	moneySQLiteMaintenanceMinIdle       = 10 * time.Second
-	moneySQLiteMaintenanceMaxDeferral   = 2 * time.Minute
-	moneySQLiteCheckpointMinTimeout     = 15 * time.Second
-	moneySQLiteCheckpointMaxTimeout     = 5 * time.Minute
-	moneySQLiteCheckpointBytesPerSecond = 32 << 20
+	moneySQLiteCheckpointPollInterval     = 30 * time.Second
+	moneySQLiteCheckpointIdleInterval     = 30 * time.Second
+	moneySQLiteMaintenanceMinIdle         = 10 * time.Second
+	moneySQLiteMaintenanceMaxDeferral     = 2 * time.Minute
+	moneySQLiteCheckpointMinTimeout       = 15 * time.Second
+	moneySQLiteCheckpointMaxTimeout       = 5 * time.Minute
+	moneySQLiteCheckpointBytesPerSecond   = 32 << 20
+	moneySQLiteCheckpointTruncateWALBytes = 128 << 20
 	// A checkpoint may spend longer copying a large WAL, but it must never
 	// wait on SQLite locks longer than a buyer money-path write can tolerate.
 	// TRUNCATE returns a busy result and retries on a later idle poll instead
@@ -2263,16 +2264,19 @@ const (
 	// concurrent buyer requests queue in database/sql instead of competing for
 	// the writer lock until their route-snapshot deadlines expire. The primary
 	// mirror keeps its c4-sized pool because its writes are best-effort here.
-	routeSnapshotJournalSQLiteMaxOpenConns = 1
-	routeSnapshotSQLiteBusyTimeout         = 500 * time.Millisecond
-	routeSnapshotJournalMirrorInterval     = 250 * time.Millisecond
-	routeSnapshotJournalMirrorTimeout      = 2 * time.Second
-	routeSnapshotJournalMirrorBatch        = 100
-	settlementAttemptOutputJournalInterval = 250 * time.Millisecond
-	settlementAttemptOutputJournalTimeout  = 200 * time.Millisecond
-	settlementAttemptOutputJournalBatch    = 50
-	moneySQLiteWALCheckpointComponent      = "wal_checkpoint"
-	routeSnapshotJournalWALComponent       = "route_snapshot_journal"
+	routeSnapshotJournalSQLiteMaxOpenConns             = 1
+	routeSnapshotSQLiteBusyTimeout                     = 500 * time.Millisecond
+	routeSnapshotJournalMirrorInterval                 = 250 * time.Millisecond
+	routeSnapshotJournalMirrorTimeout                  = 2 * time.Second
+	routeSnapshotJournalMirrorBatch                    = 100
+	settlementAttemptOutputJournalInterval             = 250 * time.Millisecond
+	settlementAttemptOutputJournalTimeout              = 200 * time.Millisecond
+	settlementAttemptOutputJournalBatch                = 50
+	defaultSettlementAttemptOutputJournalRetentionDays = 7
+	settlementAttemptOutputJournalPruneTimeout         = 5 * time.Second
+	settlementAttemptOutputJournalPruneLimit           = 500
+	moneySQLiteWALCheckpointComponent                  = "wal_checkpoint"
+	routeSnapshotJournalWALComponent                   = "route_snapshot_journal"
 )
 
 func defaultRouteSnapshotJournalMirrorConfig() routeSnapshotJournalMirrorConfig {
@@ -2302,7 +2306,7 @@ func defaultRouteSnapshotJournalPrunerConfig() routeSnapshotJournalPrunerConfig 
 
 func defaultSettlementAttemptOutputJournalMaterializerConfig(retentionDays int) settlementAttemptOutputJournalMaterializerConfig {
 	if retentionDays <= 0 {
-		retentionDays = 30
+		retentionDays = defaultSettlementAttemptOutputJournalRetentionDays
 	}
 	return settlementAttemptOutputJournalMaterializerConfig{
 		Interval:       settlementAttemptOutputJournalInterval,
@@ -2313,8 +2317,8 @@ func defaultSettlementAttemptOutputJournalMaterializerConfig(retentionDays int) 
 		StartupBatches: 5,
 		Retention:      time.Duration(retentionDays) * 24 * time.Hour,
 		PruneInterval:  15 * time.Second,
-		PruneTimeout:   2 * time.Second,
-		PruneLimit:     1000,
+		PruneTimeout:   settlementAttemptOutputJournalPruneTimeout,
+		PruneLimit:     settlementAttemptOutputJournalPruneLimit,
 	}
 }
 
@@ -2326,26 +2330,28 @@ func routeSnapshotJournalDBPath(dbPath string) string {
 }
 
 type moneySQLiteWALCheckpointerConfig struct {
-	PollInterval   time.Duration
-	IdleInterval   time.Duration
-	MinTimeout     time.Duration
-	MaxTimeout     time.Duration
-	BusyTimeout    time.Duration
-	BytesPerSecond int64
-	DBPath         string
-	Component      string
+	PollInterval     time.Duration
+	IdleInterval     time.Duration
+	MinTimeout       time.Duration
+	MaxTimeout       time.Duration
+	BusyTimeout      time.Duration
+	BytesPerSecond   int64
+	TruncateWALBytes int64
+	DBPath           string
+	Component        string
 }
 
 func defaultMoneySQLiteWALCheckpointerConfig(dbPath string) moneySQLiteWALCheckpointerConfig {
 	return moneySQLiteWALCheckpointerConfig{
-		PollInterval:   moneySQLiteCheckpointPollInterval,
-		IdleInterval:   moneySQLiteCheckpointIdleInterval,
-		MinTimeout:     moneySQLiteCheckpointMinTimeout,
-		MaxTimeout:     moneySQLiteCheckpointMaxTimeout,
-		BusyTimeout:    moneySQLiteCheckpointBusyTimeout,
-		BytesPerSecond: moneySQLiteCheckpointBytesPerSecond,
-		DBPath:         dbPath,
-		Component:      moneySQLiteWALCheckpointComponent,
+		PollInterval:     moneySQLiteCheckpointPollInterval,
+		IdleInterval:     moneySQLiteCheckpointIdleInterval,
+		MinTimeout:       moneySQLiteCheckpointMinTimeout,
+		MaxTimeout:       moneySQLiteCheckpointMaxTimeout,
+		BusyTimeout:      moneySQLiteCheckpointBusyTimeout,
+		BytesPerSecond:   moneySQLiteCheckpointBytesPerSecond,
+		TruncateWALBytes: moneySQLiteCheckpointTruncateWALBytes,
+		DBPath:           dbPath,
+		Component:        moneySQLiteWALCheckpointComponent,
 	}
 }
 
@@ -2564,6 +2570,25 @@ func moneySQLiteCheckpointDecision(idle, idleInterval time.Duration, walBytes in
 	return mode, moneySQLiteCheckpointTimeout(walBytes, cfg)
 }
 
+func shouldTruncateMoneySQLiteWAL(mode sqliteutil.WALCheckpointMode, idleFor, idleInterval time.Duration, walBytes, truncateWALBytes int64, result sqliteutil.WALCheckpointResult) bool {
+	if result.Busy != 0 || result.LogPages != result.CheckpointedPages {
+		return false
+	}
+	if truncateWALBytes <= 0 {
+		truncateWALBytes = moneySQLiteCheckpointTruncateWALBytes
+	}
+	// Opportunistically shrink a WAL that has grown past the high-water
+	// threshold (default 128 MiB) once PASSIVE has already copied every
+	// frame cleanly, so steady traffic never pins a multi-gigabyte -wal.
+	if walBytes > truncateWALBytes {
+		return true
+	}
+	if mode != sqliteutil.WALCheckpointTruncate {
+		return false
+	}
+	return idleInterval <= 0 || idleFor >= idleInterval
+}
+
 func runMoneySQLiteWALCheckpoint(ctx context.Context, db *sql.DB, observer sqliteutil.WALObserver, logger zerolog.Logger, idle moneySQLiteIdleTracker, cfg moneySQLiteWALCheckpointerConfig) {
 	if cfg.Component == "" {
 		cfg.Component = moneySQLiteWALCheckpointComponent
@@ -2590,13 +2615,15 @@ func runMoneySQLiteWALCheckpoint(ctx context.Context, db *sql.DB, observer sqlit
 		return
 	}
 	// PASSIVE performs the potentially large copy without excluding buyer
-	// writers. TRUNCATE is only an idle, zero-copy cleanup after PASSIVE has
-	// copied every frame. Recheck activity after PASSIVE so a buyer that arrived
-	// during the copy wins over WAL file shrinking.
-	if mode != sqliteutil.WALCheckpointTruncate || result.Busy != 0 || result.LogPages != result.CheckpointedPages {
-		return
+	// writers. TRUNCATE is a zero-copy cleanup after PASSIVE has copied every
+	// frame: either when idle (rechecked after PASSIVE so a buyer that arrived
+	// during the copy wins over WAL file shrinking) or opportunistically when
+	// the WAL file exceeds the high-water threshold (default 128 MiB).
+	postIdleFor := idleFor
+	if idle != nil {
+		postIdleFor = idle.IdleFor(time.Now())
 	}
-	if idle != nil && idle.IdleFor(time.Now()) < cfg.IdleInterval {
+	if !shouldTruncateMoneySQLiteWAL(mode, postIdleFor, cfg.IdleInterval, walBytes, cfg.TruncateWALBytes, result) {
 		return
 	}
 	remaining := time.Until(deadline)

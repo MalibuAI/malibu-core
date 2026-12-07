@@ -250,6 +250,76 @@ func TestPruneSettlementAttemptOutputJournalIsBoundedAndPreservesPending(t *test
 	}
 }
 
+func TestPruneSettlementAttemptOutputJournalSevenDayTTLPreservesPoisonedAndPending(t *testing.T) {
+	_, store := newRequestAndBillingStores(t)
+	ctx := context.Background()
+	now := time.Date(2026, 9, 30, 0, 0, 0, 0, time.UTC)
+
+	journalAndMaterializeAt := func(requestID string, at time.Time, materialize bool) SettlementAttemptOutput {
+		store.now = func() time.Time { return at }
+		attempt := testJournalSettlementAttempt(requestID)
+		conn, err := store.db.Conn(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.JournalSettlementAttemptOutputConn(ctx, conn, attempt); err != nil {
+			_ = conn.Close()
+			t.Fatal(err)
+		}
+		if err := conn.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if materialize {
+			id := SettlementReceiptIdentity{AccountScope: attempt.AccountScope, RequestID: attempt.RequestID, AttemptN: attempt.AttemptN, ProviderID: attempt.ProviderID}
+			if _, err := store.MaterializeSettlementAttemptOutputFor(ctx, id); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return attempt
+	}
+
+	// 8d-old materialized clean row: past 7d TTL, must be pruned.
+	journalAndMaterializeAt("req-ttl-8d-clean", now.Add(-8*24*time.Hour), true)
+	// 6d-old materialized clean row: within 7d TTL, must remain.
+	journalAndMaterializeAt("req-ttl-6d-clean", now.Add(-6*24*time.Hour), true)
+	// 30d-old pending (unmaterialized) row: protected by 90d compliance floor, must remain.
+	journalAndMaterializeAt("req-ttl-30d-pending", now.Add(-30*24*time.Hour), false)
+	// 30d-old poisoned row: protected by 90d compliance floor, must remain even past 7d TTL.
+	poisonBase := journalAndMaterializeAt("req-ttl-30d-poisoned", now.Add(-30*24*time.Hour), true)
+	poisonConflict := poisonBase
+	poisonConflict.Usage.BillableOutputTokens++
+	store.now = func() time.Time { return now.Add(-30 * 24 * time.Hour) }
+	conn, err := store.db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.JournalSettlementAttemptOutputConn(ctx, conn, poisonConflict); err == nil {
+		_ = conn.Close()
+		t.Fatal("expected conflicting replay to poison journal row")
+	}
+	_ = conn.Close()
+
+	pruned, err := store.PruneSettlementAttemptOutputJournal(ctx, now.Add(-7*24*time.Hour), 500)
+	if err != nil {
+		t.Fatalf("prune 7d TTL: %v", err)
+	}
+	if pruned != 1 {
+		t.Fatalf("pruned = %d, want 1 (only 8d-old materialized non-poisoned row)", pruned)
+	}
+	if got := scalar(t, store.db, `SELECT COUNT(*) FROM settlement_attempt_output_journal WHERE request_id = 'req-ttl-8d-clean'`); got != 0 {
+		t.Fatalf("8d-old materialized clean row count = %d, want 0", got)
+	}
+	if got := scalar(t, store.db, `SELECT COUNT(*) FROM settlement_attempt_output_journal WHERE request_id = 'req-ttl-6d-clean'`); got != 1 {
+		t.Fatalf("6d-old materialized clean row count = %d, want 1", got)
+	}
+	if got := scalar(t, store.db, `SELECT COUNT(*) FROM settlement_attempt_output_journal WHERE request_id = 'req-ttl-30d-poisoned' AND poisoned_at_utc IS NOT NULL`); got != 1 {
+		t.Fatalf("30d-old poisoned row count = %d, want 1 (protected by 90d floor)", got)
+	}
+	if got := scalar(t, store.db, `SELECT COUNT(*) FROM settlement_attempt_output_journal WHERE request_id = 'req-ttl-30d-pending' AND materialized_at_utc IS NULL`); got != 1 {
+		t.Fatalf("30d-old pending row count = %d, want 1 (protected by 90d floor)", got)
+	}
+}
+
 func TestMaterializeSettlementAttemptOutputConflictPoisonsJournal(t *testing.T) {
 	_, store := newRequestAndBillingStores(t)
 	ctx := context.Background()

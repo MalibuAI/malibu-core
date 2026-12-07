@@ -574,6 +574,55 @@ func TestMoneySQLiteCheckpointDecision(t *testing.T) {
 	}
 }
 
+func TestShouldTruncateMoneySQLiteWALOpportunisticHighWater(t *testing.T) {
+	clean := sqliteutil.WALCheckpointResult{Busy: 0, LogPages: 100, CheckpointedPages: 100}
+	if !shouldTruncateMoneySQLiteWAL(sqliteutil.WALCheckpointPassive, 0, moneySQLiteCheckpointIdleInterval, moneySQLiteCheckpointTruncateWALBytes+1, 0, clean) {
+		t.Fatal("expected opportunistic TRUNCATE when walBytes > 128 MiB and PASSIVE completed cleanly even without idle")
+	}
+	if shouldTruncateMoneySQLiteWAL(sqliteutil.WALCheckpointPassive, 0, moneySQLiteCheckpointIdleInterval, moneySQLiteCheckpointTruncateWALBytes, 0, clean) {
+		t.Fatal("did not expect opportunistic TRUNCATE at exactly 128 MiB when active")
+	}
+	busy := sqliteutil.WALCheckpointResult{Busy: 1, LogPages: 100, CheckpointedPages: 100}
+	if shouldTruncateMoneySQLiteWAL(sqliteutil.WALCheckpointPassive, 0, moneySQLiteCheckpointIdleInterval, moneySQLiteCheckpointTruncateWALBytes+1, 0, busy) {
+		t.Fatal("did not expect opportunistic TRUNCATE when PASSIVE reported Busy != 0")
+	}
+	partial := sqliteutil.WALCheckpointResult{Busy: 0, LogPages: 100, CheckpointedPages: 99}
+	if shouldTruncateMoneySQLiteWAL(sqliteutil.WALCheckpointPassive, 0, moneySQLiteCheckpointIdleInterval, moneySQLiteCheckpointTruncateWALBytes+1, 0, partial) {
+		t.Fatal("did not expect opportunistic TRUNCATE when LogPages != CheckpointedPages")
+	}
+}
+
+func TestMoneySQLiteOpportunisticTruncateFiresAboveThresholdWithoutIdle(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "opportunistic-truncate.db")
+	db, err := sql.Open("sqlite", sqliteutil.WithManualWALCheckpointPragmas(dbPath))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if _, err := db.Exec(`CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)`); err != nil {
+		t.Fatalf("create table: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO t (v) VALUES ('active-high-water')`); err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+	if size := sqliteutil.WALFileSize(dbPath); size == 0 {
+		t.Fatal("WAL size before opportunistic checkpoint = 0, want frames to checkpoint")
+	}
+
+	runMoneySQLiteWALCheckpoint(context.Background(), db, nil, zerolog.Nop(), fixedIdleTracker{idleFor: 0}, moneySQLiteWALCheckpointerConfig{
+		IdleInterval:     30 * time.Second,
+		MinTimeout:       time.Second,
+		MaxTimeout:       time.Second,
+		BusyTimeout:      50 * time.Millisecond,
+		BytesPerSecond:   moneySQLiteCheckpointBytesPerSecond,
+		TruncateWALBytes: 1,
+		DBPath:           dbPath,
+	})
+	if size := sqliteutil.WALFileSize(dbPath); size != 0 {
+		t.Fatalf("WAL size after opportunistic TRUNCATE = %d, want 0 even when IdleFor < 30s", size)
+	}
+}
+
 func assertWALCheckpointObservations(t *testing.T, observer *walObserverStub) {
 	t.Helper()
 	seen := map[string]bool{}
@@ -883,6 +932,24 @@ func TestSettlementAttemptOutputJournalMaterializerRunsBoundedRetention(t *testi
 	})
 
 	assertSignal(t, store.pruneCalled, "attempt-output journal bounded retention")
+}
+
+func TestDefaultSettlementAttemptOutputJournalMaterializerConfig(t *testing.T) {
+	def := defaultSettlementAttemptOutputJournalMaterializerConfig(0)
+	if def.Retention != 7*24*time.Hour {
+		t.Fatalf("default journal retention = %s, want %s", def.Retention, 7*24*time.Hour)
+	}
+	if def.PruneTimeout != 5*time.Second {
+		t.Fatalf("default journal prune timeout = %s, want 5s", def.PruneTimeout)
+	}
+	if def.PruneLimit != 500 {
+		t.Fatalf("default journal prune limit = %d, want 500", def.PruneLimit)
+	}
+
+	custom := defaultSettlementAttemptOutputJournalMaterializerConfig(14)
+	if custom.Retention != 14*24*time.Hour {
+		t.Fatalf("custom journal retention = %s, want %s", custom.Retention, 14*24*time.Hour)
+	}
 }
 
 func TestSettlementReceiptAuditOutboxDrainerStartupRunsDuringRecentTraffic(t *testing.T) {

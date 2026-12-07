@@ -2142,6 +2142,27 @@ func TestStorageDrainedOutboxRetentionDefaultAndValidation(t *testing.T) {
 	}
 }
 
+func TestStorageSettlementAttemptOutputJournalRetentionDefaultAndValidation(t *testing.T) {
+	if got := Default().Storage.SettlementAttemptOutputJournalRetentionDays; got != 7 {
+		t.Fatalf("attempt-output journal retention default=%d want 7", got)
+	}
+	cfg := validTestConfig()
+	cfg.Storage.SettlementAttemptOutputJournalRetentionDays = 0
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "settlement_attempt_output_journal_retention_days") {
+		t.Fatalf("attempt-output journal retention=0 should fail; err=%v", err)
+	}
+	cfg = validTestConfig()
+	cfg.Storage.SettlementAttemptOutputJournalRetentionDays = 1
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("attempt-output journal retention=1 should pass: %v", err)
+	}
+	cfg = validTestConfig()
+	cfg.Storage.SettlementAttemptOutputJournalRetentionDays = cfg.Storage.AuditLogRetentionDays + 1
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "settlement_attempt_output_journal_retention_days") {
+		t.Fatalf("attempt-output journal retention past audit-log window should fail; err=%v", err)
+	}
+}
+
 func TestStorageRouteSnapshotJournalGraceDefaultAndValidation(t *testing.T) {
 	if got := Default().Storage.RouteSnapshotJournalMirroredGraceMinutes; got != 60 {
 		t.Fatalf("route snapshot journal grace default=%d want 60", got)

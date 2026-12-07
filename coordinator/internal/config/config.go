@@ -1496,6 +1496,12 @@ type StorageConfig struct {
 	// rows are never pruned. Independent of audit_log_retention_days, which
 	// governs the audit database itself.
 	SettlementReceiptAuditOutboxDrainedRetentionHours int `yaml:"settlement_receipt_audit_outbox_drained_retention_hours"`
+	// SettlementAttemptOutputJournalRetentionDays bounds materialized,
+	// non-poisoned settlement_attempt_output_journal rows in the money
+	// database (default 7 days). Unmaterialized and poisoned rows are never
+	// pruned by this short TTL and remain protected under the 90-day
+	// audit/compliance floor.
+	SettlementAttemptOutputJournalRetentionDays int `yaml:"settlement_attempt_output_journal_retention_days"`
 	// SPEC-022 R-15.10: a route-snapshot journal row leaves this many
 	// minutes after it was mirrored, once its primary row is verified to
 	// hold the same digest and JSON. Unmirrored and mismatched rows stay.
@@ -2104,6 +2110,7 @@ func Default() Config {
 			AuditLogPruneOnStartup:   true,
 			AuditLogRetentionDays:    90,
 			SettlementReceiptAuditOutboxDrainedRetentionHours: 24,
+			SettlementAttemptOutputJournalRetentionDays:       7,
 			RouteSnapshotJournalMirroredGraceMinutes:          60,
 			AuditLogHotDays:                                   7,
 		},
@@ -3417,6 +3424,9 @@ func (c Config) Validate() error {
 	}
 	if h := c.Storage.SettlementReceiptAuditOutboxDrainedRetentionHours; h < 1 || h > 24*c.Storage.AuditLogRetentionDays {
 		return fmt.Errorf("storage.settlement_receipt_audit_outbox_drained_retention_hours must be between 1 and 24*audit_log_retention_days")
+	}
+	if d := c.Storage.SettlementAttemptOutputJournalRetentionDays; d < 1 || d > c.Storage.AuditLogRetentionDays {
+		return fmt.Errorf("storage.settlement_attempt_output_journal_retention_days must be between 1 and audit_log_retention_days")
 	}
 	if d := c.Storage.AuditLogHotDays; d < 1 || d > c.Storage.AuditLogRetentionDays {
 		return fmt.Errorf("storage.audit_log_hot_days must be between 1 and audit_log_retention_days")

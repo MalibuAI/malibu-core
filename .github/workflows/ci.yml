@@ -156,6 +156,26 @@ jobs:
           make vet-relayblind
           make test-relayblind
 
+  node:
+    name: node (go vet + test)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: node/go.mod
+          cache-dependency-path: node/go.sum
+
+      - name: go vet and test node
+        run: |
+          cd node && go vet ./... && go test -race ./...
+
   integration:
     name: integration (cross-service)
     runs-on: ubuntu-latest
@@ -287,6 +307,7 @@ jobs:
       - gateway
       - verify
       - relayblind
+      - node
       - integration
       - golden-paths
       - spec-governance
@@ -300,6 +321,7 @@ jobs:
           GATEWAY_RESULT: ${{ needs.gateway.result }}
           PHASE7_VERIFY_RESULT: ${{ needs.verify.result }}
           RELAYBLIND_RESULT: ${{ needs.relayblind.result }}
+          NODE_RESULT: ${{ needs.node.result }}
           INTEGRATION_RESULT: ${{ needs.integration.result }}
           GOLDEN_PATHS_RESULT: ${{ needs.golden-paths.result }}
           SPEC_GOVERNANCE_RESULT: ${{ needs.spec-governance.result }}
@@ -317,6 +339,7 @@ jobs:
           require_success "gateway (go vet + test)" "$GATEWAY_RESULT"
           require_success "verify (go vet + test)" "$PHASE7_VERIFY_RESULT"
           require_success "relayblind (go vet + test)" "$RELAYBLIND_RESULT"
+          require_success "node (go vet + test)" "$NODE_RESULT"
           require_success "integration (cross-service)" "$INTEGRATION_RESULT"
           require_success "golden-paths" "$GOLDEN_PATHS_RESULT"
           require_success "spec-governance" "$SPEC_GOVERNANCE_RESULT"

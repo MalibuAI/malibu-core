@@ -47,6 +47,7 @@ const (
 	routedMaxDataImageEncodedBytes   = 6 << 20
 	routedMaxDataImageDecodedBytes   = 4 << 20
 	routedMaxTotalDataImageBytes     = 16 << 20
+	defaultRoutedImageTokenBound     = 4096
 	defaultRoutedUpstreamHeaderTimer = 15 * time.Second
 )
 
@@ -57,7 +58,15 @@ var (
 	errRoutedStreamByteCap        = errors.New("routed SSE response exceeded byte limit")
 	errRoutedStreamAdapterInvalid = errors.New("routed stream adapter rejected upstream payload")
 
-	routedCGNATPrefix = netip.MustParsePrefix("100.64.0.0/10")
+	routedIPv4CurrentNetPrefix   = netip.MustParsePrefix("0.0.0.0/8")
+	routedCGNATPrefix            = netip.MustParsePrefix("100.64.0.0/10")
+	routedIPv4IETFProtocolPrefix = netip.MustParsePrefix("192.0.0.0/24")
+	routedIPv4BenchmarkPrefix    = netip.MustParsePrefix("198.18.0.0/15")
+	routedIPv4ReservedPrefix     = netip.MustParsePrefix("240.0.0.0/4")
+	routedIPv6CompatPrefix       = netip.MustParsePrefix("::/96")
+	routedIPv6NAT64WellKnown     = netip.MustParsePrefix("64:ff9b::/96")
+	routedIPv6NAT64LocalUse      = netip.MustParsePrefix("64:ff9b:1::/48")
+	routedIPv6SixToFourPrefix    = netip.MustParsePrefix("2002::/16")
 )
 
 type routedClientCacheKey struct {
@@ -733,7 +742,7 @@ func buildRoutedRequestPayload(
 	if err := json.Unmarshal(rawBody, &rawMap); err != nil {
 		return nil, err
 	}
-	msgs, err := rebuildAllowlistedMessages(rawMap["messages"], modelCfg.Vision)
+	msgs, err := rebuildAllowlistedMessages(rawMap["messages"], modelCfg.Vision, modelCfg.AllowRemoteImageURLs)
 	if err != nil {
 		return nil, err
 	}
@@ -774,7 +783,7 @@ type routedVisionBudget struct {
 	totalDataBytes int64
 }
 
-func rebuildAllowlistedMessages(raw json.RawMessage, allowVision bool) ([]map[string]any, error) {
+func rebuildAllowlistedMessages(raw json.RawMessage, allowVision, allowRemoteImageURLs bool) ([]map[string]any, error) {
 	var msgs []map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &msgs); err != nil || len(msgs) == 0 {
 		return nil, errors.New("messages must be a non-empty array")
@@ -790,7 +799,7 @@ func rebuildAllowlistedMessages(raw json.RawMessage, allowVision bool) ([]map[st
 			}
 			switch k {
 			case "content":
-				contentVal, err := rebuildAllowlistedMessageContent(val, allowVision, budget)
+				contentVal, err := rebuildAllowlistedMessageContent(val, allowVision, allowRemoteImageURLs, budget)
 				if err != nil {
 					return nil, err
 				}
@@ -828,17 +837,49 @@ func isForbiddenRoutedImageIP(addr netip.Addr) bool {
 		addr.IsLinkLocalMulticast() ||
 		addr.IsInterfaceLocalMulticast() ||
 		addr.IsMulticast() ||
-		addr.IsUnspecified() ||
-		routedCGNATPrefix.Contains(addr) {
+		addr.IsUnspecified() {
 		return true
 	}
-	if addr.Is4() && addr.As4() == [4]byte{255, 255, 255, 255} {
-		return true
+	if addr.Is4() {
+		if routedIPv4CurrentNetPrefix.Contains(addr) ||
+			routedCGNATPrefix.Contains(addr) ||
+			routedIPv4IETFProtocolPrefix.Contains(addr) ||
+			routedIPv4BenchmarkPrefix.Contains(addr) ||
+			routedIPv4ReservedPrefix.Contains(addr) {
+			return true
+		}
+		return false
+	}
+	if addr.Is6() {
+		b := addr.As16()
+		if routedIPv6NAT64LocalUse.Contains(addr) {
+			return true
+		}
+		if routedIPv6CompatPrefix.Contains(addr) || routedIPv6NAT64WellKnown.Contains(addr) {
+			embedded := netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]})
+			return isForbiddenRoutedImageIP(embedded)
+		}
+		if routedIPv6SixToFourPrefix.Contains(addr) {
+			embedded := netip.AddrFrom4([4]byte{b[2], b[3], b[4], b[5]})
+			return isForbiddenRoutedImageIP(embedded)
+		}
 	}
 	return false
 }
 
-func validateRoutedImageURL(rawURL string, budget *routedVisionBudget) (string, error) {
+func isNumericOrHexHostname(host string) bool {
+	if host == "" {
+		return false
+	}
+	for _, r := range host {
+		if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'f') || (r >= 'A' && r <= 'F') || r == 'x' || r == 'X' || r == '.') {
+			return false
+		}
+	}
+	return true
+}
+
+func validateRoutedImageURL(rawURL string, allowRemoteURLs bool, budget *routedVisionBudget) (string, error) {
 	trimmed := strings.TrimSpace(rawURL)
 	if trimmed == "" {
 		return "", errors.New("invalid image_url.url")
@@ -881,6 +922,9 @@ func validateRoutedImageURL(rawURL string, budget *routedVisionBudget) (string, 
 		return trimmed, nil
 	}
 
+	if !allowRemoteURLs {
+		return "", errRoutedUnsupportedMedia
+	}
 	if len(trimmed) > routedMaxImageURLLen {
 		return "", errors.New("image_url.url exceeds maximum length")
 	}
@@ -888,17 +932,28 @@ func validateRoutedImageURL(rawURL string, budget *routedVisionBudget) (string, 
 	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.User != nil || u.Host == "" {
 		return "", errors.New("invalid image_url.url")
 	}
-	host := strings.TrimSpace(u.Hostname())
+	host := strings.TrimRight(strings.TrimSpace(u.Hostname()), ".")
 	if host == "" {
 		return "", errors.New("invalid image_url.url")
 	}
-	hostLower := strings.ToLower(strings.TrimSuffix(host, "."))
-	if hostLower == "localhost" || strings.HasSuffix(hostLower, ".localhost") {
+	hostLower := strings.ToLower(host)
+	if hostLower == "localhost" ||
+		strings.HasSuffix(hostLower, ".localhost") ||
+		strings.HasSuffix(hostLower, ".local") ||
+		strings.HasSuffix(hostLower, ".internal") ||
+		hostLower == "metadata.google.internal" {
 		return "", errors.New("invalid image_url.url")
 	}
 	ipCandidate := host
 	if zoneIdx := strings.IndexByte(ipCandidate, '%'); zoneIdx >= 0 {
 		ipCandidate = ipCandidate[:zoneIdx]
+	}
+	if isNumericOrHexHostname(ipCandidate) {
+		addr, parseErr := netip.ParseAddr(ipCandidate)
+		if parseErr != nil || !addr.Is4() || addr.String() != ipCandidate || isForbiddenRoutedImageIP(addr) {
+			return "", errors.New("invalid image_url.url")
+		}
+		return trimmed, nil
 	}
 	if addr, parseErr := netip.ParseAddr(ipCandidate); parseErr == nil {
 		if isForbiddenRoutedImageIP(addr) {
@@ -908,7 +963,7 @@ func validateRoutedImageURL(rawURL string, budget *routedVisionBudget) (string, 
 	return trimmed, nil
 }
 
-func rebuildAllowlistedMessageContent(raw json.RawMessage, allowVision bool, budget *routedVisionBudget) (any, error) {
+func rebuildAllowlistedMessageContent(raw json.RawMessage, allowVision, allowRemoteImageURLs bool, budget *routedVisionBudget) (any, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		return nil, nil
@@ -968,7 +1023,7 @@ func rebuildAllowlistedMessageContent(raw json.RawMessage, allowVision bool, bud
 			if urlRaw, hasURL := imgObj["url"]; !hasURL || json.Unmarshal(urlRaw, &urlVal) != nil {
 				return nil, errors.New("invalid image_url.url")
 			}
-			validatedURL, err := validateRoutedImageURL(urlVal, budget)
+			validatedURL, err := validateRoutedImageURL(urlVal, allowRemoteImageURLs, budget)
 			if err != nil {
 				return nil, err
 			}
@@ -1074,6 +1129,26 @@ func clearSpilloverHeaders(h http.Header) {
 	h.Del("X-RateLimit-Reset")
 	h.Del(privacyModeHeader)
 	h.Del(privacyModeDisclosureHeader)
+}
+
+func routedPromptBound(upstreamBody []byte, modelCfg config.RouterBackendModelConfig) int64 {
+	bound := max(promptCapTokens(upstreamBody), estimatePromptTokens(upstreamBody))
+	if modelCfg.Vision {
+		_, images := visionAccountingBody(upstreamBody)
+		if images > 0 {
+			perImage := int64(modelCfg.ImageTokenBound)
+			if perImage <= 0 {
+				perImage = defaultRoutedImageTokenBound
+			}
+			if perImage > visionMediaTokenAllowance {
+				bound += int64(images) * (perImage - visionMediaTokenAllowance)
+			}
+			if minBound := int64(images) * perImage; bound < minBound {
+				bound = minBound
+			}
+		}
+	}
+	return bound
 }
 
 func (s *Server) tryRoutedSpilloverChat(
@@ -1215,7 +1290,7 @@ func (s *Server) dispatchRoutedChat(
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", err.Error())
 		return true
 	}
-	promptBound := max(promptCapTokens(upstreamBody), estimatePromptTokens(upstreamBody))
+	promptBound := routedPromptBound(upstreamBody, modelCfg)
 	if !spillover {
 		demand.setRequest(chat, "", "", effectiveMaxTokens)
 		demand.setAttemptedTokens(promptBound, effectiveMaxTokens)
@@ -1477,6 +1552,14 @@ func (s *Server) dispatchRoutedChat(
 			demand.markTerminalOutcome(0, 0, "client_disconnect", true)
 			return true
 		}
+		if upCtx.Err() != nil {
+			lastCloseReason = "upstream_header_timeout"
+			lastHTTPStatus = http.StatusGatewayTimeout
+			lastErrType = "api_error"
+			lastErrCode = "routed_backend_unavailable"
+			lastErrMsg = "Routed backend request timed out"
+			break
+		}
 		if s.routerBackend.breakerOpen(target.baseURL, s.now().UTC()) {
 			continue
 		}
@@ -1541,11 +1624,9 @@ func (s *Server) dispatchRoutedChat(
 				return true
 			}
 			if errors.Is(upCtx.Err(), context.DeadlineExceeded) || isTimeoutError(doErr) {
-				// Do not strike the upstream circuit breaker on post-dispatch non-streaming
-				// generation deadlines (a slow/large max_tokens generation is buyer-shaped
-				// and must not let one account trip the breaker for all buyers at 0 cost).
-				// Stream header timeouts, dial/TLS timeouts (!reqSent), per-upstream header timeouts, and 5xx still strike.
-				if chat.Stream || !reqSent || !errors.Is(upCtx.Err(), context.DeadlineExceeded) {
+				// Never strike any upstream circuit breaker when the shared request deadline (upCtx)
+				// has expired; only per-upstream header/dial/TLS timeouts while upCtx is still live strike.
+				if upCtx.Err() == nil && (chat.Stream || !reqSent) {
 					s.routerBackend.recordFailure(target.baseURL, s.now().UTC())
 				}
 				lastCloseReason = "upstream_header_timeout"
@@ -1553,7 +1634,18 @@ func (s *Server) dispatchRoutedChat(
 				lastErrType = "api_error"
 				lastErrCode = "routed_backend_unavailable"
 				lastErrMsg = "Routed backend request timed out"
+				if upCtx.Err() != nil {
+					break
+				}
 				continue
+			}
+			if upCtx.Err() != nil {
+				lastCloseReason = "upstream_header_timeout"
+				lastHTTPStatus = http.StatusGatewayTimeout
+				lastErrType = "api_error"
+				lastErrCode = "routed_backend_unavailable"
+				lastErrMsg = "Routed backend request timed out"
+				break
 			}
 			s.routerBackend.recordFailure(target.baseURL, s.now().UTC())
 			lastCloseReason = "upstream_transport_error"
@@ -1564,7 +1656,7 @@ func (s *Server) dispatchRoutedChat(
 			continue
 		}
 
-		if attemptResp.StatusCode >= 200 && attemptResp.StatusCode < 300 {
+		if attemptResp.StatusCode == http.StatusOK {
 			resp = attemptResp
 			endpoint = target.baseURL
 			break
@@ -1578,7 +1670,7 @@ func (s *Server) dispatchRoutedChat(
 			attemptResp.StatusCode == http.StatusUnauthorized ||
 			attemptResp.StatusCode == http.StatusPaymentRequired ||
 			attemptResp.StatusCode == http.StatusForbidden ||
-			(attemptResp.StatusCode >= 300 && attemptResp.StatusCode < 400) ||
+			(attemptResp.StatusCode > http.StatusOK && attemptResp.StatusCode < 400) ||
 			(multiUpstream && attemptResp.StatusCode == http.StatusNotFound) {
 			s.routerBackend.recordFailure(target.baseURL, s.now().UTC())
 			lastCloseReason = "upstream_error"
@@ -1648,6 +1740,11 @@ func (s *Server) dispatchRoutedChat(
 		}
 		s.routerBackend.recordSuccess(endpoint)
 		if hasUsage && !(pTok == 0 && cTok == 0 && hasContent) {
+			if pTok > promptBound {
+				slog.Warn("routed upstream prompt tokens exceeded reserved bound",
+					"account_id", subject.AccountID, "request_id", reqID, "model", modelCfg.ID,
+					"prompt_tokens", pTok, "prompt_bound", promptBound)
+			}
 			if cTok > effectiveMaxTokens {
 				cTok = effectiveMaxTokens
 			}
@@ -1761,6 +1858,11 @@ func (s *Server) dispatchRoutedChat(
 	}
 	s.routerBackend.recordSuccess(endpoint)
 	if sawUsage {
+		if pTok > promptBound {
+			slog.Warn("routed upstream prompt tokens exceeded reserved bound",
+				"account_id", subject.AccountID, "request_id", reqID, "model", modelCfg.ID,
+				"prompt_tokens", pTok, "prompt_bound", promptBound)
+		}
 		closeHold(pTok, cTok, false, "completed")
 		demand.markTerminalOutcome(pTok, cTok, "ok", true)
 	} else {

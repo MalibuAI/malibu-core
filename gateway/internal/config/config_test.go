@@ -1131,4 +1131,44 @@ router_backend:
 	if _, err := Load(writeTempConfig(t, negHeaderTimeout)); err == nil || !strings.Contains(err.Error(), "header_timeout_s must be >= 0") {
 		t.Fatalf("expected negative header_timeout_s rejection, got %v", err)
 	}
+
+	// LOW-2: Upstream omitting api_key on a different host than parent must be rejected.
+	crossHostInherit := baseYAML + `
+router_backend:
+  enabled: true
+  base_url: "https://provider-a.example.invalid"
+  api_key: "secret-a"
+  cache_key_secret: "cache-secret"
+  models:
+    - id: "anthropic/claude-opus-5.5"
+      upstream_id: "claude-opus-5-5"
+      max_output_tokens: 16384
+      context_window: 200000
+      upstreams:
+        - base_url: "https://provider-a.example.invalid/v1"
+        - base_url: "https://provider-b.example.invalid/v1"
+`
+	if _, err := Load(writeTempConfig(t, crossHostInherit)); err == nil || !strings.Contains(err.Error(), "models[0].upstreams[1].api_key must be set") {
+		t.Fatalf("expected cross-host api_key inheritance rejection, got %v", err)
+	}
+
+	// Negative image_token_bound must be rejected.
+	negImageBound := baseYAML + `
+router_backend:
+  enabled: true
+  base_url: "http://127.0.0.1:8080"
+  api_key: "secret"
+  cache_key_secret: "cache-secret"
+  models:
+    - id: "qwen/qwen3-vl-routed"
+      upstream_id: "qwen3-vl"
+      vision: true
+      allow_remote_image_urls: false
+      image_token_bound: -1
+      max_output_tokens: 4096
+      context_window: 131072
+`
+	if _, err := Load(writeTempConfig(t, negImageBound)); err == nil || !strings.Contains(err.Error(), "image_token_bound must be >= 0") {
+		t.Fatalf("expected negative image_token_bound rejection, got %v", err)
+	}
 }

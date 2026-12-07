@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -2156,13 +2157,14 @@ func TestRouterBackendPhaseBVisionMultimodalPassthrough(t *testing.T) {
 	h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(c *config.Config) {
 		testRouterBackendConfig(coordSrv.URL, upstreamSrv.URL)(c)
 		c.RouterBackend.Models = append(c.RouterBackend.Models, config.RouterBackendModelConfig{
-			ID:              "qwen/qwen3-vl-routed",
-			UpstreamID:      "vision-upstream",
-			OwnedBy:         "qwen",
-			MaxOutputTokens: 4096,
-			ContextWindow:   131072,
-			Vision:          true,
-			Tools:           true,
+			ID:                   "qwen/qwen3-vl-routed",
+			UpstreamID:           "vision-upstream",
+			OwnedBy:              "qwen",
+			MaxOutputTokens:      4096,
+			ContextWindow:        131072,
+			Vision:               true,
+			AllowRemoteImageURLs: true,
+			Tools:                true,
 		})
 	})
 	key := createAccountAndKey(t, store, cfg, "acct-vision")
@@ -2220,9 +2222,9 @@ func TestRouterBackendPhaseBVisionMultimodalPassthrough(t *testing.T) {
 		admitMu.Unlock()
 		t.Fatalf("expected 1 admit request, got %d", len(admitReqs))
 	}
-	if admitReqs[0].MaxPromptTokensBound > 5000 {
+	if admitReqs[0].MaxPromptTokensBound > 12000 || admitReqs[0].MaxPromptTokensBound < 2*defaultRoutedImageTokenBound {
 		admitMu.Unlock()
-		t.Fatalf("MEDIUM-2 regression: MaxPromptTokensBound=%d inflated by raw base64 bytes (want < 5000)", admitReqs[0].MaxPromptTokensBound)
+		t.Fatalf("MEDIUM-2/M-2 regression: MaxPromptTokensBound=%d (want in [%d, 12000])", admitReqs[0].MaxPromptTokensBound, 2*defaultRoutedImageTokenBound)
 	}
 	admitMu.Unlock()
 	mu.Lock()
@@ -2522,7 +2524,17 @@ func TestRouterBackendPhaseBOrderedMultiUpstreamFallback(t *testing.T) {
 }
 
 func TestRouterBackendPhaseBAuditHigh1And2VisionURLHardening(t *testing.T) {
-	// HIGH-1: URL scheme, userinfo, control chars, whitespace, length, and SSRF IP hardening.
+	validPNG := "data:image/png;base64," + base64.StdEncoding.EncodeToString([]byte{0x89, 0x50, 0x4e, 0x47})
+
+	// H-1 default-deny remote URLs: allow_remote_image_urls=false rejects https:// while permitting data:image/.
+	if _, err := validateRoutedImageURL("https://example.com/a.png", false, &routedVisionBudget{}); !errors.Is(err, errRoutedUnsupportedMedia) {
+		t.Fatalf("H-1: expected errRoutedUnsupportedMedia when allowRemoteURLs=false, got %v", err)
+	}
+	if _, err := validateRoutedImageURL(validPNG, false, &routedVisionBudget{}); err != nil {
+		t.Fatalf("H-1: expected data:image/png to pass when allowRemoteURLs=false, got %v", err)
+	}
+
+	// HIGH-1 / H-1: URL scheme, userinfo, control chars, whitespace, length, and SSRF IP/encoding hardening.
 	badURLs := []string{
 		"",
 		"   ",
@@ -2536,11 +2548,27 @@ func TestRouterBackendPhaseBAuditHigh1And2VisionURLHardening(t *testing.T) {
 		"https://example.com/" + strings.Repeat("a", 4100),
 		"https://localhost/a.png",
 		"https://sub.localhost/a.png",
+		"https://metadata.google.internal/computeMetadata/v1/",
+		"https://service.internal/a.png",
+		"https://printer.local/a.png",
 		"https://127.0.0.1/a.png",
+		"https://127.1/",
+		"https://2130706433/",
+		"https://0x7f000001/",
+		"https://0177.0.0.1/",
+		"https://127.0.0.1./",
+		"https://169.254.169.254./latest",
 		"https://[::1]/a.png",
+		"https://[::127.0.0.1]/",
+		"https://[64:ff9b::a9fe:a9fe]/",
+		"https://[64:ff9b:1::1]/",
+		"https://[2002:7f00:0001::1]/",
 		"https://10.0.0.1/a.png",
 		"https://172.16.0.1/a.png",
 		"https://192.168.1.1/a.png",
+		"https://192.0.0.1/a.png",
+		"https://198.18.0.1/",
+		"https://240.0.0.1/a.png",
 		"https://[fd00::1]/a.png",
 		"https://169.254.169.254/latest/meta-data/",
 		"https://[fe80::1]/a.png",
@@ -2548,29 +2576,29 @@ func TestRouterBackendPhaseBAuditHigh1And2VisionURLHardening(t *testing.T) {
 		"https://224.0.0.1/a.png",
 		"https://100.64.0.1/a.png",
 		"https://0.0.0.0/a.png",
+		"https://0.0.0.1/",
 		"https://[::]/a.png",
 		"https://[::ffff:127.0.0.1]/a.png",
 		"https://[::ffff:169.254.169.254]/a.png",
 		"https://255.255.255.255/a.png",
 	}
 	for _, raw := range badURLs {
-		if got, err := validateRoutedImageURL(raw, &routedVisionBudget{}); err == nil {
-			t.Fatalf("HIGH-1: expected rejection for %q, got %q", raw, got)
+		if got, err := validateRoutedImageURL(raw, true, &routedVisionBudget{}); err == nil {
+			t.Fatalf("H-1: expected rejection for %q, got %q", raw, got)
 		}
 	}
-	if got, err := validateRoutedImageURL("  https://93.184.216.34/cat.png  ", &routedVisionBudget{}); err != nil || got != "https://93.184.216.34/cat.png" {
-		t.Fatalf("HIGH-1: expected trimmed public IP https URL, got %q err=%v", got, err)
+	if got, err := validateRoutedImageURL("  https://93.184.216.34/cat.png  ", true, &routedVisionBudget{}); err != nil || got != "https://93.184.216.34/cat.png" {
+		t.Fatalf("H-1: expected trimmed public IP https URL, got %q err=%v", got, err)
 	}
 
 	// HIGH-2: Safe raster data:image MIME types only + base64 validation + per-image & total caps.
-	validPNG := "data:image/png;base64," + base64.StdEncoding.EncodeToString([]byte{0x89, 0x50, 0x4e, 0x47})
 	for _, okData := range []string{
 		validPNG,
 		"data:image/jpeg;base64," + base64.StdEncoding.EncodeToString([]byte{0xff, 0xd8, 0xff}),
 		"data:image/webp;base64," + base64.StdEncoding.EncodeToString([]byte("RIFF")),
 		"data:image/gif;base64," + base64.StdEncoding.EncodeToString([]byte("GIF89a")),
 	} {
-		if _, err := validateRoutedImageURL(okData, &routedVisionBudget{}); err != nil {
+		if _, err := validateRoutedImageURL(okData, false, &routedVisionBudget{}); err != nil {
 			t.Fatalf("HIGH-2: expected valid data URI %q to pass, got %v", okData, err)
 		}
 	}
@@ -2582,14 +2610,14 @@ func TestRouterBackendPhaseBAuditHigh1And2VisionURLHardening(t *testing.T) {
 		"data:text/html;base64," + base64.StdEncoding.EncodeToString([]byte("<h1>hi</h1>")),
 	}
 	for _, bad := range badDataURIs {
-		if _, err := validateRoutedImageURL(bad, &routedVisionBudget{}); err == nil {
+		if _, err := validateRoutedImageURL(bad, false, &routedVisionBudget{}); err == nil {
 			t.Fatalf("HIGH-2: expected rejection for data URI %q", bad)
 		}
 	}
 
 	// Per-image > 4 MiB decoded rejected.
 	over4MiB := "data:image/png;base64," + base64.StdEncoding.EncodeToString(make([]byte, (4<<20)+1))
-	if _, err := validateRoutedImageURL(over4MiB, &routedVisionBudget{}); err == nil {
+	if _, err := validateRoutedImageURL(over4MiB, false, &routedVisionBudget{}); err == nil {
 		t.Fatal("HIGH-2: expected rejection for >4 MiB decoded data:image")
 	}
 
@@ -2597,11 +2625,11 @@ func TestRouterBackendPhaseBAuditHigh1And2VisionURLHardening(t *testing.T) {
 	threePointFiveMiB := "data:image/png;base64," + base64.StdEncoding.EncodeToString(make([]byte, 3500*1024))
 	budget := &routedVisionBudget{}
 	for i := 0; i < 4; i++ {
-		if _, err := validateRoutedImageURL(threePointFiveMiB, budget); err != nil {
+		if _, err := validateRoutedImageURL(threePointFiveMiB, false, budget); err != nil {
 			t.Fatalf("HIGH-2: image %d under 16 MiB total failed: %v", i, err)
 		}
 	}
-	if _, err := validateRoutedImageURL(threePointFiveMiB, budget); err == nil {
+	if _, err := validateRoutedImageURL(threePointFiveMiB, false, budget); err == nil {
 		t.Fatal("HIGH-2: expected 5th 3.5 MiB image (>16 MiB total) to be rejected")
 	}
 
@@ -2616,8 +2644,29 @@ func TestRouterBackendPhaseBAuditHigh1And2VisionURLHardening(t *testing.T) {
 		})
 	}
 	rawMsgs, _ := json.Marshal(msgs)
-	if _, err := rebuildAllowlistedMessages(rawMsgs, true); err == nil {
+	if _, err := rebuildAllowlistedMessages(rawMsgs, true, false); err == nil {
 		t.Fatal("HIGH-2: expected >16 total image_url parts across messages to be rejected")
+	}
+
+	// M-2: 16 detail:"high" images on vision:true with image_token_bound:4096 reserve >= 16 * 4096 prompt tokens.
+	var sixteenParts []map[string]any
+	for i := 0; i < 16; i++ {
+		sixteenParts = append(sixteenParts, map[string]any{
+			"type":      "image_url",
+			"image_url": map[string]any{"url": validPNG, "detail": "high"},
+		})
+	}
+	sixteenBody, _ := json.Marshal(map[string]any{
+		"model":    "qwen/qwen3-vl-routed",
+		"messages": []any{map[string]any{"role": "user", "content": sixteenParts}},
+	})
+	bound := routedPromptBound(sixteenBody, config.RouterBackendModelConfig{
+		ID:              "qwen/qwen3-vl-routed",
+		Vision:          true,
+		ImageTokenBound: 4096,
+	})
+	if bound < 16*4096 {
+		t.Fatalf("M-2: expected routedPromptBound >= %d for 16 high-detail images, got %d", 16*4096, bound)
 	}
 }
 
@@ -2738,5 +2787,140 @@ func TestRouterBackendPhaseBAuditHigh5AndMed1StreamValidationAndZeroUsage(t *tes
 	}
 	if closed[2].SettleReason != "completed_without_usage" || closed[3].SettleReason != "completed_without_usage" {
 		t.Fatalf("MEDIUM-1 expected completed_without_usage settle reasons, got %+v and %+v", closed[2], closed[3])
+	}
+}
+
+func TestRouterBackendPhaseBAuditRound2ExpiredUpCtxAndStrict200(t *testing.T) {
+	var primaryMode atomic.Value
+	primaryMode.Store("hang")
+	var fallbackHits atomic.Int32
+	hangRelease := make(chan struct{})
+
+	primarySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch primaryMode.Load().(string) {
+		case "hang":
+			select {
+			case <-hangRelease:
+			case <-r.Context().Done():
+			}
+		case "502":
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = io.WriteString(w, `{"error":"bad gateway"}`)
+		case "202":
+			w.WriteHeader(http.StatusAccepted)
+		case "204":
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}))
+	defer primarySrv.Close()
+	defer primarySrv.CloseClientConnections()
+	defer close(hangRelease)
+
+	fallbackSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fallbackHits.Add(1)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"id": "up-fb-r2", "object": "chat.completion", "model": "fallback-id",
+			"choices": []any{map[string]any{"index": 0, "message": map[string]any{"role": "assistant", "content": "from-fallback-r2"}, "finish_reason": "stop"}},
+			"usage":   map[string]any{"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14},
+		})
+	}))
+	defer fallbackSrv.Close()
+
+	coordSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/poolz":
+			writeJSON(w, http.StatusOK, map[string]any{"pool": []any{}})
+		case routedBillingAdmitPath:
+			var req routedBillingAdmitRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			writeJSON(w, http.StatusOK, routedBillingAdmitResponse{
+				HoldID: "hold-" + req.RequestID, AccountID: req.AccountID, RequestID: req.RequestID,
+				Model: req.Model, Funding: "prepaid", Day: req.Day, BoundCredits: 1000,
+			})
+		case routedBillingClosePath:
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer coordSrv.Close()
+
+	h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(c *config.Config) {
+		testRouterBackendConfig(coordSrv.URL, primarySrv.URL)(c)
+		c.Timeouts.NonStreamRequestSeconds = 1
+		c.RouterBackend.TimeoutSeconds = 1
+		c.RouterBackend.BreakerFailureThreshold = 1
+		c.RouterBackend.BreakerCooldownSeconds = 60
+		c.RouterBackend.Models = []config.RouterBackendModelConfig{
+			{
+				ID:              "routed/r2-multi",
+				UpstreamID:      "primary-id",
+				MaxOutputTokens: 2048,
+				ContextWindow:   131072,
+				Upstreams: []config.RouterBackendUpstreamConfig{
+					{BaseURL: primarySrv.URL, APIKey: "key-1", UpstreamID: "primary-id", HeaderTimeoutSeconds: 5},
+					{BaseURL: fallbackSrv.URL, APIKey: "key-2", UpstreamID: "fallback-id", HeaderTimeoutSeconds: 5},
+				},
+			},
+		}
+	})
+	key := createAccountAndKey(t, store, cfg, "acct-r2")
+
+	post := func() *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"routed/r2-multi","messages":[{"role":"user","content":"hi"}]}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+key)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// M-1: Primary hangs past shared 1s upCtx deadline -> returns 504, fallback gets 0 hits,
+	// and fallback's breaker stays CLOSED even with BreakerFailureThreshold=1.
+	primaryMode.Store("hang")
+	rec1 := post()
+	if rec1.Code != http.StatusGatewayTimeout {
+		t.Fatalf("M-1 expected 504 on expired upCtx, got %d %s", rec1.Code, rec1.Body.String())
+	}
+	if fallbackHits.Load() != 0 {
+		t.Fatalf("M-1 expected 0 fallback hits after upCtx expired, got %d", fallbackHits.Load())
+	}
+
+	// Next request with primary returning 502 must succeed via fallback (proving fallback breaker stayed CLOSED).
+	primaryMode.Store("502")
+	rec2 := post()
+	if rec2.Code != http.StatusOK || !strings.Contains(rec2.Body.String(), "from-fallback-r2") {
+		t.Fatalf("M-1 expected fallback to remain healthy and return 200, got %d %s", rec2.Code, rec2.Body.String())
+	}
+
+	// LOW-1: Strict 200 OK — unexpected 202/204 from primary must NOT be treated as 200 OK;
+	// use a fresh harness so primary breaker is closed.
+	h2, store2, _, cfg2 := newTestHarnessConfig(t, fakeOAuth{}, func(c *config.Config) {
+		testRouterBackendConfig(coordSrv.URL, primarySrv.URL)(c)
+		c.RouterBackend.BreakerFailureThreshold = 10
+		c.RouterBackend.Models = []config.RouterBackendModelConfig{
+			{
+				ID:              "routed/r2-strict200",
+				UpstreamID:      "primary-id",
+				MaxOutputTokens: 2048,
+				ContextWindow:   131072,
+				Upstreams: []config.RouterBackendUpstreamConfig{
+					{BaseURL: primarySrv.URL, APIKey: "key-1", UpstreamID: "primary-id"},
+					{BaseURL: fallbackSrv.URL, APIKey: "key-2", UpstreamID: "fallback-id"},
+				},
+			},
+		}
+	})
+	key2 := createAccountAndKey(t, store2, cfg2, "acct-r2-strict200")
+	for _, code := range []string{"202", "204"} {
+		primaryMode.Store(code)
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"routed/r2-strict200","messages":[{"role":"user","content":"hi"}]}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+key2)
+		rec := httptest.NewRecorder()
+		h2.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "from-fallback-r2") {
+			t.Fatalf("LOW-1 primary %s expected transparent failover to fallback 200, got %d %s", code, rec.Code, rec.Body.String())
+		}
 	}
 }

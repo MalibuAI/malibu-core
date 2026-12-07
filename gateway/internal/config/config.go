@@ -71,6 +71,8 @@ type RouterBackendModelConfig struct {
 	MaxOutputTokens      int64                         `yaml:"max_output_tokens"`
 	ContextWindow        int                           `yaml:"context_window"`
 	Vision               bool                          `yaml:"vision,omitempty"`
+	AllowRemoteImageURLs bool                          `yaml:"allow_remote_image_urls,omitempty"`
+	ImageTokenBound      int                           `yaml:"image_token_bound,omitempty"`
 	Reasoning            bool                          `yaml:"reasoning"`
 	Tools                bool                          `yaml:"tools"`
 	ResponseFormat       bool                          `yaml:"response_format"`
@@ -1176,6 +1178,17 @@ func validateRouterBackendConfig(rb RouterBackendConfig, keyHashSecret string) e
 		if m.HeaderTimeoutSeconds < 0 {
 			return fmt.Errorf("router_backend.models[%d].header_timeout_s must be >= 0", i)
 		}
+		if m.ImageTokenBound < 0 {
+			return fmt.Errorf("router_backend.models[%d].image_token_bound must be >= 0", i)
+		}
+		parentBaseURL := strings.TrimSpace(m.BaseURL)
+		if parentBaseURL == "" {
+			parentBaseURL = strings.TrimSpace(rb.BaseURL)
+		}
+		var parentHost string
+		if pu, err := url.Parse(parentBaseURL); err == nil {
+			parentHost = strings.ToLower(pu.Host)
+		}
 		for j, u := range m.Upstreams {
 			if err := validateRouterBackendURL(u.BaseURL, fmt.Sprintf("router_backend.models[%d].upstreams[%d].base_url", i, j)); err != nil {
 				return err
@@ -1185,6 +1198,14 @@ func validateRouterBackendConfig(rb RouterBackendConfig, keyHashSecret string) e
 			}
 			if strings.TrimSpace(u.UpstreamID) == "" && strings.TrimSpace(m.UpstreamID) == "" {
 				return fmt.Errorf("router_backend.models[%d].upstreams[%d].upstream_id must be non-empty when model upstream_id is empty", i, j)
+			}
+			if strings.TrimSpace(u.APIKey) == "" {
+				if parsedUp, err := url.Parse(strings.TrimSpace(u.BaseURL)); err == nil {
+					upHost := strings.ToLower(parsedUp.Host)
+					if upHost != parentHost {
+						return fmt.Errorf("router_backend.models[%d].upstreams[%d].api_key must be set when base_url host %q differs from parent host %q", i, j, upHost, parentHost)
+					}
+				}
 			}
 		}
 		if m.MaxOutputTokens <= 0 || m.MaxOutputTokens > ModelMaxOutputTokensCeiling {

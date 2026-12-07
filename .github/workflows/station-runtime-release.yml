@@ -182,18 +182,18 @@ jobs:
           install -m 0755 "$artifact_dir/stats-billing-mirror-linux-amd64" stats-billing-mirror-linux-amd64
           install -m 0755 "$artifact_dir/stats-hardware-verifier-linux-amd64" stats-hardware-verifier-linux-amd64
 
-      - name: Sign Pearl runtime metadata and checksums
+      - name: Sign Malibu Station runtime metadata and checksums
         id: assets
         shell: bash
         env:
-          MACPROVIDER_RELEASE_SIGNING_KEY_PEM: ${{ secrets.MACPROVIDER_RELEASE_SIGNING_KEY_PEM }}
+          MALIBU_RELEASE_SIGNING_KEY_PEM: ${{ secrets.MALIBU_RELEASE_SIGNING_KEY_PEM }}
           OPENSSL_BIN: ${{ steps.protected_openssl.outputs.bin }}
         run: |
           set -euo pipefail
           tag="${{ steps.release_source.outputs.tag }}"
           commit="${{ steps.release_source.outputs.commit }}"
-          if [ -z "$MACPROVIDER_RELEASE_SIGNING_KEY_PEM" ]; then
-            echo "MACPROVIDER_RELEASE_SIGNING_KEY_PEM secret is required" >&2
+          if [ -z "$MALIBU_RELEASE_SIGNING_KEY_PEM" ]; then
+            echo "MALIBU_RELEASE_SIGNING_KEY_PEM secret is required" >&2
             exit 1
           fi
           release_signing_key="$(mktemp "$RUNNER_TEMP/release-signing-private.XXXXXX.pem")"
@@ -201,7 +201,7 @@ jobs:
             rm -f "$release_signing_key"
           }
           trap cleanup_release_signing_key EXIT
-          printf "%s\n" "$MACPROVIDER_RELEASE_SIGNING_KEY_PEM" > "$release_signing_key"
+          printf "%s\n" "$MALIBU_RELEASE_SIGNING_KEY_PEM" > "$release_signing_key"
           chmod 600 "$release_signing_key"
           install -m 0644 "${{ steps.release_toolchain.outputs.json }}" release-toolchain.json
           coordinator_sha="$(shasum -a 256 coordinator-linux-amd64 | awk '{print $1}')"

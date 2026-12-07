@@ -84,7 +84,7 @@ if [[ "$MODE" == "dry-run" ]]; then
 [dry-run] Would migrate Malibu Station VPS ($SSH_TARGET) without restarting coordinator/gateway:
   1. Upload ${#REQUIRED_FILES[@]} verified updater/unit files from $SCRIPT_DIR
   2. Install /usr/local/sbin/{malibu-station-update,malibu-station-update-gate,malibu-station-updater-alert}
-  3. Install /usr/local/share/macprovider/release-signing-public.pem
+  3. Install /usr/local/share/malibu-station/release-signing-public.pem
   4. Install /etc/systemd/system/malibu-station-updater.{service,timer}, reconcile & alert units
   5. Preserve /etc/macprovider/pearl-updater.conf -> /etc/macprovider/station-updater.conf (if present)
   6. Stop & disable legacy macprovider-pearl-updater.timer (leaving coordinator & gateway untouched)
@@ -123,7 +123,8 @@ fi
 install -m 0755 "$STAGE_DIR/malibu-station-update" /usr/local/sbin/malibu-station-update
 install -m 0755 "$STAGE_DIR/malibu-station-update-gate" /usr/local/sbin/malibu-station-update-gate
 install -m 0755 "$STAGE_DIR/malibu-station-updater-alert" /usr/local/sbin/malibu-station-updater-alert
-install -m 0644 "$STAGE_DIR/release-signing-public.pem" /usr/local/share/macprovider/release-signing-public.pem
+install -d -m 0755 /usr/local/share/malibu-station
+install -m 0644 "$STAGE_DIR/release-signing-public.pem" /usr/local/share/malibu-station/release-signing-public.pem
 
 install -m 0644 "$STAGE_DIR/malibu-station-updater.service" /etc/systemd/system/malibu-station-updater.service
 install -m 0644 "$STAGE_DIR/malibu-station-updater.timer" /etc/systemd/system/malibu-station-updater.timer

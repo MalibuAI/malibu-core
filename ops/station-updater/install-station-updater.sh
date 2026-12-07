@@ -58,6 +58,7 @@ openssl pkey -pubin -in "$HERE/release-signing-public.pem" -noout >/dev/null
 
 install -d -o "$INSTALL_OWNER" -g "$INSTALL_ROOT_GROUP" -m 0755 "$INSTALL_PREFIX/usr/local/share/macprovider"
 install -d -o "$INSTALL_OWNER" -g "$INSTALL_ROOT_GROUP" -m 0755 "$INSTALL_PREFIX/usr/local/share/macprovider/scripts"
+install -d -o "$INSTALL_OWNER" -g "$INSTALL_ROOT_GROUP" -m 0755 "$INSTALL_PREFIX/usr/local/share/malibu-station"
 install -d -o "$INSTALL_OWNER" -g "$INSTALL_GROUP" -m 0750 "$INSTALL_PREFIX/etc/macprovider"
 install -d -o "$INSTALL_OWNER" -g "$INSTALL_ROOT_GROUP" -m 0700 "$INSTALL_PREFIX/var/lib/malibu-station-updater"
 install -d -o "$INSTALL_OWNER" -g "$INSTALL_ROOT_GROUP" -m 0755 "$INSTALL_PREFIX/usr/local/sbin" "$INSTALL_PREFIX/etc/systemd/system"
@@ -65,7 +66,7 @@ install -o "$INSTALL_OWNER" -g "$INSTALL_ROOT_GROUP" -m 0755 "$HERE/malibu-stati
 install -o "$INSTALL_OWNER" -g "$INSTALL_ROOT_GROUP" -m 0755 "$HERE/macprovider-tier2-enforcement-watchdog" "$INSTALL_PREFIX/usr/local/sbin/macprovider-tier2-enforcement-watchdog"
 install -o "$INSTALL_OWNER" -g "$INSTALL_ROOT_GROUP" -m 0755 "$HERE/malibu-station-update-gate" "$INSTALL_PREFIX/usr/local/sbin/malibu-station-update-gate"
 install -o "$INSTALL_OWNER" -g "$INSTALL_ROOT_GROUP" -m 0755 "$HERE/malibu-station-updater-alert" "$INSTALL_PREFIX/usr/local/sbin/malibu-station-updater-alert"
-install -o "$INSTALL_OWNER" -g "$INSTALL_ROOT_GROUP" -m 0644 "$HERE/release-signing-public.pem" "$INSTALL_PREFIX/usr/local/share/macprovider/release-signing-public.pem"
+install -o "$INSTALL_OWNER" -g "$INSTALL_ROOT_GROUP" -m 0644 "$HERE/release-signing-public.pem" "$INSTALL_PREFIX/usr/local/share/malibu-station/release-signing-public.pem"
 # #1688: ship exactly the catalog verifier bundle deploy-station-vps.sh ships.
 bundle_seen=" "
 while IFS= read -r bundle_path || [ -n "$bundle_path" ]; do

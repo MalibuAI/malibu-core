@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -2124,6 +2125,10 @@ func TestRouterBackendPhaseBVisionMultimodalPassthrough(t *testing.T) {
 	}))
 	defer upstreamSrv.Close()
 
+	var (
+		admitMu   sync.Mutex
+		admitReqs []routedBillingAdmitRequest
+	)
 	coordSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/poolz":
@@ -2133,6 +2138,9 @@ func TestRouterBackendPhaseBVisionMultimodalPassthrough(t *testing.T) {
 		case routedBillingAdmitPath:
 			var req routedBillingAdmitRequest
 			_ = json.NewDecoder(r.Body).Decode(&req)
+			admitMu.Lock()
+			admitReqs = append(admitReqs, req)
+			admitMu.Unlock()
 			writeJSON(w, http.StatusOK, routedBillingAdmitResponse{
 				HoldID: "hold-" + req.RequestID, AccountID: req.AccountID, RequestID: req.RequestID,
 				Model: req.Model, Funding: "prepaid", Day: req.Day, BoundCredits: 5000,
@@ -2199,11 +2207,24 @@ func TestRouterBackendPhaseBVisionMultimodalPassthrough(t *testing.T) {
 	}
 
 	// 2. Vision-capable routed model passes through image_url (both https and data URI) and strips unknown fields.
-	visPayload := `{"model":"qwen/qwen3-vl-routed","user":"strip-me","messages":[{"role":"user","content":[{"type":"text","text":"what is in these?"},{"type":"image_url","extra_field":"drop","image_url":{"url":"https://example.invalid/cat.png","detail":"high","extra_inner":"drop"}},{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}}]}]}`
+	// Also verifies MEDIUM-2: benign extra keys on image_url are stripped BEFORE promptBound calculation,
+	// so large inline base64 images don't inflate MaxPromptTokensBound past visionMediaTokenAllowance.
+	largeB64 := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x89, 0x50, 0x4e, 0x47}, 25*1024)) // ~100 KiB raw -> ~133 KiB base64
+	visPayload := `{"model":"qwen/qwen3-vl-routed","user":"strip-me","messages":[{"role":"user","content":[{"type":"text","text":"what is in these?"},{"type":"image_url","extra_field":"drop","image_url":{"url":"  https://example.invalid/cat.png  ","detail":"high","extra_inner":"drop"}},{"type":"image_url","extra_field":"drop","image_url":{"url":"data:image/png;base64,` + largeB64 + `"}}]}]}`
 	rec := post(visPayload)
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "sees-cat") {
 		t.Fatalf("vision passthrough expected 200 sees-cat, got %d %s", rec.Code, rec.Body.String())
 	}
+	admitMu.Lock()
+	if len(admitReqs) != 1 {
+		admitMu.Unlock()
+		t.Fatalf("expected 1 admit request, got %d", len(admitReqs))
+	}
+	if admitReqs[0].MaxPromptTokensBound > 5000 {
+		admitMu.Unlock()
+		t.Fatalf("MEDIUM-2 regression: MaxPromptTokensBound=%d inflated by raw base64 bytes (want < 5000)", admitReqs[0].MaxPromptTokensBound)
+	}
+	admitMu.Unlock()
 	mu.Lock()
 	if len(seenBodies) != 1 {
 		mu.Unlock()
@@ -2231,8 +2252,8 @@ func TestRouterBackendPhaseBVisionMultimodalPassthrough(t *testing.T) {
 		t.Fatalf("expected extra_inner stripped from image_url: %+v", img1)
 	}
 	img2 := parts[2].(map[string]any)["image_url"].(map[string]any)
-	if img2["url"] != "data:image/png;base64,iVBORw0KGgo=" {
-		t.Fatalf("unexpected image_url[2]: %+v", img2)
+	if img2["url"] != "data:image/png;base64,"+largeB64 {
+		t.Fatalf("unexpected image_url[2] length=%d", len(img2["url"].(string)))
 	}
 
 	// 3. Safety bounds: reject file:// scheme, invalid detail, unknown part type, and text-only model.
@@ -2278,6 +2299,23 @@ func TestRouterBackendPhaseBOrderedMultiUpstreamFallback(t *testing.T) {
 		case "529":
 			w.WriteHeader(529)
 			_, _ = io.WriteString(w, `{"error":"overloaded"}`)
+		case "400":
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"error":"bad request"}`)
+		case "422":
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			_, _ = io.WriteString(w, `{"error":"unprocessable"}`)
+		case "slow_nonstream_ok":
+			select {
+			case <-time.After(1200 * time.Millisecond):
+			case <-r.Context().Done():
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"id": "up-primary-slow", "object": "chat.completion", "model": "primary-id",
+				"choices": []any{map[string]any{"index": 0, "message": map[string]any{"role": "assistant", "content": "from-primary-slow"}, "finish_reason": "stop"}},
+				"usage":   map[string]any{"prompt_tokens": 12, "completion_tokens": 5, "total_tokens": 17},
+			})
 		case "timeout_before_headers":
 			select {
 			case <-hangRelease:
@@ -2410,30 +2448,66 @@ func TestRouterBackendPhaseBOrderedMultiUpstreamFallback(t *testing.T) {
 		}
 	}
 
-	// Test response-header timeout before headers are written (non-streaming and streaming).
-	primaryMode.Store("timeout_before_headers")
-	if rec := post(false); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "from-fallback") {
-		t.Fatalf("non-stream header timeout expected transparent 200 from-fallback, got %d %s", rec.Code, rec.Body.String())
+	// HIGH-3: Non-failover client 4xx (400, 422) must break immediately without hitting fallback.
+	for _, tc := range []struct {
+		mode   string
+		status int
+	}{
+		{"400", http.StatusBadRequest},
+		{"422", http.StatusUnprocessableEntity},
+	} {
+		fbBefore := fallbackHits.Load()
+		primaryMode.Store(tc.mode)
+		rec := post(false)
+		if rec.Code != tc.status {
+			t.Fatalf("primary %s expected %d without failover, got %d %s", tc.mode, tc.status, rec.Code, rec.Body.String())
+		}
+		if fallbackHits.Load() != fbBefore {
+			t.Fatalf("primary %s must not fail over to fallback (hits %d -> %d)", tc.mode, fbBefore, fallbackHits.Load())
+		}
 	}
+
+	// HIGH-4: Non-streaming slow generation (> header_timeout_s=1s) completes on primary without aborting,
+	// whereas streaming response-header timeout (> header_timeout_s=1s) transparently fails over to fallback.
+	fbBeforeSlow := fallbackHits.Load()
+	primaryMode.Store("slow_nonstream_ok")
+	if rec := post(false); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "from-primary-slow") {
+		t.Fatalf("slow non-stream expected 200 from-primary-slow, got %d %s", rec.Code, rec.Body.String())
+	}
+	if fallbackHits.Load() != fbBeforeSlow {
+		t.Fatalf("slow non-stream should not have fallen back (hits %d -> %d)", fbBeforeSlow, fallbackHits.Load())
+	}
+
+	primaryMode.Store("timeout_before_headers")
 	if rec := post(true); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "from-fallback-sse") || !strings.Contains(rec.Body.String(), "[DONE]") {
 		t.Fatalf("stream header timeout expected transparent 200 from-fallback-sse, got %d %s", rec.Code, rec.Body.String())
 	}
 
-	// Verify all 8 requests closed cleanly with metered tokens.
+	// Verify closes: 6 failover + 2 non-failover 4xx + 1 slow non-stream + 1 stream timeout failover = 10.
 	closedMu.Lock()
-	if len(closed) != 8 {
+	if len(closed) != 10 {
 		closedMu.Unlock()
-		t.Fatalf("expected 8 routed closes, got %d", len(closed))
+		t.Fatalf("expected 10 routed closes, got %d", len(closed))
 	}
-	for i := 0; i < 7; i++ {
+	for i := 0; i < 6; i++ {
 		if closed[i].PromptTokens != 15 || closed[i].CompletionTokens != 8 || closed[i].SettleReason != "completed" {
 			closedMu.Unlock()
-			t.Fatalf("non-stream close[%d] unexpected: %+v", i, closed[i])
+			t.Fatalf("failover close[%d] unexpected: %+v", i, closed[i])
 		}
 	}
-	if closed[7].PromptTokens != 14 || closed[7].CompletionTokens != 6 || closed[7].SettleReason != "completed" {
+	for i := 6; i < 8; i++ {
+		if closed[i].SettleReason != "upstream_rejected" || closed[i].PromptTokens != 0 || closed[i].CompletionTokens != 0 {
+			closedMu.Unlock()
+			t.Fatalf("4xx close[%d] unexpected: %+v", i, closed[i])
+		}
+	}
+	if closed[8].PromptTokens != 12 || closed[8].CompletionTokens != 5 || closed[8].SettleReason != "completed" {
 		closedMu.Unlock()
-		t.Fatalf("stream close[7] unexpected: %+v", closed[7])
+		t.Fatalf("slow non-stream close[8] unexpected: %+v", closed[8])
+	}
+	if closed[9].PromptTokens != 14 || closed[9].CompletionTokens != 6 || closed[9].SettleReason != "completed" {
+		closedMu.Unlock()
+		t.Fatalf("stream close[9] unexpected: %+v", closed[9])
 	}
 	closedMu.Unlock()
 
@@ -2445,4 +2519,224 @@ func TestRouterBackendPhaseBOrderedMultiUpstreamFallback(t *testing.T) {
 		t.Fatalf("all upstreams failed expected 502, got %d %s", recAllFail.Code, recAllFail.Body.String())
 	}
 	assertErrorCode(t, recAllFail.Body.String(), "routed_backend_unavailable")
+}
+
+func TestRouterBackendPhaseBAuditHigh1And2VisionURLHardening(t *testing.T) {
+	// HIGH-1: URL scheme, userinfo, control chars, whitespace, length, and SSRF IP hardening.
+	badURLs := []string{
+		"",
+		"   ",
+		"http://example.com/a.png",
+		"file:///etc/passwd",
+		"javascript:alert(1)",
+		"https://user:pass@example.com/a.png",
+		"https://example.com/a\nb.png",
+		"https://example.com/a b.png",
+		"https:///no-host.png",
+		"https://example.com/" + strings.Repeat("a", 4100),
+		"https://localhost/a.png",
+		"https://sub.localhost/a.png",
+		"https://127.0.0.1/a.png",
+		"https://[::1]/a.png",
+		"https://10.0.0.1/a.png",
+		"https://172.16.0.1/a.png",
+		"https://192.168.1.1/a.png",
+		"https://[fd00::1]/a.png",
+		"https://169.254.169.254/latest/meta-data/",
+		"https://[fe80::1]/a.png",
+		"https://[fe80::1%25en0]/a.png",
+		"https://224.0.0.1/a.png",
+		"https://100.64.0.1/a.png",
+		"https://0.0.0.0/a.png",
+		"https://[::]/a.png",
+		"https://[::ffff:127.0.0.1]/a.png",
+		"https://[::ffff:169.254.169.254]/a.png",
+		"https://255.255.255.255/a.png",
+	}
+	for _, raw := range badURLs {
+		if got, err := validateRoutedImageURL(raw, &routedVisionBudget{}); err == nil {
+			t.Fatalf("HIGH-1: expected rejection for %q, got %q", raw, got)
+		}
+	}
+	if got, err := validateRoutedImageURL("  https://93.184.216.34/cat.png  ", &routedVisionBudget{}); err != nil || got != "https://93.184.216.34/cat.png" {
+		t.Fatalf("HIGH-1: expected trimmed public IP https URL, got %q err=%v", got, err)
+	}
+
+	// HIGH-2: Safe raster data:image MIME types only + base64 validation + per-image & total caps.
+	validPNG := "data:image/png;base64," + base64.StdEncoding.EncodeToString([]byte{0x89, 0x50, 0x4e, 0x47})
+	for _, okData := range []string{
+		validPNG,
+		"data:image/jpeg;base64," + base64.StdEncoding.EncodeToString([]byte{0xff, 0xd8, 0xff}),
+		"data:image/webp;base64," + base64.StdEncoding.EncodeToString([]byte("RIFF")),
+		"data:image/gif;base64," + base64.StdEncoding.EncodeToString([]byte("GIF89a")),
+	} {
+		if _, err := validateRoutedImageURL(okData, &routedVisionBudget{}); err != nil {
+			t.Fatalf("HIGH-2: expected valid data URI %q to pass, got %v", okData, err)
+		}
+	}
+	badDataURIs := []string{
+		"data:image/svg+xml;base64," + base64.StdEncoding.EncodeToString([]byte("<svg/>")),
+		"data:image/png,raw-not-base64",
+		"data:image/png;base64,!!!not-valid-base64!!!",
+		"data:image/png;base64,",
+		"data:text/html;base64," + base64.StdEncoding.EncodeToString([]byte("<h1>hi</h1>")),
+	}
+	for _, bad := range badDataURIs {
+		if _, err := validateRoutedImageURL(bad, &routedVisionBudget{}); err == nil {
+			t.Fatalf("HIGH-2: expected rejection for data URI %q", bad)
+		}
+	}
+
+	// Per-image > 4 MiB decoded rejected.
+	over4MiB := "data:image/png;base64," + base64.StdEncoding.EncodeToString(make([]byte, (4<<20)+1))
+	if _, err := validateRoutedImageURL(over4MiB, &routedVisionBudget{}); err == nil {
+		t.Fatal("HIGH-2: expected rejection for >4 MiB decoded data:image")
+	}
+
+	// Total decoded data:image across request > 16 MiB rejected.
+	threePointFiveMiB := "data:image/png;base64," + base64.StdEncoding.EncodeToString(make([]byte, 3500*1024))
+	budget := &routedVisionBudget{}
+	for i := 0; i < 4; i++ {
+		if _, err := validateRoutedImageURL(threePointFiveMiB, budget); err != nil {
+			t.Fatalf("HIGH-2: image %d under 16 MiB total failed: %v", i, err)
+		}
+	}
+	if _, err := validateRoutedImageURL(threePointFiveMiB, budget); err == nil {
+		t.Fatal("HIGH-2: expected 5th 3.5 MiB image (>16 MiB total) to be rejected")
+	}
+
+	// Total image_url count across ALL messages > 16 rejected.
+	var msgs []map[string]any
+	for i := 0; i < 17; i++ {
+		msgs = append(msgs, map[string]any{
+			"role": "user",
+			"content": []any{
+				map[string]any{"type": "image_url", "image_url": map[string]any{"url": validPNG}},
+			},
+		})
+	}
+	rawMsgs, _ := json.Marshal(msgs)
+	if _, err := rebuildAllowlistedMessages(rawMsgs, true); err == nil {
+		t.Fatal("HIGH-2: expected >16 total image_url parts across messages to be rejected")
+	}
+}
+
+func TestRouterBackendPhaseBAuditHigh5AndMed1StreamValidationAndZeroUsage(t *testing.T) {
+	var mode atomic.Value
+	mode.Store("invalid_mid_stream")
+	var upstreamHits atomic.Int32
+	upstreamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		switch mode.Load().(string) {
+		case "invalid_mid_stream":
+			// 2 choices violates Anthropic single-choice stream invariant -> adapter.hasStreamInvalid() == true.
+			_, _ = io.WriteString(w, "data: {\"id\":\"s1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a\"}},{\"index\":1,\"delta\":{\"content\":\"b\"}}]}\n\n")
+			_, _ = io.WriteString(w, "data: [DONE]\n\n")
+		case "missing_finish_reason":
+			// Ends with [DONE] but never emitted finish_reason -> adapter.hasStreamInvalid() after [DONE].
+			_, _ = io.WriteString(w, "data: {\"id\":\"s2\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"}}]}\n\n")
+			_, _ = io.WriteString(w, "data: [DONE]\n\n")
+		case "zero_usage_then_done":
+			// Emits intermediate zero usage chunk and never sends real usage -> MEDIUM-1 must omit zero usage so fallback usage populates.
+			_, _ = io.WriteString(w, "data: {\"id\":\"s3\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}],\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":0,\"total_tokens\":0}}\n\n")
+			_, _ = io.WriteString(w, "data: {\"id\":\"s3\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n")
+			_, _ = io.WriteString(w, "data: [DONE]\n\n")
+		}
+	}))
+	defer upstreamSrv.Close()
+
+	var (
+		closedMu sync.Mutex
+		closed   []routedBillingCloseRequest
+	)
+	coordSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/poolz":
+			writeJSON(w, http.StatusOK, map[string]any{"pool": []any{}})
+		case routedBillingAdmitPath:
+			var req routedBillingAdmitRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			writeJSON(w, http.StatusOK, routedBillingAdmitResponse{
+				HoldID: "hold-" + req.RequestID, AccountID: req.AccountID, RequestID: req.RequestID,
+				Model: req.Model, Funding: "prepaid", Day: req.Day, BoundCredits: 1000,
+			})
+		case routedBillingClosePath:
+			var req routedBillingCloseRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			closedMu.Lock()
+			closed = append(closed, req)
+			closedMu.Unlock()
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer coordSrv.Close()
+
+	h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(c *config.Config) {
+		testRouterBackendConfig(coordSrv.URL, upstreamSrv.URL)(c)
+		c.RouterBackend.BreakerFailureThreshold = 2
+	})
+	key := createAccountAndKey(t, store, cfg, "acct-audit5")
+
+	postMessages := func(handler http.Handler, apiKey string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"deepseek/deepseek-v4.1-flash-uncensored","max_tokens":64,"stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Api-Key", apiKey)
+		req.Header.Set("Anthropic-Version", "2023-06-01")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// HIGH-5a: mid-stream invalid chunk -> recordFailure + invalid_provider_response.
+	mode.Store("invalid_mid_stream")
+	rec1 := postMessages(h, key)
+	if !strings.Contains(rec1.Body.String(), "invalid_provider_response") {
+		t.Fatalf("HIGH-5a expected invalid_provider_response SSE error, got: %s", rec1.Body.String())
+	}
+
+	// HIGH-5b: missing finish_reason caught on [DONE] -> recordFailure (opens breaker at threshold=2) + invalid_provider_response.
+	mode.Store("missing_finish_reason")
+	rec2 := postMessages(h, key)
+	if !strings.Contains(rec2.Body.String(), "invalid_provider_response") {
+		t.Fatalf("HIGH-5b expected invalid_provider_response SSE error, got: %s", rec2.Body.String())
+	}
+	hitsBeforeBreakerCheck := upstreamHits.Load()
+	recBreaker := postMessages(h, key)
+	if recBreaker.Code != http.StatusServiceUnavailable || upstreamHits.Load() != hitsBeforeBreakerCheck {
+		t.Fatalf("HIGH-5: expected open breaker (503, 0 upstream hits) after 2 invalid_provider_response streams, got %d hits %d->%d body=%s",
+			recBreaker.Code, hitsBeforeBreakerCheck, upstreamHits.Load(), recBreaker.Body.String())
+	}
+
+	// Fresh harness for MEDIUM-1 zero-usage suppression test.
+	h2, store2, _, cfg2 := newTestHarnessConfig(t, fakeOAuth{}, testRouterBackendConfig(coordSrv.URL, upstreamSrv.URL))
+	key2 := createAccountAndKey(t, store2, cfg2, "acct-med1")
+	mode.Store("zero_usage_then_done")
+	rec3 := postMessages(h2, key2)
+	if !strings.Contains(rec3.Body.String(), "event: message_stop") || !strings.Contains(rec3.Body.String(), `"output_tokens":64`) {
+		t.Fatalf("MEDIUM-1 expected fallback output_tokens=64 on /v1/messages, got: %s", rec3.Body.String())
+	}
+
+	reqResp := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"deepseek/deepseek-v4.1-flash-uncensored","store":false,"stream":true,"max_output_tokens":64,"input":"hi"}`))
+	reqResp.Header.Set("Content-Type", "application/json")
+	reqResp.Header.Set("Authorization", "Bearer "+key2)
+	rec4 := httptest.NewRecorder()
+	h2.ServeHTTP(rec4, reqResp)
+	if !strings.Contains(rec4.Body.String(), "event: response.completed") || !strings.Contains(rec4.Body.String(), `"output_tokens":64`) {
+		t.Fatalf("MEDIUM-1 expected fallback output_tokens=64 on /v1/responses, got: %s", rec4.Body.String())
+	}
+
+	closedMu.Lock()
+	defer closedMu.Unlock()
+	if len(closed) != 4 {
+		t.Fatalf("expected 4 closes, got %d", len(closed))
+	}
+	if closed[0].SettleReason != "invalid_provider_response" || closed[1].SettleReason != "invalid_provider_response" {
+		t.Fatalf("HIGH-5 expected invalid_provider_response settle reasons, got %+v and %+v", closed[0], closed[1])
+	}
+	if closed[2].SettleReason != "completed_without_usage" || closed[3].SettleReason != "completed_without_usage" {
+		t.Fatalf("MEDIUM-1 expected completed_without_usage settle reasons, got %+v and %+v", closed[2], closed[3])
+	}
 }

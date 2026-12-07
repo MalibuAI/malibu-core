@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -17,11 +18,14 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptrace"
+	"net/netip"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/augstar/macprovider-gateway/internal/config"
 	"github.com/augstar/macprovider-gateway/internal/settlement/journal"
@@ -38,6 +42,11 @@ const (
 	routedMaxStreamBytesCeiling      = 256 << 20
 	routedMaxSSELineBytes            = 1 << 20
 	routedMaxContentParts            = 64
+	routedMaxImageURLLen             = 4096
+	routedMaxImagePartsPerRequest    = 16
+	routedMaxDataImageEncodedBytes   = 6 << 20
+	routedMaxDataImageDecodedBytes   = 4 << 20
+	routedMaxTotalDataImageBytes     = 16 << 20
 	defaultRoutedUpstreamHeaderTimer = 15 * time.Second
 )
 
@@ -46,23 +55,32 @@ var (
 	errRoutedDownstreamWrite      = errors.New("routed downstream write failed")
 	errRoutedUpstreamErrorPayload = errors.New("routed upstream returned explicit error payload")
 	errRoutedStreamByteCap        = errors.New("routed SSE response exceeded byte limit")
+	errRoutedStreamAdapterInvalid = errors.New("routed stream adapter rejected upstream payload")
+
+	routedCGNATPrefix = netip.MustParsePrefix("100.64.0.0/10")
 )
 
+type routedClientCacheKey struct {
+	connectTimeout time.Duration
+	headerTimeout  time.Duration
+}
+
 type routerBackendManager struct {
-	cfg             config.RouterBackendConfig
-	ordered         []config.RouterBackendModelConfig
-	byKey           map[string]config.RouterBackendModelConfig
-	client          *http.Client
-	nonStreamClient *http.Client
-	billingClient   *http.Client
-	globalSem       chan struct{}
-	modelSem        map[string]chan struct{}
-	acctMu          sync.Mutex
-	acctInFlight    map[string]int
-	cacheSecret     []byte
+	cfg                    config.RouterBackendConfig
+	ordered                []config.RouterBackendModelConfig
+	byKey                  map[string]config.RouterBackendModelConfig
+	client                 *http.Client
+	nonStreamClient        *http.Client
+	nonStreamHeaderTimeout time.Duration
+	billingClient          *http.Client
+	globalSem              chan struct{}
+	modelSem               map[string]chan struct{}
+	acctMu                 sync.Mutex
+	acctInFlight           map[string]int
+	cacheSecret            []byte
 
 	headerClientsMu sync.Mutex
-	headerClients   map[time.Duration]*http.Client
+	headerClients   map[routedClientCacheKey]*http.Client
 
 	breakerMu sync.Mutex
 	breakers  map[string]*routerBreakerState
@@ -91,15 +109,15 @@ func cloneTransportWithHeaderTimeout(d time.Duration) *http.Transport {
 	return tr
 }
 
-func cloneTransportWithConnectAndHeaderTimeout(d time.Duration) *http.Transport {
-	tr := cloneTransportWithHeaderTimeout(d)
+func cloneTransportWithConnectAndHeaderTimeout(connectTimeout, headerTimeout time.Duration) *http.Transport {
+	tr := cloneTransportWithHeaderTimeout(headerTimeout)
 	dialer := &net.Dialer{
-		Timeout:   d,
+		Timeout:   connectTimeout,
 		KeepAlive: 30 * time.Second,
 	}
 	tr.DialContext = dialer.DialContext
-	if tr.TLSHandshakeTimeout == 0 || d < tr.TLSHandshakeTimeout {
-		tr.TLSHandshakeTimeout = d
+	if tr.TLSHandshakeTimeout == 0 || connectTimeout < tr.TLSHandshakeTimeout {
+		tr.TLSHandshakeTimeout = connectTimeout
 	}
 	return tr
 }
@@ -133,18 +151,19 @@ func newRouterBackendManager(cfg config.RouterBackendConfig, keyHashSecret strin
 	// on non-streaming requests so there is no timer race.
 	nonStreamHeaderTimeout += 30 * time.Second
 	return &routerBackendManager{
-		cfg:             cfg,
-		ordered:         append([]config.RouterBackendModelConfig(nil), cfg.Models...),
-		byKey:           byKey,
-		client:          &http.Client{Transport: cloneTransportWithHeaderTimeout(timeout), CheckRedirect: noRedirect},
-		nonStreamClient: &http.Client{Transport: cloneTransportWithHeaderTimeout(nonStreamHeaderTimeout), CheckRedirect: noRedirect},
-		billingClient:   &http.Client{Timeout: routedBillingTimeout, CheckRedirect: noRedirect},
-		globalSem:       make(chan struct{}, globalCap),
-		modelSem:        modelSem,
-		acctInFlight:    make(map[string]int),
-		cacheSecret:     []byte(secret),
-		headerClients:   make(map[time.Duration]*http.Client),
-		breakers:        make(map[string]*routerBreakerState),
+		cfg:                    cfg,
+		ordered:                append([]config.RouterBackendModelConfig(nil), cfg.Models...),
+		byKey:                  byKey,
+		client:                 &http.Client{Transport: cloneTransportWithHeaderTimeout(timeout), CheckRedirect: noRedirect},
+		nonStreamClient:        &http.Client{Transport: cloneTransportWithHeaderTimeout(nonStreamHeaderTimeout), CheckRedirect: noRedirect},
+		nonStreamHeaderTimeout: nonStreamHeaderTimeout,
+		billingClient:          &http.Client{Timeout: routedBillingTimeout, CheckRedirect: noRedirect},
+		globalSem:              make(chan struct{}, globalCap),
+		modelSem:               modelSem,
+		acctInFlight:           make(map[string]int),
+		cacheSecret:            []byte(secret),
+		headerClients:          make(map[routedClientCacheKey]*http.Client),
+		breakers:               make(map[string]*routerBreakerState),
 	}
 }
 
@@ -256,23 +275,34 @@ func (m *routerBackendManager) upstreamsFor(modelCfg config.RouterBackendModelCo
 	}}
 }
 
-func (m *routerBackendManager) clientForHeaderTimeout(d time.Duration) *http.Client {
+func (m *routerBackendManager) clientForAttempt(connectTimeout time.Duration, streaming bool) *http.Client {
+	headerTimeout := connectTimeout
+	if !streaming {
+		headerTimeout = m.nonStreamHeaderTimeout
+		if headerTimeout < connectTimeout {
+			headerTimeout = connectTimeout
+		}
+	}
+	key := routedClientCacheKey{
+		connectTimeout: connectTimeout,
+		headerTimeout:  headerTimeout,
+	}
 	m.headerClientsMu.Lock()
 	defer m.headerClientsMu.Unlock()
 	if m.headerClients == nil {
-		m.headerClients = make(map[time.Duration]*http.Client)
+		m.headerClients = make(map[routedClientCacheKey]*http.Client)
 	}
-	if c, ok := m.headerClients[d]; ok {
+	if c, ok := m.headerClients[key]; ok {
 		return c
 	}
 	noRedirect := func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
 	}
 	c := &http.Client{
-		Transport:     cloneTransportWithConnectAndHeaderTimeout(d),
+		Transport:     cloneTransportWithConnectAndHeaderTimeout(connectTimeout, headerTimeout),
 		CheckRedirect: noRedirect,
 	}
-	m.headerClients[d] = c
+	m.headerClients[key] = c
 	return c
 }
 
@@ -739,11 +769,17 @@ func buildRoutedRequestPayload(
 	return json.Marshal(out)
 }
 
+type routedVisionBudget struct {
+	imageCount     int
+	totalDataBytes int64
+}
+
 func rebuildAllowlistedMessages(raw json.RawMessage, allowVision bool) ([]map[string]any, error) {
 	var msgs []map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &msgs); err != nil || len(msgs) == 0 {
 		return nil, errors.New("messages must be a non-empty array")
 	}
+	budget := &routedVisionBudget{}
 	out := make([]map[string]any, 0, len(msgs))
 	for _, msg := range msgs {
 		clean := make(map[string]any, 4)
@@ -754,7 +790,7 @@ func rebuildAllowlistedMessages(raw json.RawMessage, allowVision bool) ([]map[st
 			}
 			switch k {
 			case "content":
-				contentVal, err := rebuildAllowlistedMessageContent(val, allowVision)
+				contentVal, err := rebuildAllowlistedMessageContent(val, allowVision, budget)
 				if err != nil {
 					return nil, err
 				}
@@ -784,18 +820,95 @@ func rebuildAllowlistedMessages(raw json.RawMessage, allowVision bool) ([]map[st
 	return out, nil
 }
 
-func isValidRoutedImageURL(rawURL string) bool {
-	trimmed := strings.TrimSpace(rawURL)
-	if trimmed == "" {
-		return false
+func isForbiddenRoutedImageIP(addr netip.Addr) bool {
+	addr = addr.WithZone("").Unmap()
+	if addr.IsLoopback() ||
+		addr.IsPrivate() ||
+		addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() ||
+		addr.IsInterfaceLocalMulticast() ||
+		addr.IsMulticast() ||
+		addr.IsUnspecified() ||
+		routedCGNATPrefix.Contains(addr) {
+		return true
 	}
-	lower := strings.ToLower(trimmed)
-	return strings.HasPrefix(lower, "https://") ||
-		strings.HasPrefix(lower, "http://") ||
-		strings.HasPrefix(lower, "data:image/")
+	if addr.Is4() && addr.As4() == [4]byte{255, 255, 255, 255} {
+		return true
+	}
+	return false
 }
 
-func rebuildAllowlistedMessageContent(raw json.RawMessage, allowVision bool) (any, error) {
+func validateRoutedImageURL(rawURL string, budget *routedVisionBudget) (string, error) {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return "", errors.New("invalid image_url.url")
+	}
+	for _, r := range trimmed {
+		if r < 0x20 || r == 0x7f || unicode.IsSpace(r) {
+			return "", errors.New("invalid image_url.url")
+		}
+	}
+	lower := strings.ToLower(trimmed)
+	if strings.HasPrefix(lower, "data:") {
+		header, payload, ok := strings.Cut(trimmed, ",")
+		if !ok {
+			return "", errors.New("invalid image_url.url")
+		}
+		switch strings.ToLower(header) {
+		case "data:image/png;base64",
+			"data:image/jpeg;base64",
+			"data:image/webp;base64",
+			"data:image/gif;base64":
+		default:
+			return "", errRoutedUnsupportedMedia
+		}
+		if len(payload) == 0 || int64(len(payload)) > routedMaxDataImageEncodedBytes {
+			return "", errors.New("image_url data payload exceeds size limit")
+		}
+		decoded, err := base64.StdEncoding.DecodeString(payload)
+		if err != nil || len(decoded) == 0 {
+			return "", errors.New("invalid image_url base64 payload")
+		}
+		if int64(len(decoded)) > routedMaxDataImageDecodedBytes {
+			return "", errors.New("image_url decoded payload exceeds size limit")
+		}
+		if budget != nil {
+			budget.totalDataBytes += int64(len(decoded))
+			if budget.totalDataBytes > routedMaxTotalDataImageBytes {
+				return "", errors.New("total image_url data payload exceeds request size limit")
+			}
+		}
+		return trimmed, nil
+	}
+
+	if len(trimmed) > routedMaxImageURLLen {
+		return "", errors.New("image_url.url exceeds maximum length")
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.User != nil || u.Host == "" {
+		return "", errors.New("invalid image_url.url")
+	}
+	host := strings.TrimSpace(u.Hostname())
+	if host == "" {
+		return "", errors.New("invalid image_url.url")
+	}
+	hostLower := strings.ToLower(strings.TrimSuffix(host, "."))
+	if hostLower == "localhost" || strings.HasSuffix(hostLower, ".localhost") {
+		return "", errors.New("invalid image_url.url")
+	}
+	ipCandidate := host
+	if zoneIdx := strings.IndexByte(ipCandidate, '%'); zoneIdx >= 0 {
+		ipCandidate = ipCandidate[:zoneIdx]
+	}
+	if addr, parseErr := netip.ParseAddr(ipCandidate); parseErr == nil {
+		if isForbiddenRoutedImageIP(addr) {
+			return "", errors.New("invalid image_url.url")
+		}
+	}
+	return trimmed, nil
+}
+
+func rebuildAllowlistedMessageContent(raw json.RawMessage, allowVision bool, budget *routedVisionBudget) (any, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		return nil, nil
@@ -837,6 +950,12 @@ func rebuildAllowlistedMessageContent(raw json.RawMessage, allowVision bool) (an
 			if !allowVision {
 				return nil, errRoutedUnsupportedMedia
 			}
+			if budget != nil {
+				budget.imageCount++
+				if budget.imageCount > routedMaxImagePartsPerRequest {
+					return nil, fmt.Errorf("image_url parts exceed maximum of %d per request", routedMaxImagePartsPerRequest)
+				}
+			}
 			imgRaw, ok := part["image_url"]
 			if !ok {
 				return nil, errors.New("invalid image_url content part")
@@ -846,11 +965,15 @@ func rebuildAllowlistedMessageContent(raw json.RawMessage, allowVision bool) (an
 				return nil, errors.New("invalid image_url content part")
 			}
 			var urlVal string
-			if urlRaw, hasURL := imgObj["url"]; !hasURL || json.Unmarshal(urlRaw, &urlVal) != nil || !isValidRoutedImageURL(urlVal) {
+			if urlRaw, hasURL := imgObj["url"]; !hasURL || json.Unmarshal(urlRaw, &urlVal) != nil {
 				return nil, errors.New("invalid image_url.url")
 			}
+			validatedURL, err := validateRoutedImageURL(urlVal, budget)
+			if err != nil {
+				return nil, err
+			}
 			cleanImg := map[string]any{
-				"url": urlVal,
+				"url": validatedURL,
 			}
 			if detailRaw, hasDetail := imgObj["detail"]; hasDetail && !bytes.Equal(bytes.TrimSpace(detailRaw), []byte("null")) {
 				var detailVal string
@@ -1074,12 +1197,6 @@ func (s *Server) dispatchRoutedChat(
 			effectiveMaxTokens = mct
 		}
 	}
-	promptBound := max(promptCapTokens(rawBody), estimatePromptTokens(rawBody))
-	if !spillover {
-		demand.setRequest(chat, "", "", effectiveMaxTokens)
-		demand.setAttemptedTokens(promptBound, effectiveMaxTokens)
-	}
-
 	now := s.now().UTC()
 	targets := s.routerBackend.upstreamsFor(modelCfg)
 	primaryUpstreamID := targets[0].upstreamID
@@ -1097,6 +1214,11 @@ func (s *Server) dispatchRoutedChat(
 		demand.markGatewayFailure(http.StatusBadRequest, "invalid_request")
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", err.Error())
 		return true
+	}
+	promptBound := max(promptCapTokens(upstreamBody), estimatePromptTokens(upstreamBody))
+	if !spillover {
+		demand.setRequest(chat, "", "", effectiveMaxTokens)
+		demand.setAttemptedTokens(promptBound, effectiveMaxTokens)
 	}
 
 	allBreakersOpen := true
@@ -1376,7 +1498,7 @@ func (s *Server) dispatchRoutedChat(
 
 		attemptClient := httpClient
 		if target.headerTimeout > 0 {
-			attemptClient = s.routerBackend.clientForHeaderTimeout(target.headerTimeout)
+			attemptClient = s.routerBackend.clientForAttempt(target.headerTimeout, chat.Stream)
 		}
 
 		var wroteRequest atomic.Bool
@@ -1469,6 +1591,7 @@ func (s *Server) dispatchRoutedChat(
 
 		lastCloseReason = "upstream_rejected"
 		lastHTTPStatus, lastErrType, lastErrCode, lastErrMsg = scrubRoutedUpstreamError(attemptResp.StatusCode)
+		break
 	}
 
 	if resp == nil {
@@ -1569,6 +1692,19 @@ func (s *Server) dispatchRoutedChat(
 			}
 			return true
 		}
+		if errors.Is(sseErr, errRoutedStreamAdapterInvalid) {
+			s.routerBackend.recordFailure(endpoint, s.now().UTC())
+			if sawUsage {
+				closeHold(pTok, cTok, false, "invalid_provider_response")
+			} else {
+				closeHold(0, 0, true, "invalid_provider_response")
+			}
+			demand.markRoutedStreamError(pTok, cTok, "invalid_provider_response")
+			if flusher != nil {
+				flusher.Flush()
+			}
+			return true
+		}
 		if !errors.Is(sseErr, errRoutedStreamByteCap) {
 			s.routerBackend.recordFailure(endpoint, s.now().UTC())
 		}
@@ -1600,13 +1736,7 @@ func (s *Server) dispatchRoutedChat(
 		}
 		return true
 	}
-	s.routerBackend.recordSuccess(endpoint)
-	if sawUsage {
-		closeHold(pTok, cTok, false, "completed")
-		demand.markTerminalOutcome(pTok, cTok, "ok", true)
-	} else {
-		closeHold(promptBound, effectiveMaxTokens, true, "completed_without_usage")
-		demand.markTerminalOutcome(promptBound, effectiveMaxTokens, "ok", true)
+	if !sawUsage {
 		if adapter := anthropicMessagesAdapterFromContext(r.Context()); adapter != nil {
 			adapter.setFallbackStreamUsage(promptBound, effectiveMaxTokens)
 		}
@@ -1617,6 +1747,25 @@ func (s *Server) dispatchRoutedChat(
 	_, _ = io.WriteString(w, "data: [DONE]\n\n")
 	if flusher != nil {
 		flusher.Flush()
+	}
+	if adapter := anthropicMessagesAdapterFromContext(r.Context()); adapter != nil && adapter.hasStreamInvalid() {
+		s.routerBackend.recordFailure(endpoint, s.now().UTC())
+		if sawUsage {
+			closeHold(pTok, cTok, false, "invalid_provider_response")
+			demand.markRoutedStreamError(pTok, cTok, "invalid_provider_response")
+		} else {
+			closeHold(promptBound, effectiveMaxTokens, true, "invalid_provider_response")
+			demand.markRoutedStreamError(promptBound, effectiveMaxTokens, "invalid_provider_response")
+		}
+		return true
+	}
+	s.routerBackend.recordSuccess(endpoint)
+	if sawUsage {
+		closeHold(pTok, cTok, false, "completed")
+		demand.markTerminalOutcome(pTok, cTok, "ok", true)
+	} else {
+		closeHold(promptBound, effectiveMaxTokens, true, "completed_without_usage")
+		demand.markTerminalOutcome(promptBound, effectiveMaxTokens, "ok", true)
 	}
 	return true
 }
@@ -1742,6 +1891,9 @@ func relayRoutedSSE(
 		if flusher != nil {
 			flusher.Flush()
 		}
+		if adapter := anthropicMessagesAdapterFromContext(ctx); adapter != nil && adapter.hasStreamInvalid() {
+			return false, errRoutedStreamAdapterInvalid
+		}
 		if hasUsage && maxOutputTokens > 0 && c > maxOutputTokens {
 			cleanEOF = true
 			return true, nil
@@ -1811,7 +1963,7 @@ func normalizeRoutedSSEChunk(raw []byte, canonicalModel, gatewayRespID string) (
 	var hasUsage bool
 	if hasNonNullJSON(src, "usage") {
 		cleanUsage, p, c, ok := scrubRoutedUsage(src["usage"])
-		if ok {
+		if ok && (p > 0 || c > 0) {
 			out["usage"] = cleanUsage
 			pTok, cTok, hasUsage = p, c, true
 		}

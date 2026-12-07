@@ -364,7 +364,7 @@ func (p *fakeProvider) inferenceHandler() http.Handler {
 }
 
 // statusHandler serves the local /v1/status subset that
-// ops/pearl-updater/catalog-canary-proof.py checks (field names match the
+// ops/station-updater/catalog-canary-proof.py checks (field names match the
 // real CLI, phase3-binary/Sources/macprovider-cli/HTTPServer.swift).
 func (p *fakeProvider) statusHandler() http.Handler {
 	mux := http.NewServeMux()

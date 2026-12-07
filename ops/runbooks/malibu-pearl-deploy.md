@@ -62,7 +62,7 @@ backend-pair updater.
 
 Do not build, upload, or install coordinator binaries manually for production
 MALIBU work. Production runtime bytes must come from the signed Pearl runtime
-release/updater and then pass the guarded `deploy-pearl-vps.sh` provenance
+release/updater and then pass the guarded `deploy-station-vps.sh` provenance
 checks. Manual steps below are overlay/migration reference only.
 
 ### 3.2 Apply migrations

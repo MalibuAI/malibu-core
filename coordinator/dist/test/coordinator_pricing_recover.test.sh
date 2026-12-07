@@ -26,8 +26,8 @@ note() { printf '[coordinator-pricing-recover test] ok: %s\n' "$*"; }
 
 PORT="$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')"
 export MACPROVIDER_ROOT="$T/opt/macprovider" MACPROVIDER_ETC_ROOT="$T/etc/macprovider" \
-  MACPROVIDER_RUN_ROOT="$T/run/macprovider" MACPROVIDER_UPDATER_STATE_ROOT="$T/var/lib/macprovider-pearl-updater" \
-  MACPROVIDER_GLOBAL_DEPLOY_LOCK_FILE="$T/run/lock/macprovider-pearl-updater.lock" \
+  MACPROVIDER_RUN_ROOT="$T/run/macprovider" MACPROVIDER_UPDATER_STATE_ROOT="$T/var/lib/malibu-station-updater" \
+  MACPROVIDER_GLOBAL_DEPLOY_LOCK_FILE="$T/run/lock/malibu-station-updater.lock" \
   MACPROVIDER_DEPLOY_LOCK_FILE="$T/opt/macprovider/.coordinator-deploy.lock" \
   MACPROVIDER_SYSTEMCTL="$T/bin/systemctl" MACPROVIDER_COORDINATOR_URL="http://127.0.0.1:$PORT" \
   MACPROVIDER_COORDINATOR_HEALTHZ_URL="http://127.0.0.1:$PORT/healthz" \
@@ -49,7 +49,7 @@ case "$*" in
   *"-p ActiveState --value macprovider-coordinator") if [ -e "$CTL/active-state" ]; then cat "$CTL/active-state"; elif [ -e "$CTL/stopped" ]; then echo inactive; else echo active; fi ;;
   *"-p LoadState"*) echo not-found ;;
   daemon-reload|"try-reload-or-restart nginx") ;;
-  "start --no-block macprovider-pearl-updater-alert@"*) printf '%s\n' "$*" >>"$CTL/alerts" ;;
+  "start --no-block malibu-station-updater-alert@"*) printf '%s\n' "$*" >>"$CTL/alerts" ;;
   start*|restart*) printf '%s\n' "$*" >>"$CTL/started"; exit 1 ;;
   *) exit 1 ;;
 esac
@@ -971,7 +971,7 @@ note "conflict: pricing machinery removed or a pre-#1693 binary after deploy rec
 # Unit wiring (v20 L4b) and the deploy install, by unit properties / text.
 # ---------------------------------------------------------------------------
 UNITS="$SCRIPT_DIR/../systemd"
-DEPLOY_SH="$SCRIPT_DIR/../deploy-pearl-vps.sh"
+DEPLOY_SH="$SCRIPT_DIR/../deploy-station-vps.sh"
 python3 - "$UNITS" "$DEPLOY_SH" <<'PY' || fail "pricing unit wiring / deploy install is wrong"
 import configparser, re, sys
 units, deploy = sys.argv[1:]
@@ -994,7 +994,7 @@ assert all("pricing-close" not in v for k, vals in guard.items() if k[1] != "Wan
 close = props(units + "/macprovider-coordinator-pricing-close.service")
 assert close[("Unit", "After")] == ["macprovider-coordinator.service"], close
 assert close[("Service", "Type")] == ["oneshot"], close
-assert close[("Unit", "OnFailure")] == ["macprovider-pearl-updater-alert@%n.service"], close
+assert close[("Unit", "OnFailure")] == ["malibu-station-updater-alert@%n.service"], close
 assert close[("Service", "ExecStart")] == ["/usr/bin/python3 -I /opt/macprovider/coordinator-pricing-recover --close-restored"], close
 # 8 windows x 900 s + the 300 s lock wait must fit the start timeout.
 assert int(close[("Service", "TimeoutStartSec")][0]) >= 8 * 900 + 300, close
@@ -1018,7 +1018,7 @@ assert block.index("mv -Tf \\\"\\$_pricing_next\\\"") < block.index("mv -Tf \\\"
 assert block.index("mv -Tf \\\"\\$_config_guard_next\\\"") < block.index("mv -Tf \\\"\\$_helper_next\\\""), "guard lib before deploy-recover"
 for marker in ("had-pricing-recover-helper", "had-config-guard-lib", "had-pricing-close-unit"):
     assert marker in d, marker
-rec_sh = open(deploy.replace("deploy-pearl-vps.sh", "coordinator-deploy-recover.sh")).read()
+rec_sh = open(deploy.replace("deploy-station-vps.sh", "coordinator-deploy-recover.sh")).read()
 for marker in ("had-pricing-recover-helper", "had-config-guard-lib", "had-pricing-close-unit"):
     assert marker in rec_sh, marker
 PY

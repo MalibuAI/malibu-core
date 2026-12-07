@@ -29,7 +29,7 @@
 #                             §16.11) are in force on Pearl: /healthz
 #                             buyer_ux_conformance_sha256 equals the committed file's
 #                             SHA-256 (a runtime that predates the SIGHUP reload is read
-#                             over PEARL_SSH instead). Otherwise lib/pearl-cli-config.py
+#                             over PEARL_SSH instead). Otherwise lib/station-cli-config.py
 #                             installs the file at PEARL_BUYER_UX_CONFORMANCE_PATH, adds
 #                             routing.buyer_ux_conformance_path to coordinator.yaml in
 #                             place under both Pearl locks, and applies it with one
@@ -42,7 +42,7 @@
 #   5 catalog_preflight       catalog-content-release.sh --preflight (read-only)
 #   6 catalog_activation      catalog-content-release.sh --deploy (content lane; a pricing
 #                             release runs with CATALOG_PRICING_ACK=<the verdict's
-#                             pricing_diff_sha256>), or the full deploy-pearl-vps.sh activation
+#                             pricing_diff_sha256>), or the full deploy-station-vps.sh activation
 #                             when the gate names another lane. Refused while the canary is
 #                             operator-paused: its custody proof and evidence (c) need it
 #                             buyer_serving
@@ -125,14 +125,14 @@ REVOCATION_BATCH_DAYS="${NATIVE_MTP_REVOCATION_DAYS:-14}"
 QWEN_NATIVE_MODEL=qwen/qwen3.6-35b-a3b
 BUC_FILE="$AUTOTUNE/buyer-ux-conformance.json"
 BUC_DOC="docs/runbooks/catalog-monthly-intake-release.md"
-# Pearl layout for lib/pearl-cli-config.py (defaults: production; the same as
+# Pearl layout for lib/station-cli-config.py (defaults: production; the same as
 # cli-release.sh _pearl-config).
 PEARL_COORDINATOR_CONFIG="${PEARL_COORDINATOR_CONFIG:-/opt/macprovider/coordinator.yaml}"
 PEARL_COORDINATOR_OVERLAY="${PEARL_COORDINATOR_OVERLAY:-/etc/macprovider/coordinator.pearl-overlays.yaml}"
 PEARL_COORDINATOR_UNIT="${PEARL_COORDINATOR_UNIT:-macprovider-coordinator}"
 PEARL_INSTALL_ROOT="${PEARL_INSTALL_ROOT:-/opt/macprovider}"
 PEARL_CONFIG_GUARD="${PEARL_CONFIG_GUARD:-/usr/local/share/macprovider/scripts/coordinator_config_guard.py}"
-PEARL_UPDATER_LOCK="${PEARL_UPDATER_LOCK:-/run/lock/macprovider-pearl-updater.lock}"
+PEARL_UPDATER_LOCK="${PEARL_UPDATER_LOCK:-/run/lock/malibu-station-updater.lock}"
 PEARL_BACKUP_ROOT="${PEARL_BACKUP_ROOT:-/root/macprovider-backups}"
 PEARL_COORDINATOR_HEALTHZ_URL="${PEARL_COORDINATOR_HEALTHZ_URL:-http://127.0.0.1:8444/healthz}"
 PEARL_PROC_ROOT="${PEARL_PROC_ROOT:-/proc}"
@@ -812,7 +812,7 @@ PY
 "# Copy ONLY the missing blocks from coordinator/dist/nginx-coordinator.malibu.tech.conf:
 #  $missing
 # Diff against the live vhost (Pearl nginx lags the repo), then: nginx -t && systemctl reload nginx
-# Never run the gateway deploy-pearl-vps.sh."
+# Never run the gateway deploy-station-vps.sh."
     next_meta nginx_routes "$ROLLOUT_DOC#before-running" "none expected: nginx reload"
   else
     step nginx_routes "done" "every bound feed reaches the coordinator"
@@ -923,7 +923,7 @@ $owed_writer '$deploy_log' '$owed_dir' '$R'"
     fact billing_alias_gap "$alias_gap"
     if [ -n "$alias_gap" ]; then
       set_next catalog_activation blocked "Activate content release $R" "" \
-        "$alias_gap; apply the Pearl runtime release that carries the alias first: scripts/ops/pearl-runtime.sh status"
+        "$alias_gap; apply the Pearl runtime release that carries the alias first: scripts/ops/station-runtime.sh status"
     fi
     # SPEC-048 0.1.81: the decode-path digest is provenance only, so catalog
     # activation does not compare it with any release.
@@ -942,7 +942,7 @@ $owed_writer '$deploy_log' '$owed_dir' '$R'"
         "a pricing release needs the operator's acknowledgement of the price table (the verdict's pricing object; the preflight printed it on stderr): after review, run with CATALOG_PRICING_ACK=$pricing"
       next_meta catalog_activation "$TREE_DOC#preflight-and-the-price-table" ""
     elif [ "$fresh" = true ] && printf '%s' "$lane_detail" | grep -q 'lane=' && ! printf '%s' "$lane_detail" | grep -q 'lane=catalog-content'; then
-      set_next catalog_activation manual "Full catalog activation with deploy-pearl-vps.sh from the running tag" \
+      set_next catalog_activation manual "Full catalog activation with deploy-station-vps.sh from the running tag" \
 "# The content gate refused: $lane_detail
 # docs/runbooks/pearl-coordinator-rollout.md 'Catalog activation (full deploy)': from a clean
 # worktree at the RUNNING tag, after the nginx and coordinator.yaml prerequisites, chain the restore:
@@ -1001,7 +1001,7 @@ PY
     if [ "$restart_needed" = true ]; then
       step canary_bank pending "this coordinator reads the canary bank at boot only and loaded $R by SIGHUP"
       set_next canary_bank mutate "Restart the coordinator so the native canary loads the $R self-test bank" \
-"ssh \"\$PEARL_SSH\" 'flock -n /run/lock/macprovider-pearl-updater.lock flock -n /opt/macprovider/.coordinator-deploy.lock systemctl restart macprovider-coordinator'
+"ssh \"\$PEARL_SSH\" 'flock -n /run/lock/malibu-station-updater.lock flock -n /opt/macprovider/.coordinator-deploy.lock systemctl restart macprovider-coordinator'
 for i in \$(seq 1 24); do curl -sf -m 5 \"\$COORDINATOR_URL/healthz\" && exit 0; sleep 5; done; echo 'coordinator not healthy after 120 s' >&2; exit 1"
       next_meta canary_bank "$ROLLOUT_DOC" "coordinator restart: a few seconds of buyer outage"
     else
@@ -1860,7 +1860,7 @@ gateway_proof_on_idle_canary() {
   gateway_proof
 }
 
-# pearl_buc_layout: the Pearl layout flags of lib/pearl-cli-config.py for the
+# pearl_buc_layout: the Pearl layout flags of lib/station-cli-config.py for the
 # buyer-UX conformance step (BUC_LAYOUT). Every value reaches a remote shell.
 pearl_buc_layout() {
   local a guard_sha
@@ -1926,7 +1926,7 @@ gather_buyer_ux_conformance() {
   if [ "$masked" != 0 ] && [ "$reloads" != true ]; then
     step buyer_ux_conformance blocked "the running coordinator predates owed conformance entries"
     set_next buyer_ux_conformance blocked "Release the coordinator runtime that applies owed conformance entries" \
-      "scripts/ops/pearl-runtime.sh status" "$old_runtime"
+      "scripts/ops/station-runtime.sh status" "$old_runtime"
     return
   fi
   if [ "$reloads" = true ] && [ "$live" = "$sha" ]; then
@@ -1935,7 +1935,7 @@ gather_buyer_ux_conformance() {
     elif [ "$live_models" = "$((models - masked))" ]; then
       step buyer_ux_conformance blocked "the running coordinator ignores the owed entries in force"
       set_next buyer_ux_conformance blocked "Release the coordinator runtime that applies owed conformance entries" \
-        "scripts/ops/pearl-runtime.sh status" "$old_runtime"
+        "scripts/ops/station-runtime.sh status" "$old_runtime"
     else
       step buyer_ux_conformance blocked "coordinator caps ${live_models:-?} model(s), the committed file $models"
       set_next buyer_ux_conformance blocked "Read the coordinator's buyer-UX conformance state" "" \
@@ -1953,7 +1953,7 @@ gather_buyer_ux_conformance() {
       return
     fi
     pearl_buc_layout
-    if ! pearl_ssh "python3 - buc-facts $BUC_LAYOUT" < "$OPS_LIB_DIR/pearl-cli-config.py" > "$facts" 2>"$facts.err"; then
+    if ! pearl_ssh "python3 - buc-facts $BUC_LAYOUT" < "$OPS_LIB_DIR/station-cli-config.py" > "$facts" 2>"$facts.err"; then
       step buyer_ux_conformance blocked "cannot read the record file state on Pearl"
       set_next buyer_ux_conformance blocked "Install the buyer-UX conformance records" "" \
         "cannot read the record file state on Pearl: $(tail -n 1 "$facts.err" | cut -c1-200)"
@@ -1978,7 +1978,7 @@ gather_buyer_ux_conformance() {
 }
 
 # _buyer-ux-conformance SHA256: stage origin/main's record file on Pearl
-# (root-only, next to its target) and run lib/pearl-cli-config.py
+# (root-only, next to its target) and run lib/station-cli-config.py
 # apply-buyer-ux-conformance under both Pearl locks (next --run only).
 buc_internal() {
   [ "${MACPROVIDER_OPS_ENTRYPOINT:-}" = 1 ] ||
@@ -1993,7 +1993,7 @@ buc_internal() {
   pearl_ssh "set -eu; umask 077; s=$staged; rm -f -- \"\$s\"; set -o noclobber; cat > \"\$s\"" < "$REPO_ROOT/$BUC_FILE" || rc=$?
   if [ "$rc" = 0 ]; then
     pearl_ssh "python3 - apply-buyer-ux-conformance $BUC_LAYOUT --buc-staged $staged --buc-sha256 $sha" \
-      < "$OPS_LIB_DIR/pearl-cli-config.py" || rc=$?
+      < "$OPS_LIB_DIR/station-cli-config.py" || rc=$?
   fi
   if [ "$rc" != 0 ]; then
     pearl_ssh "rm -f -- $staged" </dev/null || log "could not remove $staged on Pearl; remove it by hand"

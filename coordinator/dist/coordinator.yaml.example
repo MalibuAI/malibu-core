@@ -251,7 +251,7 @@ autotune:
 # meta-llama, nvidia, qwen}; unknown namespaces do NOT normalize.
 #
 # HOT RELOAD: coordinator supports SIGHUP-driven reload of this block. The
-# deploy-pearl-vps.sh script's config-drift check will refuse the deploy if
+# deploy-station-vps.sh script's config-drift check will refuse the deploy if
 # local + live diverge; pass ALLOW_CONFIG_DRIFT=1 to acknowledge intentional
 # yaml overwrite (money-path safety net).
 #
@@ -329,7 +329,7 @@ tier2:
   # SPEC-008 catalog-based hash verification. Operator-controlled,
   # observation-only by default per beta/DECISION_CRITERIA Entry 80.
   # Uncomment + populate to enable.
-  #   catalog_path: "/opt/macprovider/autotune/current/tier2-catalog.json" # deploy-pearl-vps.sh requires this exact release-bound path (#244/#608)
+  #   catalog_path: "/opt/macprovider/autotune/current/tier2-catalog.json" # deploy-station-vps.sh requires this exact release-bound path (#244/#608)
   #   # The tracked authoritative production value lives in coordinator.yaml
   #   # and MUST match this reference — any byte-for-byte diff flags a rotation:
   #   catalog_public_key: "IVH2aAlTudARJSK3e7XGmcGjxAqwm6lReGiS-0U9aFQ"

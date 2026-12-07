@@ -214,7 +214,7 @@ Templates:
 
 - `dist/macprovider-gateway.service`
 - `dist/nginx-api.malibu.tech.conf`
-- `dist/deploy-pearl-vps.md`
+- `dist/deploy-station-vps.md`
 
 Production deployment is a separate operator-authorized step. The intended Pearl layout is:
 

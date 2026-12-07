@@ -8,7 +8,7 @@ import (
 )
 
 // TestParseCorpusSharedCases pins ParseCorpus to the cases the ops tooling's
-// corpus check (scripts/ops/lib/pearl-cli-config.py) also runs: what the ops
+// corpus check (scripts/ops/lib/station-cli-config.py) also runs: what the ops
 // check accepts, the coordinator accepts.
 func TestParseCorpusSharedCases(t *testing.T) {
 	raw, err := os.ReadFile("testdata/corpus_parse_cases.json")

@@ -5554,7 +5554,7 @@ starts held again, so a rollout that dies leaves buyers held until one of
 these happens:
 
 - the updater's reconcile (the apply unit's `ExecStopPost`, or the
-  `release_buyer_hold` step of `scripts/ops/pearl-runtime.sh`) finishes or
+  `release_buyer_hold` step of `scripts/ops/station-runtime.sh`) finishes or
   rolls back the transaction and releases the hold;
 - a gateway restart after the drop-in is gone;
 - a reboot, which clears the runtime drop-in.

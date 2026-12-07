@@ -154,7 +154,7 @@ if [[ "$acceptance_candidate" == true ]]; then
     die "canonical acceptance-candidate signing public key is missing"
   cp "$acceptance_public_key" "$public_key"
 else
-  release_public_key="$repo_root/ops/pearl-updater/release-signing-public.pem"
+  release_public_key="$repo_root/ops/station-updater/release-signing-public.pem"
   [[ -f "$release_public_key" && ! -L "$release_public_key" ]] ||
     die "canonical release signing public key is missing"
   cp "$release_public_key" "$public_key"

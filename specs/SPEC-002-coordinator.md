@@ -265,7 +265,7 @@ buyer cancel; its `request_log` row now carries `error_code` `request_timeout`
 when the gateway's declared deadline has passed. Status, terminal state,
 tokens and settlement are those of the buyer cancel; billing reads the code
 like an empty one. Pearl preserves its live config, so the walls are raised
-there by `scripts/ops/pearl-runtime.sh` `PEARL_RUNTIME_TASK=stream-ceiling`.
+there by `scripts/ops/station-runtime.sh` `PEARL_RUNTIME_TASK=stream-ceiling`.
 
 **Change log v1.6.27 (2026-10-24, Related: #2107):** FR-B1 lists a model
 while at least one of its providers passes every routing gate except free
@@ -1062,7 +1062,7 @@ ready/free report. Degraded, draining, and unavailable remain ineligible.
 - Adds the SPEC-005 v0.3 X-2 request_log bundle to FR-B9: `error_code TEXT NULL` for SPEC-001 null-usage errors, `ts_utc` and `(request_id, id)` indexes for reconciliation and attempt fallback, and explicit multi-row-per-request_id semantics for provider retry attempts. Adds deterministic ACs for multi-row request logging and exact error_code population. No SPEC-001 wire change.
 
 **Change log v1.3.3:**
-- Adds **audit category J — operational-threshold realism** (§ 11): J.1 requires every timeout/threshold/window to be validated against the slowest realistic provider/workload (the v1.1.6 35s heartbeat-miss kill is the reference: it passed the audit "as coded" but was below one normal MLX completion); J.2 requires cross-component timer relations to be checked for ORDERING (the coordinator vs gateway 300s=300s C2 race). Pairs with a new deploy-time assertion `coordinator/dist/check-deploy-config.sh` (placeholder-key, threshold-sanity, and C2 timer-ordering checks; wired as step 0 of `deploy-pearl-vps.sh`). No code or wire change.
+- Adds **audit category J — operational-threshold realism** (§ 11): J.1 requires every timeout/threshold/window to be validated against the slowest realistic provider/workload (the v1.1.6 35s heartbeat-miss kill is the reference: it passed the audit "as coded" but was below one normal MLX completion); J.2 requires cross-component timer relations to be checked for ORDERING (the coordinator vs gateway 300s=300s C2 race). Pairs with a new deploy-time assertion `coordinator/dist/check-deploy-config.sh` (placeholder-key, threshold-sanity, and C2 timer-ordering checks; wired as step 0 of `deploy-station-vps.sh`). No code or wire change.
 
 **Change log v1.3.2:**
 - Closes a HIGH finding from the independent Claude audit of the Phase 7 P1 set. The v1.3.1 hold rule only forbade a held provider from self-reporting `ready`, but a breaker/recovery-held provider could still escape by self-reporting `draining` (which cleared the hold via state cleanup) and then `ready`. FR-P11a now forbids a held provider's self-reported state from taking ANY value other than re-affirming `degraded`; only a fresh session (reconnect) or the coordinator recovery path clears a hold. Added a pool-layer regression test (`TestProviderCannotEscapeBreakerHoldViaDrainingLaundering`) that fails against the pre-fix code. The provider-path and coordinator-path state guards are now intentionally distinct (the coordinator may still drain a held provider).

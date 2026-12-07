@@ -57,14 +57,14 @@ gateway/dist/gateway-linux-amd64
 # (`env:NAME` resolved at runtime from /etc/macprovider/*.env), so the
 # file itself carries no secrets and becomes the tracked authoritative
 # source of truth for what runs on Pearl. This closes the drift loop:
-# tree ↔ Pearl live are audited by dist/deploy-pearl-vps.sh step 1b.
+# tree ↔ Pearl live are audited by dist/deploy-station-vps.sh step 1b.
 # NEVER commit an inline secret to this file — enforce env: indirection
 # for every *_key / *_secret / *_token / *_password / *_dsn value.
 #
 # coordinator/dist/coordinator.yaml is now tracked.
 
 # Phase 5 production config: local snapshot of what's running on Pearl,
-# consumed by dist/deploy-pearl-vps.sh's C2 drift-check gate. Use
+# consumed by dist/deploy-station-vps.sh's C2 drift-check gate. Use
 # gateway.yaml.example as a template; keep real config local. Without
 # this rule the file shows as untracked in gateway/dist/, which
 # trips build-linux.sh's dirty guard and forces FORCE_DIRTY=1 on every

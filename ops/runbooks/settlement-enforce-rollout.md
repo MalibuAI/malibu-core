@@ -55,7 +55,7 @@ not a long soak. The watched-rollout window below closes that gap.
 
 **Step 1 — Install the `settlement:` block into the live Pearl base config.** The
 tracked `coordinator/dist/coordinator.yaml` is the reviewed source of
-truth (and any future clean deploy carries it), but `deploy-pearl-vps.sh`
+truth (and any future clean deploy carries it), but `deploy-station-vps.sh`
 defaults to `preserve-live` and its `apply-tracked` mode **aborts on tracked/live
 base drift** — which already exists — so a normal deploy will NOT push this
 one-field change. Use the idempotent base merge below, which preserves the live

@@ -1,5 +1,5 @@
 {
- "_comment": "Shared by corpus_parse_cases_test.go (Go ParseCorpus) and scripts/ops/test-entrypoints.sh (scripts/ops/lib/pearl-cli-config.py parse_corpus). The ops copy may be stricter, never looser: python=true needs go=true.",
+ "_comment": "Shared by corpus_parse_cases_test.go (Go ParseCorpus) and scripts/ops/test-entrypoints.sh (scripts/ops/lib/station-cli-config.py parse_corpus). The ops copy may be stricter, never looser: python=true needs go=true.",
  "cases": [
   {
    "name": "valid minimal",

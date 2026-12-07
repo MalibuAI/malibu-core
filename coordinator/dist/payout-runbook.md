@@ -380,7 +380,7 @@ no process restart is required.
    one-writer rule). Run the HUP under the Pearl lock set (updater lock, then
    deploy lock) with the journal check inside it:
    ```bash
-   flock -n /run/lock/macprovider-pearl-updater.lock \
+   flock -n /run/lock/malibu-station-updater.lock \
      flock -n /opt/macprovider/.coordinator-deploy.lock sh -c '
        if [ -e /opt/macprovider/.pricing-txn ] || [ -L /opt/macprovider/.pricing-txn ]; then
          echo "refusing: pricing transaction journal present at /opt/macprovider/.pricing-txn; run scripts/catalog-content-release.sh --recover-pricing-txn" >&2

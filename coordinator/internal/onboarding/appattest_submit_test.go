@@ -329,7 +329,7 @@ func TestAppAttestChallengeStoreIsBounded(t *testing.T) {
 // TestAppAttestRecorderPolicyCopiesAreIdentical keeps the deploy preflight
 // and the provisioner on the same least-privilege policy as the startup smoke.
 func TestAppAttestRecorderPolicyCopiesAreIdentical(t *testing.T) {
-	for _, path := range []string{"../../dist/deploy-pearl-vps.sh", "../../dist/provision-app-attest-recorder.py"} {
+	for _, path := range []string{"../../dist/deploy-station-vps.sh", "../../dist/provision-app-attest-recorder.py"} {
 		raw, err := os.ReadFile(path)
 		if err != nil {
 			t.Fatal(err)

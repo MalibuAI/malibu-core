@@ -35,7 +35,7 @@ gateway
 | [`test/`](test/), [`testdata/`](testdata/) | Cross-service Go integration tests, network harness, and shared fixtures |
 | [`specs/`](specs/), [`schemas/`](schemas/) | Normative SPEC corpus, `AUTHORITY.json`, `CONFORMANCE.json`, and JSON schemas |
 | [`frontdoor/`](frontdoor/) | Provider portal static bundle and nginx config |
-| [`ops/`](ops/), [`scripts/`](scripts/) | Pearl runtime updater, exception register, golden guards, and ops scripts |
+| [`ops/`](ops/), [`scripts/`](scripts/) | Malibu Station runtime updater, exception register, golden guards, and ops scripts |
 | [`docs/adrs/`](docs/adrs/) | Core Architecture Decision Records (`ADR-001`..`ADR-004`) |
 
 ## Development

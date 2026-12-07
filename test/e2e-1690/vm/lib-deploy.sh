@@ -1,6 +1,6 @@
 # shellcheck shell=bash
 # In-VM operator actions: install the coordinator the way the Pearl deploy
-# does, deploy the gateway with the REAL gateway/dist/deploy-pearl-vps.sh,
+# does, deploy the gateway with the REAL gateway/dist/deploy-station-vps.sh,
 # flip gateway config keys, nginx 503 cut-over. Source after lib.sh.
 
 # autotune_install <worktree>: the committed signed release (production keys,
@@ -28,10 +28,10 @@ autotune_install() {
 
 coord_healthz() { curl -fsS --max-time 5 http://127.0.0.1:8443/healthz; }
 
-# coord_install <old|new>: binary swap as deploy-pearl-vps.sh / the updater do
+# coord_install <old|new>: binary swap as deploy-station-vps.sh / the updater do
 # (the .prev snapshot, root:macprovider 0750, the tree's systemd unit), then a
 # graceful restart and a /healthz wait. HARNESS LIMITATION: the full
-# coordinator/dist/deploy-pearl-vps.sh (signed release tags, GitHub
+# coordinator/dist/deploy-station-vps.sh (signed release tags, GitHub
 # release assets, catalog canary Mac) is not run here; #1690 does not change it
 # and the #1693 harness exercises it.
 coord_install() {
@@ -59,7 +59,7 @@ gw_deploy() {
   logf=$E2E_LOGS/gw-deploy-$label-$(date -u +%H%M%S).log
   cp /root/e2e/bins/$side/gateway-linux-amd64 "$wt/gateway/dist/gateway-linux-amd64"
   ( cd "$wt" && PATH="$E2E_H/shims:$PATH" SSH_KEY=/root/.ssh/e2e_operator VPS_HOST=127.0.0.1 VPS_USER=root \
-      bash gateway/dist/deploy-pearl-vps.sh ) >"$logf" 2>&1 || rc=$?
+      bash gateway/dist/deploy-station-vps.sh ) >"$logf" 2>&1 || rc=$?
   rm -f "$wt/gateway/dist/gateway-linux-amd64"
   grep -o 'db snapshot saved at [^ ]*' "$logf" | sed 's/db snapshot saved at //' | tail -1 >/root/e2e/gw-snapshot-$label.path || true
   echo "$side" >/root/e2e/gateway.side
@@ -70,7 +70,7 @@ gw_deploy() {
   # confirms a quiet window by other means and reruns with FORCE_RESTART=1,
   # exactly as the script instructs; the refusal is recorded as a finding.
   if [ "$rc" = 4 ] && [ "${FORCE_RESTART:-0}" != 1 ] && grep -q 'did not report a numeric in-flight metric' "$logf"; then
-    result "gw-deploy-$label-step2c" INFO "deploy-pearl-vps.sh step 2c refused (exit 4): gateway /healthz has no in_flight_requests metric; rerunning with FORCE_RESTART=1 after checking no active reservation ($(gwsql "SELECT COUNT(*) FROM quota_reservations WHERE status='active'") active)"
+    result "gw-deploy-$label-step2c" INFO "deploy-station-vps.sh step 2c refused (exit 4): gateway /healthz has no in_flight_requests metric; rerunning with FORCE_RESTART=1 after checking no active reservation ($(gwsql "SELECT COUNT(*) FROM quota_reservations WHERE status='active'") active)"
     FORCE_RESTART=1 gw_deploy "$side" "$label"
     return $?
   fi

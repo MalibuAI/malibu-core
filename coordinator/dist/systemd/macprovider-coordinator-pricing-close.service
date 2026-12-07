@@ -1,7 +1,7 @@
 [Unit]
 Description=Close a pricing transaction restored before coordinator start (#1693)
 After=macprovider-coordinator.service
-OnFailure=macprovider-pearl-updater-alert@%n.service
+OnFailure=malibu-station-updater-alert@%n.service
 
 [Service]
 Type=oneshot

@@ -192,7 +192,7 @@
       "expires_at": "2026-07-23T20:05:45Z",
       "scope": "Pearl catalog/admission consumers across coordinator, provider CLI, and Tier-2 during migration.",
       "removal_condition": "Autotune and Tier-2 consume the same signed model identity rows from one release-bound file/authority, rollback restores one complete release (including Tier-2 bytes in the ledger/compatibility-set), and production emits no model-hash uncatalogued events for active signed release rows.",
-      "rollback_command": "Use the catalog-release/provider-upgrade runbook to restore one complete signed catalog release set; do not edit Tier-2 identity separately from the network release. Before upload, `catalog-release.py check-tier2-binding` must pass against the autotune release being activated. `activate-tier2-observe.sh --apply` is retired for all live hosts; production Tier-2 mutation requires `deploy-pearl-vps.sh`.",
+      "rollback_command": "Use the catalog-release/provider-upgrade runbook to restore one complete signed catalog release set; do not edit Tier-2 identity separately from the network release. Before upload, `catalog-release.py check-tier2-binding` must pass against the autotune release being activated. `activate-tier2-observe.sh --apply` is retired for all live hosts; production Tier-2 mutation requires `deploy-station-vps.sh`.",
       "post_removal_validation": "2026-07-23 Pearl evidence proves the active release pointer and Tier-2 digest, release-bound coordinator path, absent legacy file, CONFLICT=0 and AGREE=9, three immutable physical-provider buyer-serving cycles, active coordinator/gateway, hard-disabled buyer canary, and zero catalog stop-condition journal matches since cutover.",
       "blocks_stable_promotion": false,
       "evidence": [

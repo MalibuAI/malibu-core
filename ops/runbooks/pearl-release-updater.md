@@ -33,7 +33,7 @@ Pearl has four separate release/config sources of truth:
   identity and static-feed signatures; it is not a coordinator/gateway binary
   rollout.
 - **Pearl config release/reconciliation**: the reviewed
-  `ops/pearl/config/source-of-truth.yaml` classification plus the live
+  `ops/station/config/source-of-truth.yaml` classification plus the live
   Pearl config preserved by `CONFIG_MODE=preserve-live`. This lane decides
   which live fields may remain operator-owned; it does not publish or install
   runtime binaries.
@@ -228,7 +228,7 @@ read-only SSH key as root-owned `0600` files on Pearl. The
 tokens are rejected. Store the canary Mac host key in a dedicated root-owned
 `0600` known-hosts file; the hardened service cannot read root's home directory
 and always uses `StrictHostKeyChecking=yes`. Configure these values in
-`/etc/macprovider/pearl-updater.conf`:
+`/etc/macprovider/station-updater.conf`:
 
 ```text
 PEARL_UPDATER_CATALOG_CANARY_PROVIDER_ID=<exact-provider-id>
@@ -247,27 +247,27 @@ identity or secret file is missing, unsafe, or malformed.
 
 Install the updater (first install and every reinstall, for example when a
 later tag changes an installed writer or the pricing preflight reports
-`pricing_host_state` for `macprovider-pearl-update`) through the ops entry
+`pricing_host_state` for `malibu-station-update`) through the ops entry
 point, from a clean worktree at `origin/main`. It installs the running tag's
 bundle (origin's signed tag, on `origin/main`) as root under the updater and
 deploy locks, with no restart:
 
 ```bash
-PEARL_RUNTIME_TASK=updater-bundle scripts/ops/pearl-runtime.sh status
-MACPROVIDER_OPS_OWNER=<session-label> PEARL_RUNTIME_TASK=updater-bundle scripts/ops/pearl-runtime.sh next --run
+PEARL_RUNTIME_TASK=updater-bundle scripts/ops/station-runtime.sh status
+MACPROVIDER_OPS_OWNER=<session-label> PEARL_RUNTIME_TASK=updater-bundle scripts/ops/station-runtime.sh next --run
 ```
 
 Then set `PEARL_UPDATER_DEADMAN_HEARTBEAT_ID` to the Better Stack API resource
 ID and plan:
 
 ```bash
-sudo /usr/local/sbin/macprovider-pearl-update --plan
+sudo /usr/local/sbin/malibu-station-update --plan
 ```
 
 The installer enables only the conditional boot reconciliation unit; it does
 not start or enable the release-apply timer. Review
-`/etc/macprovider/pearl-updater.conf`, retain `PEARL_UPDATER_ENABLED=0` during
-planning, and populate `/etc/macprovider/pearl-updater.revoked` with any
+`/etc/macprovider/station-updater.conf`, retain `PEARL_UPDATER_ENABLED=0` during
+planning, and populate `/etc/macprovider/station-updater.revoked` with any
 security-revoked release versions. The revocation file is required even when
 empty; absence is a fail-closed policy error. Keep the updater config, revocation file,
 and Better Stack API token `root:root 0600`. The installer preserves
@@ -283,10 +283,10 @@ non-symlink directory and upgrades SMTP with Python's verified default TLS
 context:
 
 ```bash
-sudo -u macprovider -g macprovider /usr/local/sbin/macprovider-pearl-updater-alert \
-  --check-config macprovider-pearl-updater.service
-sudo -u macprovider -g macprovider /usr/local/sbin/macprovider-pearl-updater-alert \
-  macprovider-pearl-updater-preflight.service
+sudo -u macprovider -g macprovider /usr/local/sbin/malibu-station-updater-alert \
+  --check-config malibu-station-updater.service
+sudo -u macprovider -g macprovider /usr/local/sbin/malibu-station-updater-alert \
+  malibu-station-updater-preflight.service
 ```
 
 An empty `GMAIL_APP_PASSWORD` means the existing monitor is journal-only and
@@ -306,7 +306,7 @@ not match the reviewed deploy target:
 ```bash
 git fetch origin --tags
 expected_commit="$(git rev-parse HEAD)"
-scripts/verify-pearl-runtime-release.sh \
+scripts/verify-station-runtime-release.sh \
   --tag vX.Y.Z \
   --expected-commit "$expected_commit"
 ```
@@ -321,7 +321,7 @@ the catalog/feed assets and their signed hashes. If it declares
 the updater leaves `tier2.catalog_path` unchanged. A GitHub tag that exists
 without coordinator or gateway runtime assets must be reported as missing Pearl
 runtime assets, not as a generic CLI/provider-app release failure. It is
-intentionally not a substitute for `macprovider-pearl-update`: the updater
+intentionally not a substitute for `malibu-station-update`: the updater
 still performs signature verification, transaction staging, rollback,
 provider-drain protection, and serving gates before any live mutation.
 
@@ -341,8 +341,8 @@ and keep relying on public identity, live runtime binding, the configured
 ready-provider floor, and hard-disabled posture checks:
 
 ```bash
-sudo /usr/local/sbin/macprovider-pearl-update --plan --tag vX.Y.Z
-sudo /usr/local/sbin/macprovider-pearl-update --apply --tag vX.Y.Z
+sudo /usr/local/sbin/malibu-station-update --plan --tag vX.Y.Z
+sudo /usr/local/sbin/malibu-station-update --apply --tag vX.Y.Z
 ```
 
 The updater installs every operator artifact it verifies, inside the same
@@ -372,7 +372,7 @@ signed matching-binary promotion that releases a pre-existing
 in `docs/decision-log.md`); the timer stays held, and a rollback restores
 the marker. If a later full deploy leaves the marker behind (a failed initial
 inventory run or an armed abort on the onboarding path), re-run
-`macprovider-pearl-update --apply --tag vX.Y.Z` for the same runtime release.
+`malibu-station-update --apply --tag vX.Y.Z` for the same runtime release.
 The marker makes the release not `already_current`, so the resulting
 `repair_pair` clears it, and the next full deploy retries activation. Sidecars are ELF- and checksum-verified but
 not executed by the updater, so a sidecar runtime fault surfaces on the
@@ -388,7 +388,7 @@ After the signed coordinator/gateway pair is live, resume the direct deploy
 with `CONFIG_MODE=preserve-live`. The deploy never installs different
 coordinator, coordinator-cli, or stats sidecar bytes. It downloads them from
 the same verified release
-(`verify-pearl-runtime-release.sh --deploy-artifacts-dir`) and requires Pearl's
+(`verify-station-runtime-release.sh --deploy-artifacts-dir`) and requires Pearl's
 live copies to be byte-identical, so no local `dist/` staging is needed. A
 release that does not sign the stats sidecars fails this preflight before any
 SSH mutation; cut a Pearl runtime release instead of staging binaries by hand. That deploy may reconcile reviewed Pearl
@@ -432,7 +432,7 @@ systemctl show --property=LoadCredential canary-buyer.service
 
 ```bash
 sudo grep -Fx 'PEARL_UPDATER_BUYER_CANARY_MODE=disabled' \
-  /etc/macprovider/pearl-updater.conf
+  /etc/macprovider/station-updater.conf
 systemctl is-enabled canary-buyer.timer || true
 systemctl is-active canary-buyer.timer || true
 systemctl is-active canary-buyer.service || true
@@ -494,9 +494,9 @@ PEARL_UPDATER_MINIMUM_BRIDGE_REMAINING_S=1200
    credentials:
 
 ```bash
-sudo grep -Fx 'PEARL_UPDATER_PROVIDER_RECOVERY_TIMEOUT_S=900' /etc/macprovider/pearl-updater.conf
-sudo grep -Fx 'PEARL_UPDATER_SERVICE_HEALTH_TIMEOUT_S=60' /etc/macprovider/pearl-updater.conf
-sudo grep -Fx 'PEARL_UPDATER_MINIMUM_BRIDGE_REMAINING_S=1200' /etc/macprovider/pearl-updater.conf
+sudo grep -Fx 'PEARL_UPDATER_PROVIDER_RECOVERY_TIMEOUT_S=900' /etc/macprovider/station-updater.conf
+sudo grep -Fx 'PEARL_UPDATER_SERVICE_HEALTH_TIMEOUT_S=60' /etc/macprovider/station-updater.conf
+sudo grep -Fx 'PEARL_UPDATER_MINIMUM_BRIDGE_REMAINING_S=1200' /etc/macprovider/station-updater.conf
 ```
 
    Any missing line is a fail-closed preflight failure. The 900-second provider
@@ -507,8 +507,8 @@ sudo grep -Fx 'PEARL_UPDATER_MINIMUM_BRIDGE_REMAINING_S=1200' /etc/macprovider/p
 7. Run a plan, then start the manual apply in operator terminal A:
 
 ```bash
-sudo /usr/local/sbin/macprovider-pearl-update --plan
-sudo /usr/local/sbin/macprovider-pearl-update --apply
+sudo /usr/local/sbin/malibu-station-update --plan
+sudo /usr/local/sbin/malibu-station-update --apply
 ```
 
    Leave terminal A attached: `--apply` remains synchronous and rollback-armed.
@@ -517,7 +517,7 @@ sudo /usr/local/sbin/macprovider-pearl-update --apply
    policy, and exact catalog admission have passed:
 
 ```bash
-sudo tail -Fn0 /var/lib/macprovider-pearl-updater/audit.jsonl | \
+sudo tail -Fn0 /var/lib/malibu-station-updater/audit.jsonl | \
   jq -e --unbuffered 'select(.event == "provider_install_ready" and .outcome == "waiting")'
 ```
 
@@ -604,7 +604,7 @@ terminating a valid recovery while retaining bounded failure detection at each
 operation. The updater also has a recovery `ExecStopPost`. Before every
 external transition or live-file mutation, the
 updater fsyncs its next phase to
-`/var/lib/macprovider-pearl-updater/active-transaction.json`. If systemd kills
+`/var/lib/malibu-station-updater/active-transaction.json`. If systemd kills
 the process, it is OOM-killed, or Pearl reboots, `--reconcile` reads that
 journal before acquiring another release: an armed transaction before the
 durable success commit point is rolled back; a transaction whose signed release
@@ -683,7 +683,7 @@ pruning.
 - `rollback_point_unverified`: at least one copy failed or could not be checked.
   The audit record carries the first 20 lines of output per database, and the
   updater starts
-  `macprovider-pearl-updater-alert@macprovider-pearl-updater-rollback-point-unverified.service`,
+  `malibu-station-updater-alert@malibu-station-updater-rollback-point-unverified.service`,
   which sends the critical Gmail alert. The committed release is never rolled
   back or stopped for this. If the alert unit cannot be started, the updater
   exits non-zero so its `OnFailure` alert fires instead. Then take a fresh
@@ -694,7 +694,7 @@ pruning.
 restores none of them: the live databases, their WAL/SHM files, and any
 candidate-created database stay as they are, so the set stays consistent. It
 records `rollback_point_refused` with the output, starts
-`macprovider-pearl-updater-alert@macprovider-pearl-updater-rollback-point-refused.service`,
+`malibu-station-updater-alert@malibu-station-updater-rollback-point-refused.service`,
 and continues the rollback with binaries, configuration, and state. If the
 prior binaries cannot serve the candidate's schema, the serving proof fails and
 the normal rollback failure path and `OnFailure` alert apply.
@@ -705,7 +705,7 @@ what the services persist also depends on code that never mentions SQL, and
 neither binary can report a target schema without migrating a database. So the
 evidence is a signed release-metadata field instead:
 `database_schema_fingerprint`. Both release workflows compute it with
-`scripts/pearl-database-schema-fingerprint.py` from the release commit. It is a
+`scripts/station-database-schema-fingerprint.py` from the release commit. It is a
 sha256 over every tracked non-test file under `coordinator/` and
 `gateway/`: Go source, embedded assets, `.sql` files, and both modules'
 `go.mod`/`go.sum`. Equal fingerprints mean the server source is byte-identical,
@@ -742,7 +742,7 @@ field existed, and the first rollout onto it, therefore always copy.
 `databases/` payloads (`N.sqlite` and any `-wal`/`-shm`) of the newest
 `PEARL_UPDATER_SNAPSHOT_RETENTION` transactions that still hold one (default 3,
 minimum 1). It deletes the payloads of older transactions under
-`/var/lib/macprovider-pearl-updater/transactions/<ns>-v<version>/`. The current
+`/var/lib/malibu-station-updater/transactions/<ns>-v<version>/`. The current
 release's own transaction, the transaction named in `current-release.json`, and
 any armed journal's transaction are never pruned. Manifests, binaries, and
 configuration copies stay for forensics. Each deletion is audited as
@@ -849,7 +849,7 @@ Crash reconciliation follows the journaled rule. It removes the drop-in, and
 after a successful reconcile it releases the hold. A `--reconcile` run with no
 journal releases the hold too, since no restore is pending. That run is either
 the apply unit's `ExecStopPost` after a crash between the commit and the hold
-release, or the `release_buyer_hold` step of `scripts/ops/pearl-runtime.sh`.
+release, or the `release_buyer_hold` step of `scripts/ops/station-runtime.sh`.
 After the commit, the release is tried three times. If it still fails, the
 updater removes the drop-in and restarts the gateway, which then starts open
 (`released_by_restart`).
@@ -901,15 +901,15 @@ removes the control on every success or failure exit. Its presence outside a
 restoration blocks an ordinary rollout canary.
 The Better Stack heartbeat is then returned to its exact pre-maintenance paused
 state. Transaction snapshots and root-only JSON audit records live under
-`/var/lib/macprovider-pearl-updater`.
+`/var/lib/malibu-station-updater`.
 
 Manual interrupted-transaction recovery is idempotent:
 
 ```bash
 sudo systemctl stop canary-buyer.timer canary-buyer.service
-sudo /usr/local/sbin/macprovider-pearl-update --reconcile
+sudo /usr/local/sbin/malibu-station-update --reconcile
 sudo test ! -e /run/macprovider-canary-buyer/legacy-rollback.json
-sudo journalctl -u macprovider-pearl-updater -u 'macprovider-pearl-updater-alert@*' --since -4h --no-pager
+sudo journalctl -u malibu-station-updater -u 'malibu-station-updater-alert@*' --since -4h --no-pager
 ```
 
 Do not delete or edit `active-transaction.json`. If reconciliation fails, keep
@@ -938,12 +938,12 @@ confirm both public health endpoints, `/v1/status`, the #584 canary result,
 Better Stack state, and absence of `active-transaction.json`, then enable:
 
 ```bash
-sudo systemctl enable --now macprovider-pearl-updater.timer
-systemctl list-timers macprovider-pearl-updater.timer
+sudo systemctl enable --now malibu-station-updater.timer
+systemctl list-timers malibu-station-updater.timer
 ```
 
 Disable immediately with:
 
 ```bash
-sudo systemctl disable --now macprovider-pearl-updater.timer
+sudo systemctl disable --now malibu-station-updater.timer
 ```

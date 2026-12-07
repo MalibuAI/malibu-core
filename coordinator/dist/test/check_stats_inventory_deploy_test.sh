@@ -7,7 +7,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DIST_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
-DEPLOY_SH="$DIST_DIR/deploy-pearl-vps.sh"
+DEPLOY_SH="$DIST_DIR/deploy-station-vps.sh"
 SERVICE="$DIST_DIR/stats-inventory-sync.service"
 TIMER="$DIST_DIR/stats-inventory-sync.timer"
 ENV_EXAMPLE="$DIST_DIR/stats-inventory-sync.env.example"

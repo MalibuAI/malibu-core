@@ -2,7 +2,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-DEPLOY_SH="$SCRIPT_DIR/../deploy-pearl-vps.sh"
+DEPLOY_SH="$SCRIPT_DIR/../deploy-station-vps.sh"
 BUILD_SH="$SCRIPT_DIR/../../scripts/build-linux.sh"
 
 fail() {
@@ -33,7 +33,7 @@ grep -qF 'https://github.com/MalibuAI/malibu-core.git' "$BUILD_SH" ||
   fail "build script must pin release tag lookup to canonical GitHub URL"
 grep -qF 'https://github.com/MalibuAI/malibu-core.git' "$DEPLOY_SH" ||
   fail "deploy script must pin release tag lookup to canonical GitHub URL"
-grep -qF 'GH_HOST=github.com bash "$REPO_ROOT/scripts/verify-pearl-runtime-release.sh"' "$DEPLOY_SH" ||
+grep -qF 'GH_HOST=github.com bash "$REPO_ROOT/scripts/verify-station-runtime-release.sh"' "$DEPLOY_SH" ||
   fail "deploy script must force gh release preflight to github.com"
 grep -qF -- '--repository "MalibuAI/malibu-core"' "$DEPLOY_SH" ||
   fail "deploy script must pin the GitHub release repository"
@@ -43,7 +43,7 @@ grep -qF -- '--remote "origin"' "$DEPLOY_SH" ||
   fail "deploy script must not accept caller-controlled GitHub release repositories"
 ! grep -qF '${RELEASE_TAG_REMOTE:-' "$DEPLOY_SH" ||
   fail "deploy script must not accept caller-controlled release-tag remotes"
-grep -qF 'verify-pearl-runtime-release.sh' "$DEPLOY_SH" ||
+grep -qF 'verify-station-runtime-release.sh' "$DEPLOY_SH" ||
   fail "deploy script must preflight signed Pearl runtime release assets before production SSH mutation"
 grep -qF 'git -C "$REPO_ROOT" archive --format=tar "$COORDINATOR_RELEASE_COMMIT"' "$DEPLOY_SH" ||
   fail "deploy must pin tracked inputs from the verified release commit"

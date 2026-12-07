@@ -452,7 +452,7 @@ def evaluate(facts_path, version, compat_id, prj, prjsig, health_path="", seed_p
                     "verified v%s tag to derive it from), so its compatibility acceptance cannot be proven" % version)
     elif rejection == "compatibility_set_unaccepted":
         miss.append("the running coordinator predates repository admission (SPEC-002-R004) and its accepted_ids "
-                    "lacks %s: ship the coordinator runtime (scripts/ops/pearl-runtime.sh)" % compat_id)
+                    "lacks %s: ship the coordinator runtime (scripts/ops/station-runtime.sh)" % compat_id)
     elif rejection and rejection != "policy_mismatch":
         miss.append("the compatibility policy does not admit %s: %s" % (compat_id, rejection))
     if local is None and remote is not None and f.get("public_key_pem") and verify_sig(f["public_key_pem"], remote, remote_sig):

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Step 8's canary proof (deploy-pearl-vps.sh) proves what the live canary
+# Step 8's canary proof (deploy-station-vps.sh) proves what the live canary
 # process loaded, not what a CLI payload installed. Running providers select
 # the coordinator's live signed catalog (loadSignedStatic) and keep it in
 # memory; only a signed CLI payload writes ~/macprovider/catalog-release. A
@@ -10,7 +10,7 @@
 #   - keep the provider/PID/text-vnode/session/envelope bindings.
 # Behavioural: the extracted comparator is run against synthetic proofs.
 set -euo pipefail
-DEPLOY="$(cd "$(dirname "$0")/.." && pwd -P)/deploy-pearl-vps.sh"
+DEPLOY="$(cd "$(dirname "$0")/.." && pwd -P)/deploy-station-vps.sh"
 python3 - "$DEPLOY" <<'PY'
 import json, os, re, subprocess, sys, tempfile
 s = open(sys.argv[1], encoding="utf-8").read()

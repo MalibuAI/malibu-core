@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # #1688: scripts/catalog-verifier-bundle.txt is the single list of files every
 # shipped copy of scripts/catalog-release.py needs beside it. Pin that
-# deploy-pearl-vps.sh and the Pearl updater installer ship exactly that list,
+# deploy-station-vps.sh and the Pearl updater installer ship exactly that list,
 # that deploy proves the real remote verify-directory before mutating Pearl,
 # and that the listed set is sufficient for verify-directory, with every
 # catalog-release.py ROOT/"scripts" dependency load-bearing. Other entries
@@ -9,8 +9,8 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
-DEPLOY="$REPO_ROOT/coordinator/dist/deploy-pearl-vps.sh"
-INSTALLER="$REPO_ROOT/ops/pearl-updater/install-pearl-updater.sh"
+DEPLOY="$REPO_ROOT/coordinator/dist/deploy-station-vps.sh"
+INSTALLER="$REPO_ROOT/ops/station-updater/install-station-updater.sh"
 VERIFIER="$REPO_ROOT/scripts/catalog-release.py"
 BUNDLE="$REPO_ROOT/scripts/catalog-verifier-bundle.txt"
 
@@ -53,7 +53,7 @@ grep -qF '$SCP "$PINNED_SCRIPTS_DIR/${_bundle_path#scripts/}" "$VPS_USER@$VPS_HO
 [ "$(grep -cF 'for _bundle_path in $CATALOG_VERIFIER_BUNDLE; do' "$DEPLOY")" = 2 ] \
   || fail "deploy digest and upload must both loop over CATALOG_VERIFIER_BUNDLE"
 grep -qF 'done < "$HERE/../../scripts/catalog-verifier-bundle.txt"' "$INSTALLER" \
-  || fail "install-pearl-updater.sh must install from catalog-verifier-bundle.txt"
+  || fail "install-station-updater.sh must install from catalog-verifier-bundle.txt"
 for entry in $bundle; do
   name="${entry#scripts/}"
   re="${name//./\\.}"
@@ -64,7 +64,7 @@ for entry in $bundle; do
   grep -qE "^[[:space:]]*\\\$SCP .*/scripts/$re\"" "$DEPLOY" \
     && fail "deploy upload hard-codes $entry; derive it from the manifest"
   grep -qF "\$HERE/../../scripts/$name\"" "$INSTALLER" \
-    && fail "install-pearl-updater.sh hard-codes $entry; derive it from the manifest"
+    && fail "install-station-updater.sh hard-codes $entry; derive it from the manifest"
 done
 
 # Full repository verification needs generated source files and Git history.

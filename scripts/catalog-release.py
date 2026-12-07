@@ -4246,7 +4246,7 @@ def validate_tier2_catalog(data: bytes, allow_expired: bool = False) -> dict:
 def _yaml_block_value(text: str, block: str, key: str) -> str | None:
     """Read `block.key` from a simple flat YAML mapping.
 
-    Mirrors `yaml_block_value` in coordinator/dist/deploy-pearl-vps.sh
+    Mirrors `yaml_block_value` in coordinator/dist/deploy-station-vps.sh
     so both tools agree on the same coordinator.yaml without adding a PyYAML
     dependency to this script.
     """
@@ -4335,7 +4335,7 @@ def load_tier2_trusted_public_key(
     member.
 
     Reads `tier2.catalog_public_key` from the same committed
-    `coordinator/dist/coordinator.yaml` that `deploy-pearl-vps.sh`
+    `coordinator/dist/coordinator.yaml` that `deploy-station-vps.sh`
     pins before upload, so `catalog-release.py` and the deploy pipeline
     agree on one trusted key. Deliberately no environment-variable override:
     an ambient env var would let anything that can set process environment
@@ -4491,7 +4491,7 @@ def verify_tier2_signature(
     may trust it as "signed" (#608 Partial: ledger feed membership).
 
     Delegates to `sign-catalog.go verify`, the same canonicalization and
-    verification `deploy-pearl-vps.sh` already runs before upload, instead
+    verification `deploy-station-vps.sh` already runs before upload, instead
     of reimplementing Go's exact struct-field JSON encoding in Python.
     `validate_tier2_catalog` alone only locks the JSON shape; it does not
     prove authenticity. Returns the authenticated signer's key fingerprint

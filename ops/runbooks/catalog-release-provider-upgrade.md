@@ -95,14 +95,14 @@ Until then the interim rule is **derived-only mutate**:
    `sign-catalog.go`, not a second identity authority. See
    `ops/runbooks/608-llama-tier2-republish.md` for a worked example.
 3. `scripts/catalog-release.py check-tier2-binding` and Pearl
-   `deploy-pearl-vps.sh` fail closed when an overlapping `model_id` has a
+   `deploy-station-vps.sh` fail closed when an overlapping `model_id` has a
    Tier-2 `sha256` that disagrees with the autotune `model_sha256`. Deploy
    pins the verified Tier-2 bytes before upload.
 4. `scripts/activate-tier2-observe.sh` is **not** a second authority: `--plan`
    refuses before any mutation when `check-tier2-binding` fails against
    `AUTOTUNE_CANDIDATES` (default:
    `phase3-binary/catalog/autotune/autotune-candidates.json`). Live `--apply`
-   is retired; prefer `deploy-pearl-vps.sh` for the full release transaction.
+   is retired; prefer `deploy-station-vps.sh` for the full release transaction.
    Never restore `/opt/macprovider/tier2-catalog.json` as a standalone
    authority. Only the rollback-armed first-cutover transaction may restore
    that legacy path, and it restores the matching prior config and
@@ -512,7 +512,7 @@ boundaries. Do not treat them as interchangeable deployment commands.
 
 ### 6.1 Shared serialization
 
-1. Acquire `/run/lock/macprovider-pearl-updater.lock` before reading or changing
+1. Acquire `/run/lock/malibu-station-updater.lock` before reading or changing
    any live backend, catalog, pointer, configuration, unit, database-writer, or
    nginx state. The signed Pearl updater and direct deploy use this same
    root-owned, no-follow global mutex; contention fails closed. Direct deploy
@@ -647,7 +647,7 @@ The direct-deploy recovery procedure is:
    deployment failure.
 
 Only after all direct-deploy checks pass, write its committed marker, remove
-its snapshot, and release `/run/lock/macprovider-pearl-updater.lock`. If rollback
+its snapshot, and release `/run/lock/malibu-station-updater.lock`. If rollback
 itself fails, preserve the snapshot, emit exit status 70, and stop; never
 suppress a partial restore. An HTTP 200 alone is not deployment success.
 
@@ -849,7 +849,7 @@ it must never be promoted to `buyer_serving` by the CLI or Malibu.
 - [ ] Controller loss during a live mutation is serialized behind the remote
       operation barrier; rollback restores the exact prior Tier-2 catalog.
 - [ ] Signed Pearl updater and direct deploy contend on
-      `/run/lock/macprovider-pearl-updater.lock`; no test can activate a binary
+      `/run/lock/malibu-station-updater.lock`; no test can activate a binary
       pair or catalog pointer independently.
 - [ ] Bridge starts with `autotune.enforce_provider_admission:false`, rejects
       partial/mismatched metadata, reaches zero `legacy_bridge` continuously

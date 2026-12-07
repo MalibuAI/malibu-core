@@ -2,7 +2,7 @@
 """Provision the app_attest_recorder login on the coordinator host (SPEC-033 §2.7).
 
 Runs as root on the host that holds the coordinator env file, normally through
-`scripts/ops/pearl-runtime.sh next --run` (step app_attest_recorder), before
+`scripts/ops/station-runtime.sh next --run` (step app_attest_recorder), before
 the runtime apply that ships `onboarding.app_attest_record_dsn`.
 
 1. If ONBOARDING_APP_ATTEST_RECORD_DSN is already set and logs in as

@@ -154,7 +154,7 @@ func (s *Store) Ping(ctx context.Context) error {
 //
 // Operators rolling back the gateway binary on a DB at a higher
 // version must restore /var/lib/macprovider/gateway.db from the
-// pre-deploy snapshot (deploy-pearl-vps.sh step 5b writes one).
+// pre-deploy snapshot (deploy-station-vps.sh step 5b writes one).
 const maxKnownSchemaVersion = 19
 
 func (s *Store) Migrate(ctx context.Context) error {

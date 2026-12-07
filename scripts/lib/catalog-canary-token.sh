@@ -1,6 +1,6 @@
 # shellcheck shell=bash
 # Catalog canary operator-bearer loading and proof (#1688). Shared by
-# coordinator/dist/deploy-pearl-vps.sh and
+# coordinator/dist/deploy-station-vps.sh and
 # scripts/catalog-content-release.sh so both read CATALOG_CANARY_AUTH_TOKEN
 # from the same sources (env, 0600 file, macOS Keychain) and prove it is the
 # coordinator operator key by digest only. Sourced, never executed. bash 3.2.

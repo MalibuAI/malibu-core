@@ -876,7 +876,7 @@ durable `duplicate_request_id` 409 when no replay body was kept (a reply
 over the replay cap), and is never dispatched or billed again.
 
 **Rollout.** The Pearl runtime (coordinator and gateway, one
-`scripts/ops/pearl-runtime.sh` apply) goes live before the CLI cut that
+`scripts/ops/station-runtime.sh` apply) goes live before the CLI cut that
 sends the code. An old coordinator treats the code as a provider fault:
 free retried 502s, failover, and breaker-qualifying after stream
 commitment. The CLI release train keeps the cut blocked until the runtime

@@ -2165,7 +2165,7 @@ binary is exact arm64, the Identifier is `live.malibu.provider.cli`, and the
 TeamIdentifier equals the release Team ID. The runtime-only lane
 (`pearl_runtime`) ships no CLI and MUST NOT carry the field. Every
 CLI-shipping release with provider CLI version 1.8.214 or later MUST carry the
-field; producers never omit it. Verifiers (`scripts/verify-pearl-runtime-release.sh`,
+field; producers never omit it. Verifiers (`scripts/verify-station-runtime-release.sh`,
 `scripts/verify-acceptance-promotion.py`) are present-then-strict: when the
 field is present they MUST reject it if malformed, if `checksums.txt` does not
 hold exactly one well-formed row for its `asset` (shared helper

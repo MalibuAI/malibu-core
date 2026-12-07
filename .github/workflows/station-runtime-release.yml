@@ -24,6 +24,8 @@ jobs:
     name: Sign and publish Pearl runtime release
     runs-on: macos-15-intel
     environment: production-release
+    env:
+      POSTURE_PROFILE: unattended
     permissions:
       contents: write
     steps:

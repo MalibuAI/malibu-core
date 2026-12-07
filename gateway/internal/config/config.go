@@ -43,6 +43,7 @@ type RouterBackendConfig struct {
 	BaseURL                 string                     `yaml:"base_url"`
 	APIKey                  string                     `yaml:"api_key"`
 	TimeoutSeconds          int                        `yaml:"timeout_s"`
+	HeaderTimeoutSeconds    int                        `yaml:"header_timeout_s,omitempty"`
 	MaxConcurrency          int                        `yaml:"max_concurrency"`
 	PerModelConcurrency     int                        `yaml:"per_model_concurrency"`
 	CacheKeySecret          string                     `yaml:"cache_key_secret"`
@@ -51,18 +52,30 @@ type RouterBackendConfig struct {
 	Models                  []RouterBackendModelConfig `yaml:"models"`
 }
 
+type RouterBackendUpstreamConfig struct {
+	BaseURL              string `yaml:"base_url"`
+	APIKey               string `yaml:"api_key,omitempty"`
+	UpstreamID           string `yaml:"upstream_id,omitempty"`
+	HeaderTimeoutSeconds int    `yaml:"header_timeout_s,omitempty"`
+}
+
 type RouterBackendModelConfig struct {
-	ID              string `yaml:"id"`
-	UpstreamID      string `yaml:"upstream_id"`
-	OwnedBy         string `yaml:"owned_by"`
-	BaseURL         string `yaml:"base_url,omitempty"`
-	APIKey          string `yaml:"api_key,omitempty"`
-	AllowSpillover  bool   `yaml:"allow_spillover,omitempty"`
-	MaxOutputTokens int64  `yaml:"max_output_tokens"`
-	ContextWindow   int    `yaml:"context_window"`
-	Reasoning       bool   `yaml:"reasoning"`
-	Tools           bool   `yaml:"tools"`
-	ResponseFormat  bool   `yaml:"response_format"`
+	ID                   string                        `yaml:"id"`
+	UpstreamID           string                        `yaml:"upstream_id"`
+	OwnedBy              string                        `yaml:"owned_by"`
+	BaseURL              string                        `yaml:"base_url,omitempty"`
+	APIKey               string                        `yaml:"api_key,omitempty"`
+	HeaderTimeoutSeconds int                           `yaml:"header_timeout_s,omitempty"`
+	Upstreams            []RouterBackendUpstreamConfig `yaml:"upstreams,omitempty"`
+	AllowSpillover       bool                          `yaml:"allow_spillover,omitempty"`
+	MaxOutputTokens      int64                         `yaml:"max_output_tokens"`
+	ContextWindow        int                           `yaml:"context_window"`
+	Vision               bool                          `yaml:"vision,omitempty"`
+	AllowRemoteImageURLs bool                          `yaml:"allow_remote_image_urls,omitempty"`
+	ImageTokenBound      int                           `yaml:"image_token_bound,omitempty"`
+	Reasoning            bool                          `yaml:"reasoning"`
+	Tools                bool                          `yaml:"tools"`
+	ResponseFormat       bool                          `yaml:"response_format"`
 }
 
 type ListenConfig struct {
@@ -696,14 +709,23 @@ func (c *Config) resolveEnv() error {
 		c.Auth.WalletSessions.BearerHashKeys[keyID] = resolved
 	}
 	for i := range c.RouterBackend.Models {
-		if strings.TrimSpace(c.RouterBackend.Models[i].APIKey) == "" {
-			continue
+		if strings.TrimSpace(c.RouterBackend.Models[i].APIKey) != "" {
+			resolved, err := resolveEnvValue(fmt.Sprintf("router_backend.models[%d].api_key", i), c.RouterBackend.Models[i].APIKey)
+			if err != nil {
+				return err
+			}
+			c.RouterBackend.Models[i].APIKey = resolved
 		}
-		resolved, err := resolveEnvValue(fmt.Sprintf("router_backend.models[%d].api_key", i), c.RouterBackend.Models[i].APIKey)
-		if err != nil {
-			return err
+		for j := range c.RouterBackend.Models[i].Upstreams {
+			if strings.TrimSpace(c.RouterBackend.Models[i].Upstreams[j].APIKey) == "" {
+				continue
+			}
+			resolved, err := resolveEnvValue(fmt.Sprintf("router_backend.models[%d].upstreams[%d].api_key", i, j), c.RouterBackend.Models[i].Upstreams[j].APIKey)
+			if err != nil {
+				return err
+			}
+			c.RouterBackend.Models[i].Upstreams[j].APIKey = resolved
 		}
-		c.RouterBackend.Models[i].APIKey = resolved
 	}
 	return nil
 }
@@ -1117,6 +1139,9 @@ func validateRouterBackendConfig(rb RouterBackendConfig, keyHashSecret string) e
 	if rb.TimeoutSeconds <= 0 {
 		return fmt.Errorf("router_backend.timeout_s must be > 0")
 	}
+	if rb.HeaderTimeoutSeconds < 0 {
+		return fmt.Errorf("router_backend.header_timeout_s must be >= 0")
+	}
 	if rb.MaxConcurrency <= 0 || rb.PerModelConcurrency <= 0 {
 		return fmt.Errorf("router_backend concurrency limits must be > 0")
 	}
@@ -1142,12 +1167,45 @@ func validateRouterBackendConfig(rb RouterBackendConfig, keyHashSecret string) e
 		}
 		seenIDs[id] = struct{}{}
 		seenNorm[norm] = id
-		if strings.TrimSpace(m.UpstreamID) == "" {
+		if strings.TrimSpace(m.UpstreamID) == "" && len(m.Upstreams) == 0 {
 			return fmt.Errorf("router_backend.models[%d].upstream_id must be non-empty", i)
 		}
 		if strings.TrimSpace(m.BaseURL) != "" {
 			if err := validateRouterBackendURL(m.BaseURL, fmt.Sprintf("router_backend.models[%d].base_url", i)); err != nil {
 				return err
+			}
+		}
+		if m.HeaderTimeoutSeconds < 0 {
+			return fmt.Errorf("router_backend.models[%d].header_timeout_s must be >= 0", i)
+		}
+		if m.ImageTokenBound < 0 {
+			return fmt.Errorf("router_backend.models[%d].image_token_bound must be >= 0", i)
+		}
+		parentBaseURL := strings.TrimSpace(m.BaseURL)
+		if parentBaseURL == "" {
+			parentBaseURL = strings.TrimSpace(rb.BaseURL)
+		}
+		var parentHost string
+		if pu, err := url.Parse(parentBaseURL); err == nil {
+			parentHost = strings.ToLower(pu.Host)
+		}
+		for j, u := range m.Upstreams {
+			if err := validateRouterBackendURL(u.BaseURL, fmt.Sprintf("router_backend.models[%d].upstreams[%d].base_url", i, j)); err != nil {
+				return err
+			}
+			if u.HeaderTimeoutSeconds < 0 {
+				return fmt.Errorf("router_backend.models[%d].upstreams[%d].header_timeout_s must be >= 0", i, j)
+			}
+			if strings.TrimSpace(u.UpstreamID) == "" && strings.TrimSpace(m.UpstreamID) == "" {
+				return fmt.Errorf("router_backend.models[%d].upstreams[%d].upstream_id must be non-empty when model upstream_id is empty", i, j)
+			}
+			if strings.TrimSpace(u.APIKey) == "" {
+				if parsedUp, err := url.Parse(strings.TrimSpace(u.BaseURL)); err == nil {
+					upHost := strings.ToLower(parsedUp.Host)
+					if upHost != parentHost {
+						return fmt.Errorf("router_backend.models[%d].upstreams[%d].api_key must be set when base_url host %q differs from parent host %q", i, j, upHost, parentHost)
+					}
+				}
 			}
 		}
 		if m.MaxOutputTokens <= 0 || m.MaxOutputTokens > ModelMaxOutputTokensCeiling {

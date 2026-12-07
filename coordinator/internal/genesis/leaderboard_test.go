@@ -279,6 +279,7 @@ INSERT INTO spec022_payable_request_credits (id, request_id, attempt_n, provider
 				State:                   pool.StateReady,
 				RAMGB:                   128,
 				AdmittedUnifiedMemoryGB: 128,
+				AttestationStatus:       pool.AttestationStatusAttested,
 				AttestationTier:         pool.AttestationTierHardware,
 				AdmittedChipNormalized:  "apple m4 max",
 				ThroughputTPSSinceLast:  62.4,
@@ -297,9 +298,26 @@ INSERT INTO spec022_payable_request_credits (id, request_id, attempt_n, provider
 				ProviderID:              "prov_idle_secret",
 				State:                   pool.StateReady,
 				AdmittedUnifiedMemoryGB: 192,
+				AttestationStatus:       pool.AttestationStatusAttested,
 				AttestationTier:         pool.AttestationTierHardware,
 				AdmittedChipNormalized:  "apple m3 ultra",
 				LastHeartbeatAt:         now.Add(-2 * time.Second),
+			},
+			{
+				ProviderID:              "prov_stale_attest",
+				State:                   pool.StateReady,
+				AdmittedUnifiedMemoryGB: 128,
+				AttestationStatus:       pool.AttestationStatusStale,
+				AttestationTier:         pool.AttestationTierHardware,
+				AdmittedChipNormalized:  "apple m4 max",
+			},
+			{
+				ProviderID:              "prov_failed_attest",
+				State:                   pool.StateReady,
+				AdmittedUnifiedMemoryGB: 128,
+				AttestationStatus:       pool.AttestationStatusFailed,
+				AttestationTier:         pool.AttestationTierHardware,
+				AdmittedChipNormalized:  "apple m4 max",
 			},
 			{
 				ProviderID:       "prov_fake_nv_mac",
@@ -313,6 +331,7 @@ INSERT INTO spec022_payable_request_credits (id, request_id, attempt_n, provider
 				State:                   pool.StateReady,
 				RAMGB:                   128,
 				AdmittedUnifiedMemoryGB: 32,
+				AttestationStatus:       pool.AttestationStatusAttested,
 				AttestationTier:         pool.AttestationTierHardware,
 				AdmittedChipNormalized:  "apple m4 pro",
 			},
@@ -413,6 +432,7 @@ func TestPermanentSlotsOfflineRetentionAndRevocation(t *testing.T) {
 			ProviderID:              pid,
 			State:                   pool.StateReady,
 			AdmittedUnifiedMemoryGB: 64,
+			AttestationStatus:       pool.AttestationStatusAttested,
 			AttestationTier:         pool.AttestationTierHardware,
 			AdmittedChipNormalized:  "apple m4 max",
 		})
@@ -503,6 +523,7 @@ func TestStatsMuxGenesisLeaderboardNoCachePoisoningAndRateLimit(t *testing.T) {
 				ProviderID:              "p-apple",
 				State:                   pool.StateReady,
 				AdmittedUnifiedMemoryGB: 128,
+				AttestationStatus:       pool.AttestationStatusAttested,
 				AttestationTier:         pool.AttestationTierHardware,
 				AdmittedChipNormalized:  "apple m4 max",
 			},
@@ -602,25 +623,80 @@ func TestStatsMuxGenesisErrorNoStoreAndBackoff(t *testing.T) {
 	}
 }
 
-func TestPostgresHardwareErrorSurfacesWarning(t *testing.T) {
-	dbPath := filepath.Join(t.TempDir(), "broken_pg.db")
-	brokenPG, err := sql.Open("sqlite", dbPath)
-	if err != nil {
-		t.Fatalf("open db: %v", err)
-	}
-	t.Cleanup(func() { _ = brokenPG.Close() })
+func TestPostgresHardwareErrorFailsClosedAndPreservesCache(t *testing.T) {
+	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	pgHW := setupTestPGHardwareDB(t)
+	_, _ = pgHW.Exec(`INSERT INTO provider_hardware_profiles (provider_id, chip_normalized, unified_memory_gb, verified) VALUES ('p-nv', 'nvidia rtx 4090', 24, TRUE)`)
 
 	var gotWarning string
-	_, err = Compute(context.Background(), Config{
-		HardwarePG: brokenPG,
+	svc := NewService(Config{
+		HardwarePG: pgHW,
+		Now:        func() time.Time { return now },
 		OnWarning: func(msg string, err error) {
 			gotWarning = msg + ": " + err.Error()
 		},
 	})
-	if err != nil {
-		t.Fatalf("Compute should degrade gracefully with warning, got err: %v", err)
+	if err := svc.Refresh(context.Background()); err != nil {
+		t.Fatalf("initial Refresh: %v", err)
+	}
+	before, err := svc.Snapshot()
+	if err != nil || len(before.Nodes) != 1 {
+		t.Fatalf("expected 1 cached node before PG outage, got err=%v nodes=%d", err, len(before.Nodes))
+	}
+
+	// Simulate Postgres failure by dropping the table; Refresh MUST fail closed,
+	// invoke OnWarning, and preserve the last known-good cached snapshot.
+	if _, err := pgHW.Exec(`DROP TABLE provider_hardware_profiles`); err != nil {
+		t.Fatalf("drop pg table: %v", err)
+	}
+	if err := svc.Refresh(context.Background()); err == nil {
+		t.Fatal("expected Refresh to fail closed when HardwarePG read fails")
 	}
 	if gotWarning == "" {
 		t.Fatal("expected OnWarning to be invoked when Postgres hardware read fails")
+	}
+	after, err := svc.Snapshot()
+	if err != nil || len(after.Nodes) != 1 {
+		t.Fatalf("expected prior cached snapshot to be preserved after failed refresh, got err=%v nodes=%d", err, len(after.Nodes))
+	}
+}
+
+func TestInitSlotsTableMigratesPreRevocationSchema(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "legacy_slots.db")
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	// Create pre-revocation table without revoked_at_utc / revoked_reason.
+	if _, err := db.Exec(`
+CREATE TABLE genesis_season1_slots (
+    slot           INTEGER PRIMARY KEY CHECK(slot BETWEEN 1 AND 100),
+    provider_id    TEXT    NOT NULL UNIQUE,
+    hardware_class TEXT    NOT NULL CHECK(hardware_class IN ('apple_silicon', 'nvidia')),
+    gpu_tier       TEXT    NOT NULL,
+    ram_gb         INTEGER NOT NULL CHECK(ram_gb >= 16),
+    claimed_at_utc TEXT    NOT NULL
+);
+INSERT INTO genesis_season1_slots (slot, provider_id, hardware_class, gpu_tier, ram_gb, claimed_at_utc)
+VALUES (1, 'prov_legacy', 'apple_silicon', 'Apple M4 Max · 128 GB', 128, '2026-12-07T00:00:00Z');
+`); err != nil {
+		t.Fatalf("seed legacy table: %v", err)
+	}
+
+	if err := InitSlotsTable(context.Background(), db); err != nil {
+		t.Fatalf("InitSlotsTable on pre-revocation schema failed: %v", err)
+	}
+	// Empty-string revocation must be rejected by trigger; real RFC3339 revocation must succeed.
+	if _, err := db.Exec(`UPDATE genesis_season1_slots SET revoked_at_utc = '' WHERE slot = 1`); err == nil {
+		t.Fatal("expected empty-string revoked_at_utc update to abort")
+	}
+	if err := RevokeSlot(context.Background(), db, "prov_legacy", "test_revoke", time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)); err != nil {
+		t.Fatalf("RevokeSlot after migration: %v", err)
+	}
+	slots, maxSlot, err := loadPersistedSlots(context.Background(), db)
+	if err != nil || maxSlot != 1 || slots["prov_legacy"].RevokedAtUTC == "" {
+		t.Fatalf("loadPersistedSlots after migration/revoke: err=%v max=%d slots=%+v", err, maxSlot, slots)
 	}
 }

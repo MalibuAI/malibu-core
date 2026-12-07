@@ -110,9 +110,22 @@ func QueryGenesisPaidCredits(ctx context.Context, readDB *sql.DB, sinceUTC time.
    )`
 	}
 
+	providerOwners := make(map[string]int64)
+	if err := loadProviderOwners(ctx, readDB, providerOwners); err != nil {
+		return nil, err
+	}
 	providerWallets := make(map[string]map[string]struct{})
 	if err := loadProviderPayoutWallets(ctx, readDB, providerWallets); err != nil {
 		return nil, err
+	}
+	walletToProviders := make(map[string]map[string]struct{})
+	for pid, wallets := range providerWallets {
+		for w := range wallets {
+			if walletToProviders[w] == nil {
+				walletToProviders[w] = make(map[string]struct{})
+			}
+			walletToProviders[w][pid] = struct{}{}
+		}
 	}
 
 	buyerOwners := make(map[string]map[int64]struct{})
@@ -231,7 +244,7 @@ SELECT lrc.provider_id,
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		selfDealt, err := isGenesisBuyerSelfDealing(ctx, roStore, cand.row.ProviderID, cand.acctID, buyerOwners, providerWallets, buyerWallets, now)
+		selfDealt, err := isGenesisBuyerSelfDealing(ctx, roStore, cand.row.ProviderID, cand.acctID, buyerOwners, providerOwners, walletToProviders, buyerWallets, now)
 		if err != nil {
 			return nil, err
 		}
@@ -252,23 +265,20 @@ func isGenesisBuyerSelfDealing(
 	roStore *Store,
 	providerID, buyerAccountID string,
 	buyerOwners map[string]map[int64]struct{},
-	providerWallets map[string]map[string]struct{},
+	providerOwners map[string]int64,
+	walletToProviders map[string]map[string]struct{},
 	buyerWallets map[string]map[string]struct{},
 	now time.Time,
 ) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	// 1. Canonical billing self-dealing (owned provider, shared payout wallet, or referral cluster).
-	for gid := range buyerOwners[buyerAccountID] {
+	checkOwner := func(gid int64) (bool, error) {
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
 		if dealt, ok := roStore.selfDealMemo.get(gid, providerID, now); ok {
-			if dealt {
-				return true, nil
-			}
-			continue
+			return dealt, nil
 		}
 		dealt, err := roStore.allowanceSelfDealing(ctx, gid, providerID)
 		if err != nil {
@@ -277,18 +287,56 @@ func isGenesisBuyerSelfDealing(
 			}
 			return true, nil
 		}
-		if dealt {
-			return true, nil
-		}
-		roStore.selfDealMemo.put(gid, providerID, false, now)
+		roStore.selfDealMemo.put(gid, providerID, dealt, now)
+		return dealt, nil
 	}
-	// 2. Direct Base deposit payer wallet == provider payout address.
-	if pWallets := providerWallets[providerID]; pWallets != nil {
-		if bWallets := buyerWallets[buyerAccountID]; bWallets != nil {
-			for w := range pWallets {
-				if _, match := bWallets[w]; match {
+
+	// 1. Canonical billing self-dealing for GitHub-linked buyer accounts
+	// (owned provider, shared payout wallet, or 8-hop referral cluster).
+	for gid := range buyerOwners[buyerAccountID] {
+		dealt, err := checkOwner(gid)
+		if err != nil || dealt {
+			return dealt, err
+		}
+	}
+
+	// 2. Base deposit payer wallet matching ANY registered provider's payout
+	// address: blocks direct wallet self-dealing, cross-provider shared-owner
+	// self-dealing, and 8-hop referral-cluster self-dealing even for prepaid-only
+	// buyers without a linked GitHub account.
+	if bWallets := buyerWallets[buyerAccountID]; len(bWallets) > 0 {
+		linkedProviders := make(map[string]bool)
+		linkedOwners := make(map[int64]struct{})
+		for w := range bWallets {
+			for linkedPID := range walletToProviders[w] {
+				if linkedPID == providerID {
 					return true, nil
 				}
+				linkedProviders[linkedPID] = true
+				if gid := providerOwners[linkedPID]; gid > 0 {
+					linkedOwners[gid] = struct{}{}
+				}
+			}
+		}
+		for gid := range linkedOwners {
+			if _, already := buyerOwners[buyerAccountID][gid]; already {
+				continue
+			}
+			dealt, err := checkOwner(gid)
+			if err != nil || dealt {
+				return dealt, err
+			}
+		}
+		if len(linkedProviders) > 0 {
+			touched, err := roStore.referralClusterTouches(ctx, providerID, linkedProviders)
+			if err != nil {
+				if ctx.Err() != nil {
+					return false, ctx.Err()
+				}
+				return true, nil
+			}
+			if touched {
+				return true, nil
 			}
 		}
 	}

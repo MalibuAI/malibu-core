@@ -140,3 +140,60 @@ func TestQueryGenesisPaidCredits_FailsClosedWhenSelfDealTablesMissing(t *testing
 		t.Fatalf("expected 0 rows (fail closed when self-deal tables missing), got %d", len(rows))
 	}
 }
+
+func TestQueryGenesisPaidCredits_PrepaidWalletCrossProviderOwnerAndClusterBlocked(t *testing.T) {
+	readDB, writeDB := setupRealGenesisBillingDB(t)
+	ctx := context.Background()
+	seasonStart := time.Date(2026, 12, 7, 0, 0, 0, 0, time.UTC)
+
+	// Prepaid-only buyer accounts (NO allowance_grants / GitHub link):
+	// 1. acct_payer_owner deposits from prov_a's payout wallet (0xaaa...);
+	//    prov_a and prov_b share github_user_id=700 -> traffic to prov_b MUST earn 0!
+	// 2. acct_payer_ref deposits from prov_unowned_ref's payout wallet (0xbbb...);
+	//    prov_unowned_ref has NO provider_ownership row, but referred prov_ref_target -> traffic to prov_ref_target MUST earn 0!
+	// 3. acct_legit deposits from unrelated wallet (0xccc...) -> traffic to prov_b MUST count!
+	_, err := writeDB.Exec(`
+INSERT INTO provider_ownership (provider_id, github_user_id, claimed_at) VALUES
+  ('prov_a', 700, '2026-12-01T00:00:00Z'),
+  ('prov_b', 700, '2026-12-01T00:00:00Z');
+INSERT INTO provider_payout_addresses (provider_id, chain, address) VALUES
+  ('prov_a', 'base-mainnet', '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'),
+  ('prov_b', 'base-mainnet', '0xdddddddddddddddddddddddddddddddddddddddd'),
+  ('prov_unowned_ref', 'base-mainnet', '0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb');
+INSERT INTO referral_issuers (issuer_id, code_type, provider_id) VALUES
+  ('iss-unowned', 'P', 'prov_unowned_ref');
+INSERT INTO referral_redemptions (campaign, provider_id, issuer_id) VALUES
+  ('s1', 'prov_ref_target', 'iss-unowned');
+
+INSERT INTO prepaid_payments (payer, nonce, account_id, pay_to, amount_credits, from_block, valid_before, status, created_at_utc) VALUES
+  ('0xAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', 'n1', 'acct_payer_owner', '0x0000000000000000000000000000000000000001', 1000000, 1, 9999999999, 'credited', '2026-12-07T09:00:00Z'),
+  ('0xBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB', 'n2', 'acct_payer_ref',   '0x0000000000000000000000000000000000000001', 1000000, 1, 9999999999, 'credited', '2026-12-07T09:00:00Z'),
+  ('0xCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC', 'n3', 'acct_legit',       '0x0000000000000000000000000000000000000001', 1000000, 1, 9999999999, 'credited', '2026-12-07T09:00:00Z');
+
+INSERT INTO request_log (ts_utc, request_id, attempt_n, external_request_id, account_id, model, latency_ms, routing_ms, status, stream) VALUES
+  ('2026-12-07T10:00:00Z', 'req-w-owner', 0, 'ext-w-owner', 'acct_payer_owner', 'qwen3-32b', 100, 5, 200, 0),
+  ('2026-12-07T10:01:00Z', 'req-w-ref',   0, 'ext-w-ref',   'acct_payer_ref',   'qwen3-32b', 100, 5, 200, 0),
+  ('2026-12-07T10:02:00Z', 'req-w-legit', 0, 'ext-w-legit', 'acct_legit',       'qwen3-32b', 100, 5, 200, 0);
+
+INSERT INTO prepaid_holds (account_id, request_id, model, bound_credits, after_credit_id, status, open_attempts, charged_credits, created_at_utc, process_epoch) VALUES
+  ('acct_payer_owner', 'ext-w-owner', 'qwen3-32b', 500000, 0, 'charged', 0, 200000, '2026-12-07T10:00:00Z', 'ep1'),
+  ('acct_payer_ref',   'ext-w-ref',   'qwen3-32b', 500000, 0, 'charged', 0, 200000, '2026-12-07T10:01:00Z', 'ep1'),
+  ('acct_legit',       'ext-w-legit', 'qwen3-32b', 500000, 0, 'charged', 0, 200000, '2026-12-07T10:02:00Z', 'ep1');
+
+INSERT INTO ledger_request_credits (request_id, attempt_n, provider_id, ts_utc, model, status, stream, prompt_tokens, charged_prompt_tokens, completion_tokens, estimated_completion_tokens, usage_source, prompt_rate_per_mtok, completion_rate_per_mtok, global_multiplier_ppm, gross_credits, provider_share_bps, provider_credits, fault_flag, quarantined, settlement_policy_mode, created_at_utc) VALUES
+  ('req-w-owner', 0, 'prov_b',          '2026-12-07T10:00:00Z', 'qwen3-32b', 200, 0, 500, 500, 500, NULL, 'provider_reported', 1000, 2000, 1000000, 250000, 8000, 200000, 'none', 0, 'legacy', '2026-12-07T10:00:01Z'),
+  ('req-w-ref',   0, 'prov_ref_target', '2026-12-07T10:01:00Z', 'qwen3-32b', 200, 0, 500, 500, 500, NULL, 'provider_reported', 1000, 2000, 1000000, 250000, 8000, 200000, 'none', 0, 'legacy', '2026-12-07T10:01:01Z'),
+  ('req-w-legit', 0, 'prov_b',          '2026-12-07T10:02:00Z', 'qwen3-32b', 200, 0, 500, 500, 500, NULL, 'provider_reported', 1000, 2000, 1000000, 250000, 8000, 200000, 'none', 0, 'legacy', '2026-12-07T10:02:01Z');
+`)
+	if err != nil {
+		t.Fatalf("seed wallet cluster test: %v", err)
+	}
+
+	rows, err := QueryGenesisPaidCredits(ctx, readDB, seasonStart)
+	if err != nil {
+		t.Fatalf("QueryGenesisPaidCredits: %v", err)
+	}
+	if len(rows) != 1 || rows[0].ProviderID != "prov_b" || rows[0].TSUTC != "2026-12-07T10:02:00Z" {
+		t.Fatalf("expected only acct_legit row for prov_b, got %+v", rows)
+	}
+}

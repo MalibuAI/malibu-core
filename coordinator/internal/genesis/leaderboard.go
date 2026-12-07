@@ -3,6 +3,7 @@ package genesis
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"math"
 	"sort"
@@ -136,6 +137,7 @@ type providerCandidate struct {
 	providerID             string
 	createdAt              time.Time
 	hasCreatedAt           bool
+	hasTokenRow            bool
 	hasActiveToken         bool
 	admittedChipNormalized string
 	admittedMemoryGB       int
@@ -242,30 +244,39 @@ func Compute(ctx context.Context, cfg Config) (*LeaderboardPayload, error) {
 	}
 
 	// Merge persistent hardware profiles and SPEC-017 visibility opt-ins from stats Postgres pool.
+	// Fail closed when HardwarePG is configured and unreadable so Service.Refresh preserves
+	// the prior healthy snapshot instead of publishing partial data, un-revoking hardware,
+	// or misallocating permanent 2x slots.
 	if cfg.HardwarePG != nil {
 		if err := loadPostgresHardwareProfiles(ctx, cfg.HardwarePG, getOrCreate); err != nil {
 			if cfg.OnWarning != nil {
 				cfg.OnWarning("genesis postgres hardware profiles read failed", err)
 			}
+			return nil, fmt.Errorf("genesis load postgres hardware profiles: %w", err)
 		}
 		if err := loadPostgresVisibilityModes(ctx, cfg.HardwarePG, candidates); err != nil {
 			if cfg.OnWarning != nil {
 				cfg.OnWarning("genesis postgres visibility read failed", err)
 			}
+			return nil, fmt.Errorf("genesis load postgres visibility modes: %w", err)
 		}
 	}
 
 	// Merge live WebSocket pool sessions using ONLY coordinator-verified
 	// admission fields (AdmittedChipNormalized, AdmittedUnifiedMemoryGB,
-	// AttestationTier) plus live speed/online state. Self-reported RAMGB and
-	// HardwareCapacity.Chip are NEVER trusted for eligibility or thresholds.
+	// AttestationTier gated by AttestationStatusAttested) plus live speed/online
+	// state. Self-reported RAMGB and HardwareCapacity.Chip are NEVER trusted for
+	// eligibility or thresholds.
 	if cfg.LivePool != nil {
 		for _, prov := range cfg.LivePool.Snapshot() {
 			p := &prov
 			if p.ProviderID == "" {
 				continue
 			}
-			if p.AuthState == pool.AuthBearerlessDuplicate || p.AdmissionSandboxed {
+			if p.AuthState == pool.AuthBearerlessDuplicate ||
+				p.AuthState == pool.AuthSelfMinted ||
+				p.AuthState == pool.AuthMintFailed ||
+				p.AdmissionSandboxed {
 				continue
 			}
 			c := getOrCreate(p.ProviderID)
@@ -278,7 +289,7 @@ func Compute(ctx context.Context, cfg Config) (*LeaderboardPayload, error) {
 			if strings.TrimSpace(p.RuntimeSource) != "" {
 				c.runtimeSource = strings.TrimSpace(p.RuntimeSource)
 			}
-			if strings.TrimSpace(p.AttestationTier) != "" {
+			if p.AttestationStatus == pool.AttestationStatusAttested && strings.TrimSpace(p.AttestationTier) != "" {
 				c.attestationTier = strings.TrimSpace(p.AttestationTier)
 			}
 			if isSessionOnline(p) {
@@ -333,7 +344,7 @@ func Compute(ctx context.Context, cfg Config) (*LeaderboardPayload, error) {
 	// strip eligibility and remove the node from the public board.
 	eligible := make([]*providerCandidate, 0, len(candidates))
 	for _, c := range candidates {
-		revokedToken := flags.providerTokens && c.hasCreatedAt && !c.hasActiveToken
+		revokedToken := flags.providerTokens && c.hasTokenRow && !c.hasActiveToken
 		revokedSlot := c.persistedSlot != nil && c.persistedSlot.RevokedAtUTC != ""
 		revokedHardware := c.pgHasProfile && !c.pgVerified
 		if revokedToken || revokedSlot || revokedHardware {
@@ -650,32 +661,34 @@ SELECT provider_id,
 		if t, ok := parseFlexTime(lastUsed); ok && t.After(c.lastTokenUsedAt) {
 			c.lastTokenUsedAt = t
 		}
+		c.hasTokenRow = true
 		c.hasActiveToken = hasActive == 1
 	}
 	return rows.Err()
 }
 
 func loadIdentityRuntimeSources(ctx context.Context, db *sql.DB, candidates map[string]*providerCandidate) error {
-	rows, err := db.QueryContext(ctx, `
-SELECT provider_id, runtime_source
+	for pid, c := range candidates {
+		if strings.TrimSpace(c.runtimeSource) != "" {
+			continue
+		}
+		var rs string
+		err := db.QueryRowContext(ctx, `
+SELECT runtime_source
   FROM ledger_provider_identity_snapshots
- WHERE COALESCE(runtime_source, '') != ''
- ORDER BY id DESC`)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-
-	for rows.Next() {
-		var pid, rs string
-		if err := rows.Scan(&pid, &rs); err != nil {
+ WHERE provider_id = ?
+   AND COALESCE(runtime_source, '') != ''
+ ORDER BY id DESC
+ LIMIT 1`, pid).Scan(&rs)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
 			return err
 		}
-		if c, ok := candidates[pid]; ok && strings.TrimSpace(c.runtimeSource) == "" {
-			c.runtimeSource = strings.TrimSpace(rs)
-		}
+		c.runtimeSource = strings.TrimSpace(rs)
 	}
-	return rows.Err()
+	return nil
 }
 
 func loadReferralEdges(ctx context.Context, db *sql.DB, edges map[[2]string]struct{}) error {

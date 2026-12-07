@@ -38,13 +38,14 @@ func NewService(cfg Config) *Service {
 	return &Service{cfg: cfg}
 }
 
-// Start runs an immediate initial refresh and continues refreshing on a background
-// ticker until ctx is cancelled.
+// Start launches the background refresher, running an immediate initial refresh
+// asynchronously so coordinator startup is never blocked by slow DBs, then
+// refreshing on a background ticker until ctx is cancelled.
 func (s *Service) Start(ctx context.Context) {
-	if err := s.Refresh(ctx); err != nil && s.cfg.OnWarning != nil {
-		s.cfg.OnWarning("genesis initial background refresh failed", err)
-	}
 	go func() {
+		if err := s.Refresh(ctx); err != nil && s.cfg.OnWarning != nil {
+			s.cfg.OnWarning("genesis initial background refresh failed", err)
+		}
 		ticker := time.NewTicker(s.cfg.RefreshInterval)
 		defer ticker.Stop()
 		for {

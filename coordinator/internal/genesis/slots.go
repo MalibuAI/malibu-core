@@ -11,7 +11,7 @@ import (
 	"github.com/augstar/macprovider-coordinator/internal/sqliteutil"
 )
 
-const genesisSlotsSchema = `
+const genesisSlotsTableSchema = `
 CREATE TABLE IF NOT EXISTS genesis_season1_slots (
     slot           INTEGER PRIMARY KEY CHECK(slot BETWEEN 1 AND 100),
     provider_id    TEXT    NOT NULL UNIQUE,
@@ -22,12 +22,16 @@ CREATE TABLE IF NOT EXISTS genesis_season1_slots (
     revoked_at_utc TEXT    NULL,
     revoked_reason TEXT    NULL
 );
+`
+
+const genesisSlotsTriggersSchema = `
 DROP TRIGGER IF EXISTS trg_genesis_season1_slots_no_update;
 CREATE TRIGGER trg_genesis_season1_slots_no_update
 BEFORE UPDATE ON genesis_season1_slots
 WHEN NOT (
     OLD.revoked_at_utc IS NULL
     AND NEW.revoked_at_utc IS NOT NULL
+    AND length(trim(NEW.revoked_at_utc)) > 0
     AND NEW.slot = OLD.slot
     AND NEW.provider_id = OLD.provider_id
     AND NEW.hardware_class = OLD.hardware_class
@@ -63,15 +67,21 @@ func InitSlotsTable(ctx context.Context, writeDB *sql.DB) error {
 	if writeDB == nil {
 		return nil
 	}
-	if _, err := writeDB.ExecContext(ctx, genesisSlotsSchema); err != nil {
+	if _, err := writeDB.ExecContext(ctx, genesisSlotsTableSchema); err != nil {
 		return fmt.Errorf("genesis init slots table: %w", err)
 	}
-	// Additive columns for pre-existing tables created without revocation columns.
+	// Additive columns for pre-existing tables created without revocation columns
+	// MUST run before creating triggers that reference OLD/NEW.revoked_at_utc.
 	for _, alter := range []string{
 		`ALTER TABLE genesis_season1_slots ADD COLUMN revoked_at_utc TEXT NULL`,
 		`ALTER TABLE genesis_season1_slots ADD COLUMN revoked_reason TEXT NULL`,
 	} {
-		_, _ = writeDB.ExecContext(ctx, alter)
+		if _, err := writeDB.ExecContext(ctx, alter); err != nil && !strings.Contains(strings.ToLower(err.Error()), "duplicate column name") {
+			return fmt.Errorf("genesis migrate slots table: %w", err)
+		}
+	}
+	if _, err := writeDB.ExecContext(ctx, genesisSlotsTriggersSchema); err != nil {
+		return fmt.Errorf("genesis init slots triggers: %w", err)
 	}
 	return nil
 }
@@ -173,11 +183,15 @@ func claimNewSlots(
 				continue
 			}
 			nextSlot := maxSlot + 1
-			if _, err := conn.ExecContext(ctx, `
+			res, err := conn.ExecContext(ctx, `
 INSERT OR IGNORE INTO genesis_season1_slots (slot, provider_id, hardware_class, gpu_tier, ram_gb, claimed_at_utc)
 VALUES (?, ?, ?, ?, ?, ?)`,
-				nextSlot, c.providerID, c.hwSpec.Class, c.hwSpec.GPUTier, c.hwSpec.MemoryGB, nowStr); err != nil {
+				nextSlot, c.providerID, c.hwSpec.Class, c.hwSpec.GPUTier, c.hwSpec.MemoryGB, nowStr)
+			if err != nil {
 				return err
+			}
+			if affected, err := res.RowsAffected(); err == nil && affected == 0 {
+				continue
 			}
 			maxSlot = nextSlot
 			claimed[c.providerID] = PersistedSlot{

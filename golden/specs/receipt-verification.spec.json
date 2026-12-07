@@ -1,7 +1,7 @@
 {
   "id": "receipt-verification",
   "name": "Receipt Verification & Settlement Verdict Finality",
-  "spec_version": "1.0.1",
+  "spec_version": "1.0.2",
   "description": "Models strict whitespace-free base64 receipt parsing, cryptographic signature verification, and monotonic terminal finality of settlement_receipt_verdicts (none -> pending -> verified | zero_settled | quarantined).",
   "db_state_mapping": {
     "sig_valid": "Ed25519 signature + JCS canonical hash check (unknown | valid | invalid)",
@@ -9,9 +9,22 @@
     "provider_credited": "whether ledger_request_credits row is credited"
   },
   "variables": {
-    "sig_valid": ["unknown", "valid", "invalid"],
-    "verdict": ["none", "pending", "verified", "zero_settled", "quarantined"],
-    "provider_credited": [false, true]
+    "sig_valid": [
+      "unknown",
+      "valid",
+      "invalid"
+    ],
+    "verdict": [
+      "none",
+      "pending",
+      "verified",
+      "zero_settled",
+      "quarantined"
+    ],
+    "provider_credited": [
+      false,
+      true
+    ]
   },
   "initial": {
     "sig_valid": "unknown",

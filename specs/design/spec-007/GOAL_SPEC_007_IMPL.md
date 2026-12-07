@@ -24,10 +24,10 @@ writing any code. Pay special attention to:
 Also read:
   - `specs/SPEC-007-operator-decisions.md` (D1-D15, especially D15)
   - `specs/FIX_SPEC_007_V0_2.md` (decision rationale for v0.2 changes)
-  - `phase5-gateway/internal/config/config.go` (resolveEnvValue pattern)
-  - `phase5-gateway/internal/router/server.go:1898-1904` (existing
+  - `gateway/internal/config/config.go` (resolveEnvValue pattern)
+  - `gateway/internal/router/server.go:1898-1904` (existing
     operatorAuthorized — gateway explorer routes reuse this per D15)
-  - `phase4-coordinator/internal/ws/server.go:1456-1458` (coordinator
+  - `coordinator/internal/ws/server.go:1456-1458` (coordinator
     operator bearer check)
 
 Hard scope guardrails — do NOT do any of these:
@@ -51,8 +51,8 @@ Hard scope guardrails — do NOT do any of these:
 
 After completing each Part below, run the relevant build check:
 
-  cd phase4-coordinator && GOCACHE=/private/tmp/macprovider-go-build-cache go build ./...
-  cd phase5-gateway && GOCACHE=/private/tmp/macprovider-go-build-cache go build ./...
+  cd coordinator && GOCACHE=/private/tmp/macprovider-go-build-cache go build ./...
+  cd gateway && GOCACHE=/private/tmp/macprovider-go-build-cache go build ./...
 
 Fix any build errors before moving to the next Part. Run the full test
 suites only at PART G.
@@ -61,7 +61,7 @@ suites only at PART G.
 
 ## PART A — Coordinator config additions
 
-File: `phase4-coordinator/internal/config/config.go`
+File: `coordinator/internal/config/config.go`
 
 Add an `ExplorerConfig` struct and wire it into the root Config struct.
 Follow the existing pattern (YAML tags, setDefaults, validate).
@@ -126,7 +126,7 @@ Build check (coordinator).
 
 ## PART B — Gateway read-only explorer endpoints
 
-File: `phase5-gateway/internal/router/server.go`
+File: `gateway/internal/router/server.go`
 
 Add the following routes under the existing `/admin/*` mux. They all
 reuse the existing `operatorAuthorized` middleware (D15 — same bearer
@@ -151,7 +151,7 @@ names and types exactly. Every list endpoint MUST:
     "partial": false, "error": null }`.
 
 Implementation notes:
-  - Storage layer: extend `phase5-gateway/internal/storage/sqlite/` with
+  - Storage layer: extend `gateway/internal/storage/sqlite/` with
     read-only query methods. NO new tables. NO schema migrations.
   - For the buyer email filter (section 6.2): accept both `email`
     (exact, case-folded) and `email_prefix` (prefix, case-folded). Both
@@ -186,10 +186,10 @@ Build check (gateway).
 
 ## PART C — Coordinator explorer storage helpers
 
-Files: `phase4-coordinator/internal/billing/store.go` (add read-only
-methods), `phase4-coordinator/internal/requestlog/store.go` (add
+Files: `coordinator/internal/billing/store.go` (add read-only
+methods), `coordinator/internal/requestlog/store.go` (add
 read-only methods), and one new file
-`phase4-coordinator/internal/explorer/store.go` for explorer-specific
+`coordinator/internal/explorer/store.go` for explorer-specific
 joins that cross billing + requestlog.
 
 Add read-only query methods (no inserts, updates, or deletes) for:
@@ -229,11 +229,11 @@ Build check (coordinator).
 
 ## PART D — Coordinator HTTP handlers
 
-File: new `phase4-coordinator/internal/explorer/handlers.go`
+File: new `coordinator/internal/explorer/handlers.go`
 
 Define one handler per coordinator endpoint in section 5 of the spec.
 Mount them under `BindPath` (default `/admin/explorer/`) in
-`phase4-coordinator/internal/ws/server.go`. Every handler MUST:
+`coordinator/internal/ws/server.go`. Every handler MUST:
 
   1. Use the existing `authorizedOperator` check (server.go:1456-1458)
      gated on `cfg.Auth.OperatorKey`. Bad bearer => 401.
@@ -307,7 +307,7 @@ Build check (coordinator).
 
 ## PART E — Static dashboard bundle
 
-Directory: new `phase4-coordinator/internal/explorer/static/`
+Directory: new `coordinator/internal/explorer/static/`
 
 Layout:
   static/
@@ -327,7 +327,7 @@ Layout:
     js/lib/poll.js
 
 Embed with `//go:embed static` in a new file
-`phase4-coordinator/internal/explorer/static.go`:
+`coordinator/internal/explorer/static.go`:
 
   //go:embed static
   var staticFS embed.FS
@@ -371,7 +371,7 @@ CSS guidance:
   - No icons fetched from CDNs. No web fonts. System font stack only.
 
 Bundle size target: < 80 KB gzipped (section 11). Run
-`gzip -c phase4-coordinator/internal/explorer/static/* | wc -c` after
+`gzip -c coordinator/internal/explorer/static/* | wc -c` after
 authoring to verify.
 
 Build check (coordinator).
@@ -382,11 +382,11 @@ Build check (coordinator).
 
 Test files to author:
 
-  phase4-coordinator/internal/config/config_explorer_test.go
-  phase4-coordinator/internal/explorer/handlers_test.go
-  phase4-coordinator/internal/explorer/store_test.go
-  phase5-gateway/internal/router/explorer_test.go
-  phase5-gateway/internal/storage/sqlite/explorer_test.go
+  coordinator/internal/config/config_explorer_test.go
+  coordinator/internal/explorer/handlers_test.go
+  coordinator/internal/explorer/store_test.go
+  gateway/internal/router/explorer_test.go
+  gateway/internal/storage/sqlite/explorer_test.go
 
 Coverage requirements — at minimum one test per AC from section 15
 (AC-1 through AC-29). Test names MUST encode the AC number:
@@ -429,13 +429,13 @@ Critical ACs to verify deterministically:
         verify exact + prefix + 400 on both-present.
 
 Seed data helpers: place under
-`phase4-coordinator/internal/explorer/testdata/seed.go`. Seed at
+`coordinator/internal/explorer/testdata/seed.go`. Seed at
 least: 3 buyers (different emails), 2 providers, 5 sessions across
 those buyers and providers, 10 ledger rows, 2 settlement-ready rows,
 1 reconciliation run.
 
 Test infra:
-  - Use the existing `phase4-coordinator/internal/...` test helpers
+  - Use the existing `coordinator/internal/...` test helpers
     where they exist; do not introduce a new test framework.
   - SQLite test DBs go in `t.TempDir()`.
   - For gateway proxy tests, spin up a `httptest.Server` mimicking
@@ -449,8 +449,8 @@ Build check (both binaries).
 ## PART G — Full test suite + commit
 
 Run, in order:
-  cd phase4-coordinator && GOCACHE=/private/tmp/macprovider-go-build-cache go test ./...
-  cd phase5-gateway && GOCACHE=/private/tmp/macprovider-go-build-cache go test ./...
+  cd coordinator && GOCACHE=/private/tmp/macprovider-go-build-cache go test ./...
+  cd gateway && GOCACHE=/private/tmp/macprovider-go-build-cache go test ./...
 
 All tests MUST pass. Fix flakes by determinism — do NOT skip or
 xfail any test. If a test is hard to make deterministic, simplify
@@ -458,15 +458,15 @@ the implementation; the spec is the contract, not the test harness.
 
 Static-analysis sweep:
   grep -rE 'INSERT|UPDATE|DELETE|CREATE TABLE|DROP|ALTER' \
-    phase4-coordinator/internal/explorer/ \
-    phase5-gateway/internal/router/explorer*.go \
-    phase5-gateway/internal/storage/sqlite/explorer*.go
+    coordinator/internal/explorer/ \
+    gateway/internal/router/explorer*.go \
+    gateway/internal/storage/sqlite/explorer*.go
   Expect zero matches outside of test setup.
 
 Bundle size sweep:
-  gzip -c phase4-coordinator/internal/explorer/static/index.html \
-       phase4-coordinator/internal/explorer/static/css/*.css \
-       phase4-coordinator/internal/explorer/static/js/**/*.js \
+  gzip -c coordinator/internal/explorer/static/index.html \
+       coordinator/internal/explorer/static/css/*.css \
+       coordinator/internal/explorer/static/js/**/*.js \
     | wc -c
   Expect < 80000 bytes.
 

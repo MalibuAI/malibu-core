@@ -26,7 +26,7 @@
         "https://github.com/Augustas11/macprovider/issues/615",
         "https://github.com/Augustas11/macprovider/issues/582",
         "specs/SPEC-032-proof-of-weights-hello-gate.md",
-        "phase4-coordinator/internal/config/config.go",
+        "coordinator/internal/config/config.go",
         "ops/runbooks/pearl-exception-clearance-20260722.md"
       ],
       "partial_progress": [
@@ -58,8 +58,8 @@
         "https://github.com/Augustas11/macprovider/issues/582",
         "https://github.com/Augustas11/macprovider/issues/585",
         "docs/decision-log.md Entry 142",
-        "phase4-coordinator/internal/ws/identity_signature.go",
-        "phase4-coordinator/internal/stats/migrations/006_spec_026_identity.up.sql",
+        "coordinator/internal/ws/identity_signature.go",
+        "coordinator/internal/stats/migrations/006_spec_026_identity.up.sql",
         "ops/runbooks/pearl-exception-clearance-20260722.md#cli-identity-signature-exemption"
       ],
       "partial_progress": [
@@ -127,8 +127,8 @@
         "docs/decision-log.md Entry 170",
         "docs/decision-log.md Entry 191",
         "docs/decision-log.md Entry 192",
-        "phase4-coordinator/dist/coordinator.yaml",
-        "phase4-coordinator/internal/ws/server.go",
+        "coordinator/dist/coordinator.yaml",
+        "coordinator/internal/ws/server.go",
         "scripts/enforce-tier2-hash.sh",
         "scripts/verify-tier2-live.sh",
         "specs/SPEC-010-model-catalog.md",
@@ -159,17 +159,17 @@
         "test/e2e/canary-buyer/README.md",
         "test/e2e/canary-buyer/canary-buyer.timer",
         "ops/runbooks/pearl-exception-clearance-20260722.md#canary-disabled-enable-gate",
-        "phase4-coordinator/internal/canarycorr/epoch.go",
+        "coordinator/internal/canarycorr/epoch.go",
         "ops/runbooks/584-emergency-disable-drill.md",
         "ops/runbooks/584-physical-baseline-matrix.md",
         "docs/design/fr-can23-correlation-epoch.md",
-        "phase4-coordinator/internal/ws/canary_correlation.go"
+        "coordinator/internal/ws/canary_correlation.go"
       ],
       "partial_progress": [
         "2026-07-22 Pearl: pool.canary_enabled=false; canary-buyer.timer disabled/inactive.",
         "2026-07-22 Pearl: removed empty /etc/macprovider-canary-buyer/enabled and /etc/macprovider/canary-buyer.enabled; installed /var/lib/macprovider-canary-buyer/DISABLED.",
         "Partial #584 hermetically proves the scheduled liveness/explicit qualification split, hard request/token/time budgets, adaptive abort and recovery-soak invariants, fail-closed qualification baselines, no automatic retry/load amplification, and the FR-CAN22 sole-provider sanction floor.",
-        "2026-07-23 Partial: FR-CAN23 pure correlation-epoch package (phase4-coordinator/internal/canarycorr) + hermetic Sybil-safety tests; ops papers ops/runbooks/584-emergency-disable-drill.md and 584-physical-baseline-matrix.md. Not wired into live canary dispatch; Pearl timer/enable gates untouched; pool.canary_enabled remains false.",
+        "2026-07-23 Partial: FR-CAN23 pure correlation-epoch package (coordinator/internal/canarycorr) + hermetic Sybil-safety tests; ops papers ops/runbooks/584-emergency-disable-drill.md and 584-physical-baseline-matrix.md. Not wired into live canary dispatch; Pearl timer/enable gates untouched; pool.canary_enabled remains false.",
         "2026-07-23 Partial: FR-CAN23 live wiring into ws canary path (canary_correlation.go + LastBuyerSuccessAt). Canary remains disabled; no timer/enable-gate/pool.canary_enabled change. #584 still open for physical baselines, emergency-disable drill, go/no-go, timer flip."
       ],
       "still_blocked_for_clearance": [
@@ -206,7 +206,7 @@
         "ops/runbooks/catalog-release-provider-upgrade.md",
         "docs/decision-log.md Entry 170",
         "specs/CONFORMANCE.json",
-        "phase4-coordinator/internal/catalogbind/",
+        "coordinator/internal/catalogbind/",
         "phase3-binary/catalog/autotune/tier2-identity-binding.json",
         "ops/runbooks/pearl-exception-clearance-20260722.md#catalog-compatibility-bridges"
       ]
@@ -235,7 +235,7 @@
         "docs/decision-log.md Entry 147",
         "docs/decision-log.md Entry 160",
         "docs/decision-log.md Entry 162",
-        "phase4-coordinator/internal/ws/server.go",
+        "coordinator/internal/ws/server.go",
         "phase3-binary/Sources/macprovider-cli/CompatibilitySetManifest.swift",
         "ops/runbooks/pearl-exception-clearance-20260722.md#v1840-coordinator-admission-bridge"
       ],
@@ -266,8 +266,8 @@
         "https://github.com/Augustas11/macprovider/issues/610",
         "ops/runbooks/entry-610-first-hop-recovery.md",
         "docs/decision-log.md Entry 176",
-        "phase4-coordinator/internal/config/config.go",
-        "phase4-coordinator/internal/ws/server.go"
+        "coordinator/internal/config/config.go",
+        "coordinator/internal/ws/server.go"
       ]
     },
     {

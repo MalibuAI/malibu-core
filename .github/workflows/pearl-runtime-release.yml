@@ -55,10 +55,10 @@ jobs:
         # Pinned to actions/setup-go v7.0.0.
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
-          go-version-file: phase4-coordinator/go.mod
+          go-version-file: coordinator/go.mod
           cache-dependency-path: |
-            phase4-coordinator/go.sum
-            phase5-gateway/go.sum
+            coordinator/go.sum
+            gateway/go.sum
 
       - name: Select and verify reviewed signer toolchain
         id: release_toolchain
@@ -110,7 +110,7 @@ jobs:
           build_pids=()
           build_failed=0
           (
-            cd phase4-coordinator
+            cd coordinator
             GOTOOLCHAIN=local CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
               go build -mod=readonly -trimpath -buildvcs=true \
               -ldflags "-s -w -X main.version=$tag" \
@@ -118,7 +118,7 @@ jobs:
           ) &
           build_pids+=("$!")
           (
-            cd phase4-coordinator
+            cd coordinator
             GOTOOLCHAIN=local CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
               go build -mod=readonly -trimpath -buildvcs=true \
               -ldflags "-s -w" \
@@ -127,7 +127,7 @@ jobs:
           build_pids+=("$!")
           for sidecar in stats-inventory-sync stats-billing-mirror stats-hardware-verifier; do
             (
-              cd phase4-coordinator
+              cd coordinator
               GOTOOLCHAIN=local CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
                 go build -mod=readonly -trimpath -buildvcs=true \
                 -ldflags "-s -w" \
@@ -136,7 +136,7 @@ jobs:
             build_pids+=("$!")
           done
           (
-            cd phase5-gateway
+            cd gateway
             GOTOOLCHAIN=local CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
               go build -mod=readonly -trimpath -buildvcs=true \
               -ldflags "-s -w -X main.version=$tag" \

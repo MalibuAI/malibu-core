@@ -27,7 +27,7 @@ Drift lock: [`golden/drift-lock.json`](golden/drift-lock.json)
 | `inference-loop` | `/v1/models`, `/v1/chat/completions`, WS dispatch, SSE | `golden/specs/inference-loop.{spec,broken}.json` | `TestGoldenPath_InferenceLoop_SeededDB` |
 | `billing-settlement` | Prepaid balance, routed billing, allowance, ledger | `golden/specs/billing-settlement.{spec,broken}.json` | `TestGoldenPath_BillingSettlement_SeededDB` |
 | `provider-payouts` | EIP-712 wallet, payout attempts, ledger claim, rewards | `golden/specs/provider-payouts.{spec,broken}.json` | `TestGoldenPath_ProviderPayouts_SeededDB` |
-| `receipt-verification` | `phase7-verify` CLI, JCS/Ed25519, settlement verdicts | `golden/specs/receipt-verification.{spec,broken}.json` | `TestGoldenPath_ReceiptVerification_SeededDB` |
+| `receipt-verification` | `verify` CLI, JCS/Ed25519, settlement verdicts | `golden/specs/receipt-verification.{spec,broken}.json` | `TestGoldenPath_ReceiptVerification_SeededDB` |
 | `trust-pools` | Trust pool lifecycle, creator proxy, relay-blind privacy | `golden/specs/trust-pools.{spec,broken}.json` | `TestGoldenPath_TrustPools_SeededDB` |
 
 ## Core Laws (ADRs)
@@ -63,9 +63,9 @@ scripts/ops/pearl-runtime.sh status        # Pearl runtime train
 
 ## Repo Layout
 
-- `phase4-coordinator/` — Go coordinator (pool, billing, payouts, onboarding, trust pools, rewards, stats).
-- `phase5-gateway/` — Go OpenAI-compatible gateway (buyer auth, routing, settlement journal).
-- `phase7-verify/` — Standalone Go receipt verifier CLI.
+- `coordinator/` — Go coordinator (pool, billing, payouts, onboarding, trust pools, rewards, stats).
+- `gateway/` — Go OpenAI-compatible gateway (buyer auth, routing, settlement journal).
+- `verify/` — Standalone Go receipt verifier CLI.
 - `relayblind/` — Shared relay-blind encryption, attestation, and directory module.
 - `catalog/` — Signed static feeds (`static/`) and autotune catalog metadata (`autotune/`).
 - `golden/` — Golden path registry (`registry.json`), formal specs & broken proofs (`specs/`), and drift lock (`drift-lock.json`).
@@ -76,5 +76,5 @@ scripts/ops/pearl-runtime.sh status        # Pearl runtime train
 
 ## Operational Discipline
 
-- **Sensitive paths require a 4-lane audit** (code, security, architecture, adversarial verifier; 0 CRITICAL/HIGH/MEDIUM) before merge: `phase4-coordinator/internal/{billing,buyer,auth,payout,requestlog}/` and `phase5-gateway/internal/{router,auth,settlement}/`.
+- **Sensitive paths require a 4-lane audit** (code, security, architecture, adversarial verifier; 0 CRITICAL/HIGH/MEDIUM) before merge: `coordinator/internal/{billing,buyer,auth,payout,requestlog}/` and `gateway/internal/{router,auth,settlement}/`.
 - **No expiry dates on live features** and **proven changes ship enabled by default**.

@@ -61,7 +61,7 @@ func requireCoordinator(t *testing.T) {
 
 func buildCoordinator(outPath string) error {
 	cmd := exec.Command("go", "build", "-o", outPath, "./cmd/coordinator")
-	cmd.Dir = filepath.Join(repoRoot, "phase4-coordinator")
+	cmd.Dir = filepath.Join(repoRoot, "coordinator")
 	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
@@ -77,7 +77,7 @@ func findRepoRoot() (string, error) {
 	}
 	for {
 		if _, err := os.Stat(filepath.Join(dir, "Makefile")); err == nil {
-			if _, err := os.Stat(filepath.Join(dir, "phase4-coordinator")); err == nil {
+			if _, err := os.Stat(filepath.Join(dir, "coordinator")); err == nil {
 				return dir, nil
 			}
 		}

@@ -9,7 +9,7 @@
 //   - Coordinator ledger_request_credits.request_id is INTERNAL and not
 //     correlatable across services. The gateway-issued id is
 //     persisted on coord side as
-//     request_log.external_request_id (phase4-coordinator/internal/
+//     request_log.external_request_id (coordinator/internal/
 //     requestlog/store.go:38-46).
 //
 // matchPairs uses exact id correlation when available:
@@ -1151,7 +1151,7 @@ func isGatewayOKOutcome(outcome string) bool {
 // valid match for a harness-success result (the harness saw a 200 + a
 // terminator signal, the gateway recorded the settlement row).
 //
-// Source enumeration: phase5-gateway/internal/router/chat_proxy.go
+// Source enumeration: gateway/internal/router/chat_proxy.go
 // settleAfterCommit() / settleBeforeResponse() call sites.
 //
 // `provider_timeout` was added in #232 R5 ARCH MED — SPEC-019 v0.2.4 §10
@@ -1187,7 +1187,7 @@ func isGatewayAuditCompleteOutcome(outcome string) bool {
 type coordRow struct {
 	// RequestID is the coordinator's internal id; it is NEVER equal to
 	// the inbound X-Request-ID and is unsafe to join across services
-	// (phase4-coordinator/internal/requestlog/store.go:34-46). For
+	// (coordinator/internal/requestlog/store.go:34-46). For
 	// cross-service correlation use ExternalRequestID, the
 	// gateway-issued id that the coord echoes from
 	// X-Request-ID on the inbound request.

@@ -7,7 +7,7 @@ but signing keys never sit on the coordinator host (SPEC-023 §3.7.9). So the
 operator (the weekly signed renewal, or an operator Mac for an emergency)
 signs a batch of bodies ahead of time, one per slot, and the coordinator
 serves the newest issued, unexpired, correctly signed slot from that
-directory (`phase4-coordinator/internal/buyer/native_mtp_feeds.go`).
+directory (`coordinator/internal/buyer/native_mtp_feeds.go`).
 
 Each slot is `<generation>.json` plus `<generation>.json.sig`:
 

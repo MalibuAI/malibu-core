@@ -1,7 +1,7 @@
 {
   "id": "provider-payouts",
   "name": "Provider Payout Attempt & Ledger Claim Lifecycle",
-  "spec_version": "1.0.1",
+  "spec_version": "1.0.2",
   "description": "Models full-scope payout access, payout attempt progression (reserved -> signed -> broadcast -> confirmed | abandoned), and atomic ledger_payout_ready consumption on confirmation.",
   "db_state_mapping": {
     "attempt_state": "billing.sqlite:payout_attempts derived state (none | reserved | signed | broadcast | confirmed | abandoned)",
@@ -9,9 +9,24 @@
     "active_attempts": "COUNT(*) of live non-cancel attempts for payout_ready row"
   },
   "variables": {
-    "attempt_state": ["none", "reserved", "signed", "broadcast", "confirmed", "abandoned"],
-    "ledger_status": ["ready", "consumed", "voided"],
-    "active_attempts": [0, 1, 2]
+    "attempt_state": [
+      "none",
+      "reserved",
+      "signed",
+      "broadcast",
+      "confirmed",
+      "abandoned"
+    ],
+    "ledger_status": [
+      "ready",
+      "consumed",
+      "voided"
+    ],
+    "active_attempts": [
+      0,
+      1,
+      2
+    ]
   },
   "initial": {
     "attempt_state": "none",

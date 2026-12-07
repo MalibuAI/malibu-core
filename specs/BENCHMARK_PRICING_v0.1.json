@@ -10,7 +10,7 @@
     "B6 pricing directly from coord config so this file becomes unnecessary."
   ],
   "_derivation": [
-    "Source values (phase4-coordinator/internal/config/config.go:528-537 + stats/rollup):",
+    "Source values (coordinator/internal/config/config.go:528-537 + stats/rollup):",
     "  rate_card.default.prompt_credits_per_mtok     = 500,000",
     "  rate_card.default.completion_credits_per_mtok = 1,000,000",
     "  global_multiplier                             = 1.0",

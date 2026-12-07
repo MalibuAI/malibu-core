@@ -3,7 +3,7 @@
 
 Enforces:
   - ADR-001 / ADR-002: Bans re-introduction of deleted duplicate helpers/paths
-    across phase4-coordinator and phase5-gateway, naming the canonical owner.
+    across coordinator and gateway, naming the canonical owner.
   - ADR-003: Validates golden/registry.json completeness (owner files, specs,
     broken configs, test files, E2E/fuzz entries, protected guard files all exist).
   - ADR-004:
@@ -59,55 +59,55 @@ BANNED_DUPLICATES: list[tuple[str, re.Pattern[str], str, str]] = [
         "withWalletSessionCORS",
         re.compile(r"\bfunc\s+\([^)]*\)\s+withWalletSessionCORS\b"),
         "ADR-001/ADR-002",
-        "Use canonical `(*Server).withCORSMethods` in phase5-gateway/internal/router/cors.go and delete `withWalletSessionCORS`.",
+        "Use canonical `(*Server).withCORSMethods` in gateway/internal/router/cors.go and delete `withWalletSessionCORS`.",
     ),
     (
         "githubAuthURL",
         re.compile(r"\bfunc\s+\([^)]*\)\s+githubAuthURL\b"),
         "ADR-001/ADR-002",
-        "Use canonical `auth.GitHubProvider.AuthURL` in phase5-gateway/internal/auth/oauth.go and delete `githubAuthURL`.",
+        "Use canonical `auth.GitHubProvider.AuthURL` in gateway/internal/auth/oauth.go and delete `githubAuthURL`.",
     ),
     (
         "bearerFromAuthorization",
         re.compile(r"\bfunc\s+bearerFromAuthorization\s*\("),
         "ADR-002",
-        "Use canonical `auth.ExtractBearerToken` in phase4-coordinator/internal/auth/tokens.go and delete `bearerFromAuthorization`.",
+        "Use canonical `auth.ExtractBearerToken` in coordinator/internal/auth/tokens.go and delete `bearerFromAuthorization`.",
     ),
     (
         "bearerFromRequest",
         re.compile(r"\bfunc\s+bearerFromRequest\s*\("),
         "ADR-002",
-        "Use canonical `auth.ExtractBearerToken` in phase4-coordinator/internal/auth/tokens.go and delete `bearerFromRequest`.",
+        "Use canonical `auth.ExtractBearerToken` in coordinator/internal/auth/tokens.go and delete `bearerFromRequest`.",
     ),
     (
         "bearerFromHeader",
         re.compile(r"\bfunc\s+bearerFromHeader\s*\("),
         "ADR-002",
-        "Use canonical `auth.ExtractBearerToken` in phase4-coordinator/internal/auth/tokens.go and delete `bearerFromHeader`.",
+        "Use canonical `auth.ExtractBearerToken` in coordinator/internal/auth/tokens.go and delete `bearerFromHeader`.",
     ),
     (
         "bearerToken",
         re.compile(r"\bfunc\s+bearerToken\s*\("),
         "ADR-002",
-        "Use canonical `auth.ExtractBearerToken` in phase4-coordinator/internal/auth/tokens.go and delete `bearerToken`.",
+        "Use canonical `auth.ExtractBearerToken` in coordinator/internal/auth/tokens.go and delete `bearerToken`.",
     ),
     (
         "isLowerHexToken",
         re.compile(r"\bfunc\s+isLowerHexToken\s*\("),
         "ADR-002",
-        "Use canonical `auth.IsProviderTokenShape` in phase4-coordinator/internal/auth/tokens.go and delete `isLowerHexToken`.",
+        "Use canonical `auth.IsProviderTokenShape` in coordinator/internal/auth/tokens.go and delete `isLowerHexToken`.",
     ),
     (
         "shardGroupProviderIDPattern",
         re.compile(r"\bvar\s+shardGroupProviderIDPattern\b"),
         "ADR-002",
-        "Use canonical `providerid.Validate` in phase4-coordinator/internal/providerid/providerid.go and delete `shardGroupProviderIDPattern`.",
+        "Use canonical `providerid.Validate` in coordinator/internal/providerid/providerid.go and delete `shardGroupProviderIDPattern`.",
     ),
     (
         "normalizeAddress",
         re.compile(r"\bfunc\s+normalizeAddress\s*\("),
         "ADR-002",
-        "Use canonical `payout.NormalizeAddress` in phase4-coordinator/internal/payout/eip55.go and delete `normalizeAddress`.",
+        "Use canonical `payout.NormalizeAddress` in coordinator/internal/payout/eip55.go and delete `normalizeAddress`.",
     ),
 ]
 
@@ -193,7 +193,7 @@ def check_repo(root: Path) -> list[str]:
     golden_test_files = collect_golden_test_files(registry)
 
     # 2. Ban duplicate helpers across Go services (ADR-001 / ADR-002)
-    for svc in ("phase4-coordinator", "phase5-gateway"):
+    for svc in ("coordinator", "gateway"):
         svc_dir = root / svc
         if not svc_dir.exists():
             continue
@@ -301,14 +301,14 @@ def check_repo(root: Path) -> list[str]:
                 "  Fix: add `- golden-paths` to `ci-required.needs` and `require_success \"golden-paths\"`."
             )
 
-    golangci_path = root / "phase4-coordinator" / ".golangci.yml"
+    golangci_path = root / "coordinator" / ".golangci.yml"
     if golangci_path.exists():
         gl_text = golangci_path.read_text(encoding="utf-8", errors="ignore")
         for req_linter in ("- depguard", "- forbidigo"):
             if req_linter not in gl_text:
                 findings.append(
-                    f"[ADR-004] phase4-coordinator/.golangci.yml is missing `{req_linter}`.\n"
-                    f"  Fix: restore `{req_linter}` in phase4-coordinator/.golangci.yml."
+                    f"[ADR-004] coordinator/.golangci.yml is missing `{req_linter}`.\n"
+                    f"  Fix: restore `{req_linter}` in coordinator/.golangci.yml."
                 )
 
     return findings

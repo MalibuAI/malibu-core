@@ -105,7 +105,7 @@ CATALOG_OPENROUTER_ROWS = (
     ("mlx-community/qwen2-vl-2b-instruct-4bit", "mlx-community/Qwen2-VL-2B-Instruct-4bit", "qwen/qwen2-vl-2b-instruct", False),
 )
 # Rows the gateway publishes on /v1/openrouter/models (mirrors
-# openRouterListings in phase5-gateway/internal/router/openrouter_models.go,
+# openRouterListings in gateway/internal/router/openrouter_models.go,
 # SPEC-006 §5.3.2). Live checks require these rows. Any other priced model
 # appears only while a provider serves it and may omit openrouter.slug.
 OPENROUTER_LISTED_MODEL_IDS = (

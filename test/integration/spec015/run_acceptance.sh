@@ -13,8 +13,8 @@ run() {
 # flags, so this runner no longer repeats them (#1920):
 #   cross-service receipt, v0.4 settlement and AC-14 omission tests
 #     -> integration (cross-service): go test -race -count=1 ./...
-#   gateway header policy -> phase5-gateway (go vet + test)
-#   coordinator receipt key lifecycle -> phase4-coordinator (go vet + test)
+#   gateway header policy -> gateway (go vet + test)
+#   coordinator receipt key lifecycle -> coordinator (go vet + test)
 #   Swift provider receipts and the AC-16 p95 bound -> phase3-binary (swift test)
 #   AC-15 nginx receipt buffers -> deploy tooling (check-deploy-config gate)
 # The manifest run below prints which job covers each AC.

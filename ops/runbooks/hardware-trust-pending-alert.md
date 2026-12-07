@@ -17,7 +17,7 @@ hardware_trust_waiting_new job_id=123 provider_id=mp-… reason=missing_trusted_
 BetterStack is **not** the live Pearl page path. Pearl pages via
 `macprovider-monitor` → Gmail (`/etc/macprovider/monitor.env`, timer every 3 min).
 
-`phase4-coordinator/dist/monitor/macprovider-monitor.py` polls
+`coordinator/dist/monitor/macprovider-monitor.py` polls
 `GET /admin/hardware-trust/waiting` with `OPERATOR_AUTH_POLICY_A` (or `_B`) and emails kind
 `hardware_trust` (not in the default mute list) when:
 
@@ -55,6 +55,6 @@ Pending state: **“Hardware verification pending — usually under an hour.”*
 ## Related
 
 - Issue #838 (fatal install path closed; wait remains)
-- `phase4-coordinator/internal/stats/hardwareverify/verify.go`
-- `phase4-coordinator/internal/ws/admin_hardware_trust.go`
+- `coordinator/internal/stats/hardwareverify/verify.go`
+- `coordinator/internal/ws/admin_hardware_trust.go`
 - `scripts/test-macprovider-monitor-hardware-trust.py`

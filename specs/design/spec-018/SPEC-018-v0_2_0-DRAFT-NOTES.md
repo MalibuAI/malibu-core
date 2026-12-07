@@ -36,13 +36,13 @@ Date: 2026-06-27
 - `phase3-binary/Sources/MacProviderCore/ChatCompletionRequest.swift:175` — current `ChatMessage` field-loss problem.
 - `phase3-binary/Sources/macprovider-cli/ModelRuntime.swift:374`, `:428`, `:513` — `request.messages.map { $0.mlxMessage }` replacement points.
 - `phase3-binary/Sources/macprovider-cli/PromptCanonicalizer.swift:5` and `:31` — receipt prompt canonicalization coverage for messages, `tool_call_id`, and `tool_calls`.
-- `phase4-coordinator/internal/buyer/server.go:1234` — coordinator request structs preserve `tool_call_id` and `tool_calls`.
-- `phase4-coordinator/internal/buyer/server.go:3089` — coordinator request validation area for v0.2 additions.
-- `phase4-coordinator/internal/buyer/server.go:2119` — `forwardWSStreaming` pass-through path.
-- `phase4-coordinator/internal/buyer/server.go:2279` — `forwardStreaming` pass-through path.
-- `phase4-coordinator/internal/buyer/server.go:2674` — current complete-JSON streaming validator that is incompatible with incremental fragments.
-- `phase4-coordinator/internal/buyer/billing_recorder.go:176` — existing zero-credit/FaultBreakerQualifying settlement path.
-- `phase4-coordinator/internal/billing/formula.go:112` — existing billing formula path.
+- `coordinator/internal/buyer/server.go:1234` — coordinator request structs preserve `tool_call_id` and `tool_calls`.
+- `coordinator/internal/buyer/server.go:3089` — coordinator request validation area for v0.2 additions.
+- `coordinator/internal/buyer/server.go:2119` — `forwardWSStreaming` pass-through path.
+- `coordinator/internal/buyer/server.go:2279` — `forwardStreaming` pass-through path.
+- `coordinator/internal/buyer/server.go:2674` — current complete-JSON streaming validator that is incompatible with incremental fragments.
+- `coordinator/internal/buyer/billing_recorder.go:176` — existing zero-credit/FaultBreakerQualifying settlement path.
+- `coordinator/internal/billing/formula.go:112` — existing billing formula path.
 
 ## Deferred references encoded
 

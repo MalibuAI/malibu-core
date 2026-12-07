@@ -49,10 +49,10 @@ could be reconciled only by an operator-triggered admin sweep.
 Validated with:
 
 ```bash
-cd phase5-gateway && go test -count=1 ./cmd/gateway -run 'TestRunSettlementReconcilerRunsImmediately|TestRunSettlementReconcilerRunsOnInterval|TestNewHTTPServerAppliesTimeouts'
-cd phase5-gateway && go test -count=1 ./internal/config -run 'TestSettlementReconcileDefaults|TestSettlementReconcileConfigValidation'
-cd phase5-gateway && go test -count=1 ./internal/router -run 'TestSPEC022GatewaySettlementReconcile|TestSPEC022GatewayStreamingSettlementTrailersControlBuyerDebit|TestSPEC022GatewayStreamingNonOKFinalityBoundsHold'
-cd phase4-coordinator && go test -count=1 ./internal/billing -run 'TestSPEC022|TestRequestSettlementFinality|TestSettlementReceiptPendingCanCloseWithValidReceiptBeforeDeadline|TestRecordMissingSettlementReceiptQuarantinesAfterDeadlineAndLateReceiptNoops'
+cd gateway && go test -count=1 ./cmd/gateway -run 'TestRunSettlementReconcilerRunsImmediately|TestRunSettlementReconcilerRunsOnInterval|TestNewHTTPServerAppliesTimeouts'
+cd gateway && go test -count=1 ./internal/config -run 'TestSettlementReconcileDefaults|TestSettlementReconcileConfigValidation'
+cd gateway && go test -count=1 ./internal/router -run 'TestSPEC022GatewaySettlementReconcile|TestSPEC022GatewayStreamingSettlementTrailersControlBuyerDebit|TestSPEC022GatewayStreamingNonOKFinalityBoundsHold'
+cd coordinator && go test -count=1 ./internal/billing -run 'TestSPEC022|TestRequestSettlementFinality|TestSettlementReceiptPendingCanCloseWithValidReceiptBeforeDeadline|TestRecordMissingSettlementReceiptQuarantinesAfterDeadlineAndLateReceiptNoops'
 ```
 
 ## Remaining gap

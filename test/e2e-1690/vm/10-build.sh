@@ -14,10 +14,10 @@ for side in old new; do
   log "build $side at $(git -C "$wt" describe --tags)"
   ( cd "$wt" && ALLOW_NON_RELEASE_COORDINATOR_BUILD=1 make build-linux ) >"$E2E_LOGS/build-$side.log" 2>&1 || { tail -30 "$E2E_LOGS/build-$side.log"; die "build $side failed"; }
   mkdir -p "$out"
-  cp "$wt"/phase4-coordinator/dist/*-linux-amd64 "$wt/phase5-gateway/dist/gateway-linux-amd64" "$out/"
+  cp "$wt"/coordinator/dist/*-linux-amd64 "$wt/gateway/dist/gateway-linux-amd64" "$out/"
   git -C "$wt" rev-parse HEAD >"$out/.commit"
   # build outputs are gitignored except the verifier (as on 1693); keep the tree clean
-  git -C "$wt" status --porcelain | grep -v '^?? phase4-coordinator/dist/stats-hardware-verifier-linux-amd64$' | grep . && die "build dirtied $side" || true
+  git -C "$wt" status --porcelain | grep -v '^?? coordinator/dist/stats-hardware-verifier-linux-amd64$' | grep . && die "build dirtied $side" || true
   log "built $side: $(sha256sum "$out/coordinator-linux-amd64" | cut -c1-16) gw $(sha256sum "$out/gateway-linux-amd64" | cut -c1-16)"
 done
 log "build tools"

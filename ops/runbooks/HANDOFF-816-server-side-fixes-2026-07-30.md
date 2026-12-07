@@ -8,8 +8,8 @@ Issue **#816** documents why a large/slow single-slot provider (Qwen3-Coder-30B)
 
 #816 lists three fixes. **This session ships the two server-side ones** (no fleet CLI release needed), deploys them to Pearl, parks the provider-CLI fix, then re-tests the 30B on Goose.
 
-1. **#817 — coordinator** (`phase4-coordinator`, Go): treat an in-flight request as implicit liveness — do NOT evict a provider on stale heartbeat while it has an active request on a slot.
-2. **#818 — gateway** (`phase5-gateway`, Go): make the `decode_idle` stream deadline adaptive to the model's expected tok/s instead of a flat timeout.
+1. **#817 — coordinator** (`coordinator`, Go): treat an in-flight request as implicit liveness — do NOT evict a provider on stale heartbeat while it has an active request on a slot.
+2. **#818 — gateway** (`gateway`, Go): make the `decode_idle` stream deadline adaptive to the model's expected tok/s instead of a flat timeout.
 3. **Release + deploy** both to Pearl (server-side; no CLI version, no fleet auto-update); close #817 and #818.
 4. **Park #819** (provider CLI, fix #1) — the root-cause fix, deferred to the next `macprovider-cli` release. Leave #816 (umbrella) + #819 open.
 5. **Re-test the 30B on Goose** end-to-end.
@@ -29,14 +29,14 @@ Issue **#816** documents why a large/slow single-slot provider (Qwen3-Coder-30B)
 
 ## Fix #2 — coordinator: in-flight = liveness
 **Goal:** the coordinator must not drop a provider from the routable set (or mark it degraded/unavailable) for a stale heartbeat **while it has ≥1 active in-flight request on a slot**. A provider mid-inference is alive.
-**Where to look** (grep `phase4-coordinator`): heartbeat-staleness detection + the routing candidate filter that excludes stale/unready providers (`heartbeat`, `stale`, `routing_decision`, `candidate_count_before_filters`, provider readiness/eviction state). The coordinator already receives `slots_free`/`slots_total` in heartbeats — reconcile with active-request tracking.
+**Where to look** (grep `coordinator`): heartbeat-staleness detection + the routing candidate filter that excludes stale/unready providers (`heartbeat`, `stale`, `routing_decision`, `candidate_count_before_filters`, provider readiness/eviction state). The coordinator already receives `slots_free`/`slots_total` in heartbeats — reconcile with active-request tracking.
 **Design:** while the provider has an active/assigned request (`slots_busy > 0`), suppress stale-heartbeat eviction; optionally scale the threshold by the model's expected per-token latency. **Keep genuine dead-provider detection intact** — an *idle* provider with a stale heartbeat should still be evicted.
 **Tests:** provider with in-flight request + stale heartbeat stays routable; idle provider + stale heartbeat gets evicted.
 **Acceptance:** no eviction / no `no_provider` for a provider that is actively decoding.
 
 ## Fix #3 — gateway: adaptive decode_idle
 **Goal:** the gateway's inter-token (`decode_idle`) deadline should adapt to the served model's expected decode rate, not a flat value a slow 30B trips.
-**Where to look** (grep `phase5-gateway`): `decode_idle`, `deadline_phase`, the streaming-proxy inter-chunk/idle timeout.
+**Where to look** (grep `gateway`): `decode_idle`, `deadline_phase`, the streaming-proxy inter-chunk/idle timeout.
 **Design:** derive the idle deadline from a per-model expected tok/s (or per-model-class config) with a sane floor/ceiling. **Do not remove the protection** — a genuinely hung provider must still be cut.
 **Tests:** a slow-but-steady stream (multi-second gaps within the model's expected range) is NOT aborted; a truly idle stream still hits the deadline.
 **Acceptance:** a warm 30B stream completes through the gateway without a false `decode_idle` abort.

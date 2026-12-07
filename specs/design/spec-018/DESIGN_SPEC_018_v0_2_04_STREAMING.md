@@ -62,7 +62,7 @@ Prompt-echo detection requires comparing emitted markup against input prompt. In
 
 ### 5. Coordinator pass-through
 
-The coordinator currently has streaming relay logic (`phase4-coordinator/internal/buyer/server.go` streaming path). Does it need changes to handle the new chunked tool-call deltas? Identify the pass-through code path. Does §6 request-side pass-through (AC-24 v0.1.5) need a streaming-side analogue?
+The coordinator currently has streaming relay logic (`coordinator/internal/buyer/server.go` streaming path). Does it need changes to handle the new chunked tool-call deltas? Identify the pass-through code path. Does §6 request-side pass-through (AC-24 v0.1.5) need a streaming-side analogue?
 
 ### 6. AC-23 forward-compat regression test extension
 

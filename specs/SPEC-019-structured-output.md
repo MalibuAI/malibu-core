@@ -65,7 +65,7 @@ structured streaming before inference
 (`phase3-binary/Sources/macprovider-cli/HTTPServer.swift:220`,
 `phase3-binary/Sources/macprovider-cli/HTTPServer.swift:455-474`), and the
 coordinator mirrors the `stream:true` rejects
-(`phase4-coordinator/internal/buyer/server.go:3676-3687`). The current
+(`coordinator/internal/buyer/server.go:3676-3687`). The current
 streaming provider emits OpenAI-style SSE content deltas and terminates success
 with `data: [DONE]`
 (`phase3-binary/Sources/macprovider-cli/HTTPServer.swift:520-587`,
@@ -83,10 +83,10 @@ streaming path currently returns an unvalidated final `CompletionResult`
 schema subset reject helper rejects all unknown keywords at provider and
 coordinator boundaries
 (`phase3-binary/Sources/MacProviderCore/JSONSchemaValidator.swift:65-67`,
-`phase4-coordinator/internal/buyer/server.go:3738-3742`), and current
+`coordinator/internal/buyer/server.go:3738-3742`), and current
 coordinator tests still include `minimum`, `maximum`, `multipleOf`, and
 `$schema` in the rejected-keyword fixture
-(`phase4-coordinator/internal/buyer/structured_output_validation_test.go:80-85`).
+(`coordinator/internal/buyer/structured_output_validation_test.go:80-85`).
 
 ## 1. Buyer-visible contract
 
@@ -264,7 +264,7 @@ current v0.1 reject sites are the provider pre-stream gate
 (`phase3-binary/Sources/macprovider-cli/HTTPServer.swift:220`,
 `phase3-binary/Sources/macprovider-cli/HTTPServer.swift:455-474`) and the
 coordinator pre-dispatch gate
-(`phase4-coordinator/internal/buyer/server.go:3676-3687`).
+(`coordinator/internal/buyer/server.go:3676-3687`).
 
 Tools interaction: when both `tools` and `response_format.type ==
 "json_schema"` are supplied, tool calls take precedence after inference. If the
@@ -432,7 +432,7 @@ content deltas. End-of-stream validation runs over the concatenated assistant
 content buffer before success is finalized. Fail condition: either current
 v0.1 reject code remains active
 (`phase3-binary/Sources/macprovider-cli/HTTPServer.swift:455-474`,
-`phase4-coordinator/internal/buyer/server.go:3676-3687`), or the provider
+`coordinator/internal/buyer/server.go:3676-3687`), or the provider
 skips structured validation on the final streaming buffer.
 
 AC-V2-2. `response_format: {"type":"json_object"}` with `stream:true` returns
@@ -464,17 +464,17 @@ coordinator, and gateway behavior MUST each be enforced by a fixture or unit
 test. This leverages the existing provider WS status allow-list precedent at
 `phase3-binary/Sources/macprovider-cli/InferenceRelay.swift:529`, the
 coordinator writer site at
-`phase4-coordinator/internal/buyer/server.go:5150-5170`, and the affected
+`coordinator/internal/buyer/server.go:5150-5170`, and the affected
 gateway normalization site at
-`phase5-gateway/internal/router/chat_proxy.go:482-557`, the full
+`gateway/internal/router/chat_proxy.go:482-557`, the full
 `forwardLine` closure, and the gateway positive-settlement site at
-`phase5-gateway/internal/router/chat_proxy.go:625-629`
+`gateway/internal/router/chat_proxy.go:625-629`
 (`settleReported("ok")` and `settleAfterCommit(..., "ok", ...)`). Test:
 gateway MUST emit no `usage_events` row with `outcome:"ok"` for a stream whose
 terminal SSE frame carries `error.code` in `{malformed_json_response,
 json_schema_validation_failed}`. The gateway MUST also NOT remap the terminal
 frame to `stream_malformed` via the `!hasChoices` parse branch at
-`phase5-gateway/internal/router/chat_proxy.go:533`.
+`gateway/internal/router/chat_proxy.go:533`.
 
 AC-V2-4. A streaming output whose concatenated content is valid JSON matching
 `response_format.json_schema.schema` reaches the normal `data: [DONE]`
@@ -549,7 +549,7 @@ gateway-side ok / positive settlement path.
 generation when no buyer-visible content delta is emitted for N seconds (N
 deferred to v0.2.x). On idle breach: end-of-stream validation runs on the
 buffer-as-of-close; the streaming SSE `provider_timeout` emit path at
-`phase4-coordinator/internal/buyer/server.go:2386` carries the terminal frame;
+`coordinator/internal/buyer/server.go:2386` carries the terminal frame;
 settlement is `FaultBreakerQualifying`.
 
 **Idle vs wall-clock:** both authorities own independent watchers. Either may
@@ -561,9 +561,9 @@ watcher; the gateway IMPL MUST route SPEC-019 streaming wall-clock timeouts
 through `provider_timeout` + skip ok/positive settlement (not through
 `provider_disconnected` / `stream_truncated`). The existing 300s
 upstream-request timeout site is
-`phase5-gateway/internal/router/chat_proxy.go:225`; the current
+`gateway/internal/router/chat_proxy.go:225`; the current
 `provider_disconnected` / `stream_truncated` path at
-`phase5-gateway/internal/router/chat_proxy.go:592-614` MUST NOT classify
+`gateway/internal/router/chat_proxy.go:592-614` MUST NOT classify
 SPEC-019 streaming structured-output timeouts. The fixture set MUST include
 streams that hit provider idle timeout and wall-clock deadline. Fail condition:
 coordinator WS deadline, generic gateway read timeout classification, or an
@@ -587,7 +587,7 @@ on `number` and `integer` schema nodes. The pre-inference
 the output validator still enforces the constraints on decoded model output.
 Fail condition: the current unknown-keyword reject path
 (`phase3-binary/Sources/MacProviderCore/JSONSchemaValidator.swift:65-67`,
-`phase4-coordinator/internal/buyer/server.go:3738-3742`) still rejects any of
+`coordinator/internal/buyer/server.go:3738-3742`) still rejects any of
 the three keywords.
 
 AC-V2-10a. Numeric-bound type gate: any of `minimum`, `maximum`, or
@@ -612,7 +612,7 @@ cover each invalid case at both provider and coordinator.
 Per RFC 8259 §6, the JSON `number` production excludes the literals `NaN`,
 `Infinity`, `+Infinity`, and `-Infinity`. All four are not valid JSON tokens, so
 the **request-body JSON parser** at the coordinator
-(`phase4-coordinator/internal/buyer/server.go:3467-3471`) and at the provider
+(`coordinator/internal/buyer/server.go:3467-3471`) and at the provider
 (`phase3-binary/Sources/MacProviderCore/ChatCompletionRequest.swift:22-27`)
 rejects them BEFORE schema validation runs. The buyer-visible envelope for
 these four literals MUST be HTTP 400 `invalid_json` (the standard request-body
@@ -735,9 +735,9 @@ AC-26. Money-path proof: `malformed_json_response` and
 `json_schema_validation_failed` produce `FaultBreakerQualifying` request-log
 rows and zero provider-positive credits. The billing recorder normalizes empty
 fault flags only when none is provided
-(`phase4-coordinator/internal/buyer/billing_recorder.go:192-194`), and the
+(`coordinator/internal/buyer/billing_recorder.go:192-194`), and the
 billing formula returns before positive-credit calculation for
-`FaultBreakerQualifying` (`phase4-coordinator/internal/billing/formula.go:112-114`).
+`FaultBreakerQualifying` (`coordinator/internal/billing/formula.go:112-114`).
 Order-of-operations regression test: no success receipt row, no sticky success
 write, and no positive billing row exist when post-hoc validation fails.
 Validator exceptions, resource-limit aborts, and recursion overflow MUST be
@@ -750,14 +750,14 @@ AC-27. Coordinator validation parity: coordinator request validation extends
 the current `response_format.type` allow-list from `text|json_object` to
 `text|json_object|json_schema` and enforces the same `16_384` schema cap and
 32-level schema-depth cap before dispatch
-(`phase4-coordinator/internal/buyer/server.go:3608-3615`, current
+(`coordinator/internal/buyer/server.go:3608-3615`, current
 `response_format.type` validation).
 
 AC-28. Gateway pass-through remains byte-preserving for request bodies. The
 gateway may parse enough to enforce existing quota and stream routing, but it
 MUST forward the original request bytes to the coordinator as it does today
-(`phase5-gateway/internal/router/chat_proxy.go:102-117`, inbound body read;
-`phase5-gateway/internal/router/chat_proxy.go:217-224`, coordinator request
+(`gateway/internal/router/chat_proxy.go:102-117`, inbound body read;
+`gateway/internal/router/chat_proxy.go:217-224`, coordinator request
 construction from `bytes.NewReader(body)`).
 
 AC-28a. `Content-Encoding` reject fixture: a request whose
@@ -1150,7 +1150,7 @@ delta is emitted for N seconds, where N is deferred to a future v0.2.x, the
 provider MUST close upstream generation, run end-of-stream validation over the
 post-stop-token-filter concatenated `content` buffer as of close, and emit a
 terminal SSE error frame through the streaming `provider_timeout` path
-(`phase4-coordinator/internal/buyer/server.go:2386`). Settlement is
+(`coordinator/internal/buyer/server.go:2386`). Settlement is
 `FaultBreakerQualifying`.
 
 The gateway owns the wall-clock watcher: the streaming structured-output request
@@ -1165,7 +1165,7 @@ code (SPEC-006 §17.5 defines `provider_timeout`,
 gateway-side ok / positive settlement path. The gateway IMPL MUST route
 SPEC-019 streaming wall-clock timeouts through `provider_timeout`, not through
 the `provider_disconnected` / `stream_truncated` path currently associated with
-the gateway timeout surface (`phase5-gateway/internal/router/chat_proxy.go:225`,
+the gateway timeout surface (`gateway/internal/router/chat_proxy.go:225`,
 `:592-614`). Either timeout authority may fire first; whichever fires first
 produces the buyer-visible terminal frame, and the other authority MUST observe
 the closed stream and not fire a second time. Coordinator WS deadlines and
@@ -1210,7 +1210,7 @@ history. `malformed_json_response` and `json_schema_validation_failed` are valid
 HTTP and terminal-SSE error-envelope codes in v0.2. The coordinator retryability
 table currently marks the two streaming reject codes false and the two
 post-inference structured-output codes retryable
-(`phase4-coordinator/internal/buyer/server.go:59-73`); v0.2 removes the former
+(`coordinator/internal/buyer/server.go:59-73`); v0.2 removes the former
 from active request validation while preserving the latter. v0.2.3 streaming
 idle and wall-clock timeout breaches reuse existing `provider_timeout`; SPEC-006
 §17.5 / `specs/SPEC-006-buyer-api.md:2605` is cited only as the
@@ -1303,7 +1303,7 @@ over-cap output.
 
 Coordinator request validation currently accepts `response_format.type` only if
 empty, `text`, or `json_object`
-(`phase4-coordinator/internal/buyer/server.go:3608-3615`, current allow-list).
+(`coordinator/internal/buyer/server.go:3608-3615`, current allow-list).
 SPEC-019 v0.1.0 extends the allow-list to `json_schema` and adds
 defense-in-depth validation for:
 
@@ -1321,7 +1321,7 @@ defense-in-depth validation for:
 v0.2, coordinator request validation MUST NOT reject `stream:true` solely
 because `response_format` is `json_schema` or `json_object`; the current
 coordinator reject branches at
-`phase4-coordinator/internal/buyer/server.go:3676-3687` are removed for v0.2.
+`coordinator/internal/buyer/server.go:3676-3687` are removed for v0.2.
 Coordinator validation still enforces the §3 schema subset before dispatch.
 End-of-stream structured-output validation then runs with the same semantics as
 the non-streaming path.
@@ -1332,8 +1332,8 @@ the buyer's `response_format` field through provider dispatch.
 Gateway behavior remains pass-through. The gateway currently reads the inbound
 body, parses only the minimal `chatRequest` fields for quota and stream routing,
 then creates the upstream coordinator request from the original `body`
-(`phase5-gateway/internal/router/chat_proxy.go:102-117`, inbound body read;
-`phase5-gateway/internal/router/chat_proxy.go:217`, upstream request build from
+(`gateway/internal/router/chat_proxy.go:102-117`, inbound body read;
+`gateway/internal/router/chat_proxy.go:217`, upstream request build from
 `bytes.NewReader(body)`). SPEC-019 adds no gateway schema parser and no new
 endpoint.
 
@@ -1348,7 +1348,7 @@ omitted `Content-Encoding` are accepted. All other values (`gzip`,
 header; compressed request bodies are deferred to v0.2 per §10.").
 This sidesteps three problems with transparent decompression in v0.1.0:
 (a) current gateway `parseChatRequest` reads `r.Body` directly without
-`gzip.NewReader` (cite `phase5-gateway/internal/router/chat_proxy.go:102-117`);
+`gzip.NewReader` (cite `gateway/internal/router/chat_proxy.go:102-117`);
 (b) decompressed-byte caps would need a second tier of
 limits; (c) gateway, coordinator, and provider would need identical
 decompression semantics to preserve the `json_schema.schema` byte cap
@@ -1361,7 +1361,7 @@ content-coding gate.
 **Settlement double-attribution prevention**: for the gateway-passed-through
 detail codes `malformed_json_response` and `json_schema_validation_failed`, the
 gateway MUST NOT invoke `settleBeforeResponse`
-(`phase5-gateway/internal/router/chat_proxy.go` — grep for current line) on
+(`gateway/internal/router/chat_proxy.go` — grep for current line) on
 these specific codes. These are downstream `FaultBreakerQualifying` outcomes
 already settled by the coordinator; a second gateway-side settle would
 double-debit the buyer.
@@ -1373,10 +1373,10 @@ normalization to `api_error` / `upstream_provider_error`) to add
 gateway-pass-through detail-code allow-list. Other 502 codes from the provider
 continue to normalize to `api_error` / `upstream_provider_error` per SPEC-006.
 The current gateway normalization paths are
-`phase5-gateway/internal/router/chat_proxy.go:317-327`, non-OK coordinator
-response normalization, `phase5-gateway/internal/router/chat_proxy.go:593-599`,
+`gateway/internal/router/chat_proxy.go:317-327`, non-OK coordinator
+response normalization, `gateway/internal/router/chat_proxy.go:593-599`,
 receipt-eligible provider error pass-through helper, and
-`phase5-gateway/internal/router/chat_proxy.go:601-607`,
+`gateway/internal/router/chat_proxy.go:601-607`,
 `isNullUsageProviderError` predicate.
 
 **v0.2 streaming pass-through allow-list amendment**: SPEC-006 gateway
@@ -1396,9 +1396,9 @@ by SPEC-018 v0.2.10 §10d.0. The gateway MUST recognize these terminal SSE error
 frames as final structured-output failures, forward them verbatim through
 `[DONE]`, and skip gateway-side positive / ok settlement. The affected gateway
 normalization site is the full `forwardLine` closure at
-`phase5-gateway/internal/router/chat_proxy.go:482-557`; the positive-settlement
+`gateway/internal/router/chat_proxy.go:482-557`; the positive-settlement
 site that MUST be skipped after forwarding these terminal SSE error frames is
-`phase5-gateway/internal/router/chat_proxy.go:625-629`.
+`gateway/internal/router/chat_proxy.go:625-629`.
 
 These v0.2 terminal SSE error frames inherit the SHAPE and POSITION clauses
 of SPEC-006 §17.7.1 (#232): the envelope MUST be a standalone data frame
@@ -1431,12 +1431,12 @@ requirement leverages the existing WS end-status allow-list precedent at
 Coordinator terminal v0.2 SSE error frames for SPEC-019 streaming validation
 failure MUST populate `request_id` and `settlement_ran:true`. The writer site
 requiring SPEC-019-specific handling is
-`phase4-coordinator/internal/buyer/server.go:5150-5170`. The coordinator
+`coordinator/internal/buyer/server.go:5150-5170`. The coordinator
 already recognizes those two codes as SPEC-019 provider detail codes
-(`phase4-coordinator/internal/buyer/server.go:4944-4955`) and has an
+(`coordinator/internal/buyer/server.go:4944-4955`) and has an
 OpenAI-style SSE error writer with the required minimum fields for terminal
 streaming errors
-(`phase4-coordinator/internal/buyer/server.go:5150-5170`).
+(`coordinator/internal/buyer/server.go:5150-5170`).
 
 Streaming auto-downgrade reuses SPEC-018 v0.2.10 §10d.4 per-(buyer, provider)
 attribution and recovery: malformed streams from one buyer to one provider MUST
@@ -1453,9 +1453,9 @@ zero provider-positive credits.
 
 The coordinator billing path already accepts a fault flag and only fills
 `FaultNone` when the flag is empty
-(`phase4-coordinator/internal/buyer/billing_recorder.go:192-194`). The billing
+(`coordinator/internal/buyer/billing_recorder.go:192-194`). The billing
 formula returns immediately when `row.FaultFlag == FaultBreakerQualifying`
-(`phase4-coordinator/internal/billing/formula.go:112-114`), before positive
+(`coordinator/internal/billing/formula.go:112-114`), before positive
 credit calculation. SPEC-019 uses those existing paths.
 
 Pre-inference request-validation failures such as `json_schema_missing_name`,
@@ -1471,10 +1471,10 @@ recorded as `FaultBreakerQualifying` and settle zero provider-positive credits,
 the same posture as v0.1 non-streaming `malformed_json_response` and
 `json_schema_validation_failed`. The billing recorder preserves an explicit
 fault flag and only normalizes an empty flag to `FaultNone`
-(`phase4-coordinator/internal/buyer/billing_recorder.go:192-208`), and the
+(`coordinator/internal/buyer/billing_recorder.go:192-208`), and the
 billing formula returns before positive-credit calculation for
 `FaultBreakerQualifying`
-(`phase4-coordinator/internal/billing/formula.go:112-114`). For v0.2,
+(`coordinator/internal/billing/formula.go:112-114`). For v0.2,
 `streaming_json_schema_unsupported` and `streaming_json_object_unsupported` are
 not pre-inference failure modes because structured streaming is accepted.
 Provider-to-coordinator WS terminal validation failure MUST carry
@@ -1487,13 +1487,13 @@ coordinator terminal SSE writer MUST include `request_id` and
 (`writeProviderStructuredOutputError`) — so a buyer sees the identical
 `retryable` verdict for the same terminal outcome on both transports (runbook
 item 20: `writeSSEErrorWithRetryable` at
-`phase4-coordinator/internal/buyer/server.go`). The gateway MUST treat terminal SSE error frames with
+`coordinator/internal/buyer/server.go`). The gateway MUST treat terminal SSE error frames with
 `error.code` in `{malformed_json_response, json_schema_validation_failed}` as
 final structured-output failures, forward them verbatim through `[DONE]`, and
 skip gateway-side positive / ok settlement; it MUST NOT remap them to
 `stream_malformed` or any other code. In particular, the gateway-side
 `settleReported("ok")` / `settleAfterCommit(..., "ok", ...)` positive-settle
-site at `phase5-gateway/internal/router/chat_proxy.go:625-629` MUST be skipped
+site at `gateway/internal/router/chat_proxy.go:625-629` MUST be skipped
 after forwarding a terminal SSE error frame with `error.code` in
 `{malformed_json_response, json_schema_validation_failed}`. Streaming idle
 timeout, wall-clock timeout, and
@@ -1625,7 +1625,7 @@ first-byte-of-request with a 300s value that matches `coordinator_request_second
 by convention, and requires terminal SSE `provider_timeout`,
 `FaultBreakerQualifying`, zero provider-positive credits, and no gateway
 ok/positive settlement on breach. It also corrects the streaming
-`provider_timeout` citation to `phase4-coordinator/internal/buyer/server.go:2386`
+`provider_timeout` citation to `coordinator/internal/buyer/server.go:2386`
 and the SPEC-006 definition cite to §17.5 /
 `specs/SPEC-006-buyer-api.md:2605`; and it corrects AC-V2-10b so NaN /
 Infinity request-body tokens assert HTTP 400 `invalid_json`, while non-numeric
@@ -1709,7 +1709,7 @@ v0.2 audit lanes should additionally probe:
     changed in a future v0.2.x.
 16. v0.1.5 LOCKED retryable drift for `response_byte_cap_exceeded`: §5
     error-code table marks `retryable: true`, but IMPL
-    `phase4-coordinator/internal/buyer/server.go:56` marks `false`. This is
+    `coordinator/internal/buyer/server.go:56` marks `false`. This is
     pre-existing v0.1.5 LOCKED drift and out of v0.2 amendment scope. AC-V2-9b
     does not explicitly bind retryable and inherits IMPL semantics. Reconcile
     in v0.3.
@@ -1779,7 +1779,7 @@ adds no HTTP endpoint.
   documented asymmetry (SPEC-006 §5.2 "Known carried items" (2)): the
   streaming synthesis path was defaulting to the static `spec018Retryable`
   classification and dropping the override. Landed WITH the code fix
-  (`writeSSEErrorWithRetryable`, `phase4-coordinator/internal/buyer/server.go`)
+  (`writeSSEErrorWithRetryable`, `coordinator/internal/buyer/server.go`)
   under a codex 3-lane 0 C/H/M audit. Normative clarification only — no
   change to the v0.2.4 grammar, caps, money-path, or error-code table.
 

@@ -37,7 +37,7 @@ class TestGoldenGuards(unittest.TestCase):
                 "python3",
                 "scripts/golden/check_drift_lock.py",
                 "--changed-files",
-                "phase4-coordinator/internal/payout/eip55.go",
+                "coordinator/internal/payout/eip55.go",
             ],
             cwd=str(REPO_ROOT),
             capture_output=True,
@@ -53,7 +53,7 @@ class TestGoldenGuards(unittest.TestCase):
                 "python3",
                 "scripts/golden/check_drift_lock.py",
                 "--changed-files",
-                "phase4-coordinator/internal/payout/eip55.go",
+                "coordinator/internal/payout/eip55.go",
                 "golden/specs/provider-payouts.spec.json",
             ],
             cwd=str(REPO_ROOT),
@@ -105,7 +105,7 @@ class TestGoldenGuards(unittest.TestCase):
                 "golden/registry.json",
                 "golden/drift-lock.json",
                 ".github/workflows/ci.yml",
-                "phase4-coordinator/.golangci.yml",
+                "coordinator/.golangci.yml",
                 "Makefile",
                 "scripts/golden/verify_specs.py",
                 "scripts/golden/check_drift_lock.py",
@@ -145,7 +145,7 @@ class TestGoldenGuards(unittest.TestCase):
             self.assertEqual(lint_guards.check_repo(root), [])
 
             # 1. Inject banned duplicate helper (ADR-002)
-            dup_file = root / "phase4-coordinator/internal/payout/addresses.go"
+            dup_file = root / "coordinator/internal/payout/addresses.go"
             dup_file.write_text("package payout\nfunc bearerFromHeader(h string) string { return h }\n", encoding="utf-8")
             findings = lint_guards.check_repo(root)
             self.assertTrue(any("bearerFromHeader" in f and "ADR-002" in f for f in findings), findings)

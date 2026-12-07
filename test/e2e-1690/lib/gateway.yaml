@@ -1,4 +1,4 @@
-# #1690 e2e gateway config (fake-Pearl VM), from the #1693 harness. Shape of phase5-gateway/gateway.yaml.example;
+# #1690 e2e gateway config (fake-Pearl VM), from the #1693 harness. Shape of gateway/gateway.yaml.example;
 # secrets via /etc/macprovider/gateway.env; GitHub OAuth off (no network IdP).
 listen:
   bind_address: 127.0.0.1

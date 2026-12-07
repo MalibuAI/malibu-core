@@ -377,15 +377,15 @@ to buyers.
 
 The machine-readable mapping is in `CONFORMANCE.json`.
 
-- Stake ledger and source: `phase4-coordinator/internal/rewards/stake.go`,
+- Stake ledger and source: `coordinator/internal/rewards/stake.go`,
   Postgres migration `032_malibu_stake_ledger`.
 - Allowance store, refresh, admission, splits, self-dealing:
-  `phase4-coordinator/internal/billing/allowance*.go`.
-- Coordinator internal API: `phase4-coordinator/internal/stakeallowance/`.
+  `coordinator/internal/billing/allowance*.go`.
+- Coordinator internal API: `coordinator/internal/stakeallowance/`.
 - Coordinator chat-hop admission and close:
-  `phase4-coordinator/internal/buyer/allowance_hook.go`.
+  `coordinator/internal/buyer/allowance_hook.go`.
 - Gateway allowance headers, quota exclusion, and `/v1/stake` proxy:
-  `phase5-gateway/internal/router/stake_allowance.go` and the SQLite store.
+  `gateway/internal/router/stake_allowance.go` and the SQLite store.
 - Integration journey: `test/integration/stake_allowance_integration_test.go`.
 
 The physical journey (one account stakes, receives an allowance, and spends it

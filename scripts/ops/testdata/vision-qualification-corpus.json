@@ -1,5 +1,5 @@
 {
- "_comment": "routing.vision_qualifications parity corpus: phase4-coordinator/internal/config vision_qualification_parity_test.go checks go_valid against Config.Validate; scripts/tests/test_pearl_cli_config.py checks ops_valid against scripts/ops/lib/pearl-cli-config.py vq_validate and that ops_valid implies go_valid. Provider ids are synthetic.",
+ "_comment": "routing.vision_qualifications parity corpus: coordinator/internal/config vision_qualification_parity_test.go checks go_valid against Config.Validate; scripts/tests/test_pearl_cli_config.py checks ops_valid against scripts/ops/lib/pearl-cli-config.py vq_validate and that ops_valid implies go_valid. Provider ids are synthetic.",
  "cases": [
   {
    "go_valid": true,

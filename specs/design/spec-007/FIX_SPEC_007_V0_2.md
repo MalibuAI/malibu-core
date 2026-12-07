@@ -4,7 +4,7 @@
 
 You are revising the SPEC-007 explorer corpus from v0.1 to v0.2. A read-only audit surfaced 3 blockers and 12 majors. Your job is to land the 3 blockers and 2 highest-impact majors with concrete normative edits to the spec files (and one cross-spec edit to SPEC-005). After your pass, SPEC-007 v0.2 MUST be implementable without further open questions in the touched areas.
 
-This task is **spec editing only**. Do NOT modify code under `phase4-coordinator/`, `phase5-gateway/`, or anywhere else. Code follow-up tickets are recorded in the spec, not executed.
+This task is **spec editing only**. Do NOT modify code under `coordinator/`, `gateway/`, or anywhere else. Code follow-up tickets are recorded in the spec, not executed.
 
 ## Repo orientation
 
@@ -16,11 +16,11 @@ This task is **spec editing only**. Do NOT modify code under `phase4-coordinator
   - `specs/SPEC-007-operator-decisions.md` — add D15 (gateway bearer model).
   - `specs/SPEC-005-billing.md` — rename "SPEC-007 consumer contract" surface.
 - Files you will read for grounding (do NOT edit):
-  - `phase4-coordinator/internal/config/config.go` (lines 141–205) — confirms coordinator has no `env:` resolver.
-  - `phase5-gateway/internal/config/config.go` (lines 193–205) — gateway `resolveEnvValue`.
-  - `phase5-gateway/internal/router/server.go` (lines 128–131, 1898–1904) — existing gateway `/admin/*` auth model.
-  - `phase5-gateway/internal/storage/sqlite/migrate.go` (line 75) — `token_source` CHECK enum.
-  - `phase4-coordinator/internal/auth/tokens.go` (lines 73–83) — `provider_tokens` schema.
+  - `coordinator/internal/config/config.go` (lines 141–205) — confirms coordinator has no `env:` resolver.
+  - `gateway/internal/config/config.go` (lines 193–205) — gateway `resolveEnvValue`.
+  - `gateway/internal/router/server.go` (lines 128–131, 1898–1904) — existing gateway `/admin/*` auth model.
+  - `gateway/internal/storage/sqlite/migrate.go` (line 75) — `token_source` CHECK enum.
+  - `coordinator/internal/auth/tokens.go` (lines 73–83) — `provider_tokens` schema.
 
 ## House style for spec edits
 
@@ -44,7 +44,7 @@ Rationale to write into the spec: D3 already specified bearer reuse; an env-reso
 Edits required:
 - `specs/SPEC-007-explorer.md` §13.1 config block: remove `bearer_env` field.
 - `specs/SPEC-007-explorer.md` §13.4: replace the entire `explorer.bearer_env` subsection with a one-paragraph "Bearer source" subsection stating the explorer reuses `auth.operator_key` verbatim; if the operator wants env-only secret management, a separate (future) coordinator config-resolver work item will land it.
-- `specs/SPEC-007-explorer.md` §17 out-of-scope: add a bullet "Coordinator `env:` value resolution for `auth.operator_key`. SPEC-007 v0.2 does not require it; a future infra ticket will add it to `phase4-coordinator/internal/config/config.go` mirroring the existing gateway pattern."
+- `specs/SPEC-007-explorer.md` §17 out-of-scope: add a bullet "Coordinator `env:` value resolution for `auth.operator_key`. SPEC-007 v0.2 does not require it; a future infra ticket will add it to `coordinator/internal/config/config.go` mirroring the existing gateway pattern."
 - `specs/SPEC-007-explorer.md` §18 open questions: remove OQ-2.
 
 ### Decision 2 — SPEC-005 "SPEC-007 consumer contract" rename (resolves B-2, OQ-1)
@@ -68,12 +68,12 @@ Edits required (in `specs/SPEC-007-explorer.md`):
 
 ### Decision 3 — Gateway explorer bearer model (resolves B-3)
 
-**Decision**: Drop the distinct-secret invariant. `GATEWAY_EXPLORER_BEARER` defaults to and SHOULD equal `coordinator.operator_key`. The gateway explorer routes reuse the existing `operatorAuthorized` path in `phase5-gateway/internal/router/server.go:1899`. AC-3 is rewritten to verify the explorer routes accept the coordinator operator bearer (consistent with the rest of `/admin/*`).
+**Decision**: Drop the distinct-secret invariant. `GATEWAY_EXPLORER_BEARER` defaults to and SHOULD equal `coordinator.operator_key`. The gateway explorer routes reuse the existing `operatorAuthorized` path in `gateway/internal/router/server.go:1899`. AC-3 is rewritten to verify the explorer routes accept the coordinator operator bearer (consistent with the rest of `/admin/*`).
 
 Rationale to write: §10.5 already excludes "Compromised coordinator host" from the threat model. The split-secret design only matters under that excluded threat. The existing gateway `/admin/*` surface uses the shared key; introducing a divergence for explorer-only routes is undermotivated and would require AC-3 to refuse configurations that work today.
 
 Edits required (in `specs/SPEC-007-explorer.md`):
-- §10.2: rewrite to state "The gateway `/admin/explorer/*` routes MUST authenticate the caller with the same bearer model used by the rest of `phase5-gateway/internal/router/server.go` `/admin/*` routes: `Authorization: Bearer <coordinator.operator_key>`. No distinct gateway-only secret is introduced in v0.2."
+- §10.2: rewrite to state "The gateway `/admin/explorer/*` routes MUST authenticate the caller with the same bearer model used by the rest of `gateway/internal/router/server.go` `/admin/*` routes: `Authorization: Bearer <coordinator.operator_key>`. No distinct gateway-only secret is introduced in v0.2."
 - Remove every reference to `GATEWAY_EXPLORER_BEARER` as a distinct env var. If any §13 config knob mentions it, delete it.
 - AC-3 (around the auth-startup block in §15): rewrite to "Verify gateway `/admin/explorer/*` routes return 401 when called with a bogus bearer and 200 when called with `coordinator.operator_key`. Verify startup does NOT fail when `coordinator.operator_key` is the only configured admin secret."
 - §17 out-of-scope: add a bullet "Migrating gateway `/admin/*` routes to a gateway-side bearer distinct from the coordinator operator key. A future spec MAY introduce that separation across all gateway admin endpoints; SPEC-007 v0.2 reuses the existing shared-key model."
@@ -112,7 +112,7 @@ Edits required (in `specs/SPEC-007-explorer.md`):
 Land only the 5 decisions above plus the three change-log entries (one per spec file edited) and the new D15 operator decision. Do NOT touch:
 - M-3 through M-12 from the audit (defer to a separate v0.3 reconciliation pass).
 - All minors and nits.
-- Any code under `phase4-coordinator/`, `phase5-gateway/`, or other directories.
+- Any code under `coordinator/`, `gateway/`, or other directories.
 - AC renumbering past AC-29 (the new email-filter AC); preserve existing AC numbers for all other ACs.
 
 If you encounter a finding outside this scope while editing, leave it. Capture it as a comment in the v0.2 change-log entry: "Deferred to v0.3: M-3, M-4, ..."

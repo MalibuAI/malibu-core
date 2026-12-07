@@ -13,7 +13,7 @@ vulnerability.
 Useful details:
 
 - the affected component (`phase3-binary/` provider CLI or Malibu app,
-  `phase4-coordinator/`, `phase5-gateway/`, `phase7-verify/`, installer, or
+  `coordinator/`, `gateway/`, `verify/`, installer, or
   release tooling) and version or commit;
 - steps to reproduce, or a proof of concept;
 - the impact you expect (for example credential exposure, billing or

@@ -944,7 +944,7 @@ ready/free report. Degraded, draining, and unavailable remain ineligible.
   v1.5.0 entry. The two PRs are merge-order independent — the
   cross-pointers describe relative state, not a strict ordering.
 - **Explorer deferral.** Coordinator-side explorer queries
-  (`phase4-coordinator/internal/explorer/store.go`
+  (`coordinator/internal/explorer/store.go`
   `SessionDetail` / `RecentSessions`) still join `request_log`
   by `request_id` alone and do not return `account_id` in
   session output. This is intentionally deferred from v1.5.0 —
@@ -954,7 +954,7 @@ ready/free report. Degraded, draining, and unavailable remain ineligible.
   `request_log` for cross-account audit MUST use direct SQL
   with the composite key for the v1.5.0 window.
 - **Triage:** the in-flight "SPEC-002 v1.4.2 R-2" references in
-  `phase4-coordinator/internal/requestlog/store.go` and tests reflect
+  `coordinator/internal/requestlog/store.go` and tests reflect
   external_request_id work that never received a formal change-log
   entry; that gap is the subject of issue #197 and is intentionally
   NOT closed here. v1.5.0 builds on top of the v1.4.2 R-2 work as
@@ -976,7 +976,7 @@ ready/free report. Degraded, draining, and unavailable remain ineligible.
   `mint_failed` is a reserved enum value — the coordinator returns it
   internally from `resolveProvisionalToken` on transient DB-write
   failure but immediately closes the WebSocket with `CloseInvalidToken`
-  before the session is registered (`phase4-coordinator/internal/ws/server.go`
+  before the session is registered (`coordinator/internal/ws/server.go`
   `handleHello` / `handleAuthRequest` close paths), so it does NOT
   currently surface as a `/poolz` row. Issue #82 item 2 may publish
   an observable non-routable `mint_failed` row in the future — when
@@ -1037,7 +1037,7 @@ ready/free report. Degraded, draining, and unavailable remain ineligible.
   now defines "committed" with the post-#92 predicate inline. Adds the
   buyer-visible TTFT note and the gateway `coordinator_header_timeout_seconds`
   constraint (header timeout MUST be >= request budget, deploy-checked at
-  `phase4-coordinator/dist/check-deploy-config.sh` C2b). No wire-protocol
+  `coordinator/dist/check-deploy-config.sh` C2b). No wire-protocol
   change; SPEC-001 unaffected.
 
 **Change log v1.4:**
@@ -1056,13 +1056,13 @@ ready/free report. Degraded, draining, and unavailable remain ineligible.
 - §12 OQ-6 (`X-MacProvider-Tier` to buyers) marked RESOLVED inline. Pointer: `docs/OPEN_QUESTIONS.md` 2026-06-26 triage row for SPEC-002.
 
 **Change log v1.3.5:**
-- **v1.3.5 (2026-06-06, SPEC-010 v1.5 + SPEC-011 v0.5 + SPEC-001 v1.3 absorption):** Adds coordinator-side surface for three now-LOCKED companion specs. SPEC-010 v1.5 adds the `Provider` data-model extension (`SupportedModels[]`, `PublishesSupportedModels`); opt-in `/v1/status.supported_models` echo per R-3.3.3 / AC-21. SPEC-011 v0.5 adds heartbeat parsing for optional `model_hash` + `loading: bool` per R-3.3.0 / R-3.3.1; REPLACES the locked `ApplyHeartbeat` hash-clearing semantics with a two-path (legacy clear / SPEC-011 re-verify) contract at `phase4-coordinator/internal/pool/provider.go:411-432`; adds NEW §7.10 audit-log infrastructure + normative `operator_model_swap` event schema. ALSO adds a new normative §7.8 v2 `auth_request` provider handshake section — the v2 contract has been in code since SPEC-002 v1.2.x but was never normatively documented in SPEC-002; v1.3.5 closes that gap on the coordinator side (matching SPEC-001 v1.3 §6.7 binary-side closure). ALSO adds a new normative §7.9 auth-attempt lifecycle section (10-minute timeout per `s.now().Add(10 * time.Minute)` at server.go:355; per-attempt state release on success/reject/expiry/disconnect); takes over as the source of truth from SPEC-010 v1.5 R-3.1.10 clauses 1 and 5 per SPEC-010 §6.2 transition note. L-1 baseline preserved literally: a v1.3 binary in the unset/unset cell continues to be accepted and processed exactly as a pre-SPEC-010/SPEC-011 binary per SPEC-001 v1.3 §6.7.3 cell 1 and SPEC-010 §4.1 back-compat analysis. NO new buyer HTTP surface; NO routing-behavior change; NO Tier-2 (SPEC-008) expansion; NO change to existing FR-P* numbering or AC numbering.
+- **v1.3.5 (2026-06-06, SPEC-010 v1.5 + SPEC-011 v0.5 + SPEC-001 v1.3 absorption):** Adds coordinator-side surface for three now-LOCKED companion specs. SPEC-010 v1.5 adds the `Provider` data-model extension (`SupportedModels[]`, `PublishesSupportedModels`); opt-in `/v1/status.supported_models` echo per R-3.3.3 / AC-21. SPEC-011 v0.5 adds heartbeat parsing for optional `model_hash` + `loading: bool` per R-3.3.0 / R-3.3.1; REPLACES the locked `ApplyHeartbeat` hash-clearing semantics with a two-path (legacy clear / SPEC-011 re-verify) contract at `coordinator/internal/pool/provider.go:411-432`; adds NEW §7.10 audit-log infrastructure + normative `operator_model_swap` event schema. ALSO adds a new normative §7.8 v2 `auth_request` provider handshake section — the v2 contract has been in code since SPEC-002 v1.2.x but was never normatively documented in SPEC-002; v1.3.5 closes that gap on the coordinator side (matching SPEC-001 v1.3 §6.7 binary-side closure). ALSO adds a new normative §7.9 auth-attempt lifecycle section (10-minute timeout per `s.now().Add(10 * time.Minute)` at server.go:355; per-attempt state release on success/reject/expiry/disconnect); takes over as the source of truth from SPEC-010 v1.5 R-3.1.10 clauses 1 and 5 per SPEC-010 §6.2 transition note. L-1 baseline preserved literally: a v1.3 binary in the unset/unset cell continues to be accepted and processed exactly as a pre-SPEC-010/SPEC-011 binary per SPEC-001 v1.3 §6.7.3 cell 1 and SPEC-010 §4.1 back-compat analysis. NO new buyer HTTP surface; NO routing-behavior change; NO Tier-2 (SPEC-008) expansion; NO change to existing FR-P* numbering or AC numbering.
 
 **Change log v1.3.4:**
 - Adds the SPEC-005 v0.3 X-2 request_log bundle to FR-B9: `error_code TEXT NULL` for SPEC-001 null-usage errors, `ts_utc` and `(request_id, id)` indexes for reconciliation and attempt fallback, and explicit multi-row-per-request_id semantics for provider retry attempts. Adds deterministic ACs for multi-row request logging and exact error_code population. No SPEC-001 wire change.
 
 **Change log v1.3.3:**
-- Adds **audit category J — operational-threshold realism** (§ 11): J.1 requires every timeout/threshold/window to be validated against the slowest realistic provider/workload (the v1.1.6 35s heartbeat-miss kill is the reference: it passed the audit "as coded" but was below one normal MLX completion); J.2 requires cross-component timer relations to be checked for ORDERING (the coordinator vs gateway 300s=300s C2 race). Pairs with a new deploy-time assertion `phase4-coordinator/dist/check-deploy-config.sh` (placeholder-key, threshold-sanity, and C2 timer-ordering checks; wired as step 0 of `deploy-pearl-vps.sh`). No code or wire change.
+- Adds **audit category J — operational-threshold realism** (§ 11): J.1 requires every timeout/threshold/window to be validated against the slowest realistic provider/workload (the v1.1.6 35s heartbeat-miss kill is the reference: it passed the audit "as coded" but was below one normal MLX completion); J.2 requires cross-component timer relations to be checked for ORDERING (the coordinator vs gateway 300s=300s C2 race). Pairs with a new deploy-time assertion `coordinator/dist/check-deploy-config.sh` (placeholder-key, threshold-sanity, and C2 timer-ordering checks; wired as step 0 of `deploy-pearl-vps.sh`). No code or wire change.
 
 **Change log v1.3.2:**
 - Closes a HIGH finding from the independent Claude audit of the Phase 7 P1 set. The v1.3.1 hold rule only forbade a held provider from self-reporting `ready`, but a breaker/recovery-held provider could still escape by self-reporting `draining` (which cleared the hold via state cleanup) and then `ready`. FR-P11a now forbids a held provider's self-reported state from taking ANY value other than re-affirming `degraded`; only a fresh session (reconnect) or the coordinator recovery path clears a hold. Added a pool-layer regression test (`TestProviderCannotEscapeBreakerHoldViaDrainingLaundering`) that fails against the pre-fix code. The provider-path and coordinator-path state guards are now intentionally distinct (the coordinator may still drain a held provider).
@@ -1137,7 +1137,7 @@ ready/free report. Degraded, draining, and unavailable remain ineligible.
 
 ```
 Implement SPEC-002. As you work, maintain a running
-phase4-coordinator/implementation-notes.html that captures anything
+coordinator/implementation-notes.html that captures anything
 I should know about how the implementation diverges from or interprets
 the spec:
 
@@ -1381,7 +1381,7 @@ mechanism — see § 7.5 for provisional admission.
 
 SPEC-002 v1.3.4 does not normatively enumerate the `Provider` Go
 struct. The struct exists in code at
-`phase4-coordinator/internal/pool/provider.go:50-88`, while existing
+`coordinator/internal/pool/provider.go:50-88`, while existing
 fields such as provider identity, `model_id`, capacity, state, and
 heartbeat-derived metrics are specified operationally through FR-P1
 through FR-P21. v1.3.5 adds normative documentation only for the
@@ -1424,7 +1424,7 @@ event.
 
 R-3.X.5 `AuthAttemptRetention map[string]AuthAttemptState` MUST be
 keyed by the coordinator-generated `auth_attempt_id` from
-`phase4-coordinator/internal/ws/server.go:354` and MUST retain only the
+`coordinator/internal/ws/server.go:354` and MUST retain only the
 per-attempt state required by SPEC-010 v1.5 R-3.1.10 and §7.9. A
 retention entry includes the initial-stage SPEC-010 values when present,
 challenge details, `provider_id`, start/expiry timestamps, and the
@@ -2700,7 +2700,7 @@ summary includes bearerless rows in `total_providers` (it is
 `len(providers)` on the coordinator side), so using it as a fallback
 after filtering would silently reintroduce the excluded capacity.
 The gateway implementation lives at
-`phase5-gateway/internal/router/server.go` `aggregateStatus`; its
+`gateway/internal/router/server.go` `aggregateStatus`; its
 summary fallback gates on `len(poolz.Pool) == 0`, not on
 `out.Pool.TotalProviders == 0` after filtering.
 
@@ -3428,7 +3428,7 @@ state, per SPEC-011 v0.5 R-3.3.3 / R-3.3.4.
 
 **THIS SUB-SECTION NORMATIVELY REPLACES THE HASH-CLEARING PART OF THE
 LOCKED v1.3.4 `ApplyHeartbeat` BEHAVIOR AT
-`phase4-coordinator/internal/pool/provider.go:411-432`.** The
+`coordinator/internal/pool/provider.go:411-432`.** The
 replacement is a two-path dispatch keyed ONLY by whether the current
 heartbeat carries the `model_hash` field. It applies per-heartbeat; the
 coordinator MUST NOT infer a sticky SPEC-011 path from a prior heartbeat.
@@ -3438,7 +3438,7 @@ coordinator MUST NOT infer a sticky SPEC-011 path from a prior heartbeat.
 R-7.1.3 If the current heartbeat lacks `model_hash` and
 `heartbeat.model_id != Provider.ModelID`, the coordinator MUST keep the
 locked v1.3.4 behavior at
-`phase4-coordinator/internal/pool/provider.go:420-432`: update
+`coordinator/internal/pool/provider.go:420-432`: update
 `Provider.ModelID`, CLEAR `Provider.ModelHash`, and SET
 `Provider.HashStatus = HashStatusUncatalogued`. No
 `operator_model_swap` event is emitted. This is the L-1 path for
@@ -4099,7 +4099,7 @@ Each invariant has an associated acceptance criterion in § 11.
 Locked SPEC-002 v1.3.4 §7.1 documents the legacy `hello` handshake.
 The v2 `auth_request` two-stage handshake has been in coordinator code
 since SPEC-002 v1.2.x: the frame validator at
-`phase4-coordinator/internal/ws/messages.go:302-329` gates on
+`coordinator/internal/ws/messages.go:302-329` gates on
 `type == "auth_request"`, `version == 2`, and
 `stage ∈ {"initial", "proof"}`. This section closes the coordinator-side
 normative documentation gap, matching the SPEC-001 v1.3 §6.7
@@ -4111,7 +4111,7 @@ path for SPEC-011 WS-drop cases per SPEC-001 v1.3 R-6.7.9 / R-6.11.4.
 R-7.8.1 The coordinator MUST accept a v2 initial-stage frame with the
 SPEC-010 v1.5 §3.1.A field set and MUST process it through
 `parseAuthInitial` at
-`phase4-coordinator/internal/ws/messages.go:333-388`, per SPEC-010
+`coordinator/internal/ws/messages.go:333-388`, per SPEC-010
 v1.5 R-3.1.1 through R-3.1.10 and SPEC-001 v1.3 R-6.7.1.
 
 | Field | JSON name | Type | Parser requiredness | Binding source |
@@ -4163,7 +4163,7 @@ AC-17 / AC-22 / AC-23.
 
 R-7.8.5 The coordinator MUST accept a v2 proof-stage frame with the
 SPEC-010 v1.5 §3.1.C field set and MUST process it through
-`parseAuthProof` at `phase4-coordinator/internal/ws/messages.go:391-401`,
+`parseAuthProof` at `coordinator/internal/ws/messages.go:391-401`,
 per SPEC-010 v1.5 R-3.1.10 and SPEC-001 v1.3 R-6.7.4.
 
 | Field | JSON name | Type | Parser requiredness | Binding source |
@@ -4181,7 +4181,7 @@ R-7.8.6 The proof-stage `auth_attempt_id` MUST match the
 coordinator-generated value emitted in the prior `auth_challenge`, and
 `provider_id` MUST match the initial-stage provider ID, per SPEC-010
 v1.5 R-3.1.10 and SPEC-001 v1.3 R-6.7.5. Current code enforces the
-provider-ID match at `phase4-coordinator/internal/ws/server.go:398`.
+provider-ID match at `coordinator/internal/ws/server.go:398`.
 
 R-7.8.7 Proof-stage SPEC-010 fields MUST follow SPEC-010 v1.5
 R-3.1.10: absent `supported_models[]` or absent
@@ -4202,7 +4202,7 @@ attestation, TEE, or Tier-2 expansion beyond current SPEC-008 behavior.
 
 R-7.8.9 The coordinator MUST generate `auth_attempt_id` only after
 successful initial-stage parse, at
-`phase4-coordinator/internal/ws/server.go:354`
+`coordinator/internal/ws/server.go:354`
 (`authAttemptID := "auth-" + s.newUUID()`), per SPEC-010 v1.5
 R-3.1.10 and SPEC-001 v1.3 R-6.7.5. The coordinator MUST attach this
 ID to the outgoing `auth_challenge` frame and MUST expect the proof
@@ -4222,9 +4222,9 @@ binding contract for the SPEC-010 fields.
 #### 7.9.1. Lifecycle events
 
 R-7.9.1 On initial-stage parse success, the coordinator MUST generate
-`authAttemptID` at `phase4-coordinator/internal/ws/server.go:354` and
+`authAttemptID` at `coordinator/internal/ws/server.go:354` and
 compute `challengeExpiresAt := s.now().Add(10 * time.Minute)` at
-`phase4-coordinator/internal/ws/server.go:355`, per SPEC-010 v1.5
+`coordinator/internal/ws/server.go:355`, per SPEC-010 v1.5
 R-3.1.10 and SPEC-001 v1.3 R-6.7.5.
 
 R-7.9.2 The outgoing `auth_challenge` MUST carry the generated
@@ -4248,7 +4248,7 @@ SPEC-010 v1.5 R-3.1.10 clause 5.
 
 R-7.9.5 The auth-attempt timeout is 10 minutes, matching
 `challengeExpiresAt := s.now().Add(10 * time.Minute)` at
-`phase4-coordinator/internal/ws/server.go:355`, per SPEC-010 v1.5
+`coordinator/internal/ws/server.go:355`, per SPEC-010 v1.5
 R-3.1.10 and SPEC-001 v1.3 R-6.7.5.
 
 R-7.9.6 Implementations MUST bound aggregate retention map size as a
@@ -4258,7 +4258,7 @@ reject new initial-stage attempts with `auth_response.error.code =
 "too_many_auth_attempts"` and a 503-class WebSocket close code drawn
 from the existing close-code registry. The current unauthenticated
 connection cap (`ws.max_unauthenticated_conn`, default 64 at
-`phase4-coordinator/internal/config/config.go:269`) remains an
+`coordinator/internal/config/config.go:269`) remains an
 additional operational bound.
 
 R-7.9.6a When the unauthenticated connection cap is full, the coordinator
@@ -4528,7 +4528,7 @@ on a different port than the services already on that host.
 Managed by systemd. TLS termination by Caddy reverse proxy.
 
 **These are the required v1.0.1 pins.** The build session may bump only
-with an explicit entry in `phase4-coordinator/implementation-notes.html`
+with an explicit entry in `coordinator/implementation-notes.html`
 documenting the new version, commit SHA, and a brief rationale (e.g.,
 "security patch", "API I depend on shipped"). A bump without an entry is
 a deviation that should be flagged on review.
@@ -4705,7 +4705,7 @@ sooner. No FR mapping.
 ### D6 — Phase 4 local acceptance findings (2026-05-28, v1.0.4)
 
 **Source:** AC-2/AC-3/AC-6 closed locally via the Go mock-provider
-toolkit at `phase4-coordinator/tools/mockprovider/`. All three findings
+toolkit at `coordinator/tools/mockprovider/`. All three findings
 are operator-visible properties of the as-built coordinator, not bugs
 and not FR changes — they are documented here so SPEC-002 prose matches
 deployment reality.
@@ -4907,7 +4907,7 @@ A mock Phase 3 binary connects via WebSocket, exchanges hello/hello_ack,
 sends 5 heartbeats at the configured interval, receives a drain command
 on coordinator shutdown, sends drain_status, and closes cleanly.
 
-Run by: `phase4-coordinator/scripts/test-provider-lifecycle.sh` (The named script is not in the tree.)
+Run by: `coordinator/scripts/test-provider-lifecycle.sh` (The named script is not in the tree.)
 
 **AC-2. Cooperative batch through coordinator.**
 The buyer harness (`beta/harness.py`) with `tunnel_url` pointing at the
@@ -4948,7 +4948,7 @@ WebSocket disconnects. The coordinator returns a clean error SSE event
 to the buyer and closes the stream (not a hang, not a silent retry).
 The coordinator remains healthy.
 
-Run by: `phase4-coordinator/scripts/test-provider-disconnect.sh` (The named script is not in the tree.)
+Run by: `coordinator/scripts/test-provider-disconnect.sh` (The named script is not in the tree.)
 
 **AC-5. Auth flow.**
 1. Issue a token via `coordinator-cli issue-token --provider-id <provider_id>`.
@@ -4960,7 +4960,7 @@ Run by: `phase4-coordinator/scripts/test-provider-disconnect.sh` (The named scri
    while sending the original provider's `hello.provider_id` — rejected
    with WS close 4005 `invalid_token`.
 
-Run by: `phase4-coordinator/scripts/test-auth-flow.sh` (The named script is not in the tree.)
+Run by: `coordinator/scripts/test-auth-flow.sh` (The named script is not in the tree.)
 
 **AC-6. Graceful SIGTERM drain.**
 With 3 in-flight buyer requests (streaming), sending SIGTERM to the
@@ -4972,7 +4972,7 @@ coordinator causes it to:
 
 No response truncation. No hang.
 
-Run by: `phase4-coordinator/scripts/test-sigterm-drain.sh` — script the
+Run by: `coordinator/scripts/test-sigterm-drain.sh` — script the
 build session must produce as part of AC delivery. Fires 3 streaming
 requests, captures PID, sends SIGTERM, asserts all 3 complete and
 process exits 0 within 35s.
@@ -4986,7 +4986,7 @@ process exits 0 within 35s.
    accepts.
 5. Coordinator marks provider as `ready`, resumes routing.
 
-Run by: `phase4-coordinator/scripts/test-degraded-recovery.sh` (The named script is not in the tree.)
+Run by: `coordinator/scripts/test-degraded-recovery.sh` (The named script is not in the tree.)
 
 **AC-8. 530 reconnection.**
 1. Mock provider is serving traffic normally.
@@ -4997,7 +4997,7 @@ Run by: `phase4-coordinator/scripts/test-degraded-recovery.sh` (The named script
 6. After grace period (second test): coordinator removes provider
    from pool.
 
-Run by: `phase4-coordinator/scripts/test-reconnection.sh` (The named script is not in the tree.)
+Run by: `coordinator/scripts/test-reconnection.sh` (The named script is not in the tree.)
 
 **AC-8b. Warm-up dispatch on wake.**
 1. Mock provider connects, runs normally for 2 minutes (heartbeats every 30s).
@@ -5015,7 +5015,7 @@ Run by: `phase4-coordinator/scripts/test-reconnection.sh` (The named script is n
    receives 503 `no_provider_available` until this provider exits
    degraded state.
 
-Run by: `phase4-coordinator/scripts/test-warmup-dispatch.sh` (The named script is not in the tree.)
+Run by: `coordinator/scripts/test-warmup-dispatch.sh` (The named script is not in the tree.)
 
 **AC-9. Capacity preference routing.**
 Pool has 2 mock providers:
@@ -5028,7 +5028,7 @@ Both serve the same model ID for testing purposes.
 2. Request with `X-MacProvider-Pref: accurate` routes to Provider B.
 3. Request with no preference routes per utilization (FR-R1).
 
-Run by: `phase4-coordinator/scripts/test-routing-preference.sh` (The named script is not in the tree.)
+Run by: `coordinator/scripts/test-routing-preference.sh` (The named script is not in the tree.)
 
 **AC-10. Operator endpoints.**
 1. `GET /healthz` returns 200 with pool size.
@@ -5047,17 +5047,17 @@ Run by: `phase4-coordinator/scripts/test-routing-preference.sh` (The named scrip
      and the entry disappears from `/poolz` entirely.
 6. POSTing `/admin/blacklist` with an unknown `provider_id` returns 404.
 
-Run by: `phase4-coordinator/scripts/test-operator-endpoints.sh` (The named script is not in the tree.)
+Run by: `coordinator/scripts/test-operator-endpoints.sh` (The named script is not in the tree.)
 
 **AC-FR-B9-MULTI. request_log permits one row per provider attempt.**
 A deterministic fixture sends one logical request through two SPEC-004 retry attempts (single account). The assertion is two `request_log` rows sharing the same `(account_id, request_id)` group, with distinct auto-increment `id` values, provider attribution per attempt, and row order within that group defined by `id ASC` under SQLite `IS` clustering (so legacy NULL-`account_id` fixtures cluster identically). No uniqueness constraint may reject the repeated `request_id` within an account.
 
-Run by: `go test ./phase4-coordinator/... -run TestRequestLogMultiAttemptRows`
+Run by: `go test ./coordinator/... -run TestRequestLogMultiAttemptRows`
 
 **AC-FR-B9-ERROR-CODE. request_log preserves SPEC-001 null-usage error codes.**
 A deterministic null-usage error fixture returns SPEC-001 `inference_response_end.status="error_model_not_loaded"` with no usage object. The assertion is one `request_log` row whose `error_code` is exactly `error_model_not_loaded`, while success and non-SPEC-001 error paths keep `error_code` NULL.
 
-Run by: `go test ./phase4-coordinator/... -run TestRequestLogErrorCodePopulation`
+Run by: `go test ./coordinator/... -run TestRequestLogErrorCodePopulation`
 
 **AC-FR-B9-TIMING. request_log persists provider TTFT/decode observability.**
 A deterministic provider relay fixture delays its first response byte after
@@ -5067,7 +5067,7 @@ provider dispatch completion and completes normally. The assertion is one
 A legacy-schema migration fixture asserts pre-migration rows scan NULL for
 both columns.
 
-Run by: `go test ./phase4-coordinator/internal/requestlog ./phase4-coordinator/internal/buyer -run 'TestRequestLogMigratesExistingTable|TestM2_1C_RowSequence_HTTPSuccessFirstAttempt|TestB1_RequestLogNoProviderRetryRowDoesNotInheritProviderTiming|TestB1_RequestLogPreDispatchProviderRowDoesNotInheritPriorTiming'`
+Run by: `go test ./coordinator/internal/requestlog ./coordinator/internal/buyer -run 'TestRequestLogMigratesExistingTable|TestM2_1C_RowSequence_HTTPSuccessFirstAttempt|TestB1_RequestLogNoProviderRetryRowDoesNotInheritProviderTiming|TestB1_RequestLogPreDispatchProviderRowDoesNotInheritPriorTiming'`
 
 **AC-11. Provisional admission.**
 Connect a mock provider with `provider_id` NOT in `config.providers[]`
@@ -5076,21 +5076,21 @@ containing `tier: "provisional"`. `GET /poolz` shows the provider with
 `tier: "provisional"`. Buyer requests are routed to it (with reduced
 weight).
 
-Run by: `phase4-coordinator/scripts/test-provisional.sh` (The named script is not in the tree.)
+Run by: `coordinator/scripts/test-provisional.sh` (The named script is not in the tree.)
 
 **AC-12. Provisional rate limit.**
 Configure `admission.provisional_admission_rate_per_hour: 10`. Connect 11
 provisional providers within 60 seconds. First 10 get `hello_ack`.
 11th gets WS close code 4008.
 
-Run by: `phase4-coordinator/scripts/test-rate-limit.sh` (The named script is not in the tree.)
+Run by: `coordinator/scripts/test-rate-limit.sh` (The named script is not in the tree.)
 
 **AC-13. admin/promote.**
 Connect a provisional provider. `POST /admin/promote/{provider_id}`.
 Provider's tier changes to pinned in `/poolz`. Routing weight upgrades
 to 1.0 immediately.
 
-Run by: `phase4-coordinator/scripts/test-promote.sh` (The named script is not in the tree.)
+Run by: `coordinator/scripts/test-promote.sh` (The named script is not in the tree.)
 
 **AC-13a. Rewards-trusted quota elevation.**
 Given a provider with durable rewards trust
@@ -5114,14 +5114,14 @@ degradation remains degraded and unroutable across reconnects, including a
 temporary fail-closed provisional reconnect and later trusted promotion, until
 canary recovery clears the sanction.
 
-Run by: `cd phase4-coordinator && go test ./internal/ws -run 'TestAdmissionManagerTrustedTierBypassesProvisionalQuotaByDefault|TestAdmissionManagerTrustedTierHonorsConfiguredQuota|TestRoutingAdmissionTierRequiresAuthenticatedRewardsTrust|TestRoutingAdmissionTierRejectsTrustedQuotaWithoutDurableIdentityProofEvenWithoutRevocation|TestRoutingAdmissionTierRejectsTrustedQuotaAfterLegacyTokenRevocation|TestRoutingAdmissionTierRequiresVerifiedDurableIdentityAfterRevocation|TestIdentityProofMarksOnlyExistingDurableKeyAsQuotaCustody|TestV2DeferredAdmissionAllowsVerifiedTrustedQuotaWhenProvisionalPoolFull|TestRewardsTrustReconciliationDemotesLiveTrustedProvider|TestRewardsTrustReconciliationDemotesTrustedProviderWithoutDurableIdentityProof|TestRewardsTrustReconciliationDemotesTrustedProviderWithRevokedLegacyTokenHistory|TestRewardsTrustReconciliationKeepsVerifiedDurableIdentityAfterRevokedHistory|TestRewardsTrustReconciliationDoesNotPromoteNonBearerSession|TestRewardsTrustReconciliationDemotesProviderAfterRepeatedLookupFailuresWithMixedSuccess|TestRewardsTrustReconciliationSweepDeadlineDemotesUnresolvedTrustedProviders|TestHandleDisconnectClearsRewardsTrustLookupFailure' && go test ./internal/pool -run 'TestRecordCanaryResultHoldsTrustedDegradedAcrossReconnect'`
+Run by: `cd coordinator && go test ./internal/ws -run 'TestAdmissionManagerTrustedTierBypassesProvisionalQuotaByDefault|TestAdmissionManagerTrustedTierHonorsConfiguredQuota|TestRoutingAdmissionTierRequiresAuthenticatedRewardsTrust|TestRoutingAdmissionTierRejectsTrustedQuotaWithoutDurableIdentityProofEvenWithoutRevocation|TestRoutingAdmissionTierRejectsTrustedQuotaAfterLegacyTokenRevocation|TestRoutingAdmissionTierRequiresVerifiedDurableIdentityAfterRevocation|TestIdentityProofMarksOnlyExistingDurableKeyAsQuotaCustody|TestV2DeferredAdmissionAllowsVerifiedTrustedQuotaWhenProvisionalPoolFull|TestRewardsTrustReconciliationDemotesLiveTrustedProvider|TestRewardsTrustReconciliationDemotesTrustedProviderWithoutDurableIdentityProof|TestRewardsTrustReconciliationDemotesTrustedProviderWithRevokedLegacyTokenHistory|TestRewardsTrustReconciliationKeepsVerifiedDurableIdentityAfterRevokedHistory|TestRewardsTrustReconciliationDoesNotPromoteNonBearerSession|TestRewardsTrustReconciliationDemotesProviderAfterRepeatedLookupFailuresWithMixedSuccess|TestRewardsTrustReconciliationSweepDeadlineDemotesUnresolvedTrustedProviders|TestHandleDisconnectClearsRewardsTrustLookupFailure' && go test ./internal/pool -run 'TestRecordCanaryResultHoldsTrustedDegradedAcrossReconnect'`
 
 **AC-14. admin/reject.**
 Connect a provisional provider. `POST /admin/reject/{provider_id}`.
 Provider receives drain. WS closes. `provider_id` in
 `rejected_providers`. Subsequent hello → WS close 4009.
 
-Run by: `phase4-coordinator/scripts/test-reject.sh` (The named script is not in the tree.)
+Run by: `coordinator/scripts/test-reject.sh` (The named script is not in the tree.)
 
 **AC-15. Routing-mode fallback on nak.**
 Coordinator dispatches `inference_request` to a mock provider that
@@ -5130,7 +5130,7 @@ routing mode `http_forwarding_only`, returns HTTP 503 to buyer.
 Subsequent requests to that provider's model are NOT dispatched via
 § 6.6 for the remainder of the WS session.
 
-Run by: `phase4-coordinator/scripts/test-nak-fallback.sh` (The named script is not in the tree.)
+Run by: `coordinator/scripts/test-nak-fallback.sh` (The named script is not in the tree.)
 
 **AC-X1 (PG-1). Public-launch provider token gate.**
 Deploy the coordinator with `auth.require_provider_tokens=true`.
@@ -5170,7 +5170,7 @@ With `admission.provisional_admission_rate_per_hour=10`, the 11th new
 provisional provider admission in one hour MUST be rejected with WS
 close 4008 `provisional_rate_limited`.
 
-Run by: `phase4-coordinator/scripts/test-rate-limit.sh` (The named script is not in the tree.)
+Run by: `coordinator/scripts/test-rate-limit.sh` (The named script is not in the tree.)
 
 Expected result: first 10 unknown provider IDs get `hello_ack`; the
 11th gets close code 4008.
@@ -5182,7 +5182,7 @@ MUST NOT fire, and no provisional record may be created.
 
 Run by:
 ```
-phase4-coordinator/scripts/test-provisional.sh \
+coordinator/scripts/test-provisional.sh \
   --pinned-only --expect-close-code 4009 --expect-no-record
 ```
 
@@ -5199,7 +5199,7 @@ name `provisional_admission_pressure`.
 
 Run by:
 ```
-phase4-coordinator/scripts/test-rate-limit.sh --count 6 --limit 10
+coordinator/scripts/test-rate-limit.sh --count 6 --limit 10
 journalctl -u macprovider-coordinator --since -10m \
   | grep 'provisional_admission_pressure'
 ```
@@ -5251,7 +5251,7 @@ oracle). Traces to SPEC-010 v1.5 R-3.1.10 / AC-18(c).
 A binary that completes the initial-stage handshake but disconnects
 before sending the proof-stage frame MUST cause the coordinator to
 release the auth-attempt retention state within 10 minutes, matching
-`phase4-coordinator/internal/ws/server.go:355` `challengeExpiresAt`.
+`coordinator/internal/ws/server.go:355` `challengeExpiresAt`.
 Traces to SPEC-010 v1.5 R-3.1.10 clauses 1 and 5 / AC-18 and
 SPEC-002 v1.3.5 §7.9.
 
@@ -5266,7 +5266,7 @@ A v1.3 binary without `--enable-warm-swap` (emits heartbeat without
 `model_hash` field) that changes `ModelID` between heartbeats MUST
 cause the coordinator to clear `Provider.ModelHash` and set
 `Provider.HashStatus = HashStatusUncatalogued` per the locked v1.3.4
-behavior at `phase4-coordinator/internal/pool/provider.go:420-432`.
+behavior at `coordinator/internal/pool/provider.go:420-432`.
 Traces to SPEC-011 v0.5 §6.2 D2.1 fix (LEGACY PATH) and SPEC-011 v0.5
 AC-19.
 
@@ -5474,7 +5474,7 @@ write buffer depth for operator visibility.
 ### Step sequence for the build session
 
 **Step 1. Init Go module.**
-Initialize `phase4-coordinator/` as a Go module. Add dependencies per
+Initialize `coordinator/` as a Go module. Add dependencies per
 Section 8.1 version pins. Verify the module compiles an empty main.
 Deliverable: `go build ./...` succeeds.
 
@@ -5535,13 +5535,13 @@ Implement all three operator endpoints. Implement operator key auth for
 
 **Step 11. Acceptance testing.**
 Run AC-1 through AC-10. Fix issues. Write test scripts in
-`phase4-coordinator/scripts/`. Create `config-coord-test.yaml` for
+`coordinator/scripts/`. Create `config-coord-test.yaml` for
 the harness. Deliver a coordinator that passes all acceptance criteria.
 
 ### File structure (expected)
 
 ```
-phase4-coordinator/
+coordinator/
 +-- go.mod
 +-- go.sum
 +-- cmd/
@@ -5596,44 +5596,44 @@ phase4-coordinator/
 v1.3.5 implementation hand-off extension:
 
 New files:
-- `phase4-coordinator/internal/pool/provider_swap.go` — implements the
+- `coordinator/internal/pool/provider_swap.go` — implements the
   §7.1 ApplyHeartbeat SPEC-011 PATH branch (new file to keep the
   REPLACEMENT semantics isolated for review and testing); existing
-  `phase4-coordinator/internal/pool/provider.go:411-432`
+  `coordinator/internal/pool/provider.go:411-432`
   `ApplyHeartbeat` gains branch-on-field-presence dispatch.
-- `phase4-coordinator/internal/ws/auth_attempt_retention.go` —
+- `coordinator/internal/ws/auth_attempt_retention.go` —
   implements the §7.9 auth-attempt lifecycle: retention map, release
   machinery, expiry handling, and test-only accessors for bounded-state
   assertions.
-- `phase4-coordinator/internal/audit/log.go` — implements the §7.10
+- `coordinator/internal/audit/log.go` — implements the §7.10
   audit-log infrastructure: SQLite table creation, write API, retention
   pruner, and WARN-on-write-failure behavior.
-- `phase4-coordinator/internal/audit/events.go` — defines normative
+- `coordinator/internal/audit/events.go` — defines normative
   audit event types and payload schemas; v1.3.5 ships with exactly one
   event, `operator_model_swap`.
 
 Existing files modified:
-- `phase4-coordinator/internal/ws/server.go` — auth flow extended to
+- `coordinator/internal/ws/server.go` — auth flow extended to
   install `defer releaseRetention(authAttemptID)` at the auth-attempt
   scope per §7.9.3; v2 `auth_request` flow remains unchanged in
   structure.
-- `phase4-coordinator/internal/ws/messages.go` — `parseAuthInitial`
+- `coordinator/internal/ws/messages.go` — `parseAuthInitial`
   extended to parse the two SPEC-010 optional fields into the
   `AuthRequest` struct; `parseAuthProof` extended to parse the same two
   fields conditionally per SPEC-010 v1.5 R-3.1.10.
-- `phase4-coordinator/internal/pool/provider.go` — `Provider` struct
+- `coordinator/internal/pool/provider.go` — `Provider` struct
   gains `SupportedModels []string`, `PublishesSupportedModels bool`,
   and `LastLoadingState bool`; `ApplyHeartbeat` gains the
   branch-on-field-presence dispatch with the SPEC-011 PATH delegated to
   `provider_swap.go`.
-- `phase4-coordinator/internal/api/status.go` (or wherever
+- `coordinator/internal/api/status.go` (or wherever
   `/v1/status` is served) — extended to conditionally include
   `supported_models` per §7.4.
-- `phase4-coordinator/internal/config/config.go` — add
+- `coordinator/internal/config/config.go` — add
   `storage.audit_log_retention_days` config key with default 90,
   mirroring `request_log_retention_days`.
-- `phase4-coordinator/dist/coordinator.yaml` (or
-  `phase4-coordinator/dist/coordinator.yaml.template`) — add a
+- `coordinator/dist/coordinator.yaml` (or
+  `coordinator/dist/coordinator.yaml.template`) — add a
   commented line for `storage.audit_log_retention_days: 90` matching
   the new config key.
 
@@ -5781,7 +5781,7 @@ release below it connects update-only with the recommendation instead of
 being closed `version_unsupported` (the close remains for an unconfigured
 policy and for fresh credential bootstrap). The repository carries a one-time seed
 of every published release below v1.8.207 that ships a compatibility set
-(`phase4-coordinator/dist/compatibility-revoked-ids.txt`, generated by
+(`coordinator/dist/compatibility-revoked-ids.txt`, generated by
 `scripts/legacy-compatibility-revocations.py`), which the release train
 applies to the live policy once. Revocation matches the
 identity the provider reports; it fences a release from routing and is not a

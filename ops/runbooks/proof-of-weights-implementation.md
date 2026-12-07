@@ -47,7 +47,7 @@ Operator catalog pin workflow:
 
 ## §4 — W2 autotune hello gate
 
-**Package:** `phase4-coordinator/internal/autotune/` (`catalog.go`, `gate.go`, `evidence.go`)
+**Package:** `coordinator/internal/autotune/` (`catalog.go`, `gate.go`, `evidence.go`)
 
 ```yaml
 proof_of_weights:
@@ -161,7 +161,7 @@ so a prod failure is diagnosable.
 
 ## §6 — W4 telemetry drift alerts
 
-**Package:** `phase4-coordinator/internal/pow/drift.go`  
+**Package:** `coordinator/internal/pow/drift.go`  
 **Event:** `pow_telemetry_drift_detected` (structured warn log, per-signal cooldown)
 
 ```yaml
@@ -186,7 +186,7 @@ proof_of_weights:
   - `signal: tps` — live ~0.09 vs baseline ~45.9
   - `signal: hash_artifact` — live manifest prefix ≠ verified artifact sha256
 
-Staging overlay example: `phase4-coordinator/coordinator.pow-w4-staging.yaml`
+Staging overlay example: `coordinator/coordinator.pow-w4-staging.yaml`
 
 ---
 
@@ -198,7 +198,7 @@ Non-gating audit export for Proof-of-Model research. **Do not gate routing on Ma
 
 ## Pearl deploy procedure
 
-1. Build: `cd phase4-coordinator && bash scripts/build-linux.sh`
+1. Build: `cd coordinator && bash scripts/build-linux.sh`
 2. Backup + install binary:
    ```bash
    scp -i ~/.ssh/<operator-ssh-key> dist/coordinator-linux-amd64 root@<pearl-host>:/tmp/

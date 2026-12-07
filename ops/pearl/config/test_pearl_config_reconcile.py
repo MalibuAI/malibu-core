@@ -623,7 +623,7 @@ class PearlConfigReconcileTest(unittest.TestCase):
             if item.get("path") == "pool.max_concurrency_ceiling"
         ]
         self.assertEqual(blessed, [])
-        tracked = reconcile_module.load_yaml_file(ROOT / "phase4-coordinator/dist/coordinator.yaml")
+        tracked = reconcile_module.load_yaml_file(ROOT / "coordinator/dist/coordinator.yaml")
         self.assertEqual(tracked["pool"]["max_concurrency_ceiling"], 32)
 
         evidence, inference, unknown = reconcile_module.classify_config_drifts(
@@ -676,7 +676,7 @@ class PearlConfigReconcileTest(unittest.TestCase):
             if item.get("path") == "pool.max_concurrency_ceiling"
         ]
         self.assertEqual(blessed, [])
-        tracked = reconcile_module.load_yaml_file(ROOT / "phase4-coordinator/dist/coordinator.yaml")
+        tracked = reconcile_module.load_yaml_file(ROOT / "coordinator/dist/coordinator.yaml")
         self.assertEqual(tracked["pool"]["max_concurrency_ceiling"], 32)
 
         evidence, inference, unknown = reconcile_module.classify_config_drifts(

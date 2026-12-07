@@ -1723,7 +1723,7 @@ partial and non-conformant:
 - `phase3-binary/Sources/macprovider-cli/ModelsSubcommand.swift` already emits `models_list.v1` with verified local artifact checks.
 - `phase3-binary/Sources/macprovider-cli/ModelsBrowseCommand.swift` already emits discovery-only browse rows with null actions and non-actionable state.
 - `phase3-binary/Sources/macprovider-cli/AutotuneRecommend.swift` already loads signed candidate, demand, and rate-card feeds and projects rate signals for recommendations.
-- `phase5-gateway/internal/router/public_feeds.go`, `phase4-coordinator/internal/buyer/autotune_feeds.go`, and `phase4-coordinator/internal/buyer/rate_card.go` already expose and verify rate-card feed material used by the CLI path.
+- `gateway/internal/router/public_feeds.go`, `coordinator/internal/buyer/autotune_feeds.go`, and `coordinator/internal/buyer/rate_card.go` already expose and verify rate-card feed material used by the CLI path.
 
 No requirement becomes conformant from this authority amendment. The v2
 projection, worker/cancel behavior, UI, tests, and signed journey evidence must

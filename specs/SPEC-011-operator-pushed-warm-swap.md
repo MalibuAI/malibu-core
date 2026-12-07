@@ -217,7 +217,7 @@ full normative draft. v0.2 incorporated:
   candidate explicitly lists the heartbeat hash-clearing
   REPLACEMENT as a SPEC-002 normative edit (NOT just additive).
   Current `ApplyHeartbeat`
-  ([provider.go:420-432](../phase4-coordinator/internal/pool/provider.go))
+  ([provider.go:420-432](../coordinator/internal/pool/provider.go))
   clears `ModelHash` on `ModelID` change; v0.2 R-3.3.5 replaces
   this when heartbeat `model_hash` is present.
 - **A2.1 fix** (outline round 2 MINOR): AC count target is 20
@@ -715,7 +715,7 @@ refactoring this to a mutable-state runtime.
 ### 3.3 Heartbeat extension
 
 The existing heartbeat
-([provider.go:420-432](../phase4-coordinator/internal/pool/provider.go))
+([provider.go:420-432](../coordinator/internal/pool/provider.go))
 accepts `ModelID` changes but CLEARS `Provider.ModelHash` and
 sets `HashStatus = HashStatusUncatalogued` on any change.
 SPEC-011 v0.4 adds two heartbeat fields and REPLACES the
@@ -1042,7 +1042,7 @@ provider is in `loading` or `draining` state:
   document a `model_hash` field on `hello`. The field exists
   in:
   - Current Go code: `Hello` struct in
-    [phase4-coordinator/internal/ws/messages.go:8-15](../phase4-coordinator/internal/ws/messages.go)
+    [coordinator/internal/ws/messages.go:8-15](../coordinator/internal/ws/messages.go)
     includes `ModelHash string`.
   - Current Swift code: `helloMessage` in
     [phase3-binary/Sources/macprovider-cli/CoordinatorClient.swift:675-697](../phase3-binary/Sources/macprovider-cli/CoordinatorClient.swift)
@@ -1205,7 +1205,7 @@ A SPEC-011 binary connecting to a pre-SPEC-011 coordinator:
   fields. Legacy coordinator's `json.Unmarshal` ignores
   unknown fields by default (verify: no
   `DisallowUnknownFields()` in
-  `phase4-coordinator/internal/ws/messages.go` heartbeat
+  `coordinator/internal/ws/messages.go` heartbeat
   parsers).
 - Provider's `models switch` works locally. Coordinator sees
   it as a regular `model_id` change and applies legacy
@@ -1679,7 +1679,7 @@ below.**
 
 SPEC-011's R-3.3.5 SPEC-011 path REPLACES the current
 behavior at
-[provider.go:420-432](../phase4-coordinator/internal/pool/provider.go)
+[provider.go:420-432](../coordinator/internal/pool/provider.go)
 where `ApplyHeartbeat` clears `ModelHash` and sets
 `HashStatusUncatalogued` on any `ModelID` change. Under
 SPEC-011, this clearing behavior MUST be retained ONLY for
@@ -1846,7 +1846,7 @@ Open for v0.5 (if pursued):
 - [phase3-binary/Sources/macprovider-cli/ModelRuntime.swift](../phase3-binary/Sources/macprovider-cli/ModelRuntime.swift)
   lines 25-68, 86-147 (immutable runtime — §3.2 refactor
   target)
-- [phase4-coordinator/internal/pool/provider.go](../phase4-coordinator/internal/pool/provider.go)
+- [coordinator/internal/pool/provider.go](../coordinator/internal/pool/provider.go)
   lines 420-432 (heartbeat handler — R-3.3.5 REPLACES this)
 - arm64golf canary run, 2026-06-05 (trigger)
 - Decision-log Entry 21 (no premium positioning), Entry 35

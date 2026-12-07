@@ -130,9 +130,9 @@ self-contained.
   stdout token print when systemd-journal would persist it.
 
 Files:
-[`cmd/coordinator/partnerkeys.go`](../phase4-coordinator/cmd/coordinator/partnerkeys.go),
-[`cmd/coordinator/visibility.go`](../phase4-coordinator/cmd/coordinator/visibility.go),
-[`cmd/coordinator/dispatch.go`](../phase4-coordinator/cmd/coordinator/dispatch.go).
+[`cmd/coordinator/partnerkeys.go`](../coordinator/cmd/coordinator/partnerkeys.go),
+[`cmd/coordinator/visibility.go`](../coordinator/cmd/coordinator/visibility.go),
+[`cmd/coordinator/dispatch.go`](../coordinator/cmd/coordinator/dispatch.go).
 
 ### Step 4.B — nginx edge
 
@@ -160,10 +160,10 @@ Files:
   sustained 60/min (the §5.6 contract).
 
 Files:
-[`dist/nginx-stats.malibu.tech.conf`](../phase4-coordinator/dist/nginx-stats.malibu.tech.conf),
-[`dist/nginx-coordinator.malibu.tech.conf`](../phase4-coordinator/dist/nginx-coordinator.malibu.tech.conf),
-[`dist/nginx-snippets/`](../phase4-coordinator/dist/nginx-snippets/),
-[`dist/test/check_nginx_stats_test.sh`](../phase4-coordinator/dist/test/check_nginx_stats_test.sh).
+[`dist/nginx-stats.malibu.tech.conf`](../coordinator/dist/nginx-stats.malibu.tech.conf),
+[`dist/nginx-coordinator.malibu.tech.conf`](../coordinator/dist/nginx-coordinator.malibu.tech.conf),
+[`dist/nginx-snippets/`](../coordinator/dist/nginx-snippets/),
+[`dist/test/check_nginx_stats_test.sh`](../coordinator/dist/test/check_nginx_stats_test.sh).
 
 ### Step 4.C — observability + runbook
 
@@ -393,7 +393,7 @@ Headline closures from the end-of-implementation audit:
 
 ## Local verification on locked HEAD `ff5bbfa`
 
-    cd phase4-coordinator
+    cd coordinator
     go build ./...                                    # PASS
     go vet ./... && go vet -tags=integration ./...    # PASS
     go test -count=1 ./...                            # PASS (default)
@@ -405,7 +405,7 @@ Headline closures from the end-of-implementation audit:
     # → every TestACN_* PASS (21 native ACs + 6 Step 4.C event
     #   landings); transcript at /tmp/ac-sweep-v.out
 
-    bash phase4-coordinator/dist/test/check_nginx_stats_test.sh
+    bash coordinator/dist/test/check_nginx_stats_test.sh
     # → ok: nginx -t passes
     # → ok: AC-8: 60 anonymous /overview pass, 61st returns 429 + Retry-After + §5.9 envelope
     # → ok: keyed-bypass: 100 valid-keyed /leaderboard pass without edge 429

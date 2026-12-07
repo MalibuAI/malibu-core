@@ -136,7 +136,7 @@ DO NOT EXECUTE YET:
    direct-deploy recovery procedure (catalog-release-provider-upgrade.md
    §6.3 step 3) before any write.
 2. Upload /tmp/tier2-catalog.republish.signed.json to Pearl through
-   phase4-coordinator/dist/deploy-pearl-vps.sh (never scp the file directly
+   coordinator/dist/deploy-pearl-vps.sh (never scp the file directly
    onto the live path — the deploy script owns the mutex, verification, and
    rollback).
 3. Confirm the deployed sha256 differs from 309f67affe840974d04b571db86f343933e3a5785a388d4a39d61c3da0fe1874

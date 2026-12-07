@@ -35,7 +35,7 @@ Codex 4-lane converged in 3 rounds. Claude critic found 3 HIGH issues codex miss
 
 **Three IMPL deltas vs as-built (§1.2):**
 1. §3.2 modelID-match-required (parser change in `ToolCallParser.swift:482-487`)
-2. §8.4 commit-worthy delta validator (coordinator change in `phase4-coordinator/internal/buyer/server.go:2482-2605`)
+2. §8.4 commit-worthy delta validator (coordinator change in `coordinator/internal/buyer/server.go:2482-2605`)
 3. AC-20 docs + AC-24 coordinator request-side WS-frame test + AC-23 baseline-pin file (`tools/version-pins/openai-python-spec-018-v0_1_3-baseline.txt`)
 
 **Security boundary:** v0.1 trusts provider modelID assertion; buyer-side validation obligation in §1 + AC-20; v0.2 §10a #2 closes the malicious-provider case via `model_hash` → family registry on top of live SPEC-008 Pillar A + SPEC-011 v0.5 infrastructure.

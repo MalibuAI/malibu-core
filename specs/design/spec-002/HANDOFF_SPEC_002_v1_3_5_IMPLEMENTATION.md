@@ -59,7 +59,7 @@ without `--enable-warm-swap` is wire-identical to v1.2.4).
 
 ## 2. What you need to do — SPEC-002 v1.3.5 implementation
 
-The coordinator is **Go**, lives in `phase4-coordinator/`, deploys to
+The coordinator is **Go**, lives in `coordinator/`, deploys to
 `coordinator.malibu.tech` (Pearl VPS). It accepts WebSocket
 connections from the provider binaries and routes inference requests
 from buyers.
@@ -72,7 +72,7 @@ Read the whole file but focus on:
   `LastLoadingState` sticky, `AuthAttemptRetention` map
 - **§7.1** — heartbeat field extension + **ApplyHeartbeat
   REPLACEMENT** (this is the most consequential change — two-path
-  dispatch at `phase4-coordinator/internal/pool/provider.go:411-432`)
+  dispatch at `coordinator/internal/pool/provider.go:411-432`)
 - **§7.4** — `/v1/status` opt-in echo
 - **§7.8** (new) — v2 `auth_request` provider handshake (first
   normative coordinator-side documentation)
@@ -316,7 +316,7 @@ land together.
    `specs/AUDIT_SPEC_001_v1_3_IMPL_PR5_PROMPT.md` to understand the
    three-dimension review structure (code / security / architect).
 
-5. **Inspect** the current `phase4-coordinator/` codebase:
+5. **Inspect** the current `coordinator/` codebase:
    - `internal/pool/provider.go:411-432` — the ApplyHeartbeat code
      path SPEC-002 v1.3.5 will REPLACE
    - `internal/ws/server.go:354-355` — where `auth_attempt_id` is

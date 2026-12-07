@@ -400,7 +400,7 @@ the promotion event (`get-pool` shows it as `root_custody_class`).
 
   `active` never goes straight to `retired`: the coordinator answers 400
   `invalid_event` (`validLifecycleTransition`,
-  `phase4-coordinator/internal/trustpool/durable_store.go`). `retired` also
+  `coordinator/internal/trustpool/durable_store.go`). `retired` also
   fails with `delivery_drain_pending` while the pool still has in-flight
   deliveries; retry once they finish.
 - Reading the ledger for a pool route: `ledger_request_credits.usage_source`
@@ -619,7 +619,7 @@ settled, so traffic stops and holds drain first:
 
    Decide the tier with `git merge-base --is-ancestor 747557cc <target>` and
    the same check against the #1754, #1816, #1880, TensorFold and vLLM merge commits
-   (TensorFold's added `phase4-coordinator/cmd/malibu-connector/engine.go`;
+   (TensorFold's added `coordinator/cmd/malibu-connector/engine.go`;
    vLLM's added `RuntimeSourceVLLMLoopback`).
 
    **#1880 downgrade blockers.** A target older than `p1880` rejects a later
@@ -820,7 +820,7 @@ settled, so traffic stops and holds drain first:
    V2 = b"macprovider/spec042/manifest-snapshot/v2"
 
    def allowlists(snap, tagged, event_id):
-       # Strict decode of the snapshot (phase4-coordinator/internal/
+       # Strict decode of the snapshot (coordinator/internal/
        # poolmanifest/persist.go): every runtime_allowlist string and every
        # extension id of every accepted v2 policy core.
        pos = len(V2 if tagged else V1)
@@ -983,7 +983,7 @@ stopped and holds drained, and only as:
    own version must stay), and the short-lived `oauth_states`,
    `oauth_handoffs` and `concurrency_reservations`, which are empty or
    expired once traffic is stopped. Check the list against the gateway's
-   `CREATE TABLE` statements (`phase5-gateway/internal/storage/sqlite/`)
+   `CREATE TABLE` statements (`gateway/internal/storage/sqlite/`)
    for both releases before the export: a table added since this runbook
    was written belongs in it too.
 5. Run the printed recipe's restore steps with the named snapshot and binary,

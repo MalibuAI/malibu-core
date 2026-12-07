@@ -20,7 +20,7 @@
 #   1 code_changed      coordinator/gateway code differs from the live tag (rule 2:
 #                       never cut a runtime release to ship tooling only)
 #   2 signed_tag        signed annotated tag on origin/main HEAD; blocked while an
-#                       open non-draft PR touches phase4-coordinator/, phase5-gateway/
+#                       open non-draft PR touches coordinator/, gateway/
 #                       or catalog rate-card/alias files (merge it first, or
 #                       PEARL_RUNTIME_ALLOW_OPEN_PRS=1 plus
 #                       PEARL_RUNTIME_ALLOW_OPEN_PRS_REASON)
@@ -439,7 +439,7 @@ RETENTION_SCOPE="retention-run"
 open_runtime_prs() {
   gh pr list -R "$(gh_repo)" --state open --limit 200 --json number,isDraft,files \
     --jq '[.[] | select(.isDraft | not) | select(any(.files[]?.path;
-      test("^(phase4-coordinator|phase5-gateway)/") or
+      test("^(coordinator|gateway)/") or
       test("^catalog/(autotune|static)/.*(rate-card|alias)"))) | "#\(.number)"] | join(", ")'
 }
 
@@ -1877,9 +1877,9 @@ gather() {
       # relayblind is the protocol both binaries link, so a non-test edit there
       # is a shipped change. A tag that predates the directory still diffs cleanly.
       local diff_rc=0
-      git -C "$REPO_ROOT" diff --quiet "$live" "$ref" -- phase4-coordinator phase5-gateway relayblind \
+      git -C "$REPO_ROOT" diff --quiet "$live" "$ref" -- coordinator gateway relayblind \
         ':(exclude)*_test.go' ':(exclude)*/testdata/*' ':(exclude)*.md' \
-        ':(exclude)phase4-coordinator/dist/*' ':(exclude)phase5-gateway/dist/*' 2>/dev/null || diff_rc=$?
+        ':(exclude)coordinator/dist/*' ':(exclude)gateway/dist/*' 2>/dev/null || diff_rc=$?
       case "$diff_rc" in
         0) changed=false ;;
         1) changed=true ;;
@@ -2027,7 +2027,7 @@ git push origin refs/tags/$T"
   # Pearl: the provisioner's --check logs in with the DSN and applies the
   # least-privilege policy; only valid/absent/invalid comes back.
   local pearl_env="${PEARL_COORDINATOR_ENV:-/etc/macprovider/coordinator.env}" rec_rc=0
-  local provisioner="phase4-coordinator/dist/provision-app-attest-recorder.py"
+  local provisioner="coordinator/dist/provision-app-attest-recorder.py"
   [[ "$pearl_env" =~ ^/[A-Za-z0-9._/-]+$ ]] || refuse "PEARL_COORDINATOR_ENV must be an absolute path"
   if [ -z "${PEARL_SSH:-}" ]; then
     step app_attest_recorder pending "PEARL_SSH is unset"
@@ -2044,7 +2044,7 @@ git push origin refs/tags/$T"
         fi
         step app_attest_recorder pending "$why"
         set_next app_attest_recorder mutate "Provision the app_attest_recorder login on Pearl (one-time)" \
-"tar -C phase4-coordinator/dist -cf - app-attest-recorder-bootstrap.sql provision-app-attest-recorder.py |
+"tar -C coordinator/dist -cf - app-attest-recorder-bootstrap.sql provision-app-attest-recorder.py |
   ssh \"\$PEARL_SSH\" 'set -e; d=\$(mktemp -d); trap \"rm -rf \$d\" EXIT; tar -C \$d -xf -; python3 -I \$d/provision-app-attest-recorder.py --env-file $pearl_env --sql \$d/app-attest-recorder-bootstrap.sql$rotate'" "$why"
         next_meta app_attest_recorder "$ROLLOUT_DOC#app-attest-recorder-one-time" "" ;;
       *)

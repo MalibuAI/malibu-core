@@ -204,7 +204,7 @@ func TestComputeIntegrityScoringHonestPassesSubstitutedFails(t *testing.T) {
 // requires one (SPEC-036 FR-20). The content is the checked-in generic corpus.
 func ciPrivateCorpus(t *testing.T) string {
 	t.Helper()
-	raw, err := os.ReadFile(filepath.Join("..", "..", "phase4-coordinator", "internal", "computeintegrity", "corpus", "generic_v1.json"))
+	raw, err := os.ReadFile(filepath.Join("..", "..", "coordinator", "internal", "computeintegrity", "corpus", "generic_v1.json"))
 	if err != nil {
 		t.Fatal(err)
 	}

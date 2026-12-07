@@ -72,7 +72,7 @@ CATALOG_DIR = ROOT / "catalog" / "autotune"
 STATIC_DIR = ROOT / "catalog" / "static"
 SWIFT_SOURCE = ROOT / "phase3-binary" / "Sources" / "macprovider-cli" / "AutotuneRecommend.swift"
 SWIFT_GENERATED = ROOT / "phase3-binary" / "Sources" / "macprovider-cli" / "AutotuneCatalog.generated.swift"
-GO_REJECTED_RELEASES_GENERATED = ROOT / "phase4-coordinator" / "internal" / "autotune" / "rejected_release_ids.generated.go"
+GO_REJECTED_RELEASES_GENERATED = ROOT / "coordinator" / "internal" / "autotune" / "rejected_release_ids.generated.go"
 KEYS_PATH = CATALOG_DIR / "trusted-keys.json"
 MANIFEST_PATH = CATALOG_DIR / "release.json"
 # SPEC-023 §3.8 (R028): one detached signature over the exact release.json
@@ -199,7 +199,7 @@ ARTIFACT_RUNTIME_SOURCE_MIN_CONSUMER = {"mlxlm_loopback": (0, 17, 0), "omlx_loop
 # (runtime_format, source_ref.kind) -> the SPEC-023 revision that made the
 # source tuple legal. This is independent of allowed_runtime_sources floors.
 ARTIFACT_SOURCE_KIND_MIN_CONSUMER = {("gguf", "huggingface_revision"): (0, 16, 0)}
-# SPEC-005 §5.5 NormalizeModelKey parity (phase4-coordinator/internal/billing/formula.go).
+# SPEC-005 §5.5 NormalizeModelKey parity (coordinator/internal/billing/formula.go).
 KNOWN_MODEL_NAMESPACES = frozenset({"mlx-community", "openai", "google", "meta-llama", "nvidia", "qwen"})
 TIER2_HASH_SCOPES = {
     "primary_weight_file",
@@ -225,7 +225,7 @@ INT64_MAX = 2**63 - 1
 OPENSSL_PROBE_TIMEOUT_SECONDS = 5
 OPENSSL_VERIFY_TIMEOUT_SECONDS = 15
 SIGN_CATALOG_GO_PATH = ROOT / "scripts" / "sign-catalog.go"
-COORDINATOR_YAML_PATH = ROOT / "phase4-coordinator" / "dist" / "coordinator.yaml"
+COORDINATOR_YAML_PATH = ROOT / "coordinator" / "dist" / "coordinator.yaml"
 GO_PROBE_TIMEOUT_SECONDS = 5
 TIER2_SIGN_VERIFY_TIMEOUT_SECONDS = 60
 FIXED_GO_EXECUTABLES = (
@@ -578,7 +578,7 @@ def canonical_sorted_bytes(value: dict) -> bytes:
 def normalize_model_key(model: str) -> str:
     """Python port of SPEC-005 §5.5 `NormalizeModelKey`.
 
-    Mirrors `phase4-coordinator/internal/billing/formula.go::NormalizeModelKey`
+    Mirrors `coordinator/internal/billing/formula.go::NormalizeModelKey`
     exactly, including `knownModelNamespace` and `servedAliasNamespace`. It is
     used only for the §3.3.1 rule-7 authoring-time invariant ("a recommendable
     row MUST resolve to a rate row"), never for billing. The port is pinned by a
@@ -1963,7 +1963,7 @@ def check_rate_card_parity(rate_card_obj: dict, coordinator_text: str) -> None:
 def coordinator_rate_card_yaml(rate_card_obj: dict) -> str:
     """Deterministic `rewards.rate_card:` block for the published rows.
 
-    The operator pastes this into `phase4-coordinator/dist/coordinator.yaml` when
+    The operator pastes this into `coordinator/dist/coordinator.yaml` when
     a class expansion introduces or changes a fallback row; the rule-9 parity gate
     above then refuses to cut a release until the committed config agrees. The
     generator emits rather than rewrites because that file carries reviewed
@@ -4246,7 +4246,7 @@ def validate_tier2_catalog(data: bytes, allow_expired: bool = False) -> dict:
 def _yaml_block_value(text: str, block: str, key: str) -> str | None:
     """Read `block.key` from a simple flat YAML mapping.
 
-    Mirrors `yaml_block_value` in phase4-coordinator/dist/deploy-pearl-vps.sh
+    Mirrors `yaml_block_value` in coordinator/dist/deploy-pearl-vps.sh
     so both tools agree on the same coordinator.yaml without adding a PyYAML
     dependency to this script.
     """
@@ -4335,7 +4335,7 @@ def load_tier2_trusted_public_key(
     member.
 
     Reads `tier2.catalog_public_key` from the same committed
-    `phase4-coordinator/dist/coordinator.yaml` that `deploy-pearl-vps.sh`
+    `coordinator/dist/coordinator.yaml` that `deploy-pearl-vps.sh`
     pins before upload, so `catalog-release.py` and the deploy pipeline
     agree on one trusted key. Deliberately no environment-variable override:
     an ambient env var would let anything that can set process environment
@@ -5084,7 +5084,7 @@ PENDING_DISTRIBUTION_SURFACES: tuple[tuple[str, str], ...] = ()
 # Operator step at the activation deploy (not a code surface): the coordinator
 # answers 404 on /v1/catalog-artifacts until its config names the feed pair.
 ACTIVATION_DEPLOY_STEPS = (
-    ("coordinator config", "set autotune.catalog_artifacts_path + autotune.catalog_artifacts_sig_path in the deploy that installs the activation release (phase4-coordinator/dist/coordinator.yaml); the route answers 404 until then"),
+    ("coordinator config", "set autotune.catalog_artifacts_path + autotune.catalog_artifacts_sig_path in the deploy that installs the activation release (coordinator/dist/coordinator.yaml); the route answers 404 until then"),
 )
 # Requirements this slice records but does not enforce; each is owned by a
 # later slice and named here so `status` never reads as complete.
@@ -6707,7 +6707,7 @@ def verify_directory(
 
 def cmd_emit_coordinator_rate_card(output_path: pathlib.Path | None, from_source: bool = False) -> None:
     """Emit the `rewards.rate_card:` block that the release's published rate card
-    requires of `phase4-coordinator/dist/coordinator.yaml` (SPEC-023 §3.3.1 rule 4).
+    requires of `coordinator/dist/coordinator.yaml` (SPEC-023 §3.3.1 rule 4).
 
     The generator emits rather than rewrites: coordinator.yaml carries reviewed
     money-path provenance comments, so the operator pastes the changed rows into
@@ -7490,7 +7490,7 @@ def _rate_card_rows_content(directory: pathlib.Path) -> str:
 ACKNOWLEDGED_PRICING_MOVES_PATH = CATALOG_DIR / "acknowledged-pricing-moves.json"
 ACKNOWLEDGED_PRICING_MOVES_SCHEMA = "macprovider.acknowledged-pricing-moves.v1"
 PRICING_EFFECTIVE_DIFF_SCHEMA = "macprovider.pricing-effective-diff.v1"
-COORDINATOR_CONFIG_REPO_PATH = "phase4-coordinator/dist/coordinator.yaml"
+COORDINATOR_CONFIG_REPO_PATH = "coordinator/dist/coordinator.yaml"
 # `MODEL_KEY` modulo ASCII case: on these names Python and Go `NormalizeModelKey`
 # agree exactly (ASCII only, no whitespace, so strip/lower cannot diverge). Any
 # other name is left to the Go validator (C2) and reported as unresolved.
@@ -8508,7 +8508,7 @@ def main() -> int:
         type=pathlib.Path,
         help=(
             "coordinator.yaml whose tier2.catalog_public_key authenticates --release's tier2-catalog.json "
-            "(default: the repository phase4-coordinator/dist/coordinator.yaml)"
+            "(default: the repository coordinator/dist/coordinator.yaml)"
         ),
     )
     splice_parser = sub.add_parser(

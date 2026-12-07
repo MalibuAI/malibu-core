@@ -47,7 +47,7 @@ func TestPricingLaneBootRefusesMismatchedPair(t *testing.T) {
 // generic 500 `internal_error` / "could not generate wholesale statement"
 // and the coordinator logs nothing: ErrWholesaleConflictingGenerations is
 // dropped by the handler's default branch
-// (phase4-coordinator/internal/billing/wholesale.go wholesaleStatements
+// (coordinator/internal/billing/wholesale.go wholesaleStatements
 // POST). An operator cannot tell a data conflict that needs investigation
 // from a store outage. This test is expected to FAIL until the handler
 // names the error (response code/message or a log line).

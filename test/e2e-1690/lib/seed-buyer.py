@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Insert one active buyer account + API key into the gateway SQLite DB (same
-HMAC-SHA256 key hash as phase5-gateway/internal/auth/keys.go and the E1
+HMAC-SHA256 key hash as gateway/internal/auth/keys.go and the E1
 harness seedGatewayAccountAndKey). Prints the full key on stdout only."""
 import base64, datetime, hashlib, hmac, os, sqlite3, sys
 db, secret = sys.argv[1], sys.argv[2]

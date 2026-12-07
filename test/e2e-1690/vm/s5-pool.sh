@@ -25,8 +25,8 @@ K=/root/e2e/keys
 
 # ---- lab static release + tier2 (built and signed inside the VM) ------------
 if [ ! -x /root/e2e/bins/labtool ]; then
-  printf '{"Replace":{"%s/phase4-coordinator/cmd/lab1690m6/main.go":"%s/scripts/lab/1690-m6/labtool/main.go"}}' "$WT" "$WT" >/root/e2e/labtool-overlay.json
-  ( cd $WT/phase4-coordinator && go build -overlay /root/e2e/labtool-overlay.json -o /root/e2e/bins/labtool ./cmd/lab1690m6 ) >"$EV/labtool-build.log" 2>&1 || die "labtool build failed"
+  printf '{"Replace":{"%s/coordinator/cmd/lab1690m6/main.go":"%s/scripts/lab/1690-m6/labtool/main.go"}}' "$WT" "$WT" >/root/e2e/labtool-overlay.json
+  ( cd $WT/coordinator && go build -overlay /root/e2e/labtool-overlay.json -o /root/e2e/bins/labtool ./cmd/lab1690m6 ) >"$EV/labtool-build.log" 2>&1 || die "labtool build failed"
 fi
 rm -rf $STATIC; install -d -o root -g macprovider -m 0750 $STATIC
 /root/e2e/bins/labtool static-release --out-dir $STATIC --key-file $K/lab-static.ed25519 --release e2e-1690-lab-r1 \

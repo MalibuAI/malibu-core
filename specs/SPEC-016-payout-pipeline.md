@@ -182,8 +182,8 @@ three event rows:
   rotate again or restart to enforce hardening immediately. Future
   RPC wrappers MUST forward `CloseIdleConnections()` to remain
   rotation-safe; this WARN is the canary for that contract.
-IMPL surface: `phase4-coordinator/internal/payout/orphans.go`
-(LIMIT + backlog gauge) and `phase4-coordinator/internal/payout/chronic.go`
+IMPL surface: `coordinator/internal/payout/orphans.go`
+(LIMIT + backlog gauge) and `coordinator/internal/payout/chronic.go`
 (sliding-window tracker + `TrackingRPCClient` wrapper).
 
 **§4.7 step 5 production cap (NORMATIVE in v0.1.22).** The
@@ -431,11 +431,11 @@ commit `e0d838f`):**
 
 Initial draft. Defined the contract by which the existing
 `ledger_payout_ready` rows produced by
-`phase4-coordinator/internal/billing/settlement.go` (SPEC-005
+`coordinator/internal/billing/settlement.go` (SPEC-005
 §11.x) are turned into on-chain USDC transfers on Base
 mainnet to operator-owned provider payout addresses, then
 claimed via the existing `ClaimPayoutReady` primitive at
-`phase4-coordinator/internal/billing/payout.go:10`.
+`coordinator/internal/billing/payout.go:10`.
 
 **Rail locked: USDC on Base (chain id 8453).** Rationale lives
 in `beta/DECISION_CRITERIA.md` Entry 88 (rail decision), not in
@@ -457,7 +457,7 @@ if it ever ships.
 
 Accounting schema is already complete — `payout_currency`
 and `payout_external_id` columns on `ledger_payout_ready`
-(`phase4-coordinator/internal/billing/store.go:111-112`) were
+(`coordinator/internal/billing/store.go:111-112`) were
 added in anticipation of exactly this work. SPEC-016's IMPL
 MUST NOT modify the `ledger_payout_ready` DDL nor the existing
 `trg_lpr_terminal_status_guard` trigger at
@@ -465,7 +465,7 @@ MUST NOT modify the `ledger_payout_ready` DDL nor the existing
 
 `ClaimPayoutReady` is the only claim primitive — IMPL MUST
 call the existing function at
-`phase4-coordinator/internal/billing/payout.go:10`, NOT define
+`coordinator/internal/billing/payout.go:10`, NOT define
 a replacement.
 
 Hot-wallet design at v0.1.1 is local-file + operator-supplied
@@ -518,7 +518,7 @@ It does NOT specify:
 
 - Settlement (the production of `ledger_payout_ready` rows) —
   that lives in SPEC-005 and ships today via
-  `phase4-coordinator/internal/billing/settlement.go:79-130`.
+  `coordinator/internal/billing/settlement.go:79-130`.
 - Portal UI — that lives in SPEC-014; SPEC-016 only defines the
   data shape the portal consumes.
 - Buyer billing (gross credits, splits, rate cards) — SPEC-005
@@ -597,7 +597,7 @@ deliberate cut; the default remains `payout.enabled = false`.
 
 There is no `providers` table on the coordinator today —
 provider identity lives in `provider_tokens`
-(`phase4-coordinator/internal/auth/tokens.go:247`) and the
+(`coordinator/internal/auth/tokens.go:247`) and the
 in-memory `pool.Registry`. SPEC-016 IMPL MUST create:
 
 ```sql
@@ -664,7 +664,7 @@ The IMPL MUST validate, before INSERT or UPDATE:
    A mixed-case address whose checksum DOES NOT match the
    canonical EIP-55 checksum is REJECTED.
 3. `provider_id` MUST already exist in `provider_tokens`
-   (`phase4-coordinator/internal/auth/tokens.go:247`).
+   (`coordinator/internal/auth/tokens.go:247`).
    Rejection on miss emits
    `provider_payout_address_rejected_unknown_provider`.
 4. Address MUST NOT be in the deny-list. The deny-list MUST
@@ -812,11 +812,11 @@ address. The canonical form is logged server-side per §3.4.
 ### 3.3 Registration / rotation endpoint
 
 The handler and the `provider_payout_addresses` CRUD live in
-`phase4-coordinator/internal/payout/addresses.go`. `billing/`
+`coordinator/internal/payout/addresses.go`. `billing/`
 reads the table via a thin read-only accessor exposed by
 `payout/`. The endpoint mounts on the `:8444` ws-mux listener
 (the same listener that hosts `/providers/{id}/earnings` per
-`phase4-coordinator/internal/billing/endpoints.go:68` — auth
+`coordinator/internal/billing/endpoints.go:68` — auth
 realm is per-path, NOT per-listener).
 
 IMPL MUST declare every registered handler in a single
@@ -1036,7 +1036,7 @@ system-wide via §7.4 reconciliation.
 
 ### 4.1 Package layout
 
-IMPL MUST add `phase4-coordinator/internal/payout/`
+IMPL MUST add `coordinator/internal/payout/`
 containing:
 
 - `runner.go` — periodic loop.
@@ -1640,7 +1640,7 @@ any step on error and logging structurally:
 8. **Claim.** Call
    `ClaimPayoutReady(ctx, payoutID, expectedGrossCredits,
    payoutExternalID, "USDC-BASE")` at
-   `phase4-coordinator/internal/billing/payout.go:10`.
+   `coordinator/internal/billing/payout.go:10`.
    Signature is
    `(ctx context.Context, payoutID int64, expectedGrossCredits int64, payoutExternalID, payoutCurrency string) (bool, error)`.
    `expectedGrossCredits` MUST be `lpr.gross_credits` from
@@ -2136,7 +2136,7 @@ compensation via §9.5b.1) does NOT apply.
 Base reorgs past `payout.tuning.confirmation_blocks` are vanishingly
 rare in practice but possible. The
 `trg_lpr_terminal_status_guard` trigger
-(`phase4-coordinator/internal/billing/store.go:121-126`) is
+(`coordinator/internal/billing/store.go:121-126`) is
 intentional and v0.1.1 does NOT bypass it.
 
 **Reorg poll cadence (NORMATIVE — v0.1.20 round-20 M1
@@ -4052,7 +4052,7 @@ promotion of `payout_chain_balance_drift_positive`,
 `payout_chain_balance_drift_negative`,
 `payout_rpc_disagreement`, `payout_signer_unavailable`, and
 `payout_invariant_violation` to the existing audit-store
-schema (`phase4-coordinator/internal/audit/store.go`, which
+schema (`coordinator/internal/audit/store.go`, which
 already has `receipt_rotation` + `swap_event`) is a SPEC-016
 v0.2 candidate (Appendix B) — deferred because the journalctl
 path is sufficient for the v0.1 alert workflow.
@@ -4129,7 +4129,7 @@ Rate-limit posture is IDENTICAL to
 `/providers/{id}/earnings`: bound by
 `endpoints.provider_payouts.rate_limit_per_minute` (default
 60); the existing per-provider sliding-window limiter at
-`phase4-coordinator/internal/billing/endpoints.go:453-465`
+`coordinator/internal/billing/endpoints.go:453-465`
 MUST be reused, NOT reimplemented.
 
 ### 7.4 Weekly reconciliation queries
@@ -4137,7 +4137,7 @@ MUST be reused, NOT reimplemented.
 The operator MUST be able to run a small set of SQL queries
 that confirms in-DB ledger matches on-chain ledger over an
 arbitrary window. IMPL MUST commit them as a checked-in file
-at `phase4-coordinator/internal/payout/reconcile.sql`.
+at `coordinator/internal/payout/reconcile.sql`.
 
 ```sql
 -- Per-provider sum of on-chain transfers vs in-DB credits.
@@ -4672,7 +4672,7 @@ discharged:
      `trg_lpr_terminal_status_guard` on `ledger_payout_ready`
      with that EXACT NAME (case-sensitive). The trigger
      already exists today at
-     `phase4-coordinator/internal/billing/store.go:121-126`;
+     `coordinator/internal/billing/store.go:121-126`;
      the cross-spec contract is that SPEC-005 MUST NOT rename
      or drop it across schema migrations (it would
      be valid for SPEC-005 to re-issue the same
@@ -4821,7 +4821,7 @@ fresh session after this v0.1.x merges. That prompt will:
   `payout_chain_balance_drift_negative`,
   `payout_rpc_disagreement`,
   `payout_signer_unavailable`, `payout_invariant_violation`)
-  into `phase4-coordinator/internal/audit/store.go`. NOTE:
+  into `coordinator/internal/audit/store.go`. NOTE:
   `/admin/payout/abandon-attempt` (§4.6),
   `/admin/payout/record-orphan` (§4.7), and
   `/admin/payout/record-funding` (§4.9) are IN-SCOPE for

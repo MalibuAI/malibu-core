@@ -52,7 +52,7 @@ deploys only restart/validate those bytes after release provenance gates pass.
 Dev-only cross-compile (not production deployable):
 
 ```bash
-cd phase4-coordinator
+cd coordinator
 ALLOW_NON_RELEASE_COORDINATOR_BUILD=1 \
 VERSION="$(git describe --always --dirty --tags)"
 GOOS=linux GOARCH=amd64 go build \
@@ -115,9 +115,9 @@ ExecStart=/opt/macprovider/coordinator \
   --config-overlay /etc/macprovider/coordinator.opoi-v0-staging.yaml
 ```
 
-Source template: `phase4-coordinator/dist/systemd/opoi-v0.conf.example`
+Source template: `coordinator/dist/systemd/opoi-v0.conf.example`
 
-Base unit (unchanged): `phase4-coordinator/dist/macprovider-coordinator.service`
+Base unit (unchanged): `coordinator/dist/macprovider-coordinator.service`
 
 ---
 

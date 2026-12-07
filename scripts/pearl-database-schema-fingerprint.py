@@ -7,7 +7,7 @@ the installed release. The coordinator has no single schema version: dozens of
 packages run idempotent DDL and backfills at startup, and what the services
 persist also depends on code that never mentions SQL. So the fingerprint is a
 deliberate over-approximation: a sha256 over every tracked non-test file under
-phase4-coordinator/ and phase5-gateway/ (Go source, embedded assets, .sql files,
+coordinator/ and gateway/ (Go source, embedded assets, .sql files,
 go.mod, go.sum). Equal fingerprints mean the server, stats sidecar, and CLI
 source are byte-identical, so the candidate cannot persist anything the
 installed release would not. Any server source change makes the updater
@@ -24,7 +24,7 @@ import sys
 from pathlib import PurePosixPath
 
 FORMAT = b"macprovider.pearl-database-schema-fingerprint.v2\n"
-MODULES = ("phase4-coordinator", "phase5-gateway")
+MODULES = ("coordinator", "gateway")
 MODULE_FILES = tuple(f"{module}/{name}" for module in MODULES for name in ("go.mod", "go.sum"))
 
 

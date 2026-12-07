@@ -83,8 +83,8 @@ at the binary layer. The real gaps:
 | Gap | Location | Effect |
 |---|---|---|
 | G-1 | Provider binary: 1 model per process, chosen at startup ([SPEC-001 §6.2](SPEC-001-phase3-binary.md), [MacProviderCLI.swift:18](../phase3-binary/Sources/macprovider-cli/MacProviderCLI.swift)) | Operator must restart to change model |
-| G-2 | WS auth: single `model_id`, no `supported_models[]` ([messages.go:8](../phase4-coordinator/internal/ws/messages.go)) | Coordinator only knows what is warm |
-| G-3 | Coordinator `Provider` struct: same — single `ModelID` ([provider.go:50](../phase4-coordinator/internal/pool/provider.go)) | Router cannot match "find a provider that supports X" |
+| G-2 | WS auth: single `model_id`, no `supported_models[]` ([messages.go:8](../coordinator/internal/ws/messages.go)) | Coordinator only knows what is warm |
+| G-3 | Coordinator `Provider` struct: same — single `ModelID` ([provider.go:50](../coordinator/internal/pool/provider.go)) | Router cannot match "find a provider that supports X" |
 | G-4 | Gateway dispatch rewrites `body.model` (SPEC-004 Entry 35 workaround) | Class-alias workaround for the missing capability negotiation |
 | G-5 | No discoverability surface for operators | Operators guess HF IDs |
 
@@ -559,7 +559,7 @@ advertisement without warm-swap behavior.
 
 #### 4.6.1 `/v1/models` aggregation
 
-Post-SPEC-010, gateway `/v1/models` ([server.go:143](../phase5-gateway/internal/router/server.go))
+Post-SPEC-010, gateway `/v1/models` ([server.go:143](../gateway/internal/router/server.go))
 returns the union of `SupportedModels` across all `Ready`
 (non-swapping) providers, deduplicated case-folded.
 
@@ -772,7 +772,7 @@ Defined as a provider that sends `auth` with no
 - Provider sends `supported_models` and `publishes_supported_models`;
   legacy coordinator's `json.Decoder` ignores unknown fields by
   default (verify: no `DisallowUnknownFields()` in
-  `phase4-coordinator/internal/ws/messages.go` parsers; standard Go
+  `coordinator/internal/ws/messages.go` parsers; standard Go
   behavior). Provider is admitted with `model_id` only.
 - Legacy coordinator never sends `set_model`. Provider never
   receives swap messages. Provider's swap capability lies dormant.
@@ -958,9 +958,9 @@ Phase 1 (gates v0.2 implementation):
   2026-06-06)
 - [phase3-binary/Sources/macprovider-cli/MacProviderCLI.swift](../phase3-binary/Sources/macprovider-cli/MacProviderCLI.swift)
 - [phase3-binary/Sources/macprovider-cli/ModelRuntime.swift](../phase3-binary/Sources/macprovider-cli/ModelRuntime.swift)
-- [phase4-coordinator/internal/ws/messages.go](../phase4-coordinator/internal/ws/messages.go)
-- [phase4-coordinator/internal/pool/provider.go](../phase4-coordinator/internal/pool/provider.go)
-- [phase5-gateway/internal/router/server.go](../phase5-gateway/internal/router/server.go)
+- [coordinator/internal/ws/messages.go](../coordinator/internal/ws/messages.go)
+- [coordinator/internal/pool/provider.go](../coordinator/internal/pool/provider.go)
+- [gateway/internal/router/server.go](../gateway/internal/router/server.go)
 - Decision-log Entry 21 (no premium positioning), Entry 35
   (SPEC-004 Pillar B dispatch-rewrite)
 - arm64golf canary run, 2026-06-05 (trigger)

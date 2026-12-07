@@ -26,7 +26,7 @@ except ImportError as exc:  # pragma: no cover - exercised only on deficient hos
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_MANIFEST = REPO_ROOT / "ops/pearl/config/source-of-truth.yaml"
-DEFAULT_TRACKED_CONFIG = REPO_ROOT / "phase4-coordinator/dist/coordinator.yaml"
+DEFAULT_TRACKED_CONFIG = REPO_ROOT / "coordinator/dist/coordinator.yaml"
 
 SECRET_FIELD_RE = re.compile(
     r"(^|[._-])(secret|token|keys?|dsn|password|credentials?|hmac)([._-]|$)",

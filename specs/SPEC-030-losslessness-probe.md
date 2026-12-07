@@ -14,7 +14,7 @@ distribution/TV verdict. SPEC-048 is a consumer cross-reference, not a
 pass; moved from `specs/design/spec-029/`) to resolve a number collision with
 `SPEC-029-sweep-workload-class-stratification.md`. The on-wire protocol constant
 remains `losslessness_probe_v1` and the JCS fixtures remain under
-`phase4-coordinator/test/jcs_fixtures/spec029/`; those code identifiers are
+`coordinator/test/jcs_fixtures/spec029/`; those code identifiers are
 intentionally NOT renamed here — renaming a shipped wire constant is a
 back-compat-bearing code change, out of scope for this doc relocation.
 

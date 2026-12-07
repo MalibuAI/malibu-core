@@ -14,7 +14,7 @@ Pay special attention to:
   § 13  coordinator.yaml config keys
 
 After completing each Part below, run:
-  cd phase4-coordinator && GOCACHE=/private/tmp/macprovider-go-build-cache go build ./...
+  cd coordinator && GOCACHE=/private/tmp/macprovider-go-build-cache go build ./...
 Fix any build errors before moving to the next Part.
 Run the full test suite only at Part F.
 
@@ -22,7 +22,7 @@ Run the full test suite only at Part F.
 
 ## PART A — Shared DB connection
 
-File: phase4-coordinator/internal/requestlog/store.go
+File: coordinator/internal/requestlog/store.go
 
 Add one method if it does not already exist:
 
@@ -32,13 +32,13 @@ This allows the billing package to share the same SQLite connection for
 ACID transactions that span request_log + ledger tables (D9 requirement).
 
 Build check:
-  cd phase4-coordinator && GOCACHE=/private/tmp/macprovider-go-build-cache go build ./...
+  cd coordinator && GOCACHE=/private/tmp/macprovider-go-build-cache go build ./...
 
 ---
 
 ## PART B — Config additions
 
-File: phase4-coordinator/internal/config/config.go
+File: coordinator/internal/config/config.go
 
 Add the following structs and wire them into the root Config struct.
 Follow the existing pattern (YAML tags, setDefaults, validate).
@@ -93,7 +93,7 @@ Validation:
   - RateCard must contain a "default" entry
   - Each rate card entry: both fields must be >= 0
 
-File: phase4-coordinator/coordinator.yaml.example
+File: coordinator/coordinator.yaml.example
 
 Add the SPEC-005 section:
 
@@ -123,13 +123,13 @@ Add the SPEC-005 section:
     provider_earnings_rate_limit_per_minute: 60
 
 Build check:
-  cd phase4-coordinator && GOCACHE=/private/tmp/macprovider-go-build-cache go build ./...
+  cd coordinator && GOCACHE=/private/tmp/macprovider-go-build-cache go build ./...
 
 ---
 
 ## PART C — Billing package
 
-Create phase4-coordinator/internal/billing/ with the files below.
+Create coordinator/internal/billing/ with the files below.
 Use modernc.org/sqlite (already a dependency). No new modules.
 
 ### C.1 store.go — SQLite migration and base store
@@ -416,7 +416,7 @@ All error responses use envelope:
   {"error":{"code":"...","message":"..."}}
 
 Build check after C.7:
-  cd phase4-coordinator && GOCACHE=/private/tmp/macprovider-go-build-cache go build ./...
+  cd coordinator && GOCACHE=/private/tmp/macprovider-go-build-cache go build ./...
 
 ---
 
@@ -506,13 +506,13 @@ Mount billing handlers:
   providerMux.Handle("/providers/", billingHandler)
 
 Build check:
-  cd phase4-coordinator && GOCACHE=/private/tmp/macprovider-go-build-cache go build ./...
+  cd coordinator && GOCACHE=/private/tmp/macprovider-go-build-cache go build ./...
 
 ---
 
 ## PART E — Tests
 
-### E.1 phase4-coordinator/internal/billing/formula_test.go
+### E.1 coordinator/internal/billing/formula_test.go
 
 TestComputeCredits_WorkedExamples — verify all four worked examples
 from SPEC-005 § 5.4 exactly:
@@ -540,7 +540,7 @@ TestParseShareBps:
   1.0  → 10000
   0.0  → 0
 
-### E.2 phase4-coordinator/internal/billing/store_test.go
+### E.2 coordinator/internal/billing/store_test.go
 
 TestBillingMigration — open an in-memory *sql.DB (modernc.org/sqlite
 with "file::memory:?cache=shared" or ":memory:"), run NewStore,
@@ -580,7 +580,7 @@ Verify exactly one ledger_payout_ready row and no duplicate settlement_id.
 TestNextMondayUTC — given Wednesday 2026-06-03, expect Monday 2026-06-08
 00:00:00 UTC.
 
-### E.3 phase4-coordinator/internal/billing/endpoints_test.go
+### E.3 coordinator/internal/billing/endpoints_test.go
 
 TestSummaryEndpoint — insert known rows, call GET /admin/ledger/summary
 with correct operator key, verify JSON keys match § 11.1 example shape
@@ -607,7 +607,7 @@ call /providers/x/earnings; expect 503 with code "unavailable".
 
 ## PART F — Full test suite
 
-  cd phase4-coordinator && \
+  cd coordinator && \
     GOCACHE=/private/tmp/macprovider-go-build-cache \
     go test ./... 2>&1 | tail -60
 
@@ -619,14 +619,14 @@ proceeding to Part G.
 ## PART G — Commit
 
   git add \
-    phase4-coordinator/internal/billing/ \
-    phase4-coordinator/internal/requestlog/store.go \
-    phase4-coordinator/internal/config/config.go \
-    phase4-coordinator/internal/config/config_test.go \
-    phase4-coordinator/internal/buyer/server.go \
-    phase4-coordinator/internal/buyer/server_test.go \
-    phase4-coordinator/cmd/coordinator/main.go \
-    phase4-coordinator/coordinator.yaml.example
+    coordinator/internal/billing/ \
+    coordinator/internal/requestlog/store.go \
+    coordinator/internal/config/config.go \
+    coordinator/internal/config/config_test.go \
+    coordinator/internal/buyer/server.go \
+    coordinator/internal/buyer/server_test.go \
+    coordinator/cmd/coordinator/main.go \
+    coordinator/coordinator.yaml.example
 
   git commit -m "$(cat <<'EOF'
 feat(coordinator): SPEC-005 billing — ledger, settlement, reconciliation, endpoints

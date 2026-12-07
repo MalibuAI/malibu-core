@@ -63,13 +63,13 @@ settlement finality backed by signed, catalog-matching receipt verdicts.
 
 - Item 1 streaming money-path closure is covered by a deterministic
   coordinator/gateway contract pair, not by a live-network run. The coordinator
-  side is `phase4-coordinator/internal/billing/spec022_money_gate_test.go`
+  side is `coordinator/internal/billing/spec022_money_gate_test.go`
   `TestSPEC022StreamingVerifiedReceiptCreatesBuyerFinalityAndProviderPayout`:
   a signed, catalog-matching streaming receipt with a non-empty delivered output
   prefix creates no provider-positive payable row before verification, then
   creates verified buyer-debit finality and receipt-bound provider payout
   eligibility from coordinator-observed usage after verification. The gateway
-  side is `phase5-gateway/internal/router/server_test.go`
+  side is `gateway/internal/router/server_test.go`
   `TestSPEC022GatewayStreamingReconcileConsumesCoordinatorVerifiedFinality`:
   a held streaming reservation is settled only from the coordinator internal
   finality contract and records buyer debit usage with
@@ -88,28 +88,28 @@ settlement finality backed by signed, catalog-matching receipt verdicts.
   `spec022_verified` with `coordinator_observed` 8/12/20 token totals after the
   coordinator finality endpoint resolves the gateway external request ID to the
   coordinator-internal receipt verdict.
-- `phase5-gateway/internal/config/config.go` exposes
+- `gateway/internal/config/config.go` exposes
   `settlement.reconcile_enabled`, `settlement.reconcile_interval_s`,
   `settlement.reconcile_batch_limit`, and
   `settlement.reconcile_request_timeout_s`, and validates enabled
   configurations fail closed.
-- `phase5-gateway/cmd/gateway/main.go` starts `runSettlementReconciler` when
+- `gateway/cmd/gateway/main.go` starts `runSettlementReconciler` when
   enabled, using the configured interval, batch limit, and per-run request
   timeout.
 - `runSettlementReconciler` runs once immediately, then on each interval until
   gateway shutdown context cancellation.
-- `phase5-gateway/internal/router/settlement_reconcile.go` keeps the admin
+- `gateway/internal/router/settlement_reconcile.go` keeps the admin
   endpoint and background worker on the shared `ReconcileSettlementHolds`
   implementation.
-- `phase5-gateway/internal/router/server_test.go` keeps the verified, refund,
+- `gateway/internal/router/server_test.go` keeps the verified, refund,
   hold, and terminal-race reconciliation cases covered.
-- `phase4-coordinator/internal/billing/payout.go` revalidates ready payout rows
+- `coordinator/internal/billing/payout.go` revalidates ready payout rows
   against settled provider-matching sources in `spec022_payable_request_credits`
   before consumption.
-- `phase4-coordinator/internal/billing/store.go` rejects money-field mutation
+- `coordinator/internal/billing/store.go` rejects money-field mutation
   during or after settlement and rejects settlement-link changes after a
   request credit is settled.
-- `phase4-coordinator/internal/billing/spec022_money_gate_test.go` covers
+- `coordinator/internal/billing/spec022_money_gate_test.go` covers
   duplicate receipt replay, same-process settlement-worker idempotency,
   source-less manual payout rejection, forged source rejection, settled-source
   and link immutability, transition-time mutation rejection, and payout total

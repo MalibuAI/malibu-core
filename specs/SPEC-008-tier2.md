@@ -310,7 +310,7 @@ pre-existing (absent from the v0.4 diff) and not worsened here; they warrant a s
 
 ```
 Implement SPEC-008. As you work, maintain a running
-phase4-coordinator/implementation-notes.html that captures anything
+coordinator/implementation-notes.html that captures anything
 I should know about how the implementation diverges from or interprets
 the spec:
 
@@ -870,7 +870,7 @@ are scoped accordingly:
    coordinator's `/internal/routing` metadata always computes the attestation aggregate
    (it is **not** `ConfigActive`-gated), and the **gateway** treats any non-`none`
    attestation state — **including `unsupported`** — as active and emits the buyer-visible
-   Tier-2 disclosure (`phase5-gateway/internal/router/disclosure.go`). Because the
+   Tier-2 disclosure (`gateway/internal/router/disclosure.go`). Because the
    aggregate is `none` **only** for an empty ready pool (§13.3), the presence of **any
    single `StateReady` provider — including a legacy, tokenless one** — makes attestation
    buyer-visible via the gateway at otherwise-default coordinator config: a tokenless pool
@@ -1575,7 +1575,7 @@ canonical `inference_request_plaintext` JSON envelope, **not** the bare v1
   it MUST NOT appear in AAD, nonce, or any cleartext outer metadata.
 
 (Shipped: `encryptedInferencePlaintext`,
-`phase4-coordinator/internal/ws/relay.go`; decoded by
+`coordinator/internal/ws/relay.go`; decoded by
 `Tier2ProviderSession.swift`; regression-tested in `relay_test.go`.)
 
 The encrypted request MUST preserve cleartext metadata needed for routing and
@@ -3688,7 +3688,7 @@ Operators MUST NOT suppress partial-pool state.
 **Service ownership (shipped, v0.4).** The buyer-facing `tier1_disclosure` block (SPEC-006
 §5.3.1) is emitted by the **gateway**, not the coordinator: the gateway fetches coordinator
 `/v1/models` and injects/overwrites `tier1_disclosure` from the coordinator's
-`/internal/routing` metadata (`phase5-gateway/internal/router`). The **coordinator's own**
+`/internal/routing` metadata (`gateway/internal/router`). The **coordinator's own**
 `/v1/models` response contains only `object`, `data`, and an optional `tier2` block (the
 network-level attestation/hash disclosure, §7.7) — it has **no** `tier1_disclosure` field.
 The shipped gateway baseline additionally carries `model_verification_limit` and

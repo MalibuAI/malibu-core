@@ -1,7 +1,7 @@
 {
   "id": "inference-loop",
   "name": "Core Inference Dispatch, Slot Lease & Single-Terminal Settlement",
-  "spec_version": "1.1.0",
+  "spec_version": "1.1.1",
   "description": "Models buyer chat completion dispatch, provider slot booking/release, SSE stream ordering (open -> holding_finish -> done), routed spillover refund/slot release, and once-only terminal settlement (settled or refunded).",
   "db_state_mapping": {
     "slot_held": "coordinator:pool slot booked (bool)",
@@ -11,11 +11,31 @@
     "terminal_writes": "count of terminal settlement journal writes"
   },
   "variables": {
-    "slot_held": [false, true],
-    "stream_state": ["open", "holding_finish", "done"],
-    "settlement_state": ["open", "held", "settled", "refunded"],
-    "served_path": ["none", "local", "routed"],
-    "terminal_writes": [0, 1, 2]
+    "slot_held": [
+      false,
+      true
+    ],
+    "stream_state": [
+      "open",
+      "holding_finish",
+      "done"
+    ],
+    "settlement_state": [
+      "open",
+      "held",
+      "settled",
+      "refunded"
+    ],
+    "served_path": [
+      "none",
+      "local",
+      "routed"
+    ],
+    "terminal_writes": [
+      0,
+      1,
+      2
+    ]
   },
   "initial": {
     "slot_held": false,

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Render the VM's live /opt/macprovider/coordinator.yaml from a tree's tracked
-phase4-coordinator/dist/coordinator.yaml (stdin -> stdout). Adapted from the
+coordinator/dist/coordinator.yaml (stdin -> stdout). Adapted from the
 #1693 harness (test/e2e-pricing/lib/live-config.py). Text edits only, so the
 file keeps production bytes everywhere else. Deliberate deviations, each
 because the VM does not run that subsystem:

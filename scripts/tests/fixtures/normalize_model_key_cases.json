@@ -1,5 +1,5 @@
 {
-  "_comment": "Shared SPEC-005 §5.5 NormalizeModelKey case table. ONE source of truth consumed by scripts/tests/test_catalog_artifact_feed.py (the Python port in scripts/catalog-release.py) and phase4-coordinator/internal/billing/normalize_model_key_cases_test.go (the Go original). Adding a case here binds both implementations; changing either one alone turns a test red instead of shipping a release whose authoring-time rate resolution disagrees with billing.",
+  "_comment": "Shared SPEC-005 §5.5 NormalizeModelKey case table. ONE source of truth consumed by scripts/tests/test_catalog_artifact_feed.py (the Python port in scripts/catalog-release.py) and coordinator/internal/billing/normalize_model_key_cases_test.go (the Go original). Adding a case here binds both implementations; changing either one alone turns a test red instead of shipping a release whose authoring-time rate resolution disagrees with billing.",
   "schema_version": "macprovider.normalize-model-key-cases.v1",
   "cases": [
     {"input": "qwen3-8b", "expected": "qwen3-8b"},

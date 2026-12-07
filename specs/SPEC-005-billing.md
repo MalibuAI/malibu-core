@@ -186,7 +186,7 @@ quarantine, or payout eligibility.
 **Change log v0.6.6 (2026-09-11, D1a wholesale partner postpaid USD statement):**
 - Operator SCOPE reopen of D1 **only** as D1a: public buyers stay donation-only (no Stripe, no checkout, no cards). A named wholesale partner class MAY be billed by an operator-issued monthly postpaid USD statement from metered settled usage on paid SKUs. Free SKUs are $0 to the partner. Provider `ComputeCredits` 90% `provider_share` still accrues for free and paid SKU work.
 - HTTP 402 is forbidden on live wholesale inference. Unpaid statements are an operator kill-switch, not a mid-request 402.
-- Appendix G: `invoice_id` is replaced by `stripe_invoice_id`. Coordinator `wholesale_period_statements` / `wholesale_statement_id` are D1a identifiers. `buyer_invoice` and `phase5-gateway/internal/billing` remain forbidden.
+- Appendix G: `invoice_id` is replaced by `stripe_invoice_id`. Coordinator `wholesale_period_statements` / `wholesale_statement_id` are D1a identifiers. `buyer_invoice` and `gateway/internal/billing` remain forbidden.
 - Registers `SPEC-005-R010` for the wholesale statement ledger and operator export.
 
 **Change log v0.6.5 (SPEC-041 composition):** Relay-blind work uses the existing quota, journal, request-log, refund, finality, delivered-output, ordinary provider-earnings, payment, and payout-readiness formulas. Billable input is the lesser of reported input and its clear cap; unknown input is zero, never a ciphertext estimate. Output remains bounded by clear output cap and delivered-output rules. Durable relay context must recover to at most one settlement. The draft pilot is excluded only from positive SPEC-022 receipt/verified-work reward claims and may run only under SPEC-022 off/observe; enforce rejects before quota. No arithmetic or ledger owner changes.
@@ -271,7 +271,7 @@ those rows can become conformant.
 **Change log v0.6 (2026-07-12, money-path reconciliation — runbook item 11; spec-only, reconciled to shipped code):**
 
 v0.6 reconciles SPEC-005 to the shipped billing implementation
-(`phase4-coordinator/internal/billing/formula.go`, `store.go`,
+(`coordinator/internal/billing/formula.go`, `store.go`,
 `internal/config/config.go`) — the code is the money-path source of truth and any
 disagreement is a spec bug. No behavior change. Six reconciliations:
 
@@ -849,7 +849,7 @@ It is read-only except for the v0.6.7 **D3 storage and authoring-path** reopen (
 - Wholesale statements MUST be generated from coordinator `request_log` settled usage keyed by partner `account_id` + UTC calendar month. Identifiers MUST be `wholesale_statement_id` / `wholesale_period_statements` (not `invoice_id`, not `buyer_invoice`).
 - Paid SKU line items MUST convert rate-card credits to USD using the existing `usd_per_million_credits` peg (1 credit = $0.000001 when the peg is 1.0). Free SKU (`-free` alias) line items MUST be $0.
 - Live wholesale inference MUST NOT return HTTP 402. Unpaid statements are an operator kill-switch (disable the partner account or `kill_switch.all_public_api`), not a mid-request 402.
-- Billing logic MUST stay in `phase4-coordinator/internal/billing`. The Phase 5 gateway MUST NOT grow a billing package.
+- Billing logic MUST stay in `coordinator/internal/billing`. The Phase 5 gateway MUST NOT grow a billing package.
 **Reference discipline:** Later sections may cite D1a; they MUST NOT extend it to public buyers or introduce Stripe.
 **SPEC-050 allowance (v0.6.21).** Requests funded by a SPEC-050 MALIBU stake allowance are not partner-paid usage and are left off wholesale statements; SPEC-050-R008 owns that rule. Their provider credits follow D3/D5 unchanged (SPEC-050-R009).
 
@@ -1742,7 +1742,7 @@ Invariant check: every `ledger_config_snapshots` row inserted by a pricing reloa
 
 **SPEC-005-R015.** The three rates of a verified current SPEC-042-R015 pool model entry (the `pool_model_entries/v1` extension) are a trusted price source only for a SPEC-047-R011 binding and buyer route carrying the same `pool_id`, `manifest_version`, and `manifest_core_digest`. They are creator-signed policy, not a provider-proposed price and not a global catalog rate. Global/poolless routes, other pools, catalog lookup, `RateFor`, and the `default` fallback MUST ignore them.
 
-**Rates.** An entry carries exactly the formula's three per-million-token rates: `prompt_rate_per_mtok`, `prompt_cache_hit_rate_per_mtok`, and `completion_rate_per_mtok`, each an integer in `[0, 2^63 - 1]` (the signed 64-bit domain of `BilledRow`, `phase4-coordinator/internal/billing/formula.go`), with `prompt_cache_hit_rate_per_mtok <= prompt_rate_per_mtok`. `provider_share_bps` and `global_multiplier_ppm` are not pool-settable: they come from the signed rate card's `default` row in force when the route is quoted, exactly as for a model that falls through to `default`.
+**Rates.** An entry carries exactly the formula's three per-million-token rates: `prompt_rate_per_mtok`, `prompt_cache_hit_rate_per_mtok`, and `completion_rate_per_mtok`, each an integer in `[0, 2^63 - 1]` (the signed 64-bit domain of `BilledRow`, `coordinator/internal/billing/formula.go`), with `prompt_cache_hit_rate_per_mtok <= prompt_rate_per_mtok`. `provider_share_bps` and `global_multiplier_ppm` are not pool-settable: they come from the signed rate card's `default` row in force when the route is quoted, exactly as for a model that falls through to `default`.
 
 **Bounds live in coordinator config, not the rate card.** The signed rate card is a closed schema (SPEC-023 FeedSchema-A, §3.3) and the fleet CLI rejects extra keys, so it carries no pool bounds and is unchanged by this requirement. The coordinator config key `trusted_pools.pool_model_pricing_bounds` holds exactly six integers: `min_prompt_rate_per_mtok`, `max_prompt_rate_per_mtok`, `min_prompt_cache_hit_rate_per_mtok`, `max_prompt_cache_hit_rate_per_mtok`, `min_completion_rate_per_mtok`, and `max_completion_rate_per_mtok`. The object is closed: config load MUST fail (startup refuses to start; a SIGHUP reload is rejected and the prior applied config stays in force) when any key is missing, duplicated, or unknown, any value is not an integer, any value is negative, any minimum exceeds its maximum, or any maximum times 1,048,576 tokens (the largest SPEC-042-R015 `max_context_tokens`, the most prompt or completion tokens a pool-model request can legitimately carry) times `rewards.global_multiplier` in ppm overflows signed 64-bit arithmetic. The ceiling is the pool context bound rather than the per-request `maxBillableTokens` (10,000,000) because catalog rows in force already exceed the latter's per-rate limit; a provider-reported count above the context bound still meets the formula's checked arithmetic and zero-bills (§5.3 gate 3). When the bounds are unset, every pool model entry fails closed: manifest acceptance rejects any core carrying `pool_model_entries/v1`, and route reservation refuses every R011 binding. An entry is acceptable only when each of its three rates lies within the inclusive bound for that rate. Manifest acceptance, the R011 binding sweep, route reservation, the SPEC-006-R018 pool view, and SPEC-047 provider status read one bounds snapshot, which an applied SIGHUP reload replaces atomically. A config change applies only to manifests accepted, and bindings rebound (SPEC-047-R011), after the reload; a binding whose rates fall outside new bounds is unroutable (and its status non-earning) until the creator publishes conforming rates. It MUST NOT re-price an existing immutable route snapshot or ledger row.
 
@@ -2196,7 +2196,7 @@ raw provider output content. Materialized journal rows MAY be pruned only after
 the configured audit retention window by an indexed bounded pass; pending and
 poison rows MUST remain retained.
 
-**Pool cap (operational invariant).** The Go `*sql.DB` handle backing the coordinator SQLite store MUST set `MaxOpenConns(1)` and `MaxIdleConns(1)`. SQLite already serializes writers at one-at-a-time; the Go-pool cap converts that into an enforceable serialization point and eliminates the implicit-pool unbounded growth that surfaced as latent p99 latency and post-inference `request_log_failed` 500s on prior uncapped builds (issue #21 / ARCH-3 / 2026-06-10 audit QW-5). Callers that share the requestlog/billing/admission `*sql.DB` MUST NOT hold an outer `*sql.Rows` cursor open across an inner query against the SAME pool, and inside a transaction MUST NOT call helpers that issue against the un-pinned `*sql.DB` (they will deadlock waiting for a second connection that cannot be obtained while the tx pins the only one). The reference IMPL is `phase4-coordinator/internal/requestlog/store.go` `OpenStore`.
+**Pool cap (operational invariant).** The Go `*sql.DB` handle backing the coordinator SQLite store MUST set `MaxOpenConns(1)` and `MaxIdleConns(1)`. SQLite already serializes writers at one-at-a-time; the Go-pool cap converts that into an enforceable serialization point and eliminates the implicit-pool unbounded growth that surfaced as latent p99 latency and post-inference `request_log_failed` 500s on prior uncapped builds (issue #21 / ARCH-3 / 2026-06-10 audit QW-5). Callers that share the requestlog/billing/admission `*sql.DB` MUST NOT hold an outer `*sql.Rows` cursor open across an inner query against the SAME pool, and inside a transaction MUST NOT call helpers that issue against the un-pinned `*sql.DB` (they will deadlock waiting for a second connection that cannot be obtained while the tx pins the only one). The reference IMPL is `coordinator/internal/requestlog/store.go` `OpenStore`.
 
 ### 10.2 Startup scan
 
@@ -2772,7 +2772,7 @@ REJECT-based, not transform-based.
 
 Every successful 200 response from §11.6.1 MUST write exactly one
 row into the existing `audit_log` table (defined at
-`phase4-coordinator/internal/audit/store.go` line 87) WITHIN the
+`coordinator/internal/audit/store.go` line 87) WITHIN the
 same SQLite `BEGIN IMMEDIATE` transaction as the
 `ledger_quarantine_resolutions` INSERT. Atomic on success; absent
 on failure (audit-log INSERT failure MUST roll back the resolution
@@ -4873,7 +4873,7 @@ AC-NO-ONCHAIN and related scope checks MUST grep the machine-checkable prohibite
 | AntFeed USDC payment rail | `antfeed.Client`, `ANTFEED_`, `antfeed_settlement` |
 | On-chain settlement of any kind | `eth_sendRawTransaction`, `solana_client`, `chain_id`, `wallet_private_key` |
 | Stripe, checkout, credit cards, Stripe invoices, refunds, or buyer revenue | `stripe.`, `STRIPE_`, `checkout_session`, `stripe_invoice_id`, `refund_id`, `buyer_revenue_cents` |
-| Billing logic in the Phase 5 gateway | `phase5-gateway/internal/billing`, `gateway_ledger_write`, `buyer_invoice` |
+| Billing logic in the Phase 5 gateway | `gateway/internal/billing`, `gateway_ledger_write`, `buyer_invoice` |
 | SPEC-001 wire-format changes | `inference_response_billing`, `provider_payout`, `billing_credits` in SPEC-001 protocol messages |
 | Per-provider negotiated splits | `provider_share_overrides`, `negotiated_share_bps`, `provider_contract_terms` |
 | Reputation-weighted reward formulas | `reputation_multiplier`, `quality_weighted_credits`, `rating_adjusted_payout` |

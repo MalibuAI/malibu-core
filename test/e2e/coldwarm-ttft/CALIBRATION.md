@@ -47,7 +47,7 @@ returns to enforce.
 **The PR this produces (audit-gated).** Editing `pool.model_class_challenges` /
 `canary_latency_enforcement` is a security sanction gate (money-path-adjacent).
 The change ships as a PR to:
-- `phase4-coordinator/coordinator.opoi-v0-staging.yaml` (staging overlay), and
+- `coordinator/coordinator.opoi-v0-staging.yaml` (staging overlay), and
 - the Pearl runtime overlay `coordinator.pearl-overlays.yaml` (the live source of
   truth — currently `max_ttft_ms: 7000, min_sustained_tps: 20`, grace 300 s,
   enforcement unset → `observe`),

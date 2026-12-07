@@ -173,7 +173,7 @@ ssh pearl 'sudo grep -A20 "^referrals:" /etc/macprovider/coordinator.yaml'
 
 ### C. Enable Public Validation and Join Links
 
-Do not edit checked-in `phase4-coordinator/dist/coordinator.yaml`. Edit only Pearl overlay/live config.
+Do not edit checked-in `coordinator/dist/coordinator.yaml`. Edit only Pearl overlay/live config.
 
 Current coordinator config validation requires `enable_join_links=true` to have both `require_for_registration=true` and `enable_public_validation=true`. B6 also requires `require_for_registration=true` whenever `auth.allow_tokenless_provisional_bootstrap` or `onboarding.app_track_register_enabled` is enabled. Therefore:
 

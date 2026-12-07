@@ -132,7 +132,7 @@ ssh pearl 'set -a && . /etc/macprovider/coordinator.env && set +a \
 
 `GET /v1/provider/malibu-accrual` lives on buyer port **8443**. Without an exact-match nginx location, the public URL returns **404**.
 
-Install from repo template (or copy the `location = /v1/provider/malibu-accrual` block from `phase4-coordinator/dist/nginx-coordinator.malibu.tech.conf`):
+Install from repo template (or copy the `location = /v1/provider/malibu-accrual` block from `coordinator/dist/nginx-coordinator.malibu.tech.conf`):
 
 ```bash
 # On Pearl — merge block after /v1/provider/wallet, then:

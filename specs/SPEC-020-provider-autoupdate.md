@@ -168,7 +168,7 @@ The following trust-state table is normative for autoupdate eligibility:
 | v2 accepted | trusted | succeeded with matching AEAD/KID | satisfied or not-required | validated or not-configured | **eligible** |
 
 **Rationale for `trusted` eligibility.** The coordinator wire domain
-(`phase4-coordinator/internal/pool/provider.go`) emits `pinned` for operator
+(`coordinator/internal/pool/provider.go`) emits `pinned` for operator
 pin-list members and `trusted` for earned MALIBU trust. `trusted` is strictly
 stronger than `provisional` and is not an unknown/rejected label. The v0.1.5
 tier gate implemented `if tier != "pinned" { require provisional+opt-in }`, so
@@ -210,7 +210,7 @@ paths produce a provisional session with `tokenConfigured=false`: (a) an
 issuer-less coordinator deployment, where `s.issuer == nil` and
 `resolveProvisionalToken` returns `provisionalTokenSkip` with an empty auth
 state before any token logic runs
-(`phase4-coordinator/internal/ws/server.go:810-811`) — an explicit operator
+(`coordinator/internal/ws/server.go:810-811`) — an explicit operator
 deployment choice, not an attack corner; and (b) the tokenless race-loser
 corner described immediately below, which WAS a residual gap and is RESOLVED in
 v0.1.7 (the coordinator now propagates `auth_state` so the notify-only floor is
@@ -221,11 +221,11 @@ client-enforceable). The production `mac` provider holds a validated
 bearerless-duplicate notify-only row is now a client-enforceable guarantee. When
 two tokenless connects race for the same `provider_id`, `resolveProvisionalToken`
 marks the loser `pool.AuthBearerlessDuplicate` at the auth layer
-(`phase4-coordinator/internal/ws/server.go`); the registry admits that session
+(`coordinator/internal/ws/server.go`); the registry admits that session
 into the pool only if it registers before any existing session for the same
 `provider_id` — `RegisterAtDetailed` refuses registration for an
 `AuthBearerlessDuplicate` connection when an existing session is present
-(`phase4-coordinator/internal/pool/provider.go`), closing the pool-slot-capture
+(`coordinator/internal/pool/provider.go`), closing the pool-slot-capture
 vector. In the admitted (registers-first) case, the coordinator now propagates
 its admission verdict on the accept ack via the OPTIONAL `auth_state` field —
 field shape/domain owned by SPEC-001 §6.5.1, emission by SPEC-003 FR-C9.2a; the

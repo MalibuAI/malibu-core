@@ -157,7 +157,7 @@ class PearlUpdaterTests(unittest.TestCase):
             stats_gid=os.getegid(),
             catalog_verifier=REPO_ROOT / "scripts/catalog-release.py",
             autotune_window_module=REPO_ROOT / "scripts/autotune_window.py",
-            tier2_coordinator_config=REPO_ROOT / "phase4-coordinator/dist/coordinator.yaml",
+            tier2_coordinator_config=REPO_ROOT / "coordinator/dist/coordinator.yaml",
             catalog_canary_proof=SCRIPT.with_name("catalog-canary-proof.py"),
             canary_rollback_authorization=self.root / "canary-runtime" / "legacy-rollback.json",
             sleep=lambda _: None,

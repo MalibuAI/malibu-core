@@ -400,8 +400,15 @@ jobs:
             --notes-file release-notes.md --expected-title "Pearl runtime $tag" \
             final-draft-api.json release-provenance.json final-draft-manifest.json \
             "${release_assets[@]}" checksums.txt checksums.txt.sig
-          gh api -H 'X-GitHub-Api-Version: 2026-03-10' \
-            "repos/$GITHUB_REPOSITORY/releases/latest" > stable-latest-before.json
+          if gh api -H 'X-GitHub-Api-Version: 2026-03-10' \
+            "repos/$GITHUB_REPOSITORY/releases/latest" > stable-latest-before.json 2>stable-latest-before.err; then
+            :
+          elif grep -q "HTTP 404" stable-latest-before.err; then
+            echo '{"id":null}' > stable-latest-before.json
+          else
+            cat stable-latest-before.err >&2
+            exit 1
+          fi
           python3 - stable-latest-before.json <<'PY'
           import json
           import pathlib
@@ -409,8 +416,8 @@ jobs:
 
           latest = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
           latest_id = latest.get("id")
-          if type(latest_id) is not int or latest_id <= 0:
-              raise SystemExit("stable latest endpoint before publication did not return a positive release id")
+          if latest_id is not None and (type(latest_id) is not int or latest_id <= 0):
+              raise SystemExit("stable latest endpoint before publication returned an invalid release id")
           PY
           gh api --method PATCH -H 'X-GitHub-Api-Version: 2026-03-10' \
             "repos/$GITHUB_REPOSITORY/releases/$release_id" \
@@ -421,8 +428,15 @@ jobs:
             "repos/$GITHUB_REPOSITORY/releases/$release_id" > immutable-release-by-id.json
           gh api -H 'X-GitHub-Api-Version: 2026-03-10' \
             "repos/$GITHUB_REPOSITORY/releases/tags/$tag" > immutable-release-by-tag.json
-          gh api -H 'X-GitHub-Api-Version: 2026-03-10' \
-            "repos/$GITHUB_REPOSITORY/releases/latest" > stable-latest-after.json
+          if gh api -H 'X-GitHub-Api-Version: 2026-03-10' \
+            "repos/$GITHUB_REPOSITORY/releases/latest" > stable-latest-after.json 2>stable-latest-after.err; then
+            :
+          elif grep -q "HTTP 404" stable-latest-after.err; then
+            echo '{"id":null}' > stable-latest-after.json
+          else
+            cat stable-latest-after.err >&2
+            exit 1
+          fi
           python3 scripts/capture-release-publication.py --runtime-only \
             --notes-file release-notes.md --expected-title "Pearl runtime $tag" \
             immutable-release-by-id.json release-provenance.json publication-manifest-by-id.json \
@@ -457,10 +471,10 @@ jobs:
               raise SystemExit("runtime-only release unexpectedly resolves through the stable latest endpoint")
           latest_before_id = latest_before.get("id")
           latest_after_id = latest_after.get("id")
-          if type(latest_before_id) is not int or latest_before_id <= 0:
-              raise SystemExit("stable latest endpoint before publication did not return a positive release id")
-          if type(latest_after_id) is not int or latest_after_id <= 0:
-              raise SystemExit("stable latest endpoint after publication did not return a positive release id")
+          if latest_before_id is not None and (type(latest_before_id) is not int or latest_before_id <= 0):
+              raise SystemExit("stable latest endpoint before publication returned an invalid release id")
+          if latest_after_id is not None and (type(latest_after_id) is not int or latest_after_id <= 0):
+              raise SystemExit("stable latest endpoint after publication returned an invalid release id")
           if latest_before_id != latest_after_id:
               raise SystemExit("runtime-only release changed the stable latest endpoint")
           PY

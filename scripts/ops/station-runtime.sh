@@ -1627,7 +1627,7 @@ u="$d/ops/station-updater"
   for f in malibu-station-update macprovider-tier2-enforcement-watchdog malibu-station-update-gate malibu-station-updater-alert; do
     echo "$u/$f $root/usr/local/sbin/$f"
   done
-  echo "$u/release-signing-public.pem $root/usr/local/share/macprovider/release-signing-public.pem"
+  echo "$u/release-signing-public.pem $root/usr/local/share/malibu-station/release-signing-public.pem"
   echo "$u/catalog-canary-proof.py $root/usr/local/share/macprovider/catalog-canary-proof.py"
   echo "$d/scripts/lib/coordinator_config_guard.py $root/usr/local/share/macprovider/scripts/coordinator_config_guard.py"
   grep -v '^#' "$d/scripts/catalog-verifier-bundle.txt" | grep -v '^$' | while read -r b; do echo "$d/$b $root/usr/local/share/macprovider/$b"; done

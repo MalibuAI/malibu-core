@@ -109,7 +109,7 @@ manifest_line() {
   manifest_line ops/station-updater/malibu-station-update /usr/local/sbin/malibu-station-update
   manifest_line ops/station-updater/malibu-station-update-gate /usr/local/sbin/malibu-station-update-gate
   manifest_line ops/station-updater/malibu-station-updater-alert /usr/local/sbin/malibu-station-updater-alert
-  manifest_line ops/station-updater/release-signing-public.pem /usr/local/share/macprovider/release-signing-public.pem
+  manifest_line ops/station-updater/release-signing-public.pem /usr/local/share/malibu-station/release-signing-public.pem
   manifest_line scripts/catalog-release.py /usr/local/share/macprovider/scripts/catalog-release.py
   manifest_line scripts/sign-catalog.go /usr/local/share/macprovider/scripts/sign-catalog.go
   manifest_line ops/station-updater/catalog-canary-proof.py /usr/local/share/macprovider/catalog-canary-proof.py

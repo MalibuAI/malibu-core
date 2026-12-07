@@ -42,7 +42,7 @@ from typing import Any, Callable
 
 
 PINNED_REPOSITORY = "MalibuAI/malibu-core"
-PINNED_PUBLIC_KEY = Path("/usr/local/share/macprovider/release-signing-public.pem")
+PINNED_PUBLIC_KEY = Path("/usr/local/share/malibu-station/release-signing-public.pem")
 CATALOG_RELEASE_VERIFIER = Path("/usr/local/share/macprovider/scripts/catalog-release.py")
 AUTOTUNE_WINDOW_MODULE = Path("/usr/local/share/macprovider/scripts/autotune_window.py")
 # #1693 L0: the shared one-writer guard (scripts/lib/coordinator_config_guard.py).

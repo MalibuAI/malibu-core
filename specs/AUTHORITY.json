@@ -114,7 +114,8 @@
         "SPEC-047",
         "SPEC-048",
         "SPEC-050",
-        "SPEC-051"
+        "SPEC-051",
+        "SPEC-053"
       ],
       "status": "pending-reconciliation",
       "requires_signed_journey_result": true,
@@ -138,7 +139,8 @@
         "SPEC-047",
         "SPEC-049",
         "SPEC-050",
-        "SPEC-051"
+        "SPEC-051",
+        "SPEC-053"
       ],
       "status": "pending-reconciliation",
       "requires_signed_journey_result": true,
@@ -318,7 +320,8 @@
         "SPEC-022",
         "SPEC-042",
         "SPEC-043",
-        "SPEC-050"
+        "SPEC-050",
+        "SPEC-053"
       ],
       "status": "pending-reconciliation",
       "requires_signed_journey_result": true,
@@ -415,7 +418,8 @@
         "SPEC-048",
         "SPEC-049",
         "SPEC-050",
-        "SPEC-051"
+        "SPEC-051",
+        "SPEC-053"
       ],
       "status": "pending-reconciliation",
       "requires_signed_journey_result": true,
@@ -606,7 +610,8 @@
         "SPEC-021",
         "SPEC-025",
         "SPEC-026",
-        "SPEC-050"
+        "SPEC-050",
+        "SPEC-053"
       ],
       "status": "pending-reconciliation",
       "requires_signed_journey_result": false,
@@ -866,12 +871,29 @@
       "owner_spec": "SPEC-052",
       "consumers": [
         "SPEC-005",
-        "SPEC-006"
+        "SPEC-006",
+        "SPEC-053"
       ],
       "status": "declared",
       "requires_signed_journey_result": true,
       "owner": "@Augustas11",
       "issue": "https://github.com/Augustas11/macprovider/issues/2644"
+    },
+    {
+      "id": "base-usdc-affiliate-and-withdrawals",
+      "owner_spec": "SPEC-053",
+      "consumers": [
+        "SPEC-005",
+        "SPEC-006",
+        "SPEC-016",
+        "SPEC-022",
+        "SPEC-034",
+        "SPEC-052"
+      ],
+      "status": "declared",
+      "requires_signed_journey_result": true,
+      "owner": "@Augustas11",
+      "issue": "https://github.com/Augustas11/macprovider/issues/2710"
     }
   ]
 }

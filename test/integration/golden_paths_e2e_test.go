@@ -183,6 +183,56 @@ func TestGoldenPath_BillingSettlement_SeededDB(t *testing.T) {
 		t.Fatalf("paid chat status=%d body=%s", status, string(body))
 	}
 	waitForSettlementVerdicts(t, s, 1)
+
+	// Cross-service affiliate, direct deposit, and payout-account routes (#2709, #2710).
+	refHdr := map[string]string{"Authorization": "Bearer " + s.apiKey}
+	status, _, body = s.jsonRequest(http.MethodGet, "/v1/affiliate/me", refHdr, "")
+	var refDash struct {
+		Code    string `json:"code"`
+		Signups int64  `json:"signups"`
+		Clicks  int64  `json:"clicks"`
+	}
+	if status != http.StatusOK || json.Unmarshal(body, &refDash) != nil || refDash.Code == "" {
+		t.Fatalf("GET /v1/affiliate/me status=%d body=%s", status, string(body))
+	}
+
+	status, _, body = s.jsonRequest(http.MethodPost, "/v1/affiliate/click", nil, fmt.Sprintf(`{"code":%q}`, refDash.Code))
+	if status != http.StatusOK {
+		t.Fatalf("POST /v1/affiliate/click status=%d body=%s", status, string(body))
+	}
+
+	// New prepaid account with ?ref= attribution increments referrer signups.
+	status, _, body = s.jsonRequest(http.MethodPost, "/v1/balance/account", nil, fmt.Sprintf(`{"ref":%q}`, refDash.Code))
+	if status != http.StatusCreated {
+		t.Fatalf("POST /v1/balance/account with ref status=%d body=%s", status, string(body))
+	}
+	status, _, body = s.jsonRequest(http.MethodGet, "/v1/affiliate/me", refHdr, "")
+	if status != http.StatusOK || json.Unmarshal(body, &refDash) != nil || refDash.Clicks < 1 || refDash.Signups < 1 {
+		t.Fatalf("GET /v1/affiliate/me after click+signup status=%d dash=%+v body=%s", status, refDash, string(body))
+	}
+
+	// Negative convert amount fails closed with 400.
+	status, _, body = s.jsonRequest(http.MethodPost, "/v1/affiliate/convert-to-credit", refHdr, `{"amount_credits":-5}`)
+	if status != http.StatusBadRequest {
+		t.Fatalf("POST /v1/affiliate/convert-to-credit negative status=%d body=%s, want 400", status, string(body))
+	}
+
+	// Payout summary is read-only (payouts_enabled=false) and withdraw fails closed (503).
+	status, _, body = s.jsonRequest(http.MethodGet, "/v1/payout/summary", refHdr, "")
+	var payoutSum map[string]any
+	if status != http.StatusOK || json.Unmarshal(body, &payoutSum) != nil || payoutSum["payouts_enabled"] != false {
+		t.Fatalf("GET /v1/payout/summary status=%d body=%s", status, string(body))
+	}
+	status, _, body = s.jsonRequest(http.MethodPost, "/v1/payout/withdraw", refHdr, `{"amount":"10"}`)
+	if status != http.StatusServiceUnavailable || !strings.Contains(string(body), "payouts_disabled") {
+		t.Fatalf("POST /v1/payout/withdraw status=%d body=%s, want 503 payouts_disabled", status, string(body))
+	}
+
+	// Direct deposit intent route reaches coordinator and fails closed cleanly when PayTo is unset.
+	status, _, body = s.jsonRequest(http.MethodPost, "/v1/balance/deposit-intent", refHdr, `{"mode":"address","amount":"10"}`)
+	if status != http.StatusServiceUnavailable || !strings.Contains(string(body), "deposits_closed") {
+		t.Fatalf("POST /v1/balance/deposit-intent status=%d body=%s, want 503 deposits_closed", status, string(body))
+	}
 }
 
 // TestGoldenPath_ProviderPayouts_SeededDB verifies the provider-payouts golden

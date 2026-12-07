@@ -1,0 +1,80 @@
+# Malibu Core Agent Guide
+
+Repository for the Go coordinator, OpenAI-compatible gateway, cryptographic
+receipt verifier, relay-blind protocol module, signed catalog feeds, normative
+SPECs, and golden-path verification suite (`MalibuAI/malibu-core`).
+
+## What Done Looks Like
+
+1. **Implement the goal directly.** Pick the single best path and build it.
+2. **Work in a fresh sibling worktree** rather than mutating the canonical checkout.
+3. **Every touched golden path is proven.** Before pushing, `make golden-affected`
+   (or `make golden-check` for core changes) passes with zero lint violations,
+   all formal specs + broken-config checks green, drift lock synced, DB-trace
+   conformance green, boundary fuzz seeds green, and seeded-DB E2E green.
+4. **Never publish internal information on GitHub** (keys, IPs, private hosts,
+   machine names, home paths, supplier/margin/customer/audit details).
+
+## Golden Path Registry
+
+Canonical machine-readable registry: [`golden/registry.json`](golden/registry.json)  
+Drift lock: [`golden/drift-lock.json`](golden/drift-lock.json)
+
+| Path ID | Flow | Formal Spec & Broken Proof | Seeded-DB E2E (`test/integration`) |
+|---|---|---|---|
+| `buyer-auth` | OAuth/handoff, demo, API keys, wallet sessions | `golden/specs/buyer-auth.{spec,broken}.json` | `TestGoldenPath_BuyerAuth_SeededDB` |
+| `provider-onboarding` | Register, App Attest, MDM enroll, WS admission | `golden/specs/provider-onboarding.{spec,broken}.json` | `TestGoldenPath_ProviderOnboarding_SeededDB` |
+| `inference-loop` | `/v1/models`, `/v1/chat/completions`, WS dispatch, SSE | `golden/specs/inference-loop.{spec,broken}.json` | `TestGoldenPath_InferenceLoop_SeededDB` |
+| `billing-settlement` | Prepaid balance, routed billing, allowance, ledger | `golden/specs/billing-settlement.{spec,broken}.json` | `TestGoldenPath_BillingSettlement_SeededDB` |
+| `provider-payouts` | EIP-712 wallet, payout attempts, ledger claim, rewards | `golden/specs/provider-payouts.{spec,broken}.json` | `TestGoldenPath_ProviderPayouts_SeededDB` |
+| `receipt-verification` | `phase7-verify` CLI, JCS/Ed25519, settlement verdicts | `golden/specs/receipt-verification.{spec,broken}.json` | `TestGoldenPath_ReceiptVerification_SeededDB` |
+| `trust-pools` | Trust pool lifecycle, creator proxy, relay-blind privacy | `golden/specs/trust-pools.{spec,broken}.json` | `TestGoldenPath_TrustPools_SeededDB` |
+
+## Core Laws (ADRs)
+
+All architectural laws live in [`docs/adrs/`](docs/adrs/README.md) and are
+enforced by CI:
+
+- [`ADR-001`](docs/adrs/ADR-001-one-canonical-path.md) — One canonical path per golden flow.
+- [`ADR-002`](docs/adrs/ADR-002-one-owner-per-concept.md) — One owner per shared concept.
+- [`ADR-003`](docs/adrs/ADR-003-golden-paths-require-proof.md) — Golden paths change only with formal spec, drift lock, DB-trace, fuzz, and E2E proofs passing.
+- [`ADR-004`](docs/adrs/ADR-004-unbypassable-guards.md) — Lint rules, golden tests, and CI guard files are unbypassable.
+
+## Commands to Run
+
+```bash
+# Golden-path proofs (fast-skips unrelated changes; full run on core changes)
+make golden-affected                       # selective proofs for current diff
+make golden-check                          # full lint + specs + drift + all 7 paths
+make golden-lint                           # ADR-001..004 lint + guard self-tests
+make golden-specs                          # exhaustive BFS spec + broken-config check
+python3 scripts/golden/check_drift_lock.py --update  # after reviewing/updating a spec
+
+# Service builds, tests, and static checks
+make vet                                   # go vet across all Go modules
+make lint-coordinator                      # golangci-lint (depguard + forbidigo)
+make fmt-check                             # verify gofmt across Go modules
+make test                                  # coordinator, gateway, verifier, relayblind, integration
+
+# Live releases & ops (ONLY through scripts/ops/)
+scripts/ops/catalog-activate.sh status     # catalog / CB / native-MTP policy
+scripts/ops/pearl-runtime.sh status        # Pearl runtime train
+```
+
+## Repo Layout
+
+- `phase4-coordinator/` — Go coordinator (pool, billing, payouts, onboarding, trust pools, rewards, stats).
+- `phase5-gateway/` — Go OpenAI-compatible gateway (buyer auth, routing, settlement journal).
+- `phase7-verify/` — Standalone Go receipt verifier CLI.
+- `relayblind/` — Shared relay-blind encryption, attestation, and directory module.
+- `catalog/` — Signed static feeds (`static/`) and autotune catalog metadata (`autotune/`).
+- `golden/` — Golden path registry (`registry.json`), formal specs & broken proofs (`specs/`), and drift lock (`drift-lock.json`).
+- `docs/adrs/` — Core Architecture Decision Records (`ADR-001`..`ADR-004`).
+- `test/` — Cross-service integration harness (`test/integration/`), network harness, and protocol fixtures.
+- `specs/` — Normative protocol specs (`SPEC-NNN-*.md`, `AUTHORITY.json`, `CONFORMANCE.json`).
+- `schemas/`, `security/`, `frontdoor/`, `ops/`, `scripts/` — Schemas, public trust keys, portal bundle, ops tooling, and CI guards.
+
+## Operational Discipline
+
+- **Sensitive paths require a 4-lane audit** (code, security, architecture, adversarial verifier; 0 CRITICAL/HIGH/MEDIUM) before merge: `phase4-coordinator/internal/{billing,buyer,auth,payout,requestlog}/` and `phase5-gateway/internal/{router,auth,settlement}/`.
+- **No expiry dates on live features** and **proven changes ship enabled by default**.

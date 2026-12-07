@@ -1,0 +1,328 @@
+{
+  "catalog_id": "macprovider-tier2-model-catalog-2026-12-04-venice-uncensored-24b-v1",
+  "expires_at": "2027-01-01T00:00:00Z",
+  "issued_at": "2026-12-04T16:29:00Z",
+  "models": [
+    {
+      "artifact_kind": "mlx_weight_file",
+      "hash_scope": "macprovider.snapshot-manifest.v1",
+      "model_id": "AutisticAF/Huihui-Qwen3.8-27B-abliterated-mlx-4Bit",
+      "min_ram_gb": 24,
+      "notes": "Buyer-serving candidate qwen/qwen3.8-27b-uncensored; identity from signed SPEC-023 row.",
+      "sha256": "9ea4cd70a83d28dd51fb18b8fb73f32eb2c0e600c2fca1b9f71021761d65e792",
+      "source": "operator-curated"
+    },
+    {
+      "artifact_kind": "mlx_weight_file",
+      "hash_scope": "macprovider.snapshot-manifest.v1",
+      "model_id": "Hygaard/Sage-S2.1-Flash-oQ4e-mtp",
+      "min_ram_gb": 235,
+      "notes": "Buyer-serving candidate hygaard/sage-s2.1-flash-oq4e-mtp (#2466 Sage S2.1 Flash, GLM-5.3-Flash fine-tune, native glm5_next engine); identity from signed SPEC-023 row.",
+      "sha256": "d59ecd8525692c53ea9dd36d5e690d4c3218713f0b0a81fec77637e1f588c261",
+      "source": "operator-curated"
+    },
+    {
+      "artifact_kind": "mlx_weight_file",
+      "hash_scope": "macprovider.snapshot-manifest.v1",
+      "model_id": "Jundot/GLM-5.3-Flash-oQ4e-mtp",
+      "min_ram_gb": 234,
+      "notes": "Buyer-serving candidate zai-org/glm-5.3-flash (epic #2029 native glm5_next engine); identity from signed SPEC-023 row.",
+      "sha256": "7299b6a71a38490e378e9eb6524c426392aa96e3fd561007e0540134bbef48f9",
+      "source": "operator-curated"
+    },
+    {
+      "artifact_kind": "mlx_weight_file",
+      "hash_scope": "macprovider.snapshot-manifest.v1",
+      "model_id": "LiquidAI/LFM3-1.7B-MLX-4bit",
+      "min_ram_gb": 3,
+      "notes": "Buyer-serving candidate liquidai/lfm3-1.7b (#2231 LFM3 1.7B for 8 GB Macs, native lfm3 engine, listed); identity from signed SPEC-023 row.",
+      "sha256": "e6ef055b17601b009ea1a476c8a3c0bbab734ea82825d9cd23d8a63a90d9c8ea",
+      "source": "operator-curated"
+    },
+    {
+      "artifact_kind": "mlx_weight_file",
+      "hash_scope": "macprovider.snapshot-manifest.v1",
+      "model_id": "Solstice-AI/GLM-5.3-Flash-UNCENSORED-mlx-oQ4e-DFlash2",
+      "min_ram_gb": 243,
+      "notes": "Buyer-serving candidate zai-org/glm-5.3-flash-uncensored (#2244 uncensored GLM-5.3-Flash build, native glm5_next engine); identity from signed SPEC-023 row.",
+      "sha256": "242f8fcfd34d4ecfd62180c1767f910bda925216948772126dc98c673d1c8919",
+      "source": "operator-curated"
+    },
+    {
+      "artifact_kind": "mlx_weight_file",
+      "hash_scope": "macprovider.snapshot-manifest.v1",
+      "model_id": "TensorFold/DeepSeek-V4-Flash-0731-MXFP4-MLX",
+      "min_ram_gb": 195,
+      "notes": "Buyer-serving candidate deepseek/deepseek-v4-flash (campaign #2111 native deepseek_v4 engine); identity from signed SPEC-023 row.",
+      "sha256": "58ee40d4c0bc436695d1d8d6a6cdfdb0326ec37f25e13ec98ea1d5c0878e732c",
+      "source": "operator-curated"
+    },
+    {
+      "artifact_kind": "mlx_weight_file",
+      "hash_scope": "macprovider.snapshot-manifest.v1",
+      "model_id": "aug11/DeepSeek-V4-Flash-0731-MXFP4-MLX-abliterated",
+      "min_ram_gb": 195,
+      "notes": "Buyer-serving candidate deepseek/deepseek-v4-flash-abliterated (#2452 abliterated DeepSeek V4-Flash, native deepseek_v4 engine, listed); identity from signed SPEC-023 row.",
+      "sha256": "c4373972754de5f271744dfcb0a98cd156a4200802a87b8e23344f8be78a6478",
+      "source": "operator-curated"
+    },
+    {
+      "artifact_kind": "mlx_weight_file",
+      "hash_scope": "macprovider.snapshot-manifest.v1",
+      "model_id": "aug11/Inkling-2-Mini-oQ4e-mtp-uncensored",
+      "min_ram_gb": 28,
+      "notes": "Buyer-serving candidate openuncensored/inkling-2-mini-uncensored; identity from signed SPEC-023 row.",
+      "sha256": "948b04b1796fa75f92bb17200c3d74f712bfd105735defdc346156540038d3a8",
+      "source": "operator-curated"
+    },
+    {
+      "artifact_kind": "mlx_weight_file",
+      "hash_scope": "macprovider.snapshot-manifest.v1",
+      "model_id": "aug11/MiniMax-M3.1-Flash-oQ3e-mtp-abliterated",
+      "min_ram_gb": 230,
+      "notes": "Buyer-serving candidate minimaxai/minimax-m3.1-flash-abliterated (#2376 abliterated MiniMax M3.1-Flash, native minimax_m3 engine, listed); identity from signed SPEC-023 row.",
+      "sha256": "795d9cf46799deb2cf61822acfbf8586aa946fcaa880686e86be3ca77280368a",
+      "source": "operator-curated"
+    },
+    {
+      "artifact_kind": "mlx_weight_file",
+      "hash_scope": "macprovider.snapshot-manifest.v1",
+      "model_id": "frogggias/Ripple-65B-Preview-MLX-4bit",
+      "min_ram_gb": 64,
+      "notes": "Buyer-serving candidate ricursiveai/ripple-65b-preview (#2270 Ripple-65B Preview, native ricursive engine, listed); identity from signed SPEC-023 row.",
+      "sha256": "accae85aca4a215288f9062cc60535f70509b593772da21409a485ba9c6725c6",
+      "source": "operator-curated"
+    },
+    {
+      "artifact_kind": "mlx_weight_file",
+      "hash_scope": "macprovider.snapshot-manifest.v1",
+      "model_id": "mlx-community/DaisyRose-27B-4bit",
+      "min_ram_gb": 24,
+      "notes": "Buyer-serving candidate radixark/daisyrose-27b; identity from signed SPEC-023 row.",
+      "sha256": "996b96eef24ee8f7923fabc4fb1b9da5772c0d6bc3234536d1cdace81b7ba23f",
+      "source": "operator-curated"
+    },
+    {
+      "artifact_kind": "mlx_weight_file",
+      "hash_scope": "macprovider.snapshot-manifest.v1",
+      "model_id": "mlx-community/Dolphin-Mistral-24B-Venice-Edition-4bit",
+      "min_ram_gb": 24,
+      "notes": "Buyer-serving candidate cognitivecomputations/dolphin-mistral-24b-venice-edition; identity from signed SPEC-023 row.",
+      "sha256": "9da0962af509549e89f357c44f6b0206219eadc9cbe0098de1bc832c4c30c948",
+      "source": "operator-curated"
+    },
+    {
+      "artifact_kind": "mlx_weight_file",
+      "hash_scope": "macprovider.snapshot-manifest.v1",
+      "model_id": "mlx-community/GLM-4.5-Air-4bit",
+      "min_ram_gb": 80,
+      "notes": "Buyer-serving candidate z-ai/glm-4.5-air; identity from signed SPEC-023 row.",
+      "sha256": "7fbf8e5005fbdadbf1d345a04b7d283ad20aec959ee001bc4b0dc902ea7f11ed",
+      "source": "operator-curated"
+    },
+    {
+      "artifact_kind": "mlx_weight_file",
+      "hash_scope": "macprovider.snapshot-manifest.v1",
+      "model_id": "mlx-community/Inkling-2-Mini-oQ4e-mtp",
+      "min_ram_gb": 28,
+      "notes": "Buyer-serving candidate thinkingmachines/inkling-2-mini; identity from signed SPEC-023 row.",
+      "sha256": "75509c7fcd864d109d542676ed14763a2c5c570c731f3c1d1180d0207b6b9b34",
+      "source": "operator-curated"
+    },
+    {
+      "artifact_kind": "mlx_weight_file",
+      "hash_scope": "macprovider.snapshot-manifest.v1",
+      "model_id": "mlx-community/Llama-3.2-3B-Instruct-4bit",
+      "min_ram_gb": 4,
+      "notes": "meta-llama/llama-3.2-3b-instruct",
+      "sha256": "e7e5bff4248768b4db7a53afb3b514ba5867b800f63d1abd0330eaf08e54aa90",
+      "source": "operator-curated"
+    },
+    {
+      "artifact_kind": "mlx_weight_file",
+      "hash_scope": "macprovider.snapshot-manifest.v1",
+      "model_id": "mlx-community/Meta-Llama-3.1-8B-Instruct-4bit",
+      "min_ram_gb": 12,
+      "notes": "meta-llama/llama-3.1-8b-instruct",
+      "sha256": "67b26d6b1c50dc8836ab3705b06276a43c74c8f66247f9b112e232b58abbd99f",
+      "source": "operator-curated"
+    },
+    {
+      "artifact_kind": "mlx_weight_file",
+      "hash_scope": "macprovider.snapshot-manifest.v1",
+      "model_id": "mlx-community/MiniMax-M3.1-Flash-oQ3e-mtp",
+      "min_ram_gb": 230,
+      "notes": "Buyer-serving candidate minimaxai/minimax-m3.1-flash (#2189 MiniMax M3.1-Flash, native minimax_m3 engine, listed); identity from signed SPEC-023 row.",
+      "sha256": "21188ee28f031b9444e8a250e16aea57ee37a0c2f8d1a24c2ad44686ad744f03",
+      "source": "operator-curated"
+    },
+    {
+      "artifact_kind": "mlx_weight_file",
+      "hash_scope": "macprovider.snapshot-manifest.v1",
+      "model_id": "mlx-community/NVIDIA-Nemotron-3-Nano-30B-A3B-4bit",
+      "min_ram_gb": 32,
+      "notes": "nvidia/nemotron-3-nano-30b-a3b",
+      "sha256": "1bc78f214f9a042eaeb290b1fa4cb29915df1028f79d8479266349166c40a71f",
+      "source": "operator-curated"
+    },
+    {
+      "artifact_kind": "mlx_weight_file",
+      "hash_scope": "macprovider.snapshot-manifest.v1",
+      "model_id": "mlx-community/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-4bit",
+      "min_ram_gb": 32,
+      "notes": "Buyer-serving candidate nvidia/nemotron-3.5-lightning-30b-a3b (#2236 Nemotron 3.5 Lightning 30B-A3B, native nemotron_h engine, listed); identity from signed SPEC-023 row.",
+      "sha256": "3d22f18d4be885e61b47be7b3c2125be4dc97016412efd3ecd635cc08e24c9ca",
+      "source": "operator-curated"
+    },
+    {
+      "artifact_kind": "mlx_weight_file",
+      "hash_scope": "macprovider.snapshot-manifest.v1",
+      "model_id": "mlx-community/Qwen2-VL-2B-Instruct-4bit",
+      "min_ram_gb": 8,
+      "notes": "Buyer-serving candidate mlx-community/qwen2-vl-2b-instruct-4bit (#2016 native image input); identity from signed SPEC-023 row.",
+      "sha256": "5c65f865d25fa86c34bab436334c13307496e0e905cd0a6c8bef33312cc12773",
+      "source": "operator-curated"
+    },
+    {
+      "artifact_kind": "mlx_weight_file",
+      "hash_scope": "macprovider.snapshot-manifest.v1",
+      "model_id": "mlx-community/Qwen2.5-Coder-32B-Instruct-4bit",
+      "min_ram_gb": 48,
+      "notes": "qwen2.5-coder-32b-instruct",
+      "sha256": "b7749cc57f37f7e9239d0f9b091bcffe6d7629e48af75e8cb84c1cdca1780973",
+      "source": "operator-curated"
+    },
+    {
+      "artifact_kind": "mlx_weight_file",
+      "hash_scope": "macprovider.snapshot-manifest.v1",
+      "model_id": "mlx-community/Qwen3-30B-A3B-Instruct-2507-4bit",
+      "min_ram_gb": 28,
+      "notes": "Buyer-serving candidate qwen/qwen3-30b-a3b-instruct-2507; identity from signed SPEC-023 row.",
+      "sha256": "a0ca3d59f301f08ae4c4c2010b07f80b890d35f4e8562c213b1d01aed8328e42",
+      "source": "operator-curated"
+    },
+    {
+      "artifact_kind": "mlx_weight_file",
+      "hash_scope": "macprovider.snapshot-manifest.v1",
+      "model_id": "mlx-community/Qwen3-32B-4bit",
+      "min_ram_gb": 48,
+      "notes": "qwen3-32b",
+      "sha256": "69169cceb643f108755f96dba26d8647862e38a7f82cb1b5b25aff8f204967aa",
+      "source": "operator-curated"
+    },
+    {
+      "artifact_kind": "mlx_weight_file",
+      "hash_scope": "macprovider.snapshot-manifest.v1",
+      "model_id": "mlx-community/Qwen3-8B-4bit",
+      "min_ram_gb": 12,
+      "notes": "qwen3-8b",
+      "sha256": "1f591f9c4fb38d05ea2d879d89a6eeab485c23a04eb75e3e0a289db9d95ec877",
+      "source": "operator-curated"
+    },
+    {
+      "artifact_kind": "mlx_weight_file",
+      "hash_scope": "macprovider.snapshot-manifest.v1",
+      "model_id": "mlx-community/Qwen3-Coder-30B-A3B-Instruct-4bit",
+      "min_ram_gb": 28,
+      "notes": "qwen3-coder-30b-a3b-instruct",
+      "sha256": "10adb5da9840c8fe0e3036b10f6e2f8f34b41c615f3925b4132302e9cdbab9c0",
+      "source": "operator-curated"
+    },
+    {
+      "artifact_kind": "mlx_weight_file",
+      "hash_scope": "macprovider.snapshot-manifest.v1",
+      "model_id": "mlx-community/Qwen3.5-27B-4bit",
+      "min_ram_gb": 24,
+      "notes": "Buyer-serving candidate qwen/qwen3.5-27b; identity from signed SPEC-023 row.",
+      "sha256": "7777cf15fbd096d66ccec5f0f76ec915eb4800f4f3e8dd899d1b4ae3041387ae",
+      "source": "operator-curated"
+    },
+    {
+      "artifact_kind": "mlx_weight_file",
+      "hash_scope": "macprovider.snapshot-manifest.v1",
+      "model_id": "mlx-community/Qwen3.5-35B-A3B-4bit",
+      "min_ram_gb": 28,
+      "notes": "Buyer-serving candidate qwen/qwen3.5-35b-a3b; identity from signed SPEC-023 row.",
+      "sha256": "893c5fd5a4f6adf19a97faeff19d67f2b7a5d8c29e81cd857bd5949ce0b31e43",
+      "source": "operator-curated"
+    },
+    {
+      "artifact_kind": "mlx_weight_file",
+      "hash_scope": "macprovider.snapshot-manifest.v1",
+      "model_id": "mlx-community/Qwen3.6-27B-4bit",
+      "min_ram_gb": 24,
+      "notes": "Buyer-serving candidate qwen/qwen3.6-27b; identity from signed SPEC-023 row.",
+      "sha256": "518ef47c298783d8547b50406e84548e5bf7705b82355a38f9eaef1368817931",
+      "source": "operator-curated"
+    },
+    {
+      "artifact_kind": "mlx_weight_file",
+      "hash_scope": "macprovider.snapshot-manifest.v1",
+      "model_id": "mlx-community/Qwen3.6-35B-A3B-4bit",
+      "min_ram_gb": 28,
+      "notes": "Buyer-serving candidate qwen/qwen3.6-35b-a3b; identity from signed SPEC-023 row.",
+      "sha256": "3fed776d41b6883888541d19f71a3866acc3bc6e628402066b67e5ac0a676ff1",
+      "source": "operator-curated"
+    },
+    {
+      "artifact_kind": "mlx_weight_file",
+      "hash_scope": "macprovider.snapshot-manifest.v1",
+      "model_id": "mlx-community/Qwen3.8-27B-4bit",
+      "min_ram_gb": 24,
+      "notes": "Buyer-serving candidate qwen/qwen3.8-27b; identity from signed SPEC-023 row.",
+      "sha256": "8a8786e902127e9175f5be0d7c8bcf4dd32323a0521e4d9a20761608a07a6d05",
+      "source": "operator-curated"
+    },
+    {
+      "artifact_kind": "mlx_weight_file",
+      "hash_scope": "macprovider.snapshot-manifest.v1",
+      "model_id": "mlx-community/gemma-4-26b-a4b-it-4bit",
+      "min_ram_gb": 28,
+      "notes": "google-gemma-4-26b-a4b-it",
+      "sha256": "b245e39f1476907653e3fe1897bba36b0e2a90c471828a9e13b5fdf3e1b6db01",
+      "source": "operator-curated"
+    },
+    {
+      "artifact_kind": "mlx_weight_file",
+      "hash_scope": "macprovider.snapshot-manifest.v1",
+      "model_id": "mlx-community/gpt-oss-120b-4bit",
+      "min_ram_gb": 90,
+      "notes": "Buyer-serving candidate openai/gpt-oss-120b; identity from signed SPEC-023 row.",
+      "sha256": "c8b99b694c6730ebcb86a8b2277f8c441c99c6275d4bedf9d3913b7e9d2b6156",
+      "source": "operator-curated"
+    },
+    {
+      "artifact_kind": "mlx_weight_file",
+      "hash_scope": "macprovider.snapshot-manifest.v1",
+      "model_id": "mlx-community/gpt-oss-20b-MXFP4-Q8",
+      "min_ram_gb": 24,
+      "notes": "openai/gpt-oss-20b",
+      "sha256": "f25592861e0b7f4eb8489d9103214f3f0dc4f798bb0e4e0cd817ff2f4191f1b1",
+      "source": "operator-curated"
+    },
+    {
+      "artifact_kind": "mlx_weight_file",
+      "hash_scope": "macprovider.snapshot-manifest.v1",
+      "model_id": "prism-ml/Ternary-Bonsai-2-2B-mlx-2bit",
+      "min_ram_gb": 3,
+      "notes": "Buyer-serving candidate prism-ml/ternary-bonsai-2-2b-mlx-2bit (#2154 Ternary-Bonsai-2 2B, native Prism loader, listed); identity from signed SPEC-023 row.",
+      "sha256": "fe25aaa59aeb54f5ce080818b28808286d26283a61200cb1efb377ac7db62262",
+      "source": "operator-curated"
+    },
+    {
+      "artifact_kind": "mlx_weight_file",
+      "hash_scope": "macprovider.snapshot-manifest.v1",
+      "model_id": "rapid-mlx/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-MLX-4bit",
+      "min_ram_gb": 84,
+      "notes": "Buyer-serving candidate nvidia/nemotron-3.5-bolt-74b-a9b (#2329 Nemotron 3.5 Bolt 74B-A9B, native nemotron_h engine, listed, serial); identity from signed SPEC-023 row.",
+      "sha256": "9dee8d5cc3e8b5fa4cd8ec6eff61a069c16f9435a6b17e7667a000a698ef042d",
+      "source": "operator-curated"
+    }
+  ],
+  "signature": {
+    "alg": "Ed25519",
+    "key_id": "catalog-key-2026q2",
+    "sig": "WeWQKogIzrtJew-uYc-scOGr_1-j6a9RXVoRrJXKqDg89-Z55L_EgpvggMwLRagZOZZpz5FkUxZFRzqkFo0cDQ"
+  },
+  "version": 1
+}

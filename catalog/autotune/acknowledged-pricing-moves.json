@@ -1,0 +1,281 @@
+{
+  "schema_version": "macprovider.acknowledged-pricing-moves.v1",
+  "description": "#1693 / SPEC-023-R019: served models a pricing release may move onto a different resolved rate row (a removed row falls to default; an added row can capture a normalized key). Each entry is {model, from_row, to_row} and acknowledges exactly that move; any unlisted move is refused by content-gate / pricing-effective-diff. Read from the reviewed commit; CODEOWNERS-covered.",
+  "moves": [
+    {
+      "model": "mlx-community/Qwen2-VL-2B-Instruct-4bit",
+      "from_row": "default",
+      "to_row": "qwen2-vl-2b-instruct"
+    },
+    {
+      "model": "mlx-community/qwen2-vl-2b-instruct-4bit",
+      "from_row": "default",
+      "to_row": "qwen2-vl-2b-instruct"
+    },
+    {
+      "model": "Jundot/GLM-5.3-Flash-oQ4e-mtp",
+      "from_row": "default",
+      "to_row": "zai-org/glm-5.3-flash"
+    },
+    {
+      "model": "z-ai/glm-5.3-flash",
+      "from_row": "default",
+      "to_row": "zai-org/glm-5.3-flash"
+    },
+    {
+      "model": "TensorFold/DeepSeek-V4-Flash-0731-MXFP4-MLX",
+      "from_row": "default",
+      "to_row": "deepseek/deepseek-v4-flash"
+    },
+    {
+      "model": "prism-ml/Ternary-Bonsai-2-2B-mlx-2bit",
+      "from_row": "default",
+      "to_row": "prism-ml/ternary-bonsai-2-2b-mlx-2bit"
+    },
+    {
+      "model": "grant-ai/GLM-5.3-Flash-Abliterated-MLX-4bit",
+      "from_row": "zai-org/glm-5.3-flash-abliterated",
+      "to_row": "default"
+    },
+    {
+      "model": "zai-org/glm-5.3-flash-abliterated",
+      "from_row": "zai-org/glm-5.3-flash-abliterated",
+      "to_row": "default"
+    },
+    {
+      "model": "z-ai/glm-5.3-flash-abliterated",
+      "from_row": "zai-org/glm-5.3-flash-abliterated",
+      "to_row": "default"
+    },
+    {
+      "model": "Solstice-AI/GLM-5.3-Flash-UNCENSORED-mlx-oQ4e-DFlash2",
+      "from_row": "default",
+      "to_row": "zai-org/glm-5.3-flash-uncensored"
+    },
+    {
+      "model": "z-ai/glm-5.3-flash-uncensored",
+      "from_row": "default",
+      "to_row": "zai-org/glm-5.3-flash-uncensored"
+    },
+    {
+      "model": "frogggias/Ripple-65B-Preview-MLX-4bit",
+      "from_row": "default",
+      "to_row": "ricursiveai/ripple-65b-preview"
+    },
+    {
+      "model": "LiquidAI/LFM3-1.7B-MLX-4bit",
+      "from_row": "default",
+      "to_row": "liquidai/lfm3-1.7b"
+    },
+    {
+      "model": "LiquidAI/LFM3-1.7B-MLX-8bit",
+      "from_row": "default",
+      "to_row": "liquidai/lfm3-1.7b"
+    },
+    {
+      "model": "mlx-community/MiniMax-M3.1-Flash-oQ3e-mtp",
+      "from_row": "default",
+      "to_row": "minimaxai/minimax-m3.1-flash"
+    },
+    {
+      "model": "mlx-community/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-4bit",
+      "from_row": "default",
+      "to_row": "nemotron-3.5-lightning-30b-a3b"
+    },
+    {
+      "model": "nvidia/nemotron-3.5-lightning-30b-a3b",
+      "from_row": "default",
+      "to_row": "nemotron-3.5-lightning-30b-a3b"
+    },
+    {
+      "model": "rapid-mlx/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-MLX-4bit",
+      "from_row": "default",
+      "to_row": "nemotron-3.5-bolt-74b-a9b"
+    },
+    {
+      "model": "nvidia/nemotron-3.5-bolt-74b-a9b",
+      "from_row": "default",
+      "to_row": "nemotron-3.5-bolt-74b-a9b"
+    },
+    {
+      "model": "aug11/MiniMax-M3.1-Flash-oQ3e-mtp-abliterated",
+      "from_row": "default",
+      "to_row": "minimaxai/minimax-m3.1-flash-abliterated"
+    },
+    {
+      "model": "minimaxai/minimax-m3.1-flash-abliterated",
+      "from_row": "default",
+      "to_row": "minimaxai/minimax-m3.1-flash-abliterated"
+    },
+    {
+      "model": "aug11/DeepSeek-V4-Flash-0731-MXFP4-MLX-abliterated",
+      "from_row": "default",
+      "to_row": "deepseek/deepseek-v4-flash-abliterated"
+    },
+    {
+      "model": "mlx-community/Inkling-2-Mini-oQ4e-mtp",
+      "from_row": "default",
+      "to_row": "thinkingmachines/inkling-2-mini"
+    },
+    {
+      "model": "thinkingmachines/inkling-2-mini",
+      "from_row": "default",
+      "to_row": "thinkingmachines/inkling-2-mini"
+    },
+    {
+      "model": "mlx-community/DaisyRose-27B-4bit",
+      "from_row": "default",
+      "to_row": "radixark/daisyrose-27b"
+    },
+    {
+      "model": "radixark/daisyrose-27b",
+      "from_row": "default",
+      "to_row": "radixark/daisyrose-27b"
+    },
+    {
+      "model": "Hygaard/Sage-S2.1-Flash-oQ4e-mtp",
+      "from_row": "default",
+      "to_row": "hygaard/sage-s2.1-flash-oq4e-mtp"
+    },
+    {
+      "model": "hygaard/sage-s2.1-flash-oq4e-mtp",
+      "from_row": "default",
+      "to_row": "hygaard/sage-s2.1-flash-oq4e-mtp"
+    },
+    {
+      "model": "mlx-community/sage-s2.1-flash-oq4e-mtp",
+      "from_row": "default",
+      "to_row": "hygaard/sage-s2.1-flash-oq4e-mtp"
+    },
+    {
+      "model": "sage-s2.1-flash-oq4e-mtp",
+      "from_row": "default",
+      "to_row": "hygaard/sage-s2.1-flash-oq4e-mtp"
+    },
+    {
+      "model": "aug11/Inkling-2-Mini-oQ4e-mtp-uncensored",
+      "from_row": "default",
+      "to_row": "openuncensored/inkling-2-mini-uncensored"
+    },
+    {
+      "model": "openuncensored/inkling-2-mini-uncensored",
+      "from_row": "default",
+      "to_row": "openuncensored/inkling-2-mini-uncensored"
+    },
+    {
+      "model": "AutisticAF/Huihui-Qwen3.8-27B-abliterated-mlx-4Bit",
+      "from_row": "default",
+      "to_row": "qwen3.8-27b-uncensored"
+    },
+    {
+      "model": "qwen/qwen3.8-27b-uncensored",
+      "from_row": "default",
+      "to_row": "qwen3.8-27b-uncensored"
+    },
+    {
+      "model": "mlx-community/Dolphin-Mistral-24B-Venice-Edition-4bit",
+      "from_row": "default",
+      "to_row": "cognitivecomputations/dolphin-mistral-24b-venice-edition"
+    },
+    {
+      "model": "cognitivecomputations/dolphin-mistral-24b-venice-edition",
+      "from_row": "default",
+      "to_row": "cognitivecomputations/dolphin-mistral-24b-venice-edition"
+    },
+    {
+      "model": "deepseek/deepseek-v4.1-flash-uncensored",
+      "from_row": "default",
+      "to_row": "deepseek/deepseek-v4.1-flash-uncensored"
+    },
+    {
+      "model": "moonshotai/kimi-k3.1-pro-uncensored",
+      "from_row": "default",
+      "to_row": "moonshotai/kimi-k3.1-pro-uncensored"
+    },
+    {
+      "model": "qwen-4-35b-a3b-uncensored",
+      "from_row": "default",
+      "to_row": "qwen-4-35b-a3b-uncensored"
+    },
+    {
+      "model": "qwen/qwen-4-35b-a3b-uncensored",
+      "from_row": "default",
+      "to_row": "qwen-4-35b-a3b-uncensored"
+    },
+    {
+      "model": "zai-org/glm-5.3-uncensored",
+      "from_row": "default",
+      "to_row": "zai-org/glm-5.3-uncensored"
+    },
+    {
+      "model": "anthropic/claude-fable-5.2",
+      "from_row": "default",
+      "to_row": "anthropic/claude-fable-5.2"
+    },
+    {
+      "model": "anthropic/claude-opus-5.5",
+      "from_row": "default",
+      "to_row": "anthropic/claude-opus-5.5"
+    },
+    {
+      "model": "anthropic/claude-sonnet-5.5",
+      "from_row": "default",
+      "to_row": "anthropic/claude-sonnet-5.5"
+    },
+    {
+      "model": "deepseek/deepseek-v4-pro-0813",
+      "from_row": "default",
+      "to_row": "deepseek/deepseek-v4-pro-0813"
+    },
+    {
+      "model": "deepseek/deepseek-v4.1-flash",
+      "from_row": "default",
+      "to_row": "deepseek/deepseek-v4.1-flash"
+    },
+    {
+      "model": "deepseek/deepseek-v4.1-flash-uncensored-tee",
+      "from_row": "default",
+      "to_row": "deepseek/deepseek-v4.1-flash-uncensored-tee"
+    },
+    {
+      "model": "gemini-4-neon",
+      "from_row": "default",
+      "to_row": "gemini-4-neon"
+    },
+    {
+      "model": "google/gemini-4-neon",
+      "from_row": "default",
+      "to_row": "gemini-4-neon"
+    },
+    {
+      "model": "moonshotai/kimi-k3",
+      "from_row": "default",
+      "to_row": "moonshotai/kimi-k3"
+    },
+    {
+      "model": "moonshotai/kimi-k3.1-pro",
+      "from_row": "default",
+      "to_row": "moonshotai/kimi-k3.1-pro"
+    },
+    {
+      "model": "gpt-6.2-astra",
+      "from_row": "default",
+      "to_row": "gpt-6.2-astra"
+    },
+    {
+      "model": "openai/gpt-6.2-astra",
+      "from_row": "default",
+      "to_row": "gpt-6.2-astra"
+    },
+    {
+      "model": "z-ai/glm-5.2",
+      "from_row": "default",
+      "to_row": "z-ai/glm-5.2"
+    },
+    {
+      "model": "z-ai/glm-5.3",
+      "from_row": "default",
+      "to_row": "z-ai/glm-5.3"
+    }
+  ]
+}

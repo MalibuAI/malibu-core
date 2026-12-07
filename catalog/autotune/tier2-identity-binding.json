@@ -1,0 +1,254 @@
+{
+  "autotune_candidates_sha256": "fd55d290b9c7176fbdcd0e4ed20dd176e69d1dcdd3c73bbece371b606060a4fd",
+  "generated_at": "2026-12-07T00:00:00Z",
+  "models": [
+    {
+      "catalog_key": "deepseek/deepseek-v4-flash-abliterated",
+      "min_ram_gb": 195,
+      "model_id": "aug11/DeepSeek-V4-Flash-0731-MXFP4-MLX-abliterated",
+      "model_revision": "93580c7832b77d6ed29dece0dfb026ea91ecd3a4",
+      "sha256": "c4373972754de5f271744dfcb0a98cd156a4200802a87b8e23344f8be78a6478"
+    },
+    {
+      "catalog_key": "openuncensored/inkling-2-mini-uncensored",
+      "min_ram_gb": 28,
+      "model_id": "aug11/Inkling-2-Mini-oQ4e-mtp-uncensored",
+      "model_revision": "28cd6433a062c435599af08d86fa163b5cc566df",
+      "sha256": "948b04b1796fa75f92bb17200c3d74f712bfd105735defdc346156540038d3a8"
+    },
+    {
+      "catalog_key": "minimaxai/minimax-m3.1-flash-abliterated",
+      "min_ram_gb": 230,
+      "model_id": "aug11/MiniMax-M3.1-Flash-oQ3e-mtp-abliterated",
+      "model_revision": "e45ff82cab94d9ecb46a86b12b891eeba3d1e198",
+      "sha256": "795d9cf46799deb2cf61822acfbf8586aa946fcaa880686e86be3ca77280368a"
+    },
+    {
+      "catalog_key": "qwen/qwen3.8-27b-uncensored",
+      "min_ram_gb": 24,
+      "model_id": "AutisticAF/Huihui-Qwen3.8-27B-abliterated-mlx-4Bit",
+      "model_revision": "38be24605816962135f58d9ee8649891b1c78637",
+      "sha256": "9ea4cd70a83d28dd51fb18b8fb73f32eb2c0e600c2fca1b9f71021761d65e792"
+    },
+    {
+      "catalog_key": "ricursiveai/ripple-65b-preview",
+      "min_ram_gb": 64,
+      "model_id": "frogggias/Ripple-65B-Preview-MLX-4bit",
+      "model_revision": "4a33b33f043f41a51ae7236edd440d64cfa7cc94",
+      "sha256": "accae85aca4a215288f9062cc60535f70509b593772da21409a485ba9c6725c6"
+    },
+    {
+      "catalog_key": "hygaard/sage-s2.1-flash-oq4e-mtp",
+      "min_ram_gb": 235,
+      "model_id": "Hygaard/Sage-S2.1-Flash-oQ4e-mtp",
+      "model_revision": "a972e256db2553562bd718e677d100089aca5fce",
+      "sha256": "d59ecd8525692c53ea9dd36d5e690d4c3218713f0b0a81fec77637e1f588c261"
+    },
+    {
+      "catalog_key": "zai-org/glm-5.3-flash",
+      "min_ram_gb": 234,
+      "model_id": "Jundot/GLM-5.3-Flash-oQ4e-mtp",
+      "model_revision": "36defc5042d92a992a7948e83d6f110b8df69329",
+      "sha256": "7299b6a71a38490e378e9eb6524c426392aa96e3fd561007e0540134bbef48f9"
+    },
+    {
+      "catalog_key": "liquidai/lfm3-1.7b",
+      "min_ram_gb": 3,
+      "model_id": "LiquidAI/LFM3-1.7B-MLX-4bit",
+      "model_revision": "91f34088d6946482cbcae11b85d4657093618c34",
+      "sha256": "e6ef055b17601b009ea1a476c8a3c0bbab734ea82825d9cd23d8a63a90d9c8ea"
+    },
+    {
+      "catalog_key": "radixark/daisyrose-27b",
+      "min_ram_gb": 24,
+      "model_id": "mlx-community/DaisyRose-27B-4bit",
+      "model_revision": "895983ea8d4244e855f6fbde2c3fa8261af202ef",
+      "sha256": "996b96eef24ee8f7923fabc4fb1b9da5772c0d6bc3234536d1cdace81b7ba23f"
+    },
+    {
+      "catalog_key": "cognitivecomputations/dolphin-mistral-24b-venice-edition",
+      "min_ram_gb": 24,
+      "model_id": "mlx-community/Dolphin-Mistral-24B-Venice-Edition-4bit",
+      "model_revision": "7674b37fe24022cf79e77d204fac5b9582b0dc40",
+      "sha256": "9da0962af509549e89f357c44f6b0206219eadc9cbe0098de1bc832c4c30c948"
+    },
+    {
+      "catalog_key": "google-gemma-4-26b-a4b-it",
+      "min_ram_gb": 28,
+      "model_id": "mlx-community/gemma-4-26b-a4b-it-4bit",
+      "model_revision": "0d77464eeb233a2da68ebf9d7dc4edaac7db956d",
+      "sha256": "b245e39f1476907653e3fe1897bba36b0e2a90c471828a9e13b5fdf3e1b6db01"
+    },
+    {
+      "catalog_key": "z-ai/glm-4.5-air",
+      "min_ram_gb": 80,
+      "model_id": "mlx-community/GLM-4.5-Air-4bit",
+      "model_revision": "60837794f3caafc4682dd1a9188a82c55a9100ef",
+      "sha256": "7fbf8e5005fbdadbf1d345a04b7d283ad20aec959ee001bc4b0dc902ea7f11ed"
+    },
+    {
+      "catalog_key": "openai/gpt-oss-120b",
+      "min_ram_gb": 90,
+      "model_id": "mlx-community/gpt-oss-120b-4bit",
+      "model_revision": "08e7899579b5dd5e0364e4bcd32578134072e22d",
+      "sha256": "c8b99b694c6730ebcb86a8b2277f8c441c99c6275d4bedf9d3913b7e9d2b6156"
+    },
+    {
+      "catalog_key": "openai/gpt-oss-20b",
+      "min_ram_gb": 20,
+      "model_id": "mlx-community/gpt-oss-20b-MXFP4-Q8",
+      "model_revision": "773a7da77e569019bb0fd17a554b263738d669a3",
+      "sha256": "f25592861e0b7f4eb8489d9103214f3f0dc4f798bb0e4e0cd817ff2f4191f1b1"
+    },
+    {
+      "catalog_key": "thinkingmachines/inkling-2-mini",
+      "min_ram_gb": 28,
+      "model_id": "mlx-community/Inkling-2-Mini-oQ4e-mtp",
+      "model_revision": "3eea042751cd296b7266628a8342c1749242e1fe",
+      "sha256": "75509c7fcd864d109d542676ed14763a2c5c570c731f3c1d1180d0207b6b9b34"
+    },
+    {
+      "catalog_key": "meta-llama/llama-3.2-3b-instruct",
+      "min_ram_gb": 4,
+      "model_id": "mlx-community/Llama-3.2-3B-Instruct-4bit",
+      "model_revision": "7f0dc925e0d0afb0322d96f9255cfddf2ba5636e",
+      "sha256": "e7e5bff4248768b4db7a53afb3b514ba5867b800f63d1abd0330eaf08e54aa90"
+    },
+    {
+      "catalog_key": "meta-llama/llama-3.1-8b-instruct",
+      "min_ram_gb": 12,
+      "model_id": "mlx-community/Meta-Llama-3.1-8B-Instruct-4bit",
+      "model_revision": "241a666dad6cb93c8ff213d39a7f34a36bf26db4",
+      "sha256": "67b26d6b1c50dc8836ab3705b06276a43c74c8f66247f9b112e232b58abbd99f"
+    },
+    {
+      "catalog_key": "minimaxai/minimax-m3.1-flash",
+      "min_ram_gb": 230,
+      "model_id": "mlx-community/MiniMax-M3.1-Flash-oQ3e-mtp",
+      "model_revision": "b1084ba666329d5eefc9771aa358837305f3d840",
+      "sha256": "21188ee28f031b9444e8a250e16aea57ee37a0c2f8d1a24c2ad44686ad744f03"
+    },
+    {
+      "catalog_key": "nvidia/nemotron-3-nano-30b-a3b",
+      "min_ram_gb": 32,
+      "model_id": "mlx-community/NVIDIA-Nemotron-3-Nano-30B-A3B-4bit",
+      "model_revision": "832f602eba5d22436c258c1462bdedc5afddb42b",
+      "sha256": "1bc78f214f9a042eaeb290b1fa4cb29915df1028f79d8479266349166c40a71f"
+    },
+    {
+      "catalog_key": "nvidia/nemotron-3.5-lightning-30b-a3b",
+      "min_ram_gb": 32,
+      "model_id": "mlx-community/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-4bit",
+      "model_revision": "55ac8c89261109b36c04371cd3f479a4594208c8",
+      "sha256": "3d22f18d4be885e61b47be7b3c2125be4dc97016412efd3ecd635cc08e24c9ca"
+    },
+    {
+      "catalog_key": "mlx-community/qwen2-vl-2b-instruct-4bit",
+      "min_ram_gb": 8,
+      "model_id": "mlx-community/Qwen2-VL-2B-Instruct-4bit",
+      "model_revision": "01af461cdb9574acc09084a0ef94e216e142b085",
+      "sha256": "5c65f865d25fa86c34bab436334c13307496e0e905cd0a6c8bef33312cc12773"
+    },
+    {
+      "catalog_key": "qwen2.5-coder-32b-instruct",
+      "min_ram_gb": 48,
+      "model_id": "mlx-community/Qwen2.5-Coder-32B-Instruct-4bit",
+      "model_revision": "d1e3b690c8e225d7795bccddf971ca6be68b2012",
+      "sha256": "b7749cc57f37f7e9239d0f9b091bcffe6d7629e48af75e8cb84c1cdca1780973"
+    },
+    {
+      "catalog_key": "qwen/qwen3-30b-a3b-instruct-2507",
+      "min_ram_gb": 28,
+      "model_id": "mlx-community/Qwen3-30B-A3B-Instruct-2507-4bit",
+      "model_revision": "e9675aa3ca5f900ccef55267914466d55ab325fa",
+      "sha256": "a0ca3d59f301f08ae4c4c2010b07f80b890d35f4e8562c213b1d01aed8328e42"
+    },
+    {
+      "catalog_key": "qwen3-32b",
+      "min_ram_gb": 48,
+      "model_id": "mlx-community/Qwen3-32B-4bit",
+      "model_revision": "bcaaf7f538adf166c1080a2befdb4f6019f66639",
+      "sha256": "69169cceb643f108755f96dba26d8647862e38a7f82cb1b5b25aff8f204967aa"
+    },
+    {
+      "catalog_key": "qwen3-8b",
+      "min_ram_gb": 12,
+      "model_id": "mlx-community/Qwen3-8B-4bit",
+      "model_revision": "545dc4251c05440727734bcd94334791f6ab0192",
+      "sha256": "1f591f9c4fb38d05ea2d879d89a6eeab485c23a04eb75e3e0a289db9d95ec877"
+    },
+    {
+      "catalog_key": "qwen3-coder-30b-a3b-instruct",
+      "min_ram_gb": 28,
+      "model_id": "mlx-community/Qwen3-Coder-30B-A3B-Instruct-4bit",
+      "model_revision": "6e302ea604ad9ab206367e2c501d1571023e7b6d",
+      "sha256": "10adb5da9840c8fe0e3036b10f6e2f8f34b41c615f3925b4132302e9cdbab9c0"
+    },
+    {
+      "catalog_key": "qwen/qwen3.5-27b",
+      "min_ram_gb": 24,
+      "model_id": "mlx-community/Qwen3.5-27B-4bit",
+      "model_revision": "45797d2985a12c55e6473686e9ea91b95e959553",
+      "sha256": "7777cf15fbd096d66ccec5f0f76ec915eb4800f4f3e8dd899d1b4ae3041387ae"
+    },
+    {
+      "catalog_key": "qwen/qwen3.5-35b-a3b",
+      "min_ram_gb": 28,
+      "model_id": "mlx-community/Qwen3.5-35B-A3B-4bit",
+      "model_revision": "1e20fd8d42056f870933bf98ca6211024744f7ec",
+      "sha256": "893c5fd5a4f6adf19a97faeff19d67f2b7a5d8c29e81cd857bd5949ce0b31e43"
+    },
+    {
+      "catalog_key": "qwen/qwen3.6-27b",
+      "min_ram_gb": 24,
+      "model_id": "mlx-community/Qwen3.6-27B-4bit",
+      "model_revision": "c000ac2c2057d94be3fa931000c31723aac53282",
+      "sha256": "518ef47c298783d8547b50406e84548e5bf7705b82355a38f9eaef1368817931"
+    },
+    {
+      "catalog_key": "qwen/qwen3.6-35b-a3b",
+      "min_ram_gb": 28,
+      "model_id": "mlx-community/Qwen3.6-35B-A3B-4bit",
+      "model_revision": "38740b847e4cb78f352aba30aa41c76e08e6eb46",
+      "sha256": "3fed776d41b6883888541d19f71a3866acc3bc6e628402066b67e5ac0a676ff1"
+    },
+    {
+      "catalog_key": "qwen/qwen3.8-27b",
+      "min_ram_gb": 24,
+      "model_id": "mlx-community/Qwen3.8-27B-4bit",
+      "model_revision": "10c35caafbb80f7dc6a7a432cdd11af10a6d4818",
+      "sha256": "8a8786e902127e9175f5be0d7c8bcf4dd32323a0521e4d9a20761608a07a6d05"
+    },
+    {
+      "catalog_key": "prism-ml/ternary-bonsai-2-2b-mlx-2bit",
+      "min_ram_gb": 3,
+      "model_id": "prism-ml/Ternary-Bonsai-2-2B-mlx-2bit",
+      "model_revision": "1c6cbae21f8c38830ce337972b46fdae7b18eaaa",
+      "sha256": "fe25aaa59aeb54f5ce080818b28808286d26283a61200cb1efb377ac7db62262"
+    },
+    {
+      "catalog_key": "nvidia/nemotron-3.5-bolt-74b-a9b",
+      "min_ram_gb": 84,
+      "model_id": "rapid-mlx/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-MLX-4bit",
+      "model_revision": "cbfda6be4e9ff9e8d3acf0c0a57c54c1a496ef81",
+      "sha256": "9dee8d5cc3e8b5fa4cd8ec6eff61a069c16f9435a6b17e7667a000a698ef042d"
+    },
+    {
+      "catalog_key": "zai-org/glm-5.3-flash-uncensored",
+      "min_ram_gb": 243,
+      "model_id": "Solstice-AI/GLM-5.3-Flash-UNCENSORED-mlx-oQ4e-DFlash2",
+      "model_revision": "bff40d24efb689d33e094083ce4a5d6835601730",
+      "sha256": "242f8fcfd34d4ecfd62180c1767f910bda925216948772126dc98c673d1c8919"
+    },
+    {
+      "catalog_key": "deepseek/deepseek-v4-flash",
+      "min_ram_gb": 195,
+      "model_id": "TensorFold/DeepSeek-V4-Flash-0731-MXFP4-MLX",
+      "model_revision": "d6be051ae238b2021de56cf098d8f0206328754a",
+      "sha256": "58ee40d4c0bc436695d1d8d6a6cdfdb0326ec37f25e13ec98ea1d5c0878e732c"
+    }
+  ],
+  "policy_version": "autotune-policy-v1",
+  "release_id": "published-2026-12-07-router-backend-phase-b-v309",
+  "schema_version": "macprovider.tier2-identity-binding.v1"
+}

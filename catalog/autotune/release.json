@@ -1,0 +1,50 @@
+{
+  "feeds": {
+    "autotune-artifacts.json": {
+      "bytes": 35639,
+      "sha256": "05d359511da442cdd6393be906e4cdbbac028381fbfc46407076f6f3ccfc92ea",
+      "signer_key_id": "streamvc-autotune-static-v4",
+      "version": "published-2026-12-07-router-backend-phase-b-v309"
+    },
+    "autotune-candidates.json": {
+      "bytes": 43386,
+      "sha256": "fd55d290b9c7176fbdcd0e4ed20dd176e69d1dcdd3c73bbece371b606060a4fd",
+      "signer_key_id": "streamvc-autotune-static-v4",
+      "version": "published-2026-12-07-router-backend-phase-b-v309"
+    },
+    "continuous-batching-policy.json": {
+      "bytes": 9571,
+      "sha256": "72d57c63be72b4c6e75b9a23754702ca1dee5c117fd4f06cfd5adebfac29e195",
+      "signer_key_id": "streamvc-autotune-static-v4",
+      "version": "published-2026-12-07-router-backend-phase-b-v309"
+    },
+    "demand-rank.json": {
+      "bytes": 4416,
+      "sha256": "ea4253ac213ff064f057f6b0e422f7ad435e29eb1748d9dd73506dff6acada13",
+      "signer_key_id": "streamvc-autotune-static-v4",
+      "version": "published-2026-12-07-router-backend-phase-b-v309"
+    },
+    "native-mtp-admission.json": {
+      "bytes": 94751,
+      "sha256": "f01761de78519a0607a89fe6f062464c1be56ec8a7e8a08b3fb90187b99df56a",
+      "signer_key_id": "streamvc-autotune-static-v4",
+      "version": "published-2026-12-07-router-backend-phase-b-v309"
+    },
+    "rate-card.json": {
+      "bytes": 10280,
+      "sha256": "265b8603f0b16be98a1962c9f827a907f5d535a7f1316ca18cb61074f95c8b6c",
+      "signer_key_id": "streamvc-autotune-static-v4",
+      "version": "08d623a888036b09ea2830e899a04eeb2713fdff85c4e14c307ab0b0b145a353"
+    },
+    "tier2-catalog.json": {
+      "bytes": 15367,
+      "sha256": "bb94b1f73fc6e954c91736a3f6b080bb2a141c75afa5585170320e93cb2445af",
+      "signer_key_id": "tier2-coordinator-key:707a860299e6a37f",
+      "version": "macprovider-tier2-model-catalog-2026-12-04-venice-uncensored-24b-v1"
+    }
+  },
+  "generated_at": "2026-12-07T00:00:00Z",
+  "policy_version": "autotune-policy-v1",
+  "release_id": "published-2026-12-07-router-backend-phase-b-v309",
+  "schema_version": "macprovider.autotune-release.v1"
+}

@@ -1,0 +1,439 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Augustas11/macprovider/schemas/journey-result-v1.schema.json",
+  "title": "Macprovider signed journey-result envelope",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "signatures", "signed"],
+  "properties": {
+    "schema_version": {"const": "macprovider.journey-result-envelope.v1"},
+    "signatures": {
+      "type": "array",
+      "minItems": 1,
+      "items": {"$ref": "#/$defs/signature"}
+    },
+    "signed": {"$ref": "#/$defs/signed"}
+  },
+  "$defs": {
+    "signature": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["algorithm", "key_id", "signature", "signed_sha256", "verified_at", "verifier"],
+      "properties": {
+        "algorithm": {"const": "ecdsa-p256-sha256"},
+        "key_id": {"const": "macprovider-acceptance-p256-v1"},
+        "signature": {"type": "string", "pattern": "^[A-Za-z0-9+/]+={0,2}$"},
+        "signed_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "verified_at": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+        },
+        "verifier": {"type": "string", "minLength": 1}
+      }
+    },
+    "signed": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "journey_id",
+        "requirement_ids",
+        "repository",
+        "captured_at",
+        "expires_at",
+        "operator",
+        "environment",
+        "artifacts",
+        "result",
+        "steps",
+        "redaction"
+      ],
+      "properties": {
+        "schema_version": {"const": "macprovider.journey-result.v1"},
+        "journey_id": {"type": "string", "pattern": "^JOURNEY-[A-Z0-9]+(?:-[A-Z0-9]+)*$"},
+        "requirement_ids": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {"type": "string", "pattern": "^SPEC-[0-9]{3}-R[0-9]{3}$"}
+        },
+        "repository": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name", "commit"],
+          "properties": {
+            "name": {"const": "Augustas11/macprovider"},
+            "commit": {"type": "string", "pattern": "^[0-9a-f]{40}$"}
+          }
+        },
+        "evidence_repository": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name", "commit"],
+          "properties": {
+            "name": {"const": "Augustas11/macprovider"},
+            "commit": {"type": "string", "pattern": "^[0-9a-f]{40}$"}
+          }
+        },
+        "captured_at": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+        },
+        "expires_at": {"type": "string", "format": "date"},
+        "operator": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["role", "identity_fingerprint"],
+          "properties": {
+            "role": {"type": "string", "minLength": 1},
+            "identity_fingerprint": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+          }
+        },
+        "environment": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["class", "hardware_profile", "candidate"],
+          "properties": {
+            "class": {"type": "string", "minLength": 1},
+            "hardware_profile": {"type": "string", "minLength": 1},
+            "candidate": {"type": "string", "minLength": 1}
+          }
+        },
+        "artifacts": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "sha256", "source"],
+            "properties": {
+              "id": {"type": "string", "minLength": 1},
+              "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+              "source": {"type": "string", "pattern": "^journeys/evidence/.+"}
+            }
+          }
+        },
+        "result": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["status"],
+          "properties": {
+            "status": {"const": "pass"},
+            "summary": {"type": "string", "minLength": 1}
+          }
+        },
+        "steps": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "status", "artifacts"],
+            "properties": {
+              "id": {"type": "string", "minLength": 1},
+              "status": {"const": "pass"},
+              "assertion": {"type": "string", "minLength": 1},
+              "artifacts": {
+                "type": "array",
+                "minItems": 1,
+                "items": {"type": "string", "minLength": 1}
+              }
+            }
+          }
+        },
+        "redaction": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["secrets_redacted", "operator_identity_redacted", "local_account_names_redacted"],
+          "properties": {
+            "secrets_redacted": {"const": true},
+            "operator_identity_redacted": {"const": true},
+            "local_account_names_redacted": {"const": true}
+          }
+        },
+        "spec_id": {"type": "string", "pattern": "^SPEC-[0-9]{3}$"},
+        "run_id": {"type": "string", "minLength": 1},
+        "execution_mode": {"type": "string", "minLength": 1},
+        "harness": {"type": "object"},
+        "config_before": {"type": "object"},
+        "config_after": {"type": "object"},
+        "restoration": {"type": "object"},
+        "observations": {"type": "object"},
+        "eip712": {"type": "object"},
+        "candidate": {"type": "object"},
+        "candidate_identity": {"type": "object"},
+        "signer": {"type": "object"}
+      },
+      "allOf": [
+        {
+          "if": {
+            "anyOf": [
+              {
+                "properties": {
+                  "journey_id": {"const": "JOURNEY-SPEC-016-PAYOUT-ADDRESS-REGISTRATION"}
+                },
+                "required": ["journey_id"]
+              },
+              {
+                "properties": {
+                  "requirement_ids": {"contains": {"const": "SPEC-016-R002"}}
+                },
+                "required": ["requirement_ids"]
+              }
+            ]
+          },
+          "then": {
+            "required": [
+              "spec_id",
+              "run_id",
+              "execution_mode",
+              "harness",
+              "config_before",
+              "config_after",
+              "restoration",
+              "observations",
+              "eip712",
+              "candidate",
+              "signer"
+            ],
+            "properties": {
+              "journey_id": {"const": "JOURNEY-SPEC-016-PAYOUT-ADDRESS-REGISTRATION"},
+              "spec_id": {"const": "SPEC-016"},
+              "requirement_ids": {"const": ["SPEC-016-R002"]},
+              "run_id": {"type": "string", "pattern": "^spec016-r002-payout-address-[A-Za-z0-9_.:-]+$"},
+              "execution_mode": {"const": "candidate-derived-handler-only-conformance-harness"},
+              "harness": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "id",
+                  "version",
+                  "execution_mode",
+                  "isolated_sqlite",
+                  "real_provider_token_check",
+                  "real_pause_validation",
+                  "controlled_dependencies",
+                  "production_runner_built",
+                  "external_rpc_client_built",
+                  "settlement_signer_built",
+                  "release_promotion_attempted"
+                ],
+                "properties": {
+                  "id": {"type": "string", "minLength": 1},
+                  "version": {"type": "string", "minLength": 1},
+                  "execution_mode": {"const": "candidate-derived-handler-only-conformance-harness"},
+                  "isolated_sqlite": {"const": true},
+                  "real_provider_token_check": {"const": true},
+                  "real_pause_validation": {"const": true},
+                  "controlled_dependencies": {"const": true},
+                  "production_runner_built": {"const": false},
+                  "external_rpc_client_built": {"const": false},
+                  "settlement_signer_built": {"const": false},
+                  "release_promotion_attempted": {"const": false}
+                }
+              },
+              "config_before": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["payout_enabled", "runner_started", "external_rpc_started", "settlement_signer_started"],
+                "properties": {
+                  "payout_enabled": {"const": false},
+                  "runner_started": {"const": false},
+                  "external_rpc_started": {"const": false},
+                  "settlement_signer_started": {"const": false}
+                }
+              },
+              "config_after": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "payout_enabled",
+                  "runner_started",
+                  "external_rpc_started",
+                  "settlement_signer_started",
+                  "settlement_attempted",
+                  "production_side_effects"
+                ],
+                "properties": {
+                  "payout_enabled": {"const": false},
+                  "runner_started": {"const": false},
+                  "external_rpc_started": {"const": false},
+                  "settlement_signer_started": {"const": false},
+                  "settlement_attempted": {"const": false},
+                  "production_side_effects": {"const": false}
+                }
+              },
+              "restoration": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["result"],
+                "properties": {
+                  "result": {"type": "string", "minLength": 1}
+                }
+              },
+              "observations": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "provider_id_sha256",
+                  "hot_wallet_sha256",
+                  "first_address_sha256",
+                  "eip712_digest_sha256",
+                  "raw_signature_redacted",
+                  "provider_token_redacted",
+                  "private_keys_redacted"
+                ],
+                "properties": {
+                  "provider_id_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                  "hot_wallet_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                  "first_address_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                  "rotated_address_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                  "eip712_digest_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                  "cooling_off_hours": {"type": "integer"},
+                  "raw_signature_redacted": {"const": true},
+                  "provider_token_redacted": {"const": true},
+                  "private_keys_redacted": {"const": true}
+                }
+              },
+              "eip712": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "typed_data_artifact_sha256",
+                  "digest_sha256",
+                  "signer_address_sha256",
+                  "verifier",
+                  "verification_result",
+                  "raw_signature_access_controlled"
+                ],
+                "properties": {
+                  "typed_data_artifact_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                  "digest_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                  "signer_address_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                  "verifier": {"type": "string", "minLength": 1},
+                  "verification_result": {"const": "pass"},
+                  "raw_signature_access_controlled": {"const": true}
+                }
+              },
+              "candidate": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["payout_address_client_sha256"],
+                "properties": {
+                  "coordinator_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                  "malibu_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                  "addresses_go_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                  "eip712_go_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                  "attempts_go_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                  "payout_address_client_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                  "payout_wallet_flow_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                  "payout_signer_resource_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+                },
+                "allOf": [
+                  {
+                    "anyOf": [
+                      {"required": ["coordinator_sha256"]},
+                      {"required": ["addresses_go_sha256", "eip712_go_sha256", "attempts_go_sha256"]}
+                    ]
+                  },
+                  {
+                    "anyOf": [
+                      {"required": ["malibu_sha256"]},
+                      {"required": ["payout_wallet_flow_sha256", "payout_signer_resource_sha256"]}
+                    ]
+                  }
+                ]
+              },
+              "signer": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["key_id", "identity_fingerprint", "trust_root_sha256", "verification_result"],
+                "properties": {
+                  "key_id": {"type": "string", "minLength": 1},
+                  "identity_fingerprint": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                  "trust_root_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                  "verification_result": {"const": "pass"}
+                }
+              },
+              "artifacts": {
+                "items": {
+                  "not": {
+                    "properties": {
+                      "source": {"pattern": "\\.candidate\\.json$"}
+                    },
+                    "required": ["source"]
+                  }
+                }
+              },
+              "steps": {
+                "minItems": 11,
+                "maxItems": 11,
+                "allOf": [
+                  {"contains": {"properties": {"id": {"const": "step-01"}}, "required": ["id"]}, "minContains": 1, "maxContains": 1},
+                  {"contains": {"properties": {"id": {"const": "step-02"}}, "required": ["id"]}, "minContains": 1, "maxContains": 1},
+                  {"contains": {"properties": {"id": {"const": "step-03"}}, "required": ["id"]}, "minContains": 1, "maxContains": 1},
+                  {"contains": {"properties": {"id": {"const": "step-04"}}, "required": ["id"]}, "minContains": 1, "maxContains": 1},
+                  {"contains": {"properties": {"id": {"const": "step-05"}}, "required": ["id"]}, "minContains": 1, "maxContains": 1},
+                  {"contains": {"properties": {"id": {"const": "step-06"}}, "required": ["id"]}, "minContains": 1, "maxContains": 1},
+                  {"contains": {"properties": {"id": {"const": "step-07"}}, "required": ["id"]}, "minContains": 1, "maxContains": 1},
+                  {"contains": {"properties": {"id": {"const": "step-08"}}, "required": ["id"]}, "minContains": 1, "maxContains": 1},
+                  {"contains": {"properties": {"id": {"const": "step-09"}}, "required": ["id"]}, "minContains": 1, "maxContains": 1},
+                  {"contains": {"properties": {"id": {"const": "step-10"}}, "required": ["id"]}, "minContains": 1, "maxContains": 1},
+                  {"contains": {"properties": {"id": {"const": "step-11"}}, "required": ["id"]}, "minContains": 1, "maxContains": 1}
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "journey_id": {"const": "JOURNEY-BUYER-PAID-PATH"}
+            },
+            "required": ["journey_id"]
+          },
+          "then": {
+            "required": [
+              "run_id",
+              "execution_mode",
+              "observations",
+              "requirement_ids"
+            ],
+            "properties": {
+              "journey_id": {"const": "JOURNEY-BUYER-PAID-PATH"},
+              "execution_mode": {"const": "isolated-candidate-paid-path"},
+              "observations": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "settlement_mode",
+                  "enforce_activated",
+                  "payout_ready_mutated",
+                  "production_side_effects",
+                  "buyer_receipt_retrieval_exposed",
+                  "isolated_environment",
+                  "raw_prompt_output_redacted",
+                  "bearer_tokens_redacted"
+                ],
+                "properties": {
+                  "settlement_mode": {"const": "observe"},
+                  "enforce_activated": {"const": false},
+                  "payout_ready_mutated": {"const": false},
+                  "production_side_effects": {"const": false},
+                  "buyer_receipt_retrieval_exposed": {"type": "boolean"},
+                  "isolated_environment": {"const": true},
+                  "raw_prompt_output_redacted": {"const": true},
+                  "bearer_tokens_redacted": {"const": true}
+                }
+              },
+              "steps": {
+                "minItems": 11,
+                "maxItems": 11
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

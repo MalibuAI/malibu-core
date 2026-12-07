@@ -29,7 +29,7 @@ This helper owns the on-host half of that transaction:
 `begin` also writes the pricing runtime floor marker
 (/opt/macprovider/.pricing-runtime-floor) before the first pricing journal:
 from then on no coordinator without per-generation wholesale pricing may be
-installed (deploy-pearl-vps.sh, coordinator-deploy-recover.sh and the Pearl
+installed (deploy-station-vps.sh, coordinator-deploy-recover.sh and the Pearl
 updater refuse one).
 
 State S = (base yaml sha + owner:group:mode, overlay presence+sha, `current`
@@ -76,14 +76,14 @@ ENV = os.environ
 ROOT = ENV.get("MACPROVIDER_ROOT", "/opt/macprovider")
 ETC_ROOT = ENV.get("MACPROVIDER_ETC_ROOT", "/etc/macprovider")
 RUN_ROOT = ENV.get("MACPROVIDER_RUN_ROOT", "/run/macprovider")
-UPDATER_STATE = ENV.get("MACPROVIDER_UPDATER_STATE_ROOT", "/var/lib/macprovider-pearl-updater")
-GLOBAL_LOCK = ENV.get("MACPROVIDER_GLOBAL_DEPLOY_LOCK_FILE", "/run/lock/macprovider-pearl-updater.lock")
+UPDATER_STATE = ENV.get("MACPROVIDER_UPDATER_STATE_ROOT", "/var/lib/malibu-station-updater")
+GLOBAL_LOCK = ENV.get("MACPROVIDER_GLOBAL_DEPLOY_LOCK_FILE", "/run/lock/malibu-station-updater.lock")
 DEPLOY_LOCK = ENV.get("MACPROVIDER_DEPLOY_LOCK_FILE", os.path.join(ROOT, ".coordinator-deploy.lock"))
 SYSTEMCTL = ENV.get("MACPROVIDER_SYSTEMCTL", "systemctl")
 UNIT = ENV.get("MACPROVIDER_COORDINATOR_UNIT", "macprovider-coordinator")
 BUYER_URL = ENV.get("MACPROVIDER_COORDINATOR_URL", "http://127.0.0.1:8443")
 HEALTHZ_URL = ENV.get("MACPROVIDER_COORDINATOR_HEALTHZ_URL", "http://127.0.0.1:8444/healthz")
-ALERT_UNIT = "macprovider-pearl-updater-alert@macprovider-coordinator-pricing-close.service.service"
+ALERT_UNIT = "malibu-station-updater-alert@macprovider-coordinator-pricing-close.service.service"
 BOOT_ID_FILE = ENV.get("MACPROVIDER_BOOT_ID_FILE", "/proc/sys/kernel/random/boot_id")
 REQUIRED_UID = int(ENV.get("MACPROVIDER_REQUIRED_UID", "0"))
 SYSTEMD_ROOT = ENV.get("MACPROVIDER_SYSTEMD_ROOT", "/etc/systemd/system")

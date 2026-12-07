@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # #1688 A3: an activation must not drop a catalog release that connected
 # providers still advertise. Pins the coverage check's placement in
-# deploy-pearl-vps.sh and runs the extracted coverage + activation blocks with
+# deploy-station-vps.sh and runs the extracted coverage + activation blocks with
 # the real scripts/autotune_window.py against a local fake Pearl and /poolz.
 # The admissible set comes from the incoming coordinator's
 # --validate-autotune-release verdict (a fake binary here: it reports the
@@ -11,7 +11,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
-DEPLOY_SH="$SCRIPT_DIR/../deploy-pearl-vps.sh"
+DEPLOY_SH="$SCRIPT_DIR/../deploy-station-vps.sh"
 # realpath: autotune_window.py walks the root from / without following symlinks.
 TMP="$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/deploy-window-coverage-test.XXXXXXXX")"
 TMP="$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$TMP")"
@@ -25,7 +25,7 @@ fail() {
 line_of() {
   local n
   n="$(grep -nF -- "$1" "$DEPLOY_SH" | head -1 | cut -d: -f1)"
-  [ -n "$n" ] || fail "deploy-pearl-vps.sh lost: $1"
+  [ -n "$n" ] || fail "deploy-station-vps.sh lost: $1"
   printf '%s' "$n"
 }
 

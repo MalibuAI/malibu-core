@@ -4,7 +4,7 @@ set -euo pipefail
 DIST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MONITOR="$DIST_DIR/monitor/macprovider-monitor.py"
 UNIT="$DIST_DIR/monitor/macprovider-monitor.service"
-DEPLOY="$DIST_DIR/deploy-pearl-vps.sh"
+DEPLOY="$DIST_DIR/deploy-station-vps.sh"
 
 grep -Fq 'StateDirectory=macprovider-monitor' "$UNIT"
 grep -Fq 'os.environ.get("STATE_DIRECTORY", "/var/lib/macprovider-monitor")' "$MONITOR"

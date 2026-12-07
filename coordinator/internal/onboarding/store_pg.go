@@ -48,7 +48,7 @@ func (s *PGStore) AttachAppAttestRecorder(dsn string) error {
 // level on the trust, job, identity and profile tables, and no EXECUTE on any
 // SECURITY DEFINER function in the public schema (the trust-workflow
 // request/approve/revoke functions and auto_trust_attested_hardware). The deploy preflight
-// (dist/deploy-pearl-vps.sh) and the provisioner
+// (dist/deploy-station-vps.sh) and the provisioner
 // (dist/provision-app-attest-recorder.py) carry this exact text; a test keeps
 // them identical.
 const AppAttestRecorderPolicySQL = `SELECT current_user = 'app_attest_recorder'

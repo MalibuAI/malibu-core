@@ -57,7 +57,7 @@
 -- in-flight run drain) so no old-binary reconciliation can fire against the
 -- migrated schema, (2) apply this migration, (3) install the new 3-column
 -- stats-inventory-sync binary, (4) re-enable the timer.
--- dist/deploy-pearl-vps.sh performs this ENTIRE sequence automatically for the
+-- dist/deploy-station-vps.sh performs this ENTIRE sequence automatically for the
 -- standard deploy: it quiesces the sidecar, then applies this migration ITSELF
 -- inside that quiesced window via the coordinator's embedded stats-migrate
 -- (ahead of its onboarding migration preflight), then installs the new binary in

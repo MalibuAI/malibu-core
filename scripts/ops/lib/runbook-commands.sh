@@ -15,20 +15,20 @@ RB_CATALOG_RESTORE|docs/runbooks/pearl-coordinator-rollout.md|Run, with an autom
 RB_NATIVE_AUTOTUNE_KEYS|docs/runbooks/native-mtp-enablement.md|## Order|1
 RB_NATIVE_POOL_CANARY|docs/runbooks/native-mtp-enablement.md|## Order|2"
 
-# pearl-runtime.sh step apply runs the preflight, then RB_PEARL_APPLY.
-RB_PEARL_PREFLIGHT='ssh <pearl-ssh> '"'"'df -h /; du -sh /var/lib/macprovider-pearl-updater/transactions;
+# station-runtime.sh step apply runs the preflight, then RB_PEARL_APPLY.
+RB_PEARL_PREFLIGHT='ssh <pearl-ssh> '"'"'df -h /; du -sh /var/lib/malibu-station-updater/transactions;
   systemctl list-units --all "mp-update*" --no-legend; pgrep -af "pearl-update|deploy-pearl";
   curl -s <coordinator-url>/healthz; readlink /opt/macprovider/autotune/current'"'"''
 
 RB_PEARL_APPLY='ssh <pearl-ssh> '"'"'systemd-run --unit=mp-update-<ver> -p Environment=PYTHONDONTWRITEBYTECODE=1 \
   -p "Environment=PATH=/opt/macprovider-tools/sqlite-3.53.2/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
-  -p UMask=0077 -p "ExecStopPost=/usr/local/sbin/macprovider-pearl-update --reconcile" \
-  /usr/local/sbin/macprovider-pearl-update --apply --tag v<ver>'"'"''
+  -p UMask=0077 -p "ExecStopPost=/usr/local/sbin/malibu-station-update --reconcile" \
+  /usr/local/sbin/malibu-station-update --apply --tag v<ver>'"'"''
 
 RB_CATALOG_RESTORE='FORCE_RESTART=1 CONFIG_MODE=preserve-live \
   CATALOG_CANARY_PROVIDER_ID=<canary-provider-id> \
   CATALOG_CANARY_SSH_TARGET=<canary-ssh-target> \
-  bash coordinator/dist/deploy-pearl-vps.sh \
+  bash coordinator/dist/deploy-station-vps.sh \
   || ssh <pearl-ssh> '"'"'readlink /opt/macprovider/autotune/current | grep -q <new-release> ||
        { cp -a <pre-key-backup> /opt/macprovider/coordinator.yaml;
          curl -sf http://127.0.0.1:8443/healthz || systemctl restart macprovider-coordinator; }'"'"''

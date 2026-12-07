@@ -2,7 +2,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-DEPLOY_SH="$SCRIPT_DIR/../deploy-pearl-vps.sh"
+DEPLOY_SH="$SCRIPT_DIR/../deploy-station-vps.sh"
 RECOVER_SH="$SCRIPT_DIR/../coordinator-deploy-recover.sh"
 WATCHDOG_UNIT="$SCRIPT_DIR/../systemd/macprovider-coordinator-deploy-watchdog.service"
 CATALOG_RUNBOOK="$SCRIPT_DIR/../../../ops/runbooks/catalog-release-provider-upgrade.md"
@@ -169,7 +169,7 @@ commit_line=$(grep -nF 'touch /opt/macprovider/.coordinator-deploy-rollback/comm
 grep -q 'flock -n /opt/macprovider/.coordinator-deploy.lock' "$DEPLOY_SH" ||
   fail "deploy must hold a controller-lifetime remote lock"
 
-grep -q 'flock -n /run/lock/macprovider-pearl-updater.lock flock -n /opt/macprovider/.coordinator-deploy.lock' "$DEPLOY_SH" &&
+grep -q 'flock -n /run/lock/malibu-station-updater.lock flock -n /opt/macprovider/.coordinator-deploy.lock' "$DEPLOY_SH" &&
   grep -q 'unsafe global Pearl deployment lock' "$DEPLOY_SH" ||
   fail "direct deploy and signed updater must share one validated global mutation lock"
 

@@ -198,7 +198,7 @@ def ok(m):   print(f"  ok:   {m}")
 # NAME from /etc/macprovider/{coordinator,gateway}.env at start. This gate runs
 # LOCALLY before the config is shipped to Pearl, where those env files do not
 # exist and secrets are deliberately never pulled to local disk (see
-# normalize_yaml masking in deploy-pearl-vps.sh). So an `env:NAME` value is
+# normalize_yaml masking in deploy-station-vps.sh). So an `env:NAME` value is
 # "deferred to runtime": validate the reference is well-formed, and only if
 # NAME happens to be present in THIS process's environment (e.g. the gate is
 # run on Pearl with the env file sourced) do we also validate the resolved

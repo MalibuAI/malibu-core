@@ -3429,7 +3429,7 @@
         "scripts/tests/test_autotune_window.py::ComputeWindowTests",
         "scripts/tests/test_autotune_window.py::FileTests",
         "coordinator/internal/buyer/autotune_window_compat_test.go::TestAutotuneWindowWriterFixtureAcceptedByPreviousAutotuneReleaseTargets",
-        "ops/pearl-updater/test_pearl_updater.py::PearlUpdaterTests"
+        "ops/station-updater/test_station_updater.py::PearlUpdaterTests"
       ],
       "journeys": [],
       "evidence": [],
@@ -3458,7 +3458,7 @@
         "verdict": "CODE_BUG",
         "owner": "@Augustas11",
         "issue": "https://github.com/Augustas11/macprovider/issues/1688",
-        "rationale": "SPEC-023 v0.15.0 §3.7.9: runtime deploys classify the tag-pinned catalog against live (equivalent/descends/regression); equivalent skips activation, regression aborts before mutation unless a logged override is supplied. Wired into coordinator/dist/deploy-pearl-vps.sh. Pending, not conformant: implemented on branch feat/1688-catalog-content-lane with hermetic unit/dist tests only; no live coordinator-host evidence has been captured, and the change is not yet merged or deployed."
+        "rationale": "SPEC-023 v0.15.0 §3.7.9: runtime deploys classify the tag-pinned catalog against live (equivalent/descends/regression); equivalent skips activation, regression aborts before mutation unless a logged override is supplied. Wired into coordinator/dist/deploy-station-vps.sh. Pending, not conformant: implemented on branch feat/1688-catalog-content-lane with hermetic unit/dist tests only; no live coordinator-host evidence has been captured, and the change is not yet merged or deployed."
       }
     },
     {
@@ -9203,7 +9203,7 @@
         "scripts/publish-release-mirror.sh:advance latest_binary_version first",
         ".github/workflows/release.yml:bash scripts/publish-release-mirror.sh",
         ".github/workflows/promote-acceptance-candidate.yml:bash scripts/publish-release-mirror.sh",
-        "ops/pearl-updater/macprovider-pearl-update:def assert_release_mirrored(",
+        "ops/station-updater/malibu-station-update:def assert_release_mirrored(",
         "coordinator/internal/config/config.go:func (c Config) validateAdvertisedVersions("
       ],
       "tests": [
@@ -9212,7 +9212,7 @@
         "scripts/test-publish-release-mirror.sh:tampered-download-refused",
         "scripts/test-publish-release-mirror.sh:upload-refuses-to-patch-published-release",
         "scripts/test-publish-release-mirror.sh:promote-unadvertised-refused",
-        "ops/pearl-updater/test_pearl_updater.py::PearlUpdaterTests",
+        "ops/station-updater/test_station_updater.py::PearlUpdaterTests",
         "coordinator/internal/config/seam_767_768_test.go:TestValidateRejectsMalformedVersionFloors",
         "coordinator/internal/ws/seam_767_version_floor_test.go:TestProviderHealthzPublishesRequiredBinaryVersion"
       ],
@@ -13252,12 +13252,12 @@
         "coordinator/internal/relayblind/release_identities.go:LoadReleaseCodeIdentities",
         "relayblind/release_identity.go:VerifyReleaseCodeIdentity",
         "coordinator/internal/relayblind/privacy_authority.go:RefreshReleaseIdentities",
-        "ops/pearl-updater/macprovider-pearl-update:install_privacy_release_identity"
+        "ops/station-updater/malibu-station-update:install_privacy_release_identity"
       ],
       "tests": [
         "coordinator/internal/relayblind/privacy_enrollment_test.go:TestLoadReleaseCodeIdentities",
         "coordinator/internal/relayblind/privacy_enrollment_test.go:TestReleaseDerivedApprovalAndOverrides",
-        "ops/pearl-updater/test_pearl_updater.py::PearlUpdaterTests"
+        "ops/station-updater/test_station_updater.py::PearlUpdaterTests"
       ],
       "journeys": [
         "JOURNEY-PRIVACY-CLASS-BETA-V2"
@@ -14042,7 +14042,7 @@
         "coordinator/internal/ws/server.go:populateCompatibilityHelloAck",
         "coordinator/internal/ws/server.go:populateCompatibilityAuthResponse",
         "scripts/ops/cli-release.sh:decide_rollback",
-        "scripts/ops/lib/pearl-cli-config.py:plan",
+        "scripts/ops/lib/station-cli-config.py:plan",
         "scripts/ops/cli-release.sh:signed_release_compat_id"
       ],
       "tests": [
@@ -15145,7 +15145,7 @@
         "coordinator/internal/config/config.go:func Default",
         "coordinator/internal/buyer/server.go:func gatewayStreamDeadlineReached",
         "coordinator/dist/check-deploy-config.sh:C2 streaming ceiling",
-        "scripts/ops/lib/pearl-cli-config.py:def apply_stream_ceiling"
+        "scripts/ops/lib/station-cli-config.py:def apply_stream_ceiling"
       ],
       "tests": [
         "coordinator/internal/buyer/stream_deadline_label_test.go:func TestGatewayStreamDeadlineLabelsRequestLogWithoutChangingSettlement",

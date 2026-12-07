@@ -172,7 +172,7 @@ production_release_active_runs() {
     wfs=("$@")
   else
     wfs=(acceptance-candidate.yml promote-acceptance-candidate.yml release.yml
-      pearl-runtime-release.yml verify-live-coordinator-release-rollout.yml
+      station-runtime-release.yml verify-live-coordinator-release-rollout.yml
       renew-release-discovery-head.yml)
   fi
   pdir="$(mktemp -d "${OPS_TMP_DIR:-${TMPDIR:-/tmp}}/prod-active.XXXXXX")"

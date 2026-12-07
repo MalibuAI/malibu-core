@@ -58,7 +58,7 @@ make test                                  # coordinator, gateway, verifier, rel
 
 # Live releases & ops (ONLY through scripts/ops/)
 scripts/ops/catalog-activate.sh status     # catalog / CB / native-MTP policy
-scripts/ops/pearl-runtime.sh status        # Pearl runtime train
+scripts/ops/station-runtime.sh status        # Malibu Station runtime train
 ```
 
 ## Repo Layout

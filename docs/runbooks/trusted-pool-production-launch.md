@@ -174,7 +174,7 @@ and reviewed with `diff`. Then, as one locked step:
 ```bash
 ssh pearl sudo bash -s <<'WITNESS'
 set -euo pipefail
-exec 8</run/lock/macprovider-pearl-updater.lock
+exec 8</run/lock/malibu-station-updater.lock
 flock -n 8 || { echo "Pearl updater lock held; not mutating" >&2; exit 1; }
 exec 9</opt/macprovider/.coordinator-deploy.lock
 flock -n 9 || { echo "coordinator deploy lock held; not mutating" >&2; exit 1; }
@@ -936,7 +936,7 @@ Prefer rolling the gateway forward: v14 only widens the
 `usage_events.token_source` CHECK. A gateway older than this release
 (`maxKnownSchemaVersion` 13) refuses a v14 database at open, and its
 `usage_events` CHECK rejects `pool_operator_attested`. The
-`deploy-pearl-vps.sh` gateway deploy snapshots `gateway.db` at step 2d
+`deploy-station-vps.sh` gateway deploy snapshots `gateway.db` at step 2d
 (`sqlite3 .backup` to `gateway.db.pre-deploy.<UTC timestamp>`; the run prints
 `db snapshot saved at <path>`) and copies the previous binary to
 `/opt/macprovider/gateway.prev` at step 3. At the end of the run it only

@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # #1688 A2: a runtime deploy must not roll back or churn the live catalog.
-# Pins compare-live placement in deploy-pearl-vps.sh and runs the extracted
+# Pins compare-live placement in deploy-station-vps.sh and runs the extracted
 # compare + activation blocks against a local fake Pearl root for every branch.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
-DEPLOY_SH="$SCRIPT_DIR/../deploy-pearl-vps.sh"
+DEPLOY_SH="$SCRIPT_DIR/../deploy-station-vps.sh"
 TMP="$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/deploy-compare-live-test.XXXXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 
@@ -18,7 +18,7 @@ fail() {
 line_of() {
   local n
   n="$(grep -nF -- "$1" "$DEPLOY_SH" | head -1 | cut -d: -f1)"
-  [ -n "$n" ] || fail "deploy-pearl-vps.sh lost: $1"
+  [ -n "$n" ] || fail "deploy-station-vps.sh lost: $1"
   printf '%s' "$n"
 }
 

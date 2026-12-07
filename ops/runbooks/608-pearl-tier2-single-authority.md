@@ -57,7 +57,7 @@ test "$(systemctl is-enabled canary-buyer.timer 2>/dev/null || true)" = disabled
 test "$(systemctl is-active canary-buyer.timer 2>/dev/null || true)" = inactive
 test "$(systemctl is-active canary-buyer.service 2>/dev/null || true)" = inactive
 test ! -e "$root/.coordinator-deploy-rollback"
-test ! -e /var/lib/macprovider-pearl-updater/active-transaction.json
+test ! -e /var/lib/malibu-station-updater/active-transaction.json
 SH
 ```
 
@@ -68,7 +68,7 @@ Expected result is exactly `CONFLICT=0`, `AGREE=9`; abort on any conflict.
 
 This section is the historical Step D record. Install or reinstall the
 updater today only through `PEARL_RUNTIME_TASK=updater-bundle
-scripts/ops/pearl-runtime.sh` (status, then `next --run`).
+scripts/ops/station-runtime.sh` (status, then `next --run`).
 
 Install only from the exact squash-merged `origin/main` revision whose PR has
 green required CI, 0 CRITICAL/HIGH/MEDIUM findings in all three audit lanes,
@@ -88,14 +88,14 @@ case "$STEP_D_BUNDLE_DIR" in
   *) echo "unsafe Pearl staging directory" >&2; exit 1 ;;
 esac
 git archive "$STEP_D_MERGED_SHA" \
-  ops/pearl-updater \
+  ops/station-updater \
   scripts/catalog-release.py \
   scripts/sign-catalog.go |
   ssh pearl "sudo tar -xf - -C '$STEP_D_BUNDLE_DIR'"
 ssh pearl \
-  "sudo '$STEP_D_BUNDLE_DIR/ops/pearl-updater/install-pearl-updater.sh'"
+  "sudo '$STEP_D_BUNDLE_DIR/ops/station-updater/install-station-updater.sh'"
 # Historical record of step D. Install or reinstall the updater today only
-# through `PEARL_RUNTIME_TASK=updater-bundle scripts/ops/pearl-runtime.sh`
+# through `PEARL_RUNTIME_TASK=updater-bundle scripts/ops/station-runtime.sh`
 # (origin's signed running tag, live-ops lock, updater and deploy locks).
 
 manifest_line() {
@@ -106,20 +106,20 @@ manifest_line() {
     "$destination_path"
 }
 {
-  manifest_line ops/pearl-updater/macprovider-pearl-update /usr/local/sbin/macprovider-pearl-update
-  manifest_line ops/pearl-updater/macprovider-pearl-update-gate /usr/local/sbin/macprovider-pearl-update-gate
-  manifest_line ops/pearl-updater/macprovider-pearl-updater-alert /usr/local/sbin/macprovider-pearl-updater-alert
-  manifest_line ops/pearl-updater/release-signing-public.pem /usr/local/share/macprovider/release-signing-public.pem
+  manifest_line ops/station-updater/malibu-station-update /usr/local/sbin/malibu-station-update
+  manifest_line ops/station-updater/malibu-station-update-gate /usr/local/sbin/malibu-station-update-gate
+  manifest_line ops/station-updater/malibu-station-updater-alert /usr/local/sbin/malibu-station-updater-alert
+  manifest_line ops/station-updater/release-signing-public.pem /usr/local/share/macprovider/release-signing-public.pem
   manifest_line scripts/catalog-release.py /usr/local/share/macprovider/scripts/catalog-release.py
   manifest_line scripts/sign-catalog.go /usr/local/share/macprovider/scripts/sign-catalog.go
-  manifest_line ops/pearl-updater/catalog-canary-proof.py /usr/local/share/macprovider/catalog-canary-proof.py
-  manifest_line ops/pearl-updater/macprovider-pearl-updater.service /etc/systemd/system/macprovider-pearl-updater.service
-  manifest_line ops/pearl-updater/macprovider-pearl-updater.timer /etc/systemd/system/macprovider-pearl-updater.timer
-  manifest_line ops/pearl-updater/macprovider-pearl-updater-alert@.service /etc/systemd/system/macprovider-pearl-updater-alert@.service
-  manifest_line ops/pearl-updater/macprovider-pearl-updater-reconcile.service /etc/systemd/system/macprovider-pearl-updater-reconcile.service
+  manifest_line ops/station-updater/catalog-canary-proof.py /usr/local/share/macprovider/catalog-canary-proof.py
+  manifest_line ops/station-updater/malibu-station-updater.service /etc/systemd/system/malibu-station-updater.service
+  manifest_line ops/station-updater/malibu-station-updater.timer /etc/systemd/system/malibu-station-updater.timer
+  manifest_line ops/station-updater/malibu-station-updater-alert@.service /etc/systemd/system/malibu-station-updater-alert@.service
+  manifest_line ops/station-updater/malibu-station-updater-reconcile.service /etc/systemd/system/malibu-station-updater-reconcile.service
   for unit in macprovider-coordinator macprovider-gateway canary-buyer macprovider-archive-rotate stats-billing-mirror; do
     manifest_line \
-      ops/pearl-updater/macprovider-pearl-updater-transaction-gate.conf \
+      ops/station-updater/malibu-station-updater-transaction-gate.conf \
       "/etc/systemd/system/${unit}.service.d/50-pearl-updater-transaction-gate.conf"
   done
 } | ssh pearl 'sudo sha256sum -c -'
@@ -135,12 +135,12 @@ Use the signed v1.8.60 release already serving on Pearl. The plan must report a
 same-version repair, not an upgrade, downgrade, or skip:
 
 ```bash
-sudo /usr/local/sbin/macprovider-pearl-update --plan --tag v1.8.60
+sudo /usr/local/sbin/malibu-station-update --plan --tag v1.8.60
 # Expected action: repair_pair
 
 STEP_D_APPLY_STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 export STEP_D_APPLY_STARTED_AT
-sudo /usr/local/sbin/macprovider-pearl-update --apply --tag v1.8.60
+sudo /usr/local/sbin/malibu-station-update --apply --tag v1.8.60
 ```
 
 The updater snapshots the prior config, active catalog pointer, and matching
@@ -165,10 +165,10 @@ grep -Eq '^[[:space:]]*require_hash_verified:[[:space:]]*false([[:space:]]|$)' \
   "$root/coordinator.yaml"
 systemctl is-active --quiet macprovider-coordinator
 systemctl is-active --quiet macprovider-gateway
-test ! -e /var/lib/macprovider-pearl-updater/active-transaction.json
+test ! -e /var/lib/malibu-station-updater/active-transaction.json
 SH
 
-sudo /usr/local/sbin/macprovider-pearl-update \
+sudo /usr/local/sbin/malibu-station-update \
   --prove-current --tag v1.8.60
 # Expected JSON:
 # action=prove_current

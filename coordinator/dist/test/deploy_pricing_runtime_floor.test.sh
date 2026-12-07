@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # #1693 pricing runtime floor (ARCH-001): once /opt/macprovider/.pricing-runtime-floor
-# exists, deploy-pearl-vps.sh refuses (before any mutation) an incoming
+# exists, deploy-station-vps.sh refuses (before any mutation) an incoming
 # coordinator, or a live rollback target, without per-generation wholesale
 # pricing; coordinator-deploy-recover.sh refuses to restore such a snapshot
 # binary. Hermetic: the remote script runs locally against a temp root.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd -P)"
-DEPLOY_SH="$SCRIPT_DIR/../deploy-pearl-vps.sh"
+DEPLOY_SH="$SCRIPT_DIR/../deploy-station-vps.sh"
 RECOVER="$SCRIPT_DIR/../coordinator-deploy-recover.sh"
 TMP="$(umask 077 && mktemp -d -t pricing-floor-test.XXXXXXXX)"
 TMP="$(cd "$TMP" && pwd -P)"
@@ -28,7 +28,7 @@ exit 0
 SH
 chmod 0755 "$TMP/bin/coordinator-new" "$TMP/bin/coordinator-old"
 
-# --- deploy-pearl-vps.sh: the remote floor script -----------------------------
+# --- deploy-station-vps.sh: the remote floor script -----------------------------
 fn="$TMP/floor.sh"
 awk '/^_pricing_runtime_floor_remote_script\(\) \{/{f=1} f{print} f&&/^\}$/{exit}' "$DEPLOY_SH" >"$fn"
 grep -qF '_pricing_runtime_floor_remote_script()' "$fn" || fail "deploy must keep an extractable pricing runtime floor script"

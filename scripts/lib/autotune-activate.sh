@@ -115,7 +115,7 @@ python3 -I "$verifier" continuity-check --incoming "$incoming_path" --live "$roo
 GATE
 AA_GATE_CONTINUITY_CHECK="${AA_GATE_CONTINUITY_CHECK%$'\n'}"
 
-# The lease deploy-pearl-vps.sh holds (its "Acquire the Pearl lease" block):
+# The lease deploy-station-vps.sh holds (its "Acquire the Pearl lease" block):
 # validate/create the lock files exactly as deploy does, then one remote
 # holder keeps flock on the updater lock AND the coordinator-deploy lock until
 # the controller closes its FIFO. Renewal, the Pearl updater and a coordinator
@@ -160,7 +160,7 @@ try:
         finally:
             os.close(fd)
     global_lock_fd = os.open(
-        "/run/lock/macprovider-pearl-updater.lock",
+        "/run/lock/malibu-station-updater.lock",
         os.O_RDWR | os.O_CREAT | nofollow,
         0o600,
     )
@@ -197,7 +197,7 @@ finally:
 # process group, and at the deadline that group is TERMed, then KILLed, and
 # reaped; the runner replies LEASE-EXPIRED <seq> then RESULT <seq> 124 and
 # exits. EOF on stdin ends the runner and releases the locks.
-exec 8</run/lock/macprovider-pearl-updater.lock || exit 1
+exec 8</run/lock/malibu-station-updater.lock || exit 1
 flock -n 8 || { echo 'Pearl updater lock held' >&2; exit 1; }
 exec 9</opt/macprovider/.coordinator-deploy.lock || exit 1
 flock -n 9 || { echo 'coordinator deploy lock held' >&2; exit 1; }
@@ -281,7 +281,7 @@ aa_check_params() {
 
 # ---------------------------------------------------------------------------
 # Lease: hold deploy's Pearl lock set for the whole activation + evidence
-# window. Mirrors deploy-pearl-vps.sh: a FIFO-fed remote holder, a 10 s
+# window. Mirrors deploy-station-vps.sh: a FIFO-fed remote holder, a 10 s
 # acquisition deadline, and a holder watchdog that TERMs this controller if the
 # lease is lost before release. AA_LEASE_MAX_SECONDS bounds the lease: past it
 # the controller is TERMed too. The caller must `trap 'exit 71' HUP INT TERM`
@@ -329,7 +329,7 @@ aa_lease_acquire() {
   # deadline, which started no earlier than now, plus its kill grace.
   AA_LEASE_DEADLINE=$((SECONDS + hard + AA_LEASE_KILL_GRACE_SECONDS))
   aa_lease_assert_held || fatal "Pearl deploy lock was lost after acquisition"
-  if SSH 'test -e /var/lib/macprovider-pearl-updater/tier2-enforcement-transaction.json'; then
+  if SSH 'test -e /var/lib/malibu-station-updater/tier2-enforcement-transaction.json'; then
     fatal "a Tier-2 enforcement transaction is active"
   fi
   # The watchdog: TERMs the controller past AA_LEASE_MAX_SECONDS (once; the
@@ -649,7 +649,7 @@ aa_upload_release() {
 IFS= read -r -d '' _AA_LEASE_FDS_FN <<'FDS' || true
 lease_fds_held() {
   local spec fd path
-  for spec in "8:/run/lock/macprovider-pearl-updater.lock" "9:/opt/macprovider/.coordinator-deploy.lock"; do
+  for spec in "8:/run/lock/malibu-station-updater.lock" "9:/opt/macprovider/.coordinator-deploy.lock"; do
     fd="${spec%%:*}"; path="${spec#*:}"
     if [ -e "/proc/$$/fdinfo/$fd" ]; then
       [ "$(readlink "/proc/$$/fd/$fd")" = "$path" ] || { echo "descriptor $fd is not $path"; return 1; }
@@ -713,7 +713,7 @@ _aa_publish_lock_block() {
   if [ "$AA_LOCK_MODE" = flock ]; then
     cat <<'LOCK'
 python3 "$helper" validate || abort_pre_mutation "Pearl deploy lock files failed validation; not mutating"
-exec 8</run/lock/macprovider-pearl-updater.lock || abort_pre_mutation "cannot open /run/lock/macprovider-pearl-updater.lock; not mutating"
+exec 8</run/lock/malibu-station-updater.lock || abort_pre_mutation "cannot open /run/lock/malibu-station-updater.lock; not mutating"
 flock -n 8 || abort_pre_mutation "Pearl updater lock held; not mutating"
 exec 9</opt/macprovider/.coordinator-deploy.lock || abort_pre_mutation "cannot open /opt/macprovider/.coordinator-deploy.lock; not mutating"
 flock -n 9 || abort_pre_mutation "coordinator deploy lock held; not mutating"
@@ -934,7 +934,7 @@ HEAD
   if [ "$1" = flock ]; then
     cat <<'LOCK'
 python3 "$helper" validate || { echo "rollback: lock validation failed; not mutating" >&2; exit 1; }
-exec 8</run/lock/macprovider-pearl-updater.lock || { echo "rollback: cannot open updater lock; not mutating" >&2; exit 1; }
+exec 8</run/lock/malibu-station-updater.lock || { echo "rollback: cannot open updater lock; not mutating" >&2; exit 1; }
 flock -n 8 || { echo "rollback: Pearl updater lock held; not mutating" >&2; exit 1; }
 exec 9</opt/macprovider/.coordinator-deploy.lock || { echo "rollback: cannot open coordinator lock; not mutating" >&2; exit 1; }
 flock -n 9 || { echo "rollback: coordinator deploy lock held; not mutating" >&2; exit 1; }
@@ -1061,7 +1061,7 @@ aa_rollback() {
 # The coordinator PID is resolved FIRST so a missing daemon aborts BEFORE any
 # mutation (HIGH-2). CURRENT_TARGET already carries the `releases/<id>` prefix,
 # so it must NOT be re-prefixed (HIGH-1).
-# Hold deploy-pearl-vps.sh locks for the swap window so a coordinator deploy
+# Hold deploy-station-vps.sh locks for the swap window so a coordinator deploy
 # cannot clobber `current`. Validate existing lock files; do not create them
 # (a 0644 create would fail the coordinator deploy's 0600 root:root check).
 # Remote stdout is captured for the RENEW_COVERAGE_* report lines (#1688 B2).

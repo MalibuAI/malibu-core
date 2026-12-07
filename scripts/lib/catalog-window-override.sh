@@ -1,6 +1,6 @@
 # shellcheck shell=bash
 # Shared "append one catalog override/coverage record" primitive (#1688).
-# Used by coordinator/dist/deploy-pearl-vps.sh and
+# Used by coordinator/dist/deploy-station-vps.sh and
 # scripts/catalog-content-release.sh so both write
 # /var/lib/macprovider/catalog-window-overrides.jsonl through the identical
 # root-only 0600, O_APPEND|O_NOFOLLOW, regular-file-only, fsync contract, and
@@ -12,7 +12,7 @@
 # so it is not sourced from here (avoids a third copy for deploy+the content
 # lane without disturbing renew's frozen bytes).
 #
-# deploy-pearl-vps.sh calls its Pearl commands through a $SSH VARIABLE;
+# deploy-station-vps.sh calls its Pearl commands through a $SSH VARIABLE;
 # catalog-content-release.sh calls them through an SSH() FUNCTION. This lib
 # only builds the remote command text, so each caller runs it through
 # whichever convention it already uses:

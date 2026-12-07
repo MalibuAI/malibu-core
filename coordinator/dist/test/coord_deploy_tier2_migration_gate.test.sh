@@ -2,7 +2,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-DEPLOY_SH="$SCRIPT_DIR/../deploy-pearl-vps.sh"
+DEPLOY_SH="$SCRIPT_DIR/../deploy-station-vps.sh"
 TMP="$(umask 077 && mktemp -d "$SCRIPT_DIR/coordinator-tier2-gate-test.XXXXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 

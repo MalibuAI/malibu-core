@@ -4,7 +4,7 @@ set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 config="$root/dist/nginx-coordinator.malibu.tech.conf"
 shared_config="$root/dist/nginx-snippets/stats-shared.conf"
-deploy="$root/dist/deploy-pearl-vps.sh"
+deploy="$root/dist/deploy-station-vps.sh"
 
 test "$(grep -c 'location \^~ /j/' "$config")" -eq 2
 legacy_blocks="$(grep -A5 'location \^~ /j/' "$config")"

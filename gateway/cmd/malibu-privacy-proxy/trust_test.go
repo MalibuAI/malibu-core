@@ -426,11 +426,11 @@ func TestMalibuPrivacyProxyRefusesForeignCallers(t *testing.T) {
 }
 
 func TestReleaseSigningKeyMatchesRepository(t *testing.T) {
-	raw, err := os.ReadFile("../../../ops/pearl-updater/release-signing-public.pem")
+	raw, err := os.ReadFile("../../../ops/station-updater/release-signing-public.pem")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if strings.TrimSpace(string(raw)) != strings.TrimSpace(releaseSigningKeyPEM) {
-		t.Fatal("embedded release key differs from ops/pearl-updater/release-signing-public.pem")
+		t.Fatal("embedded release key differs from ops/station-updater/release-signing-public.pem")
 	}
 }

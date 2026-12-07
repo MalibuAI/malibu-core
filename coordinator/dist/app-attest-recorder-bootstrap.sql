@@ -4,7 +4,7 @@
 -- reads that table. Run with the admin/operator Postgres role after migration
 -- 031 created the NOLOGIN role. The normal path is
 -- coordinator/dist/provision-app-attest-recorder.py (via
--- `scripts/ops/pearl-runtime.sh next --run`), which generates the password on
+-- `scripts/ops/station-runtime.sh next --run`), which generates the password on
 -- the database host, passes only its SCRAM-SHA-256 verifier here, and writes
 -- ONBOARDING_APP_ATTEST_RECORD_DSN into the coordinator env file:
 --

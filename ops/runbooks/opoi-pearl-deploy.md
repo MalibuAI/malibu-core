@@ -18,7 +18,7 @@
 
 Canaries enable via overlay only — rollback removes drop-in without editing production YAML.
 Production binary bytes must come from the signed Pearl runtime updater and the
-guarded `deploy-pearl-vps.sh` path, not this retired overlay runbook.
+guarded `deploy-station-vps.sh` path, not this retired overlay runbook.
 
 ---
 

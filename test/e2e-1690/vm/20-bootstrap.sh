@@ -2,7 +2,7 @@
 # VM step 20: the host state Pearl already has before any #1690 deploy
 # ("stage 1"), then the OLD (production-equivalent) coordinator and gateway:
 #   - operator SSH (the operator lane runs in this VM and SSHes to root@127.0.0.1,
-#     exactly as deploy-pearl-vps.sh SSHes from the operator Mac to Pearl);
+#     exactly as deploy-station-vps.sh SSHes from the operator Mac to Pearl);
 #   - test CA + server cert for api.malibu.tech at the Let's Encrypt paths,
 #     /etc/hosts pinning the production names to this host, Pearl's shared
 #     nginx http-context zones;
@@ -11,7 +11,7 @@
 #   - the live /opt/macprovider/coordinator.yaml (lib/live-config.py) + overlay;
 #   - the committed signed autotune release under /opt/macprovider/autotune;
 #   - old coordinator (vm/lib-deploy.sh coord_install) and old gateway through
-#     the REAL gateway/dist/deploy-pearl-vps.sh;
+#     the REAL gateway/dist/deploy-station-vps.sh;
 #   - buyer account + API key, provider tokens, two native fake providers.
 # Destroys any previous e2e state first (run-from-scratch).
 set -euo pipefail
@@ -116,7 +116,7 @@ for p in e2e-prov-1 e2e-prov-2 e2e-prov-3; do
 done
 chown -R macprovider:macprovider /var/lib/macprovider
 
-log "old gateway via the real deploy-pearl-vps.sh (first deploy: FORCE_RESTART=1, no live gateway yet)"
+log "old gateway via the real deploy-station-vps.sh (first deploy: FORCE_RESTART=1, no live gateway yet)"
 install -o root -g macprovider -m 0640 $E2E_H/lib/gateway.yaml /opt/macprovider/gateway.yaml
 FORCE_RESTART=1 gw_deploy old first || die "first gateway deploy failed"
 for i in $(seq 1 30); do gwsql "select 1 from sqlite_master where name='api_keys'" 2>/dev/null | grep -q 1 && break; sleep 2; done

@@ -6,7 +6,7 @@ set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 NGINX_CONF="$REPO_ROOT/gateway/dist/nginx-api.malibu.tech.conf"
-GATEWAY_DEPLOY="$REPO_ROOT/gateway/dist/deploy-pearl-vps.sh"
+GATEWAY_DEPLOY="$REPO_ROOT/gateway/dist/deploy-station-vps.sh"
 
 FAIL=0
 fail() { echo "FAIL: $1" >&2; FAIL=1; }

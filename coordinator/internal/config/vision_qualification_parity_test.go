@@ -11,7 +11,7 @@ import (
 
 // TestVisionQualificationParityCorpus pins the coordinator side of the shared
 // routing.vision_qualifications corpus. The ops validator in
-// scripts/ops/lib/pearl-cli-config.py is checked against the same file by
+// scripts/ops/lib/station-cli-config.py is checked against the same file by
 // scripts/tests/test_pearl_cli_config.py, which also requires that every
 // record ops accepts is one the coordinator accepts.
 func TestVisionQualificationParityCorpus(t *testing.T) {

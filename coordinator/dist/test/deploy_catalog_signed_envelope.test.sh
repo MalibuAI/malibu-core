@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPEC-023 §3.8: release.json.sig rides the immutable catalog envelope without
-# changing its content-addressed name. Pins how deploy-pearl-vps.sh carries the
+# changing its content-addressed name. Pins how deploy-station-vps.sh carries the
 # signature, and runs the extracted existing-envelope checks (preflight and
 # staging) against a pre-existing signed release directory signed with a
 # throwaway Ed25519 test key.
@@ -8,7 +8,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
-DEPLOY_SH="$SCRIPT_DIR/../deploy-pearl-vps.sh"
+DEPLOY_SH="$SCRIPT_DIR/../deploy-station-vps.sh"
 CR_PY="$REPO_ROOT/scripts/catalog-release.py"
 TMP="$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/deploy-signed-envelope-test.XXXXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
@@ -21,7 +21,7 @@ fail() {
 line_of() {
   local n
   n="$(grep -nF -- "$1" "$DEPLOY_SH" | head -1 | cut -d: -f1)"
-  [ -n "$n" ] || fail "deploy-pearl-vps.sh lost: $1"
+  [ -n "$n" ] || fail "deploy-station-vps.sh lost: $1"
   printf '%s' "$n"
 }
 

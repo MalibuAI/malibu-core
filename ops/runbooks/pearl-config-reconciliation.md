@@ -6,7 +6,7 @@ Pearl config drift against the repo source-of-truth manifest without mutating
 Pearl and without printing secret values.
 
 ```bash
-python3 ops/pearl/config/reconcile_pearl_config.py --ssh-target pearl
+python3 ops/station/config/reconcile_station_config.py --ssh-target pearl
 ```
 
 Expected output has three sections:
@@ -26,7 +26,7 @@ means a deploy would either silently preserve unknown production state or
 overwrite it only through an unsafe broad drift path. Classify the path in a
 reviewed manifest update before deploying; do not use `ALLOW_CONFIG_DRIFT=1`.
 
-To classify new drift, update `ops/pearl/config/source-of-truth.yaml` with the
+To classify new drift, update `ops/station/config/source-of-truth.yaml` with the
 owner, path, drift kind, and non-secret expected value or rationale. Keep PRs
 scoped: this manifest classifies ownership only. Field-scoped migration from
 live base config into `/etc/macprovider/coordinator.pearl-overlays.yaml` belongs
@@ -69,7 +69,7 @@ Pearl production state is unchanged; this is a read-only classification update.
 ## Release Alignment Before Deploy
 
 After reconciliation reports `Unknown: 0`, Pearl deploy still requires release
-identity proof. `deploy-pearl-vps.sh` may restart the installed
+identity proof. `deploy-station-vps.sh` may restart the installed
 coordinator/gateway pair, but it must not replace only the coordinator binary.
 Before retrying direct deploy, verify that the selected signed Pearl runtime
 release exists, has the required runtime assets, and binds to the exact reviewed
@@ -78,7 +78,7 @@ source commit you intend to deploy:
 ```bash
 git fetch origin --tags
 expected_commit="$(git rev-parse HEAD)"
-scripts/verify-pearl-runtime-release.sh \
+scripts/verify-station-runtime-release.sh \
   --tag vX.Y.Z \
   --expected-commit "$expected_commit"
 ```
@@ -88,13 +88,13 @@ reviewed release target. Do not move an existing public tag to make it fit. If
 the GitHub Release is missing `pearl-release.json`,
 `coordinator-linux-amd64`, `gateway-linux-amd64`,
 `coordinator-cli-linux-amd64`, or the signed checksum controls, stop before
-`macprovider-pearl-update --apply`; the release is missing Pearl runtime
+`malibu-station-update --apply`; the release is missing Pearl runtime
 assets and is not usable for this deploy. Catalog/feed assets are required only
 when `pearl-release.json` declares or defaults to the catalog-bound
 `pearl_runtime_catalog` lane. Runtime-only `pearl_runtime` releases deliberately
 leave Pearl's existing `tier2.catalog_path` and static feed state unchanged.
 
-The full deploy (`deploy-pearl-vps.sh`) additionally requires the release to
+The full deploy (`deploy-station-vps.sh`) additionally requires the release to
 sign `stats-inventory-sync-linux-amd64`, `stats-billing-mirror-linux-amd64`,
 and `stats-hardware-verifier-linux-amd64` (issue #1721). Only the Pearl runtime
 workflow publishes them today, so a catalog-lane tag from the provider-app
@@ -105,8 +105,8 @@ For issue #785, this check is the boundary between the solved config-drift
 blocker and the signed-pair release blocker. Publish a runtime-only Pearl
 release from the exact reviewed source as a GitHub prerelease/non-latest
 runtime bundle, run
-`macprovider-pearl-update --plan --tag vX.Y.Z`, then
-`macprovider-pearl-update --apply --tag vX.Y.Z`. When the buyer canary has
+`malibu-station-update --plan --tag vX.Y.Z`, then
+`malibu-station-update --apply --tag vX.Y.Z`. When the buyer canary has
 been retired, seal Pearl in the disabled posture first and set
 `PEARL_UPDATER_BUYER_CANARY_MODE=disabled`; the runtime-only lane then relies
 on public identity, live runtime binding, the configured ready-provider floor,

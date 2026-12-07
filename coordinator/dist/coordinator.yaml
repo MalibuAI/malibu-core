@@ -112,7 +112,7 @@ routing:
   # #760/#784: the gateway streaming ceiling is 3600s; keep the coordinator
   # request wall at least that high or healthy long streams are truncated here
   # before the gateway ceiling can fire. Pearl's live value is raised by
-  # scripts/ops/pearl-runtime.sh PEARL_RUNTIME_TASK=stream-ceiling.
+  # scripts/ops/station-runtime.sh PEARL_RUNTIME_TASK=stream-ceiling.
   request_timeout_s: 3600
   failover_enabled: true
   failover_timeout_s: 5
@@ -287,7 +287,7 @@ onboarding:
   # app_attest_record_dsn is deliberately unset: the coordinator reads the
   # app_attest_recorder DSN from ONBOARDING_APP_ATTEST_RECORD_DSN when present
   # (SPEC-033 §2.7), so a missing variable disables App Attest recording only
-  # and never fails config load. Provisioned by scripts/ops/pearl-runtime.sh
+  # and never fails config load. Provisioned by scripts/ops/station-runtime.sh
   # step app_attest_recorder.
   bundle_id: "tech.malibu.app"
   apple_team_id: env:APPLE_TEAM_ID
@@ -356,7 +356,7 @@ autotune:
   # SPEC-023 §3.7 artifact feed (/v1/catalog-artifacts + .sig). Release-bound:
   # set exactly when the installed release.json binds autotune-artifacts.json.
   # A configured path whose file is missing fails startup closed. The Pearl
-  # updater sets or removes this pair with each catalog release; deploy-pearl-vps.sh
+  # updater sets or removes this pair with each catalog release; deploy-station-vps.sh
   # refuses an effective config that disagrees with the release binding.
   catalog_artifacts_path: "/opt/macprovider/autotune/current/autotune-artifacts.json"
   catalog_artifacts_sig_path: "/opt/macprovider/autotune/current/autotune-artifacts.json.sig"

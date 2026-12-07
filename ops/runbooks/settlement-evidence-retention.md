@@ -16,7 +16,7 @@ is `billing.retention.enabled: false` plus SIGHUP.
 
 Before any Pearl step, read `docs/runbooks/pearl-coordinator-rollout.md` and
 tell the operator the expected downtime. Live changes go through
-`scripts/ops/pearl-runtime.sh` (status, next, then `next --run`). The
+`scripts/ops/station-runtime.sh` (status, next, then `next --run`). The
 `coordinator.yaml` edits below are manual operator steps.
 
 ## What is eligible
@@ -136,8 +136,8 @@ got="$(ssh <backup-host> sha256sum "<backup-dir>/$(basename "$archive")" | cut -
 
 ## 1. Deploy the code (retention on)
 
-1. `scripts/ops/pearl-runtime.sh status`, then `next`, then
-   `MACPROVIDER_OPS_OWNER=<label> scripts/ops/pearl-runtime.sh next --run`
+1. `scripts/ops/station-runtime.sh status`, then `next`, then
+   `MACPROVIDER_OPS_OWNER=<label> scripts/ops/station-runtime.sh next --run`
    for each step of the runtime train. State the downtime from
    `docs/runbooks/pearl-coordinator-rollout.md` first.
 2. On startup, the migration creates `settlement_evidence_archives`,
@@ -209,9 +209,9 @@ lap cursor and writes nothing.
    through the ops entry point. Expected downtime: none, no restart.
 
    ```bash
-   PEARL_RUNTIME_TASK=retention-run scripts/ops/pearl-runtime.sh status
+   PEARL_RUNTIME_TASK=retention-run scripts/ops/station-runtime.sh status
    MACPROVIDER_OPS_OWNER=<session-label> PEARL_RUNTIME_TASK=retention-run \
-     scripts/ops/pearl-runtime.sh next --run
+     scripts/ops/station-runtime.sh next --run
    ```
 
    It holds the live-ops lock and calls the run route on Pearl's loopback
@@ -306,7 +306,7 @@ coordinator database, its `.route-snapshots` journal, and the audit database
 coordinator again, if any fails. It then takes a fresh
 `VACUUM INTO` backup next to each file (`<file>.pre-incremental-<UTC stamp>`,
 named in the output). It runs `PRAGMA auto_vacuum = INCREMENTAL; VACUUM;` on
-each file with the SQLite 3.53.2 CLI from `ops/pearl-updater`, runs
+each file with the SQLite 3.53.2 CLI from `ops/station-updater`, runs
 `quick_check` again, and starts the coordinator. If `quick_check` fails after
 the VACUUM, it leaves the coordinator stopped and names the backup to
 restore. Remove the backups once the coordinator has run cleanly on the
@@ -316,9 +316,9 @@ operator before the run step:
 
 ```bash
 PEARL_RUNTIME_TASK=retention-vacuum-conversion PEARL_COORDINATOR_DB=<db-path> \
-  scripts/ops/pearl-runtime.sh status
+  scripts/ops/station-runtime.sh status
 PEARL_RUNTIME_TASK=retention-vacuum-conversion PEARL_COORDINATOR_DB=<db-path> \
-  MACPROVIDER_OPS_OWNER=<label> scripts/ops/pearl-runtime.sh next --run
+  MACPROVIDER_OPS_OWNER=<label> scripts/ops/station-runtime.sh next --run
 ```
 
 The downtime is about as long as the backup step measured in

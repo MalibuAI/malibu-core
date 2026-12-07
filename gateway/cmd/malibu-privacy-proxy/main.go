@@ -47,7 +47,7 @@ const (
 
 	trustFetchTimeout  = 10 * time.Second
 	maxReleaseFileSize = 1 << 20
-	// releaseSigningKeyPEM is ops/pearl-updater/release-signing-public.pem.
+	// releaseSigningKeyPEM is ops/station-updater/release-signing-public.pem.
 	releaseSigningKeyPEM = `-----BEGIN PUBLIC KEY-----
 MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEwwd0Vzj35OP8DlZU+0lUa8vI9gHK
 09J48LDizWScsH6rutnZLkKnGQ4X5Q8lT9L5mglF8Ba0DDoUXKrFfSAX4Q==

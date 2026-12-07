@@ -5,9 +5,17 @@ import (
 	"strings"
 )
 
+// defaultJournalSizeLimitBytes bounds SQLite's persisted -wal file size (64 MiB)
+// after checkpoints so a transient write spike does not pin disk space forever.
+const defaultJournalSizeLimitBytes = 64 << 20
+
 // sqliteDSN builds a modernc.org/sqlite DSN with the project's standard
-// pragma set (busy_timeout, foreign_keys, WAL, synchronous=NORMAL,
-// secure_delete=ON).
+// pragma set (busy_timeout, foreign_keys, auto_vacuum=INCREMENTAL, WAL,
+// synchronous=NORMAL, secure_delete=ON, journal_size_limit=64MiB).
+//
+// auto_vacuum(INCREMENTAL) is applied before journal_mode(WAL) so brand-new
+// databases initialize with incremental auto-vacuum enabled; on existing
+// databases it is a safe no-op until the next VACUUM.
 //
 // ARCH-5: this helper mirrors the coordinator SQLite helper where the
 // deployment constraints match. The duplication is intentional: gateway and
@@ -19,9 +27,11 @@ func sqliteDSN(path string) string {
 	for _, pragma := range []string{
 		"busy_timeout=5000",
 		"foreign_keys=1",
+		"auto_vacuum(INCREMENTAL)",
 		"journal_mode(WAL)",
 		"synchronous(NORMAL)",
 		"secure_delete(ON)",
+		"journal_size_limit=67108864",
 	} {
 		values.Add("_pragma", pragma)
 	}

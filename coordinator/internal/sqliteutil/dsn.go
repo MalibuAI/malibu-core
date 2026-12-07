@@ -5,8 +5,13 @@ import (
 	"strings"
 )
 
+// DefaultJournalSizeLimitBytes bounds SQLite's persisted -wal file size (64 MiB)
+// after checkpoints so a transient write spike does not pin disk space forever.
+const DefaultJournalSizeLimitBytes = 64 << 20
+
 // WithPragmas builds a modernc.org/sqlite DSN with the project's standard
-// pragma set (busy_timeout, foreign_keys, WAL, synchronous=FULL).
+// pragma set (busy_timeout, foreign_keys, WAL, synchronous=FULL,
+// journal_size_limit=64MiB).
 //
 // ARCH-5: this helper deliberately mirrors the gateway SQLite DSN shape while
 // remaining coordinator-owned. The duplication is intentional — coordinator
@@ -30,6 +35,7 @@ func WithPragmas(path string) string {
 		"foreign_keys=1",
 		"journal_mode(WAL)",
 		"synchronous(FULL)",
+		"journal_size_limit=67108864",
 	} {
 		values.Add("_pragma", pragma)
 	}

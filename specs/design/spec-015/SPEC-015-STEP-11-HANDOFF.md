@@ -47,7 +47,7 @@ Passing in this sandbox:
 - `cd test/integration && go test -race -count=1 -timeout 5m ./spec015`
 - `cd test/integration && go test -race -count=1 -timeout 5m . -run TestSpec015ReceiptEnabledCrossServiceHeaderVerifies`
 - `cd test/integration && go test -count=1 ./spec015 -run 'TestReceiptVerifier|TestSpec015AcceptanceCriteria'`
-- `cd phase4-coordinator && go test ./internal/buyer -count=1 -run 'TestHTTPForwarding(StripsReceiptFromProviderWithoutPublishedReceiptKey|PassesReceiptFromProviderWithPublishedReceiptKey|PassesTrustedNullUsageReceipt)'`
+- `cd coordinator && go test ./internal/buyer -count=1 -run 'TestHTTPForwarding(StripsReceiptFromProviderWithoutPublishedReceiptKey|PassesReceiptFromProviderWithPublishedReceiptKey|PassesTrustedNullUsageReceipt)'`
 - `bash -n test/integration/spec015/sdk_compat/run.sh test/integration/spec015/run_acceptance.sh`
 - `node --check test/integration/spec015/sdk_compat/js/smoke_openai_node.mjs`
 - `git diff --check`
@@ -98,8 +98,8 @@ The Python hash lock could not be generated here because artifact access is unav
    ```bash
    bash test/integration/spec015/run_acceptance.sh
    cd test/integration && go test -race -count=1 -timeout 5m ./...
-   cd phase4-coordinator && go test ./... -count=1
-   cd phase5-gateway && go test ./... -count=1
+   cd coordinator && go test ./... -count=1
+   cd gateway && go test ./... -count=1
    cd phase3-binary && swift test --parallel --filter "ReceiptKeyStoreTests|HTTPServerReceiptTests|ReceiptBuilderTests|PromptCanonicalizerTests|OutputCanonicalizerTests|RotateKeyCommandTests|CoordinatorClientTests|ReceiptPerfTests"
    make test-dist
    ```

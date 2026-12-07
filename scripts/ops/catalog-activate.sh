@@ -136,7 +136,7 @@ PEARL_UPDATER_LOCK="${PEARL_UPDATER_LOCK:-/run/lock/macprovider-pearl-updater.lo
 PEARL_BACKUP_ROOT="${PEARL_BACKUP_ROOT:-/root/macprovider-backups}"
 PEARL_COORDINATOR_HEALTHZ_URL="${PEARL_COORDINATOR_HEALTHZ_URL:-http://127.0.0.1:8444/healthz}"
 PEARL_PROC_ROOT="${PEARL_PROC_ROOT:-/proc}"
-# The coordinator's routing.buyer_ux_conformance_path (phase4-coordinator/dist/coordinator.yaml).
+# The coordinator's routing.buyer_ux_conformance_path (coordinator/dist/coordinator.yaml).
 PEARL_BUYER_UX_CONFORMANCE_PATH="${PEARL_BUYER_UX_CONFORMANCE_PATH:-/opt/macprovider/buyer-ux-conformance.json}"
 BUC_DOWNTIME_SIGHUP="none: no coordinator restart; one SIGHUP applies the record file (and any other change already on disk in coordinator.yaml or the overlay). If the coordinator does not report the file within 60 s, coordinator.yaml and the record file are restored and SIGHUPed again; if that does not bring back the previous records (the restored file does not load), one recovery restart follows, about 5-40 seconds"
 BUC_DOWNTIME_RESTART="one coordinator restart, about 5-40 seconds (in-flight requests drain, then the coordinator starts): the running runtime reads the record file only at start, so buyer and provider traffic through the coordinator is interrupted for that time. If the restarted coordinator cannot load the file, coordinator.yaml and the record file are restored and the coordinator restarts once more"
@@ -386,8 +386,8 @@ PY
   commit="$(git -C "$REPO_ROOT" rev-parse -q --verify "refs/tags/$tag^{commit}" 2>/dev/null)" ||
     { git -C "$REPO_ROOT" fetch -q origin "refs/tags/$tag:refs/tags/$tag" 2>/dev/null &&
       commit="$(git -C "$REPO_ROOT" rev-parse -q --verify "refs/tags/$tag^{commit}" 2>/dev/null)"; } || commit=""
-  if ! formula="$(git -C "$REPO_ROOT" show "$commit:phase4-coordinator/internal/billing/formula.go" 2>/dev/null)" || [ -z "$commit" ]; then
-    printf 'cannot read phase4-coordinator/internal/billing/formula.go at the running coordinator tag %s' "$tag"
+  if ! formula="$(git -C "$REPO_ROOT" show "$commit:coordinator/internal/billing/formula.go" 2>/dev/null)" || [ -z "$commit" ]; then
+    printf 'cannot read coordinator/internal/billing/formula.go at the running coordinator tag %s' "$tag"
     return
   fi
   # Fail closed: only an explicit OK or GAP verdict lets the result through.
@@ -809,7 +809,7 @@ PY
   if [ -n "$missing" ]; then
     step nginx_routes pending "missing:$missing"
     set_next nginx_routes manual "Add the missing nginx location blocks on the coordinator host" \
-"# Copy ONLY the missing blocks from phase4-coordinator/dist/nginx-coordinator.malibu.tech.conf:
+"# Copy ONLY the missing blocks from coordinator/dist/nginx-coordinator.malibu.tech.conf:
 #  $missing
 # Diff against the live vhost (Pearl nginx lags the repo), then: nginx -t && systemctl reload nginx
 # Never run the gateway deploy-pearl-vps.sh."

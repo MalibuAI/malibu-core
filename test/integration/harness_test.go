@@ -3,7 +3,7 @@
 // repo audit by spinning up REAL coordinator and gateway binaries,
 // generating temp config + SQLite DBs + service tokens, and exercising
 // the boundary contracts that
-// phase5-gateway/internal/router/integration_test.go currently mocks
+// gateway/internal/router/integration_test.go currently mocks
 // (Coordinator.BuyerURL = "http://coordinator.test" + httptest stubs).
 //
 // Design choices:
@@ -30,7 +30,7 @@
 //
 //   - Pre-seeding the gateway DB happens via direct sqlite writes. The
 //     gateway's API-key hashing is HMAC-SHA256(key_hash_secret, fullKey)
-//     per phase5-gateway/internal/auth/keys.go:63-71; we re-implement
+//     per gateway/internal/auth/keys.go:63-71; we re-implement
 //     it here (~10 lines) rather than importing the gateway module.
 //
 //   - Each scenario gets its own temp dir + fresh ports + fresh
@@ -126,18 +126,18 @@ func TestMain(m *testing.M) {
 	connectorBin = filepath.Join(tmpRoot, "malibu-connector")
 	relayBlindClientBin = filepath.Join(tmpRoot, "relay-blind-client")
 
-	binBuildErr = buildBinary(filepath.Join(repoRoot, "phase4-coordinator"), "./cmd/coordinator", coordinatorBin)
+	binBuildErr = buildBinary(filepath.Join(repoRoot, "coordinator"), "./cmd/coordinator", coordinatorBin)
 	if binBuildErr == nil {
-		binBuildErr = buildBinary(filepath.Join(repoRoot, "phase4-coordinator"), "./cmd/coordinator-cli", coordinatorCLIBin)
+		binBuildErr = buildBinary(filepath.Join(repoRoot, "coordinator"), "./cmd/coordinator-cli", coordinatorCLIBin)
 	}
 	if binBuildErr == nil {
-		binBuildErr = buildBinary(filepath.Join(repoRoot, "phase4-coordinator"), "./cmd/malibu-connector", connectorBin)
+		binBuildErr = buildBinary(filepath.Join(repoRoot, "coordinator"), "./cmd/malibu-connector", connectorBin)
 	}
 	if binBuildErr == nil {
-		binBuildErr = buildBinary(filepath.Join(repoRoot, "phase5-gateway"), "./cmd/gateway", gatewayBin)
+		binBuildErr = buildBinary(filepath.Join(repoRoot, "gateway"), "./cmd/gateway", gatewayBin)
 	}
 	if binBuildErr == nil {
-		binBuildErr = buildBinary(filepath.Join(repoRoot, "phase5-gateway"), "./cmd/relay-blind-client", relayBlindClientBin)
+		binBuildErr = buildBinary(filepath.Join(repoRoot, "gateway"), "./cmd/relay-blind-client", relayBlindClientBin)
 	}
 
 	os.Exit(m.Run())
@@ -163,7 +163,7 @@ func findRepoRoot() (string, error) {
 	}
 	for {
 		if _, err := os.Stat(filepath.Join(dir, "Makefile")); err == nil {
-			if _, err := os.Stat(filepath.Join(dir, "phase4-coordinator")); err == nil {
+			if _, err := os.Stat(filepath.Join(dir, "coordinator")); err == nil {
 				return dir, nil
 			}
 		}
@@ -672,7 +672,7 @@ func secretEntropyBitsPerByte(s string) float64 {
 // provider can connect without operator-issued bearer (this matches
 // the audit fixture: we want a clean room for testing the GATEWAY ↔
 // COORDINATOR boundary, not the provider auth gate which has its own
-// dedicated tests in phase4-coordinator/internal/ws).
+// dedicated tests in coordinator/internal/ws).
 func (s *scenario) writeCoordinatorYAML(buyerPort, provPort int, stickyEnabled bool, gatewayServiceToken string, providers []map[string]any, settlementCatalog settlementCatalogFixture, settlementEnforceMode bool, pendingDeadlineSeconds int, relayBlindEnabled bool, relayBlindIdentityPublicKeys map[string]string, privacy *coordinatorPrivacyClassOpts) {
 	s.t.Helper()
 	directoryKeyPath := ""
@@ -1275,7 +1275,7 @@ func (s *scenario) writeGatewayYAML(gwPort int, stickyEnabled bool, serviceToken
 // seedGatewayAccountAndKey writes an active account and one API key
 // directly into the gateway SQLite DB. The key hash uses
 // HMAC-SHA256(key_hash_secret, fullKey) as in
-// phase5-gateway/internal/auth/keys.go:64-67. Returns the full key
+// gateway/internal/auth/keys.go:64-67. Returns the full key
 // the buyer should send as Authorization: Bearer.
 //
 // The gateway's check mode completes its own migrations and exits before
@@ -3041,7 +3041,7 @@ func writeJSONFrame(conn net.Conn, payload map[string]any) error {
 
 // requestLogRow is the subset of the coordinator's request_log row we
 // pin in the money-path scenario. The columns match
-// phase4-coordinator/internal/requestlog/store.go:93-113 verbatim.
+// coordinator/internal/requestlog/store.go:93-113 verbatim.
 type requestLogRow struct {
 	ProviderAssignedID string
 	Model              string
@@ -3052,7 +3052,7 @@ type requestLogRow struct {
 
 // usageEventRow is the subset of the gateway's usage_events row we pin
 // in the money-path scenario. Columns match
-// phase5-gateway/internal/storage/sqlite/migrate.go:68-79.
+// gateway/internal/storage/sqlite/migrate.go:68-79.
 type usageEventRow struct {
 	AccountID        string
 	PromptTokens     int64

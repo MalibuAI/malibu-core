@@ -81,17 +81,17 @@ rollout approval.
 
 ## Verification Log
 
-- `cd phase4-coordinator && gofmt -w internal/config/config.go internal/ws/losslessness.go internal/ws/losslessness_test.go`
-- `cd phase4-coordinator && go test ./internal/config ./internal/ws`
+- `cd coordinator && gofmt -w internal/config/config.go internal/ws/losslessness.go internal/ws/losslessness_test.go`
+- `cd coordinator && go test ./internal/config ./internal/ws`
 - `cd phase3-binary && swift test --filter LosslessnessProbeProtocolTests`
-- `cd phase4-coordinator && go test ./internal/config ./internal/ws ./internal/spec015contract`
+- `cd coordinator && go test ./internal/config ./internal/ws ./internal/spec015contract`
 - `cd phase3-binary && swift test --filter 'LosslessnessProbeProtocolTests|CoordinatorClientTests/testEncryptedLosslessnessProbeRejectsCarrierRequestIDMismatch'`
-- `cd phase4-coordinator && go test ./internal/config ./internal/ws ./internal/spec015contract`
+- `cd coordinator && go test ./internal/config ./internal/ws ./internal/spec015contract`
 - `cd phase3-binary && swift test --filter 'LosslessnessProbeProtocolTests|CoordinatorClientTests/testEncryptedLosslessnessProbeRejectsCarrierRequestIDMismatch'`
-- `cd phase4-coordinator && go test ./internal/config ./internal/ws ./internal/spec015contract`
+- `cd coordinator && go test ./internal/config ./internal/ws ./internal/spec015contract`
 - `cd phase3-binary && swift test --filter 'LosslessnessProbeProtocolTests|CoordinatorClientTests/testEncryptedLosslessnessProbeRejectsCarrierRequestIDMismatch'`
-- `cd phase4-coordinator && go test ./internal/config ./internal/ws ./internal/spec015contract`
-- `cd phase4-coordinator && go test ./...`
+- `cd coordinator && go test ./internal/config ./internal/ws ./internal/spec015contract`
+- `cd coordinator && go test ./...`
 - `cd phase3-binary && swift test --filter 'LosslessnessProbeProtocolTests|CoordinatorClientTests/testEncryptedLosslessnessProbeRejectsCarrierRequestIDMismatch'`
 
 Additional verification should be appended before merge if this prototype is

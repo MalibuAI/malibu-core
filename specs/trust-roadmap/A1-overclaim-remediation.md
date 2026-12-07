@@ -16,7 +16,7 @@ repo's own normative rule `SPEC-006:343`, which forbids exactly this class of
 claim, and `SPEC-006:3659` requires audit cycles to catch it.
 
 ## Change
-Rewrite both strings to the `phase7-verify/README.md:129` pattern: state what
+Rewrite both strings to the `verify/README.md:129` pattern: state what
 the signature proves, then enumerate what it does not (not model honesty, not
 hardware attestation, not detection of a provider falsifying its own hash
 measurement).

@@ -2,7 +2,7 @@
 
 **Owner:** coordinator / settlement money-path
 **Change:** `settlement.verified_model_settlement_mode: observe → enforce`
-**Config source:** `phase4-coordinator/dist/coordinator.yaml` (base) → deploys to
+**Config source:** `coordinator/dist/coordinator.yaml` (base) → deploys to
 `/opt/macprovider/coordinator.yaml` on Pearl. Overlay
 `/etc/macprovider/coordinator.pearl-overlays.yaml` is the instant-rollback lever.
 
@@ -54,7 +54,7 @@ not a long soak. The watched-rollout window below closes that gap.
 ## Rollout (watched, single window)
 
 **Step 1 — Install the `settlement:` block into the live Pearl base config.** The
-tracked `phase4-coordinator/dist/coordinator.yaml` is the reviewed source of
+tracked `coordinator/dist/coordinator.yaml` is the reviewed source of
 truth (and any future clean deploy carries it), but `deploy-pearl-vps.sh`
 defaults to `preserve-live` and its `apply-tracked` mode **aborts on tracked/live
 base drift** — which already exists — so a normal deploy will NOT push this

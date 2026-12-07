@@ -2027,7 +2027,7 @@ SC_STREAM_CEILING = 3600
 # Gateway non-streaming wall: strictly above the coordinator request wall (C2).
 SC_NON_STREAM_WALL = 3660
 SC_COORDINATOR_KEYS = (("routing", "request_timeout_s"), ("provider_http", "timeout_s"))
-# The gateway runtime defaults (phase5-gateway/internal/config/config.go)
+# The gateway runtime defaults (gateway/internal/config/config.go)
 # that apply when gateway.yaml omits a key; the stream ceiling default is the
 # pre-3600 one, the value an older gateway binary falls back to.
 SC_GATEWAY_DEFAULTS = {"coordinator_request_seconds": 300, "coordinator_header_timeout_seconds": 300,
@@ -2101,7 +2101,7 @@ def sc_non_stream(g):
 
 
 def sc_c2(rt, pht, g):
-    """The deploy gate's C2/C2b relations (phase4-coordinator/dist/
+    """The deploy gate's C2/C2b relations (coordinator/dist/
     check-deploy-config.sh) plus the gateway's own ceiling and reservation
     rules, on effective values. Returns the first violation or None."""
     stream_max, non_stream = g["stream_ceiling_max_seconds"], sc_non_stream(g)

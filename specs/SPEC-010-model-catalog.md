@@ -306,7 +306,7 @@ mechanism).
 - **C4.5 MINOR fix** (retention cap 10000 arbitrary):
   retention map size bound is now tied to
   `ws.max_unauthenticated_conn` (default 64 per
-  `phase4-coordinator/internal/config/config.go:269`). Each
+  `coordinator/internal/config/config.go:269`). Each
   unauthenticated WS slot can host AT MOST ONE in-flight
   auth-attempt with retention entry, so retention map size
   is naturally capped at `MaxUnauthenticatedConn`. No
@@ -362,7 +362,7 @@ flow. v1.3 closes all 5 by code-grounding §3.1.A against
   doesn't exist): timeout bound moved into SPEC-010 R-3.1.10
   directly as "≤ 10 minutes, matching the existing coordinator
   challenge expiry at
-  phase4-coordinator/internal/ws/server.go:355
+  coordinator/internal/ws/server.go:355
   `challengeExpiresAt := s.now().Add(10 * time.Minute)`."
   §6.2 SPEC-002 v1.3.5 candidate also flags this as a
   normative-edit candidate (SPEC-002 should add the auth-
@@ -417,7 +417,7 @@ four.
   example now uses the correct `auth_request` frame shape with
   `version: 2` and `stage: "initial"` (per current
   `AuthRequest` Go struct in
-  phase4-coordinator/internal/ws/messages.go lines 37-57).
+  coordinator/internal/ws/messages.go lines 37-57).
   Source citation corrected to SPEC-002 v1.3.4 §7.1 (provider
   WebSocket handshake) instead of §7.2 (which is the buyer HTTP
   API). AC-16 added to test the actual wire shape end-to-end.
@@ -469,10 +469,10 @@ are the operator-side fix surface; both are owned by SPEC-011
 #4 (HF ID discovery) are buyer-facing; both are owned by SPEC-012.
 
 **SPEC-010 v1.0 is the foundation those specs build on.** Today,
-the WS auth frame ([messages.go:8](../phase4-coordinator/internal/ws/messages.go))
+the WS auth frame ([messages.go:8](../coordinator/internal/ws/messages.go))
 carries a single `model_id` string. Coordinator stores only the
 currently-loaded model on `Provider`
-([provider.go:50](../phase4-coordinator/internal/pool/provider.go)).
+([provider.go:50](../coordinator/internal/pool/provider.go)).
 There is no protocol way to express "this provider could also
 serve X, Y, Z."
 
@@ -533,7 +533,7 @@ entirely.
 
 **Important note on source of truth.** The v2 `auth_request`
 provider WebSocket handshake exists in code (Go struct
-[`AuthRequest`](../phase4-coordinator/internal/ws/messages.go)
+[`AuthRequest`](../coordinator/internal/ws/messages.go)
 lines 37-57; parser at lines 302-329) and is exercised in
 production, but no LOCKED spec normatively documents it.
 SPEC-001 v1.2.4 §6.5 and SPEC-002 v1.3.4 §7.1 both still
@@ -544,7 +544,7 @@ Rather than cite locked text that does not exist, SPEC-010 v1.3
 makes this section **self-contained**: §3.1.A below enumerates
 the full v2 initial-stage `auth_request` field set, **derived
 directly from the actual `parseAuthInitial` parser at
-[ws/messages.go:333-388](../phase4-coordinator/internal/ws/messages.go)**.
+[ws/messages.go:333-388](../coordinator/internal/ws/messages.go)**.
 SPEC-001 v1.2.5 and SPEC-002 v1.3.5 candidates per §6.1 / §6.2
 are explicitly tasked with ADDING this v2 contract as normative
 text in their respective spec scopes; until those candidates
@@ -558,11 +558,11 @@ frame with two optional fields: `supported_models` and
 #### §3.1.A Compact v2 `auth_request` initial-stage field table (B3.1 round-3 fix)
 
 The coordinator's frame-type validator at
-[ws/messages.go:302-329](../phase4-coordinator/internal/ws/messages.go)
+[ws/messages.go:302-329](../coordinator/internal/ws/messages.go)
 gates on `type == "auth_request"`, `version == 2`, and
 `stage ∈ {"initial", "proof"}`. Initial-stage field
 requirements come from `parseAuthInitial`
-([ws/messages.go:333-388](../phase4-coordinator/internal/ws/messages.go))
+([ws/messages.go:333-388](../coordinator/internal/ws/messages.go))
 which uses `requireString` / `requireInt` / `requireFloat`
 helpers for required fields and `if v, ok := raw[<key>]; ok`
 guards for optional fields. The fields are:
@@ -593,13 +593,13 @@ guards for optional fields. The fields are:
 | **Publishes supported models** | **`publishes_supported_models`** | **bool** | **optional, ADDED by SPEC-010 v1.x** | **§3.1.B rules + R-3.1.6** |
 
 **About `auth_attempt_id`:** the `AuthRequest` Go struct
-([ws/messages.go:41](../phase4-coordinator/internal/ws/messages.go))
+([ws/messages.go:41](../coordinator/internal/ws/messages.go))
 includes `auth_attempt_id string `json:"auth_attempt_id,omitempty"``,
 but `parseAuthInitial` does NOT read it. The field is
 populated only on the **proof-stage** frame, where
 `parseAuthProof:392` reads it via `requireString`. The
 coordinator GENERATES `auth_attempt_id` at
-[server.go:354](../phase4-coordinator/internal/ws/server.go)
+[server.go:354](../coordinator/internal/ws/server.go)
 (`authAttemptID := "auth-" + s.newUUID()`) AFTER successful
 initial-stage parse, attaches it to the outgoing
 `auth_challenge`, and expects the provider to echo it on the
@@ -666,7 +666,7 @@ round-4 fix).** The string
 (`requireString` at messages.go:378), so the example would
 pass parser validation. However, the subsequent call to
 `tier2.ParseX25519PublicKey` at
-[server.go:330-333](../phase4-coordinator/internal/ws/server.go)
+[server.go:330-333](../coordinator/internal/ws/server.go)
 would reject the placeholder. Test fixtures using this
 example MUST substitute a real base64url-encoded 32-byte
 X25519 public key (or use a documented non-production test
@@ -691,7 +691,7 @@ frame per R-3.1.8.
 
 The proof-stage `auth_request` frame is handled by
 `parseAuthProof`
-([messages.go:391-401](../phase4-coordinator/internal/ws/messages.go))
+([messages.go:391-401](../coordinator/internal/ws/messages.go))
 and carries a smaller field set than the initial-stage frame:
 
 | Field | JSON name | Type | Parser requiredness | Notes |
@@ -776,7 +776,7 @@ against retained initial-stage values, mismatch rejection).
   (B2.2 fix; C3.2 + A3.2 round-3 fixes).** The two-stage
   `auth_request` flow has the coordinator handle `initial`-stage
   and `proof`-stage frames separately. The current proof parser
-  ([ws/messages.go:391-401](../phase4-coordinator/internal/ws/messages.go))
+  ([ws/messages.go:391-401](../coordinator/internal/ws/messages.go))
   reads only `auth_attempt_id`, `provider_id`, and
   `attestation_token`. SPEC-010 v1.3 adds the following rules:
 
@@ -786,7 +786,7 @@ against retained initial-stage values, mismatch rejection).
      presence gate).** After `parseAuthInitial` successfully
      parses an initial-stage frame, the coordinator generates
      `auth_attempt_id` at
-     [server.go:354](../phase4-coordinator/internal/ws/server.go)
+     [server.go:354](../coordinator/internal/ws/server.go)
      (`authAttemptID := "auth-" + s.newUUID()`).
 
      **Presence gate (A5.1 round-5 fix).** Create the
@@ -834,7 +834,7 @@ against retained initial-stage values, mismatch rejection).
      processing a single auth flow). Retention map size is
      therefore naturally bounded above by
      `ws.max_unauthenticated_conn` (default 64 per
-     [config.go:269](../phase4-coordinator/internal/config/config.go)).
+     [config.go:269](../coordinator/internal/config/config.go)).
      SPEC-010 v1.4 does NOT require a separate retention-
      specific cap; if a future SPEC-002 change decouples
      retention lifetime from connection lifetime, that change
@@ -855,7 +855,7 @@ against retained initial-stage values, mismatch rejection).
 
   2. **Proof-stage parser extension.** The proof-stage
      `auth_request` parser at
-     [messages.go:391-401](../phase4-coordinator/internal/ws/messages.go)
+     [messages.go:391-401](../coordinator/internal/ws/messages.go)
      MUST be extended to read `supported_models` and
      `publishes_supported_models` if present, using the
      same `if v, ok := raw[<key>]; ok` optional-field guard
@@ -993,7 +993,7 @@ scope for SPEC-010 v1.0 and v1.x.
 
 ### 3.3 Coordinator: `Provider` struct extension
 
-Go struct ([`Provider`](../phase4-coordinator/internal/pool/provider.go)
+Go struct ([`Provider`](../coordinator/internal/pool/provider.go)
 line 50) gains two fields:
 
 ```go
@@ -1023,14 +1023,14 @@ default serializations. §3.3 specifies the one place
   and SPEC-010 providers that did not opt in produce
   byte-identical pre-SPEC-010 `/v1/status` output.
 - **R-3.3.4** `seenModels` index
-  ([provider.go:174](../phase4-coordinator/internal/pool/provider.go))
+  ([provider.go:174](../coordinator/internal/pool/provider.go))
   MUST be populated from the union of `ModelID` and every entry
   in `SupportedModels`. Existing caller `ModelKnown()`
-  ([provider.go:464](../phase4-coordinator/internal/pool/provider.go))
+  ([provider.go:464](../coordinator/internal/pool/provider.go))
   returns `true` for any model that some provider declared
   supported. **Semantic effect of this change in v1.0 alone:** if
   the `ModelKnown` caller in
-  [buyer/server.go:1027](../phase4-coordinator/internal/buyer/server.go)
+  [buyer/server.go:1027](../coordinator/internal/buyer/server.go)
   uses the result to decide between `404 model_not_found` and
   some other handling, it will now return `false` (i.e. NOT
   trigger 404) for a model that no provider has warm but some
@@ -1048,7 +1048,7 @@ default serializations. §3.3 specifies the one place
   cold-supported handling story.
 
 > **Implementation note (2026-07-11, no normative change):** R-3.3.4
-> is implemented in `phase4-coordinator/internal/pool/provider.go` via
+> is implemented in `coordinator/internal/pool/provider.go` via
 > `recordSeenModelsUnionLocked`, called at BOTH the registration site
 > (`RegisterAtDetailed`) and the heartbeat site (`ApplyHeartbeat`).
 > Each `SupportedModels[]` entry flows through the same
@@ -1597,7 +1597,7 @@ algorithm.
   `publishes_supported_models`; legacy coordinator's
   `json.Unmarshal` ignores unknown fields by default (verify: no
   `DisallowUnknownFields()` in
-  `phase4-coordinator/internal/ws/messages.go` auth parsers;
+  `coordinator/internal/ws/messages.go` auth parsers;
   standard Go behavior). Provider is admitted with `model_id`
   only.
 - Provider's declared `supported_models` is dropped on the
@@ -1713,7 +1713,7 @@ algorithm.
   "auth_request"`, `version: 2`, `stage: "initial"`, and the new
   `supported_models` + `publishes_supported_models` fields
   alongside the existing required fields. Coordinator's parser
-  ([ws/messages.go:302-329](../phase4-coordinator/internal/ws/messages.go))
+  ([ws/messages.go:302-329](../coordinator/internal/ws/messages.go))
   accepts the frame and stores the fields per §3.3. Negative
   case: a frame with `type: "auth"` (the v1.0-spec example shape,
   pre-fix) MUST be rejected by the existing v2 parser BEFORE
@@ -1770,7 +1770,7 @@ algorithm.
       (D4.1 round-4 fix):** the implementation MUST expose
       a package-internal test accessor (e.g. unexported
       `retentionLookup(authAttemptID) -> (entry, bool)` in
-      `phase4-coordinator/internal/ws/` reachable from
+      `coordinator/internal/ws/` reachable from
       `_test.go` files within the same package). No
       production debug endpoint is required. Test asserts
       retention entry existence via this accessor
@@ -1951,7 +1951,7 @@ SPEC-001 v1.2.5's BUILD prompt MUST cite SPEC-010 v1.x locked §3.1 and
   A3.2 round-3 fix).** SPEC-002 v1.3.4 does NOT currently
   document the auth-attempt lifecycle as a normative
   contract. Implementation timers exist at
-  [server.go:354-355](../phase4-coordinator/internal/ws/server.go)
+  [server.go:354-355](../coordinator/internal/ws/server.go)
   (10-minute `challengeExpiresAt`) but are not specified
   normatively. SPEC-002 v1.3.5 MUST ADD a normative
   auth-attempt lifecycle section covering:
@@ -2047,9 +2047,9 @@ predicate available for SPEC-011 / SPEC-012 to consume.
 - [SPEC-012 source audit history](../audits/spec-012/SPEC-012-source-audit-history.md)
   — rounds 1-3 against the wide-scope v0.1, v0.2, v0.3
 - [phase3-binary/Sources/macprovider-cli/MacProviderCLI.swift](../phase3-binary/Sources/macprovider-cli/MacProviderCLI.swift)
-- [phase4-coordinator/internal/ws/messages.go](../phase4-coordinator/internal/ws/messages.go)
-- [phase4-coordinator/internal/pool/provider.go](../phase4-coordinator/internal/pool/provider.go)
-- [phase4-coordinator/internal/buyer/server.go](../phase4-coordinator/internal/buyer/server.go)
+- [coordinator/internal/ws/messages.go](../coordinator/internal/ws/messages.go)
+- [coordinator/internal/pool/provider.go](../coordinator/internal/pool/provider.go)
+- [coordinator/internal/buyer/server.go](../coordinator/internal/buyer/server.go)
   lines 1027-1030 (ModelKnown caller — see R-3.3.4 note)
 - arm64golf canary run, 2026-06-05 (trigger)
 - Decision-log Entry 21 (no premium positioning), Entry 35

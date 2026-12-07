@@ -36,8 +36,8 @@ receipt-key mismatch outcomes.
 
 - `go test -count=1 ./internal/billing -run 'TestIngestSettlementReceiptPersistsVerifiedStateAndRedactedAudit|TestSummaryEndpointIncludesSettlementVerdictCounters|TestSettlementReceiptDiagnosticsQueryShapeIsBounded|TestSPEC022D8AcceptanceCoverageMapIncludesAllACs'`
 - `go test -count=1 ./internal/billing`
-- `cd phase4-coordinator && go test -count=1 ./...`
-- `cd phase5-gateway && go test -count=1 ./...`
+- `cd coordinator && go test -count=1 ./...`
+- `cd gateway && go test -count=1 ./...`
 
 ## Audit closure
 

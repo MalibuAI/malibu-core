@@ -166,7 +166,7 @@ func TestPricingLaneJ2LoadAcrossSwitchRace(t *testing.T) {
 		}()
 	}
 
-	// Gateway-style pair prober: phase5-gateway proxyRateCardPair fetches
+	// Gateway-style pair prober: gateway proxyRateCardPair fetches
 	// /v1/rate-card and /v1/rate-card.sig as two concurrent upstream GETs and
 	// caches the pair for 300 s without verifying it. Mirror that exactly.
 	var pairs, mismatched atomic.Int64

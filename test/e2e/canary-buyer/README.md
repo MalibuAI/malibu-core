@@ -283,7 +283,7 @@ the following physical and operational evidence is reviewed and signed:
 - an approved go/no-go record followed by a separately reviewed timer flip.
 
 FR-CAN23 multi-provider correlation is a software Partial in
-`phase4-coordinator/internal/canarycorr` (design:
+`coordinator/internal/canarycorr` (design:
 `docs/design/fr-can23-correlation-epoch.md`). It is **not** wired
 into live canary dispatch and does not authorize re-enable.
 

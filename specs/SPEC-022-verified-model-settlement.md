@@ -960,7 +960,7 @@ and enter the snapshot digest only then: SPEC-042-R006 pool labels
 (`pool_id`, `manifest_version`, `manifest_core_digest`), SPEC-047-R003
 admission and artifact values, and (v0.2.0) the R-12 `runtime_source`. A
 snapshot that carries none of them has the same digest as before those
-extensions existed (`phase4-coordinator/internal/billing/route_snapshot.go:121-184`).
+extensions existed (`coordinator/internal/billing/route_snapshot.go:121-184`).
 
 Settlement MUST verify against this snapshot, not against an unspecified
 current catalog at settlement time.
@@ -1797,7 +1797,7 @@ changes. Settlement re-evaluates R-12.3 from these values and the durable,
 append-only records they name (SPEC-042-R006), never from live state.
 Implementation state (#1690 M4): `RouteSnapshot` carries these members and
 digests them only when `runtime_source` is non-empty
-(`phase4-coordinator/internal/billing/route_snapshot.go`, `RouteSnapshot.Value`).
+(`coordinator/internal/billing/route_snapshot.go`, `RouteSnapshot.Value`).
 SPEC-022-R012 stays pending until the signed enforce-mode pool journey (#1690
 M6) evidences it.
 
@@ -1809,7 +1809,7 @@ disclosed as `coordinator_observed`, and buyer and provider surfaces MUST NOT
 describe its usage or served weights as coordinator-verified. They MUST
 describe them as attested by the pool operator under the pool's signed policy.
 Implementation state (#1690 M4): all three values are defined in
-`phase4-coordinator/internal/billing/settlement_output.go`, and the
+`coordinator/internal/billing/settlement_output.go`, and the
 `settlement_attempt_outputs.usage_source` CHECK is widened to them (R-12.6a).
 
 R-12.3. Eligibility. An attempt MAY be recorded `pool_operator_attested`
@@ -1832,12 +1832,12 @@ R-12.4. Settlement. A `pool_operator_attested` attempt is settlement-capable
 only through a verified v0.4 receipt. Every R-3, R-4, and R-7 check applies,
 and the receipt's usage MUST equal the coordinator's expected usage exactly
 (`tupleUsageMatchesLedger`,
-`phase4-coordinator/internal/billing/settlement_verifier.go:340`). A missing
+`coordinator/internal/billing/settlement_verifier.go:340`). A missing
 receipt stays `pending` and then `quarantined` under R-7.6; there is no
 receipt-less settlement. Buyer debit and provider credit follow SPEC-005
 unchanged. The completion-byte clamp and the prompt bound (SPEC-005;
-`phase4-coordinator/internal/billing/formula.go:322-362`,
-`phase4-coordinator/internal/billing/hotpath.go:280-298`) remain ceilings on
+`coordinator/internal/billing/formula.go:322-362`,
+`coordinator/internal/billing/hotpath.go:280-298`) remain ceilings on
 the credited amount and are not a trust source. The v0.4 tuple and wire are
 unchanged; only the coordinator verifier's usage-source handling changes.
 `tupleUsageMatchesLedger` and receipt ingestion MUST accept
@@ -1845,9 +1845,9 @@ unchanged; only the coordinator verifier's usage-source handling changes.
 persisted route snapshot satisfies R-12.3 as re-evaluated at settlement.
 Every other source stays rejected. Implementation state (#1690 M4):
 `tupleUsageMatchesLedger`
-(`phase4-coordinator/internal/billing/settlement_verifier.go`) rejects every
+(`coordinator/internal/billing/settlement_verifier.go`) rejects every
 other source, and only `IngestPoolSettlementReceipt`
-(`phase4-coordinator/internal/billing/settlement_receipts.go`) marks a
+(`coordinator/internal/billing/settlement_receipts.go`) marks a
 `pool_operator_attested` attempt cross-checked, after re-evaluating R-12.3
 against the persisted snapshot digest. The generic ingestion path still marks
 only `coordinator_observed`.
@@ -1868,14 +1868,14 @@ global traffic.
 R-12.6a. Usage-source provenance end to end. The source is set once, per
 attempt, when the attempt is recorded
 (`recordSettlementAttemptOutput`,
-`phase4-coordinator/internal/buyer/billing_recorder.go:747-757`). It is
+`coordinator/internal/buyer/billing_recorder.go:747-757`). It is
 persisted in `settlement_attempt_outputs.usage_source`, whose CHECK constraint
-(`phase4-coordinator/internal/billing/store.go:365`) a migration MUST widen to
+(`coordinator/internal/billing/store.go:365`) a migration MUST widen to
 the R-12.2 vocabulary without rewriting existing rows. Receipt ingestion and
 the verifier read it from that row (R-12.4). Every later report MUST derive
 from the persisted per-attempt values and MUST NOT substitute a constant.
 Request finality (`finalityTokenSource`,
-`phase4-coordinator/internal/billing/settlement_finality.go`; implemented in
+`coordinator/internal/billing/settlement_finality.go`; implemented in
 #1690 M4) derives its `token_source` from the persisted sources: it MUST be `coordinator_observed` when every verified
 attempt of the request persisted `coordinator_observed`, and
 `pool_operator_attested` when any verified attempt persisted
@@ -1920,7 +1920,7 @@ the pool attempts recorded before a downgrade.
   verdict transaction, or has no verdict and is past its pending deadline.
   It exits 3 while any pool attempt can still reach receipt ingestion or a
   verdict update
-  (`phase4-coordinator/internal/billing/pool_rollback_preflight.go`,
+  (`coordinator/internal/billing/pool_rollback_preflight.go`,
   `CheckPoolRollbackPreflight`). An operator MUST NOT roll back while it
   exits non-zero; the fix is to roll forward. A rollback between two
   coordinators that both implement v0.2.0 is not affected.
@@ -1931,7 +1931,7 @@ the pool attempts recorded before a downgrade.
   trusted-pool feature is enabled, that closes every open `pending`
   verdict past its pending deadline through `RecordMissingSettlementReceipt`,
   the same terminalization a finality read applies
-  (`phase4-coordinator/internal/billing/pool_settlement_expiry_sweep.go`,
+  (`coordinator/internal/billing/pool_settlement_expiry_sweep.go`,
   `SweepExpiredSettlementVerdicts`). It never touches a verdict still
   inside its window, and a closed verdict is never selected again. The
   downgrade gate still counts every open verdict; the sweep only makes
@@ -3211,7 +3211,7 @@ as documented follow-ups rather than blocking it.
   `route_snapshot_failed` (500, code `route_snapshot_failed`, no finality
   header) as a **no-charge refund + verbatim passthrough**
   (`coordinatorPreDispatchNoChargeError` in
-  `phase5-gateway/internal/router/chat_proxy.go`) — but **only** when the
+  `gateway/internal/router/chat_proxy.go`) — but **only** when the
   coordinator sets the POSITIVE `X-MacProvider-Settlement-No-Prior-Dispatch`
   marker and the gateway saw no prior provider-billed retry. The coordinator
   stamps that marker centrally (`noPriorDispatchResponseWriter`) on any terminal

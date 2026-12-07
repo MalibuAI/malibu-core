@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   coordinator:
-    name: phase4-coordinator (go vet + test)
+    name: coordinator (go vet + test)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -27,9 +27,9 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
-          go-version-file: phase4-coordinator/go.mod
+          go-version-file: coordinator/go.mod
           cache-dependency-path: |
-            phase4-coordinator/go.sum
+            coordinator/go.sum
             relayblind/go.sum
 
       - name: make vet-coordinator
@@ -39,7 +39,7 @@ jobs:
         run: make test-coordinator
 
   coordinator-lint:
-    name: phase4-coordinator (golangci-lint + fmt-check)
+    name: coordinator (golangci-lint + fmt-check)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -54,8 +54,8 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
-          go-version-file: phase4-coordinator/go.mod
-          cache-dependency-path: phase4-coordinator/go.sum
+          go-version-file: coordinator/go.mod
+          cache-dependency-path: coordinator/go.sum
 
       - name: Restore golangci-lint binary cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
@@ -78,10 +78,10 @@ jobs:
 
       - name: AC-16 fixture assertion (golangci-lint diagnostic fires by name)
         run: |
-          cd phase4-coordinator && go test -count=1 -run 'TestAC16ForbiddenImportFails|TestForbidigoOSExitRule' ./internal/stats/
+          cd coordinator && go test -count=1 -run 'TestAC16ForbiddenImportFails|TestForbidigoOSExitRule' ./internal/stats/
 
   gateway:
-    name: phase5-gateway (go vet + test)
+    name: gateway (go vet + test)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -93,9 +93,9 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
-          go-version-file: phase5-gateway/go.mod
+          go-version-file: gateway/go.mod
           cache-dependency-path: |
-            phase5-gateway/go.sum
+            gateway/go.sum
             relayblind/go.sum
 
       - name: make vet-gateway
@@ -104,8 +104,8 @@ jobs:
       - name: make test-gateway
         run: make test-gateway
 
-  phase7-verify:
-    name: phase7-verify (go vet + test)
+  verify:
+    name: verify (go vet + test)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -116,9 +116,9 @@ jobs:
 
       - name: Assert dependency allowlist (only golang.org/x/text permitted)
         run: |
-          DISALLOWED=$(grep -v '^golang\.org/x/text \|^golang\.org/x/text/' phase7-verify/go.sum | grep -v '^$' || true)
+          DISALLOWED=$(grep -v '^golang\.org/x/text \|^golang\.org/x/text/' verify/go.sum | grep -v '^$' || true)
           if [ -n "$DISALLOWED" ]; then
-            echo "phase7-verify/go.sum contains entries outside the allowlist:"
+            echo "verify/go.sum contains entries outside the allowlist:"
             echo "$DISALLOWED"
             exit 1
           fi
@@ -126,14 +126,14 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
-          go-version-file: phase7-verify/go.mod
-          cache-dependency-path: phase7-verify/go.sum
+          go-version-file: verify/go.mod
+          cache-dependency-path: verify/go.sum
 
-      - name: go vet phase7-verify
-        run: make vet-phase7-verify
+      - name: go vet verify
+        run: make vet-verify
 
-      - name: go test phase7-verify
-        run: make test-phase7-verify
+      - name: go test verify
+        run: make test-verify
 
   relayblind:
     name: relayblind (go vet + test)
@@ -191,11 +191,11 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
-          go-version-file: phase4-coordinator/go.mod
+          go-version-file: coordinator/go.mod
           cache-dependency-path: |
-            phase4-coordinator/go.sum
-            phase5-gateway/go.sum
-            phase7-verify/go.sum
+            coordinator/go.sum
+            gateway/go.sum
+            verify/go.sum
             test/integration/go.sum
 
       - name: Unbypassable ADR lint & guard self-tests (ADR-001..004)
@@ -285,7 +285,7 @@ jobs:
       - coordinator
       - coordinator-lint
       - gateway
-      - phase7-verify
+      - verify
       - relayblind
       - integration
       - golden-paths
@@ -298,7 +298,7 @@ jobs:
           COORDINATOR_RESULT: ${{ needs.coordinator.result }}
           COORDINATOR_LINT_RESULT: ${{ needs.coordinator-lint.result }}
           GATEWAY_RESULT: ${{ needs.gateway.result }}
-          PHASE7_VERIFY_RESULT: ${{ needs.phase7-verify.result }}
+          PHASE7_VERIFY_RESULT: ${{ needs.verify.result }}
           RELAYBLIND_RESULT: ${{ needs.relayblind.result }}
           INTEGRATION_RESULT: ${{ needs.integration.result }}
           GOLDEN_PATHS_RESULT: ${{ needs.golden-paths.result }}
@@ -312,10 +312,10 @@ jobs:
               failed=1
             fi
           }
-          require_success "phase4-coordinator (go vet + test)" "$COORDINATOR_RESULT"
-          require_success "phase4-coordinator (golangci-lint + fmt-check)" "$COORDINATOR_LINT_RESULT"
-          require_success "phase5-gateway (go vet + test)" "$GATEWAY_RESULT"
-          require_success "phase7-verify (go vet + test)" "$PHASE7_VERIFY_RESULT"
+          require_success "coordinator (go vet + test)" "$COORDINATOR_RESULT"
+          require_success "coordinator (golangci-lint + fmt-check)" "$COORDINATOR_LINT_RESULT"
+          require_success "gateway (go vet + test)" "$GATEWAY_RESULT"
+          require_success "verify (go vet + test)" "$PHASE7_VERIFY_RESULT"
           require_success "relayblind (go vet + test)" "$RELAYBLIND_RESULT"
           require_success "integration (cross-service)" "$INTEGRATION_RESULT"
           require_success "golden-paths" "$GOLDEN_PATHS_RESULT"

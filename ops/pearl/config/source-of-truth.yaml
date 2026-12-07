@@ -9,7 +9,7 @@ pearl:
   ssh_target: pearl
   files:
     base_product_defaults:
-      repo_path: phase4-coordinator/dist/coordinator.yaml
+      repo_path: coordinator/dist/coordinator.yaml
       live_path: /opt/macprovider/coordinator.yaml
       owner: base_product_defaults
     production_overlay:
@@ -53,7 +53,7 @@ fleet_version_policy_owned_prefixes:
 pearl_overlay_owned_prefixes: []
 
 # pool.max_concurrency_ceiling is a base product default pinned to 32 in
-# phase4-coordinator/dist/coordinator.yaml (#1678, #2548). Do not add a
+# coordinator/dist/coordinator.yaml (#1678, #2548). Do not add a
 # known_config_drift entry for it. A matching rule classifies the drift as
 # Evidence and reconcile exits 0. With no blessing, an explicit live value
 # other than 32 — including the earlier values 8 and 4 — stays Unknown.
@@ -578,7 +578,7 @@ env_key_names:
   note: Only key names may be printed; values are always masked.
 
 rate_card:
-  source: phase4-coordinator/dist/coordinator.yaml
+  source: coordinator/dist/coordinator.yaml
   path: rewards.rate_card
   owner: tracked_rate_card_source
   policy: Live rate-card drift is unknown unless a future manifest revision explicitly classifies it.

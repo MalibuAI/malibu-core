@@ -15,9 +15,9 @@ settlement mutator. It is not a parallel analytics store.
 | v0.5.3 | 2026-11-16 | docs+impl (Related: #2338) | Multi-model providers (SPEC-002-R011): `pool.models_available` lists every warm-set entry's model, as the `/poolz` summary does, while the provider counts and slot totals stay per provider session. Each provider row in `/admin/explorer/providers` and the provider detail adds `warm_models`, one object per entry (primary first) with `model_id`, `primary`, `state`, `slots_total` and `slots_free`, empty when the provider reports no warm set. The new fields sit behind the same operator bearer as every explorer data route and carry the privacy tags of the neighbouring `model_id` and slot fields. |
 | v0.5.2 | 2026-10-13 | docs (#1793) | §12.3: lookups by `request_id` on `ledger_request_credits` use the unique `(request_id, attempt_n, provider_id)` key. SPEC-005 v0.6.20 dropped the redundant `idx_lrc_request` (SPEC-022 R-15.10). No explorer behavior changes. |
 | v0.5.1 | 2026-07-29 | docs+impl (B1) | Consumer note for SPEC-002 v1.5.6 `request_log.ttft_ms` / `request_log.decode_ms`: these nullable coordinator-observed provider timing columns are internal observability data. SPEC-007 MAY surface them in future operator-only views, but v0.5.1 does not require a response-schema expansion. |
-| v0.5 | 2026-06-30 | docs+impl (ISS-245) | Closes the v0.4 deprecation window per the v0.4 §5.6 + §6.4 commitments. **Trigger:** issue #245's option (2) — operator UI cutover — satisfied by this PR's dashboard.js change (the only first-party operator UI). Telemetry-quiet (14d) and 90-day cutoff triggers did NOT fire — the dashboard cutover IS the cutover. **§5.6 + §6.4 (path-segment typing, break mode):** the `{request_id}` path-segment MUST carry a typed prefix — `int_<coordinator-internal request_id>` for §5.6, `ext_<external_request_id>` for §6.4. Untyped (legacy bare-id) calls are rejected with `400 invalid_request_error` + `code: session_id_untyped`. The v0.4 `payout_explorer_path_segment_untyped` audit/log emit is removed because the path is no longer reachable. **IMPL:** `phase5-gateway/internal/router/explorer.go::handleExplorerSessionDetail` and `phase4-coordinator/internal/explorer/handlers.go::handleSessionDetail` return 400 when `parseTypedSegment` reports `typed=false` (gateway) or `strings.CutPrefix("int_")` returns `ok=false || stripped==""` (coordinator). `Handler.logPathSegmentUntyped` deleted (no longer reachable). `phase4-coordinator/internal/explorer/static/js/dashboard.js` `linkFor` emits `/admin/explorer/sessions/int_${encodeURIComponent(v)}` for both `request_id` columns and `link_target: session:` rows so coordinator-dashboard navigations match the new typed-prefix contract. **Tests:** `TestSessionDetail_UntypedReturns400` + `TestSessionDetail_EmptyIntPrefixReturns400` (coordinator) and `TestExplorerSessionDetail_UntypedReturns400` + `TestExplorerSessionDetail_EmptyExtPrefixReturns400` (gateway) replace the v0.4 deprecation-emit tests. Pre-v0.5 callers that still pass bare ids will receive 400 — operators MUST migrate to typed prefixes (the coordinator dashboard already emits them as of v0.5). |
-| v0.4 | 2026-06-29 | docs+impl (ISS-231) | Closes the v0.3 R2 architect lane deferrals from PR #221. **§6.4 v0.4 audit payload:** when truncation fires the gateway emits a bounded forensic sample (cap `N_forensic=100`, scan probed at `N_forensic+1`) to `audit_events` — NOT an unbounded list (closes R1 SEC HIGH collision-flood DoS; an operator-runbook offline-query is the recovery path when a deeper sample is needed). **R1 audit deferrals** (filed as separate follow-ups, not blocking v0.4): (a) SPEC-007 centralized event table — A future SPEC-007 vN.M+1 should add a §-level event registry analogous to SPEC-016 §7.1 so BetterStack alert filters catch new event names by convention. (b) `payout_explorer_path_segment_untyped` channel asymmetry — gateway emits to audit_events DB rows; coordinator emits to journald JSON via stdlib log. Runbook should reflect both. (c) Near-cap 409 audit — only the truncated 409 path emits an audit row; 2–9 account ambiguities are still visible only via the response. The v0.5 break (#245) is the natural place to revisit. **R4 SEC MEDIUM deferred to #246**: the five session-detail fetch helpers (usage_events / quota_reservations / concurrency_reservations / feedback_events / audit_events) use an optional-predicate `(? = '' OR request_id = ?)` shape so the same prepared statement serves both scoped and unscoped paths. SQLite plans this as `SCAN`. Tracked at #246 (not blocking v0.4 — the ambiguity probe AND scoped-path are now indexed; the unscoped 200 path is auth-gated and not a hot path). **R1 closures absorbed in v0.4:** bounded forensic SELECT at N_forensic=100+1 entries (closes SEC HIGH collision-flood DoS class — the unbounded variant was the wrong primitive); `json.Marshal` for ALL audit/log JSON payloads (closes SEC MEDIUM hand-rolled escape gap — C0 controls and U+2028/U+2029 are now correctly handled); `omitempty` dropped from `MatchedAccountIDsTruncated` DTO so a future direct serialization keeps the field present (closes ARCH LOW); cap=10 documented as a security invariant, not an operator knob (closes ARCH LOW); v0.5 break filed as issue #245 with concrete trigger conditions (closes ARCH MEDIUM-2). **§6.4 (gateway session-detail):** `matched_account_ids` MUST be capped at N=10 entries in the 409 ambiguity response; the SQL UNION carries `LIMIT 11` so the handler detects overflow without inflating the row set. When the underlying union produces >10 distinct account_ids the response MUST include `"matched_account_ids_truncated": true` and the gateway MUST emit an `audit_events` row at WARN with a bounded forensic sample (post-hoc investigation; bound N_forensic=100 per §6.4). Bounds operator log noise + protects the 409 response body against malicious collision floods. **§5.6 + §6.4 (path-segment typing, deprecation-window mode):** the `{request_id}` path-segment MAY now carry a typed prefix — `int_<coordinator-internal request_id>` for §5.6, `ext_<external_request_id>` for §6.4. Untyped (legacy bare-id) calls remain accepted in v0.4 BUT both handlers MUST emit a `payout_explorer_path_segment_untyped` audit row (severity=WARN, fields: `endpoint, request_id, ts_utc`) to surface the deprecation. **v0.5 (tracked at #245) will reject untyped with `400 session_id_untyped`.** Typed-prefix mode closes the path-segment-overload class properly — pre-v0.3 lookup-order disambiguation is no longer the contract authority. **IMPL:** `phase5-gateway/internal/storage/sqlite/explorer.go::explorerAccountIDsForRequest` gains `LIMIT 11`; gateway 409 handler computes the truncation flag + emits the WARN audit row; gateway + coordinator session-detail handlers parse the typed prefix when present and emit deprecation WARN when untyped. **Tests:** `TestExplorerAccountIDsForRequest_CapAt10WithTruncationFlag`, `TestExplorerSessionDetail_TypedPrefixIsParsedCorrectly`, `TestExplorerSessionDetail_UntypedEmitsDeprecationAudit` pin the new contracts. Three-lane codex audit findings in `specs/SPEC-007-v0-4-audit.md`. |
-| v0.3 | 2026-06-29 | docs+impl (ISS-212) | Composite-PK addendum reflecting the gateway PK schema landed in #196 + the coordinator-side composite reconciliation key landed in #211 (PR #224 / SPEC-002 v1.5.0). **§6.4 (gateway session-detail):** `(account_id, request_id)` is the physical identity for `usage_events`, `quota_reservations`, `concurrency_reservations`, `feedback_events`, and `audit_events`; `request_id` alone is only a logical join key. Optional `?account_id=` disambiguation query parameter; `409 ambiguous_request_id` response with `matched_account_ids[]` computed over ALL FIVE account-keyed session-detail tables (R2: extended from the three reservation/usage tables to include feedback_events and audit_events — buyer-attachable feedback would otherwise cross-pollinate a 200 response). Window-contract split between scoped/unscoped paths; `idx_usage_request` supports the unscoped path. Forbidden-fields block. **§6.1:** endpoint-specific error-exception note covering §6.4's OpenAI-compatible 409 envelope. **§5.6 (coordinator session-detail):** path-segment is the coordinator-internal `request_id` only in v0.3 (path-segment overload deferred to v0.4). Both-or-nothing gateway-proxy rule: the coordinator MUST forward `external_request_id` + `?account_id=` (NOT the internal id) when proxying, and MUST NOT proxy when either field is missing on the resolved row — incomplete-identity rows return `gateway: {"error": {"code": "gateway_identity_unavailable"}}` with `partial=false` and full coordinator-side detail. Unknown coordinator-internal `request_id` returns 404 regardless of gateway data. §14.7.1 added to document the new identity-unavailable failure mode; UI MUST distinguish it from `gateway_unavailable`. **§7.5 (cross-component join keys):** rewritten to split intra-coordinator joins (on internal `request_id`) from cross-service joins (on the composite `(account_id, external_request_id)` ⇔ `(account_id, request_id)`). **AC-7:** updated to seed coordinator rows carrying composite identity, assert gateway proxy uses `external_request_id` + `?account_id=` (not the internal id), exercise the cross-account isolation case (two coordinator rows with the same external_request_id route to different accounts), and exercise the legacy NULL-account "no proxy → gateway_identity_unavailable" sub-case. **IMPL:** `phase5-gateway/internal/storage/sqlite/explorer.go` `explorerAccountIDsForRequest` extended to union all five tables; new regression `TestExplorerSessionDetailAmbiguityExtendedToFeedbackAndAudit` pins the feedback/audit cross-pollination guard. **Paired:** SPEC-007-explorer-design.md §2.8 GAP-closed pointer updated to SPEC-002 v1.5.0 / #211. Three-lane codex audit findings + dispositions in `specs/SPEC-007-v0-3-audit.md`. |
+| v0.5 | 2026-06-30 | docs+impl (ISS-245) | Closes the v0.4 deprecation window per the v0.4 §5.6 + §6.4 commitments. **Trigger:** issue #245's option (2) — operator UI cutover — satisfied by this PR's dashboard.js change (the only first-party operator UI). Telemetry-quiet (14d) and 90-day cutoff triggers did NOT fire — the dashboard cutover IS the cutover. **§5.6 + §6.4 (path-segment typing, break mode):** the `{request_id}` path-segment MUST carry a typed prefix — `int_<coordinator-internal request_id>` for §5.6, `ext_<external_request_id>` for §6.4. Untyped (legacy bare-id) calls are rejected with `400 invalid_request_error` + `code: session_id_untyped`. The v0.4 `payout_explorer_path_segment_untyped` audit/log emit is removed because the path is no longer reachable. **IMPL:** `gateway/internal/router/explorer.go::handleExplorerSessionDetail` and `coordinator/internal/explorer/handlers.go::handleSessionDetail` return 400 when `parseTypedSegment` reports `typed=false` (gateway) or `strings.CutPrefix("int_")` returns `ok=false || stripped==""` (coordinator). `Handler.logPathSegmentUntyped` deleted (no longer reachable). `coordinator/internal/explorer/static/js/dashboard.js` `linkFor` emits `/admin/explorer/sessions/int_${encodeURIComponent(v)}` for both `request_id` columns and `link_target: session:` rows so coordinator-dashboard navigations match the new typed-prefix contract. **Tests:** `TestSessionDetail_UntypedReturns400` + `TestSessionDetail_EmptyIntPrefixReturns400` (coordinator) and `TestExplorerSessionDetail_UntypedReturns400` + `TestExplorerSessionDetail_EmptyExtPrefixReturns400` (gateway) replace the v0.4 deprecation-emit tests. Pre-v0.5 callers that still pass bare ids will receive 400 — operators MUST migrate to typed prefixes (the coordinator dashboard already emits them as of v0.5). |
+| v0.4 | 2026-06-29 | docs+impl (ISS-231) | Closes the v0.3 R2 architect lane deferrals from PR #221. **§6.4 v0.4 audit payload:** when truncation fires the gateway emits a bounded forensic sample (cap `N_forensic=100`, scan probed at `N_forensic+1`) to `audit_events` — NOT an unbounded list (closes R1 SEC HIGH collision-flood DoS; an operator-runbook offline-query is the recovery path when a deeper sample is needed). **R1 audit deferrals** (filed as separate follow-ups, not blocking v0.4): (a) SPEC-007 centralized event table — A future SPEC-007 vN.M+1 should add a §-level event registry analogous to SPEC-016 §7.1 so BetterStack alert filters catch new event names by convention. (b) `payout_explorer_path_segment_untyped` channel asymmetry — gateway emits to audit_events DB rows; coordinator emits to journald JSON via stdlib log. Runbook should reflect both. (c) Near-cap 409 audit — only the truncated 409 path emits an audit row; 2–9 account ambiguities are still visible only via the response. The v0.5 break (#245) is the natural place to revisit. **R4 SEC MEDIUM deferred to #246**: the five session-detail fetch helpers (usage_events / quota_reservations / concurrency_reservations / feedback_events / audit_events) use an optional-predicate `(? = '' OR request_id = ?)` shape so the same prepared statement serves both scoped and unscoped paths. SQLite plans this as `SCAN`. Tracked at #246 (not blocking v0.4 — the ambiguity probe AND scoped-path are now indexed; the unscoped 200 path is auth-gated and not a hot path). **R1 closures absorbed in v0.4:** bounded forensic SELECT at N_forensic=100+1 entries (closes SEC HIGH collision-flood DoS class — the unbounded variant was the wrong primitive); `json.Marshal` for ALL audit/log JSON payloads (closes SEC MEDIUM hand-rolled escape gap — C0 controls and U+2028/U+2029 are now correctly handled); `omitempty` dropped from `MatchedAccountIDsTruncated` DTO so a future direct serialization keeps the field present (closes ARCH LOW); cap=10 documented as a security invariant, not an operator knob (closes ARCH LOW); v0.5 break filed as issue #245 with concrete trigger conditions (closes ARCH MEDIUM-2). **§6.4 (gateway session-detail):** `matched_account_ids` MUST be capped at N=10 entries in the 409 ambiguity response; the SQL UNION carries `LIMIT 11` so the handler detects overflow without inflating the row set. When the underlying union produces >10 distinct account_ids the response MUST include `"matched_account_ids_truncated": true` and the gateway MUST emit an `audit_events` row at WARN with a bounded forensic sample (post-hoc investigation; bound N_forensic=100 per §6.4). Bounds operator log noise + protects the 409 response body against malicious collision floods. **§5.6 + §6.4 (path-segment typing, deprecation-window mode):** the `{request_id}` path-segment MAY now carry a typed prefix — `int_<coordinator-internal request_id>` for §5.6, `ext_<external_request_id>` for §6.4. Untyped (legacy bare-id) calls remain accepted in v0.4 BUT both handlers MUST emit a `payout_explorer_path_segment_untyped` audit row (severity=WARN, fields: `endpoint, request_id, ts_utc`) to surface the deprecation. **v0.5 (tracked at #245) will reject untyped with `400 session_id_untyped`.** Typed-prefix mode closes the path-segment-overload class properly — pre-v0.3 lookup-order disambiguation is no longer the contract authority. **IMPL:** `gateway/internal/storage/sqlite/explorer.go::explorerAccountIDsForRequest` gains `LIMIT 11`; gateway 409 handler computes the truncation flag + emits the WARN audit row; gateway + coordinator session-detail handlers parse the typed prefix when present and emit deprecation WARN when untyped. **Tests:** `TestExplorerAccountIDsForRequest_CapAt10WithTruncationFlag`, `TestExplorerSessionDetail_TypedPrefixIsParsedCorrectly`, `TestExplorerSessionDetail_UntypedEmitsDeprecationAudit` pin the new contracts. Three-lane codex audit findings in `specs/SPEC-007-v0-4-audit.md`. |
+| v0.3 | 2026-06-29 | docs+impl (ISS-212) | Composite-PK addendum reflecting the gateway PK schema landed in #196 + the coordinator-side composite reconciliation key landed in #211 (PR #224 / SPEC-002 v1.5.0). **§6.4 (gateway session-detail):** `(account_id, request_id)` is the physical identity for `usage_events`, `quota_reservations`, `concurrency_reservations`, `feedback_events`, and `audit_events`; `request_id` alone is only a logical join key. Optional `?account_id=` disambiguation query parameter; `409 ambiguous_request_id` response with `matched_account_ids[]` computed over ALL FIVE account-keyed session-detail tables (R2: extended from the three reservation/usage tables to include feedback_events and audit_events — buyer-attachable feedback would otherwise cross-pollinate a 200 response). Window-contract split between scoped/unscoped paths; `idx_usage_request` supports the unscoped path. Forbidden-fields block. **§6.1:** endpoint-specific error-exception note covering §6.4's OpenAI-compatible 409 envelope. **§5.6 (coordinator session-detail):** path-segment is the coordinator-internal `request_id` only in v0.3 (path-segment overload deferred to v0.4). Both-or-nothing gateway-proxy rule: the coordinator MUST forward `external_request_id` + `?account_id=` (NOT the internal id) when proxying, and MUST NOT proxy when either field is missing on the resolved row — incomplete-identity rows return `gateway: {"error": {"code": "gateway_identity_unavailable"}}` with `partial=false` and full coordinator-side detail. Unknown coordinator-internal `request_id` returns 404 regardless of gateway data. §14.7.1 added to document the new identity-unavailable failure mode; UI MUST distinguish it from `gateway_unavailable`. **§7.5 (cross-component join keys):** rewritten to split intra-coordinator joins (on internal `request_id`) from cross-service joins (on the composite `(account_id, external_request_id)` ⇔ `(account_id, request_id)`). **AC-7:** updated to seed coordinator rows carrying composite identity, assert gateway proxy uses `external_request_id` + `?account_id=` (not the internal id), exercise the cross-account isolation case (two coordinator rows with the same external_request_id route to different accounts), and exercise the legacy NULL-account "no proxy → gateway_identity_unavailable" sub-case. **IMPL:** `gateway/internal/storage/sqlite/explorer.go` `explorerAccountIDsForRequest` extended to union all five tables; new regression `TestExplorerSessionDetailAmbiguityExtendedToFeedbackAndAudit` pins the feedback/audit cross-pollination guard. **Paired:** SPEC-007-explorer-design.md §2.8 GAP-closed pointer updated to SPEC-002 v1.5.0 / #211. Three-lane codex audit findings + dispositions in `specs/SPEC-007-v0-3-audit.md`. |
 | triage 2026-06-26 | 2026-06-26 | docs/OPEN_QUESTIONS.md | M-3 through M-12 (deferred-to-v0.3 audit findings) closed as unrecoverable — the underlying audit document was never persisted to the repo and the findings list is not reconstructible from history. If operator-explorer concerns recur, run a fresh audit cycle and number anew. No version bump; no normative change. |
 | v0.2 | 2026-06-01 | operator | resolved B-1 by dropping the explorer bearer env knob and pinning bearer source to `auth.operator_key`; resolved B-2 by making SPEC-005 payout mutation a future payout-rail contract; resolved B-3 with D15 shared gateway admin bearer; resolved M-1 with exact `email` and prefix `email_prefix` semantics; resolved M-2 with per-endpoint window knobs. Deferred to v0.3: M-3 through M-12. Future infra follow-up: coordinator `env:` resolution for `auth.operator_key`. |
 | v0.1 | 2026-06-01 | operator | initial draft against locked decisions D1-D14 |
@@ -71,7 +71,7 @@ Session detail is the per-`request_id` detail view for completed request attempt
 ### 3.6 Buyer directory
 Buyer directory is the gateway-owned list of accounts, identities, API keys, usage, quota, reservations, feedback, and last activity. The coordinator MUST NOT copy buyer tables into coordinator SQLite.
 ### 3.7 Provider directory
-Provider directory is the coordinator-owned list of live providers plus provider token state and ledger-derived economics. Live state comes from `phase4-coordinator/internal/pool/provider.go`. Token state comes from `provider_tokens`. Economics come from SPEC-005 ledger tables.
+Provider directory is the coordinator-owned list of live providers plus provider token state and ledger-derived economics. Live state comes from `coordinator/internal/pool/provider.go`. Token state comes from `provider_tokens`. Economics come from SPEC-005 ledger tables.
 ### 3.8 Ledger view
 Ledger view is the read-only table of `ledger_request_credits` rows joined to `ledger_operator_credits` and related snapshots. Ledger view MUST NOT write ledger rows.
 ### 3.9 Settlement view
@@ -84,7 +84,7 @@ NOT SPEC-007 v0.2. SPEC-007 v0.2 MUST NOT execute the payout-rail consumer contr
 ### 3.10 Health view
 Health view is the read-only snapshot of coordinator health, gateway health, pool health, reconciliation health, capacity state, and reservation drift.
 ### 3.11 Operator bearer
-Operator bearer is the existing coordinator admin bearer used by `/admin/*`. The current coordinator code stores it as `auth.operator_key` in `phase4-coordinator/internal/config/config.go`. The current gateway configuration uses `coordinator.operator_key`, commonly loaded through `env:COORDINATOR_OPERATOR_KEY`, when it calls coordinator admin surfaces. SPEC-007 reuses the coordinator operator bearer for coordinator `/admin/explorer/*`.
+Operator bearer is the existing coordinator admin bearer used by `/admin/*`. The current coordinator code stores it as `auth.operator_key` in `coordinator/internal/config/config.go`. The current gateway configuration uses `coordinator.operator_key`, commonly loaded through `env:COORDINATOR_OPERATOR_KEY`, when it calls coordinator admin surfaces. SPEC-007 reuses the coordinator operator bearer for coordinator `/admin/explorer/*`.
 ### 3.12 Gateway explorer admin auth
 Gateway explorer admin auth is the existing gateway `/admin/*` authorization model. The
 gateway validates `Authorization: Bearer <coordinator.operator_key>` for
@@ -139,34 +139,34 @@ The explorer consists of:
 - Bounded proxy calls from coordinator to gateway.
 ### 4.4 State boundaries
 The coordinator owns:
-- `request_log`, from `phase4-coordinator/internal/requestlog/store.go`.
-- `ledger_request_credits`, from `phase4-coordinator/internal/billing/store.go`.
-- `ledger_operator_credits`, from `phase4-coordinator/internal/billing/store.go`.
-- `ledger_payout_ready`, from `phase4-coordinator/internal/billing/store.go`.
-- `ledger_reconciliation_runs`, from `phase4-coordinator/internal/billing/store.go`.
-- `ledger_config_snapshots`, from `phase4-coordinator/internal/billing/store.go`.
-- `ledger_provider_identity_snapshots`, from `phase4-coordinator/internal/billing/store.go`.
-- `provider_tokens`, from `phase4-coordinator/internal/auth/tokens.go`.
-- Live provider pool state, from `phase4-coordinator/internal/pool/provider.go`.
+- `request_log`, from `coordinator/internal/requestlog/store.go`.
+- `ledger_request_credits`, from `coordinator/internal/billing/store.go`.
+- `ledger_operator_credits`, from `coordinator/internal/billing/store.go`.
+- `ledger_payout_ready`, from `coordinator/internal/billing/store.go`.
+- `ledger_reconciliation_runs`, from `coordinator/internal/billing/store.go`.
+- `ledger_config_snapshots`, from `coordinator/internal/billing/store.go`.
+- `ledger_provider_identity_snapshots`, from `coordinator/internal/billing/store.go`.
+- `provider_tokens`, from `coordinator/internal/auth/tokens.go`.
+- Live provider pool state, from `coordinator/internal/pool/provider.go`.
 The gateway owns:
-- `accounts`, from `phase5-gateway/internal/storage/sqlite/migrate.go`.
-- `account_identities`, from `phase5-gateway/internal/storage/sqlite/migrate.go`.
-- `api_keys`, from `phase5-gateway/internal/storage/sqlite/migrate.go`.
-- `api_key_events`, from `phase5-gateway/internal/storage/sqlite/migrate.go`.
-- `usage_events`, from `phase5-gateway/internal/storage/sqlite/migrate.go`.
-- `quota_reservations`, from `phase5-gateway/internal/storage/sqlite/migrate.go`.
-- `concurrency_reservations`, from `phase5-gateway/internal/storage/sqlite/migrate.go`.
-- `feedback_events`, from `phase5-gateway/internal/storage/sqlite/migrate.go`.
-- `signup_events`, from `phase5-gateway/internal/storage/sqlite/migrate.go`.
-- `demo_session_events`, from `phase5-gateway/internal/storage/sqlite/migrate.go`.
-- `demo_usage_events`, from `phase5-gateway/internal/storage/sqlite/migrate.go`.
-- `audit_events`, from `phase5-gateway/internal/storage/sqlite/migrate.go`.
-- `capacity_signal_events`, from `phase5-gateway/internal/storage/sqlite/migrate.go`.
-- `runtime_config`, from `phase5-gateway/internal/storage/sqlite/migrate.go`.
+- `accounts`, from `gateway/internal/storage/sqlite/migrate.go`.
+- `account_identities`, from `gateway/internal/storage/sqlite/migrate.go`.
+- `api_keys`, from `gateway/internal/storage/sqlite/migrate.go`.
+- `api_key_events`, from `gateway/internal/storage/sqlite/migrate.go`.
+- `usage_events`, from `gateway/internal/storage/sqlite/migrate.go`.
+- `quota_reservations`, from `gateway/internal/storage/sqlite/migrate.go`.
+- `concurrency_reservations`, from `gateway/internal/storage/sqlite/migrate.go`.
+- `feedback_events`, from `gateway/internal/storage/sqlite/migrate.go`.
+- `signup_events`, from `gateway/internal/storage/sqlite/migrate.go`.
+- `demo_session_events`, from `gateway/internal/storage/sqlite/migrate.go`.
+- `demo_usage_events`, from `gateway/internal/storage/sqlite/migrate.go`.
+- `audit_events`, from `gateway/internal/storage/sqlite/migrate.go`.
+- `capacity_signal_events`, from `gateway/internal/storage/sqlite/migrate.go`.
+- `runtime_config`, from `gateway/internal/storage/sqlite/migrate.go`.
 ### 4.5 Coordinator charter preservation
 SPEC-002 defines the coordinator as a router plus billing state owner. SPEC-007 read-only explorer handlers are in charter because they expose existing router, pool, request-log, and billing state to the operator. SPEC-007 MUST NOT add analytics-grade ETL. SPEC-007 MUST NOT add materialized rollups in v1. SPEC-007 MUST NOT add a durable provider-event table in v1. SPEC-007 MUST NOT copy gateway buyer tables into coordinator storage.
 ### 4.6 Static asset surface
-The coordinator MUST serve a small static bundle under `/admin/explorer/`. The bundle MUST be embedded into the coordinator binary with Go `embed.FS`. The current repo already uses `embed.FS` for gateway pages in `phase5-gateway/internal/router/pages.go`. The current coordinator does not yet use `embed.FS` for static pages. SPEC-007 implementation MUST add coordinator-side `embed.FS` for the explorer.
+The coordinator MUST serve a small static bundle under `/admin/explorer/`. The bundle MUST be embedded into the coordinator binary with Go `embed.FS`. The current repo already uses `embed.FS` for gateway pages in `gateway/internal/router/pages.go`. The current coordinator does not yet use `embed.FS` for static pages. SPEC-007 implementation MUST add coordinator-side `embed.FS` for the explorer.
 ### 4.7 Read-only invariant
 Every `/admin/explorer/*` route MUST be side-effect-free. Every `/admin/explorer/*` route MUST use `GET`. Every non-`GET` request to `/admin/explorer/*` MUST return 405 or 404. Explorer handlers MUST NOT call mutating coordinator functions. Explorer handlers MUST NOT call mutating gateway functions. Explorer handlers MUST NOT insert, update, or delete rows. Explorer handlers MUST NOT trigger SPEC-005 reconciliation writes.
 ## 5. Read-only endpoint surface (coordinator)
@@ -200,7 +200,7 @@ Allowed common errors:
 - 502 `gateway_bad_response`.
 - 503 `gateway_unavailable`.
 - 500 `internal_error`.
-The existing coordinator code currently uses both 401-style admin errors in `phase4-coordinator/internal/ws/server.go` and 403-style billing admin errors in `phase4-coordinator/internal/billing/endpoints.go`. SPEC-007 coordinator explorer endpoints MUST use 401 for missing or invalid operator bearer to align browser-facing admin behavior.
+The existing coordinator code currently uses both 401-style admin errors in `coordinator/internal/ws/server.go` and 403-style billing admin errors in `coordinator/internal/billing/endpoints.go`. SPEC-007 coordinator explorer endpoints MUST use 401 for missing or invalid operator bearer to align browser-facing admin behavior.
 ### 5.2 Cursor contract
 For timestamped coordinator tables, cursor order MUST be deterministic.
 The canonical list ordering is:
@@ -293,8 +293,8 @@ Response schema:
 }
 ```
 Underlying coordinator sources:
-- `/poolz` logic from `phase4-coordinator/internal/ws/server.go`.
-- Live provider fields from `phase4-coordinator/internal/pool/provider.go`.
+- `/poolz` logic from `coordinator/internal/ws/server.go`.
+- Live provider fields from `coordinator/internal/pool/provider.go`.
 - `request_log`.
 - `ledger_request_credits`.
 - `ledger_operator_credits`.
@@ -436,7 +436,7 @@ Identity model (v0.5 — #245):
   endpoint (§6.4) under `ext_<external_request_id>` +
   `?account_id=`. The coordinator-side dashboard emits
   `int_`-prefixed URLs by construction (see
-  `phase4-coordinator/internal/explorer/static/js/dashboard.js`
+  `coordinator/internal/explorer/static/js/dashboard.js`
   `linkFor`).
 - For gateway proxy to `GET /admin/explorer/sessions/...` on the
   gateway, the coordinator MUST proxy ONLY when the resolved row
@@ -713,7 +713,7 @@ lists every entry's model, primary and further members alike, as the
 `/poolz` summary does; its provider counts and `slots_free`/`slots_total`
 stay per provider session.
 Underlying coordinator sources:
-- Live pool registry from `phase4-coordinator/internal/pool/provider.go`.
+- Live pool registry from `coordinator/internal/pool/provider.go`.
 - `provider_tokens`.
 - `ledger_request_credits`.
 - `ledger_payout_ready`.
@@ -2249,7 +2249,7 @@ management, a future coordinator config-resolver work item MUST add that behavio
 outside SPEC-007.
 ### 10.2 Gateway bearer
 The gateway `/admin/explorer/*` routes MUST authenticate the caller with the same
-bearer model used by the rest of `phase5-gateway/internal/router/server.go` `/admin/*`
+bearer model used by the rest of `gateway/internal/router/server.go` `/admin/*`
 routes: `Authorization: Bearer <coordinator.operator_key>`. No distinct gateway-only
 secret is introduced in v0.2.
 ### 10.3 Browser token handling
@@ -2271,12 +2271,12 @@ SPEC-007 v1 does not defend against:
 ## 11. Static asset surface
 ### 11.1 Repo location
 Explorer static assets MUST live under:
-- `phase4-coordinator/internal/explorer/static/`.
+- `coordinator/internal/explorer/static/`.
 The coordinator HTTP handlers SHOULD live under:
-- `phase4-coordinator/internal/explorer/`.
+- `coordinator/internal/explorer/`.
 The implementation MAY choose a nearby package path if it keeps the same ownership boundary and imports no frontend framework.
 ### 11.2 Embedding
-The coordinator MUST embed assets with Go `embed.FS`. The pattern SHOULD follow the gateway `embed.FS` usage in `phase5-gateway/internal/router/pages.go`.
+The coordinator MUST embed assets with Go `embed.FS`. The pattern SHOULD follow the gateway `embed.FS` usage in `gateway/internal/router/pages.go`.
 The coordinator MUST serve:
 - `/admin/explorer/`.
 - `/admin/explorer/index.html`.
@@ -2910,7 +2910,7 @@ SPEC-007 v1 does not cover USDC balance tracking because current repo storage co
 internal credits and nullable future payout fields, not a USDC balance table.
 - Coordinator `env:` value resolution for `auth.operator_key`. SPEC-007 v0.2 does not
   require it; a future infra ticket will add it to
-  `phase4-coordinator/internal/config/config.go` mirroring the existing gateway pattern.
+  `coordinator/internal/config/config.go` mirroring the existing gateway pattern.
 - Migrating gateway `/admin/*` routes to a gateway-side bearer distinct from the
   coordinator operator key. A future spec MAY introduce that separation across all
   gateway admin endpoints; SPEC-007 v0.2 reuses the existing shared-key model.

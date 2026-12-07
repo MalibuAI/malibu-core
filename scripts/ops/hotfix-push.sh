@@ -110,15 +110,15 @@ WIRING = ["python3 scripts/check-test-wiring.py"]
 
 # AGENTS.md "Git Workflow": these need a PR. fnmatch's * also crosses "/".
 PR_ONLY = [
-    ("phase4-coordinator/*.go", "coordinator Go code"),
-    ("phase4-coordinator/go.mod", "coordinator Go module"),
-    ("phase4-coordinator/go.sum", "coordinator Go module"),
-    ("phase5-gateway/*.go", "gateway Go code"),
-    ("phase5-gateway/go.mod", "gateway Go module"),
-    ("phase5-gateway/go.sum", "gateway Go module"),
-    ("phase7-verify/*.go", "verify Go code"),
-    ("phase7-verify/go.mod", "verify Go module"),
-    ("phase7-verify/go.sum", "verify Go module"),
+    ("coordinator/*.go", "coordinator Go code"),
+    ("coordinator/go.mod", "coordinator Go module"),
+    ("coordinator/go.sum", "coordinator Go module"),
+    ("gateway/*.go", "gateway Go code"),
+    ("gateway/go.mod", "gateway Go module"),
+    ("gateway/go.sum", "gateway Go module"),
+    ("verify/*.go", "verify Go code"),
+    ("verify/go.mod", "verify Go module"),
+    ("verify/go.sum", "verify Go module"),
     ("relayblind/*.go", "relayblind Go code"),
     ("relayblind/go.mod", "relayblind Go module"),
     ("*coordinator.yaml", "coordinator.yaml"),
@@ -194,7 +194,7 @@ for test in OPS_TESTS + list(tests):
         refusals.append((rel, "test file name: " + CANNOT_CARRY + "; rename it"))
 
 for path in paths:
-    go_test = re.fullmatch(r"(phase4-coordinator|phase5-gateway|phase7-verify)/(?:(.+)/)?[^/]+_test\.go", path)
+    go_test = re.fullmatch(r"(coordinator|gateway|verify)/(?:(.+)/)?[^/]+_test\.go", path)
     if not go_test and path not in PR_EXCEPT:
         why = next((w for pat, w in PR_ONLY if fnmatch.fnmatch(path, pat)), None)
         if why:

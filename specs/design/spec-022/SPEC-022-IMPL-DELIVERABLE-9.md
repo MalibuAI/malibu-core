@@ -60,11 +60,11 @@ route-snapshot rows:
 Validated with:
 
 ```bash
-cd phase4-coordinator && go test -count=1 ./internal/billing -run 'TestSPEC022PayableCreditGate|TestSettlement_Idempotency|TestSettlement_RollsForwardBelowThresholdCredits|TestBillingSummary|TestProvider'
-cd phase4-coordinator && go test -count=1 ./internal/billing -run 'TestSPEC022PayoutClaim'
-cd phase4-coordinator && go test -count=1 ./internal/billing
-cd phase4-coordinator && go test -count=1 ./...
-cd phase5-gateway && go test -count=1 ./...
+cd coordinator && go test -count=1 ./internal/billing -run 'TestSPEC022PayableCreditGate|TestSettlement_Idempotency|TestSettlement_RollsForwardBelowThresholdCredits|TestBillingSummary|TestProvider'
+cd coordinator && go test -count=1 ./internal/billing -run 'TestSPEC022PayoutClaim'
+cd coordinator && go test -count=1 ./internal/billing
+cd coordinator && go test -count=1 ./...
+cd gateway && go test -count=1 ./...
 ```
 
 ## Remaining gap

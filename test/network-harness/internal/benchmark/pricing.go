@@ -248,7 +248,7 @@ type coordRateCardEntry struct {
 //
 // The math mirrors `billing/formula.go` (gross credits) + `stats/rollup`
 // (credits → USD). When yaml omits a field, the canonical coord defaults
-// from `phase4-coordinator/internal/config/config.go:528-537` apply,
+// from `coordinator/internal/config/config.go:528-537` apply,
 // so the manifest matches what coord would actually settle against.
 //
 // When the yaml has no `rate_card` map at all, the loader synthesizes a
@@ -267,7 +267,7 @@ func parseCoordConfig(source string, data []byte) (*Pricing, error) {
 	}
 
 	// Apply coord defaults to any unset fields. See
-	// phase4-coordinator/internal/config/config.go Default() (~line 528).
+	// coordinator/internal/config/config.go Default() (~line 528).
 	multiplier := cfg.Rewards.GlobalMultiplier
 	if multiplier == 0 {
 		multiplier = 1.0
@@ -320,7 +320,7 @@ func parseCoordConfig(source string, data []byte) (*Pricing, error) {
 // EarningsForUnknownModelDefault returns the per-1k USD price the
 // loader applies for a model not explicitly listed in the rate_card,
 // using the "default" entry if present. This mirrors coord's RateFor
-// fallback behavior (phase4-coordinator/internal/billing/formula.go:34)
+// fallback behavior (coordinator/internal/billing/formula.go:34)
 // so unknown-to-the-manifest models in benchmark results still earn
 // the correct USD instead of contributing zero.
 func (p *Pricing) defaultEntry() (ModelPrice, bool) {

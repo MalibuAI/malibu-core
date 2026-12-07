@@ -134,7 +134,7 @@ All other FR-B9 columns are unchanged.
 
 Coordinators MUST apply length and control-character bounds to the
 inbound header before storage. A reference normalization (see
-`sanitizeExternalRequestID` in `phase4-coordinator/internal/buyer/server.go`):
+`sanitizeExternalRequestID` in `coordinator/internal/buyer/server.go`):
 
 - TrimSpace the inbound value.
 - Reject (treat as absent) if empty or > 128 bytes.
@@ -279,7 +279,7 @@ harness assertions from relying on the wrong tie-break shape.
 
 **Status:** CLEANUP within SPEC-002 scope.
 
-`phase4-coordinator/internal/buyer/server.go` emits **two distinct
+`coordinator/internal/buyer/server.go` emits **two distinct
 codes** for the same 503 conceptual case:
 
 - `no_provider_available` (matches FR-B4) at lines 3122, 3183,

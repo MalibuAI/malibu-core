@@ -18,7 +18,7 @@ Each AC was re-verified against the locked codebase by:
    `/tmp/ac-sweep-v.out`.
 3. For AC-8 / AC-3-nginx-tier / AC-15-nginx-redaction, also running
    the behavior shell script
-   `phase4-coordinator/dist/test/check_nginx_stats_test.sh`.
+   `coordinator/dist/test/check_nginx_stats_test.sh`.
 
 The convergence record's prior AC table cited a mix of correct names,
 typo-variants, and aspirational names; this sweep stamps the **actual**
@@ -74,7 +74,7 @@ in this same commit (Option A — reconcile now):
 
 ### Finding 1 — nginx behavior smoke is not wired into CI
 
-`phase4-coordinator/dist/test/check_nginx_stats_test.sh` is the
+`coordinator/dist/test/check_nginx_stats_test.sh` is the
 authoritative behavior smoke for AC-8 / AC-3-nginx-tier /
 AC-15-nginx-redaction. The script's own header comment claims
 *"CI runs this test in the `coordinator-nginx-integration` job"*, but a
@@ -88,7 +88,7 @@ Step 4.B "locked"; any nginx-config change between Step 4.B and now
 could have regressed AC-8 silently.
 
 **Disposition**: Tracked for follow-up — a new CI job needs to invoke
-`bash phase4-coordinator/dist/test/check_nginx_stats_test.sh`. The
+`bash coordinator/dist/test/check_nginx_stats_test.sh`. The
 job requires a Docker daemon available to the runner (same
 prerequisite as the `coordinator-integration` job already does).
 
@@ -102,7 +102,7 @@ enabled fails immediately: `docker port $CID 18080` emits TWO lines
 curl silently fails on every behavior assertion.
 
 **Fix landed (this commit)**:
-`phase4-coordinator/dist/test/check_nginx_stats_test.sh` —
+`coordinator/dist/test/check_nginx_stats_test.sh` —
 `HOST_PORT=$(docker port "$NGINX_CID" 18080 | head -1 | sed 's/^.*://')`.
 
 This is purely a test-harness fix; it does not change any production
@@ -115,7 +115,7 @@ fails: 1 of 60 anonymous `/v1/stats/overview` requests succeeds; the
 other 59 receive 429 immediately.
 
 Root cause:
-`phase4-coordinator/dist/nginx-snippets/stats-shared.conf:31-33`
+`coordinator/dist/nginx-snippets/stats-shared.conf:31-33`
 declares the zones as
 
     limit_req_zone $public_rl_key zone=stats_overview:10m    rate=60r/m;
@@ -157,7 +157,7 @@ point here.
 
 ### Go integration suite
 
-    cd phase4-coordinator
+    cd coordinator
     go test -tags=integration -count=1 -timeout 15m -v \
       -run 'TestAC[0-9]+_|TestStep4C_|TestForbidigoOSExitRule|TestLabelHygiene|TestAC16ForbiddenImportFails' \
       ./internal/stats/... ./cmd/coordinator/...
@@ -178,13 +178,13 @@ Result: every `TestACN_*` PASSES. Full transcript at
 
 ### Default test suite
 
-    cd phase4-coordinator && go test -count=1 ./...
+    cd coordinator && go test -count=1 ./...
 
 Result: all packages PASS (no Docker required).
 
 ### nginx behavior smoke
 
-    bash phase4-coordinator/dist/test/check_nginx_stats_test.sh
+    bash coordinator/dist/test/check_nginx_stats_test.sh
 
 Result: `nginx -t` PASSES; AC-8 / AC-3-nginx-tier / AC-15-nginx
 behavior FAILS per Findings 1 + 3 above. The fix in Finding 2

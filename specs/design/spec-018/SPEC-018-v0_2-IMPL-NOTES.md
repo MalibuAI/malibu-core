@@ -126,7 +126,7 @@ Full operator runbook at `docs/operations/spec-018-v0.2-deploy.md`.
   `PromptCanonicalizerTests.swift`, `OutputCanonicalizerTests.swift`,
   `PromptOutputCanonicalizerParityTests.swift`, `HTTPServerReceiptTests.swift`,
   `InferenceRelayTests.swift`, `HTTPServerSwapTests.swift`
-- Go coordinator streaming/request tests: `phase4-coordinator/internal/buyer/multi_turn_test.go`,
+- Go coordinator streaming/request tests: `coordinator/internal/buyer/multi_turn_test.go`,
   `streaming_test.go`, `streaming_timing.go`, `streaming_timing_test.go`
 - AC-23s streaming forward-compat: `test/integration/run-ac23s.sh`
 - AC-25a Cline harness: `test/integration/cline_session/run-cline-session.sh`,
@@ -142,7 +142,7 @@ Full operator runbook at `docs/operations/spec-018-v0.2-deploy.md`.
 ## Money-path trace evidence
 
 - WS streaming final-close failure writes terminal SSE error and marks
-  `FaultBreakerQualifying`: `phase4-coordinator/internal/buyer/server.go:2254`
+  `FaultBreakerQualifying`: `coordinator/internal/buyer/server.go:2254`
 - WS streaming provider error/disconnect/timeout after commit returns
   `FaultBreakerQualifying`: `server.go:2266`, `:2287`, `:2301`, `:2324`
 - Direct HTTP streaming pre-commit malformed/cap/timeout/disconnect paths
@@ -150,9 +150,9 @@ Full operator runbook at `docs/operations/spec-018-v0.2-deploy.md`.
 - Direct HTTP streaming post-incremental-open malformed/final-close/transport
   failure paths mark `FaultBreakerQualifying`: `server.go:2528`, `:2551`, `:2572`
 - Billing formula returns zero provider credits on `FaultBreakerQualifying`:
-  `phase4-coordinator/internal/billing/formula.go:112`
+  `coordinator/internal/billing/formula.go:112`
 - Billing recorder carries the fault flag into hot-path settlement input:
-  `phase4-coordinator/internal/buyer/billing_recorder.go:181`
+  `coordinator/internal/buyer/billing_recorder.go:181`
 
 ## Interpretation calls
 
@@ -211,7 +211,7 @@ Full operator runbook at `docs/operations/spec-018-v0.2-deploy.md`.
 cd phase3-binary && swift test
 
 # Go tests (coordinator multi-turn + streaming downgrade + timing)
-cd ../phase4-coordinator && go vet ./... && go test -count=1 ./internal/buyer
+cd ../coordinator && go vet ./... && go test -count=1 ./internal/buyer
 
 # AC-23s streaming forward-compat regression (openai==2.44.0)
 cd ../test/integration && ./run-ac23s.sh
@@ -229,13 +229,13 @@ cd ../../.. && git diff --check
 Smoke at commit `23266e7`:
 
 - phase3-binary: 576 swift tests, 0 failures, 7 skipped (~37.5s)
-- phase4-coordinator: ok internal/buyer in ~2.7s + go vet clean
+- coordinator: ok internal/buyer in ~2.7s + go vet clean
 
 Smoke after r1 absorption (manual completion):
 
 - phase3-binary: swift test PASS (StreamChunk refactor green; HTTPServerSwapTests
   + InferenceRelayTests fakes updated to match new protocol signature)
-- phase4-coordinator: ok internal/buyer + go vet clean
+- coordinator: ok internal/buyer + go vet clean
 
 ## Audit trail
 

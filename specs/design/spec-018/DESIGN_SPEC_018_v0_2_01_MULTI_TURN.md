@@ -11,7 +11,7 @@ You are designing **SPEC-018 v0.2**, building on locked **SPEC-018 v0.1.5** (`sp
 - §10c buyer-consent header override semantics for fail-closed registry decisions
 - §2.3 sorted-keys recursive canonicalization (SPEC-015 v0.3 receipts binding)
 - §8.4 commit-worthy validator DoS bounds (32 depth / 256 KiB)
-- Money-path: malformed pre-commit tool deltas → HTTP 502 + `FaultBreakerQualifying` → zero provider credits (`phase4-coordinator/internal/buyer/billing_recorder.go:176` + `formula.go:112`)
+- Money-path: malformed pre-commit tool deltas → HTTP 502 + `FaultBreakerQualifying` → zero provider credits (`coordinator/internal/buyer/billing_recorder.go:176` + `formula.go:112`)
 
 ## This deliverable: §10a #1 — multi-turn provider acceptance (closes AC-14)
 

@@ -461,7 +461,7 @@ func raceCoordinatorBinary(t *testing.T) string {
 		}
 		raceCoordinatorPath = filepath.Join(filepath.Dir(coordinatorBin), "coordinator-race")
 		cmd := exec.Command("go", "build", "-race", "-o", raceCoordinatorPath, "./cmd/coordinator")
-		cmd.Dir = filepath.Join(repoRoot, "phase4-coordinator")
+		cmd.Dir = filepath.Join(repoRoot, "coordinator")
 		cmd.Env = append(os.Environ(), "CGO_ENABLED=1")
 		out, err := cmd.CombinedOutput()
 		if err != nil {

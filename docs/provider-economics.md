@@ -15,7 +15,7 @@ can change as Macs sleep, wake, or disconnect from the network").
 ### Credit formula
 
 Every request that reaches your Mac produces a `BilledRow` computed by
-`ComputeCredits` in `phase4-coordinator/internal/billing/formula.go:86-175`.
+`ComputeCredits` in `coordinator/internal/billing/formula.go:86-175`.
 The formula in steps:
 
 ```
@@ -39,7 +39,7 @@ Constants (same file, lines 5-16):
 | `providerShareDenom` | 10,000 | Basis-points denominator |
 | `maxBillableTokens` | 10,000,000 | Per-field overflow guard |
 
-**Default rate card** (`phase4-coordinator/internal/config/config.go:328-333`):
+**Default rate card** (`coordinator/internal/config/config.go:328-333`):
 
 | Token type | Rate |
 |---|---|
@@ -92,7 +92,7 @@ providerCredits   = 9,000,000 ÷ 10,000 = 900 credits (exact)
 ## 2. What is the default provider share?
 
 **Default: 0.90 (90%).** Config field: `rewards.provider_share`
-(`phase4-coordinator/internal/config/config.go:327`).
+(`coordinator/internal/config/config.go:327`).
 
 Internally this is converted to basis points:
 `providerShareBps = round(0.90 × 10,000) = 9,000 bps`
@@ -109,7 +109,7 @@ from the live config snapshot (see §4).
 ### Minimum payout threshold
 
 Config field: `settlement.min_payout_credits`
-(`phase4-coordinator/internal/config/config.go:337`).
+(`coordinator/internal/config/config.go:337`).
 
 Default: **500,000 credits.**
 
@@ -240,7 +240,7 @@ lost.
 
 The coordinator liveness monitor tracks the time since the last inbound frame
 from each provider. The config field is `pool.heartbeat_miss_threshold_s`
-(`phase4-coordinator/internal/config/config.go:53`, `HeartbeatMissThresholdS`).
+(`coordinator/internal/config/config.go:53`, `HeartbeatMissThresholdS`).
 
 Default: **90 seconds** (`config.go:242`).
 

@@ -370,7 +370,7 @@ func TestInternalBearerWrongTokenRejected(t *testing.T) {
 // /internal/routing is rejected. Together with the wrong-token and
 // right-token scenarios this gives full BOTH-BRANCH coverage of the
 // internalBearerAuthorized gate at the audit-cited file/line
-// (phase4-coordinator/internal/buyer/server.go:2785).
+// (coordinator/internal/buyer/server.go:2785).
 func TestInternalBearerNoAuthRejected(t *testing.T) {
 	s := newScenario(t, scenarioOpts{skipProvider: true})
 
@@ -502,7 +502,7 @@ func TestInternalBearerOperatorKeyRejectedPostCutover(t *testing.T) {
 // index 0 (buyer/server.go:2546-2548), which is what happens with our
 // equal-metric fake providers under deterministic routing. sticky_miss_not_found
 // on the FIRST request is the faithful signal. sticky's POSITIONAL
-// effect is exercised by phase4-coordinator/internal/buyer/server_test.go
+// effect is exercised by coordinator/internal/buyer/server_test.go
 // (e.g. TestStickyAffinityDoesNotOverrideOutsideObjectiveEpsilon).
 func TestStickyHeaderForwardedToCoordinator(t *testing.T) {
 	s := newScenario(t, scenarioOpts{
@@ -614,9 +614,9 @@ func TestStickyHeaderForwardedToCoordinator(t *testing.T) {
 // TestGatewayOperatorKeyFallbackEndToEnd previously pinned the gateway
 // upstream falling back to operator_key when coordinator.service_token
 // was empty. With the legacy fallback removed:
-//   - phase5-gateway/internal/config/config.go Validate() now REJECTS an
+//   - gateway/internal/config/config.go Validate() now REJECTS an
 //     empty coordinator.service_token (the gateway can't even boot).
-//   - phase4-coordinator/internal/auth/tokens.go GatewayInternalBearerMatches
+//   - coordinator/internal/auth/tokens.go GatewayInternalBearerMatches
 //     only accepts gateway_service_token (the operator_key fallback path
 //     is gone).
 // The post-cutover reject contract is locked in by

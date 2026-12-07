@@ -1,7 +1,7 @@
 {
   "id": "provider-onboarding",
   "name": "Provider Registration, Token Lifecycle & Pool Admission",
-  "spec_version": "1.0.0",
+  "spec_version": "1.0.1",
   "description": "Models provider token minting (at most one active token per provider_id), WS admission into pool, trust tier promotion/rejection, and custody sweep kick on revocation.",
   "db_state_mapping": {
     "token_state": "auth.sqlite:provider_tokens (none | active | revoked)",
@@ -9,9 +9,22 @@
     "trust_tier": "pool.Registry:tier (none | provisional | trusted | rejected)"
   },
   "variables": {
-    "token_state": ["none", "active", "revoked"],
-    "pool_state": ["offline", "ready", "draining"],
-    "trust_tier": ["none", "provisional", "trusted", "rejected"]
+    "token_state": [
+      "none",
+      "active",
+      "revoked"
+    ],
+    "pool_state": [
+      "offline",
+      "ready",
+      "draining"
+    ],
+    "trust_tier": [
+      "none",
+      "provisional",
+      "trusted",
+      "rejected"
+    ]
   },
   "initial": {
     "token_state": "none",

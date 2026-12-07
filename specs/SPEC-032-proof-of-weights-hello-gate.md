@@ -452,7 +452,7 @@ non-earning status is doubly enforced.
 `SPEC-032-R004`).** The sandbox above is unchanged. A loopback hello is admitted
 `admission_sandboxed`, is route-excluded for global traffic, is never globally
 buyer-serving, and receives no newly minted durable provider credentials; this FR's
-hello-time evaluation is unchanged (`phase4-coordinator/internal/ws/server.go:3535`).
+hello-time evaluation is unchanged (`coordinator/internal/ws/server.go:3535`).
 The one exception is route-time and pool-scoped. SPEC-042 pool routing MAY select a
 sandboxed loopback session for a request whose route carries a `pool_id`, but only when
 every condition of the SPEC-042-R004 runtime-allowlist predicate holds and, as
@@ -490,7 +490,7 @@ outside this exact match stays hard-closed everywhere. The FR-HG3/FR-HG7 hardwar
 ceiling for catalog MLX models is not evaluated for the external runtime; slot and
 capacity accounting follow SPEC-002 as for any selected provider. Current state: routing
 excludes every `admission_sandboxed` session (`Provider.RoutingEligible`,
-`phase4-coordinator/internal/pool/provider.go`); the pool path is the #1690 M4 slice.
+`coordinator/internal/pool/provider.go`); the pool path is the #1690 M4 slice.
 
 ## Part B — OPoI / proof-of-weights honesty
 

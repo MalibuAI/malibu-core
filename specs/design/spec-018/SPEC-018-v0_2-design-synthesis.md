@@ -98,7 +98,7 @@ Verified (codex #1): `PromptCanonicalizer.swift:5` already canonicalizes `messag
 | Assistant-history `function.arguments` > **1 MiB** | HTTP 413 `tool_call_arguments_too_large` (aligned to #7 response-side cap) |
 | `role:"tool"` content > 256 KiB | HTTP 413 `tool_result_too_large` |
 
-**Coordinator** must mirror these early at `phase4-coordinator/internal/buyer/server.go:3089`. Existing coordinator request structs already preserve `tool_call_id` and `tool_calls` at `:1234`. (No coordinator data-model changes needed; only validation additions.)
+**Coordinator** must mirror these early at `coordinator/internal/buyer/server.go:3089`. Existing coordinator request structs already preserve `tool_call_id` and `tool_calls` at `:1234`. (No coordinator data-model changes needed; only validation additions.)
 
 ### Cross-cutting: provider-output malformed deltas remain provider faults
 
@@ -256,7 +256,7 @@ If final-close validator fails AFTER any tool-call delta was emitted to the buye
 
 ### Coordinator pass-through paths to update
 
-- WS streaming relay: `phase4-coordinator/internal/buyer/server.go:2119` (`forwardWSStreaming`)
+- WS streaming relay: `coordinator/internal/buyer/server.go:2119` (`forwardWSStreaming`)
 - Direct HTTP streaming: `:2279` (`forwardStreaming`)
 - **Current tool delta validator at `:2674` requires complete valid JSON-object arguments** — INCOMPATIBLE with OpenAI incremental fragments. Must be replaced with the split incremental-open + final-close validator pair.
 

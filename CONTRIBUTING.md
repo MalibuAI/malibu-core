@@ -18,8 +18,8 @@ Do not add new dependencies without discussing them in an issue first.
 ```bash
 make build-linux
 cd phase3-binary && swift build
-cd phase4-coordinator && go build ./...
-cd phase5-gateway && go build ./...
+cd coordinator && go build ./...
+cd gateway && go build ./...
 ```
 
 ## Test
@@ -41,8 +41,8 @@ cd phase3-binary && swift test
 Single tests:
 
 ```bash
-cd phase4-coordinator && go test ./internal/billing -run TestName
-cd phase5-gateway && go test ./internal/router -run TestName
+cd coordinator && go test ./internal/billing -run TestName
+cd gateway && go test ./internal/router -run TestName
 cd test/integration && go test -run TestName -race -count=1
 cd phase3-binary && swift test --filter TestName
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest scripts.tests.test_upstream_watch
@@ -93,8 +93,8 @@ python3 scripts/check_spec_governance.py --base-ref origin/main
   domains, arbitration verdicts (`CODE_BUG`, `SPEC_BUG`, `DECISION_REQUIRED`,
   `DUPLICATE_AUTHORITY`, `UNKNOWN`), tests, and journeys (or
   `"not-required"`).
-- Changes under `phase4-coordinator/internal/{billing,buyer,auth,requestlog}/`
-  and `phase5-gateway/internal/{router,auth}/` need careful tests and review.
+- Changes under `coordinator/internal/{billing,buyer,auth,requestlog}/`
+  and `gateway/internal/{router,auth}/` need careful tests and review.
 
 ## Security
 

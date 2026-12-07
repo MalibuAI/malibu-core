@@ -53,14 +53,14 @@ buyer money path for non-streaming chat completions:
 Validated with:
 
 ```bash
-cd phase5-gateway && go test -count=1 ./internal/router -run 'TestSPEC022GatewaySettlementOutcomeControlsBuyerDebit|TestProviderAttributionHeadersEmitted|TestProviderPinningHeadersStripped'
-cd phase5-gateway && go test -count=1 ./internal/router -run 'TestSPEC022GatewayProviderErrorFinalityHoldsBuyerDebit|TestSPEC022GatewaySettlementOutcomeControlsBuyerDebit'
-cd phase4-coordinator && go test -count=1 ./internal/billing -run 'TestVerifiedModelSettlementModeDefaultsObserve'
-cd phase4-coordinator && go test -count=1 ./internal/buyer -run 'TestWSTunneledNonStreamingEmitsInternalSettlementHeaders|TestRouteSnapshotsPersistBeforeDispatchAndRetryAttempts|TestSettlementOutputDoesNotUseV04ReceiptTerminalTimestamp'
-cd phase4-coordinator && go test -count=1 ./internal/buyer -run 'TestRouteSnapshot|TestSettlement|TestHTTPForwardingStrips'
-cd phase4-coordinator && go test -count=1 ./internal/buyer -run 'TestSettlementOutputDoesNotUseV04ReceiptTerminalTimestamp|TestRouteSnapshot|TestSettlement|TestHTTPForwardingStrips'
-cd phase4-coordinator && go test -count=1 ./...
-cd phase5-gateway && go test -count=1 ./...
+cd gateway && go test -count=1 ./internal/router -run 'TestSPEC022GatewaySettlementOutcomeControlsBuyerDebit|TestProviderAttributionHeadersEmitted|TestProviderPinningHeadersStripped'
+cd gateway && go test -count=1 ./internal/router -run 'TestSPEC022GatewayProviderErrorFinalityHoldsBuyerDebit|TestSPEC022GatewaySettlementOutcomeControlsBuyerDebit'
+cd coordinator && go test -count=1 ./internal/billing -run 'TestVerifiedModelSettlementModeDefaultsObserve'
+cd coordinator && go test -count=1 ./internal/buyer -run 'TestWSTunneledNonStreamingEmitsInternalSettlementHeaders|TestRouteSnapshotsPersistBeforeDispatchAndRetryAttempts|TestSettlementOutputDoesNotUseV04ReceiptTerminalTimestamp'
+cd coordinator && go test -count=1 ./internal/buyer -run 'TestRouteSnapshot|TestSettlement|TestHTTPForwardingStrips'
+cd coordinator && go test -count=1 ./internal/buyer -run 'TestSettlementOutputDoesNotUseV04ReceiptTerminalTimestamp|TestRouteSnapshot|TestSettlement|TestHTTPForwardingStrips'
+cd coordinator && go test -count=1 ./...
+cd gateway && go test -count=1 ./...
 ```
 
 ## Remaining gap

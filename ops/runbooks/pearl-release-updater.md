@@ -706,8 +706,8 @@ neither binary can report a target schema without migrating a database. So the
 evidence is a signed release-metadata field instead:
 `database_schema_fingerprint`. Both release workflows compute it with
 `scripts/pearl-database-schema-fingerprint.py` from the release commit. It is a
-sha256 over every tracked non-test file under `phase4-coordinator/` and
-`phase5-gateway/`: Go source, embedded assets, `.sql` files, and both modules'
+sha256 over every tracked non-test file under `coordinator/` and
+`gateway/`: Go source, embedded assets, `.sql` files, and both modules'
 `go.mod`/`go.sum`. Equal fingerprints mean the server source is byte-identical,
 so the candidate cannot persist anything the installed release would not. In
 practice the copy is skipped for releases that change only the provider app,

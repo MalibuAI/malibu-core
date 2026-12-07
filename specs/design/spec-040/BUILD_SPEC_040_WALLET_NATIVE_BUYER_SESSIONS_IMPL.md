@@ -38,7 +38,7 @@ Ship a default-off gateway wallet-session rail that lets an existing gateway acc
 
    Implement one `BEGIN IMMEDIATE` or stronger inference-admission primitive that validates session/account state, request signature preconditions, model allowlist, per-request cap, total session exposure, replay state, account quota, and inserts both account and session reservations atomically. Implement one serialized metadata-admission primitive that atomically validates session state, request signature preconditions, replay state, metadata rate limits, and hard replay row/byte ceilings before inserting metadata replay rows. Implement a dispatch-fence primitive that rechecks revocation/expiry/account state and moves replay state from `claimed` to `dispatch_armed` immediately before coordinator dispatch after provisional recovery arming succeeds. Implement idempotent finalize/settle/refund/hold/quarantine/stale-held transitions for both reservations.
 
-3. Add `phase5-gateway/internal/auth` wallet proof and request-signature verification:
+3. Add `gateway/internal/auth` wallet proof and request-signature verification:
    - RFC 8785/JCS canonical proof bytes and request bytes;
    - closed schemas and duplicate JSON field rejection before canonicalization;
    - canonical unpadded base64url validation by decode-and-reencode comparison;

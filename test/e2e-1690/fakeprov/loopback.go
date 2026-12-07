@@ -7,12 +7,12 @@ package main
 //   - a durable provider admission key (Ed25519 seed file) enrolled through
 //     the v2 auth identity signature (provider_admission_public_key in the
 //     initial frame; identity_signature over the JCS tuple in the proof,
-//     phase4-coordinator/internal/ws/identity_signature.go);
+//     coordinator/internal/ws/identity_signature.go);
 //   - runtime_source + a GGUF model identity (macprovider.gguf-file.v1) in
 //     the hello, state_update and heartbeats;
 //   - `fakeprov offer`: the signed model-admission offer
 //     (POST /v1/provider/model-admission/offers, canonicalMap in
-//     phase4-coordinator/internal/ws/model_admission.go) that binds the
+//     coordinator/internal/ws/model_admission.go) that binds the
 //     runtime class the coordinator derives (SPEC-042-R004).
 // The receipt is the unchanged v0.4 tuple; its model_hash is the GGUF hash.
 

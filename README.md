@@ -10,12 +10,12 @@ Provider Node / Engine
         |
         | outbound WebSocket
         v
-phase4-coordinator
+coordinator
   provider pool, routing, billing ledger, payouts, trust pools, stats
         |
         | internal buyer API
         v
-phase5-gateway
+gateway
   API keys, quotas, OpenAI-compatible /v1 surface
         |
         +--> https://api.malibu.tech/v1
@@ -26,9 +26,9 @@ phase5-gateway
 
 | Path | Purpose |
 |---|---|
-| [`phase4-coordinator/`](phase4-coordinator/) | Go coordinator: provider pool, routing, billing ledger, payouts, auth, operator APIs |
-| [`phase5-gateway/`](phase5-gateway/) | Go buyer gateway: API keys, quotas, OpenAI-compatible `/v1` surface |
-| [`phase7-verify/`](phase7-verify/) | Standalone receipt verifier CLI and schemas |
+| [`coordinator/`](coordinator/) | Go coordinator: provider pool, routing, billing ledger, payouts, auth, operator APIs |
+| [`gateway/`](gateway/) | Go buyer gateway: API keys, quotas, OpenAI-compatible `/v1` surface |
+| [`verify/`](verify/) | Standalone receipt verifier CLI and schemas |
 | [`relayblind/`](relayblind/) | Shared Go protocol module for relay-blind encryption and App Attest verification |
 | [`catalog/`](catalog/) | Signed static feeds (`static/`) and autotune catalog (`autotune/`) |
 | [`golden/`](golden/) | Golden-path registry, formal state-machine specs, and drift lock |

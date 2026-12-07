@@ -889,7 +889,7 @@ func TestPickExactCoordByRequestID_SkipsNon2xx(t *testing.T) {
 // TestPickExactCoordByRequestID_JoinsOnExternalIDNotInternalID is the
 // regression for the R1 code-lane HIGH: coord.request_id is internal
 // and NEVER equals the inbound X-Request-ID. Cross-service join key is
-// external_request_id (phase4-coordinator/internal/requestlog/store.go:34-46).
+// external_request_id (coordinator/internal/requestlog/store.go:34-46).
 func TestPickExactCoordByRequestID_JoinsOnExternalIDNotInternalID(t *testing.T) {
 	now := time.Now()
 	pool := []coordRow{
@@ -1516,7 +1516,7 @@ func TestComputePerPairDrift_NetVsOverbillRelationship(t *testing.T) {
 
 // newTestGatewayDB creates an empty usage_events table in a fresh
 // temp SQLite file and returns its path. Schema is the read-side
-// projection of the production phase5-gateway DDL — only columns the
+// projection of the production gateway DDL — only columns the
 // reconciler actually SELECTs.
 func newTestGatewayDB(t *testing.T) string {
 	t.Helper()

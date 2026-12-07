@@ -3499,7 +3499,7 @@ same ack object as `assigned_provider_token` from SPEC-003 FR-C9.3:
 | `claim_url` | string | No | HTTPS URL of the form `https://<portal-host>/claim?ot=<pair_ot>`. The `ot` query value MUST be the same opaque token carried in `pair_ot`. |
 
 The reference coordinator wire struct is the existing `HelloAck` in
-`phase4-coordinator/internal/ws/messages.go`, with the additive Go fields:
+`coordinator/internal/ws/messages.go`, with the additive Go fields:
 
 ```go
 PairOT   string `json:"pair_ot,omitempty"`
@@ -3528,7 +3528,7 @@ The same accept ack object (v1 `hello_ack` and v2 proof-stage-accepted
 | `auth_state` | string | No (`omitempty`) | The coordinator's admission verdict for the registered session. Domain is the closed set `{"bearer_validated", "self_minted", "bearerless_duplicate"}` (the `pool.AuthState` names). `mint_failed` and the reject paths close the connection and MUST NOT appear on an ack. Absent means the coordinator declined to state a verdict (e.g. no token issuer) and the binary MUST fall back to its own inference. |
 
 Reference coordinator wire struct: the existing `HelloAck` / `AuthResponse` in
-`phase4-coordinator/internal/ws/messages.go`, additive Go field
+`coordinator/internal/ws/messages.go`, additive Go field
 `AuthState string \`json:"auth_state,omitempty"\``. SPEC-001 v1.8.4 defines only
 the field name, type, encoding, and domain; the coordinator EMISSION policy is
 owned by SPEC-003 FR-C9.2a and the autoupdate-trust INTERPRETATION (the
@@ -4342,7 +4342,7 @@ R-3.1.10.
 | Identity transcript hash | `identity_signature_transcript_sha256` | string standard base64 of 32-byte SHA-256 | conditional, SPEC-026 §4.3 | hash of canonical initial frame, including rotation/recovery fields |
 
 R-6.7.5 The coordinator generates `auth_attempt_id` at
-`phase4-coordinator/internal/ws/server.go` (`authAttemptID := "auth-" +
+`coordinator/internal/ws/server.go` (`authAttemptID := "auth-" +
 s.newUUID()`, ~L1091). The binary MUST NOT
 generate this value; it echoes the value received on `auth_challenge`
 on the proof-stage frame per SPEC-010 v1.5 R-3.1.10.
@@ -4421,7 +4421,7 @@ and (for catalog-bearing sessions) `catalog_compatible: true` per §6.7.1.5:
 | `claim_url` | string | No | HTTPS URL of the form `https://<portal-host>/claim?ot=<pair_ot>`. |
 
 The reference coordinator wire struct is the existing `AuthResponse` in
-`phase4-coordinator/internal/ws/messages.go`, with the additive Go fields:
+`coordinator/internal/ws/messages.go`, with the additive Go fields:
 
 ```go
 PairOT   string `json:"pair_ot,omitempty"`
@@ -4741,7 +4741,7 @@ independent EUID peer check (§6.9.2) is the load-bearing access control, with t
 
 §6.10 specifies what the BINARY emits. COORDINATOR-side handling,
 including the hash-clearing REPLACEMENT for `ApplyHeartbeat` at
-`phase4-coordinator/internal/pool/provider.go:411-432`, is covered by
+`coordinator/internal/pool/provider.go:411-432`, is covered by
 the SPEC-002 v1.3.5 candidate per SPEC-011 v0.5 §6.2 and is NOT in
 scope for SPEC-001 v1.3.
 

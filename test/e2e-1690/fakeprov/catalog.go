@@ -3,10 +3,10 @@ package main
 // Catalog identity derivation for -catalog-dir and -catalog-from-coordinator.
 //
 // catalog_row_identity is validated by the coordinator at
-// phase4-coordinator/internal/ws/server.go:3690-3706: it resolves the row with
+// coordinator/internal/ws/server.go:3690-3706: it resolves the row with
 // Catalog.HighestClaimedTier(hello.model_id) and compares the provider's
 // catalog_row_identity to Catalog.RowIdentity(key). The formula below is a
-// port of Catalog.RowIdentity (phase4-coordinator/internal/autotune/catalog.go:125)
+// port of Catalog.RowIdentity (coordinator/internal/autotune/catalog.go:125)
 // and Row.policyDigest (catalog.go:164, with canonicalDraftCandidatesValue :225
 // and canonicalWorkloadProfilesValue :246): length-prefixed "N:field" framing
 // joined by '|' over (policy_version, key, model_id, model_revision,
@@ -93,7 +93,7 @@ func loadCatalogDir(dir, key string) (catalogIdentity, error) {
 
 // fetchCatalogFromCoordinator derives the identity the way the real CLI
 // adopts the coordinator's live catalog: GET <base>/v1/autotune-release
-// (phase4-coordinator/internal/buyer/autotune_feeds.go handleAutotuneRelease:
+// (coordinator/internal/buyer/autotune_feeds.go handleAutotuneRelease:
 // release_id, policy_version, feeds.autotune_candidates.{sha256,signer_key_id})
 // and GET <base>/v1/autotune-candidates (digest = sha256 of the exact bytes).
 // The signer falls back to the key_id of /v1/autotune-candidates.sig.

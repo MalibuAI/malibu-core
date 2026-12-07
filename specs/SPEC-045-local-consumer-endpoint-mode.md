@@ -210,7 +210,7 @@ The first journey id is `JOURNEY-LOCAL-CONSUMER-ENDPOINT`. Automated integration
 
 Current implementation evidence is intentionally non-conformant:
 
-- `phase5-gateway/README.md` documents direct OpenAI SDK usage against the public gateway base URL and buyer API key. SPEC-045 moves that client configuration to a loopback base URL while preserving gateway authority.
+- `gateway/README.md` documents direct OpenAI SDK usage against the public gateway base URL and buyer API key. SPEC-045 moves that client configuration to a loopback base URL while preserving gateway authority.
 - `specs/SPEC-006-buyer-api.md` owns the public buyer `/v1` API and error contract. SPEC-045 consumes that contract but does not redefine public gateway behavior.
 - `specs/SPEC-001-phase3-binary.md` owns the provider binary and local provider inference server. SPEC-045 is a buyer-side local proxy and not a provider inference server.
 

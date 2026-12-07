@@ -34,7 +34,7 @@ canonical image shape and SPEC-022 settlement verification remain unchanged.
 
 **Change log v0.4.13 (2026-10-05, issue #1851 — relay-blind settlement receipt profile):** Adds §N.13 and conformance unit `SPEC-015-R007`. §N.13 defines a second settlement-capable profile, `relay-blind-settlement-v1`, for the SPEC-022 R-14 relay-blind entrypoint only. It is signed with the provider's existing SPEC-015 receipt key, not the SPEC-041 relay-blind identity key. It binds the attempt and snapshot, the model and catalog hashes, the SPEC-041 envelope, execution-authorization, and provider-binding digests and `kid`, the SHA-256 of the exact emitted response bytes (ciphertext frames for the SPEC-049 privacy class), the terminal state, and usage capped by the buyer-declared bounds. It carries no v0.4 `prompt_hash` or `output_hash` and no value derived from plaintext request content. It is closed, JCS-canonical, size-bounded, and needs shared Go/Swift vectors. The v0.4.7 rule still holds: a v0.4 receipt is never attached to relay-blind work, and no plaintext prompt hash is derived from ciphertext. The basis-labelled envelope digest in a relay-blind route snapshot is not a plaintext prompt hash. The LOCKED v0.4 tuple, its verifier, and §N.1 to §N.12 are unchanged. A v0.4 verifier MUST quarantine a relay-blind snapshot (SPEC-022 R-7.10). A claimed attempt that ends before a pinned runtime handle exists, or whose handle has no model hash, an unresolvable model, or no validated usage, withholds the receipt; the coordinator treats that as missing evidence under SPEC-022 R-14.6 (pending, then quarantined, buyer refunded, no provider credit). Duplicate-member detection is coordinator-side.
 
-**Change log v0.4.12 (2026-10-01, issue #1816 freeze R1 — route_snapshot_v2):** §N.2 defines `route_snapshot_v2` under the route-snapshot policy version `spec022-route-snapshot-v2` for the #1816 pool provenance members (SPEC-022-R013.2 option B). A route snapshot carries those members if and only if it is pinned to v2; every other route keeps the byte-identical `route_snapshot_v1` preimage. The coordinator settlement metadata gains the optional `execution_model_id` (§N.12 item 8) so a pool_manifest receipt signs `model_id = pool_model_id` while the runtime serves its own label. Shared golden vectors live in `testdata/spec015/route_snapshot_golden.json`; the coordinator and `phase7-verify` both recompute them. The LOCKED v0.4 tuple and wire are unchanged.
+**Change log v0.4.12 (2026-10-01, issue #1816 freeze R1 — route_snapshot_v2):** §N.2 defines `route_snapshot_v2` under the route-snapshot policy version `spec022-route-snapshot-v2` for the #1816 pool provenance members (SPEC-022-R013.2 option B). A route snapshot carries those members if and only if it is pinned to v2; every other route keeps the byte-identical `route_snapshot_v1` preimage. The coordinator settlement metadata gains the optional `execution_model_id` (§N.12 item 8) so a pool_manifest receipt signs `model_id = pool_model_id` while the runtime serves its own label. Shared golden vectors live in `testdata/spec015/route_snapshot_golden.json`; the coordinator and `verify` both recompute them. The LOCKED v0.4 tuple and wire are unchanged.
 
 **Change log v0.4.11 (2026-09-25, issue #1690 M9 — cancelled loopback stream usage):** Adds §N.12 item 7. When a buyer disconnects from a pool-authorized loopback stream, the `buyer_cancel` receipt signs usage that covers exactly the delivered content, derived per runtime: llama-server per-chunk timings (#1690 E2E-F3); for Ollama and (with SPEC-046 0.4.0) LM Studio, the per-chunk `logprobs` token list for the completion tokens and the upstream's own prompt count for the same request; for `mlx_lm.server` and oMLX, and for any runtime whose stream carries no per-chunk count, a local tokenizer's count of the delivered visible content (the served snapshot's, else the catalog row's verified plain MLX artifact's; reasoning and tool-call argument tokens excluded, in the buyer's favour) and the upstream's own prompt count. The post-cancel work is bounded to 1.25 s, inside the coordinator's 2 s wait, so a slow runtime makes the cancel free, never late. Any usage the runtime cannot derive that way stays unattested: relayed empty and never signed, so the attempt is pending, then quarantined, and the partial stream is free. The LOCKED v0.4 tuple, the wire, and the coordinator verifier are unchanged; the signed usage still has to match the recorded expected usage exactly.
 
@@ -148,7 +148,7 @@ receipts.
   successfully augments the TLS trust pool — surfaces silent trust
   widening that previously produced a `valid` result with no
   visible indicator. Schema enum updated at
-  `phase7-verify/schemas/output.schema.json` (all three result
+  `verify/schemas/output.schema.json` (all three result
   contexts). Preserves wire shape: pre-v0.3.4 consumers that ignore
   unknown `kind` values are unaffected; this is strictly additive.
 
@@ -220,7 +220,7 @@ version-bump exception.
     and §M.5 AC-35 now require `signature.alg = "Ed25519"`
     (capital E, matching the existing
     `scripts/sign-catalog.go:142-145` emitter and
-    `phase4-coordinator/internal/tier2/catalog.go:470`
+    `coordinator/internal/tier2/catalog.go:470`
     validator). The v0.3.0 lowercase `"ed25519"` would have
     rejected every catalog the existing signer produces.
   - **C2 (CRITICAL — catalog pubkey encoding):** §M.3.1 flag
@@ -237,7 +237,7 @@ version-bump exception.
     coordinator continues routing to providers whose hash status
     is `uncatalogued` OR `catalog_unavailable` only — NOT
     `hash_mismatch` or `hash_invalid`. SPEC-008 §5.6 (lines
-    746-760) and `phase4-coordinator/internal/tier2/catalog.go:599-604`
+    746-760) and `coordinator/internal/tier2/catalog.go:599-604`
     (`IsHashPredicateFailure`) make mismatch / invalid
     fail-closed at both flag settings; v0.3.0 AC-40's broader
     claim would have silently demanded a SPEC-008 amendment and
@@ -314,7 +314,7 @@ version-bump exception.
   - **A1 (MAJOR — catalog model_id case-folding divergence):**
     §M.3.2 step 6 rewritten. Catalog model_id lookup is
     case-folded (lowercase + trim whitespace) to match
-    `phase4-coordinator/internal/tier2/catalog.go:559-560`
+    `coordinator/internal/tier2/catalog.go:559-560`
     `catalogModelKey` semantics. The buyer-side verifier MUST
     mirror the coordinator-side check, NOT diverge from it.
     v0.3.0's "case-sensitive" rule would have let a coordinator
@@ -479,8 +479,8 @@ version-bump exception.
   forbids the shape, v0.4+ may design it.
 - **§16 update — references.** New cites for
   `scripts/sign-catalog.go`,
-  `phase4-coordinator/internal/tier2/catalog.go`,
-  `phase4-coordinator/internal/config/config.go:142,335`
+  `coordinator/internal/tier2/catalog.go`,
+  `coordinator/internal/config/config.go:142,335`
   (`RequireHashVerified` default flag),
   `beta/DECISION_CRITERIA.md` Entry 80, SPEC-008 v0.3 §5.3-5.6
   Pillar A semantics, SPEC-010 v1.5
@@ -912,8 +912,8 @@ those rows can become conformant. Buyer retrieval remains SPEC-022-R006.
 ```
 Implement SPEC-015 v0.1. As you work, maintain a running
 phase3-binary/implementation-notes.html and (when coordinator/gateway
-work begins) phase4-coordinator/implementation-notes.html and
-phase5-gateway/implementation-notes.html that capture anything I
+work begins) coordinator/implementation-notes.html and
+gateway/implementation-notes.html that capture anything I
 should know about how the implementation diverges from or interprets
 the spec:
 
@@ -949,8 +949,8 @@ The `README.md` line 22 ("Every response will carry a signed receipt
 binding (prompt, output, provider) — verifiable inference, without a
 datacenter (planned, not yet implemented)") and the §"Roadmap"
 schema block at `README.md:117-128` describe the product surface. As
-of v0.1 LOCK, `grep -r receipt phase3-binary phase4-coordinator
-phase5-gateway` returns zero implementation; this SPEC is the
+of v0.1 LOCK, `grep -r receipt phase3-binary coordinator
+gateway` returns zero implementation; this SPEC is the
 contract that closes that gap.
 
 ### 1.1 In scope (v0.1.x)
@@ -1768,7 +1768,7 @@ SPEC-001 candidate with its own compatibility analysis.
 
 The coordinator stores `provider_receipt_public_key` on the in-memory
 provider struct alongside the existing `provider_ecdh_public_key`
-storage (see `phase4-coordinator/internal/pool/provider.go`,
+storage (see `coordinator/internal/pool/provider.go`,
 SPEC-008 v0.3 §5.5). The field MUST be exposed on `/poolz` per §8
 below; that exposure (with `receipt_pubkey` and
 `receipt_pubkey_prev`) is the SPEC-002 v1.4 candidate annotation
@@ -2766,7 +2766,7 @@ receipt:
 - **`scripts/sign-catalog.go`** produces ed25519-signed model
   catalogs mapping `model_id → expected_hash` (the per-entry
   field is named `sha256` per `scripts/sign-catalog.go:31`).
-- **`phase4-coordinator/internal/tier2/catalog.go`** parses + verifies
+- **`coordinator/internal/tier2/catalog.go`** parses + verifies
   signed catalogs (in-memory shape `ParsedCatalog` per `catalog.go:45`).
 - **Production observation mode is LIVE.** As of 2026-06-24 Pearl
   journald shows 342+ `model_hash_verified` events over the last
@@ -2783,7 +2783,7 @@ choice.
 **Relationship to `RequireHashVerified` (Entry 80).** v0.3 is
 ORTHOGONAL to coordinator-side hash enforcement. The
 `Tier2Config.RequireHashVerified` flag
-(`phase4-coordinator/internal/config/config.go:142,335`) remains
+(`coordinator/internal/config/config.go:142,335`) remains
 at its `false` default per the
 `beta/DECISION_CRITERIA.md` 2026-06-22 Entry 80 ruling. v0.3
 receipts BIND the hash from any provider that opts into SPEC-011
@@ -3096,9 +3096,9 @@ verifier is invoked with catalog arguments, the verifier MUST
 compare `receipt.model_hash` against a signed catalog's expected
 hash for `receipt.model_id`. The catalog format is the output
 of `scripts/sign-catalog.go`, parsed and verified consistent
-with `phase4-coordinator/internal/tier2/catalog.go`. The
+with `coordinator/internal/tier2/catalog.go`. The
 verifier MUST re-implement parse + verify in pure Go in
-`phase7-verify/` rather than import the coordinator package,
+`verify/` rather than import the coordinator package,
 maintaining the v0.2 pure-Go discipline.
 
 #### §M.3.1 New verify CLI flags
@@ -3238,7 +3238,7 @@ order. Any failed step short-circuits with the named result:
 2. **Resolve catalog pubkey** per `--catalog-pubkey` or
    `--catalog-pubkey-url` (same 5-second budget shared with
    step 1).
-3. **Parse the catalog** as the `phase4-coordinator/internal/tier2`
+3. **Parse the catalog** as the `coordinator/internal/tier2`
    `catalogFile` schema: top-level fields `catalog_id` (string),
    `expires_at` (RFC3339 UTC string), `issued_at` (RFC3339 UTC
    string), `models[]` (array of `{artifact_kind, hash_scope,
@@ -3250,7 +3250,7 @@ order. Any failed step short-circuits with the named result:
    "catalog_format_invalid"` on any schema mismatch (missing
    required field, wrong type, malformed RFC3339, `sha256`
    field not matching `[0-9a-f]{64}` per
-   `phase4-coordinator/internal/tier2/catalog.go:22`).
+   `coordinator/internal/tier2/catalog.go:22`).
 4. **Verify catalog signature.** Reconstruct the canonical body
    (the `catalogFile` minus the `signature` field, in the exact
    key order `scripts/sign-catalog.go:42-49` produces:
@@ -3263,7 +3263,7 @@ order. Any failed step short-circuits with the named result:
    MUST be the ASCII string `"Ed25519"` (capital E, matching
    the existing emitter at `scripts/sign-catalog.go:142-145`
    and the existing coordinator validator at
-   `phase4-coordinator/internal/tier2/catalog.go:470`) OR the
+   `coordinator/internal/tier2/catalog.go:470`) OR the
    verifier reports `invalid` with
    `reason: "catalog_signature_invalid"`. The catalog pubkey
    itself MUST be decoded via `base64.RawURLEncoding` from the
@@ -3288,7 +3288,7 @@ order. Any failed step short-circuits with the named result:
 6. **Find the catalog entry** whose `model_id` equals
    `receipt.model_id` AFTER applying the canonical
    `catalogModelKey` transform: `strings.ToLower(strings.TrimSpace(modelID))`
-   per `phase4-coordinator/internal/tier2/catalog.go:559-560`.
+   per `coordinator/internal/tier2/catalog.go:559-560`.
    The buyer-side verifier MUST mirror the coordinator-side
    match function exactly. v0.3 catalog lookup is case-FOLDED
    (lowercase) and whitespace-trimmed; this matches both
@@ -3500,10 +3500,10 @@ catalog-level). The three fields are present iff ALL of the
 following hold (the "effectively active catalog" condition):
 
 1. `Tier2Config.CatalogPath` is set (non-empty per
-   `phase4-coordinator/internal/config/config.go:142`),
+   `coordinator/internal/config/config.go:142`),
 2. The configured catalog file loaded cleanly (file present,
    well-formed JSON, schema-valid per `catalogFile` in
-   `phase4-coordinator/internal/tier2/catalog.go:64`),
+   `coordinator/internal/tier2/catalog.go:64`),
 3. The catalog's signature verified against
    `Tier2Config.CatalogPublicKey` (equivalent to
    `tier2.Default().Active() == true`).
@@ -3529,7 +3529,7 @@ locked shape, which uses top-level keys `pool` and `summary`).**
 
 - **`catalog_id`** (string): the `catalog_id` from the loaded
   signed catalog (matches `ParsedCatalog.CatalogID` per
-  `phase4-coordinator/internal/tier2/catalog.go:45`).
+  `coordinator/internal/tier2/catalog.go:45`).
 - **`catalog_url`** (string): URL where the same catalog file
   can be fetched. SPEC-002 v1.6 candidate adds `GET /catalog/
   <catalog_id>` returning the signed catalog bytes verbatim
@@ -3542,7 +3542,7 @@ locked shape, which uses top-level keys `pool` and `summary`).**
   `{"pubkey": "<43-char base64url-unpadded ed25519 pubkey>",
   "alg": "Ed25519"}` per the detailed endpoint block below —
   matching `scripts/sign-catalog.go:90,142-145` emitters,
-  `phase4-coordinator/internal/tier2/catalog.go:470,479-485`
+  `coordinator/internal/tier2/catalog.go:470,479-485`
   validators, and SPEC-008 §5.2.1's locked ed25519 wire form.
   No authentication (public).
 
@@ -3723,7 +3723,7 @@ pass, regardless of whether `--catalog`-family flags were
 supplied. If catalog flags WERE supplied, JSON output MUST
 include `warnings[]` of kind `catalog_skipped_null_hash`.
 **Test command:** golden fixture in
-`phase7-verify/testdata/spec015_v03_null_hash/`; assert
+`verify/testdata/spec015_v03_null_hash/`; assert
 `macprovider-verify --bundle bundle.json --catalog catalog.json
 --catalog-pubkey <pk>` exits 0, `result: "valid"`,
 `warnings | map(.kind) | contains(["catalog_skipped_null_hash"])`.
@@ -3750,14 +3750,14 @@ catalog's `sha256` for the receipt's `model_id`. The signature
 MAY be valid; the verifier MUST still report `invalid`.
 `details.expected` and `details.actual` MUST both be populated
 with the 64-hex strings. **Test command:** fixture
-`phase7-verify/testdata/spec015_v03_hash_mismatch/`.
+`verify/testdata/spec015_v03_hash_mismatch/`.
 
 **AC-34 (verifier inconclusive on unknown model_id).** A v0.3
 verifier MUST report `inconclusive` with `reason:
 "model_id_not_in_catalog"` for a v0.3 receipt whose `model_id`
 is not present in the supplied catalog's `models[]`. **Test
 command:** fixture
-`phase7-verify/testdata/spec015_v03_unknown_model_id/`.
+`verify/testdata/spec015_v03_unknown_model_id/`.
 
 **AC-35 (verifier invalid on bad catalog signature).** A v0.3
 verifier MUST report `invalid` with `reason:
@@ -3766,7 +3766,7 @@ does not verify against the supplied catalog pubkey, OR when
 `signature.alg != "Ed25519"` (capital E; the v0.3 wire form
 matches the existing `scripts/sign-catalog.go:142-145`
 emitter). **Test command:** fixture
-`phase7-verify/testdata/spec015_v03_catalog_bad_sig/` covering
+`verify/testdata/spec015_v03_catalog_bad_sig/` covering
 both failure modes (tampered sig bytes; alg field set to
 `"ed25519"` lowercase, `""`, `"ECDSA"`, etc.).
 
@@ -3774,7 +3774,7 @@ both failure modes (tampered sig bytes; alg field set to
 A v0.4.15 verifier MUST verify a validly signed catalog whose
 `expires_at` is in the past exactly as it verifies one whose
 `expires_at` is in the future; it MUST NOT report
-`catalog_expired`. **Test command:** `cd phase7-verify && go test
+`catalog_expired`. **Test command:** `cd verify && go test
 ./internal/catalog/ ./internal/verify/ -run
 'TestVerifyAcceptsCatalogPastExpiresAt|TestCatalogCheckHashMatchPastCatalogExpiresAt'`.
 
@@ -3794,7 +3794,7 @@ exits 0, `result: "valid"`,
 A v0.1.3 / v0.2.4 verifier (i.e. unmodified, locked releases)
 reading a v0.3 receipt (9 keys including `receipt_version`)
 MUST report `invalid` per its §3.1 seven-keys-only rule. **Test
-command:** `./phase7-verify-v0.2.4 --bundle <v0.3-bundle.json>`
+command:** `./verify-v0.2.4 --bundle <v0.3-bundle.json>`
 exits 1, `result: "invalid"`. The exact reason string is
 implementation-defined for the locked release (likely
 `extra_field` or signature failure depending on which check
@@ -3820,7 +3820,7 @@ A coordinator with `RequireHashVerified: false` (the Entry 80
 deferred default) MUST continue to route to providers whose
 hash status is `uncatalogued` OR `catalog_unavailable` —
 matching the SPEC-008 §5.6 routing predicate
-(`phase4-coordinator/internal/tier2/catalog.go:599-604`
+(`coordinator/internal/tier2/catalog.go:599-604`
 `IsHashPredicateFailure`) which fails-CLOSED on
 `hash_mismatch` and `hash_invalid` REGARDLESS of the
 `RequireHashVerified` setting. v0.3 does NOT change SPEC-008
@@ -4073,7 +4073,7 @@ changing the digest input.
 below is defined by an owner spec, is present in the JCS object only when it
 is non-empty, and is therefore absent from every attempt that does not use
 it. An attempt without any of them digests exactly the object listed above
-(`phase4-coordinator/internal/billing/route_snapshot.go:121-184`,
+(`coordinator/internal/billing/route_snapshot.go:121-184`,
 `RouteSnapshot.Value`):
 
 - `provider_reported_model_hash_algorithm` and
@@ -4101,7 +4101,7 @@ is `spec022-route-snapshot-v2`. A snapshot carries a provenance member if and
 only if it is pinned to that version; a v1 snapshot with one, or a v2
 snapshot without one, is invalid and fails closed before dispatch and at
 settlement. The members
-(`phase4-coordinator/internal/billing/route_snapshot.go`, `RouteSnapshot.Value`):
+(`coordinator/internal/billing/route_snapshot.go`, `RouteSnapshot.Value`):
 
 - for a SPEC-022-R013 `pool_manifest` route: `expected_model_hash_source`
   (`pool_manifest`), `pool_model_id` (equal to `model_id`, R-13.3), the
@@ -4576,7 +4576,7 @@ The provider decides per request, not from a per-runtime constant.
    satisfies R-12. The buyer-side verify CLI is unchanged. The provider
    signs the usage it relayed to the coordinator for that attempt. The
    coordinator accepts it only when `tupleUsageMatchesLedger`
-   (`phase4-coordinator/internal/billing/settlement_verifier.go:340`) finds
+   (`coordinator/internal/billing/settlement_verifier.go:340`) finds
    an exact match with the recorded expected usage. There is no
    receipt-less settlement path, which would collide with
    `verified_model_settlement_mode=enforce`.
@@ -5374,13 +5374,13 @@ M8 finding required explicit per-field justification.
   42-49 — canonical-body key order; line 145 — RawURLEncoding
   signature) — the catalog signing tool; v0.3 verifier's catalog
   parse + verify path consumes the output of this tool.
-- `phase4-coordinator/internal/tier2/catalog.go` (line 22 —
+- `coordinator/internal/tier2/catalog.go` (line 22 —
   64-hex regex; line 45 — `ParsedCatalog.CatalogID`; line 64 —
   `catalogFile` schema; line 164-237 — catalog reload/swap
   semantics) — the existing catalog parser/verifier; v0.3
   re-implements the parse + verify path in pure Go in
-  `phase7-verify/` rather than importing this package.
-- `phase4-coordinator/internal/config/config.go` lines 142, 335
+  `verify/` rather than importing this package.
+- `coordinator/internal/config/config.go` lines 142, 335
   — current state of `Tier2Config.RequireHashVerified` (default
   false, observation mode); v0.3 §M.6 #1 preserves this default
   unchanged.

@@ -11,7 +11,7 @@
 #   - the live /opt/macprovider/coordinator.yaml (lib/live-config.py) + overlay;
 #   - the committed signed autotune release under /opt/macprovider/autotune;
 #   - old coordinator (vm/lib-deploy.sh coord_install) and old gateway through
-#     the REAL phase5-gateway/dist/deploy-pearl-vps.sh;
+#     the REAL gateway/dist/deploy-pearl-vps.sh;
 #   - buyer account + API key, provider tokens, two native fake providers.
 # Destroys any previous e2e state first (run-from-scratch).
 set -euo pipefail
@@ -98,7 +98,7 @@ umask 022
 chown root:macprovider /etc/macprovider/*.env; chmod 0640 /etc/macprovider/*.env
 
 log "live coordinator config, overlay, autotune release (old tree)"
-python3 $E2E_H/lib/live-config.py </root/e2e/wt-old/phase4-coordinator/dist/coordinator.yaml >/tmp/e2e-coordinator.yaml
+python3 $E2E_H/lib/live-config.py </root/e2e/wt-old/coordinator/dist/coordinator.yaml >/tmp/e2e-coordinator.yaml
 install -o root -g root -m 0644 /tmp/e2e-coordinator.yaml /opt/macprovider/coordinator.yaml
 printf '# E2E Pearl overlay (non-pricing keys only)\nrouting:\n  sticky_enabled: true\n' >/etc/macprovider/coordinator.pearl-overlays.yaml
 chown root:macprovider /etc/macprovider/coordinator.pearl-overlays.yaml; chmod 0640 /etc/macprovider/coordinator.pearl-overlays.yaml

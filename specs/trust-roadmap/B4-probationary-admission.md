@@ -19,7 +19,7 @@ Design sketch: roadmap §6.
 2. **Pricing + settlement** — probation traffic proposed discounted/unbilled, but
    unbilled traffic yields zero `provider_credits` and can void payout under
    `minPayoutCredits` (`payout.go`), and no discount mechanism exists. Spans
-   `internal/billing/`, `phase5-gateway/` (`usage_events`, `ReservationSettlement`),
+   `internal/billing/`, `gateway/` (`usage_events`, `ReservationSettlement`),
    and a SPEC-022/005/006 amendment. Candidate direction: bill the buyer full,
    escrow the provider share, release on promotion / forfeit on demotion.
    **Harder since the roadmap (#763)**: billing now has a durable bill-once

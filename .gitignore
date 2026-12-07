@@ -28,29 +28,29 @@ scratchpad-*.log
 state/
 
 # TLC checkpoint dumps. run-tlc.sh writes these under a temp metadir.
-phase5-gateway/internal/router/tla/states/
+gateway/internal/router/tla/states/
 
 # Phase 4 coordinator build artifacts
-phase4-coordinator/coordinator
-phase4-coordinator/coordinator-cli
-phase4-coordinator/stats-inventory-sync
-phase4-coordinator/stats-hardware-verifier
-phase4-coordinator/*.db
-phase4-coordinator/*.db-shm
-phase4-coordinator/*.db-wal
-phase4-coordinator/coordinator.local-*.yaml
+coordinator/coordinator
+coordinator/coordinator-cli
+coordinator/stats-inventory-sync
+coordinator/stats-hardware-verifier
+coordinator/*.db
+coordinator/*.db-shm
+coordinator/*.db-wal
+coordinator/coordinator.local-*.yaml
 default.profraw
 
 # Phase 4 dist artifacts that are rebuilt locally
-phase4-coordinator/dist/coordinator-linux-amd64
-phase4-coordinator/dist/coordinator-cli-linux-amd64
-phase4-coordinator/dist/stats-inventory-sync-linux-amd64
-phase4-coordinator/dist/stats-billing-mirror-linux-amd64
-phase4-coordinator/dist/stats-hardware-verifier-linux-amd64
-phase4-coordinator/dist/*.bak
+coordinator/dist/coordinator-linux-amd64
+coordinator/dist/coordinator-cli-linux-amd64
+coordinator/dist/stats-inventory-sync-linux-amd64
+coordinator/dist/stats-billing-mirror-linux-amd64
+coordinator/dist/stats-hardware-verifier-linux-amd64
+coordinator/dist/*.bak
 
 # Phase 5 gateway build artifacts
-phase5-gateway/dist/gateway-linux-amd64
+gateway/dist/gateway-linux-amd64
 
 # Phase 4 production config was previously gitignored to keep an inline
 # operator API key local. All secret-shaped fields are now env-indirected
@@ -61,21 +61,21 @@ phase5-gateway/dist/gateway-linux-amd64
 # NEVER commit an inline secret to this file — enforce env: indirection
 # for every *_key / *_secret / *_token / *_password / *_dsn value.
 #
-# phase4-coordinator/dist/coordinator.yaml is now tracked.
+# coordinator/dist/coordinator.yaml is now tracked.
 
 # Phase 5 production config: local snapshot of what's running on Pearl,
 # consumed by dist/deploy-pearl-vps.sh's C2 drift-check gate. Use
 # gateway.yaml.example as a template; keep real config local. Without
-# this rule the file shows as untracked in phase5-gateway/dist/, which
+# this rule the file shows as untracked in gateway/dist/, which
 # trips build-linux.sh's dirty guard and forces FORCE_DIRTY=1 on every
 # rebuild — producing -dirty-forced binaries when none is actually
 # warranted. Mirrors the coordinator.yaml convention above.
-phase5-gateway/dist/gateway.yaml
+gateway/dist/gateway.yaml
 
 # Phase 1 experiment artifacts (removed from tracking in M3-5; DEVE-8)
 /logs/
 /results/
-phase4-coordinator/stats.test
+coordinator/stats.test
 
 # Internal harness — secrets and artifacts (never committed)
 .env.harness

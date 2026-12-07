@@ -8,7 +8,7 @@ You are designing **SPEC-018 v0.2**, building on locked **SPEC-018 v0.1.5** (`sp
 - §3.2 modelID-match-required parser (Qwen2.5/Qwen3/Llama-3.3 by modelID substring; no sentinel-only synthesis)
 - §10c pre-locked v0.2 invariant: unknown/unregistered `model_hash` MUST fail closed for tool-call synthesis. Operator-only overrides without buyer consent are NON-COMPLIANT. Buyer-consent header + mandatory response field is the override channel.
 - §10a #2 names this deliverable but leaves the registry design open.
-- SPEC-008 Pillar A model-hash trust layer + SPEC-011 v0.5 warm-swap heartbeat `model_hash` are **already live** end-to-end in production (`phase4-coordinator/internal/pool/provider.go:132-133`, `phase4-coordinator/internal/buyer/server.go:3743-3764`).
+- SPEC-008 Pillar A model-hash trust layer + SPEC-011 v0.5 warm-swap heartbeat `model_hash` are **already live** end-to-end in production (`coordinator/internal/pool/provider.go:132-133`, `coordinator/internal/buyer/server.go:3743-3764`).
 - Money-path: fail-closed = no synthesis = no malformed tool-call commit = no settlement risk.
 
 ## This deliverable: §10a #2 — model_hash → tool-call-family registry

@@ -19,7 +19,7 @@ Each check is a pure function of recorded HTTP responses, so the suite is
 unit-tested against recorded responses (scripts/tests/test_buyer_ux_conformance.py)
 and run live only after a release. The record's `capabilities` are what the
 coordinator may publish on /v1/models for the model: a failed check removes its
-capability (phase4-coordinator internal/buyer conformance masking).
+capability (coordinator internal/buyer conformance masking).
 """
 from __future__ import annotations
 
@@ -560,7 +560,7 @@ def validate_owed(entry: object, label: str) -> None:
 
 def capped_model_counts(path: pathlib.Path = RECORD_PATH) -> tuple[int, int]:
     """(models, masked) for this file, as the coordinator counts them
-    (phase4-coordinator internal/buyer loadBuyerUXConformance): `masked` is the
+    (coordinator internal/buyer loadBuyerUXConformance): `masked` is the
     owed models no record (under any key) names, case-insensitively, which the
     coordinator advertises with the base set only; `models` is every distinct
     recorded model plus those, the count /healthz reports as
@@ -618,7 +618,7 @@ def validate_record(record: object, label: str) -> None:
         raise ConformanceError(f"{label}.capabilities must be derived from its checks")
 
 
-# Mirrors toolGrammarFamily / reasoningFamily (phase4-coordinator
+# Mirrors toolGrammarFamily / reasoningFamily (coordinator
 # internal/buyer) and ToolSelectionPolicy.guaranteedCallProfiles (Swift).
 GUARANTEED_SELECTION_MODELS = {
     "mlx-community/qwen3.6-35b-a3b-4bit",

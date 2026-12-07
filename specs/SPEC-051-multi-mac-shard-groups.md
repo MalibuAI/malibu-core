@@ -1270,7 +1270,7 @@ The machine-readable mapping is in `CONFORMANCE.json`. The split:
 - Group registration, member binding, availability, routing gates, the
   `pool_shard_groups/v1` extension, the disclosure object, group attestation
   verification and storage, and the pre-first-token failover mapping:
-  `phase4-coordinator/` (`internal/shardgroup`, `internal/ws`,
+  `coordinator/` (`internal/shardgroup`, `internal/ws`,
   `internal/buyer`, `internal/poolmanifest`, `internal/trustpool`).
 - Ledger and settlement: unchanged SPEC-005, SPEC-022 and SPEC-042 pool code
   paths, keyed by the group provider identity.

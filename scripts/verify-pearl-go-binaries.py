@@ -11,7 +11,7 @@ import sys
 
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-COORDINATOR_GO_MOD = ROOT / "phase4-coordinator" / "go.mod"
+COORDINATOR_GO_MOD = ROOT / "coordinator" / "go.mod"
 GO_DIRECTIVE_RE = re.compile(r"(?m)^go ([0-9]+\.[0-9]+(?:\.[0-9]+)?)$")
 EXPECTED_MAIN_PACKAGES = {
     "coordinator-linux-amd64": "github.com/augstar/macprovider-coordinator/cmd/coordinator",
@@ -42,7 +42,7 @@ ALLOWED_BINARY_SETS = (
 def expected_go_version() -> str:
     match = GO_DIRECTIVE_RE.search(COORDINATOR_GO_MOD.read_text(encoding="utf-8"))
     if match is None:
-        raise ValueError("phase4-coordinator/go.mod lacks a valid Go directive")
+        raise ValueError("coordinator/go.mod lacks a valid Go directive")
     return f"go{match.group(1)}"
 
 

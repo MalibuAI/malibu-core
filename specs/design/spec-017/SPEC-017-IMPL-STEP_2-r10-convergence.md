@@ -7,7 +7,7 @@ Step 1 base: `b499327` (converged 4-round loop, see
 Step 2 scope: rollup pipeline (overview / timeseries / leaderboard /
 rewards_populated / Shape C nightly rebuild / late events /
 incremental merge / drift detection) under
-`phase4-coordinator/internal/stats/rollup/`.
+`coordinator/internal/stats/rollup/`.
 
 ## Lock targets
 
@@ -77,12 +77,12 @@ All three lanes hit lock criteria at HEAD `7bf90d0`.
 
 `gh pr checks 173` at `7bf90d0`:
 
-- `phase4-coordinator (stats Postgres AC-9/10/19/20)` — PASS
-- `phase4-coordinator (go vet + test)` — PASS
-- `phase4-coordinator (golangci-lint depguard AC-16)` — PASS
-- `phase5-gateway (go vet + test)` — PASS
-- `phase7-verify (go vet + test)` — PASS
-- `phase7-verify integration (fixtures)` — PASS
+- `coordinator (stats Postgres AC-9/10/19/20)` — PASS
+- `coordinator (go vet + test)` — PASS
+- `coordinator (golangci-lint depguard AC-16)` — PASS
+- `gateway (go vet + test)` — PASS
+- `verify (go vet + test)` — PASS
+- `verify integration (fixtures)` — PASS
 - `integration (cross-service)` — PASS
 - `spec-014-v0-2-gate` — PASS
 - `deploy tooling (check-deploy-config gate)` — PASS
@@ -173,7 +173,7 @@ closed) — no deferred work.
 - All cadences as SPEC §9.2 v0.1.7 pins
 
 ### Test coverage
-- `phase4-coordinator/internal/stats/rollup_integration_test.go`
+- `coordinator/internal/stats/rollup_integration_test.go`
   — testcontainers-based suite, ~30 named tests including
   round-by-round regressions for each closed finding
 - New round-5 to round-9 regressions:
@@ -183,10 +183,10 @@ closed) — no deferred work.
   - `TestShapeCRebuild_MVCCNoEmptyState` (full content equality)
   - `TestRollupNoMultiplicationOnRevokedTokenHistory`
   - `TestRollupIncrementalRewardsFirstSeenParity`
-- `phase4-coordinator/internal/stats/rollup/bucket_test.go` —
+- `coordinator/internal/stats/rollup/bucket_test.go` —
   `TestRoundToCentsBucketBoundaries` covers $0.005 → "$",
   $4.995 → "$$", $49.995 → "$$$", $99.995 → "$$"
-- `phase4-coordinator/internal/stats/rollup/rebuild_test.go` —
+- `coordinator/internal/stats/rollup/rebuild_test.go` —
   drift redaction + `component` / `divergence_pct` shape
 - Test seam `ComputeLeaderboardRowsForTest` for content-equality
   assertions

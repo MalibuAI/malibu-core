@@ -4,7 +4,7 @@
 **Date:** 2026-10-15
 **Depends on:** SPEC-023 (autotune — produces the benchmark/recommendation inputs the evidence document carries). **Consumed by:** SPEC-032 (autotune hardware-evidence admission "hello-gate") reads this spec's verdict via an **exact-`hardware-verifier.v2`** lookup and cross-references it as "the item-10 hardware-verifier verdict spec". This spec owns the `hardware-verifier.v2` decision semantics and the job/profile lifecycle; SPEC-032 owns how a `verified` profile gates admission.
 
-**Producer / enqueue boundary (see §3.1):** the provider **binary** builds the evidence envelope (`phase3-binary/Sources/macprovider-cli/AutotuneHardwareEvidence.swift`) and submits it over an **authenticated HTTP `POST /v1/providers/hardware-evidence`** (`phase4-coordinator/internal/onboarding/hardware_evidence.go` `HandleHardwareEvidence`), which enqueues a `hardware_verification_jobs` row. SPEC-023 owns the *content* (benchmarks, recommended model); the HTTP envelope + enqueue + replay state machine are owned here.
+**Producer / enqueue boundary (see §3.1):** the provider **binary** builds the evidence envelope (`phase3-binary/Sources/macprovider-cli/AutotuneHardwareEvidence.swift`) and submits it over an **authenticated HTTP `POST /v1/providers/hardware-evidence`** (`coordinator/internal/onboarding/hardware_evidence.go` `HandleHardwareEvidence`), which enqueues a `hardware_verification_jobs` row. SPEC-023 owns the *content* (benchmarks, recommended model); the HTTP envelope + enqueue + replay state machine are owned here.
 
 **Numbering note.** Assigned canonical **SPEC-033** on 2026-07-12 (Wave C of the
 2026-07-10 SPEC-vs-code drift audit; runbook item 10). Highest prior canonical spec
@@ -13,9 +13,9 @@ production-live coordinator trust signal that ships **unspecced**.
 
 **Source-of-truth discipline.** This is documentation of shipped behavior. The **code and
 migrations are authoritative**; this spec MUST byte-match them and any disagreement is a spec
-bug. The contract spans: the verifier (`phase4-coordinator/internal/stats/hardwareverify/verify.go`),
-migrations **007, 008, 013, 015, 016, 017, 019, 031, 033** (`phase4-coordinator/internal/stats/migrations/`), the
-deployment/role SQL (`phase4-coordinator/dist/stats-inventory-writer.sql`,
+bug. The contract spans: the verifier (`coordinator/internal/stats/hardwareverify/verify.go`),
+migrations **007, 008, 013, 015, 016, 017, 019, 031, 033** (`coordinator/internal/stats/migrations/`), the
+deployment/role SQL (`coordinator/dist/stats-inventory-writer.sql`,
 `dist/stats-hardware-verifier-bootstrap.sql`), the HTTP enqueue path
 (`internal/onboarding/hardware_evidence.go`) and its producer
 (`phase3-binary/.../AutotuneHardwareEvidence.swift`), the app-registration profile writer
@@ -208,7 +208,7 @@ DB-level counterpart of the application's terminal-safe `WHERE` (§6).
 - **`app_attest_recorder`** (migration 031, `NOLOGIN` until provisioned): `SELECT, INSERT` on
   `provider_app_attest_verifications`, nothing else. It is the only writer of recorded App Attest
   verifications, the sole attestation input to the function above. It is provisioned once with
-  `phase4-coordinator/dist/app-attest-recorder-bootstrap.sql` (`LOGIN` with a password read through
+  `coordinator/dist/app-attest-recorder-bootstrap.sql` (`LOGIN` with a password read through
   psql `\getenv`, never on argv or in output), the coordinator reads its DSN from
   `onboarding.app_attest_record_dsn`, or from the root-owned env var
   `ONBOARDING_APP_ATTEST_RECORD_DSN` when that field is unset (Pearl's live config is edited in

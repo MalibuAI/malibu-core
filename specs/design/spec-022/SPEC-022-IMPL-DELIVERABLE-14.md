@@ -53,9 +53,9 @@ amounts still match those source rows, immediately before consumption.
 Validated with:
 
 ```bash
-cd phase4-coordinator && go test -count=1 ./internal/billing -run 'TestSPEC022(DuplicateVerifiedReceiptAfterSettlementDoesNotDoublePay|ConcurrentSettlementWorkersSettleVerifiedRowOnce|PayoutClaimRejectsManualReadyRowWithoutVerifiedSources|PayoutClaimRevalidatesReadyRowTotals|SettledSourceMoneyFieldsAreImmutable|SettlementTransitionCannotMutateMoney|PayoutClaimRejectsForgedSourceRows|PayoutClaimRevalidatesSourceRows|PayoutClaimRecomputesMixedSources|PayoutClaimReleasesRemainderBelowMinimum)'
-cd phase4-coordinator && go test -count=1 ./internal/billing
-cd phase4-coordinator && go test -count=1 ./...
+cd coordinator && go test -count=1 ./internal/billing -run 'TestSPEC022(DuplicateVerifiedReceiptAfterSettlementDoesNotDoublePay|ConcurrentSettlementWorkersSettleVerifiedRowOnce|PayoutClaimRejectsManualReadyRowWithoutVerifiedSources|PayoutClaimRevalidatesReadyRowTotals|SettledSourceMoneyFieldsAreImmutable|SettlementTransitionCannotMutateMoney|PayoutClaimRejectsForgedSourceRows|PayoutClaimRevalidatesSourceRows|PayoutClaimRecomputesMixedSources|PayoutClaimReleasesRemainderBelowMinimum)'
+cd coordinator && go test -count=1 ./internal/billing
+cd coordinator && go test -count=1 ./...
 git diff --check
 ```
 

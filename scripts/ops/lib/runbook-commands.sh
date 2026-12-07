@@ -28,7 +28,7 @@ RB_PEARL_APPLY='ssh <pearl-ssh> '"'"'systemd-run --unit=mp-update-<ver> -p Envir
 RB_CATALOG_RESTORE='FORCE_RESTART=1 CONFIG_MODE=preserve-live \
   CATALOG_CANARY_PROVIDER_ID=<canary-provider-id> \
   CATALOG_CANARY_SSH_TARGET=<canary-ssh-target> \
-  bash phase4-coordinator/dist/deploy-pearl-vps.sh \
+  bash coordinator/dist/deploy-pearl-vps.sh \
   || ssh <pearl-ssh> '"'"'readlink /opt/macprovider/autotune/current | grep -q <new-release> ||
        { cp -a <pre-key-backup> /opt/macprovider/coordinator.yaml;
          curl -sf http://127.0.0.1:8443/healthz || systemctl restart macprovider-coordinator; }'"'"''

@@ -128,7 +128,7 @@ func TestPricingLaneJ1ForwardJ6Reversal(t *testing.T) {
 		}
 
 		// Gateway convergence (I3): no knob shortens the gateway's 300 s
-		// public-feed TTL (phase5-gateway public_feeds.go publicRateCardCacheTTL
+		// public-feed TTL (gateway public_feeds.go publicRateCardCacheTTL
 		// is a const), so the bound is asserted structurally: the gateway may
 		// still serve the cached A pair, never a third card, and every pair it
 		// serves verifies; a gateway restart converges immediately.

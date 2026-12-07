@@ -42,14 +42,14 @@ or local PASS evidence. AC-22 was added in v0.1.8.
 
 | AC    | Owner step      | Test location (path::test name)                                                                                                  | Status |
 |-------|-----------------|----------------------------------------------------------------------------------------------------------------------------------|--------|
-| AC-1  | Step 3          | `phase4-coordinator/internal/stats/handlers_integration_test.go::TestAC1_OverviewLockedShape`                                    | PASS (Step 3 r8 LOCKED) |
-| AC-2  | Step 3          | `phase4-coordinator/internal/stats/handlers_integration_test.go::TestAC2_OverviewETag304RoundTrip`                               | PASS |
+| AC-1  | Step 3          | `coordinator/internal/stats/handlers_integration_test.go::TestAC1_OverviewLockedShape`                                    | PASS (Step 3 r8 LOCKED) |
+| AC-2  | Step 3          | `coordinator/internal/stats/handlers_integration_test.go::TestAC2_OverviewETag304RoundTrip`                               | PASS |
 | AC-3  | Step 3 + Step 4.B | `internal/stats/handlers_integration_test.go::TestAC3_*` + `dist/test/check_nginx_stats_test.sh::AC-3 nginx-tier`               | PASS |
 | AC-4  | Step 3          | `internal/stats/handlers_integration_test.go::TestAC4_LeaderboardLockedShape`                                                    | PASS |
 | AC-5  | Step 3          | `internal/stats/handlers_integration_test.go::TestAC5_LeaderboardPagination`                                                     | PASS |
 | AC-6  | Step 3          | `internal/stats/handlers_integration_test.go::TestAC6_PartnerProjection`                                                          | PASS |
 | AC-7  | Step 3          | `internal/stats/handlers_integration_test.go::TestAC7_HealthMap` (+ §9.5 budgets in `health_status_test.go`)                     | PASS |
-| AC-8  | Step 4.B        | `phase4-coordinator/dist/test/check_nginx_stats_test.sh::AC-8 60+1 envelope`                                                      | PASS (CI / docker-gated) |
+| AC-8  | Step 4.B        | `coordinator/dist/test/check_nginx_stats_test.sh::AC-8 60+1 envelope`                                                      | PASS (CI / docker-gated) |
 | AC-9  | Step 1          | `internal/stats/integration_test.go::TestAC9_StatsReaderPermissionDeniedOnLedger`                                                | PASS |
 | AC-10 | Step 1          | `internal/stats/integration_test.go::TestAC10_ProviderVisibilityCommitAndRollback`                                                | PASS |
 | AC-11 | Step 3          | `internal/stats/handlers_integration_test.go::TestAC11_RealPanicRecovery_RedactionSweep`                                          | PASS |

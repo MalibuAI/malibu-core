@@ -1,6 +1,6 @@
 # shellcheck shell=bash
 # Shared "append one catalog override/coverage record" primitive (#1688).
-# Used by phase4-coordinator/dist/deploy-pearl-vps.sh and
+# Used by coordinator/dist/deploy-pearl-vps.sh and
 # scripts/catalog-content-release.sh so both write
 # /var/lib/macprovider/catalog-window-overrides.jsonl through the identical
 # root-only 0600, O_APPEND|O_NOFOLLOW, regular-file-only, fsync contract, and

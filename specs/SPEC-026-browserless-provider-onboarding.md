@@ -846,7 +846,7 @@ against v0.3 landed 0 CRITICAL / 4 HIGH / 18 MEDIUM
   `409 CONFLICT existing_active_token_no_proof`. This
   closes the "spam-register to invalidate live session" DoS.
 - **§5.1 emission ledger named.** v0.3 was generic. v0.4 pins the
-  target as `phase4-coordinator/internal/stats/migrations/001_stats_tables.up.sql:170`
+  target as `coordinator/internal/stats/migrations/001_stats_tables.up.sql:170`
   `provider_rewards_ledger` (which currently stores `amount_usd`).
   The implementing PR MUST add MALIBU columns
   (`amount_malibu NUMERIC NULL`, `withdrawal_hold_reason TEXT NULL`)
@@ -893,7 +893,7 @@ against v0.3 landed 0 CRITICAL / 4 HIGH / 18 MEDIUM
 - **§8.2 rollback text aligned to §8.1** (auto-present, not
   menu-bar-only).
 - **CLI-track receipt-key source cited correctly.** v0.3 named
-  `phase4-coordinator/internal/receipts/keys.go` which doesn't
+  `coordinator/internal/receipts/keys.go` which doesn't
   exist. v0.4 uses the actual `/v1/receipt-keys/{provider_id}`
   endpoint's backing storage and defines a lookup helper as
   implementation-required.
@@ -1574,8 +1574,8 @@ Structurally invalid evidence is rejected, not silently downgraded.
 8785. The App target owns an App-local Swift canonicalizer under
 `phase3-binary/app/Sources/Malibu/System/` for this PR; it MUST NOT
 depend on the SwiftPM CLI target. The Go side is
-`phase4-coordinator/internal/billing.CanonicalJSON`. A parity-fixture test at
-`phase4-coordinator/test/jcs_fixtures/spec026_register.json` MUST
+`coordinator/internal/billing.CanonicalJSON`. A parity-fixture test at
+`coordinator/test/jcs_fixtures/spec026_register.json` MUST
 pass in both languages before this endpoint ships (§10 gate).
 
 Coordinator MUST:
@@ -1615,9 +1615,9 @@ Coordinator MUST:
    a row exists with a different `identity_pubkey`, reject `409
    CONFLICT`.
 7. Mint a `provider_token` using a NEW HTTP token-issuance primitive
-   in `phase4-coordinator/internal/onboarding/apptrack.go` that
+   in `coordinator/internal/onboarding/apptrack.go` that
    writes to the existing `provider_tokens` table (columns per
-   `phase4-coordinator/internal/auth/tokens.go:248-257`:
+   `coordinator/internal/auth/tokens.go:248-257`:
    `token_hash`, `token_prefix`, `provider_id`, `provider_name`
    (`NOT NULL`), `created_at`, `revoked_at`, `last_used_at`).
    The App-track mint supplies `provider_name = "malibu-app"` as
@@ -1629,7 +1629,7 @@ Coordinator MUST:
    - **Same `identity_pubkey`, ANY prior active row (`revoked_at IS
      NULL`, regardless of `last_used_at`) (reconciled v0.15 to the
      shipped fail-closed custody rule — the v0.13 change-log rule; the `provider_tokens`
-     mint at `phase4-coordinator/internal/auth/tokens.go:945-975`
+     mint at `coordinator/internal/auth/tokens.go:945-975`
      sets `requiresProof := lookupErr == nil` and so requires proof
      whenever an active row exists — there is NO never-handshaked
      bypass; an unused active token is treated identically):** the
@@ -1978,7 +1978,7 @@ observability, never for auth policy.
   entry** — there is no durable `internal/receipts.LookupCurrentPubKey`
   store.
 - **SPEC-015 receipt-key rotation composes as follows (reconciled
-  v0.16 to shipped `phase4-coordinator/internal/ws/identity_signature.go`
+  v0.16 to shipped `coordinator/internal/ws/identity_signature.go`
   + `internal/pool/provider.go` and the v0.13 change-log old-key rule).** The
   key the coordinator uses to VERIFY `identity_signature` is selected by
   principal type (`identitySignaturePubkey`, `identity_signature.go:118-159`):
@@ -3264,7 +3264,7 @@ criteria in §5.2 by 25%.
     path (`identity_signature.go:118-159`).
 - **AC-026-13.** JCS parity between the App-local Swift canonicalizer
   and Go `billing.CanonicalJSON` is verified by a shared fixture at
-  `phase4-coordinator/test/jcs_fixtures/spec026_register.json`;
+  `coordinator/test/jcs_fixtures/spec026_register.json`;
   identical `/register` bodies canonicalize byte-for-byte identically
   in both languages.
 - **AC-026-13a.** Provider ID base32 parity is verified by a separate

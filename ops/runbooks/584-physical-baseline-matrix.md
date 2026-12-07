@@ -1,7 +1,7 @@
 # #584 physical per-tier floors and thermal/memory baseline matrix
 
 Companion to Partial #584 (PR #690 liveness split + FR-CAN22 floor) and the
-FR-CAN23 correlation package (`phase4-coordinator/internal/canarycorr`).
+FR-CAN23 correlation package (`coordinator/internal/canarycorr`).
 
 This document does **not** authorize Pearl canary re-enable. It defines the
 evidence matrix operators must collect before any go/no-go.

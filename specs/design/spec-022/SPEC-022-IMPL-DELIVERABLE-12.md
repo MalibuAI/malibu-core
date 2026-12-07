@@ -71,11 +71,11 @@ verified buyer debit if the coordinator verified the receipt before expiry.
 Validated with:
 
 ```bash
-cd phase4-coordinator && go test -count=1 ./internal/billing -run 'TestRequestSettlementFinality|TestSettlementReceiptPendingCanCloseWithValidReceiptBeforeDeadline|TestRecordMissingSettlementReceiptQuarantinesAfterDeadlineAndLateReceiptNoops'
-cd phase5-gateway && go test -count=1 ./internal/router -run 'TestSPEC022GatewaySettlementReconcile|TestSPEC022GatewayStreamingSettlementTrailersControlBuyerDebit|TestSPEC022GatewayStreamingNonOKFinalityBoundsHold'
-cd phase5-gateway && go test -count=1 ./internal/storage/sqlite -run 'TestQuotaSettlementHoldColumnMigration|TestListSettlementHeldReservationsSkipsOrdinaryActive|TestClampReservationExpiryBoundsActiveHold|TestReservationErrorBranches|TestUsageEventsCoordinatorObservedSourceMigration|TestUsageEventsSqliteMasterByteIdenticalAcrossPaths|TestUsageEventsCompositePKAndSchemaV2CommitAtomically'
-cd phase4-coordinator && go test -count=1 ./...
-cd phase5-gateway && go test -count=1 ./...
+cd coordinator && go test -count=1 ./internal/billing -run 'TestRequestSettlementFinality|TestSettlementReceiptPendingCanCloseWithValidReceiptBeforeDeadline|TestRecordMissingSettlementReceiptQuarantinesAfterDeadlineAndLateReceiptNoops'
+cd gateway && go test -count=1 ./internal/router -run 'TestSPEC022GatewaySettlementReconcile|TestSPEC022GatewayStreamingSettlementTrailersControlBuyerDebit|TestSPEC022GatewayStreamingNonOKFinalityBoundsHold'
+cd gateway && go test -count=1 ./internal/storage/sqlite -run 'TestQuotaSettlementHoldColumnMigration|TestListSettlementHeldReservationsSkipsOrdinaryActive|TestClampReservationExpiryBoundsActiveHold|TestReservationErrorBranches|TestUsageEventsCoordinatorObservedSourceMigration|TestUsageEventsSqliteMasterByteIdenticalAcrossPaths|TestUsageEventsCompositePKAndSchemaV2CommitAtomically'
+cd coordinator && go test -count=1 ./...
+cd gateway && go test -count=1 ./...
 ```
 
 ## Remaining gap

@@ -65,7 +65,7 @@ unauthenticated identity source.
   FROM stats_reader, provider_portal` ensures the request-path
   + portal roles cannot read it.
 - Integration test `TestAC9_StatsReaderPermissionDeniedOnLedger`
-  in `phase4-coordinator/internal/stats/integration_test.go`
+  in `coordinator/internal/stats/integration_test.go`
   asserts `stats_reader` is denied SELECT on `provider_tokens`
   (alongside the SPEC-005 ledger tables).
 - This file is referenced in the Step 1 PR description.

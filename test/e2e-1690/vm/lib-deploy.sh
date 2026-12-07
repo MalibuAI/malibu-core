@@ -1,6 +1,6 @@
 # shellcheck shell=bash
 # In-VM operator actions: install the coordinator the way the Pearl deploy
-# does, deploy the gateway with the REAL phase5-gateway/dist/deploy-pearl-vps.sh,
+# does, deploy the gateway with the REAL gateway/dist/deploy-pearl-vps.sh,
 # flip gateway config keys, nginx 503 cut-over. Source after lib.sh.
 
 # autotune_install <worktree>: the committed signed release (production keys,
@@ -31,7 +31,7 @@ coord_healthz() { curl -fsS --max-time 5 http://127.0.0.1:8443/healthz; }
 # coord_install <old|new>: binary swap as deploy-pearl-vps.sh / the updater do
 # (the .prev snapshot, root:macprovider 0750, the tree's systemd unit), then a
 # graceful restart and a /healthz wait. HARNESS LIMITATION: the full
-# phase4-coordinator/dist/deploy-pearl-vps.sh (signed release tags, GitHub
+# coordinator/dist/deploy-pearl-vps.sh (signed release tags, GitHub
 # release assets, catalog canary Mac) is not run here; #1690 does not change it
 # and the #1693 harness exercises it.
 coord_install() {
@@ -41,7 +41,7 @@ coord_install() {
   [ -x /opt/macprovider/coordinator ] && install -o root -g macprovider -m 0750 /opt/macprovider/coordinator /opt/macprovider/coordinator.prev
   install -o root -g macprovider -m 0750 "$b/coordinator-linux-amd64" /opt/macprovider/coordinator
   install -o root -g root -m 0755 "$b/coordinator-cli-linux-amd64" /opt/macprovider/coordinator-cli
-  install -o root -g root -m 0644 /root/e2e/wt-$side/phase4-coordinator/dist/macprovider-coordinator.service /etc/systemd/system/macprovider-coordinator.service
+  install -o root -g root -m 0644 /root/e2e/wt-$side/coordinator/dist/macprovider-coordinator.service /etc/systemd/system/macprovider-coordinator.service
   systemctl daemon-reload
   systemctl enable macprovider-coordinator >/dev/null 2>&1
   systemctl start macprovider-coordinator
@@ -57,10 +57,10 @@ coord_install() {
 gw_deploy() {
   local side="$1" label="${2:-$1}" wt=/root/e2e/wt-$1 rc=0 logf
   logf=$E2E_LOGS/gw-deploy-$label-$(date -u +%H%M%S).log
-  cp /root/e2e/bins/$side/gateway-linux-amd64 "$wt/phase5-gateway/dist/gateway-linux-amd64"
+  cp /root/e2e/bins/$side/gateway-linux-amd64 "$wt/gateway/dist/gateway-linux-amd64"
   ( cd "$wt" && PATH="$E2E_H/shims:$PATH" SSH_KEY=/root/.ssh/e2e_operator VPS_HOST=127.0.0.1 VPS_USER=root \
-      bash phase5-gateway/dist/deploy-pearl-vps.sh ) >"$logf" 2>&1 || rc=$?
-  rm -f "$wt/phase5-gateway/dist/gateway-linux-amd64"
+      bash gateway/dist/deploy-pearl-vps.sh ) >"$logf" 2>&1 || rc=$?
+  rm -f "$wt/gateway/dist/gateway-linux-amd64"
   grep -o 'db snapshot saved at [^ ]*' "$logf" | sed 's/db snapshot saved at //' | tail -1 >/root/e2e/gw-snapshot-$label.path || true
   echo "$side" >/root/e2e/gateway.side
   log "gateway deploy $side rc=$rc log=$logf snapshot=$(cat /root/e2e/gw-snapshot-$label.path)"

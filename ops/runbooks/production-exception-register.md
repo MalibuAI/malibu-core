@@ -90,8 +90,8 @@ It does **not** prove Pearl has no unregistered exceptions.
 
 Always invoked by:
 
-- `phase4-coordinator/dist/check-deploy-config.sh`
-- `phase5-gateway/dist/deploy-pearl-vps.sh` (runs **before** any
+- `coordinator/dist/check-deploy-config.sh`
+- `gateway/dist/deploy-pearl-vps.sh` (runs **before** any
   deploy mutation; `SKIP_C2_CHECK` is no longer supported)
 
 ```bash

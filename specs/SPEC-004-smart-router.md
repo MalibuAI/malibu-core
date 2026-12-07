@@ -133,7 +133,7 @@ model ID routing, and no sticky affinity.
 
 ```
 Implement SPEC-004. As you work, maintain a running
-phase4-coordinator/implementation-notes.html that captures anything
+coordinator/implementation-notes.html that captures anything
 I should know about how the implementation diverges from or interprets
 the spec:
 
@@ -434,7 +434,7 @@ operator-key admin traffic that bypasses the gateway. The buyer-facing
 nginx vhost in front of the gateway uses `client_max_body_size 8M`; the
 coordinator is the second, tighter ceiling.
 
-**Implementation gap (tracked as a followup).** _RESOLVED 2026-06-26 (`docs/OPEN_QUESTIONS.md` triage): closed. The "gap" described below was closed in code after v0.3.1 was written. `phase4-coordinator/internal/config/config.go:112` defines `Limits.MaxChatRequestBodyBytes int64` (yaml: `limits.max_chat_request_body_bytes`), default `1 << 20`, validated `> 0` and `<= 128 MiB`. `phase4-coordinator/internal/buyer/server.go:1121-1133` enforces the cap with `io.LimitReader(r.Body, maxBodyBytes+1)` and returns `413 request_too_large` with the OpenAI-shape envelope. Operator-tunable without a code rebuild — exactly what this paragraph asked for._
+**Implementation gap (tracked as a followup).** _RESOLVED 2026-06-26 (`docs/OPEN_QUESTIONS.md` triage): closed. The "gap" described below was closed in code after v0.3.1 was written. `coordinator/internal/config/config.go:112` defines `Limits.MaxChatRequestBodyBytes int64` (yaml: `limits.max_chat_request_body_bytes`), default `1 << 20`, validated `> 0` and `<= 128 MiB`. `coordinator/internal/buyer/server.go:1121-1133` enforces the cap with `io.LimitReader(r.Body, maxBodyBytes+1)` and returns `413 request_too_large` with the OpenAI-shape envelope. Operator-tunable without a code rebuild — exactly what this paragraph asked for._
 
 The v0.3.1 implementation
 hardcodes the cap as a Go `const` in `internal/buyer/server.go` with no
@@ -1048,7 +1048,7 @@ column.
 
 Primary files:
 
-- `phase4-coordinator/internal/buyer/server.go`
+- `coordinator/internal/buyer/server.go`
   - Extend `selectProvider` / `selectProviderExcluding` into a route plan that
     can resolve model classes, apply sticky preference, expose candidate sets,
     and share excluded-provider state across F-4 and SPEC-004 retry attempts.
@@ -1057,22 +1057,22 @@ Primary files:
   - Do not implement Pillar A sticky affinity until SPEC-006 v0.8 supplies
     `routing_internal.conversation_key` and lifts the § 1.3 sticky-caching
     prohibition for this use. Pillars B, C, and D do not depend on that gate.
-- `phase4-coordinator/internal/pool/provider.go`
+- `coordinator/internal/pool/provider.go`
   - Continue using `Provider.RoutingEligible()` as the final state/capacity
     eligibility gate. Do not duplicate state logic in the smart router.
   - Add helper APIs only if needed for stable provider/session lookup and
     breaker-held visibility in filter-reason logs.
-- `phase4-coordinator/internal/config/config.go`
+- `coordinator/internal/config/config.go`
   - Add `RoutingConfig` fields for sticky, model classes, retries,
     `retry_per_attempt_timeout_s`, `max_providers_faulted_per_request`, and
     tiebreak config with default-preserving values.
   - Add validation for class aliases/objectives and safe retry/epsilon bounds.
-- Inline fault doubles in `phase4-coordinator/internal/buyer/server_test.go`
+- Inline fault doubles in `coordinator/internal/buyer/server_test.go`
   (see `deadMidInferenceRelay` and neighbors; wired via `WithRelay`)
   - Add deterministic provider-disconnect, 502, 504, pre-commit stream failure,
     post-commit stream failure, buyer cancel, wake-from-sleep `warm_up` degraded,
     and breaker-held scenarios alongside the existing dead-WS/failover doubles.
-- `phase4-coordinator/tools/mockprovider/`
+- `coordinator/tools/mockprovider/`
   - Reuse mock providers for multi-provider routing, class, retry, and
     randomized-distribution acceptance tests.
 

@@ -1,39 +1,39 @@
 # Root Makefile — Go core, protocol, verifier, integration, and golden-path gates.
 
 .PHONY: test test-coordinator test-coordinator-race test-coordinator-billing-race test-coordinator-integration \
-        test-gateway test-phase7-verify test-relayblind test-integration test-dist \
-        vet vet-coordinator vet-gateway vet-phase7-verify vet-relayblind vet-integration vet-network-harness \
+        test-gateway test-verify test-relayblind test-integration test-dist \
+        vet vet-coordinator vet-gateway vet-verify vet-relayblind vet-integration vet-network-harness \
         lint-coordinator \
         golden-lint golden-specs golden-drift golden-affected golden-check \
         build-linux check check-exceptions fmt fmt-check
 
-test: test-coordinator test-gateway test-phase7-verify test-relayblind test-integration
+test: test-coordinator test-gateway test-verify test-relayblind test-integration
 
 test-coordinator:
-	cd phase4-coordinator && go test -timeout 30m ./...
+	cd coordinator && go test -timeout 30m ./...
 
 test-coordinator-race:
-	cd phase4-coordinator && go test -race -timeout 30m $$(go list ./... | grep -v '/internal/billing$$')
+	cd coordinator && go test -race -timeout 30m $$(go list ./... | grep -v '/internal/billing$$')
 
 test-coordinator-billing-race:
-	cd phase4-coordinator && go test -race -gcflags='modernc.org/...=-d=checkptr=0' -timeout 24m ./internal/billing
+	cd coordinator && go test -race -gcflags='modernc.org/...=-d=checkptr=0' -timeout 24m ./internal/billing
 
 test-coordinator-integration:
-	cd phase4-coordinator && go test -tags=integration -timeout 10m ./internal/stats/... ./internal/onboarding/... ./internal/rewards/... ./cmd/coordinator/...
+	cd coordinator && go test -tags=integration -timeout 10m ./internal/stats/... ./internal/onboarding/... ./internal/rewards/... ./cmd/coordinator/...
 
 lint-coordinator:
 	@command -v golangci-lint >/dev/null 2>&1 || { \
 		echo "golangci-lint not found; install: go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.12.2"; \
 		exit 1; \
 	}
-	cd phase4-coordinator && golangci-lint run --config=.golangci.yml ./...
+	cd coordinator && golangci-lint run --config=.golangci.yml ./...
 
 test-gateway:
-	cd phase5-gateway && go test ./...
+	cd gateway && go test ./...
 
-test-phase7-verify:
-	cd phase7-verify && go test -race -count=1 ./...
-	cd phase7-verify && go test -race -count=1 -tags=integration -timeout 60s .
+test-verify:
+	cd verify && go test -race -count=1 ./...
+	cd verify && go test -race -count=1 -tags=integration -timeout 60s .
 
 test-relayblind:
 	cd relayblind && go test -race -count=1 ./...
@@ -41,16 +41,16 @@ test-relayblind:
 test-integration:
 	cd test/integration && go test -race -count=1 -timeout 10m ./...
 
-vet: vet-coordinator vet-gateway vet-phase7-verify vet-relayblind vet-integration vet-network-harness
+vet: vet-coordinator vet-gateway vet-verify vet-relayblind vet-integration vet-network-harness
 
 vet-coordinator:
-	cd phase4-coordinator && go vet ./...
+	cd coordinator && go vet ./...
 
 vet-gateway:
-	cd phase5-gateway && go vet ./...
+	cd gateway && go vet ./...
 
-vet-phase7-verify:
-	cd phase7-verify && go vet ./...
+vet-verify:
+	cd verify && go vet ./...
 
 vet-relayblind:
 	cd relayblind && go vet ./...
@@ -62,21 +62,21 @@ vet-network-harness:
 	cd test/network-harness && go vet ./...
 
 build-linux:
-	phase4-coordinator/scripts/build-linux.sh
-	phase5-gateway/scripts/build-linux.sh
+	coordinator/scripts/build-linux.sh
+	gateway/scripts/build-linux.sh
 
 check-exceptions:
 	python3 scripts/check-production-exceptions.py validate
 	python3 scripts/check-production-exceptions.py report
 
 check: check-exceptions
-	bash phase4-coordinator/dist/test/check_deploy_config_test.sh
+	bash coordinator/dist/test/check_deploy_config_test.sh
 
 test-dist:
-	bash phase4-coordinator/dist/test/check_deploy_config_test.sh
-	bash phase4-coordinator/dist/test/coordinator_release_tag_guard.test.sh
+	bash coordinator/dist/test/check_deploy_config_test.sh
+	bash coordinator/dist/test/coordinator_release_tag_guard.test.sh
 
-GO_MODULES := phase4-coordinator phase5-gateway phase7-verify relayblind test/integration test/network-harness
+GO_MODULES := coordinator gateway verify relayblind test/integration test/network-harness
 
 fmt:
 	gofmt -w $(GO_MODULES)

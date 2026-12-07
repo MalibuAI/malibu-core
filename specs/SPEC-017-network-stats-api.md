@@ -349,7 +349,7 @@ back into v0.1.
 
 This SPEC does NOT modify the existing operator-bearer-gated
 **explorer** at `/admin/explorer/*` (SPEC-002 §7.8, implemented at
-`phase4-coordinator/internal/explorer/handlers.go`). Explorer is
+`coordinator/internal/explorer/handlers.go`). Explorer is
 internal-ops admin; SPEC-017 is public read. Both run inside the same
 coordinator binary but use distinct DB roles (§7.2), distinct mount
 paths, distinct rate-limit zones, and distinct request loggers.
@@ -632,20 +632,20 @@ explorer. Both reach Postgres but via distinct DB roles; see §7.2.
 
 ### 4.2 New components
 
-- `phase4-coordinator/internal/stats/` — new Go package for the public
-  handlers. MUST NOT import `phase4-coordinator/internal/billing/` or
-  `phase4-coordinator/internal/explorer/`.
-- `phase4-coordinator/internal/stats/rollup/` — new subpackage for the
+- `coordinator/internal/stats/` — new Go package for the public
+  handlers. MUST NOT import `coordinator/internal/billing/` or
+  `coordinator/internal/explorer/`.
+- `coordinator/internal/stats/rollup/` — new subpackage for the
   rollup job. MAY import billing/session/pool packages (read-only) since
   it runs out-of-band, not on the request path.
-- `phase4-coordinator/internal/stats/store/` — narrow read-only DAO over
+- `coordinator/internal/stats/store/` — narrow read-only DAO over
   `stats_*` tables, used exclusively by handlers.
 - Postgres role `stats_reader` — `SELECT` on the request-path
   readable set defined in §7.2.1 (`stats_*` projections + the
   SPEC-017-owned side tables needed at request time); explicitly
   denied on billing/session/pool tables. Created by a new migration
   in §7.2.
-- **(v0.2.1)** `phase4-coordinator/internal/buyer/` intake aggregator —
+- **(v0.2.1)** `coordinator/internal/buyer/` intake aggregator —
   an in-process, fixed-memory Space-Saving summary (SPEC-023 §16.2(a)
   item 4) fed from the buyer chat handler at the point where an
   authenticated request's model string resolves to no admitted catalog
@@ -3488,7 +3488,7 @@ challenge each and propose pins for v0.2.
 
 ## 12. References
 
-- `phase4-coordinator/internal/explorer/handlers.go` (existing
+- `coordinator/internal/explorer/handlers.go` (existing
   operator-only explorer; pattern for window parsing, bearer auth,
   in-process rate limiter)
 - `specs/SPEC-002-coordinator.md` §4.2, §7.2 (coordinator binary

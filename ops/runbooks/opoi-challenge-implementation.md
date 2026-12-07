@@ -48,7 +48,7 @@ PoM remains **audit-only** (see `research/pom-mlx-microbench/RESULTS.md`).
 
 | Component | Path | Lines (approx) |
 |-----------|------|----------------|
-| Sweep loop | `phase4-coordinator/internal/ws/server.go` | 1963+ |
+| Sweep loop | `coordinator/internal/ws/server.go` | 1963+ |
 | WS probe | `runWSCanaryProbeAttempt` | 2128 |
 | HTTP probe | `runHTTPCanaryProbeAttempt` | 2163 |
 | Nonce embed | `buildCanaryBodyFromRandom` | 2203 |
@@ -63,10 +63,10 @@ All `go test ./internal/ws/ ./internal/config/ ./internal/pool/ -run Canary` —
 
 | File | Change |
 |------|--------|
-| `phase4-coordinator/coordinator.yaml.example` | `canary_enabled: true`, challenge bank with 2 entries |
-| `phase4-coordinator/dist/coordinator.yaml.example` | `canary_enabled: false` (production template), challenge bank commented for reference |
-| `phase4-coordinator/coordinator.opoi-v0-staging.yaml` | New staging overlay — `canary_enabled: true` + full challenge bank |
-| `phase4-coordinator/dist/coordinator.yaml` | Comment block near pool section; canaries **not** enabled on Pearl yet |
+| `coordinator/coordinator.yaml.example` | `canary_enabled: true`, challenge bank with 2 entries |
+| `coordinator/dist/coordinator.yaml.example` | `canary_enabled: false` (production template), challenge bank commented for reference |
+| `coordinator/coordinator.opoi-v0-staging.yaml` | New staging overlay — `canary_enabled: true` + full challenge bank |
+| `coordinator/dist/coordinator.yaml` | Comment block near pool section; canaries **not** enabled on Pearl yet |
 
 ```yaml
 pool:
@@ -92,7 +92,7 @@ pool:
 
 ### 2.3 Model-specific banks (Session B / W3)
 
-Per-model challenge banks with optional latency gates live under `pool.model_class_challenges` (Proof of Weights W3). When a provider's active `model_id` matches a bank key, canaries use that bank instead of the global `canary_challenges` list. See `ops/runbooks/proof-of-weights-implementation.md` §5 (when committed) and `phase4-coordinator/internal/ws/canary_probe.go`.
+Per-model challenge banks with optional latency gates live under `pool.model_class_challenges` (Proof of Weights W3). When a provider's active `model_id` matches a bank key, canaries use that bank instead of the global `canary_challenges` list. See `ops/runbooks/proof-of-weights-implementation.md` §5 (when committed) and `coordinator/internal/ws/canary_probe.go`.
 
 Example:
 
@@ -121,7 +121,7 @@ Start with one bank per production model class before widening coverage.
 
 ```bash
 # 1. Copy overlay to Pearl (after PR merge + coordinator binary with --config-overlay)
-scp phase4-coordinator/coordinator.opoi-v0-staging.yaml pearl:/etc/macprovider/
+scp coordinator/coordinator.opoi-v0-staging.yaml pearl:/etc/macprovider/
 
 # 2. Validate merged config (no daemon start)
 ssh pearl
@@ -274,11 +274,11 @@ Append to `docs/decision-log.md`:
 ## 9. File checklist (PR)
 
 ```
-phase4-coordinator/internal/config/config.go          # OPoIExplicitWS, intervals
-phase4-coordinator/internal/ws/messages.go            # opoi_* types
-phase4-coordinator/internal/ws/server.go              # handler + schedule
-phase4-coordinator/internal/ws/opoi_test.go         # new
-phase4-coordinator/coordinator.yaml.example           # canary bank docs
+coordinator/internal/config/config.go          # OPoIExplicitWS, intervals
+coordinator/internal/ws/messages.go            # opoi_* types
+coordinator/internal/ws/server.go              # handler + schedule
+coordinator/internal/ws/opoi_test.go         # new
+coordinator/coordinator.yaml.example           # canary bank docs
 phase3-binary/Sources/macprovider-cli/CoordinatorClient.swift
 # (SPEC-OPOI-CHALLENGE-WS.md was planned as the normative home but is not yet written — see header)
 ops/runbooks/opoi-challenge-implementation.md         # this file

@@ -85,8 +85,8 @@ The key architectural boundary is already established.
 `specs/SPEC-002-coordinator.md` keeps the coordinator focused on routing, provider pool state, request logging, and
 billing state.
 
-`specs/SPEC-006-buyer-api.md` and `phase5-gateway/README.md` put buyer identity, API keys, quota, public status shaping,
-feedback, capacity controls, and kill switches in `phase5-gateway/`.
+`specs/SPEC-006-buyer-api.md` and `gateway/README.md` put buyer identity, API keys, quota, public status shaping,
+feedback, capacity controls, and kill switches in `gateway/`.
 
 The explorer may read both surfaces.
 
@@ -96,8 +96,8 @@ It must not create a parallel data store.
 
 Evidence:
 
-- `phase4-coordinator/internal/ws/server.go` - `phase4-coordinator/internal/ws/admin_endpoints.go` -
-`phase4-coordinator/internal/billing/endpoints.go` - `phase4-coordinator/cmd/coordinator/main.go` -
+- `coordinator/internal/ws/server.go` - `coordinator/internal/ws/admin_endpoints.go` -
+`coordinator/internal/billing/endpoints.go` - `coordinator/cmd/coordinator/main.go` -
 `specs/SPEC-002-coordinator.md` - `specs/SPEC-005-billing.md`
 
 Coordinator buyer HTTP endpoints:
@@ -143,7 +143,7 @@ It should not change existing admin semantics.
 
 Evidence:
 
-- `phase4-coordinator/internal/pool/provider.go` - `phase4-coordinator/internal/ws/server.go`
+- `coordinator/internal/pool/provider.go` - `coordinator/internal/ws/server.go`
 
 The in-memory provider registry exposes the current provider picture.
 
@@ -167,7 +167,7 @@ durable coordinator restart table.  - **[GAP]** Provider reconnect counts live i
 
 Evidence:
 
-- `phase4-coordinator/internal/requestlog/store.go` - `specs/SPEC-002-coordinator.md` - `specs/SPEC-005-billing.md`
+- `coordinator/internal/requestlog/store.go` - `specs/SPEC-002-coordinator.md` - `specs/SPEC-005-billing.md`
 
 Table: `request_log`.
 
@@ -198,7 +198,7 @@ Gaps:
 
 Evidence:
 
-- `phase4-coordinator/internal/auth/tokens.go`
+- `coordinator/internal/auth/tokens.go`
 
 Table: `provider_tokens`.
 
@@ -227,7 +227,7 @@ The explorer must never show `token_hash`.
 
 Evidence:
 
-- `phase4-coordinator/internal/billing/store.go` - `specs/SPEC-005-billing.md`
+- `coordinator/internal/billing/store.go` - `specs/SPEC-005-billing.md`
 
 Table: `ledger_request_credits`.
 
@@ -317,7 +317,7 @@ Gaps:
 
 Evidence:
 
-- `phase5-gateway/README.md` - `phase5-gateway/internal/router/server.go` - `specs/SPEC-006-buyer-api.md`
+- `gateway/README.md` - `gateway/internal/router/server.go` - `specs/SPEC-006-buyer-api.md`
 
 Gateway public/authenticated endpoints:
 
@@ -340,7 +340,7 @@ No read-only operator API-key directory.  - **[GAP]** No read-only capacity stat
 
 Evidence:
 
-- `phase5-gateway/internal/storage/sqlite/migrate.go` - `phase5-gateway/README.md`
+- `gateway/internal/storage/sqlite/migrate.go` - `gateway/README.md`
 
 Table: `accounts`.
 
@@ -736,7 +736,7 @@ Path segment (v0.5 — #245, normative typed prefix):
   either via direct SQL or via the gateway's `?account_id=`-
   scoped lookup; the coordinator-side dashboard emits typed
   `int_`-prefixed URLs by construction (see
-  `phase4-coordinator/internal/explorer/static/js/dashboard.js`
+  `coordinator/internal/explorer/static/js/dashboard.js`
   `linkFor`).
 
 Gateway proxy (v0.5 both-or-nothing + typed):

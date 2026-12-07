@@ -523,7 +523,7 @@ not enforce it, so the money-path gate is not complete until all three are live.
   `Authorization: Bearer <UpstreamCoordinatorBearer>` header on
   every forward. The coordinator treats `X-MacProvider-Account` as
   an internal-routing header (see
-  `phase4-coordinator/internal/buyer/server.go`
+  `coordinator/internal/buyer/server.go`
   `hasInternalRoutingHeader` / `internalBearerAuthorized` /
   `selectProviderExcluding`) and rejects buyer-port requests
   carrying it without the gateway-service-token bearer with
@@ -586,7 +586,7 @@ not enforce it, so the money-path gate is not complete until all three are live.
 **Change log v0.1:**
 - Initial draft following design exploration in specs/design/spec-006/SPEC-006-design.md.
 - Locked design choices captured from operator pre-commitments (see Section 2).
-- Defines the separate Go gateway service at phase5-gateway/ and the buyer-facing HTTP surface at https://api.malibu.tech.
+- Defines the separate Go gateway service at gateway/ and the buyer-facing HTTP surface at https://api.malibu.tech.
 - Defines authentication, key issuance, quota enforcement, usage accounting, feedback capture, status transparency, kill switches, capacity-burst protection, storage contracts, front-door contracts, instrumentation, failure modes, audit categories, and acceptance criteria.
 - Defers implementation to a later BUILD_PHASE5 or BUILD_PHASE6 prompt.
 
@@ -674,7 +674,7 @@ SPEC-006 defines Mac Provider's first public buyer-facing surface.
 
 The buyer-facing surface is a free, capped, OpenAI-compatible API for a live volunteer Mac pool.
 
-The public API is served by a separate Go gateway service in `phase5-gateway/`.
+The public API is served by a separate Go gateway service in `gateway/`.
 
 The canonical buyer URL is:
 
@@ -694,7 +694,7 @@ The gateway is responsible for buyer identity, buyer API keys, quota, public sta
 
 SPEC-006 covers:
 
-- A separate Go gateway service under `phase5-gateway/`.
+- A separate Go gateway service under `gateway/`.
 - Public endpoint routing at `api.malibu.tech`.
 - Public `/v1/models`.
 - Public `/v1/chat/completions`.
@@ -964,7 +964,7 @@ This section is read-only design input and MUST NOT be treated as a place to pro
 
 ### 2.1 Architecture
 
-- **Separate Go gateway service** at `phase5-gateway/` (consistent with the existing `phase3-binary/` and `phase4-coordinator/` naming). Binds its own port; separate systemd unit; its own deployment artifact.
+- **Separate Go gateway service** at `gateway/` (consistent with the existing `phase3-binary/` and `coordinator/` naming). Binds its own port; separate systemd unit; its own deployment artifact.
 - **Coordinator stays router-only.** SPEC-002 v1.1.3's "coordinator is a router" charter is preserved. Coordinator's buyer port (currently bound `0.0.0.0:8443`) MUST be rebound to `127.0.0.1:8443` as part of this migration. All public `/v1/*` traffic goes through gateway.
 - **Designed for 10K-Mac scale.** Specifically:
   - Stateless request handlers. No in-process rate-limit counters, no in-process session caches, no in-process quota state.
@@ -1169,13 +1169,13 @@ Do NOT adopt a docs platform.
 
 ### 3.1 Gateway
 
-The gateway is the public Go service deployed from `phase5-gateway/`.
+The gateway is the public Go service deployed from `gateway/`.
 
 The gateway accepts buyer HTTP requests, authenticates or classifies them, enforces quotas and kill switches, forwards eligible inference requests to a coordinator backend, and shapes public responses.
 
 ### 3.2 Coordinator
 
-The coordinator is the SPEC-002 router service in `phase4-coordinator/`.
+The coordinator is the SPEC-002 router service in `coordinator/`.
 
 The coordinator maintains the provider pool and routes inference to providers.
 
@@ -1247,8 +1247,8 @@ The hot path includes auth lookup, kill-switch check, quota check, concurrency r
 
 The v1 deployment MUST contain:
 
-- `phase4-coordinator` running the SPEC-002 router.
-- `phase5-gateway` running the SPEC-006 public gateway.
+- `coordinator` running the SPEC-002 router.
+- `gateway` running the SPEC-006 public gateway.
 - TLS termination for `api.malibu.tech` in front of the gateway.
 - TLS termination for `coordinator.malibu.tech` in front of coordinator operator/provider paths.
 - SQLite storage for gateway v1 state on Pearl VPS.
@@ -1634,7 +1634,7 @@ The gateway MUST install panic recovery middleware that converts unexpected pani
 
 **Overrides.** SPEC-019's structured-output terminal error carries a provider-reported `retryable` value (`end.Retryable`) that overrides `malformed_json_response` / `json_schema_validation_failed`'s default for that specific response; BOTH the coordinator's non-streaming writer (`writeProviderStructuredOutputError`) and its streaming SSE writer (`writeSSEErrorWithRetryable`, at the synthesized-terminal-error site) honor it, so the two transports agree on the buyer-visible value for the same terminal outcome.
 
-Carried items (mixed carried / resolved): (1) `response_byte_cap_exceeded` has a locked cross-spec disagreement — SPEC-019's error-code table documents it as retryable, while this table and SPEC-018 document it as `false` (SPEC-019 §11 Open questions / audit hooks already tracks this as a v0.1.5 LOCKED drift); this note does not assert a value for it. (2) RESOLVED (runbook item 20): the coordinator's streaming SSE terminal-error writer now honors the `end.Retryable` override the non-streaming writer does — the synthesized-SSE-error site passes `end.Retryable` through `writeSSEErrorWithRetryable`, so both transports agree. (3) A legacy cross-version response body that predates this field entirely (and so omits `retryable`) falls back to the receiving service's own code-based classification rather than a value read from that body; current-to-current traffic is unaffected, since every current writer on both services stamps the field. (4) A provider-originated error body forwarded verbatim (e.g. the coordinator's null-usage provider-error passthrough, `internal/buyer/server.go:2429`; the gateway's receipt-eligible provider-error passthrough, `phase5-gateway/internal/router/chat_proxy.go`'s `passThroughReceiptEligibleProviderError`) is not rewritten to inject `retryable` — the provider, not the coordinator or gateway, authored that envelope, and mutating a verbatim pass-through body would itself be a fidelity bug. Such a body may omit `retryable` entirely; this is a documented exception to the MUST above, not a violation of it. (5) The completeness tests (`TestCoordinatorErrorCodeCompleteness`, `TestGatewayErrorCodeCompleteness`) guard only the current hand-curated code inventory in each test file — they do not parse source at test time and so cannot catch a brand-new write site with a brand-new code by construction; a genuine future-proof guard (AST-based or a compile-time registration requirement) is a separate, unimplemented follow-up.
+Carried items (mixed carried / resolved): (1) `response_byte_cap_exceeded` has a locked cross-spec disagreement — SPEC-019's error-code table documents it as retryable, while this table and SPEC-018 document it as `false` (SPEC-019 §11 Open questions / audit hooks already tracks this as a v0.1.5 LOCKED drift); this note does not assert a value for it. (2) RESOLVED (runbook item 20): the coordinator's streaming SSE terminal-error writer now honors the `end.Retryable` override the non-streaming writer does — the synthesized-SSE-error site passes `end.Retryable` through `writeSSEErrorWithRetryable`, so both transports agree. (3) A legacy cross-version response body that predates this field entirely (and so omits `retryable`) falls back to the receiving service's own code-based classification rather than a value read from that body; current-to-current traffic is unaffected, since every current writer on both services stamps the field. (4) A provider-originated error body forwarded verbatim (e.g. the coordinator's null-usage provider-error passthrough, `internal/buyer/server.go:2429`; the gateway's receipt-eligible provider-error passthrough, `gateway/internal/router/chat_proxy.go`'s `passThroughReceiptEligibleProviderError`) is not rewritten to inject `retryable` — the provider, not the coordinator or gateway, authored that envelope, and mutating a verbatim pass-through body would itself be a fidelity bug. Such a body may omit `retryable` entirely; this is a documented exception to the MUST above, not a violation of it. (5) The completeness tests (`TestCoordinatorErrorCodeCompleteness`, `TestGatewayErrorCodeCompleteness`) guard only the current hand-curated code inventory in each test file — they do not parse source at test time and so cannot catch a brand-new write site with a brand-new code by construction; a genuine future-proof guard (AST-based or a compile-time registration requirement) is a separate, unimplemented follow-up.
 
 ### 5.3 `GET /v1/models`
 
@@ -4579,12 +4579,12 @@ Constraints on the envelope:
    - DEFAULT: `error.code` MUST equal the settled `usage_events.outcome` value. Examples of values where gateway writes both sides identically: `stream_truncated`, `stream_malformed`, `stream_output_exceeded`, `upstream_error`, `provider_timeout`.
    - PASS-THROUGH EXCLUSION: terminal envelopes the gateway FORWARDS verbatim without writing its own `usage_events` row (the SPEC-019 v0.2 pass-through allow-list, e.g. `response_byte_cap_exceeded`, `malformed_json_response`, `json_schema_validation_failed`, and the provider-emitted `provider_timeout` variant) have no settlement row to match — this mapping clause does not apply to them. Their shape/position rules still apply (per §17.7.1 clauses 1, 3, 4).
    - NAMED MAPPING EXCEPTIONS — each entry below is a named gateway divergence (gateway writes a `usage_events` row AND the buyer-visible `error.code` is different) that this clause permits explicitly:
-     - `error.code = "provider_disconnected"` ↔ `usage_events.outcome = "stream_truncated"`. Reference: `writeProviderDisconnectedSSE` in `phase5-gateway/internal/router/chat_proxy.go`, which calls `writeSSEError(..., "server_error", "provider_disconnected")` for the SPEC-002 FR-B6 envelope while the gateway settles as `stream_truncated`.
-     - (v0.9.54, #1570) `error.code = "upstream_provider_error"` ↔ `usage_events.outcome = "stream_malformed"` and `error.code = "provider_disconnected"` ↔ `usage_events.outcome = "stream_malformed"`. Reference: `coordinatorStreamTerminalError` in `phase5-gateway/internal/router/chat_proxy.go`. A coordinator post-commit terminal frame with code `provider_error` (normalized per §17 to `upstream_provider_error`) or `provider_disconnected` is emitted with that code, while the gateway settles the stream exactly as before, as `stream_malformed`.
-     - (v0.9.67, SPEC-006-R024) `error.code = "request_timeout"` ↔ `usage_events.outcome = "provider_timeout"`. Reference: `settleIdleTimeout` in `phase5-gateway/internal/router/chat_proxy.go`. A plain stream cut by its stream ceiling tells the buyer the request ran out of time; it settles exactly as a gateway timeout always has (§17.7 504 rows: prompt plus the observed completion).
+     - `error.code = "provider_disconnected"` ↔ `usage_events.outcome = "stream_truncated"`. Reference: `writeProviderDisconnectedSSE` in `gateway/internal/router/chat_proxy.go`, which calls `writeSSEError(..., "server_error", "provider_disconnected")` for the SPEC-002 FR-B6 envelope while the gateway settles as `stream_truncated`.
+     - (v0.9.54, #1570) `error.code = "upstream_provider_error"` ↔ `usage_events.outcome = "stream_malformed"` and `error.code = "provider_disconnected"` ↔ `usage_events.outcome = "stream_malformed"`. Reference: `coordinatorStreamTerminalError` in `gateway/internal/router/chat_proxy.go`. A coordinator post-commit terminal frame with code `provider_error` (normalized per §17 to `upstream_provider_error`) or `provider_disconnected` is emitted with that code, while the gateway settles the stream exactly as before, as `stream_malformed`.
+     - (v0.9.67, SPEC-006-R024) `error.code = "request_timeout"` ↔ `usage_events.outcome = "provider_timeout"`. Reference: `settleIdleTimeout` in `gateway/internal/router/chat_proxy.go`. A plain stream cut by its stream ceiling tells the buyer the request ran out of time; it settles exactly as a gateway timeout always has (§17.7 504 rows: prompt plus the observed completion).
    - Any future divergence MUST be added to this list as a named mapping (with reference implementation citation) BEFORE the divergent code path ships. Unlisted divergences MUST be treated by the harness as uncorroborated overbill candidates.
 3. The envelope MUST be the LAST data frame on the stream before `[DONE]` or EOF. Content frames MUST NOT follow the envelope. Additional data frames sent AFTER `[DONE]` are invisible to OpenAI-style clients; the harness MUST stop reading at the first `[DONE]` and MUST NOT count post-`[DONE]` content (envelope or otherwise) as part of buyer-side corroboration evidence. (#232 R3 SEC HIGH.)
-4. Reference implementations: `writeSSEError`, `writeStructuredOutputTimeoutSSE`, `writeProviderDisconnectedSSE` in `phase5-gateway/internal/router/chat_proxy.go`.
+4. Reference implementations: `writeSSEError`, `writeStructuredOutputTimeoutSSE`, `writeProviderDisconnectedSSE` in `gateway/internal/router/chat_proxy.go`.
 
 This contract is what the harness reconciler relies on to corroborate the gateway's `usage_events.outcome` label when suppressing fallback pairs from the I1 overbill check (`GatewayOverbillVsHarnessTokens` / `GatewayOverbillVsCoordinatorTokens` / `AbsGatewayCoordinatorMismatchTokens`). Without this clause the gateway's outcome label is a trust gate: a buggy or attacker-controlled gateway could label a real overbill as `stream_truncated` to hide it from I1 (#229 R6 security HIGH → #232).
 
@@ -4629,8 +4629,8 @@ For accounts in `auth.wholesale_account_ids` only:
 Verification:
 
 1. Inspect repo tree after implementation.
-2. Confirm gateway code lives under `phase5-gateway/`.
-3. Confirm coordinator code remains under `phase4-coordinator/`.
+2. Confirm gateway code lives under `gateway/`.
+3. Confirm coordinator code remains under `coordinator/`.
 4. Confirm gateway has its own build artifact.
 5. Confirm gateway has its own systemd unit or deployment template.
 
@@ -4966,7 +4966,7 @@ Branches:
   - Expected: HTTP 400 with JSON `{"error":{"type":"invalid_request_error","code":"oauth_callback_not_allowed"}}`; no account or key is issued.
   - Verification: `curl -si "https://api.malibu.tech/auth/github/callback?code=<valid-code>&state=<valid-state>&redirect_uri=https://evil.example/callback" | grep -q "HTTP/.* 400" && curl -s "https://api.malibu.tech/auth/github/callback?code=<valid-code>&state=<valid-state>&redirect_uri=https://evil.example/callback" | jq -e '.error.type == "invalid_request_error" and .error.code == "oauth_callback_not_allowed"'`
 
-Go verification: `go test ./phase5-gateway/... -run TestOAuthCallbackAllowlist`
+Go verification: `go test ./gateway/... -run TestOAuthCallbackAllowlist`
 
 ### AC-27: token revocation latency
 
@@ -4988,7 +4988,7 @@ Verification command:
 
 ```text
 curl -i -H "Authorization: Bearer <revoked-key>" https://api.malibu.tech/v1/models
-go test ./phase5-gateway/... -run TestKeyRevocationLatency
+go test ./gateway/... -run TestKeyRevocationLatency
 ```
 
 ### AC-28: kill-switch persistence
@@ -5012,7 +5012,7 @@ Verification command:
 
 ```text
 curl -i -H "Authorization: Bearer <key>" https://api.malibu.tech/v1/chat/completions
-go test ./phase5-gateway/... -run TestKillSwitchPersistsAcrossRestart
+go test ./gateway/... -run TestKillSwitchPersistsAcrossRestart
 ```
 
 ### AC-29: OAuth state CSRF defense
@@ -5032,7 +5032,7 @@ Branches:
   - Expected: HTTP 302 redirect response whose `Location` is the sign-in's return address with a `handoff` or `error` parameter; body MAY be empty and MUST NOT contain `oauth_state_invalid`.
   - Verification: `curl -i -o /dev/null -w "%{http_code} %{redirect_url}\n" "https://api.malibu.tech/auth/github/callback?code=<valid-code>&state=<stored-state>&redirect_uri=https://api.malibu.tech/auth/github/callback" | grep -Eq '^302 .*/console/auth/callback.html'`
 
-Go verification: `go test ./phase5-gateway/... -run TestOAuthStateCSRF`
+Go verification: `go test ./gateway/... -run TestOAuthStateCSRF`
 
 ### AC-30: OAuth scope minimization
 
@@ -5051,7 +5051,7 @@ Branches:
   - Expected: HTTP 403 with JSON `{"error":{"type":"permission_error","code":"oauth_scope_forbidden"}}` and an audit event with `event_type: "oauth_scope_rejected"`.
   - Verification: `curl -si "https://api.malibu.tech/auth/github/callback?code=<elevated-scope-code>&state=<valid-state>&redirect_uri=https://api.malibu.tech/auth/github/callback" | grep -q "HTTP/.* 403" && curl -s "https://api.malibu.tech/auth/github/callback?code=<elevated-scope-code>&state=<valid-state>&redirect_uri=https://api.malibu.tech/auth/github/callback" | jq -e '.error.type == "permission_error" and .error.code == "oauth_scope_forbidden"'`
 
-Go verification: `go test ./phase5-gateway/... -run TestOAuthScopeMinimization`
+Go verification: `go test ./gateway/... -run TestOAuthScopeMinimization`
 
 ### AC-31: key rotation preserves history
 
@@ -5076,7 +5076,7 @@ Verification command:
 ```text
 curl -i -H "Authorization: Bearer <old-key>" https://api.malibu.tech/v1/usage
 curl -i -H "Authorization: Bearer <new-key>" https://api.malibu.tech/v1/usage
-go test ./phase5-gateway/... -run TestKeyRotationPreservesHistory
+go test ./gateway/... -run TestKeyRotationPreservesHistory
 ```
 
 ### AC-32: capacity tier de-escalation
@@ -5100,7 +5100,7 @@ Verification command:
 
 ```text
 curl -i -H "Authorization: Bearer <operator-key>" -X POST http://127.0.0.1:9443/admin/capacity-tier/evaluate
-go test ./phase5-gateway/... -run TestCapacityTierDeescalation
+go test ./gateway/... -run TestCapacityTierDeescalation
 ```
 
 ### AC-33: feedback summary aggregation shape
@@ -5125,7 +5125,7 @@ Verification command:
 
 ```text
 curl -i -H "Authorization: Bearer <operator-key>" "http://127.0.0.1:9443/admin/feedback-summary?window=7d"
-go test ./phase5-gateway/... -run TestFeedbackSummaryAggregation
+go test ./gateway/... -run TestFeedbackSummaryAggregation
 ```
 
 ### AC-34: provider-pinning header strip
@@ -5145,7 +5145,7 @@ Branches:
   - Expected: HTTP 502 with OpenAI error envelope `{"error":{"type":"api_error","code":"upstream_provider_error"}}`; response body and headers contain no provider or route identifiers.
   - Verification: `curl -si -H "Authorization: Bearer <key>" -H "X-MacProvider-Provider: pinned" -H "X-MacProvider-Session: pinned" -H "X-MacProvider-Pref: fast" https://api.malibu.tech/v1/chat/completions | tee /tmp/ac34-error.txt && grep -q "HTTP/.* 502" /tmp/ac34-error.txt && ! grep -Eiq 'X-MacProvider-|provider_id|route_id' /tmp/ac34-error.txt && sed -n '/^{/,$p' /tmp/ac34-error.txt | jq -e '.error.type == "api_error" and .error.code == "upstream_provider_error"'`
 
-Go verification: `go test ./phase5-gateway/... -run TestProviderPinningHeadersStripped`
+Go verification: `go test ./gateway/... -run TestProviderPinningHeadersStripped`
 
 ### AC-35: demo token forgery rejected
 
@@ -5168,7 +5168,7 @@ Verification command:
 
 ```text
 curl -i -X POST https://api.malibu.tech/auth/demo-session
-go test ./phase5-gateway/... -run TestDemoTokenValidation
+go test ./gateway/... -run TestDemoTokenValidation
 ```
 
 ### AC-36: quota refund on 504 with zero completion tokens
@@ -5191,7 +5191,7 @@ Verification command:
 
 ```text
 curl -i -H "Authorization: Bearer <key>" https://api.malibu.tech/v1/usage
-go test ./phase5-gateway/... -run TestQuotaSettlement504ZeroCompletion
+go test ./gateway/... -run TestQuotaSettlement504ZeroCompletion
 ```
 
 ### AC-37: streaming quota reservation and settlement
@@ -5229,7 +5229,7 @@ Expected outcome:
 Verification command:
 
 ```text
-go test ./phase5-gateway/... -run TestStreamingQuotaReservationSettlement
+go test ./gateway/... -run TestStreamingQuotaReservationSettlement
 ```
 
 ### AC-NULL-USAGE-REFUND: null-usage errors refund full reservation
@@ -5253,7 +5253,7 @@ Expected outcome:
 Verification command:
 
 ```text
-go test ./phase5-gateway/... -run TestNullUsageErrorRefundsReservation
+go test ./gateway/... -run TestNullUsageErrorRefundsReservation
 ```
 
 ---

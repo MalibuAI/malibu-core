@@ -3,7 +3,7 @@ package main
 // SPEC-015 canonical hashing / JCS helpers, ported verbatim from
 // test/integration/harness_test.go (spec015CanonicalPromptHash ..
 // escapeSpec015JCSString). The coordinator's own canonicalizer is
-// phase4-coordinator/internal/jcs/jcs.go; keep these byte-identical to the
+// coordinator/internal/jcs/jcs.go; keep these byte-identical to the
 // harness copy so receipts verify the same way.
 
 import (

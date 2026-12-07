@@ -42,7 +42,7 @@ because #769 asked for proof of the canary state, and the proof came back
 
 ## 3. Warmup-gate drift (resolved repo-side by #784)
 
-At 2026-07-27 capture, committed `phase4-coordinator/dist/coordinator.yaml`
+At 2026-07-27 capture, committed `coordinator/dist/coordinator.yaml`
 said `warmup_gate_enabled: true  # STAGE 2: gate ON (live test)` while live
 Pearl had `false`. #784 concluded the safe repo-side posture is to align the
 checked-in Pearl template to the current live value with a dated comment:

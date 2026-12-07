@@ -250,7 +250,7 @@ SPEC-024 (v0.1) specified the billing treatment for provider-reported prefix-cac
 - KV-cache implementation **internals** on the provider are out of scope. SPEC-024 defines the reported `cached_prompt_tokens` semantics and (v0.2, §11) the **observable cache-key/reuse invariant**; the mlx-swift cache pinning, materialization, and eviction *mechanism* between `generate()` calls remain IMPL concerns and SPEC-024 MUST NOT prescribe internal mlx APIs. (v0.2 pins the *behavior* — what may be reused for which key — not the mechanism.)
 - ~~Cache-hit fraud detection algorithms are out of scope. Section 7 defines the v0.1 fraud model and defers cross-checked coordinator verification to v0.2.~~ **(v0.2: resolved.)** Coordinator cross-checking of `cached_prompt_tokens` is now in scope — §14. Specific ML-based anomaly-scoring *algorithms* remain out of scope; §14 pins only the deterministic route/attribution gates the coordinator already applies.
 - Cross-provider KV-cache handoff is out of scope. A request earns the cache discount only through a sticky hit or an authenticated conversation-cache-only auto-prefix marker. Any other positive non-hit report is legitimate-but-non-creditable and is **quarantined** `ambiguous_cache` (shipped credit effect — whole-row-zero or recovery flag-only — is canonical in SPEC-005 §2.7 / §5.3.1), not a provider wire violation (§3 layering / FR-CI11).
-- **Tool-call replies (reconciled to shipped billing, v0.2).** The v0.1 draft said prefix-cache reuse for tool-call replies was "out of scope" and that accounting was "restricted to system, user, and assistant message-content prefixes." **That is NOT what shipped, and v0.2 supersedes it.** The provider renders tool messages and assistant tool-call content into the prompt (`ToolPromptRenderer`, `ModelRuntime.swift`), that full rendered prompt (`prompt_token_ids ‖ generated_token_ids`) is tokenized and cached (§11 FR-CI3), and the coordinator prices the **entire undifferentiated `cached_prompt_tokens` aggregate at the cache-hit rate with no message-type/role segmentation** (`phase4-coordinator/internal/billing/formula.go`). So tool-history tokens **do** participate in the cache LCP **and do** receive the discount. There is no shipped role filter; v0.1's "tool-call replies out of scope" is retired. (Out-of-scope items below are the ones that remain genuinely excluded.)
+- **Tool-call replies (reconciled to shipped billing, v0.2).** The v0.1 draft said prefix-cache reuse for tool-call replies was "out of scope" and that accounting was "restricted to system, user, and assistant message-content prefixes." **That is NOT what shipped, and v0.2 supersedes it.** The provider renders tool messages and assistant tool-call content into the prompt (`ToolPromptRenderer`, `ModelRuntime.swift`), that full rendered prompt (`prompt_token_ids ‖ generated_token_ids`) is tokenized and cached (§11 FR-CI3), and the coordinator prices the **entire undifferentiated `cached_prompt_tokens` aggregate at the cache-hit rate with no message-type/role segmentation** (`coordinator/internal/billing/formula.go`). So tool-history tokens **do** participate in the cache LCP **and do** receive the discount. There is no shipped role filter; v0.1's "tool-call replies out of scope" is retired. (Out-of-scope items below are the ones that remain genuinely excluded.)
 - Buyer-side cache-hint headers are out of scope. Buyers MUST NOT send `X-MacProvider-Expect-Cached-Prefix` or an equivalent v0.1 hint. Providers are the source of truth for actual cache reuse; buyers observe `usage.cached_prompt_tokens`.
 - Rate-card hot reload for the new field is out of scope. SPEC-005 Wave 0/1 work continues to govern hot-reload semantics. v0.1 IMPL MAY require coordinator restart to activate `prompt_cache_hit_rate_per_mtok`.
 
@@ -707,7 +707,7 @@ provider or the coordinator sticky map, it MUST be **account-scoped and unforgea
 value that no buyer can choose or collide with another account's value. This derivation is
 **already normative in SPEC-006 §1.3 / SPEC-008 §2.1**; SPEC-024 references it and does not
 re-own it. For clarity, the **byte-exact** shipped algorithm
-(`phase5-gateway/internal/router/chat_proxy.go` `deriveConversationKey`) is:
+(`gateway/internal/router/chat_proxy.go` `deriveConversationKey`) is:
 
 ```
 domain = "spec006-v0.8-sticky-conversation-v2"
@@ -844,7 +844,7 @@ omission; extending the disclosure copy is a follow-up (buyer-facing string + `d
 ## 14. Coordinator cross-check of `cached_prompt_tokens` (v0.2)
 
 This section resolves the v0.1 §7 deferral with the **deterministic** gates the coordinator
-already applies (`phase4-coordinator/internal/billing/hotpath.go`, `normalizeCachedPromptTokens`);
+already applies (`coordinator/internal/billing/hotpath.go`, `normalizeCachedPromptTokens`);
 ML-based anomaly scoring remains out of scope (§2).
 
 **FR-CI11 (route gate — a billing-eligibility gate, not a wire rule).** A valid first-attempt

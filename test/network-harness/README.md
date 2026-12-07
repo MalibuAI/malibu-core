@@ -240,7 +240,7 @@ The loader distinguishes by extension:
   formula coord uses to settle. **Recommended** for production runs
   (issue #223 fix): pricing tracks the live coordinator. Unset coord
   fields fall back to the defaults in
-  `phase4-coordinator/internal/config/config.go:528`. Unknown models
+  `coordinator/internal/config/config.go:528`. Unknown models
   fall back to the `default` rate-card entry, matching coord's
   `RateFor` behavior.
 - **`*.json`** — frozen pricing manifest. Three accepted shapes

@@ -89,7 +89,7 @@ DECISIONS_PATH = "/admin/model-admission/decisions"
 OFFERS_PATH = "/admin/model-admission/offers"
 
 # Operator-surface grammars, mirrored from the coordinator
-# (phase4-coordinator/internal/ws/model_admission_operator.go). A request the
+# (coordinator/internal/ws/model_admission_operator.go). A request the
 # coordinator would refuse as invalid_request must be refused here first, so a
 # runner defect can never be mistaken for a coordinator verdict.
 OPERATOR_REASON_CODE = re.compile(r"^operator_[a-z0-9_]{2,56}$")

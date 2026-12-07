@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Maintain the autotune `.previous-target` compatibility window.
 
-The coordinator (phase4-coordinator/internal/buyer/autotune_feeds.go,
+The coordinator (coordinator/internal/buyer/autotune_feeds.go,
 PreviousAutotuneReleaseTargets) reads `<root>/.previous-target`: one
 `releases/<id>` per line, blank and `#` lines skipped, at most
 MaxCompatiblePreviousReleases (3) entries, and a fourth entry is fail-closed.

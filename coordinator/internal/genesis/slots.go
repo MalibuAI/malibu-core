@@ -3,9 +3,12 @@ package genesis
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/augstar/macprovider-coordinator/internal/sqliteutil"
 )
 
 const genesisSlotsSchema = `
@@ -150,57 +153,49 @@ func claimNewSlots(
 		return nil
 	}
 
-	conn, err := writeDB.Conn(ctx)
+	claimed := make(map[string]PersistedSlot)
+	err := sqliteutil.Transact(ctx, writeDB, func(ctx context.Context, conn *sql.Conn) error {
+		var maxSlot int
+		if err := conn.QueryRowContext(ctx, `SELECT COALESCE(MAX(slot), 0) FROM genesis_season1_slots`).Scan(&maxSlot); err != nil {
+			return err
+		}
+		nowStr := now.UTC().Format(time.RFC3339)
+		for _, c := range toClaim {
+			if maxSlot >= GenesisSlotsTotal {
+				break
+			}
+			var alreadySlot int
+			err := conn.QueryRowContext(ctx, `SELECT slot FROM genesis_season1_slots WHERE provider_id = ?`, c.providerID).Scan(&alreadySlot)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+			if err == nil && alreadySlot > 0 {
+				continue
+			}
+			nextSlot := maxSlot + 1
+			if _, err := conn.ExecContext(ctx, `
+INSERT OR IGNORE INTO genesis_season1_slots (slot, provider_id, hardware_class, gpu_tier, ram_gb, claimed_at_utc)
+VALUES (?, ?, ?, ?, ?, ?)`,
+				nextSlot, c.providerID, c.hwSpec.Class, c.hwSpec.GPUTier, c.hwSpec.MemoryGB, nowStr); err != nil {
+				return err
+			}
+			maxSlot = nextSlot
+			claimed[c.providerID] = PersistedSlot{
+				Slot:          nextSlot,
+				ProviderID:    c.providerID,
+				HardwareClass: c.hwSpec.Class,
+				GPUTier:       c.hwSpec.GPUTier,
+				RAMGB:         c.hwSpec.MemoryGB,
+				ClaimedAtUTC:  nowStr,
+			}
+		}
+		return nil
+	})
 	if err != nil {
 		return err
 	}
-	defer conn.Close()
-
-	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
-		return err
+	for pid, slot := range claimed {
+		existing[pid] = slot
 	}
-	committed := false
-	defer func() {
-		if !committed {
-			_, _ = conn.ExecContext(context.Background(), `ROLLBACK`)
-		}
-	}()
-
-	var maxSlot int
-	if err := conn.QueryRowContext(ctx, `SELECT COALESCE(MAX(slot), 0) FROM genesis_season1_slots`).Scan(&maxSlot); err != nil {
-		return err
-	}
-	nowStr := now.UTC().Format(time.RFC3339)
-	for _, c := range toClaim {
-		if maxSlot >= GenesisSlotsTotal {
-			break
-		}
-		var alreadySlot int
-		err := conn.QueryRowContext(ctx, `SELECT slot FROM genesis_season1_slots WHERE provider_id = ?`, c.providerID).Scan(&alreadySlot)
-		if err == nil && alreadySlot > 0 {
-			continue
-		}
-		nextSlot := maxSlot + 1
-		if _, err := conn.ExecContext(ctx, `
-INSERT OR IGNORE INTO genesis_season1_slots (slot, provider_id, hardware_class, gpu_tier, ram_gb, claimed_at_utc)
-VALUES (?, ?, ?, ?, ?, ?)`,
-			nextSlot, c.providerID, c.hwSpec.Class, c.hwSpec.GPUTier, c.hwSpec.MemoryGB, nowStr); err != nil {
-			return err
-		}
-		maxSlot = nextSlot
-		existing[c.providerID] = PersistedSlot{
-			Slot:          nextSlot,
-			ProviderID:    c.providerID,
-			HardwareClass: c.hwSpec.Class,
-			GPUTier:       c.hwSpec.GPUTier,
-			RAMGB:         c.hwSpec.MemoryGB,
-			ClaimedAtUTC:  nowStr,
-		}
-	}
-
-	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
-		return err
-	}
-	committed = true
 	return nil
 }

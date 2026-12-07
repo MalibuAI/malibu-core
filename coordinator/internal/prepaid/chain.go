@@ -14,9 +14,9 @@ import (
 
 const (
 	// Topics of USDC's EIP-3009 AuthorizationUsed(address,bytes32) and
-	// ERC-20 Transfer(address,address,uint256) events.
-	authorizationUsedTopic = "0x98de503528ee59b575ef0c0a2576a82497bfc029a5685b209e9ec333479b10a5"
-	transferTopic          = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+	// ERC-20 Transfer(address,address,uint256) events (canonical owner: payout).
+	authorizationUsedTopic = payout.AuthorizationUsedEventTopic
+	transferTopic          = payout.TransferEventTopicHex
 
 	// confirmations a payment needs before it is credited.
 	confirmations = 2
@@ -152,4 +152,218 @@ func topicsEqual(got []string, want ...string) bool {
 		}
 	}
 	return true
+}
+
+var errDirectTransferNotCreditable = errors.New("transaction does not contain a confirmed Base USDC transfer to deposit address")
+
+type directTransferVerification struct {
+	fromLower     string
+	amountCredits int64
+	blockNumber   uint64
+	final         bool
+	retryable     bool
+	err           error
+}
+
+// verifyDirectTransferTx checks all configured Base RPCs to confirm txHash has
+// at least `confirmations` confirmations and transfers USDC to payTo.
+func verifyDirectTransferTx(ctx context.Context, rpcs []chain, txHash, payTo string) directTransferVerification {
+	if len(rpcs) == 0 {
+		return directTransferVerification{retryable: true, err: errors.New("no Base RPC endpoint configured")}
+	}
+	var (
+		firstOK       bool
+		fromLower     string
+		amountCredits int64
+		blockNumber   uint64
+		hintBlock     uint64
+	)
+	for i, rpc := range rpcs {
+		head, err := rpc.BlockNumber(ctx)
+		if err != nil {
+			return directTransferVerification{blockNumber: hintBlock, retryable: true, err: err}
+		}
+		receipt, err := rpc.TransactionReceipt(ctx, txHash)
+		if err != nil {
+			return directTransferVerification{blockNumber: hintBlock, retryable: true, err: err}
+		}
+		if receipt != nil && (hintBlock == 0 || receipt.BlockNumber < hintBlock) {
+			hintBlock = receipt.BlockNumber
+		}
+		if receipt == nil || head < receipt.BlockNumber+confirmations {
+			return directTransferVerification{blockNumber: hintBlock, final: false, retryable: true}
+		}
+		sender, amt, ok := payout.ParseUSDCTransferReceipt(receipt, payTo)
+		if i == 0 {
+			firstOK, fromLower, amountCredits, blockNumber = ok, sender, amt, receipt.BlockNumber
+			continue
+		}
+		if ok != firstOK || receipt.BlockNumber != blockNumber || (ok && (sender != fromLower || amt != amountCredits)) {
+			blk := hintBlock
+			if blockNumber > 0 && (blk == 0 || blockNumber < blk) {
+				blk = blockNumber
+			}
+			return directTransferVerification{
+				blockNumber: blk,
+				final:       false,
+				retryable:   true,
+				err:         errors.New("Base RPC endpoints disagree about transfer transaction"),
+			}
+		}
+	}
+	if !firstOK {
+		return directTransferVerification{blockNumber: blockNumber, final: true, retryable: false, err: errDirectTransferNotCreditable}
+	}
+	return directTransferVerification{
+		fromLower:     fromLower,
+		amountCredits: amountCredits,
+		blockNumber:   blockNumber,
+		final:         true,
+		retryable:     false,
+	}
+}
+
+// directTransferMatch represents a confirmed Base USDC transfer matched to an open intent.
+type directTransferMatch struct {
+	Intent        billing.DepositIntent
+	TxHash        string
+	FromLower     string
+	AmountCredits int64
+	BlockNumber   uint64
+}
+
+// findDirectIntentTransfersBatch scans confirmed Base USDC Transfer logs to payTo
+// ONCE per tick across up to 2,000 blocks from the earliest open intent watermark,
+// bounded by the minimum head across all configured RPCs, dropping already-credited
+// txs before matching, matching wallet-mode intents before address-mode intents,
+// and never advancing the returned safe watermark past any unverified/retryable tx.
+func findDirectIntentTransfersBatch(
+	ctx context.Context,
+	rpcs []chain,
+	payTo string,
+	intents []billing.DepositIntent,
+	creditedBatch func([]string) (map[string]bool, error),
+) ([]directTransferMatch, uint64, error) {
+	if len(rpcs) == 0 || len(intents) == 0 {
+		return nil, 0, nil
+	}
+	var minStart uint64
+	for i, d := range intents {
+		st := max(d.FromBlock, d.LastCheckedBlock)
+		if i == 0 || st < minStart {
+			minStart = st
+		}
+	}
+	var minHead uint64
+	for i, rpc := range rpcs {
+		h, err := rpc.BlockNumber(ctx)
+		if err != nil {
+			return nil, minStart, err
+		}
+		if i == 0 || h < minHead {
+			minHead = h
+		}
+	}
+	if minHead < confirmations+minStart+1 {
+		return nil, minStart, nil
+	}
+	from := minStart + 1
+	to := min(minHead-confirmations, from+2_000-1)
+	topics := []string{transferTopic, "", addressTopic(payTo)}
+	hashes, err := rpcs[0].LogTransactions(ctx, payout.USDCContractAddressBase, topics, from, to)
+	if err != nil {
+		return nil, minStart, err
+	}
+	seenHash := make(map[string]struct{}, len(hashes))
+	uniqueHashes := make([]string, 0, len(hashes))
+	for _, h := range hashes {
+		hl := strings.ToLower(h)
+		if _, dup := seenHash[hl]; dup {
+			continue
+		}
+		seenHash[hl] = struct{}{}
+		uniqueHashes = append(uniqueHashes, hl)
+	}
+	var alreadyCredited map[string]bool
+	if creditedBatch != nil && len(uniqueHashes) > 0 {
+		var cErr error
+		alreadyCredited, cErr = creditedBatch(uniqueHashes)
+		if cErr != nil {
+			return nil, minStart, cErr
+		}
+	}
+
+	type verifiedTx struct {
+		hash   string
+		sender string
+		amt    int64
+		blk    uint64
+	}
+	safeWatermark := to
+	var verified []verifiedTx
+	for _, hl := range uniqueHashes {
+		if alreadyCredited[hl] {
+			continue
+		}
+		v := verifyDirectTransferTx(ctx, rpcs, hl, payTo)
+		if v.retryable || !v.final {
+			if v.blockNumber > minStart {
+				safeWatermark = min(safeWatermark, v.blockNumber-1)
+			} else {
+				safeWatermark = minStart
+			}
+			continue
+		}
+		if v.err != nil {
+			continue
+		}
+		verified = append(verified, verifiedTx{hash: hl, sender: v.fromLower, amt: v.amountCredits, blk: v.blockNumber})
+	}
+	if len(verified) == 0 {
+		return nil, safeWatermark, nil
+	}
+
+	// Pass 1: Match EIP-712 verified wallet-mode intents FIRST (prevents any address tag from
+	// ever claiming a wallet-intent user's transfer on amount mismatch).
+	usedTx := make(map[string]bool, len(verified))
+	usedIntent := make(map[string]bool, len(intents))
+	var matches []directTransferMatch
+	for _, d := range intents {
+		if d.Mode != "wallet" || d.SenderAddress == "" {
+			continue
+		}
+		for _, tx := range verified {
+			if usedTx[tx.hash] || tx.blk <= d.FromBlock {
+				continue
+			}
+			if strings.EqualFold(tx.sender, d.SenderAddress) {
+				usedTx[tx.hash] = true
+				usedIntent[d.ID] = true
+				matches = append(matches, directTransferMatch{
+					Intent: d, TxHash: tx.hash, FromLower: tx.sender, AmountCredits: tx.amt, BlockNumber: tx.blk,
+				})
+				break
+			}
+		}
+	}
+	// Pass 2: Match address-mode intents strictly on non-whole-cent unique micro-USDC tags.
+	for _, d := range intents {
+		if d.Mode != "address" || usedIntent[d.ID] || d.UniqueCredits%10_000 == 0 {
+			continue
+		}
+		for _, tx := range verified {
+			if usedTx[tx.hash] || tx.blk <= d.FromBlock || tx.amt%10_000 == 0 {
+				continue
+			}
+			if tx.amt == d.UniqueCredits {
+				usedTx[tx.hash] = true
+				usedIntent[d.ID] = true
+				matches = append(matches, directTransferMatch{
+					Intent: d, TxHash: tx.hash, FromLower: tx.sender, AmountCredits: tx.amt, BlockNumber: tx.blk,
+				})
+				break
+			}
+		}
+	}
+	return matches, safeWatermark, nil
 }

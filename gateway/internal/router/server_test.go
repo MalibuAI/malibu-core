@@ -7919,6 +7919,8 @@ var gatewayEmittedErrorCodes = []string{
 	"routed_model_demo_forbidden", "routed_model_wallet_session_forbidden", "routed_model_billing_unsupported",
 	"routed_model_endpoint_unsupported", "routed_model_unpriced", "insufficient_balance",
 	"allowance_exhausted", "routed_backend_error", "unsupported_media",
+	"demo_forbidden", "wallet_session_forbidden", "identity_lookup_failed",
+	"affiliate_upstream_error", "upstream_error", "rate_limited",
 }
 
 // TestGatewayErrorCodeCompleteness closes L-R2-2 (round-2 3-lane re-audit):

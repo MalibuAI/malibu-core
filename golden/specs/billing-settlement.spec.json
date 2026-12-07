@@ -1,62 +1,64 @@
 {
   "id": "billing-settlement",
-  "name": "Prepaid Balance, Hold & Routed Billing Conservation",
-  "spec_version": "1.0.2",
-  "description": "Models prepaid payment confirmation, hold admission bounded by ceiling-rounded available balance, hold close/charge settlement, and balance conservation (spent + held <= paid).",
+  "name": "Prepaid Balance, Fleet/Routed Split Holds, Direct Deposits & Affiliate Commission Conservation",
+  "spec_version": "1.4.0",
+  "description": "Models prepaid Base USDC confirmation (x402 EIP-3009 and direct ERC-20 deposit intents), isolated promo credits spent strictly before paid Base USDC across independent fleet and routed hold dimensions (including simultaneous fleet+routed holds and split holds covered entirely by promo), affiliate commission accrual/maturation/conversion strictly gated on paid USDC spend, and strict conservation invariants.",
   "db_state_mapping": {
     "payment_status": "billing.sqlite:prepaid_payments.status (none | pending | credited | expired)",
-    "hold_status": "billing.sqlite:prepaid_holds.status (none | active | closed | charged)",
-    "paid_units": "billing.sqlite:prepaid_balances.paid_credits (normalized units)",
-    "held_units": "SUM(bound_credits) of uncharged holds",
-    "spent_units": "billing.sqlite:prepaid_balances.spent_credits"
+    "deposit_intent_status": "billing.sqlite:prepaid_deposit_intents.status (none | open | claimed | expired)",
+    "fleet_hold_status": "billing.sqlite:prepaid_holds.status / promo_credit_holds(source_type='fleet').status (none | active | closed | charged)",
+    "routed_hold_status": "billing.sqlite:routed_holds.status / promo_credit_holds(source_type='routed').status (none | active | charged)",
+    "paid_units": "billing.sqlite:prepaid_balances.paid_credits (normalized Base USDC units)",
+    "fleet_usdc_held": "prepaid_holds active/closed held USDC units (source_type='fleet')",
+    "routed_usdc_held": "routed_holds active held USDC units (source_type='routed')",
+    "spent_units": "billing.sqlite:prepaid_balances.spent_credits + routed USDC charges (paid Base USDC spend only)",
+    "promo_granted": "billing.sqlite:promo_credit_balances.granted_credits (normalized promo units)",
+    "fleet_promo_held": "promo_credit_holds active/closed held promo units (source_type='fleet')",
+    "routed_promo_held": "promo_credit_holds active held promo units (source_type='routed')",
+    "promo_spent": "billing.sqlite:promo_credit_balances.spent_credits (normalized promo units)",
+    "affiliate_status": "billing.sqlite:affiliate_ledger.status (none | pending | available | converted | void)"
   },
   "variables": {
-    "payment_status": [
-      "none",
-      "pending",
-      "credited",
-      "expired"
-    ],
-    "hold_status": [
-      "none",
-      "active",
-      "closed",
-      "charged"
-    ],
-    "paid_units": [
-      0,
-      2
-    ],
-    "held_units": [
-      0,
-      1,
-      2
-    ],
-    "spent_units": [
-      0,
-      1,
-      2,
-      3
-    ]
+    "payment_status": ["none", "pending", "credited", "expired"],
+    "deposit_intent_status": ["none", "open", "claimed", "expired"],
+    "fleet_hold_status": ["none", "active", "closed", "charged"],
+    "routed_hold_status": ["none", "active", "charged"],
+    "paid_units": [0, 2],
+    "fleet_usdc_held": [0, 1],
+    "routed_usdc_held": [0, 1],
+    "spent_units": [0, 1, 2],
+    "promo_granted": [0, 1, 2],
+    "fleet_promo_held": [0, 1],
+    "routed_promo_held": [0, 1],
+    "promo_spent": [0, 1, 2],
+    "affiliate_status": ["none", "pending", "available", "converted", "void"]
   },
   "initial": {
     "payment_status": "none",
-    "hold_status": "none",
+    "deposit_intent_status": "none",
+    "fleet_hold_status": "none",
+    "routed_hold_status": "none",
     "paid_units": 0,
-    "held_units": 0,
-    "spent_units": 0
+    "fleet_usdc_held": 0,
+    "routed_usdc_held": 0,
+    "spent_units": 0,
+    "promo_granted": 0,
+    "fleet_promo_held": 0,
+    "routed_promo_held": 0,
+    "promo_spent": 0,
+    "affiliate_status": "none"
   },
   "actions": [
     {
       "name": "BeginPrepaidPayment",
-      "guard": "payment_status == 'none'",
+      "guard": "payment_status == 'none' and deposit_intent_status == 'none'",
       "updates": {
         "payment_status": "'pending'"
       }
     },
     {
       "name": "CreditPrepaidPayment",
-      "guard": "payment_status == 'pending'",
+      "guard": "payment_status == 'pending' and paid_units == 0",
       "updates": {
         "payment_status": "'credited'",
         "paid_units": "2"
@@ -70,57 +72,284 @@
       }
     },
     {
-      "name": "AdmitPrepaidHold",
-      "guard": "hold_status in ['none', 'charged'] and (paid_units - spent_units - held_units) >= 1",
+      "name": "OpenDepositIntent",
+      "guard": "deposit_intent_status == 'none' and payment_status == 'none'",
       "updates": {
-        "hold_status": "'active'",
-        "held_units": "held_units + 1"
+        "deposit_intent_status": "'open'"
       }
     },
     {
-      "name": "ClosePrepaidHold",
-      "guard": "hold_status == 'active'",
+      "name": "ClaimDepositIntent",
+      "guard": "deposit_intent_status == 'open' and paid_units == 0",
       "updates": {
-        "hold_status": "'closed'"
+        "deposit_intent_status": "'claimed'",
+        "paid_units": "2"
       }
     },
     {
-      "name": "ChargePrepaidHold",
-      "guard": "hold_status == 'closed' and held_units >= 1",
+      "name": "ExpireDepositIntent",
+      "guard": "deposit_intent_status == 'open'",
       "updates": {
-        "hold_status": "'charged'",
-        "held_units": "held_units - 1",
+        "deposit_intent_status": "'expired'"
+      }
+    },
+    {
+      "name": "GrantPromoCredit",
+      "guard": "promo_granted == 0",
+      "updates": {
+        "promo_granted": "1"
+      }
+    },
+    {
+      "name": "AdmitFleetPromoHold",
+      "guard": "fleet_hold_status in ['none', 'charged'] and (promo_granted - promo_spent - fleet_promo_held - routed_promo_held) >= 1",
+      "updates": {
+        "fleet_hold_status": "'active'",
+        "fleet_promo_held": "1"
+      }
+    },
+    {
+      "name": "AdmitFleetSplitHold",
+      "guard": "fleet_hold_status in ['none', 'charged'] and (promo_granted - promo_spent - fleet_promo_held - routed_promo_held) >= 1 and (paid_units - spent_units - fleet_usdc_held - routed_usdc_held) >= 1",
+      "updates": {
+        "fleet_hold_status": "'active'",
+        "fleet_promo_held": "1",
+        "fleet_usdc_held": "1"
+      }
+    },
+    {
+      "name": "AdmitFleetPrepaidHold",
+      "guard": "fleet_hold_status in ['none', 'charged'] and (promo_granted - promo_spent - fleet_promo_held - routed_promo_held) == 0 and (paid_units - spent_units - fleet_usdc_held - routed_usdc_held) >= 1",
+      "updates": {
+        "fleet_hold_status": "'active'",
+        "fleet_usdc_held": "1"
+      }
+    },
+    {
+      "name": "CloseFleetHold",
+      "guard": "fleet_hold_status == 'active'",
+      "updates": {
+        "fleet_hold_status": "'closed'"
+      }
+    },
+    {
+      "name": "ChargeFleetPromoHold",
+      "guard": "fleet_hold_status == 'closed' and fleet_promo_held == 1 and fleet_usdc_held == 0",
+      "updates": {
+        "fleet_hold_status": "'charged'",
+        "fleet_promo_held": "0",
+        "promo_spent": "promo_spent + 1"
+      }
+    },
+    {
+      "name": "ZeroChargeFleetPromoHold",
+      "guard": "fleet_hold_status == 'closed' and fleet_promo_held == 1 and fleet_usdc_held == 0",
+      "updates": {
+        "fleet_hold_status": "'charged'",
+        "fleet_promo_held": "0"
+      }
+    },
+    {
+      "name": "ChargeFleetSplitHold",
+      "guard": "fleet_hold_status == 'closed' and fleet_promo_held == 1 and fleet_usdc_held == 1",
+      "updates": {
+        "fleet_hold_status": "'charged'",
+        "fleet_promo_held": "0",
+        "promo_spent": "promo_spent + 1",
+        "fleet_usdc_held": "0",
         "spent_units": "spent_units + 1"
       }
     },
     {
-      "name": "ZeroChargePrepaidHold",
-      "guard": "hold_status == 'closed' and held_units >= 1",
+      "name": "ChargeFleetSplitHoldPromoOnly",
+      "guard": "fleet_hold_status == 'closed' and fleet_promo_held == 1 and fleet_usdc_held == 1",
       "updates": {
-        "hold_status": "'charged'",
-        "held_units": "held_units - 1"
+        "fleet_hold_status": "'charged'",
+        "fleet_promo_held": "0",
+        "promo_spent": "promo_spent + 1",
+        "fleet_usdc_held": "0"
+      }
+    },
+    {
+      "name": "ZeroChargeFleetSplitHold",
+      "guard": "fleet_hold_status == 'closed' and fleet_promo_held == 1 and fleet_usdc_held == 1",
+      "updates": {
+        "fleet_hold_status": "'charged'",
+        "fleet_promo_held": "0",
+        "fleet_usdc_held": "0"
+      }
+    },
+    {
+      "name": "ChargeFleetPrepaidHold",
+      "guard": "fleet_hold_status == 'closed' and fleet_usdc_held == 1 and fleet_promo_held == 0",
+      "updates": {
+        "fleet_hold_status": "'charged'",
+        "fleet_usdc_held": "0",
+        "spent_units": "spent_units + 1"
+      }
+    },
+    {
+      "name": "ZeroChargeFleetPrepaidHold",
+      "guard": "fleet_hold_status == 'closed' and fleet_usdc_held == 1 and fleet_promo_held == 0",
+      "updates": {
+        "fleet_hold_status": "'charged'",
+        "fleet_usdc_held": "0"
+      }
+    },
+    {
+      "name": "AdmitRoutedPromoHold",
+      "guard": "routed_hold_status in ['none', 'charged'] and (promo_granted - promo_spent - fleet_promo_held - routed_promo_held) >= 1",
+      "updates": {
+        "routed_hold_status": "'active'",
+        "routed_promo_held": "1"
+      }
+    },
+    {
+      "name": "AdmitRoutedSplitHold",
+      "guard": "routed_hold_status in ['none', 'charged'] and (promo_granted - promo_spent - fleet_promo_held - routed_promo_held) >= 1 and (paid_units - spent_units - fleet_usdc_held - routed_usdc_held) >= 1",
+      "updates": {
+        "routed_hold_status": "'active'",
+        "routed_promo_held": "1",
+        "routed_usdc_held": "1"
+      }
+    },
+    {
+      "name": "AdmitRoutedPrepaidHold",
+      "guard": "routed_hold_status in ['none', 'charged'] and (promo_granted - promo_spent - fleet_promo_held - routed_promo_held) == 0 and (paid_units - spent_units - fleet_usdc_held - routed_usdc_held) >= 1",
+      "updates": {
+        "routed_hold_status": "'active'",
+        "routed_usdc_held": "1"
+      }
+    },
+    {
+      "name": "CloseRoutedPromoHold",
+      "guard": "routed_hold_status == 'active' and routed_promo_held == 1 and routed_usdc_held == 0",
+      "updates": {
+        "routed_hold_status": "'charged'",
+        "routed_promo_held": "0",
+        "promo_spent": "promo_spent + 1"
+      }
+    },
+    {
+      "name": "ZeroCloseRoutedPromoHold",
+      "guard": "routed_hold_status == 'active' and routed_promo_held == 1 and routed_usdc_held == 0",
+      "updates": {
+        "routed_hold_status": "'charged'",
+        "routed_promo_held": "0"
+      }
+    },
+    {
+      "name": "CloseRoutedSplitHold",
+      "guard": "routed_hold_status == 'active' and routed_promo_held == 1 and routed_usdc_held == 1",
+      "updates": {
+        "routed_hold_status": "'charged'",
+        "routed_promo_held": "0",
+        "promo_spent": "promo_spent + 1",
+        "routed_usdc_held": "0",
+        "spent_units": "spent_units + 1"
+      }
+    },
+    {
+      "name": "CloseRoutedSplitHoldPromoOnly",
+      "guard": "routed_hold_status == 'active' and routed_promo_held == 1 and routed_usdc_held == 1",
+      "updates": {
+        "routed_hold_status": "'charged'",
+        "routed_promo_held": "0",
+        "promo_spent": "promo_spent + 1",
+        "routed_usdc_held": "0"
+      }
+    },
+    {
+      "name": "ZeroCloseRoutedSplitHold",
+      "guard": "routed_hold_status == 'active' and routed_promo_held == 1 and routed_usdc_held == 1",
+      "updates": {
+        "routed_hold_status": "'charged'",
+        "routed_promo_held": "0",
+        "routed_usdc_held": "0"
+      }
+    },
+    {
+      "name": "CloseRoutedPrepaidHold",
+      "guard": "routed_hold_status == 'active' and routed_usdc_held == 1 and routed_promo_held == 0",
+      "updates": {
+        "routed_hold_status": "'charged'",
+        "routed_usdc_held": "0",
+        "spent_units": "spent_units + 1"
+      }
+    },
+    {
+      "name": "ZeroCloseRoutedPrepaidHold",
+      "guard": "routed_hold_status == 'active' and routed_usdc_held == 1 and routed_promo_held == 0",
+      "updates": {
+        "routed_hold_status": "'charged'",
+        "routed_usdc_held": "0"
+      }
+    },
+    {
+      "name": "AccrueAffiliateCommission",
+      "guard": "affiliate_status == 'none' and spent_units >= 1",
+      "updates": {
+        "affiliate_status": "'pending'"
+      }
+    },
+    {
+      "name": "MatureAffiliateCommission",
+      "guard": "affiliate_status == 'pending'",
+      "updates": {
+        "affiliate_status": "'available'"
+      }
+    },
+    {
+      "name": "VoidAffiliateCommission",
+      "guard": "affiliate_status == 'pending'",
+      "updates": {
+        "affiliate_status": "'void'"
+      }
+    },
+    {
+      "name": "ConvertAffiliateCommission",
+      "guard": "affiliate_status == 'available' and promo_granted < 2",
+      "updates": {
+        "affiliate_status": "'converted'",
+        "promo_granted": "promo_granted + 1"
       }
     }
   ],
   "invariants": [
     {
       "name": "BalanceConservation",
-      "expr": "spent_units + held_units <= paid_units",
-      "description": "Spent plus active held credits never exceed paid credits."
+      "expr": "spent_units + fleet_usdc_held + routed_usdc_held <= paid_units",
+      "description": "Spent plus active held Base USDC credits across fleet and routed paths never exceed paid credits."
     },
     {
-      "name": "NoHoldWithoutActiveOrClosedStatus",
-      "expr": "(held_units > 0) == (hold_status in ['active', 'closed'])",
-      "description": "Held units are non-zero if and only if a hold is active or closed awaiting charge."
+      "name": "PromoConservation",
+      "expr": "promo_spent + fleet_promo_held + routed_promo_held <= promo_granted",
+      "description": "Spent plus active held promo credits across fleet and routed paths never exceed granted promo credits."
     },
     {
-      "name": "PaidUnitsRequireCreditedPayment",
-      "expr": "paid_units == 0 or payment_status == 'credited'",
-      "description": "Paid balance is only non-zero after on-chain payment confirmation."
+      "name": "NoFleetHoldLeak",
+      "expr": "(fleet_usdc_held + fleet_promo_held > 0) == (fleet_hold_status in ['active', 'closed'])",
+      "description": "Fleet held units are non-zero if and only if a fleet hold is active or closed awaiting charge."
+    },
+    {
+      "name": "NoRoutedHoldLeak",
+      "expr": "(routed_usdc_held + routed_promo_held > 0) == (routed_hold_status == 'active')",
+      "description": "Routed held units are non-zero if and only if a routed hold is active."
+    },
+    {
+      "name": "PaidUnitsRequireConfirmedFunding",
+      "expr": "paid_units == 0 or payment_status == 'credited' or deposit_intent_status == 'claimed'",
+      "description": "Paid Base USDC balance is only non-zero after on-chain x402 or direct deposit confirmation."
+    },
+    {
+      "name": "AffiliateRequiresPaidSpend",
+      "expr": "affiliate_status == 'none' or spent_units >= 1",
+      "description": "Affiliate commissions accrue strictly on paid Base USDC spend and never on promo-only spend."
     }
   ],
   "terminal_states": [
-    "payment_status == 'expired'",
-    "payment_status == 'credited' and hold_status == 'charged' and spent_units == paid_units and held_units == 0"
+    "payment_status == 'expired' and fleet_hold_status in ['none', 'charged'] and routed_hold_status in ['none', 'charged'] and promo_spent == promo_granted",
+    "deposit_intent_status == 'expired' and fleet_hold_status in ['none', 'charged'] and routed_hold_status in ['none', 'charged'] and promo_spent == promo_granted",
+    "(payment_status == 'credited' or deposit_intent_status == 'claimed') and spent_units == paid_units and fleet_hold_status in ['none', 'charged'] and routed_hold_status in ['none', 'charged'] and fleet_usdc_held == 0 and routed_usdc_held == 0 and fleet_promo_held == 0 and routed_promo_held == 0 and promo_spent == promo_granted and affiliate_status in ['converted', 'void']"
   ]
 }

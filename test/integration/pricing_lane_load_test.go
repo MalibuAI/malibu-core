@@ -214,6 +214,15 @@ func TestPricingLaneJ2LoadAcrossSwitchRace(t *testing.T) {
 		t.Errorf("J2 reload under load rejected:\n%s", strings.Join(logs, "\n"))
 	}
 	time.Sleep(6 * time.Second)
+	for extraDeadline := time.Now().Add(8 * time.Second); time.Now().Before(extraDeadline); {
+		samplesMu.Lock()
+		n := len(samples)
+		samplesMu.Unlock()
+		if n >= 10 {
+			break
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
 	cancel()
 	wg.Wait()
 	samplerWG.Wait()

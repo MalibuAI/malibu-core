@@ -49,8 +49,8 @@ const (
 	maxReleaseFileSize = 1 << 20
 	// releaseSigningKeyPEM is ops/station-updater/release-signing-public.pem.
 	releaseSigningKeyPEM = `-----BEGIN PUBLIC KEY-----
-MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEwwd0Vzj35OP8DlZU+0lUa8vI9gHK
-09J48LDizWScsH6rutnZLkKnGQ4X5Q8lT9L5mglF8Ba0DDoUXKrFfSAX4Q==
+MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEp/RhMigYNgHBFsCOEc/YSLoyIGkX
+Lrgssd/jxWIuEaHETygiD0pVkWs3QDvh18OlLM7oy/yrcYvDgTZSOEjTEg==
 -----END PUBLIC KEY-----
 `
 )

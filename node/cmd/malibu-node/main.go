@@ -314,6 +314,8 @@ func runServe(ctx context.Context, globalConfigPath string, args []string, stdou
 			ProviderID:            providerID,
 			Hostname:              hostname,
 			ModelID:               modelID,
+			ModelHash:             cfg.ModelHash,
+			ModelHashAlgorithm:    cfg.ModelHashAlgorithm,
 			RuntimeSource:         cfg.RuntimeSource(),
 			ModelParamsB:          modelParamsB,
 			RAMGB:                 ramGB,

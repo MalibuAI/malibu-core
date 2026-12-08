@@ -26,7 +26,7 @@ const (
 	// ReferralBonusRate is the 10% referral bonus earned on a referred node's base points.
 	ReferralBonusRate = 0.10
 	// DefaultLeaderboardLimit bounds public payload size while preserving full Season 1 ranking.
-	DefaultLeaderboardLimit = 100
+	DefaultLeaderboardLimit = 200
 
 	// CreditsPerUSDC matches SPEC-016 §4.3 (1_000_000 credits == 1.00 USDC).
 	CreditsPerUSDC = 1_000_000.0
@@ -70,9 +70,19 @@ type LeaderboardPayload struct {
 	SeasonName  string             `json:"season_name"`
 	GeneratedAt string             `json:"generated_at"`
 	StaleAfter  string             `json:"stale_after"`
+	Sprint      *SprintInfo        `json:"sprint,omitempty"`
 	Summary     LeaderboardSummary `json:"summary"`
 	Nodes       []LeaderboardNode  `json:"nodes"`
 	Methodology Methodology        `json:"methodology"`
+}
+
+// SprintInfo exposes the active 7-day Season 1 competition sprint window and Base USDC prize table.
+type SprintInfo struct {
+	Name          string `json:"name"`
+	StartsAt      string `json:"starts_at"`
+	EndsAt        string `json:"ends_at"`
+	PrizePoolUSDC int    `json:"prize_pool_usdc"`
+	PrizesUSDC    []int  `json:"prizes_usdc"`
 }
 
 // LeaderboardSummary aggregates public Season 1 participation without exposing internal IDs
@@ -113,6 +123,14 @@ type LeaderboardNode struct {
 	Online              bool     `json:"online"`
 	Status              string   `json:"status"`
 	LastActiveBucket    string   `json:"last_active_bucket"`
+	WarmModel           string   `json:"warm_model,omitempty"`
+	SlotsFree           int      `json:"slots_free,omitempty"`
+	SlotsTotal          int      `json:"slots_total,omitempty"`
+	Requests24h         int64    `json:"requests_24h"`
+	RequestsTotal       int64    `json:"requests_total"`
+	ActiveDays          int      `json:"active_days"`
+	WeeklyPoints        float64  `json:"weekly_points"`
+	MedalTier           string   `json:"medal_tier,omitempty"`
 }
 
 // Methodology documents the exact anti-farming rules exposed publicly.
@@ -150,6 +168,9 @@ type providerCandidate struct {
 	visibilityMode         string // "exact" or default "bucketed"
 	online                 bool
 	liveTokS               float64
+	warmModel              string
+	slotsFree              int
+	slotsTotal             int
 	lastHeartbeatAt        time.Time
 	lastTokenUsedAt        time.Time
 
@@ -157,14 +178,19 @@ type providerCandidate struct {
 	persistedSlot     *PersistedSlot
 	tokens24h         int64
 	tokensTotal       int64
+	requests24h       int64
+	requestsTotal     int64
 	effectiveTokens   float64
 	usdcCredits       int64
+	weeklyCredits     int64
 	activeDays        map[string]struct{}
 	lastServedAt      time.Time
 	genesisSlot       int
 	multiplier        int
+	readinessPts      float64
 	baseMultipliedPts float64
 	referralBonusPts  float64
+	weeklyPts         float64
 	totalPts          float64
 }
 
@@ -301,6 +327,15 @@ func Compute(ctx context.Context, cfg Config) (*LeaderboardPayload, error) {
 				if tps > c.liveTokS {
 					c.liveTokS = round1(tps)
 				}
+				if m := strings.TrimSpace(p.ModelID); m != "" {
+					c.warmModel = m
+				}
+				if p.SlotsTotal > c.slotsTotal {
+					c.slotsTotal = p.SlotsTotal
+				}
+				if p.SlotsFree > c.slotsFree {
+					c.slotsFree = p.SlotsFree
+				}
 				if p.LastHeartbeatAt.After(c.lastHeartbeatAt) {
 					c.lastHeartbeatAt = p.LastHeartbeatAt
 				}
@@ -316,6 +351,7 @@ func Compute(ctx context.Context, cfg Config) (*LeaderboardPayload, error) {
 			return nil, fmt.Errorf("genesis query paid credits: %w", err)
 		}
 		cutoff24h := now.Add(-24 * time.Hour)
+		cutoff7d := now.Add(-7 * 24 * time.Hour)
 		for _, r := range rows {
 			c, ok := candidates[r.ProviderID]
 			if !ok {
@@ -323,12 +359,17 @@ func Compute(ctx context.Context, cfg Config) (*LeaderboardPayload, error) {
 			}
 			totalTok := r.PromptTokens + r.CompletionTokens
 			c.tokensTotal += totalTok
+			c.requestsTotal++
 			c.effectiveTokens += billing.EffectiveGenesisTokens(r.PromptTokens, r.CompletionTokens)
 			c.usdcCredits += r.ProviderCredits
 
 			if ts, ok := parseFlexTime(r.TSUTC); ok {
 				if !ts.Before(cutoff24h) {
 					c.tokens24h += totalTok
+					c.requests24h++
+				}
+				if !ts.Before(cutoff7d) {
+					c.weeklyCredits += r.ProviderCredits
 				}
 				c.activeDays[ts.UTC().Format("2006-01-02")] = struct{}{}
 				if ts.After(c.lastServedAt) {
@@ -429,12 +470,21 @@ func Compute(ctx context.Context, cfg Config) (*LeaderboardPayload, error) {
 	}
 
 	for _, c := range eligible {
-		if c.effectiveTokens > 0 {
-			uptimeWeight := 1.0 + math.Min(0.20, float64(len(c.activeDays))*0.02)
-			attestationWeight := 1.0
-			basePts := (c.effectiveTokens / 1000.0) * attestationWeight * uptimeWeight
-			c.baseMultipliedPts = basePts * float64(c.multiplier)
+		uptimeWeight := 1.0 + math.Min(0.20, float64(len(c.activeDays))*0.02)
+		if c.usdcCredits > 0 {
+			// USD-denominated scoring: 1,000 pts per $1.00 of verified settled ProviderCredits
+			// (eliminates cheap-model wash-trade arbitrage across rate-card tiers).
+			baseUSD := float64(c.usdcCredits) / CreditsPerUSDC
+			c.baseMultipliedPts = (baseUSD * 1000.0) * uptimeWeight * float64(c.multiplier)
 		}
+		if c.online {
+			// Capped 1x online readiness (0–50 pts, never multiplied by 2x Genesis)
+			// so live online rigs cleanly rank above offline standby nodes on Day 1.
+			speedBonus := math.Min(25.0, c.liveTokS*0.5)
+			c.readinessPts = round2(25.0 + speedBonus)
+		}
+		weeklyBase := (float64(c.weeklyCredits) / CreditsPerUSDC) * 1000.0 * uptimeWeight * float64(c.multiplier)
+		c.weeklyPts = round2(weeklyBase + c.readinessPts)
 	}
 
 	// 10% Node Referral Bonus: strictly 1st-hop and fail-closed if ownership/wallet tables are absent.
@@ -461,7 +511,8 @@ func Compute(ctx context.Context, cfg Config) (*LeaderboardPayload, error) {
 	var totalUSDCEarned float64
 	for _, c := range eligible {
 		c.referralBonusPts = round2(c.referralBonusPts)
-		c.totalPts = round2(c.baseMultipliedPts + c.referralBonusPts)
+		c.totalPts = round2(c.readinessPts + c.baseMultipliedPts + c.referralBonusPts)
+		c.weeklyPts = round2(c.weeklyPts + c.referralBonusPts)
 
 		if c.online {
 			summary.NodesOnline++
@@ -485,8 +536,14 @@ func Compute(ctx context.Context, cfg Config) (*LeaderboardPayload, error) {
 		if a.totalPts != b.totalPts {
 			return a.totalPts > b.totalPts
 		}
+		if a.online != b.online {
+			return a.online
+		}
 		if a.tokensTotal != b.tokensTotal {
 			return a.tokensTotal > b.tokensTotal
+		}
+		if a.liveTokS != b.liveTokS {
+			return a.liveTokS > b.liveTokS
 		}
 		if a.genesisSlot != b.genesisSlot {
 			if a.genesisSlot == 0 {
@@ -496,9 +553,6 @@ func Compute(ctx context.Context, cfg Config) (*LeaderboardPayload, error) {
 				return true
 			}
 			return a.genesisSlot < b.genesisSlot
-		}
-		if a.online != b.online {
-			return a.online
 		}
 		return PseudonymizeNodeHandle(a.providerID) < PseudonymizeNodeHandle(b.providerID)
 	})
@@ -521,6 +575,15 @@ func Compute(ctx context.Context, cfg Config) (*LeaderboardPayload, error) {
 			v := usdc
 			exactUSDC = &v
 		}
+		medal := "pioneer"
+		switch {
+		case i < 3 && (c.online || c.usdcCredits > 0):
+			medal = "grandmaster"
+		case i < 10 && (c.online || c.usdcCredits > 0):
+			medal = "master"
+		case c.usdcCredits > 0 || c.online:
+			medal = "contributor"
+		}
 		nodes = append(nodes, LeaderboardNode{
 			Rank:                i + 1,
 			Handle:              PseudonymizeNodeHandle(c.providerID),
@@ -541,6 +604,14 @@ func Compute(ctx context.Context, cfg Config) (*LeaderboardPayload, error) {
 			Online:              c.online,
 			Status:              status,
 			LastActiveBucket:    activityBucket(now, c),
+			WarmModel:           c.warmModel,
+			SlotsFree:           c.slotsFree,
+			SlotsTotal:          c.slotsTotal,
+			Requests24h:         c.requests24h,
+			RequestsTotal:       c.requestsTotal,
+			ActiveDays:          len(c.activeDays),
+			WeeklyPoints:        c.weeklyPts,
+			MedalTier:           medal,
 		})
 	}
 
@@ -549,11 +620,18 @@ func Compute(ctx context.Context, cfg Config) (*LeaderboardPayload, error) {
 		SeasonName:  SeasonName,
 		GeneratedAt: now.Format(time.RFC3339),
 		StaleAfter:  now.Add(refresh * 2).Format(time.RFC3339),
+		Sprint: &SprintInfo{
+			Name:          "Week 1 Sprint",
+			StartsAt:      "2026-12-08T00:00:00Z",
+			EndsAt:        "2026-12-15T00:00:00Z",
+			PrizePoolUSDC: 250,
+			PrizesUSDC:    []int{125, 75, 50},
+		},
 		Summary:     summary,
 		Nodes:       nodes,
 		Methodology: Methodology{
-			Version:               "genesis-s1-v1",
-			TrafficRule:           "Points accrue strictly from verified payable served tokens on settled buyer-paid traffic (prepaid holds, paid allowance overages, or account-bound prepaid routed charges). Idle uptime, demo traffic, free daily allowances, and owner self-tests earn 0 points.",
+			Version:               "genesis-s1-v2",
+			TrafficRule:           "Paid inference scores 1,000 pts per $1.00 of verified settled provider credits (multiplied by active-day streak up to 1.2x and 2x Genesis). Online verified nodes also receive a capped 1x readiness score (25–50 pts). Demo traffic, free daily allowances, and owner self-tests earn 0 inference points.",
 			HardwareRequirements:  "Open to verified Apple Silicon (8 GB+ unified memory) and coordinator-verified NVIDIA nodes (16 GB+ GPU VRAM).",
 			GenesisMultiplierRule: "The first 100 eligible verified Apple Silicon and NVIDIA (16 GB+) nodes claim permanent Season 1 2x Genesis slots (revocable only if token custody or hardware trust is revoked).",
 			ReferralRule:          "Referring another verified Apple Silicon or NVIDIA (16 GB+) node earns +10% bonus Genesis Points on that node's base Season 1 points.",

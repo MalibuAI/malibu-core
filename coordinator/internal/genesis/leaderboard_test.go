@@ -389,8 +389,8 @@ INSERT INTO spec022_payable_request_credits (id, request_id, attempt_n, provider
 	}
 	// NVIDIA did NOT opt into exact visibility -> USDCEarned MUST be nil, USDCBucket = "<$1".
 	nv := byHandle[PseudonymizeNodeHandle("prov_nvidia_secret")]
-	if nv.USDCEarned != nil || nv.USDCBucket != "<$1" || nv.GenesisPoints != 3.06 {
-		t.Fatalf("expected nvidia bucketed-only USDC (<$1, nil exact), got %+v", nv)
+	if nv.USDCEarned != nil || nv.USDCBucket != "<$1" || nv.GenesisPoints != 1070 {
+		t.Fatalf("expected nvidia bucketed-only USDC (<$1, nil exact, 1070 pts), got %+v", nv)
 	}
 
 	// Privacy scan: zero internal IDs, hostnames, emails, wallets, or IPs.

@@ -803,8 +803,10 @@ func prepareUpstreamPayload(
 			if len(rawNested) == 0 {
 				continue
 			}
+			dec := json.NewDecoder(bytes.NewReader(rawNested))
+			dec.UseNumber()
 			var parsed any
-			if json.Unmarshal(rawNested, &parsed) == nil && stripNestedCacheFields(parsed) {
+			if dec.Decode(&parsed) == nil && stripNestedCacheFields(parsed) {
 				if reencoded, mErr := json.Marshal(parsed); mErr == nil {
 					obj[k] = reencoded
 				}
@@ -841,7 +843,11 @@ func stripNestedCacheFields(v any) bool {
 				changed = true
 			}
 		}
-		for _, child := range node {
+		for childKey, child := range node {
+			// Preserve user tool JSON-schema definitions (parameters / input_schema).
+			if childKey == "parameters" || childKey == "input_schema" {
+				continue
+			}
 			if stripNestedCacheFields(child) {
 				changed = true
 			}

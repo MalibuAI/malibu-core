@@ -422,20 +422,24 @@ func (s *Server) handleEHBPChat(w http.ResponseWriter, r *http.Request, state *f
 		relayStream.Cancel("buyer_disconnected")
 		cancelEnd, gotCancel := relayStream.AwaitCancelTerminal(providerws.CancelTerminalWait)
 		releaseSlot()
-		cancelReceipt := ""
 		terminalTS := resolveTerminalTS(0)
-		if gotCancel {
-			cancelReceipt = cancelEnd.Receipt
+		if gotCancel && cancelEnd.Status == "cancelled" {
 			terminalTS = resolveTerminalTS(cancelEnd.TerminalStateTSUnixMS)
 		}
+		// F1/F2: on EHBP buyer cancel, in-flight ciphertext frames can race the
+		// cancel signal so provider and coordinator may hash different frame
+		// prefixes. Omit the provider's cancel receipt (avoiding false
+		// output_hash_mismatch quarantine) and settle conservatively: adopt
+		// cancel usage only when Status == "cancelled", capped at the delivered
+		// ciphertext estimate (estCompFromRelayed).
 		if !wroteHeader {
 			clearNegotiatedSettlementFinality(w.Header(), rec)
 			p, c := promptEstimate, int64(0)
-			recordTerminalRow(http.StatusRequestTimeout, &p, &c, "Buyer disconnected before EHBP response", "buyer_disconnected", billing.FaultNone, billing.TerminalStateBuyerCancel, cancelReceipt, terminalTS)
+			recordTerminalRow(http.StatusRequestTimeout, &p, &c, "Buyer disconnected before EHBP response", "buyer_disconnected", billing.FaultNone, billing.TerminalStateBuyerCancel, "", terminalTS)
 		} else {
 			p := promptEstimate
 			c := int64(0)
-			if gotCancel && len(cancelEnd.Usage) > 0 {
+			if gotCancel && cancelEnd.Status == "cancelled" && len(cancelEnd.Usage) > 0 {
 				var parsedUsage struct {
 					PromptTokens     int64 `json:"prompt_tokens"`
 					CompletionTokens int64 `json:"completion_tokens"`
@@ -445,11 +449,11 @@ func (s *Server) handleEHBPChat(w http.ResponseWriter, r *http.Request, state *f
 						p = parsedUsage.PromptTokens
 					}
 					if parsedUsage.CompletionTokens >= 0 {
-						c = min(parsedUsage.CompletionTokens, outputCap)
+						c = min(parsedUsage.CompletionTokens, estCompFromRelayed())
 					}
 				}
 			}
-			recordTerminalRow(http.StatusOK, &p, &c, "Buyer disconnected during EHBP stream", "buyer_disconnected", billing.FaultNone, billing.TerminalStateBuyerCancel, cancelReceipt, terminalTS)
+			recordTerminalRow(http.StatusOK, &p, &c, "Buyer disconnected during EHBP stream", "buyer_disconnected", billing.FaultNone, billing.TerminalStateBuyerCancel, "", terminalTS)
 		}
 	}
 	for {

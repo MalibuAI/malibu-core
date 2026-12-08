@@ -1,0 +1,1078 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/signal"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/augstar/macprovider-ehbp"
+)
+
+const (
+	headerExpectedModel        = "X-Malibu-Expected-Model"
+	headerUpstreamModel        = "X-Malibu-Upstream-Model"
+	headerMaxOutputTokens      = "X-MacProvider-Internal-Max-Output-Tokens"
+	headerMalibuMaxTokens      = "X-Malibu-Max-Tokens"
+	headerUsagePromptTokens    = "X-Malibu-Usage-Prompt-Tokens"
+	headerUsageCompletionTok   = "X-Malibu-Usage-Completion-Tokens"
+	headerEHBPKeyID            = "X-Malibu-EHBP-Key-ID"
+	headerEHBPBoundary         = "X-Malibu-EHBP-Boundary"
+	headerRequestID            = "X-Request-ID"
+	defaultMaxRequestBytes     = int64(16 << 20)
+	defaultMaxNonStreamResp    = int64(32 << 20)
+	defaultMaxErrorRespBytes   = int64(1 << 20)
+	maxSSELineBytes            = 2 << 20
+	ssePaddingBucketBytes      = 256
+	defaultUpstreamHeaderWait  = 180 * time.Second
+	defaultUpstreamDialTimeout = 10 * time.Second
+)
+
+type config struct {
+	ListenAddr                  string
+	UpstreamBaseURL             string
+	UpstreamAPIKey              string
+	InboundAuthToken            string
+	AllowUnauthenticatedInbound bool
+	Boundary                    string
+	AllowInsecureUpstream       bool
+	KeyFile                     string
+	RequireEHBP                 bool
+	StrictZDR                   bool
+	TDXQuoteSocket              string
+	ConfinementProfileHash      string
+	QuoteProvider               ehbp.TDXQuoteProvider
+	MaxRequestBytes             int64
+	HeaderTimeout               time.Duration
+}
+
+type usageCounts struct {
+	Prompt     int64
+	Completion int64
+	SawUsage   bool
+}
+
+type teeRouter struct {
+	mu              sync.RWMutex
+	identity        *ehbp.Identity
+	cachedQuote     *ehbp.TDXQuoteResponse
+	cachedQuoteKey  string
+	upstreamBase    *url.URL
+	upstreamKey     string
+	inboundToken    string
+	boundary        string
+	requireEHBP     bool
+	ramOnlyKey      bool
+	strictZDR       bool
+	confinementHash [32]byte
+	hasConfinement  bool
+	quoteProvider   ehbp.TDXQuoteProvider
+	maxReqBytes     int64
+	client          *http.Client
+	logger          *slog.Logger
+}
+
+func isLoopbackHost(host string) bool {
+	h := host
+	if parsed, _, err := net.SplitHostPort(host); err == nil {
+		h = parsed
+	}
+	h = strings.Trim(strings.ToLower(strings.TrimSpace(h)), "[]")
+	if h == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
+}
+
+func newTEERouter(id *ehbp.Identity, cfg config, logger *slog.Logger) (*teeRouter, error) {
+	if id == nil {
+		return nil, errors.New("ehbp identity is required")
+	}
+	u, err := url.Parse(strings.TrimSpace(cfg.UpstreamBaseURL))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return nil, fmt.Errorf("invalid upstream url %q", cfg.UpstreamBaseURL)
+	}
+	if u.Scheme == "http" && !cfg.AllowInsecureUpstream && !isLoopbackHost(u.Host) {
+		return nil, fmt.Errorf("non-loopback http upstream %q requires --allow-insecure-upstream", cfg.UpstreamBaseURL)
+	}
+	if strings.TrimSpace(cfg.InboundAuthToken) == "" && !cfg.AllowUnauthenticatedInbound {
+		return nil, errors.New("inbound-auth-token is required unless --allow-unauthenticated-inbound is set")
+	}
+	boundary := strings.ToLower(strings.TrimSpace(cfg.Boundary))
+	if boundary == "" {
+		boundary = "proxy"
+	}
+	switch boundary {
+	case "proxy", "enclave", "tee":
+	default:
+		return nil, fmt.Errorf("invalid boundary %q: must be proxy, enclave, or tee", cfg.Boundary)
+	}
+	keyFile := strings.TrimSpace(cfg.KeyFile)
+	isEnclaveBoundary := boundary == "enclave" || boundary == "tee"
+	if isEnclaveBoundary && keyFile != "" {
+		return nil, errors.New("enclave/tee boundary requires RAM-only HPKE keys; --key-file must be empty")
+	}
+	var confinementHash [32]byte
+	var hasConfinement bool
+	if rawHash := strings.TrimSpace(cfg.ConfinementProfileHash); rawHash != "" {
+		decoded, decErr := hex.DecodeString(rawHash)
+		if decErr != nil || len(decoded) != 32 {
+			return nil, fmt.Errorf("confinement-profile-hash must be 64 hex characters (32 bytes)")
+		}
+		copy(confinementHash[:], decoded)
+		hasConfinement = true
+	}
+	quoteProvider := cfg.QuoteProvider
+	if quoteProvider == nil && strings.TrimSpace(cfg.TDXQuoteSocket) != "" {
+		quoteProvider = &ehbp.DstackSocketQuoteProvider{SocketPath: strings.TrimSpace(cfg.TDXQuoteSocket)}
+	}
+	// SPEC-054 §1: never claim a hardware boundary without a quote source behind it.
+	if isEnclaveBoundary && quoteProvider == nil {
+		return nil, errors.New("enclave/tee boundary requires a TDX quote source (--tdx-quote-socket)")
+	}
+	headerTimeout := cfg.HeaderTimeout
+	if headerTimeout <= 0 {
+		headerTimeout = defaultUpstreamHeaderWait
+	}
+	maxReq := cfg.MaxRequestBytes
+	if maxReq <= 0 {
+		maxReq = defaultMaxRequestBytes
+	}
+
+	var baseTr *http.Transport
+	if defTr, ok := http.DefaultTransport.(*http.Transport); ok && defTr != nil {
+		baseTr = defTr.Clone()
+	} else {
+		baseTr = &http.Transport{}
+	}
+	baseTr.ResponseHeaderTimeout = headerTimeout
+
+	return &teeRouter{
+		identity:        id,
+		upstreamBase:    u,
+		upstreamKey:     strings.TrimSpace(cfg.UpstreamAPIKey),
+		inboundToken:    strings.TrimSpace(cfg.InboundAuthToken),
+		boundary:        boundary,
+		requireEHBP:     cfg.RequireEHBP,
+		ramOnlyKey:      strings.TrimSpace(cfg.KeyFile) == "",
+		strictZDR:       cfg.StrictZDR,
+		confinementHash: confinementHash,
+		hasConfinement:  hasConfinement,
+		quoteProvider:   quoteProvider,
+		maxReqBytes:     maxReq,
+		client: &http.Client{
+			Transport: baseTr,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
+		logger: logger,
+	}, nil
+}
+
+func (tr *teeRouter) currentIdentity() *ehbp.Identity {
+	tr.mu.RLock()
+	defer tr.mu.RUnlock()
+	return tr.identity
+}
+
+// setIdentity hot-swaps the active keypair cleanly (used by key rotation / tests).
+func (tr *teeRouter) setIdentity(id *ehbp.Identity) {
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	tr.identity = id
+	tr.cachedQuote = nil
+	tr.cachedQuoteKey = ""
+}
+
+func (tr *teeRouter) handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /.well-known/hpke-keys", tr.handleWellKnownKeys)
+	mux.HandleFunc("GET /v1/.well-known/hpke-keys", tr.handleWellKnownKeys)
+	mux.HandleFunc("GET /v1/ehbp/keys", tr.handleJSONKeys)
+	mux.HandleFunc("GET /v1/ehbp/attestation", tr.handleAttestation)
+	mux.HandleFunc("GET /healthz", tr.handleHealthz)
+	mux.HandleFunc("POST /v1/chat/completions", tr.handleInference)
+	mux.HandleFunc("POST /v1/responses", tr.handleInference)
+	mux.HandleFunc("POST /v1/messages", tr.handleInference)
+	return mux
+}
+
+func (tr *teeRouter) effectiveBoundary(reportDataHex string) string {
+	if tr.boundary == "proxy" {
+		return "proxy"
+	}
+	tr.mu.RLock()
+	attested := tr.cachedQuote != nil && tr.cachedQuoteKey == reportDataHex
+	tr.mu.RUnlock()
+	if attested {
+		return tr.boundary
+	}
+	return "proxy"
+}
+
+func (tr *teeRouter) handleWellKnownKeys(w http.ResponseWriter, r *http.Request) {
+	id := tr.currentIdentity()
+	cfgBytes, err := id.MarshalConfig()
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "server_error", "ehbp_key_unavailable", "Key configuration unavailable")
+		return
+	}
+	fp := ehbp.ConfigFingerprint(cfgBytes)
+	sum := ehbp.ConfigSHA256(cfgBytes)
+	rd, err := ehbp.ReportDataWithConfinement(id, tr.confinementHash)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "server_error", "ehbp_key_unavailable", "Key configuration unavailable")
+		return
+	}
+	w.Header().Set(headerEHBPKeyID, fp)
+	w.Header().Set(ehbp.HeaderKeysSHA256, hex.EncodeToString(sum[:]))
+	w.Header().Set(headerEHBPBoundary, tr.effectiveBoundary(hex.EncodeToString(rd[:])))
+	w.Header().Set("Cache-Control", "no-store")
+	id.ConfigHandler(w, r)
+}
+
+func (tr *teeRouter) handleJSONKeys(w http.ResponseWriter, r *http.Request) {
+	id := tr.currentIdentity()
+	cfgBytes, err := id.MarshalConfig()
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "server_error", "ehbp_key_unavailable", "Key configuration unavailable")
+		return
+	}
+	fp := ehbp.ConfigFingerprint(cfgBytes)
+	sum := ehbp.ConfigSHA256(cfgBytes)
+	rd, err := ehbp.ReportDataWithConfinement(id, tr.confinementHash)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "server_error", "ehbp_key_unavailable", "Key configuration unavailable")
+		return
+	}
+	rdHex := hex.EncodeToString(rd[:])
+	boundary := tr.effectiveBoundary(rdHex)
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set(headerEHBPKeyID, fp)
+	w.Header().Set(ehbp.HeaderKeysSHA256, hex.EncodeToString(sum[:]))
+	w.Header().Set(headerEHBPBoundary, boundary)
+	w.Header().Set("Cache-Control", "no-store")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"key_id":            fp,
+		"ohttp_keys_sha256": hex.EncodeToString(sum[:]),
+		"report_data_hex":   rdHex,
+		"config_hex":        hex.EncodeToString(cfgBytes),
+		"config_base64":     base64.StdEncoding.EncodeToString(cfgBytes),
+		"kem":               "DHKEM(X25519, HKDF-SHA256)",
+		"kdf":               "HKDF-SHA256",
+		"aead":              "AES-256-GCM",
+		"boundary":          boundary,
+		"ram_only_key":      tr.ramOnlyKey,
+		"strict_zdr":        tr.strictZDR,
+	})
+}
+
+func (tr *teeRouter) handleAttestation(w http.ResponseWriter, r *http.Request) {
+	id := tr.currentIdentity()
+	cfgBytes, err := id.MarshalConfig()
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "server_error", "ehbp_key_unavailable", "Key configuration unavailable")
+		return
+	}
+	fp := ehbp.ConfigFingerprint(cfgBytes)
+	sum := ehbp.ConfigSHA256(cfgBytes)
+	rd, err := ehbp.ReportDataWithConfinement(id, tr.confinementHash)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "server_error", "ehbp_key_unavailable", "Key configuration unavailable")
+		return
+	}
+	bundle := ehbp.TDXAttestationBundle{
+		KeyID:           fp,
+		OHTTPKeysSHA256: hex.EncodeToString(sum[:]),
+		ReportDataHex:   hex.EncodeToString(rd[:]),
+		Boundary:        tr.boundary,
+		RAMOnlyKey:      tr.ramOnlyKey,
+	}
+	if tr.hasConfinement {
+		bundle.ConfinementHash = hex.EncodeToString(tr.confinementHash[:])
+	}
+	if tr.quoteProvider != nil {
+		tr.mu.RLock()
+		cached := tr.cachedQuote
+		cachedKey := tr.cachedQuoteKey
+		tr.mu.RUnlock()
+		var q *ehbp.TDXQuoteResponse
+		if cached != nil && cachedKey == bundle.ReportDataHex {
+			q = cached
+		} else {
+			fetched, qErr := tr.quoteProvider.Quote(r.Context(), rd)
+			if qErr != nil {
+				tr.logger.Error("tdx quote generation failed", "err", qErr)
+				writeJSONError(w, http.StatusServiceUnavailable, "api_error", "tdx_quote_unavailable", "Hardware attestation quote unavailable")
+				return
+			}
+			// The quote must commit to exactly the report_data we asked for
+			// (SHA256(ohttp-keys) || confinement hash) before we call it attested.
+			quoted, rdErr := ehbp.TDXQuoteReportData(fetched.QuoteHex)
+			if rdErr != nil || subtle.ConstantTimeCompare(quoted[:], rd[:]) != 1 {
+				tr.logger.Error("tdx quote report_data mismatch")
+				writeJSONError(w, http.StatusServiceUnavailable, "api_error", "tdx_quote_unavailable", "Hardware attestation quote unavailable")
+				return
+			}
+			tr.mu.Lock()
+			tr.cachedQuote = fetched
+			tr.cachedQuoteKey = bundle.ReportDataHex
+			tr.mu.Unlock()
+			q = fetched
+		}
+		bundle.Attested = true
+		bundle.QuoteHex = q.QuoteHex
+		bundle.EventLog = q.EventLog
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set(headerEHBPKeyID, fp)
+	w.Header().Set(ehbp.HeaderKeysSHA256, bundle.OHTTPKeysSHA256)
+	w.Header().Set(headerEHBPBoundary, tr.boundary)
+	_ = json.NewEncoder(w).Encode(bundle)
+}
+
+func (tr *teeRouter) handleHealthz(w http.ResponseWriter, r *http.Request) {
+	id := tr.currentIdentity()
+	fp, _ := id.KeyFingerprint()
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"ok":       true,
+		"ehbp":     true,
+		"key_id":   fp,
+		"boundary": tr.boundary,
+	})
+}
+
+func (tr *teeRouter) authorizeInbound(r *http.Request) bool {
+	if tr.inboundToken == "" {
+		return true
+	}
+	authz := strings.TrimSpace(r.Header.Get("Authorization"))
+	token, ok := strings.CutPrefix(authz, "Bearer ")
+	if !ok {
+		return false
+	}
+	token = strings.TrimSpace(token)
+	return subtle.ConstantTimeCompare([]byte(token), []byte(tr.inboundToken)) == 1
+}
+
+func (tr *teeRouter) handleInference(w http.ResponseWriter, r *http.Request) {
+	if !tr.authorizeInbound(r) {
+		writeJSONError(w, http.StatusUnauthorized, "authentication_error", "unauthorized", "Missing or invalid inbound bearer token")
+		return
+	}
+	id := tr.currentIdentity()
+	encVals := r.Header.Values(ehbp.EncapsulatedKeyHeader)
+	isEncrypted := len(encVals) > 0
+
+	if !isEncrypted && tr.requireEHBP {
+		writeJSONError(w, http.StatusBadRequest, "invalid_request_error", "ehbp_required", "Encrypted EHBP request is required")
+		return
+	}
+
+	var (
+		plainBody []byte
+		respCtx   *ehbp.ResponseContext
+	)
+	if isEncrypted {
+		var err error
+		plainBody, respCtx, err = id.DecryptFullRequestBody(r, tr.maxReqBytes)
+		if err != nil {
+			switch {
+			case ehbp.IsKeyConfigError(err):
+				ehbp.WriteProblemKeyConfig(w, "stale EHBP key configuration")
+			case ehbp.CodeOf(err) == ehbp.ChunkTooLarge:
+				writeJSONError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large", "Encrypted request exceeded size limit")
+			default:
+				writeJSONError(w, http.StatusBadRequest, "invalid_request_error", "ehbp_decrypt_failed", "Invalid encrypted EHBP request")
+			}
+			return
+		}
+	} else {
+		var err error
+		plainBody, err = io.ReadAll(io.LimitReader(r.Body, tr.maxReqBytes+1))
+		if err != nil {
+			clear(plainBody)
+			writeJSONError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Failed to read request body")
+			return
+		}
+		if int64(len(plainBody)) > tr.maxReqBytes {
+			clear(plainBody)
+			writeJSONError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large", "Request exceeded size limit")
+			return
+		}
+	}
+	defer clear(plainBody)
+
+	expectedModel := strings.TrimSpace(r.Header.Get(headerExpectedModel))
+	upstreamModel := strings.TrimSpace(r.Header.Get(headerUpstreamModel))
+	var maxOutputCap int64
+	for _, hdr := range []string{headerMaxOutputTokens, headerMalibuMaxTokens} {
+		rawCap := strings.TrimSpace(r.Header.Get(hdr))
+		if rawCap == "" {
+			continue
+		}
+		parsedCap, err := strconv.ParseInt(rawCap, 10, 64)
+		if err != nil || parsedCap <= 0 {
+			clear(plainBody)
+			writeJSONError(w, http.StatusBadRequest, "invalid_request_error", "invalid_max_output_tokens", "Invalid output token cap")
+			return
+		}
+		if maxOutputCap == 0 || parsedCap < maxOutputCap {
+			maxOutputCap = parsedCap
+		}
+	}
+
+	preparedBody, isStream, status, errCode, errMsg := prepareUpstreamPayload(
+		r.URL.Path, plainBody, expectedModel, upstreamModel, maxOutputCap, tr.strictZDR || isEncrypted,
+		isLoopbackHost(tr.upstreamBase.Hostname()),
+	)
+	clear(plainBody)
+	defer clear(preparedBody)
+	if status != 0 {
+		writeJSONError(w, status, "invalid_request_error", errCode, errMsg)
+		return
+	}
+
+	targetURL := tr.upstreamBase.ResolveReference(&url.URL{
+		Path: r.URL.Path,
+	})
+	upReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, targetURL.String(), bytes.NewReader(preparedBody))
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "server_error", "upstream_request_error", "Failed to build upstream request")
+		return
+	}
+	upReq.Header.Set("Content-Type", "application/json")
+	if tr.strictZDR || isEncrypted {
+		upReq.Header.Set("Cache-Control", "no-store")
+	}
+	if isStream {
+		upReq.Header.Set("Accept", "text/event-stream")
+	} else if acc := strings.TrimSpace(r.Header.Get("Accept")); acc != "" {
+		upReq.Header.Set("Accept", acc)
+	}
+	if tr.upstreamKey != "" {
+		upReq.Header.Set("Authorization", "Bearer "+tr.upstreamKey)
+	}
+	if reqID := strings.TrimSpace(r.Header.Get(headerRequestID)); reqID != "" {
+		upReq.Header.Set(headerRequestID, reqID)
+	}
+	if anthropicVer := strings.TrimSpace(r.Header.Get("Anthropic-Version")); anthropicVer != "" {
+		upReq.Header.Set("Anthropic-Version", anthropicVer)
+	}
+	if anthropicBeta := strings.TrimSpace(r.Header.Get("Anthropic-Beta")); anthropicBeta != "" {
+		upReq.Header.Set("Anthropic-Beta", anthropicBeta)
+	}
+
+	upResp, err := tr.client.Do(upReq)
+	if err != nil {
+		writeJSONError(w, http.StatusBadGateway, "api_error", "upstream_unavailable", "Inference enclave backend unavailable")
+		return
+	}
+	defer upResp.Body.Close()
+
+	if fp, fpErr := id.KeyFingerprint(); fpErr == nil {
+		w.Header().Set(headerEHBPKeyID, fp)
+	}
+	respBoundary := "proxy"
+	if rd, rdErr := ehbp.ReportDataWithConfinement(id, tr.confinementHash); rdErr == nil {
+		respBoundary = tr.effectiveBoundary(hex.EncodeToString(rd[:]))
+	}
+	w.Header().Set(headerEHBPBoundary, respBoundary)
+
+	if !isEncrypted {
+		relayPlainResponse(w, upResp, tr.strictZDR)
+		return
+	}
+
+	if ct := upResp.Header.Get("Content-Type"); ct != "" {
+		w.Header().Set("Content-Type", ct)
+	}
+
+	if upResp.StatusCode >= 400 {
+		errBody, _ := io.ReadAll(io.LimitReader(upResp.Body, defaultMaxErrorRespBytes))
+		defer clear(errBody)
+		ew, err := id.SetupDerivedResponseEncryption(w, respCtx)
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "server_error", "ehbp_encrypt_failed", "Failed to encrypt error response")
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		ew.WriteHeader(upResp.StatusCode)
+		if len(errBody) > 0 {
+			_, _ = ew.Write(errBody)
+		}
+		_ = ew.Finish()
+		return
+	}
+
+	isSSEResp := strings.Contains(strings.ToLower(upResp.Header.Get("Content-Type")), "text/event-stream") || isStream
+	if isSSEResp {
+		w.Header().Add("Trailer", headerUsagePromptTokens)
+		w.Header().Add("Trailer", headerUsageCompletionTok)
+		w.Header().Set("Cache-Control", "no-store")
+		ew, err := id.SetupDerivedResponseEncryption(w, respCtx)
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "server_error", "ehbp_encrypt_failed", "Failed to setup encrypted response")
+			return
+		}
+		ew.WriteHeader(upResp.StatusCode)
+		usage, streamErr := streamEncryptedSSE(upResp.Body, ew, expectedModel)
+		if streamErr == nil {
+			_ = ew.Finish()
+			if usage.SawUsage {
+				w.Header().Set(headerUsagePromptTokens, strconv.FormatInt(usage.Prompt, 10))
+				w.Header().Set(headerUsageCompletionTok, strconv.FormatInt(usage.Completion, 10))
+			}
+		} else {
+			tr.logger.Warn("tee-router upstream SSE stream failed; omitting EOF sentinel", "err", streamErr)
+		}
+		return
+	}
+
+	respBody, err := io.ReadAll(io.LimitReader(upResp.Body, defaultMaxNonStreamResp+1))
+	defer clear(respBody)
+	if err != nil {
+		writeJSONError(w, http.StatusBadGateway, "api_error", "upstream_read_failed", "Failed to read inference response")
+		return
+	}
+	if int64(len(respBody)) > defaultMaxNonStreamResp {
+		writeJSONError(w, http.StatusBadGateway, "api_error", "upstream_response_too_large", "Inference response exceeded limit")
+		return
+	}
+	if usage := extractUsageFromJSON(respBody); usage.SawUsage {
+		w.Header().Set(headerUsagePromptTokens, strconv.FormatInt(usage.Prompt, 10))
+		w.Header().Set(headerUsageCompletionTok, strconv.FormatInt(usage.Completion, 10))
+	}
+	scrubbedResp := scrubResponseModel(respBody, expectedModel)
+	defer clear(scrubbedResp)
+	ew, err := id.SetupDerivedResponseEncryption(w, respCtx)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "server_error", "ehbp_encrypt_failed", "Failed to setup encrypted response")
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	ew.WriteHeader(upResp.StatusCode)
+	if len(scrubbedResp) > 0 {
+		_, _ = ew.Write(scrubbedResp)
+	}
+	_ = ew.Finish()
+}
+
+func relayPlainResponse(w http.ResponseWriter, upResp *http.Response, strictZDR bool) {
+	for _, h := range []string{"Content-Type", "Cache-Control"} {
+		if v := upResp.Header.Get(h); v != "" {
+			w.Header().Set(h, v)
+		}
+	}
+	if strictZDR {
+		w.Header().Set("Cache-Control", "no-store")
+	}
+	w.WriteHeader(upResp.StatusCode)
+	flusher, canFlush := w.(http.Flusher)
+	buf := make([]byte, 32*1024)
+	defer clear(buf)
+	for {
+		n, err := upResp.Body.Read(buf)
+		if n > 0 {
+			if _, wErr := w.Write(buf[:n]); wErr != nil {
+				return
+			}
+			if canFlush {
+				flusher.Flush()
+			}
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+func streamEncryptedSSE(body io.Reader, ew *ehbp.DerivedResponseWriter, expectedModel string) (usageCounts, error) {
+	var usage usageCounts
+	scanner := bufio.NewScanner(body)
+	scanBuf := make([]byte, 0, 64*1024)
+	defer clear(scanBuf[:cap(scanBuf)])
+	scanner.Buffer(scanBuf, maxSSELineBytes)
+
+	var eventBuf bytes.Buffer
+	defer func() {
+		clear(eventBuf.Bytes())
+		eventBuf.Reset()
+	}()
+	var dataLines []string
+
+	flushEvent := func() error {
+		if eventBuf.Len() == 0 {
+			return nil
+		}
+		if len(dataLines) > 0 {
+			payload := strings.TrimSpace(strings.Join(dataLines, "\n"))
+			if payload != "" && payload != "[DONE]" {
+				if u := extractUsageFromJSON([]byte(payload)); u.SawUsage {
+					if u.Prompt > usage.Prompt {
+						usage.Prompt = u.Prompt
+					}
+					if u.Completion > usage.Completion {
+						usage.Completion = u.Completion
+					}
+					usage.SawUsage = true
+				}
+			}
+		}
+		padded := padSSEBucket(eventBuf.Bytes())
+		_, err := ew.Write(padded)
+		clear(padded)
+		clear(eventBuf.Bytes())
+		eventBuf.Reset()
+		dataLines = dataLines[:0]
+		if err != nil {
+			return err
+		}
+		ew.Flush()
+		return nil
+	}
+
+	for scanner.Scan() {
+		line := scanner.Text()
+		if rest, ok := strings.CutPrefix(line, "data:"); ok {
+			trimmed := strings.TrimSpace(rest)
+			dataLines = append(dataLines, trimmed)
+			if expectedModel != "" && trimmed != "" && trimmed != "[DONE]" {
+				scrubbed := scrubResponseModel([]byte(trimmed), expectedModel)
+				line = "data: " + string(scrubbed)
+				clear(scrubbed)
+			}
+		}
+		eventBuf.WriteString(line)
+		eventBuf.WriteByte('\n')
+		if line == "" {
+			if err := flushEvent(); err != nil {
+				return usage, err
+			}
+			continue
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return usage, err
+	}
+	if eventBuf.Len() > 0 {
+		if err := flushEvent(); err != nil {
+			return usage, err
+		}
+	}
+	return usage, nil
+}
+
+func scrubResponseModel(raw []byte, expectedModel string) []byte {
+	expectedModel = strings.TrimSpace(expectedModel)
+	if expectedModel == "" || len(raw) == 0 {
+		return raw
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &obj); err != nil || obj == nil {
+		return raw
+	}
+	changed := false
+	if _, hasModel := obj["model"]; hasModel {
+		if b, err := json.Marshal(expectedModel); err == nil {
+			obj["model"] = b
+			changed = true
+		}
+	}
+	if _, hasFP := obj["system_fingerprint"]; hasFP {
+		delete(obj, "system_fingerprint")
+		changed = true
+	}
+	if !changed {
+		return raw
+	}
+	out, err := json.Marshal(obj)
+	if err != nil {
+		return raw
+	}
+	return out
+}
+
+func prepareUpstreamPayload(
+	path string,
+	raw []byte,
+	expectedModel, upstreamModel string,
+	maxOutputCap int64,
+	strictZDR bool,
+	localRuntimeUpstream bool,
+) (out []byte, isStream bool, status int, errCode, errMsg string) {
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &obj); err != nil || obj == nil {
+		return nil, false, http.StatusBadRequest, "invalid_json", "Request body must be a JSON object"
+	}
+
+	var bodyModel string
+	if rawModel, ok := obj["model"]; ok {
+		if err := json.Unmarshal(rawModel, &bodyModel); err != nil {
+			return nil, false, http.StatusBadRequest, "invalid_model", "Request model must be a string"
+		}
+	}
+	bodyModel = strings.TrimSpace(bodyModel)
+	if bodyModel == "" {
+		return nil, false, http.StatusBadRequest, "missing_model", "Missing required model field"
+	}
+
+	if expectedModel != "" && !strings.EqualFold(bodyModel, expectedModel) {
+		return nil, false, http.StatusBadRequest, "ehbp_model_mismatch", "Encrypted payload model does not match routed model"
+	}
+
+	if upstreamModel != "" {
+		encodedModel, _ := json.Marshal(upstreamModel)
+		obj["model"] = encodedModel
+	}
+
+	if rawN, ok := obj["n"]; ok && !bytes.Equal(bytes.TrimSpace(rawN), []byte("null")) {
+		var nVal int64
+		if err := json.Unmarshal(rawN, &nVal); err != nil || nVal != 1 {
+			return nil, false, http.StatusBadRequest, "invalid_n", "Only n=1 is supported"
+		}
+	}
+	delete(obj, "best_of")
+
+	if rawStream, ok := obj["stream"]; ok {
+		var s bool
+		if err := json.Unmarshal(rawStream, &s); err != nil {
+			return nil, false, http.StatusBadRequest, "invalid_stream", "Request stream field must be a boolean"
+		}
+		isStream = s
+	}
+
+	if isStream && path == "/v1/chat/completions" {
+		streamOpts := map[string]any{"include_usage": true}
+		if rawOpts, ok := obj["stream_options"]; ok && !bytes.Equal(bytes.TrimSpace(rawOpts), []byte("null")) {
+			var existing map[string]any
+			if err := json.Unmarshal(rawOpts, &existing); err == nil && existing != nil {
+				existing["include_usage"] = true
+				streamOpts = existing
+			}
+		}
+		optsBytes, _ := json.Marshal(streamOpts)
+		obj["stream_options"] = optsBytes
+	}
+
+	if maxOutputCap > 0 {
+		hasMax := clampPositiveIntField(obj, "max_tokens", maxOutputCap)
+		hasMaxComp := clampPositiveIntField(obj, "max_completion_tokens", maxOutputCap)
+		hasMaxOut := clampPositiveIntField(obj, "max_output_tokens", maxOutputCap)
+		if path == "/v1/responses" {
+			if !hasMaxOut {
+				b, _ := json.Marshal(maxOutputCap)
+				obj["max_output_tokens"] = b
+			}
+		} else if !hasMax && !hasMaxComp {
+			b, _ := json.Marshal(maxOutputCap)
+			obj["max_tokens"] = b
+		}
+	}
+
+	if strictZDR {
+		// Confined ZDR (#13): isolate KV/prefix caches and prohibit upstream persistence.
+		delete(obj, "prompt_cache_key")
+		delete(obj, "prompt_cache_retention")
+		delete(obj, "cache_control")
+		delete(obj, "previous_response_id")
+		delete(obj, "store")
+		for k, rawNested := range obj {
+			if len(rawNested) == 0 {
+				continue
+			}
+			dec := json.NewDecoder(bytes.NewReader(rawNested))
+			dec.UseNumber()
+			var parsed any
+			if dec.Decode(&parsed) == nil && stripNestedCacheFields(parsed) {
+				if reencoded, mErr := json.Marshal(parsed); mErr == nil {
+					obj[k] = reencoded
+				}
+			}
+		}
+		if path != "/v1/messages" {
+			obj["store"] = json.RawMessage("false")
+		}
+		// cache_prompt is a local-runtime (llama.cpp) field: disable it on every
+		// path for a loopback runtime, and never send it to a remote https
+		// upstream whose strict schema would reject it with HTTP 400. A vLLM
+		// runtime's server-wide prefix cache must be disabled in deploy config.
+		if localRuntimeUpstream {
+			obj["cache_prompt"] = json.RawMessage("false")
+		} else {
+			delete(obj, "cache_prompt")
+		}
+	}
+
+	encoded, err := json.Marshal(obj)
+	if err != nil {
+		return nil, false, http.StatusBadRequest, "invalid_json", "Failed to serialize request payload"
+	}
+	return encoded, isStream, 0, "", ""
+}
+
+func stripNestedCacheFields(v any) bool {
+	changed := false
+	switch node := v.(type) {
+	case map[string]any:
+		for _, banned := range []string{"cache_control", "prompt_cache_key", "prompt_cache_retention"} {
+			if _, ok := node[banned]; ok {
+				delete(node, banned)
+				changed = true
+			}
+		}
+		for childKey, child := range node {
+			// Preserve user tool JSON-schema definitions (parameters / input_schema).
+			if childKey == "parameters" || childKey == "input_schema" {
+				continue
+			}
+			if stripNestedCacheFields(child) {
+				changed = true
+			}
+		}
+	case []any:
+		for _, elem := range node {
+			if stripNestedCacheFields(elem) {
+				changed = true
+			}
+		}
+	}
+	return changed
+}
+
+func padSSEBucket(raw []byte) []byte {
+	if len(raw) == 0 {
+		return raw
+	}
+	rem := len(raw) % ssePaddingBucketBytes
+	if rem == 0 {
+		return raw
+	}
+	padNeeded := ssePaddingBucketBytes - rem
+	if padNeeded < 3 {
+		padNeeded += ssePaddingBucketBytes
+	}
+	out := make([]byte, len(raw)+padNeeded)
+	copy(out, raw)
+	out[len(raw)] = ':'
+	for i := len(raw) + 1; i < len(out)-1; i++ {
+		out[i] = ' '
+	}
+	out[len(out)-1] = '\n'
+	return out
+}
+
+func clampPositiveIntField(obj map[string]json.RawMessage, field string, capVal int64) bool {
+	raw, ok := obj[field]
+	if !ok || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return false
+	}
+	var val int64
+	if err := json.Unmarshal(raw, &val); err != nil || val > capVal || val <= 0 {
+		b, _ := json.Marshal(capVal)
+		obj[field] = b
+	}
+	return true
+}
+
+func extractUsageFromJSON(raw []byte) usageCounts {
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &top); err != nil || top == nil {
+		return usageCounts{}
+	}
+	if usageRaw, ok := top["usage"]; ok && !bytes.Equal(bytes.TrimSpace(usageRaw), []byte("null")) {
+		if u := parseUsageObject(usageRaw); u.SawUsage {
+			return u
+		}
+	}
+	if msgRaw, ok := top["message"]; ok && !bytes.Equal(bytes.TrimSpace(msgRaw), []byte("null")) {
+		var msg map[string]json.RawMessage
+		if err := json.Unmarshal(msgRaw, &msg); err == nil && msg != nil {
+			if usageRaw, ok := msg["usage"]; ok {
+				if u := parseUsageObject(usageRaw); u.SawUsage {
+					return u
+				}
+			}
+		}
+	}
+	if respRaw, ok := top["response"]; ok && !bytes.Equal(bytes.TrimSpace(respRaw), []byte("null")) {
+		var resp map[string]json.RawMessage
+		if err := json.Unmarshal(respRaw, &resp); err == nil && resp != nil {
+			if usageRaw, ok := resp["usage"]; ok {
+				if u := parseUsageObject(usageRaw); u.SawUsage {
+					return u
+				}
+			}
+		}
+	}
+	return usageCounts{}
+}
+
+func parseUsageObject(raw json.RawMessage) usageCounts {
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil || m == nil {
+		return usageCounts{}
+	}
+	var out usageCounts
+	if p, ok := numberField(m, "prompt_tokens"); ok {
+		out.Prompt = p
+		out.SawUsage = true
+	} else if p, ok := numberField(m, "input_tokens"); ok {
+		out.Prompt = p
+		out.SawUsage = true
+	}
+	if c, ok := numberField(m, "completion_tokens"); ok {
+		out.Completion = c
+		out.SawUsage = true
+	} else if c, ok := numberField(m, "output_tokens"); ok {
+		out.Completion = c
+		out.SawUsage = true
+	}
+	return out
+}
+
+func numberField(m map[string]any, key string) (int64, bool) {
+	v, ok := m[key]
+	if !ok || v == nil {
+		return 0, false
+	}
+	switch n := v.(type) {
+	case float64:
+		if n < 0 {
+			return 0, false
+		}
+		return int64(n), true
+	case int64:
+		if n < 0 {
+			return 0, false
+		}
+		return n, true
+	default:
+		return 0, false
+	}
+}
+
+func writeJSONError(w http.ResponseWriter, status int, errType, code, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"error": map[string]any{
+			"type":    errType,
+			"code":    code,
+			"message": msg,
+		},
+	})
+}
+
+func envOrDefault(key, fallback string) string {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return v
+	}
+	return fallback
+}
+
+func main() {
+	var cfg config
+	flag.StringVar(&cfg.ListenAddr, "listen", envOrDefault("TEE_ROUTER_LISTEN", "127.0.0.1:18443"), "Listen host:port")
+	flag.StringVar(&cfg.UpstreamBaseURL, "upstream", envOrDefault("TEE_ROUTER_UPSTREAM_URL", "http://127.0.0.1:8000"), "Upstream inference base URL (https:// or loopback)")
+	flag.StringVar(&cfg.UpstreamAPIKey, "upstream-api-key", strings.TrimSpace(os.Getenv("TEE_ROUTER_UPSTREAM_API_KEY")), "Optional upstream bearer API key")
+	flag.StringVar(&cfg.InboundAuthToken, "inbound-auth-token", strings.TrimSpace(os.Getenv("TEE_ROUTER_INBOUND_TOKEN")), "Inbound bearer token required from gateway")
+	flag.BoolVar(&cfg.AllowUnauthenticatedInbound, "allow-unauthenticated-inbound", strings.EqualFold(os.Getenv("TEE_ROUTER_ALLOW_UNAUTHENTICATED_INBOUND"), "true") || os.Getenv("TEE_ROUTER_ALLOW_UNAUTHENTICATED_INBOUND") == "1", "Allow unauthenticated inbound requests (dev/test only)")
+	flag.StringVar(&cfg.Boundary, "boundary", envOrDefault("TEE_ROUTER_BOUNDARY", "proxy"), "Reported EHBP boundary label (default proxy; set tee only inside verified enclave)")
+	flag.BoolVar(&cfg.AllowInsecureUpstream, "allow-insecure-upstream", strings.EqualFold(os.Getenv("TEE_ROUTER_ALLOW_INSECURE_UPSTREAM"), "true") || os.Getenv("TEE_ROUTER_ALLOW_INSECURE_UPSTREAM") == "1", "Allow non-loopback plain HTTP upstream URLs (dev/test only)")
+	flag.StringVar(&cfg.KeyFile, "key-file", strings.TrimSpace(os.Getenv("TEE_ROUTER_KEY_FILE")), "Optional path to persisted EHBP identity JSON (ephemeral memory key if empty)")
+	requireEHBPDefault := true
+	if raw := strings.TrimSpace(os.Getenv("TEE_ROUTER_REQUIRE_EHBP")); raw != "" {
+		requireEHBPDefault = strings.EqualFold(raw, "true") || raw == "1"
+	}
+	flag.BoolVar(&cfg.RequireEHBP, "require-ehbp", requireEHBPDefault, "Reject unencrypted inference requests")
+	strictZDRDefault := true
+	if raw := strings.TrimSpace(os.Getenv("TEE_ROUTER_STRICT_ZDR")); raw != "" {
+		strictZDRDefault = strings.EqualFold(raw, "true") || raw == "1"
+	}
+	flag.BoolVar(&cfg.StrictZDR, "strict-zdr", strictZDRDefault, "Enforce strict ZDR cache isolation (disable prompt/KV caching and upstream store)")
+	flag.StringVar(&cfg.TDXQuoteSocket, "tdx-quote-socket", strings.TrimSpace(os.Getenv("TEE_ROUTER_TDX_QUOTE_SOCKET")), "Optional dstack/tappd Unix socket for Intel TDX report_data quote binding")
+	flag.StringVar(&cfg.ConfinementProfileHash, "confinement-profile-hash", strings.TrimSpace(os.Getenv("TEE_ROUTER_CONFINEMENT_HASH")), "Optional 64-hex SHA-256 hash of the active seccomp/Landlock confinement profile")
+	flag.Int64Var(&cfg.MaxRequestBytes, "max-request-bytes", defaultMaxRequestBytes, "Maximum decrypted request size in bytes")
+	flag.DurationVar(&cfg.HeaderTimeout, "header-timeout", defaultUpstreamHeaderWait, "Upstream response header timeout")
+	flag.Parse()
+
+	logger := slog.New(slog.NewJSONHandler(os.Stderr, nil))
+
+	cfg.KeyFile = strings.TrimSpace(cfg.KeyFile)
+	boundaryLower := strings.ToLower(strings.TrimSpace(cfg.Boundary))
+	if (boundaryLower == "enclave" || boundaryLower == "tee") && cfg.KeyFile != "" {
+		logger.Error("enclave/tee boundary requires RAM-only HPKE keys; --key-file must be empty")
+		os.Exit(1)
+	}
+	var (
+		id  *ehbp.Identity
+		err error
+	)
+	if cfg.KeyFile != "" {
+		id, err = ehbp.FromFile(cfg.KeyFile)
+	} else {
+		id, err = ehbp.NewIdentity()
+	}
+	if err != nil {
+		logger.Error("failed to initialize ehbp identity", "err", err)
+		os.Exit(1)
+	}
+
+	router, err := newTEERouter(id, cfg, logger)
+	if err != nil {
+		logger.Error("invalid tee-router configuration", "err", err)
+		os.Exit(1)
+	}
+
+	srv := &http.Server{
+		Addr:              cfg.ListenAddr,
+		Handler:           router.handler(),
+		ReadHeaderTimeout: defaultUpstreamDialTimeout,
+	}
+
+	fp, _ := id.KeyFingerprint()
+	logger.Info("tee-router listening", "addr", cfg.ListenAddr, "key_id", fp, "require_ehbp", cfg.RequireEHBP)
+
+	errCh := make(chan error, 1)
+	go func() {
+		if serveErr := srv.ListenAndServe(); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+			errCh <- serveErr
+		}
+	}()
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	select {
+	case sig := <-sigCh:
+		logger.Info("tee-router shutting down", "signal", sig.String())
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+	case serveErr := <-errCh:
+		logger.Error("tee-router stopped", "err", serveErr)
+		os.Exit(1)
+	}
+}

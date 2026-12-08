@@ -1,0 +1,1120 @@
+package router
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptrace"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/augstar/macprovider-ehbp"
+	"github.com/augstar/macprovider-gateway/internal/config"
+	"github.com/augstar/macprovider-gateway/internal/settlement/journal"
+	"github.com/augstar/macprovider-gateway/internal/storage"
+)
+
+const (
+	ehbpModelHeader        = "X-Malibu-Model"
+	ehbpStreamHeader       = "X-Malibu-Stream"
+	ehbpMaxTokensHeader    = "X-Malibu-Max-Tokens"
+	ehbpKeyIDHeader        = "X-Malibu-EHBP-Key-ID"
+	ehbpFamilyHeader       = "X-Malibu-EHBP-Family"
+	ehbpBoundaryHeader     = "X-Malibu-EHBP-Boundary"
+	ehbpExpectedModelHdr   = "X-Malibu-Expected-Model"
+	ehbpUpstreamModelHdr   = "X-Malibu-Upstream-Model"
+	ehbpUsagePromptHdr     = "X-Malibu-Usage-Prompt-Tokens"
+	ehbpUsageCompletionHdr = "X-Malibu-Usage-Completion-Tokens"
+)
+
+type ehbpEndpointFamilyKey struct{}
+
+func withEHBPEndpointFamily(ctx context.Context, family string) context.Context {
+	return context.WithValue(ctx, ehbpEndpointFamilyKey{}, family)
+}
+
+func ehbpEndpointFamily(ctx context.Context, r *http.Request) (string, bool) {
+	routeFamily := "chat_completions"
+	if v, ok := ctx.Value(ehbpEndpointFamilyKey{}).(string); ok && v != "" {
+		routeFamily = v
+	}
+	if h := strings.TrimSpace(r.Header.Get(ehbpFamilyHeader)); h != "" && h != routeFamily {
+		return "", false
+	}
+	return routeFamily, true
+}
+
+func (s *Server) ehbpNoRedirectClient() *http.Client {
+	base := s.client
+	if base == nil {
+		base = http.DefaultClient
+	}
+	cloned := *base
+	cloned.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	return &cloned
+}
+
+type resolvedEHBPKey struct {
+	KeyID       string
+	ConfigBytes []byte
+	ModelID     string
+	Boundary    string
+}
+
+type ehbpKeyJSONPayload struct {
+	KeyID        string `json:"key_id"`
+	ConfigBase64 string `json:"config_base64"`
+	ConfigHex    string `json:"config_hex"`
+	ModelID      string `json:"model_id,omitempty"`
+	KEM          string `json:"kem"`
+	KDF          string `json:"kdf"`
+	AEAD         string `json:"aead"`
+	Boundary     string `json:"boundary"`
+}
+
+type discardResponseWriter struct {
+	hdr http.Header
+}
+
+func (d *discardResponseWriter) Header() http.Header         { return d.hdr }
+func (d *discardResponseWriter) Write(p []byte) (int, error) { return len(p), nil }
+func (d *discardResponseWriter) WriteHeader(int)             {}
+
+// optionalEHBPBuyerAccountID extracts the buyer's account ID when the caller
+// presents valid credentials on key discovery, without blocking anonymous
+// discovery requests.
+func (s *Server) optionalEHBPBuyerAccountID(r *http.Request) string {
+	if strings.TrimSpace(r.Header.Get("Authorization")) == "" && strings.TrimSpace(r.Header.Get("X-Api-Key")) == "" {
+		return ""
+	}
+	dw := &discardResponseWriter{hdr: make(http.Header)}
+	authn, ok := s.authenticateAny(dw, r)
+	if !ok {
+		return ""
+	}
+	if authn.WalletSession != nil {
+		return authn.WalletSession.Session.AccountID
+	}
+	if authn.Bearer != nil {
+		return authn.Bearer.AccountID
+	}
+	return ""
+}
+
+func (s *Server) handleEHBPWellKnownKeys(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
+		return
+	}
+	if !s.cfg.Features.EHBP.Enabled {
+		writeError(w, http.StatusNotFound, "not_found", "ehbp_disabled", "EHBP is disabled")
+		return
+	}
+	resolved, status, code, msg := s.resolveEHBPKey(r, ehbpInboundModel(r), strings.TrimSpace(r.Header.Get(ehbpKeyIDHeader)))
+	if status != 0 {
+		writeError(w, status, "api_error", code, msg)
+		return
+	}
+	w.Header().Set("Content-Type", ehbp.KeysMediaType)
+	w.Header().Set(ehbpKeyIDHeader, resolved.KeyID)
+	w.Header().Set(ehbpBoundaryHeader, resolved.Boundary)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(resolved.ConfigBytes)
+}
+
+func (s *Server) handleEHBPKeysJSON(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
+		return
+	}
+	if !s.cfg.Features.EHBP.Enabled {
+		writeError(w, http.StatusNotFound, "not_found", "ehbp_disabled", "EHBP is disabled")
+		return
+	}
+	resolved, status, code, msg := s.resolveEHBPKey(r, ehbpInboundModel(r), strings.TrimSpace(r.Header.Get(ehbpKeyIDHeader)))
+	if status != 0 {
+		writeError(w, status, "api_error", code, msg)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set(ehbpKeyIDHeader, resolved.KeyID)
+	w.Header().Set(ehbpBoundaryHeader, resolved.Boundary)
+	_ = json.NewEncoder(w).Encode(ehbpKeyJSONPayload{
+		KeyID:        resolved.KeyID,
+		ConfigBase64: base64.StdEncoding.EncodeToString(resolved.ConfigBytes),
+		ConfigHex:    hex.EncodeToString(resolved.ConfigBytes),
+		ModelID:      resolved.ModelID,
+		KEM:          "DHKEM(X25519, HKDF-SHA256)",
+		KDF:          "HKDF-SHA256",
+		AEAD:         "AES-256-GCM",
+		Boundary:     resolved.Boundary,
+	})
+}
+
+func ehbpInboundModel(r *http.Request) string {
+	if m := strings.TrimSpace(r.Header.Get(ehbpModelHeader)); m != "" {
+		return m
+	}
+	return strings.TrimSpace(r.URL.Query().Get("model"))
+}
+
+func (s *Server) matchEHBPTEEModel(ctx context.Context, model string) (config.RouterBackendModelConfig, bool, error) {
+	if s.routerBackend == nil || !s.cfg.RouterBackend.Enabled {
+		return config.RouterBackendModelConfig{}, false, nil
+	}
+	targetModel := strings.TrimSpace(model)
+	if targetModel == "" {
+		targetModel = strings.TrimSpace(s.cfg.Features.EHBP.DefaultModel)
+	}
+	if targetModel != "" {
+		m, ok := s.routerBackend.matchModel(targetModel)
+		if !ok || !m.EHBPEnabled || strings.TrimSpace(m.EHBPUpstreamURL) == "" {
+			return config.RouterBackendModelConfig{}, false, nil
+		}
+		coordServes, err := s.coordinatorServesModel(ctx, m.ID)
+		if err != nil {
+			return config.RouterBackendModelConfig{}, false, err
+		}
+		if !coordServes {
+			return m, true, nil
+		}
+		return config.RouterBackendModelConfig{}, false, nil
+	}
+	for _, m := range s.routerBackend.ordered {
+		if !m.EHBPEnabled || strings.TrimSpace(m.EHBPUpstreamURL) == "" {
+			continue
+		}
+		coordServes, err := s.coordinatorServesModel(ctx, m.ID)
+		if err != nil {
+			continue
+		}
+		if !coordServes {
+			return m, true, nil
+		}
+	}
+	return config.RouterBackendModelConfig{}, false, nil
+}
+
+func (s *Server) resolveEHBPKey(r *http.Request, model string, requestedKeyID string) (resolvedEHBPKey, int, string, string) {
+	ctx := r.Context()
+	if m, isTEE, err := s.matchEHBPTEEModel(ctx, model); err != nil {
+		return resolvedEHBPKey{}, http.StatusServiceUnavailable, "coordinator_unavailable", "Coordinator status unavailable"
+	} else if isTEE {
+		raw, keyID, boundary, fetchErr := s.fetchEHBPUpstreamKeys(ctx, strings.TrimRight(m.EHBPUpstreamURL, "/"))
+		if fetchErr != nil {
+			return resolvedEHBPKey{}, http.StatusBadGateway, "ehbp_keys_unavailable", "TEE EHBP key discovery unavailable"
+		}
+		return resolvedEHBPKey{
+			KeyID:       keyID,
+			ConfigBytes: raw,
+			ModelID:     m.ID,
+			Boundary:    boundary,
+		}, 0, "", ""
+	}
+	buyerAccountID := s.optionalEHBPBuyerAccountID(r)
+	excludeKeyID := strings.TrimSpace(r.URL.Query().Get("exclude_key_id"))
+	raw, keyID, resolvedModel, status, code, msg := s.fetchCoordinatorEHBPKeys(r, model, requestedKeyID, excludeKeyID, buyerAccountID)
+	if status != 0 {
+		return resolvedEHBPKey{}, status, code, msg
+	}
+	return resolvedEHBPKey{
+		KeyID:       keyID,
+		ConfigBytes: raw,
+		ModelID:     resolvedModel,
+		Boundary:    "provider",
+	}, 0, "", ""
+}
+
+func (s *Server) fetchEHBPUpstreamKeys(ctx context.Context, baseURL string) ([]byte, string, string, error) {
+	reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, baseURL+ehbp.KeysPath, nil)
+	if err != nil {
+		return nil, "", "", err
+	}
+	resp, err := s.ehbpNoRedirectClient().Do(req)
+	if err != nil {
+		return nil, "", "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, "", "", errors.New("tee key endpoint returned non-200")
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, ehbp.MaxDiscoveryBytes+1))
+	if err != nil || int64(len(raw)) > ehbp.MaxDiscoveryBytes {
+		return nil, "", "", errors.New("tee key discovery oversized")
+	}
+	parsedID, err := ehbp.UnmarshalPublicConfig(raw)
+	if err != nil {
+		return nil, "", "", err
+	}
+	canonical, err := parsedID.MarshalConfig()
+	if err != nil || !bytes.Equal(raw, canonical) {
+		return nil, "", "", errors.New("tee key config must be canonical single-config RFC 9458 bytes")
+	}
+	// SPEC-054 §1 / A1: until clients verify DCAP hardware attestation quotes
+	// end-to-end (#20), gateway discovery MUST NOT advertise "tee"/"enclave".
+	return canonical, ehbp.ConfigFingerprint(canonical), "proxy", nil
+}
+
+func (s *Server) fetchCoordinatorEHBPKeys(inbound *http.Request, model, keyID, excludeKeyID, buyerAccountID string) ([]byte, string, string, int, string, string) {
+	reqCtx, cancel := context.WithTimeout(inbound.Context(), 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, strings.TrimRight(s.coordinatorBuyerURL(), "/")+"/v1/ehbp/keys", nil)
+	if err != nil {
+		return nil, "", "", http.StatusServiceUnavailable, "ehbp_keys_unavailable", "Coordinator key discovery unavailable"
+	}
+	q := req.URL.Query()
+	if model != "" {
+		q.Set("model", model)
+	}
+	if keyID != "" {
+		q.Set("key_id", keyID)
+	}
+	if excludeKeyID != "" {
+		q.Set("exclude_key_id", excludeKeyID)
+	}
+	req.URL.RawQuery = q.Encode()
+	if buyerAccountID != "" {
+		s.setCoordinatorChatContext(req.Header, inbound, buyerAccountID)
+		advertiseCapacityShed429(req.Header)
+	}
+	resp, err := s.ehbpNoRedirectClient().Do(req)
+	if err != nil {
+		return nil, "", "", http.StatusServiceUnavailable, "ehbp_keys_unavailable", "Coordinator key discovery unavailable"
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, ehbp.MaxDiscoveryBytes+1))
+	if err != nil || int64(len(body)) > ehbp.MaxDiscoveryBytes {
+		return nil, "", "", http.StatusBadGateway, "ehbp_keys_unavailable", "Coordinator key discovery invalid"
+	}
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, "", "", http.StatusNotFound, "ehbp_keys_unavailable", "No EHBP-capable provider is currently available"
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, "", "", http.StatusBadGateway, "ehbp_keys_unavailable", "Coordinator key discovery unavailable"
+	}
+	var payload ehbpKeyJSONPayload
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return nil, "", "", http.StatusBadGateway, "ehbp_keys_unavailable", "Coordinator key discovery malformed"
+	}
+	raw, err := base64.StdEncoding.DecodeString(payload.ConfigBase64)
+	if err != nil {
+		return nil, "", "", http.StatusBadGateway, "ehbp_keys_unavailable", "Coordinator key config invalid base64"
+	}
+	if _, err := ehbp.UnmarshalPublicConfig(raw); err != nil {
+		return nil, "", "", http.StatusBadGateway, "ehbp_keys_unavailable", "Coordinator key config invalid"
+	}
+	return raw, ehbp.ConfigFingerprint(raw), payload.ModelID, 0, "", ""
+}
+
+func (s *Server) ehbpMaxEncryptedBodyBytes() int64 {
+	maxBodyBytes := s.cfg.Limits.RequestBodyBytes*2 + 4096
+	if cfgMax := s.cfg.Features.EHBP.MaxRequestBytes*2 + 4096; cfgMax > maxBodyBytes {
+		maxBodyBytes = cfgMax
+	}
+	if maxBodyBytes < 256*1024 {
+		maxBodyBytes = 256 * 1024
+	}
+	if maxBodyBytes > int64(ehbp.MaxChunkBytes) {
+		maxBodyBytes = int64(ehbp.MaxChunkBytes)
+	}
+	return maxBodyBytes
+}
+
+func (s *Server) handleEHBPChat(
+	w http.ResponseWriter,
+	r *http.Request,
+	upCtx context.Context,
+	start time.Time,
+	deadlines *requestDeadlines,
+	authn authResult,
+	subject usageSubject,
+	accountPrivacyRequired bool,
+	dailyQuota int64,
+	maxAllowed int64,
+	encBody []byte,
+	timing *gatewayPhaseTiming,
+	demand *demandTelemetryState,
+	modelOut *string,
+	streamOut *bool,
+) {
+	if !s.cfg.Features.EHBP.Enabled {
+		demand.markGatewayFailure(http.StatusNotFound, "ehbp_disabled")
+		writeError(w, http.StatusNotFound, "not_found", "ehbp_disabled", "EHBP is disabled")
+		return
+	}
+	if accountPrivacyRequired {
+		demand.markGatewayFailure(http.StatusForbidden, "privacy_mode_ehbp_unsupported")
+		writeError(w, http.StatusForbidden, "permission_error", "privacy_mode_ehbp_unsupported", "Account privacy-required policy requires relay-blind mode; EHBP is not permitted")
+		return
+	}
+	if reqPrivacy := strings.ToLower(strings.TrimSpace(r.Header.Get("X-MacProvider-Privacy-Mode"))); reqPrivacy != "" && reqPrivacy != "standard" && reqPrivacy != "default" && reqPrivacy != "none" {
+		demand.markGatewayFailure(http.StatusForbidden, "privacy_mode_ehbp_unsupported")
+		writeError(w, http.StatusForbidden, "permission_error", "privacy_mode_ehbp_unsupported", "Explicit privacy mode requires relay-blind transport; EHBP is not permitted")
+		return
+	}
+	if _, present, err := ehbp.ValidateEncapsulatedKeyHeader(r.Header); err != nil || !present {
+		demand.markGatewayFailure(http.StatusBadRequest, "invalid_ehbp_encapsulated_key")
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_ehbp_encapsulated_key", "Ehbp-Encapsulated-Key header is missing or invalid")
+		return
+	}
+
+	family, familyOK := ehbpEndpointFamily(r.Context(), r)
+	if !familyOK {
+		demand.markGatewayFailure(http.StatusBadRequest, "invalid_ehbp_family")
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_ehbp_family", "Unsupported or mismatched EHBP endpoint family")
+		return
+	}
+	switch family {
+	case "chat_completions", "responses", "messages":
+	default:
+		demand.markGatewayFailure(http.StatusBadRequest, "invalid_ehbp_family")
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_ehbp_family", "Unsupported EHBP endpoint family")
+		return
+	}
+
+	if int64(len(encBody)) > s.ehbpMaxEncryptedBodyBytes() {
+		demand.markGatewayFailure(http.StatusRequestEntityTooLarge, "request_too_large")
+		writeError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large", "Encrypted request body too large")
+		return
+	}
+	if len(encBody) == 0 {
+		demand.markGatewayFailure(http.StatusBadRequest, "invalid_request")
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", "Encrypted request body is empty")
+		return
+	}
+
+	requestedModel := ehbpInboundModel(r)
+	if requestedModel == "" {
+		requestedModel = strings.TrimSpace(s.cfg.Features.EHBP.DefaultModel)
+	}
+	if strings.TrimSpace(r.Header.Get("X-MacProvider-Pool")) != "" ||
+		strings.TrimSpace(r.Header.Get("X-MacProvider-Pool-Select")) != "" ||
+		strings.HasPrefix(strings.ToLower(requestedModel), "pool/") {
+		s.enforcePoolRejectionTimingFloor(start)
+		demand.markGatewayFailure(http.StatusBadRequest, "ehbp_pool_unsupported")
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "ehbp_pool_unsupported", "Trusted pool routing is not supported with EHBP")
+		return
+	}
+	streamHint := strings.EqualFold(strings.TrimSpace(r.Header.Get(ehbpStreamHeader)), "true") ||
+		strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/event-stream")
+	*streamOut = streamHint
+	*modelOut = requestedModel
+
+	if teeModel, isTEE, matchErr := s.matchEHBPTEEModel(r.Context(), requestedModel); matchErr != nil {
+		demand.markGatewayFailure(http.StatusServiceUnavailable, "coordinator_unavailable")
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "coordinator_unavailable", "Coordinator status unavailable")
+		return
+	} else if isTEE {
+		*modelOut = teeModel.ID
+		s.handleEHBPTEERequest(w, r, authn, subject, maxAllowed, teeModel, family, streamHint, encBody, demand)
+		return
+	}
+
+	s.handleEHBPCoordinatorRequest(w, r, upCtx, deadlines, authn, subject, dailyQuota, maxAllowed, requestedModel, "", family, streamHint, encBody, timing, demand)
+}
+
+func ehbpFamilyPath(family string) string {
+	switch family {
+	case "responses":
+		return "/v1/responses"
+	case "messages":
+		return "/v1/messages"
+	default:
+		return "/v1/chat/completions"
+	}
+}
+
+func (s *Server) handleEHBPTEERequest(
+	w http.ResponseWriter,
+	r *http.Request,
+	authn authResult,
+	subject usageSubject,
+	maxAllowed int64,
+	modelCfg config.RouterBackendModelConfig,
+	family string,
+	streamHint bool,
+	encBody []byte,
+	demand *demandTelemetryState,
+) {
+	reqID := requestID(r)
+	if authn.Demo {
+		demand.markGatewayFailure(http.StatusForbidden, "routed_model_demo_unsupported")
+		writeError(w, http.StatusForbidden, "permission_error", "routed_model_demo_unsupported", "Demo sessions are unsupported on TEE EHBP models")
+		return
+	}
+	if authn.WalletSession != nil {
+		demand.markGatewayFailure(http.StatusForbidden, "routed_model_wallet_session_forbidden")
+		writeError(w, http.StatusForbidden, "permission_error", "routed_model_wallet_session_forbidden", "Wallet sessions are unsupported on routed EHBP models")
+		return
+	}
+	if s.isWholesaleAccount(subject.AccountID) {
+		demand.markGatewayFailure(http.StatusForbidden, "routed_model_billing_unsupported")
+		writeError(w, http.StatusForbidden, "permission_error", "routed_model_billing_unsupported", "Wholesale accounts are unsupported on routed models in Phase A")
+		return
+	}
+	effectiveMaxTokens := s.effectiveRouterMaxOutputTokens(modelCfg, false)
+	if maxAllowed > 0 && maxAllowed < effectiveMaxTokens {
+		effectiveMaxTokens = maxAllowed
+	}
+	if rawMax := strings.TrimSpace(r.Header.Get(ehbpMaxTokensHeader)); rawMax != "" {
+		parsed, err := strconv.ParseInt(rawMax, 10, 64)
+		if err != nil || parsed <= 0 {
+			demand.markGatewayFailure(http.StatusBadRequest, "max_tokens_exceeded")
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "max_tokens_exceeded", "X-Malibu-Max-Tokens must be a positive integer")
+			return
+		}
+		if parsed < effectiveMaxTokens {
+			effectiveMaxTokens = parsed
+		}
+	}
+	now := s.now().UTC()
+	endpoint := strings.TrimRight(modelCfg.EHBPUpstreamURL, "/")
+	promptBound := max(int64(len(encBody)/4), 256)
+	demand.setAttemptedTokens(promptBound, effectiveMaxTokens)
+
+	if s.routerBackend.breakerOpen(endpoint, now) {
+		demand.markGatewayFailure(http.StatusServiceUnavailable, "routed_backend_unavailable")
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "routed_backend_unavailable", "Routed backend temporarily unavailable")
+		return
+	}
+	release, slotCode, acquired := s.routerBackend.acquireSlots(modelCfg.ID, subject.AccountID, s.concurrencyLimitForAccount(subject.AccountID))
+	if !acquired {
+		demand.markGatewayFailure(http.StatusTooManyRequests, slotCode)
+		writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", slotCode, "Routed backend concurrency limit reached")
+		return
+	}
+	defer release()
+
+	admitCtx, admitCancel := context.WithTimeout(context.Background(), routedBillingTimeout)
+	admitResp, admitErr := s.admitRoutedBilling(admitCtx, routedBillingAdmitRequest{
+		AccountID:            subject.AccountID,
+		RequestID:            reqID,
+		Model:                modelCfg.ID,
+		Funding:              "auto",
+		Day:                  now.Format("2006-01-02"),
+		MaxPromptTokensBound: promptBound,
+		MaxOutputTokensBound: effectiveMaxTokens,
+	})
+	admitCancel()
+	if admitErr != nil {
+		demand.markGatewayFailure(admitErr.Status, admitErr.Code)
+		writeError(w, admitErr.Status, admitErr.Type, admitErr.Code, admitErr.Message)
+		return
+	}
+	untrack := s.trackRoutedHold(admitResp.HoldID)
+	defer untrack()
+
+	closeHold := func(promptTok, compTok int64, useBound bool, reason string) {
+		cReq := routedBillingCloseRequest{
+			HoldID:           admitResp.HoldID,
+			PromptTokens:     promptTok,
+			CompletionTokens: compTok,
+			UseBound:         useBound,
+			SettleReason:     reason,
+		}
+		var cErr *routedBillingHTTPError
+		for attempt, delay := range []time.Duration{0, 150 * time.Millisecond, 400 * time.Millisecond} {
+			if attempt > 0 {
+				time.Sleep(delay)
+			}
+			cErr = s.closeRoutedBilling(context.Background(), cReq)
+			if cErr == nil || cErr.Status == http.StatusNotFound || cErr.Status == http.StatusConflict {
+				s.sealSettlementEffect(journal.Key{AccountID: subject.AccountID, RequestID: reqID, Effect: journal.EffectRoutedDispatch}, journal.SealSettled)
+				return
+			}
+			if cErr.Status >= 400 && cErr.Status < 500 {
+				break
+			}
+		}
+		_ = s.journal.WriteEffect(journal.Record{
+			Version:            journal.RecordVersion,
+			Kind:               journal.KindEffect,
+			AccountID:          subject.AccountID,
+			RequestID:          reqID,
+			Effect:             journal.EffectRoutedClose,
+			WrittenAtUnixMS:    s.now().UTC().UnixMilli(),
+			RoutedHoldID:       admitResp.HoldID,
+			PromptTokens:       promptTok,
+			CompletionTokens:   compTok,
+			RoutedUseBound:     useBound,
+			RoutedSettleReason: reason,
+			RoutedModel:        modelCfg.ID,
+			RoutedFunding:      admitResp.Funding,
+			RoutedDay:          admitResp.Day,
+		})
+		s.sealSettlementEffect(journal.Key{AccountID: subject.AccountID, RequestID: reqID, Effect: journal.EffectRoutedDispatch}, journal.SealSettled)
+		_ = cErr
+	}
+
+	if err := s.journal.WriteEffect(journal.Record{
+		Version:            journal.RecordVersion,
+		Kind:               journal.KindEffect,
+		AccountID:          subject.AccountID,
+		RequestID:          reqID,
+		Effect:             journal.EffectRoutedDispatch,
+		WrittenAtUnixMS:    now.UnixMilli(),
+		RoutedHoldID:       admitResp.HoldID,
+		RoutedBoundCredits: admitResp.BoundCredits,
+		RoutedModel:        modelCfg.ID,
+		RoutedFunding:      admitResp.Funding,
+		RoutedDay:          admitResp.Day,
+	}); err != nil {
+		closeHold(0, 0, false, "journal_write_failed")
+		demand.markGatewayFailure(http.StatusServiceUnavailable, "routed_billing_unavailable")
+		writeError(w, http.StatusServiceUnavailable, "server_error", "routed_billing_unavailable", "Settlement journal unavailable")
+		return
+	}
+
+	timeout := time.Duration(max(s.routerBackend.cfg.TimeoutSeconds, 1)) * time.Second
+	upBudget := s.cfg.NonStreamRequestTimeout()
+	if timeout > upBudget {
+		upBudget = timeout
+	}
+	if streamHint {
+		if ceiling := s.effectiveStreamCeiling(effectiveMaxTokens, promptBound, false); ceiling > upBudget {
+			upBudget = ceiling
+		}
+	}
+	upCtx, upCancel := context.WithTimeout(r.Context(), upBudget)
+	defer upCancel()
+
+	var wroteRequest atomic.Bool
+	resp, err := s.forwardEHBPToTEE(upCtx, r, modelCfg, family, effectiveMaxTokens, encBody, &wroteRequest)
+	if err != nil {
+		if r.Context().Err() != nil {
+			closeHold(0, 0, wroteRequest.Load(), "client_disconnect")
+			demand.markTerminalOutcome(0, 0, "client_disconnect", true)
+			return
+		}
+		s.routerBackend.recordFailure(endpoint, s.now().UTC())
+		closeHold(0, 0, false, "upstream_transport_error")
+		demand.markGatewayFailure(http.StatusBadGateway, "routed_backend_unavailable")
+		writeError(w, http.StatusBadGateway, "api_error", "routed_backend_unavailable", "TEE EHBP request failed")
+		return
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusUnprocessableEntity {
+		rawProblem, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		if isEHBPKeyConfigProblem(resp.Header.Get("Content-Type"), rawProblem) {
+			closeHold(0, 0, false, "ehbp_key_mismatch")
+			demand.markGatewayFailure(http.StatusUnprocessableEntity, "ehbp_key_mismatch")
+			relayEHBPProblemJSONBytes(w, rawProblem)
+			return
+		}
+		closeHold(0, 0, false, "upstream_rejected")
+		status, errType, errCode, msg := scrubRoutedUpstreamError(resp.StatusCode)
+		demand.markGatewayFailure(status, errCode)
+		writeError(w, status, errType, errCode, msg)
+		return
+	}
+	if resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+		s.routerBackend.recordFailure(endpoint, s.now().UTC())
+		closeHold(0, 0, false, "upstream_error")
+		demand.markGatewayFailure(http.StatusBadGateway, "routed_backend_unavailable")
+		writeError(w, http.StatusBadGateway, "api_error", "routed_backend_unavailable", "TEE EHBP backend temporarily unavailable")
+		return
+	}
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+		closeHold(0, 0, false, "upstream_rejected")
+		status, errType, errCode, msg := scrubRoutedUpstreamError(resp.StatusCode)
+		demand.markGatewayFailure(status, errCode)
+		writeError(w, status, errType, errCode, msg)
+		return
+	}
+
+	s.routerBackend.recordSuccess(endpoint)
+	copyEHBPBuyerResponseHeaders(w.Header(), resp.Header, "proxy", streamHint)
+	w.WriteHeader(http.StatusOK)
+	bytesRelayed, streamErr := streamEHBPBinaryBody(w, resp.Body)
+
+	pTok, cTok, hasUsage := extractEHBPUsage(resp)
+	if hasUsage {
+		if pTok < 0 {
+			pTok = 0
+		}
+		if promptBound > 0 && pTok > promptBound {
+			pTok = promptBound
+		}
+		if cTok < 0 {
+			cTok = 0
+		}
+		if cTok > effectiveMaxTokens {
+			cTok = effectiveMaxTokens
+		}
+		closeHold(pTok, cTok, false, "completed")
+		demand.markTerminalOutcome(pTok, cTok, "ok", true)
+	} else {
+		estComp := ehbpEstimateCompletionTokensFromCiphertext(bytesRelayed, effectiveMaxTokens)
+		reason := "completed_without_usage"
+		outcome := "ok"
+		if r.Context().Err() != nil {
+			reason = "client_disconnect"
+			outcome = "client_disconnect"
+		} else if streamErr != nil {
+			reason = "upstream_stream_error"
+			outcome = "upstream_error"
+			estComp = 0
+		}
+		closeHold(promptBound, estComp, false, reason)
+		demand.markTerminalOutcome(promptBound, estComp, outcome, true)
+	}
+}
+
+func (s *Server) forwardEHBPToTEE(
+	ctx context.Context,
+	inbound *http.Request,
+	modelCfg config.RouterBackendModelConfig,
+	family string,
+	effectiveMaxTokens int64,
+	encBody []byte,
+	wroteRequest *atomic.Bool,
+) (*http.Response, error) {
+	httpClient := s.routerBackend.client
+	if httpClient == nil {
+		httpClient = s.ehbpNoRedirectClient()
+	}
+	traceCtx := httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		WroteRequest: func(info httptrace.WroteRequestInfo) {
+			if info.Err == nil {
+				wroteRequest.Store(true)
+			}
+		},
+	})
+	upURL := strings.TrimRight(modelCfg.EHBPUpstreamURL, "/") + ehbpFamilyPath(family)
+	upReq, err := http.NewRequestWithContext(traceCtx, http.MethodPost, upURL, bytes.NewReader(encBody))
+	if err != nil {
+		return nil, err
+	}
+	// Never forward the router backend's upstream provider API key to tee-router;
+	// authenticate hop-to-hop only with the dedicated EHBP inbound token.
+	if token := strings.TrimSpace(modelCfg.EHBPInboundToken); token != "" {
+		upReq.Header.Set("Authorization", "Bearer "+token)
+	}
+	upReq.Header.Set("Content-Type", "application/octet-stream")
+	upReq.Header.Set(ehbp.EncapsulatedKeyHeader, strings.TrimSpace(inbound.Header.Get(ehbp.EncapsulatedKeyHeader)))
+	upReq.Header.Set(ehbpExpectedModelHdr, modelCfg.ID)
+	if modelCfg.UpstreamID != "" {
+		upReq.Header.Set(ehbpUpstreamModelHdr, modelCfg.UpstreamID)
+	}
+	maxTokensStr := strconv.FormatInt(effectiveMaxTokens, 10)
+	upReq.Header.Set(effectiveMaxOutputTokensHeader, maxTokensStr)
+	upReq.Header.Set(ehbpMaxTokensHeader, maxTokensStr)
+	if keyID := strings.TrimSpace(inbound.Header.Get(ehbpKeyIDHeader)); keyID != "" {
+		upReq.Header.Set(ehbpKeyIDHeader, keyID)
+	}
+	return httpClient.Do(upReq)
+}
+
+func (s *Server) handleEHBPCoordinatorRequest(
+	w http.ResponseWriter,
+	r *http.Request,
+	upCtx context.Context,
+	deadlines *requestDeadlines,
+	authn authResult,
+	subject usageSubject,
+	dailyQuota int64,
+	maxAllowed int64,
+	model string,
+	poolID string,
+	family string,
+	streamHint bool,
+	encBody []byte,
+	timing *gatewayPhaseTiming,
+	demand *demandTelemetryState,
+) {
+	maxTokens := s.cfg.Limits.MaxOutputTokensForModel(model)
+	if maxAllowed > 0 && maxAllowed < maxTokens {
+		maxTokens = maxAllowed
+	}
+	if rawMax := strings.TrimSpace(r.Header.Get(ehbpMaxTokensHeader)); rawMax != "" {
+		parsed, err := strconv.ParseInt(rawMax, 10, 64)
+		if err != nil || parsed <= 0 {
+			demand.markGatewayFailure(http.StatusBadRequest, "max_tokens_exceeded")
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "max_tokens_exceeded", "X-Malibu-Max-Tokens must be a positive integer")
+			return
+		}
+		if parsed < maxTokens {
+			maxTokens = parsed
+		}
+	}
+	promptEstimate := max(int64(len(encBody)/4), 256)
+	demand.setAttemptedTokens(promptEstimate, maxTokens)
+
+	requestBound := s.effectiveStreamCeiling(maxTokens, promptEstimate, false)
+	deadlines.armCeiling(requestBound)
+
+	// Reserve against the same prompt-token upper bound the coordinator enforces
+	// (coordinator/internal/buyer/ehbp.go inputBound) so a provider-reported usage
+	// can never settle past the wallet/allowance reservation.
+	promptUpperBound := max(int64(len(encBody)/2), 512)
+	reservationTokens := promptUpperBound + maxTokens
+	concurrencyLimit := s.concurrencyLimitForAccount(subject.AccountID)
+	if authn.Demo {
+		concurrencyLimit = s.cfg.Quotas.DemoConcurrency
+	}
+	releaseModelSlot, slotErr := s.acquireModelSlot(upCtx, model, subject.AccountID, concurrencyLimit)
+	if slotErr != nil {
+		if r.Context().Err() != nil {
+			return
+		}
+		if errors.Is(slotErr, errAccountConcurrency) {
+			demand.markGatewayFailure(http.StatusTooManyRequests, "account_concurrency_exceeded")
+			writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "account_concurrency_exceeded", "Account concurrency limit exceeded")
+			return
+		}
+		demand.markGatewayFailure(http.StatusTooManyRequests, "no_provider_available")
+		writeModelAtCapacity(w, model)
+		return
+	}
+	defer releaseModelSlot()
+
+	subject.ReservationCreatedAt = s.now().UTC()
+	window := subject.ReservationCreatedAt.Format("2006-01-02")
+	reservationMaxAge := time.Duration(s.cfg.Quotas.ReservationMaxAgeHours) * time.Hour
+
+	var decision storage.QuotaDecision
+	var sessionDecision storage.WalletSessionAdmissionDecision
+	var err error
+	if authn.WalletSession != nil {
+		sessDecision, sessErr := s.admitWalletSessionInference(r, authn.WalletSession, encBody, model, reservationTokens, dailyQuota, window, subject.ReservationCreatedAt, s.now().Add(reservationMaxAge))
+		sessionDecision = sessDecision
+		decision, err = sessDecision.AccountQuota, sessErr
+	} else {
+		quotaReq := storage.ReservationRequest{
+			AccountID: subject.AccountID, RequestID: requestID(r), WindowDate: window,
+			RequestedTokens: reservationTokens, DailyQuota: dailyQuota,
+			CreatedAt: subject.ReservationCreatedAt, ExpiresAt: s.now().Add(reservationMaxAge),
+		}
+		decision, err = s.store.ReserveQuota(r.Context(), quotaReq)
+		if errors.Is(err, storage.ErrQuotaExceeded) && !authn.Demo {
+			if allowanceDecision, allowanceErr, tried := s.reserveAllowanceOnly(r.Context(), &subject, quotaReq); tried {
+				decision, err = allowanceDecision, allowanceErr
+			}
+		}
+	}
+	if errors.Is(err, storage.ErrQuotaExceeded) {
+		demand.markGatewayFailure(http.StatusTooManyRequests, "quota_exhausted")
+		writeQuotaExhausted(w, decision)
+		return
+	}
+	if err != nil {
+		if decision.Admitted {
+			_ = s.refundWalletAwareReservation(subject, requestID(r))
+		}
+		writeError(w, http.StatusInternalServerError, "server_error", "quota_reservation_failed", "Could not reserve quota")
+		return
+	}
+	setRateLimitHeaders(w, decision.LimitTokens, decision.RemainingTokens, decision.ResetUnix)
+
+	concurrencyDecision, concurrencyErr := s.store.AcquireConcurrency(r.Context(), storage.ConcurrencyRequest{
+		AccountID: subject.AccountID, RequestID: requestID(r), Limit: concurrencyLimit,
+		CreatedAt: s.now(), ExpiresAt: s.now().Add(requestBound + time.Minute),
+	})
+	if concurrencyErr != nil {
+		_ = s.refundWalletAwareReservation(subject, requestID(r))
+		if errors.Is(concurrencyErr, storage.ErrQuotaExceeded) {
+			setConcurrencyRateLimitHeaders(w, concurrencyLimit, 0, concurrencyRetryAfterSeconds, s.now())
+			writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "account_concurrency_exceeded", "Account concurrency limit exceeded")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "server_error", "concurrency_reservation_failed", "Could not reserve concurrency")
+		return
+	}
+	setConcurrencyRateLimitHeaders(w, concurrencyLimit, concurrencyLimit-concurrencyDecision.Active, 0, s.now())
+	defer func() {
+		_ = s.store.ReleaseConcurrency(context.Background(), subject.AccountID, requestID(r), s.now())
+	}()
+
+	buildUpReq := func() (*http.Request, error) {
+		upReq, err := http.NewRequestWithContext(upCtx, http.MethodPost, strings.TrimRight(s.coordinatorBuyerURL(), "/")+"/v1/chat/completions", bytes.NewReader(encBody))
+		if err != nil {
+			return nil, err
+		}
+		upReq.Header.Set("Content-Type", "application/octet-stream")
+		upReq.Header.Set("X-Request-ID", requestID(r))
+		upReq.Header.Set(ehbp.EncapsulatedKeyHeader, strings.TrimSpace(r.Header.Get(ehbp.EncapsulatedKeyHeader)))
+		upReq.Header.Set(ehbpFamilyHeader, family)
+		if model != "" {
+			upReq.Header.Set(ehbpModelHeader, model)
+		}
+		if poolID != "" {
+			upReq.Header.Set("X-MacProvider-Pool", poolID)
+		}
+		if keyID := strings.TrimSpace(r.Header.Get(ehbpKeyIDHeader)); keyID != "" {
+			upReq.Header.Set(ehbpKeyIDHeader, keyID)
+		}
+		if streamHint {
+			upReq.Header.Set(ehbpStreamHeader, "true")
+		}
+		if subject.AccountID != "" {
+			s.setCoordinatorChatContext(upReq.Header, r, subject.AccountID)
+			advertiseCapacityShed429(upReq.Header)
+			if !authn.Demo && authn.WalletSession == nil {
+				setAllowanceRequestHeaders(upReq.Header, model, window, promptUpperBound, maxTokens, subject.AllowanceRequired)
+			}
+			upReq.Header.Set(effectiveMaxOutputTokensHeader, strconv.FormatInt(maxTokens, 10))
+		}
+		return upReq, nil
+	}
+
+	if authn.WalletSession != nil {
+		if armErr := s.store.ArmWalletSessionDispatch(r.Context(), storage.WalletSessionDispatchArm{
+			SessionID: authn.WalletSession.Session.SessionID, AccountID: subject.AccountID,
+			RequestID: requestID(r), CanonicalRoute: walletCanonicalRouteForRequest(r), ArmedAt: s.now().UTC(),
+		}); armErr != nil {
+			_ = s.refundWalletAwareReservation(subject, requestID(r))
+			s.recordWalletSessionAudit(r.Context(), subject.AccountID, subject.WalletSessionID, "wallet_session_rejected", "gateway", map[string]any{
+				"request_id":      requestID(r),
+				"canonical_route": walletCanonicalRouteForRequest(r),
+				"reason":          "dispatch_fence",
+			})
+			s.writeWalletInferenceAdmissionError(w, r, armErr, sessionDecision)
+			return
+		}
+	}
+
+	timing.markCoordinatorStart(s.now())
+	resp, _, priorProviderDispatch, err := s.doCoordinatorChatWithRetry(upCtx, r, subject.AccountID, buildUpReq)
+	demand.markCoordinatorResponse(resp)
+	if authn.WalletSession != nil && err == nil && resp != nil {
+		if markErr := s.store.MarkWalletSessionDispatched(context.Background(), authn.WalletSession.Session.SessionID, requestID(r), s.now().UTC()); markErr != nil {
+			_ = resp.Body.Close()
+			holdCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = s.boundStreamingSettlementHoldWithCandidate(holdCtx, r, subject, coordinatorSettlementFinality{
+				Action:  settlementFinalityHold,
+				Outcome: "wallet_dispatch_persist_failed",
+				Reason:  "gateway_wallet_dispatch_persist_failed",
+			}, resp.Header, promptEstimate, 0, reservationTokens, "gateway_estimated", "wallet_dispatch_persist_failed", window)
+			writeError(w, http.StatusInternalServerError, "server_error", "settlement_failed", "Settlement failed")
+			return
+		}
+	}
+	if err != nil {
+		_ = s.refundWalletAwareReservation(subject, requestID(r))
+		demand.markGatewayFailure(http.StatusServiceUnavailable, "coordinator_unavailable")
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "coordinator_unavailable", "Coordinator unavailable")
+		return
+	}
+	defer resp.Body.Close()
+	s.noteAllowanceResponse(r, &subject, resp)
+
+	if resp.StatusCode == http.StatusUnprocessableEntity {
+		rawProblem, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		if isEHBPKeyConfigProblem(resp.Header.Get("Content-Type"), rawProblem) {
+			_ = s.refundWalletAwareReservation(subject, requestID(r))
+			demand.markGatewayFailure(http.StatusUnprocessableEntity, "ehbp_key_mismatch")
+			relayEHBPProblemJSONBytes(w, rawProblem)
+			return
+		}
+		noPrior := strings.TrimSpace(resp.Header.Get(settlementNoPriorDispatchHeader)) != ""
+		if noPrior && !priorProviderDispatch {
+			_ = s.refundWalletAwareReservation(subject, requestID(r))
+		} else {
+			_ = s.settleBeforeResponseWithFinality(w, r, subject, promptEstimate, 0, reservationTokens, "gateway_estimated", "upstream_error", coordinatorNonStreamingSettlementFinality(resp, s.settlementFinalityBinding(r, subject)), resp.Header, false)
+		}
+		demand.markGatewayFailure(resp.StatusCode, openAIErrorCode(rawProblem))
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(resp.StatusCode)
+		if len(rawProblem) > 0 {
+			_, _ = w.Write(rawProblem)
+		} else {
+			_, _ = w.Write([]byte(`{"error":{"type":"invalid_request_error","code":"upstream_error","message":"EHBP upstream rejected request"}}`))
+		}
+		return
+	}
+	if resp.StatusCode != http.StatusOK {
+		errBody, _ := readLimitedBody(resp.Body, maxUpstreamResponseBodyBytes)
+		noPrior := strings.TrimSpace(resp.Header.Get(settlementNoPriorDispatchHeader)) != ""
+		if noPrior && !priorProviderDispatch {
+			_ = s.refundWalletAwareReservation(subject, requestID(r))
+		} else {
+			_ = s.settleBeforeResponseWithFinality(w, r, subject, promptEstimate, 0, reservationTokens, "gateway_estimated", "upstream_error", coordinatorNonStreamingSettlementFinality(resp, s.settlementFinalityBinding(r, subject)), resp.Header, false)
+		}
+		demand.markGatewayFailure(resp.StatusCode, openAIErrorCode(errBody))
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(resp.StatusCode)
+		if len(errBody) > 0 {
+			_, _ = w.Write(errBody)
+		} else {
+			_, _ = w.Write([]byte(`{"error":{"type":"api_error","code":"upstream_error","message":"EHBP upstream request failed"}}`))
+		}
+		return
+	}
+
+	copyEHBPBuyerResponseHeaders(w.Header(), resp.Header, "provider", streamHint)
+	w.WriteHeader(http.StatusOK)
+	bytesRelayed, streamErr := streamEHBPBinaryBody(w, resp.Body)
+
+	pTok, cTok, hasUsage := extractEHBPUsage(resp)
+	source := "gateway_estimated"
+	outcome := "ok"
+	if hasUsage {
+		source = "provider_reported"
+		if pTok < 0 {
+			pTok = 0
+		}
+		if pTok > promptUpperBound {
+			pTok = promptUpperBound
+		}
+		if cTok < 0 {
+			cTok = 0
+		}
+		if cTok > maxTokens {
+			cTok = maxTokens
+		}
+	} else {
+		pTok = promptEstimate
+		if r.Context().Err() != nil {
+			outcome = "client_disconnect"
+			cTok = ehbpEstimateCompletionTokensFromCiphertext(bytesRelayed, maxTokens)
+		} else if streamErr != nil {
+			outcome = "upstream_error"
+			cTok = 0
+		} else {
+			cTok = ehbpEstimateCompletionTokensFromCiphertext(bytesRelayed, maxTokens)
+		}
+	}
+	s.settleStreamingAfterCommitWithCoordinatorFinality(r, subject, pTok, cTok, reservationTokens, source, outcome, window, resp)
+	demand.markTerminalOutcome(pTok, cTok, outcome, true)
+}
+
+func copyEHBPBuyerResponseHeaders(dst, src http.Header, defaultBoundary string, streamHint bool) {
+	if nonce := strings.TrimSpace(src.Get(ehbp.ResponseNonceHeader)); nonce != "" {
+		dst.Set(ehbp.ResponseNonceHeader, nonce)
+	}
+	if keyID := strings.TrimSpace(src.Get(ehbpKeyIDHeader)); keyID != "" {
+		dst.Set(ehbpKeyIDHeader, keyID)
+	}
+	boundary := strings.TrimSpace(src.Get(ehbpBoundaryHeader))
+	if boundary == "" {
+		boundary = defaultBoundary
+	}
+	// SPEC-054 §1 / A1: never advertise "tee"/"enclave" to unverified clients.
+	if boundary != "" && boundary != "provider" {
+		boundary = "proxy"
+	}
+	if boundary != "" {
+		dst.Set(ehbpBoundaryHeader, boundary)
+	}
+	dst.Set("Cache-Control", "no-store")
+	ct := strings.ToLower(strings.TrimSpace(src.Get("Content-Type")))
+	switch {
+	case strings.HasPrefix(ct, "text/event-stream"):
+		dst.Set("Content-Type", "text/event-stream")
+		dst.Set("X-Accel-Buffering", "no")
+	case strings.HasPrefix(ct, "application/json"):
+		dst.Set("Content-Type", "application/json")
+	case streamHint:
+		dst.Set("Content-Type", "text/event-stream")
+		dst.Set("X-Accel-Buffering", "no")
+	default:
+		dst.Set("Content-Type", "application/json")
+	}
+}
+
+func isEHBPKeyConfigProblem(contentType string, raw []byte) bool {
+	ct := strings.ToLower(strings.TrimSpace(contentType))
+	if !strings.HasPrefix(ct, ehbp.ProblemJSONMediaType) {
+		return false
+	}
+	var problem struct {
+		Type string `json:"type"`
+	}
+	if err := json.Unmarshal(raw, &problem); err != nil {
+		return false
+	}
+	return strings.TrimSpace(problem.Type) == ehbp.KeyConfigProblemType
+}
+
+func relayEHBPProblemJSONBytes(w http.ResponseWriter, raw []byte) {
+	w.Header().Set("Content-Type", ehbp.ProblemJSONMediaType)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusUnprocessableEntity)
+	if len(bytes.TrimSpace(raw)) > 0 {
+		_, _ = w.Write(raw)
+		return
+	}
+	_ = json.NewEncoder(w).Encode(map[string]string{
+		"type":  ehbp.KeyConfigProblemType,
+		"title": "ehbp key configuration mismatch",
+	})
+}
+
+func ehbpEstimateCompletionTokensFromCiphertext(bytesRelayed, maxTokens int64) int64 {
+	if bytesRelayed <= 0 || maxTokens <= 0 {
+		return 0
+	}
+	est := bytesRelayed / 4
+	if est > maxTokens {
+		est = maxTokens
+	}
+	return est
+}
+
+func streamEHBPBinaryBody(w http.ResponseWriter, body io.Reader) (int64, error) {
+	flusher, _ := w.(http.Flusher)
+	if flusher != nil {
+		flusher.Flush()
+	}
+	buf := make([]byte, 32*1024)
+	defer clear(buf)
+	var total int64
+	for {
+		n, readErr := body.Read(buf)
+		if n > 0 {
+			if _, wErr := w.Write(buf[:n]); wErr != nil {
+				return total, wErr
+			}
+			total += int64(n)
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+		if readErr == io.EOF {
+			return total, nil
+		}
+		if readErr != nil {
+			slog.Warn("ehbp upstream stream read error", "error", readErr)
+			return total, readErr
+		}
+	}
+}
+
+func extractEHBPUsage(resp *http.Response) (int64, int64, bool) {
+	pRaw := strings.TrimSpace(resp.Trailer.Get(ehbpUsagePromptHdr))
+	if pRaw == "" {
+		pRaw = strings.TrimSpace(resp.Header.Get(ehbpUsagePromptHdr))
+	}
+	cRaw := strings.TrimSpace(resp.Trailer.Get(ehbpUsageCompletionHdr))
+	if cRaw == "" {
+		cRaw = strings.TrimSpace(resp.Header.Get(ehbpUsageCompletionHdr))
+	}
+	if pRaw == "" && cRaw == "" {
+		return 0, 0, false
+	}
+	pTok, pErr := strconv.ParseInt(pRaw, 10, 64)
+	cTok, cErr := strconv.ParseInt(cRaw, 10, 64)
+	if pErr != nil || cErr != nil || pTok < 0 || cTok < 0 {
+		return 0, 0, false
+	}
+	return pTok, cTok, true
+}

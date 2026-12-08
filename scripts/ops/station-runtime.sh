@@ -439,7 +439,7 @@ RETENTION_SCOPE="retention-run"
 open_runtime_prs() {
   gh pr list -R "$(gh_repo)" --state open --limit 200 --json number,isDraft,files \
     --jq '[.[] | select(.isDraft | not) | select(any(.files[]?.path;
-      test("^(coordinator|gateway)/") or
+      test("^(coordinator|gateway|ehbp)/") or
       test("^catalog/(autotune|static)/.*(rate-card|alias)"))) | "#\(.number)"] | join(", ")'
 }
 
@@ -1877,7 +1877,7 @@ gather() {
       # relayblind is the protocol both binaries link, so a non-test edit there
       # is a shipped change. A tag that predates the directory still diffs cleanly.
       local diff_rc=0
-      git -C "$REPO_ROOT" diff --quiet "$live" "$ref" -- coordinator gateway relayblind \
+      git -C "$REPO_ROOT" diff --quiet "$live" "$ref" -- coordinator gateway relayblind ehbp \
         ':(exclude)*_test.go' ':(exclude)*/testdata/*' ':(exclude)*.md' \
         ':(exclude)coordinator/dist/*' ':(exclude)gateway/dist/*' 2>/dev/null || diff_rc=$?
       case "$diff_rc" in

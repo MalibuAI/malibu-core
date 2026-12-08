@@ -1,13 +1,14 @@
 {
   "id": "inference-loop",
   "name": "Core Inference Dispatch, Slot Lease & Single-Terminal Settlement",
-  "spec_version": "1.1.4",
-  "description": "Models buyer chat completion dispatch, provider slot booking/release, SSE stream ordering (open -> holding_finish -> done), buyer-cancel delivered-prefix ceiling enforcement (native and verified NVIDIA llamacpp_loopback), routed spillover refund/slot release, and once-only terminal settlement (settled or refunded).",
+  "spec_version": "1.4.1",
+  "description": "Models buyer chat completion dispatch (plaintext and EHBP encrypted pass-through), local provider slot booking/release, EHBP key-mismatch rejection before slot booking, direct routed/TEE settlement without a local provider slot, SSE stream ordering (open -> holding_finish -> done), buyer-cancel delivered-prefix ceiling enforcement (native, EHBP conservative, and verified NVIDIA llamacpp_loopback), routed spillover refund/slot release, and once-only terminal settlement (settled or refunded).",
   "db_state_mapping": {
     "slot_held": "coordinator:pool slot booked (bool)",
     "stream_state": "gateway:streamOrdering FSM (open | holding_finish | done)",
     "settlement_state": "gateway:SettlementEffectMachine (open | held | settled | refunded)",
     "served_path": "gateway:demand_events.served_path (none | local | routed)",
+    "ehbp_key_verified": "coordinator/gateway:EHBP key_id verified prior to slot admission (bool)",
     "terminal_writes": "count of terminal settlement journal writes",
     "quota_mode": "gateway:usageSubject admission mode (unadmitted | free_quota | prepaid_allowance)"
   },
@@ -32,6 +33,10 @@
       "local",
       "routed"
     ],
+    "ehbp_key_verified": [
+      false,
+      true
+    ],
     "terminal_writes": [
       0,
       1,
@@ -48,6 +53,7 @@
     "stream_state": "open",
     "settlement_state": "open",
     "served_path": "none",
+    "ehbp_key_verified": false,
     "terminal_writes": 0,
     "quota_mode": "unadmitted"
   },
@@ -75,6 +81,34 @@
       }
     },
     {
+      "name": "EHBPRejectKeyMismatchBeforeSlot",
+      "guard": "quota_mode != 'unadmitted' and not slot_held and stream_state == 'open' and settlement_state == 'open' and not ehbp_key_verified",
+      "updates": {
+        "stream_state": "'done'",
+        "settlement_state": "'refunded'",
+        "terminal_writes": "terminal_writes + 1"
+      }
+    },
+    {
+      "name": "EHBPVerifyKeyAndReserveSlot",
+      "guard": "quota_mode != 'unadmitted' and not slot_held and stream_state == 'open' and settlement_state == 'open' and not ehbp_key_verified",
+      "updates": {
+        "slot_held": "True",
+        "ehbp_key_verified": "True",
+        "settlement_state": "'held'"
+      }
+    },
+    {
+      "name": "RoutedDirectSettleWithoutLocalSlot",
+      "guard": "quota_mode != 'unadmitted' and not slot_held and stream_state == 'open' and settlement_state == 'open' and served_path == 'none'",
+      "updates": {
+        "stream_state": "'done'",
+        "settlement_state": "'settled'",
+        "served_path": "'routed'",
+        "terminal_writes": "terminal_writes + 1"
+      }
+    },
+    {
       "name": "ObserveFinishChunk",
       "guard": "slot_held and stream_state == 'open' and settlement_state == 'held'",
       "updates": {
@@ -83,7 +117,7 @@
     },
     {
       "name": "ObserveDoneAndSettle",
-      "guard": "slot_held and stream_state == 'holding_finish' and settlement_state == 'held'",
+      "guard": "slot_held and stream_state in ['open', 'holding_finish'] and settlement_state == 'held'",
       "updates": {
         "slot_held": "False",
         "stream_state": "'done'",
@@ -104,7 +138,7 @@
     },
     {
       "name": "SpillOverToRouted",
-      "guard": "slot_held and stream_state == 'open' and settlement_state == 'held' and served_path == 'none'",
+      "guard": "slot_held and stream_state == 'open' and settlement_state == 'held' and served_path == 'none' and not ehbp_key_verified",
       "updates": {
         "slot_held": "False",
         "stream_state": "'done'",
@@ -131,9 +165,9 @@
       "description": "Terminal settlement state matches exactly one terminal write."
     },
     {
-      "name": "RoutedSpilloverReleasesLocalSlot",
-      "expr": "served_path != 'routed' or (not slot_held and settlement_state == 'refunded')",
-      "description": "Spilling over from Apple Silicon to routed backend releases the local slot and refunds the local reservation."
+      "name": "RoutedNeverHoldsLocalSlot",
+      "expr": "served_path != 'routed' or not slot_held",
+      "description": "Routed or TEE-direct execution never holds a local Apple Silicon provider slot."
     }
   ],
   "terminal_states": [

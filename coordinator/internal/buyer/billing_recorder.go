@@ -186,6 +186,10 @@ type billingRecorder struct {
 	verifiedNVIDIALoopback     bool
 	routeSnapshotStorePressure bool
 	relayBlind                 *relayBlindAuditFields
+	// ehbpBounds bounds provider-reported token counts and excludes EHBP rows
+	// from positive verification and MALIBU rewards because the coordinator
+	// cannot inspect encrypted plaintext.
+	ehbpBounds *ehbpBillingBounds
 	// relayBlindSettlement is the SPEC-001-R005 metadata of the current
 	// relay-blind attempt's R-14 route snapshot; nil when it has none.
 	relayBlindSettlement *providerws.RelayBlindSettlementMetadata
@@ -445,6 +449,11 @@ func (b *billingRecorder) recordRow(
 		completionTok = boundedTokenPointer(completionTok, b.relayBlind.MaxOutputTokens)
 		estimatedCompTokens = boundedTokenPointer(estimatedCompTokens, b.relayBlind.MaxOutputTokens)
 	}
+	if b.ehbpBounds != nil {
+		promptTok = boundedTokenPointer(promptTok, b.ehbpBounds.InputTokenUpperBound)
+		completionTok = boundedTokenPointer(completionTok, b.ehbpBounds.MaxOutputTokens)
+		estimatedCompTokens = boundedTokenPointer(estimatedCompTokens, b.ehbpBounds.MaxOutputTokens)
+	}
 	attemptN := b.attemptN
 	if providerAssignedID != "" {
 		b.lastProviderAttemptN, b.lastProviderID, b.hasLastProviderAttempt = attemptN, providerID, true
@@ -498,6 +507,10 @@ func (b *billingRecorder) recordRow(
 		row.RelayBlindProviderBindingDigest = b.relayBlind.ProviderBindingDigest
 		row.RelayBlindInputTokenUpperBound = &inputCap
 		row.RelayBlindMaxOutputTokens = &outputCap
+		row.PositiveVerificationExcluded = true
+		row.RewardsExcluded = true
+	}
+	if b.ehbpBounds != nil {
 		row.PositiveVerificationExcluded = true
 		row.RewardsExcluded = true
 	}
@@ -1274,6 +1287,10 @@ func (b *billingRecorder) logNoDispatchClosure(terminalKind string, status int, 
 		row.RelayBlindProviderBindingDigest = b.relayBlind.ProviderBindingDigest
 		row.RelayBlindInputTokenUpperBound = &inputCap
 		row.RelayBlindMaxOutputTokens = &outputCap
+		row.PositiveVerificationExcluded = true
+		row.RewardsExcluded = true
+	}
+	if b.ehbpBounds != nil {
 		row.PositiveVerificationExcluded = true
 		row.RewardsExcluded = true
 	}

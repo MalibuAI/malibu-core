@@ -3,7 +3,7 @@
   "paths": {
     "buyer-auth": {
       "spec_file": "golden/specs/buyer-auth.spec.json",
-      "spec_sha256": "590be0d00b73f3ac9e07bb646afc62ee472f00d0ab86f1804a117cf6f311e24e",
+      "spec_sha256": "2b4d7fed48e18fd88b19c64fdca63cab3855771e8a81162c786e18cd8b25d514",
       "broken_config": "golden/specs/buyer-auth.broken.json",
       "broken_sha256": "ef255780de884b7700458cba5be4fe0e70b0db9f7b2d85d03c98223b916e05f8",
       "modeled_files": [
@@ -23,7 +23,7 @@
     },
     "provider-onboarding": {
       "spec_file": "golden/specs/provider-onboarding.spec.json",
-      "spec_sha256": "9274f7bf07060ee0c0b0bca0dd950b3f27cf819db42f70a5f7bd7c0af021e0e3",
+      "spec_sha256": "7e7744ba7e777bf8b3c4634bcbfd0501a85fc416f5fa9ce7f7073fbaa792d4f3",
       "broken_config": "golden/specs/provider-onboarding.broken.json",
       "broken_sha256": "f23e81bbe31f4caef3ced148893031b6dd5a243e76212ed107998626552f12dd",
       "modeled_files": [
@@ -40,20 +40,33 @@
     },
     "inference-loop": {
       "spec_file": "golden/specs/inference-loop.spec.json",
-      "spec_sha256": "1ee6e38ec67b1edd0ea7bdf5b80a14e8212ee4e31145fc75d4ba6c1eba3a81b7",
+      "spec_sha256": "fe4db27f0b0fb2f8a919c278e91a9ec22d7e2921761cd7a92bac4988695c4367",
       "broken_config": "golden/specs/inference-loop.broken.json",
       "broken_sha256": "8da9771398d2f8423cf12de46a38f1555dc3f7e76ad99d3410c08a2156d0bf75",
       "modeled_files": [
         "gateway/internal/router/server.go",
         "gateway/internal/router/chat_proxy.go",
+        "gateway/internal/router/ehbp.go",
+        "gateway/internal/router/router_backend.go",
         "gateway/internal/router/request_field_validation.go",
         "gateway/internal/router/stream_ordering.go",
         "gateway/internal/router/stream_fsm.go",
+        "gateway/cmd/tee-router/main.go",
         "coordinator/internal/buyer/server.go",
+        "coordinator/internal/buyer/ehbp.go",
+        "coordinator/internal/buyer/billing_recorder.go",
         "coordinator/internal/buyer/forward_with_failover.go",
         "coordinator/internal/buyer/slot_queue.go",
+        "coordinator/internal/pool/ehbp.go",
         "coordinator/internal/routing/dispatch.go",
-        "coordinator/internal/ws/relay.go"
+        "coordinator/internal/ws/relay.go",
+        "coordinator/internal/ws/ehbp.go",
+        "ehbp/identity.go",
+        "ehbp/client.go",
+        "ehbp/derive.go",
+        "ehbp/protocol.go",
+        "ehbp/middleware.go",
+        "ehbp/tdx_binding.go"
       ]
     },
     "billing-settlement": {

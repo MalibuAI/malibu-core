@@ -51,6 +51,9 @@ const (
 	PaidEntrypointRelayBlindChat = "coordinator_buyer_v1_relay_blind_chat_completions"
 	// PromptHashBasisCoordinatorV1 is the plaintext prompt-hash basis.
 	PromptHashBasisCoordinatorV1 = "coordinator_prompt_canonical_v1"
+	// PromptHashBasisEHBPCiphertextV1 labels a snapshot whose prompt_hash
+	// commits to the SHA-256 digest of the EHBP HPKE-encrypted request body.
+	PromptHashBasisEHBPCiphertextV1 = "ehbp_ciphertext_sha256_v1"
 	// PromptHashBasisRelayBlindEnvelopeV1 labels a snapshot whose prompt_hash
 	// member is the hex SHA-256 of the exact relay-blind envelope bytes. It
 	// is an envelope binding, never a plaintext prompt hash (R-3.1).

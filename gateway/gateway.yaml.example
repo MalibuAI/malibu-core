@@ -232,6 +232,12 @@ features:
   # existing billed chat-completions pipeline. Server-side response state,
   # hosted tools, and multimodal input remain unsupported.
   responses_api_enabled: false
+  # EHBP (HPKE HTTP Body Encryption, SPEC-054). Enables /.well-known/hpke-keys,
+  # /v1/ehbp/keys, and encrypted request/response forwarding to EHBP-capable
+  # providers and configured tee-router endpoints.
+  ehbp:
+    enabled: true
+    max_request_bytes: 2097152
 
 cors:
   allowed_origins:

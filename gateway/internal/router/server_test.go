@@ -7927,6 +7927,10 @@ var gatewayEmittedErrorCodes = []string{
 	"challenge_reused", "challenge_expired", "challenge_mismatch",
 	"challenge_message_mismatch", "invalid_signature", "api_key_generation_failed",
 	"wallet_login_failed", "invalid_json",
+	// #21 EHBP end-to-end encrypted inference.
+	"ehbp_disabled", "ehbp_keys_unavailable", "invalid_ehbp_encapsulated_key",
+	"privacy_mode_ehbp_unsupported", "ehbp_pool_unsupported",
+	"invalid_ehbp_family", "routed_model_demo_unsupported",
 }
 
 // TestGatewayErrorCodeCompleteness closes L-R2-2 (round-2 3-lane re-audit):

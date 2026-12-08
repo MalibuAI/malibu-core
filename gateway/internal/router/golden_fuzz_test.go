@@ -1,7 +1,11 @@
 package router
 
 import (
+	"bytes"
+	"net/http"
 	"testing"
+
+	"github.com/augstar/macprovider-ehbp"
 )
 
 // FuzzGoldenInferenceLoopRequestValidation fuzzes chat request field validation
@@ -25,5 +29,42 @@ func FuzzGoldenInferenceLoopRequestValidation(f *testing.F) {
 		_ = validateChatRequestFieldNames([]byte(body))
 		_, _ = sseDataValue(sseLine)
 		_, _ = extractBearerToken(authHeader)
+	})
+}
+
+// FuzzGoldenInferenceLoopEHBP fuzzes EHBP public key config parsing,
+// Ehbp-Encapsulated-Key header validation, and 422 problem+json classification.
+func FuzzGoldenInferenceLoopEHBP(f *testing.F) {
+	id, err := ehbp.NewIdentity()
+	if err != nil {
+		f.Fatalf("new ehbp identity: %v", err)
+	}
+	validCfg, err := id.MarshalConfig()
+	if err != nil {
+		f.Fatalf("marshal ehbp config: %v", err)
+	}
+	f.Add(validCfg, "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20", ehbp.ProblemJSONMediaType, []byte(`{"type":"urn:ietf:params:ehbp:error:key-config","title":"rotated"}`))
+	f.Add([]byte{}, "", "application/json", []byte(`{"error":"validation"}`))
+	f.Add([]byte{0x00, 0x00, 0x20, 0xff}, "zzzz", ehbp.ProblemJSONMediaType, []byte(`{`))
+	f.Add(bytes.Repeat([]byte{0xab}, 64), "00", ehbp.ProblemJSONMediaType, []byte(`{"type":"https://example.com/other"}`))
+
+	if _, err := ehbp.UnmarshalPublicConfig(validCfg); err != nil {
+		f.Fatalf("valid EHBP config rejected: %v", err)
+	}
+	if !isEHBPKeyConfigProblem(ehbp.ProblemJSONMediaType, []byte(`{"type":"urn:ietf:params:ehbp:error:key-config"}`)) {
+		f.Fatal("valid EHBP key-config problem rejected")
+	}
+	if isEHBPKeyConfigProblem("application/json", []byte(`{"type":"urn:ietf:params:ehbp:error:key-config"}`)) {
+		f.Fatal("non-problem+json 422 misclassified as key-config problem")
+	}
+
+	f.Fuzz(func(t *testing.T, cfgRaw []byte, encapHex, contentType string, problemBody []byte) {
+		_, _ = ehbp.UnmarshalPublicConfig(cfgRaw)
+		hdr := http.Header{}
+		if encapHex != "" {
+			hdr.Set(ehbp.EncapsulatedKeyHeader, encapHex)
+		}
+		_, _, _ = ehbp.ValidateEncapsulatedKeyHeader(hdr)
+		_ = isEHBPKeyConfigProblem(contentType, problemBody)
 	})
 }

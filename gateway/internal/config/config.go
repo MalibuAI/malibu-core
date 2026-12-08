@@ -76,6 +76,9 @@ type RouterBackendModelConfig struct {
 	Reasoning            bool                          `yaml:"reasoning"`
 	Tools                bool                          `yaml:"tools"`
 	ResponseFormat       bool                          `yaml:"response_format"`
+	EHBPEnabled          bool                          `yaml:"ehbp_enabled"`
+	EHBPUpstreamURL      string                        `yaml:"ehbp_upstream_url"`
+	EHBPInboundToken     string                        `yaml:"ehbp_inbound_token"`
 }
 
 type ListenConfig struct {
@@ -390,6 +393,14 @@ type FeaturesConfig struct {
 	RelayBlindRequests       RelayBlindRequestsConfig `yaml:"relay_blind_requests"`
 	PrivacyClass             PrivacyClassConfig       `yaml:"privacy_class"`
 	TrustedPools             TrustedPoolsConfig       `yaml:"trusted_pools"`
+	EHBP                     EHBPConfig               `yaml:"ehbp"`
+}
+
+// EHBPConfig configures End-to-End Encrypted Inference via EHBP (HPKE HTTP Body Encryption).
+type EHBPConfig struct {
+	Enabled         bool   `yaml:"enabled"`
+	DefaultModel    string `yaml:"default_model"`
+	MaxRequestBytes int64  `yaml:"max_request_bytes"`
 }
 
 // TrustedPoolsConfig is the SPEC-042 Layer 2 gateway feature. Default-off.
@@ -598,7 +609,10 @@ func Default() Config {
 			ReplayMaxRowsPerAccount:    10000,
 			ReplayMaxBytesPerAccount:   4 * 1024 * 1024,
 			Algorithms:                 []string{"x25519-hkdf-sha256-a256gcm-v1"},
-		}, PrivacyClass: PrivacyClassConfig{Enabled: true}},
+		}, PrivacyClass: PrivacyClassConfig{Enabled: true}, EHBP: EHBPConfig{
+			Enabled:         true,
+			MaxRequestBytes: 4 << 20,
+		}},
 		RouterBackend: RouterBackendConfig{
 			Enabled:                 false,
 			TimeoutSeconds:          120,
@@ -715,6 +729,13 @@ func (c *Config) resolveEnv() error {
 				return err
 			}
 			c.RouterBackend.Models[i].APIKey = resolved
+		}
+		if strings.TrimSpace(c.RouterBackend.Models[i].EHBPInboundToken) != "" {
+			resolved, err := resolveEnvValue(fmt.Sprintf("router_backend.models[%d].ehbp_inbound_token", i), c.RouterBackend.Models[i].EHBPInboundToken)
+			if err != nil {
+				return err
+			}
+			c.RouterBackend.Models[i].EHBPInboundToken = resolved
 		}
 		for j := range c.RouterBackend.Models[i].Upstreams {
 			if strings.TrimSpace(c.RouterBackend.Models[i].Upstreams[j].APIKey) == "" {
@@ -1172,6 +1193,11 @@ func validateRouterBackendConfig(rb RouterBackendConfig, keyHashSecret string) e
 		}
 		if strings.TrimSpace(m.BaseURL) != "" {
 			if err := validateRouterBackendURL(m.BaseURL, fmt.Sprintf("router_backend.models[%d].base_url", i)); err != nil {
+				return err
+			}
+		}
+		if strings.TrimSpace(m.EHBPUpstreamURL) != "" {
+			if err := validateRouterBackendURL(m.EHBPUpstreamURL, fmt.Sprintf("router_backend.models[%d].ehbp_upstream_url", i)); err != nil {
 				return err
 			}
 		}

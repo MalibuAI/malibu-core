@@ -11,6 +11,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/augstar/macprovider-ehbp"
 )
 
 type responsesAdapterContextKey struct{}
@@ -98,6 +100,10 @@ type responsesStreamToolCall struct {
 }
 
 func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
+	if len(r.Header.Values(ehbp.EncapsulatedKeyHeader)) > 0 {
+		s.handleChatCompletions(w, r.WithContext(withEHBPEndpointFamily(r.Context(), "responses")))
+		return
+	}
 	adapter := newResponsesAdapter(w, requestID(r), s.now)
 	ctx := context.WithValue(r.Context(), responsesAdapterContextKey{}, adapter)
 	s.handleChatCompletions(adapter, r.WithContext(ctx))

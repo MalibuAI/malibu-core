@@ -22,6 +22,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/augstar/macprovider-ehbp"
 	"github.com/augstar/macprovider-gateway/internal/config"
 	"github.com/augstar/macprovider-gateway/internal/settlement/journal"
 	"github.com/augstar/macprovider-gateway/internal/storage"
@@ -304,15 +305,22 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		dailyQuota = resolvedQuota
 		subject.PrepaidAccount = resolvedClass == "prepaid"
 	}
+	isEHBPRequest := len(r.Header.Values(ehbp.EncapsulatedKeyHeader)) > 0
 	// The encoded envelope needs base64 expansion and bounded clear metadata.
 	// Plaintext retains its original body limit below.
 	readLimit := max(s.cfg.Limits.RequestBodyBytes, int64(relayBlindCiphertextMaxBytes+(16<<10)))
+	if isEHBPRequest && s.cfg.Features.EHBP.Enabled {
+		ehbpLimit := s.ehbpMaxEncryptedBodyBytes()
+		if ehbpLimit > readLimit {
+			readLimit = ehbpLimit
+		}
+	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, readLimit+1))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Could not read request body")
 		return
 	}
-	if int64(len(body)) > readLimit || (int64(len(body)) > s.cfg.Limits.RequestBodyBytes && !relayBlindDisabledProbeBodyRelayShaped(body)) {
+	if int64(len(body)) > readLimit || (!isEHBPRequest && int64(len(body)) > s.cfg.Limits.RequestBodyBytes && !relayBlindDisabledProbeBodyRelayShaped(body)) {
 		if int64(len(body)) > readLimit {
 			drainOversizeRequestBody(w, r.Body, int64(len(body)))
 		}
@@ -339,6 +347,13 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	accountPrivacyRequired, lookupErr := s.isAccountPrivacyRequired(r.Context(), authn)
 	if lookupErr != nil {
 		writeError(w, http.StatusServiceUnavailable, "api_error", "storage_unavailable", "Could not check account privacy policy")
+		return
+	}
+	if isEHBPRequest {
+		if !s.admitChatStart(w, r, subject.AccountID) {
+			return
+		}
+		s.handleEHBPChat(w, r, upCtx, start, deadlines, authn, subject, accountPrivacyRequired, dailyQuota, maxAllowed, originalBody, timing, demand, &model, &streamMode)
 		return
 	}
 	requestedPrivacy, privacyOK := gatePrivacyModeBeforeRelayBlindWithPolicy(w, r, body, accountPrivacyRequired, s.privacyClassEnabled())

@@ -515,6 +515,7 @@ func (s *Server) mergeRouterBackendModels(body map[string]any, poolID string, is
 				"reasoning":          m.Reasoning,
 				"tools":              m.Tools,
 				"response_format":    m.ResponseFormat,
+				"ehbp":               m.EHBPEnabled && s.cfg.Features.EHBP.Enabled,
 			},
 		})
 	}

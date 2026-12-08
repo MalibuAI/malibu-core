@@ -29,6 +29,7 @@ lint-coordinator:
 	cd coordinator && golangci-lint run --config=.golangci.yml ./...
 
 test-gateway:
+	cd ehbp && go test -race -count=1 ./...
 	cd gateway && go test ./...
 
 test-verify:
@@ -47,6 +48,7 @@ vet-coordinator:
 	cd coordinator && go vet ./...
 
 vet-gateway:
+	cd ehbp && go vet ./...
 	cd gateway && go vet ./...
 
 vet-verify:
@@ -76,7 +78,7 @@ test-dist:
 	bash coordinator/dist/test/check_deploy_config_test.sh
 	bash coordinator/dist/test/coordinator_release_tag_guard.test.sh
 
-GO_MODULES := coordinator gateway verify relayblind test/integration test/network-harness
+GO_MODULES := ehbp coordinator gateway verify relayblind test/integration test/network-harness
 
 fmt:
 	gofmt -w $(GO_MODULES)

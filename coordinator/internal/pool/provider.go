@@ -525,7 +525,9 @@ type Provider struct {
 	// rejected (keepWarmModelsLocked).
 	warmModelsRejected int
 
-	Tier2Session *Tier2Session `json:"-"`
+	EHBPKeyConfig []byte        `json:"-"`
+	EHBPKeyID     string        `json:"ehbp_key_id,omitempty"`
+	Tier2Session  *Tier2Session `json:"-"`
 
 	conn net.Conn
 }
@@ -1749,6 +1751,7 @@ func (r *Registry) SetTier(providerID string, tier Tier) (Provider, bool) {
 	r.applyCanarySanctionLocked(p)
 	cp := *p
 	cp.conn = nil
+	cp.EHBPKeyConfig = bytes.Clone(p.EHBPKeyConfig)
 	return cp, true
 }
 
@@ -1776,6 +1779,7 @@ func (r *Registry) SetEarnedTrustTier(providerID string, tier Tier) (Provider, b
 	r.applyCanarySanctionLocked(p)
 	cp := *p
 	cp.conn = nil
+	cp.EHBPKeyConfig = bytes.Clone(p.EHBPKeyConfig)
 	return cp, true
 }
 
@@ -3931,6 +3935,7 @@ func (r *Registry) SetNativeMTPTupleOfferGuarded(providerID, assignedID string, 
 	}
 	cp := *p
 	cp.conn = nil
+	cp.EHBPKeyConfig = bytes.Clone(p.EHBPKeyConfig)
 	cp.NativeMTPCanary = cloneNativeMTPCanaryDiagnostics(p.NativeMTPCanary)
 	return cp, true
 }
@@ -4045,6 +4050,7 @@ func (r *Registry) Resolve(providerID, assignedID string) (Provider, bool) {
 	}
 	cp := *p
 	cp.conn = nil
+	cp.EHBPKeyConfig = bytes.Clone(p.EHBPKeyConfig)
 	cp.NativeMTPCanary = cloneNativeMTPCanaryDiagnostics(p.NativeMTPCanary)
 	return cp, true
 }
@@ -4086,6 +4092,7 @@ func (r *Registry) Snapshot() []Provider {
 func snapshotProviderLocked(p *Provider) Provider {
 	cp := *p
 	cp.conn = nil
+	cp.EHBPKeyConfig = bytes.Clone(p.EHBPKeyConfig)
 	cp.HardwareCapacity = cloneProviderHardwareCapacity(p.HardwareCapacity)
 	cp.SafetyTelemetry = cloneProviderSafetyTelemetry(p.SafetyTelemetry)
 	cp.CBSelfCheck = cloneProviderCBSelfCheck(p.CBSelfCheck)

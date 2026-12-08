@@ -495,7 +495,11 @@ func (tr *teeRouter) handleInference(w http.ResponseWriter, r *http.Request) {
 	if fp, fpErr := id.KeyFingerprint(); fpErr == nil {
 		w.Header().Set(headerEHBPKeyID, fp)
 	}
-	w.Header().Set(headerEHBPBoundary, tr.boundary)
+	respBoundary := "proxy"
+	if rd, rdErr := ehbp.ReportDataWithConfinement(id, tr.confinementHash); rdErr == nil {
+		respBoundary = tr.effectiveBoundary(hex.EncodeToString(rd[:]))
+	}
+	w.Header().Set(headerEHBPBoundary, respBoundary)
 
 	if !isEncrypted {
 		relayPlainResponse(w, upResp, tr.strictZDR)

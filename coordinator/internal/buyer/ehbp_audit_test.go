@@ -13,9 +13,14 @@ import (
 // A trusted-pool provider never routes EHBP (ResolveEHBPProviderExcluding), so
 // its key must not make the public model capability advertise ehbp.
 func TestEHBPCapabilityIgnoresTrustedPoolProviders(t *testing.T) {
-	base := pool.Provider{ModelID: "m", EHBPKeyID: "k", EHBPKeyConfig: []byte{1}}
+	base := pool.Provider{ModelID: "m", EHBPKeyID: "k", EHBPKeyConfig: []byte{1}, InferencePath: pool.InferencePathWSTunneled}
 	if caps := mergeModelCapabilities(nil, base, false); caps == nil || !caps.EHBP {
-		t.Fatalf("public EHBP provider must advertise ehbp: %+v", caps)
+		t.Fatalf("public WS-tunneled EHBP provider must advertise ehbp: %+v", caps)
+	}
+	nonWS := base
+	nonWS.InferencePath = ""
+	if caps := mergeModelCapabilities(nil, nonWS, false); caps != nil && caps.EHBP {
+		t.Fatalf("non-WS-tunneled provider must not advertise ehbp: %+v", caps)
 	}
 	pooled := base
 	pooled.ModelAdmissionPoolID = "pool-1"

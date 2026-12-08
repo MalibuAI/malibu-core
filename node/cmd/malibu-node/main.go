@@ -297,6 +297,11 @@ func runServe(ctx context.Context, globalConfigPath string, args []string, stdou
 		return 1
 	}
 
+	binaryVersion := cfg.BinaryVersion
+	if binaryVersion == "" {
+		binaryVersion = Version
+	}
+
 	wsClient, err := ws.NewClient(ws.ClientConfig{
 		WSURL:             wsURL,
 		ProviderToken:     cfg.ProviderToken,
@@ -315,7 +320,8 @@ func runServe(ctx context.Context, globalConfigPath string, args []string, stdou
 			MaxContextTokens:      maxCtx,
 			MaxConcurrency:        maxConc,
 			ThroughputTPSEstimate: 0,
-			BinaryVersion:         Version,
+			BinaryVersion:         binaryVersion,
+			CompatibilitySetID:    cfg.CompatibilitySetID,
 			ReferralCode:          cfg.InviteCode,
 			HardwareSummary:       hwSummary,
 		},

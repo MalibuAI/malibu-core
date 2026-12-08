@@ -32,6 +32,7 @@ type Hello struct {
 	MaxConcurrency        int              `json:"max_concurrency"`
 	ThroughputTPSEstimate float64          `json:"throughput_tps_estimate"`
 	BinaryVersion         string           `json:"binary_version"`
+	CompatibilitySetID    string           `json:"compatibility_set_id,omitempty"`
 	ReferralCode          string           `json:"referral_code,omitempty"`
 	HardwareSummary       *HardwareSummary `json:"hardware_summary,omitempty"`
 }

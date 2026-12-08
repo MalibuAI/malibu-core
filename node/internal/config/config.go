@@ -45,8 +45,10 @@ type Config struct {
 	Backend           string             `yaml:"backend"`
 	LlamaServerURL    string             `yaml:"llama_server_url"`
 	MLXUDSPath        string             `yaml:"mlx_uds_path"`
-	ModelID           string             `yaml:"model_id"`
-	ModelParamsB      float64            `yaml:"model_params_b"`
+	ModelID            string             `yaml:"model_id"`
+	ModelHash          string             `yaml:"model_hash"`
+	ModelHashAlgorithm string             `yaml:"model_hash_algorithm"`
+	ModelParamsB       float64            `yaml:"model_params_b"`
 	MaxContextTokens  int                `yaml:"max_context_tokens"`
 	MaxConcurrency    int                `yaml:"max_concurrency"`
 	HeartbeatInterval time.Duration      `yaml:"heartbeat_interval"`
@@ -145,6 +147,12 @@ func applyEnv(cfg *Config, lookup func(string) (string, bool)) error {
 	if v, ok := lookup("MALIBU_MODEL_ID"); ok && strings.TrimSpace(v) != "" {
 		cfg.ModelID = strings.TrimSpace(v)
 	}
+	if v, ok := lookup("MALIBU_MODEL_HASH"); ok && strings.TrimSpace(v) != "" {
+		cfg.ModelHash = strings.TrimSpace(v)
+	}
+	if v, ok := lookup("MALIBU_MODEL_HASH_ALGORITHM"); ok && strings.TrimSpace(v) != "" {
+		cfg.ModelHashAlgorithm = strings.TrimSpace(v)
+	}
 	if v, ok := lookup("MALIBU_MODEL_PARAMS_B"); ok && strings.TrimSpace(v) != "" {
 		n, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
 		if err != nil {
@@ -197,6 +205,8 @@ func normalize(cfg *Config) {
 	cfg.LlamaServerURL = strings.TrimRight(strings.TrimSpace(cfg.LlamaServerURL), "/")
 	cfg.MLXUDSPath = strings.TrimSpace(cfg.MLXUDSPath)
 	cfg.ModelID = strings.TrimSpace(cfg.ModelID)
+	cfg.ModelHash = strings.ToLower(strings.TrimSpace(cfg.ModelHash))
+	cfg.ModelHashAlgorithm = strings.TrimSpace(cfg.ModelHashAlgorithm)
 	if cfg.GPUTelemetry.NvidiaSMIPath == "" {
 		cfg.GPUTelemetry.NvidiaSMIPath = DefaultNvidiaSMIPath
 	}

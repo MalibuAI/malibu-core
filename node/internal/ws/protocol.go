@@ -25,6 +25,8 @@ type Hello struct {
 	ProviderID            string           `json:"provider_id"`
 	Hostname              string           `json:"hostname"`
 	ModelID               string           `json:"model_id"`
+	ModelHash             string           `json:"model_hash,omitempty"`
+	ModelHashAlgorithm    string           `json:"model_hash_algorithm,omitempty"`
 	RuntimeSource         string           `json:"runtime_source,omitempty"`
 	ModelParamsB          float64          `json:"model_params_b"`
 	RAMGB                 int              `json:"ram_gb"`

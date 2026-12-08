@@ -1028,6 +1028,16 @@ func (ps *providerSession) sealInferenceRequestWithFleetCache(provider pool.Prov
 // sender sharing the counter (#2245). enqueue must not block: enqueueFrame
 // only takes writeMu and never waits on the network.
 func (ps *providerSession) sealInferenceRequestFrame(provider pool.Provider, requestID string, body []byte, stream bool, settlement *SettlementReceiptMetadata, conversationKey string, conversationCacheOnly bool, fleetCache *FleetCacheGrant, maxOutputTokens *int, relayBlind *RelayBlindDispatchContext, enqueue func([]byte)) ([]byte, error) {
+	return ps.sealInferenceRequestFrameWithEncoding(provider, requestID, body, stream, settlement, conversationKey, conversationCacheOnly, fleetCache, maxOutputTokens, relayBlind, "", enqueue)
+}
+
+func (ps *providerSession) sealInferenceRequestFrameWithEncoding(provider pool.Provider, requestID string, body []byte, stream bool, settlement *SettlementReceiptMetadata, conversationKey string, conversationCacheOnly bool, fleetCache *FleetCacheGrant, maxOutputTokens *int, relayBlind *RelayBlindDispatchContext, bodyEncodingOverride string, enqueue func([]byte)) ([]byte, error) {
+	if bodyEncodingOverride == ehbpBodyEncodingV1 {
+		conversationKey = ""
+		conversationCacheOnly = false
+		fleetCache = nil
+		relayBlind = nil
+	}
 	conversationKey = strings.TrimSpace(conversationKey)
 	conversationCacheOnly = conversationCacheOnly && conversationKey != ""
 	ps.tier2Mu.Lock()
@@ -1045,7 +1055,7 @@ func (ps *providerSession) sealInferenceRequestFrame(provider pool.Provider, req
 			ConversationKey:       conversationKey,
 			FleetCache:            fleetCache,
 			ConversationCacheOnly: conversationCacheOnly,
-			BodyEncoding:          relayBlindBodyEncoding(relayBlind),
+			BodyEncoding:          effectiveBodyEncoding(bodyEncodingOverride, relayBlind),
 			RelayBlindContext:     relayBlind,
 			PrivacyClass:          relayBlindPrivacyClass(relayBlind),
 			RelayBlindSettlement:  relayBlindSettlementMetadata(relayBlind),
@@ -1083,7 +1093,7 @@ func (ps *providerSession) sealInferenceRequestFrame(provider pool.Provider, req
 		ConversationKey:       conversationKey,
 		FleetCache:            fleetCache,
 		ConversationCacheOnly: conversationCacheOnly,
-		BodyEncoding:          relayBlindBodyEncoding(relayBlind),
+		BodyEncoding:          effectiveBodyEncoding(bodyEncodingOverride, relayBlind),
 		RelayBlindContext:     relayBlind,
 		PrivacyClass:          relayBlindPrivacyClass(relayBlind),
 		RelayBlindSettlement:  relayBlindSettlementMetadata(relayBlind),
@@ -1136,6 +1146,13 @@ func (ps *providerSession) sealInferenceRequestFrame(provider pool.Provider, req
 		enqueue(frame)
 	}
 	return frame, nil
+}
+
+func effectiveBodyEncoding(override string, context *RelayBlindDispatchContext) string {
+	if override != "" {
+		return override
+	}
+	return relayBlindBodyEncoding(context)
 }
 
 func relayBlindBodyEncoding(context *RelayBlindDispatchContext) string {
@@ -2035,6 +2052,10 @@ func (s *Server) DispatchRelayBlindInference(ctx context.Context, provider pool.
 	return s.dispatchInference(ctx, provider, requestID, body, stream, nil, &relayContext)
 }
 
+func (s *Server) DispatchEHBPInference(ctx context.Context, provider pool.Provider, requestID string, body []byte, stream bool) (*RelayStream, error) {
+	return s.dispatchInference(WithEHBPEncoding(ctx), provider, requestID, body, stream, nil, nil)
+}
+
 func (s *Server) dispatchInference(ctx context.Context, provider pool.Provider, requestID string, body []byte, stream bool, settlementMetadata *SettlementReceiptMetadata, relayContext *RelayBlindDispatchContext) (*RelayStream, error) {
 	// Settlement receipts bind request_id to the durable route snapshot.
 	// Preserve that canonical ID on the wire; adding the legacy relay prefix
@@ -2088,7 +2109,11 @@ func (s *Server) dispatchInference(ctx context.Context, provider pool.Provider, 
 		return nil, err
 	}
 	var sendErr error
-	_, err = session.sealInferenceRequestFrame(provider, requestID, body, stream, settlementMetadata, ConversationKeyFromContext(ctx), ConversationCacheOnlyFromContext(ctx), FleetCacheFromContext(ctx), maxOutputTokens, relayContext, func(frame []byte) {
+	bodyEncoding := ""
+	if IsEHBPEncoding(ctx) {
+		bodyEncoding = ehbpBodyEncodingV1
+	}
+	_, err = session.sealInferenceRequestFrameWithEncoding(provider, requestID, body, stream, settlementMetadata, ConversationKeyFromContext(ctx), ConversationCacheOnlyFromContext(ctx), FleetCacheFromContext(ctx), maxOutputTokens, relayContext, bodyEncoding, func(frame []byte) {
 		sendErr = session.send(frame)
 	})
 	if err != nil {

@@ -161,6 +161,13 @@ class TestGoldenGuards(unittest.TestCase):
             e2e.write_text("package integration\nfunc TestX(t *testing.T) { t." + "Skip(\"nope\") }\n", encoding="utf-8")
             findings = lint_guards.check_repo(root)
             self.assertTrue(any("go-t-skip" in f and "ADR-004" in f for f in findings), findings)
+            e2e.write_text("package integration\n", encoding="utf-8")
+
+            # 4. Inject multi-line sensitive body logging in tee-router (ADR-004 / Confined ZDR)
+            tee_main = root / "gateway/cmd/tee-router/main.go"
+            tee_main.write_text('package main\nfunc leak(plainBody []byte) {\n\tslog.Info("debug",\n\t\t"body", string(plainBody),\n\t)\n}\n', encoding="utf-8")
+            findings = lint_guards.check_repo(root)
+            self.assertTrue(any("ADR-004/ZDR" in f for f in findings), findings)
 
 
 if __name__ == "__main__":

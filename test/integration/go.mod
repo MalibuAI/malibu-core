@@ -3,6 +3,7 @@ module github.com/augstar/macprovider-integration
 go 1.26.11
 
 require (
+	github.com/augstar/macprovider-ehbp v0.0.0
 	github.com/decred/dcrd/dcrec/secp256k1/v4 v4.4.1
 	github.com/gobwas/ws v1.4.0
 	golang.org/x/crypto v0.58.0
@@ -10,6 +11,8 @@ require (
 	gopkg.in/yaml.v3 v3.0.1
 	modernc.org/sqlite v1.52.0
 )
+
+replace github.com/augstar/macprovider-ehbp => ../../ehbp
 
 require (
 	github.com/dustin/go-humanize v1.0.1 // indirect

@@ -75,6 +75,8 @@ func TestEveryCoordinatorChatBuilderNegotiatesSignedFinality(t *testing.T) {
 	// host; a new computed URL fails until it is reviewed and listed here.
 	unresolvedAllowlist := map[string]bool{
 		"disclosure.go:coordinatorRoutingMetadataFresh":                   true, // GET operator /internal/routing
+		"ehbp.go:fetchEHBPUpstreamKeys":                                   true, // GET TEE /.well-known/hpke-keys
+		"ehbp.go:forwardEHBPToTEE":                                        true, // POST TEE enclave /v1/{chat/completions,responses,messages}
 		"public_feeds.go:fetchPublicFeed":                                 true, // GET public stats and rate-card feeds
 		"receipts.go:fetchCoordinatorBuyerReceipt":                        true, // GET /internal/settlement/receipts
 		"router_backend.go:dispatchRoutedChat":                            true, // POST configured outbound router backend

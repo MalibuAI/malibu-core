@@ -277,6 +277,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/docs", s.handleDocs)
 	mux.HandleFunc("/privacy", s.handlePrivacy)
 	mux.Handle("/v1/models", s.withCORSWithCredentials(http.MethodGet, http.HandlerFunc(s.handleModels)))
+	mux.Handle("/.well-known/hpke-keys", s.withCORS(http.MethodGet, http.HandlerFunc(s.handleEHBPWellKnownKeys)))
+	mux.Handle("/v1/.well-known/hpke-keys", s.withCORS(http.MethodGet, http.HandlerFunc(s.handleEHBPWellKnownKeys)))
+	mux.Handle("/v1/ehbp/keys", s.withCORS(http.MethodGet, http.HandlerFunc(s.handleEHBPKeysJSON)))
 	mux.Handle("/v1/openrouter/models", s.withCORS(http.MethodGet, http.HandlerFunc(s.handleOpenRouterModels)))
 	mux.HandleFunc("/v1/usage", s.handleUsage)
 	mux.Handle("/v1/swarms/available", s.withCORS(http.MethodGet, http.HandlerFunc(s.handleSwarmsAvailable)))
@@ -726,6 +729,9 @@ func sanitizeModelCapabilities(value any) (any, bool) {
 		}
 	}
 	out["tool_choice"] = modes
+	if ehbpCap, ok := raw["ehbp"].(bool); ok && ehbpCap {
+		out["ehbp"] = true
+	}
 	return out, true
 }
 
@@ -1939,6 +1945,8 @@ var gatewayRetryableByCode = map[string]bool{
 	"routed_billing_unavailable": true,
 	"routed_backend_unavailable": true,
 	"routed_backend_busy":        true,
+	"ehbp_keys_unavailable":      true,
+	"ehbp_key_mismatch":          true,
 }
 
 // gatewayPermanentCodes is the explicit "yes, false is correct" allow-list
@@ -1969,7 +1977,10 @@ var gatewayPermanentCodes = map[string]bool{
 	"oauth_return_to_not_allowed": true, "oauth_state_invalid": true,
 	"oauth_scope_forbidden": true, "invalid_handoff": true, "api_key_not_found": true,
 	"invalid_request_body": true, "request_too_large": true, "invalid_request": true,
-	"invalid_swarm_spec": true, "invalid_swarm_flow": true,
+	"ehbp_disabled": true, "invalid_ehbp_encapsulated_key": true, "invalid_ehbp_family": true,
+	"privacy_mode_ehbp_unsupported": true, "ehbp_pool_unsupported": true,
+	"routed_model_demo_unsupported": true,
+	"invalid_swarm_spec":            true, "invalid_swarm_flow": true,
 	"n_must_be_1": true, "max_tokens_exceeded": true, "token_limit_overflow": true,
 	"duplicate_request_id": true, "invalid_conversation_tag": true,
 	"invalid_feedback_source": true, "invalid_feedback": true, "invalid_rating": true,

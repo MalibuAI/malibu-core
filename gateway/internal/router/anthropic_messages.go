@@ -10,6 +10,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/augstar/macprovider-ehbp"
 )
 
 type anthropicMessagesAdapterContextKey struct{}
@@ -155,6 +157,10 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 			r = r.Clone(r.Context())
 			r.Header.Set("Authorization", "Bearer "+key)
 		}
+	}
+	if len(r.Header.Values(ehbp.EncapsulatedKeyHeader)) > 0 {
+		s.handleChatCompletions(w, r.WithContext(withEHBPEndpointFamily(r.Context(), "messages")))
+		return
 	}
 	adapter := newAnthropicMessagesAdapter(w, requestID(r), s.now)
 	ctx := context.WithValue(r.Context(), anthropicMessagesAdapterContextKey{}, adapter)

@@ -54,6 +54,26 @@ SHELL_SWALLOW_RE = re.compile(
     r"(?:\|\|\s*(?:" + r"true|:|exit\s+0)\b|;\s*" + r"true\b|\bset\s+\+e\b)"
 )
 
+# Confined ZDR Non-Logging Guard (#13 / ADR-004): bans logging prompt/response
+# bodies, decrypted EHBP plaintext, or Authorization headers on inference paths.
+ZDR_NON_LOGGING_DIRS: tuple[str, ...] = (
+    "ehbp",
+    "gateway/cmd/tee-router",
+    "gateway/internal/router",
+    "coordinator/internal/buyer",
+    "coordinator/internal/ws",
+)
+ZDR_LOG_CALL_RE = re.compile(
+    r"(?:\b(?:slog|logger)\.(?:Debug|Info|Warn|Error|Log)\w*"
+    r"|\blog\.(?:Print|Fatal)\w*"
+    r"|\bfmt\.Print\w*"
+    r"|\.(?:Debug|Info|Warn|Error|Fatal|Panic)\s*\(\s*\)\.)"
+)
+ZDR_SENSITIVE_LOG_ARG_RE = re.compile(
+    r"\b(?:plainBody|preparedBody|respBody|scrubbedResp|errBody|originalBody|reqBody|decryptedBody|eventBuf|ehbpPlaintext|promptText|completionText|exportedSecret|skBytes)\b"
+    r'|Header\.(?:Get|Values)\(\s*"(?:Authorization|X-Api-Key)"\s*\)'
+)
+
 BANNED_DUPLICATES: list[tuple[str, re.Pattern[str], str, str]] = [
     (
         "withWalletSessionCORS",
@@ -310,6 +330,43 @@ def check_repo(root: Path) -> list[str]:
                     f"[ADR-004] coordinator/.golangci.yml is missing `{req_linter}`.\n"
                     f"  Fix: restore `{req_linter}` in coordinator/.golangci.yml."
                 )
+
+    # 7. Confined ZDR Non-Logging Guard (#13 / ADR-004): never log prompt/response bodies or Authorization headers
+    # Scans both single-line and multi-line log statements (including zerolog chains).
+    for rel_dir in ZDR_NON_LOGGING_DIRS:
+        scan_dir = root / rel_dir
+        if not scan_dir.exists():
+            continue
+        for go_file in sorted(scan_dir.rglob("*.go")):
+            if go_file.name.endswith("_test.go"):
+                continue
+            rel = go_file.relative_to(root).as_posix()
+            lines = go_file.read_text(encoding="utf-8", errors="ignore").splitlines()
+            i = 0
+            while i < len(lines):
+                raw_line = lines[i]
+                stripped = raw_line.lstrip()
+                if stripped.startswith("//") or not ZDR_LOG_CALL_RE.search(raw_line):
+                    i += 1
+                    continue
+                start_lineno = i + 1
+                stmt_lines = [raw_line]
+                depth = raw_line.count("(") - raw_line.count(")")
+                j = i + 1
+                while j < len(lines) and (depth > 0 or lines[j - 1].rstrip().endswith(".")):
+                    stmt_lines.append(lines[j])
+                    depth += lines[j].count("(") - lines[j].count(")")
+                    j += 1
+                    if j - i >= 25:
+                        break
+                stmt = " ".join(l.strip() for l in stmt_lines if not l.lstrip().startswith("//"))
+                if ZDR_SENSITIVE_LOG_ARG_RE.search(stmt):
+                    findings.append(
+                        f"[ADR-004/ZDR] {rel}:{start_lineno}: logging sensitive request/response body or Authorization header is forbidden.\n"
+                        f"  Stmt: {stmt[:200]}\n"
+                        f"  Fix: remove plaintext body or Authorization material from log output."
+                    )
+                i = j
 
     return findings
 

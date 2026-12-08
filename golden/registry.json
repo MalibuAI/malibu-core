@@ -161,6 +161,8 @@
       "description": "Buyer /v1/models and /v1/chat/completions dispatch through gateway -> coordinator routing/failover -> provider WS -> SSE/JSON response and single-terminal settlement.",
       "entry_points": [
         "GET /v1/models",
+        "GET /.well-known/hpke-keys",
+        "GET /v1/ehbp/keys",
         "POST /v1/chat/completions",
         "WS dispatchInference"
       ],
@@ -174,21 +176,34 @@
       "owner_files": [
         "gateway/internal/router/server.go",
         "gateway/internal/router/chat_proxy.go",
+        "gateway/internal/router/ehbp.go",
+        "gateway/internal/router/router_backend.go",
         "gateway/internal/router/request_field_validation.go",
         "gateway/internal/router/stream_ordering.go",
         "gateway/internal/router/stream_fsm.go",
+        "gateway/cmd/tee-router/main.go",
         "coordinator/internal/buyer/server.go",
+        "coordinator/internal/buyer/ehbp.go",
+        "coordinator/internal/buyer/billing_recorder.go",
         "coordinator/internal/buyer/forward_with_failover.go",
         "coordinator/internal/buyer/slot_queue.go",
+        "coordinator/internal/pool/ehbp.go",
         "coordinator/internal/routing/dispatch.go",
-        "coordinator/internal/ws/relay.go"
+        "coordinator/internal/ws/relay.go",
+        "coordinator/internal/ws/ehbp.go",
+        "ehbp/identity.go",
+        "ehbp/client.go",
+        "ehbp/derive.go",
+        "ehbp/protocol.go",
+        "ehbp/middleware.go",
+        "ehbp/tdx_binding.go"
       ],
       "formal_spec": "golden/specs/inference-loop.spec.json",
       "broken_config": "golden/specs/inference-loop.broken.json",
       "e2e_test": {
         "dir": "test/integration",
         "pkg": ".",
-        "run": "^TestGoldenPath_InferenceLoop_SeededDB$"
+        "run": "^TestGoldenPath_InferenceLoop(_EHBP)?_SeededDB$"
       },
       "db_trace_test": null,
       "fuzz_tests": [
@@ -200,6 +215,7 @@
       ],
       "test_files": [
         "test/integration/golden_paths_e2e_test.go",
+        "test/integration/golden_paths_ehbp_test.go",
         "gateway/internal/router/golden_fuzz_test.go"
       ],
       "adrs": ["ADR-001", "ADR-002", "ADR-003", "ADR-004"]

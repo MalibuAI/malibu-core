@@ -44,6 +44,7 @@ type modelCapabilities struct {
 	ResponseFormat bool     `json:"response_format"`
 	Vision         bool     `json:"vision"`
 	ContextLength  int      `json:"context_length"`
+	EHBP           bool     `json:"ehbp,omitempty"`
 }
 
 // toolGrammarProviderMinVersion is the first provider CLI that parses every
@@ -281,6 +282,9 @@ func mergeModelCapabilities(current *modelCapabilities, p pool.Provider, vision 
 	}
 	if p.MaxContextTokens > caps.ContextLength {
 		caps.ContextLength = p.MaxContextTokens
+	}
+	if len(p.EHBPKeyConfig) > 0 && p.EHBPKeyID != "" {
+		caps.EHBP = true
 	}
 	return caps
 }

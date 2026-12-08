@@ -7,7 +7,7 @@ import (
 
 const corsMaxAge = "3600"
 
-var corsAllowedHeaders = "Accept, Anthropic-Beta, Anthropic-Version, Authorization, Content-Type, Idempotency-Key, X-Api-Key, X-Demo-Token, X-MacProvider-Pool-Select, X-MacProvider-Privacy-Mode, X-MacProvider-Session-Signature, X-MacProvider-Session-Timestamp, X-Request-ID"
+var corsAllowedHeaders = "Accept, Anthropic-Beta, Anthropic-Version, Authorization, Content-Type, Ehbp-Encapsulated-Key, Idempotency-Key, X-Api-Key, X-Demo-Token, X-MacProvider-Pool-Select, X-MacProvider-Privacy-Mode, X-MacProvider-Session-Signature, X-MacProvider-Session-Timestamp, X-Malibu-EHBP-Family, X-Malibu-EHBP-Key-ID, X-Malibu-Max-Tokens, X-Malibu-Model, X-Malibu-Stream, X-Request-ID"
 
 func (s *Server) withCORS(method string, next http.Handler) http.Handler {
 	return s.withCORSMethods([]string{method}, next)
@@ -75,6 +75,6 @@ func setCORSHeadersCredentials(h http.Header, origin string, allowCredentials bo
 	} else {
 		h.Set("Access-Control-Allow-Credentials", "false")
 	}
-	h.Set("Access-Control-Expose-Headers", "X-Request-ID, X-MacProvider-Privacy-Mode, X-MacProvider-Privacy-Mode-Disclosure, X-MacProvider-Route-Trace")
+	h.Set("Access-Control-Expose-Headers", "X-Request-ID, X-MacProvider-Privacy-Mode, X-MacProvider-Privacy-Mode-Disclosure, X-MacProvider-Route-Trace, Ehbp-Response-Nonce, X-Malibu-EHBP-Key-ID, X-Malibu-EHBP-Boundary")
 	h.Add("Vary", "Origin")
 }

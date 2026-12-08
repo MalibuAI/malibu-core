@@ -62,6 +62,7 @@ it can no longer drift. Do not hand-edit the table; edit each spec's
 | SPEC-051 | Multi-Mac Shard Groups | draft | complete | pending: 33 | [SPEC-051-multi-mac-shard-groups.md](SPEC-051-multi-mac-shard-groups.md) |
 | SPEC-052 | Prepaid Wallet Balance | draft | complete | pending: 5 | [SPEC-052-prepaid-wallet-balance.md](SPEC-052-prepaid-wallet-balance.md) |
 | SPEC-053 | Base USDC Direct Deposits, Promo Credits, Affiliate Revshare, and Payout Account Surface | draft | complete | pending: 5 | [SPEC-053-base-usdc-deposits-affiliate-and-withdrawals.md](SPEC-053-base-usdc-deposits-affiliate-and-withdrawals.md) |
+| SPEC-054 | EHBP Encrypted Inference Transport | draft | complete | pending: 5 | [SPEC-054-ehbp-encrypted-inference.md](SPEC-054-ehbp-encrypted-inference.md) |
 <!-- AUTOGEN:spec-index END -->
 
 **Version of record is each spec's own `**Version:**` header, not this table.**

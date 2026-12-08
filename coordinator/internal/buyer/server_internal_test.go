@@ -979,6 +979,10 @@ var coordinatorEmittedErrorCodes = []string{
 	// SPEC-043 creator promise/status surface.
 	"pool_policy_not_found", "pool_policy_unavailable", "pool_status_not_found", "pool_status_unavailable",
 	"fleet_cache_purge_unavailable",
+	// #2696 EHBP end-to-end encrypted inference.
+	"ehbp_unavailable", "ehbp_pool_unsupported", "ehbp_provider_unavailable", "ehbp_keys_unavailable", "ehbp_capacity_exhausted",
+	"ehbp_dispatch_failed", "ehbp_relay_failed", "ehbp_upstream_failed", "ehbp_invalid_response",
+	"invalid_ehbp_encapsulated_key", "invalid_ehbp_family",
 }
 
 // TestCoordinatorErrorCodeCompleteness closes L-R2-2 coordinator-side: every

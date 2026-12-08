@@ -44,6 +44,7 @@ import (
 	"github.com/augstar/macprovider-coordinator/internal/trustpool"
 	"github.com/augstar/macprovider-coordinator/internal/versionfloor"
 	providerws "github.com/augstar/macprovider-coordinator/internal/ws"
+	"github.com/augstar/macprovider-ehbp"
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/rs/zerolog"
@@ -221,6 +222,18 @@ var spec018RetryableByCode = map[string]bool{
 	// (route_snapshot.go:149) — a retry can succeed once storage recovers,
 	// unlike the other internal-fault codes above which are left false.
 	"route_snapshot_failed": true,
+	// #2696 EHBP end-to-end encrypted inference codes.
+	"ehbp_unavailable":              true,
+	"ehbp_pool_unsupported":         false,
+	"ehbp_provider_unavailable":     true,
+	"ehbp_keys_unavailable":         true,
+	"ehbp_capacity_exhausted":       true,
+	"ehbp_dispatch_failed":          true,
+	"ehbp_relay_failed":             true,
+	"ehbp_upstream_failed":          true,
+	"ehbp_invalid_response":         true,
+	"invalid_ehbp_encapsulated_key": false,
+	"invalid_ehbp_family":           false,
 }
 
 func spec018Retryable(code string) bool {
@@ -1051,6 +1064,9 @@ func (s *Server) Handler() http.Handler {
 	// are not rejected with 405.
 	r.Head("/healthz", s.handleHealthz)
 	r.Get("/v1/models", s.handleModels)
+	r.Get("/.well-known/hpke-keys", s.handleEHBPWellKnownKeys)
+	r.Get("/v1/.well-known/hpke-keys", s.handleEHBPWellKnownKeys)
+	r.Get("/v1/ehbp/keys", s.handleEHBPKeysJSON)
 	r.Get("/v1/rate-card", s.handleRateCard)
 	r.Get("/v1/rate-card.sig", s.handleRateCardSig)
 	r.Get("/v1/demand-rank", s.handleDemandRank)
@@ -1361,6 +1377,7 @@ func (s *Server) InternalHandler() http.Handler {
 	r.Get("/internal/sticky", s.handleInternalStickyStatus)
 	r.Delete("/internal/sticky", s.handleInternalStickyDelete)
 	r.Get("/internal/routing", s.handleInternalRouting)
+	r.Get("/internal/ehbp/keys", s.handleInternalEHBPKeys)
 	r.Get("/internal/settlement/finality", s.handleInternalSettlementFinality)
 	r.Get("/internal/settlement/receipts", s.handleInternalSettlementReceipts)
 	return r
@@ -2755,6 +2772,10 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	defer s.closeAllowance(rec, accountID, externalRequestID)
 	if strings.TrimSpace(r.Header.Get(relayBlindExecutionAuthorizationHeader)) != "" {
 		s.handleRelayBlindChat(w, r, rec, originalRequestID)
+		return
+	}
+	if len(r.Header.Values(ehbp.EncapsulatedKeyHeader)) > 0 {
+		s.handleEHBPChat(w, r, state, rec)
 		return
 	}
 	if !contentEncodingSupported(r.Header.Values("Content-Encoding")) {

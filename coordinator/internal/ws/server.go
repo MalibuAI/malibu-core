@@ -3043,6 +3043,7 @@ func (s *Server) handleV1Conn(conn net.Conn, connectionAuth providerAuth, payloa
 	}
 	registered = true
 	s.acceptRelayBlindKeyRecords(entry.ProviderID, entry.AssignedID, hello.RelayBlindKeyRecords)
+	s.acceptEHBPKey(entry.ProviderID, entry.AssignedID, hello.EHBPKeyConfigB64, hello.EHBPKeyID)
 	if reservedAdmission && entry.Tier == pool.TierProvisional {
 		s.admission.ReleasePendingProvisional()
 	}
@@ -3742,6 +3743,7 @@ func (s *Server) handleV2Conn(conn net.Conn, connectionAuth providerAuth, payloa
 	s.replayConversationCachePurges(entry.ProviderID, entry.AssignedID)
 	// See handleV1Conn: the posture challenge must follow auth_response v2.
 	s.acceptPrivacyKeyRecords(entry.ProviderID, entry.AssignedID, initial.PrivacyKeyRecords, initial.PrivacyEnrollment)
+	s.acceptEHBPKey(entry.ProviderID, entry.AssignedID, initial.EHBPKeyConfigB64, initial.EHBPKeyID)
 	if s.cfg.Pool.WarmupGateEnabled {
 		s.startWarmupGate(*entry)
 	}
@@ -5580,6 +5582,7 @@ func (s *Server) handleMessage(conn net.Conn, providerID, assignedID string, pay
 		// Privacy keys are accepted before handleHeartbeat updates session
 		// state. handleHeartbeat itself stays the frozen SPEC-047 fragment.
 		s.acceptHeartbeatPrivacyKeys(providerID, assignedID, payload)
+		s.acceptHeartbeatEHBPKey(providerID, assignedID, payload)
 		s.handleHeartbeat(conn, providerID, assignedID, payload)
 	case "diagnostic_status":
 		s.handleDiagnosticStatus(conn, providerID, assignedID, payload)

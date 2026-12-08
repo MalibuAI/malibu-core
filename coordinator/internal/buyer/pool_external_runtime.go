@@ -303,6 +303,9 @@ func (s *Server) requireBYOMRouteSnapshotBindingForRoute(ctx context.Context, p 
 		return s.requireBYOMRouteSnapshotBinding(ctx, p, material)
 	}
 	if !view.externalRuntimeCandidate(p) {
+		if s.verifiedNVIDIALoopbackPaidEligible(p) && !byomAdmissionCandidate(p) {
+			return s.requireBYOMRouteSnapshotBinding(ctx, p, material)
+		}
 		return providerws.ModelAdmissionSettlementBinding{}, fmt.Errorf("loopback runtime is not settlement eligible outside an authorizing pool route")
 	}
 	binding, eligible, err := s.poolExternalRuntimeRouteBinding(ctx, p, material, view)

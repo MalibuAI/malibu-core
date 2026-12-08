@@ -124,10 +124,12 @@ func (b *billingRecorder) recordRouteSnapshot(providerBody []byte, provider pool
 	}
 	// SPEC-010-R007(d): a session whose identity resolved through the feed —
 	// a GGUF member OR a secondary snapshot member — settles only with the
-	// six values, which come from the BYOM admission binding; without an
-	// artifact-derived binding the snapshot would carry a member hash with no
-	// provenance, indistinguishable from the row-bound primary path.
-	if provider.ArtifactIdentity != nil && !byomBinding.ArtifactDerived() {
+	// six values, which come from the BYOM admission binding or (for verified
+	// global NVIDIA llamacpp_loopback) directly from the session's verified
+	// artifact feed binding; without provenance the snapshot would carry a
+	// member hash indistinguishable from the row-bound primary path.
+	verifiedNVIDIALoopback := !externalRuntime && b.server.verifiedNVIDIALoopbackPaidEligible(provider) && !byomAdmissionCandidate(provider)
+	if provider.ArtifactIdentity != nil && !byomBinding.ArtifactDerived() && !verifiedNVIDIALoopback {
 		return nil, fmt.Errorf("artifact identity requires admission and feed evidence")
 	}
 	rawPromptHash, err := coordinatorPromptHash(providerBody)
@@ -158,6 +160,9 @@ func (b *billingRecorder) recordRouteSnapshot(providerBody []byte, provider pool
 		}
 	}
 	applyBYOMRouteSnapshotBinding(&snapshot, byomBinding)
+	if verifiedNVIDIALoopback && !byomBinding.ArtifactDerived() {
+		applyArtifactIdentityToRouteSnapshot(&snapshot, provider.ArtifactIdentity)
+	}
 	computeIntegrityRequired, computeIntegrityCovered, computeIntegrityHardwareDigest, err := computeIntegrityRouteBinding(provider, routeMode)
 	if err != nil {
 		return nil, err
@@ -210,6 +215,7 @@ func (b *billingRecorder) beginRouteSnapshotAttempt() int {
 	b.routeSnapshotAttemptN++
 	b.settlementAttemptN = 0
 	b.hasSettlementAttemptN = false
+	b.verifiedNVIDIALoopback = false
 	b.routeSnapshotStorePressure = false
 	b.settlementPolicyMode = ""
 	b.settlementPolicyVersion = ""
@@ -399,6 +405,7 @@ func (b *billingRecorder) commitSettlementRouteSnapshot(ctx context.Context, sto
 		recorded := snapshot
 		b.settlementRouteSnapshot = &recorded
 	}
+	b.verifiedNVIDIALoopback = !externalRuntime && b.server.verifiedNVIDIALoopbackPaidEligible(provider) && !byomAdmissionCandidate(provider)
 	return digest, true, nil
 }
 

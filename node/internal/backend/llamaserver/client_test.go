@@ -149,6 +149,15 @@ func TestChatCompletionStreamingWithUsageAndCachedTokens(t *testing.T) {
 	if res.TPS != 84.5 {
 		t.Fatalf("TPS = %v, want 84.5", res.TPS)
 	}
+	if res.Content != "Hello world" {
+		t.Fatalf("Content = %q, want %q", res.Content, "Hello world")
+	}
+	if prefix := res.DeliveredPrefix(11); prefix == nil || prefix.Content != "Hello world" || prefix.Usage.CompletionTokens != 2 {
+		t.Fatalf("DeliveredPrefix(11) = %+v", prefix)
+	}
+	if prefix := res.DeliveredPrefix(5); prefix != nil {
+		t.Fatalf("DeliveredPrefix(5) without mark = %+v, want nil", prefix)
+	}
 }
 
 func TestChatCompletionNonStreaming(t *testing.T) {
@@ -181,6 +190,38 @@ func TestChatCompletionNonStreaming(t *testing.T) {
 	}
 	if strings.Contains(string(res.RawBody), `"timings"`) {
 		t.Fatalf("RawBody should strip internal timings: %s", string(res.RawBody))
+	}
+	if res.Content != "42" {
+		t.Fatalf("Content = %q, want %q", res.Content, "42")
+	}
+}
+
+func TestChatCompletionStreamingToolCallsAndMarks(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprint(w, "data: {\"id\":\"cmpl-tc\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"get_\",\"arguments\":\"{\\\"x\\\":\"}}]}}]}\n\n")
+		_, _ = fmt.Fprint(w, "data: {\"id\":\"cmpl-tc\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"weather\",\"arguments\":\"1}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n")
+		_, _ = fmt.Fprint(w, "data: {\"id\":\"cmpl-tc\",\"choices\":[],\"usage\":{\"prompt_tokens\":14,\"completion_tokens\":6,\"total_tokens\":20}}\n\n")
+		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	c, err := NewClient(srv.URL)
+	if err != nil {
+		t.Fatalf("NewClient() error = %v", err)
+	}
+	res, err := c.ChatCompletion(context.Background(), ChatRequest{
+		Body:   []byte(`{"model":"qwen","messages":[{"role":"user","content":"weather"}]}`),
+		Stream: true,
+	}, func(StreamChunk) error { return nil })
+	if err != nil {
+		t.Fatalf("ChatCompletion() error = %v", err)
+	}
+	if res.FinishReason != "tool_calls" {
+		t.Fatalf("FinishReason = %q, want tool_calls", res.FinishReason)
+	}
+	if len(res.ToolCalls) != 1 || res.ToolCalls[0].ID != "call_1" || res.ToolCalls[0].Name != "get_weather" || res.ToolCalls[0].Arguments != `{"x":1}` {
+		t.Fatalf("ToolCalls = %+v", res.ToolCalls)
 	}
 }
 

@@ -249,6 +249,7 @@ type Server struct {
 	autotuneCatalogBridgeDeadline  time.Time
 	autotuneCatalogBridgeMu        sync.Mutex
 	autotuneEvidence               autotune.EvidenceStore
+	verifiedHardwareProfiles       VerifiedHardwareProfileChecker
 	telemetryDriftMu               sync.RWMutex
 	telemetryDrift                 *pow.Evaluator
 	telemetryDriftGeneration       uint64
@@ -1451,7 +1452,7 @@ func NewServer(cfg config.Config, registry *pool.Registry, logger zerolog.Logger
 	// strict autotune evidence TTL checks run only when the hello gate is enabled
 	// and its catalog+evidence dependencies are wired. Both use the same 30s
 	// sweep cadence.
-	if (s.providerTrust != nil || s.rewardsTrust != nil || (s.currentAutotuneCatalog() != nil && s.autotuneEvidence != nil)) && registry != nil {
+	if (s.providerTrust != nil || s.rewardsTrust != nil || s.verifiedHardwareProfiles != nil || (s.currentAutotuneCatalog() != nil && s.autotuneEvidence != nil)) && registry != nil {
 		go s.runTrustRevalidationLoop()
 	}
 	if s.issuer != nil && registry != nil {
@@ -1910,7 +1911,7 @@ func (s *Server) LastProofOfWeightsReloadResult() (config.ProofOfWeightsConfig, 
 }
 
 func (s *Server) revalidateProofOfWeightsAdmissions(cfg config.ProofOfWeightsConfig, result ProofOfWeightsReloadResult) ProofOfWeightsReloadResult {
-	if s.currentAutotuneCatalog() == nil || s.autotuneEvidence == nil {
+	if s.currentAutotuneCatalog() == nil || (s.autotuneEvidence == nil && s.verifiedHardwareProfiles == nil) {
 		for _, provider := range s.pool.Snapshot() {
 			if s.pool.SetAdmissionEvidenceStale(provider.ProviderID, provider.AssignedID, true) {
 				result.StillEvidenceStale++
@@ -3478,10 +3479,24 @@ func (s *Server) handleV2Conn(conn net.Conn, connectionAuth providerAuth, payloa
 		entry.MaxAdmittedModelID = admissionObservation.MaxAdmittedModelID
 		entry.MaxAdmittedMinRAMGB = admissionObservation.MaxAdmittedMinRAMGB
 		entry.AdmissionSandboxed = admissionObservation.Sandboxed
+		entry.VerifiedNVIDIALoopback = admissionObservation.VerifiedNVIDIALoopback
 		// FIX B (issue #582): admitted hardware-trust tuple for the revalidation sweep.
 		entry.AdmittedHardwareIdentityHash = admissionObservation.AdmittedTuple.HardwareIdentityHash
 		entry.AdmittedChipNormalized = admissionObservation.AdmittedTuple.ChipNormalized
 		entry.AdmittedUnifiedMemoryGB = admissionObservation.AdmittedTuple.UnifiedMemoryGB
+	} else {
+		// Propagate verified NVIDIA loopback status when checked without strict gate.
+		gateCatalog := s.currentAutotuneCatalog()
+		if obs, ok := s.checkVerifiedNVIDIALoopbackAdmission(initial.Hello(), gateCatalog); ok {
+			entry.VerifiedNVIDIALoopback = true
+			if entry.MaxAdmittedModelKey == "" {
+				entry.MaxAdmittedModelKey = obs.MaxAdmittedModelKey
+				entry.MaxAdmittedModelID = obs.MaxAdmittedModelID
+				entry.MaxAdmittedMinRAMGB = obs.MaxAdmittedMinRAMGB
+				entry.AdmittedChipNormalized = obs.AdmittedTuple.ChipNormalized
+				entry.AdmittedUnifiedMemoryGB = obs.AdmittedTuple.UnifiedMemoryGB
+			}
+		}
 	}
 	entry.DurableAdmissionIdentityVerified = identityProof.DurableAdmissionIdentityVerified
 	entry.Tier = s.routingAdmissionTierWithCustody(
@@ -3993,6 +4008,7 @@ func (s *Server) prepareProviderAdmissionWithQuotaCheck(conn net.Conn, auth prov
 		maxAdmittedMinRAMGB int
 		admittedTuple       onboarding.AdmittedTuple
 		admissionSandboxed  bool
+		verifiedNVIDIALoop  bool
 	)
 	if firstHopOnly {
 		s.log.Info().
@@ -4017,6 +4033,7 @@ func (s *Server) prepareProviderAdmissionWithQuotaCheck(conn net.Conn, auth prov
 		maxAdmittedMinRAMGB = admissionObservation.MaxAdmittedMinRAMGB
 		admittedTuple = admissionObservation.AdmittedTuple
 		admissionSandboxed = admissionObservation.Sandboxed
+		verifiedNVIDIALoop = admissionObservation.VerifiedNVIDIALoopback
 	}
 	// #1354 / SPEC-002 v1.6.0: the warm-up capability gate is now fail-open and
 	// observe-only. A provider that clears the trust/identity admission gates is
@@ -4094,6 +4111,7 @@ func (s *Server) prepareProviderAdmissionWithQuotaCheck(conn net.Conn, auth prov
 		AdmittedHardwareIdentityHash: admittedTuple.HardwareIdentityHash,
 		AdmittedChipNormalized:       admittedTuple.ChipNormalized,
 		AdmittedUnifiedMemoryGB:      admittedTuple.UnifiedMemoryGB,
+		VerifiedNVIDIALoopback:       verifiedNVIDIALoop,
 	}
 	entry.WarmModels = s.warmModelsForPool(hello.WarmModels, func(modelID string) string {
 		member := hello
@@ -4160,11 +4178,12 @@ func (s *Server) expectedProviderModelHash(providerID, assignedID, modelID strin
 }
 
 type autotuneAdmissionObservation struct {
-	MaxAdmittedModelKey string
-	MaxAdmittedModelID  string
-	MaxAdmittedMinRAMGB int
-	AdmittedTuple       onboarding.AdmittedTuple
-	Sandboxed           bool
+	MaxAdmittedModelKey    string
+	MaxAdmittedModelID     string
+	MaxAdmittedMinRAMGB    int
+	AdmittedTuple          onboarding.AdmittedTuple
+	Sandboxed              bool
+	VerifiedNVIDIALoopback bool
 }
 
 // checkAutotuneHelloGate is the hardware-trust AUTHORIZATION POINT when the
@@ -4184,7 +4203,7 @@ func (s *Server) checkAutotuneHelloGate(conn net.Conn, hello Hello) (autotuneAdm
 func (s *Server) checkAutotuneHelloGateWithCatalog(conn net.Conn, hello Hello, catalog *autotune.Catalog) (autotuneAdmissionObservation, bool) {
 	powCfg := s.proofOfWeightsConfig()
 	requireGate := powCfg.RequireAutotuneHelloGate
-	if catalog == nil || s.autotuneEvidence == nil {
+	if catalog == nil || (s.autotuneEvidence == nil && !(s.verifiedHardwareProfiles != nil && hello.RuntimeSource == verifiedNVIDIALoopbackRuntimeSource)) {
 		if requireGate {
 			s.log.Error().Str("provider_id", hello.ProviderID).Msg("autotune hello gate enabled but dependencies are not wired")
 			s.close(conn, CloseInvalidHello, "autotune_gate_unavailable")
@@ -4192,18 +4211,33 @@ func (s *Server) checkAutotuneHelloGateWithCatalog(conn net.Conn, hello Hello, c
 		}
 		return autotuneAdmissionObservation{}, true
 	}
+	if !requireGate && hello.RuntimeSource == verifiedNVIDIALoopbackRuntimeSource {
+		if obs, ok := s.checkVerifiedNVIDIALoopbackAdmission(hello, catalog); ok {
+			return obs, true
+		}
+		if s.autotuneEvidence == nil {
+			return autotuneAdmissionObservation{}, true
+		}
+	}
 	// SPEC-032 FR-HG8 (#1569): a SPEC-046 BYOM loopback runtime source advertises a
 	// bring-your-own-model candidate that is, by design, not in the signed catalog.
 	// The catalog proof-of-weights gate governs catalog/earning admission, so it MUST
 	// NOT hard-close such a hello as autotune_model_uncatalogued. Admit it as a
 	// route-excluded, non-earning `admission_sandboxed` session (FR-HG8 semantics),
-	// leaving network eligibility to SPEC-047. The sandbox flag keeps it non-routable
-	// and a null catalog_model_key keeps it non-settlement-capable (SPEC-047-R003/R005),
-	// so no earning/buyer-serving path is opened. mlx_cache (catalog MLX) and any
-	// absent/other runtime source stay fully gated below. This runs AFTER the
-	// dependency-wired check so an unwired gate still fails closed for everyone
-	// (autotune_gate_unavailable), not silently sandbox-admits.
+	// leaving network eligibility to SPEC-047. Only a coordinator-verified NVIDIA
+	// `llamacpp_loopback` node with a valid cataloged GGUF identity bypasses this
+	// sandboxing; all unverified loopback runtimes stay strictly sandboxed.
 	if requireGate && isBYOMLoopbackRuntimeSource(hello.RuntimeSource) {
+		if obs, ok := s.checkVerifiedNVIDIALoopbackAdmission(hello, catalog); ok {
+			s.log.Info().
+				Str("provider_id", hello.ProviderID).
+				Str("event", "autotune_verified_nvidia_loopback_admitted").
+				Str("model_id", hello.ModelID).
+				Str("chip_normalized", obs.AdmittedTuple.ChipNormalized).
+				Int("unified_memory_gb", obs.AdmittedTuple.UnifiedMemoryGB).
+				Msg("admitted coordinator-verified NVIDIA llamacpp_loopback session outside sandbox")
+			return obs, true
+		}
 		s.log.Info().
 			Str("provider_id", hello.ProviderID).
 			Str("event", "autotune_byom_loopback_sandboxed").

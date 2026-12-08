@@ -3,6 +3,9 @@ package ws
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,15 +19,17 @@ import (
 	"github.com/gobwas/ws/wsutil"
 
 	"github.com/MalibuAI/malibu-core/node/internal/backend/llamaserver"
+	"github.com/MalibuAI/malibu-core/node/internal/jcs"
 )
 
 const (
-	defaultDialTimeout       = 15 * time.Second
-	defaultReadTimeout       = 60 * time.Second
-	defaultWriteTimeout      = 30 * time.Second
-	defaultHeartbeatInterval = 5 * time.Second
-	defaultInitialBackoff    = 1 * time.Second
-	defaultMaxBackoff        = 30 * time.Second
+	defaultDialTimeout        = 15 * time.Second
+	defaultReadTimeout        = 60 * time.Second
+	defaultWriteTimeout       = 30 * time.Second
+	defaultHeartbeatInterval  = 5 * time.Second
+	defaultInitialBackoff     = 1 * time.Second
+	defaultMaxBackoff         = 30 * time.Second
+	maxProviderWSMessageBytes = 4 << 20
 )
 
 // InferenceExecutor runs one inference request against a local backend.
@@ -37,6 +42,9 @@ type ClientConfig struct {
 	WSURL             string
 	ProviderToken     string
 	Hello             Hello
+	UseAuthV2         bool
+	ReceiptKey        ed25519.PrivateKey
+	IdentityKey       ed25519.PrivateKey
 	HeartbeatInterval time.Duration
 	DialTimeout       time.Duration
 	ReadTimeout       time.Duration
@@ -92,6 +100,9 @@ func NewClient(cfg ClientConfig, executor InferenceExecutor) (*Client, error) {
 	if cfg.Hello.MaxConcurrency < 1 {
 		cfg.Hello.MaxConcurrency = 1
 	}
+	if len(cfg.IdentityKey) == 0 && len(cfg.ReceiptKey) > 0 {
+		cfg.IdentityKey = cfg.ReceiptKey
+	}
 	logger := cfg.Logger
 	if logger == nil {
 		logger = log.Default()
@@ -101,6 +112,10 @@ func NewClient(cfg ClientConfig, executor InferenceExecutor) (*Client, error) {
 		executor: executor,
 		log:      logger,
 	}, nil
+}
+
+func (c *Client) usesAuthV2() bool {
+	return c.cfg.UseAuthV2 || c.cfg.Hello.Version == 2 || len(c.cfg.ReceiptKey) > 0 || len(c.cfg.IdentityKey) > 0
 }
 
 // RunWithReconnect connects to the coordinator and automatically reconnects
@@ -150,7 +165,7 @@ func (c *Client) runOnce(ctx context.Context) (bool, error) {
 	s := &session{
 		client: c,
 		conn:   &lockedConn{Conn: raw, readTimeout: c.cfg.ReadTimeout, writeTimeout: c.cfg.WriteTimeout},
-		active: make(map[string]context.CancelFunc),
+		active: make(map[string]*activeRequest),
 		tps:    c.cfg.Hello.ThroughputTPSEstimate,
 	}
 	stopOnCancel := context.AfterFunc(ctx, func() {
@@ -159,7 +174,12 @@ func (c *Client) runOnce(ctx context.Context) (bool, error) {
 	defer stopOnCancel()
 	defer raw.Close()
 
-	ack, err := s.handshake()
+	var ack HelloAck
+	if c.usesAuthV2() {
+		ack, err = s.handshakeV2()
+	} else {
+		ack, err = s.handshakeV1()
+	}
 	if err != nil {
 		return false, fmt.Errorf("handshake: %w", err)
 	}
@@ -192,12 +212,35 @@ func (c *lockedConn) Read(b []byte) (int, error) {
 	return c.Conn.Read(b)
 }
 
+type activeRequest struct {
+	cancel         context.CancelFunc
+	deliveredBytes int64
+}
+
+type pendingRekey struct {
+	id          string
+	oldKID      string
+	coordPub    string
+	providerPub string
+	selected    string
+	expiresAt   string
+	next        pillarBKeyMaterial
+}
+
 type session struct {
-	client *Client
-	conn   *lockedConn
+	client     *Client
+	conn       *lockedConn
+	assignedID string
+
+	encrypted bool
+	sealMu    sync.Mutex
+	keys      pillarBKeyMaterial
+	nextP2C   uint64
+	nextC2P   uint64
+	rekey     *pendingRekey
 
 	mu       sync.Mutex
-	active   map[string]context.CancelFunc
+	active   map[string]*activeRequest
 	draining bool
 	served   int
 	busy     time.Duration
@@ -205,7 +248,7 @@ type session struct {
 	wg       sync.WaitGroup
 }
 
-func (s *session) handshake() (HelloAck, error) {
+func (s *session) handshakeV1() (HelloAck, error) {
 	if err := s.send(s.client.cfg.Hello); err != nil {
 		return HelloAck{}, err
 	}
@@ -220,10 +263,219 @@ func (s *session) handshake() (HelloAck, error) {
 	if ack.Type != "hello_ack" {
 		return HelloAck{}, fmt.Errorf("expected hello_ack, got %q", ack.Type)
 	}
+	s.assignedID = ack.AssignedID
 	if err := s.sendReady(); err != nil {
 		return HelloAck{}, err
 	}
 	return ack, nil
+}
+
+func (s *session) handshakeV2() (HelloAck, error) {
+	identityKey := s.client.cfg.IdentityKey
+	if len(identityKey) == 0 {
+		identityKey = s.client.cfg.ReceiptKey
+	}
+	if len(identityKey) != ed25519.PrivateKeySize {
+		return HelloAck{}, errors.New("auth v2 requires an Ed25519 identity or receipt signing key")
+	}
+
+	ecdhPriv, ecdhPub, err := newX25519Keypair()
+	if err != nil {
+		return HelloAck{}, fmt.Errorf("generate X25519 keypair: %w", err)
+	}
+	ecdhPubB64 := base64.RawURLEncoding.EncodeToString(ecdhPub)
+
+	h := s.client.cfg.Hello
+	models := []string{h.ModelID}
+	initial := map[string]any{
+		"type":                          "auth_request",
+		"version":                       2,
+		"stage":                         "initial",
+		"provider_id":                   h.ProviderID,
+		"hostname":                      h.Hostname,
+		"model_id":                      h.ModelID,
+		"model_params_b":                h.ModelParamsB,
+		"ram_gb":                        h.RAMGB,
+		"max_context_tokens":            h.MaxContextTokens,
+		"max_concurrency":               h.MaxConcurrency,
+		"throughput_tps_estimate":       h.ThroughputTPSEstimate,
+		"binary_version":                h.BinaryVersion,
+		"provider_ecdh_public_key":      ecdhPubB64,
+		"provider_admission_public_key": base64.StdEncoding.EncodeToString(identityKey.Public().(ed25519.PublicKey)),
+		"supported_models":              models,
+		"publishes_supported_models":    true,
+		"tier2_capabilities": Tier2Caps{
+			EncryptedLeg:                   true,
+			Attestation:                    false,
+			AEADSuites:                     []string{pillarBAEADA256GCM},
+			ResponseChunkPlaintextEnvelope: true,
+			InBandAEADRekeyV1:              true,
+			TrustedPoolV1:                  true,
+			WSMaxMessageBytes:              maxProviderWSMessageBytes,
+		},
+	}
+	if h.RuntimeSource != "" {
+		initial["runtime_source"] = h.RuntimeSource
+	}
+	if h.ModelHash != "" {
+		initial["model_hash"] = h.ModelHash
+	}
+	if h.ModelHashAlgorithm != "" {
+		initial["model_hash_algorithm"] = h.ModelHashAlgorithm
+	}
+	if h.CompatibilitySetID != "" {
+		initial["compatibility_set_id"] = h.CompatibilitySetID
+	}
+	if h.ReferralCode != "" {
+		initial["referral_code"] = h.ReferralCode
+	}
+	if len(s.client.cfg.ReceiptKey) == ed25519.PrivateKeySize {
+		initial["provider_receipt_public_key"] = base64.StdEncoding.EncodeToString(s.client.cfg.ReceiptKey.Public().(ed25519.PublicKey))
+	}
+	if h.CatalogReleaseID != "" && h.CatalogPolicyVersion != "" && h.CandidateCatalogSHA256 != "" && h.CatalogSignerKeyID != "" && h.CandidateRowIdentity != "" {
+		initial["catalog_release_id"] = h.CatalogReleaseID
+		initial["catalog_policy_version"] = h.CatalogPolicyVersion
+		initial["catalog_candidate_sha256"] = h.CandidateCatalogSHA256
+		initial["catalog_signer_key_id"] = h.CatalogSignerKeyID
+		initial["catalog_row_identity"] = h.CandidateRowIdentity
+	}
+
+	initialRaw, err := json.Marshal(initial)
+	if err != nil {
+		return HelloAck{}, fmt.Errorf("encode auth_request initial: %w", err)
+	}
+	if err := s.writeText(initialRaw); err != nil {
+		return HelloAck{}, err
+	}
+
+	rawChallenge, err := wsutil.ReadServerText(s.conn)
+	if err != nil {
+		return HelloAck{}, fmt.Errorf("read auth_challenge: %w", err)
+	}
+	var head struct {
+		Type   string             `json:"type"`
+		Status string             `json:"status"`
+		Error  *AuthResponseError `json:"error"`
+	}
+	if err := json.Unmarshal(rawChallenge, &head); err != nil {
+		return HelloAck{}, fmt.Errorf("decode challenge frame: %w", err)
+	}
+	if head.Type == "auth_response" && head.Error != nil {
+		return HelloAck{}, fmt.Errorf("coordinator auth rejected (%s): %s", head.Error.Code, head.Error.Message)
+	}
+	if head.Type != "auth_challenge" {
+		return HelloAck{}, fmt.Errorf("expected auth_challenge, got %q", head.Type)
+	}
+	var challenge AuthChallenge
+	if err := json.Unmarshal(rawChallenge, &challenge); err != nil {
+		return HelloAck{}, fmt.Errorf("decode auth_challenge: %w", err)
+	}
+
+	transcript, err := computeInitialTranscriptSHA256(initialRaw)
+	if err != nil {
+		return HelloAck{}, err
+	}
+	proofTuple, err := jcs.CanonicalJSON(map[string]any{
+		"auth_attempt_id":          challenge.AuthAttemptID,
+		"provider_id":              h.ProviderID,
+		"binary_version":           h.BinaryVersion,
+		"provider_ecdh_public_key": ecdhPubB64,
+		"transcript_sha256":        transcript,
+	})
+	if err != nil {
+		return HelloAck{}, fmt.Errorf("canonicalize auth proof tuple: %w", err)
+	}
+	proofMsg := map[string]any{
+		"type":                                 "auth_request",
+		"version":                              2,
+		"stage":                                "proof",
+		"auth_attempt_id":                      challenge.AuthAttemptID,
+		"provider_id":                          h.ProviderID,
+		"attestation_token":                    nil,
+		"supported_models":                     models,
+		"publishes_supported_models":           true,
+		"identity_signature":                   base64.StdEncoding.EncodeToString(ed25519.Sign(identityKey, proofTuple)),
+		"identity_signature_transcript_sha256": transcript,
+	}
+	if err := s.send(proofMsg); err != nil {
+		return HelloAck{}, err
+	}
+
+	rawResp, err := wsutil.ReadServerText(s.conn)
+	if err != nil {
+		return HelloAck{}, fmt.Errorf("read auth_response: %w", err)
+	}
+	var resp AuthResponse
+	if err := json.Unmarshal(rawResp, &resp); err != nil {
+		return HelloAck{}, fmt.Errorf("decode auth_response: %w", err)
+	}
+	if resp.Status != "accepted" {
+		if resp.Error != nil {
+			return HelloAck{}, fmt.Errorf("coordinator refused session (%s): %s", resp.Error.Code, resp.Error.Message)
+		}
+		return HelloAck{}, fmt.Errorf("coordinator refused session with status %q", resp.Status)
+	}
+	if resp.Tier2Session == nil || !resp.Tier2Session.EncryptedLeg.Enabled {
+		return HelloAck{}, errors.New("coordinator did not enable Pillar B encrypted leg")
+	}
+
+	assignedID := resp.AssignedID
+	if assignedID == "" {
+		assignedID = challenge.AssignedID
+	}
+	s.assignedID = assignedID
+
+	selectedAEAD := challenge.SelectedAEAD
+	if selectedAEAD == "" {
+		selectedAEAD = challenge.SelectedAEADSuite
+	}
+	if selectedAEAD == "" {
+		selectedAEAD = resp.Tier2Session.EncryptedLeg.Alg
+	}
+	coordPub, _, err := parseX25519PublicKey(challenge.CoordinatorECDHPublicKey)
+	if err != nil {
+		return HelloAck{}, err
+	}
+	keys, err := derivePillarBKeys(ecdhPriv, coordPub, h.ProviderID, assignedID, selectedAEAD)
+	if err != nil {
+		return HelloAck{}, err
+	}
+	s.keys = keys
+	s.encrypted = true
+
+	if err := s.sendReady(); err != nil {
+		return HelloAck{}, err
+	}
+	return HelloAck{
+		Type:                   "auth_response",
+		CoordinatorVersion:     resp.Version,
+		AssignedID:             assignedID,
+		HeartbeatIntervalS:     resp.HeartbeatIntervalS,
+		Tier:                   resp.Tier,
+		AssignedProviderToken:  resp.AssignedProviderToken,
+		AuthState:              resp.AuthState,
+		CatalogCompatible:      resp.CatalogCompatible,
+		CatalogReleaseID:       resp.CatalogReleaseID,
+		CatalogPolicyVersion:   resp.CatalogPolicyVersion,
+		CandidateCatalogSHA256: resp.CandidateCatalogSHA256,
+		CatalogSignerKeyID:     resp.CatalogSignerKeyID,
+		EncryptedLegEnabled:    true,
+	}, nil
+}
+
+func computeInitialTranscriptSHA256(frame []byte) (string, error) {
+	dec := json.NewDecoder(bytes.NewReader(frame))
+	dec.UseNumber()
+	var raw map[string]any
+	if err := dec.Decode(&raw); err != nil {
+		return "", fmt.Errorf("decode initial frame for transcript: %w", err)
+	}
+	canonical, err := jcs.CanonicalJSON(raw)
+	if err != nil {
+		return "", fmt.Errorf("canonicalize initial frame for transcript: %w", err)
+	}
+	sum := sha256.Sum256(canonical)
+	return base64.StdEncoding.EncodeToString(sum[:]), nil
 }
 
 func (s *session) run(ctx context.Context, ack HelloAck) error {
@@ -277,9 +529,9 @@ func (s *session) handleFrame(ctx context.Context, frame []byte) error {
 
 	switch head.Type {
 	case "inference_request":
-		var req InferenceRequest
-		if err := json.Unmarshal(frame, &req); err != nil {
-			return fmt.Errorf("decode inference_request: %w", err)
+		req, err := s.decodeInferenceRequest(frame)
+		if err != nil {
+			return err
 		}
 		return s.dispatchInference(ctx, req)
 
@@ -289,8 +541,9 @@ func (s *session) handleFrame(ctx context.Context, frame []byte) error {
 			return fmt.Errorf("decode cancel_request: %w", err)
 		}
 		s.mu.Lock()
-		if fn := s.active[cancelReq.RequestID]; fn != nil {
-			fn()
+		if active := s.active[cancelReq.RequestID]; active != nil {
+			active.deliveredBytes = cancelReq.DeliveredOutputBytes
+			active.cancel()
 		}
 		s.mu.Unlock()
 		return nil
@@ -309,10 +562,155 @@ func (s *session) handleFrame(ctx context.Context, frame []byte) error {
 		go s.drain()
 		return nil
 
+	case "aead_rekey_request":
+		return s.handleAEADRekeyRequest(frame)
+
+	case "aead_rekey_commit":
+		return s.handleAEADRekeyCommit(frame)
+
 	default:
 		// Ignore unknown control frames for forward compatibility.
 		return nil
 	}
+}
+
+func (s *session) decodeInferenceRequest(frame []byte) (InferenceRequest, error) {
+	var req InferenceRequest
+	if err := json.Unmarshal(frame, &req); err != nil {
+		return InferenceRequest{}, fmt.Errorf("decode inference_request: %w", err)
+	}
+	if !s.encrypted {
+		return req, nil
+	}
+	if !req.Encrypted || req.Enc == nil {
+		return InferenceRequest{}, errors.New("received plaintext inference_request on encrypted session")
+	}
+	if req.Enc.Seq < s.nextC2P {
+		return InferenceRequest{}, fmt.Errorf("replayed inference_request seq %d < %d", req.Enc.Seq, s.nextC2P)
+	}
+	aad := s.frameAAD("inference_request", "c2p", req.RequestID, req.Stream, req.Enc.Seq)
+	plaintext, err := openPillarBFrame(s.keys.C2PKey, s.keys.C2PNonceBase, s.keys.KeyID, req.Enc.Seq, aad, *req.Enc)
+	if err != nil {
+		return InferenceRequest{}, fmt.Errorf("decrypt inference_request %s: %w", req.RequestID, err)
+	}
+	s.nextC2P = req.Enc.Seq + 1
+
+	var inner struct {
+		Body            string `json:"body"`
+		MaxOutputTokens *int   `json:"max_output_tokens,omitempty"`
+		BodyEncoding    string `json:"body_encoding,omitempty"`
+		ConversationKey string `json:"conversation_key,omitempty"`
+		ServedModelID   string `json:"served_model_id,omitempty"`
+	}
+	if err := json.Unmarshal(plaintext, &inner); err != nil {
+		return InferenceRequest{}, fmt.Errorf("decode decrypted inference_request: %w", err)
+	}
+	req.Body = inner.Body
+	req.MaxOutputTokens = inner.MaxOutputTokens
+	req.BodyEncoding = inner.BodyEncoding
+	req.ConversationKey = inner.ConversationKey
+	if inner.ServedModelID != "" {
+		req.ServedModelID = inner.ServedModelID
+	}
+	return req, nil
+}
+
+func (s *session) handleAEADRekeyRequest(frame []byte) error {
+	if !s.encrypted {
+		return nil
+	}
+	var req AEADRekeyRequest
+	if err := json.Unmarshal(frame, &req); err != nil {
+		return fmt.Errorf("decode aead_rekey_request: %w", err)
+	}
+	if req.Version != 1 || req.AssignedID != s.assignedID || req.OldKID != s.keys.KeyID {
+		return fmt.Errorf("invalid aead_rekey_request binding")
+	}
+	coordPub, _, err := parseX25519PublicKey(req.CoordinatorECDHPublicKey)
+	if err != nil {
+		return fmt.Errorf("parse rekey coordinator public key: %w", err)
+	}
+	priv, pub, err := newX25519Keypair()
+	if err != nil {
+		return err
+	}
+	nextKeys, err := derivePillarBKeys(priv, coordPub, s.client.cfg.Hello.ProviderID, s.assignedID, req.SelectedAEAD)
+	if err != nil {
+		return fmt.Errorf("derive rekey keys: %w", err)
+	}
+	pubB64 := base64.RawURLEncoding.EncodeToString(pub)
+	s.rekey = &pendingRekey{
+		id:          req.RekeyID,
+		oldKID:      req.OldKID,
+		coordPub:    req.CoordinatorECDHPublicKey,
+		providerPub: pubB64,
+		selected:    req.SelectedAEAD,
+		expiresAt:   req.ExpiresAt,
+		next:        nextKeys,
+	}
+	return s.send(AEADRekeyResponse{
+		Type:                  "aead_rekey_response",
+		Version:               1,
+		RekeyID:               req.RekeyID,
+		AssignedID:            s.assignedID,
+		OldKID:                req.OldKID,
+		NewKID:                nextKeys.KeyID,
+		ProviderECDHPublicKey: pubB64,
+	})
+}
+
+func (s *session) handleAEADRekeyCommit(frame []byte) error {
+	if !s.encrypted || s.rekey == nil {
+		return errors.New("unexpected aead_rekey_commit without active rekey")
+	}
+	var commit AEADRekeyConfirmation
+	if err := json.Unmarshal(frame, &commit); err != nil {
+		return fmt.Errorf("decode aead_rekey_commit: %w", err)
+	}
+	pending := s.rekey
+	if !commit.Encrypted || commit.Version != 1 || commit.RekeyID != pending.id || commit.AssignedID != s.assignedID ||
+		commit.OldKID != pending.oldKID || commit.NewKID != pending.next.KeyID {
+		return errors.New("invalid aead_rekey_commit binding")
+	}
+	aad := s.frameAAD("aead_rekey_commit", "c2p", pending.id, false, 0)
+	plaintext, err := openPillarBFrame(pending.next.C2PKey, pending.next.C2PNonceBase, pending.next.KeyID, 0, aad, commit.Enc)
+	if err != nil {
+		return fmt.Errorf("open aead_rekey_commit: %w", err)
+	}
+	var proof AEADRekeyProof
+	if err := json.Unmarshal(plaintext, &proof); err != nil {
+		return fmt.Errorf("decode aead_rekey_proof: %w", err)
+	}
+	if proof.Type != "aead_rekey_proof" || proof.RekeyID != pending.id || proof.ProviderID != s.client.cfg.Hello.ProviderID ||
+		proof.AssignedID != s.assignedID || proof.OldKID != pending.oldKID || proof.NewKID != pending.next.KeyID ||
+		proof.ProviderECDHPublicKey != pending.providerPub || proof.CoordinatorECDHPublicKey != pending.coordPub {
+		return errors.New("aead_rekey_proof mismatch")
+	}
+
+	s.sealMu.Lock()
+	defer s.sealMu.Unlock()
+	committedAAD := s.frameAAD("aead_rekey_committed", "p2c", pending.id, false, 0)
+	enc, err := sealPillarBFrame(pending.next.P2CKey, pending.next.P2CNonceBase, pending.next.KeyID, 0, committedAAD, plaintext)
+	if err != nil {
+		return fmt.Errorf("seal aead_rekey_committed: %w", err)
+	}
+	if err := s.send(AEADRekeyConfirmation{
+		Type:       "aead_rekey_committed",
+		Version:    1,
+		RekeyID:    pending.id,
+		AssignedID: s.assignedID,
+		OldKID:     pending.oldKID,
+		NewKID:     pending.next.KeyID,
+		Encrypted:  true,
+		Enc:        enc,
+	}); err != nil {
+		return err
+	}
+	s.keys = pending.next
+	s.nextP2C = 1
+	s.nextC2P = 1
+	s.rekey = nil
+	return nil
 }
 
 func (s *session) handlePreflight(pre PreflightRequest) error {
@@ -366,7 +764,7 @@ func (s *session) dispatchInference(ctx context.Context, req InferenceRequest) e
 	s.mu.Lock()
 	if s.draining || len(s.active) >= maxConc || s.active[req.RequestID] != nil {
 		s.mu.Unlock()
-		return s.send(InferenceResponseEnd{
+		return s.sendEnd(req, InferenceResponseEnd{
 			Type:                  "inference_response_end",
 			RequestID:             req.RequestID,
 			Status:                "error_queue_full",
@@ -374,8 +772,19 @@ func (s *session) dispatchInference(ctx context.Context, req InferenceRequest) e
 			TerminalStateTSUnixMS: time.Now().UnixMilli(),
 		})
 	}
+	if req.BodyEncoding != "" {
+		s.mu.Unlock()
+		return s.sendEnd(req, InferenceResponseEnd{
+			Type:                  "inference_response_end",
+			RequestID:             req.RequestID,
+			Status:                "error_internal",
+			Error:                 "unsupported body encoding",
+			TerminalStateTSUnixMS: time.Now().UnixMilli(),
+		})
+	}
 	reqCtx, cancel := context.WithCancel(ctx)
-	s.active[req.RequestID] = cancel
+	activeReq := &activeRequest{cancel: cancel}
+	s.active[req.RequestID] = activeReq
 	s.wg.Add(1)
 	s.mu.Unlock()
 
@@ -383,7 +792,7 @@ func (s *session) dispatchInference(ctx context.Context, req InferenceRequest) e
 		defer s.wg.Done()
 		defer cancel()
 		started := time.Now()
-		end := s.executeInference(reqCtx, req)
+		end := s.executeInference(reqCtx, req, activeReq)
 		s.mu.Lock()
 		delete(s.active, req.RequestID)
 		if end.Status == "complete" {
@@ -391,24 +800,31 @@ func (s *session) dispatchInference(ctx context.Context, req InferenceRequest) e
 			s.busy += time.Since(started)
 		}
 		s.mu.Unlock()
-		if err := s.send(end); err != nil {
+		if err := s.sendEnd(req, end); err != nil {
 			s.client.log.Printf("send inference_response_end %s: %v", req.RequestID, err)
 		}
 	}()
 	return nil
 }
 
-func (s *session) executeInference(ctx context.Context, req InferenceRequest) InferenceResponseEnd {
+func (s *session) executeInference(ctx context.Context, req InferenceRequest, active *activeRequest) InferenceResponseEnd {
 	chunksSent := 0
 	sendChunk := func(data string) error {
-		frame := InferenceResponseChunk{
+		seq := chunksSent
+		chunksSent++
+		if s.encrypted {
+			return s.sealAndSend("inference_response_chunk", req, map[string]any{
+				"type": "inference_response_chunk_plaintext",
+				"seq":  seq,
+				"data": data,
+			})
+		}
+		return s.send(InferenceResponseChunk{
 			Type:      "inference_response_chunk",
 			RequestID: req.RequestID,
-			Seq:       chunksSent,
+			Seq:       seq,
 			Data:      data,
-		}
-		chunksSent++
-		return s.send(frame)
+		})
 	}
 
 	var onChunk func(llamaserver.StreamChunk) error
@@ -438,6 +854,14 @@ func (s *session) executeInference(ctx context.Context, req InferenceRequest) In
 		case ctx.Err() != nil:
 			end.Status = "cancelled"
 			end.Error = ""
+			s.mu.Lock()
+			deliveredBytes := active.deliveredBytes
+			s.mu.Unlock()
+			if req.Stream && deliveredBytes > 0 && result != nil {
+				if prefix := result.DeliveredPrefix(deliveredBytes); prefix != nil {
+					s.attachSettlement(&req, &end, prefix, "buyer_cancel")
+				}
+			}
 		case errors.Is(err, llamaserver.ErrContextExceeded):
 			end.Status = "error_context_exceeded"
 		case errors.Is(err, llamaserver.ErrServerLoading):
@@ -476,15 +900,73 @@ func (s *session) executeInference(ctx context.Context, req InferenceRequest) In
 		s.mu.Unlock()
 	}
 
-	usageRaw, _ := json.Marshal(result.Usage)
-	return InferenceResponseEnd{
+	end := InferenceResponseEnd{
 		Type:                  "inference_response_end",
 		RequestID:             req.RequestID,
 		Status:                "complete",
 		ChunksSent:            chunksSent,
-		Usage:                 usageRaw,
 		TerminalStateTSUnixMS: time.Now().UnixMilli(),
 	}
+	s.attachSettlement(&req, &end, result, "normal_done")
+	return end
+}
+
+func (s *session) attachSettlement(req *InferenceRequest, end *InferenceResponseEnd, res *llamaserver.ChatResult, terminalState string) {
+	if res == nil {
+		return
+	}
+	usageRaw, _ := json.Marshal(res.Usage)
+	end.Usage = usageRaw
+	if !receiptAuthorized(s.client.cfg.ReceiptKey, req.Settlement, req.RequestID, s.client.cfg.Hello) {
+		return
+	}
+	receipt, err := signSettlementReceipt(s.client.cfg.ReceiptKey, req.Settlement, req.Settlement.ExpectedCatalogModelHash, res, terminalState, end.TerminalStateTSUnixMS)
+	if err != nil {
+		s.client.log.Printf("sign settlement receipt %s: %v", req.RequestID, err)
+		return
+	}
+	end.Receipt = receipt
+	end.ReceiptPendingDeadlineSeconds = req.Settlement.PendingDeadlineSeconds
+	end.LateReceiptSettlement = "not_settled"
+}
+
+func (s *session) sendEnd(req InferenceRequest, end InferenceResponseEnd) error {
+	if !s.encrypted {
+		return s.send(end)
+	}
+	return s.sealAndSend("inference_response_end", req, end)
+}
+
+func (s *session) frameAAD(frameType, direction, requestID string, stream bool, seq uint64) aeadFrameAAD {
+	return aeadFrameAAD{
+		Type:       frameType,
+		Direction:  direction,
+		RequestID:  requestID,
+		Stream:     stream,
+		ProviderID: s.client.cfg.Hello.ProviderID,
+		AssignedID: s.assignedID,
+		Seq:        seq,
+	}
+}
+
+func (s *session) sealAndSend(frameType string, req InferenceRequest, payload any) error {
+	plaintext, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	s.sealMu.Lock()
+	defer s.sealMu.Unlock()
+	enc, err := sealPillarBFrame(s.keys.P2CKey, s.keys.P2CNonceBase, s.keys.KeyID, s.nextP2C, s.frameAAD(frameType, "p2c", req.RequestID, req.Stream, s.nextP2C), plaintext)
+	if err != nil {
+		return err
+	}
+	s.nextP2C++
+	return s.send(map[string]any{
+		"type":       frameType,
+		"request_id": req.RequestID,
+		"encrypted":  true,
+		"enc":        enc,
+	})
 }
 
 func (s *session) sendReady() error {
@@ -532,6 +1014,8 @@ func (s *session) sendHeartbeat() error {
 		Type:                    "heartbeat",
 		Status:                  status,
 		ModelID:                 h.ModelID,
+		ModelHash:               h.ModelHash,
+		ModelHashAlgorithm:      h.ModelHashAlgorithm,
 		ModelParamsB:            h.ModelParamsB,
 		RAMGB:                   h.RAMGB,
 		MaxContextTokens:        h.MaxContextTokens,
@@ -555,6 +1039,10 @@ func (s *session) send(v any) error {
 	if err != nil {
 		return err
 	}
+	return s.writeText(raw)
+}
+
+func (s *session) writeText(raw []byte) error {
 	return s.writeFrame(gobwas.NewTextFrame(bytes.Clone(raw)))
 }
 

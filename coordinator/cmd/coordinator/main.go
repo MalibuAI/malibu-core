@@ -881,6 +881,7 @@ func runCoordinator() (exitCode int) {
 		// provider connecting over ws benefits from freshness, not just new
 		// registrants.
 		wsOpts = append(wsOpts, providerws.WithHardwareProfileRefresher(onboardingStore))
+		wsOpts = append(wsOpts, providerws.WithVerifiedHardwareProfileChecker(onboardingStore))
 		wsOpts = append(wsOpts, providerws.WithAutoupdateOutcomeSink(onboardingStore))
 		wsOpts = append(wsOpts, providerws.WithSupervisorEventSink(onboardingStore))
 	}

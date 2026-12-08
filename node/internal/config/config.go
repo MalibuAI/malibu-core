@@ -36,23 +36,32 @@ type GPUTelemetryConfig struct {
 
 // Config is the runtime configuration for malibu-node.
 type Config struct {
-	CoordinatorURL     string             `yaml:"coordinator_url"`
-	ProviderID         string             `yaml:"provider_id"`
-	ProviderToken      string             `yaml:"provider_token"`
-	CompatibilitySetID string             `yaml:"compatibility_set_id"`
-	BinaryVersion      string             `yaml:"binary_version"`
-	InviteCode         string             `yaml:"invite_code"`
-	Backend           string             `yaml:"backend"`
-	LlamaServerURL    string             `yaml:"llama_server_url"`
-	MLXUDSPath        string             `yaml:"mlx_uds_path"`
-	ModelID            string             `yaml:"model_id"`
-	ModelHash          string             `yaml:"model_hash"`
-	ModelHashAlgorithm string             `yaml:"model_hash_algorithm"`
-	ModelParamsB       float64            `yaml:"model_params_b"`
-	MaxContextTokens  int                `yaml:"max_context_tokens"`
-	MaxConcurrency    int                `yaml:"max_concurrency"`
-	HeartbeatInterval time.Duration      `yaml:"heartbeat_interval"`
-	GPUTelemetry      GPUTelemetryConfig `yaml:"gpu_telemetry"`
+	CoordinatorURL         string             `yaml:"coordinator_url"`
+	ProviderID             string             `yaml:"provider_id"`
+	ProviderToken          string             `yaml:"provider_token"`
+	ReceiptKey             string             `yaml:"receipt_key"`
+	ReceiptKeyFile         string             `yaml:"receipt_key_file"`
+	IdentityKey            string             `yaml:"identity_key"`
+	IdentityKeyFile        string             `yaml:"identity_key_file"`
+	CompatibilitySetID     string             `yaml:"compatibility_set_id"`
+	BinaryVersion          string             `yaml:"binary_version"`
+	InviteCode             string             `yaml:"invite_code"`
+	Backend                string             `yaml:"backend"`
+	LlamaServerURL         string             `yaml:"llama_server_url"`
+	MLXUDSPath             string             `yaml:"mlx_uds_path"`
+	ModelID                string             `yaml:"model_id"`
+	ModelHash              string             `yaml:"model_hash"`
+	ModelHashAlgorithm     string             `yaml:"model_hash_algorithm"`
+	ModelParamsB           float64            `yaml:"model_params_b"`
+	MaxContextTokens       int                `yaml:"max_context_tokens"`
+	MaxConcurrency         int                `yaml:"max_concurrency"`
+	HeartbeatInterval      time.Duration      `yaml:"heartbeat_interval"`
+	CatalogReleaseID       string             `yaml:"catalog_release_id"`
+	CatalogPolicyVersion   string             `yaml:"catalog_policy_version"`
+	CandidateCatalogSHA256 string             `yaml:"catalog_candidate_sha256"`
+	CatalogSignerKeyID     string             `yaml:"catalog_signer_key_id"`
+	CandidateRowIdentity   string             `yaml:"catalog_row_identity"`
+	GPUTelemetry           GPUTelemetryConfig `yaml:"gpu_telemetry"`
 }
 
 // Default returns a Config populated with safe defaults.
@@ -126,6 +135,18 @@ func applyEnv(cfg *Config, lookup func(string) (string, bool)) error {
 	if v, ok := lookup("MALIBU_PROVIDER_TOKEN"); ok && strings.TrimSpace(v) != "" {
 		cfg.ProviderToken = strings.TrimSpace(v)
 	}
+	if v, ok := lookup("MALIBU_RECEIPT_KEY"); ok && strings.TrimSpace(v) != "" {
+		cfg.ReceiptKey = strings.TrimSpace(v)
+	}
+	if v, ok := lookup("MALIBU_RECEIPT_KEY_FILE"); ok && strings.TrimSpace(v) != "" {
+		cfg.ReceiptKeyFile = strings.TrimSpace(v)
+	}
+	if v, ok := lookup("MALIBU_IDENTITY_KEY"); ok && strings.TrimSpace(v) != "" {
+		cfg.IdentityKey = strings.TrimSpace(v)
+	}
+	if v, ok := lookup("MALIBU_IDENTITY_KEY_FILE"); ok && strings.TrimSpace(v) != "" {
+		cfg.IdentityKeyFile = strings.TrimSpace(v)
+	}
 	if v, ok := lookup("MALIBU_COMPATIBILITY_SET_ID"); ok && strings.TrimSpace(v) != "" {
 		cfg.CompatibilitySetID = strings.TrimSpace(v)
 	}
@@ -191,6 +212,21 @@ func applyEnv(cfg *Config, lookup func(string) (string, bool)) error {
 	if v, ok := lookup("MALIBU_NVIDIA_SMI_PATH"); ok && strings.TrimSpace(v) != "" {
 		cfg.GPUTelemetry.NvidiaSMIPath = strings.TrimSpace(v)
 	}
+	if v, ok := lookup("MALIBU_CATALOG_RELEASE_ID"); ok && strings.TrimSpace(v) != "" {
+		cfg.CatalogReleaseID = strings.TrimSpace(v)
+	}
+	if v, ok := lookup("MALIBU_CATALOG_POLICY_VERSION"); ok && strings.TrimSpace(v) != "" {
+		cfg.CatalogPolicyVersion = strings.TrimSpace(v)
+	}
+	if v, ok := lookup("MALIBU_CATALOG_CANDIDATE_SHA256"); ok && strings.TrimSpace(v) != "" {
+		cfg.CandidateCatalogSHA256 = strings.TrimSpace(v)
+	}
+	if v, ok := lookup("MALIBU_CATALOG_SIGNER_KEY_ID"); ok && strings.TrimSpace(v) != "" {
+		cfg.CatalogSignerKeyID = strings.TrimSpace(v)
+	}
+	if v, ok := lookup("MALIBU_CATALOG_ROW_IDENTITY"); ok && strings.TrimSpace(v) != "" {
+		cfg.CandidateRowIdentity = strings.TrimSpace(v)
+	}
 	return nil
 }
 
@@ -198,6 +234,10 @@ func normalize(cfg *Config) {
 	cfg.CoordinatorURL = strings.TrimRight(strings.TrimSpace(cfg.CoordinatorURL), "/")
 	cfg.ProviderID = strings.TrimSpace(cfg.ProviderID)
 	cfg.ProviderToken = strings.TrimSpace(cfg.ProviderToken)
+	cfg.ReceiptKey = strings.TrimSpace(cfg.ReceiptKey)
+	cfg.ReceiptKeyFile = strings.TrimSpace(cfg.ReceiptKeyFile)
+	cfg.IdentityKey = strings.TrimSpace(cfg.IdentityKey)
+	cfg.IdentityKeyFile = strings.TrimSpace(cfg.IdentityKeyFile)
 	cfg.CompatibilitySetID = strings.TrimSpace(cfg.CompatibilitySetID)
 	cfg.BinaryVersion = strings.TrimSpace(cfg.BinaryVersion)
 	cfg.InviteCode = strings.TrimSpace(cfg.InviteCode)
@@ -207,6 +247,14 @@ func normalize(cfg *Config) {
 	cfg.ModelID = strings.TrimSpace(cfg.ModelID)
 	cfg.ModelHash = strings.ToLower(strings.TrimSpace(cfg.ModelHash))
 	cfg.ModelHashAlgorithm = strings.TrimSpace(cfg.ModelHashAlgorithm)
+	if cfg.Backend == BackendLlamaServer && cfg.ModelHash != "" && cfg.ModelHashAlgorithm == "" {
+		cfg.ModelHashAlgorithm = "macprovider.gguf-file.v1"
+	}
+	cfg.CatalogReleaseID = strings.TrimSpace(cfg.CatalogReleaseID)
+	cfg.CatalogPolicyVersion = strings.TrimSpace(cfg.CatalogPolicyVersion)
+	cfg.CandidateCatalogSHA256 = strings.ToLower(strings.TrimSpace(cfg.CandidateCatalogSHA256))
+	cfg.CatalogSignerKeyID = strings.TrimSpace(cfg.CatalogSignerKeyID)
+	cfg.CandidateRowIdentity = strings.ToLower(strings.TrimSpace(cfg.CandidateRowIdentity))
 	if cfg.GPUTelemetry.NvidiaSMIPath == "" {
 		cfg.GPUTelemetry.NvidiaSMIPath = DefaultNvidiaSMIPath
 	}
@@ -266,7 +314,44 @@ func (c Config) Validate() error {
 	if c.ModelParamsB < 0 {
 		return fmt.Errorf("model_params_b must be >= 0, got %v", c.ModelParamsB)
 	}
+	if strings.TrimSpace(c.ReceiptKey) != "" {
+		if _, err := ParseEd25519PrivateKey(c.ReceiptKey); err != nil {
+			return fmt.Errorf("invalid receipt_key: %w", err)
+		}
+	}
+	if strings.TrimSpace(c.IdentityKey) != "" {
+		if _, err := ParseEd25519PrivateKey(c.IdentityKey); err != nil {
+			return fmt.Errorf("invalid identity_key: %w", err)
+		}
+	}
+	catalogFields := 0
+	for _, v := range []string{
+		c.CatalogReleaseID,
+		c.CatalogPolicyVersion,
+		c.CandidateCatalogSHA256,
+		c.CatalogSignerKeyID,
+		c.CandidateRowIdentity,
+	} {
+		if strings.TrimSpace(v) != "" {
+			catalogFields++
+		}
+	}
+	if catalogFields > 0 && catalogFields < 5 {
+		return errors.New("catalog_release_id, catalog_policy_version, catalog_candidate_sha256, catalog_signer_key_id, and catalog_row_identity must all be set together or all omitted")
+	}
 	return nil
+}
+
+// CatalogEnvelope returns the complete 5-field catalog admission envelope if set.
+func (c Config) CatalogEnvelope() (releaseID, policyVersion, candidateSHA256, signerKeyID, rowIdentity string, ok bool) {
+	if strings.TrimSpace(c.CatalogReleaseID) == "" ||
+		strings.TrimSpace(c.CatalogPolicyVersion) == "" ||
+		strings.TrimSpace(c.CandidateCatalogSHA256) == "" ||
+		strings.TrimSpace(c.CatalogSignerKeyID) == "" ||
+		strings.TrimSpace(c.CandidateRowIdentity) == "" {
+		return "", "", "", "", "", false
+	}
+	return c.CatalogReleaseID, c.CatalogPolicyVersion, c.CandidateCatalogSHA256, c.CatalogSignerKeyID, c.CandidateRowIdentity, true
 }
 
 // RuntimeSource returns the coordinator runtime_source identifier for this backend.

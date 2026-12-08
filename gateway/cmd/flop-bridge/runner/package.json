@@ -1,0 +1,19 @@
+{
+  "name": "@macprovider/flop-bridge-runner",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Isolated @flop-labs/sdk direct-session runner for Malibu Gateway FLOP bridge",
+  "type": "module",
+  "scripts": {
+    "test": "node --test runner_test.mjs"
+  },
+  "dependencies": {
+    "@flop-labs/sdk": "^0.16.0",
+    "@polkadot/api": "^16.4.0",
+    "@polkadot/keyring": "^13.5.0",
+    "@polkadot/util-crypto": "^13.5.0"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

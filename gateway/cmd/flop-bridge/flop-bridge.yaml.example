@@ -1,0 +1,68 @@
+# Example configuration for macprovider flop-bridge (OpenAI upstream bridge
+# to FLOP Network decentralized P2P compute sessions).
+#
+# Never commit real API keys, wallet URIs, keystores, passwords, or private IPs.
+listen: 127.0.0.1:8790
+api_key: env:FLOP_BRIDGE_API_KEY
+network: testnet
+rpc_url: wss://testnet.flop.network
+
+wallet:
+  # Set exactly one of wallet.uri OR (wallet.keystore_path + wallet.keystore_password).
+  uri: env:FLOP_BUYER_URI
+  # keystore_path: /etc/macprovider/flop-buyer-keystore.json
+  # keystore_password: env:FLOP_KEYSTORE_PASSWORD
+
+picker:
+  enabled: true
+  url: https://flop.tensormesh.app/api/pick
+  timeout_s: 8
+
+catalog:
+  enabled: true
+  url: https://flop-catalog.firstset.xyz/v1/snapshot.json
+  cache_ttl_s: 60
+  timeout_s: 10
+  min_settled: 3
+  require_zero_slashes: true
+  max_offer_probes: 6
+
+# Optional SS58 addresses to exclude (e.g., your own miners).
+# Supports both inline addresses and a comment-capable file list.
+excluded_miners: []
+# excluded_miners_file: /etc/macprovider/flop-excluded-miners.txt
+
+static_miners: []
+# - miner: <miner-ss58-address>
+#   endpoint: https://miner.example.invalid
+#   models:
+#     - qwen/qwen3-14b
+
+session:
+  via: auto
+  escrow_flop: 5.0
+  max_escrow_flop: 10.0
+  balance_floor_flop: 50.0
+  max_fee_multiplier: 1.5
+  max_tokens: 2048
+  timeout_s: 110
+  offer_probe_timeout_s: 4
+  bad_miner_ttl_s: 3600
+  max_attempts: 2
+  max_queue_depth: 8
+
+models:
+  - id: Qwen/Qwen3-14B
+    upstream_id: qwen/qwen3-14b
+    max_tokens: 4096
+  - id: Qwen/Qwen3-8B
+    upstream_id: qwen/qwen3-8b
+    max_tokens: 4096
+  - id: Qwen/Qwen3-32B-FP8
+    upstream_id: qwen/qwen3-32b-fp8
+    max_tokens: 4096
+
+runner:
+  node_binary: node
+  # script_path: /opt/macprovider/flop-bridge/runner/session_runner.mjs
+  allow_loopback_miners: false

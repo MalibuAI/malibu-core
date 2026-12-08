@@ -267,3 +267,44 @@ cors:
 #       reasoning: true
 #       tools: true
 #       response_format: true
+#
+#   # Example: route to FLOP Network decentralized NVIDIA miners via local
+#   # gateway/cmd/flop-bridge (requires per-model entries in coordinator rewards.rate_card).
+#   #   - id: Qwen/Qwen3-14B
+#   #     upstream_id: qwen/qwen3-14b
+#   #     owned_by: Qwen
+#   #     max_output_tokens: 4096
+#   #     context_window: 40960
+#   #     reasoning: true
+#   #     tools: true
+#   #     response_format: true
+#   #     upstreams:
+#   #       - base_url: http://127.0.0.1:8790
+#   #         api_key: env:FLOP_BRIDGE_API_KEY
+#   #         upstream_id: qwen/qwen3-14b
+#   #         header_timeout_s: 120
+#   #   - id: Qwen/Qwen3-8B
+#   #     upstream_id: qwen/qwen3-8b
+#   #     owned_by: Qwen
+#   #     allow_spillover: true
+#   #     max_output_tokens: 4096
+#   #     context_window: 40960
+#   #     reasoning: true
+#   #     tools: true
+#   #     upstreams:
+#   #       - base_url: http://127.0.0.1:8790
+#   #         api_key: env:FLOP_BRIDGE_API_KEY
+#   #         upstream_id: qwen/qwen3-8b
+#   #         header_timeout_s: 120
+#   #   - id: Qwen/Qwen3-32B-FP8
+#   #     upstream_id: qwen/qwen3-32b-fp8
+#   #     owned_by: Qwen
+#   #     max_output_tokens: 4096
+#   #     context_window: 40960
+#   #     reasoning: true
+#   #     tools: true
+#   #     upstreams:
+#   #       - base_url: http://127.0.0.1:8790
+#   #         api_key: env:FLOP_BRIDGE_API_KEY
+#   #         upstream_id: qwen/qwen3-32b-fp8
+#   #         header_timeout_s: 150

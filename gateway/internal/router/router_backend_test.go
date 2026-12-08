@@ -18,6 +18,7 @@ import (
 
 	"github.com/augstar/macprovider-gateway/internal/auth"
 	"github.com/augstar/macprovider-gateway/internal/config"
+	"github.com/augstar/macprovider-gateway/internal/flopbridge"
 	"github.com/augstar/macprovider-gateway/internal/settlement/journal"
 	"github.com/augstar/macprovider-gateway/internal/storage"
 	"github.com/augstar/macprovider-gateway/internal/storage/sqlite"
@@ -2922,5 +2923,224 @@ func TestRouterBackendPhaseBAuditRound2ExpiredUpCtxAndStrict200(t *testing.T) {
 		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "from-fallback-r2") {
 			t.Fatalf("LOW-1 primary %s expected transparent failover to fallback 200, got %d %s", code, rec.Code, rec.Body.String())
 		}
+	}
+}
+
+type flopMockRunner struct {
+	mu    sync.Mutex
+	calls []flopbridge.SessionRequest
+}
+
+func (f *flopMockRunner) RunDirectSession(ctx context.Context, req flopbridge.SessionRequest) (flopbridge.SessionResult, error) {
+	f.mu.Lock()
+	f.calls = append(f.calls, req)
+	f.mu.Unlock()
+	return flopbridge.SessionResult{
+		Reply:            "flop-reply:" + req.Candidate.Model,
+		FinishReason:     "stop",
+		PromptTokens:     22,
+		CompletionTokens: 6,
+	}, nil
+}
+
+func TestRouterBackend_FLOPBridgeEndToEnd(t *testing.T) {
+	var pub14, pub8, pub32 [32]byte
+	for i := 0; i < 32; i++ {
+		pub14[i] = byte(10 + i)
+		pub8[i] = byte(50 + i)
+		pub32[i] = byte(90 + i)
+	}
+	miner14, err := flopbridge.EncodeSS58(42, pub14)
+	if err != nil {
+		t.Fatal(err)
+	}
+	miner8, err := flopbridge.EncodeSS58(42, pub8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	miner32, err := flopbridge.EncodeSS58(42, pub32)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	offerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"offer":          map[string]any{"minEscrow": "5000000000000000000"},
+			"minerSignature": "0x01",
+		})
+	}))
+	defer offerSrv.Close()
+
+	catalogSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"miners": []map[string]any{
+				{
+					"account":     miner14,
+					"status":      "ok",
+					"active":      true,
+					"keyBinding":  map[string]any{"status": "bound"},
+					"model":       "qwen/qwen3-14b",
+					"minEscrow":   "5000000000000000000",
+					"uptime":      map[string]any{"ready24h": 1.0},
+					"reliability": map[string]any{"settled": 90, "slashes": 0},
+					"endpoints":   []map[string]any{{"origin": offerSrv.URL, "status": "ok"}},
+				},
+				{
+					"account":     miner8,
+					"status":      "ok",
+					"active":      true,
+					"keyBinding":  map[string]any{"status": "bound"},
+					"model":       "qwen/qwen3-8b",
+					"minEscrow":   "5000000000000000000",
+					"uptime":      map[string]any{"ready24h": 1.0},
+					"reliability": map[string]any{"settled": 85, "slashes": 0},
+					"endpoints":   []map[string]any{{"origin": offerSrv.URL, "status": "ok"}},
+				},
+				{
+					"account":     miner32,
+					"status":      "ok",
+					"active":      true,
+					"keyBinding":  map[string]any{"status": "bound"},
+					"model":       "qwen/qwen3-32b-fp8",
+					"minEscrow":   "5000000000000000000",
+					"uptime":      map[string]any{"ready24h": 1.0},
+					"reliability": map[string]any{"settled": 40, "slashes": 0},
+					"endpoints":   []map[string]any{{"origin": offerSrv.URL, "status": "ok"}},
+				},
+			},
+		})
+	}))
+	defer catalogSrv.Close()
+
+	bridgeCfg := flopbridge.DefaultConfig()
+	bridgeCfg.APIKey = "flop-bridge-secret"
+	bridgeCfg.Network = "local"
+	bridgeCfg.RPCURL = "ws://127.0.0.1:9944"
+	bridgeCfg.Wallet = flopbridge.WalletConfig{URI: "//Alice"}
+	bridgeCfg.Runner.AllowLoopbackMiners = true
+	pickerFalse := false
+	bridgeCfg.Picker = flopbridge.PickerConfig{Enabled: &pickerFalse}
+	bridgeCfg.Catalog.URL = catalogSrv.URL
+	bridgeCfg.Catalog.TimeoutSeconds = 5
+
+	mockRunner := &flopMockRunner{}
+	bridgeHandler, err := flopbridge.NewServer(bridgeCfg, mockRunner, flopbridge.NewSafeHTTPClient(5*time.Second, true), nil)
+	if err != nil {
+		t.Fatalf("flopbridge.NewServer: %v", err)
+	}
+	bridgeSrv := httptest.NewServer(bridgeHandler)
+	defer bridgeSrv.Close()
+
+	var closeMu sync.Mutex
+	var closes []map[string]any
+	coordSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			writeJSON(w, http.StatusOK, map[string]any{
+				"object": "list",
+				"data":   []any{map[string]any{"id": "Qwen/Qwen3-8B", "object": "model", "owned_by": "Qwen"}},
+			})
+		case "/internal/routing":
+			writeJSON(w, http.StatusOK, map[string]any{"sticky": map[string]any{"enabled": false, "ttl_seconds": 1800}})
+		case "/poolz":
+			writeJSON(w, http.StatusOK, map[string]any{"pool": []any{}})
+		case "/v1/chat/completions":
+			w.Header().Set("X-MacProvider-Settlement-No-Prior-Dispatch", "1")
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": map[string]any{"code": "no_providers", "message": "busy"}})
+		case "/internal/routed-billing/admit":
+			var reqBody map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&reqBody)
+			model, _ := reqBody["model"].(string)
+			writeJSON(w, http.StatusOK, routedBillingAdmitResponse{
+				HoldID:          "rh_flop_1",
+				AccountID:       "acct-flop-e2e",
+				RequestID:       "req-flop-1",
+				Model:           model,
+				NormalizedModel: strings.ToLower(model),
+				Funding:         "prepaid",
+				Day:             "2026-12-08",
+				BoundCredits:    500,
+			})
+		case "/internal/routed-billing/close":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			closeMu.Lock()
+			closes = append(closes, body)
+			closeMu.Unlock()
+			writeJSON(w, http.StatusOK, map[string]any{"gross_credits": 10})
+		default:
+			writeJSON(w, http.StatusOK, map[string]any{})
+		}
+	}))
+	defer coordSrv.Close()
+
+	h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(c *config.Config) {
+		testRouterBackendConfig(coordSrv.URL, bridgeSrv.URL)(c)
+		c.RouterBackend.APIKey = "flop-bridge-secret"
+		c.RouterBackend.TimeoutSeconds = 30
+		c.RouterBackend.Models = []config.RouterBackendModelConfig{
+			{
+				ID:              "Qwen/Qwen3-14B",
+				UpstreamID:      "qwen/qwen3-14b",
+				OwnedBy:         "Qwen",
+				MaxOutputTokens: 4096,
+				ContextWindow:   40960,
+				Reasoning:       true,
+				Tools:           true,
+			},
+			{
+				ID:              "Qwen/Qwen3-8B",
+				UpstreamID:      "qwen/qwen3-8b",
+				OwnedBy:         "Qwen",
+				AllowSpillover:  true,
+				MaxOutputTokens: 4096,
+				ContextWindow:   40960,
+				Reasoning:       true,
+				Tools:           true,
+			},
+			{
+				ID:              "Qwen/Qwen3-32B-FP8",
+				UpstreamID:      "qwen/qwen3-32b-fp8",
+				OwnedBy:         "Qwen",
+				MaxOutputTokens: 4096,
+				ContextWindow:   40960,
+				Upstreams: []config.RouterBackendUpstreamConfig{
+					{BaseURL: bridgeSrv.URL, APIKey: "flop-bridge-secret", UpstreamID: "qwen/qwen3-32b-fp8", HeaderTimeoutSeconds: 30},
+				},
+			},
+		}
+	})
+	key := createAccountAndKey(t, store, cfg, "acct-flop-e2e")
+
+	callChat := func(model string, stream bool) *httptest.ResponseRecorder {
+		payload := `{"model":"` + model + `","messages":[{"role":"user","content":"ping"}],"stream":` + map[bool]string{true: "true", false: "false"}[stream] + `}`
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(payload))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+key)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Direct FLOP-only model non-stream.
+	r14 := callChat("Qwen/Qwen3-14B", false)
+	if r14.Code != http.StatusOK || !strings.Contains(r14.Body.String(), "flop-reply:qwen/qwen3-14b") {
+		t.Fatalf("Qwen/Qwen3-14B expected 200 FLOP reply, got %d %s", r14.Code, r14.Body.String())
+	}
+	// 2. Hybrid model spills cleanly from busy Mac pool -> FLOP Network.
+	r8 := callChat("Qwen/Qwen3-8B", false)
+	if r8.Code != http.StatusOK || !strings.Contains(r8.Body.String(), "flop-reply:qwen/qwen3-8b") {
+		t.Fatalf("Qwen/Qwen3-8B spillover expected 200 FLOP reply, got %d %s", r8.Code, r8.Body.String())
+	}
+	// 3. Explicit upstreams[] + SSE stream.
+	r32 := callChat("Qwen/Qwen3-32B-FP8", true)
+	if r32.Code != http.StatusOK || !strings.Contains(r32.Body.String(), "flop-reply:qwen/qwen3-32b-fp8") || !strings.Contains(r32.Body.String(), "[DONE]") {
+		t.Fatalf("Qwen/Qwen3-32B-FP8 stream expected 200 SSE + [DONE], got %d %s", r32.Code, r32.Body.String())
+	}
+
+	closeMu.Lock()
+	defer closeMu.Unlock()
+	if len(closes) != 3 {
+		t.Fatalf("expected 3 routed billing settlements, got %d", len(closes))
 	}
 }

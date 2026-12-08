@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"syscall"
 	"unsafe"
 )
@@ -21,9 +22,10 @@ const (
 	sysLandlockAddRule       = 445
 	sysLandlockRestrictSelf  = 446
 
-	landlockRulePathBeneath = 1
+	landlockCreateRulesetVersion = 1 << 0
+	landlockRulePathBeneath      = 1
 
-	// Landlock ABI v1 filesystem access rights.
+	// Landlock ABI v1..v3 filesystem access rights.
 	landlockAccessFSExecute    uint64 = 1 << 0
 	landlockAccessFSWriteFile  uint64 = 1 << 1
 	landlockAccessFSReadFile   uint64 = 1 << 2
@@ -37,6 +39,8 @@ const (
 	landlockAccessFSMakeFifo   uint64 = 1 << 10
 	landlockAccessFSMakeBlock  uint64 = 1 << 11
 	landlockAccessFSMakeSym    uint64 = 1 << 12
+	landlockAccessFSRefer      uint64 = 1 << 13 // ABI v2
+	landlockAccessFSTruncate   uint64 = 1 << 14 // ABI v3
 
 	landlockAccessFSAllV1 = landlockAccessFSExecute |
 		landlockAccessFSWriteFile |
@@ -52,7 +56,9 @@ const (
 		landlockAccessFSMakeBlock |
 		landlockAccessFSMakeSym
 
-	landlockAccessFSReadOnly = landlockAccessFSReadFile | landlockAccessFSReadDir | landlockAccessFSExecute
+	// Read-only access without execute permission.
+	landlockAccessFSDirReadOnly  = landlockAccessFSReadFile | landlockAccessFSReadDir
+	landlockAccessFSFileReadOnly = landlockAccessFSReadFile
 )
 
 type landlockRulesetAttr struct {
@@ -65,20 +71,41 @@ type landlockPathBeneathAttr struct {
 	_             int32
 }
 
-// Enforce applies Linux Confined ZDR hardening to the current process:
+// Enforce applies Linux Confined ZDR hardening synchronously across ALL OS
+// threads in the Go process via syscall.AllThreadsSyscall6:
 //  1. PR_SET_DUMPABLE = 0 (blocks ptrace attach and core dumps of RAM plaintext)
-//  2. PR_SET_NO_NEW_PRIVS = 1 (required for unprivileged Landlock & seccomp)
-//  3. Landlock LSM ABI v1 ruleset granting ONLY read-only access to policy.ReadOnlyPaths
-//     and denying all persistent filesystem writes/creates/deletes.
+//  2. PR_SET_NO_NEW_PRIVS = 1 on every OS thread (required for unprivileged Landlock)
+//  3. Landlock LSM ABI v1..v3 ruleset (including REFER + TRUNCATE when supported)
+//     applied to every OS thread via AllThreadsSyscall6, granting ONLY read-only
+//     non-exec access to policy.ReadOnlyPaths and denying all filesystem mutations.
 func Enforce(policy Policy) error {
 	if _, _, errno := syscall.RawSyscall6(syscall.SYS_PRCTL, prSetDumpable, 0, 0, 0, 0, 0); errno != 0 {
 		return fmt.Errorf("confinement: prctl(PR_SET_DUMPABLE, 0): %w", errno)
 	}
-	if _, _, errno := syscall.RawSyscall6(syscall.SYS_PRCTL, prSetNoNewPrivs, 1, 0, 0, 0, 0); errno != 0 {
+	if _, _, errno := syscall.AllThreadsSyscall6(syscall.SYS_PRCTL, prSetNoNewPrivs, 1, 0, 0, 0, 0); errno != 0 {
 		return fmt.Errorf("confinement: prctl(PR_SET_NO_NEW_PRIVS, 1): %w", errno)
 	}
 
-	attr := landlockRulesetAttr{HandledAccessFS: landlockAccessFSAllV1}
+	abiVer, _, abiErr := syscall.Syscall(sysLandlockCreateRuleset, 0, 0, landlockCreateRulesetVersion)
+	if abiErr != 0 {
+		if errors.Is(abiErr, syscall.ENOSYS) || errors.Is(abiErr, syscall.EOPNOTSUPP) {
+			if policy.RequireLandlock {
+				return fmt.Errorf("%w: %v", ErrLandlockUnavailable, abiErr)
+			}
+			return nil
+		}
+		return fmt.Errorf("confinement: landlock ABI probe: %w", abiErr)
+	}
+
+	handledFS := landlockAccessFSAllV1
+	if abiVer >= 2 {
+		handledFS |= landlockAccessFSRefer
+	}
+	if abiVer >= 3 {
+		handledFS |= landlockAccessFSTruncate
+	}
+
+	attr := landlockRulesetAttr{HandledAccessFS: handledFS}
 	rulesetFD, _, errno := syscall.Syscall(
 		sysLandlockCreateRuleset,
 		uintptr(unsafe.Pointer(&attr)),
@@ -97,18 +124,22 @@ func Enforce(policy Policy) error {
 	defer syscall.Close(int(rulesetFD))
 
 	for _, p := range policy.ReadOnlyPaths {
-		f, err := os.OpenFile(p, syscall.O_RDONLY|syscall.O_CLOEXEC, 0)
+		cleaned := filepath.Clean(p)
+		if cleaned == "/" || cleaned == "." || !filepath.IsAbs(cleaned) {
+			return fmt.Errorf("confinement: invalid read-only path %q", p)
+		}
+		f, err := os.OpenFile(cleaned, syscall.O_RDONLY|syscall.O_CLOEXEC, 0)
 		if err != nil {
-			return fmt.Errorf("confinement: open read-only path %q: %w", p, err)
+			return fmt.Errorf("confinement: open read-only path %q: %w", cleaned, err)
 		}
 		info, statErr := f.Stat()
 		if statErr != nil {
 			_ = f.Close()
-			return fmt.Errorf("confinement: stat read-only path %q: %w", p, statErr)
+			return fmt.Errorf("confinement: stat read-only path %q: %w", cleaned, statErr)
 		}
-		allowed := landlockAccessFSReadFile | landlockAccessFSExecute
+		allowed := landlockAccessFSFileReadOnly
 		if info.IsDir() {
-			allowed = landlockAccessFSReadOnly
+			allowed = landlockAccessFSDirReadOnly
 		}
 		rule := landlockPathBeneathAttr{
 			AllowedAccess: allowed,
@@ -123,12 +154,12 @@ func Enforce(policy Policy) error {
 		)
 		_ = f.Close()
 		if addErr != 0 {
-			return fmt.Errorf("confinement: landlock_add_rule(%q): %w", p, addErr)
+			return fmt.Errorf("confinement: landlock_add_rule(%q): %w", cleaned, addErr)
 		}
 	}
 
-	if _, _, restrictErr := syscall.Syscall(sysLandlockRestrictSelf, rulesetFD, 0, 0); restrictErr != 0 {
-		return fmt.Errorf("confinement: landlock_restrict_self: %w", restrictErr)
+	if _, _, restrictErr := syscall.AllThreadsSyscall6(sysLandlockRestrictSelf, rulesetFD, 0, 0, 0, 0, 0); restrictErr != 0 {
+		return fmt.Errorf("confinement: landlock_restrict_self (all threads): %w", restrictErr)
 	}
 	return nil
 }

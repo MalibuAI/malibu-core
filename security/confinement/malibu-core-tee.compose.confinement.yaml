@@ -1,23 +1,29 @@
-# Confined ZDR Tier 1 (#13) — Docker Compose Confinement Overlay for malibu-core-tee
-#
-# Enforces Bastion-style OS confinement on the inference gateway and tee-router:
-#   - read_only: true rootfs (no persistent disk writes on root filesystem)
-#   - noexec,nosuid,nodev tmpfs only where strictly required
-#   - cap_drop: [ALL] + no-new-privileges:true
-#   - seccomp-BPF profile denying ptrace, process_vm_readv, mount, kexec, bpf
-#   - logging driver: none on ZDR inference containers (no container log persistence)
-#
+# Tier 1 Confined ZDR Docker Compose hardening overlay for Malibu TEE services.
 # Usage:
-#   docker compose -f compose.yaml -f security/confinement/malibu-core-tee.compose.confinement.yaml up -d
-
+#   docker compose -f docker-compose.yaml -f security/confinement/malibu-core-tee.compose.confinement.yaml up -d
+#
+# Enforces Bastion-style OS confinement on unmodified services:
+# - Read-only root filesystem (`read_only: true`)
+# - Zero Linux capabilities (`cap_drop: [ALL]`)
+# - No privilege escalation (`no-new-privileges:true`)
+# - Default-deny seccomp-bpf syscall allowlists
+# - Core dumps disabled (`ulimits.core: 0`), private IPC, PID caps
+# - No Docker JSON log files written to disk (`logging: driver: none`)
+# - Loopback/internal-only network for `llama-server` (zero external egress)
 services:
   tee-router:
     read_only: true
     cap_drop:
       - ALL
+    ipc: private
+    pids_limit: 256
+    ulimits:
+      core:
+        soft: 0
+        hard: 0
     security_opt:
       - no-new-privileges:true
-      - seccomp=./security/confinement/gateway-tee.seccomp.json
+      - seccomp:./security/confinement/gateway-tee.seccomp.json
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=16m
     logging:
@@ -27,20 +33,40 @@ services:
     read_only: true
     cap_drop:
       - ALL
+    ipc: private
+    pids_limit: 512
+    ulimits:
+      core:
+        soft: 0
+        hard: 0
     security_opt:
       - no-new-privileges:true
-      - seccomp=./security/confinement/gateway-tee.seccomp.json
+      - seccomp:./security/confinement/gateway-tee.seccomp.json
     tmpfs:
-      - /tmp:rw,noexec,nosuid,nodev,size=64m
+      - /tmp:rw,noexec,nosuid,nodev,size=32m
+    logging:
+      driver: none
 
   llama-server:
     read_only: true
     cap_drop:
       - ALL
+    ipc: private
+    pids_limit: 256
+    ulimits:
+      core:
+        soft: 0
+        hard: 0
+    networks:
+      - zdr_inference_internal
     security_opt:
       - no-new-privileges:true
-      - seccomp=./security/confinement/llama-server.seccomp.json
+      - seccomp:./security/confinement/llama-server.seccomp.json
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=64m
     logging:
       driver: none
+
+networks:
+  zdr_inference_internal:
+    internal: true

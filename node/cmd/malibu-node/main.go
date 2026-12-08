@@ -220,6 +220,7 @@ func runServe(ctx context.Context, globalConfigPath string, args []string, stdou
 	}
 	if zdrConfinementFlag {
 		cfg.ZDRConfinement.Enabled = true
+		cfg.ZDRConfinement.RequireLandlock = true
 	}
 
 	if cfg.Backend != config.BackendLlamaServer {
@@ -254,7 +255,19 @@ func runServe(ctx context.Context, globalConfigPath string, args []string, stdou
 	if cfg.ZDRConfinement.Enabled {
 		roPaths := cfg.ZDRConfinement.ReadOnlyPaths
 		if len(roPaths) == 0 {
-			for _, candidate := range []string{"/etc/ssl", "/etc/ca-certificates", "/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf", "/proc/meminfo"} {
+			for _, candidate := range []string{
+				"/etc/ssl",
+				"/etc/ca-certificates",
+				"/usr/share/ca-certificates",
+				"/etc/pki",
+				"/etc/resolv.conf",
+				"/run/systemd/resolve",
+				"/etc/hosts",
+				"/etc/nsswitch.conf",
+				"/etc/localtime",
+				"/etc/services",
+				"/proc/meminfo",
+			} {
 				if _, statErr := os.Stat(candidate); statErr == nil {
 					roPaths = append(roPaths, candidate)
 				}
@@ -263,7 +276,6 @@ func runServe(ctx context.Context, globalConfigPath string, args []string, stdou
 		if err := confinement.Enforce(confinement.Policy{
 			Name:                 "malibu-node",
 			ReadOnlyPaths:        roPaths,
-			AllowLoopbackOnly:    true,
 			RequireLandlock:      cfg.ZDRConfinement.RequireLandlock,
 			RequireOSConfinement: true,
 		}); err != nil {

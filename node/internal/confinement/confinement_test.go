@@ -65,7 +65,22 @@ func TestValidateSeccompProfileRejectsWeakenedProfiles(t *testing.T) {
 		},
 		{
 			name:        "allows_unlinkat_on_no_write",
-			json:        `{"defaultAction":"SCMP_ACT_ERRNO","syscalls":[{"names":["read","unlinkat"],"action":"SCMP_ACT_ALLOW"}]}`,
+			json:        `{"defaultAction":"SCMP_ACT_ERRNO","architectures":["SCMP_ARCH_X86_64"],"syscalls":[{"names":["read","unlinkat"],"action":"SCMP_ACT_ALLOW"}]}`,
+			noDiskWrite: true,
+		},
+		{
+			name:        "scmp_act_log_bypass",
+			json:        `{"defaultAction":"SCMP_ACT_ERRNO","architectures":["SCMP_ARCH_X86_64"],"syscalls":[{"names":["ptrace"],"action":"SCMP_ACT_LOG"}]}`,
+			noDiskWrite: true,
+		},
+		{
+			name:        "allows_ftruncate_on_no_write",
+			json:        `{"defaultAction":"SCMP_ACT_ERRNO","architectures":["SCMP_ARCH_X86_64"],"syscalls":[{"names":["read","ftruncate"],"action":"SCMP_ACT_ALLOW"}]}`,
+			noDiskWrite: true,
+		},
+		{
+			name:        "missing_architectures",
+			json:        `{"defaultAction":"SCMP_ACT_ERRNO","syscalls":[{"names":["read"],"action":"SCMP_ACT_ALLOW"}]}`,
 			noDiskWrite: true,
 		},
 	}
@@ -77,14 +92,14 @@ func TestValidateSeccompProfileRejectsWeakenedProfiles(t *testing.T) {
 }
 
 func TestValidateLoopbackEndpoint(t *testing.T) {
-	for _, okURL := range []string{"http://127.0.0.1:8080", "http://localhost:8080", "http://[::1]:8080"} {
+	for _, okURL := range []string{"http://127.0.0.1:8080", "http://localhost:8080", "http://[::1]:8080", "https://127.0.0.1:8443"} {
 		if err := ValidateLoopbackEndpoint(okURL); err != nil {
 			t.Fatalf("expected loopback %q to pass, got %v", okURL, err)
 		}
 	}
-	for _, badURL := range []string{"http://10.0.0.5:8080", "https://example.com/v1", "http://0.0.0.0:8080"} {
+	for _, badURL := range []string{"http://10.0.0.5:8080", "https://example.com/v1", "http://0.0.0.0:8080", "file://localhost/etc/passwd", "http://user:pass@127.0.0.1:8080"} {
 		if err := ValidateLoopbackEndpoint(badURL); err == nil {
-			t.Fatalf("expected non-loopback %q to be rejected", badURL)
+			t.Fatalf("expected non-loopback or unsafe %q to be rejected", badURL)
 		}
 	}
 }

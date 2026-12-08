@@ -126,15 +126,17 @@ type TDXQuoteResponse struct {
 // TDXAttestationBundle is the public JSON document binding an enclave's RAM-only
 // EHBP HPKE key config to its Intel TDX hardware quote.
 type TDXAttestationBundle struct {
-	KeyID           string `json:"key_id"`
-	OHTTPKeysSHA256 string `json:"ohttp_keys_sha256"`
-	ReportDataHex   string `json:"report_data_hex"`
-	ConfinementHash string `json:"confinement_hash,omitempty"`
-	Boundary        string `json:"boundary"`
-	RAMOnlyKey      bool   `json:"ram_only_key"`
-	Attested        bool   `json:"attested"`
-	QuoteHex        string `json:"quote,omitempty"`
-	EventLog        string `json:"event_log,omitempty"`
+	KeyID                string `json:"key_id"`
+	OHTTPKeysSHA256      string `json:"ohttp_keys_sha256"`
+	ReportDataHex        string `json:"report_data_hex"`
+	ConfinementHash      string `json:"confinement_hash,omitempty"`
+	ModelWeightRootHash  string `json:"model_weight_root_hash,omitempty"`
+	BinaryZDRProofSHA256 string `json:"binary_zdr_proof_sha256,omitempty"`
+	Boundary             string `json:"boundary"`
+	RAMOnlyKey           bool   `json:"ram_only_key"`
+	Attested             bool   `json:"attested"`
+	QuoteHex             string `json:"quote,omitempty"`
+	EventLog             string `json:"event_log,omitempty"`
 }
 
 // TDXQuoteProvider requests a hardware TDX quote over a 64-byte report_data commitment.

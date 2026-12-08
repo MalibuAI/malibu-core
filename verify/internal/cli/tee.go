@@ -27,6 +27,8 @@ func runTEEWithClient(args []string, stdout, stderr io.Writer, httpClient *http.
 
 	var targetURL string
 	var expectedConf string
+	var expectedWeight string
+	var expectedProof string
 	var requireAttested bool
 	var requireRAMOnly bool
 	var allowInsecureHTTP bool
@@ -36,6 +38,8 @@ func runTEEWithClient(args []string, stdout, stderr io.Writer, httpClient *http.
 
 	fs.StringVar(&targetURL, "url", "", "base URL of the Malibu TEE gateway/enclave (e.g. https://api.malibu.tech)")
 	fs.StringVar(&expectedConf, "expected-confinement-hash", "", "optional 64-hex SHA-256 confinement profile digest to pin")
+	fs.StringVar(&expectedWeight, "expected-weight-hash", "", "optional 64-hex dm-verity model weight root hash to pin (#18)")
+	fs.StringVar(&expectedProof, "expected-binary-proof", "", "optional 64-hex Tier 3 binary ZDR proof digest to pin (#15)")
 	fs.BoolVar(&requireAttested, "require-attested", true, "require a valid hardware TDX quote committing to report_data")
 	fs.BoolVar(&requireRAMOnly, "require-ram-only", true, "require ram_only_key=true")
 	fs.BoolVar(&allowInsecureHTTP, "allow-insecure-http", false, "allow cleartext http:// for non-loopback hosts (not recommended)")
@@ -61,10 +65,19 @@ func runTEEWithClient(args []string, stdout, stderr io.Writer, httpClient *http.
 		fmt.Fprintln(stderr, "usage error: --timeout must be positive")
 		return exitUsage
 	}
-	if trimmedConf := strings.TrimSpace(expectedConf); trimmedConf != "" {
-		if b, err := hex.DecodeString(trimmedConf); err != nil || len(b) != 32 {
-			fmt.Fprintln(stderr, "usage error: --expected-confinement-hash must be 64 hex characters")
-			return exitUsage
+	for _, pin := range []struct {
+		flagName string
+		val      string
+	}{
+		{"--expected-confinement-hash", expectedConf},
+		{"--expected-weight-hash", expectedWeight},
+		{"--expected-binary-proof", expectedProof},
+	} {
+		if trimmed := strings.TrimSpace(pin.val); trimmed != "" {
+			if b, err := hex.DecodeString(trimmed); err != nil || len(b) != 32 {
+				fmt.Fprintf(stderr, "usage error: %s must be 64 hex characters\n", pin.flagName)
+				return exitUsage
+			}
 		}
 	}
 
@@ -76,6 +89,8 @@ func runTEEWithClient(args []string, stdout, stderr io.Writer, httpClient *http.
 
 	res, err := tee.FetchAndVerify(ctx, httpClient, targetURL, tee.VerifyOptions{
 		ExpectedConfinementHash: expectedConf,
+		ExpectedWeightRootHash:  expectedWeight,
+		ExpectedBinaryProofHash: expectedProof,
 		RequireAttested:         requireAttested,
 		RequireRAMOnlyKey:       requireRAMOnly,
 		AllowInsecureHTTP:       allowInsecureHTTP,

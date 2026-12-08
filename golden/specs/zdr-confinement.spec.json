@@ -1,7 +1,7 @@
 {
   "id": "zdr-confinement",
   "name": "Confined ZDR Enclave & Channel Binding",
-  "spec_version": "1.1.0",
+  "spec_version": "1.2.0",
   "description": "Models Tier 2 Confined ZDR invariants across ephemeral RAM-only HPKE key generation, key rotation invalidation, OS confinement activation, TDX report_data binding (SHA256(ohttp-keys) || confinement_hash), strict-ZDR cache isolation, error-abort zeroization, and post-response RAM zeroization.",
   "db_state_mapping": {
     "hpke_key_state": "ehbp.Identity RAM residency (uninitialized | ram_ephemeral | persisted_disk)",

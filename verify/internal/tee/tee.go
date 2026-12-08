@@ -48,20 +48,24 @@ const (
 
 // AttestationBundle mirrors ehbp.TDXAttestationBundle returned by GET /v1/ehbp/attestation.
 type AttestationBundle struct {
-	KeyID           string `json:"key_id"`
-	OHTTPKeysSHA256 string `json:"ohttp_keys_sha256"`
-	ReportDataHex   string `json:"report_data_hex"`
-	ConfinementHash string `json:"confinement_hash,omitempty"`
-	Boundary        string `json:"boundary"`
-	RAMOnlyKey      bool   `json:"ram_only_key"`
-	Attested        bool   `json:"attested"`
-	QuoteHex        string `json:"quote,omitempty"`
-	EventLog        string `json:"event_log,omitempty"`
+	KeyID                string `json:"key_id"`
+	OHTTPKeysSHA256      string `json:"ohttp_keys_sha256"`
+	ReportDataHex        string `json:"report_data_hex"`
+	ConfinementHash      string `json:"confinement_hash,omitempty"`
+	ModelWeightRootHash  string `json:"model_weight_root_hash,omitempty"`
+	BinaryZDRProofSHA256 string `json:"binary_zdr_proof_sha256,omitempty"`
+	Boundary             string `json:"boundary"`
+	RAMOnlyKey           bool   `json:"ram_only_key"`
+	Attested             bool   `json:"attested"`
+	QuoteHex             string `json:"quote,omitempty"`
+	EventLog             string `json:"event_log,omitempty"`
 }
 
 // VerifyOptions controls fail-closed policy checks during TEE attestation verification.
 type VerifyOptions struct {
 	ExpectedConfinementHash string
+	ExpectedWeightRootHash  string
+	ExpectedBinaryProofHash string
 	RequireAttested         bool
 	RequireRAMOnlyKey       bool
 	AllowInsecureHTTP       bool
@@ -83,6 +87,8 @@ type Result struct {
 	OHTTPKeysSHA256        string        `json:"ohttp_keys_sha256,omitempty"`
 	ReportDataHex          string        `json:"report_data_hex,omitempty"`
 	ConfinementHash        string        `json:"confinement_hash,omitempty"`
+	ModelWeightRootHash    string        `json:"model_weight_root_hash,omitempty"`
+	BinaryZDRProofSHA256   string        `json:"binary_zdr_proof_sha256,omitempty"`
 	Boundary               string        `json:"boundary,omitempty"`
 	RAMOnlyKey             bool          `json:"ram_only_key"`
 	Attested               bool          `json:"attested"`
@@ -151,6 +157,8 @@ func Verify(ohttpKeys []byte, bundle AttestationBundle, opts VerifyOptions) Resu
 		QuoteSignatureVerified: false,
 		KeyID:                  bundle.KeyID,
 		ConfinementHash:        strings.ToLower(strings.TrimSpace(bundle.ConfinementHash)),
+		ModelWeightRootHash:    strings.ToLower(strings.TrimSpace(bundle.ModelWeightRootHash)),
+		BinaryZDRProofSHA256:   strings.ToLower(strings.TrimSpace(bundle.BinaryZDRProofSHA256)),
 		Boundary:               strings.ToLower(strings.TrimSpace(bundle.Boundary)),
 		RAMOnlyKey:             bundle.RAMOnlyKey,
 		Attested:               bundle.Attested,
@@ -259,6 +267,32 @@ func Verify(ohttpKeys []byte, bundle AttestationBundle, opts VerifyOptions) Resu
 			fail("ram_only_key", "enclave does not report ram_only_key=true")
 		} else {
 			pass("ram_only_key", "ephemeral RAM-only HPKE key active")
+		}
+	}
+
+	// 8. Optional pinned dm-verity model weight root hash (#18)
+	if wantWeight := strings.TrimSpace(opts.ExpectedWeightRootHash); wantWeight != "" {
+		wantBytes, wErr := hex.DecodeString(wantWeight)
+		gotBytes, gErr := hex.DecodeString(res.ModelWeightRootHash)
+		if wErr != nil || len(wantBytes) != 32 {
+			fail("expected_weight_root_hash", "expected weight root hash must be 64 hex characters")
+		} else if gErr != nil || len(gotBytes) != 32 || subtle.ConstantTimeCompare(wantBytes, gotBytes) != 1 {
+			fail("expected_weight_root_hash", "bundle model_weight_root_hash does not match expected dm-verity root hash")
+		} else {
+			pass("expected_weight_root_hash", strings.ToLower(wantWeight))
+		}
+	}
+
+	// 9. Optional pinned Tier 3 binary ZDR proof digest (#15)
+	if wantProof := strings.TrimSpace(opts.ExpectedBinaryProofHash); wantProof != "" {
+		wantBytes, wErr := hex.DecodeString(wantProof)
+		gotBytes, gErr := hex.DecodeString(res.BinaryZDRProofSHA256)
+		if wErr != nil || len(wantBytes) != 32 {
+			fail("expected_binary_zdr_proof", "expected binary ZDR proof hash must be 64 hex characters")
+		} else if gErr != nil || len(gotBytes) != 32 || subtle.ConstantTimeCompare(wantBytes, gotBytes) != 1 {
+			fail("expected_binary_zdr_proof", "bundle binary_zdr_proof_sha256 does not match expected binary ZDR proof digest")
+		} else {
+			pass("expected_binary_zdr_proof", strings.ToLower(wantProof))
 		}
 	}
 

@@ -36,10 +36,12 @@ type GPUTelemetryConfig struct {
 
 // Config is the runtime configuration for malibu-node.
 type Config struct {
-	CoordinatorURL    string             `yaml:"coordinator_url"`
-	ProviderID        string             `yaml:"provider_id"`
-	ProviderToken     string             `yaml:"provider_token"`
-	InviteCode        string             `yaml:"invite_code"`
+	CoordinatorURL     string             `yaml:"coordinator_url"`
+	ProviderID         string             `yaml:"provider_id"`
+	ProviderToken      string             `yaml:"provider_token"`
+	CompatibilitySetID string             `yaml:"compatibility_set_id"`
+	BinaryVersion      string             `yaml:"binary_version"`
+	InviteCode         string             `yaml:"invite_code"`
 	Backend           string             `yaml:"backend"`
 	LlamaServerURL    string             `yaml:"llama_server_url"`
 	MLXUDSPath        string             `yaml:"mlx_uds_path"`
@@ -122,6 +124,12 @@ func applyEnv(cfg *Config, lookup func(string) (string, bool)) error {
 	if v, ok := lookup("MALIBU_PROVIDER_TOKEN"); ok && strings.TrimSpace(v) != "" {
 		cfg.ProviderToken = strings.TrimSpace(v)
 	}
+	if v, ok := lookup("MALIBU_COMPATIBILITY_SET_ID"); ok && strings.TrimSpace(v) != "" {
+		cfg.CompatibilitySetID = strings.TrimSpace(v)
+	}
+	if v, ok := lookup("MALIBU_BINARY_VERSION"); ok && strings.TrimSpace(v) != "" {
+		cfg.BinaryVersion = strings.TrimSpace(v)
+	}
 	if v, ok := lookup("MALIBU_INVITE_CODE"); ok && strings.TrimSpace(v) != "" {
 		cfg.InviteCode = strings.TrimSpace(v)
 	}
@@ -182,6 +190,8 @@ func normalize(cfg *Config) {
 	cfg.CoordinatorURL = strings.TrimRight(strings.TrimSpace(cfg.CoordinatorURL), "/")
 	cfg.ProviderID = strings.TrimSpace(cfg.ProviderID)
 	cfg.ProviderToken = strings.TrimSpace(cfg.ProviderToken)
+	cfg.CompatibilitySetID = strings.TrimSpace(cfg.CompatibilitySetID)
+	cfg.BinaryVersion = strings.TrimSpace(cfg.BinaryVersion)
 	cfg.InviteCode = strings.TrimSpace(cfg.InviteCode)
 	cfg.Backend = strings.ToLower(strings.TrimSpace(cfg.Backend))
 	cfg.LlamaServerURL = strings.TrimRight(strings.TrimSpace(cfg.LlamaServerURL), "/")

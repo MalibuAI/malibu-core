@@ -3,8 +3,11 @@ package billing
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/augstar/macprovider-coordinator/internal/requestlog"
 )
 
 func seedAdditionalPrepaidDeposit(t *testing.T, store *Store, accountID, nonce string, amountCredits int64, now time.Time) {
@@ -479,5 +482,184 @@ func TestWholesaleAppliedSkipsAffiliateCommissionAndFixesMultiplier(t *testing.T
 	}
 	if commCount != 1 {
 		t.Fatalf("expected 1 affiliate commission on non-wholesale call, got %d", commCount)
+	}
+}
+
+func TestPlansIdempotencyConflictRejectsParameterMismatch(t *testing.T) {
+	store := openTestBillingStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+
+	// Deposit enough for max ($149) + starter ($9) so any conflict is strictly
+	// from idempotency parameter mismatch, not insufficient deposit.
+	seedAdditionalPrepaidDeposit(t, store, "acct_idem_conflict", "nonce_ic1", 200_000_000, now)
+
+	// Initial subscribe: starter with auto_renew=true and key K.
+	sub1, err := store.SubscribePlanWithIdempotency(ctx, "acct_idem_conflict", "starter", true, "idem-key-K", now)
+	if err != nil {
+		t.Fatalf("SubscribePlanWithIdempotency(starter): %v", err)
+	}
+	if sub1.Tier != "starter" || !sub1.AutoRenew {
+		t.Fatalf("unexpected initial sub: %+v", sub1)
+	}
+
+	// Replaying key K with different tier (max) -> ErrPlanIdempotencyConflict.
+	if _, err := store.SubscribePlanWithIdempotency(ctx, "acct_idem_conflict", "max", true, "idem-key-K", now.Add(time.Minute)); !errors.Is(err, ErrPlanIdempotencyConflict) {
+		t.Fatalf("expected ErrPlanIdempotencyConflict on tier mismatch, got %v", err)
+	}
+
+	// Replaying key K with same tier (starter) but different auto_renew (false) -> ErrPlanIdempotencyConflict.
+	if _, err := store.SubscribePlanWithIdempotency(ctx, "acct_idem_conflict", "starter", false, "idem-key-K", now.Add(2*time.Minute)); !errors.Is(err, ErrPlanIdempotencyConflict) {
+		t.Fatalf("expected ErrPlanIdempotencyConflict on auto_renew mismatch, got %v", err)
+	}
+
+	// Verify plan was NOT changed and credits were NOT double-committed.
+	summary, err := store.GetPlanAccountSummary(ctx, "acct_idem_conflict", now.Add(3*time.Minute))
+	if err != nil {
+		t.Fatalf("GetPlanAccountSummary: %v", err)
+	}
+	if !summary.Active || summary.Subscription == nil || summary.Subscription.Tier != "starter" || !summary.Subscription.AutoRenew {
+		t.Fatalf("plan unexpectedly mutated after idempotency conflicts: %+v", summary)
+	}
+	if summary.CommittedCredits != 9_000_000 {
+		t.Fatalf("expected committed_credits=9_000_000 (no double commit), got %d", summary.CommittedCredits)
+	}
+
+	// Exact replay (starter, auto_renew=true, key K) still succeeds idempotently.
+	subReplay, err := store.SubscribePlanWithIdempotency(ctx, "acct_idem_conflict", "starter", true, "idem-key-K", now.Add(4*time.Minute))
+	if err != nil {
+		t.Fatalf("exact idempotent replay failed: %v", err)
+	}
+	if subReplay.Tier != "starter" || !subReplay.AutoRenew || subReplay.ExpiresAtUTC != sub1.ExpiresAtUTC {
+		t.Fatalf("exact replay returned mismatched sub: got %+v want %+v", subReplay, sub1)
+	}
+}
+
+func TestWholesaleAppliedAndPlanIdempotencyMigrationsAreIdempotent(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "legacy.db")
+	reqStore, err := requestlog.OpenStore(dbPath)
+	if err != nil {
+		t.Fatalf("requestlog.OpenStore: %v", err)
+	}
+	t.Cleanup(func() { _ = reqStore.Close() })
+
+	// Create legacy routed_holds, routed_billing_charges (without wholesale_applied),
+	// and legacy plan_idempotency_keys (without auto_renew).
+	legacyDDL := `
+CREATE TABLE routed_holds (
+    hold_id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL,
+    request_id TEXT NOT NULL UNIQUE,
+    model TEXT NOT NULL,
+    normalized_model TEXT NOT NULL,
+    funding TEXT NOT NULL CHECK(funding IN ('prepaid','allowance')),
+    day TEXT NOT NULL,
+    max_prompt_tokens INTEGER NOT NULL CHECK(max_prompt_tokens >= 0),
+    max_output_tokens INTEGER NOT NULL CHECK(max_output_tokens >= 0),
+    bound_credits INTEGER NOT NULL CHECK(bound_credits >= 0),
+    prompt_rate_per_mtok INTEGER NOT NULL CHECK(prompt_rate_per_mtok > 0),
+    completion_rate_per_mtok INTEGER NOT NULL CHECK(completion_rate_per_mtok > 0),
+    global_multiplier_ppm INTEGER NOT NULL CHECK(global_multiplier_ppm > 0),
+    status TEXT NOT NULL CHECK(status IN ('active','closed')),
+    created_at TEXT NOT NULL,
+    closed_at TEXT NULL
+);
+CREATE TABLE routed_billing_charges (
+    charge_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    hold_id TEXT NOT NULL UNIQUE,
+    request_id TEXT NOT NULL UNIQUE,
+    account_id TEXT NOT NULL,
+    model TEXT NOT NULL,
+    normalized_model TEXT NOT NULL,
+    funding TEXT NOT NULL CHECK(funding IN ('prepaid','allowance')),
+    day TEXT NOT NULL,
+    prompt_tokens INTEGER NOT NULL CHECK(prompt_tokens >= 0),
+    completion_tokens INTEGER NOT NULL CHECK(completion_tokens >= 0),
+    cached_prompt_tokens INTEGER NOT NULL DEFAULT 0 CHECK(cached_prompt_tokens = 0),
+    prompt_rate_per_mtok INTEGER NOT NULL CHECK(prompt_rate_per_mtok > 0),
+    completion_rate_per_mtok INTEGER NOT NULL CHECK(completion_rate_per_mtok > 0),
+    global_multiplier_ppm INTEGER NOT NULL CHECK(global_multiplier_ppm > 0),
+    provider_share_bps INTEGER NOT NULL DEFAULT 0 CHECK(provider_share_bps = 0),
+    gross_credits INTEGER NOT NULL CHECK(gross_credits >= 0),
+    provider_credits INTEGER NOT NULL DEFAULT 0 CHECK(provider_credits = 0),
+    operator_credits INTEGER NOT NULL CHECK(operator_credits = gross_credits),
+    settle_reason TEXT NOT NULL,
+    charged_at TEXT NOT NULL
+);
+CREATE TABLE plan_idempotency_keys (
+    account_id TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL,
+    tier TEXT NOT NULL CHECK(tier IN ('starter','builder','pro','max')),
+    created_at_utc TEXT NOT NULL,
+    PRIMARY KEY(account_id, idempotency_key)
+);
+INSERT INTO routed_holds (
+    hold_id, account_id, request_id, model, normalized_model, funding, day,
+    max_prompt_tokens, max_output_tokens, bound_credits,
+    prompt_rate_per_mtok, completion_rate_per_mtok, global_multiplier_ppm,
+    status, created_at, closed_at
+) VALUES (
+    'hold_legacy_1', 'acct_legacy', 'req_legacy_1', 'other/model', 'other/model', 'prepaid', '2026-12-08',
+    1000, 1000, 100, 10, 20, 1000000, 'closed', '2026-12-08T00:00:00Z', '2026-12-08T00:01:00Z'
+);
+INSERT INTO routed_billing_charges (
+    hold_id, request_id, account_id, model, normalized_model, funding, day,
+    prompt_tokens, completion_tokens, cached_prompt_tokens,
+    prompt_rate_per_mtok, completion_rate_per_mtok, global_multiplier_ppm,
+    provider_share_bps, gross_credits, provider_credits, operator_credits,
+    settle_reason, charged_at
+) VALUES (
+    'hold_legacy_1', 'req_legacy_1', 'acct_legacy', 'other/model', 'other/model', 'prepaid', '2026-12-08',
+    500, 500, 0, 10, 20, 1000000, 0, 50, 0, 50, 'completed', '2026-12-08T00:01:00Z'
+);
+INSERT INTO plan_idempotency_keys (account_id, idempotency_key, tier, created_at_utc)
+VALUES ('acct_legacy', 'idem_legacy_1', 'starter', '2026-12-08T00:00:00Z');
+`
+	if _, err := reqStore.DB().ExecContext(ctx, legacyDDL); err != nil {
+		t.Fatalf("seed legacy schema: %v", err)
+	}
+
+	// First NewStore runs ALTER TABLE migrations.
+	store, err := NewStore(reqStore.DB())
+	if err != nil {
+		t.Fatalf("NewStore(first migration): %v", err)
+	}
+
+	// Second NewStore must be completely idempotent (no duplicate column error).
+	if _, err := NewStore(reqStore.DB()); err != nil {
+		t.Fatalf("NewStore(second idempotent init): %v", err)
+	}
+
+	// Verify migrated columns exist and legacy rows have expected defaults.
+	for _, check := range []struct {
+		table string
+		col   string
+	}{
+		{"routed_holds", "wholesale_applied"},
+		{"routed_billing_charges", "wholesale_applied"},
+		{"plan_idempotency_keys", "auto_renew"},
+	} {
+		exists, err := store.columnExists(ctx, check.table, check.col)
+		if err != nil {
+			t.Fatalf("columnExists(%s.%s): %v", check.table, check.col, err)
+		}
+		if !exists {
+			t.Fatalf("expected migrated column %s.%s to exist", check.table, check.col)
+		}
+	}
+
+	var holdWholesale, chargeWholesale, keyAutoRenew int
+	if err := reqStore.DB().QueryRowContext(ctx, `SELECT wholesale_applied FROM routed_holds WHERE hold_id = 'hold_legacy_1'`).Scan(&holdWholesale); err != nil {
+		t.Fatalf("query migrated routed_holds: %v", err)
+	}
+	if err := reqStore.DB().QueryRowContext(ctx, `SELECT wholesale_applied FROM routed_billing_charges WHERE hold_id = 'hold_legacy_1'`).Scan(&chargeWholesale); err != nil {
+		t.Fatalf("query migrated routed_billing_charges: %v", err)
+	}
+	if err := reqStore.DB().QueryRowContext(ctx, `SELECT auto_renew FROM plan_idempotency_keys WHERE account_id = 'acct_legacy' AND idempotency_key = 'idem_legacy_1'`).Scan(&keyAutoRenew); err != nil {
+		t.Fatalf("query migrated plan_idempotency_keys: %v", err)
+	}
+	if holdWholesale != 0 || chargeWholesale != 0 || keyAutoRenew != 1 {
+		t.Fatalf("unexpected migrated defaults: holdWholesale=%d chargeWholesale=%d keyAutoRenew=%d", holdWholesale, chargeWholesale, keyAutoRenew)
 	}
 }

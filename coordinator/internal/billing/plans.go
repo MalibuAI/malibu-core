@@ -47,6 +47,7 @@ CREATE TABLE IF NOT EXISTS plan_idempotency_keys (
     account_id TEXT NOT NULL,
     idempotency_key TEXT NOT NULL,
     tier TEXT NOT NULL CHECK(tier IN ('starter','builder','pro','max')),
+    auto_renew INTEGER NOT NULL DEFAULT 1 CHECK(auto_renew IN (0,1)),
     created_at_utc TEXT NOT NULL,
     PRIMARY KEY(account_id, idempotency_key)
 );
@@ -72,6 +73,7 @@ var (
 	ErrPlanNotFound            = errors.New("plans: no active plan subscription")
 	ErrPlanAlreadyActive       = errors.New("plans: plan tier is already active")
 	ErrPlanDowngradeNotAllowed = errors.New("plans: downgrade not allowed while a higher tier is active")
+	ErrPlanIdempotencyConflict = errors.New("plans: idempotency key already used with different parameters")
 )
 
 func planTierRank(tier string) int {
@@ -258,6 +260,15 @@ func PlanSpecByTier(tier string) (PlanSpec, bool) {
 func (s *Store) ensurePlanTables(ctx context.Context) error {
 	if _, err := s.db.ExecContext(ctx, plansSchema); err != nil {
 		return fmt.Errorf("plans schema: %w", err)
+	}
+	exists, err := s.columnExists(ctx, "plan_idempotency_keys", "auto_renew")
+	if err != nil {
+		return fmt.Errorf("plans: check plan_idempotency_keys.auto_renew: %w", err)
+	}
+	if !exists {
+		if _, err := s.db.ExecContext(ctx, `ALTER TABLE plan_idempotency_keys ADD COLUMN auto_renew INTEGER NOT NULL DEFAULT 1 CHECK(auto_renew IN (0,1))`); err != nil {
+			return fmt.Errorf("plans: migrate plan_idempotency_keys.auto_renew: %w", err)
+		}
 	}
 	return nil
 }
@@ -469,11 +480,15 @@ func (s *Store) SubscribePlanWithIdempotency(ctx context.Context, accountID, tie
 	var out PlanSubscription
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		if idempotencyKey != "" {
-			var existingKeyTier string
+			var storedTier string
+			var storedAutoRenew int
 			err := conn.QueryRowContext(ctx, `
-SELECT tier FROM plan_idempotency_keys WHERE account_id = ? AND idempotency_key = ?`,
-				accountID, idempotencyKey).Scan(&existingKeyTier)
+SELECT tier, auto_renew FROM plan_idempotency_keys WHERE account_id = ? AND idempotency_key = ?`,
+				accountID, idempotencyKey).Scan(&storedTier, &storedAutoRenew)
 			if err == nil {
+				if storedTier != spec.Tier || (storedAutoRenew == 1) != autoRenew {
+					return ErrPlanIdempotencyConflict
+				}
 				sub, found, scanErr := scanPlanSubscription(ctx, conn, accountID)
 				if scanErr != nil {
 					return scanErr
@@ -575,9 +590,9 @@ VALUES (?, ?, ?, ?, ?, ?)`,
 
 		if idempotencyKey != "" {
 			if _, err := conn.ExecContext(ctx, `
-INSERT INTO plan_idempotency_keys (account_id, idempotency_key, tier, created_at_utc)
-VALUES (?, ?, ?, ?)`,
-				accountID, idempotencyKey, spec.Tier, startedAt); err != nil {
+INSERT INTO plan_idempotency_keys (account_id, idempotency_key, tier, auto_renew, created_at_utc)
+VALUES (?, ?, ?, ?, ?)`,
+				accountID, idempotencyKey, spec.Tier, autoRenewInt, startedAt); err != nil {
 				return fmt.Errorf("plans: insert idempotency key: %w", err)
 			}
 		}

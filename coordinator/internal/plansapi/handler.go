@@ -165,6 +165,8 @@ func (h *Handler) handleSubscribe(w http.ResponseWriter, r *http.Request, accoun
 			writeError(w, http.StatusConflict, "invalid_request_error", "plan_already_active", "This plan tier is already active")
 		case errors.Is(err, billing.ErrPlanDowngradeNotAllowed):
 			writeError(w, http.StatusConflict, "invalid_request_error", "plan_downgrade_not_allowed", "Cannot downgrade while a higher plan tier is active")
+		case errors.Is(err, billing.ErrPlanIdempotencyConflict):
+			writeError(w, http.StatusConflict, "invalid_request_error", "plan_idempotency_conflict", "Idempotency-Key was already used with different plan parameters")
 		default:
 			h.deps.Logger.Warn().Err(err).Str("account_id", accountID).Str("tier", req.Tier).Msg("plans subscribe failed")
 			writeError(w, http.StatusServiceUnavailable, "server_error", "plans_subscribe_failed", "Could not activate plan")

@@ -104,9 +104,9 @@ type PlanSpec struct {
 	Tier             string               `json:"tier"`
 	PriceCredits     int64                `json:"price_credits"`
 	WholesaleTier    string               `json:"wholesale_tier"`
-	DailyBonusTokens int64                `json:"daily_bonus_tokens"`
-	Priority         bool                 `json:"priority"`
-	DirectSupport    bool                 `json:"direct_support"`
+	DailyBonusTokens int64                `json:"daily_bonus_tokens,omitempty"`
+	Priority         bool                 `json:"priority,omitempty"`
+	DirectSupport    bool                 `json:"direct_support,omitempty"`
 	DurationDays     int                  `json:"duration_days"`
 	WholesaleRates   []WholesaleModelRate `json:"wholesale_rates"`
 }
@@ -117,9 +117,9 @@ type PlanSubscription struct {
 	Tier             string `json:"tier"`
 	PriceCredits     int64  `json:"price_credits"`
 	WholesaleTier    string `json:"wholesale_tier"`
-	DailyBonusTokens int64  `json:"daily_bonus_tokens"`
-	Priority         bool   `json:"priority"`
-	DirectSupport    bool   `json:"direct_support"`
+	DailyBonusTokens int64  `json:"daily_bonus_tokens,omitempty"`
+	Priority         bool   `json:"priority,omitempty"`
+	DirectSupport    bool   `json:"direct_support,omitempty"`
 	StartedAtUTC     string `json:"started_at_utc"`
 	ExpiresAtUTC     string `json:"expires_at_utc"`
 	AutoRenew        bool   `json:"auto_renew"`
@@ -137,7 +137,7 @@ type PlanAccountSummary struct {
 	PaidCredits               int64                `json:"paid_credits"`
 	CommittedCredits          int64                `json:"committed_credits"`
 	UncommittedDepositCredits int64                `json:"uncommitted_deposit_credits"`
-	DailyBonusTokens          int64                `json:"daily_bonus_tokens"`
+	DailyBonusTokens          int64                `json:"daily_bonus_tokens,omitempty"`
 }
 
 var wholesaleRatesT1 = []WholesaleModelRate{
@@ -201,47 +201,36 @@ func WholesaleRatesForTier(wholesaleTier string) []WholesaleModelRate {
 }
 
 // PlanCatalog returns the ordered catalog of Malibu Wholesale Pass v3 tiers.
+// Only live-enforced entitlements are advertised (unwired flags remain zero/false).
 func PlanCatalog() []PlanSpec {
 	return []PlanSpec{
 		{
-			Tier:             "starter",
-			PriceCredits:     9_000_000,
-			WholesaleTier:    "t1",
-			DailyBonusTokens: 2_000_000,
-			Priority:         false,
-			DirectSupport:    false,
-			DurationDays:     PlanDurationDays,
-			WholesaleRates:   cloneWholesaleRates(wholesaleRatesT1),
+			Tier:           "starter",
+			PriceCredits:   9_000_000,
+			WholesaleTier:  "t1",
+			DurationDays:   PlanDurationDays,
+			WholesaleRates: cloneWholesaleRates(wholesaleRatesT1),
 		},
 		{
-			Tier:             "builder",
-			PriceCredits:     19_000_000,
-			WholesaleTier:    "t2",
-			DailyBonusTokens: 3_000_000,
-			Priority:         false,
-			DirectSupport:    false,
-			DurationDays:     PlanDurationDays,
-			WholesaleRates:   cloneWholesaleRates(wholesaleRatesT2),
+			Tier:           "builder",
+			PriceCredits:   19_000_000,
+			WholesaleTier:  "t2",
+			DurationDays:   PlanDurationDays,
+			WholesaleRates: cloneWholesaleRates(wholesaleRatesT2),
 		},
 		{
-			Tier:             "pro",
-			PriceCredits:     49_000_000,
-			WholesaleTier:    "t2",
-			DailyBonusTokens: 5_000_000,
-			Priority:         true,
-			DirectSupport:    false,
-			DurationDays:     PlanDurationDays,
-			WholesaleRates:   cloneWholesaleRates(wholesaleRatesT2),
+			Tier:           "pro",
+			PriceCredits:   49_000_000,
+			WholesaleTier:  "t2",
+			DurationDays:   PlanDurationDays,
+			WholesaleRates: cloneWholesaleRates(wholesaleRatesT2),
 		},
 		{
-			Tier:             "max",
-			PriceCredits:     149_000_000,
-			WholesaleTier:    "t2",
-			DailyBonusTokens: 5_000_000,
-			Priority:         true,
-			DirectSupport:    true,
-			DurationDays:     PlanDurationDays,
-			WholesaleRates:   cloneWholesaleRates(wholesaleRatesT2),
+			Tier:           "max",
+			PriceCredits:   149_000_000,
+			WholesaleTier:  "t2",
+			DurationDays:   PlanDurationDays,
+			WholesaleRates: cloneWholesaleRates(wholesaleRatesT2),
 		},
 	}
 }
@@ -422,6 +411,12 @@ SELECT COALESCE((SELECT committed_credits FROM plan_committed_balances WHERE acc
 		accountID).Scan(&committedCredits); err != nil {
 		return PlanAccountSummary{}, fmt.Errorf("plans: committed balance lookup: %w", err)
 	}
+	// FIFO lifetime-deposit commitment rule:
+	// - (paid_credits - committed_credits) ensures each deposited USDC dollar can be
+	//   committed to at most one 30-day pass (and allows Month 2 renewal after spending
+	//   Month 1 credits and depositing fresh USDC).
+	// - min(..., USDCAvailable()) ensures the account also holds at least the tier price
+	//   in currently unspent, unheld USDC (closing spend-first-subscribe-free).
 	uncommitted := max(bal.PaidCredits-committedCredits, 0)
 	eligible := min(uncommitted, bal.USDCAvailable())
 	summary := PlanAccountSummary{

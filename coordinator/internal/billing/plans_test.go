@@ -44,10 +44,10 @@ func TestPlanCatalogV3Specs(t *testing.T) {
 		priority         bool
 		directSupport    bool
 	}{
-		{"starter", 9_000_000, "t1", 2_000_000, false, false},
-		{"builder", 19_000_000, "t2", 3_000_000, false, false},
-		{"pro", 49_000_000, "t2", 5_000_000, true, false},
-		{"max", 149_000_000, "t2", 5_000_000, true, true},
+		{"starter", 9_000_000, "t1", 0, false, false},
+		{"builder", 19_000_000, "t2", 0, false, false},
+		{"pro", 49_000_000, "t2", 0, false, false},
+		{"max", 149_000_000, "t2", 0, false, false},
 	}
 	for i, w := range want {
 		got := catalog[i]
@@ -84,7 +84,7 @@ func TestPlansSubscribeCommitCancelAndExpiry(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SubscribePlan(builder): %v", err)
 	}
-	if sub.Tier != "builder" || sub.WholesaleTier != "t2" || sub.DailyBonusTokens != 3_000_000 || !sub.AutoRenew || sub.Status != "active" {
+	if sub.Tier != "builder" || sub.WholesaleTier != "t2" || sub.DailyBonusTokens != 0 || !sub.AutoRenew || sub.Status != "active" {
 		t.Fatalf("unexpected subscription: %+v", sub)
 	}
 
@@ -137,7 +137,7 @@ func TestPlansSubscribeCommitCancelAndExpiry(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SubscribePlan(pro): %v", err)
 	}
-	if proSub.Tier != "pro" || !proSub.Priority || proSub.DirectSupport || proSub.DailyBonusTokens != 5_000_000 {
+	if proSub.Tier != "pro" || proSub.Priority || proSub.DirectSupport || proSub.DailyBonusTokens != 0 {
 		t.Fatalf("unexpected pro subscription: %+v", proSub)
 	}
 
@@ -661,5 +661,50 @@ VALUES ('acct_legacy', 'idem_legacy_1', 'starter', '2026-12-08T00:00:00Z');
 	}
 	if holdWholesale != 0 || chargeWholesale != 0 || keyAutoRenew != 1 {
 		t.Fatalf("unexpected migrated defaults: holdWholesale=%d chargeWholesale=%d keyAutoRenew=%d", holdWholesale, chargeWholesale, keyAutoRenew)
+	}
+}
+
+func TestPlansFIFORenewalAfterFullSpendAndNoDoubleCommit(t *testing.T) {
+	store := openTestBillingStore(t)
+	ctx := context.Background()
+	day1 := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+
+	// Month 1: deposit $19, activate Builder ($19).
+	seedAdditionalPrepaidDeposit(t, store, "acct_fifo", "m1_dep", 19_000_000, day1)
+	if _, err := store.SubscribePlan(ctx, "acct_fifo", "builder", false, day1); err != nil {
+		t.Fatalf("Month 1 SubscribePlan(builder): %v", err)
+	}
+
+	// Unspent committed $19 cannot fund a renewal on day 25.
+	day25 := day1.Add(25 * 24 * time.Hour)
+	if _, err := store.SubscribePlan(ctx, "acct_fifo", "builder", false, day25); !errors.Is(err, ErrPlanInsufficientDeposit) {
+		t.Fatalf("expected ErrPlanInsufficientDeposit on unspent committed deposit, got %v", err)
+	}
+
+	// Spend all $19 of Month 1 credits (USDCAvailable becomes 0).
+	if _, err := store.db.ExecContext(ctx, `UPDATE prepaid_balances SET spent_credits = 19000000 WHERE account_id = 'acct_fifo'`); err != nil {
+		t.Fatalf("simulate full spend: %v", err)
+	}
+
+	// Month 2 (day 31): deposit a fresh $19 (paid=38, spent=19, avail=19, committed=19).
+	// FIFO rule must allow Month 2 renewal (eligible = min(38-19, 19) = 19).
+	day31 := day1.Add(31 * 24 * time.Hour)
+	seedAdditionalPrepaidDeposit(t, store, "acct_fifo", "m2_dep", 19_000_000, day31)
+	summary, err := store.GetPlanAccountSummary(ctx, "acct_fifo", day31)
+	if err != nil {
+		t.Fatalf("GetPlanAccountSummary(day31): %v", err)
+	}
+	if summary.UncommittedDepositCredits != 19_000_000 {
+		t.Fatalf("expected 19_000_000 eligible for Month 2 renewal, got %d", summary.UncommittedDepositCredits)
+	}
+	if _, err := store.SubscribePlan(ctx, "acct_fifo", "builder", false, day31); err != nil {
+		t.Fatalf("Month 2 SubscribePlan(builder) after full spend + fresh deposit failed: %v", err)
+	}
+	summaryAfter, err := store.GetPlanAccountSummary(ctx, "acct_fifo", day31)
+	if err != nil {
+		t.Fatalf("GetPlanAccountSummary(after): %v", err)
+	}
+	if summaryAfter.CommittedCredits != 38_000_000 || summaryAfter.UncommittedDepositCredits != 0 {
+		t.Fatalf("expected committed=38M uncommitted=0 after Month 2 renewal, got committed=%d uncommitted=%d", summaryAfter.CommittedCredits, summaryAfter.UncommittedDepositCredits)
 	}
 }

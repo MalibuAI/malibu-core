@@ -1747,6 +1747,7 @@ func runCoordinator() (exitCode int) {
 	buyerHandler = withPrepaid(shutdownCtx, buyerHandler, &cfg, billingStore, logger)
 	buyerHandler = withRoutedBilling(buyerHandler, routedBillingHandler)
 	buyerHandler = withAffiliateAndPayoutAccount(buyerHandler, &cfg, reqLogStore.DB(), billingStore, registry, logger)
+	buyerHandler = withPlans(buyerHandler, &cfg, billingStore, logger)
 	buyerHandler = withMoneySQLiteActivity(buyerHandler, moneySQLiteActivity)
 
 	providerHTTP := newHTTPServer(providerAddr, providerMux)

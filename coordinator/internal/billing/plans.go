@@ -1,0 +1,547 @@
+package billing
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+)
+
+const plansSchema = `
+CREATE TABLE IF NOT EXISTS plan_subscriptions (
+    account_id TEXT PRIMARY KEY,
+    tier TEXT NOT NULL CHECK(tier IN ('starter','builder','pro','max')),
+    price_credits INTEGER NOT NULL,
+    wholesale_tier TEXT NOT NULL CHECK(wholesale_tier IN ('t1','t2')),
+    daily_bonus_tokens INTEGER NOT NULL,
+    started_at_utc TEXT NOT NULL,
+    expires_at_utc TEXT NOT NULL,
+    auto_renew INTEGER NOT NULL DEFAULT 1,
+    status TEXT NOT NULL CHECK(status IN ('active','canceled','expired')),
+    updated_at_utc TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS plan_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id TEXT NOT NULL,
+    event_type TEXT NOT NULL CHECK(event_type IN ('subscribe','upgrade','renew','cancel')),
+    tier TEXT NOT NULL,
+    price_credits INTEGER NOT NULL,
+    committed_credits INTEGER NOT NULL,
+    created_at_utc TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_plan_events_account ON plan_events(account_id, id);
+CREATE TRIGGER IF NOT EXISTS plan_events_no_update
+BEFORE UPDATE ON plan_events BEGIN SELECT RAISE(ABORT, 'plan_events is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS plan_events_no_delete
+BEFORE DELETE ON plan_events BEGIN SELECT RAISE(ABORT, 'plan_events is append-only'); END;
+
+CREATE TABLE IF NOT EXISTS plan_committed_balances (
+    account_id TEXT PRIMARY KEY,
+    committed_credits INTEGER NOT NULL DEFAULT 0
+);
+`
+
+const (
+	// PlanDuration is the 30-day validity window for each Wholesale Pass activation.
+	PlanDuration = 30 * 24 * time.Hour
+	// PlanDurationDays is the integer day count exposed in the plan catalog.
+	PlanDurationDays = 30
+)
+
+var (
+	ErrPlanInvalidInput        = errors.New("plans: invalid input")
+	ErrPlanInvalidTier         = errors.New("plans: invalid tier")
+	ErrPlanInsufficientDeposit = errors.New("plans: insufficient uncommitted deposit balance")
+	ErrPlanNotFound            = errors.New("plans: no active plan subscription")
+)
+
+// WholesaleModelRate describes the member wholesale per-1M-token rates for a model.
+type WholesaleModelRate struct {
+	Model                    string `json:"model"`
+	PromptCreditsPerMtok     int64  `json:"prompt_credits_per_mtok"`
+	CompletionCreditsPerMtok int64  `json:"completion_credits_per_mtok"`
+	CacheHitCreditsPerMtok   int64  `json:"cache_hit_credits_per_mtok"`
+}
+
+// PlanSpec defines one Malibu Wholesale Pass v3 tier.
+type PlanSpec struct {
+	Tier             string               `json:"tier"`
+	PriceCredits     int64                `json:"price_credits"`
+	WholesaleTier    string               `json:"wholesale_tier"`
+	DailyBonusTokens int64                `json:"daily_bonus_tokens"`
+	Priority         bool                 `json:"priority"`
+	DirectSupport    bool                 `json:"direct_support"`
+	DurationDays     int                  `json:"duration_days"`
+	WholesaleRates   []WholesaleModelRate `json:"wholesale_rates"`
+}
+
+// PlanSubscription represents an account's stored Wholesale Pass subscription.
+type PlanSubscription struct {
+	AccountID        string `json:"account_id"`
+	Tier             string `json:"tier"`
+	PriceCredits     int64  `json:"price_credits"`
+	WholesaleTier    string `json:"wholesale_tier"`
+	DailyBonusTokens int64  `json:"daily_bonus_tokens"`
+	Priority         bool   `json:"priority"`
+	DirectSupport    bool   `json:"direct_support"`
+	StartedAtUTC     string `json:"started_at_utc"`
+	ExpiresAtUTC     string `json:"expires_at_utc"`
+	AutoRenew        bool   `json:"auto_renew"`
+	Status           string `json:"status"`
+	UpdatedAtUTC     string `json:"updated_at_utc"`
+}
+
+// PlanAccountSummary summarizes an account's active pass, wholesale rates, and
+// uncommitted USDC deposit headroom.
+type PlanAccountSummary struct {
+	AccountID                 string               `json:"account_id"`
+	Active                    bool                 `json:"active"`
+	Subscription              *PlanSubscription    `json:"subscription,omitempty"`
+	WholesaleRates            []WholesaleModelRate `json:"wholesale_rates,omitempty"`
+	PaidCredits               int64                `json:"paid_credits"`
+	CommittedCredits          int64                `json:"committed_credits"`
+	UncommittedDepositCredits int64                `json:"uncommitted_deposit_credits"`
+	DailyBonusTokens          int64                `json:"daily_bonus_tokens"`
+}
+
+var wholesaleRatesT1 = []WholesaleModelRate{
+	{
+		Model:                    "deepseek/deepseek-v4.1-flash",
+		PromptCreditsPerMtok:     16000,
+		CompletionCreditsPerMtok: 110000,
+		CacheHitCreditsPerMtok:   3500,
+	},
+	{
+		Model:                    "deepseek/deepseek-v4.1-flash-uncensored",
+		PromptCreditsPerMtok:     95000,
+		CompletionCreditsPerMtok: 440000,
+		CacheHitCreditsPerMtok:   35000,
+	},
+	{
+		Model:                    "qwen-4-35b-a3b-uncensored",
+		PromptCreditsPerMtok:     95000,
+		CompletionCreditsPerMtok: 450000,
+		CacheHitCreditsPerMtok:   20000,
+	},
+}
+
+var wholesaleRatesT2 = []WholesaleModelRate{
+	{
+		Model:                    "deepseek/deepseek-v4.1-flash",
+		PromptCreditsPerMtok:     14000,
+		CompletionCreditsPerMtok: 105000,
+		CacheHitCreditsPerMtok:   3000,
+	},
+	{
+		Model:                    "deepseek/deepseek-v4.1-flash-uncensored",
+		PromptCreditsPerMtok:     80000,
+		CompletionCreditsPerMtok: 420000,
+		CacheHitCreditsPerMtok:   32000,
+	},
+	{
+		Model:                    "qwen-4-35b-a3b-uncensored",
+		PromptCreditsPerMtok:     82000,
+		CompletionCreditsPerMtok: 280000,
+		CacheHitCreditsPerMtok:   14000,
+	},
+}
+
+func cloneWholesaleRates(src []WholesaleModelRate) []WholesaleModelRate {
+	out := make([]WholesaleModelRate, len(src))
+	copy(out, src)
+	return out
+}
+
+// WholesaleRatesForTier returns a copy of the wholesale rate card for "t1" or "t2".
+func WholesaleRatesForTier(wholesaleTier string) []WholesaleModelRate {
+	switch strings.ToLower(strings.TrimSpace(wholesaleTier)) {
+	case "t1":
+		return cloneWholesaleRates(wholesaleRatesT1)
+	case "t2":
+		return cloneWholesaleRates(wholesaleRatesT2)
+	default:
+		return nil
+	}
+}
+
+// PlanCatalog returns the ordered catalog of Malibu Wholesale Pass v3 tiers.
+func PlanCatalog() []PlanSpec {
+	return []PlanSpec{
+		{
+			Tier:             "starter",
+			PriceCredits:     9_000_000,
+			WholesaleTier:    "t1",
+			DailyBonusTokens: 2_000_000,
+			Priority:         false,
+			DirectSupport:    false,
+			DurationDays:     PlanDurationDays,
+			WholesaleRates:   cloneWholesaleRates(wholesaleRatesT1),
+		},
+		{
+			Tier:             "builder",
+			PriceCredits:     19_000_000,
+			WholesaleTier:    "t2",
+			DailyBonusTokens: 3_000_000,
+			Priority:         false,
+			DirectSupport:    false,
+			DurationDays:     PlanDurationDays,
+			WholesaleRates:   cloneWholesaleRates(wholesaleRatesT2),
+		},
+		{
+			Tier:             "pro",
+			PriceCredits:     49_000_000,
+			WholesaleTier:    "t2",
+			DailyBonusTokens: 5_000_000,
+			Priority:         true,
+			DirectSupport:    false,
+			DurationDays:     PlanDurationDays,
+			WholesaleRates:   cloneWholesaleRates(wholesaleRatesT2),
+		},
+		{
+			Tier:             "max",
+			PriceCredits:     149_000_000,
+			WholesaleTier:    "t2",
+			DailyBonusTokens: 5_000_000,
+			Priority:         true,
+			DirectSupport:    true,
+			DurationDays:     PlanDurationDays,
+			WholesaleRates:   cloneWholesaleRates(wholesaleRatesT2),
+		},
+	}
+}
+
+// PlanSpecByTier looks up a Wholesale Pass tier specification by tier ID.
+func PlanSpecByTier(tier string) (PlanSpec, bool) {
+	key := strings.ToLower(strings.TrimSpace(tier))
+	for _, spec := range PlanCatalog() {
+		if spec.Tier == key {
+			return spec, true
+		}
+	}
+	return PlanSpec{}, false
+}
+
+func (s *Store) ensurePlanTables(ctx context.Context) error {
+	if _, err := s.db.ExecContext(ctx, plansSchema); err != nil {
+		return fmt.Errorf("plans schema: %w", err)
+	}
+	return nil
+}
+
+func parsePlanTimestamp(raw string) (time.Time, error) {
+	raw = strings.TrimSpace(raw)
+	if ts, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+		return ts.UTC(), nil
+	}
+	ts, err := time.Parse(time.RFC3339, raw)
+	if err != nil {
+		return time.Time{}, err
+	}
+	return ts.UTC(), nil
+}
+
+func scanPlanSubscription(ctx context.Context, q allowanceDB, accountID string) (PlanSubscription, bool, error) {
+	var sub PlanSubscription
+	var autoRenewInt int
+	err := q.QueryRowContext(ctx, `
+SELECT account_id, tier, price_credits, wholesale_tier, daily_bonus_tokens,
+       started_at_utc, expires_at_utc, auto_renew, status, updated_at_utc
+  FROM plan_subscriptions
+ WHERE account_id = ?`, accountID).Scan(
+		&sub.AccountID,
+		&sub.Tier,
+		&sub.PriceCredits,
+		&sub.WholesaleTier,
+		&sub.DailyBonusTokens,
+		&sub.StartedAtUTC,
+		&sub.ExpiresAtUTC,
+		&autoRenewInt,
+		&sub.Status,
+		&sub.UpdatedAtUTC,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return PlanSubscription{}, false, nil
+	}
+	if err != nil {
+		return PlanSubscription{}, false, fmt.Errorf("plans: lookup subscription: %w", err)
+	}
+	sub.AutoRenew = autoRenewInt == 1
+	if spec, ok := PlanSpecByTier(sub.Tier); ok {
+		sub.Priority = spec.Priority
+		sub.DirectSupport = spec.DirectSupport
+	}
+	return sub, true, nil
+}
+
+func isPlanActiveAt(sub PlanSubscription, now time.Time) bool {
+	if sub.Status == "expired" {
+		return false
+	}
+	expiresAt, err := parsePlanTimestamp(sub.ExpiresAtUTC)
+	if err != nil {
+		return false
+	}
+	return expiresAt.After(now.UTC())
+}
+
+func getActivePlan(ctx context.Context, q allowanceDB, accountID string, now time.Time) (PlanSubscription, bool, error) {
+	accountID = strings.TrimSpace(accountID)
+	if accountID == "" {
+		return PlanSubscription{}, false, nil
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	sub, found, err := scanPlanSubscription(ctx, q, accountID)
+	if err != nil || !found {
+		return PlanSubscription{}, false, err
+	}
+	if !isPlanActiveAt(sub, now) {
+		return PlanSubscription{}, false, nil
+	}
+	return sub, true, nil
+}
+
+// GetActivePlan returns the account's currently active Wholesale Pass subscription,
+// checking that expires_at_utc is strictly after now.
+func (s *Store) GetActivePlan(ctx context.Context, accountID string, now time.Time) (PlanSubscription, bool, error) {
+	return getActivePlan(ctx, s.db, accountID, now)
+}
+
+func lookupWholesaleRateForModel(wholesaleTier, normalizedModel string) (WholesaleModelRate, bool) {
+	rates := WholesaleRatesForTier(wholesaleTier)
+	if len(rates) == 0 {
+		return WholesaleModelRate{}, false
+	}
+	rawLower := strings.ToLower(strings.TrimSpace(normalizedModel))
+	normKey := strings.ToLower(strings.TrimSpace(NormalizeModelKey(normalizedModel)))
+	if rawLower == "" && normKey == "" {
+		return WholesaleModelRate{}, false
+	}
+	for _, r := range rates {
+		candidate := strings.ToLower(r.Model)
+		candidateNorm := strings.ToLower(NormalizeModelKey(r.Model))
+		if rawLower == candidate || (normKey != "" && (normKey == candidate || normKey == candidateNorm)) {
+			return r, true
+		}
+	}
+	return WholesaleModelRate{}, false
+}
+
+func wholesaleRateOverrideTx(ctx context.Context, q allowanceDB, accountID, normalizedModel string, now time.Time) (prompt, completion, cacheHit int64, ok bool, err error) {
+	sub, active, err := getActivePlan(ctx, q, accountID, now)
+	if err != nil || !active {
+		return 0, 0, 0, false, err
+	}
+	rate, matched := lookupWholesaleRateForModel(sub.WholesaleTier, normalizedModel)
+	if !matched {
+		return 0, 0, 0, false, nil
+	}
+	return rate.PromptCreditsPerMtok, rate.CompletionCreditsPerMtok, rate.CacheHitCreditsPerMtok, true, nil
+}
+
+// WholesaleRateOverride returns the member wholesale per-1M-token rates when the
+// account holds an active Wholesale Pass and normalizedModel is covered by that
+// tier's wholesale rate card.
+func (s *Store) WholesaleRateOverride(ctx context.Context, accountID, normalizedModel string, now time.Time) (prompt, completion, cacheHit int64, ok bool) {
+	prompt, completion, cacheHit, ok, err := wholesaleRateOverrideTx(ctx, s.db, accountID, normalizedModel, now)
+	if err != nil {
+		return 0, 0, 0, false
+	}
+	return prompt, completion, cacheHit, ok
+}
+
+// GetPlanAccountSummary returns the account's active pass status, wholesale rate
+// table (when active), and uncommitted USDC deposit headroom.
+func (s *Store) GetPlanAccountSummary(ctx context.Context, accountID string, now time.Time) (PlanAccountSummary, error) {
+	accountID = strings.TrimSpace(accountID)
+	if accountID == "" {
+		return PlanAccountSummary{}, ErrPlanInvalidInput
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	var paidCredits, committedCredits int64
+	err := s.db.QueryRowContext(ctx, `
+SELECT COALESCE((SELECT paid_credits FROM prepaid_balances WHERE account_id = ?1), 0),
+       COALESCE((SELECT committed_credits FROM plan_committed_balances WHERE account_id = ?1), 0)`,
+		accountID).Scan(&paidCredits, &committedCredits)
+	if err != nil {
+		return PlanAccountSummary{}, fmt.Errorf("plans: account balance lookup: %w", err)
+	}
+	summary := PlanAccountSummary{
+		AccountID:                 accountID,
+		PaidCredits:               paidCredits,
+		CommittedCredits:          committedCredits,
+		UncommittedDepositCredits: max(paidCredits-committedCredits, 0),
+	}
+	sub, active, err := getActivePlan(ctx, s.db, accountID, now)
+	if err != nil {
+		return PlanAccountSummary{}, err
+	}
+	if active {
+		subCopy := sub
+		summary.Active = true
+		summary.Subscription = &subCopy
+		summary.WholesaleRates = WholesaleRatesForTier(sub.WholesaleTier)
+		summary.DailyBonusTokens = sub.DailyBonusTokens
+	}
+	return summary, nil
+}
+
+// SubscribePlan activates, upgrades, or renews a 30-day Wholesale Pass against
+// real uncommitted deposited USDC credits in prepaid_balances.paid_credits.
+// 100% of prepaid_balances.paid_credits remains spendable across all models;
+// plan_committed_balances prevents reusing the same deposit for multiple passes.
+func (s *Store) SubscribePlan(ctx context.Context, accountID, tierID string, autoRenew bool, now time.Time) (PlanSubscription, error) {
+	accountID = strings.TrimSpace(accountID)
+	if accountID == "" {
+		return PlanSubscription{}, ErrPlanInvalidInput
+	}
+	spec, ok := PlanSpecByTier(tierID)
+	if !ok {
+		return PlanSubscription{}, ErrPlanInvalidTier
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	nowUTC := now.UTC()
+	startedAt := nowUTC.Format(time.RFC3339Nano)
+	expiresAt := nowUTC.Add(PlanDuration).Format(time.RFC3339Nano)
+	autoRenewInt := 0
+	if autoRenew {
+		autoRenewInt = 1
+	}
+
+	var out PlanSubscription
+	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		var paidCredits, committedCredits int64
+		if err := conn.QueryRowContext(ctx, `
+SELECT COALESCE((SELECT paid_credits FROM prepaid_balances WHERE account_id = ?1), 0),
+       COALESCE((SELECT committed_credits FROM plan_committed_balances WHERE account_id = ?1), 0)`,
+			accountID).Scan(&paidCredits, &committedCredits); err != nil {
+			return fmt.Errorf("plans: deposit check: %w", err)
+		}
+		if paidCredits-committedCredits < spec.PriceCredits {
+			return ErrPlanInsufficientDeposit
+		}
+
+		eventType := "subscribe"
+		existing, found, err := scanPlanSubscription(ctx, conn, accountID)
+		if err != nil {
+			return err
+		}
+		if found && isPlanActiveAt(existing, nowUTC) {
+			if existing.Tier == spec.Tier {
+				eventType = "renew"
+			} else {
+				eventType = "upgrade"
+			}
+		}
+
+		if _, err := conn.ExecContext(ctx, `
+INSERT INTO plan_committed_balances (account_id, committed_credits)
+VALUES (?, ?)
+ON CONFLICT(account_id) DO UPDATE SET
+    committed_credits = committed_credits + excluded.committed_credits`,
+			accountID, spec.PriceCredits); err != nil {
+			return fmt.Errorf("plans: commit balance: %w", err)
+		}
+
+		if _, err := conn.ExecContext(ctx, `
+INSERT INTO plan_subscriptions (
+    account_id, tier, price_credits, wholesale_tier, daily_bonus_tokens,
+    started_at_utc, expires_at_utc, auto_renew, status, updated_at_utc
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)
+ON CONFLICT(account_id) DO UPDATE SET
+    tier = excluded.tier,
+    price_credits = excluded.price_credits,
+    wholesale_tier = excluded.wholesale_tier,
+    daily_bonus_tokens = excluded.daily_bonus_tokens,
+    started_at_utc = excluded.started_at_utc,
+    expires_at_utc = excluded.expires_at_utc,
+    auto_renew = excluded.auto_renew,
+    status = 'active',
+    updated_at_utc = excluded.updated_at_utc`,
+			accountID, spec.Tier, spec.PriceCredits, spec.WholesaleTier, spec.DailyBonusTokens,
+			startedAt, expiresAt, autoRenewInt, startedAt); err != nil {
+			return fmt.Errorf("plans: upsert subscription: %w", err)
+		}
+
+		if _, err := conn.ExecContext(ctx, `
+INSERT INTO plan_events (account_id, event_type, tier, price_credits, committed_credits, created_at_utc)
+VALUES (?, ?, ?, ?, ?, ?)`,
+			accountID, eventType, spec.Tier, spec.PriceCredits, spec.PriceCredits, startedAt); err != nil {
+			return fmt.Errorf("plans: insert event: %w", err)
+		}
+
+		out = PlanSubscription{
+			AccountID:        accountID,
+			Tier:             spec.Tier,
+			PriceCredits:     spec.PriceCredits,
+			WholesaleTier:    spec.WholesaleTier,
+			DailyBonusTokens: spec.DailyBonusTokens,
+			Priority:         spec.Priority,
+			DirectSupport:    spec.DirectSupport,
+			StartedAtUTC:     startedAt,
+			ExpiresAtUTC:     expiresAt,
+			AutoRenew:        autoRenew,
+			Status:           "active",
+			UpdatedAtUTC:     startedAt,
+		}
+		return nil
+	})
+	if err != nil {
+		return PlanSubscription{}, err
+	}
+	return out, nil
+}
+
+// CancelPlanAutoRenew disables auto-renewal for an active Wholesale Pass while
+// preserving expires_at_utc so the member keeps access through the paid period.
+func (s *Store) CancelPlanAutoRenew(ctx context.Context, accountID string, now time.Time) (PlanSubscription, error) {
+	accountID = strings.TrimSpace(accountID)
+	if accountID == "" {
+		return PlanSubscription{}, ErrPlanInvalidInput
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	nowUTC := now.UTC()
+	stamp := nowUTC.Format(time.RFC3339Nano)
+
+	var out PlanSubscription
+	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		sub, found, err := scanPlanSubscription(ctx, conn, accountID)
+		if err != nil {
+			return err
+		}
+		if !found || !isPlanActiveAt(sub, nowUTC) {
+			return ErrPlanNotFound
+		}
+		if _, err := conn.ExecContext(ctx, `
+UPDATE plan_subscriptions
+   SET auto_renew = 0,
+       updated_at_utc = ?
+ WHERE account_id = ?`, stamp, accountID); err != nil {
+			return fmt.Errorf("plans: cancel auto renew: %w", err)
+		}
+		if _, err := conn.ExecContext(ctx, `
+INSERT INTO plan_events (account_id, event_type, tier, price_credits, committed_credits, created_at_utc)
+VALUES (?, 'cancel', ?, ?, 0, ?)`,
+			accountID, sub.Tier, sub.PriceCredits, stamp); err != nil {
+			return fmt.Errorf("plans: insert cancel event: %w", err)
+		}
+		sub.AutoRenew = false
+		sub.UpdatedAtUTC = stamp
+		out = sub
+		return nil
+	})
+	if err != nil {
+		return PlanSubscription{}, err
+	}
+	return out, nil
+}

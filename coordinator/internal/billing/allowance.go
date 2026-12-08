@@ -112,7 +112,10 @@ func (s *Store) ensureAllowanceTables(ctx context.Context) error {
 	if err := s.ensurePromoCreditTables(ctx); err != nil {
 		return err
 	}
-	return s.ensureAffiliateTables(ctx)
+	if err := s.ensureAffiliateTables(ctx); err != nil {
+		return err
+	}
+	return s.ensurePlanTables(ctx)
 }
 
 // allowanceDay is the UTC calendar day of t as YYYY-MM-DD.

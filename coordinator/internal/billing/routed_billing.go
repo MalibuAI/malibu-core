@@ -233,6 +233,24 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 			return fmt.Errorf("%w: request_id already admitted", ErrRoutedHoldConflict)
 		}
 
+		effectivePromptRate := in.PromptRatePerMtok
+		effectiveCompletionRate := in.CompletionRateMtok
+		effectiveBound := boundCredits
+		if wsPrompt, wsCompletion, _, ok, err := wholesaleRateOverrideTx(ctx, conn, in.AccountID, in.NormalizedModel, in.Now); err != nil {
+			return err
+		} else if ok {
+			wsBound, err := ComputeRoutedBoundCredits(in.MaxPromptTokens, in.MaxOutputTokens, RateCardEntry{
+				PromptCreditsPerMtok:     wsPrompt,
+				CompletionCreditsPerMtok: wsCompletion,
+			}, in.GlobalMultiplierPPM)
+			if err != nil {
+				return err
+			}
+			effectivePromptRate = wsPrompt
+			effectiveCompletionRate = wsCompletion
+			effectiveBound = wsBound
+		}
+
 		chosenFunding := in.Funding
 		if chosenFunding == RoutedFundingAuto {
 			granted, spent, held, err := allowanceBalance(ctx, conn, in.AccountID, day)
@@ -251,7 +269,7 @@ SELECT EXISTS(SELECT 1 FROM prepaid_balances WHERE account_id = ?1)
 				return fmt.Errorf("routed billing: prepaid lookup: %w", err)
 			}
 			switch {
-			case granted > 0 && remainingAllowance(granted, spent, held) > 0 && remainingAllowance(granted, spent, held) >= boundCredits:
+			case granted > 0 && remainingAllowance(granted, spent, held) > 0 && remainingAllowance(granted, spent, held) >= effectiveBound:
 				chosenFunding = RoutedFundingAllowance
 			case granted > 0:
 				if !overage || prepaidKnown == 0 {
@@ -282,10 +300,10 @@ SELECT EXISTS(SELECT 1 FROM prepaid_balances WHERE account_id = ?1)
 			if err != nil {
 				return err
 			}
-			if bal.Available() <= 0 || boundCredits > bal.Available() {
+			if bal.Available() <= 0 || effectiveBound > bal.Available() {
 				return ErrRoutedInsufficientPrepaid
 			}
-			promoBound := min(boundCredits, bal.PromoAvailable())
+			promoBound := min(effectiveBound, bal.PromoAvailable())
 			if err := upsertPromoHoldTx(ctx, conn, in.AccountID, in.RequestID, "routed", promoBound, false, in.Now); err != nil {
 				return err
 			}
@@ -294,7 +312,7 @@ SELECT EXISTS(SELECT 1 FROM prepaid_balances WHERE account_id = ?1)
 			if err != nil {
 				return err
 			}
-			if granted <= 0 || boundCredits > remainingAllowance(granted, spent, held) {
+			if granted <= 0 || effectiveBound > remainingAllowance(granted, spent, held) {
 				return ErrRoutedAllowanceExhausted
 			}
 		}
@@ -311,8 +329,8 @@ INSERT INTO routed_holds (
     status, created_at
 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)`,
 			holdID, in.AccountID, in.RequestID, in.Model, in.NormalizedModel, chosenFunding, day,
-			in.MaxPromptTokens, in.MaxOutputTokens, boundCredits,
-			in.PromptRatePerMtok, in.CompletionRateMtok, in.GlobalMultiplierPPM, createdAt); err != nil {
+			in.MaxPromptTokens, in.MaxOutputTokens, effectiveBound,
+			effectivePromptRate, effectiveCompletionRate, in.GlobalMultiplierPPM, createdAt); err != nil {
 			return fmt.Errorf("routed billing: insert hold: %w", err)
 		}
 		out = RoutedHold{
@@ -325,9 +343,9 @@ INSERT INTO routed_holds (
 			Day:                 day,
 			MaxPromptTokens:     in.MaxPromptTokens,
 			MaxOutputTokens:     in.MaxOutputTokens,
-			BoundCredits:        boundCredits,
-			PromptRatePerMtok:   in.PromptRatePerMtok,
-			CompletionRateMtok:  in.CompletionRateMtok,
+			BoundCredits:        effectiveBound,
+			PromptRatePerMtok:   effectivePromptRate,
+			CompletionRateMtok:  effectiveCompletionRate,
 			GlobalMultiplierPPM: in.GlobalMultiplierPPM,
 			Status:              "active",
 			CreatedAt:           createdAt,

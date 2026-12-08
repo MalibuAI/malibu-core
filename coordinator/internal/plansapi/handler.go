@@ -1,0 +1,221 @@
+package plansapi
+
+import (
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/augstar/macprovider-coordinator/internal/auth"
+	"github.com/augstar/macprovider-coordinator/internal/billing"
+	"github.com/rs/zerolog"
+)
+
+const (
+	// PlansPrefix mounts internal Wholesale Pass endpoints from gateway.
+	PlansPrefix = "/internal/plans/"
+
+	// AccountIDHeader matches the internal account identity header used by affiliateapi.
+	AccountIDHeader = "X-MacProvider-Affiliate-Account-ID"
+
+	maxRequestBodyBytes = 16 << 10
+)
+
+var accountIDPattern = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,128}$`)
+
+// Deps injects coordinator dependencies into the plans HTTP handler.
+type Deps struct {
+	GatewayServiceToken string
+	Store               *billing.Store
+	Logger              zerolog.Logger
+	Now                 func() time.Time
+}
+
+// Handler serves /internal/plans/*.
+type Handler struct {
+	deps Deps
+}
+
+// NewHandler constructs an HTTP handler for /internal/plans/* routes.
+func NewHandler(deps Deps) *Handler {
+	if deps.Now == nil {
+		deps.Now = func() time.Time { return time.Now().UTC() }
+	}
+	return &Handler{deps: deps}
+}
+
+func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if h.deps.GatewayServiceToken == "" || auth.GatewayInternalBearerMatches(r.Header, h.deps.GatewayServiceToken) == auth.BearerKindNone {
+		writeError(w, http.StatusUnauthorized, "authentication_error", "unauthorized", "Unauthorized")
+		return
+	}
+	if h.deps.Store == nil {
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "plans_unavailable", "Plans service unavailable")
+		return
+	}
+	if !strings.HasPrefix(r.URL.Path, PlansPrefix) {
+		writeError(w, http.StatusNotFound, "invalid_request_error", "not_found", "Not found")
+		return
+	}
+
+	route := strings.TrimPrefix(r.URL.Path, PlansPrefix)
+	switch route {
+	case "catalog":
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", http.MethodGet)
+			writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
+			return
+		}
+		h.handleCatalog(w, r)
+	case "me":
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", http.MethodGet)
+			writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
+			return
+		}
+		accountID, ok := parseAccountIDHeader(w, r)
+		if !ok {
+			return
+		}
+		h.handleMe(w, r, accountID)
+	case "subscribe":
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", http.MethodPost)
+			writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
+			return
+		}
+		accountID, ok := parseAccountIDHeader(w, r)
+		if !ok {
+			return
+		}
+		h.handleSubscribe(w, r, accountID)
+	case "cancel":
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", http.MethodPost)
+			writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
+			return
+		}
+		accountID, ok := parseAccountIDHeader(w, r)
+		if !ok {
+			return
+		}
+		h.handleCancel(w, r, accountID)
+	default:
+		writeError(w, http.StatusNotFound, "invalid_request_error", "not_found", "Not found")
+	}
+}
+
+func parseAccountIDHeader(w http.ResponseWriter, r *http.Request) (string, bool) {
+	accts := r.Header.Values(AccountIDHeader)
+	if len(accts) != 1 || !accountIDPattern.MatchString(accts[0]) {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_account", "Invalid account")
+		return "", false
+	}
+	return accts[0], true
+}
+
+func (h *Handler) handleCatalog(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"plans": billing.PlanCatalog(),
+	})
+}
+
+func (h *Handler) handleMe(w http.ResponseWriter, r *http.Request, accountID string) {
+	summary, err := h.deps.Store.GetPlanAccountSummary(r.Context(), accountID, h.deps.Now())
+	if err != nil {
+		h.deps.Logger.Warn().Err(err).Str("account_id", accountID).Msg("plans summary lookup failed")
+		writeError(w, http.StatusServiceUnavailable, "server_error", "plans_unavailable", "Could not load plan summary")
+		return
+	}
+	writeJSON(w, http.StatusOK, summary)
+}
+
+func (h *Handler) handleSubscribe(w http.ResponseWriter, r *http.Request, accountID string) {
+	var req struct {
+		Tier      string `json:"tier"`
+		AutoRenew *bool  `json:"auto_renew,omitempty"`
+	}
+	if err := decodeJSON(r.Body, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_json", "Invalid JSON body")
+		return
+	}
+	autoRenew := true
+	if req.AutoRenew != nil {
+		autoRenew = *req.AutoRenew
+	}
+	now := h.deps.Now()
+	if _, err := h.deps.Store.SubscribePlan(r.Context(), accountID, req.Tier, autoRenew, now); err != nil {
+		switch {
+		case errors.Is(err, billing.ErrPlanInvalidTier), errors.Is(err, billing.ErrPlanInvalidInput):
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_plan_tier", err.Error())
+		case errors.Is(err, billing.ErrPlanInsufficientDeposit):
+			writeError(w, http.StatusPaymentRequired, "insufficient_balance", "insufficient_deposit", "Insufficient uncommitted USDC deposit to activate this plan")
+		default:
+			h.deps.Logger.Warn().Err(err).Str("account_id", accountID).Str("tier", req.Tier).Msg("plans subscribe failed")
+			writeError(w, http.StatusServiceUnavailable, "server_error", "plans_subscribe_failed", "Could not activate plan")
+		}
+		return
+	}
+	summary, err := h.deps.Store.GetPlanAccountSummary(r.Context(), accountID, now)
+	if err != nil {
+		h.deps.Logger.Warn().Err(err).Str("account_id", accountID).Msg("plans summary after subscribe failed")
+		writeError(w, http.StatusServiceUnavailable, "server_error", "plans_unavailable", "Could not load plan summary")
+		return
+	}
+	writeJSON(w, http.StatusOK, summary)
+}
+
+func (h *Handler) handleCancel(w http.ResponseWriter, r *http.Request, accountID string) {
+	now := h.deps.Now()
+	if _, err := h.deps.Store.CancelPlanAutoRenew(r.Context(), accountID, now); err != nil {
+		switch {
+		case errors.Is(err, billing.ErrPlanNotFound):
+			writeError(w, http.StatusNotFound, "invalid_request_error", "plan_not_found", "No active plan subscription")
+		case errors.Is(err, billing.ErrPlanInvalidInput):
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_account", "Invalid account")
+		default:
+			h.deps.Logger.Warn().Err(err).Str("account_id", accountID).Msg("plans cancel failed")
+			writeError(w, http.StatusServiceUnavailable, "server_error", "plans_cancel_failed", "Could not cancel plan auto-renewal")
+		}
+		return
+	}
+	summary, err := h.deps.Store.GetPlanAccountSummary(r.Context(), accountID, now)
+	if err != nil {
+		h.deps.Logger.Warn().Err(err).Str("account_id", accountID).Msg("plans summary after cancel failed")
+		writeError(w, http.StatusServiceUnavailable, "server_error", "plans_unavailable", "Could not load plan summary")
+		return
+	}
+	writeJSON(w, http.StatusOK, summary)
+}
+
+func decodeJSON(body io.Reader, dst any) error {
+	dec := json.NewDecoder(io.LimitReader(body, maxRequestBodyBytes))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return errors.New("trailing JSON content")
+	}
+	return nil
+}
+
+func writeJSON(w http.ResponseWriter, status int, body any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(body)
+}
+
+func writeError(w http.ResponseWriter, status int, typ, code, message string) {
+	writeJSON(w, status, map[string]any{
+		"error": map[string]string{
+			"type":    typ,
+			"code":    code,
+			"message": message,
+		},
+	})
+}

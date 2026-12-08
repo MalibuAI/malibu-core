@@ -169,6 +169,25 @@ class TestGoldenGuards(unittest.TestCase):
             findings = lint_guards.check_repo(root)
             self.assertTrue(any("ADR-004/ZDR" in f for f in findings), findings)
 
+            # 5. Known bypass shapes from the EHBP audit must each be caught.
+            bypasses = [
+                'fmt.Fprintf(os.Stderr, "req=%s\\n", plainBody)',
+                "os.Stderr.Write(plainBody)",
+                "println(string(plainBody))",
+                'log.Panicf("x %s", plainBody)',
+                'lg := tr.logger; lg.Info("x", "b", string(plainBody))',
+                'tr.logger.Info("auth", "h", r.Header.Get("authorization"))',
+                'tr.logger.Info("a2", "h", r.Header["Authorization"])',
+                'tr.logger.Info("hdrs", "h", r.Header)',
+            ]
+            for snippet in bypasses:
+                tee_main.write_text("package main\nfunc leak() {\n\t" + snippet + "\n}\n", encoding="utf-8")
+                findings = lint_guards.check_repo(root)
+                self.assertTrue(any("ADR-004/ZDR" in f for f in findings), (snippet, findings))
+            # The slog.Logger type name alone is not a log call.
+            tee_main.write_text("package main\nvar plainBody []byte\ntype x struct{ l *slog.Logger }\n", encoding="utf-8")
+            self.assertFalse(any("ADR-004/ZDR" in f for f in lint_guards.check_repo(root)))
+
 
 if __name__ == "__main__":
     unittest.main()

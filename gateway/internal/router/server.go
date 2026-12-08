@@ -479,6 +479,11 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sanitizeModelsResponse(body, poolID)
+	if !s.cfg.Features.EHBP.Enabled {
+		// A disabled gateway answers every EHBP request 404 ehbp_disabled, so never
+		// let the coordinator's provider capability advertise it to clients.
+		stripModelsEHBPCapability(body)
+	}
 	annotateModelOutputLimits(body, s.cfg.Limits, authn.Demo)
 	if !authn.Demo && authn.WalletSession == nil && (authn.Bearer == nil || !s.isWholesaleAccount(authn.Bearer.AccountID)) {
 		s.mergeRouterBackendModels(body, poolID, false)
@@ -494,6 +499,16 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	}
 	copyCleanHeadersWithoutPoolModelDisclosure(w.Header(), resp.Header)
 	writeJSON(w, http.StatusOK, body)
+}
+
+func stripModelsEHBPCapability(body map[string]any) {
+	data, _ := body["data"].([]any)
+	for _, entry := range data {
+		model, _ := entry.(map[string]any)
+		if caps, ok := model["capabilities"].(map[string]any); ok {
+			delete(caps, "ehbp")
+		}
+	}
 }
 
 func sanitizeModelsResponse(body map[string]any, poolID string) {

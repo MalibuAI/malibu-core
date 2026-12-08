@@ -64,14 +64,21 @@ ZDR_NON_LOGGING_DIRS: tuple[str, ...] = (
     "coordinator/internal/ws",
 )
 ZDR_LOG_CALL_RE = re.compile(
-    r"(?:\b(?:slog|logger)\.(?:Debug|Info|Warn|Error|Log)\w*"
-    r"|\blog\.(?:Print|Fatal)\w*"
-    r"|\bfmt\.Print\w*"
+    # Any logger value or alias (slog, logger, tr.logger, lg := logger; lg.Info, zerolog chains),
+    # by method name rather than receiver name. `slog.Logger` (the type) is not a call.
+    r"(?:\.(?:Debug|Info|Warn|Error|Log|LogAttrs|DebugContext|InfoContext|WarnContext|ErrorContext)\s*\("
+    r"|\blog\.(?:Print|Fatal|Panic)\w*"
+    r"|\bfmt\.(?:Print\w*|Fprint\w*\(\s*os\.Std(?:err|out))"
+    r"|\bos\.Std(?:err|out)\.Write"
+    r"|^\s*print(?:ln)?\s*\("
     r"|\.(?:Debug|Info|Warn|Error|Fatal|Panic)\s*\(\s*\)\.)"
 )
 ZDR_SENSITIVE_LOG_ARG_RE = re.compile(
     r"\b(?:plainBody|preparedBody|respBody|scrubbedResp|errBody|originalBody|reqBody|decryptedBody|eventBuf|ehbpPlaintext|promptText|completionText|exportedSecret|skBytes)\b"
-    r'|Header\.(?:Get|Values)\(\s*"(?:Authorization|X-Api-Key)"\s*\)'
+    r'|Header\.(?:Get|Values)\(\s*"(?i:authorization|x-api-key)"\s*\)'
+    r'|Header\[\s*"(?i:authorization|x-api-key)"\s*\]'
+    # Logging a whole header map carries Authorization.
+    r"|\b(?:r|req|request|upReq)\.Header\b(?!\s*\.|\s*\[)"
 )
 
 BANNED_DUPLICATES: list[tuple[str, re.Pattern[str], str, str]] = [

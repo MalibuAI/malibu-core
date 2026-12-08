@@ -236,10 +236,10 @@ func TestTEERouterHardening(t *testing.T) {
 		t.Fatal("expected error on non-loopback http upstream")
 	}
 	// n != 1 rejected, best_of dropped, omitted max_tokens injected.
-	if _, _, status, code, _ := prepareUpstreamPayload("/v1/chat/completions", []byte(`{"model":"m","n":8,"messages":[]}`), "m", "up-m", 256, true); status != http.StatusBadRequest || code != "invalid_n" {
+	if _, _, status, code, _ := prepareUpstreamPayload("/v1/chat/completions", []byte(`{"model":"m","n":8,"messages":[]}`), "m", "up-m", 256, true, true); status != http.StatusBadRequest || code != "invalid_n" {
 		t.Fatalf("expected 400 invalid_n for n=8, got status=%d code=%q", status, code)
 	}
-	out, _, status, _, _ := prepareUpstreamPayload("/v1/chat/completions", []byte(`{"model":"m","best_of":4,"prompt_cache_key":"shared-leak","prompt_cache_retention":"24h","cache_control":{"type":"ephemeral"},"store":true,"cache_prompt":true,"messages":[]}`), "m", "up-m", 256, true)
+	out, _, status, _, _ := prepareUpstreamPayload("/v1/chat/completions", []byte(`{"model":"m","best_of":4,"prompt_cache_key":"shared-leak","prompt_cache_retention":"24h","cache_control":{"type":"ephemeral"},"store":true,"cache_prompt":true,"messages":[]}`), "m", "up-m", 256, true, true)
 	if status != 0 {
 		t.Fatalf("unexpected status=%d", status)
 	}
@@ -259,6 +259,29 @@ func TestTEERouterHardening(t *testing.T) {
 	if parsed["store"] != false || parsed["cache_prompt"] != false {
 		t.Fatalf("strict-ZDR must force store=false and cache_prompt=false, got %s", string(out))
 	}
+	// Remote https upstreams never receive the llama.cpp-only cache_prompt field,
+	// and /v1/messages never receives store; a loopback runtime gets cache_prompt on every path.
+	for _, tc := range []struct {
+		path  string
+		local bool
+	}{{"/v1/chat/completions", false}, {"/v1/responses", false}, {"/v1/messages", false}, {"/v1/messages", true}, {"/v1/responses", true}} {
+		got, _, st, _, _ := prepareUpstreamPayload(tc.path, []byte(`{"model":"m","cache_prompt":true,"messages":[],"input":"x"}`), "m", "up-m", 256, true, tc.local)
+		if st != 0 {
+			t.Fatalf("%s local=%v status=%d", tc.path, tc.local, st)
+		}
+		var m map[string]any
+		_ = json.Unmarshal(got, &m)
+		v, has := m["cache_prompt"]
+		if tc.local && v != false {
+			t.Fatalf("%s local: want cache_prompt=false, got %s", tc.path, string(got))
+		}
+		if !tc.local && has {
+			t.Fatalf("%s remote: cache_prompt must not be sent, got %s", tc.path, string(got))
+		}
+		if _, hasStore := m["store"]; tc.path == "/v1/messages" && hasStore {
+			t.Fatalf("/v1/messages must not receive store, got %s", string(got))
+		}
+	}
 	// Upstream model ID scrubbed back to public expectedModel.
 	scrubbed := scrubResponseModel([]byte(`{"id":"1","model":"internal-up-m","system_fingerprint":"fp1"}`), "public-m")
 	if !strings.Contains(string(scrubbed), `"public-m"`) || strings.Contains(string(scrubbed), "internal-up-m") || strings.Contains(string(scrubbed), "system_fingerprint") {
@@ -274,10 +297,22 @@ type stubTDXQuoteProvider struct {
 
 func (s *stubTDXQuoteProvider) Quote(_ context.Context, reportData [ehbp.ReportDataSize]byte) (*ehbp.TDXQuoteResponse, error) {
 	s.lastReportData = reportData
+	quoteHex := s.quoteHex
+	if quoteHex == "" {
+		quoteHex = fakeTDXv4Quote(reportData)
+	}
 	return &ehbp.TDXQuoteResponse{
-		QuoteHex: s.quoteHex,
+		QuoteHex: quoteHex,
 		EventLog: s.eventLog,
 	}, nil
+}
+
+// fakeTDXv4Quote builds a structurally valid v4 quote prefix carrying reportData.
+func fakeTDXv4Quote(reportData [ehbp.ReportDataSize]byte) string {
+	raw := make([]byte, 48+584)
+	raw[0] = 4
+	copy(raw[48+520:], reportData[:])
+	return hex.EncodeToString(raw)
 }
 
 func TestTEERouterConfinedZDRTier1(t *testing.T) {
@@ -300,8 +335,16 @@ func TestTEERouterConfinedZDRTier1(t *testing.T) {
 	}
 
 	confinementHex := strings.Repeat("ab", 32)
+	// A hardware boundary without any quote source is refused (SPEC-054 §1).
+	if _, err := newTEERouter(id, config{
+		UpstreamBaseURL:  "http://127.0.0.1:8000",
+		InboundAuthToken: "tok",
+		Boundary:         "tee",
+	}, logger); err == nil {
+		t.Fatal("expected error for boundary=tee without a quote source")
+	}
+
 	stub := &stubTDXQuoteProvider{
-		quoteHex: "cafe01020304",
 		eventLog: `[{"imr":3,"event":"zdr-confined"}]`,
 	}
 	router, err := newTEERouter(id, config{
@@ -353,7 +396,7 @@ func TestTEERouterConfinedZDRTier1(t *testing.T) {
 	if !bundle.Attested || !bundle.RAMOnlyKey || bundle.Boundary != "enclave" {
 		t.Fatalf("unexpected bundle flags: %+v", bundle)
 	}
-	if bundle.QuoteHex != "cafe01020304" || bundle.ConfinementHash != confinementHex {
+	if bundle.QuoteHex != fakeTDXv4Quote(stub.lastReportData) || bundle.ConfinementHash != confinementHex {
 		t.Fatalf("unexpected quote/confinement: %+v", bundle)
 	}
 	rdBytes, err := hex.DecodeString(bundle.ReportDataHex)

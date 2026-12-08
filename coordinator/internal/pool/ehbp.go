@@ -122,7 +122,8 @@ func (r *Registry) ResolveListingEHBPProvider(modelID string) (Provider, bool) {
 	candidates := r.EntrySnapshot()
 	var fallback []Provider
 	for _, p := range candidates {
-		if !p.ListingEligible() || p.ModelAdmissionPoolID != "" || len(p.EHBPKeyConfig) == 0 || p.EHBPKeyID == "" {
+		// Same transport eligibility as dispatch: a non-tunneled provider's key could never be routed.
+		if !p.ListingEligible() || !p.IsWSTunneled() || p.ModelAdmissionPoolID != "" || len(p.EHBPKeyConfig) == 0 || p.EHBPKeyID == "" {
 			continue
 		}
 		if modelID != "" && !providerServesModelEntry(p, modelID) {

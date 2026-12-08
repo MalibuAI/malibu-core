@@ -79,6 +79,45 @@ func VerifyReportDataWithConfinement(ohttpKeys []byte, confinementProfileHash [3
 }
 
 // TDXQuoteResponse holds the raw quote and event log returned by a TDX attestation socket.
+// TDX quote layout (Intel TDX DCAP Quote Generation Library spec): a 48-byte
+// header whose first two bytes are the little-endian quote version, then the TD
+// quote body. v4 places the body directly after the header; v5 inserts a 2-byte
+// body type and 4-byte body size first. report_data is the last 64 bytes of the
+// TD 1.0 report body (offset 520) in both versions.
+const (
+	tdxQuoteHeaderSize       = 48
+	tdxBodyReportDataOffset  = 520
+	tdxQuoteV5BodyDescriptor = 6
+)
+
+// TDXQuoteReportData extracts report_data from a hex-encoded TDX v4/v5 quote so
+// a server never claims attestation for a quote that does not commit to the
+// report_data it requested.
+func TDXQuoteReportData(quoteHex string) ([ReportDataSize]byte, error) {
+	var out [ReportDataSize]byte
+	raw, err := hex.DecodeString(strings.TrimSpace(quoteHex))
+	if err != nil {
+		return out, Errorf(InvalidInput, "tdx quote is not hex")
+	}
+	if len(raw) < 2 {
+		return out, Errorf(InvalidInput, "tdx quote too short")
+	}
+	var off int
+	switch version := int(raw[0]) | int(raw[1])<<8; version {
+	case 4:
+		off = tdxQuoteHeaderSize + tdxBodyReportDataOffset
+	case 5:
+		off = tdxQuoteHeaderSize + tdxQuoteV5BodyDescriptor + tdxBodyReportDataOffset
+	default:
+		return out, Errorf(InvalidInput, "unsupported tdx quote version %d", version)
+	}
+	if len(raw) < off+ReportDataSize {
+		return out, Errorf(InvalidInput, "tdx quote too short for report_data")
+	}
+	copy(out[:], raw[off:off+ReportDataSize])
+	return out, nil
+}
+
 type TDXQuoteResponse struct {
 	QuoteHex string `json:"quote"`
 	EventLog string `json:"event_log,omitempty"`

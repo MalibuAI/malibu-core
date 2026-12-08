@@ -939,7 +939,7 @@ type DerivedStreamingDecryptReader struct {
 }
 
 // SetRequireFinalFrame configures whether the reader rejects EOF before an
-// authenticated zero-length plaintext end-of-stream frame (SPEC-053).
+// authenticated zero-length plaintext end-of-stream frame (SPEC-054).
 func (r *DerivedStreamingDecryptReader) SetRequireFinalFrame(v bool) {
 	r.requireFinalFrame = v
 }

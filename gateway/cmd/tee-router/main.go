@@ -145,6 +145,10 @@ func newTEERouter(id *ehbp.Identity, cfg config, logger *slog.Logger) (*teeRoute
 	if quoteProvider == nil && strings.TrimSpace(cfg.TDXQuoteSocket) != "" {
 		quoteProvider = &ehbp.DstackSocketQuoteProvider{SocketPath: strings.TrimSpace(cfg.TDXQuoteSocket)}
 	}
+	// SPEC-054 §1: never claim a hardware boundary without a quote source behind it.
+	if isEnclaveBoundary && quoteProvider == nil {
+		return nil, errors.New("enclave/tee boundary requires a TDX quote source (--tdx-quote-socket)")
+	}
 	headerTimeout := cfg.HeaderTimeout
 	if headerTimeout <= 0 {
 		headerTimeout = defaultUpstreamHeaderWait
@@ -302,6 +306,14 @@ func (tr *teeRouter) handleAttestation(w http.ResponseWriter, r *http.Request) {
 				writeJSONError(w, http.StatusServiceUnavailable, "api_error", "tdx_quote_unavailable", "Hardware attestation quote unavailable")
 				return
 			}
+			// The quote must commit to exactly the report_data we asked for
+			// (SHA256(ohttp-keys) || confinement hash) before we call it attested.
+			quoted, rdErr := ehbp.TDXQuoteReportData(fetched.QuoteHex)
+			if rdErr != nil || subtle.ConstantTimeCompare(quoted[:], rd[:]) != 1 {
+				tr.logger.Error("tdx quote report_data mismatch")
+				writeJSONError(w, http.StatusServiceUnavailable, "api_error", "tdx_quote_unavailable", "Hardware attestation quote unavailable")
+				return
+			}
 			tr.mu.Lock()
 			tr.cachedQuote = fetched
 			tr.cachedQuoteKey = bundle.ReportDataHex
@@ -414,6 +426,7 @@ func (tr *teeRouter) handleInference(w http.ResponseWriter, r *http.Request) {
 
 	preparedBody, isStream, status, errCode, errMsg := prepareUpstreamPayload(
 		r.URL.Path, plainBody, expectedModel, upstreamModel, maxOutputCap, tr.strictZDR || isEncrypted,
+		isLoopbackHost(tr.upstreamBase.Hostname()),
 	)
 	clear(plainBody)
 	defer clear(preparedBody)
@@ -684,6 +697,7 @@ func prepareUpstreamPayload(
 	expectedModel, upstreamModel string,
 	maxOutputCap int64,
 	strictZDR bool,
+	localRuntimeUpstream bool,
 ) (out []byte, isStream bool, status int, errCode, errMsg string) {
 	var obj map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &obj); err != nil || obj == nil {
@@ -773,8 +787,14 @@ func prepareUpstreamPayload(
 		if path != "/v1/messages" {
 			obj["store"] = json.RawMessage("false")
 		}
-		if path == "/v1/chat/completions" {
+		// cache_prompt is a local-runtime (llama.cpp) field: disable it on every
+		// path for a loopback runtime, and never send it to a remote https
+		// upstream whose strict schema would reject it with HTTP 400. A vLLM
+		// runtime's server-wide prefix cache must be disabled in deploy config.
+		if localRuntimeUpstream {
 			obj["cache_prompt"] = json.RawMessage("false")
+		} else {
+			delete(obj, "cache_prompt")
 		}
 	}
 

@@ -376,6 +376,18 @@ func (s *Server) handleEHBPChat(w http.ResponseWriter, r *http.Request, state *f
 	}
 
 	chunksChan := relayStream.Chunks
+	buyerGone := func() {
+		relayStream.Cancel("buyer_disconnected")
+		releaseSlot()
+		if !wroteHeader {
+			clearNegotiatedSettlementFinality(w.Header(), rec)
+			p, c := promptEstimate, int64(0)
+			recordTerminalRow(http.StatusRequestTimeout, &p, &c, "Buyer disconnected before EHBP response", "buyer_disconnected", billing.FaultNone, billing.TerminalStateBuyerCancel, "")
+		} else {
+			p, c := promptEstimate, estCompFromRelayed()
+			recordTerminalRow(http.StatusOK, &p, &c, "Buyer disconnected during EHBP stream", "buyer_disconnected", billing.FaultNone, billing.TerminalStateBuyerCancel, "")
+		}
+	}
 	for {
 		select {
 		case chunk, ok := <-chunksChan:
@@ -401,6 +413,12 @@ func (s *Server) handleEHBPChat(w http.ResponseWriter, r *http.Request, state *f
 				return
 			}
 		case streamErr := <-relayStream.Errors:
+			// A buyer disconnect makes the relay emit ErrRelayClosed on Errors at the same
+			// moment r.Context() is done; select picks either, so never charge it to the provider.
+			if r.Context().Err() != nil {
+				buyerGone()
+				return
+			}
 			_ = drainRemaining()
 			releaseSlot()
 			if !wroteHeader {
@@ -435,6 +453,19 @@ func (s *Server) handleEHBPChat(w http.ResponseWriter, r *http.Request, state *f
 				if end.Error == ehbpWSErrorKeyMismatch {
 					_ = rec.logProviderRow(provider, http.StatusUnprocessableEntity, nil, nil, "ehbp key configuration mismatch", ehbpWSErrorKeyMismatch, 0)
 					ehbp.WriteProblemKeyConfig(w, "ehbp key configuration mismatch")
+					return
+				}
+				// Mirror the plaintext path's end-status classes (writeWSEndError) so a
+				// buyer-caused or capacity outcome is not a retryable provider 502. Messages
+				// stay fixed: provider error text may derive from decrypted plaintext.
+				switch end.Status {
+				case "error_context_exceeded":
+					_ = rec.logProviderRow(provider, wsEndHTTPStatus(end.Status), nil, nil, "EHBP request exceeds model context", end.Status, 0)
+					writeError(w, wsEndHTTPStatus(end.Status), "context_exceeds_capacity", "The request exceeds the model's context window")
+					return
+				case "error_queue_full":
+					_ = rec.logProviderRow(provider, http.StatusServiceUnavailable, nil, nil, "Selected EHBP provider queue full", end.Status, 0)
+					writeError(w, http.StatusServiceUnavailable, "ehbp_capacity_exhausted", "Selected EHBP provider has no free capacity")
 					return
 				}
 				_ = rec.logProviderRow(provider, http.StatusBadGateway, nil, nil, "EHBP upstream failed before response", "ehbp_upstream_failed", 0)
@@ -488,16 +519,7 @@ func (s *Server) handleEHBPChat(w http.ResponseWriter, r *http.Request, state *f
 			recordTerminalRow(http.StatusOK, promptTok, compTok, "", "", faultFlag, termState, end.Receipt)
 			return
 		case <-r.Context().Done():
-			relayStream.Cancel("buyer_disconnected")
-			releaseSlot()
-			if !wroteHeader {
-				clearNegotiatedSettlementFinality(w.Header(), rec)
-				p, c := promptEstimate, int64(0)
-				recordTerminalRow(http.StatusRequestTimeout, &p, &c, "Buyer disconnected before EHBP response", "buyer_disconnected", billing.FaultNone, billing.TerminalStateBuyerCancel, "")
-			} else {
-				p, c := promptEstimate, estCompFromRelayed()
-				recordTerminalRow(http.StatusOK, &p, &c, "Buyer disconnected during EHBP stream", "buyer_disconnected", billing.FaultNone, billing.TerminalStateBuyerCancel, "")
-			}
+			buyerGone()
 			return
 		}
 	}

@@ -724,7 +724,11 @@ func (s *Server) handleEHBPCoordinatorRequest(
 	requestBound := s.effectiveStreamCeiling(maxTokens, promptEstimate, false)
 	deadlines.armCeiling(requestBound)
 
-	reservationTokens := promptEstimate + maxTokens
+	// Reserve against the same prompt-token upper bound the coordinator enforces
+	// (coordinator/internal/buyer/ehbp.go inputBound) so a provider-reported usage
+	// can never settle past the wallet/allowance reservation.
+	promptUpperBound := max(int64(len(encBody)/2), 512)
+	reservationTokens := promptUpperBound + maxTokens
 	concurrencyLimit := s.concurrencyLimitForAccount(subject.AccountID)
 	if authn.Demo {
 		concurrencyLimit = s.cfg.Quotas.DemoConcurrency
@@ -827,7 +831,7 @@ func (s *Server) handleEHBPCoordinatorRequest(
 			s.setCoordinatorChatContext(upReq.Header, r, subject.AccountID)
 			advertiseCapacityShed429(upReq.Header)
 			if !authn.Demo && authn.WalletSession == nil {
-				setAllowanceRequestHeaders(upReq.Header, model, window, promptEstimate, maxTokens, subject.AllowanceRequired)
+				setAllowanceRequestHeaders(upReq.Header, model, window, promptUpperBound, maxTokens, subject.AllowanceRequired)
 			}
 			upReq.Header.Set(effectiveMaxOutputTokensHeader, strconv.FormatInt(maxTokens, 10))
 		}
@@ -931,9 +935,8 @@ func (s *Server) handleEHBPCoordinatorRequest(
 		if pTok < 0 {
 			pTok = 0
 		}
-		maxPromptBound := max(int64(len(encBody)), 4096)
-		if pTok > maxPromptBound {
-			pTok = maxPromptBound
+		if pTok > promptUpperBound {
+			pTok = promptUpperBound
 		}
 		if cTok < 0 {
 			cTok = 0

@@ -49,8 +49,14 @@ func (s *Server) handleEHBPWellKnownKeys(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusServiceUnavailable, "ehbp_keys_unavailable", "Provider pool is unavailable")
 		return
 	}
+	owned, ownErr := s.buyerOwnedProviders(r.Context())
+	if ownErr != nil {
+		writeError(w, http.StatusServiceUnavailable, "ehbp_keys_unavailable", "Unable to evaluate provider ownership")
+		return
+	}
 	modelID := ehbpRequestedModel(r)
-	provider, ok := s.pool.ResolveListingEHBPProvider(modelID)
+	excludeKeyID := strings.TrimSpace(r.URL.Query().Get("exclude_key_id"))
+	provider, ok := s.pool.ResolveListingEHBPProviderExcluding(modelID, owned, excludeKeyID)
 	if !ok {
 		writeError(w, http.StatusNotFound, "ehbp_keys_unavailable", "No EHBP-capable provider is currently available")
 		return
@@ -82,19 +88,25 @@ func (s *Server) serveEHBPKeysJSON(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "ehbp_keys_unavailable", "Provider pool is unavailable")
 		return
 	}
+	owned, ownErr := s.buyerOwnedProviders(r.Context())
+	if ownErr != nil {
+		writeError(w, http.StatusServiceUnavailable, "ehbp_keys_unavailable", "Unable to evaluate provider ownership")
+		return
+	}
 	modelID := ehbpRequestedModel(r)
 	requestedKeyID := strings.TrimSpace(r.URL.Query().Get("key_id"))
 	if requestedKeyID == "" {
 		requestedKeyID = strings.TrimSpace(r.Header.Get(ehbpKeyIDHeader))
 	}
+	excludeKeyID := strings.TrimSpace(r.URL.Query().Get("exclude_key_id"))
 	var (
 		provider pool.Provider
 		ok       bool
 	)
 	if requestedKeyID != "" {
-		provider, ok, _ = s.pool.ResolveEHBPProvider(modelID, requestedKeyID)
+		provider, ok, _ = s.pool.ResolveEHBPProviderExcluding(modelID, requestedKeyID, owned)
 	} else {
-		provider, ok = s.pool.ResolveListingEHBPProvider(modelID)
+		provider, ok = s.pool.ResolveListingEHBPProviderExcluding(modelID, owned, excludeKeyID)
 	}
 	if !ok {
 		writeError(w, http.StatusNotFound, "ehbp_keys_unavailable", "No EHBP-capable provider is currently available")
@@ -258,15 +270,25 @@ func (s *Server) handleEHBPChat(w http.ResponseWriter, r *http.Request, state *f
 	state.routingDone = s.now()
 	w.Header().Set("X-MacProvider-Internal-Request-ID", rec.requestID)
 	wireBody := fmt.Sprintf("%s%s:%s:%s", ehbpWSRequestPrefix, hex.EncodeToString(encapBytes), family, base64.StdEncoding.EncodeToString(encryptedBody))
-	if _, snapErr := rec.recordRouteSnapshot([]byte(wireBody), provider); snapErr != nil {
+	settlementMetadata, snapErr := rec.recordRouteSnapshot(encryptedBody, provider)
+	if snapErr != nil {
 		w.Header().Set(settlementNoPriorDispatchHeader, "1")
 		writeRouteSnapshotError(w, rec, snapErr)
 		return
 	}
+	if !prepareStreamingSettlementFinality(w.Header(), rec, settlementMetadata != nil) && settlementMetadata != nil {
+		declareInternalSettlementOutcomeTrailers(w.Header(), rec)
+	}
 	rec.beginDispatchAttempt()
 	rec.markProviderDispatched()
 
-	relayStream, err := s.relay(providerws.WithEHBPEncoding(dispatchCtx), provider, rec.requestID, []byte(wireBody), true)
+	ehbpCtx := providerws.WithEHBPEncoding(dispatchCtx)
+	var relayStream *providerws.RelayStream
+	if settlementMetadata != nil && s.settlementRelay != nil {
+		relayStream, err = s.settlementRelay(ehbpCtx, provider, rec.requestID, []byte(wireBody), true, settlementMetadata)
+	} else {
+		relayStream, err = s.relay(ehbpCtx, provider, rec.requestID, []byte(wireBody), true)
+	}
 	if err != nil {
 		w.Header().Set(settlementNoPriorDispatchHeader, "1")
 		_ = rec.logProviderRow(provider, http.StatusBadGateway, nil, nil, "EHBP dispatch failed", "ehbp_dispatch_failed", 0)

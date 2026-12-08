@@ -271,3 +271,65 @@ func TestBuyerEHBPKeyDiscoveryAndE2ERoundTripAnd422(t *testing.T) {
 		t.Fatalf("expected 200 OK with canary after 422 recovery, got %d: %s", recResp.StatusCode, recPlain)
 	}
 }
+
+func TestBuyerEHBPKeyDiscoveryExcludesOwnedProviderAndExcludeKeyID(t *testing.T) {
+	clock := time.Unix(1_800_000_000, 0).UTC()
+	reg := pool.NewRegistry(nil)
+	ownedID, _ := ehbp.NewIdentity()
+	otherID, _ := ehbp.NewIdentity()
+	ownedFP := registerEHBPProvider(t, reg, clock, "p-owned", "s-owned", "malibu/qwen3-32b", ownedID)
+	otherFP := registerEHBPProvider(t, reg, clock, "p-other", "s-other", "malibu/qwen3-32b", otherID)
+
+	// Give p-owned more free slots so it would normally be picked first.
+	ownedSlots, otherSlots := 8, 1
+	reg.ApplyStateUpdate("p-owned", "s-owned", pool.StateUpdate{State: pool.StateReady, SlotsFree: &ownedSlots, At: clock})
+	reg.ApplyStateUpdate("p-other", "s-other", pool.StateUpdate{State: pool.StateReady, SlotsFree: &otherSlots, At: clock})
+
+	srv := NewServer(
+		reg,
+		zerolog.Nop(),
+		clock,
+		WithGatewayServiceToken("gw-secret"),
+		WithBuyerOwnershipLookup(func(_ context.Context, accountID string, _ []int64) (map[string]bool, error) {
+			if accountID == "acct-owner" {
+				return map[string]bool{"p-owned": true}, nil
+			}
+			return nil, nil
+		}),
+	)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// 1. Authenticated buyer who owns p-owned gets p-other's key (no 422 loop).
+	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/v1/ehbp/keys?model=malibu/qwen3-32b", nil)
+	req.Header.Set("Authorization", "Bearer gw-secret")
+	req.Header.Set("X-MacProvider-Account", "acct-owner")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET /v1/ehbp/keys: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200, got %d", resp.StatusCode)
+	}
+	var payload ehbpKeyJSONResponse
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if payload.KeyID != otherFP {
+		t.Fatalf("expected owned provider key %q to be excluded and receive %q, got %q", ownedFP, otherFP, payload.KeyID)
+	}
+
+	// 2. Anonymous caller passing ?exclude_key_id=<ownedFP> also skips p-owned.
+	req2, _ := http.NewRequest(http.MethodGet, ts.URL+"/v1/ehbp/keys?model=malibu/qwen3-32b&exclude_key_id="+ownedFP, nil)
+	resp2, err := http.DefaultClient.Do(req2)
+	if err != nil {
+		t.Fatalf("GET /v1/ehbp/keys exclude_key_id: %v", err)
+	}
+	defer resp2.Body.Close()
+	var payload2 ehbpKeyJSONResponse
+	_ = json.NewDecoder(resp2.Body).Decode(&payload2)
+	if payload2.KeyID != otherFP {
+		t.Fatalf("expected exclude_key_id=%q to return %q, got %q", ownedFP, otherFP, payload2.KeyID)
+	}
+}

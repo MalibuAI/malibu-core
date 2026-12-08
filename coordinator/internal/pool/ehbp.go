@@ -115,13 +115,35 @@ func (r *Registry) ResolveEHBPProviderExcluding(modelID, requestedKeyID string, 
 // public EHBP key configuration for key discovery (allowing temporarily saturated
 // providers to advertise their public key while idle ones are preferred).
 func (r *Registry) ResolveListingEHBPProvider(modelID string) (Provider, bool) {
-	if p, ok, _ := r.ResolveEHBPProvider(modelID, ""); ok {
+	return r.ResolveListingEHBPProviderExcluding(modelID, nil, "")
+}
+
+// ResolveListingEHBPProviderExcluding finds a listing-eligible WS-tunneled EHBP
+// provider while honoring buyer ownership exclusions and an optional excluded key ID.
+func (r *Registry) ResolveListingEHBPProviderExcluding(modelID string, excludeProviderIDs map[string]bool, excludeKeyID string) (Provider, bool) {
+	excludeKeyID = strings.TrimSpace(excludeKeyID)
+	effectiveExclude := excludeProviderIDs
+	if excludeKeyID != "" {
+		effectiveExclude = make(map[string]bool, len(excludeProviderIDs)+4)
+		for k, v := range excludeProviderIDs {
+			effectiveExclude[k] = v
+		}
+		for _, p := range r.EntrySnapshot() {
+			if strings.EqualFold(strings.TrimSpace(p.EHBPKeyID), excludeKeyID) {
+				effectiveExclude[p.ProviderID] = true
+			}
+		}
+	}
+	if p, ok, _ := r.ResolveEHBPProviderExcluding(modelID, "", effectiveExclude); ok {
 		return p, true
 	}
 	modelID = strings.TrimSpace(modelID)
 	candidates := r.EntrySnapshot()
 	var fallback []Provider
 	for _, p := range candidates {
+		if effectiveExclude[p.ProviderID] {
+			continue
+		}
 		// Same transport eligibility as dispatch: a non-tunneled provider's key could never be routed.
 		if !p.ListingEligible() || !p.IsWSTunneled() || p.ModelAdmissionPoolID != "" || len(p.EHBPKeyConfig) == 0 || p.EHBPKeyID == "" {
 			continue

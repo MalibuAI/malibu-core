@@ -82,6 +82,35 @@ type ehbpKeyJSONPayload struct {
 	Boundary     string `json:"boundary"`
 }
 
+type discardResponseWriter struct {
+	hdr http.Header
+}
+
+func (d *discardResponseWriter) Header() http.Header         { return d.hdr }
+func (d *discardResponseWriter) Write(p []byte) (int, error) { return len(p), nil }
+func (d *discardResponseWriter) WriteHeader(int)             {}
+
+// optionalEHBPBuyerAccountID extracts the buyer's account ID when the caller
+// presents valid credentials on key discovery, without blocking anonymous
+// discovery requests.
+func (s *Server) optionalEHBPBuyerAccountID(r *http.Request) string {
+	if strings.TrimSpace(r.Header.Get("Authorization")) == "" && strings.TrimSpace(r.Header.Get("X-Api-Key")) == "" {
+		return ""
+	}
+	dw := &discardResponseWriter{hdr: make(http.Header)}
+	authn, ok := s.authenticateAny(dw, r)
+	if !ok {
+		return ""
+	}
+	if authn.WalletSession != nil {
+		return authn.WalletSession.Session.AccountID
+	}
+	if authn.Bearer != nil {
+		return authn.Bearer.AccountID
+	}
+	return ""
+}
+
 func (s *Server) handleEHBPWellKnownKeys(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	if r.Method != http.MethodGet {
@@ -92,7 +121,7 @@ func (s *Server) handleEHBPWellKnownKeys(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusNotFound, "not_found", "ehbp_disabled", "EHBP is disabled")
 		return
 	}
-	resolved, status, code, msg := s.resolveEHBPKey(r.Context(), ehbpInboundModel(r), strings.TrimSpace(r.Header.Get(ehbpKeyIDHeader)))
+	resolved, status, code, msg := s.resolveEHBPKey(r, ehbpInboundModel(r), strings.TrimSpace(r.Header.Get(ehbpKeyIDHeader)))
 	if status != 0 {
 		writeError(w, status, "api_error", code, msg)
 		return
@@ -115,7 +144,7 @@ func (s *Server) handleEHBPKeysJSON(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "ehbp_disabled", "EHBP is disabled")
 		return
 	}
-	resolved, status, code, msg := s.resolveEHBPKey(r.Context(), ehbpInboundModel(r), strings.TrimSpace(r.Header.Get(ehbpKeyIDHeader)))
+	resolved, status, code, msg := s.resolveEHBPKey(r, ehbpInboundModel(r), strings.TrimSpace(r.Header.Get(ehbpKeyIDHeader)))
 	if status != 0 {
 		writeError(w, status, "api_error", code, msg)
 		return
@@ -179,7 +208,8 @@ func (s *Server) matchEHBPTEEModel(ctx context.Context, model string) (config.Ro
 	return config.RouterBackendModelConfig{}, false, nil
 }
 
-func (s *Server) resolveEHBPKey(ctx context.Context, model string, requestedKeyID string) (resolvedEHBPKey, int, string, string) {
+func (s *Server) resolveEHBPKey(r *http.Request, model string, requestedKeyID string) (resolvedEHBPKey, int, string, string) {
+	ctx := r.Context()
 	if m, isTEE, err := s.matchEHBPTEEModel(ctx, model); err != nil {
 		return resolvedEHBPKey{}, http.StatusServiceUnavailable, "coordinator_unavailable", "Coordinator status unavailable"
 	} else if isTEE {
@@ -194,7 +224,9 @@ func (s *Server) resolveEHBPKey(ctx context.Context, model string, requestedKeyI
 			Boundary:    boundary,
 		}, 0, "", ""
 	}
-	raw, keyID, resolvedModel, status, code, msg := s.fetchCoordinatorEHBPKeys(ctx, model, requestedKeyID)
+	buyerAccountID := s.optionalEHBPBuyerAccountID(r)
+	excludeKeyID := strings.TrimSpace(r.URL.Query().Get("exclude_key_id"))
+	raw, keyID, resolvedModel, status, code, msg := s.fetchCoordinatorEHBPKeys(r, model, requestedKeyID, excludeKeyID, buyerAccountID)
 	if status != 0 {
 		return resolvedEHBPKey{}, status, code, msg
 	}
@@ -233,15 +265,13 @@ func (s *Server) fetchEHBPUpstreamKeys(ctx context.Context, baseURL string) ([]b
 	if err != nil || !bytes.Equal(raw, canonical) {
 		return nil, "", "", errors.New("tee key config must be canonical single-config RFC 9458 bytes")
 	}
-	boundary := strings.TrimSpace(resp.Header.Get(ehbpBoundaryHeader))
-	if boundary == "" {
-		boundary = "proxy"
-	}
-	return canonical, ehbp.ConfigFingerprint(canonical), boundary, nil
+	// SPEC-054 §1 / A1: until clients verify DCAP hardware attestation quotes
+	// end-to-end (#20), gateway discovery MUST NOT advertise "tee"/"enclave".
+	return canonical, ehbp.ConfigFingerprint(canonical), "proxy", nil
 }
 
-func (s *Server) fetchCoordinatorEHBPKeys(ctx context.Context, model, keyID string) ([]byte, string, string, int, string, string) {
-	reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+func (s *Server) fetchCoordinatorEHBPKeys(inbound *http.Request, model, keyID, excludeKeyID, buyerAccountID string) ([]byte, string, string, int, string, string) {
+	reqCtx, cancel := context.WithTimeout(inbound.Context(), 5*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, strings.TrimRight(s.coordinatorBuyerURL(), "/")+"/v1/ehbp/keys", nil)
 	if err != nil {
@@ -254,7 +284,13 @@ func (s *Server) fetchCoordinatorEHBPKeys(ctx context.Context, model, keyID stri
 	if keyID != "" {
 		q.Set("key_id", keyID)
 	}
+	if excludeKeyID != "" {
+		q.Set("exclude_key_id", excludeKeyID)
+	}
 	req.URL.RawQuery = q.Encode()
+	if buyerAccountID != "" {
+		s.setCoordinatorChatContext(req.Header, inbound, buyerAccountID)
+	}
 	resp, err := s.ehbpNoRedirectClient().Do(req)
 	if err != nil {
 		return nil, "", "", http.StatusServiceUnavailable, "ehbp_keys_unavailable", "Coordinator key discovery unavailable"
@@ -970,6 +1006,10 @@ func copyEHBPBuyerResponseHeaders(dst, src http.Header, defaultBoundary string, 
 	boundary := strings.TrimSpace(src.Get(ehbpBoundaryHeader))
 	if boundary == "" {
 		boundary = defaultBoundary
+	}
+	// SPEC-054 §1 / A1: never advertise "tee"/"enclave" to unverified clients.
+	if boundary != "" && boundary != "provider" {
+		boundary = "proxy"
 	}
 	if boundary != "" {
 		dst.Set(ehbpBoundaryHeader, boundary)

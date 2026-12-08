@@ -3,6 +3,8 @@ package buyer
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -132,9 +134,20 @@ func (b *billingRecorder) recordRouteSnapshot(providerBody []byte, provider pool
 	if provider.ArtifactIdentity != nil && !byomBinding.ArtifactDerived() && !verifiedNVIDIALoopback {
 		return nil, fmt.Errorf("artifact identity requires admission and feed evidence")
 	}
-	rawPromptHash, err := coordinatorPromptHash(providerBody)
-	if err != nil {
-		return nil, err
+	var (
+		rawPromptHash   string
+		promptHashBasis = promptHashBasisCoordinatorV1
+	)
+	if b.ehbpBounds != nil {
+		sum := sha256.Sum256(providerBody)
+		rawPromptHash = hex.EncodeToString(sum[:])
+		promptHashBasis = billing.PromptHashBasisEHBPCiphertextV1
+	} else {
+		var hashErr error
+		rawPromptHash, hashErr = coordinatorPromptHash(providerBody)
+		if hashErr != nil {
+			return nil, hashErr
+		}
 	}
 	snapshot := b.routeSnapshotFor(provider, prereq, routeMode, attemptN, settlementCfg.PendingDeadlineSeconds)
 	promptHash, err := store.KeyPromptHash(ctx, snapshot.AccountScope, rawPromptHash)
@@ -142,7 +155,7 @@ func (b *billingRecorder) recordRouteSnapshot(providerBody []byte, provider pool
 		return nil, wrapRouteSnapshotGuardPressure(err)
 	}
 	snapshot.PaidEntrypoint = billing.PaidEntrypointCoordinatorBuyerChat
-	snapshot.PromptHashBasis = promptHashBasisCoordinatorV1
+	snapshot.PromptHashBasis = promptHashBasis
 	snapshot.PromptHash = promptHash
 	if externalRuntime {
 		snapshot.RuntimeSource = provider.RuntimeSource

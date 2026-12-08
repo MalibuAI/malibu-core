@@ -1064,9 +1064,9 @@ func (s *Server) Handler() http.Handler {
 	// are not rejected with 405.
 	r.Head("/healthz", s.handleHealthz)
 	r.Get("/v1/models", s.handleModels)
-	r.Get("/.well-known/hpke-keys", s.handleEHBPWellKnownKeys)
-	r.Get("/v1/.well-known/hpke-keys", s.handleEHBPWellKnownKeys)
-	r.Get("/v1/ehbp/keys", s.handleEHBPKeysJSON)
+	r.With(s.optionalGatewayContextMiddleware).Get("/.well-known/hpke-keys", s.handleEHBPWellKnownKeys)
+	r.With(s.optionalGatewayContextMiddleware).Get("/v1/.well-known/hpke-keys", s.handleEHBPWellKnownKeys)
+	r.With(s.optionalGatewayContextMiddleware).Get("/v1/ehbp/keys", s.handleEHBPKeysJSON)
 	r.Get("/v1/rate-card", s.handleRateCard)
 	r.Get("/v1/rate-card.sig", s.handleRateCardSig)
 	r.Get("/v1/demand-rank", s.handleDemandRank)
@@ -1135,6 +1135,27 @@ func (s *Server) gatewayContextMiddleware(next http.Handler) http.Handler {
 				return
 			}
 			writeError(w, http.StatusUnauthorized, "unauthorized", "Gateway account context is required")
+			return
+		}
+		ctx := context.WithValue(r.Context(), authenticatedAccountContextKey{}, account)
+		ctx = context.WithValue(ctx, routingIdentityContextKey{}, parseRoutingIdentity(r.Header))
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+// optionalGatewayContextMiddleware attaches the verified gateway buyer account
+// context when a trusted gateway bearer is present, without blocking anonymous
+// public discovery endpoints such as /.well-known/hpke-keys and /v1/ehbp/keys.
+func (s *Server) optionalGatewayContextMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !s.internalBearerAuthorizedRemote(r.Header, r.RemoteAddr) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		accountID := sanitizeAccountID(r.Header.Get("X-MacProvider-Account"))
+		account, err := requestlog.NewAuthenticatedAccount(accountID)
+		if err != nil {
+			next.ServeHTTP(w, r)
 			return
 		}
 		ctx := context.WithValue(r.Context(), authenticatedAccountContextKey{}, account)

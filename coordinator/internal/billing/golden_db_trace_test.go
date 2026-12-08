@@ -94,6 +94,22 @@ SELECT COALESCE(SUM(MAX(rh.bound_credits - COALESCE(pch.bound_credits, 0), 0)), 
 	var blockedCnt int
 	_ = store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM affiliate_attributions WHERE (referrer_account_id = ? OR referred_account_id = ?) AND blocked_reason != ''`, account, account).Scan(&blockedCnt)
 
+	loopbackReceiptState := "none"
+	var lrcQuarantined, lrcProviderCredits int64
+	if err := store.db.QueryRowContext(ctx, `
+SELECT lrc.quarantined, lrc.provider_credits
+  FROM ledger_request_credits lrc
+  JOIN ledger_provider_identity_snapshots pis
+    ON pis.provider_id = lrc.provider_id AND pis.assigned_id = lrc.provider_assigned_id
+ WHERE lrc.request_id = ? AND pis.runtime_source = 'llamacpp_loopback'
+ ORDER BY lrc.id DESC LIMIT 1`, fleetReqID).Scan(&lrcQuarantined, &lrcProviderCredits); err == nil {
+		if lrcQuarantined == 0 && lrcProviderCredits > 0 {
+			loopbackReceiptState = "verified_nvidia"
+		} else {
+			loopbackReceiptState = "quarantined"
+		}
+	}
+
 	bal, err := store.PrepaidBalanceFor(ctx, account)
 	if err != nil {
 		t.Fatalf("PrepaidBalanceFor: %v", err)
@@ -113,6 +129,7 @@ SELECT COALESCE(SUM(MAX(rh.bound_credits - COALESCE(pch.bound_credits, 0), 0)), 
 		"promo_spent":            int(bal.PromoSpent / unitCredits),
 		"affiliate_status":       affStatus,
 		"self_referral_detected": blockedCnt > 0,
+		"loopback_receipt_state": loopbackReceiptState,
 	}
 }
 

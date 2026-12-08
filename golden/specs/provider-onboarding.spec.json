@@ -1,12 +1,13 @@
 {
   "id": "provider-onboarding",
   "name": "Provider Registration, Token Lifecycle & Pool Admission",
-  "spec_version": "1.0.1",
-  "description": "Models provider token minting (at most one active token per provider_id), WS admission into pool, trust tier promotion/rejection, and custody sweep kick on revocation.",
+  "spec_version": "1.1.0",
+  "description": "Models provider token minting (at most one active token per provider_id), WS admission into pool (including coordinator-verified NVIDIA llamacpp_loopback vs sandboxed loopback), trust tier promotion/rejection, and custody sweep kick on revocation.",
   "db_state_mapping": {
     "token_state": "auth.sqlite:provider_tokens (none | active | revoked)",
     "pool_state": "pool.Registry:in-memory state (offline | ready | draining)",
-    "trust_tier": "pool.Registry:tier (none | provisional | trusted | rejected)"
+    "trust_tier": "pool.Registry:tier (none | provisional | trusted | rejected)",
+    "loopback_admission": "pool.Registry: verified_nvidia | sandboxed | none for loopback sessions"
   },
   "variables": {
     "token_state": [
@@ -24,12 +25,18 @@
       "provisional",
       "trusted",
       "rejected"
+    ],
+    "loopback_admission": [
+      "none",
+      "sandboxed",
+      "verified_nvidia"
     ]
   },
   "initial": {
     "token_state": "none",
     "pool_state": "offline",
-    "trust_tier": "none"
+    "trust_tier": "none",
+    "loopback_admission": "none"
   },
   "actions": [
     {
@@ -45,6 +52,31 @@
       "updates": {
         "pool_state": "'ready'",
         "trust_tier": "'provisional'"
+      }
+    },
+    {
+      "name": "AdmitVerifiedNVIDIALoopbackWS",
+      "guard": "token_state == 'active' and pool_state == 'offline' and trust_tier != 'rejected' and loopback_admission == 'none'",
+      "updates": {
+        "pool_state": "'ready'",
+        "trust_tier": "'provisional'",
+        "loopback_admission": "'verified_nvidia'"
+      }
+    },
+    {
+      "name": "AdmitUnverifiedLoopbackSandboxed",
+      "guard": "token_state == 'active' and pool_state == 'offline' and trust_tier != 'rejected' and loopback_admission == 'none'",
+      "updates": {
+        "pool_state": "'ready'",
+        "trust_tier": "'provisional'",
+        "loopback_admission": "'sandboxed'"
+      }
+    },
+    {
+      "name": "DemoteVerifiedNVIDIALoopback",
+      "guard": "loopback_admission == 'verified_nvidia' and pool_state in ['ready', 'draining']",
+      "updates": {
+        "loopback_admission": "'sandboxed'"
       }
     },
     {
@@ -65,7 +97,8 @@
       "name": "DisconnectProvider",
       "guard": "pool_state in ['ready', 'draining']",
       "updates": {
-        "pool_state": "'offline'"
+        "pool_state": "'offline'",
+        "loopback_admission": "'none'"
       }
     },
     {
@@ -73,7 +106,8 @@
       "guard": "token_state == 'active'",
       "updates": {
         "token_state": "'revoked'",
-        "pool_state": "'offline'"
+        "pool_state": "'offline'",
+        "loopback_admission": "'none'"
       }
     },
     {
@@ -82,7 +116,8 @@
       "updates": {
         "token_state": "'revoked'",
         "pool_state": "'offline'",
-        "trust_tier": "'rejected'"
+        "trust_tier": "'rejected'",
+        "loopback_admission": "'none'"
       }
     }
   ],
@@ -101,6 +136,11 @@
       "name": "TrustedRequiresIssuedOrRevokedToken",
       "expr": "trust_tier != 'trusted' or token_state != 'none'",
       "description": "A provider cannot reach trusted tier without ever having been minted a token."
+    },
+    {
+      "name": "VerifiedLoopbackRequiresActiveSession",
+      "expr": "loopback_admission == 'none' or (pool_state != 'offline' and token_state == 'active')",
+      "description": "A loopback admission state is only active on a connected pool session with an active provider token."
     }
   ],
   "terminal_states": [

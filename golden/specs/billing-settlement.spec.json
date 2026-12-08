@@ -1,8 +1,8 @@
 {
   "id": "billing-settlement",
-  "name": "Prepaid Balance, Fleet/Routed Split Holds, Direct Deposits & Affiliate Commission Conservation",
-  "spec_version": "1.4.0",
-  "description": "Models prepaid Base USDC confirmation (x402 EIP-3009 and direct ERC-20 deposit intents), isolated promo credits spent strictly before paid Base USDC across independent fleet and routed hold dimensions (including simultaneous fleet+routed holds and split holds covered entirely by promo), affiliate commission accrual/maturation/conversion strictly gated on paid USDC spend, and strict conservation invariants.",
+  "name": "Prepaid Balance, Fleet/Routed Split Holds, Direct Deposits, Verified Loopback Settlement & Affiliate Commission Conservation",
+  "spec_version": "1.5.0",
+  "description": "Models prepaid Base USDC confirmation (x402 EIP-3009 and direct ERC-20 deposit intents), isolated promo credits spent strictly before paid Base USDC across independent fleet and routed hold dimensions, coordinator-verified NVIDIA llamacpp_loopback settlement gated on confirmed funding and bound Ed25519 receipts, affiliate commission accrual/maturation/conversion strictly gated on paid USDC spend, and strict conservation invariants.",
   "db_state_mapping": {
     "payment_status": "billing.sqlite:prepaid_payments.status (none | pending | credited | expired)",
     "deposit_intent_status": "billing.sqlite:prepaid_deposit_intents.status (none | open | claimed | expired)",
@@ -17,7 +17,8 @@
     "routed_promo_held": "promo_credit_holds active held promo units (source_type='routed')",
     "promo_spent": "billing.sqlite:promo_credit_balances.spent_credits (normalized promo units)",
     "affiliate_status": "billing.sqlite:affiliate_ledger.status (none | pending | available | converted | void)",
-    "self_referral_detected": "billing.sqlite:affiliate_attributions.blocked_reason != '' via account_wallet_links or account_payout_wallets"
+    "self_referral_detected": "billing.sqlite:affiliate_attributions.blocked_reason != '' via account_wallet_links or account_payout_wallets",
+    "loopback_receipt_state": "billing.sqlite:ledger_request_credits + settlement_attempt_outputs for llamacpp_loopback (none | quarantined | verified_nvidia)"
   },
   "variables": {
     "payment_status": ["none", "pending", "credited", "expired"],
@@ -33,7 +34,8 @@
     "routed_promo_held": [0, 1],
     "promo_spent": [0, 1, 2],
     "affiliate_status": ["none", "pending", "available", "converted", "void"],
-    "self_referral_detected": [false, true]
+    "self_referral_detected": [false, true],
+    "loopback_receipt_state": ["none", "quarantined", "verified_nvidia"]
   },
   "initial": {
     "payment_status": "none",
@@ -49,7 +51,8 @@
     "routed_promo_held": 0,
     "promo_spent": 0,
     "affiliate_status": "none",
-    "self_referral_detected": false
+    "self_referral_detected": false,
+    "loopback_receipt_state": "none"
   },
   "actions": [
     {
@@ -349,6 +352,20 @@
         "affiliate_status": "'converted'",
         "promo_granted": "promo_granted + 1"
       }
+    },
+    {
+      "name": "SettleVerifiedNVIDIALoopback",
+      "guard": "loopback_receipt_state == 'none' and (payment_status == 'credited' or deposit_intent_status == 'claimed')",
+      "updates": {
+        "loopback_receipt_state": "'verified_nvidia'"
+      }
+    },
+    {
+      "name": "QuarantineUnverifiedLoopback",
+      "guard": "loopback_receipt_state == 'none'",
+      "updates": {
+        "loopback_receipt_state": "'quarantined'"
+      }
     }
   ],
   "invariants": [
@@ -386,6 +403,11 @@
       "name": "NoMaturationOnMatchingWalletSelfReferral",
       "expr": "not self_referral_detected or affiliate_status in ['none', 'void', 'converted']",
       "description": "Synchronized matching EVM or Solana wallet links block accrual and void unsettled affiliate commissions atomically."
+    },
+    {
+      "name": "VerifiedNVIDIALoopbackRequiresConfirmedFunding",
+      "expr": "loopback_receipt_state != 'verified_nvidia' or payment_status == 'credited' or deposit_intent_status == 'claimed'",
+      "description": "Verified NVIDIA loopback paid settlement only settles non-quarantined ProviderCredits with confirmed buyer funding; unverified loopback remains quarantined."
     }
   ],
   "terminal_states": [

@@ -23,7 +23,7 @@
     },
     "provider-onboarding": {
       "spec_file": "golden/specs/provider-onboarding.spec.json",
-      "spec_sha256": "a0864c2be4ce2d18dd26e87dd36915c11a923b95b39f6364b031df0729ec58ba",
+      "spec_sha256": "700d3953e5d3370fe8c051faec95158e9b0236c68f27f9641bfc389d932dfdcd",
       "broken_config": "golden/specs/provider-onboarding.broken.json",
       "broken_sha256": "f23e81bbe31f4caef3ced148893031b6dd5a243e76212ed107998626552f12dd",
       "modeled_files": [
@@ -58,7 +58,7 @@
     },
     "billing-settlement": {
       "spec_file": "golden/specs/billing-settlement.spec.json",
-      "spec_sha256": "1e267f1524a559fa6682f97004da57b1ccc2118405eb2919734974e11be24f26",
+      "spec_sha256": "084eccb83d7812bb8031179874daecefcd451b16d554fc0dcb5b601ba1517a4c",
       "broken_config": "golden/specs/billing-settlement.broken.json",
       "broken_sha256": "3cdee64440cdbf409e223ef11fde795d5d99d6367b5ae6186a217205886fe893",
       "modeled_files": [

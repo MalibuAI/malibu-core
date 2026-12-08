@@ -1,6 +1,12 @@
 // Package tee verifies Malibu Intel TDX hardware attestation bundles bound to
 // EHBP RFC 9458 HPKE keys and Confined ZDR profile digests (SPEC-054, #20).
 //
+// Scope: this stdlib-only verifier performs structural Intel TDX v4/v5 quote
+// parsing (`tee_type`, v5 `body_type`/`body_size`) and constant-time
+// `report_data` binding verification (`SHA256(ohttp-keys) || confinement_hash`).
+// It does NOT verify the Intel DCAP ECDSA-P256 / PCK certificate chain;
+// `Result.QuoteSignatureVerified` is always explicitly reported as `false`.
+//
 // Zero external dependencies (Go standard library only).
 package tee
 
@@ -8,12 +14,16 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"mime"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 )
 
@@ -26,8 +36,13 @@ const (
 	AttestationPath = "/v1/ehbp/attestation"
 
 	tdxQuoteHeaderSize       = 48
+	tdxTeeTypeTDX            = 0x00000081
 	tdxBodyReportDataOffset  = 520
 	tdxQuoteV5BodyDescriptor = 6
+	tdxV5BodyTypeTD10        = 2
+	tdxV5BodySizeTD10        = 584
+	tdxV5BodyTypeTD15        = 3
+	tdxV5BodySizeTD15        = 648
 	maxResponseBytes         = 1 << 20
 )
 
@@ -49,6 +64,7 @@ type VerifyOptions struct {
 	ExpectedConfinementHash string
 	RequireAttested         bool
 	RequireRAMOnlyKey       bool
+	AllowInsecureHTTP       bool
 }
 
 // CheckResult records an individual cryptographic or policy check outcome.
@@ -60,43 +76,69 @@ type CheckResult struct {
 
 // Result is the structured verification output for `macprovider-verify tee`.
 type Result struct {
-	Valid           bool          `json:"valid"`
-	Status          string        `json:"status"`
-	KeyID           string        `json:"key_id,omitempty"`
-	OHTTPKeysSHA256 string        `json:"ohttp_keys_sha256,omitempty"`
-	ReportDataHex   string        `json:"report_data_hex,omitempty"`
-	ConfinementHash string        `json:"confinement_hash,omitempty"`
-	Boundary        string        `json:"boundary,omitempty"`
-	RAMOnlyKey      bool          `json:"ram_only_key"`
-	Attested        bool          `json:"attested"`
-	QuoteVersion    int           `json:"quote_version,omitempty"`
-	Checks          []CheckResult `json:"checks"`
-	Reasons         []string      `json:"reasons,omitempty"`
+	Valid                  bool          `json:"valid"`
+	Status                 string        `json:"status"`
+	QuoteSignatureVerified bool          `json:"quote_signature_verified"`
+	KeyID                  string        `json:"key_id,omitempty"`
+	OHTTPKeysSHA256        string        `json:"ohttp_keys_sha256,omitempty"`
+	ReportDataHex          string        `json:"report_data_hex,omitempty"`
+	ConfinementHash        string        `json:"confinement_hash,omitempty"`
+	Boundary               string        `json:"boundary,omitempty"`
+	RAMOnlyKey             bool          `json:"ram_only_key"`
+	Attested               bool          `json:"attested"`
+	QuoteVersion           int           `json:"quote_version,omitempty"`
+	Checks                 []CheckResult `json:"checks"`
+	Reasons                []string      `json:"reasons,omitempty"`
 }
 
 // ParseTDXQuoteReportData extracts the 64-byte report_data and quote version
-// from a hex-encoded Intel TDX v4 or v5 quote.
+// from a hex-encoded Intel TDX v4 or v5 quote, validating tee_type == 0x00000081
+// and (for v5) body_type (TD 1.0 = 2 or TD 1.5 = 3) and body_size.
 func ParseTDXQuoteReportData(quoteHex string) ([ReportDataSize]byte, int, error) {
 	var out [ReportDataSize]byte
 	raw, err := hex.DecodeString(strings.TrimSpace(quoteHex))
 	if err != nil {
 		return out, 0, errors.New("tdx quote is not valid hex")
 	}
-	if len(raw) < 2 {
-		return out, 0, errors.New("tdx quote too short")
+	if len(raw) < tdxQuoteHeaderSize {
+		return out, 0, errors.New("tdx quote shorter than 48-byte header")
 	}
-	version := int(raw[0]) | int(raw[1])<<8
+	version := int(binary.LittleEndian.Uint16(raw[0:2]))
+	teeType := binary.LittleEndian.Uint32(raw[4:8])
+	if teeType != tdxTeeTypeTDX {
+		return out, version, fmt.Errorf("unexpected quote tee_type 0x%08x (want TDX 0x%08x)", teeType, tdxTeeTypeTDX)
+	}
 	var off int
 	switch version {
 	case 4:
 		off = tdxQuoteHeaderSize + tdxBodyReportDataOffset
+		if len(raw) < tdxQuoteHeaderSize+tdxV5BodySizeTD10 {
+			return out, version, errors.New("tdx v4 quote truncated before end of TD 1.0 body")
+		}
 	case 5:
+		if len(raw) < tdxQuoteHeaderSize+tdxQuoteV5BodyDescriptor {
+			return out, version, errors.New("tdx v5 quote truncated before body descriptor")
+		}
+		bodyType := binary.LittleEndian.Uint16(raw[tdxQuoteHeaderSize : tdxQuoteHeaderSize+2])
+		bodySize := binary.LittleEndian.Uint32(raw[tdxQuoteHeaderSize+2 : tdxQuoteHeaderSize+6])
+		switch bodyType {
+		case tdxV5BodyTypeTD10:
+			if bodySize != tdxV5BodySizeTD10 {
+				return out, version, fmt.Errorf("tdx v5 TD1.0 body_size = %d, want %d", bodySize, tdxV5BodySizeTD10)
+			}
+		case tdxV5BodyTypeTD15:
+			if bodySize != tdxV5BodySizeTD15 {
+				return out, version, fmt.Errorf("tdx v5 TD1.5 body_size = %d, want %d", bodySize, tdxV5BodySizeTD15)
+			}
+		default:
+			return out, version, fmt.Errorf("unsupported tdx v5 body_type %d (want TD1.0=2 or TD1.5=3)", bodyType)
+		}
+		if len(raw) < tdxQuoteHeaderSize+tdxQuoteV5BodyDescriptor+int(bodySize) {
+			return out, version, errors.New("tdx v5 quote truncated before end of TD body")
+		}
 		off = tdxQuoteHeaderSize + tdxQuoteV5BodyDescriptor + tdxBodyReportDataOffset
 	default:
 		return out, version, fmt.Errorf("unsupported tdx quote version %d", version)
-	}
-	if len(raw) < off+ReportDataSize {
-		return out, version, errors.New("tdx quote truncated before report_data")
 	}
 	copy(out[:], raw[off:off+ReportDataSize])
 	return out, version, nil
@@ -106,11 +148,12 @@ func ParseTDXQuoteReportData(quoteHex string) ([ReportDataSize]byte, int, error)
 // and satisfy all requested Confined ZDR and TDX attestation policies.
 func Verify(ohttpKeys []byte, bundle AttestationBundle, opts VerifyOptions) Result {
 	res := Result{
-		KeyID:           bundle.KeyID,
-		ConfinementHash: strings.ToLower(strings.TrimSpace(bundle.ConfinementHash)),
-		Boundary:        bundle.Boundary,
-		RAMOnlyKey:      bundle.RAMOnlyKey,
-		Attested:        bundle.Attested,
+		QuoteSignatureVerified: false,
+		KeyID:                  bundle.KeyID,
+		ConfinementHash:        strings.ToLower(strings.TrimSpace(bundle.ConfinementHash)),
+		Boundary:               strings.ToLower(strings.TrimSpace(bundle.Boundary)),
+		RAMOnlyKey:             bundle.RAMOnlyKey,
+		Attested:               bundle.Attested,
 	}
 
 	fail := func(name, reason string) {
@@ -182,7 +225,16 @@ func Verify(ohttpKeys []byte, bundle AttestationBundle, opts VerifyOptions) Resu
 				}
 			}
 
-			// 5. TDX hardware quote report_data binding
+			// 5. Boundary enforcement when hardware attestation is required
+			if opts.RequireAttested {
+				if res.Boundary != "tee" && res.Boundary != "enclave" {
+					fail("enclave_boundary", fmt.Sprintf("boundary %q is not a hardware enclave (want 'tee' or 'enclave')", res.Boundary))
+				} else {
+					pass("enclave_boundary", res.Boundary)
+				}
+			}
+
+			// 6. TDX quote structural & report_data binding
 			if bundle.Attested || opts.RequireAttested || strings.TrimSpace(bundle.QuoteHex) != "" {
 				if !bundle.Attested || strings.TrimSpace(bundle.QuoteHex) == "" {
 					fail("tdx_quote_present", "TDX hardware attestation quote is missing or unattested")
@@ -194,14 +246,14 @@ func Verify(ohttpKeys []byte, bundle AttestationBundle, opts VerifyOptions) Resu
 					} else if subtle.ConstantTimeCompare(quotedRD[:], rdBytes) != 1 {
 						fail("tdx_quote_report_data_binding", "TDX quote embedded report_data does not match report_data_hex")
 					} else {
-						pass("tdx_quote_report_data_binding", fmt.Sprintf("TDX v%d quote report_data matches", qVer))
+						pass("tdx_quote_report_data_binding", fmt.Sprintf("TDX v%d report_data binding matches (Intel DCAP PCK signature not verified locally)", qVer))
 					}
 				}
 			}
 		}
 	}
 
-	// 6. RAM-only HPKE key policy
+	// 7. RAM-only HPKE key policy
 	if opts.RequireRAMOnlyKey {
 		if !bundle.RAMOnlyKey {
 			fail("ram_only_key", "enclave does not report ram_only_key=true")
@@ -220,22 +272,46 @@ func Verify(ohttpKeys []byte, bundle AttestationBundle, opts VerifyOptions) Resu
 	return res
 }
 
-// FetchAndVerify retrieves /.well-known/hpke-keys and /v1/ehbp/attestation from
-// baseURL and verifies their cryptographic binding.
-func FetchAndVerify(ctx context.Context, client *http.Client, baseURL string, opts VerifyOptions) (Result, error) {
-	if client == nil {
-		client = http.DefaultClient
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
 	}
-	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
-	if base == "" {
-		return Result{}, errors.New("base URL is required")
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// FetchAndVerify retrieves /.well-known/hpke-keys and /v1/ehbp/attestation from
+// baseURL (requiring HTTPS for non-loopback hosts unless AllowInsecureHTTP is
+// set, blocking redirects, and checking Content-Type) and verifies their binding.
+func FetchAndVerify(ctx context.Context, client *http.Client, baseURL string, opts VerifyOptions) (Result, error) {
+	parsed, err := url.Parse(strings.TrimSpace(baseURL))
+	if err != nil || parsed.Host == "" {
+		return Result{}, fmt.Errorf("invalid base URL %q", baseURL)
+	}
+	switch parsed.Scheme {
+	case "https":
+	case "http":
+		if !opts.AllowInsecureHTTP && !isLoopbackHost(parsed.Hostname()) {
+			return Result{}, fmt.Errorf("refusing cleartext http:// for non-loopback host %q (pass --allow-insecure-http to override)", parsed.Hostname())
+		}
+	default:
+		return Result{}, fmt.Errorf("unsupported URL scheme %q (want https)", parsed.Scheme)
 	}
 
-	keysBytes, err := fetchBytes(ctx, client, base+KeysPath)
+	var safeClient http.Client
+	if client != nil {
+		safeClient = *client
+	}
+	safeClient.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
+		return errors.New("HTTP redirects are disallowed during TEE attestation verification")
+	}
+
+	base := strings.TrimRight(parsed.String(), "/")
+	keysBytes, err := fetchBytes(ctx, &safeClient, base+KeysPath, "application/ohttp-keys")
 	if err != nil {
 		return Result{}, fmt.Errorf("fetch %s: %w", KeysPath, err)
 	}
-	attBytes, err := fetchBytes(ctx, client, base+AttestationPath)
+	attBytes, err := fetchBytes(ctx, &safeClient, base+AttestationPath, "application/json")
 	if err != nil {
 		return Result{}, fmt.Errorf("fetch %s: %w", AttestationPath, err)
 	}
@@ -246,7 +322,7 @@ func FetchAndVerify(ctx context.Context, client *http.Client, baseURL string, op
 	return Verify(keysBytes, bundle, opts), nil
 }
 
-func fetchBytes(ctx context.Context, client *http.Client, targetURL string) ([]byte, error) {
+func fetchBytes(ctx context.Context, client *http.Client, targetURL, expectedMediaType string) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
 		return nil, err
@@ -258,6 +334,13 @@ func fetchBytes(ctx context.Context, client *http.Client, targetURL string) ([]b
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("unexpected HTTP status %d", resp.StatusCode)
+	}
+	if expectedMediaType != "" {
+		ct := strings.TrimSpace(resp.Header.Get("Content-Type"))
+		mediaType, _, parseErr := mime.ParseMediaType(ct)
+		if parseErr != nil || !strings.EqualFold(mediaType, expectedMediaType) {
+			return nil, fmt.Errorf("unexpected Content-Type %q (want %s)", ct, expectedMediaType)
+		}
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err != nil {

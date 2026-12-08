@@ -13,9 +13,12 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
+
+	"golang.org/x/text/unicode/norm"
 )
 
 var (
@@ -78,13 +81,71 @@ type StreamChunk struct {
 	Data string
 }
 
+// ToolCall represents a single canonical tool call accumulated from llama-server.
+type ToolCall struct {
+	ID        string
+	Type      string
+	Name      string
+	Arguments string
+}
+
+// DeliveredMark records token counts at the end of a streamed chunk for
+// canonical delivered-prefix accounting on buyer cancellation.
+type DeliveredMark struct {
+	ContentBytes     int
+	PromptTokens     int64
+	CompletionTokens int64
+}
+
 // ChatResult is the completed result of a streaming or non-streaming call.
 type ChatResult struct {
 	Usage        Usage
 	FinishReason string
 	TPS          float64
+	Content      string
+	ToolCalls    []ToolCall
+	Marks        []DeliveredMark
 	// RawBody holds the full OpenAI chat.completion JSON for non-streaming calls.
 	RawBody []byte
+}
+
+// NormalizedContent returns Content with CRLF/CR normalized to LF and NFC applied,
+// matching coordinator settlement_output_v1 canonicalization.
+func NormalizedContent(content string) string {
+	normalized := strings.ReplaceAll(content, "\r\n", "\n")
+	normalized = strings.ReplaceAll(normalized, "\r", "\n")
+	return norm.NFC.String(normalized)
+}
+
+// DeliveredPrefix returns the prefix ChatResult matching canonicalBytes delivered
+// content bytes when unambiguous and tool-call free, or nil otherwise.
+func (r *ChatResult) DeliveredPrefix(canonicalBytes int64) *ChatResult {
+	if r == nil || canonicalBytes < 1 || len(r.ToolCalls) > 0 || len(r.Marks) == 0 {
+		return nil
+	}
+	length := func(i int) int64 {
+		return int64(len([]byte(NormalizedContent(r.Content[:r.Marks[i].ContentBytes]))))
+	}
+	idx := sort.Search(len(r.Marks), func(i int) bool { return length(i) >= canonicalBytes })
+	if idx == len(r.Marks) || length(idx) != canonicalBytes {
+		return nil
+	}
+	if idx+1 < len(r.Marks) && length(idx+1) == canonicalBytes {
+		return nil
+	}
+	m := r.Marks[idx]
+	if m.PromptTokens < 1 || m.CompletionTokens < 1 {
+		return nil
+	}
+	return &ChatResult{
+		Content: r.Content[:m.ContentBytes],
+		Usage: Usage{
+			PromptTokens:       m.PromptTokens,
+			CompletionTokens:   m.CompletionTokens,
+			TotalTokens:        m.PromptTokens + m.CompletionTokens,
+			CachedPromptTokens: min(r.Usage.CachedPromptTokens, m.PromptTokens),
+		},
+	}
 }
 
 // Client communicates with a local llama-server over HTTP/SSE.
@@ -347,6 +408,7 @@ func prepareRequestBody(req ChatRequest) ([]byte, error) {
 		}
 		streamOpts["include_usage"] = true
 		body["stream_options"] = streamOpts
+		body["timings_per_token"] = true
 	} else {
 		delete(body, "stream_options")
 	}
@@ -391,9 +453,13 @@ func (c *Client) readStream(ctx context.Context, body io.Reader, onChunk func(St
 
 	result := &ChatResult{}
 	sawDone := false
+	toolCallsByIdx := make(map[int]*ToolCall)
+	var contentBuf strings.Builder
 
 	for scanner.Scan() {
 		if err := ctx.Err(); err != nil {
+			result.Content = contentBuf.String()
+			result.ToolCalls = sortedToolCalls(toolCallsByIdx)
 			return result, err
 		}
 		line := scanner.Text()
@@ -412,6 +478,18 @@ func (c *Client) readStream(ctx context.Context, body io.Reader, onChunk func(St
 
 		var parsed struct {
 			Choices []struct {
+				Delta struct {
+					Content   *string `json:"content"`
+					ToolCalls []struct {
+						Index    int     `json:"index"`
+						ID       *string `json:"id"`
+						Type     *string `json:"type"`
+						Function *struct {
+							Name      *string `json:"name"`
+							Arguments *string `json:"arguments"`
+						} `json:"function"`
+					} `json:"tool_calls"`
+				} `json:"delta"`
 				FinishReason string `json:"finish_reason"`
 			} `json:"choices"`
 			Usage   *rawUsage   `json:"usage"`
@@ -419,12 +497,16 @@ func (c *Client) readStream(ctx context.Context, body io.Reader, onChunk func(St
 			Error   any         `json:"error"`
 		}
 		if err := json.Unmarshal([]byte(data), &parsed); err != nil {
+			result.Content = contentBuf.String()
+			result.ToolCalls = sortedToolCalls(toolCallsByIdx)
 			if ctx.Err() != nil {
 				return result, ctx.Err()
 			}
 			return result, fmt.Errorf("parse SSE chunk: %w", err)
 		}
 		if parsed.Error != nil {
+			result.Content = contentBuf.String()
+			result.ToolCalls = sortedToolCalls(toolCallsByIdx)
 			if errMap, ok := parsed.Error.(map[string]any); ok {
 				if code, _ := errMap["code"].(string); code == "context_length_exceeded" || code == "exceed_context_size_error" {
 					return result, ErrContextExceeded
@@ -433,7 +515,32 @@ func (c *Client) readStream(ctx context.Context, body io.Reader, onChunk func(St
 			return result, fmt.Errorf("llama-server stream error: %v", parsed.Error)
 		}
 
+		prevContentLen := contentBuf.Len()
 		for _, ch := range parsed.Choices {
+			if ch.Delta.Content != nil {
+				contentBuf.WriteString(*ch.Delta.Content)
+			}
+			for _, tc := range ch.Delta.ToolCalls {
+				acc := toolCallsByIdx[tc.Index]
+				if acc == nil {
+					acc = &ToolCall{}
+					toolCallsByIdx[tc.Index] = acc
+				}
+				if tc.ID != nil {
+					acc.ID = *tc.ID
+				}
+				if tc.Type != nil {
+					acc.Type = *tc.Type
+				}
+				if tc.Function != nil {
+					if tc.Function.Name != nil {
+						acc.Name += *tc.Function.Name
+					}
+					if tc.Function.Arguments != nil {
+						acc.Arguments += *tc.Function.Arguments
+					}
+				}
+			}
 			if ch.FinishReason != "" {
 				result.FinishReason = ch.FinishReason
 			}
@@ -443,14 +550,27 @@ func (c *Client) readStream(ctx context.Context, body io.Reader, onChunk func(St
 		if onChunk != nil {
 			sanitized, err := stripInternalFields(data)
 			if err != nil {
+				result.Content = contentBuf.String()
+				result.ToolCalls = sortedToolCalls(toolCallsByIdx)
 				return result, err
 			}
 			if err := onChunk(StreamChunk{Data: "data: " + sanitized + "\n\n"}); err != nil {
+				result.Content = contentBuf.String()
+				result.ToolCalls = sortedToolCalls(toolCallsByIdx)
 				return result, err
+			}
+			if contentBuf.Len() > prevContentLen && result.Usage.PromptTokens > 0 && result.Usage.CompletionTokens > 0 {
+				result.Marks = append(result.Marks, DeliveredMark{
+					ContentBytes:     contentBuf.Len(),
+					PromptTokens:     result.Usage.PromptTokens,
+					CompletionTokens: result.Usage.CompletionTokens,
+				})
 			}
 		}
 	}
 
+	result.Content = contentBuf.String()
+	result.ToolCalls = sortedToolCalls(toolCallsByIdx)
 	if err := ctx.Err(); err != nil {
 		return result, err
 	}
@@ -462,6 +582,26 @@ func (c *Client) readStream(ctx context.Context, body io.Reader, onChunk func(St
 	}
 	finalizeUsage(&result.Usage)
 	return result, nil
+}
+
+func sortedToolCalls(m map[int]*ToolCall) []ToolCall {
+	if len(m) == 0 {
+		return nil
+	}
+	indices := make([]int, 0, len(m))
+	for idx := range m {
+		indices = append(indices, idx)
+	}
+	sort.Ints(indices)
+	out := make([]ToolCall, 0, len(indices))
+	for _, idx := range indices {
+		tc := *m[idx]
+		if tc.Type == "" {
+			tc.Type = "function"
+		}
+		out = append(out, tc)
+	}
+	return out
 }
 
 func (c *Client) readNonStream(ctx context.Context, body io.Reader) (*ChatResult, error) {
@@ -478,6 +618,17 @@ func (c *Client) readNonStream(ctx context.Context, body io.Reader) (*ChatResult
 
 	var parsed struct {
 		Choices []struct {
+			Message struct {
+				Content   *string `json:"content"`
+				ToolCalls []struct {
+					ID       string `json:"id"`
+					Type     string `json:"type"`
+					Function struct {
+						Name      string `json:"name"`
+						Arguments string `json:"arguments"`
+					} `json:"function"`
+				} `json:"tool_calls"`
+			} `json:"message"`
 			FinishReason string `json:"finish_reason"`
 		} `json:"choices"`
 		Usage   *rawUsage   `json:"usage"`
@@ -489,6 +640,21 @@ func (c *Client) readNonStream(ctx context.Context, body io.Reader) (*ChatResult
 
 	result := &ChatResult{RawBody: raw}
 	for _, ch := range parsed.Choices {
+		if ch.Message.Content != nil {
+			result.Content += *ch.Message.Content
+		}
+		for _, tc := range ch.Message.ToolCalls {
+			typ := tc.Type
+			if typ == "" {
+				typ = "function"
+			}
+			result.ToolCalls = append(result.ToolCalls, ToolCall{
+				ID:        tc.ID,
+				Type:      typ,
+				Name:      tc.Function.Name,
+				Arguments: tc.Function.Arguments,
+			})
+		}
 		if ch.FinishReason != "" {
 			result.FinishReason = ch.FinishReason
 		}
@@ -504,14 +670,27 @@ func (c *Client) readNonStream(ctx context.Context, body io.Reader) (*ChatResult
 
 func applyUsageAndTimings(u *Usage, tps *float64, usage *rawUsage, timings *rawTimings) {
 	if timings != nil {
-		if timings.PromptTokens > 0 && u.PromptTokens == 0 {
-			u.PromptTokens = timings.PromptTokens + timings.CacheTokens
-		}
-		if timings.CompletionTokens > 0 && u.CompletionTokens == 0 {
-			u.CompletionTokens = timings.CompletionTokens
-		}
-		if timings.CacheTokens > 0 && u.CachedPromptTokens == 0 {
-			u.CachedPromptTokens = timings.CacheTokens
+		if usage == nil {
+			if timingsPrompt := timings.PromptTokens + timings.CacheTokens; timingsPrompt > u.PromptTokens {
+				u.PromptTokens = timingsPrompt
+			}
+			if timings.CompletionTokens > u.CompletionTokens {
+				u.CompletionTokens = timings.CompletionTokens
+			}
+			if timings.CacheTokens > u.CachedPromptTokens {
+				u.CachedPromptTokens = timings.CacheTokens
+			}
+			u.TotalTokens = u.PromptTokens + u.CompletionTokens
+		} else {
+			if timings.PromptTokens > 0 && u.PromptTokens == 0 {
+				u.PromptTokens = timings.PromptTokens + timings.CacheTokens
+			}
+			if timings.CompletionTokens > 0 && u.CompletionTokens == 0 {
+				u.CompletionTokens = timings.CompletionTokens
+			}
+			if timings.CacheTokens > 0 && u.CachedPromptTokens == 0 {
+				u.CachedPromptTokens = timings.CacheTokens
+			}
 		}
 		if timings.TPS > 0 {
 			*tps = timings.TPS

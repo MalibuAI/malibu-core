@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"github.com/augstar/macprovider-coordinator/internal/artifactidentity"
+	"github.com/augstar/macprovider-coordinator/internal/modelidentity"
 	"log/slog"
 	"math"
 	"net"
@@ -411,6 +412,11 @@ type Provider struct {
 	// counts as buyer-serving capacity until proof-of-weights re-gating clears
 	// this flag from verified evidence.
 	AdmissionSandboxed bool `json:"admission_sandboxed,omitempty"`
+	// VerifiedNVIDIALoopback is true only when coordinator admission verified a
+	// llamacpp_loopback provider against a verified NVIDIA hardware profile and
+	// a cataloged GGUF artifact identity (`macprovider.gguf-file.v1`). Session
+	// state only; never client-settable and never wire-exported.
+	VerifiedNVIDIALoopback bool `json:"-"`
 	// CatalogRecheckPending holds a just-registered catalog-bound session out
 	// of routing until the coordinator re-checks its catalog row against the
 	// active release (SPEC-023-R010). It never touches State, so drain,
@@ -966,7 +972,28 @@ func (p Provider) shardMemberAdmissible() bool {
 	if p.AdmissionCeilingExcluded || p.AdmissionEvidenceStale || p.AdmissionSandboxed || p.CatalogRecheckPending || p.HandshakeAckPending {
 		return false
 	}
+	if p.VerifiedNVIDIALoopback && !p.VerifiedNVIDIALoopbackIdentityValid() {
+		return false
+	}
 	return (p.State == StateReady || p.State == StateBusy) && !p.capacitySafetyHold
+}
+
+// VerifiedNVIDIALoopbackIdentityValid checks that a VerifiedNVIDIALoopback
+// session currently holds a verified catalog GGUF artifact identity under
+// llamacpp_loopback.
+func (p Provider) VerifiedNVIDIALoopbackIdentityValid() bool {
+	if !p.VerifiedNVIDIALoopback ||
+		p.RuntimeSource != "llamacpp_loopback" ||
+		strings.TrimSpace(p.ModelHashAlgorithm) != modelidentity.GGUFFileV1 ||
+		p.HashStatus != HashStatusVerified ||
+		p.ArtifactIdentity == nil {
+		return false
+	}
+	m := p.ArtifactIdentity.Member
+	return m.HashAlgorithm == modelidentity.GGUFFileV1 &&
+		strings.EqualFold(strings.TrimSpace(p.ModelHash), strings.TrimSpace(m.Hash)) &&
+		m.RuntimeStatus == "recommendable" &&
+		m.AllowsRuntimeSource("llamacpp_loopback")
 }
 
 // PoolExternalRuntimeRoutingEligible is RoutingEligible without the SPEC-032
@@ -1000,6 +1027,9 @@ func (p Provider) ServingCapable() bool {
 		return false
 	}
 	if p.AdmissionCeilingExcluded || p.AdmissionEvidenceStale || p.AdmissionSandboxed {
+		return false
+	}
+	if p.VerifiedNVIDIALoopback && !p.VerifiedNVIDIALoopbackIdentityValid() {
 		return false
 	}
 	return p.State == StateReady || p.State == StateBusy

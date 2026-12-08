@@ -168,7 +168,10 @@ func (s *Server) runAdmissionEvidenceRevalidationSweep() {
 	defer s.proofOfWeightsAdmissionMu.RUnlock()
 
 	powCfg := s.proofOfWeightsConfig()
-	if !powCfg.RequireAutotuneHelloGate || s.currentAutotuneCatalog() == nil || s.autotuneEvidence == nil {
+	if s.currentAutotuneCatalog() == nil || (s.autotuneEvidence == nil && s.verifiedHardwareProfiles == nil) {
+		return
+	}
+	if !powCfg.RequireAutotuneHelloGate && s.verifiedHardwareProfiles == nil {
 		return
 	}
 	deadline := trustRevalidationInterval
@@ -179,7 +182,10 @@ func (s *Server) runAdmissionEvidenceRevalidationSweep() {
 	defer cancel()
 
 	for _, provider := range s.pool.Snapshot() {
-		if provider.MaxAdmittedMinRAMGB <= 0 {
+		if !powCfg.RequireAutotuneHelloGate && !provider.VerifiedNVIDIALoopback {
+			continue
+		}
+		if provider.MaxAdmittedMinRAMGB <= 0 && !provider.VerifiedNVIDIALoopback {
 			continue
 		}
 		if _, ok := s.sessionFor(provider.ProviderID, provider.AssignedID); !ok {
@@ -208,6 +214,12 @@ func (s *Server) runAdmissionEvidenceRevalidationSweep() {
 }
 
 func (s *Server) admissionEvidenceStaleVerdict(ctx context.Context, provider pool.Provider) (bool, string) {
+	if provider.VerifiedNVIDIALoopback {
+		return s.verifiedNVIDIALoopbackStaleVerdict(ctx, provider)
+	}
+	if s.autotuneEvidence == nil {
+		return true, "autotune_evidence_unavailable"
+	}
 	evidence, ok, err := s.autotuneEvidence.LatestVerified(ctx, provider.ProviderID)
 	if err != nil {
 		return true, "autotune_evidence_lookup_failed"
@@ -237,6 +249,40 @@ func (s *Server) admissionEvidenceStaleVerdict(ctx context.Context, provider poo
 	return false, "autotune_evidence_current"
 }
 
+func (s *Server) verifiedNVIDIALoopbackStaleVerdict(ctx context.Context, provider pool.Provider) (bool, string) {
+	if s.verifiedHardwareProfiles == nil {
+		return true, "nvidia_profile_authority_unavailable"
+	}
+	if !provider.VerifiedNVIDIALoopbackIdentityValid() {
+		return true, "nvidia_gguf_identity_invalid"
+	}
+	profile, ok, err := s.verifiedHardwareProfiles.LookupVerifiedHardwareProfile(ctx, provider.ProviderID)
+	if err != nil {
+		return true, "nvidia_profile_lookup_failed"
+	}
+	if !ok || !profile.Verified {
+		return true, "nvidia_profile_not_verified"
+	}
+	if !onboarding.IsVerifiedNVIDIAHardwareChip(profile.ChipNormalized) {
+		return true, "nvidia_profile_non_nvidia_chip"
+	}
+	if !providerHasAdmittedTuple(provider) || profile.UnifiedMemoryGB < provider.AdmittedUnifiedMemoryGB {
+		return true, "nvidia_profile_memory_regressed"
+	}
+	catalog := s.autotuneCatalogForProvider(provider)
+	if catalog == nil {
+		return true, "autotune_catalog_unavailable"
+	}
+	claimedMinRAMGB, ok := s.catalogMinRAMForProviderModel(provider, provider.ModelID)
+	if !ok {
+		return true, "nvidia_model_uncatalogued"
+	}
+	if claimedMinRAMGB > profile.UnifiedMemoryGB {
+		return true, "nvidia_model_exceeds_verified_vram"
+	}
+	return false, "nvidia_profile_verified"
+}
+
 func verifiedEvidenceMatchesAdmittedTuple(evidence autotune.VerifiedEvidence, provider pool.Provider) bool {
 	return evidence.HardwareIdentityHash == provider.AdmittedHardwareIdentityHash &&
 		evidence.ChipNormalized == provider.AdmittedChipNormalized &&
@@ -244,6 +290,10 @@ func verifiedEvidenceMatchesAdmittedTuple(evidence autotune.VerifiedEvidence, pr
 }
 
 func providerHasAdmittedTuple(provider pool.Provider) bool {
+	if provider.VerifiedNVIDIALoopback {
+		return onboarding.IsVerifiedNVIDIAHardwareChip(provider.AdmittedChipNormalized) &&
+			provider.AdmittedUnifiedMemoryGB > 0
+	}
 	return provider.AdmittedHardwareIdentityHash != "" &&
 		provider.AdmittedChipNormalized != "" &&
 		provider.AdmittedUnifiedMemoryGB > 0

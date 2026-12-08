@@ -666,6 +666,40 @@ UPDATE provider_hardware_profiles
 	return err
 }
 
+// VerifiedHardwareProfile represents a coordinator-verified row read from
+// provider_hardware_profiles for Season 1 Genesis and NVIDIA paid loopback
+// admission.
+type VerifiedHardwareProfile struct {
+	ProviderID      string
+	ChipNormalized  string
+	UnifiedMemoryGB int
+	Verified        bool
+	LastReportedAt  time.Time
+}
+
+// LookupVerifiedHardwareProfile returns providerID's verified hardware profile
+// using only columns granted to the provider_onboarding role.
+func (s *PGStore) LookupVerifiedHardwareProfile(ctx context.Context, providerID string) (VerifiedHardwareProfile, bool, error) {
+	if s == nil || s.db == nil {
+		return VerifiedHardwareProfile{}, false, errors.New("onboarding postgres store is nil")
+	}
+	var out VerifiedHardwareProfile
+	err := s.db.QueryRowContext(ctx, `
+SELECT provider_id, chip_normalized, unified_memory_gb, verified, last_reported_at
+  FROM provider_hardware_profiles
+ WHERE provider_id = $1
+   AND verified = TRUE`,
+		strings.TrimSpace(providerID),
+	).Scan(&out.ProviderID, &out.ChipNormalized, &out.UnifiedMemoryGB, &out.Verified, &out.LastReportedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return VerifiedHardwareProfile{}, false, nil
+	}
+	if err != nil {
+		return VerifiedHardwareProfile{}, false, err
+	}
+	return out, true, nil
+}
+
 // AutoupdateOutcomeRecord is one coordinator-observed autoupdate event
 // reported by a provider's heartbeat/state_update `last_autoupdate_event`
 // field (Epic #1235 Child B / B2). Phase/outcome/reason/failure_class/

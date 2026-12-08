@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/augstar/macprovider-coordinator/internal/artifactidentity"
 	"github.com/augstar/macprovider-coordinator/internal/billing"
 	"github.com/augstar/macprovider-coordinator/internal/modelidentity"
 	"github.com/augstar/macprovider-coordinator/internal/pool"
@@ -127,16 +128,23 @@ func (s *Server) byomDefaultPaidRoutingEligibilityWithContext(ctx context.Contex
 	if p.ModelAdmissionPoolModelID != "" {
 		return s.poolModelEligibility(ctx, p)
 	}
-	// SPEC-047-R003(iv) / SPEC-032 FR-HG8: a loopback runtime session never
-	// serves paid global traffic, bound or not, sandboxed or not (the hello
-	// sandbox only applies when the strict gate is on). Every paid selection
-	// path (filter, pins, slot queue) and the buyer-serving projection share
-	// this predicate.
+	// SPEC-047-R003(iv) / SPEC-032 FR-HG8: unverified loopback runtime sessions
+	// never serve paid global traffic, bound or not. Only a coordinator-verified
+	// NVIDIA llamacpp_loopback session with verified GGUF identity is eligible
+	// on global paid routes; every other loopback session requires an
+	// authorizing Trusted Pool route view on ctx.
 	if providerws.IsBYOMLoopbackRuntimeSource(p.RuntimeSource) {
-		// SPEC-042-R005 site (1): the only path for a loopback session is the
-		// pool predicate, and only on a pool route whose selection-time view
-		// rides on ctx. A global route carries no view and stays ineligible.
-		return s.poolExternalRuntimeEligibility(ctx, p)
+		poolView := poolRouteViewFrom(ctx)
+		if poolView.poolID != "" {
+			return s.poolExternalRuntimeEligibility(ctx, p)
+		}
+		if s.verifiedNVIDIALoopbackPaidEligible(p) && !byomAdmissionCandidate(p) {
+			if s == nil || s.modelAdmissionStore == nil {
+				return modelAdmissionPaidRoutingEligibility{eligible: true}
+			}
+			return s.byomLegacyRoutingEligibleCore(ctx, p, true)
+		}
+		return modelAdmissionPaidRoutingEligibility{}
 	}
 	bound := byomAdmissionCandidate(p)
 	// SPEC-010-R007(d): a session bound to a feed member routes only with the
@@ -171,7 +179,11 @@ func (s *Server) byomDefaultPaidRoutingEligibilityWithContext(ctx context.Contex
 // never a fallback, SPEC-047-R003 v0.1.5). SPEC-010-R007(d): a session bound
 // to a feed member is excluded on every fallback.
 func (s *Server) byomLegacyRoutingEligible(ctx context.Context, p pool.Provider) modelAdmissionPaidRoutingEligibility {
-	if byomAdmissionCandidate(p) || p.ArtifactIdentity != nil {
+	return s.byomLegacyRoutingEligibleCore(ctx, p, false)
+}
+
+func (s *Server) byomLegacyRoutingEligibleCore(ctx context.Context, p pool.Provider, allowVerifiedNVIDIALoopbackArtifact bool) modelAdmissionPaidRoutingEligibility {
+	if byomAdmissionCandidate(p) || (p.ArtifactIdentity != nil && !allowVerifiedNVIDIALoopbackArtifact) {
 		return modelAdmissionPaidRoutingEligibility{}
 	}
 	routeGeneration, cacheable := s.legacyModelAdmissionRouteGeneration(p.ProviderID)
@@ -233,13 +245,69 @@ func (s *Server) rememberLegacyModelAdmissionRouteExpectation(state *forwardStat
 	state.legacyModelAdmissionRouteProviderID = ""
 	state.legacyModelAdmissionRouteGeneration = 0
 	state.legacyModelAdmissionRouteSet = false
+	allowArtifact := s != nil && s.verifiedNVIDIALoopbackPaidEligible(p) && !byomAdmissionCandidate(p)
 	if s == nil || s.modelAdmissionStore == nil || !eligibility.eligible || !eligibility.hasLegacyProviderRouteGeneration ||
-		byomAdmissionCandidate(p) || p.ArtifactIdentity != nil {
+		byomAdmissionCandidate(p) || (p.ArtifactIdentity != nil && !allowArtifact) {
 		return
 	}
 	state.legacyModelAdmissionRouteProviderID = p.ProviderID
 	state.legacyModelAdmissionRouteGeneration = eligibility.legacyProviderRouteGeneration
 	state.legacyModelAdmissionRouteSet = true
+}
+
+func (s *Server) verifiedNVIDIALoopbackPaidEligible(p pool.Provider) bool {
+	if s == nil || !s.settlementEnforceMode() {
+		return false
+	}
+	if !p.VerifiedNVIDIALoopback ||
+		p.AdmissionSandboxed ||
+		p.AdmissionEvidenceStale ||
+		p.AdmissionCeilingExcluded ||
+		p.MaxAdmittedMinRAMGB <= 0 {
+		return false
+	}
+	if m, ok := p.EntryMember(); ok && !m.Primary {
+		if m.AdmissionCeilingExcluded() || !m.CatalogMinRAMKnown || m.CatalogMinRAMGB <= 0 || m.CatalogMinRAMGB > p.MaxAdmittedMinRAMGB {
+			return false
+		}
+	}
+	for _, wm := range p.WarmModels {
+		if wm.Primary {
+			continue
+		}
+		if wm.AdmissionCeilingExcluded() || !wm.CatalogMinRAMKnown || wm.CatalogMinRAMGB <= 0 || wm.CatalogMinRAMGB > p.MaxAdmittedMinRAMGB {
+			return false
+		}
+	}
+	if !p.VerifiedNVIDIALoopbackIdentityValid() {
+		return false
+	}
+	if p.ArtifactIdentity.Member.ModelID != strings.ToLower(strings.TrimSpace(p.ModelID)) {
+		return false
+	}
+	if !p.ArtifactIdentity.Provenance.Fresh(s.now()) {
+		return false
+	}
+	if !validProviderReceiptPubkey(p) {
+		return false
+	}
+	material, ok := routeSnapshotCatalogMaterial(p)
+	if !ok || material.HashStatus != pool.HashStatusVerified {
+		return false
+	}
+	return material.ExpectedModelHash == strings.TrimSpace(p.ExpectedModelHash)
+}
+
+func applyArtifactIdentityToRouteSnapshot(snapshot *billing.RouteSnapshot, binding *artifactidentity.Binding) {
+	if snapshot == nil || binding == nil {
+		return
+	}
+	snapshot.ArtifactFeedSHA256 = binding.Provenance.FeedSHA256
+	snapshot.ArtifactID = binding.Member.ArtifactID
+	snapshot.ArtifactHash = binding.Member.Hash
+	snapshot.ArtifactHashAlgorithm = binding.Member.HashAlgorithm
+	snapshot.ArtifactFeedSignerKeyID = binding.Provenance.SignerKeyID
+	snapshot.ArtifactCandidateCatalogSHA256 = binding.Provenance.CandidateCatalogSHA256
 }
 
 func (s *Server) modelAdmissionEventsEmpty(ctx context.Context) (bool, error) {

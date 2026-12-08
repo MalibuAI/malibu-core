@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/augstar/macprovider-coordinator/internal/modelidentity"
 	"github.com/augstar/macprovider-coordinator/internal/poolmanifest"
 	"github.com/augstar/macprovider-coordinator/internal/requestlog"
 	"github.com/augstar/macprovider-coordinator/internal/sqliteutil"
@@ -72,6 +73,14 @@ type HotPathInput struct {
 	// both, a pool-manifest attempt carries no credit (SPEC-005-R015).
 	PoolManifestRoute    bool
 	PoolManifestVerified bool
+	// VerifiedNVIDIALoopback authorizes a global verified NVIDIA llamacpp_loopback
+	// attempt when backed by a valid bound Ed25519 receipt matching this attempt's
+	// committed GGUF global route snapshot.
+	VerifiedNVIDIALoopback              bool
+	VerifiedNVIDIALoopbackAccountScope  string
+	VerifiedNVIDIALoopbackRouteDigest   string
+	VerifiedNVIDIALoopbackReceipt       string
+	VerifiedNVIDIALoopbackReceiptPubkey []byte
 	// SettlementAttemptOutput is the compact immutable evidence event that
 	// commits with the provider credit. The asynchronous materializer projects
 	// it into settlement_attempt_outputs after this transaction commits.
@@ -227,7 +236,7 @@ func (s *Store) writeHotPath(ctx context.Context, reqLogStore *requestlog.Store,
 					if err := insertProviderIdentitySnapshotTx(ctx, conn, in, now); err != nil {
 						return err
 					}
-					return s.journalHotPathSettlementAttemptOutput(ctx, conn, in, false)
+					return s.journalHotPathSettlementAttemptOutput(ctx, conn, in, false, false)
 				}
 				in.AttemptN = derived
 			}
@@ -268,6 +277,7 @@ func (s *Store) writeHotPath(ctx context.Context, reqLogStore *requestlog.Store,
 		fenceHolds := (in.PoolOperatorAttested || in.PoolManifestRoute) &&
 			s.poolAttestationFenceHolds(ctx, conn, in.PoolAttestationFence)
 		poolAttestedUsage := in.PoolOperatorAttested && in.PromptTokens != nil && in.CompletionTokens != nil && fenceHolds
+		verifiedNVIDIALoopbackUsage := !poolAttestedUsage && verifiedNVIDIALoopbackUsageVerified(ctx, conn, in)
 		// SPEC-005-R015 / SPEC-022-R013: a pool-model attempt is priced only
 		// from its verified pool_manifest route, never a rate-card fallback.
 		if !poolManifestAttemptBillable(in, fenceHolds) {
@@ -287,10 +297,10 @@ func (s *Store) writeHotPath(ctx context.Context, reqLogStore *requestlog.Store,
 			}
 			return insertProviderIdentitySnapshotTx(ctx, conn, in, now)
 		}
-		// Only a known-native runtime bills as before; any other value,
-		// recognised or not, could be loopback and fails closed, the rule
-		// ledger recovery applies (recoveredLoopbackAttemptBillable).
-		if !IsNativeRuntimeSource(in.ProviderRuntimeSource) && !poolAttestedUsage {
+		// Only a known-native runtime, a pool-attested runtime, or a coordinator-
+		// verified NVIDIA llamacpp_loopback attempt with a bound v0.4 Ed25519
+		// receipt bills; all other loopback attempts stay quarantined.
+		if !IsNativeRuntimeSource(in.ProviderRuntimeSource) && !poolAttestedUsage && !verifiedNVIDIALoopbackUsage {
 			result := zeroCredits(ComputeCredits(
 				in.PromptTokens,
 				in.CompletionTokens,
@@ -308,7 +318,7 @@ func (s *Store) writeHotPath(ctx context.Context, reqLogStore *requestlog.Store,
 			if err := insertProviderIdentitySnapshotTx(ctx, conn, in, now); err != nil {
 				return err
 			}
-			return s.journalHotPathSettlementAttemptOutput(ctx, conn, in, false)
+			return s.journalHotPathSettlementAttemptOutput(ctx, conn, in, false, false)
 		}
 		if in.AttemptN == 1 && reqRow.Retried == 0 {
 			result := ComputeCredits(
@@ -329,7 +339,7 @@ func (s *Store) writeHotPath(ctx context.Context, reqLogStore *requestlog.Store,
 			if err := insertProviderIdentitySnapshotTx(ctx, conn, in, now); err != nil {
 				return err
 			}
-			return s.journalHotPathSettlementAttemptOutput(ctx, conn, in, poolAttestedUsage)
+			return s.journalHotPathSettlementAttemptOutput(ctx, conn, in, poolAttestedUsage, verifiedNVIDIALoopbackUsage)
 		}
 		result := ComputeCreditsWithCache(
 			in.PromptTokens,
@@ -351,7 +361,7 @@ func (s *Store) writeHotPath(ctx context.Context, reqLogStore *requestlog.Store,
 			if err := insertProviderIdentitySnapshotTx(ctx, conn, in, now); err != nil {
 				return err
 			}
-			return s.journalHotPathSettlementAttemptOutput(ctx, conn, in, poolAttestedUsage)
+			return s.journalHotPathSettlementAttemptOutput(ctx, conn, in, poolAttestedUsage, verifiedNVIDIALoopbackUsage)
 		}
 		requestCreditID, err := insertRequestCreditTx(ctx, conn, in, result, "hot_path", now, false, in.SettlementEvidenceGapReason)
 		if err != nil {
@@ -366,7 +376,7 @@ func (s *Store) writeHotPath(ctx context.Context, reqLogStore *requestlog.Store,
 		if _, err := s.syncVerifiedReceiptLedgerCreditForAttemptTx(ctx, conn, in.RequestID, int64(in.AttemptN), in.ProviderID); err != nil {
 			return err
 		}
-		return s.journalHotPathSettlementAttemptOutput(ctx, conn, in, poolAttestedUsage)
+		return s.journalHotPathSettlementAttemptOutput(ctx, conn, in, poolAttestedUsage, verifiedNVIDIALoopbackUsage)
 	})
 	if errors.Is(err, errSettlementAttemptOutputJournalPoison) && in.SettlementAttemptOutput != nil {
 		attempt := *in.SettlementAttemptOutput
@@ -384,7 +394,53 @@ func (s *Store) writeHotPath(ctx context.Context, reqLogStore *requestlog.Store,
 	return err
 }
 
-func (s *Store) journalHotPathSettlementAttemptOutput(ctx context.Context, conn *sql.Conn, in HotPathInput, poolAttestedUsage bool) error {
+func verifiedNVIDIALoopbackUsageVerified(ctx context.Context, conn *sql.Conn, in HotPathInput) bool {
+	if !in.VerifiedNVIDIALoopback ||
+		in.ProviderRuntimeSource != "llamacpp_loopback" ||
+		in.SettlementPolicyMode != RouteSnapshotModeEnforce ||
+		in.PromptTokens == nil ||
+		in.CompletionTokens == nil {
+		return false
+	}
+	accountScope := in.VerifiedNVIDIALoopbackAccountScope
+	if accountScope == "" {
+		accountScope = "anonymous"
+	}
+	id := SettlementReceiptIdentity{
+		AccountScope: accountScope,
+		RequestID:    in.RequestID,
+		AttemptN:     int64(in.AttemptN),
+		ProviderID:   in.ProviderID,
+	}
+	reportPrompt := in.PromptTokens
+	if in.ProviderReportedPromptTokens != nil {
+		reportPrompt = in.ProviderReportedPromptTokens
+	}
+	receiptPrompt, receiptCompletion, ok := BoundSettlementReceiptUsage(
+		in.VerifiedNVIDIALoopbackReceipt,
+		in.VerifiedNVIDIALoopbackReceiptPubkey,
+		id,
+		in.VerifiedNVIDIALoopbackRouteDigest,
+	)
+	if !ok || receiptPrompt != *reportPrompt || receiptCompletion != *in.CompletionTokens {
+		return false
+	}
+	route, routeHash, err := loadSettlementRouteSnapshotConn(ctx, conn, id)
+	if err != nil || routeHash != in.VerifiedNVIDIALoopbackRouteDigest {
+		return false
+	}
+	return route.RouteSnapshotMode == RouteSnapshotModeEnforce &&
+		route.PoolID == "" &&
+		route.RuntimeSource == "" &&
+		route.ExpectedCatalogModelHashAlgorithm == modelidentity.GGUFFileV1 &&
+		route.ArtifactID != "" &&
+		route.ArtifactHashAlgorithm == modelidentity.GGUFFileV1 &&
+		route.ArtifactFeedSHA256 != "" &&
+		route.ArtifactFeedSignerKeyID != "" &&
+		route.ArtifactCandidateCatalogSHA256 != ""
+}
+
+func (s *Store) journalHotPathSettlementAttemptOutput(ctx context.Context, conn *sql.Conn, in HotPathInput, poolAttestedUsage, verifiedNVIDIALoopbackUsage bool) error {
 	if in.SettlementAttemptOutput == nil {
 		return nil
 	}
@@ -395,29 +451,39 @@ func (s *Store) journalHotPathSettlementAttemptOutput(ctx context.Context, conn 
 	attempt.RequestID = in.RequestID
 	attempt.AttemptN = int64(in.AttemptN)
 	attempt.ProviderID = in.ProviderID
-	if !IsNativeRuntimeSource(in.ProviderRuntimeSource) && poolAttestedUsage {
-		// SPEC-022-R012.4 / R-3.4.2: the evidence must equal what the
-		// provider signs, which is its runtime's own prompt count. The
-		// prompt cap with template headroom (boundProviderReportedPromptTokens) caps
-		// only the ledger amount; verified credit sync re-bounds billable to
-		// the ledger prompt, so the unbounded evidence credits nothing more.
-		prompt, completion := in.ProviderReportedPromptTokens, in.CompletionTokens
-		if prompt == nil {
-			prompt = in.PromptTokens
-		}
-		if attempt.Output.ObservedInputTokens != nil && attempt.Output.ObservedOutputTokens != nil {
-			prompt, completion = attempt.Output.ObservedInputTokens, attempt.Output.ObservedOutputTokens
-		}
-		if prompt != nil && completion != nil {
-			attempt.UsageSource = UsageSourcePoolOperatorAttested
-			attempt.Usage.ObservedInputTokens = *prompt
-			attempt.Usage.ObservedOutputTokens = *completion
-			attempt.Usage.BillableInputTokens = *prompt
-			attempt.Usage.BillableOutputTokens = *completion
-			if attempt.Output.TerminalState != TerminalStateNormalDone && attempt.Usage.DeliveredOutputBytes == 0 {
-				attempt.Usage.BillableInputTokens = 0
-				attempt.Usage.BillableOutputTokens = 0
+	if !IsNativeRuntimeSource(in.ProviderRuntimeSource) {
+		if poolAttestedUsage || verifiedNVIDIALoopbackUsage {
+			// SPEC-022-R012.4 / R-3.4.2 / NVIDIA loopback: the evidence must equal
+			// what the provider signs, which is its runtime's own prompt count. The
+			// prompt cap with template headroom (boundProviderReportedPromptTokens) caps
+			// only the ledger amount; verified credit sync re-bounds billable to
+			// the ledger prompt, so the unbounded evidence credits nothing more.
+			prompt, completion := in.ProviderReportedPromptTokens, in.CompletionTokens
+			if prompt == nil {
+				prompt = in.PromptTokens
 			}
+			if attempt.Output.ObservedInputTokens != nil && attempt.Output.ObservedOutputTokens != nil {
+				prompt, completion = attempt.Output.ObservedInputTokens, attempt.Output.ObservedOutputTokens
+			}
+			if prompt != nil && completion != nil {
+				if poolAttestedUsage {
+					attempt.UsageSource = UsageSourcePoolOperatorAttested
+				} else {
+					attempt.UsageSource = UsageSourceCoordinatorObserved
+				}
+				attempt.Usage.ObservedInputTokens = *prompt
+				attempt.Usage.ObservedOutputTokens = *completion
+				attempt.Usage.BillableInputTokens = *prompt
+				attempt.Usage.BillableOutputTokens = *completion
+				if attempt.Output.TerminalState != TerminalStateNormalDone && attempt.Usage.DeliveredOutputBytes == 0 {
+					attempt.Usage.BillableInputTokens = 0
+					attempt.Usage.BillableOutputTokens = 0
+				}
+			}
+		} else {
+			attempt.UsageSource = UsageSourceByteEstimated
+			attempt.Usage.BillableInputTokens = 0
+			attempt.Usage.BillableOutputTokens = 0
 		}
 	}
 	return s.JournalSettlementAttemptOutputConn(ctx, conn, attempt)

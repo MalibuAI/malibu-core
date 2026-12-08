@@ -627,8 +627,8 @@ func Compute(ctx context.Context, cfg Config) (*LeaderboardPayload, error) {
 			PrizePoolUSDC: 250,
 			PrizesUSDC:    []int{125, 75, 50},
 		},
-		Summary:     summary,
-		Nodes:       nodes,
+		Summary: summary,
+		Nodes:   nodes,
 		Methodology: Methodology{
 			Version:               "genesis-s1-v2",
 			TrafficRule:           "Paid inference scores 1,000 pts per $1.00 of verified settled provider credits (multiplied by active-day streak up to 1.2x and 2x Genesis). Online verified nodes also receive a capped 1x readiness score (25–50 pts). Demo traffic, free daily allowances, and owner self-tests earn 0 inference points.",

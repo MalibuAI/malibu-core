@@ -134,6 +134,9 @@ func TestChatCompletionStreamingWithUsageAndCachedTokens(t *testing.T) {
 	if streamFlag, _ := receivedBody["stream"].(bool); !streamFlag {
 		t.Fatalf("forwarded stream = %v, want true", receivedBody["stream"])
 	}
+	if perTok, _ := receivedBody["timings_per_token"].(bool); !perTok {
+		t.Fatalf("forwarded timings_per_token = %v, want true", receivedBody["timings_per_token"])
+	}
 	if len(chunks) != 3 {
 		t.Fatalf("len(chunks) = %d, want 3", len(chunks))
 	}
@@ -148,6 +151,15 @@ func TestChatCompletionStreamingWithUsageAndCachedTokens(t *testing.T) {
 	}
 	if res.TPS != 84.5 {
 		t.Fatalf("TPS = %v, want 84.5", res.TPS)
+	}
+	if res.Content != "Hello world" {
+		t.Fatalf("Content = %q, want %q", res.Content, "Hello world")
+	}
+	if prefix := res.DeliveredPrefix(11); prefix == nil || prefix.Content != "Hello world" || prefix.Usage.CompletionTokens != 2 {
+		t.Fatalf("DeliveredPrefix(11) = %+v", prefix)
+	}
+	if prefix := res.DeliveredPrefix(5); prefix != nil {
+		t.Fatalf("DeliveredPrefix(5) without mark = %+v, want nil", prefix)
 	}
 }
 
@@ -181,6 +193,38 @@ func TestChatCompletionNonStreaming(t *testing.T) {
 	}
 	if strings.Contains(string(res.RawBody), `"timings"`) {
 		t.Fatalf("RawBody should strip internal timings: %s", string(res.RawBody))
+	}
+	if res.Content != "42" {
+		t.Fatalf("Content = %q, want %q", res.Content, "42")
+	}
+}
+
+func TestChatCompletionStreamingToolCallsAndMarks(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprint(w, "data: {\"id\":\"cmpl-tc\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"get_\",\"arguments\":\"{\\\"x\\\":\"}}]}}]}\n\n")
+		_, _ = fmt.Fprint(w, "data: {\"id\":\"cmpl-tc\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"weather\",\"arguments\":\"1}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n")
+		_, _ = fmt.Fprint(w, "data: {\"id\":\"cmpl-tc\",\"choices\":[],\"usage\":{\"prompt_tokens\":14,\"completion_tokens\":6,\"total_tokens\":20}}\n\n")
+		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	c, err := NewClient(srv.URL)
+	if err != nil {
+		t.Fatalf("NewClient() error = %v", err)
+	}
+	res, err := c.ChatCompletion(context.Background(), ChatRequest{
+		Body:   []byte(`{"model":"qwen","messages":[{"role":"user","content":"weather"}]}`),
+		Stream: true,
+	}, func(StreamChunk) error { return nil })
+	if err != nil {
+		t.Fatalf("ChatCompletion() error = %v", err)
+	}
+	if res.FinishReason != "tool_calls" {
+		t.Fatalf("FinishReason = %q, want tool_calls", res.FinishReason)
+	}
+	if len(res.ToolCalls) != 1 || res.ToolCalls[0].ID != "call_1" || res.ToolCalls[0].Name != "get_weather" || res.ToolCalls[0].Arguments != `{"x":1}` {
+		t.Fatalf("ToolCalls = %+v", res.ToolCalls)
 	}
 }
 
@@ -238,5 +282,43 @@ func TestChatCompletionCancellationPropagation(t *testing.T) {
 	}, func(StreamChunk) error { return nil })
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+}
+
+func TestChatCompletionStreamingTimingsAdvanceMarksWithoutUsage(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprint(w, "data: {\"id\":\"cmpl-t\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"One \"}}],\"timings\":{\"prompt_n\":12,\"predicted_n\":1,\"cache_n\":3}}\n\n")
+		_, _ = fmt.Fprint(w, "data: {\"id\":\"cmpl-t\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"two\"}}],\"timings\":{\"prompt_n\":12,\"predicted_n\":2,\"cache_n\":3}}\n\n")
+		_, _ = fmt.Fprint(w, "data: {\"id\":\"cmpl-t\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" three\"},\"finish_reason\":\"stop\"}],\"timings\":{\"prompt_n\":12,\"predicted_n\":3,\"cache_n\":3}}\n\n")
+		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	c, err := NewClient(srv.URL)
+	if err != nil {
+		t.Fatalf("NewClient() error = %v", err)
+	}
+	res, err := c.ChatCompletion(context.Background(), ChatRequest{
+		Body:   []byte(`{"model":"qwen","messages":[{"role":"user","content":"hi"}]}`),
+		Stream: true,
+	}, func(StreamChunk) error { return nil })
+	if err != nil {
+		t.Fatalf("ChatCompletion() error = %v", err)
+	}
+	if len(res.Marks) != 3 {
+		t.Fatalf("len(Marks) = %d, want 3", len(res.Marks))
+	}
+	for i, wantComp := range []int64{1, 2, 3} {
+		if res.Marks[i].PromptTokens != 15 || res.Marks[i].CompletionTokens != wantComp {
+			t.Fatalf("Marks[%d] = %+v, want prompt=15 completion=%d", i, res.Marks[i], wantComp)
+		}
+	}
+	if res.Usage.TotalTokens != 18 || res.Usage.CachedPromptTokens != 3 {
+		t.Fatalf("final Usage = %+v, want total=18 cached=3", res.Usage)
+	}
+	mid := res.DeliveredPrefix(int64(len("One two")))
+	if mid == nil || mid.Usage.CompletionTokens != 2 || mid.Usage.PromptTokens != 15 {
+		t.Fatalf("DeliveredPrefix('One two') = %+v, want prompt=15 completion=2", mid)
 	}
 }

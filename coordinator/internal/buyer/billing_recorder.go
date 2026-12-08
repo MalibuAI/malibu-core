@@ -183,6 +183,7 @@ type billingRecorder struct {
 	// attempt, kept only for a SPEC-022-R012 external-runtime attempt so the
 	// usage source is derived from its digested values.
 	settlementRouteSnapshot    *billing.RouteSnapshot
+	verifiedNVIDIALoopback     bool
 	routeSnapshotStorePressure bool
 	relayBlind                 *relayBlindAuditFields
 	// relayBlindSettlement is the SPEC-001-R005 metadata of the current
@@ -231,12 +232,18 @@ type pendingSettlementReceipt struct {
 	// SPEC-015 rotation-grace previous key included: that grace serves buyer
 	// verification only, and a provider signs every receipt after a
 	// rotation with the new key (SPEC-015 section 7.5 step 7).
-	pubkey []byte
+	pubkey                 []byte
+	verifiedNVIDIALoopback bool
 }
 
 // withPendingReceipt runs a ledger write with the attempt's receipt in view.
 func (b *billingRecorder) withPendingReceipt(provider pool.Provider, header string, write func() error) error {
-	b.pendingReceipt = pendingSettlementReceipt{header: normalizeReceiptHeaderValue(header), providerID: provider.ProviderID, pubkey: provider.ReceiptPubkey}
+	b.pendingReceipt = pendingSettlementReceipt{
+		header:                 normalizeReceiptHeaderValue(header),
+		providerID:             provider.ProviderID,
+		pubkey:                 provider.ReceiptPubkey,
+		verifiedNVIDIALoopback: provider.VerifiedNVIDIALoopback,
+	}
 	defer func() { b.pendingReceipt = pendingSettlementReceipt{} }()
 	return write()
 }
@@ -613,6 +620,19 @@ func (b *billingRecorder) recordRow(
 			EffectivePrivacyOutcome:      row.EffectivePrivacyOutcome,
 			PositiveVerificationExcluded: row.PositiveVerificationExcluded,
 			RewardsExcluded:              row.RewardsExcluded,
+		}
+		if !poolAttested && providerRuntimeSource == "llamacpp_loopback" &&
+			b.verifiedNVIDIALoopback && b.pendingReceipt.verifiedNVIDIALoopback &&
+			b.settlementRouteSnapshotDigest != "" &&
+			b.pendingReceiptBacksUsage(stableProviderID, promptTok, cachedPromptTok, completionTok) {
+			billingInput.VerifiedNVIDIALoopback = true
+			billingInput.VerifiedNVIDIALoopbackAccountScope = accountScope
+			billingInput.VerifiedNVIDIALoopbackRouteDigest = b.settlementRouteSnapshotDigest
+			billingInput.VerifiedNVIDIALoopbackReceipt = b.pendingReceipt.header
+			billingInput.VerifiedNVIDIALoopbackReceiptPubkey = b.pendingReceipt.pubkey
+		}
+		if err := b.mirrorRouteSnapshotBeforeSettlementOutput(billingStore, billingInput); err != nil {
+			return err
 		}
 		attemptOutput, nextOutputCursor := b.buildSettlementAttemptOutput(billingInput, settlementOutput, false)
 		billingInput.SettlementAttemptOutput = &attemptOutput
@@ -1122,6 +1142,12 @@ func (b *billingRecorder) buildSettlementAttemptOutput(in billing.HotPathInput, 
 		observedInput = *promptObserved
 		observedOutput = *completionObserved
 		usageSource = billing.UsageSourcePoolOperatorAttested
+	} else if loopback && in.VerifiedNVIDIALoopback && promptObserved != nil && completionObserved != nil {
+		// Coordinator-verified NVIDIA llamacpp_loopback attempt backed by a
+		// bound v0.4 Ed25519 receipt matching its committed global GGUF route snapshot.
+		observedInput = *promptObserved
+		observedOutput = *completionObserved
+		usageSource = billing.UsageSourceCoordinatorObserved
 	} else if !loopback && promptObserved != nil && completionObserved != nil {
 		// A native pool-model attempt is coordinator_observed only while its
 		// verified pool_manifest credit holds in the atomic hot-path transaction;

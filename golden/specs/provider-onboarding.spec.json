@@ -1,12 +1,15 @@
 {
   "id": "provider-onboarding",
   "name": "Provider Registration, Token Lifecycle & Pool Admission",
-  "spec_version": "1.0.1",
-  "description": "Models provider token minting (at most one active token per provider_id), WS admission into pool, trust tier promotion/rejection, and custody sweep kick on revocation.",
+  "spec_version": "1.2.0",
+  "description": "Models provider token minting (at most one active token per provider_id), WS admission into pool (including coordinator-verified NVIDIA llamacpp_loopback vs sandboxed/bypassed loopback and reversible AdmissionEvidenceStale), trust tier promotion/rejection, and custody sweep kick on revocation.",
   "db_state_mapping": {
     "token_state": "auth.sqlite:provider_tokens (none | active | revoked)",
     "pool_state": "pool.Registry:in-memory state (offline | ready | draining)",
-    "trust_tier": "pool.Registry:tier (none | provisional | trusted | rejected)"
+    "trust_tier": "pool.Registry:tier (none | provisional | trusted | rejected)",
+    "loopback_admission": "pool.Registry: verified_nvidia | sandboxed | none for loopback sessions",
+    "evidence_stale": "pool.Registry:AdmissionEvidenceStale (reversible hardware-trust staleness flag)",
+    "sandbox_credential_bypassed": "pool.Registry:AdmissionSandboxCredentialBypassed (true only for tokenless unverified sandbox sessions)"
   },
   "variables": {
     "token_state": [
@@ -24,12 +27,28 @@
       "provisional",
       "trusted",
       "rejected"
+    ],
+    "loopback_admission": [
+      "none",
+      "sandboxed",
+      "verified_nvidia"
+    ],
+    "evidence_stale": [
+      false,
+      true
+    ],
+    "sandbox_credential_bypassed": [
+      false,
+      true
     ]
   },
   "initial": {
     "token_state": "none",
     "pool_state": "offline",
-    "trust_tier": "none"
+    "trust_tier": "none",
+    "loopback_admission": "none",
+    "evidence_stale": false,
+    "sandbox_credential_bypassed": false
   },
   "actions": [
     {
@@ -44,7 +63,57 @@
       "guard": "token_state == 'active' and pool_state == 'offline' and trust_tier != 'rejected'",
       "updates": {
         "pool_state": "'ready'",
-        "trust_tier": "'provisional'"
+        "trust_tier": "'provisional'",
+        "loopback_admission": "'none'",
+        "evidence_stale": "False",
+        "sandbox_credential_bypassed": "False"
+      }
+    },
+    {
+      "name": "AdmitVerifiedNVIDIALoopbackWS",
+      "guard": "token_state == 'active' and pool_state == 'offline' and trust_tier != 'rejected' and loopback_admission == 'none'",
+      "updates": {
+        "pool_state": "'ready'",
+        "trust_tier": "'provisional'",
+        "loopback_admission": "'verified_nvidia'",
+        "evidence_stale": "False",
+        "sandbox_credential_bypassed": "False"
+      }
+    },
+    {
+      "name": "AdmitUnverifiedLoopbackSandboxed",
+      "guard": "token_state == 'active' and pool_state == 'offline' and trust_tier != 'rejected' and loopback_admission == 'none'",
+      "updates": {
+        "pool_state": "'ready'",
+        "trust_tier": "'provisional'",
+        "loopback_admission": "'sandboxed'",
+        "evidence_stale": "False",
+        "sandbox_credential_bypassed": "False"
+      }
+    },
+    {
+      "name": "AdmitUnverifiedLoopbackSandboxBypassed",
+      "guard": "token_state == 'none' and pool_state == 'offline' and trust_tier == 'none' and loopback_admission == 'none'",
+      "updates": {
+        "pool_state": "'ready'",
+        "trust_tier": "'provisional'",
+        "loopback_admission": "'sandboxed'",
+        "evidence_stale": "False",
+        "sandbox_credential_bypassed": "True"
+      }
+    },
+    {
+      "name": "MarkVerifiedNVIDIALoopbackStale",
+      "guard": "loopback_admission == 'verified_nvidia' and pool_state in ['ready', 'draining'] and not evidence_stale",
+      "updates": {
+        "evidence_stale": "True"
+      }
+    },
+    {
+      "name": "RestoreVerifiedNVIDIALoopback",
+      "guard": "loopback_admission == 'verified_nvidia' and pool_state in ['ready', 'draining'] and evidence_stale",
+      "updates": {
+        "evidence_stale": "False"
       }
     },
     {
@@ -65,7 +134,10 @@
       "name": "DisconnectProvider",
       "guard": "pool_state in ['ready', 'draining']",
       "updates": {
-        "pool_state": "'offline'"
+        "pool_state": "'offline'",
+        "loopback_admission": "'none'",
+        "evidence_stale": "False",
+        "sandbox_credential_bypassed": "False"
       }
     },
     {
@@ -73,7 +145,10 @@
       "guard": "token_state == 'active'",
       "updates": {
         "token_state": "'revoked'",
-        "pool_state": "'offline'"
+        "pool_state": "'offline'",
+        "loopback_admission": "'none'",
+        "evidence_stale": "False",
+        "sandbox_credential_bypassed": "False"
       }
     },
     {
@@ -82,15 +157,18 @@
       "updates": {
         "token_state": "'revoked'",
         "pool_state": "'offline'",
-        "trust_tier": "'rejected'"
+        "trust_tier": "'rejected'",
+        "loopback_admission": "'none'",
+        "evidence_stale": "False",
+        "sandbox_credential_bypassed": "False"
       }
     }
   ],
   "invariants": [
     {
       "name": "NoOnlineProviderWithoutActiveToken",
-      "expr": "pool_state == 'offline' or token_state == 'active'",
-      "description": "A provider can only be ready or draining in the pool while its admission token is active."
+      "expr": "pool_state == 'offline' or token_state == 'active' or (loopback_admission == 'sandboxed' and sandbox_credential_bypassed and token_state == 'none')",
+      "description": "A provider can only be ready or draining in the pool while its admission token is active, except an unauthenticated sandbox-bypassed session when no token has ever been minted."
     },
     {
       "name": "RejectedProviderNeverOnline",
@@ -101,6 +179,21 @@
       "name": "TrustedRequiresIssuedOrRevokedToken",
       "expr": "trust_tier != 'trusted' or token_state != 'none'",
       "description": "A provider cannot reach trusted tier without ever having been minted a token."
+    },
+    {
+      "name": "VerifiedLoopbackRequiresActiveToken",
+      "expr": "loopback_admission != 'verified_nvidia' or (pool_state != 'offline' and token_state == 'active')",
+      "description": "Verified NVIDIA loopback admission requires an online session backed by an active provider token."
+    },
+    {
+      "name": "SandboxCredentialBypassRequiresSandboxedOnline",
+      "expr": "not sandbox_credential_bypassed or (pool_state != 'offline' and loopback_admission == 'sandboxed')",
+      "description": "Sandbox credential bypass only exists on an online unverified sandbox session."
+    },
+    {
+      "name": "EvidenceStaleRequiresOnlineVerifiedLoopback",
+      "expr": "not evidence_stale or (pool_state != 'offline' and loopback_admission == 'verified_nvidia')",
+      "description": "Reversible AdmissionEvidenceStale marks only active verified NVIDIA loopback sessions."
     }
   ],
   "terminal_states": [

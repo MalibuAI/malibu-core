@@ -388,3 +388,92 @@ func TestBuyerCancelStillSettlesDeliveredPrefix(t *testing.T) {
 		t.Fatalf("session state=%s, want no breaker fault", session.State)
 	}
 }
+
+func TestLlamacppLoopbackBuyerCancelEnforcesDeliveredCeilingAndValidation(t *testing.T) {
+	if adoptCancelUsageWithoutCeiling("llamacpp_loopback") {
+		t.Fatal("llamacpp_loopback must not bypass deliveredCeiling on buyer_cancel")
+	}
+	if !adoptCancelUsageWithoutCeiling("ollama_loopback") {
+		t.Fatal("ollama_loopback should preserve pool-attested cancel usage adoption")
+	}
+
+	server, _ := providerCancelServer(t)
+	delivered := "Once upon"
+	tracker := newSettlementStreamOutputTracker()
+	if err := tracker.observeBlock([]byte(`data: {"id":"c","choices":[{"index":0,"delta":{"content":"` + delivered + `"}}]}` + "\n\n")); err != nil {
+		t.Fatalf("observeBlock: %v", err)
+	}
+	// Ceiling on 9 bytes ("Once upon") is far smaller than 500 claimed tokens.
+	ceiling := int64(3)
+	receipt := forgedCancelReceipt(int64(len(delivered)))
+	base := requestLogAttempt{Status: http.StatusOK}
+
+	// 1. Mid-stream buyer_cancel on llamacpp_loopback carries EstimatedCompTokens = ceiling.
+	got := withProviderCancelTerminal(base, providerws.InferenceResponseEnd{
+		Type:                  "inference_response_end",
+		RequestID:             "req-nv-cancel",
+		Status:                "cancelled",
+		Usage:                 json.RawMessage(`{"prompt_tokens":10,"completion_tokens":500,"total_tokens":510}`),
+		Receipt:               receipt,
+		TerminalStateTSUnixMS: time.Now().UTC().UnixMilli(),
+	}, tracker, time.Now(), adoptCancelUsageWithoutCeiling("llamacpp_loopback"), &ceiling)
+	if got.EstimatedCompTokens == nil || *got.EstimatedCompTokens != ceiling {
+		t.Fatalf("llamacpp_loopback EstimatedCompTokens=%v, want %d ceiling", got.EstimatedCompTokens, ceiling)
+	}
+	if got.CompletionTokens == nil || *got.CompletionTokens != 500 {
+		t.Fatalf("llamacpp_loopback CompletionTokens=%v, want 500 paired with ceiling", got.CompletionTokens)
+	}
+	priced := priceAttempt(got)
+	// Billing prices at min(CompletionTokens=500, EstimatedCompTokens=3) = 3 completion tokens!
+	maxUnbounded := priceAttempt(requestLogAttempt{PromptTokens: got.PromptTokens, CompletionTokens: got.CompletionTokens})
+	if priced.GrossCredits >= maxUnbounded.GrossCredits {
+		t.Fatalf("expected deliveredCeiling (%d) to cap billed credits (%d) below unbounded (%d)", ceiling, priced.GrossCredits, maxUnbounded.GrossCredits)
+	}
+
+	// 2. Late "cancelled" after buyer left with delivered text enforces ceiling on stream path.
+	lateCtx := newLateCancelContext()
+	_, lateAttempt, _, _ := runProviderCancel(t, server, providerCancelRun{
+		chunks:        []string{providerCancelPlainText, ": ping\n\n"},
+		usage:         `{"prompt_tokens":10,"completion_tokens":500,"total_tokens":510}`,
+		receipt:       forgedCancelReceipt(int64(len("Hello there"))),
+		runtimeSource: "llamacpp_loopback",
+		ctx:           lateCtx,
+		afterChunks:   func() { lateCtx.gone.Store(true) },
+	})
+	if lateAttempt.EstimatedCompTokens == nil || *lateAttempt.EstimatedCompTokens <= 0 || *lateAttempt.EstimatedCompTokens >= 500 {
+		t.Fatalf("late llamacpp_loopback buyer_cancel must bind delivered ceiling < 500, got %v", lateAttempt.EstimatedCompTokens)
+	}
+
+	// 3. Invalid negative token counts are rejected on BOTH llamacpp_loopback and ollama_loopback.
+	for _, src := range []string{"llamacpp_loopback", "ollama_loopback"} {
+		bad := withProviderCancelTerminal(base, providerws.InferenceResponseEnd{
+			Type:                  "inference_response_end",
+			RequestID:             "req-bad-cancel",
+			Status:                "cancelled",
+			Usage:                 json.RawMessage(`{"prompt_tokens":10,"completion_tokens":-5}`),
+			Receipt:               receipt,
+			TerminalStateTSUnixMS: time.Now().UTC().UnixMilli(),
+		}, tracker, time.Now(), adoptCancelUsageWithoutCeiling(src), &ceiling)
+		if bad.CompletionTokens != nil {
+			t.Fatalf("%s adopted negative cancel completion tokens: %+v", src, bad)
+		}
+	}
+}
+
+func TestRelayBlindExcludesVerifiedNVIDIALoopback(t *testing.T) {
+	now := time.Unix(1_780_000_000, 0).UTC()
+	f := newRelayBlindSettlementFixture(t, now, billing.RouteSnapshotModeEnforce, config.RelayBlindSettlementProfileV1, nil, nil)
+	candidates := f.registry.Snapshot()
+	if len(candidates) != 1 {
+		t.Fatalf("candidates=%d, want 1", len(candidates))
+	}
+	nvLoop := candidates[0]
+	nvLoop.RuntimeSource = "llamacpp_loopback"
+	nvLoop.VerifiedNVIDIALoopback = true
+	if relayBlindBindable(nvLoop) {
+		t.Fatal("relayBlindBindable must return false for llamacpp_loopback even when VerifiedNVIDIALoopback is true")
+	}
+	if reason := f.server.relayBlindSettlementPrerequisite(nvLoop); reason != "loopback_runtime_not_relay_blind_eligible" {
+		t.Fatalf("relayBlindSettlementPrerequisite = %q, want loopback_runtime_not_relay_blind_eligible", reason)
+	}
+}

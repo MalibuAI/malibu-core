@@ -1,8 +1,8 @@
 {
   "id": "billing-settlement",
-  "name": "Prepaid Balance, Fleet/Routed Split Holds, Direct Deposits & Affiliate Commission Conservation",
-  "spec_version": "1.4.0",
-  "description": "Models prepaid Base USDC confirmation (x402 EIP-3009 and direct ERC-20 deposit intents), isolated promo credits spent strictly before paid Base USDC across independent fleet and routed hold dimensions (including simultaneous fleet+routed holds and split holds covered entirely by promo), affiliate commission accrual/maturation/conversion strictly gated on paid USDC spend, and strict conservation invariants.",
+  "name": "Prepaid Balance, Fleet/Routed Split Holds, Direct Deposits, Verified Loopback Settlement & Affiliate Commission Conservation",
+  "spec_version": "1.5.0",
+  "description": "Models prepaid Base USDC confirmation (x402 EIP-3009 and direct ERC-20 deposit intents), isolated promo credits spent strictly before paid Base USDC across independent fleet and routed hold dimensions, coordinator-verified NVIDIA llamacpp_loopback settlement gated on confirmed funding and bound Ed25519 receipts, affiliate commission accrual/maturation/conversion strictly gated on paid USDC spend, and strict conservation invariants.",
   "db_state_mapping": {
     "payment_status": "billing.sqlite:prepaid_payments.status (none | pending | credited | expired)",
     "deposit_intent_status": "billing.sqlite:prepaid_deposit_intents.status (none | open | claimed | expired)",
@@ -17,7 +17,8 @@
     "routed_promo_held": "promo_credit_holds active held promo units (source_type='routed')",
     "promo_spent": "billing.sqlite:promo_credit_balances.spent_credits (normalized promo units)",
     "affiliate_status": "billing.sqlite:affiliate_ledger.status (none | pending | available | converted | void)",
-    "self_referral_detected": "billing.sqlite:affiliate_attributions.blocked_reason != '' via account_wallet_links or account_payout_wallets"
+    "self_referral_detected": "billing.sqlite:affiliate_attributions.blocked_reason != '' via account_wallet_links or account_payout_wallets",
+    "loopback_receipt_state": "billing.sqlite:ledger_request_credits + settlement_attempt_outputs for llamacpp_loopback (none | quarantined | verified_nvidia)"
   },
   "variables": {
     "payment_status": ["none", "pending", "credited", "expired"],
@@ -33,7 +34,8 @@
     "routed_promo_held": [0, 1],
     "promo_spent": [0, 1, 2],
     "affiliate_status": ["none", "pending", "available", "converted", "void"],
-    "self_referral_detected": [false, true]
+    "self_referral_detected": [false, true],
+    "loopback_receipt_state": ["none", "quarantined", "verified_nvidia"]
   },
   "initial": {
     "payment_status": "none",
@@ -49,7 +51,8 @@
     "routed_promo_held": 0,
     "promo_spent": 0,
     "affiliate_status": "none",
-    "self_referral_detected": false
+    "self_referral_detected": false,
+    "loopback_receipt_state": "none"
   },
   "actions": [
     {
@@ -108,7 +111,8 @@
       "guard": "fleet_hold_status in ['none', 'charged'] and (promo_granted - promo_spent - fleet_promo_held - routed_promo_held) >= 1",
       "updates": {
         "fleet_hold_status": "'active'",
-        "fleet_promo_held": "1"
+        "fleet_promo_held": "1",
+        "loopback_receipt_state": "'none'"
       }
     },
     {
@@ -117,7 +121,8 @@
       "updates": {
         "fleet_hold_status": "'active'",
         "fleet_promo_held": "1",
-        "fleet_usdc_held": "1"
+        "fleet_usdc_held": "1",
+        "loopback_receipt_state": "'none'"
       }
     },
     {
@@ -125,7 +130,8 @@
       "guard": "fleet_hold_status in ['none', 'charged'] and (promo_granted - promo_spent - fleet_promo_held - routed_promo_held) == 0 and (paid_units - spent_units - fleet_usdc_held - routed_usdc_held) >= 1",
       "updates": {
         "fleet_hold_status": "'active'",
-        "fleet_usdc_held": "1"
+        "fleet_usdc_held": "1",
+        "loopback_receipt_state": "'none'"
       }
     },
     {
@@ -137,7 +143,7 @@
     },
     {
       "name": "ChargeFleetPromoHold",
-      "guard": "fleet_hold_status == 'closed' and fleet_promo_held == 1 and fleet_usdc_held == 0",
+      "guard": "fleet_hold_status == 'closed' and fleet_promo_held == 1 and fleet_usdc_held == 0 and loopback_receipt_state != 'quarantined'",
       "updates": {
         "fleet_hold_status": "'charged'",
         "fleet_promo_held": "0",
@@ -146,7 +152,7 @@
     },
     {
       "name": "ZeroChargeFleetPromoHold",
-      "guard": "fleet_hold_status == 'closed' and fleet_promo_held == 1 and fleet_usdc_held == 0",
+      "guard": "fleet_hold_status == 'closed' and fleet_promo_held == 1 and fleet_usdc_held == 0 and loopback_receipt_state != 'verified_nvidia'",
       "updates": {
         "fleet_hold_status": "'charged'",
         "fleet_promo_held": "0"
@@ -154,7 +160,7 @@
     },
     {
       "name": "ChargeFleetSplitHold",
-      "guard": "fleet_hold_status == 'closed' and fleet_promo_held == 1 and fleet_usdc_held == 1",
+      "guard": "fleet_hold_status == 'closed' and fleet_promo_held == 1 and fleet_usdc_held == 1 and loopback_receipt_state != 'quarantined'",
       "updates": {
         "fleet_hold_status": "'charged'",
         "fleet_promo_held": "0",
@@ -165,7 +171,7 @@
     },
     {
       "name": "ChargeFleetSplitHoldPromoOnly",
-      "guard": "fleet_hold_status == 'closed' and fleet_promo_held == 1 and fleet_usdc_held == 1",
+      "guard": "fleet_hold_status == 'closed' and fleet_promo_held == 1 and fleet_usdc_held == 1 and loopback_receipt_state != 'quarantined'",
       "updates": {
         "fleet_hold_status": "'charged'",
         "fleet_promo_held": "0",
@@ -175,7 +181,7 @@
     },
     {
       "name": "ZeroChargeFleetSplitHold",
-      "guard": "fleet_hold_status == 'closed' and fleet_promo_held == 1 and fleet_usdc_held == 1",
+      "guard": "fleet_hold_status == 'closed' and fleet_promo_held == 1 and fleet_usdc_held == 1 and loopback_receipt_state != 'verified_nvidia'",
       "updates": {
         "fleet_hold_status": "'charged'",
         "fleet_promo_held": "0",
@@ -184,7 +190,7 @@
     },
     {
       "name": "ChargeFleetPrepaidHold",
-      "guard": "fleet_hold_status == 'closed' and fleet_usdc_held == 1 and fleet_promo_held == 0",
+      "guard": "fleet_hold_status == 'closed' and fleet_usdc_held == 1 and fleet_promo_held == 0 and loopback_receipt_state != 'quarantined'",
       "updates": {
         "fleet_hold_status": "'charged'",
         "fleet_usdc_held": "0",
@@ -193,7 +199,7 @@
     },
     {
       "name": "ChargeFleetPrepaidHoldAccruingCommission",
-      "guard": "fleet_hold_status == 'closed' and fleet_usdc_held == 1 and fleet_promo_held == 0 and affiliate_status == 'none' and not self_referral_detected",
+      "guard": "fleet_hold_status == 'closed' and fleet_usdc_held == 1 and fleet_promo_held == 0 and affiliate_status == 'none' and not self_referral_detected and loopback_receipt_state != 'quarantined'",
       "updates": {
         "fleet_hold_status": "'charged'",
         "fleet_usdc_held": "0",
@@ -203,7 +209,7 @@
     },
     {
       "name": "ZeroChargeFleetPrepaidHold",
-      "guard": "fleet_hold_status == 'closed' and fleet_usdc_held == 1 and fleet_promo_held == 0",
+      "guard": "fleet_hold_status == 'closed' and fleet_usdc_held == 1 and fleet_promo_held == 0 and loopback_receipt_state != 'verified_nvidia'",
       "updates": {
         "fleet_hold_status": "'charged'",
         "fleet_usdc_held": "0"
@@ -349,6 +355,20 @@
         "affiliate_status": "'converted'",
         "promo_granted": "promo_granted + 1"
       }
+    },
+    {
+      "name": "SettleVerifiedNVIDIALoopback",
+      "guard": "loopback_receipt_state == 'none' and (payment_status == 'credited' or deposit_intent_status == 'claimed') and fleet_hold_status == 'closed'",
+      "updates": {
+        "loopback_receipt_state": "'verified_nvidia'"
+      }
+    },
+    {
+      "name": "QuarantineUnverifiedLoopback",
+      "guard": "loopback_receipt_state == 'none' and fleet_hold_status in ['none', 'closed']",
+      "updates": {
+        "loopback_receipt_state": "'quarantined'"
+      }
     }
   ],
   "invariants": [
@@ -386,6 +406,11 @@
       "name": "NoMaturationOnMatchingWalletSelfReferral",
       "expr": "not self_referral_detected or affiliate_status in ['none', 'void', 'converted']",
       "description": "Synchronized matching EVM or Solana wallet links block accrual and void unsettled affiliate commissions atomically."
+    },
+    {
+      "name": "VerifiedNVIDIALoopbackRequiresConfirmedFunding",
+      "expr": "loopback_receipt_state != 'verified_nvidia' or payment_status == 'credited' or deposit_intent_status == 'claimed'",
+      "description": "Verified NVIDIA loopback paid settlement only settles non-quarantined ProviderCredits with confirmed buyer funding; unverified loopback remains quarantined."
     }
   ],
   "terminal_states": [

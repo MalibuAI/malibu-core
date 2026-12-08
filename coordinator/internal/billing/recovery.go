@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/augstar/macprovider-coordinator/internal/modelidentity"
 	"github.com/augstar/macprovider-coordinator/internal/poolmanifest"
 	"github.com/augstar/macprovider-coordinator/internal/sqliteutil"
 )
@@ -729,7 +730,7 @@ SELECT rl.id, rl.ts_utc, rl.request_id, rl.account_id, rl.model, rl.provider_ass
 			RequestID:    requestID,
 			AttemptN:     int64(attemptN),
 			ProviderID:   providerID,
-		}, pp, cp, poolAttested, fenceHeld) {
+		}, pp, reportedPP, cp, poolAttested, fenceHeld) {
 			if _, err := insertRequestCreditTx(ctx, tx, input, zeroCredits(result), in.Source, now, true, LoopbackRuntimeNotSettlementEligible); err != nil {
 				return recoveryStats{}, err
 			}
@@ -844,7 +845,7 @@ func requireRecoveryLeaseUpdate(res sql.Result) error {
 //     transaction and the route snapshot read here is still that digest;
 //   - anything else, including a row written before runtime_source existed
 //     (NULL) and an unrecognised runtime, is never billable.
-func (s *Store) recoveredLoopbackAttemptBillable(ctx context.Context, tx *sql.Tx, runtimeSource sql.NullString, id SettlementReceiptIdentity, prompt, completion *int64, poolAttested map[SettlementReceiptIdentity]recoveryPoolAttestation, fenceHeld bool) bool {
+func (s *Store) recoveredLoopbackAttemptBillable(ctx context.Context, tx *sql.Tx, runtimeSource sql.NullString, id SettlementReceiptIdentity, prompt, reportedPrompt, completion *int64, poolAttested map[SettlementReceiptIdentity]recoveryPoolAttestation, fenceHeld bool) bool {
 	if !runtimeSource.Valid {
 		return false
 	}
@@ -854,22 +855,84 @@ func (s *Store) recoveredLoopbackAttemptBillable(ctx context.Context, tx *sql.Tx
 	if !IsLoopbackRuntimeSource(runtimeSource.String) || prompt == nil || completion == nil {
 		return false
 	}
-	verified, ok := poolAttested[id]
-	if !ok {
+	if verified, ok := poolAttested[id]; ok {
+		route, routeHash, err := loadSettlementRouteSnapshotConn(ctx, tx, id)
+		if err != nil || routeHash != verified.routeHash || route.RuntimeSource != runtimeSource.String {
+			return false
+		}
+		// Loopback usage is billable only behind a bound receipt, which the
+		// recorder evidences as a pool_operator_attested attempt output.
+		if !poolAttestedAttemptOutputRecorded(ctx, tx, id) {
+			return false
+		}
+		// The pool state the pre-read decided on must still hold inside this
+		// transaction (already read for a pool_manifest route).
+		return fenceHeld || s.poolAttestationFenceHolds(ctx, tx, &verified.fence)
+	}
+	if runtimeSource.String == "llamacpp_loopback" {
+		return verifiedNVIDIALoopbackRecoverableTx(ctx, tx, id, prompt, reportedPrompt, completion)
+	}
+	return false
+}
+
+func verifiedNVIDIALoopbackRecoverableTx(ctx context.Context, tx *sql.Tx, id SettlementReceiptIdentity, prompt, reportedPrompt, completion *int64) bool {
+	route, _, err := loadSettlementRouteSnapshotConn(ctx, tx, id)
+	if err != nil {
 		return false
 	}
-	route, routeHash, err := loadSettlementRouteSnapshotConn(ctx, tx, id)
-	if err != nil || routeHash != verified.routeHash || route.RuntimeSource != runtimeSource.String {
+	if route.RouteSnapshotMode != RouteSnapshotModeEnforce ||
+		route.PoolID != "" ||
+		route.RuntimeSource != "" ||
+		route.ExpectedCatalogModelHashAlgorithm != modelidentity.GGUFFileV1 ||
+		route.ArtifactID == "" ||
+		route.ArtifactHashAlgorithm != modelidentity.GGUFFileV1 ||
+		route.ArtifactFeedSHA256 == "" ||
+		route.ArtifactFeedSignerKeyID == "" ||
+		route.ArtifactCandidateCatalogSHA256 == "" {
 		return false
 	}
-	// Loopback usage is billable only behind a bound receipt, which the
-	// recorder evidences as a pool_operator_attested attempt output.
-	if !poolAttestedAttemptOutputRecorded(ctx, tx, id) {
+	var verdictClosed int
+	var verdictOutcome string
+	err = tx.QueryRowContext(ctx, `
+SELECT closed, settlement_outcome
+  FROM settlement_receipt_verdicts
+ WHERE account_scope_hash = ? AND request_id = ? AND attempt_n = ? AND provider_id = ?`,
+		SettlementAccountScopeHash(id.AccountScope), id.RequestID, id.AttemptN, id.ProviderID,
+	).Scan(&verdictClosed, &verdictOutcome)
+	if err != nil && err != sql.ErrNoRows {
 		return false
 	}
-	// The pool state the pre-read decided on must still hold inside this
-	// transaction (already read for a pool_manifest route).
-	return fenceHeld || s.poolAttestationFenceHolds(ctx, tx, &verified.fence)
+	if err == nil && verdictClosed == 1 && verdictOutcome != SettlementOutcomeVerified && verdictOutcome != SettlementOutcomeZeroSettled {
+		return false
+	}
+	var usageJSON, usageSource string
+	err = tx.QueryRowContext(ctx, `
+SELECT usage_canonical_json, usage_source
+  FROM settlement_attempt_outputs
+ WHERE account_scope = ? AND request_id = ? AND attempt_n = ? AND provider_id = ?`,
+		id.AccountScope, id.RequestID, id.AttemptN, id.ProviderID,
+	).Scan(&usageJSON, &usageSource)
+	if err == sql.ErrNoRows {
+		err = tx.QueryRowContext(ctx, `
+SELECT usage_canonical_json, usage_source
+  FROM settlement_attempt_output_journal
+ WHERE account_scope = ? AND request_id = ? AND attempt_n = ? AND provider_id = ?`,
+			id.AccountScope, id.RequestID, id.AttemptN, id.ProviderID,
+		).Scan(&usageJSON, &usageSource)
+	}
+	if err != nil || usageSource != UsageSourceCoordinatorObserved {
+		return false
+	}
+	var usage settlementUsageV04
+	if err := json.Unmarshal([]byte(usageJSON), &usage); err != nil {
+		return false
+	}
+	wantPrompt := *prompt
+	if reportedPrompt != nil {
+		wantPrompt = *reportedPrompt
+	}
+	return (usage.ObservedInputTokens == wantPrompt || usage.ObservedInputTokens == *prompt) &&
+		usage.ObservedOutputTokens == *completion
 }
 
 // recoveryPoolAttestation is one pre-read pool_operator_attested decision:

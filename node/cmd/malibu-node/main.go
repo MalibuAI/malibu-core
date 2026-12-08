@@ -5,6 +5,7 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -226,9 +227,30 @@ func runServe(ctx context.Context, globalConfigPath string, args []string, stdou
 		return 1
 	}
 
-	if hs, err := backendClient.Health(ctx); err != nil {
-		logger.Printf("llama-server health check failed: %v", err)
+	wsClientCfg, err := buildServeClientConfig(ctx, cfg, backendClient, logger)
+	if err != nil {
+		logger.Printf("serve init error: %v", err)
 		return 1
+	}
+
+	wsClient, err := ws.NewClient(wsClientCfg, backendClient)
+	if err != nil {
+		logger.Printf("ws client init error: %v", err)
+		return 1
+	}
+
+	fmt.Fprintf(stdout, "malibu-node %s serving model=%s backend=%s coordinator=%s\n",
+		Version, wsClientCfg.Hello.ModelID, cfg.Backend, wsClientCfg.WSURL)
+	if err := wsClient.RunWithReconnect(ctx); err != nil {
+		logger.Printf("serve error: %v", err)
+		return 1
+	}
+	return 0
+}
+
+func buildServeClientConfig(ctx context.Context, cfg config.Config, backendClient *llamaserver.Client, logger *log.Logger) (ws.ClientConfig, error) {
+	if hs, err := backendClient.Health(ctx); err != nil {
+		return ws.ClientConfig{}, fmt.Errorf("llama-server health check failed: %w", err)
 	} else {
 		logger.Printf("llama-server healthy (%s) at %s", hs.Status, cfg.LlamaServerURL)
 	}
@@ -244,18 +266,50 @@ func runServe(ctx context.Context, globalConfigPath string, args []string, stdou
 		}
 	}
 	if modelID == "" {
-		logger.Printf("model_id is required (set in config or ensure llama-server /v1/models returns a model)")
-		return 1
+		return ws.ClientConfig{}, errors.New("model_id is required (set in config or ensure llama-server /v1/models returns a model)")
 	}
 
 	maxCtx := cfg.MaxContextTokens
 	maxConc := cfg.MaxConcurrency
+	modelHash := cfg.ModelHash
+	modelHashAlgorithm := cfg.ModelHashAlgorithm
 	if props, err := backendClient.Props(ctx); err == nil {
 		if props.ContextTokens > 0 && cfg.MaxContextTokens == config.DefaultMaxContextTokens {
 			maxCtx = props.ContextTokens
 		}
 		if props.TotalSlots > 0 && props.TotalSlots < maxConc {
 			maxConc = props.TotalSlots
+		}
+		if modelHash == "" && props.ModelPath != "" {
+			if computed, hashErr := sha256FileHex(props.ModelPath); hashErr == nil {
+				modelHash = computed
+				if modelHashAlgorithm == "" {
+					modelHashAlgorithm = "macprovider.gguf-file.v1"
+				}
+				logger.Printf("computed GGUF SHA-256 for %s: %s", props.ModelPath, modelHash)
+			}
+		}
+	}
+	if modelHash != "" && modelHashAlgorithm == "" {
+		modelHashAlgorithm = "macprovider.gguf-file.v1"
+	}
+
+	receiptKey, generatedReceiptKey, err := config.LoadOrGenerateEd25519Key(cfg.ReceiptKey, cfg.ReceiptKeyFile)
+	if err != nil {
+		return ws.ClientConfig{}, fmt.Errorf("load receipt signing key: %w", err)
+	}
+	if generatedReceiptKey && cfg.ReceiptKeyFile == "" && cfg.ReceiptKey == "" {
+		logger.Printf("no receipt_key or receipt_key_file configured; generated ephemeral Ed25519 signing key")
+	}
+	if keyID, err := ws.ReceiptKeyID(receiptKey.Public().(ed25519.PublicKey)); err == nil {
+		logger.Printf("receipt signing key ready: %s", keyID)
+	}
+
+	identityKey := receiptKey
+	if cfg.IdentityKey != "" || cfg.IdentityKeyFile != "" {
+		identityKey, _, err = config.LoadOrGenerateEd25519Key(cfg.IdentityKey, cfg.IdentityKeyFile)
+		if err != nil {
+			return ws.ClientConfig{}, fmt.Errorf("load identity signing key: %w", err)
 		}
 	}
 
@@ -293,8 +347,7 @@ func runServe(ctx context.Context, globalConfigPath string, args []string, stdou
 
 	wsURL, err := cfg.CoordinatorWSURL()
 	if err != nil {
-		logger.Printf("coordinator URL error: %v", err)
-		return 1
+		return ws.ClientConfig{}, fmt.Errorf("coordinator URL error: %w", err)
 	}
 
 	binaryVersion := cfg.BinaryVersion
@@ -302,48 +355,58 @@ func runServe(ctx context.Context, globalConfigPath string, args []string, stdou
 		binaryVersion = Version
 	}
 
-	wsClient, err := ws.NewClient(ws.ClientConfig{
+	catRelease, catPolicy, catSHA, catSigner, catRow, hasCatalog := cfg.CatalogEnvelope()
+	if !hasCatalog {
+		if fetched, fetchErr := fetchCatalogEnvelope(ctx, cfg.CoordinatorURL, modelID); fetchErr == nil {
+			catRelease = fetched.ReleaseID
+			catPolicy = fetched.PolicyVersion
+			catSHA = fetched.CandidateSHA256
+			catSigner = fetched.SignerKeyID
+			catRow = fetched.RowIdentity
+			logger.Printf("loaded catalog envelope release=%s row=%s", catRelease, catRow)
+		} else {
+			logger.Printf("catalog envelope unavailable (continuing without catalog metadata): %v", fetchErr)
+		}
+	}
+
+	return ws.ClientConfig{
 		WSURL:             wsURL,
 		ProviderToken:     cfg.ProviderToken,
+		UseAuthV2:         true,
+		ReceiptKey:        receiptKey,
+		IdentityKey:       identityKey,
 		HeartbeatInterval: cfg.HeartbeatInterval,
 		Logger:            logger,
 		Hello: ws.Hello{
-			Type:                  "hello",
-			Version:               1,
-			Tier:                  1,
-			ProviderID:            providerID,
-			Hostname:              hostname,
-			ModelID:               modelID,
-			ModelHash:             cfg.ModelHash,
-			ModelHashAlgorithm:    cfg.ModelHashAlgorithm,
-			RuntimeSource:         cfg.RuntimeSource(),
-			ModelParamsB:          modelParamsB,
-			RAMGB:                 ramGB,
-			MaxContextTokens:      maxCtx,
-			MaxConcurrency:        maxConc,
-			ThroughputTPSEstimate: 0,
-			BinaryVersion:         binaryVersion,
-			CompatibilitySetID:    cfg.CompatibilitySetID,
-			ReferralCode:          cfg.InviteCode,
-			HardwareSummary:       hwSummary,
+			Type:                   "hello",
+			Version:                2,
+			Tier:                   1,
+			ProviderID:             providerID,
+			Hostname:               hostname,
+			ModelID:                modelID,
+			ModelHash:              modelHash,
+			ModelHashAlgorithm:     modelHashAlgorithm,
+			RuntimeSource:          cfg.RuntimeSource(),
+			ModelParamsB:           modelParamsB,
+			RAMGB:                  ramGB,
+			MaxContextTokens:       maxCtx,
+			MaxConcurrency:         maxConc,
+			ThroughputTPSEstimate:  0,
+			BinaryVersion:          binaryVersion,
+			CatalogReleaseID:       catRelease,
+			CatalogPolicyVersion:   catPolicy,
+			CandidateCatalogSHA256: catSHA,
+			CatalogSignerKeyID:     catSigner,
+			CandidateRowIdentity:   catRow,
+			CompatibilitySetID:     cfg.CompatibilitySetID,
+			ReferralCode:           cfg.InviteCode,
+			HardwareSummary:        hwSummary,
 		},
 		OnConnected: func(ack ws.HelloAck) {
-			logger.Printf("connected to coordinator: assigned_id=%s auth_state=%s heartbeat_interval_s=%d",
-				ack.AssignedID, ack.AuthState, ack.HeartbeatIntervalS)
+			logger.Printf("connected to coordinator: assigned_id=%s auth_state=%s encrypted_leg=%v heartbeat_interval_s=%d",
+				ack.AssignedID, ack.AuthState, ack.EncryptedLegEnabled, ack.HeartbeatIntervalS)
 		},
-	}, backendClient)
-	if err != nil {
-		logger.Printf("ws client init error: %v", err)
-		return 1
-	}
-
-	fmt.Fprintf(stdout, "malibu-node %s serving model=%s backend=%s coordinator=%s\n",
-		Version, modelID, cfg.Backend, wsURL)
-	if err := wsClient.RunWithReconnect(ctx); err != nil {
-		logger.Printf("serve error: %v", err)
-		return 1
-	}
-	return 0
+	}, nil
 }
 
 func systemRAMGB() int {

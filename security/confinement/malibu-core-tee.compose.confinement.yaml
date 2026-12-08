@@ -21,6 +21,9 @@ services:
       core:
         soft: 0
         hard: 0
+    networks:
+      - default
+      - zdr_inference_internal
     security_opt:
       - no-new-privileges:true
       - seccomp:./security/confinement/gateway-tee.seccomp.json
@@ -39,6 +42,9 @@ services:
       core:
         soft: 0
         hard: 0
+    networks:
+      - default
+      - zdr_inference_internal
     security_opt:
       - no-new-privileges:true
       - seccomp:./security/confinement/gateway-tee.seccomp.json

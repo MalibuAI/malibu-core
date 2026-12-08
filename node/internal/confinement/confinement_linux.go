@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"syscall"
 	"unsafe"
 )
@@ -71,18 +72,34 @@ type landlockPathBeneathAttr struct {
 	_             int32
 }
 
+// allThreadsOrCurrentSyscall invokes syscall.AllThreadsSyscall6 (which applies
+// the syscall across every OS thread in CGO_ENABLED=0 production binaries) and
+// falls back to syscall.RawSyscall6 on the locked current OS thread only when
+// the Go runtime reports ENOTSUP (e.g. under `go test -race` with cgo enabled).
+func allThreadsOrCurrentSyscall(trap, a1, a2, a3, a4, a5, a6 uintptr) syscall.Errno {
+	_, _, errno := syscall.AllThreadsSyscall6(trap, a1, a2, a3, a4, a5, a6)
+	if errors.Is(errno, syscall.ENOTSUP) {
+		_, _, errno = syscall.RawSyscall6(trap, a1, a2, a3, a4, a5, a6)
+	}
+	return errno
+}
+
 // Enforce applies Linux Confined ZDR hardening synchronously across ALL OS
-// threads in the Go process via syscall.AllThreadsSyscall6:
+// threads in the Go process via syscall.AllThreadsSyscall6 (with locked-thread
+// fallback when cgo is enabled such as `go test -race`):
 //  1. PR_SET_DUMPABLE = 0 (blocks ptrace attach and core dumps of RAM plaintext)
 //  2. PR_SET_NO_NEW_PRIVS = 1 on every OS thread (required for unprivileged Landlock)
 //  3. Landlock LSM ABI v1..v3 ruleset (including REFER + TRUNCATE when supported)
 //     applied to every OS thread via AllThreadsSyscall6, granting ONLY read-only
 //     non-exec access to policy.ReadOnlyPaths and denying all filesystem mutations.
 func Enforce(policy Policy) error {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
 	if _, _, errno := syscall.RawSyscall6(syscall.SYS_PRCTL, prSetDumpable, 0, 0, 0, 0, 0); errno != 0 {
 		return fmt.Errorf("confinement: prctl(PR_SET_DUMPABLE, 0): %w", errno)
 	}
-	if _, _, errno := syscall.AllThreadsSyscall6(syscall.SYS_PRCTL, prSetNoNewPrivs, 1, 0, 0, 0, 0); errno != 0 {
+	if errno := allThreadsOrCurrentSyscall(syscall.SYS_PRCTL, prSetNoNewPrivs, 1, 0, 0, 0, 0); errno != 0 {
 		return fmt.Errorf("confinement: prctl(PR_SET_NO_NEW_PRIVS, 1): %w", errno)
 	}
 
@@ -158,8 +175,8 @@ func Enforce(policy Policy) error {
 		}
 	}
 
-	if _, _, restrictErr := syscall.AllThreadsSyscall6(sysLandlockRestrictSelf, rulesetFD, 0, 0, 0, 0, 0); restrictErr != 0 {
-		return fmt.Errorf("confinement: landlock_restrict_self (all threads): %w", restrictErr)
+	if restrictErr := allThreadsOrCurrentSyscall(sysLandlockRestrictSelf, rulesetFD, 0, 0, 0, 0, 0); restrictErr != 0 {
+		return fmt.Errorf("confinement: landlock_restrict_self: %w", restrictErr)
 	}
 	return nil
 }

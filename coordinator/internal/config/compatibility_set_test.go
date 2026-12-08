@@ -186,3 +186,36 @@ func TestCompatibilitySetAllowsRecommendingOlderThanARevokedRelease(t *testing.T
 		t.Fatalf("Validate() error = %v, want the target to stay unrevocable", err)
 	}
 }
+
+func TestCompatibilitySetRepositoryTransferEquivalence(t *testing.T) {
+	raw, err := os.ReadFile("../../dist/compatibility-revoked-ids.txt")
+	if err != nil {
+		t.Fatalf("read seed: %v", err)
+	}
+	var seed []string
+	for _, line := range strings.Split(string(raw), "\n") {
+		if line = strings.TrimSpace(line); line != "" && !strings.HasPrefix(line, "#") {
+			seed = append(seed, line)
+		}
+	}
+	transferredTarget := "MalibuAI/malibu-apple:v1.8.328@bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	cfg := validTestConfig()
+	cfg.Coordinator.CompatibilitySet = CompatibilitySetConfig{
+		TargetID:   transferredTarget,
+		RevokedIDs: seed,
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate() with transferred target and pre-transfer revoked seed failed: %v", err)
+	}
+	policy := cfg.Coordinator.CompatibilitySet
+	preTransferRunning := "Augustas11/macprovider:v1.8.327@ebc90c3d8dacfdcad6ef169ebf9fbf062b0050fa"
+	if !policy.Accepts(preTransferRunning) || !policy.AllowsSession(preTransferRunning) {
+		t.Fatalf("pre-transfer running build %s must stay admitted under %s", preTransferRunning, transferredTarget)
+	}
+	if !policy.IsUpdateOnly(seed[0]) {
+		t.Fatalf("pre-transfer revoked build %s must remain update-only under %s", seed[0], transferredTarget)
+	}
+	if got := policy.RejectionCode(compatibilitySetForeign); got != "compatibility_set_repository_mismatch" {
+		t.Fatalf("foreign repository rejection = %q, want compatibility_set_repository_mismatch", got)
+	}
+}

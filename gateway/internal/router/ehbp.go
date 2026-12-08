@@ -290,6 +290,7 @@ func (s *Server) fetchCoordinatorEHBPKeys(inbound *http.Request, model, keyID, e
 	req.URL.RawQuery = q.Encode()
 	if buyerAccountID != "" {
 		s.setCoordinatorChatContext(req.Header, inbound, buyerAccountID)
+		advertiseCapacityShed429(req.Header)
 	}
 	resp, err := s.ehbpNoRedirectClient().Do(req)
 	if err != nil {

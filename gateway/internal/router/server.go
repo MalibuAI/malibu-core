@@ -1994,7 +1994,7 @@ var gatewayPermanentCodes = map[string]bool{
 	"invalid_kill_switch_version": true, "invalid_capacity_signal": true,
 	"byom_non_settlement_unavailable": true,
 	"invalid_operator_token":          true, "invalid_demo_token": true, "missing_bearer_token": true,
-	"invalid_api_key": true, "api_key_revoked": true, "account_blocked": true,
+	"invalid_api_key": true, "api_key_revoked": true, "account_blocked": true, "account_inactive": true,
 	"not_found": true, "session_id_untyped": true, "query_timeout": true,
 	"oauth_callback_not_allowed": true, "oauth_action_unknown": true,
 	"oauth_return_to_not_allowed": true, "oauth_state_invalid": true,

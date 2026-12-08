@@ -14,10 +14,10 @@ const (
 	plansProxyPrefix    = "/v1/plans/"
 	plansUpstreamPrefix = "/internal/plans/"
 
-	plansProxyMaxBody     = 16 << 10
-	plansCatalogCacheTTL  = 5 * time.Minute
-	plansMeRateLimitRPM   = 30
-	plansMutateLimitRPM   = 10
+	plansProxyMaxBody    = 16 << 10
+	plansCatalogCacheTTL = 5 * time.Minute
+	plansMeRateLimitRPM  = 30
+	plansMutateLimitRPM  = 10
 )
 
 func (s *Server) handlePlansProxy(w http.ResponseWriter, r *http.Request) {

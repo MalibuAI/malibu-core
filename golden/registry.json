@@ -497,6 +497,51 @@
         "coordinator/internal/trustpool/golden_priority3_snapshot_test.go"
       ],
       "adrs": ["ADR-001", "ADR-002", "ADR-003", "ADR-004"]
+    },
+    {
+      "id": "zdr-confinement",
+      "name": "Confined ZDR Enclave & Channel Binding",
+      "description": "Tier 2 Confined ZDR guarantees: ephemeral RAM-only HPKE keygen, OS confinement, TDX report_data binding (SHA256(ohttp-keys) || confinement_hash), strict-ZDR cache isolation, and post-response RAM zeroization.",
+      "entry_points": [
+        "GET /.well-known/hpke-keys",
+        "GET /v1/ehbp/attestation",
+        "POST /v1/chat/completions (application/ohttp-req)"
+      ],
+      "state_mutated": [
+        "ram:ehbp.KeyPair (ephemeral, zero disk persistence)",
+        "ram:tdx.report_data (SHA256(ohttp-keys) || confinement_hash)"
+      ],
+      "owner_files": [
+        "ehbp/identity.go",
+        "ehbp/middleware.go",
+        "ehbp/tdx_binding.go",
+        "gateway/cmd/tee-router/main.go"
+      ],
+      "formal_spec": "golden/specs/zdr-confinement.spec.json",
+      "broken_config": "golden/specs/zdr-confinement.broken.json",
+      "e2e_test": {
+        "dir": "test/integration",
+        "pkg": ".",
+        "run": "^TestGoldenPath_ZDRConfinement$"
+      },
+      "db_trace_test": {
+        "dir": "ehbp",
+        "pkg": ".",
+        "run": "^TestGoldenTrace_ZDRConfinement$"
+      },
+      "fuzz_tests": [
+        {
+          "dir": "ehbp",
+          "pkg": ".",
+          "run": "^FuzzGoldenZDRTDXBinding$"
+        }
+      ],
+      "test_files": [
+        "test/integration/zdr_confinement_golden_test.go",
+        "ehbp/zdr_golden_test.go",
+        "ehbp/tdx_binding_test.go"
+      ],
+      "adrs": ["ADR-001", "ADR-002", "ADR-003", "ADR-004"]
     }
   ]
 }

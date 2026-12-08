@@ -36,7 +36,12 @@ if [ -n "${FORCE_DIRTY:-}" ] && [ -n "$DIRTY_STATE" ]; then
   esac
 fi
 
+REPRO_BUILD_FLAGS=(-trimpath -buildvcs=false)
+
 OUT="dist/gateway-linux-amd64"
+TEE_ROUTER_OUT="dist/tee-router-linux-amd64"
 mkdir -p dist
-GOOS=linux GOARCH=amd64 go build -ldflags "-X main.version=${VERSION}" -o "$OUT" ./cmd/gateway
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build "${REPRO_BUILD_FLAGS[@]}" -ldflags "-s -w -X main.version=${VERSION}" -o "$OUT" ./cmd/gateway
 echo "built $OUT @ ${VERSION}"
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build "${REPRO_BUILD_FLAGS[@]}" -ldflags "-s -w" -o "$TEE_ROUTER_OUT" ./cmd/tee-router
+echo "built $TEE_ROUTER_OUT @ ${VERSION}"

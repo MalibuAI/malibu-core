@@ -149,7 +149,7 @@ func (h *Handler) handleSubscribe(w http.ResponseWriter, r *http.Request, accoun
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_json", "Invalid JSON body")
 		return
 	}
-	autoRenew := true
+	autoRenew := false
 	if req.AutoRenew != nil {
 		autoRenew = *req.AutoRenew
 	}

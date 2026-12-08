@@ -174,11 +174,11 @@ func TestWholesaleRateOverrideAndRoutedBilling(t *testing.T) {
 		t.Fatalf("SubscribePlan(starter): %v", err)
 	}
 	p, c, ch, ok := store.WholesaleRateOverride(ctx, "acct_starter", "deepseek/deepseek-v4.1-flash", now.Add(time.Minute))
-	if !ok || p != 16000 || c != 110000 || ch != 3500 {
+	if !ok || p != 16000 || c != 110000 || ch != 0 {
 		t.Fatalf("starter T1 flash rate mismatch: ok=%v (%d,%d,%d)", ok, p, c, ch)
 	}
 	p, c, ch, ok = store.WholesaleRateOverride(ctx, "acct_starter", "qwen-4-35b-a3b-uncensored", now.Add(time.Minute))
-	if !ok || p != 95000 || c != 450000 || ch != 20000 {
+	if !ok || p != 95000 || c != 450000 || ch != 0 {
 		t.Fatalf("starter T1 qwen rate mismatch: ok=%v (%d,%d,%d)", ok, p, c, ch)
 	}
 
@@ -188,15 +188,15 @@ func TestWholesaleRateOverrideAndRoutedBilling(t *testing.T) {
 		t.Fatalf("SubscribePlan(builder): %v", err)
 	}
 	p, c, ch, ok = store.WholesaleRateOverride(ctx, "acct_builder", "deepseek/deepseek-v4.1-flash", now.Add(time.Minute))
-	if !ok || p != 14000 || c != 105000 || ch != 3000 {
+	if !ok || p != 14000 || c != 105000 || ch != 0 {
 		t.Fatalf("builder T2 flash rate mismatch: ok=%v (%d,%d,%d)", ok, p, c, ch)
 	}
 	p, c, ch, ok = store.WholesaleRateOverride(ctx, "acct_builder", "deepseek/deepseek-v4.1-flash-uncensored", now.Add(time.Minute))
-	if !ok || p != 80000 || c != 420000 || ch != 32000 {
+	if !ok || p != 80000 || c != 420000 || ch != 0 {
 		t.Fatalf("builder T2 flash-uncensored rate mismatch: ok=%v (%d,%d,%d)", ok, p, c, ch)
 	}
 	p, c, ch, ok = store.WholesaleRateOverride(ctx, "acct_builder", "qwen-4-35b-a3b-uncensored", now.Add(time.Minute))
-	if !ok || p != 82000 || c != 280000 || ch != 14000 {
+	if !ok || p != 82000 || c != 280000 || ch != 0 {
 		t.Fatalf("builder T2 qwen rate mismatch: ok=%v (%d,%d,%d)", ok, p, c, ch)
 	}
 	// Non-covered model returns ok=false.
@@ -706,5 +706,74 @@ func TestPlansFIFORenewalAfterFullSpendAndNoDoubleCommit(t *testing.T) {
 	}
 	if summaryAfter.CommittedCredits != 38_000_000 || summaryAfter.UncommittedDepositCredits != 0 {
 		t.Fatalf("expected committed=38M uncommitted=0 after Month 2 renewal, got committed=%d uncommitted=%d", summaryAfter.CommittedCredits, summaryAfter.UncommittedDepositCredits)
+	}
+}
+
+func TestWholesaleNeverChargesMoreThanNonMember(t *testing.T) {
+	store := openTestBillingStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+
+	seedAdditionalPrepaidDeposit(t, store, "acct_member", "dep_m", 50_000_000, now)
+	seedAdditionalPrepaidDeposit(t, store, "acct_nonmember", "dep_nm", 50_000_000, now)
+	if _, err := store.SubscribePlan(ctx, "acct_member", "builder", false, now); err != nil {
+		t.Fatalf("SubscribePlan(builder): %v", err)
+	}
+
+	// Case 1: Global multiplier 0.5 (500_000 ppm) makes normal PAYG (10k/60k) cheaper than wholesale T2 (14k/105k).
+	// Member must pay the exact same 70,000 credits as non-member (never 126,000), and wholesale_applied must be false.
+	admit := func(acct, reqID string, mult int64) RoutedHold {
+		h, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+			AccountID:           acct,
+			RequestID:           reqID,
+			Model:               "deepseek/deepseek-v4.1-flash",
+			NormalizedModel:     "deepseek/deepseek-v4.1-flash",
+			Funding:             RoutedFundingPrepaid,
+			Day:                 "2026-12-08",
+			MaxPromptTokens:     1_000_000,
+			MaxOutputTokens:     1_000_000,
+			PromptRatePerMtok:   20_000,
+			CompletionRateMtok:  120_000,
+			GlobalMultiplierPPM: mult,
+			Now:                 now,
+		})
+		if err != nil {
+			t.Fatalf("AdmitRoutedHold(%s, %s): %v", acct, reqID, err)
+		}
+		return h
+	}
+
+	mHold := admit("acct_member", "req_half_m", 500_000)
+	nmHold := admit("acct_nonmember", "req_half_nm", 500_000)
+	if mHold.WholesaleApplied {
+		t.Fatalf("expected wholesale_applied=false when 0.5x PAYG is cheaper on both legs")
+	}
+	mCharge, err := store.CloseRoutedHold(ctx, RoutedCloseInput{HoldID: mHold.HoldID, PromptTokens: 1_000_000, CompletionTokens: 1_000_000, Now: now})
+	if err != nil {
+		t.Fatalf("CloseRoutedHold(member): %v", err)
+	}
+	nmCharge, err := store.CloseRoutedHold(ctx, RoutedCloseInput{HoldID: nmHold.HoldID, PromptTokens: 1_000_000, CompletionTokens: 1_000_000, Now: now})
+	if err != nil {
+		t.Fatalf("CloseRoutedHold(nonmember): %v", err)
+	}
+	if mCharge.GrossCredits != nmCharge.GrossCredits || mCharge.GrossCredits != 70_000 {
+		t.Fatalf("expected member and non-member to both pay 70000 at 0.5x multiplier, got member=%d nonmember=%d", mCharge.GrossCredits, nmCharge.GrossCredits)
+	}
+
+	// Case 2: Global multiplier 0.85 (850_000 ppm) makes normal PAYG = 17k in / 102k out vs wholesale T2 = 14k in / 105k out.
+	// Member must get the lower of each leg separately: 14k in / 102k out = 116,000 credits (strictly cheaper than both 119k PAYG and 119k wholesale).
+	mSplit := admit("acct_member", "req_split_m", 850_000)
+	if !mSplit.WholesaleApplied {
+		t.Fatalf("expected wholesale_applied=true when wholesale lowers prompt leg")
+	}
+	if mSplit.PromptRatePerMtok != 14_000 || mSplit.CompletionRateMtok != 102_000 || mSplit.GlobalMultiplierPPM != 1_000_000 {
+		t.Fatalf("expected per-leg min rates 14000/102000 @ 1x, got %d/%d @ %d", mSplit.PromptRatePerMtok, mSplit.CompletionRateMtok, mSplit.GlobalMultiplierPPM)
+	}
+	mSplitCharge, err := store.CloseRoutedHold(ctx, RoutedCloseInput{HoldID: mSplit.HoldID, PromptTokens: 1_000_000, CompletionTokens: 1_000_000, Now: now})
+	if err != nil {
+		t.Fatalf("CloseRoutedHold(split): %v", err)
+	}
+	if mSplitCharge.GrossCredits != 116_000 {
+		t.Fatalf("expected 116000 credits (14k + 102k), got %d", mSplitCharge.GrossCredits)
 	}
 }

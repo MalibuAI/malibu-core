@@ -18,7 +18,7 @@ CREATE TABLE IF NOT EXISTS plan_subscriptions (
     daily_bonus_tokens INTEGER NOT NULL CHECK(daily_bonus_tokens >= 0),
     started_at_utc TEXT NOT NULL,
     expires_at_utc TEXT NOT NULL,
-    auto_renew INTEGER NOT NULL DEFAULT 1 CHECK(auto_renew IN (0,1)),
+    auto_renew INTEGER NOT NULL DEFAULT 0 CHECK(auto_renew IN (0,1)),
     status TEXT NOT NULL CHECK(status IN ('active','canceled','expired')),
     updated_at_utc TEXT NOT NULL
 );
@@ -47,7 +47,7 @@ CREATE TABLE IF NOT EXISTS plan_idempotency_keys (
     account_id TEXT NOT NULL,
     idempotency_key TEXT NOT NULL,
     tier TEXT NOT NULL CHECK(tier IN ('starter','builder','pro','max')),
-    auto_renew INTEGER NOT NULL DEFAULT 1 CHECK(auto_renew IN (0,1)),
+    auto_renew INTEGER NOT NULL DEFAULT 0 CHECK(auto_renew IN (0,1)),
     created_at_utc TEXT NOT NULL,
     PRIMARY KEY(account_id, idempotency_key)
 );
@@ -96,7 +96,6 @@ type WholesaleModelRate struct {
 	Model                    string `json:"model"`
 	PromptCreditsPerMtok     int64  `json:"prompt_credits_per_mtok"`
 	CompletionCreditsPerMtok int64  `json:"completion_credits_per_mtok"`
-	CacheHitCreditsPerMtok   int64  `json:"cache_hit_credits_per_mtok"`
 }
 
 // PlanSpec defines one Malibu Wholesale Pass v3 tier.
@@ -145,19 +144,16 @@ var wholesaleRatesT1 = []WholesaleModelRate{
 		Model:                    "deepseek/deepseek-v4.1-flash",
 		PromptCreditsPerMtok:     16000,
 		CompletionCreditsPerMtok: 110000,
-		CacheHitCreditsPerMtok:   3500,
 	},
 	{
 		Model:                    "deepseek/deepseek-v4.1-flash-uncensored",
 		PromptCreditsPerMtok:     95000,
 		CompletionCreditsPerMtok: 440000,
-		CacheHitCreditsPerMtok:   35000,
 	},
 	{
 		Model:                    "qwen-4-35b-a3b-uncensored",
 		PromptCreditsPerMtok:     95000,
 		CompletionCreditsPerMtok: 450000,
-		CacheHitCreditsPerMtok:   20000,
 	},
 }
 
@@ -166,19 +162,16 @@ var wholesaleRatesT2 = []WholesaleModelRate{
 		Model:                    "deepseek/deepseek-v4.1-flash",
 		PromptCreditsPerMtok:     14000,
 		CompletionCreditsPerMtok: 105000,
-		CacheHitCreditsPerMtok:   3000,
 	},
 	{
 		Model:                    "deepseek/deepseek-v4.1-flash-uncensored",
 		PromptCreditsPerMtok:     80000,
 		CompletionCreditsPerMtok: 420000,
-		CacheHitCreditsPerMtok:   32000,
 	},
 	{
 		Model:                    "qwen-4-35b-a3b-uncensored",
 		PromptCreditsPerMtok:     82000,
 		CompletionCreditsPerMtok: 280000,
-		CacheHitCreditsPerMtok:   14000,
 	},
 }
 
@@ -371,7 +364,7 @@ func wholesaleRateOverrideTx(ctx context.Context, q allowanceDB, accountID, norm
 	if !matched {
 		return 0, 0, 0, false, nil
 	}
-	return rate.PromptCreditsPerMtok, rate.CompletionCreditsPerMtok, rate.CacheHitCreditsPerMtok, true, nil
+	return rate.PromptCreditsPerMtok, rate.CompletionCreditsPerMtok, 0, true, nil
 }
 
 // WholesaleRateOverride returns the member wholesale per-1M-token rates when the

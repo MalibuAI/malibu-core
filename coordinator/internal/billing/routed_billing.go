@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math/big"
 	"net/http"
 	"strings"
 	"time"
@@ -196,6 +197,15 @@ func ComputeRoutedBoundCredits(promptTokens, completionTokens int64, rate RateCa
 	return bound, nil
 }
 
+func scaleRateByMultiplierPPM(rate, multiplierPPM int64) int64 {
+	if rate <= 0 || multiplierPPM <= 0 {
+		return 0
+	}
+	num := new(big.Int).Mul(big.NewInt(rate), big.NewInt(multiplierPPM))
+	num.Quo(num, big.NewInt(1_000_000))
+	return num.Int64()
+}
+
 func newRoutedHoldID() (string, error) {
 	var buf [16]byte
 	if _, err := rand.Read(buf[:]); err != nil {
@@ -298,18 +308,28 @@ SELECT EXISTS(SELECT 1 FROM prepaid_balances WHERE account_id = ?1)
 			if wsPrompt, wsCompletion, _, ok, err := wholesaleRateOverrideTx(ctx, conn, in.AccountID, in.NormalizedModel, in.Now); err != nil {
 				return err
 			} else if ok {
-				wsBound, err := ComputeRoutedBoundCredits(in.MaxPromptTokens, in.MaxOutputTokens, RateCardEntry{
-					PromptCreditsPerMtok:     wsPrompt,
-					CompletionCreditsPerMtok: wsCompletion,
-				}, 1_000_000)
-				if err != nil {
-					return err
+				// Guarantee members NEVER pay more than non-members on either leg,
+				// even if global_multiplier_ppm < 1_000_000 or PAYG rates drop below wholesale.
+				normalPrompt := scaleRateByMultiplierPPM(in.PromptRatePerMtok, in.GlobalMultiplierPPM)
+				normalCompletion := scaleRateByMultiplierPPM(in.CompletionRateMtok, in.GlobalMultiplierPPM)
+				if wsPrompt < normalPrompt || wsCompletion < normalCompletion {
+					chosenPrompt := min(normalPrompt, wsPrompt)
+					chosenCompletion := min(normalCompletion, wsCompletion)
+					if chosenPrompt > 0 && chosenCompletion > 0 {
+						wsBound, err := ComputeRoutedBoundCredits(in.MaxPromptTokens, in.MaxOutputTokens, RateCardEntry{
+							PromptCreditsPerMtok:     chosenPrompt,
+							CompletionCreditsPerMtok: chosenCompletion,
+						}, 1_000_000)
+						if err != nil {
+							return err
+						}
+						effectivePromptRate = chosenPrompt
+						effectiveCompletionRate = chosenCompletion
+						effectiveMultiplierPPM = 1_000_000
+						effectiveBound = wsBound
+						wholesaleApplied = true
+					}
 				}
-				effectivePromptRate = wsPrompt
-				effectiveCompletionRate = wsCompletion
-				effectiveMultiplierPPM = 1_000_000
-				effectiveBound = wsBound
-				wholesaleApplied = true
 			}
 		}
 

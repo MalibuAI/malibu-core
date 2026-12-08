@@ -126,8 +126,8 @@ func TestPlansHandlerLifecycle(t *testing.T) {
 	if err := json.Unmarshal(subRec2.Body.Bytes(), &subSummary); err != nil {
 		t.Fatalf("unmarshal subscribe summary: %v", err)
 	}
-	if !subSummary.Active || subSummary.Subscription == nil || subSummary.Subscription.Tier != "builder" || !subSummary.Subscription.AutoRenew {
-		t.Fatalf("unexpected subscribe summary: %+v", subSummary)
+	if !subSummary.Active || subSummary.Subscription == nil || subSummary.Subscription.Tier != "builder" || subSummary.Subscription.AutoRenew {
+		t.Fatalf("unexpected subscribe summary (expected default auto_renew=false): %+v", subSummary)
 	}
 
 	// POST /internal/plans/cancel -> 200, auto_renew=false, still active.
@@ -255,7 +255,7 @@ func TestPlansHandlerIdempotencyConflict(t *testing.T) {
 
 	seedDeposit(t, store, "acct_h_idem", "nonce_h_idem", 200_000_000, now)
 
-	// Initial subscribe: starter with default auto_renew=true and Idempotency-Key: K.
+	// Initial subscribe: starter with default auto_renew=false and Idempotency-Key: K.
 	firstReq := httptest.NewRequest(http.MethodPost, PlansPrefix+"subscribe", bytes.NewBufferString(`{"tier":"starter"}`))
 	firstReq.Header.Set("Authorization", "Bearer gw-secret-token")
 	firstReq.Header.Set(AccountIDHeader, "acct_h_idem")
@@ -277,8 +277,8 @@ func TestPlansHandlerIdempotencyConflict(t *testing.T) {
 		t.Fatalf("tier mismatch expected 409 plan_idempotency_conflict, got %d body=%s", tierConflictRec.Code, tierConflictRec.Body.String())
 	}
 
-	// Replay Idempotency-Key: K with same tier (starter) but different auto_renew (false) -> 409 plan_idempotency_conflict.
-	renewConflictReq := httptest.NewRequest(http.MethodPost, PlansPrefix+"subscribe", bytes.NewBufferString(`{"tier":"starter","auto_renew":false}`))
+	// Replay Idempotency-Key: K with same tier (starter) but different auto_renew (true) -> 409 plan_idempotency_conflict.
+	renewConflictReq := httptest.NewRequest(http.MethodPost, PlansPrefix+"subscribe", bytes.NewBufferString(`{"tier":"starter","auto_renew":true}`))
 	renewConflictReq.Header.Set("Authorization", "Bearer gw-secret-token")
 	renewConflictReq.Header.Set(AccountIDHeader, "acct_h_idem")
 	renewConflictReq.Header.Set("Idempotency-Key", "K")
@@ -288,7 +288,7 @@ func TestPlansHandlerIdempotencyConflict(t *testing.T) {
 		t.Fatalf("auto_renew mismatch expected 409 plan_idempotency_conflict, got %d body=%s", renewConflictRec.Code, renewConflictRec.Body.String())
 	}
 
-	// Verify active plan is still starter with auto_renew=true and committed_credits=9_000_000.
+	// Verify active plan is still starter with auto_renew=false and committed_credits=9_000_000.
 	meReq := httptest.NewRequest(http.MethodGet, PlansPrefix+"me", nil)
 	meReq.Header.Set("Authorization", "Bearer gw-secret-token")
 	meReq.Header.Set(AccountIDHeader, "acct_h_idem")
@@ -301,7 +301,7 @@ func TestPlansHandlerIdempotencyConflict(t *testing.T) {
 	if err := json.Unmarshal(meRec.Body.Bytes(), &sum); err != nil {
 		t.Fatalf("unmarshal me: %v", err)
 	}
-	if !sum.Active || sum.Subscription == nil || sum.Subscription.Tier != "starter" || !sum.Subscription.AutoRenew || sum.CommittedCredits != 9_000_000 {
+	if !sum.Active || sum.Subscription == nil || sum.Subscription.Tier != "starter" || sum.Subscription.AutoRenew || sum.CommittedCredits != 9_000_000 {
 		t.Fatalf("unexpected summary after idempotency conflicts: %+v", sum)
 	}
 }

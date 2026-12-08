@@ -12,13 +12,13 @@ import (
 )
 
 const (
-	// HardwareClassAppleSilicon identifies verified Apple Silicon nodes (64 GB+ required).
+	// HardwareClassAppleSilicon identifies verified Apple Silicon nodes (8 GB+ required).
 	HardwareClassAppleSilicon = "apple_silicon"
 	// HardwareClassNVIDIA identifies verified NVIDIA GPU nodes (16 GB+ required).
 	HardwareClassNVIDIA = "nvidia"
 
 	// MinAppleSiliconRAMGB is the minimum verified unified memory threshold for Season 1 Apple nodes.
-	MinAppleSiliconRAMGB = 64
+	MinAppleSiliconRAMGB = 8
 	// MinNVIDIAVRAMGB is the minimum verified GPU VRAM / memory threshold for Season 1 NVIDIA nodes.
 	MinNVIDIAVRAMGB = 16
 )

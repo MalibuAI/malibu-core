@@ -554,9 +554,9 @@ func Compute(ctx context.Context, cfg Config) (*LeaderboardPayload, error) {
 		Methodology: Methodology{
 			Version:               "genesis-s1-v1",
 			TrafficRule:           "Points accrue strictly from verified payable served tokens on settled buyer-paid traffic (prepaid holds, paid allowance overages, or account-bound prepaid routed charges). Idle uptime, demo traffic, free daily allowances, and owner self-tests earn 0 points.",
-			HardwareRequirements:  "Open to hardware-attested Apple Silicon (64 GB+ unified memory) and coordinator-verified NVIDIA nodes (16 GB+ GPU VRAM).",
-			GenesisMultiplierRule: "The first 100 eligible verified Apple Silicon (64 GB+) and NVIDIA (16 GB+) nodes claim permanent Season 1 2x Genesis slots (revocable only if token custody or hardware trust is revoked).",
-			ReferralRule:          "Referring another verified Apple Silicon (64 GB+) or NVIDIA (16 GB+) node earns +10% bonus Genesis Points on that node's base Season 1 points.",
+			HardwareRequirements:  "Open to verified Apple Silicon (8 GB+ unified memory) and coordinator-verified NVIDIA nodes (16 GB+ GPU VRAM).",
+			GenesisMultiplierRule: "The first 100 eligible verified Apple Silicon and NVIDIA (16 GB+) nodes claim permanent Season 1 2x Genesis slots (revocable only if token custody or hardware trust is revoked).",
+			ReferralRule:          "Referring another verified Apple Silicon or NVIDIA (16 GB+) node earns +10% bonus Genesis Points on that node's base Season 1 points.",
 			AntiSelfDealingRule:   "Requests and referrals between accounts sharing a verified owner identity, payout/deposit wallet, or referral cluster are automatically excluded from points.",
 		},
 	}, nil

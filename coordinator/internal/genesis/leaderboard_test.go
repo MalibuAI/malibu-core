@@ -330,7 +330,7 @@ INSERT INTO spec022_payable_request_credits (id, request_id, attempt_n, provider
 				ProviderID:              "prov_inflated_mac",
 				State:                   pool.StateReady,
 				RAMGB:                   128,
-				AdmittedUnifiedMemoryGB: 32,
+				AdmittedUnifiedMemoryGB: 4,
 				AttestationStatus:       pool.AttestationStatusAttested,
 				AttestationTier:         pool.AttestationTierHardware,
 				AdmittedChipNormalized:  "apple m4 pro",

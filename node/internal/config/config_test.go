@@ -234,3 +234,38 @@ catalog_row_identity: cccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
 		t.Fatalf("Validate() succeeded with partial catalog envelope, want error")
 	}
 }
+
+func TestZDRConfinementConfig(t *testing.T) {
+	cfg, err := LoadWithEnv("", func(k string) (string, bool) {
+		switch k {
+		case "MALIBU_ZDR_CONFINEMENT":
+			return "true", true
+		case "MALIBU_ZDR_REQUIRE_LANDLOCK":
+			return "true", true
+		case "MALIBU_LLAMA_SERVER_URL":
+			return "http://127.0.0.1:8080", true
+		default:
+			return "", false
+		}
+	})
+	if err != nil {
+		t.Fatalf("LoadWithEnv(loopback + zdr): %v", err)
+	}
+	if !cfg.ZDRConfinement.Enabled || !cfg.ZDRConfinement.RequireLandlock {
+		t.Fatalf("expected ZDR confinement and require_landlock enabled, got %+v", cfg.ZDRConfinement)
+	}
+
+	_, err = LoadWithEnv("", func(k string) (string, bool) {
+		switch k {
+		case "MALIBU_ZDR_CONFINEMENT":
+			return "true", true
+		case "MALIBU_LLAMA_SERVER_URL":
+			return "http://192.0.2.10:8080", true
+		default:
+			return "", false
+		}
+	})
+	if err == nil {
+		t.Fatalf("expected non-loopback llama_server_url to fail validation when zdr_confinement is enabled")
+	}
+}

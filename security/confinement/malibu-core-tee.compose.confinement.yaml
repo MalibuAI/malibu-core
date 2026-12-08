@@ -1,0 +1,46 @@
+# Confined ZDR Tier 1 (#13) — Docker Compose Confinement Overlay for malibu-core-tee
+#
+# Enforces Bastion-style OS confinement on the inference gateway and tee-router:
+#   - read_only: true rootfs (no persistent disk writes on root filesystem)
+#   - noexec,nosuid,nodev tmpfs only where strictly required
+#   - cap_drop: [ALL] + no-new-privileges:true
+#   - seccomp-BPF profile denying ptrace, process_vm_readv, mount, kexec, bpf
+#   - logging driver: none on ZDR inference containers (no container log persistence)
+#
+# Usage:
+#   docker compose -f compose.yaml -f security/confinement/malibu-core-tee.compose.confinement.yaml up -d
+
+services:
+  tee-router:
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+      - seccomp=./security/confinement/gateway-tee.seccomp.json
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m
+    logging:
+      driver: none
+
+  macprovider-gateway:
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+      - seccomp=./security/confinement/gateway-tee.seccomp.json
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m
+
+  llama-server:
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+      - seccomp=./security/confinement/llama-server.seccomp.json
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m
+    logging:
+      driver: none

@@ -34,34 +34,42 @@ type GPUTelemetryConfig struct {
 	NvidiaSMIPath string `yaml:"nvidia_smi_path"`
 }
 
+// ZDRConfinementConfig controls Tier 1 Confined ZDR OS sandboxing for malibu-node.
+type ZDRConfinementConfig struct {
+	Enabled         bool     `yaml:"enabled"`
+	RequireLandlock bool     `yaml:"require_landlock"`
+	ReadOnlyPaths   []string `yaml:"read_only_paths"`
+}
+
 // Config is the runtime configuration for malibu-node.
 type Config struct {
-	CoordinatorURL         string             `yaml:"coordinator_url"`
-	ProviderID             string             `yaml:"provider_id"`
-	ProviderToken          string             `yaml:"provider_token"`
-	ReceiptKey             string             `yaml:"receipt_key"`
-	ReceiptKeyFile         string             `yaml:"receipt_key_file"`
-	IdentityKey            string             `yaml:"identity_key"`
-	IdentityKeyFile        string             `yaml:"identity_key_file"`
-	CompatibilitySetID     string             `yaml:"compatibility_set_id"`
-	BinaryVersion          string             `yaml:"binary_version"`
-	InviteCode             string             `yaml:"invite_code"`
-	Backend                string             `yaml:"backend"`
-	LlamaServerURL         string             `yaml:"llama_server_url"`
-	MLXUDSPath             string             `yaml:"mlx_uds_path"`
-	ModelID                string             `yaml:"model_id"`
-	ModelHash              string             `yaml:"model_hash"`
-	ModelHashAlgorithm     string             `yaml:"model_hash_algorithm"`
-	ModelParamsB           float64            `yaml:"model_params_b"`
-	MaxContextTokens       int                `yaml:"max_context_tokens"`
-	MaxConcurrency         int                `yaml:"max_concurrency"`
-	HeartbeatInterval      time.Duration      `yaml:"heartbeat_interval"`
-	CatalogReleaseID       string             `yaml:"catalog_release_id"`
-	CatalogPolicyVersion   string             `yaml:"catalog_policy_version"`
-	CandidateCatalogSHA256 string             `yaml:"catalog_candidate_sha256"`
-	CatalogSignerKeyID     string             `yaml:"catalog_signer_key_id"`
-	CandidateRowIdentity   string             `yaml:"catalog_row_identity"`
-	GPUTelemetry           GPUTelemetryConfig `yaml:"gpu_telemetry"`
+	CoordinatorURL         string               `yaml:"coordinator_url"`
+	ProviderID             string               `yaml:"provider_id"`
+	ProviderToken          string               `yaml:"provider_token"`
+	ReceiptKey             string               `yaml:"receipt_key"`
+	ReceiptKeyFile         string               `yaml:"receipt_key_file"`
+	IdentityKey            string               `yaml:"identity_key"`
+	IdentityKeyFile        string               `yaml:"identity_key_file"`
+	CompatibilitySetID     string               `yaml:"compatibility_set_id"`
+	BinaryVersion          string               `yaml:"binary_version"`
+	InviteCode             string               `yaml:"invite_code"`
+	Backend                string               `yaml:"backend"`
+	LlamaServerURL         string               `yaml:"llama_server_url"`
+	MLXUDSPath             string               `yaml:"mlx_uds_path"`
+	ModelID                string               `yaml:"model_id"`
+	ModelHash              string               `yaml:"model_hash"`
+	ModelHashAlgorithm     string               `yaml:"model_hash_algorithm"`
+	ModelParamsB           float64              `yaml:"model_params_b"`
+	MaxContextTokens       int                  `yaml:"max_context_tokens"`
+	MaxConcurrency         int                  `yaml:"max_concurrency"`
+	HeartbeatInterval      time.Duration        `yaml:"heartbeat_interval"`
+	CatalogReleaseID       string               `yaml:"catalog_release_id"`
+	CatalogPolicyVersion   string               `yaml:"catalog_policy_version"`
+	CandidateCatalogSHA256 string               `yaml:"catalog_candidate_sha256"`
+	CatalogSignerKeyID     string               `yaml:"catalog_signer_key_id"`
+	CandidateRowIdentity   string               `yaml:"catalog_row_identity"`
+	GPUTelemetry           GPUTelemetryConfig   `yaml:"gpu_telemetry"`
+	ZDRConfinement         ZDRConfinementConfig `yaml:"zdr_confinement"`
 }
 
 // Default returns a Config populated with safe defaults.
@@ -227,6 +235,20 @@ func applyEnv(cfg *Config, lookup func(string) (string, bool)) error {
 	if v, ok := lookup("MALIBU_CATALOG_ROW_IDENTITY"); ok && strings.TrimSpace(v) != "" {
 		cfg.CandidateRowIdentity = strings.TrimSpace(v)
 	}
+	if v, ok := lookup("MALIBU_ZDR_CONFINEMENT"); ok && strings.TrimSpace(v) != "" {
+		b, err := strconv.ParseBool(strings.TrimSpace(v))
+		if err != nil {
+			return fmt.Errorf("invalid MALIBU_ZDR_CONFINEMENT %q: %w", v, err)
+		}
+		cfg.ZDRConfinement.Enabled = b
+	}
+	if v, ok := lookup("MALIBU_ZDR_REQUIRE_LANDLOCK"); ok && strings.TrimSpace(v) != "" {
+		b, err := strconv.ParseBool(strings.TrimSpace(v))
+		if err != nil {
+			return fmt.Errorf("invalid MALIBU_ZDR_REQUIRE_LANDLOCK %q: %w", v, err)
+		}
+		cfg.ZDRConfinement.RequireLandlock = b
+	}
 	return nil
 }
 
@@ -296,6 +318,9 @@ func (c Config) Validate() error {
 		lu, err := url.Parse(c.LlamaServerURL)
 		if err != nil || lu.Host == "" || (lu.Scheme != "http" && lu.Scheme != "https") {
 			return fmt.Errorf("invalid llama_server_url %q", c.LlamaServerURL)
+		}
+		if c.ZDRConfinement.Enabled && !isLoopbackHost(lu.Hostname()) {
+			return fmt.Errorf("llama_server_url %q must be loopback when zdr_confinement is enabled", c.LlamaServerURL)
 		}
 	case BackendMLXUDS:
 		if c.MLXUDSPath == "" {

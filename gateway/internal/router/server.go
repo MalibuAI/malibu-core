@@ -73,7 +73,11 @@ type Server struct {
 	chatStartLimits          *requestRateLimiter
 	relayBlindMetadataLimits *requestRateLimiter
 	usageReadLimits          *requestRateLimiter
+	plansLimits              *requestRateLimiter
 	publicStatsLimits        *publicStatsRateLimiter
+	plansCatalogMu           sync.RWMutex
+	plansCatalogPayload      []byte
+	plansCatalogExpiresAt    time.Time
 	// idlessDedupe backs the #762 id-less retry replay/coalesce cache. It is
 	// per-process and non-authoritative; see idless_dedupe.go.
 	idlessDedupe *idlessDedupeIndex
@@ -225,6 +229,7 @@ func New(cfg config.Config, store Store, oauth auth.OAuthProvider, opts ...Optio
 		chatStartLimits:          newRequestRateLimiter(),
 		relayBlindMetadataLimits: newRequestRateLimiter(),
 		usageReadLimits:          newRequestRateLimiter(),
+		plansLimits:              newRequestRateLimiter(),
 		publicStatsLimits:        newPublicStatsRateLimiter(),
 		idlessDedupe:             newIdlessDedupeIndex(),
 		journal:                  discardSettlementJournal{},
@@ -2531,9 +2536,14 @@ func isMacProviderHeader(key string) bool {
 
 func isInternalMacProviderHeader(key string) bool {
 	lower := strings.ToLower(key)
-	// The posture timestamp is coordinator-to-gateway only. A buyer-supplied
-	// copy is stripped at ingress and is never a source of usage metadata.
-	return lower == "x-macprovider-internal-conv" || strings.HasPrefix(lower, "x-macprovider-internal-") || lower == "x-macprovider-privacy-posture-verified-at"
+	// The posture timestamp and internal identity headers are coordinator-to-gateway
+	// or gateway-to-coordinator only. A buyer-supplied copy is stripped at ingress
+	// and is never a source of usage or account metadata.
+	return lower == "x-macprovider-internal-conv" ||
+		strings.HasPrefix(lower, "x-macprovider-internal-") ||
+		lower == "x-macprovider-privacy-posture-verified-at" ||
+		lower == "x-macprovider-affiliate-account-id" ||
+		lower == "x-macprovider-github-user-id"
 }
 
 func setRateLimitHeaders(w http.ResponseWriter, limit, remaining, reset int64) {

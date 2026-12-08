@@ -13,12 +13,12 @@ const plansSchema = `
 CREATE TABLE IF NOT EXISTS plan_subscriptions (
     account_id TEXT PRIMARY KEY,
     tier TEXT NOT NULL CHECK(tier IN ('starter','builder','pro','max')),
-    price_credits INTEGER NOT NULL,
+    price_credits INTEGER NOT NULL CHECK(price_credits > 0),
     wholesale_tier TEXT NOT NULL CHECK(wholesale_tier IN ('t1','t2')),
-    daily_bonus_tokens INTEGER NOT NULL,
+    daily_bonus_tokens INTEGER NOT NULL CHECK(daily_bonus_tokens >= 0),
     started_at_utc TEXT NOT NULL,
     expires_at_utc TEXT NOT NULL,
-    auto_renew INTEGER NOT NULL DEFAULT 1,
+    auto_renew INTEGER NOT NULL DEFAULT 1 CHECK(auto_renew IN (0,1)),
     status TEXT NOT NULL CHECK(status IN ('active','canceled','expired')),
     updated_at_utc TEXT NOT NULL
 );
@@ -28,8 +28,8 @@ CREATE TABLE IF NOT EXISTS plan_events (
     account_id TEXT NOT NULL,
     event_type TEXT NOT NULL CHECK(event_type IN ('subscribe','upgrade','renew','cancel')),
     tier TEXT NOT NULL,
-    price_credits INTEGER NOT NULL,
-    committed_credits INTEGER NOT NULL,
+    price_credits INTEGER NOT NULL CHECK(price_credits > 0),
+    committed_credits INTEGER NOT NULL CHECK(committed_credits >= 0),
     created_at_utc TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_plan_events_account ON plan_events(account_id, id);
@@ -40,7 +40,15 @@ BEFORE DELETE ON plan_events BEGIN SELECT RAISE(ABORT, 'plan_events is append-on
 
 CREATE TABLE IF NOT EXISTS plan_committed_balances (
     account_id TEXT PRIMARY KEY,
-    committed_credits INTEGER NOT NULL DEFAULT 0
+    committed_credits INTEGER NOT NULL DEFAULT 0 CHECK(committed_credits >= 0)
+);
+
+CREATE TABLE IF NOT EXISTS plan_idempotency_keys (
+    account_id TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL,
+    tier TEXT NOT NULL CHECK(tier IN ('starter','builder','pro','max')),
+    created_at_utc TEXT NOT NULL,
+    PRIMARY KEY(account_id, idempotency_key)
 );
 `
 
@@ -49,6 +57,12 @@ const (
 	PlanDuration = 30 * 24 * time.Hour
 	// PlanDurationDays is the integer day count exposed in the plan catalog.
 	PlanDurationDays = 30
+	// PlanRenewalWindow allows early same-tier renewal only within 7 days of expiry.
+	PlanRenewalWindow = 7 * 24 * time.Hour
+	// PlanMaxExpiryHorizon caps cumulative expiry extension at 60 days from now.
+	PlanMaxExpiryHorizon = 60 * 24 * time.Hour
+
+	maxPlanIdempotencyKeyLen = 128
 )
 
 var (
@@ -56,7 +70,24 @@ var (
 	ErrPlanInvalidTier         = errors.New("plans: invalid tier")
 	ErrPlanInsufficientDeposit = errors.New("plans: insufficient uncommitted deposit balance")
 	ErrPlanNotFound            = errors.New("plans: no active plan subscription")
+	ErrPlanAlreadyActive       = errors.New("plans: plan tier is already active")
+	ErrPlanDowngradeNotAllowed = errors.New("plans: downgrade not allowed while a higher tier is active")
 )
+
+func planTierRank(tier string) int {
+	switch strings.ToLower(strings.TrimSpace(tier)) {
+	case "starter":
+		return 1
+	case "builder":
+		return 2
+	case "pro":
+		return 3
+	case "max":
+		return 4
+	default:
+		return 0
+	}
+}
 
 // WholesaleModelRate describes the member wholesale per-1M-token rates for a model.
 type WholesaleModelRate struct {
@@ -364,21 +395,31 @@ func (s *Store) GetPlanAccountSummary(ctx context.Context, accountID string, now
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	var paidCredits, committedCredits int64
-	err := s.db.QueryRowContext(ctx, `
-SELECT COALESCE((SELECT paid_credits FROM prepaid_balances WHERE account_id = ?1), 0),
-       COALESCE((SELECT committed_credits FROM plan_committed_balances WHERE account_id = ?1), 0)`,
-		accountID).Scan(&paidCredits, &committedCredits)
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return PlanAccountSummary{}, fmt.Errorf("plans: begin summary tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	bal, err := prepaidBalance(ctx, tx, accountID)
 	if err != nil {
 		return PlanAccountSummary{}, fmt.Errorf("plans: account balance lookup: %w", err)
 	}
+	var committedCredits int64
+	if err := tx.QueryRowContext(ctx, `
+SELECT COALESCE((SELECT committed_credits FROM plan_committed_balances WHERE account_id = ?), 0)`,
+		accountID).Scan(&committedCredits); err != nil {
+		return PlanAccountSummary{}, fmt.Errorf("plans: committed balance lookup: %w", err)
+	}
+	uncommitted := max(bal.PaidCredits-committedCredits, 0)
+	eligible := min(uncommitted, bal.USDCAvailable())
 	summary := PlanAccountSummary{
 		AccountID:                 accountID,
-		PaidCredits:               paidCredits,
+		PaidCredits:               bal.PaidCredits,
 		CommittedCredits:          committedCredits,
-		UncommittedDepositCredits: max(paidCredits-committedCredits, 0),
+		UncommittedDepositCredits: eligible,
 	}
-	sub, active, err := getActivePlan(ctx, s.db, accountID, now)
+	sub, active, err := getActivePlan(ctx, tx, accountID, now)
 	if err != nil {
 		return PlanAccountSummary{}, err
 	}
@@ -397,8 +438,18 @@ SELECT COALESCE((SELECT paid_credits FROM prepaid_balances WHERE account_id = ?1
 // 100% of prepaid_balances.paid_credits remains spendable across all models;
 // plan_committed_balances prevents reusing the same deposit for multiple passes.
 func (s *Store) SubscribePlan(ctx context.Context, accountID, tierID string, autoRenew bool, now time.Time) (PlanSubscription, error) {
+	return s.SubscribePlanWithIdempotency(ctx, accountID, tierID, autoRenew, "", now)
+}
+
+// SubscribePlanWithIdempotency activates, upgrades, or renews a 30-day
+// Wholesale Pass with optional per-account idempotency key deduplication.
+func (s *Store) SubscribePlanWithIdempotency(ctx context.Context, accountID, tierID string, autoRenew bool, idempotencyKey string, now time.Time) (PlanSubscription, error) {
 	accountID = strings.TrimSpace(accountID)
 	if accountID == "" {
+		return PlanSubscription{}, ErrPlanInvalidInput
+	}
+	idempotencyKey = strings.TrimSpace(idempotencyKey)
+	if len(idempotencyKey) > maxPlanIdempotencyKeyLen {
 		return PlanSubscription{}, ErrPlanInvalidInput
 	}
 	spec, ok := PlanSpecByTier(tierID)
@@ -410,7 +461,6 @@ func (s *Store) SubscribePlan(ctx context.Context, accountID, tierID string, aut
 	}
 	nowUTC := now.UTC()
 	startedAt := nowUTC.Format(time.RFC3339Nano)
-	expiresAt := nowUTC.Add(PlanDuration).Format(time.RFC3339Nano)
 	autoRenewInt := 0
 	if autoRenew {
 		autoRenewInt = 1
@@ -418,29 +468,74 @@ func (s *Store) SubscribePlan(ctx context.Context, accountID, tierID string, aut
 
 	var out PlanSubscription
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		var paidCredits, committedCredits int64
-		if err := conn.QueryRowContext(ctx, `
-SELECT COALESCE((SELECT paid_credits FROM prepaid_balances WHERE account_id = ?1), 0),
-       COALESCE((SELECT committed_credits FROM plan_committed_balances WHERE account_id = ?1), 0)`,
-			accountID).Scan(&paidCredits, &committedCredits); err != nil {
-			return fmt.Errorf("plans: deposit check: %w", err)
-		}
-		if paidCredits-committedCredits < spec.PriceCredits {
-			return ErrPlanInsufficientDeposit
+		if idempotencyKey != "" {
+			var existingKeyTier string
+			err := conn.QueryRowContext(ctx, `
+SELECT tier FROM plan_idempotency_keys WHERE account_id = ? AND idempotency_key = ?`,
+				accountID, idempotencyKey).Scan(&existingKeyTier)
+			if err == nil {
+				sub, found, scanErr := scanPlanSubscription(ctx, conn, accountID)
+				if scanErr != nil {
+					return scanErr
+				}
+				if found {
+					out = sub
+				}
+				return nil
+			}
+			if !errors.Is(err, sql.ErrNoRows) {
+				return fmt.Errorf("plans: idempotency lookup: %w", err)
+			}
 		}
 
 		eventType := "subscribe"
+		expiresAtTime := nowUTC.Add(PlanDuration)
 		existing, found, err := scanPlanSubscription(ctx, conn, accountID)
 		if err != nil {
 			return err
 		}
 		if found && isPlanActiveAt(existing, nowUTC) {
-			if existing.Tier == spec.Tier {
+			newRank := planTierRank(spec.Tier)
+			existingRank := planTierRank(existing.Tier)
+			switch {
+			case newRank < existingRank:
+				return ErrPlanDowngradeNotAllowed
+			case newRank == existingRank:
+				existingExpiresAt, parseErr := parsePlanTimestamp(existing.ExpiresAtUTC)
+				if parseErr == nil && existingExpiresAt.Sub(nowUTC) > PlanRenewalWindow {
+					return ErrPlanAlreadyActive
+				}
 				eventType = "renew"
-			} else {
+				if parseErr == nil && existingExpiresAt.After(nowUTC) {
+					extended := existingExpiresAt.Add(PlanDuration)
+					maxExpiry := nowUTC.Add(PlanMaxExpiryHorizon)
+					if extended.After(maxExpiry) {
+						extended = maxExpiry
+					}
+					expiresAtTime = extended
+				}
+			default:
 				eventType = "upgrade"
 			}
 		}
+
+		bal, err := prepaidBalance(ctx, conn, accountID)
+		if err != nil {
+			return fmt.Errorf("plans: deposit check: %w", err)
+		}
+		var committedCredits int64
+		if err := conn.QueryRowContext(ctx, `
+SELECT COALESCE((SELECT committed_credits FROM plan_committed_balances WHERE account_id = ?), 0)`,
+			accountID).Scan(&committedCredits); err != nil {
+			return fmt.Errorf("plans: committed balance check: %w", err)
+		}
+		uncommitted := max(bal.PaidCredits-committedCredits, 0)
+		eligible := min(uncommitted, bal.USDCAvailable())
+		if eligible < spec.PriceCredits {
+			return ErrPlanInsufficientDeposit
+		}
+
+		expiresAt := expiresAtTime.Format(time.RFC3339Nano)
 
 		if _, err := conn.ExecContext(ctx, `
 INSERT INTO plan_committed_balances (account_id, committed_credits)
@@ -476,6 +571,15 @@ INSERT INTO plan_events (account_id, event_type, tier, price_credits, committed_
 VALUES (?, ?, ?, ?, ?, ?)`,
 			accountID, eventType, spec.Tier, spec.PriceCredits, spec.PriceCredits, startedAt); err != nil {
 			return fmt.Errorf("plans: insert event: %w", err)
+		}
+
+		if idempotencyKey != "" {
+			if _, err := conn.ExecContext(ctx, `
+INSERT INTO plan_idempotency_keys (account_id, idempotency_key, tier, created_at_utc)
+VALUES (?, ?, ?, ?)`,
+				accountID, idempotencyKey, spec.Tier, startedAt); err != nil {
+				return fmt.Errorf("plans: insert idempotency key: %w", err)
+			}
 		}
 
 		out = PlanSubscription{
@@ -521,6 +625,10 @@ func (s *Store) CancelPlanAutoRenew(ctx context.Context, accountID string, now t
 		}
 		if !found || !isPlanActiveAt(sub, nowUTC) {
 			return ErrPlanNotFound
+		}
+		if !sub.AutoRenew {
+			out = sub
+			return nil
 		}
 		if _, err := conn.ExecContext(ctx, `
 UPDATE plan_subscriptions

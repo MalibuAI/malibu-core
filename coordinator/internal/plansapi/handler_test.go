@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -154,5 +155,90 @@ func TestPlansHandlerLifecycle(t *testing.T) {
 	h.ServeHTTP(cancelMissingRec, cancelMissingReq)
 	if cancelMissingRec.Code != http.StatusNotFound {
 		t.Fatalf("expected 404 for cancel without active plan, got %d", cancelMissingRec.Code)
+	}
+}
+
+func TestPlansHandlerIdempotencyConflictsAndBodyLimits(t *testing.T) {
+	store := openTestBillingStore(t)
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	h := NewHandler(Deps{
+		GatewayServiceToken: "gw-secret-token",
+		Store:               store,
+		Logger:              zerolog.Nop(),
+		Now:                 func() time.Time { return now },
+	})
+
+	seedDeposit(t, store, "acct_h2", "nonce_h2", 60_000_000, now)
+
+	// 1. Subscribe with Idempotency-Key -> 200; retry with same key -> 200 without double-commit.
+	for i := 0; i < 2; i++ {
+		req := httptest.NewRequest(http.MethodPost, PlansPrefix+"subscribe", bytes.NewBufferString(`{"tier":"builder"}`))
+		req.Header.Set("Authorization", "Bearer gw-secret-token")
+		req.Header.Set(AccountIDHeader, "acct_h2")
+		req.Header.Set("Idempotency-Key", "idem-key-abc")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("attempt %d status=%d body=%s", i, rec.Code, rec.Body.String())
+		}
+		var sum billing.PlanAccountSummary
+		if err := json.Unmarshal(rec.Body.Bytes(), &sum); err != nil {
+			t.Fatalf("unmarshal summary: %v", err)
+		}
+		if sum.CommittedCredits != 19_000_000 {
+			t.Fatalf("attempt %d expected committed=19_000_000, got %d", i, sum.CommittedCredits)
+		}
+	}
+
+	// 2. Same-tier early renewal without matching idempotency key -> 409 plan_already_active.
+	earlyReq := httptest.NewRequest(http.MethodPost, PlansPrefix+"subscribe", bytes.NewBufferString(`{"tier":"builder"}`))
+	earlyReq.Header.Set("Authorization", "Bearer gw-secret-token")
+	earlyReq.Header.Set(AccountIDHeader, "acct_h2")
+	earlyRec := httptest.NewRecorder()
+	h.ServeHTTP(earlyRec, earlyReq)
+	if earlyRec.Code != http.StatusConflict || !strings.Contains(earlyRec.Body.String(), "plan_already_active") {
+		t.Fatalf("expected 409 plan_already_active, got %d body=%s", earlyRec.Code, earlyRec.Body.String())
+	}
+
+	// 3. Downgrade -> 409 plan_downgrade_not_allowed.
+	downReq := httptest.NewRequest(http.MethodPost, PlansPrefix+"subscribe", bytes.NewBufferString(`{"tier":"starter"}`))
+	downReq.Header.Set("Authorization", "Bearer gw-secret-token")
+	downReq.Header.Set(AccountIDHeader, "acct_h2")
+	downRec := httptest.NewRecorder()
+	h.ServeHTTP(downRec, downReq)
+	if downRec.Code != http.StatusConflict || !strings.Contains(downRec.Body.String(), "plan_downgrade_not_allowed") {
+		t.Fatalf("expected 409 plan_downgrade_not_allowed, got %d body=%s", downRec.Code, downRec.Body.String())
+	}
+
+	// 4. Oversized body on subscribe and cancel -> 413.
+	oversized := `{"tier":"` + strings.Repeat("a", maxRequestBodyBytes+100) + `"}`
+	for _, route := range []string{"subscribe", "cancel"} {
+		req := httptest.NewRequest(http.MethodPost, PlansPrefix+route, strings.NewReader(oversized))
+		req.Header.Set("Authorization", "Bearer gw-secret-token")
+		req.Header.Set(AccountIDHeader, "acct_h2")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("%s oversized expected 413, got %d body=%s", route, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 5. Cancel rejects unknown fields / malformed JSON with 400, accepts {} with 200.
+	badCancel := httptest.NewRequest(http.MethodPost, PlansPrefix+"cancel", strings.NewReader(`{"extra":true}`))
+	badCancel.Header.Set("Authorization", "Bearer gw-secret-token")
+	badCancel.Header.Set(AccountIDHeader, "acct_h2")
+	badCancelRec := httptest.NewRecorder()
+	h.ServeHTTP(badCancelRec, badCancel)
+	if badCancelRec.Code != http.StatusBadRequest {
+		t.Fatalf("cancel unknown field expected 400, got %d body=%s", badCancelRec.Code, badCancelRec.Body.String())
+	}
+
+	okCancel := httptest.NewRequest(http.MethodPost, PlansPrefix+"cancel", strings.NewReader(`{}`))
+	okCancel.Header.Set("Authorization", "Bearer gw-secret-token")
+	okCancel.Header.Set(AccountIDHeader, "acct_h2")
+	okCancelRec := httptest.NewRecorder()
+	h.ServeHTTP(okCancelRec, okCancel)
+	if okCancelRec.Code != http.StatusOK {
+		t.Fatalf("cancel {} expected 200, got %d body=%s", okCancelRec.Code, okCancelRec.Body.String())
 	}
 }

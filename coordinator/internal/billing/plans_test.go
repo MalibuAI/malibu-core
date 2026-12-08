@@ -94,8 +94,13 @@ func TestPlansSubscribeCommitCancelAndExpiry(t *testing.T) {
 		t.Fatalf("expected full 19_000_000 USDC still spendable, got %d", bal.USDCAvailable())
 	}
 
-	// Same $19 deposit cannot activate another pass without a fresh deposit.
-	if _, err := store.SubscribePlan(ctx, "acct_1", "starter", true, now.Add(time.Hour)); !errors.Is(err, ErrPlanInsufficientDeposit) {
+	// Downgrade while higher tier is active is blocked with ErrPlanDowngradeNotAllowed.
+	if _, err := store.SubscribePlan(ctx, "acct_1", "starter", true, now.Add(time.Hour)); !errors.Is(err, ErrPlanDowngradeNotAllowed) {
+		t.Fatalf("expected ErrPlanDowngradeNotAllowed on downgrade, got %v", err)
+	}
+
+	// Same $19 deposit cannot activate an upgrade without a fresh deposit.
+	if _, err := store.SubscribePlan(ctx, "acct_1", "pro", true, now.Add(time.Hour)); !errors.Is(err, ErrPlanInsufficientDeposit) {
 		t.Fatalf("expected ErrPlanInsufficientDeposit on reuse of committed deposit, got %v", err)
 	}
 
@@ -250,5 +255,229 @@ func TestWholesaleRateOverrideAndRoutedBilling(t *testing.T) {
 	}
 	if listHold.PromptRatePerMtok != 50000 || listHold.CompletionRateMtok != 250000 {
 		t.Fatalf("expected list rates for non-member, got prompt=%d completion=%d", listHold.PromptRatePerMtok, listHold.CompletionRateMtok)
+	}
+}
+
+func TestPlansSpendFirstSubscribeBlockedAndSummaryMatches(t *testing.T) {
+	store := openTestBillingStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+
+	// Deposit $19 USDC.
+	seedAdditionalPrepaidDeposit(t, store, "acct_spend_first", "nonce_sf1", 19_000_000, now)
+
+	// Spend $10 USDC via routed prepaid hold + close.
+	hold, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+		AccountID:           "acct_spend_first",
+		RequestID:           "req_sf_1",
+		Model:               "other/model-x",
+		NormalizedModel:     "other/model-x",
+		Funding:             RoutedFundingPrepaid,
+		MaxPromptTokens:     1_000_000,
+		MaxOutputTokens:     1_000_000,
+		PromptRatePerMtok:   5_000_000,
+		CompletionRateMtok:  5_000_000,
+		GlobalMultiplierPPM: 1_000_000,
+		Now:                 now.Add(time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("AdmitRoutedHold: %v", err)
+	}
+	if _, err := store.CloseRoutedHold(ctx, RoutedCloseInput{
+		HoldID:           hold.HoldID,
+		PromptTokens:     1_000_000,
+		CompletionTokens: 1_000_000,
+		SettleReason:     "completed",
+		Now:              now.Add(2 * time.Minute),
+	}); err != nil {
+		t.Fatalf("CloseRoutedHold: %v", err)
+	}
+
+	// Summary must reflect min(paid - committed, usdc_available) == 9_000_000.
+	summary, err := store.GetPlanAccountSummary(ctx, "acct_spend_first", now.Add(3*time.Minute))
+	if err != nil {
+		t.Fatalf("GetPlanAccountSummary: %v", err)
+	}
+	if summary.PaidCredits != 19_000_000 || summary.CommittedCredits != 0 || summary.UncommittedDepositCredits != 9_000_000 {
+		t.Fatalf("unexpected summary after spend: %+v", summary)
+	}
+
+	// Attempting to activate $19 builder pass with only $9 spendable USDC fails!
+	if _, err := store.SubscribePlan(ctx, "acct_spend_first", "builder", true, now.Add(3*time.Minute)); !errors.Is(err, ErrPlanInsufficientDeposit) {
+		t.Fatalf("expected ErrPlanInsufficientDeposit after spending deposit, got %v", err)
+	}
+
+	// Activating $9 starter pass succeeds using the remaining $9 spendable USDC.
+	if _, err := store.SubscribePlan(ctx, "acct_spend_first", "starter", true, now.Add(4*time.Minute)); err != nil {
+		t.Fatalf("expected starter pass to succeed with $9 available, got %v", err)
+	}
+}
+
+func TestPlansIdempotencyEarlyRenewalDowngradeAndIdempotentCancel(t *testing.T) {
+	store := openTestBillingStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+
+	seedAdditionalPrepaidDeposit(t, store, "acct_guards", "nonce_g1", 60_000_000, now)
+
+	// Subscribe builder with Idempotency-Key.
+	sub1, err := store.SubscribePlanWithIdempotency(ctx, "acct_guards", "builder", true, "idem-builder-1", now)
+	if err != nil {
+		t.Fatalf("SubscribePlanWithIdempotency(first): %v", err)
+	}
+	// Retry with same Idempotency-Key: succeeds idempotently without double-committing.
+	sub2, err := store.SubscribePlanWithIdempotency(ctx, "acct_guards", "builder", true, "idem-builder-1", now.Add(time.Minute))
+	if err != nil {
+		t.Fatalf("SubscribePlanWithIdempotency(retry): %v", err)
+	}
+	if sub2.ExpiresAtUTC != sub1.ExpiresAtUTC || sub2.Tier != "builder" {
+		t.Fatalf("idempotent retry returned mismatched sub: got %+v want %+v", sub2, sub1)
+	}
+	summary, err := store.GetPlanAccountSummary(ctx, "acct_guards", now.Add(time.Minute))
+	if err != nil {
+		t.Fatalf("GetPlanAccountSummary: %v", err)
+	}
+	if summary.CommittedCredits != 19_000_000 {
+		t.Fatalf("expected committed_credits=19_000_000 (no double commit), got %d", summary.CommittedCredits)
+	}
+
+	// Same-tier early renewal (>7d before expiry) without matching idempotency key -> ErrPlanAlreadyActive.
+	if _, err := store.SubscribePlanWithIdempotency(ctx, "acct_guards", "builder", true, "idem-builder-2", now.Add(2*time.Hour)); !errors.Is(err, ErrPlanAlreadyActive) {
+		t.Fatalf("expected ErrPlanAlreadyActive for early renewal, got %v", err)
+	}
+
+	// Downgrade to starter while builder active -> ErrPlanDowngradeNotAllowed.
+	if _, err := store.SubscribePlan(ctx, "acct_guards", "starter", true, now.Add(2*time.Hour)); !errors.Is(err, ErrPlanDowngradeNotAllowed) {
+		t.Fatalf("expected ErrPlanDowngradeNotAllowed, got %v", err)
+	}
+
+	// Idempotent cancel: calling twice inserts only 1 cancel event.
+	c1, err := store.CancelPlanAutoRenew(ctx, "acct_guards", now.Add(3*time.Hour))
+	if err != nil {
+		t.Fatalf("CancelPlanAutoRenew(first): %v", err)
+	}
+	c2, err := store.CancelPlanAutoRenew(ctx, "acct_guards", now.Add(4*time.Hour))
+	if err != nil {
+		t.Fatalf("CancelPlanAutoRenew(second): %v", err)
+	}
+	if c2.UpdatedAtUTC != c1.UpdatedAtUTC || c2.AutoRenew {
+		t.Fatalf("expected second cancel to be no-op: c1=%+v c2=%+v", c1, c2)
+	}
+	var cancelEvents int
+	if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM plan_events WHERE account_id = 'acct_guards' AND event_type = 'cancel'`).Scan(&cancelEvents); err != nil {
+		t.Fatalf("count cancel events: %v", err)
+	}
+	if cancelEvents != 1 {
+		t.Fatalf("expected 1 cancel event, got %d", cancelEvents)
+	}
+
+	// Renewal within 7-day window extends expires_at_utc by 30d from existing expiry.
+	renewAt := now.Add(25 * 24 * time.Hour)
+	renewed, err := store.SubscribePlanWithIdempotency(ctx, "acct_guards", "builder", true, "idem-renew-1", renewAt)
+	if err != nil {
+		t.Fatalf("SubscribePlanWithIdempotency(renew): %v", err)
+	}
+	wantExpiry := now.Add(60 * 24 * time.Hour).Format(time.RFC3339Nano)
+	if renewed.ExpiresAtUTC != wantExpiry {
+		t.Fatalf("expected renewed expiry %s, got %s", wantExpiry, renewed.ExpiresAtUTC)
+	}
+}
+
+func TestWholesaleAppliedSkipsAffiliateCommissionAndFixesMultiplier(t *testing.T) {
+	store := openTestBillingStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+
+	// Set up referrer and attribute acct_ws_buyer -> acct_referrer.
+	dash, err := store.GetAffiliateDashboard(ctx, "acct_referrer", 101, 20, now)
+	if err != nil {
+		t.Fatalf("GetAffiliateDashboard: %v", err)
+	}
+	if _, created, err := store.AttributeReferral(ctx, "acct_ws_buyer", 202, dash.Code, now.Add(-time.Hour), "link", now); err != nil || !created {
+		t.Fatalf("AttributeReferral: created=%v err=%v", created, err)
+	}
+
+	// Deposit $25 and activate builder pass.
+	seedAdditionalPrepaidDeposit(t, store, "acct_ws_buyer", "nonce_ws_aff", 25_000_000, now)
+	if _, err := store.SubscribePlan(ctx, "acct_ws_buyer", "builder", true, now); err != nil {
+		t.Fatalf("SubscribePlan(builder): %v", err)
+	}
+
+	// 1. Wholesale-covered model with GlobalMultiplierPPM = 1_500_000:
+	// multiplier must be forced to 1_000_000, wholesale_applied=1, and NO affiliate commission accrued!
+	wsHold, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+		AccountID:           "acct_ws_buyer",
+		RequestID:           "req_ws_aff_1",
+		Model:               "deepseek/deepseek-v4.1-flash",
+		NormalizedModel:     "deepseek/deepseek-v4.1-flash",
+		Funding:             RoutedFundingPrepaid,
+		MaxPromptTokens:     1_000_000,
+		MaxOutputTokens:     1_000_000,
+		PromptRatePerMtok:   50000,
+		CompletionRateMtok:  250000,
+		GlobalMultiplierPPM: 1_500_000,
+		Now:                 now.Add(time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("AdmitRoutedHold(wholesale): %v", err)
+	}
+	if !wsHold.WholesaleApplied || wsHold.GlobalMultiplierPPM != 1_000_000 {
+		t.Fatalf("expected wholesale_applied=true and multiplier=1_000_000, got %+v", wsHold)
+	}
+	wsCharge, err := store.CloseRoutedHold(ctx, RoutedCloseInput{
+		HoldID:           wsHold.HoldID,
+		PromptTokens:     1_000_000,
+		CompletionTokens: 1_000_000,
+		SettleReason:     "completed",
+		Now:              now.Add(2 * time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("CloseRoutedHold(wholesale): %v", err)
+	}
+	if !wsCharge.WholesaleApplied || wsCharge.GrossCredits != 119000 {
+		t.Fatalf("unexpected wholesale charge: %+v", wsCharge)
+	}
+	var commCount int
+	if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM affiliate_ledger WHERE referred_account_id = 'acct_ws_buyer'`).Scan(&commCount); err != nil {
+		t.Fatalf("count affiliate_ledger: %v", err)
+	}
+	if commCount != 0 {
+		t.Fatalf("expected 0 affiliate commissions on wholesale call, got %d", commCount)
+	}
+
+	// 2. Non-wholesale model for the same referred buyer STILL accrues affiliate commission.
+	listHold, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+		AccountID:           "acct_ws_buyer",
+		RequestID:           "req_list_aff_1",
+		Model:               "other/model-x",
+		NormalizedModel:     "other/model-x",
+		Funding:             RoutedFundingPrepaid,
+		MaxPromptTokens:     1_000_000,
+		MaxOutputTokens:     1_000_000,
+		PromptRatePerMtok:   3_000_000,
+		CompletionRateMtok:  3_000_000,
+		GlobalMultiplierPPM: 1_000_000,
+		Now:                 now.Add(3 * time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("AdmitRoutedHold(non-wholesale): %v", err)
+	}
+	if listHold.WholesaleApplied {
+		t.Fatalf("expected wholesale_applied=false on non-wholesale model")
+	}
+	if _, err := store.CloseRoutedHold(ctx, RoutedCloseInput{
+		HoldID:           listHold.HoldID,
+		PromptTokens:     1_000_000,
+		CompletionTokens: 1_000_000,
+		SettleReason:     "completed",
+		Now:              now.Add(4 * time.Minute),
+	}); err != nil {
+		t.Fatalf("CloseRoutedHold(non-wholesale): %v", err)
+	}
+	if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM affiliate_ledger WHERE referred_account_id = 'acct_ws_buyer'`).Scan(&commCount); err != nil {
+		t.Fatalf("count affiliate_ledger after non-wholesale: %v", err)
+	}
+	if commCount != 1 {
+		t.Fatalf("expected 1 affiliate commission on non-wholesale call, got %d", commCount)
 	}
 }

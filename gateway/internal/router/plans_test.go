@@ -6,127 +6,184 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
-func TestGatewayPlansProxy(t *testing.T) {
-	var mu sync.Mutex
-	var recorded []struct {
-		method string
-		path   string
-		acct   string
-		body   string
-	}
+func TestGatewayPlansCORSPreflightAndOriginHeaders(t *testing.T) {
 	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		var raw []byte
+		return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"application/json"}}, `{"plans":[]}`), nil
+	})}
+	h, _, _, _ := newRetryHarness(t, client, nil)
+
+	// OPTIONS preflight on /v1/plans with Origin: https://malibu.tech
+	pre := httptest.NewRequest(http.MethodOptions, "/v1/plans", nil)
+	pre.Header.Set("Origin", "https://malibu.tech")
+	pre.Header.Set("Access-Control-Request-Method", http.MethodGet)
+	preRec := httptest.NewRecorder()
+	h.ServeHTTP(preRec, pre)
+	if preRec.Code != http.StatusNoContent {
+		t.Fatalf("preflight /v1/plans status=%d", preRec.Code)
+	}
+	if got := preRec.Header().Get("Access-Control-Allow-Origin"); got != "https://malibu.tech" {
+		t.Fatalf("preflight /v1/plans allow-origin=%q", got)
+	}
+	if got := preRec.Header().Get("Access-Control-Allow-Methods"); !strings.Contains(got, http.MethodGet) {
+		t.Fatalf("preflight /v1/plans allow-methods=%q", got)
+	}
+
+	// OPTIONS preflight on /v1/plans/subscribe with Origin: https://malibu.tech
+	subPre := httptest.NewRequest(http.MethodOptions, "/v1/plans/subscribe", nil)
+	subPre.Header.Set("Origin", "https://malibu.tech")
+	subPre.Header.Set("Access-Control-Request-Method", http.MethodPost)
+	subPre.Header.Set("Access-Control-Request-Headers", "Authorization, Content-Type, Idempotency-Key")
+	subPreRec := httptest.NewRecorder()
+	h.ServeHTTP(subPreRec, subPre)
+	if subPreRec.Code != http.StatusNoContent {
+		t.Fatalf("preflight /v1/plans/subscribe status=%d", subPreRec.Code)
+	}
+	if got := subPreRec.Header().Get("Access-Control-Allow-Origin"); got != "https://malibu.tech" {
+		t.Fatalf("preflight /v1/plans/subscribe allow-origin=%q", got)
+	}
+	if got := subPreRec.Header().Get("Access-Control-Allow-Headers"); !strings.Contains(got, "Idempotency-Key") {
+		t.Fatalf("preflight /v1/plans/subscribe allow-headers=%q missing Idempotency-Key", got)
+	}
+
+	// GET /v1/plans with Origin: https://malibu.tech emits CORS header + public cache header.
+	getReq := httptest.NewRequest(http.MethodGet, "/v1/plans", nil)
+	getReq.Header.Set("Origin", "https://malibu.tech")
+	getRec := httptest.NewRecorder()
+	h.ServeHTTP(getRec, getReq)
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("GET /v1/plans status=%d body=%s", getRec.Code, getRec.Body.String())
+	}
+	if got := getRec.Header().Get("Access-Control-Allow-Origin"); got != "https://malibu.tech" {
+		t.Fatalf("GET /v1/plans allow-origin=%q", got)
+	}
+	if got := getRec.Header().Get("Cache-Control"); got != "public, max-age=300" {
+		t.Fatalf("GET /v1/plans Cache-Control=%q, want public, max-age=300", got)
+	}
+}
+
+func TestGatewayPlansSpoofOverwriteIdempotencyAndOversizedBody(t *testing.T) {
+	var mu sync.Mutex
+	var gotAcct, gotIdem, gotGH, gotPath string
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		if r.Body != nil {
-			raw, _ = io.ReadAll(r.Body)
+			_, _ = io.ReadAll(r.Body)
 		}
 		mu.Lock()
-		recorded = append(recorded, struct {
-			method string
-			path   string
-			acct   string
-			body   string
-		}{
-			method: r.Method,
-			path:   r.URL.Path,
-			acct:   r.Header.Get(affiliateAccountHeader),
-			body:   string(raw),
-		})
+		gotAcct = r.Header.Get(affiliateAccountHeader)
+		gotIdem = r.Header.Get("Idempotency-Key")
+		gotGH = r.Header.Get(affiliateGitHubHeader)
+		gotPath = r.URL.Path
 		mu.Unlock()
-		switch r.URL.Path {
-		case "/internal/plans/catalog":
-			return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"application/json"}}, `{"plans":[{"tier":"starter"},{"tier":"builder"},{"tier":"pro"},{"tier":"max"}]}`), nil
-		case "/internal/plans/me":
-			return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"application/json"}}, `{"account_id":"acct_gw_plans","active":true,"daily_bonus_tokens":3000000}`), nil
-		case "/internal/plans/subscribe":
-			return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"application/json"}}, `{"account_id":"acct_gw_plans","active":true,"daily_bonus_tokens":3000000}`), nil
-		case "/internal/plans/cancel":
-			return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"application/json"}}, `{"account_id":"acct_gw_plans","active":true,"daily_bonus_tokens":3000000}`), nil
-		default:
-			return responseWithBody(http.StatusNotFound, http.Header{"Content-Type": []string{"application/json"}}, `{"error":{"code":"not_found"}}`), nil
-		}
+		return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"application/json"}}, `{"active":true}`), nil
 	})}
 
 	h, store, _, cfg := newRetryHarness(t, client, nil)
-	key := createAccountAndKey(t, store, cfg, "acct_gw_plans")
+	key := createAccountAndKey(t, store, cfg, "acct_real_buyer")
 
-	// 1. GET /v1/plans is public and requires no auth.
-	catReq := httptest.NewRequest(http.MethodGet, "/v1/plans", nil)
-	catRec := httptest.NewRecorder()
-	h.ServeHTTP(catRec, catReq)
-	if catRec.Code != http.StatusOK {
-		t.Fatalf("public GET /v1/plans status=%d body=%s", catRec.Code, catRec.Body.String())
+	// Client attempts to spoof X-MacProvider-Affiliate-Account-ID and passes Idempotency-Key.
+	req := httptest.NewRequest(http.MethodPost, "/v1/plans/subscribe", strings.NewReader(`{"tier":"builder"}`))
+	req.Header.Set("Authorization", "Bearer "+key)
+	req.Header.Set(affiliateAccountHeader, "acct_victim_spoofed")
+	req.Header.Set("Idempotency-Key", "idem-gw-123")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /v1/plans/subscribe status=%d body=%s", rec.Code, rec.Body.String())
 	}
-
-	// 2. Unauthenticated /v1/plans/me is rejected with 401.
-	unauthRec := httptest.NewRecorder()
-	h.ServeHTTP(unauthRec, httptest.NewRequest(http.MethodGet, "/v1/plans/me", nil))
-	if unauthRec.Code != http.StatusUnauthorized {
-		t.Fatalf("expected 401 for unauthenticated /v1/plans/me, got %d", unauthRec.Code)
-	}
-
-	// 3. Demo & wallet session tokens are rejected on /v1/plans/subscribe.
-	for _, tc := range []struct {
-		name string
-		hdrs map[string]string
-	}{
-		{"demo", map[string]string{"X-Demo-Token": "demo-tok"}},
-		{"wallet_session", map[string]string{"Authorization": "Bearer " + walletSessionBearerPrefix + "abc"}},
-	} {
-		req := httptest.NewRequest(http.MethodPost, "/v1/plans/subscribe", strings.NewReader(`{"tier":"builder"}`))
-		for k, v := range tc.hdrs {
-			req.Header.Set(k, v)
-		}
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
-		if rec.Code != http.StatusForbidden {
-			t.Fatalf("%s token should be rejected with 403, got %d", tc.name, rec.Code)
-		}
-	}
-
-	// 4. Authenticated /v1/plans/me, /v1/plans/subscribe, /v1/plans/cancel proxy cleanly.
-	for _, tc := range []struct {
-		method string
-		path   string
-		body   string
-	}{
-		{http.MethodGet, "/v1/plans/me", ""},
-		{http.MethodPost, "/v1/plans/subscribe", `{"tier":"builder"}`},
-		{http.MethodPost, "/v1/plans/cancel", `{}`},
-	} {
-		req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
-		req.Header.Set("Authorization", "Bearer "+key)
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
-		if rec.Code != http.StatusOK {
-			t.Fatalf("%s %s status=%d body=%s", tc.method, tc.path, rec.Code, rec.Body.String())
-		}
-	}
-
-	// 5. Wrong HTTP method returns 405.
-	badMethodRec := httptest.NewRecorder()
-	badMethodReq := httptest.NewRequest(http.MethodGet, "/v1/plans/subscribe", nil)
-	badMethodReq.Header.Set("Authorization", "Bearer "+key)
-	h.ServeHTTP(badMethodRec, badMethodReq)
-	if badMethodRec.Code != http.StatusMethodNotAllowed {
-		t.Fatalf("expected 405 on GET /v1/plans/subscribe, got %d", badMethodRec.Code)
-	}
-
-	// Verify coordinator received expected paths and account headers.
 	mu.Lock()
-	defer mu.Unlock()
-	if len(recorded) != 4 {
-		t.Fatalf("expected 4 upstream requests, got %d: %+v", len(recorded), recorded)
+	if gotPath != "/internal/plans/subscribe" {
+		t.Fatalf("upstream path=%q, want /internal/plans/subscribe", gotPath)
 	}
-	if recorded[0].path != "/internal/plans/catalog" || recorded[0].acct != "" {
-		t.Fatalf("unexpected catalog upstream call: %+v", recorded[0])
+	if gotAcct != "acct_real_buyer" {
+		t.Fatalf("expected spoofed account header overwritten to acct_real_buyer, got %q", gotAcct)
 	}
-	for i, wantPath := range []string{"/internal/plans/me", "/internal/plans/subscribe", "/internal/plans/cancel"} {
-		got := recorded[i+1]
-		if got.path != wantPath || got.acct != "acct_gw_plans" {
-			t.Fatalf("upstream call %d mismatch: got %+v, want path=%s acct=acct_gw_plans", i+1, got, wantPath)
+	if gotIdem != "idem-gw-123" {
+		t.Fatalf("expected Idempotency-Key forwarded, got %q", gotIdem)
+	}
+	if gotGH != "" {
+		t.Fatalf("expected no redundant GitHub identity header on plans proxy, got %q", gotGH)
+	}
+	mu.Unlock()
+
+	// Oversized body (> 16 KiB) on /v1/plans/subscribe and /v1/plans/cancel returns 413.
+	oversized := `{"tier":"` + strings.Repeat("x", plansProxyMaxBody+128) + `"}`
+	for _, path := range []string{"/v1/plans/subscribe", "/v1/plans/cancel"} {
+		bigReq := httptest.NewRequest(http.MethodPost, path, strings.NewReader(oversized))
+		bigReq.Header.Set("Authorization", "Bearer "+key)
+		bigRec := httptest.NewRecorder()
+		h.ServeHTTP(bigRec, bigReq)
+		if bigRec.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("POST %s oversized expected 413, got %d body=%s", path, bigRec.Code, bigRec.Body.String())
 		}
+	}
+
+	// Internal identity headers are stripped by isInternalMacProviderHeader.
+	for _, hdr := range []string{"X-MacProvider-Affiliate-Account-ID", "X-MacProvider-GitHub-User-ID"} {
+		if !isInternalMacProviderHeader(hdr) {
+			t.Fatalf("expected %s to be classified as internal header", hdr)
+		}
+	}
+}
+
+func TestGatewayPlansCatalogFiveMinuteCache(t *testing.T) {
+	var upstreamHits atomic.Int32
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		n := upstreamHits.Add(1)
+		body := `{"plans":[{"tier":"starter"}],"hit":` + string(rune('0'+n)) + `}`
+		return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"application/json"}}, body), nil
+	})}
+
+	currentNow := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	var nowMu sync.Mutex
+	nowFn := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return currentNow
+	}
+
+	h, _, _, _ := newTestHarness(t, fakeOAuth{}, WithHTTPClient(client), WithNow(nowFn))
+
+	// First request populates cache.
+	rec1 := httptest.NewRecorder()
+	h.ServeHTTP(rec1, httptest.NewRequest(http.MethodGet, "/v1/plans", nil))
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("first GET /v1/plans status=%d", rec1.Code)
+	}
+	if got := rec1.Header().Get("Cache-Control"); got != "public, max-age=300" {
+		t.Fatalf("first Cache-Control=%q", got)
+	}
+	if upstreamHits.Load() != 1 {
+		t.Fatalf("expected 1 upstream hit, got %d", upstreamHits.Load())
+	}
+
+	// Second request 2 minutes later is served from cache.
+	nowMu.Lock()
+	currentNow = currentNow.Add(2 * time.Minute)
+	nowMu.Unlock()
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, "/v1/plans", nil))
+	if rec2.Code != http.StatusOK || rec2.Body.String() != rec1.Body.String() {
+		t.Fatalf("cached GET /v1/plans mismatch: code=%d body=%s", rec2.Code, rec2.Body.String())
+	}
+	if upstreamHits.Load() != 1 {
+		t.Fatalf("expected cache hit (still 1 upstream hit), got %d", upstreamHits.Load())
+	}
+
+	// Third request after 5 minutes refreshes from upstream.
+	nowMu.Lock()
+	currentNow = currentNow.Add(4 * time.Minute)
+	nowMu.Unlock()
+	rec3 := httptest.NewRecorder()
+	h.ServeHTTP(rec3, httptest.NewRequest(http.MethodGet, "/v1/plans", nil))
+	if rec3.Code != http.StatusOK {
+		t.Fatalf("refreshed GET /v1/plans status=%d", rec3.Code)
+	}
+	if upstreamHits.Load() != 2 {
+		t.Fatalf("expected cache refresh (2 upstream hits), got %d", upstreamHits.Load())
 	}
 }

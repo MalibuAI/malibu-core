@@ -1,6 +1,7 @@
 package plansapi
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
@@ -134,11 +135,17 @@ func (h *Handler) handleMe(w http.ResponseWriter, r *http.Request, accountID str
 }
 
 func (h *Handler) handleSubscribe(w http.ResponseWriter, r *http.Request, accountID string) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
 	var req struct {
 		Tier      string `json:"tier"`
 		AutoRenew *bool  `json:"auto_renew,omitempty"`
 	}
 	if err := decodeJSON(r.Body, &req); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large", "Request body too large")
+			return
+		}
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_json", "Invalid JSON body")
 		return
 	}
@@ -146,13 +153,18 @@ func (h *Handler) handleSubscribe(w http.ResponseWriter, r *http.Request, accoun
 	if req.AutoRenew != nil {
 		autoRenew = *req.AutoRenew
 	}
+	idempotencyKey := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
 	now := h.deps.Now()
-	if _, err := h.deps.Store.SubscribePlan(r.Context(), accountID, req.Tier, autoRenew, now); err != nil {
+	if _, err := h.deps.Store.SubscribePlanWithIdempotency(r.Context(), accountID, req.Tier, autoRenew, idempotencyKey, now); err != nil {
 		switch {
 		case errors.Is(err, billing.ErrPlanInvalidTier), errors.Is(err, billing.ErrPlanInvalidInput):
 			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_plan_tier", err.Error())
 		case errors.Is(err, billing.ErrPlanInsufficientDeposit):
 			writeError(w, http.StatusPaymentRequired, "insufficient_balance", "insufficient_deposit", "Insufficient uncommitted USDC deposit to activate this plan")
+		case errors.Is(err, billing.ErrPlanAlreadyActive):
+			writeError(w, http.StatusConflict, "invalid_request_error", "plan_already_active", "This plan tier is already active")
+		case errors.Is(err, billing.ErrPlanDowngradeNotAllowed):
+			writeError(w, http.StatusConflict, "invalid_request_error", "plan_downgrade_not_allowed", "Cannot downgrade while a higher plan tier is active")
 		default:
 			h.deps.Logger.Warn().Err(err).Str("account_id", accountID).Str("tier", req.Tier).Msg("plans subscribe failed")
 			writeError(w, http.StatusServiceUnavailable, "server_error", "plans_subscribe_failed", "Could not activate plan")
@@ -169,6 +181,16 @@ func (h *Handler) handleSubscribe(w http.ResponseWriter, r *http.Request, accoun
 }
 
 func (h *Handler) handleCancel(w http.ResponseWriter, r *http.Request, accountID string) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
+	if err := decodeEmptyOrEmptyObject(r.Body); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large", "Request body too large")
+			return
+		}
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_json", "Invalid JSON body")
+		return
+	}
 	now := h.deps.Now()
 	if _, err := h.deps.Store.CancelPlanAutoRenew(r.Context(), accountID, now); err != nil {
 		switch {
@@ -192,7 +214,7 @@ func (h *Handler) handleCancel(w http.ResponseWriter, r *http.Request, accountID
 }
 
 func decodeJSON(body io.Reader, dst any) error {
-	dec := json.NewDecoder(io.LimitReader(body, maxRequestBodyBytes))
+	dec := json.NewDecoder(body)
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(dst); err != nil {
 		return err
@@ -201,6 +223,22 @@ func decodeJSON(body io.Reader, dst any) error {
 		return errors.New("trailing JSON content")
 	}
 	return nil
+}
+
+func decodeEmptyOrEmptyObject(body io.Reader) error {
+	raw, err := io.ReadAll(body)
+	if err != nil {
+		return err
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil
+	}
+	if trimmed[0] != '{' {
+		return errors.New("expected empty JSON object")
+	}
+	var empty struct{}
+	return decodeJSON(bytes.NewReader(trimmed), &empty)
 }
 
 func writeJSON(w http.ResponseWriter, status int, body any) {

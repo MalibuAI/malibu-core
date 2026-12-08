@@ -80,6 +80,23 @@ func CompatibilitySetIDRepository(id string) (string, bool) {
 	return repo, ok
 }
 
+// SameCompatibilitySetRepository treats pre-transfer Augustas11/macprovider
+// and post-transfer MalibuAI/malibu-apple identities as the same release
+// repository so live Apple Silicon providers, historical revocations, and
+// coordinator target_id transitions stay compatible across the repo transfer.
+func SameCompatibilitySetRepository(lhs, rhs string) bool {
+	if lhs == "" || rhs == "" {
+		return false
+	}
+	if lhs == rhs {
+		return true
+	}
+	isAppleRepo := func(r string) bool {
+		return r == "Augustas11/macprovider" || r == "MalibuAI/malibu-apple"
+	}
+	return isAppleRepo(lhs) && isAppleRepo(rhs)
+}
+
 // CompatibilitySetIDVersion returns the MAJOR.MINOR.PATCH a valid id encodes.
 func CompatibilitySetIDVersion(id string) (string, bool) {
 	if ValidateCompatibilitySetID(id) != nil {
@@ -393,7 +410,7 @@ func (c CompatibilitySetConfig) SessionRejectionCode(id string) string {
 	}
 	repo, _ := CompatibilitySetIDRepository(id)
 	targetRepo, ok := CompatibilitySetIDRepository(c.TargetID)
-	if !ok || repo != targetRepo {
+	if !ok || !SameCompatibilitySetRepository(repo, targetRepo) {
 		return "compatibility_set_repository_mismatch"
 	}
 	return ""
@@ -4099,7 +4116,7 @@ func (c Config) validateCompatibilitySet() error {
 			return fmt.Errorf("coordinator.compatibility_set.revoked_ids contains duplicate %q", id)
 		}
 		seen[id] = struct{}{}
-		if repo, _ := CompatibilitySetIDRepository(id); repo != targetRepo {
+		if repo, _ := CompatibilitySetIDRepository(id); !SameCompatibilitySetRepository(repo, targetRepo) {
 			return fmt.Errorf("coordinator.compatibility_set.revoked_ids[%d] repository must match target_id", i)
 		}
 		if id == policy.TargetID {

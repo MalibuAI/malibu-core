@@ -94,11 +94,13 @@ type Server struct {
 	demandRetentionStop                   chan struct{}
 	// modelSlots holds the limits.model_shared_concurrency places, keyed by
 	// normalized model id. Read-only after New.
-	modelSlots     map[string]*modelSlots
-	modelSlotWait  time.Duration
-	routerBackend  *routerBackendManager
-	routedMu       sync.Mutex
-	routedInFlight map[string]struct{}
+	modelSlots         map[string]*modelSlots
+	modelSlotWait      time.Duration
+	routerBackend      *routerBackendManager
+	routedMu           sync.Mutex
+	routedInFlight     map[string]struct{}
+	prepaidZeroProbeMu sync.Mutex
+	prepaidZeroProbe   map[string]time.Time
 }
 
 // readStore returns the read-only view of the database. M2-4: this
@@ -122,6 +124,7 @@ type Store interface {
 	storage.DemandTelemetryStore
 	storage.SwarmUsageStore
 	storage.WalletSessionStore
+	storage.WalletAuthStore
 	storage.RelayBlindStore
 	storage.AuditStore
 	storage.FeedbackStore
@@ -139,6 +142,7 @@ type Store interface {
 type ReadStore interface {
 	routingIdentityLookup
 	storage.ExplorerStore
+	LookupAccount(ctx context.Context, accountID string) (storage.Account, error)
 	DailyUsage(ctx context.Context, accountID, windowDate string) (int64, int64, error)
 	ListAPIKeys(ctx context.Context, accountID string) ([]storage.APIKeySummary, error)
 	ListWalletSessions(ctx context.Context, accountID string) ([]storage.WalletSession, error)
@@ -261,6 +265,8 @@ func (s *Server) Handler() http.Handler {
 	}
 	mux.Handle("/auth/handoff/exchange", s.withCORS(http.MethodPost, http.HandlerFunc(s.handleHandoffExchange)))
 	mux.Handle("/auth/demo-session", s.withCORSWithCredentials(http.MethodPost, http.HandlerFunc(s.handleDemoSession)))
+	mux.Handle("/v1/auth/wallet/challenge", s.withCORS(http.MethodPost, http.HandlerFunc(s.handleWalletAuthChallenge)))
+	mux.Handle("/v1/auth/wallet/verify", s.withCORS(http.MethodPost, http.HandlerFunc(s.handleWalletAuthVerify)))
 	mux.HandleFunc("/auth/api-keys", s.handleAPIKeys)
 	mux.HandleFunc("/auth/api-keys/", s.handleAPIKeyAction)
 	if s.cfg.Auth.WalletSessions.Enabled {
@@ -1052,12 +1058,10 @@ func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {
 		models, recent = nil, nil
 	}
 	// The limit chat admission enforces for this account, wholesale included.
-	limit := s.dailyQuotaForAccount(r.Context(), validation.AccountID)
-	billingClass := "donation"
-	if s.isWholesaleAccount(validation.AccountID) {
-		billingClass = "wholesale_postpaid"
-	} else if isPrepaidAccount(validation.AccountID) {
-		billingClass = "prepaid"
+	limit, billingClass, err := s.resolveQuotaAndBillingClass(r.Context(), validation.AccountID, validation.QuotaClass)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "server_error", "usage_load_failed", "Could not load account quota class")
+		return
 	}
 	remaining := limit - used - reserved
 	if remaining < 0 {
@@ -2115,6 +2119,25 @@ var gatewayPermanentCodes = map[string]bool{
 	"identity_lookup_failed":   true,
 	"affiliate_upstream_error": true,
 	"upstream_error":           true,
+	// Wallet sign-in (SIWS / SIWE) auth codes: retrying an identical invalid,
+	// expired, or already-consumed wallet challenge cannot succeed.
+	"invalid_wallet_chain":          true,
+	"invalid_wallet_address":        true,
+	"invalid_wallet_domain":         true,
+	"challenge_generation_failed":   true,
+	"challenge_format_failed":       true,
+	"wallet_challenge_rate_limited": true,
+	"challenge_store_failed":        true,
+	"invalid_challenge":             true,
+	"challenge_lookup_failed":       true,
+	"challenge_reused":              true,
+	"challenge_expired":             true,
+	"challenge_mismatch":            true,
+	"challenge_message_mismatch":    true,
+	"invalid_signature":             true,
+	"api_key_generation_failed":     true,
+	"wallet_login_failed":           true,
+	"invalid_json":                  true,
 }
 
 func gatewayRetryable(code string) bool {

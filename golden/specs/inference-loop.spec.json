@@ -8,7 +8,8 @@
     "stream_state": "gateway:streamOrdering FSM (open | holding_finish | done)",
     "settlement_state": "gateway:SettlementEffectMachine (open | held | settled | refunded)",
     "served_path": "gateway:demand_events.served_path (none | local | routed)",
-    "terminal_writes": "count of terminal settlement journal writes"
+    "terminal_writes": "count of terminal settlement journal writes",
+    "quota_mode": "gateway:usageSubject admission mode (unadmitted | free_quota | prepaid_allowance)"
   },
   "variables": {
     "slot_held": [
@@ -35,6 +36,11 @@
       0,
       1,
       2
+    ],
+    "quota_mode": [
+      "unadmitted",
+      "free_quota",
+      "prepaid_allowance"
     ]
   },
   "initial": {
@@ -42,12 +48,27 @@
     "stream_state": "open",
     "settlement_state": "open",
     "served_path": "none",
-    "terminal_writes": 0
+    "terminal_writes": 0,
+    "quota_mode": "unadmitted"
   },
   "actions": [
     {
+      "name": "AdmitFreeQuota",
+      "guard": "quota_mode == 'unadmitted' and not slot_held",
+      "updates": {
+        "quota_mode": "'free_quota'"
+      }
+    },
+    {
+      "name": "AdmitPrepaidAllowance",
+      "guard": "quota_mode == 'unadmitted' and not slot_held",
+      "updates": {
+        "quota_mode": "'prepaid_allowance'"
+      }
+    },
+    {
       "name": "ReserveSlotAndHold",
-      "guard": "not slot_held and stream_state == 'open' and settlement_state == 'open'",
+      "guard": "quota_mode != 'unadmitted' and not slot_held and stream_state == 'open' and settlement_state == 'open'",
       "updates": {
         "slot_held": "True",
         "settlement_state": "'held'"

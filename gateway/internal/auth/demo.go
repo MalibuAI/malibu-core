@@ -190,6 +190,16 @@ func normalizeDemoIP(raw string) string {
 	return netip.PrefixFrom(addr, 64).Masked().String()
 }
 
+// NormalizeIPBucket normalizes IPv4 to host address and IPv6 to its masked /64 subnet
+// so rotating privacy-extension addresses share rate-limit and signup buckets.
+func NormalizeIPBucket(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "unknown"
+	}
+	return normalizeDemoIP(trimmed)
+}
+
 func demoSubnet(raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	if pfx, err := netip.ParsePrefix(trimmed); err == nil {

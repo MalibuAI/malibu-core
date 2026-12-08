@@ -346,10 +346,12 @@ func (s *Server) dispatchRelayBlindChat(w http.ResponseWriter, r *http.Request, 
 	now := s.now().UTC()
 	window := now.Format("2006-01-02")
 	subject := usageSubject{AccountID: account, WalletSessionID: session, ReservationCreatedAt: now}
-	daily := s.effectiveAccountDailyQuota(r.Context())
-	if isPrepaidAccount(subject.AccountID) {
-		daily = 0
+	daily, resolvedClass, qErr := s.resolveQuotaAndBillingClass(r.Context(), subject.AccountID, "")
+	if qErr != nil {
+		writeError(w, http.StatusServiceUnavailable, "server_error", "storage_unavailable", "Could not load account quota class")
+		return
 	}
+	subject.PrepaidAccount = resolvedClass == "prepaid"
 	var decision storage.QuotaDecision
 	var walletDecision storage.WalletSessionAdmissionDecision
 	if sessionAuth != nil {

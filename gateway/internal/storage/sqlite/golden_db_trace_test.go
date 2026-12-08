@@ -19,20 +19,37 @@ type goldenTraceStep struct {
 	After  map[string]any `json:"after"`
 }
 
-func snapshotBuyerAuthDB(t *testing.T, store *Store, accountID string, handoffHash []byte) map[string]any {
+func snapshotBuyerAuthDB(t *testing.T, store *Store, accountID string, handoffHash, walletNonceHash []byte) map[string]any {
 	t.Helper()
 	acctStatus := "none"
-	_ = store.db.QueryRow(`SELECT status FROM accounts WHERE account_id = ?`, accountID).Scan(&acctStatus)
+	quotaClass := "none"
+	_ = store.db.QueryRow(`SELECT status, quota_class FROM accounts WHERE account_id = ?`, accountID).Scan(&acctStatus, &quotaClass)
 
 	handoffStatus := "none"
 	consumptions := 0
 	var consumedAt, expiresAt string
-	if err := store.db.QueryRow(`SELECT consumed_at, expires_at FROM oauth_handoffs WHERE token_hash = ?`, handoffHash).Scan(&consumedAt, &expiresAt); err == nil {
-		if consumedAt != "" {
-			handoffStatus = "consumed"
-			consumptions = 1
-		} else {
-			handoffStatus = "pending"
+	if len(handoffHash) > 0 {
+		if err := store.db.QueryRow(`SELECT consumed_at, expires_at FROM oauth_handoffs WHERE token_hash = ?`, handoffHash).Scan(&consumedAt, &expiresAt); err == nil {
+			if consumedAt != "" {
+				handoffStatus = "consumed"
+				consumptions = 1
+			} else {
+				handoffStatus = "pending"
+			}
+		}
+	}
+
+	walletStatus := "none"
+	walletConsumptions := 0
+	var walletConsumedAt, walletExpiresAt string
+	if len(walletNonceHash) > 0 {
+		if err := store.db.QueryRow(`SELECT consumed_at, expires_at FROM wallet_auth_challenges WHERE nonce_hash = ?`, walletNonceHash).Scan(&walletConsumedAt, &walletExpiresAt); err == nil {
+			if walletConsumedAt != "" {
+				walletStatus = "consumed"
+				walletConsumptions = 1
+			} else {
+				walletStatus = "pending"
+			}
 		}
 	}
 
@@ -41,11 +58,14 @@ func snapshotBuyerAuthDB(t *testing.T, store *Store, accountID string, handoffHa
 	_ = store.db.QueryRow(`SELECT COUNT(*) FROM api_keys WHERE account_id = ? AND status = 'revoked'`, accountID).Scan(&revokedKeys)
 
 	return map[string]any{
-		"account_status":       acctStatus,
-		"handoff_status":       handoffStatus,
-		"active_keys":          activeKeys,
-		"revoked_keys":         revokedKeys,
-		"handoff_consumptions": consumptions,
+		"account_status":                acctStatus,
+		"handoff_status":                handoffStatus,
+		"active_keys":                   activeKeys,
+		"revoked_keys":                  revokedKeys,
+		"handoff_consumptions":          consumptions,
+		"wallet_challenge_status":       walletStatus,
+		"wallet_challenge_consumptions": walletConsumptions,
+		"quota_class":                   quotaClass,
 	}
 }
 
@@ -61,7 +81,7 @@ func TestGoldenDBTrace_BuyerAuth(t *testing.T) {
 	var trace []goldenTraceStep
 
 	// 1. CreateAccountAndHandoff
-	before := snapshotBuyerAuthDB(t, store, accountID, handoffHash)
+	before := snapshotBuyerAuthDB(t, store, accountID, handoffHash, nil)
 	createAccount(t, store, accountID)
 	if err := store.StoreOAuthHandoff(ctx, storage.OAuthHandoff{
 		TokenHash: handoffHash,
@@ -72,7 +92,7 @@ func TestGoldenDBTrace_BuyerAuth(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("StoreOAuthHandoff: %v", err)
 	}
-	after := snapshotBuyerAuthDB(t, store, accountID, handoffHash)
+	after := snapshotBuyerAuthDB(t, store, accountID, handoffHash, nil)
 	trace = append(trace, goldenTraceStep{Action: "CreateAccountAndHandoff", Before: before, After: after})
 
 	// 2. ConsumeOAuthHandoff (and prove replay consumption is rejected by SQLite)
@@ -84,7 +104,7 @@ func TestGoldenDBTrace_BuyerAuth(t *testing.T) {
 	if _, err := store.ConsumeOAuthHandoff(ctx, handoffHash, oauthHandoffTestKey("golden1_replay"), now.Add(2*time.Second)); err == nil {
 		t.Fatalf("expected replay ConsumeOAuthHandoff to fail, got nil")
 	}
-	after = snapshotBuyerAuthDB(t, store, accountID, handoffHash)
+	after = snapshotBuyerAuthDB(t, store, accountID, handoffHash, nil)
 	trace = append(trace, goldenTraceStep{Action: "ConsumeOAuthHandoff", Before: before, After: after})
 
 	// 3. RotateAPIKey
@@ -94,7 +114,7 @@ func TestGoldenDBTrace_BuyerAuth(t *testing.T) {
 	if err := store.RotateAPIKey(ctx, k1.KeyID, accountID, k2, "golden-test", "req-rotate-1"); err != nil {
 		t.Fatalf("RotateAPIKey: %v", err)
 	}
-	after = snapshotBuyerAuthDB(t, store, accountID, handoffHash)
+	after = snapshotBuyerAuthDB(t, store, accountID, handoffHash, nil)
 	trace = append(trace, goldenTraceStep{Action: "RotateAPIKey", Before: before, After: after})
 
 	// 4. RevokeAPIKey
@@ -102,10 +122,72 @@ func TestGoldenDBTrace_BuyerAuth(t *testing.T) {
 	if err := store.RevokeAPIKeyForAccount(ctx, accountID, k2.KeyID, "golden-test", "req-revoke-1"); err != nil {
 		t.Fatalf("RevokeAPIKeyForAccount: %v", err)
 	}
-	after = snapshotBuyerAuthDB(t, store, accountID, handoffHash)
+	after = snapshotBuyerAuthDB(t, store, accountID, handoffHash, nil)
 	trace = append(trace, goldenTraceStep{Action: "RevokeAPIKey", Before: before, After: after})
 
 	verifyGoldenTrace(t, "buyer-auth.spec.json", trace)
+
+	// Trace 2: Wallet sign-in challenge -> prepaid zero-free-quota account creation -> single-use consumption -> revoke.
+	walletAcctID := "acct_golden_wallet_trace"
+	nonceHash := auth.StateHash("wallet_auth:golden_nonce_1234")
+	var walletTrace []goldenTraceStep
+
+	// 1. IssueWalletChallenge
+	wBefore := snapshotBuyerAuthDB(t, store, walletAcctID, nil, nonceHash)
+	if err := store.StoreWalletAuthChallengeWithCap(ctx, storage.WalletAuthChallenge{
+		NonceHash:     nonceHash,
+		Chain:         "solana",
+		WalletAddress: "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin",
+		Domain:        "malibu.tech",
+		Message:       "malibu.tech wants you to sign in",
+		ClientIP:      "198.51.100.1",
+		CreatedAt:     now,
+		ExpiresAt:     now.Add(5 * time.Minute),
+	}, 20, now); err != nil {
+		t.Fatalf("StoreWalletAuthChallengeWithCap: %v", err)
+	}
+	wAfter := snapshotBuyerAuthDB(t, store, walletAcctID, nil, nonceHash)
+	walletTrace = append(walletTrace, goldenTraceStep{Action: "IssueWalletChallenge", Before: wBefore, After: wAfter})
+
+	// 2. WalletLoginCreatePrepaidAccount (and prove replay is rejected by SQLite)
+	wBefore = wAfter
+	wk1 := oauthHandoffTestKey("golden_w1")
+	res, err := store.CompleteWalletAuthLogin(ctx, storage.WalletAuthLoginRequest{
+		NonceHash:     nonceHash,
+		Chain:         "solana",
+		WalletAddress: "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin",
+		AccountID:     walletAcctID,
+		APIKey:        wk1,
+		Now:           now.Add(time.Second),
+	})
+	if err != nil {
+		t.Fatalf("CompleteWalletAuthLogin: %v", err)
+	}
+	if res.Account.QuotaClass != "prepaid" {
+		t.Fatalf("wallet login quota_class = %q, want prepaid", res.Account.QuotaClass)
+	}
+	if _, err := store.CompleteWalletAuthLogin(ctx, storage.WalletAuthLoginRequest{
+		NonceHash:     nonceHash,
+		Chain:         "solana",
+		WalletAddress: "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin",
+		AccountID:     "acct_replay_bad",
+		APIKey:        oauthHandoffTestKey("golden_w_replay"),
+		Now:           now.Add(2 * time.Second),
+	}); err == nil {
+		t.Fatalf("expected replay CompleteWalletAuthLogin to fail")
+	}
+	wAfter = snapshotBuyerAuthDB(t, store, walletAcctID, nil, nonceHash)
+	walletTrace = append(walletTrace, goldenTraceStep{Action: "WalletLoginCreatePrepaidAccount", Before: wBefore, After: wAfter})
+
+	// 3. RevokeAPIKey
+	wBefore = wAfter
+	if err := store.RevokeAPIKeyForAccount(ctx, walletAcctID, wk1.KeyID, "golden-wallet-test", "req-w-revoke-1"); err != nil {
+		t.Fatalf("RevokeAPIKeyForAccount wallet: %v", err)
+	}
+	wAfter = snapshotBuyerAuthDB(t, store, walletAcctID, nil, nonceHash)
+	walletTrace = append(walletTrace, goldenTraceStep{Action: "RevokeAPIKey", Before: wBefore, After: wAfter})
+
+	verifyGoldenTrace(t, "buyer-auth.spec.json", walletTrace)
 }
 
 func verifyGoldenTrace(t *testing.T, specName string, trace []goldenTraceStep) {

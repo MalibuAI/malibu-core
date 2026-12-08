@@ -114,6 +114,16 @@ CREATE TABLE IF NOT EXISTS provider_verified_hardware (
     hardware_class TEXT NOT NULL CHECK(hardware_class IN ('apple_silicon','nvidia','other')),
     updated_at_utc TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS account_wallet_links (
+    account_id TEXT NOT NULL,
+    chain TEXT NOT NULL CHECK(chain IN ('evm','solana')),
+    wallet_address TEXT NOT NULL,
+    wallet_key TEXT NOT NULL,
+    updated_at_utc TEXT NOT NULL,
+    PRIMARY KEY (account_id, chain, wallet_key)
+);
+CREATE INDEX IF NOT EXISTS idx_awl_wallet ON account_wallet_links(chain, wallet_key);
 `
 
 const (
@@ -452,7 +462,9 @@ func accountWalletsTx(ctx context.Context, q allowanceDB, accountID string) (map
 	rows, err := q.QueryContext(ctx, `
 SELECT DISTINCT lower(payer) FROM prepaid_payments WHERE account_id = ?
 UNION
-SELECT DISTINCT lower(wallet_address) FROM account_payout_wallets WHERE account_id = ?`, accountID, accountID)
+SELECT DISTINCT lower(wallet_address) FROM account_payout_wallets WHERE account_id = ?
+UNION
+SELECT DISTINCT wallet_key FROM account_wallet_links WHERE account_id = ?`, accountID, accountID, accountID)
 	if err != nil {
 		return nil, fmt.Errorf("affiliate: query account wallets: %w", err)
 	}
@@ -839,12 +851,14 @@ SELECT referrer_account_id, referral_code, blocked_reason, first_deposit_bonus_g
 }
 
 func blockAttributionTx(ctx context.Context, conn *sql.Conn, referredAccountID, reason string) error {
-	if _, err := conn.ExecContext(ctx, `
+	res, err := conn.ExecContext(ctx, `
 UPDATE affiliate_attributions
    SET blocked_reason = ?
- WHERE referred_account_id = ? AND blocked_reason = ''`, reason, referredAccountID); err != nil {
+ WHERE referred_account_id = ? AND blocked_reason = ''`, reason, referredAccountID)
+	if err != nil {
 		return fmt.Errorf("affiliate: block attribution: %w", err)
 	}
+	newlyBlocked, _ := res.RowsAffected()
 	if _, err := conn.ExecContext(ctx, `
 UPDATE affiliate_ledger
    SET status = 'void',
@@ -862,6 +876,32 @@ UPDATE affiliate_ledger
    AND status = 'available'
    AND settled_credits > 0`, reason, referredAccountID); err != nil {
 		return fmt.Errorf("affiliate: clamp partially settled ledger: %w", err)
+	}
+	if newlyBlocked > 0 {
+		var grantedBonus int64
+		bonusErr := conn.QueryRowContext(ctx, `
+SELECT COALESCE((SELECT amount_credits FROM promo_credit_events WHERE account_id = ? AND idempotency_key = ?), 0)`,
+			referredAccountID, "ref_first_deposit:"+referredAccountID).Scan(&grantedBonus)
+		if bonusErr != nil {
+			return fmt.Errorf("affiliate: lookup referral deposit bonus: %w", bonusErr)
+		}
+		if grantedBonus > 0 {
+			bal, balErr := promoBalance(ctx, conn, referredAccountID)
+			if balErr != nil {
+				return balErr
+			}
+			clawback := min(grantedBonus, bal.Available())
+			if clawback > 0 {
+				if _, err := conn.ExecContext(ctx, `
+UPDATE promo_credit_balances
+   SET granted_credits = granted_credits - ?
+ WHERE account_id = ?
+   AND granted_credits >= spent_credits + ?`,
+					clawback, referredAccountID, clawback); err != nil {
+					return fmt.Errorf("affiliate: clawback unspent referral bonus: %w", err)
+				}
+			}
+		}
 	}
 	return nil
 }
@@ -1456,6 +1496,9 @@ func (s *Store) BindAccountPayoutWallet(ctx context.Context, accountID string, g
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
+	if err := s.ensureAffiliateTables(ctx); err != nil {
+		return AccountPayoutWallet{}, err
+	}
 	stamp := now.UTC().Format(time.RFC3339Nano)
 	var out AccountPayoutWallet
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
@@ -1474,6 +1517,9 @@ ON CONFLICT(account_id) DO UPDATE SET
     bound_at_utc = excluded.bound_at_utc`,
 			accountID, canonicalWallet, nonce, sigHex, digestHex, stamp); err != nil {
 			return fmt.Errorf("payout: bind account wallet: %w", err)
+		}
+		if err := upsertAccountWalletLinkTx(ctx, conn, accountID, "evm", canonicalWallet, strings.ToLower(canonicalWallet), now); err != nil {
+			return err
 		}
 		if err := reconcileAccountSelfReferralsTx(ctx, conn, accountID); err != nil {
 			return err

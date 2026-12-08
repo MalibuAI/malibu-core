@@ -7921,6 +7921,12 @@ var gatewayEmittedErrorCodes = []string{
 	"allowance_exhausted", "routed_backend_error", "unsupported_media",
 	"demo_forbidden", "wallet_session_forbidden", "identity_lookup_failed",
 	"affiliate_upstream_error", "upstream_error", "rate_limited",
+	"invalid_wallet_chain", "invalid_wallet_address", "invalid_wallet_domain",
+	"challenge_generation_failed", "challenge_format_failed", "wallet_challenge_rate_limited",
+	"challenge_store_failed", "invalid_challenge", "challenge_lookup_failed",
+	"challenge_reused", "challenge_expired", "challenge_mismatch",
+	"challenge_message_mismatch", "invalid_signature", "api_key_generation_failed",
+	"wallet_login_failed", "invalid_json",
 }
 
 // TestGatewayErrorCodeCompleteness closes L-R2-2 (round-2 3-lane re-audit):

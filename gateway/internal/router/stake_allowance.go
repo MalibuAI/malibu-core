@@ -161,7 +161,9 @@ func setAllowanceRequestHeaders(h http.Header, model, day string, inputUpperBoun
 // SPEC-050 leaves it charged to the paid quota (SPEC-050-R014).
 func (s *Server) reserveAllowanceOnly(ctx context.Context, subject *usageSubject, req storage.ReservationRequest) (storage.QuotaDecision, error, bool) {
 	if !s.allowanceActive(ctx, subject.AccountID, req.WindowDate) && !s.allowanceActive(ctx, subject.AccountID, prepaidMarker) {
-		return storage.QuotaDecision{}, nil, false
+		if !subject.PrepaidAccount || !s.probePrepaidBalanceAndNote(ctx, subject.AccountID) {
+			return storage.QuotaDecision{}, nil, false
+		}
 	}
 	req.AllowanceOnly = true
 	decision, err := s.store.ReserveQuota(ctx, req)

@@ -89,26 +89,30 @@ SELECT COALESCE(SUM(MAX(rh.bound_credits - COALESCE(pch.bound_credits, 0), 0)), 
  WHERE rh.account_id = ? AND rh.funding = 'prepaid' AND rh.status = 'active'`, account).Scan(&routedUSDCHeld)
 
 	affStatus := "none"
-	_ = store.db.QueryRowContext(ctx, `SELECT status FROM affiliate_ledger WHERE referrer_account_id = ? ORDER BY id DESC LIMIT 1`, account).Scan(&affStatus)
+	_ = store.db.QueryRowContext(ctx, `SELECT status FROM affiliate_ledger WHERE referrer_account_id = ? OR referred_account_id = ? ORDER BY id DESC LIMIT 1`, account, account).Scan(&affStatus)
+
+	var blockedCnt int
+	_ = store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM affiliate_attributions WHERE (referrer_account_id = ? OR referred_account_id = ?) AND blocked_reason != ''`, account, account).Scan(&blockedCnt)
 
 	bal, err := store.PrepaidBalanceFor(ctx, account)
 	if err != nil {
 		t.Fatalf("PrepaidBalanceFor: %v", err)
 	}
 	return map[string]any{
-		"payment_status":        payStatus,
-		"deposit_intent_status": intentStatus,
-		"fleet_hold_status":     fleetHoldStatus,
-		"routed_hold_status":    routedHoldStatus,
-		"paid_units":            int(bal.PaidCredits / unitCredits),
-		"fleet_usdc_held":       int(fleetUSDCHeld / unitCredits),
-		"routed_usdc_held":      int(routedUSDCHeld / unitCredits),
-		"spent_units":           int(bal.SpentCredits / unitCredits),
-		"promo_granted":         int(bal.PromoGranted / unitCredits),
-		"fleet_promo_held":      int(fleetPromoHeld / unitCredits),
-		"routed_promo_held":     int(routedPromoHeld / unitCredits),
-		"promo_spent":           int(bal.PromoSpent / unitCredits),
-		"affiliate_status":      affStatus,
+		"payment_status":         payStatus,
+		"deposit_intent_status":  intentStatus,
+		"fleet_hold_status":      fleetHoldStatus,
+		"routed_hold_status":     routedHoldStatus,
+		"paid_units":             int(bal.PaidCredits / unitCredits),
+		"fleet_usdc_held":        int(fleetUSDCHeld / unitCredits),
+		"routed_usdc_held":       int(routedUSDCHeld / unitCredits),
+		"spent_units":            int(bal.SpentCredits / unitCredits),
+		"promo_granted":          int(bal.PromoGranted / unitCredits),
+		"fleet_promo_held":       int(fleetPromoHeld / unitCredits),
+		"routed_promo_held":      int(routedPromoHeld / unitCredits),
+		"promo_spent":            int(bal.PromoSpent / unitCredits),
+		"affiliate_status":       affStatus,
+		"self_referral_detected": blockedCnt > 0,
 	}
 }
 
@@ -272,6 +276,81 @@ func TestGoldenDBTrace_BillingSettlement(t *testing.T) {
 		}
 		after = snapshotPrepaidBillingDB(t, store, payer, nonce, "", account, fleetReq, "", unit)
 		trace = append(trace, goldenBillingTraceStep{Action: "ChargeFleetSplitHold", Before: before, After: after})
+
+		verifyBillingGoldenTrace(t, "billing-settlement.spec.json", trace)
+	})
+
+	// Trace 3: Paid USDC spend accrues a pending affiliate commission, and matching
+	// EVM wallet synchronization atomically flags self-referral and voids it.
+	t.Run("SelfReferralWalletLink_BlocksAndVoids", func(t *testing.T) {
+		reqStore, store := newRequestAndBillingStores(t)
+		affCfg := store.AffiliateConfig()
+		affCfg.FirstDepositBonusBps = 0
+		store.SetAffiliateConfig(affCfg)
+
+		sharedWallet := "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed"
+		referrer := "acct_golden_selfref"
+		if err := store.SyncAccountWallet(ctx, referrer, "evm", sharedWallet, allowanceTestNow); err != nil {
+			t.Fatalf("SyncAccountWallet(referrer): %v", err)
+		}
+		refDash, err := store.GetAffiliateDashboard(ctx, referrer, 0, 20, allowanceTestNow)
+		if err != nil {
+			t.Fatalf("GetAffiliateDashboard(referrer): %v", err)
+		}
+
+		account := "acct_golden_selfbuyer"
+		if _, created, err := store.AttributeReferral(ctx, account, 0, refDash.Code, allowanceTestNow, "wallet_auth", allowanceTestNow); err != nil || !created {
+			t.Fatalf("AttributeReferral: created=%v err=%v", created, err)
+		}
+		payer := "0x1111111111111111111111111111111111111199"
+		nonce := "golden-selfref-nonce-1"
+		fleetReq := "req_golden_selfref_1"
+		var trace []goldenBillingTraceStep
+
+		before := snapshotPrepaidBillingDB(t, store, payer, nonce, "", account, fleetReq, "", unit)
+		p := PrepaidPayment{Payer: payer, Nonce: nonce, AccountID: account, PayTo: "0xpayto", AmountCredits: 2 * unit, FromBlock: 10, ValidBefore: 20}
+		if _, err := store.BeginPrepaidPayment(ctx, p, allowanceTestNow); err != nil {
+			t.Fatalf("BeginPrepaidPayment: %v", err)
+		}
+		after := snapshotPrepaidBillingDB(t, store, payer, nonce, "", account, fleetReq, "", unit)
+		trace = append(trace, goldenBillingTraceStep{Action: "BeginPrepaidPayment", Before: before, After: after})
+
+		before = after
+		if err := store.CreditPrepaidPayment(ctx, payer, nonce, "0xgoldenselftx", allowanceTestNow); err != nil {
+			t.Fatalf("CreditPrepaidPayment: %v", err)
+		}
+		after = snapshotPrepaidBillingDB(t, store, payer, nonce, "", account, fleetReq, "", unit)
+		trace = append(trace, goldenBillingTraceStep{Action: "CreditPrepaidPayment", Before: before, After: after})
+
+		before = after
+		dec, err := store.AdmitPrepaid(ctx, account, fleetReq, "model-a", unit, true, allowanceTestNow)
+		if err != nil || !dec.Held {
+			t.Fatalf("AdmitPrepaid(prepaid): dec=%+v err=%v", dec, err)
+		}
+		after = snapshotPrepaidBillingDB(t, store, payer, nonce, "", account, fleetReq, "", unit)
+		trace = append(trace, goldenBillingTraceStep{Action: "AdmitFleetPrepaidHold", Before: before, After: after})
+
+		before = after
+		if err := store.ClosePrepaidHold(ctx, account, fleetReq, allowanceTestNow.Add(time.Second)); err != nil {
+			t.Fatalf("ClosePrepaidHold: %v", err)
+		}
+		after = snapshotPrepaidBillingDB(t, store, payer, nonce, "", account, fleetReq, "", unit)
+		trace = append(trace, goldenBillingTraceStep{Action: "CloseFleetHold", Before: before, After: after})
+
+		before = after
+		writeAllowanceAttempt(t, reqStore, store, account, fleetReq, "coord_selfref_1", 0, "provider-a")
+		if _, err := store.ChargePrepaidHolds(ctx, allowanceTestNow.Add(2*time.Minute), time.Hour); err != nil {
+			t.Fatalf("ChargePrepaidHolds: %v", err)
+		}
+		after = snapshotPrepaidBillingDB(t, store, payer, nonce, "", account, fleetReq, "", unit)
+		trace = append(trace, goldenBillingTraceStep{Action: "ChargeFleetPrepaidHoldAccruingCommission", Before: before, After: after})
+
+		before = after
+		if err := store.SyncAccountWallet(ctx, account, "evm", sharedWallet, allowanceTestNow.Add(3*time.Minute)); err != nil {
+			t.Fatalf("SyncAccountWallet(buyer selfref): %v", err)
+		}
+		after = snapshotPrepaidBillingDB(t, store, payer, nonce, "", account, fleetReq, "", unit)
+		trace = append(trace, goldenBillingTraceStep{Action: "DetectSelfReferralWalletLinkVoidsPending", Before: before, After: after})
 
 		verifyBillingGoldenTrace(t, "billing-settlement.spec.json", trace)
 	})

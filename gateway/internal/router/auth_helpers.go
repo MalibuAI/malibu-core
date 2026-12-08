@@ -113,14 +113,40 @@ func (s *Server) isWholesaleAccount(accountID string) bool {
 	return false
 }
 
-func (s *Server) dailyQuotaForAccount(ctx context.Context, accountID string) int64 {
+func (s *Server) resolveQuotaAndBillingClass(ctx context.Context, accountID, knownQuotaClass string) (int64, string, error) {
 	if s.isWholesaleAccount(accountID) {
-		return wholesaleAccountDailyQuota
+		return wholesaleAccountDailyQuota, "wholesale_postpaid", nil
 	}
-	if isPrepaidAccount(accountID) {
+	if isPrepaidAccount(accountID) || strings.EqualFold(knownQuotaClass, "prepaid") {
+		return 0, "prepaid", nil
+	}
+	if knownQuotaClass != "" {
+		return s.effectiveAccountDailyQuota(ctx), "donation", nil
+	}
+	if s.readOnlyStore != nil || s.store != nil {
+		acct, err := s.readStore().LookupAccount(ctx, accountID)
+		switch {
+		case err == nil:
+			if strings.EqualFold(acct.QuotaClass, "prepaid") {
+				return 0, "prepaid", nil
+			}
+			return s.effectiveAccountDailyQuota(ctx), "donation", nil
+		case errors.Is(err, storage.ErrNotFound):
+			return s.effectiveAccountDailyQuota(ctx), "donation", nil
+		default:
+			// Fail closed on storage read failures so prepaid accounts never inherit free quota.
+			return 0, "", err
+		}
+	}
+	return s.effectiveAccountDailyQuota(ctx), "donation", nil
+}
+
+func (s *Server) dailyQuotaForAccount(ctx context.Context, accountID string) int64 {
+	limit, _, err := s.resolveQuotaAndBillingClass(ctx, accountID, "")
+	if err != nil {
 		return 0
 	}
-	return s.effectiveAccountDailyQuota(ctx)
+	return limit
 }
 
 func (s *Server) concurrencyLimitForAccount(accountID string) int {

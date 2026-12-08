@@ -88,6 +88,7 @@ type usageSubject struct {
 	// exhausted, so only the allowance may fund it.
 	AllowanceFunded   bool
 	AllowanceRequired bool
+	PrepaidAccount    bool
 }
 
 const (
@@ -290,8 +291,18 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", swarmErrCode, swarmErrMsg)
 		return
 	}
-	if s.isWholesaleAccount(subject.AccountID) || isPrepaidAccount(subject.AccountID) {
-		dailyQuota = s.dailyQuotaForAccount(r.Context(), subject.AccountID)
+	if !authn.Demo {
+		var knownQuotaClass string
+		if authn.Bearer != nil {
+			knownQuotaClass = authn.Bearer.QuotaClass
+		}
+		resolvedQuota, resolvedClass, qErr := s.resolveQuotaAndBillingClass(r.Context(), subject.AccountID, knownQuotaClass)
+		if qErr != nil {
+			writeError(w, http.StatusServiceUnavailable, "server_error", "storage_unavailable", "Could not load account quota class")
+			return
+		}
+		dailyQuota = resolvedQuota
+		subject.PrepaidAccount = resolvedClass == "prepaid"
 	}
 	// The encoded envelope needs base64 expansion and bounded clear metadata.
 	// Plaintext retains its original body limit below.

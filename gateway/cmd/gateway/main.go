@@ -436,6 +436,15 @@ func runOAuthStatePruner(ctx context.Context, store oauthStatePruner, interval t
 		} else if deleted > 0 {
 			slog.Info("expired oauth handoffs pruned", "count", deleted)
 		}
+		if walletPruner, ok := store.(interface {
+			PruneExpiredWalletAuthChallenges(context.Context, time.Time) (int64, error)
+		}); ok {
+			if deleted, err := walletPruner.PruneExpiredWalletAuthChallenges(ctx, now); err != nil {
+				slog.Warn("wallet auth challenge prune failed", "error", err)
+			} else if deleted > 0 {
+				slog.Info("expired wallet auth challenges pruned", "count", deleted)
+			}
+		}
 	}
 	prune()
 	ticker := time.NewTicker(interval)

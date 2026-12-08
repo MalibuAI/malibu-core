@@ -1,13 +1,78 @@
 package integration
 
 import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
+	"math/big"
 	"net/http"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/decred/dcrd/dcrec/secp256k1/v4"
+	dcrecdsa "github.com/decred/dcrd/dcrec/secp256k1/v4/ecdsa"
+	"golang.org/x/crypto/sha3"
 )
+
+func encodeGoldenBase58(input []byte) string {
+	const alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+	num := new(big.Int).SetBytes(input)
+	base := big.NewInt(58)
+	zero := big.NewInt(0)
+	mod := new(big.Int)
+	var chars []byte
+	for num.Cmp(zero) > 0 {
+		num.DivMod(num, base, mod)
+		chars = append(chars, alphabet[mod.Int64()])
+	}
+	for _, b := range input {
+		if b != 0 {
+			break
+		}
+		chars = append(chars, '1')
+	}
+	for i, j := 0, len(chars)-1; i < j; i, j = i+1, j-1 {
+		chars[i], chars[j] = chars[j], chars[i]
+	}
+	return string(chars)
+}
+
+func signGoldenEVM(t *testing.T, priv *secp256k1.PrivateKey, msg string) (addrHex, sigHex string) {
+	t.Helper()
+	uncompressed := priv.PubKey().SerializeUncompressed()
+	ah := sha3.NewLegacyKeccak256()
+	_, _ = ah.Write(uncompressed[1:])
+	addrBytes := ah.Sum(nil)[12:32]
+	lower := hex.EncodeToString(addrBytes)
+	addrHex = "0x" + lower
+
+	prefix := "\x19Ethereum Signed Message:\n" + strconv.Itoa(len(msg))
+	mh := sha3.NewLegacyKeccak256()
+	_, _ = mh.Write([]byte(prefix))
+	_, _ = mh.Write([]byte(msg))
+	compact := dcrecdsa.SignCompact(priv, mh.Sum(nil), false)
+	rsv := make([]byte, 65)
+	copy(rsv[:64], compact[1:65])
+	rsv[64] = compact[0]
+	return addrHex, "0x" + hex.EncodeToString(rsv)
+}
+
+func postUnauthJSON(t *testing.T, baseURL, path, body string) (int, []byte) {
+	t.Helper()
+	resp, err := http.Post(baseURL+path, "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatalf("POST %s: %v", path, err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, raw
+}
 
 // TestGoldenPath_BuyerAuth_SeededDB verifies the buyer-auth golden path end-to-end
 // on a seeded gateway SQLite DB: demo session -> API key rotation -> old key
@@ -67,6 +132,148 @@ func TestGoldenPath_BuyerAuth_SeededDB(t *testing.T) {
 	}, "")
 	if status != http.StatusForbidden {
 		t.Fatalf("revoked key status=%d, want 403", status)
+	}
+
+	// 6. Solana SIWS sign-in -> zero free daily quota -> unfunded 429 refusal -> replay rejected -> Starter affiliate link ready.
+	solPub, solPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("ed25519.GenerateKey: %v", err)
+	}
+	solAddr := encodeGoldenBase58(solPub)
+	status, body = postUnauthJSON(t, s.gatewayBaseURL, "/v1/auth/wallet/challenge", fmt.Sprintf(`{"chain":"solana","address":%q}`, solAddr))
+	if status != http.StatusOK {
+		t.Fatalf("solana wallet challenge status=%d body=%s", status, string(body))
+	}
+	var solCh struct {
+		Nonce   string `json:"nonce"`
+		Message string `json:"message"`
+	}
+	if err := json.Unmarshal(body, &solCh); err != nil || solCh.Nonce == "" || solCh.Message == "" {
+		t.Fatalf("decode solana challenge: err=%v body=%s", err, string(body))
+	}
+	solSig := base64.StdEncoding.EncodeToString(ed25519.Sign(solPriv, []byte(solCh.Message)))
+	solVerifyReq, _ := json.Marshal(map[string]string{
+		"chain":     "solana",
+		"address":   solAddr,
+		"nonce":     solCh.Nonce,
+		"signature": solSig,
+		"message":   solCh.Message,
+	})
+	status, body = postUnauthJSON(t, s.gatewayBaseURL, "/v1/auth/wallet/verify", string(solVerifyReq))
+	if status != http.StatusOK {
+		t.Fatalf("solana wallet verify status=%d body=%s", status, string(body))
+	}
+	var solLogin struct {
+		APIKey           string `json:"api_key"`
+		AccountID        string `json:"account_id"`
+		DailyTokensLimit int64  `json:"daily_tokens_limit"`
+		BillingClass     string `json:"billing_class"`
+		ReferralCode     string `json:"referral_code"`
+		ShareURL         string `json:"share_url"`
+	}
+	if err := json.Unmarshal(body, &solLogin); err != nil {
+		t.Fatalf("decode solana verify: %v body=%s", err, string(body))
+	}
+	if !strings.HasPrefix(solLogin.APIKey, "mp_") || solLogin.DailyTokensLimit != 0 || solLogin.BillingClass != "prepaid" || solLogin.ReferralCode == "" || solLogin.ShareURL == "" {
+		t.Fatalf("unexpected solana login payload: %+v body=%s", solLogin, string(body))
+	}
+
+	// Single-use nonce replay must fail closed.
+	replayStatus, replayBody := postUnauthJSON(t, s.gatewayBaseURL, "/v1/auth/wallet/verify", string(solVerifyReq))
+	if replayStatus != http.StatusUnauthorized || !strings.Contains(string(replayBody), "challenge_reused") {
+		t.Fatalf("expected 401 challenge_reused on replay, got %d body=%s", replayStatus, string(replayBody))
+	}
+
+	solHdr := map[string]string{"Authorization": "Bearer " + solLogin.APIKey}
+	status, _, body = s.jsonRequest(http.MethodGet, "/v1/usage", solHdr, "")
+	if status != http.StatusOK || !strings.Contains(string(body), `"daily_tokens_limit":0`) || !strings.Contains(string(body), `"billing_class":"prepaid"`) {
+		t.Fatalf("wallet /v1/usage status=%d body=%s", status, string(body))
+	}
+	status, _, body = s.chatRequest(solHdr, `{"model":"llama-3.2-3b-instruct","max_tokens":16,"messages":[{"role":"user","content":"unpaid test"}]}`)
+	if status != http.StatusTooManyRequests || !strings.Contains(string(body), "quota_exhausted") {
+		t.Fatalf("unfunded wallet chat status=%d body=%s, want 429 quota_exhausted", status, string(body))
+	}
+
+	// Self-referral via caller's own code fails closed.
+	selfAttrStatus, _, selfAttrBody := s.jsonRequest(http.MethodPost, "/v1/affiliate/attribute", solHdr, fmt.Sprintf(`{"code":%q,"source":"wallet_auth"}`, solLogin.ReferralCode))
+	if selfAttrStatus != http.StatusForbidden || !strings.Contains(string(selfAttrBody), "self_referral") {
+		t.Fatalf("expected 403 self_referral on own code, got %d body=%s", selfAttrStatus, string(selfAttrBody))
+	}
+
+	// 7. EVM SIWE sign-in with ?ref=<solLogin.ReferralCode> -> referral attribution + funded Base USDC inference.
+	evmPriv, err := secp256k1.GeneratePrivateKey()
+	if err != nil {
+		t.Fatalf("secp256k1.GeneratePrivateKey: %v", err)
+	}
+	evmLowerAddr, _ := signGoldenEVM(t, evmPriv, "probe")
+	status, body = postUnauthJSON(t, s.gatewayBaseURL, "/v1/auth/wallet/challenge", fmt.Sprintf(`{"chain":"evm","address":%q}`, evmLowerAddr))
+	if status != http.StatusOK {
+		t.Fatalf("evm wallet challenge status=%d body=%s", status, string(body))
+	}
+	var evmCh struct {
+		Address string `json:"address"`
+		ChainID int    `json:"chain_id"`
+		Nonce   string `json:"nonce"`
+		Message string `json:"message"`
+	}
+	if err := json.Unmarshal(body, &evmCh); err != nil || evmCh.ChainID != 8453 || !strings.EqualFold(evmCh.Address, evmLowerAddr) {
+		t.Fatalf("unexpected evm challenge: err=%v body=%s", err, string(body))
+	}
+	_, evmSig := signGoldenEVM(t, evmPriv, evmCh.Message)
+	evmVerifyReq, _ := json.Marshal(map[string]string{
+		"chain":     "evm",
+		"address":   evmCh.Address,
+		"nonce":     evmCh.Nonce,
+		"signature": evmSig,
+		"message":   evmCh.Message,
+		"ref":       solLogin.ReferralCode,
+	})
+	status, body = postUnauthJSON(t, s.gatewayBaseURL, "/v1/auth/wallet/verify", string(evmVerifyReq))
+	if status != http.StatusOK {
+		t.Fatalf("evm wallet verify status=%d body=%s", status, string(body))
+	}
+	var evmLogin struct {
+		APIKey           string `json:"api_key"`
+		AccountID        string `json:"account_id"`
+		DailyTokensLimit int64  `json:"daily_tokens_limit"`
+		BillingClass     string `json:"billing_class"`
+	}
+	_ = json.Unmarshal(body, &evmLogin)
+	if !strings.HasPrefix(evmLogin.APIKey, "mp_") || evmLogin.DailyTokensLimit != 0 || evmLogin.BillingClass != "prepaid" {
+		t.Fatalf("unexpected evm login response: %+v", evmLogin)
+	}
+
+	// Verify Solana referrer dashboard now counts the EVM wallet referral signup, and payout summary works for EVM wallet account.
+	status, _, body = s.jsonRequest(http.MethodGet, "/v1/affiliate/me", solHdr, "")
+	if status != http.StatusOK || !strings.Contains(string(body), `"signups":1`) {
+		t.Fatalf("expected Solana referrer signups=1 after EVM referral login, got status=%d body=%s", status, string(body))
+	}
+	evmHdr := map[string]string{"Authorization": "Bearer " + evmLogin.APIKey}
+	status, _, body = s.jsonRequest(http.MethodGet, "/v1/payout/summary", evmHdr, "")
+	if status != http.StatusOK {
+		t.Fatalf("EVM wallet /v1/payout/summary status=%d body=%s", status, string(body))
+	}
+
+	// Seed coordinator prepaid balance for EVM wallet account -> /v1/balance activates paid chat -> /v1/chat/completions succeeds.
+	coord := s.openCoordDB()
+	defer coord.Close()
+	for attempt := 0; ; attempt++ {
+		_, err := coord.Exec(`INSERT INTO prepaid_balances (account_id, paid_credits) VALUES (?, 5000000)`, evmLogin.AccountID)
+		if err == nil {
+			break
+		}
+		if attempt == 40 || !strings.Contains(err.Error(), "locked") {
+			t.Fatalf("seed wallet prepaid_balances: %v", err)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	status, _, body = s.jsonRequest(http.MethodGet, "/v1/balance", evmHdr, "")
+	if status != http.StatusOK {
+		t.Fatalf("funded wallet /v1/balance status=%d body=%s", status, string(body))
+	}
+	status, _, body = s.chatRequest(evmHdr, `{"model":"llama-3.2-3b-instruct","max_tokens":16,"messages":[{"role":"user","content":"paid wallet test"}]}`)
+	if status != http.StatusOK {
+		t.Fatalf("funded wallet paid chat status=%d body=%s", status, string(body))
 	}
 }
 

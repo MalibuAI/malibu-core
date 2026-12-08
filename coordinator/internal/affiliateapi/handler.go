@@ -26,8 +26,10 @@ const (
 	// PayoutAccountPrefix mounts internal Base USDC withdrawal endpoints.
 	PayoutAccountPrefix = "/internal/payout-account/"
 
-	AccountIDHeader    = "X-MacProvider-Affiliate-Account-ID"
-	GitHubUserIDHeader = "X-MacProvider-GitHub-User-ID"
+	AccountIDHeader     = "X-MacProvider-Affiliate-Account-ID"
+	GitHubUserIDHeader  = "X-MacProvider-GitHub-User-ID"
+	WalletChainHeader   = "X-MacProvider-Internal-Wallet-Chain"
+	WalletAddressHeader = "X-MacProvider-Internal-Wallet-Address"
 )
 
 var (
@@ -112,6 +114,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if !ok {
 			return
 		}
+		if !h.syncWalletIdentityHeader(w, r, accountID) {
+			return
+		}
 		switch route := strings.TrimPrefix(r.URL.Path, AffiliatePrefix); {
 		case route == "attribute" && r.Method == http.MethodPost:
 			h.handleAttribute(w, r, accountID, ghID)
@@ -127,6 +132,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case strings.HasPrefix(r.URL.Path, PayoutAccountPrefix):
 		accountID, ghID, ok := parseIdentityHeaders(w, r)
 		if !ok {
+			return
+		}
+		if !h.syncWalletIdentityHeader(w, r, accountID) {
 			return
 		}
 		switch route := strings.TrimPrefix(r.URL.Path, PayoutAccountPrefix); {
@@ -161,6 +169,28 @@ func parseIdentityHeaders(w http.ResponseWriter, r *http.Request) (accountID str
 		githubUserID = id
 	}
 	return accts[0], githubUserID, true
+}
+
+func (h *Handler) syncWalletIdentityHeader(w http.ResponseWriter, r *http.Request, accountID string) bool {
+	chain := strings.ToLower(strings.TrimSpace(r.Header.Get(WalletChainHeader)))
+	addr := strings.TrimSpace(r.Header.Get(WalletAddressHeader))
+	if chain == "" && addr == "" {
+		return true
+	}
+	if chain == "" || addr == "" {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_wallet_identity", "Both wallet chain and address headers are required")
+		return false
+	}
+	canonicalAddr, _, err := billing.CanonicalizeWalletLink(chain, addr)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_wallet_identity", "Invalid wallet identity header")
+		return false
+	}
+	if err := h.deps.Store.SyncAccountWallet(r.Context(), accountID, chain, canonicalAddr, h.deps.Now()); err != nil {
+		writeError(w, http.StatusInternalServerError, "server_error", "wallet_sync_failed", "Could not sync wallet identity")
+		return false
+	}
+	return true
 }
 
 func (h *Handler) handleClick(w http.ResponseWriter, r *http.Request) {

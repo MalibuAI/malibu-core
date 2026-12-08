@@ -5,10 +5,13 @@
   "description": "Models single-use OAuth state/handoff consumption, atomic signup account+identity creation, active/blocked account status, and idempotent API key mint/rotate/revoke monotonicity; ConsumeOAuthHandoff optionally forwards 90-day first-touch referral attribution best-effort without mutating OAuth/API-key atomicity, and stateless HMAC mp_demo_session cookie binding fails closed without mutating SQLite state.",
   "db_state_mapping": {
     "account_status": "gateway.sqlite:accounts.status",
+    "quota_class": "gateway.sqlite:accounts.quota_class (none | default | prepaid)",
     "handoff_status": "gateway.sqlite:oauth_handoffs (none | pending | consumed | expired)",
     "active_keys": "COUNT(*) FROM api_keys WHERE status='active'",
     "revoked_keys": "COUNT(*) FROM api_keys WHERE status='revoked'",
-    "handoff_consumptions": "total times oauth_handoffs row transitioned consumed_at '' -> now"
+    "handoff_consumptions": "total times oauth_handoffs row transitioned consumed_at '' -> now",
+    "wallet_challenge_status": "gateway.sqlite:wallet_auth_challenges (none | pending | consumed | expired)",
+    "wallet_challenge_consumptions": "total times wallet_auth_challenges row transitioned consumed_at '' -> now"
   },
   "variables": {
     "account_status": [
@@ -36,6 +39,22 @@
       0,
       1,
       2
+    ],
+    "wallet_challenge_status": [
+      "none",
+      "pending",
+      "consumed",
+      "expired"
+    ],
+    "wallet_challenge_consumptions": [
+      0,
+      1,
+      2
+    ],
+    "quota_class": [
+      "none",
+      "default",
+      "prepaid"
     ]
   },
   "initial": {
@@ -43,7 +62,10 @@
     "handoff_status": "none",
     "active_keys": 0,
     "revoked_keys": 0,
-    "handoff_consumptions": 0
+    "handoff_consumptions": 0,
+    "wallet_challenge_status": "none",
+    "wallet_challenge_consumptions": 0,
+    "quota_class": "none"
   },
   "actions": [
     {
@@ -51,7 +73,8 @@
       "guard": "account_status == 'none' and handoff_status == 'none'",
       "updates": {
         "account_status": "'active'",
-        "handoff_status": "'pending'"
+        "handoff_status": "'pending'",
+        "quota_class": "'default'"
       }
     },
     {
@@ -68,6 +91,40 @@
         "handoff_status": "'consumed'",
         "active_keys": "active_keys + 1",
         "handoff_consumptions": "handoff_consumptions + 1"
+      }
+    },
+    {
+      "name": "IssueWalletChallenge",
+      "guard": "wallet_challenge_status == 'none'",
+      "updates": {
+        "wallet_challenge_status": "'pending'"
+      }
+    },
+    {
+      "name": "ExpireWalletChallenge",
+      "guard": "wallet_challenge_status == 'pending'",
+      "updates": {
+        "wallet_challenge_status": "'expired'"
+      }
+    },
+    {
+      "name": "WalletLoginCreatePrepaidAccount",
+      "guard": "wallet_challenge_status == 'pending' and account_status == 'none' and active_keys < 2",
+      "updates": {
+        "wallet_challenge_status": "'consumed'",
+        "wallet_challenge_consumptions": "wallet_challenge_consumptions + 1",
+        "account_status": "'active'",
+        "quota_class": "'prepaid'",
+        "active_keys": "active_keys + 1"
+      }
+    },
+    {
+      "name": "WalletLoginReuseAccount",
+      "guard": "wallet_challenge_status == 'pending' and account_status == 'active' and active_keys < 2",
+      "updates": {
+        "wallet_challenge_status": "'consumed'",
+        "wallet_challenge_consumptions": "wallet_challenge_consumptions + 1",
+        "active_keys": "active_keys + 1"
       }
     },
     {
@@ -105,6 +162,16 @@
       "description": "A consumed handoff always belongs to a created account."
     },
     {
+      "name": "WalletChallengeConsumedAtMostOnce",
+      "expr": "wallet_challenge_consumptions <= 1",
+      "description": "A wallet sign-in challenge nonce can never be consumed more than once."
+    },
+    {
+      "name": "ConsumedWalletChallengeRequiresAccountAndQuota",
+      "expr": "wallet_challenge_status != 'consumed' or (account_status != 'none' and quota_class != 'none')",
+      "description": "A consumed wallet sign-in challenge always binds to an account whose quota class is initialized (wallet-only logins start in prepaid / zero free daily quota)."
+    },
+    {
       "name": "NoActiveKeysWithoutAccount",
       "expr": "active_keys == 0 or account_status != 'none'",
       "description": "API keys cannot exist without an owning account."
@@ -116,9 +183,9 @@
     }
   ],
   "terminal_states": [
-    "account_status == 'blocked' and active_keys == 0",
-    "account_status == 'blocked' and revoked_keys == 2",
-    "account_status == 'active' and handoff_status in ['expired', 'consumed'] and active_keys == 0",
-    "account_status == 'active' and handoff_status in ['expired', 'consumed'] and revoked_keys == 2"
+    "account_status == 'blocked' and active_keys == 0 and handoff_status in ['none', 'expired', 'consumed'] and wallet_challenge_status in ['expired', 'consumed']",
+    "account_status == 'blocked' and revoked_keys == 2 and handoff_status in ['none', 'expired', 'consumed'] and wallet_challenge_status in ['expired', 'consumed']",
+    "account_status == 'active' and handoff_status in ['none', 'expired', 'consumed'] and wallet_challenge_status in ['expired', 'consumed'] and active_keys == 0",
+    "account_status == 'active' and handoff_status in ['none', 'expired', 'consumed'] and wallet_challenge_status in ['expired', 'consumed'] and revoked_keys == 2"
   ]
 }

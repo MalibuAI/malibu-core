@@ -16,7 +16,8 @@
     "fleet_promo_held": "promo_credit_holds active/closed held promo units (source_type='fleet')",
     "routed_promo_held": "promo_credit_holds active held promo units (source_type='routed')",
     "promo_spent": "billing.sqlite:promo_credit_balances.spent_credits (normalized promo units)",
-    "affiliate_status": "billing.sqlite:affiliate_ledger.status (none | pending | available | converted | void)"
+    "affiliate_status": "billing.sqlite:affiliate_ledger.status (none | pending | available | converted | void)",
+    "self_referral_detected": "billing.sqlite:affiliate_attributions.blocked_reason != '' via account_wallet_links or account_payout_wallets"
   },
   "variables": {
     "payment_status": ["none", "pending", "credited", "expired"],
@@ -31,7 +32,8 @@
     "fleet_promo_held": [0, 1],
     "routed_promo_held": [0, 1],
     "promo_spent": [0, 1, 2],
-    "affiliate_status": ["none", "pending", "available", "converted", "void"]
+    "affiliate_status": ["none", "pending", "available", "converted", "void"],
+    "self_referral_detected": [false, true]
   },
   "initial": {
     "payment_status": "none",
@@ -46,7 +48,8 @@
     "fleet_promo_held": 0,
     "routed_promo_held": 0,
     "promo_spent": 0,
-    "affiliate_status": "none"
+    "affiliate_status": "none",
+    "self_referral_detected": false
   },
   "actions": [
     {
@@ -189,6 +192,16 @@
       }
     },
     {
+      "name": "ChargeFleetPrepaidHoldAccruingCommission",
+      "guard": "fleet_hold_status == 'closed' and fleet_usdc_held == 1 and fleet_promo_held == 0 and affiliate_status == 'none' and not self_referral_detected",
+      "updates": {
+        "fleet_hold_status": "'charged'",
+        "fleet_usdc_held": "0",
+        "spent_units": "spent_units + 1",
+        "affiliate_status": "'pending'"
+      }
+    },
+    {
       "name": "ZeroChargeFleetPrepaidHold",
       "guard": "fleet_hold_status == 'closed' and fleet_usdc_held == 1 and fleet_promo_held == 0",
       "updates": {
@@ -287,16 +300,39 @@
     },
     {
       "name": "AccrueAffiliateCommission",
-      "guard": "affiliate_status == 'none' and spent_units >= 1",
+      "guard": "affiliate_status == 'none' and not self_referral_detected and spent_units >= 1",
       "updates": {
         "affiliate_status": "'pending'"
       }
     },
     {
       "name": "MatureAffiliateCommission",
-      "guard": "affiliate_status == 'pending'",
+      "guard": "affiliate_status == 'pending' and not self_referral_detected",
       "updates": {
         "affiliate_status": "'available'"
+      }
+    },
+    {
+      "name": "DetectSelfReferralWalletLink",
+      "guard": "not self_referral_detected and affiliate_status == 'none'",
+      "updates": {
+        "self_referral_detected": "True"
+      }
+    },
+    {
+      "name": "DetectSelfReferralWalletLinkVoidsPending",
+      "guard": "not self_referral_detected and affiliate_status == 'pending'",
+      "updates": {
+        "self_referral_detected": "True",
+        "affiliate_status": "'void'"
+      }
+    },
+    {
+      "name": "DetectSelfReferralWalletLinkVoidsAvailable",
+      "guard": "not self_referral_detected and affiliate_status == 'available'",
+      "updates": {
+        "self_referral_detected": "True",
+        "affiliate_status": "'void'"
       }
     },
     {
@@ -345,11 +381,16 @@
       "name": "AffiliateRequiresPaidSpend",
       "expr": "affiliate_status == 'none' or spent_units >= 1",
       "description": "Affiliate commissions accrue strictly on paid Base USDC spend and never on promo-only spend."
+    },
+    {
+      "name": "NoMaturationOnMatchingWalletSelfReferral",
+      "expr": "not self_referral_detected or affiliate_status in ['none', 'void', 'converted']",
+      "description": "Synchronized matching EVM or Solana wallet links block accrual and void unsettled affiliate commissions atomically."
     }
   ],
   "terminal_states": [
     "payment_status == 'expired' and fleet_hold_status in ['none', 'charged'] and routed_hold_status in ['none', 'charged'] and promo_spent == promo_granted",
     "deposit_intent_status == 'expired' and fleet_hold_status in ['none', 'charged'] and routed_hold_status in ['none', 'charged'] and promo_spent == promo_granted",
-    "(payment_status == 'credited' or deposit_intent_status == 'claimed') and spent_units == paid_units and fleet_hold_status in ['none', 'charged'] and routed_hold_status in ['none', 'charged'] and fleet_usdc_held == 0 and routed_usdc_held == 0 and fleet_promo_held == 0 and routed_promo_held == 0 and promo_spent == promo_granted and affiliate_status in ['converted', 'void']"
+    "(payment_status == 'credited' or deposit_intent_status == 'claimed') and spent_units == paid_units and fleet_hold_status in ['none', 'charged'] and routed_hold_status in ['none', 'charged'] and fleet_usdc_held == 0 and routed_usdc_held == 0 and fleet_promo_held == 0 and routed_promo_held == 0 and promo_spent == promo_granted and (affiliate_status in ['converted', 'void'] or (self_referral_detected and affiliate_status == 'none'))"
   ]
 }

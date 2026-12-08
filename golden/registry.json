@@ -42,7 +42,9 @@
         "POST /auth/api-keys/{key_id}/revoke",
         "POST /auth/wallet-sessions/challenges",
         "POST /auth/wallet-sessions",
-        "DELETE /auth/wallet-sessions/{session_id}"
+        "DELETE /auth/wallet-sessions/{session_id}",
+        "POST /v1/auth/wallet/challenge",
+        "POST /v1/auth/wallet/verify"
       ],
       "state_mutated": [
         "gateway.sqlite:oauth_states",
@@ -50,6 +52,7 @@
         "gateway.sqlite:accounts",
         "gateway.sqlite:api_keys",
         "gateway.sqlite:api_key_events",
+        "gateway.sqlite:wallet_auth_challenges",
         "gateway.sqlite:wallet_session_challenges",
         "gateway.sqlite:wallet_sessions"
       ],
@@ -58,10 +61,14 @@
         "gateway/internal/auth/keys.go",
         "gateway/internal/auth/oauth.go",
         "gateway/internal/auth/wallet.go",
+        "gateway/internal/auth/wallet_login.go",
         "gateway/internal/router/oauth.go",
+        "gateway/internal/router/wallet_auth.go",
         "gateway/internal/router/auth_helpers.go",
         "gateway/internal/router/wallet_sessions.go",
-        "gateway/internal/router/cors.go"
+        "gateway/internal/router/cors.go",
+        "gateway/internal/storage/wallet_login.go",
+        "gateway/internal/storage/sqlite/wallet_login.go"
       ],
       "formal_spec": "golden/specs/buyer-auth.spec.json",
       "broken_config": "golden/specs/buyer-auth.broken.json",
@@ -86,7 +93,10 @@
         "test/integration/golden_paths_e2e_test.go",
         "gateway/internal/storage/sqlite/golden_db_trace_test.go",
         "gateway/internal/storage/sqlite/golden_priority1_test.go",
-        "gateway/internal/auth/golden_fuzz_test.go"
+        "gateway/internal/storage/sqlite/wallet_login_test.go",
+        "gateway/internal/auth/golden_fuzz_test.go",
+        "gateway/internal/auth/wallet_login_test.go",
+        "gateway/internal/router/wallet_auth_test.go"
       ],
       "adrs": ["ADR-001", "ADR-002", "ADR-003", "ADR-004"]
     },
@@ -240,6 +250,7 @@
         "billing.sqlite:promo_credit_charges",
         "billing.sqlite:affiliate_profiles",
         "billing.sqlite:account_github_links",
+        "billing.sqlite:account_wallet_links",
         "billing.sqlite:affiliate_click_counts",
         "billing.sqlite:affiliate_attributions",
         "billing.sqlite:affiliate_ledger",
@@ -254,6 +265,7 @@
       ],
       "owner_files": [
         "coordinator/internal/billing/affiliate.go",
+        "coordinator/internal/billing/affiliate_wallet.go",
         "coordinator/internal/billing/formula.go",
         "coordinator/internal/billing/hotpath.go",
         "coordinator/internal/billing/prepaid.go",

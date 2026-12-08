@@ -246,7 +246,8 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 			var prepaidKnown int
 			if err := conn.QueryRowContext(ctx, `
 SELECT EXISTS(SELECT 1 FROM prepaid_balances WHERE account_id = ?1)
-    OR EXISTS(SELECT 1 FROM promo_credit_balances WHERE account_id = ?1)`, in.AccountID).Scan(&prepaidKnown); err != nil {
+    OR EXISTS(SELECT 1 FROM promo_credit_balances WHERE account_id = ?1)
+    OR EXISTS(SELECT 1 FROM account_wallet_links WHERE account_id = ?1)`, in.AccountID).Scan(&prepaidKnown); err != nil {
 				return fmt.Errorf("routed billing: prepaid lookup: %w", err)
 			}
 			switch {
@@ -270,7 +271,8 @@ SELECT EXISTS(SELECT 1 FROM prepaid_balances WHERE account_id = ?1)
 			var prepaidKnown int
 			if err := conn.QueryRowContext(ctx, `
 SELECT EXISTS(SELECT 1 FROM prepaid_balances WHERE account_id = ?1)
-    OR EXISTS(SELECT 1 FROM promo_credit_balances WHERE account_id = ?1)`, in.AccountID).Scan(&prepaidKnown); err != nil {
+    OR EXISTS(SELECT 1 FROM promo_credit_balances WHERE account_id = ?1)
+    OR EXISTS(SELECT 1 FROM account_wallet_links WHERE account_id = ?1)`, in.AccountID).Scan(&prepaidKnown); err != nil {
 				return fmt.Errorf("routed billing: prepaid lookup: %w", err)
 			}
 			if prepaidKnown == 0 {

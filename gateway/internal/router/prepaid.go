@@ -128,18 +128,12 @@ func (s *Server) handleBalance(w http.ResponseWriter, r *http.Request) {
 		unreachable()
 		return
 	}
-	var balance struct {
-		Paid          string `json:"paid"`
-		Available     string `json:"available"`
-		CreditBalance string `json:"credit_balance"`
-		Status        string `json:"status"`
-	}
-	if json.Unmarshal(payload, &balance) == nil &&
-		(strings.Trim(balance.Paid, "0.") != "" ||
-			strings.Trim(balance.Available, "0.") != "" ||
-			strings.Trim(balance.CreditBalance, "0.") != "" ||
-			balance.Status == "credited") {
+	if (route == "deposit-intent" || route == "deposit-tx") && resp.StatusCode/100 == 2 {
 		s.notePrepaid(r.Context(), validation.AccountID)
+	} else if hasPositivePrepaidBalance(payload) {
+		s.notePrepaid(r.Context(), validation.AccountID)
+	} else if route == "balance" && resp.StatusCode == http.StatusOK {
+		s.recordPrepaidZeroProbe(validation.AccountID, s.now().UTC())
 	}
 	for _, name := range []string{"PAYMENT-REQUIRED", "PAYMENT-RESPONSE"} {
 		if v := resp.Header.Get(name); v != "" {
@@ -152,13 +146,94 @@ func (s *Server) handleBalance(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(payload)
 }
 
+func hasPositivePrepaidBalance(payload []byte) bool {
+	var balance struct {
+		Paid          string `json:"paid"`
+		Available     string `json:"available"`
+		CreditBalance string `json:"credit_balance"`
+		Status        string `json:"status"`
+	}
+	if json.Unmarshal(payload, &balance) != nil {
+		return false
+	}
+	return strings.Trim(balance.Paid, "0.") != "" ||
+		strings.Trim(balance.Available, "0.") != "" ||
+		strings.Trim(balance.CreditBalance, "0.") != "" ||
+		balance.Status == "credited"
+}
+
+const prepaidZeroProbeCooldown = 5 * time.Second
+
 // notePrepaid lets the account's requests reach the coordinator once its free
 // quota is spent; the coordinator still decides whether the balance covers
 // them.
 func (s *Server) notePrepaid(ctx context.Context, accountID string) {
+	s.prepaidZeroProbeMu.Lock()
+	delete(s.prepaidZeroProbe, accountID)
+	s.prepaidZeroProbeMu.Unlock()
 	if !s.allowanceActive(ctx, accountID, prepaidMarker) {
 		s.noteAllowanceDay(accountID, prepaidMarker, true)
 	}
+}
+
+// probePrepaidBalanceAndNote checks coordinator /internal/prepaid/balance when
+// a prepaid account has no cached prepaid marker yet (e.g. after background
+// direct deposit confirmation or gateway restart), caching negative results
+// briefly so unpaid bursts stay local 429s.
+func (s *Server) probePrepaidBalanceAndNote(ctx context.Context, accountID string) bool {
+	if accountID == "" || strings.TrimSpace(s.coordinatorBuyerURL()) == "" || strings.TrimSpace(s.cfg.Coordinator.UpstreamCoordinatorBearer()) == "" {
+		return false
+	}
+	now := s.now().UTC()
+	s.prepaidZeroProbeMu.Lock()
+	if lastZero, ok := s.prepaidZeroProbe[accountID]; ok && now.Sub(lastZero) < prepaidZeroProbeCooldown {
+		s.prepaidZeroProbeMu.Unlock()
+		return false
+	}
+	s.prepaidZeroProbeMu.Unlock()
+
+	cctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	target := strings.TrimRight(s.coordinatorBuyerURL(), "/") + prepaidUpstreamPrefix + "balance"
+	upReq, err := newInternalUpstreamRequest(cctx, http.MethodGet, target, prepaidUpstreamPrefix, nil)
+	if err != nil {
+		return false
+	}
+	upReq.Header.Set("Authorization", "Bearer "+s.cfg.Coordinator.UpstreamCoordinatorBearer())
+	upReq.Header.Set(prepaidAccountHeader, accountID)
+	resp, err := s.client.Do(upReq)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+		return false
+	}
+	payload, err := io.ReadAll(io.LimitReader(resp.Body, stakeProxyMaxResult+1))
+	if err != nil || len(payload) > stakeProxyMaxResult {
+		return false
+	}
+	if hasPositivePrepaidBalance(payload) {
+		s.notePrepaid(ctx, accountID)
+		return true
+	}
+	s.recordPrepaidZeroProbe(accountID, now)
+	return false
+}
+
+func (s *Server) recordPrepaidZeroProbe(accountID string, now time.Time) {
+	if accountID == "" {
+		return
+	}
+	s.prepaidZeroProbeMu.Lock()
+	if s.prepaidZeroProbe == nil {
+		s.prepaidZeroProbe = make(map[string]time.Time)
+	} else if len(s.prepaidZeroProbe) >= 4096 {
+		clear(s.prepaidZeroProbe)
+	}
+	s.prepaidZeroProbe[accountID] = now
+	s.prepaidZeroProbeMu.Unlock()
 }
 
 // handlePrepaidAccount creates an account without a sign-in and returns its API

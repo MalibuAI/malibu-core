@@ -111,7 +111,8 @@
       "guard": "fleet_hold_status in ['none', 'charged'] and (promo_granted - promo_spent - fleet_promo_held - routed_promo_held) >= 1",
       "updates": {
         "fleet_hold_status": "'active'",
-        "fleet_promo_held": "1"
+        "fleet_promo_held": "1",
+        "loopback_receipt_state": "'none'"
       }
     },
     {
@@ -120,7 +121,8 @@
       "updates": {
         "fleet_hold_status": "'active'",
         "fleet_promo_held": "1",
-        "fleet_usdc_held": "1"
+        "fleet_usdc_held": "1",
+        "loopback_receipt_state": "'none'"
       }
     },
     {
@@ -128,7 +130,8 @@
       "guard": "fleet_hold_status in ['none', 'charged'] and (promo_granted - promo_spent - fleet_promo_held - routed_promo_held) == 0 and (paid_units - spent_units - fleet_usdc_held - routed_usdc_held) >= 1",
       "updates": {
         "fleet_hold_status": "'active'",
-        "fleet_usdc_held": "1"
+        "fleet_usdc_held": "1",
+        "loopback_receipt_state": "'none'"
       }
     },
     {
@@ -140,7 +143,7 @@
     },
     {
       "name": "ChargeFleetPromoHold",
-      "guard": "fleet_hold_status == 'closed' and fleet_promo_held == 1 and fleet_usdc_held == 0",
+      "guard": "fleet_hold_status == 'closed' and fleet_promo_held == 1 and fleet_usdc_held == 0 and loopback_receipt_state != 'quarantined'",
       "updates": {
         "fleet_hold_status": "'charged'",
         "fleet_promo_held": "0",
@@ -149,7 +152,7 @@
     },
     {
       "name": "ZeroChargeFleetPromoHold",
-      "guard": "fleet_hold_status == 'closed' and fleet_promo_held == 1 and fleet_usdc_held == 0",
+      "guard": "fleet_hold_status == 'closed' and fleet_promo_held == 1 and fleet_usdc_held == 0 and loopback_receipt_state != 'verified_nvidia'",
       "updates": {
         "fleet_hold_status": "'charged'",
         "fleet_promo_held": "0"
@@ -157,7 +160,7 @@
     },
     {
       "name": "ChargeFleetSplitHold",
-      "guard": "fleet_hold_status == 'closed' and fleet_promo_held == 1 and fleet_usdc_held == 1",
+      "guard": "fleet_hold_status == 'closed' and fleet_promo_held == 1 and fleet_usdc_held == 1 and loopback_receipt_state != 'quarantined'",
       "updates": {
         "fleet_hold_status": "'charged'",
         "fleet_promo_held": "0",
@@ -168,7 +171,7 @@
     },
     {
       "name": "ChargeFleetSplitHoldPromoOnly",
-      "guard": "fleet_hold_status == 'closed' and fleet_promo_held == 1 and fleet_usdc_held == 1",
+      "guard": "fleet_hold_status == 'closed' and fleet_promo_held == 1 and fleet_usdc_held == 1 and loopback_receipt_state != 'quarantined'",
       "updates": {
         "fleet_hold_status": "'charged'",
         "fleet_promo_held": "0",
@@ -178,7 +181,7 @@
     },
     {
       "name": "ZeroChargeFleetSplitHold",
-      "guard": "fleet_hold_status == 'closed' and fleet_promo_held == 1 and fleet_usdc_held == 1",
+      "guard": "fleet_hold_status == 'closed' and fleet_promo_held == 1 and fleet_usdc_held == 1 and loopback_receipt_state != 'verified_nvidia'",
       "updates": {
         "fleet_hold_status": "'charged'",
         "fleet_promo_held": "0",
@@ -187,7 +190,7 @@
     },
     {
       "name": "ChargeFleetPrepaidHold",
-      "guard": "fleet_hold_status == 'closed' and fleet_usdc_held == 1 and fleet_promo_held == 0",
+      "guard": "fleet_hold_status == 'closed' and fleet_usdc_held == 1 and fleet_promo_held == 0 and loopback_receipt_state != 'quarantined'",
       "updates": {
         "fleet_hold_status": "'charged'",
         "fleet_usdc_held": "0",
@@ -196,7 +199,7 @@
     },
     {
       "name": "ChargeFleetPrepaidHoldAccruingCommission",
-      "guard": "fleet_hold_status == 'closed' and fleet_usdc_held == 1 and fleet_promo_held == 0 and affiliate_status == 'none' and not self_referral_detected",
+      "guard": "fleet_hold_status == 'closed' and fleet_usdc_held == 1 and fleet_promo_held == 0 and affiliate_status == 'none' and not self_referral_detected and loopback_receipt_state != 'quarantined'",
       "updates": {
         "fleet_hold_status": "'charged'",
         "fleet_usdc_held": "0",
@@ -206,7 +209,7 @@
     },
     {
       "name": "ZeroChargeFleetPrepaidHold",
-      "guard": "fleet_hold_status == 'closed' and fleet_usdc_held == 1 and fleet_promo_held == 0",
+      "guard": "fleet_hold_status == 'closed' and fleet_usdc_held == 1 and fleet_promo_held == 0 and loopback_receipt_state != 'verified_nvidia'",
       "updates": {
         "fleet_hold_status": "'charged'",
         "fleet_usdc_held": "0"
@@ -355,14 +358,14 @@
     },
     {
       "name": "SettleVerifiedNVIDIALoopback",
-      "guard": "loopback_receipt_state == 'none' and (payment_status == 'credited' or deposit_intent_status == 'claimed')",
+      "guard": "loopback_receipt_state == 'none' and (payment_status == 'credited' or deposit_intent_status == 'claimed') and fleet_hold_status == 'closed'",
       "updates": {
         "loopback_receipt_state": "'verified_nvidia'"
       }
     },
     {
       "name": "QuarantineUnverifiedLoopback",
-      "guard": "loopback_receipt_state == 'none'",
+      "guard": "loopback_receipt_state == 'none' and fleet_hold_status in ['none', 'closed']",
       "updates": {
         "loopback_receipt_state": "'quarantined'"
       }

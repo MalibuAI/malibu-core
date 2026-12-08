@@ -77,11 +77,24 @@ func signSettlementReceipt(key ed25519.PrivateKey, m *SettlementReceiptMetadata,
 	if m == nil || res == nil {
 		return "", errors.New("missing settlement metadata or inference result")
 	}
-	if res.Usage.PromptTokens < 1 || res.Usage.CompletionTokens < 1 {
-		return "", errors.New("inference result missing positive token usage")
-	}
 	content := llamaserver.NormalizedContent(res.Content)
 	deliveredBytes := int64(len([]byte(content)))
+	if res.Usage.PromptTokens < 0 || res.Usage.CompletionTokens < 0 {
+		return "", errors.New("inference result contains negative token usage")
+	}
+	zeroPrefixCancel := terminalState != "normal_done" && deliveredBytes == 0 && len(res.ToolCalls) == 0
+	switch {
+	case zeroPrefixCancel:
+		// Empty-prefix buyer cancellation settles 0/0 billable tokens while carrying observed counts.
+	case terminalState == "normal_done":
+		if res.Usage.PromptTokens < 1 {
+			return "", errors.New("inference result missing positive prompt token usage")
+		}
+	default:
+		if res.Usage.PromptTokens < 1 || res.Usage.CompletionTokens < 1 {
+			return "", errors.New("inference result missing positive token usage")
+		}
+	}
 	var finish any
 	if res.FinishReason != "" {
 		finish = res.FinishReason
@@ -118,9 +131,15 @@ func signSettlementReceipt(key ed25519.PrivateKey, m *SettlementReceiptMetadata,
 	if err != nil {
 		return "", fmt.Errorf("canonicalize settlement output: %w", err)
 	}
+	billableInput := res.Usage.PromptTokens
+	billableOutput := res.Usage.CompletionTokens
+	if zeroPrefixCancel {
+		billableInput = 0
+		billableOutput = 0
+	}
 	usageValue := map[string]any{
-		"billable_input_tokens":  res.Usage.PromptTokens,
-		"billable_output_tokens": res.Usage.CompletionTokens,
+		"billable_input_tokens":  billableInput,
+		"billable_output_tokens": billableOutput,
 		"delivered_output_bytes": deliveredBytes,
 		"observed_input_tokens":  res.Usage.PromptTokens,
 		"observed_output_tokens": res.Usage.CompletionTokens,

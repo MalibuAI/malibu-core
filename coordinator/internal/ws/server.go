@@ -1875,7 +1875,39 @@ func (s *Server) SetProofOfWeightsConfig(next config.ProofOfWeightsConfig) Proof
 		return result
 	}
 	if !next.RequireAutotuneHelloGate {
+		ctx, cancel := context.WithTimeout(context.Background(), trustRevalidationSweepDeadlineCap)
+		defer cancel()
 		for _, provider := range s.pool.Snapshot() {
+			if provider.RuntimeSource == verifiedNVIDIALoopbackRuntimeSource && s.verifiedHardwareProfiles != nil && s.currentAutotuneCatalog() != nil {
+				if provider.VerifiedNVIDIALoopback {
+					if provider.MaxAdmittedMinRAMGB <= 0 || !providerHasAdmittedTuple(provider) {
+						_, _, _ = s.pool.SetAdmissionGateFlags(provider.ProviderID, provider.AssignedID, pool.AdmissionGateFlags{
+							AdmissionSandboxed: true,
+						})
+						continue
+					}
+					stale, _ := s.verifiedNVIDIALoopbackStaleVerdict(ctx, provider)
+					verdict := s.admissionCeilingRouteVerdict(provider)
+					prior, _, ok := s.pool.SetAdmissionGateFlags(provider.ProviderID, provider.AssignedID, pool.AdmissionGateFlags{
+						AdmissionCeilingExcluded: verdict.excluded,
+						AdmissionEvidenceStale:   stale,
+					})
+					if ok && stale && !prior.AdmissionEvidenceStale {
+						result.StillEvidenceStale++
+					}
+					if ok && verdict.excluded && !prior.AdmissionCeilingExcluded {
+						result.RouteExcluded++
+					}
+				} else {
+					prior, _, ok := s.pool.SetAdmissionGateFlags(provider.ProviderID, provider.AssignedID, pool.AdmissionGateFlags{
+						AdmissionSandboxed: true,
+					})
+					if ok && !prior.AdmissionSandboxed {
+						result.Sandboxed++
+					}
+				}
+				continue
+			}
 			if !provider.AdmissionSandboxCredentialBypassed && s.pool.SetAdmissionSandboxed(provider.ProviderID, provider.AssignedID, false) {
 				result.ClearedGateExclusions++
 			}
@@ -3470,33 +3502,18 @@ func (s *Server) handleV2Conn(conn net.Conn, connectionAuth providerAuth, payloa
 			s.proofOfWeightsAdmissionMu.RUnlock()
 		}
 	}()
-	if s.proofOfWeightsConfig().RequireAutotuneHelloGate {
-		admissionObservation, gateOK := s.checkAutotuneHelloGate(conn, initial.Hello())
+	admissionCurrent, admissionCompatible := s.autotuneCatalogSnapshot()
+	gateCatalog := resolveAdmissionCatalog(initial.Hello(), entry.CatalogAdmissionMode, admissionCurrent, admissionCompatible)
+	if gateCatalog == nil {
+		gateCatalog = admissionCurrent
+	}
+	if s.proofOfWeightsConfig().RequireAutotuneHelloGate || s.nvidiaLoopbackGateActive(initial.RuntimeSource, gateCatalog) {
+		admissionObservation, gateOK := s.checkAutotuneHelloGateWithCatalog(conn, initial.Hello(), gateCatalog)
 		if !gateOK {
 			return "", ""
 		}
-		entry.MaxAdmittedModelKey = admissionObservation.MaxAdmittedModelKey
-		entry.MaxAdmittedModelID = admissionObservation.MaxAdmittedModelID
-		entry.MaxAdmittedMinRAMGB = admissionObservation.MaxAdmittedMinRAMGB
-		entry.AdmissionSandboxed = admissionObservation.Sandboxed
-		entry.VerifiedNVIDIALoopback = admissionObservation.VerifiedNVIDIALoopback
-		// FIX B (issue #582): admitted hardware-trust tuple for the revalidation sweep.
-		entry.AdmittedHardwareIdentityHash = admissionObservation.AdmittedTuple.HardwareIdentityHash
-		entry.AdmittedChipNormalized = admissionObservation.AdmittedTuple.ChipNormalized
-		entry.AdmittedUnifiedMemoryGB = admissionObservation.AdmittedTuple.UnifiedMemoryGB
-	} else {
-		// Propagate verified NVIDIA loopback status when checked without strict gate.
-		gateCatalog := s.currentAutotuneCatalog()
-		if obs, ok := s.checkVerifiedNVIDIALoopbackAdmission(initial.Hello(), gateCatalog); ok {
-			entry.VerifiedNVIDIALoopback = true
-			if entry.MaxAdmittedModelKey == "" {
-				entry.MaxAdmittedModelKey = obs.MaxAdmittedModelKey
-				entry.MaxAdmittedModelID = obs.MaxAdmittedModelID
-				entry.MaxAdmittedMinRAMGB = obs.MaxAdmittedMinRAMGB
-				entry.AdmittedChipNormalized = obs.AdmittedTuple.ChipNormalized
-				entry.AdmittedUnifiedMemoryGB = obs.AdmittedTuple.UnifiedMemoryGB
-			}
-		}
+		applyHelloGateObservation(entry, admissionObservation)
+		entry.AdmissionCeilingExcluded = s.admissionCeilingRouteVerdict(*entry).excluded
 	}
 	entry.DurableAdmissionIdentityVerified = identityProof.DurableAdmissionIdentityVerified
 	entry.Tier = s.routingAdmissionTierWithCustody(
@@ -4009,6 +4026,7 @@ func (s *Server) prepareProviderAdmissionWithQuotaCheck(conn net.Conn, auth prov
 		admittedTuple       onboarding.AdmittedTuple
 		admissionSandboxed  bool
 		verifiedNVIDIALoop  bool
+		gateCatalog         *autotune.Catalog
 	)
 	if firstHopOnly {
 		s.log.Info().
@@ -4020,7 +4038,7 @@ func (s *Server) prepareProviderAdmissionWithQuotaCheck(conn net.Conn, auth prov
 			Msg("admitting update-only session for a revoked or below-required release")
 	} else {
 		var gateOK bool
-		gateCatalog := resolveAdmissionCatalog(hello, catalogAdmissionMode, admissionCurrent, admissionCompatible)
+		gateCatalog = resolveAdmissionCatalog(hello, catalogAdmissionMode, admissionCurrent, admissionCompatible)
 		if gateCatalog == nil {
 			gateCatalog = admissionCurrent
 		}
@@ -4117,8 +4135,10 @@ func (s *Server) prepareProviderAdmissionWithQuotaCheck(conn net.Conn, auth prov
 		member := hello
 		member.ModelID = modelID
 		return s.expectedAdmissionModelHashWithCatalog(member, catalogAdmissionMode, admissionCurrent, admissionCompatible)
+	}, func(modelID string) (int, bool) {
+		return s.catalogMinRAMWithCatalog(hello, catalogAdmissionMode, admissionCurrent, admissionCompatible, modelID)
 	})
-	if s.proofOfWeightsConfig().RequireAutotuneHelloGate {
+	if s.proofOfWeightsConfig().RequireAutotuneHelloGate || s.nvidiaLoopbackGateActive(hello.RuntimeSource, gateCatalog) {
 		entry.AdmissionCeilingExcluded = s.admissionCeilingRouteVerdict(*entry).excluded
 		entry.AdmissionSandboxed = admissionSandboxed
 	}
@@ -4196,6 +4216,28 @@ func (s *Server) checkAutotuneHelloGate(conn net.Conn, hello Hello) (autotuneAdm
 	return s.checkAutotuneHelloGateWithCatalog(conn, hello, s.currentAutotuneCatalog())
 }
 
+func applyHelloGateObservation(entry *pool.Provider, obs autotuneAdmissionObservation) {
+	if entry == nil {
+		return
+	}
+	entry.MaxAdmittedModelKey = obs.MaxAdmittedModelKey
+	entry.MaxAdmittedModelID = obs.MaxAdmittedModelID
+	entry.MaxAdmittedMinRAMGB = obs.MaxAdmittedMinRAMGB
+	entry.AdmissionSandboxed = obs.Sandboxed
+	entry.VerifiedNVIDIALoopback = obs.VerifiedNVIDIALoopback
+	// FIX B (issue #582): admitted hardware-trust tuple for the revalidation sweep.
+	entry.AdmittedHardwareIdentityHash = obs.AdmittedTuple.HardwareIdentityHash
+	entry.AdmittedChipNormalized = obs.AdmittedTuple.ChipNormalized
+	entry.AdmittedUnifiedMemoryGB = obs.AdmittedTuple.UnifiedMemoryGB
+}
+
+func (s *Server) nvidiaLoopbackGateActive(runtimeSource string, catalog *autotune.Catalog) bool {
+	if s == nil || runtimeSource != verifiedNVIDIALoopbackRuntimeSource || s.verifiedHardwareProfiles == nil {
+		return false
+	}
+	return catalog != nil || s.currentAutotuneCatalog() != nil
+}
+
 // checkAutotuneHelloGateWithCatalog is the snapshot-free core so the caller can
 // pass the same active catalog it used for catalogAdmission / expected-hash,
 // keeping one admission on a single catalog generation across a SIGHUP swap
@@ -4203,6 +4245,30 @@ func (s *Server) checkAutotuneHelloGate(conn net.Conn, hello Hello) (autotuneAdm
 func (s *Server) checkAutotuneHelloGateWithCatalog(conn net.Conn, hello Hello, catalog *autotune.Catalog) (autotuneAdmissionObservation, bool) {
 	powCfg := s.proofOfWeightsConfig()
 	requireGate := powCfg.RequireAutotuneHelloGate
+	nvidiaGate := s.nvidiaLoopbackGateActive(hello.RuntimeSource, catalog)
+	if !requireGate && nvidiaGate {
+		evalCatalog := catalog
+		if evalCatalog == nil {
+			evalCatalog = s.currentAutotuneCatalog()
+		}
+		if obs, ok := s.checkVerifiedNVIDIALoopbackAdmission(hello, evalCatalog); ok {
+			s.log.Info().
+				Str("provider_id", hello.ProviderID).
+				Str("event", "autotune_verified_nvidia_loopback_admitted").
+				Str("model_id", hello.ModelID).
+				Str("chip_normalized", obs.AdmittedTuple.ChipNormalized).
+				Int("unified_memory_gb", obs.AdmittedTuple.UnifiedMemoryGB).
+				Msg("admitted coordinator-verified NVIDIA llamacpp_loopback session outside sandbox")
+			return obs, true
+		}
+		s.log.Info().
+			Str("provider_id", hello.ProviderID).
+			Str("event", "autotune_byom_loopback_sandboxed").
+			Str("model_id", hello.ModelID).
+			Str("runtime_source", hello.RuntimeSource).
+			Msg("unverified llamacpp_loopback session strictly sandboxed (SPEC-032 FR-HG8)")
+		return autotuneAdmissionObservation{Sandboxed: true}, true
+	}
 	if catalog == nil || (s.autotuneEvidence == nil && !(s.verifiedHardwareProfiles != nil && hello.RuntimeSource == verifiedNVIDIALoopbackRuntimeSource)) {
 		if requireGate {
 			s.log.Error().Str("provider_id", hello.ProviderID).Msg("autotune hello gate enabled but dependencies are not wired")
@@ -4210,14 +4276,6 @@ func (s *Server) checkAutotuneHelloGateWithCatalog(conn net.Conn, hello Hello, c
 			return autotuneAdmissionObservation{}, false
 		}
 		return autotuneAdmissionObservation{}, true
-	}
-	if !requireGate && hello.RuntimeSource == verifiedNVIDIALoopbackRuntimeSource {
-		if obs, ok := s.checkVerifiedNVIDIALoopbackAdmission(hello, catalog); ok {
-			return obs, true
-		}
-		if s.autotuneEvidence == nil {
-			return autotuneAdmissionObservation{}, true
-		}
 	}
 	// SPEC-032 FR-HG8 (#1569): a SPEC-046 BYOM loopback runtime source advertises a
 	// bring-your-own-model candidate that is, by design, not in the signed catalog.
@@ -7154,8 +7212,14 @@ func (s *Server) handleHeartbeat(conn net.Conn, providerID, assignedID string, p
 			Int("effective_slots_total", capacity.SlotsTotal).
 			Msg("provider capacity claim exceeds the operator ceiling; clamped")
 	}
+	liveProvider, hasLiveProvider := s.pool.Resolve(providerID, assignedID)
 	warmModels := s.warmModelsForPool(hb.WarmModels, func(modelID string) string {
 		return s.expectedProviderModelHash(providerID, assignedID, modelID)
+	}, func(modelID string) (int, bool) {
+		if !hasLiveProvider {
+			return 0, false
+		}
+		return s.catalogMinRAMForProviderModel(liveProvider, modelID)
 	})
 	// SPEC-047-R006(a)/(d): the registry mutation and the drift evaluation of
 	// the bound candidate are one linearization point under the provider's
@@ -7357,11 +7421,24 @@ func (s *Server) observeAdmissionCeilingDrift(provider pool.Provider, priorModel
 	s.recordAdmissionCeilingEvent(provider, priorModelID, verdict.claimedMinRAMGB, providerevents.KindModelCeilingDrift)
 }
 
+func (s *Server) catalogMinRAMWithCatalog(hello Hello, admissionMode string, current *autotune.Catalog, compatible map[string]*autotune.Catalog, modelID string) (int, bool) {
+	resolved := resolveAdmissionCatalog(hello, admissionMode, current, compatible)
+	if resolved == nil {
+		return 0, false
+	}
+	isCurrent := current != nil && resolved == current
+	return catalogMinRAMInCatalogPair(resolved, current, isCurrent, modelID)
+}
+
 func (s *Server) catalogMinRAMForProviderModel(provider pool.Provider, modelID string) (int, bool) {
 	resolved, current, isCurrent, ok := s.resolveProviderCatalog(provider)
 	if !ok || resolved == nil {
 		return 0, false
 	}
+	return catalogMinRAMInCatalogPair(resolved, current, isCurrent, modelID)
+}
+
+func catalogMinRAMInCatalogPair(resolved, current *autotune.Catalog, isCurrent bool, modelID string) (int, bool) {
 	if !isCurrent {
 		// Provider is on a compatible previous release (either admitted there at
 		// hello, or moved there by a catalog swap). Admit its ceiling only while
@@ -7421,6 +7498,18 @@ func (s *Server) admissionCeilingRouteVerdict(provider pool.Provider) admissionC
 	if claimedMinRAMGB > provider.MaxAdmittedMinRAMGB {
 		return admissionCeilingRouteVerdict{excluded: true, reason: "autotune_model_cap_exceeded", claimedMinRAMGB: claimedMinRAMGB}
 	}
+	for _, wm := range provider.WarmModels {
+		if wm.Primary {
+			continue
+		}
+		wmMinRAMGB, ok := s.catalogMinRAMForProviderModel(provider, wm.ModelID)
+		if !ok {
+			return admissionCeilingRouteVerdict{excluded: true, reason: "autotune_model_uncatalogued"}
+		}
+		if wmMinRAMGB > provider.MaxAdmittedMinRAMGB {
+			return admissionCeilingRouteVerdict{excluded: true, reason: "autotune_model_cap_exceeded", claimedMinRAMGB: wmMinRAMGB}
+		}
+	}
 	return admissionCeilingRouteVerdict{reason: "admission_ceiling_valid", claimedMinRAMGB: claimedMinRAMGB}
 }
 
@@ -7428,7 +7517,7 @@ func (s *Server) applyAdmissionCeilingRouteExclusion(provider *pool.Provider, ac
 	if provider == nil {
 		return
 	}
-	if !s.proofOfWeightsConfig().RequireAutotuneHelloGate {
+	if !s.proofOfWeightsConfig().RequireAutotuneHelloGate && !provider.VerifiedNVIDIALoopback {
 		if s.pool.SetAdmissionCeilingExcluded(provider.ProviderID, provider.AssignedID, false) {
 			provider.AdmissionCeilingExcluded = false
 		}

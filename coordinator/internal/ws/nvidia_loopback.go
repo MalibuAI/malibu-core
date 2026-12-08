@@ -2,7 +2,6 @@ package ws
 
 import (
 	"context"
-	"regexp"
 	"strings"
 
 	"github.com/augstar/macprovider-coordinator/internal/autotune"
@@ -12,8 +11,6 @@ import (
 )
 
 const verifiedNVIDIALoopbackRuntimeSource = "llamacpp_loopback"
-
-var verifiedNVIDIAChipSKURE = regexp.MustCompile(`(?i)\b(?:rtx\s*(?:pro\s*)?\d{4}(?:\s*(?:ti|super|ada))?|l40s?|l4|a100|a40|a10|a6000|h200|h100|b200|b100|gh200|gb200|t4)\b`)
 
 // VerifiedHardwareProfileChecker looks up coordinator-verified hardware
 // profiles backed by provider_hardware_profiles (verified = TRUE).
@@ -28,21 +25,6 @@ func WithVerifiedHardwareProfileChecker(checker VerifiedHardwareProfileChecker) 
 	return func(s *Server) {
 		s.verifiedHardwareProfiles = checker
 	}
-}
-
-func isVerifiedNVIDIAChipNormalized(chipNormalized string) bool {
-	lower := strings.ToLower(strings.TrimSpace(chipNormalized))
-	if lower == "" {
-		return false
-	}
-	if strings.Contains(lower, "apple silicon") || strings.Contains(lower, "apple m") {
-		return false
-	}
-	return strings.Contains(lower, "nvidia") ||
-		strings.Contains(lower, "geforce") ||
-		strings.Contains(lower, "quadro") ||
-		strings.Contains(lower, "tesla") ||
-		verifiedNVIDIAChipSKURE.MatchString(lower)
 }
 
 // checkVerifiedNVIDIALoopbackAdmission evaluates whether a llamacpp_loopback
@@ -66,8 +48,11 @@ func (s *Server) checkVerifiedNVIDIALoopbackAdmission(hello Hello, catalog *auto
 		return autotuneAdmissionObservation{}, false
 	}
 
-	_, compatible := s.autotuneCatalogSnapshot()
-	admissionMode, catalogOK := s.catalogAdmissionWithCatalog(hello, catalog, compatible)
+	current, compatible := s.autotuneCatalogSnapshot()
+	if current == nil {
+		current = catalog
+	}
+	admissionMode, catalogOK := s.catalogAdmissionWithCatalog(hello, current, compatible)
 	if !catalogOK || !catalogEnvelopeAdmissionMode(admissionMode) {
 		return autotuneAdmissionObservation{}, false
 	}
@@ -106,7 +91,7 @@ func (s *Server) checkVerifiedNVIDIALoopbackAdmission(hello Hello, catalog *auto
 			Msg("verified hardware profile lookup failed for llamacpp_loopback")
 		return autotuneAdmissionObservation{}, false
 	}
-	if !found || !profile.Verified || !isVerifiedNVIDIAChipNormalized(profile.ChipNormalized) || profile.UnifiedMemoryGB <= 0 {
+	if !found || !profile.Verified || !onboarding.IsVerifiedNVIDIAHardwareChip(profile.ChipNormalized) || profile.UnifiedMemoryGB <= 0 {
 		return autotuneAdmissionObservation{}, false
 	}
 	if claimedRow.MinRAMGB > profile.UnifiedMemoryGB {

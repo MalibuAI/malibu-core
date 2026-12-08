@@ -128,7 +128,7 @@ func (b *billingRecorder) recordRouteSnapshot(providerBody []byte, provider pool
 	// global NVIDIA llamacpp_loopback) directly from the session's verified
 	// artifact feed binding; without provenance the snapshot would carry a
 	// member hash indistinguishable from the row-bound primary path.
-	verifiedNVIDIALoopback := !externalRuntime && b.server.verifiedNVIDIALoopbackPaidEligible(provider) && !byomAdmissionCandidate(provider)
+	verifiedNVIDIALoopback := !externalRuntime && routeMode == billing.RouteSnapshotModeEnforce && b.server.verifiedNVIDIALoopbackPaidEligible(provider) && !byomAdmissionCandidate(provider)
 	if provider.ArtifactIdentity != nil && !byomBinding.ArtifactDerived() && !verifiedNVIDIALoopback {
 		return nil, fmt.Errorf("artifact identity requires admission and feed evidence")
 	}
@@ -405,7 +405,7 @@ func (b *billingRecorder) commitSettlementRouteSnapshot(ctx context.Context, sto
 		recorded := snapshot
 		b.settlementRouteSnapshot = &recorded
 	}
-	b.verifiedNVIDIALoopback = !externalRuntime && b.server.verifiedNVIDIALoopbackPaidEligible(provider) && !byomAdmissionCandidate(provider)
+	b.verifiedNVIDIALoopback = !externalRuntime && snapshot.RouteSnapshotMode == billing.RouteSnapshotModeEnforce && b.server.verifiedNVIDIALoopbackPaidEligible(provider) && !byomAdmissionCandidate(provider)
 	return digest, true, nil
 }
 

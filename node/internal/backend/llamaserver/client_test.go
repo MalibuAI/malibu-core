@@ -134,6 +134,9 @@ func TestChatCompletionStreamingWithUsageAndCachedTokens(t *testing.T) {
 	if streamFlag, _ := receivedBody["stream"].(bool); !streamFlag {
 		t.Fatalf("forwarded stream = %v, want true", receivedBody["stream"])
 	}
+	if perTok, _ := receivedBody["timings_per_token"].(bool); !perTok {
+		t.Fatalf("forwarded timings_per_token = %v, want true", receivedBody["timings_per_token"])
+	}
 	if len(chunks) != 3 {
 		t.Fatalf("len(chunks) = %d, want 3", len(chunks))
 	}
@@ -279,5 +282,43 @@ func TestChatCompletionCancellationPropagation(t *testing.T) {
 	}, func(StreamChunk) error { return nil })
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+}
+
+func TestChatCompletionStreamingTimingsAdvanceMarksWithoutUsage(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprint(w, "data: {\"id\":\"cmpl-t\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"One \"}}],\"timings\":{\"prompt_n\":12,\"predicted_n\":1,\"cache_n\":3}}\n\n")
+		_, _ = fmt.Fprint(w, "data: {\"id\":\"cmpl-t\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"two\"}}],\"timings\":{\"prompt_n\":12,\"predicted_n\":2,\"cache_n\":3}}\n\n")
+		_, _ = fmt.Fprint(w, "data: {\"id\":\"cmpl-t\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" three\"},\"finish_reason\":\"stop\"}],\"timings\":{\"prompt_n\":12,\"predicted_n\":3,\"cache_n\":3}}\n\n")
+		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	c, err := NewClient(srv.URL)
+	if err != nil {
+		t.Fatalf("NewClient() error = %v", err)
+	}
+	res, err := c.ChatCompletion(context.Background(), ChatRequest{
+		Body:   []byte(`{"model":"qwen","messages":[{"role":"user","content":"hi"}]}`),
+		Stream: true,
+	}, func(StreamChunk) error { return nil })
+	if err != nil {
+		t.Fatalf("ChatCompletion() error = %v", err)
+	}
+	if len(res.Marks) != 3 {
+		t.Fatalf("len(Marks) = %d, want 3", len(res.Marks))
+	}
+	for i, wantComp := range []int64{1, 2, 3} {
+		if res.Marks[i].PromptTokens != 15 || res.Marks[i].CompletionTokens != wantComp {
+			t.Fatalf("Marks[%d] = %+v, want prompt=15 completion=%d", i, res.Marks[i], wantComp)
+		}
+	}
+	if res.Usage.TotalTokens != 18 || res.Usage.CachedPromptTokens != 3 {
+		t.Fatalf("final Usage = %+v, want total=18 cached=3", res.Usage)
+	}
+	mid := res.DeliveredPrefix(int64(len("One two")))
+	if mid == nil || mid.Usage.CompletionTokens != 2 || mid.Usage.PromptTokens != 15 {
+		t.Fatalf("DeliveredPrefix('One two') = %+v, want prompt=15 completion=2", mid)
 	}
 }

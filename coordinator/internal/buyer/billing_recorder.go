@@ -631,6 +631,9 @@ func (b *billingRecorder) recordRow(
 			billingInput.VerifiedNVIDIALoopbackReceipt = b.pendingReceipt.header
 			billingInput.VerifiedNVIDIALoopbackReceiptPubkey = b.pendingReceipt.pubkey
 		}
+		if err := b.mirrorRouteSnapshotBeforeSettlementOutput(billingStore, billingInput); err != nil {
+			return err
+		}
 		attemptOutput, nextOutputCursor := b.buildSettlementAttemptOutput(billingInput, settlementOutput, false)
 		billingInput.SettlementAttemptOutput = &attemptOutput
 		if err := b.writeProviderHotPath(ctx, billingStore, row, billingInput); err != nil {

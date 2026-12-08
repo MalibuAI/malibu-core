@@ -553,7 +553,8 @@ func relayBlindBindable(p pool.Provider) bool {
 	// SPEC-036 FR-25: a suspended model binds no relay-blind or privacy work.
 	// SPEC-051-R009: no shard group head or member serves relay-blind or
 	// privacy-class work.
-	return p.ServingCapable() && !p.HandshakeAckPending && !p.ComputeIntegritySuspended && !p.ShardGroupHeadV1 && !p.ShardMemberV1 && !p.ComputeScoreReference
+	// ADR-001: loopback runtimes (including llamacpp_loopback) never bind relay-blind work.
+	return p.ServingCapable() && !p.HandshakeAckPending && !p.ComputeIntegritySuspended && !p.ShardGroupHeadV1 && !p.ShardMemberV1 && !p.ComputeScoreReference && !providerws.IsBYOMLoopbackRuntimeSource(p.RuntimeSource)
 }
 
 // relayBlindSessionUsable is the session half of RoutingEligible for a

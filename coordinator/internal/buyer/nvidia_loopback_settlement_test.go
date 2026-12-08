@@ -103,6 +103,7 @@ type wsNVIDIAFixture struct {
 	wsServer     *providerws.Server
 	wsHTTP       *httptest.Server
 	buyerServer  *buyer.Server
+	billingStore *billing.Store
 	registry     *pool.Registry
 	tokenStore   *auth.Store
 	dbPath       string
@@ -245,17 +246,18 @@ func newWSNVIDIAFixture(t *testing.T, profiles map[string]onboarding.VerifiedHar
 	)
 
 	return wsNVIDIAFixture{
-		wsServer:    wsServer,
-		wsHTTP:      wsHTTP,
-		buyerServer: buyerServer,
-		registry:    registry,
-		tokenStore:  tokenStore,
-		dbPath:      dbPath,
-		db:          reqLog.DB(),
-		catalog:     catalog,
-		rowIdentity: rowIdentity,
-		ggufHash:    ggufHash,
-		signerKeyID: "k1",
+		wsServer:     wsServer,
+		wsHTTP:       wsHTTP,
+		buyerServer:  buyerServer,
+		billingStore: billingStore,
+		registry:     registry,
+		tokenStore:   tokenStore,
+		dbPath:       dbPath,
+		db:           reqLog.DB(),
+		catalog:      catalog,
+		rowIdentity:  rowIdentity,
+		ggufHash:     ggufHash,
+		signerKeyID:  "k1",
 	}
 }
 
@@ -715,6 +717,87 @@ func TestVerifiedNVIDIALoopback_EndToEndWSPaidSettlement(t *testing.T) {
 		_ = f.db.QueryRow(`SELECT COUNT(*) FROM ledger_request_credits`).Scan(&creditCount)
 		if snapCount != 0 || creditCount != 0 {
 			t.Fatalf("expected 0 route snapshots & 0 ledger credits for sandboxed sessions, got snapshots=%d credits=%d", snapCount, creditCount)
+		}
+	})
+
+	t.Run("observe_mode_blocks_verified_nvidia_paid_routing_and_settlement", func(t *testing.T) {
+		profiles := map[string]onboarding.VerifiedHardwareProfile{
+			"nv-obs": {
+				ProviderID:      "nv-obs",
+				ChipNormalized:  "nvidia rtx 4090",
+				UnifiedMemoryGB: 24,
+				Verified:        true,
+			},
+		}
+		f := newWSNVIDIAFixture(t, profiles)
+		setSettlementModeForTest(f.billingStore, billing.RouteSnapshotModeObserve)
+		admitted, _ := connectNVIDIALoopbackWSClient(t, f, "nv-obs", f.ggufHash, modelidentity.GGUFFileV1, "llamacpp_loopback", false, "", "", 0, 0)
+		if admitted.AdmissionSandboxed || !admitted.VerifiedNVIDIALoopback {
+			t.Fatalf("unexpected admission flags: %+v", admitted)
+		}
+
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"model-a","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+		req.Header.Set("Authorization", "Bearer operator-key")
+		req.Header.Set("X-MacProvider-Account", "acct_buyer_obs")
+		rr := httptest.NewRecorder()
+		f.buyerServer.Handler().ServeHTTP(rr, req)
+		if rr.Code != http.StatusServiceUnavailable {
+			t.Fatalf("expected 503 for verified NVIDIA in observe mode, got %d body=%s", rr.Code, rr.Body.String())
+		}
+
+		var snapCount, creditCount int64
+		_ = f.db.QueryRow(`SELECT COUNT(*) FROM settlement_route_snapshots`).Scan(&snapCount)
+		_ = f.db.QueryRow(`SELECT COUNT(*) FROM ledger_request_credits`).Scan(&creditCount)
+		if snapCount != 0 || creditCount != 0 {
+			t.Fatalf("observe mode leaked snapshots=%d or credits=%d", snapCount, creditCount)
+		}
+	})
+
+	t.Run("separate_route_snapshot_journal_mirrors_before_hotpath", func(t *testing.T) {
+		profiles := map[string]onboarding.VerifiedHardwareProfile{
+			"nv-journal": {
+				ProviderID:      "nv-journal",
+				ChipNormalized:  "nvidia rtx 4090",
+				UnifiedMemoryGB: 24,
+				Verified:        true,
+			},
+		}
+		f := newWSNVIDIAFixture(t, profiles)
+		journalDB, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "route_journal.db"))
+		if err != nil {
+			t.Fatalf("open journal DB: %v", err)
+		}
+		t.Cleanup(func() { _ = journalDB.Close() })
+		f.billingStore.SetRouteSnapshotJournalDB(journalDB)
+		if err := f.billingStore.InitRouteSnapshotJournal(context.Background()); err != nil {
+			t.Fatalf("InitRouteSnapshotJournal: %v", err)
+		}
+
+		_, errCh := connectNVIDIALoopbackWSClient(t, f, "nv-journal", f.ggufHash, modelidentity.GGUFFileV1, "llamacpp_loopback", true, "journal mirror ok", "stop", 14, 6)
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"model-a","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+		req.Header.Set("Authorization", "Bearer operator-key")
+		req.Header.Set("X-MacProvider-Account", "acct_buyer_journal")
+		rr := httptest.NewRecorder()
+		f.buyerServer.Handler().ServeHTTP(rr, req)
+		if err := <-errCh; err != nil {
+			t.Fatalf("ws provider loop error: %v", err)
+		}
+		if rr.Code != http.StatusOK {
+			t.Fatalf("chat status=%d body=%s", rr.Code, rr.Body.String())
+		}
+
+		var providerCredits, quarantined int64
+		if err := f.db.QueryRow(`SELECT provider_credits, quarantined FROM ledger_request_credits WHERE provider_id = 'nv-journal'`).
+			Scan(&providerCredits, &quarantined); err != nil {
+			t.Fatalf("query ledger_request_credits: %v", err)
+		}
+		if providerCredits <= 0 || quarantined != 0 {
+			t.Fatalf("separate route snapshot journal caused quarantine or zero credit: provider=%d quarantined=%d", providerCredits, quarantined)
+		}
+		var mirroredCount int64
+		if err := journalDB.QueryRow(`SELECT COUNT(*) FROM settlement_route_snapshot_journal WHERE provider_id = 'nv-journal' AND mirrored_at_utc IS NOT NULL`).
+			Scan(&mirroredCount); err != nil || mirroredCount != 1 {
+			t.Fatalf("expected 1 mirrored journal row, got %d (err=%v)", mirroredCount, err)
 		}
 	})
 }

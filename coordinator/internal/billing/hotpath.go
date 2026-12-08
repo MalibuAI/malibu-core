@@ -397,6 +397,7 @@ func (s *Store) writeHotPath(ctx context.Context, reqLogStore *requestlog.Store,
 func verifiedNVIDIALoopbackUsageVerified(ctx context.Context, conn *sql.Conn, in HotPathInput) bool {
 	if !in.VerifiedNVIDIALoopback ||
 		in.ProviderRuntimeSource != "llamacpp_loopback" ||
+		in.SettlementPolicyMode != RouteSnapshotModeEnforce ||
 		in.PromptTokens == nil ||
 		in.CompletionTokens == nil {
 		return false
@@ -428,7 +429,8 @@ func verifiedNVIDIALoopbackUsageVerified(ctx context.Context, conn *sql.Conn, in
 	if err != nil || routeHash != in.VerifiedNVIDIALoopbackRouteDigest {
 		return false
 	}
-	return route.PoolID == "" &&
+	return route.RouteSnapshotMode == RouteSnapshotModeEnforce &&
+		route.PoolID == "" &&
 		route.RuntimeSource == "" &&
 		route.ExpectedCatalogModelHashAlgorithm == modelidentity.GGUFFileV1 &&
 		route.ArtifactID != "" &&
@@ -449,33 +451,39 @@ func (s *Store) journalHotPathSettlementAttemptOutput(ctx context.Context, conn 
 	attempt.RequestID = in.RequestID
 	attempt.AttemptN = int64(in.AttemptN)
 	attempt.ProviderID = in.ProviderID
-	if !IsNativeRuntimeSource(in.ProviderRuntimeSource) && (poolAttestedUsage || verifiedNVIDIALoopbackUsage) {
-		// SPEC-022-R012.4 / R-3.4.2 / NVIDIA loopback: the evidence must equal
-		// what the provider signs, which is its runtime's own prompt count. The
-		// prompt cap with template headroom (boundProviderReportedPromptTokens) caps
-		// only the ledger amount; verified credit sync re-bounds billable to
-		// the ledger prompt, so the unbounded evidence credits nothing more.
-		prompt, completion := in.ProviderReportedPromptTokens, in.CompletionTokens
-		if prompt == nil {
-			prompt = in.PromptTokens
-		}
-		if attempt.Output.ObservedInputTokens != nil && attempt.Output.ObservedOutputTokens != nil {
-			prompt, completion = attempt.Output.ObservedInputTokens, attempt.Output.ObservedOutputTokens
-		}
-		if prompt != nil && completion != nil {
-			if poolAttestedUsage {
-				attempt.UsageSource = UsageSourcePoolOperatorAttested
-			} else {
-				attempt.UsageSource = UsageSourceCoordinatorObserved
+	if !IsNativeRuntimeSource(in.ProviderRuntimeSource) {
+		if poolAttestedUsage || verifiedNVIDIALoopbackUsage {
+			// SPEC-022-R012.4 / R-3.4.2 / NVIDIA loopback: the evidence must equal
+			// what the provider signs, which is its runtime's own prompt count. The
+			// prompt cap with template headroom (boundProviderReportedPromptTokens) caps
+			// only the ledger amount; verified credit sync re-bounds billable to
+			// the ledger prompt, so the unbounded evidence credits nothing more.
+			prompt, completion := in.ProviderReportedPromptTokens, in.CompletionTokens
+			if prompt == nil {
+				prompt = in.PromptTokens
 			}
-			attempt.Usage.ObservedInputTokens = *prompt
-			attempt.Usage.ObservedOutputTokens = *completion
-			attempt.Usage.BillableInputTokens = *prompt
-			attempt.Usage.BillableOutputTokens = *completion
-			if attempt.Output.TerminalState != TerminalStateNormalDone && attempt.Usage.DeliveredOutputBytes == 0 {
-				attempt.Usage.BillableInputTokens = 0
-				attempt.Usage.BillableOutputTokens = 0
+			if attempt.Output.ObservedInputTokens != nil && attempt.Output.ObservedOutputTokens != nil {
+				prompt, completion = attempt.Output.ObservedInputTokens, attempt.Output.ObservedOutputTokens
 			}
+			if prompt != nil && completion != nil {
+				if poolAttestedUsage {
+					attempt.UsageSource = UsageSourcePoolOperatorAttested
+				} else {
+					attempt.UsageSource = UsageSourceCoordinatorObserved
+				}
+				attempt.Usage.ObservedInputTokens = *prompt
+				attempt.Usage.ObservedOutputTokens = *completion
+				attempt.Usage.BillableInputTokens = *prompt
+				attempt.Usage.BillableOutputTokens = *completion
+				if attempt.Output.TerminalState != TerminalStateNormalDone && attempt.Usage.DeliveredOutputBytes == 0 {
+					attempt.Usage.BillableInputTokens = 0
+					attempt.Usage.BillableOutputTokens = 0
+				}
+			}
+		} else {
+			attempt.UsageSource = UsageSourceByteEstimated
+			attempt.Usage.BillableInputTokens = 0
+			attempt.Usage.BillableOutputTokens = 0
 		}
 	}
 	return s.JournalSettlementAttemptOutputConn(ctx, conn, attempt)

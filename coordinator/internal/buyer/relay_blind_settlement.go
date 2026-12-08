@@ -37,6 +37,9 @@ func (s *Server) relayBlindSettlementPrerequisite(p pool.Provider) string {
 	if !s.settlementEnforceMode() {
 		return ""
 	}
+	if providerws.IsBYOMLoopbackRuntimeSource(p.RuntimeSource) {
+		return "loopback_runtime_not_relay_blind_eligible"
+	}
 	if p.HandshakeAckPending {
 		return "handshake_ack_pending"
 	}

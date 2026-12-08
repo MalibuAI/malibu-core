@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/augstar/macprovider-coordinator/internal/onboarding"
 	"github.com/augstar/macprovider-coordinator/internal/pool"
 )
 
@@ -23,12 +24,7 @@ const (
 	MinNVIDIAVRAMGB = 16
 )
 
-var (
-	appleChipRE = regexp.MustCompile(`(?i)\bapple\s+m([1-9])\s*(ultra|max|pro)?\b`)
-	// Matches canonical NVIDIA SKUs without echoing hostnames or arbitrary strings.
-	nvidiaSKURE = regexp.MustCompile(`(?i)\b(?:rtx\s*(?:pro\s*)?\d{4}(?:\s*(?:ti|super|ada))?|l40s?|l4|a100|a40|a10|a6000|h200|h100|b200|b100|gh200|gb200|t4)\b`)
-	gpuCountRE  = regexp.MustCompile(`(?i)^([1-9]\d*)\s*x\s+`)
-)
+var gpuCountRE = regexp.MustCompile(`(?i)^([1-9]\d*)\s*x\s+`)
 
 // VerifiedHardwareInput carries strictly coordinator-verified hardware facts.
 // Self-reported provider heartbeat fields (HardwareCapacity.Chip, RAMGB) MUST
@@ -95,11 +91,10 @@ func NormalizeHardware(in VerifiedHardwareInput) HardwareSpec {
 		verifiedMem = 0
 	}
 
-	lowerChip := strings.ToLower(verifiedChip)
 	lowerRuntime := strings.ToLower(strings.TrimSpace(in.RuntimeSource))
 
-	hasAppleMatch := appleChipRE.MatchString(verifiedChip) || strings.Contains(lowerChip, "apple silicon") || strings.Contains(lowerChip, "apple m")
-	hasNVIDIAMatch := strings.Contains(lowerChip, "nvidia") || strings.Contains(lowerChip, "geforce") || strings.Contains(lowerChip, "quadro") || strings.Contains(lowerChip, "tesla") || nvidiaSKURE.MatchString(verifiedChip)
+	_, _, hasAppleMatch := onboarding.ParseAppleSiliconChip(verifiedChip)
+	hasNVIDIAMatch := onboarding.IsVerifiedNVIDIAHardwareChip(verifiedChip)
 	isLoopbackNVIDIA := isNVIDIALoopbackRuntime(lowerRuntime)
 
 	spec := HardwareSpec{
@@ -145,15 +140,15 @@ func isNVIDIALoopbackRuntime(lowerRuntime string) bool {
 }
 
 func sanitizeAppleChipLabel(raw string) string {
-	m := appleChipRE.FindStringSubmatch(raw)
-	if len(m) == 0 {
+	gen, variant, ok := onboarding.ParseAppleSiliconChip(raw)
+	if !ok || gen == "" {
 		return "Apple Silicon"
 	}
-	gen := "M" + m[1]
-	if variant := strings.TrimSpace(m[2]); variant != "" {
-		return "Apple " + gen + " " + capitalizeWord(variant)
+	model := "M" + gen
+	if variant != "" {
+		return "Apple " + model + " " + capitalizeWord(variant)
 	}
-	return "Apple " + gen
+	return "Apple " + model
 }
 
 func sanitizeNVIDIAGPULabel(raw string) string {
@@ -164,7 +159,7 @@ func sanitizeNVIDIAGPULabel(raw string) string {
 			prefix = fmt.Sprintf("%dx ", n)
 		}
 	}
-	sku := nvidiaSKURE.FindString(trimmed)
+	sku := onboarding.ExtractVerifiedNVIDIASKU(trimmed)
 	if sku == "" {
 		return prefix + "NVIDIA GPU"
 	}

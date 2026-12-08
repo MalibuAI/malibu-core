@@ -312,9 +312,9 @@ func withoutWarmModels(payload []byte) ([]byte, bool) {
 
 // warmModelsForPool readies a validated warm set for the registry: each
 // further member's seats are clamped by the operator ceiling like the
-// top-level ones (issue #764), and each carries the catalog hash expected for
-// its own model. The primary entry is the session's top-level fields.
-func (s *Server) warmModelsForPool(models []pool.WarmModel, expectedHash func(modelID string) string) []pool.WarmModel {
+// top-level ones (issue #764), and each carries the catalog hash and RAM
+// requirement expected for its own model. The primary entry uses top-level fields.
+func (s *Server) warmModelsForPool(models []pool.WarmModel, expectedHash func(modelID string) string, minRAMForModel func(modelID string) (int, bool)) []pool.WarmModel {
 	if models == nil {
 		return nil
 	}
@@ -328,6 +328,9 @@ func (s *Server) warmModelsForPool(models []pool.WarmModel, expectedHash func(mo
 		out[i].SlotsTotal = capacity.SlotsTotal
 		out[i].SlotsFree = capacity.SlotsFree
 		out[i].ExpectedModelHash = expectedHash(out[i].ModelID)
+		if minRAMForModel != nil {
+			out[i].CatalogMinRAMGB, out[i].CatalogMinRAMKnown = minRAMForModel(out[i].ModelID)
+		}
 	}
 	return out
 }

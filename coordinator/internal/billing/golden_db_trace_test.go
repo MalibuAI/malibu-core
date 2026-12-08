@@ -2,13 +2,17 @@ package billing
 
 import (
 	"context"
+	"crypto/ed25519"
 	"database/sql"
 	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/augstar/macprovider-coordinator/internal/jcs"
 )
 
 type goldenBillingTraceStep struct {
@@ -95,18 +99,51 @@ SELECT COALESCE(SUM(MAX(rh.bound_credits - COALESCE(pch.bound_credits, 0), 0)), 
 	_ = store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM affiliate_attributions WHERE (referrer_account_id = ? OR referred_account_id = ?) AND blocked_reason != ''`, account, account).Scan(&blockedCnt)
 
 	loopbackReceiptState := "none"
-	var lrcQuarantined, lrcProviderCredits int64
-	if err := store.db.QueryRowContext(ctx, `
-SELECT lrc.quarantined, lrc.provider_credits
+	if fleetReqID != "" {
+		var coordReqID string
+		var attemptN int64
+		var lrcProviderID string
+		var lrcQuarantined, lrcProviderCredits int64
+		err := store.db.QueryRowContext(ctx, `
+SELECT lrc.request_id, lrc.attempt_n, lrc.provider_id, lrc.quarantined, lrc.provider_credits
   FROM ledger_request_credits lrc
   JOIN ledger_provider_identity_snapshots pis
-    ON pis.provider_id = lrc.provider_id AND pis.assigned_id = lrc.provider_assigned_id
- WHERE lrc.request_id = ? AND pis.runtime_source = 'llamacpp_loopback'
- ORDER BY lrc.id DESC LIMIT 1`, fleetReqID).Scan(&lrcQuarantined, &lrcProviderCredits); err == nil {
-		if lrcQuarantined == 0 && lrcProviderCredits > 0 {
-			loopbackReceiptState = "verified_nvidia"
-		} else {
-			loopbackReceiptState = "quarantined"
+    ON pis.request_id = lrc.request_id
+   AND pis.attempt_n = lrc.attempt_n
+   AND pis.provider_assigned_id = lrc.provider_assigned_id
+  LEFT JOIN request_log rl
+    ON rl.request_id = lrc.request_id
+ WHERE (lrc.request_id = ? OR rl.external_request_id = ?)
+   AND pis.runtime_source = 'llamacpp_loopback'
+ ORDER BY lrc.id DESC LIMIT 1`, fleetReqID, fleetReqID).Scan(&coordReqID, &attemptN, &lrcProviderID, &lrcQuarantined, &lrcProviderCredits)
+		if err != nil && err != sql.ErrNoRows {
+			t.Fatalf("query loopback receipt state: %v", err)
+		}
+		if err == nil {
+			if lrcQuarantined == 0 && lrcProviderCredits > 0 {
+				var outputCount, verdictCount int
+				if err := store.db.QueryRowContext(ctx, `
+SELECT COUNT(*)
+  FROM settlement_attempt_outputs
+ WHERE request_id = ? AND attempt_n = ? AND provider_id = ? AND usage_source = ?`,
+					coordReqID, attemptN, lrcProviderID, UsageSourceCoordinatorObserved).Scan(&outputCount); err != nil {
+					t.Fatalf("query settlement_attempt_outputs: %v", err)
+				}
+				if err := store.db.QueryRowContext(ctx, `
+SELECT COUNT(*)
+  FROM settlement_receipt_verdicts
+ WHERE request_id = ? AND attempt_n = ? AND provider_id = ? AND closed = 1 AND settlement_outcome = ? AND receipt_result = ?`,
+					coordReqID, attemptN, lrcProviderID, SettlementOutcomeVerified, SettlementReceiptResultValid).Scan(&verdictCount); err != nil {
+					t.Fatalf("query settlement_receipt_verdicts: %v", err)
+				}
+				if outputCount > 0 && verdictCount > 0 {
+					loopbackReceiptState = "verified_nvidia"
+				} else {
+					loopbackReceiptState = "quarantined"
+				}
+			} else {
+				loopbackReceiptState = "quarantined"
+			}
 		}
 	}
 
@@ -370,6 +407,235 @@ func TestGoldenDBTrace_BillingSettlement(t *testing.T) {
 		trace = append(trace, goldenBillingTraceStep{Action: "DetectSelfReferralWalletLinkVoidsPending", Before: before, After: after})
 
 		verifyBillingGoldenTrace(t, "billing-settlement.spec.json", trace)
+	})
+
+	// Trace 4: Verified NVIDIA loopback funded prepaid settlement + quarantined unverified loopback.
+	t.Run("VerifiedNVIDIALoopback_And_QuarantinedUnverified", func(t *testing.T) {
+		t.Run("VerifiedNVIDIALoopback_FundedPrepaidSettlement", func(t *testing.T) {
+			reqStore, store := newRequestAndBillingStores(t)
+			pub, priv, err := ed25519.GenerateKey(nil)
+			if err != nil {
+				t.Fatalf("GenerateKey: %v", err)
+			}
+			account := "acct_golden_nv_ok"
+			payer := "0x2222222222222222222222222222222222222201"
+			nonce := "golden-nv-nonce-1"
+			fleetReq := "req_golden_nv_ok"
+			scope := AccountScopeForSettlement(account)
+			modelHash := strings.Repeat("c", 64)
+			var trace []goldenBillingTraceStep
+
+			before := snapshotPrepaidBillingDB(t, store, payer, nonce, "", account, fleetReq, "", unit)
+			p := PrepaidPayment{Payer: payer, Nonce: nonce, AccountID: account, PayTo: "0xpayto", AmountCredits: 2 * unit, FromBlock: 10, ValidBefore: 20}
+			if _, err := store.BeginPrepaidPayment(ctx, p, allowanceTestNow); err != nil {
+				t.Fatalf("BeginPrepaidPayment: %v", err)
+			}
+			after := snapshotPrepaidBillingDB(t, store, payer, nonce, "", account, fleetReq, "", unit)
+			trace = append(trace, goldenBillingTraceStep{Action: "BeginPrepaidPayment", Before: before, After: after})
+
+			before = after
+			if err := store.CreditPrepaidPayment(ctx, payer, nonce, "0xgoldennvtx1", allowanceTestNow); err != nil {
+				t.Fatalf("CreditPrepaidPayment: %v", err)
+			}
+			after = snapshotPrepaidBillingDB(t, store, payer, nonce, "", account, fleetReq, "", unit)
+			trace = append(trace, goldenBillingTraceStep{Action: "CreditPrepaidPayment", Before: before, After: after})
+
+			before = after
+			dec, err := store.AdmitPrepaid(ctx, account, fleetReq, "model-a", unit, true, allowanceTestNow)
+			if err != nil || !dec.Held {
+				t.Fatalf("AdmitPrepaid: dec=%+v err=%v", dec, err)
+			}
+			after = snapshotPrepaidBillingDB(t, store, payer, nonce, "", account, fleetReq, "", unit)
+			trace = append(trace, goldenBillingTraceStep{Action: "AdmitFleetPrepaidHold", Before: before, After: after})
+
+			before = after
+			if err := store.ClosePrepaidHold(ctx, account, fleetReq, allowanceTestNow.Add(time.Second)); err != nil {
+				t.Fatalf("ClosePrepaidHold: %v", err)
+			}
+			after = snapshotPrepaidBillingDB(t, store, payer, nonce, "", account, fleetReq, "", unit)
+			trace = append(trace, goldenBillingTraceStep{Action: "CloseFleetHold", Before: before, After: after})
+
+			before = after
+			coordReq := "coord_golden_nv_ok"
+			input, row := testHotPathInput(t, store)
+			row.AccountID = account
+			row.RequestID = coordReq
+			row.ExternalRequestID = fleetReq
+			row.ProviderAssignedID = "assigned-nv-1"
+			input.RequestID = coordReq
+			input.ProviderID = "provider-nv-1"
+			input.ProviderAssignedID = row.ProviderAssignedID
+			input.ProviderRuntimeSource = "llamacpp_loopback"
+			input.SettlementAccountScopeHash = SettlementAccountScopeHash(scope)
+			input.SettlementPolicyMode = RouteSnapshotModeEnforce
+			input.SettlementPolicyVersion = RouteSnapshotPolicyVersion
+
+			id := SettlementReceiptIdentity{
+				AccountScope: scope,
+				RequestID:    coordReq,
+				AttemptN:     int64(input.AttemptN),
+				ProviderID:   input.ProviderID,
+			}
+			snap, routeDigest := insertVerifiedNVIDIALoopbackRouteSnapshot(t, store, id, pub, modelHash)
+			content := "verified nvidia golden"
+			output := SettlementOutput{
+				Content:               content,
+				OutputPrefixStartByte: 0,
+				OutputPrefixEndByte:   int64(len(content)),
+				TerminalState:         TerminalStateNormalDone,
+			}
+			outputHash, _, err := jcs.CanonicalSHA256Hex(output.Value())
+			if err != nil {
+				t.Fatalf("CanonicalSHA256Hex(output): %v", err)
+			}
+			termTS := snap.RequestStartTSUnixMS + 50
+			promptN := *input.PromptTokens
+			compN := *input.CompletionTokens
+			header := signTestV04ReceiptHeader(t, priv, map[string]any{
+				"account_scope":                 scope,
+				"attempt_n":                     snap.AttemptN,
+				"catalog_body_digest":           snap.CatalogBodyDigest,
+				"catalog_id":                    snap.CatalogID,
+				"expected_catalog_model_hash":   modelHash,
+				"issued_at_unix_ms":             termTS,
+				"model_hash":                    modelHash,
+				"model_id":                      snap.ModelID,
+				"output_hash":                   outputHash,
+				"output_prefix_end_byte":        output.OutputPrefixEndByte,
+				"output_prefix_start_byte":      output.OutputPrefixStartByte,
+				"prompt_hash":                   snap.PromptHash,
+				"provider_id":                   snap.ProviderID,
+				"provider_receipt_key_id":       snap.ProviderReceiptKeyID,
+				"receipt_version":               "4",
+				"request_id":                    snap.RequestID,
+				"route_snapshot_digest":         routeDigest,
+				"route_snapshot_mode":           snap.RouteSnapshotMode,
+				"route_snapshot_policy_version": snap.RouteSnapshotPolicyVersion,
+				"signature_key_alg":             "Ed25519",
+				"terminal_state":                TerminalStateNormalDone,
+				"terminal_state_ts_unix_ms":     termTS,
+				"usage": SettlementUsage{
+					BillableInputTokens:  promptN,
+					BillableOutputTokens: compN,
+					DeliveredOutputBytes: int64(len(content)),
+					ObservedInputTokens:  promptN,
+					ObservedOutputTokens: compN,
+				}.Value(),
+			})
+			input.VerifiedNVIDIALoopback = true
+			input.VerifiedNVIDIALoopbackAccountScope = scope
+			input.VerifiedNVIDIALoopbackRouteDigest = routeDigest
+			input.VerifiedNVIDIALoopbackReceipt = header
+			input.VerifiedNVIDIALoopbackReceiptPubkey = pub
+			input.SettlementAttemptOutput = &SettlementAttemptOutput{
+				AccountScope:          scope,
+				RequestID:             coordReq,
+				AttemptN:              id.AttemptN,
+				ProviderID:            input.ProviderID,
+				Output:                output,
+				OutputAvailable:       true,
+				UsageSource:           UsageSourceCoordinatorObserved,
+				TerminalStateTSUnixMS: termTS,
+				Usage: SettlementUsage{
+					BillableInputTokens:  promptN,
+					BillableOutputTokens: compN,
+					DeliveredOutputBytes: int64(len(content)),
+					ObservedInputTokens:  promptN,
+					ObservedOutputTokens: compN,
+				},
+			}
+			if err := store.WriteHotPath(ctx, reqStore, row, input); err != nil {
+				t.Fatalf("WriteHotPath: %v", err)
+			}
+			if _, err := store.MaterializePendingSettlementAttemptOutputs(ctx, 10); err != nil {
+				t.Fatalf("MaterializePendingSettlementAttemptOutputs: %v", err)
+			}
+			if _, err := store.IngestSettlementReceipt(ctx, SettlementReceiptIngestionInput{
+				SettlementReceiptIdentity: id,
+				Header:                    header,
+				ProviderReceiptPubkey:     pub,
+				receiptReceivedUnixMS:     termTS + 10,
+			}); err != nil {
+				t.Fatalf("IngestSettlementReceipt: %v", err)
+			}
+			after = snapshotPrepaidBillingDB(t, store, payer, nonce, "", account, fleetReq, "", unit)
+			trace = append(trace, goldenBillingTraceStep{Action: "SettleVerifiedNVIDIALoopback", Before: before, After: after})
+
+			before = after
+			if _, err := store.ChargePrepaidHolds(ctx, allowanceTestNow.Add(2*time.Minute), time.Hour); err != nil {
+				t.Fatalf("ChargePrepaidHolds: %v", err)
+			}
+			after = snapshotPrepaidBillingDB(t, store, payer, nonce, "", account, fleetReq, "", unit)
+			trace = append(trace, goldenBillingTraceStep{Action: "ChargeFleetPrepaidHold", Before: before, After: after})
+
+			verifyBillingGoldenTrace(t, "billing-settlement.spec.json", trace)
+		})
+
+		t.Run("QuarantineUnverifiedLoopback_ZeroChargesHold", func(t *testing.T) {
+			reqStore, store := newRequestAndBillingStores(t)
+			account := "acct_golden_nv_quar"
+			payer := "0x2222222222222222222222222222222222222202"
+			nonce := "golden-nv-nonce-2"
+			fleetReq := "req_golden_nv_quar"
+			var trace []goldenBillingTraceStep
+
+			before := snapshotPrepaidBillingDB(t, store, payer, nonce, "", account, fleetReq, "", unit)
+			p := PrepaidPayment{Payer: payer, Nonce: nonce, AccountID: account, PayTo: "0xpayto", AmountCredits: 2 * unit, FromBlock: 10, ValidBefore: 20}
+			if _, err := store.BeginPrepaidPayment(ctx, p, allowanceTestNow); err != nil {
+				t.Fatalf("BeginPrepaidPayment: %v", err)
+			}
+			after := snapshotPrepaidBillingDB(t, store, payer, nonce, "", account, fleetReq, "", unit)
+			trace = append(trace, goldenBillingTraceStep{Action: "BeginPrepaidPayment", Before: before, After: after})
+
+			before = after
+			if err := store.CreditPrepaidPayment(ctx, payer, nonce, "0xgoldennvtx2", allowanceTestNow); err != nil {
+				t.Fatalf("CreditPrepaidPayment: %v", err)
+			}
+			after = snapshotPrepaidBillingDB(t, store, payer, nonce, "", account, fleetReq, "", unit)
+			trace = append(trace, goldenBillingTraceStep{Action: "CreditPrepaidPayment", Before: before, After: after})
+
+			before = after
+			dec, err := store.AdmitPrepaid(ctx, account, fleetReq, "model-a", unit, true, allowanceTestNow)
+			if err != nil || !dec.Held {
+				t.Fatalf("AdmitPrepaid: dec=%+v err=%v", dec, err)
+			}
+			after = snapshotPrepaidBillingDB(t, store, payer, nonce, "", account, fleetReq, "", unit)
+			trace = append(trace, goldenBillingTraceStep{Action: "AdmitFleetPrepaidHold", Before: before, After: after})
+
+			before = after
+			if err := store.ClosePrepaidHold(ctx, account, fleetReq, allowanceTestNow.Add(time.Second)); err != nil {
+				t.Fatalf("ClosePrepaidHold: %v", err)
+			}
+			after = snapshotPrepaidBillingDB(t, store, payer, nonce, "", account, fleetReq, "", unit)
+			trace = append(trace, goldenBillingTraceStep{Action: "CloseFleetHold", Before: before, After: after})
+
+			before = after
+			coordQuar := "coord_golden_nv_quar"
+			input, row := testHotPathInput(t, store)
+			row.AccountID = account
+			row.RequestID = coordQuar
+			row.ExternalRequestID = fleetReq
+			row.ProviderAssignedID = "assigned-nv-unver"
+			input.RequestID = coordQuar
+			input.ProviderID = "provider-nv-unver"
+			input.ProviderAssignedID = row.ProviderAssignedID
+			input.ProviderRuntimeSource = "llamacpp_loopback"
+			input.SettlementPolicyMode = RouteSnapshotModeEnforce
+			if err := store.WriteHotPath(ctx, reqStore, row, input); err != nil {
+				t.Fatalf("WriteHotPath(unverified): %v", err)
+			}
+			after = snapshotPrepaidBillingDB(t, store, payer, nonce, "", account, fleetReq, "", unit)
+			trace = append(trace, goldenBillingTraceStep{Action: "QuarantineUnverifiedLoopback", Before: before, After: after})
+
+			before = after
+			if _, err := store.ChargePrepaidHolds(ctx, allowanceTestNow.Add(2*time.Minute), time.Hour); err != nil {
+				t.Fatalf("ChargePrepaidHolds: %v", err)
+			}
+			after = snapshotPrepaidBillingDB(t, store, payer, nonce, "", account, fleetReq, "", unit)
+			trace = append(trace, goldenBillingTraceStep{Action: "ZeroChargeFleetPrepaidHold", Before: before, After: after})
+
+			verifyBillingGoldenTrace(t, "billing-settlement.spec.json", trace)
+		})
 	})
 }
 

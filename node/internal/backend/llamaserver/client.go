@@ -408,6 +408,7 @@ func prepareRequestBody(req ChatRequest) ([]byte, error) {
 		}
 		streamOpts["include_usage"] = true
 		body["stream_options"] = streamOpts
+		body["timings_per_token"] = true
 	} else {
 		delete(body, "stream_options")
 	}
@@ -669,14 +670,27 @@ func (c *Client) readNonStream(ctx context.Context, body io.Reader) (*ChatResult
 
 func applyUsageAndTimings(u *Usage, tps *float64, usage *rawUsage, timings *rawTimings) {
 	if timings != nil {
-		if timings.PromptTokens > 0 && u.PromptTokens == 0 {
-			u.PromptTokens = timings.PromptTokens + timings.CacheTokens
-		}
-		if timings.CompletionTokens > 0 && u.CompletionTokens == 0 {
-			u.CompletionTokens = timings.CompletionTokens
-		}
-		if timings.CacheTokens > 0 && u.CachedPromptTokens == 0 {
-			u.CachedPromptTokens = timings.CacheTokens
+		if usage == nil {
+			if timingsPrompt := timings.PromptTokens + timings.CacheTokens; timingsPrompt > u.PromptTokens {
+				u.PromptTokens = timingsPrompt
+			}
+			if timings.CompletionTokens > u.CompletionTokens {
+				u.CompletionTokens = timings.CompletionTokens
+			}
+			if timings.CacheTokens > u.CachedPromptTokens {
+				u.CachedPromptTokens = timings.CacheTokens
+			}
+			u.TotalTokens = u.PromptTokens + u.CompletionTokens
+		} else {
+			if timings.PromptTokens > 0 && u.PromptTokens == 0 {
+				u.PromptTokens = timings.PromptTokens + timings.CacheTokens
+			}
+			if timings.CompletionTokens > 0 && u.CompletionTokens == 0 {
+				u.CompletionTokens = timings.CompletionTokens
+			}
+			if timings.CacheTokens > 0 && u.CachedPromptTokens == 0 {
+				u.CachedPromptTokens = timings.CacheTokens
+			}
 		}
 		if timings.TPS > 0 {
 			*tps = timings.TPS

@@ -857,10 +857,19 @@ func (s *session) executeInference(ctx context.Context, req InferenceRequest, ac
 			s.mu.Lock()
 			deliveredBytes := active.deliveredBytes
 			s.mu.Unlock()
-			if req.Stream && deliveredBytes > 0 && result != nil {
-				if prefix := result.DeliveredPrefix(deliveredBytes); prefix != nil {
-					s.attachSettlement(&req, &end, prefix, "buyer_cancel")
+			switch {
+			case req.Stream && deliveredBytes > 0:
+				if result != nil {
+					if prefix := result.DeliveredPrefix(deliveredBytes); prefix != nil {
+						s.attachSettlement(&req, &end, prefix, "buyer_cancel")
+					}
 				}
+			case deliveredBytes == 0:
+				emptyRes := &llamaserver.ChatResult{}
+				if result != nil {
+					emptyRes.Usage = result.Usage
+				}
+				s.attachSettlement(&req, &end, emptyRes, "buyer_cancel")
 			}
 		case errors.Is(err, llamaserver.ErrContextExceeded):
 			end.Status = "error_context_exceeded"

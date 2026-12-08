@@ -256,11 +256,28 @@ func (s *Server) rememberLegacyModelAdmissionRouteExpectation(state *forwardStat
 }
 
 func (s *Server) verifiedNVIDIALoopbackPaidEligible(p pool.Provider) bool {
+	if s == nil || !s.settlementEnforceMode() {
+		return false
+	}
 	if !p.VerifiedNVIDIALoopback ||
 		p.AdmissionSandboxed ||
 		p.AdmissionEvidenceStale ||
-		p.AdmissionCeilingExcluded {
+		p.AdmissionCeilingExcluded ||
+		p.MaxAdmittedMinRAMGB <= 0 {
 		return false
+	}
+	if m, ok := p.EntryMember(); ok && !m.Primary {
+		if m.AdmissionCeilingExcluded() || !m.CatalogMinRAMKnown || m.CatalogMinRAMGB <= 0 || m.CatalogMinRAMGB > p.MaxAdmittedMinRAMGB {
+			return false
+		}
+	}
+	for _, wm := range p.WarmModels {
+		if wm.Primary {
+			continue
+		}
+		if wm.AdmissionCeilingExcluded() || !wm.CatalogMinRAMKnown || wm.CatalogMinRAMGB <= 0 || wm.CatalogMinRAMGB > p.MaxAdmittedMinRAMGB {
+			return false
+		}
 	}
 	if !p.VerifiedNVIDIALoopbackIdentityValid() {
 		return false
@@ -268,7 +285,7 @@ func (s *Server) verifiedNVIDIALoopbackPaidEligible(p pool.Provider) bool {
 	if p.ArtifactIdentity.Member.ModelID != strings.ToLower(strings.TrimSpace(p.ModelID)) {
 		return false
 	}
-	if s != nil && !p.ArtifactIdentity.Provenance.Fresh(s.now()) {
+	if !p.ArtifactIdentity.Provenance.Fresh(s.now()) {
 		return false
 	}
 	if !validProviderReceiptPubkey(p) {

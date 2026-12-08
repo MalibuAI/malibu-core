@@ -880,7 +880,8 @@ func verifiedNVIDIALoopbackRecoverableTx(ctx context.Context, tx *sql.Tx, id Set
 	if err != nil {
 		return false
 	}
-	if route.PoolID != "" ||
+	if route.RouteSnapshotMode != RouteSnapshotModeEnforce ||
+		route.PoolID != "" ||
 		route.RuntimeSource != "" ||
 		route.ExpectedCatalogModelHashAlgorithm != modelidentity.GGUFFileV1 ||
 		route.ArtifactID == "" ||

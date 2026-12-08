@@ -62,6 +62,13 @@ type WarmModel struct {
 	// on its own (SPEC-001-R016 Trust).
 	ExpectedModelHash string     `json:"-"`
 	HashStatus        HashStatus `json:"hash_status,omitempty"`
+	// CatalogMinRAMKnown and CatalogMinRAMGB record the resolved autotune
+	// catalog min_ram_gb for this member when populated by ws admission/heartbeat.
+	CatalogMinRAMKnown bool `json:"-"`
+	CatalogMinRAMGB    int  `json:"-"`
+	// admissionCeilingExcluded marks a further member excluded under the session's
+	// MaxAdmittedMinRAMGB hardware ceiling.
+	admissionCeilingExcluded bool
 	// forwardedInFlight counts this member's accepted forwarded dispatches,
 	// like Provider.forwardedInFlight does for the primary. It follows the
 	// member by model id across heartbeats, promotion included.
@@ -83,11 +90,16 @@ type WarmModel struct {
 	// declared warm set or becomes primary (the session's pin is then its
 	// authority, reset on a model change as for any session).
 	identityPin *IdentityPin
-	// refusalHold mirrors the session's queueFullHold for this member: a
-	// refusal (MarkForwardedSlotFullFor) closes its seats while SlotsFree
-	// keeps the coordinator's own count; a ready heartbeat reporting free
-	// seats lifts it, taking the lower of the two counts.
+	// refusedSeatConsumed closes its seats while SlotsFree keeps the
+	// coordinator's own count; a ready heartbeat reporting free seats lifts
+	// it, taking the lower of the two counts.
 	refusalHold bool
+}
+
+// AdmissionCeilingExcluded reports whether this warm-set member was excluded
+// by the session's MaxAdmittedMinRAMGB hardware ceiling.
+func (m WarmModel) AdmissionCeilingExcluded() bool {
+	return m.admissionCeilingExcluded
 }
 
 // ModelKey is the SPEC-010 canonical model id (surrounding whitespace
@@ -346,8 +358,10 @@ func (r *Registry) applyWarmModelsLocked(p *Provider, incoming []WarmModel, inFl
 			m.forwardedInFlight = p.forwardedInFlight
 			m.ExpectedModelHash = p.ExpectedModelHash
 			m.HashStatus = p.HashStatus
+			m.admissionCeilingExcluded = false
 			continue
 		}
+		m.admissionCeilingExcluded = p.MaxAdmittedMinRAMGB > 0 && (!m.CatalogMinRAMKnown || m.CatalogMinRAMGB > p.MaxAdmittedMinRAMGB)
 		m.forwardedInFlight = inFlight[key]
 		m.identityPin = p.warmPins[r.SanctionKey(m.ModelID)]
 		old, known := prior[key]
@@ -528,6 +542,7 @@ func warmEntryView(session Provider, m WarmModel) Provider {
 	v.CandidateRowIdentity = ""
 	v.ToolSelectionCapabilities = m.ToolSelectionCapabilities
 	v.VisionRuntimeCapabilities = m.VisionRuntimeCapabilities
+	v.AdmissionCeilingExcluded = session.AdmissionCeilingExcluded || m.admissionCeilingExcluded
 	v.ComputeIntegritySuspended = m.computeIntegritySuspended
 	v.ComputeIntegrityPassing = m.computeIntegrityPassing
 	thermal := session.capacitySafetyHold && !session.queueFullHold

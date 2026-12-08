@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math/big"
 	"net/http"
 	"strings"
 	"time"
@@ -27,6 +28,7 @@ CREATE TABLE IF NOT EXISTS routed_holds (
     prompt_rate_per_mtok INTEGER NOT NULL CHECK(prompt_rate_per_mtok > 0),
     completion_rate_per_mtok INTEGER NOT NULL CHECK(completion_rate_per_mtok > 0),
     global_multiplier_ppm INTEGER NOT NULL CHECK(global_multiplier_ppm > 0),
+    wholesale_applied INTEGER NOT NULL DEFAULT 0 CHECK(wholesale_applied IN (0,1)),
     status TEXT NOT NULL CHECK(status IN ('active','closed')),
     created_at TEXT NOT NULL,
     closed_at TEXT NULL
@@ -47,6 +49,7 @@ CREATE TABLE IF NOT EXISTS routed_billing_charges (
     prompt_rate_per_mtok INTEGER NOT NULL CHECK(prompt_rate_per_mtok > 0),
     completion_rate_per_mtok INTEGER NOT NULL CHECK(completion_rate_per_mtok > 0),
     global_multiplier_ppm INTEGER NOT NULL CHECK(global_multiplier_ppm > 0),
+    wholesale_applied INTEGER NOT NULL DEFAULT 0 CHECK(wholesale_applied IN (0,1)),
     provider_share_bps INTEGER NOT NULL DEFAULT 0 CHECK(provider_share_bps = 0),
     gross_credits INTEGER NOT NULL CHECK(gross_credits >= 0),
     provider_credits INTEGER NOT NULL DEFAULT 0 CHECK(provider_credits = 0),
@@ -107,6 +110,7 @@ type RoutedHold struct {
 	PromptRatePerMtok   int64  `json:"prompt_rate_per_mtok"`
 	CompletionRateMtok  int64  `json:"completion_rate_per_mtok"`
 	GlobalMultiplierPPM int64  `json:"global_multiplier_ppm"`
+	WholesaleApplied    bool   `json:"wholesale_applied,omitempty"`
 	Status              string `json:"status"`
 	CreatedAt           string `json:"created_at"`
 	ClosedAt            string `json:"closed_at,omitempty"`
@@ -136,6 +140,7 @@ type RoutedCharge struct {
 	PromptRatePerMtok   int64  `json:"prompt_rate_per_mtok"`
 	CompletionRateMtok  int64  `json:"completion_rate_per_mtok"`
 	GlobalMultiplierPPM int64  `json:"global_multiplier_ppm"`
+	WholesaleApplied    bool   `json:"wholesale_applied,omitempty"`
 	ProviderShareBps    int64  `json:"provider_share_bps"`
 	GrossCredits        int64  `json:"gross_credits"`
 	ProviderCredits     int64  `json:"provider_credits"`
@@ -147,6 +152,24 @@ type RoutedCharge struct {
 func (s *Store) ensureRoutedBillingTables(ctx context.Context) error {
 	if _, err := s.db.ExecContext(ctx, routedBillingSchema); err != nil {
 		return fmt.Errorf("routed billing schema: %w", err)
+	}
+	for _, item := range []struct {
+		table string
+		sql   string
+	}{
+		{"routed_holds", `ALTER TABLE routed_holds ADD COLUMN wholesale_applied INTEGER NOT NULL DEFAULT 0 CHECK(wholesale_applied IN (0,1))`},
+		{"routed_billing_charges", `ALTER TABLE routed_billing_charges ADD COLUMN wholesale_applied INTEGER NOT NULL DEFAULT 0 CHECK(wholesale_applied IN (0,1))`},
+	} {
+		exists, err := s.columnExists(ctx, item.table, "wholesale_applied")
+		if err != nil {
+			return fmt.Errorf("routed billing: check %s.wholesale_applied: %w", item.table, err)
+		}
+		if exists {
+			continue
+		}
+		if _, err := s.db.ExecContext(ctx, item.sql); err != nil {
+			return fmt.Errorf("routed billing: migrate %s.wholesale_applied: %w", item.table, err)
+		}
 	}
 	return nil
 }
@@ -172,6 +195,15 @@ func ComputeRoutedBoundCredits(promptTokens, completionTokens int64, rate RateCa
 		return 0, fmt.Errorf("%w: computed credit bound must be positive", ErrRoutedInvalid)
 	}
 	return bound, nil
+}
+
+func scaleRateByMultiplierPPM(rate, multiplierPPM int64) int64 {
+	if rate <= 0 || multiplierPPM <= 0 {
+		return 0
+	}
+	num := new(big.Int).Mul(big.NewInt(rate), big.NewInt(multiplierPPM))
+	num.Quo(num, big.NewInt(1_000_000))
+	return num.Int64()
 }
 
 func newRoutedHoldID() (string, error) {
@@ -233,6 +265,12 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 			return fmt.Errorf("%w: request_id already admitted", ErrRoutedHoldConflict)
 		}
 
+		effectivePromptRate := in.PromptRatePerMtok
+		effectiveCompletionRate := in.CompletionRateMtok
+		effectiveMultiplierPPM := in.GlobalMultiplierPPM
+		effectiveBound := boundCredits
+		wholesaleApplied := false
+
 		chosenFunding := in.Funding
 		if chosenFunding == RoutedFundingAuto {
 			granted, spent, held, err := allowanceBalance(ctx, conn, in.AccountID, day)
@@ -266,6 +304,35 @@ SELECT EXISTS(SELECT 1 FROM prepaid_balances WHERE account_id = ?1)
 			}
 		}
 
+		if chosenFunding == RoutedFundingPrepaid {
+			if wsPrompt, wsCompletion, _, ok, err := wholesaleRateOverrideTx(ctx, conn, in.AccountID, in.NormalizedModel, in.Now); err != nil {
+				return err
+			} else if ok {
+				// Guarantee members NEVER pay more than non-members on either leg,
+				// even if global_multiplier_ppm < 1_000_000 or PAYG rates drop below wholesale.
+				normalPrompt := scaleRateByMultiplierPPM(in.PromptRatePerMtok, in.GlobalMultiplierPPM)
+				normalCompletion := scaleRateByMultiplierPPM(in.CompletionRateMtok, in.GlobalMultiplierPPM)
+				if wsPrompt < normalPrompt || wsCompletion < normalCompletion {
+					chosenPrompt := min(normalPrompt, wsPrompt)
+					chosenCompletion := min(normalCompletion, wsCompletion)
+					if chosenPrompt > 0 && chosenCompletion > 0 {
+						wsBound, err := ComputeRoutedBoundCredits(in.MaxPromptTokens, in.MaxOutputTokens, RateCardEntry{
+							PromptCreditsPerMtok:     chosenPrompt,
+							CompletionCreditsPerMtok: chosenCompletion,
+						}, 1_000_000)
+						if err != nil {
+							return err
+						}
+						effectivePromptRate = chosenPrompt
+						effectiveCompletionRate = chosenCompletion
+						effectiveMultiplierPPM = 1_000_000
+						effectiveBound = wsBound
+						wholesaleApplied = true
+					}
+				}
+			}
+		}
+
 		switch chosenFunding {
 		case RoutedFundingPrepaid:
 			var prepaidKnown int
@@ -282,10 +349,10 @@ SELECT EXISTS(SELECT 1 FROM prepaid_balances WHERE account_id = ?1)
 			if err != nil {
 				return err
 			}
-			if bal.Available() <= 0 || boundCredits > bal.Available() {
+			if bal.Available() <= 0 || effectiveBound > bal.Available() {
 				return ErrRoutedInsufficientPrepaid
 			}
-			promoBound := min(boundCredits, bal.PromoAvailable())
+			promoBound := min(effectiveBound, bal.PromoAvailable())
 			if err := upsertPromoHoldTx(ctx, conn, in.AccountID, in.RequestID, "routed", promoBound, false, in.Now); err != nil {
 				return err
 			}
@@ -294,7 +361,7 @@ SELECT EXISTS(SELECT 1 FROM prepaid_balances WHERE account_id = ?1)
 			if err != nil {
 				return err
 			}
-			if granted <= 0 || boundCredits > remainingAllowance(granted, spent, held) {
+			if granted <= 0 || effectiveBound > remainingAllowance(granted, spent, held) {
 				return ErrRoutedAllowanceExhausted
 			}
 		}
@@ -303,16 +370,21 @@ SELECT EXISTS(SELECT 1 FROM prepaid_balances WHERE account_id = ?1)
 			return fmt.Errorf("routed billing: compat floor: %w", err)
 		}
 		createdAt := in.Now.UTC().Format(time.RFC3339Nano)
+		wholesaleAppliedInt := 0
+		if wholesaleApplied {
+			wholesaleAppliedInt = 1
+		}
 		if _, err := conn.ExecContext(ctx, `
 INSERT INTO routed_holds (
     hold_id, account_id, request_id, model, normalized_model, funding, day,
     max_prompt_tokens, max_output_tokens, bound_credits,
     prompt_rate_per_mtok, completion_rate_per_mtok, global_multiplier_ppm,
-    status, created_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)`,
+    wholesale_applied, status, created_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)`,
 			holdID, in.AccountID, in.RequestID, in.Model, in.NormalizedModel, chosenFunding, day,
-			in.MaxPromptTokens, in.MaxOutputTokens, boundCredits,
-			in.PromptRatePerMtok, in.CompletionRateMtok, in.GlobalMultiplierPPM, createdAt); err != nil {
+			in.MaxPromptTokens, in.MaxOutputTokens, effectiveBound,
+			effectivePromptRate, effectiveCompletionRate, effectiveMultiplierPPM,
+			wholesaleAppliedInt, createdAt); err != nil {
 			return fmt.Errorf("routed billing: insert hold: %w", err)
 		}
 		out = RoutedHold{
@@ -325,10 +397,11 @@ INSERT INTO routed_holds (
 			Day:                 day,
 			MaxPromptTokens:     in.MaxPromptTokens,
 			MaxOutputTokens:     in.MaxOutputTokens,
-			BoundCredits:        boundCredits,
-			PromptRatePerMtok:   in.PromptRatePerMtok,
-			CompletionRateMtok:  in.CompletionRateMtok,
-			GlobalMultiplierPPM: in.GlobalMultiplierPPM,
+			BoundCredits:        effectiveBound,
+			PromptRatePerMtok:   effectivePromptRate,
+			CompletionRateMtok:  effectiveCompletionRate,
+			GlobalMultiplierPPM: effectiveMultiplierPPM,
+			WholesaleApplied:    wholesaleApplied,
 			Status:              "active",
 			CreatedAt:           createdAt,
 		}
@@ -404,18 +477,22 @@ func (s *Store) CloseRoutedHold(ctx context.Context, in RoutedCloseInput) (Route
 		}
 
 		chargedAt := in.Now.UTC().Format(time.RFC3339Nano)
+		wholesaleAppliedInt := 0
+		if hold.WholesaleApplied {
+			wholesaleAppliedInt = 1
+		}
 		res, err := conn.ExecContext(ctx, `
 INSERT INTO routed_billing_charges (
     hold_id, request_id, account_id, model, normalized_model, funding, day,
     prompt_tokens, completion_tokens, cached_prompt_tokens,
     prompt_rate_per_mtok, completion_rate_per_mtok, global_multiplier_ppm,
-    provider_share_bps, gross_credits, provider_credits, operator_credits,
+    wholesale_applied, provider_share_bps, gross_credits, provider_credits, operator_credits,
     settle_reason, charged_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, 0, ?, 0, ?, ?, ?)`,
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 0, ?, 0, ?, ?, ?)`,
 			hold.HoldID, hold.RequestID, hold.AccountID, hold.Model, hold.NormalizedModel, hold.Funding, hold.Day,
 			promptTok, compTok,
 			hold.PromptRatePerMtok, hold.CompletionRateMtok, hold.GlobalMultiplierPPM,
-			grossCredits, grossCredits, in.SettleReason, chargedAt)
+			wholesaleAppliedInt, grossCredits, grossCredits, in.SettleReason, chargedAt)
 		if err != nil {
 			return fmt.Errorf("routed billing: insert charge: %w", err)
 		}
@@ -431,7 +508,7 @@ INSERT INTO routed_billing_charges (
 			if err != nil {
 				return err
 			}
-			if usdcCharge > 0 {
+			if usdcCharge > 0 && !hold.WholesaleApplied {
 				refID := fmt.Sprintf("routed:%d:%s", chargeID, hold.RequestID)
 				if err := s.accrueAffiliateCommissionTx(ctx, conn, hold.AccountID, "routed", refID, hold.Model, hold.NormalizedModel, usdcCharge, grossCredits, 0, in.Now); err != nil {
 					return err
@@ -453,6 +530,7 @@ INSERT INTO routed_billing_charges (
 			PromptRatePerMtok:   hold.PromptRatePerMtok,
 			CompletionRateMtok:  hold.CompletionRateMtok,
 			GlobalMultiplierPPM: hold.GlobalMultiplierPPM,
+			WholesaleApplied:    hold.WholesaleApplied,
 			ProviderShareBps:    0,
 			GrossCredits:        grossCredits,
 			ProviderCredits:     0,
@@ -579,18 +657,19 @@ func scanRoutedHoldByRequestID(ctx context.Context, q allowanceDB, requestID str
 
 func scanRoutedHoldWhere(ctx context.Context, q allowanceDB, clause, arg string) (RoutedHold, bool, error) {
 	var h RoutedHold
+	var wholesaleAppliedInt int
 	var closed sql.NullString
 	err := q.QueryRowContext(ctx, `
 SELECT hold_id, account_id, request_id, model, normalized_model, funding, day,
        max_prompt_tokens, max_output_tokens, bound_credits,
        prompt_rate_per_mtok, completion_rate_per_mtok, global_multiplier_ppm,
-       status, created_at, closed_at
+       wholesale_applied, status, created_at, closed_at
   FROM routed_holds
  WHERE `+clause, arg).Scan(
 		&h.HoldID, &h.AccountID, &h.RequestID, &h.Model, &h.NormalizedModel, &h.Funding, &h.Day,
 		&h.MaxPromptTokens, &h.MaxOutputTokens, &h.BoundCredits,
 		&h.PromptRatePerMtok, &h.CompletionRateMtok, &h.GlobalMultiplierPPM,
-		&h.Status, &h.CreatedAt, &closed,
+		&wholesaleAppliedInt, &h.Status, &h.CreatedAt, &closed,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return RoutedHold{}, false, nil
@@ -598,6 +677,7 @@ SELECT hold_id, account_id, request_id, model, normalized_model, funding, day,
 	if err != nil {
 		return RoutedHold{}, false, fmt.Errorf("routed billing: scan hold: %w", err)
 	}
+	h.WholesaleApplied = wholesaleAppliedInt == 1
 	h.ClosedAt = closed.String
 	return h, true, nil
 }
@@ -612,18 +692,19 @@ func scanRoutedChargeByRequestID(ctx context.Context, q allowanceDB, requestID s
 
 func scanRoutedChargeWhere(ctx context.Context, q allowanceDB, clause, arg string) (RoutedCharge, bool, error) {
 	var c RoutedCharge
+	var wholesaleAppliedInt int
 	err := q.QueryRowContext(ctx, `
 SELECT charge_id, hold_id, request_id, account_id, model, normalized_model, funding, day,
        prompt_tokens, completion_tokens, cached_prompt_tokens,
        prompt_rate_per_mtok, completion_rate_per_mtok, global_multiplier_ppm,
-       provider_share_bps, gross_credits, provider_credits, operator_credits,
+       wholesale_applied, provider_share_bps, gross_credits, provider_credits, operator_credits,
        settle_reason, charged_at
   FROM routed_billing_charges
  WHERE `+clause, arg).Scan(
 		&c.ChargeID, &c.HoldID, &c.RequestID, &c.AccountID, &c.Model, &c.NormalizedModel, &c.Funding, &c.Day,
 		&c.PromptTokens, &c.CompletionTokens, &c.CachedPromptTokens,
 		&c.PromptRatePerMtok, &c.CompletionRateMtok, &c.GlobalMultiplierPPM,
-		&c.ProviderShareBps, &c.GrossCredits, &c.ProviderCredits, &c.OperatorCredits,
+		&wholesaleAppliedInt, &c.ProviderShareBps, &c.GrossCredits, &c.ProviderCredits, &c.OperatorCredits,
 		&c.SettleReason, &c.ChargedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -632,5 +713,6 @@ SELECT charge_id, hold_id, request_id, account_id, model, normalized_model, fund
 	if err != nil {
 		return RoutedCharge{}, false, fmt.Errorf("routed billing: scan charge: %w", err)
 	}
+	c.WholesaleApplied = wholesaleAppliedInt == 1
 	return c, true, nil
 }

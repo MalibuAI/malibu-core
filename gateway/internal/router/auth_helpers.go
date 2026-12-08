@@ -245,6 +245,10 @@ func (s *Server) requireBearer(w http.ResponseWriter, r *http.Request) (storage.
 		writeError(w, http.StatusForbidden, "permission_error", "account_blocked", "Account blocked")
 		return storage.KeyValidation{}, false
 	}
+	if !validation.Active {
+		writeError(w, http.StatusForbidden, "permission_error", "account_inactive", "API key or account is not active")
+		return storage.KeyValidation{}, false
+	}
 	return validation, true
 }
 

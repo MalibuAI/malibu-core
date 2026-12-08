@@ -15,10 +15,11 @@ cd "$(dirname "$0")/.."
 # in a binary whose -ldflags-stamped version still reports "clean" via
 # `git describe` (which also ignores untracked files for its --dirty
 # suffix). See M0-5 Phase 1 follow-up.
-DIRTY_STATE="$(git status --porcelain -- .)"
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+DIRTY_STATE="$(git -C "$REPO_ROOT" status --porcelain -- gateway ehbp relayblind)"
 if [ -z "${FORCE_DIRTY:-}" ] && [ -n "$DIRTY_STATE" ]; then
   echo "refusing to build with uncommitted or untracked changes (set FORCE_DIRTY=1 to override)" >&2
-  git status --short -- . >&2
+  git -C "$REPO_ROOT" status --short -- gateway ehbp relayblind >&2
   exit 1
 fi
 
@@ -36,7 +37,12 @@ if [ -n "${FORCE_DIRTY:-}" ] && [ -n "$DIRTY_STATE" ]; then
   esac
 fi
 
+REPRO_BUILD_FLAGS=(-trimpath -buildvcs=false)
+
 OUT="dist/gateway-linux-amd64"
+TEE_ROUTER_OUT="dist/tee-router-linux-amd64"
 mkdir -p dist
-GOOS=linux GOARCH=amd64 go build -ldflags "-X main.version=${VERSION}" -o "$OUT" ./cmd/gateway
+CGO_ENABLED=0 GOENV=off GOFLAGS='' GOWORK=off GOOS=linux GOARCH=amd64 go build "${REPRO_BUILD_FLAGS[@]}" -ldflags "-s -w -X main.version=${VERSION}" -o "$OUT" ./cmd/gateway
 echo "built $OUT @ ${VERSION}"
+CGO_ENABLED=0 GOENV=off GOFLAGS='' GOWORK=off GOOS=linux GOARCH=amd64 go build "${REPRO_BUILD_FLAGS[@]}" -ldflags "-s -w" -o "$TEE_ROUTER_OUT" ./cmd/tee-router
+echo "built $TEE_ROUTER_OUT @ ${VERSION}"

@@ -1,0 +1,15 @@
+{
+  "base_spec": "golden/specs/zdr-confinement.spec.json",
+  "bug_description": "Planted defect: ExecuteConfinedInference writes decrypted plaintext to disk, violating the NoPersistence ZDR invariant.",
+  "expected_violation": "NoPersistence",
+  "override_actions": [
+    {
+      "name": "ExecuteConfinedInference",
+      "guard": "request_phase == 'decrypting' and os_confinement == 'active' and cache_isolated",
+      "updates": {
+        "request_phase": "'inferring'",
+        "plaintext_persisted": "True"
+      }
+    }
+  ]
+}

@@ -115,9 +115,9 @@ else
     exit 1
   }
   trap 'rm -rf "${RELEASE_BUILD_INPUT_DIR:-}"' EXIT HUP INT TERM
-  # The module replace is ../relayblind. The snapshot has to keep that
-  # sibling or the exact-tag build cannot resolve the protocol module.
-  git -C "$REPO_ROOT" archive --format=tar "$COORDINATOR_RELEASE_COMMIT" -- coordinator relayblind | tar -xf - -C "$RELEASE_BUILD_INPUT_DIR"
+  # The module replaces are ../relayblind and ../ehbp. Keep both siblings
+  # so the exact-tag build resolves all local protocol modules.
+  git -C "$REPO_ROOT" archive --format=tar "$COORDINATOR_RELEASE_COMMIT" -- coordinator relayblind ehbp | tar -xf - -C "$RELEASE_BUILD_INPUT_DIR"
   BUILD_WORK_DIR="$RELEASE_BUILD_INPUT_DIR/coordinator"
 fi
 # `git describe --dirty` only marks modifications to tracked files. If
@@ -133,9 +133,11 @@ if [ -n "${FORCE_DIRTY:-}" ] && [ -n "$DIRTY_STATE" ]; then
   esac
 fi
 
+REPRO_BUILD_FLAGS=(-trimpath -buildvcs=false)
+
 OUT="$SOURCE_DIR/dist/coordinator-linux-amd64"
 mkdir -p "$SOURCE_DIR/dist"
-(cd "$BUILD_WORK_DIR" && GOENV=off GOFLAGS='' GOWORK=off GOOS=linux GOARCH=amd64 go build -ldflags "-X main.version=${VERSION}" -o "$OUT" ./cmd/coordinator)
+(cd "$BUILD_WORK_DIR" && CGO_ENABLED=0 GOENV=off GOFLAGS='' GOWORK=off GOOS=linux GOARCH=amd64 go build "${REPRO_BUILD_FLAGS[@]}" -ldflags "-s -w -X main.version=${VERSION}" -o "$OUT" ./cmd/coordinator)
 echo "built $OUT @ ${VERSION}"
 
 # coordinator-cli ships alongside the daemon so the operator has token
@@ -147,17 +149,17 @@ echo "built $OUT @ ${VERSION}"
 # no main.version symbol; the deploy script logs which build it just
 # installed.
 CLI_OUT="$SOURCE_DIR/dist/coordinator-cli-linux-amd64"
-(cd "$BUILD_WORK_DIR" && GOENV=off GOFLAGS='' GOWORK=off GOOS=linux GOARCH=amd64 go build -o "$CLI_OUT" ./cmd/coordinator-cli)
+(cd "$BUILD_WORK_DIR" && CGO_ENABLED=0 GOENV=off GOFLAGS='' GOWORK=off GOOS=linux GOARCH=amd64 go build "${REPRO_BUILD_FLAGS[@]}" -ldflags "-s -w" -o "$CLI_OUT" ./cmd/coordinator-cli)
 echo "built $CLI_OUT @ ${VERSION}"
 
 INVENTORY_OUT="$SOURCE_DIR/dist/stats-inventory-sync-linux-amd64"
-(cd "$BUILD_WORK_DIR" && GOENV=off GOFLAGS='' GOWORK=off GOOS=linux GOARCH=amd64 go build -o "$INVENTORY_OUT" ./cmd/stats-inventory-sync)
+(cd "$BUILD_WORK_DIR" && CGO_ENABLED=0 GOENV=off GOFLAGS='' GOWORK=off GOOS=linux GOARCH=amd64 go build "${REPRO_BUILD_FLAGS[@]}" -ldflags "-s -w" -o "$INVENTORY_OUT" ./cmd/stats-inventory-sync)
 echo "built $INVENTORY_OUT @ ${VERSION}"
 
 BILLING_MIRROR_OUT="$SOURCE_DIR/dist/stats-billing-mirror-linux-amd64"
-(cd "$BUILD_WORK_DIR" && GOENV=off GOFLAGS='' GOWORK=off GOOS=linux GOARCH=amd64 go build -o "$BILLING_MIRROR_OUT" ./cmd/stats-billing-mirror)
+(cd "$BUILD_WORK_DIR" && CGO_ENABLED=0 GOENV=off GOFLAGS='' GOWORK=off GOOS=linux GOARCH=amd64 go build "${REPRO_BUILD_FLAGS[@]}" -ldflags "-s -w" -o "$BILLING_MIRROR_OUT" ./cmd/stats-billing-mirror)
 echo "built $BILLING_MIRROR_OUT @ ${VERSION}"
 
 HARDWARE_VERIFIER_OUT="$SOURCE_DIR/dist/stats-hardware-verifier-linux-amd64"
-(cd "$BUILD_WORK_DIR" && GOENV=off GOFLAGS='' GOWORK=off GOOS=linux GOARCH=amd64 go build -o "$HARDWARE_VERIFIER_OUT" ./cmd/stats-hardware-verifier)
+(cd "$BUILD_WORK_DIR" && CGO_ENABLED=0 GOENV=off GOFLAGS='' GOWORK=off GOOS=linux GOARCH=amd64 go build "${REPRO_BUILD_FLAGS[@]}" -ldflags "-s -w" -o "$HARDWARE_VERIFIER_OUT" ./cmd/stats-hardware-verifier)
 echo "built $HARDWARE_VERIFIER_OUT @ ${VERSION}"

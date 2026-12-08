@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""Generate a deterministic confinement & reproducible-binary SHA-256 manifest.
+
+Produces canonical sorted JSON suitable for Ed25519 signing in Malibu release
+pipelines (Tier 2 Confined ZDR, #14). Zero external dependencies.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import re
+import sys
+from pathlib import Path
+from typing import Any
+
+HEX_COMMIT_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
+
+
+def hash_and_size_file(path: Path) -> tuple[str, int]:
+    """Read path once in streaming chunks and return (sha256_hex, size_bytes)."""
+    h = hashlib.sha256()
+    size = 0
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+            size += len(chunk)
+    return h.hexdigest(), size
+
+
+def _validate_entries(kind: str, items: list[tuple[str, Path]]) -> list[dict[str, Any]]:
+    seen: set[str] = set()
+    entries = []
+    for name, path in sorted(items, key=lambda item: item[0]):
+        if not name:
+            raise ValueError(f"{kind} entry has empty name")
+        if name in seen:
+            raise ValueError(f"duplicate {kind} name: {name!r}")
+        if path.is_symlink():
+            raise ValueError(f"{kind} path must not be a symlink: {path}")
+        if not path.is_file():
+            raise FileNotFoundError(f"missing {kind} file: {path}")
+        seen.add(name)
+        digest, size = hash_and_size_file(path)
+        entries.append({
+            "name": name,
+            "sha256": digest,
+            "size_bytes": size,
+        })
+    return entries
+
+
+def build_manifest(
+    *,
+    release_version: str,
+    git_commit: str,
+    artifacts: list[tuple[str, Path]],
+    confinement_profiles: list[tuple[str, Path]],
+    zdr_spec_path: Path | None = None,
+) -> dict[str, Any]:
+    ver = release_version.strip()
+    commit = git_commit.strip().lower()
+    if not ver:
+        raise ValueError("release_version must be non-empty")
+    if not HEX_COMMIT_RE.match(commit):
+        raise ValueError(f"git_commit must be 7-40 hex characters, got {git_commit!r}")
+    if not artifacts and not confinement_profiles:
+        raise ValueError("at least one --artifact or --profile is required")
+
+    artifact_entries = _validate_entries("artifact", artifacts)
+    profile_entries = _validate_entries("profile", confinement_profiles)
+
+    manifest: dict[str, Any] = {
+        "schema": "malibu.confinement-manifest.v1",
+        "release_version": ver,
+        "git_commit": commit,
+        "reproducible_build_flags": [
+            "CGO_ENABLED=0",
+            "-trimpath",
+            "-buildvcs=false",
+        ],
+        "artifacts": artifact_entries,
+        "confinement_profiles": profile_entries,
+    }
+    if zdr_spec_path is not None:
+        if zdr_spec_path.is_symlink():
+            raise ValueError(f"zdr-spec path must not be a symlink: {zdr_spec_path}")
+        if not zdr_spec_path.is_file():
+            raise FileNotFoundError(f"missing zdr spec file: {zdr_spec_path}")
+        spec_raw = zdr_spec_path.read_bytes()
+        spec_json = json.loads(spec_raw.decode("utf-8"))
+        if spec_json.get("id") != "zdr-confinement":
+            raise ValueError("zdr-spec JSON must have id == 'zdr-confinement'")
+        manifest["zdr_formal_spec"] = {
+            "path": zdr_spec_path.name,
+            "sha256": hashlib.sha256(spec_raw).hexdigest(),
+        }
+    return manifest
+
+
+def parse_named_path(spec: str) -> tuple[str, Path]:
+    if "=" in spec:
+        name, raw = spec.split("=", 1)
+        return name.strip(), Path(raw)
+    p = Path(spec)
+    return p.name, p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Generate Confined ZDR release manifest.")
+    parser.add_argument("--release-version", required=True)
+    parser.add_argument("--git-commit", required=True)
+    parser.add_argument("--artifact", action="append", default=[], help="[name=]path to reproducible binary")
+    parser.add_argument("--profile", action="append", default=[], help="[name=]path to confinement profile")
+    parser.add_argument("--zdr-spec", type=Path, default=None, help="Path to zdr-confinement.spec.json")
+    parser.add_argument("--out", type=Path, default=None, help="Write manifest JSON to path (default stdout)")
+    args = parser.parse_args(argv)
+
+    artifacts = [parse_named_path(a) for a in args.artifact]
+    profiles = [parse_named_path(p) for p in args.profile]
+    try:
+        manifest = build_manifest(
+            release_version=args.release_version,
+            git_commit=args.git_commit,
+            artifacts=artifacts,
+            confinement_profiles=profiles,
+            zdr_spec_path=args.zdr_spec,
+        )
+    except (ValueError, FileNotFoundError, json.JSONDecodeError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    rendered = json.dumps(manifest, indent=2, sort_keys=True) + "\n"
+    if args.out is not None:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(rendered, encoding="utf-8")
+    else:
+        sys.stdout.write(rendered)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

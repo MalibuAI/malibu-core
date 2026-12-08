@@ -150,6 +150,18 @@
         "gateway/internal/router/privacy_directory.go",
         "gateway/internal/router/pool_selection.go"
       ]
+    },
+    "zdr-confinement": {
+      "spec_file": "golden/specs/zdr-confinement.spec.json",
+      "spec_sha256": "a1bda71d02abb70ad42f3c683954203ffec89b3f7d6dd73d781d61c77727539e",
+      "broken_config": "golden/specs/zdr-confinement.broken.json",
+      "broken_sha256": "d08ebea4787ef04cbca8ed9c0ef500554164781ded750064b913888f4dfcde95",
+      "modeled_files": [
+        "ehbp/identity.go",
+        "ehbp/middleware.go",
+        "ehbp/tdx_binding.go",
+        "gateway/cmd/tee-router/main.go"
+      ]
     }
   }
 }

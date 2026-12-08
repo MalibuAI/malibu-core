@@ -173,3 +173,53 @@ func TestFetchAndVerifyBlocksRedirectsAndCleartextRemote(t *testing.T) {
 		t.Fatalf("expected VALID, got %+v", res)
 	}
 }
+
+func TestVerifyPinsModelWeightRootHashAndBinaryZDRProof(t *testing.T) {
+	keys := []byte("ohttp-keys-weights-test")
+	keySum := sha256.Sum256(keys)
+	confSum := sha256.Sum256([]byte("seccomp-weights"))
+	weightSum := sha256.Sum256([]byte("dm-verity-root-v1"))
+	proofSum := sha256.Sum256([]byte("binary-zdr-proof-v1"))
+	var rd [ReportDataSize]byte
+	copy(rd[:32], keySum[:])
+	copy(rd[32:], confSum[:])
+
+	bundle := AttestationBundle{
+		KeyID:                "ehbp-weights",
+		OHTTPKeysSHA256:      hex.EncodeToString(keySum[:]),
+		ReportDataHex:        hex.EncodeToString(rd[:]),
+		ConfinementHash:      hex.EncodeToString(confSum[:]),
+		ModelWeightRootHash:  hex.EncodeToString(weightSum[:]),
+		BinaryZDRProofSHA256: hex.EncodeToString(proofSum[:]),
+		Boundary:             "tee",
+		RAMOnlyKey:           true,
+		Attested:             true,
+		QuoteHex:             makeSyntheticTDXQuoteHex(4, tdxTeeTypeTDX, 0, tdxV5BodySizeTD10, rd),
+	}
+
+	okRes := Verify(keys, bundle, VerifyOptions{
+		ExpectedWeightRootHash:  hex.EncodeToString(weightSum[:]),
+		ExpectedBinaryProofHash: hex.EncodeToString(proofSum[:]),
+		RequireAttested:         true,
+		RequireRAMOnlyKey:       true,
+	})
+	if !okRes.Valid {
+		t.Fatalf("expected VALID with matching weight & binary proof hashes, got %+v", okRes)
+	}
+
+	badWeightRes := Verify(keys, bundle, VerifyOptions{
+		ExpectedWeightRootHash: "0000000000000000000000000000000000000000000000000000000000000000",
+		RequireAttested:        true,
+	})
+	if badWeightRes.Valid {
+		t.Fatalf("expected INVALID on weight root hash mismatch, got %+v", badWeightRes)
+	}
+
+	badProofRes := Verify(keys, bundle, VerifyOptions{
+		ExpectedBinaryProofHash: "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+		RequireAttested:         true,
+	})
+	if badProofRes.Valid {
+		t.Fatalf("expected INVALID on binary ZDR proof mismatch, got %+v", badProofRes)
+	}
+}

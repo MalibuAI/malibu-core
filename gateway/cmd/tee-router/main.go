@@ -59,6 +59,8 @@ type config struct {
 	StrictZDR                   bool
 	TDXQuoteSocket              string
 	ConfinementProfileHash      string
+	ModelWeightRootHash         string
+	BinaryZDRProofSHA256        string
 	QuoteProvider               ehbp.TDXQuoteProvider
 	MaxRequestBytes             int64
 	HeaderTimeout               time.Duration
@@ -71,23 +73,25 @@ type usageCounts struct {
 }
 
 type teeRouter struct {
-	mu              sync.RWMutex
-	identity        *ehbp.Identity
-	cachedQuote     *ehbp.TDXQuoteResponse
-	cachedQuoteKey  string
-	upstreamBase    *url.URL
-	upstreamKey     string
-	inboundToken    string
-	boundary        string
-	requireEHBP     bool
-	ramOnlyKey      bool
-	strictZDR       bool
-	confinementHash [32]byte
-	hasConfinement  bool
-	quoteProvider   ehbp.TDXQuoteProvider
-	maxReqBytes     int64
-	client          *http.Client
-	logger          *slog.Logger
+	mu                   sync.RWMutex
+	identity             *ehbp.Identity
+	cachedQuote          *ehbp.TDXQuoteResponse
+	cachedQuoteKey       string
+	upstreamBase         *url.URL
+	upstreamKey          string
+	inboundToken         string
+	boundary             string
+	requireEHBP          bool
+	ramOnlyKey           bool
+	strictZDR            bool
+	confinementHash      [32]byte
+	hasConfinement       bool
+	modelWeightRootHash  string
+	binaryZDRProofSHA256 string
+	quoteProvider        ehbp.TDXQuoteProvider
+	maxReqBytes          int64
+	client               *http.Client
+	logger               *slog.Logger
 }
 
 func isLoopbackHost(host string) bool {
@@ -141,6 +145,18 @@ func newTEERouter(id *ehbp.Identity, cfg config, logger *slog.Logger) (*teeRoute
 		copy(confinementHash[:], decoded)
 		hasConfinement = true
 	}
+	modelWeightRootHash := strings.ToLower(strings.TrimSpace(cfg.ModelWeightRootHash))
+	if modelWeightRootHash != "" {
+		if decoded, decErr := hex.DecodeString(modelWeightRootHash); decErr != nil || len(decoded) != 32 {
+			return nil, fmt.Errorf("model-weight-root-hash must be 64 hex characters (32 bytes)")
+		}
+	}
+	binaryZDRProofSHA256 := strings.ToLower(strings.TrimSpace(cfg.BinaryZDRProofSHA256))
+	if binaryZDRProofSHA256 != "" {
+		if decoded, decErr := hex.DecodeString(binaryZDRProofSHA256); decErr != nil || len(decoded) != 32 {
+			return nil, fmt.Errorf("binary-zdr-proof-sha256 must be 64 hex characters (32 bytes)")
+		}
+	}
 	quoteProvider := cfg.QuoteProvider
 	if quoteProvider == nil && strings.TrimSpace(cfg.TDXQuoteSocket) != "" {
 		quoteProvider = &ehbp.DstackSocketQuoteProvider{SocketPath: strings.TrimSpace(cfg.TDXQuoteSocket)}
@@ -167,18 +183,20 @@ func newTEERouter(id *ehbp.Identity, cfg config, logger *slog.Logger) (*teeRoute
 	baseTr.ResponseHeaderTimeout = headerTimeout
 
 	return &teeRouter{
-		identity:        id,
-		upstreamBase:    u,
-		upstreamKey:     strings.TrimSpace(cfg.UpstreamAPIKey),
-		inboundToken:    strings.TrimSpace(cfg.InboundAuthToken),
-		boundary:        boundary,
-		requireEHBP:     cfg.RequireEHBP,
-		ramOnlyKey:      strings.TrimSpace(cfg.KeyFile) == "",
-		strictZDR:       cfg.StrictZDR,
-		confinementHash: confinementHash,
-		hasConfinement:  hasConfinement,
-		quoteProvider:   quoteProvider,
-		maxReqBytes:     maxReq,
+		identity:             id,
+		upstreamBase:         u,
+		upstreamKey:          strings.TrimSpace(cfg.UpstreamAPIKey),
+		inboundToken:         strings.TrimSpace(cfg.InboundAuthToken),
+		boundary:             boundary,
+		requireEHBP:          cfg.RequireEHBP,
+		ramOnlyKey:           strings.TrimSpace(cfg.KeyFile) == "",
+		strictZDR:            cfg.StrictZDR,
+		confinementHash:      confinementHash,
+		hasConfinement:       hasConfinement,
+		modelWeightRootHash:  modelWeightRootHash,
+		binaryZDRProofSHA256: binaryZDRProofSHA256,
+		quoteProvider:        quoteProvider,
+		maxReqBytes:          maxReq,
 		client: &http.Client{
 			Transport: baseTr,
 			CheckRedirect: func(*http.Request, []*http.Request) error {
@@ -302,11 +320,13 @@ func (tr *teeRouter) handleAttestation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	bundle := ehbp.TDXAttestationBundle{
-		KeyID:           fp,
-		OHTTPKeysSHA256: hex.EncodeToString(sum[:]),
-		ReportDataHex:   hex.EncodeToString(rd[:]),
-		Boundary:        tr.boundary,
-		RAMOnlyKey:      tr.ramOnlyKey,
+		KeyID:                fp,
+		OHTTPKeysSHA256:      hex.EncodeToString(sum[:]),
+		ReportDataHex:        hex.EncodeToString(rd[:]),
+		ModelWeightRootHash:  tr.modelWeightRootHash,
+		BinaryZDRProofSHA256: tr.binaryZDRProofSHA256,
+		Boundary:             tr.boundary,
+		RAMOnlyKey:           tr.ramOnlyKey,
 	}
 	if tr.hasConfinement {
 		bundle.ConfinementHash = hex.EncodeToString(tr.confinementHash[:])
@@ -1015,6 +1035,8 @@ func main() {
 	flag.BoolVar(&cfg.StrictZDR, "strict-zdr", strictZDRDefault, "Enforce strict ZDR cache isolation (disable prompt/KV caching and upstream store)")
 	flag.StringVar(&cfg.TDXQuoteSocket, "tdx-quote-socket", strings.TrimSpace(os.Getenv("TEE_ROUTER_TDX_QUOTE_SOCKET")), "Optional dstack/tappd Unix socket for Intel TDX report_data quote binding")
 	flag.StringVar(&cfg.ConfinementProfileHash, "confinement-profile-hash", strings.TrimSpace(os.Getenv("TEE_ROUTER_CONFINEMENT_HASH")), "Optional 64-hex SHA-256 hash of the active seccomp/Landlock confinement profile")
+	flag.StringVar(&cfg.ModelWeightRootHash, "model-weight-root-hash", strings.TrimSpace(os.Getenv("TEE_ROUTER_MODEL_WEIGHT_ROOT_HASH")), "Optional 64-hex dm-verity root hash of verified model weights (#18)")
+	flag.StringVar(&cfg.BinaryZDRProofSHA256, "binary-zdr-proof-sha256", strings.TrimSpace(os.Getenv("TEE_ROUTER_BINARY_ZDR_PROOF_SHA256")), "Optional 64-hex SHA-256 digest of the Tier 3 binary ZDR proof (#15)")
 	flag.Int64Var(&cfg.MaxRequestBytes, "max-request-bytes", defaultMaxRequestBytes, "Maximum decrypted request size in bytes")
 	flag.DurationVar(&cfg.HeaderTimeout, "header-timeout", defaultUpstreamHeaderWait, "Upstream response header timeout")
 	flag.Parse()

@@ -1,11 +1,11 @@
 {
   "id": "zdr-confinement",
   "name": "Confined ZDR Enclave & Channel Binding",
-  "spec_version": "1.0.0",
-  "description": "Models Tier 2 Confined ZDR invariants across ephemeral RAM-only HPKE key generation, OS confinement activation, TDX report_data binding (SHA256(ohttp-keys) || confinement_hash), strict-ZDR cache isolation, and post-response RAM zeroization.",
+  "spec_version": "1.1.0",
+  "description": "Models Tier 2 Confined ZDR invariants across ephemeral RAM-only HPKE key generation, key rotation invalidation, OS confinement activation, TDX report_data binding (SHA256(ohttp-keys) || confinement_hash), strict-ZDR cache isolation, error-abort zeroization, and post-response RAM zeroization.",
   "db_state_mapping": {
-    "hpke_key_state": "ehbp.KeyPair RAM residency (uninitialized | ram_ephemeral | persisted_disk)",
-    "tdx_binding": "ehbp.BuildReportDataWithConfinement TDX quote binding state",
+    "hpke_key_state": "ehbp.Identity RAM residency (uninitialized | ram_ephemeral | persisted_disk)",
+    "tdx_binding": "ehbp.ReportDataWithConfinement TDX quote binding state",
     "os_confinement": "Linux seccomp/Landlock/prctl or macOS sandbox-exec enforcement state",
     "request_phase": "gateway/cmd/tee-router request lifecycle (idle | decrypting | inferring | zeroized)",
     "cache_isolated": "strict-ZDR stripNestedCacheFields + store deletion active for request",
@@ -64,6 +64,13 @@
       }
     },
     {
+      "name": "RotateRAMHPKEKey",
+      "guard": "hpke_key_state == 'ram_ephemeral' and request_phase == 'idle' and tdx_binding != 'unbound'",
+      "updates": {
+        "tdx_binding": "'unbound'"
+      }
+    },
+    {
       "name": "EnableOSConfinement",
       "guard": "os_confinement == 'disabled' and request_phase == 'idle'",
       "updates": {
@@ -71,8 +78,15 @@
       }
     },
     {
+      "name": "BindTDXKeysOnly",
+      "guard": "hpke_key_state == 'ram_ephemeral' and os_confinement == 'disabled' and tdx_binding == 'unbound' and request_phase == 'idle'",
+      "updates": {
+        "tdx_binding": "'bound_keys_only'"
+      }
+    },
+    {
       "name": "BindTDXReportData",
-      "guard": "hpke_key_state == 'ram_ephemeral' and os_confinement == 'active' and tdx_binding == 'unbound' and request_phase == 'idle'",
+      "guard": "hpke_key_state == 'ram_ephemeral' and os_confinement == 'active' and tdx_binding in ['unbound', 'bound_keys_only'] and request_phase == 'idle'",
       "updates": {
         "tdx_binding": "'bound_keys_and_confinement'"
       }
@@ -91,6 +105,15 @@
       "guard": "request_phase == 'decrypting' and os_confinement == 'active' and cache_isolated",
       "updates": {
         "request_phase": "'inferring'"
+      }
+    },
+    {
+      "name": "AbortAndZeroize",
+      "guard": "request_phase in ['decrypting', 'inferring']",
+      "updates": {
+        "request_phase": "'zeroized'",
+        "plaintext_in_ram": "False",
+        "cache_isolated": "False"
       }
     },
     {
@@ -129,7 +152,7 @@
     {
       "name": "ZeroizedLeavesNoPlaintextInRAM",
       "expr": "request_phase != 'zeroized' or not plaintext_in_ram",
-      "description": "Completed requests zeroize plaintext buffers from RAM."
+      "description": "Completed or aborted requests zeroize plaintext buffers from RAM."
     }
   ],
   "terminal_states": [

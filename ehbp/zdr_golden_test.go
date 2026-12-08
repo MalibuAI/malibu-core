@@ -2,6 +2,7 @@ package ehbp
 
 import (
 	"crypto/sha256"
+	"encoding/hex"
 	"testing"
 )
 
@@ -40,13 +41,17 @@ func TestGoldenTrace_ZDRConfinement(t *testing.T) {
 	}
 }
 
-// FuzzGoldenZDRTDXBinding fuzzes TDX report_data verification against arbitrary
-// key configs and confinement digests to prove zero panics and fail-closed checks.
+// FuzzGoldenZDRTDXBinding fuzzes TDX report_data verification and quote parsing
+// against arbitrary key configs, confinement digests, and malformed quote bytes
+// to prove zero panics and fail-closed verification.
 func FuzzGoldenZDRTDXBinding(f *testing.F) {
 	seedKeys := []byte("ohttp-keys-seed")
 	seedConf := sha256.Sum256([]byte("confinement-seed"))
-	f.Add(seedKeys, seedConf[:])
-	f.Fuzz(func(t *testing.T, keysDoc []byte, confSlice []byte) {
+	f.Add(seedKeys, seedConf[:], []byte{4, 0})
+	f.Fuzz(func(t *testing.T, keysDoc []byte, confSlice []byte, rawQuote []byte) {
+		// Never panic on arbitrary TDX quote bytes
+		_, _ = TDXQuoteReportData(hex.EncodeToString(rawQuote))
+
 		if len(keysDoc) == 0 {
 			return
 		}
@@ -58,6 +63,11 @@ func FuzzGoldenZDRTDXBinding(f *testing.F) {
 		copy(rd[32:], confHash[:])
 		if err := VerifyReportDataWithConfinement(keysDoc, confHash, rd); err != nil {
 			t.Fatalf("valid binding failed verification: %v", err)
+		}
+		badRD := rd
+		badRD[0] ^= 0xff
+		if err := VerifyReportDataWithConfinement(keysDoc, confHash, badRD); err == nil {
+			t.Fatalf("tampered report_data unexpectedly passed verification")
 		}
 	})
 }

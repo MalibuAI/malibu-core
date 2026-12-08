@@ -10,17 +10,45 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Any
 
+HEX_COMMIT_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 
-def sha256_file(path: Path) -> str:
+
+def hash_and_size_file(path: Path) -> tuple[str, int]:
+    """Read path once in streaming chunks and return (sha256_hex, size_bytes)."""
     h = hashlib.sha256()
+    size = 0
     with path.open("rb") as fh:
         for chunk in iter(lambda: fh.read(65536), b""):
             h.update(chunk)
-    return h.hexdigest()
+            size += len(chunk)
+    return h.hexdigest(), size
+
+
+def _validate_entries(kind: str, items: list[tuple[str, Path]]) -> list[dict[str, Any]]:
+    seen: set[str] = set()
+    entries = []
+    for name, path in sorted(items, key=lambda item: item[0]):
+        if not name:
+            raise ValueError(f"{kind} entry has empty name")
+        if name in seen:
+            raise ValueError(f"duplicate {kind} name: {name!r}")
+        if path.is_symlink():
+            raise ValueError(f"{kind} path must not be a symlink: {path}")
+        if not path.is_file():
+            raise FileNotFoundError(f"missing {kind} file: {path}")
+        seen.add(name)
+        digest, size = hash_and_size_file(path)
+        entries.append({
+            "name": name,
+            "sha256": digest,
+            "size_bytes": size,
+        })
+    return entries
 
 
 def build_manifest(
@@ -31,26 +59,22 @@ def build_manifest(
     confinement_profiles: list[tuple[str, Path]],
     zdr_spec_path: Path | None = None,
 ) -> dict[str, Any]:
-    artifact_entries = []
-    for name, path in sorted(artifacts, key=lambda item: item[0]):
-        artifact_entries.append({
-            "name": name,
-            "sha256": sha256_file(path),
-            "size_bytes": path.stat().st_size,
-        })
+    ver = release_version.strip()
+    commit = git_commit.strip().lower()
+    if not ver:
+        raise ValueError("release_version must be non-empty")
+    if not HEX_COMMIT_RE.match(commit):
+        raise ValueError(f"git_commit must be 7-40 hex characters, got {git_commit!r}")
+    if not artifacts and not confinement_profiles:
+        raise ValueError("at least one --artifact or --profile is required")
 
-    profile_entries = []
-    for name, path in sorted(confinement_profiles, key=lambda item: item[0]):
-        profile_entries.append({
-            "name": name,
-            "sha256": sha256_file(path),
-            "size_bytes": path.stat().st_size,
-        })
+    artifact_entries = _validate_entries("artifact", artifacts)
+    profile_entries = _validate_entries("profile", confinement_profiles)
 
     manifest: dict[str, Any] = {
         "schema": "malibu.confinement-manifest.v1",
-        "release_version": release_version,
-        "git_commit": git_commit,
+        "release_version": ver,
+        "git_commit": commit,
         "reproducible_build_flags": [
             "CGO_ENABLED=0",
             "-trimpath",
@@ -60,9 +84,17 @@ def build_manifest(
         "confinement_profiles": profile_entries,
     }
     if zdr_spec_path is not None:
+        if zdr_spec_path.is_symlink():
+            raise ValueError(f"zdr-spec path must not be a symlink: {zdr_spec_path}")
+        if not zdr_spec_path.is_file():
+            raise FileNotFoundError(f"missing zdr spec file: {zdr_spec_path}")
+        spec_raw = zdr_spec_path.read_bytes()
+        spec_json = json.loads(spec_raw.decode("utf-8"))
+        if spec_json.get("id") != "zdr-confinement":
+            raise ValueError("zdr-spec JSON must have id == 'zdr-confinement'")
         manifest["zdr_formal_spec"] = {
             "path": zdr_spec_path.name,
-            "sha256": sha256_file(zdr_spec_path),
+            "sha256": hashlib.sha256(spec_raw).hexdigest(),
         }
     return manifest
 
@@ -70,8 +102,7 @@ def build_manifest(
 def parse_named_path(spec: str) -> tuple[str, Path]:
     if "=" in spec:
         name, raw = spec.split("=", 1)
-        p = Path(raw)
-        return name.strip(), p
+        return name.strip(), Path(raw)
     p = Path(spec)
     return p.name, p
 
@@ -88,21 +119,18 @@ def main(argv: list[str] | None = None) -> int:
 
     artifacts = [parse_named_path(a) for a in args.artifact]
     profiles = [parse_named_path(p) for p in args.profile]
-    for _, p in artifacts + profiles:
-        if not p.is_file():
-            print(f"missing input file: {p}", file=sys.stderr)
-            return 2
-    if args.zdr_spec is not None and not args.zdr_spec.is_file():
-        print(f"missing zdr spec file: {args.zdr_spec}", file=sys.stderr)
+    try:
+        manifest = build_manifest(
+            release_version=args.release_version,
+            git_commit=args.git_commit,
+            artifacts=artifacts,
+            confinement_profiles=profiles,
+            zdr_spec_path=args.zdr_spec,
+        )
+    except (ValueError, FileNotFoundError, json.JSONDecodeError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
         return 2
 
-    manifest = build_manifest(
-        release_version=args.release_version,
-        git_commit=args.git_commit,
-        artifacts=artifacts,
-        confinement_profiles=profiles,
-        zdr_spec_path=args.zdr_spec,
-    )
     rendered = json.dumps(manifest, indent=2, sort_keys=True) + "\n"
     if args.out is not None:
         args.out.parent.mkdir(parents=True, exist_ok=True)

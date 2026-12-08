@@ -19,6 +19,7 @@ import (
 
 	"github.com/MalibuAI/malibu-core/node/internal/backend/llamaserver"
 	"github.com/MalibuAI/malibu-core/node/internal/config"
+	"github.com/MalibuAI/malibu-core/node/internal/confinement"
 	"github.com/MalibuAI/malibu-core/node/internal/telemetry/nvidia"
 	"github.com/MalibuAI/malibu-core/node/internal/ws"
 )
@@ -200,7 +201,9 @@ func runServe(ctx context.Context, globalConfigPath string, args []string, stdou
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	configPath := globalConfigPath
+	var zdrConfinementFlag bool
 	fs.StringVar(&configPath, "config", globalConfigPath, "path to malibu-node YAML config file")
+	fs.BoolVar(&zdrConfinementFlag, "zdr-confinement", false, "enforce Tier 1 Confined ZDR OS sandboxing (Linux prctl + Landlock + loopback-only backend)")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
@@ -215,10 +218,20 @@ func runServe(ctx context.Context, globalConfigPath string, args []string, stdou
 		logger.Printf("config error: %v", err)
 		return 1
 	}
+	if zdrConfinementFlag {
+		cfg.ZDRConfinement.Enabled = true
+		cfg.ZDRConfinement.RequireLandlock = true
+	}
 
 	if cfg.Backend != config.BackendLlamaServer {
 		logger.Printf("backend %q is not yet implemented in this build (use %q)", cfg.Backend, config.BackendLlamaServer)
 		return 1
+	}
+	if cfg.ZDRConfinement.Enabled {
+		if err := confinement.ValidateLoopbackEndpoint(cfg.LlamaServerURL); err != nil {
+			logger.Printf("zdr confinement error: %v", err)
+			return 1
+		}
 	}
 
 	backendClient, err := llamaserver.NewClient(cfg.LlamaServerURL)
@@ -237,6 +250,39 @@ func runServe(ctx context.Context, globalConfigPath string, args []string, stdou
 	if err != nil {
 		logger.Printf("ws client init error: %v", err)
 		return 1
+	}
+
+	if cfg.ZDRConfinement.Enabled {
+		roPaths := cfg.ZDRConfinement.ReadOnlyPaths
+		if len(roPaths) == 0 {
+			for _, candidate := range []string{
+				"/etc/ssl",
+				"/etc/ca-certificates",
+				"/usr/share/ca-certificates",
+				"/etc/pki",
+				"/etc/resolv.conf",
+				"/run/systemd/resolve",
+				"/etc/hosts",
+				"/etc/nsswitch.conf",
+				"/etc/localtime",
+				"/etc/services",
+				"/proc/meminfo",
+			} {
+				if _, statErr := os.Stat(candidate); statErr == nil {
+					roPaths = append(roPaths, candidate)
+				}
+			}
+		}
+		if err := confinement.Enforce(confinement.Policy{
+			Name:                 "malibu-node",
+			ReadOnlyPaths:        roPaths,
+			RequireLandlock:      cfg.ZDRConfinement.RequireLandlock,
+			RequireOSConfinement: true,
+		}); err != nil {
+			logger.Printf("zdr confinement enforcement failed: %v", err)
+			return 1
+		}
+		logger.Printf("Tier 1 Confined ZDR OS confinement active (require_landlock=%v)", cfg.ZDRConfinement.RequireLandlock)
 	}
 
 	fmt.Fprintf(stdout, "malibu-node %s serving model=%s backend=%s coordinator=%s\n",

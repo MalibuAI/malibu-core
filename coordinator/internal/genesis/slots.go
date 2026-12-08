@@ -17,7 +17,7 @@ CREATE TABLE IF NOT EXISTS genesis_season1_slots (
     provider_id    TEXT    NOT NULL UNIQUE,
     hardware_class TEXT    NOT NULL CHECK(hardware_class IN ('apple_silicon', 'nvidia')),
     gpu_tier       TEXT    NOT NULL,
-    ram_gb         INTEGER NOT NULL CHECK(ram_gb >= 16),
+    ram_gb         INTEGER NOT NULL CHECK(ram_gb >= 8),
     claimed_at_utc TEXT    NOT NULL,
     revoked_at_utc TEXT    NULL,
     revoked_reason TEXT    NULL
@@ -78,6 +78,41 @@ func InitSlotsTable(ctx context.Context, writeDB *sql.DB) error {
 	} {
 		if _, err := writeDB.ExecContext(ctx, alter); err != nil && !strings.Contains(strings.ToLower(err.Error()), "duplicate column name") {
 			return fmt.Errorf("genesis migrate slots table: %w", err)
+		}
+	}
+	// Rebuild pre-existing tables created with CHECK(ram_gb >= 16) so 8 GB Apple Silicon nodes can claim slots.
+	var tableSQL string
+	if err := writeDB.QueryRowContext(ctx, `SELECT COALESCE(sql, '') FROM sqlite_master WHERE type='table' AND name='genesis_season1_slots'`).Scan(&tableSQL); err == nil && strings.Contains(tableSQL, "ram_gb >= 16") {
+		tx, txErr := writeDB.BeginTx(ctx, nil)
+		if txErr != nil {
+			return fmt.Errorf("genesis rebuild slots tx: %w", txErr)
+		}
+		rebuildStmts := []string{
+			`DROP TRIGGER IF EXISTS trg_genesis_season1_slots_no_update`,
+			`DROP TRIGGER IF EXISTS trg_genesis_season1_slots_no_delete`,
+			`CREATE TABLE genesis_season1_slots_new (
+				slot           INTEGER PRIMARY KEY CHECK(slot BETWEEN 1 AND 100),
+				provider_id    TEXT    NOT NULL UNIQUE,
+				hardware_class TEXT    NOT NULL CHECK(hardware_class IN ('apple_silicon', 'nvidia')),
+				gpu_tier       TEXT    NOT NULL,
+				ram_gb         INTEGER NOT NULL CHECK(ram_gb >= 8),
+				claimed_at_utc TEXT    NOT NULL,
+				revoked_at_utc TEXT    NULL,
+				revoked_reason TEXT    NULL
+			)`,
+			`INSERT INTO genesis_season1_slots_new (slot, provider_id, hardware_class, gpu_tier, ram_gb, claimed_at_utc, revoked_at_utc, revoked_reason)
+			 SELECT slot, provider_id, hardware_class, gpu_tier, ram_gb, claimed_at_utc, revoked_at_utc, revoked_reason FROM genesis_season1_slots`,
+			`DROP TABLE genesis_season1_slots`,
+			`ALTER TABLE genesis_season1_slots_new RENAME TO genesis_season1_slots`,
+		}
+		for _, stmt := range rebuildStmts {
+			if _, err := tx.ExecContext(ctx, stmt); err != nil {
+				_ = tx.Rollback()
+				return fmt.Errorf("genesis rebuild slots table: %w", err)
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("genesis rebuild slots commit: %w", err)
 		}
 	}
 	if _, err := writeDB.ExecContext(ctx, genesisSlotsTriggersSchema); err != nil {

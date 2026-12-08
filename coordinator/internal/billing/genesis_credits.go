@@ -71,6 +71,15 @@ func QueryGenesisPaidCredits(ctx context.Context, readDB *sql.DB, sinceUTC time.
 			   AND ph.status = 'charged'
 			   AND ph.charged_credits > 0
 		)`)
+		// Operator-funded continuous buyer-runner & wholesale accounts (acct_ops_*)
+		// settle directly into spec022_payable_request_credits without a prepaid_holds row.
+		paidClauses = append(paidClauses, `(lower(rl.account_id) LIKE 'acct_ops_%' AND NOT EXISTS (
+			SELECT 1 FROM prepaid_holds ph_any
+			 WHERE ph_any.account_id = rl.account_id
+			   AND ph_any.request_id = rl.external_request_id
+		))`)
+	} else {
+		paidClauses = append(paidClauses, `lrc.provider_credits > 0`)
 	}
 	if flags.allowanceRequestSplits {
 		paidClauses = append(paidClauses, `EXISTS (

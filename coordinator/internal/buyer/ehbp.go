@@ -2,6 +2,7 @@ package buyer
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -18,13 +19,14 @@ import (
 )
 
 const (
-	ehbpWSRequestPrefix      = "ehbp1:"
-	ehbpWSContinuationPrefix = "ehbp1c:"
-	ehbpWSErrorKeyMismatch   = "error_ehbp_key_mismatch"
-	ehbpModelHeader          = "X-Malibu-Model"
-	ehbpKeyIDHeader          = "X-Malibu-EHBP-Key-ID"
-	ehbpFamilyHeader         = "X-Malibu-EHBP-Family"
-	ehbpBoundaryHeader       = "X-Malibu-EHBP-Boundary"
+	ehbpWSRequestPrefix        = "ehbp1:"
+	ehbpWSContinuationPrefix   = "ehbp1c:"
+	ehbpWSErrorKeyMismatch     = "error_ehbp_key_mismatch"
+	ehbpSettlementOutputPrefix = "ehbp-output-sha256:"
+	ehbpModelHeader            = "X-Malibu-Model"
+	ehbpKeyIDHeader            = "X-Malibu-EHBP-Key-ID"
+	ehbpFamilyHeader           = "X-Malibu-EHBP-Family"
+	ehbpBoundaryHeader         = "X-Malibu-EHBP-Boundary"
 )
 
 type ehbpBillingBounds struct {
@@ -303,6 +305,8 @@ func (s *Server) handleEHBPChat(w http.ResponseWriter, r *http.Request, state *f
 	flusher, _ := w.(http.Flusher)
 	wroteHeader := false
 	var bytesRelayed int64
+	ehbpOutputHasher := sha256.New()
+	startedAt := s.now().UTC()
 	emitChunk := func(raw string) error {
 		var frameBytes []byte
 		if !wroteHeader {
@@ -347,11 +351,27 @@ func (s *Server) handleEHBPChat(w http.ResponseWriter, r *http.Request, state *f
 		if _, err := w.Write(frameBytes); err != nil {
 			return err
 		}
+		_, _ = ehbpOutputHasher.Write(frameBytes)
 		bytesRelayed += int64(len(frameBytes))
 		if flusher != nil {
 			flusher.Flush()
 		}
 		return nil
+	}
+
+	ehbpOutputContent := func() string {
+		if bytesRelayed == 0 {
+			return ""
+		}
+		return ehbpSettlementOutputPrefix + hex.EncodeToString(ehbpOutputHasher.Sum(nil))
+	}
+
+	resolveTerminalTS := func(providerTS int64) int64 {
+		now := s.now().UTC()
+		if ts, ok := trustedProviderTerminalStateTSInt(providerTS, startedAt, now); ok {
+			return ts
+		}
+		return now.UnixMilli()
 	}
 
 	estCompFromRelayed := func() int64 {
@@ -365,8 +385,8 @@ func (s *Server) handleEHBPChat(w http.ResponseWriter, r *http.Request, state *f
 		return est
 	}
 
-	recordTerminalRow := func(status int, pTok, cTok *int64, errMsg, errCode, faultFlag, termState, receipt string) {
-		output := settlementOutputForContent("", nil, nil, termState)
+	recordTerminalRow := func(status int, pTok, cTok *int64, errMsg, errCode, faultFlag, termState, receipt string, terminalTS int64) {
+		output := settlementOutputForContentAt(ehbpOutputContent(), nil, nil, termState, terminalTS)
 		receiptState, _, logErr := func() (billing.SettlementReceiptState, bool, error) {
 			err := rec.withPendingReceipt(provider, receipt, func() error {
 				return rec.recordRow(provider.AssignedID, provider.ProviderID, provider.RuntimeSource, status, pTok, nil, cTok, errMsg, errCode, 0, cTok, faultFlag, output)
@@ -400,14 +420,36 @@ func (s *Server) handleEHBPChat(w http.ResponseWriter, r *http.Request, state *f
 	chunksChan := relayStream.Chunks
 	buyerGone := func() {
 		relayStream.Cancel("buyer_disconnected")
+		cancelEnd, gotCancel := relayStream.AwaitCancelTerminal(providerws.CancelTerminalWait)
 		releaseSlot()
+		cancelReceipt := ""
+		terminalTS := resolveTerminalTS(0)
+		if gotCancel {
+			cancelReceipt = cancelEnd.Receipt
+			terminalTS = resolveTerminalTS(cancelEnd.TerminalStateTSUnixMS)
+		}
 		if !wroteHeader {
 			clearNegotiatedSettlementFinality(w.Header(), rec)
 			p, c := promptEstimate, int64(0)
-			recordTerminalRow(http.StatusRequestTimeout, &p, &c, "Buyer disconnected before EHBP response", "buyer_disconnected", billing.FaultNone, billing.TerminalStateBuyerCancel, "")
+			recordTerminalRow(http.StatusRequestTimeout, &p, &c, "Buyer disconnected before EHBP response", "buyer_disconnected", billing.FaultNone, billing.TerminalStateBuyerCancel, cancelReceipt, terminalTS)
 		} else {
-			p, c := promptEstimate, estCompFromRelayed()
-			recordTerminalRow(http.StatusOK, &p, &c, "Buyer disconnected during EHBP stream", "buyer_disconnected", billing.FaultNone, billing.TerminalStateBuyerCancel, "")
+			p := promptEstimate
+			c := int64(0)
+			if gotCancel && len(cancelEnd.Usage) > 0 {
+				var parsedUsage struct {
+					PromptTokens     int64 `json:"prompt_tokens"`
+					CompletionTokens int64 `json:"completion_tokens"`
+				}
+				if json.Unmarshal(cancelEnd.Usage, &parsedUsage) == nil {
+					if parsedUsage.PromptTokens >= 0 && parsedUsage.PromptTokens <= inputBound {
+						p = parsedUsage.PromptTokens
+					}
+					if parsedUsage.CompletionTokens >= 0 {
+						c = min(parsedUsage.CompletionTokens, outputCap)
+					}
+				}
+			}
+			recordTerminalRow(http.StatusOK, &p, &c, "Buyer disconnected during EHBP stream", "buyer_disconnected", billing.FaultNone, billing.TerminalStateBuyerCancel, cancelReceipt, terminalTS)
 		}
 	}
 	for {
@@ -426,11 +468,10 @@ func (s *Server) handleEHBPChat(w http.ResponseWriter, r *http.Request, state *f
 					_ = rec.logProviderRow(provider, http.StatusBadGateway, nil, nil, "Invalid encrypted response frame", "ehbp_invalid_response", 0)
 					writeError(w, http.StatusBadGateway, "ehbp_invalid_response", "Invalid encrypted response frame")
 				} else if r.Context().Err() != nil {
-					p, c := promptEstimate, estCompFromRelayed()
-					recordTerminalRow(http.StatusOK, &p, &c, "Buyer disconnected during EHBP write", "buyer_disconnected", billing.FaultNone, billing.TerminalStateBuyerCancel, "")
+					buyerGone()
 				} else {
 					p, c := promptEstimate, int64(0)
-					recordTerminalRow(http.StatusOK, &p, &c, "Invalid encrypted response frame mid-stream", "ehbp_invalid_response", billing.FaultBreakerQualifying, billing.TerminalStateProviderError, "")
+					recordTerminalRow(http.StatusOK, &p, &c, "Invalid encrypted response frame mid-stream", "ehbp_invalid_response", billing.FaultBreakerQualifying, billing.TerminalStateProviderError, "", resolveTerminalTS(0))
 				}
 				return
 			}
@@ -451,7 +492,7 @@ func (s *Server) handleEHBPChat(w http.ResponseWriter, r *http.Request, state *f
 			} else {
 				_ = streamErr
 				p, c := promptEstimate, int64(0)
-				recordTerminalRow(http.StatusOK, &p, &c, "EHBP provider relay failed mid-stream", "ehbp_relay_failed", billing.FaultBreakerQualifying, billing.TerminalStateProviderError, "")
+				recordTerminalRow(http.StatusOK, &p, &c, "EHBP provider relay failed mid-stream", "ehbp_relay_failed", billing.FaultBreakerQualifying, billing.TerminalStateProviderError, "", resolveTerminalTS(0))
 			}
 			return
 		case end := <-relayStream.Done:
@@ -464,7 +505,7 @@ func (s *Server) handleEHBPChat(w http.ResponseWriter, r *http.Request, state *f
 					writeError(w, http.StatusBadGateway, "ehbp_invalid_response", "Invalid encrypted response frame")
 				} else {
 					p, c := promptEstimate, int64(0)
-					recordTerminalRow(http.StatusOK, &p, &c, "EHBP provider relay failed mid-stream", "ehbp_invalid_response", billing.FaultBreakerQualifying, billing.TerminalStateProviderError, "")
+					recordTerminalRow(http.StatusOK, &p, &c, "EHBP provider relay failed mid-stream", "ehbp_invalid_response", billing.FaultBreakerQualifying, billing.TerminalStateProviderError, "", resolveTerminalTS(end.TerminalStateTSUnixMS))
 				}
 				return
 			}
@@ -538,7 +579,7 @@ func (s *Server) handleEHBPChat(w http.ResponseWriter, r *http.Request, state *f
 				w.Header().Set("X-Malibu-Usage-Prompt-Tokens", fmt.Sprintf("%d", p))
 				w.Header().Set("X-Malibu-Usage-Completion-Tokens", fmt.Sprintf("%d", c))
 			}
-			recordTerminalRow(http.StatusOK, promptTok, compTok, "", "", faultFlag, termState, end.Receipt)
+			recordTerminalRow(http.StatusOK, promptTok, compTok, "", "", faultFlag, termState, end.Receipt, resolveTerminalTS(end.TerminalStateTSUnixMS))
 			return
 		case <-r.Context().Done():
 			buyerGone()

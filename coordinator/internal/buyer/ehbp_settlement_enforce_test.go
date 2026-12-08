@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -22,6 +24,57 @@ import (
 	"github.com/augstar/macprovider-ehbp"
 	"github.com/rs/zerolog"
 )
+
+func signEHBPNormalDoneReceipt(t *testing.T, key ed25519.PrivateKey, meta *providerws.SettlementReceiptMetadata, content string, promptTokens, completionTokens, terminalTS int64) string {
+	t.Helper()
+	delivered := billing.SettlementDeliveredOutputBytes(content)
+	outputHash, _, err := billing.SettlementOutput{
+		Content:               content,
+		Available:             true,
+		OutputPrefixStartByte: meta.OutputPrefixStartByte,
+		OutputPrefixEndByte:   meta.OutputPrefixStartByte + delivered,
+		TerminalState:         billing.TerminalStateNormalDone,
+	}.Digest()
+	if err != nil {
+		t.Fatalf("output digest: %v", err)
+	}
+	tuple := map[string]any{
+		"account_scope":                 meta.AccountScope,
+		"attempt_n":                     meta.AttemptN,
+		"catalog_body_digest":           meta.CatalogBodyDigest,
+		"catalog_id":                    meta.CatalogID,
+		"expected_catalog_model_hash":   meta.ExpectedCatalogModelHash,
+		"issued_at_unix_ms":             terminalTS,
+		"model_hash":                    meta.ExpectedCatalogModelHash,
+		"model_id":                      meta.ModelID,
+		"output_hash":                   outputHash,
+		"output_prefix_end_byte":        meta.OutputPrefixStartByte + delivered,
+		"output_prefix_start_byte":      meta.OutputPrefixStartByte,
+		"prompt_hash":                   meta.PromptHash,
+		"provider_id":                   meta.ProviderID,
+		"provider_receipt_key_id":       meta.ProviderReceiptKeyID,
+		"receipt_version":               "4",
+		"request_id":                    meta.RequestID,
+		"route_snapshot_digest":         meta.RouteSnapshotDigest,
+		"route_snapshot_mode":           meta.RouteSnapshotMode,
+		"route_snapshot_policy_version": meta.RouteSnapshotPolicyVersion,
+		"signature_key_alg":             "Ed25519",
+		"terminal_state":                billing.TerminalStateNormalDone,
+		"terminal_state_ts_unix_ms":     terminalTS,
+		"usage": map[string]any{
+			"billable_input_tokens":  promptTokens,
+			"billable_output_tokens": completionTokens,
+			"delivered_output_bytes": delivered,
+			"observed_input_tokens":  promptTokens,
+			"observed_output_tokens": completionTokens,
+		},
+	}
+	_, canonical, err := billing.CanonicalSHA256Hex(tuple)
+	if err != nil {
+		t.Fatalf("canonical tuple: %v", err)
+	}
+	return base64.StdEncoding.EncodeToString(canonical) + "." + base64.StdEncoding.EncodeToString(ed25519.Sign(key, canonical))
+}
 
 func TestBuyerEHBPSettlementRouteSnapshotEnforceMode(t *testing.T) {
 	const modelID = "malibu/ehbp-enforce-test"
@@ -42,13 +95,13 @@ func TestBuyerEHBPSettlementRouteSnapshotEnforceMode(t *testing.T) {
 	}
 	setSettlementModeForTest(store, billing.RouteSnapshotModeEnforce)
 	rewardsCfg := config.Default().Rewards
-	clock := time.Unix(1_800_000_000, 0).UTC()
+	clock := time.Now().UTC().Truncate(time.Second)
 	snapshotID, err := store.InsertConfigSnapshot(context.Background(), rewardsCfg, clock)
 	if err != nil {
 		t.Fatalf("InsertConfigSnapshot: %v", err)
 	}
 
-	pub, _, err := ed25519.GenerateKey(nil)
+	pub, priv, err := ed25519.GenerateKey(nil)
 	if err != nil {
 		t.Fatalf("ed25519.GenerateKey: %v", err)
 	}
@@ -98,17 +151,24 @@ func TestBuyerEHBPSettlementRouteSnapshotEnforceMode(t *testing.T) {
 			ew.WriteHeader(http.StatusOK)
 			_, _ = ew.Write([]byte(`{"id":"chatcmpl-enforce","choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":5,"completion_tokens":2}}`))
 			_ = ew.Finish()
+			sealedBytes := rec.Body.Bytes()
+			sum := sha256.Sum256(sealedBytes)
+			ehbpOutputContent := "ehbp-output-sha256:" + hex.EncodeToString(sum[:])
+			terminalTS := clock.UnixMilli()
+			receipt := signEHBPNormalDoneReceipt(t, priv, meta, ehbpOutputContent, 5, 2, terminalTS)
 			nonceHex := rec.Header().Get(ehbp.ResponseNonceHeader)
 			ch := make(chan providerws.InferenceResponseChunk, 1)
 			ch <- providerws.InferenceResponseChunk{
 				Type: "inference_response_chunk", RequestID: requestID, Seq: 0,
-				Data: "ehbp1:" + nonceHex + ":" + base64.StdEncoding.EncodeToString(rec.Body.Bytes()),
+				Data: "ehbp1:" + nonceHex + ":" + base64.StdEncoding.EncodeToString(sealedBytes),
 			}
 			close(ch)
 			done := make(chan providerws.InferenceResponseEnd, 1)
 			done <- providerws.InferenceResponseEnd{
 				Type: "inference_response_end", RequestID: requestID, Status: "complete",
-				Usage: json.RawMessage(`{"prompt_tokens":5,"completion_tokens":2}`),
+				Usage:                 json.RawMessage(`{"prompt_tokens":5,"completion_tokens":2}`),
+				Receipt:               receipt,
+				TerminalStateTSUnixMS: terminalTS,
 			}
 			close(done)
 			return &providerws.RelayStream{RequestID: requestID, Chunks: ch, Done: done, Errors: make(chan error, 1)}, nil
@@ -137,11 +197,11 @@ func TestBuyerEHBPSettlementRouteSnapshotEnforceMode(t *testing.T) {
 		body, _ := io.ReadAll(resp.Body)
 		t.Fatalf("expected 200 in enforce mode, got %d: %s", resp.StatusCode, string(body))
 	}
+	if _, err := io.ReadAll(resp.Body); err != nil {
+		t.Fatalf("read EHBP response body: %v", err)
+	}
 	if gotMeta == nil {
 		t.Fatal("expected non-nil SettlementReceiptMetadata passed to settlementRelay")
-	}
-	if gotMeta.RouteSnapshotDigest == "" || gotMeta.PromptHash == "" {
-		t.Fatalf("expected populated route snapshot digest and prompt hash, got %+v", gotMeta)
 	}
 	var basis string
 	if err := reqLog.DB().QueryRow(`SELECT prompt_hash_basis FROM settlement_route_snapshots WHERE request_id = ?`, gotMeta.RequestID).Scan(&basis); err != nil {
@@ -149,5 +209,12 @@ func TestBuyerEHBPSettlementRouteSnapshotEnforceMode(t *testing.T) {
 	}
 	if basis != billing.PromptHashBasisEHBPCiphertextV1 {
 		t.Fatalf("prompt_hash_basis = %q, want %q", basis, billing.PromptHashBasisEHBPCiphertextV1)
+	}
+	var verdict, reason string
+	if err := reqLog.DB().QueryRow(`SELECT settlement_outcome, reason FROM settlement_receipt_verdicts WHERE request_id = ?`, gotMeta.RequestID).Scan(&verdict, &reason); err != nil {
+		t.Fatalf("query settlement_receipt_verdicts: %v", err)
+	}
+	if verdict != "verified" {
+		t.Fatalf("honest EHBP receipt settlement_outcome = %q (reason=%q), want %q", verdict, reason, "verified")
 	}
 }

@@ -217,6 +217,19 @@ func (tr *teeRouter) handler() http.Handler {
 	return mux
 }
 
+func (tr *teeRouter) effectiveBoundary(reportDataHex string) string {
+	if tr.boundary == "proxy" {
+		return "proxy"
+	}
+	tr.mu.RLock()
+	attested := tr.cachedQuote != nil && tr.cachedQuoteKey == reportDataHex
+	tr.mu.RUnlock()
+	if attested {
+		return tr.boundary
+	}
+	return "proxy"
+}
+
 func (tr *teeRouter) handleWellKnownKeys(w http.ResponseWriter, r *http.Request) {
 	id := tr.currentIdentity()
 	cfgBytes, err := id.MarshalConfig()
@@ -226,10 +239,15 @@ func (tr *teeRouter) handleWellKnownKeys(w http.ResponseWriter, r *http.Request)
 	}
 	fp := ehbp.ConfigFingerprint(cfgBytes)
 	sum := ehbp.ConfigSHA256(cfgBytes)
+	rd, err := ehbp.ReportDataWithConfinement(id, tr.confinementHash)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "server_error", "ehbp_key_unavailable", "Key configuration unavailable")
+		return
+	}
 	w.Header().Set(headerEHBPKeyID, fp)
 	w.Header().Set(ehbp.HeaderKeysSHA256, hex.EncodeToString(sum[:]))
-	w.Header().Set(headerEHBPBoundary, tr.boundary)
-	w.Header().Set("Cache-Control", "public, max-age=60")
+	w.Header().Set(headerEHBPBoundary, tr.effectiveBoundary(hex.EncodeToString(rd[:])))
+	w.Header().Set("Cache-Control", "no-store")
 	id.ConfigHandler(w, r)
 }
 
@@ -247,21 +265,23 @@ func (tr *teeRouter) handleJSONKeys(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, "server_error", "ehbp_key_unavailable", "Key configuration unavailable")
 		return
 	}
+	rdHex := hex.EncodeToString(rd[:])
+	boundary := tr.effectiveBoundary(rdHex)
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set(headerEHBPKeyID, fp)
 	w.Header().Set(ehbp.HeaderKeysSHA256, hex.EncodeToString(sum[:]))
-	w.Header().Set(headerEHBPBoundary, tr.boundary)
-	w.Header().Set("Cache-Control", "public, max-age=60")
+	w.Header().Set(headerEHBPBoundary, boundary)
+	w.Header().Set("Cache-Control", "no-store")
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"key_id":            fp,
 		"ohttp_keys_sha256": hex.EncodeToString(sum[:]),
-		"report_data_hex":   hex.EncodeToString(rd[:]),
+		"report_data_hex":   rdHex,
 		"config_hex":        hex.EncodeToString(cfgBytes),
 		"config_base64":     base64.StdEncoding.EncodeToString(cfgBytes),
 		"kem":               "DHKEM(X25519, HKDF-SHA256)",
 		"kdf":               "HKDF-SHA256",
 		"aead":              "AES-256-GCM",
-		"boundary":          tr.boundary,
+		"boundary":          boundary,
 		"ram_only_key":      tr.ramOnlyKey,
 		"strict_zdr":        tr.strictZDR,
 	})
@@ -774,13 +794,15 @@ func prepareUpstreamPayload(
 		delete(obj, "prompt_cache_retention")
 		delete(obj, "cache_control")
 		delete(obj, "previous_response_id")
-		for _, nestedKey := range []string{"system", "messages", "tools", "input"} {
-			if rawNested, ok := obj[nestedKey]; ok && len(rawNested) > 0 {
-				var parsed any
-				if json.Unmarshal(rawNested, &parsed) == nil && stripNestedCacheControl(parsed) {
-					if reencoded, mErr := json.Marshal(parsed); mErr == nil {
-						obj[nestedKey] = reencoded
-					}
+		delete(obj, "store")
+		for k, rawNested := range obj {
+			if len(rawNested) == 0 {
+				continue
+			}
+			var parsed any
+			if json.Unmarshal(rawNested, &parsed) == nil && stripNestedCacheFields(parsed) {
+				if reencoded, mErr := json.Marshal(parsed); mErr == nil {
+					obj[k] = reencoded
 				}
 			}
 		}
@@ -805,22 +827,24 @@ func prepareUpstreamPayload(
 	return encoded, isStream, 0, "", ""
 }
 
-func stripNestedCacheControl(v any) bool {
+func stripNestedCacheFields(v any) bool {
 	changed := false
 	switch node := v.(type) {
 	case map[string]any:
-		if _, ok := node["cache_control"]; ok {
-			delete(node, "cache_control")
-			changed = true
+		for _, banned := range []string{"cache_control", "prompt_cache_key", "prompt_cache_retention"} {
+			if _, ok := node[banned]; ok {
+				delete(node, banned)
+				changed = true
+			}
 		}
 		for _, child := range node {
-			if stripNestedCacheControl(child) {
+			if stripNestedCacheFields(child) {
 				changed = true
 			}
 		}
 	case []any:
 		for _, elem := range node {
-			if stripNestedCacheControl(elem) {
+			if stripNestedCacheFields(elem) {
 				changed = true
 			}
 		}

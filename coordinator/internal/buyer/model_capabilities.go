@@ -283,9 +283,9 @@ func mergeModelCapabilities(current *modelCapabilities, p pool.Provider, vision 
 	if p.MaxContextTokens > caps.ContextLength {
 		caps.ContextLength = p.MaxContextTokens
 	}
-	// Mirrors ResolveEHBPProviderExcluding: trusted-pool members never route EHBP,
-	// so they must not advertise it (or hint that they hold a key).
-	if len(p.EHBPKeyConfig) > 0 && p.EHBPKeyID != "" && p.ModelAdmissionPoolID == "" {
+	// Mirrors ResolveEHBPProviderExcluding: trusted-pool and non-WS-tunneled
+	// sessions never route EHBP, so they must not advertise it.
+	if len(p.EHBPKeyConfig) > 0 && p.EHBPKeyID != "" && p.ModelAdmissionPoolID == "" && p.IsWSTunneled() {
 		caps.EHBP = true
 	}
 	return caps

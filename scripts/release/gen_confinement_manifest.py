@@ -58,6 +58,8 @@ def build_manifest(
     artifacts: list[tuple[str, Path]],
     confinement_profiles: list[tuple[str, Path]],
     zdr_spec_path: Path | None = None,
+    weight_manifest_path: Path | None = None,
+    binary_zdr_proof_path: Path | None = None,
 ) -> dict[str, Any]:
     ver = release_version.strip()
     commit = git_commit.strip().lower()
@@ -96,6 +98,34 @@ def build_manifest(
             "path": zdr_spec_path.name,
             "sha256": hashlib.sha256(spec_raw).hexdigest(),
         }
+    if weight_manifest_path is not None:
+        if weight_manifest_path.is_symlink():
+            raise ValueError(f"weight-manifest path must not be a symlink: {weight_manifest_path}")
+        if not weight_manifest_path.is_file():
+            raise FileNotFoundError(f"missing weight manifest file: {weight_manifest_path}")
+        wm_raw = weight_manifest_path.read_bytes()
+        wm_json = json.loads(wm_raw.decode("utf-8"))
+        if wm_json.get("schema") != "malibu.model-weight-manifest.v1":
+            raise ValueError("weight-manifest schema must be 'malibu.model-weight-manifest.v1'")
+        manifest["model_weight_integrity"] = {
+            "model_id": wm_json.get("model_id", ""),
+            "verity_root_hash": wm_json.get("verity_root_hash", ""),
+            "manifest_sha256": hashlib.sha256(wm_raw).hexdigest(),
+        }
+    if binary_zdr_proof_path is not None:
+        if binary_zdr_proof_path.is_symlink():
+            raise ValueError(f"binary-zdr-proof path must not be a symlink: {binary_zdr_proof_path}")
+        if not binary_zdr_proof_path.is_file():
+            raise FileNotFoundError(f"missing binary ZDR proof file: {binary_zdr_proof_path}")
+        bp_raw = binary_zdr_proof_path.read_bytes()
+        bp_json = json.loads(bp_raw.decode("utf-8"))
+        if bp_json.get("schema") != "malibu.binary-zdr-proof.v1" or bp_json.get("passed") is not True:
+            raise ValueError("binary-zdr-proof must be a passing 'malibu.binary-zdr-proof.v1' document")
+        manifest["binary_zdr_proof"] = {
+            "binary_name": bp_json.get("binary_name", ""),
+            "binary_sha256": bp_json.get("binary_sha256", ""),
+            "proof_sha256": hashlib.sha256(bp_raw).hexdigest(),
+        }
     return manifest
 
 
@@ -114,6 +144,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--artifact", action="append", default=[], help="[name=]path to reproducible binary")
     parser.add_argument("--profile", action="append", default=[], help="[name=]path to confinement profile")
     parser.add_argument("--zdr-spec", type=Path, default=None, help="Path to zdr-confinement.spec.json")
+    parser.add_argument("--weight-manifest", type=Path, default=None, help="Optional path to malibu.model-weight-manifest.v1 (#18)")
+    parser.add_argument("--binary-zdr-proof", type=Path, default=None, help="Optional path to malibu.binary-zdr-proof.v1 (#15)")
     parser.add_argument("--out", type=Path, default=None, help="Write manifest JSON to path (default stdout)")
     args = parser.parse_args(argv)
 
@@ -126,6 +158,8 @@ def main(argv: list[str] | None = None) -> int:
             artifacts=artifacts,
             confinement_profiles=profiles,
             zdr_spec_path=args.zdr_spec,
+            weight_manifest_path=args.weight_manifest,
+            binary_zdr_proof_path=args.binary_zdr_proof,
         )
     except (ValueError, FileNotFoundError, json.JSONDecodeError) as exc:
         print(f"error: {exc}", file=sys.stderr)

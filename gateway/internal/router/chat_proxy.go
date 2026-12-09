@@ -1897,10 +1897,7 @@ func (s *Server) forwardStreamingChat(w http.ResponseWriter, r *http.Request, re
 				cleanLengthTerminalFrame := sseErrorDeliveredClean(w, terminalCode)
 				if isPassThroughTerminalSSEErrorCode(terminalCode) && !cleanLengthTerminalFrame {
 					terminalStructuredErrorCode = terminalCode
-					sanitizedLine := line
-					if !isCleanCanonicalSPEC019SSEFrame(data, terminalCode) {
-						sanitizedLine = sanitizeChatSSEErrorLine(data, terminalCode)
-					}
+					sanitizedLine := sanitizeChatSSEErrorLine(data, terminalCode)
 					if terminalCode == toolCallsDroppedCode {
 						// SPEC-018 §3.1.1: a billed terminal. Its usage came in
 						// the chunk before it. It is the turn's delivered,

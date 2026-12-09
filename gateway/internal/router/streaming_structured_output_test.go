@@ -2,6 +2,7 @@ package router
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -256,9 +257,7 @@ func TestStreamingStructuredOutputUpstreamReadErrorAfterTerminalFrameRefundsOnly
 	if resp.Code != http.StatusOK {
 		t.Fatalf("status=%d body=%s", resp.Code, resp.Body.String())
 	}
-	if !strings.Contains(resp.Body.String(), terminal) {
-		t.Fatalf("terminal frame not forwarded: %s", resp.Body.String())
-	}
+	assertCanonicalStructuredTerminalSSE(t, resp.Body.String(), "json_schema_validation_failed", "/age")
 	if strings.Contains(resp.Body.String(), "provider_disconnected") {
 		t.Fatalf("gateway double-wrote provider_disconnected after terminal frame: %s", resp.Body.String())
 	}
@@ -374,12 +373,7 @@ func assertCoordStructuredSSEPassesThrough(t *testing.T, code string) {
 
 func assertStructuredTerminalForwardedRefundOnly(t *testing.T, dbPath, accountID, body, terminal, code string) {
 	t.Helper()
-	if !strings.Contains(body, terminal) {
-		t.Fatalf("terminal frame not forwarded verbatim: %s", body)
-	}
-	if !strings.Contains(body, `"code":"`+code+`"`) {
-		t.Fatalf("body missing code %q: %s", code, body)
-	}
+	assertCanonicalStructuredTerminalSSE(t, body, code, "")
 	if strings.Contains(body, "stream_malformed") {
 		t.Fatalf("terminal structured error was remapped: %s", body)
 	}
@@ -389,6 +383,42 @@ func assertStructuredTerminalForwardedRefundOnly(t *testing.T, dbPath, accountID
 	assertNoUsageOutcome(t, dbPath, accountID, "ok")
 	assertNoUsageOutcome(t, dbPath, accountID, "stream_truncated")
 	assertNoUsageEventsForAccount(t, dbPath, accountID)
+}
+
+func assertCanonicalStructuredTerminalSSE(t *testing.T, body, wantCode, wantParam string) {
+	t.Helper()
+	for _, line := range strings.Split(body, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if !strings.HasPrefix(trimmed, "data: ") {
+			continue
+		}
+		payload := strings.TrimPrefix(trimmed, "data: ")
+		if payload == "[DONE]" {
+			continue
+		}
+		var env struct {
+			Error *struct {
+				Code          string `json:"code"`
+				Type          string `json:"type"`
+				Param         string `json:"param"`
+				InferenceRan  *bool  `json:"inference_ran"`
+				SettlementRan *bool  `json:"settlement_ran"`
+			} `json:"error"`
+		}
+		if json.Unmarshal([]byte(payload), &env) == nil && env.Error != nil && env.Error.Code == wantCode {
+			if env.Error.Type != "upstream_provider_error" {
+				t.Fatalf("terminal error type=%q want upstream_provider_error: %s", env.Error.Type, body)
+			}
+			if env.Error.InferenceRan == nil || !*env.Error.InferenceRan || env.Error.SettlementRan == nil || !*env.Error.SettlementRan {
+				t.Fatalf("terminal error missing inference_ran/settlement_ran metadata: %s", body)
+			}
+			if wantParam != "" && env.Error.Param != wantParam {
+				t.Fatalf("terminal error param=%q want %q: %s", env.Error.Param, wantParam, body)
+			}
+			return
+		}
+	}
+	t.Fatalf("canonical terminal frame for code %q not forwarded: %s", wantCode, body)
 }
 
 func structuredTerminalSSE(code string) string {
@@ -554,9 +584,7 @@ func TestStreamingStructuredOutputDropsContentAfterTerminalFrame(t *testing.T) {
 	if strings.Contains(body, "POST_TERMINAL_LEAK") {
 		t.Errorf("content data after terminal envelope MUST be dropped — buyer saw leaked content (#295): %s", body)
 	}
-	if !strings.Contains(body, terminal) {
-		t.Fatalf("terminal envelope must still be forwarded verbatim: %s", body)
-	}
+	assertCanonicalStructuredTerminalSSE(t, body, "provider_timeout", "")
 	if !strings.Contains(body, "data: [DONE]") {
 		t.Fatalf("terminator must still be forwarded: %s", body)
 	}

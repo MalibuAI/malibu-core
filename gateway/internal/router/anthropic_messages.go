@@ -95,9 +95,15 @@ func anthropicThinkingToReasoningEffort(raw json.RawMessage) (bool, string, erro
 	if err := json.Unmarshal(raw, &rawObj); err != nil || rawObj == nil {
 		return false, "", fmt.Errorf("thinking must be an object")
 	}
-	for k := range rawObj {
+	for k, v := range rawObj {
 		if k != "type" && k != "budget_tokens" && k != "display" {
 			return false, "", fmt.Errorf("thinking.%s is not supported", k)
+		}
+		if k == "display" && len(bytes.TrimSpace(v)) > 0 && !anthropicRawIsNull(v) {
+			var s string
+			if json.Unmarshal(v, &s) != nil {
+				return false, "", fmt.Errorf("thinking.display must be a string")
+			}
 		}
 	}
 	var thinking struct {
@@ -1539,7 +1545,7 @@ func (a *anthropicMessagesAdapter) handleChatStreamLine(line string) {
 		// dropped are not answers: the error ends the stream, with no
 		// end_turn message_stop after it.
 		if a.guaranteedToolSelection || code == toolCallsDroppedCode {
-			if a.guaranteedToolSelection || code != toolCallsDroppedCode {
+			if code != toolCallsDroppedCode {
 				a.poisoned = true
 				poisonDedupeCapture(a.dst)
 				a.streamOutcome = "invalid_provider_response"

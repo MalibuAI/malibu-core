@@ -522,9 +522,15 @@ func TestAdversarialSanitizationAndParityEdgeCases(t *testing.T) {
 		"upstream=[fd00::dead:beef]:8443 reset",
 		"cidr=fd00::/48 denied",
 		"addr:fe80::1%eth0 timeout",
+		"redis_master:6379 down",
+		"coord_prod_1:8080 timeout",
 		"url_https://vendor.invalid/trace",
 		"_https://vendor.invalid/trace",
 		"see //vendor.invalid/internal",
+		"see //vendor.invalid next",
+		"see //vendor.invalid, failed",
+		"err;//vendor.invalid/leak",
+		"see //metadata/latest",
 	} {
 		if isSafeUpstreamErrorMessage(msg) {
 			t.Fatalf("expected unsafe message rejected: %q", msg)
@@ -533,14 +539,14 @@ func TestAdversarialSanitizationAndParityEdgeCases(t *testing.T) {
 	if got := sanitizeErrorParam("/age"); got != "/age" {
 		t.Fatalf("expected JSON pointer /age preserved, got %v", got)
 	}
-	for _, badParam := range []string{"/etc/passwd", "/opt/secret", "../secret", "//host/share"} {
+	for _, badParam := range []string{"/etc/passwd", "/opt/secret", "../secret", "//host/share", "/dev/shm/key", "/proc/self/environ", "/run/secrets/db", "/srv_cache/a"} {
 		if got := sanitizeErrorParam(badParam); got != nil {
 			t.Fatalf("expected unsafe param %q rejected, got %v", badParam, got)
 		}
 	}
 
 	// 2. Coordinator permanent codes clamp retryable=true to false, and stream sanitizer blocks auth/admin codes.
-	for _, code := range []string{"tool_calls_dropped", "json_schema_validation_failed", "model_not_found", "response_byte_cap_exceeded"} {
+	for _, code := range []string{"tool_calls_dropped", "json_schema_validation_failed", "json_schema_too_deep", "invalid_tool_choice", "pool_no_eligible_member", "model_not_found", "response_byte_cap_exceeded"} {
 		payload, _ := json.Marshal(map[string]any{
 			"error": map[string]any{"code": code, "message": "safe failure", "retryable": true},
 		})
@@ -556,14 +562,20 @@ func TestAdversarialSanitizationAndParityEdgeCases(t *testing.T) {
 		}
 	}
 
-	// 3. SPEC-019 pass-through SSE sanitizer scrubs forged frames with unsafe message or extra fields.
-	forged := `{"error":{"message":"dial tcp 10.2.3.4:9000","type":"upstream_provider_error","code":"malformed_json_response","secret_trace":"leak"}}`
-	if isCleanCanonicalSPEC019SSEFrame(forged, "malformed_json_response") {
-		t.Fatalf("forged frame with unsafe message and extra key should not validate as clean canonical SPEC-019")
-	}
+	// 3. SPEC-019 pass-through SSE sanitizer ALWAYS scrubs macprovider blobs, retryable=true on permanent codes, opaque messages, and extra fields.
+	forged := `{"error":{"message":"dial tcp 10.2.3.4:9000","type":"upstream_provider_error","code":"malformed_json_response","retryable":true,"macprovider":{"secret":"Bearer sk-leak"},"secret_trace":"leak"}}`
 	scrubbed := string(sanitizeChatSSEErrorLine(forged, "malformed_json_response"))
-	if strings.Contains(scrubbed, "10.2.3.4") || strings.Contains(scrubbed, "secret_trace") || !strings.Contains(scrubbed, `"code":"malformed_json_response"`) {
-		t.Fatalf("forged SSE frame was not sanitized cleanly: %s", scrubbed)
+	for _, forbidden := range []string{"10.2.3.4", "secret_trace", "macprovider", "sk-leak", `"retryable":true`} {
+		if strings.Contains(scrubbed, forbidden) {
+			t.Fatalf("forged SSE frame leaked %q: %s", forbidden, scrubbed)
+		}
+	}
+	if !strings.Contains(scrubbed, `"code":"malformed_json_response"`) || !strings.Contains(scrubbed, `"retryable":false`) {
+		t.Fatalf("forged SSE frame missing canonical code/retryable=false: %s", scrubbed)
+	}
+	timeoutSSE := string(sanitizeChatSSEErrorLine(`{"error":{"code":"provider_timeout","type":"api_error","message":"vendor internal timeout on host","macprovider":{"host":"10.0.0.5"}}}`, "provider_timeout"))
+	if strings.Contains(timeoutSSE, "vendor internal") || strings.Contains(timeoutSSE, "macprovider") || !strings.Contains(timeoutSSE, `"message":"Provider timed out"`) {
+		t.Fatalf("opaque provider_timeout SSE was not sanitized to canonical copy: %s", timeoutSSE)
 	}
 
 	// 4. Routed rebuildAllowlistedChoices normalizes structured `reasoning` object/array.
@@ -575,7 +587,7 @@ func TestAdversarialSanitizationAndParityEdgeCases(t *testing.T) {
 		t.Fatalf("structured reasoning not extracted in rebuildAllowlistedChoices: err=%v hasContent=%v choices=%#v", err, hasContent, choices)
 	}
 
-	// 5. Context overflow SSE poisons idlessDedupe, mixed trailing EOF frame on /v1/responses does not settle ok, and strict validation rejects invalid reasoning/thinking shapes.
+	// 5. Context overflow SSE poisons idlessDedupe, mixed trailing EOF frame on /v1/responses does not settle ok, and strict validation rejects invalid reasoning/thinking/verbosity shapes.
 	ctxCalls := 0
 	var mode string
 	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
@@ -618,9 +630,12 @@ func TestAdversarialSanitizationAndParityEdgeCases(t *testing.T) {
 	}{
 		{"responses", `{"model":"llama","store":false,"reasoning":"high","input":"hi"}`},
 		{"responses", `{"model":"llama","store":false,"reasoning":{"effort":"ultra"},"input":"hi"}`},
+		{"responses", `{"model":"llama","store":false,"reasoning":{"summary":123},"input":"hi"}`},
 		{"responses", `{"model":"llama","store":false,"text":{"unknown":1},"input":"hi"}`},
+		{"responses", `{"model":"llama","store":false,"text":{"verbosity":123},"input":"hi"}`},
 		{"messages", `{"model":"claude","max_tokens":16,"thinking":{"type":"enabled","budget_tokens":-5},"messages":[{"role":"user","content":"hi"}]}`},
 		{"messages", `{"model":"claude","max_tokens":16,"thinking":{"type":"disabled","budget_tokens":1024},"messages":[{"role":"user","content":"hi"}]}`},
+		{"messages", `{"model":"claude","max_tokens":16,"thinking":{"type":"enabled","display":123},"messages":[{"role":"user","content":"hi"}]}`},
 		{"messages", `{"model":"claude","max_tokens":16,"thinking":{"type":"enabled","budget_tokens":20000},"output_config":{"effort":"low"},"messages":[{"role":"user","content":"hi"}]}`},
 	} {
 		var rec *httptest.ResponseRecorder

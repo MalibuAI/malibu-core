@@ -809,9 +809,15 @@ func responsesTextConfigToChatResponseFormat(raw json.RawMessage) (any, json.Raw
 	if err := json.Unmarshal(raw, &rawTextObj); err != nil || rawTextObj == nil {
 		return nil, nil, &responsesTranslationError{code: "invalid_request", param: "text", message: "text must be an object"}
 	}
-	for k := range rawTextObj {
+	for k, v := range rawTextObj {
 		if k != "format" && k != "verbosity" {
 			return nil, nil, &responsesTranslationError{code: "unsupported_parameter", param: "text." + k, message: fmt.Sprintf("text.%s is not supported", k)}
+		}
+		if k == "verbosity" && len(bytes.TrimSpace(v)) > 0 && !jsonRawIsNull(v) {
+			var s string
+			if json.Unmarshal(v, &s) != nil {
+				return nil, nil, &responsesTranslationError{code: "invalid_request", param: "text.verbosity", message: "text.verbosity must be a string"}
+			}
 		}
 	}
 	var text struct {
@@ -1070,9 +1076,14 @@ func responsesValidateReasoningEffort(reasoning any) (string, *responsesTranslat
 	if !ok {
 		return "", &responsesTranslationError{code: "invalid_request", param: "reasoning", message: "reasoning must be an object"}
 	}
-	for k := range object {
+	for k, v := range object {
 		if k != "effort" && k != "summary" && k != "generate_summary" {
 			return "", &responsesTranslationError{code: "unsupported_parameter", param: "reasoning." + k, message: fmt.Sprintf("reasoning.%s is not supported", k)}
+		}
+		if (k == "summary" || k == "generate_summary") && v != nil {
+			if _, ok := v.(string); !ok {
+				return "", &responsesTranslationError{code: "invalid_request", param: "reasoning." + k, message: fmt.Sprintf("reasoning.%s must be a string", k)}
+			}
 		}
 	}
 	rawEffort, hasEffort := object["effort"]

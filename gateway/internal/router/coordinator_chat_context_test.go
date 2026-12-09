@@ -80,6 +80,7 @@ func TestEveryCoordinatorChatBuilderNegotiatesSignedFinality(t *testing.T) {
 		"public_feeds.go:fetchPublicFeed":                                 true, // GET public stats and rate-card feeds
 		"receipts.go:fetchCoordinatorBuyerReceipt":                        true, // GET /internal/settlement/receipts
 		"router_backend.go:dispatchRoutedChat":                            true, // POST configured outbound router backend
+		"router_backend.go:runFlopProofWorker":                            true, // POST coordinator /internal/flop/routed-execution
 		"server.go:handleStickyDelete":                                    true, // DELETE operator /internal/sticky
 		"server.go:statusFromPoolz":                                       true, // GET operator /poolz
 		"settlement_reconcile.go:fetchCoordinatorSettlementFinalityQuery": true, // GET /internal/settlement/finality

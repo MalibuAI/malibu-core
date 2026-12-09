@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/url"
 	"os"
@@ -51,6 +52,15 @@ type RouterBackendConfig struct {
 	CacheKeySecret           string                       `yaml:"cache_key_secret" json:"-"`
 	BreakerFailureThreshold  int                          `yaml:"breaker_failure_threshold" json:"breaker_failure_threshold,omitempty"`
 	BreakerCooldownSeconds   int                          `yaml:"breaker_cooldown_s" json:"breaker_cooldown_s,omitempty"`
+	RateLimitCooldownSeconds int                          `yaml:"rate_limit_cooldown_s,omitempty" json:"rate_limit_cooldown_s,omitempty"`
+	AdaptiveScoring          *bool                        `yaml:"adaptive_scoring,omitempty" json:"adaptive_scoring,omitempty"`
+	AdaptiveHysteresisMargin float64                      `yaml:"adaptive_hysteresis_margin,omitempty" json:"adaptive_hysteresis_margin,omitempty"`
+	PreTokenBufferChunks     int                          `yaml:"pre_token_buffer_chunks,omitempty" json:"pre_token_buffer_chunks,omitempty"`
+	PreTokenBufferBytes      int                          `yaml:"pre_token_buffer_bytes,omitempty" json:"pre_token_buffer_bytes,omitempty"`
+	TTFTMinCutoffMs          int                          `yaml:"ttft_min_cutoff_ms,omitempty" json:"ttft_min_cutoff_ms,omitempty"`
+	TTFTMaxCutoffMs          int                          `yaml:"ttft_max_cutoff_ms,omitempty" json:"ttft_max_cutoff_ms,omitempty"`
+	HedgedRacingDelayMs      int                          `yaml:"hedged_racing_delay_ms,omitempty" json:"hedged_racing_delay_ms,omitempty"`
+	StrictEquivalenceGating  *bool                        `yaml:"strict_equivalence_gating,omitempty" json:"strict_equivalence_gating,omitempty"`
 	FlopProofEnabled         bool                         `yaml:"flop_proof_enabled,omitempty" json:"flop_proof_enabled,omitempty"`
 	CoordinatorFlopSubmitURL string                       `yaml:"coordinator_flop_submit_url,omitempty" json:"coordinator_flop_submit_url,omitempty"`
 	SnapshotPath             string                       `yaml:"snapshot_path,omitempty" json:"snapshot_path,omitempty"`
@@ -93,6 +103,48 @@ type RouterBackendUpstreamConfig struct {
 	APIKey               string `yaml:"api_key,omitempty" json:"api_key,omitempty"`
 	UpstreamID           string `yaml:"upstream_id,omitempty" json:"upstream_id,omitempty"`
 	HeaderTimeoutSeconds int    `yaml:"header_timeout_s,omitempty" json:"header_timeout_s,omitempty"`
+	EquivalentGroup      string `yaml:"equivalent_group,omitempty" json:"equivalent_group,omitempty"`
+	VerifiedEquivalent   *bool  `yaml:"verified_equivalent,omitempty" json:"verified_equivalent,omitempty"`
+}
+
+// EffectiveAdaptiveScoring reports whether sliding-window upstream scoring with
+// KV-locality hysteresis is enabled for multi-upstream routed models.
+func (rb RouterBackendConfig) EffectiveAdaptiveScoring() bool {
+	return rb.AdaptiveScoring == nil || *rb.AdaptiveScoring
+}
+
+// UpstreamsEquivalent reports whether two routed upstreams belong to a verified
+// model-equivalent pair so automatic failover, adaptive promotion, TTFT early
+// abort, and hedged racing preserve consistent output distributions.
+func UpstreamsEquivalent(modelCfg RouterBackendModelConfig, a, b RouterBackendUpstreamConfig) bool {
+	if (a.VerifiedEquivalent != nil && !*a.VerifiedEquivalent) ||
+		(b.VerifiedEquivalent != nil && !*b.VerifiedEquivalent) {
+		return false
+	}
+	ga := strings.TrimSpace(a.EquivalentGroup)
+	gb := strings.TrimSpace(b.EquivalentGroup)
+	if ga != "" || gb != "" {
+		return ga != "" && gb != "" && strings.EqualFold(ga, gb)
+	}
+	if a.VerifiedEquivalent != nil && *a.VerifiedEquivalent &&
+		b.VerifiedEquivalent != nil && *b.VerifiedEquivalent {
+		return true
+	}
+	aID := strings.TrimSpace(a.UpstreamID)
+	if aID == "" {
+		aID = strings.TrimSpace(modelCfg.UpstreamID)
+	}
+	if aID == "" {
+		aID = strings.TrimSpace(modelCfg.ID)
+	}
+	bID := strings.TrimSpace(b.UpstreamID)
+	if bID == "" {
+		bID = strings.TrimSpace(modelCfg.UpstreamID)
+	}
+	if bID == "" {
+		bID = strings.TrimSpace(modelCfg.ID)
+	}
+	return ModelsEquivalent(aID, bID)
 }
 
 type RouterBackendModelConfig struct {
@@ -1304,6 +1356,24 @@ func validateRouterBackendConfig(rb RouterBackendConfig, keyHashSecret string) e
 	}
 	if rb.BreakerFailureThreshold <= 0 || rb.BreakerCooldownSeconds <= 0 {
 		return fmt.Errorf("router_backend breaker settings must be > 0")
+	}
+	if rb.RateLimitCooldownSeconds < 0 {
+		return fmt.Errorf("router_backend.rate_limit_cooldown_s must be >= 0")
+	}
+	if math.IsNaN(rb.AdaptiveHysteresisMargin) || math.IsInf(rb.AdaptiveHysteresisMargin, 0) || rb.AdaptiveHysteresisMargin < 0 || rb.AdaptiveHysteresisMargin >= 1 {
+		return fmt.Errorf("router_backend.adaptive_hysteresis_margin must be in [0, 1)")
+	}
+	if rb.PreTokenBufferChunks < 0 || rb.PreTokenBufferBytes < 0 {
+		return fmt.Errorf("router_backend pre-token buffer limits must be >= 0")
+	}
+	if rb.TTFTMinCutoffMs < 0 || rb.TTFTMaxCutoffMs < 0 {
+		return fmt.Errorf("router_backend TTFT cutoffs must be >= 0")
+	}
+	if rb.TTFTMaxCutoffMs > 0 && rb.TTFTMinCutoffMs > rb.TTFTMaxCutoffMs {
+		return fmt.Errorf("router_backend.ttft_min_cutoff_ms must be <= ttft_max_cutoff_ms")
+	}
+	if rb.HedgedRacingDelayMs < 0 {
+		return fmt.Errorf("router_backend.hedged_racing_delay_ms must be >= 0")
 	}
 	if strings.TrimSpace(rb.CoordinatorFlopSubmitURL) != "" {
 		if err := validateRouterBackendURL(rb.CoordinatorFlopSubmitURL, "router_backend.coordinator_flop_submit_url"); err != nil {

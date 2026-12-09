@@ -621,6 +621,7 @@ func TestRouterBackendAuditRemediationSuite(t *testing.T) {
 			_, _ = io.WriteString(w, "data: [DONE]\n\n")
 		case "sse_fail_midstream":
 			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"chunk1\"}}]}\n\n")
 			_, _ = io.WriteString(w, "data: {bad json}\n\n")
 		case "upstream_402":
 			writeJSON(w, http.StatusPaymentRequired, map[string]any{
@@ -2724,7 +2725,8 @@ func TestRouterBackendPhaseBAuditHigh5AndMed1StreamValidationAndZeroUsage(t *tes
 		w.Header().Set("Content-Type", "text/event-stream")
 		switch mode.Load().(string) {
 		case "invalid_mid_stream":
-			// 2 choices violates Anthropic single-choice stream invariant -> adapter.hasStreamInvalid() == true.
+			// First valid delta commits HTTP 200; subsequent 2-choice chunk violates Anthropic single-choice stream invariant mid-stream.
+			_, _ = io.WriteString(w, "data: {\"id\":\"s1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"first\"}}]}\n\n")
 			_, _ = io.WriteString(w, "data: {\"id\":\"s1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a\"}},{\"index\":1,\"delta\":{\"content\":\"b\"}}]}\n\n")
 			_, _ = io.WriteString(w, "data: [DONE]\n\n")
 		case "missing_finish_reason":

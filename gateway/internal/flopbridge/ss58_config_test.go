@@ -1,0 +1,175 @@
+package flopbridge
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func syntheticSS58(t *testing.T, prefix uint16, seed byte) (string, [32]byte) {
+	t.Helper()
+	var pub [32]byte
+	for i := range pub {
+		pub[i] = seed + byte(i)
+	}
+	addr, err := EncodeSS58(prefix, pub)
+	if err != nil {
+		t.Fatalf("EncodeSS58(%d): %v", prefix, err)
+	}
+	return addr, pub
+}
+
+func TestSS58RoundTripCrossPrefixAndTamperDetection(t *testing.T) {
+	for _, prefix := range []uint16{0, 42, 137, 2500} {
+		addr, pub := syntheticSS58(t, prefix, 17)
+		gotPrefix, gotPub, err := DecodeSS58(addr)
+		if err != nil {
+			t.Fatalf("DecodeSS58(prefix=%d, %q): %v", prefix, addr, err)
+		}
+		if gotPrefix != prefix || gotPub != pub {
+			t.Fatalf("prefix=%d got=(%d,%x) want=(%d,%x)", prefix, gotPrefix, gotPub, prefix, pub)
+		}
+	}
+
+	addr0, pub0 := syntheticSS58(t, 0, 99)
+	addr42, pub42 := syntheticSS58(t, 42, 99)
+	if addr0 == addr42 {
+		t.Fatalf("expected distinct encodings for prefix 0 and 42")
+	}
+	if pub0 != pub42 {
+		t.Fatalf("expected identical pubkey across prefixes")
+	}
+
+	tampered := addr42[:len(addr42)-1]
+	if addr42[len(addr42)-1] == '1' {
+		tampered += "2"
+	} else {
+		tampered += "1"
+	}
+	if _, _, err := DecodeSS58(tampered); err == nil {
+		t.Fatalf("expected tampered SS58 checksum failure")
+	}
+}
+
+func TestValidateEndpointAndWSURLSecurity(t *testing.T) {
+	if got, err := ValidateEndpointURL("https://miner.example.invalid/", false); err != nil || got != "https://miner.example.invalid" {
+		t.Fatalf("valid https URL failed: got=%q err=%v", got, err)
+	}
+	bad := []string{
+		"http://miner.example.invalid",
+		"https://user:pass@miner.example.invalid",
+		"https://miner.example.invalid?foo=bar",
+		"https://10.0.0.5",
+		"https://192.168.1.20",
+		"https://100.64.0.10",
+		"https://127.0.0.1:8080",
+		"file:///etc/passwd",
+	}
+	for _, raw := range bad {
+		if _, err := ValidateEndpointURL(raw, false); err == nil {
+			t.Errorf("ValidateEndpointURL(%q, false) should fail", raw)
+		}
+	}
+	if got, err := ValidateEndpointURL("http://127.0.0.1:8799/", true); err != nil || got != "http://127.0.0.1:8799" {
+		t.Fatalf("expected loopback allowed when flag enabled: got=%q err=%v", got, err)
+	}
+	if _, err := ValidateWSURL("ws://rpc.example.invalid", false); err == nil {
+		t.Fatalf("expected insecure ws:// RPC rejection")
+	}
+	if got, err := ValidateWSURL("wss://testnet.flop.network/", false); err != nil || got != "wss://testnet.flop.network" {
+		t.Fatalf("expected wss:// accepted, got=%q err=%v", got, err)
+	}
+}
+
+func TestLoadConfigResolveEnvAndExcludedPubkeys(t *testing.T) {
+	excl0, exclPub := syntheticSS58(t, 0, 55)
+	excl42, _ := syntheticSS58(t, 42, 55)
+	staticAddr, _ := syntheticSS58(t, 42, 77)
+
+	dir := t.TempDir()
+	exclFile := filepath.Join(dir, "excluded.txt")
+	if err := os.WriteFile(exclFile, []byte("# comment\n"+excl0+"\n\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("TEST_FLOP_BRIDGE_KEY", "bridge-secret-token")
+	t.Setenv("TEST_FLOP_WALLET_URI", "//TestDevKeyOnly")
+
+	cfgYAML := `
+listen: 127.0.0.1:8791
+api_key: env:TEST_FLOP_BRIDGE_KEY
+network: testnet
+rpc_url: wss://testnet.flop.network
+wallet:
+  uri: env:TEST_FLOP_WALLET_URI
+excluded_miners:
+  - ` + excl42 + `
+excluded_miners_file: ` + exclFile + `
+static_miners:
+  - miner: ` + staticAddr + `
+    endpoint: https://fallback-miner.example.invalid
+    models:
+      - qwen/qwen3-14b
+session:
+  via: auto
+  escrow_flop: 5
+  max_escrow_flop: 10
+  balance_floor_flop: 50
+  max_fee_multiplier: 1.5
+  max_tokens: 2048
+`
+	cfgPath := filepath.Join(dir, "flop-bridge.yaml")
+	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := LoadConfig(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadConfig failed: %v", err)
+	}
+	if cfg.APIKey != "bridge-secret-token" || cfg.Wallet.URI != "//TestDevKeyOnly" {
+		t.Fatalf("env values were not resolved cleanly")
+	}
+	pubs, err := cfg.ExcludedPubkeys()
+	if err != nil {
+		t.Fatalf("ExcludedPubkeys failed: %v", err)
+	}
+	if _, ok := pubs[exclPub]; !ok {
+		t.Fatalf("expected excluded pubkey to match across SS58 prefixes")
+	}
+	m, ok := cfg.ResolveModel("Qwen/Qwen3-14B")
+	if !ok || m.UpstreamID != "qwen/qwen3-14b" {
+		t.Fatalf("ResolveModel Qwen/Qwen3-14B got (%+v, %v)", m, ok)
+	}
+	mFP8, ok := cfg.ResolveModel("qwen3-32b-fp8")
+	if !ok || mFP8.UpstreamID != "qwen/qwen3-32b-fp8" {
+		t.Fatalf("ResolveModel qwen3-32b-fp8 got (%+v, %v)", mFP8, ok)
+	}
+
+	// Reject unknown fields cleanly.
+	badPath := filepath.Join(dir, "bad.yaml")
+	if err := os.WriteFile(badPath, []byte(cfgYAML+"\nunknown_field: 1\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadConfig(badPath); err == nil || !strings.Contains(err.Error(), "unknown_field") {
+		t.Fatalf("expected unknown field error, got %v", err)
+	}
+}
+
+func TestWeiDecimalConversionExactness(t *testing.T) {
+	wei, err := FlopDecimalToWei(5.25)
+	if err != nil {
+		t.Fatalf("FlopDecimalToWei: %v", err)
+	}
+	want, err := ParseWeiString("5250000000000000000")
+	if err != nil {
+		t.Fatalf("ParseWeiString: %v", err)
+	}
+	if wei.Cmp(want) != 0 {
+		t.Fatalf("got %s want %s", wei.String(), want.String())
+	}
+	if f := WeiToFLOPFloat(want); f != 5.25 {
+		t.Fatalf("WeiToFLOPFloat got %v want 5.25", f)
+	}
+}

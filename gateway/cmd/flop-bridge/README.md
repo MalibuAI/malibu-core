@@ -1,0 +1,62 @@
+# FLOP Network Routed Upstream Bridge (`flop-bridge`)
+
+`flop-bridge` exposes a local OpenAI-compatible HTTP endpoint (`/v1/models`,
+`/v1/chat/completions`, `/healthz`) backed by FLOP Network decentralized direct
+compute channels (`@flop-labs/sdk`).
+
+Malibu Gateway routes buyer traffic through `router_backend` over loopback
+(`http://127.0.0.1:8790`) so buyers pay normal Malibu credits with zero
+Substrate wallet, escrow, or gas management, while `flop-bridge` settles P2P
+compute channels with FLOP miners.
+
+## How It Works
+
+1. **Miner Selection & Liveness**:
+   - Queries TensorMesh picker (`https://flop.tensormesh.app/api/pick`) with
+     dynamic `min_flop_now` adjustment capped at `session.max_escrow_flop`.
+   - Falls back to cached Firstset catalog snapshots
+     (`https://flop-catalog.firstset.xyz/v1/snapshot.json`), filtering bound,
+     active, unslashed miners ranked by settled success rate and 24h uptime.
+   - Falls back to configured `static_miners` when discovery endpoints are down.
+   - Excludes configured `excluded_miners` / `excluded_miners_file` across any
+     SS58 network prefix by comparing decoded Blake2b-512 verified 32-byte
+     public keys.
+   - Probes `POST <endpoint>/session/offer` before committing a chain transaction
+     and puts failing miners into cooldown (`session.bad_miner_ttl_s`).
+2. **Wallet Serialization & Safety Guards**:
+   - Serializes chain turns per buyer wallet in a bounded queue
+     (`session.max_queue_depth`) so Substrate nonces never race.
+   - Enforces `session.balance_floor_flop` and `session.max_fee_multiplier`
+     fail-closed before opening channels.
+   - Validates miner endpoints (`https://` public IPs/hosts only) against SSRF.
+3. **Gateway Integration**:
+   - Accepts `max_completion_tokens`, normalizes `developer` -> `system`, strips
+     gateway metadata (`store`, `prompt_cache_key`, `stream_options`) and client
+     sampling overrides (`temperature`, `top_p`, `seed`, penalties, `logit_bias`)
+     so turns match each FLOP model's pinned on-chain `DecodePolicy`, and returns
+     both non-streaming JSON and SSE streams compatible with `router_backend`.
+   - Supports direct routed models (`Qwen/Qwen3-14B`, `Qwen/Qwen3-32B-FP8`) as
+     well as Apple Silicon spillover (`Qwen/Qwen3-8B` with `allow_spillover: true`).
+
+## Setup
+
+Install Node runner dependencies alongside the built binary:
+
+```bash
+cd gateway/cmd/flop-bridge/runner
+npm install --omit=dev
+```
+
+Build and run:
+
+```bash
+cd gateway
+go build -o flop-bridge ./cmd/flop-bridge
+export FLOP_BRIDGE_API_KEY="replace-with-random-secret"
+export FLOP_BUYER_URI="replace-with-wallet-secret"
+./flop-bridge -config cmd/flop-bridge/flop-bridge.yaml.example
+```
+
+Then configure `router_backend` in `gateway/gateway.yaml` (see
+`gateway/gateway.yaml.example`). Routed FLOP models carry `routed_backend`
+tier disclosure (`receipts: "none"`, plaintext to the local bridge operator).

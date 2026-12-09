@@ -1,0 +1,238 @@
+const CHAT_TURN_ALLOWED_KEYS = new Set([
+  "version",
+  "model",
+  "messages",
+  "max_tokens",
+  "stop",
+  "tools",
+  "tool_choice",
+  "parallel_tool_calls",
+  "response_format",
+  "reasoning_effort",
+  "stream",
+]);
+
+const TEN_POW_18 = 10n ** 18n;
+
+/**
+ * Convert a non-negative FLOP number or decimal string to exact 1e18 base units.
+ */
+export function flopToWeiBigInt(value) {
+  if (typeof value === "bigint") {
+    if (value < 0n) throw new RangeError("FLOP amount must be non-negative");
+    return value * TEN_POW_18;
+  }
+  const str = typeof value === "number" ? value.toFixed(9) : String(value ?? "").trim();
+  if (!/^\d+(\.\d+)?$/.test(str)) {
+    throw new RangeError(`invalid FLOP amount: ${str}`);
+  }
+  const [whole, fracRaw = ""] = str.split(".");
+  const frac = fracRaw.slice(0, 18).padEnd(18, "0");
+  return BigInt(whole) * TEN_POW_18 + BigInt(frac || "0");
+}
+
+/**
+ * Convert a multiplier float (>= 1.0) into Substrate FixedU128 (1e18) BigInt.
+ */
+export function feeMultiplierToFixedU128(multiplier) {
+  const num = Number(multiplier);
+  if (!Number.isFinite(num) || num < 1.0) {
+    throw new RangeError(`maxFeeMultiplier must be >= 1.0, got ${multiplier}`);
+  }
+  return BigInt(Math.round(num * 1e9)) * 1_000_000_000n;
+}
+
+/**
+ * Verify spendable account balance covers both requested escrow and floor reserve.
+ */
+export function checkSpendableBalance(spendableWei, escrowFlop, floorFlop) {
+  const spendable = BigInt(spendableWei ?? 0n);
+  const escrow = flopToWeiBigInt(escrowFlop ?? 0);
+  const floor = flopToWeiBigInt(floorFlop ?? 0);
+  const required = escrow + floor;
+  return {
+    ok: spendable >= required,
+    spendableWei: spendable,
+    requiredWei: required,
+  };
+}
+
+/**
+ * Verify chain transactionPayment.nextFeeMultiplier does not exceed configured cap.
+ */
+export function checkFeeMultiplier(currentRaw, maxFeeMultiplier) {
+  const raw = BigInt(currentRaw ?? TEN_POW_18);
+  const cap = feeMultiplierToFixedU128(maxFeeMultiplier ?? 1.5);
+  return {
+    ok: raw <= cap,
+    currentRaw: raw,
+    capRaw: cap,
+  };
+}
+
+/**
+ * Project incoming chat payload strictly to @flop-labs/sdk CHAT_TURN_KEYS,
+ * stripping gateway-only keys (store, prompt_cache_key, stream_options) and
+ * sampling overrides (temperature, top_p, seed, penalties, logit_bias) so
+ * turns always match the model's pinned on-chain DecodePolicy, while
+ * normalizing developer role to system.
+ */
+export function sanitizeChatPayload(chat, fallbackModel, fallbackMaxTokens) {
+  if (!chat || !Array.isArray(chat.messages) || chat.messages.length === 0) {
+    throw new Error("chat.messages must be a non-empty array");
+  }
+  const messages = chat.messages.map((m) => {
+    const copy = { ...m };
+    if (String(copy.role || "").toLowerCase() === "developer") {
+      copy.role = "system";
+    }
+    return copy;
+  });
+  const out = {};
+  for (const [k, v] of Object.entries(chat)) {
+    if (!CHAT_TURN_ALLOWED_KEYS.has(k) || v === undefined || v === null) {
+      continue;
+    }
+    out[k] = v;
+  }
+  out.model = out.model || fallbackModel;
+  out.messages = messages;
+  out.max_tokens = Number(out.max_tokens || fallbackMaxTokens || 1024);
+  out.stream = false;
+  if (!out.version) {
+    const needsV2 = Boolean(
+      out.tools?.length ||
+        out.tool_choice !== undefined ||
+        out.parallel_tool_calls !== undefined ||
+        out.response_format !== undefined ||
+        out.reasoning_effort,
+    );
+    out.version = needsV2 ? "flop.chat-turn.v2" : "flop.chat-turn.v1";
+  }
+  return out;
+}
+
+/**
+ * Format binary hashes (such as Uint8Array channel IDs) or string hashes into 0x-hex.
+ */
+export function formatHashValue(value) {
+  if (value === undefined || value === null) {
+    return "";
+  }
+  if (value instanceof Uint8Array) {
+    if (value.length === 0) return "";
+    return `0x${Array.from(value, (b) => b.toString(16).padStart(2, "0")).join("")}`;
+  }
+  return String(value);
+}
+
+/**
+ * Extract reply, tool calls, finish reason, and verified receipt token usage
+ * from @flop-labs/sdk runDirectSession result.
+ */
+export function normalizeSessionOutput(result) {
+  const receipts = Array.isArray(result?.receipts) ? result.receipts : [];
+  let promptTokens = 0;
+  let completionTokens = 0;
+  let finishReason = "";
+  let reasoningContent = "";
+  let toolCalls;
+  let reply = typeof result?.reply === "string" ? result.reply : "";
+
+  for (const receipt of receipts) {
+    promptTokens += Number(receipt?.promptTokens || 0);
+    completionTokens += Number(receipt?.completionTokens || 0);
+    if (receipt?.finishReason) {
+      finishReason = String(receipt.finishReason);
+    }
+    const output = receipt?.output;
+    if (output && typeof output === "object" && !(output instanceof Uint8Array)) {
+      if (typeof output.content === "string" && !reply) {
+        reply = output.content;
+      }
+      if (typeof output.reasoning_content === "string") {
+        reasoningContent += output.reasoning_content;
+      }
+      if (Array.isArray(output.tool_calls) && output.tool_calls.length > 0) {
+        toolCalls = output.tool_calls;
+      }
+    }
+  }
+
+  if (!finishReason) {
+    finishReason = Array.isArray(toolCalls) && toolCalls.length > 0 ? "tool_calls" : "stop";
+  }
+
+  return {
+    ok: true,
+    reply,
+    ...(reasoningContent ? { reasoning_content: reasoningContent } : {}),
+    ...(toolCalls ? { tool_calls: toolCalls } : {}),
+    finish_reason: finishReason,
+    prompt_tokens: promptTokens,
+    completion_tokens: completionTokens,
+    channel_id: formatHashValue(result?.channelId),
+    settle_tx: formatHashValue(result?.settleTx),
+  };
+}
+
+/**
+ * Map a runtime exception into a safe structured error envelope without
+ * exposing wallet seeds, passwords, local paths, or endpoints.
+ */
+export function classifyRunnerError(err) {
+  if (err && typeof err === "object" && err.bridgeCode) {
+    return {
+      ok: false,
+      code: String(err.bridgeCode),
+      message: String(err.bridgeMessage || err.message || err.bridgeCode),
+      failoverMiner: Boolean(err.failoverMiner),
+    };
+  }
+  const msg = String(err?.message || err || "session failed").trim();
+  const lower = msg.toLowerCase();
+  if (lower.includes("fee") && lower.includes("multiplier")) {
+    return {
+      ok: false,
+      code: "fee_too_high",
+      message: "FLOP fee multiplier exceeds configured limit",
+      failoverMiner: false,
+    };
+  }
+  if (lower.includes("insufficient") && lower.includes("balance")) {
+    return {
+      ok: false,
+      code: "insufficient_balance",
+      message: "FLOP buyer wallet balance is below required escrow and floor",
+      failoverMiner: false,
+    };
+  }
+  if (lower.includes("timeout") || lower.includes("timed out") || lower.includes("aborted")) {
+    return {
+      ok: false,
+      code: "timeout",
+      message: "FLOP direct session timed out",
+      failoverMiner: true,
+    };
+  }
+  if (
+    lower.includes("offer") ||
+    lower.includes("reject") ||
+    lower.includes("econnrefused") ||
+    lower.includes("503") ||
+    lower.includes("502")
+  ) {
+    return {
+      ok: false,
+      code: "miner_rejected",
+      message: "FLOP miner rejected or was unreachable during session",
+      failoverMiner: true,
+    };
+  }
+  return {
+    ok: false,
+    code: "turn_failed",
+    message: "FLOP direct session failed",
+    failoverMiner: true,
+  };
+}

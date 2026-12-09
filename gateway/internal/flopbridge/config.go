@@ -1,0 +1,586 @@
+package flopbridge
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"math/big"
+	"net"
+	"os"
+	"strconv"
+	"strings"
+
+	"github.com/augstar/macprovider-gateway/internal/config"
+	"gopkg.in/yaml.v3"
+)
+
+const (
+	// DefaultListenAddr binds strictly to loopback by default so Gateway
+	// routes to the local FLOP bridge over trusted host networking.
+	DefaultListenAddr = "127.0.0.1:8790"
+	// DefaultNetwork targets FLOP testnet until mainnet inference pools open.
+	DefaultNetwork = "testnet"
+	// DefaultPickerURL points to the public TensorMesh FLOP miner picker.
+	DefaultPickerURL = "https://flop.tensormesh.app/api/pick"
+	// DefaultCatalogURL points to the public Firstset FLOP catalog snapshot.
+	DefaultCatalogURL = "https://flop-catalog.firstset.xyz/v1/snapshot.json"
+	// DefaultRPCURL points to the public FLOP testnet Substrate WSS endpoint.
+	DefaultRPCURL = "wss://testnet.flop.network"
+)
+
+var tenPow18 = new(big.Int).Exp(big.NewInt(10), big.NewInt(18), nil)
+
+// Config configures the OpenAI-compatible FLOP Network upstream bridge.
+type Config struct {
+	Listen             string              `yaml:"listen"`
+	APIKey             string              `yaml:"api_key"`
+	Network            string              `yaml:"network"`
+	RPCURL             string              `yaml:"rpc_url"`
+	Wallet             WalletConfig        `yaml:"wallet"`
+	Picker             PickerConfig        `yaml:"picker"`
+	Catalog            CatalogConfig       `yaml:"catalog"`
+	StaticMiners       []StaticMinerConfig `yaml:"static_miners"`
+	ExcludedMiners     []string            `yaml:"excluded_miners"`
+	ExcludedMinersFile string              `yaml:"excluded_miners_file"`
+	Session            SessionConfig       `yaml:"session"`
+	Models             []ModelConfig       `yaml:"models"`
+	Runner             RunnerConfig        `yaml:"runner"`
+}
+
+// WalletConfig identifies the buyer Substrate keypair used to fund FLOP
+// compute channels. Credentials must come from env: refs or protected files.
+type WalletConfig struct {
+	URI              string `yaml:"uri"`
+	KeystorePath     string `yaml:"keystore_path"`
+	KeystorePassword string `yaml:"keystore_password"`
+	ExpectedAddress  string `yaml:"expected_address"`
+}
+
+// PickerConfig configures TensorMesh smart miner selection.
+type PickerConfig struct {
+	Enabled        *bool  `yaml:"enabled"`
+	URL            string `yaml:"url"`
+	TimeoutSeconds int    `yaml:"timeout_s"`
+}
+
+// IsEnabled returns whether TensorMesh picker lookups are enabled.
+func (p PickerConfig) IsEnabled() bool {
+	return p.Enabled == nil || *p.Enabled
+}
+
+// CatalogConfig configures Firstset snapshot catalog discovery and filtering.
+type CatalogConfig struct {
+	Enabled           *bool  `yaml:"enabled"`
+	URL               string `yaml:"url"`
+	CacheTTLSeconds   int    `yaml:"cache_ttl_s"`
+	TimeoutSeconds    int    `yaml:"timeout_s"`
+	MinSettled        int    `yaml:"min_settled"`
+	RequireZeroSlash  *bool  `yaml:"require_zero_slashes"`
+	MaxOfferProbeRank int    `yaml:"max_offer_probes"`
+}
+
+// IsEnabled returns whether catalog snapshot discovery is enabled.
+func (c CatalogConfig) IsEnabled() bool {
+	return c.Enabled == nil || *c.Enabled
+}
+
+// MustHaveZeroSlashes returns whether slashed miners are excluded.
+func (c CatalogConfig) MustHaveZeroSlashes() bool {
+	return c.RequireZeroSlash == nil || *c.RequireZeroSlash
+}
+
+// StaticMinerConfig defines a manual fallback miner entry.
+type StaticMinerConfig struct {
+	Miner    string   `yaml:"miner"`
+	Endpoint string   `yaml:"endpoint"`
+	Models   []string `yaml:"models"`
+}
+
+// SessionConfig bounds channel escrow, fee spike protection, wallet balance
+// safety floors, per-request token limits, queue depth, and retries.
+type SessionConfig struct {
+	Via                   string  `yaml:"via"`
+	EscrowFLOP            float64 `yaml:"escrow_flop"`
+	MaxEscrowFLOP         float64 `yaml:"max_escrow_flop"`
+	BalanceFloorFLOP      float64 `yaml:"balance_floor_flop"`
+	MaxFeeMultiplier      float64 `yaml:"max_fee_multiplier"`
+	MaxTokens             int     `yaml:"max_tokens"`
+	TimeoutSeconds        int     `yaml:"timeout_s"`
+	OfferProbeTimeoutSecs int     `yaml:"offer_probe_timeout_s"`
+	BadMinerTTLSeconds    int     `yaml:"bad_miner_ttl_s"`
+	MaxAttempts           int     `yaml:"max_attempts"`
+	MaxQueueDepth         int     `yaml:"max_queue_depth"`
+}
+
+// ModelConfig exposes an OpenAI model ID mapped to a canonical FLOP model ID.
+type ModelConfig struct {
+	ID         string `yaml:"id"`
+	UpstreamID string `yaml:"upstream_id"`
+	MaxTokens  int    `yaml:"max_tokens"`
+}
+
+// RunnerConfig configures execution of the direct-session worker subprocess.
+type RunnerConfig struct {
+	NodeBinary          string `yaml:"node_binary"`
+	ScriptPath          string `yaml:"script_path"`
+	AllowLoopbackMiners bool   `yaml:"allow_loopback_miners"`
+}
+
+// DefaultConfig returns a secure baseline configuration using public FLOP
+// testnet endpoints and no embedded credentials.
+func DefaultConfig() Config {
+	boolTrue := true
+	boolTrue2 := true
+	boolTrue3 := true
+	return Config{
+		Listen:  DefaultListenAddr,
+		Network: DefaultNetwork,
+		RPCURL:  DefaultRPCURL,
+		Picker: PickerConfig{
+			Enabled:        &boolTrue,
+			URL:            DefaultPickerURL,
+			TimeoutSeconds: 8,
+		},
+		Catalog: CatalogConfig{
+			Enabled:           &boolTrue2,
+			URL:               DefaultCatalogURL,
+			CacheTTLSeconds:   60,
+			TimeoutSeconds:    10,
+			MinSettled:        3,
+			RequireZeroSlash:  &boolTrue3,
+			MaxOfferProbeRank: 6,
+		},
+		Session: SessionConfig{
+			Via:                   "auto",
+			EscrowFLOP:            5.0,
+			MaxEscrowFLOP:         10.0,
+			BalanceFloorFLOP:      50.0,
+			MaxFeeMultiplier:      1.5,
+			MaxTokens:             2048,
+			TimeoutSeconds:        360,
+			OfferProbeTimeoutSecs: 4,
+			BadMinerTTLSeconds:    3600,
+			MaxAttempts:           2,
+			MaxQueueDepth:         8,
+		},
+		Models: []ModelConfig{
+			{ID: "Qwen/Qwen3-14B", UpstreamID: "qwen/qwen3-14b", MaxTokens: 4096},
+			{ID: "Qwen/Qwen3-8B", UpstreamID: "qwen/qwen3-8b", MaxTokens: 4096},
+			{ID: "Qwen/Qwen3-32B-FP8", UpstreamID: "qwen/qwen3-32b-fp8", MaxTokens: 4096},
+		},
+		Runner: RunnerConfig{
+			NodeBinary: "node",
+		},
+	}
+}
+
+// LoadConfig reads a YAML config file strictly (rejecting unknown keys),
+// resolves env: references, fills missing defaults, and validates all fields.
+func LoadConfig(path string) (Config, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return Config{}, fmt.Errorf("read flop-bridge config: %w", err)
+	}
+	cfg := DefaultConfig()
+	// Reset slice defaults when file declares models explicitly.
+	var probe struct {
+		Models []ModelConfig `yaml:"models"`
+	}
+	if err := yaml.Unmarshal(data, &probe); err != nil {
+		return Config{}, fmt.Errorf("parse flop-bridge config: %w", err)
+	}
+	if len(probe.Models) > 0 {
+		cfg.Models = nil
+	}
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	if err := dec.Decode(&cfg); err != nil && !errors.Is(err, io.EOF) {
+		return Config{}, fmt.Errorf("decode flop-bridge config: %w", err)
+	}
+	if err := cfg.ResolveEnv(); err != nil {
+		return Config{}, err
+	}
+	cfg.ApplyDefaults()
+	if err := cfg.Validate(); err != nil {
+		return Config{}, err
+	}
+	return cfg, nil
+}
+
+// ResolveEnv resolves any "env:VAR_NAME" secret fields from process env.
+func (c *Config) ResolveEnv() error {
+	var err error
+	if c.APIKey, err = resolveEnvValue("api_key", c.APIKey); err != nil {
+		return err
+	}
+	if c.Wallet.URI, err = resolveEnvValue("wallet.uri", c.Wallet.URI); err != nil {
+		return err
+	}
+	if c.Wallet.KeystorePassword, err = resolveEnvValue("wallet.keystore_password", c.Wallet.KeystorePassword); err != nil {
+		return err
+	}
+	return nil
+}
+
+func resolveEnvValue(field, raw string) (string, error) {
+	if !strings.HasPrefix(raw, "env:") {
+		return raw, nil
+	}
+	name := strings.TrimSpace(strings.TrimPrefix(raw, "env:"))
+	if name == "" {
+		return "", fmt.Errorf("%s: empty env variable name", field)
+	}
+	val, ok := os.LookupEnv(name)
+	if !ok || strings.TrimSpace(val) == "" {
+		return "", fmt.Errorf("%s: env var %s is unset or empty", field, name)
+	}
+	return val, nil
+}
+
+// ApplyDefaults populates omitted optional configuration values cleanly.
+func (c *Config) ApplyDefaults() {
+	def := DefaultConfig()
+	if strings.TrimSpace(c.Listen) == "" {
+		c.Listen = def.Listen
+	}
+	if strings.TrimSpace(c.Network) == "" {
+		c.Network = def.Network
+	}
+	if strings.TrimSpace(c.RPCURL) == "" {
+		switch strings.ToLower(strings.TrimSpace(c.Network)) {
+		case "local":
+			c.RPCURL = "ws://127.0.0.1:9944"
+		default:
+			c.RPCURL = def.RPCURL
+		}
+	}
+	if strings.TrimSpace(c.Picker.URL) == "" {
+		c.Picker.URL = def.Picker.URL
+	}
+	if c.Picker.TimeoutSeconds == 0 {
+		c.Picker.TimeoutSeconds = def.Picker.TimeoutSeconds
+	}
+	if strings.TrimSpace(c.Catalog.URL) == "" {
+		c.Catalog.URL = def.Catalog.URL
+	}
+	if c.Catalog.CacheTTLSeconds == 0 {
+		c.Catalog.CacheTTLSeconds = def.Catalog.CacheTTLSeconds
+	}
+	if c.Catalog.TimeoutSeconds == 0 {
+		c.Catalog.TimeoutSeconds = def.Catalog.TimeoutSeconds
+	}
+	if c.Catalog.MinSettled == 0 {
+		c.Catalog.MinSettled = def.Catalog.MinSettled
+	}
+	if c.Catalog.MaxOfferProbeRank == 0 {
+		c.Catalog.MaxOfferProbeRank = def.Catalog.MaxOfferProbeRank
+	}
+	if strings.TrimSpace(c.Session.Via) == "" {
+		c.Session.Via = def.Session.Via
+	}
+	if c.Session.EscrowFLOP == 0 {
+		c.Session.EscrowFLOP = def.Session.EscrowFLOP
+	}
+	if c.Session.MaxEscrowFLOP == 0 {
+		c.Session.MaxEscrowFLOP = math.Max(def.Session.MaxEscrowFLOP, c.Session.EscrowFLOP)
+	}
+	if c.Session.MaxFeeMultiplier == 0 {
+		c.Session.MaxFeeMultiplier = def.Session.MaxFeeMultiplier
+	}
+	if c.Session.MaxTokens == 0 {
+		c.Session.MaxTokens = def.Session.MaxTokens
+	}
+	if c.Session.TimeoutSeconds == 0 {
+		c.Session.TimeoutSeconds = def.Session.TimeoutSeconds
+	}
+	if c.Session.OfferProbeTimeoutSecs == 0 {
+		c.Session.OfferProbeTimeoutSecs = def.Session.OfferProbeTimeoutSecs
+	}
+	if c.Session.BadMinerTTLSeconds == 0 {
+		c.Session.BadMinerTTLSeconds = def.Session.BadMinerTTLSeconds
+	}
+	if c.Session.MaxAttempts == 0 {
+		c.Session.MaxAttempts = def.Session.MaxAttempts
+	}
+	if c.Session.MaxQueueDepth == 0 {
+		c.Session.MaxQueueDepth = def.Session.MaxQueueDepth
+	}
+	if len(c.Models) == 0 {
+		c.Models = append([]ModelConfig(nil), def.Models...)
+	}
+	if strings.TrimSpace(c.Runner.NodeBinary) == "" {
+		c.Runner.NodeBinary = def.Runner.NodeBinary
+	}
+}
+
+// Validate checks every field fail-closed and loads excluded SS58 pubkeys.
+func (c Config) Validate() error {
+	if strings.TrimSpace(c.APIKey) == "" {
+		return errors.New("api_key is required")
+	}
+	host, port, err := net.SplitHostPort(strings.TrimSpace(c.Listen))
+	if err != nil || port == "" || host == "" {
+		return fmt.Errorf("listen must be host:port, got %q", c.Listen)
+	}
+	if _, err := strconv.Atoi(port); err != nil {
+		return fmt.Errorf("listen port must be numeric: %w", err)
+	}
+	switch strings.ToLower(strings.TrimSpace(c.Network)) {
+	case "testnet", "mainnet", "devnet", "local":
+	default:
+		return fmt.Errorf("unsupported network %q", c.Network)
+	}
+	if _, err := ValidateWSURL(c.RPCURL, c.Runner.AllowLoopbackMiners); err != nil {
+		return fmt.Errorf("rpc_url: %w", err)
+	}
+	if err := c.validateWallet(); err != nil {
+		return err
+	}
+	if err := c.validateDiscovery(); err != nil {
+		return err
+	}
+	if _, err := c.ExcludedPubkeys(); err != nil {
+		return err
+	}
+	if err := c.validateSession(); err != nil {
+		return err
+	}
+	if len(c.Models) == 0 {
+		return errors.New("models must contain at least one model")
+	}
+	seenModels := make(map[string]struct{}, len(c.Models))
+	for i, m := range c.Models {
+		id := strings.TrimSpace(m.ID)
+		up := strings.TrimSpace(m.UpstreamID)
+		if id == "" || up == "" {
+			return fmt.Errorf("models[%d] requires non-empty id and upstream_id", i)
+		}
+		key := config.NormalizeModelKey(id)
+		if _, dup := seenModels[key]; dup {
+			return fmt.Errorf("duplicate normalized model key for %q", id)
+		}
+		seenModels[key] = struct{}{}
+		if m.MaxTokens < 0 || m.MaxTokens > 32768 {
+			return fmt.Errorf("models[%d].max_tokens must be between 0 and 32768", i)
+		}
+	}
+	return nil
+}
+
+func (c Config) validateWallet() error {
+	hasURI := strings.TrimSpace(c.Wallet.URI) != ""
+	hasKeystore := strings.TrimSpace(c.Wallet.KeystorePath) != ""
+	if !hasURI && !hasKeystore {
+		return errors.New("wallet.uri or wallet.keystore_path is required")
+	}
+	if hasURI && hasKeystore {
+		return errors.New("specify only one of wallet.uri or wallet.keystore_path")
+	}
+	if hasKeystore && strings.TrimSpace(c.Wallet.KeystorePassword) == "" {
+		return errors.New("wallet.keystore_password is required when wallet.keystore_path is set")
+	}
+	if addr := strings.TrimSpace(c.Wallet.ExpectedAddress); addr != "" {
+		if _, _, err := DecodeSS58(addr); err != nil {
+			return fmt.Errorf("wallet.expected_address: %w", err)
+		}
+	}
+	return nil
+}
+
+func (c Config) validateDiscovery() error {
+	if c.Picker.IsEnabled() {
+		if _, err := ValidateEndpointURL(c.Picker.URL, c.Runner.AllowLoopbackMiners); err != nil {
+			return fmt.Errorf("picker.url: %w", err)
+		}
+		if c.Picker.TimeoutSeconds <= 0 || c.Picker.TimeoutSeconds > 60 {
+			return errors.New("picker.timeout_s must be between 1 and 60")
+		}
+	}
+	if c.Catalog.IsEnabled() {
+		if _, err := ValidateEndpointURL(c.Catalog.URL, c.Runner.AllowLoopbackMiners); err != nil {
+			return fmt.Errorf("catalog.url: %w", err)
+		}
+		if c.Catalog.CacheTTLSeconds < 0 || c.Catalog.CacheTTLSeconds > 3600 {
+			return errors.New("catalog.cache_ttl_s must be between 0 and 3600")
+		}
+		if c.Catalog.TimeoutSeconds <= 0 || c.Catalog.TimeoutSeconds > 60 {
+			return errors.New("catalog.timeout_s must be between 1 and 60")
+		}
+		if c.Catalog.MinSettled < 0 {
+			return errors.New("catalog.min_settled must be non-negative")
+		}
+		if c.Catalog.MaxOfferProbeRank < 1 || c.Catalog.MaxOfferProbeRank > 25 {
+			return errors.New("catalog.max_offer_probes must be between 1 and 25")
+		}
+	}
+	if !c.Picker.IsEnabled() && !c.Catalog.IsEnabled() && len(c.StaticMiners) == 0 {
+		return errors.New("enable picker, catalog, or static_miners")
+	}
+	for i, sm := range c.StaticMiners {
+		if _, _, err := DecodeSS58(sm.Miner); err != nil {
+			return fmt.Errorf("static_miners[%d].miner: %w", i, err)
+		}
+		if _, err := ValidateEndpointURL(sm.Endpoint, c.Runner.AllowLoopbackMiners); err != nil {
+			return fmt.Errorf("static_miners[%d].endpoint: %w", i, err)
+		}
+	}
+	return nil
+}
+
+func (c Config) validateSession() error {
+	switch strings.ToLower(strings.TrimSpace(c.Session.Via)) {
+	case "auto", "force", "offer":
+	default:
+		return fmt.Errorf("session.via must be auto, force, or offer, got %q", c.Session.Via)
+	}
+	if math.IsNaN(c.Session.EscrowFLOP) || c.Session.EscrowFLOP <= 0 {
+		return errors.New("session.escrow_flop must be positive")
+	}
+	if math.IsNaN(c.Session.MaxEscrowFLOP) || c.Session.MaxEscrowFLOP < c.Session.EscrowFLOP {
+		return errors.New("session.max_escrow_flop must be >= session.escrow_flop")
+	}
+	if math.IsNaN(c.Session.BalanceFloorFLOP) || c.Session.BalanceFloorFLOP < 0 {
+		return errors.New("session.balance_floor_flop must be >= 0")
+	}
+	if math.IsNaN(c.Session.MaxFeeMultiplier) || c.Session.MaxFeeMultiplier < 1.0 {
+		return errors.New("session.max_fee_multiplier must be >= 1.0")
+	}
+	if c.Session.MaxTokens <= 0 || c.Session.MaxTokens > 32768 {
+		return errors.New("session.max_tokens must be between 1 and 32768")
+	}
+	if c.Session.TimeoutSeconds <= 0 || c.Session.TimeoutSeconds > 600 {
+		return errors.New("session.timeout_s must be between 1 and 600")
+	}
+	if c.Session.OfferProbeTimeoutSecs <= 0 || c.Session.OfferProbeTimeoutSecs > 30 {
+		return errors.New("session.offer_probe_timeout_s must be between 1 and 30")
+	}
+	if c.Session.BadMinerTTLSeconds < 0 || c.Session.BadMinerTTLSeconds > 86400 {
+		return errors.New("session.bad_miner_ttl_s must be between 0 and 86400")
+	}
+	if c.Session.MaxAttempts < 1 || c.Session.MaxAttempts > 5 {
+		return errors.New("session.max_attempts must be between 1 and 5")
+	}
+	if c.Session.MaxQueueDepth < 1 || c.Session.MaxQueueDepth > 128 {
+		return errors.New("session.max_queue_depth must be between 1 and 128")
+	}
+	return nil
+}
+
+// ExcludedPubkeys decodes all excluded SS58 addresses (inline and from file)
+// into a canonical 32-byte public-key lookup table so matches hold across any
+// Substrate SS58 prefix encoding.
+func (c Config) ExcludedPubkeys() (map[[32]byte]struct{}, error) {
+	out := make(map[[32]byte]struct{})
+	for i, raw := range c.ExcludedMiners {
+		_, pub, err := DecodeSS58(raw)
+		if err != nil {
+			return nil, fmt.Errorf("excluded_miners[%d]: %w", i, err)
+		}
+		out[pub] = struct{}{}
+	}
+	if path := strings.TrimSpace(c.ExcludedMinersFile); path != "" {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return nil, fmt.Errorf("read excluded_miners_file: %w", err)
+		}
+		parsed, err := ParsePubkeyList(string(raw))
+		if err != nil {
+			return nil, fmt.Errorf("excluded_miners_file: %w", err)
+		}
+		for pub := range parsed {
+			out[pub] = struct{}{}
+		}
+	}
+	return out, nil
+}
+
+// ResolveModel finds the configured model mapping matching either an exact
+// ID/upstream ID or canonical NormalizeModelKey alias.
+func (c Config) ResolveModel(requested string) (ModelConfig, bool) {
+	req := strings.TrimSpace(requested)
+	if req == "" {
+		return ModelConfig{}, false
+	}
+	for _, m := range c.Models {
+		if strings.EqualFold(req, m.ID) || strings.EqualFold(req, m.UpstreamID) {
+			return m, true
+		}
+	}
+	reqKey := config.NormalizeModelKey(req)
+	if reqKey == "" {
+		return ModelConfig{}, false
+	}
+	for _, m := range c.Models {
+		if config.NormalizeModelKey(m.ID) == reqKey || config.NormalizeModelKey(m.UpstreamID) == reqKey {
+			return m, true
+		}
+	}
+	return ModelConfig{}, false
+}
+
+// FlopDecimalToWei converts a decimal FLOP amount cleanly into base 10^-18 units
+// without float64 integer overflow.
+func FlopDecimalToWei(flop float64) (*big.Int, error) {
+	if math.IsNaN(flop) || math.IsInf(flop, 0) || flop < 0 {
+		return nil, fmt.Errorf("invalid FLOP amount %v", flop)
+	}
+	s := strconv.FormatFloat(flop, 'f', 6, 64)
+	return ParseDecimalWei(s)
+}
+
+// ParseDecimalWei parses a non-negative decimal FLOP string into 1e18 base units.
+func ParseDecimalWei(raw string) (*big.Int, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil, errors.New("empty decimal FLOP amount")
+	}
+	if strings.HasPrefix(s, "-") {
+		return nil, fmt.Errorf("negative FLOP amount %q", s)
+	}
+	wholePart := s
+	fracPart := ""
+	if dot := strings.IndexByte(s, '.'); dot >= 0 {
+		wholePart = s[:dot]
+		fracPart = s[dot+1:]
+	}
+	if wholePart == "" {
+		wholePart = "0"
+	}
+	if len(fracPart) > 18 {
+		fracPart = fracPart[:18]
+	}
+	fracPart += strings.Repeat("0", 18-len(fracPart))
+	combined := wholePart + fracPart
+	out, ok := new(big.Int).SetString(combined, 10)
+	if !ok || out.Sign() < 0 {
+		return nil, fmt.Errorf("invalid decimal FLOP amount %q", s)
+	}
+	return out, nil
+}
+
+// ParseWeiString parses a base-unit (10^-18 FLOP) integer string as found in
+// Firstset catalog `minEscrow` and miner `/session/offer` payloads.
+func ParseWeiString(raw string) (*big.Int, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil, errors.New("empty wei string")
+	}
+	out, ok := new(big.Int).SetString(s, 10)
+	if !ok || out.Sign() < 0 {
+		return nil, fmt.Errorf("invalid wei string %q", s)
+	}
+	return out, nil
+}
+
+// WeiToFLOPFloat converts 1e18 base units back into a float64 FLOP figure for
+// passing numeric escrow hints to the direct session runner.
+func WeiToFLOPFloat(wei *big.Int) float64 {
+	if wei == nil || wei.Sign() <= 0 {
+		return 0
+	}
+	r := new(big.Rat).SetFrac(wei, tenPow18)
+	f, _ := r.Float64()
+	return f
+}

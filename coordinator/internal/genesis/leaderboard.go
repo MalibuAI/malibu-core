@@ -27,6 +27,8 @@ const (
 	ReferralBonusRate = 0.10
 	// DefaultLeaderboardLimit bounds public payload size while preserving full Season 1 ranking.
 	DefaultLeaderboardLimit = 200
+	// UnifiedLeaderboardLimit bounds combined Apple + NVIDIA + FLOP rows on GET /v1/stats/genesis-leaderboard.
+	UnifiedLeaderboardLimit = 250
 
 	// CreditsPerUSDC matches SPEC-016 §4.3 (1_000_000 credits == 1.00 USDC).
 	CreditsPerUSDC = 1_000_000.0
@@ -38,6 +40,37 @@ var DefaultSeason1StartUTC = time.Date(2026, 12, 7, 0, 0, 0, 0, time.UTC)
 // PoolSnapshotter is the minimal live pool dependency required by the Genesis service.
 type PoolSnapshotter interface {
 	Snapshot() []pool.Provider
+}
+
+// FlopLeaderboardNode is the sanitized in-memory projection of one eligible FLOP miner
+// consumed when assembling the unified Season 1 leaderboard.
+type FlopLeaderboardNode struct {
+	SS58Address      string
+	SS58Short        string
+	Handle           string
+	DisplayHandle    string
+	XHandle          string
+	ClaimStatus      string
+	Model            string
+	CapGflopsPerSec  float64
+	SettledCount     int64
+	SettledGN        float64
+	Ready24h         float64
+	Live7d           float64
+	TotalPoints      float64
+	WeeklyPoints     float64
+	ActiveTier       string
+	ActiveMultiplier int
+	RankDelta24h     int
+	EstimatedVRAMGB  int
+	EstimatedTokS    float64
+	SpeedEstimated   bool
+	Online           bool
+}
+
+// FlopSnapshotter reads the cached FLOP leaderboard snapshot in-memory (zero DB/network I/O).
+type FlopSnapshotter interface {
+	UnifiedNodes() []FlopLeaderboardNode
 }
 
 // Config configures Season 1 Genesis leaderboard computation and caching.
@@ -54,6 +87,8 @@ type Config struct {
 	HardwarePG *sql.DB
 	// LivePool provides live WebSocket session state and verified admission tuples.
 	LivePool PoolSnapshotter
+	// FlopSource optionally supplies cached eligible FLOP miners for the unified Season 1 board.
+	FlopSource FlopSnapshotter
 	// SeasonStart bounds SQLite credit scans to ts_utc >= SeasonStart when non-zero.
 	SeasonStart time.Time
 	// RefreshInterval controls background snapshot caching (default 20s).
@@ -111,23 +146,27 @@ type LeaderboardHighlights struct {
 	TopTokens24h    []HighlightEntry `json:"top_tokens_24h"`
 	TopAppleSilicon []HighlightEntry `json:"top_apple_silicon"`
 	TopNVIDIA       []HighlightEntry `json:"top_nvidia"`
+	TopFLOP         []HighlightEntry `json:"top_flop,omitempty"`
 }
 
 // HighlightEntry is a compact anonymized projection for highlight cards.
 type HighlightEntry struct {
-	Handle        string  `json:"handle"`
-	DisplayHandle string  `json:"display_handle,omitempty"`
-	XHandle       string  `json:"x_handle,omitempty"`
-	GPUTier       string  `json:"gpu_tier"`
-	RAMGB         int     `json:"ram_gb"`
-	HardwareClass string  `json:"hardware_class"`
-	WarmModel     string  `json:"warm_model,omitempty"`
-	LiveTokS      float64 `json:"live_tok_s"`
-	Tokens24h     int64   `json:"tokens_24h"`
-	GenesisPoints float64 `json:"genesis_points"`
-	WeeklyPoints  float64 `json:"weekly_points"`
-	GenesisBadge  string  `json:"genesis_badge,omitempty"`
-	Online        bool    `json:"online"`
+	Handle         string  `json:"handle"`
+	DisplayHandle  string  `json:"display_handle,omitempty"`
+	XHandle        string  `json:"x_handle,omitempty"`
+	ClaimStatus    string  `json:"claim_status,omitempty"`
+	GPUTier        string  `json:"gpu_tier"`
+	RAMGB          int     `json:"ram_gb"`
+	HardwareClass  string  `json:"hardware_class"`
+	WarmModel      string  `json:"warm_model,omitempty"`
+	LiveTokS       float64 `json:"live_tok_s"`
+	SpeedEstimated bool    `json:"speed_estimated,omitempty"`
+	Tokens24h      int64   `json:"tokens_24h"`
+	SettledGN      float64 `json:"settled_gn,omitempty"`
+	GenesisPoints  float64 `json:"genesis_points"`
+	WeeklyPoints   float64 `json:"weekly_points"`
+	GenesisBadge   string  `json:"genesis_badge,omitempty"`
+	Online         bool    `json:"online"`
 }
 
 // LeaderboardSummary aggregates public Season 1 participation without exposing internal IDs
@@ -139,6 +178,9 @@ type LeaderboardSummary struct {
 	NodesOnline         int     `json:"nodes_online"`
 	AppleNodes          int     `json:"apple_nodes"`
 	NVIDIANodes         int     `json:"nvidia_nodes"`
+	FlopNodes           int     `json:"flop_nodes,omitempty"`
+	FlopClaimedNodes    int     `json:"flop_claimed_nodes,omitempty"`
+	FlopUnclaimedNodes  int     `json:"flop_unclaimed_nodes,omitempty"`
 	Tokens24h           int64   `json:"tokens_24h"`
 	TokensTotal         int64   `json:"tokens_total"`
 	USDCEarnedBucket    string  `json:"usdc_earned_bucket"`
@@ -154,6 +196,10 @@ type LeaderboardNode struct {
 	DisplayHandle       string   `json:"display_handle,omitempty"`
 	XHandle             string   `json:"x_handle,omitempty"`
 	RankDelta24h        *int     `json:"rank_delta_24h,omitempty"`
+	Source              string   `json:"source,omitempty"`
+	ClaimStatus         string   `json:"claim_status,omitempty"`
+	SS58Address         string   `json:"ss58_address,omitempty"`
+	SS58Short           string   `json:"ss58_short,omitempty"`
 	HardwareClass       string   `json:"hardware_class"`
 	GPUTier             string   `json:"gpu_tier"`
 	RAMGB               int      `json:"ram_gb"`
@@ -161,9 +207,14 @@ type LeaderboardNode struct {
 	GenesisBadge        string   `json:"genesis_badge"`
 	GenesisSlot         int      `json:"genesis_slot,omitempty"`
 	Multiplier          int      `json:"multiplier"`
+	ActiveTier          string   `json:"active_tier,omitempty"`
+	CapGflopsPerSec     float64  `json:"cap_gflops_per_sec,omitempty"`
+	SettledGN           float64  `json:"settled_gn,omitempty"`
 	Tokens24h           int64    `json:"tokens_24h"`
 	TokensTotal         int64    `json:"tokens_total"`
 	LiveTokS            float64  `json:"live_tok_s"`
+	SpeedEstimated      bool     `json:"speed_estimated,omitempty"`
+	PrizeEligible       bool     `json:"prize_eligible,omitempty"`
 	USDCBucket          string   `json:"usdc_bucket"`
 	USDCEarned          *float64 `json:"usdc_earned"`
 	ReferralBonusPoints float64  `json:"referral_bonus_points"`
@@ -676,6 +727,7 @@ func computeWithSnapshots(ctx context.Context, cfg Config) (*LeaderboardPayload,
 			DisplayHandle:       displayHandle,
 			XHandle:             xHandle,
 			RankDelta24h:        rankDelta24h,
+			Source:              "malibu",
 			HardwareClass:       c.hwSpec.Class,
 			GPUTier:             c.hwSpec.GPUTier,
 			RAMGB:               c.hwSpec.MemoryGB,
@@ -686,6 +738,7 @@ func computeWithSnapshots(ctx context.Context, cfg Config) (*LeaderboardPayload,
 			Tokens24h:           c.tokens24h,
 			TokensTotal:         c.tokensTotal,
 			LiveTokS:            c.liveTokS,
+			PrizeEligible:       true,
 			USDCBucket:          formatUSDCBucket(usdc),
 			USDCEarned:          exactUSDC,
 			ReferralBonusPoints: c.referralBonusPts,
@@ -702,6 +755,13 @@ func computeWithSnapshots(ctx context.Context, cfg Config) (*LeaderboardPayload,
 			WeeklyPoints:        c.weeklyPts,
 			MedalTier:           medal,
 		})
+	}
+
+	if cfg.FlopSource != nil {
+		flopNodes := cfg.FlopSource.UnifiedNodes()
+		if len(flopNodes) > 0 {
+			nodes = mergeFlopIntoUnifiedLeaderboard(nodes, flopNodes, &summary)
+		}
 	}
 
 	sprint := &SprintInfo{
@@ -729,13 +789,13 @@ func computeWithSnapshots(ctx context.Context, cfg Config) (*LeaderboardPayload,
 		StaleAfter:  now.Add(refresh * 2).Format(time.RFC3339),
 		Sprint:      sprint,
 		Race:        buildSprintRace(eligible, profiles, sprint, now),
-		Highlights:  buildHighlights(eligible, profiles),
+		Highlights:  buildHighlightsFromNodes(nodes),
 		Summary:     summary,
 		Nodes:       nodes,
 		Methodology: Methodology{
-			Version:               "genesis-s1-v3",
-			TrafficRule:           "Paid inference scores 1,000 pts per $1.00 of verified settled provider credits (multiplied by active-day streak up to 1.2x and 2x Genesis). Online verified nodes also receive a hardware-weighted 1x online readiness score (25–150 pts, scaling with verified RAM/VRAM tier, live tok/s, warm model, and active days). Demo traffic, free daily allowances, and owner self-tests earn 0 inference points.",
-			HardwareRequirements:  "Open to verified Apple Silicon (8 GB+ unified memory; 32 GB+ / 64 GB+ recommended for larger catalog weights and higher readiness tier) and coordinator-verified NVIDIA nodes (16 GB+ GPU VRAM).",
+			Version:               "genesis-s1-v4",
+			TrafficRule:           "Paid inference scores 1,000 pts per $1.00 of verified settled provider credits (multiplied by active-day streak up to 1.2x and 2x Genesis). Online verified nodes also receive a hardware-weighted 1x online readiness score (25–150 pts, scaling with verified RAM/VRAM tier, live tok/s, warm model, and active days). Eligible anti-wash-filtered FLOP miners compete on the same unified board (capped daily passive index points plus 5x gateway-routed / 10x native active points). Demo traffic, free daily allowances, and owner self-tests earn 0 inference points.",
+			HardwareRequirements:  "Open to verified Apple Silicon (8 GB+ unified memory; 32 GB+ / 64 GB+ recommended), coordinator-verified NVIDIA nodes (16 GB+ GPU VRAM), and anti-wash-filtered FLOP testnet miners (Top-3 sprint prizes won by unclaimed FLOP miners are held until claimed via sr25519 + Base wallet bind).",
 			GenesisMultiplierRule: "The first 100 eligible verified Apple Silicon and NVIDIA (16 GB+) nodes claim permanent Season 1 2x Genesis slots (revocable only if token custody or hardware trust is revoked).",
 			ReferralRule:          "Referring another verified Apple Silicon or NVIDIA (16 GB+) node earns +10% bonus Genesis Points on that node's base Season 1 points.",
 			AntiSelfDealingRule:   "Requests and referrals between accounts sharing a verified owner identity, payout/deposit wallet, or referral cluster are automatically excluded from points.",
@@ -920,39 +980,169 @@ func buildSprintRace(eligible []*providerCandidate, profiles map[string]Provider
 	}
 }
 
-func buildHighlights(eligible []*providerCandidate, profiles map[string]ProviderProfile) *LeaderboardHighlights {
-	toEntry := func(c *providerCandidate) HighlightEntry {
-		badge := ""
-		if c.multiplier == GenesisMultiplierValue {
-			badge = "2x_genesis"
+func formatFlopGPUTier(capGflops float64, vramGB int) string {
+	parts := []string{"FLOP GPU"}
+	if vramGB > 0 {
+		parts = append(parts, fmt.Sprintf("%d GB+", vramGB))
+	}
+	if capGflops >= 1000 {
+		parts = append(parts, fmt.Sprintf("%.0f TF/s", capGflops/1000.0))
+	}
+	return strings.Join(parts, " · ")
+}
+
+func mergeFlopIntoUnifiedLeaderboard(native []LeaderboardNode, flopMiners []FlopLeaderboardNode, summary *LeaderboardSummary) []LeaderboardNode {
+	merged := make([]LeaderboardNode, 0, len(native)+len(flopMiners))
+	merged = append(merged, native...)
+
+	seenSS58 := make(map[string]struct{}, len(flopMiners))
+	for _, fn := range flopMiners {
+		if fn.SS58Address != "" {
+			if _, dup := seenSS58[fn.SS58Address]; dup {
+				continue
+			}
+			seenSS58[fn.SS58Address] = struct{}{}
 		}
-		var displayHandle, xHandle string
-		if prof, ok := profiles[c.providerID]; ok {
-			displayHandle = prof.DisplayHandle
-			xHandle = prof.XHandle
+		handle := strings.TrimSpace(fn.Handle)
+		if handle == "" {
+			handle = strings.TrimSpace(fn.SS58Short)
 		}
+		if handle == "" {
+			continue
+		}
+		claimStatus := strings.ToLower(strings.TrimSpace(fn.ClaimStatus))
+		if claimStatus != "claimed" {
+			claimStatus = "unclaimed"
+		}
+		totalPts := round2(fn.TotalPoints)
+		weeklyPts := round2(fn.WeeklyPoints)
+		if weeklyPts == 0 && totalPts > 0 {
+			weeklyPts = totalPts
+		}
+		mult := max(1, fn.ActiveMultiplier)
+		status := "offline"
+		lastActive := "<24h"
+		if fn.Online {
+			status = "online"
+			lastActive = "live"
+		}
+		var delta *int
+		if fn.RankDelta24h != 0 {
+			d := fn.RankDelta24h
+			delta = &d
+		}
+		summary.EligibleNodesTotal++
+		summary.FlopNodes++
+		if claimStatus == "claimed" {
+			summary.FlopClaimedNodes++
+		} else {
+			summary.FlopUnclaimedNodes++
+		}
+		if fn.Online {
+			summary.NodesOnline++
+		}
+		summary.TotalGenesisPoints = round2(summary.TotalGenesisPoints + totalPts)
+
+		merged = append(merged, LeaderboardNode{
+			Handle:           handle,
+			DisplayHandle:    strings.TrimSpace(fn.DisplayHandle),
+			XHandle:          strings.TrimSpace(fn.XHandle),
+			RankDelta24h:     delta,
+			Source:           "flop",
+			ClaimStatus:      claimStatus,
+			SS58Address:      fn.SS58Address,
+			SS58Short:        fn.SS58Short,
+			HardwareClass:    HardwareClassFLOP,
+			GPUTier:          formatFlopGPUTier(fn.CapGflopsPerSec, fn.EstimatedVRAMGB),
+			RAMGB:            fn.EstimatedVRAMGB,
+			Attested:         false,
+			Multiplier:       mult,
+			ActiveTier:       fn.ActiveTier,
+			CapGflopsPerSec:  round1(fn.CapGflopsPerSec),
+			SettledGN:        math.Round(fn.SettledGN),
+			LiveTokS:         round1(fn.EstimatedTokS),
+			SpeedEstimated:   fn.SpeedEstimated,
+			PrizeEligible:    true,
+			USDCBucket:       "$0",
+			GenesisPoints:    totalPts,
+			WeeklyPoints:     weeklyPts,
+			Online:           fn.Online,
+			Status:           status,
+			LastActiveBucket: lastActive,
+			WarmModel:        strings.TrimSpace(fn.Model),
+			RequestsTotal:    fn.SettledCount,
+			MedalTier:        "contributor",
+		})
+	}
+
+	sort.Slice(merged, func(i, j int) bool {
+		a, b := merged[i], merged[j]
+		if a.GenesisPoints != b.GenesisPoints {
+			return a.GenesisPoints > b.GenesisPoints
+		}
+		if a.Online != b.Online {
+			return a.Online
+		}
+		if a.TokensTotal != b.TokensTotal {
+			return a.TokensTotal > b.TokensTotal
+		}
+		if a.SettledGN != b.SettledGN {
+			return a.SettledGN > b.SettledGN
+		}
+		if a.LiveTokS != b.LiveTokS {
+			return a.LiveTokS > b.LiveTokS
+		}
+		return a.Handle < b.Handle
+	})
+
+	if len(merged) > UnifiedLeaderboardLimit {
+		// Always retain all native Malibu nodes plus the highest-ranked FLOP miners up to the limit.
+		kept := make([]LeaderboardNode, 0, UnifiedLeaderboardLimit)
+		flopSlots := max(0, UnifiedLeaderboardLimit-len(native))
+		for _, n := range merged {
+			if n.Source != "flop" {
+				kept = append(kept, n)
+			} else if flopSlots > 0 {
+				kept = append(kept, n)
+				flopSlots--
+			}
+		}
+		merged = kept
+	}
+
+	for i := range merged {
+		merged[i].Rank = i + 1
+	}
+	return merged
+}
+
+func buildHighlightsFromNodes(nodes []LeaderboardNode) *LeaderboardHighlights {
+	toEntry := func(n LeaderboardNode) HighlightEntry {
 		return HighlightEntry{
-			Handle:        PseudonymizeNodeHandle(c.providerID),
-			DisplayHandle: displayHandle,
-			XHandle:       xHandle,
-			GPUTier:       c.hwSpec.GPUTier,
-			RAMGB:         c.hwSpec.MemoryGB,
-			HardwareClass: c.hwSpec.Class,
-			WarmModel:     c.warmModel,
-			LiveTokS:      c.liveTokS,
-			Tokens24h:     c.tokens24h,
-			GenesisPoints: c.totalPts,
-			WeeklyPoints:  c.weeklyPts,
-			GenesisBadge:  badge,
-			Online:        c.online,
+			Handle:         n.Handle,
+			DisplayHandle:  n.DisplayHandle,
+			XHandle:        n.XHandle,
+			ClaimStatus:    n.ClaimStatus,
+			GPUTier:        n.GPUTier,
+			RAMGB:          n.RAMGB,
+			HardwareClass:  n.HardwareClass,
+			WarmModel:      n.WarmModel,
+			LiveTokS:       n.LiveTokS,
+			SpeedEstimated: n.SpeedEstimated,
+			Tokens24h:      n.Tokens24h,
+			SettledGN:      n.SettledGN,
+			GenesisPoints:  n.GenesisPoints,
+			WeeklyPoints:   n.WeeklyPoints,
+			GenesisBadge:   n.GenesisBadge,
+			Online:         n.Online,
 		}
 	}
 
-	top3 := func(filter func(*providerCandidate) bool, less func(a, b *providerCandidate) bool) []HighlightEntry {
-		filtered := make([]*providerCandidate, 0)
-		for _, c := range eligible {
-			if filter(c) {
-				filtered = append(filtered, c)
+	top3 := func(filter func(LeaderboardNode) bool, less func(a, b LeaderboardNode) bool) []HighlightEntry {
+		filtered := make([]LeaderboardNode, 0)
+		for _, n := range nodes {
+			if filter(n) {
+				filtered = append(filtered, n)
 			}
 		}
 		sort.SliceStable(filtered, func(i, j int) bool {
@@ -968,51 +1158,60 @@ func buildHighlights(eligible []*providerCandidate, profiles map[string]Provider
 
 	return &LeaderboardHighlights{
 		FastestLive: top3(
-			func(c *providerCandidate) bool { return c.online && c.liveTokS > 0 },
-			func(a, b *providerCandidate) bool {
-				if a.liveTokS != b.liveTokS {
-					return a.liveTokS > b.liveTokS
+			func(n LeaderboardNode) bool { return n.Online && n.LiveTokS > 0 },
+			func(a, b LeaderboardNode) bool {
+				if a.LiveTokS != b.LiveTokS {
+					return a.LiveTokS > b.LiveTokS
 				}
-				return a.totalPts > b.totalPts
+				return a.GenesisPoints > b.GenesisPoints
 			},
 		),
 		HeaviestRigs: top3(
-			func(c *providerCandidate) bool { return c.online && c.hwSpec.MemoryGB > 0 },
-			func(a, b *providerCandidate) bool {
-				if a.hwSpec.MemoryGB != b.hwSpec.MemoryGB {
-					return a.hwSpec.MemoryGB > b.hwSpec.MemoryGB
+			func(n LeaderboardNode) bool { return n.Online && n.RAMGB > 0 },
+			func(a, b LeaderboardNode) bool {
+				if a.RAMGB != b.RAMGB {
+					return a.RAMGB > b.RAMGB
 				}
-				if a.liveTokS != b.liveTokS {
-					return a.liveTokS > b.liveTokS
+				if a.LiveTokS != b.LiveTokS {
+					return a.LiveTokS > b.LiveTokS
 				}
-				return a.totalPts > b.totalPts
+				return a.GenesisPoints > b.GenesisPoints
 			},
 		),
 		TopTokens24h: top3(
-			func(c *providerCandidate) bool { return c.tokens24h > 0 },
-			func(a, b *providerCandidate) bool {
-				if a.tokens24h != b.tokens24h {
-					return a.tokens24h > b.tokens24h
+			func(n LeaderboardNode) bool { return n.Tokens24h > 0 },
+			func(a, b LeaderboardNode) bool {
+				if a.Tokens24h != b.Tokens24h {
+					return a.Tokens24h > b.Tokens24h
 				}
-				return a.totalPts > b.totalPts
+				return a.GenesisPoints > b.GenesisPoints
 			},
 		),
 		TopAppleSilicon: top3(
-			func(c *providerCandidate) bool { return c.hwSpec.Class == HardwareClassAppleSilicon },
-			func(a, b *providerCandidate) bool {
-				if a.weeklyPts != b.weeklyPts {
-					return a.weeklyPts > b.weeklyPts
+			func(n LeaderboardNode) bool { return n.HardwareClass == HardwareClassAppleSilicon },
+			func(a, b LeaderboardNode) bool {
+				if a.WeeklyPoints != b.WeeklyPoints {
+					return a.WeeklyPoints > b.WeeklyPoints
 				}
-				return a.totalPts > b.totalPts
+				return a.GenesisPoints > b.GenesisPoints
 			},
 		),
 		TopNVIDIA: top3(
-			func(c *providerCandidate) bool { return c.hwSpec.Class == HardwareClassNVIDIA },
-			func(a, b *providerCandidate) bool {
-				if a.weeklyPts != b.weeklyPts {
-					return a.weeklyPts > b.weeklyPts
+			func(n LeaderboardNode) bool { return n.HardwareClass == HardwareClassNVIDIA },
+			func(a, b LeaderboardNode) bool {
+				if a.WeeklyPoints != b.WeeklyPoints {
+					return a.WeeklyPoints > b.WeeklyPoints
 				}
-				return a.totalPts > b.totalPts
+				return a.GenesisPoints > b.GenesisPoints
+			},
+		),
+		TopFLOP: top3(
+			func(n LeaderboardNode) bool { return n.HardwareClass == HardwareClassFLOP },
+			func(a, b LeaderboardNode) bool {
+				if a.WeeklyPoints != b.WeeklyPoints {
+					return a.WeeklyPoints > b.WeeklyPoints
+				}
+				return a.GenesisPoints > b.GenesisPoints
 			},
 		),
 	}

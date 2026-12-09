@@ -1106,3 +1106,75 @@ INSERT INTO spec022_payable_request_credits (request_id, attempt_n, provider_id,
 		t.Fatalf("TopNVIDIA = %+v, want 2 entries starting with nv2", h.TopNVIDIA)
 	}
 }
+
+type stubFlopSnapshotter struct {
+	nodes []FlopLeaderboardNode
+}
+
+func (s *stubFlopSnapshotter) UnifiedNodes() []FlopLeaderboardNode {
+	return s.nodes
+}
+
+func TestUnifiedLeaderboardMergesFlopMinersWithoutConsumingGenesisSlots(t *testing.T) {
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	readDB, writeDB := setupTestDB(t)
+	_, _ = writeDB.Exec(`
+INSERT INTO provider_tokens (id, token_hash, token_prefix, provider_id, created_at) VALUES
+  ('t1', 'h1', 'p1', 'ap1', '2026-12-01T00:00:00Z');
+`)
+
+	payload, err := Compute(context.Background(), Config{
+		ReadDB:      readDB,
+		SlotWriteDB: writeDB,
+		LivePool: &stubPool{providers: []pool.Provider{
+			{
+				ProviderID: "ap1", State: pool.StateReady, AdmittedUnifiedMemoryGB: 64,
+				AttestationStatus: pool.AttestationStatusAttested, AttestationTier: pool.AttestationTierHardware,
+				AdmittedChipNormalized: "apple m4 max", ThroughputTPSSinceLast: 65, ModelID: "qwen3-32b",
+			},
+		}},
+		FlopSource: &stubFlopSnapshotter{nodes: []FlopLeaderboardNode{
+			{
+				SS58Address:     "5CDDawi7y348TyNhwZxzi8NaKt1xw8B8fAcGZT1K2QUMAKkG",
+				SS58Short:       "5CDDa…AKkG",
+				Handle:          "flop-unclaimed-01",
+				ClaimStatus:     "unclaimed",
+				Model:           "qwen/qwen3-8b",
+				CapGflopsPerSec: 168170,
+				SettledCount:    4221,
+				SettledGN:       20360716,
+				TotalPoints:     420,
+				WeeklyPoints:    420,
+				EstimatedVRAMGB: 24,
+				EstimatedTokS:   52.6,
+				SpeedEstimated:  true,
+				Online:          true,
+			},
+		}},
+		Now: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("Compute: %v", err)
+	}
+	if payload.Summary.GenesisSlotsClaimed != 1 {
+		t.Fatalf("GenesisSlotsClaimed = %d, want 1 (FLOP miners must not claim 2x slots)", payload.Summary.GenesisSlotsClaimed)
+	}
+	if payload.Summary.FlopNodes != 1 || payload.Summary.FlopUnclaimedNodes != 1 || payload.Summary.FlopClaimedNodes != 0 {
+		t.Fatalf("unexpected flop summary counts: %+v", payload.Summary)
+	}
+	if len(payload.Nodes) != 2 {
+		t.Fatalf("merged nodes = %d, want 2", len(payload.Nodes))
+	}
+	if payload.Nodes[0].HardwareClass != HardwareClassFLOP || payload.Nodes[0].Rank != 1 {
+		t.Fatalf("expected top node to be unified FLOP miner at rank 1, got %+v", payload.Nodes[0])
+	}
+	if payload.Nodes[0].ClaimStatus != "unclaimed" || !payload.Nodes[0].PrizeEligible {
+		t.Fatalf("expected unclaimed FLOP miner to be prize eligible, got %+v", payload.Nodes[0])
+	}
+	if payload.Nodes[0].RAMGB != 24 || payload.Nodes[0].LiveTokS != 52.6 || payload.Nodes[0].SettledGN != 20360716 || !payload.Nodes[0].SpeedEstimated {
+		t.Fatalf("expected RAM/tok/volume telemetry on FLOP row, got %+v", payload.Nodes[0])
+	}
+	if payload.Methodology.Version != "genesis-s1-v4" {
+		t.Fatalf("Methodology.Version = %q, want genesis-s1-v4", payload.Methodology.Version)
+	}
+}

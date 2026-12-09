@@ -1557,13 +1557,14 @@ func runCoordinator() (exitCode int) {
 			SlotWriteDB: reqLogStore.DB(),
 			HardwarePG:  statsPools.Rollup,
 			LivePool:    registry,
+			FlopSource:  newFlopGenesisAdapter(flopService),
 			SeasonStart: genesis.DefaultSeason1StartUTC,
 			OnWarning: func(msg string, err error) {
 				logger.Warn().Err(err).Msg(msg)
 			},
 		})
-		genesisService.Start(shutdownCtx)
 		flopService.Start(shutdownCtx)
+		genesisService.Start(shutdownCtx)
 
 		// SPEC-017 v0.1.8 Step 4.C — Prometheus metrics. The
 		// coordinator owns its own registry (not the global

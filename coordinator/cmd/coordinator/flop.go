@@ -10,6 +10,7 @@ import (
 
 	"github.com/augstar/macprovider-coordinator/internal/config"
 	"github.com/augstar/macprovider-coordinator/internal/flop"
+	"github.com/augstar/macprovider-coordinator/internal/genesis"
 	"github.com/augstar/macprovider-coordinator/internal/pool"
 	"github.com/rs/zerolog"
 )
@@ -85,4 +86,52 @@ func withFlopCampaign(base http.Handler, cfg *config.Config, svc *flop.Service, 
 	mux.Handle(flop.InternalPrefix, handler)
 	mux.Handle("/", base)
 	return mux
+}
+
+type flopGenesisAdapter struct {
+	svc *flop.Service
+}
+
+func newFlopGenesisAdapter(svc *flop.Service) genesis.FlopSnapshotter {
+	if svc == nil {
+		return nil
+	}
+	return &flopGenesisAdapter{svc: svc}
+}
+
+func (a *flopGenesisAdapter) UnifiedNodes() []genesis.FlopLeaderboardNode {
+	if a == nil || a.svc == nil {
+		return nil
+	}
+	snap, err := a.svc.Snapshot()
+	if err != nil || snap == nil || len(snap.Miners) == 0 {
+		return nil
+	}
+	out := make([]genesis.FlopLeaderboardNode, 0, len(snap.Miners))
+	for _, m := range snap.Miners {
+		out = append(out, genesis.FlopLeaderboardNode{
+			SS58Address:      m.SS58Address,
+			SS58Short:        m.SS58Short,
+			Handle:           m.Handle,
+			DisplayHandle:    m.DisplayHandle,
+			XHandle:          m.XHandle,
+			ClaimStatus:      m.ClaimStatus,
+			Model:            m.Model,
+			CapGflopsPerSec:  m.CapGflopsPerSec,
+			SettledCount:     m.SettledCount,
+			SettledGN:        m.SettledGN,
+			Ready24h:         m.Ready24h,
+			Live7d:           m.Live7d,
+			TotalPoints:      m.TotalPoints,
+			WeeklyPoints:     m.TotalPoints,
+			ActiveTier:       m.ActiveTier,
+			ActiveMultiplier: m.ActiveMultiplier,
+			RankDelta24h:     m.RankDelta24h,
+			EstimatedVRAMGB:  m.EstimatedVRAMGB,
+			EstimatedTokS:    m.EstimatedTokS,
+			SpeedEstimated:   m.SpeedEstimated,
+			Online:           true,
+		})
+	}
+	return out
 }

@@ -17,6 +17,8 @@ const (
 	HardwareClassAppleSilicon = "apple_silicon"
 	// HardwareClassNVIDIA identifies verified NVIDIA GPU nodes (16 GB+ required).
 	HardwareClassNVIDIA = "nvidia"
+	// HardwareClassFLOP identifies pre-indexed anti-wash-filtered FLOP miners.
+	HardwareClassFLOP = "flop"
 
 	// MinAppleSiliconRAMGB is the minimum verified unified memory threshold for Season 1 Apple nodes.
 	MinAppleSiliconRAMGB = 8

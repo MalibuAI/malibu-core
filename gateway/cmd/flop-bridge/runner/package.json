@@ -9,9 +9,9 @@
   },
   "dependencies": {
     "@flop-labs/sdk": "^0.16.0",
-    "@polkadot/api": "^16.4.0",
-    "@polkadot/keyring": "^13.5.0",
-    "@polkadot/util-crypto": "^13.5.0"
+    "@polkadot/api": "^17.0.1",
+    "@polkadot/keyring": "^14.0.3",
+    "@polkadot/util-crypto": "^14.0.3"
   },
   "engines": {
     "node": ">=20"

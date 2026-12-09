@@ -108,7 +108,7 @@ type runnerInputEnvelope struct {
 	BalanceFloorFLOP   float64           `json:"balanceFloorFlop"`
 	MaxFeeMultiplier   float64           `json:"maxFeeMultiplier"`
 	MaxTokens          int               `json:"maxTokens"`
-	MaxDurationSeconds int               `json:"maxDurationSeconds"`
+	MaxDurationSeconds int               `json:"maxDurationSeconds,omitempty"`
 	Via                string            `json:"via"`
 	Chat               ChatTurnPayload   `json:"chat"`
 }
@@ -195,16 +195,15 @@ func (r *NodeRunner) RunDirectSession(ctx context.Context, req SessionRequest) (
 			KeystorePath:     r.cfg.Wallet.KeystorePath,
 			KeystorePassword: r.cfg.Wallet.KeystorePassword,
 		},
-		Miner:              req.Candidate.Miner,
-		Endpoint:           req.Candidate.Endpoint,
-		Model:              req.Candidate.Model,
-		EscrowFLOP:         req.Candidate.EffectiveEscrowFLOP,
-		BalanceFloorFLOP:   r.cfg.Session.BalanceFloorFLOP,
-		MaxFeeMultiplier:   r.cfg.Session.MaxFeeMultiplier,
-		MaxTokens:          req.Candidate.MaxTokens,
-		MaxDurationSeconds: r.cfg.Session.TimeoutSeconds,
-		Via:                strings.ToLower(strings.TrimSpace(r.cfg.Session.Via)),
-		Chat:               req.Chat,
+		Miner:            req.Candidate.Miner,
+		Endpoint:         req.Candidate.Endpoint,
+		Model:            req.Candidate.Model,
+		EscrowFLOP:       req.Candidate.EffectiveEscrowFLOP,
+		BalanceFloorFLOP: r.cfg.Session.BalanceFloorFLOP,
+		MaxFeeMultiplier: r.cfg.Session.MaxFeeMultiplier,
+		MaxTokens:        req.Candidate.MaxTokens,
+		Via:              strings.ToLower(strings.TrimSpace(r.cfg.Session.Via)),
+		Chat:             req.Chat,
 	}
 	encoded, err := json.Marshal(in)
 	if err != nil {

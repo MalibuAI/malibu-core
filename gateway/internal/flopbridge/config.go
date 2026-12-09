@@ -159,7 +159,7 @@ func DefaultConfig() Config {
 			BalanceFloorFLOP:      50.0,
 			MaxFeeMultiplier:      1.5,
 			MaxTokens:             2048,
-			TimeoutSeconds:        110,
+			TimeoutSeconds:        240,
 			OfferProbeTimeoutSecs: 4,
 			BadMinerTTLSeconds:    3600,
 			MaxAttempts:           2,

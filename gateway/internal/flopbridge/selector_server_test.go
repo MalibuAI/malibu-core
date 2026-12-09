@@ -207,55 +207,59 @@ func TestSelectorExcludesCrossPrefixAndSelectsCatalogWithOfferProbe(t *testing.T
 }
 
 func TestSelectorPickerRetryMinFlopAndStaticFallback(t *testing.T) {
-	staticAddr, _ := syntheticSS58(t, 42, 88)
-	pickerAddr, _ := syntheticSS58(t, 42, 89)
+	for _, minField := range []string{"min_flop_now", "min_escrow_flop"} {
+		t.Run(minField, func(t *testing.T) {
+			staticAddr, _ := syntheticSS58(t, 42, 88)
+			pickerAddr, _ := syntheticSS58(t, 42, 89)
 
-	offerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"offer":          map[string]any{"model": "qwen/qwen3-32b-fp8", "minEscrow": "7000000000000000000"},
-			"minerSignature": "0x03",
+			offerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"offer":          map[string]any{"model": "qwen/qwen3-32b-fp8", "minEscrow": "7000000000000000000"},
+					"minerSignature": "0x03",
+				})
+			}))
+			defer offerSrv.Close()
+
+			pickerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Query().Get("flop") == "5" {
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"error":  "escrow_too_low",
+						minField: 7.0,
+					})
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"miner":           pickerAddr,
+					"endpoint":        offerSrv.URL,
+					"model":           "qwen/qwen3-32b-fp8",
+					"min_escrow_flop": 7.0,
+					"max_tokens":      2048,
+					"free_slots":      1,
+				})
+			}))
+			defer pickerSrv.Close()
+
+			cfg := testBridgeConfig(t, pickerSrv.URL, "", nil, nil)
+			cfg.Catalog.Enabled = boolPtr(false)
+			cfg.StaticMiners = []StaticMinerConfig{{
+				Miner:    staticAddr,
+				Endpoint: offerSrv.URL,
+				Models:   []string{"qwen/qwen3-32b-fp8"},
+			}}
+			cfg.ApplyDefaults()
+
+			sel, err := NewSelector(cfg, NewSafeHTTPClient(5*time.Second, true))
+			if err != nil {
+				t.Fatalf("NewSelector: %v", err)
+			}
+			cands, err := sel.SelectCandidates(context.Background(), "qwen/qwen3-32b-fp8", 512, nil, 2)
+			if err != nil {
+				t.Fatalf("SelectCandidates: %v", err)
+			}
+			if len(cands) != 2 || cands[0].Source != "picker" || cands[0].EffectiveEscrowFLOP != 7.0 || cands[1].Source != "static" {
+				t.Fatalf("unexpected candidates: %+v", cands)
+			}
 		})
-	}))
-	defer offerSrv.Close()
-
-	pickerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Query().Get("flop") == "5" {
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"error":        "escrow_too_low",
-				"min_flop_now": 7.0,
-			})
-			return
-		}
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"miner":           pickerAddr,
-			"endpoint":        offerSrv.URL,
-			"model":           "qwen/qwen3-32b-fp8",
-			"min_escrow_flop": 7.0,
-			"max_tokens":      2048,
-			"free_slots":      1,
-		})
-	}))
-	defer pickerSrv.Close()
-
-	cfg := testBridgeConfig(t, pickerSrv.URL, "", nil, nil)
-	cfg.Catalog.Enabled = boolPtr(false)
-	cfg.StaticMiners = []StaticMinerConfig{{
-		Miner:    staticAddr,
-		Endpoint: offerSrv.URL,
-		Models:   []string{"qwen/qwen3-32b-fp8"},
-	}}
-	cfg.ApplyDefaults()
-
-	sel, err := NewSelector(cfg, NewSafeHTTPClient(5*time.Second, true))
-	if err != nil {
-		t.Fatalf("NewSelector: %v", err)
-	}
-	cands, err := sel.SelectCandidates(context.Background(), "qwen/qwen3-32b-fp8", 512, nil, 2)
-	if err != nil {
-		t.Fatalf("SelectCandidates: %v", err)
-	}
-	if len(cands) != 2 || cands[0].Source != "picker" || cands[0].EffectiveEscrowFLOP != 7.0 || cands[1].Source != "static" {
-		t.Fatalf("unexpected candidates: %+v", cands)
 	}
 }
 

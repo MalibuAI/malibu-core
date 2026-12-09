@@ -42,7 +42,7 @@ Install Node runner dependencies alongside the built binary:
 
 ```bash
 cd gateway/cmd/flop-bridge/runner
-npm ci --omit=dev
+npm install --omit=dev
 ```
 
 Build and run:

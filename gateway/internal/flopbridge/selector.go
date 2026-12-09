@@ -196,13 +196,14 @@ func (s *Selector) pickCandidate(ctx context.Context, model string, requestedMax
 	if err != nil {
 		return Candidate{}, false
 	}
-	// If the picker tells us dynamic min_flop_now is higher than escrow_flop but
-	// within our configured max_escrow_flop cap, retry the picker once cleanly.
-	if resp.Error != "" && resp.MinFLOPNow > escrow && resp.MinFLOPNow <= s.cfg.Session.MaxEscrowFLOP {
-		retryResp, retryErr := s.queryPicker(ctx, model, resp.MinFLOPNow)
+	// If the picker tells us dynamic min_flop_now / min_escrow_flop is higher than
+	// escrow_flop but within our configured max_escrow_flop cap, retry once cleanly.
+	retryEscrow := math.Max(resp.MinFLOPNow, resp.MinEscrowFLOP)
+	if resp.Error != "" && retryEscrow > escrow && retryEscrow <= s.cfg.Session.MaxEscrowFLOP {
+		retryResp, retryErr := s.queryPicker(ctx, model, retryEscrow)
 		if retryErr == nil && retryResp.Error == "" {
 			resp = retryResp
-			escrow = resp.MinFLOPNow
+			escrow = retryEscrow
 		}
 	}
 	if resp.Error != "" || strings.TrimSpace(resp.Miner) == "" || strings.TrimSpace(resp.Endpoint) == "" {

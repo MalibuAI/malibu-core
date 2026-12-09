@@ -1,3 +1,4 @@
+import { realpathSync } from "node:fs";
 import fs from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 import {
@@ -111,24 +112,40 @@ export async function executeRunnerInput(input, deps = {}) {
       }
     }
 
-    const chat = sanitizeChatPayload(input.chat, input.model, input.maxTokens);
+    let chat = sanitizeChatPayload(input.chat, input.model, input.maxTokens);
     const maxFlop = sdk.flopToRaw ? sdk.flopToRaw(escrowFlop) : flopToWeiBigInt(escrowFlop);
     const maxFeeMultiplierRaw = feeMultiplierToFixedU128(maxFeeMultiplier);
 
-    const result = await sdk.runDirectSession({
-      api,
-      signer: pair,
-      miner: input.miner,
-      endpoint: input.endpoint,
-      model: input.model,
-      messages: chat.messages,
-      chat,
-      maxFlop,
-      maxTokens: Number(chat.max_tokens || input.maxTokens || 1024),
-      maxDurationSeconds: Number(input.maxDurationSeconds || 110),
-      via: input.via || "auto",
-      maxFeeMultiplierRaw,
-    });
+    const maxDurationSeconds = Number(input.maxDurationSeconds);
+    const callDirectSession = (chatPayload) =>
+      sdk.runDirectSession({
+        api,
+        signer: pair,
+        miner: input.miner,
+        endpoint: input.endpoint,
+        model: input.model,
+        chat: chatPayload,
+        maxFlop,
+        maxTokens: Number(chatPayload.max_tokens || input.maxTokens || 1024),
+        ...(Number.isSafeInteger(maxDurationSeconds) && maxDurationSeconds > 0
+          ? { maxDurationSeconds }
+          : {}),
+        via: input.via || "auto",
+        maxFeeMultiplierRaw,
+      });
+
+    let result;
+    try {
+      result = await callDirectSession(chat);
+    } catch (err) {
+      const msg = String(err?.message || err || "");
+      if (chat.version !== "flop.chat-turn.v2" && msg.includes("requires a flop.chat-turn.v2")) {
+        chat = { ...chat, version: "flop.chat-turn.v2" };
+        result = await callDirectSession(chat);
+      } else {
+        throw err;
+      }
+    }
 
     return normalizeSessionOutput(result);
   } catch (err) {
@@ -156,7 +173,14 @@ async function main() {
   process.exit(out.ok ? 0 : 1);
 }
 
-const isMain = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
+let isMain = false;
+if (process.argv[1]) {
+  try {
+    isMain = import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href;
+  } catch {
+    isMain = import.meta.url === pathToFileURL(process.argv[1]).href;
+  }
+}
 if (isMain) {
   await main();
 }

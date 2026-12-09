@@ -1,11 +1,17 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   checkFeeMultiplier,
   checkSpendableBalance,
   classifyRunnerError,
   feeMultiplierToFixedU128,
   flopToWeiBigInt,
+  formatHashValue,
   normalizeSessionOutput,
   sanitizeChatPayload,
 } from "./lib.mjs";
@@ -60,9 +66,10 @@ test("sanitizeChatPayload strips gateway metadata and normalizes developer role"
 });
 
 test("normalizeSessionOutput aggregates receipt token usage and tool calls", () => {
+  assert.equal(formatHashValue(new Uint8Array([0xab, 0x0c])), "0xab0c");
   const normalized = normalizeSessionOutput({
     reply: "",
-    channelId: "0xabc",
+    channelId: new Uint8Array([0x0a, 0xbc]),
     settleTx: "0xdef",
     receipts: [
       {
@@ -81,7 +88,7 @@ test("normalizeSessionOutput aggregates receipt token usage and tool calls", () 
   assert.equal(normalized.completion_tokens, 9);
   assert.equal(normalized.finish_reason, "tool_calls");
   assert.equal(normalized.tool_calls.length, 1);
-  assert.equal(normalized.channel_id, "0xabc");
+  assert.equal(normalized.channel_id, "0x0abc");
 });
 
 test("executeRunnerInput enforces balance floor and executes mock direct session cleanly", async () => {
@@ -153,6 +160,58 @@ test("executeRunnerInput enforces balance floor and executes mock direct session
   assert.equal(okOut.prompt_tokens, 5);
   assert.equal(okOut.completion_tokens, 1);
   assert.equal(capturedArgs.via, "auto");
+  assert.equal(capturedArgs.messages, undefined);
+  assert.equal(capturedArgs.maxDurationSeconds, 60);
+  assert.equal(capturedArgs.chat.version, "flop.chat-turn.v1");
+
+  const hybridVersions = [];
+  let hybridArgs;
+  const hybridOut = await executeRunnerInput(
+    {
+      network: "testnet",
+      rpcUrl: "wss://testnet.flop.network",
+      miner: "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY",
+      endpoint: "https://miner.example.invalid",
+      model: "qwen/qwen3-14b",
+      escrowFlop: 5,
+      balanceFloorFlop: 50,
+      maxFeeMultiplier: 1.5,
+      maxTokens: 256,
+      via: "auto",
+      chat: {
+        model: "qwen/qwen3-14b",
+        messages: [{ role: "user", content: "hello" }],
+      },
+    },
+    {
+      signer: { address: "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY" },
+      keyring: { Keyring: class {} },
+      utilCrypto: { cryptoWaitReady: async () => true },
+      sdk: {
+        getFlopNetworkProfile: () => ({ rpc: "wss://testnet.flop.network" }),
+        flopToRaw: (n) => flopToWeiBigInt(n),
+        FlopClient: { createWithKeypair: async () => mockClient },
+        runDirectSession: async (args) => {
+          hybridArgs = args;
+          hybridVersions.push(args.chat.version);
+          if (args.chat.version === "flop.chat-turn.v1") {
+            throw new Error("this model requires a flop.chat-turn.v2 chat turn; nothing was submitted");
+          }
+          return {
+            reply: "v2-pong",
+            channelId: new Uint8Array([0x01, 0x02]),
+            settleTx: "0x03",
+            receipts: [{ promptTokens: 4, completionTokens: 2, finishReason: "stop" }],
+          };
+        },
+      },
+    },
+  );
+  assert.deepEqual(hybridVersions, ["flop.chat-turn.v1", "flop.chat-turn.v2"]);
+  assert.equal("maxDurationSeconds" in hybridArgs, false);
+  assert.equal(hybridOut.ok, true);
+  assert.equal(hybridOut.reply, "v2-pong");
+  assert.equal(hybridOut.channel_id, "0x0102");
 
   // Now check insufficient balance stops with failoverMiner=false.
   mockClient.api.query.system.account = async () => ({
@@ -190,4 +249,24 @@ test("executeRunnerInput enforces balance floor and executes mock direct session
   const timeoutErr = classifyRunnerError(new Error("request timed out after 30s"));
   assert.equal(timeoutErr.code, "timeout");
   assert.equal(timeoutErr.failoverMiner, true);
+});
+
+test("session_runner.mjs executes CLI main when invoked via symlink", () => {
+  const runnerPath = path.join(path.dirname(fileURLToPath(import.meta.url)), "session_runner.mjs");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "flop-runner-link-"));
+  const linkPath = path.join(tmpDir, "session_runner.mjs");
+  try {
+    fs.symlinkSync(runnerPath, linkPath);
+    const res = spawnSync(process.execPath, [linkPath], {
+      input: "",
+      encoding: "utf8",
+      timeout: 5000,
+    });
+    assert.equal(res.status, 1);
+    const parsed = JSON.parse(res.stdout.trim());
+    assert.equal(parsed.ok, false);
+    assert.equal(parsed.code, "turn_failed");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

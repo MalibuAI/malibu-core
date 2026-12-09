@@ -117,6 +117,20 @@ export function sanitizeChatPayload(chat, fallbackModel, fallbackMaxTokens) {
 }
 
 /**
+ * Format binary hashes (such as Uint8Array channel IDs) or string hashes into 0x-hex.
+ */
+export function formatHashValue(value) {
+  if (value === undefined || value === null) {
+    return "";
+  }
+  if (value instanceof Uint8Array) {
+    if (value.length === 0) return "";
+    return `0x${Array.from(value, (b) => b.toString(16).padStart(2, "0")).join("")}`;
+  }
+  return String(value);
+}
+
+/**
  * Extract reply, tool calls, finish reason, and verified receipt token usage
  * from @flop-labs/sdk runDirectSession result.
  */
@@ -136,7 +150,7 @@ export function normalizeSessionOutput(result) {
       finishReason = String(receipt.finishReason);
     }
     const output = receipt?.output;
-    if (output && typeof output === "object") {
+    if (output && typeof output === "object" && !(output instanceof Uint8Array)) {
       if (typeof output.content === "string" && !reply) {
         reply = output.content;
       }
@@ -161,8 +175,8 @@ export function normalizeSessionOutput(result) {
     finish_reason: finishReason,
     prompt_tokens: promptTokens,
     completion_tokens: completionTokens,
-    channel_id: String(result?.channelId ?? ""),
-    settle_tx: String(result?.settleTx ?? ""),
+    channel_id: formatHashValue(result?.channelId),
+    settle_tx: formatHashValue(result?.settleTx),
   };
 }
 

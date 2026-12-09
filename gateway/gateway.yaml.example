@@ -222,16 +222,14 @@ routing:
   sticky_ttl_s: 1800
 
 features:
-  # Experimental Anthropic Messages compatibility facade. When enabled,
-  # POST /v1/messages translates supported full-context text/tool requests into
-  # the existing billed chat-completions pipeline. Multimodal inputs, hosted
-  # Anthropic tools, beta features, and count_tokens remain unsupported.
-  anthropic_messages_enabled: false
-  # Stateless OpenAI Responses API compatibility facade. When enabled,
+  # Anthropic Messages compatibility facade. Enabled by default so native
+  # POST /v1/messages clients translate supported text/tool/image/structured
+  # requests through the existing billed chat-completions and routed pipelines.
+  anthropic_messages_enabled: true
+  # Stateless OpenAI Responses API compatibility facade. Enabled by default so
   # POST /v1/responses translates full-context Responses requests into the
-  # existing billed chat-completions pipeline. Server-side response state,
-  # hosted tools, and multimodal input remain unsupported.
-  responses_api_enabled: false
+  # existing billed chat-completions and routed pipelines.
+  responses_api_enabled: true
   # EHBP (HPKE HTTP Body Encryption, SPEC-054). Enables /.well-known/hpke-keys,
   # /v1/ehbp/keys, and encrypted request/response forwarding to EHBP-capable
   # providers and configured tee-router endpoints.

@@ -661,7 +661,7 @@ func Default() Config {
 		Routing:  RoutingConfig{StickyEnabled: false, StickyTTLS: 1800},
 		Retry503: Retry503Config{Enabled: true, RetryNoProviderAvailable: false, MaxAttempts: 3, BackoffBaseMs: 100, BackoffMaxMs: 500},
 		Explorer: ExplorerConfig{Enabled: false},
-		Features: FeaturesConfig{ResponsesAPIEnabled: false, AnthropicMessagesEnabled: false, RelayBlindRequests: RelayBlindRequestsConfig{
+		Features: FeaturesConfig{ResponsesAPIEnabled: true, AnthropicMessagesEnabled: true, RelayBlindRequests: RelayBlindRequestsConfig{
 			Enabled:                    true,
 			ReplayRetentionSeconds:     600,
 			TimestampMaxSkewSeconds:    60,

@@ -11,10 +11,8 @@ Phase 5 gateway implementation for SPEC-006 v0.9.13. The gateway is intentionall
 - GitHub OAuth start/callback with stored state-bound redirect URI, callback allowlist at OAuth start, scope minimization, signup rate limit, Tier 1 signup closure, and one-time API key issuance.
 - HMAC/SHA API key generation, hash-only storage, validation, rotation, revocation, and account-history preservation.
 - HMAC demo-session token issuance/validation with per-IP issuance limits and demo-only kill switch.
-- `/v1/models`, `/v1/usage`, `/v1/chat/completions`, `/v1/status`, `/v1/feedback`, `/healthz`; experimental `/v1/messages` only when `features.anthropic_messages_enabled` is set.
+- `/v1/models`, `/v1/usage`, `/v1/chat/completions`, `/v1/messages` (enabled by default), `/v1/responses` (enabled by default), `/v1/status`, `/v1/feedback`, `/healthz`.
 - OpenAI-shaped chat forwarding to `coordinator.buyer_url`, including SSE pass-through and buyer disconnect cancellation.
-- `/v1/models`, `/v1/usage`, `/v1/chat/completions`, optional stateless `/v1/responses`, `/v1/status`, `/v1/feedback`, `/healthz`.
-- OpenAI-shaped chat forwarding to `coordinator.buyer_url`, including SSE pass-through and buyer disconnect cancellation; the optional Responses facade translates into the same billed path.
 - Quota reservation/settlement for success, 503 refund, 502/504 prompt-only or partial usage, demo chat usage, provider-reported streaming actuals, and byte-estimation fallback for legacy/observe traffic. Covered SPEC-022 enforce traffic retains receipt authority: missing declared finality holds the reservation for reconciliation, and facade validation errors cannot authorize a fallback debit.
 - Chat/Responses admission rejects duplicate or noncanonical recognized request fields before reservation and dispatch, preventing case-dependent token-cap interpretation across services.
 - Storage-backed per-account concurrency caps.

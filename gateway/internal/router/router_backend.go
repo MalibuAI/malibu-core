@@ -2461,6 +2461,15 @@ func rebuildAllowlistedChoices(raw json.RawMessage, streaming bool) ([]map[strin
 			}
 			cleanMsg := make(map[string]any, 5)
 			copyStringOrNullJSON(m, cleanMsg, "role", "content", "reasoning_content", "refusal")
+			if _, hasRC := cleanMsg["reasoning_content"]; !hasRC || cleanMsg["reasoning_content"] == "" || cleanMsg["reasoning_content"] == nil {
+				if rawReasoning, ok := m["reasoning"]; ok && !bytes.Equal(bytes.TrimSpace(rawReasoning), []byte("null")) {
+					var reasoningStr string
+					if json.Unmarshal(rawReasoning, &reasoningStr) == nil && reasoningStr != "" {
+						cleanMsg["reasoning_content"] = reasoningStr
+						hasContent = true
+					}
+				}
+			}
 			for _, f := range []string{"content", "reasoning_content", "refusal"} {
 				if s, ok := cleanMsg[f].(string); ok && s != "" {
 					hasContent = true

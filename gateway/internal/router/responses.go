@@ -238,8 +238,7 @@ func (a *responsesAdapter) finish() {
 	a.finished = true
 	if a.stream {
 		if a.status != 0 && a.status != http.StatusOK {
-			a.dst.WriteHeader(a.status)
-			_, _ = a.writeFinalBytes(a.body.Bytes())
+			a.writeSanitizedError(a.status)
 			return
 		}
 		a.drainPendingStreamLine()
@@ -272,8 +271,15 @@ func (a *responsesAdapter) finish() {
 		_, _ = a.writeFinalBytes(body)
 		return
 	}
-	a.dst.WriteHeader(status)
-	_, _ = a.writeFinalBytes(a.body.Bytes())
+	a.writeSanitizedError(status)
+}
+
+func (a *responsesAdapter) writeSanitizedError(status int) {
+	outStatus, outBody := sanitizeUpstreamErrorResponse(status, a.body.Bytes(), true, true)
+	a.dst.Header().Del("Content-Length")
+	a.dst.Header().Set("Content-Type", "application/json")
+	a.dst.WriteHeader(outStatus)
+	_, _ = a.writeFinalBytes(outBody)
 }
 
 func (a *responsesAdapter) prepareNonStreamingResponse(body []byte) error {
@@ -1138,6 +1144,7 @@ func (a *responsesAdapter) translateNonStreamingResponse(body []byte) ([]byte, e
 		Role             string  `json:"role"`
 		Content          any     `json:"content"`
 		ReasoningContent string  `json:"reasoning_content"`
+		Reasoning        string  `json:"reasoning"`
 		Refusal          *string `json:"refusal"`
 		FunctionCall     *struct {
 			Name      string `json:"name"`
@@ -1159,8 +1166,12 @@ func (a *responsesAdapter) translateNonStreamingResponse(body []byte) ([]byte, e
 	if msg.Refusal != nil {
 		text = strings.TrimSpace(text + *msg.Refusal)
 	}
-	if msg.ReasoningContent != "" {
-		output = append(output, responsesReasoningItem("rs_"+idSuffix(id), msg.ReasoningContent))
+	reasoning := msg.ReasoningContent
+	if reasoning == "" {
+		reasoning = msg.Reasoning
+	}
+	if reasoning != "" {
+		output = append(output, responsesReasoningItem("rs_"+idSuffix(id), reasoning))
 	}
 	if text != "" {
 		output = append(output, map[string]any{
@@ -1268,6 +1279,7 @@ func (a *responsesAdapter) handleChatStreamLine(line string) {
 			Delta struct {
 				Content          *string `json:"content"`
 				ReasoningContent *string `json:"reasoning_content"`
+				Reasoning        *string `json:"reasoning"`
 				Refusal          *string `json:"refusal"`
 				FunctionCall     *struct {
 					Name      string `json:"name"`
@@ -1303,8 +1315,10 @@ func (a *responsesAdapter) handleChatStreamLine(line string) {
 		return
 	}
 	delta := chunk.Choices[0].Delta
-	if delta.ReasoningContent != nil {
+	if delta.ReasoningContent != nil && *delta.ReasoningContent != "" {
 		a.emitReasoningDelta(*delta.ReasoningContent)
+	} else if delta.Reasoning != nil && *delta.Reasoning != "" {
+		a.emitReasoningDelta(*delta.Reasoning)
 	}
 	if delta.Content != nil {
 		a.emitTextDelta(a.filterThinkContent(*delta.Content))
@@ -1573,31 +1587,30 @@ func (a *responsesAdapter) emitStreamFailed(errFrame *responsesStreamError) {
 	if a.streamTerminal {
 		return
 	}
-	code := errFrame.Code
-	if code == "" {
-		code = "provider_error"
+	rawCode, rawType, rawMessage := "", "", ""
+	var rawParam, rawRetryable any
+	if errFrame != nil {
+		rawCode = errFrame.Code
+		rawType = errFrame.Type
+		rawMessage = errFrame.Message
+		rawParam = errFrame.Param
+		rawRetryable = errFrame.Retryable
 	}
-	if gatewayCleanLengthTruncationTerminalCode(code) {
+	if gatewayCleanLengthTruncationTerminalCode(rawCode) {
 		a.finishReason = "length"
-		a.streamOutcome = gatewayCleanLengthTruncationSettlementOutcome(code)
+		a.streamOutcome = gatewayCleanLengthTruncationSettlementOutcome(rawCode)
 		a.emitStreamDone()
 		return
 	}
 	a.closeReasoning()
-	message := errFrame.Message
-	if message == "" {
-		message = "Upstream provider failed"
+	var retryableOverride *bool
+	if b, ok := rawRetryable.(bool); ok {
+		retryableOverride = &b
 	}
-	errType := errFrame.Type
-	if errType == "" {
-		errType = "api_error"
-	}
-	errorObject := map[string]any{"code": code, "message": message, "type": errType}
-	if errFrame.Param != nil {
-		errorObject["param"] = errFrame.Param
-	}
-	if errFrame.Retryable != nil {
-		errorObject["retryable"] = errFrame.Retryable
+	code, errType, message, retryable := sanitizeStreamErrorFields(rawCode, rawType, rawMessage, retryableOverride)
+	errorObject := map[string]any{"code": code, "message": message, "type": errType, "retryable": retryable}
+	if safeParam := sanitizeErrorParam(rawParam); safeParam != nil {
+		errorObject["param"] = safeParam
 	}
 	response := a.responseObjectWith(a.effectiveResponseID(), a.now().Unix(), "failed", nil, a.streamUsage)
 	response["error"] = errorObject

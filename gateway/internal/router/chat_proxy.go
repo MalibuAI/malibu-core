@@ -2632,20 +2632,13 @@ func (s *Server) passThroughNoProviderCoordinatorError(w http.ResponseWriter, r 
 		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "no_provider_available", "No provider available")
 		return
 	}
-	copyCleanHeadersWithoutPoolModelDisclosure(w.Header(), resp.Header)
+	copySanitizedErrorHeaders(w.Header(), resp.Header, false)
 	w.Header().Set("X-Request-ID", requestID(r))
-	w.Header().Set("Content-Type", contentTypeOrJSON(resp.Header))
-	// H1/M4/M-R2-2: this forwards the coordinator's body verbatim, so its
-	// own retryable field (if present) is already preserved byte-for-byte
-	// in the JSON below. setGatewayRetryAfter reads that same verdict, plus
-	// the coordinator's own code, to decide whether to attach the
-	// gateway-owned Retry-After hint — copyCleanHeaders above already
-	// stripped any upstream Retry-After (issue #190), so a code with a
-	// known fixed backoff window (e.g. provisional_quota_exceeded's 3600s)
-	// must be restored explicitly via gatewayRetryAfterByCode or the buyer
-	// loses the backoff signal entirely, not just its precision.
-	setGatewayRetryAfter(w, resp.StatusCode, openAIErrorCode(body), coordinatorErrorRetryable(resp.StatusCode, body))
-	clientStatus, clientBody := clientContextOverflow(resp.StatusCode, body)
+	// H1/M4/M-R2-2: normalize into Malibu's canonical error envelope while
+	// preserving vetted coordinator fields/verdicts and gateway Retry-After.
+	clientStatus, clientBody := sanitizeUpstreamErrorResponse(resp.StatusCode, body, true, false)
+	setGatewayRetryAfter(w, clientStatus, openAIErrorCode(clientBody), coordinatorErrorRetryable(clientStatus, clientBody))
+	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(clientStatus)
 	_, _ = w.Write(clientBody)
 }
@@ -2781,14 +2774,13 @@ func (s *Server) passThroughReceiptEligibleProviderError(w http.ResponseWriter, 
 	if demand := demandTelemetryFromContext(r.Context()); demand != nil {
 		demand.markProviderFailure(promptEstimate, 0, resp.StatusCode, openAIErrorCode(body))
 	}
-	copyReceiptEligibleHeadersWithoutPoolModelDisclosure(w.Header(), resp.Header)
+	copySanitizedErrorHeaders(w.Header(), resp.Header, true)
 	w.Header().Set("X-Request-ID", requestID(r))
-	w.Header().Set("Content-Type", contentTypeOrJSON(resp.Header))
-	// H1/M4/M-R2-2: preserve the coordinator's own retryable verdict from
-	// body and attach the gateway-owned Retry-After hint accordingly (see
-	// passThroughNoProviderCoordinatorError for the same pattern).
-	setGatewayRetryAfter(w, resp.StatusCode, openAIErrorCode(body), coordinatorErrorRetryable(resp.StatusCode, body))
-	clientStatus, clientBody := clientContextOverflow(resp.StatusCode, body)
+	// H1/M4/M-R2-2: sanitize upstream error envelopes and preserve canonical
+	// coordinator retryability / Retry-After hints without leaking raw details.
+	clientStatus, clientBody := sanitizeUpstreamErrorResponse(resp.StatusCode, body, true, false)
+	setGatewayRetryAfter(w, clientStatus, openAIErrorCode(clientBody), coordinatorErrorRetryable(clientStatus, clientBody))
+	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(clientStatus)
 	_, _ = w.Write(clientBody)
 }
@@ -2824,15 +2816,16 @@ func (s *Server) passThroughBilledToolCallsDropped(w http.ResponseWriter, r *htt
 			return
 		}
 	}
-	copyReceiptEligibleHeadersWithoutPoolModelDisclosure(w.Header(), resp.Header)
+	copySanitizedErrorHeaders(w.Header(), resp.Header, true)
 	w.Header().Set("X-Request-ID", requestID(r))
-	w.Header().Set("Content-Type", contentTypeOrJSON(resp.Header))
+	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set(shouldRetryHeader, "false")
 	if sw, ok := unwrapStatusWriter(w); ok {
 		sw.billedReply = true
 	}
-	w.WriteHeader(resp.StatusCode)
-	_, _ = w.Write(body)
+	clientStatus, clientBody := sanitizeUpstreamErrorResponse(resp.StatusCode, body, true, true)
+	w.WriteHeader(clientStatus)
+	_, _ = w.Write(clientBody)
 }
 
 // shouldRetryHeader is the response header the OpenAI and Anthropic SDKs

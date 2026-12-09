@@ -78,6 +78,9 @@ func TestPrivacyClassDefaultOn(t *testing.T) {
 	if !cfg.Features.PrivacyClass.Enabled {
 		t.Fatal("valid test config should inherit default-on privacy class")
 	}
+	if !cfg.Features.AnthropicMessagesEnabled || !cfg.Features.ResponsesAPIEnabled {
+		t.Fatal("anthropic_messages_enabled and responses_api_enabled must default on")
+	}
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("Validate() rejected default-on privacy class: %v", err)
 	}

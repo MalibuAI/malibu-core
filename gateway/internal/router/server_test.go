@@ -5700,9 +5700,8 @@ func TestQuotaExhaustedReturns429Not500(t *testing.T) {
 	if !strings.Contains(resp.Body.String(), `"type":"insufficient_quota"`) {
 		t.Fatalf("quota_exhausted 429 type is not insufficient_quota: %s", resp.Body.String())
 	}
-	if !strings.Contains(resp.Body.String(), "https://malibu.tech/plans") {
-		t.Fatalf("quota_exhausted 429 message missing plans URL: %s", resp.Body.String())
-	}
+	wantQuotaMsg := "Daily free quota reached. Get DeepSeek V4.1 Flash at $0.014/$0.105 per 1M (95% off DeepSeek's $0.30/$1.20 official API) on Malibu Plans at https://malibu.tech/plans - deposit $9 or $19 in Base USDC and keep 100% as non-expiring credits with zero daily caps."
+	assertPlansErrorMessage(t, resp.Body.String(), wantQuotaMsg)
 	// #2362: the daily quota refills only at the reset, so the code is
 	// retryable=false (as at the coordinator). X-RateLimit-Reset names the
 	// refill; no Retry-After, which agent clients would sleep on for hours.
@@ -8536,6 +8535,24 @@ func assertErrorCode(t *testing.T, raw, code string) {
 	}
 	if body.Error.Code != code {
 		t.Fatalf("error code=%q want=%q body=%s", body.Error.Code, code, raw)
+	}
+}
+
+func assertPlansErrorMessage(t *testing.T, raw, want string) {
+	t.Helper()
+	var body struct {
+		Error struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(raw), &body); err != nil {
+		t.Fatalf("error json: %v body=%s", err, raw)
+	}
+	if body.Error.Message != want {
+		t.Fatalf("error message=%q want=%q body=%s", body.Error.Message, want, raw)
+	}
+	if strings.Contains(strings.ToLower(body.Error.Message), "wholesale pass") {
+		t.Fatalf("error message must not reference Wholesale Pass: %q", body.Error.Message)
 	}
 }
 

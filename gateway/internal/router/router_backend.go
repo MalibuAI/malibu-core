@@ -706,7 +706,7 @@ func (s *Server) callRoutedBillingJSON(ctx context.Context, path string, payload
 	case "routed_model_unpriced":
 		return &routedBillingHTTPError{Status: http.StatusBadRequest, Type: "invalid_request_error", Code: "routed_model_unpriced", Message: "Routed model has no active pricing"}
 	case "insufficient_balance":
-		return &routedBillingHTTPError{Status: http.StatusPaymentRequired, Type: "insufficient_balance", Code: "insufficient_balance", Message: "Paid balance required for this model. Deposit Base USDC at https://malibu.tech/plans (keep 100% as non-expiring credits, +10% first-deposit bonus)."}
+		return &routedBillingHTTPError{Status: http.StatusPaymentRequired, Type: "insufficient_balance", Code: "insufficient_balance", Message: "Insufficient balance. " + malibuPlansOffer + "."}
 	case "allowance_exhausted":
 		return &routedBillingHTTPError{Status: http.StatusTooManyRequests, Type: "insufficient_quota", Code: "allowance_exhausted", Message: "Daily stake allowance exhausted for routed request"}
 	case "routed_model_billing_unsupported":

@@ -2561,6 +2561,10 @@ func setRateLimitHeaders(w http.ResponseWriter, limit, remaining, reset int64) {
 // at X-RateLimit-Reset, so a retry cannot succeed now.
 const quotaRefusedErrorType = "insufficient_quota"
 
+// malibuPlansOffer carries the verified DeepSeek Official API market price
+// anchor and strictly uses "Malibu Plans" across quota/balance conversion copy.
+const malibuPlansOffer = "Get DeepSeek V4.1 Flash at $0.014/$0.105 per 1M (95% off DeepSeek's $0.30/$1.20 official API) on Malibu Plans at https://malibu.tech/plans - deposit $9 or $19 in Base USDC and keep 100% as non-expiring credits"
+
 func writeQuotaExhausted(w http.ResponseWriter, decision storage.QuotaDecision) {
 	setRateLimitHeaders(w, decision.LimitTokens, decision.RemainingTokens, decision.ResetUnix)
 	// Type insufficient_quota makes Codex (rust-v0.168.0 to v0.171.0) report its
@@ -2568,7 +2572,7 @@ func writeQuotaExhausted(w http.ResponseWriter, decision storage.QuotaDecision) 
 	// The previous type, rate_limit_exceeded, with no Retry-After ended the turn
 	// as "exceeded retry limit, last status: 429 Too Many Requests". The code
 	// stays quota_exhausted.
-	writeError(w, http.StatusTooManyRequests, quotaRefusedErrorType, "quota_exhausted", "Daily free token quota reached. Deposit $9 or $19 at https://malibu.tech/plans to keep 100% as non-expiring credits with zero daily caps.")
+	writeError(w, http.StatusTooManyRequests, quotaRefusedErrorType, "quota_exhausted", "Daily free quota reached. "+malibuPlansOffer+" with zero daily caps.")
 }
 
 // Issue #190: per-account concurrency rate-limit headers, distinct

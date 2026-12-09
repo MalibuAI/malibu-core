@@ -95,3 +95,33 @@ func TestDispatchBodyForProviderCheckedKeepsTextSelectionSnapshot(t *testing.T) 
 		t.Fatalf("text dispatch body = %s, err = %v", body, err)
 	}
 }
+
+func TestProviderSupportsVisionMultiModelProfiles(t *testing.T) {
+	q := config.VisionQualificationConfig{
+		ProviderID: "provider-gemma4", BinaryVersion: "1.9.0", HardwareChip: "Apple M3 Ultra", RAMGB: 256, MaxContextTokens: 32768, MaxConcurrency: 1,
+		ModelID: "mlx-community/gemma-4-26b-a4b-it-4bit", ModelHash: "model-hash", ModelHashAlgorithm: "macprovider.snapshot-manifest.v1", WeightsManifestSHA256: "weights",
+		ProcessorDigest: "processor", Runtime: engineClassNative, RuntimeRevision: "runtime-revision", MediaProfile: "gemma4-inline-v1", QualificationDigest: "evidence",
+	}
+	p := pool.Provider{
+		ProviderID: q.ProviderID, BinaryVersion: q.BinaryVersion, RAMGB: q.RAMGB, MaxContextTokens: q.MaxContextTokens, MaxConcurrency: q.MaxConcurrency,
+		ModelID: q.ModelID, ModelHash: q.ModelHash, ModelHashAlgorithm: q.ModelHashAlgorithm, WeightsManifestSHA256: q.WeightsManifestSHA256, RuntimeSource: engineClassNative, HardwareCapacity: &pool.ProviderHardwareCapacity{Chip: q.HardwareChip},
+		VisionRuntimeCapabilities: []pool.VisionRuntimeCapability{{ModelID: q.ModelID, ModelHash: q.ModelHash, ModelHashAlgorithm: q.ModelHashAlgorithm, WeightsManifestSHA256: q.WeightsManifestSHA256, ProcessorDigest: q.ProcessorDigest, Runtime: q.Runtime, RuntimeRevision: q.RuntimeRevision, MediaProfile: q.MediaProfile}},
+	}
+	if !providerSupportsVision(p, []config.VisionQualificationConfig{q}) {
+		t.Fatal("qualified gemma4-inline-v1 provider was rejected")
+	}
+	s := &Server{}
+	s.SetVisionQualifications([]config.VisionQualificationConfig{q})
+	if !s.modelHasVisionQualification(q.ModelID) {
+		t.Fatal("modelHasVisionQualification did not recognize qualified non-qwen2vl model")
+	}
+	if s.modelHasVisionQualification("zai-org/glm-5.3-flash-uncensored") {
+		t.Fatal("unqualified model unexpectedly reported vision qualification")
+	}
+	qBadProfile := q
+	qBadProfile.MediaProfile = "unknown-profile"
+	p.VisionRuntimeCapabilities[0].MediaProfile = "unknown-profile"
+	if providerSupportsVision(p, []config.VisionQualificationConfig{qBadProfile}) {
+		t.Fatal("unsupported media profile was unexpectedly accepted")
+	}
+}

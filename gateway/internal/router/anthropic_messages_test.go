@@ -181,9 +181,11 @@ func TestAnthropicMessagesRejectsUnsupportedFeaturesBeforeReservation(t *testing
 		body string
 		want string
 	}{
-		"image":          {`{"model":"claude","max_tokens":8,"messages":[{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"abc"}}]}]}`, "image content is not supported"},
-		"empty thinking": {`{"model":"claude","max_tokens":8,"thinking":{},"messages":[{"role":"user","content":"hi"}]}`, "thinking.type must be enabled, disabled or adaptive"},
-		"top_k":          {`{"model":"claude","max_tokens":8,"top_k":5,"messages":[{"role":"user","content":"hi"}]}`, "top_k is not supported"},
+		"document":        {`{"model":"claude","max_tokens":8,"messages":[{"role":"user","content":[{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"abc"}}]}]}`, "document content is not supported"},
+		"assistant_image": {`{"model":"claude","max_tokens":8,"messages":[{"role":"assistant","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"abc"}}]}]}`, "not supported"},
+		"bad_image_mime":  {`{"model":"claude","max_tokens":8,"messages":[{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/svg+xml","data":"abc"}}]}]}`, "media_type"},
+		"empty thinking":  {`{"model":"claude","max_tokens":8,"thinking":{},"messages":[{"role":"user","content":"hi"}]}`, "thinking.type must be enabled, disabled or adaptive"},
+		"top_k":           {`{"model":"claude","max_tokens":8,"top_k":5,"messages":[{"role":"user","content":"hi"}]}`, "top_k is not supported"},
 		"tool_choice scalar": {`{"model":"claude","max_tokens":8,"tool_choice":"auto","messages":[{"role":"user","content":"hi"}]}`,
 			"tool_choice must be an object"},
 		"bad user text": {`{"model":"claude","max_tokens":8,"messages":[{"role":"user","content":[{"type":"text","text":7}]}]}`, "text must be a string"},
@@ -2034,5 +2036,57 @@ func TestAnthropicErrorTypeFromOpenAIInsufficientQuota(t *testing.T) {
 		if got := anthropicErrorTypeFromOpenAI("insufficient_quota", code); got != "rate_limit_error" {
 			t.Fatalf("%s: got %q, want rate_limit_error", code, got)
 		}
+	}
+}
+
+func TestAnthropicMessagesTranslatesUserImageBlocks(t *testing.T) {
+	var upstreamBody map[string]any
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if err := json.NewDecoder(r.Body).Decode(&upstreamBody); err != nil {
+			t.Fatalf("decode upstream request: %v", err)
+		}
+		return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"application/json"}}, `{
+			"id":"chatcmpl_anth_img",
+			"object":"chat.completion",
+			"created":1782864000,
+			"model":"claude",
+			"usage":{"prompt_tokens":10,"completion_tokens":4,"total_tokens":14},
+			"choices":[{"index":0,"message":{"role":"assistant","content":"looks good"},"finish_reason":"stop"}]
+		}`), nil
+	})}
+	h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(cfg *config.Config) {
+		cfg.Coordinator.BuyerURL = "http://coordinator.test"
+		cfg.Features.AnthropicMessagesEnabled = true
+	}, WithHTTPClient(client))
+	key := createAccountAndKey(t, store, cfg, "acct_anthropic_img")
+
+	body := `{
+		"model":"claude",
+		"max_tokens":16,
+		"messages":[{"role":"user","content":[
+			{"type":"text","text":"describe"},
+			{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo="}},
+			{"type":"image","source":{"type":"url","url":"https://example.com/pic.jpg"}}
+		]}]
+	}`
+	resp := postAnthropicMessages(t, h, key, body, nil)
+	if resp.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", resp.Code, resp.Body.String())
+	}
+	msgs, _ := upstreamBody["messages"].([]any)
+	if len(msgs) != 1 {
+		t.Fatalf("messages=%v, want 1", upstreamBody["messages"])
+	}
+	parts, _ := msgs[0].(map[string]any)["content"].([]any)
+	if len(parts) != 3 {
+		t.Fatalf("parts=%v, want 3 ordered parts", parts)
+	}
+	if parts[0].(map[string]any)["type"] != "text" || parts[0].(map[string]any)["text"] != "describe" {
+		t.Fatalf("part[0]=%v", parts[0])
+	}
+	img1 := parts[1].(map[string]any)["image_url"].(map[string]any)["url"]
+	img2 := parts[2].(map[string]any)["image_url"].(map[string]any)["url"]
+	if img1 != "data:image/png;base64,iVBORw0KGgo=" || img2 != "https://example.com/pic.jpg" {
+		t.Fatalf("unexpected translated image URLs: %v, %v", img1, img2)
 	}
 }

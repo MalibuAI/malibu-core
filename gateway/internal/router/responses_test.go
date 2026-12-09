@@ -24,9 +24,10 @@ func TestResponsesRouteFlagOffReturnsNotFound(t *testing.T) {
 
 func TestResponsesContentSupportedRejectsHiddenMediaShapes(t *testing.T) {
 	for _, content := range []any{
-		map[string]any{"type": "input_image", "image_url": "data:image/png;base64,AA=="},
+		map[string]any{"type": "input_file", "file_data": "AA=="},
 		[]any{map[string]any{"type": "input_text", "text": "question", "image_url": map[string]any{"url": "data:image/png;base64,AA=="}}},
 		[]any{map[string]any{"text": "question"}},
+		[]any{map[string]any{"type": "input_image", "image_url": ""}},
 	} {
 		if responsesContentSupported(content) {
 			t.Fatalf("media or malformed Responses content unexpectedly accepted: %#v", content)
@@ -34,6 +35,9 @@ func TestResponsesContentSupportedRejectsHiddenMediaShapes(t *testing.T) {
 	}
 	if !responsesContentSupported([]any{map[string]any{"type": "input_text", "text": "question"}}) {
 		t.Fatal("plain Responses text was rejected")
+	}
+	if !responsesContentSupported([]any{map[string]any{"type": "input_image", "image_url": "data:image/png;base64,AA=="}}) {
+		t.Fatal("valid Responses input_image was rejected")
 	}
 }
 
@@ -558,7 +562,8 @@ func TestResponsesRejectsUnsupportedStateBeforeReservation(t *testing.T) {
 	}{
 		{name: "store_true", body: `{"model":"llama","input":"hi","store":true}`, code: "unsupported_parameter"},
 		{name: "previous_response_id", body: `{"model":"llama","input":"hi","store":false,"previous_response_id":"resp_123"}`, code: "unsupported_parameter"},
-		{name: "multimodal_content", body: `{"model":"llama","input":[{"role":"user","content":[{"type":"input_image","image_url":"https://example.invalid/a.png"}]}],"store":false}`, code: "invalid_request"},
+		{name: "input_file_unsupported", body: `{"model":"llama","input":[{"role":"user","content":[{"type":"input_file","file_data":"AA=="}]}],"store":false}`, code: "invalid_request"},
+		{name: "input_audio_unsupported", body: `{"model":"llama","input":[{"type":"input_audio","data":"AA==","format":"wav"}],"store":false}`, code: "invalid_request"},
 		{name: "legacy_response_format", body: `{"model":"llama","input":"hi","store":false,"response_format":{"type":"json_object"}}`, code: "unsupported_parameter"},
 		{name: "conversation", body: `{"model":"llama","input":"hi","store":false,"conversation":{"id":"conv_123"}}`, code: "unsupported_parameter"},
 		{name: "background", body: `{"model":"llama","input":"hi","store":false,"background":true}`, code: "unsupported_parameter"},
@@ -605,6 +610,49 @@ func TestResponsesRejectsUnsupportedStateBeforeReservation(t *testing.T) {
 				t.Fatalf("settlement after rejected request=%+v want empty", gotSettlement)
 			}
 		})
+	}
+}
+
+func TestResponsesTranslatesInputImageParts(t *testing.T) {
+	var capturedBody map[string]any
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if err := json.NewDecoder(r.Body).Decode(&capturedBody); err != nil {
+			t.Fatalf("decode upstream request: %v", err)
+		}
+		return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"application/json"}}, `{
+			"id":"chatcmpl_resp_img",
+			"object":"chat.completion",
+			"created":1782864000,
+			"model":"llama",
+			"usage":{"prompt_tokens":5,"completion_tokens":3,"total_tokens":8},
+			"choices":[{"index":0,"message":{"role":"assistant","content":"saw image"},"finish_reason":"stop"}]
+		}`), nil
+	})}
+	h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, enableResponsesWithCoordinator, WithHTTPClient(client))
+	key := createAccountAndKey(t, store, cfg, "acct_responses_img")
+
+	resp := postResponses(t, h, key, `{
+		"model":"llama",
+		"input":[{"role":"user","content":[
+			{"type":"input_text","text":"what is this"},
+			{"type":"input_image","image_url":"data:image/png;base64,AA==","detail":"auto"}
+		]}],
+		"store":false
+	}`, nil)
+	if resp.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", resp.Code, resp.Body.String())
+	}
+	msgs, _ := capturedBody["messages"].([]any)
+	if len(msgs) != 1 {
+		t.Fatalf("messages=%v, want 1", capturedBody["messages"])
+	}
+	parts, _ := msgs[0].(map[string]any)["content"].([]any)
+	if len(parts) != 2 || parts[1].(map[string]any)["type"] != "image_url" {
+		t.Fatalf("translated parts=%v", parts)
+	}
+	imgObj := parts[1].(map[string]any)["image_url"].(map[string]any)
+	if imgObj["url"] != "data:image/png;base64,AA==" || imgObj["detail"] != "auto" {
+		t.Fatalf("translated image_url=%v", imgObj)
 	}
 }
 

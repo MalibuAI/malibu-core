@@ -2996,7 +2996,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	// the intake aggregator — whether or not a provider serves it. The
 	// aggregator retains neither the string nor the account.
 	s.observeUnmatchedModel(req.Model, accountID, hasAuthenticatedAccount)
-	if req.hasVision && req.Model != visionModelID {
+	if req.hasVision && req.Model != visionModelID && !s.modelHasVisionQualification(req.Model) {
 		rec.setModel("")
 		rec.logBuyerFailure(http.StatusBadRequest, "Image input is supported only by the qualified vision model")
 		writeError(w, http.StatusBadRequest, "unsupported_media", "Image input is supported only by the qualified vision model")

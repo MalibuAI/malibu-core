@@ -241,11 +241,29 @@ func readBoundedFile(path string, maxBytes int64) ([]byte, error) {
 	return data, nil
 }
 
+type discoveredFieldPresence struct {
+	ContextWindow  bool
+	MaxOutput      bool
+	Vision         bool
+	Tools          bool
+	Reasoning      bool
+	ResponseFormat bool
+	CustomTools    bool
+}
+
 func mergeBaseAndDiscoveredModels(base, discovered []config.RouterBackendModelConfig) ([]config.RouterBackendModelConfig, int) {
 	return mergeBaseAndDiscoveredModelsWithEnrich(base, discovered, false)
 }
 
 func mergeBaseAndDiscoveredModelsWithEnrich(base, discovered []config.RouterBackendModelConfig, enrichStaticModels bool) ([]config.RouterBackendModelConfig, int) {
+	return mergeBaseAndDiscoveredModelsWithPresence(base, discovered, nil, enrichStaticModels)
+}
+
+func mergeBaseAndDiscoveredModelsWithPresence(
+	base, discovered []config.RouterBackendModelConfig,
+	presenceByLowerID map[string]discoveredFieldPresence,
+	enrichStaticModels bool,
+) ([]config.RouterBackendModelConfig, int) {
 	merged := make([]config.RouterBackendModelConfig, 0, len(base)+len(discovered))
 	discByLower := make(map[string]config.RouterBackendModelConfig, len(discovered)*2)
 	discByNorm := make(map[string]config.RouterBackendModelConfig, len(discovered)*2)
@@ -266,7 +284,7 @@ func mergeBaseAndDiscoveredModelsWithEnrich(base, discovered []config.RouterBack
 			}
 		}
 	}
-	matchDiscovered := func(m config.RouterBackendModelConfig) (config.RouterBackendModelConfig, bool) {
+	matchDiscovered := func(m config.RouterBackendModelConfig) (config.RouterBackendModelConfig, discoveredFieldPresence, bool) {
 		candidates := append([]string{m.UpstreamID, m.ID}, m.Aliases...)
 		for _, raw := range candidates {
 			trimmed := strings.TrimSpace(raw)
@@ -274,23 +292,23 @@ func mergeBaseAndDiscoveredModelsWithEnrich(base, discovered []config.RouterBack
 				continue
 			}
 			if d, ok := discByLower[strings.ToLower(trimmed)]; ok {
-				return d, true
+				return d, presenceForDiscovered(d, presenceByLowerID), true
 			}
 		}
 		for _, raw := range candidates {
 			if norm := config.NormalizeModelKey(raw); norm != "" {
 				if d, ok := discByNorm[norm]; ok {
-					return d, true
+					return d, presenceForDiscovered(d, presenceByLowerID), true
 				}
 			}
 		}
-		return config.RouterBackendModelConfig{}, false
+		return config.RouterBackendModelConfig{}, discoveredFieldPresence{}, false
 	}
 	seenNorm := make(map[string]struct{}, len(base)+len(discovered))
 	seenLower := make(map[string]struct{}, len(base)+len(discovered))
 	for _, m := range base {
-		if disc, ok := matchDiscovered(m); ok {
-			applyDiscoveredEnrichment(&m, disc, m.EffectiveDiscoveryEnrich(enrichStaticModels))
+		if disc, pres, ok := matchDiscovered(m); ok {
+			applyDiscoveredEnrichment(&m, disc, pres, m.DiscoveryEnrich, m.EffectiveDiscoveryEnrich(enrichStaticModels))
 		}
 		merged = append(merged, m)
 		seenLower[strings.ToLower(strings.TrimSpace(m.ID))] = struct{}{}
@@ -326,12 +344,40 @@ func mergeBaseAndDiscoveredModelsWithEnrich(base, discovered []config.RouterBack
 	return merged, added
 }
 
-func applyDiscoveredEnrichment(dst *config.RouterBackendModelConfig, disc config.RouterBackendModelConfig, refresh bool) {
+func presenceForDiscovered(d config.RouterBackendModelConfig, presenceByLowerID map[string]discoveredFieldPresence) discoveredFieldPresence {
+	if presenceByLowerID != nil {
+		if p, ok := presenceByLowerID[strings.ToLower(strings.TrimSpace(d.ID))]; ok {
+			return p
+		}
+	}
+	return discoveredFieldPresence{
+		ContextWindow:  d.ContextWindow > 0,
+		MaxOutput:      d.MaxOutputTokens > 0,
+		Vision:         d.Vision,
+		Tools:          d.Tools,
+		Reasoning:      d.Reasoning,
+		ResponseFormat: d.ResponseFormat,
+		CustomTools:    d.CustomTools != nil,
+	}
+}
+
+func applyDiscoveredEnrichment(
+	dst *config.RouterBackendModelConfig,
+	disc config.RouterBackendModelConfig,
+	pres discoveredFieldPresence,
+	explicitEnrich *bool,
+	refresh bool,
+) {
+	// Explicit discovery_enrich:false completely opts the static route out of
+	// discovery mutations (limits, capabilities, and metadata remain untouched).
+	if explicitEnrich != nil && !*explicitEnrich {
+		return
+	}
 	omittedLimits := dst.ContextWindow <= 0 || dst.MaxOutputTokens <= 0
-	if dst.ContextWindow <= 0 && disc.ContextWindow > 0 {
+	if dst.ContextWindow <= 0 && pres.ContextWindow && disc.ContextWindow > 0 {
 		dst.ContextWindow = disc.ContextWindow
 	}
-	if dst.MaxOutputTokens <= 0 && disc.MaxOutputTokens > 0 {
+	if dst.MaxOutputTokens <= 0 && pres.MaxOutput && disc.MaxOutputTokens > 0 {
 		dst.MaxOutputTokens = disc.MaxOutputTokens
 	}
 	if dst.CreatedAt <= 0 && disc.CreatedAt > 0 {
@@ -340,50 +386,52 @@ func applyDiscoveredEnrichment(dst *config.RouterBackendModelConfig, disc config
 	if len(dst.SupportedReasoningEfforts) == 0 && len(disc.SupportedReasoningEfforts) > 0 {
 		dst.SupportedReasoningEfforts = append([]string(nil), disc.SupportedReasoningEfforts...)
 	}
-	if strings.TrimSpace(dst.ReasoningField) == "" && strings.TrimSpace(disc.ReasoningField) != "" {
-		dst.ReasoningField = disc.ReasoningField
-	}
-	if dst.CustomTools == nil && disc.CustomTools != nil {
+	if dst.CustomTools == nil && pres.CustomTools && disc.CustomTools != nil {
 		v := *disc.CustomTools
 		dst.CustomTools = &v
 	}
 	if omittedLimits {
-		if !dst.Tools && disc.Tools {
+		if !dst.Tools && pres.Tools && disc.Tools {
 			dst.Tools = true
 		}
-		if !dst.Reasoning && disc.Reasoning {
+		if !dst.Reasoning && pres.Reasoning && disc.Reasoning {
 			dst.Reasoning = true
 		}
-		if !dst.ResponseFormat && disc.ResponseFormat {
+		if !dst.ResponseFormat && pres.ResponseFormat && disc.ResponseFormat {
 			dst.ResponseFormat = true
 		}
-		if !dst.Vision && disc.Vision {
+		if !dst.Vision && pres.Vision && disc.Vision {
 			dst.Vision = true
 		}
 	}
 	if !refresh {
 		return
 	}
-	if disc.ContextWindow > 0 {
+	if pres.ContextWindow && disc.ContextWindow > 0 {
 		dst.ContextWindow = disc.ContextWindow
 	}
-	if disc.MaxOutputTokens > 0 {
+	if pres.MaxOutput && disc.MaxOutputTokens > 0 {
 		dst.MaxOutputTokens = disc.MaxOutputTokens
 	}
-	dst.Tools = disc.Tools
-	dst.Reasoning = disc.Reasoning
-	dst.ResponseFormat = disc.ResponseFormat
-	dst.Vision = disc.Vision
+	if pres.Tools {
+		dst.Tools = disc.Tools
+	}
+	if pres.Reasoning {
+		dst.Reasoning = disc.Reasoning
+	}
+	if pres.ResponseFormat {
+		dst.ResponseFormat = disc.ResponseFormat
+	}
+	if pres.Vision {
+		dst.Vision = disc.Vision
+	}
 	if disc.CreatedAt > 0 {
 		dst.CreatedAt = disc.CreatedAt
 	}
 	if len(disc.SupportedReasoningEfforts) > 0 {
 		dst.SupportedReasoningEfforts = append([]string(nil), disc.SupportedReasoningEfforts...)
 	}
-	if strings.TrimSpace(disc.ReasoningField) != "" {
-		dst.ReasoningField = disc.ReasoningField
-	}
-	if disc.CustomTools != nil {
+	if pres.CustomTools && disc.CustomTools != nil {
 		v := *disc.CustomTools
 		dst.CustomTools = &v
 	}
@@ -432,7 +480,7 @@ func (m *routerBackendManager) reloadSnapshotBytes(raw, sigRaw []byte, now time.
 		}
 	}
 	if dryRun {
-		merged, added := mergeBaseAndDiscoveredModelsWithEnrich(snap.Models, m.discoveredModels, m.cfg.Discovery.ShouldEnrichStaticModels())
+		merged, added := mergeBaseAndDiscoveredModelsWithPresence(snap.Models, m.discoveredModels, m.discoveredPresence, m.cfg.Discovery.ShouldEnrichStaticModels())
 		return RouterSnapshotStatus{
 			Enabled:         true,
 			SnapshotVersion: snap.Version,
@@ -456,7 +504,7 @@ func (m *routerBackendManager) reloadSnapshotBytes(raw, sigRaw []byte, now time.
 		prevSem = cur.modelSem
 	}
 	m.baseModels = append([]config.RouterBackendModelConfig(nil), snap.Models...)
-	merged, added := mergeBaseAndDiscoveredModelsWithEnrich(m.baseModels, m.discoveredModels, m.cfg.Discovery.ShouldEnrichStaticModels())
+	merged, added := mergeBaseAndDiscoveredModelsWithPresence(m.baseModels, m.discoveredModels, m.discoveredPresence, m.cfg.Discovery.ShouldEnrichStaticModels())
 	next := buildRouterBackendState(
 		merged,
 		max(m.cfg.PerModelConcurrency, 1),

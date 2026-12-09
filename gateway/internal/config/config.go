@@ -169,12 +169,9 @@ func (m RouterBackendModelConfig) EffectiveSupportedReasoningEfforts() []string 
 	return DefaultAdvertisedReasoningEfforts(ids...)
 }
 
-// EffectiveReasoningField returns the JSON response field carrying reasoning
-// tokens for this model when reasoning is enabled.
+// EffectiveReasoningField returns the canonical JSON response field carrying
+// reasoning tokens emitted by the gateway for reasoning models.
 func (m RouterBackendModelConfig) EffectiveReasoningField() string {
-	if f := strings.TrimSpace(m.ReasoningField); f != "" {
-		return f
-	}
 	return "reasoning_content"
 }
 
@@ -1483,17 +1480,31 @@ func ValidateRouterBackendModels(rb RouterBackendConfig, models []RouterBackendM
 		if len(m.SupportedReasoningEfforts) > 16 {
 			return fmt.Errorf("router_backend.models[%d].supported_reasoning_efforts must have <= 16 entries", i)
 		}
+		supportedSet := make(map[string]struct{}, len(m.SupportedReasoningEfforts))
 		for j, effort := range m.SupportedReasoningEfforts {
 			if !ValidReasoningEffortValue(effort) {
 				return fmt.Errorf("router_backend.models[%d].supported_reasoning_efforts[%d] %q is invalid", i, j, effort)
 			}
+			supportedSet[strings.ToLower(strings.TrimSpace(effort))] = struct{}{}
 		}
 		if len(m.ReasoningEffortMap) > 16 {
 			return fmt.Errorf("router_backend.models[%d].reasoning_effort_map must have <= 16 entries", i)
 		}
+		seenMapKeys := make(map[string]struct{}, len(m.ReasoningEffortMap))
 		for k, v := range m.ReasoningEffortMap {
 			if !ValidReasoningEffortValue(k) || !ValidReasoningEffortValue(v) {
 				return fmt.Errorf("router_backend.models[%d].reasoning_effort_map entry %q -> %q is invalid", i, k, v)
+			}
+			normKey := strings.ToLower(strings.TrimSpace(k))
+			if _, dup := seenMapKeys[normKey]; dup {
+				return fmt.Errorf("router_backend.models[%d].reasoning_effort_map contains colliding key %q", i, k)
+			}
+			seenMapKeys[normKey] = struct{}{}
+			if len(supportedSet) > 0 {
+				normVal := strings.ToLower(strings.TrimSpace(v))
+				if _, ok := supportedSet[normVal]; !ok {
+					return fmt.Errorf("router_backend.models[%d].reasoning_effort_map target %q not in supported_reasoning_efforts", i, v)
+				}
 			}
 		}
 	}

@@ -9,12 +9,15 @@ import (
 func TestNormalizeRoutedReasoningEffortAndCapabilities(t *testing.T) {
 	qwen := RouterBackendModelConfig{
 		ID:         "qwen/qwen-4-35b-a3b-uncensored",
-		UpstreamID: "qwen/qwen3-next-80b",
+		UpstreamID: "upstream/qwen-fixture",
 		Reasoning:  true,
 	}
 	wantQwen := []string{"none", "low", "high", "xhigh", "max"}
 	if got := qwen.EffectiveSupportedReasoningEfforts(); !slices.Equal(got, wantQwen) {
 		t.Fatalf("qwen efforts = %v, want %v", got, wantQwen)
+	}
+	if got := qwen.EffectiveReasoningField(); got != "reasoning_content" {
+		t.Fatalf("EffectiveReasoningField = %q, want reasoning_content", got)
 	}
 	for in, want := range map[string]string{
 		"none":    "none",
@@ -25,15 +28,22 @@ func TestNormalizeRoutedReasoningEffortAndCapabilities(t *testing.T) {
 		"xhigh":   "xhigh",
 		"max":     "max",
 		"MEDIUM":  "high",
+		" low ":   "low",
 	} {
-		if got := NormalizeRoutedReasoningEffort(qwen, in); got != want {
-			t.Fatalf("NormalizeRoutedReasoningEffort(qwen, %q) = %q, want %q", in, got, want)
+		got, ok := NormalizeRoutedReasoningEffort(qwen, in)
+		if !ok || got != want {
+			t.Fatalf("NormalizeRoutedReasoningEffort(qwen, %q) = (%q, %v), want (%q, true)", in, got, ok, want)
+		}
+	}
+	for _, invalid := range []string{"", "   ", "turbo", "disabled"} {
+		if got, ok := NormalizeRoutedReasoningEffort(qwen, invalid); ok || got != "" {
+			t.Fatalf("NormalizeRoutedReasoningEffort(qwen, %q) = (%q, %v), want (\"\", false)", invalid, got, ok)
 		}
 	}
 
 	kimi := RouterBackendModelConfig{
 		ID:         "moonshotai/kimi-k3.1-pro-uncensored",
-		UpstreamID: "moonshotai/kimi-k2.5",
+		UpstreamID: "upstream/kimi-fixture",
 		Reasoning:  true,
 	}
 	wantKimi := []string{"low", "high", "max"}
@@ -49,8 +59,9 @@ func TestNormalizeRoutedReasoningEffortAndCapabilities(t *testing.T) {
 		"xhigh":   "high",
 		"max":     "max",
 	} {
-		if got := NormalizeRoutedReasoningEffort(kimi, in); got != want {
-			t.Fatalf("NormalizeRoutedReasoningEffort(kimi, %q) = %q, want %q", in, got, want)
+		got, ok := NormalizeRoutedReasoningEffort(kimi, in)
+		if !ok || got != want {
+			t.Fatalf("NormalizeRoutedReasoningEffort(kimi, %q) = (%q, %v), want (%q, true)", in, got, ok, want)
 		}
 	}
 
@@ -59,17 +70,27 @@ func TestNormalizeRoutedReasoningEffortAndCapabilities(t *testing.T) {
 		ID:                 "custom/model",
 		ReasoningEffortMap: map[string]string{"medium": "low"},
 	}
-	if got := NormalizeRoutedReasoningEffort(mapped, "medium"); got != "low" {
-		t.Fatalf("explicit map medium = %q, want low", got)
+	if got, ok := NormalizeRoutedReasoningEffort(mapped, "medium"); !ok || got != "low" {
+		t.Fatalf("explicit map medium = (%q, %v), want (low, true)", got, ok)
 	}
-	if got := NormalizeRoutedReasoningEffort(mapped, "high"); got != "high" {
-		t.Fatalf("unmapped high = %q, want high", got)
+	if got, ok := NormalizeRoutedReasoningEffort(mapped, "high"); !ok || got != "high" {
+		t.Fatalf("unmapped high = (%q, %v), want (high, true)", got, ok)
 	}
 
-	// Unrestricted model leaves values untouched.
+	// Unrestricted model leaves valid values untouched and rejects unknown values.
 	unrestricted := RouterBackendModelConfig{ID: "deepseek/deepseek-v4.1-flash", Reasoning: true}
-	if got := NormalizeRoutedReasoningEffort(unrestricted, "medium"); got != "medium" {
-		t.Fatalf("unrestricted medium = %q, want medium", got)
+	if got, ok := NormalizeRoutedReasoningEffort(unrestricted, "medium"); !ok || got != "medium" {
+		t.Fatalf("unrestricted medium = (%q, %v), want (medium, true)", got, ok)
+	}
+	if got, ok := NormalizeRoutedReasoningEffort(unrestricted, "turbo"); ok || got != "" {
+		t.Fatalf("unrestricted invalid effort = (%q, %v), want (\"\", false)", got, ok)
+	}
+
+	if got := DefaultCatalogCreatedAt("zai-org/glm-5.3-flash-uncensored"); got != 1794182400 {
+		t.Fatalf("DefaultCatalogCreatedAt(glm) = %d, want 1794182400", got)
+	}
+	if got := DefaultCatalogCreatedAt("openuncensored/inkling-2-mini-uncensored"); got != 1795478400 {
+		t.Fatalf("DefaultCatalogCreatedAt(inkling) = %d, want 1795478400", got)
 	}
 }
 
@@ -132,12 +153,12 @@ func TestValidateRouterBackendDiscoveryEnrichmentAndEfforts(t *testing.T) {
 		t.Fatalf("expected max_output_tokens validation error when discovery disabled, got %v", err)
 	}
 
-	// Invalid reasoning_field rejected.
+	// Non-canonical reasoning_field rejected.
 	badField := cfg
 	badField.RouterBackend.Models = append([]RouterBackendModelConfig(nil), cfg.RouterBackend.Models...)
-	badField.RouterBackend.Models[0].ReasoningField = "unknown_field"
+	badField.RouterBackend.Models[0].ReasoningField = "reasoning"
 	if err := badField.Validate(); err == nil {
-		t.Fatal("expected invalid reasoning_field error")
+		t.Fatal("expected non-canonical reasoning_field error")
 	}
 
 	// Invalid effort level rejected.
@@ -146,5 +167,21 @@ func TestValidateRouterBackendDiscoveryEnrichmentAndEfforts(t *testing.T) {
 	badEffort.RouterBackend.Models[0].SupportedReasoningEfforts = []string{"turbo"}
 	if err := badEffort.Validate(); err == nil {
 		t.Fatal("expected invalid supported_reasoning_efforts error")
+	}
+
+	// Case-colliding reasoning_effort_map keys rejected.
+	collideMap := cfg
+	collideMap.RouterBackend.Models = append([]RouterBackendModelConfig(nil), cfg.RouterBackend.Models...)
+	collideMap.RouterBackend.Models[0].ReasoningEffortMap = map[string]string{"medium": "high", "Medium": "low"}
+	if err := collideMap.Validate(); err == nil || !strings.Contains(err.Error(), "colliding key") {
+		t.Fatalf("expected colliding key error, got %v", err)
+	}
+
+	// Map target outside supported_reasoning_efforts rejected.
+	badTarget := cfg
+	badTarget.RouterBackend.Models = append([]RouterBackendModelConfig(nil), cfg.RouterBackend.Models...)
+	badTarget.RouterBackend.Models[0].ReasoningEffortMap = map[string]string{"minimal": "medium"}
+	if err := badTarget.Validate(); err == nil || !strings.Contains(err.Error(), "supported_reasoning_efforts") {
+		t.Fatalf("expected unsupported target error, got %v", err)
 	}
 }

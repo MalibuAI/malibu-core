@@ -267,7 +267,7 @@ cors:
 #       reasoning: true
 #       # supported_reasoning_efforts: [none, low, high, xhigh, max]
 #       # reasoning_effort_map: {medium: high}
-#       # reasoning_field: reasoning_content
+#       # reasoning_field: reasoning_content # canonical gateway output field
 #       tools: true
 #       # custom_tools: true
 #       # discovery_enrich: true

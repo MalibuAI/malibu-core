@@ -12,6 +12,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/augstar/macprovider-coordinator/internal/billing"
 	"github.com/augstar/macprovider-coordinator/internal/pool"
 	"github.com/augstar/macprovider-coordinator/internal/versionfloor"
 )
@@ -309,7 +310,12 @@ func finishModelCapabilities(entry *modelEntry) {
 	}
 	if caps.Reasoning {
 		params = append(params, "reasoning_effort")
-		if len(caps.SupportedReasoningEfforts) == 0 {
+		ids := make([]string, 0, 1+len(entry.Aliases))
+		ids = append(ids, entry.ID)
+		ids = append(ids, entry.Aliases...)
+		if restricted := restrictiveReasoningEfforts(ids...); len(restricted) > 0 {
+			caps.SupportedReasoningEfforts = restricted
+		} else if len(caps.SupportedReasoningEfforts) == 0 {
 			caps.SupportedReasoningEfforts = []string{"none", "low", "medium", "high", "max"}
 		}
 		if caps.ReasoningField == "" {
@@ -324,6 +330,22 @@ func finishModelCapabilities(entry *modelEntry) {
 	}
 	sort.Strings(params)
 	entry.SupportedParameters = params
+}
+
+func restrictiveReasoningEfforts(ids ...string) []string {
+	for _, raw := range ids {
+		s := strings.ToLower(strings.TrimSpace(raw))
+		norm := billing.NormalizeModelKey(raw)
+		for _, cand := range []string{s, norm} {
+			switch cand {
+			case "qwen/qwen-4-35b-a3b-uncensored", "qwen-4-35b-a3b-uncensored":
+				return []string{"none", "low", "high", "xhigh", "max"}
+			case "moonshotai/kimi-k3.1-pro-uncensored", "kimi-k3.1-pro-uncensored":
+				return []string{"low", "high", "max"}
+			}
+		}
+	}
+	return nil
 }
 
 // buyerUXCapabilities is the capability set a model's buyer-UX conformance

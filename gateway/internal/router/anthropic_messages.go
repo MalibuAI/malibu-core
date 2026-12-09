@@ -646,7 +646,7 @@ func anthropicApplyOutputConfig(raw map[string]json.RawMessage, chat map[string]
 			if !ok {
 				return &anthropicMessagesTranslationError{typ: "invalid_request_error", code: "unsupported_content_shape", message: "output_config.effort must be a string"}
 			}
-			effort = strings.TrimSpace(effort)
+			effort = strings.ToLower(strings.TrimSpace(effort))
 			switch effort {
 			case "low", "medium", "high", "xhigh", "max":
 				if existingEffort == "none" {

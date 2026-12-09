@@ -100,6 +100,8 @@ type routerBackendManager struct {
 	baseModels             []config.RouterBackendModelConfig
 	discoveredModels       []config.RouterBackendModelConfig
 	discoveredBySource     map[string][]config.RouterBackendModelConfig
+	discoveredPresence     map[string]discoveredFieldPresence
+	discoveredPresenceSrc  map[string]map[string]discoveredFieldPresence
 	lastReloadErr          string
 	client                 *http.Client
 	nonStreamClient        *http.Client
@@ -249,6 +251,8 @@ func newRouterBackendManager(cfg config.RouterBackendConfig, keyHashSecret strin
 		cfg:                    cfg,
 		baseModels:             append([]config.RouterBackendModelConfig(nil), cfg.Models...),
 		discoveredBySource:     make(map[string][]config.RouterBackendModelConfig),
+		discoveredPresence:     make(map[string]discoveredFieldPresence),
+		discoveredPresenceSrc:  make(map[string]map[string]discoveredFieldPresence),
 		client:                 &http.Client{Transport: cloneTransportWithHeaderTimeout(timeout), CheckRedirect: noRedirect},
 		nonStreamClient:        &http.Client{Transport: cloneTransportWithHeaderTimeout(nonStreamHeaderTimeout), CheckRedirect: noRedirect},
 		nonStreamHeaderTimeout: nonStreamHeaderTimeout,
@@ -648,25 +652,17 @@ func (s *Server) mergeRouterBackendModels(body map[string]any, poolID string, is
 	// Reserve all advertised model IDs before emitting aliases so an alias on one
 	// route never claims another model's primary id.
 	ordered := s.routerBackend.orderedModels()
-	byExistingNorm := make(map[string]int, len(data))
+	byExistingID := make(map[string]int, len(data)*2)
 	for i, existing := range data {
 		existingMap, ok := existing.(map[string]any)
 		if !ok {
 			continue
 		}
-		if id, _ := existingMap["id"].(string); id != "" {
+		if id, _ := existingMap["id"].(string); strings.TrimSpace(id) != "" {
+			byExistingID[strings.ToLower(strings.TrimSpace(id))] = i
 			if norm := config.NormalizeModelKey(id); norm != "" {
-				byExistingNorm[norm] = i
-			}
-		}
-		if aliasesRaw, ok := existingMap["aliases"].([]any); ok {
-			for _, rawAlias := range aliasesRaw {
-				if alias, ok := rawAlias.(string); ok {
-					if norm := config.NormalizeModelKey(alias); norm != "" {
-						if _, exists := byExistingNorm[norm]; !exists {
-							byExistingNorm[norm] = i
-						}
-					}
+				if _, exists := byExistingID[norm]; !exists {
+					byExistingID[norm] = i
 				}
 			}
 		}
@@ -678,12 +674,16 @@ func (s *Server) mergeRouterBackendModels(body map[string]any, poolID string, is
 	}
 	for _, m := range ordered {
 		normID := config.NormalizeModelKey(m.ID)
-		if idx, exists := byExistingNorm[normID]; exists {
-			if existingMap, ok := data[idx].(map[string]any); ok {
-				if avail, hasAvail := existingMap["available"].(bool); hasAvail && !avail && !s.routerBackend.allBreakersOpen(m, now) {
-					existingMap["available"] = true
-					existingMap["routed"] = true
-				}
+		lowerID := strings.ToLower(strings.TrimSpace(m.ID))
+		if idx, exists := byExistingID[lowerID]; exists {
+			if shouldUpgradeIdleCatalogEntry(data[idx]) && !s.routerBackend.allBreakersOpen(m, now) {
+				data[idx] = s.buildRoutedModelEntry(m, created, isDemo, seenExactLower)
+			}
+			continue
+		}
+		if idx, exists := byExistingID[normID]; exists {
+			if shouldUpgradeIdleCatalogEntry(data[idx]) && !s.routerBackend.allBreakersOpen(m, now) {
+				data[idx] = s.buildRoutedModelEntry(m, created, isDemo, seenExactLower)
 			}
 			continue
 		}
@@ -694,57 +694,93 @@ func (s *Server) mergeRouterBackendModels(body map[string]any, poolID string, is
 			continue
 		}
 		seenNorm[normID] = struct{}{}
-		ownedBy := strings.TrimSpace(m.OwnedBy)
-		if ownedBy == "" {
-			ownedBy = "macprovider"
-		}
-		maxOut := s.effectiveRouterMaxOutputTokens(m, isDemo)
-		toolChoice := []string{}
-		if m.Tools {
-			toolChoice = []string{"auto", "none", "required", "named"}
-		}
-		caps := map[string]any{
-			"max_output_tokens": maxOut,
-			"vision":            m.Vision,
-			"reasoning":         m.Reasoning,
-			"tools":             m.Tools,
-			"response_format":   m.ResponseFormat,
-			"tool_choice":       toolChoice,
-		}
-		if m.Reasoning {
-			caps["supported_reasoning_efforts"] = m.EffectiveSupportedReasoningEfforts()
-			caps["reasoning_field"] = m.EffectiveReasoningField()
-		}
-		if m.EffectiveCustomTools() {
-			caps["custom_tools"] = true
-		}
-		ctxWindow := s.effectiveRouterContextWindow(m)
-		if ctxWindow > 0 {
-			caps["context_length"] = ctxWindow
-			caps["max_context_tokens"] = ctxWindow
-		}
-		if m.EHBPEnabled && strings.TrimSpace(m.EHBPUpstreamURL) != "" && s.cfg.Features.EHBP.Enabled {
-			caps["ehbp"] = true
-		}
-		entry := map[string]any{
-			"id":                   m.ID,
-			"object":               "model",
-			"created":              routedModelCreatedAt(m, created),
-			"owned_by":             ownedBy,
-			"available":            true,
-			"routed":               true,
-			"aliases":              routedModelAliases(m, seenExactLower),
-			"max_output_tokens":    maxOut,
-			"supported_parameters": supportedParametersForCapabilities(m.Tools, m.Reasoning, m.ResponseFormat),
-			"capabilities":         caps,
-		}
-		if ctxWindow > 0 {
-			entry["context_length"] = ctxWindow
-			entry["max_context_tokens"] = ctxWindow
-		}
-		data = append(data, entry)
+		data = append(data, s.buildRoutedModelEntry(m, created, isDemo, seenExactLower))
 	}
 	body["data"] = data
+}
+
+func shouldUpgradeIdleCatalogEntry(raw any) bool {
+	existingMap, ok := raw.(map[string]any)
+	if !ok {
+		return false
+	}
+	if avail, hasAvail := existingMap["available"].(bool); !hasAvail || avail {
+		return false
+	}
+	return jsonNumberAsInt64(existingMap["provider_count"]) == 0
+}
+
+func jsonNumberAsInt64(v any) int64 {
+	switch n := v.(type) {
+	case json.Number:
+		parsed, err := n.Int64()
+		if err == nil {
+			return parsed
+		}
+		f, err := n.Float64()
+		if err == nil {
+			return int64(f)
+		}
+	case float64:
+		return int64(n)
+	case int64:
+		return n
+	case int:
+		return int64(n)
+	}
+	return 0
+}
+
+func (s *Server) buildRoutedModelEntry(m config.RouterBackendModelConfig, created int64, isDemo bool, seenExactLower map[string]bool) map[string]any {
+	ownedBy := strings.TrimSpace(m.OwnedBy)
+	if ownedBy == "" {
+		ownedBy = "macprovider"
+	}
+	maxOut := s.effectiveRouterMaxOutputTokens(m, isDemo)
+	toolChoice := []string{}
+	if m.Tools {
+		toolChoice = []string{"auto", "none", "required", "named"}
+	}
+	caps := map[string]any{
+		"max_output_tokens": maxOut,
+		"vision":            m.Vision,
+		"reasoning":         m.Reasoning,
+		"tools":             m.Tools,
+		"response_format":   m.ResponseFormat,
+		"tool_choice":       toolChoice,
+	}
+	if m.Reasoning {
+		caps["supported_reasoning_efforts"] = m.EffectiveSupportedReasoningEfforts()
+		caps["reasoning_field"] = m.EffectiveReasoningField()
+	}
+	if m.Tools && m.EffectiveCustomTools() {
+		caps["custom_tools"] = true
+	}
+	ctxWindow := s.effectiveRouterContextWindow(m)
+	if ctxWindow > 0 {
+		caps["context_length"] = ctxWindow
+		caps["max_context_tokens"] = ctxWindow
+	}
+	if m.EHBPEnabled && strings.TrimSpace(m.EHBPUpstreamURL) != "" && s.cfg.Features.EHBP.Enabled {
+		caps["ehbp"] = true
+	}
+	entry := map[string]any{
+		"id":                   m.ID,
+		"object":               "model",
+		"created":              routedModelCreatedAt(m, created),
+		"owned_by":             ownedBy,
+		"available":            true,
+		"routed":               true,
+		"aliases":              routedModelAliases(m, seenExactLower),
+		"max_output_tokens":    maxOut,
+		"supported_parameters": supportedParametersForCapabilities(m.Tools, m.Reasoning, m.ResponseFormat),
+		"capabilities":         caps,
+	}
+	if ctxWindow > 0 {
+		entry["context_length"] = ctxWindow
+		entry["max_context_tokens"] = ctxWindow
+	}
+	return entry
 }
 
 func supportedParametersForCapabilities(tools, reasoning, responseFormat bool) []string {
@@ -794,6 +830,12 @@ func (s *Server) effectiveRouterMaxOutputTokens(m config.RouterBackendModelConfi
 		}
 	} else if m.MaxOutputTokens > 0 {
 		limit = m.MaxOutputTokens
+	} else if s.cfg.RouterBackend.Discovery.Enabled {
+		if s.cfg.RouterBackend.Discovery.DefaultMaxOutputTokens > 0 {
+			limit = s.cfg.RouterBackend.Discovery.DefaultMaxOutputTokens
+		} else {
+			limit = defaultDiscoveryMaxOutputTokens
+		}
 	} else {
 		limit = s.cfg.Limits.MaxOutputTokensForModel(m.ID)
 	}
@@ -1026,6 +1068,7 @@ func buildRoutedRequestPayload(
 	} else if _, ok := rawMap["stream"]; ok {
 		out["stream"] = false
 	}
+	customToolsAllowed := modelCfg.Tools && modelCfg.EffectiveCustomTools()
 	for _, key := range []string{
 		"temperature", "top_p", "stop", "presence_penalty",
 		"frequency_penalty", "seed", "response_format", "tools", "tool_choice",
@@ -1034,21 +1077,49 @@ func buildRoutedRequestPayload(
 		if val, ok := rawMap[key]; ok && !bytes.Equal(bytes.TrimSpace(val), []byte("null")) {
 			var decoded any
 			if err := json.Unmarshal(val, &decoded); err != nil {
-				return nil, fmt.Errorf("invalid %s", key)
+				return nil, &routedClientRequestError{code: "invalid_request", message: fmt.Sprintf("invalid %s", key)}
 			}
 			switch key {
 			case "reasoning_effort":
-				if s, ok := decoded.(string); ok {
-					if norm := config.NormalizeRoutedReasoningEffort(modelCfg, s); norm != "" {
-						decoded = norm
-					}
+				s, ok := decoded.(string)
+				if !ok {
+					return nil, &routedClientRequestError{code: "invalid_request", message: "reasoning_effort must be a string"}
 				}
+				norm, valid := config.NormalizeRoutedReasoningEffort(modelCfg, s)
+				if !valid {
+					return nil, &routedClientRequestError{code: "unsupported_parameter", message: fmt.Sprintf("reasoning_effort %q is not supported", strings.TrimSpace(s))}
+				}
+				decoded = norm
 			case "tools":
-				decoded = normalizeRoutedTools(decoded)
+				normTools, err := validateAndNormalizeRoutedTools(decoded, customToolsAllowed)
+				if err != nil {
+					return nil, err
+				}
+				decoded = normTools
 			case "tool_choice":
-				decoded = normalizeRoutedToolChoice(decoded)
+				normChoice, err := validateAndNormalizeRoutedToolChoice(decoded, customToolsAllowed)
+				if err != nil {
+					return nil, err
+				}
+				decoded = normChoice
 			}
 			out[key] = decoded
+		}
+	}
+	if !customToolsAllowed {
+		if msgs, _ := out["messages"].([]map[string]any); len(msgs) > 0 {
+			for _, msg := range msgs {
+				if tcs, ok := msg["tool_calls"].([]map[string]any); ok {
+					for _, tc := range tcs {
+						if typ, _ := tc["type"].(string); typ == "custom" {
+							return nil, &routedClientRequestError{code: "unsupported_tool_type", message: "custom tool calls are not supported on this route"}
+						}
+						if _, hasCustom := tc["custom"]; hasCustom {
+							return nil, &routedClientRequestError{code: "unsupported_tool_type", message: "custom tool calls are not supported on this route"}
+						}
+					}
+				}
+			}
 		}
 	}
 	return json.Marshal(out)
@@ -1064,15 +1135,31 @@ func (s *Server) effectiveRouterContextWindow(m config.RouterBackendModelConfig)
 	return 32768
 }
 
-func (s *Server) routedModelSupportsCustomTools(model string) bool {
-	if s == nil || !s.cfg.RouterBackend.Enabled || s.routerBackend == nil {
-		return false
+type routedClientRequestError struct {
+	code    string
+	message string
+}
+
+func (e *routedClientRequestError) Error() string {
+	return e.message
+}
+
+func (s *Server) willDispatchRouted(ctx context.Context, r *http.Request, model string) (config.RouterBackendModelConfig, bool, error) {
+	if s == nil || s.routerBackend == nil {
+		return config.RouterBackendModelConfig{}, false, nil
 	}
-	m, ok := s.routerBackend.matchModel(model)
-	if !ok {
-		return false
+	modelCfg, isRouted := s.routerBackend.matchModel(model)
+	if !isRouted || (modelCfg.AllowSpillover && r != nil && hasNonEmptyHeaderValue(r.Header, poolSelectHeader)) {
+		return config.RouterBackendModelConfig{}, false, nil
 	}
-	return m.EffectiveCustomTools()
+	coordServes, poolErr := s.coordinatorServesModel(ctx, model)
+	if poolErr != nil {
+		return config.RouterBackendModelConfig{}, false, poolErr
+	}
+	if coordServes {
+		return modelCfg, false, nil
+	}
+	return modelCfg, true, nil
 }
 
 func routedModelCreatedAt(m config.RouterBackendModelConfig, fallback int64) int64 {
@@ -1082,19 +1169,19 @@ func routedModelCreatedAt(m config.RouterBackendModelConfig, fallback int64) int
 	if ts := config.DefaultCatalogCreatedAt(m.ID, m.UpstreamID); ts > 0 {
 		return ts
 	}
-	if ts := lookupOpenRouterListingCreatedAt(m.ID, m.UpstreamID); ts > 0 {
-		return ts
-	}
 	if fallback > 0 {
 		return fallback
 	}
 	return time.Now().UTC().Unix()
 }
 
-func normalizeRoutedTools(raw any) any {
+func validateAndNormalizeRoutedTools(raw any, customAllowed bool) (any, error) {
 	items, ok := raw.([]any)
-	if !ok || len(items) == 0 {
-		return raw
+	if !ok {
+		return nil, &routedClientRequestError{code: "invalid_tools", message: "tools must be an array"}
+	}
+	if len(items) == 0 {
+		return raw, nil
 	}
 	out := make([]any, len(items))
 	changed := false
@@ -1109,88 +1196,174 @@ func normalizeRoutedTools(raw any) any {
 			out[i] = item
 			continue
 		}
-		out[i] = normalizeRoutedCustomToolEntry(tool)
+		if !customAllowed {
+			return nil, &routedClientRequestError{code: "unsupported_tool_type", message: "custom tools are not supported on this route"}
+		}
+		cleanCustom, err := normalizeAndValidateRoutedCustomToolEntry(tool)
+		if err != nil {
+			return nil, err
+		}
+		out[i] = cleanCustom
 		changed = true
 	}
 	if !changed {
-		return raw
+		return raw, nil
 	}
-	return out
+	return out, nil
 }
 
-func normalizeRoutedCustomToolEntry(tool map[string]any) map[string]any {
-	src, _ := tool["custom"].(map[string]any)
-	if src == nil {
+func normalizeAndValidateRoutedCustomToolEntry(tool map[string]any) (map[string]any, error) {
+	src, hasCustomObj := tool["custom"].(map[string]any)
+	if hasCustomObj {
+		for k := range tool {
+			if k != "type" && k != "custom" {
+				return nil, &routedClientRequestError{code: "invalid_tools", message: fmt.Sprintf("custom tool has unexpected top-level field %q", k)}
+			}
+		}
+	} else if _, rawCustomPresent := tool["custom"]; rawCustomPresent {
+		return nil, &routedClientRequestError{code: "invalid_tools", message: "tool.custom must be an object"}
+	} else {
 		src = tool
 	}
-	custom := make(map[string]any, 3)
-	if name, ok := src["name"].(string); ok {
-		custom["name"] = name
+	for k := range src {
+		if hasCustomObj && k != "name" && k != "description" && k != "format" {
+			return nil, &routedClientRequestError{code: "invalid_tools", message: fmt.Sprintf("custom tool has unsupported field %q", k)}
+		}
+		if !hasCustomObj && k != "type" && k != "name" && k != "description" && k != "format" {
+			return nil, &routedClientRequestError{code: "invalid_tools", message: fmt.Sprintf("custom tool has unsupported field %q", k)}
+		}
 	}
-	if desc, ok := src["description"].(string); ok && desc != "" {
-		custom["description"] = desc
+	name, _ := src["name"].(string)
+	if strings.TrimSpace(name) == "" {
+		return nil, &routedClientRequestError{code: "invalid_tools", message: "custom tool name is required"}
+	}
+	custom := map[string]any{"name": name}
+	if rawDesc, hasDesc := src["description"]; hasDesc && rawDesc != nil {
+		desc, ok := rawDesc.(string)
+		if !ok {
+			return nil, &routedClientRequestError{code: "invalid_tools", message: "custom tool description must be a string"}
+		}
+		if desc != "" {
+			custom["description"] = desc
+		}
 	}
 	if rawFmt, hasFmt := src["format"]; hasFmt && rawFmt != nil {
-		custom["format"] = normalizeRoutedCustomToolFormat(rawFmt)
+		cleanFmt, err := normalizeAndValidateCustomToolFormat(rawFmt)
+		if err != nil {
+			return nil, err
+		}
+		custom["format"] = cleanFmt
 	}
 	return map[string]any{
 		"type":   "custom",
 		"custom": custom,
-	}
+	}, nil
 }
 
-func normalizeRoutedCustomToolFormat(raw any) any {
+func normalizeAndValidateCustomToolFormat(raw any) (map[string]any, error) {
+	if raw == nil {
+		return nil, nil
+	}
 	fmtMap, ok := raw.(map[string]any)
 	if !ok || len(fmtMap) == 0 {
-		return raw
+		return nil, &routedClientRequestError{code: "invalid_tools", message: "custom tool format must be a non-empty object"}
 	}
 	typ, _ := fmtMap["type"].(string)
 	switch typ {
 	case "text":
-		return map[string]any{"type": "text"}
+		for k := range fmtMap {
+			if k != "type" {
+				return nil, &routedClientRequestError{code: "invalid_tools", message: fmt.Sprintf("text format does not support field %q", k)}
+			}
+		}
+		return map[string]any{"type": "text"}, nil
 	case "grammar":
 		src := fmtMap
-		if nested, hasNested := fmtMap["grammar"].(map[string]any); hasNested {
+		isNested := false
+		if rawNested, hasNested := fmtMap["grammar"]; hasNested {
+			for k := range fmtMap {
+				if k != "type" && k != "grammar" {
+					return nil, &routedClientRequestError{code: "invalid_tools", message: fmt.Sprintf("grammar format does not support field %q alongside grammar", k)}
+				}
+			}
+			nested, ok := rawNested.(map[string]any)
+			if !ok {
+				return nil, &routedClientRequestError{code: "invalid_tools", message: "custom tool grammar must be an object"}
+			}
 			src = nested
+			isNested = true
+		} else {
+			for k := range fmtMap {
+				if k != "type" && k != "syntax" && k != "definition" {
+					return nil, &routedClientRequestError{code: "invalid_tools", message: fmt.Sprintf("grammar format does not support field %q", k)}
+				}
+			}
 		}
-		grammar := map[string]any{}
-		if syntax, hasSyntax := src["syntax"].(string); hasSyntax && syntax != "" {
-			grammar["syntax"] = syntax
+		syntax, _ := src["syntax"].(string)
+		definition, defOK := src["definition"].(string)
+		if (syntax != "regex" && syntax != "lark") || !defOK || definition == "" {
+			return nil, &routedClientRequestError{code: "invalid_tools", message: "custom tool grammar requires syntax (regex or lark) and non-empty definition"}
 		}
-		if def, hasDef := src["definition"].(string); hasDef {
-			grammar["definition"] = def
-		}
-		if len(grammar) == 0 {
-			return raw
+		for k := range src {
+			if k != "syntax" && k != "definition" && (isNested || k != "type") {
+				return nil, &routedClientRequestError{code: "invalid_tools", message: fmt.Sprintf("custom tool grammar has unsupported field %q", k)}
+			}
 		}
 		return map[string]any{
-			"type":    "grammar",
-			"grammar": grammar,
-		}
+			"type": "grammar",
+			"grammar": map[string]any{
+				"syntax":     syntax,
+				"definition": definition,
+			},
+		}, nil
 	default:
-		return raw
+		return nil, &routedClientRequestError{code: "invalid_tools", message: fmt.Sprintf("unsupported custom tool format type %q", typ)}
 	}
 }
 
-func normalizeRoutedToolChoice(raw any) any {
+func validateAndNormalizeRoutedToolChoice(raw any, customAllowed bool) (any, error) {
 	m, ok := raw.(map[string]any)
 	if !ok {
-		return raw
+		return raw, nil
 	}
 	if typ, _ := m["type"].(string); typ != "custom" {
-		return raw
+		return raw, nil
 	}
-	if _, hasCustom := m["custom"].(map[string]any); hasCustom {
-		return raw
+	if !customAllowed {
+		return nil, &routedClientRequestError{code: "unsupported_tool_type", message: "custom tool_choice is not supported on this route"}
 	}
-	name, _ := m["name"].(string)
+	var name string
+	if rawCustom, hasCustom := m["custom"]; hasCustom {
+		for k := range m {
+			if k != "type" && k != "custom" {
+				return nil, &routedClientRequestError{code: "invalid_tool_choice", message: fmt.Sprintf("custom tool_choice has unexpected field %q", k)}
+			}
+		}
+		cm, ok := rawCustom.(map[string]any)
+		if !ok {
+			return nil, &routedClientRequestError{code: "invalid_tool_choice", message: "tool_choice.custom must be an object"}
+		}
+		for k := range cm {
+			if k != "name" {
+				return nil, &routedClientRequestError{code: "invalid_tool_choice", message: fmt.Sprintf("tool_choice.custom has unsupported field %q", k)}
+			}
+		}
+		name, _ = cm["name"].(string)
+	} else {
+		for k := range m {
+			if k != "type" && k != "name" {
+				return nil, &routedClientRequestError{code: "invalid_tool_choice", message: fmt.Sprintf("custom tool_choice has unsupported field %q", k)}
+			}
+		}
+		name, _ = m["name"].(string)
+	}
 	if strings.TrimSpace(name) == "" {
-		return raw
+		return nil, &routedClientRequestError{code: "invalid_tool_choice", message: "custom tool_choice name is required"}
 	}
 	return map[string]any{
 		"type":   "custom",
 		"custom": map[string]any{"name": name},
-	}
+	}, nil
 }
 
 type routedVisionBudget struct {
@@ -1860,6 +2033,12 @@ func (s *Server) dispatchRoutedChat(
 		if errors.Is(err, errRoutedUnsupportedMedia) {
 			demand.markGatewayFailure(http.StatusBadRequest, "unsupported_media")
 			writeError(w, http.StatusBadRequest, "invalid_request_error", "unsupported_media", err.Error())
+			return true
+		}
+		var reqErr *routedClientRequestError
+		if errors.As(err, &reqErr) {
+			demand.markGatewayFailure(http.StatusBadRequest, reqErr.code)
+			writeError(w, http.StatusBadRequest, "invalid_request_error", reqErr.code, reqErr.message)
 			return true
 		}
 		demand.markGatewayFailure(http.StatusBadRequest, "invalid_request")

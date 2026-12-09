@@ -176,10 +176,14 @@
         "coordinator.sqlite:request_log"
       ],
       "owner_files": [
+        "gateway/internal/config/model_catalog.go",
         "gateway/internal/router/server.go",
+        "gateway/internal/router/disclosure.go",
         "gateway/internal/router/chat_proxy.go",
         "gateway/internal/router/ehbp.go",
         "gateway/internal/router/router_backend.go",
+        "gateway/internal/router/router_discovery.go",
+        "gateway/internal/router/router_snapshot.go",
         "gateway/internal/router/responses.go",
         "gateway/internal/router/anthropic_messages.go",
         "gateway/internal/router/upstream_error_sanitize.go",
@@ -188,6 +192,8 @@
         "gateway/internal/router/stream_ordering.go",
         "gateway/internal/router/stream_fsm.go",
         "gateway/cmd/tee-router/main.go",
+        "coordinator/internal/buyer/catalog_models.go",
+        "coordinator/internal/buyer/model_capabilities.go",
         "coordinator/internal/buyer/server.go",
         "coordinator/internal/buyer/ehbp.go",
         "coordinator/internal/buyer/billing_recorder.go",

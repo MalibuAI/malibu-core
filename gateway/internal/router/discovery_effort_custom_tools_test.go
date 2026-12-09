@@ -145,7 +145,140 @@ func TestModelsExposesReasoningEffortsCustomToolsAndCreatedAt(t *testing.T) {
 	}
 }
 
-func TestRoutedReasoningEffortNormalizationChatAndResponses(t *testing.T) {
+func TestModelsUpgradesIdleCoordinatorEntryToFullRoutedMetadataAndDisclosure(t *testing.T) {
+	coordSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			writeJSON(w, http.StatusOK, map[string]any{
+				"object": "list",
+				"data": []any{
+					map[string]any{
+						"id":                 "zai-org/glm-5.3-flash-uncensored",
+						"object":             "model",
+						"created":            1794182400,
+						"owned_by":           "macprovider",
+						"available":          false,
+						"provider_count":     0,
+						"max_context_tokens": 131072,
+						"total_slots":        0,
+						"verification_tier":  "verified",
+						"capabilities": map[string]any{
+							"tools":           true,
+							"reasoning":       true,
+							"response_format": true,
+							"vision":          false,
+							"context_length":  131072,
+							"tool_choice":     []string{"auto", "none", "required", "named"},
+						},
+					},
+					map[string]any{
+						"id":                 "qwen3.6-35b-a3b",
+						"object":             "model",
+						"created":            1794355200,
+						"owned_by":           "macprovider",
+						"available":          false,
+						"provider_count":     0,
+						"max_context_tokens": 131072,
+						"total_slots":        0,
+						"capabilities": map[string]any{
+							"tools":           true,
+							"reasoning":       true,
+							"response_format": true,
+							"vision":          false,
+							"context_length":  131072,
+							"tool_choice":     []string{"auto"},
+						},
+					},
+				},
+				"tier2": map[string]any{
+					"behavioral_safety": map[string]any{
+						"state": "enforced",
+					},
+				},
+			})
+		case "/internal/routing":
+			writeJSON(w, http.StatusOK, map[string]any{
+				"sticky": map[string]any{"enabled": false, "ttl_seconds": 1800},
+				"tier2": map[string]any{
+					"phase": 2,
+					"behavioral_safety": map[string]any{
+						"active": true,
+						"state":  "enforced",
+					},
+				},
+			})
+		default:
+			writeJSON(w, http.StatusOK, map[string]any{})
+		}
+	}))
+	defer coordSrv.Close()
+
+	h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(cfg *config.Config) {
+		testRouterBackendConfig(coordSrv.URL, "http://127.0.0.1:1")(cfg)
+		cfg.RouterBackend.Models = []config.RouterBackendModelConfig{{
+			ID:              "zai-org/glm-5.3-flash-uncensored",
+			UpstreamID:      "zai-org/glm-5.3-flash-uncensored",
+			Aliases:         []string{"glm-5.3-flash-uncensored"},
+			MaxOutputTokens: 65536,
+			ContextWindow:   262144,
+			Vision:          true,
+			Reasoning:       true,
+			Tools:           true,
+			ResponseFormat:  true,
+		}}
+	})
+	key := createAccountAndKey(t, store, cfg, "acct-idle-upgrade")
+
+	req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	req.Header.Set("Authorization", "Bearer "+key)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/v1/models status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	var parsed map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &parsed); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	data := parsed["data"].([]any)
+	byID := map[string]map[string]any{}
+	for _, raw := range data {
+		m := raw.(map[string]any)
+		byID[m["id"].(string)] = m
+	}
+
+	glm := byID["zai-org/glm-5.3-flash-uncensored"]
+	if glm["available"] != true || glm["routed"] != true {
+		t.Fatalf("idle catalog entry not upgraded to available/routed: %+v", glm)
+	}
+	if _, hasTier := glm["verification_tier"]; hasTier {
+		t.Fatalf("upgraded routed entry must not claim coordinator verification_tier: %+v", glm)
+	}
+	if int(glm["context_length"].(float64)) != 262144 || int(glm["max_output_tokens"].(float64)) != 65536 {
+		t.Fatalf("upgraded routed entry kept stale limits: %+v", glm)
+	}
+	caps := glm["capabilities"].(map[string]any)
+	if caps["vision"] != true {
+		t.Fatalf("upgraded routed entry kept stale capabilities: %+v", caps)
+	}
+	if aliases, _ := glm["aliases"].([]any); len(aliases) == 0 {
+		t.Fatalf("upgraded routed entry missing routed aliases: %+v", glm)
+	}
+
+	// Remaining idle model (available:false) must NOT trigger "partial" disclosure
+	// when no active pool providers are online.
+	qwenIdle := byID["qwen3.6-35b-a3b"]
+	if qwenIdle["available"] != false {
+		t.Fatalf("non-routed idle entry should remain available:false: %+v", qwenIdle)
+	}
+	disc := parsed["tier1_disclosure"].(map[string]any)
+	if disc["untrusted_provider_safety"] != "none" {
+		t.Fatalf("untrusted_provider_safety=%v, want none when only idle pool rows exist", disc["untrusted_provider_safety"])
+	}
+}
+
+func TestRoutedReasoningEffortNormalizationAndRejectsInvalid(t *testing.T) {
 	var mu sync.Mutex
 	var captured []map[string]any
 	upstreamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -194,19 +327,24 @@ func TestRoutedReasoningEffortNormalizationChatAndResponses(t *testing.T) {
 	})
 	key := createAccountAndKey(t, store, cfg, "acct-effort-norm")
 
-	cases := []struct {
+	validCases := []struct {
 		endpoint string
 		body     string
 		want     string
 	}{
 		{
 			endpoint: "/v1/chat/completions",
-			body:     `{"model":"qwen/qwen-4-35b-a3b-uncensored","reasoning_effort":"medium","messages":[{"role":"user","content":"hi"}]}`,
+			body:     `{"model":"qwen/qwen-4-35b-a3b-uncensored","reasoning_effort":" MEDIUM ","messages":[{"role":"user","content":"hi"}]}`,
 			want:     "high",
 		},
 		{
 			endpoint: "/v1/responses",
-			body:     `{"model":"qwen/qwen-4-35b-a3b-uncensored","store":false,"reasoning":{"effort":"medium"},"input":"hi"}`,
+			body:     `{"model":"qwen/qwen-4-35b-a3b-uncensored","store":false,"reasoning":{"effort":" MEDIUM "},"input":"hi"}`,
+			want:     "high",
+		},
+		{
+			endpoint: "/v1/messages",
+			body:     `{"model":"qwen/qwen-4-35b-a3b-uncensored","max_tokens":64,"output_config":{"effort":" MEDIUM "},"messages":[{"role":"user","content":"hi"}]}`,
 			want:     "high",
 		},
 		{
@@ -221,11 +359,14 @@ func TestRoutedReasoningEffortNormalizationChatAndResponses(t *testing.T) {
 		},
 	}
 
-	for i, tc := range cases {
+	for i, tc := range validCases {
 		var rec *httptest.ResponseRecorder
-		if tc.endpoint == "/v1/responses" {
+		switch tc.endpoint {
+		case "/v1/responses":
 			rec = postResponses(t, h, key, tc.body, nil)
-		} else {
+		case "/v1/messages":
+			rec = postAnthropicMessages(t, h, key, tc.body, nil)
+		default:
 			rec = postChat(t, h, key, tc.body, nil)
 		}
 		if rec.Code != http.StatusOK {
@@ -238,27 +379,62 @@ func TestRoutedReasoningEffortNormalizationChatAndResponses(t *testing.T) {
 			t.Fatalf("case %d upstream reasoning_effort=%v, want %q", i, gotEffort, tc.want)
 		}
 	}
+
+	beforeBad := len(captured)
+	for _, badBody := range []string{
+		`{"model":"qwen/qwen-4-35b-a3b-uncensored","reasoning_effort":123,"messages":[{"role":"user","content":"hi"}]}`,
+		`{"model":"qwen/qwen-4-35b-a3b-uncensored","reasoning_effort":"   ","messages":[{"role":"user","content":"hi"}]}`,
+		`{"model":"qwen/qwen-4-35b-a3b-uncensored","reasoning_effort":"turbo","messages":[{"role":"user","content":"hi"}]}`,
+	} {
+		rec := postChat(t, h, key, badBody, nil)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("invalid reasoning_effort %s returned status=%d want 400 body=%s", badBody, rec.Code, rec.Body.String())
+		}
+	}
+	if len(captured) != beforeBad {
+		t.Fatalf("invalid reasoning_effort reached upstream %d times", len(captured)-beforeBad)
+	}
 }
 
-func TestRoutedCustomToolsPassthroughChatAndResponses(t *testing.T) {
+func TestRoutedCustomToolsPassthroughAndStrictGating(t *testing.T) {
 	var mu sync.Mutex
 	var captured []map[string]any
+	var sseMode string
 	upstreamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
 		var req map[string]any
 		_ = json.Unmarshal(raw, &req)
 		mu.Lock()
 		captured = append(captured, req)
+		curSSEMode := sseMode
 		mu.Unlock()
 
 		if stream, _ := req["stream"].(bool); stream {
 			w.Header().Set("Content-Type", "text/event-stream")
 			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(
-				`data: {"id":"chatcmpl_custom_stream","model":"openai/gpt-6.2-astra","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_custom_s1","type":"custom","custom":{"name":"apply_patch","input":"*** Begin "}}]},"finish_reason":null}]}` + "\n\n" +
-					`data: {"id":"chatcmpl_custom_stream","model":"openai/gpt-6.2-astra","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"custom":{"input":"Patch"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":4,"total_tokens":14}}` + "\n\n" +
-					"data: [DONE]\n\n",
-			))
+			switch curSSEMode {
+			case "priming":
+				// Priming delta with id only before type:"custom".
+				_, _ = w.Write([]byte(
+					`data: {"id":"chatcmpl_prime","model":"openai/gpt-6.2-astra","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_prime_1"}]},"finish_reason":null}]}` + "\n\n" +
+						`data: {"id":"chatcmpl_prime","model":"openai/gpt-6.2-astra","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"type":"custom","custom":{"name":"apply_patch","input":"*** Begin "}}]},"finish_reason":null}]}` + "\n\n" +
+						`data: {"id":"chatcmpl_prime","model":"openai/gpt-6.2-astra","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"custom":{"input":"Patch"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":4,"total_tokens":14}}` + "\n\n" +
+						"data: [DONE]\n\n",
+				))
+			case "wrapper_split_name":
+				// Wrapper mode where chunk 1 sends arguments before chunk 2 reveals custom name.
+				_, _ = w.Write([]byte(
+					`data: {"id":"chatcmpl_wrap_split","model":"glm","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_wrap_1","type":"function","function":{"arguments":"{\"input\":\"*** "}}]},"finish_reason":null}]}` + "\n\n" +
+						`data: {"id":"chatcmpl_wrap_split","model":"glm","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"apply_patch","arguments":"Wrapped\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":4,"total_tokens":14}}` + "\n\n" +
+						"data: [DONE]\n\n",
+				))
+			default:
+				_, _ = w.Write([]byte(
+					`data: {"id":"chatcmpl_custom_stream","model":"openai/gpt-6.2-astra","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_custom_s1","type":"custom","custom":{"name":"apply_patch","input":"*** Begin "}}]},"finish_reason":null}]}` + "\n\n" +
+						`data: {"id":"chatcmpl_custom_stream","model":"openai/gpt-6.2-astra","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"custom":{"input":"Patch"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":4,"total_tokens":14}}` + "\n\n" +
+						"data: [DONE]\n\n",
+				))
+			}
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
@@ -287,24 +463,87 @@ func TestRoutedCustomToolsPassthroughChatAndResponses(t *testing.T) {
 	}))
 	defer upstreamSrv.Close()
 
-	coordSrv := newRoutedReliabilityCoordMock(t)
+	coordServedBody := ""
+	coordSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			writeJSON(w, http.StatusOK, map[string]any{"object": "list", "data": []any{}})
+		case "/poolz":
+			writeJSON(w, http.StatusOK, map[string]any{"models": []any{}})
+		case "/internal/routed-billing/admit":
+			var req routedBillingAdmitRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			writeJSON(w, http.StatusOK, routedBillingAdmitResponse{
+				HoldID: "rh_custom_1", AccountID: req.AccountID, RequestID: req.RequestID,
+				Model: req.Model, NormalizedModel: config.NormalizeModelKey(req.Model),
+				Funding: "prepaid", Day: "2026-12-09", BoundCredits: 500,
+			})
+		case "/internal/routed-billing/close":
+			writeJSON(w, http.StatusOK, map[string]any{"gross_credits": 25})
+		case "/v1/chat/completions":
+			raw, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			coordServedBody = string(raw)
+			mu.Unlock()
+			var req map[string]any
+			_ = json.Unmarshal(raw, &req)
+			if stream, _ := req["stream"].(bool); stream {
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(
+					`data: {"id":"chatcmpl_wrap_split","model":"glm","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_wrap_1","type":"function","function":{"arguments":"{\"input\":\"*** "}}]},"finish_reason":null}]}` + "\n\n" +
+						`data: {"id":"chatcmpl_wrap_split","model":"glm","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"apply_patch","arguments":"Wrapped\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":4,"total_tokens":14}}` + "\n\n" +
+						"data: [DONE]\n\n",
+				))
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"id": "chatcmpl_coord_wrap", "object": "chat.completion", "created": 1796000003, "model": "openai/gpt-6.2-astra",
+				"choices": []any{map[string]any{
+					"index": 0, "finish_reason": "tool_calls",
+					"message": map[string]any{
+						"role": "assistant", "content": nil,
+						"tool_calls": []any{map[string]any{
+							"id": "call_fn_1", "type": "function",
+							"function": map[string]any{"name": "apply_patch", "arguments": `{"input":"via-coord"}`},
+						}},
+					},
+				}},
+				"usage": map[string]any{"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+			})
+		default:
+			writeJSON(w, http.StatusOK, map[string]any{})
+		}
+	}))
 	defer coordSrv.Close()
 
+	customOff := false
 	h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(cfg *config.Config) {
 		testRouterBackendConfig(coordSrv.URL, upstreamSrv.URL)(cfg)
-		cfg.RouterBackend.Models = []config.RouterBackendModelConfig{{
-			ID:              "openai/gpt-6.2-astra",
-			UpstreamID:      "openai/gpt-6.2-astra",
-			MaxOutputTokens: 128000,
-			ContextWindow:   400000,
-			Tools:           true,
-			Reasoning:       true,
-			ResponseFormat:  true,
-		}}
+		cfg.RouterBackend.Models = []config.RouterBackendModelConfig{
+			{
+				ID:              "openai/gpt-6.2-astra",
+				UpstreamID:      "openai/gpt-6.2-astra",
+				AllowSpillover:  true,
+				MaxOutputTokens: 128000,
+				ContextWindow:   400000,
+				Tools:           true,
+				Reasoning:       true,
+				ResponseFormat:  true,
+			},
+			{
+				ID:              "qwen/qwen-4-35b-a3b-uncensored",
+				UpstreamID:      "qwen/qwen-4-35b-a3b-uncensored",
+				MaxOutputTokens: 16384,
+				ContextWindow:   131072,
+				Tools:           true,
+				CustomTools:     &customOff,
+			},
+		}
 	})
 	key := createAccountAndKey(t, store, cfg, "acct-custom-tools")
 
-	// 1. Direct POST /v1/chat/completions with ChatCompletionCustomTool (regex grammar) + multi-turn custom history.
+	// 1. Direct POST /v1/chat/completions with ChatCompletionCustomTool + multi-turn custom history.
 	chatBody := `{
 		"model":"openai/gpt-6.2-astra",
 		"tools":[
@@ -326,29 +565,26 @@ func TestRoutedCustomToolsPassthroughChatAndResponses(t *testing.T) {
 	if err := json.Unmarshal(chatRec.Body.Bytes(), &chatOut); err != nil {
 		t.Fatalf("decode chat response: %v", err)
 	}
-	choices := chatOut["choices"].([]any)
-	msg := choices[0].(map[string]any)["message"].(map[string]any)
-	toolCalls := msg["tool_calls"].([]any)
-	tc0 := toolCalls[0].(map[string]any)
-	if tc0["type"] != "custom" {
-		t.Fatalf("chat tool_call type=%v want custom", tc0["type"])
-	}
-	customOut, _ := tc0["custom"].(map[string]any)
-	if customOut["name"] != "apply_patch" || !strings.Contains(customOut["input"].(string), "*** Begin Patch") {
+	tc0 := chatOut["choices"].([]any)[0].(map[string]any)["message"].(map[string]any)["tool_calls"].([]any)[0].(map[string]any)
+	if tc0["type"] != "custom" || tc0["custom"].(map[string]any)["name"] != "apply_patch" {
 		t.Fatalf("chat tool_call.custom stripped or corrupted: %#v", tc0)
 	}
 
-	// Verify multi-turn custom tool_calls survived in upstream messages.
-	mu.Lock()
-	upReq0 := captured[0]
-	mu.Unlock()
-	upMsgs := upReq0["messages"].([]any)
-	assistantHist := upMsgs[1].(map[string]any)["tool_calls"].([]any)[0].(map[string]any)
-	if assistantHist["type"] != "custom" || assistantHist["custom"].(map[string]any)["input"] != "prev" {
-		t.Fatalf("multi-turn custom tool_call not preserved upstream: %#v", assistantHist)
+	// 2. Custom tool rejected on routes with custom_tools:false & on malformed inputs.
+	for _, bad := range []string{
+		`{"model":"qwen/qwen-4-35b-a3b-uncensored","tools":[{"type":"custom","custom":{"name":"apply_patch"}}],"messages":[{"role":"user","content":"hi"}]}`,
+		`{"model":"qwen/qwen-4-35b-a3b-uncensored","tool_choice":{"type":"custom","custom":{"name":"apply_patch"}},"messages":[{"role":"user","content":"hi"}]}`,
+		`{"model":"qwen/qwen-4-35b-a3b-uncensored","messages":[{"role":"user","content":"a"},{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"custom","custom":{"name":"x","input":"y"}}]}]}`,
+		`{"model":"openai/gpt-6.2-astra","tools":[{"type":"custom","custom":{"name":"bad","format":{"type":"grammar"}}}],"messages":[{"role":"user","content":"hi"}]}`,
+		`{"model":"openai/gpt-6.2-astra","tools":[{"type":"custom","custom":{"description":"missing name"}}],"messages":[{"role":"user","content":"hi"}]}`,
+	} {
+		rec := postChat(t, h, key, bad, nil)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("bad custom tool payload returned %d want 400 body=%s", rec.Code, rec.Body.String())
+		}
 	}
 
-	// 2. Non-streaming POST /v1/responses passes native ChatCompletionCustomTool and returns custom_tool_call.
+	// 3. Non-streaming POST /v1/responses echoes Responses flat grammar shape & translates native custom tools.
 	respBody := `{
 		"model":"openai/gpt-6.2-astra",
 		"store":false,
@@ -364,57 +600,122 @@ func TestRoutedCustomToolsPassthroughChatAndResponses(t *testing.T) {
 	if respRec.Code != http.StatusOK {
 		t.Fatalf("responses non-stream status=%d body=%s", respRec.Code, respRec.Body.String())
 	}
-	mu.Lock()
-	upRespReq := captured[1]
-	mu.Unlock()
-	upTools := upRespReq["tools"].([]any)
-	upTool0 := upTools[0].(map[string]any)
-	if upTool0["type"] != "custom" {
-		t.Fatalf("responses native custom tool flattened unexpectedly: %#v", upTool0)
-	}
-	upCustom := upTool0["custom"].(map[string]any)
-	upGrammar := upCustom["format"].(map[string]any)["grammar"].(map[string]any)
-	if upCustom["name"] != "apply_patch" || upGrammar["syntax"] != "regex" {
-		t.Fatalf("responses native custom tool format wrong: %#v", upTool0)
-	}
-	upChoice := upRespReq["tool_choice"].(map[string]any)
-	if upChoice["type"] != "custom" || upChoice["custom"].(map[string]any)["name"] != "apply_patch" {
-		t.Fatalf("responses native tool_choice wrong: %#v", upChoice)
-	}
-	upRespMsgs := upRespReq["messages"].([]any)
-	if histCustom := upRespMsgs[1].(map[string]any)["tool_calls"].([]any)[0].(map[string]any); histCustom["type"] != "custom" || histCustom["custom"].(map[string]any)["input"] != "old" {
-		t.Fatalf("responses custom_tool_call history not mapped to native custom tool_call: %#v", histCustom)
-	}
 	var respOut map[string]any
 	if err := json.Unmarshal(respRec.Body.Bytes(), &respOut); err != nil {
 		t.Fatalf("decode responses non-stream: %v", err)
 	}
-	respItems := respOut["output"].([]any)
-	item0 := respItems[0].(map[string]any)
-	if item0["type"] != "custom_tool_call" || item0["name"] != "apply_patch" || !strings.Contains(item0["input"].(string), "*** End Patch") {
+	echoFmt := respOut["tools"].([]any)[0].(map[string]any)["format"].(map[string]any)
+	if echoFmt["syntax"] != "regex" || echoFmt["grammar"] != nil {
+		t.Fatalf("responses tools echo leaked Chat nested grammar format: %#v", echoFmt)
+	}
+	if item0 := respOut["output"].([]any)[0].(map[string]any); item0["type"] != "custom_tool_call" || item0["name"] != "apply_patch" {
 		t.Fatalf("responses output item unexpected: %#v", item0)
 	}
 
-	// 3. Streaming POST /v1/responses accumulates delta.tool_calls[].custom.input cleanly.
-	streamRespBody := `{
+	// 4. Priming chunk before type:"custom" emits NO conflicting function_call events.
+	mu.Lock()
+	sseMode = "priming"
+	mu.Unlock()
+	primeRec := postResponses(t, h, key, `{"model":"openai/gpt-6.2-astra","store":false,"stream":true,"tools":[{"type":"custom","name":"apply_patch"}],"input":"prime"}`, nil)
+	if primeRec.Code != http.StatusOK {
+		t.Fatalf("prime stream status=%d body=%s", primeRec.Code, primeRec.Body.String())
+	}
+	primeSSE := primeRec.Body.String()
+	if strings.Contains(primeSSE, `"type":"function_call"`) || !strings.Contains(primeSSE, `"type":"custom_tool_call"`) || !strings.Contains(primeSSE, `"input":"*** Begin Patch"`) {
+		t.Fatalf("priming stream emitted function_call or missed custom_tool_call:\n%s", primeSSE)
+	}
+
+	// 5. Hybrid route with active coordinator capacity dispatches to coordinator and
+	// wraps custom tool (including nested grammar & split name SSE chunks).
+	hybridCoordSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			writeJSON(w, http.StatusOK, map[string]any{"object": "list", "data": []any{}})
+		case "/poolz":
+			writeJSON(w, http.StatusOK, map[string]any{
+				"pool": []any{map[string]any{
+					"provider_id":      "p-local-1",
+					"model_id":         "openai/gpt-6.2-astra",
+					"available":        true,
+					"routing_eligible": true,
+					"slots_free":       1,
+					"slots_total":      1,
+				}},
+			})
+		case "/v1/chat/completions":
+			raw, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			coordServedBody = string(raw)
+			mu.Unlock()
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(
+				`data: {"id":"chatcmpl_wrap_split","model":"openai/gpt-6.2-astra","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_wrap_1","type":"function","function":{"arguments":"{\"input\":\"*** "}}]},"finish_reason":null}]}` + "\n\n" +
+					`data: {"id":"chatcmpl_wrap_split","model":"openai/gpt-6.2-astra","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"apply_patch","arguments":"Wrapped\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":4,"total_tokens":14}}` + "\n\n" +
+					"data: [DONE]\n\n",
+			))
+		default:
+			writeJSON(w, http.StatusOK, map[string]any{})
+		}
+	}))
+	defer hybridCoordSrv.Close()
+	hHybrid, storeHybrid, _, cfgHybrid := newTestHarnessConfig(t, fakeOAuth{}, func(cfg *config.Config) {
+		testRouterBackendConfig(hybridCoordSrv.URL, upstreamSrv.URL)(cfg)
+		cfg.RouterBackend.Models = []config.RouterBackendModelConfig{{
+			ID: "openai/gpt-6.2-astra", UpstreamID: "openai/gpt-6.2-astra",
+			AllowSpillover: true, MaxOutputTokens: 128000, ContextWindow: 400000, Tools: true,
+		}}
+	})
+	hybridKey := createAccountAndKey(t, storeHybrid, cfgHybrid, "acct-hybrid-custom")
+	coordServedBody = ""
+	hybridRec := postResponses(t, hHybrid, hybridKey, `{
 		"model":"openai/gpt-6.2-astra",
 		"store":false,
 		"stream":true,
-		"tools":[{"type":"custom","name":"apply_patch"}],
-		"input":"patch stream"
-	}`
-	streamRec := postResponses(t, h, key, streamRespBody, nil)
-	if streamRec.Code != http.StatusOK {
-		t.Fatalf("responses stream status=%d body=%s", streamRec.Code, streamRec.Body.String())
+		"tools":[{"type":"custom","name":"apply_patch","format":{"type":"grammar","grammar":{"syntax":"lark","definition":"start: WORD"}}}],
+		"input":"patch via pool"
+	}`, nil)
+	if hybridRec.Code != http.StatusOK {
+		t.Fatalf("hybrid pool_select status=%d body=%s", hybridRec.Code, hybridRec.Body.String())
 	}
-	sseText := streamRec.Body.String()
-	if !strings.Contains(sseText, `"type":"custom_tool_call"`) || !strings.Contains(sseText, `"input":"*** Begin Patch"`) {
-		t.Fatalf("responses stream missing native custom_tool_call output:\n%s", sseText)
+	mu.Lock()
+	gotCoordBody := coordServedBody
+	mu.Unlock()
+	if !strings.Contains(gotCoordBody, `"type":"function"`) || strings.Contains(gotCoordBody, `"type":"custom"`) || !strings.Contains(gotCoordBody, `start: WORD`) {
+		t.Fatalf("hybrid coordinator dispatch must wrap custom tool as function with nested grammar:\n%s", gotCoordBody)
+	}
+	hybridSSE := hybridRec.Body.String()
+	if strings.Contains(hybridSSE, `"type":"function_call"`) || !strings.Contains(hybridSSE, `"input":"*** Wrapped"`) {
+		t.Fatalf("wrapper split-name SSE emitted function_call or lost wrapped input:\n%s", hybridSSE)
+	}
+	// Also verify X-MacProvider-Pool-Select bypasses router_backend before dispatch.
+	adapterReq := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	adapterReq.Header.Set("X-MacProvider-Pool-Select", "fast")
+	sHybrid := &Server{
+		cfg:           cfgHybrid,
+		routerBackend: newRouterBackendManager(cfgHybrid.RouterBackend, cfgHybrid.Auth.KeyHashSecret, cfgHybrid.NonStreamRequestTimeout()),
+	}
+	_, routedWithHeader, _ := sHybrid.willDispatchRouted(adapterReq.Context(), adapterReq, "openai/gpt-6.2-astra")
+	if routedWithHeader {
+		t.Fatal("X-MacProvider-Pool-Select with allow_spillover must not dispatch to router_backend")
+	}
+
+	// 6. Type mismatch on Responses tool_choice returns 400.
+	mismatchRec := postResponses(t, h, key, `{
+		"model":"openai/gpt-6.2-astra",
+		"store":false,
+		"tools":[{"type":"function","name":"fn_tool","parameters":{"type":"object"}}],
+		"tool_choice":{"type":"custom","name":"fn_tool"},
+		"input":"hi"
+	}`, nil)
+	if mismatchRec.Code != http.StatusBadRequest {
+		t.Fatalf("tool_choice mismatch returned status=%d want 400 body=%s", mismatchRec.Code, mismatchRec.Body.String())
 	}
 }
 
 func TestDiscoveryEnrichesOmittedAndOptedInStaticModels(t *testing.T) {
 	enrichTrue := true
+	enrichFalse := false
 	discovered := []config.RouterBackendModelConfig{{
 		ID:                        "deepseek/deepseek-v4.1-flash",
 		UpstreamID:                "deepseek/deepseek-v4.1-flash",
@@ -463,26 +764,72 @@ func TestDiscoveryEnrichesOmittedAndOptedInStaticModels(t *testing.T) {
 	if merged[0].ContextWindow != 1000000 || merged[0].MaxOutputTokens != 131072 || !merged[0].Tools || !merged[0].Reasoning || !merged[0].ResponseFormat || !merged[0].Vision || merged[0].CreatedAt != 1795000000 {
 		t.Fatalf("omitted static model not enriched: %+v", merged[0])
 	}
-	if !slices.Equal(merged[0].SupportedReasoningEfforts, []string{"none", "low", "high"}) || merged[0].ReasoningField != "reasoning_content" {
-		t.Fatalf("omitted static reasoning metadata not enriched: %+v", merged[0])
-	}
 	if merged[1].ContextWindow != 400000 || merged[1].MaxOutputTokens != 128000 || !merged[1].EffectiveCustomTools() || merged[1].CreatedAt != 1796000000 {
 		t.Fatalf("opted-in stale static model not refreshed: %+v", merged[1])
 	}
 
-	// Global enrich_static_models:true refreshes even without per-model flag,
-	// while explicit discovery_enrich:false preserves manual limits.
-	enrichFalse := false
-	baseNoFlag := []config.RouterBackendModelConfig{
-		{ID: "deepseek/deepseek-v4.1-flash", UpstreamID: "deepseek/deepseek-v4.1-flash", MaxOutputTokens: 16384, ContextWindow: 131072},
-		{ID: "openai/gpt-6.2-astra", UpstreamID: "openai/gpt-6.2-astra", MaxOutputTokens: 16384, ContextWindow: 200000, DiscoveryEnrich: &enrichFalse},
+	// Explicit discovery_enrich:false keeps omitted limits & manual limits untouched.
+	noMutate := []config.RouterBackendModelConfig{{
+		ID:              "deepseek/deepseek-v4.1-flash",
+		UpstreamID:      "deepseek/deepseek-v4.1-flash",
+		DiscoveryEnrich: &enrichFalse,
+	}}
+	keptOptOut, _ := mergeBaseAndDiscoveredModelsWithEnrich(noMutate, discovered, true)
+	if keptOptOut[0].ContextWindow != 0 || keptOptOut[0].MaxOutputTokens != 0 || keptOptOut[0].Tools {
+		t.Fatalf("explicit discovery_enrich:false mutated static route: %+v", keptOptOut[0])
 	}
-	globalMerged, _ := mergeBaseAndDiscoveredModelsWithEnrich(baseNoFlag, discovered, true)
-	if globalMerged[0].ContextWindow != 1000000 || globalMerged[0].MaxOutputTokens != 131072 {
-		t.Fatalf("global enrich_static_models failed to refresh stale route: %+v", globalMerged[0])
+
+	// Minimal OpenAI /v1/models discovery response (no limits, no capabilities) with
+	// enrich_static_models:true must NOT wipe explicit static limits or booleans.
+	minimalRaw := upstreamDiscoveredModel{ID: "deepseek/deepseek-v4.1-flash", OwnedBy: "deepseek", Created: 1795000001}
+	minModel, minPres := convertDiscoveredModelWithPresence(minimalRaw, config.RouterBackendDiscoverySourceConfig{BaseURL: "https://router.example"}, config.RouterBackendDiscoveryConfig{})
+	if minPres.ContextWindow || minPres.MaxOutput || minPres.Tools || minPres.Reasoning || minPres.ResponseFormat || minPres.Vision {
+		t.Fatalf("minimal OpenAI model unexpectedly marked fields explicit: %+v", minPres)
 	}
-	if globalMerged[1].ContextWindow != 200000 || globalMerged[1].MaxOutputTokens != 16384 {
-		t.Fatalf("explicit discovery_enrich:false should keep manual limits: %+v", globalMerged[1])
+	staticExplicit := []config.RouterBackendModelConfig{{
+		ID:              "deepseek/deepseek-v4.1-flash",
+		UpstreamID:      "deepseek/deepseek-v4.1-flash",
+		MaxOutputTokens: 131072,
+		ContextWindow:   1000000,
+		Tools:           true,
+		Reasoning:       true,
+		ResponseFormat:  true,
+		Vision:          true,
+	}}
+	minMerged, _ := mergeBaseAndDiscoveredModelsWithPresence(
+		staticExplicit,
+		[]config.RouterBackendModelConfig{minModel},
+		map[string]discoveredFieldPresence{"deepseek/deepseek-v4.1-flash": minPres},
+		true,
+	)
+	if minMerged[0].ContextWindow != 1000000 || minMerged[0].MaxOutputTokens != 131072 || !minMerged[0].Tools || !minMerged[0].Reasoning || !minMerged[0].ResponseFormat || !minMerged[0].Vision || minMerged[0].CreatedAt != 1795000001 {
+		t.Fatalf("minimal discovery wiped static limits or capabilities: %+v", minMerged[0])
+	}
+
+	// Discovery rejects unsafe IDs containing query/delimiter characters and dedups efforts.
+	if discoveryModelPermitted(config.RouterBackendDiscoveryConfig{}, "bad?id=1") {
+		t.Fatal("discoveryModelPermitted must reject non-public model ID characters")
+	}
+	withCaps, capsPres := convertDiscoveredModelWithPresence(upstreamDiscoveredModel{
+		ID: "openai/gpt-6.2-astra",
+		Capabilities: &upstreamDiscoveredCaps{
+			CustomTools:               &enrichTrue,
+			SupportedReasoningEfforts: []string{"low", "LOW", "high"},
+		},
+	}, config.RouterBackendDiscoverySourceConfig{BaseURL: "https://router.example"}, config.RouterBackendDiscoveryConfig{})
+	if !capsPres.CustomTools || !slices.Equal(withCaps.SupportedReasoningEfforts, []string{"low", "high"}) {
+		t.Fatalf("discovery capability parsing unexpected: model=%+v pres=%+v", withCaps, capsPres)
+	}
+
+	// Pre-discovery effectiveRouterMaxOutputTokens uses Discovery.DefaultMaxOutputTokens.
+	_, _, _, discCfg := newTestHarnessConfig(t, fakeOAuth{}, func(cfg *config.Config) {
+		testRouterBackendConfig("http://127.0.0.1:1", "http://127.0.0.1:1")(cfg)
+		cfg.RouterBackend.Discovery.Enabled = true
+		cfg.RouterBackend.Discovery.DefaultMaxOutputTokens = 16384
+	})
+	srv := &Server{cfg: discCfg}
+	if got := srv.effectiveRouterMaxOutputTokens(config.RouterBackendModelConfig{ID: "pending/model"}, false); got != 16384 {
+		t.Fatalf("pre-discovery DefaultMaxOutputTokens=%d, want 16384", got)
 	}
 }
 

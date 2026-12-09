@@ -1,6 +1,9 @@
 package config
 
-import "strings"
+import (
+	"sort"
+	"strings"
+)
 
 // CanonicalReasoningEffortOrder orders standard client reasoning_effort
 // levels from lowest to highest compute allocation.
@@ -21,11 +24,11 @@ func ValidReasoningEffortValue(effort string) bool {
 	return ok
 }
 
-// ValidReasoningFieldValue reports whether field names an allowed assistant
-// reasoning output property.
+// ValidReasoningFieldValue reports whether field names the canonical assistant
+// reasoning output property emitted by gateway chat responses.
 func ValidReasoningFieldValue(field string) bool {
 	switch strings.TrimSpace(field) {
-	case "", "reasoning_content", "reasoning":
+	case "", "reasoning_content":
 		return true
 	default:
 		return false
@@ -66,10 +69,10 @@ func RestrictiveReasoningEfforts(ids ...string) []string {
 		s := strings.ToLower(strings.TrimSpace(raw))
 		norm := NormalizeModelKey(raw)
 		for _, candidate := range []string{s, norm} {
-			switch {
-			case candidate == "qwen/qwen-4-35b-a3b-uncensored" || candidate == "qwen-4-35b-a3b-uncensored":
+			switch candidate {
+			case "qwen/qwen-4-35b-a3b-uncensored", "qwen-4-35b-a3b-uncensored":
 				return []string{"none", "low", "high", "xhigh", "max"}
-			case candidate == "moonshotai/kimi-k3.1-pro-uncensored" || candidate == "kimi-k3.1-pro-uncensored":
+			case "moonshotai/kimi-k3.1-pro-uncensored", "kimi-k3.1-pro-uncensored":
 				return []string{"low", "high", "max"}
 			}
 		}
@@ -89,15 +92,24 @@ func DefaultAdvertisedReasoningEfforts(ids ...string) []string {
 	return []string{"low", "medium", "high"}
 }
 
-// DefaultCatalogCreatedAt returns a known catalog release unix timestamp for
-// built-in catalog models, or 0 if none is registered.
+var catalogCreatedTimestamps = map[string]int64{
+	"zai-org/glm-5.3-flash-uncensored":         1794182400,
+	"zai-org/glm-5.3-flash":                    1794182400,
+	"openuncensored/inkling-2-mini-uncensored": 1795478400,
+	"thinkingmachines/inkling-2-mini":          1795478400,
+	"deepseek/deepseek-v4-flash":               1785456000,
+	"deepseek/deepseek-v4-flash-abliterated":   1796342400,
+	"qwen3.6-35b-a3b":                          1794355200,
+	"qwen3.8-27b":                              1794355200,
+	"qwen3.8-27b-uncensored":                   1796342400,
+}
+
+// DefaultCatalogCreatedAt returns the catalog release unix timestamp for known
+// public catalog models, or 0 if none is registered.
 func DefaultCatalogCreatedAt(ids ...string) int64 {
 	for _, raw := range ids {
-		switch NormalizeModelKey(raw) {
-		case "zai-org/glm-5.3-flash-uncensored":
-			return 1794182400
-		case "openuncensored/inkling-2-mini-uncensored":
-			return 1795478400
+		if ts, ok := catalogCreatedTimestamps[NormalizeModelKey(raw)]; ok {
+			return ts
 		}
 	}
 	return 0
@@ -111,20 +123,32 @@ var preferredReasoningEffortFallbacks = map[string]string{
 	"max":     "xhigh",
 }
 
-// NormalizeRoutedReasoningEffort rewrites an incoming reasoning_effort value to
-// one supported by the target routed model when configured or known-restricted,
-// preserving standard values on unrestricted routes.
-func NormalizeRoutedReasoningEffort(m RouterBackendModelConfig, raw string) string {
+// NormalizeRoutedReasoningEffort validates and normalizes an incoming
+// reasoning_effort string for the target routed model, returning (normalized,
+// false) when raw is empty or not a recognized reasoning effort.
+func NormalizeRoutedReasoningEffort(m RouterBackendModelConfig, raw string) (string, bool) {
 	effort := strings.ToLower(strings.TrimSpace(raw))
 	if effort == "" {
-		return ""
+		return "", false
 	}
-	for k, v := range m.ReasoningEffortMap {
-		if strings.ToLower(strings.TrimSpace(k)) == effort {
-			if target := strings.ToLower(strings.TrimSpace(v)); target != "" {
-				return target
+	if len(m.ReasoningEffortMap) > 0 {
+		keys := make([]string, 0, len(m.ReasoningEffortMap))
+		for k := range m.ReasoningEffortMap {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			if strings.ToLower(strings.TrimSpace(k)) == effort {
+				target := strings.ToLower(strings.TrimSpace(m.ReasoningEffortMap[k]))
+				if !ValidReasoningEffortValue(target) {
+					return "", false
+				}
+				return target, true
 			}
 		}
+	}
+	if !ValidReasoningEffortValue(effort) {
+		return "", false
 	}
 	allowed := m.SupportedReasoningEfforts
 	if len(allowed) == 0 {
@@ -134,13 +158,13 @@ func NormalizeRoutedReasoningEffort(m RouterBackendModelConfig, raw string) stri
 		allowed = RestrictiveReasoningEfforts(ids...)
 	}
 	if len(allowed) == 0 {
-		return effort
+		return effort, true
 	}
 	allowedSet := make(map[string]struct{}, len(allowed))
 	normalizedAllowed := make([]string, 0, len(allowed))
 	for _, a := range allowed {
 		n := strings.ToLower(strings.TrimSpace(a))
-		if n == "" {
+		if n == "" || !ValidReasoningEffortValue(n) {
 			continue
 		}
 		if _, exists := allowedSet[n]; !exists {
@@ -149,14 +173,14 @@ func NormalizeRoutedReasoningEffort(m RouterBackendModelConfig, raw string) stri
 		}
 	}
 	if len(normalizedAllowed) == 0 {
-		return effort
+		return effort, true
 	}
 	if _, ok := allowedSet[effort]; ok {
-		return effort
+		return effort, true
 	}
 	if preferred, ok := preferredReasoningEffortFallbacks[effort]; ok {
 		if _, supported := allowedSet[preferred]; supported {
-			return preferred
+			return preferred, true
 		}
 	}
 	if rank, ok := canonicalReasoningEffortRank[effort]; ok {
@@ -164,16 +188,16 @@ func NormalizeRoutedReasoningEffort(m RouterBackendModelConfig, raw string) stri
 			if up := rank + delta; up < len(CanonicalReasoningEffortOrder) {
 				cand := CanonicalReasoningEffortOrder[up]
 				if _, supported := allowedSet[cand]; supported {
-					return cand
+					return cand, true
 				}
 			}
 			if down := rank - delta; down >= 0 {
 				cand := CanonicalReasoningEffortOrder[down]
 				if _, supported := allowedSet[cand]; supported {
-					return cand
+					return cand, true
 				}
 			}
 		}
 	}
-	return normalizedAllowed[0]
+	return normalizedAllowed[0], true
 }

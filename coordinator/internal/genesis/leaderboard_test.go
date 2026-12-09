@@ -400,8 +400,8 @@ INSERT INTO spec022_payable_request_credits (id, request_id, attempt_n, provider
 	if nv.USDCEarned != nil || nv.USDCBucket != "<$1" || nv.GenesisPoints != 1087 {
 		t.Fatalf("expected nvidia bucketed-only USDC (<$1, nil exact, 1087 pts), got %+v", nv)
 	}
-	if payload.Methodology.Version != "genesis-s1-v3" {
-		t.Fatalf("Methodology.Version = %q, want genesis-s1-v3", payload.Methodology.Version)
+	if payload.Methodology.Version != "genesis-s1-v4" {
+		t.Fatalf("Methodology.Version = %q, want genesis-s1-v4", payload.Methodology.Version)
 	}
 
 	// Privacy scan: zero internal IDs, hostnames, emails, wallets, or IPs.

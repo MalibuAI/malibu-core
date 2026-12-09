@@ -1,6 +1,7 @@
 package router
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -118,7 +119,21 @@ func TestPreFirstTokenSSEDeferralFailoverKeepaliveAndErrorStatuses(t *testing.T)
 			_, _ = io.WriteString(w, ": post-token keepalive\n\n")
 			_, _ = io.WriteString(w, "data: {\"id\":\"fb1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":4,\"total_tokens\":15}}\n\n")
 			_, _ = io.WriteString(w, "data: [DONE]\n\n")
+		case "reasoning_only_chunk":
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, ": pre-token keepalive\n\n")
+			_, _ = io.WriteString(w, "data: {\"id\":\"r1\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"thinking-step\"}}]}\n\n")
+			_, _ = io.WriteString(w, "data: {\"id\":\"r1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"answer\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":4,\"total_tokens\":15}}\n\n")
+			_, _ = io.WriteString(w, "data: [DONE]\n\n")
+		case "empty_choices_ping_then_token":
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, "data: {\"id\":\"e1\",\"choices\":[]}\n\n")
+			_, _ = io.WriteString(w, "data: {\"id\":\"e1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"from-fallback\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":4,\"total_tokens\":15}}\n\n")
+			_, _ = io.WriteString(w, "data: [DONE]\n\n")
 		case "http_429":
+			w.Header().Set("Retry-After", "30")
 			w.WriteHeader(http.StatusTooManyRequests)
 			_, _ = io.WriteString(w, `{"error":{"message":"fallback 429"}}`)
 		case "sse_init_error":
@@ -184,8 +199,30 @@ func TestPreFirstTokenSSEDeferralFailoverKeepaliveAndErrorStatuses(t *testing.T)
 		}
 	}
 
-	// 2. Same pre-token failover works cleanly for /v1/responses and /v1/messages adapters.
+	// 2. Empty choices:[] heartbeat and reasoning_content-only first token work cleanly on /v1/messages & /v1/responses.
 	primaryMode.Store("sse_eof_before_token")
+	fallbackMode.Store("empty_choices_ping_then_token")
+	reqMsgPing := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"openai/gpt-6.2-astra","max_tokens":64,"stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+	reqMsgPing.Header.Set("Content-Type", "application/json")
+	reqMsgPing.Header.Set("X-Api-Key", key)
+	reqMsgPing.Header.Set("Anthropic-Version", "2023-06-01")
+	recMsgPing := httptest.NewRecorder()
+	h.ServeHTTP(recMsgPing, reqMsgPing)
+	if recMsgPing.Code != http.StatusOK || !strings.Contains(recMsgPing.Body.String(), "event: message_stop") || !strings.Contains(recMsgPing.Body.String(), "from-fallback") {
+		t.Fatalf("/v1/messages pre-token empty choices heartbeat failed: %d body=%s", recMsgPing.Code, recMsgPing.Body.String())
+	}
+
+	fallbackMode.Store("reasoning_only_chunk")
+	reqRespReasoning := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"openai/gpt-6.2-astra","store":false,"stream":true,"input":"hi"}`))
+	reqRespReasoning.Header.Set("Content-Type", "application/json")
+	reqRespReasoning.Header.Set("Authorization", "Bearer "+key)
+	recRespReasoning := httptest.NewRecorder()
+	h.ServeHTTP(recRespReasoning, reqRespReasoning)
+	if recRespReasoning.Code != http.StatusOK || !strings.Contains(recRespReasoning.Body.String(), "thinking-step") || !strings.Contains(recRespReasoning.Body.String(), "response.completed") {
+		t.Fatalf("/v1/responses reasoning-only first chunk failed: %d body=%s", recRespReasoning.Code, recRespReasoning.Body.String())
+	}
+
+	fallbackMode.Store("ok_with_keepalive")
 	reqResp := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"openai/gpt-6.2-astra","store":false,"stream":true,"input":"hi"}`))
 	reqResp.Header.Set("Content-Type", "application/json")
 	reqResp.Header.Set("Authorization", "Bearer "+key)
@@ -218,28 +255,39 @@ func TestPreFirstTokenSSEDeferralFailoverKeepaliveAndErrorStatuses(t *testing.T)
 		t.Fatalf("all-failed 502 leaked raw upstream message: %s", recAll502.Body.String())
 	}
 
-	// 4. All upstreams 429 (HTTP 429 + SSE 429) returns canonical HTTP 429 routed_backend_busy
-	// and settles hold with 0 credits.
-	primaryMode.Store("http_429")
+	// 4. First upstream 429 attempt returns scrubbed 502 routed_backend_unavailable (matching #59 sanitization contract)
+	// while triggering Retry-After / streak preemptive cooldown; next request sheds cleanly via HTTP 429 routed_backend_busy with Retry-After!
+	primaryMode.Store("sse_init_error_after_keepalive")
 	fallbackMode.Store("http_429")
+	recFirst429 := postChatSSE()
+	if recFirst429.Code != http.StatusBadGateway {
+		t.Fatalf("attempted 429s expected sanitized HTTP 502, got %d body=%s", recFirst429.Code, recFirst429.Body.String())
+	}
+	assertErrorCode(t, recFirst429.Body.String(), "routed_backend_unavailable")
+	if strings.Contains(recFirst429.Body.String(), "fallback 429") || strings.Contains(recFirst429.Body.String(), "secret vendor") {
+		t.Fatalf("429 leaked raw upstream error: %s", recFirst429.Body.String())
+	}
+	// Trigger primary cooldown too if needed via Retry-After http_429, then verify preemptive 429 shed + Retry-After header.
+	primaryMode.Store("http_429")
+	_ = postChatSSE()
 	recAll429 := postChatSSE()
-	if recAll429.Code != http.StatusTooManyRequests {
-		t.Fatalf("all-429 expected HTTP 429, got %d body=%s", recAll429.Code, recAll429.Body.String())
+	if recAll429.Code != http.StatusTooManyRequests || recAll429.Header().Get("Retry-After") == "" {
+		t.Fatalf("preemptive cooldown shed expected HTTP 429 with Retry-After, got %d hdr=%v body=%s", recAll429.Code, recAll429.Header(), recAll429.Body.String())
 	}
 	assertErrorCode(t, recAll429.Body.String(), "routed_backend_busy")
 
 	closedMu.Lock()
 	defer closedMu.Unlock()
-	if len(*closed) != 9 {
-		t.Fatalf("expected 9 closes, got %d", len(*closed))
+	if len(*closed) != 11 {
+		t.Fatalf("expected 11 closes (preemptive 429 shed avoids hold admit), got %d", len(*closed))
 	}
-	// First 7 succeeded on fallback with (11, 4). Last 2 settled with 0 tokens and UseBound:false.
-	for i := 0; i < 7; i++ {
+	// First 9 succeeded on fallback with (11, 4). Next 2 attempted failures settled with 0 tokens and UseBound:false.
+	for i := 0; i < 9; i++ {
 		if (*closed)[i].PromptTokens != 11 || (*closed)[i].CompletionTokens != 4 || (*closed)[i].UseBound || (*closed)[i].SettleReason != "completed" {
 			t.Fatalf("close[%d] expected completed (11,4), got %+v", i, (*closed)[i])
 		}
 	}
-	for i := 7; i < 9; i++ {
+	for i := 9; i < 11; i++ {
 		if (*closed)[i].PromptTokens != 0 || (*closed)[i].CompletionTokens != 0 || (*closed)[i].UseBound {
 			t.Fatalf("all-failed close[%d] must settle 0 credits without UseBound, got %+v", i, (*closed)[i])
 		}
@@ -370,12 +418,12 @@ func TestAdaptiveScoringHysteresisAndPreemptive429Cooldown(t *testing.T) {
 	// candidates are in preemptive 429 cooldown returns 429 routed_backend_busy
 	// WITHOUT creating a billing hold or hitting upstream servers.
 	modeB.Store("429")
-	// 2 rapid 429s without Retry-After trigger preemptive cooldown on B.
-	if rec := postOnce(); rec.Code != http.StatusTooManyRequests {
-		t.Fatalf("expected 429 on B 429 #1, got %d", rec.Code)
+	// 2 rapid 429s without Retry-After trigger preemptive cooldown on B (attempted calls sanitize upstream 429 -> 502).
+	if rec := postOnce(); rec.Code != http.StatusBadGateway {
+		t.Fatalf("expected sanitized 502 on B 429 #1, got %d", rec.Code)
 	}
-	if rec := postOnce(); rec.Code != http.StatusTooManyRequests {
-		t.Fatalf("expected 429 on B 429 #2, got %d", rec.Code)
+	if rec := postOnce(); rec.Code != http.StatusBadGateway {
+		t.Fatalf("expected sanitized 502 on B 429 #2, got %d", rec.Code)
 	}
 	admitsBeforeCooldownShed := *admits
 	hitsABeforeShed := hitsA.Load()
@@ -568,14 +616,6 @@ func TestStrictModelEquivalenceGatingAndHedgedRacing(t *testing.T) {
 		_, _ = io.WriteString(w, "data: [DONE]\n\n")
 	}))
 	defer nonEquivSec.Close()
-	fastEquivSec := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		w.WriteHeader(http.StatusOK)
-		_, _ = io.WriteString(w, "data: {\"id\":\"fe\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"fast-hedged-equiv\"}}]}\n\n")
-		_, _ = io.WriteString(w, "data: {\"id\":\"fe\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":6,\"completion_tokens\":3,\"total_tokens\":9}}\n\n")
-		_, _ = io.WriteString(w, "data: [DONE]\n\n")
-	}))
-	defer fastEquivSec.Close()
 
 	coordSrv, _, _, _ := newAdaptiveTestCoordServer(t)
 
@@ -624,7 +664,27 @@ func TestStrictModelEquivalenceGatingAndHedgedRacing(t *testing.T) {
 		t.Fatalf("non-equivalent pair must not hedge-race: code=%d hits=%d body=%s", recNE.Code, hedgeNonEquivHits.Load(), recNE.Body.String())
 	}
 
-	// (b) Verified equivalent pair with HedgedRacingDelayMs=20 races and returns fast equiv winner cleanly.
+	// (b) Verified equivalent pair with HedgedRacingDelayMs=20 races and delivers
+	// multi-chunk live SSE stream without cancelling winning request context (C-1).
+	fastMultiChunk := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		fl, _ := w.(http.Flusher)
+		_, _ = io.WriteString(w, "data: {\"id\":\"fe\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"fast-hedged-chunk1 \"}}]}\n\n")
+		if fl != nil {
+			fl.Flush()
+		}
+		time.Sleep(25 * time.Millisecond)
+		_, _ = io.WriteString(w, "data: {\"id\":\"fe\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"chunk2\"}}]}\n\n")
+		if fl != nil {
+			fl.Flush()
+		}
+		time.Sleep(25 * time.Millisecond)
+		_, _ = io.WriteString(w, "data: {\"id\":\"fe\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":6,\"completion_tokens\":4,\"total_tokens\":10}}\n\n")
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	defer fastMultiChunk.Close()
+
 	hEq, storeEq, _, cfgEq := newTestHarnessConfig(t, fakeOAuth{}, func(c *config.Config) {
 		testRouterBackendConfig(coordSrv.URL, slowPrimary.URL)(c)
 		c.RouterBackend.HedgedRacingDelayMs = 20
@@ -633,7 +693,7 @@ func TestStrictModelEquivalenceGatingAndHedgedRacing(t *testing.T) {
 			MaxOutputTokens: 2048, ContextWindow: 131072,
 			Upstreams: []config.RouterBackendUpstreamConfig{
 				{BaseURL: slowPrimary.URL, APIKey: "k1", UpstreamID: "openai/gpt-6.2-astra", HeaderTimeoutSeconds: 5},
-				{BaseURL: fastEquivSec.URL, APIKey: "k2", UpstreamID: "gpt-6.2-astra", HeaderTimeoutSeconds: 5},
+				{BaseURL: fastMultiChunk.URL, APIKey: "k2", UpstreamID: "gpt-6.2-astra", HeaderTimeoutSeconds: 5},
 			},
 		}}
 	})
@@ -643,8 +703,8 @@ func TestStrictModelEquivalenceGatingAndHedgedRacing(t *testing.T) {
 	reqEq.Header.Set("Authorization", "Bearer "+keyEq)
 	recEq := httptest.NewRecorder()
 	hEq.ServeHTTP(recEq, reqEq)
-	if recEq.Code != http.StatusOK || !strings.Contains(recEq.Body.String(), "fast-hedged-equiv") {
-		t.Fatalf("equivalent hedged race expected fast-hedged-equiv winner, got %d %s", recEq.Code, recEq.Body.String())
+	if recEq.Code != http.StatusOK || !strings.Contains(recEq.Body.String(), "fast-hedged-chunk1 ") || !strings.Contains(recEq.Body.String(), "chunk2") || !strings.Contains(recEq.Body.String(), "data: [DONE]") {
+		t.Fatalf("equivalent multi-chunk hedged race failed/truncated: %d %s", recEq.Code, recEq.Body.String())
 	}
 
 	// (c) Validate invalid adaptive/TTFT config rejection.
@@ -653,5 +713,128 @@ func TestStrictModelEquivalenceGatingAndHedgedRacing(t *testing.T) {
 	badCfg.RouterBackend.TTFTMaxCutoffMs = 1000
 	if err := badCfg.Validate(); err == nil || !strings.Contains(fmt.Sprint(err), "ttft_min_cutoff_ms") {
 		t.Fatalf("expected invalid TTFT min > max config error, got %v", err)
+	}
+}
+
+func TestAuditEdgeCasesStickyNonEquivSingleHeaderAndHedgedParity(t *testing.T) {
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+
+	// 1. Non-equivalent fallback must not hijack stickyPrimary during temporary outage of U0,
+	// and U2 (equiv) stays ahead of U1 (non-equiv) while U0 recovers to primary on return.
+	mMixed := config.RouterBackendModelConfig{
+		ID:              "openai/gpt-6.2-astra",
+		UpstreamID:      "openai/gpt-6.2-astra",
+		MaxOutputTokens: 2048,
+		ContextWindow:   131072,
+		Upstreams: []config.RouterBackendUpstreamConfig{
+			{BaseURL: "https://u0.example", APIKey: "k", UpstreamID: "openai/gpt-6.2-astra"},
+			{BaseURL: "https://u1.example", APIKey: "k", UpstreamID: "qwen/qwen-4-35b-a3b-uncensored"},
+			{BaseURL: "https://u2.example", APIKey: "k", UpstreamID: "gpt-6.2-astra"},
+		},
+	}
+	baseCfg := config.RouterBackendConfig{Enabled: true, BreakerFailureThreshold: 1, BreakerCooldownSeconds: 30}
+	mgr := newRouterBackendManager(baseCfg, "sec", 30*time.Second)
+	rawTargets := mgr.upstreamsFor(mMixed)
+	// Trip breaker on U0 temporarily.
+	mgr.recordFailure("https://u0.example", now)
+	ordOutage, _, _ := mgr.selectTargetsForAttempt(mMixed, rawTargets, now)
+	if len(ordOutage) != 2 || ordOutage[0].baseURL != "https://u2.example" || ordOutage[1].baseURL != "https://u1.example" {
+		t.Fatalf("expected equivalent U2 ahead of non-equivalent U1 while U0 down, got %+v", ordOutage)
+	}
+	// Trip U2 too so only non-equivalent U1 stays active -> stickyPrimary must NOT latch onto U1!
+	mgr.recordFailure("https://u2.example", now)
+	ordOnlyNonEquiv, _, _ := mgr.selectTargetsForAttempt(mMixed, rawTargets, now)
+	if len(ordOnlyNonEquiv) != 1 || ordOnlyNonEquiv[0].baseURL != "https://u1.example" {
+		t.Fatalf("expected only U1 active, got %+v", ordOnlyNonEquiv)
+	}
+	// Recover U0 -> must reclaim primary cleanly, not remain stuck behind U1!
+	mgr.recordSuccess("https://u0.example")
+	ordRec, _, _ := mgr.selectTargetsForAttempt(mMixed, rawTargets, now)
+	if ordRec[0].baseURL != "https://u0.example" {
+		t.Fatalf("recovered equivalent U0 blocked by non-equivalent sticky hijack: %+v", ordRec)
+	}
+
+	// 2. allBreakersOpen respects filterEligibleTargets (StrictEquivalenceGating / VerifiedEquivalent:false).
+	cfgStrict := baseCfg
+	cfgStrict.StrictEquivalenceGating = boolPtrTest(true)
+	mgrStrict := newRouterBackendManager(cfgStrict, "sec", 30*time.Second)
+	mgrStrict.recordFailure("https://u0.example", now)
+	mgrStrict.recordSuccess("https://u2.example")
+	if mgrStrict.allBreakersOpen(mMixed, now) {
+		t.Fatal("expected allBreakersOpen=false when equivalent U2 is healthy")
+	}
+	mgrStrict.recordFailure("https://u2.example", now)
+	if !mgrStrict.allBreakersOpen(mMixed, now) {
+		t.Fatal("expected allBreakersOpen=true when all eligible equivalent upstreams broken (even if filtered U1 closed)")
+	}
+
+	// 3. Single-upstream / discovered route (header_timeout_s == 0) must NOT get 15s TTFT cap
+	// when !hasEquivalentFallback, and TTFTMaxCutoffMs > 15000 must be honored cleanly.
+	cfgNoHeader := baseCfg
+	mgrSingle := newRouterBackendManager(cfgNoHeader, "sec", 30*time.Second)
+	singleTarget := routedUpstreamTarget{baseURL: "https://single.example", upstreamID: "openai/gpt-6.2-astra", headerTimeout: 0}
+	if d := mgrSingle.effectiveTTFTCutoff(mMixed, singleTarget, false, 100); d != 0 {
+		t.Fatalf("single-upstream unset header_timeout expected 0 cutoff, got %v", d)
+	}
+	cfgLargeCap := baseCfg
+	cfgLargeCap.TTFTMaxCutoffMs = 45000
+	mgrLargeCap := newRouterBackendManager(cfgLargeCap, "sec", 30*time.Second)
+	if d := mgrLargeCap.effectiveTTFTCutoff(mMixed, singleTarget, false, 100); d != 45*time.Second {
+		t.Fatalf("expected TTFTMaxCutoffMs=45000 honored without 15s clip, got %v", d)
+	}
+
+	// 4. parseRetryAfterDuration integer overflow guard + PreTokenBufferBytes overflow + overOutputCap early stop.
+	if got := parseRetryAfterDuration("92233720370", now); got != maxRateLimitRetryAfter {
+		t.Fatalf("huge Retry-After expected %v, got %v", maxRateLimitRetryAfter, got)
+	}
+	byteStream := io.NopCloser(strings.NewReader("data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"}}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"tok\"}}]}\n\n"))
+	if _, err := probeRoutedSSEPreToken(context.Background(), byteStream, time.Second, time.Now(), "openai/gpt-6.2-astra", "chatcmpl-1", 10, 1024, 16, 20, false); err == nil {
+		t.Fatal("expected PreTokenBufferBytes overflow error when maxBufferedBytes=20")
+	}
+
+	// Verify overOutputCap early-stop when first token chunk already exceeds maxOutputTokens.
+	bigUsageStream := io.NopCloser(strings.NewReader(
+		"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":99}}\n\n" +
+			"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"extra\"}}]}\n\n" +
+			"data: [DONE]\n\n",
+	))
+	probeRes, err := probeRoutedSSEPreToken(context.Background(), bigUsageStream, time.Second, time.Now(), "openai/gpt-6.2-astra", "chatcmpl-2", 10, 8192, 16, 1024, false)
+	if err != nil || !probeRes.overOutputCap || probeRes.compTok != 10 {
+		t.Fatalf("expected overOutputCap=true and compTok=10, got over=%v compTok=%d err=%v", probeRes.overOutputCap, probeRes.compTok, err)
+	}
+
+	// 5. Hedged pair client 413 rejection returns 413 immediately without hitting secondary or tripping breaker.
+	var hedgeSecHits atomic.Int32
+	srv413 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusRequestEntityTooLarge)
+		_, _ = io.WriteString(w, `{"error":"too big"}`)
+	}))
+	defer srv413.Close()
+	srvSec := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hedgeSecHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srvSec.Close()
+	coordSrv, _, _, _ := newAdaptiveTestCoordServer(t)
+	h413, st413, _, cfg413 := newTestHarnessConfig(t, fakeOAuth{}, func(c *config.Config) {
+		testRouterBackendConfig(coordSrv.URL, srv413.URL)(c)
+		c.RouterBackend.HedgedRacingDelayMs = 50
+		c.RouterBackend.Models = []config.RouterBackendModelConfig{{
+			ID: "openai/gpt-6.2-astra", UpstreamID: "openai/gpt-6.2-astra",
+			MaxOutputTokens: 2048, ContextWindow: 131072,
+			Upstreams: []config.RouterBackendUpstreamConfig{
+				{BaseURL: srv413.URL, APIKey: "k1", UpstreamID: "openai/gpt-6.2-astra", HeaderTimeoutSeconds: 5},
+				{BaseURL: srvSec.URL, APIKey: "k2", UpstreamID: "openai/gpt-6.2-astra", HeaderTimeoutSeconds: 5},
+			},
+		}}
+	})
+	key413 := createAccountAndKey(t, st413, cfg413, "acct-413")
+	req413 := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"openai/gpt-6.2-astra","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+	req413.Header.Set("Content-Type", "application/json")
+	req413.Header.Set("Authorization", "Bearer "+key413)
+	rec413 := httptest.NewRecorder()
+	h413.ServeHTTP(rec413, req413)
+	if rec413.Code != http.StatusRequestEntityTooLarge || hedgeSecHits.Load() != 0 {
+		t.Fatalf("hedged 413 expected 413 with 0 secondary hits, got %d hits=%d body=%s", rec413.Code, hedgeSecHits.Load(), rec413.Body.String())
 	}
 }

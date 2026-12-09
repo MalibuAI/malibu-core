@@ -22,27 +22,137 @@ func (s *Server) operatorAuthorized(w http.ResponseWriter, r *http.Request) bool
 	return false
 }
 
+func singleNonEmptyHeaderCredential(h http.Header, name string) (val string, anyPresent bool, duplicate bool) {
+	values := h.Values(name)
+	if len(values) == 0 {
+		return "", false, false
+	}
+	nonEmptyCount := 0
+	for _, raw := range values {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed != "" {
+			val = trimmed
+			nonEmptyCount++
+		}
+	}
+	if (len(values) > 1 && nonEmptyCount > 0) || nonEmptyCount > 1 {
+		return val, true, true
+	}
+	return val, true, false
+}
+
+func singleNonEmptyBearerAuthHeader(h http.Header) (rawHeader string, token string, hasCredential bool, duplicate bool) {
+	values := h.Values("Authorization")
+	if len(values) == 0 {
+		return "", "", false, false
+	}
+	var nonEmptyRaw []string
+	for _, raw := range values {
+		if strings.TrimSpace(raw) != "" {
+			nonEmptyRaw = append(nonEmptyRaw, raw)
+		}
+	}
+	if len(nonEmptyRaw) == 0 {
+		return "", "", false, false
+	}
+	if len(values) > 1 || len(nonEmptyRaw) > 1 {
+		return nonEmptyRaw[0], "", true, true
+	}
+	rawHeader = nonEmptyRaw[0]
+	if tok, ok := extractBearerToken(rawHeader); ok {
+		// An empty "Bearer " header carries no token and commonly accompanies
+		// X-Demo-Token in SDK/test helpers; non-Bearer schemes remain ambiguous.
+		return rawHeader, tok, tok != "", false
+	}
+	return rawHeader, "", true, false
+}
+
+func isAnthropicMessagesAuthContext(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	if anthropicMessagesAdapterFromContext(ctx) != nil {
+		return true
+	}
+	family, _ := ctx.Value(ehbpEndpointFamilyKey{}).(string)
+	return family == "messages"
+}
+
+func inspectRequestCredentials(h http.Header, allowAnthropicAlias bool) (demoToken, authHeader, authBearer, xAPIKey string, credCount int, ambiguous bool) {
+	var demoDup, authNonEmpty, authDup, xAPIKeyDup bool
+	demoToken, _, demoDup = singleNonEmptyHeaderCredential(h, "X-Demo-Token")
+	if demoToken != "" {
+		credCount++
+	}
+	rawAuthHeader, bearerTok, hasAuthCred, aDup := singleNonEmptyBearerAuthHeader(h)
+	authBearer = bearerTok
+	authNonEmpty = hasAuthCred
+	authDup = aDup
+	if authNonEmpty {
+		credCount++
+	}
+	xAPIKey, _, xAPIKeyDup = singleNonEmptyHeaderCredential(h, "X-Api-Key")
+	authHeader = strings.TrimSpace(rawAuthHeader)
+	anthropicAliasNormalized := allowAnthropicAlias &&
+		xAPIKey != "" && authBearer != "" && authBearer == xAPIKey && authHeader == "Bearer "+xAPIKey
+	if xAPIKey != "" && !anthropicAliasNormalized {
+		credCount++
+	}
+	ambiguous = demoDup || authDup || xAPIKeyDup || credCount > 1
+	return demoToken, authHeader, authBearer, xAPIKey, credCount, ambiguous
+}
+
+func (s *Server) hasActiveWalletSession(ctx context.Context, bearer string) bool {
+	if s == nil || s.store == nil || !s.cfg.Auth.WalletSessions.Enabled || !strings.HasPrefix(bearer, walletSessionBearerPrefix) {
+		return false
+	}
+	now := s.now().UTC()
+	for _, hash := range s.walletSessionBearerHashes(bearer) {
+		session, err := s.store.LookupWalletSessionByBearerHash(ctx, hash)
+		if err != nil {
+			continue
+		}
+		return session.Status == "active" && now.Before(session.ExpiresAt)
+	}
+	return false
+}
+
 func (s *Server) shouldPersistInternalHeaderAudit(r *http.Request) bool {
 	if strings.HasPrefix(r.URL.Path, "/admin/") {
 		return operatorBearerAuthorized(r.Header, s.cfg.Coordinator.OperatorKey)
 	}
-	if token := r.Header.Get("X-Demo-Token"); token != "" {
-		cookieVal, cookiePresent := demoCookieValue(r)
-		_, err := s.demoMgr.ValidateWithCookie(token, cookieVal, cookiePresent, s.clientIP(r), s.now())
-		return err == nil
-	}
-	header := r.Header.Get("Authorization")
-	if !strings.HasPrefix(header, "Bearer ") {
+	if s.publicPaused(r.URL.Path) || s.buyerHeld(r) {
 		return false
 	}
-	_, err := s.keyMgr.Validate(r.Context(), s.store, strings.TrimSpace(strings.TrimPrefix(header, "Bearer ")))
-	return err == nil
+	demoToken, _, bearerTok, _, _, ambiguous := inspectRequestCredentials(r.Header, isAnthropicMessagesAuthContext(r.Context()))
+	if ambiguous {
+		return false
+	}
+	if demoToken != "" {
+		if s.demoPaused() {
+			return false
+		}
+		cookieVal, cookiePresent := demoCookieValue(r)
+		_, err := s.demoMgr.ValidateWithCookie(demoToken, cookieVal, cookiePresent, s.clientIP(r), s.now())
+		return err == nil
+	}
+	if bearerTok == "" {
+		return false
+	}
+	if strings.HasPrefix(bearerTok, walletSessionBearerPrefix) {
+		return s.hasActiveWalletSession(r.Context(), bearerTok)
+	}
+	validation, err := s.keyMgr.Validate(r.Context(), s.store, bearerTok)
+	return err == nil && validation.Active && validation.KeyStatus != "revoked" && validation.AccountStatus != "blocked"
 }
 
 // extractBearerToken is the single canonical gateway parser for
 // `Authorization: Bearer <token>` headers (ADR-002).
 func extractBearerToken(header string) (string, bool) {
 	trimmed := strings.TrimSpace(header)
+	if trimmed == "Bearer" {
+		return "", true
+	}
 	token, ok := strings.CutPrefix(trimmed, "Bearer ")
 	if !ok {
 		return "", false
@@ -165,42 +275,25 @@ type authResult struct {
 }
 
 func (s *Server) authenticateAny(w http.ResponseWriter, r *http.Request) (authResult, bool) {
-	credentialCount := 0
-	if strings.TrimSpace(r.Header.Get("X-Demo-Token")) != "" {
-		credentialCount++
-	}
-	rawAuthHeader := r.Header.Get("Authorization")
-	authHeader := strings.TrimSpace(rawAuthHeader)
-	authBearer := ""
-	if strings.HasPrefix(rawAuthHeader, "Bearer ") {
-		authBearer = strings.TrimSpace(strings.TrimPrefix(rawAuthHeader, "Bearer "))
-	}
-	if authHeader != "" && (authBearer != "" || !strings.HasPrefix(rawAuthHeader, "Bearer ")) {
-		credentialCount++
-	}
-	xAPIKey := strings.TrimSpace(r.Header.Get("X-Api-Key"))
-	anthropicAliasNormalized := anthropicMessagesAdapterFromContext(r.Context()) != nil && xAPIKey != "" && authHeader == "Bearer "+xAPIKey
-	if xAPIKey != "" && !anthropicAliasNormalized {
-		credentialCount++
-	}
-	if credentialCount > 1 {
+	demoToken, _, authBearer, _, _, ambiguous := inspectRequestCredentials(r.Header, isAnthropicMessagesAuthContext(r.Context()))
+	if ambiguous {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "ambiguous_credentials", "Multiple credential types are not allowed")
 		return authResult{}, false
 	}
-	if token := r.Header.Get("X-Demo-Token"); token != "" {
+	if demoToken != "" {
 		if s.demoPaused() {
 			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "demo_paused", "Demo access is paused while capacity catches up. API keys continue to work.")
 			return authResult{}, false
 		}
 		cookieVal, cookiePresent := demoCookieValue(r)
-		payload, err := s.demoMgr.ValidateWithCookie(token, cookieVal, cookiePresent, s.clientIP(r), s.now())
+		payload, err := s.demoMgr.ValidateWithCookie(demoToken, cookieVal, cookiePresent, s.clientIP(r), s.now())
 		if err != nil {
 			writeError(w, http.StatusUnauthorized, "authentication_error", "invalid_demo_token", "Invalid demo token")
 			return authResult{}, false
 		}
-		return authResult{Demo: true, DemoPayload: payload, DemoToken: token}, true
+		return authResult{Demo: true, DemoPayload: payload, DemoToken: demoToken}, true
 	}
-	if bearer := strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")); strings.HasPrefix(bearer, walletSessionBearerPrefix) {
+	if strings.HasPrefix(authBearer, walletSessionBearerPrefix) {
 		session, ok := s.requireWalletSessionBearer(w, r)
 		if !ok {
 			return authResult{}, false
@@ -224,11 +317,12 @@ func demoCookieValue(r *http.Request) (string, bool) {
 
 func (s *Server) requireBearer(w http.ResponseWriter, r *http.Request) (storage.KeyValidation, bool) {
 	header := r.Header.Get("Authorization")
-	if !strings.HasPrefix(header, "Bearer ") {
+	token, ok := extractBearerToken(header)
+	if !ok || token == "" {
 		writeError(w, http.StatusUnauthorized, "authentication_error", "missing_bearer_token", "Missing bearer token")
 		return storage.KeyValidation{}, false
 	}
-	validation, err := s.keyMgr.Validate(r.Context(), s.store, strings.TrimSpace(strings.TrimPrefix(header, "Bearer ")))
+	validation, err := s.keyMgr.Validate(r.Context(), s.store, token)
 	if errors.Is(err, storage.ErrNotFound) {
 		writeError(w, http.StatusUnauthorized, "authentication_error", "invalid_api_key", "Invalid API key")
 		return storage.KeyValidation{}, false

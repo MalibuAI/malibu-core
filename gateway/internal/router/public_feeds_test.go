@@ -215,19 +215,25 @@ func TestPublicFeedsDoNotExposePartnerStatsRoutes(t *testing.T) {
 
 func TestPublicFeedsMoneyPathStillAuthenticated(t *testing.T) {
 	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		if r.URL.Path == "/v1/models" {
+		switch r.URL.Path {
+		case "/v1/models":
 			return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"application/json"}}, `{"object":"list","data":[]}`), nil
+		case "/internal/routing":
+			return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"application/json"}}, `{}`), nil
+		default:
+			t.Errorf("unexpected upstream %s", r.URL.String())
+			return responseWithBody(http.StatusOK, nil, `{}`), nil
 		}
-		t.Errorf("unexpected upstream %s", r.URL.String())
-		return responseWithBody(http.StatusOK, nil, `{}`), nil
 	})}
 	h, _, _, _ := newTestHarnessConfig(t, fakeOAuth{}, func(cfg *config.Config) {
 		cfg.Coordinator.BuyerURL = "http://buyer.test"
 		cfg.Coordinator.OperatorURL = "http://operator.test"
 	}, WithHTTPClient(client))
 
-	resp := assertStatus(t, h, http.MethodGet, "/v1/models", "", "", "1.2.3.4", http.StatusUnauthorized)
-	assertErrorCode(t, resp.Body.String(), "missing_bearer_token")
+	resp := assertStatus(t, h, http.MethodGet, "/v1/models", "", "", "1.2.3.4", http.StatusOK)
+	if !strings.Contains(resp.Body.String(), `"onboarding"`) {
+		t.Fatalf("public /v1/models missing onboarding block: %s", resp.Body.String())
+	}
 	resp = assertStatus(t, h, http.MethodGet, "/v1/usage", "", "", "1.2.3.4", http.StatusUnauthorized)
 	assertErrorCode(t, resp.Body.String(), "missing_bearer_token")
 }
@@ -258,6 +264,8 @@ func TestPublicFeedsHonorPublicAPIPause(t *testing.T) {
 		resp := assertStatus(t, h, http.MethodGet, path, key, "", "192.0.2.10", http.StatusServiceUnavailable)
 		assertErrorCode(t, resp.Body.String(), "public_api_paused")
 	}
+	unauthModelsResp := assertStatus(t, h, http.MethodGet, "/v1/models", "", "", "192.0.2.10", http.StatusServiceUnavailable)
+	assertErrorCode(t, unauthModelsResp.Body.String(), "public_api_paused")
 }
 
 func TestPublicFeedsMethodNotAllowed(t *testing.T) {

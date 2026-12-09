@@ -345,6 +345,11 @@ func TestModelsResponseIncludesTier1Disclosure(t *testing.T) {
 		!strings.Contains(settlement.ExcludedPaidEntrypoints[0], "unless those paths are separately disabled or migrated behind the gateway paid ledger") {
 		t.Fatalf("excluded paid entrypoints must describe legacy direct tunnels without naming hosts: %+v", settlement.ExcludedPaidEntrypoints)
 	}
+	if tier1Bytes, err := json.Marshal(body.Tier1Disclosure); err != nil {
+		t.Fatalf("encode tier1_disclosure: %v", err)
+	} else if strings.Contains(strings.ToLower(string(tier1Bytes)), "get.malibu.tech") {
+		t.Fatalf("tier1_disclosure unexpectedly mentions get.malibu.tech: %s", string(tier1Bytes))
+	}
 	assertBuyerDisclosureHasNoInternalIdentifiers(t, resp.Body.String())
 	for _, got := range []string{
 		settlement.ModelIdentity,
@@ -647,7 +652,9 @@ var buyerDisclosureSpecIDPattern = regexp.MustCompile(`(?i)\bspec-\d+`)
 func assertBuyerDisclosureHasNoInternalIdentifiers(t *testing.T, text string) {
 	t.Helper()
 	for _, host := range buyerDisclosureHostPattern.FindAllString(text, -1) {
-		if !strings.EqualFold(host, "api.malibu.tech") && !strings.EqualFold(host, "malibu.tech") {
+		if !strings.EqualFold(host, "api.malibu.tech") &&
+			!strings.EqualFold(host, "malibu.tech") &&
+			!strings.EqualFold(host, "get.malibu.tech") {
 			t.Fatalf("buyer disclosure contains hostname %q", host)
 		}
 	}

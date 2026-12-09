@@ -406,8 +406,8 @@ func (s *Server) handleEHBPChat(
 	if requestedModel == "" {
 		requestedModel = strings.TrimSpace(s.cfg.Features.EHBP.DefaultModel)
 	}
-	if strings.TrimSpace(r.Header.Get("X-MacProvider-Pool")) != "" ||
-		strings.TrimSpace(r.Header.Get("X-MacProvider-Pool-Select")) != "" ||
+	if hasNonEmptyHeaderValue(r.Header, "X-MacProvider-Pool") ||
+		hasNonEmptyHeaderValue(r.Header, "X-MacProvider-Pool-Select") ||
 		strings.HasPrefix(strings.ToLower(requestedModel), "pool/") {
 		s.enforcePoolRejectionTimingFloor(start)
 		demand.markGatewayFailure(http.StatusBadRequest, "ehbp_pool_unsupported")

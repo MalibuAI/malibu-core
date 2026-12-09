@@ -426,21 +426,9 @@ func (s *Server) requireWalletSessionEndpointCredentialUnambiguous(w http.Respon
 }
 
 func walletSessionEndpointCredentialCount(r *http.Request) int {
-	count := 0
-	if strings.TrimSpace(r.Header.Get("X-Demo-Token")) != "" {
-		count++
-	}
-	rawAuthHeader := r.Header.Get("Authorization")
-	authHeader := strings.TrimSpace(rawAuthHeader)
-	authBearer := ""
-	if strings.HasPrefix(rawAuthHeader, "Bearer ") {
-		authBearer = strings.TrimSpace(strings.TrimPrefix(rawAuthHeader, "Bearer "))
-	}
-	if authHeader != "" && (authBearer != "" || !strings.HasPrefix(rawAuthHeader, "Bearer ")) {
-		count++
-	}
-	if strings.TrimSpace(r.Header.Get("X-Api-Key")) != "" {
-		count++
+	_, _, _, _, count, ambiguous := inspectRequestCredentials(r.Header, false)
+	if ambiguous && count < 2 {
+		return 2
 	}
 	return count
 }
@@ -450,12 +438,11 @@ func (s *Server) requireWalletSessionBearer(w http.ResponseWriter, r *http.Reque
 		writeError(w, http.StatusNotFound, "invalid_request_error", "wallet_sessions_disabled", "Wallet sessions are disabled")
 		return nil, false
 	}
-	header := r.Header.Get("Authorization")
-	if !strings.HasPrefix(header, "Bearer ") {
+	bearer, ok := extractBearerToken(r.Header.Get("Authorization"))
+	if !ok || bearer == "" {
 		writeError(w, http.StatusUnauthorized, "authentication_error", "missing_bearer_token", "Missing bearer token")
 		return nil, false
 	}
-	bearer := strings.TrimSpace(strings.TrimPrefix(header, "Bearer "))
 	if !strings.HasPrefix(bearer, walletSessionBearerPrefix) {
 		writeError(w, http.StatusUnauthorized, "authentication_error", "invalid_wallet_session", "Invalid wallet session")
 		return nil, false
@@ -640,8 +627,7 @@ func walletCanonicalRouteForRequest(r *http.Request) string {
 
 func (s *Server) setWalletSessionHeaders(h http.Header) {
 	setNoStoreHeaders(h)
-	h.Add("Vary", "Authorization")
-	h.Add("Vary", "X-Api-Key")
+	addVaryHeaders(h, "Authorization", "X-Api-Key")
 }
 
 func (s *Server) readWalletSessionBody(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, bool) {

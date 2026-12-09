@@ -35,7 +35,6 @@ jobs:
     timeout-minutes: 5
     permissions:
       pull-requests: read
-      contents: read
       statuses: read
     outputs:
       number: ${{ steps.verify.outputs.number }}
@@ -162,7 +161,16 @@ jobs:
       - name: Install opencode
         run: |
           set -euo pipefail
-          curl -fsSL https://opencode.ai/install | bash -s -- --version 1.19.4
+          OPENCODE_VERSION="1.19.4"
+          OPENCODE_ARCHIVE="opencode-linux-x64.tar.gz"
+          OPENCODE_SHA256="849bd6b3d959a1d2ef200ed1634a51c79a45ca236aa26665d75debd694805cce"
+          curl -fsSL "https://github.com/anomalyco/opencode/releases/download/v${OPENCODE_VERSION}/${OPENCODE_ARCHIVE}" \
+            -o "$RUNNER_TEMP/${OPENCODE_ARCHIVE}"
+          echo "${OPENCODE_SHA256}  $RUNNER_TEMP/${OPENCODE_ARCHIVE}" | sha256sum -c -
+          mkdir -p "$HOME/.opencode/bin"
+          tar -xzf "$RUNNER_TEMP/${OPENCODE_ARCHIVE}" -C "$HOME/.opencode/bin"
+          chmod 755 "$HOME/.opencode/bin/opencode"
+          test -x "$HOME/.opencode/bin/opencode"
           echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"
 
       - name: Prepare pull request context
@@ -174,6 +182,17 @@ jobs:
 
           pr="$RUNNER_TEMP/pull-request.json"
           gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" > "$pr"
+          if [[ "$(jq -r '.head.sha // ""' "$pr")" != "$RUN_HEAD_SHA" ]]; then
+            echo "::error::Pull request #$PR_NUMBER head moved before review started; the newer push gets its own review."
+            exit 1
+          fi
+          base_sha="$(jq -r '.base.sha // ""' "$pr")"
+          head_owner="$(jq -r '.head.repo.owner.login // .head.user.login // ""' "$pr")"
+          if ! [[ "$base_sha" =~ ^[0-9a-f]{40}$ && "$head_owner" =~ ^[A-Za-z0-9-]+$ ]]; then
+            echo "::error::Invalid base SHA or head owner for pull request #$PR_NUMBER."
+            exit 1
+          fi
+
           jq '{
             number: .number,
             title: .title,
@@ -183,28 +202,27 @@ jobs:
             head: .head.ref
           }' "$pr" > .pr-review/pull-request.json
 
-          gh pr diff "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --patch --color never > .pr-review/diff.patch
+          # Fetch the diff pinned to immutable commit SHAs so a force-push cannot swap the diff under RUN_HEAD_SHA.
+          gh api "repos/$GITHUB_REPOSITORY/compare/${base_sha}...${head_owner}:${RUN_HEAD_SHA}" \
+            -H "Accept: application/vnd.github.v3.diff" > .pr-review/diff.patch
 
-          # The diff is fetched separately, so make sure the head did not move around it.
-          for sha in "$(jq -r '.head.sha' "$pr")" "$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq '.head.sha')"; do
-            if [[ "$sha" != "$RUN_HEAD_SHA" ]]; then
-              echo "::error::Pull request #$PR_NUMBER head moved during the review; the newer push gets its own review."
-              exit 1
-            fi
-          done
+          if [[ "$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq '.head.sha')" != "$RUN_HEAD_SHA" ]]; then
+            echo "::error::Pull request #$PR_NUMBER head moved during context preparation; the newer push gets its own review."
+            exit 1
+          fi
 
       - name: Run pull request reviewer
         env:
           MALIBU_API_KEY: ${{ secrets.MALIBU_API_KEY }}
           REVIEWER_MODEL: ${{ vars.PR_REVIEWER_MODEL || 'malibu/z-ai/glm-5.3' }}
-          OPENCODE_PERMISSION: '{"*":"deny","read":{"*":"allow",".git":"deny",".git/**":"deny","*.env":"deny","*.env.*":"deny"},"glob":"allow","grep":"allow","mark-pr-ready":"allow","external_directory":"deny"}'
+          OPENCODE_PERMISSION: '{"*":"deny","read":{"*":"allow",".git":"deny",".git/**":"deny","*.env":"deny","*.env.*":"deny","**/.env":"deny","**/.env.*":"deny"},"glob":"allow","grep":"allow","mark-pr-ready":"allow","external_directory":"deny"}'
         run: |
           set -euo pipefail
           if [[ -z "${MALIBU_API_KEY:-}" ]]; then
             echo "::error::MALIBU_API_KEY secret is not configured."
             exit 1
           fi
-          if ! [[ "$REVIEWER_MODEL" =~ ^[a-zA-Z0-9._:/-]+$ ]]; then
+          if ! [[ "$REVIEWER_MODEL" =~ ^[a-zA-Z0-9][a-zA-Z0-9._:/-]*$ ]]; then
             echo "::error::Invalid PR_REVIEWER_MODEL format."
             exit 1
           fi
@@ -218,7 +236,7 @@ jobs:
           Review this pull request using the trusted reviewer instructions. Start with `.pr-review/pull-request.json`, `.pr-review/diff.patch`, and `AGENTS.md`. Read relevant `docs/adrs/`, `golden/`, `specs/`, and nearby default-branch files when relevant to the changed files. Use only the read, glob, grep, and mark-pr-ready tools. Return only the final review comment in the agent's required output format. Never include progress narration or passed-check summaries.
           EOF
 
-          if ! jq -ers 'map(select(.type == "text") | .part.text) | last | select(length > 0)' "$EVENTS_FILE" > "$RESPONSE_FILE"; then
+          if ! jq -ers 'map(select(.type == "text") | .part.text) | last | select(type == "string" and test("\\S"))' "$EVENTS_FILE" > "$RESPONSE_FILE"; then
             echo "Pull request reviewer did not produce a final response." >&2
             exit 1
           fi
@@ -241,7 +259,7 @@ jobs:
               printf '> [!NOTE]\n> Stale: this reviews %s, but the pull request head is now %s.\n\n' "$RUN_HEAD_SHA" "$head"
             fi
             # Drop anything in the response that looks like our marker; the real one is the last line.
-            grep -vi '<!-- pr-reviewer' "$RESPONSE_FILE" || true
+            grep -viE '<!--[[:space:]]*pr-reviewer' "$RESPONSE_FILE" || true
             printf '\n<!-- pr-reviewer sha=%s ready=%s -->\n' "$RUN_HEAD_SHA" "$ready"
           } > "$COMMENT_FILE"
 
@@ -298,7 +316,7 @@ jobs:
           pr="$RUNNER_TEMP/pull-request.json"
           gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" > "$pr"
           head="$(jq -r '.head.sha' "$pr")"
-          clean="$(gh api "repos/$GITHUB_REPOSITORY/commits/$head/status" |
+          clean="$(gh api "repos/$GITHUB_REPOSITORY/commits/$head/status?per_page=100" |
             jq --arg prefix "PR #$PR_NUMBER:" '
               [.statuses[] | select(.context == "pr-reviewer")] | first // {}
               | .state == "success" and ((.description // "") | startswith($prefix))

@@ -11,6 +11,8 @@ permission:
     ".git/**": deny
     "*.env": deny
     "*.env.*": deny
+    "**/.env": deny
+    "**/.env.*": deny
   glob: allow
   grep: allow
   mark-pr-ready: allow

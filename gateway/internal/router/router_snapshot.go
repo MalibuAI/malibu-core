@@ -251,10 +251,6 @@ type discoveredFieldPresence struct {
 	CustomTools    bool
 }
 
-func mergeBaseAndDiscoveredModels(base, discovered []config.RouterBackendModelConfig) ([]config.RouterBackendModelConfig, int) {
-	return mergeBaseAndDiscoveredModelsWithEnrich(base, discovered, false)
-}
-
 func mergeBaseAndDiscoveredModelsWithEnrich(base, discovered []config.RouterBackendModelConfig, enrichStaticModels bool) ([]config.RouterBackendModelConfig, int) {
 	return mergeBaseAndDiscoveredModelsWithPresence(base, discovered, nil, enrichStaticModels)
 }
@@ -385,6 +381,7 @@ func applyDiscoveredEnrichment(
 	}
 	if len(dst.SupportedReasoningEfforts) == 0 && len(disc.SupportedReasoningEfforts) > 0 {
 		dst.SupportedReasoningEfforts = append([]string(nil), disc.SupportedReasoningEfforts...)
+		dst.ReasoningEffortMap = filterEffortMapTargets(dst.ReasoningEffortMap, dst.SupportedReasoningEfforts)
 	}
 	if dst.CustomTools == nil && pres.CustomTools && disc.CustomTools != nil {
 		v := *disc.CustomTools
@@ -430,11 +427,36 @@ func applyDiscoveredEnrichment(
 	}
 	if len(disc.SupportedReasoningEfforts) > 0 {
 		dst.SupportedReasoningEfforts = append([]string(nil), disc.SupportedReasoningEfforts...)
+		dst.ReasoningEffortMap = filterEffortMapTargets(dst.ReasoningEffortMap, dst.SupportedReasoningEfforts)
 	}
 	if pres.CustomTools && disc.CustomTools != nil {
 		v := *disc.CustomTools
 		dst.CustomTools = &v
 	}
+}
+
+func filterEffortMapTargets(src map[string]string, supported []string) map[string]string {
+	if len(src) == 0 {
+		return src
+	}
+	allowed := make(map[string]struct{}, len(supported))
+	for _, eff := range supported {
+		norm := strings.ToLower(strings.TrimSpace(eff))
+		if norm != "" {
+			allowed[norm] = struct{}{}
+		}
+	}
+	filtered := make(map[string]string, len(src))
+	for k, target := range src {
+		normTarget := strings.ToLower(strings.TrimSpace(target))
+		if _, ok := allowed[normTarget]; ok {
+			filtered[k] = target
+		}
+	}
+	if len(filtered) == 0 {
+		return nil
+	}
+	return filtered
 }
 
 func (m *routerBackendManager) reloadSnapshotBytes(raw, sigRaw []byte, now time.Time, dryRun bool) (RouterSnapshotStatus, error) {

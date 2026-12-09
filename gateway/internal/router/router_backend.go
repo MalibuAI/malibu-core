@@ -625,32 +625,11 @@ func (s *Server) mergeRouterBackendModels(body map[string]any, poolID string, is
 	if !ok {
 		data = []any{}
 	}
-	seenNorm := make(map[string]struct{}, len(data))
-	seenExactLower := make(map[string]bool, len(data))
-	for _, item := range data {
-		entry, ok := item.(map[string]any)
-		if !ok {
-			continue
-		}
-		if id, ok := entry["id"].(string); ok && id != "" {
-			seenNorm[config.NormalizeModelKey(id)] = struct{}{}
-			seenExactLower[strings.ToLower(id)] = true
-		}
-		if aliases, ok := entry["aliases"].([]any); ok {
-			for _, rawAlias := range aliases {
-				if alias, ok := rawAlias.(string); ok && alias != "" {
-					seenExactLower[strings.ToLower(alias)] = true
-				}
-			}
-		}
-	}
 	now := s.now().UTC()
 	created := s.createdAt
 	if created <= 0 {
 		created = now.Unix()
 	}
-	// Reserve all advertised model IDs before emitting aliases so an alias on one
-	// route never claims another model's primary id.
 	ordered := s.routerBackend.orderedModels()
 	byExistingID := make(map[string]int, len(data)*2)
 	for i, existing := range data {
@@ -667,23 +646,61 @@ func (s *Server) mergeRouterBackendModels(body map[string]any, poolID string, is
 			}
 		}
 	}
-	for _, m := range ordered {
-		if !s.routerBackend.allBreakersOpen(m, now) {
-			seenExactLower[strings.ToLower(m.ID)] = true
-		}
-	}
-	for _, m := range ordered {
+	// Plan idle coordinator placeholder replacements before populating seenExactLower
+	// so replaced placeholders do not suppress the upgraded routed entry's aliases.
+	orderMatchesExisting := make(map[int]int, len(ordered))
+	upgradeSlotToOrder := make(map[int]int)
+	for orderIdx, m := range ordered {
 		normID := config.NormalizeModelKey(m.ID)
 		lowerID := strings.ToLower(strings.TrimSpace(m.ID))
-		if idx, exists := byExistingID[lowerID]; exists {
-			if shouldUpgradeIdleCatalogEntry(data[idx]) && !s.routerBackend.allBreakersOpen(m, now) {
-				data[idx] = s.buildRoutedModelEntry(m, created, isDemo, seenExactLower)
+		idx, exists := byExistingID[lowerID]
+		if !exists && normID != "" {
+			idx, exists = byExistingID[normID]
+		}
+		if exists {
+			orderMatchesExisting[orderIdx] = idx
+			if _, claimed := upgradeSlotToOrder[idx]; !claimed && shouldUpgradeIdleCatalogEntry(data[idx]) && !s.routerBackend.allBreakersOpen(m, now) {
+				upgradeSlotToOrder[idx] = orderIdx
 			}
+		}
+	}
+	seenNorm := make(map[string]struct{}, len(data)+len(ordered))
+	seenExactLower := make(map[string]bool, len(data)*2+len(ordered))
+	for i, item := range data {
+		if _, upgraded := upgradeSlotToOrder[i]; upgraded {
 			continue
 		}
-		if idx, exists := byExistingID[normID]; exists {
-			if shouldUpgradeIdleCatalogEntry(data[idx]) && !s.routerBackend.allBreakersOpen(m, now) {
+		entry, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		if id, ok := entry["id"].(string); ok && id != "" {
+			seenNorm[config.NormalizeModelKey(id)] = struct{}{}
+			seenExactLower[strings.ToLower(id)] = true
+		}
+		if aliases, ok := entry["aliases"].([]any); ok {
+			for _, rawAlias := range aliases {
+				if alias, ok := rawAlias.(string); ok && alias != "" {
+					seenExactLower[strings.ToLower(alias)] = true
+				}
+			}
+		}
+	}
+	// Reserve all advertised model IDs before emitting aliases so an alias on one
+	// route never claims another model's primary id.
+	for _, m := range ordered {
+		if !s.routerBackend.allBreakersOpen(m, now) {
+			seenExactLower[strings.ToLower(strings.TrimSpace(m.ID))] = true
+		}
+	}
+	for orderIdx, m := range ordered {
+		normID := config.NormalizeModelKey(m.ID)
+		if idx, exists := orderMatchesExisting[orderIdx]; exists {
+			if upgradeOrderIdx, ok := upgradeSlotToOrder[idx]; ok && upgradeOrderIdx == orderIdx {
 				data[idx] = s.buildRoutedModelEntry(m, created, isDemo, seenExactLower)
+				if normID != "" {
+					seenNorm[normID] = struct{}{}
+				}
 			}
 			continue
 		}
@@ -1152,12 +1169,33 @@ func (s *Server) willDispatchRouted(ctx context.Context, r *http.Request, model 
 	if !isRouted || (modelCfg.AllowSpillover && r != nil && hasNonEmptyHeaderValue(r.Header, poolSelectHeader)) {
 		return config.RouterBackendModelConfig{}, false, nil
 	}
-	coordServes, poolErr := s.coordinatorServesModel(ctx, model)
-	if poolErr != nil {
-		return config.RouterBackendModelConfig{}, false, poolErr
+	candidates := make([]string, 0, 2+len(modelCfg.Aliases))
+	seen := make(map[string]struct{}, 2+len(modelCfg.Aliases))
+	addCandidate := func(raw string) {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return
+		}
+		key := strings.ToLower(trimmed)
+		if _, dup := seen[key]; dup {
+			return
+		}
+		seen[key] = struct{}{}
+		candidates = append(candidates, trimmed)
 	}
-	if coordServes {
-		return modelCfg, false, nil
+	addCandidate(model)
+	addCandidate(modelCfg.ID)
+	for _, alias := range modelCfg.Aliases {
+		addCandidate(alias)
+	}
+	for _, candidate := range candidates {
+		coordServes, poolErr := s.coordinatorServesModel(ctx, candidate)
+		if poolErr != nil {
+			return config.RouterBackendModelConfig{}, false, poolErr
+		}
+		if coordServes {
+			return modelCfg, false, nil
+		}
 	}
 	return modelCfg, true, nil
 }
@@ -1192,7 +1230,11 @@ func validateAndNormalizeRoutedTools(raw any, customAllowed bool) (any, error) {
 			continue
 		}
 		typ, _ := tool["type"].(string)
-		if typ != "custom" {
+		_, hasCustom := tool["custom"]
+		if !strings.EqualFold(strings.TrimSpace(typ), "custom") {
+			if hasCustom && !customAllowed {
+				return nil, &routedClientRequestError{code: "unsupported_tool_type", message: "custom tools are not supported on this route"}
+			}
 			out[i] = item
 			continue
 		}
@@ -1326,7 +1368,12 @@ func validateAndNormalizeRoutedToolChoice(raw any, customAllowed bool) (any, err
 	if !ok {
 		return raw, nil
 	}
-	if typ, _ := m["type"].(string); typ != "custom" {
+	typ, _ := m["type"].(string)
+	_, hasCustom := m["custom"]
+	if !strings.EqualFold(strings.TrimSpace(typ), "custom") {
+		if hasCustom && !customAllowed {
+			return nil, &routedClientRequestError{code: "unsupported_tool_type", message: "custom tool_choice is not supported on this route"}
+		}
 		return raw, nil
 	}
 	if !customAllowed {

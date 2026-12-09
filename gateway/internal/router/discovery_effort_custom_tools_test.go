@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/augstar/macprovider-gateway/internal/config"
 )
@@ -161,6 +162,7 @@ func TestModelsUpgradesIdleCoordinatorEntryToFullRoutedMetadataAndDisclosure(t *
 						"provider_count":     0,
 						"max_context_tokens": 131072,
 						"total_slots":        0,
+						"aliases":            []string{"glm-5.3-flash-uncensored"},
 						"verification_tier":  "verified",
 						"capabilities": map[string]any{
 							"tools":           true,
@@ -262,8 +264,16 @@ func TestModelsUpgradesIdleCoordinatorEntryToFullRoutedMetadataAndDisclosure(t *
 	if caps["vision"] != true {
 		t.Fatalf("upgraded routed entry kept stale capabilities: %+v", caps)
 	}
-	if aliases, _ := glm["aliases"].([]any); len(aliases) == 0 {
-		t.Fatalf("upgraded routed entry missing routed aliases: %+v", glm)
+	var gotAliases []string
+	if rawAliases, ok := glm["aliases"].([]any); ok {
+		for _, a := range rawAliases {
+			if s, ok := a.(string); ok {
+				gotAliases = append(gotAliases, s)
+			}
+		}
+	}
+	if !slices.Contains(gotAliases, "glm-5.3-flash-uncensored") {
+		t.Fatalf("upgraded routed entry lost canonical alias from replaced idle placeholder: %+v", glm["aliases"])
 	}
 
 	// Remaining idle model (available:false) must NOT trigger "partial" disclosure
@@ -838,5 +848,132 @@ func TestGeneratedDeltaStringBytesCountsCustomToolInput(t *testing.T) {
 	n, ok := generatedDeltaStringBytes(delta)
 	if !ok || n != int64(len("patch-body")) {
 		t.Fatalf("generatedDeltaStringBytes=(%d, %v), want (%d, true)", n, ok, len("patch-body"))
+	}
+}
+
+func TestPartialCapabilitiesDoNotWipeStaticAndPruneEffortMap(t *testing.T) {
+	var rawDisc upstreamDiscoveredModel
+	if err := json.Unmarshal([]byte(`{
+		"id": "deepseek/deepseek-v4.1-flash",
+		"capabilities": {
+			"max_output_tokens": 32768,
+			"supported_reasoning_efforts": ["medium", "high"]
+		}
+	}`), &rawDisc); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	disc, pres := convertDiscoveredModelWithPresence(
+		rawDisc,
+		config.RouterBackendDiscoverySourceConfig{BaseURL: "https://router.example"},
+		config.RouterBackendDiscoveryConfig{},
+	)
+	if pres.Vision || pres.Tools || pres.Reasoning || pres.ResponseFormat || !pres.MaxOutput {
+		t.Fatalf("partial capabilities set wrong presence flags: %+v", pres)
+	}
+	static := []config.RouterBackendModelConfig{{
+		ID:                        "deepseek/deepseek-v4.1-flash",
+		UpstreamID:                "deepseek/deepseek-v4.1-flash",
+		ContextWindow:             1000000,
+		MaxOutputTokens:           65536,
+		Vision:                    true,
+		Tools:                     true,
+		Reasoning:                 true,
+		ResponseFormat:            true,
+		SupportedReasoningEfforts: []string{"low", "medium", "high"},
+		ReasoningEffortMap:        map[string]string{"fast": "low", "deep": "high"},
+	}}
+	merged, _ := mergeBaseAndDiscoveredModelsWithPresence(
+		static,
+		[]config.RouterBackendModelConfig{disc},
+		map[string]discoveredFieldPresence{"deepseek/deepseek-v4.1-flash": pres},
+		true,
+	)
+	if !merged[0].Vision || !merged[0].Tools || !merged[0].Reasoning || !merged[0].ResponseFormat || merged[0].MaxOutputTokens != 32768 {
+		t.Fatalf("partial capabilities wiped static booleans: %+v", merged[0])
+	}
+	if _, staleKept := merged[0].ReasoningEffortMap["fast"]; staleKept || merged[0].ReasoningEffortMap["deep"] != "high" {
+		t.Fatalf("expected stale effort mapping removed and valid mapping retained: %+v", merged[0].ReasoningEffortMap)
+	}
+}
+
+func TestWillDispatchRoutedMatchesCanonicalIDForAliases(t *testing.T) {
+	coordSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/poolz" {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"pool": []any{map[string]any{
+					"provider_id":      "p-1",
+					"model_id":         "kimi-k3.1-pro-uncensored",
+					"available":        true,
+					"routing_eligible": true,
+					"slots_free":       1,
+					"slots_total":      1,
+				}},
+			})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"object": "list", "data": []any{}})
+	}))
+	defer coordSrv.Close()
+
+	_, _, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(cfg *config.Config) {
+		testRouterBackendConfig(coordSrv.URL, "http://127.0.0.1:1")(cfg)
+		cfg.RouterBackend.Models = []config.RouterBackendModelConfig{{
+			ID:             "kimi-k3.1-pro-uncensored",
+			UpstreamID:     "kimi-k3.1-pro-uncensored",
+			Aliases:        []string{"moonshotai/kimi-k3.1-pro-uncensored"},
+			AllowSpillover: true,
+		}}
+	})
+	s := &Server{
+		cfg:           cfg,
+		client:        coordSrv.Client(),
+		now:           time.Now,
+		routerBackend: newRouterBackendManager(cfg.RouterBackend, cfg.Auth.KeyHashSecret, cfg.NonStreamRequestTimeout()),
+	}
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	_, routed, err := s.willDispatchRouted(req.Context(), req, "moonshotai/kimi-k3.1-pro-uncensored")
+	if err != nil {
+		t.Fatalf("willDispatchRouted err=%v", err)
+	}
+	if routed {
+		t.Fatal("alias request must recognize canonical coordinator pool availability via modelCfg.ID")
+	}
+}
+
+func TestResponsesSSEUnnamedToolCallAndCustomValidationParity(t *testing.T) {
+	// Exercise responsesInputToChatMessages and validate non-string description
+	// consistency across coordinator (!nativeCustom) and routed custom tools.
+	msgs, err := responsesInputToChatMessages(nil, json.RawMessage(`"hello"`))
+	if err != nil || len(msgs) != 1 || msgs[0]["content"] != "hello" {
+		t.Fatalf("responsesInputToChatMessages unexpected: msgs=%+v err=%v", msgs, err)
+	}
+	if _, transErr := convertResponsesToolsToChatTools([]map[string]any{{
+		"type":        "custom",
+		"name":        "apply_patch",
+		"description": 123,
+	}}, false); transErr == nil {
+		t.Fatal("expected non-string custom tool description error when !nativeCustom")
+	}
+
+	// Verify an unnamed function_call delta before [DONE] allocates a fresh
+	// non-colliding output_index and emits response.output_item.added first.
+	rec := httptest.NewRecorder()
+	adapter := newResponsesAdapter(rec, "resp_unnamed", time.Now)
+	adapter.stream = true
+	adapter.model = "test-model"
+	adapter.WriteHeader(http.StatusOK)
+	adapter.handleChatStreamLine(`data: {"id":"c1","model":"test-model","choices":[{"index":0,"delta":{"content":"hi"}}]}`)
+	adapter.handleChatStreamLine(`data: {"id":"c1","model":"test-model","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_un","type":"function","function":{"arguments":"{\"a\":1}"}}]},"finish_reason":"tool_calls"}]}`)
+	adapter.handleChatStreamLine(`data: [DONE]`)
+	adapter.finish()
+	sse := rec.Body.String()
+	addedIdx := strings.Index(sse, `"id":"fc_call_un"`)
+	deltaIdx := strings.Index(sse, `"type":"response.function_call_arguments.delta"`)
+	argsDoneIdx := strings.Index(sse, `"type":"response.function_call_arguments.done"`)
+	if addedIdx < 0 || deltaIdx < addedIdx || argsDoneIdx < deltaIdx {
+		t.Fatalf("expected output_item.added -> delta -> function_call_arguments.done:\n%s", sse)
+	}
+	if !strings.Contains(sse, `"output_index":1`) {
+		t.Fatalf("expected non-colliding output_index 1 for deferred tool call:\n%s", sse)
 	}
 }

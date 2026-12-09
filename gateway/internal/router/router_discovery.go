@@ -59,13 +59,13 @@ type upstreamDiscoveredCaps struct {
 	ContextLength             int      `json:"context_length"`
 	MaxContextToken           int      `json:"max_context_tokens"`
 	MaxOutputTokens           int64    `json:"max_output_tokens"`
-	Vision                    bool     `json:"vision"`
-	Tools                     bool     `json:"tools"`
+	Vision                    *bool    `json:"vision"`
+	Tools                     *bool    `json:"tools"`
 	CustomTools               *bool    `json:"custom_tools"`
-	Reasoning                 bool     `json:"reasoning"`
+	Reasoning                 *bool    `json:"reasoning"`
 	SupportedReasoningEfforts []string `json:"supported_reasoning_efforts"`
 	ReasoningField            string   `json:"reasoning_field"`
-	ResponseFormat            bool     `json:"response_format"`
+	ResponseFormat            *bool    `json:"response_format"`
 }
 
 func discoveryPatternMatches(patterns []string, modelID string) bool {
@@ -139,11 +139,6 @@ func discoveryModelsURL(baseURL string) (string, error) {
 	return u.String(), nil
 }
 
-func convertDiscoveredModel(raw upstreamDiscoveredModel, src config.RouterBackendDiscoverySourceConfig, discCfg config.RouterBackendDiscoveryConfig) config.RouterBackendModelConfig {
-	m, _ := convertDiscoveredModelWithPresence(raw, src, discCfg)
-	return m
-}
-
 func convertDiscoveredModelWithPresence(raw upstreamDiscoveredModel, src config.RouterBackendDiscoverySourceConfig, discCfg config.RouterBackendDiscoveryConfig) (config.RouterBackendModelConfig, discoveredFieldPresence) {
 	id := strings.TrimSpace(raw.ID)
 	ownedBy := strings.TrimSpace(raw.OwnedBy)
@@ -213,14 +208,22 @@ func convertDiscoveredModelWithPresence(raw upstreamDiscoveredModel, src config.
 	var supportedEfforts []string
 	seenEfforts := make(map[string]struct{})
 	if raw.Capabilities != nil {
-		pres.Vision = true
-		pres.Tools = true
-		pres.Reasoning = true
-		pres.ResponseFormat = true
-		vision = raw.Capabilities.Vision
-		tools = raw.Capabilities.Tools
-		reasoning = raw.Capabilities.Reasoning
-		responseFormat = raw.Capabilities.ResponseFormat
+		if raw.Capabilities.Vision != nil {
+			vision = *raw.Capabilities.Vision
+			pres.Vision = true
+		}
+		if raw.Capabilities.Tools != nil {
+			tools = *raw.Capabilities.Tools
+			pres.Tools = true
+		}
+		if raw.Capabilities.Reasoning != nil {
+			reasoning = *raw.Capabilities.Reasoning
+			pres.Reasoning = true
+		}
+		if raw.Capabilities.ResponseFormat != nil {
+			responseFormat = *raw.Capabilities.ResponseFormat
+			pres.ResponseFormat = true
+		}
 		if raw.Capabilities.CustomTools != nil {
 			v := *raw.Capabilities.CustomTools
 			customToolsPtr = &v
@@ -236,7 +239,7 @@ func convertDiscoveredModelWithPresence(raw upstreamDiscoveredModel, src config.
 			}
 		}
 	}
-	if !vision && raw.Architecture != nil {
+	if !pres.Vision && raw.Architecture != nil {
 		for _, mod := range raw.Architecture.InputModalities {
 			if strings.EqualFold(strings.TrimSpace(mod), "image") {
 				vision = true

@@ -28,6 +28,9 @@ type autotuneReleaseValidationOptions struct {
 	// RateFor against the live table (ExpectBaseEquivalent + --config-overlay)
 	// and the candidate effective table.
 	ResolveModelNames string
+	// DeltaGuard enforces automated price-delta circuit breakers (issue #70)
+	// against the live table when active.
+	DeltaGuard buyer.RateCardDeltaGuard
 }
 
 // maxResolveModelNamesBytes bounds the --resolve-model-names input.
@@ -87,27 +90,34 @@ func validatePricingRelease(r *autotuneReleaseValidation, opts autotuneReleaseVa
 			}
 		}
 	}
-	if opts.ResolveModelNames != "" {
+	if opts.ResolveModelNames != "" || opts.DeltaGuard.Active() {
 		if opts.ExpectBaseEquivalent == "" {
-			fail("resolve-model-names: requires --expect-base-equivalent (the live table)")
-			return
-		}
-		names, err := readModelNames(opts.ResolveModelNames)
-		if err != nil {
-			fail("resolve-model-names: %v", err)
+			fail("resolve-model-names/pricing-guard: requires --expect-base-equivalent (the live table)")
 			return
 		}
 		liveCfg, _, err := config.LoadForSIGHUPReloadWithOverlayDigests(opts.ExpectBaseEquivalent, configOverlay)
 		if err != nil {
-			fail("resolve-model-names: live config: %v", err)
+			fail("live config: %v", err)
 			return
 		}
-		for _, name := range names {
-			r.ModelResolutions = append(r.ModelResolutions, autotuneModelResolution{
-				Name: name,
-				Old:  resolvedRate(liveCfg.Rewards.RateCard, name),
-				New:  resolvedRate(cfg.Rewards.RateCard, name),
-			})
+		if opts.DeltaGuard.Active() {
+			if err := buyer.ValidateRateCardDelta(liveCfg.Rewards.RateCard, cfg.Rewards.RateCard, opts.DeltaGuard); err != nil {
+				fail("%v", err)
+			}
+		}
+		if opts.ResolveModelNames != "" {
+			names, err := readModelNames(opts.ResolveModelNames)
+			if err != nil {
+				fail("resolve-model-names: %v", err)
+				return
+			}
+			for _, name := range names {
+				r.ModelResolutions = append(r.ModelResolutions, autotuneModelResolution{
+					Name: name,
+					Old:  resolvedRate(liveCfg.Rewards.RateCard, name),
+					New:  resolvedRate(cfg.Rewards.RateCard, name),
+				})
+			}
 		}
 	}
 }

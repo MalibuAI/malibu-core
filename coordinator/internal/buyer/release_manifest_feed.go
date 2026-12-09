@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/augstar/macprovider-coordinator/internal/config"
@@ -31,6 +32,7 @@ const (
 	releaseManifestFileName    = "release.json"
 	releaseManifestSigFileName = "release.json.sig"
 	releaseManifestSchema      = "macprovider.autotune-release.v1"
+	releaseManifestSchemaV2    = "macprovider.autotune-release.v2"
 	releaseManifestTier2Feed   = "tier2-catalog.json"
 	maxReleaseManifestBytes    = 256 << 10
 	// The manifest and its signature must change together at a release
@@ -70,6 +72,25 @@ type AutotuneFeedsLoadOption func(*autotuneFeedsLoadOptions)
 type autotuneFeedsLoadOptions struct {
 	dropRejectedReleaseManifest bool
 	onDroppedReleaseManifest    func(*ReleaseManifestError)
+	previousFeeds               *AutotuneFeeds
+	now                         func() time.Time
+}
+
+// WithPreviousAutotuneFeeds supplies the currently active feed set during a
+// reload so monotonic sequence anti-rollback checks are enforced on decoupled
+// dynamic feeds (rate_card, demand_rank).
+func WithPreviousAutotuneFeeds(prev AutotuneFeeds) AutotuneFeedsLoadOption {
+	p := prev
+	return func(o *autotuneFeedsLoadOptions) {
+		o.previousFeeds = &p
+	}
+}
+
+// WithAutotuneNow overrides the clock used for optional feed expires_at checks.
+func WithAutotuneNow(now func() time.Time) AutotuneFeedsLoadOption {
+	return func(o *autotuneFeedsLoadOptions) {
+		o.now = now
+	}
 }
 
 // DropRejectedReleaseManifest treats a rejected release manifest as absent:
@@ -104,12 +125,16 @@ func (f AutotuneFeeds) releaseManifestEnabled() bool {
 // every served feed must match its manifest entry by sha256, bytes and
 // signer. Any mismatch fails the load closed so the coordinator never serves
 // a manifest that disagrees with the bytes beside it.
+func isDecoupledDynamicFeedName(name string) bool {
+	return name == "rate-card.json" || name == "demand-rank.json"
+}
+
 func loadReleaseManifest(
 	cfg config.AutotuneFeedsConfig,
 	keyring map[string]ed25519.PublicKey,
 	candidates loadedAutotuneFeed,
 	served []servedReleaseFeed,
-) (manifestJSON, manifestSig []byte, err error) {
+) (manifestJSON, manifestSig []byte, schemaVersion string, err error) {
 	defer func() {
 		if err != nil {
 			err = &ReleaseManifestError{Err: err}
@@ -117,68 +142,74 @@ func loadReleaseManifest(
 	}()
 	candidatePath := strings.TrimSpace(cfg.AutotuneCandidatesPath)
 	if candidatePath == "" || !candidates.enabled() {
-		return nil, nil, nil
+		return nil, nil, "", nil
 	}
 	dir := filepath.Dir(candidatePath)
 	sigPath := filepath.Join(dir, releaseManifestSigFileName)
 	sigBytes, err := os.ReadFile(sigPath)
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil, nil
+		return nil, nil, "", nil
 	}
 	if err != nil {
-		return nil, nil, fmt.Errorf("read %s: %w", releaseManifestSigFileName, err)
+		return nil, nil, "", fmt.Errorf("read %s: %w", releaseManifestSigFileName, err)
 	}
 	manifestBytes, err := os.ReadFile(filepath.Join(dir, releaseManifestFileName))
 	if err != nil {
-		return nil, nil, fmt.Errorf("%s is present but %s is unreadable: %w", releaseManifestSigFileName, releaseManifestFileName, err)
+		return nil, nil, "", fmt.Errorf("%s is present but %s is unreadable: %w", releaseManifestSigFileName, releaseManifestFileName, err)
 	}
 	if len(sigBytes) == 0 || len(sigBytes) > maxAutotuneSidecarBytes || !utf8.Valid(sigBytes) {
-		return nil, nil, fmt.Errorf("%s must be non-empty UTF-8 of at most %d bytes", releaseManifestSigFileName, maxAutotuneSidecarBytes)
+		return nil, nil, "", fmt.Errorf("%s must be non-empty UTF-8 of at most %d bytes", releaseManifestSigFileName, maxAutotuneSidecarBytes)
 	}
 	if len(manifestBytes) == 0 || len(manifestBytes) > maxReleaseManifestBytes || !utf8.Valid(manifestBytes) {
-		return nil, nil, fmt.Errorf("%s must be non-empty UTF-8 of at most %d bytes", releaseManifestFileName, maxReleaseManifestBytes)
+		return nil, nil, "", fmt.Errorf("%s must be non-empty UTF-8 of at most %d bytes", releaseManifestFileName, maxReleaseManifestBytes)
 	}
 	sidecar, signature, err := parseAutotuneSidecar(sigBytes)
 	if err != nil {
-		return nil, nil, fmt.Errorf("%s: %w", releaseManifestSigFileName, err)
+		return nil, nil, "", fmt.Errorf("%s: %w", releaseManifestSigFileName, err)
 	}
 	publicKey, ok := keyring[sidecar.KeyID]
 	if !ok {
-		return nil, nil, fmt.Errorf("%s uses unknown key_id %q", releaseManifestSigFileName, sidecar.KeyID)
+		return nil, nil, "", fmt.Errorf("%s uses unknown key_id %q", releaseManifestSigFileName, sidecar.KeyID)
+	}
+	if !cfg.KeyHasRole(sidecar.KeyID, config.AutotuneKeyRoleCatalog) {
+		return nil, nil, "", fmt.Errorf("%s signer key_id %q lacks required role %q", releaseManifestSigFileName, sidecar.KeyID, config.AutotuneKeyRoleCatalog)
 	}
 	if !ed25519.Verify(publicKey, manifestBytes, signature) {
-		return nil, nil, fmt.Errorf("%s signature verification failed", releaseManifestSigFileName)
+		return nil, nil, "", fmt.Errorf("%s signature verification failed", releaseManifestSigFileName)
 	}
 	if sidecar.KeyID != candidates.verification.KeyID {
-		return nil, nil, fmt.Errorf("%s signer key_id %q != autotune_candidates signer key_id %q", releaseManifestSigFileName, sidecar.KeyID, candidates.verification.KeyID)
+		return nil, nil, "", fmt.Errorf("%s signer key_id %q != autotune_candidates signer key_id %q", releaseManifestSigFileName, sidecar.KeyID, candidates.verification.KeyID)
 	}
-	entries, err := parseReleaseManifest(manifestBytes, sidecar.KeyID, candidates)
+	schemaVersion, entries, err := parseReleaseManifest(manifestBytes, sidecar.KeyID, candidates)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, "", err
 	}
 	for _, feed := range served {
 		entry, ok := entries[feed.name]
 		if !ok {
-			return nil, nil, fmt.Errorf("%s does not bind served feed %s", releaseManifestFileName, feed.name)
+			if schemaVersion == releaseManifestSchemaV2 && isDecoupledDynamicFeedName(feed.name) {
+				continue
+			}
+			return nil, nil, "", fmt.Errorf("%s does not bind served feed %s", releaseManifestFileName, feed.name)
 		}
 		digest := sha256.Sum256(feed.body)
 		if entry.Bytes != int64(len(feed.body)) || entry.SHA256 != hex.EncodeToString(digest[:]) {
-			return nil, nil, fmt.Errorf("%s binding for %s does not match the served bytes", releaseManifestFileName, feed.name)
+			return nil, nil, "", fmt.Errorf("%s binding for %s does not match the served bytes", releaseManifestFileName, feed.name)
 		}
 		if entry.SignerKeyID != feed.signer {
-			return nil, nil, fmt.Errorf("%s binds %s to signer %q but its sidecar is signed by %q", releaseManifestFileName, feed.name, entry.SignerKeyID, feed.signer)
+			return nil, nil, "", fmt.Errorf("%s binds %s to signer %q but its sidecar is signed by %q", releaseManifestFileName, feed.name, entry.SignerKeyID, feed.signer)
 		}
 	}
-	return append([]byte(nil), manifestBytes...), append([]byte(nil), sigBytes...), nil
+	return append([]byte(nil), manifestBytes...), append([]byte(nil), sigBytes...), schemaVersion, nil
 }
 
-func parseReleaseManifest(raw []byte, signer string, candidates loadedAutotuneFeed) (map[string]releaseManifestEntry, error) {
+func parseReleaseManifest(raw []byte, signer string, candidates loadedAutotuneFeed) (string, map[string]releaseManifestEntry, error) {
 	var top map[string]json.RawMessage
 	if err := decodeStrictJSON(raw, &top); err != nil {
-		return nil, fmt.Errorf("%s schema: %w", releaseManifestFileName, err)
+		return "", nil, fmt.Errorf("%s schema: %w", releaseManifestFileName, err)
 	}
 	if err := requireExactJSONKeys(top, releaseManifestTopLevelKeys); err != nil {
-		return nil, fmt.Errorf("%s schema: %w", releaseManifestFileName, err)
+		return "", nil, fmt.Errorf("%s schema: %w", releaseManifestFileName, err)
 	}
 	var schemaVersion, releaseID, policyVersion, generatedAt string
 	for key, dst := range map[string]*string{
@@ -187,25 +218,25 @@ func parseReleaseManifest(raw []byte, signer string, candidates loadedAutotuneFe
 	} {
 		value, err := releaseManifestString(top[key])
 		if err != nil {
-			return nil, fmt.Errorf("%s schema: %s: %w", releaseManifestFileName, key, err)
+			return "", nil, fmt.Errorf("%s schema: %s: %w", releaseManifestFileName, key, err)
 		}
 		*dst = value
 	}
-	if schemaVersion != releaseManifestSchema {
-		return nil, fmt.Errorf("%s schema_version %q != %q", releaseManifestFileName, schemaVersion, releaseManifestSchema)
+	if schemaVersion != releaseManifestSchema && schemaVersion != releaseManifestSchemaV2 {
+		return "", nil, fmt.Errorf("%s schema_version %q not in {%q, %q}", releaseManifestFileName, schemaVersion, releaseManifestSchema, releaseManifestSchemaV2)
 	}
 	if releaseID != candidates.verification.Version {
-		return nil, fmt.Errorf("%s release_id %q != autotune_candidates version %q", releaseManifestFileName, releaseID, candidates.verification.Version)
+		return "", nil, fmt.Errorf("%s release_id %q != autotune_candidates version %q", releaseManifestFileName, releaseID, candidates.verification.Version)
 	}
 	if policyVersion != candidates.verification.PolicyVersion {
-		return nil, fmt.Errorf("%s policy_version %q != autotune_candidates policy_version %q", releaseManifestFileName, policyVersion, candidates.verification.PolicyVersion)
+		return "", nil, fmt.Errorf("%s policy_version %q != autotune_candidates policy_version %q", releaseManifestFileName, policyVersion, candidates.verification.PolicyVersion)
 	}
 	var rawFeeds map[string]map[string]json.RawMessage
 	if err := json.Unmarshal(top["feeds"], &rawFeeds); err != nil {
-		return nil, fmt.Errorf("%s schema: feeds: %w", releaseManifestFileName, err)
+		return "", nil, fmt.Errorf("%s schema: feeds: %w", releaseManifestFileName, err)
 	}
 	if strings.TrimSpace(generatedAt) == "" || len(rawFeeds) == 0 {
-		return nil, fmt.Errorf("%s requires generated_at and feeds", releaseManifestFileName)
+		return "", nil, fmt.Errorf("%s requires generated_at and feeds", releaseManifestFileName)
 	}
 	names := make([]string, 0, len(rawFeeds))
 	for name := range rawFeeds {
@@ -216,16 +247,16 @@ func parseReleaseManifest(raw []byte, signer string, candidates loadedAutotuneFe
 	for _, name := range names {
 		entry, err := parseReleaseManifestEntry(rawFeeds[name])
 		if err != nil {
-			return nil, fmt.Errorf("%s feed %s: %w", releaseManifestFileName, name, err)
+			return "", nil, fmt.Errorf("%s feed %s: %w", releaseManifestFileName, name, err)
 		}
 		// One signature stands for every static feed, so each must name the
 		// manifest signer. The Tier-2 catalog keeps its own Tier-2 signer.
 		if name != releaseManifestTier2Feed && entry.SignerKeyID != signer {
-			return nil, fmt.Errorf("%s binds %s to signer %q, not the manifest signer %q", releaseManifestFileName, name, entry.SignerKeyID, signer)
+			return "", nil, fmt.Errorf("%s binds %s to signer %q, not the manifest signer %q", releaseManifestFileName, name, entry.SignerKeyID, signer)
 		}
 		entries[name] = entry
 	}
-	return entries, nil
+	return schemaVersion, entries, nil
 }
 
 func parseReleaseManifestEntry(fields map[string]json.RawMessage) (releaseManifestEntry, error) {

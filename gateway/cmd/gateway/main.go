@@ -142,6 +142,33 @@ func main() {
 	// #2268: after journal recovery and before the listener, so this process
 	// has admitted nothing and journaled settlements land first.
 	releaseOrphanedReservations(ctx, store, bootedAt)
+	if cfg.RouterBackend.Enabled && cfg.RouterBackend.SnapshotPath != "" {
+		st, err := gatewayRouter.ReloadRouterBackendSnapshot(false)
+		if err != nil {
+			slog.Error("initial router_backend snapshot verification failed", "path", cfg.RouterBackend.SnapshotPath, "error", err)
+			os.Exit(1)
+		}
+		slog.Info("router_backend signed snapshot loaded", "version", st.SnapshotVersion, "sha256", st.SnapshotSHA256, "models", st.ModelsCount)
+		go runRouterSnapshotSIGHUP(ctx, gatewayRouter)
+		if cfg.RouterBackend.SnapshotPollSeconds > 0 {
+			go runRouterSnapshotPoller(ctx, gatewayRouter, time.Duration(cfg.RouterBackend.SnapshotPollSeconds)*time.Second)
+		}
+	}
+	if cfg.RouterBackend.Enabled && cfg.RouterBackend.Discovery.Enabled {
+		if added, err := gatewayRouter.RefreshRouterBackendDiscovery(ctx); err != nil {
+			slog.Warn("initial router_backend discovery refresh failed; serving configured routes", "error", err)
+		} else {
+			slog.Info("router_backend discovery initialized", "discovered_models", added)
+		}
+		poll := time.Duration(cfg.RouterBackend.Discovery.PollSeconds) * time.Second
+		if poll <= 0 {
+			poll = 60 * time.Second
+		}
+		if poll < 5*time.Second {
+			poll = 5 * time.Second
+		}
+		go runRouterDiscoveryPoller(ctx, gatewayRouter, poll)
+	}
 	httpServer := newHTTPServer(cfg.Address(), gatewayRouter.Handler())
 	go func() {
 		slog.Info("gateway listening", "address", cfg.Address())
@@ -171,6 +198,58 @@ const gracefulShutdownTimeout = 40 * time.Second
 func waitForShutdownSignal(ctx context.Context, stop context.CancelFunc) {
 	<-ctx.Done()
 	stop()
+}
+
+func runRouterSnapshotSIGHUP(ctx context.Context, srv *router.Server) {
+	ch := make(chan os.Signal, 1)
+	signal.Notify(ch, syscall.SIGHUP)
+	defer signal.Stop(ch)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ch:
+			st, err := srv.ReloadRouterBackendSnapshot(false)
+			if err != nil {
+				slog.Warn("SIGHUP router_backend snapshot reload rejected; keeping active snapshot", "error", err)
+			} else {
+				slog.Info("SIGHUP router_backend snapshot reloaded", "version", st.SnapshotVersion, "sha256", st.SnapshotSHA256, "models", st.ModelsCount)
+			}
+		}
+	}
+}
+
+func runRouterSnapshotPoller(ctx context.Context, srv *router.Server, interval time.Duration) {
+	if interval < 5*time.Second {
+		interval = 5 * time.Second
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if _, err := srv.ReloadRouterBackendSnapshot(false); err != nil {
+				slog.Warn("router_backend snapshot poll failed; keeping active snapshot", "error", err)
+			}
+		}
+	}
+}
+
+func runRouterDiscoveryPoller(ctx context.Context, srv *router.Server, interval time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if _, err := srv.RefreshRouterBackendDiscovery(ctx); err != nil {
+				slog.Warn("router_backend discovery poll failed; keeping active routes", "error", err)
+			}
+		}
+	}
 }
 
 // drainHTTPServer stops accepting connections and waits, up to timeout, for

@@ -436,6 +436,9 @@ func LoadPreviousNativeMTPFeeds(cfg config.AutotuneFeedsConfig) ([]NativeMTPFeed
 	if err != nil {
 		return nil, []error{err}
 	}
+	if err := cfg.ValidateKeyRoles(); err != nil {
+		return nil, []error{err}
+	}
 	keyring, err := cfg.DecodePublicKeyring()
 	if err != nil {
 		return nil, []error{err}

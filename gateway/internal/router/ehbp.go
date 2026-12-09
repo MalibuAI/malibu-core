@@ -193,7 +193,7 @@ func (s *Server) matchEHBPTEEModel(ctx context.Context, model string) (config.Ro
 		}
 		return config.RouterBackendModelConfig{}, false, nil
 	}
-	for _, m := range s.routerBackend.ordered {
+	for _, m := range s.routerBackend.orderedModels() {
 		if !m.EHBPEnabled || strings.TrimSpace(m.EHBPUpstreamURL) == "" {
 			continue
 		}

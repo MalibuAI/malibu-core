@@ -81,16 +81,31 @@ type routedClientCacheKey struct {
 	headerTimeout  time.Duration
 }
 
+type routerBackendState struct {
+	ordered         []config.RouterBackendModelConfig
+	byKey           map[string]config.RouterBackendModelConfig
+	modelSem        map[string]chan struct{}
+	breakerThresh   int
+	breakerCooldown time.Duration
+	snapshotVersion int64
+	snapshotSHA256  string
+	discoveredCount int
+	reloadedAt      time.Time
+}
+
 type routerBackendManager struct {
 	cfg                    config.RouterBackendConfig
-	ordered                []config.RouterBackendModelConfig
-	byKey                  map[string]config.RouterBackendModelConfig
+	state                  atomic.Pointer[routerBackendState]
+	reloadMu               sync.Mutex
+	baseModels             []config.RouterBackendModelConfig
+	discoveredModels       []config.RouterBackendModelConfig
+	discoveredBySource     map[string][]config.RouterBackendModelConfig
+	lastReloadErr          string
 	client                 *http.Client
 	nonStreamClient        *http.Client
 	nonStreamHeaderTimeout time.Duration
 	billingClient          *http.Client
 	globalSem              chan struct{}
-	modelSem               map[string]chan struct{}
 	acctMu                 sync.Mutex
 	acctInFlight           map[string]int
 	cacheSecret            []byte
@@ -150,21 +165,36 @@ func cloneTransportWithConnectAndHeaderTimeout(connectTimeout, headerTimeout tim
 	return tr
 }
 
-func newRouterBackendManager(cfg config.RouterBackendConfig, keyHashSecret string, nonStreamTimeout time.Duration) *routerBackendManager {
-	if !cfg.Enabled {
-		return nil
+func buildRouterBackendState(
+	models []config.RouterBackendModelConfig,
+	perModelCap int,
+	prevSem map[string]chan struct{},
+	breakerThresh int,
+	breakerCooldown time.Duration,
+	snapshotVersion int64,
+	snapshotSHA256 string,
+	discoveredCount int,
+	reloadedAt time.Time,
+) *routerBackendState {
+	ordered := append([]config.RouterBackendModelConfig(nil), models...)
+	byKey := make(map[string]config.RouterBackendModelConfig, len(ordered)*2)
+	modelSem := make(map[string]chan struct{}, len(ordered))
+	if perModelCap < 1 {
+		perModelCap = 1
 	}
-	byKey := make(map[string]config.RouterBackendModelConfig, len(cfg.Models)*2)
-	modelSem := make(map[string]chan struct{}, len(cfg.Models))
-	perModelCap := max(cfg.PerModelConcurrency, 1)
-	globalCap := max(cfg.MaxConcurrency, 1)
-	for _, m := range cfg.Models {
+	for _, m := range ordered {
 		byKey[strings.ToLower(strings.TrimSpace(m.ID))] = m
 		byKey[config.NormalizeModelKey(m.ID)] = m
+		if prevSem != nil {
+			if existing, ok := prevSem[m.ID]; ok && existing != nil {
+				modelSem[m.ID] = existing
+				continue
+			}
+		}
 		modelSem[m.ID] = make(chan struct{}, perModelCap)
 	}
 	// Index operator-configured aliases second so primary model IDs always win.
-	for _, m := range cfg.Models {
+	for _, m := range ordered {
 		for _, rawAlias := range m.Aliases {
 			alias := strings.TrimSpace(rawAlias)
 			if alias == "" || strings.EqualFold(alias, "default") || config.IsPoolModelID(alias) {
@@ -181,6 +211,25 @@ func newRouterBackendManager(cfg config.RouterBackendConfig, keyHashSecret strin
 			}
 		}
 	}
+	return &routerBackendState{
+		ordered:         ordered,
+		byKey:           byKey,
+		modelSem:        modelSem,
+		breakerThresh:   max(breakerThresh, 1),
+		breakerCooldown: max(breakerCooldown, time.Second),
+		snapshotVersion: snapshotVersion,
+		snapshotSHA256:  snapshotSHA256,
+		discoveredCount: discoveredCount,
+		reloadedAt:      reloadedAt,
+	}
+}
+
+func newRouterBackendManager(cfg config.RouterBackendConfig, keyHashSecret string, nonStreamTimeout time.Duration) *routerBackendManager {
+	if !cfg.Enabled {
+		return nil
+	}
+	perModelCap := max(cfg.PerModelConcurrency, 1)
+	globalCap := max(cfg.MaxConcurrency, 1)
 	secret := strings.TrimSpace(cfg.CacheKeySecret)
 	if secret == "" {
 		secret = keyHashSecret
@@ -196,21 +245,48 @@ func newRouterBackendManager(cfg config.RouterBackendConfig, keyHashSecret strin
 	// Ensure upCtx deadline deterministically fires before Transport.ResponseHeaderTimeout
 	// on non-streaming requests so there is no timer race.
 	nonStreamHeaderTimeout += 30 * time.Second
-	return &routerBackendManager{
+	mgr := &routerBackendManager{
 		cfg:                    cfg,
-		ordered:                append([]config.RouterBackendModelConfig(nil), cfg.Models...),
-		byKey:                  byKey,
+		baseModels:             append([]config.RouterBackendModelConfig(nil), cfg.Models...),
+		discoveredBySource:     make(map[string][]config.RouterBackendModelConfig),
 		client:                 &http.Client{Transport: cloneTransportWithHeaderTimeout(timeout), CheckRedirect: noRedirect},
 		nonStreamClient:        &http.Client{Transport: cloneTransportWithHeaderTimeout(nonStreamHeaderTimeout), CheckRedirect: noRedirect},
 		nonStreamHeaderTimeout: nonStreamHeaderTimeout,
 		billingClient:          &http.Client{Timeout: routedBillingTimeout, CheckRedirect: noRedirect},
 		globalSem:              make(chan struct{}, globalCap),
-		modelSem:               modelSem,
 		acctInFlight:           make(map[string]int),
 		cacheSecret:            []byte(secret),
 		headerClients:          make(map[routedClientCacheKey]*http.Client),
 		breakers:               make(map[string]*routerBreakerState),
 	}
+	initial := buildRouterBackendState(
+		cfg.Models,
+		perModelCap,
+		nil,
+		max(cfg.BreakerFailureThreshold, 1),
+		time.Duration(max(cfg.BreakerCooldownSeconds, 1))*time.Second,
+		0,
+		"",
+		0,
+		time.Time{},
+	)
+	mgr.state.Store(initial)
+	return mgr
+}
+
+func (m *routerBackendManager) currentState() *routerBackendState {
+	if m == nil {
+		return nil
+	}
+	return m.state.Load()
+}
+
+func (m *routerBackendManager) orderedModels() []config.RouterBackendModelConfig {
+	st := m.currentState()
+	if st == nil {
+		return nil
+	}
+	return st.ordered
 }
 
 func (s *Server) trackRoutedHold(holdID string) func() {
@@ -244,13 +320,14 @@ func (s *Server) isRoutedHoldInFlight(holdID string) bool {
 }
 
 func (m *routerBackendManager) matchModel(model string) (config.RouterBackendModelConfig, bool) {
-	if m == nil {
+	st := m.currentState()
+	if st == nil {
 		return config.RouterBackendModelConfig{}, false
 	}
-	if entry, ok := m.byKey[strings.ToLower(strings.TrimSpace(model))]; ok {
+	if entry, ok := st.byKey[strings.ToLower(strings.TrimSpace(model))]; ok {
 		return entry, true
 	}
-	if entry, ok := m.byKey[config.NormalizeModelKey(model)]; ok {
+	if entry, ok := st.byKey[config.NormalizeModelKey(model)]; ok {
 		return entry, true
 	}
 	return config.RouterBackendModelConfig{}, false
@@ -399,6 +476,14 @@ func (m *routerBackendManager) recordSuccess(endpoint string) {
 func (m *routerBackendManager) recordFailure(endpoint string, now time.Time) {
 	threshold := max(m.cfg.BreakerFailureThreshold, 1)
 	cooldown := time.Duration(max(m.cfg.BreakerCooldownSeconds, 1)) * time.Second
+	if st := m.currentState(); st != nil {
+		if st.breakerThresh > 0 {
+			threshold = st.breakerThresh
+		}
+		if st.breakerCooldown > 0 {
+			cooldown = st.breakerCooldown
+		}
+	}
 	m.breakerMu.Lock()
 	st := m.breakerState(endpoint)
 	st.failures++
@@ -437,7 +522,10 @@ func (m *routerBackendManager) acquireSlots(modelID, accountID string, accountLi
 		releaseAcct()
 		return nil, "routed_backend_busy", false
 	}
-	sem := m.modelSem[modelID]
+	var sem chan struct{}
+	if st := m.currentState(); st != nil {
+		sem = st.modelSem[modelID]
+	}
 	if sem == nil {
 		var once sync.Once
 		return func() {
@@ -559,12 +647,13 @@ func (s *Server) mergeRouterBackendModels(body map[string]any, poolID string, is
 	}
 	// Reserve all advertised model IDs before emitting aliases so an alias on one
 	// route never claims another model's primary id.
-	for _, m := range s.routerBackend.ordered {
+	ordered := s.routerBackend.orderedModels()
+	for _, m := range ordered {
 		if !s.routerBackend.allBreakersOpen(m, now) {
 			seenExactLower[strings.ToLower(m.ID)] = true
 		}
 	}
-	for _, m := range s.routerBackend.ordered {
+	for _, m := range ordered {
 		normID := config.NormalizeModelKey(m.ID)
 		if _, exists := seenNorm[normID]; exists {
 			continue

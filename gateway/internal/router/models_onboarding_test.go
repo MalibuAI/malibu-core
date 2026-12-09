@@ -1,6 +1,7 @@
 package router
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -391,7 +392,9 @@ func TestModelsPreservesCredentialAmbiguityPoolMultiHeadersAndRevokedAudit(t *te
 		{"bad_demo_token", []struct{ k, v string }{{"X-Demo-Token", "forged"}}, http.StatusUnauthorized, "invalid_demo_token"},
 		{"pool_select_without_auth", []struct{ k, v string }{{poolSelectHeader, testPoolID}}, http.StatusUnauthorized, "missing_bearer_token"},
 		{"empty_pool_select_without_auth", []struct{ k, v string }{{poolSelectHeader, ""}}, http.StatusUnauthorized, "missing_bearer_token"},
-		{"blank_bearer_plus_demo", []struct{ k, v string }{{"Authorization", "Bearer   "}, {"X-Demo-Token", "forged"}}, http.StatusBadRequest, "ambiguous_credentials"},
+		{"blank_bearer_with_bad_demo_runs_demo", []struct{ k, v string }{{"Authorization", "Bearer   "}, {"X-Demo-Token", "forged"}}, http.StatusUnauthorized, "invalid_demo_token"},
+		{"basic_auth_plus_demo", []struct{ k, v string }{{"Authorization", "Basic dXNlcjpwYXNz"}, {"X-Demo-Token", "forged"}}, http.StatusBadRequest, "ambiguous_credentials"},
+		{"bearer_plus_x_api_key", []struct{ k, v string }{{"Authorization", "Bearer mp_foo"}, {"X-Api-Key", "mp_bar"}}, http.StatusBadRequest, "ambiguous_credentials"},
 		{"duplicate_auth_empty_first", []struct{ k, v string }{{"Authorization", ""}, {"Authorization", "Bearer mp_foo"}}, http.StatusBadRequest, "ambiguous_credentials"},
 		{"duplicate_demo_tokens", []struct{ k, v string }{{"X-Demo-Token", "a"}, {"X-Demo-Token", "b"}}, http.StatusBadRequest, "ambiguous_credentials"},
 	} {
@@ -484,4 +487,92 @@ func TestModelsRejectsOversizedUpstreamBody(t *testing.T) {
 	rec := assertStatus(t, h, http.MethodGet, "/v1/models", "", "", "1.2.3.4", http.StatusBadGateway)
 	assertErrorCode(t, rec.Body.String(), "coordinator_models_error")
 	assertModelsResponseCacheAndVaryHeaders(t, rec.Header())
+}
+
+func TestModelsPublicFlightDecoupledFromLeaderCancelAndAuditGuards(t *testing.T) {
+	release := make(chan struct{})
+	entered := make(chan struct{})
+	var upstreamCalls atomic.Int32
+	h, store, dbPath, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(cfg *config.Config) {
+		cfg.Coordinator.BuyerURL = "http://coordinator.test"
+	}, WithHTTPClient(&http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Path {
+		case "/v1/models":
+			if upstreamCalls.Add(1) == 1 {
+				close(entered)
+				<-release
+			}
+			return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"application/json"}}, `{"object":"list","data":[{"id":"qwen3-coder","object":"model"}]}`), nil
+		case "/internal/routing":
+			return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"application/json"}}, `{}`), nil
+		default:
+			return responseWithBody(http.StatusNotFound, nil, `{}`), nil
+		}
+	})}))
+
+	leaderCtx, cancelLeader := context.WithCancel(context.Background())
+	leaderDone := make(chan struct{})
+	go func() {
+		defer close(leaderDone)
+		req := httptest.NewRequest(http.MethodGet, "/v1/models", nil).WithContext(leaderCtx)
+		req.Header.Set("X-Real-IP", "198.51.100.11")
+		h.ServeHTTP(httptest.NewRecorder(), req)
+	}()
+	<-entered
+
+	// Cancel leader client mid-flight while a follower waits; follower must still succeed cleanly
+	// and populate the 5s public cache via a single upstream call.
+	cancelLeader()
+	followerDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+		req.Header.Set("X-Real-IP", "198.51.100.12")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		followerDone <- rec
+	}()
+	close(release)
+	<-leaderDone
+	followerRec := <-followerDone
+	if followerRec.Code != http.StatusOK {
+		t.Fatalf("follower after leader cancel status=%d body=%s", followerRec.Code, followerRec.Body.String())
+	}
+	assertModelsOnboardingPayload(t, followerRec.Body.Bytes(), []string{"qwen3-coder"})
+	if upstreamCalls.Load() != 1 {
+		t.Fatalf("upstream calls=%d, want 1 after decoupled coalesced fill", upstreamCalls.Load())
+	}
+
+	// Valid Bearer + conflicting X-Api-Key + internal header must not write audit_events.
+	apiKey := createAccountAndKey(t, store, cfg, "acct_ambiguous_audit")
+	ambigReq := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	ambigReq.Header.Set("Authorization", "Bearer "+apiKey)
+	ambigReq.Header.Set("X-Api-Key", "mp_other")
+	ambigReq.Header.Set("X-MacProvider-Internal-Conv", "conv:ambig")
+	ambigRec := httptest.NewRecorder()
+	h.ServeHTTP(ambigRec, ambigReq)
+	if ambigRec.Code != http.StatusBadRequest {
+		t.Fatalf("ambiguous creds status=%d, want 400 body=%s", ambigRec.Code, ambigRec.Body.String())
+	}
+	if got := countAuditEvents(t, dbPath, "internal_header_injection_stripped"); got != 0 {
+		t.Fatalf("ambiguous credentials wrote audit_events=%d, want 0", got)
+	}
+}
+
+func TestEHBPMultiHeaderPoolSelectorFailsClosed(t *testing.T) {
+	h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(cfg *config.Config) {
+		cfg.Features.EHBP.Enabled = true
+	}, WithHTTPClient(noopClient()))
+	apiKey := createAccountAndKey(t, store, cfg, "acct_ehbp_multi_pool")
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader("ciphertext"))
+	req.Header.Set("Authorization", "Bearer "+apiKey)
+	req.Header.Set("Ehbp-Encapsulated-Key", strings.Repeat("ab", 32))
+	req.Header.Add(poolSelectHeader, "")
+	req.Header.Add(poolSelectHeader, "aaaaaaaaaaaaaaaaaaaaaa")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("EHBP multi-header pool status=%d, want 400 body=%s", rec.Code, rec.Body.String())
+	}
+	assertErrorCode(t, rec.Body.String(), "ehbp_pool_unsupported")
 }

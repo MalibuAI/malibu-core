@@ -114,19 +114,18 @@ type Server struct {
 	publicModelsMu         sync.Mutex
 	publicModelsPayload    []byte
 	publicModelsExpiresAt  time.Time
-	publicModelsSnapshotV  int64
+	publicModelsRouterSt   *routerBackendState
 	publicModelsEHBPEnable bool
 	publicModelsFlight     *publicModelsFlight
 }
 
 type publicModelsFlight struct {
-	done      chan struct{}
-	payload   []byte
-	status    int
-	errType   string
-	errCode   string
-	errMsg    string
-	cancelled bool
+	done    chan struct{}
+	payload []byte
+	status  int
+	errType string
+	errCode string
+	errMsg  string
 }
 
 // readStore returns the read-only view of the database. M2-4: this
@@ -498,18 +497,11 @@ func (s *Server) coordinatorModelsTimeout() time.Duration {
 	return publicUpstreamTimeout
 }
 
-func (s *Server) currentRouterSnapshotVersion() int64 {
-	if st := s.routerBackend.currentState(); st != nil {
-		return st.snapshotVersion
-	}
-	return 0
-}
-
 func (s *Server) cachedPublicModelsLocked(now time.Time) ([]byte, bool) {
 	if len(s.publicModelsPayload) == 0 || !now.Before(s.publicModelsExpiresAt) {
 		return nil, false
 	}
-	if s.publicModelsSnapshotV != s.currentRouterSnapshotVersion() || s.publicModelsEHBPEnable != s.cfg.Features.EHBP.Enabled {
+	if s.publicModelsRouterSt != s.routerBackend.currentState() || s.publicModelsEHBPEnable != s.cfg.Features.EHBP.Enabled {
 		return nil, false
 	}
 	return s.publicModelsPayload, true
@@ -609,10 +601,6 @@ func (s *Server) servePublicModels(w http.ResponseWriter, r *http.Request, start
 		s.publicModelsMu.Unlock()
 		select {
 		case <-flight.done:
-			if flight.cancelled {
-				s.servePublicModelsUncached(w, r)
-				return
-			}
 			if flight.status != 0 {
 				writeError(w, flight.status, flight.errType, flight.errCode, flight.errMsg)
 				return
@@ -624,39 +612,52 @@ func (s *Server) servePublicModels(w http.ResponseWriter, r *http.Request, start
 	}
 	flight := &publicModelsFlight{done: make(chan struct{})}
 	s.publicModelsFlight = flight
+	sampledState := s.routerBackend.currentState()
+	sampledEHBP := s.cfg.Features.EHBP.Enabled
 	s.publicModelsMu.Unlock()
 
-	payload, errStatus, errType, errCode, errMsg := s.buildModelsPayload(r.Context(), requestID(r), r, authResult{}, "", "", false)
-	cancelled := r.Context().Err() != nil && errStatus == http.StatusServiceUnavailable
+	var (
+		payload                  []byte
+		errStatus                int
+		errType, errCode, errMsg string
+		completedNormally        bool
+	)
+	func() {
+		defer func() {
+			s.publicModelsMu.Lock()
+			if !completedNormally {
+				flight.status = http.StatusServiceUnavailable
+				flight.errType = "service_unavailable"
+				flight.errCode = "coordinator_unavailable"
+				flight.errMsg = "Coordinator unavailable"
+			} else if errStatus == 0 {
+				copied := append([]byte(nil), payload...)
+				s.publicModelsPayload = copied
+				s.publicModelsExpiresAt = s.now().Add(publicModelsCacheTTL)
+				s.publicModelsRouterSt = sampledState
+				s.publicModelsEHBPEnable = sampledEHBP
+				flight.payload = copied
+			} else {
+				flight.status = errStatus
+				flight.errType = errType
+				flight.errCode = errCode
+				flight.errMsg = errMsg
+			}
+			s.publicModelsFlight = nil
+			close(flight.done)
+			s.publicModelsMu.Unlock()
+		}()
+		// Decouple shared cache fill from leader client disconnects so a single
+		// aborted probe cannot poison concurrent followers or trigger fan-out.
+		fetchCtx, cancel := context.WithTimeout(context.Background(), s.coordinatorModelsTimeout())
+		defer cancel()
+		payload, errStatus, errType, errCode, errMsg = s.buildModelsPayload(fetchCtx, requestID(r), r, authResult{}, "", "", false)
+		completedNormally = true
+	}()
 
-	s.publicModelsMu.Lock()
-	if errStatus == 0 {
-		copied := append([]byte(nil), payload...)
-		s.publicModelsPayload = copied
-		s.publicModelsExpiresAt = s.now().Add(publicModelsCacheTTL)
-		s.publicModelsSnapshotV = s.currentRouterSnapshotVersion()
-		s.publicModelsEHBPEnable = s.cfg.Features.EHBP.Enabled
-		flight.payload = copied
-	} else {
-		flight.status = errStatus
-		flight.errType = errType
-		flight.errCode = errCode
-		flight.errMsg = errMsg
-		flight.cancelled = cancelled
-	}
-	s.publicModelsFlight = nil
-	close(flight.done)
-	s.publicModelsMu.Unlock()
-
-	if errStatus != 0 {
-		writeError(w, errStatus, errType, errCode, errMsg)
+	if r.Context().Err() != nil {
 		return
 	}
-	writeJSONRawBytes(w, http.StatusOK, payload)
-}
-
-func (s *Server) servePublicModelsUncached(w http.ResponseWriter, r *http.Request) {
-	payload, errStatus, errType, errCode, errMsg := s.buildModelsPayload(r.Context(), requestID(r), r, authResult{}, "", "", false)
 	if errStatus != 0 {
 		writeError(w, errStatus, errType, errCode, errMsg)
 		return

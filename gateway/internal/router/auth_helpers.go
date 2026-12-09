@@ -35,16 +35,13 @@ func singleNonEmptyHeaderCredential(h http.Header, name string) (val string, any
 			nonEmptyCount++
 		}
 	}
-	if len(values) > 1 && nonEmptyCount > 0 {
-		return val, true, true
-	}
-	if nonEmptyCount > 1 {
+	if (len(values) > 1 && nonEmptyCount > 0) || nonEmptyCount > 1 {
 		return val, true, true
 	}
 	return val, true, false
 }
 
-func singleNonEmptyBearerAuthHeader(h http.Header) (rawHeader string, token string, nonEmpty bool, duplicate bool) {
+func singleNonEmptyBearerAuthHeader(h http.Header) (rawHeader string, token string, hasCredential bool, duplicate bool) {
 	values := h.Values("Authorization")
 	if len(values) == 0 {
 		return "", "", false, false
@@ -63,9 +60,46 @@ func singleNonEmptyBearerAuthHeader(h http.Header) (rawHeader string, token stri
 	}
 	rawHeader = nonEmptyRaw[0]
 	if tok, ok := extractBearerToken(rawHeader); ok {
-		return rawHeader, tok, true, false
+		// An empty "Bearer " header carries no token and commonly accompanies
+		// X-Demo-Token in SDK/test helpers; non-Bearer schemes remain ambiguous.
+		return rawHeader, tok, tok != "", false
 	}
 	return rawHeader, "", true, false
+}
+
+func isAnthropicMessagesAuthContext(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	if anthropicMessagesAdapterFromContext(ctx) != nil {
+		return true
+	}
+	family, _ := ctx.Value(ehbpEndpointFamilyKey{}).(string)
+	return family == "messages"
+}
+
+func inspectRequestCredentials(h http.Header, allowAnthropicAlias bool) (demoToken, authHeader, authBearer, xAPIKey string, credCount int, ambiguous bool) {
+	var demoDup, authNonEmpty, authDup, xAPIKeyDup bool
+	demoToken, _, demoDup = singleNonEmptyHeaderCredential(h, "X-Demo-Token")
+	if demoToken != "" {
+		credCount++
+	}
+	rawAuthHeader, bearerTok, hasAuthCred, aDup := singleNonEmptyBearerAuthHeader(h)
+	authBearer = bearerTok
+	authNonEmpty = hasAuthCred
+	authDup = aDup
+	if authNonEmpty {
+		credCount++
+	}
+	xAPIKey, _, xAPIKeyDup = singleNonEmptyHeaderCredential(h, "X-Api-Key")
+	authHeader = strings.TrimSpace(rawAuthHeader)
+	anthropicAliasNormalized := allowAnthropicAlias &&
+		xAPIKey != "" && authBearer != "" && authBearer == xAPIKey && authHeader == "Bearer "+xAPIKey
+	if xAPIKey != "" && !anthropicAliasNormalized {
+		credCount++
+	}
+	ambiguous = demoDup || authDup || xAPIKeyDup || credCount > 1
+	return demoToken, authHeader, authBearer, xAPIKey, credCount, ambiguous
 }
 
 func (s *Server) hasActiveWalletSession(ctx context.Context, bearer string) bool {
@@ -87,9 +121,11 @@ func (s *Server) shouldPersistInternalHeaderAudit(r *http.Request) bool {
 	if strings.HasPrefix(r.URL.Path, "/admin/") {
 		return operatorBearerAuthorized(r.Header, s.cfg.Coordinator.OperatorKey)
 	}
-	demoToken, demoPresent, demoDup := singleNonEmptyHeaderCredential(r.Header, "X-Demo-Token")
-	_, bearerTok, authNonEmpty, authDup := singleNonEmptyBearerAuthHeader(r.Header)
-	if demoDup || authDup || (demoPresent && demoToken != "" && authNonEmpty) {
+	if s.publicPaused(r.URL.Path) || s.buyerHeld(r) {
+		return false
+	}
+	demoToken, _, bearerTok, _, _, ambiguous := inspectRequestCredentials(r.Header, isAnthropicMessagesAuthContext(r.Context()))
+	if ambiguous {
 		return false
 	}
 	if demoToken != "" {
@@ -114,6 +150,9 @@ func (s *Server) shouldPersistInternalHeaderAudit(r *http.Request) bool {
 // `Authorization: Bearer <token>` headers (ADR-002).
 func extractBearerToken(header string) (string, bool) {
 	trimmed := strings.TrimSpace(header)
+	if trimmed == "Bearer" {
+		return "", true
+	}
 	token, ok := strings.CutPrefix(trimmed, "Bearer ")
 	if !ok {
 		return "", false
@@ -236,23 +275,8 @@ type authResult struct {
 }
 
 func (s *Server) authenticateAny(w http.ResponseWriter, r *http.Request) (authResult, bool) {
-	credentialCount := 0
-	demoToken, _, demoDup := singleNonEmptyHeaderCredential(r.Header, "X-Demo-Token")
-	if demoToken != "" {
-		credentialCount++
-	}
-	rawAuthHeader, authBearer, authNonEmpty, authDup := singleNonEmptyBearerAuthHeader(r.Header)
-	if authNonEmpty {
-		credentialCount++
-	}
-	xAPIKey, _, xAPIKeyDup := singleNonEmptyHeaderCredential(r.Header, "X-Api-Key")
-	authHeader := strings.TrimSpace(rawAuthHeader)
-	anthropicAliasNormalized := anthropicMessagesAdapterFromContext(r.Context()) != nil &&
-		xAPIKey != "" && authBearer != "" && authBearer == xAPIKey && authHeader == "Bearer "+xAPIKey
-	if xAPIKey != "" && !anthropicAliasNormalized {
-		credentialCount++
-	}
-	if demoDup || authDup || xAPIKeyDup || credentialCount > 1 {
+	demoToken, _, authBearer, _, _, ambiguous := inspectRequestCredentials(r.Header, isAnthropicMessagesAuthContext(r.Context()))
+	if ambiguous {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "ambiguous_credentials", "Multiple credential types are not allowed")
 		return authResult{}, false
 	}

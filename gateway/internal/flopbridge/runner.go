@@ -73,10 +73,12 @@ type SessionResult struct {
 // SessionError distinguishes retryable/miner-specific failures from account or
 // chain safety stops so the HTTP server knows whether to fail over miners.
 type SessionError struct {
-	Code          string
-	Message       string
-	HTTPStatus    int
-	FailoverMiner bool
+	Code                 string
+	Message              string
+	HTTPStatus           int
+	FailoverMiner        bool
+	ChannelID            string
+	RefundableAfterBlock uint64
 }
 
 func (e *SessionError) Error() string {
@@ -114,18 +116,19 @@ type runnerInputEnvelope struct {
 }
 
 type runnerOutputEnvelope struct {
-	OK               bool       `json:"ok"`
-	Reply            string     `json:"reply"`
-	ReasoningContent string     `json:"reasoning_content"`
-	ToolCalls        []ToolCall `json:"tool_calls"`
-	FinishReason     string     `json:"finish_reason"`
-	PromptTokens     int        `json:"prompt_tokens"`
-	CompletionTokens int        `json:"completion_tokens"`
-	ChannelID        string     `json:"channel_id"`
-	SettleTx         string     `json:"settle_tx"`
-	Code             string     `json:"code"`
-	Message          string     `json:"message"`
-	FailoverMiner    bool       `json:"failoverMiner"`
+	OK                   bool       `json:"ok"`
+	Reply                string     `json:"reply"`
+	ReasoningContent     string     `json:"reasoning_content"`
+	ToolCalls            []ToolCall `json:"tool_calls"`
+	FinishReason         string     `json:"finish_reason"`
+	PromptTokens         int        `json:"prompt_tokens"`
+	CompletionTokens     int        `json:"completion_tokens"`
+	ChannelID            string     `json:"channel_id"`
+	SettleTx             string     `json:"settle_tx"`
+	Code                 string     `json:"code"`
+	Message              string     `json:"message"`
+	FailoverMiner        bool       `json:"failoverMiner"`
+	RefundableAfterBlock uint64     `json:"refundable_after_block,omitempty"`
 }
 
 // NodeRunner executes the standalone @flop-labs/sdk Node worker per session,
@@ -274,34 +277,43 @@ func (r *NodeRunner) RunDirectSession(ctx context.Context, req SessionRequest) (
 
 func mapRunnerError(out runnerOutputEnvelope) *SessionError {
 	code := strings.TrimSpace(out.Code)
+	channelID := strings.TrimSpace(out.ChannelID)
 	switch code {
 	case "insufficient_balance", "fee_too_high":
 		return &SessionError{
-			Code:          code,
-			Message:       scrubErrorText(out.Message, "upstream FLOP session paused by wallet safety policy"),
-			HTTPStatus:    http.StatusServiceUnavailable,
-			FailoverMiner: false,
+			Code:                 code,
+			Message:              scrubErrorText(out.Message, "upstream FLOP session paused by wallet safety policy"),
+			HTTPStatus:           http.StatusServiceUnavailable,
+			FailoverMiner:        false,
+			ChannelID:            channelID,
+			RefundableAfterBlock: out.RefundableAfterBlock,
 		}
 	case "timeout":
 		return &SessionError{
-			Code:          code,
-			Message:       scrubErrorText(out.Message, "FLOP miner session timed out"),
-			HTTPStatus:    http.StatusGatewayTimeout,
-			FailoverMiner: true,
+			Code:                 code,
+			Message:              scrubErrorText(out.Message, "FLOP miner session timed out"),
+			HTTPStatus:           http.StatusGatewayTimeout,
+			FailoverMiner:        true,
+			ChannelID:            channelID,
+			RefundableAfterBlock: out.RefundableAfterBlock,
 		}
 	case "miner_rejected", "turn_failed":
 		return &SessionError{
-			Code:          code,
-			Message:       scrubErrorText(out.Message, "FLOP miner rejected or failed session turn"),
-			HTTPStatus:    http.StatusBadGateway,
-			FailoverMiner: true,
+			Code:                 code,
+			Message:              scrubErrorText(out.Message, "FLOP miner rejected or failed session turn"),
+			HTTPStatus:           http.StatusBadGateway,
+			FailoverMiner:        true,
+			ChannelID:            channelID,
+			RefundableAfterBlock: out.RefundableAfterBlock,
 		}
 	default:
 		return &SessionError{
-			Code:          "unavailable",
-			Message:       scrubErrorText(out.Message, "FLOP upstream session failed"),
-			HTTPStatus:    http.StatusBadGateway,
-			FailoverMiner: out.FailoverMiner,
+			Code:                 "unavailable",
+			Message:              scrubErrorText(out.Message, "FLOP upstream session failed"),
+			HTTPStatus:           http.StatusBadGateway,
+			FailoverMiner:        out.FailoverMiner,
+			ChannelID:            channelID,
+			RefundableAfterBlock: out.RefundableAfterBlock,
 		}
 	}
 }

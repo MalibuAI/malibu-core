@@ -205,6 +205,9 @@ func (s *Server) executeWithFailover(ctx context.Context, parsed parsedChatInput
 
 		var se *SessionError
 		if errors.As(runErr, &se) {
+			if se.ChannelID != "" {
+				s.logger.Printf("flop-bridge deferred refund model=%s channel=%s refundable_after_block=%d code=%s", parsed.ModelCfg.UpstreamID, se.ChannelID, se.RefundableAfterBlock, se.Code)
+			}
 			if !se.FailoverMiner {
 				return SessionResult{}, se
 			}

@@ -319,10 +319,12 @@ func TestServerOpenAIChatStreamingFailoverAndSecurity(t *testing.T) {
 			}
 			if n == 1 {
 				return SessionResult{}, &SessionError{
-					Code:          "miner_rejected",
-					Message:       "session open rejected",
-					HTTPStatus:    http.StatusBadGateway,
-					FailoverMiner: true,
+					Code:                 "miner_rejected",
+					Message:              "session open rejected",
+					HTTPStatus:           http.StatusBadGateway,
+					FailoverMiner:        true,
+					ChannelID:            "0xabababababababababababababababababababababababababababababababab",
+					RefundableAfterBlock: 1136046,
 				}
 			}
 			return SessionResult{

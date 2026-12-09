@@ -1,6 +1,7 @@
 import { realpathSync } from "node:fs";
 import fs from "node:fs/promises";
 import { pathToFileURL } from "node:url";
+import { createBoundedDirectRuntime } from "./bounded_runtime.mjs";
 import {
   checkFeeMultiplier,
   checkSpendableBalance,
@@ -65,6 +66,7 @@ function extractSpendableWei(accountInfo) {
  */
 export async function executeRunnerInput(input, deps = {}) {
   let client;
+  let bounded;
   try {
     const [sdk, keyringMod, utilCryptoMod] = await Promise.all([
       deps.sdk ?? import("@flop-labs/sdk"),
@@ -117,8 +119,30 @@ export async function executeRunnerInput(input, deps = {}) {
     const maxFeeMultiplierRaw = feeMultiplierToFixedU128(maxFeeMultiplier);
 
     const maxDurationSeconds = Number(input.maxDurationSeconds);
-    const callDirectSession = (chatPayload) =>
-      sdk.runDirectSession({
+    const useBounded = Boolean(deps.runtimeFactory || sdk.computeChannel?.ComputeChannelChainClient);
+    if (useBounded) {
+      const factory = deps.runtimeFactory ?? createBoundedDirectRuntime;
+      bounded = await factory(
+        {
+          api,
+          signer: pair,
+          computeChannel: sdk.computeChannel,
+          utilCrypto: utilCryptoMod,
+          miner: input.miner,
+          endpoint: input.endpoint,
+          model: input.model,
+          maxFlop,
+          via: input.via || "auto",
+          ...(Number.isSafeInteger(maxDurationSeconds) && maxDurationSeconds > 0
+            ? { maxDurationSeconds }
+            : {}),
+        },
+        deps,
+      );
+    }
+
+    const callDirectSession = (chatPayload) => {
+      const sessionOpts = {
         api,
         signer: pair,
         miner: input.miner,
@@ -132,7 +156,16 @@ export async function executeRunnerInput(input, deps = {}) {
           : {}),
         via: input.via || "auto",
         maxFeeMultiplierRaw,
-      });
+        ...(bounded
+          ? {
+              onVerified: async () => {
+                bounded.markTurnVerified();
+              },
+            }
+          : {}),
+      };
+      return bounded ? sdk.runDirectSession(sessionOpts, bounded.runtime) : sdk.runDirectSession(sessionOpts);
+    };
 
     let result;
     try {
@@ -149,7 +182,7 @@ export async function executeRunnerInput(input, deps = {}) {
 
     return normalizeSessionOutput(result);
   } catch (err) {
-    return classifyRunnerError(err);
+    return classifyRunnerError(err, bounded?.getDeferredRefund?.() ?? null);
   } finally {
     if (client && typeof client.disconnect === "function") {
       try {

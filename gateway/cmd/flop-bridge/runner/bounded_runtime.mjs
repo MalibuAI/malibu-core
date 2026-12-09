@@ -1,0 +1,703 @@
+import { formatHashValue } from "./lib.mjs";
+
+function hexToU8a(hex) {
+  const clean = String(hex).startsWith("0x") ? String(hex).slice(2) : String(hex);
+  const out = new Uint8Array(clean.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+function isHex(value, bits) {
+  return typeof value === "string" && new RegExp(`^0x[0-9a-fA-F]{${bits / 4}}$`).test(value);
+}
+
+function u8aToHex(bytes) {
+  return `0x${Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("")}`;
+}
+
+const PRECISIONS = ["FP32", "FP16", "BF16", "INT8", "INT4", "Mixed"];
+const DEFAULT_DIRECT_DURATION_BLOCKS = 3600n;
+const MAX_OFFER_RESPONSE_BYTES = 256 * 1024;
+const FORCE_OPEN_ACK_WINDOW_BLOCKS = 600n;
+
+/**
+ * Structured error carrying bridge failover classification and any on-chain
+ * channel whose refund deadline has not yet elapsed.
+ */
+export class BoundedDirectError extends Error {
+  constructor(bridgeCode, bridgeMessage, failoverMiner = true, channelId = undefined, refundableAfterBlock = undefined) {
+    super(bridgeMessage);
+    this.name = "BoundedDirectError";
+    this.bridgeCode = bridgeCode;
+    this.bridgeMessage = bridgeMessage;
+    this.failoverMiner = failoverMiner;
+    if (channelId !== undefined) {
+      this.channelId = formatHashValue(channelId);
+    }
+    if (refundableAfterBlock !== undefined && Number.isFinite(Number(refundableAfterBlock))) {
+      this.refundableAfterBlock = Number(refundableAfterBlock);
+    }
+  }
+}
+
+function decodeChainText(value) {
+  if (value === undefined || value === null) return "";
+  if (typeof value === "string" && !value.startsWith("0x")) return value;
+  let bytes;
+  if (typeof value === "string") {
+    if (!/^0x(?:[0-9a-f]{2})*$/i.test(value)) {
+      throw new Error("invalid hex in chain text field");
+    }
+    bytes = Uint8Array.from(value.slice(2).match(/../g) ?? [], (b) => parseInt(b, 16));
+  } else if (value instanceof Uint8Array) {
+    bytes = value;
+  } else if (Array.isArray(value) && value.every((v) => Number.isInteger(v) && v >= 0 && v <= 255)) {
+    bytes = Uint8Array.from(value);
+  } else if (typeof value.toU8a === "function") {
+    bytes = value.toU8a(true);
+  } else {
+    throw new Error("expected bytes in chain text field");
+  }
+  return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+}
+
+const toBytes = (v) => (typeof v === "string" ? hexToU8a(v) : v.toU8a(true));
+
+function parseUnsignedBigInt(value) {
+  if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) {
+    return BigInt(value);
+  }
+  if (typeof value === "string" && /^\d{1,39}$/.test(value)) {
+    return BigInt(value);
+  }
+  throw new Error("offer quantity must be an exact unsigned integer");
+}
+
+/**
+ * Parse and validate one signed offer object returned by POST /session/offer
+ * or a listing { data: [...] } payload.
+ */
+export function parseSignedOfferRow(row) {
+  if (!row || typeof row !== "object") {
+    throw new Error("invalid signed session offer envelope");
+  }
+  const raw = row.offer;
+  if (
+    !raw ||
+    typeof raw !== "object" ||
+    typeof raw.miner !== "string" ||
+    !isHex(raw.modelHash, 256) ||
+    !isHex(raw.enclaveKey, 256) ||
+    !isHex(row.minerSignature, 512) ||
+    ![raw.precision, raw.maxTurns, raw.reattestEvery, raw.capacityHint].every(Number.isSafeInteger)
+  ) {
+    throw new Error("invalid signed session offer row");
+  }
+  return {
+    minerSignature: hexToU8a(row.minerSignature),
+    offer: {
+      miner: raw.miner,
+      modelHash: hexToU8a(raw.modelHash),
+      precision: raw.precision,
+      enclaveKey: hexToU8a(raw.enclaveKey),
+      minEscrow: parseUnsignedBigInt(raw.minEscrow),
+      maxTurns: raw.maxTurns,
+      maxDuration: parseUnsignedBigInt(raw.maxDuration),
+      reattestEvery: raw.reattestEvery,
+      capacityHint: raw.capacityHint,
+      expiry: parseUnsignedBigInt(raw.expiry),
+      nonce: parseUnsignedBigInt(raw.nonce),
+      feeProfile: raw.feeProfile,
+      forward: Boolean(raw.forward),
+    },
+  };
+}
+
+async function readBoundedText(response, limit = MAX_OFFER_RESPONSE_BYTES) {
+  if (!response.body) return "";
+  const reader = response.body.getReader();
+  const chunks = [];
+  let size = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > limit) {
+        throw new Error("offer response exceeds byte limit");
+      }
+      chunks.push(value);
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
+  const total = new Uint8Array(size);
+  let off = 0;
+  for (const c of chunks) {
+    total.set(c, off);
+    off += c.byteLength;
+  }
+  return new TextDecoder().decode(total);
+}
+
+async function beforeDeadline(operation, deadlineMs, message = "operation deadline exceeded") {
+  let timer;
+  try {
+    const result = await Promise.race([
+      operation,
+      new Promise((_, reject) => {
+        const rem = deadlineMs - Date.now();
+        if (rem <= 0) {
+          reject(new Error(message));
+          return;
+        }
+        timer = setTimeout(() => reject(new Error(message)), rem);
+      }),
+    ]);
+    if (Date.now() > deadlineMs) {
+      throw new Error(message);
+    }
+    return result;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function isPermanentHttpOpenError(err) {
+  const msg = String(err?.message || err || "");
+  return /\b4(0[013456789]|1[0-9]|2[0-8])\b|another miner/i.test(msg);
+}
+
+/**
+ * Build a DirectSessionRuntime that:
+ * 1) Fetches and cryptographically verifies a miner's live POST /session/offer
+ *    so auto-open uses one-tx openChannelWithOffer when available;
+ * 2) Retries transient /session/open rejections bounded times instead of hanging;
+ * 3) Bounds PendingAck and zero-turn refund waits so interactive callers fail over
+ *    immediately instead of blocking ~60 minutes inside @flop-labs/sdk refund().
+ */
+export async function createBoundedDirectRuntime(options, deps = {}) {
+  const cc = options.computeChannel ?? deps.computeChannel;
+  const api = options.api;
+  const signer = options.signer;
+  const fetchImpl = deps.fetch ?? globalThis.fetch;
+  const endpoint = String(options.endpoint || "").replace(/\/$/, "");
+  const url = new URL(endpoint);
+  if (url.protocol !== "https:" && !(url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname))) {
+    throw new Error("direct endpoint must use HTTPS or loopback HTTP");
+  }
+
+  const ackTimeoutMs = Number(options.ackTimeoutMs ?? 60_000);
+  const openMaxRetries = Math.max(0, Number(options.openMaxRetries ?? 2));
+  const openRetryDelayMs = Math.max(0, Number(options.openRetryDelayMs ?? 4_000));
+  const offerTimeoutMs = Math.max(500, Number(options.offerTimeoutMs ?? 8_000));
+  const closeBudgetMs = Math.max(1_000, Number(options.closeBudgetMs ?? 240_000));
+  const pauseMs = Math.max(10, Number(options.pauseMs ?? 1_000));
+  const via = String(options.via || "auto").toLowerCase();
+
+  let state = {
+    pendingAckStartedAt: null,
+    sessionPhase: false,
+    turnVerified: false,
+    deferredRefund: null,
+  };
+
+  let viewFn = deps.view;
+  let blockMs = deps.blockMs !== undefined ? BigInt(deps.blockMs) : 0n;
+  let basePerTurn = deps.basePerTurn !== undefined ? BigInt(deps.basePerTurn) : 0n;
+  let chain = deps.chain;
+  let genesisHash = deps.genesisHash;
+
+  if (!viewFn) {
+    viewFn = async () => {
+      const hash = await api.rpc.chain.getFinalizedHead();
+      const [at, header] = await Promise.all([api.at(hash), api.rpc.chain.getHeader(hash)]);
+      return { at, block: BigInt(header.number.toString()) };
+    };
+  }
+  if (!chain || blockMs <= 0n || basePerTurn <= 0n || !genesisHash) {
+    const initial = await viewFn();
+    const constants = initial.at.consts;
+    if (blockMs <= 0n) {
+      blockMs = BigInt(constants.babe.expectedBlockTime.toString());
+    }
+    if (blockMs <= 0n) {
+      throw new Error("invalid chain block time");
+    }
+    if (basePerTurn <= 0n) {
+      basePerTurn = BigInt(constants.computeChannel.basePerTurn.toString());
+    }
+    if (!genesisHash) {
+      genesisHash = api.genesisHash.toU8a();
+    }
+    if (!chain) {
+      chain = new cc.ComputeChannelChainClient(new cc.FlopChainSubmitter(api, signer, true));
+    }
+  }
+
+  let maxDuration = DEFAULT_DIRECT_DURATION_BLOCKS;
+  if (options.maxDurationSeconds !== undefined) {
+    const sec = Number(options.maxDurationSeconds);
+    if (!Number.isSafeInteger(sec) || sec <= 0) {
+      throw new Error("maxDurationSeconds must be a positive safe integer");
+    }
+    maxDuration = (BigInt(sec) * 1000n + blockMs - 1n) / blockMs;
+  }
+
+  let challenge;
+  const signedHeaders = (id, key) => (method, path, body) => {
+    if (!challenge) {
+      throw new Error("miner did not advertise a session authentication challenge");
+    }
+    return cc.signSessionRequest(key, id, method, path, body, challenge);
+  };
+
+  const readSnapshot = deps.snapshot
+    ? deps.snapshot
+    : async (id) => {
+        const { at, block } = await viewFn();
+        const raw = await at.query.computeChannel.channels(id);
+        if (!raw.isSome) {
+          return { block, channel: null };
+        }
+        const c = raw.unwrap();
+        const queries = at.query.computeChannel;
+        const [policy, authored, snapshot, accepted, forward, pinned] = await Promise.all([
+          queries.channelDecodePolicies(id),
+          queries.channelAuthoredOpenedAt(id),
+          queries.channelCalibrationSnapshots(id),
+          at.query.hwCalibration.benchmarkBurstCaps(c.miner),
+          queries.forwardPositions?.(id),
+          cc.runtimePinsChannelPrice(at) ? queries.channelPricePerGn(id) : undefined,
+        ]);
+        const current = accepted.isSome ? accepted.unwrap() : null;
+        const lease = BigInt(at.consts.hwCalibration.calibrationLeaseBlocks.toString());
+        const currentCap =
+          current && block < BigInt(current.acceptedAt.toString()) + lease
+            ? BigInt(current.capGflopsPerSec.toString())
+            : null;
+        return {
+          block,
+          channel: {
+            state: c.state.type,
+            miner: c.miner.toString(),
+            agentKey: toBytes(c.agentKey),
+            enclaveKey: toBytes(c.enclaveKey),
+            modelHash: toBytes(c.modelHash),
+            measuredRoot: toBytes(c.measuredRoot),
+            decodePolicyHash: policy.isSome ? toBytes(policy.unwrap()) : new Uint8Array(),
+            precision: cc.modelPrecisionCode(c.precision.toString()),
+            escrow: BigInt(c.escrow.toString()),
+            openedAt: BigInt(c.openedAt.toString()),
+            maxDuration: BigInt(c.sla.maxDuration.toString()),
+            authoredOpenedAt: BigInt((authored.isSome ? authored.unwrap() : c.openedAt).toString()),
+            snapshotCap: snapshot.isSome ? BigInt(snapshot.unwrap().capGflopsPerSec.toString()) : null,
+            currentCap,
+            pricePerGn: cc.resolveChannelPricePerGn({
+              forward: Boolean(forward?.isSome),
+              pinned: pinned?.isSome ? BigInt(pinned.unwrap().toString()) : null,
+            }),
+          },
+        };
+      };
+
+  const runtime = {
+    chain,
+    genesisHash,
+    agentAddress: signer.address,
+    basePerTurn,
+    maxDuration,
+
+    async resolveIdentity() {
+      const { at } = await viewFn();
+      const registry = at.query.modelRegistry;
+      const entries = await registry.models.entries();
+      const candidates = [];
+      for (const [storageKey, raw] of entries) {
+        if (!raw.isSome) continue;
+        const entry = raw.unwrap();
+        const modelHash = toBytes(storageKey.args[0]);
+        const name = decodeChainText(entry.get?.("modelName") ?? entry.modelName);
+        const slugMatch =
+          u8aToHex(modelHash).toLowerCase() === options.model.toLowerCase() ||
+          name.toLowerCase() === options.model.toLowerCase() ||
+          name.split("/").pop().toLowerCase() === options.model.split("/").pop().toLowerCase();
+        if (!slugMatch) continue;
+        if (entry.status.toString() !== "Verified") continue;
+        const policies = await registry.allowedDecodePolicies(modelHash);
+        if (!policies.isSome) continue;
+        const allowed = Array.from(policies.unwrap(), toBytes);
+        const policy = allowed.length === 1 ? allowed[0] : undefined;
+        if (!policy) continue;
+        for (const precision of entry.supportedPrecisions) {
+          const code = cc.modelPrecisionCode(precision.toString());
+          const root = await registry.measuredRoots(modelHash, PRECISIONS[code]);
+          if (!root.isSome) continue;
+          candidates.push({
+            requestedSlug: options.model,
+            registryModel: name,
+            registryVersion: decodeChainText(entry.get?.("version") ?? entry.version),
+            modelHash,
+            measuredRoot: toBytes(root.unwrap()),
+            decodePolicyHash: policy,
+            precision: code,
+          });
+        }
+      }
+      if (candidates.length !== 1) {
+        throw new Error("model must resolve to one verified registry identity, measured root and decode policy");
+      }
+      return candidates[0];
+    },
+
+    async structuredChatOnly(identity) {
+      const { at } = await viewFn();
+      const archHashes = at.query.modelRegistry.modelArchHashes;
+      const profiles = at.query.meteringVerifier?.hybridProfiles;
+      if (!archHashes || !profiles) return false;
+      const arch = await archHashes(identity.modelHash);
+      return arch.isSome && (await profiles(arch.unwrap())).isSome;
+    },
+
+    async minerCalibrated() {
+      const { at, block } = await viewFn();
+      const calibration = at.query.hwCalibration;
+      const [accepted, recoveryPending] = await Promise.all([
+        calibration.benchmarkBurstCaps(options.miner),
+        cc.hasPendingCalibrationRecovery(calibration, options.miner),
+      ]);
+      if (recoveryPending || !accepted.isSome) return false;
+      const lease = BigInt(at.consts.hwCalibration.calibrationLeaseBlocks.toString());
+      return block < BigInt(accepted.unwrap().acceptedAt.toString()) + lease;
+    },
+
+    async offers(identity) {
+      const allowUnavailable = via === "auto";
+      let response;
+      try {
+        response = await fetchImpl(`${endpoint}/session/offer`, {
+          method: "POST",
+          headers: { "content-type": "application/json", accept: "application/json" },
+          body: "{}",
+          redirect: "error",
+          signal: AbortSignal.timeout(offerTimeoutMs),
+        });
+      } catch (err) {
+        if (allowUnavailable) return [];
+        throw err;
+      }
+      if (!response.ok) {
+        if (allowUnavailable) return [];
+        throw new Error(`miner /session/offer HTTP ${response.status}`);
+      }
+      let parsedJson;
+      try {
+        const text = await readBoundedText(response, MAX_OFFER_RESPONSE_BYTES);
+        parsedJson = JSON.parse(text);
+      } catch (err) {
+        if (allowUnavailable) return [];
+        throw err;
+      }
+
+      const rawRows = Array.isArray(parsedJson?.data) ? parsedJson.data : [parsedJson];
+      await cc.ready();
+      const decodeAddr =
+        deps.decodeAddress ??
+        options.utilCrypto?.decodeAddress ??
+        (await import("@polkadot/util-crypto")).decodeAddress;
+      const minerKey = decodeAddr(options.miner);
+      const { at, block } = await viewFn();
+      const feeProfile = await cc.newSessionOfferFeeProfile(at);
+      const maxTurnsCap = Number(at.consts.computeChannel.maxSettlementTurns.toString());
+
+      const valid = [];
+      for (const row of rawRows.slice(0, 16)) {
+        let signed;
+        try {
+          signed = parseSignedOfferRow(row);
+          const { offer, minerSignature } = signed;
+          if (
+            offer.forward ||
+            offer.feeProfile !== feeProfile ||
+            !cc.u8aEq(decodeAddr(offer.miner), minerKey) ||
+            offer.expiry <= block ||
+            offer.maxTurns < 1 ||
+            offer.maxTurns > maxTurnsCap ||
+            offer.maxDuration <= 0n ||
+            offer.minEscrow > options.maxFlop ||
+            !cc.u8aEq(offer.modelHash, identity.modelHash) ||
+            offer.precision !== identity.precision ||
+            !cc.verify(minerKey, cc.sessionOfferMessage(genesisHash, offer), minerSignature)
+          ) {
+            continue;
+          }
+        } catch {
+          continue;
+        }
+        const used = await at.query.computeChannel.usedOfferNonces(options.miner, signed.offer.nonce);
+        if (used.isSome === false) {
+          valid.push(signed);
+        }
+      }
+      return valid;
+    },
+
+    nextFeeMultiplier: () => (deps.nextFeeMultiplier ? deps.nextFeeMultiplier() : cc.readNextFeeMultiplier(api)),
+    specVersion: () => (deps.specVersion ? deps.specVersion() : api.runtimeVersion.specVersion.toNumber()),
+
+    async snapshot(id) {
+      const snap = await readSnapshot(id);
+      const channel = snap?.channel;
+      if (!channel) {
+        return snap;
+      }
+
+      // If runDirectSession failed post-open with zero verified turns, its catch
+      // calls await refund(). Avoid blocking ~60 minutes waiting for maxDuration.
+      if (state.sessionPhase && !state.turnVerified) {
+        if (channel.state === "Closed") {
+          return snap;
+        }
+        const refundBlock =
+          channel.state === "PendingAck"
+            ? channel.authoredOpenedAt + FORCE_OPEN_ACK_WINDOW_BLOCKS
+            : channel.openedAt + channel.maxDuration;
+        if (snap.block > refundBlock) {
+          return snap;
+        }
+        const chHex = formatHashValue(id);
+        state.deferredRefund = {
+          channelId: chHex,
+          refundableAfterBlock: Number(refundBlock),
+        };
+        throw new BoundedDirectError(
+          "miner_rejected",
+          "FLOP miner rejected or failed session before turn completion; refund deferred",
+          true,
+          chHex,
+          Number(refundBlock),
+        );
+      }
+
+      if (!state.sessionPhase && channel.state === "PendingAck") {
+        const ackDeadline = channel.authoredOpenedAt + FORCE_OPEN_ACK_WINDOW_BLOCKS;
+        if (snap.block > ackDeadline) {
+          return snap;
+        }
+        if (state.pendingAckStartedAt === null) {
+          state.pendingAckStartedAt = Date.now();
+        } else if (Date.now() - state.pendingAckStartedAt >= ackTimeoutMs) {
+          const chHex = formatHashValue(id);
+          state.deferredRefund = {
+            channelId: chHex,
+            refundableAfterBlock: Number(ackDeadline),
+          };
+          throw new BoundedDirectError(
+            "miner_rejected",
+            "FLOP miner acknowledgement timed out; refund deferred",
+            true,
+            chHex,
+            Number(ackDeadline),
+          );
+        }
+      }
+
+      return snap;
+    },
+
+    pause: () => new Promise((resolve) => setTimeout(resolve, pauseMs)),
+
+    async info(id, key) {
+      state.sessionPhase = true;
+      if (deps.info) {
+        return deps.info(id, key);
+      }
+      const probe = await fetchImpl(`${endpoint}/session/info`, {
+        redirect: "error",
+        signal: AbortSignal.timeout(10_000),
+      });
+      challenge = probe.headers.get("x-flop-session-challenge") ?? undefined;
+      await probe.body?.cancel();
+      return cc.fetchMinerSessionInfo(
+        endpoint,
+        signedHeaders(id, key)("GET", "/session/info", ""),
+        AbortSignal.timeout(30_000),
+      );
+    },
+
+    transport(id, key) {
+      state.sessionPhase = true;
+      if (deps.transport) {
+        return deps.transport(id, key);
+      }
+      const tr = new cc.HttpSessionTransport(endpoint, 60_000, {
+        requestHeaders: signedHeaders(id, key),
+      });
+      tr.bind(id);
+      return tr;
+    },
+
+    async open(id, key) {
+      state.sessionPhase = true;
+      const openFn = deps.open
+        ? deps.open
+        : (cid, k) => cc.notifyMinerOpen(endpoint, cid, k.publicKey, undefined, AbortSignal.timeout(30_000), signedHeaders(cid, k));
+      let lastErr;
+      for (let attempt = 0; attempt <= openMaxRetries; attempt++) {
+        try {
+          await openFn(id, key);
+          return;
+        } catch (err) {
+          lastErr = err;
+          if (isPermanentHttpOpenError(err) || attempt === openMaxRetries) {
+            throw err;
+          }
+          if (openRetryDelayMs > 0) {
+            await new Promise((resolve) => setTimeout(resolve, openRetryDelayMs));
+          }
+        }
+      }
+      throw lastErr;
+    },
+
+    async close(claim, key, fromBlock) {
+      if (deps.close) {
+        return deps.close(claim, key, fromBlock);
+      }
+      const enteredAt = Date.now();
+      const snap = await beforeDeadline(viewFn(), enteredAt + 30_000, "cooperative settlement lookup timed out");
+      const raw = await beforeDeadline(
+        snap.at.query.computeChannel.channels(claim.channelId),
+        enteredAt + 30_000,
+        "cooperative channel query timed out",
+      );
+      if (!raw.isSome) {
+        throw new Error("channel unavailable at finalized head");
+      }
+      const ch = raw.unwrap();
+      const end = BigInt(ch.openedAt.toString()) + BigInt(ch.sla.maxDuration.toString());
+      const remaining = end > snap.block ? end - snap.block : 0n;
+      const lifetimeBudgetMs = Number(remaining * blockMs + 60_000n);
+      const deadlineMs = enteredAt + Math.min(closeBudgetMs, Math.max(30_000, lifetimeBudgetMs));
+      const nextStepDeadline = () => Math.min(deadlineMs, Date.now() + 60_000);
+
+      let result = null;
+      let deliveryError;
+      try {
+        const dDeadline = nextStepDeadline();
+        result = await beforeDeadline(
+          cc.notifyMinerClose(
+            endpoint,
+            claim,
+            undefined,
+            AbortSignal.timeout(Math.max(1, dDeadline - Date.now())),
+            signedHeaders(claim.channelId, key),
+          ),
+          dDeadline,
+          "cooperative close delivery timed out",
+        );
+      } catch (err) {
+        deliveryError = err;
+      }
+      if (result === null) {
+        return null;
+      }
+
+      let nextBlock = fromBlock ?? snap.block;
+      try {
+        while (Date.now() < deadlineMs) {
+          const { block } = await beforeDeadline(viewFn(), nextStepDeadline());
+          while (nextBlock <= block) {
+            const heights = [];
+            while (heights.length < 8 && nextBlock <= block) {
+              heights.push(nextBlock++);
+            }
+            const pages = await beforeDeadline(
+              Promise.all(
+                heights.map(async (height) => {
+                  const hash = await api.rpc.chain.getBlockHash(height);
+                  const at = await api.at(hash);
+                  return { hash, events: await at.query.system.events() };
+                }),
+              ),
+              nextStepDeadline(),
+            );
+            for (const page of pages) {
+              for (const { event, phase } of page.events) {
+                if (
+                  event.section !== "computeChannel" ||
+                  !["Settled", "TimedOutRefunded", "ForceOpenExpired", "AuditDataForfeited"].includes(event.method) ||
+                  !cc.u8aEq(toBytes(event.data[0]), claim.channelId)
+                ) {
+                  continue;
+                }
+                const signedBlock = await beforeDeadline(api.rpc.chain.getBlock(page.hash), nextStepDeadline());
+                const extrinsic = signedBlock.block.extrinsics[phase.asApplyExtrinsic.toNumber()];
+                const txHash = extrinsic.hash.toHex();
+                if (event.method !== "Settled") {
+                  throw Object.assign(new Error(`channel terminal outcome: ${event.method} (transaction ${txHash})`, { cause: deliveryError }), {
+                    code: "TERMINAL_OUTCOME",
+                  });
+                }
+                const aggregateGn = BigInt(event.data[3].toString());
+                const call = extrinsic.method;
+                const ref = call.args[5];
+                const publishedRef = ref.isSome ? ref.unwrap() : null;
+                if (
+                  call.section !== "computeChannel" ||
+                  call.method !== "settle" ||
+                  !cc.u8aEq(toBytes(call.args[0]), claim.channelId) ||
+                  !cc.u8aEq(toBytes(call.args[1]), claim.finalRoot) ||
+                  BigInt(call.args[2].toString()) !== claim.aggregateGn ||
+                  !cc.u8aEq(toBytes(call.args[3]), claim.claimedMeasuredRoot) ||
+                  !cc.u8aEq(toBytes(call.args[4]), claim.agentReceiptSig) ||
+                  (claim.transcriptRef !== null &&
+                    (!publishedRef ||
+                      !cc.u8aEq(toBytes(publishedRef.commitment), claim.transcriptRef.commitment) ||
+                      Number(publishedRef.providerId.toString()) !== claim.transcriptRef.providerId ||
+                      publishedRef.retention.toString() !== claim.transcriptRef.retention)) ||
+                  aggregateGn !== claim.aggregateGn ||
+                  !event.data[4].isTrue ||
+                  (result && txHash !== result.txHash)
+                ) {
+                  throw new Error("finalized settlement does not match the verified claim");
+                }
+                return {
+                  channelId: claim.channelId,
+                  minerPaid: BigInt(event.data[1].toString()),
+                  burned: BigInt(event.data[2].toString()),
+                  aggregateGn,
+                  cooperative: true,
+                  txHash,
+                };
+              }
+            }
+          }
+          await new Promise((resolve) => setTimeout(resolve, Math.min(1_000, Math.max(1, nextStepDeadline() - Date.now()))));
+        }
+      } catch (scanErr) {
+        if (scanErr && typeof scanErr === "object" && scanErr.code === "TERMINAL_OUTCOME") {
+          throw scanErr;
+        }
+        throw Object.assign(new AggregateError(deliveryError ? [deliveryError, scanErr] : [scanErr], "cooperative close and reconciliation failed"), {
+          code: "RECONCILIATION_UNKNOWN",
+        });
+      }
+      throw Object.assign(new Error("cooperative settlement was not finalized within bounded wait", { cause: deliveryError }), {
+        code: "RECONCILIATION_UNKNOWN",
+      });
+    },
+  };
+
+  return {
+    runtime,
+    markTurnVerified() {
+      state.turnVerified = true;
+    },
+    getDeferredRefund() {
+      return state.deferredRefund;
+    },
+  };
+}

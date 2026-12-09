@@ -176,17 +176,56 @@ export function normalizeSessionOutput(result) {
   };
 }
 
+function findBoundedMeta(err, visited = new Set()) {
+  if (!err || typeof err !== "object" || visited.has(err)) {
+    return null;
+  }
+  visited.add(err);
+  if (err.bridgeCode) {
+    return err;
+  }
+  if (Array.isArray(err.errors)) {
+    for (const sub of err.errors) {
+      const hit = findBoundedMeta(sub, visited);
+      if (hit) return hit;
+    }
+  }
+  if (err.cause) {
+    return findBoundedMeta(err.cause, visited);
+  }
+  return null;
+}
+
 /**
  * Map a runtime exception into a safe structured error envelope without
  * exposing wallet seeds, passwords, local paths, or endpoints.
  */
-export function classifyRunnerError(err) {
-  if (err && typeof err === "object" && err.bridgeCode) {
+export function classifyRunnerError(err, deferredRefund = null) {
+  const bounded = findBoundedMeta(err);
+  if (bounded) {
+    const channelId = formatHashValue(bounded.channelId ?? deferredRefund?.channelId);
+    const refBlock = bounded.refundableAfterBlock ?? deferredRefund?.refundableAfterBlock;
     return {
       ok: false,
-      code: String(err.bridgeCode),
-      message: String(err.bridgeMessage || err.message || err.bridgeCode),
-      failoverMiner: Boolean(err.failoverMiner),
+      code: String(bounded.bridgeCode),
+      message: String(bounded.bridgeMessage || bounded.message || bounded.bridgeCode),
+      failoverMiner: Boolean(bounded.failoverMiner),
+      ...(channelId ? { channel_id: channelId } : {}),
+      ...(Number.isFinite(Number(refBlock)) && Number(refBlock) > 0
+        ? { refundable_after_block: Number(refBlock) }
+        : {}),
+    };
+  }
+  if (deferredRefund?.channelId) {
+    const channelId = formatHashValue(deferredRefund.channelId);
+    const refBlock = Number(deferredRefund.refundableAfterBlock);
+    return {
+      ok: false,
+      code: "miner_rejected",
+      message: "FLOP miner rejected or failed session; channel refund deferred",
+      failoverMiner: true,
+      ...(channelId ? { channel_id: channelId } : {}),
+      ...(Number.isFinite(refBlock) && refBlock > 0 ? { refundable_after_block: refBlock } : {}),
     };
   }
   const msg = String(err?.message || err || "session failed").trim();

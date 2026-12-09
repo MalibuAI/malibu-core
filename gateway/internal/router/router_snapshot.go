@@ -241,11 +241,71 @@ func readBoundedFile(path string, maxBytes int64) ([]byte, error) {
 	return data, nil
 }
 
-func mergeBaseAndDiscoveredModels(base, discovered []config.RouterBackendModelConfig) ([]config.RouterBackendModelConfig, int) {
+type discoveredFieldPresence struct {
+	ContextWindow  bool
+	MaxOutput      bool
+	Vision         bool
+	Tools          bool
+	Reasoning      bool
+	ResponseFormat bool
+	CustomTools    bool
+}
+
+func mergeBaseAndDiscoveredModelsWithEnrich(base, discovered []config.RouterBackendModelConfig, enrichStaticModels bool) ([]config.RouterBackendModelConfig, int) {
+	return mergeBaseAndDiscoveredModelsWithPresence(base, discovered, nil, enrichStaticModels)
+}
+
+func mergeBaseAndDiscoveredModelsWithPresence(
+	base, discovered []config.RouterBackendModelConfig,
+	presenceByLowerID map[string]discoveredFieldPresence,
+	enrichStaticModels bool,
+) ([]config.RouterBackendModelConfig, int) {
 	merged := make([]config.RouterBackendModelConfig, 0, len(base)+len(discovered))
+	discByLower := make(map[string]config.RouterBackendModelConfig, len(discovered)*2)
+	discByNorm := make(map[string]config.RouterBackendModelConfig, len(discovered)*2)
+	for _, d := range discovered {
+		for _, candidate := range append([]string{d.ID, d.UpstreamID}, d.Aliases...) {
+			trimmed := strings.TrimSpace(candidate)
+			if trimmed == "" {
+				continue
+			}
+			lower := strings.ToLower(trimmed)
+			if _, exists := discByLower[lower]; !exists {
+				discByLower[lower] = d
+			}
+			if norm := config.NormalizeModelKey(trimmed); norm != "" {
+				if _, exists := discByNorm[norm]; !exists {
+					discByNorm[norm] = d
+				}
+			}
+		}
+	}
+	matchDiscovered := func(m config.RouterBackendModelConfig) (config.RouterBackendModelConfig, discoveredFieldPresence, bool) {
+		candidates := append([]string{m.UpstreamID, m.ID}, m.Aliases...)
+		for _, raw := range candidates {
+			trimmed := strings.TrimSpace(raw)
+			if trimmed == "" {
+				continue
+			}
+			if d, ok := discByLower[strings.ToLower(trimmed)]; ok {
+				return d, presenceForDiscovered(d, presenceByLowerID), true
+			}
+		}
+		for _, raw := range candidates {
+			if norm := config.NormalizeModelKey(raw); norm != "" {
+				if d, ok := discByNorm[norm]; ok {
+					return d, presenceForDiscovered(d, presenceByLowerID), true
+				}
+			}
+		}
+		return config.RouterBackendModelConfig{}, discoveredFieldPresence{}, false
+	}
 	seenNorm := make(map[string]struct{}, len(base)+len(discovered))
 	seenLower := make(map[string]struct{}, len(base)+len(discovered))
 	for _, m := range base {
+		if disc, pres, ok := matchDiscovered(m); ok {
+			applyDiscoveredEnrichment(&m, disc, pres, m.DiscoveryEnrich, m.EffectiveDiscoveryEnrich(enrichStaticModels))
+		}
 		merged = append(merged, m)
 		seenLower[strings.ToLower(strings.TrimSpace(m.ID))] = struct{}{}
 		seenNorm[config.NormalizeModelKey(m.ID)] = struct{}{}
@@ -278,6 +338,125 @@ func mergeBaseAndDiscoveredModels(base, discovered []config.RouterBackendModelCo
 		added++
 	}
 	return merged, added
+}
+
+func presenceForDiscovered(d config.RouterBackendModelConfig, presenceByLowerID map[string]discoveredFieldPresence) discoveredFieldPresence {
+	if presenceByLowerID != nil {
+		if p, ok := presenceByLowerID[strings.ToLower(strings.TrimSpace(d.ID))]; ok {
+			return p
+		}
+	}
+	return discoveredFieldPresence{
+		ContextWindow:  d.ContextWindow > 0,
+		MaxOutput:      d.MaxOutputTokens > 0,
+		Vision:         d.Vision,
+		Tools:          d.Tools,
+		Reasoning:      d.Reasoning,
+		ResponseFormat: d.ResponseFormat,
+		CustomTools:    d.CustomTools != nil,
+	}
+}
+
+func applyDiscoveredEnrichment(
+	dst *config.RouterBackendModelConfig,
+	disc config.RouterBackendModelConfig,
+	pres discoveredFieldPresence,
+	explicitEnrich *bool,
+	refresh bool,
+) {
+	// Explicit discovery_enrich:false completely opts the static route out of
+	// discovery mutations (limits, capabilities, and metadata remain untouched).
+	if explicitEnrich != nil && !*explicitEnrich {
+		return
+	}
+	omittedLimits := dst.ContextWindow <= 0 || dst.MaxOutputTokens <= 0
+	if dst.ContextWindow <= 0 && pres.ContextWindow && disc.ContextWindow > 0 {
+		dst.ContextWindow = disc.ContextWindow
+	}
+	if dst.MaxOutputTokens <= 0 && pres.MaxOutput && disc.MaxOutputTokens > 0 {
+		dst.MaxOutputTokens = disc.MaxOutputTokens
+	}
+	if dst.CreatedAt <= 0 && disc.CreatedAt > 0 {
+		dst.CreatedAt = disc.CreatedAt
+	}
+	if len(dst.SupportedReasoningEfforts) == 0 && len(disc.SupportedReasoningEfforts) > 0 {
+		dst.SupportedReasoningEfforts = append([]string(nil), disc.SupportedReasoningEfforts...)
+		dst.ReasoningEffortMap = filterEffortMapTargets(dst.ReasoningEffortMap, dst.SupportedReasoningEfforts)
+	}
+	if dst.CustomTools == nil && pres.CustomTools && disc.CustomTools != nil {
+		v := *disc.CustomTools
+		dst.CustomTools = &v
+	}
+	if omittedLimits {
+		if !dst.Tools && pres.Tools && disc.Tools {
+			dst.Tools = true
+		}
+		if !dst.Reasoning && pres.Reasoning && disc.Reasoning {
+			dst.Reasoning = true
+		}
+		if !dst.ResponseFormat && pres.ResponseFormat && disc.ResponseFormat {
+			dst.ResponseFormat = true
+		}
+		if !dst.Vision && pres.Vision && disc.Vision {
+			dst.Vision = true
+		}
+	}
+	if !refresh {
+		return
+	}
+	if pres.ContextWindow && disc.ContextWindow > 0 {
+		dst.ContextWindow = disc.ContextWindow
+	}
+	if pres.MaxOutput && disc.MaxOutputTokens > 0 {
+		dst.MaxOutputTokens = disc.MaxOutputTokens
+	}
+	if pres.Tools {
+		dst.Tools = disc.Tools
+	}
+	if pres.Reasoning {
+		dst.Reasoning = disc.Reasoning
+	}
+	if pres.ResponseFormat {
+		dst.ResponseFormat = disc.ResponseFormat
+	}
+	if pres.Vision {
+		dst.Vision = disc.Vision
+	}
+	if disc.CreatedAt > 0 {
+		dst.CreatedAt = disc.CreatedAt
+	}
+	if len(disc.SupportedReasoningEfforts) > 0 {
+		dst.SupportedReasoningEfforts = append([]string(nil), disc.SupportedReasoningEfforts...)
+		dst.ReasoningEffortMap = filterEffortMapTargets(dst.ReasoningEffortMap, dst.SupportedReasoningEfforts)
+	}
+	if pres.CustomTools && disc.CustomTools != nil {
+		v := *disc.CustomTools
+		dst.CustomTools = &v
+	}
+}
+
+func filterEffortMapTargets(src map[string]string, supported []string) map[string]string {
+	if len(src) == 0 {
+		return src
+	}
+	allowed := make(map[string]struct{}, len(supported))
+	for _, eff := range supported {
+		norm := strings.ToLower(strings.TrimSpace(eff))
+		if norm != "" {
+			allowed[norm] = struct{}{}
+		}
+	}
+	filtered := make(map[string]string, len(src))
+	for k, target := range src {
+		normTarget := strings.ToLower(strings.TrimSpace(target))
+		if _, ok := allowed[normTarget]; ok {
+			filtered[k] = target
+		}
+	}
+	if len(filtered) == 0 {
+		return nil
+	}
+	return filtered
 }
 
 func (m *routerBackendManager) reloadSnapshotBytes(raw, sigRaw []byte, now time.Time, dryRun bool) (RouterSnapshotStatus, error) {
@@ -323,7 +502,7 @@ func (m *routerBackendManager) reloadSnapshotBytes(raw, sigRaw []byte, now time.
 		}
 	}
 	if dryRun {
-		merged, added := mergeBaseAndDiscoveredModels(snap.Models, m.discoveredModels)
+		merged, added := mergeBaseAndDiscoveredModelsWithPresence(snap.Models, m.discoveredModels, m.discoveredPresence, m.cfg.Discovery.ShouldEnrichStaticModels())
 		return RouterSnapshotStatus{
 			Enabled:         true,
 			SnapshotVersion: snap.Version,
@@ -347,7 +526,7 @@ func (m *routerBackendManager) reloadSnapshotBytes(raw, sigRaw []byte, now time.
 		prevSem = cur.modelSem
 	}
 	m.baseModels = append([]config.RouterBackendModelConfig(nil), snap.Models...)
-	merged, added := mergeBaseAndDiscoveredModels(m.baseModels, m.discoveredModels)
+	merged, added := mergeBaseAndDiscoveredModelsWithPresence(m.baseModels, m.discoveredModels, m.discoveredPresence, m.cfg.Discovery.ShouldEnrichStaticModels())
 	next := buildRouterBackendState(
 		merged,
 		max(m.cfg.PerModelConcurrency, 1),

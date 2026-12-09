@@ -255,14 +255,22 @@ cors:
 #   cache_key_secret: env:MALIBU_ROUTER_CACHE_KEY_SECRET
 #   breaker_failure_threshold: 5
 #   breaker_cooldown_s: 30
+#   discovery:
+#     enabled: false
+#     enrich_static_models: false # set true to let discovery refresh static model limits & capabilities
 #   models:
 #     - id: deepseek/deepseek-v4.1-flash-uncensored
 #       upstream_id: deepseek/deepseek-v4.1-flash-uncensored
 #       owned_by: deepseek
-#       max_output_tokens: 16384
-#       context_window: 131072
+#       max_output_tokens: 131072 # optional when discovery.enabled=true
+#       context_window: 1000000   # optional when discovery.enabled=true
 #       reasoning: true
+#       # supported_reasoning_efforts: [none, low, high, xhigh, max]
+#       # reasoning_effort_map: {medium: high}
+#       # reasoning_field: reasoning_content # canonical gateway output field
 #       tools: true
+#       # custom_tools: true
+#       # discovery_enrich: true
 #       response_format: true
 #
 #   # Example: route to FLOP Network decentralized NVIDIA miners via local

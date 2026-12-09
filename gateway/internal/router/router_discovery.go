@@ -34,6 +34,7 @@ type upstreamModelsListResponse struct {
 
 type upstreamDiscoveredModel struct {
 	ID                  string                         `json:"id"`
+	Created             int64                          `json:"created"`
 	OwnedBy             string                         `json:"owned_by"`
 	ContextLength       int                            `json:"context_length"`
 	MaxContextTokens    int                            `json:"max_context_tokens"`
@@ -55,12 +56,16 @@ type upstreamDiscoveredArch struct {
 }
 
 type upstreamDiscoveredCaps struct {
-	ContextLength   int  `json:"context_length"`
-	MaxContextToken int  `json:"max_context_tokens"`
-	Vision          bool `json:"vision"`
-	Tools           bool `json:"tools"`
-	Reasoning       bool `json:"reasoning"`
-	ResponseFormat  bool `json:"response_format"`
+	ContextLength             int      `json:"context_length"`
+	MaxContextToken           int      `json:"max_context_tokens"`
+	MaxOutputTokens           int64    `json:"max_output_tokens"`
+	Vision                    *bool    `json:"vision"`
+	Tools                     *bool    `json:"tools"`
+	CustomTools               *bool    `json:"custom_tools"`
+	Reasoning                 *bool    `json:"reasoning"`
+	SupportedReasoningEfforts []string `json:"supported_reasoning_efforts"`
+	ReasoningField            string   `json:"reasoning_field"`
+	ResponseFormat            *bool    `json:"response_format"`
 }
 
 func discoveryPatternMatches(patterns []string, modelID string) bool {
@@ -98,7 +103,7 @@ func hasASCIIControlOrWhitespace(s string) bool {
 func discoveryModelPermitted(cfg config.RouterBackendDiscoveryConfig, modelID string) bool {
 	id := strings.TrimSpace(modelID)
 	norm := config.NormalizeModelKey(id)
-	if id == "" || norm == "" || len(id) > maxDiscoveredModelIDLen || strings.EqualFold(id, "default") || norm == "default" || config.IsPoolModelID(id) || hasASCIIControlOrWhitespace(id) {
+	if id == "" || norm == "" || len(id) > maxDiscoveredModelIDLen || strings.EqualFold(id, "default") || norm == "default" || config.IsPoolModelID(id) || hasASCIIControlOrWhitespace(id) || !isPublicModelID(id) {
 		return false
 	}
 	if len(cfg.Blocklist) > 0 && discoveryPatternMatches(cfg.Blocklist, id) {
@@ -134,7 +139,7 @@ func discoveryModelsURL(baseURL string) (string, error) {
 	return u.String(), nil
 }
 
-func convertDiscoveredModel(raw upstreamDiscoveredModel, src config.RouterBackendDiscoverySourceConfig, discCfg config.RouterBackendDiscoveryConfig) config.RouterBackendModelConfig {
+func convertDiscoveredModelWithPresence(raw upstreamDiscoveredModel, src config.RouterBackendDiscoverySourceConfig, discCfg config.RouterBackendDiscoveryConfig) (config.RouterBackendModelConfig, discoveredFieldPresence) {
 	id := strings.TrimSpace(raw.ID)
 	ownedBy := strings.TrimSpace(raw.OwnedBy)
 	if ownedBy == "" {
@@ -150,6 +155,7 @@ func convertDiscoveredModel(raw upstreamDiscoveredModel, src config.RouterBacken
 	if len(ownedBy) > maxDiscoveredOwnedByLen {
 		ownedBy = ownedBy[:maxDiscoveredOwnedByLen]
 	}
+	var pres discoveredFieldPresence
 	ctxLen := raw.ContextLength
 	if ctxLen <= 0 {
 		ctxLen = raw.MaxContextTokens
@@ -164,7 +170,9 @@ func convertDiscoveredModel(raw upstreamDiscoveredModel, src config.RouterBacken
 	if ctxLen <= 0 && raw.TopProvider != nil && raw.TopProvider.ContextLength > 0 {
 		ctxLen = raw.TopProvider.ContextLength
 	}
-	if ctxLen <= 0 {
+	if ctxLen > 0 {
+		pres.ContextWindow = true
+	} else {
 		if discCfg.DefaultContextWindow > 0 {
 			ctxLen = discCfg.DefaultContextWindow
 		} else {
@@ -176,10 +184,15 @@ func convertDiscoveredModel(raw upstreamDiscoveredModel, src config.RouterBacken
 	}
 
 	maxOut := raw.MaxOutputTokens
+	if maxOut <= 0 && raw.Capabilities != nil && raw.Capabilities.MaxOutputTokens > 0 {
+		maxOut = raw.Capabilities.MaxOutputTokens
+	}
 	if maxOut <= 0 && raw.TopProvider != nil && raw.TopProvider.MaxCompletionTokens > 0 {
 		maxOut = raw.TopProvider.MaxCompletionTokens
 	}
-	if maxOut <= 0 {
+	if maxOut > 0 {
+		pres.MaxOutput = true
+	} else {
 		if discCfg.DefaultMaxOutputTokens > 0 {
 			maxOut = discCfg.DefaultMaxOutputTokens
 		} else {
@@ -191,59 +204,103 @@ func convertDiscoveredModel(raw upstreamDiscoveredModel, src config.RouterBacken
 	}
 
 	var vision, tools, reasoning, responseFormat bool
+	var customToolsPtr *bool
+	var supportedEfforts []string
+	seenEfforts := make(map[string]struct{})
 	if raw.Capabilities != nil {
-		vision = raw.Capabilities.Vision
-		tools = raw.Capabilities.Tools
-		reasoning = raw.Capabilities.Reasoning
-		responseFormat = raw.Capabilities.ResponseFormat
+		if raw.Capabilities.Vision != nil {
+			vision = *raw.Capabilities.Vision
+			pres.Vision = true
+		}
+		if raw.Capabilities.Tools != nil {
+			tools = *raw.Capabilities.Tools
+			pres.Tools = true
+		}
+		if raw.Capabilities.Reasoning != nil {
+			reasoning = *raw.Capabilities.Reasoning
+			pres.Reasoning = true
+		}
+		if raw.Capabilities.ResponseFormat != nil {
+			responseFormat = *raw.Capabilities.ResponseFormat
+			pres.ResponseFormat = true
+		}
+		if raw.Capabilities.CustomTools != nil {
+			v := *raw.Capabilities.CustomTools
+			customToolsPtr = &v
+			pres.CustomTools = true
+		}
+		for _, rawEffort := range raw.Capabilities.SupportedReasoningEfforts {
+			if config.ValidReasoningEffortValue(rawEffort) {
+				norm := strings.ToLower(strings.TrimSpace(rawEffort))
+				if _, dup := seenEfforts[norm]; !dup {
+					seenEfforts[norm] = struct{}{}
+					supportedEfforts = append(supportedEfforts, norm)
+				}
+			}
+		}
 	}
-	if !vision && raw.Architecture != nil {
+	if !pres.Vision && raw.Architecture != nil {
 		for _, mod := range raw.Architecture.InputModalities {
 			if strings.EqualFold(strings.TrimSpace(mod), "image") {
 				vision = true
+				pres.Vision = true
 				break
 			}
 		}
 		if !vision && strings.Contains(strings.ToLower(raw.Architecture.Modality), "image") {
 			vision = true
+			pres.Vision = true
 		}
 	}
 	for _, p := range raw.SupportedParameters {
 		switch strings.ToLower(strings.TrimSpace(p)) {
 		case "tools", "tool_choice":
 			tools = true
+			pres.Tools = true
+		case "custom_tools":
+			if !pres.CustomTools {
+				t := true
+				customToolsPtr = &t
+				pres.CustomTools = true
+			}
 		case "reasoning", "reasoning_effort", "include_reasoning":
 			reasoning = true
+			pres.Reasoning = true
 		case "response_format", "structured_outputs":
 			responseFormat = true
+			pres.ResponseFormat = true
 		}
 	}
 
 	return config.RouterBackendModelConfig{
-		ID:                   id,
-		UpstreamID:           id,
-		OwnedBy:              ownedBy,
-		BaseURL:              normalizeDiscoveryBaseURL(src.BaseURL),
-		APIKey:               strings.TrimSpace(src.APIKey),
-		HeaderTimeoutSeconds: src.HeaderTimeoutSeconds,
-		AllowSpillover:       src.AllowSpillover,
-		MaxOutputTokens:      maxOut,
-		ContextWindow:        ctxLen,
-		Vision:               vision,
-		Reasoning:            reasoning,
-		Tools:                tools,
-		ResponseFormat:       responseFormat,
-	}
+		ID:                        id,
+		UpstreamID:                id,
+		OwnedBy:                   ownedBy,
+		BaseURL:                   normalizeDiscoveryBaseURL(src.BaseURL),
+		APIKey:                    strings.TrimSpace(src.APIKey),
+		HeaderTimeoutSeconds:      src.HeaderTimeoutSeconds,
+		AllowSpillover:            src.AllowSpillover,
+		MaxOutputTokens:           maxOut,
+		ContextWindow:             ctxLen,
+		Vision:                    vision,
+		Reasoning:                 reasoning,
+		SupportedReasoningEfforts: supportedEfforts,
+		ReasoningField:            "",
+		Tools:                     tools,
+		CustomTools:               customToolsPtr,
+		ResponseFormat:            responseFormat,
+		CreatedAt:                 raw.Created,
+	}, pres
 }
 
-func (s *Server) fetchDiscoveredModelsFromSource(ctx context.Context, client *http.Client, src config.RouterBackendDiscoverySourceConfig, discCfg config.RouterBackendDiscoveryConfig) ([]config.RouterBackendModelConfig, error) {
+func (s *Server) fetchDiscoveredModelsFromSource(ctx context.Context, client *http.Client, src config.RouterBackendDiscoverySourceConfig, discCfg config.RouterBackendDiscoveryConfig) ([]config.RouterBackendModelConfig, map[string]discoveredFieldPresence, error) {
 	endpoint, err := discoveryModelsURL(src.BaseURL)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	req.Header.Set("Accept", "application/json")
 	apiKey := strings.TrimSpace(src.APIKey)
@@ -255,24 +312,25 @@ func (s *Server) fetchDiscoveredModelsFromSource(ctx context.Context, client *ht
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("discovery endpoint returned HTTP %d", resp.StatusCode)
+		return nil, nil, fmt.Errorf("discovery endpoint returned HTTP %d", resp.StatusCode)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxDiscoveryModelsBodyBytes+1))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if int64(len(body)) > maxDiscoveryModelsBodyBytes {
-		return nil, fmt.Errorf("discovery response exceeds %d bytes", maxDiscoveryModelsBodyBytes)
+		return nil, nil, fmt.Errorf("discovery response exceeds %d bytes", maxDiscoveryModelsBodyBytes)
 	}
 	var parsed upstreamModelsListResponse
 	if err := json.Unmarshal(body, &parsed); err != nil {
-		return nil, fmt.Errorf("decode discovery response: %w", err)
+		return nil, nil, fmt.Errorf("decode discovery response: %w", err)
 	}
 	out := make([]config.RouterBackendModelConfig, 0, min(len(parsed.Data), maxDiscoveredModels))
+	presMap := make(map[string]discoveredFieldPresence, min(len(parsed.Data), maxDiscoveredModels))
 	for _, raw := range parsed.Data {
 		if len(out) >= maxDiscoveredModels {
 			break
@@ -280,9 +338,11 @@ func (s *Server) fetchDiscoveredModelsFromSource(ctx context.Context, client *ht
 		if !discoveryModelPermitted(discCfg, raw.ID) {
 			continue
 		}
-		out = append(out, convertDiscoveredModel(raw, src, discCfg))
+		m, pres := convertDiscoveredModelWithPresence(raw, src, discCfg)
+		out = append(out, m)
+		presMap[strings.ToLower(strings.TrimSpace(m.ID))] = pres
 	}
-	return out, nil
+	return out, presMap, nil
 }
 
 func (s *Server) loadPublicRateCardCacheForDiscovery(ctx context.Context) (*publicRateCardDerivedCache, bool) {
@@ -341,16 +401,17 @@ func (s *Server) RefreshRouterBackendDiscovery(ctx context.Context) (int, error)
 	}
 
 	type sourceFetchResult struct {
-		key    string
-		models []config.RouterBackendModelConfig
-		ok     bool
+		key      string
+		models   []config.RouterBackendModelConfig
+		presence map[string]discoveredFieldPresence
+		ok       bool
 	}
 	results := make([]sourceFetchResult, 0, len(sources))
 	var firstErr error
 	succeededSources := 0
-	for _, src := range sources {
-		srcKey := normalizeDiscoveryBaseURL(src.BaseURL)
-		models, err := s.fetchDiscoveredModelsFromSource(reqCtx, client, src, discCfg)
+	for i, src := range sources {
+		srcKey := fmt.Sprintf("%d:%s", i, normalizeDiscoveryBaseURL(src.BaseURL))
+		models, presMap, err := s.fetchDiscoveredModelsFromSource(reqCtx, client, src, discCfg)
 		if err != nil {
 			if firstErr == nil {
 				firstErr = err
@@ -368,7 +429,7 @@ func (s *Server) RefreshRouterBackendDiscovery(ctx context.Context) (int, error)
 			}
 			filtered = append(filtered, m)
 		}
-		results = append(results, sourceFetchResult{key: srcKey, models: filtered, ok: true})
+		results = append(results, sourceFetchResult{key: srcKey, models: filtered, presence: presMap, ok: true})
 	}
 	if succeededSources == 0 {
 		if firstErr != nil {
@@ -381,13 +442,19 @@ func (s *Server) RefreshRouterBackendDiscovery(ctx context.Context) (int, error)
 	if mgr.discoveredBySource == nil {
 		mgr.discoveredBySource = make(map[string][]config.RouterBackendModelConfig, len(sources))
 	}
+	if mgr.discoveredPresenceSrc == nil {
+		mgr.discoveredPresenceSrc = make(map[string]map[string]discoveredFieldPresence, len(sources))
+	}
 	for _, res := range results {
 		if res.ok {
 			mgr.discoveredBySource[res.key] = res.models
+			mgr.discoveredPresenceSrc[res.key] = res.presence
 		}
 	}
 	discoveredByNorm := make(map[string]config.RouterBackendModelConfig)
+	mergedPresence := make(map[string]discoveredFieldPresence)
 	for _, res := range results {
+		srcPres := mgr.discoveredPresenceSrc[res.key]
 		for _, m := range mgr.discoveredBySource[res.key] {
 			if len(discoveredByNorm) >= maxDiscoveredModels {
 				break
@@ -395,6 +462,12 @@ func (s *Server) RefreshRouterBackendDiscovery(ctx context.Context) (int, error)
 			norm := config.NormalizeModelKey(m.ID)
 			if _, exists := discoveredByNorm[norm]; !exists {
 				discoveredByNorm[norm] = m
+				if srcPres != nil {
+					lowerID := strings.ToLower(strings.TrimSpace(m.ID))
+					if p, ok := srcPres[lowerID]; ok {
+						mergedPresence[lowerID] = p
+					}
+				}
 			}
 		}
 	}
@@ -407,6 +480,7 @@ func (s *Server) RefreshRouterBackendDiscovery(ctx context.Context) (int, error)
 	})
 
 	mgr.discoveredModels = discovered
+	mgr.discoveredPresence = mergedPresence
 	cur := mgr.state.Load()
 	var prevSem map[string]chan struct{}
 	var snapVer int64
@@ -424,7 +498,7 @@ func (s *Server) RefreshRouterBackendDiscovery(ctx context.Context) (int, error)
 			cooldown = cur.breakerCooldown
 		}
 	}
-	merged, added := mergeBaseAndDiscoveredModels(mgr.baseModels, discovered)
+	merged, added := mergeBaseAndDiscoveredModelsWithPresence(mgr.baseModels, discovered, mgr.discoveredPresence, mgr.cfg.Discovery.ShouldEnrichStaticModels())
 	next := buildRouterBackendState(
 		merged,
 		max(mgr.cfg.PerModelConcurrency, 1),

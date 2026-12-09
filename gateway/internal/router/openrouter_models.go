@@ -21,14 +21,17 @@ const (
 	openRouterGLM53UncensoredID                = "Solstice-AI/GLM-5.3-Flash-UNCENSORED-mlx-oQ4e-DFlash2"
 	openRouterGLM53UncensoredCatalogKey        = "zai-org/glm-5.3-flash-uncensored"
 	openRouterGLM53UncensoredSlug              = "z-ai/glm-5.3-flash-uncensored"
-	openRouterGLM53UncensoredCreatedAt         = 1794182400 // 2026-11-09 catalog listing
 	openRouterInkling2MiniUncensoredID         = "aug11/Inkling-2-Mini-oQ4e-mtp-uncensored"
 	openRouterInkling2MiniUncensoredCatalogKey = "openuncensored/inkling-2-mini-uncensored"
 	openRouterInkling2MiniUncensoredSlug       = "openuncensored/inkling-2-mini-uncensored"
-	openRouterInkling2MiniUncensoredCreatedAt  = 1795478400 // 2026-11-24 catalog listing
 	openRouterRateCardMaxBytes                 = 4 << 20
 	openRouterRequestsPerMinutePerSlot         = 1
 	openRouterTokensPerSecondPerSlot           = 10
+)
+
+var (
+	openRouterGLM53UncensoredCreatedAt        = config.DefaultCatalogCreatedAt(openRouterGLM53UncensoredCatalogKey)
+	openRouterInkling2MiniUncensoredCreatedAt = config.DefaultCatalogCreatedAt(openRouterInkling2MiniUncensoredCatalogKey)
 )
 
 type openRouterListingSpec struct {

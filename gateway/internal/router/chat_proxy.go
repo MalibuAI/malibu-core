@@ -439,18 +439,14 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.routerBackend != nil {
-		if modelCfg, isRouted := s.routerBackend.matchModel(chat.Model); isRouted &&
-			!(modelCfg.AllowSpillover && hasNonEmptyHeaderValue(r.Header, poolSelectHeader)) {
-			coordServes, poolErr := s.coordinatorServesModel(r.Context(), chat.Model)
-			if poolErr != nil {
-				demand.markGatewayFailure(http.StatusServiceUnavailable, "coordinator_unavailable")
-				writeError(w, http.StatusServiceUnavailable, "service_unavailable", "coordinator_unavailable", "Coordinator status unavailable")
-				return
-			}
-			if !coordServes {
-				s.handleRoutedChat(w, r, authn, subject, requestedPrivacy, body, chat, demand)
-				return
-			}
+		if modelCfg, isRouted, poolErr := s.willDispatchRouted(r.Context(), r, chat.Model); poolErr != nil {
+			demand.markGatewayFailure(http.StatusServiceUnavailable, "coordinator_unavailable")
+			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "coordinator_unavailable", "Coordinator status unavailable")
+			return
+		} else if isRouted {
+			s.handleRoutedChat(w, r, authn, subject, requestedPrivacy, body, chat, demand)
+			_ = modelCfg
+			return
 		}
 	}
 	// SPEC-042-R002: authorize any Trusted Pool selection BEFORE quota
@@ -4397,6 +4393,9 @@ func generatedDeltaStringBytes(raw json.RawMessage) (int64, bool) {
 			Function *struct {
 				Arguments *string `json:"arguments"`
 			} `json:"function"`
+			Custom *struct {
+				Input *string `json:"input"`
+			} `json:"custom"`
 		} `json:"tool_calls"`
 	}
 	if err := json.Unmarshal(raw, &delta); err != nil {
@@ -4419,6 +4418,9 @@ func generatedDeltaStringBytes(raw json.RawMessage) (int64, bool) {
 	for _, tc := range delta.ToolCalls {
 		if tc.Function != nil && tc.Function.Arguments != nil {
 			n += int64(len(*tc.Function.Arguments))
+		}
+		if tc.Custom != nil && tc.Custom.Input != nil {
+			n += int64(len(*tc.Custom.Input))
 		}
 	}
 	return n, true

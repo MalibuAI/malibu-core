@@ -42,8 +42,10 @@ type responsesAdapter struct {
 	// forwarded in the translated chat body.
 	promptCacheKey string
 	// customToolNames are Responses `custom` tools served as a function with
-	// one string argument `input` (SPEC-006 §19, #2107 D9).
-	customToolNames map[string]bool
+	// one string argument `input` (SPEC-006 §19, #2107 D9), or native custom
+	// tools on routes supporting ChatCompletionCustomTool.
+	customToolNames     map[string]bool
+	supportsCustomTools func(string) bool
 
 	status      int
 	wroteHeader bool
@@ -96,8 +98,10 @@ type responsesStreamToolCall struct {
 	Output    int
 	Arguments strings.Builder
 	Opened    bool
-	// Custom: a Responses `custom` tool call, emitted whole at completion.
-	Custom bool
+	// NativeCustom indicates upstream streamed raw custom.input directly rather
+	// than a JSON-wrapped function argument object {"input": ...}.
+	Custom       bool
+	NativeCustom bool
 }
 
 func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
@@ -106,6 +110,10 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	adapter := newResponsesAdapter(w, requestID(r), s.now)
+	adapter.supportsCustomTools = func(model string) bool {
+		modelCfg, routed, err := s.willDispatchRouted(r.Context(), r, model)
+		return err == nil && routed && modelCfg.Tools && modelCfg.EffectiveCustomTools()
+	}
 	ctx := context.WithValue(r.Context(), responsesAdapterContextKey{}, adapter)
 	s.handleChatCompletions(adapter, r.WithContext(ctx))
 	adapter.finish()
@@ -348,11 +356,12 @@ func (a *responsesAdapter) translateRequest(body []byte) ([]byte, *responsesTran
 	if err := validateResponsesControls(req.Conversation, req.Truncation, req.Background, req.ResponseFormat); err != nil {
 		return nil, err
 	}
+	nativeCustom := a.supportsCustomTools != nil && a.supportsCustomTools(req.Model)
 	textFormat, chatResponseFormat, textErr := responsesTextConfigToChatResponseFormat(req.Text)
 	if textErr != nil {
 		return nil, textErr
 	}
-	messages, inputErr := responsesInputToChatMessages(req.Instructions, req.Input)
+	messages, inputErr := convertResponsesInputToChatMessages(req.Instructions, req.Input, nativeCustom)
 	if inputErr != nil {
 		return nil, &responsesTranslationError{code: "invalid_request", message: inputErr.Error()}
 	}
@@ -364,7 +373,7 @@ func (a *responsesAdapter) translateRequest(body []byte) ([]byte, *responsesTran
 	if req.MaxOutputTokens != nil {
 		chat["max_tokens"] = *req.MaxOutputTokens
 	}
-	chatTools, toolsErr := responsesToolsToChatTools(req.Tools)
+	chatTools, toolsErr := convertResponsesToolsToChatTools(req.Tools, nativeCustom)
 	if toolsErr != nil {
 		return nil, toolsErr
 	}
@@ -383,6 +392,9 @@ func (a *responsesAdapter) translateRequest(body []byte) ([]byte, *responsesTran
 		chat["tools"] = chatTools
 	}
 	if req.ToolChoice != nil {
+		if choiceErr := validateResponsesCustomToolChoiceTypeMismatch(req.ToolChoice, req.Tools); choiceErr != nil {
+			return nil, choiceErr
+		}
 		toolChoice, choiceErr := responsesToolChoiceToChatToolChoice(req.ToolChoice, chatTools)
 		if choiceErr != nil {
 			return nil, choiceErr
@@ -423,6 +435,10 @@ func (a *responsesAdapter) translateRequest(body []byte) ([]byte, *responsesTran
 }
 
 func responsesInputToChatMessages(instructions *string, input json.RawMessage) ([]map[string]any, error) {
+	return convertResponsesInputToChatMessages(instructions, input, false)
+}
+
+func convertResponsesInputToChatMessages(instructions *string, input json.RawMessage, nativeCustom bool) ([]map[string]any, error) {
 	messages := make([]map[string]any, 0, 4)
 	if instructions != nil && strings.TrimSpace(*instructions) != "" {
 		messages = append(messages, map[string]any{"role": "system", "content": *instructions})
@@ -450,7 +466,7 @@ func responsesInputToChatMessages(instructions *string, input json.RawMessage) (
 			}
 			continue
 		}
-		converted, ok, err := responsesInputItemToChatMessage(item)
+		converted, ok, err := convertResponsesInputItemToChatMessage(item, nativeCustom)
 		if err != nil {
 			return nil, err
 		}
@@ -470,7 +486,7 @@ func responsesInputToChatMessages(instructions *string, input json.RawMessage) (
 	return messages, nil
 }
 
-func responsesInputItemToChatMessage(item map[string]any) (map[string]any, bool, error) {
+func convertResponsesInputItemToChatMessage(item map[string]any, nativeCustom bool) (map[string]any, bool, error) {
 	itemType, _ := item["type"].(string)
 	switch itemType {
 	case "input_image":
@@ -497,6 +513,20 @@ func responsesInputItemToChatMessage(item map[string]any) (map[string]any, bool,
 		callID, _ := item["call_id"].(string)
 		if callID == "" {
 			callID, _ = item["id"].(string)
+		}
+		if nativeCustom {
+			return map[string]any{
+				"role":    "assistant",
+				"content": nil,
+				"tool_calls": []map[string]any{{
+					"id":   callID,
+					"type": "custom",
+					"custom": map[string]any{
+						"name":  name,
+						"input": input,
+					},
+				}},
+			}, true, nil
 		}
 		args, err := json.Marshal(map[string]string{"input": input})
 		if err != nil {
@@ -911,7 +941,7 @@ func cloneMap(in map[string]any) map[string]any {
 	return out
 }
 
-func responsesToolsToChatTools(tools []map[string]any) ([]map[string]any, *responsesTranslationError) {
+func convertResponsesToolsToChatTools(tools []map[string]any, nativeCustom bool) ([]map[string]any, *responsesTranslationError) {
 	out := make([]map[string]any, 0, len(tools))
 	usedNames := make(map[string]struct{}, len(tools))
 	var addFunction func(tool map[string]any) *responsesTranslationError
@@ -932,6 +962,44 @@ func responsesToolsToChatTools(tools []map[string]any) ([]map[string]any, *respo
 		out = append(out, map[string]any{"type": "function", "function": fn})
 		return nil
 	}
+	addCustom := func(tool map[string]any) *responsesTranslationError {
+		name, _ := tool["name"].(string)
+		if strings.TrimSpace(name) == "" {
+			return &responsesTranslationError{code: "invalid_request", param: "tools", message: "custom tool name is required"}
+		}
+		var desc string
+		if rawDesc, hasDesc := tool["description"]; hasDesc && rawDesc != nil {
+			var ok bool
+			desc, ok = rawDesc.(string)
+			if !ok {
+				return &responsesTranslationError{code: "invalid_request", param: "tools", message: "custom tool description must be a string"}
+			}
+		}
+		var cleanFmt map[string]any
+		if rawFmt, hasFmt := tool["format"]; hasFmt && rawFmt != nil {
+			var err error
+			cleanFmt, err = normalizeAndValidateCustomToolFormat(rawFmt)
+			if err != nil {
+				return &responsesTranslationError{code: "invalid_request", param: "tools", message: err.Error()}
+			}
+		}
+		if !nativeCustom {
+			return addFunction(responsesCustomToolAsFunction(tool))
+		}
+		if _, exists := usedNames[name]; exists {
+			return &responsesTranslationError{code: "unsupported_parameter", param: "tools", message: fmt.Sprintf("tools contains multiple tools named %q", name)}
+		}
+		usedNames[name] = struct{}{}
+		custom := map[string]any{"name": name}
+		if desc != "" {
+			custom["description"] = desc
+		}
+		if cleanFmt != nil {
+			custom["format"] = cleanFmt
+		}
+		out = append(out, map[string]any{"type": "custom", "custom": custom})
+		return nil
+	}
 	for _, tool := range tools {
 		switch typ, _ := tool["type"].(string); typ {
 		case "function":
@@ -939,7 +1007,7 @@ func responsesToolsToChatTools(tools []map[string]any) ([]map[string]any, *respo
 				return nil, err
 			}
 		case "custom":
-			if err := addFunction(responsesCustomToolAsFunction(tool)); err != nil {
+			if err := addCustom(tool); err != nil {
 				return nil, err
 			}
 		case "namespace":
@@ -950,7 +1018,7 @@ func responsesToolsToChatTools(tools []map[string]any) ([]map[string]any, *respo
 						return nil, err
 					}
 				case "custom":
-					if err := addFunction(responsesCustomToolAsFunction(nested)); err != nil {
+					if err := addCustom(nested); err != nil {
 						return nil, err
 					}
 				case "local_shell":
@@ -1021,8 +1089,17 @@ const responsesCustomToolMaxGrammarBytes = 16 * 1024
 func responsesCustomToolAsFunction(tool map[string]any) map[string]any {
 	description, _ := tool["description"].(string)
 	if format, ok := tool["format"].(map[string]any); ok {
-		if definition, _ := format["definition"].(string); definition != "" {
-			syntax, _ := format["syntax"].(string)
+		syntax, _ := format["syntax"].(string)
+		definition, _ := format["definition"].(string)
+		if definition == "" {
+			if nested, ok := format["grammar"].(map[string]any); ok {
+				if s, _ := nested["syntax"].(string); s != "" {
+					syntax = s
+				}
+				definition, _ = nested["definition"].(string)
+			}
+		}
+		if definition != "" {
 			if len(definition) > responsesCustomToolMaxGrammarBytes {
 				definition = definition[:responsesCustomToolMaxGrammarBytes]
 			}
@@ -1094,6 +1171,7 @@ func responsesValidateReasoningEffort(reasoning any) (string, *responsesTranslat
 	if !ok {
 		return "", &responsesTranslationError{code: "invalid_request", param: "reasoning.effort", message: "reasoning.effort must be a string"}
 	}
+	effort = strings.ToLower(strings.TrimSpace(effort))
 	switch effort {
 	case "none", "minimal", "low", "medium", "high", "xhigh", "max":
 		return effort, nil
@@ -1128,6 +1206,21 @@ func responsesToolsEchoFromChatTools(tools []map[string]any) []map[string]any {
 	}
 	out := make([]map[string]any, 0, len(tools))
 	for _, tool := range tools {
+		if typ, _ := tool["type"].(string); typ == "custom" {
+			if custom, ok := tool["custom"].(map[string]any); ok {
+				echo := map[string]any{"type": "custom"}
+				for _, key := range []string{"name", "description"} {
+					if value, ok := custom[key]; ok {
+						echo[key] = value
+					}
+				}
+				if rawFmt, hasFmt := custom["format"]; hasFmt {
+					echo["format"] = responsesCustomToolEchoFormat(rawFmt)
+				}
+				out = append(out, echo)
+			}
+			continue
+		}
 		fn, _ := tool["function"].(map[string]any)
 		if fn == nil {
 			continue
@@ -1141,6 +1234,26 @@ func responsesToolsEchoFromChatTools(tools []map[string]any) []map[string]any {
 		out = append(out, echo)
 	}
 	return out
+}
+
+func responsesCustomToolEchoFormat(raw any) any {
+	fmtMap, ok := raw.(map[string]any)
+	if !ok {
+		return raw
+	}
+	if typ, _ := fmtMap["type"].(string); typ == "grammar" {
+		if nested, ok := fmtMap["grammar"].(map[string]any); ok {
+			out := map[string]any{"type": "grammar"}
+			if syntax, ok := nested["syntax"]; ok {
+				out["syntax"] = syntax
+			}
+			if def, ok := nested["definition"]; ok {
+				out["definition"] = def
+			}
+			return out
+		}
+	}
+	return fmtMap
 }
 
 func responsesNestedTools(v any) []map[string]any {
@@ -1158,6 +1271,48 @@ func responsesNestedTools(v any) []map[string]any {
 	default:
 		return nil
 	}
+}
+
+func validateResponsesCustomToolChoiceTypeMismatch(choice any, reqTools []map[string]any) *responsesTranslationError {
+	m, ok := choice.(map[string]any)
+	if !ok {
+		return nil
+	}
+	typ, _ := m["type"].(string)
+	name, _ := m["name"].(string)
+	if typ == "custom" && name == "" {
+		if cm, ok := m["custom"].(map[string]any); ok {
+			name, _ = cm["name"].(string)
+		}
+	}
+	if name == "" || (typ != "function" && typ != "custom") {
+		return nil
+	}
+	var checkList func([]map[string]any) string
+	checkList = func(list []map[string]any) string {
+		for _, t := range list {
+			tType, _ := t["type"].(string)
+			switch tType {
+			case "function", "custom":
+				if n, _ := t["name"].(string); n == name {
+					return tType
+				}
+			case "namespace":
+				if got := checkList(responsesNestedTools(t["tools"])); got != "" {
+					return got
+				}
+			}
+		}
+		return ""
+	}
+	if declType := checkList(reqTools); declType != "" && declType != typ {
+		return &responsesTranslationError{
+			code:    "unsupported_parameter",
+			param:   "tool_choice",
+			message: fmt.Sprintf("tool_choice type %q does not match declared tool type %q for %q", typ, declType, name),
+		}
+	}
+	return nil
 }
 
 func responsesToolChoiceToChatToolChoice(choice any, tools []map[string]any) (any, *responsesTranslationError) {
@@ -1178,11 +1333,25 @@ func responsesToolChoiceToChatToolChoice(choice any, tools []map[string]any) (an
 	if !ok {
 		return nil, &responsesTranslationError{code: "unsupported_parameter", param: "tool_choice", message: "tool_choice must be a supported string or function selection"}
 	}
-	// A named `custom` selection picks the function serving that custom tool.
+	// A named `custom` selection picks either the native custom tool (when
+	// passed through) or the wrapper function serving that custom tool.
 	if typ, _ := m["type"].(string); typ == "function" || typ == "custom" {
-		if name, _ := m["name"].(string); name != "" {
-			if !responsesChatToolsContainName(tools, name) {
+		name, _ := m["name"].(string)
+		if name == "" && typ == "custom" {
+			if cm, ok := m["custom"].(map[string]any); ok {
+				name, _ = cm["name"].(string)
+			}
+		}
+		if name != "" {
+			kind := responsesChatToolKindForName(tools, name)
+			if kind == "" {
 				return nil, &responsesTranslationError{code: "unsupported_parameter", param: "tool_choice", message: fmt.Sprintf("tool_choice references unavailable function tool %q", name)}
+			}
+			if typ == "function" && kind == "custom" {
+				return nil, &responsesTranslationError{code: "unsupported_parameter", param: "tool_choice", message: fmt.Sprintf("tool_choice type \"function\" cannot select custom tool %q", name)}
+			}
+			if typ == "custom" && kind == "custom" {
+				return map[string]any{"type": "custom", "custom": map[string]any{"name": name}}, nil
 			}
 			return map[string]any{"type": "function", "function": map[string]any{"name": name}}, nil
 		}
@@ -1191,13 +1360,24 @@ func responsesToolChoiceToChatToolChoice(choice any, tools []map[string]any) (an
 }
 
 func responsesChatToolsContainName(tools []map[string]any, name string) bool {
+	return responsesChatToolKindForName(tools, name) != ""
+}
+
+func responsesChatToolKindForName(tools []map[string]any, name string) string {
 	for _, tool := range tools {
+		if typ, _ := tool["type"].(string); typ == "custom" {
+			if custom, _ := tool["custom"].(map[string]any); custom != nil {
+				if got, _ := custom["name"].(string); got == name {
+					return "custom"
+				}
+			}
+		}
 		fn, _ := tool["function"].(map[string]any)
 		if got, _ := fn["name"].(string); got == name {
-			return true
+			return "function"
 		}
 	}
-	return false
+	return ""
 }
 
 func (a *responsesAdapter) translateNonStreamingResponse(body []byte) ([]byte, error) {
@@ -1256,6 +1436,10 @@ func (a *responsesAdapter) translateNonStreamingResponse(body []byte) ([]byte, e
 				Name      string `json:"name"`
 				Arguments string `json:"arguments"`
 			} `json:"function"`
+			Custom struct {
+				Name  string `json:"name"`
+				Input string `json:"input"`
+			} `json:"custom"`
 		} `json:"tool_calls"`
 	}
 	if err := json.Unmarshal(chat.Choices[0].Message, &msg); err != nil {
@@ -1279,12 +1463,23 @@ func (a *responsesAdapter) translateNonStreamingResponse(body []byte) ([]byte, e
 		})
 	}
 	for _, tc := range msg.ToolCalls {
-		if tc.Type != "" && tc.Type != "function" {
-			continue
-		}
 		callID := tc.ID
 		if callID == "" {
 			callID = "call_" + idSuffix(id)
+		}
+		if tc.Type == "custom" || tc.Custom.Name != "" || tc.Custom.Input != "" {
+			output = append(output, map[string]any{
+				"id":      "ctc_" + idSuffix(callID),
+				"type":    "custom_tool_call",
+				"call_id": callID,
+				"name":    tc.Custom.Name,
+				"input":   tc.Custom.Input,
+				"status":  "completed",
+			})
+			continue
+		}
+		if tc.Type != "" && tc.Type != "function" {
+			continue
 		}
 		if a.customToolNames[tc.Function.Name] {
 			output = append(output, map[string]any{
@@ -1389,6 +1584,10 @@ func (a *responsesAdapter) handleChatStreamLine(line string) {
 						Name      string `json:"name"`
 						Arguments string `json:"arguments"`
 					} `json:"function"`
+					Custom struct {
+						Name  string `json:"name"`
+						Input string `json:"input"`
+					} `json:"custom"`
 				} `json:"tool_calls"`
 			} `json:"delta"`
 			FinishReason *string `json:"finish_reason"`
@@ -1421,6 +1620,10 @@ func (a *responsesAdapter) handleChatStreamLine(line string) {
 		a.emitTextDelta(*delta.Refusal)
 	}
 	for _, tc := range delta.ToolCalls {
+		if tc.Type == "custom" || tc.Custom.Name != "" || tc.Custom.Input != "" {
+			a.emitNativeCustomToolCallDelta(tc.Index, tc.ID, tc.Custom.Name, tc.Custom.Input)
+			continue
+		}
 		a.emitToolCallDelta(tc.Index, tc.ID, tc.Function.Name, tc.Function.Arguments)
 	}
 	if delta.FunctionCall != nil {
@@ -1527,6 +1730,29 @@ func (a *responsesAdapter) emitTextDelta(delta string) {
 	})
 }
 
+func (a *responsesAdapter) emitNativeCustomToolCallDelta(index int, id, name, input string) {
+	tc := a.toolCalls[index]
+	if tc == nil {
+		callID := id
+		if callID == "" {
+			callID = fmt.Sprintf("call_%s_%d", idSuffix(a.effectiveResponseID()), index)
+		}
+		tc = &responsesStreamToolCall{ID: "fc_" + idSuffix(callID), CallID: callID, Name: name, Custom: true, NativeCustom: true}
+		a.toolCalls[index] = tc
+	}
+	a.closeReasoning()
+	if name != "" {
+		tc.Name = name
+	}
+	if !tc.Opened {
+		tc.Output = a.nextOutputIndex()
+		tc.Opened = true
+	}
+	tc.Custom = true
+	tc.NativeCustom = true
+	tc.Arguments.WriteString(input)
+}
+
 func (a *responsesAdapter) emitToolCallDelta(index int, id, name, arguments string) {
 	tc := a.toolCalls[index]
 	if tc == nil {
@@ -1541,14 +1767,20 @@ func (a *responsesAdapter) emitToolCallDelta(index int, id, name, arguments stri
 	if name != "" {
 		tc.Name = name
 	}
-	if a.customToolNames[tc.Name] {
-		// A custom call's input is the `input` string inside the streamed
-		// JSON arguments; it is emitted whole when the call completes.
+	if tc.NativeCustom || (tc.Name != "" && a.customToolNames[tc.Name]) {
+		// A custom call's input is accumulated and emitted whole when the call
+		// completes; do not emit function_call events even across split chunks.
 		if !tc.Opened {
 			tc.Output = a.nextOutputIndex()
 			tc.Opened = true
-			tc.Custom = true
 		}
+		tc.Custom = true
+		tc.Arguments.WriteString(arguments)
+		return
+	}
+	if tc.Name == "" {
+		// Defer opening function_call until name resolves so a split custom-tool
+		// name chunk cannot emit conflicting function_call items or deltas.
 		tc.Arguments.WriteString(arguments)
 		return
 	}
@@ -1560,6 +1792,12 @@ func (a *responsesAdapter) emitToolCallDelta(index int, id, name, arguments stri
 			"sequence_number": a.nextSeq(),
 		})
 		tc.Opened = true
+		if buffered := tc.Arguments.String(); buffered != "" {
+			a.emitResponsesSSE("response.function_call_arguments.delta", map[string]any{
+				"type": "response.function_call_arguments.delta", "item_id": tc.ID, "output_index": tc.Output,
+				"delta": buffered, "sequence_number": a.nextSeq(),
+			})
+		}
 	}
 	if arguments != "" {
 		tc.Arguments.WriteString(arguments)
@@ -1623,8 +1861,17 @@ func (a *responsesAdapter) emitStreamDone() {
 		})
 		entries = append(entries, responsesOutputEntry{index: a.messageOut, item: item})
 	}
-	toolCalls := make([]*responsesStreamToolCall, 0, len(a.toolCalls))
-	for _, tc := range a.toolCalls {
+	toolIndices := make([]int, 0, len(a.toolCalls))
+	for idx := range a.toolCalls {
+		toolIndices = append(toolIndices, idx)
+	}
+	sort.Ints(toolIndices)
+	toolCalls := make([]*responsesStreamToolCall, 0, len(toolIndices))
+	for _, idx := range toolIndices {
+		tc := a.toolCalls[idx]
+		if !tc.Opened {
+			tc.Output = a.nextOutputIndex()
+		}
 		toolCalls = append(toolCalls, tc)
 	}
 	sort.Slice(toolCalls, func(i, j int) bool {
@@ -1633,7 +1880,12 @@ func (a *responsesAdapter) emitStreamDone() {
 	for _, tc := range toolCalls {
 		args := tc.Arguments.String()
 		if tc.Custom {
-			item := map[string]any{"id": "ctc_" + idSuffix(tc.CallID), "type": "custom_tool_call", "call_id": tc.CallID, "name": tc.Name, "input": responsesCustomToolInput(args), "status": "completed"}
+			tc.Opened = true
+			input := args
+			if !tc.NativeCustom {
+				input = responsesCustomToolInput(args)
+			}
+			item := map[string]any{"id": "ctc_" + idSuffix(tc.CallID), "type": "custom_tool_call", "call_id": tc.CallID, "name": tc.Name, "input": input, "status": "completed"}
 			a.emitResponsesSSE("response.output_item.added", map[string]any{
 				"type": "response.output_item.added", "output_index": tc.Output, "item": item, "sequence_number": a.nextSeq(),
 			})
@@ -1642,6 +1894,20 @@ func (a *responsesAdapter) emitStreamDone() {
 			})
 			entries = append(entries, responsesOutputEntry{index: tc.Output, item: item})
 			continue
+		}
+		if !tc.Opened {
+			a.emitResponsesSSE("response.output_item.added", map[string]any{
+				"type": "response.output_item.added", "output_index": tc.Output,
+				"item":            map[string]any{"id": tc.ID, "type": "function_call", "call_id": tc.CallID, "name": tc.Name, "arguments": "", "status": "in_progress"},
+				"sequence_number": a.nextSeq(),
+			})
+			tc.Opened = true
+			if args != "" {
+				a.emitResponsesSSE("response.function_call_arguments.delta", map[string]any{
+					"type": "response.function_call_arguments.delta", "item_id": tc.ID, "output_index": tc.Output,
+					"delta": args, "sequence_number": a.nextSeq(),
+				})
+			}
 		}
 		a.emitResponsesSSE("response.function_call_arguments.done", map[string]any{
 			"type": "response.function_call_arguments.done", "item_id": tc.ID, "output_index": tc.Output,

@@ -12,6 +12,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/augstar/macprovider-coordinator/internal/billing"
 	"github.com/augstar/macprovider-coordinator/internal/pool"
 	"github.com/augstar/macprovider-coordinator/internal/versionfloor"
 )
@@ -38,13 +39,15 @@ import (
 //   - vision: at least one provider passes providerSupportsVision.
 //   - context_length: the largest advertised max_context_tokens.
 type modelCapabilities struct {
-	Tools          bool     `json:"tools"`
-	ToolChoice     []string `json:"tool_choice"`
-	Reasoning      bool     `json:"reasoning"`
-	ResponseFormat bool     `json:"response_format"`
-	Vision         bool     `json:"vision"`
-	ContextLength  int      `json:"context_length"`
-	EHBP           bool     `json:"ehbp,omitempty"`
+	Tools                     bool     `json:"tools"`
+	ToolChoice                []string `json:"tool_choice"`
+	Reasoning                 bool     `json:"reasoning"`
+	SupportedReasoningEfforts []string `json:"supported_reasoning_efforts,omitempty"`
+	ReasoningField            string   `json:"reasoning_field,omitempty"`
+	ResponseFormat            bool     `json:"response_format"`
+	Vision                    bool     `json:"vision"`
+	ContextLength             int      `json:"context_length"`
+	EHBP                      bool     `json:"ehbp,omitempty"`
 }
 
 // toolGrammarProviderMinVersion is the first provider CLI that parses every
@@ -307,12 +310,42 @@ func finishModelCapabilities(entry *modelEntry) {
 	}
 	if caps.Reasoning {
 		params = append(params, "reasoning_effort")
+		ids := make([]string, 0, 1+len(entry.Aliases))
+		ids = append(ids, entry.ID)
+		ids = append(ids, entry.Aliases...)
+		if restricted := restrictiveReasoningEfforts(ids...); len(restricted) > 0 {
+			caps.SupportedReasoningEfforts = restricted
+		} else if len(caps.SupportedReasoningEfforts) == 0 {
+			caps.SupportedReasoningEfforts = []string{"none", "low", "medium", "high", "max"}
+		}
+		if caps.ReasoningField == "" {
+			caps.ReasoningField = "reasoning_content"
+		}
+	} else {
+		caps.SupportedReasoningEfforts = nil
+		caps.ReasoningField = ""
 	}
 	if caps.ResponseFormat {
 		params = append(params, "response_format")
 	}
 	sort.Strings(params)
 	entry.SupportedParameters = params
+}
+
+func restrictiveReasoningEfforts(ids ...string) []string {
+	for _, raw := range ids {
+		s := strings.ToLower(strings.TrimSpace(raw))
+		norm := billing.NormalizeModelKey(raw)
+		for _, cand := range []string{s, norm} {
+			switch cand {
+			case "qwen/qwen-4-35b-a3b-uncensored", "qwen-4-35b-a3b-uncensored":
+				return []string{"none", "low", "high", "xhigh", "max"}
+			case "moonshotai/kimi-k3.1-pro-uncensored", "kimi-k3.1-pro-uncensored":
+				return []string{"low", "high", "max"}
+			}
+		}
+	}
+	return nil
 }
 
 // buyerUXCapabilities is the capability set a model's buyer-UX conformance

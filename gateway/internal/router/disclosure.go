@@ -690,9 +690,12 @@ func bodyModelComposition(body map[string]any) (hasRouted, hasPool bool) {
 		}
 		if routed, _ := entry["routed"].(bool); routed {
 			hasRouted = true
-		} else {
-			hasPool = true
+			continue
 		}
+		if avail, hasAvail := entry["available"].(bool); hasAvail && !avail {
+			continue
+		}
+		hasPool = true
 	}
 	return hasRouted, hasPool
 }

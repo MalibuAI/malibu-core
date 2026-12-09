@@ -230,9 +230,8 @@ func TestRouterBackendRefusalsAndFailClosedBilling(t *testing.T) {
 	if !strings.Contains(rec402.Body.String(), `"type":"insufficient_balance"`) {
 		t.Fatalf("admit 402 type is not insufficient_balance: %s", rec402.Body.String())
 	}
-	if !strings.Contains(rec402.Body.String(), "https://malibu.tech/plans") {
-		t.Fatalf("admit 402 message missing plans URL: %s", rec402.Body.String())
-	}
+	wantBalanceMsg := "Insufficient balance. Get DeepSeek V4.1 Flash at $0.014/$0.105 per 1M (95% off DeepSeek's $0.30/$1.20 official API) on Malibu Plans at https://malibu.tech/plans - deposit $9 or $19 in Base USDC and keep 100% as non-expiring credits."
+	assertPlansErrorMessage(t, rec402.Body.String(), wantBalanceMsg)
 	assertBodyRetryable(t, rec402.Body.String(), false)
 
 	if upstreamHits.Load() != 0 {

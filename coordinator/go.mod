@@ -5,10 +5,13 @@ go 1.26.11
 require (
 	github.com/augstar/macprovider-ehbp v0.0.0
 	github.com/augstar/macprovider-relayblind v0.0.0
+	github.com/augstar/macprovider-ss58 v0.0.0
 	github.com/decred/dcrd/dcrec/secp256k1/v4 v4.4.1
 	github.com/go-chi/chi/v5 v5.3.2
 	github.com/gobwas/ws v1.5.0
 	github.com/google/uuid v1.6.0
+	github.com/gtank/merlin v0.1.1
+	github.com/gtank/ristretto255 v0.1.2
 	github.com/lib/pq v1.12.3
 	github.com/prometheus/client_golang v1.25.0
 	github.com/prometheus/client_model v0.6.3
@@ -50,6 +53,7 @@ require (
 	github.com/magiconair/properties v1.18.12 // indirect
 	github.com/mattn/go-colorable v0.1.14 // indirect
 	github.com/mattn/go-isatty v0.0.20 // indirect
+	github.com/mimoo/StrobeGo v0.0.0-20181016162300-f8f6d4d2b643 // indirect
 	github.com/moby/docker-image-spec v1.3.1 // indirect
 	github.com/moby/go-archive v0.3.3 // indirect
 	github.com/moby/moby/api v1.56.1 // indirect
@@ -89,4 +93,5 @@ require (
 replace (
 	github.com/augstar/macprovider-ehbp => ../ehbp
 	github.com/augstar/macprovider-relayblind => ../relayblind
+	github.com/augstar/macprovider-ss58 => ../ss58
 )

@@ -122,6 +122,18 @@ func (m *Mux) WithGenesisLeaderboard(fn GenesisLeaderboardFunc) *Mux {
 	return m
 }
 
+// FlopLeaderboardFunc returns the canonical FLOP Pioneer leaderboard
+// payload and its generation timestamp (SPEC-017 §11b / SPEC-055).
+type FlopLeaderboardFunc func(ctx context.Context) (any, time.Time, error)
+
+// WithFlopLeaderboard mounts GET /v1/stats/flop-leaderboard inside the
+// SPEC-017 stats mux (inheriting recover, CORS, trusted-proxy client IP,
+// per-endpoint rate limiting, ETag, and no-store error handling).
+func (m *Mux) WithFlopLeaderboard(fn FlopLeaderboardFunc) *Mux {
+	m.h.FlopLeaderboard = fn
+	return m
+}
+
 func (m *Mux) Handler() http.Handler {
 	inner := http.HandlerFunc(m.dispatch)
 	with := http.Handler(inner)
@@ -149,6 +161,10 @@ func (m *Mux) dispatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if m.h.GenesisLeaderboard == nil && trimEndpointFromPath(r.URL.Path) == "genesis-leaderboard" {
+		writeError(w, r, http.StatusNotFound, codeBadRequest, "unknown endpoint", now, nil)
+		return
+	}
+	if m.h.FlopLeaderboard == nil && trimEndpointFromPath(r.URL.Path) == "flop-leaderboard" {
 		writeError(w, r, http.StatusNotFound, codeBadRequest, "unknown endpoint", now, nil)
 		return
 	}
@@ -432,6 +448,8 @@ func (m *Mux) dispatch(w http.ResponseWriter, r *http.Request) {
 		m.h.handleIntake(rec, r, ar)
 	case "genesis-leaderboard":
 		m.h.handleGenesisLeaderboard(rec, r, ar)
+	case "flop-leaderboard":
+		m.h.handleFlopLeaderboard(rec, r, ar)
 	}
 }
 

@@ -1,0 +1,64 @@
+package main
+
+import (
+	"context"
+	"database/sql"
+	"net/http"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/augstar/macprovider-coordinator/internal/config"
+	"github.com/augstar/macprovider-coordinator/internal/flop"
+	"github.com/rs/zerolog"
+)
+
+func setupFlopService(ctx context.Context, logger zerolog.Logger) (*flop.Service, func()) {
+	var store flop.Store = flop.NewMemoryStore()
+	cleanup := func() {}
+
+	if dsn := strings.TrimSpace(os.Getenv("MALIBU_FLOP_CAMPAIGN_WRITER_DSN")); dsn != "" {
+		db, err := sql.Open("postgres", dsn)
+		if err != nil {
+			logger.Warn().Err(err).Msg("flop campaign postgres open failed; falling back to in-memory store")
+		} else {
+			db.SetMaxOpenConns(8)
+			db.SetMaxIdleConns(4)
+			db.SetConnMaxLifetime(30 * time.Minute)
+			pingCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			err = db.PingContext(pingCtx)
+			cancel()
+			if err != nil {
+				logger.Warn().Err(err).Msg("flop campaign postgres ping failed; falling back to in-memory store")
+				_ = db.Close()
+			} else {
+				store = flop.NewPGStore(db)
+				cleanup = func() { _ = db.Close() }
+				logger.Info().Msg("flop campaign postgres store connected as flop_campaign_writer")
+			}
+		}
+	}
+
+	catalogURL := strings.TrimSpace(os.Getenv("MALIBU_FLOP_CATALOG_URL"))
+	svc := flop.NewService(flop.Config{
+		CatalogURL: catalogURL,
+		ResolveDNS: true,
+		Store:      store,
+		OnWarning: func(msg string, err error) {
+			logger.Warn().Err(err).Msg(msg)
+		},
+	})
+	return svc, cleanup
+}
+
+// withFlopCampaign mounts /internal/flop/* (SPEC-055) on the buyer internal server surface.
+func withFlopCampaign(base http.Handler, cfg *config.Config, svc *flop.Service, logger zerolog.Logger) http.Handler {
+	if svc == nil || cfg == nil {
+		return base
+	}
+	handler := flop.NewHandler(svc, cfg.Auth.GatewayServiceToken, logger.With().Str("subsystem", "flop").Logger())
+	mux := http.NewServeMux()
+	mux.Handle(flop.InternalPrefix, handler)
+	mux.Handle("/", base)
+	return mux
+}

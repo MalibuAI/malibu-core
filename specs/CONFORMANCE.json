@@ -1676,6 +1676,35 @@
         "issue": "https://github.com/Augustas11/macprovider/issues/2696",
         "rationale": "SPEC-054 v0.1.0 specifies HPKE HTTP body encryption (EHBP) over TLS-discovered keys across provider and tee-router paths with RAM-only HPKE keygen and TDX report_data binding hook; full client-side quote verification is tracked in #20 and malibu#183."
       }
+    },
+    {
+      "spec_id": "SPEC-055",
+      "title": "FLOP Pioneer Leaderboard and Isolated Partner Campaign",
+      "path": "specs/SPEC-055-flop-pioneer-leaderboard.md",
+      "status": "draft",
+      "owner": "@Augustas11",
+      "authority_domains": [
+        "flop-pioneer-leaderboard"
+      ],
+      "supersedes": [],
+      "depends_on": [
+        "SPEC-002",
+        "SPEC-006",
+        "SPEC-017",
+        "SPEC-022"
+      ],
+      "implementation_status": "partial",
+      "production_status": "not-deployed",
+      "last_reconciled_commit": null,
+      "last_reconciled_at": null,
+      "evidence": [],
+      "requirement_id_migration": "complete",
+      "gap": {
+        "verdict": "DECISION_REQUIRED",
+        "owner": "@Augustas11",
+        "issue": "https://github.com/Augustas11/macprovider/issues/614",
+        "rationale": "SPEC-055 v0.1.0 covers Stage 1 of the isolated FLOP Pioneer Leaderboard, canonical ss58/sr25519 module, anti-wash clustering and hard gates, claim/opt-out protocol, and zero-DB-read public projection. Stage 2 routed-execution attribution and live production rollout remain pending."
+      }
     }
   ],
   "requirements": [
@@ -16986,6 +17015,115 @@
         "owner": "@Augustas11",
         "issue": "https://github.com/Augustas11/macprovider/issues/2696",
         "rationale": "Default Go EHBP client requires authenticated EOF sentinel frames; Swift client parity is tracked in malibu-apple#2704; stays pending until live verification."
+      }
+    },
+    {
+      "requirement_id": "SPEC-055-R001",
+      "spec_id": "SPEC-055",
+      "state": "pending",
+      "implementation": [
+        "coordinator/internal/stats/migrations/036_flop_partner_campaign.up.sql:CREATE ROLE flop_campaign_writer NOLOGIN",
+        "coordinator/internal/flop/store.go:NewPGStore"
+      ],
+      "tests": [
+        "coordinator/internal/stats/migrations/migrations_test.go:TestFlopPartnerCampaignMigrationShape"
+      ],
+      "journeys": [],
+      "evidence": [],
+      "gap": {
+        "verdict": "DECISION_REQUIRED",
+        "owner": "@Augustas11",
+        "issue": "https://github.com/Augustas11/macprovider/issues/614",
+        "rationale": "Migration 036 isolates flop_* tables under flop_campaign_writer and grants stats_reader SELECT only on flop_leaderboard_current; pending live Postgres rollout."
+      }
+    },
+    {
+      "requirement_id": "SPEC-055-R002",
+      "spec_id": "SPEC-055",
+      "state": "pending",
+      "implementation": [
+        "coordinator/internal/flop/poller.go:ParseAndClusterMiners",
+        "coordinator/internal/flop/scoring.go:EvaluateHardGates"
+      ],
+      "tests": [
+        "coordinator/internal/flop/flop_test.go:TestEmbeddedIPAndClustering",
+        "coordinator/internal/flop/flop_test.go:TestHardGatesAndWashExclusion"
+      ],
+      "journeys": [],
+      "evidence": [],
+      "gap": {
+        "verdict": "DECISION_REQUIRED",
+        "owner": "@Augustas11",
+        "issue": "https://github.com/Augustas11/macprovider/issues/614",
+        "rationale": "Anti-wash clustering and Play 3 hard gates verified by unit tests; pending live production rollout."
+      }
+    },
+    {
+      "requirement_id": "SPEC-055-R003",
+      "spec_id": "SPEC-055",
+      "state": "pending",
+      "implementation": [
+        "coordinator/internal/flop/scoring.go:AllocateDailyPassiveMicro",
+        "coordinator/internal/flop/scoring.go:BuildLeaderboardPayload"
+      ],
+      "tests": [
+        "coordinator/internal/flop/flop_test.go:TestPassiveAllocationCapsAndPrivacy"
+      ],
+      "journeys": [],
+      "evidence": [],
+      "gap": {
+        "verdict": "DECISION_REQUIRED",
+        "owner": "@Augustas11",
+        "issue": "https://github.com/Augustas11/macprovider/issues/614",
+        "rationale": "Passive points budget/caps implemented in points_micro; Stage 2 routed-execution attribution pending."
+      }
+    },
+    {
+      "requirement_id": "SPEC-055-R004",
+      "spec_id": "SPEC-055",
+      "state": "pending",
+      "implementation": [
+        "ss58/ss58.go:DecodeSS58",
+        "ss58/sr25519.go:VerifySR25519",
+        "coordinator/internal/flop/claims.go:IssueChallenge",
+        "coordinator/internal/flop/claims.go:ClaimMiner",
+        "coordinator/internal/flop/claims.go:OptOutOrReenroll",
+        "gateway/internal/router/flop.go:handleFlopProxy"
+      ],
+      "tests": [
+        "ss58/ss58_test.go:TestVerifySR25519SignAndVerifyVectors",
+        "coordinator/internal/flop/flop_test.go:TestServiceClaimsOptOutAndHandlers",
+        "gateway/internal/router/flop_test.go:TestGatewayFlopCampaignProxy"
+      ],
+      "journeys": [],
+      "evidence": [],
+      "gap": {
+        "verdict": "DECISION_REQUIRED",
+        "owner": "@Augustas11",
+        "issue": "https://github.com/Augustas11/macprovider/issues/614",
+        "rationale": "Offline sr25519 claim, profile, and opt-out protocol verified by unit tests; pending live production rollout."
+      }
+    },
+    {
+      "requirement_id": "SPEC-055-R005",
+      "spec_id": "SPEC-055",
+      "state": "pending",
+      "implementation": [
+        "coordinator/internal/flop/service.go:SnapshotForStats",
+        "coordinator/internal/flop/handlers.go:ServeHTTP",
+        "gateway/internal/router/public_feeds.go:handlePublicStatsFlopLeaderboard"
+      ],
+      "tests": [
+        "coordinator/internal/flop/flop_test.go:TestStatsMuxFlopLeaderboardMountAndErrorNoStore",
+        "gateway/internal/router/public_feeds_test.go:TestPublicFeedsUnauthenticatedExactBytes"
+      ],
+      "journeys": [],
+      "evidence": [],
+      "gap": {
+        "verdict": "DECISION_REQUIRED",
+        "owner": "@Augustas11",
+        "issue": "https://github.com/Augustas11/macprovider/issues/614",
+        "rationale": "Zero-DB-read public projection and internal routing weights verified by unit tests; pending live production rollout."
       }
     }
   ]

@@ -1,13 +1,13 @@
 # Root Makefile — Go core, protocol, verifier, integration, and golden-path gates.
 
 .PHONY: test test-coordinator test-coordinator-race test-coordinator-billing-race test-coordinator-integration \
-        test-gateway test-verify test-relayblind test-integration test-dist \
-        vet vet-coordinator vet-gateway vet-verify vet-relayblind vet-integration vet-network-harness \
+        test-gateway test-verify test-relayblind test-ss58 test-integration test-dist \
+        vet vet-coordinator vet-gateway vet-verify vet-relayblind vet-ss58 vet-integration vet-network-harness \
         lint-coordinator \
         golden-lint golden-specs golden-drift golden-affected golden-check \
         build-linux check check-exceptions fmt fmt-check
 
-test: test-coordinator test-gateway test-verify test-relayblind test-integration
+test: test-coordinator test-gateway test-verify test-relayblind test-ss58 test-integration
 
 test-coordinator:
 	cd coordinator && go test -timeout 30m ./...
@@ -39,10 +39,13 @@ test-verify:
 test-relayblind:
 	cd relayblind && go test -race -count=1 ./...
 
+test-ss58:
+	cd ss58 && go test -race -count=1 ./...
+
 test-integration:
 	cd test/integration && go test -race -count=1 -timeout 10m ./...
 
-vet: vet-coordinator vet-gateway vet-verify vet-relayblind vet-integration vet-network-harness
+vet: vet-coordinator vet-gateway vet-verify vet-relayblind vet-ss58 vet-integration vet-network-harness
 
 vet-coordinator:
 	cd coordinator && go vet ./...
@@ -56,6 +59,9 @@ vet-verify:
 
 vet-relayblind:
 	cd relayblind && go vet ./...
+
+vet-ss58:
+	cd ss58 && go vet ./...
 
 vet-integration:
 	cd test/integration && go vet ./...
@@ -78,7 +84,7 @@ test-dist:
 	bash coordinator/dist/test/check_deploy_config_test.sh
 	bash coordinator/dist/test/coordinator_release_tag_guard.test.sh
 
-GO_MODULES := ehbp coordinator gateway verify relayblind test/integration test/network-harness
+GO_MODULES := ehbp coordinator gateway verify relayblind ss58 test/integration test/network-harness
 
 fmt:
 	gofmt -w $(GO_MODULES)

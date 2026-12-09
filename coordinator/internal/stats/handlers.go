@@ -34,6 +34,10 @@ type Handler struct {
 	// when wired by the coordinator. Nil means the endpoint is disabled (404).
 	GenesisLeaderboard GenesisLeaderboardFunc
 
+	// FlopLeaderboard serves GET /v1/stats/flop-leaderboard (SPEC-017 §11b / SPEC-055)
+	// when wired by the coordinator. Nil means the endpoint is disabled (404).
+	FlopLeaderboard FlopLeaderboardFunc
+
 	idlePrewarmRead func(context.Context, string) (store.ProviderIdlePrewarmSummary, error)
 }
 
@@ -1127,6 +1131,27 @@ func (h *Handler) handleGenesisLeaderboard(w http.ResponseWriter, r *http.Reques
 	writeJSON(w, r, http.StatusOK, payload, genAt, "public, max-age=20, s-maxage=20, stale-while-revalidate=40", varyForPublic(), ar)
 }
 
+// handleFlopLeaderboard serves the canonical public FLOP Pioneer leaderboard
+// (SPEC-017 §11b / SPEC-055). Query parameters are ignored so edge and gateway
+// caches always hold the exact canonical response.
+func (h *Handler) handleFlopLeaderboard(w http.ResponseWriter, r *http.Request, ar authResult) {
+	now := h.nowFn()
+	if h.FlopLeaderboard == nil {
+		writeError(w, r, http.StatusNotFound, codeBadRequest, "unknown endpoint", now, nil)
+		return
+	}
+	payload, genAt, err := h.FlopLeaderboard(r.Context())
+	if err != nil {
+		retry := 15
+		writeError(w, r, http.StatusServiceUnavailable, codeStatsStale, "flop leaderboard unavailable", now, &retry)
+		return
+	}
+	if genAt.IsZero() {
+		genAt = now
+	}
+	writeJSON(w, r, http.StatusOK, payload, genAt, "public, max-age=20, s-maxage=20, stale-while-revalidate=40", varyForPublic(), ar)
+}
+
 func varyForPartner() string { return "Accept-Encoding, Origin, Authorization" }
 
 // Ensure context import isn't elided in builds where the
@@ -1149,7 +1174,7 @@ func trimEndpointFromPath(p string) string {
 	}
 	rest := p[len(prefix):]
 	switch rest {
-	case "overview", "leaderboard", "health", "routability", "models", "providers", "intake", "genesis-leaderboard":
+	case "overview", "leaderboard", "health", "routability", "models", "providers", "intake", "genesis-leaderboard", "flop-leaderboard":
 		return rest
 	}
 	if providerIDFromPath(p) != "" {

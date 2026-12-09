@@ -328,6 +328,8 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("/v1/stats/models", s.withCORS(http.MethodGet, http.HandlerFunc(s.handlePublicStatsModels)))
 	mux.Handle("/v1/stats/providers", s.withCORS(http.MethodGet, http.HandlerFunc(s.handlePublicStatsProviders)))
 	mux.Handle("/v1/stats/genesis-leaderboard", s.withCORS(http.MethodGet, http.HandlerFunc(s.handlePublicStatsGenesisLeaderboard)))
+	mux.Handle("/v1/stats/flop-leaderboard", s.withCORS(http.MethodGet, http.HandlerFunc(s.handlePublicStatsFlopLeaderboard)))
+	mux.Handle("/v1/flop/", s.withCORSMethods([]string{http.MethodGet, http.MethodPost}, http.HandlerFunc(s.handleFlopProxy)))
 	mux.Handle("/v1/network-stats", s.withCORS(http.MethodGet, http.HandlerFunc(s.handlePublicStatsOverview)))
 	mux.Handle("/v1/feedback", s.withCORSWithCredentials(http.MethodPost, http.HandlerFunc(s.handleFeedback)))
 	mux.HandleFunc("/healthz", s.handleHealthz)
@@ -2152,6 +2154,8 @@ var gatewayPermanentCodes = map[string]bool{
 	"wallet_session_forbidden": true,
 	"identity_lookup_failed":   true,
 	"affiliate_upstream_error": true,
+	"flop_upstream_error":      true,
+	"github_identity_required": true,
 	"upstream_error":           true,
 	// Wallet sign-in (SIWS / SIWE) auth codes: retrying an identical invalid,
 	// expired, or already-consumed wallet challenge cannot succeed.

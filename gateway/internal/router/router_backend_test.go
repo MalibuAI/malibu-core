@@ -226,6 +226,13 @@ func TestRouterBackendRefusalsAndFailClosedBilling(t *testing.T) {
 		t.Fatalf("admit 402 expected 402, got %d %s", rec402.Code, rec402.Body.String())
 	}
 	assertErrorCode(t, rec402.Body.String(), "insufficient_balance")
+	if !strings.Contains(rec402.Body.String(), `"type":"insufficient_balance"`) {
+		t.Fatalf("admit 402 type is not insufficient_balance: %s", rec402.Body.String())
+	}
+	if !strings.Contains(rec402.Body.String(), "https://malibu.tech/plans") {
+		t.Fatalf("admit 402 message missing plans URL: %s", rec402.Body.String())
+	}
+	assertBodyRetryable(t, rec402.Body.String(), false)
 
 	if upstreamHits.Load() != 0 {
 		t.Fatalf("upstreamHits=%d, expected 0 on refused requests", upstreamHits.Load())

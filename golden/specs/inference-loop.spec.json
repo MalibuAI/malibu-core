@@ -1,7 +1,7 @@
 {
   "id": "inference-loop",
   "name": "Core Inference Dispatch, Slot Lease & Single-Terminal Settlement",
-  "spec_version": "1.4.3",
+  "spec_version": "1.4.4",
   "description": "Models buyer chat completion dispatch (plaintext and EHBP encrypted pass-through), local provider slot booking/release, EHBP key-mismatch rejection before slot booking, direct routed/TEE settlement without a local provider slot, SSE stream ordering (open -> holding_finish -> done), buyer-cancel delivered-prefix ceiling enforcement (native, EHBP conservative, and verified NVIDIA llamacpp_loopback), routed spillover refund/slot release, and once-only terminal settlement (settled or refunded).",
   "db_state_mapping": {
     "slot_held": "coordinator:pool slot booked (bool)",

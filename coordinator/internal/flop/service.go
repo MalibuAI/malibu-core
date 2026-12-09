@@ -2,6 +2,7 @@ package flop
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -17,15 +18,18 @@ const (
 
 // Config configures the FLOP Pioneer leaderboard poller, scorer, and store.
 type Config struct {
-	CatalogURL      string
-	HTTPClient      *http.Client
-	Resolver        HostResolver
-	ResolveDNS      bool
-	RefreshInterval time.Duration
-	RefreshTimeout  time.Duration
-	Store           Store
-	Now             func() time.Time
-	OnWarning       func(msg string, err error)
+	CatalogURL           string
+	HTTPClient           *http.Client
+	Resolver             HostResolver
+	ResolveDNS           bool
+	RefreshInterval      time.Duration
+	RefreshTimeout       time.Duration
+	Store                Store
+	BridgeProofSecret    string
+	BillingReadDB        *sql.DB
+	LiveSPEC022Providers func() map[string]bool
+	Now                  func() time.Time
+	OnWarning            func(msg string, err error)
 }
 
 // Service refreshes the FLOP Pioneer leaderboard strictly on a background timer

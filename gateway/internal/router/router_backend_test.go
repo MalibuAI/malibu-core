@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -3149,4 +3150,240 @@ func TestRouterBackend_FLOPBridgeEndToEnd(t *testing.T) {
 	if len(closes) != 3 {
 		t.Fatalf("expected 3 routed billing settlements, got %d", len(closes))
 	}
+}
+
+func TestRouterFlopProofStrippedAndSubmittedAsync(t *testing.T) {
+	var pub [32]byte
+	for i := range pub {
+		pub[i] = byte(21 + i)
+	}
+	minerAddr, err := flopbridge.EncodeSS58(42, pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	offerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"offer":          map[string]any{"minEscrow": "5000000000000000000"},
+			"minerSignature": "0x01",
+		})
+	}))
+	defer offerSrv.Close()
+
+	catalogSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"miners": []map[string]any{{
+				"account":     minerAddr,
+				"status":      "ok",
+				"active":      true,
+				"keyBinding":  map[string]any{"status": "bound"},
+				"model":       "qwen/qwen3-14b",
+				"minEscrow":   "5000000000000000000",
+				"uptime":      map[string]any{"ready24h": 1.0},
+				"reliability": map[string]any{"settled": 100, "slashes": 0},
+				"endpoints":   []map[string]any{{"origin": offerSrv.URL, "status": "ok"}},
+			}},
+		})
+	}))
+	defer catalogSrv.Close()
+
+	bridgeCfg := flopbridge.DefaultConfig()
+	bridgeCfg.APIKey = "flop-bridge-secret"
+	bridgeCfg.Network = "local"
+	bridgeCfg.RPCURL = "ws://127.0.0.1:9944"
+	bridgeCfg.BridgeProofSecret = "bridge-proof-secret"
+	bridgeCfg.Wallet = flopbridge.WalletConfig{URI: "//Alice"}
+	bridgeCfg.Runner.AllowLoopbackMiners = true
+	pickerFalse := false
+	bridgeCfg.Picker = flopbridge.PickerConfig{Enabled: &pickerFalse}
+	bridgeCfg.Catalog.URL = catalogSrv.URL
+	bridgeCfg.Catalog.TimeoutSeconds = 5
+
+	var omitUsage atomic.Bool
+	proofRunner := &proofMockRunner{}
+	bridgeHandler, err := flopbridge.NewServer(bridgeCfg, proofRunner, flopbridge.NewSafeHTTPClient(5*time.Second, true), nil)
+	if err != nil {
+		t.Fatalf("flopbridge.NewServer: %v", err)
+	}
+	// Wrap bridgeHandler to also inject an extra X-Malibu-Flop-Debug header to test prefix stripping,
+	// and optionally omit usage from the JSON response to exercise completed_without_usage.
+	wrappedBridge := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Malibu-Flop-Debug", "must-be-stripped")
+		if omitUsage.Load() {
+			rec := httptest.NewRecorder()
+			bridgeHandler.ServeHTTP(rec, r)
+			for k, vals := range rec.Header() {
+				for _, v := range vals {
+					w.Header().Add(k, v)
+				}
+			}
+			var bodyMap map[string]any
+			_ = json.Unmarshal(rec.Body.Bytes(), &bodyMap)
+			delete(bodyMap, "usage")
+			w.WriteHeader(rec.Code)
+			_ = json.NewEncoder(w).Encode(bodyMap)
+			return
+		}
+		bridgeHandler.ServeHTTP(w, r)
+	})
+	bridgeSrv := httptest.NewServer(wrappedBridge)
+	defer bridgeSrv.Close()
+
+	type submittedProof struct {
+		Auth      string
+		RequestID string `json:"request_id"`
+		HoldID    string `json:"hold_id"`
+		Proof     string `json:"proof"`
+		Model     string `json:"model"`
+	}
+	submittedCh := make(chan submittedProof, 8)
+	var slowSubmit atomic.Bool
+	var holdSeq atomic.Int32
+
+	coordSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			writeJSON(w, http.StatusOK, map[string]any{"object": "list", "data": []any{}})
+		case "/internal/routing":
+			writeJSON(w, http.StatusOK, map[string]any{"sticky": map[string]any{"enabled": false, "ttl_seconds": 1800}})
+		case "/poolz":
+			writeJSON(w, http.StatusOK, map[string]any{"pool": []any{}})
+		case "/internal/routed-billing/admit":
+			n := holdSeq.Add(1)
+			var reqBody map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&reqBody)
+			model, _ := reqBody["model"].(string)
+			reqID, _ := reqBody["request_id"].(string)
+			writeJSON(w, http.StatusOK, routedBillingAdmitResponse{
+				HoldID:          fmt.Sprintf("rh_proof_%d", n),
+				AccountID:       "acct-flop-proof",
+				RequestID:       reqID,
+				Model:           model,
+				NormalizedModel: strings.ToLower(model),
+				Funding:         "prepaid",
+				Day:             "2026-12-09",
+				BoundCredits:    500,
+			})
+		case "/internal/routed-billing/close":
+			writeJSON(w, http.StatusOK, map[string]any{"gross_credits": 25})
+		case "/internal/flop/routed-execution":
+			if slowSubmit.Load() {
+				time.Sleep(150 * time.Millisecond)
+			}
+			var sub submittedProof
+			_ = json.NewDecoder(r.Body).Decode(&sub)
+			sub.Auth = r.Header.Get("Authorization")
+			submittedCh <- sub
+			writeJSON(w, http.StatusOK, map[string]any{"awarded_points_micro": 125000})
+		default:
+			writeJSON(w, http.StatusOK, map[string]any{})
+		}
+	}))
+	defer coordSrv.Close()
+
+	h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(c *config.Config) {
+		testRouterBackendConfig(coordSrv.URL, bridgeSrv.URL)(c)
+		c.RouterBackend.APIKey = "flop-bridge-secret"
+		c.RouterBackend.TimeoutSeconds = 30
+		c.RouterBackend.FlopProofEnabled = true
+		c.RouterBackend.Models = []config.RouterBackendModelConfig{{
+			ID:              "Qwen/Qwen3-14B",
+			UpstreamID:      "qwen/qwen3-14b",
+			OwnedBy:         "Qwen",
+			MaxOutputTokens: 4096,
+			ContextWindow:   40960,
+		}}
+	})
+	key := createAccountAndKey(t, store, cfg, "acct-flop-proof")
+
+	// 1. Non-streaming with slow coordinator proof endpoint: buyer response must return
+	// immediately (< 100ms) while proof is delivered asynchronously and X-Malibu-Flop-* headers are stripped.
+	slowSubmit.Store(true)
+	start := time.Now()
+	req1 := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"Qwen/Qwen3-14B","messages":[{"role":"user","content":"hi"}]}`))
+	req1.Header.Set("Content-Type", "application/json")
+	req1.Header.Set("Authorization", "Bearer "+key)
+	rec1 := httptest.NewRecorder()
+	h.ServeHTTP(rec1, req1)
+	elapsed := time.Since(start)
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("non-stream status=%d body=%s", rec1.Code, rec1.Body.String())
+	}
+	if elapsed >= 150*time.Millisecond {
+		t.Fatalf("expected non-blocking proof submit, buyer response took %v", elapsed)
+	}
+	for k := range rec1.Header() {
+		if strings.HasPrefix(strings.ToLower(k), "x-malibu-flop-") {
+			t.Fatalf("leaked X-Malibu-Flop header to buyer: %s", k)
+		}
+	}
+	wantReqID1 := rec1.Header().Get("X-Request-ID")
+	select {
+	case sub := <-submittedCh:
+		if sub.Auth != "Bearer "+cfg.Coordinator.UpstreamCoordinatorBearer() ||
+			wantReqID1 == "" ||
+			sub.RequestID != wantReqID1 ||
+			sub.HoldID != "rh_proof_1" ||
+			sub.Model != "Qwen/Qwen3-14B" ||
+			sub.Proof == "" {
+			t.Fatalf("unexpected non-stream proof submission: %+v (wantReqID=%q)", sub, wantReqID1)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for async non-stream proof submission")
+	}
+
+	// 2. Streaming SSE path also strips X-Malibu-Flop-* headers and submits proof asynchronously.
+	slowSubmit.Store(false)
+	req2 := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"Qwen/Qwen3-14B","messages":[{"role":"user","content":"stream"}],"stream":true}`))
+	req2.Header.Set("Content-Type", "application/json")
+	req2.Header.Set("Authorization", "Bearer "+key)
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK || !strings.Contains(rec2.Body.String(), "[DONE]") {
+		t.Fatalf("stream status=%d body=%s", rec2.Code, rec2.Body.String())
+	}
+	for k := range rec2.Header() {
+		if strings.HasPrefix(strings.ToLower(k), "x-malibu-flop-") {
+			t.Fatalf("leaked X-Malibu-Flop header to streaming buyer: %s", k)
+		}
+	}
+	wantReqID2 := rec2.Header().Get("X-Request-ID")
+	select {
+	case sub := <-submittedCh:
+		if wantReqID2 == "" || sub.RequestID != wantReqID2 || sub.HoldID != "rh_proof_2" || sub.Proof == "" {
+			t.Fatalf("unexpected stream proof submission: %+v (wantReqID=%q)", sub, wantReqID2)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for async stream proof submission")
+	}
+
+	// 3. When usage is omitted (completed_without_usage), proof must NOT be submitted.
+	omitUsage.Store(true)
+	req3 := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"Qwen/Qwen3-14B","messages":[{"role":"user","content":"no usage"}]}`))
+	req3.Header.Set("Content-Type", "application/json")
+	req3.Header.Set("Authorization", "Bearer "+key)
+	rec3 := httptest.NewRecorder()
+	h.ServeHTTP(rec3, req3)
+	if rec3.Code != http.StatusOK {
+		t.Fatalf("no-usage status=%d body=%s", rec3.Code, rec3.Body.String())
+	}
+	select {
+	case unexpected := <-submittedCh:
+		t.Fatalf("expected no proof submission on completed_without_usage, got %+v", unexpected)
+	case <-time.After(80 * time.Millisecond):
+	}
+}
+
+type proofMockRunner struct{}
+
+func (p *proofMockRunner) RunDirectSession(_ context.Context, req flopbridge.SessionRequest) (flopbridge.SessionResult, error) {
+	return flopbridge.SessionResult{
+		Reply:            "proof-ok:" + req.Candidate.Model,
+		FinishReason:     "stop",
+		PromptTokens:     18,
+		CompletionTokens: 7,
+		ChannelID:        "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		SettleTx:         "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+		FlopGN:           42.0,
+	}, nil
 }

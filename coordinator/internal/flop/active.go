@@ -1,0 +1,830 @@
+package flop
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/augstar/macprovider-coordinator/internal/billing"
+	"github.com/augstar/macprovider-ss58"
+)
+
+const (
+	maxProofAge        = 15 * time.Minute
+	maxProofFutureSkew = 60 * time.Second
+)
+
+// VerifyBridgeProof verifies an X-Malibu-Flop-Proof token (`<base64url(payload)>.<hmac_sha256_hex>`),
+// validates its timestamp replay window, and checks SS58 <-> pubkey_hex consistency.
+func VerifyBridgeProof(secret, token string, now time.Time) (BridgeProofPayload, error) {
+	if strings.TrimSpace(secret) == "" {
+		return BridgeProofPayload{}, ErrBridgeProofUnconfigured
+	}
+	trimmed := strings.TrimSpace(token)
+	if trimmed == "" {
+		return BridgeProofPayload{}, fmt.Errorf("%w: empty proof", ErrInvalidProof)
+	}
+	parts := strings.Split(trimmed, ".")
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return BridgeProofPayload{}, fmt.Errorf("%w: malformed proof envelope", ErrInvalidProof)
+	}
+	sigBytes, err := hex.DecodeString(parts[1])
+	if err != nil || len(sigBytes) != sha256.Size {
+		return BridgeProofPayload{}, fmt.Errorf("%w: invalid proof signature encoding", ErrInvalidProof)
+	}
+	mac := hmac.New(sha256.New, []byte(secret))
+	_, _ = mac.Write([]byte(parts[0]))
+	if !hmac.Equal(mac.Sum(nil), sigBytes) {
+		return BridgeProofPayload{}, fmt.Errorf("%w: proof signature mismatch", ErrInvalidProof)
+	}
+
+	rawJSON, err := base64.RawURLEncoding.DecodeString(parts[0])
+	if err != nil {
+		return BridgeProofPayload{}, fmt.Errorf("%w: invalid base64url payload", ErrInvalidProof)
+	}
+	var payload BridgeProofPayload
+	if err := json.Unmarshal(rawJSON, &payload); err != nil {
+		return BridgeProofPayload{}, fmt.Errorf("%w: invalid proof JSON", ErrInvalidProof)
+	}
+
+	payload.MinerSS58 = strings.TrimSpace(payload.MinerSS58)
+	payload.PubkeyHex = strings.ToLower(strings.TrimSpace(payload.PubkeyHex))
+	payload.ChannelID = strings.TrimSpace(payload.ChannelID)
+	payload.SettleTx = strings.TrimSpace(payload.SettleTx)
+	_, pub, err := ss58.DecodeSS58(payload.MinerSS58)
+	if err != nil {
+		return BridgeProofPayload{}, fmt.Errorf("%w: invalid miner_ss58", ErrInvalidProof)
+	}
+	if ss58.CanonicalPubkeyHex(pub) != payload.PubkeyHex {
+		return BridgeProofPayload{}, fmt.Errorf("%w: pubkey_hex does not match miner_ss58", ErrInvalidProof)
+	}
+	if payload.ChannelID == "" || payload.SettleTx == "" {
+		return BridgeProofPayload{}, fmt.Errorf("%w: channel_id and settle_tx are required", ErrInvalidProof)
+	}
+	if payload.PromptTokens < 0 || payload.CompletionTokens < 0 || math.IsNaN(payload.FlopGN) || math.IsInf(payload.FlopGN, 0) || payload.FlopGN < 0 {
+		return BridgeProofPayload{}, fmt.Errorf("%w: negative or invalid usage metrics", ErrInvalidProof)
+	}
+
+	nowUnix := now.UTC().Unix()
+	if payload.TS <= 0 || payload.TS < nowUnix-int64(maxProofAge.Seconds()) || payload.TS > nowUnix+int64(maxProofFutureSkew.Seconds()) {
+		return BridgeProofPayload{}, ErrProofExpired
+	}
+	return payload, nil
+}
+
+// RecordRoutedExecution verifies a bridge settlement proof, cross-checks billingReadDB
+// (routed_billing_charges + promo_credit_charges), runs fail-closed self-dealing checks,
+// enforces single-buyer concentration caps, persists into flop_routed_executions and
+// append-only flop_points_ledger, and updates the live leaderboard projection.
+func (s *Service) RecordRoutedExecution(ctx context.Context, req RoutedExecutionRequest) (RoutedExecutionResponse, error) {
+	req.RequestID = strings.TrimSpace(req.RequestID)
+	req.HoldID = strings.TrimSpace(req.HoldID)
+	req.Model = strings.TrimSpace(req.Model)
+	if req.RequestID == "" || len(req.RequestID) > 256 {
+		return RoutedExecutionResponse{}, fmt.Errorf("%w: valid request_id is required", ErrInvalidInput)
+	}
+	if strings.TrimSpace(req.Proof) == "" {
+		return RoutedExecutionResponse{}, fmt.Errorf("%w: proof is required", ErrInvalidInput)
+	}
+
+	now := s.now().UTC()
+	proof, err := VerifyBridgeProof(s.cfg.BridgeProofSecret, req.Proof, now)
+	if err != nil {
+		return RoutedExecutionResponse{}, err
+	}
+
+	charge, err := lookupVerifiedRoutedCharge(ctx, s.cfg.BillingReadDB, req.RequestID, req.HoldID, req.Model)
+	if err != nil {
+		return RoutedExecutionResponse{}, err
+	}
+
+	clusterCtx, err := s.store.LookupMinerClusterContext(ctx, proof.PubkeyHex)
+	if err != nil {
+		return RoutedExecutionResponse{}, fmt.Errorf("lookup flop cluster context: %w", err)
+	}
+
+	modelDisplay := req.Model
+	if modelDisplay == "" {
+		modelDisplay = charge.Model
+	}
+	normModel := charge.NormalizedModel
+	if normModel == "" {
+		normModel = billing.NormalizeModelKey(modelDisplay)
+	}
+
+	epochDay := now.Truncate(24 * time.Hour)
+	if parsedDay, pErr := time.Parse("2006-01-02", charge.Day); pErr == nil {
+		epochDay = parsedDay.UTC()
+	}
+
+	buyerHash := hashBuyerAccountID(charge.AccountID)
+	zeroReason := ""
+	var rawPointsMicro int64
+	track := ""
+	tier := ActiveTierNone
+
+	switch {
+	case clusterCtx.OptOut:
+		zeroReason = "miner_opted_out"
+	case clusterCtx.WashFlagged:
+		zeroReason = "miner_wash_flagged"
+	case charge.Funding != billing.RoutedFundingPrepaid:
+		zeroReason = "non_prepaid_funding"
+	case charge.SettleReason != "completed":
+		zeroReason = "settlement_not_completed"
+	case strings.HasPrefix(strings.ToLower(charge.AccountID), "demo:"):
+		zeroReason = "demo_account"
+	case charge.PaidUSDCCredits <= 0:
+		zeroReason = "zero_paid_usdc_credits"
+	default:
+		selfDealt, sdErr := isActiveBuyerSelfDealing(ctx, s.cfg.BillingReadDB, charge.AccountID, clusterCtx.ClusterClaims)
+		if sdErr != nil || selfDealt {
+			zeroReason = "self_dealing"
+		}
+	}
+
+	if zeroReason == "" {
+		ratePerCredit := ActiveBridgeMicroPerCredit
+		track = TrackActiveMalibuRouted
+		tier = ActiveTierBridge
+		if clusterCtx.MinerClaim != nil {
+			isNative, nErr := claimantHasActiveSPEC022Provider(
+				ctx,
+				s.cfg.BillingReadDB,
+				s.cfg.LiveSPEC022Providers,
+				clusterCtx.MinerClaim.AccountID,
+				clusterCtx.MinerClaim.GitHubUserID,
+				now,
+			)
+			if nErr == nil && isNative {
+				ratePerCredit = ActiveNativeMicroPerCredit
+				track = TrackActiveVerified022
+				tier = ActiveTierNative
+			}
+		}
+		rawPointsMicro = multiplyCreditsSafe(charge.PaidUSDCCredits, ratePerCredit)
+	}
+
+	var ledgerPtr *LedgerEntry
+	if rawPointsMicro > 0 {
+		status := StatusUnclaimed
+		if clusterCtx.MinerClaim != nil {
+			status = StatusClaimed
+		}
+		ledgerPtr = &LedgerEntry{
+			PubkeyHex:      proof.PubkeyHex,
+			EpochDay:       epochDay,
+			Track:          track,
+			PointsMicro:    rawPointsMicro,
+			IdempotencyKey: "active:" + req.RequestID,
+			SourceRef:      "routed:" + req.RequestID,
+			Status:         status,
+			PolicyVersion:  DefaultPolicyVersion,
+		}
+	}
+
+	execRec := RoutedExecutionRecord{
+		RequestID:           req.RequestID,
+		HoldID:              charge.HoldID,
+		PubkeyHex:           proof.PubkeyHex,
+		MinerSS58:           proof.MinerSS58,
+		Model:               modelDisplay,
+		NormalizedModel:     normModel,
+		Funding:             charge.Funding,
+		BuyerAccountIDHash:  buyerHash,
+		PaidUSDCCredits:     charge.PaidUSDCCredits,
+		FlopGN:              proof.FlopGN,
+		FlopChannelID:       proof.ChannelID,
+		FlopSettleTx:        proof.SettleTx,
+		BridgeProofVerified: true,
+		ExecutedAt:          now,
+	}
+
+	commitRes, err := s.store.RecordRoutedExecution(
+		ctx,
+		execRec,
+		ledgerPtr,
+		MaxSingleBuyerMinerDailyMicro,
+		ConcentrationBypassMinDistinctBuyers,
+		now,
+	)
+	if err != nil {
+		return RoutedExecutionResponse{}, err
+	}
+	if commitRes.Duplicate {
+		return RoutedExecutionResponse{
+			RequestID:       req.RequestID,
+			PubkeyHex:       proof.PubkeyHex,
+			MinerSS58:       proof.MinerSS58,
+			ActiveTier:      ActiveTierNone,
+			PaidUSDCCredits: charge.PaidUSDCCredits,
+			Duplicate:       true,
+		}, nil
+	}
+
+	if commitRes.CappedByBuyerLimit && commitRes.AwardedPointsMicro == 0 && zeroReason == "" {
+		zeroReason = "single_buyer_daily_cap"
+	}
+	if commitRes.AwardedPointsMicro > 0 {
+		s.applyActiveAwardToSnapshot(ctx, proof.PubkeyHex, proof.MinerSS58, track, commitRes.AwardedPointsMicro, epochDay, now)
+	} else {
+		tier = ActiveTierNone
+		track = ""
+	}
+
+	return RoutedExecutionResponse{
+		RequestID:          req.RequestID,
+		PubkeyHex:          proof.PubkeyHex,
+		MinerSS58:          proof.MinerSS58,
+		Track:              track,
+		ActiveTier:         tier,
+		PaidUSDCCredits:    charge.PaidUSDCCredits,
+		AwardedPointsMicro: commitRes.AwardedPointsMicro,
+		CappedByBuyerLimit: commitRes.CappedByBuyerLimit,
+		ZeroReason:         zeroReason,
+	}, nil
+}
+
+func (s *Service) applyActiveAwardToSnapshot(ctx context.Context, pubkeyHex, ss58Addr, track string, awardedMicro int64, epochDay, now time.Time) {
+	if awardedMicro <= 0 {
+		return
+	}
+	dayStr := epochDay.UTC().Format("2006-01-02")
+
+	s.mu.Lock()
+	if s.cached == nil {
+		s.mu.Unlock()
+		return
+	}
+	prev := s.cached
+	miners := make([]LeaderboardMiner, len(prev.Miners))
+	copy(miners, prev.Miners)
+
+	idx := -1
+	for i := range miners {
+		if _, mPub, err := decodeSS58Cached(miners[i].SS58Address); err == nil && mPub == pubkeyHex {
+			idx = i
+			break
+		}
+		if miners[i].SS58Address == ss58Addr {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		s.mu.Unlock()
+		return
+	}
+
+	prevRanks := make(map[string]int, len(miners))
+	for _, r := range miners {
+		prevRanks[r.SS58Address] = r.Rank
+	}
+
+	row := &miners[idx]
+	targetSS58 := row.SS58Address
+	wasBridge := row.ActiveTier == ActiveTierBridge
+	wasNative := row.ActiveTier == ActiveTierNative
+	row.ActiveMicro += awardedMicro
+	row.TotalMicro = row.PassiveMicro + row.ActiveMicro
+	row.ActivePoints = microToPoints(row.ActiveMicro)
+	row.TotalPoints = microToPoints(row.TotalMicro)
+	newTotalPoints := row.TotalPoints
+
+	summary := prev.Summary
+	if track == TrackActiveVerified022 {
+		row.ActiveTier = ActiveTierNative
+		row.ActiveMultiplier = 10
+		if !wasNative {
+			summary.ActiveNativeMiners++
+			if wasBridge && summary.ActiveBridgeMiners > 0 {
+				summary.ActiveBridgeMiners--
+			}
+		}
+	} else if !wasNative {
+		row.ActiveTier = ActiveTierBridge
+		row.ActiveMultiplier = 5
+		if !wasBridge {
+			summary.ActiveBridgeMiners++
+		}
+	}
+
+	sort.Slice(miners, func(i, j int) bool {
+		if miners[i].TotalMicro != miners[j].TotalMicro {
+			return miners[i].TotalMicro > miners[j].TotalMicro
+		}
+		if miners[i].CapGflopsPerSec != miners[j].CapGflopsPerSec {
+			return miners[i].CapGflopsPerSec > miners[j].CapGflopsPerSec
+		}
+		return miners[i].SS58Address < miners[j].SS58Address
+	})
+
+	var sumPassive, sumActive, sumTotal float64
+	for i := range miners {
+		miners[i].Rank = i + 1
+		if pr, ok := prevRanks[miners[i].SS58Address]; ok && pr > 0 {
+			miners[i].RankDelta24h = pr - miners[i].Rank
+		}
+		sumPassive += miners[i].PassivePoints
+		sumActive += miners[i].ActivePoints
+		sumTotal += miners[i].TotalPoints
+	}
+	summary.TotalPassivePoints = round6(sumPassive)
+	summary.TotalActivePoints = round6(sumActive)
+	summary.TotalPoints = round6(sumTotal)
+
+	raceDays := append([]string(nil), prev.Race.Days...)
+	raceLines := make([]SprintRaceLine, len(prev.Race.Lines))
+	for i, line := range prev.Race.Lines {
+		series := append([]float64(nil), line.Series...)
+		if line.SS58Address == targetSS58 || (ss58Addr != "" && line.SS58Address == ss58Addr) {
+			for dIdx, d := range raceDays {
+				if d >= dayStr && dIdx < len(series) {
+					series[dIdx] = round6(series[dIdx] + microToPoints(awardedMicro))
+				}
+			}
+			line.TotalPoints = newTotalPoints
+		}
+		line.Series = series
+		raceLines[i] = line
+	}
+	race := SprintRace{Days: raceDays, Lines: raceLines}
+
+	updated := &LeaderboardPayload{
+		Campaign:    prev.Campaign,
+		GeneratedAt: now.UTC().Format(time.RFC3339),
+		StaleAfter:  prev.StaleAfter,
+		Summary:     summary,
+		Miners:      miners,
+		Highlights:  buildHighlights(miners),
+		Race:        race,
+		Methodology: prev.Methodology,
+	}
+	s.cached = updated
+	s.cachedAt = now.UTC()
+	s.mu.Unlock()
+
+	if err := s.store.UpdateLeaderboardProjection(ctx, updated, now); err != nil && s.cfg.OnWarning != nil {
+		s.cfg.OnWarning("flop active leaderboard projection update failed", err)
+	}
+}
+
+type routedBillingFact struct {
+	HoldID          string
+	AccountID       string
+	Model           string
+	NormalizedModel string
+	Funding         string
+	Day             string
+	GrossCredits    int64
+	PaidUSDCCredits int64
+	SettleReason    string
+}
+
+func lookupVerifiedRoutedCharge(ctx context.Context, db *sql.DB, requestID, expectedHoldID, expectedModel string) (routedBillingFact, error) {
+	if db == nil {
+		return routedBillingFact{}, fmt.Errorf("%w: billing read DB is unavailable", ErrBillingNotFound)
+	}
+	tables, err := inspectBillingTables(ctx, db)
+	if err != nil {
+		return routedBillingFact{}, err
+	}
+	if !tables["routed_billing_charges"] || !tables["promo_credit_charges"] {
+		return routedBillingFact{}, fmt.Errorf("%w: routed billing tables unavailable", ErrBillingNotFound)
+	}
+
+	var fact routedBillingFact
+	err = db.QueryRowContext(ctx, `
+		SELECT hold_id, account_id, model, normalized_model, funding, day, gross_credits, settle_reason
+		  FROM routed_billing_charges
+		 WHERE request_id = ?`, requestID,
+	).Scan(&fact.HoldID, &fact.AccountID, &fact.Model, &fact.NormalizedModel, &fact.Funding, &fact.Day, &fact.GrossCredits, &fact.SettleReason)
+	if errors.Is(err, sql.ErrNoRows) {
+		return routedBillingFact{}, ErrBillingNotFound
+	}
+	if err != nil {
+		return routedBillingFact{}, fmt.Errorf("lookup routed_billing_charges: %w", err)
+	}
+
+	fact.HoldID = strings.TrimSpace(fact.HoldID)
+	fact.AccountID = strings.TrimSpace(fact.AccountID)
+	fact.Model = strings.TrimSpace(fact.Model)
+	fact.NormalizedModel = strings.TrimSpace(fact.NormalizedModel)
+	fact.Funding = strings.TrimSpace(fact.Funding)
+	fact.Day = strings.TrimSpace(fact.Day)
+	fact.SettleReason = strings.TrimSpace(fact.SettleReason)
+
+	if expectedHoldID != "" && fact.HoldID != expectedHoldID {
+		return routedBillingFact{}, fmt.Errorf("%w: hold_id mismatch", ErrBillingMismatch)
+	}
+	if expectedModel != "" {
+		wantNorm := billing.NormalizeModelKey(expectedModel)
+		factNorm := billing.NormalizeModelKey(fact.NormalizedModel)
+		if factNorm == "" {
+			factNorm = billing.NormalizeModelKey(fact.Model)
+		}
+		if factNorm != "" && wantNorm != "" && factNorm != wantNorm {
+			return routedBillingFact{}, fmt.Errorf("%w: model mismatch", ErrBillingMismatch)
+		}
+	}
+
+	var promoCharged int64
+	if err := db.QueryRowContext(ctx, `
+		SELECT COALESCE(SUM(promo_credits), 0)
+		  FROM promo_credit_charges
+		 WHERE account_id = ? AND request_id = ? AND source_type = 'routed'`,
+		fact.AccountID, requestID,
+	).Scan(&promoCharged); err != nil {
+		return routedBillingFact{}, fmt.Errorf("lookup promo_credit_charges: %w", err)
+	}
+
+	if fact.Funding == billing.RoutedFundingPrepaid &&
+		fact.SettleReason == "completed" &&
+		fact.AccountID != "" &&
+		!strings.HasPrefix(strings.ToLower(fact.AccountID), "demo:") {
+		paid := fact.GrossCredits - promoCharged
+		if paid > 0 {
+			fact.PaidUSDCCredits = paid
+		}
+	}
+	return fact, nil
+}
+
+// isActiveBuyerSelfDealing enforces fail-closed self-dealing prevention across
+// billing.ProvidersShareOwnerOrWallet, referral clusters, GitHub links, linked
+// wallets, affiliate attributions, and the miner's org_cluster claim graph.
+func isActiveBuyerSelfDealing(ctx context.Context, billingReadDB *sql.DB, buyerAccountID string, clusterClaims []MinerClaimRecord) (bool, error) {
+	if billingReadDB == nil || strings.TrimSpace(buyerAccountID) == "" {
+		return true, nil
+	}
+	providerOwners, providerWallets, ok, err := billing.ProvidersShareOwnerOrWallet(ctx, billingReadDB)
+	if err != nil || !ok {
+		return true, nil
+	}
+	tables, err := inspectBillingTables(ctx, billingReadDB)
+	if err != nil {
+		return true, nil
+	}
+	if !tables["referral_issuers"] || !tables["referral_redemptions"] {
+		return true, nil
+	}
+
+	claimantAccounts := make(map[string]bool)
+	claimantGHIDs := make(map[int64]bool)
+	for _, c := range clusterClaims {
+		if acct := strings.TrimSpace(c.AccountID); acct != "" {
+			claimantAccounts[acct] = true
+		}
+		if c.GitHubUserID > 0 {
+			claimantGHIDs[c.GitHubUserID] = true
+		}
+	}
+	if len(claimantAccounts) == 0 && len(claimantGHIDs) == 0 {
+		return false, nil
+	}
+	if claimantAccounts[buyerAccountID] {
+		return true, nil
+	}
+
+	for acct := range claimantAccounts {
+		if err := loadGitHubIDsForAccount(ctx, billingReadDB, tables, acct, claimantGHIDs); err != nil {
+			return true, nil
+		}
+	}
+	buyerGHIDs := make(map[int64]bool)
+	if err := loadGitHubIDsForAccount(ctx, billingReadDB, tables, buyerAccountID, buyerGHIDs); err != nil {
+		return true, nil
+	}
+	for gid := range buyerGHIDs {
+		if claimantGHIDs[gid] {
+			return true, nil
+		}
+	}
+
+	buyerWallets := make(map[string]bool)
+	if err := loadWalletsForAccount(ctx, billingReadDB, tables, buyerAccountID, buyerWallets); err != nil {
+		return true, nil
+	}
+	claimantWallets := make(map[string]bool)
+	for acct := range claimantAccounts {
+		if err := loadWalletsForAccount(ctx, billingReadDB, tables, acct, claimantWallets); err != nil {
+			return true, nil
+		}
+	}
+
+	// Include provider payout wallets owned by buyer or claimant GitHub identities.
+	buyerProviders := make(map[string]bool)
+	claimantProviders := make(map[string]bool)
+	for pid, gid := range providerOwners {
+		if buyerGHIDs[gid] {
+			buyerProviders[pid] = true
+			for w := range providerWallets[pid] {
+				buyerWallets[w] = true
+			}
+		}
+		if claimantGHIDs[gid] {
+			claimantProviders[pid] = true
+			for w := range providerWallets[pid] {
+				claimantWallets[w] = true
+			}
+		}
+	}
+	for pid, wallets := range providerWallets {
+		for w := range wallets {
+			if buyerWallets[w] {
+				buyerProviders[pid] = true
+			}
+			if claimantWallets[w] {
+				claimantProviders[pid] = true
+			}
+		}
+	}
+
+	for w := range buyerWallets {
+		if claimantWallets[w] {
+			return true, nil
+		}
+	}
+	for pid := range buyerProviders {
+		if claimantProviders[pid] {
+			return true, nil
+		}
+	}
+
+	if tables["affiliate_attributions"] && len(claimantAccounts) > 0 {
+		var attrCount int
+		rows, qErr := billingReadDB.QueryContext(ctx, `
+			SELECT referrer_account_id, referred_account_id
+			  FROM affiliate_attributions
+			 WHERE referred_account_id = ? OR referrer_account_id = ?`,
+			buyerAccountID, buyerAccountID,
+		)
+		if qErr != nil {
+			return true, nil
+		}
+		for rows.Next() {
+			var ref, red string
+			if sErr := rows.Scan(&ref, &red); sErr != nil {
+				_ = rows.Close()
+				return true, nil
+			}
+			if claimantAccounts[strings.TrimSpace(ref)] || claimantAccounts[strings.TrimSpace(red)] {
+				attrCount++
+			}
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return true, nil
+		}
+		_ = rows.Close()
+		if attrCount > 0 {
+			return true, nil
+		}
+	}
+
+	if len(buyerProviders) > 0 && len(claimantProviders) > 0 {
+		for pid := range buyerProviders {
+			touched, rErr := billing.ProvidersInSameReferralCluster(ctx, billingReadDB, pid, claimantProviders)
+			if rErr != nil || touched {
+				return true, nil
+			}
+		}
+	}
+
+	return false, nil
+}
+
+func claimantHasActiveSPEC022Provider(ctx context.Context, db *sql.DB, liveFn func() map[string]bool, accountID string, ghID int64, now time.Time) (bool, error) {
+	if db == nil {
+		return false, nil
+	}
+	tables, err := inspectBillingTables(ctx, db)
+	if err != nil {
+		return false, err
+	}
+	if !tables["provider_ownership"] {
+		return false, nil
+	}
+	ghIDs := make(map[int64]bool)
+	if ghID > 0 {
+		ghIDs[ghID] = true
+	}
+	if accountID != "" {
+		if err := loadGitHubIDsForAccount(ctx, db, tables, accountID, ghIDs); err != nil {
+			return false, err
+		}
+	}
+	if len(ghIDs) == 0 {
+		return false, nil
+	}
+
+	ownedPIDs := make([]string, 0)
+	for gid := range ghIDs {
+		rows, err := db.QueryContext(ctx, `SELECT provider_id FROM provider_ownership WHERE github_user_id = ?`, gid)
+		if err != nil {
+			return false, err
+		}
+		for rows.Next() {
+			var pid string
+			if err := rows.Scan(&pid); err != nil {
+				_ = rows.Close()
+				return false, err
+			}
+			if pid = strings.TrimSpace(pid); pid != "" {
+				ownedPIDs = append(ownedPIDs, pid)
+			}
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return false, err
+		}
+		_ = rows.Close()
+	}
+	if len(ownedPIDs) == 0 {
+		return false, nil
+	}
+
+	var liveSet map[string]bool
+	if liveFn != nil {
+		liveSet = liveFn()
+	}
+
+	nowStr := now.UTC().Format(time.RFC3339)
+	for _, pid := range ownedPIDs {
+		revokedByOperator := false
+		confirmedEnrolled := false
+		if tables["provider_bootstrap_identities"] {
+			var keyLen int
+			var confirmedAt, revokedAt, expiresAt sql.NullString
+			err := db.QueryRowContext(ctx, `
+				SELECT length(receipt_pubkey), confirmed_at, operator_revoked_at, expires_at
+				  FROM provider_bootstrap_identities
+				 WHERE provider_id = ?`, pid,
+			).Scan(&keyLen, &confirmedAt, &revokedAt, &expiresAt)
+			if err == nil {
+				if strings.TrimSpace(revokedAt.String) != "" {
+					revokedByOperator = true
+				} else if keyLen == 32 && strings.TrimSpace(confirmedAt.String) != "" &&
+					(strings.TrimSpace(expiresAt.String) == "" || strings.TrimSpace(expiresAt.String) > nowStr) {
+					confirmedEnrolled = true
+				}
+			} else if !errors.Is(err, sql.ErrNoRows) {
+				return false, err
+			}
+		}
+		if revokedByOperator {
+			continue
+		}
+		if tables["provider_tokens"] {
+			var totalTokens, activeTokens int
+			if err := db.QueryRowContext(ctx, `
+				SELECT COUNT(*), COALESCE(SUM(CASE WHEN revoked_at IS NULL OR revoked_at = '' THEN 1 ELSE 0 END), 0)
+				  FROM provider_tokens
+				 WHERE provider_id = ?`, pid,
+			).Scan(&totalTokens, &activeTokens); err != nil {
+				return false, err
+			}
+			if totalTokens > 0 && activeTokens == 0 {
+				continue
+			}
+		}
+		if liveSet[pid] || confirmedEnrolled {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func inspectBillingTables(ctx context.Context, db *sql.DB) (map[string]bool, error) {
+	rows, err := db.QueryContext(ctx, `SELECT name FROM sqlite_master WHERE type IN ('table', 'view')`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	present := make(map[string]bool)
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		present[strings.ToLower(strings.TrimSpace(name))] = true
+	}
+	return present, rows.Err()
+}
+
+func loadGitHubIDsForAccount(ctx context.Context, db *sql.DB, tables map[string]bool, accountID string, out map[int64]bool) error {
+	if tables["account_github_links"] {
+		rows, err := db.QueryContext(ctx, `SELECT github_user_id FROM account_github_links WHERE account_id = ? AND github_user_id > 0`, accountID)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var gid int64
+			if err := rows.Scan(&gid); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			if gid > 0 {
+				out[gid] = true
+			}
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		_ = rows.Close()
+	}
+	if tables["allowance_grants"] {
+		rows, err := db.QueryContext(ctx, `SELECT DISTINCT github_user_id FROM allowance_grants WHERE account_id = ? AND github_user_id > 0`, accountID)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var gid int64
+			if err := rows.Scan(&gid); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			if gid > 0 {
+				out[gid] = true
+			}
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		_ = rows.Close()
+	}
+	return nil
+}
+
+func loadWalletsForAccount(ctx context.Context, db *sql.DB, tables map[string]bool, accountID string, out map[string]bool) error {
+	queries := make([]struct {
+		enabled bool
+		sql     string
+	}, 0, 3)
+	queries = append(queries,
+		struct {
+			enabled bool
+			sql     string
+		}{tables["prepaid_payments"], `SELECT DISTINCT lower(payer) FROM prepaid_payments WHERE account_id = ? AND COALESCE(payer, '') != ''`},
+		struct {
+			enabled bool
+			sql     string
+		}{tables["account_payout_wallets"], `SELECT DISTINCT lower(wallet_address) FROM account_payout_wallets WHERE account_id = ? AND COALESCE(wallet_address, '') != ''`},
+		struct {
+			enabled bool
+			sql     string
+		}{tables["account_wallet_links"], `SELECT DISTINCT lower(wallet_address) FROM account_wallet_links WHERE account_id = ? AND COALESCE(wallet_address, '') != ''`},
+	)
+	for _, q := range queries {
+		if !q.enabled {
+			continue
+		}
+		rows, err := db.QueryContext(ctx, q.sql, accountID)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var addr string
+			if err := rows.Scan(&addr); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			if addr = strings.TrimSpace(addr); addr != "" {
+				out[addr] = true
+			}
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		_ = rows.Close()
+	}
+	return nil
+}
+
+func hashBuyerAccountID(accountID string) string {
+	sum := sha256.Sum256([]byte("flop-buyer-v1:" + strings.TrimSpace(accountID)))
+	return hex.EncodeToString(sum[:])
+}
+
+func multiplyCreditsSafe(credits, perCredit int64) int64 {
+	if credits <= 0 || perCredit <= 0 {
+		return 0
+	}
+	if credits > math.MaxInt64/perCredit {
+		return math.MaxInt64
+	}
+	return credits * perCredit
+}

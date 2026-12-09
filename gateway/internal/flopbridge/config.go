@@ -34,19 +34,24 @@ var tenPow18 = new(big.Int).Exp(big.NewInt(10), big.NewInt(18), nil)
 
 // Config configures the OpenAI-compatible FLOP Network upstream bridge.
 type Config struct {
-	Listen             string              `yaml:"listen"`
-	APIKey             string              `yaml:"api_key"`
-	Network            string              `yaml:"network"`
-	RPCURL             string              `yaml:"rpc_url"`
-	Wallet             WalletConfig        `yaml:"wallet"`
-	Picker             PickerConfig        `yaml:"picker"`
-	Catalog            CatalogConfig       `yaml:"catalog"`
-	StaticMiners       []StaticMinerConfig `yaml:"static_miners"`
-	ExcludedMiners     []string            `yaml:"excluded_miners"`
-	ExcludedMinersFile string              `yaml:"excluded_miners_file"`
-	Session            SessionConfig       `yaml:"session"`
-	Models             []ModelConfig       `yaml:"models"`
-	Runner             RunnerConfig        `yaml:"runner"`
+	Listen                 string              `yaml:"listen"`
+	APIKey                 string              `yaml:"api_key"`
+	Network                string              `yaml:"network"`
+	RPCURL                 string              `yaml:"rpc_url"`
+	BridgeProofSecret      string              `yaml:"bridge_proof_secret"`
+	BridgeProofSecretEnv   string              `yaml:"bridge_proof_secret_env"`
+	RoutingWeightsURL      string              `yaml:"routing_weights_url"`
+	RoutingWeightsToken    string              `yaml:"routing_weights_token"`
+	RoutingWeightsTokenEnv string              `yaml:"routing_weights_token_env"`
+	Wallet                 WalletConfig        `yaml:"wallet"`
+	Picker                 PickerConfig        `yaml:"picker"`
+	Catalog                CatalogConfig       `yaml:"catalog"`
+	StaticMiners           []StaticMinerConfig `yaml:"static_miners"`
+	ExcludedMiners         []string            `yaml:"excluded_miners"`
+	ExcludedMinersFile     string              `yaml:"excluded_miners_file"`
+	Session                SessionConfig       `yaml:"session"`
+	Models                 []ModelConfig       `yaml:"models"`
+	Runner                 RunnerConfig        `yaml:"runner"`
 }
 
 // WalletConfig identifies the buyer Substrate keypair used to fund FLOP
@@ -221,7 +226,29 @@ func (c *Config) ResolveEnv() error {
 	if c.Wallet.KeystorePassword, err = resolveEnvValue("wallet.keystore_password", c.Wallet.KeystorePassword); err != nil {
 		return err
 	}
+	if c.BridgeProofSecret, err = resolveSecretWithOptionalEnv("bridge_proof_secret", "bridge_proof_secret_env", c.BridgeProofSecret, c.BridgeProofSecretEnv); err != nil {
+		return err
+	}
+	if c.RoutingWeightsToken, err = resolveSecretWithOptionalEnv("routing_weights_token", "routing_weights_token_env", c.RoutingWeightsToken, c.RoutingWeightsTokenEnv); err != nil {
+		return err
+	}
 	return nil
+}
+
+func resolveSecretWithOptionalEnv(field, envField, raw, envName string) (string, error) {
+	trimmedRaw := strings.TrimSpace(raw)
+	trimmedEnv := strings.TrimSpace(envName)
+	if trimmedRaw != "" && trimmedEnv != "" {
+		return "", fmt.Errorf("specify only one of %s or %s", field, envField)
+	}
+	if trimmedEnv != "" {
+		val, ok := os.LookupEnv(trimmedEnv)
+		if !ok || strings.TrimSpace(val) == "" {
+			return "", fmt.Errorf("%s: env var %s is unset or empty", envField, trimmedEnv)
+		}
+		return val, nil
+	}
+	return resolveEnvValue(field, raw)
 }
 
 func resolveEnvValue(field, raw string) (string, error) {
@@ -334,6 +361,12 @@ func (c Config) Validate() error {
 	}
 	if _, err := ValidateWSURL(c.RPCURL, c.Runner.AllowLoopbackMiners); err != nil {
 		return fmt.Errorf("rpc_url: %w", err)
+	}
+	if rawWeightsURL := strings.TrimSpace(c.RoutingWeightsURL); rawWeightsURL != "" {
+		allowLoopback := c.Runner.AllowLoopbackMiners || isLoopbackEndpointURL(rawWeightsURL)
+		if _, err := ValidateEndpointURL(rawWeightsURL, allowLoopback); err != nil {
+			return fmt.Errorf("routing_weights_url: %w", err)
+		}
 	}
 	if err := c.validateWallet(); err != nil {
 		return err

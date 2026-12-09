@@ -1,6 +1,7 @@
 package flopbridge
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -126,6 +127,13 @@ func decodeAndSanitizeChatRequest(w http.ResponseWriter, r *http.Request, cfg Co
 			return parsedChatInput{}, http.StatusRequestEntityTooLarge, "invalid_request_error", errors.New("request body too large")
 		}
 		return parsedChatInput{}, http.StatusBadRequest, "invalid_request_error", errors.New("failed to read request body")
+	}
+	var rawMap map[string]json.RawMessage
+	if err := json.Unmarshal(rawBody, &rawMap); err != nil {
+		return parsedChatInput{}, http.StatusBadRequest, "invalid_request_error", errors.New("invalid JSON request body")
+	}
+	if val, hasMinerPin := rawMap["miner_ss58"]; hasMinerPin && !bytes.Equal(bytes.TrimSpace(val), []byte("null")) {
+		return parsedChatInput{}, http.StatusBadRequest, "miner_pinning_forbidden", errors.New("miner_ss58 pinning is forbidden")
 	}
 	var req chatCompletionRequest
 	if err := json.Unmarshal(rawBody, &req); err != nil {

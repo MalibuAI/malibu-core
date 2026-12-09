@@ -2,14 +2,54 @@ package flopbridge
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"log"
 	"net/http"
 	"strings"
 	"time"
 )
+
+const (
+	// BridgeProofHeader carries the HMAC-SHA256 signed FLOP channel settlement proof
+	// from flop-bridge to the gateway router (never forwarded to buyers).
+	BridgeProofHeader = "X-Malibu-Flop-Proof"
+)
+
+// BridgeProofPayload is the signed settlement attribution payload emitted on
+// completed FLOP channel turns when BridgeProofSecret is configured.
+type BridgeProofPayload struct {
+	PubkeyHex        string  `json:"pubkey_hex"`
+	MinerSS58        string  `json:"miner_ss58"`
+	ChannelID        string  `json:"channel_id"`
+	SettleTx         string  `json:"settle_tx"`
+	FlopGN           float64 `json:"flop_gn"`
+	PromptTokens     int     `json:"prompt_tokens"`
+	CompletionTokens int     `json:"completion_tokens"`
+	TS               int64   `json:"ts"`
+}
+
+// SignBridgeProof encodes payload as base64url(json) and signs it with HMAC-SHA256
+// hex using secret: `<base64url(payload)>.<hmac_sha256_hex>`.
+func SignBridgeProof(secret string, payload BridgeProofPayload) (string, error) {
+	if strings.TrimSpace(secret) == "" {
+		return "", errors.New("bridge proof secret is empty")
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return "", err
+	}
+	encoded := base64.RawURLEncoding.EncodeToString(raw)
+	mac := hmac.New(sha256.New, []byte(secret))
+	_, _ = mac.Write([]byte(encoded))
+	sigHex := hex.EncodeToString(mac.Sum(nil))
+	return encoded + "." + sigHex, nil
+}
 
 // Server exposes an OpenAI-compatible HTTP endpoint backed by FLOP Network
 // direct compute-channel sessions.
@@ -138,6 +178,10 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusUnauthorized, "authentication_error", "invalid_api_key", "invalid or missing API key")
 		return
 	}
+	if len(r.Header.Values("X-Malibu-Flop-Miner")) > 0 || len(r.Header.Values("X-Flop-Miner")) > 0 {
+		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "miner_pinning_forbidden", "miner pinning headers are forbidden")
+		return
+	}
 	parsed, status, errCode, err := decodeAndSanitizeChatRequest(w, r, s.cfg)
 	if err != nil {
 		writeOpenAIError(w, status, "invalid_request_error", errCode, err.Error())
@@ -158,12 +202,31 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 	defer release()
 
-	res, err := s.executeWithFailover(reqCtx, parsed)
+	cand, res, err := s.executeWithFailover(reqCtx, parsed)
 	if err != nil {
 		status, errType, code, msg := classifyExecutionError(err)
 		s.logger.Printf("flop-bridge chat error model=%s status=%d code=%s dur_ms=%d", parsed.ModelCfg.UpstreamID, status, code, time.Since(started).Milliseconds())
 		writeOpenAIError(w, status, errType, code, msg)
 		return
+	}
+
+	if s.cfg.BridgeProofSecret != "" && strings.TrimSpace(res.ChannelID) != "" && strings.TrimSpace(res.SettleTx) != "" {
+		usage := buildUsage(parsed.Chat, res)
+		proof, signErr := SignBridgeProof(s.cfg.BridgeProofSecret, BridgeProofPayload{
+			PubkeyHex:        hex.EncodeToString(cand.Pubkey[:]),
+			MinerSS58:        cand.Miner,
+			ChannelID:        strings.TrimSpace(res.ChannelID),
+			SettleTx:         strings.TrimSpace(res.SettleTx),
+			FlopGN:           res.FlopGN,
+			PromptTokens:     usage.PromptTokens,
+			CompletionTokens: usage.CompletionTokens,
+			TS:               time.Now().UTC().Unix(),
+		})
+		if signErr != nil {
+			s.logger.Printf("flop-bridge proof signing error model=%s err=%v", parsed.ModelCfg.UpstreamID, signErr)
+		} else {
+			w.Header().Set(BridgeProofHeader, proof)
+		}
 	}
 
 	s.logger.Printf("flop-bridge chat ok model=%s prompt_tokens=%d completion_tokens=%d dur_ms=%d", parsed.ModelCfg.UpstreamID, res.PromptTokens, res.CompletionTokens, time.Since(started).Milliseconds())
@@ -174,17 +237,17 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	writeJSONCompletion(w, parsed.RequestedModel, parsed.Chat, res)
 }
 
-func (s *Server) executeWithFailover(ctx context.Context, parsed parsedChatInput) (SessionResult, error) {
+func (s *Server) executeWithFailover(ctx context.Context, parsed parsedChatInput) (Candidate, SessionResult, error) {
 	attempted := make(map[[32]byte]struct{}, s.cfg.Session.MaxAttempts)
 	candidates, err := s.selector.SelectCandidates(ctx, parsed.ModelCfg.UpstreamID, parsed.RequestedTokens, attempted, s.cfg.Session.MaxAttempts)
 	if err != nil {
-		return SessionResult{}, err
+		return Candidate{}, SessionResult{}, err
 	}
 
 	var lastErr error
 	for idx := 0; idx < s.cfg.Session.MaxAttempts && idx < len(candidates); idx++ {
 		if ctx.Err() != nil {
-			return SessionResult{}, ctx.Err()
+			return Candidate{}, SessionResult{}, ctx.Err()
 		}
 		cand := candidates[idx]
 		attempted[cand.Pubkey] = struct{}{}
@@ -199,7 +262,7 @@ func (s *Server) executeWithFailover(ctx context.Context, parsed parsedChatInput
 			Chat:      chatCopy,
 		})
 		if runErr == nil {
-			return res, nil
+			return cand, res, nil
 		}
 		lastErr = runErr
 
@@ -209,20 +272,20 @@ func (s *Server) executeWithFailover(ctx context.Context, parsed parsedChatInput
 				s.logger.Printf("flop-bridge deferred refund model=%s channel=%s refundable_after_block=%d code=%s", parsed.ModelCfg.UpstreamID, se.ChannelID, se.RefundableAfterBlock, se.Code)
 			}
 			if !se.FailoverMiner {
-				return SessionResult{}, se
+				return Candidate{}, SessionResult{}, se
 			}
 			s.selector.MarkBad(cand.Pubkey, se.Code)
 			continue
 		}
 		if ctx.Err() != nil {
-			return SessionResult{}, ctx.Err()
+			return Candidate{}, SessionResult{}, ctx.Err()
 		}
 		s.selector.MarkBad(cand.Pubkey, "session_failed")
 	}
 	if lastErr == nil {
-		return SessionResult{}, ErrNoHealthyMiner
+		return Candidate{}, SessionResult{}, ErrNoHealthyMiner
 	}
-	return SessionResult{}, lastErr
+	return Candidate{}, SessionResult{}, lastErr
 }
 
 func classifyExecutionError(err error) (int, string, string, string) {

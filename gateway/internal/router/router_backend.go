@@ -35,6 +35,12 @@ import (
 const (
 	routedBillingAdmitPath           = "/internal/routed-billing/admit"
 	routedBillingClosePath           = "/internal/routed-billing/close"
+	flopRoutedExecutionPath          = "/internal/flop/routed-execution"
+	flopProofHeader                  = "X-Malibu-Flop-Proof"
+	flopProofHeaderPrefix            = "x-malibu-flop-"
+	flopProofQueueCapacity           = 256
+	flopProofWorkerCount             = 2
+	flopProofSubmitTimeout           = 5 * time.Second
 	routedBillingTimeout             = 5 * time.Second
 	routedCacheEpoch                 = 12 * time.Hour
 	routedMaxResponseBytes           = 8 << 20
@@ -93,6 +99,18 @@ type routerBackendManager struct {
 
 	breakerMu sync.Mutex
 	breakers  map[string]*routerBreakerState
+
+	flopProofOnce sync.Once
+	flopProofCh   chan flopProofSubmission
+}
+
+type flopProofSubmission struct {
+	submitURL string
+	bearer    string
+	requestID string
+	holdID    string
+	proof     string
+	model     string
 }
 
 type routedUpstreamTarget struct {
@@ -1132,6 +1150,110 @@ func clearSpilloverHeaders(h http.Header) {
 	h.Del(privacyModeDisclosureHeader)
 }
 
+func stripFlopHeaders(h http.Header) {
+	for k := range h {
+		if strings.HasPrefix(strings.ToLower(k), flopProofHeaderPrefix) {
+			h.Del(k)
+		}
+	}
+}
+
+func (s *Server) flopProofSubmitURL() string {
+	if s.routerBackend == nil {
+		return ""
+	}
+	explicit := strings.TrimSpace(s.routerBackend.cfg.CoordinatorFlopSubmitURL)
+	if !s.routerBackend.cfg.FlopProofEnabled && explicit == "" {
+		return ""
+	}
+	if explicit != "" {
+		return explicit
+	}
+	base := strings.TrimRight(s.coordinatorBuyerURL(), "/")
+	if base == "" {
+		return ""
+	}
+	return base + flopRoutedExecutionPath
+}
+
+func (s *Server) enqueueFlopProof(requestID, holdID, proof, model string) {
+	proof = strings.TrimSpace(proof)
+	if proof == "" || s.routerBackend == nil {
+		return
+	}
+	submitURL := s.flopProofSubmitURL()
+	if submitURL == "" {
+		return
+	}
+	s.routerBackend.enqueueFlopProof(flopProofSubmission{
+		submitURL: submitURL,
+		bearer:    s.cfg.Coordinator.UpstreamCoordinatorBearer(),
+		requestID: requestID,
+		holdID:    holdID,
+		proof:     proof,
+		model:     model,
+	})
+}
+
+func (m *routerBackendManager) enqueueFlopProof(sub flopProofSubmission) {
+	m.flopProofOnce.Do(func() {
+		m.flopProofCh = make(chan flopProofSubmission, flopProofQueueCapacity)
+		for i := 0; i < flopProofWorkerCount; i++ {
+			go m.runFlopProofWorker()
+		}
+	})
+	select {
+	case m.flopProofCh <- sub:
+	default:
+		slog.Warn("flop proof submission queue full; dropping attribution",
+			"request_id", sub.requestID, "model", sub.model)
+	}
+}
+
+func (m *routerBackendManager) runFlopProofWorker() {
+	client := m.billingClient
+	if client == nil {
+		client = &http.Client{
+			Timeout: flopProofSubmitTimeout,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
+	}
+	for sub := range m.flopProofCh {
+		payloadBytes, err := json.Marshal(map[string]string{
+			"request_id": sub.requestID,
+			"hold_id":    sub.holdID,
+			"proof":      sub.proof,
+			"model":      sub.model,
+		})
+		if err != nil {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), flopProofSubmitTimeout)
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, sub.submitURL, bytes.NewReader(payloadBytes))
+		if err != nil {
+			cancel()
+			continue
+		}
+		req.Header.Set("Authorization", "Bearer "+sub.bearer)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := client.Do(req)
+		cancel()
+		if err != nil {
+			slog.Warn("flop proof coordinator submit failed",
+				"request_id", sub.requestID, "model", sub.model, "error", err)
+			continue
+		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			slog.Warn("flop proof coordinator submit rejected",
+				"request_id", sub.requestID, "model", sub.model, "status", resp.StatusCode)
+		}
+	}
+}
+
 func routedPromptBound(upstreamBody []byte, modelCfg config.RouterBackendModelConfig) int64 {
 	bound := max(promptCapTokens(upstreamBody), estimatePromptTokens(upstreamBody))
 	if modelCfg.Vision {
@@ -1690,10 +1812,13 @@ func (s *Server) dispatchRoutedChat(
 	if resp == nil {
 		closeHold(0, 0, false, lastCloseReason)
 		demand.markGatewayFailure(lastHTTPStatus, lastErrCode)
+		stripFlopHeaders(w.Header())
 		writeError(w, lastHTTPStatus, lastErrType, lastErrCode, lastErrMsg)
 		return true
 	}
 	defer resp.Body.Close()
+
+	flopProof := strings.TrimSpace(resp.Header.Get(flopProofHeader))
 
 	if !chat.Stream {
 		respBytes, err := io.ReadAll(io.LimitReader(resp.Body, routedMaxResponseBytes+1))
@@ -1706,6 +1831,7 @@ func (s *Server) dispatchRoutedChat(
 			s.routerBackend.recordFailure(endpoint, s.now().UTC())
 			closeHold(0, 0, true, "upstream_read_failed")
 			demand.markGatewayFailure(http.StatusBadGateway, "routed_backend_unavailable")
+			stripFlopHeaders(w.Header())
 			writeError(w, http.StatusBadGateway, "api_error", "routed_backend_unavailable", "Routed backend response invalid")
 			return true
 		}
@@ -1718,6 +1844,7 @@ func (s *Server) dispatchRoutedChat(
 				closeHold(0, 0, true, "upstream_parse_failed")
 			}
 			demand.markGatewayFailure(http.StatusBadGateway, "routed_backend_unavailable")
+			stripFlopHeaders(w.Header())
 			writeError(w, http.StatusBadGateway, "api_error", "routed_backend_unavailable", "Routed backend response invalid")
 			return true
 		}
@@ -1726,6 +1853,7 @@ func (s *Server) dispatchRoutedChat(
 				s.routerBackend.recordFailure(endpoint, s.now().UTC())
 				closeHold(0, 0, true, "upstream_parse_failed")
 				demand.markGatewayFailure(http.StatusBadGateway, "routed_backend_unavailable")
+				stripFlopHeaders(w.Header())
 				writeError(w, http.StatusBadGateway, "api_error", "routed_backend_unavailable", "Routed backend response invalid")
 				return true
 			}
@@ -1735,6 +1863,7 @@ func (s *Server) dispatchRoutedChat(
 				s.routerBackend.recordFailure(endpoint, s.now().UTC())
 				closeHold(0, 0, true, "upstream_parse_failed")
 				demand.markGatewayFailure(http.StatusBadGateway, "routed_backend_unavailable")
+				stripFlopHeaders(w.Header())
 				writeError(w, http.StatusBadGateway, "api_error", "routed_backend_unavailable", "Routed backend response invalid")
 				return true
 			}
@@ -1750,11 +1879,13 @@ func (s *Server) dispatchRoutedChat(
 				cTok = effectiveMaxTokens
 			}
 			closeHold(pTok, cTok, false, "completed")
+			s.enqueueFlopProof(reqID, admitResp.HoldID, flopProof, modelCfg.ID)
 			demand.markTerminalOutcome(pTok, cTok, "ok", true)
 		} else {
 			closeHold(promptBound, effectiveMaxTokens, true, "completed_without_usage")
 			demand.markTerminalOutcome(promptBound, effectiveMaxTokens, "ok", true)
 		}
+		stripFlopHeaders(w.Header())
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusOK)
@@ -1766,6 +1897,7 @@ func (s *Server) dispatchRoutedChat(
 	if adapter := anthropicMessagesAdapterFromContext(r.Context()); adapter != nil {
 		adapter.setPromptEstimate(promptBound)
 	}
+	stripFlopHeaders(w.Header())
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
@@ -1865,6 +1997,7 @@ func (s *Server) dispatchRoutedChat(
 				"prompt_tokens", pTok, "prompt_bound", promptBound)
 		}
 		closeHold(pTok, cTok, false, "completed")
+		s.enqueueFlopProof(reqID, admitResp.HoldID, flopProof, modelCfg.ID)
 		demand.markTerminalOutcome(pTok, cTok, "ok", true)
 	} else {
 		closeHold(promptBound, effectiveMaxTokens, true, "completed_without_usage")

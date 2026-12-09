@@ -68,6 +68,7 @@ type SessionResult struct {
 	CompletionTokens int        `json:"completion_tokens"`
 	ChannelID        string     `json:"channel_id,omitempty"`
 	SettleTx         string     `json:"settle_tx,omitempty"`
+	FlopGN           float64    `json:"flop_gn,omitempty"`
 }
 
 // SessionError distinguishes retryable/miner-specific failures from account or
@@ -125,6 +126,7 @@ type runnerOutputEnvelope struct {
 	CompletionTokens     int        `json:"completion_tokens"`
 	ChannelID            string     `json:"channel_id"`
 	SettleTx             string     `json:"settle_tx"`
+	FlopGN               float64    `json:"flop_gn"`
 	Code                 string     `json:"code"`
 	Message              string     `json:"message"`
 	FailoverMiner        bool       `json:"failoverMiner"`
@@ -272,6 +274,7 @@ func (r *NodeRunner) RunDirectSession(ctx context.Context, req SessionRequest) (
 		CompletionTokens: out.CompletionTokens,
 		ChannelID:        out.ChannelID,
 		SettleTx:         out.SettleTx,
+		FlopGN:           out.FlopGN,
 	}, nil
 }
 

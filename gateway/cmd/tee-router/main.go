@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
@@ -21,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -64,6 +66,9 @@ type config struct {
 	QuoteProvider               ehbp.TDXQuoteProvider
 	MaxRequestBytes             int64
 	HeaderTimeout               time.Duration
+	RouteSnapshotPath           string
+	RouteSnapshotSigPath        string
+	RouteSnapshotPublicKeysJSON string
 }
 
 type usageCounts struct {
@@ -90,6 +95,12 @@ type teeRouter struct {
 	binaryZDRProofSHA256 string
 	quoteProvider        ehbp.TDXQuoteProvider
 	maxReqBytes          int64
+	allowInsecure        bool
+	snapshotPath         string
+	snapshotSigPath      string
+	snapshotKeyring      map[string]ed25519.PublicKey
+	snapshotReloadMu     sync.Mutex
+	routeState           atomic.Pointer[teeRouteState]
 	client               *http.Client
 	logger               *slog.Logger
 }
@@ -182,7 +193,15 @@ func newTEERouter(id *ehbp.Identity, cfg config, logger *slog.Logger) (*teeRoute
 	}
 	baseTr.ResponseHeaderTimeout = headerTimeout
 
-	return &teeRouter{
+	keyring, err := parseTEEKeyringJSON(cfg.RouteSnapshotPublicKeysJSON)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(cfg.RouteSnapshotPath) != "" && len(keyring) == 0 {
+		return nil, errors.New("route-snapshot-public-keys is required when --route-snapshot is set")
+	}
+
+	tr := &teeRouter{
 		identity:             id,
 		upstreamBase:         u,
 		upstreamKey:          strings.TrimSpace(cfg.UpstreamAPIKey),
@@ -197,6 +216,10 @@ func newTEERouter(id *ehbp.Identity, cfg config, logger *slog.Logger) (*teeRoute
 		binaryZDRProofSHA256: binaryZDRProofSHA256,
 		quoteProvider:        quoteProvider,
 		maxReqBytes:          maxReq,
+		allowInsecure:        cfg.AllowInsecureUpstream,
+		snapshotPath:         strings.TrimSpace(cfg.RouteSnapshotPath),
+		snapshotSigPath:      strings.TrimSpace(cfg.RouteSnapshotSigPath),
+		snapshotKeyring:      keyring,
 		client: &http.Client{
 			Transport: baseTr,
 			CheckRedirect: func(*http.Request, []*http.Request) error {
@@ -204,7 +227,14 @@ func newTEERouter(id *ehbp.Identity, cfg config, logger *slog.Logger) (*teeRoute
 			},
 		},
 		logger: logger,
-	}, nil
+	}
+	tr.routeState.Store(&teeRouteState{upstreamBase: u})
+	if tr.snapshotPath != "" {
+		if err := tr.reloadRouteSnapshotFromDisk(time.Now().UTC()); err != nil {
+			return nil, fmt.Errorf("initial route snapshot load: %w", err)
+		}
+	}
+	return tr, nil
 }
 
 func (tr *teeRouter) currentIdentity() *ehbp.Identity {
@@ -375,13 +405,19 @@ func (tr *teeRouter) handleAttestation(w http.ResponseWriter, r *http.Request) {
 func (tr *teeRouter) handleHealthz(w http.ResponseWriter, r *http.Request) {
 	id := tr.currentIdentity()
 	fp, _ := id.KeyFingerprint()
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{
+	st := tr.currentRouteState()
+	resp := map[string]any{
 		"ok":       true,
 		"ehbp":     true,
 		"key_id":   fp,
 		"boundary": tr.boundary,
-	})
+	}
+	if st != nil && st.version > 0 {
+		resp["route_snapshot_version"] = st.version
+		resp["route_snapshot_sha256"] = st.sha256
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(resp)
 }
 
 func (tr *teeRouter) authorizeInbound(r *http.Request) bool {
@@ -464,9 +500,30 @@ func (tr *teeRouter) handleInference(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	routeState := tr.currentRouteState()
+	activeUpstreamBase := routeState.upstreamBase
+	if len(routeState.allowedModels) > 0 {
+		checkModel := strings.ToLower(strings.TrimSpace(expectedModel))
+		if checkModel == "" {
+			checkModel = strings.ToLower(strings.TrimSpace(upstreamModel))
+		}
+		if _, ok := routeState.allowedModels[checkModel]; !ok {
+			clear(plainBody)
+			writeJSONError(w, http.StatusBadRequest, "invalid_request_error", "model_not_allowed", "Model is not permitted by active tee-router route snapshot")
+			return
+		}
+	}
+	if len(routeState.modelUpstreams) > 0 {
+		if target, ok := routeState.modelUpstreams[strings.ToLower(strings.TrimSpace(expectedModel))]; ok && target != nil {
+			activeUpstreamBase = target
+		} else if target, ok := routeState.modelUpstreams[strings.ToLower(strings.TrimSpace(upstreamModel))]; ok && target != nil {
+			activeUpstreamBase = target
+		}
+	}
+
 	preparedBody, isStream, status, errCode, errMsg := prepareUpstreamPayload(
 		r.URL.Path, plainBody, expectedModel, upstreamModel, maxOutputCap, tr.strictZDR || isEncrypted,
-		isLoopbackHost(tr.upstreamBase.Hostname()),
+		isLoopbackHost(activeUpstreamBase.Hostname()),
 	)
 	clear(plainBody)
 	defer clear(preparedBody)
@@ -475,7 +532,7 @@ func (tr *teeRouter) handleInference(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	targetURL := tr.upstreamBase.ResolveReference(&url.URL{
+	targetURL := activeUpstreamBase.ResolveReference(&url.URL{
 		Path: r.URL.Path,
 	})
 	upReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, targetURL.String(), bytes.NewReader(preparedBody))
@@ -1039,6 +1096,9 @@ func main() {
 	flag.StringVar(&cfg.BinaryZDRProofSHA256, "binary-zdr-proof-sha256", strings.TrimSpace(os.Getenv("TEE_ROUTER_BINARY_ZDR_PROOF_SHA256")), "Optional 64-hex SHA-256 digest of the Tier 3 binary ZDR proof (#15)")
 	flag.Int64Var(&cfg.MaxRequestBytes, "max-request-bytes", defaultMaxRequestBytes, "Maximum decrypted request size in bytes")
 	flag.DurationVar(&cfg.HeaderTimeout, "header-timeout", defaultUpstreamHeaderWait, "Upstream response header timeout")
+	flag.StringVar(&cfg.RouteSnapshotPath, "route-snapshot", strings.TrimSpace(os.Getenv("TEE_ROUTER_ROUTE_SNAPSHOT")), "Optional path to signed versioned route snapshot JSON for zero-downtime hot-reload")
+	flag.StringVar(&cfg.RouteSnapshotSigPath, "route-snapshot-sig", strings.TrimSpace(os.Getenv("TEE_ROUTER_ROUTE_SNAPSHOT_SIG")), "Optional path to route snapshot Ed25519 signature sidecar (defaults to <route-snapshot>.sig)")
+	flag.StringVar(&cfg.RouteSnapshotPublicKeysJSON, "route-snapshot-public-keys", strings.TrimSpace(os.Getenv("TEE_ROUTER_ROUTE_SNAPSHOT_PUBLIC_KEYS")), "JSON object mapping key_id -> base64 Ed25519 public key for route snapshot verification")
 	flag.Parse()
 
 	logger := slog.New(slog.NewJSONHandler(os.Stderr, nil))
@@ -1084,6 +1144,20 @@ func main() {
 			errCh <- serveErr
 		}
 	}()
+
+	if router.snapshotPath != "" {
+		hupCh := make(chan os.Signal, 1)
+		signal.Notify(hupCh, syscall.SIGHUP)
+		go func() {
+			for range hupCh {
+				if err := router.reloadRouteSnapshotFromDisk(time.Now().UTC()); err != nil {
+					logger.Warn("tee-router SIGHUP route snapshot reload rejected; keeping active snapshot", "err", err)
+				} else if st := router.currentRouteState(); st != nil {
+					logger.Info("tee-router SIGHUP route snapshot reloaded", "version", st.version, "sha256", st.sha256)
+				}
+			}
+		}()
+	}
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)

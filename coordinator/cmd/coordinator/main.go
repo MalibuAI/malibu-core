@@ -153,6 +153,10 @@ func runCoordinator() (exitCode int) {
 	previousTarget := flag.String("previous-target", "", "with --validate-autotune-release: retained-release pointer file (lines releases/<id>, relative to its directory); unset means no retained releases")
 	expectBaseEquivalent := flag.String("expect-base-equivalent", "", "with --validate-autotune-release: live base config; --config must equal it as a YAML node tree except the value of rewards.rate_card, and its own rewards.rate_card must be the release's signed rows")
 	resolveModelNames := flag.String("resolve-model-names", "", "with --validate-autotune-release and --expect-base-equivalent: JSON array of model names; the verdict's model_resolutions reports the rate-card row each resolves to in the live table (--expect-base-equivalent + --config-overlay) and in the candidate")
+	maxPriceDeltaRatio := flag.Float64("max-price-delta-ratio", 0, "with --validate-autotune-release and --expect-base-equivalent: fail closed if any model rate moves by more than this relative ratio (e.g. 0.50 = 50%)")
+	minRateCreditsPerMtok := flag.Int64("min-rate-credits-per-mtok", 0, "with --validate-autotune-release and --expect-base-equivalent: minimum non-zero credits per 1M tokens")
+	maxRateCreditsPerMtok := flag.Int64("max-rate-credits-per-mtok", 0, "with --validate-autotune-release and --expect-base-equivalent: maximum credits per 1M tokens")
+	allowRemovedModels := flag.Bool("allow-removed-models", false, "with --validate-autotune-release pricing guard: allow dropping previously priced models")
 	appliedConfigState := flag.String("applied-config-state", defaultAppliedConfigStatePath, "state file recording the sha256 of the config + overlay bytes the running process last applied (boot or successful SIGHUP)")
 	flag.Parse()
 	appliedConfigStatePath = *appliedConfigState
@@ -176,6 +180,12 @@ func runCoordinator() (exitCode int) {
 		os.Exit(runValidateAutotuneRelease(os.Stdout, *configPath, *configOverlay, *validateAutotuneRelease, *previousTarget, autotuneReleaseValidationOptions{
 			ExpectBaseEquivalent: *expectBaseEquivalent,
 			ResolveModelNames:    *resolveModelNames,
+			DeltaGuard: buyer.RateCardDeltaGuard{
+				MaxRelativeDelta:   *maxPriceDeltaRatio,
+				MinCreditsPerMtok:  *minRateCreditsPerMtok,
+				MaxCreditsPerMtok:  *maxRateCreditsPerMtok,
+				AllowRemovedModels: *allowRemovedModels,
+			},
 		}))
 	}
 
@@ -2148,8 +2158,8 @@ func loadBootAutotuneFeeds(cfg config.AutotuneFeedsConfig, logger zerolog.Logger
 	}))
 }
 
-func loadAutotuneCatalogForReload(cfg config.AutotuneFeedsConfig) (buyer.AutotuneFeeds, *autotune.Catalog, []*autotune.Catalog, error) {
-	feeds, err := buyer.LoadAutotuneFeeds(cfg)
+func loadAutotuneCatalogForReload(cfg config.AutotuneFeedsConfig, opts ...buyer.AutotuneFeedsLoadOption) (buyer.AutotuneFeeds, *autotune.Catalog, []*autotune.Catalog, error) {
+	feeds, err := buyer.LoadAutotuneFeeds(cfg, opts...)
 	if err != nil {
 		return buyer.AutotuneFeeds{}, nil, nil, err
 	}
@@ -4916,7 +4926,11 @@ func reloadCoordinatorConfig(configPath, configOverlay string, startupTier2 conf
 	var stageNativeMTPCanaryBank func()
 	haveReloadedAutotune := false
 	if strings.TrimSpace(cfg.AutotuneFeeds.AutotuneCandidatesPath) != "" {
-		if feeds, catalog, compatible, aerr := loadAutotuneCatalogForReload(cfg.AutotuneFeeds); aerr != nil {
+		var loadOpts []buyer.AutotuneFeedsLoadOption
+		if buyerServer != nil {
+			loadOpts = append(loadOpts, buyer.WithPreviousAutotuneFeeds(buyerServer.CurrentAutotuneFeeds()))
+		}
+		if feeds, catalog, compatible, aerr := loadAutotuneCatalogForReload(cfg.AutotuneFeeds, loadOpts...); aerr != nil {
 			logger.Error().Err(aerr).Msg("autotune feed reload rejected; keeping prior catalog and served feeds")
 		} else if stage, berr := wsServer.PrepareNativeMTPCanaryBankReload(feeds.NativeMTP.ReleaseID, feeds.NativeMTP.SelftestBankJSON, feeds.NativeMTP.SelftestBankSig); berr != nil {
 			// SPEC-031-R033: the canary bank moves with the release.

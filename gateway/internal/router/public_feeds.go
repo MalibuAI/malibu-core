@@ -237,7 +237,7 @@ func (s *Server) derivedRateCardCache(rawBody []byte) (*publicRateCardDerivedCac
 		expandedRows[k] = v
 	}
 	if s.routerBackend != nil {
-		for _, m := range s.routerBackend.ordered {
+		for _, m := range s.routerBackend.orderedModels() {
 			_, row, ok := s.lookupPublicRateCardRowCached(built, m.ID)
 			if !ok {
 				continue

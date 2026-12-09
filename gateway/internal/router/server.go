@@ -346,6 +346,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/admin/capacity-tier/evaluate", s.handleCapacityEvaluate)
 	mux.HandleFunc("/admin/settlement/reconcile", s.handleSettlementReconcile)
 	mux.HandleFunc("/admin/settlement/release-holds", s.handleSettlementReleaseHolds)
+	mux.HandleFunc("/admin/router-backend/status", s.handleRouterBackendStatus)
+	mux.HandleFunc("/admin/router-backend/reload", s.handleRouterBackendReload)
 	if s.cfg.Explorer.Enabled {
 		mux.HandleFunc("/admin/explorer/buyers", s.handleExplorerBuyers)
 		mux.HandleFunc("/admin/explorer/buyers/", s.handleExplorerBuyerDetail)
@@ -1124,7 +1126,19 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"status": "unavailable", "version": s.version, "buyer_hold": s.buyerHoldActive()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "version": s.version, "buyer_hold": s.buyerHoldActive()})
+	resp := map[string]any{"status": "ok", "version": s.version, "buyer_hold": s.buyerHoldActive()}
+	if s.routerBackend != nil {
+		st := s.RouterBackendStatus()
+		if st.SnapshotVersion > 0 || st.DiscoveredCount > 0 {
+			resp["router_snapshot"] = map[string]any{
+				"version":          st.SnapshotVersion,
+				"sha256":           st.SnapshotSHA256,
+				"models_count":     st.ModelsCount,
+				"discovered_count": st.DiscoveredCount,
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleNotFound(w http.ResponseWriter, r *http.Request) {

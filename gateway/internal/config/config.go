@@ -2,6 +2,8 @@ package config
 
 import (
 	"bytes"
+	"crypto/ed25519"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -39,49 +41,106 @@ type Config struct {
 }
 
 type RouterBackendConfig struct {
-	Enabled                  bool                       `yaml:"enabled"`
-	BaseURL                  string                     `yaml:"base_url"`
-	APIKey                   string                     `yaml:"api_key"`
-	TimeoutSeconds           int                        `yaml:"timeout_s"`
-	HeaderTimeoutSeconds     int                        `yaml:"header_timeout_s,omitempty"`
-	MaxConcurrency           int                        `yaml:"max_concurrency"`
-	PerModelConcurrency      int                        `yaml:"per_model_concurrency"`
-	CacheKeySecret           string                     `yaml:"cache_key_secret"`
-	BreakerFailureThreshold  int                        `yaml:"breaker_failure_threshold"`
-	BreakerCooldownSeconds   int                        `yaml:"breaker_cooldown_s"`
-	FlopProofEnabled         bool                       `yaml:"flop_proof_enabled,omitempty"`
-	CoordinatorFlopSubmitURL string                     `yaml:"coordinator_flop_submit_url,omitempty"`
-	Models                   []RouterBackendModelConfig `yaml:"models"`
+	Enabled                  bool                         `yaml:"enabled" json:"enabled,omitempty"`
+	BaseURL                  string                       `yaml:"base_url" json:"base_url,omitempty"`
+	APIKey                   string                       `yaml:"api_key" json:"-"`
+	TimeoutSeconds           int                          `yaml:"timeout_s" json:"timeout_s,omitempty"`
+	HeaderTimeoutSeconds     int                          `yaml:"header_timeout_s,omitempty" json:"header_timeout_s,omitempty"`
+	MaxConcurrency           int                          `yaml:"max_concurrency" json:"max_concurrency,omitempty"`
+	PerModelConcurrency      int                          `yaml:"per_model_concurrency" json:"per_model_concurrency,omitempty"`
+	CacheKeySecret           string                       `yaml:"cache_key_secret" json:"-"`
+	BreakerFailureThreshold  int                          `yaml:"breaker_failure_threshold" json:"breaker_failure_threshold,omitempty"`
+	BreakerCooldownSeconds   int                          `yaml:"breaker_cooldown_s" json:"breaker_cooldown_s,omitempty"`
+	FlopProofEnabled         bool                         `yaml:"flop_proof_enabled,omitempty" json:"flop_proof_enabled,omitempty"`
+	CoordinatorFlopSubmitURL string                       `yaml:"coordinator_flop_submit_url,omitempty" json:"coordinator_flop_submit_url,omitempty"`
+	SnapshotPath             string                       `yaml:"snapshot_path,omitempty" json:"snapshot_path,omitempty"`
+	SnapshotSigPath          string                       `yaml:"snapshot_sig_path,omitempty" json:"snapshot_sig_path,omitempty"`
+	SnapshotPublicKeys       map[string]string            `yaml:"snapshot_public_keys,omitempty" json:"-"`
+	SnapshotPollSeconds      int                          `yaml:"snapshot_poll_s,omitempty" json:"snapshot_poll_s,omitempty"`
+	Discovery                RouterBackendDiscoveryConfig `yaml:"discovery,omitempty" json:"discovery,omitempty"`
+	Models                   []RouterBackendModelConfig   `yaml:"models" json:"models"`
+}
+
+type RouterBackendDiscoveryConfig struct {
+	Enabled                bool                                 `yaml:"enabled,omitempty" json:"enabled,omitempty"`
+	PollSeconds            int                                  `yaml:"poll_s,omitempty" json:"poll_s,omitempty"`
+	TimeoutSeconds         int                                  `yaml:"timeout_s,omitempty" json:"timeout_s,omitempty"`
+	Allowlist              []string                             `yaml:"allowlist,omitempty" json:"allowlist,omitempty"`
+	Blocklist              []string                             `yaml:"blocklist,omitempty" json:"blocklist,omitempty"`
+	RequireRateCardRow     bool                                 `yaml:"require_rate_card_row,omitempty" json:"require_rate_card_row,omitempty"`
+	DefaultMaxOutputTokens int64                                `yaml:"default_max_output_tokens,omitempty" json:"default_max_output_tokens,omitempty"`
+	DefaultContextWindow   int                                  `yaml:"default_context_window,omitempty" json:"default_context_window,omitempty"`
+	Sources                []RouterBackendDiscoverySourceConfig `yaml:"sources,omitempty" json:"sources,omitempty"`
+}
+
+type RouterBackendDiscoverySourceConfig struct {
+	BaseURL              string `yaml:"base_url" json:"base_url"`
+	APIKey               string `yaml:"api_key,omitempty" json:"-"`
+	OwnedBy              string `yaml:"owned_by,omitempty" json:"owned_by,omitempty"`
+	AllowSpillover       bool   `yaml:"allow_spillover,omitempty" json:"allow_spillover,omitempty"`
+	HeaderTimeoutSeconds int    `yaml:"header_timeout_s,omitempty" json:"header_timeout_s,omitempty"`
 }
 
 type RouterBackendUpstreamConfig struct {
-	BaseURL              string `yaml:"base_url"`
-	APIKey               string `yaml:"api_key,omitempty"`
-	UpstreamID           string `yaml:"upstream_id,omitempty"`
-	HeaderTimeoutSeconds int    `yaml:"header_timeout_s,omitempty"`
+	BaseURL              string `yaml:"base_url" json:"base_url"`
+	APIKey               string `yaml:"api_key,omitempty" json:"api_key,omitempty"`
+	UpstreamID           string `yaml:"upstream_id,omitempty" json:"upstream_id,omitempty"`
+	HeaderTimeoutSeconds int    `yaml:"header_timeout_s,omitempty" json:"header_timeout_s,omitempty"`
 }
 
 type RouterBackendModelConfig struct {
-	ID                   string                        `yaml:"id"`
-	UpstreamID           string                        `yaml:"upstream_id"`
-	Aliases              []string                      `yaml:"aliases,omitempty"`
-	OwnedBy              string                        `yaml:"owned_by"`
-	BaseURL              string                        `yaml:"base_url,omitempty"`
-	APIKey               string                        `yaml:"api_key,omitempty"`
-	HeaderTimeoutSeconds int                           `yaml:"header_timeout_s,omitempty"`
-	Upstreams            []RouterBackendUpstreamConfig `yaml:"upstreams,omitempty"`
-	AllowSpillover       bool                          `yaml:"allow_spillover,omitempty"`
-	MaxOutputTokens      int64                         `yaml:"max_output_tokens"`
-	ContextWindow        int                           `yaml:"context_window"`
-	Vision               bool                          `yaml:"vision,omitempty"`
-	AllowRemoteImageURLs bool                          `yaml:"allow_remote_image_urls,omitempty"`
-	ImageTokenBound      int                           `yaml:"image_token_bound,omitempty"`
-	Reasoning            bool                          `yaml:"reasoning"`
-	Tools                bool                          `yaml:"tools"`
-	ResponseFormat       bool                          `yaml:"response_format"`
-	EHBPEnabled          bool                          `yaml:"ehbp_enabled"`
-	EHBPUpstreamURL      string                        `yaml:"ehbp_upstream_url"`
-	EHBPInboundToken     string                        `yaml:"ehbp_inbound_token"`
+	ID                   string                        `yaml:"id" json:"id"`
+	UpstreamID           string                        `yaml:"upstream_id" json:"upstream_id"`
+	Aliases              []string                      `yaml:"aliases,omitempty" json:"aliases,omitempty"`
+	OwnedBy              string                        `yaml:"owned_by" json:"owned_by,omitempty"`
+	BaseURL              string                        `yaml:"base_url,omitempty" json:"base_url,omitempty"`
+	APIKey               string                        `yaml:"api_key,omitempty" json:"api_key,omitempty"`
+	HeaderTimeoutSeconds int                           `yaml:"header_timeout_s,omitempty" json:"header_timeout_s,omitempty"`
+	Upstreams            []RouterBackendUpstreamConfig `yaml:"upstreams,omitempty" json:"upstreams,omitempty"`
+	AllowSpillover       bool                          `yaml:"allow_spillover,omitempty" json:"allow_spillover,omitempty"`
+	MaxOutputTokens      int64                         `yaml:"max_output_tokens" json:"max_output_tokens"`
+	ContextWindow        int                           `yaml:"context_window" json:"context_window"`
+	Vision               bool                          `yaml:"vision,omitempty" json:"vision,omitempty"`
+	AllowRemoteImageURLs bool                          `yaml:"allow_remote_image_urls,omitempty" json:"allow_remote_image_urls,omitempty"`
+	ImageTokenBound      int                           `yaml:"image_token_bound,omitempty" json:"image_token_bound,omitempty"`
+	Reasoning            bool                          `yaml:"reasoning" json:"reasoning,omitempty"`
+	Tools                bool                          `yaml:"tools" json:"tools,omitempty"`
+	ResponseFormat       bool                          `yaml:"response_format" json:"response_format,omitempty"`
+	EHBPEnabled          bool                          `yaml:"ehbp_enabled" json:"ehbp_enabled,omitempty"`
+	EHBPUpstreamURL      string                        `yaml:"ehbp_upstream_url" json:"ehbp_upstream_url,omitempty"`
+	EHBPInboundToken     string                        `yaml:"ehbp_inbound_token" json:"ehbp_inbound_token,omitempty"`
+}
+
+// DecodeSnapshotPublicKeyring validates and decodes Ed25519 public keys used
+// to verify signed router_backend route snapshots.
+func (rb RouterBackendConfig) DecodeSnapshotPublicKeyring() (map[string]ed25519.PublicKey, error) {
+	return DecodeEd25519PublicKeyring("router_backend.snapshot_public_keys", rb.SnapshotPublicKeys)
+}
+
+// DecodeEd25519PublicKeyring validates and decodes a key_id -> canonical padded
+// base64 32-byte Ed25519 public key map.
+func DecodeEd25519PublicKeyring(prefix string, raw map[string]string) (map[string]ed25519.PublicKey, error) {
+	keyIDs := make([]string, 0, len(raw))
+	for keyID := range raw {
+		keyIDs = append(keyIDs, keyID)
+	}
+	sort.Strings(keyIDs)
+	keyring := make(map[string]ed25519.PublicKey, len(raw))
+	for _, keyID := range keyIDs {
+		if keyID == "" || strings.TrimSpace(keyID) != keyID {
+			return nil, fmt.Errorf("%s contains an invalid key ID %q", prefix, keyID)
+		}
+		encoded := raw[keyID]
+		decoded, err := base64.StdEncoding.Strict().DecodeString(encoded)
+		if err != nil || base64.StdEncoding.EncodeToString(decoded) != encoded {
+			return nil, fmt.Errorf("%s.%s must be canonical padded base64", prefix, keyID)
+		}
+		if len(decoded) != ed25519.PublicKeySize {
+			return nil, fmt.Errorf("%s.%s must decode to %d bytes", prefix, keyID, ed25519.PublicKeySize)
+		}
+		keyring[keyID] = ed25519.PublicKey(append([]byte(nil), decoded...))
+	}
+	return keyring, nil
 }
 
 type ListenConfig struct {
@@ -751,6 +810,16 @@ func (c *Config) resolveEnv() error {
 			c.RouterBackend.Models[i].Upstreams[j].APIKey = resolved
 		}
 	}
+	for i := range c.RouterBackend.Discovery.Sources {
+		if strings.TrimSpace(c.RouterBackend.Discovery.Sources[i].APIKey) == "" {
+			continue
+		}
+		resolved, err := resolveEnvValue(fmt.Sprintf("router_backend.discovery.sources[%d].api_key", i), c.RouterBackend.Discovery.Sources[i].APIKey)
+		if err != nil {
+			return err
+		}
+		c.RouterBackend.Discovery.Sources[i].APIKey = resolved
+	}
 	return nil
 }
 
@@ -1177,16 +1246,73 @@ func validateRouterBackendConfig(rb RouterBackendConfig, keyHashSecret string) e
 			return err
 		}
 	}
-	if len(rb.Models) == 0 {
+	if rb.SnapshotPollSeconds < 0 {
+		return fmt.Errorf("router_backend.snapshot_poll_s must be >= 0")
+	}
+	if len(rb.SnapshotPublicKeys) > 0 {
+		if _, err := rb.DecodeSnapshotPublicKeyring(); err != nil {
+			return err
+		}
+	}
+	if strings.TrimSpace(rb.SnapshotPath) != "" && len(rb.SnapshotPublicKeys) == 0 {
+		return fmt.Errorf("router_backend.snapshot_public_keys must be configured when router_backend.snapshot_path is set")
+	}
+	if rb.Discovery.PollSeconds < 0 {
+		return fmt.Errorf("router_backend.discovery.poll_s must be >= 0")
+	}
+	if rb.Discovery.TimeoutSeconds < 0 {
+		return fmt.Errorf("router_backend.discovery.timeout_s must be >= 0")
+	}
+	if rb.Discovery.DefaultMaxOutputTokens < 0 || rb.Discovery.DefaultMaxOutputTokens > ModelMaxOutputTokensCeiling {
+		return fmt.Errorf("router_backend.discovery.default_max_output_tokens must be in 0..%d", ModelMaxOutputTokensCeiling)
+	}
+	if rb.Discovery.DefaultContextWindow < 0 {
+		return fmt.Errorf("router_backend.discovery.default_context_window must be >= 0")
+	}
+	var rbHost string
+	if pu, err := url.Parse(strings.TrimSpace(rb.BaseURL)); err == nil {
+		rbHost = strings.ToLower(pu.Host)
+	}
+	for i, src := range rb.Discovery.Sources {
+		if err := validateRouterBackendURL(src.BaseURL, fmt.Sprintf("router_backend.discovery.sources[%d].base_url", i)); err != nil {
+			return err
+		}
+		if src.HeaderTimeoutSeconds < 0 {
+			return fmt.Errorf("router_backend.discovery.sources[%d].header_timeout_s must be >= 0", i)
+		}
+		if strings.TrimSpace(src.APIKey) == "" {
+			if su, err := url.Parse(strings.TrimSpace(src.BaseURL)); err == nil {
+				if strings.ToLower(su.Host) != rbHost {
+					return fmt.Errorf("router_backend.discovery.sources[%d].api_key must be set when base_url host %q differs from router_backend host %q", i, strings.ToLower(su.Host), rbHost)
+				}
+			}
+		}
+	}
+	if len(rb.Models) == 0 && strings.TrimSpace(rb.SnapshotPath) == "" && !rb.Discovery.Enabled {
 		return fmt.Errorf("router_backend.models must contain at least one model when router_backend.enabled is true")
 	}
-	seenIDs := make(map[string]struct{}, len(rb.Models))
-	seenNorm := make(map[string]string, len(rb.Models))
-	for i, m := range rb.Models {
+	return ValidateRouterBackendModels(rb, rb.Models)
+}
+
+// ValidateRouterBackendModels enforces the canonical model/alias/upstream
+// invariants for both YAML config loading and signed route snapshots.
+func ValidateRouterBackendModels(rb RouterBackendConfig, models []RouterBackendModelConfig) error {
+	seenIDs := make(map[string]struct{}, len(models))
+	seenNorm := make(map[string]string, len(models))
+	for i, m := range models {
 		id := strings.TrimSpace(m.ID)
 		norm := NormalizeModelKey(id)
 		if id == "" || norm == "" {
 			return fmt.Errorf("router_backend.models[%d].id must be non-empty", i)
+		}
+		if strings.EqualFold(id, "default") || norm == "default" {
+			return fmt.Errorf("router_backend.models[%d].id cannot use reserved key %q", i, "default")
+		}
+		if IsPoolModelID(id) {
+			return fmt.Errorf("router_backend.models[%d].id cannot use pool/ namespace", i)
+		}
+		if strings.ContainsAny(id, " \t\r\n") {
+			return fmt.Errorf("router_backend.models[%d].id contains invalid whitespace", i)
 		}
 		if _, dup := seenIDs[id]; dup {
 			return fmt.Errorf("router_backend.models[%d].id duplicates %q", i, id)
@@ -1265,12 +1391,12 @@ func validateRouterBackendConfig(rb RouterBackendConfig, keyHashSecret string) e
 			return fmt.Errorf("router_backend.models[%d].context_window must be > 0", i)
 		}
 	}
-	seenAliasLower := make(map[string]string, len(rb.Models))
-	for _, m := range rb.Models {
+	seenAliasLower := make(map[string]string, len(models))
+	for _, m := range models {
 		id := strings.TrimSpace(m.ID)
 		seenAliasLower[strings.ToLower(id)] = id
 	}
-	for i, m := range rb.Models {
+	for i, m := range models {
 		id := strings.TrimSpace(m.ID)
 		for j, rawAlias := range m.Aliases {
 			alias := strings.TrimSpace(rawAlias)

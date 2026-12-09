@@ -115,6 +115,9 @@ type AutotuneFeedVerification struct {
 	Version       string
 	PolicyVersion string
 	GeneratedAt   time.Time
+	ExpiresAt     time.Time
+	Sequence      int64
+	HasSequence   bool
 	VerifiedAt    time.Time
 }
 
@@ -147,11 +150,24 @@ func LoadAutotuneFeeds(cfg config.AutotuneFeedsConfig, opts ...AutotuneFeedsLoad
 	if err != nil {
 		return AutotuneFeeds{}, err
 	}
+	if err := cfg.ValidateKeyRoles(); err != nil {
+		return AutotuneFeeds{}, err
+	}
+	nowFn := loadOpts.now
+	if nowFn == nil {
+		nowFn = func() time.Time { return time.Now().UTC() }
+	}
+	now := nowFn().UTC()
 	rateCard, err := loadAutotuneFeedPair(
 		cfg.RateCardPath, cfg.RateCardSigPath, "rate_card", keyring, validateRateCardFeed,
 	)
 	if err != nil {
 		return AutotuneFeeds{}, err
+	}
+	if rateCard.enabled() {
+		if err := verifyAutotuneFeedRoleAndFreshness(cfg, "rate_card", config.AutotuneKeyRolePricing, rateCard.verification, now, loadOpts.previousFeeds, func(p AutotuneFeeds) AutotuneFeedVerification { return p.RateCardVerification }); err != nil {
+			return AutotuneFeeds{}, err
+		}
 	}
 	demand, err := loadAutotuneFeedPair(
 		cfg.DemandRankPath, cfg.DemandRankSigPath, "demand_rank", keyring, validateDemandRankFeed,
@@ -159,11 +175,19 @@ func LoadAutotuneFeeds(cfg config.AutotuneFeedsConfig, opts ...AutotuneFeedsLoad
 	if err != nil {
 		return AutotuneFeeds{}, err
 	}
+	if demand.enabled() {
+		if err := verifyAutotuneFeedRoleAndFreshness(cfg, "demand_rank", config.AutotuneKeyRoleDemand, demand.verification, now, loadOpts.previousFeeds, func(p AutotuneFeeds) AutotuneFeedVerification { return p.DemandRankVerification }); err != nil {
+			return AutotuneFeeds{}, err
+		}
+	}
 	candidates, err := loadAutotuneFeedPair(
 		cfg.AutotuneCandidatesPath, cfg.AutotuneCandidatesSigPath, "autotune_candidates", keyring, validateCandidateCatalogFeed,
 	)
 	if err != nil {
 		return AutotuneFeeds{}, err
+	}
+	if candidates.enabled() && !cfg.KeyHasRole(candidates.verification.KeyID, config.AutotuneKeyRoleCatalog) {
+		return AutotuneFeeds{}, fmt.Errorf("autotune.autotune_candidates signer key_id %q lacks required role %q", candidates.verification.KeyID, config.AutotuneKeyRoleCatalog)
 	}
 	artifacts, err := loadAutotuneFeedPair(
 		cfg.CatalogArtifactsPath, cfg.CatalogArtifactsSigPath, "catalog_artifacts", keyring, validateCatalogArtifactsFeed,
@@ -171,11 +195,17 @@ func LoadAutotuneFeeds(cfg config.AutotuneFeedsConfig, opts ...AutotuneFeedsLoad
 	if err != nil {
 		return AutotuneFeeds{}, err
 	}
+	if artifacts.enabled() && !cfg.KeyHasRole(artifacts.verification.KeyID, config.AutotuneKeyRoleCatalog) {
+		return AutotuneFeeds{}, fmt.Errorf("autotune.catalog_artifacts signer key_id %q lacks required role %q", artifacts.verification.KeyID, config.AutotuneKeyRoleCatalog)
+	}
 	cbPolicy, err := loadAutotuneFeedPair(
 		cfg.ContinuousBatchingPolicyPath, cfg.ContinuousBatchingPolicySigPath, "continuous_batching_policy", keyring, validateContinuousBatchingPolicyFeed,
 	)
 	if err != nil {
 		return AutotuneFeeds{}, err
+	}
+	if cbPolicy.enabled() && !cfg.KeyHasRole(cbPolicy.verification.KeyID, config.AutotuneKeyRoleCatalog) {
+		return AutotuneFeeds{}, fmt.Errorf("autotune.continuous_batching_policy signer key_id %q lacks required role %q", cbPolicy.verification.KeyID, config.AutotuneKeyRoleCatalog)
 	}
 	enabledCount := 0
 	for _, feed := range []loadedAutotuneFeed{rateCard, demand, candidates} {
@@ -191,43 +221,6 @@ func LoadAutotuneFeeds(cfg config.AutotuneFeedsConfig, opts ...AutotuneFeedsLoad
 	}
 	if cbPolicy.enabled() && enabledCount != 3 {
 		return AutotuneFeeds{}, fmt.Errorf("autotune feed set incomplete: continuous_batching_policy requires the rate_card, demand_rank, and autotune_candidates feeds of the same release")
-	}
-	if enabledCount == 3 {
-		if demand.verification.Version != candidates.verification.Version {
-			return AutotuneFeeds{}, fmt.Errorf(
-				"autotune feed release mismatch: demand_rank version %q != autotune_candidates version %q",
-				demand.verification.Version,
-				candidates.verification.Version,
-			)
-		}
-		if demand.verification.PolicyVersion != candidates.verification.PolicyVersion {
-			return AutotuneFeeds{}, fmt.Errorf(
-				"autotune feed release mismatch: demand_rank policy_version %q != autotune_candidates policy_version %q",
-				demand.verification.PolicyVersion,
-				candidates.verification.PolicyVersion,
-			)
-		}
-		if !demand.verification.GeneratedAt.Equal(candidates.verification.GeneratedAt) {
-			return AutotuneFeeds{}, fmt.Errorf(
-				"autotune feed release mismatch: demand_rank generated_at %q != autotune_candidates generated_at %q",
-				demand.verification.GeneratedAt.Format(time.RFC3339),
-				candidates.verification.GeneratedAt.Format(time.RFC3339),
-			)
-		}
-		if rateCard.verification.PolicyVersion != candidates.verification.PolicyVersion {
-			return AutotuneFeeds{}, fmt.Errorf(
-				"autotune feed release mismatch: rate_card policy_version %q != autotune_candidates policy_version %q",
-				rateCard.verification.PolicyVersion,
-				candidates.verification.PolicyVersion,
-			)
-		}
-		if !rateCard.verification.GeneratedAt.Equal(candidates.verification.GeneratedAt) {
-			return AutotuneFeeds{}, fmt.Errorf(
-				"autotune feed release mismatch: rate_card generated_at %q != autotune_candidates generated_at %q",
-				rateCard.verification.GeneratedAt.Format(time.RFC3339),
-				candidates.verification.GeneratedAt.Format(time.RFC3339),
-			)
-		}
 	}
 	if artifacts.enabled() {
 		if err := bindCatalogArtifactsFeed(artifacts, candidates); err != nil {
@@ -263,7 +256,7 @@ func LoadAutotuneFeeds(cfg config.AutotuneFeedsConfig, opts ...AutotuneFeedsLoad
 		// candidate catalog signer.
 		served = append(served, servedReleaseFeed{name: "native-mtp-admission.json", body: nativeMTP.AdmissionJSON, signer: candidates.verification.KeyID})
 	}
-	manifestJSON, manifestSig, err := loadReleaseManifest(cfg, keyring, candidates, served)
+	manifestJSON, manifestSig, manifestSchema, err := loadReleaseManifest(cfg, keyring, candidates, served)
 	if err != nil {
 		var rejected *ReleaseManifestError
 		if !loadOpts.dropRejectedReleaseManifest || !errors.As(err, &rejected) {
@@ -272,7 +265,49 @@ func LoadAutotuneFeeds(cfg config.AutotuneFeedsConfig, opts ...AutotuneFeedsLoad
 		if loadOpts.onDroppedReleaseManifest != nil {
 			loadOpts.onDroppedReleaseManifest(rejected)
 		}
-		manifestJSON, manifestSig = nil, nil
+		manifestJSON, manifestSig, manifestSchema = nil, nil, ""
+	}
+	// In legacy v1 (or manifest-less) releases, rate_card and demand_rank are
+	// co-stamped with autotune_candidates. In decoupled v2 releases
+	// (macprovider.autotune-release.v2, issue #70), rate_card and demand_rank
+	// rotate independently under scoped pricing/demand keys with optional
+	// expires_at and monotonic sequence enforcement.
+	if enabledCount == 3 && manifestSchema != releaseManifestSchemaV2 {
+		if demand.verification.Version != candidates.verification.Version {
+			return AutotuneFeeds{}, fmt.Errorf(
+				"autotune feed release mismatch: demand_rank version %q != autotune_candidates version %q",
+				demand.verification.Version,
+				candidates.verification.Version,
+			)
+		}
+		if demand.verification.PolicyVersion != candidates.verification.PolicyVersion {
+			return AutotuneFeeds{}, fmt.Errorf(
+				"autotune feed release mismatch: demand_rank policy_version %q != autotune_candidates policy_version %q",
+				demand.verification.PolicyVersion,
+				candidates.verification.PolicyVersion,
+			)
+		}
+		if !demand.verification.GeneratedAt.Equal(candidates.verification.GeneratedAt) {
+			return AutotuneFeeds{}, fmt.Errorf(
+				"autotune feed release mismatch: demand_rank generated_at %q != autotune_candidates generated_at %q",
+				demand.verification.GeneratedAt.Format(time.RFC3339),
+				candidates.verification.GeneratedAt.Format(time.RFC3339),
+			)
+		}
+		if rateCard.verification.PolicyVersion != candidates.verification.PolicyVersion {
+			return AutotuneFeeds{}, fmt.Errorf(
+				"autotune feed release mismatch: rate_card policy_version %q != autotune_candidates policy_version %q",
+				rateCard.verification.PolicyVersion,
+				candidates.verification.PolicyVersion,
+			)
+		}
+		if !rateCard.verification.GeneratedAt.Equal(candidates.verification.GeneratedAt) {
+			return AutotuneFeeds{}, fmt.Errorf(
+				"autotune feed release mismatch: rate_card generated_at %q != autotune_candidates generated_at %q",
+				rateCard.verification.GeneratedAt.Format(time.RFC3339),
+				candidates.verification.GeneratedAt.Format(time.RFC3339),
+			)
+		}
 	}
 	return AutotuneFeeds{
 		NativeMTP:                            nativeMTP,
@@ -501,6 +536,56 @@ type feedRelease struct {
 	version       string
 	policyVersion string
 	generatedAt   time.Time
+	expiresAt     time.Time
+	sequence      int64
+	hasSequence   bool
+}
+
+func verifyAutotuneFeedRoleAndFreshness(
+	cfg config.AutotuneFeedsConfig,
+	label, requiredRole string,
+	v AutotuneFeedVerification,
+	now time.Time,
+	prev *AutotuneFeeds,
+	prevSelect func(AutotuneFeeds) AutotuneFeedVerification,
+) error {
+	if !cfg.KeyHasRole(v.KeyID, requiredRole) {
+		return fmt.Errorf("autotune.%s signer key_id %q lacks required role %q", label, v.KeyID, requiredRole)
+	}
+	if !v.ExpiresAt.IsZero() && now.After(v.ExpiresAt) {
+		return fmt.Errorf("autotune.%s expired at %s", label, v.ExpiresAt.Format(time.RFC3339))
+	}
+	if prev != nil && prevSelect != nil {
+		pv := prevSelect(*prev)
+		if pv.HasSequence && (!v.HasSequence || v.Sequence < pv.Sequence) {
+			return fmt.Errorf("autotune.%s sequence rollback rejected: got %d (present=%v) < active %d", label, v.Sequence, v.HasSequence, pv.Sequence)
+		}
+	}
+	return nil
+}
+
+func parseOptionalFeedEnvelopeFreshness(generatedAt time.Time, expiresAtRaw string, sequence *int64) (time.Time, int64, bool, error) {
+	var expiresAt time.Time
+	if strings.TrimSpace(expiresAtRaw) != "" {
+		if strings.TrimSpace(expiresAtRaw) != expiresAtRaw {
+			return time.Time{}, 0, false, fmt.Errorf("expires_at must be a trimmed RFC3339 timestamp")
+		}
+		parsed, err := time.Parse(time.RFC3339, expiresAtRaw)
+		if err != nil {
+			return time.Time{}, 0, false, fmt.Errorf("expires_at must be RFC3339: %w", err)
+		}
+		expiresAt = parsed.UTC()
+		if !expiresAt.After(generatedAt) {
+			return time.Time{}, 0, false, fmt.Errorf("expires_at %s must be after generated_at %s", expiresAt.Format(time.RFC3339), generatedAt.Format(time.RFC3339))
+		}
+	}
+	if sequence != nil {
+		if *sequence < 0 {
+			return time.Time{}, 0, false, fmt.Errorf("sequence must be >= 0")
+		}
+		return expiresAt, *sequence, true, nil
+	}
+	return expiresAt, 0, false, nil
 }
 
 type feedValidator func([]byte, string) (feedRelease, error)
@@ -569,6 +654,9 @@ func loadAutotuneFeedPair(
 			Version:       release.version,
 			PolicyVersion: release.policyVersion,
 			GeneratedAt:   release.generatedAt,
+			ExpiresAt:     release.expiresAt,
+			Sequence:      release.sequence,
+			HasSequence:   release.hasSequence,
 			VerifiedAt:    time.Now().UTC(),
 		},
 	}, nil
@@ -605,6 +693,8 @@ type demandRankFeed struct {
 	Version             string                   `json:"version"`
 	PolicyVersion       string                   `json:"policy_version"`
 	GeneratedAt         string                   `json:"generated_at"`
+	ExpiresAt           string                   `json:"expires_at,omitempty"`
+	Sequence            *int64                   `json:"sequence,omitempty"`
 	Source              string                   `json:"source"`
 	ColdStartFloor      *float64                 `json:"cold_start_floor"`
 	DiversificationBand *float64                 `json:"diversification_band"`
@@ -644,6 +734,8 @@ type rateCardFeed struct {
 	Version              string                     `json:"version"`
 	PolicyVersion        string                     `json:"policy_version"`
 	GeneratedAt          string                     `json:"generated_at"`
+	ExpiresAt            string                     `json:"expires_at,omitempty"`
+	Sequence             *int64                     `json:"sequence,omitempty"`
 	USDPerMillionCredits *float64                   `json:"usd_per_million_credits"`
 	Rows                 map[string]rateCardFeedRow `json:"rows"`
 }
@@ -665,6 +757,13 @@ func validateRateCardFeed(raw []byte, _ string) (feedRelease, error) {
 	if err != nil {
 		return feedRelease{}, err
 	}
+	expiresAt, seq, hasSeq, err := parseOptionalFeedEnvelopeFreshness(release.generatedAt, feed.ExpiresAt, feed.Sequence)
+	if err != nil {
+		return feedRelease{}, err
+	}
+	release.expiresAt = expiresAt
+	release.sequence = seq
+	release.hasSequence = hasSeq
 	if feed.USDPerMillionCredits == nil || math.IsNaN(*feed.USDPerMillionCredits) || math.IsInf(*feed.USDPerMillionCredits, 0) || *feed.USDPerMillionCredits < 0 {
 		return feedRelease{}, fmt.Errorf("usd_per_million_credits must be finite and >= 0")
 	}
@@ -729,6 +828,13 @@ func validateDemandRankFeed(raw []byte, _ string) (feedRelease, error) {
 	if err != nil {
 		return feedRelease{}, err
 	}
+	expiresAt, seq, hasSeq, err := parseOptionalFeedEnvelopeFreshness(release.generatedAt, feed.ExpiresAt, feed.Sequence)
+	if err != nil {
+		return feedRelease{}, err
+	}
+	release.expiresAt = expiresAt
+	release.sequence = seq
+	release.hasSequence = hasSeq
 	if feed.ColdStartFloor == nil || *feed.ColdStartFloor != 0.15 {
 		return feedRelease{}, fmt.Errorf("cold_start_floor must equal 0.15")
 	}

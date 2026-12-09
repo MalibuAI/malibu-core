@@ -540,6 +540,12 @@ type AutotuneFeedsConfig struct {
 	EnforceProviderAdmission        bool              `yaml:"enforce_provider_admission"`
 	ProviderAdmissionBridgeDeadline string            `yaml:"provider_admission_bridge_deadline"`
 	PublicKeys                      map[string]string `yaml:"public_keys"`
+	// KeyRoles optionally scopes each key_id in PublicKeys to a subset of
+	// signing roles ("catalog", "pricing", "demand", "all") per issue #70.
+	// Empty/omitted preserves legacy v1 behavior where every PublicKeys entry
+	// can sign all feeds. When non-empty, keys not listed in KeyRoles have no
+	// signing authority (fail closed).
+	KeyRoles map[string][]string `yaml:"key_roles,omitempty"`
 	// PreviousTargetPath is never read from YAML. Empty keeps the deployed
 	// layout: `<root>/.previous-target`, root being two levels above the
 	// candidate feed. The offline release validator sets it to point the
@@ -567,6 +573,61 @@ func (c AutotuneFeedsConfig) ProviderAdmissionBridgeDeadlineTime() (time.Time, e
 		return time.Time{}, fmt.Errorf("autotune.provider_admission_bridge_deadline must be RFC3339: %w", err)
 	}
 	return deadline.UTC(), nil
+}
+
+const (
+	AutotuneKeyRoleCatalog = "catalog"
+	AutotuneKeyRolePricing = "pricing"
+	AutotuneKeyRoleDemand  = "demand"
+	AutotuneKeyRoleAll     = "all"
+)
+
+// ValidateKeyRoles validates autotune.key_roles against autotune.public_keys
+// and the closed role set {"catalog", "pricing", "demand", "all"}.
+func (c AutotuneFeedsConfig) ValidateKeyRoles() error {
+	if len(c.KeyRoles) == 0 {
+		return nil
+	}
+	keyIDs := make([]string, 0, len(c.KeyRoles))
+	for k := range c.KeyRoles {
+		keyIDs = append(keyIDs, k)
+	}
+	sort.Strings(keyIDs)
+	for _, keyID := range keyIDs {
+		if _, exists := c.PublicKeys[keyID]; !exists {
+			return fmt.Errorf("autotune.key_roles.%s references unknown key_id not in autotune.public_keys", keyID)
+		}
+		roles := c.KeyRoles[keyID]
+		if len(roles) == 0 {
+			return fmt.Errorf("autotune.key_roles.%s must declare at least one role", keyID)
+		}
+		for _, role := range roles {
+			switch role {
+			case AutotuneKeyRoleCatalog, AutotuneKeyRolePricing, AutotuneKeyRoleDemand, AutotuneKeyRoleAll:
+			default:
+				return fmt.Errorf("autotune.key_roles.%s contains unsupported role %q", keyID, role)
+			}
+		}
+	}
+	return nil
+}
+
+// KeyHasRole reports whether keyID is authorized to sign feeds requiring role.
+// When KeyRoles is empty, any key present in PublicKeys is allowed (v1 compat).
+// When KeyRoles is populated, keyID must explicitly hold role or "all".
+func (c AutotuneFeedsConfig) KeyHasRole(keyID, role string) bool {
+	if _, ok := c.PublicKeys[keyID]; !ok {
+		return false
+	}
+	if len(c.KeyRoles) == 0 {
+		return true
+	}
+	for _, granted := range c.KeyRoles[keyID] {
+		if granted == AutotuneKeyRoleAll || granted == role {
+			return true
+		}
+	}
+	return false
 }
 
 // DecodePublicKeyring validates and decodes the configured key-ID-to-Ed25519
@@ -4352,6 +4413,9 @@ func (c Config) validateAutotuneFeeds() error {
 	}
 	if configured && len(keyring) == 0 {
 		return fmt.Errorf("autotune.public_keys must contain at least one Ed25519 public key when a feed is configured")
+	}
+	if err := a.ValidateKeyRoles(); err != nil {
+		return err
 	}
 	return nil
 }

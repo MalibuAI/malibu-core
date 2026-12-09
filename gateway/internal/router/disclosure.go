@@ -3,6 +3,7 @@ package router
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -480,7 +481,13 @@ func (s *Server) coordinatorRoutingMetadataFresh(ctx context.Context) (coordinat
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		return metadata, false
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&metadata); err != nil {
+	const maxInternalRoutingBytes = 1 << 20
+	rawMeta, readErr := io.ReadAll(io.LimitReader(resp.Body, maxInternalRoutingBytes+1))
+	if readErr != nil || int64(len(rawMeta)) > maxInternalRoutingBytes {
+		slog.Warn("coordinator routing metadata read failed")
+		return metadata, false
+	}
+	if err := json.Unmarshal(rawMeta, &metadata); err != nil {
 		slog.Warn("coordinator routing metadata decode failed", "error", err.Error())
 		return metadata, false
 	}
@@ -572,16 +579,31 @@ func (s *Server) makeTier1DisclosureForModels(body map[string]any, ctxs ...conte
 }
 
 func (s *Server) tier1DisclosureForModels(body map[string]any, ctxs ...context.Context) (tier1Disclosure, bool) {
-	disclosure := s.makeTier1Disclosure(ctxs...)
-	bodyActive, state, verified, uncatalogued := tier2ModelHashState(body)
-	bodyMetadataActive := tier2BodyMetadataActive(body)
-	phase := any(1)
 	ctx := context.Background()
 	if len(ctxs) > 0 && ctxs[0] != nil {
 		ctx = ctxs[0]
 	}
+	return s.tier1DisclosureForModelsWithFreshness(body, ctx, true)
+}
+
+func (s *Server) tier1DisclosureForModelsWithFreshness(body map[string]any, ctx context.Context, preferFresh bool) (tier1Disclosure, bool) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	disclosure := s.makeTier1Disclosure(ctx)
+	bodyActive, state, verified, uncatalogued := tier2ModelHashState(body)
+	bodyMetadataActive := tier2BodyMetadataActive(body)
+	phase := any(1)
 	s.applyRelayBlindModelsDisclosure(ctx, body, &disclosure)
-	metadata, ok := s.coordinatorRoutingMetadataFresh(ctx)
+	var (
+		metadata coordinatorRoutingMetadata
+		ok       bool
+	)
+	if preferFresh {
+		metadata, ok = s.coordinatorRoutingMetadataFresh(ctx)
+	} else {
+		metadata, ok = s.coordinatorRoutingMetadata(ctx)
+	}
 	if !ok {
 		if bodyActive {
 			phase = 1

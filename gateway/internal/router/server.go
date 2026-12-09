@@ -8,7 +8,9 @@ import (
 	"errors"
 	"expvar"
 	"fmt"
+	"io"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -108,6 +110,23 @@ type Server struct {
 	prepaidZeroProbe   map[string]time.Time
 	rateCardDerivedMu  sync.Mutex
 	rateCardDerived    *publicRateCardDerivedCache
+
+	publicModelsMu         sync.Mutex
+	publicModelsPayload    []byte
+	publicModelsExpiresAt  time.Time
+	publicModelsSnapshotV  int64
+	publicModelsEHBPEnable bool
+	publicModelsFlight     *publicModelsFlight
+}
+
+type publicModelsFlight struct {
+	done      chan struct{}
+	payload   []byte
+	status    int
+	errType   string
+	errCode   string
+	errMsg    string
+	cancelled bool
 }
 
 // readStore returns the read-only view of the database. M2-4: this
@@ -467,19 +486,66 @@ func addVaryHeaders(h http.Header, names ...string) {
 	}
 }
 
+const (
+	maxModelsUpstreamBytes = 4 << 20
+	publicModelsCacheTTL   = 5 * time.Second
+)
+
+func (s *Server) coordinatorModelsTimeout() time.Duration {
+	if t := s.cfg.CoordinatorTimeout(); t > 0 && t < publicUpstreamTimeout {
+		return t
+	}
+	return publicUpstreamTimeout
+}
+
+func (s *Server) currentRouterSnapshotVersion() int64 {
+	if st := s.routerBackend.currentState(); st != nil {
+		return st.snapshotVersion
+	}
+	return 0
+}
+
+func (s *Server) cachedPublicModelsLocked(now time.Time) ([]byte, bool) {
+	if len(s.publicModelsPayload) == 0 || !now.Before(s.publicModelsExpiresAt) {
+		return nil, false
+	}
+	if s.publicModelsSnapshotV != s.currentRouterSnapshotVersion() || s.publicModelsEHBPEnable != s.cfg.Features.EHBP.Enabled {
+		return nil, false
+	}
+	return s.publicModelsPayload, true
+}
+
+func writeJSONRawBytes(w http.ResponseWriter, status int, payload []byte) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_, _ = w.Write(payload)
+}
+
 func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	start := s.now()
+	setNoStoreHeaders(w.Header())
+	addVaryHeaders(w.Header(),
+		"Origin",
+		"Authorization",
+		"X-Demo-Token",
+		"X-Api-Key",
+		poolSelectHeader,
+		"X-MacProvider-Session-Signature",
+		"X-MacProvider-Session-Timestamp",
+		"Cookie",
+	)
 	if r.Method != http.MethodGet {
 		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
 		return
 	}
-	var authn authResult
-	if hasModelsCredentialOrSelectorHeaders(r) {
-		var ok bool
-		authn, ok = s.authenticateAny(w, r)
-		if !ok {
-			return
-		}
+	hasCredentialsOrSelectors := hasModelsCredentialOrSelectorHeaders(r)
+	if !hasCredentialsOrSelectors {
+		s.servePublicModels(w, r, start)
+		return
+	}
+	authn, ok := s.authenticateAny(w, r)
+	if !ok {
+		return
 	}
 	if authn.WalletSession != nil {
 		s.setWalletSessionHeaders(w.Header())
@@ -489,38 +555,127 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 		if _, ok := s.requireWalletSessionSignature(w, r, "/v1/models", nil); !ok {
 			return
 		}
+	}
+	// SPEC-006-R018 (#1816): resolve pool selection unconditionally across all
+	// header values and before wallet-session replay consumption so multi-header
+	// selectors cannot bypass validation or burn replay slots on 503.
+	accountID := ""
+	if authn.Bearer != nil {
+		accountID = authn.Bearer.AccountID
+	}
+	poolID, poolErr := s.resolvePoolSelection(r.Context(), r.Header, accountID, !authn.Demo && authn.WalletSession == nil && accountID != "")
+	if poolErr != nil {
+		s.enforcePoolRejectionTimingFloor(start)
+		writeError(w, poolErr.status, poolErr.typ, poolErr.code, poolErr.message)
+		return
+	}
+	if authn.WalletSession != nil {
 		if !s.admitWalletSessionMetadata(w, r, authn.WalletSession, "/v1/models") {
 			return
 		}
 	}
-	// SPEC-006-R018 (#1816): a pool selection asks for the pool view, which
-	// lists that pool's signed pool models. It is authorized exactly like a
-	// chat pool selection (API-key credentials only), and every denial is the
-	// generic pool_unavailable.
-	poolID, poolAccountID := "", ""
-	if strings.TrimSpace(r.Header.Get(poolSelectHeader)) != "" {
-		accountID := ""
-		if authn.Bearer != nil {
-			accountID = authn.Bearer.AccountID
+	poolAccountID := ""
+	if poolID != "" {
+		poolAccountID = accountID
+	}
+	payload, errStatus, errType, errCode, errMsg := s.buildModelsPayload(r.Context(), requestID(r), r, authn, poolID, poolAccountID, true)
+	if errStatus != 0 {
+		writeError(w, errStatus, errType, errCode, errMsg)
+		return
+	}
+	writeJSONRawBytes(w, http.StatusOK, payload)
+}
+
+func (s *Server) servePublicModels(w http.ResponseWriter, r *http.Request, start time.Time) {
+	if s.publicStatsLimits != nil {
+		ip := s.clientIP(r)
+		if ip == "" {
+			ip = "unknown"
 		}
-		resolved, poolErr := s.resolvePoolSelection(r.Context(), r.Header, accountID, !authn.Demo && authn.WalletSession == nil && accountID != "")
-		if poolErr != nil {
-			s.enforcePoolRejectionTimingFloor(start)
-			writeError(w, poolErr.status, poolErr.typ, poolErr.code, poolErr.message)
+		decision := s.publicStatsLimits.allow(ip+"|/v1/models", start)
+		if !decision.Admitted {
+			w.Header().Set("Retry-After", strconv.Itoa(decision.RetryAfterSeconds))
+			writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "rate_limited", "Too many models discovery requests")
 			return
 		}
-		poolID, poolAccountID = resolved, accountID
 	}
-	upReq, err := http.NewRequestWithContext(r.Context(), http.MethodGet, strings.TrimRight(s.coordinatorBuyerURL(), "/")+"/v1/models", nil)
-	if err != nil {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "coordinator_unavailable", "Coordinator unavailable")
+	s.publicModelsMu.Lock()
+	if cached, ok := s.cachedPublicModelsLocked(start); ok {
+		s.publicModelsMu.Unlock()
+		writeJSONRawBytes(w, http.StatusOK, cached)
 		return
+	}
+	if flight := s.publicModelsFlight; flight != nil {
+		s.publicModelsMu.Unlock()
+		select {
+		case <-flight.done:
+			if flight.cancelled {
+				s.servePublicModelsUncached(w, r)
+				return
+			}
+			if flight.status != 0 {
+				writeError(w, flight.status, flight.errType, flight.errCode, flight.errMsg)
+				return
+			}
+			writeJSONRawBytes(w, http.StatusOK, flight.payload)
+		case <-r.Context().Done():
+		}
+		return
+	}
+	flight := &publicModelsFlight{done: make(chan struct{})}
+	s.publicModelsFlight = flight
+	s.publicModelsMu.Unlock()
+
+	payload, errStatus, errType, errCode, errMsg := s.buildModelsPayload(r.Context(), requestID(r), r, authResult{}, "", "", false)
+	cancelled := r.Context().Err() != nil && errStatus == http.StatusServiceUnavailable
+
+	s.publicModelsMu.Lock()
+	if errStatus == 0 {
+		copied := append([]byte(nil), payload...)
+		s.publicModelsPayload = copied
+		s.publicModelsExpiresAt = s.now().Add(publicModelsCacheTTL)
+		s.publicModelsSnapshotV = s.currentRouterSnapshotVersion()
+		s.publicModelsEHBPEnable = s.cfg.Features.EHBP.Enabled
+		flight.payload = copied
+	} else {
+		flight.status = errStatus
+		flight.errType = errType
+		flight.errCode = errCode
+		flight.errMsg = errMsg
+		flight.cancelled = cancelled
+	}
+	s.publicModelsFlight = nil
+	close(flight.done)
+	s.publicModelsMu.Unlock()
+
+	if errStatus != 0 {
+		writeError(w, errStatus, errType, errCode, errMsg)
+		return
+	}
+	writeJSONRawBytes(w, http.StatusOK, payload)
+}
+
+func (s *Server) servePublicModelsUncached(w http.ResponseWriter, r *http.Request) {
+	payload, errStatus, errType, errCode, errMsg := s.buildModelsPayload(r.Context(), requestID(r), r, authResult{}, "", "", false)
+	if errStatus != 0 {
+		writeError(w, errStatus, errType, errCode, errMsg)
+		return
+	}
+	writeJSONRawBytes(w, http.StatusOK, payload)
+}
+
+func (s *Server) buildModelsPayload(ctx context.Context, reqID string, r *http.Request, authn authResult, poolID, poolAccountID string, preferFreshMeta bool) ([]byte, int, string, string, string) {
+	reqCtx, cancel := context.WithTimeout(ctx, s.coordinatorModelsTimeout())
+	defer cancel()
+	upReq, err := http.NewRequestWithContext(reqCtx, http.MethodGet, strings.TrimRight(s.coordinatorBuyerURL(), "/")+"/v1/models", nil)
+	if err != nil {
+		return nil, http.StatusServiceUnavailable, "service_unavailable", "coordinator_unavailable", "Coordinator unavailable"
 	}
 	// SPEC-006 v0.X R-G3 / SPEC-002 v1.4.2 R-2: gateway forwards the
 	// buyer-visible request id verbatim so the coordinator's
 	// request_log.external_request_id matches the gateway's
 	// usage_events.request_id on a per-request basis.
-	upReq.Header.Set("X-Request-ID", requestID(r))
+	upReq.Header.Set("X-Request-ID", reqID)
 	if poolID != "" {
 		s.setCoordinatorChatContext(upReq.Header, r, poolAccountID)
 		advertiseCapacityShed429(upReq.Header)
@@ -528,18 +683,20 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	}
 	resp, err := s.client.Do(upReq)
 	if err != nil {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "coordinator_unavailable", "Coordinator unavailable")
-		return
+		return nil, http.StatusServiceUnavailable, "service_unavailable", "coordinator_unavailable", "Coordinator unavailable"
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		writeError(w, http.StatusBadGateway, "api_error", "coordinator_models_error", "Coordinator models error")
-		return
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return nil, http.StatusBadGateway, "api_error", "coordinator_models_error", "Coordinator models error"
+	}
+	rawBody, err := io.ReadAll(io.LimitReader(resp.Body, maxModelsUpstreamBytes+1))
+	if err != nil || int64(len(rawBody)) > maxModelsUpstreamBytes {
+		return nil, http.StatusBadGateway, "api_error", "coordinator_models_error", "Coordinator models error"
 	}
 	var body map[string]any
-	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
-		writeError(w, http.StatusBadGateway, "api_error", "coordinator_models_error", "Coordinator models error")
-		return
+	if err := json.Unmarshal(rawBody, &body); err != nil || body == nil {
+		return nil, http.StatusBadGateway, "api_error", "coordinator_models_error", "Coordinator models error"
 	}
 	sanitizeModelsResponse(body, poolID)
 	annotateModelOutputLimits(body, s.cfg.Limits, authn.Demo)
@@ -551,25 +708,29 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	// must not advertise capabilities.ehbp=false.
 	stripModelsEHBPCapability(body, s.cfg.Features.EHBP.Enabled)
 	normalizeModelsResponse(body)
-	disclosure, ok := s.tier1DisclosureForModels(body, r.Context())
-	if !ok {
-		writeError(w, http.StatusBadGateway, "api_error", "tier2_metadata_unavailable", "Coordinator Tier-2 metadata unavailable")
-		return
-	}
-	body["tier1_disclosure"] = disclosure
 	if authn.WalletSession != nil {
 		filterModelsForWalletSession(body, walletModelAllowlist(authn.WalletSession.Session))
 	}
+	disclosure, ok := s.tier1DisclosureForModelsWithFreshness(body, reqCtx, preferFreshMeta)
+	if !ok {
+		return nil, http.StatusBadGateway, "api_error", "tier2_metadata_unavailable", "Coordinator Tier-2 metadata unavailable"
+	}
+	body["tier1_disclosure"] = disclosure
 	body["onboarding"] = modelsOnboardingMetadata()
-	copyCleanHeadersWithoutPoolModelDisclosure(w.Header(), resp.Header)
-	addVaryHeaders(w.Header(), "Authorization", "X-Demo-Token", "X-Api-Key", poolSelectHeader)
-	writeJSON(w, http.StatusOK, body)
+	encoded, err := json.Marshal(body)
+	if err != nil {
+		return nil, http.StatusBadGateway, "api_error", "coordinator_models_error", "Coordinator models error"
+	}
+	return encoded, 0, "", "", ""
 }
 
 func stripModelsEHBPCapability(body map[string]any, ehbpEnabled bool) {
 	data, _ := body["data"].([]any)
 	for _, entry := range data {
-		model, _ := entry.(map[string]any)
+		model, ok := entry.(map[string]any)
+		if !ok {
+			continue
+		}
 		caps, ok := model["capabilities"].(map[string]any)
 		if !ok {
 			continue
@@ -643,14 +804,16 @@ func valueIsPositiveNumber(v any) bool {
 		return n > 0
 	case int64:
 		return n > 0
-	case float64:
+	case uint64:
 		return n > 0
+	case float64:
+		return n > 0 && !math.IsInf(n, 0) && !math.IsNaN(n)
 	case json.Number:
 		if i, err := n.Int64(); err == nil {
 			return i > 0
 		}
 		if f, err := n.Float64(); err == nil {
-			return f > 0
+			return f > 0 && !math.IsInf(f, 0) && !math.IsNaN(f)
 		}
 	}
 	return false
@@ -663,6 +826,9 @@ func sanitizeModelsResponse(body map[string]any, poolID string) {
 		} else {
 			delete(body, key)
 		}
+	}
+	if obj, ok := body["object"].(string); !ok || obj != "list" {
+		body["object"] = "list"
 	}
 	data, ok := body["data"].([]any)
 	if !ok {

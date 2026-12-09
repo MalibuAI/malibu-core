@@ -511,7 +511,7 @@ func Default() Config {
 			},
 		},
 		Quotas: QuotasConfig{
-			AccountDailyTokens:       100000,
+			AccountDailyTokens:       1_000_000,
 			DemoDailyTokensPerIP:     1000,
 			DemoSessionsPerIPPerHour: 10,
 			// Issue #375: AccountConcurrency=4 gives one runaway

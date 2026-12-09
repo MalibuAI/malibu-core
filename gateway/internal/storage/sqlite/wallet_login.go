@@ -34,7 +34,22 @@ CREATE INDEX IF NOT EXISTS idx_wallet_auth_challenges_ip ON wallet_auth_challeng
 `
 
 func (s *Store) ensureWalletAuthChallengesTable(ctx context.Context) error {
-	_, err := s.db.ExecContext(ctx, walletAuthChallengesDDL)
+	if _, err := s.db.ExecContext(ctx, walletAuthChallengesDDL); err != nil {
+		return err
+	}
+	// All signed-in accounts (including EVM/Solana wallet sign-ins) receive the
+	// default daily free token quota; keyless prepaid_* x402 accounts remain
+	// strictly prepaid.
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE accounts
+		SET quota_class = 'default'
+		WHERE quota_class = 'prepaid'
+		  AND account_id NOT LIKE 'prepaid_%'
+		  AND EXISTS (
+			  SELECT 1 FROM account_identities i
+			  WHERE i.account_id = accounts.account_id
+			    AND i.provider IN ('evm', 'solana')
+		  )`)
 	return err
 }
 
@@ -155,7 +170,7 @@ func (s *Store) LookupWalletAuthChallenge(ctx context.Context, nonceHash []byte)
 
 // CompleteWalletAuthLogin atomically consumes the challenge, checks capacity tier and per-IP signup limits
 // strictly once for new accounts inside the same IMMEDIATE transaction, creates or loads the wallet account
-// (new wallet-only accounts always start in quota_class = 'prepaid'), and issues an API key.
+// (all signed-in accounts start in quota_class = 'default' with daily free quota), and issues an API key.
 func (s *Store) CompleteWalletAuthLogin(ctx context.Context, req storage.WalletAuthLoginRequest) (storage.WalletAuthLoginResult, error) {
 	if len(req.NonceHash) == 0 || req.Chain == "" || req.WalletAddress == "" || req.AccountID == "" || req.APIKey.KeyID == "" || len(req.APIKey.KeyHash) == 0 || req.APIKey.KeyHashPrefix == "" {
 		return storage.WalletAuthLoginResult{}, errors.New("incomplete wallet auth login request")
@@ -209,6 +224,12 @@ func (s *Store) CompleteWalletAuthLogin(ctx context.Context, req storage.WalletA
 		if acct.Status == "blocked" {
 			return storage.WalletAuthLoginResult{}, storage.ErrAccountBlocked
 		}
+		if strings.EqualFold(acct.QuotaClass, "prepaid") && !strings.HasPrefix(acct.AccountID, "prepaid_") {
+			if _, err := tx.ExecContext(ctx, `UPDATE accounts SET quota_class = 'default' WHERE account_id = ?`, acct.AccountID); err != nil {
+				return storage.WalletAuthLoginResult{}, err
+			}
+			acct.QuotaClass = "default"
+		}
 	case errors.Is(err, sql.ErrNoRows):
 		tier, capErr := readCapacityTierTx(ctx, tx)
 		if capErr != nil {
@@ -254,7 +275,7 @@ func (s *Store) CompleteWalletAuthLogin(ctx context.Context, req storage.WalletA
 		acct = storage.Account{
 			AccountID:        req.AccountID,
 			Status:           "active",
-			QuotaClass:       "prepaid",
+			QuotaClass:       "default",
 			ConcurrencyClass: "default",
 			PrivacyRequired:  false,
 			CreatedAt:        nowUTC,

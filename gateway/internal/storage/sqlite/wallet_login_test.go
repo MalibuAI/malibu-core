@@ -75,7 +75,7 @@ func TestWalletAuthChallengeCapAndAtomicConsume(t *testing.T) {
 		t.Fatalf("StoreWalletAuthChallengeWithCap after expiry: %v", err)
 	}
 
-	// First login succeeds and creates a prepaid account.
+	// First login succeeds and creates a default free-quota account.
 	keyHash := sha256.Sum256([]byte("mp_wallet_key_1"))
 	res, err := store.CompleteWalletAuthLogin(ctx, storage.WalletAuthLoginRequest{
 		NonceHash:     activeHash,
@@ -99,7 +99,7 @@ func TestWalletAuthChallengeCapAndAtomicConsume(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CompleteWalletAuthLogin: %v", err)
 	}
-	if !res.Created || res.Account.AccountID != "acct_wallet_1" || res.Account.QuotaClass != "prepaid" {
+	if !res.Created || res.Account.AccountID != "acct_wallet_1" || res.Account.QuotaClass != "default" {
 		t.Fatalf("unexpected login result: %+v", res)
 	}
 
@@ -258,5 +258,93 @@ func TestWalletAuthChallengeConcurrentSingleConsume(t *testing.T) {
 	// PruneExpiredWalletAuthChallenges deletes expired challenges past the 15m grace period.
 	if pruned, err := store.PruneExpiredWalletAuthChallenges(ctx, now.Add(30*time.Minute)); err != nil || pruned != 1 {
 		t.Fatalf("PruneExpiredWalletAuthChallenges: pruned=%d err=%v, want pruned=1", pruned, err)
+	}
+}
+
+func TestWalletAuthUpgradesLegacyPrepaidWalletAccountsButKeepsKeylessPrepaid(t *testing.T) {
+	ctx := context.Background()
+	store := newTestStore(t)
+	now := fixedTime()
+
+	// Seed a legacy wallet sign-in account created with quota_class='prepaid' and a keyless prepaid_* account.
+	if err := store.CreateAccount(ctx, storage.Account{
+		AccountID:        "acct_legacy_wallet",
+		Status:           "active",
+		QuotaClass:       "prepaid",
+		ConcurrencyClass: "default",
+		CreatedAt:        now,
+	}); err != nil {
+		t.Fatalf("CreateAccount legacy wallet: %v", err)
+	}
+	if _, err := store.db.ExecContext(ctx, `
+		INSERT INTO account_identities(account_id, provider, provider_user_id, email, created_at)
+		VALUES('acct_legacy_wallet', 'solana', '9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin', '', ?)`,
+		encodeTime(now)); err != nil {
+		t.Fatalf("insert wallet identity: %v", err)
+	}
+	if err := store.CreateAccount(ctx, storage.Account{
+		AccountID:        "prepaid_keyless_1",
+		Status:           "active",
+		QuotaClass:       "prepaid",
+		ConcurrencyClass: "default",
+		CreatedAt:        now,
+	}); err != nil {
+		t.Fatalf("CreateAccount keyless prepaid: %v", err)
+	}
+
+	// Startup migration upgrades legacy wallet sign-in accounts to default, leaving prepaid_* untouched.
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+	walletAcct, err := store.LookupAccount(ctx, "acct_legacy_wallet")
+	if err != nil {
+		t.Fatalf("LookupAccount legacy wallet: %v", err)
+	}
+	if walletAcct.QuotaClass != "default" {
+		t.Fatalf("legacy wallet quota_class = %q, want default", walletAcct.QuotaClass)
+	}
+	keylessAcct, err := store.LookupAccount(ctx, "prepaid_keyless_1")
+	if err != nil {
+		t.Fatalf("LookupAccount keyless prepaid: %v", err)
+	}
+	if keylessAcct.QuotaClass != "prepaid" {
+		t.Fatalf("keyless prepaid quota_class = %q, want prepaid", keylessAcct.QuotaClass)
+	}
+
+	// Returning CompleteWalletAuthLogin also upgrades an account whose quota_class was still 'prepaid'.
+	if _, err := store.db.ExecContext(ctx, `UPDATE accounts SET quota_class = 'prepaid' WHERE account_id = 'acct_legacy_wallet'`); err != nil {
+		t.Fatalf("reset legacy quota_class: %v", err)
+	}
+	nh := walletNonceHash("legacy-upgrade")
+	if err := store.StoreWalletAuthChallengeWithCap(ctx, storage.WalletAuthChallenge{
+		NonceHash:     nh,
+		Chain:         "solana",
+		WalletAddress: "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin",
+		Domain:        "malibu.tech",
+		Message:       "siws",
+		ClientIP:      "1.2.3.4",
+		CreatedAt:     now,
+		ExpiresAt:     now.Add(5 * time.Minute),
+	}, 5, now); err != nil {
+		t.Fatalf("StoreWalletAuthChallengeWithCap: %v", err)
+	}
+	kh := sha256.Sum256([]byte("mp_legacy_upgrade"))
+	res, err := store.CompleteWalletAuthLogin(ctx, storage.WalletAuthLoginRequest{
+		NonceHash:     nh,
+		Chain:         "solana",
+		WalletAddress: "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin",
+		AccountID:     "acct_unused",
+		APIKey: storage.APIKey{
+			KeyID:         "key_legacy_upgrade",
+			KeyHash:       kh[:],
+			KeyHashPrefix: "mp_legacy",
+		},
+		Now: now.Add(time.Second),
+	})
+	if err != nil {
+		t.Fatalf("CompleteWalletAuthLogin returning: %v", err)
+	}
+	if res.Created || res.Account.AccountID != "acct_legacy_wallet" || res.Account.QuotaClass != "default" {
+		t.Fatalf("returning login did not upgrade quota_class to default: %+v", res)
 	}
 }

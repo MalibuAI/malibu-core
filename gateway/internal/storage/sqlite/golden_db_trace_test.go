@@ -127,7 +127,7 @@ func TestGoldenDBTrace_BuyerAuth(t *testing.T) {
 
 	verifyGoldenTrace(t, "buyer-auth.spec.json", trace)
 
-	// Trace 2: Wallet sign-in challenge -> prepaid zero-free-quota account creation -> single-use consumption -> revoke.
+	// Trace 2: Wallet sign-in challenge -> default free-quota account creation -> single-use consumption -> revoke.
 	walletAcctID := "acct_golden_wallet_trace"
 	nonceHash := auth.StateHash("wallet_auth:golden_nonce_1234")
 	var walletTrace []goldenTraceStep
@@ -149,7 +149,7 @@ func TestGoldenDBTrace_BuyerAuth(t *testing.T) {
 	wAfter := snapshotBuyerAuthDB(t, store, walletAcctID, nil, nonceHash)
 	walletTrace = append(walletTrace, goldenTraceStep{Action: "IssueWalletChallenge", Before: wBefore, After: wAfter})
 
-	// 2. WalletLoginCreatePrepaidAccount (and prove replay is rejected by SQLite)
+	// 2. WalletLoginCreateAccount (and prove replay is rejected by SQLite)
 	wBefore = wAfter
 	wk1 := oauthHandoffTestKey("golden_w1")
 	res, err := store.CompleteWalletAuthLogin(ctx, storage.WalletAuthLoginRequest{
@@ -163,8 +163,8 @@ func TestGoldenDBTrace_BuyerAuth(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CompleteWalletAuthLogin: %v", err)
 	}
-	if res.Account.QuotaClass != "prepaid" {
-		t.Fatalf("wallet login quota_class = %q, want prepaid", res.Account.QuotaClass)
+	if res.Account.QuotaClass != "default" {
+		t.Fatalf("wallet login quota_class = %q, want default", res.Account.QuotaClass)
 	}
 	if _, err := store.CompleteWalletAuthLogin(ctx, storage.WalletAuthLoginRequest{
 		NonceHash:     nonceHash,
@@ -177,7 +177,7 @@ func TestGoldenDBTrace_BuyerAuth(t *testing.T) {
 		t.Fatalf("expected replay CompleteWalletAuthLogin to fail")
 	}
 	wAfter = snapshotBuyerAuthDB(t, store, walletAcctID, nil, nonceHash)
-	walletTrace = append(walletTrace, goldenTraceStep{Action: "WalletLoginCreatePrepaidAccount", Before: wBefore, After: wAfter})
+	walletTrace = append(walletTrace, goldenTraceStep{Action: "WalletLoginCreateAccount", Before: wBefore, After: wAfter})
 
 	// 3. RevokeAPIKey
 	wBefore = wAfter

@@ -244,7 +244,7 @@ func (s *Server) handleWalletAuthVerify(w http.ResponseWriter, r *http.Request) 
 	}
 	quotaClass := res.Account.QuotaClass
 	if quotaClass == "" {
-		quotaClass = "prepaid"
+		quotaClass = "default"
 	}
 
 	resp := map[string]any{

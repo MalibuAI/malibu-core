@@ -134,7 +134,7 @@ func TestGoldenPath_BuyerAuth_SeededDB(t *testing.T) {
 		t.Fatalf("revoked key status=%d, want 403", status)
 	}
 
-	// 6. Solana SIWS sign-in -> zero free daily quota -> unfunded 429 refusal -> replay rejected -> Starter affiliate link ready.
+	// 6. Solana SIWS sign-in -> 1M free daily quota -> unfunded free-quota chat succeeds -> replay rejected -> Starter affiliate link ready.
 	solPub, solPriv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatalf("ed25519.GenerateKey: %v", err)
@@ -174,7 +174,7 @@ func TestGoldenPath_BuyerAuth_SeededDB(t *testing.T) {
 	if err := json.Unmarshal(body, &solLogin); err != nil {
 		t.Fatalf("decode solana verify: %v body=%s", err, string(body))
 	}
-	if !strings.HasPrefix(solLogin.APIKey, "mp_") || solLogin.DailyTokensLimit != 0 || solLogin.BillingClass != "prepaid" || solLogin.ReferralCode == "" || solLogin.ShareURL == "" {
+	if !strings.HasPrefix(solLogin.APIKey, "mp_") || solLogin.DailyTokensLimit != 1_000_000 || solLogin.BillingClass != "donation" || solLogin.ReferralCode == "" || solLogin.ShareURL == "" {
 		t.Fatalf("unexpected solana login payload: %+v body=%s", solLogin, string(body))
 	}
 
@@ -186,12 +186,12 @@ func TestGoldenPath_BuyerAuth_SeededDB(t *testing.T) {
 
 	solHdr := map[string]string{"Authorization": "Bearer " + solLogin.APIKey}
 	status, _, body = s.jsonRequest(http.MethodGet, "/v1/usage", solHdr, "")
-	if status != http.StatusOK || !strings.Contains(string(body), `"daily_tokens_limit":0`) || !strings.Contains(string(body), `"billing_class":"prepaid"`) {
+	if status != http.StatusOK || !strings.Contains(string(body), `"daily_tokens_limit":1000000`) || !strings.Contains(string(body), `"billing_class":"donation"`) {
 		t.Fatalf("wallet /v1/usage status=%d body=%s", status, string(body))
 	}
-	status, _, body = s.chatRequest(solHdr, `{"model":"llama-3.2-3b-instruct","max_tokens":16,"messages":[{"role":"user","content":"unpaid test"}]}`)
-	if status != http.StatusTooManyRequests || !strings.Contains(string(body), "quota_exhausted") {
-		t.Fatalf("unfunded wallet chat status=%d body=%s, want 429 quota_exhausted", status, string(body))
+	status, _, body = s.chatRequest(solHdr, `{"model":"llama-3.2-3b-instruct","max_tokens":16,"messages":[{"role":"user","content":"free quota wallet test"}]}`)
+	if status != http.StatusOK {
+		t.Fatalf("unfunded wallet free-quota chat status=%d body=%s, want 200", status, string(body))
 	}
 
 	// Self-referral via caller's own code fails closed.
@@ -239,7 +239,7 @@ func TestGoldenPath_BuyerAuth_SeededDB(t *testing.T) {
 		BillingClass     string `json:"billing_class"`
 	}
 	_ = json.Unmarshal(body, &evmLogin)
-	if !strings.HasPrefix(evmLogin.APIKey, "mp_") || evmLogin.DailyTokensLimit != 0 || evmLogin.BillingClass != "prepaid" {
+	if !strings.HasPrefix(evmLogin.APIKey, "mp_") || evmLogin.DailyTokensLimit != 1_000_000 || evmLogin.BillingClass != "donation" {
 		t.Fatalf("unexpected evm login response: %+v", evmLogin)
 	}
 

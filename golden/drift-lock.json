@@ -40,7 +40,7 @@
     },
     "inference-loop": {
       "spec_file": "golden/specs/inference-loop.spec.json",
-      "spec_sha256": "86d02b7c3ceff4de8858266931866e913a80c3e1e67f4b3f0db204217fb7d655",
+      "spec_sha256": "e3c7bf0eea0d68f459e2ea034c0d9ab94594731768465a1c8fc73eedad68958d",
       "broken_config": "golden/specs/inference-loop.broken.json",
       "broken_sha256": "8da9771398d2f8423cf12de46a38f1555dc3f7e76ad99d3410c08a2156d0bf75",
       "modeled_files": [
@@ -50,6 +50,7 @@
         "gateway/internal/router/chat_proxy.go",
         "gateway/internal/router/ehbp.go",
         "gateway/internal/router/router_backend.go",
+        "gateway/internal/router/router_backend_adaptive.go",
         "gateway/internal/router/router_discovery.go",
         "gateway/internal/router/router_snapshot.go",
         "gateway/internal/router/responses.go",

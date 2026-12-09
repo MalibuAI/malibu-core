@@ -118,6 +118,9 @@ type routerBackendManager struct {
 	breakerMu sync.Mutex
 	breakers  map[string]*routerBreakerState
 
+	adaptiveMu sync.Mutex
+	adaptive   map[string]*routedModelAdaptiveState
+
 	flopProofOnce sync.Once
 	flopProofCh   chan flopProofSubmission
 }
@@ -132,15 +135,20 @@ type flopProofSubmission struct {
 }
 
 type routedUpstreamTarget struct {
-	baseURL       string
-	apiKey        string
-	upstreamID    string
-	headerTimeout time.Duration
+	baseURL         string
+	apiKey          string
+	upstreamID      string
+	headerTimeout   time.Duration
+	equivalentGroup string
+	verifiedEquiv   *bool
 }
 
 type routerBreakerState struct {
-	failures  int
-	openUntil time.Time
+	failures        int
+	openUntil       time.Time
+	rateLimitStreak int
+	last429At       time.Time
+	rateLimitUntil  time.Time
 }
 
 func cloneTransportWithHeaderTimeout(d time.Duration) *http.Transport {
@@ -262,6 +270,7 @@ func newRouterBackendManager(cfg config.RouterBackendConfig, keyHashSecret strin
 		cacheSecret:            []byte(secret),
 		headerClients:          make(map[routedClientCacheKey]*http.Client),
 		breakers:               make(map[string]*routerBreakerState),
+		adaptive:               make(map[string]*routedModelAdaptiveState),
 	}
 	initial := buildRouterBackendState(
 		cfg.Models,
@@ -383,10 +392,12 @@ func (m *routerBackendManager) upstreamsFor(modelCfg config.RouterBackendModelCo
 				upstreamID = strings.TrimSpace(modelCfg.UpstreamID)
 			}
 			targets = append(targets, routedUpstreamTarget{
-				baseURL:       baseURL,
-				apiKey:        apiKey,
-				upstreamID:    upstreamID,
-				headerTimeout: resolveRoutedHeaderTimeout(u.HeaderTimeoutSeconds, modelCfg.HeaderTimeoutSeconds, m.cfg.HeaderTimeoutSeconds, defaultRoutedUpstreamHeaderTimer),
+				baseURL:         baseURL,
+				apiKey:          apiKey,
+				upstreamID:      upstreamID,
+				headerTimeout:   resolveRoutedHeaderTimeout(u.HeaderTimeoutSeconds, modelCfg.HeaderTimeoutSeconds, m.cfg.HeaderTimeoutSeconds, defaultRoutedUpstreamHeaderTimer),
+				equivalentGroup: strings.TrimSpace(u.EquivalentGroup),
+				verifiedEquiv:   u.VerifiedEquivalent,
 			})
 		}
 		if len(targets) > 0 {
@@ -468,11 +479,22 @@ func (m *routerBackendManager) allBreakersOpen(modelCfg config.RouterBackendMode
 	return true
 }
 
+func (m *routerBackendManager) allBreakersOrRateLimited(modelCfg config.RouterBackendModelConfig, now time.Time) (allBroken, allCooled bool) {
+	if m == nil {
+		return true, false
+	}
+	_, allBroken, allCooled = m.selectTargetsForAttempt(modelCfg, m.upstreamsFor(modelCfg), now)
+	return allBroken, allCooled
+}
+
 func (m *routerBackendManager) recordSuccess(endpoint string) {
 	m.breakerMu.Lock()
 	if st := m.breakers[endpoint]; st != nil {
 		st.failures = 0
 		st.openUntil = time.Time{}
+		st.rateLimitStreak = 0
+		st.last429At = time.Time{}
+		st.rateLimitUntil = time.Time{}
 	}
 	m.breakerMu.Unlock()
 }
@@ -1754,7 +1776,7 @@ func (s *Server) isRoutedSpilloverEligible(
 	if modelCfg.ContextWindow > 0 && promptEstimate > int64(modelCfg.ContextWindow) {
 		return config.RouterBackendModelConfig{}, false
 	}
-	if s.routerBackend.allBreakersOpen(modelCfg, s.now().UTC()) {
+	if allBroken, allCooled := s.routerBackend.allBreakersOrRateLimited(modelCfg, s.now().UTC()); allBroken || allCooled {
 		return config.RouterBackendModelConfig{}, false
 	}
 	if authn.Demo || authn.WalletSession != nil || s.isWholesaleAccount(subject.AccountID) {
@@ -2045,8 +2067,17 @@ func (s *Server) dispatchRoutedChat(
 		}
 	}
 	now := s.now().UTC()
-	targets := s.routerBackend.upstreamsFor(modelCfg)
-	if s.routerBackend.allBreakersOpen(modelCfg, now) {
+	rawTargets := s.routerBackend.upstreamsFor(modelCfg)
+	targets, allBroken, allCooled := s.routerBackend.selectTargetsForAttempt(modelCfg, rawTargets, now)
+	if allCooled {
+		if spillover {
+			return false
+		}
+		demand.markGatewayFailure(http.StatusTooManyRequests, "routed_backend_busy")
+		writeError(w, http.StatusTooManyRequests, "rate_limit_error", "routed_backend_busy", "Routed backend capacity temporarily saturated")
+		return true
+	}
+	if allBroken || len(targets) == 0 {
 		if spillover {
 			return false
 		}
@@ -2306,18 +2337,148 @@ func (s *Server) dispatchRoutedChat(
 	upCtx, upCancel := context.WithTimeout(r.Context(), upBudget)
 	defer upCancel()
 
+	maxStreamBytes := int64(routedMaxStreamBytes)
+	if chat.Stream {
+		if scaled := effectiveMaxTokens * 2048; scaled > maxStreamBytes {
+			maxStreamBytes = min(scaled, int64(routedMaxStreamBytesCeiling))
+		}
+	}
+	maxPreTokenChunks, maxPreTokenBytes := s.routerBackend.effectivePreTokenLimits()
+
 	var (
-		resp            *http.Response
-		endpoint        string
-		lastCloseReason = "upstream_error"
-		lastHTTPStatus  = http.StatusServiceUnavailable
-		lastErrType     = "service_unavailable"
-		lastErrCode     = "routed_backend_unavailable"
-		lastErrMsg      = "Routed backend temporarily unavailable"
-		multiUpstream   = len(targets) > 1
+		resp             *http.Response
+		endpoint         string
+		preTokenRes      *routedPreTokenProbeResult
+		attemptWallStart = time.Now()
+		lastCloseReason  = "upstream_error"
+		lastHTTPStatus   = http.StatusServiceUnavailable
+		lastErrType      = "service_unavailable"
+		lastErrCode      = "routed_backend_unavailable"
+		lastErrMsg       = "Routed backend temporarily unavailable"
+		multiUpstream    = len(targets) > 1
+		hadAnyAttempt    bool
+		allAttempts429   = true
+		skippedCooled    bool
+		startIdx         = 0
 	)
 
-	for _, target := range targets {
+	recordTargetOutcome := func(target routedUpstreamTarget, ok bool, status int, retryAfter time.Duration, elapsed time.Duration, countBreaker bool) {
+		attemptNow := s.now().UTC()
+		latMs := float64(elapsed) / float64(time.Millisecond)
+		if ok {
+			s.routerBackend.recordSuccess(target.baseURL)
+			s.routerBackend.recordAdaptiveOutcome(modelCfg, target.baseURL, true, 0, latMs, attemptNow)
+			return
+		}
+		if status == http.StatusTooManyRequests {
+			s.routerBackend.recordRateLimit(target.baseURL, attemptNow, retryAfter, countBreaker)
+			s.routerBackend.recordAdaptiveOutcome(modelCfg, target.baseURL, false, 1.25, latMs, attemptNow)
+			return
+		}
+		allAttempts429 = false
+		if countBreaker {
+			s.routerBackend.recordFailure(target.baseURL, attemptNow)
+		}
+		s.routerBackend.recordAdaptiveOutcome(modelCfg, target.baseURL, false, 1.0, latMs, attemptNow)
+	}
+
+	hasRemainingEquiv := func(idx int, cur routedUpstreamTarget) bool {
+		for j := idx + 1; j < len(targets); j++ {
+			cand := targets[j]
+			if s.routerBackend.breakerOpen(cand.baseURL, s.now().UTC()) ||
+				s.routerBackend.rateLimitCooldownOpen(cand.baseURL, s.now().UTC()) {
+				continue
+			}
+			if areTargetsModelEquivalent(modelCfg, cur, cand) {
+				return true
+			}
+		}
+		return false
+	}
+
+	// Optional equivalence-gated pre-token hedged racing when explicitly configured.
+	if chat.Stream && s.routerBackend.cfg.HedgedRacingDelayMs > 0 && len(targets) > 1 && areTargetsModelEquivalent(modelCfg, targets[0], targets[1]) {
+		ttft0 := s.routerBackend.effectiveTTFTCutoff(modelCfg, targets[0], true, promptBound)
+		ttft1 := s.routerBackend.effectiveTTFTCutoff(modelCfg, targets[1], hasRemainingEquiv(1, targets[1]), promptBound)
+		var ranHedge bool
+		win, failP, failS := s.tryHedgedStreamPair(
+			upCtx, r, rawBody, chat, modelCfg,
+			targets[0], targets[1], upstreamBody, primaryUpstreamID,
+			effectiveMaxTokens, promptBound, maxStreamBytes, subject.CacheScope, now,
+			time.Duration(s.routerBackend.cfg.HedgedRacingDelayMs)*time.Millisecond,
+			gatewayRespID, ttft0, ttft1, &ranHedge,
+		)
+		if ranHedge {
+			startIdx = 2
+			if win != nil {
+				s.routerBackend.recordTTFT(modelCfg, win.target.baseURL, promptBound, win.probe.ttft, s.now().UTC())
+				resp = win.resp
+				endpoint = win.target.baseURL
+				pr := win.probe
+				preTokenRes = &pr
+				attemptWallStart = time.Now()
+			} else {
+				if r.Context().Err() != nil {
+					closeHold(0, 0, true, "client_disconnect_after_dispatch")
+					demand.markTerminalOutcome(0, 0, "client_disconnect", true)
+					return true
+				}
+				hadAnyAttempt = true
+				for _, failed := range []*hedgedStreamOutcome{failP, failS} {
+					if failed == nil {
+						continue
+					}
+					if failed.httpStatus == http.StatusBadRequest || failed.httpStatus == http.StatusUnprocessableEntity {
+						allAttempts429 = false
+						lastCloseReason = "upstream_rejected"
+						lastHTTPStatus, lastErrType, lastErrCode, lastErrMsg = scrubRoutedUpstreamError(failed.httpStatus)
+						startIdx = len(targets)
+						break
+					}
+					if failed.httpStatus != 0 {
+						recordTargetOutcome(failed.target, false, failed.httpStatus, failed.retryAfter, failed.elapsed, true)
+						lastCloseReason = "upstream_error"
+						lastHTTPStatus = http.StatusBadGateway
+						lastErrType = "api_error"
+						lastErrCode = "routed_backend_unavailable"
+						lastErrMsg = "Routed backend temporarily unavailable"
+					} else if failed.probeErr != nil {
+						if failed.probe.isRateLimitError {
+							recordTargetOutcome(failed.target, false, http.StatusTooManyRequests, 0, failed.elapsed, true)
+							lastCloseReason = "upstream_sse_error"
+						} else {
+							recordTargetOutcome(failed.target, false, http.StatusBadGateway, 0, failed.elapsed, upCtx.Err() == nil || failed.probe.isTTFTTimeout)
+							if failed.probe.isSSEError {
+								lastCloseReason = "upstream_sse_error"
+								lastHTTPStatus = http.StatusBadGateway
+								lastErrMsg = "Routed backend temporarily unavailable"
+							} else if failed.probe.isTTFTTimeout {
+								lastCloseReason = "upstream_header_timeout"
+								lastHTTPStatus = http.StatusGatewayTimeout
+								lastErrMsg = "Routed backend request timed out"
+							} else {
+								lastCloseReason = "upstream_error"
+								lastHTTPStatus = http.StatusBadGateway
+								lastErrMsg = "Routed backend temporarily unavailable"
+							}
+						}
+						lastErrType = "api_error"
+						lastErrCode = "routed_backend_unavailable"
+					} else if failed.reqErr != nil {
+						recordTargetOutcome(failed.target, false, http.StatusBadGateway, 0, failed.elapsed, upCtx.Err() == nil)
+						lastCloseReason = "upstream_transport_error"
+						lastHTTPStatus = http.StatusBadGateway
+						lastErrType = "api_error"
+						lastErrCode = "routed_backend_unavailable"
+						lastErrMsg = "Routed backend request failed"
+					}
+				}
+			}
+		}
+	}
+
+	for i := startIdx; resp == nil && i < len(targets); i++ {
+		target := targets[i]
 		if r.Context().Err() != nil {
 			closeHold(0, 0, false, "client_disconnect_pre_dispatch")
 			demand.markTerminalOutcome(0, 0, "client_disconnect", true)
@@ -2329,9 +2490,14 @@ func (s *Server) dispatchRoutedChat(
 			lastErrType = "api_error"
 			lastErrCode = "routed_backend_unavailable"
 			lastErrMsg = "Routed backend request timed out"
+			allAttempts429 = false
 			break
 		}
 		if s.routerBackend.breakerOpen(target.baseURL, s.now().UTC()) {
+			continue
+		}
+		if s.routerBackend.rateLimitCooldownOpen(target.baseURL, s.now().UTC()) {
+			skippedCooled = true
 			continue
 		}
 
@@ -2340,6 +2506,7 @@ func (s *Server) dispatchRoutedChat(
 			attemptCacheKey := s.routerBackend.cacheKeyFor(subject.CacheScope, target.upstreamID, now)
 			rebuilt, buildErr := buildRoutedRequestPayload(rawBody, chat, modelCfg, target.upstreamID, effectiveMaxTokens, attemptCacheKey)
 			if buildErr != nil {
+				allAttempts429 = false
 				lastCloseReason = "request_build_failed"
 				lastHTTPStatus = http.StatusServiceUnavailable
 				lastErrType = "service_unavailable"
@@ -2366,6 +2533,7 @@ func (s *Server) dispatchRoutedChat(
 		upURL := target.baseURL + "/v1/chat/completions"
 		upReq, reqErr := http.NewRequestWithContext(httptrace.WithClientTrace(upCtx, trace), http.MethodPost, upURL, bytes.NewReader(attemptBody))
 		if reqErr != nil {
+			allAttempts429 = false
 			lastCloseReason = "request_build_failed"
 			lastHTTPStatus = http.StatusServiceUnavailable
 			lastErrType = "service_unavailable"
@@ -2382,6 +2550,7 @@ func (s *Server) dispatchRoutedChat(
 			upReq.Header.Set("Accept", "application/json")
 		}
 
+		attemptStart := time.Now()
 		attemptResp, doErr := attemptClient.Do(upReq)
 		if doErr != nil {
 			reqSent := wroteRequest.Load()
@@ -2394,11 +2563,16 @@ func (s *Server) dispatchRoutedChat(
 				demand.markTerminalOutcome(0, 0, "client_disconnect", true)
 				return true
 			}
+			hadAnyAttempt = true
+			elapsed := time.Since(attemptStart)
 			if errors.Is(upCtx.Err(), context.DeadlineExceeded) || isTimeoutError(doErr) {
 				// Never strike any upstream circuit breaker when the shared request deadline (upCtx)
 				// has expired; only per-upstream header/dial/TLS timeouts while upCtx is still live strike.
-				if upCtx.Err() == nil && (chat.Stream || !reqSent) {
-					s.routerBackend.recordFailure(target.baseURL, s.now().UTC())
+				strike := upCtx.Err() == nil && (chat.Stream || !reqSent)
+				if upCtx.Err() == nil {
+					recordTargetOutcome(target, false, http.StatusGatewayTimeout, 0, elapsed, strike)
+				} else {
+					allAttempts429 = false
 				}
 				lastCloseReason = "upstream_header_timeout"
 				lastHTTPStatus = http.StatusGatewayTimeout
@@ -2411,6 +2585,7 @@ func (s *Server) dispatchRoutedChat(
 				continue
 			}
 			if upCtx.Err() != nil {
+				allAttempts429 = false
 				lastCloseReason = "upstream_header_timeout"
 				lastHTTPStatus = http.StatusGatewayTimeout
 				lastErrType = "api_error"
@@ -2418,7 +2593,7 @@ func (s *Server) dispatchRoutedChat(
 				lastErrMsg = "Routed backend request timed out"
 				break
 			}
-			s.routerBackend.recordFailure(target.baseURL, s.now().UTC())
+			recordTargetOutcome(target, false, http.StatusBadGateway, 0, elapsed, true)
 			lastCloseReason = "upstream_transport_error"
 			lastHTTPStatus = http.StatusBadGateway
 			lastErrType = "api_error"
@@ -2428,13 +2603,82 @@ func (s *Server) dispatchRoutedChat(
 		}
 
 		if attemptResp.StatusCode == http.StatusOK {
-			resp = attemptResp
-			endpoint = target.baseURL
-			break
+			if !chat.Stream {
+				resp = attemptResp
+				endpoint = target.baseURL
+				attemptWallStart = attemptStart
+				break
+			}
+			hadAnyAttempt = true
+			ttftCutoff := s.routerBackend.effectiveTTFTCutoff(modelCfg, target, hasRemainingEquiv(i, target), promptBound)
+			probe, probeErr := probeRoutedSSEPreToken(
+				upCtx,
+				attemptResp.Body,
+				ttftCutoff,
+				attemptStart,
+				chat.Model,
+				gatewayRespID,
+				effectiveMaxTokens,
+				maxStreamBytes,
+				maxPreTokenChunks,
+				maxPreTokenBytes,
+			)
+			if probeErr == nil {
+				s.routerBackend.recordTTFT(modelCfg, target.baseURL, promptBound, probe.ttft, s.now().UTC())
+				resp = attemptResp
+				endpoint = target.baseURL
+				preTokenRes = &probe
+				attemptWallStart = attemptStart
+				break
+			}
+			_ = attemptResp.Body.Close()
+			if r.Context().Err() != nil {
+				closeHold(0, 0, true, "client_disconnect_after_dispatch")
+				demand.markTerminalOutcome(0, 0, "client_disconnect", true)
+				return true
+			}
+			if upCtx.Err() != nil && !probe.isTTFTTimeout {
+				allAttempts429 = false
+				lastCloseReason = "upstream_header_timeout"
+				lastHTTPStatus = http.StatusGatewayTimeout
+				lastErrType = "api_error"
+				lastErrCode = "routed_backend_unavailable"
+				lastErrMsg = "Routed backend request timed out"
+				break
+			}
+			elapsed := time.Since(attemptStart)
+			if probe.isRateLimitError {
+				recordTargetOutcome(target, false, http.StatusTooManyRequests, 0, elapsed, true)
+				lastCloseReason = "upstream_sse_error"
+				lastHTTPStatus = http.StatusBadGateway
+				lastErrType = "api_error"
+				lastErrCode = "routed_backend_unavailable"
+				lastErrMsg = "Routed backend temporarily unavailable"
+			} else {
+				recordTargetOutcome(target, false, http.StatusBadGateway, 0, elapsed, true)
+				if probe.isSSEError {
+					lastCloseReason = "upstream_sse_error"
+					lastHTTPStatus = http.StatusBadGateway
+					lastErrMsg = "Routed backend temporarily unavailable"
+				} else if probe.isTTFTTimeout {
+					lastCloseReason = "upstream_header_timeout"
+					lastHTTPStatus = http.StatusGatewayTimeout
+					lastErrMsg = "Routed backend request timed out"
+				} else {
+					lastCloseReason = "upstream_error"
+					lastHTTPStatus = http.StatusBadGateway
+					lastErrMsg = "Routed backend temporarily unavailable"
+				}
+				lastErrType = "api_error"
+				lastErrCode = "routed_backend_unavailable"
+			}
+			continue
 		}
 
+		retryAfter := parseRetryAfterDuration(attemptResp.Header.Get("Retry-After"), s.now().UTC())
 		_, _ = io.Copy(io.Discard, io.LimitReader(attemptResp.Body, 64<<10))
 		_ = attemptResp.Body.Close()
+		elapsed := time.Since(attemptStart)
 
 		if attemptResp.StatusCode >= 500 ||
 			attemptResp.StatusCode == http.StatusTooManyRequests ||
@@ -2443,7 +2687,8 @@ func (s *Server) dispatchRoutedChat(
 			attemptResp.StatusCode == http.StatusForbidden ||
 			(attemptResp.StatusCode > http.StatusOK && attemptResp.StatusCode < 400) ||
 			(multiUpstream && attemptResp.StatusCode == http.StatusNotFound) {
-			s.routerBackend.recordFailure(target.baseURL, s.now().UTC())
+			hadAnyAttempt = true
+			recordTargetOutcome(target, false, attemptResp.StatusCode, retryAfter, elapsed, true)
 			lastCloseReason = "upstream_error"
 			lastHTTPStatus = http.StatusBadGateway
 			lastErrType = "api_error"
@@ -2452,12 +2697,19 @@ func (s *Server) dispatchRoutedChat(
 			continue
 		}
 
+		allAttempts429 = false
 		lastCloseReason = "upstream_rejected"
 		lastHTTPStatus, lastErrType, lastErrCode, lastErrMsg = scrubRoutedUpstreamError(attemptResp.StatusCode)
 		break
 	}
 
 	if resp == nil {
+		if (hadAnyAttempt && allAttempts429) || (!hadAnyAttempt && skippedCooled) {
+			lastHTTPStatus = http.StatusTooManyRequests
+			lastErrType = "rate_limit_error"
+			lastErrCode = "routed_backend_busy"
+			lastErrMsg = "Routed backend capacity temporarily saturated"
+		}
 		closeHold(0, 0, false, lastCloseReason)
 		demand.markGatewayFailure(lastHTTPStatus, lastErrCode)
 		stripFlopHeaders(w.Header())
@@ -2476,7 +2728,7 @@ func (s *Server) dispatchRoutedChat(
 				demand.markTerminalOutcome(0, 0, "client_disconnect", true)
 				return true
 			}
-			s.routerBackend.recordFailure(endpoint, s.now().UTC())
+			recordTargetOutcome(routedUpstreamTarget{baseURL: endpoint}, false, http.StatusBadGateway, 0, time.Since(attemptWallStart), true)
 			closeHold(0, 0, true, "upstream_read_failed")
 			demand.markGatewayFailure(http.StatusBadGateway, "routed_backend_unavailable")
 			stripFlopHeaders(w.Header())
@@ -2485,7 +2737,7 @@ func (s *Server) dispatchRoutedChat(
 		}
 		cleanBytes, pTok, cTok, hasUsage, hasContent, err := normalizeRoutedCompletionJSON(respBytes, chat.Model, gatewayRespID)
 		if err != nil {
-			s.routerBackend.recordFailure(endpoint, s.now().UTC())
+			recordTargetOutcome(routedUpstreamTarget{baseURL: endpoint}, false, http.StatusBadGateway, 0, time.Since(attemptWallStart), true)
 			if errors.Is(err, errRoutedUpstreamErrorPayload) {
 				closeHold(0, 0, false, "upstream_error_payload")
 			} else {
@@ -2498,7 +2750,7 @@ func (s *Server) dispatchRoutedChat(
 		}
 		if adapter := responsesAdapterFromContext(r.Context()); adapter != nil && !adapter.stream {
 			if err := adapter.prepareNonStreamingResponse(cleanBytes); err != nil {
-				s.routerBackend.recordFailure(endpoint, s.now().UTC())
+				recordTargetOutcome(routedUpstreamTarget{baseURL: endpoint}, false, http.StatusBadGateway, 0, time.Since(attemptWallStart), true)
 				closeHold(0, 0, true, "upstream_parse_failed")
 				demand.markGatewayFailure(http.StatusBadGateway, "routed_backend_unavailable")
 				stripFlopHeaders(w.Header())
@@ -2508,7 +2760,7 @@ func (s *Server) dispatchRoutedChat(
 		}
 		if adapter := anthropicMessagesAdapterFromContext(r.Context()); adapter != nil && !adapter.stream {
 			if err := adapter.prepareNonStreamingResponse(cleanBytes); err != nil {
-				s.routerBackend.recordFailure(endpoint, s.now().UTC())
+				recordTargetOutcome(routedUpstreamTarget{baseURL: endpoint}, false, http.StatusBadGateway, 0, time.Since(attemptWallStart), true)
 				closeHold(0, 0, true, "upstream_parse_failed")
 				demand.markGatewayFailure(http.StatusBadGateway, "routed_backend_unavailable")
 				stripFlopHeaders(w.Header())
@@ -2516,7 +2768,7 @@ func (s *Server) dispatchRoutedChat(
 				return true
 			}
 		}
-		s.routerBackend.recordSuccess(endpoint)
+		recordTargetOutcome(routedUpstreamTarget{baseURL: endpoint}, true, http.StatusOK, 0, time.Since(attemptWallStart), false)
 		if hasUsage && !(pTok == 0 && cTok == 0 && hasContent) {
 			if pTok > promptBound {
 				slog.Warn("routed upstream prompt tokens exceeded reserved bound",
@@ -2541,7 +2793,8 @@ func (s *Server) dispatchRoutedChat(
 		return true
 	}
 
-	// Streaming SSE response: copy zero upstream headers, rebuild every chunk.
+	// Streaming SSE response: first meaningful token already arrived in preTokenRes,
+	// so commit HTTP 200 and replay buffered metadata + first token chunk now.
 	if adapter := anthropicMessagesAdapterFromContext(r.Context()); adapter != nil {
 		adapter.setPromptEstimate(promptBound)
 	}
@@ -2554,11 +2807,31 @@ func (s *Server) dispatchRoutedChat(
 		flusher.Flush()
 	}
 
-	maxStreamBytes := int64(routedMaxStreamBytes)
-	if scaled := effectiveMaxTokens * 2048; scaled > maxStreamBytes {
-		maxStreamBytes = min(scaled, int64(routedMaxStreamBytesCeiling))
+	runStreamRelay := func() (pTok, cTok int64, sawUsage, relayedContent, cleanEOF bool, err error) {
+		pTok = preTokenRes.promptTok
+		cTok = preTokenRes.compTok
+		sawUsage = preTokenRes.sawUsage
+		relayedContent = preTokenRes.hasContent
+		for _, chunk := range preTokenRes.bufferedChunks {
+			if wErr := emitNormalizedRoutedSSEChunk(r.Context(), w, flusher, chunk); wErr != nil {
+				return pTok, cTok, sawUsage, relayedContent, false, wErr
+			}
+		}
+		if len(preTokenRes.firstChunk) > 0 {
+			if wErr := emitNormalizedRoutedSSEChunk(r.Context(), w, flusher, preTokenRes.firstChunk); wErr != nil {
+				return pTok, cTok, sawUsage, relayedContent, false, wErr
+			}
+		}
+		if preTokenRes.sawUsage && effectiveMaxTokens > 0 && preTokenRes.compTok > effectiveMaxTokens {
+			return pTok, cTok, sawUsage, relayedContent, true, nil
+		}
+		return relayRoutedSSEScanner(
+			r.Context(), w, flusher, preTokenRes.scanner, preTokenRes.lr,
+			chat.Model, gatewayRespID, effectiveMaxTokens,
+			pTok, cTok, sawUsage, relayedContent,
+		)
 	}
-	pTok, cTok, sawUsage, relayedContent, cleanEOF, sseErr := relayRoutedSSE(r.Context(), w, flusher, resp.Body, chat.Model, gatewayRespID, effectiveMaxTokens, maxStreamBytes)
+	pTok, cTok, sawUsage, relayedContent, cleanEOF, sseErr := runStreamRelay()
 	if sseErr != nil {
 		if r.Context().Err() != nil || errors.Is(sseErr, errRoutedDownstreamWrite) {
 			if sawUsage {
@@ -2571,7 +2844,7 @@ func (s *Server) dispatchRoutedChat(
 			return true
 		}
 		if errors.Is(sseErr, errRoutedStreamAdapterInvalid) {
-			s.routerBackend.recordFailure(endpoint, s.now().UTC())
+			recordTargetOutcome(routedUpstreamTarget{baseURL: endpoint}, false, http.StatusBadGateway, 0, time.Since(attemptWallStart), true)
 			if sawUsage {
 				closeHold(pTok, cTok, false, "invalid_provider_response")
 			} else {
@@ -2584,7 +2857,7 @@ func (s *Server) dispatchRoutedChat(
 			return true
 		}
 		if !errors.Is(sseErr, errRoutedStreamByteCap) {
-			s.routerBackend.recordFailure(endpoint, s.now().UTC())
+			recordTargetOutcome(routedUpstreamTarget{baseURL: endpoint}, false, http.StatusBadGateway, 0, time.Since(attemptWallStart), true)
 		}
 		if sawUsage {
 			closeHold(pTok, cTok, false, "stream_error_with_usage")
@@ -2601,7 +2874,7 @@ func (s *Server) dispatchRoutedChat(
 		return true
 	}
 	if !cleanEOF {
-		s.routerBackend.recordFailure(endpoint, s.now().UTC())
+		recordTargetOutcome(routedUpstreamTarget{baseURL: endpoint}, false, http.StatusBadGateway, 0, time.Since(attemptWallStart), true)
 		if sawUsage {
 			closeHold(pTok, cTok, false, "stream_truncated_with_usage")
 		} else {
@@ -2638,7 +2911,7 @@ func (s *Server) dispatchRoutedChat(
 		}
 	}
 	if streamFailed {
-		s.routerBackend.recordFailure(endpoint, s.now().UTC())
+		recordTargetOutcome(routedUpstreamTarget{baseURL: endpoint}, false, http.StatusBadGateway, 0, time.Since(attemptWallStart), true)
 		if sawUsage {
 			closeHold(pTok, cTok, false, streamOutcome)
 			demand.markRoutedStreamError(pTok, cTok, streamOutcome)
@@ -2648,7 +2921,7 @@ func (s *Server) dispatchRoutedChat(
 		}
 		return true
 	}
-	s.routerBackend.recordSuccess(endpoint)
+	recordTargetOutcome(routedUpstreamTarget{baseURL: endpoint}, true, http.StatusOK, 0, preTokenRes.ttft, false)
 	if sawUsage {
 		if pTok > promptBound {
 			slog.Warn("routed upstream prompt tokens exceeded reserved bound",
@@ -2727,21 +3000,33 @@ func normalizeRoutedCompletionJSON(raw []byte, canonicalModel, gatewayRespID str
 	return encoded, pTok, cTok, hasUsage, hasContent, err
 }
 
-func relayRoutedSSE(
+func emitNormalizedRoutedSSEChunk(ctx context.Context, w http.ResponseWriter, flusher http.Flusher, cleanChunk []byte) error {
+	if _, wErr := fmt.Fprintf(w, "data: %s\n\n", cleanChunk); wErr != nil {
+		return fmt.Errorf("%w: %v", errRoutedDownstreamWrite, wErr)
+	}
+	if flusher != nil {
+		flusher.Flush()
+	}
+	if adapter := anthropicMessagesAdapterFromContext(ctx); adapter != nil && adapter.hasStreamInvalid() {
+		return errRoutedStreamAdapterInvalid
+	}
+	return nil
+}
+
+func relayRoutedSSEScanner(
 	ctx context.Context,
 	w http.ResponseWriter,
 	flusher http.Flusher,
-	body io.Reader,
+	scanner *bufio.Scanner,
+	lr *io.LimitedReader,
 	canonicalModel, gatewayRespID string,
-	maxOutputTokens, maxStreamBytes int64,
-) (promptTok, compTok int64, sawUsage, relayedContent, cleanEOF bool, err error) {
-	if maxStreamBytes <= 0 {
-		maxStreamBytes = routedMaxStreamBytes
+	maxOutputTokens int64,
+	promptTok, compTok int64,
+	sawUsage, relayedContent bool,
+) (outPromptTok, outCompTok int64, outSawUsage, outRelayedContent, cleanEOF bool, err error) {
+	if scanner == nil || lr == nil {
+		return promptTok, compTok, sawUsage, relayedContent, false, errRoutedPreTokenEOF
 	}
-	lr := &io.LimitedReader{R: body, N: maxStreamBytes + 1}
-	scanner := bufio.NewScanner(lr)
-	scanner.Buffer(make([]byte, 0, 64*1024), routedMaxSSELineBytes)
-
 	var dataLines []string
 	flushEvent := func() (done bool, flushErr error) {
 		if len(dataLines) == 0 {
@@ -2756,38 +3041,30 @@ func relayRoutedSSE(
 			cleanEOF = true
 			return true, nil
 		}
-		cleanChunk, p, c, hasUsage, hasErr, chunkHasContent, parseErr := normalizeRoutedSSEChunk([]byte(payload), canonicalModel, gatewayRespID)
+		cleanChunk, p, c, hasUsage, errCode, chunkHasContent, _, parseErr := normalizeRoutedSSEChunkWithFinish([]byte(payload), canonicalModel, gatewayRespID)
 		if parseErr != nil {
 			return false, parseErr
 		}
-		if hasErr {
+		if errCode != 0 {
 			return false, errRoutedUpstreamErrorPayload
 		}
 		if chunkHasContent {
 			relayedContent = true
 		}
-		if hasUsage {
-			if p > 0 || c > 0 {
-				if p > promptTok {
-					promptTok = p
-				}
-				if c > compTok {
-					compTok = c
-				}
-				if maxOutputTokens > 0 && compTok > maxOutputTokens {
-					compTok = maxOutputTokens
-				}
-				sawUsage = true
+		if hasUsage && (p > 0 || c > 0) {
+			if p > promptTok {
+				promptTok = p
 			}
+			if c > compTok {
+				compTok = c
+			}
+			if maxOutputTokens > 0 && compTok > maxOutputTokens {
+				compTok = maxOutputTokens
+			}
+			sawUsage = true
 		}
-		if _, wErr := fmt.Fprintf(w, "data: %s\n\n", cleanChunk); wErr != nil {
-			return false, fmt.Errorf("%w: %v", errRoutedDownstreamWrite, wErr)
-		}
-		if flusher != nil {
-			flusher.Flush()
-		}
-		if adapter := anthropicMessagesAdapterFromContext(ctx); adapter != nil && adapter.hasStreamInvalid() {
-			return false, errRoutedStreamAdapterInvalid
+		if wErr := emitNormalizedRoutedSSEChunk(ctx, w, flusher, cleanChunk); wErr != nil {
+			return false, wErr
 		}
 		if hasUsage && maxOutputTokens > 0 && c > maxOutputTokens {
 			cleanEOF = true
@@ -2835,17 +3112,17 @@ func relayRoutedSSE(
 	return promptTok, compTok, sawUsage, relayedContent, cleanEOF, nil
 }
 
-func normalizeRoutedSSEChunk(raw []byte, canonicalModel, gatewayRespID string) ([]byte, int64, int64, bool, bool, bool, error) {
+func normalizeRoutedSSEChunkWithFinish(raw []byte, canonicalModel, gatewayRespID string) ([]byte, int64, int64, bool, int, bool, bool, error) {
 	var src map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &src); err != nil {
-		return nil, 0, 0, false, false, false, err
+		return nil, 0, 0, false, 0, false, false, err
 	}
 	if hasNonNullJSON(src, "error") {
-		return nil, 0, 0, false, true, false, nil
+		return nil, 0, 0, false, sseErrorStatusCode(src["error"]), false, false, nil
 	}
-	choices, hasContent, err := rebuildAllowlistedChoices(src["choices"], true)
+	choices, hasContent, hasFinishReason, err := rebuildAllowlistedChoicesWithFinish(src["choices"], true)
 	if err != nil {
-		return nil, 0, 0, false, false, false, err
+		return nil, 0, 0, false, 0, false, false, err
 	}
 	out := map[string]any{
 		"id":      gatewayRespID,
@@ -2864,38 +3141,47 @@ func normalizeRoutedSSEChunk(raw []byte, canonicalModel, gatewayRespID string) (
 		}
 	}
 	encoded, err := json.Marshal(out)
-	return encoded, pTok, cTok, hasUsage, false, hasContent, err
+	return encoded, pTok, cTok, hasUsage, 0, hasContent, hasFinishReason, err
 }
 
 func rebuildAllowlistedChoices(raw json.RawMessage, streaming bool) ([]map[string]any, bool, error) {
+	choices, hasContent, _, err := rebuildAllowlistedChoicesWithFinish(raw, streaming)
+	return choices, hasContent, err
+}
+
+func rebuildAllowlistedChoicesWithFinish(raw json.RawMessage, streaming bool) ([]map[string]any, bool, bool, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		if !streaming {
-			return nil, false, errors.New("choices must be non-empty")
+			return nil, false, false, errors.New("choices must be non-empty")
 		}
-		return []map[string]any{}, false, nil
+		return []map[string]any{}, false, false, nil
 	}
 	var items []map[string]json.RawMessage
 	if err := json.Unmarshal(trimmed, &items); err != nil {
-		return nil, false, err
+		return nil, false, false, err
 	}
 	if !streaming && len(items) == 0 {
-		return nil, false, errors.New("choices must be non-empty")
+		return nil, false, false, errors.New("choices must be non-empty")
 	}
 	msgKey := "message"
 	if streaming {
 		msgKey = "delta"
 	}
 	hasContent := false
+	hasFinishReason := false
 	out := make([]map[string]any, 0, len(items))
 	for _, item := range items {
 		choice := make(map[string]any, 4)
 		copyNumberJSON(item, choice, "index")
 		copyStringOrNullJSON(item, choice, "finish_reason")
+		if fr, ok := choice["finish_reason"].(string); ok && strings.TrimSpace(fr) != "" {
+			hasFinishReason = true
+		}
 		if msgRaw, ok := item[msgKey]; ok && !bytes.Equal(bytes.TrimSpace(msgRaw), []byte("null")) {
 			var m map[string]json.RawMessage
 			if err := json.Unmarshal(msgRaw, &m); err != nil {
-				return nil, false, err
+				return nil, false, false, err
 			}
 			cleanMsg := make(map[string]any, 5)
 			copyStringOrNullJSON(m, cleanMsg, "role", "content", "reasoning_content", "refusal")
@@ -2923,7 +3209,7 @@ func rebuildAllowlistedChoices(raw json.RawMessage, streaming bool) ([]map[strin
 			if tcRaw, hasTC := m["tool_calls"]; hasTC && !bytes.Equal(bytes.TrimSpace(tcRaw), []byte("null")) {
 				tc, err := rebuildAllowlistedToolCalls(tcRaw)
 				if err != nil {
-					return nil, false, err
+					return nil, false, false, err
 				}
 				if len(tc) > 0 {
 					hasContent = true
@@ -2934,7 +3220,7 @@ func rebuildAllowlistedChoices(raw json.RawMessage, streaming bool) ([]map[strin
 		}
 		out = append(out, choice)
 	}
-	return out, hasContent, nil
+	return out, hasContent, hasFinishReason, nil
 }
 
 func scrubRoutedUsage(raw json.RawMessage) (map[string]any, int64, int64, bool) {

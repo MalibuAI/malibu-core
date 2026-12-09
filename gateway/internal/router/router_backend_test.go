@@ -621,6 +621,7 @@ func TestRouterBackendAuditRemediationSuite(t *testing.T) {
 			_, _ = io.WriteString(w, "data: [DONE]\n\n")
 		case "sse_fail_midstream":
 			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"chunk1\"}}]}\n\n")
 			_, _ = io.WriteString(w, "data: {bad json}\n\n")
 		case "upstream_402":
 			writeJSON(w, http.StatusPaymentRequired, map[string]any{

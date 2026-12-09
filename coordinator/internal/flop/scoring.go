@@ -503,6 +503,7 @@ func BuildLeaderboardPayload(
 			CapGflopsPerSec:  round2(g.CapGflopsPerS),
 			Ready24h:         round4(g.Ready24h),
 			Live7d:           round4(g.Live7d),
+			SettleRate:       round4(g.SettleRate),
 			SettledCount:     g.SettledCount,
 			TotalStakeFLOP:   round2(g.StakeFLOP),
 			PassivePoints:    passivePts,

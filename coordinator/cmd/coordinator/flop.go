@@ -122,6 +122,8 @@ func (a *flopGenesisAdapter) UnifiedNodes() []genesis.FlopLeaderboardNode {
 			SettledGN:        m.SettledGN,
 			Ready24h:         m.Ready24h,
 			Live7d:           m.Live7d,
+			SettleRate:       m.SettleRate,
+			ActivePoints:     m.ActivePoints,
 			TotalPoints:      m.TotalPoints,
 			WeeklyPoints:     m.TotalPoints,
 			ActiveTier:       m.ActiveTier,

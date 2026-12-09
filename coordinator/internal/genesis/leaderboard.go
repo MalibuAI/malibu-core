@@ -57,6 +57,8 @@ type FlopLeaderboardNode struct {
 	SettledGN        float64
 	Ready24h         float64
 	Live7d           float64
+	SettleRate       float64
+	ActivePoints     float64
 	TotalPoints      float64
 	WeeklyPoints     float64
 	ActiveTier       string
@@ -794,7 +796,7 @@ func computeWithSnapshots(ctx context.Context, cfg Config) (*LeaderboardPayload,
 		Nodes:       nodes,
 		Methodology: Methodology{
 			Version:               "genesis-s1-v4",
-			TrafficRule:           "Paid inference scores 1,000 pts per $1.00 of verified settled provider credits (multiplied by active-day streak up to 1.2x and 2x Genesis). Online verified nodes also receive a hardware-weighted 1x online readiness score (25–150 pts, scaling with verified RAM/VRAM tier, live tok/s, warm model, and active days). Eligible anti-wash-filtered FLOP miners compete on the same unified board (capped daily passive index points plus 5x gateway-routed / 10x native active points). Demo traffic, free daily allowances, and owner self-tests earn 0 inference points.",
+			TrafficRule:           "Paid inference scores 1,000 pts per $1.00 of verified settled provider credits (multiplied by active-day streak up to 1.2x and 2x Genesis). Online verified nodes also receive a hardware-weighted 1x online readiness score (25-150 pts, scaling with verified RAM/VRAM tier, live tok/s, warm model, and active days). Eligible anti-wash-filtered FLOP miners score on the same unified scale: 25-150 readiness pts plus up to 500 pts from verified settled GN volume (and 5x gateway-routed / 10x native active points once claimed). Demo traffic, free daily allowances, and owner self-tests earn 0 inference points.",
 			HardwareRequirements:  "Open to verified Apple Silicon (8 GB+ unified memory; 32 GB+ / 64 GB+ recommended), coordinator-verified NVIDIA nodes (16 GB+ GPU VRAM), and anti-wash-filtered FLOP testnet miners (Top-3 sprint prizes won by unclaimed FLOP miners are held until claimed via sr25519 + Base wallet bind).",
 			GenesisMultiplierRule: "The first 100 eligible verified Apple Silicon and NVIDIA (16 GB+) nodes claim permanent Season 1 2x Genesis slots (revocable only if token custody or hardware trust is revoked).",
 			ReferralRule:          "Referring another verified Apple Silicon or NVIDIA (16 GB+) node earns +10% bonus Genesis Points on that node's base Season 1 points.",
@@ -981,14 +983,58 @@ func buildSprintRace(eligible []*providerCandidate, profiles map[string]Provider
 }
 
 func formatFlopGPUTier(capGflops float64, vramGB int) string {
-	parts := []string{"FLOP GPU"}
-	if vramGB > 0 {
-		parts = append(parts, fmt.Sprintf("%d GB+", vramGB))
+	hasTflops := capGflops >= 1000
+	hasVRAM := vramGB > 0
+	switch {
+	case hasTflops && hasVRAM:
+		return fmt.Sprintf("FLOP %.0f TF/s · %d GB+", capGflops/1000.0, vramGB)
+	case hasTflops:
+		return fmt.Sprintf("FLOP %.0f TF/s", capGflops/1000.0)
+	case hasVRAM:
+		return fmt.Sprintf("FLOP GPU · %d GB+", vramGB)
+	default:
+		return "FLOP GPU"
 	}
-	if capGflops >= 1000 {
-		parts = append(parts, fmt.Sprintf("%.0f TF/s", capGflops/1000.0))
+}
+
+func computeFlopUnifiedPoints(fn FlopLeaderboardNode) float64 {
+	if fn.SettledGN == 0 && fn.EstimatedVRAMGB == 0 && fn.EstimatedTokS == 0 && fn.TotalPoints > 0 {
+		return round2(fn.TotalPoints)
 	}
-	return strings.Join(parts, " · ")
+	var ramBonus float64
+	switch {
+	case fn.EstimatedVRAMGB >= 192:
+		ramBonus = 60.0
+	case fn.EstimatedVRAMGB >= 96:
+		ramBonus = 40.0
+	case fn.EstimatedVRAMGB >= 48:
+		ramBonus = 25.0
+	case fn.EstimatedVRAMGB >= 24:
+		ramBonus = 12.0
+	case fn.EstimatedVRAMGB >= 16:
+		ramBonus = 6.0
+	}
+	speedBonus := math.Min(25.0, math.Max(0, fn.EstimatedTokS)*0.5)
+	modelBonus := 0.0
+	if strings.TrimSpace(fn.Model) != "" {
+		modelBonus = 15.0
+	}
+	uptimeFrac := math.Max(0, math.Min(1.0, fn.Live7d))
+	uptimeBonus := math.Min(25.0, uptimeFrac*25.0)
+	readinessPts := math.Min(150.0, 25.0+ramBonus+speedBonus+modelBonus+uptimeBonus)
+
+	effSettleRate := fn.SettleRate
+	if effSettleRate <= 0 {
+		effSettleRate = 1.0
+	} else if effSettleRate > 1.0 {
+		effSettleRate = 1.0
+	}
+	volumePts := 0.0
+	if fn.SettledGN > 0 {
+		volumePts = math.Min(500.0, 12.0*math.Sqrt(fn.SettledGN/100000.0)*effSettleRate)
+	}
+	activePts := math.Max(0, fn.ActivePoints)
+	return round2(readinessPts + volumePts + activePts)
 }
 
 func mergeFlopIntoUnifiedLeaderboard(native []LeaderboardNode, flopMiners []FlopLeaderboardNode, summary *LeaderboardSummary) []LeaderboardNode {
@@ -1014,11 +1060,8 @@ func mergeFlopIntoUnifiedLeaderboard(native []LeaderboardNode, flopMiners []Flop
 		if claimStatus != "claimed" {
 			claimStatus = "unclaimed"
 		}
-		totalPts := round2(fn.TotalPoints)
-		weeklyPts := round2(fn.WeeklyPoints)
-		if weeklyPts == 0 && totalPts > 0 {
-			weeklyPts = totalPts
-		}
+		totalPts := computeFlopUnifiedPoints(fn)
+		weeklyPts := totalPts
 		mult := max(1, fn.ActiveMultiplier)
 		status := "offline"
 		lastActive := "<24h"

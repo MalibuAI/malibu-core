@@ -123,3 +123,30 @@ func TestShippedOutputLimitsCoverBothGLMFlashModels(t *testing.T) {
 		}
 	}
 }
+
+func TestModelAliasesAndEquivalence(t *testing.T) {
+	for _, tc := range []struct {
+		model     string
+		wantAlias string
+	}{
+		{model: "openai/gpt-6.2-astra", wantAlias: "gpt-6.2-astra"},
+		{model: "google/gemini-4-neon", wantAlias: "gemini-4-neon"},
+		{model: "qwen/qwen3-8b", wantAlias: "qwen3-8b"},
+		{model: "mlx-community/gemma-4-26b-a4b-it-4bit", wantAlias: "google-gemma-4-26b-a4b-it"},
+	} {
+		if !ModelsEquivalent(tc.model, tc.wantAlias) {
+			t.Fatalf("ModelsEquivalent(%q, %q) = false, want true", tc.model, tc.wantAlias)
+		}
+		aliases := ModelAliases(tc.model)
+		found := false
+		for _, a := range aliases {
+			if a == tc.wantAlias {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("ModelAliases(%q)=%v, want %q", tc.model, aliases, tc.wantAlias)
+		}
+	}
+}

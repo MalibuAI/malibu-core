@@ -62,6 +62,14 @@ func (s *Server) swarmSeatPrice(ctx context.Context, parentReq *http.Request, us
 	if !ok {
 		row, ok = card.Rows[config.NormalizeModelKey(model)]
 	}
+	if !ok {
+		for _, alias := range config.ModelAliases(model) {
+			if r, exists := card.Rows[alias]; exists {
+				row, ok = r, true
+				break
+			}
+		}
+	}
 	peg := new(big.Rat)
 	pegOK := !strings.ContainsAny(card.USDPerMillionCredits.String(), "eE") // An exponent can expand without bound.
 	if pegOK {

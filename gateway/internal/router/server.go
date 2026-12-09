@@ -101,6 +101,7 @@ type Server struct {
 	modelSlots         map[string]*modelSlots
 	modelSlotWait      time.Duration
 	routerBackend      *routerBackendManager
+	createdAt          int64
 	routedMu           sync.Mutex
 	routedInFlight     map[string]struct{}
 	prepaidZeroProbeMu sync.Mutex
@@ -243,6 +244,7 @@ func New(cfg config.Config, store Store, oauth auth.OAuthProvider, opts ...Optio
 	for _, opt := range opts {
 		opt(s)
 	}
+	s.createdAt = s.now().Unix()
 	s.pruneDemandTelemetryRetention(context.Background())
 	s.startDemandTelemetryRetentionPruner()
 	s.loadRuntimeKillSwitch(context.Background())
@@ -489,15 +491,15 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sanitizeModelsResponse(body, poolID)
-	if !s.cfg.Features.EHBP.Enabled {
-		// A disabled gateway answers every EHBP request 404 ehbp_disabled, so never
-		// let the coordinator's provider capability advertise it to clients.
-		stripModelsEHBPCapability(body)
-	}
 	annotateModelOutputLimits(body, s.cfg.Limits, authn.Demo)
 	if !authn.Demo && authn.WalletSession == nil && (authn.Bearer == nil || !s.isWholesaleAccount(authn.Bearer.AccountID)) {
 		s.mergeRouterBackendModels(body, poolID, false)
 	}
+	// Strip/omit capabilities.ehbp after merging routed models: disabled gateways
+	// answer EHBP requests 404 ehbp_disabled, and routes without EHBP support
+	// must not advertise capabilities.ehbp=false.
+	stripModelsEHBPCapability(body, s.cfg.Features.EHBP.Enabled)
+	normalizeModelsResponse(body)
 	disclosure, ok := s.tier1DisclosureForModels(body, r.Context())
 	if !ok {
 		writeError(w, http.StatusBadGateway, "api_error", "tier2_metadata_unavailable", "Coordinator Tier-2 metadata unavailable")
@@ -511,14 +513,93 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, body)
 }
 
-func stripModelsEHBPCapability(body map[string]any) {
+func stripModelsEHBPCapability(body map[string]any, ehbpEnabled bool) {
 	data, _ := body["data"].([]any)
 	for _, entry := range data {
 		model, _ := entry.(map[string]any)
-		if caps, ok := model["capabilities"].(map[string]any); ok {
+		caps, ok := model["capabilities"].(map[string]any)
+		if !ok {
+			continue
+		}
+		if !ehbpEnabled {
+			delete(caps, "ehbp")
+			continue
+		}
+		if enabled, ok := caps["ehbp"].(bool); !ok || !enabled {
 			delete(caps, "ehbp")
 		}
 	}
+}
+
+// normalizeModelsResponse aligns top-level context_length / max_context_tokens
+// and normalized capability fields across both pool models and routed models.
+func normalizeModelsResponse(body map[string]any) {
+	data, _ := body["data"].([]any)
+	for _, item := range data {
+		entry, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		caps, hasCaps := entry["capabilities"].(map[string]any)
+		ctxLen, hasCtx := entry["context_length"]
+		if !hasCtx || !valueIsPositiveNumber(ctxLen) {
+			if maxCtx, ok := entry["max_context_tokens"]; ok && valueIsPositiveNumber(maxCtx) {
+				ctxLen = maxCtx
+				hasCtx = true
+			} else if hasCaps {
+				if cCtx, ok := caps["context_length"]; ok && valueIsPositiveNumber(cCtx) {
+					ctxLen = cCtx
+					hasCtx = true
+				} else if cMaxCtx, ok := caps["max_context_tokens"]; ok && valueIsPositiveNumber(cMaxCtx) {
+					ctxLen = cMaxCtx
+					hasCtx = true
+				}
+			}
+		}
+		if hasCtx {
+			entry["context_length"] = ctxLen
+			if maxCtx, ok := entry["max_context_tokens"]; !ok || !valueIsPositiveNumber(maxCtx) {
+				entry["max_context_tokens"] = ctxLen
+			}
+		}
+		if hasCaps {
+			if hasCtx {
+				if cCtx, ok := caps["context_length"]; !ok || !valueIsPositiveNumber(cCtx) {
+					caps["context_length"] = ctxLen
+				}
+				if cMaxCtx, ok := caps["max_context_tokens"]; !ok || !valueIsPositiveNumber(cMaxCtx) {
+					caps["max_context_tokens"] = ctxLen
+				}
+			}
+			if maxOut, ok := entry["max_output_tokens"]; ok && valueIsJSONNumber(maxOut) {
+				if _, exists := caps["max_output_tokens"]; !exists {
+					caps["max_output_tokens"] = maxOut
+				}
+			}
+			if tc, exists := caps["tool_choice"]; !exists || tc == nil {
+				caps["tool_choice"] = []any{}
+			}
+		}
+	}
+}
+
+func valueIsPositiveNumber(v any) bool {
+	switch n := v.(type) {
+	case int:
+		return n > 0
+	case int64:
+		return n > 0
+	case float64:
+		return n > 0
+	case json.Number:
+		if i, err := n.Int64(); err == nil {
+			return i > 0
+		}
+		if f, err := n.Float64(); err == nil {
+			return f > 0
+		}
+	}
+	return false
 }
 
 func sanitizeModelsResponse(body map[string]any, poolID string) {
@@ -687,7 +768,7 @@ func sanitizeModelEntryValue(key string, value any) (any, bool) {
 		return value, valueIsStringEnum(value, "macprovider")
 	case "objective":
 		return value, valueIsStringEnum(value, "fast", "balanced", "accurate")
-	case "created", "provider_count", "max_context_tokens", "total_slots":
+	case "created", "provider_count", "context_length", "max_context_tokens", "total_slots":
 		return value, valueIsJSONNumber(value)
 	case "hash_verified":
 		return sanitizeHashVerified(value)
@@ -744,6 +825,12 @@ func sanitizeModelCapabilities(value any) (any, bool) {
 		return nil, false
 	}
 	out["context_length"] = raw["context_length"]
+	if valueIsJSONNumber(raw["max_context_tokens"]) {
+		out["max_context_tokens"] = raw["max_context_tokens"]
+	}
+	if valueIsJSONNumber(raw["max_output_tokens"]) {
+		out["max_output_tokens"] = raw["max_output_tokens"]
+	}
 	modes, ok := raw["tool_choice"].([]any)
 	if !ok || len(modes) > 4 {
 		return nil, false

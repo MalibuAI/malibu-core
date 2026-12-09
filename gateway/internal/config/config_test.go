@@ -1172,3 +1172,13 @@ router_backend:
 		t.Fatalf("expected negative image_token_bound rejection, got %v", err)
 	}
 }
+
+func TestRequestBodyBytesDefault32MiB(t *testing.T) {
+	cfg := Default()
+	if cfg.Limits.RequestBodyBytes != 32<<20 {
+		t.Fatalf("Default().Limits.RequestBodyBytes=%d want %d (32 MiB)", cfg.Limits.RequestBodyBytes, 32<<20)
+	}
+	if err := validTestConfig().Validate(); err != nil {
+		t.Fatalf("validTestConfig().Validate()=%v", err)
+	}
+}

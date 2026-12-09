@@ -596,9 +596,33 @@ func (s *Server) tier1DisclosureForModels(body map[string]any, ctxs ...context.C
 			state = disclosureStateFromMetadata(metadata.Tier2.ModelHash.State)
 		}
 	}
+	hasRouted, hasPool := bodyModelComposition(body)
+	if hasRouted {
+		if state == "all" {
+			if hasPool || verified > 0 {
+				state = "partial"
+			} else {
+				state = "none"
+			}
+		}
+	}
+	providerLegState := metadata.Tier2.EncryptedLeg.disclosureState()
+	encryptedLeg := metadata.Tier2.EncryptedLeg.toDisclosure()
+	if hasRouted && providerLegState == "all" {
+		if hasPool {
+			providerLegState = "partial"
+		} else {
+			providerLegState = "none"
+		}
+		encryptedLeg.State = providerLegState
+		encryptedLeg.Mixed = providerLegState == "partial"
+		if providerLegState == "none" {
+			encryptedLeg.EncryptedProviderCount = 0
+		}
+	}
 	disclosure.Version = "v0.8+tier2-v0.2"
 	disclosure.ModelHashVerified = state
-	disclosure.ProviderLegEncryption = metadata.Tier2.EncryptedLeg.disclosureState()
+	disclosure.ProviderLegEncryption = providerLegState
 	disclosure.HardwareAttestation = metadata.Tier2.Attestation.disclosureState()
 	disclosure.UntrustedProviderSafety = metadata.Tier2.BehavioralSafety.disclosureState()
 	disclosure.Tier2 = &tier2Disclosure{
@@ -609,11 +633,27 @@ func (s *Server) tier1DisclosureForModels(body map[string]any, ctxs ...context.C
 			UncataloguedProviderCount: uncatalogued,
 			Mixed:                     state == "partial",
 		},
-		EncryptedLeg:     metadata.Tier2.EncryptedLeg.toDisclosure(),
+		EncryptedLeg:     encryptedLeg,
 		Attestation:      metadata.Tier2.Attestation.toDisclosure(),
 		BehavioralSafety: metadata.Tier2.BehavioralSafety.toDisclosure(),
 	}
 	return disclosure, true
+}
+
+func bodyModelComposition(body map[string]any) (hasRouted, hasPool bool) {
+	data, _ := body["data"].([]any)
+	for _, item := range data {
+		entry, _ := item.(map[string]any)
+		if entry == nil {
+			continue
+		}
+		if routed, _ := entry["routed"].(bool); routed {
+			hasRouted = true
+		} else {
+			hasPool = true
+		}
+	}
+	return hasRouted, hasPool
 }
 
 func tier2BodyMetadataActive(body map[string]any) bool {
@@ -678,6 +718,10 @@ func tier2ModelHashState(body map[string]any) (active bool, state string, verifi
 	for _, item := range data {
 		entry, _ := item.(map[string]any)
 		if entry == nil {
+			continue
+		}
+		if routed, _ := entry["routed"].(bool); routed {
+			nonVerified++
 			continue
 		}
 		hvRaw, hashFieldPresent := entry["hash_verified"]

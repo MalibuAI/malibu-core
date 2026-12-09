@@ -218,6 +218,7 @@ func (b *billingRecorder) recordRouteSnapshot(providerBody []byte, provider pool
 			RouteSnapshotDigest: digest,
 		}
 	}
+	b.freezeDispatchEconomics()
 	return meta, nil
 }
 

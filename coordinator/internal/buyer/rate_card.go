@@ -30,6 +30,17 @@ type recommendationRateCardRow struct {
 	GlobalMultiplierPPM       int64 `json:"global_multiplier_ppm"`
 }
 
+type recommendationRateCardModelResponse struct {
+	Version              string                               `json:"version"`
+	PolicyVersion        string                               `json:"policy_version"`
+	GeneratedAt          string                               `json:"generated_at"`
+	USDPerMillionCredits float64                              `json:"usd_per_million_credits"`
+	Model                string                               `json:"model"`
+	ResolvedKey          string                               `json:"resolved_key"`
+	Row                  recommendationRateCardRow            `json:"row"`
+	Rows                 map[string]recommendationRateCardRow `json:"rows"`
+}
+
 type recommendationRateCardVersionProjection struct {
 	GlobalMultiplierPPM  int64                                `json:"global_multiplier_ppm"`
 	ProviderShareBPS     int64                                `json:"provider_share_bps"`
@@ -39,6 +50,32 @@ type recommendationRateCardVersionProjection struct {
 
 func (s *Server) handleRateCard(w http.ResponseWriter, r *http.Request) {
 	served := s.rateCardServeSnapshot()
+	modelQuery := strings.TrimSpace(r.URL.Query().Get("model"))
+	if modelQuery != "" && r.Method == http.MethodGet {
+		card, ok := s.recommendationRateCardSnapshot(served)
+		if !ok {
+			writeError(w, http.StatusServiceUnavailable, "rate_card_unavailable", "Signed rate card invalid")
+			return
+		}
+		resolvedKey, row, found := resolveRateCardLookupRow(card.Rows, modelQuery)
+		if !found {
+			writeError(w, http.StatusNotFound, "model_not_found", "Requested model has no rate-card row")
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "public, max-age=300")
+		_ = json.NewEncoder(w).Encode(recommendationRateCardModelResponse{
+			Version:              card.Version,
+			PolicyVersion:        card.PolicyVersion,
+			GeneratedAt:          card.GeneratedAt,
+			USDPerMillionCredits: card.USDPerMillionCredits,
+			Model:                modelQuery,
+			ResolvedKey:          resolvedKey,
+			Row:                  row,
+			Rows:                 map[string]recommendationRateCardRow{modelQuery: row},
+		})
+		return
+	}
 	if served.feeds.rateCardEnabled() {
 		s.serveAutotuneFeedBytes(w, r, served.feeds.RateCardJSON, true)
 		return
@@ -56,6 +93,73 @@ func (s *Server) handleRateCard(w http.ResponseWriter, r *http.Request) {
 		USDPerMillionCredits: usdPerMillionCredits,
 		Rows:                 rows,
 	})
+}
+
+func (s *Server) recommendationRateCardSnapshot(served rateCardServeState) (recommendationRateCardResponse, bool) {
+	if served.feeds.rateCardEnabled() {
+		var card recommendationRateCardResponse
+		if err := json.Unmarshal(served.feeds.RateCardJSON, &card); err != nil {
+			return recommendationRateCardResponse{}, false
+		}
+		return card, true
+	}
+	rewards, usdPerMillionCredits := served.rewards, served.usdPerM
+	rows := buildRecommendationRateCardRows(rewards)
+	version := recommendationRateCardVersion(rows, billing.ParseShareBps(rewards.ProviderShare), billing.ParseMultiplierPPM(rewards.GlobalMultiplier), usdPerMillionCredits)
+	return recommendationRateCardResponse{
+		Version:              version,
+		PolicyVersion:        "autotune-policy-v1",
+		GeneratedAt:          s.now().UTC().Format(time.RFC3339),
+		USDPerMillionCredits: usdPerMillionCredits,
+		Rows:                 rows,
+	}, true
+}
+
+func resolveRateCardLookupRow(rows map[string]recommendationRateCardRow, model string) (string, recommendationRateCardRow, bool) {
+	query := strings.TrimSpace(model)
+	if query == "" || len(rows) == 0 {
+		return "", recommendationRateCardRow{}, false
+	}
+	allowDefault := strings.EqualFold(query, "default")
+	if row, ok := rows[query]; ok && (allowDefault || query != "default") {
+		return query, row, true
+	}
+	keys := make([]string, 0, len(rows))
+	for k := range rows {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		if !allowDefault && k == "default" {
+			continue
+		}
+		if strings.EqualFold(k, query) {
+			return k, rows[k], true
+		}
+	}
+	norm := billing.NormalizeModelKey(query)
+	if norm != "" && (allowDefault || norm != "default") {
+		if row, ok := rows[norm]; ok {
+			return norm, row, true
+		}
+		for _, k := range keys {
+			if !allowDefault && k == "default" {
+				continue
+			}
+			if strings.EqualFold(k, norm) || billing.NormalizeModelKey(k) == norm {
+				return k, rows[k], true
+			}
+		}
+	}
+	for _, alias := range billing.ModelAliases(query) {
+		if !allowDefault && alias == "default" {
+			continue
+		}
+		if row, ok := rows[alias]; ok {
+			return alias, row, true
+		}
+	}
+	return "", recommendationRateCardRow{}, false
 }
 
 func (s *Server) handleRateCardSig(w http.ResponseWriter, r *http.Request) {

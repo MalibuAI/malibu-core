@@ -1,6 +1,7 @@
 package router
 
 import (
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -680,5 +681,88 @@ func TestPublicRateCardCacheBoundIsFiveMinutes(t *testing.T) {
 		if got := publicFeedCacheTTL(path); got != 300*time.Second {
 			t.Fatalf("%s gateway cache TTL=%s want 300s", path, got)
 		}
+	}
+}
+
+func TestPublicRateCardExactIDLookupAndAliasExpansion(t *testing.T) {
+	const signedBody = `{"version":"v-parity","policy_version":"autotune-policy-v1","generated_at":"2026-12-07T00:00:00Z","usd_per_million_credits":1.0,"rows":{"default":{"prompt_rate_per_mtok":13500,"prompt_cache_hit_rate_per_mtok":3375,"completion_rate_per_mtok":27000,"provider_share_bps":9000,"global_multiplier_ppm":1000000},"gpt-6.2-astra":{"prompt_rate_per_mtok":3990000,"prompt_cache_hit_rate_per_mtok":290000,"completion_rate_per_mtok":19990000,"provider_share_bps":9000,"global_multiplier_ppm":1000000},"gemini-4-neon":{"prompt_rate_per_mtok":1850000,"prompt_cache_hit_rate_per_mtok":120000,"completion_rate_per_mtok":9250000,"provider_share_bps":9000,"global_multiplier_ppm":1000000},"qwen3-8b":{"prompt_rate_per_mtok":13500,"prompt_cache_hit_rate_per_mtok":3375,"completion_rate_per_mtok":27000,"provider_share_bps":9000,"global_multiplier_ppm":1000000}}}`
+	var pathHits atomic.Int32
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.RawQuery != "" {
+			t.Errorf("upstream rate-card request leaked query %q", r.URL.RawQuery)
+		}
+		pathHits.Add(1)
+		switch r.URL.Path {
+		case "/v1/rate-card":
+			return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"application/json"}, "Cache-Control": []string{"public, max-age=300"}}, signedBody), nil
+		case "/v1/rate-card.sig":
+			return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"application/json"}}, testRateCardSig), nil
+		default:
+			return responseWithBody(http.StatusNotFound, nil, ""), nil
+		}
+	})}
+	h, _, _, _ := newTestHarnessConfig(t, fakeOAuth{}, func(cfg *config.Config) {
+		cfg.Coordinator.BuyerURL = "http://buyer.test"
+		cfg.Coordinator.OperatorURL = "http://operator.test"
+		cfg.RouterBackend = config.RouterBackendConfig{
+			Enabled:        true,
+			BaseURL:        "https://router.example.invalid",
+			APIKey:         "k",
+			CacheKeySecret: "c",
+			TimeoutSeconds: 10,
+			Models: []config.RouterBackendModelConfig{
+				{ID: "openai/gpt-6.2-astra", UpstreamID: "openai/gpt-6.2-astra", MaxOutputTokens: 4096, ContextWindow: 128000},
+				{ID: "google/gemini-4-neon", UpstreamID: "google/gemini-4-neon", MaxOutputTokens: 4096, ContextWindow: 128000},
+				{ID: "qwen/qwen3-8b", UpstreamID: "qwen/qwen3-8b", MaxOutputTokens: 4096, ContextWindow: 32768},
+			},
+		}
+	}, WithHTTPClient(client))
+
+	for _, tc := range []struct {
+		query    string
+		wantKey  string
+		wantPtok float64
+	}{
+		{"openai/gpt-6.2-astra", "gpt-6.2-astra", 3990000},
+		{"google/gemini-4-neon", "gemini-4-neon", 1850000},
+		{"qwen/qwen3-8b", "qwen3-8b", 13500},
+	} {
+		resp := assertStatus(t, h, http.MethodGet, "/v1/rate-card?model="+tc.query, "", "", "192.0.2.10", http.StatusOK)
+		var got map[string]any
+		if err := json.Unmarshal(resp.Body.Bytes(), &got); err != nil {
+			t.Fatalf("%s decode: %v", tc.query, err)
+		}
+		if got["resolved_key"] != tc.wantKey || got["model"] != tc.query {
+			t.Fatalf("%s unexpected resolution metadata: %+v", tc.query, got)
+		}
+		rows, _ := got["rows"].(map[string]any)
+		exactRow, _ := rows[tc.query].(map[string]any)
+		if exactRow == nil || exactRow["prompt_rate_per_mtok"] != tc.wantPtok {
+			t.Fatalf("%s exact row missing/mismatched: %+v", tc.query, got)
+		}
+	}
+
+	assertStatus(t, h, http.MethodGet, "/v1/rate-card?model=does-not-exist", "", "", "192.0.2.10", http.StatusNotFound)
+
+	expanded := assertStatus(t, h, http.MethodGet, "/v1/rate-card?expand_aliases=1", "", "", "192.0.2.10", http.StatusOK)
+	var expDoc struct {
+		Rows map[string]json.RawMessage `json:"rows"`
+	}
+	if err := json.Unmarshal(expanded.Body.Bytes(), &expDoc); err != nil {
+		t.Fatalf("expand_aliases decode: %v", err)
+	}
+	for _, key := range []string{"openai/gpt-6.2-astra", "google/gemini-4-neon", "qwen/qwen3-8b", "gpt-6.2-astra"} {
+		if _, ok := expDoc.Rows[key]; !ok {
+			t.Fatalf("expand_aliases missing %q in rows", key)
+		}
+	}
+
+	// Unfiltered /v1/rate-card still serves the untouched signed bytes from paired cache.
+	raw := assertStatus(t, h, http.MethodGet, "/v1/rate-card", "", "", "192.0.2.10", http.StatusOK)
+	if raw.Body.String() != signedBody {
+		t.Fatalf("unfiltered /v1/rate-card mutated signed bytes: %s", raw.Body.String())
+	}
+	if pathHits.Load() != 2 {
+		t.Fatalf("upstream fetch count=%d want 2 (1 paired fetch cached across derived lookups)", pathHits.Load())
 	}
 }

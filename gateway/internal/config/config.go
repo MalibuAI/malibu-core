@@ -64,6 +64,7 @@ type RouterBackendUpstreamConfig struct {
 type RouterBackendModelConfig struct {
 	ID                   string                        `yaml:"id"`
 	UpstreamID           string                        `yaml:"upstream_id"`
+	Aliases              []string                      `yaml:"aliases,omitempty"`
 	OwnedBy              string                        `yaml:"owned_by"`
 	BaseURL              string                        `yaml:"base_url,omitempty"`
 	APIKey               string                        `yaml:"api_key,omitempty"`
@@ -548,7 +549,7 @@ func Default() Config {
 			MaxFeedbackCommentBytes:      2000,
 			MaxFeedbackBodyBytes:         16 * 1024,
 			FeedbackRequestsPerIPPerHour: 10,
-			RequestBodyBytes:             16 << 20,
+			RequestBodyBytes:             32 << 20,
 		},
 		Capacity: CapacityConfig{
 			MonthlyBudgetUSD: 500, ReadyProviderDegradedThreshold: 1, ProjectedCostTier1Percent: 80, TierCooldownSeconds: 3600,

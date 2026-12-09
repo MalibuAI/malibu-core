@@ -858,6 +858,63 @@ func TestRateCardProjectionBuyerMuxOnly(t *testing.T) {
 	}
 }
 
+func TestRateCardModelQueryExactAndNormalizedParity(t *testing.T) {
+	rewards := config.RewardsConfig{
+		GlobalMultiplier: 1.0,
+		ProviderShare:    0.90,
+		RateCard: map[string]config.RateCardEntry{
+			"default":       {PromptCreditsPerMtok: 13500, PromptCacheHitCreditsPerMtok: 3375, CompletionCreditsPerMtok: 27000},
+			"gpt-6.2-astra": {PromptCreditsPerMtok: 3990000, PromptCacheHitCreditsPerMtok: 290000, CompletionCreditsPerMtok: 19990000},
+			"gemini-4-neon": {PromptCreditsPerMtok: 1850000, PromptCacheHitCreditsPerMtok: 120000, CompletionCreditsPerMtok: 9250000},
+			"qwen3-8b":      {PromptCreditsPerMtok: 13500, PromptCacheHitCreditsPerMtok: 3375, CompletionCreditsPerMtok: 27000},
+		},
+	}
+	server := buyer.NewServer(
+		pool.NewRegistry(nil),
+		zerolog.Nop(),
+		time.Unix(1716768000, 0),
+		buyer.WithBilling(nil, rewards),
+		buyer.WithRateCardUSDPerMillionCredits(1.0),
+	)
+	for _, tc := range []struct {
+		query      string
+		wantKey    string
+		wantPrompt int64
+	}{
+		{"openai/gpt-6.2-astra", "gpt-6.2-astra", 3990000},
+		{"google/gemini-4-neon", "gemini-4-neon", 1850000},
+		{"qwen/qwen3-8b", "qwen3-8b", 13500},
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/v1/rate-card?model="+tc.query, nil)
+		rr := httptest.NewRecorder()
+		server.Handler().ServeHTTP(rr, req)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("%s status=%d body=%s", tc.query, rr.Code, rr.Body.String())
+		}
+		var got struct {
+			Model       string `json:"model"`
+			ResolvedKey string `json:"resolved_key"`
+			Row         struct {
+				PromptRatePerMtok int64 `json:"prompt_rate_per_mtok"`
+			} `json:"row"`
+			Rows map[string]struct {
+				PromptRatePerMtok int64 `json:"prompt_rate_per_mtok"`
+			} `json:"rows"`
+		}
+		if err := json.Unmarshal(rr.Body.Bytes(), &got); err != nil {
+			t.Fatalf("json: %v", err)
+		}
+		if got.Model != tc.query || got.ResolvedKey != tc.wantKey || got.Row.PromptRatePerMtok != tc.wantPrompt || got.Rows[tc.query].PromptRatePerMtok != tc.wantPrompt {
+			t.Fatalf("%s got=%+v", tc.query, got)
+		}
+	}
+	miss := httptest.NewRecorder()
+	server.Handler().ServeHTTP(miss, httptest.NewRequest(http.MethodGet, "/v1/rate-card?model=unknown/model-x", nil))
+	if miss.Code != http.StatusNotFound {
+		t.Fatalf("unknown model lookup status=%d want 404", miss.Code)
+	}
+}
+
 func TestRateCardProjectionVersionChangesOnlyForProjectionFields(t *testing.T) {
 	base := config.RewardsConfig{
 		GlobalMultiplier: 1.0,

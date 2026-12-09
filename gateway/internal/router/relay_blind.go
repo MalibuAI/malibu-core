@@ -741,7 +741,7 @@ func (s *Server) walletMetadataRelayReplayCandidate(r *http.Request, session sto
 	if err != nil || !s.relayBlindEnvelopeFresh(env) {
 		return nil
 	}
-	if _, allowed := walletModelAllowlist(session)[env.Model]; !allowed || relayBlindWalletSessionCapExceeded(session.PerRequestTokenCap, env.InputTokenUpperBound, env.MaxOutputTokens, env.ReservationTokenCap) {
+	if !walletAllowlistMatches(walletModelAllowlist(session), env.Model) || relayBlindWalletSessionCapExceeded(session.PerRequestTokenCap, env.InputTokenUpperBound, env.MaxOutputTokens, env.ReservationTokenCap) {
 		return nil
 	}
 	replay := s.relayBlindReplayMaterial(session.AccountID, session.SessionID, env, body)
@@ -911,7 +911,7 @@ func (s *Server) rejectRelayBlindEnvelopePrecheck(w http.ResponseWriter, r *http
 }
 
 func relayBlindWalletSessionPrecheckError(session storage.WalletSession, model string, inputTokenUpperBound, maxOutputTokens, reservationTokenCap int64) (int, string, string) {
-	if _, ok := walletModelAllowlist(session)[model]; !ok {
+	if !walletAllowlistMatches(walletModelAllowlist(session), model) {
 		return http.StatusForbidden, "wallet_session_model_not_allowed", "Wallet session does not allow this model"
 	}
 	if relayBlindWalletSessionCapExceeded(session.PerRequestTokenCap, inputTokenUpperBound, maxOutputTokens, reservationTokenCap) {

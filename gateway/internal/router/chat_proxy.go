@@ -1932,7 +1932,10 @@ func (s *Server) forwardStreamingChat(w http.ResponseWriter, r *http.Request, re
 				}
 				anthropicTerminalFrame := false
 				if adapter := anthropicMessagesAdapterFromContext(r.Context()); adapter != nil && adapter.stream {
-					anthropicTerminalFrame = isPassThroughTerminalSSEErrorCode(terminalCode) || gatewayCleanLengthTruncationTerminalCode(terminalCode)
+					anthropicTerminalFrame = isPassThroughTerminalSSEErrorCode(terminalCode) ||
+						gatewayCleanLengthTruncationTerminalCode(terminalCode) ||
+						terminalCode == "stream_truncated" ||
+						terminalCode == "upstream_provider_error"
 					if gatewayCleanLengthTruncationTerminalCode(terminalCode) {
 						adapter.setFallbackStreamUsage(promptEstimate, cleanLengthFallbackCompletion(0))
 					}

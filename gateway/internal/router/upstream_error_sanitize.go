@@ -781,7 +781,7 @@ func isAllowedStreamErrorCode(code string) bool {
 		return true
 	}
 	switch code {
-	case "request_timeout", "privacy_class_unconfirmed", "stream_malformed", "upstream_provider_error", "provider_timeout", "context_length_exceeded", "invalid_request":
+	case "request_timeout", "privacy_class_unconfirmed", "stream_malformed", "upstream_provider_error", "provider_timeout", "context_length_exceeded", "invalid_request", "internal_error":
 		return true
 	default:
 		return false

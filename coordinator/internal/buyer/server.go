@@ -338,6 +338,8 @@ type Server struct {
 	provisionalWeight       float64
 	maxChatBodyBytes        int64
 	recovering              sync.Map
+	rateCardIndexMu         sync.Mutex
+	rateCardIndex           *rateCardLookupCache
 	poolCheckMu             sync.Mutex
 	poolCheckLast           map[string]time.Time
 	poolReadinessSources    map[string]receiptKeysBucket

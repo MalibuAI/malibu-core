@@ -159,6 +159,7 @@ type billingRecorder struct {
 	// to zero, so they may still carry the no-charge marker.
 	dispatchedThisAttemptFaultFlag string
 	hasFrozenDispatchEconomics     bool
+	reservationEconomicsBound      bool
 	frozenDispatchModel            string
 	frozenDispatchEconomics        economicsSnapshot
 	// routeSnapshotAttemptN is the pre-dispatch provider-dispatch
@@ -379,12 +380,29 @@ func (b *billingRecorder) setPromptTokenUpperBound(tokens int64) {
 // beginDispatchAttempt clears the per-attempt dispatched flag at the start
 // of every forwardWithFailover iteration. providerCredited is deliberately
 // NOT reset — it accumulates billed credits across the whole request.
+// Reservation-bound economics (prepaid / allowance quotes) survive failover
+// retries so settlement stays pinned to the reserved pricing generation.
 func (b *billingRecorder) beginDispatchAttempt() {
 	b.dispatchedThisAttempt = false
 	b.dispatchedThisAttemptFaultFlag = ""
-	b.hasFrozenDispatchEconomics = false
-	b.frozenDispatchModel = ""
-	b.frozenDispatchEconomics = economicsSnapshot{}
+	if !b.reservationEconomicsBound {
+		b.hasFrozenDispatchEconomics = false
+		b.frozenDispatchModel = ""
+		b.frozenDispatchEconomics = economicsSnapshot{}
+	}
+}
+
+// bindReservationEconomics pins the economics snapshot quoted during prepaid
+// or allowance admission so dispatch and any failover retry settle against the
+// exact same rate-card generation (SPEC-005-R015).
+func (b *billingRecorder) bindReservationEconomics(model string, econ economicsSnapshot) {
+	if b == nil {
+		return
+	}
+	b.frozenDispatchEconomics = econ
+	b.frozenDispatchModel = sanitizeRequestLogText(model)
+	b.hasFrozenDispatchEconomics = true
+	b.reservationEconomicsBound = true
 }
 
 // freezeDispatchEconomics captures ConfigSnapshotID, resolved RateEntry,
@@ -394,7 +412,7 @@ func (b *billingRecorder) freezeDispatchEconomics() {
 	if b == nil || b.server == nil || b.hasFrozenDispatchEconomics {
 		return
 	}
-	model := b.model
+	model := sanitizeRequestLogText(b.model)
 	b.frozenDispatchEconomics = b.server.economicsSnapshotForModel(model)
 	b.frozenDispatchModel = model
 	b.hasFrozenDispatchEconomics = true

@@ -132,6 +132,9 @@ func TestModelAliasesAndEquivalence(t *testing.T) {
 		{model: "openai/gpt-6.2-astra", wantAlias: "gpt-6.2-astra"},
 		{model: "google/gemini-4-neon", wantAlias: "gemini-4-neon"},
 		{model: "qwen/qwen3-8b", wantAlias: "qwen3-8b"},
+		{model: "openai/gpt-oss-20b", wantAlias: "gpt-oss-20b"},
+		{model: "meta-llama/llama-3.1-8b-instruct", wantAlias: "llama-3.1-8b-instruct"},
+		{model: "z-ai/glm-4.5-air", wantAlias: "glm-4.5-air"},
 		{model: "mlx-community/gemma-4-26b-a4b-it-4bit", wantAlias: "google-gemma-4-26b-a4b-it"},
 	} {
 		if !ModelsEquivalent(tc.model, tc.wantAlias) {
@@ -147,6 +150,24 @@ func TestModelAliasesAndEquivalence(t *testing.T) {
 		}
 		if !found {
 			t.Fatalf("ModelAliases(%q)=%v, want %q", tc.model, aliases, tc.wantAlias)
+		}
+	}
+}
+
+func TestIsPoolModelID(t *testing.T) {
+	for _, tc := range []struct {
+		model string
+		want  bool
+	}{
+		{"pool/team-a", true},
+		{" pool/team-a ", true},
+		{"POOL/team-a", true},
+		{"openai/pool/team-a", true},
+		{"qwen/qwen3-8b", false},
+		{"", false},
+	} {
+		if got := IsPoolModelID(tc.model); got != tc.want {
+			t.Fatalf("IsPoolModelID(%q) = %v, want %v", tc.model, got, tc.want)
 		}
 	}
 }

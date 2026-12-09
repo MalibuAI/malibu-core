@@ -5046,7 +5046,7 @@ func walletModelAllowlistsEquivalent(challengeJSON, proofJSON string) bool {
 			if matched[i] {
 				continue
 			}
-			if chModel == proofModel || (!strings.HasPrefix(strings.ToLower(chModel), "pool/") && !strings.HasPrefix(strings.ToLower(proofModel), "pool/") && config.ModelsEquivalent(chModel, proofModel)) {
+			if chModel == proofModel || (!config.IsPoolModelID(chModel) && !config.IsPoolModelID(proofModel) && config.ModelsEquivalent(chModel, proofModel)) {
 				matched[i] = true
 				found = true
 				break
@@ -5064,12 +5064,12 @@ func walletSessionAllowsModel(allowlistJSON, modelID string) bool {
 	if err := json.Unmarshal([]byte(allowlistJSON), &models); err != nil {
 		return false
 	}
-	isPool := strings.HasPrefix(strings.ToLower(modelID), "pool/")
+	isPool := config.IsPoolModelID(modelID)
 	for _, model := range models {
 		if model == modelID {
 			return true
 		}
-		if !isPool && !strings.HasPrefix(strings.ToLower(model), "pool/") && config.ModelsEquivalent(model, modelID) {
+		if !isPool && !config.IsPoolModelID(model) && config.ModelsEquivalent(model, modelID) {
 			return true
 		}
 	}

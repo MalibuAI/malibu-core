@@ -671,3 +671,30 @@ SELECT lrc.prompt_rate_per_mtok, lrc.completion_rate_per_mtok, lpis.config_snaps
 			p2, c2, snap2, b.cfg.RateCard["model-a"].PromptCreditsPerMtok, b.cfg.RateCard["model-a"].CompletionCreditsPerMtok, b.id)
 	}
 }
+
+func TestBillingRecorderFreezeSanitizesModelAndPreservesReservationAcrossFailover(t *testing.T) {
+	h, a := newEconHarness(t)
+	b := h.newGen(t, "B", 3_000_000, 5_000_000)
+
+	// Whitespace model name must match sanitized row.Model after freezeDispatchEconomics.
+	rec := h.server.newBillingRecorder(httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil), &forwardState{}, time.Now().UTC(), "req-ws-1", "", "", requestlog.AuthenticatedAccount{}, false)
+	rec.setModel(" model-a ")
+	rec.freezeDispatchEconomics()
+	if !rec.hasFrozenDispatchEconomics || rec.frozenDispatchModel != "model-a" || rec.frozenDispatchEconomics.snapshotID != a.id {
+		t.Fatalf("unexpected frozen dispatch state: has=%v model=%q snap=%d want model-a/%d",
+			rec.hasFrozenDispatchEconomics, rec.frozenDispatchModel, rec.frozenDispatchEconomics.snapshotID, a.id)
+	}
+
+	// Reservation-bound economics must survive beginDispatchAttempt across a mid-failover reload.
+	rec2 := h.server.newBillingRecorder(httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil), &forwardState{}, time.Now().UTC(), "req-res-1", "", "", requestlog.AuthenticatedAccount{}, false)
+	rec2.setModel("model-a")
+	rec2.bindReservationEconomics(" model-a ", h.server.economicsSnapshotForModel("model-a"))
+	h.publish(b)
+	h.assertServing(t, b)
+	rec2.beginDispatchAttempt()
+	rec2.freezeDispatchEconomics()
+	if !rec2.hasFrozenDispatchEconomics || rec2.frozenDispatchEconomics.snapshotID != a.id {
+		t.Fatalf("reservation-bound economics lost across failover: snap=%d want Gen A (%d)",
+			rec2.frozenDispatchEconomics.snapshotID, a.id)
+	}
+}

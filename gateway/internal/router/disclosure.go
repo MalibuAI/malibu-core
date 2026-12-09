@@ -597,34 +597,40 @@ func (s *Server) tier1DisclosureForModels(body map[string]any, ctxs ...context.C
 		}
 	}
 	hasRouted, hasPool := bodyModelComposition(body)
-	if hasRouted {
-		if state == "all" {
-			if hasPool || verified > 0 {
-				state = "partial"
-			} else {
-				state = "none"
-			}
-		}
+	state = downgradeDisclosureStateForRouted(state, hasRouted, hasPool)
+	if hasRouted && !hasPool {
+		verified = 0
+		uncatalogued = 0
 	}
-	providerLegState := metadata.Tier2.EncryptedLeg.disclosureState()
+	providerLegState := downgradeDisclosureStateForRouted(metadata.Tier2.EncryptedLeg.disclosureState(), hasRouted, hasPool)
 	encryptedLeg := metadata.Tier2.EncryptedLeg.toDisclosure()
-	if hasRouted && providerLegState == "all" {
-		if hasPool {
-			providerLegState = "partial"
-		} else {
-			providerLegState = "none"
-		}
+	if encryptedLeg.State != providerLegState {
 		encryptedLeg.State = providerLegState
 		encryptedLeg.Mixed = providerLegState == "partial"
 		if providerLegState == "none" {
 			encryptedLeg.EncryptedProviderCount = 0
 		}
 	}
+	attestationState := downgradeDisclosureStateForRouted(metadata.Tier2.Attestation.disclosureState(), hasRouted, hasPool)
+	attestation := metadata.Tier2.Attestation.toDisclosure()
+	if attestation.State != attestationState {
+		attestation.State = attestationState
+		attestation.Mixed = attestationState == "partial"
+		if attestationState == "none" {
+			attestation.AttestedProviderCount = 0
+			attestation.UnsupportedProviderCount = 0
+		}
+	}
+	safetyState := downgradeDisclosureStateForRouted(metadata.Tier2.BehavioralSafety.disclosureState(), hasRouted, hasPool)
+	safety := metadata.Tier2.BehavioralSafety.toDisclosure()
+	if safety.State != safetyState {
+		safety.State = safetyState
+	}
 	disclosure.Version = "v0.8+tier2-v0.2"
 	disclosure.ModelHashVerified = state
 	disclosure.ProviderLegEncryption = providerLegState
-	disclosure.HardwareAttestation = metadata.Tier2.Attestation.disclosureState()
-	disclosure.UntrustedProviderSafety = metadata.Tier2.BehavioralSafety.disclosureState()
+	disclosure.HardwareAttestation = attestationState
+	disclosure.UntrustedProviderSafety = safetyState
 	disclosure.Tier2 = &tier2Disclosure{
 		Phase: phase,
 		ModelHash: modelHashDisclosure{
@@ -634,10 +640,23 @@ func (s *Server) tier1DisclosureForModels(body map[string]any, ctxs ...context.C
 			Mixed:                     state == "partial",
 		},
 		EncryptedLeg:     encryptedLeg,
-		Attestation:      metadata.Tier2.Attestation.toDisclosure(),
-		BehavioralSafety: metadata.Tier2.BehavioralSafety.toDisclosure(),
+		Attestation:      attestation,
+		BehavioralSafety: safety,
 	}
 	return disclosure, true
+}
+
+func downgradeDisclosureStateForRouted(state string, hasRouted, hasPool bool) string {
+	if !hasRouted || state == "" || state == "none" || state == "unsupported" {
+		return state
+	}
+	if !hasPool {
+		return "none"
+	}
+	if state == "all" || state == "enforced" {
+		return "partial"
+	}
+	return state
 }
 
 func bodyModelComposition(body map[string]any) (hasRouted, hasPool bool) {

@@ -2,9 +2,9 @@ package router
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -114,8 +114,10 @@ func publicFeedCacheTTL(upstreamPath string) time.Duration {
 	return publicRateCardCacheTTL
 }
 
+const maxRateCardModelQueryBytes = 256
+
 func (s *Server) handlePublicRateCard(w http.ResponseWriter, r *http.Request) {
-	if r.Method == http.MethodGet {
+	if r.Method == http.MethodGet || r.Method == http.MethodHead {
 		modelQuery := strings.TrimSpace(r.URL.Query().Get("model"))
 		expandRaw := strings.TrimSpace(r.URL.Query().Get("expand_aliases"))
 		expandAliases := expandRaw == "1" || strings.EqualFold(expandRaw, "true")
@@ -167,135 +169,233 @@ type publicRateCardDoc struct {
 	Rows                 map[string]json.RawMessage `json:"rows"`
 }
 
+type publicRateCardIndexedRow struct {
+	key string
+	row json.RawMessage
+}
+
+type publicRateCardDerivedCache struct {
+	hash          [32]byte
+	doc           publicRateCardDoc
+	exact         map[string]json.RawMessage
+	lower         map[string]publicRateCardIndexedRow
+	norm          map[string]publicRateCardIndexedRow
+	defaultRow    *publicRateCardIndexedRow
+	expandedBytes []byte
+}
+
+func (s *Server) derivedRateCardCache(rawBody []byte) (*publicRateCardDerivedCache, bool) {
+	sum := sha256.Sum256(rawBody)
+	s.rateCardDerivedMu.Lock()
+	cached := s.rateCardDerived
+	s.rateCardDerivedMu.Unlock()
+	if cached != nil && cached.hash == sum {
+		return cached, true
+	}
+
+	var doc publicRateCardDoc
+	if err := json.Unmarshal(rawBody, &doc); err != nil || doc.Rows == nil {
+		return nil, false
+	}
+
+	keys := make([]string, 0, len(doc.Rows))
+	for k := range doc.Rows {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	built := &publicRateCardDerivedCache{
+		hash:  sum,
+		doc:   doc,
+		exact: make(map[string]json.RawMessage, len(doc.Rows)),
+		lower: make(map[string]publicRateCardIndexedRow, len(doc.Rows)),
+		norm:  make(map[string]publicRateCardIndexedRow, len(doc.Rows)),
+	}
+	for _, k := range keys {
+		row := doc.Rows[k]
+		if strings.EqualFold(k, "default") {
+			if built.defaultRow == nil || k == "default" {
+				entry := publicRateCardIndexedRow{key: k, row: row}
+				built.defaultRow = &entry
+			}
+			continue
+		}
+		built.exact[k] = row
+		lk := strings.ToLower(k)
+		if _, exists := built.lower[lk]; !exists {
+			built.lower[lk] = publicRateCardIndexedRow{key: k, row: row}
+		}
+		if nk := config.NormalizeModelKey(k); nk != "" && !strings.EqualFold(nk, "default") {
+			if _, exists := built.norm[nk]; !exists {
+				built.norm[nk] = publicRateCardIndexedRow{key: k, row: row}
+			}
+		}
+	}
+
+	expandedRows := make(map[string]json.RawMessage, len(doc.Rows))
+	for k, v := range doc.Rows {
+		expandedRows[k] = v
+	}
+	if s.routerBackend != nil {
+		for _, m := range s.routerBackend.ordered {
+			_, row, ok := s.lookupPublicRateCardRowCached(built, m.ID)
+			if !ok {
+				continue
+			}
+			aliases := make([]string, 0, 1+len(m.Aliases)+4)
+			aliases = append(aliases, m.ID)
+			aliases = append(aliases, m.Aliases...)
+			aliases = append(aliases, config.ModelAliases(m.ID, m.Aliases...)...)
+			for _, alias := range aliases {
+				alias = strings.TrimSpace(alias)
+				if alias == "" || strings.EqualFold(alias, "default") {
+					continue
+				}
+				if _, exists := expandedRows[alias]; !exists {
+					expandedRows[alias] = row
+				}
+			}
+		}
+	}
+	expandedDoc := doc
+	expandedDoc.Rows = expandedRows
+	expandedBytes, err := json.Marshal(expandedDoc)
+	if err != nil {
+		return nil, false
+	}
+	built.expandedBytes = expandedBytes
+
+	s.rateCardDerivedMu.Lock()
+	s.rateCardDerived = built
+	s.rateCardDerivedMu.Unlock()
+	return built, true
+}
+
+func writeDerivedRateCardError(w http.ResponseWriter, method string, status int, errType, code, msg string) {
+	if method == http.MethodHead {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		return
+	}
+	writeError(w, status, errType, code, msg)
+}
+
 func (s *Server) serveDerivedRateCardView(w http.ResponseWriter, r *http.Request, modelQuery string, expandAliases bool) {
-	header, rawBody, ok, fetch := s.resolveRateCardBody(r)
+	if !s.admitPublicStatsFeed(w, r, publicRateCardPath) {
+		return
+	}
+	if len(modelQuery) > maxRateCardModelQueryBytes {
+		writeDerivedRateCardError(w, r.Method, http.StatusNotFound, "invalid_request_error", "not_found", "Requested model has no rate-card row")
+		return
+	}
+	_, rawBody, ok, fetch := s.resolveRateCardBody(r)
 	if !ok {
 		s.writeFetchedPublicFeed(w, r, fetch, "coordinator_rate_card_error", "Coordinator rate-card error")
 		return
 	}
-	var doc publicRateCardDoc
-	if err := json.Unmarshal(rawBody, &doc); err != nil || doc.Rows == nil {
-		writeError(w, http.StatusBadGateway, "api_error", "coordinator_rate_card_error", "Coordinator rate-card error")
+	cache, ok := s.derivedRateCardCache(rawBody)
+	if !ok {
+		writeDerivedRateCardError(w, r.Method, http.StatusBadGateway, "api_error", "coordinator_rate_card_error", "Coordinator rate-card error")
 		return
 	}
 	if modelQuery != "" {
-		resolvedKey, row, found := s.lookupPublicRateCardRow(doc.Rows, modelQuery)
+		resolvedKey, row, found := s.lookupPublicRateCardRowCached(cache, modelQuery)
 		if !found {
-			writeError(w, http.StatusNotFound, "invalid_request_error", "model_not_found", fmt.Sprintf("Model %q has no rate-card row", modelQuery))
+			writeDerivedRateCardError(w, r.Method, http.StatusNotFound, "invalid_request_error", "not_found", "Requested model has no rate-card row")
+			return
+		}
+		w.Header().Set("Cache-Control", "private, max-age=60")
+		if r.Method == http.MethodHead {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
 			return
 		}
 		resp := map[string]any{
-			"version":        doc.Version,
-			"policy_version": doc.PolicyVersion,
-			"generated_at":   doc.GeneratedAt,
+			"version":        cache.doc.Version,
+			"policy_version": cache.doc.PolicyVersion,
+			"generated_at":   cache.doc.GeneratedAt,
 			"model":          modelQuery,
 			"resolved_key":   resolvedKey,
 			"row":            row,
 			"rows":           map[string]json.RawMessage{modelQuery: row},
 		}
-		if len(doc.USDPerMillionCredits) > 0 {
-			resp["usd_per_million_credits"] = doc.USDPerMillionCredits
-		}
-		if cc := header.Get("Cache-Control"); cc != "" {
-			w.Header().Set("Cache-Control", cc)
-		} else {
-			w.Header().Set("Cache-Control", "public, max-age=300")
+		if len(cache.doc.USDPerMillionCredits) > 0 {
+			resp["usd_per_million_credits"] = cache.doc.USDPerMillionCredits
 		}
 		writeJSON(w, http.StatusOK, resp)
 		return
 	}
 	if expandAliases {
-		s.expandPublicRateCardRows(doc.Rows)
+		w.Header().Set("Cache-Control", "private, max-age=60")
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		if r.Method == http.MethodHead {
+			return
+		}
+		_, _ = w.Write(cache.expandedBytes)
+		return
 	}
-	if cc := header.Get("Cache-Control"); cc != "" {
-		w.Header().Set("Cache-Control", cc)
-	} else {
-		w.Header().Set("Cache-Control", "public, max-age=300")
-	}
-	writeJSON(w, http.StatusOK, doc)
 }
 
-func (s *Server) lookupPublicRateCardRow(rows map[string]json.RawMessage, model string) (string, json.RawMessage, bool) {
+func (s *Server) lookupPublicRateCardRowCached(cache *publicRateCardDerivedCache, model string) (string, json.RawMessage, bool) {
 	query := strings.TrimSpace(model)
-	if query == "" || len(rows) == 0 {
+	if query == "" || cache == nil {
+		return "", nil, false
+	}
+	if strings.EqualFold(query, "default") {
+		if cache.defaultRow != nil {
+			return cache.defaultRow.key, cache.defaultRow.row, true
+		}
 		return "", nil, false
 	}
 	candidates := []string{query}
 	if s.routerBackend != nil {
 		if m, ok := s.routerBackend.matchModel(query); ok {
-			candidates = append(candidates, m.ID, m.UpstreamID)
+			candidates = append(candidates, m.ID)
 			candidates = append(candidates, m.Aliases...)
 		}
 	}
-	keys := make([]string, 0, len(rows))
-	for k := range rows {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	allowDefault := strings.EqualFold(query, "default")
 	for _, cand := range candidates {
-		if cand == "" {
+		cand = strings.TrimSpace(cand)
+		if cand == "" || strings.EqualFold(cand, "default") {
 			continue
 		}
-		if row, ok := rows[cand]; ok && (allowDefault || cand != "default") {
+		if row, ok := cache.exact[cand]; ok {
 			return cand, row, true
 		}
-		for _, k := range keys {
-			if !allowDefault && k == "default" {
-				continue
-			}
-			if strings.EqualFold(k, cand) {
-				return k, rows[k], true
-			}
+		if entry, ok := cache.lower[strings.ToLower(cand)]; ok {
+			return entry.key, entry.row, true
 		}
 	}
 	for _, cand := range candidates {
 		norm := config.NormalizeModelKey(cand)
-		if norm == "" || (!allowDefault && norm == "default") {
-			continue
-		}
-		if row, ok := rows[norm]; ok {
-			return norm, row, true
-		}
-		for _, k := range keys {
-			if !allowDefault && k == "default" {
-				continue
+		if norm != "" && !strings.EqualFold(norm, "default") {
+			if row, ok := cache.exact[norm]; ok {
+				return norm, row, true
 			}
-			if strings.EqualFold(k, norm) || config.NormalizeModelKey(k) == norm {
-				return k, rows[k], true
+			if entry, ok := cache.lower[norm]; ok {
+				return entry.key, entry.row, true
+			}
+			if entry, ok := cache.norm[norm]; ok {
+				return entry.key, entry.row, true
 			}
 		}
 		for _, alias := range config.ModelAliases(cand) {
-			if !allowDefault && alias == "default" {
+			if alias == "" || strings.EqualFold(alias, "default") {
 				continue
 			}
-			if row, ok := rows[alias]; ok {
+			if row, ok := cache.exact[alias]; ok {
 				return alias, row, true
+			}
+			if entry, ok := cache.lower[strings.ToLower(alias)]; ok {
+				return entry.key, entry.row, true
+			}
+			if entry, ok := cache.norm[config.NormalizeModelKey(alias)]; ok {
+				return entry.key, entry.row, true
 			}
 		}
 	}
 	return "", nil, false
-}
-
-func (s *Server) expandPublicRateCardRows(rows map[string]json.RawMessage) {
-	if s.routerBackend == nil {
-		return
-	}
-	for _, m := range s.routerBackend.ordered {
-		_, row, ok := s.lookupPublicRateCardRow(rows, m.ID)
-		if !ok {
-			continue
-		}
-		for _, alias := range append([]string{m.ID}, m.Aliases...) {
-			alias = strings.TrimSpace(alias)
-			if alias == "" || alias == "default" {
-				continue
-			}
-			if _, exists := rows[alias]; !exists {
-				rows[alias] = row
-			}
-		}
-	}
 }
 
 func (s *Server) handlePublicRateCardSig(w http.ResponseWriter, r *http.Request) {

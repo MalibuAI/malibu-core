@@ -106,6 +106,8 @@ type Server struct {
 	routedInFlight     map[string]struct{}
 	prepaidZeroProbeMu sync.Mutex
 	prepaidZeroProbe   map[string]time.Time
+	rateCardDerivedMu  sync.Mutex
+	rateCardDerived    *publicRateCardDerivedCache
 }
 
 // readStore returns the read-only view of the database. M2-4: this
@@ -542,7 +544,8 @@ func normalizeModelsResponse(body map[string]any) {
 		}
 		caps, hasCaps := entry["capabilities"].(map[string]any)
 		ctxLen, hasCtx := entry["context_length"]
-		if !hasCtx || !valueIsPositiveNumber(ctxLen) {
+		hasCtx = hasCtx && valueIsPositiveNumber(ctxLen)
+		if !hasCtx {
 			if maxCtx, ok := entry["max_context_tokens"]; ok && valueIsPositiveNumber(maxCtx) {
 				ctxLen = maxCtx
 				hasCtx = true

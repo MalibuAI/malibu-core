@@ -882,8 +882,10 @@ func TestWalletSessionAliasNormalizationChallengeModelsAndAdmission(t *testing.T
 	h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(cfg *config.Config) {
 		cfg.Public.BaseURL = "https://api.malibu.test"
 		cfg.Auth.WalletSessions.Enabled = true
-		cfg.Auth.WalletSessions.BearerHashKeys = map[string]string{"k1": "bearer-secret-1"}
+		cfg.Auth.WalletSessions.BearerHashKeys = map[string]string{"k1": strings.Repeat("b", 32)}
 		cfg.Auth.WalletSessions.CurrentBearerHashKeyID = "k1"
+		cfg.Auth.WalletSessions.WalletFingerprintSecret = strings.Repeat("f", 32)
+		cfg.Auth.WalletSessions.MetadataRequestsPerMinute = 100
 		cfg.Coordinator.BuyerURL = coordinator.URL
 		cfg.Coordinator.OperatorURL = coordinator.URL
 	})
@@ -955,5 +957,39 @@ func TestWalletSessionAliasNormalizationChallengeModelsAndAdmission(t *testing.T
 		ExpiresAt: fixedNow().Add(time.Hour),
 	}); err == nil {
 		t.Fatal("expected other-model to be denied by wallet session allowlist")
+	}
+	// Pool-scoped models must never match a global allowlist entry via normalization.
+	if _, err := store.AdmitWalletSessionInference(context.Background(), storage.WalletSessionAdmissionRequest{
+		AccountID:       "acct_wallet_alias",
+		SessionID:       client.SessionID,
+		Method:          http.MethodPost,
+		CanonicalRoute:  "/v1/chat/completions",
+		RequestID:       "req_pool_deny",
+		ModelID:         "pool/x/qwen3-8b",
+		WindowDate:      fixedNow().UTC().Format("2006-01-02"),
+		RequestedTokens: 10,
+		DailyQuota:      100000,
+		Replay: storage.WalletSessionReplayMaterial{
+			SessionID:           client.SessionID,
+			RequestID:           "req_pool_deny",
+			Method:              http.MethodPost,
+			CanonicalRoute:      "/v1/chat/completions",
+			SemanticHeadersHash: []byte("headers"),
+			RawBodyHash:         []byte("body3"),
+			BodyBytes:           12,
+		},
+		CreatedAt: fixedNow(),
+		ExpiresAt: fixedNow().Add(time.Hour),
+	}); err == nil {
+		t.Fatal("expected pool/x/qwen3-8b to be denied by global qwen/qwen3-8b allowlist")
+	}
+
+	// Pool allowlists require exact matching and reject spoofed prefixes/whitespace.
+	poolSet := walletModelAllowlist(storage.WalletSession{ModelAllowlistJSON: `["pool/team-a"]`})
+	if !poolSet.matches("pool/team-a") {
+		t.Fatal("expected exact pool/team-a to be allowed")
+	}
+	if poolSet.matches("openai/pool/team-a") || poolSet.matches(" pool/team-a") {
+		t.Fatal("expected spoofed/whitespace pool model IDs to be rejected")
 	}
 }

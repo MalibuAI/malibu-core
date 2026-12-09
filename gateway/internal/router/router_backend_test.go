@@ -3473,7 +3473,11 @@ func TestRouterBackendModelsSchemaParityDisclosureBreakerAndSpilloverGuard(t *te
 				},
 			})
 		case "/poolz":
-			writeJSON(w, http.StatusOK, map[string]any{"pool": []any{}})
+			writeJSON(w, http.StatusOK, map[string]any{
+				"pool": []map[string]any{
+					{"model_id": "meta-llama/llama-3.2-3b-instruct", "state": "ready", "slots_free": 1, "slots_total": 1, "max_context_tokens": 32768, "auth_state": "bearer_validated"},
+				},
+			})
 		case "/internal/routed-billing/admit":
 			writeJSON(w, http.StatusOK, routedBillingAdmitResponse{
 				HoldID: "rh_parity_1", AccountID: "acct-parity", RequestID: "r1",
@@ -3553,6 +3557,16 @@ func TestRouterBackendModelsSchemaParityDisclosureBreakerAndSpilloverGuard(t *te
 					MaxOutputTokens: 2048,
 					ContextWindow:   8192,
 				},
+				{
+					ID:              "meta-llama/llama-3.2-3b-instruct",
+					UpstreamID:      "meta-llama/llama-3.2-3b-instruct",
+					BaseURL:         upBackup.URL,
+					APIKey:          "router-secret",
+					AllowSpillover:  true,
+					MaxOutputTokens: 2048,
+					ContextWindow:   256, // Small context window & non-vision to verify spillover guards.
+					Vision:          false,
+				},
 			},
 		}
 	})
@@ -3575,6 +3589,10 @@ func TestRouterBackendModelsSchemaParityDisclosureBreakerAndSpilloverGuard(t *te
 	// Reset coordinator hits after failing direct call -> spillover check later expects 0 upstream hits.
 	if rec := postBody("openai/gpt-6.2-astra"); rec.Code != http.StatusOK {
 		t.Fatalf("expected failover to backup upstream 200, got %d %s", rec.Code, rec.Body.String())
+	}
+	// Configured alias must also route directly to the routed model.
+	if rec := postBody("astra-alias"); rec.Code != http.StatusOK {
+		t.Fatalf("expected configured alias astra-alias to route 200, got %d %s", rec.Code, rec.Body.String())
 	}
 	upstreamHits.Store(0)
 	coordSpillHits.Store(0)
@@ -3656,7 +3674,7 @@ func TestRouterBackendModelsSchemaParityDisclosureBreakerAndSpilloverGuard(t *te
 	// Large prompt > routed ContextWindow (256) must NOT spill over to router_backend.
 	largePrompt := strings.Repeat("word ", 600) // ~3000 bytes -> ~750 estimated tokens > 256 ContextWindow
 	bigReq := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(
-		fmt.Sprintf(`{"model":"openai/gpt-6.2-astra","messages":[{"role":"user","content":%q}]}`, largePrompt),
+		fmt.Sprintf(`{"model":"meta-llama/llama-3.2-3b-instruct","messages":[{"role":"user","content":%q}]}`, largePrompt),
 	))
 	bigReq.Header.Set("Content-Type", "application/json")
 	bigReq.Header.Set("Authorization", "Bearer "+key)
@@ -3670,5 +3688,43 @@ func TestRouterBackendModelsSchemaParityDisclosureBreakerAndSpilloverGuard(t *te
 	}
 	if coordSpillHits.Load() != 1 {
 		t.Fatalf("expected coordinator attempt on blocked spillover, hits=%d", coordSpillHits.Load())
+	}
+
+	// Vision request must NOT spill over onto a non-vision routed model.
+	visReq := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(
+		`{"model":"meta-llama/llama-3.2-3b-instruct","messages":[{"role":"user","content":[{"type":"text","text":"hi"},{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}}]}]}`,
+	))
+	visReq.Header.Set("Content-Type", "application/json")
+	visReq.Header.Set("Authorization", "Bearer "+key)
+	visRec := httptest.NewRecorder()
+	h.ServeHTTP(visRec, visReq)
+	if visRec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("vision request should not spill over onto non-vision route, got status=%d body=%s", visRec.Code, visRec.Body.String())
+	}
+	if upstreamHits.Load() != 0 {
+		t.Fatalf("vision spillover hit non-vision upstream %d times, want 0", upstreamHits.Load())
+	}
+}
+
+func TestTier2DisclosureRoutedOnlyDowngradesAllDimensions(t *testing.T) {
+	for _, tc := range []struct {
+		state     string
+		hasRouted bool
+		hasPool   bool
+		want      string
+	}{
+		{"all", true, false, "none"},
+		{"partial", true, false, "none"},
+		{"enforced", true, false, "none"},
+		{"all", true, true, "partial"},
+		{"enforced", true, true, "partial"},
+		{"partial", true, true, "partial"},
+		{"none", true, false, "none"},
+		{"unsupported", true, false, "unsupported"},
+		{"all", false, true, "all"},
+	} {
+		if got := downgradeDisclosureStateForRouted(tc.state, tc.hasRouted, tc.hasPool); got != tc.want {
+			t.Fatalf("downgradeDisclosureStateForRouted(%q, routed=%v, pool=%v)=%q want %q", tc.state, tc.hasRouted, tc.hasPool, got, tc.want)
+		}
 	}
 }

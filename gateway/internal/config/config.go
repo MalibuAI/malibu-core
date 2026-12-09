@@ -1196,6 +1196,22 @@ func validateRouterBackendConfig(rb RouterBackendConfig, keyHashSecret string) e
 		}
 		seenIDs[id] = struct{}{}
 		seenNorm[norm] = id
+		for j, rawAlias := range m.Aliases {
+			alias := strings.TrimSpace(rawAlias)
+			aliasNorm := NormalizeModelKey(alias)
+			if alias == "" || aliasNorm == "" {
+				return fmt.Errorf("router_backend.models[%d].aliases[%d] must be non-empty", i, j)
+			}
+			if strings.EqualFold(alias, "default") || aliasNorm == "default" {
+				return fmt.Errorf("router_backend.models[%d].aliases[%d] cannot alias reserved key %q", i, j, "default")
+			}
+			if IsPoolModelID(alias) {
+				return fmt.Errorf("router_backend.models[%d].aliases[%d] cannot use pool/ namespace", i, j)
+			}
+			if strings.ContainsAny(alias, " \t\r\n") {
+				return fmt.Errorf("router_backend.models[%d].aliases[%d] contains invalid whitespace", i, j)
+			}
+		}
 		if strings.TrimSpace(m.UpstreamID) == "" && len(m.Upstreams) == 0 {
 			return fmt.Errorf("router_backend.models[%d].upstream_id must be non-empty", i)
 		}
@@ -1247,6 +1263,26 @@ func validateRouterBackendConfig(rb RouterBackendConfig, keyHashSecret string) e
 		}
 		if m.ContextWindow <= 0 {
 			return fmt.Errorf("router_backend.models[%d].context_window must be > 0", i)
+		}
+	}
+	seenAliasLower := make(map[string]string, len(rb.Models))
+	for _, m := range rb.Models {
+		id := strings.TrimSpace(m.ID)
+		seenAliasLower[strings.ToLower(id)] = id
+	}
+	for i, m := range rb.Models {
+		id := strings.TrimSpace(m.ID)
+		for j, rawAlias := range m.Aliases {
+			alias := strings.TrimSpace(rawAlias)
+			lower := strings.ToLower(alias)
+			if prev, exists := seenAliasLower[lower]; exists && prev != id {
+				return fmt.Errorf("router_backend.models[%d].aliases[%d] %q collides with model %q", i, j, alias, prev)
+			}
+			aliasNorm := NormalizeModelKey(alias)
+			if prev, exists := seenNorm[aliasNorm]; exists && prev != id {
+				return fmt.Errorf("router_backend.models[%d].aliases[%d] %q collides with model %q under normalization", i, j, alias, prev)
+			}
+			seenAliasLower[lower] = id
 		}
 	}
 	return nil

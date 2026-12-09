@@ -163,6 +163,24 @@ func newRouterBackendManager(cfg config.RouterBackendConfig, keyHashSecret strin
 		byKey[config.NormalizeModelKey(m.ID)] = m
 		modelSem[m.ID] = make(chan struct{}, perModelCap)
 	}
+	// Index operator-configured aliases second so primary model IDs always win.
+	for _, m := range cfg.Models {
+		for _, rawAlias := range m.Aliases {
+			alias := strings.TrimSpace(rawAlias)
+			if alias == "" || strings.EqualFold(alias, "default") || config.IsPoolModelID(alias) {
+				continue
+			}
+			lower := strings.ToLower(alias)
+			if _, exists := byKey[lower]; !exists {
+				byKey[lower] = m
+			}
+			if norm := config.NormalizeModelKey(alias); norm != "" && norm != "default" {
+				if _, exists := byKey[norm]; !exists {
+					byKey[norm] = m
+				}
+			}
+		}
+	}
 	secret := strings.TrimSpace(cfg.CacheKeySecret)
 	if secret == "" {
 		secret = keyHashSecret
@@ -547,12 +565,14 @@ func (s *Server) mergeRouterBackendModels(body map[string]any, poolID string, is
 		}
 	}
 	for _, m := range s.routerBackend.ordered {
-		if _, exists := seenNorm[config.NormalizeModelKey(m.ID)]; exists {
+		normID := config.NormalizeModelKey(m.ID)
+		if _, exists := seenNorm[normID]; exists {
 			continue
 		}
 		if s.routerBackend.allBreakersOpen(m, now) {
 			continue
 		}
+		seenNorm[normID] = struct{}{}
 		ownedBy := strings.TrimSpace(m.OwnedBy)
 		if ownedBy == "" {
 			ownedBy = "macprovider"
@@ -563,19 +583,21 @@ func (s *Server) mergeRouterBackendModels(body map[string]any, poolID string, is
 			toolChoice = []string{"auto", "none", "required", "named"}
 		}
 		caps := map[string]any{
-			"max_output_tokens":  maxOut,
-			"context_length":     m.ContextWindow,
-			"max_context_tokens": m.ContextWindow,
-			"vision":             m.Vision,
-			"reasoning":          m.Reasoning,
-			"tools":              m.Tools,
-			"response_format":    m.ResponseFormat,
-			"tool_choice":        toolChoice,
+			"max_output_tokens": maxOut,
+			"vision":            m.Vision,
+			"reasoning":         m.Reasoning,
+			"tools":             m.Tools,
+			"response_format":   m.ResponseFormat,
+			"tool_choice":       toolChoice,
 		}
-		if m.EHBPEnabled && s.cfg.Features.EHBP.Enabled {
+		if m.ContextWindow > 0 {
+			caps["context_length"] = m.ContextWindow
+			caps["max_context_tokens"] = m.ContextWindow
+		}
+		if m.EHBPEnabled && strings.TrimSpace(m.EHBPUpstreamURL) != "" && s.cfg.Features.EHBP.Enabled {
 			caps["ehbp"] = true
 		}
-		data = append(data, map[string]any{
+		entry := map[string]any{
 			"id":                   m.ID,
 			"object":               "model",
 			"created":              created,
@@ -583,11 +605,14 @@ func (s *Server) mergeRouterBackendModels(body map[string]any, poolID string, is
 			"routed":               true,
 			"aliases":              routedModelAliases(m, seenExactLower),
 			"max_output_tokens":    maxOut,
-			"context_length":       m.ContextWindow,
-			"max_context_tokens":   m.ContextWindow,
 			"supported_parameters": supportedParametersForCapabilities(m.Tools, m.Reasoning, m.ResponseFormat),
 			"capabilities":         caps,
-		})
+		}
+		if m.ContextWindow > 0 {
+			entry["context_length"] = m.ContextWindow
+			entry["max_context_tokens"] = m.ContextWindow
+		}
+		data = append(data, entry)
 	}
 	body["data"] = data
 }
@@ -1204,12 +1229,16 @@ func (s *Server) isRoutedSpilloverEligible(
 	requestedPrivacy, poolID, engineClass string,
 	chat chatRequest,
 	promptEstimate int64,
+	rawBody []byte,
 ) (config.RouterBackendModelConfig, bool) {
 	if s.routerBackend == nil || r.Context().Err() != nil {
 		return config.RouterBackendModelConfig{}, false
 	}
 	modelCfg, ok := s.routerBackend.matchModel(chat.Model)
 	if !ok || !modelCfg.AllowSpillover {
+		return config.RouterBackendModelConfig{}, false
+	}
+	if !modelCfg.Vision && bytes.Contains(rawBody, []byte(`"image_url"`)) {
 		return config.RouterBackendModelConfig{}, false
 	}
 	if modelCfg.ContextWindow > 0 && promptEstimate > int64(modelCfg.ContextWindow) {
@@ -1352,26 +1381,33 @@ func (m *routerBackendManager) runFlopProofWorker() {
 }
 
 func routedPromptBound(upstreamBody []byte, modelCfg config.RouterBackendModelConfig) int64 {
-	baseBound := max(promptCapTokens(upstreamBody), estimatePromptTokens(upstreamBody))
+	accounting, images := visionAccountingBody(upstreamBody)
+	estimate := int64(0)
+	if len(upstreamBody) > 0 {
+		estimate = int64(math.Ceil(float64(len(accounting))/4.0)) + int64(images*visionMediaTokenAllowance)
+	}
+	reservation := estimate
+	if upper, ok := promptTokenClassEstimate(accounting, promptTokenUpperWeights); ok {
+		upper += int64(images * visionMediaTokenAllowance)
+		if upper > reservation {
+			reservation = upper
+		}
+	}
+	baseBound := max(reservation+promptHeadroomTokens, estimate)
 	bound := baseBound
-	if modelCfg.Vision {
-		_, images := visionAccountingBody(upstreamBody)
-		if images > 0 {
-			perImage := int64(modelCfg.ImageTokenBound)
-			if perImage <= 0 {
-				perImage = defaultRoutedImageTokenBound
-			}
-			if perImage > visionMediaTokenAllowance {
-				bound += int64(images) * (perImage - visionMediaTokenAllowance)
-			}
-			if minBound := int64(images) * perImage; bound < minBound {
-				bound = minBound
-			}
-			if modelCfg.ContextWindow > 0 {
-				if capBound := max(baseBound, int64(modelCfg.ContextWindow)); bound > capBound {
-					bound = capBound
-				}
-			}
+	if modelCfg.Vision && images > 0 {
+		perImage := int64(modelCfg.ImageTokenBound)
+		if perImage <= 0 {
+			perImage = defaultRoutedImageTokenBound
+		}
+		if perImage > visionMediaTokenAllowance {
+			bound += int64(images) * (perImage - visionMediaTokenAllowance)
+		}
+		if minBound := int64(images) * perImage; bound < minBound {
+			bound = minBound
+		}
+		if modelCfg.ContextWindow > 0 && baseBound <= int64(modelCfg.ContextWindow) && bound > int64(modelCfg.ContextWindow) {
+			bound = int64(modelCfg.ContextWindow)
 		}
 	}
 	return bound
@@ -1500,28 +1536,6 @@ func (s *Server) dispatchRoutedChat(
 	}
 	now := s.now().UTC()
 	targets := s.routerBackend.upstreamsFor(modelCfg)
-	primaryUpstreamID := targets[0].upstreamID
-	cacheKey := s.routerBackend.cacheKeyFor(subject.CacheScope, primaryUpstreamID, now)
-	upstreamBody, err := buildRoutedRequestPayload(rawBody, chat, modelCfg, primaryUpstreamID, effectiveMaxTokens, cacheKey)
-	if err != nil {
-		if spillover {
-			return false
-		}
-		if errors.Is(err, errRoutedUnsupportedMedia) {
-			demand.markGatewayFailure(http.StatusBadRequest, "unsupported_media")
-			writeError(w, http.StatusBadRequest, "invalid_request_error", "unsupported_media", err.Error())
-			return true
-		}
-		demand.markGatewayFailure(http.StatusBadRequest, "invalid_request")
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", err.Error())
-		return true
-	}
-	promptBound := routedPromptBound(upstreamBody, modelCfg)
-	if !spillover {
-		demand.setRequest(chat, "", "", effectiveMaxTokens)
-		demand.setAttemptedTokens(promptBound, effectiveMaxTokens)
-	}
-
 	if s.routerBackend.allBreakersOpen(modelCfg, now) {
 		if spillover {
 			return false
@@ -1545,6 +1559,28 @@ func (s *Server) dispatchRoutedChat(
 		return true
 	}
 	defer release()
+
+	primaryUpstreamID := targets[0].upstreamID
+	cacheKey := s.routerBackend.cacheKeyFor(subject.CacheScope, primaryUpstreamID, now)
+	upstreamBody, err := buildRoutedRequestPayload(rawBody, chat, modelCfg, primaryUpstreamID, effectiveMaxTokens, cacheKey)
+	if err != nil {
+		if spillover {
+			return false
+		}
+		if errors.Is(err, errRoutedUnsupportedMedia) {
+			demand.markGatewayFailure(http.StatusBadRequest, "unsupported_media")
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "unsupported_media", err.Error())
+			return true
+		}
+		demand.markGatewayFailure(http.StatusBadRequest, "invalid_request")
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", err.Error())
+		return true
+	}
+	promptBound := routedPromptBound(upstreamBody, modelCfg)
+	if !spillover {
+		demand.setRequest(chat, "", "", effectiveMaxTokens)
+		demand.setAttemptedTokens(promptBound, effectiveMaxTokens)
+	}
 
 	if r.Context().Err() != nil {
 		if spillover {

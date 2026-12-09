@@ -743,6 +743,22 @@ func TestPublicRateCardExactIDLookupAndAliasExpansion(t *testing.T) {
 	}
 
 	assertStatus(t, h, http.MethodGet, "/v1/rate-card?model=does-not-exist", "", "", "192.0.2.10", http.StatusNotFound)
+	headMiss := assertStatus(t, h, http.MethodHead, "/v1/rate-card?model=does-not-exist", "", "", "192.0.2.10", http.StatusNotFound)
+	if headMiss.Body.Len() != 0 {
+		t.Fatalf("HEAD 404 body=%q want empty", headMiss.Body.String())
+	}
+	headHit := assertStatus(t, h, http.MethodHead, "/v1/rate-card?model=openai/gpt-6.2-astra", "", "", "192.0.2.10", http.StatusOK)
+	if headHit.Body.Len() != 0 {
+		t.Fatalf("HEAD 200 body=%q want empty", headHit.Body.String())
+	}
+	if got := headHit.Header().Get("Cache-Control"); got != "private, max-age=60" {
+		t.Fatalf("derived Cache-Control=%q want private, max-age=60", got)
+	}
+	longQuery := strings.Repeat("a", 300)
+	longResp := assertStatus(t, h, http.MethodGet, "/v1/rate-card?model="+longQuery, "", "", "192.0.2.10", http.StatusNotFound)
+	if strings.Contains(longResp.Body.String(), longQuery) {
+		t.Fatalf("overlong model query should not be reflected in error message: %s", longResp.Body.String())
+	}
 
 	expanded := assertStatus(t, h, http.MethodGet, "/v1/rate-card?expand_aliases=1", "", "", "192.0.2.10", http.StatusOK)
 	var expDoc struct {

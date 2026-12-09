@@ -322,7 +322,11 @@ func (s *Server) fetchCoordinatorEHBPKeys(inbound *http.Request, model, keyID, e
 }
 
 func (s *Server) ehbpMaxEncryptedBodyBytes() int64 {
+	const maxDefaultEHBPBodyBytes = int64(32<<20) + 4096
 	maxBodyBytes := s.cfg.Limits.RequestBodyBytes*2 + 4096
+	if maxBodyBytes > maxDefaultEHBPBodyBytes {
+		maxBodyBytes = maxDefaultEHBPBodyBytes
+	}
 	if cfgMax := s.cfg.Features.EHBP.MaxRequestBytes*2 + 4096; cfgMax > maxBodyBytes {
 		maxBodyBytes = cfgMax
 	}

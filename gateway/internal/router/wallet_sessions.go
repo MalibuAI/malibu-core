@@ -716,7 +716,7 @@ func (s *Server) canonicalWalletModelAllowlist(ctx context.Context, models []str
 	catalogByNorm := map[string]string{}
 	for _, model := range status.Models {
 		catalog[model.ID] = struct{}{}
-		if strings.HasPrefix(strings.ToLower(model.ID), "pool/") {
+		if config.IsPoolModelID(model.ID) {
 			continue
 		}
 		if norm := config.NormalizeModelKey(model.ID); norm != "" {
@@ -731,7 +731,7 @@ func (s *Server) canonicalWalletModelAllowlist(ctx context.Context, models []str
 			resolved = append(resolved, model)
 			continue
 		}
-		if !strings.HasPrefix(strings.ToLower(model), "pool/") {
+		if !config.IsPoolModelID(model) {
 			if canon, ok := catalogByNorm[config.NormalizeModelKey(model)]; ok {
 				resolved = append(resolved, canon)
 				continue
@@ -811,39 +811,61 @@ func walletSessionAdmissionAuditReason(err error) string {
 	}
 }
 
-func walletModelAllowlist(session storage.WalletSession) map[string]struct{} {
-	var models []string
-	_ = json.Unmarshal([]byte(session.ModelAllowlistJSON), &models)
-	allow := map[string]struct{}{}
-	for _, model := range models {
-		allow[model] = struct{}{}
-		if !strings.HasPrefix(strings.ToLower(model), "pool/") {
-			if norm := config.NormalizeModelKey(model); norm != "" {
-				allow[norm] = struct{}{}
-			}
-		}
-	}
-	return allow
+// walletModelSet separates exact model IDs (including private pool/ IDs) from
+// normalized non-pool aliases so pool/ entries can never collide with or be
+// matched by alias-normalized global keys.
+type walletModelSet struct {
+	exact      map[string]struct{}
+	normalized map[string]struct{}
 }
 
-func walletAllowlistMatches(allow map[string]struct{}, model string) bool {
+func newWalletModelSet() walletModelSet {
+	return walletModelSet{
+		exact:      map[string]struct{}{},
+		normalized: map[string]struct{}{},
+	}
+}
+
+func (s walletModelSet) add(model string) {
+	if model == "" {
+		return
+	}
+	s.exact[model] = struct{}{}
+	if !config.IsPoolModelID(model) {
+		if norm := config.NormalizeModelKey(model); norm != "" && !config.IsPoolModelID(norm) {
+			s.normalized[norm] = struct{}{}
+		}
+	}
+}
+
+func (s walletModelSet) matches(model string) bool {
 	if model == "" {
 		return false
 	}
-	if _, ok := allow[model]; ok {
+	if _, ok := s.exact[model]; ok {
 		return true
 	}
-	if strings.HasPrefix(strings.ToLower(model), "pool/") {
+	if config.IsPoolModelID(model) {
 		return false
 	}
-	if norm := config.NormalizeModelKey(model); norm != "" {
-		_, ok := allow[norm]
+	if norm := config.NormalizeModelKey(model); norm != "" && !config.IsPoolModelID(norm) {
+		_, ok := s.normalized[norm]
 		return ok
 	}
 	return false
 }
 
-func filterModelsForWalletSession(body map[string]any, allow map[string]struct{}) {
+func walletModelAllowlist(session storage.WalletSession) walletModelSet {
+	var models []string
+	_ = json.Unmarshal([]byte(session.ModelAllowlistJSON), &models)
+	allow := newWalletModelSet()
+	for _, model := range models {
+		allow.add(model)
+	}
+	return allow
+}
+
+func filterModelsForWalletSession(body map[string]any, allow walletModelSet) {
 	known := knownWalletModelIDs(body)
 	for key, value := range body {
 		if walletModelKeyDisallowed(key, "", allow, known) {
@@ -858,7 +880,7 @@ func filterModelsForWalletSession(body map[string]any, allow map[string]struct{}
 	}
 }
 
-func filterWalletModelValue(field string, value any, allow, known map[string]struct{}) (any, bool) {
+func filterWalletModelValue(field string, value any, allow, known walletModelSet) (any, bool) {
 	switch typed := value.(type) {
 	case []any:
 		return filterWalletModelSlice(field, typed, allow, known), true
@@ -879,8 +901,8 @@ func filterWalletModelValue(field string, value any, allow, known map[string]str
 		}
 		return typed, true
 	case string:
-		if walletModelField(field) || walletModelListField(field) || walletModelKnown(typed, known) {
-			if !walletAllowlistMatches(allow, typed) {
+		if walletModelField(field) || walletModelListField(field) || known.matches(typed) {
+			if !allow.matches(typed) {
 				return nil, false
 			}
 		}
@@ -890,7 +912,7 @@ func filterWalletModelValue(field string, value any, allow, known map[string]str
 	}
 }
 
-func filterWalletModelSlice(field string, values []any, allow, known map[string]struct{}) []any {
+func filterWalletModelSlice(field string, values []any, allow, known walletModelSet) []any {
 	out := make([]any, 0, len(values))
 	for _, value := range values {
 		if filtered, keep := filterWalletModelValue(field, value, allow, known); keep {
@@ -900,50 +922,38 @@ func filterWalletModelSlice(field string, values []any, allow, known map[string]
 	return out
 }
 
-func walletModelMapAllowed(value map[string]any, allow map[string]struct{}) bool {
+func walletModelMapAllowed(value map[string]any, allow walletModelSet) bool {
 	for _, key := range []string{"id", "model", "model_id"} {
 		if model, ok := value[key].(string); ok && model != "" {
-			return walletAllowlistMatches(allow, model)
+			return allow.matches(model)
 		}
 	}
 	return true
 }
 
-func knownWalletModelIDs(body map[string]any) map[string]struct{} {
-	known := map[string]struct{}{}
+func knownWalletModelIDs(body map[string]any) walletModelSet {
+	known := newWalletModelSet()
 	collectKnownWalletModelIDs("", body, known)
 	return known
 }
 
-func recordKnownWalletModelID(known map[string]struct{}, model string) {
-	if model == "" {
-		return
-	}
-	known[model] = struct{}{}
-	if !strings.HasPrefix(strings.ToLower(model), "pool/") {
-		if norm := config.NormalizeModelKey(model); norm != "" {
-			known[norm] = struct{}{}
-		}
-	}
-}
-
-func collectKnownWalletModelIDs(field string, value any, known map[string]struct{}) {
+func collectKnownWalletModelIDs(field string, value any, known walletModelSet) {
 	switch typed := value.(type) {
 	case map[string]any:
 		for key, child := range typed {
 			if walletModelKeyContainer(field) && walletModelIdentifierCandidate(key) {
-				recordKnownWalletModelID(known, key)
+				known.add(key)
 			}
 			switch childTyped := child.(type) {
 			case string:
 				if (walletModelField(key) || walletModelListField(key)) && childTyped != "" {
-					recordKnownWalletModelID(known, childTyped)
+					known.add(childTyped)
 				}
 			case []any:
 				if walletModelListField(key) {
 					for _, item := range childTyped {
 						if model, ok := item.(string); ok && model != "" {
-							recordKnownWalletModelID(known, model)
+							known.add(model)
 						}
 					}
 				}
@@ -957,28 +967,14 @@ func collectKnownWalletModelIDs(field string, value any, known map[string]struct
 	}
 }
 
-func walletModelKeyDisallowed(key, parentField string, allow, known map[string]struct{}) bool {
-	if walletAllowlistMatches(allow, key) {
+func walletModelKeyDisallowed(key, parentField string, allow, known walletModelSet) bool {
+	if allow.matches(key) {
 		return false
 	}
-	if walletModelKnown(key, known) {
+	if known.matches(key) {
 		return true
 	}
 	return walletModelKeyContainer(parentField) && walletModelIdentifierCandidate(key)
-}
-
-func walletModelKnown(model string, known map[string]struct{}) bool {
-	if _, ok := known[model]; ok {
-		return true
-	}
-	if strings.HasPrefix(strings.ToLower(model), "pool/") {
-		return false
-	}
-	if norm := config.NormalizeModelKey(model); norm != "" {
-		_, ok := known[norm]
-		return ok
-	}
-	return false
 }
 
 func walletModelField(key string) bool {

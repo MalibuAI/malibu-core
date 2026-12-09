@@ -1182,3 +1182,49 @@ func TestRequestBodyBytesDefault32MiB(t *testing.T) {
 		t.Fatalf("validTestConfig().Validate()=%v", err)
 	}
 }
+
+func TestRouterBackendAliasesValidation(t *testing.T) {
+	makeCfg := func(models []RouterBackendModelConfig) Config {
+		cfg := validTestConfig()
+		cfg.RouterBackend = RouterBackendConfig{
+			Enabled:        true,
+			BaseURL:        "http://127.0.0.1:8080",
+			APIKey:         "secret",
+			CacheKeySecret: "cache-secret",
+			Models:         models,
+		}
+		return cfg
+	}
+	for _, badAlias := range []string{"default", "DEFAULT", "pool/team-a", " pool/team-a", "bad alias"} {
+		cfg := makeCfg([]RouterBackendModelConfig{{
+			ID:              "openai/gpt-6.2-astra",
+			UpstreamID:      "openai/gpt-6.2-astra",
+			Aliases:         []string{badAlias},
+			MaxOutputTokens: 4096,
+			ContextWindow:   8192,
+		}})
+		if err := cfg.Validate(); err == nil {
+			t.Fatalf("expected alias %q to be rejected", badAlias)
+		}
+	}
+	// Cross-model alias collision must be rejected.
+	collide := makeCfg([]RouterBackendModelConfig{
+		{
+			ID:              "openai/gpt-6.2-astra",
+			UpstreamID:      "openai/gpt-6.2-astra",
+			Aliases:         []string{"shared-alias"},
+			MaxOutputTokens: 4096,
+			ContextWindow:   8192,
+		},
+		{
+			ID:              "google/gemini-4-neon",
+			UpstreamID:      "google/gemini-4-neon",
+			Aliases:         []string{"shared-alias"},
+			MaxOutputTokens: 4096,
+			ContextWindow:   8192,
+		},
+	})
+	if err := collide.Validate(); err == nil {
+		t.Fatal("expected cross-model alias collision to be rejected")
+	}
+}

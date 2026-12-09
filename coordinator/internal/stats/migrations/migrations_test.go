@@ -56,6 +56,7 @@ func TestEmbeddedMigrationsLoad(t *testing.T) {
 		{33, "app_attest_public_key"},
 		{34, "app_attest_key_rotation"},
 		{35, "routed_billing_charges"},
+		{36, "flop_partner_campaign"},
 	}
 	if len(all) != len(want) {
 		t.Fatalf("got %d migrations, want %d", len(all), len(want))
@@ -1139,5 +1140,49 @@ func TestRoutedBillingChargesMigrationShape(t *testing.T) {
 	}
 	if strings.Contains(body, "account_id") {
 		t.Errorf("migration 035 must not expose account_id in public stats mirror")
+	}
+}
+
+func TestFlopPartnerCampaignMigrationShape(t *testing.T) {
+	all, err := All()
+	if err != nil {
+		t.Fatalf("All() error: %v", err)
+	}
+	var body string
+	for _, m := range all {
+		if m.Version == 36 {
+			body = m.SQL
+			break
+		}
+	}
+	if body == "" {
+		t.Fatal("migration 036 missing")
+	}
+	for _, want := range []string{
+		"CREATE ROLE flop_campaign_writer NOLOGIN",
+		"CREATE TABLE IF NOT EXISTS flop_miners_current",
+		"CREATE TABLE IF NOT EXISTS flop_miner_daily_snapshots",
+		"CREATE TABLE IF NOT EXISTS flop_points_ledger",
+		"BEFORE UPDATE OR DELETE ON flop_points_ledger",
+		"BEFORE TRUNCATE ON flop_points_ledger",
+		"CREATE TABLE IF NOT EXISTS flop_routed_executions",
+		"CREATE TABLE IF NOT EXISTS flop_miner_claims",
+		"idx_flop_miner_claims_display_handle_ci",
+		"CREATE TABLE IF NOT EXISTS flop_claim_challenges",
+		"CREATE TABLE IF NOT EXISTS flop_miner_opt_outs",
+		"CREATE TABLE IF NOT EXISTS flop_campaign_audit_events",
+		"CREATE TABLE IF NOT EXISTS flop_leaderboard_current",
+		"FROM PUBLIC, rewards_writer, stats_rollup, provider_portal, stats_reader",
+		"GRANT SELECT ON flop_leaderboard_current TO stats_reader",
+	} {
+		mustContain(t, body, want, "FLOP partner campaign isolation migration 036")
+	}
+	for _, forbidden := range []string{
+		"GRANT SELECT ON flop_miners_current TO stats_reader",
+		"GRANT SELECT ON flop_miner_claims TO stats_reader",
+		"GRANT SELECT ON flop_points_ledger TO stats_reader",
+		"GRANT INSERT ON flop_points_ledger TO rewards_writer",
+	} {
+		mustNotContain(t, body, forbidden, "FLOP tables must stay isolated from stats_reader and rewards_writer")
 	}
 }

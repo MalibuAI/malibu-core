@@ -7923,7 +7923,7 @@ var gatewayEmittedErrorCodes = []string{
 	"routed_model_endpoint_unsupported", "routed_model_unpriced", "insufficient_balance",
 	"allowance_exhausted", "routed_backend_error", "unsupported_media",
 	"demo_forbidden", "wallet_session_forbidden", "identity_lookup_failed",
-	"affiliate_upstream_error", "upstream_error", "rate_limited",
+	"affiliate_upstream_error", "flop_upstream_error", "github_identity_required", "upstream_error", "rate_limited",
 	"invalid_wallet_chain", "invalid_wallet_address", "invalid_wallet_domain",
 	"challenge_generation_failed", "challenge_format_failed", "wallet_challenge_rate_limited",
 	"challenge_store_failed", "invalid_challenge", "challenge_lookup_failed",

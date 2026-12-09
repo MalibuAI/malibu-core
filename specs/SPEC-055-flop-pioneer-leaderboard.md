@@ -1,0 +1,136 @@
+# SPEC-055 - FLOP Pioneer Leaderboard and Isolated Partner Campaign
+
+**Version:** 0.1.0
+Status: draft
+Owner: @Augustas11
+Issue: https://github.com/MalibuAI/malibu-core/issues/49
+
+```json
+{
+  "spec_id": "SPEC-055",
+  "title": "FLOP Pioneer Leaderboard and Isolated Partner Campaign",
+  "version": "0.1.0",
+  "path": "specs/SPEC-055-flop-pioneer-leaderboard.md",
+  "status": "draft",
+  "owner": "@Augustas11",
+  "authority_domains": ["flop-pioneer-leaderboard"],
+  "supersedes": [],
+  "depends_on": ["SPEC-002", "SPEC-006", "SPEC-017", "SPEC-022"],
+  "implementation_status": "partial",
+  "production_status": "not-deployed",
+  "last_reconciled_commit": null,
+  "last_reconciled_at": null,
+  "evidence": [],
+  "requirement_id_migration": "complete",
+  "gap": {
+    "verdict": "DECISION_REQUIRED",
+    "owner": "@Augustas11",
+    "issue": "https://github.com/Augustas11/macprovider/issues/614",
+    "rationale": "SPEC-055 v0.1.0 (MalibuAI/malibu-core#49) specifies Stage 1 of the isolated FLOP Pioneer Leaderboard and partner campaign ledger, canonical ss58/sr25519 verification module, anti-wash clustering/hard gates, claim/opt-out protocol, and public read projection. Stage 2 routed-execution attribution and live production rollout remain pending."
+  }
+}
+```
+
+## 1. Purpose and Scope
+
+SPEC-055 defines the **FLOP Pioneer Campaign** (`flop-pioneer-leaderboard`), an
+isolated partner campaign leaderboard tracking FLOP Network miners, awarding
+integer-scaled **FLOP Pioneer Points** (`points_micro`, `1 pt = 1,000,000`),
+enforcing anti-wash clustering and hard quality gates, supporting cryptographic
+`sr25519` miner claiming and opt-out, and exposing a public read-only
+leaderboard under `SPEC-017 §11b`.
+
+### 1.1 Isolation & Conversion Boundaries
+
+- **Campaign-only accounting units:** `points_micro` are strictly isolated
+  partner-campaign accounting units. They MUST NOT mint, alter, or convert into
+  `SPEC-021` `MALIBU` emission ledger entries or `SPEC-022` settlement credits.
+- **Database role isolation:** Postgres migration `036_flop_partner_campaign.up.sql`
+  creates dedicated role `flop_campaign_writer` (`NOLOGIN`), revokes all
+  privileges on FLOP tables from `PUBLIC`, `rewards_writer`, `stats_rollup`,
+  `provider_portal`, and `stats_reader` (except `SELECT` on the precomputed
+  public projection `flop_leaderboard_current` for `stats_reader`), and denies
+  `flop_campaign_writer` all access to `SPEC-021`, `SPEC-022`, `stats_*`,
+  `provider_*`, and `genesis_season1_slots` tables.
+- **Privacy boundary:** Public endpoints (`GET /v1/stats/flop-leaderboard`)
+  expose public CC0 catalog identity (`ss58_address`, `ss58_short`, `handle`,
+  optional opt-in `display_handle` and `x_handle`) and campaign points/metrics,
+  and MUST NEVER expose raw IP addresses, miner endpoint URLs, or GitHub user
+  IDs.
+
+## 2. Canonical SS58 & `sr25519` Module (`ADR-002`)
+
+Root Go module `ss58/` (`github.com/augstar/macprovider-ss58`) is the single
+canonical owner of Substrate SS58 address encoding/decoding and offline `sr25519`
+signature verification across coordinator and gateway:
+
+- `DecodeSS58`, `EncodeSS58`, `CanonicalPubkeyHex`, `TruncateSS58`
+- `VerifySR25519(pubkey [32]byte, msg, sig []byte) error` enforcing:
+  - `len(sig) == 64` and Schnorrkel marker bit `(sig[63] & 0x80) != 0`
+  - Canonical Ristretto255 point decoding for `PK` (rejecting identity) and `R`
+  - Canonical scalar decoding `s < L`
+  - Merlin `"SigningContext"` (`"substrate"`) verification accepting exact `msg`
+    or Substrate `polkadot-js` `"<Bytes>" + msg + "</Bytes>"` wrapping.
+
+## 3. Requirements
+
+### SPEC-055-R001 - Isolated FLOP Campaign Ledger & Role Boundary
+
+Migration `036_flop_partner_campaign.up.sql` MUST keep `flop_*` campaign tables
+strictly isolated under `flop_campaign_writer`, enforce append-only
+immutability on `flop_points_ledger` via `BEFORE UPDATE OR DELETE OR TRUNCATE`
+triggers, and grant `stats_reader` `SELECT` ONLY on `flop_leaderboard_current`.
+
+### SPEC-055-R002 - Anti-Wash Clustering & Hard Quality Gates
+
+The coordinator poller MUST parse the CC0 FLOP catalog snapshot, normalize
+embedded/resolved IPv4 (`/32`) and IPv6 (`/64`) hosts, mark Anycast/CDN CIDRs
+as `behind_cdn = true` without cross-domain merging, build union-find
+`org_cluster` groups across `/24`, `/48`, `eTLD+1`, `.ts.net` tailnets, DDNS
+stems, and claimed owner graphs, and enforce all Play 3 hard gates including:
+
+- `opt_out == false`, valid SS58, `keyBinding.status == "bound"`, `status == "ok"`,
+  `active == true`, `endpoints[0].status == "ok"`, `offers >= 1`,
+  `minEscrow <= 25 FLOP`
+- Zero slashes, disputes, fraud, degraded, or voided counters
+- `calibration.leaseActive && calibration.verifiedJobs >= 8 && capGflopsPerSec >= 25000`
+- `total_stake >= 1000 FLOP`
+- Rejection of ephemeral tunnels (`trycloudflare.com`, `ngrok*`, `loca.lt`, `serveo.net`)
+- `ready24h >= 0.80`, `live7d >= 0.70`, `settled >= 10`, `settle_rate >= 0.55`,
+  `forceOpenExpired / channelsOpened < 0.70`
+- `#2457`/`#2560` wash-outlier exclusion (`paid_per_gn > 0.008 && paid_flop > 2000`
+  or burst-wash spike)
+
+### SPEC-055-R003 - FLOP Pioneer Points Budget, Caps, and Active Tiers
+
+All ledger math MUST execute in integer `points_micro` (`1 pt = 1,000,000`):
+
+- Passive formula `M_raw = 5.0 * U * C * R * L * O`
+- Global passive budget `1,500 pts/day` split 90% established / 10% newcomer
+- Caps: `5.0 pts/day` and `150 pts/season` per miner; `10.0 pts/day` per host
+  IP/tailnet; `min(25.0, 10.0 * sqrt(clean_ips))` pts/day and `300 pts/season`
+  per `org_cluster`
+- Active tracks: `0x` passive only (`none`), `5x` Play 1 FLOP bridge routed
+  executions (`5x_bridge`, `active_malibu_routed`), and `10x` native
+  `malibu-node` verified executions (`10x_native`, `active_verified_spec022`).
+
+### SPEC-055-R004 - `sr25519` Claim, Profile, and Opt-Out Protocol
+
+Challenge issuance (`10m` TTL) for `flop_miner_claim_v1`,
+`flop_miner_opt_out_v1`, and `flop_miner_reenroll_v1` MUST verify ownership
+offline via `ss58.VerifySR25519`. Claims bind `pubkey_hex UNIQUE` to a
+GitHub-linked Malibu account (`max 10` active claims per `github_user_id`) with
+optional validated `display_handle` (case-insensitive unique, reserved words
+and `node-`/`flop-` prefixes rejected) and `@`-stripped `x_handle`. Opt-out
+appends an offsetting reversal entry with `status = 'opted_out'` zeroing
+unclaimed balance without mutating historical ledger rows.
+
+### SPEC-055-R005 - Public Projection & Internal Routing Weights
+
+`GET /v1/stats/flop-leaderboard` MUST serve the cached in-memory projection
+with zero DB reads (`SPEC-017 §11b`), exposing `summary`, `miners[]`, Top-3
+`highlights`, 7-day `race`, and `methodology` with zero raw IPs, endpoints, or
+GitHub IDs. `GET /internal/flop/routing-weights` MUST be bearer-protected by
+`GatewayInternalBearerMatches` and assign `2.0` weight to claimed clean
+unclustered miners, `1.0` default, and `0.0` (`excluded: true`) to opted-out or
+wash-flagged miners.

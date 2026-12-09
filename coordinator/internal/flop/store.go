@@ -1,0 +1,1040 @@
+package flop
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/augstar/macprovider-ss58"
+)
+
+var (
+	ErrNotReady           = errors.New("flop leaderboard snapshot not ready")
+	ErrChallengeNotFound  = errors.New("challenge not found")
+	ErrChallengeExpired   = errors.New("challenge expired")
+	ErrChallengeConsumed  = errors.New("challenge already consumed")
+	ErrInvalidSignature   = errors.New("invalid sr25519 signature")
+	ErrAlreadyClaimed     = errors.New("miner already claimed by another account")
+	ErrHandleTaken        = errors.New("display_handle is already taken")
+	ErrClaimLimitExceeded = errors.New("maximum 10 active claims per github user")
+	ErrOptedOut           = errors.New("miner has opted out")
+	ErrNotClaimed         = errors.New("miner is not claimed")
+	ErrForbidden          = errors.New("miner is not owned by this account")
+	ErrInvalidInput       = errors.New("invalid request")
+)
+
+// ChallengeRecord stores a pending sr25519 challenge.
+type ChallengeRecord struct {
+	NonceHash    string
+	Action       string
+	PubkeyHex    string
+	SS58Address  string
+	AccountID    string
+	GitHubUserID int64
+	Message      string
+	ExpiresAt    time.Time
+	ConsumedAt   *time.Time
+}
+
+// LedgerEntry models an append-only row in flop_points_ledger.
+type LedgerEntry struct {
+	PubkeyHex      string
+	EpochDay       time.Time
+	Track          string
+	PointsMicro    int64
+	IdempotencyKey string
+	SourceRef      string
+	Status         string
+	PolicyVersion  string
+}
+
+// MinerUpsert holds current-state persistence data for flop_miners_current.
+type MinerUpsert struct {
+	PubkeyHex       string
+	SS58Address     string
+	Handle          string
+	Model           string
+	IPGroupID       string
+	OrgClusterID    string
+	BehindCDN       bool
+	OptOut          bool
+	WashStatus      string
+	Ready24h        float64
+	Live7d          float64
+	SettledCount    int64
+	TimeoutsCount   int64
+	GNTotal         float64
+	PaidFLOP        float64
+	CapGflopsPerSec float64
+	TotalStakeFLOP  float64
+	CanaryStatus    string
+	SnapshotJSON    []byte
+}
+
+// Store abstracts durable persistence for the isolated FLOP campaign ledger.
+type Store interface {
+	SaveChallenge(ctx context.Context, ch ChallengeRecord) error
+	ClaimMiner(ctx context.Context, chNonceHash, pubkeyHex, ss58Addr, accountID string, ghID int64, sigHex, displayHandle, xHandle string, now time.Time) (MinerClaimRecord, error)
+	OptOutMiner(ctx context.Context, chNonceHash, pubkeyHex, ss58Addr, sigHex string, now time.Time) error
+	ReenrollMiner(ctx context.Context, chNonceHash, pubkeyHex, ss58Addr, sigHex string, now time.Time) error
+	UpdateProfile(ctx context.Context, pubkeyHex, accountID string, ghID int64, displayHandle, xHandle string, now time.Time) (MinerClaimRecord, error)
+	ListMyMiners(ctx context.Context, accountID string, ghID int64) ([]MinerClaimRecord, error)
+	LoadCampaignState(ctx context.Context, day time.Time) (claims map[string]MinerClaimRecord, optOuts map[string]bool, daily map[string]DailySnapshotMetrics, historyDays map[string]int, totals SeasonTotals, err error)
+	PersistRefresh(ctx context.Context, miners []MinerUpsert, daily []DailySnapshotMetrics, ledger []LedgerEntry, projection *LeaderboardPayload, now time.Time) error
+	AppendAuditEvent(ctx context.Context, eventType, pubkeyHex, actor string, detail any) error
+}
+
+// MemoryStore implements Store in memory for unit tests and DSN-less local mode.
+type MemoryStore struct {
+	mu         sync.RWMutex
+	challenges map[string]ChallengeRecord
+	claims     map[string]MinerClaimRecord
+	optOuts    map[string]time.Time
+	miners     map[string]MinerUpsert
+	daily      map[string]DailySnapshotMetrics // key: pubkey|YYYY-MM-DD
+	ledger     []LedgerEntry
+	idempSeen  map[string]struct{}
+	projection *LeaderboardPayload
+}
+
+// NewMemoryStore constructs an isolated in-memory FLOP campaign store.
+func NewMemoryStore() *MemoryStore {
+	return &MemoryStore{
+		challenges: make(map[string]ChallengeRecord),
+		claims:     make(map[string]MinerClaimRecord),
+		optOuts:    make(map[string]time.Time),
+		miners:     make(map[string]MinerUpsert),
+		daily:      make(map[string]DailySnapshotMetrics),
+		idempSeen:  make(map[string]struct{}),
+	}
+}
+
+func (s *MemoryStore) SaveChallenge(_ context.Context, ch ChallengeRecord) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.challenges[ch.NonceHash] = ch
+	return nil
+}
+
+func (s *MemoryStore) verifyChallengeLocked(nonceHash, expectedAction, pubkeyHex, accountID string, ghID int64, sigBytes []byte, pub [32]byte, now time.Time) (ChallengeRecord, error) {
+	ch, ok := s.challenges[nonceHash]
+	if !ok {
+		return ChallengeRecord{}, ErrChallengeNotFound
+	}
+	if ch.ConsumedAt != nil {
+		return ChallengeRecord{}, ErrChallengeConsumed
+	}
+	if !now.Before(ch.ExpiresAt) {
+		return ChallengeRecord{}, ErrChallengeExpired
+	}
+	if ch.Action != expectedAction || ch.PubkeyHex != pubkeyHex {
+		return ChallengeRecord{}, ErrChallengeNotFound
+	}
+	if expectedAction == ActionClaim && (ch.AccountID != accountID || ch.GitHubUserID != ghID) {
+		return ChallengeRecord{}, ErrForbidden
+	}
+	if err := ss58.VerifySR25519(pub, []byte(ch.Message), sigBytes); err != nil {
+		return ChallengeRecord{}, ErrInvalidSignature
+	}
+	return ch, nil
+}
+
+func (s *MemoryStore) ClaimMiner(_ context.Context, chNonceHash, pubkeyHex, ss58Addr, accountID string, ghID int64, sigHex, displayHandle, xHandle string, now time.Time) (MinerClaimRecord, error) {
+	_, pub, err := ss58.DecodeSS58(ss58Addr)
+	if err != nil {
+		return MinerClaimRecord{}, fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+	sigBytes, err := decodeSignatureHex(sigHex)
+	if err != nil {
+		return MinerClaimRecord{}, ErrInvalidSignature
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if _, opted := s.optOuts[pubkeyHex]; opted {
+		return MinerClaimRecord{}, ErrOptedOut
+	}
+	ch, err := s.verifyChallengeLocked(chNonceHash, ActionClaim, pubkeyHex, accountID, ghID, sigBytes, pub, now)
+	if err != nil {
+		return MinerClaimRecord{}, err
+	}
+
+	if existing, ok := s.claims[pubkeyHex]; ok && existing.Status == "active" {
+		if existing.GitHubUserID != ghID || existing.AccountID != accountID {
+			return MinerClaimRecord{}, ErrAlreadyClaimed
+		}
+	}
+
+	activeCount := 0
+	for pubKey, c := range s.claims {
+		if c.Status == "active" && c.GitHubUserID == ghID && pubKey != pubkeyHex {
+			activeCount++
+		}
+		if displayHandle != "" && c.Status == "active" && pubKey != pubkeyHex && strings.EqualFold(c.DisplayHandle, displayHandle) {
+			return MinerClaimRecord{}, ErrHandleTaken
+		}
+	}
+	if activeCount >= MaxClaimsPerGitHubUser {
+		return MinerClaimRecord{}, ErrClaimLimitExceeded
+	}
+
+	consumed := now.UTC()
+	ch.ConsumedAt = &consumed
+	s.challenges[chNonceHash] = ch
+
+	claimedAt := consumed.Format(time.RFC3339)
+	if prev, ok := s.claims[pubkeyHex]; ok && prev.ClaimedAt != "" {
+		claimedAt = prev.ClaimedAt
+	}
+	rec := MinerClaimRecord{
+		PubkeyHex:     pubkeyHex,
+		SS58Address:   ss58Addr,
+		SS58Short:     ss58.TruncateSS58(ss58Addr),
+		AccountID:     accountID,
+		GitHubUserID:  ghID,
+		ClaimSigHex:   sigHex,
+		NonceHash:     chNonceHash,
+		DisplayHandle: displayHandle,
+		XHandle:       xHandle,
+		Status:        "active",
+		ClaimedAt:     claimedAt,
+		UpdatedAt:     consumed.Format(time.RFC3339),
+	}
+	s.claims[pubkeyHex] = rec
+	return rec, nil
+}
+
+func (s *MemoryStore) OptOutMiner(_ context.Context, chNonceHash, pubkeyHex, ss58Addr, sigHex string, now time.Time) error {
+	_, pub, err := ss58.DecodeSS58(ss58Addr)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+	sigBytes, err := decodeSignatureHex(sigHex)
+	if err != nil {
+		return ErrInvalidSignature
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	ch, err := s.verifyChallengeLocked(chNonceHash, ActionOptOut, pubkeyHex, "", 0, sigBytes, pub, now)
+	if err != nil {
+		return err
+	}
+	consumed := now.UTC()
+	ch.ConsumedAt = &consumed
+	s.challenges[chNonceHash] = ch
+	s.optOuts[pubkeyHex] = consumed
+
+	if c, ok := s.claims[pubkeyHex]; ok {
+		c.Status = StatusOptedOut
+		c.UpdatedAt = consumed.Format(time.RFC3339)
+		s.claims[pubkeyHex] = c
+	}
+
+	// Append-only zeroing of unclaimed balance.
+	var unclaimedSum int64
+	for _, entry := range s.ledger {
+		if entry.PubkeyHex == pubkeyHex && entry.Status == StatusUnclaimed {
+			unclaimedSum += entry.PointsMicro
+		}
+	}
+	if unclaimedSum > 0 {
+		idemp := fmt.Sprintf("opt_out:%s:%s", pubkeyHex, chNonceHash)
+		if _, dup := s.idempSeen[idemp]; !dup {
+			s.idempSeen[idemp] = struct{}{}
+			s.ledger = append(s.ledger, LedgerEntry{
+				PubkeyHex:      pubkeyHex,
+				EpochDay:       consumed.Truncate(24 * time.Hour),
+				Track:          TrackPassivePioneer,
+				PointsMicro:    -unclaimedSum,
+				IdempotencyKey: idemp,
+				SourceRef:      "opt_out",
+				Status:         StatusOptedOut,
+				PolicyVersion:  DefaultPolicyVersion,
+			})
+		}
+	}
+	return nil
+}
+
+func (s *MemoryStore) ReenrollMiner(_ context.Context, chNonceHash, pubkeyHex, ss58Addr, sigHex string, now time.Time) error {
+	_, pub, err := ss58.DecodeSS58(ss58Addr)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+	sigBytes, err := decodeSignatureHex(sigHex)
+	if err != nil {
+		return ErrInvalidSignature
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	ch, err := s.verifyChallengeLocked(chNonceHash, ActionReenroll, pubkeyHex, "", 0, sigBytes, pub, now)
+	if err != nil {
+		return err
+	}
+	consumed := now.UTC()
+	ch.ConsumedAt = &consumed
+	s.challenges[chNonceHash] = ch
+	delete(s.optOuts, pubkeyHex)
+	if c, ok := s.claims[pubkeyHex]; ok && c.Status == StatusOptedOut {
+		c.Status = "revoked"
+		c.UpdatedAt = consumed.Format(time.RFC3339)
+		s.claims[pubkeyHex] = c
+	}
+	return nil
+}
+
+func (s *MemoryStore) UpdateProfile(_ context.Context, pubkeyHex, accountID string, ghID int64, displayHandle, xHandle string, now time.Time) (MinerClaimRecord, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	c, ok := s.claims[pubkeyHex]
+	if !ok || c.Status != "active" {
+		return MinerClaimRecord{}, ErrNotClaimed
+	}
+	if c.GitHubUserID != ghID || c.AccountID != accountID {
+		return MinerClaimRecord{}, ErrForbidden
+	}
+	if displayHandle != "" {
+		for pub, other := range s.claims {
+			if pub != pubkeyHex && other.Status == "active" && strings.EqualFold(other.DisplayHandle, displayHandle) {
+				return MinerClaimRecord{}, ErrHandleTaken
+			}
+		}
+	}
+	c.DisplayHandle = displayHandle
+	c.XHandle = xHandle
+	c.UpdatedAt = now.UTC().Format(time.RFC3339)
+	s.claims[pubkeyHex] = c
+	return c, nil
+}
+
+func (s *MemoryStore) ListMyMiners(_ context.Context, accountID string, ghID int64) ([]MinerClaimRecord, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]MinerClaimRecord, 0)
+	for _, c := range s.claims {
+		if c.Status != "active" {
+			continue
+		}
+		if (ghID > 0 && c.GitHubUserID == ghID) || (ghID == 0 && c.AccountID == accountID) {
+			out = append(out, c)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].PubkeyHex < out[j].PubkeyHex
+	})
+	return out, nil
+}
+
+func (s *MemoryStore) LoadCampaignState(_ context.Context, day time.Time) (map[string]MinerClaimRecord, map[string]bool, map[string]DailySnapshotMetrics, map[string]int, SeasonTotals, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	claims := make(map[string]MinerClaimRecord, len(s.claims))
+	for k, v := range s.claims {
+		claims[k] = v
+	}
+	optOuts := make(map[string]bool, len(s.optOuts))
+	for k := range s.optOuts {
+		optOuts[k] = true
+	}
+	dayStr := day.UTC().Format("2006-01-02")
+	daily := make(map[string]DailySnapshotMetrics)
+	historyDays := make(map[string]int)
+	for _, d := range s.daily {
+		historyDays[d.PubkeyHex]++
+		if d.EpochDay.UTC().Format("2006-01-02") == dayStr {
+			daily[d.PubkeyHex] = d
+		}
+	}
+
+	totals := SeasonTotals{
+		PassiveByPubkey:      make(map[string]int64),
+		PassiveTodayByPubkey: make(map[string]int64),
+		ActiveBridgeByPub:    make(map[string]int64),
+		ActiveNativeByPub:    make(map[string]int64),
+		DailyByPubkey:        make(map[string]map[string]int64),
+		ClusterPassiveTotal:  make(map[string]int64),
+	}
+	for _, e := range s.ledger {
+		dKey := e.EpochDay.UTC().Format("2006-01-02")
+		switch e.Track {
+		case TrackPassivePioneer:
+			totals.PassiveByPubkey[e.PubkeyHex] += e.PointsMicro
+			if dKey == dayStr {
+				totals.PassiveTodayByPubkey[e.PubkeyHex] += e.PointsMicro
+			}
+			if m, ok := s.miners[e.PubkeyHex]; ok && m.OrgClusterID != "" {
+				totals.ClusterPassiveTotal[m.OrgClusterID] += e.PointsMicro
+			}
+		case TrackActiveMalibuRouted:
+			totals.ActiveBridgeByPub[e.PubkeyHex] += e.PointsMicro
+		case TrackActiveVerified022:
+			totals.ActiveNativeByPub[e.PubkeyHex] += e.PointsMicro
+		}
+		perDay, ok := totals.DailyByPubkey[e.PubkeyHex]
+		if !ok {
+			perDay = make(map[string]int64)
+			totals.DailyByPubkey[e.PubkeyHex] = perDay
+		}
+		perDay[dKey] += e.PointsMicro
+	}
+	return claims, optOuts, daily, historyDays, totals, nil
+}
+
+func (s *MemoryStore) PersistRefresh(_ context.Context, miners []MinerUpsert, daily []DailySnapshotMetrics, ledger []LedgerEntry, projection *LeaderboardPayload, _ time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, m := range miners {
+		s.miners[m.PubkeyHex] = m
+	}
+	for _, d := range daily {
+		key := d.PubkeyHex + "|" + d.EpochDay.UTC().Format("2006-01-02")
+		s.daily[key] = d
+	}
+	for _, e := range ledger {
+		if _, dup := s.idempSeen[e.IdempotencyKey]; dup {
+			continue
+		}
+		s.idempSeen[e.IdempotencyKey] = struct{}{}
+		s.ledger = append(s.ledger, e)
+	}
+	s.projection = projection
+	return nil
+}
+
+func (s *MemoryStore) AppendAuditEvent(_ context.Context, _, _, _ string, _ any) error {
+	return nil
+}
+
+// AppendLedgerEntryForTest inserts a ledger row into MemoryStore for unit testing
+// active tiers and season caps.
+func (s *MemoryStore) AppendLedgerEntryForTest(e LedgerEntry) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, dup := s.idempSeen[e.IdempotencyKey]; dup {
+		return
+	}
+	s.idempSeen[e.IdempotencyKey] = struct{}{}
+	s.ledger = append(s.ledger, e)
+}
+
+// PGStore persists FLOP campaign state in Postgres under the isolated
+// `flop_campaign_writer` role (migration 036).
+type PGStore struct {
+	db *sql.DB
+}
+
+// NewPGStore wraps a Postgres *sql.DB pool (authenticated as flop_campaign_writer).
+func NewPGStore(db *sql.DB) *PGStore {
+	return &PGStore{db: db}
+}
+
+func (s *PGStore) SaveChallenge(ctx context.Context, ch ChallengeRecord) error {
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO flop_claim_challenges (
+			nonce_hash, action, pubkey_hex, ss58_address, account_id, github_user_id, message, expires_at
+		) VALUES ($1, $2, $3, $4, $5, NULLIF($6, 0), $7, $8)`,
+		ch.NonceHash, ch.Action, ch.PubkeyHex, ch.SS58Address, ch.AccountID, ch.GitHubUserID, ch.Message, ch.ExpiresAt.UTC(),
+	)
+	return err
+}
+
+func (s *PGStore) verifyAndConsumeChallengeTx(ctx context.Context, tx *sql.Tx, chNonceHash, expectedAction, pubkeyHex, accountID string, ghID int64, sigBytes []byte, pub [32]byte, now time.Time) (ChallengeRecord, error) {
+	var ch ChallengeRecord
+	var acct string
+	var ghNull sql.NullInt64
+	var consumedNull sql.NullTime
+	err := tx.QueryRowContext(ctx, `
+		SELECT nonce_hash, action, pubkey_hex, ss58_address, account_id, github_user_id, message, expires_at, consumed_at
+		FROM flop_claim_challenges
+		WHERE nonce_hash = $1
+		FOR UPDATE`, chNonceHash,
+	).Scan(&ch.NonceHash, &ch.Action, &ch.PubkeyHex, &ch.SS58Address, &acct, &ghNull, &ch.Message, &ch.ExpiresAt, &consumedNull)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ChallengeRecord{}, ErrChallengeNotFound
+	}
+	if err != nil {
+		return ChallengeRecord{}, err
+	}
+	ch.AccountID = acct
+	if ghNull.Valid {
+		ch.GitHubUserID = ghNull.Int64
+	}
+	if consumedNull.Valid {
+		return ChallengeRecord{}, ErrChallengeConsumed
+	}
+	if !now.Before(ch.ExpiresAt) {
+		return ChallengeRecord{}, ErrChallengeExpired
+	}
+	if ch.Action != expectedAction || ch.PubkeyHex != pubkeyHex {
+		return ChallengeRecord{}, ErrChallengeNotFound
+	}
+	if expectedAction == ActionClaim && (ch.AccountID != accountID || ch.GitHubUserID != ghID) {
+		return ChallengeRecord{}, ErrForbidden
+	}
+	if err := ss58.VerifySR25519(pub, []byte(ch.Message), sigBytes); err != nil {
+		return ChallengeRecord{}, ErrInvalidSignature
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE flop_claim_challenges SET consumed_at = $1 WHERE nonce_hash = $2`, now.UTC(), chNonceHash); err != nil {
+		return ChallengeRecord{}, err
+	}
+	return ch, nil
+}
+
+func (s *PGStore) ClaimMiner(ctx context.Context, chNonceHash, pubkeyHex, ss58Addr, accountID string, ghID int64, sigHex, displayHandle, xHandle string, now time.Time) (MinerClaimRecord, error) {
+	_, pub, err := ss58.DecodeSS58(ss58Addr)
+	if err != nil {
+		return MinerClaimRecord{}, fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+	sigBytes, err := decodeSignatureHex(sigHex)
+	if err != nil {
+		return MinerClaimRecord{}, ErrInvalidSignature
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return MinerClaimRecord{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var opted int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM flop_miner_opt_outs WHERE pubkey_hex = $1`, pubkeyHex).Scan(&opted); err != nil {
+		return MinerClaimRecord{}, err
+	}
+	if opted > 0 {
+		return MinerClaimRecord{}, ErrOptedOut
+	}
+
+	if _, err := s.verifyAndConsumeChallengeTx(ctx, tx, chNonceHash, ActionClaim, pubkeyHex, accountID, ghID, sigBytes, pub, now); err != nil {
+		return MinerClaimRecord{}, err
+	}
+
+	var existingGH int64
+	var existingAcct, existingStatus string
+	err = tx.QueryRowContext(ctx, `SELECT account_id, github_user_id, status FROM flop_miner_claims WHERE pubkey_hex = $1 FOR UPDATE`, pubkeyHex).Scan(&existingAcct, &existingGH, &existingStatus)
+	if err == nil && existingStatus == "active" && (existingGH != ghID || existingAcct != accountID) {
+		return MinerClaimRecord{}, ErrAlreadyClaimed
+	}
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return MinerClaimRecord{}, err
+	}
+
+	var activeCount int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM flop_miner_claims WHERE github_user_id = $1 AND status = 'active' AND pubkey_hex != $2`, ghID, pubkeyHex).Scan(&activeCount); err != nil {
+		return MinerClaimRecord{}, err
+	}
+	if activeCount >= MaxClaimsPerGitHubUser {
+		return MinerClaimRecord{}, ErrClaimLimitExceeded
+	}
+
+	if displayHandle != "" {
+		var taken int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM flop_miner_claims WHERE LOWER(display_handle) = LOWER($1) AND pubkey_hex != $2`, displayHandle, pubkeyHex).Scan(&taken); err != nil {
+			return MinerClaimRecord{}, err
+		}
+		if taken > 0 {
+			return MinerClaimRecord{}, ErrHandleTaken
+		}
+	}
+
+	nowUTC := now.UTC()
+	var claimedAt, updatedAt time.Time
+	err = tx.QueryRowContext(ctx, `
+		INSERT INTO flop_miner_claims (
+			pubkey_hex, ss58_address, account_id, github_user_id, claim_sig_hex,
+			challenge_nonce_hash, display_handle, x_handle, status, claimed_at, updated_at
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'active', $9, $9)
+		ON CONFLICT (pubkey_hex) DO UPDATE SET
+			ss58_address = EXCLUDED.ss58_address,
+			account_id = EXCLUDED.account_id,
+			github_user_id = EXCLUDED.github_user_id,
+			claim_sig_hex = EXCLUDED.claim_sig_hex,
+			challenge_nonce_hash = EXCLUDED.challenge_nonce_hash,
+			display_handle = EXCLUDED.display_handle,
+			x_handle = EXCLUDED.x_handle,
+			status = 'active',
+			updated_at = EXCLUDED.updated_at
+		RETURNING claimed_at, updated_at`,
+		pubkeyHex, ss58Addr, accountID, ghID, sigHex, chNonceHash, displayHandle, xHandle, nowUTC,
+	).Scan(&claimedAt, &updatedAt)
+	if err != nil {
+		return MinerClaimRecord{}, err
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO flop_campaign_audit_events (event_type, pubkey_hex, actor, detail_json)
+		VALUES ('miner_claimed', $1, $2, $3::jsonb)`,
+		pubkeyHex, accountID, fmt.Sprintf(`{"display_handle":%q}`, displayHandle),
+	); err != nil {
+		return MinerClaimRecord{}, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return MinerClaimRecord{}, err
+	}
+
+	return MinerClaimRecord{
+		PubkeyHex:     pubkeyHex,
+		SS58Address:   ss58Addr,
+		SS58Short:     ss58.TruncateSS58(ss58Addr),
+		AccountID:     accountID,
+		GitHubUserID:  ghID,
+		DisplayHandle: displayHandle,
+		XHandle:       xHandle,
+		Status:        "active",
+		ClaimedAt:     claimedAt.UTC().Format(time.RFC3339),
+		UpdatedAt:     updatedAt.UTC().Format(time.RFC3339),
+	}, nil
+}
+
+func (s *PGStore) OptOutMiner(ctx context.Context, chNonceHash, pubkeyHex, ss58Addr, sigHex string, now time.Time) error {
+	_, pub, err := ss58.DecodeSS58(ss58Addr)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+	sigBytes, err := decodeSignatureHex(sigHex)
+	if err != nil {
+		return ErrInvalidSignature
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := s.verifyAndConsumeChallengeTx(ctx, tx, chNonceHash, ActionOptOut, pubkeyHex, "", 0, sigBytes, pub, now); err != nil {
+		return err
+	}
+	nowUTC := now.UTC()
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO flop_miner_opt_outs (pubkey_hex, ss58_address, sig_hex, challenge_nonce_hash, opted_out_at)
+		VALUES ($1, $2, $3, $4, $5)
+		ON CONFLICT (pubkey_hex) DO UPDATE SET
+			sig_hex = EXCLUDED.sig_hex,
+			challenge_nonce_hash = EXCLUDED.challenge_nonce_hash,
+			opted_out_at = EXCLUDED.opted_out_at`,
+		pubkeyHex, ss58Addr, sigHex, chNonceHash, nowUTC,
+	); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE flop_miner_claims SET status = 'opted_out', updated_at = $1 WHERE pubkey_hex = $2`, nowUTC, pubkeyHex); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE flop_miners_current SET opt_out = TRUE, updated_at = $1 WHERE pubkey_hex = $2`, nowUTC, pubkeyHex); err != nil {
+		return err
+	}
+
+	// Append-only reversal row zeroing unclaimed points for this pubkey.
+	var unclaimedSum sql.NullInt64
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(SUM(points_micro), 0) FROM flop_points_ledger WHERE pubkey_hex = $1 AND status = 'unclaimed'`, pubkeyHex).Scan(&unclaimedSum); err != nil {
+		return err
+	}
+	if unclaimedSum.Int64 > 0 {
+		idemp := fmt.Sprintf("opt_out:%s:%s", pubkeyHex, chNonceHash)
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO flop_points_ledger (
+				pubkey_hex, epoch_day, track, points_micro, idempotency_key, source_ref, status, policy_version
+			) VALUES ($1, $2::date, 'passive_pioneer', $3, $4, 'opt_out', 'opted_out', $5)
+			ON CONFLICT (idempotency_key) DO NOTHING`,
+			pubkeyHex, nowUTC.Format("2006-01-02"), -unclaimedSum.Int64, idemp, DefaultPolicyVersion,
+		); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO flop_campaign_audit_events (event_type, pubkey_hex, actor, detail_json)
+		VALUES ('miner_opted_out', $1, $2, '{}'::jsonb)`, pubkeyHex, ss58Addr,
+	); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *PGStore) ReenrollMiner(ctx context.Context, chNonceHash, pubkeyHex, ss58Addr, sigHex string, now time.Time) error {
+	_, pub, err := ss58.DecodeSS58(ss58Addr)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+	sigBytes, err := decodeSignatureHex(sigHex)
+	if err != nil {
+		return ErrInvalidSignature
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := s.verifyAndConsumeChallengeTx(ctx, tx, chNonceHash, ActionReenroll, pubkeyHex, "", 0, sigBytes, pub, now); err != nil {
+		return err
+	}
+	nowUTC := now.UTC()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM flop_miner_opt_outs WHERE pubkey_hex = $1`, pubkeyHex); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE flop_miners_current SET opt_out = FALSE, updated_at = $1 WHERE pubkey_hex = $2`, nowUTC, pubkeyHex); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE flop_miner_claims SET status = 'revoked', updated_at = $1 WHERE pubkey_hex = $2 AND status = 'opted_out'`, nowUTC, pubkeyHex); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO flop_campaign_audit_events (event_type, pubkey_hex, actor, detail_json)
+		VALUES ('miner_reenrolled', $1, $2, '{}'::jsonb)`, pubkeyHex, ss58Addr,
+	); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *PGStore) UpdateProfile(ctx context.Context, pubkeyHex, accountID string, ghID int64, displayHandle, xHandle string, now time.Time) (MinerClaimRecord, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return MinerClaimRecord{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var ss58Addr, acct, status string
+	var ownerGH int64
+	var claimedAt time.Time
+	err = tx.QueryRowContext(ctx, `
+		SELECT ss58_address, account_id, github_user_id, status, claimed_at
+		FROM flop_miner_claims
+		WHERE pubkey_hex = $1
+		FOR UPDATE`, pubkeyHex,
+	).Scan(&ss58Addr, &acct, &ownerGH, &status, &claimedAt)
+	if errors.Is(err, sql.ErrNoRows) || status != "active" {
+		return MinerClaimRecord{}, ErrNotClaimed
+	}
+	if err != nil {
+		return MinerClaimRecord{}, err
+	}
+	if ownerGH != ghID || acct != accountID {
+		return MinerClaimRecord{}, ErrForbidden
+	}
+	if displayHandle != "" {
+		var taken int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM flop_miner_claims WHERE LOWER(display_handle) = LOWER($1) AND pubkey_hex != $2`, displayHandle, pubkeyHex).Scan(&taken); err != nil {
+			return MinerClaimRecord{}, err
+		}
+		if taken > 0 {
+			return MinerClaimRecord{}, ErrHandleTaken
+		}
+	}
+	nowUTC := now.UTC()
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE flop_miner_claims SET display_handle = $1, x_handle = $2, updated_at = $3
+		WHERE pubkey_hex = $4`, displayHandle, xHandle, nowUTC, pubkeyHex,
+	); err != nil {
+		return MinerClaimRecord{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return MinerClaimRecord{}, err
+	}
+	return MinerClaimRecord{
+		PubkeyHex:     pubkeyHex,
+		SS58Address:   ss58Addr,
+		SS58Short:     ss58.TruncateSS58(ss58Addr),
+		AccountID:     acct,
+		GitHubUserID:  ownerGH,
+		DisplayHandle: displayHandle,
+		XHandle:       xHandle,
+		Status:        "active",
+		ClaimedAt:     claimedAt.UTC().Format(time.RFC3339),
+		UpdatedAt:     nowUTC.Format(time.RFC3339),
+	}, nil
+}
+
+func (s *PGStore) ListMyMiners(ctx context.Context, accountID string, ghID int64) ([]MinerClaimRecord, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT pubkey_hex, ss58_address, account_id, github_user_id, display_handle, x_handle, status, claimed_at, updated_at
+		FROM flop_miner_claims
+		WHERE status = 'active' AND ((github_user_id = $1 AND $1 > 0) OR (account_id = $2 AND $1 <= 0))
+		ORDER BY pubkey_hex ASC`, ghID, accountID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	out := make([]MinerClaimRecord, 0)
+	for rows.Next() {
+		var rec MinerClaimRecord
+		var claimedAt, updatedAt time.Time
+		if err := rows.Scan(&rec.PubkeyHex, &rec.SS58Address, &rec.AccountID, &rec.GitHubUserID, &rec.DisplayHandle, &rec.XHandle, &rec.Status, &claimedAt, &updatedAt); err != nil {
+			return nil, err
+		}
+		rec.SS58Short = ss58.TruncateSS58(rec.SS58Address)
+		rec.ClaimedAt = claimedAt.UTC().Format(time.RFC3339)
+		rec.UpdatedAt = updatedAt.UTC().Format(time.RFC3339)
+		out = append(out, rec)
+	}
+	return out, rows.Err()
+}
+
+func (s *PGStore) LoadCampaignState(ctx context.Context, day time.Time) (map[string]MinerClaimRecord, map[string]bool, map[string]DailySnapshotMetrics, map[string]int, SeasonTotals, error) {
+	claims := make(map[string]MinerClaimRecord)
+	cRows, err := s.db.QueryContext(ctx, `
+		SELECT pubkey_hex, ss58_address, account_id, github_user_id, display_handle, x_handle, status, claimed_at, updated_at
+		FROM flop_miner_claims WHERE status = 'active'`)
+	if err != nil {
+		return nil, nil, nil, nil, SeasonTotals{}, err
+	}
+	defer func() { _ = cRows.Close() }()
+	for cRows.Next() {
+		var rec MinerClaimRecord
+		var claimedAt, updatedAt time.Time
+		if err := cRows.Scan(&rec.PubkeyHex, &rec.SS58Address, &rec.AccountID, &rec.GitHubUserID, &rec.DisplayHandle, &rec.XHandle, &rec.Status, &claimedAt, &updatedAt); err != nil {
+			return nil, nil, nil, nil, SeasonTotals{}, err
+		}
+		rec.SS58Short = ss58.TruncateSS58(rec.SS58Address)
+		rec.ClaimedAt = claimedAt.UTC().Format(time.RFC3339)
+		rec.UpdatedAt = updatedAt.UTC().Format(time.RFC3339)
+		claims[rec.PubkeyHex] = rec
+	}
+	if err := cRows.Err(); err != nil {
+		return nil, nil, nil, nil, SeasonTotals{}, err
+	}
+
+	optOuts := make(map[string]bool)
+	oRows, err := s.db.QueryContext(ctx, `SELECT pubkey_hex FROM flop_miner_opt_outs`)
+	if err != nil {
+		return nil, nil, nil, nil, SeasonTotals{}, err
+	}
+	defer func() { _ = oRows.Close() }()
+	for oRows.Next() {
+		var pub string
+		if err := oRows.Scan(&pub); err != nil {
+			return nil, nil, nil, nil, SeasonTotals{}, err
+		}
+		optOuts[pub] = true
+	}
+	if err := oRows.Err(); err != nil {
+		return nil, nil, nil, nil, SeasonTotals{}, err
+	}
+
+	daily := make(map[string]DailySnapshotMetrics)
+	dRows, err := s.db.QueryContext(ctx, `
+		SELECT pubkey_hex, epoch_day, poll_count, ready_poll_count, canary_passed_count,
+		       settled_delta, timeouts_delta, gn_delta, paid_planck_delta, anomaly_flags
+		FROM flop_miner_daily_snapshots WHERE epoch_day = $1::date`, day.UTC().Format("2006-01-02"))
+	if err != nil {
+		return nil, nil, nil, nil, SeasonTotals{}, err
+	}
+	defer func() { _ = dRows.Close() }()
+	for dRows.Next() {
+		var m DailySnapshotMetrics
+		var flagsRaw []byte
+		if err := dRows.Scan(&m.PubkeyHex, &m.EpochDay, &m.PollCount, &m.ReadyPollCount, &m.CanaryPassedCount,
+			&m.SettledDelta, &m.TimeoutsDelta, &m.GNDelta, &m.PaidPlanckDelta, &flagsRaw); err != nil {
+			return nil, nil, nil, nil, SeasonTotals{}, err
+		}
+		_ = json.Unmarshal(flagsRaw, &m.AnomalyFlags)
+		daily[m.PubkeyHex] = m
+	}
+	if err := dRows.Err(); err != nil {
+		return nil, nil, nil, nil, SeasonTotals{}, err
+	}
+
+	historyDays := make(map[string]int)
+	hRows, err := s.db.QueryContext(ctx, `SELECT pubkey_hex, COUNT(*) FROM flop_miner_daily_snapshots GROUP BY pubkey_hex`)
+	if err != nil {
+		return nil, nil, nil, nil, SeasonTotals{}, err
+	}
+	defer func() { _ = hRows.Close() }()
+	for hRows.Next() {
+		var pub string
+		var cnt int
+		if err := hRows.Scan(&pub, &cnt); err != nil {
+			return nil, nil, nil, nil, SeasonTotals{}, err
+		}
+		historyDays[pub] = cnt
+	}
+	if err := hRows.Err(); err != nil {
+		return nil, nil, nil, nil, SeasonTotals{}, err
+	}
+
+	dayStr := day.UTC().Format("2006-01-02")
+	totals := SeasonTotals{
+		PassiveByPubkey:      make(map[string]int64),
+		PassiveTodayByPubkey: make(map[string]int64),
+		ActiveBridgeByPub:    make(map[string]int64),
+		ActiveNativeByPub:    make(map[string]int64),
+		DailyByPubkey:        make(map[string]map[string]int64),
+		ClusterPassiveTotal:  make(map[string]int64),
+	}
+	lRows, err := s.db.QueryContext(ctx, `
+		SELECT l.pubkey_hex, l.epoch_day, l.track, SUM(l.points_micro), COALESCE(m.org_cluster_id, '')
+		FROM flop_points_ledger l
+		LEFT JOIN flop_miners_current m ON m.pubkey_hex = l.pubkey_hex
+		GROUP BY l.pubkey_hex, l.epoch_day, l.track, m.org_cluster_id`)
+	if err != nil {
+		return nil, nil, nil, nil, SeasonTotals{}, err
+	}
+	defer func() { _ = lRows.Close() }()
+	for lRows.Next() {
+		var pub, track, cid string
+		var eDay time.Time
+		var pts int64
+		if err := lRows.Scan(&pub, &eDay, &track, &pts, &cid); err != nil {
+			return nil, nil, nil, nil, SeasonTotals{}, err
+		}
+		dKey := eDay.UTC().Format("2006-01-02")
+		switch track {
+		case TrackPassivePioneer:
+			totals.PassiveByPubkey[pub] += pts
+			if dKey == dayStr {
+				totals.PassiveTodayByPubkey[pub] += pts
+			}
+			if cid != "" {
+				totals.ClusterPassiveTotal[cid] += pts
+			}
+		case TrackActiveMalibuRouted:
+			totals.ActiveBridgeByPub[pub] += pts
+		case TrackActiveVerified022:
+			totals.ActiveNativeByPub[pub] += pts
+		}
+		perDay, ok := totals.DailyByPubkey[pub]
+		if !ok {
+			perDay = make(map[string]int64)
+			totals.DailyByPubkey[pub] = perDay
+		}
+		perDay[dKey] += pts
+	}
+	return claims, optOuts, daily, historyDays, totals, lRows.Err()
+}
+
+func (s *PGStore) PersistRefresh(ctx context.Context, miners []MinerUpsert, daily []DailySnapshotMetrics, ledger []LedgerEntry, projection *LeaderboardPayload, now time.Time) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	nowUTC := now.UTC()
+	for _, m := range miners {
+		if len(m.SnapshotJSON) == 0 {
+			m.SnapshotJSON = []byte("{}")
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO flop_miners_current (
+				pubkey_hex, ss58_address, handle, model, ip_group_id, org_cluster_id,
+				behind_cdn, opt_out, wash_status, ready_24h, live_7d, settled_count,
+				timeouts_count, gn_total, paid_flop, cap_gflops_per_sec, total_stake_flop,
+				canary_status, snapshot_json, updated_at
+			) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19::jsonb,$20)
+			ON CONFLICT (pubkey_hex) DO UPDATE SET
+				ss58_address = EXCLUDED.ss58_address,
+				handle = EXCLUDED.handle,
+				model = EXCLUDED.model,
+				ip_group_id = EXCLUDED.ip_group_id,
+				org_cluster_id = EXCLUDED.org_cluster_id,
+				behind_cdn = EXCLUDED.behind_cdn,
+				opt_out = EXCLUDED.opt_out,
+				wash_status = EXCLUDED.wash_status,
+				ready_24h = EXCLUDED.ready_24h,
+				live_7d = EXCLUDED.live_7d,
+				settled_count = EXCLUDED.settled_count,
+				timeouts_count = EXCLUDED.timeouts_count,
+				gn_total = EXCLUDED.gn_total,
+				paid_flop = EXCLUDED.paid_flop,
+				cap_gflops_per_sec = EXCLUDED.cap_gflops_per_sec,
+				total_stake_flop = EXCLUDED.total_stake_flop,
+				canary_status = EXCLUDED.canary_status,
+				snapshot_json = EXCLUDED.snapshot_json,
+				updated_at = EXCLUDED.updated_at`,
+			m.PubkeyHex, m.SS58Address, m.Handle, m.Model, m.IPGroupID, m.OrgClusterID,
+			m.BehindCDN, m.OptOut, m.WashStatus, m.Ready24h, m.Live7d, m.SettledCount,
+			m.TimeoutsCount, m.GNTotal, m.PaidFLOP, m.CapGflopsPerSec, m.TotalStakeFLOP,
+			m.CanaryStatus, string(m.SnapshotJSON), nowUTC,
+		); err != nil {
+			return err
+		}
+	}
+
+	for _, d := range daily {
+		flagsJSON, _ := json.Marshal(d.AnomalyFlags)
+		if len(d.AnomalyFlags) == 0 {
+			flagsJSON = []byte("[]")
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO flop_miner_daily_snapshots (
+				pubkey_hex, epoch_day, poll_count, ready_poll_count, canary_passed_count,
+				settled_delta, timeouts_delta, gn_delta, paid_planck_delta, anomaly_flags, updated_at
+			) VALUES ($1,$2::date,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11)
+			ON CONFLICT (pubkey_hex, epoch_day) DO UPDATE SET
+				poll_count = EXCLUDED.poll_count,
+				ready_poll_count = EXCLUDED.ready_poll_count,
+				canary_passed_count = EXCLUDED.canary_passed_count,
+				settled_delta = EXCLUDED.settled_delta,
+				timeouts_delta = EXCLUDED.timeouts_delta,
+				gn_delta = EXCLUDED.gn_delta,
+				paid_planck_delta = EXCLUDED.paid_planck_delta,
+				anomaly_flags = EXCLUDED.anomaly_flags,
+				updated_at = EXCLUDED.updated_at`,
+			d.PubkeyHex, d.EpochDay.UTC().Format("2006-01-02"), d.PollCount, d.ReadyPollCount, d.CanaryPassedCount,
+			d.SettledDelta, d.TimeoutsDelta, d.GNDelta, d.PaidPlanckDelta, string(flagsJSON), nowUTC,
+		); err != nil {
+			return err
+		}
+	}
+
+	for _, e := range ledger {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO flop_points_ledger (
+				pubkey_hex, epoch_day, track, points_micro, idempotency_key, source_ref, status, policy_version
+			) VALUES ($1,$2::date,$3,$4,$5,$6,$7,$8)
+			ON CONFLICT (idempotency_key) DO NOTHING`,
+			e.PubkeyHex, e.EpochDay.UTC().Format("2006-01-02"), e.Track, e.PointsMicro,
+			e.IdempotencyKey, e.SourceRef, e.Status, e.PolicyVersion,
+		); err != nil {
+			return err
+		}
+	}
+
+	if projection != nil {
+		payloadJSON, err := json.Marshal(projection)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO flop_leaderboard_current (id, generated_at, payload)
+			VALUES (1, $1, $2::jsonb)
+			ON CONFLICT (id) DO UPDATE SET
+				generated_at = EXCLUDED.generated_at,
+				payload = EXCLUDED.payload`,
+			nowUTC, string(payloadJSON),
+		); err != nil {
+			return err
+		}
+	}
+
+	return tx.Commit()
+}
+
+func (s *PGStore) AppendAuditEvent(ctx context.Context, eventType, pubkeyHex, actor string, detail any) error {
+	raw, err := json.Marshal(detail)
+	if err != nil {
+		raw = []byte("{}")
+	}
+	_, err = s.db.ExecContext(ctx, `
+		INSERT INTO flop_campaign_audit_events (event_type, pubkey_hex, actor, detail_json)
+		VALUES ($1, $2, $3, $4::jsonb)`,
+		eventType, pubkeyHex, actor, string(raw),
+	)
+	return err
+}

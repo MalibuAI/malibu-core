@@ -908,6 +908,20 @@
       "requires_signed_journey_result": true,
       "owner": "@Augustas11",
       "issue": "https://github.com/Augustas11/macprovider/issues/2696"
+    },
+    {
+      "id": "flop-pioneer-leaderboard",
+      "owner_spec": "SPEC-055",
+      "consumers": [
+        "SPEC-002",
+        "SPEC-006",
+        "SPEC-017",
+        "SPEC-022"
+      ],
+      "status": "declared",
+      "requires_signed_journey_result": false,
+      "owner": "@Augustas11",
+      "issue": "https://github.com/Augustas11/macprovider/issues/614"
     }
   ]
 }

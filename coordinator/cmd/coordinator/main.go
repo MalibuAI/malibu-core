@@ -548,6 +548,8 @@ func runCoordinator() (exitCode int) {
 	}()
 	shutdownCtx, stopBackground := context.WithCancel(context.Background())
 	defer stopBackground()
+	flopService, closeFlopDB := setupFlopService(shutdownCtx, logger)
+	defer closeFlopDB()
 	moneySQLiteActivity := newMoneySQLiteActivity(time.Now())
 	startMoneySQLiteWALCheckpointer(shutdownCtx, moneyCheckpointDB, metricsHandle, logger, moneySQLiteActivity, cfg.Storage.DBPath)
 	startRouteSnapshotJournalWALCheckpointer(shutdownCtx, routeSnapshotJournalCheckpointDB, metricsHandle, logger, moneySQLiteActivity, routeSnapshotJournalDBPath(cfg.Storage.DBPath))
@@ -1561,6 +1563,7 @@ func runCoordinator() (exitCode int) {
 			},
 		})
 		genesisService.Start(shutdownCtx)
+		flopService.Start(shutdownCtx)
 
 		// SPEC-017 v0.1.8 Step 4.C — Prometheus metrics. The
 		// coordinator owns its own registry (not the global
@@ -1584,7 +1587,8 @@ func runCoordinator() (exitCode int) {
 				PreflightRPM: cfg.Stats.RateLimit.PreflightRPM,
 			},
 		).WithIntake(cfg.Stats.Intake.IsEnabled(), cfg.Stats.Intake.ReaderPartnerKeyIDs).
-			WithGenesisLeaderboard(genesisService.SnapshotForStats).Handler()
+			WithGenesisLeaderboard(genesisService.SnapshotForStats).
+			WithFlopLeaderboard(flopService.SnapshotForStats).Handler()
 		providerMux.Handle("/v1/stats/", statsHandler)
 		providerMux.Handle("/metrics", promhttp.HandlerFor(metricsRegistry, promhttp.HandlerOpts{}))
 		logger.Info().Msg("SPEC-017 stats handlers + /metrics mounted on provider port")
@@ -1755,6 +1759,7 @@ func runCoordinator() (exitCode int) {
 	buyerHandler = withPrepaid(shutdownCtx, buyerHandler, &cfg, billingStore, logger)
 	buyerHandler = withRoutedBilling(buyerHandler, routedBillingHandler)
 	buyerHandler = withAffiliateAndPayoutAccount(buyerHandler, &cfg, reqLogStore.DB(), billingStore, registry, logger)
+	buyerHandler = withFlopCampaign(buyerHandler, &cfg, flopService, logger)
 	buyerHandler = withPlans(buyerHandler, &cfg, billingStore, logger)
 	buyerHandler = withMoneySQLiteActivity(buyerHandler, moneySQLiteActivity)
 

@@ -697,4 +697,20 @@ func TestBillingRecorderFreezeSanitizesModelAndPreservesReservationAcrossFailove
 		t.Fatalf("reservation-bound economics lost across failover: snap=%d want Gen A (%d)",
 			rec2.frozenDispatchEconomics.snapshotID, a.id)
 	}
+
+	// Alias rewrite (e.g., EHBP provider.ServedModelID) preserves reservation-bound
+	// economics when models are equivalent, while pool/ IDs require exact match.
+	if !frozenDispatchModelMatches("qwen/qwen3-8b", "mlx-community/Qwen3-8B-4bit") {
+		t.Fatal("expected equivalent global aliases to match frozen dispatch model")
+	}
+	if frozenDispatchModelMatches("pool/team-a/qwen3-8b", "qwen3-8b") {
+		t.Fatal("expected pool/ model ID not to match global model via alias equivalence")
+	}
+	rec3 := h.server.newBillingRecorder(httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil), &forwardState{}, time.Now().UTC(), "req-ehbp-alias", "", "", requestlog.AuthenticatedAccount{}, false)
+	rec3.bindReservationEconomics("qwen/qwen3-8b", economicsSnapshot{snapshotID: a.id})
+	rec3.setModel("mlx-community/Qwen3-8B-4bit")
+	rec3.freezeDispatchEconomics()
+	if rec3.frozenDispatchEconomics.snapshotID != a.id {
+		t.Fatalf("equivalent alias rewrite dropped reservation snapshot: got %d want %d", rec3.frozenDispatchEconomics.snapshotID, a.id)
+	}
 }

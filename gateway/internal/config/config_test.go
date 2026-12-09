@@ -1227,4 +1227,24 @@ func TestRouterBackendAliasesValidation(t *testing.T) {
 	if err := collide.Validate(); err == nil {
 		t.Fatal("expected cross-model alias collision to be rejected")
 	}
+	// Cross-model normalized alias collision must also be rejected.
+	normCollide := makeCfg([]RouterBackendModelConfig{
+		{
+			ID:              "openai/gpt-6.2-astra",
+			UpstreamID:      "openai/gpt-6.2-astra",
+			Aliases:         []string{"foo-4bit"},
+			MaxOutputTokens: 4096,
+			ContextWindow:   8192,
+		},
+		{
+			ID:              "google/gemini-4-neon",
+			UpstreamID:      "google/gemini-4-neon",
+			Aliases:         []string{"foo-8bit"},
+			MaxOutputTokens: 4096,
+			ContextWindow:   8192,
+		},
+	})
+	if err := normCollide.Validate(); err == nil {
+		t.Fatal("expected cross-model normalized alias collision to be rejected")
+	}
 }

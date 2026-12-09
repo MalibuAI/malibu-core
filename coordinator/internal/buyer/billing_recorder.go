@@ -10,6 +10,7 @@ import (
 
 	"github.com/augstar/macprovider-coordinator/internal/billing"
 	"github.com/augstar/macprovider-coordinator/internal/pool"
+	"github.com/augstar/macprovider-coordinator/internal/poolmanifest"
 	"github.com/augstar/macprovider-coordinator/internal/requestlog"
 	"github.com/augstar/macprovider-coordinator/internal/sourceevidence"
 	providerws "github.com/augstar/macprovider-coordinator/internal/ws"
@@ -405,14 +406,27 @@ func (b *billingRecorder) bindReservationEconomics(model string, econ economicsS
 	b.reservationEconomicsBound = true
 }
 
+func frozenDispatchModelMatches(frozen, actual string) bool {
+	if frozen == actual {
+		return true
+	}
+	if poolmanifest.IsPoolModelID(frozen) || poolmanifest.IsPoolModelID(actual) {
+		return false
+	}
+	return billing.ModelsEquivalent(frozen, actual)
+}
+
 // freezeDispatchEconomics captures ConfigSnapshotID, resolved RateEntry,
 // GlobalMultiplierPPM, and ProviderShareBps once per global dispatch attempt
 // so live rate-card reloads cannot shift in-flight settlement (SPEC-005-R015).
 func (b *billingRecorder) freezeDispatchEconomics() {
-	if b == nil || b.server == nil || b.hasFrozenDispatchEconomics {
+	if b == nil || b.server == nil {
 		return
 	}
 	model := sanitizeRequestLogText(b.model)
+	if b.hasFrozenDispatchEconomics && frozenDispatchModelMatches(b.frozenDispatchModel, model) {
+		return
+	}
 	b.frozenDispatchEconomics = b.server.economicsSnapshotForModel(model)
 	b.frozenDispatchModel = model
 	b.hasFrozenDispatchEconomics = true
@@ -556,7 +570,7 @@ func (b *billingRecorder) recordRow(
 	// snapshot on global routes so mid-request reloads never shift in-flight
 	// settlement; otherwise resolve before the write deadline starts.
 	var economics economicsSnapshot
-	if b.hasFrozenDispatchEconomics && b.frozenDispatchModel == row.Model {
+	if b.hasFrozenDispatchEconomics && frozenDispatchModelMatches(b.frozenDispatchModel, row.Model) {
 		economics = b.frozenDispatchEconomics
 	} else {
 		economics = s.economicsSnapshotForModel(row.Model)

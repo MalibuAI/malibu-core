@@ -1283,6 +1283,9 @@ func validateRouterBackendConfig(rb RouterBackendConfig, keyHashSecret string) e
 				return fmt.Errorf("router_backend.models[%d].aliases[%d] %q collides with model %q under normalization", i, j, alias, prev)
 			}
 			seenAliasLower[lower] = id
+			if aliasNorm != "" {
+				seenNorm[aliasNorm] = id
+			}
 		}
 	}
 	return nil

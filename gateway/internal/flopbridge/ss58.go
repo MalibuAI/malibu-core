@@ -113,6 +113,14 @@ func isLoopbackHostOrIP(host string) bool {
 	return err == nil && ip.IsLoopback()
 }
 
+func isLoopbackEndpointURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return false
+	}
+	return isLoopbackHostOrIP(u.Hostname())
+}
+
 func isAllowedRemoteIP(ip netip.Addr, allowLoopback bool) bool {
 	ip = ip.Unmap()
 	if !ip.IsValid() {

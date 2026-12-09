@@ -68,7 +68,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.handleMyMiners(w, r)
 	case route == "routing-weights" && r.Method == http.MethodGet:
 		h.handleRoutingWeights(w, r)
-	case route == "claim/challenge", route == "claim", route == "opt-out", route == "profile", route == "my-miners", route == "routing-weights":
+	case route == "routed-execution" && r.Method == http.MethodPost:
+		h.handleRoutedExecution(w, r)
+	case route == "claim/challenge", route == "claim", route == "opt-out", route == "profile", route == "my-miners", route == "routing-weights", route == "routed-execution":
 		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
 	default:
 		writeError(w, http.StatusNotFound, "invalid_request_error", "not_found", "Not found")
@@ -156,6 +158,19 @@ func (h *Handler) handleRoutingWeights(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, h.service.RoutingWeights())
 }
 
+func (h *Handler) handleRoutedExecution(w http.ResponseWriter, r *http.Request) {
+	var req RoutedExecutionRequest
+	if !decodeJSONBody(w, r, &req) {
+		return
+	}
+	resp, err := h.service.RecordRoutedExecution(r.Context(), req)
+	if err != nil {
+		h.writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
 func readIdentityHeaders(r *http.Request) (string, int64) {
 	acctID := strings.TrimSpace(r.Header.Get(affiliateapi.AccountIDHeader))
 	ghRaw := strings.TrimSpace(r.Header.Get(affiliateapi.GitHubUserIDHeader))
@@ -213,6 +228,18 @@ func (h *Handler) writeDomainError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusNotFound, "invalid_request_error", "not_claimed", "Miner is not claimed")
 	case errors.Is(err, ErrForbidden):
 		writeError(w, http.StatusForbidden, "permission_error", "forbidden", err.Error())
+	case errors.Is(err, ErrBridgeProofUnconfigured):
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "bridge_proof_unconfigured", err.Error())
+	case errors.Is(err, ErrInvalidProof):
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_proof", err.Error())
+	case errors.Is(err, ErrProofExpired):
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "proof_expired", err.Error())
+	case errors.Is(err, ErrProofReplayed):
+		writeError(w, http.StatusConflict, "conflict_error", "proof_replayed", err.Error())
+	case errors.Is(err, ErrBillingNotFound):
+		writeError(w, http.StatusNotFound, "invalid_request_error", "billing_charge_not_found", err.Error())
+	case errors.Is(err, ErrBillingMismatch):
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "billing_charge_mismatch", err.Error())
 	default:
 		h.logger.Warn().Err(err).Msg("flop internal request failed")
 		writeError(w, http.StatusInternalServerError, "server_error", "internal_error", "Internal server error")

@@ -134,6 +134,7 @@ export function normalizeSessionOutput(result) {
   const receipts = Array.isArray(result?.receipts) ? result.receipts : [];
   let promptTokens = 0;
   let completionTokens = 0;
+  let flopGn = 0;
   let finishReason = "";
   let reasoningContent = "";
   let toolCalls;
@@ -142,6 +143,10 @@ export function normalizeSessionOutput(result) {
   for (const receipt of receipts) {
     promptTokens += Number(receipt?.promptTokens || 0);
     completionTokens += Number(receipt?.completionTokens || 0);
+    const receiptGn = Number(receipt?.gn ?? receipt?.flopGn ?? receipt?.flop_gn ?? 0);
+    if (Number.isFinite(receiptGn) && receiptGn > 0) {
+      flopGn += receiptGn;
+    }
     if (receipt?.finishReason) {
       finishReason = String(receipt.finishReason);
     }
@@ -163,6 +168,13 @@ export function normalizeSessionOutput(result) {
     finishReason = Array.isArray(toolCalls) && toolCalls.length > 0 ? "tool_calls" : "stop";
   }
 
+  if (flopGn === 0) {
+    const topGn = Number(result?.gn ?? result?.flopGn ?? result?.flop_gn ?? 0);
+    if (Number.isFinite(topGn) && topGn > 0) {
+      flopGn = topGn;
+    }
+  }
+
   return {
     ok: true,
     reply,
@@ -173,6 +185,7 @@ export function normalizeSessionOutput(result) {
     completion_tokens: completionTokens,
     channel_id: formatHashValue(result?.channelId),
     settle_tx: formatHashValue(result?.settleTx),
+    ...(flopGn > 0 ? { flop_gn: flopGn } : {}),
   };
 }
 

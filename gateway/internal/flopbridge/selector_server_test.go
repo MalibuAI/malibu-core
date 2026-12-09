@@ -3,6 +3,10 @@ package flopbridge
 import (
 	"bufio"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -553,4 +557,337 @@ func TestSafeHTTPClientBlocksLoopbackWhenDisabled(t *testing.T) {
 		t.Fatalf("expected allowLoopback=true to reach %s: %v", srv.URL, err)
 	}
 	_ = resp.Body.Close()
+}
+
+func TestFlopBridgeConfigOptionalAndEnvResolution(t *testing.T) {
+	t.Setenv("TEST_FLOP_PROOF_SECRET", "proof-secret-xyz")
+	t.Setenv("TEST_FLOP_WEIGHTS_TOKEN", "weights-tok-123")
+
+	tmpDir := t.TempDir()
+	cfgPath := filepath.Join(tmpDir, "bridge.yaml")
+	yamlBody := `
+api_key: "bridge-key"
+network: testnet
+rpc_url: "wss://testnet.flop.network"
+bridge_proof_secret_env: TEST_FLOP_PROOF_SECRET
+routing_weights_url: "http://127.0.0.1:8443/internal/flop/routing-weights"
+routing_weights_token_env: TEST_FLOP_WEIGHTS_TOKEN
+wallet:
+  uri: "//Alice"
+static_miners:
+  - miner: "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY"
+    endpoint: "https://miner.example.invalid"
+`
+	if err := os.WriteFile(cfgPath, []byte(yamlBody), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadConfig(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if cfg.BridgeProofSecret != "proof-secret-xyz" {
+		t.Fatalf("BridgeProofSecret=%q want proof-secret-xyz", cfg.BridgeProofSecret)
+	}
+	if cfg.RoutingWeightsToken != "weights-tok-123" {
+		t.Fatalf("RoutingWeightsToken=%q want weights-tok-123", cfg.RoutingWeightsToken)
+	}
+
+	// Missing env var must fail closed.
+	badCfg := cfg
+	badCfg.BridgeProofSecret = ""
+	badCfg.BridgeProofSecretEnv = "UNSET_FLOP_PROOF_ENV_VAR"
+	if err := badCfg.ResolveEnv(); err == nil {
+		t.Fatal("expected ResolveEnv to fail when bridge_proof_secret_env is unset")
+	}
+
+	// Non-loopback http:// routing_weights_url must fail validation.
+	badURL := cfg
+	badURL.RoutingWeightsURL = "http://10.0.0.5:8443/internal/flop/routing-weights"
+	if err := badURL.Validate(); err == nil {
+		t.Fatal("expected private non-loopback routing_weights_url to fail Validate")
+	}
+}
+
+func TestFlopBridgeRoutingWeightsPriorityExclusionAndFailOpen(t *testing.T) {
+	unclaimedAddr, unclaimedPub := syntheticSS58(t, 42, 61)
+	claimedAddr, claimedPub := syntheticSS58(t, 42, 62)
+	washAddr, washPub := syntheticSS58(t, 42, 63)
+
+	offerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"offer":          map[string]any{"model": "qwen/qwen3-14b", "minEscrow": "5000000000000000000"},
+			"minerSignature": "0x01",
+		})
+	}))
+	defer offerSrv.Close()
+
+	// Picker suggests the unclaimed 1.0x miner.
+	pickerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"miner":           unclaimedAddr,
+			"endpoint":        offerSrv.URL,
+			"model":           "qwen/qwen3-14b",
+			"min_escrow_flop": 5.0,
+			"max_tokens":      2048,
+			"free_slots":      2,
+		})
+	}))
+	defer pickerSrv.Close()
+
+	catalogSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"miners": []map[string]any{
+				{
+					"account":     washAddr,
+					"status":      "ok",
+					"active":      true,
+					"keyBinding":  map[string]any{"status": "bound"},
+					"model":       "qwen/qwen3-14b",
+					"minEscrow":   "5000000000000000000",
+					"uptime":      map[string]any{"ready24h": 1.0},
+					"reliability": map[string]any{"settled": 500, "slashes": 0},
+					"endpoints":   []map[string]any{{"origin": offerSrv.URL, "status": "ok"}},
+				},
+				{
+					"account":     unclaimedAddr,
+					"status":      "ok",
+					"active":      true,
+					"keyBinding":  map[string]any{"status": "bound"},
+					"model":       "qwen/qwen3-14b",
+					"minEscrow":   "5000000000000000000",
+					"uptime":      map[string]any{"ready24h": 0.99},
+					"reliability": map[string]any{"settled": 200, "slashes": 0},
+					"endpoints":   []map[string]any{{"origin": offerSrv.URL, "status": "ok"}},
+				},
+				{
+					"account":     claimedAddr,
+					"status":      "ok",
+					"active":      true,
+					"keyBinding":  map[string]any{"status": "bound"},
+					"model":       "qwen/qwen3-14b",
+					"minEscrow":   "5000000000000000000",
+					"uptime":      map[string]any{"ready24h": 0.90},
+					"reliability": map[string]any{"settled": 30, "slashes": 0},
+					"endpoints":   []map[string]any{{"origin": offerSrv.URL, "status": "ok"}},
+				},
+			},
+		})
+	}))
+	defer catalogSrv.Close()
+
+	var weightsHits atomic.Int32
+	var weightsAuth string
+	var failWeights atomic.Bool
+	weightsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		weightsHits.Add(1)
+		weightsAuth = r.Header.Get("Authorization")
+		if failWeights.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"weights": []map[string]any{
+				{"ss58_address": washAddr, "pubkey_hex": hex.EncodeToString(washPub[:]), "weight": 0.0, "excluded": true, "reason": "wash_flagged"},
+				{"ss58_address": unclaimedAddr, "pubkey_hex": hex.EncodeToString(unclaimedPub[:]), "weight": 1.0, "excluded": false},
+				{"ss58_address": claimedAddr, "pubkey_hex": hex.EncodeToString(claimedPub[:]), "weight": 2.0, "excluded": false, "claimed": true},
+			},
+		})
+	}))
+	defer weightsSrv.Close()
+
+	cfg := testBridgeConfig(t, pickerSrv.URL, catalogSrv.URL, nil, nil)
+	cfg.RoutingWeightsURL = weightsSrv.URL
+	cfg.RoutingWeightsToken = "weights-bearer-secret"
+	sel, err := NewSelector(cfg, NewSafeHTTPClient(5*time.Second, true))
+	if err != nil {
+		t.Fatalf("NewSelector: %v", err)
+	}
+
+	cands, err := sel.SelectCandidates(context.Background(), "qwen/qwen3-14b", 1024, nil, 2)
+	if err != nil {
+		t.Fatalf("SelectCandidates: %v", err)
+	}
+	if weightsAuth != "Bearer weights-bearer-secret" {
+		t.Fatalf("expected Authorization header on routing-weights fetch, got %q", weightsAuth)
+	}
+	if len(cands) != 2 {
+		t.Fatalf("expected 2 non-excluded candidates (washAddr excluded), got %d", len(cands))
+	}
+	for _, c := range cands {
+		if c.Miner == washAddr {
+			t.Fatalf("wash-flagged miner %s must be excluded", washAddr)
+		}
+	}
+	// Claimed clean 2.0x miner must rank first ahead of 1.0x picker/unclaimed miner.
+	if cands[0].Miner != claimedAddr {
+		t.Fatalf("expected 2.0x claimed miner %s first, got %s", claimedAddr, cands[0].Miner)
+	}
+
+	// Second call within 60s uses cached weights (still 1 HTTP hit).
+	if _, err := sel.SelectCandidates(context.Background(), "qwen/qwen3-14b", 1024, nil, 1); err != nil {
+		t.Fatalf("second SelectCandidates: %v", err)
+	}
+	if weightsHits.Load() != 1 {
+		t.Fatalf("expected routing weights cache hit=1, got %d", weightsHits.Load())
+	}
+
+	// Fail-open when routing-weights server is unreachable/failing: inference still selects miners!
+	failWeights.Store(true)
+	cfgFail := testBridgeConfig(t, "", catalogSrv.URL, nil, nil)
+	cfgFail.Picker.Enabled = boolPtr(false)
+	cfgFail.RoutingWeightsURL = weightsSrv.URL
+	selFail, err := NewSelector(cfgFail, NewSafeHTTPClient(5*time.Second, true))
+	if err != nil {
+		t.Fatalf("NewSelector fail-open: %v", err)
+	}
+	candsFail, err := selFail.SelectCandidates(context.Background(), "qwen/qwen3-14b", 512, nil, 1)
+	if err != nil || len(candsFail) == 0 {
+		t.Fatalf("expected fail-open selection when routing-weights fails, got len=%d err=%v", len(candsFail), err)
+	}
+}
+
+func TestFlopBridgeRejectsMinerPinningAndSignsProof(t *testing.T) {
+	minerAddr, minerPub := syntheticSS58(t, 42, 77)
+	offerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"offer":          map[string]any{"model": "qwen/qwen3-14b", "minEscrow": "5000000000000000000"},
+			"minerSignature": "0x01",
+		})
+	}))
+	defer offerSrv.Close()
+
+	catalogSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"miners": []map[string]any{
+				{
+					"account":     minerAddr,
+					"status":      "ok",
+					"active":      true,
+					"keyBinding":  map[string]any{"status": "bound"},
+					"model":       "qwen/qwen3-14b",
+					"minEscrow":   "5000000000000000000",
+					"uptime":      map[string]any{"ready24h": 1.0},
+					"reliability": map[string]any{"settled": 100, "slashes": 0},
+					"endpoints":   []map[string]any{{"origin": offerSrv.URL, "status": "ok"}},
+				},
+			},
+		})
+	}))
+	defer catalogSrv.Close()
+
+	cfg := testBridgeConfig(t, "", catalogSrv.URL, nil, nil)
+	cfg.Picker.Enabled = boolPtr(false)
+	cfg.BridgeProofSecret = "super-secret-bridge-proof-key"
+
+	runner := &fakeRunner{
+		handler: func(ctx context.Context, req SessionRequest) (SessionResult, error) {
+			return SessionResult{
+				Reply:            "Proofed response",
+				FinishReason:     "stop",
+				PromptTokens:     120,
+				CompletionTokens: 45,
+				ChannelID:        "0x1111111111111111111111111111111111111111111111111111111111111111",
+				SettleTx:         "0x2222222222222222222222222222222222222222222222222222222222222222",
+				FlopGN:           1234.5,
+			}, nil
+		},
+	}
+
+	srv, err := NewServer(cfg, runner, NewSafeHTTPClient(5*time.Second, true), nil)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	// 1. Reject buyer-supplied pinning headers and body miner_ss58 with 400 miner_pinning_forbidden.
+	pinCases := []struct {
+		name   string
+		header string
+		body   string
+	}{
+		{name: "X-Malibu-Flop-Miner", header: "X-Malibu-Flop-Miner", body: `{"model":"Qwen/Qwen3-14B","messages":[{"role":"user","content":"hi"}]}`},
+		{name: "X-Flop-Miner", header: "X-Flop-Miner", body: `{"model":"Qwen/Qwen3-14B","messages":[{"role":"user","content":"hi"}]}`},
+		{name: "body miner_ss58", body: `{"model":"Qwen/Qwen3-14B","miner_ss58":"` + minerAddr + `","messages":[{"role":"user","content":"hi"}]}`},
+	}
+	for _, tc := range pinCases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(tc.body))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Authorization", "Bearer bridge-test-secret")
+			if tc.header != "" {
+				req.Header.Set(tc.header, minerAddr)
+			}
+			rec := httptest.NewRecorder()
+			srv.ServeHTTP(rec, req)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("expected 400 on pinning %s, got %d body=%s", tc.name, rec.Code, rec.Body.String())
+			}
+			var errEnv openAIErrorEnvelope
+			_ = json.Unmarshal(rec.Body.Bytes(), &errEnv)
+			if errEnv.Error.Code != "miner_pinning_forbidden" || errEnv.Error.Type != "invalid_request_error" {
+				t.Fatalf("unexpected error envelope: %+v", errEnv)
+			}
+		})
+	}
+
+	verifyProofHeader := func(t *testing.T, proofHeader string) {
+		t.Helper()
+		parts := strings.Split(proofHeader, ".")
+		if len(parts) != 2 {
+			t.Fatalf("expected <b64>.<hex> proof, got %q", proofHeader)
+		}
+		mac := hmac.New(sha256.New, []byte(cfg.BridgeProofSecret))
+		_, _ = mac.Write([]byte(parts[0]))
+		wantSig := hex.EncodeToString(mac.Sum(nil))
+		if parts[1] != wantSig {
+			t.Fatalf("HMAC mismatch: got=%s want=%s", parts[1], wantSig)
+		}
+		rawPayload, err := base64.RawURLEncoding.DecodeString(parts[0])
+		if err != nil {
+			t.Fatalf("base64url decode: %v", err)
+		}
+		var payload BridgeProofPayload
+		if err := json.Unmarshal(rawPayload, &payload); err != nil {
+			t.Fatalf("json unmarshal: %v", err)
+		}
+		if payload.PubkeyHex != hex.EncodeToString(minerPub[:]) || payload.MinerSS58 != minerAddr {
+			t.Fatalf("unexpected miner identity in proof: %+v", payload)
+		}
+		if payload.ChannelID != "0x1111111111111111111111111111111111111111111111111111111111111111" ||
+			payload.SettleTx != "0x2222222222222222222222222222222222222222222222222222222222222222" ||
+			payload.FlopGN != 1234.5 ||
+			payload.PromptTokens != 120 ||
+			payload.CompletionTokens != 45 ||
+			payload.TS <= 0 {
+			t.Fatalf("unexpected proof payload: %+v", payload)
+		}
+	}
+
+	// 2. Non-streaming response attaches X-Malibu-Flop-Proof.
+	reqNonStream := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{
+		"model": "Qwen/Qwen3-14B",
+		"messages": [{"role":"user","content":"hello"}]
+	}`))
+	reqNonStream.Header.Set("Content-Type", "application/json")
+	reqNonStream.Header.Set("Authorization", "Bearer bridge-test-secret")
+	recNonStream := httptest.NewRecorder()
+	srv.ServeHTTP(recNonStream, reqNonStream)
+	if recNonStream.Code != http.StatusOK {
+		t.Fatalf("non-stream status=%d body=%s", recNonStream.Code, recNonStream.Body.String())
+	}
+	verifyProofHeader(t, recNonStream.Header().Get(BridgeProofHeader))
+
+	// 3. Streaming SSE response also attaches X-Malibu-Flop-Proof.
+	reqStream := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{
+		"model": "Qwen/Qwen3-14B",
+		"messages": [{"role":"user","content":"hello"}],
+		"stream": true
+	}`))
+	reqStream.Header.Set("Content-Type", "application/json")
+	reqStream.Header.Set("Authorization", "Bearer bridge-test-secret")
+	recStream := httptest.NewRecorder()
+	srv.ServeHTTP(recStream, reqStream)
+	if recStream.Code != http.StatusOK {
+		t.Fatalf("stream status=%d body=%s", recStream.Code, recStream.Body.String())
+	}
+	verifyProofHeader(t, recStream.Header().Get(BridgeProofHeader))
 }

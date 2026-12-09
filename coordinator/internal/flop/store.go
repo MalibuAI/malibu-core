@@ -15,18 +15,24 @@ import (
 )
 
 var (
-	ErrNotReady           = errors.New("flop leaderboard snapshot not ready")
-	ErrChallengeNotFound  = errors.New("challenge not found")
-	ErrChallengeExpired   = errors.New("challenge expired")
-	ErrChallengeConsumed  = errors.New("challenge already consumed")
-	ErrInvalidSignature   = errors.New("invalid sr25519 signature")
-	ErrAlreadyClaimed     = errors.New("miner already claimed by another account")
-	ErrHandleTaken        = errors.New("display_handle is already taken")
-	ErrClaimLimitExceeded = errors.New("maximum 10 active claims per github user")
-	ErrOptedOut           = errors.New("miner has opted out")
-	ErrNotClaimed         = errors.New("miner is not claimed")
-	ErrForbidden          = errors.New("miner is not owned by this account")
-	ErrInvalidInput       = errors.New("invalid request")
+	ErrNotReady                = errors.New("flop leaderboard snapshot not ready")
+	ErrChallengeNotFound       = errors.New("challenge not found")
+	ErrChallengeExpired        = errors.New("challenge expired")
+	ErrChallengeConsumed       = errors.New("challenge already consumed")
+	ErrInvalidSignature        = errors.New("invalid sr25519 signature")
+	ErrAlreadyClaimed          = errors.New("miner already claimed by another account")
+	ErrHandleTaken             = errors.New("display_handle is already taken")
+	ErrClaimLimitExceeded      = errors.New("maximum 10 active claims per github user")
+	ErrOptedOut                = errors.New("miner has opted out")
+	ErrNotClaimed              = errors.New("miner is not claimed")
+	ErrForbidden               = errors.New("miner is not owned by this account")
+	ErrInvalidInput            = errors.New("invalid request")
+	ErrBridgeProofUnconfigured = errors.New("bridge proof verification is not configured")
+	ErrInvalidProof            = errors.New("invalid bridge proof")
+	ErrProofExpired            = errors.New("bridge proof timestamp outside replay window")
+	ErrProofReplayed           = errors.New("bridge proof channel settlement already attributed")
+	ErrBillingNotFound         = errors.New("routed billing charge not found")
+	ErrBillingMismatch         = errors.New("routed billing charge does not match request")
 )
 
 // ChallengeRecord stores a pending sr25519 challenge.
@@ -77,6 +83,25 @@ type MinerUpsert struct {
 	SnapshotJSON    []byte
 }
 
+// MinerClusterContext summarizes claim, cluster, opt-out, and wash state for
+// active routed attribution and fail-closed self-dealing checks.
+type MinerClusterContext struct {
+	OrgClusterID  string
+	ClusterPubs   []string
+	MinerClaim    *MinerClaimRecord
+	ClusterClaims []MinerClaimRecord
+	OptOut        bool
+	WashFlagged   bool
+}
+
+// RoutedExecutionCommitResult reports the atomic outcome of persisting a
+// routed execution and any capped active points ledger credit.
+type RoutedExecutionCommitResult struct {
+	Duplicate          bool
+	AwardedPointsMicro int64
+	CappedByBuyerLimit bool
+}
+
 // Store abstracts durable persistence for the isolated FLOP campaign ledger.
 type Store interface {
 	SaveChallenge(ctx context.Context, ch ChallengeRecord) error
@@ -88,30 +113,39 @@ type Store interface {
 	LoadCampaignState(ctx context.Context, day time.Time) (claims map[string]MinerClaimRecord, optOuts map[string]bool, daily map[string]DailySnapshotMetrics, historyDays map[string]int, totals SeasonTotals, err error)
 	PersistRefresh(ctx context.Context, miners []MinerUpsert, daily []DailySnapshotMetrics, ledger []LedgerEntry, projection *LeaderboardPayload, now time.Time) error
 	AppendAuditEvent(ctx context.Context, eventType, pubkeyHex, actor string, detail any) error
+	LookupMinerClusterContext(ctx context.Context, pubkeyHex string) (MinerClusterContext, error)
+	RecordRoutedExecution(ctx context.Context, rec RoutedExecutionRecord, ledger *LedgerEntry, buyerConcentrationCapMicro int64, minDistinctBuyers int, now time.Time) (RoutedExecutionCommitResult, error)
+	UpdateLeaderboardProjection(ctx context.Context, projection *LeaderboardPayload, now time.Time) error
 }
 
 // MemoryStore implements Store in memory for unit tests and DSN-less local mode.
 type MemoryStore struct {
-	mu         sync.RWMutex
-	challenges map[string]ChallengeRecord
-	claims     map[string]MinerClaimRecord
-	optOuts    map[string]time.Time
-	miners     map[string]MinerUpsert
-	daily      map[string]DailySnapshotMetrics // key: pubkey|YYYY-MM-DD
-	ledger     []LedgerEntry
-	idempSeen  map[string]struct{}
-	projection *LeaderboardPayload
+	mu              sync.RWMutex
+	challenges      map[string]ChallengeRecord
+	claims          map[string]MinerClaimRecord
+	optOuts         map[string]time.Time
+	miners          map[string]MinerUpsert
+	daily           map[string]DailySnapshotMetrics // key: pubkey|YYYY-MM-DD
+	ledger          []LedgerEntry
+	idempSeen       map[string]struct{}
+	executions      map[string]RoutedExecutionRecord
+	execByChannel   map[string]string
+	execLedgerAward map[string]int64
+	projection      *LeaderboardPayload
 }
 
 // NewMemoryStore constructs an isolated in-memory FLOP campaign store.
 func NewMemoryStore() *MemoryStore {
 	return &MemoryStore{
-		challenges: make(map[string]ChallengeRecord),
-		claims:     make(map[string]MinerClaimRecord),
-		optOuts:    make(map[string]time.Time),
-		miners:     make(map[string]MinerUpsert),
-		daily:      make(map[string]DailySnapshotMetrics),
-		idempSeen:  make(map[string]struct{}),
+		challenges:      make(map[string]ChallengeRecord),
+		claims:          make(map[string]MinerClaimRecord),
+		optOuts:         make(map[string]time.Time),
+		miners:          make(map[string]MinerUpsert),
+		daily:           make(map[string]DailySnapshotMetrics),
+		idempSeen:       make(map[string]struct{}),
+		executions:      make(map[string]RoutedExecutionRecord),
+		execByChannel:   make(map[string]string),
+		execLedgerAward: make(map[string]int64),
 	}
 }
 
@@ -415,6 +449,131 @@ func (s *MemoryStore) PersistRefresh(_ context.Context, miners []MinerUpsert, da
 }
 
 func (s *MemoryStore) AppendAuditEvent(_ context.Context, _, _, _ string, _ any) error {
+	return nil
+}
+
+func (s *MemoryStore) LookupMinerClusterContext(_ context.Context, pubkeyHex string) (MinerClusterContext, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	ctx := MinerClusterContext{
+		ClusterPubs: []string{pubkeyHex},
+	}
+	if _, opted := s.optOuts[pubkeyHex]; opted {
+		ctx.OptOut = true
+	}
+	if m, ok := s.miners[pubkeyHex]; ok {
+		ctx.OrgClusterID = m.OrgClusterID
+		if m.OptOut {
+			ctx.OptOut = true
+		}
+		if m.WashStatus == WashFlagged || m.WashStatus == WashExcluded {
+			ctx.WashFlagged = true
+		}
+	}
+	clusterSet := map[string]struct{}{pubkeyHex: {}}
+	if ctx.OrgClusterID != "" {
+		for pub, m := range s.miners {
+			if m.OrgClusterID == ctx.OrgClusterID {
+				if _, seen := clusterSet[pub]; !seen {
+					clusterSet[pub] = struct{}{}
+					ctx.ClusterPubs = append(ctx.ClusterPubs, pub)
+				}
+			}
+		}
+	}
+	if c, ok := s.claims[pubkeyHex]; ok && c.Status == "active" {
+		cCopy := c
+		ctx.MinerClaim = &cCopy
+	}
+	for pub := range clusterSet {
+		if c, ok := s.claims[pub]; ok && c.Status == "active" {
+			ctx.ClusterClaims = append(ctx.ClusterClaims, c)
+		}
+	}
+	return ctx, nil
+}
+
+func (s *MemoryStore) RecordRoutedExecution(_ context.Context, rec RoutedExecutionRecord, ledger *LedgerEntry, buyerConcentrationCapMicro int64, minDistinctBuyers int, _ time.Time) (RoutedExecutionCommitResult, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if _, dup := s.executions[rec.RequestID]; dup {
+		return RoutedExecutionCommitResult{Duplicate: true}, nil
+	}
+	chKey := ""
+	if rec.FlopChannelID != "" && rec.FlopSettleTx != "" {
+		chKey = rec.FlopChannelID + "\x00" + rec.FlopSettleTx
+		if existingReq, exists := s.execByChannel[chKey]; exists && existingReq != rec.RequestID {
+			return RoutedExecutionCommitResult{}, ErrProofReplayed
+		}
+	}
+
+	var awarded int64
+	var capped bool
+	if ledger != nil && ledger.PointsMicro > 0 {
+		awarded = ledger.PointsMicro
+		distinctBuyers := make(map[string]struct{})
+		for reqID, ex := range s.executions {
+			if ex.PubkeyHex == rec.PubkeyHex && ex.PaidUSDCCredits > 0 && s.execLedgerAward[reqID] > 0 && ex.BuyerAccountIDHash != "" {
+				distinctBuyers[ex.BuyerAccountIDHash] = struct{}{}
+			}
+		}
+		if rec.PaidUSDCCredits > 0 && rec.BuyerAccountIDHash != "" {
+			distinctBuyers[rec.BuyerAccountIDHash] = struct{}{}
+		}
+		if len(distinctBuyers) < minDistinctBuyers && buyerConcentrationCapMicro > 0 {
+			targetDay := ledger.EpochDay.UTC().Format("2006-01-02")
+			var buyerToday int64
+			for _, e := range s.ledger {
+				if e.PubkeyHex != rec.PubkeyHex || e.EpochDay.UTC().Format("2006-01-02") != targetDay {
+					continue
+				}
+				if e.Track != TrackActiveMalibuRouted && e.Track != TrackActiveVerified022 {
+					continue
+				}
+				reqID := strings.TrimPrefix(e.SourceRef, "routed:")
+				if ex, ok := s.executions[reqID]; ok && ex.BuyerAccountIDHash == rec.BuyerAccountIDHash {
+					buyerToday += e.PointsMicro
+				}
+			}
+			rem := buyerConcentrationCapMicro - buyerToday
+			if rem <= 0 {
+				awarded = 0
+				capped = true
+			} else if awarded > rem {
+				awarded = rem
+				capped = true
+			}
+		}
+	}
+
+	s.executions[rec.RequestID] = rec
+	if chKey != "" {
+		s.execByChannel[chKey] = rec.RequestID
+	}
+	if ledger != nil && awarded > 0 {
+		entry := *ledger
+		entry.PointsMicro = awarded
+		if _, dup := s.idempSeen[entry.IdempotencyKey]; !dup {
+			s.idempSeen[entry.IdempotencyKey] = struct{}{}
+			s.ledger = append(s.ledger, entry)
+			s.execLedgerAward[rec.RequestID] = awarded
+		}
+	}
+	return RoutedExecutionCommitResult{
+		AwardedPointsMicro: awarded,
+		CappedByBuyerLimit: capped,
+	}, nil
+}
+
+func (s *MemoryStore) UpdateLeaderboardProjection(_ context.Context, projection *LeaderboardPayload, _ time.Time) error {
+	if projection == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.projection = projection
 	return nil
 }
 
@@ -1035,6 +1194,247 @@ func (s *PGStore) AppendAuditEvent(ctx context.Context, eventType, pubkeyHex, ac
 		INSERT INTO flop_campaign_audit_events (event_type, pubkey_hex, actor, detail_json)
 		VALUES ($1, $2, $3, $4::jsonb)`,
 		eventType, pubkeyHex, actor, string(raw),
+	)
+	return err
+}
+
+func (s *PGStore) LookupMinerClusterContext(ctx context.Context, pubkeyHex string) (MinerClusterContext, error) {
+	out := MinerClusterContext{
+		ClusterPubs: []string{pubkeyHex},
+	}
+
+	var orgClusterID, washStatus string
+	var minerOptOut bool
+	err := s.db.QueryRowContext(ctx, `
+		SELECT org_cluster_id, opt_out, wash_status
+		  FROM flop_miners_current
+		 WHERE pubkey_hex = $1`, pubkeyHex,
+	).Scan(&orgClusterID, &minerOptOut, &washStatus)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return MinerClusterContext{}, err
+	}
+	if err == nil {
+		out.OrgClusterID = orgClusterID
+		out.OptOut = minerOptOut
+		if washStatus == WashFlagged || washStatus == WashExcluded {
+			out.WashFlagged = true
+		}
+	}
+
+	var optCount int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM flop_miner_opt_outs WHERE pubkey_hex = $1`, pubkeyHex).Scan(&optCount); err != nil {
+		return MinerClusterContext{}, err
+	}
+	if optCount > 0 {
+		out.OptOut = true
+	}
+
+	clusterSet := map[string]struct{}{pubkeyHex: {}}
+	if out.OrgClusterID != "" {
+		rows, err := s.db.QueryContext(ctx, `SELECT pubkey_hex FROM flop_miners_current WHERE org_cluster_id = $1`, out.OrgClusterID)
+		if err != nil {
+			return MinerClusterContext{}, err
+		}
+		for rows.Next() {
+			var pub string
+			if err := rows.Scan(&pub); err != nil {
+				_ = rows.Close()
+				return MinerClusterContext{}, err
+			}
+			if _, seen := clusterSet[pub]; !seen {
+				clusterSet[pub] = struct{}{}
+				out.ClusterPubs = append(out.ClusterPubs, pub)
+			}
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return MinerClusterContext{}, err
+		}
+		_ = rows.Close()
+	}
+
+	cRows, err := s.db.QueryContext(ctx, `
+		SELECT pubkey_hex, ss58_address, account_id, github_user_id, display_handle, x_handle, status, claimed_at, updated_at
+		  FROM flop_miner_claims
+		 WHERE status = 'active'`)
+	if err != nil {
+		return MinerClusterContext{}, err
+	}
+	defer func() { _ = cRows.Close() }()
+	for cRows.Next() {
+		var rec MinerClaimRecord
+		var claimedAt, updatedAt time.Time
+		if err := cRows.Scan(&rec.PubkeyHex, &rec.SS58Address, &rec.AccountID, &rec.GitHubUserID, &rec.DisplayHandle, &rec.XHandle, &rec.Status, &claimedAt, &updatedAt); err != nil {
+			return MinerClusterContext{}, err
+		}
+		if _, inCluster := clusterSet[rec.PubkeyHex]; !inCluster {
+			continue
+		}
+		rec.SS58Short = ss58.TruncateSS58(rec.SS58Address)
+		rec.ClaimedAt = claimedAt.UTC().Format(time.RFC3339)
+		rec.UpdatedAt = updatedAt.UTC().Format(time.RFC3339)
+		if rec.PubkeyHex == pubkeyHex {
+			recCopy := rec
+			out.MinerClaim = &recCopy
+		}
+		out.ClusterClaims = append(out.ClusterClaims, rec)
+	}
+	if err := cRows.Err(); err != nil {
+		return MinerClusterContext{}, err
+	}
+	return out, nil
+}
+
+func (s *PGStore) RecordRoutedExecution(ctx context.Context, rec RoutedExecutionRecord, ledger *LedgerEntry, buyerConcentrationCapMicro int64, minDistinctBuyers int, now time.Time) (RoutedExecutionCommitResult, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return RoutedExecutionCommitResult{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext($1))`, rec.PubkeyHex); err != nil {
+		return RoutedExecutionCommitResult{}, err
+	}
+
+	var existingReq string
+	err = tx.QueryRowContext(ctx, `SELECT request_id FROM flop_routed_executions WHERE request_id = $1`, rec.RequestID).Scan(&existingReq)
+	if err == nil {
+		return RoutedExecutionCommitResult{Duplicate: true}, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return RoutedExecutionCommitResult{}, err
+	}
+
+	if rec.FlopChannelID != "" && rec.FlopSettleTx != "" {
+		var replayReq string
+		err = tx.QueryRowContext(ctx, `
+			SELECT request_id FROM flop_routed_executions
+			 WHERE flop_channel_id = $1 AND flop_settle_tx = $2 AND request_id != $3
+			 LIMIT 1`, rec.FlopChannelID, rec.FlopSettleTx, rec.RequestID,
+		).Scan(&replayReq)
+		if err == nil {
+			return RoutedExecutionCommitResult{}, ErrProofReplayed
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return RoutedExecutionCommitResult{}, err
+		}
+	}
+
+	var awarded int64
+	var capped bool
+	if ledger != nil && ledger.PointsMicro > 0 {
+		awarded = ledger.PointsMicro
+		var distinctBuyers int
+		if err := tx.QueryRowContext(ctx, `
+			SELECT COUNT(DISTINCT e.buyer_account_id_hash)
+			  FROM flop_routed_executions e
+			  JOIN flop_points_ledger l ON l.source_ref = 'routed:' || e.request_id
+			 WHERE e.pubkey_hex = $1
+			   AND e.paid_usdc_credits > 0
+			   AND e.buyer_account_id_hash != ''
+			   AND l.points_micro > 0`, rec.PubkeyHex,
+		).Scan(&distinctBuyers); err != nil {
+			return RoutedExecutionCommitResult{}, err
+		}
+		if rec.PaidUSDCCredits > 0 && rec.BuyerAccountIDHash != "" {
+			var buyerAlreadyCounted bool
+			if err := tx.QueryRowContext(ctx, `
+				SELECT EXISTS(
+					SELECT 1
+					  FROM flop_routed_executions e
+					  JOIN flop_points_ledger l ON l.source_ref = 'routed:' || e.request_id
+					 WHERE e.pubkey_hex = $1
+					   AND e.buyer_account_id_hash = $2
+					   AND e.paid_usdc_credits > 0
+					   AND l.points_micro > 0
+				)`, rec.PubkeyHex, rec.BuyerAccountIDHash,
+			).Scan(&buyerAlreadyCounted); err != nil {
+				return RoutedExecutionCommitResult{}, err
+			}
+			if !buyerAlreadyCounted {
+				distinctBuyers++
+			}
+		}
+
+		if distinctBuyers < minDistinctBuyers && buyerConcentrationCapMicro > 0 {
+			var buyerToday int64
+			if err := tx.QueryRowContext(ctx, `
+				SELECT COALESCE(SUM(l.points_micro), 0)
+				  FROM flop_points_ledger l
+				  JOIN flop_routed_executions e ON l.source_ref = 'routed:' || e.request_id
+				 WHERE l.pubkey_hex = $1
+				   AND l.epoch_day = $2::date
+				   AND l.track IN ('active_malibu_routed', 'active_verified_spec022')
+				   AND e.buyer_account_id_hash = $3`,
+				rec.PubkeyHex, ledger.EpochDay.UTC().Format("2006-01-02"), rec.BuyerAccountIDHash,
+			).Scan(&buyerToday); err != nil {
+				return RoutedExecutionCommitResult{}, err
+			}
+			rem := buyerConcentrationCapMicro - buyerToday
+			if rem <= 0 {
+				awarded = 0
+				capped = true
+			} else if awarded > rem {
+				awarded = rem
+				capped = true
+			}
+		}
+	}
+
+	executedAt := rec.ExecutedAt
+	if executedAt.IsZero() {
+		executedAt = now.UTC()
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO flop_routed_executions (
+			request_id, hold_id, pubkey_hex, miner_ss58, model, normalized_model,
+			funding, buyer_account_id_hash, paid_usdc_credits, flop_gn,
+			flop_channel_id, flop_settle_tx, bridge_proof_verified, executed_at
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
+		rec.RequestID, rec.HoldID, rec.PubkeyHex, rec.MinerSS58, rec.Model, rec.NormalizedModel,
+		rec.Funding, rec.BuyerAccountIDHash, rec.PaidUSDCCredits, rec.FlopGN,
+		rec.FlopChannelID, rec.FlopSettleTx, rec.BridgeProofVerified, executedAt.UTC(),
+	); err != nil {
+		return RoutedExecutionCommitResult{}, err
+	}
+
+	if ledger != nil && awarded > 0 {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO flop_points_ledger (
+				pubkey_hex, epoch_day, track, points_micro, idempotency_key, source_ref, status, policy_version
+			) VALUES ($1,$2::date,$3,$4,$5,$6,$7,$8)
+			ON CONFLICT (idempotency_key) DO NOTHING`,
+			ledger.PubkeyHex, ledger.EpochDay.UTC().Format("2006-01-02"), ledger.Track, awarded,
+			ledger.IdempotencyKey, ledger.SourceRef, ledger.Status, ledger.PolicyVersion,
+		); err != nil {
+			return RoutedExecutionCommitResult{}, err
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return RoutedExecutionCommitResult{}, err
+	}
+	return RoutedExecutionCommitResult{
+		AwardedPointsMicro: awarded,
+		CappedByBuyerLimit: capped,
+	}, nil
+}
+
+func (s *PGStore) UpdateLeaderboardProjection(ctx context.Context, projection *LeaderboardPayload, now time.Time) error {
+	if projection == nil {
+		return nil
+	}
+	payloadJSON, err := json.Marshal(projection)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, `
+		INSERT INTO flop_leaderboard_current (id, generated_at, payload)
+		VALUES (1, $1, $2::jsonb)
+		ON CONFLICT (id) DO UPDATE SET
+			generated_at = EXCLUDED.generated_at,
+			payload = EXCLUDED.payload`,
+		now.UTC(), string(payloadJSON),
 	)
 	return err
 }

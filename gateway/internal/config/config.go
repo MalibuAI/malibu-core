@@ -39,17 +39,19 @@ type Config struct {
 }
 
 type RouterBackendConfig struct {
-	Enabled                 bool                       `yaml:"enabled"`
-	BaseURL                 string                     `yaml:"base_url"`
-	APIKey                  string                     `yaml:"api_key"`
-	TimeoutSeconds          int                        `yaml:"timeout_s"`
-	HeaderTimeoutSeconds    int                        `yaml:"header_timeout_s,omitempty"`
-	MaxConcurrency          int                        `yaml:"max_concurrency"`
-	PerModelConcurrency     int                        `yaml:"per_model_concurrency"`
-	CacheKeySecret          string                     `yaml:"cache_key_secret"`
-	BreakerFailureThreshold int                        `yaml:"breaker_failure_threshold"`
-	BreakerCooldownSeconds  int                        `yaml:"breaker_cooldown_s"`
-	Models                  []RouterBackendModelConfig `yaml:"models"`
+	Enabled                  bool                       `yaml:"enabled"`
+	BaseURL                  string                     `yaml:"base_url"`
+	APIKey                   string                     `yaml:"api_key"`
+	TimeoutSeconds           int                        `yaml:"timeout_s"`
+	HeaderTimeoutSeconds     int                        `yaml:"header_timeout_s,omitempty"`
+	MaxConcurrency           int                        `yaml:"max_concurrency"`
+	PerModelConcurrency      int                        `yaml:"per_model_concurrency"`
+	CacheKeySecret           string                     `yaml:"cache_key_secret"`
+	BreakerFailureThreshold  int                        `yaml:"breaker_failure_threshold"`
+	BreakerCooldownSeconds   int                        `yaml:"breaker_cooldown_s"`
+	FlopProofEnabled         bool                       `yaml:"flop_proof_enabled,omitempty"`
+	CoordinatorFlopSubmitURL string                     `yaml:"coordinator_flop_submit_url,omitempty"`
+	Models                   []RouterBackendModelConfig `yaml:"models"`
 }
 
 type RouterBackendUpstreamConfig struct {
@@ -1168,6 +1170,11 @@ func validateRouterBackendConfig(rb RouterBackendConfig, keyHashSecret string) e
 	}
 	if rb.BreakerFailureThreshold <= 0 || rb.BreakerCooldownSeconds <= 0 {
 		return fmt.Errorf("router_backend breaker settings must be > 0")
+	}
+	if strings.TrimSpace(rb.CoordinatorFlopSubmitURL) != "" {
+		if err := validateRouterBackendURL(rb.CoordinatorFlopSubmitURL, "router_backend.coordinator_flop_submit_url"); err != nil {
+			return err
+		}
 	}
 	if len(rb.Models) == 0 {
 		return fmt.Errorf("router_backend.models must contain at least one model when router_backend.enabled is true")

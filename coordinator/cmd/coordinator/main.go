@@ -548,7 +548,7 @@ func runCoordinator() (exitCode int) {
 	}()
 	shutdownCtx, stopBackground := context.WithCancel(context.Background())
 	defer stopBackground()
-	flopService, closeFlopDB := setupFlopService(shutdownCtx, logger)
+	flopService, closeFlopDB := setupFlopService(shutdownCtx, billingReadDB, registry, logger)
 	defer closeFlopDB()
 	moneySQLiteActivity := newMoneySQLiteActivity(time.Now())
 	startMoneySQLiteWALCheckpointer(shutdownCtx, moneyCheckpointDB, metricsHandle, logger, moneySQLiteActivity, cfg.Storage.DBPath)

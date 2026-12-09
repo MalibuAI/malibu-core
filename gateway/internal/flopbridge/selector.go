@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,8 +21,12 @@ import (
 )
 
 const (
-	maxDiscoveryBodyBytes = 8 << 20 // 8 MiB snapshot cap
-	maxOfferBodyBytes     = 256 << 10
+	maxDiscoveryBodyBytes    = 8 << 20 // 8 MiB snapshot cap
+	maxOfferBodyBytes        = 256 << 10
+	maxWeightsBodyBytes      = 2 << 20
+	routingWeightsTTL        = 60 * time.Second
+	routingWeightsRetryDelay = 10 * time.Second
+	routingWeightsTimeout    = 3 * time.Second
 )
 
 // Candidate represents a verified, eligible FLOP miner ready for a session.
@@ -46,17 +51,30 @@ type cachedCatalog struct {
 	miners    []catalogMinerRecord
 }
 
+type routingWeightInfo struct {
+	weight   float64
+	excluded bool
+}
+
+type cachedRoutingWeights struct {
+	fetchedAt time.Time
+	retryAt   time.Time
+	byPubkey  map[[32]byte]routingWeightInfo
+}
+
 // Selector discovers, filters, ranks, and liveness-checks FLOP miners using
 // TensorMesh picker, Firstset catalog snapshots, and static fallbacks.
 type Selector struct {
-	cfg             Config
-	excludedPubkeys map[[32]byte]struct{}
-	httpClient      *http.Client
-	now             func() time.Time
+	cfg               Config
+	excludedPubkeys   map[[32]byte]struct{}
+	httpClient        *http.Client
+	weightsHTTPClient *http.Client
+	now               func() time.Time
 
 	mu        sync.Mutex
 	badMiners map[[32]byte]badMinerEntry
 	catalog   *cachedCatalog
+	weights   *cachedRoutingWeights
 }
 
 // NewSelector constructs a miner selector from a validated Config.
@@ -65,16 +83,20 @@ func NewSelector(cfg Config, httpClient *http.Client) (*Selector, error) {
 	if err != nil {
 		return nil, err
 	}
+	weightsClient := httpClient
 	if httpClient == nil {
 		timeout := time.Duration(max(cfg.Catalog.TimeoutSeconds, cfg.Picker.TimeoutSeconds)) * time.Second
 		httpClient = NewSafeHTTPClient(timeout, cfg.Runner.AllowLoopbackMiners)
+		allowLoopbackWeights := cfg.Runner.AllowLoopbackMiners || isLoopbackEndpointURL(cfg.RoutingWeightsURL)
+		weightsClient = NewSafeHTTPClient(routingWeightsTimeout, allowLoopbackWeights)
 	}
 	return &Selector{
-		cfg:             cfg,
-		excludedPubkeys: excluded,
-		httpClient:      httpClient,
-		now:             time.Now,
-		badMiners:       make(map[[32]byte]badMinerEntry),
+		cfg:               cfg,
+		excludedPubkeys:   excluded,
+		httpClient:        httpClient,
+		weightsHTTPClient: weightsClient,
+		now:               time.Now,
+		badMiners:         make(map[[32]byte]badMinerEntry),
 	}, nil
 }
 
@@ -100,8 +122,11 @@ func (s *Selector) ClearBad(pubkey [32]byte) {
 	delete(s.badMiners, pubkey)
 }
 
-func (s *Selector) isEligible(pub [32]byte, attempted map[[32]byte]struct{}) bool {
+func (s *Selector) isEligible(pub [32]byte, attempted map[[32]byte]struct{}, weights map[[32]byte]routingWeightInfo) bool {
 	if _, excluded := s.excludedPubkeys[pub]; excluded {
+		return false
+	}
+	if w, ok := weights[pub]; ok && (w.excluded || w.weight <= 0) {
 		return false
 	}
 	if _, tried := attempted[pub]; tried {
@@ -111,6 +136,119 @@ func (s *Selector) isEligible(pub [32]byte, attempted map[[32]byte]struct{}) boo
 		return false
 	}
 	return true
+}
+
+func routingPriorityWeight(pub [32]byte, weights map[[32]byte]routingWeightInfo) float64 {
+	if w, ok := weights[pub]; ok && !w.excluded && w.weight > 0 {
+		if w.weight > 1.0 {
+			return 2.0
+		}
+		return w.weight
+	}
+	return 1.0
+}
+
+type routingWeightsEnvelope struct {
+	Weights []struct {
+		SS58Address string  `json:"ss58_address"`
+		PubkeyHex   string  `json:"pubkey_hex"`
+		Weight      float64 `json:"weight"`
+		Excluded    bool    `json:"excluded"`
+	} `json:"weights"`
+}
+
+func (s *Selector) getRoutingWeights(ctx context.Context) map[[32]byte]routingWeightInfo {
+	weightsURL := strings.TrimSpace(s.cfg.RoutingWeightsURL)
+	if weightsURL == "" {
+		return nil
+	}
+	now := s.now()
+	s.mu.Lock()
+	cached := s.weights
+	if cached != nil && (now.Sub(cached.fetchedAt) < routingWeightsTTL || (!cached.retryAt.IsZero() && now.Before(cached.retryAt))) {
+		out := cached.byPubkey
+		s.mu.Unlock()
+		return out
+	}
+	s.mu.Unlock()
+
+	callCtx, cancel := context.WithTimeout(ctx, routingWeightsTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(callCtx, http.MethodGet, weightsURL, nil)
+	if err != nil {
+		s.recordWeightsFetchFailure(now)
+		return nil
+	}
+	req.Header.Set("Accept", "application/json")
+	if tok := strings.TrimSpace(s.cfg.RoutingWeightsToken); tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
+	client := s.weightsHTTPClient
+	if client == nil {
+		client = s.httpClient
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		s.recordWeightsFetchFailure(now)
+		return nil
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		s.recordWeightsFetchFailure(now)
+		return nil
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxWeightsBodyBytes))
+	if err != nil {
+		s.recordWeightsFetchFailure(now)
+		return nil
+	}
+	var parsed routingWeightsEnvelope
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		s.recordWeightsFetchFailure(now)
+		return nil
+	}
+	byPubkey := make(map[[32]byte]routingWeightInfo, len(parsed.Weights))
+	for _, entry := range parsed.Weights {
+		var pub [32]byte
+		var ok bool
+		if hexStr := strings.TrimSpace(entry.PubkeyHex); len(hexStr) == 64 {
+			if raw, err := hex.DecodeString(hexStr); err == nil && len(raw) == 32 {
+				copy(pub[:], raw)
+				ok = true
+			}
+		}
+		if !ok && strings.TrimSpace(entry.SS58Address) != "" {
+			if _, decoded, err := DecodeSS58(entry.SS58Address); err == nil {
+				pub = decoded
+				ok = true
+			}
+		}
+		if !ok {
+			continue
+		}
+		byPubkey[pub] = routingWeightInfo{
+			weight:   entry.Weight,
+			excluded: entry.Excluded,
+		}
+	}
+	s.mu.Lock()
+	s.weights = &cachedRoutingWeights{
+		fetchedAt: s.now(),
+		byPubkey:  byPubkey,
+	}
+	s.mu.Unlock()
+	return byPubkey
+}
+
+func (s *Selector) recordWeightsFetchFailure(now time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	// Fail open to default weight 1.0 when unreachable; back off briefly before retrying.
+	s.weights = &cachedRoutingWeights{
+		fetchedAt: now.Add(-routingWeightsTTL),
+		retryAt:   now.Add(routingWeightsRetryDelay),
+		byPubkey:  nil,
+	}
 }
 
 func (s *Selector) isBad(pub [32]byte) bool {
@@ -137,42 +275,56 @@ func (s *Selector) SelectCandidates(ctx context.Context, model string, requested
 	if err != nil {
 		return nil, err
 	}
+	weights := s.getRoutingWeights(ctx)
 	selected := make([]Candidate, 0, limit)
 	seenInCall := make(map[[32]byte]struct{})
 	for k := range attempted {
 		seenInCall[k] = struct{}{}
 	}
 
+	pickerPrioritized := false
 	if s.cfg.Picker.IsEnabled() {
-		if cand, ok := s.pickCandidate(ctx, model, requestedMaxTokens, maxEscrowWei, seenInCall); ok {
+		if cand, ok := s.pickCandidate(ctx, model, requestedMaxTokens, maxEscrowWei, seenInCall, weights); ok {
 			selected = append(selected, cand)
 			seenInCall[cand.Pubkey] = struct{}{}
-			if len(selected) >= limit {
+			if routingPriorityWeight(cand.Pubkey, weights) > 1.0 {
+				pickerPrioritized = true
+			}
+			if len(selected) >= limit && (len(weights) == 0 || pickerPrioritized || !s.cfg.Catalog.IsEnabled()) {
 				return selected, nil
 			}
 		}
 	}
 
 	if s.cfg.Catalog.IsEnabled() {
-		fromCat, err := s.selectFromCatalog(ctx, model, requestedMaxTokens, maxEscrowWei, seenInCall, limit-len(selected))
+		need := limit - len(selected)
+		if need < 1 {
+			need = 1
+		}
+		fromCat, err := s.selectFromCatalog(ctx, model, requestedMaxTokens, maxEscrowWei, seenInCall, weights, need)
 		if err == nil {
 			for _, cand := range fromCat {
 				selected = append(selected, cand)
 				seenInCall[cand.Pubkey] = struct{}{}
 			}
-			if len(selected) >= limit {
-				return selected, nil
-			}
 		}
 	}
 
 	if len(s.cfg.StaticMiners) > 0 && len(selected) < limit {
-		fromStatic := s.selectFromStatic(ctx, model, requestedMaxTokens, maxEscrowWei, seenInCall, limit-len(selected))
+		fromStatic := s.selectFromStatic(ctx, model, requestedMaxTokens, maxEscrowWei, seenInCall, weights, limit-len(selected))
 		selected = append(selected, fromStatic...)
 	}
 
 	if len(selected) == 0 {
 		return nil, fmt.Errorf("%w: model %q", ErrNoHealthyMiner, model)
+	}
+	if len(weights) > 0 && len(selected) > 1 {
+		slices.SortStableFunc(selected, func(a, b Candidate) int {
+			return cmp.Compare(routingPriorityWeight(b.Pubkey, weights), routingPriorityWeight(a.Pubkey, weights))
+		})
+	}
+	if len(selected) > limit {
+		selected = selected[:limit]
 	}
 	return selected, nil
 }
@@ -190,7 +342,7 @@ type pickerResponse struct {
 	RetryAfterSeconds int     `json:"retry_after_seconds"`
 }
 
-func (s *Selector) pickCandidate(ctx context.Context, model string, requestedMaxTokens int, maxEscrowWei *big.Int, seen map[[32]byte]struct{}) (Candidate, bool) {
+func (s *Selector) pickCandidate(ctx context.Context, model string, requestedMaxTokens int, maxEscrowWei *big.Int, seen map[[32]byte]struct{}, weights map[[32]byte]routingWeightInfo) (Candidate, bool) {
 	escrow := s.cfg.Session.EscrowFLOP
 	resp, err := s.queryPicker(ctx, model, escrow)
 	if err != nil {
@@ -219,7 +371,7 @@ func (s *Selector) pickCandidate(ctx context.Context, model string, requestedMax
 	if err != nil {
 		return Candidate{}, false
 	}
-	if !s.isEligible(pub, seen) {
+	if !s.isEligible(pub, seen, weights) {
 		return Candidate{}, false
 	}
 	endpoint, err := ValidateEndpointURL(resp.Endpoint, s.cfg.Runner.AllowLoopbackMiners)
@@ -319,7 +471,7 @@ type scoredCatalogCandidate struct {
 	settled int
 }
 
-func (s *Selector) selectFromCatalog(ctx context.Context, model string, requestedMaxTokens int, maxEscrowWei *big.Int, seen map[[32]byte]struct{}, limit int) ([]Candidate, error) {
+func (s *Selector) selectFromCatalog(ctx context.Context, model string, requestedMaxTokens int, maxEscrowWei *big.Int, seen map[[32]byte]struct{}, weights map[[32]byte]routingWeightInfo, limit int) ([]Candidate, error) {
 	records, err := s.getCatalogMiners(ctx)
 	if err != nil {
 		return nil, err
@@ -330,7 +482,7 @@ func (s *Selector) selectFromCatalog(ctx context.Context, model string, requeste
 	}
 	var ranked []scoredCatalogCandidate
 	for _, rec := range records {
-		cand, score, settled, ok := s.evalCatalogRecord(rec, model, requestedMaxTokens, baseEscrowWei, maxEscrowWei, seen)
+		cand, score, settled, ok := s.evalCatalogRecord(rec, model, requestedMaxTokens, baseEscrowWei, maxEscrowWei, seen, weights)
 		if !ok {
 			continue
 		}
@@ -373,7 +525,7 @@ func (s *Selector) selectFromCatalog(ctx context.Context, model string, requeste
 	return out, nil
 }
 
-func (s *Selector) evalCatalogRecord(rec catalogMinerRecord, model string, requestedMaxTokens int, baseEscrowWei, maxEscrowWei *big.Int, seen map[[32]byte]struct{}) (Candidate, float64, int, bool) {
+func (s *Selector) evalCatalogRecord(rec catalogMinerRecord, model string, requestedMaxTokens int, baseEscrowWei, maxEscrowWei *big.Int, seen map[[32]byte]struct{}, weights map[[32]byte]routingWeightInfo) (Candidate, float64, int, bool) {
 	if !strings.EqualFold(strings.TrimSpace(rec.Status), "ok") || !rec.Active {
 		return Candidate{}, 0, 0, false
 	}
@@ -387,7 +539,7 @@ func (s *Selector) evalCatalogRecord(rec catalogMinerRecord, model string, reque
 	if err != nil {
 		return Candidate{}, 0, 0, false
 	}
-	if !s.isEligible(pub, seen) {
+	if !s.isEligible(pub, seen, weights) {
 		return Candidate{}, 0, 0, false
 	}
 	settled := 0
@@ -443,6 +595,7 @@ func (s *Selector) evalCatalogRecord(rec catalogMinerRecord, model string, reque
 	if rec.Uptime != nil && rec.Uptime.Ready24h > 0 {
 		ready = rec.Uptime.Ready24h
 	}
+	priorityWeight := routingPriorityWeight(pub, weights)
 	return Candidate{
 		Miner:               strings.TrimSpace(rec.Account),
 		Pubkey:              pub,
@@ -452,7 +605,7 @@ func (s *Selector) evalCatalogRecord(rec catalogMinerRecord, model string, reque
 		EffectiveEscrowFLOP: effFLOP,
 		MaxTokens:           clampPositiveTokens(requestedMaxTokens, 0, s.cfg.Session.MaxTokens),
 		Source:              "catalog",
-	}, successRate * ready, settled, true
+	}, successRate * ready * priorityWeight, settled, true
 }
 
 func (s *Selector) getCatalogMiners(ctx context.Context) ([]catalogMinerRecord, error) {
@@ -500,29 +653,49 @@ func (s *Selector) getCatalogMiners(ctx context.Context) ([]catalogMinerRecord, 
 	return snap.Miners, nil
 }
 
-func (s *Selector) selectFromStatic(ctx context.Context, model string, requestedMaxTokens int, maxEscrowWei *big.Int, seen map[[32]byte]struct{}, limit int) []Candidate {
-	out := make([]Candidate, 0, limit)
+func (s *Selector) selectFromStatic(ctx context.Context, model string, requestedMaxTokens int, maxEscrowWei *big.Int, seen map[[32]byte]struct{}, weights map[[32]byte]routingWeightInfo, limit int) []Candidate {
+	type weightedStatic struct {
+		cfg    StaticMinerConfig
+		pub    [32]byte
+		ep     string
+		weight float64
+	}
+	var eligible []weightedStatic
 	for _, sm := range s.cfg.StaticMiners {
-		if ctx.Err() != nil || len(out) >= limit {
-			break
-		}
 		if len(sm.Models) > 0 && !slices.ContainsFunc(sm.Models, func(m string) bool {
 			return strings.EqualFold(strings.TrimSpace(m), strings.TrimSpace(model))
 		}) {
 			continue
 		}
 		_, pub, err := DecodeSS58(sm.Miner)
-		if err != nil || !s.isEligible(pub, seen) {
+		if err != nil || !s.isEligible(pub, seen, weights) {
 			continue
 		}
 		endpoint, err := ValidateEndpointURL(sm.Endpoint, s.cfg.Runner.AllowLoopbackMiners)
 		if err != nil {
 			continue
 		}
+		eligible = append(eligible, weightedStatic{
+			cfg:    sm,
+			pub:    pub,
+			ep:     endpoint,
+			weight: routingPriorityWeight(pub, weights),
+		})
+	}
+	if len(weights) > 0 && len(eligible) > 1 {
+		slices.SortStableFunc(eligible, func(a, b weightedStatic) int {
+			return cmp.Compare(b.weight, a.weight)
+		})
+	}
+	out := make([]Candidate, 0, limit)
+	for _, item := range eligible {
+		if ctx.Err() != nil || len(out) >= limit {
+			break
+		}
 		cand := Candidate{
-			Miner:               strings.TrimSpace(sm.Miner),
-			Pubkey:              pub,
-			Endpoint:            endpoint,
+			Miner:               strings.TrimSpace(item.cfg.Miner),
+			Pubkey:              item.pub,
+			Endpoint:            item.ep,
 			Model:               model,
 			EffectiveEscrowFLOP: s.cfg.Session.EscrowFLOP,
 			MaxTokens:           clampPositiveTokens(requestedMaxTokens, 0, s.cfg.Session.MaxTokens),
@@ -530,7 +703,7 @@ func (s *Selector) selectFromStatic(ctx context.Context, model string, requested
 		}
 		probed, ok := s.probeCandidateOffer(ctx, cand, maxEscrowWei)
 		if !ok {
-			s.MarkBad(pub, "static offer probe failed")
+			s.MarkBad(item.pub, "static offer probe failed")
 			continue
 		}
 		out = append(out, probed)

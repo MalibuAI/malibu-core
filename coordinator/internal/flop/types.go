@@ -64,6 +64,24 @@ const (
 	ActiveTierNone   = "none"
 	ActiveTierBridge = "5x_bridge"
 	ActiveTierNative = "10x_native"
+
+	// ActiveBridgeMicroPerCredit awards 5,000 pts per $1.00 USDC (1e6 micro-USDC credits)
+	// = 5,000 * 1e6 points_micro / 1e6 credits = 5,000 points_micro per paid credit.
+	ActiveBridgeMicroPerCredit int64 = 5_000
+	// ActiveNativeMicroPerCredit awards 10,000 pts per $1.00 USDC for claimants holding
+	// an active coordinator-enrolled SPEC-022 verified-receipt provider.
+	ActiveNativeMicroPerCredit int64 = 10_000
+	// MaxSingleBuyerMinerDailyPoints caps active points from any single buyer account
+	// to one miner at 2,500 pts/day unless >= 3 distinct paying buyers route to it.
+	MaxSingleBuyerMinerDailyPoints = 2500
+	// MaxSingleBuyerMinerDailyMicro is MaxSingleBuyerMinerDailyPoints in micro-points.
+	MaxSingleBuyerMinerDailyMicro int64 = MaxSingleBuyerMinerDailyPoints * PointsMicroPerPoint
+	// ConcentrationBypassMinDistinctBuyers lifts the single-buyer daily cap once >= 3
+	// distinct non-self-dealing paying accounts have routed to the miner.
+	ConcentrationBypassMinDistinctBuyers = 3
+
+	// BridgeProofHeader carries the HMAC-SHA256 signed FLOP channel settlement proof.
+	BridgeProofHeader = "X-Malibu-Flop-Proof"
 )
 
 // CatalogSnapshot models the public CC0 FLOP catalog snapshot payload.
@@ -437,6 +455,59 @@ type RoutingWeightEntry struct {
 type RoutingWeightsResponse struct {
 	GeneratedAt string               `json:"generated_at"`
 	Weights     []RoutingWeightEntry `json:"weights"`
+}
+
+// BridgeProofPayload is the signed settlement proof emitted by flop-bridge.
+type BridgeProofPayload struct {
+	PubkeyHex        string  `json:"pubkey_hex"`
+	MinerSS58        string  `json:"miner_ss58"`
+	ChannelID        string  `json:"channel_id"`
+	SettleTx         string  `json:"settle_tx"`
+	FlopGN           float64 `json:"flop_gn"`
+	PromptTokens     int     `json:"prompt_tokens"`
+	CompletionTokens int     `json:"completion_tokens"`
+	TS               int64   `json:"ts"`
+}
+
+// RoutedExecutionRequest is submitted by gateway POST /internal/flop/routed-execution
+// after a routed_billing_charges settlement completes with settle_reason='completed'.
+type RoutedExecutionRequest struct {
+	RequestID string `json:"request_id"`
+	HoldID    string `json:"hold_id"`
+	Proof     string `json:"proof"`
+	Model     string `json:"model"`
+}
+
+// RoutedExecutionResponse summarizes active FLOP Pioneer attribution for a routed turn.
+type RoutedExecutionResponse struct {
+	RequestID          string `json:"request_id"`
+	PubkeyHex          string `json:"pubkey_hex"`
+	MinerSS58          string `json:"miner_ss58"`
+	Track              string `json:"track,omitempty"`
+	ActiveTier         string `json:"active_tier"`
+	PaidUSDCCredits    int64  `json:"paid_usdc_credits"`
+	AwardedPointsMicro int64  `json:"awarded_points_micro"`
+	CappedByBuyerLimit bool   `json:"capped_by_buyer_limit,omitempty"`
+	ZeroReason         string `json:"zero_reason,omitempty"`
+	Duplicate          bool   `json:"duplicate,omitempty"`
+}
+
+// RoutedExecutionRecord persists one verified bridge execution in flop_routed_executions.
+type RoutedExecutionRecord struct {
+	RequestID           string
+	HoldID              string
+	PubkeyHex           string
+	MinerSS58           string
+	Model               string
+	NormalizedModel     string
+	Funding             string
+	BuyerAccountIDHash  string
+	PaidUSDCCredits     int64
+	FlopGN              float64
+	FlopChannelID       string
+	FlopSettleTx        string
+	BridgeProofVerified bool
+	ExecutedAt          time.Time
 }
 
 // ParseMinEscrowFLOP parses minEscrow as either a decimal FLOP string (when containing '.')

@@ -388,6 +388,25 @@ func ProvidersShareOwnerOrWallet(ctx context.Context, readDB *sql.DB) (map[strin
 	return owners, wallets, true, nil
 }
 
+// ProvidersInSameReferralCluster runs billing's canonical fail-closed 8-hop
+// provider-referral BFS to report whether providerID shares a referral cluster
+// with any provider in targetProviders. Returns (true, nil) if referral tables
+// are absent so callers fail closed.
+func ProvidersInSameReferralCluster(ctx context.Context, readDB *sql.DB, providerID string, targetProviders map[string]bool) (bool, error) {
+	if readDB == nil || strings.TrimSpace(providerID) == "" || len(targetProviders) == 0 {
+		return false, nil
+	}
+	flags, err := inspectGenesisBillingTables(ctx, readDB)
+	if err != nil {
+		return true, err
+	}
+	if !flags.referralIssuers || !flags.referralRedemptions {
+		return true, nil
+	}
+	roStore := &Store{db: readDB}
+	return roStore.referralClusterTouches(ctx, strings.TrimSpace(providerID), targetProviders)
+}
+
 func inspectGenesisBillingTables(ctx context.Context, db *sql.DB) (genesisBillingTables, error) {
 	rows, err := db.QueryContext(ctx, `SELECT name FROM sqlite_master WHERE type IN ('table', 'view')`)
 	if err != nil {

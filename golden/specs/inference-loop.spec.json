@@ -1,8 +1,8 @@
 {
   "id": "inference-loop",
   "name": "Core Inference Dispatch, Slot Lease & Single-Terminal Settlement",
-  "spec_version": "1.4.5",
-  "description": "Models buyer chat completion dispatch (plaintext and EHBP encrypted pass-through), local provider slot booking/release, EHBP key-mismatch rejection before slot booking, direct routed/TEE settlement without a local provider slot, SSE stream ordering (open -> holding_finish -> done), buyer-cancel delivered-prefix ceiling enforcement (native, EHBP conservative, and verified NVIDIA llamacpp_loopback), routed spillover refund/slot release, and once-only terminal settlement (settled or refunded).",
+  "spec_version": "1.4.6",
+  "description": "Models buyer chat completion dispatch (plaintext and EHBP encrypted pass-through), local provider slot booking/release, EHBP key-mismatch rejection before slot booking, direct routed/TEE settlement without a local provider slot, SSE stream ordering (open -> holding_finish -> done), buyer-cancel delivered-prefix ceiling enforcement (native, EHBP conservative, and verified NVIDIA llamacpp_loopback), routed spillover refund/slot release, X-Malibu-Flop-* header stripping with non-blocking async FLOP proof attribution on completed routed settlements, and once-only terminal settlement (settled or refunded).",
   "db_state_mapping": {
     "slot_held": "coordinator:pool slot booked (bool)",
     "stream_state": "gateway:streamOrdering FSM (open | holding_finish | done)",

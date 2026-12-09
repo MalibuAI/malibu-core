@@ -10,10 +10,11 @@ import (
 
 	"github.com/augstar/macprovider-coordinator/internal/config"
 	"github.com/augstar/macprovider-coordinator/internal/flop"
+	"github.com/augstar/macprovider-coordinator/internal/pool"
 	"github.com/rs/zerolog"
 )
 
-func setupFlopService(ctx context.Context, logger zerolog.Logger) (*flop.Service, func()) {
+func setupFlopService(ctx context.Context, billingReadDB *sql.DB, registry *pool.Registry, logger zerolog.Logger) (*flop.Service, func()) {
 	var store flop.Store = flop.NewMemoryStore()
 	cleanup := func() {}
 
@@ -40,10 +41,33 @@ func setupFlopService(ctx context.Context, logger zerolog.Logger) (*flop.Service
 	}
 
 	catalogURL := strings.TrimSpace(os.Getenv("MALIBU_FLOP_CATALOG_URL"))
+	bridgeProofSecret := strings.TrimSpace(os.Getenv("MALIBU_FLOP_BRIDGE_PROOF_SECRET"))
+	var liveSPEC022Fn func() map[string]bool
+	if registry != nil {
+		liveSPEC022Fn = func() map[string]bool {
+			snap := registry.Snapshot()
+			out := make(map[string]bool, len(snap))
+			for _, p := range snap {
+				if p.State == pool.StateUnavailable || p.State == pool.StateDraining || p.ComputeIntegritySuspended {
+					continue
+				}
+				if p.AuthState != "" && p.AuthState != pool.AuthBearerValidated {
+					continue
+				}
+				if len(p.ReceiptPubkey) == 32 || p.RelayBlindSettlementReceiptV1 {
+					out[p.ProviderID] = true
+				}
+			}
+			return out
+		}
+	}
 	svc := flop.NewService(flop.Config{
-		CatalogURL: catalogURL,
-		ResolveDNS: true,
-		Store:      store,
+		CatalogURL:           catalogURL,
+		ResolveDNS:           true,
+		Store:                store,
+		BridgeProofSecret:    bridgeProofSecret,
+		BillingReadDB:        billingReadDB,
+		LiveSPEC022Providers: liveSPEC022Fn,
 		OnWarning: func(msg string, err error) {
 			logger.Warn().Err(err).Msg(msg)
 		},

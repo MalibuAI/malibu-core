@@ -2629,45 +2629,71 @@ func TestRouterBackendPhaseBAuditHigh1And2VisionURLHardening(t *testing.T) {
 		t.Fatal("HIGH-2: expected rejection for >4 MiB decoded data:image")
 	}
 
-	// Total decoded data:image across request > 16 MiB rejected.
+	// Total decoded data:image across request > 32 MiB rejected (9 x 3.5 MiB = 31.5 MiB allowed, 10th rejected).
 	threePointFiveMiB := "data:image/png;base64," + base64.StdEncoding.EncodeToString(make([]byte, 3500*1024))
 	budget := &routedVisionBudget{}
-	for i := 0; i < 4; i++ {
+	for i := 0; i < 9; i++ {
 		if _, err := validateRoutedImageURL(threePointFiveMiB, false, budget); err != nil {
-			t.Fatalf("HIGH-2: image %d under 16 MiB total failed: %v", i, err)
+			t.Fatalf("HIGH-2: image %d under 32 MiB total failed: %v", i, err)
 		}
 	}
 	if _, err := validateRoutedImageURL(threePointFiveMiB, false, budget); err == nil {
-		t.Fatal("HIGH-2: expected 5th 3.5 MiB image (>16 MiB total) to be rejected")
+		t.Fatal("HIGH-2: expected 10th 3.5 MiB image (>32 MiB total) to be rejected")
 	}
 
-	// Total image_url count across ALL messages > 16 rejected.
-	var msgs []map[string]any
-	for i := 0; i < 17; i++ {
-		msgs = append(msgs, map[string]any{
-			"role": "user",
-			"content": []any{
-				map[string]any{"type": "image_url", "image_url": map[string]any{"url": validPNG}},
-			},
-		})
+	// Total image_url count across ALL messages: 100 allowed, > 100 rejected.
+	makeImageMsgs := func(count int) json.RawMessage {
+		var msgs []map[string]any
+		for i := 0; i < count; i++ {
+			msgs = append(msgs, map[string]any{
+				"role": "user",
+				"content": []any{
+					map[string]any{"type": "image_url", "image_url": map[string]any{"url": validPNG}},
+				},
+			})
+		}
+		rawMsgs, _ := json.Marshal(msgs)
+		return rawMsgs
 	}
-	rawMsgs, _ := json.Marshal(msgs)
-	if _, err := rebuildAllowlistedMessages(rawMsgs, true, false); err == nil {
-		t.Fatal("HIGH-2: expected >16 total image_url parts across messages to be rejected")
+	if _, err := rebuildAllowlistedMessages(makeImageMsgs(100), true, false); err != nil {
+		t.Fatalf("expected 100 total image_url parts across messages to pass, got %v", err)
+	}
+	if _, err := rebuildAllowlistedMessages(makeImageMsgs(101), true, false); err == nil {
+		t.Fatal("HIGH-2: expected >100 total image_url parts across messages to be rejected")
+	}
+
+	// Message content parts cap: 128 allowed, 129 rejected.
+	makeTextParts := func(count int) json.RawMessage {
+		parts := make([]any, 0, count)
+		for i := 0; i < count; i++ {
+			parts = append(parts, map[string]any{"type": "text", "text": "p"})
+		}
+		rawMsgs, _ := json.Marshal([]map[string]any{{"role": "user", "content": parts}})
+		return rawMsgs
+	}
+	if _, err := rebuildAllowlistedMessages(makeTextParts(128), true, false); err != nil {
+		t.Fatalf("expected 128 content parts to pass, got %v", err)
+	}
+	if _, err := rebuildAllowlistedMessages(makeTextParts(129), true, false); err == nil {
+		t.Fatal("expected 129 content parts to be rejected")
 	}
 
 	// M-2: 16 detail:"high" images on vision:true with image_token_bound:4096 reserve >= 16 * 4096 prompt tokens.
-	var sixteenParts []map[string]any
-	for i := 0; i < 16; i++ {
-		sixteenParts = append(sixteenParts, map[string]any{
-			"type":      "image_url",
-			"image_url": map[string]any{"url": validPNG, "detail": "high"},
+	makeMultiImageBody := func(count int) []byte {
+		var parts []map[string]any
+		for i := 0; i < count; i++ {
+			parts = append(parts, map[string]any{
+				"type":      "image_url",
+				"image_url": map[string]any{"url": validPNG, "detail": "high"},
+			})
+		}
+		b, _ := json.Marshal(map[string]any{
+			"model":    "qwen/qwen3-vl-routed",
+			"messages": []any{map[string]any{"role": "user", "content": parts}},
 		})
+		return b
 	}
-	sixteenBody, _ := json.Marshal(map[string]any{
-		"model":    "qwen/qwen3-vl-routed",
-		"messages": []any{map[string]any{"role": "user", "content": sixteenParts}},
-	})
+	sixteenBody := makeMultiImageBody(16)
 	bound := routedPromptBound(sixteenBody, config.RouterBackendModelConfig{
 		ID:              "qwen/qwen3-vl-routed",
 		Vision:          true,
@@ -2675,6 +2701,17 @@ func TestRouterBackendPhaseBAuditHigh1And2VisionURLHardening(t *testing.T) {
 	})
 	if bound < 16*4096 {
 		t.Fatalf("M-2: expected routedPromptBound >= %d for 16 high-detail images, got %d", 16*4096, bound)
+	}
+
+	// Multi-turn 100 images against 200k ContextWindow must not over-hold 409,600 tokens.
+	hundredBody := makeMultiImageBody(100)
+	bounded200k := routedPromptBound(hundredBody, config.RouterBackendModelConfig{
+		ID:            "anthropic/claude-opus-5.5",
+		Vision:        true,
+		ContextWindow: 200000,
+	})
+	if bounded200k > 200000 || bounded200k < 100*visionMediaTokenAllowance {
+		t.Fatalf("expected 100-image routedPromptBound capped within 200000 (got %d)", bounded200k)
 	}
 }
 
@@ -3386,4 +3423,308 @@ func (p *proofMockRunner) RunDirectSession(_ context.Context, req flopbridge.Ses
 		SettleTx:         "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
 		FlopGN:           42.0,
 	}, nil
+}
+
+func TestRouterBackendModelsSchemaParityDisclosureBreakerAndSpilloverGuard(t *testing.T) {
+	var coordSpillHits atomic.Int32
+	coordSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			writeJSON(w, http.StatusOK, map[string]any{
+				"object": "list",
+				"data": []any{
+					map[string]any{
+						"id":                 "meta-llama/llama-3.2-3b-instruct",
+						"object":             "model",
+						"created":            1716768000,
+						"owned_by":           "macprovider",
+						"aliases":            []any{"llama-3.2-3b-instruct"},
+						"max_context_tokens": 32768,
+						"hash_verified":      true,
+						"hash_verification": map[string]any{
+							"status":                      "all",
+							"verified_provider_count":     1,
+							"uncatalogued_provider_count": 0,
+							"mismatch_provider_count":     0,
+							"invalid_provider_count":      0,
+							"catalogued":                  true,
+						},
+						"supported_parameters": []any{"frequency_penalty", "max_tokens", "presence_penalty", "seed", "stop", "temperature", "top_p"},
+						"capabilities": map[string]any{
+							"tools":           false,
+							"tool_choice":     []any{},
+							"reasoning":       false,
+							"response_format": false,
+							"vision":          false,
+							"context_length":  32768,
+							"ehbp":            true,
+						},
+					},
+				},
+				"tier2": map[string]any{"phase": 1, "model_hash": map[string]any{"active": true, "state": "all", "require_verified": true, "catalog_available": true}},
+			})
+		case "/internal/routing":
+			writeJSON(w, http.StatusOK, map[string]any{
+				"sticky": map[string]any{"enabled": false, "ttl_seconds": 1800},
+				"tier2": map[string]any{
+					"phase":         1,
+					"model_hash":    map[string]any{"active": true, "state": "all"},
+					"encrypted_leg": map[string]any{"state": "all", "scope": "coordinator_to_provider_only", "encrypted_provider_count": 1},
+				},
+			})
+		case "/poolz":
+			writeJSON(w, http.StatusOK, map[string]any{
+				"pool": []map[string]any{
+					{"model_id": "meta-llama/llama-3.2-3b-instruct", "state": "ready", "slots_free": 1, "slots_total": 1, "max_context_tokens": 32768, "auth_state": "bearer_validated"},
+				},
+			})
+		case "/internal/routed-billing/admit":
+			writeJSON(w, http.StatusOK, routedBillingAdmitResponse{
+				HoldID: "rh_parity_1", AccountID: "acct-parity", RequestID: "r1",
+				Model: "openai/gpt-6.2-astra", NormalizedModel: "gpt-6.2-astra",
+				Funding: "prepaid", Day: "2026-12-07", BoundCredits: 500,
+			})
+		case "/internal/routed-billing/close":
+			writeJSON(w, http.StatusOK, map[string]any{"gross_credits": 25})
+		case "/v1/chat/completions":
+			coordSpillHits.Add(1)
+			w.Header().Set(settlementNoPriorDispatchHeader, "1")
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": map[string]any{"type": "service_unavailable", "code": "no_provider_available", "message": "busy"}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer coordSrv.Close()
+
+	var upstreamHits atomic.Int32
+	upPrimary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer upPrimary.Close()
+	upBackup := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"id": "up2", "object": "chat.completion", "created": 1, "model": "spilled",
+			"choices": []any{map[string]any{"index": 0, "message": map[string]any{"role": "assistant", "content": "backup-ok"}, "finish_reason": "stop"}},
+			"usage":   map[string]any{"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7},
+		})
+	}))
+	defer upBackup.Close()
+	upDown := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer upDown.Close()
+
+	h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(c *config.Config) {
+		c.Coordinator.BuyerURL = coordSrv.URL
+		c.Coordinator.OperatorURL = coordSrv.URL
+		c.Features.EHBP.Enabled = false
+		c.RouterBackend = config.RouterBackendConfig{
+			Enabled:                 true,
+			BaseURL:                 upPrimary.URL,
+			APIKey:                  "router-secret",
+			TimeoutSeconds:          10,
+			MaxConcurrency:          4,
+			PerModelConcurrency:     2,
+			CacheKeySecret:          "cache-secret",
+			BreakerFailureThreshold: 1,
+			BreakerCooldownSeconds:  60,
+			Models: []config.RouterBackendModelConfig{
+				{
+					ID:              "openai/gpt-6.2-astra",
+					UpstreamID:      "openai/gpt-6.2-astra",
+					OwnedBy:         "openai",
+					Aliases:         []string{"astra-alias"},
+					AllowSpillover:  true,
+					MaxOutputTokens: 4096,
+					ContextWindow:   256, // Small context window to verify spillover guard.
+					Vision:          true,
+					Reasoning:       true,
+					Tools:           true,
+					ResponseFormat:  true,
+					EHBPEnabled:     true, // EHBP feature is disabled on gateway, so ehbp capability must still be omitted.
+					Upstreams: []config.RouterBackendUpstreamConfig{
+						{BaseURL: upPrimary.URL, APIKey: "router-secret", UpstreamID: "openai/gpt-6.2-astra"},
+						{BaseURL: upBackup.URL, APIKey: "router-secret", UpstreamID: "openai/gpt-6.2-astra"},
+					},
+				},
+				{
+					ID:              "down/breaker-open-route",
+					UpstreamID:      "down/breaker-open-route",
+					BaseURL:         upDown.URL,
+					APIKey:          "router-secret",
+					MaxOutputTokens: 2048,
+					ContextWindow:   8192,
+				},
+				{
+					ID:              "meta-llama/llama-3.2-3b-instruct",
+					UpstreamID:      "meta-llama/llama-3.2-3b-instruct",
+					BaseURL:         upBackup.URL,
+					APIKey:          "router-secret",
+					AllowSpillover:  true,
+					MaxOutputTokens: 2048,
+					ContextWindow:   256, // Small context window & non-vision to verify spillover guards.
+					Vision:          false,
+				},
+			},
+		}
+	})
+	key := createAccountAndKey(t, store, cfg, "acct-parity")
+
+	// Trip breaker on down-route (single upstream) AND on only primary upstream for gpt-6.2-astra.
+	postBody := func(model string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(
+			fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":"hi"}]}`, model),
+		))
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("Authorization", "Bearer "+key)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, r)
+		return rec
+	}
+	if rec := postBody("down/breaker-open-route"); rec.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502 tripping down-route breaker, got %d %s", rec.Code, rec.Body.String())
+	}
+	// Reset coordinator hits after failing direct call -> spillover check later expects 0 upstream hits.
+	if rec := postBody("openai/gpt-6.2-astra"); rec.Code != http.StatusOK {
+		t.Fatalf("expected failover to backup upstream 200, got %d %s", rec.Code, rec.Body.String())
+	}
+	// Configured alias must also route directly to the routed model.
+	if rec := postBody("astra-alias"); rec.Code != http.StatusOK {
+		t.Fatalf("expected configured alias astra-alias to route 200, got %d %s", rec.Code, rec.Body.String())
+	}
+	upstreamHits.Store(0)
+	coordSpillHits.Store(0)
+
+	req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	req.Header.Set("Authorization", "Bearer "+key)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/v1/models status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	var parsed map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &parsed); err != nil {
+		t.Fatalf("decode /v1/models: %v", err)
+	}
+	data, _ := parsed["data"].([]any)
+	byID := map[string]map[string]any{}
+	for _, raw := range data {
+		entry, _ := raw.(map[string]any)
+		if id, _ := entry["id"].(string); id != "" {
+			byID[id] = entry
+		}
+	}
+	if _, exists := byID["down/breaker-open-route"]; exists {
+		t.Fatalf("breaker-open routed model leaked in /v1/models: %s", rec.Body.String())
+	}
+	routed, ok := byID["openai/gpt-6.2-astra"]
+	if !ok {
+		t.Fatalf("partial-breaker routed model missing from /v1/models: %s", rec.Body.String())
+	}
+	if created, _ := routed["created"].(float64); int64(created) <= 0 {
+		t.Fatalf("routed created=%v want >0", routed["created"])
+	}
+	if ctxLen, _ := routed["context_length"].(float64); int(ctxLen) != 256 {
+		t.Fatalf("routed context_length=%v want 256", routed["context_length"])
+	}
+	routedCaps, _ := routed["capabilities"].(map[string]any)
+	if _, hasEHBP := routedCaps["ehbp"]; hasEHBP {
+		t.Fatalf("routed capabilities.ehbp should be omitted when gateway EHBP is disabled: %+v", routedCaps)
+	}
+	tcModes, _ := routedCaps["tool_choice"].([]any)
+	if len(tcModes) != 4 {
+		t.Fatalf("routed capabilities.tool_choice=%v want 4 modes", routedCaps["tool_choice"])
+	}
+	params, _ := routed["supported_parameters"].([]any)
+	if len(params) != 12 {
+		t.Fatalf("routed supported_parameters=%v want 12 entries", params)
+	}
+	aliases, _ := routed["aliases"].([]any)
+	if len(aliases) < 2 {
+		t.Fatalf("routed aliases=%v want configured alias + normalized alias", aliases)
+	}
+
+	poolEntry := byID["meta-llama/llama-3.2-3b-instruct"]
+	if poolEntry == nil {
+		t.Fatalf("pool model missing: %+v", byID)
+	}
+	if poolCtx, _ := poolEntry["context_length"].(float64); int(poolCtx) != 32768 {
+		t.Fatalf("pool context_length=%v want 32768", poolEntry["context_length"])
+	}
+	poolCaps, _ := poolEntry["capabilities"].(map[string]any)
+	if _, hasEHBP := poolCaps["ehbp"]; hasEHBP {
+		t.Fatalf("pool capabilities.ehbp leaked when gateway EHBP disabled: %+v", poolCaps)
+	}
+	if _, hasMaxCtx := poolCaps["max_context_tokens"]; !hasMaxCtx {
+		t.Fatalf("pool capabilities missing max_context_tokens: %+v", poolCaps)
+	}
+
+	// Tier-1 disclosure must never claim "all" while unverified routed models exist.
+	disc, _ := parsed["tier1_disclosure"].(map[string]any)
+	if disc["model_hash_verified"] != "partial" {
+		t.Fatalf("model_hash_verified=%v want partial when pool verified + routed unverified", disc["model_hash_verified"])
+	}
+	if disc["provider_leg_encryption"] != "partial" {
+		t.Fatalf("provider_leg_encryption=%v want partial when routed models present", disc["provider_leg_encryption"])
+	}
+
+	// Large prompt > routed ContextWindow (256) must NOT spill over to router_backend.
+	largePrompt := strings.Repeat("word ", 600) // ~3000 bytes -> ~750 estimated tokens > 256 ContextWindow
+	bigReq := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(
+		fmt.Sprintf(`{"model":"meta-llama/llama-3.2-3b-instruct","messages":[{"role":"user","content":%q}]}`, largePrompt),
+	))
+	bigReq.Header.Set("Content-Type", "application/json")
+	bigReq.Header.Set("Authorization", "Bearer "+key)
+	bigRec := httptest.NewRecorder()
+	h.ServeHTTP(bigRec, bigReq)
+	if bigRec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("oversized prompt should not spill over onto 256-ctx route, got status=%d body=%s", bigRec.Code, bigRec.Body.String())
+	}
+	if upstreamHits.Load() != 0 {
+		t.Fatalf("oversized spillover hit upstream %d times, want 0", upstreamHits.Load())
+	}
+	if coordSpillHits.Load() != 1 {
+		t.Fatalf("expected coordinator attempt on blocked spillover, hits=%d", coordSpillHits.Load())
+	}
+
+	// Vision request must NOT spill over onto a non-vision routed model.
+	visReq := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(
+		`{"model":"meta-llama/llama-3.2-3b-instruct","messages":[{"role":"user","content":[{"type":"text","text":"hi"},{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}}]}]}`,
+	))
+	visReq.Header.Set("Content-Type", "application/json")
+	visReq.Header.Set("Authorization", "Bearer "+key)
+	visRec := httptest.NewRecorder()
+	h.ServeHTTP(visRec, visReq)
+	if visRec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("vision request should not spill over onto non-vision route, got status=%d body=%s", visRec.Code, visRec.Body.String())
+	}
+	if upstreamHits.Load() != 0 {
+		t.Fatalf("vision spillover hit non-vision upstream %d times, want 0", upstreamHits.Load())
+	}
+}
+
+func TestTier2DisclosureRoutedOnlyDowngradesAllDimensions(t *testing.T) {
+	for _, tc := range []struct {
+		state     string
+		hasRouted bool
+		hasPool   bool
+		want      string
+	}{
+		{"all", true, false, "none"},
+		{"partial", true, false, "none"},
+		{"enforced", true, false, "none"},
+		{"all", true, true, "partial"},
+		{"enforced", true, true, "partial"},
+		{"partial", true, true, "partial"},
+		{"none", true, false, "none"},
+		{"unsupported", true, false, "unsupported"},
+		{"all", false, true, "all"},
+	} {
+		if got := downgradeDisclosureStateForRouted(tc.state, tc.hasRouted, tc.hasPool); got != tc.want {
+			t.Fatalf("downgradeDisclosureStateForRouted(%q, routed=%v, pool=%v)=%q want %q", tc.state, tc.hasRouted, tc.hasPool, got, tc.want)
+		}
+	}
 }

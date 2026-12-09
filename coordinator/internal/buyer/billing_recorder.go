@@ -10,6 +10,7 @@ import (
 
 	"github.com/augstar/macprovider-coordinator/internal/billing"
 	"github.com/augstar/macprovider-coordinator/internal/pool"
+	"github.com/augstar/macprovider-coordinator/internal/poolmanifest"
 	"github.com/augstar/macprovider-coordinator/internal/requestlog"
 	"github.com/augstar/macprovider-coordinator/internal/sourceevidence"
 	providerws "github.com/augstar/macprovider-coordinator/internal/ws"
@@ -158,6 +159,10 @@ type billingRecorder struct {
 	// provider failures persist a ledger row but force provider/buyer credits
 	// to zero, so they may still carry the no-charge marker.
 	dispatchedThisAttemptFaultFlag string
+	hasFrozenDispatchEconomics     bool
+	reservationEconomicsBound      bool
+	frozenDispatchModel            string
+	frozenDispatchEconomics        economicsSnapshot
 	// routeSnapshotAttemptN is the pre-dispatch provider-dispatch
 	// ordinal used by settlement_route_snapshots. It advances at the
 	// dispatch boundary, not at request_log write time, so streaming
@@ -376,9 +381,55 @@ func (b *billingRecorder) setPromptTokenUpperBound(tokens int64) {
 // beginDispatchAttempt clears the per-attempt dispatched flag at the start
 // of every forwardWithFailover iteration. providerCredited is deliberately
 // NOT reset — it accumulates billed credits across the whole request.
+// Reservation-bound economics (prepaid / allowance quotes) survive failover
+// retries so settlement stays pinned to the reserved pricing generation.
 func (b *billingRecorder) beginDispatchAttempt() {
 	b.dispatchedThisAttempt = false
 	b.dispatchedThisAttemptFaultFlag = ""
+	if !b.reservationEconomicsBound {
+		b.hasFrozenDispatchEconomics = false
+		b.frozenDispatchModel = ""
+		b.frozenDispatchEconomics = economicsSnapshot{}
+	}
+}
+
+// bindReservationEconomics pins the economics snapshot quoted during prepaid
+// or allowance admission so dispatch and any failover retry settle against the
+// exact same rate-card generation (SPEC-005-R015).
+func (b *billingRecorder) bindReservationEconomics(model string, econ economicsSnapshot) {
+	if b == nil {
+		return
+	}
+	b.frozenDispatchEconomics = econ
+	b.frozenDispatchModel = sanitizeRequestLogText(model)
+	b.hasFrozenDispatchEconomics = true
+	b.reservationEconomicsBound = true
+}
+
+func frozenDispatchModelMatches(frozen, actual string) bool {
+	if frozen == actual {
+		return true
+	}
+	if poolmanifest.IsPoolModelID(frozen) || poolmanifest.IsPoolModelID(actual) {
+		return false
+	}
+	return billing.ModelsEquivalent(frozen, actual)
+}
+
+// freezeDispatchEconomics captures ConfigSnapshotID, resolved RateEntry,
+// GlobalMultiplierPPM, and ProviderShareBps once per global dispatch attempt
+// so live rate-card reloads cannot shift in-flight settlement (SPEC-005-R015).
+func (b *billingRecorder) freezeDispatchEconomics() {
+	if b == nil || b.server == nil {
+		return
+	}
+	model := sanitizeRequestLogText(b.model)
+	if b.hasFrozenDispatchEconomics && frozenDispatchModelMatches(b.frozenDispatchModel, model) {
+		return
+	}
+	b.frozenDispatchEconomics = b.server.economicsSnapshotForModel(model)
+	b.frozenDispatchModel = model
+	b.hasFrozenDispatchEconomics = true
 }
 
 // markProviderDispatched records that the current attempt is about to relay
@@ -387,6 +438,7 @@ func (b *billingRecorder) beginDispatchAttempt() {
 // write — so a pre-dispatch failure (route_snapshot_failed) leaves the flag
 // false and the response carries the item-18 no-charge marker.
 func (b *billingRecorder) markProviderDispatched() {
+	b.freezeDispatchEconomics()
 	b.dispatchedThisAttempt = true
 	// Monotonic twin for the arbiter's end-of-request "served but unpaid"
 	// predicate — dispatchedThisAttempt resets above on every failover
@@ -514,10 +566,15 @@ func (b *billingRecorder) recordRow(
 		row.PositiveVerificationExcluded = true
 		row.RewardsExcluded = true
 	}
-	// SPEC-005-R013 I2: resolve the price before the write deadline starts, so
-	// a wait on an in-flight economics publication never shortens it. The
-	// write bills this resolution as-is.
-	economics := s.economicsSnapshotForModel(row.Model)
+	// SPEC-005-R013 I2 / SPEC-005-R015: prefer the dispatch-frozen economics
+	// snapshot on global routes so mid-request reloads never shift in-flight
+	// settlement; otherwise resolve before the write deadline starts.
+	var economics economicsSnapshot
+	if b.hasFrozenDispatchEconomics && frozenDispatchModelMatches(b.frozenDispatchModel, row.Model) {
+		economics = b.frozenDispatchEconomics
+	} else {
+		economics = s.economicsSnapshotForModel(row.Model)
+	}
 	if b.ownerSelfTest {
 		row.OwnerSelfTest = true
 		row.PositiveVerificationExcluded = true

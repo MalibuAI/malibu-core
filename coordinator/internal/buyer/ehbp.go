@@ -272,6 +272,7 @@ func (s *Server) handleEHBPChat(w http.ResponseWriter, r *http.Request, state *f
 	state.routingDone = s.now()
 	w.Header().Set("X-MacProvider-Internal-Request-ID", rec.requestID)
 	wireBody := fmt.Sprintf("%s%s:%s:%s", ehbpWSRequestPrefix, hex.EncodeToString(encapBytes), family, base64.StdEncoding.EncodeToString(encryptedBody))
+	rec.beginDispatchAttempt()
 	settlementMetadata, snapErr := rec.recordRouteSnapshot(encryptedBody, provider)
 	if snapErr != nil {
 		w.Header().Set(settlementNoPriorDispatchHeader, "1")
@@ -281,7 +282,6 @@ func (s *Server) handleEHBPChat(w http.ResponseWriter, r *http.Request, state *f
 	if !prepareStreamingSettlementFinality(w.Header(), rec, settlementMetadata != nil) && settlementMetadata != nil {
 		declareInternalSettlementOutcomeTrailers(w.Header(), rec)
 	}
-	rec.beginDispatchAttempt()
 	rec.markProviderDispatched()
 
 	ehbpCtx := providerws.WithEHBPEncoding(dispatchCtx)

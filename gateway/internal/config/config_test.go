@@ -1172,3 +1172,79 @@ router_backend:
 		t.Fatalf("expected negative image_token_bound rejection, got %v", err)
 	}
 }
+
+func TestRequestBodyBytesDefault32MiB(t *testing.T) {
+	cfg := Default()
+	if cfg.Limits.RequestBodyBytes != 32<<20 {
+		t.Fatalf("Default().Limits.RequestBodyBytes=%d want %d (32 MiB)", cfg.Limits.RequestBodyBytes, 32<<20)
+	}
+	if err := validTestConfig().Validate(); err != nil {
+		t.Fatalf("validTestConfig().Validate()=%v", err)
+	}
+}
+
+func TestRouterBackendAliasesValidation(t *testing.T) {
+	makeCfg := func(models []RouterBackendModelConfig) Config {
+		cfg := validTestConfig()
+		cfg.RouterBackend = RouterBackendConfig{
+			Enabled:        true,
+			BaseURL:        "http://127.0.0.1:8080",
+			APIKey:         "secret",
+			CacheKeySecret: "cache-secret",
+			Models:         models,
+		}
+		return cfg
+	}
+	for _, badAlias := range []string{"default", "DEFAULT", "pool/team-a", " pool/team-a", "bad alias"} {
+		cfg := makeCfg([]RouterBackendModelConfig{{
+			ID:              "openai/gpt-6.2-astra",
+			UpstreamID:      "openai/gpt-6.2-astra",
+			Aliases:         []string{badAlias},
+			MaxOutputTokens: 4096,
+			ContextWindow:   8192,
+		}})
+		if err := cfg.Validate(); err == nil {
+			t.Fatalf("expected alias %q to be rejected", badAlias)
+		}
+	}
+	// Cross-model alias collision must be rejected.
+	collide := makeCfg([]RouterBackendModelConfig{
+		{
+			ID:              "openai/gpt-6.2-astra",
+			UpstreamID:      "openai/gpt-6.2-astra",
+			Aliases:         []string{"shared-alias"},
+			MaxOutputTokens: 4096,
+			ContextWindow:   8192,
+		},
+		{
+			ID:              "google/gemini-4-neon",
+			UpstreamID:      "google/gemini-4-neon",
+			Aliases:         []string{"shared-alias"},
+			MaxOutputTokens: 4096,
+			ContextWindow:   8192,
+		},
+	})
+	if err := collide.Validate(); err == nil {
+		t.Fatal("expected cross-model alias collision to be rejected")
+	}
+	// Cross-model normalized alias collision must also be rejected.
+	normCollide := makeCfg([]RouterBackendModelConfig{
+		{
+			ID:              "openai/gpt-6.2-astra",
+			UpstreamID:      "openai/gpt-6.2-astra",
+			Aliases:         []string{"foo-4bit"},
+			MaxOutputTokens: 4096,
+			ContextWindow:   8192,
+		},
+		{
+			ID:              "google/gemini-4-neon",
+			UpstreamID:      "google/gemini-4-neon",
+			Aliases:         []string{"foo-8bit"},
+			MaxOutputTokens: 4096,
+			ContextWindow:   8192,
+		},
+	})
+	if err := normCollide.Validate(); err == nil {
+		t.Fatal("expected cross-model normalized alias collision to be rejected")
+	}
+}

@@ -20,6 +20,7 @@ import (
 	"net/http/httptrace"
 	"net/netip"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -47,12 +48,12 @@ const (
 	routedMaxStreamBytes             = 16 << 20
 	routedMaxStreamBytesCeiling      = 256 << 20
 	routedMaxSSELineBytes            = 1 << 20
-	routedMaxContentParts            = 64
+	routedMaxContentParts            = 128
 	routedMaxImageURLLen             = 4096
-	routedMaxImagePartsPerRequest    = 16
+	routedMaxImagePartsPerRequest    = 100
 	routedMaxDataImageEncodedBytes   = 6 << 20
 	routedMaxDataImageDecodedBytes   = 4 << 20
-	routedMaxTotalDataImageBytes     = 16 << 20
+	routedMaxTotalDataImageBytes     = 32 << 20
 	defaultRoutedImageTokenBound     = 4096
 	defaultRoutedUpstreamHeaderTimer = 15 * time.Second
 )
@@ -161,6 +162,24 @@ func newRouterBackendManager(cfg config.RouterBackendConfig, keyHashSecret strin
 		byKey[strings.ToLower(strings.TrimSpace(m.ID))] = m
 		byKey[config.NormalizeModelKey(m.ID)] = m
 		modelSem[m.ID] = make(chan struct{}, perModelCap)
+	}
+	// Index operator-configured aliases second so primary model IDs always win.
+	for _, m := range cfg.Models {
+		for _, rawAlias := range m.Aliases {
+			alias := strings.TrimSpace(rawAlias)
+			if alias == "" || strings.EqualFold(alias, "default") || config.IsPoolModelID(alias) {
+				continue
+			}
+			lower := strings.ToLower(alias)
+			if _, exists := byKey[lower]; !exists {
+				byKey[lower] = m
+			}
+			if norm := config.NormalizeModelKey(alias); norm != "" && norm != "default" {
+				if _, exists := byKey[norm]; !exists {
+					byKey[norm] = m
+				}
+			}
+		}
 	}
 	secret := strings.TrimSpace(cfg.CacheKeySecret)
 	if secret == "" {
@@ -352,6 +371,22 @@ func (m *routerBackendManager) breakerOpen(endpoint string, now time.Time) bool 
 	return st != nil && !st.openUntil.IsZero() && now.Before(st.openUntil)
 }
 
+func (m *routerBackendManager) allBreakersOpen(modelCfg config.RouterBackendModelConfig, now time.Time) bool {
+	if m == nil {
+		return true
+	}
+	targets := m.upstreamsFor(modelCfg)
+	if len(targets) == 0 {
+		return true
+	}
+	for _, target := range targets {
+		if !m.breakerOpen(target.baseURL, now) {
+			return false
+		}
+	}
+	return true
+}
+
 func (m *routerBackendManager) recordSuccess(endpoint string) {
 	m.breakerMu.Lock()
 	if st := m.breakers[endpoint]; st != nil {
@@ -499,6 +534,7 @@ func (s *Server) mergeRouterBackendModels(body map[string]any, poolID string, is
 		data = []any{}
 	}
 	seenNorm := make(map[string]struct{}, len(data))
+	seenExactLower := make(map[string]bool, len(data))
 	for _, item := range data {
 		entry, ok := item.(map[string]any)
 		if !ok {
@@ -506,38 +542,117 @@ func (s *Server) mergeRouterBackendModels(body map[string]any, poolID string, is
 		}
 		if id, ok := entry["id"].(string); ok && id != "" {
 			seenNorm[config.NormalizeModelKey(id)] = struct{}{}
+			seenExactLower[strings.ToLower(id)] = true
+		}
+		if aliases, ok := entry["aliases"].([]any); ok {
+			for _, rawAlias := range aliases {
+				if alias, ok := rawAlias.(string); ok && alias != "" {
+					seenExactLower[strings.ToLower(alias)] = true
+				}
+			}
+		}
+	}
+	now := s.now().UTC()
+	created := s.createdAt
+	if created <= 0 {
+		created = now.Unix()
+	}
+	// Reserve all advertised model IDs before emitting aliases so an alias on one
+	// route never claims another model's primary id.
+	for _, m := range s.routerBackend.ordered {
+		if !s.routerBackend.allBreakersOpen(m, now) {
+			seenExactLower[strings.ToLower(m.ID)] = true
 		}
 	}
 	for _, m := range s.routerBackend.ordered {
-		if _, exists := seenNorm[config.NormalizeModelKey(m.ID)]; exists {
+		normID := config.NormalizeModelKey(m.ID)
+		if _, exists := seenNorm[normID]; exists {
 			continue
 		}
+		if s.routerBackend.allBreakersOpen(m, now) {
+			continue
+		}
+		seenNorm[normID] = struct{}{}
 		ownedBy := strings.TrimSpace(m.OwnedBy)
 		if ownedBy == "" {
 			ownedBy = "macprovider"
 		}
 		maxOut := s.effectiveRouterMaxOutputTokens(m, isDemo)
-		data = append(data, map[string]any{
-			"id":                 m.ID,
-			"object":             "model",
-			"owned_by":           ownedBy,
-			"routed":             true,
-			"max_output_tokens":  maxOut,
-			"context_length":     m.ContextWindow,
-			"max_context_tokens": m.ContextWindow,
-			"capabilities": map[string]any{
-				"max_output_tokens":  maxOut,
-				"context_length":     m.ContextWindow,
-				"max_context_tokens": m.ContextWindow,
-				"vision":             m.Vision,
-				"reasoning":          m.Reasoning,
-				"tools":              m.Tools,
-				"response_format":    m.ResponseFormat,
-				"ehbp":               m.EHBPEnabled && s.cfg.Features.EHBP.Enabled,
-			},
-		})
+		toolChoice := []string{}
+		if m.Tools {
+			toolChoice = []string{"auto", "none", "required", "named"}
+		}
+		caps := map[string]any{
+			"max_output_tokens": maxOut,
+			"vision":            m.Vision,
+			"reasoning":         m.Reasoning,
+			"tools":             m.Tools,
+			"response_format":   m.ResponseFormat,
+			"tool_choice":       toolChoice,
+		}
+		if m.ContextWindow > 0 {
+			caps["context_length"] = m.ContextWindow
+			caps["max_context_tokens"] = m.ContextWindow
+		}
+		if m.EHBPEnabled && strings.TrimSpace(m.EHBPUpstreamURL) != "" && s.cfg.Features.EHBP.Enabled {
+			caps["ehbp"] = true
+		}
+		entry := map[string]any{
+			"id":                   m.ID,
+			"object":               "model",
+			"created":              created,
+			"owned_by":             ownedBy,
+			"routed":               true,
+			"aliases":              routedModelAliases(m, seenExactLower),
+			"max_output_tokens":    maxOut,
+			"supported_parameters": supportedParametersForCapabilities(m.Tools, m.Reasoning, m.ResponseFormat),
+			"capabilities":         caps,
+		}
+		if m.ContextWindow > 0 {
+			entry["context_length"] = m.ContextWindow
+			entry["max_context_tokens"] = m.ContextWindow
+		}
+		data = append(data, entry)
 	}
 	body["data"] = data
+}
+
+func supportedParametersForCapabilities(tools, reasoning, responseFormat bool) []string {
+	params := []string{"max_tokens", "temperature", "top_p", "stop", "seed", "frequency_penalty", "presence_penalty"}
+	if tools {
+		params = append(params, "tools", "tool_choice", "parallel_tool_calls")
+	}
+	if reasoning {
+		params = append(params, "reasoning_effort")
+	}
+	if responseFormat {
+		params = append(params, "response_format")
+	}
+	sort.Strings(params)
+	return params
+}
+
+func routedModelAliases(m config.RouterBackendModelConfig, seenExactLower map[string]bool) []string {
+	candidates := make([]string, 0, len(m.Aliases)+4)
+	candidates = append(candidates, m.Aliases...)
+	candidates = append(candidates, config.ModelAliases(m.ID, m.Aliases...)...)
+	out := make([]string, 0, len(candidates))
+	for _, candidate := range candidates {
+		alias := strings.TrimSpace(candidate)
+		if alias == "" || strings.EqualFold(alias, m.ID) || !isPublicModelID(alias) || strings.HasPrefix(strings.ToLower(alias), "pool/") {
+			continue
+		}
+		lower := strings.ToLower(alias)
+		if seenExactLower[lower] {
+			continue
+		}
+		seenExactLower[lower] = true
+		out = append(out, alias)
+		if len(out) >= 64 {
+			break
+		}
+	}
+	return out
 }
 
 func (s *Server) effectiveRouterMaxOutputTokens(m config.RouterBackendModelConfig, isDemo bool) int64 {
@@ -1113,12 +1228,23 @@ func (s *Server) isRoutedSpilloverEligible(
 	subject usageSubject,
 	requestedPrivacy, poolID, engineClass string,
 	chat chatRequest,
+	promptEstimate int64,
+	rawBody []byte,
 ) (config.RouterBackendModelConfig, bool) {
 	if s.routerBackend == nil || r.Context().Err() != nil {
 		return config.RouterBackendModelConfig{}, false
 	}
 	modelCfg, ok := s.routerBackend.matchModel(chat.Model)
 	if !ok || !modelCfg.AllowSpillover {
+		return config.RouterBackendModelConfig{}, false
+	}
+	if !modelCfg.Vision && bytes.Contains(rawBody, []byte(`"image_url"`)) {
+		return config.RouterBackendModelConfig{}, false
+	}
+	if modelCfg.ContextWindow > 0 && promptEstimate > int64(modelCfg.ContextWindow) {
+		return config.RouterBackendModelConfig{}, false
+	}
+	if s.routerBackend.allBreakersOpen(modelCfg, s.now().UTC()) {
 		return config.RouterBackendModelConfig{}, false
 	}
 	if authn.Demo || authn.WalletSession != nil || s.isWholesaleAccount(subject.AccountID) {
@@ -1255,20 +1381,33 @@ func (m *routerBackendManager) runFlopProofWorker() {
 }
 
 func routedPromptBound(upstreamBody []byte, modelCfg config.RouterBackendModelConfig) int64 {
-	bound := max(promptCapTokens(upstreamBody), estimatePromptTokens(upstreamBody))
-	if modelCfg.Vision {
-		_, images := visionAccountingBody(upstreamBody)
-		if images > 0 {
-			perImage := int64(modelCfg.ImageTokenBound)
-			if perImage <= 0 {
-				perImage = defaultRoutedImageTokenBound
-			}
-			if perImage > visionMediaTokenAllowance {
-				bound += int64(images) * (perImage - visionMediaTokenAllowance)
-			}
-			if minBound := int64(images) * perImage; bound < minBound {
-				bound = minBound
-			}
+	accounting, images := visionAccountingBody(upstreamBody)
+	estimate := int64(0)
+	if len(upstreamBody) > 0 {
+		estimate = int64(math.Ceil(float64(len(accounting))/4.0)) + int64(images*visionMediaTokenAllowance)
+	}
+	reservation := estimate
+	if upper, ok := promptTokenClassEstimate(accounting, promptTokenUpperWeights); ok {
+		upper += int64(images * visionMediaTokenAllowance)
+		if upper > reservation {
+			reservation = upper
+		}
+	}
+	baseBound := max(reservation+promptHeadroomTokens, estimate)
+	bound := baseBound
+	if modelCfg.Vision && images > 0 {
+		perImage := int64(modelCfg.ImageTokenBound)
+		if perImage <= 0 {
+			perImage = defaultRoutedImageTokenBound
+		}
+		if perImage > visionMediaTokenAllowance {
+			bound += int64(images) * (perImage - visionMediaTokenAllowance)
+		}
+		if minBound := int64(images) * perImage; bound < minBound {
+			bound = minBound
+		}
+		if modelCfg.ContextWindow > 0 && baseBound <= int64(modelCfg.ContextWindow) && bound > int64(modelCfg.ContextWindow) {
+			bound = int64(modelCfg.ContextWindow)
 		}
 	}
 	return bound
@@ -1397,36 +1536,7 @@ func (s *Server) dispatchRoutedChat(
 	}
 	now := s.now().UTC()
 	targets := s.routerBackend.upstreamsFor(modelCfg)
-	primaryUpstreamID := targets[0].upstreamID
-	cacheKey := s.routerBackend.cacheKeyFor(subject.CacheScope, primaryUpstreamID, now)
-	upstreamBody, err := buildRoutedRequestPayload(rawBody, chat, modelCfg, primaryUpstreamID, effectiveMaxTokens, cacheKey)
-	if err != nil {
-		if spillover {
-			return false
-		}
-		if errors.Is(err, errRoutedUnsupportedMedia) {
-			demand.markGatewayFailure(http.StatusBadRequest, "unsupported_media")
-			writeError(w, http.StatusBadRequest, "invalid_request_error", "unsupported_media", err.Error())
-			return true
-		}
-		demand.markGatewayFailure(http.StatusBadRequest, "invalid_request")
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", err.Error())
-		return true
-	}
-	promptBound := routedPromptBound(upstreamBody, modelCfg)
-	if !spillover {
-		demand.setRequest(chat, "", "", effectiveMaxTokens)
-		demand.setAttemptedTokens(promptBound, effectiveMaxTokens)
-	}
-
-	allBreakersOpen := true
-	for _, target := range targets {
-		if !s.routerBackend.breakerOpen(target.baseURL, now) {
-			allBreakersOpen = false
-			break
-		}
-	}
-	if allBreakersOpen {
+	if s.routerBackend.allBreakersOpen(modelCfg, now) {
 		if spillover {
 			return false
 		}
@@ -1449,6 +1559,28 @@ func (s *Server) dispatchRoutedChat(
 		return true
 	}
 	defer release()
+
+	primaryUpstreamID := targets[0].upstreamID
+	cacheKey := s.routerBackend.cacheKeyFor(subject.CacheScope, primaryUpstreamID, now)
+	upstreamBody, err := buildRoutedRequestPayload(rawBody, chat, modelCfg, primaryUpstreamID, effectiveMaxTokens, cacheKey)
+	if err != nil {
+		if spillover {
+			return false
+		}
+		if errors.Is(err, errRoutedUnsupportedMedia) {
+			demand.markGatewayFailure(http.StatusBadRequest, "unsupported_media")
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "unsupported_media", err.Error())
+			return true
+		}
+		demand.markGatewayFailure(http.StatusBadRequest, "invalid_request")
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", err.Error())
+		return true
+	}
+	promptBound := routedPromptBound(upstreamBody, modelCfg)
+	if !spillover {
+		demand.setRequest(chat, "", "", effectiveMaxTokens)
+		demand.setAttemptedTokens(promptBound, effectiveMaxTokens)
+	}
 
 	if r.Context().Err() != nil {
 		if spillover {

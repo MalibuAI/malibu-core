@@ -2778,7 +2778,7 @@ func (s *Store) RegisterWalletSession(ctx context.Context, req storage.WalletSes
 		!challenge.RequestedExpiresAt.Equal(req.RequestedExpiresAt) ||
 		challenge.PerRequestTokenCap != req.PerRequestTokenCap ||
 		challenge.TotalTokenCap != req.TotalTokenCap ||
-		challenge.ModelAllowlistJSON != req.ModelAllowlistJSON ||
+		!walletModelAllowlistsEquivalent(challenge.ModelAllowlistJSON, req.ModelAllowlistJSON) ||
 		!bytesEqual(challenge.SessionPublicKey, req.SessionPublicKey) {
 		return storage.WalletSession{}, storage.ErrWalletChallengeMismatch
 	}
@@ -5025,13 +5025,51 @@ func activeWalletSessionTx(ctx context.Context, tx *immediateTx, accountID, sess
 	return session, accountStatus, nil
 }
 
+func walletModelAllowlistsEquivalent(challengeJSON, proofJSON string) bool {
+	if challengeJSON == proofJSON {
+		return true
+	}
+	var challengeModels, proofModels []string
+	if err := json.Unmarshal([]byte(challengeJSON), &challengeModels); err != nil {
+		return false
+	}
+	if err := json.Unmarshal([]byte(proofJSON), &proofModels); err != nil {
+		return false
+	}
+	if len(challengeModels) == 0 || len(challengeModels) != len(proofModels) {
+		return false
+	}
+	matched := make([]bool, len(challengeModels))
+	for _, proofModel := range proofModels {
+		found := false
+		for i, chModel := range challengeModels {
+			if matched[i] {
+				continue
+			}
+			if chModel == proofModel || (!config.IsPoolModelID(chModel) && !config.IsPoolModelID(proofModel) && config.ModelsEquivalent(chModel, proofModel)) {
+				matched[i] = true
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}
+
 func walletSessionAllowsModel(allowlistJSON, modelID string) bool {
 	var models []string
 	if err := json.Unmarshal([]byte(allowlistJSON), &models); err != nil {
 		return false
 	}
+	isPool := config.IsPoolModelID(modelID)
 	for _, model := range models {
 		if model == modelID {
+			return true
+		}
+		if !isPool && !config.IsPoolModelID(model) && config.ModelsEquivalent(model, modelID) {
 			return true
 		}
 	}

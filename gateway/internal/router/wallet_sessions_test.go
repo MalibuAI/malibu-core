@@ -848,3 +848,147 @@ func signedWalletRequest(t *testing.T, client walletSessionTestClient, method, p
 func timeFormatUnix(t time.Time) string {
 	return strconv.FormatInt(t.Unix(), 10)
 }
+
+func TestWalletSessionAliasNormalizationChallengeModelsAndAdmission(t *testing.T) {
+	coordinator := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/poolz":
+			writeJSON(w, http.StatusOK, map[string]any{
+				"pool": []map[string]any{
+					{"model_id": "qwen3-8b", "state": "ready", "slots_free": 1, "slots_total": 1, "max_context_tokens": 32768, "auth_state": "bearer_validated"},
+					{"model_id": "other-model", "state": "ready", "slots_free": 1, "slots_total": 1, "max_context_tokens": 8192, "auth_state": "bearer_validated"},
+				},
+			})
+		case "/v1/models":
+			writeJSON(w, http.StatusOK, map[string]any{
+				"object": "list",
+				"data": []any{
+					map[string]any{"id": "mlx-community/Qwen3-8B-4bit", "object": "model", "aliases": []any{"qwen3-8b", "qwen/qwen3-8b"}},
+					map[string]any{"id": "other-model", "object": "model"},
+				},
+				"disclosure_map": map[string]any{
+					"qwen/qwen3-8b": map[string]any{"ok": true},
+					"other-model":   map[string]any{"ok": false},
+				},
+			})
+		case "/internal/routing":
+			writeJSON(w, http.StatusOK, map[string]any{"sticky": map[string]any{"enabled": false, "ttl_seconds": 1800}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer coordinator.Close()
+
+	h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(cfg *config.Config) {
+		cfg.Public.BaseURL = "https://api.malibu.test"
+		cfg.Auth.WalletSessions.Enabled = true
+		cfg.Auth.WalletSessions.BearerHashKeys = map[string]string{"k1": strings.Repeat("b", 32)}
+		cfg.Auth.WalletSessions.CurrentBearerHashKeyID = "k1"
+		cfg.Auth.WalletSessions.WalletFingerprintSecret = strings.Repeat("f", 32)
+		cfg.Auth.WalletSessions.MetadataRequestsPerMinute = 100
+		cfg.Coordinator.BuyerURL = coordinator.URL
+		cfg.Coordinator.OperatorURL = coordinator.URL
+	})
+	apiKey := createAccountAndKey(t, store, cfg, "acct_wallet_alias")
+
+	// Register using qwen/qwen3-8b alias while /poolz serves canonical qwen3-8b.
+	client := registerWalletSessionViaAPI(t, h, cfg, apiKey, "acct_wallet_alias", []string{"qwen/qwen3-8b"})
+
+	modelsReq := signedWalletRequest(t, client, http.MethodGet, "/v1/models", "/v1/models", "11111111-1111-4111-8111-111111111111", nil)
+	modelsRec := httptest.NewRecorder()
+	h.ServeHTTP(modelsRec, modelsReq)
+	if modelsRec.Code != http.StatusOK {
+		t.Fatalf("/v1/models status=%d body=%s", modelsRec.Code, modelsRec.Body.String())
+	}
+	if !strings.Contains(modelsRec.Body.String(), `"mlx-community/Qwen3-8B-4bit"`) || !strings.Contains(modelsRec.Body.String(), `"qwen/qwen3-8b"`) {
+		t.Fatalf("normalized allowed model/alias missing from filtered /v1/models: %s", modelsRec.Body.String())
+	}
+	if strings.Contains(modelsRec.Body.String(), "other-model") {
+		t.Fatalf("disallowed model leaked in wallet session /v1/models: %s", modelsRec.Body.String())
+	}
+
+	// Verify storage-layer admission also accepts normalized equivalent aliases.
+	decision, err := store.AdmitWalletSessionInference(context.Background(), storage.WalletSessionAdmissionRequest{
+		AccountID:       "acct_wallet_alias",
+		SessionID:       client.SessionID,
+		Method:          http.MethodPost,
+		CanonicalRoute:  "/v1/chat/completions",
+		RequestID:       "req_alias_ok",
+		ModelID:         "mlx-community/Qwen3-8B-4bit",
+		WindowDate:      fixedNow().UTC().Format("2006-01-02"),
+		RequestedTokens: 10,
+		DailyQuota:      100000,
+		Replay: storage.WalletSessionReplayMaterial{
+			SessionID:           client.SessionID,
+			RequestID:           "req_alias_ok",
+			Method:              http.MethodPost,
+			CanonicalRoute:      "/v1/chat/completions",
+			SemanticHeadersHash: []byte("headers"),
+			RawBodyHash:         []byte("body"),
+			BodyBytes:           12,
+		},
+		CreatedAt: fixedNow(),
+		ExpiresAt: fixedNow().Add(time.Hour),
+	})
+	if err != nil || !decision.Admitted {
+		t.Fatalf("AdmitWalletSessionInference(alias) err=%v decision=%+v", err, decision)
+	}
+	if _, err := store.AdmitWalletSessionInference(context.Background(), storage.WalletSessionAdmissionRequest{
+		AccountID:       "acct_wallet_alias",
+		SessionID:       client.SessionID,
+		Method:          http.MethodPost,
+		CanonicalRoute:  "/v1/chat/completions",
+		RequestID:       "req_alias_deny",
+		ModelID:         "other-model",
+		WindowDate:      fixedNow().UTC().Format("2006-01-02"),
+		RequestedTokens: 10,
+		DailyQuota:      100000,
+		Replay: storage.WalletSessionReplayMaterial{
+			SessionID:           client.SessionID,
+			RequestID:           "req_alias_deny",
+			Method:              http.MethodPost,
+			CanonicalRoute:      "/v1/chat/completions",
+			SemanticHeadersHash: []byte("headers"),
+			RawBodyHash:         []byte("body2"),
+			BodyBytes:           12,
+		},
+		CreatedAt: fixedNow(),
+		ExpiresAt: fixedNow().Add(time.Hour),
+	}); err == nil {
+		t.Fatal("expected other-model to be denied by wallet session allowlist")
+	}
+	// Pool-scoped models must never match a global allowlist entry via normalization.
+	if _, err := store.AdmitWalletSessionInference(context.Background(), storage.WalletSessionAdmissionRequest{
+		AccountID:       "acct_wallet_alias",
+		SessionID:       client.SessionID,
+		Method:          http.MethodPost,
+		CanonicalRoute:  "/v1/chat/completions",
+		RequestID:       "req_pool_deny",
+		ModelID:         "pool/x/qwen3-8b",
+		WindowDate:      fixedNow().UTC().Format("2006-01-02"),
+		RequestedTokens: 10,
+		DailyQuota:      100000,
+		Replay: storage.WalletSessionReplayMaterial{
+			SessionID:           client.SessionID,
+			RequestID:           "req_pool_deny",
+			Method:              http.MethodPost,
+			CanonicalRoute:      "/v1/chat/completions",
+			SemanticHeadersHash: []byte("headers"),
+			RawBodyHash:         []byte("body3"),
+			BodyBytes:           12,
+		},
+		CreatedAt: fixedNow(),
+		ExpiresAt: fixedNow().Add(time.Hour),
+	}); err == nil {
+		t.Fatal("expected pool/x/qwen3-8b to be denied by global qwen/qwen3-8b allowlist")
+	}
+
+	// Pool allowlists require exact matching and reject spoofed prefixes/whitespace.
+	poolSet := walletModelAllowlist(storage.WalletSession{ModelAllowlistJSON: `["pool/team-a"]`})
+	if !poolSet.matches("pool/team-a") {
+		t.Fatal("expected exact pool/team-a to be allowed")
+	}
+	if poolSet.matches("openai/pool/team-a") || poolSet.matches(" pool/team-a") {
+		t.Fatal("expected spoofed/whitespace pool model IDs to be rejected")
+	}
+}

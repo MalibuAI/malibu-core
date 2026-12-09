@@ -76,10 +76,11 @@ func (s *Server) admitAllowance(w http.ResponseWriter, r *http.Request, rec *bil
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), allowanceHookTimeout)
 	defer cancel()
+	econ := s.economicsSnapshotForModel(model)
 	// SPEC-052: a retry of a request the prepaid balance already pays for stays
 	// on it; a new one uses the balance only after the free sources refused.
 	prepaid := func(canStart bool) (decided, ok bool) {
-		d, err := billingStore.AdmitPrepaid(ctx, accountID, externalRequestID, model, s.prepaidCreditBound(model, input, output), canStart, s.now())
+		d, err := billingStore.AdmitPrepaid(ctx, accountID, externalRequestID, model, s.prepaidCreditBoundWithEconomics(model, input, output, econ), canStart, s.now())
 		switch {
 		case err != nil:
 			s.log.Warn().Err(err).Str("request_id", externalRequestID).Msg("prepaid admission failed")
@@ -89,6 +90,7 @@ func (s *Server) admitAllowance(w http.ResponseWriter, r *http.Request, rec *bil
 			// daily quota.
 			w.Header().Set(allowanceFundingHeader, billing.AllowanceFundingAllowance)
 			rec.prepaid = true
+			rec.bindReservationEconomics(model, econ)
 			return true, true
 		case d.Short:
 			msg := "Prepaid balance is too low for this request; add funds at /v1/balance/topup or lower max_tokens"
@@ -103,7 +105,7 @@ func (s *Server) admitAllowance(w http.ResponseWriter, r *http.Request, rec *bil
 	}
 	decision, err := billingStore.AdmitAllowance(ctx, billing.AllowanceAdmission{
 		AccountID: accountID, RequestID: externalRequestID, Model: model,
-		BoundCredits: s.AllowanceCreditBound(model, input, output), Required: required, Now: s.now(),
+		BoundCredits: billing.AllowanceCreditBound(econ.rateEntry, econ.multiplierPPM, input, output), Required: required, Now: s.now(),
 		Day: strings.TrimSpace(r.Header.Get(allowanceDayHeader)),
 	})
 	if err != nil {
@@ -136,6 +138,9 @@ func (s *Server) admitAllowance(w http.ResponseWriter, r *http.Request, rec *bil
 	w.Header().Set(allowanceFundingHeader, decision.Funding)
 	if decision.HasAllowance {
 		rec.allowanceFunding = decision.Funding
+		if decision.Funding == billing.AllowanceFundingAllowance {
+			rec.bindReservationEconomics(model, econ)
+		}
 	}
 	return true
 }
@@ -143,19 +148,23 @@ func (s *Server) admitAllowance(w http.ResponseWriter, r *http.Request, rec *bil
 // prepaidCreditBound prices a pool model at its signed entry, not at the global
 // rate card.
 func (s *Server) prepaidCreditBound(model string, input, output int64) int64 {
+	return s.prepaidCreditBoundWithEconomics(model, input, output, s.economicsSnapshotForModel(model))
+}
+
+func (s *Server) prepaidCreditBoundWithEconomics(model string, input, output int64, econ economicsSnapshot) int64 {
 	poolID, _, ok := poolmanifest.ParsePoolModelID(model)
 	if !ok || s.trustPools == nil {
-		return s.AllowanceCreditBound(model, input, output)
+		return billing.AllowanceCreditBound(econ.rateEntry, econ.multiplierPPM, input, output)
 	}
 	builds := poolModelBuilds(model, poolID, s.trustPools.Snapshot(poolID))
 	if len(builds) == 0 {
-		return s.AllowanceCreditBound(model, input, output)
+		return billing.AllowanceCreditBound(econ.rateEntry, econ.multiplierPPM, input, output)
 	}
 	price := builds[0].Pricing
 	return billing.AllowanceCreditBound(billing.RateCardEntry{
 		PromptCreditsPerMtok:     int64(price.PromptRatePerMtok),
 		CompletionCreditsPerMtok: int64(price.CompletionRatePerMtok),
-	}, s.economicsSnapshotForModel(model).multiplierPPM, input, output)
+	}, econ.multiplierPPM, input, output)
 }
 
 // closeAllowance records the request's per-attempt split and allowance spend

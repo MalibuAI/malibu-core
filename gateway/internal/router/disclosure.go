@@ -596,11 +596,41 @@ func (s *Server) tier1DisclosureForModels(body map[string]any, ctxs ...context.C
 			state = disclosureStateFromMetadata(metadata.Tier2.ModelHash.State)
 		}
 	}
+	hasRouted, hasPool := bodyModelComposition(body)
+	state = downgradeDisclosureStateForRouted(state, hasRouted, hasPool)
+	if hasRouted && !hasPool {
+		verified = 0
+		uncatalogued = 0
+	}
+	providerLegState := downgradeDisclosureStateForRouted(metadata.Tier2.EncryptedLeg.disclosureState(), hasRouted, hasPool)
+	encryptedLeg := metadata.Tier2.EncryptedLeg.toDisclosure()
+	if encryptedLeg.State != providerLegState {
+		encryptedLeg.State = providerLegState
+		encryptedLeg.Mixed = providerLegState == "partial"
+		if providerLegState == "none" {
+			encryptedLeg.EncryptedProviderCount = 0
+		}
+	}
+	attestationState := downgradeDisclosureStateForRouted(metadata.Tier2.Attestation.disclosureState(), hasRouted, hasPool)
+	attestation := metadata.Tier2.Attestation.toDisclosure()
+	if attestation.State != attestationState {
+		attestation.State = attestationState
+		attestation.Mixed = attestationState == "partial"
+		if attestationState == "none" {
+			attestation.AttestedProviderCount = 0
+			attestation.UnsupportedProviderCount = 0
+		}
+	}
+	safetyState := downgradeDisclosureStateForRouted(metadata.Tier2.BehavioralSafety.disclosureState(), hasRouted, hasPool)
+	safety := metadata.Tier2.BehavioralSafety.toDisclosure()
+	if safety.State != safetyState {
+		safety.State = safetyState
+	}
 	disclosure.Version = "v0.8+tier2-v0.2"
 	disclosure.ModelHashVerified = state
-	disclosure.ProviderLegEncryption = metadata.Tier2.EncryptedLeg.disclosureState()
-	disclosure.HardwareAttestation = metadata.Tier2.Attestation.disclosureState()
-	disclosure.UntrustedProviderSafety = metadata.Tier2.BehavioralSafety.disclosureState()
+	disclosure.ProviderLegEncryption = providerLegState
+	disclosure.HardwareAttestation = attestationState
+	disclosure.UntrustedProviderSafety = safetyState
 	disclosure.Tier2 = &tier2Disclosure{
 		Phase: phase,
 		ModelHash: modelHashDisclosure{
@@ -609,11 +639,40 @@ func (s *Server) tier1DisclosureForModels(body map[string]any, ctxs ...context.C
 			UncataloguedProviderCount: uncatalogued,
 			Mixed:                     state == "partial",
 		},
-		EncryptedLeg:     metadata.Tier2.EncryptedLeg.toDisclosure(),
-		Attestation:      metadata.Tier2.Attestation.toDisclosure(),
-		BehavioralSafety: metadata.Tier2.BehavioralSafety.toDisclosure(),
+		EncryptedLeg:     encryptedLeg,
+		Attestation:      attestation,
+		BehavioralSafety: safety,
 	}
 	return disclosure, true
+}
+
+func downgradeDisclosureStateForRouted(state string, hasRouted, hasPool bool) string {
+	if !hasRouted || state == "" || state == "none" || state == "unsupported" {
+		return state
+	}
+	if !hasPool {
+		return "none"
+	}
+	if state == "all" || state == "enforced" {
+		return "partial"
+	}
+	return state
+}
+
+func bodyModelComposition(body map[string]any) (hasRouted, hasPool bool) {
+	data, _ := body["data"].([]any)
+	for _, item := range data {
+		entry, _ := item.(map[string]any)
+		if entry == nil {
+			continue
+		}
+		if routed, _ := entry["routed"].(bool); routed {
+			hasRouted = true
+		} else {
+			hasPool = true
+		}
+	}
+	return hasRouted, hasPool
 }
 
 func tier2BodyMetadataActive(body map[string]any) bool {
@@ -678,6 +737,10 @@ func tier2ModelHashState(body map[string]any) (active bool, state string, verifi
 	for _, item := range data {
 		entry, _ := item.(map[string]any)
 		if entry == nil {
+			continue
+		}
+		if routed, _ := entry["routed"].(bool); routed {
+			nonVerified++
 			continue
 		}
 		hvRaw, hashFieldPresent := entry["hash_verified"]

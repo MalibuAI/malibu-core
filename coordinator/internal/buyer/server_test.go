@@ -858,6 +858,63 @@ func TestRateCardProjectionBuyerMuxOnly(t *testing.T) {
 	}
 }
 
+func TestRateCardModelQueryExactAndNormalizedParity(t *testing.T) {
+	rewards := config.RewardsConfig{
+		GlobalMultiplier: 1.0,
+		ProviderShare:    0.90,
+		RateCard: map[string]config.RateCardEntry{
+			"default":       {PromptCreditsPerMtok: 13500, PromptCacheHitCreditsPerMtok: 3375, CompletionCreditsPerMtok: 27000},
+			"gpt-6.2-astra": {PromptCreditsPerMtok: 3990000, PromptCacheHitCreditsPerMtok: 290000, CompletionCreditsPerMtok: 19990000},
+			"gemini-4-neon": {PromptCreditsPerMtok: 1850000, PromptCacheHitCreditsPerMtok: 120000, CompletionCreditsPerMtok: 9250000},
+			"qwen3-8b":      {PromptCreditsPerMtok: 13500, PromptCacheHitCreditsPerMtok: 3375, CompletionCreditsPerMtok: 27000},
+		},
+	}
+	server := buyer.NewServer(
+		pool.NewRegistry(nil),
+		zerolog.Nop(),
+		time.Unix(1716768000, 0),
+		buyer.WithBilling(nil, rewards),
+		buyer.WithRateCardUSDPerMillionCredits(1.0),
+	)
+	for _, tc := range []struct {
+		query      string
+		wantKey    string
+		wantPrompt int64
+	}{
+		{"openai/gpt-6.2-astra", "gpt-6.2-astra", 3990000},
+		{"google/gemini-4-neon", "gemini-4-neon", 1850000},
+		{"qwen/qwen3-8b", "qwen3-8b", 13500},
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/v1/rate-card?model="+tc.query, nil)
+		rr := httptest.NewRecorder()
+		server.Handler().ServeHTTP(rr, req)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("%s status=%d body=%s", tc.query, rr.Code, rr.Body.String())
+		}
+		var got struct {
+			Model       string `json:"model"`
+			ResolvedKey string `json:"resolved_key"`
+			Row         struct {
+				PromptRatePerMtok int64 `json:"prompt_rate_per_mtok"`
+			} `json:"row"`
+			Rows map[string]struct {
+				PromptRatePerMtok int64 `json:"prompt_rate_per_mtok"`
+			} `json:"rows"`
+		}
+		if err := json.Unmarshal(rr.Body.Bytes(), &got); err != nil {
+			t.Fatalf("json: %v", err)
+		}
+		if got.Model != tc.query || got.ResolvedKey != tc.wantKey || got.Row.PromptRatePerMtok != tc.wantPrompt || got.Rows[tc.query].PromptRatePerMtok != tc.wantPrompt {
+			t.Fatalf("%s got=%+v", tc.query, got)
+		}
+	}
+	miss := httptest.NewRecorder()
+	server.Handler().ServeHTTP(miss, httptest.NewRequest(http.MethodGet, "/v1/rate-card?model=unknown/model-x", nil))
+	if miss.Code != http.StatusNotFound {
+		t.Fatalf("unknown model lookup status=%d want 404", miss.Code)
+	}
+}
+
 func TestRateCardProjectionVersionChangesOnlyForProjectionFields(t *testing.T) {
 	base := config.RewardsConfig{
 		GlobalMultiplier: 1.0,
@@ -9990,5 +10047,64 @@ func TestModelsAdvertisesBaseCapabilitiesWhileConformanceOwed(t *testing.T) {
 		if p == "tools" || p == "tool_choice" || p == "reasoning_effort" || p == "response_format" {
 			t.Fatalf("owed supported_parameters advertise %s: %v", p, params)
 		}
+	}
+}
+
+func TestRateCardModelLookupAndHead(t *testing.T) {
+	registry := pool.NewRegistry(nil)
+	server := buyer.NewServer(registry, zerolog.Nop(), time.Unix(1716768000, 0), buyer.WithBilling(nil, config.RewardsConfig{
+		ProviderShare:    0.90,
+		GlobalMultiplier: 1.0,
+		RateCard: map[string]config.RateCardEntry{
+			"default":       {PromptCreditsPerMtok: 1000, CompletionCreditsPerMtok: 2000},
+			"gpt-6.2-astra": {PromptCreditsPerMtok: 3990000, CompletionCreditsPerMtok: 11970000},
+			"qwen3-8b":      {PromptCreditsPerMtok: 13500, CompletionCreditsPerMtok: 40500},
+		},
+	}))
+
+	rr := httptest.NewRecorder()
+	server.Handler().ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/v1/rate-card?model=openai/gpt-6.2-astra", nil))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("GET ?model=openai/gpt-6.2-astra status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	if cc := rr.Header().Get("Cache-Control"); cc != "private, max-age=60" {
+		t.Fatalf("Cache-Control=%q want private, max-age=60", cc)
+	}
+	var got struct {
+		Model       string `json:"model"`
+		ResolvedKey string `json:"resolved_key"`
+		Row         struct {
+			PromptRatePerMtok int64 `json:"prompt_rate_per_mtok"`
+		} `json:"row"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &got); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if got.Model != "openai/gpt-6.2-astra" || got.ResolvedKey != "gpt-6.2-astra" || got.Row.PromptRatePerMtok != 3990000 {
+		t.Fatalf("unexpected model lookup response: %+v", got)
+	}
+
+	// Explicit ?model=default resolves default row; unknown model does NOT fall back to default.
+	rrDef := httptest.NewRecorder()
+	server.Handler().ServeHTTP(rrDef, httptest.NewRequest(http.MethodGet, "/v1/rate-card?model=DEFAULT", nil))
+	if rrDef.Code != http.StatusOK {
+		t.Fatalf("GET ?model=DEFAULT status=%d body=%s", rrDef.Code, rrDef.Body.String())
+	}
+	rrMiss := httptest.NewRecorder()
+	server.Handler().ServeHTTP(rrMiss, httptest.NewRequest(http.MethodGet, "/v1/rate-card?model=unknown-model", nil))
+	if rrMiss.Code != http.StatusNotFound {
+		t.Fatalf("GET ?model=unknown-model status=%d want 404", rrMiss.Code)
+	}
+
+	// HEAD returns status + headers with empty body.
+	rrHead := httptest.NewRecorder()
+	server.Handler().ServeHTTP(rrHead, httptest.NewRequest(http.MethodHead, "/v1/rate-card?model=openai/gpt-6.2-astra", nil))
+	if rrHead.Code != http.StatusOK || rrHead.Body.Len() != 0 {
+		t.Fatalf("HEAD 200 status=%d bodyLen=%d", rrHead.Code, rrHead.Body.Len())
+	}
+	rrHeadMiss := httptest.NewRecorder()
+	server.Handler().ServeHTTP(rrHeadMiss, httptest.NewRequest(http.MethodHead, "/v1/rate-card?model="+strings.Repeat("x", 300), nil))
+	if rrHeadMiss.Code != http.StatusNotFound || rrHeadMiss.Body.Len() != 0 {
+		t.Fatalf("HEAD 404 overlong status=%d bodyLen=%d", rrHeadMiss.Code, rrHeadMiss.Body.Len())
 	}
 }

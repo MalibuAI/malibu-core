@@ -19,6 +19,7 @@ import (
 	"github.com/augstar/macprovider-coordinator/internal/config"
 	"github.com/augstar/macprovider-coordinator/internal/pool"
 	"github.com/augstar/macprovider-coordinator/internal/requestlog"
+	providerws "github.com/augstar/macprovider-coordinator/internal/ws"
 	"github.com/rs/zerolog"
 )
 
@@ -587,5 +588,129 @@ func TestHotPathBillsTheResolvedEntryWithoutReResolving(t *testing.T) {
 	}
 	if p != 111 || c != 222 {
 		t.Fatalf("hot path billed %d/%d, want the resolved entry 111/222", p, c)
+	}
+}
+
+// SPEC-005-R015 (#71): a global-route streaming request spans a SIGHUP/live
+// rate-card reload mid-stream and settles at its dispatch-time snapshot (A),
+// while the following request dispatches and settles under the new snapshot (B).
+func TestGlobalRouteFreezesEconomicsAtDispatchAcrossStreamingReload(t *testing.T) {
+	streamStarted := make(chan struct{})
+	releaseStream := make(chan struct{})
+	var callCount atomic.Int32
+	var startOnce sync.Once
+	relay := func(_ context.Context, _ pool.Provider, reqID string, _ []byte, stream bool) (*providerws.RelayStream, error) {
+		chunks := make(chan providerws.InferenceResponseChunk, 4)
+		done := make(chan providerws.InferenceResponseEnd, 1)
+		errs := make(chan error, 1)
+		n := callCount.Add(1)
+		go func() {
+			if n == 1 && stream {
+				chunks <- providerws.InferenceResponseChunk{Type: "inference_response_chunk", RequestID: reqID, Seq: 0, Data: `data: {"id":"s1","choices":[{"index":0,"delta":{"content":"hi"}}]}` + "\n\n"}
+				startOnce.Do(func() { close(streamStarted) })
+				<-releaseStream
+				chunks <- providerws.InferenceResponseChunk{Type: "inference_response_chunk", RequestID: reqID, Seq: 1, Data: `data: {"id":"s1","choices":[],"usage":{"prompt_tokens":2,"completion_tokens":1,"total_tokens":3}}` + "\n\n"}
+				done <- providerws.InferenceResponseEnd{Type: "inference_response_end", RequestID: reqID, Status: "complete", ChunksSent: 2}
+				return
+			}
+			chunks <- providerws.InferenceResponseChunk{Type: "inference_response_chunk", RequestID: reqID, Seq: 0, Data: `data: {"id":"s2","choices":[],"usage":{"prompt_tokens":2,"completion_tokens":1,"total_tokens":3}}` + "\n\n"}
+			done <- providerws.InferenceResponseEnd{Type: "inference_response_end", RequestID: reqID, Status: "complete", ChunksSent: 1}
+		}()
+		return &providerws.RelayStream{RequestID: reqID, Chunks: chunks, Done: done, Errors: errs}, nil
+	}
+
+	h, a := newEconHarness(t, WithRelay(relay, 5*time.Second))
+	b := h.newGen(t, "B", 3_000_000, 5_000_000)
+
+	streamDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		streamDone <- h4PostChat(t, h.server, []byte(`{"model":"model-a","stream":true,"messages":[{"role":"user","content":"hello"}]}`))
+	}()
+	waitClosed(t, streamStarted, "in-flight global stream first chunk")
+
+	// Rotate rate card & billing config mid-stream from Gen A to Gen B.
+	h.publish(b)
+	h.assertServing(t, b)
+	close(releaseStream)
+
+	rr1 := <-streamDone
+	if rr1.Code != http.StatusOK {
+		t.Fatalf("stream status=%d body=%s", rr1.Code, rr1.Body.String())
+	}
+
+	var p1, c1, snap1 int64
+	if err := h.db.QueryRow(`
+SELECT lrc.prompt_rate_per_mtok, lrc.completion_rate_per_mtok, lpis.config_snapshot_id
+  FROM ledger_request_credits lrc
+  JOIN ledger_provider_identity_snapshots lpis
+    ON lpis.request_id = lrc.request_id AND lpis.attempt_n = lrc.attempt_n AND lpis.provider_assigned_id = lrc.provider_assigned_id
+ ORDER BY lrc.id ASC LIMIT 1`).Scan(&p1, &c1, &snap1); err != nil {
+		t.Fatal(err)
+	}
+	if p1 != a.cfg.RateCard["model-a"].PromptCreditsPerMtok || c1 != a.cfg.RateCard["model-a"].CompletionCreditsPerMtok || snap1 != a.id {
+		t.Fatalf("in-flight stream billed %d/%d/snap=%d, want dispatch Gen A (%d/%d/snap=%d)",
+			p1, c1, snap1, a.cfg.RateCard["model-a"].PromptCreditsPerMtok, a.cfg.RateCard["model-a"].CompletionCreditsPerMtok, a.id)
+	}
+
+	// Next request dispatches after rotation and settles at Gen B.
+	rr2 := h4PostChat(t, h.server, []byte(`{"model":"model-a","stream":true,"messages":[{"role":"user","content":"after"}]}`))
+	if rr2.Code != http.StatusOK {
+		t.Fatalf("post-reload stream status=%d body=%s", rr2.Code, rr2.Body.String())
+	}
+	var p2, c2, snap2 int64
+	if err := h.db.QueryRow(`
+SELECT lrc.prompt_rate_per_mtok, lrc.completion_rate_per_mtok, lpis.config_snapshot_id
+  FROM ledger_request_credits lrc
+  JOIN ledger_provider_identity_snapshots lpis
+    ON lpis.request_id = lrc.request_id AND lpis.attempt_n = lrc.attempt_n AND lpis.provider_assigned_id = lrc.provider_assigned_id
+ ORDER BY lrc.id DESC LIMIT 1`).Scan(&p2, &c2, &snap2); err != nil {
+		t.Fatal(err)
+	}
+	if p2 != b.cfg.RateCard["model-a"].PromptCreditsPerMtok || c2 != b.cfg.RateCard["model-a"].CompletionCreditsPerMtok || snap2 != b.id {
+		t.Fatalf("post-reload stream billed %d/%d/snap=%d, want Gen B (%d/%d/snap=%d)",
+			p2, c2, snap2, b.cfg.RateCard["model-a"].PromptCreditsPerMtok, b.cfg.RateCard["model-a"].CompletionCreditsPerMtok, b.id)
+	}
+}
+
+func TestBillingRecorderFreezeSanitizesModelAndPreservesReservationAcrossFailover(t *testing.T) {
+	h, a := newEconHarness(t)
+	b := h.newGen(t, "B", 3_000_000, 5_000_000)
+
+	// Whitespace model name must match sanitized row.Model after freezeDispatchEconomics.
+	rec := h.server.newBillingRecorder(httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil), &forwardState{}, time.Now().UTC(), "req-ws-1", "", "", requestlog.AuthenticatedAccount{}, false)
+	rec.setModel(" model-a ")
+	rec.freezeDispatchEconomics()
+	if !rec.hasFrozenDispatchEconomics || rec.frozenDispatchModel != "model-a" || rec.frozenDispatchEconomics.snapshotID != a.id {
+		t.Fatalf("unexpected frozen dispatch state: has=%v model=%q snap=%d want model-a/%d",
+			rec.hasFrozenDispatchEconomics, rec.frozenDispatchModel, rec.frozenDispatchEconomics.snapshotID, a.id)
+	}
+
+	// Reservation-bound economics must survive beginDispatchAttempt across a mid-failover reload.
+	rec2 := h.server.newBillingRecorder(httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil), &forwardState{}, time.Now().UTC(), "req-res-1", "", "", requestlog.AuthenticatedAccount{}, false)
+	rec2.setModel("model-a")
+	rec2.bindReservationEconomics(" model-a ", h.server.economicsSnapshotForModel("model-a"))
+	h.publish(b)
+	h.assertServing(t, b)
+	rec2.beginDispatchAttempt()
+	rec2.freezeDispatchEconomics()
+	if !rec2.hasFrozenDispatchEconomics || rec2.frozenDispatchEconomics.snapshotID != a.id {
+		t.Fatalf("reservation-bound economics lost across failover: snap=%d want Gen A (%d)",
+			rec2.frozenDispatchEconomics.snapshotID, a.id)
+	}
+
+	// Alias rewrite (e.g., EHBP provider.ServedModelID) preserves reservation-bound
+	// economics when models are equivalent, while pool/ IDs require exact match.
+	if !frozenDispatchModelMatches("qwen/qwen3-8b", "mlx-community/Qwen3-8B-4bit") {
+		t.Fatal("expected equivalent global aliases to match frozen dispatch model")
+	}
+	if frozenDispatchModelMatches("pool/team-a/qwen3-8b", "qwen3-8b") {
+		t.Fatal("expected pool/ model ID not to match global model via alias equivalence")
+	}
+	rec3 := h.server.newBillingRecorder(httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil), &forwardState{}, time.Now().UTC(), "req-ehbp-alias", "", "", requestlog.AuthenticatedAccount{}, false)
+	rec3.bindReservationEconomics("qwen/qwen3-8b", economicsSnapshot{snapshotID: a.id})
+	rec3.setModel("mlx-community/Qwen3-8B-4bit")
+	rec3.freezeDispatchEconomics()
+	if rec3.frozenDispatchEconomics.snapshotID != a.id {
+		t.Fatalf("equivalent alias rewrite dropped reservation snapshot: got %d want %d", rec3.frozenDispatchEconomics.snapshotID, a.id)
 	}
 }

@@ -2,14 +2,19 @@ package router
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/augstar/macprovider-gateway/internal/config"
 )
 
 // Public unauthenticated buyer-host feeds (issue #1004). These are
@@ -109,8 +114,288 @@ func publicFeedCacheTTL(upstreamPath string) time.Duration {
 	return publicRateCardCacheTTL
 }
 
+const maxRateCardModelQueryBytes = 256
+
 func (s *Server) handlePublicRateCard(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet || r.Method == http.MethodHead {
+		modelQuery := strings.TrimSpace(r.URL.Query().Get("model"))
+		expandRaw := strings.TrimSpace(r.URL.Query().Get("expand_aliases"))
+		expandAliases := expandRaw == "1" || strings.EqualFold(expandRaw, "true")
+		if modelQuery != "" || expandAliases {
+			s.serveDerivedRateCardView(w, r, modelQuery, expandAliases)
+			return
+		}
+	}
 	s.proxyPublicUpstream(w, r, s.coordinatorBuyerURL(), publicRateCardPath, "coordinator_rate_card_error", "Coordinator rate-card error")
+}
+
+func (s *Server) fetchAndStoreRateCardPair(ctx context.Context, r *http.Request, baseURL, requestedPath string, allowIfNoneMatch bool) (bodyFetch, sigFetch publicFeedFetch) {
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		bodyFetch = s.fetchPublicFeed(ctx, r, baseURL, publicRateCardPath, allowIfNoneMatch && requestedPath == publicRateCardPath)
+	}()
+	go func() {
+		defer wg.Done()
+		sigFetch = s.fetchPublicFeed(ctx, r, baseURL, publicRateCardSigPath, allowIfNoneMatch && requestedPath == publicRateCardSigPath)
+	}()
+	wg.Wait()
+	if bodyFetch.status == http.StatusOK && !bodyFetch.transportErr && !bodyFetch.gatewayErr &&
+		sigFetch.status == http.StatusOK && !sigFetch.transportErr && !sigFetch.gatewayErr {
+		s.storeRateCardPair(bodyFetch, sigFetch)
+	}
+	return bodyFetch, sigFetch
+}
+
+func (s *Server) resolveRateCardBody(r *http.Request) (http.Header, []byte, bool, publicFeedFetch) {
+	if cached, ok := s.lookupPublicFeed(publicRateCardPath); ok {
+		return cached.header, cached.body, true, publicFeedFetch{}
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), publicUpstreamTimeout)
+	defer cancel()
+	bodyFetch, _ := s.fetchAndStoreRateCardPair(ctx, r, s.coordinatorBuyerURL(), publicRateCardPath, false)
+	if bodyFetch.transportErr || bodyFetch.gatewayErr || bodyFetch.status != http.StatusOK {
+		return bodyFetch.header, bodyFetch.body, false, bodyFetch
+	}
+	return bodyFetch.header, bodyFetch.body, true, bodyFetch
+}
+
+type publicRateCardDoc struct {
+	Version              string                     `json:"version"`
+	PolicyVersion        string                     `json:"policy_version"`
+	GeneratedAt          string                     `json:"generated_at"`
+	USDPerMillionCredits json.RawMessage            `json:"usd_per_million_credits,omitempty"`
+	Rows                 map[string]json.RawMessage `json:"rows"`
+}
+
+type publicRateCardIndexedRow struct {
+	key string
+	row json.RawMessage
+}
+
+type publicRateCardDerivedCache struct {
+	hash          [32]byte
+	doc           publicRateCardDoc
+	exact         map[string]json.RawMessage
+	lower         map[string]publicRateCardIndexedRow
+	norm          map[string]publicRateCardIndexedRow
+	defaultRow    *publicRateCardIndexedRow
+	expandedBytes []byte
+}
+
+func (s *Server) derivedRateCardCache(rawBody []byte) (*publicRateCardDerivedCache, bool) {
+	sum := sha256.Sum256(rawBody)
+	s.rateCardDerivedMu.Lock()
+	cached := s.rateCardDerived
+	s.rateCardDerivedMu.Unlock()
+	if cached != nil && cached.hash == sum {
+		return cached, true
+	}
+
+	var doc publicRateCardDoc
+	if err := json.Unmarshal(rawBody, &doc); err != nil || doc.Rows == nil {
+		return nil, false
+	}
+
+	keys := make([]string, 0, len(doc.Rows))
+	for k := range doc.Rows {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	built := &publicRateCardDerivedCache{
+		hash:  sum,
+		doc:   doc,
+		exact: make(map[string]json.RawMessage, len(doc.Rows)),
+		lower: make(map[string]publicRateCardIndexedRow, len(doc.Rows)),
+		norm:  make(map[string]publicRateCardIndexedRow, len(doc.Rows)),
+	}
+	for _, k := range keys {
+		row := doc.Rows[k]
+		if strings.EqualFold(k, "default") {
+			if built.defaultRow == nil || k == "default" {
+				entry := publicRateCardIndexedRow{key: k, row: row}
+				built.defaultRow = &entry
+			}
+			continue
+		}
+		built.exact[k] = row
+		lk := strings.ToLower(k)
+		if _, exists := built.lower[lk]; !exists {
+			built.lower[lk] = publicRateCardIndexedRow{key: k, row: row}
+		}
+		if nk := config.NormalizeModelKey(k); nk != "" && !strings.EqualFold(nk, "default") {
+			if _, exists := built.norm[nk]; !exists {
+				built.norm[nk] = publicRateCardIndexedRow{key: k, row: row}
+			}
+		}
+	}
+
+	expandedRows := make(map[string]json.RawMessage, len(doc.Rows))
+	for k, v := range doc.Rows {
+		expandedRows[k] = v
+	}
+	if s.routerBackend != nil {
+		for _, m := range s.routerBackend.ordered {
+			_, row, ok := s.lookupPublicRateCardRowCached(built, m.ID)
+			if !ok {
+				continue
+			}
+			aliases := make([]string, 0, 1+len(m.Aliases)+4)
+			aliases = append(aliases, m.ID)
+			aliases = append(aliases, m.Aliases...)
+			aliases = append(aliases, config.ModelAliases(m.ID, m.Aliases...)...)
+			for _, alias := range aliases {
+				alias = strings.TrimSpace(alias)
+				if alias == "" || strings.EqualFold(alias, "default") {
+					continue
+				}
+				if _, exists := expandedRows[alias]; !exists {
+					expandedRows[alias] = row
+				}
+			}
+		}
+	}
+	expandedDoc := doc
+	expandedDoc.Rows = expandedRows
+	expandedBytes, err := json.Marshal(expandedDoc)
+	if err != nil {
+		return nil, false
+	}
+	built.expandedBytes = expandedBytes
+
+	s.rateCardDerivedMu.Lock()
+	s.rateCardDerived = built
+	s.rateCardDerivedMu.Unlock()
+	return built, true
+}
+
+func writeDerivedRateCardError(w http.ResponseWriter, method string, status int, errType, code, msg string) {
+	if method == http.MethodHead {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		return
+	}
+	writeError(w, status, errType, code, msg)
+}
+
+func (s *Server) serveDerivedRateCardView(w http.ResponseWriter, r *http.Request, modelQuery string, expandAliases bool) {
+	if !s.admitPublicStatsFeed(w, r, publicRateCardPath) {
+		return
+	}
+	if len(modelQuery) > maxRateCardModelQueryBytes {
+		writeDerivedRateCardError(w, r.Method, http.StatusNotFound, "invalid_request_error", "not_found", "Requested model has no rate-card row")
+		return
+	}
+	_, rawBody, ok, fetch := s.resolveRateCardBody(r)
+	if !ok {
+		s.writeFetchedPublicFeed(w, r, fetch, "coordinator_rate_card_error", "Coordinator rate-card error")
+		return
+	}
+	cache, ok := s.derivedRateCardCache(rawBody)
+	if !ok {
+		writeDerivedRateCardError(w, r.Method, http.StatusBadGateway, "api_error", "coordinator_rate_card_error", "Coordinator rate-card error")
+		return
+	}
+	if modelQuery != "" {
+		resolvedKey, row, found := s.lookupPublicRateCardRowCached(cache, modelQuery)
+		if !found {
+			writeDerivedRateCardError(w, r.Method, http.StatusNotFound, "invalid_request_error", "not_found", "Requested model has no rate-card row")
+			return
+		}
+		w.Header().Set("Cache-Control", "private, max-age=60")
+		if r.Method == http.MethodHead {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		resp := map[string]any{
+			"version":        cache.doc.Version,
+			"policy_version": cache.doc.PolicyVersion,
+			"generated_at":   cache.doc.GeneratedAt,
+			"model":          modelQuery,
+			"resolved_key":   resolvedKey,
+			"row":            row,
+			"rows":           map[string]json.RawMessage{modelQuery: row},
+		}
+		if len(cache.doc.USDPerMillionCredits) > 0 {
+			resp["usd_per_million_credits"] = cache.doc.USDPerMillionCredits
+		}
+		writeJSON(w, http.StatusOK, resp)
+		return
+	}
+	if expandAliases {
+		w.Header().Set("Cache-Control", "private, max-age=60")
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		if r.Method == http.MethodHead {
+			return
+		}
+		_, _ = w.Write(cache.expandedBytes)
+		return
+	}
+}
+
+func (s *Server) lookupPublicRateCardRowCached(cache *publicRateCardDerivedCache, model string) (string, json.RawMessage, bool) {
+	query := strings.TrimSpace(model)
+	if query == "" || cache == nil {
+		return "", nil, false
+	}
+	if strings.EqualFold(query, "default") {
+		if cache.defaultRow != nil {
+			return cache.defaultRow.key, cache.defaultRow.row, true
+		}
+		return "", nil, false
+	}
+	candidates := []string{query}
+	if s.routerBackend != nil {
+		if m, ok := s.routerBackend.matchModel(query); ok {
+			candidates = append(candidates, m.ID)
+			candidates = append(candidates, m.Aliases...)
+		}
+	}
+	for _, cand := range candidates {
+		cand = strings.TrimSpace(cand)
+		if cand == "" || strings.EqualFold(cand, "default") {
+			continue
+		}
+		if row, ok := cache.exact[cand]; ok {
+			return cand, row, true
+		}
+		if entry, ok := cache.lower[strings.ToLower(cand)]; ok {
+			return entry.key, entry.row, true
+		}
+	}
+	for _, cand := range candidates {
+		norm := config.NormalizeModelKey(cand)
+		if norm != "" && !strings.EqualFold(norm, "default") {
+			if row, ok := cache.exact[norm]; ok {
+				return norm, row, true
+			}
+			if entry, ok := cache.lower[norm]; ok {
+				return entry.key, entry.row, true
+			}
+			if entry, ok := cache.norm[norm]; ok {
+				return entry.key, entry.row, true
+			}
+		}
+		for _, alias := range config.ModelAliases(cand) {
+			if alias == "" || strings.EqualFold(alias, "default") {
+				continue
+			}
+			if row, ok := cache.exact[alias]; ok {
+				return alias, row, true
+			}
+			if entry, ok := cache.lower[strings.ToLower(alias)]; ok {
+				return entry.key, entry.row, true
+			}
+			if entry, ok := cache.norm[config.NormalizeModelKey(alias)]; ok {
+				return entry.key, entry.row, true
+			}
+		}
+	}
+	return "", nil, false
 }
 
 func (s *Server) handlePublicRateCardSig(w http.ResponseWriter, r *http.Request) {
@@ -196,28 +481,7 @@ func (s *Server) proxySinglePublicFeed(w http.ResponseWriter, r *http.Request, b
 func (s *Server) proxyRateCardPair(w http.ResponseWriter, r *http.Request, baseURL, requestedPath, errorCode, errorMessage string) {
 	ctx, cancel := context.WithTimeout(r.Context(), publicUpstreamTimeout)
 	defer cancel()
-
-	var (
-		bodyFetch publicFeedFetch
-		sigFetch  publicFeedFetch
-		wg        sync.WaitGroup
-	)
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		bodyFetch = s.fetchPublicFeed(ctx, r, baseURL, publicRateCardPath, requestedPath == publicRateCardPath)
-	}()
-	go func() {
-		defer wg.Done()
-		sigFetch = s.fetchPublicFeed(ctx, r, baseURL, publicRateCardSigPath, requestedPath == publicRateCardSigPath)
-	}()
-	wg.Wait()
-
-	if bodyFetch.status == http.StatusOK && !bodyFetch.transportErr && !bodyFetch.gatewayErr &&
-		sigFetch.status == http.StatusOK && !sigFetch.transportErr && !sigFetch.gatewayErr {
-		s.storeRateCardPair(bodyFetch, sigFetch)
-	}
-
+	bodyFetch, sigFetch := s.fetchAndStoreRateCardPair(ctx, r, baseURL, requestedPath, true)
 	requested := bodyFetch
 	if requestedPath == publicRateCardSigPath {
 		requested = sigFetch

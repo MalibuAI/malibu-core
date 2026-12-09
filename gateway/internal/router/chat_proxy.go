@@ -677,7 +677,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if r.Context().Err() == nil {
-			if modelCfg, eligible := s.isRoutedSpilloverEligible(r, authn, subject, requestedPrivacy, poolID, engineClass, chat); eligible {
+			if modelCfg, eligible := s.isRoutedSpilloverEligible(r, authn, subject, requestedPrivacy, poolID, engineClass, chat, promptEstimate, body); eligible {
 				if s.tryRoutedSpilloverChat(w, r, modelCfg, subject, body, chat, demand, true, func() {
 					clearSpilloverHeaders(w.Header())
 				}) {
@@ -1027,7 +1027,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	if (resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusTooManyRequests) &&
 		!priorProviderDispatch &&
 		strings.TrimSpace(resp.Header.Get(settlementNoPriorDispatchHeader)) == "1" {
-		if modelCfg, eligible := s.isRoutedSpilloverEligible(r, authn, subject, requestedPrivacy, poolID, engineClass, chat); eligible {
+		if modelCfg, eligible := s.isRoutedSpilloverEligible(r, authn, subject, requestedPrivacy, poolID, engineClass, chat, promptEstimate, body); eligible {
 			peekBody, peekErr := readLimitedBody(resp.Body, maxUpstreamResponseBodyBytes)
 			if peekErr == nil {
 				code := openAIErrorCode(peekBody)

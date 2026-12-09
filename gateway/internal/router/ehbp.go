@@ -597,6 +597,16 @@ func (s *Server) handleEHBPTEERequest(
 	upCtx, upCancel := context.WithTimeout(r.Context(), upBudget)
 	defer upCancel()
 
+	writeTEEError := func(status int, errType, errCode, msg string) {
+		demand.markGatewayFailure(status, errCode)
+		if family == "messages" {
+			rawPayload, _ := json.Marshal(map[string]any{"error": map[string]any{"type": errType, "code": errCode, "message": msg}})
+			errStatus, aType, aCode, aMsg, aRetry := anthropicErrorFromUpstream(status, rawPayload)
+			writeAnthropicMessagesError(w, errStatus, aType, aCode, aMsg, aRetry)
+			return
+		}
+		writeError(w, status, errType, errCode, msg)
+	}
 	var wroteRequest atomic.Bool
 	resp, err := s.forwardEHBPToTEE(upCtx, r, modelCfg, family, effectiveMaxTokens, encBody, &wroteRequest)
 	if err != nil {
@@ -607,8 +617,7 @@ func (s *Server) handleEHBPTEERequest(
 		}
 		s.routerBackend.recordFailure(endpoint, s.now().UTC())
 		closeHold(0, 0, false, "upstream_transport_error")
-		demand.markGatewayFailure(http.StatusBadGateway, "routed_backend_unavailable")
-		writeError(w, http.StatusBadGateway, "api_error", "routed_backend_unavailable", "TEE EHBP request failed")
+		writeTEEError(http.StatusBadGateway, "api_error", "routed_backend_unavailable", "TEE EHBP request failed")
 		return
 	}
 	defer resp.Body.Close()
@@ -623,24 +632,22 @@ func (s *Server) handleEHBPTEERequest(
 		}
 		closeHold(0, 0, false, "upstream_rejected")
 		status, errType, errCode, msg := scrubRoutedUpstreamError(resp.StatusCode)
-		demand.markGatewayFailure(status, errCode)
-		writeError(w, status, errType, errCode, msg)
+		writeTEEError(status, errType, errCode, msg)
 		return
 	}
-	if resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests {
+	if resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests ||
+		resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusPaymentRequired || resp.StatusCode == http.StatusForbidden {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 		s.routerBackend.recordFailure(endpoint, s.now().UTC())
 		closeHold(0, 0, false, "upstream_error")
-		demand.markGatewayFailure(http.StatusBadGateway, "routed_backend_unavailable")
-		writeError(w, http.StatusBadGateway, "api_error", "routed_backend_unavailable", "TEE EHBP backend temporarily unavailable")
+		writeTEEError(http.StatusBadGateway, "api_error", "routed_backend_unavailable", "TEE EHBP backend temporarily unavailable")
 		return
 	}
 	if resp.StatusCode != http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 		closeHold(0, 0, false, "upstream_rejected")
 		status, errType, errCode, msg := scrubRoutedUpstreamError(resp.StatusCode)
-		demand.markGatewayFailure(status, errCode)
-		writeError(w, status, errType, errCode, msg)
+		writeTEEError(status, errType, errCode, msg)
 		return
 	}
 

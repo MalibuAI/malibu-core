@@ -372,7 +372,11 @@ func (a *responsesAdapter) translateRequest(body []byte) ([]byte, *responsesTran
 	if unserved := responsesUnservedToolTypes(req.Tools); len(unserved) > 0 && a.dst != nil {
 		a.dst.Header().Set("X-Malibu-Unserved-Tools", strings.Join(unserved, ","))
 	}
-	if effort := responsesReasoningEffort(req.Reasoning); effort != "" {
+	effort, reasoningErr := responsesValidateReasoningEffort(req.Reasoning)
+	if reasoningErr != nil {
+		return nil, reasoningErr
+	}
+	if effort != "" {
 		chat["reasoning_effort"] = effort
 	}
 	if len(chatTools) > 0 {
@@ -801,11 +805,20 @@ func responsesTextConfigToChatResponseFormat(raw json.RawMessage) (any, json.Raw
 	if len(bytes.TrimSpace(raw)) == 0 || jsonRawIsNull(raw) {
 		return format, nil, nil
 	}
+	var rawTextObj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &rawTextObj); err != nil || rawTextObj == nil {
+		return nil, nil, &responsesTranslationError{code: "invalid_request", param: "text", message: "text must be an object"}
+	}
+	for k := range rawTextObj {
+		if k != "format" && k != "verbosity" {
+			return nil, nil, &responsesTranslationError{code: "unsupported_parameter", param: "text." + k, message: fmt.Sprintf("text.%s is not supported", k)}
+		}
+	}
 	var text struct {
 		Format map[string]any `json:"format"`
 	}
 	if err := json.Unmarshal(raw, &text); err != nil {
-		return nil, nil, &responsesTranslationError{code: "invalid_request", param: "text", message: "text must be an object"}
+		return nil, nil, &responsesTranslationError{code: "invalid_request", param: "text.format", message: "text.format must be an object"}
 	}
 	if text.Format == nil {
 		return format, nil, nil
@@ -1049,15 +1062,41 @@ func responsesCustomToolNames(tools []map[string]any) map[string]bool {
 // responsesReasoningEffort passes `reasoning.effort` through as the chat
 // `reasoning_effort` (SPEC-018 §3.12). The accepted set is the chat path's
 // set, `max` included (#2363).
-func responsesReasoningEffort(reasoning any) string {
-	object, _ := reasoning.(map[string]any)
-	effort, _ := object["effort"].(string)
+func responsesValidateReasoningEffort(reasoning any) (string, *responsesTranslationError) {
+	if reasoning == nil {
+		return "", nil
+	}
+	object, ok := reasoning.(map[string]any)
+	if !ok {
+		return "", &responsesTranslationError{code: "invalid_request", param: "reasoning", message: "reasoning must be an object"}
+	}
+	for k := range object {
+		if k != "effort" && k != "summary" && k != "generate_summary" {
+			return "", &responsesTranslationError{code: "unsupported_parameter", param: "reasoning." + k, message: fmt.Sprintf("reasoning.%s is not supported", k)}
+		}
+	}
+	rawEffort, hasEffort := object["effort"]
+	if !hasEffort || rawEffort == nil {
+		return "", nil
+	}
+	effort, ok := rawEffort.(string)
+	if !ok {
+		return "", &responsesTranslationError{code: "invalid_request", param: "reasoning.effort", message: "reasoning.effort must be a string"}
+	}
 	switch effort {
 	case "none", "minimal", "low", "medium", "high", "xhigh", "max":
-		return effort
+		return effort, nil
 	default:
+		return "", &responsesTranslationError{code: "unsupported_parameter", param: "reasoning.effort", message: fmt.Sprintf("reasoning.effort %q is not supported", effort)}
+	}
+}
+
+func responsesReasoningEffort(reasoning any) string {
+	effort, err := responsesValidateReasoningEffort(reasoning)
+	if err != nil {
 		return ""
 	}
+	return effort
 }
 
 // responsesCustomToolInput is the `input` string of a custom tool call's
@@ -1646,16 +1685,18 @@ func (a *responsesAdapter) emitStreamFailed(errFrame *responsesStreamError) {
 		a.emitStreamDone()
 		return
 	}
-	a.poisoned = true
-	poisonDedupeCapture(a.dst)
 	a.closeReasoning()
 	var retryableOverride *bool
 	if b, ok := rawRetryable.(bool); ok {
 		retryableOverride = &b
 	}
 	code, errType, message, retryable := sanitizeStreamErrorFields(rawCode, rawType, rawMessage, retryableOverride)
-	if code != toolCallsDroppedCode && a.streamOutcome == "" {
-		a.streamOutcome = "invalid_provider_response"
+	if code != toolCallsDroppedCode {
+		a.poisoned = true
+		poisonDedupeCapture(a.dst)
+		if a.streamOutcome == "" {
+			a.streamOutcome = "invalid_provider_response"
+		}
 	}
 	errorObject := map[string]any{"code": code, "message": message, "type": errType, "retryable": retryable}
 	if safeParam := sanitizeErrorParam(rawParam); safeParam != nil {

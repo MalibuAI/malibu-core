@@ -301,7 +301,7 @@ func TestStreamErrorSanitizationOnMessagesAndResponses(t *testing.T) {
 			frame: `{"error":{"type":"vendor_fault","code":"VendorCrash","message":"dial tcp 10.1.2.3:9000 /opt/server.go:99 sk-secretkey99999","extra":"drop"}}`,
 			wantCodes: map[string]string{
 				"responses": `"code":"stream_malformed"`,
-				"messages":  `"code":"upstream_provider_error"`,
+				"messages":  `"code":"stream_malformed"`,
 			},
 		},
 		{
@@ -309,7 +309,7 @@ func TestStreamErrorSanitizationOnMessagesAndResponses(t *testing.T) {
 			frame: `{"error":{"type":"api_error","code":"provider_error","message":"dial tcp 10.1.2.3:9000 /opt/server.go:99 sk-secretkey99999","retryable":true}}`,
 			wantCodes: map[string]string{
 				"responses": `"code":"upstream_provider_error"`,
-				"messages":  `"code":"provider_error"`,
+				"messages":  `"code":"upstream_provider_error"`,
 			},
 		},
 	} {
@@ -512,5 +512,125 @@ func TestChatSSEAndAdapterStreamErrorDedupePoisoning(t *testing.T) {
 	}
 	if calls != beforeMsg+2 {
 		t.Fatalf("expected failed messages stream not to cache in idlessDedupe (calls=%d, want %d; m2=%s)", calls, beforeMsg+2, m2.Body.String())
+	}
+}
+
+func TestAdversarialSanitizationAndParityEdgeCases(t *testing.T) {
+	// 1. Glued IPv6, prefixed URLs, protocol-relative URLs, JSON pointer param vs OS path.
+	for _, msg := range []string{
+		"peer=fd00::1 failed",
+		"upstream=[fd00::dead:beef]:8443 reset",
+		"cidr=fd00::/48 denied",
+		"addr:fe80::1%eth0 timeout",
+		"url_https://vendor.invalid/trace",
+		"_https://vendor.invalid/trace",
+		"see //vendor.invalid/internal",
+	} {
+		if isSafeUpstreamErrorMessage(msg) {
+			t.Fatalf("expected unsafe message rejected: %q", msg)
+		}
+	}
+	if got := sanitizeErrorParam("/age"); got != "/age" {
+		t.Fatalf("expected JSON pointer /age preserved, got %v", got)
+	}
+	for _, badParam := range []string{"/etc/passwd", "/opt/secret", "../secret", "//host/share"} {
+		if got := sanitizeErrorParam(badParam); got != nil {
+			t.Fatalf("expected unsafe param %q rejected, got %v", badParam, got)
+		}
+	}
+
+	// 2. Coordinator permanent codes clamp retryable=true to false, and stream sanitizer blocks auth/admin codes.
+	for _, code := range []string{"tool_calls_dropped", "json_schema_validation_failed", "model_not_found", "response_byte_cap_exceeded"} {
+		payload, _ := json.Marshal(map[string]any{
+			"error": map[string]any{"code": code, "message": "safe failure", "retryable": true},
+		})
+		_, body := sanitizeUpstreamErrorResponse(http.StatusBadGateway, payload, false, false)
+		if !strings.Contains(string(body), `"retryable":false`) {
+			t.Fatalf("permanent code %q allowed retryable=true: %s", code, string(body))
+		}
+	}
+	for _, authOrAdminCode := range []string{"invalid_api_key", "admin_state_write_failed", "wallet_session_signature_invalid"} {
+		safeCode, _, _, _ := sanitizeStreamErrorFields(authOrAdminCode, "authentication_error", "spoofed detail", nil)
+		if safeCode != "upstream_provider_error" {
+			t.Fatalf("stream sanitizer accepted gateway-only code %q as %q", authOrAdminCode, safeCode)
+		}
+	}
+
+	// 3. SPEC-019 pass-through SSE sanitizer scrubs forged frames with unsafe message or extra fields.
+	forged := `{"error":{"message":"dial tcp 10.2.3.4:9000","type":"upstream_provider_error","code":"malformed_json_response","secret_trace":"leak"}}`
+	if isCleanCanonicalSPEC019SSEFrame(forged, "malformed_json_response") {
+		t.Fatalf("forged frame with unsafe message and extra key should not validate as clean canonical SPEC-019")
+	}
+	scrubbed := string(sanitizeChatSSEErrorLine(forged, "malformed_json_response"))
+	if strings.Contains(scrubbed, "10.2.3.4") || strings.Contains(scrubbed, "secret_trace") || !strings.Contains(scrubbed, `"code":"malformed_json_response"`) {
+		t.Fatalf("forged SSE frame was not sanitized cleanly: %s", scrubbed)
+	}
+
+	// 4. Routed rebuildAllowlistedChoices normalizes structured `reasoning` object/array.
+	choices, hasContent, err := rebuildAllowlistedChoices(
+		json.RawMessage(`[{"index":0,"finish_reason":"stop","message":{"role":"assistant","reasoning":{"summary":[{"summary_text":"stepA"},{"text":"stepB"}]},"content":""}}]`),
+		false,
+	)
+	if err != nil || !hasContent || len(choices) != 1 || choices[0]["message"].(map[string]any)["reasoning_content"] != "stepAstepB" {
+		t.Fatalf("structured reasoning not extracted in rebuildAllowlistedChoices: err=%v hasContent=%v choices=%#v", err, hasContent, choices)
+	}
+
+	// 5. Context overflow SSE poisons idlessDedupe, mixed trailing EOF frame on /v1/responses does not settle ok, and strict validation rejects invalid reasoning/thinking shapes.
+	ctxCalls := 0
+	var mode string
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		ctxCalls++
+		switch mode {
+		case "ctx_overflow":
+			sse := "data: {\"error\":{\"code\":\"context_exceeds_capacity\",\"message\":\"too long\"}}\n\n"
+			return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"text/event-stream"}}, sse), nil
+		case "unterminated_mixed_eof":
+			// Mixed choices + error with NO trailing newline before EOF.
+			sse := `data: {"choices":[{"delta":{"content":"x"}}],"error":{"message":"boom","code":"error_internal"}}`
+			return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"text/event-stream"}}, sse), nil
+		default:
+			return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"application/json"}}, `{"id":"c1","object":"chat.completion","created":1,"model":"llama","usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2},"choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`), nil
+		}
+	})}
+	h, store, dbPath, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(cfg *config.Config) {
+		cfg.Coordinator.BuyerURL = "http://coordinator.test"
+	}, WithHTTPClient(client))
+	key := createAccountAndKey(t, store, cfg, "acct_adv_parity")
+
+	mode = "ctx_overflow"
+	_ = postChat(t, h, key, `{"model":"llama","stream":true,"messages":[{"role":"user","content":"overflow_retry"}]}`, nil)
+	_ = postChat(t, h, key, `{"model":"llama","stream":true,"messages":[{"role":"user","content":"overflow_retry"}]}`, nil)
+	if ctxCalls != 2 {
+		t.Fatalf("context_exceeds_capacity stream should poison idlessDedupe (calls=%d want 2)", ctxCalls)
+	}
+
+	mode = "unterminated_mixed_eof"
+	rMixed := postResponses(t, h, key, `{"model":"llama","store":false,"stream":true,"input":"mixed_eof"}`, nil)
+	if !strings.Contains(rMixed.Body.String(), "response.failed") {
+		t.Fatalf("expected response.failed for unterminated mixed EOF frame, got: %s", rMixed.Body.String())
+	}
+	assertNoUsageOutcome(t, dbPath, "acct_adv_parity", "ok")
+
+	mode = "normal"
+	for _, bad := range []struct {
+		ep   string
+		body string
+	}{
+		{"responses", `{"model":"llama","store":false,"reasoning":"high","input":"hi"}`},
+		{"responses", `{"model":"llama","store":false,"reasoning":{"effort":"ultra"},"input":"hi"}`},
+		{"responses", `{"model":"llama","store":false,"text":{"unknown":1},"input":"hi"}`},
+		{"messages", `{"model":"claude","max_tokens":16,"thinking":{"type":"enabled","budget_tokens":-5},"messages":[{"role":"user","content":"hi"}]}`},
+		{"messages", `{"model":"claude","max_tokens":16,"thinking":{"type":"disabled","budget_tokens":1024},"messages":[{"role":"user","content":"hi"}]}`},
+		{"messages", `{"model":"claude","max_tokens":16,"thinking":{"type":"enabled","budget_tokens":20000},"output_config":{"effort":"low"},"messages":[{"role":"user","content":"hi"}]}`},
+	} {
+		var rec *httptest.ResponseRecorder
+		if bad.ep == "responses" {
+			rec = postResponses(t, h, key, bad.body, nil)
+		} else {
+			rec = postAnthropicMessages(t, h, key, bad.body, nil)
+		}
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("%s invalid payload %s returned status=%d want 400 body=%s", bad.ep, bad.body, rec.Code, rec.Body.String())
+		}
 	}
 }

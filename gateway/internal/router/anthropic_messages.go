@@ -91,12 +91,24 @@ func anthropicThinkingToReasoningEffort(raw json.RawMessage) (bool, string, erro
 	if len(bytes.TrimSpace(raw)) == 0 || anthropicRawIsNull(raw) {
 		return false, "", nil
 	}
+	var rawObj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &rawObj); err != nil || rawObj == nil {
+		return false, "", fmt.Errorf("thinking must be an object")
+	}
+	for k := range rawObj {
+		if k != "type" && k != "budget_tokens" && k != "display" {
+			return false, "", fmt.Errorf("thinking.%s is not supported", k)
+		}
+	}
 	var thinking struct {
 		Type         string `json:"type"`
 		BudgetTokens *int64 `json:"budget_tokens"`
 	}
 	if err := json.Unmarshal(raw, &thinking); err != nil {
 		return false, "", fmt.Errorf("thinking must be an object")
+	}
+	if thinking.BudgetTokens != nil && *thinking.BudgetTokens < 0 {
+		return false, "", fmt.Errorf("thinking.budget_tokens must be non-negative")
 	}
 	switch thinking.Type {
 	case "enabled":
@@ -105,6 +117,9 @@ func anthropicThinkingToReasoningEffort(raw json.RawMessage) (bool, string, erro
 		}
 		return true, "medium", nil
 	case "disabled":
+		if _, hasBudget := rawObj["budget_tokens"]; hasBudget && !anthropicRawIsNull(rawObj["budget_tokens"]) {
+			return false, "", fmt.Errorf("thinking.budget_tokens cannot be set when thinking is disabled")
+		}
 		return false, "none", nil
 	case "adaptive":
 		return true, "medium", nil
@@ -636,6 +651,9 @@ func anthropicApplyOutputConfig(raw map[string]json.RawMessage, chat map[string]
 				}
 				if existingEffort != "" {
 					_ = json.Unmarshal(rawThinking, &t)
+				}
+				if t.Type == "enabled" && effort != existingEffort {
+					return &anthropicMessagesTranslationError{typ: "invalid_request_error", code: "unsupported_content_shape", message: "output_config.effort conflicts with explicit thinking.type=enabled effort"}
 				}
 				if existingEffort == "" || t.Type == "adaptive" {
 					chat["reasoning_effort"] = effort
@@ -1521,10 +1539,12 @@ func (a *anthropicMessagesAdapter) handleChatStreamLine(line string) {
 		// dropped are not answers: the error ends the stream, with no
 		// end_turn message_stop after it.
 		if a.guaranteedToolSelection || code == toolCallsDroppedCode {
-			a.poisoned = true
-			poisonDedupeCapture(a.dst)
+			if a.guaranteedToolSelection || code != toolCallsDroppedCode {
+				a.poisoned = true
+				poisonDedupeCapture(a.dst)
+				a.streamOutcome = "invalid_provider_response"
+			}
 			a.emitSSE("error", map[string]any{"type": "error", "error": map[string]any{"type": typ, "message": msg, "code": code, "retryable": retryable}})
-			a.streamOutcome = "invalid_provider_response"
 			a.streamDone = true
 			a.flush()
 			return
@@ -2270,7 +2290,7 @@ func anthropicErrorTypeFromOpenAI(openAIType, code string) string {
 	switch code {
 	case "quota_exhausted", "provisional_quota_exceeded", "allowance_exhausted", "rate_limited", "routed_backend_busy", "wallet_session_rate_limited", "account_request_rate_exceeded", "account_concurrency_exceeded", "demo_concurrency_exceeded":
 		return "rate_limit_error"
-	case "no_provider_available", "routed_backend_unavailable", "provider_unavailable", "engine_unavailable":
+	case "no_provider_available", "routed_backend_unavailable", "provider_unavailable", "engine_unavailable", "overloaded_error":
 		return "overloaded_error"
 	default:
 		return "api_error"

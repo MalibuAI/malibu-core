@@ -41,16 +41,18 @@ type sanitizeErrorOptions struct {
 }
 
 var (
-	ipv4LiteralRE       = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}\b`)
-	anySchemeURLRE      = regexp.MustCompile(`(?i)\b[a-z][a-z0-9+.-]*://[^\s"'<>]+`)
-	internalHostPortRE  = regexp.MustCompile(`(?i)\b[a-z0-9-]+(?:\.[a-z0-9-]+)*(?:\.internal|\.local|\.ts\.net|\.svc|\.cluster\.local|\.lan|\.corp|\.home|\.arpa)(?::\d+)?\b`)
-	localhostRE         = regexp.MustCompile(`(?i)\blocalhost\b`)
-	hostPortRE          = regexp.MustCompile(`\b[a-zA-Z0-9][a-zA-Z0-9.-]*:[0-9]{2,5}\b`)
-	bearerSecretRE      = regexp.MustCompile(`(?i)\b(?:bearer|basic)\s+(?:[a-zA-Z0-9._+/=-]{10,}|[^\s]*[0-9._+/=-][^\s]*)`)
-	prefixedKeySecretRE = regexp.MustCompile(`\b(?:sk|rk|pk|mp|mps|ghp|gho|ghu|ghs|ghr|xoxb|xoxp|AKIA|AIza)[_-]?[a-zA-Z0-9_-]{8,}\b`)
-	jwtTokenRE          = regexp.MustCompile(`\beyJ[a-zA-Z0-9_-]{8,}\.[a-zA-Z0-9_-]{4,}`)
-	errorCodeSlugRE     = regexp.MustCompile(`^[a-z0-9_]{1,64}$`)
-	errorParamSlugRE    = regexp.MustCompile(`^[a-zA-Z0-9_.\[\]-]{1,64}$`)
+	ipv4LiteralRE        = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}\b`)
+	anySchemeURLRE       = regexp.MustCompile(`(?i)[a-z][a-z0-9+.-]*://[^\s"'<>]+`)
+	protocolRelativeRE   = regexp.MustCompile(`(?i)(?:^|[\s"'(\[=])//[a-z0-9.-]+\.[a-z]{2,}(?:[/:?#]|$)`)
+	internalHostPortRE   = regexp.MustCompile(`(?i)\b[a-z0-9-]+(?:\.[a-z0-9-]+)*(?:\.internal|\.local|\.ts\.net|\.svc|\.cluster\.local|\.lan|\.corp|\.home|\.arpa)(?::\d+)?\b`)
+	localhostRE          = regexp.MustCompile(`(?i)\blocalhost\b`)
+	hostPortRE           = regexp.MustCompile(`\b[a-zA-Z0-9][a-zA-Z0-9.-]*:[0-9]{2,5}\b`)
+	bearerSecretRE       = regexp.MustCompile(`(?i)\b(?:bearer|basic)\s+(?:[a-zA-Z0-9._+/=-]{10,}|[^\s]*[0-9._+/=-][^\s]*)`)
+	prefixedKeySecretRE  = regexp.MustCompile(`\b(?:sk|rk|pk|mp|mps|ghp|gho|ghu|ghs|ghr|xoxb|xoxp|AKIA|AIza)[_-]?[a-zA-Z0-9_-]{8,}\b`)
+	jwtTokenRE           = regexp.MustCompile(`\beyJ[a-zA-Z0-9_-]{8,}\.[a-zA-Z0-9_-]{4,}`)
+	errorCodeSlugRE      = regexp.MustCompile(`^[a-z0-9_]{1,64}$`)
+	errorParamSlugRE     = regexp.MustCompile(`^[a-zA-Z0-9_.\[\]/-]{1,64}$`)
+	canonicalRequestIDRE = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
 )
 
 // coordinatorPassthroughCodes lists canonical coordinator and gateway error
@@ -307,6 +309,57 @@ func copySanitizedErrorHeaders(dst, src http.Header, allowReceipt bool) {
 	}
 }
 
+// sanitizedNonRetryableCodes tracks coordinator/protocol permanent codes whose
+// sanitized responses must always report retryable=false regardless of upstream hints.
+var sanitizedNonRetryableCodes = map[string]bool{
+	"model_not_found":                         true,
+	"model_not_supported":                     true,
+	"model_version_floor_unmet":               true,
+	"context_exceeds_capacity":                true,
+	"error_context_exceeded":                  true,
+	"tool_calls_dropped":                      true,
+	"tool_selection_validation_failed":        true,
+	"malformed_tool_call":                     true,
+	"malformed_tool_call_final_json":          true,
+	"malformed_json_response":                 true,
+	"json_schema_validation_failed":           true,
+	"json_schema_missing_name":                true,
+	"json_schema_missing_schema":              true,
+	"json_schema_invalid_name":                true,
+	"unsupported_parameter":                   true,
+	"unsupported_tool_type":                   true,
+	"unsupported_tool_choice":                 true,
+	"unsupported_tool_schema":                 true,
+	"tools_unsupported_for_model":             true,
+	"unsupported_modelID_for_multi_turn":      true,
+	"tool_result_too_large":                   true,
+	"tool_results_aggregate_too_large":        true,
+	"tool_call_arguments_too_large":           true,
+	"tool_call_arguments_aggregate_too_large": true,
+	"messages_too_long":                       true,
+	"too_many_tool_calls":                     true,
+	"invalid_tool_call_id":                    true,
+	"tool_call_id_not_found":                  true,
+	"duplicate_tool_call_id":                  true,
+	"tool_call_result_out_of_order":           true,
+	"invalid_payload":                         true,
+	"invalid_image_input":                     true,
+	"image_input_too_large":                   true,
+	"request_body_too_large":                  true,
+	"byte_cap_exceeded":                       true,
+	"response_byte_cap_exceeded":              true,
+	"idempotency_key_replayed":                true,
+	"idempotency_key_body_mismatch":           true,
+	"idempotency_conflict":                    true,
+	"idempotency_key_reused":                  true,
+	"routed_hold_not_found":                   true,
+	"pool_selection_invalid":                  true,
+	"pool_manifest_mismatch":                  true,
+	"invalid_engine_selection":                true,
+	"invalid_ehbp_encapsulated_key":           true,
+	"invalid_ehbp_family":                     true,
+}
+
 func isCanonicalErrorCode(code string, trustGatewayCodes bool) bool {
 	if code == "" {
 		return false
@@ -321,7 +374,7 @@ func isCanonicalErrorCode(code string, trustGatewayCodes bool) bool {
 }
 
 func resolveSanitizedRetryable(code string, candidate *bool) bool {
-	if gatewayPermanentCodes[code] {
+	if gatewayPermanentCodes[code] || sanitizedNonRetryableCodes[code] {
 		return false
 	}
 	if candidate != nil {
@@ -397,10 +450,10 @@ func containsIPAddressLiteral(s string) bool {
 		return true
 	}
 	fields := strings.FieldsFunc(s, func(r rune) bool {
-		return unicode.IsSpace(r) || r == ',' || r == ';' || r == '(' || r == ')' || r == '<' || r == '>' || r == '"' || r == '\''
+		return !(r == ':' || r == '.' || r == '%' || (r >= '0' && r <= '9') || (r >= 'a' && r <= 'f') || (r >= 'A' && r <= 'F'))
 	})
 	for _, tok := range fields {
-		cand := strings.Trim(tok, ".?![]")
+		cand := strings.Trim(tok, ".")
 		if cand == "" {
 			continue
 		}
@@ -410,14 +463,12 @@ func containsIPAddressLiteral(s string) bool {
 		if _, err := netip.ParseAddr(cand); err == nil {
 			return true
 		}
-		// Handle [ipv6]:port tokens by splitting at the closing bracket.
-		if strings.HasPrefix(tok, "[") {
-			if closeIdx := strings.IndexByte(tok, ']'); closeIdx > 1 {
-				inner := tok[1:closeIdx]
-				if pct := strings.IndexByte(inner, '%'); pct >= 0 {
-					inner = inner[:pct]
-				}
-				if _, err := netip.ParseAddr(inner); err == nil {
+		// Check substrings after ':' so glued forms like a:2001:db8::1 or :fe80::1
+		// are isolated and parsed.
+		for i := 0; i < len(cand); i++ {
+			if cand[i] == ':' && i+1 < len(cand) {
+				sub := cand[i+1:]
+				if _, err := netip.ParseAddr(sub); err == nil {
 					return true
 				}
 			}
@@ -469,13 +520,20 @@ func isSafeUpstreamErrorMessage(msg string) bool {
 		localhostRE.MatchString(trimmed) ||
 		internalHostPortRE.MatchString(trimmed) ||
 		hostPortRE.MatchString(trimmed) ||
+		protocolRelativeRE.MatchString(trimmed) ||
 		bearerSecretRE.MatchString(trimmed) ||
 		prefixedKeySecretRE.MatchString(trimmed) ||
 		jwtTokenRE.MatchString(trimmed) {
 		return false
 	}
-	for _, rawURL := range anySchemeURLRE.FindAllString(trimmed, -1) {
-		if !isAllowedMalibuURL(rawURL) {
+	for _, idx := range anySchemeURLRE.FindAllStringIndex(trimmed, -1) {
+		if idx[0] > 0 {
+			prev := trimmed[idx[0]-1]
+			if prev == '_' || (prev >= 'a' && prev <= 'z') || (prev >= 'A' && prev <= 'Z') || (prev >= '0' && prev <= '9') {
+				return false
+			}
+		}
+		if !isAllowedMalibuURL(trimmed[idx[0]:idx[1]]) {
 			return false
 		}
 	}
@@ -490,6 +548,15 @@ func sanitizeErrorParam(param any) any {
 	trimmed := strings.TrimSpace(s)
 	if trimmed == "" || !errorParamSlugRE.MatchString(trimmed) {
 		return nil
+	}
+	if strings.Contains(trimmed, "..") || strings.Contains(trimmed, "//") {
+		return nil
+	}
+	lower := strings.ToLower(trimmed)
+	for _, prefix := range []string{"/opt", "/var", "/etc", "/usr", "/home", "/users", "/tmp", "/private", "/volumes", "/srv", "/root", "/app"} {
+		if lower == prefix || strings.HasPrefix(lower, prefix+"/") {
+			return nil
+		}
 	}
 	return trimmed
 }
@@ -673,11 +740,26 @@ func sanitizeErrorEnvelopeWithOptions(status int, body []byte, opts sanitizeErro
 	return outStatus, append(encoded, '\n')
 }
 
+func isAllowedStreamErrorCode(code string) bool {
+	if code == "" {
+		return false
+	}
+	if coordinatorPassthroughCodes[code] {
+		return true
+	}
+	switch code {
+	case "request_timeout", "privacy_class_unconfirmed", "stream_malformed", "upstream_provider_error", "provider_timeout", "context_length_exceeded", "invalid_request":
+		return true
+	default:
+		return false
+	}
+}
+
 // sanitizeStreamErrorFields normalizes mid-stream error frame fields so raw
-// upstream codes and error details are never echoed in SSE error events.
+// upstream codes, gateway auth/admin codes, and error details are never echoed.
 func sanitizeStreamErrorFields(rawCode, rawType, rawMessage string, retryableOverride *bool) (safeCode, safeType, safeMsg string, retryable bool) {
 	code := strings.TrimSpace(rawCode)
-	if !errorCodeSlugRE.MatchString(code) || !isCanonicalErrorCode(code, true) {
+	if !errorCodeSlugRE.MatchString(code) || !isAllowedStreamErrorCode(code) {
 		safeCode = "upstream_provider_error"
 		safeType = "api_error"
 		safeMsg = "Upstream provider failed"
@@ -693,6 +775,76 @@ func sanitizeStreamErrorFields(rawCode, rawType, rawMessage string, retryableOve
 	}
 	retryable = resolveSanitizedRetryable(safeCode, retryableOverride)
 	return safeCode, safeType, safeMsg, retryable
+}
+
+// isCleanCanonicalSPEC019SSEFrame validates that a SPEC-019 pass-through SSE
+// error frame carries only canonical keys and safe values before forwarding verbatim.
+func isCleanCanonicalSPEC019SSEFrame(data, terminalCode string) bool {
+	if !isPassThroughTerminalSSEErrorCode(terminalCode) {
+		return false
+	}
+	var top map[string]json.RawMessage
+	if json.Unmarshal([]byte(data), &top) != nil || len(top) != 1 {
+		return false
+	}
+	errRaw, ok := top["error"]
+	if !ok {
+		return false
+	}
+	var errObj map[string]any
+	if json.Unmarshal(errRaw, &errObj) != nil || len(errObj) == 0 {
+		return false
+	}
+	allowedKeys := map[string]bool{
+		"message": true, "type": true, "param": true, "code": true,
+		"retryable": true, "request_id": true, "inference_ran": true,
+		"settlement_ran": true, "reason": true, "macprovider": true,
+	}
+	for k := range errObj {
+		if !allowedKeys[k] {
+			return false
+		}
+	}
+	if c, _ := errObj["code"].(string); strings.TrimSpace(c) != terminalCode {
+		return false
+	}
+	if t, hasType := errObj["type"]; hasType && t != nil {
+		ts, ok := t.(string)
+		if !ok || !canonicalBuyerErrorTypes[strings.TrimSpace(ts)] {
+			return false
+		}
+	}
+	if p, hasParam := errObj["param"]; hasParam && p != nil {
+		if sanitizeErrorParam(p) == nil {
+			return false
+		}
+	}
+	if rid, hasRID := errObj["request_id"]; hasRID && rid != nil {
+		rids, ok := rid.(string)
+		if !ok || !canonicalRequestIDRE.MatchString(strings.TrimSpace(rids)) {
+			return false
+		}
+	}
+	if m, hasMsg := errObj["message"]; hasMsg && m != nil {
+		ms, ok := m.(string)
+		if !ok || (strings.TrimSpace(ms) != "" && !isSafeUpstreamErrorMessage(ms)) {
+			return false
+		}
+	}
+	for _, bk := range []string{"retryable", "inference_ran", "settlement_ran"} {
+		if b, hasB := errObj[bk]; hasB && b != nil {
+			if _, ok := b.(bool); !ok {
+				return false
+			}
+		}
+	}
+	if reason, hasReason := errObj["reason"]; hasReason && reason != nil {
+		rs, ok := reason.(string)
+		if !ok || !errorCodeSlugRE.MatchString(rs) {
+			return false
+		}
+	}
+	return true
 }
 
 // sanitizeChatSSEErrorLine sanitizes a pass-through SSE `data: {...}` error

@@ -2195,18 +2195,29 @@ func (s *Server) dispatchRoutedChat(
 			adapter.setFallbackStreamUsage(promptBound, effectiveMaxTokens)
 		}
 	}
-	_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	_, doneErr := io.WriteString(w, "data: [DONE]\n\n")
 	if flusher != nil {
 		flusher.Flush()
 	}
+	streamFailed := doneErr != nil
+	streamOutcome := "invalid_provider_response"
 	if adapter := anthropicMessagesAdapterFromContext(r.Context()); adapter != nil && adapter.hasStreamInvalid() {
+		streamFailed = true
+	}
+	if adapter := responsesAdapterFromContext(r.Context()); adapter != nil && (adapter.writeErr != nil || adapter.streamOutcome != "" && adapter.streamOutcome != "ok") {
+		streamFailed = true
+		if adapter.streamOutcome != "" {
+			streamOutcome = adapter.streamOutcome
+		}
+	}
+	if streamFailed {
 		s.routerBackend.recordFailure(endpoint, s.now().UTC())
 		if sawUsage {
-			closeHold(pTok, cTok, false, "invalid_provider_response")
-			demand.markRoutedStreamError(pTok, cTok, "invalid_provider_response")
+			closeHold(pTok, cTok, false, streamOutcome)
+			demand.markRoutedStreamError(pTok, cTok, streamOutcome)
 		} else {
-			closeHold(promptBound, effectiveMaxTokens, true, "invalid_provider_response")
-			demand.markRoutedStreamError(promptBound, effectiveMaxTokens, "invalid_provider_response")
+			closeHold(promptBound, effectiveMaxTokens, true, streamOutcome)
+			demand.markRoutedStreamError(promptBound, effectiveMaxTokens, streamOutcome)
 		}
 		return true
 	}
@@ -2462,9 +2473,16 @@ func rebuildAllowlistedChoices(raw json.RawMessage, streaming bool) ([]map[strin
 			cleanMsg := make(map[string]any, 5)
 			copyStringOrNullJSON(m, cleanMsg, "role", "content", "reasoning_content", "refusal")
 			if _, hasRC := cleanMsg["reasoning_content"]; !hasRC || cleanMsg["reasoning_content"] == "" || cleanMsg["reasoning_content"] == nil {
-				if rawReasoning, ok := m["reasoning"]; ok && !bytes.Equal(bytes.TrimSpace(rawReasoning), []byte("null")) {
-					var reasoningStr string
-					if json.Unmarshal(rawReasoning, &reasoningStr) == nil && reasoningStr != "" {
+				if rawRC, ok := m["reasoning_content"]; ok {
+					if reasoningStr := extractReasoningText(rawRC); reasoningStr != "" {
+						cleanMsg["reasoning_content"] = reasoningStr
+						hasContent = true
+					}
+				}
+			}
+			if _, hasRC := cleanMsg["reasoning_content"]; !hasRC || cleanMsg["reasoning_content"] == "" || cleanMsg["reasoning_content"] == nil {
+				if rawReasoning, ok := m["reasoning"]; ok {
+					if reasoningStr := extractReasoningText(rawReasoning); reasoningStr != "" {
 						cleanMsg["reasoning_content"] = reasoningStr
 						hasContent = true
 					}

@@ -1897,7 +1897,10 @@ func (s *Server) forwardStreamingChat(w http.ResponseWriter, r *http.Request, re
 				cleanLengthTerminalFrame := sseErrorDeliveredClean(w, terminalCode)
 				if isPassThroughTerminalSSEErrorCode(terminalCode) && !cleanLengthTerminalFrame {
 					terminalStructuredErrorCode = terminalCode
-					sanitizedLine := sanitizeChatSSEErrorLine(data, terminalCode)
+					sanitizedLine := line
+					if !isCleanCanonicalSPEC019SSEFrame(data, terminalCode) {
+						sanitizedLine = sanitizeChatSSEErrorLine(data, terminalCode)
+					}
 					if terminalCode == toolCallsDroppedCode {
 						// SPEC-018 §3.1.1: a billed terminal. Its usage came in
 						// the chunk before it. It is the turn's delivered,
@@ -1932,7 +1935,7 @@ func (s *Server) forwardStreamingChat(w http.ResponseWriter, r *http.Request, re
 				}
 				anthropicTerminalFrame := false
 				if adapter := anthropicMessagesAdapterFromContext(r.Context()); adapter != nil && adapter.stream {
-					anthropicTerminalFrame = terminalCode != ""
+					anthropicTerminalFrame = isPassThroughTerminalSSEErrorCode(terminalCode) || gatewayCleanLengthTruncationTerminalCode(terminalCode)
 					if gatewayCleanLengthTruncationTerminalCode(terminalCode) {
 						adapter.setFallbackStreamUsage(promptEstimate, cleanLengthFallbackCompletion(0))
 					}
@@ -2047,8 +2050,9 @@ func (s *Server) forwardStreamingChat(w http.ResponseWriter, r *http.Request, re
 					// code. Rewriting provider_error to stream_malformed hid
 					// the real failure. Settlement is unchanged.
 					if terminalCode == "context_length_exceeded" || terminalCode == "context_exceeds_capacity" {
+						poisonDedupeCapture(w)
 						_, normalized := clientContextOverflow(http.StatusBadRequest, []byte(data))
-						_, _ = fmt.Fprintf(w, "data: %s\n\n", normalized)
+						_, _ = fmt.Fprintf(w, "data: %s\n\ndata: [DONE]\n\n", normalized)
 					} else if code, errType, message, ok := coordinatorStreamTerminalError(terminalCode); ok {
 						writeSSEErrorWithReason(w, message, errType, code, terminalSSEErrorReason(data))
 					} else {
@@ -2436,12 +2440,18 @@ func (s *Server) forwardStreamingChat(w http.ResponseWriter, r *http.Request, re
 		if adapter := anthropicMessagesAdapterFromContext(r.Context()); adapter != nil && adapter.stream {
 			outcome = adapter.settlementOutcome(outcome)
 		}
+		if adapter := responsesAdapterFromContext(r.Context()); adapter != nil && adapter.stream {
+			outcome = adapter.settlementOutcome(outcome)
+		}
 		settleReported(outcome)
 		return
 	}
 	completion := gatewaySerializedEstimatedCompletion()
 	outcome := "ok"
 	if adapter := anthropicMessagesAdapterFromContext(r.Context()); adapter != nil && adapter.stream {
+		outcome = adapter.settlementOutcome(outcome)
+	}
+	if adapter := responsesAdapterFromContext(r.Context()); adapter != nil && adapter.stream {
 		outcome = adapter.settlementOutcome(outcome)
 	}
 	if estimateTokensFromBytes(maxInt64(emitted, serializedEmitted)) > maxStreamingCompletionTokens(maxTokens) {

@@ -110,20 +110,15 @@ base_url = https://api.malibu.tech/v1
 api_key = <mp_* key>
 ```
 
-Experimental Anthropic Messages compatibility can be enabled locally with:
+Anthropic Messages (`POST /v1/messages`) and OpenAI Responses (`POST /v1/responses`) compatibility endpoints are enabled by default and can be toggled in config:
 
 ```yaml
 features:
   anthropic_messages_enabled: true
+  responses_api_enabled: true
 ```
 
-When enabled, `POST /v1/messages` accepts supported text and client-tool
-Anthropic Messages requests, translates them into the existing
-`/v1/chat/completions` gateway path, and translates the response back into the
-Anthropic Message/SSE shape. It is a compatibility facade, not a separate
-settlement path. Unsupported Anthropic features such as images, documents,
-server tools, beta headers, thinking, and `top_k` are rejected before provider
-dispatch.
+When enabled, `POST /v1/messages` and `POST /v1/responses` translate supported text, client tools, reasoning/thinking blocks, and structured outputs (`output_config`/`output_format` and `text.format`) into the gateway `/v1/chat/completions` pipeline and translate responses/SSE streams and canonical error envelopes back into each API shape. Both share the same billing and settlement path rather than introducing a separate settlement ledger. Unsupported Anthropic features such as images, documents, server tools, unsupported beta headers, and `top_k` are rejected before provider dispatch.
 
 SPEC-015 receipt compatibility live checks are opt-in because they require a running provider, coordinator, gateway, and valid API key. Run these from the repo root:
 

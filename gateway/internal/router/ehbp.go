@@ -922,7 +922,7 @@ func (s *Server) handleEHBPCoordinatorRequest(
 	s.noteAllowanceResponse(r, &subject, resp)
 
 	if resp.StatusCode == http.StatusUnprocessableEntity {
-		rawProblem, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		rawProblem, _ := readLimitedBody(resp.Body, maxUpstreamResponseBodyBytes)
 		if isEHBPKeyConfigProblem(resp.Header.Get("Content-Type"), rawProblem) {
 			_ = s.refundWalletAwareReservation(subject, requestID(r))
 			demand.markGatewayFailure(http.StatusUnprocessableEntity, "ehbp_key_mismatch")
@@ -935,14 +935,7 @@ func (s *Server) handleEHBPCoordinatorRequest(
 		} else {
 			_ = s.settleBeforeResponseWithFinality(w, r, subject, promptEstimate, 0, reservationTokens, "gateway_estimated", "upstream_error", coordinatorNonStreamingSettlementFinality(resp, s.settlementFinalityBinding(r, subject)), resp.Header, false)
 		}
-		demand.markGatewayFailure(resp.StatusCode, openAIErrorCode(rawProblem))
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(resp.StatusCode)
-		if len(rawProblem) > 0 {
-			_, _ = w.Write(rawProblem)
-		} else {
-			_, _ = w.Write([]byte(`{"error":{"type":"invalid_request_error","code":"upstream_error","message":"EHBP upstream rejected request"}}`))
-		}
+		s.writeSanitizedEHBPCoordinatorError(w, r, resp, rawProblem, demand)
 		return
 	}
 	if resp.StatusCode != http.StatusOK {
@@ -953,14 +946,7 @@ func (s *Server) handleEHBPCoordinatorRequest(
 		} else {
 			_ = s.settleBeforeResponseWithFinality(w, r, subject, promptEstimate, 0, reservationTokens, "gateway_estimated", "upstream_error", coordinatorNonStreamingSettlementFinality(resp, s.settlementFinalityBinding(r, subject)), resp.Header, false)
 		}
-		demand.markGatewayFailure(resp.StatusCode, openAIErrorCode(errBody))
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(resp.StatusCode)
-		if len(errBody) > 0 {
-			_, _ = w.Write(errBody)
-		} else {
-			_, _ = w.Write([]byte(`{"error":{"type":"api_error","code":"upstream_error","message":"EHBP upstream request failed"}}`))
-		}
+		s.writeSanitizedEHBPCoordinatorError(w, r, resp, errBody, demand)
 		return
 	}
 
@@ -1049,17 +1035,38 @@ func isEHBPKeyConfigProblem(contentType string, raw []byte) bool {
 	return strings.TrimSpace(problem.Type) == ehbp.KeyConfigProblemType
 }
 
+func (s *Server) writeSanitizedEHBPCoordinatorError(w http.ResponseWriter, r *http.Request, resp *http.Response, rawBody []byte, demand *demandTelemetryState) {
+	copySanitizedErrorHeaders(w.Header(), resp.Header, false)
+	w.Header().Set("X-Request-ID", requestID(r))
+	outStatus, outBody := sanitizeUpstreamErrorResponse(resp.StatusCode, rawBody, true, false)
+	code := openAIErrorCode(outBody)
+	retryable := coordinatorErrorRetryable(outStatus, outBody)
+	demand.markGatewayFailure(outStatus, code)
+	if family, ok := ehbpEndpointFamily(r.Context(), r); ok && family == "messages" {
+		errStatus, errType, errCode, errMsg, errRetryable := anthropicErrorFromUpstream(outStatus, outBody)
+		writeAnthropicMessagesError(w, errStatus, errType, errCode, errMsg, errRetryable)
+		return
+	}
+	setGatewayRetryAfter(w, outStatus, code, retryable)
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(outStatus)
+	_, _ = w.Write(outBody)
+}
+
 func relayEHBPProblemJSONBytes(w http.ResponseWriter, raw []byte) {
+	title := "ehbp key configuration mismatch"
+	var problem struct {
+		Title string `json:"title"`
+	}
+	if json.Unmarshal(raw, &problem) == nil && isSafeUpstreamErrorMessage(problem.Title) {
+		title = strings.TrimSpace(problem.Title)
+	}
 	w.Header().Set("Content-Type", ehbp.ProblemJSONMediaType)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(http.StatusUnprocessableEntity)
-	if len(bytes.TrimSpace(raw)) > 0 {
-		_, _ = w.Write(raw)
-		return
-	}
 	_ = json.NewEncoder(w).Encode(map[string]string{
 		"type":  ehbp.KeyConfigProblemType,
-		"title": "ehbp key configuration mismatch",
+		"title": title,
 	})
 }
 

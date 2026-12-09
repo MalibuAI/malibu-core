@@ -597,6 +597,9 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 				if adapter != nil {
 					adapter.finish()
 				}
+				if amAdapter := anthropicMessagesAdapterFromContext(r.Context()); amAdapter != nil && amAdapter.poisoned {
+					sw.poisoned = true
+				}
 				// Publish is gated on a buyer-visible 2xx, not on settlement
 				// finality: a SPEC-022 hold is still a delivered answer, and
 				// a retry of it must not re-run inference. A buyer who
@@ -1481,7 +1484,7 @@ func (s *Server) forwardStreamingChat(w http.ResponseWriter, r *http.Request, re
 		s.passThroughNoProviderCoordinatorError(w, r, resp, subject, body, promptEstimate, maxUsageTokens, retryExhausted, reservationWindow)
 	}
 	if resp.StatusCode == http.StatusServiceUnavailable {
-		body, _ := io.ReadAll(resp.Body)
+		body, _ := readLimitedBody(resp.Body, maxUpstreamResponseBodyBytes)
 		if coordinatorTier2PolicyError(resp.StatusCode, body) {
 			passNoProvider(body)
 			return
@@ -1502,11 +1505,11 @@ func (s *Server) forwardStreamingChat(w http.ResponseWriter, r *http.Request, re
 		// verbatim so the buyer sees a clean 404 instead of an opaque 502.
 		// See forwardNonStreamingChat for the matching non-stream branch.
 		if resp.StatusCode == http.StatusNotFound {
-			body, _ := io.ReadAll(resp.Body)
+			body, _ := readLimitedBody(resp.Body, maxUpstreamResponseBodyBytes)
 			passNoProvider(body)
 			return
 		}
-		body, _ := io.ReadAll(resp.Body)
+		body, _ := readLimitedBody(resp.Body, maxUpstreamResponseBodyBytes)
 		if isCoordCapacityShed429(resp.StatusCode, body) {
 			passNoProvider(body)
 			return
@@ -1894,6 +1897,7 @@ func (s *Server) forwardStreamingChat(w http.ResponseWriter, r *http.Request, re
 				cleanLengthTerminalFrame := sseErrorDeliveredClean(w, terminalCode)
 				if isPassThroughTerminalSSEErrorCode(terminalCode) && !cleanLengthTerminalFrame {
 					terminalStructuredErrorCode = terminalCode
+					sanitizedLine := sanitizeChatSSEErrorLine(data, terminalCode)
 					if terminalCode == toolCallsDroppedCode {
 						// SPEC-018 §3.1.1: a billed terminal. Its usage came in
 						// the chunk before it. It is the turn's delivered,
@@ -1901,7 +1905,7 @@ func (s *Server) forwardStreamingChat(w http.ResponseWriter, r *http.Request, re
 						// id-less retry replays it instead of running and
 						// billing the turn again (N2). A failed write still
 						// poisons the capture (statusWriter.Write).
-						if _, err := w.Write(line); err != nil {
+						if _, err := w.Write(sanitizedLine); err != nil {
 							slog.Warn("streaming buyer write failed", "request_id", requestID(r), "error", err)
 							finishTerminalStructuredError()
 							return false
@@ -1916,7 +1920,7 @@ func (s *Server) forwardStreamingChat(w http.ResponseWriter, r *http.Request, re
 					// would replay a stale provider error to a retry that
 					// deserves a fresh dispatch.
 					poisonDedupeCapture(w)
-					if _, err := w.Write(line); err != nil {
+					if _, err := w.Write(sanitizedLine); err != nil {
 						slog.Warn("streaming buyer write failed", "request_id", requestID(r), "error", err)
 						refundTerminalStructuredError()
 						return false
@@ -2805,6 +2809,7 @@ func (s *Server) passThroughBilledToolCallsDropped(w http.ResponseWriter, r *htt
 	prompt, completion, source := promptEstimate, int64(0), "gateway_estimated"
 	if usage, ok, err := usageFromJSON(body, maxUsageTokens, maxTokens); ok && err == nil {
 		usage = relayBlindBoundSettlementUsage(r, usage)
+		body = usageBodyWithTokenUsage(body, usage)
 		prompt, completion, source = usage.PromptTokens, usage.CompletionTokens, "provider_reported"
 		if demand := demandTelemetryFromContext(r.Context()); demand != nil {
 			demand.setTokenUsage(usage)
@@ -4370,10 +4375,11 @@ func streamingChoicesDeltaBytes(choices []streamingChoiceFrame, parsed bool) (in
 // progress and hold a slot to the stream ceiling (audit R2, code+security).
 func generatedDeltaStringBytes(raw json.RawMessage) (int64, bool) {
 	var delta struct {
-		Content          *string `json:"content"`
-		ReasoningContent *string `json:"reasoning_content"`
-		Refusal          *string `json:"refusal"`
-		Text             *string `json:"text"`
+		Content          *string         `json:"content"`
+		ReasoningContent *string         `json:"reasoning_content"`
+		Reasoning        json.RawMessage `json:"reasoning"`
+		Refusal          *string         `json:"refusal"`
+		Text             *string         `json:"text"`
 		FunctionCall     *struct {
 			Arguments *string `json:"arguments"`
 		} `json:"function_call"`
@@ -4393,6 +4399,9 @@ func generatedDeltaStringBytes(raw json.RawMessage) (int64, bool) {
 		if s != nil {
 			n += int64(len(*s))
 		}
+	}
+	if rText := extractReasoningText(delta.Reasoning); rText != "" {
+		n += int64(len(rText))
 	}
 	if delta.FunctionCall != nil && delta.FunctionCall.Arguments != nil {
 		n += int64(len(*delta.FunctionCall.Arguments))

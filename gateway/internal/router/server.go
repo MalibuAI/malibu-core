@@ -2321,7 +2321,7 @@ var gatewayPermanentCodes = map[string]bool{
 	"oauth_callback_not_allowed": true, "oauth_action_unknown": true,
 	"oauth_return_to_not_allowed": true, "oauth_state_invalid": true,
 	"oauth_scope_forbidden": true, "invalid_handoff": true, "api_key_not_found": true,
-	"invalid_request_body": true, "request_too_large": true, "invalid_request": true,
+	"invalid_request_body": true, "request_too_large": true, "invalid_request": true, "invalid_tools": true,
 	"ehbp_disabled": true, "invalid_ehbp_encapsulated_key": true, "invalid_ehbp_family": true,
 	"privacy_mode_ehbp_unsupported": true, "ehbp_pool_unsupported": true,
 	"routed_model_demo_unsupported": true,

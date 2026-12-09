@@ -78,6 +78,7 @@ type responsesAdapter struct {
 	captureCap   int
 	capture      []byte
 	overflowed   bool
+	poisoned     bool
 
 	streamThinkFilter
 }
@@ -275,8 +276,15 @@ func (a *responsesAdapter) finish() {
 }
 
 func (a *responsesAdapter) writeSanitizedError(status int) {
-	outStatus, outBody := sanitizeUpstreamErrorResponse(status, a.body.Bytes(), true, true)
+	outStatus, outBody := sanitizeErrorEnvelopeWithOptions(status, a.body.Bytes(), sanitizeErrorOptions{
+		AllowCoordExtras:      true,
+		AllowUsage:            true,
+		TrustGatewayCodes:     true,
+		RemapAuthToBadGateway: false,
+		PreserveAdapterFields: true,
+	})
 	a.dst.Header().Del("Content-Length")
+	setRetryAfterFromSanitizedError(a.dst, outStatus, outBody)
 	a.dst.Header().Set("Content-Type", "application/json")
 	a.dst.WriteHeader(outStatus)
 	_, _ = a.writeFinalBytes(outBody)
@@ -802,28 +810,69 @@ func responsesTextConfigToChatResponseFormat(raw json.RawMessage) (any, json.Raw
 	if text.Format == nil {
 		return format, nil, nil
 	}
-	typ, _ := text.Format["type"].(string)
+	var typ string
+	if rawType, ok := text.Format["type"]; ok && rawType != nil {
+		s, ok := rawType.(string)
+		if !ok {
+			return nil, nil, &responsesTranslationError{code: "invalid_request", param: "text.format.type", message: "text.format.type must be a string"}
+		}
+		typ = s
+	}
 	switch typ {
 	case "", "text":
+		for k := range text.Format {
+			if k != "type" {
+				return nil, nil, &responsesTranslationError{code: "unsupported_parameter", param: "text.format." + k, message: fmt.Sprintf("text.format.%s is not supported", k)}
+			}
+		}
 		return map[string]any{"type": "text"}, nil, nil
 	case "json_object":
+		for k := range text.Format {
+			if k != "type" {
+				return nil, nil, &responsesTranslationError{code: "unsupported_parameter", param: "text.format." + k, message: fmt.Sprintf("text.format.%s is not supported for json_object", k)}
+			}
+		}
 		chat, err := json.Marshal(map[string]any{"type": "json_object"})
 		if err != nil {
 			return nil, nil, &responsesTranslationError{code: "invalid_request", param: "text.format", message: "Could not encode text.format"}
 		}
 		return cloneMap(text.Format), chat, nil
 	case "json_schema":
-		jsonSchema := map[string]any{}
-		for _, key := range []string{"name", "description", "schema", "strict"} {
-			if value, ok := text.Format[key]; ok {
-				jsonSchema[key] = value
+		allowedKeys := map[string]bool{
+			"type": true, "name": true, "description": true, "schema": true, "strict": true,
+		}
+		for k := range text.Format {
+			if !allowedKeys[k] {
+				return nil, nil, &responsesTranslationError{code: "unsupported_parameter", param: "text.format." + k, message: fmt.Sprintf("text.format.%s is not supported", k)}
 			}
 		}
-		if _, ok := jsonSchema["name"]; !ok {
-			return nil, nil, &responsesTranslationError{code: "invalid_request", param: "text.format.name", message: "text.format.name is required for json_schema"}
+		nameVal, hasName := text.Format["name"]
+		name, ok := nameVal.(string)
+		if !hasName || !ok || strings.TrimSpace(name) == "" {
+			return nil, nil, &responsesTranslationError{code: "invalid_request", param: "text.format.name", message: "text.format.name is required and must be a non-empty string"}
 		}
-		if _, ok := jsonSchema["schema"]; !ok {
-			return nil, nil, &responsesTranslationError{code: "invalid_request", param: "text.format.schema", message: "text.format.schema is required for json_schema"}
+		schemaVal, hasSchema := text.Format["schema"]
+		schema, ok := schemaVal.(map[string]any)
+		if !hasSchema || !ok || schema == nil {
+			return nil, nil, &responsesTranslationError{code: "invalid_request", param: "text.format.schema", message: "text.format.schema is required and must be an object"}
+		}
+		jsonSchema := map[string]any{
+			"name":   name,
+			"schema": schema,
+		}
+		if descVal, ok := text.Format["description"]; ok && descVal != nil {
+			desc, ok := descVal.(string)
+			if !ok {
+				return nil, nil, &responsesTranslationError{code: "invalid_request", param: "text.format.description", message: "text.format.description must be a string"}
+			}
+			jsonSchema["description"] = desc
+		}
+		if strictVal, ok := text.Format["strict"]; ok && strictVal != nil {
+			strict, ok := strictVal.(bool)
+			if !ok {
+				return nil, nil, &responsesTranslationError{code: "invalid_request", param: "text.format.strict", message: "text.format.strict must be a boolean"}
+			}
+			jsonSchema["strict"] = strict
 		}
 		chat, err := json.Marshal(map[string]any{"type": "json_schema", "json_schema": jsonSchema})
 		if err != nil {
@@ -1141,11 +1190,11 @@ func (a *responsesAdapter) translateNonStreamingResponse(body []byte) ([]byte, e
 		return nil, fmt.Errorf("missing assistant message")
 	}
 	var msg struct {
-		Role             string  `json:"role"`
-		Content          any     `json:"content"`
-		ReasoningContent string  `json:"reasoning_content"`
-		Reasoning        string  `json:"reasoning"`
-		Refusal          *string `json:"refusal"`
+		Role             string          `json:"role"`
+		Content          any             `json:"content"`
+		ReasoningContent json.RawMessage `json:"reasoning_content"`
+		Reasoning        json.RawMessage `json:"reasoning"`
+		Refusal          *string         `json:"refusal"`
 		FunctionCall     *struct {
 			Name      string `json:"name"`
 			Arguments string `json:"arguments"`
@@ -1166,10 +1215,7 @@ func (a *responsesAdapter) translateNonStreamingResponse(body []byte) ([]byte, e
 	if msg.Refusal != nil {
 		text = strings.TrimSpace(text + *msg.Refusal)
 	}
-	reasoning := msg.ReasoningContent
-	if reasoning == "" {
-		reasoning = msg.Reasoning
-	}
+	reasoning := firstNonEmpty(extractReasoningText(msg.ReasoningContent), extractReasoningText(msg.Reasoning))
 	if reasoning != "" {
 		output = append(output, responsesReasoningItem("rs_"+idSuffix(id), reasoning))
 	}
@@ -1277,10 +1323,10 @@ func (a *responsesAdapter) handleChatStreamLine(line string) {
 		} `json:"usage"`
 		Choices []struct {
 			Delta struct {
-				Content          *string `json:"content"`
-				ReasoningContent *string `json:"reasoning_content"`
-				Reasoning        *string `json:"reasoning"`
-				Refusal          *string `json:"refusal"`
+				Content          *string         `json:"content"`
+				ReasoningContent json.RawMessage `json:"reasoning_content"`
+				Reasoning        json.RawMessage `json:"reasoning"`
+				Refusal          *string         `json:"refusal"`
 				FunctionCall     *struct {
 					Name      string `json:"name"`
 					Arguments string `json:"arguments"`
@@ -1315,10 +1361,8 @@ func (a *responsesAdapter) handleChatStreamLine(line string) {
 		return
 	}
 	delta := chunk.Choices[0].Delta
-	if delta.ReasoningContent != nil && *delta.ReasoningContent != "" {
-		a.emitReasoningDelta(*delta.ReasoningContent)
-	} else if delta.Reasoning != nil && *delta.Reasoning != "" {
-		a.emitReasoningDelta(*delta.Reasoning)
+	if reasoning := firstNonEmpty(extractReasoningText(delta.ReasoningContent), extractReasoningText(delta.Reasoning)); reasoning != "" {
+		a.emitReasoningDelta(reasoning)
 	}
 	if delta.Content != nil {
 		a.emitTextDelta(a.filterThinkContent(*delta.Content))
@@ -1602,12 +1646,17 @@ func (a *responsesAdapter) emitStreamFailed(errFrame *responsesStreamError) {
 		a.emitStreamDone()
 		return
 	}
+	a.poisoned = true
+	poisonDedupeCapture(a.dst)
 	a.closeReasoning()
 	var retryableOverride *bool
 	if b, ok := rawRetryable.(bool); ok {
 		retryableOverride = &b
 	}
 	code, errType, message, retryable := sanitizeStreamErrorFields(rawCode, rawType, rawMessage, retryableOverride)
+	if code != toolCallsDroppedCode && a.streamOutcome == "" {
+		a.streamOutcome = "invalid_provider_response"
+	}
 	errorObject := map[string]any{"code": code, "message": message, "type": errType, "retryable": retryable}
 	if safeParam := sanitizeErrorParam(rawParam); safeParam != nil {
 		errorObject["param"] = safeParam
@@ -1710,14 +1759,14 @@ func (a *responsesAdapter) captureDedupeBytes(p []byte, err error) {
 }
 
 func (a *responsesAdapter) dedupeCapture() []byte {
-	if !a.captureArmed || a.overflowed || a.writeErr != nil {
+	if !a.captureArmed || a.overflowed || a.poisoned || a.writeErr != nil {
 		return nil
 	}
 	return a.capture
 }
 
 func (a *responsesAdapter) dedupeDeliveredButUncacheable() bool {
-	return a.captureArmed && a.overflowed && a.writeErr == nil
+	return a.captureArmed && a.overflowed && !a.poisoned && a.writeErr == nil
 }
 
 func (a *responsesAdapter) nextSeq() int64 {

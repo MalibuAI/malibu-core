@@ -342,3 +342,175 @@ func TestStreamErrorSanitizationOnMessagesAndResponses(t *testing.T) {
 		})
 	}
 }
+
+func TestSanitizedErrorSecurityBoundaries(t *testing.T) {
+	// 1. Untrusted upstream 401/403 must remap to 502 upstream_provider_error.
+	for _, st := range []int{http.StatusUnauthorized, http.StatusForbidden} {
+		outStatus, outBody := sanitizeUpstreamErrorResponse(st, []byte(`{"error":{"code":"invalid_api_key","message":"Bad key sk-1234567890"}}`), false, false)
+		if outStatus != http.StatusBadGateway {
+			t.Fatalf("status=%d -> outStatus=%d want 502 body=%s", st, outStatus, string(outBody))
+		}
+		assertErrorCode(t, string(outBody), "upstream_provider_error")
+		if strings.Contains(string(outBody), "sk-123") || strings.Contains(string(outBody), "invalid_api_key") {
+			t.Fatalf("401/403 leaked secret/code: %s", string(outBody))
+		}
+	}
+
+	// 2. HTTP 422 preserves status cleanly.
+	outStatus422, outBody422 := sanitizeUpstreamErrorResponse(http.StatusUnprocessableEntity, []byte(`{"error":{"code":"vendor_weird","message":"bad payload"}}`), false, false)
+	if outStatus422 != http.StatusUnprocessableEntity {
+		t.Fatalf("422 outStatus=%d want 422 body=%s", outStatus422, string(outBody422))
+	}
+
+	// 3. Permanent codes must clamp retryable to false even if upstream sends true.
+	_, permBody := sanitizeUpstreamErrorResponse(http.StatusBadRequest, []byte(`{"error":{"code":"invalid_request","message":"missing model","retryable":true}}`), false, false)
+	if !strings.Contains(string(permBody), `"retryable":false`) {
+		t.Fatalf("permanent code did not clamp retryable=false: %s", string(permBody))
+	}
+
+	// 4. URLs, IPv6, localhost, bidi/control chars, and prefixed secrets are scrubbed from messages.
+	unsafeMessages := []string{
+		"failed calling ws://internal-worker:8080/v1",
+		"see https://malibu.tech?token=secret123",
+		"see https://malibu.tech#fragsecret",
+		"see https://malibu.tech:8443/internal",
+		"dial [::1]:8080 failed",
+		"dial 2001:db8::1 failed",
+		"connect localhost failed",
+		"bearer my_super_secret_token_value",
+		"key mps_1234567890abcdef rejected",
+		"jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ rejected",
+		"line1\x0berror",
+		"rtl\u202espoof",
+	}
+	for _, msg := range unsafeMessages {
+		payload, _ := json.Marshal(map[string]any{
+			"error": map[string]any{"code": "model_not_found", "message": msg},
+		})
+		_, scrubbed := sanitizeUpstreamErrorResponse(http.StatusNotFound, payload, false, false)
+		if string(scrubbed) == "" || strings.Contains(string(scrubbed), "secret") || strings.Contains(string(scrubbed), "::1") || strings.Contains(string(scrubbed), "localhost") || strings.Contains(string(scrubbed), "mps_") || strings.Contains(string(scrubbed), "eyJ") || strings.Contains(string(scrubbed), "\x0b") || strings.Contains(string(scrubbed), "\u202e") {
+			t.Fatalf("unsafe message %q was not scrubbed: %s", msg, string(scrubbed))
+		}
+	}
+
+	// Clean safe malibu.tech URL is preserved on allowlisted codes.
+	_, safeURLBody := sanitizeUpstreamErrorResponse(http.StatusPaymentRequired, []byte(`{"error":{"code":"insufficient_balance","message":"Top up at https://console.malibu.tech/billing"}}`), false, false)
+	if !strings.Contains(string(safeURLBody), "https://console.malibu.tech/billing") {
+		t.Fatalf("expected clean malibu.tech URL preserved, got: %s", string(safeURLBody))
+	}
+
+	// 5. Usage map rejects non-numeric/negative usage while keeping valid integer cached token counts.
+	_, badUsageBody := sanitizeUpstreamErrorResponse(http.StatusUnprocessableEntity, []byte(`{"error":{"code":"tool_calls_dropped"},"usage":{"prompt_tokens":-5,"secret":"leak"}}`), true, true)
+	if strings.Contains(string(badUsageBody), `"usage"`) || strings.Contains(string(badUsageBody), "secret") {
+		t.Fatalf("invalid negative/extra usage leaked: %s", string(badUsageBody))
+	}
+	_, goodUsageBody := sanitizeUpstreamErrorResponse(http.StatusUnprocessableEntity, []byte(`{"error":{"code":"tool_calls_dropped"},"usage":{"prompt_tokens":7,"completion_tokens":3,"total_tokens":10,"cached_prompt_tokens":4,"prompt_tokens_details":{"cached_tokens":4}}}`), true, true)
+	if !strings.Contains(string(goodUsageBody), `"cached_prompt_tokens":4`) {
+		t.Fatalf("expected valid cached usage preserved, got: %s", string(goodUsageBody))
+	}
+}
+
+func TestStructuredReasoningAndStrictOutputConfigValidation(t *testing.T) {
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		var reqObj map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&reqObj)
+		if stream, _ := reqObj["stream"].(bool); stream {
+			sse := "data: {\"id\":\"chatcmpl_sr\",\"model\":\"claude\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning\":[{\"type\":\"thinking\",\"text\":\"step one \"}]},\"finish_reason\":null}]}\n\n" +
+				"data: {\"id\":\"chatcmpl_sr\",\"model\":\"claude\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":2,\"total_tokens\":6}}\n\n" +
+				"data: [DONE]\n\n"
+			return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"text/event-stream"}}, sse), nil
+		}
+		body := `{"id":"chatcmpl_sr","object":"chat.completion","created":1,"model":"claude","usage":{"prompt_tokens":4,"completion_tokens":2,"total_tokens":6},"choices":[{"index":0,"message":{"role":"assistant","reasoning":{"summary":[{"summary_text":"structured thought"}]},"content":"ok"},"finish_reason":"stop"}]}`
+		return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"application/json"}}, body), nil
+	})}
+	h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(cfg *config.Config) {
+		cfg.Coordinator.BuyerURL = "http://coordinator.test"
+	}, WithHTTPClient(client))
+	key := createAccountAndKey(t, store, cfg, "acct_struct_reasoning_strict")
+
+	// Non-stream structured `reasoning` object works on both /v1/messages and /v1/responses.
+	mRec := postAnthropicMessages(t, h, key, `{"model":"claude","max_tokens":32,"thinking":{"type":"enabled","budget_tokens":1024},"messages":[{"role":"user","content":"hi"}]}`, nil)
+	if mRec.Code != http.StatusOK || !strings.Contains(mRec.Body.String(), `"thinking":"structured thought"`) {
+		t.Fatalf("/v1/messages structured reasoning failed: status=%d body=%s", mRec.Code, mRec.Body.String())
+	}
+	rRec := postResponses(t, h, key, `{"model":"llama","store":false,"input":"hi"}`, nil)
+	if rRec.Code != http.StatusOK || !strings.Contains(rRec.Body.String(), `"structured thought"`) {
+		t.Fatalf("/v1/responses structured reasoning failed: status=%d body=%s", rRec.Code, rRec.Body.String())
+	}
+
+	// Stream array `reasoning` works on /v1/messages & /v1/responses.
+	msRec := postAnthropicMessages(t, h, key, `{"model":"claude","max_tokens":32,"stream":true,"thinking":{"type":"enabled","budget_tokens":1024},"messages":[{"role":"user","content":"hi"}]}`, nil)
+	if msRec.Code != http.StatusOK || !strings.Contains(msRec.Body.String(), `"thinking":"step one "`) {
+		t.Fatalf("/v1/messages stream array reasoning failed: status=%d body=%s", msRec.Code, msRec.Body.String())
+	}
+	rsRec := postResponses(t, h, key, `{"model":"llama","store":false,"stream":true,"input":"hi"}`, nil)
+	if rsRec.Code != http.StatusOK || !strings.Contains(rsRec.Body.String(), `"step one "`) {
+		t.Fatalf("/v1/responses stream array reasoning failed: status=%d body=%s", rsRec.Code, rsRec.Body.String())
+	}
+
+	// Strict validation on /v1/messages output_config / output_format and /v1/responses text.format.
+	for _, badMsg := range []string{
+		`{"model":"claude","max_tokens":16,"thinking":{"type":"disabled"},"output_config":{"effort":"high"},"messages":[{"role":"user","content":"hi"}]}`,
+		`{"model":"claude","max_tokens":16,"output_config":{"format":{"type":"json_object"}},"output_format":{"type":"json_schema","schema":{"type":"object"}},"messages":[{"role":"user","content":"hi"}]}`,
+		`{"model":"claude","max_tokens":16,"output_config":{"format":{"type":"json_schema","schema":{"type":"object"},"unknown":1}},"messages":[{"role":"user","content":"hi"}]}`,
+		`{"model":"claude","max_tokens":16,"output_config":{"format":{"type":"json_schema","schema":{"type":"object"},"strict":"yes"}},"messages":[{"role":"user","content":"hi"}]}`,
+	} {
+		rec := postAnthropicMessages(t, h, key, badMsg, nil)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for invalid messages payload %s, got %d body=%s", badMsg, rec.Code, rec.Body.String())
+		}
+	}
+
+	for _, badResp := range []string{
+		`{"model":"llama","store":false,"text":{"format":{"type":"json_schema","name":123,"schema":{"type":"object"}}},"input":"hi"}`,
+		`{"model":"llama","store":false,"text":{"format":{"type":"json_schema","name":"x","schema":{"type":"object"},"strict":"true"}},"input":"hi"}`,
+		`{"model":"llama","store":false,"text":{"format":{"type":"json_object","extra":true}},"input":"hi"}`,
+	} {
+		rec := postResponses(t, h, key, badResp, nil)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for invalid responses payload %s, got %d body=%s", badResp, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+func TestChatSSEAndAdapterStreamErrorDedupePoisoning(t *testing.T) {
+	calls := 0
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		calls++
+		sse := "data: {\"id\":\"chatcmpl_err\",\"model\":\"llama\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hi\"},\"finish_reason\":null}]}\n\n" +
+			"data: {\"error\":{\"code\":\"vendor_internal_explode\",\"message\":\"dial tcp 10.9.9.9:8080 failed\"}}\n\n"
+		return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"text/event-stream"}}, sse), nil
+	})}
+	h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(cfg *config.Config) {
+		cfg.Coordinator.BuyerURL = "http://coordinator.test"
+	}, WithHTTPClient(client))
+	key := createAccountAndKey(t, store, cfg, "acct_stream_poison")
+
+	// Chat SSE error frame must be sanitized and NOT leak upstream IP/code.
+	c1 := postChat(t, h, key, `{"model":"llama","stream":true,"messages":[{"role":"user","content":"c1"}]}`, nil)
+	if strings.Contains(c1.Body.String(), "10.9.9.9") || strings.Contains(c1.Body.String(), "vendor_internal_explode") {
+		t.Fatalf("chat SSE leaked upstream error: %s", c1.Body.String())
+	}
+
+	// Responses SSE failure must poison id-less dedupe so a retry dispatches again (calls increments).
+	before := calls
+	r1 := postResponses(t, h, key, `{"model":"llama","store":false,"stream":true,"input":"same_retry_prompt"}`, nil)
+	r2 := postResponses(t, h, key, `{"model":"llama","store":false,"stream":true,"input":"same_retry_prompt"}`, nil)
+	if !strings.Contains(r1.Body.String(), "response.failed") {
+		t.Fatalf("expected response.failed, got: %s", r1.Body.String())
+	}
+	if calls != before+2 {
+		t.Fatalf("expected failed stream not to cache in idlessDedupe (calls=%d, want %d; r2=%s)", calls, before+2, r2.Body.String())
+	}
+
+	// Messages SSE failure must also poison id-less dedupe so a retry dispatches again.
+	beforeMsg := calls
+	m1 := postAnthropicMessages(t, h, key, `{"model":"claude","max_tokens":16,"stream":true,"messages":[{"role":"user","content":"same_msg_retry"}]}`, nil)
+	m2 := postAnthropicMessages(t, h, key, `{"model":"claude","max_tokens":16,"stream":true,"messages":[{"role":"user","content":"same_msg_retry"}]}`, nil)
+	if !strings.Contains(m1.Body.String(), `"type":"error"`) {
+		t.Fatalf("expected SSE error event, got: %s", m1.Body.String())
+	}
+	if calls != beforeMsg+2 {
+		t.Fatalf("expected failed messages stream not to cache in idlessDedupe (calls=%d, want %d; m2=%s)", calls, beforeMsg+2, m2.Body.String())
+	}
+}

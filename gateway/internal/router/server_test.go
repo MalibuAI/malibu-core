@@ -250,7 +250,7 @@ func TestModelsResponseIncludesTier1Disclosure(t *testing.T) {
 	if _, ok := modelHash["provider_id"]; ok {
 		t.Fatalf("gateway forwarded forbidden tier2 provider_id: %+v", modelHash)
 	}
-	want := (&Server{}).makeTier1Disclosure()
+	want := (&Server{cfg: cfg}).makeTier1Disclosure()
 	if !reflect.DeepEqual(body.Tier1Disclosure, want) {
 		t.Fatalf("tier1_disclosure=%+v want %+v", body.Tier1Disclosure, want)
 	}
@@ -337,7 +337,7 @@ func TestModelsResponseIncludesTier1Disclosure(t *testing.T) {
 		t.Fatalf("model verification limit disclosure is incomplete: %q", body.Tier1Disclosure.ModelVerificationLimit)
 	}
 	settlement := body.Tier1Disclosure.VerifiedModelSettlement
-	if !reflect.DeepEqual(settlement.IncludedPaidEntrypoints, []string{"POST /v1/chat/completions"}) {
+	if !reflect.DeepEqual(settlement.IncludedPaidEntrypoints, []string{"POST /v1/chat/completions", "POST /v1/responses", "POST /v1/messages"}) {
 		t.Fatalf("included paid entrypoints=%v", settlement.IncludedPaidEntrypoints)
 	}
 	if len(settlement.ExcludedPaidEntrypoints) != 1 ||

@@ -202,6 +202,10 @@ func (s *Server) handleRateCard(w http.ResponseWriter, r *http.Request) {
 	version := recommendationRateCardVersion(rows, billing.ParseShareBps(rewards.ProviderShare), billing.ParseMultiplierPPM(rewards.GlobalMultiplier), usdPerMillionCredits)
 
 	w.Header().Set("Content-Type", "application/json")
+	if r.Method == http.MethodHead {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
 	_ = json.NewEncoder(w).Encode(recommendationRateCardResponse{
 		Version:              version,
 		PolicyVersion:        "autotune-policy-v1",

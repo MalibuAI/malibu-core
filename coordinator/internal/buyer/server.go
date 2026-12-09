@@ -1070,6 +1070,7 @@ func (s *Server) Handler() http.Handler {
 	r.With(s.optionalGatewayContextMiddleware).Get("/v1/.well-known/hpke-keys", s.handleEHBPWellKnownKeys)
 	r.With(s.optionalGatewayContextMiddleware).Get("/v1/ehbp/keys", s.handleEHBPKeysJSON)
 	r.Get("/v1/rate-card", s.handleRateCard)
+	r.Head("/v1/rate-card", s.handleRateCard)
 	r.Get("/v1/rate-card.sig", s.handleRateCardSig)
 	r.Get("/v1/demand-rank", s.handleDemandRank)
 	r.Get("/v1/demand-rank.sig", s.handleDemandRankSig)

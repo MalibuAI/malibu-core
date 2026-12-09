@@ -894,8 +894,7 @@ func TestWalletSessionAliasNormalizationChallengeModelsAndAdmission(t *testing.T
 	// Register using qwen/qwen3-8b alias while /poolz serves canonical qwen3-8b.
 	client := registerWalletSessionViaAPI(t, h, cfg, apiKey, "acct_wallet_alias", []string{"qwen/qwen3-8b"})
 
-	modelsReq := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
-	modelsReq.Header.Set("Authorization", "Bearer "+client.Bearer)
+	modelsReq := signedWalletRequest(t, client, http.MethodGet, "/v1/models", "/v1/models", "11111111-1111-4111-8111-111111111111", nil)
 	modelsRec := httptest.NewRecorder()
 	h.ServeHTTP(modelsRec, modelsReq)
 	if modelsRec.Code != http.StatusOK {

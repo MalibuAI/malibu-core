@@ -455,7 +455,13 @@ func responsesInputToChatMessages(instructions *string, input json.RawMessage) (
 func responsesInputItemToChatMessage(item map[string]any) (map[string]any, bool, error) {
 	itemType, _ := item["type"].(string)
 	switch itemType {
-	case "input_image", "input_file", "input_audio", "image_generation_call", "file_search_call", "web_search_call", "computer_call", "code_interpreter_call", "mcp_call",
+	case "input_image":
+		part, err := responsesImagePartToChat(item)
+		if err != nil {
+			return nil, false, err
+		}
+		return map[string]any{"role": "user", "content": []map[string]any{part}}, true, nil
+	case "input_file", "input_audio", "image_generation_call", "file_search_call", "web_search_call", "computer_call", "code_interpreter_call", "mcp_call",
 		"local_shell_call", "local_shell_call_output", "computer_call_output", "item_reference":
 		return nil, false, fmt.Errorf("%s input is not supported", itemType)
 	case "reasoning":
@@ -532,8 +538,13 @@ func responsesInputItemToChatMessage(item map[string]any) (map[string]any, bool,
 	if role == "developer" {
 		role = "system"
 	}
-	if !responsesContentSupported(item["content"]) {
+	if !responsesContentSupportedForRole(role, item["content"]) {
 		return nil, false, fmt.Errorf("non-text content is not supported")
+	}
+	if role == "user" {
+		if multimodal, ok := responsesContentToChatParts(item["content"]); ok {
+			return map[string]any{"role": role, "content": multimodal}, true, nil
+		}
 	}
 	content := responsesContentToText(item["content"])
 	if content == "" && itemType != "message" {
@@ -572,6 +583,10 @@ func responsesReasoningItemText(item map[string]any) string {
 }
 
 func responsesContentSupported(v any) bool {
+	return responsesContentSupportedForRole("user", v)
+}
+
+func responsesContentSupportedForRole(role string, v any) bool {
 	if v == nil {
 		return true
 	}
@@ -588,17 +603,100 @@ func responsesContentSupported(v any) bool {
 			return false
 		}
 		typ, ok := m["type"].(string)
-		if !ok || (typ != "input_text" && typ != "output_text" && typ != "text") {
+		if !ok {
 			return false
 		}
-		if _, ok := m["image_url"]; ok {
-			return false
-		}
-		if _, ok := m["input_image"]; ok {
+		switch typ {
+		case "input_text", "output_text", "text":
+			if _, ok := m["image_url"]; ok {
+				return false
+			}
+			if _, ok := m["input_image"]; ok {
+				return false
+			}
+		case "input_image":
+			if role != "user" {
+				return false
+			}
+			if _, err := responsesImagePartToChat(m); err != nil {
+				return false
+			}
+		default:
 			return false
 		}
 	}
 	return true
+}
+
+func responsesImagePartToChat(m map[string]any) (map[string]any, error) {
+	var urlStr string
+	switch raw := m["image_url"].(type) {
+	case string:
+		urlStr = strings.TrimSpace(raw)
+	case map[string]any:
+		if s, ok := raw["url"].(string); ok {
+			urlStr = strings.TrimSpace(s)
+		}
+	}
+	if urlStr == "" {
+		return nil, fmt.Errorf("input_image.image_url is required")
+	}
+	validatedURL, err := validateRoutedImageURL(urlStr, true, nil)
+	if err != nil {
+		return nil, fmt.Errorf("input_image.image_url is invalid: %w", err)
+	}
+	imgObj := map[string]any{"url": validatedURL}
+	if rawDetail, exists := m["detail"]; exists && rawDetail != nil {
+		detail, ok := rawDetail.(string)
+		if !ok {
+			return nil, fmt.Errorf("input_image.detail must be a string")
+		}
+		switch strings.TrimSpace(detail) {
+		case "auto", "low", "high":
+			imgObj["detail"] = strings.TrimSpace(detail)
+		default:
+			return nil, fmt.Errorf("input_image.detail %q is invalid", detail)
+		}
+	}
+	return map[string]any{"type": "image_url", "image_url": imgObj}, nil
+}
+
+func responsesContentToChatParts(v any) ([]map[string]any, bool) {
+	parts, ok := v.([]any)
+	if !ok {
+		return nil, false
+	}
+	hasImage := false
+	out := make([]map[string]any, 0, len(parts))
+	for _, part := range parts {
+		m, ok := part.(map[string]any)
+		if !ok {
+			continue
+		}
+		typ, _ := m["type"].(string)
+		switch typ {
+		case "input_image":
+			converted, err := responsesImagePartToChat(m)
+			if err != nil {
+				continue
+			}
+			hasImage = true
+			out = append(out, converted)
+		case "input_text", "output_text", "text":
+			for _, key := range []string{"text", "input_text", "output_text"} {
+				if s, ok := m[key].(string); ok {
+					if s != "" {
+						out = append(out, map[string]any{"type": "text", "text": s})
+					}
+					break
+				}
+			}
+		}
+	}
+	if !hasImage {
+		return nil, false
+	}
+	return out, true
 }
 
 func responsesContentToText(v any) string {

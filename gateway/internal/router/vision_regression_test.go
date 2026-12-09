@@ -52,10 +52,12 @@ func TestVisionRegressionGatewayAccountingExcludesImageBytes(t *testing.T) {
 
 func TestVisionRegressionResponsesRejectMediaBeforeCoordinatorOrReservation(t *testing.T) {
 	for name, content := range map[string]string{
-		"image":        `[{"type":"input_image","image_url":"data:image/png;base64,AAAA"}]`,
-		"object":       `{"type":"input_image","image_url":"data:image/png;base64,AAAA"}`,
-		"hidden":       `[{"type":"input_text","text":"question","image_url":{"url":"data:image/png;base64,AAAA"}}]`,
-		"missing_type": `[{"text":"question"},{"image_url":{"url":"data:image/png;base64,AAAA"}}]`,
+		"non_https_scheme": `[{"type":"input_image","image_url":"file:///etc/passwd"}]`,
+		"non_image_mime":   `[{"type":"input_image","image_url":"data:text/plain;base64,AAAA"}]`,
+		"video":            `[{"type":"input_video","video_url":"https://example.com/v.mp4"}]`,
+		"object":           `{"type":"input_image","image_url":"data:image/png;base64,AAAA"}`,
+		"hidden":           `[{"type":"input_text","text":"question","image_url":{"url":"data:image/png;base64,AAAA"}}]`,
+		"missing_type":     `[{"text":"question"},{"image_url":{"url":"data:image/png;base64,AAAA"}}]`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			called := false

@@ -776,7 +776,60 @@ func anthropicValidateContentRaw(path string, raw json.RawMessage, role string) 
 			if err := anthropicRejectUnknownKeys(m, blockPath, "type", "thinking", "signature", "data", "cache_control"); err != nil {
 				return err
 			}
-		case "image", "document", "file":
+		case "image":
+			if role != "user" {
+				return fmt.Errorf("%s.type %q is not supported", blockPath, typ)
+			}
+			if err := anthropicRejectUnknownKeys(m, blockPath, "type", "source", "cache_control"); err != nil {
+				return err
+			}
+			srcRaw, ok := m["source"]
+			if !ok {
+				return fmt.Errorf("%s.source is required", blockPath)
+			}
+			src, err := anthropicRawObject(srcRaw)
+			if err != nil {
+				return fmt.Errorf("%s.source must be an object", blockPath)
+			}
+			var srcType string
+			if v, ok := src["type"]; !ok || json.Unmarshal(v, &srcType) != nil {
+				return fmt.Errorf("%s.source.type must be a string", blockPath)
+			}
+			switch srcType {
+			case "base64":
+				if err := anthropicRejectUnknownKeys(src, blockPath+".source", "type", "media_type", "data"); err != nil {
+					return err
+				}
+				var mediaType, data string
+				if v, ok := src["media_type"]; !ok || json.Unmarshal(v, &mediaType) != nil {
+					return fmt.Errorf("%s.source.media_type must be a string", blockPath)
+				}
+				switch mediaType {
+				case "image/png", "image/jpeg", "image/webp", "image/gif":
+				default:
+					return fmt.Errorf("%s.source.media_type %q is not supported", blockPath, mediaType)
+				}
+				if v, ok := src["data"]; !ok || json.Unmarshal(v, &data) != nil || strings.TrimSpace(data) == "" {
+					return fmt.Errorf("%s.source.data must be a non-empty string", blockPath)
+				}
+				if _, err := validateRoutedImageURL("data:"+mediaType+";base64,"+strings.TrimSpace(data), false, nil); err != nil {
+					return fmt.Errorf("%s.source.data is invalid: %w", blockPath, err)
+				}
+			case "url":
+				if err := anthropicRejectUnknownKeys(src, blockPath+".source", "type", "url"); err != nil {
+					return err
+				}
+				var imgURL string
+				if v, ok := src["url"]; !ok || json.Unmarshal(v, &imgURL) != nil || strings.TrimSpace(imgURL) == "" {
+					return fmt.Errorf("%s.source.url must be a non-empty string", blockPath)
+				}
+				if _, err := validateRoutedImageURL(imgURL, true, nil); err != nil {
+					return fmt.Errorf("%s.source.url is invalid: %w", blockPath, err)
+				}
+			default:
+				return fmt.Errorf("%s.source.type %q is not supported", blockPath, srcType)
+			}
+		case "document", "file":
 			return fmt.Errorf("%s content is not supported", typ)
 		default:
 			return fmt.Errorf("%s.type %q is not supported", blockPath, typ)
@@ -867,12 +920,22 @@ func anthropicMessageToChatMessages(role string, raw json.RawMessage) ([]map[str
 func anthropicUserBlocksToChat(blocks []map[string]any) ([]map[string]any, error) {
 	out := []map[string]any{}
 	textParts := []string{}
-	flushText := func() {
-		if len(textParts) == 0 {
+	mediaParts := []map[string]any{}
+	hasImage := false
+	flushUser := func() {
+		if !hasImage {
+			if len(textParts) == 0 {
+				return
+			}
+			out = append(out, map[string]any{"role": "user", "content": strings.Join(textParts, "")})
+			textParts = nil
+			mediaParts = nil
 			return
 		}
-		out = append(out, map[string]any{"role": "user", "content": strings.Join(textParts, "")})
+		out = append(out, map[string]any{"role": "user", "content": mediaParts})
 		textParts = nil
+		mediaParts = nil
+		hasImage = false
 	}
 	for i, block := range blocks {
 		typ, _ := block["type"].(string)
@@ -884,9 +947,28 @@ func anthropicUserBlocksToChat(blocks []map[string]any) ([]map[string]any, error
 			}
 			if s != "" {
 				textParts = append(textParts, s)
+				mediaParts = append(mediaParts, map[string]any{"type": "text", "text": s})
 			}
+		case "image":
+			src, _ := block["source"].(map[string]any)
+			srcType, _ := src["type"].(string)
+			var urlVal string
+			switch srcType {
+			case "base64":
+				mediaType, _ := src["media_type"].(string)
+				data, _ := src["data"].(string)
+				urlVal = "data:" + strings.TrimSpace(mediaType) + ";base64," + strings.TrimSpace(data)
+			case "url":
+				rawURL, _ := src["url"].(string)
+				urlVal = strings.TrimSpace(rawURL)
+			}
+			hasImage = true
+			mediaParts = append(mediaParts, map[string]any{
+				"type":      "image_url",
+				"image_url": map[string]any{"url": urlVal},
+			})
 		case "tool_result":
-			flushText()
+			flushUser()
 			isError, _ := block["is_error"].(bool)
 			toolUseID, _ := block["tool_use_id"].(string)
 			if strings.TrimSpace(toolUseID) == "" {
@@ -897,13 +979,13 @@ func anthropicUserBlocksToChat(blocks []map[string]any) ([]map[string]any, error
 				return nil, fmt.Errorf("content[%d]: %w", i, err)
 			}
 			out = append(out, map[string]any{"role": "tool", "tool_call_id": toolUseID, "content": text})
-		case "image", "document", "file":
+		case "document", "file":
 			return nil, fmt.Errorf("%s content is not supported", typ)
 		default:
 			return nil, fmt.Errorf("content[%d].type %q is not supported", i, typ)
 		}
 	}
-	flushText()
+	flushUser()
 	if len(out) == 0 {
 		return nil, fmt.Errorf("user content produced no chat messages")
 	}

@@ -62,6 +62,18 @@ func visionCapacityUnavailableRouteError() *routeError {
 	return &routeError{status: 503, code: "vision_capacity_unavailable", message: "No qualified provider currently serves image input for the requested model"}
 }
 
+func (s *Server) modelHasVisionQualification(modelID string) bool {
+	s.routingMu.RLock()
+	qualifications := append([]config.VisionQualificationConfig(nil), s.visionQualifications...)
+	s.routingMu.RUnlock()
+	for _, q := range qualifications {
+		if q.ModelID == modelID && q.Runtime == engineClassNative && config.IsSupportedVisionMediaProfile(q.MediaProfile) && q.QualificationDigest != "" {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Server) providerSupportsVision(p pool.Provider) bool {
 	s.routingMu.RLock()
 	qualifications := append([]config.VisionQualificationConfig(nil), s.visionQualifications...)
@@ -253,7 +265,7 @@ func providerSupportsVision(p pool.Provider, qualifications []config.VisionQuali
 	}
 	for _, q := range qualifications {
 		for _, cap := range p.VisionRuntimeCapabilities {
-			if q.ModelID == visionModelID && q.MediaProfile == visionMediaProfile && q.Runtime == engineClassNative &&
+			if config.IsSupportedVisionMediaProfile(q.MediaProfile) && q.Runtime == engineClassNative &&
 				q.ProviderID == p.ProviderID && q.BinaryVersion == p.BinaryVersion && q.HardwareChip == p.HardwareCapacity.Chip &&
 				q.RAMGB == p.RAMGB && q.MaxContextTokens == p.MaxContextTokens && q.MaxConcurrency == p.MaxConcurrency &&
 				q.ModelID == p.ModelID && q.ModelHash == p.ModelHash &&

@@ -1145,6 +1145,21 @@ type VisionQualificationConfig struct {
 	QualificationDigest   string `yaml:"qualification_digest"`
 }
 
+// IsSupportedVisionMediaProfile reports whether profile is an approved native
+// MLX vision media profile for coordinator vision qualification records.
+func IsSupportedVisionMediaProfile(profile string) bool {
+	switch profile {
+	case "qwen2vl-inline-v1",
+		"qwen3vl-inline-v1",
+		"gemma4-inline-v1",
+		"glm5-inline-v1",
+		"multimodal-inline-v1":
+		return true
+	default:
+		return false
+	}
+}
+
 type ModelClassConfig struct {
 	Members   []string `yaml:"members"`
 	Models    []string `yaml:"models"`
@@ -2032,7 +2047,7 @@ func Default() Config {
 			TimeoutS: 3600,
 		},
 		Limits: LimitsConfig{
-			MaxChatRequestBodyBytes: 4 << 20,
+			MaxChatRequestBodyBytes: 16 << 20,
 		},
 		WS: WSConfig{
 			WriteBufferSize:             64,
@@ -3256,8 +3271,8 @@ func (c Config) Validate() error {
 		if !lowerHex64Pattern.MatchString(q.QualificationDigest) {
 			return fmt.Errorf("routing.vision_qualifications[%d].qualification_digest must be a lowercase sha256 hex digest", i)
 		}
-		if q.ModelID != "mlx-community/Qwen2-VL-2B-Instruct-4bit" || q.Runtime != "mlx_cache" || q.MediaProfile != "qwen2vl-inline-v1" {
-			return fmt.Errorf("routing.vision_qualifications[%d] must use the qualified qwen2vl-inline-v1 runtime tuple", i)
+		if q.Runtime != "mlx_cache" || !IsSupportedVisionMediaProfile(q.MediaProfile) {
+			return fmt.Errorf("routing.vision_qualifications[%d] must use mlx_cache and a supported vision media profile", i)
 		}
 	}
 	if c.Pool.DegradedBackoffS <= 0 || c.Pool.DegradedMaxRetries <= 0 {

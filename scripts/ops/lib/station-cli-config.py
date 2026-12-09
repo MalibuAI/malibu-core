@@ -1032,8 +1032,14 @@ VQ_INT_FIELDS = ("ram_gb", "max_context_tokens", "max_concurrency")
 VQ_HEX_FIELDS = ("model_hash", "weights_manifest_sha256", "processor_digest", "qualification_digest")
 VQ_FIELDS = frozenset(("provider_id", "binary_version", "hardware_chip", "model_id", "model_hash_algorithm",
                        "runtime", "runtime_revision", "media_profile") + VQ_INT_FIELDS + VQ_HEX_FIELDS)
-VQ_FIXED = {"model_id": "mlx-community/Qwen2-VL-2B-Instruct-4bit", "runtime": "mlx_cache",
-            "media_profile": "qwen2vl-inline-v1", "model_hash_algorithm": "macprovider.snapshot-manifest.v1"}
+VQ_FIXED = {"runtime": "mlx_cache", "model_hash_algorithm": "macprovider.snapshot-manifest.v1"}
+VQ_MEDIA_PROFILES = frozenset((
+    "qwen2vl-inline-v1",
+    "qwen3vl-inline-v1",
+    "gemma4-inline-v1",
+    "glm5-inline-v1",
+    "multimodal-inline-v1",
+))
 VQ_MAX_BYTES = 64 * 1024
 LOWER_HEX64 = re.compile(r"^[0-9a-f]{64}$")
 PRINTABLE = re.compile(r"^[\x21-\x7e](?:[\x20-\x7e]*[\x21-\x7e])?$")
@@ -1056,8 +1062,10 @@ def vq_validate(entry):
             raise Refused("%s must be a non-blank printable ASCII string of at most 256 bytes" % key)
         elif key in VQ_HEX_FIELDS and not LOWER_HEX64.match(value):
             raise Refused("%s must be a lowercase sha256 hex digest" % key)
+        elif key == "media_profile" and value not in VQ_MEDIA_PROFILES:
+            raise Refused("media_profile must be a supported inline vision profile")
         elif key in VQ_FIXED and value != VQ_FIXED[key]:
-            raise Refused("%s must be %s (the qualified qwen2vl-inline-v1 runtime tuple)" % (key, VQ_FIXED[key]))
+            raise Refused("%s must be %s" % (key, VQ_FIXED[key]))
     return dict(entry)
 
 

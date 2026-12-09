@@ -6,6 +6,11 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  BoundedDirectError,
+  createBoundedDirectRuntime,
+  parseSignedOfferRow,
+} from "./bounded_runtime.mjs";
+import {
   checkFeeMultiplier,
   checkSpendableBalance,
   classifyRunnerError,
@@ -281,4 +286,150 @@ test("session_runner.mjs executes CLI main when invoked via symlink", () => {
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("parseSignedOfferRow validates and decodes miner /session/offer payload", () => {
+  const decoded = parseSignedOfferRow({
+    offer: {
+      miner: "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY",
+      modelHash: "0x" + "11".repeat(32),
+      precision: 2,
+      enclaveKey: "0x" + "22".repeat(32),
+      minEscrow: "5000000000000000000",
+      maxTurns: 1,
+      maxDuration: "1200",
+      reattestEvery: 1,
+      capacityHint: 1,
+      expiry: "1200000",
+      nonce: "99",
+      feeProfile: 1,
+      forward: false,
+    },
+    minerSignature: "0x" + "33".repeat(64),
+  });
+  assert.equal(decoded.offer.minEscrow, 5_000_000_000_000_000_000n);
+  assert.equal(decoded.offer.maxDuration, 1200n);
+  assert.equal(decoded.offer.modelHash.length, 32);
+  assert.equal(decoded.minerSignature.length, 64);
+  assert.throws(() => parseSignedOfferRow({ offer: { miner: "x", modelHash: "bad" }, minerSignature: "0x00" }));
+});
+
+test("bounded runtime aborts zero-turn refund wait immediately for miner failover", async () => {
+  const channelId = new Uint8Array(32).fill(0xab);
+  let openCalls = 0;
+  let refundLoops = 0;
+
+  const bounded = await createBoundedDirectRuntime(
+    {
+      api: { genesisHash: { toU8a: () => new Uint8Array(32) } },
+      signer: { address: "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY" },
+      miner: "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+      endpoint: "https://miner.example.invalid",
+      model: "qwen/qwen3-14b",
+      maxFlop: 5_000_000_000_000_000_000n,
+      ackTimeoutMs: 25,
+      openMaxRetries: 2,
+      openRetryDelayMs: 5,
+      pauseMs: 5,
+    },
+    {
+      chain: {},
+      genesisHash: new Uint8Array(32),
+      blockMs: 1000n,
+      basePerTurn: 1n,
+      snapshot: async () => ({
+        block: 100n,
+        channel: {
+          state: "Open",
+          openedAt: 95n,
+          maxDuration: 3600n,
+          authoredOpenedAt: 95n,
+        },
+      }),
+      info: async () => ({ isReady: true }),
+      open: async () => {
+        openCalls++;
+        throw new Error("miner rejected open (HTTP 503): unprofitable");
+      },
+    },
+  );
+
+  // Mirror runDirectSession()'s catch -> await refund() loop on 0 verified turns.
+  const t0 = Date.now();
+  let capturedErr;
+  try {
+    await bounded.runtime.info(channelId, {});
+    await bounded.runtime.open(channelId, {});
+  } catch (openErr) {
+    try {
+      for (;;) {
+        refundLoops++;
+        const snap = await bounded.runtime.snapshot(channelId);
+        if (snap.channel.state === "Open" && snap.block > snap.channel.openedAt + snap.channel.maxDuration) {
+          break;
+        }
+        await bounded.runtime.pause();
+      }
+    } catch (refundErr) {
+      capturedErr = new AggregateError([openErr, refundErr], "session and recovery errors");
+    }
+  }
+  const elapsed = Date.now() - t0;
+  assert.equal(openCalls, 3); // 1 initial attempt + 2 bounded retries
+  assert.equal(refundLoops, 1); // exits immediately on first snapshot inside refund()
+  assert.ok(elapsed < 1000, `expected fast failover, took ${elapsed}ms`);
+
+  const classified = classifyRunnerError(capturedErr, bounded.getDeferredRefund());
+  assert.equal(classified.ok, false);
+  assert.equal(classified.code, "miner_rejected");
+  assert.equal(classified.failoverMiner, true);
+  assert.equal(classified.channel_id, "0x" + "ab".repeat(32));
+  assert.equal(classified.refundable_after_block, 3695);
+});
+
+test("bounded runtime times out stalled PendingAck cleanly with channel metadata", async () => {
+  const channelId = new Uint8Array(32).fill(0xcd);
+  const bounded = await createBoundedDirectRuntime(
+    {
+      api: { genesisHash: { toU8a: () => new Uint8Array(32) } },
+      signer: { address: "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY" },
+      miner: "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+      endpoint: "https://miner.example.invalid",
+      model: "qwen/qwen3-14b",
+      maxFlop: 5_000_000_000_000_000_000n,
+      ackTimeoutMs: 25,
+      pauseMs: 10,
+    },
+    {
+      chain: {},
+      genesisHash: new Uint8Array(32),
+      blockMs: 1000n,
+      basePerTurn: 1n,
+      snapshot: async () => ({
+        block: 210n,
+        channel: {
+          state: "PendingAck",
+          openedAt: 200n,
+          maxDuration: 3600n,
+          authoredOpenedAt: 200n,
+        },
+      }),
+    },
+  );
+
+  let thrown;
+  try {
+    for (let i = 0; i < 20; i++) {
+      await bounded.runtime.snapshot(channelId);
+      await bounded.runtime.pause();
+    }
+  } catch (err) {
+    thrown = err;
+  }
+  assert.ok(thrown instanceof BoundedDirectError);
+  const out = classifyRunnerError(thrown, bounded.getDeferredRefund());
+  assert.equal(out.code, "miner_rejected");
+  assert.equal(out.failoverMiner, true);
+  assert.equal(out.channel_id, "0x" + "cd".repeat(32));
+  assert.equal(out.refundable_after_block, 800);
 });

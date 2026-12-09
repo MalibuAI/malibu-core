@@ -23,7 +23,13 @@ compute channels with FLOP miners.
      public keys.
    - Probes `POST <endpoint>/session/offer` before committing a chain transaction
      and puts failing miners into cooldown (`session.bad_miner_ttl_s`).
-2. **Wallet Serialization & Safety Guards**:
+2. **Wallet Serialization, Signed-Offer Fast Path & Bounded Failover**:
+   - Queries the selected miner's `POST /session/offer` directly (verifying
+     signature, fee profile, expiry, and unused nonce) so `via: auto` opens
+     with a single finalized transaction when a signed offer matches, and bounds
+     `PendingAck` and zero-turn post-open failure waits so interactive requests
+     fail over immediately (`miner_rejected`) instead of blocking on-chain
+     refund deadlines (logging `channel` + `refundable_after_block` for cleanup).
    - Serializes chain turns per buyer wallet in a bounded queue
      (`session.max_queue_depth`) so Substrate nonces never race.
    - Enforces `session.balance_floor_flop` and `session.max_fee_multiplier`

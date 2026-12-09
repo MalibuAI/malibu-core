@@ -2,14 +2,12 @@ package router
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"math"
 	"net/http"
-	"net/http/httptrace"
 	"sort"
 	"strconv"
 	"strings"
@@ -201,6 +199,9 @@ func (m *routerBackendManager) earliestRateLimitRetryAfterSeconds(modelCfg confi
 	for _, t := range eligible {
 		st := m.breakers[t.baseURL]
 		if st == nil || st.rateLimitUntil.IsZero() || !now.Before(st.rateLimitUntil) {
+			continue
+		}
+		if !st.openUntil.IsZero() && now.Before(st.openUntil) {
 			continue
 		}
 		rem := st.rateLimitUntil.Sub(now)
@@ -791,9 +792,14 @@ func probeRoutedSSEPreToken(
 			}
 			return false, errRoutedUpstreamErrorPayload
 		}
-		if anthropicSingleChoice && !meta.hasContent && meta.finishReason != "" {
-			if _, err := anthropicStopReasonStrict(meta.finishReason, meta.hasToolCalls); err != nil {
+		if anthropicSingleChoice {
+			if meta.choiceCount > 1 {
 				return false, errRoutedStreamAdapterInvalid
+			}
+			if meta.finishReason != "" {
+				if _, err := anthropicStopReasonStrict(meta.finishReason, meta.hasToolCalls); err != nil {
+					return false, errRoutedStreamAdapterInvalid
+				}
 			}
 		}
 		if meta.hasUsage && (meta.promptTok > 0 || meta.compTok > 0) {
@@ -825,7 +831,7 @@ func probeRoutedSSEPreToken(
 				res.isTTFTTimeout = true
 				return false, errRoutedPreTokenTimeout
 			}
-			if upCtx.Err() != nil {
+			if upCtx != nil && upCtx.Err() != nil {
 				return false, upCtx.Err()
 			}
 			res.firstChunk = meta.cleanChunk
@@ -846,7 +852,7 @@ func probeRoutedSSEPreToken(
 			res.isTTFTTimeout = true
 			return res, errRoutedPreTokenTimeout
 		}
-		if upCtx.Err() != nil {
+		if upCtx != nil && upCtx.Err() != nil {
 			finishStopWatcher()
 			return res, upCtx.Err()
 		}
@@ -897,7 +903,7 @@ func probeRoutedSSEPreToken(
 		res.isTTFTTimeout = true
 		return res, errRoutedPreTokenTimeout
 	}
-	if upCtx.Err() != nil {
+	if upCtx != nil && upCtx.Err() != nil {
 		return res, upCtx.Err()
 	}
 	if scanErr := res.scanner.Err(); scanErr != nil {
@@ -979,21 +985,11 @@ func (s *Server) tryHedgedStreamPair(
 			client = s.routerBackend.clientForAttempt(target.headerTimeout, true)
 		}
 		var wrote atomic.Bool
-		trace := &httptrace.ClientTrace{
-			WroteRequest: func(info httptrace.WroteRequestInfo) {
-				if info.Err == nil {
-					wrote.Store(true)
-				}
-			},
-		}
-		req, err := http.NewRequestWithContext(httptrace.WithClientTrace(ctx, trace), http.MethodPost, target.baseURL+"/v1/chat/completions", bytes.NewReader(bodyBytes))
+		req, err := newRoutedChatRequest(ctx, target, bodyBytes, true, &wrote)
 		if err != nil {
 			out.reqErr = err
 			return out
 		}
-		req.Header.Set("Authorization", "Bearer "+target.apiKey)
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Accept", "text/event-stream")
 		resp, doErr := client.Do(req)
 		out.wroteRequest = wrote.Load()
 		out.elapsed = time.Since(start)

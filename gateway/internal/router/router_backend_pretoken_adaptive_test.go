@@ -837,4 +837,141 @@ func TestAuditEdgeCasesStickyNonEquivSingleHeaderAndHedgedParity(t *testing.T) {
 	if rec413.Code != http.StatusRequestEntityTooLarge || hedgeSecHits.Load() != 0 {
 		t.Fatalf("hedged 413 expected 413 with 0 secondary hits, got %d hits=%d body=%s", rec413.Code, hedgeSecHits.Load(), rec413.Body.String())
 	}
+
+	// 6. Hedged secondary non-failover 400 short-circuit cancels slow primary without striking primary's breaker or adaptive score.
+	var slowPriCalls atomic.Int32
+	slowPriSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := slowPriCalls.Add(1)
+		if n == 1 {
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(400 * time.Millisecond):
+			}
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "data: {\"id\":\"p\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"pri-ok\"}}]}\n\ndata: [DONE]\n\n")
+	}))
+	defer slowPriSrv.Close()
+	badSecSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, `{"error":"invalid request"}`)
+	}))
+	defer badSecSrv.Close()
+	coordSec400, _, _, _ := newAdaptiveTestCoordServer(t)
+	hSec400, stSec400, _, cfgSec400 := newTestHarnessConfig(t, fakeOAuth{}, func(c *config.Config) {
+		testRouterBackendConfig(coordSec400.URL, slowPriSrv.URL)(c)
+		c.RouterBackend.BreakerFailureThreshold = 1
+		c.RouterBackend.BreakerCooldownSeconds = 30
+		c.RouterBackend.HedgedRacingDelayMs = 15
+		c.RouterBackend.Models = []config.RouterBackendModelConfig{{
+			ID: "openai/gpt-6.2-astra", UpstreamID: "openai/gpt-6.2-astra",
+			MaxOutputTokens: 2048, ContextWindow: 131072,
+			Upstreams: []config.RouterBackendUpstreamConfig{
+				{BaseURL: slowPriSrv.URL, APIKey: "k1", UpstreamID: "openai/gpt-6.2-astra", HeaderTimeoutSeconds: 5},
+				{BaseURL: badSecSrv.URL, APIKey: "k2", UpstreamID: "openai/gpt-6.2-astra", HeaderTimeoutSeconds: 5},
+			},
+		}}
+	})
+	keySec400 := createAccountAndKey(t, stSec400, cfgSec400, "acct-sec400")
+	reqSec400 := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"openai/gpt-6.2-astra","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+	reqSec400.Header.Set("Content-Type", "application/json")
+	reqSec400.Header.Set("Authorization", "Bearer "+keySec400)
+	recSec400 := httptest.NewRecorder()
+	hSec400.ServeHTTP(recSec400, reqSec400)
+	if recSec400.Code != http.StatusBadRequest {
+		t.Fatalf("hedged secondary 400 expected 400, got %d body=%s", recSec400.Code, recSec400.Body.String())
+	}
+	// Follow-up request must still find primary breaker closed and win cleanly without 30s cooldown.
+	reqFollow := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"openai/gpt-6.2-astra","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+	reqFollow.Header.Set("Content-Type", "application/json")
+	reqFollow.Header.Set("Authorization", "Bearer "+keySec400)
+	recFollow := httptest.NewRecorder()
+	hSec400.ServeHTTP(recFollow, reqFollow)
+	if recFollow.Code != http.StatusOK || !strings.Contains(recFollow.Body.String(), "pri-ok") {
+		t.Fatalf("primary breaker should remain closed after sibling 4xx cancel; got %d body=%s", recFollow.Code, recFollow.Body.String())
+	}
+
+	// 7. Anthropic /v1/messages pre-token multi-choice chunk fails over cleanly instead of committing 200 and charging UseBound=true.
+	multiChoiceSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "data: {\"id\":\"mc1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a\"}},{\"index\":1,\"delta\":{\"content\":\"b\"}}]}\n\ndata: [DONE]\n\n")
+	}))
+	defer multiChoiceSrv.Close()
+	singleChoiceSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "data: {\"id\":\"sc1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"safe-msg\"}}]}\n\n"+
+			"data: {\"id\":\"sc1\",\"choices\":[{\"index\":0,\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":2}}\n\n"+
+			"data: [DONE]\n\n")
+	}))
+	defer singleChoiceSrv.Close()
+	coordMsg, msgMu, msgClosed, _ := newAdaptiveTestCoordServer(t)
+	hMsg, stMsg, _, cfgMsg := newTestHarnessConfig(t, fakeOAuth{}, func(c *config.Config) {
+		testRouterBackendConfig(coordMsg.URL, multiChoiceSrv.URL)(c)
+		c.RouterBackend.Models = []config.RouterBackendModelConfig{{
+			ID: "openai/gpt-6.2-astra", UpstreamID: "openai/gpt-6.2-astra",
+			MaxOutputTokens: 2048, ContextWindow: 131072,
+			Upstreams: []config.RouterBackendUpstreamConfig{
+				{BaseURL: multiChoiceSrv.URL, APIKey: "k1", UpstreamID: "openai/gpt-6.2-astra"},
+				{BaseURL: singleChoiceSrv.URL, APIKey: "k2", UpstreamID: "openai/gpt-6.2-astra"},
+			},
+		}}
+	})
+	keyMsg := createAccountAndKey(t, stMsg, cfgMsg, "acct-msg-multichoice")
+	reqMsg := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"openai/gpt-6.2-astra","max_tokens":64,"stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+	reqMsg.Header.Set("Content-Type", "application/json")
+	reqMsg.Header.Set("Authorization", "Bearer "+keyMsg)
+	recMsg := httptest.NewRecorder()
+	hMsg.ServeHTTP(recMsg, reqMsg)
+	if recMsg.Code != http.StatusOK || !strings.Contains(recMsg.Body.String(), "safe-msg") {
+		t.Fatalf("/v1/messages multi-choice pre-token failover expected 200 with safe-msg, got %d body=%s", recMsg.Code, recMsg.Body.String())
+	}
+	msgMu.Lock()
+	lastMsgClose := (*msgClosed)[len(*msgClosed)-1]
+	msgMu.Unlock()
+	if lastMsgClose.UseBound {
+		t.Fatalf("expected UseBound=false clean settlement on /v1/messages failover, got %+v", lastMsgClose)
+	}
+
+	// Single multi-choice upstream must fail pre-token with 502 and zero-credit close (UseBound=false).
+	coordMsgOnly, msgOnlyMu, msgOnlyClosed, _ := newAdaptiveTestCoordServer(t)
+	hMsgOnly, stMsgOnly, _, cfgMsgOnly := newTestHarnessConfig(t, fakeOAuth{}, func(c *config.Config) {
+		testRouterBackendConfig(coordMsgOnly.URL, multiChoiceSrv.URL)(c)
+		c.RouterBackend.Models = []config.RouterBackendModelConfig{{
+			ID: "openai/gpt-6.2-astra", UpstreamID: "openai/gpt-6.2-astra",
+			MaxOutputTokens: 2048, ContextWindow: 131072,
+			Upstreams: []config.RouterBackendUpstreamConfig{{BaseURL: multiChoiceSrv.URL, APIKey: "k1", UpstreamID: "openai/gpt-6.2-astra"}},
+		}}
+	})
+	keyMsgOnly := createAccountAndKey(t, stMsgOnly, cfgMsgOnly, "acct-msg-only-mc")
+	reqMsgOnly := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"openai/gpt-6.2-astra","max_tokens":64,"stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+	reqMsgOnly.Header.Set("Content-Type", "application/json")
+	reqMsgOnly.Header.Set("Authorization", "Bearer "+keyMsgOnly)
+	recMsgOnly := httptest.NewRecorder()
+	hMsgOnly.ServeHTTP(recMsgOnly, reqMsgOnly)
+	if recMsgOnly.Code != http.StatusBadGateway {
+		t.Fatalf("/v1/messages single multi-choice expected 502, got %d body=%s", recMsgOnly.Code, recMsgOnly.Body.String())
+	}
+	msgOnlyMu.Lock()
+	lastOnlyClose := (*msgOnlyClosed)[len(*msgOnlyClosed)-1]
+	msgOnlyMu.Unlock()
+	if lastOnlyClose.UseBound {
+		t.Fatalf("expected UseBound=false when single multi-choice upstream fails pre-token, got %+v", lastOnlyClose)
+	}
+
+	// 8. earliestRateLimitRetryAfterSeconds ignores hard-broken (breakerOpen) upstreams.
+	mgrRetry := newRouterBackendManager(baseCfg, "sec", 30*time.Second)
+	mgrRetry.breakerMu.Lock()
+	stBroken := mgrRetry.breakerState("https://u0.example")
+	stBroken.openUntil = now.Add(30 * time.Second)
+	stBroken.rateLimitUntil = now.Add(2 * time.Second)
+	stCool := mgrRetry.breakerState("https://u2.example")
+	stCool.rateLimitUntil = now.Add(18 * time.Second)
+	mgrRetry.breakerMu.Unlock()
+	if got := mgrRetry.earliestRateLimitRetryAfterSeconds(mMixed, now); got != 18 {
+		t.Fatalf("expected Retry-After to skip broken upstream and return 18, got %d", got)
+	}
 }

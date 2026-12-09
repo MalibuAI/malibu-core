@@ -2019,6 +2019,36 @@ func (s *Server) handleRoutedChat(
 	s.dispatchRoutedChat(w, r, modelCfg, subject, rawBody, chat, demand, false, true, nil)
 }
 
+// newRoutedChatRequest builds an upstream chat completion request carrying only
+// allowlisted headers and optional request-write tracking.
+func newRoutedChatRequest(ctx context.Context, target routedUpstreamTarget, bodyBytes []byte, stream bool, wrote *atomic.Bool) (*http.Request, error) {
+	reqCtx := ctx
+	if wrote != nil {
+		trace := &httptrace.ClientTrace{
+			WroteRequest: func(info httptrace.WroteRequestInfo) {
+				if info.Err == nil {
+					wrote.Store(true)
+				}
+			},
+		}
+		reqCtx = httptrace.WithClientTrace(ctx, trace)
+	}
+	upURL := target.baseURL + "/v1/chat/completions"
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, upURL, bytes.NewReader(bodyBytes))
+	if err != nil {
+		return nil, err
+	}
+	// Only send Authorization, Content-Type, Accept upstream.
+	req.Header.Set("Authorization", "Bearer "+target.apiKey)
+	req.Header.Set("Content-Type", "application/json")
+	if stream {
+		req.Header.Set("Accept", "text/event-stream")
+	} else {
+		req.Header.Set("Accept", "application/json")
+	}
+	return req, nil
+}
+
 func (s *Server) dispatchRoutedChat(
 	w http.ResponseWriter,
 	r *http.Request,
@@ -2487,6 +2517,12 @@ func (s *Server) dispatchRoutedChat(
 						startIdx = len(targets)
 						break
 					}
+					// If a hedged sibling short-circuited on non-failover 4xx and canceled this attempt
+					// while upCtx stayed live, skip recording a spurious failure or breaker strike.
+					if upCtx.Err() == nil && failed.httpStatus == 0 &&
+						(errors.Is(failed.reqErr, context.Canceled) || errors.Is(failed.probeErr, context.Canceled)) {
+						continue
+					}
 					if upCtx.Err() != nil && (failed.reqErr != nil || (failed.probeErr != nil && !failed.probe.isTTFTTimeout)) {
 						lastCloseReason = "upstream_header_timeout"
 						lastHTTPStatus = http.StatusGatewayTimeout
@@ -2505,6 +2541,13 @@ func (s *Server) dispatchRoutedChat(
 						lastErrMsg = "Routed backend temporarily unavailable"
 					} else if failed.probeErr != nil {
 						recordProbeFailure(failed.target, failed.probe, failed.elapsed)
+					} else if isTimeoutError(failed.reqErr) {
+						recordTargetOutcome(failed.target, false, http.StatusGatewayTimeout, 0, failed.elapsed, upCtx.Err() == nil)
+						lastCloseReason = "upstream_header_timeout"
+						lastHTTPStatus = http.StatusGatewayTimeout
+						lastErrType = "api_error"
+						lastErrCode = "routed_backend_unavailable"
+						lastErrMsg = "Routed backend request timed out"
 					} else if failed.reqErr != nil {
 						recordTargetOutcome(failed.target, false, http.StatusBadGateway, 0, failed.elapsed, upCtx.Err() == nil)
 						lastCloseReason = "upstream_transport_error"
@@ -2565,15 +2608,7 @@ func (s *Server) dispatchRoutedChat(
 		}
 
 		var wroteRequest atomic.Bool
-		trace := &httptrace.ClientTrace{
-			WroteRequest: func(info httptrace.WroteRequestInfo) {
-				if info.Err == nil {
-					wroteRequest.Store(true)
-				}
-			},
-		}
-		upURL := target.baseURL + "/v1/chat/completions"
-		upReq, reqErr := http.NewRequestWithContext(httptrace.WithClientTrace(upCtx, trace), http.MethodPost, upURL, bytes.NewReader(attemptBody))
+		upReq, reqErr := newRoutedChatRequest(upCtx, target, attemptBody, chat.Stream, &wroteRequest)
 		if reqErr != nil {
 			lastCloseReason = "request_build_failed"
 			lastHTTPStatus = http.StatusServiceUnavailable
@@ -2581,14 +2616,6 @@ func (s *Server) dispatchRoutedChat(
 			lastErrCode = "routed_backend_unavailable"
 			lastErrMsg = "Routed backend unavailable"
 			continue
-		}
-		// Only send Authorization, Content-Type, Accept upstream.
-		upReq.Header.Set("Authorization", "Bearer "+target.apiKey)
-		upReq.Header.Set("Content-Type", "application/json")
-		if chat.Stream {
-			upReq.Header.Set("Accept", "text/event-stream")
-		} else {
-			upReq.Header.Set("Accept", "application/json")
 		}
 
 		attemptStart := time.Now()

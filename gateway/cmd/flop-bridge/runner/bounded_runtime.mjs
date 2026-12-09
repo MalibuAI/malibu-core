@@ -194,6 +194,7 @@ export async function createBoundedDirectRuntime(options, deps = {}) {
   const openRetryDelayMs = Math.max(0, Number(options.openRetryDelayMs ?? 4_000));
   const offerTimeoutMs = Math.max(500, Number(options.offerTimeoutMs ?? 8_000));
   const closeBudgetMs = Math.max(1_000, Number(options.closeBudgetMs ?? 240_000));
+  const closeDeliveryBudgetMs = Math.max(1_000, Number(options.closeDeliveryBudgetMs ?? 120_000));
   const pauseMs = Math.max(10, Number(options.pauseMs ?? 1_000));
   const via = String(options.via || "auto").toLowerCase();
 
@@ -202,6 +203,7 @@ export async function createBoundedDirectRuntime(options, deps = {}) {
     sessionPhase: false,
     turnVerified: false,
     deferredRefund: null,
+    lastChannel: null,
   };
 
   let viewFn = deps.view;
@@ -454,16 +456,21 @@ export async function createBoundedDirectRuntime(options, deps = {}) {
         return snap;
       }
 
+      const refundBlock =
+        channel.state === "PendingAck"
+          ? channel.authoredOpenedAt + FORCE_OPEN_ACK_WINDOW_BLOCKS
+          : channel.openedAt + channel.maxDuration;
+      state.lastChannel = {
+        channelId: formatHashValue(id),
+        refundableAfterBlock: Number(refundBlock),
+      };
+
       // If runDirectSession failed post-open with zero verified turns, its catch
       // calls await refund(). Avoid blocking ~60 minutes waiting for maxDuration.
       if (state.sessionPhase && !state.turnVerified) {
         if (channel.state === "Closed") {
           return snap;
         }
-        const refundBlock =
-          channel.state === "PendingAck"
-            ? channel.authoredOpenedAt + FORCE_OPEN_ACK_WINDOW_BLOCKS
-            : channel.openedAt + channel.maxDuration;
         if (snap.block > refundBlock) {
           return snap;
         }
@@ -583,18 +590,21 @@ export async function createBoundedDirectRuntime(options, deps = {}) {
       const deadlineMs = enteredAt + Math.min(closeBudgetMs, Math.max(30_000, lifetimeBudgetMs));
       const nextStepDeadline = () => Math.min(deadlineMs, Date.now() + 60_000);
 
-      let result = null;
+      let result;
       let deliveryError;
       try {
-        const dDeadline = nextStepDeadline();
+        const dDeadline = Math.min(deadlineMs, Date.now() + closeDeliveryBudgetMs);
+        const notifySignal = AbortSignal.timeout(Math.max(1, dDeadline - Date.now()));
         result = await beforeDeadline(
-          cc.notifyMinerClose(
-            endpoint,
-            claim,
-            undefined,
-            AbortSignal.timeout(Math.max(1, dDeadline - Date.now())),
-            signedHeaders(claim.channelId, key),
-          ),
+          deps.notifyMinerClose
+            ? deps.notifyMinerClose(endpoint, claim, key, notifySignal)
+            : cc.notifyMinerClose(
+                endpoint,
+                claim,
+                undefined,
+                notifySignal,
+                signedHeaders(claim.channelId, key),
+              ),
           dDeadline,
           "cooperative close delivery timed out",
         );
@@ -693,11 +703,24 @@ export async function createBoundedDirectRuntime(options, deps = {}) {
 
   return {
     runtime,
-    markTurnVerified() {
+    markTurnVerified(channelId) {
       state.turnVerified = true;
+      if (channelId !== undefined && !state.lastChannel) {
+        state.lastChannel = {
+          channelId: formatHashValue(channelId),
+          refundableAfterBlock: null,
+        };
+      }
     },
     getDeferredRefund() {
       return state.deferredRefund;
+    },
+    getPostTurnContext() {
+      return {
+        turnVerified: state.turnVerified,
+        channelId: state.lastChannel?.channelId ?? null,
+        refundableAfterBlock: state.lastChannel?.refundableAfterBlock ?? null,
+      };
     },
   };
 }

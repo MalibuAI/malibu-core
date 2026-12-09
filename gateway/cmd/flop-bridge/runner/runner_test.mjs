@@ -433,3 +433,219 @@ test("bounded runtime times out stalled PendingAck cleanly with channel metadata
   assert.equal(out.channel_id, "0x" + "cd".repeat(32));
   assert.equal(out.refundable_after_block, 800);
 });
+
+test("bounded runtime reconciles finalized settlement after notifyMinerClose timeout", async () => {
+  const channelId = new Uint8Array(32).fill(0x11);
+  const finalRoot = new Uint8Array(32).fill(0x22);
+  const measuredRoot = new Uint8Array(32).fill(0x33);
+  const agentSig = new Uint8Array(64).fill(0x44);
+  const txHex = "0x" + "55".repeat(32);
+
+  const u8aEq = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
+  let viewBlock = 100n;
+
+  const mockApi = {
+    genesisHash: { toU8a: () => new Uint8Array(32) },
+    rpc: {
+      chain: {
+        getBlockHash: async (h) => `hash-${h}`,
+        getBlock: async () => ({
+          block: {
+            extrinsics: [
+              {
+                hash: { toHex: () => txHex },
+                method: {
+                  section: "computeChannel",
+                  method: "settle",
+                  args: [
+                    "0x" + "11".repeat(32),
+                    "0x" + "22".repeat(32),
+                    "42",
+                    "0x" + "33".repeat(32),
+                    "0x" + "44".repeat(64),
+                    { isSome: false },
+                  ],
+                },
+              },
+            ],
+          },
+        }),
+      },
+    },
+    at: async () => ({
+      query: {
+        system: {
+          events: async () => [
+            {
+              phase: { asApplyExtrinsic: { toNumber: () => 0 } },
+              event: {
+                section: "computeChannel",
+                method: "Settled",
+                data: ["0x" + "11".repeat(32), "1000", "0", "42", { isTrue: true }],
+              },
+            },
+          ],
+        },
+      },
+    }),
+  };
+
+  const baseClaim = {
+    channelId,
+    finalRoot,
+    aggregateGn: 42n,
+    claimedMeasuredRoot: measuredRoot,
+    agentReceiptSig: agentSig,
+    transcriptRef: null,
+  };
+
+  // Case 1: notifyMinerClose times out, but Settled landed asynchronously on-chain.
+  const boundedTimeout = await createBoundedDirectRuntime(
+    {
+      api: mockApi,
+      signer: { address: "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY" },
+      miner: "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+      endpoint: "https://miner.example.invalid",
+      model: "qwen/qwen3-14b",
+      maxFlop: 5_000_000_000_000_000_000n,
+      closeBudgetMs: 2_000,
+      closeDeliveryBudgetMs: 1_000,
+      pauseMs: 5,
+    },
+    {
+      computeChannel: { u8aEq },
+      chain: {},
+      genesisHash: new Uint8Array(32),
+      blockMs: 1000n,
+      basePerTurn: 1n,
+      view: async () => ({
+        block: viewBlock++,
+        at: {
+          query: {
+            computeChannel: {
+              channels: async () => ({
+                isSome: true,
+                unwrap: () => ({ openedAt: 95n, sla: { maxDuration: 1200n } }),
+              }),
+            },
+          },
+        },
+      }),
+      notifyMinerClose: async () => {
+        throw new Error("cooperative close delivery timed out");
+      },
+    },
+  );
+
+  const reconciled = await boundedTimeout.runtime.close(baseClaim, {}, 100n);
+  assert.equal(reconciled.cooperative, true);
+  assert.equal(reconciled.txHash, txHex);
+  assert.equal(reconciled.minerPaid, 1000n);
+  assert.equal(reconciled.aggregateGn, 42n);
+
+  // Case 2: explicit null from notifyMinerClose still yields null for fallback.
+  const boundedNull = await createBoundedDirectRuntime(
+    {
+      api: mockApi,
+      signer: { address: "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY" },
+      miner: "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+      endpoint: "https://miner.example.invalid",
+      model: "qwen/qwen3-14b",
+      maxFlop: 5_000_000_000_000_000_000n,
+      closeBudgetMs: 2_000,
+      closeDeliveryBudgetMs: 1_000,
+    },
+    {
+      computeChannel: { u8aEq },
+      chain: {},
+      genesisHash: new Uint8Array(32),
+      blockMs: 1000n,
+      basePerTurn: 1n,
+      view: async () => ({
+        block: 100n,
+        at: {
+          query: {
+            computeChannel: {
+              channels: async () => ({
+                isSome: true,
+                unwrap: () => ({ openedAt: 95n, sla: { maxDuration: 1200n } }),
+              }),
+            },
+          },
+        },
+      }),
+      notifyMinerClose: async () => null,
+    },
+  );
+
+  assert.equal(await boundedNull.runtime.close(baseClaim, {}, 100n), null);
+});
+
+test("executeRunnerInput halts failover and keeps channel metadata on post-turn settlement error", async () => {
+  const channelId = new Uint8Array(32).fill(0xef);
+  const mockClient = {
+    api: {
+      query: {
+        system: { account: async () => ({ data: { free: "10000000000000000000", frozen: "0" } }) },
+        transactionPayment: { nextFeeMultiplier: async () => "1000000000000000000" },
+      },
+    },
+    disconnect: async () => {},
+  };
+
+  const out = await executeRunnerInput(
+    {
+      network: "testnet",
+      rpcUrl: "wss://testnet.flop.network",
+      miner: "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+      endpoint: "https://miner.example.invalid",
+      model: "qwen/qwen3-14b",
+      escrowFlop: 5,
+      balanceFloorFLOP: 0.25,
+      maxFeeMultiplier: 1.5,
+      chat: { model: "qwen/qwen3-14b", messages: [{ role: "user", content: "hi" }] },
+    },
+    {
+      signer: { address: "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY" },
+      keyring: { Keyring: class {} },
+      utilCrypto: { cryptoWaitReady: async () => true },
+      runtimeFactory: async () =>
+        createBoundedDirectRuntime(
+          {
+            api: mockClient.api,
+            signer: { address: "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY" },
+            miner: "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty",
+            endpoint: "https://miner.example.invalid",
+            model: "qwen/qwen3-14b",
+            maxFlop: 5_000_000_000_000_000_000n,
+          },
+          {
+            chain: {},
+            genesisHash: new Uint8Array(32),
+            blockMs: 1000n,
+            basePerTurn: 1n,
+            snapshot: async () => ({
+              block: 100n,
+              channel: { state: "Open", openedAt: 95n, maxDuration: 1200n, authoredOpenedAt: 95n },
+            }),
+          },
+        ),
+      sdk: {
+        getFlopNetworkProfile: () => ({ rpc: "wss://testnet.flop.network" }),
+        computeChannel: { ComputeChannelChainClient: class {} },
+        FlopClient: { createWithKeypair: async () => mockClient },
+        runDirectSession: async (opts, rt) => {
+          await rt.snapshot(channelId);
+          await opts.onVerified({ gN: 100n }, { channelId });
+          throw new Error("RequiredToplocEvidenceMissing");
+        },
+      },
+    },
+  );
+
+  assert.equal(out.ok, false);
+  assert.equal(out.code, "settlement_failed");
+  assert.equal(out.failoverMiner, false);
+  assert.equal(out.channel_id, "0x" + "ef".repeat(32));
+  assert.equal(out.refundable_after_block, 1295);
+});

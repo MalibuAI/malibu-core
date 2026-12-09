@@ -405,7 +405,7 @@
    }
   },
   {
-   "go_valid": false,
+   "go_valid": true,
    "name": "wrong_model_id",
    "ops_valid": false,
    "record": {

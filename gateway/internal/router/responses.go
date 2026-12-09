@@ -641,6 +641,23 @@ func responsesImagePartToChat(m map[string]any) (map[string]any, error) {
 	if urlStr == "" {
 		return nil, fmt.Errorf("input_image.image_url is required")
 	}
+	lower := strings.ToLower(urlStr)
+	if strings.HasPrefix(lower, "data:") {
+		header, payload, ok := strings.Cut(urlStr, ",")
+		if !ok || payload == "" {
+			return nil, fmt.Errorf("input_image.image_url is invalid")
+		}
+		switch strings.ToLower(header) {
+		case "data:image/png;base64",
+			"data:image/jpeg;base64",
+			"data:image/webp;base64",
+			"data:image/gif;base64":
+		default:
+			return nil, fmt.Errorf("input_image.image_url must use a supported image media type")
+		}
+	} else if !strings.HasPrefix(lower, "https://") {
+		return nil, fmt.Errorf("input_image.image_url must be a data:image/*;base64 URL or https:// URL")
+	}
 	imgObj := map[string]any{"url": urlStr}
 	if detail, ok := m["detail"].(string); ok && strings.TrimSpace(detail) != "" {
 		switch detail {

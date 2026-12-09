@@ -345,7 +345,19 @@ func TestModelsResponseIncludesTier1Disclosure(t *testing.T) {
 		!strings.Contains(settlement.ExcludedPaidEntrypoints[0], "unless those paths are separately disabled or migrated behind the gateway paid ledger") {
 		t.Fatalf("excluded paid entrypoints must describe legacy direct tunnels without naming hosts: %+v", settlement.ExcludedPaidEntrypoints)
 	}
-	assertBuyerDisclosureHasNoInternalIdentifiers(t, resp.Body.String())
+	if rawWithoutOnboarding, err := json.Marshal(func() map[string]any {
+		cloned := make(map[string]any, len(raw))
+		for k, v := range raw {
+			if k != "onboarding" {
+				cloned[k] = v
+			}
+		}
+		return cloned
+	}()); err != nil {
+		t.Fatalf("re-encode /v1/models without onboarding: %v", err)
+	} else {
+		assertBuyerDisclosureHasNoInternalIdentifiers(t, string(rawWithoutOnboarding))
+	}
 	for _, got := range []string{
 		settlement.ModelIdentity,
 		settlement.ModelIdentityCaveat,

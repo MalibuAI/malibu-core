@@ -424,15 +424,62 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 	})
 }
 
+func hasModelsCredentialOrSelectorHeaders(r *http.Request) bool {
+	return len(r.Header.Values("Authorization")) > 0 ||
+		len(r.Header.Values("X-Demo-Token")) > 0 ||
+		len(r.Header.Values("X-Api-Key")) > 0 ||
+		len(r.Header.Values(poolSelectHeader)) > 0 ||
+		len(r.Header.Values("X-MacProvider-Session-Signature")) > 0 ||
+		len(r.Header.Values("X-MacProvider-Session-Timestamp")) > 0
+}
+
+func modelsOnboardingMetadata() map[string]string {
+	return map[string]string{
+		"skill_url":            "https://get.malibu.tech/skill.md",
+		"llms_url":             "https://malibu.tech/llms.txt",
+		"rate_card_url":        "https://api.malibu.tech/v1/rate-card",
+		"plans_url":            "https://malibu.tech/plans",
+		"wallet_challenge_url": "https://api.malibu.tech/v1/auth/wallet/challenge",
+		"wallet_verify_url":    "https://api.malibu.tech/v1/auth/wallet/verify",
+		"console_url":          "https://malibu.tech/console/",
+	}
+}
+
+func addVaryHeaders(h http.Header, names ...string) {
+	existing := make(map[string]struct{})
+	for _, val := range h.Values("Vary") {
+		for _, part := range strings.Split(val, ",") {
+			if trimmed := strings.TrimSpace(part); trimmed != "" {
+				existing[strings.ToLower(trimmed)] = struct{}{}
+			}
+		}
+	}
+	for _, name := range names {
+		key := strings.ToLower(strings.TrimSpace(name))
+		if key == "" {
+			continue
+		}
+		if _, ok := existing[key]; ok {
+			continue
+		}
+		h.Add("Vary", name)
+		existing[key] = struct{}{}
+	}
+}
+
 func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	start := s.now()
 	if r.Method != http.MethodGet {
 		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
 		return
 	}
-	authn, ok := s.authenticateAny(w, r)
-	if !ok {
-		return
+	var authn authResult
+	if hasModelsCredentialOrSelectorHeaders(r) {
+		var ok bool
+		authn, ok = s.authenticateAny(w, r)
+		if !ok {
+			return
+		}
 	}
 	if authn.WalletSession != nil {
 		s.setWalletSessionHeaders(w.Header())
@@ -513,7 +560,9 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	if authn.WalletSession != nil {
 		filterModelsForWalletSession(body, walletModelAllowlist(authn.WalletSession.Session))
 	}
+	body["onboarding"] = modelsOnboardingMetadata()
 	copyCleanHeadersWithoutPoolModelDisclosure(w.Header(), resp.Header)
+	addVaryHeaders(w.Header(), "Authorization", "X-Demo-Token", "X-Api-Key", poolSelectHeader)
 	writeJSON(w, http.StatusOK, body)
 }
 

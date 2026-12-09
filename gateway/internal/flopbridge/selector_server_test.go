@@ -437,6 +437,40 @@ func TestServerOpenAIChatStreamingFailoverAndSecurity(t *testing.T) {
 	if strings.Contains(failRec.Body.String(), "internal-secret") || strings.Contains(failRec.Body.String(), "mnemonic") {
 		t.Fatalf("error response leaked internal string: %s", failRec.Body.String())
 	}
+
+	// 5. Post-turn settlement failure must not fail over to a second miner.
+	attempt.Store(0)
+	runner.mu.Lock()
+	runner.handler = func(ctx context.Context, req SessionRequest) (SessionResult, error) {
+		attempt.Add(1)
+		return SessionResult{}, mapRunnerError(runnerOutputEnvelope{
+			OK:                   false,
+			Code:                 "settlement_failed",
+			Message:              "FLOP post-turn settlement did not finalize; inspect channel before retrying",
+			FailoverMiner:        false,
+			ChannelID:            "0xefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
+			RefundableAfterBlock: 1149383,
+		})
+	}
+	runner.mu.Unlock()
+
+	settleFailReq := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{
+		"model": "Qwen/Qwen3-14B",
+		"messages": [{"role":"user","content":"Hi"}]
+	}`))
+	settleFailReq.Header.Set("Content-Type", "application/json")
+	settleFailReq.Header.Set("Authorization", "Bearer bridge-test-secret")
+	settleFailRec := httptest.NewRecorder()
+	srv.ServeHTTP(settleFailRec, settleFailReq)
+	if settleFailRec.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502 on settlement_failed, got %d: %s", settleFailRec.Code, settleFailRec.Body.String())
+	}
+	if attempt.Load() != 1 {
+		t.Fatalf("expected 1 attempt on post-turn settlement_failed (no failover), got %d", attempt.Load())
+	}
+	if !strings.Contains(settleFailRec.Body.String(), `"code":"settlement_failed"`) {
+		t.Fatalf("expected settlement_failed error code, got %s", settleFailRec.Body.String())
+	}
 }
 
 func TestWalletQueueSerializationSaturationAndNodeRunner(t *testing.T) {

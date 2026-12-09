@@ -158,8 +158,8 @@ export async function executeRunnerInput(input, deps = {}) {
         maxFeeMultiplierRaw,
         ...(bounded
           ? {
-              onVerified: async () => {
-                bounded.markTurnVerified();
+              onVerified: async (_turn, settlement) => {
+                bounded.markTurnVerified(settlement?.channelId);
               },
             }
           : {}),
@@ -182,7 +182,11 @@ export async function executeRunnerInput(input, deps = {}) {
 
     return normalizeSessionOutput(result);
   } catch (err) {
-    return classifyRunnerError(err, bounded?.getDeferredRefund?.() ?? null);
+    return classifyRunnerError(
+      err,
+      bounded?.getDeferredRefund?.() ?? null,
+      bounded?.getPostTurnContext?.() ?? null,
+    );
   } finally {
     if (client && typeof client.disconnect === "function") {
       try {

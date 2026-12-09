@@ -200,7 +200,7 @@ function findBoundedMeta(err, visited = new Set()) {
  * Map a runtime exception into a safe structured error envelope without
  * exposing wallet seeds, passwords, local paths, or endpoints.
  */
-export function classifyRunnerError(err, deferredRefund = null) {
+export function classifyRunnerError(err, deferredRefund = null, postTurn = null) {
   const bounded = findBoundedMeta(err);
   if (bounded) {
     const channelId = formatHashValue(bounded.channelId ?? deferredRefund?.channelId);
@@ -224,6 +224,18 @@ export function classifyRunnerError(err, deferredRefund = null) {
       code: "miner_rejected",
       message: "FLOP miner rejected or failed session; channel refund deferred",
       failoverMiner: true,
+      ...(channelId ? { channel_id: channelId } : {}),
+      ...(Number.isFinite(refBlock) && refBlock > 0 ? { refundable_after_block: refBlock } : {}),
+    };
+  }
+  if (postTurn?.turnVerified) {
+    const channelId = formatHashValue(postTurn.channelId);
+    const refBlock = Number(postTurn.refundableAfterBlock);
+    return {
+      ok: false,
+      code: "settlement_failed",
+      message: "FLOP post-turn settlement did not finalize; inspect channel before retrying",
+      failoverMiner: false,
       ...(channelId ? { channel_id: channelId } : {}),
       ...(Number.isFinite(refBlock) && refBlock > 0 ? { refundable_after_block: refBlock } : {}),
     };

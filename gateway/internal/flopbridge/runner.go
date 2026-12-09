@@ -288,6 +288,15 @@ func mapRunnerError(out runnerOutputEnvelope) *SessionError {
 			ChannelID:            channelID,
 			RefundableAfterBlock: out.RefundableAfterBlock,
 		}
+	case "settlement_failed":
+		return &SessionError{
+			Code:                 code,
+			Message:              scrubErrorText(out.Message, "FLOP post-turn settlement did not finalize; inspect channel before retrying"),
+			HTTPStatus:           http.StatusBadGateway,
+			FailoverMiner:        false,
+			ChannelID:            channelID,
+			RefundableAfterBlock: out.RefundableAfterBlock,
+		}
 	case "timeout":
 		return &SessionError{
 			Code:                 code,

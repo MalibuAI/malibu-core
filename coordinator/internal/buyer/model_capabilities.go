@@ -38,13 +38,15 @@ import (
 //   - vision: at least one provider passes providerSupportsVision.
 //   - context_length: the largest advertised max_context_tokens.
 type modelCapabilities struct {
-	Tools          bool     `json:"tools"`
-	ToolChoice     []string `json:"tool_choice"`
-	Reasoning      bool     `json:"reasoning"`
-	ResponseFormat bool     `json:"response_format"`
-	Vision         bool     `json:"vision"`
-	ContextLength  int      `json:"context_length"`
-	EHBP           bool     `json:"ehbp,omitempty"`
+	Tools                     bool     `json:"tools"`
+	ToolChoice                []string `json:"tool_choice"`
+	Reasoning                 bool     `json:"reasoning"`
+	SupportedReasoningEfforts []string `json:"supported_reasoning_efforts,omitempty"`
+	ReasoningField            string   `json:"reasoning_field,omitempty"`
+	ResponseFormat            bool     `json:"response_format"`
+	Vision                    bool     `json:"vision"`
+	ContextLength             int      `json:"context_length"`
+	EHBP                      bool     `json:"ehbp,omitempty"`
 }
 
 // toolGrammarProviderMinVersion is the first provider CLI that parses every
@@ -307,6 +309,15 @@ func finishModelCapabilities(entry *modelEntry) {
 	}
 	if caps.Reasoning {
 		params = append(params, "reasoning_effort")
+		if len(caps.SupportedReasoningEfforts) == 0 {
+			caps.SupportedReasoningEfforts = []string{"none", "low", "medium", "high", "max"}
+		}
+		if caps.ReasoningField == "" {
+			caps.ReasoningField = "reasoning_content"
+		}
+	} else {
+		caps.SupportedReasoningEfforts = nil
+		caps.ReasoningField = ""
 	}
 	if caps.ResponseFormat {
 		params = append(params, "response_format")

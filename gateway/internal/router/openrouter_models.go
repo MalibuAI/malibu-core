@@ -650,3 +650,19 @@ func formatUSDPerToken(creditsPerMtok int64, usdPerMillionCredits float64) strin
 	}
 	return s
 }
+
+func lookupOpenRouterListingCreatedAt(ids ...string) int64 {
+	for _, raw := range ids {
+		norm := config.NormalizeModelKey(raw)
+		lower := strings.ToLower(strings.TrimSpace(raw))
+		for _, listing := range openRouterListings {
+			if norm != "" && (norm == listing.CatalogKey || norm == config.NormalizeModelKey(listing.PoolID)) {
+				return listing.Created
+			}
+			if lower != "" && (lower == strings.ToLower(listing.OpenRouterSlug) || lower == strings.ToLower(listing.PoolID)) {
+				return listing.Created
+			}
+		}
+	}
+	return 0
+}

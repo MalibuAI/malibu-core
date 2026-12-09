@@ -34,6 +34,7 @@ type upstreamModelsListResponse struct {
 
 type upstreamDiscoveredModel struct {
 	ID                  string                         `json:"id"`
+	Created             int64                          `json:"created"`
 	OwnedBy             string                         `json:"owned_by"`
 	ContextLength       int                            `json:"context_length"`
 	MaxContextTokens    int                            `json:"max_context_tokens"`
@@ -55,12 +56,16 @@ type upstreamDiscoveredArch struct {
 }
 
 type upstreamDiscoveredCaps struct {
-	ContextLength   int  `json:"context_length"`
-	MaxContextToken int  `json:"max_context_tokens"`
-	Vision          bool `json:"vision"`
-	Tools           bool `json:"tools"`
-	Reasoning       bool `json:"reasoning"`
-	ResponseFormat  bool `json:"response_format"`
+	ContextLength             int      `json:"context_length"`
+	MaxContextToken           int      `json:"max_context_tokens"`
+	MaxOutputTokens           int64    `json:"max_output_tokens"`
+	Vision                    bool     `json:"vision"`
+	Tools                     bool     `json:"tools"`
+	CustomTools               *bool    `json:"custom_tools"`
+	Reasoning                 bool     `json:"reasoning"`
+	SupportedReasoningEfforts []string `json:"supported_reasoning_efforts"`
+	ReasoningField            string   `json:"reasoning_field"`
+	ResponseFormat            bool     `json:"response_format"`
 }
 
 func discoveryPatternMatches(patterns []string, modelID string) bool {
@@ -176,6 +181,9 @@ func convertDiscoveredModel(raw upstreamDiscoveredModel, src config.RouterBacken
 	}
 
 	maxOut := raw.MaxOutputTokens
+	if maxOut <= 0 && raw.Capabilities != nil && raw.Capabilities.MaxOutputTokens > 0 {
+		maxOut = raw.Capabilities.MaxOutputTokens
+	}
 	if maxOut <= 0 && raw.TopProvider != nil && raw.TopProvider.MaxCompletionTokens > 0 {
 		maxOut = raw.TopProvider.MaxCompletionTokens
 	}
@@ -191,11 +199,26 @@ func convertDiscoveredModel(raw upstreamDiscoveredModel, src config.RouterBacken
 	}
 
 	var vision, tools, reasoning, responseFormat bool
+	var customToolsPtr *bool
+	var supportedEfforts []string
+	var reasoningField string
 	if raw.Capabilities != nil {
 		vision = raw.Capabilities.Vision
 		tools = raw.Capabilities.Tools
 		reasoning = raw.Capabilities.Reasoning
 		responseFormat = raw.Capabilities.ResponseFormat
+		if raw.Capabilities.CustomTools != nil {
+			v := *raw.Capabilities.CustomTools
+			customToolsPtr = &v
+		}
+		for _, rawEffort := range raw.Capabilities.SupportedReasoningEfforts {
+			if config.ValidReasoningEffortValue(rawEffort) {
+				supportedEfforts = append(supportedEfforts, strings.ToLower(strings.TrimSpace(rawEffort)))
+			}
+		}
+		if config.ValidReasoningFieldValue(raw.Capabilities.ReasoningField) {
+			reasoningField = strings.TrimSpace(raw.Capabilities.ReasoningField)
+		}
 	}
 	if !vision && raw.Architecture != nil {
 		for _, mod := range raw.Architecture.InputModalities {
@@ -212,6 +235,9 @@ func convertDiscoveredModel(raw upstreamDiscoveredModel, src config.RouterBacken
 		switch strings.ToLower(strings.TrimSpace(p)) {
 		case "tools", "tool_choice":
 			tools = true
+		case "custom_tools":
+			t := true
+			customToolsPtr = &t
 		case "reasoning", "reasoning_effort", "include_reasoning":
 			reasoning = true
 		case "response_format", "structured_outputs":
@@ -220,19 +246,23 @@ func convertDiscoveredModel(raw upstreamDiscoveredModel, src config.RouterBacken
 	}
 
 	return config.RouterBackendModelConfig{
-		ID:                   id,
-		UpstreamID:           id,
-		OwnedBy:              ownedBy,
-		BaseURL:              normalizeDiscoveryBaseURL(src.BaseURL),
-		APIKey:               strings.TrimSpace(src.APIKey),
-		HeaderTimeoutSeconds: src.HeaderTimeoutSeconds,
-		AllowSpillover:       src.AllowSpillover,
-		MaxOutputTokens:      maxOut,
-		ContextWindow:        ctxLen,
-		Vision:               vision,
-		Reasoning:            reasoning,
-		Tools:                tools,
-		ResponseFormat:       responseFormat,
+		ID:                        id,
+		UpstreamID:                id,
+		OwnedBy:                   ownedBy,
+		BaseURL:                   normalizeDiscoveryBaseURL(src.BaseURL),
+		APIKey:                    strings.TrimSpace(src.APIKey),
+		HeaderTimeoutSeconds:      src.HeaderTimeoutSeconds,
+		AllowSpillover:            src.AllowSpillover,
+		MaxOutputTokens:           maxOut,
+		ContextWindow:             ctxLen,
+		Vision:                    vision,
+		Reasoning:                 reasoning,
+		SupportedReasoningEfforts: supportedEfforts,
+		ReasoningField:            reasoningField,
+		Tools:                     tools,
+		CustomTools:               customToolsPtr,
+		ResponseFormat:            responseFormat,
+		CreatedAt:                 raw.Created,
 	}
 }
 
@@ -424,7 +454,7 @@ func (s *Server) RefreshRouterBackendDiscovery(ctx context.Context) (int, error)
 			cooldown = cur.breakerCooldown
 		}
 	}
-	merged, added := mergeBaseAndDiscoveredModels(mgr.baseModels, discovered)
+	merged, added := mergeBaseAndDiscoveredModelsWithEnrich(mgr.baseModels, discovered, mgr.cfg.Discovery.ShouldEnrichStaticModels())
 	next := buildRouterBackendState(
 		merged,
 		max(mgr.cfg.PerModelConcurrency, 1),

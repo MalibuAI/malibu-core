@@ -4397,6 +4397,9 @@ func generatedDeltaStringBytes(raw json.RawMessage) (int64, bool) {
 			Function *struct {
 				Arguments *string `json:"arguments"`
 			} `json:"function"`
+			Custom *struct {
+				Input *string `json:"input"`
+			} `json:"custom"`
 		} `json:"tool_calls"`
 	}
 	if err := json.Unmarshal(raw, &delta); err != nil {
@@ -4419,6 +4422,9 @@ func generatedDeltaStringBytes(raw json.RawMessage) (int64, bool) {
 	for _, tc := range delta.ToolCalls {
 		if tc.Function != nil && tc.Function.Arguments != nil {
 			n += int64(len(*tc.Function.Arguments))
+		}
+		if tc.Custom != nil && tc.Custom.Input != nil {
+			n += int64(len(*tc.Custom.Input))
 		}
 	}
 	return n, true

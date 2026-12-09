@@ -68,9 +68,16 @@ type RouterBackendDiscoveryConfig struct {
 	Allowlist              []string                             `yaml:"allowlist,omitempty" json:"allowlist,omitempty"`
 	Blocklist              []string                             `yaml:"blocklist,omitempty" json:"blocklist,omitempty"`
 	RequireRateCardRow     bool                                 `yaml:"require_rate_card_row,omitempty" json:"require_rate_card_row,omitempty"`
+	EnrichStaticModels     *bool                                `yaml:"enrich_static_models,omitempty" json:"enrich_static_models,omitempty"`
 	DefaultMaxOutputTokens int64                                `yaml:"default_max_output_tokens,omitempty" json:"default_max_output_tokens,omitempty"`
 	DefaultContextWindow   int                                  `yaml:"default_context_window,omitempty" json:"default_context_window,omitempty"`
 	Sources                []RouterBackendDiscoverySourceConfig `yaml:"sources,omitempty" json:"sources,omitempty"`
+}
+
+// ShouldEnrichStaticModels reports whether discovery refreshes static route
+// limits and capabilities when a matching upstream/alias model is discovered.
+func (d RouterBackendDiscoveryConfig) ShouldEnrichStaticModels() bool {
+	return d.EnrichStaticModels != nil && *d.EnrichStaticModels
 }
 
 type RouterBackendDiscoverySourceConfig struct {
@@ -89,26 +96,86 @@ type RouterBackendUpstreamConfig struct {
 }
 
 type RouterBackendModelConfig struct {
-	ID                   string                        `yaml:"id" json:"id"`
-	UpstreamID           string                        `yaml:"upstream_id" json:"upstream_id"`
-	Aliases              []string                      `yaml:"aliases,omitempty" json:"aliases,omitempty"`
-	OwnedBy              string                        `yaml:"owned_by" json:"owned_by,omitempty"`
-	BaseURL              string                        `yaml:"base_url,omitempty" json:"base_url,omitempty"`
-	APIKey               string                        `yaml:"api_key,omitempty" json:"api_key,omitempty"`
-	HeaderTimeoutSeconds int                           `yaml:"header_timeout_s,omitempty" json:"header_timeout_s,omitempty"`
-	Upstreams            []RouterBackendUpstreamConfig `yaml:"upstreams,omitempty" json:"upstreams,omitempty"`
-	AllowSpillover       bool                          `yaml:"allow_spillover,omitempty" json:"allow_spillover,omitempty"`
-	MaxOutputTokens      int64                         `yaml:"max_output_tokens" json:"max_output_tokens"`
-	ContextWindow        int                           `yaml:"context_window" json:"context_window"`
-	Vision               bool                          `yaml:"vision,omitempty" json:"vision,omitempty"`
-	AllowRemoteImageURLs bool                          `yaml:"allow_remote_image_urls,omitempty" json:"allow_remote_image_urls,omitempty"`
-	ImageTokenBound      int                           `yaml:"image_token_bound,omitempty" json:"image_token_bound,omitempty"`
-	Reasoning            bool                          `yaml:"reasoning" json:"reasoning,omitempty"`
-	Tools                bool                          `yaml:"tools" json:"tools,omitempty"`
-	ResponseFormat       bool                          `yaml:"response_format" json:"response_format,omitempty"`
-	EHBPEnabled          bool                          `yaml:"ehbp_enabled" json:"ehbp_enabled,omitempty"`
-	EHBPUpstreamURL      string                        `yaml:"ehbp_upstream_url" json:"ehbp_upstream_url,omitempty"`
-	EHBPInboundToken     string                        `yaml:"ehbp_inbound_token" json:"ehbp_inbound_token,omitempty"`
+	ID                        string                        `yaml:"id" json:"id"`
+	UpstreamID                string                        `yaml:"upstream_id" json:"upstream_id"`
+	Aliases                   []string                      `yaml:"aliases,omitempty" json:"aliases,omitempty"`
+	OwnedBy                   string                        `yaml:"owned_by" json:"owned_by,omitempty"`
+	BaseURL                   string                        `yaml:"base_url,omitempty" json:"base_url,omitempty"`
+	APIKey                    string                        `yaml:"api_key,omitempty" json:"api_key,omitempty"`
+	HeaderTimeoutSeconds      int                           `yaml:"header_timeout_s,omitempty" json:"header_timeout_s,omitempty"`
+	Upstreams                 []RouterBackendUpstreamConfig `yaml:"upstreams,omitempty" json:"upstreams,omitempty"`
+	AllowSpillover            bool                          `yaml:"allow_spillover,omitempty" json:"allow_spillover,omitempty"`
+	MaxOutputTokens           int64                         `yaml:"max_output_tokens" json:"max_output_tokens"`
+	ContextWindow             int                           `yaml:"context_window" json:"context_window"`
+	Vision                    bool                          `yaml:"vision,omitempty" json:"vision,omitempty"`
+	AllowRemoteImageURLs      bool                          `yaml:"allow_remote_image_urls,omitempty" json:"allow_remote_image_urls,omitempty"`
+	ImageTokenBound           int                           `yaml:"image_token_bound,omitempty" json:"image_token_bound,omitempty"`
+	Reasoning                 bool                          `yaml:"reasoning" json:"reasoning,omitempty"`
+	SupportedReasoningEfforts []string                      `yaml:"supported_reasoning_efforts,omitempty" json:"supported_reasoning_efforts,omitempty"`
+	ReasoningEffortMap        map[string]string             `yaml:"reasoning_effort_map,omitempty" json:"reasoning_effort_map,omitempty"`
+	ReasoningField            string                        `yaml:"reasoning_field,omitempty" json:"reasoning_field,omitempty"`
+	Tools                     bool                          `yaml:"tools" json:"tools,omitempty"`
+	CustomTools               *bool                         `yaml:"custom_tools,omitempty" json:"custom_tools,omitempty"`
+	ResponseFormat            bool                          `yaml:"response_format" json:"response_format,omitempty"`
+	CreatedAt                 int64                         `yaml:"created_at,omitempty" json:"created_at,omitempty"`
+	DiscoveryEnrich           *bool                         `yaml:"discovery_enrich,omitempty" json:"discovery_enrich,omitempty"`
+	EHBPEnabled               bool                          `yaml:"ehbp_enabled" json:"ehbp_enabled,omitempty"`
+	EHBPUpstreamURL           string                        `yaml:"ehbp_upstream_url" json:"ehbp_upstream_url,omitempty"`
+	EHBPInboundToken          string                        `yaml:"ehbp_inbound_token" json:"ehbp_inbound_token,omitempty"`
+}
+
+// EffectiveDiscoveryEnrich reports whether discovery should overwrite static
+// route limits and capabilities when this model matches a discovered entry.
+func (m RouterBackendModelConfig) EffectiveDiscoveryEnrich(globalEnrich bool) bool {
+	if m.DiscoveryEnrich != nil {
+		return *m.DiscoveryEnrich
+	}
+	return globalEnrich
+}
+
+// EffectiveCustomTools reports whether native OpenAI ChatCompletionCustomTool
+// ("type": "custom") passthrough is enabled for this model.
+func (m RouterBackendModelConfig) EffectiveCustomTools() bool {
+	if m.CustomTools != nil {
+		return *m.CustomTools
+	}
+	return IsOpenAICustomToolModel(m.ID, m.UpstreamID)
+}
+
+// EffectiveSupportedReasoningEfforts returns the model's supported
+// reasoning_effort levels when reasoning is enabled.
+func (m RouterBackendModelConfig) EffectiveSupportedReasoningEfforts() []string {
+	if len(m.SupportedReasoningEfforts) > 0 {
+		out := make([]string, 0, len(m.SupportedReasoningEfforts))
+		seen := make(map[string]struct{}, len(m.SupportedReasoningEfforts))
+		for _, raw := range m.SupportedReasoningEfforts {
+			s := strings.ToLower(strings.TrimSpace(raw))
+			if s == "" {
+				continue
+			}
+			if _, dup := seen[s]; dup {
+				continue
+			}
+			seen[s] = struct{}{}
+			out = append(out, s)
+		}
+		if len(out) > 0 {
+			return out
+		}
+	}
+	ids := make([]string, 0, 2+len(m.Aliases))
+	ids = append(ids, m.ID, m.UpstreamID)
+	ids = append(ids, m.Aliases...)
+	return DefaultAdvertisedReasoningEfforts(ids...)
+}
+
+// EffectiveReasoningField returns the JSON response field carrying reasoning
+// tokens for this model when reasoning is enabled.
+func (m RouterBackendModelConfig) EffectiveReasoningField() string {
+	if f := strings.TrimSpace(m.ReasoningField); f != "" {
+		return f
+	}
+	return "reasoning_content"
 }
 
 // DecodeSnapshotPublicKeyring validates and decodes Ed25519 public keys used
@@ -1398,11 +1465,36 @@ func ValidateRouterBackendModels(rb RouterBackendConfig, models []RouterBackendM
 				}
 			}
 		}
-		if m.MaxOutputTokens <= 0 || m.MaxOutputTokens > ModelMaxOutputTokensCeiling {
+		if m.MaxOutputTokens < 0 || (!rb.Discovery.Enabled && m.MaxOutputTokens <= 0) || m.MaxOutputTokens > ModelMaxOutputTokensCeiling {
+			if rb.Discovery.Enabled {
+				return fmt.Errorf("router_backend.models[%d].max_output_tokens must be in 0..%d", i, ModelMaxOutputTokensCeiling)
+			}
 			return fmt.Errorf("router_backend.models[%d].max_output_tokens must be in 1..%d", i, ModelMaxOutputTokensCeiling)
 		}
-		if m.ContextWindow <= 0 {
+		if (!rb.Discovery.Enabled && m.ContextWindow <= 0) || m.ContextWindow < 0 {
 			return fmt.Errorf("router_backend.models[%d].context_window must be > 0", i)
+		}
+		if m.CreatedAt < 0 {
+			return fmt.Errorf("router_backend.models[%d].created_at must be >= 0", i)
+		}
+		if !ValidReasoningFieldValue(m.ReasoningField) {
+			return fmt.Errorf("router_backend.models[%d].reasoning_field %q is invalid", i, m.ReasoningField)
+		}
+		if len(m.SupportedReasoningEfforts) > 16 {
+			return fmt.Errorf("router_backend.models[%d].supported_reasoning_efforts must have <= 16 entries", i)
+		}
+		for j, effort := range m.SupportedReasoningEfforts {
+			if !ValidReasoningEffortValue(effort) {
+				return fmt.Errorf("router_backend.models[%d].supported_reasoning_efforts[%d] %q is invalid", i, j, effort)
+			}
+		}
+		if len(m.ReasoningEffortMap) > 16 {
+			return fmt.Errorf("router_backend.models[%d].reasoning_effort_map must have <= 16 entries", i)
+		}
+		for k, v := range m.ReasoningEffortMap {
+			if !ValidReasoningEffortValue(k) || !ValidReasoningEffortValue(v) {
+				return fmt.Errorf("router_backend.models[%d].reasoning_effort_map entry %q -> %q is invalid", i, k, v)
+			}
 		}
 	}
 	seenAliasLower := make(map[string]string, len(models))

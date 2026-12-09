@@ -648,6 +648,29 @@ func (s *Server) mergeRouterBackendModels(body map[string]any, poolID string, is
 	// Reserve all advertised model IDs before emitting aliases so an alias on one
 	// route never claims another model's primary id.
 	ordered := s.routerBackend.orderedModels()
+	byExistingNorm := make(map[string]int, len(data))
+	for i, existing := range data {
+		existingMap, ok := existing.(map[string]any)
+		if !ok {
+			continue
+		}
+		if id, _ := existingMap["id"].(string); id != "" {
+			if norm := config.NormalizeModelKey(id); norm != "" {
+				byExistingNorm[norm] = i
+			}
+		}
+		if aliasesRaw, ok := existingMap["aliases"].([]any); ok {
+			for _, rawAlias := range aliasesRaw {
+				if alias, ok := rawAlias.(string); ok {
+					if norm := config.NormalizeModelKey(alias); norm != "" {
+						if _, exists := byExistingNorm[norm]; !exists {
+							byExistingNorm[norm] = i
+						}
+					}
+				}
+			}
+		}
+	}
 	for _, m := range ordered {
 		if !s.routerBackend.allBreakersOpen(m, now) {
 			seenExactLower[strings.ToLower(m.ID)] = true
@@ -655,6 +678,15 @@ func (s *Server) mergeRouterBackendModels(body map[string]any, poolID string, is
 	}
 	for _, m := range ordered {
 		normID := config.NormalizeModelKey(m.ID)
+		if idx, exists := byExistingNorm[normID]; exists {
+			if existingMap, ok := data[idx].(map[string]any); ok {
+				if avail, hasAvail := existingMap["available"].(bool); hasAvail && !avail && !s.routerBackend.allBreakersOpen(m, now) {
+					existingMap["available"] = true
+					existingMap["routed"] = true
+				}
+			}
+			continue
+		}
 		if _, exists := seenNorm[normID]; exists {
 			continue
 		}
@@ -679,9 +711,17 @@ func (s *Server) mergeRouterBackendModels(body map[string]any, poolID string, is
 			"response_format":   m.ResponseFormat,
 			"tool_choice":       toolChoice,
 		}
-		if m.ContextWindow > 0 {
-			caps["context_length"] = m.ContextWindow
-			caps["max_context_tokens"] = m.ContextWindow
+		if m.Reasoning {
+			caps["supported_reasoning_efforts"] = m.EffectiveSupportedReasoningEfforts()
+			caps["reasoning_field"] = m.EffectiveReasoningField()
+		}
+		if m.EffectiveCustomTools() {
+			caps["custom_tools"] = true
+		}
+		ctxWindow := s.effectiveRouterContextWindow(m)
+		if ctxWindow > 0 {
+			caps["context_length"] = ctxWindow
+			caps["max_context_tokens"] = ctxWindow
 		}
 		if m.EHBPEnabled && strings.TrimSpace(m.EHBPUpstreamURL) != "" && s.cfg.Features.EHBP.Enabled {
 			caps["ehbp"] = true
@@ -689,17 +729,18 @@ func (s *Server) mergeRouterBackendModels(body map[string]any, poolID string, is
 		entry := map[string]any{
 			"id":                   m.ID,
 			"object":               "model",
-			"created":              created,
+			"created":              routedModelCreatedAt(m, created),
 			"owned_by":             ownedBy,
+			"available":            true,
 			"routed":               true,
 			"aliases":              routedModelAliases(m, seenExactLower),
 			"max_output_tokens":    maxOut,
 			"supported_parameters": supportedParametersForCapabilities(m.Tools, m.Reasoning, m.ResponseFormat),
 			"capabilities":         caps,
 		}
-		if m.ContextWindow > 0 {
-			entry["context_length"] = m.ContextWindow
-			entry["max_context_tokens"] = m.ContextWindow
+		if ctxWindow > 0 {
+			entry["context_length"] = ctxWindow
+			entry["max_context_tokens"] = ctxWindow
 		}
 		data = append(data, entry)
 	}
@@ -995,10 +1036,161 @@ func buildRoutedRequestPayload(
 			if err := json.Unmarshal(val, &decoded); err != nil {
 				return nil, fmt.Errorf("invalid %s", key)
 			}
+			switch key {
+			case "reasoning_effort":
+				if s, ok := decoded.(string); ok {
+					if norm := config.NormalizeRoutedReasoningEffort(modelCfg, s); norm != "" {
+						decoded = norm
+					}
+				}
+			case "tools":
+				decoded = normalizeRoutedTools(decoded)
+			case "tool_choice":
+				decoded = normalizeRoutedToolChoice(decoded)
+			}
 			out[key] = decoded
 		}
 	}
 	return json.Marshal(out)
+}
+
+func (s *Server) effectiveRouterContextWindow(m config.RouterBackendModelConfig) int {
+	if m.ContextWindow > 0 {
+		return m.ContextWindow
+	}
+	if s.cfg.RouterBackend.Discovery.DefaultContextWindow > 0 {
+		return s.cfg.RouterBackend.Discovery.DefaultContextWindow
+	}
+	return 32768
+}
+
+func (s *Server) routedModelSupportsCustomTools(model string) bool {
+	if s == nil || !s.cfg.RouterBackend.Enabled || s.routerBackend == nil {
+		return false
+	}
+	m, ok := s.routerBackend.matchModel(model)
+	if !ok {
+		return false
+	}
+	return m.EffectiveCustomTools()
+}
+
+func routedModelCreatedAt(m config.RouterBackendModelConfig, fallback int64) int64 {
+	if m.CreatedAt > 0 {
+		return m.CreatedAt
+	}
+	if ts := config.DefaultCatalogCreatedAt(m.ID, m.UpstreamID); ts > 0 {
+		return ts
+	}
+	if ts := lookupOpenRouterListingCreatedAt(m.ID, m.UpstreamID); ts > 0 {
+		return ts
+	}
+	if fallback > 0 {
+		return fallback
+	}
+	return time.Now().UTC().Unix()
+}
+
+func normalizeRoutedTools(raw any) any {
+	items, ok := raw.([]any)
+	if !ok || len(items) == 0 {
+		return raw
+	}
+	out := make([]any, len(items))
+	changed := false
+	for i, item := range items {
+		tool, ok := item.(map[string]any)
+		if !ok {
+			out[i] = item
+			continue
+		}
+		typ, _ := tool["type"].(string)
+		if typ != "custom" {
+			out[i] = item
+			continue
+		}
+		out[i] = normalizeRoutedCustomToolEntry(tool)
+		changed = true
+	}
+	if !changed {
+		return raw
+	}
+	return out
+}
+
+func normalizeRoutedCustomToolEntry(tool map[string]any) map[string]any {
+	src, _ := tool["custom"].(map[string]any)
+	if src == nil {
+		src = tool
+	}
+	custom := make(map[string]any, 3)
+	if name, ok := src["name"].(string); ok {
+		custom["name"] = name
+	}
+	if desc, ok := src["description"].(string); ok && desc != "" {
+		custom["description"] = desc
+	}
+	if rawFmt, hasFmt := src["format"]; hasFmt && rawFmt != nil {
+		custom["format"] = normalizeRoutedCustomToolFormat(rawFmt)
+	}
+	return map[string]any{
+		"type":   "custom",
+		"custom": custom,
+	}
+}
+
+func normalizeRoutedCustomToolFormat(raw any) any {
+	fmtMap, ok := raw.(map[string]any)
+	if !ok || len(fmtMap) == 0 {
+		return raw
+	}
+	typ, _ := fmtMap["type"].(string)
+	switch typ {
+	case "text":
+		return map[string]any{"type": "text"}
+	case "grammar":
+		src := fmtMap
+		if nested, hasNested := fmtMap["grammar"].(map[string]any); hasNested {
+			src = nested
+		}
+		grammar := map[string]any{}
+		if syntax, hasSyntax := src["syntax"].(string); hasSyntax && syntax != "" {
+			grammar["syntax"] = syntax
+		}
+		if def, hasDef := src["definition"].(string); hasDef {
+			grammar["definition"] = def
+		}
+		if len(grammar) == 0 {
+			return raw
+		}
+		return map[string]any{
+			"type":    "grammar",
+			"grammar": grammar,
+		}
+	default:
+		return raw
+	}
+}
+
+func normalizeRoutedToolChoice(raw any) any {
+	m, ok := raw.(map[string]any)
+	if !ok {
+		return raw
+	}
+	if typ, _ := m["type"].(string); typ != "custom" {
+		return raw
+	}
+	if _, hasCustom := m["custom"].(map[string]any); hasCustom {
+		return raw
+	}
+	name, _ := m["name"].(string)
+	if strings.TrimSpace(name) == "" {
+		return raw
+	}
+	return map[string]any{
+		"type":   "custom",
+		"custom": map[string]any{"name": name},
+	}
 }
 
 type routedVisionBudget struct {
@@ -1294,6 +1486,15 @@ func rebuildAllowlistedToolCalls(raw json.RawMessage) ([]map[string]any, error) 
 			cleanFn := make(map[string]any, 2)
 			copyStringOrNullJSON(fn, cleanFn, "name", "arguments")
 			clean["function"] = cleanFn
+		}
+		if customRaw, ok := tc["custom"]; ok && !bytes.Equal(bytes.TrimSpace(customRaw), []byte("null")) {
+			var custom map[string]json.RawMessage
+			if err := json.Unmarshal(customRaw, &custom); err != nil {
+				return nil, errors.New("invalid tool_call.custom")
+			}
+			cleanCustom := make(map[string]any, 2)
+			copyStringOrNullJSON(custom, cleanCustom, "name", "input")
+			clean["custom"] = cleanCustom
 		}
 		out = append(out, clean)
 	}

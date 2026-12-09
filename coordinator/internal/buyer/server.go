@@ -2467,6 +2467,7 @@ type modelEntry struct {
 	Object           string                      `json:"object"`
 	Created          int64                       `json:"created"`
 	OwnedBy          string                      `json:"owned_by"`
+	Available        bool                        `json:"available"`
 	ProviderCount    int                         `json:"provider_count"`
 	MaxContextTokens int                         `json:"max_context_tokens"`
 	TotalSlots       int                         `json:"total_slots"`
@@ -2555,14 +2556,16 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 			entry = modelEntry{
 				ID:               p.ModelID,
 				Object:           "model",
-				Created:          s.createdAt,
+				Created:          catalogModelCreatedAt(p.ModelID, s.createdAt),
 				OwnedBy:          "macprovider",
+				Available:        true,
 				ComputeIntegrity: unavailableModelComputeIntegrityStatus(),
 				VerificationTier: pool.VerificationTierVerified,
 			}
 		}
 		if !excluded {
 			entry.ProviderCount++
+			entry.Available = true
 			if p.MaxContextTokens > entry.MaxContextTokens {
 				entry.MaxContextTokens = p.MaxContextTokens
 			}
@@ -2606,6 +2609,9 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 				s.applyHashVerification(&data[i], listed, cfg)
 			}
 		}
+	}
+	if !selectedPoolView {
+		data = appendIdleRateCardCatalogModels(data, providers, s.rateCardServeSnapshot().rewards, s.applyBuyerUXConformance)
 	}
 	sort.Slice(data, func(i, j int) bool {
 		return data[i].ID < data[j].ID

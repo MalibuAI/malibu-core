@@ -989,13 +989,13 @@ func sanitizeModelEntryValue(key string, value any) (any, bool) {
 		return value, valueIsStringEnum(value, "macprovider")
 	case "objective":
 		return value, valueIsStringEnum(value, "fast", "balanced", "accurate")
-	case "created", "provider_count", "context_length", "max_context_tokens", "total_slots":
+	case "created", "provider_count", "context_length", "max_context_tokens", "max_output_tokens", "total_slots":
 		return value, valueIsJSONNumber(value)
 	case "hash_verified":
 		return sanitizeHashVerified(value)
 	case "hash_verification":
 		return sanitizeHashVerification(value)
-	case "degraded":
+	case "degraded", "available":
 		return value, valueIsBool(value)
 	case "capabilities":
 		return sanitizeModelCapabilities(value)
@@ -1064,6 +1064,42 @@ func sanitizeModelCapabilities(value any) (any, bool) {
 	out["tool_choice"] = modes
 	if ehbpCap, ok := raw["ehbp"].(bool); ok && ehbpCap {
 		out["ehbp"] = true
+	}
+	if customTools, ok := raw["custom_tools"].(bool); ok && customTools {
+		out["custom_tools"] = true
+	}
+	if rField, ok := raw["reasoning_field"].(string); ok {
+		if trimmed := strings.TrimSpace(rField); trimmed != "" && config.ValidReasoningFieldValue(trimmed) {
+			out["reasoning_field"] = trimmed
+		}
+	}
+	if efforts, ok := sanitizeReasoningEfforts(raw["supported_reasoning_efforts"]); ok {
+		out["supported_reasoning_efforts"] = efforts
+	}
+	return out, true
+}
+
+func sanitizeReasoningEfforts(value any) ([]string, bool) {
+	items, ok := value.([]any)
+	if !ok || len(items) == 0 || len(items) > 16 {
+		return nil, false
+	}
+	out := make([]string, 0, len(items))
+	seen := make(map[string]struct{}, len(items))
+	for _, item := range items {
+		s, ok := item.(string)
+		if !ok || !config.ValidReasoningEffortValue(s) {
+			return nil, false
+		}
+		norm := strings.ToLower(strings.TrimSpace(s))
+		if _, dup := seen[norm]; dup {
+			continue
+		}
+		seen[norm] = struct{}{}
+		out = append(out, norm)
+	}
+	if len(out) == 0 {
+		return nil, false
 	}
 	return out, true
 }

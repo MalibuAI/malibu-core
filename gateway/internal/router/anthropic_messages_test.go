@@ -13,7 +13,9 @@ import (
 )
 
 func TestAnthropicMessagesRouteIsFeatureFlaggedOff(t *testing.T) {
-	h, _, _, _ := newTestHarness(t, fakeOAuth{})
+	h, _, _, _ := newTestHarnessConfig(t, fakeOAuth{}, func(cfg *config.Config) {
+		cfg.Features.AnthropicMessagesEnabled = false
+	})
 
 	resp := postAnthropicMessages(t, h, "", `{"model":"claude","max_tokens":1,"messages":[{"role":"user","content":"hi"}]}`, nil)
 	if resp.Code != http.StatusNotFound {

@@ -597,6 +597,9 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 				if adapter != nil {
 					adapter.finish()
 				}
+				if amAdapter := anthropicMessagesAdapterFromContext(r.Context()); amAdapter != nil && amAdapter.poisoned {
+					sw.poisoned = true
+				}
 				// Publish is gated on a buyer-visible 2xx, not on settlement
 				// finality: a SPEC-022 hold is still a delivered answer, and
 				// a retry of it must not re-run inference. A buyer who
@@ -1481,7 +1484,7 @@ func (s *Server) forwardStreamingChat(w http.ResponseWriter, r *http.Request, re
 		s.passThroughNoProviderCoordinatorError(w, r, resp, subject, body, promptEstimate, maxUsageTokens, retryExhausted, reservationWindow)
 	}
 	if resp.StatusCode == http.StatusServiceUnavailable {
-		body, _ := io.ReadAll(resp.Body)
+		body, _ := readLimitedBody(resp.Body, maxUpstreamResponseBodyBytes)
 		if coordinatorTier2PolicyError(resp.StatusCode, body) {
 			passNoProvider(body)
 			return
@@ -1502,11 +1505,11 @@ func (s *Server) forwardStreamingChat(w http.ResponseWriter, r *http.Request, re
 		// verbatim so the buyer sees a clean 404 instead of an opaque 502.
 		// See forwardNonStreamingChat for the matching non-stream branch.
 		if resp.StatusCode == http.StatusNotFound {
-			body, _ := io.ReadAll(resp.Body)
+			body, _ := readLimitedBody(resp.Body, maxUpstreamResponseBodyBytes)
 			passNoProvider(body)
 			return
 		}
-		body, _ := io.ReadAll(resp.Body)
+		body, _ := readLimitedBody(resp.Body, maxUpstreamResponseBodyBytes)
 		if isCoordCapacityShed429(resp.StatusCode, body) {
 			passNoProvider(body)
 			return
@@ -1894,6 +1897,7 @@ func (s *Server) forwardStreamingChat(w http.ResponseWriter, r *http.Request, re
 				cleanLengthTerminalFrame := sseErrorDeliveredClean(w, terminalCode)
 				if isPassThroughTerminalSSEErrorCode(terminalCode) && !cleanLengthTerminalFrame {
 					terminalStructuredErrorCode = terminalCode
+					sanitizedLine := sanitizeChatSSEErrorLine(data, terminalCode)
 					if terminalCode == toolCallsDroppedCode {
 						// SPEC-018 §3.1.1: a billed terminal. Its usage came in
 						// the chunk before it. It is the turn's delivered,
@@ -1901,7 +1905,7 @@ func (s *Server) forwardStreamingChat(w http.ResponseWriter, r *http.Request, re
 						// id-less retry replays it instead of running and
 						// billing the turn again (N2). A failed write still
 						// poisons the capture (statusWriter.Write).
-						if _, err := w.Write(line); err != nil {
+						if _, err := w.Write(sanitizedLine); err != nil {
 							slog.Warn("streaming buyer write failed", "request_id", requestID(r), "error", err)
 							finishTerminalStructuredError()
 							return false
@@ -1916,7 +1920,7 @@ func (s *Server) forwardStreamingChat(w http.ResponseWriter, r *http.Request, re
 					// would replay a stale provider error to a retry that
 					// deserves a fresh dispatch.
 					poisonDedupeCapture(w)
-					if _, err := w.Write(line); err != nil {
+					if _, err := w.Write(sanitizedLine); err != nil {
 						slog.Warn("streaming buyer write failed", "request_id", requestID(r), "error", err)
 						refundTerminalStructuredError()
 						return false
@@ -1928,7 +1932,10 @@ func (s *Server) forwardStreamingChat(w http.ResponseWriter, r *http.Request, re
 				}
 				anthropicTerminalFrame := false
 				if adapter := anthropicMessagesAdapterFromContext(r.Context()); adapter != nil && adapter.stream {
-					anthropicTerminalFrame = terminalCode != ""
+					anthropicTerminalFrame = isPassThroughTerminalSSEErrorCode(terminalCode) ||
+						gatewayCleanLengthTruncationTerminalCode(terminalCode) ||
+						terminalCode == "stream_truncated" ||
+						terminalCode == "upstream_provider_error"
 					if gatewayCleanLengthTruncationTerminalCode(terminalCode) {
 						adapter.setFallbackStreamUsage(promptEstimate, cleanLengthFallbackCompletion(0))
 					}
@@ -2043,8 +2050,9 @@ func (s *Server) forwardStreamingChat(w http.ResponseWriter, r *http.Request, re
 					// code. Rewriting provider_error to stream_malformed hid
 					// the real failure. Settlement is unchanged.
 					if terminalCode == "context_length_exceeded" || terminalCode == "context_exceeds_capacity" {
+						poisonDedupeCapture(w)
 						_, normalized := clientContextOverflow(http.StatusBadRequest, []byte(data))
-						_, _ = fmt.Fprintf(w, "data: %s\n\n", normalized)
+						_, _ = fmt.Fprintf(w, "data: %s\n\ndata: [DONE]\n\n", normalized)
 					} else if code, errType, message, ok := coordinatorStreamTerminalError(terminalCode); ok {
 						writeSSEErrorWithReason(w, message, errType, code, terminalSSEErrorReason(data))
 					} else {
@@ -2432,12 +2440,18 @@ func (s *Server) forwardStreamingChat(w http.ResponseWriter, r *http.Request, re
 		if adapter := anthropicMessagesAdapterFromContext(r.Context()); adapter != nil && adapter.stream {
 			outcome = adapter.settlementOutcome(outcome)
 		}
+		if adapter := responsesAdapterFromContext(r.Context()); adapter != nil && adapter.stream {
+			outcome = adapter.settlementOutcome(outcome)
+		}
 		settleReported(outcome)
 		return
 	}
 	completion := gatewaySerializedEstimatedCompletion()
 	outcome := "ok"
 	if adapter := anthropicMessagesAdapterFromContext(r.Context()); adapter != nil && adapter.stream {
+		outcome = adapter.settlementOutcome(outcome)
+	}
+	if adapter := responsesAdapterFromContext(r.Context()); adapter != nil && adapter.stream {
 		outcome = adapter.settlementOutcome(outcome)
 	}
 	if estimateTokensFromBytes(maxInt64(emitted, serializedEmitted)) > maxStreamingCompletionTokens(maxTokens) {
@@ -2632,20 +2646,13 @@ func (s *Server) passThroughNoProviderCoordinatorError(w http.ResponseWriter, r 
 		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "no_provider_available", "No provider available")
 		return
 	}
-	copyCleanHeadersWithoutPoolModelDisclosure(w.Header(), resp.Header)
+	copySanitizedErrorHeaders(w.Header(), resp.Header, false)
 	w.Header().Set("X-Request-ID", requestID(r))
-	w.Header().Set("Content-Type", contentTypeOrJSON(resp.Header))
-	// H1/M4/M-R2-2: this forwards the coordinator's body verbatim, so its
-	// own retryable field (if present) is already preserved byte-for-byte
-	// in the JSON below. setGatewayRetryAfter reads that same verdict, plus
-	// the coordinator's own code, to decide whether to attach the
-	// gateway-owned Retry-After hint — copyCleanHeaders above already
-	// stripped any upstream Retry-After (issue #190), so a code with a
-	// known fixed backoff window (e.g. provisional_quota_exceeded's 3600s)
-	// must be restored explicitly via gatewayRetryAfterByCode or the buyer
-	// loses the backoff signal entirely, not just its precision.
-	setGatewayRetryAfter(w, resp.StatusCode, openAIErrorCode(body), coordinatorErrorRetryable(resp.StatusCode, body))
-	clientStatus, clientBody := clientContextOverflow(resp.StatusCode, body)
+	// H1/M4/M-R2-2: normalize into Malibu's canonical error envelope while
+	// preserving vetted coordinator fields/verdicts and gateway Retry-After.
+	clientStatus, clientBody := sanitizeUpstreamErrorResponse(resp.StatusCode, body, true, false)
+	setGatewayRetryAfter(w, clientStatus, openAIErrorCode(clientBody), coordinatorErrorRetryable(clientStatus, clientBody))
+	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(clientStatus)
 	_, _ = w.Write(clientBody)
 }
@@ -2781,14 +2788,13 @@ func (s *Server) passThroughReceiptEligibleProviderError(w http.ResponseWriter, 
 	if demand := demandTelemetryFromContext(r.Context()); demand != nil {
 		demand.markProviderFailure(promptEstimate, 0, resp.StatusCode, openAIErrorCode(body))
 	}
-	copyReceiptEligibleHeadersWithoutPoolModelDisclosure(w.Header(), resp.Header)
+	copySanitizedErrorHeaders(w.Header(), resp.Header, true)
 	w.Header().Set("X-Request-ID", requestID(r))
-	w.Header().Set("Content-Type", contentTypeOrJSON(resp.Header))
-	// H1/M4/M-R2-2: preserve the coordinator's own retryable verdict from
-	// body and attach the gateway-owned Retry-After hint accordingly (see
-	// passThroughNoProviderCoordinatorError for the same pattern).
-	setGatewayRetryAfter(w, resp.StatusCode, openAIErrorCode(body), coordinatorErrorRetryable(resp.StatusCode, body))
-	clientStatus, clientBody := clientContextOverflow(resp.StatusCode, body)
+	// H1/M4/M-R2-2: sanitize upstream error envelopes and preserve canonical
+	// coordinator retryability / Retry-After hints without leaking raw details.
+	clientStatus, clientBody := sanitizeUpstreamErrorResponse(resp.StatusCode, body, true, false)
+	setGatewayRetryAfter(w, clientStatus, openAIErrorCode(clientBody), coordinatorErrorRetryable(clientStatus, clientBody))
+	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(clientStatus)
 	_, _ = w.Write(clientBody)
 }
@@ -2813,6 +2819,7 @@ func (s *Server) passThroughBilledToolCallsDropped(w http.ResponseWriter, r *htt
 	prompt, completion, source := promptEstimate, int64(0), "gateway_estimated"
 	if usage, ok, err := usageFromJSON(body, maxUsageTokens, maxTokens); ok && err == nil {
 		usage = relayBlindBoundSettlementUsage(r, usage)
+		body = usageBodyWithTokenUsage(body, usage)
 		prompt, completion, source = usage.PromptTokens, usage.CompletionTokens, "provider_reported"
 		if demand := demandTelemetryFromContext(r.Context()); demand != nil {
 			demand.setTokenUsage(usage)
@@ -2824,15 +2831,16 @@ func (s *Server) passThroughBilledToolCallsDropped(w http.ResponseWriter, r *htt
 			return
 		}
 	}
-	copyReceiptEligibleHeadersWithoutPoolModelDisclosure(w.Header(), resp.Header)
+	copySanitizedErrorHeaders(w.Header(), resp.Header, true)
 	w.Header().Set("X-Request-ID", requestID(r))
-	w.Header().Set("Content-Type", contentTypeOrJSON(resp.Header))
+	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set(shouldRetryHeader, "false")
 	if sw, ok := unwrapStatusWriter(w); ok {
 		sw.billedReply = true
 	}
-	w.WriteHeader(resp.StatusCode)
-	_, _ = w.Write(body)
+	clientStatus, clientBody := sanitizeUpstreamErrorResponse(resp.StatusCode, body, true, true)
+	w.WriteHeader(clientStatus)
+	_, _ = w.Write(clientBody)
 }
 
 // shouldRetryHeader is the response header the OpenAI and Anthropic SDKs
@@ -4377,10 +4385,11 @@ func streamingChoicesDeltaBytes(choices []streamingChoiceFrame, parsed bool) (in
 // progress and hold a slot to the stream ceiling (audit R2, code+security).
 func generatedDeltaStringBytes(raw json.RawMessage) (int64, bool) {
 	var delta struct {
-		Content          *string `json:"content"`
-		ReasoningContent *string `json:"reasoning_content"`
-		Refusal          *string `json:"refusal"`
-		Text             *string `json:"text"`
+		Content          *string         `json:"content"`
+		ReasoningContent *string         `json:"reasoning_content"`
+		Reasoning        json.RawMessage `json:"reasoning"`
+		Refusal          *string         `json:"refusal"`
+		Text             *string         `json:"text"`
 		FunctionCall     *struct {
 			Arguments *string `json:"arguments"`
 		} `json:"function_call"`
@@ -4400,6 +4409,9 @@ func generatedDeltaStringBytes(raw json.RawMessage) (int64, bool) {
 		if s != nil {
 			n += int64(len(*s))
 		}
+	}
+	if rText := extractReasoningText(delta.Reasoning); rText != "" {
+		n += int64(len(rText))
 	}
 	if delta.FunctionCall != nil && delta.FunctionCall.Arguments != nil {
 		n += int64(len(*delta.FunctionCall.Arguments))

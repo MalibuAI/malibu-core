@@ -164,6 +164,8 @@
         "GET /.well-known/hpke-keys",
         "GET /v1/ehbp/keys",
         "POST /v1/chat/completions",
+        "POST /v1/messages",
+        "POST /v1/responses",
         "WS dispatchInference"
       ],
       "state_mutated": [
@@ -178,6 +180,10 @@
         "gateway/internal/router/chat_proxy.go",
         "gateway/internal/router/ehbp.go",
         "gateway/internal/router/router_backend.go",
+        "gateway/internal/router/responses.go",
+        "gateway/internal/router/anthropic_messages.go",
+        "gateway/internal/router/upstream_error_sanitize.go",
+        "gateway/internal/router/context_overflow.go",
         "gateway/internal/router/request_field_validation.go",
         "gateway/internal/router/stream_ordering.go",
         "gateway/internal/router/stream_fsm.go",

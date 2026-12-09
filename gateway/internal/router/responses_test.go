@@ -12,7 +12,9 @@ import (
 )
 
 func TestResponsesRouteFlagOffReturnsNotFound(t *testing.T) {
-	h, store, _, cfg := newTestHarness(t, fakeOAuth{})
+	h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(cfg *config.Config) {
+		cfg.Features.ResponsesAPIEnabled = false
+	})
 	key := createAccountAndKey(t, store, cfg, "acct_responses_flag_off")
 
 	resp := postResponses(t, h, key, `{"model":"llama","input":"hi","store":false}`, nil)
@@ -1156,10 +1158,15 @@ func TestResponsesDisclosureIncludesEndpointOnlyWhenEnabled(t *testing.T) {
 		t.Fatalf("default enforce disclosure mentions disabled responses endpoint: %q", defaultDisclosure.VerifiedModelSettlement.EnforceMode)
 	}
 	cfg := config.Default()
+	cfg.Features.AnthropicMessagesEnabled = false
 	cfg.Features.ResponsesAPIEnabled = true
 	enabledDisclosure := (&Server{cfg: cfg}).makeTier1Disclosure()
 	if !reflectDeepEqualStrings(enabledDisclosure.VerifiedModelSettlement.IncludedPaidEntrypoints, []string{"POST /v1/chat/completions", "POST /v1/responses"}) {
 		t.Fatalf("enabled included entrypoints=%v", enabledDisclosure.VerifiedModelSettlement.IncludedPaidEntrypoints)
+	}
+	bothDisclosure := (&Server{cfg: config.Default()}).makeTier1Disclosure()
+	if !reflectDeepEqualStrings(bothDisclosure.VerifiedModelSettlement.IncludedPaidEntrypoints, []string{"POST /v1/chat/completions", "POST /v1/responses", "POST /v1/messages"}) {
+		t.Fatalf("default-on included entrypoints=%v", bothDisclosure.VerifiedModelSettlement.IncludedPaidEntrypoints)
 	}
 	if !strings.Contains(enabledDisclosure.VerifiedModelSettlement.EnforceMode, "POST /v1/responses") {
 		t.Fatalf("enabled enforce disclosure omits responses endpoint: %q", enabledDisclosure.VerifiedModelSettlement.EnforceMode)

@@ -66,6 +66,7 @@ type anthropicMessagesAdapter struct {
 	replayBody         bool
 	writeErr           error
 	dedupeCapture      []byte
+	poisoned           bool
 	streamThinkFilter
 	// thinkingRequested: the request enabled `thinking`, so provider
 	// reasoning_content is returned as thinking blocks (else dropped).
@@ -73,7 +74,7 @@ type anthropicMessagesAdapter struct {
 	thinkingOpen      bool
 }
 
-var anthropicKnownTopLevelKeys = []string{"model", "max_tokens", "system", "messages", "tools", "tool_choice", "stream", "stop_sequences", "temperature", "top_p", "top_k", "metadata", "service_tier", "thinking"}
+var anthropicKnownTopLevelKeys = []string{"model", "max_tokens", "system", "messages", "tools", "tool_choice", "stream", "stop_sequences", "temperature", "top_p", "top_k", "metadata", "service_tier", "thinking", "output_config", "output_format"}
 
 // anthropicThinkingToReasoningEffort maps Messages `thinking` to the chat
 // `reasoning_effort` the provider passes to the chat template (SPEC-018
@@ -90,12 +91,30 @@ func anthropicThinkingToReasoningEffort(raw json.RawMessage) (bool, string, erro
 	if len(bytes.TrimSpace(raw)) == 0 || anthropicRawIsNull(raw) {
 		return false, "", nil
 	}
+	var rawObj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &rawObj); err != nil || rawObj == nil {
+		return false, "", fmt.Errorf("thinking must be an object")
+	}
+	for k, v := range rawObj {
+		if k != "type" && k != "budget_tokens" && k != "display" {
+			return false, "", fmt.Errorf("thinking.%s is not supported", k)
+		}
+		if k == "display" && len(bytes.TrimSpace(v)) > 0 && !anthropicRawIsNull(v) {
+			var s string
+			if json.Unmarshal(v, &s) != nil {
+				return false, "", fmt.Errorf("thinking.display must be a string")
+			}
+		}
+	}
 	var thinking struct {
 		Type         string `json:"type"`
 		BudgetTokens *int64 `json:"budget_tokens"`
 	}
 	if err := json.Unmarshal(raw, &thinking); err != nil {
 		return false, "", fmt.Errorf("thinking must be an object")
+	}
+	if thinking.BudgetTokens != nil && *thinking.BudgetTokens < 0 {
+		return false, "", fmt.Errorf("thinking.budget_tokens must be non-negative")
 	}
 	switch thinking.Type {
 	case "enabled":
@@ -104,6 +123,9 @@ func anthropicThinkingToReasoningEffort(raw json.RawMessage) (bool, string, erro
 		}
 		return true, "medium", nil
 	case "disabled":
+		if _, hasBudget := rawObj["budget_tokens"]; hasBudget && !anthropicRawIsNull(rawObj["budget_tokens"]) {
+			return false, "", fmt.Errorf("thinking.budget_tokens cannot be set when thinking is disabled")
+		}
 		return false, "none", nil
 	case "adaptive":
 		return true, "medium", nil
@@ -354,29 +376,31 @@ func (a *anthropicMessagesAdapter) writeBufferedAnthropicError(status int) {
 	if a.wroteBody {
 		return
 	}
-	typ, code, msg, retryable := anthropicErrorFromOpenAIError(a.body.Bytes())
+	outStatus, typ, code, msg, retryable := anthropicErrorFromUpstream(status, a.body.Bytes())
+	a.dst.Header().Del("Content-Length")
 	if code == toolCallsDroppedCode {
 		// SPEC-018 §3.1.1: the turn is billed, so its usage stays beside
 		// the error, as on /v1/chat/completions.
 		var billed struct {
 			Usage *tokenUsage `json:"usage"`
 		}
-		if json.Unmarshal(a.body.Bytes(), &billed) == nil && billed.Usage != nil {
-			setGatewayRetryAfter(a.dst, status, code, retryable)
-			body, _ := json.Marshal(map[string]any{
-				"type":  "error",
-				"error": map[string]any{"type": typ, "message": msg, "code": code, "retryable": retryable},
-				"usage": anthropicUsageFromChat(*billed.Usage),
-			})
-			a.dst.Header().Set("Content-Type", "application/json")
-			a.dst.WriteHeader(status)
-			// Through writeBytes, so the id-less dedupe captures the reply.
-			a.writeBytes(append(body, '\n'))
-			a.wroteBody = true
-			return
+		setGatewayRetryAfter(a.dst, outStatus, code, retryable)
+		payload := map[string]any{
+			"type":  "error",
+			"error": map[string]any{"type": typ, "message": msg, "code": code, "retryable": retryable},
 		}
+		if json.Unmarshal(a.body.Bytes(), &billed) == nil && billed.Usage != nil {
+			payload["usage"] = anthropicUsageFromChat(*billed.Usage)
+		}
+		body, _ := json.Marshal(payload)
+		a.dst.Header().Set("Content-Type", "application/json")
+		a.dst.WriteHeader(outStatus)
+		// Through writeBytes, so the id-less dedupe captures the reply.
+		a.writeBytes(append(body, '\n'))
+		a.wroteBody = true
+		return
 	}
-	writeAnthropicMessagesError(a.dst, status, typ, code, msg, retryable)
+	writeAnthropicMessagesError(a.dst, outStatus, typ, code, msg, retryable)
 	a.wroteBody = true
 }
 
@@ -421,7 +445,7 @@ func (a *anthropicMessagesAdapter) translateRequest(header http.Header, body []b
 	}
 	for key, value := range raw {
 		switch key {
-		case "model", "max_tokens", "system", "messages", "tools", "tool_choice", "stream", "stop_sequences", "temperature", "top_p", "metadata", "service_tier", "thinking":
+		case "model", "max_tokens", "system", "messages", "tools", "tool_choice", "stream", "stop_sequences", "temperature", "top_p", "metadata", "service_tier", "thinking", "output_config", "output_format":
 		case "top_k":
 			return nil, &anthropicMessagesTranslationError{typ: "invalid_request_error", code: "unsupported_content_shape", message: "top_k is not supported"}
 		default:
@@ -502,6 +526,9 @@ func (a *anthropicMessagesAdapter) translateRequest(header http.Header, body []b
 	}
 	a.thinkingRequested = thinkingEnabled
 	var chatTools []map[string]any
+	if err := anthropicApplyOutputConfig(raw, chat, reasoningEffort, req.Thinking); err != nil {
+		return nil, err
+	}
 	if len(req.Tools) > 0 {
 		tools, err := anthropicToolsToChatTools(req.Tools)
 		if err != nil {
@@ -589,7 +616,176 @@ func anthropicValidateRequestRawTypes(raw map[string]json.RawMessage) error {
 			return err
 		}
 	}
+	if v, ok := raw["output_config"]; ok && !anthropicRawIsNull(v) {
+		if _, err := anthropicRawObject(v); err != nil {
+			return fmt.Errorf("output_config must be an object")
+		}
+	}
+	if v, ok := raw["output_format"]; ok && !anthropicRawIsNull(v) {
+		if _, err := anthropicRawObject(v); err != nil {
+			return fmt.Errorf("output_format must be an object")
+		}
+	}
 	return nil
+}
+
+func anthropicApplyOutputConfig(raw map[string]json.RawMessage, chat map[string]any, existingEffort string, rawThinking json.RawMessage) *anthropicMessagesTranslationError {
+	var cfgFormat map[string]any
+	if cfgRaw, ok := raw["output_config"]; ok && !anthropicRawIsNull(cfgRaw) {
+		var cfg map[string]any
+		if err := json.Unmarshal(cfgRaw, &cfg); err != nil || cfg == nil {
+			return &anthropicMessagesTranslationError{typ: "invalid_request_error", code: "unsupported_content_shape", message: "output_config must be an object"}
+		}
+		for k := range cfg {
+			if k != "format" && k != "effort" {
+				return &anthropicMessagesTranslationError{typ: "invalid_request_error", code: "unsupported_content_shape", message: fmt.Sprintf("output_config.%s is not supported", k)}
+			}
+		}
+		if effortRaw, ok := cfg["effort"]; ok && effortRaw != nil {
+			effort, ok := effortRaw.(string)
+			if !ok {
+				return &anthropicMessagesTranslationError{typ: "invalid_request_error", code: "unsupported_content_shape", message: "output_config.effort must be a string"}
+			}
+			effort = strings.TrimSpace(effort)
+			switch effort {
+			case "low", "medium", "high", "xhigh", "max":
+				if existingEffort == "none" {
+					return &anthropicMessagesTranslationError{typ: "invalid_request_error", code: "unsupported_content_shape", message: "output_config.effort cannot be set when thinking is disabled"}
+				}
+				var t struct {
+					Type string `json:"type"`
+				}
+				if existingEffort != "" {
+					_ = json.Unmarshal(rawThinking, &t)
+				}
+				if t.Type == "enabled" && effort != existingEffort {
+					return &anthropicMessagesTranslationError{typ: "invalid_request_error", code: "unsupported_content_shape", message: "output_config.effort conflicts with explicit thinking.type=enabled effort"}
+				}
+				if existingEffort == "" || t.Type == "adaptive" {
+					chat["reasoning_effort"] = effort
+				}
+			default:
+				return &anthropicMessagesTranslationError{typ: "invalid_request_error", code: "unsupported_content_shape", message: fmt.Sprintf("output_config.effort %q is not supported", effort)}
+			}
+		}
+		if fmtRaw, ok := cfg["format"]; ok && fmtRaw != nil {
+			m, ok := fmtRaw.(map[string]any)
+			if !ok {
+				return &anthropicMessagesTranslationError{typ: "invalid_request_error", code: "unsupported_content_shape", message: "output_config.format must be an object"}
+			}
+			cfgFormat = m
+		}
+	}
+	var legacyFormat map[string]any
+	if fmtRaw, ok := raw["output_format"]; ok && !anthropicRawIsNull(fmtRaw) {
+		var m map[string]any
+		if err := json.Unmarshal(fmtRaw, &m); err != nil || m == nil {
+			return &anthropicMessagesTranslationError{typ: "invalid_request_error", code: "unsupported_content_shape", message: "output_format must be an object"}
+		}
+		legacyFormat = m
+	}
+	var selectedRF map[string]any
+	if cfgFormat != nil {
+		rf, err := anthropicFormatToChatResponseFormat(cfgFormat, "output_config.format")
+		if err != nil {
+			return err
+		}
+		selectedRF = rf
+	}
+	if legacyFormat != nil {
+		rf, err := anthropicFormatToChatResponseFormat(legacyFormat, "output_format")
+		if err != nil {
+			return err
+		}
+		if cfgFormat != nil {
+			b1, _ := json.Marshal(selectedRF)
+			b2, _ := json.Marshal(rf)
+			if !bytes.Equal(b1, b2) {
+				return &anthropicMessagesTranslationError{typ: "invalid_request_error", code: "unsupported_content_shape", message: "output_config.format and output_format must match when both are provided"}
+			}
+		}
+		selectedRF = rf
+	}
+	if selectedRF != nil {
+		chat["response_format"] = selectedRF
+	}
+	return nil
+}
+
+func anthropicFormatToChatResponseFormat(format map[string]any, field string) (map[string]any, *anthropicMessagesTranslationError) {
+	rawType, hasType := format["type"]
+	if !hasType || rawType == nil {
+		return nil, &anthropicMessagesTranslationError{typ: "invalid_request_error", code: "unsupported_content_shape", message: field + ".type is required"}
+	}
+	typ, ok := rawType.(string)
+	if !ok {
+		return nil, &anthropicMessagesTranslationError{typ: "invalid_request_error", code: "unsupported_content_shape", message: field + ".type must be a string"}
+	}
+	typ = strings.TrimSpace(typ)
+	switch typ {
+	case "text":
+		for k := range format {
+			if k != "type" {
+				return nil, &anthropicMessagesTranslationError{typ: "invalid_request_error", code: "unsupported_content_shape", message: fmt.Sprintf("%s.%s is not supported", field, k)}
+			}
+		}
+		return nil, nil
+	case "json_object":
+		for k := range format {
+			if k != "type" {
+				return nil, &anthropicMessagesTranslationError{typ: "invalid_request_error", code: "unsupported_content_shape", message: fmt.Sprintf("%s.%s is not supported for json_object", field, k)}
+			}
+		}
+		return map[string]any{"type": "json_object"}, nil
+	case "json_schema":
+		allowedKeys := map[string]bool{
+			"type": true, "name": true, "description": true, "schema": true, "strict": true,
+		}
+		for k := range format {
+			if !allowedKeys[k] {
+				return nil, &anthropicMessagesTranslationError{typ: "invalid_request_error", code: "unsupported_content_shape", message: fmt.Sprintf("%s.%s is not supported", field, k)}
+			}
+		}
+		rawSchema, hasSchema := format["schema"]
+		schema, ok := rawSchema.(map[string]any)
+		if !hasSchema || !ok || schema == nil {
+			return nil, &anthropicMessagesTranslationError{typ: "invalid_request_error", code: "unsupported_content_shape", message: field + ".schema must be an object"}
+		}
+		name := "anthropic_output"
+		if rawName, hasName := format["name"]; hasName && rawName != nil {
+			parsedName, ok := rawName.(string)
+			if !ok || strings.TrimSpace(parsedName) == "" {
+				return nil, &anthropicMessagesTranslationError{typ: "invalid_request_error", code: "unsupported_content_shape", message: field + ".name must be a non-empty string"}
+			}
+			name = parsedName
+		}
+		jsonSchema := map[string]any{
+			"name":   name,
+			"schema": schema,
+		}
+		if rawDesc, hasDesc := format["description"]; hasDesc && rawDesc != nil {
+			desc, ok := rawDesc.(string)
+			if !ok {
+				return nil, &anthropicMessagesTranslationError{typ: "invalid_request_error", code: "unsupported_content_shape", message: field + ".description must be a string"}
+			}
+			if desc != "" {
+				jsonSchema["description"] = desc
+			}
+		}
+		if rawStrict, hasStrict := format["strict"]; hasStrict && rawStrict != nil {
+			strict, ok := rawStrict.(bool)
+			if !ok {
+				return nil, &anthropicMessagesTranslationError{typ: "invalid_request_error", code: "unsupported_content_shape", message: field + ".strict must be a boolean"}
+			}
+			jsonSchema["strict"] = strict
+		}
+		return map[string]any{
+			"type":        "json_schema",
+			"json_schema": jsonSchema,
+		}, nil
+	default:
+		return nil, &anthropicMessagesTranslationError{typ: "invalid_request_error", code: "unsupported_content_shape", message: fmt.Sprintf("%s.type %q is not supported", field, typ)}
+	}
 }
 
 func anthropicValidateNestedRequest(raw map[string]json.RawMessage) error {
@@ -1202,9 +1398,10 @@ func (a *anthropicMessagesAdapter) translateNonStreamingResponse(body []byte) ([
 		Error   any        `json:"error"`
 		Choices []struct {
 			Message struct {
-				Content          any    `json:"content"`
-				Refusal          string `json:"refusal"`
-				ReasoningContent string `json:"reasoning_content"`
+				Content          any             `json:"content"`
+				Refusal          string          `json:"refusal"`
+				ReasoningContent json.RawMessage `json:"reasoning_content"`
+				Reasoning        json.RawMessage `json:"reasoning"`
 				ToolCalls        []struct {
 					ID       string `json:"id"`
 					Type     string `json:"type"`
@@ -1243,8 +1440,9 @@ func (a *anthropicMessagesAdapter) translateNonStreamingResponse(body []byte) ([
 	if err != nil {
 		return nil, err
 	}
-	if a.thinkingRequested && choice.Message.ReasoningContent != "" {
-		content = append(content, map[string]any{"type": "thinking", "thinking": choice.Message.ReasoningContent, "signature": ""})
+	reasoning := firstNonEmpty(extractReasoningText(choice.Message.ReasoningContent), extractReasoningText(choice.Message.Reasoning))
+	if a.thinkingRequested && reasoning != "" {
+		content = append(content, map[string]any{"type": "thinking", "thinking": reasoning, "signature": ""})
 	}
 	if text, err := anthropicResponseContentToText(choice.Message.Content); err != nil {
 		return nil, err
@@ -1339,12 +1537,20 @@ func (a *anthropicMessagesAdapter) handleChatStreamLine(line string) {
 		return
 	}
 	if typ, code, msg, retryable, ok := anthropicStandaloneStreamErrorFromOpenAIData(data); ok {
+		if code == "context_exceeds_capacity" {
+			code = "context_length_exceeded"
+			typ = "invalid_request_error"
+		}
 		// A failed guaranteed selection and a turn whose tool calls were all
 		// dropped are not answers: the error ends the stream, with no
 		// end_turn message_stop after it.
 		if a.guaranteedToolSelection || code == toolCallsDroppedCode {
+			if code != toolCallsDroppedCode {
+				a.poisoned = true
+				poisonDedupeCapture(a.dst)
+				a.streamOutcome = "invalid_provider_response"
+			}
 			a.emitSSE("error", map[string]any{"type": "error", "error": map[string]any{"type": typ, "message": msg, "code": code, "retryable": retryable}})
-			a.streamOutcome = "invalid_provider_response"
 			a.streamDone = true
 			a.flush()
 			return
@@ -1356,6 +1562,8 @@ func (a *anthropicMessagesAdapter) handleChatStreamLine(line string) {
 			a.emitTerminalMessageStop()
 			return
 		}
+		a.poisoned = true
+		poisonDedupeCapture(a.dst)
 		a.emitSSE("error", map[string]any{"type": "error", "error": map[string]any{"type": typ, "message": msg, "code": code, "retryable": retryable}})
 		a.finishReason = anthropicFinishReasonFromTerminalErrorCode(code)
 		a.streamOutcome = anthropicStreamOutcomeFromTerminalErrorCode(code)
@@ -1422,7 +1630,8 @@ func (a *anthropicMessagesAdapter) handleChatStreamLine(line string) {
 		a.emitInvalidProviderResponse("Upstream provider returned unsupported stream tool-call shape")
 		return
 	}
-	if reasoning := anthropicStringFromAny(delta["reasoning_content"]); reasoning != "" && a.thinkingRequested {
+	reasoning := firstNonEmpty(extractReasoningTextFromAny(delta["reasoning_content"]), extractReasoningTextFromAny(delta["reasoning"]))
+	if reasoning != "" && a.thinkingRequested {
 		a.emitThinkingDelta(reasoning)
 	}
 	if text := a.filterThinkContent(anthropicStringFromAny(delta["content"])); text != "" {
@@ -1760,6 +1969,8 @@ func (a *anthropicMessagesAdapter) emitInvalidProviderResponse(message string) {
 	if a.streamDone || a.streamInvalid != nil {
 		return
 	}
+	a.poisoned = true
+	poisonDedupeCapture(a.dst)
 	if strings.TrimSpace(message) == "" {
 		message = "Upstream provider returned invalid response"
 	}
@@ -2035,43 +2246,36 @@ func anthropicStandaloneStreamErrorFromOpenAIData(data string) (string, string, 
 	if err := json.Unmarshal([]byte(data), &frame); err != nil || frame.Error == nil {
 		return "", "", "", false, false
 	}
-	typ := anthropicErrorTypeFromOpenAI(frame.Error.Type, frame.Error.Code)
-	msg := frame.Error.Message
-	if msg == "" {
-		msg = "Upstream provider failed"
-	}
-	retryable := gatewayRetryable(frame.Error.Code)
-	if frame.Error.Retryable != nil {
-		retryable = *frame.Error.Retryable
-	}
-	return typ, frame.Error.Code, msg, retryable, true
+	code, openAIType, msg, retryable := sanitizeStreamErrorFields(frame.Error.Code, frame.Error.Type, frame.Error.Message, frame.Error.Retryable)
+	typ := anthropicErrorTypeFromOpenAI(openAIType, code)
+	return typ, code, msg, retryable, true
 }
 
 func anthropicErrorFromOpenAIError(body []byte) (string, string, string, bool) {
+	_, typ, code, msg, retryable := anthropicErrorFromUpstream(http.StatusBadRequest, body)
+	return typ, code, msg, retryable
+}
+
+func anthropicErrorFromUpstream(status int, body []byte) (int, string, string, string, bool) {
+	outStatus, sanitizedBody := sanitizeErrorEnvelopeWithOptions(status, body, sanitizeErrorOptions{
+		AllowCoordExtras:      false,
+		AllowUsage:            false,
+		TrustGatewayCodes:     true,
+		RemapAuthToBadGateway: false,
+		PreserveAdapterFields: true,
+	})
 	var env struct {
 		Error *struct {
 			Message   string `json:"message"`
 			Type      string `json:"type"`
 			Code      string `json:"code"`
-			Retryable *bool  `json:"retryable"`
+			Retryable bool   `json:"retryable"`
 		} `json:"error"`
 	}
-	if err := json.Unmarshal(body, &env); err == nil && env.Error != nil {
-		msg := env.Error.Message
-		if msg == "" {
-			msg = "Request failed"
-		}
-		code := env.Error.Code
-		if code == "" {
-			code = "invalid_request"
-		}
-		retryable := gatewayRetryable(code)
-		if env.Error.Retryable != nil {
-			retryable = *env.Error.Retryable
-		}
-		return anthropicErrorTypeFromOpenAI(env.Error.Type, code), code, msg, retryable
+	if err := json.Unmarshal(sanitizedBody, &env); err == nil && env.Error != nil {
+		return outStatus, anthropicErrorTypeFromOpenAI(env.Error.Type, env.Error.Code), env.Error.Code, env.Error.Message, env.Error.Retryable
 	}
-	return "api_error", "invalid_request", "Request failed", false
+	return outStatus, "api_error", "upstream_provider_error", "Upstream provider failed", gatewayRetryable("upstream_provider_error")
 }
 
 func anthropicErrorTypeFromOpenAI(openAIType, code string) string {
@@ -2082,12 +2286,18 @@ func anthropicErrorTypeFromOpenAI(openAIType, code string) string {
 		return "permission_error"
 	case "invalid_request_error":
 		return "invalid_request_error"
-	case "rate_limit_exceeded", "insufficient_quota":
+	case "not_found_error":
+		return "not_found_error"
+	case "rate_limit_exceeded", "rate_limit_error", "insufficient_quota", "insufficient_balance":
 		return "rate_limit_error"
+	case "overloaded_error", "service_unavailable":
+		return "overloaded_error"
 	}
 	switch code {
-	case "quota_exhausted", "account_request_rate_exceeded", "account_concurrency_exceeded", "demo_concurrency_exceeded":
+	case "quota_exhausted", "provisional_quota_exceeded", "allowance_exhausted", "rate_limited", "routed_backend_busy", "wallet_session_rate_limited", "account_request_rate_exceeded", "account_concurrency_exceeded", "demo_concurrency_exceeded":
 		return "rate_limit_error"
+	case "no_provider_available", "routed_backend_unavailable", "provider_unavailable", "engine_unavailable", "overloaded_error":
+		return "overloaded_error"
 	default:
 		return "api_error"
 	}
@@ -2246,7 +2456,7 @@ func anthropicValidateProviderChoiceRaw(path string, raw json.RawMessage, stream
 			if err != nil {
 				return fmt.Errorf("%s.delta must be an object", path)
 			}
-			if err := anthropicRejectUnknownKeys(delta, path+".delta", "role", "content", "refusal", "tool_calls", "reasoning_content"); err != nil {
+			if err := anthropicRejectUnknownKeys(delta, path+".delta", "role", "content", "refusal", "tool_calls", "reasoning_content", "reasoning"); err != nil {
 				return err
 			}
 			if refusalRaw, ok := delta["refusal"]; ok && !anthropicRawIsNull(refusalRaw) {
@@ -2273,7 +2483,7 @@ func anthropicValidateProviderChoiceRaw(path string, raw json.RawMessage, stream
 		if err != nil {
 			return fmt.Errorf("%s.message must be an object", path)
 		}
-		if err := anthropicRejectUnknownKeys(message, path+".message", "role", "content", "refusal", "tool_calls", "reasoning_content"); err != nil {
+		if err := anthropicRejectUnknownKeys(message, path+".message", "role", "content", "refusal", "tool_calls", "reasoning_content", "reasoning"); err != nil {
 			return err
 		}
 		if refusalRaw, ok := message["refusal"]; ok && !anthropicRawIsNull(refusalRaw) {

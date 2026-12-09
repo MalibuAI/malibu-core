@@ -60,7 +60,7 @@ auth:
   wholesale_account_ids: []
 
 quotas:
-  account_daily_tokens: 100000
+  account_daily_tokens: 1000000
   demo_daily_tokens_per_ip: 1000
   demo_sessions_per_ip_per_hour: 10
   account_concurrency: 4

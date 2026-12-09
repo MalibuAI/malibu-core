@@ -3,7 +3,7 @@
   "paths": {
     "buyer-auth": {
       "spec_file": "golden/specs/buyer-auth.spec.json",
-      "spec_sha256": "2b4d7fed48e18fd88b19c64fdca63cab3855771e8a81162c786e18cd8b25d514",
+      "spec_sha256": "4346c6f60fc6bb485631daa720fc601d2275c8ad78ae3894c41b85f734e7525d",
       "broken_config": "golden/specs/buyer-auth.broken.json",
       "broken_sha256": "ef255780de884b7700458cba5be4fe0e70b0db9f7b2d85d03c98223b916e05f8",
       "modeled_files": [

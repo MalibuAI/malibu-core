@@ -154,7 +154,7 @@ func TestWalletAuthSolanaAndEVMLoginAndReplayProtection(t *testing.T) {
 	if err := json.Unmarshal(verRec.Body.Bytes(), &solVerify); err != nil {
 		t.Fatalf("decode solana verify: %v", err)
 	}
-	if !strings.HasPrefix(solVerify.APIKey, "mp_") || !solVerify.IsNewAccount || solVerify.QuotaClass != "prepaid" || solVerify.BillingClass != "prepaid" || solVerify.DailyTokensLimit != 0 {
+	if !strings.HasPrefix(solVerify.APIKey, "mp_") || !solVerify.IsNewAccount || solVerify.QuotaClass != "default" || solVerify.BillingClass != "donation" || solVerify.DailyTokensLimit != 1_000_000 {
 		t.Fatalf("unexpected solana verify response: %+v", solVerify)
 	}
 	if solVerify.ReferralCode != "sol999" || solVerify.ShareURL != "https://malibu.tech/?ref=sol999" {
@@ -238,7 +238,7 @@ func TestWalletAuthSolanaAndEVMLoginAndReplayProtection(t *testing.T) {
 		DailyTokensLimit int64  `json:"daily_tokens_limit"`
 	}
 	_ = json.Unmarshal(goodRec.Body.Bytes(), &evmVerify)
-	if !evmVerify.IsNewAccount || evmVerify.DailyTokensLimit != 0 || evmVerify.AccountID == solVerify.AccountID {
+	if !evmVerify.IsNewAccount || evmVerify.DailyTokensLimit != 1_000_000 || evmVerify.AccountID == solVerify.AccountID {
 		t.Fatalf("unexpected evm verify payload: %+v", evmVerify)
 	}
 
@@ -270,7 +270,7 @@ func TestWalletAuthSolanaAndEVMLoginAndReplayProtection(t *testing.T) {
 	}
 }
 
-func TestWalletAuthZeroFreeQuotaPaidPrepaidChatAndIngressHeaderStrip(t *testing.T) {
+func TestWalletAuthFreeQuotaPrepaidOverflowAndIngressHeaderStrip(t *testing.T) {
 	var nowNano atomic.Int64
 	nowNano.Store(fixedNow().UnixNano())
 	var funded atomic.Bool
@@ -293,17 +293,20 @@ func TestWalletAuthZeroFreeQuotaPaidPrepaidChatAndIngressHeaderStrip(t *testing.
 			}
 			return responseWithBody(http.StatusOK, hdr, `{"paid":"5.00","available":"5.00","credit_balance":"5.00"}`), nil
 		case "/v1/chat/completions":
-			respHdr := http.Header{
-				"Content-Type":         []string{"application/json"},
-				allowanceFundingHeader: []string{allowanceFundingAllowance},
+			respHdr := http.Header{"Content-Type": []string{"application/json"}}
+			if r.Header.Get(allowanceRequiredHeader) == "1" {
+				respHdr.Set(allowanceFundingHeader, allowanceFundingAllowance)
 			}
-			return responseWithBody(http.StatusOK, respHdr, `{"id":"chatcmpl_1","object":"chat.completion","created":1700000000,"model":"test-model","choices":[{"index":0,"message":{"role":"assistant","content":"paid ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":5,"total_tokens":10}}`), nil
+			return responseWithBody(http.StatusOK, respHdr, `{"id":"chatcmpl_1","object":"chat.completion","created":1700000000,"model":"test-model","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":25,"completion_tokens":15,"total_tokens":40}}`), nil
 		default:
 			return responseWithBody(http.StatusOK, hdr, `{}`), nil
 		}
 	})}
 
-	h, _, _, _ := newTestHarness(t, nil, WithHTTPClient(client), WithNow(func() time.Time { return time.Unix(0, nowNano.Load()).UTC() }))
+	h, _, _, _ := newTestHarnessConfig(t, nil, func(cfg *config.Config) {
+		cfg.Quotas.AccountDailyTokens = 130
+		cfg.Limits.MaxTokensPerRequest = 50
+	}, WithHTTPClient(client), WithNow(func() time.Time { return time.Unix(0, nowNano.Load()).UTC() }))
 
 	// Sign in via EVM wallet.
 	evmPriv, err := secp256k1.GeneratePrivateKey()
@@ -333,7 +336,7 @@ func TestWalletAuthZeroFreeQuotaPaidPrepaidChatAndIngressHeaderStrip(t *testing.
 	}
 	_ = json.Unmarshal(vRec.Body.Bytes(), &login)
 
-	// 1. /v1/usage reports daily_tokens_limit == 0 and billing_class == "prepaid".
+	// 1. /v1/usage reports daily_tokens_limit == 130 and billing_class == "donation".
 	usageReq := httptest.NewRequest(http.MethodGet, "/v1/usage", nil)
 	usageReq.Header.Set("Authorization", "Bearer "+login.APIKey)
 	usageRec := httptest.NewRecorder()
@@ -348,15 +351,18 @@ func TestWalletAuthZeroFreeQuotaPaidPrepaidChatAndIngressHeaderStrip(t *testing.
 		} `json:"quota"`
 	}
 	_ = json.Unmarshal(usageRec.Body.Bytes(), &usageResp)
-	if usageResp.BillingClass != "prepaid" || usageResp.Quota.DailyTokensLimit != 0 {
-		t.Fatalf("expected billing_class=prepaid & daily_tokens_limit=0, got %+v", usageResp)
+	if usageResp.BillingClass != "donation" || usageResp.Quota.DailyTokensLimit != 130 {
+		t.Fatalf("expected billing_class=donation & daily_tokens_limit=130, got %+v", usageResp)
 	}
 
-	// 2. Unfunded chat completion MUST be refused locally with 429 quota_exhausted.
-	chatBody := `{"model":"test-model","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`
-	unpaidRec := doWalletJSON(t, h, http.MethodPost, "/v1/chat/completions", login.APIKey, chatBody)
-	if unpaidRec.Code != http.StatusTooManyRequests || !strings.Contains(unpaidRec.Body.String(), "quota_exhausted") {
-		t.Fatalf("expected 429 quota_exhausted for unfunded wallet account, got %d body=%s", unpaidRec.Code, unpaidRec.Body.String())
+	// 2. Unfunded chat completion succeeds on free quota until exhausted, then returns 429 quota_exhausted.
+	freeRec := postChat(t, h, login.APIKey, `{"model":"test-model","max_tokens":40,"messages":[{"role":"user","content":"hi"}]}`, map[string]string{"X-Request-ID": "00000000-0000-4000-8000-000000000101"})
+	if freeRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK on free quota for wallet sign-in, got %d body=%s", freeRec.Code, freeRec.Body.String())
+	}
+	exhaustedRec := postChat(t, h, login.APIKey, `{"model":"test-model","max_tokens":20,"messages":[{"role":"user","content":"again"}]}`, map[string]string{"X-Request-ID": "00000000-0000-4000-8000-000000000102"})
+	if exhaustedRec.Code != http.StatusTooManyRequests || !strings.Contains(exhaustedRec.Body.String(), "quota_exhausted") {
+		t.Fatalf("expected 429 quota_exhausted after daily free quota exhausted, got %d body=%s", exhaustedRec.Code, exhaustedRec.Body.String())
 	}
 
 	// 3. Spoofed internal wallet headers on /v1/payout/summary are stripped and replaced with gateway DB identity.
@@ -373,13 +379,19 @@ func TestWalletAuthZeroFreeQuotaPaidPrepaidChatAndIngressHeaderStrip(t *testing.
 		t.Fatalf("expected gateway DB wallet identity (evm, %q), coordinator saw (%q, %q)", evmAddr, forwardedWalletChain, forwardedWalletAddr)
 	}
 
-	// 4. After background direct deposit funds the account (without hitting /v1/balance),
-	// advancing past the 5s zero-probe cooldown lets /v1/chat/completions probe and succeed 200 OK.
+	// 4. After funding prepaid balance and checking /v1/balance, overflow chat succeeds 200 OK via prepaid balance.
 	funded.Store(true)
+	balReq := httptest.NewRequest(http.MethodGet, "/v1/balance", nil)
+	balReq.Header.Set("Authorization", "Bearer "+login.APIKey)
+	balRec := httptest.NewRecorder()
+	h.ServeHTTP(balRec, balReq)
+	if balRec.Code != http.StatusOK {
+		t.Fatalf("/v1/balance status=%d body=%s", balRec.Code, balRec.Body.String())
+	}
 	nowNano.Add(int64(6 * time.Second))
-	paidRec := doWalletJSON(t, h, http.MethodPost, "/v1/chat/completions", login.APIKey, chatBody)
+	paidRec := postChat(t, h, login.APIKey, `{"model":"test-model","max_tokens":40,"messages":[{"role":"user","content":"paid"}]}`, map[string]string{"X-Request-ID": "00000000-0000-4000-8000-000000000103"})
 	if paidRec.Code != http.StatusOK {
-		t.Fatalf("expected 200 OK via direct prepaid probe after funding, got %d body=%s", paidRec.Code, paidRec.Body.String())
+		t.Fatalf("expected 200 OK via prepaid overflow after funding, got %d body=%s", paidRec.Code, paidRec.Body.String())
 	}
 }
 

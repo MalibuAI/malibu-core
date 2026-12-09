@@ -68,13 +68,18 @@ func (s *Service) Refresh(parent context.Context) error {
 	refreshCtx, cancel := context.WithTimeout(parent, defaultRefreshTimeout)
 	defer cancel()
 
-	fresh, err := Compute(refreshCtx, s.cfg)
+	fresh, ranked, now, err := computeWithSnapshots(refreshCtx, s.cfg)
 	if err != nil {
 		return err
 	}
+	if s.cfg.SlotWriteDB != nil {
+		if err := RecordHourlySnapshot(refreshCtx, s.cfg.SlotWriteDB, now, ranked); err != nil && s.cfg.OnWarning != nil {
+			s.cfg.OnWarning("genesis hourly snapshot record failed", err)
+		}
+	}
 	s.mu.Lock()
 	s.cached = fresh
-	s.cachedAt = s.cfg.Now()
+	s.cachedAt = now
 	s.mu.Unlock()
 	return nil
 }

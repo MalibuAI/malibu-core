@@ -66,14 +66,16 @@ type Config struct {
 
 // LeaderboardPayload is the read-only strictly anonymized response for GET /v1/stats/genesis-leaderboard.
 type LeaderboardPayload struct {
-	Season      int                `json:"season"`
-	SeasonName  string             `json:"season_name"`
-	GeneratedAt string             `json:"generated_at"`
-	StaleAfter  string             `json:"stale_after"`
-	Sprint      *SprintInfo        `json:"sprint,omitempty"`
-	Summary     LeaderboardSummary `json:"summary"`
-	Nodes       []LeaderboardNode  `json:"nodes"`
-	Methodology Methodology        `json:"methodology"`
+	Season      int                    `json:"season"`
+	SeasonName  string                 `json:"season_name"`
+	GeneratedAt string                 `json:"generated_at"`
+	StaleAfter  string                 `json:"stale_after"`
+	Sprint      *SprintInfo            `json:"sprint,omitempty"`
+	Race        *SprintRace            `json:"race,omitempty"`
+	Highlights  *LeaderboardHighlights `json:"highlights,omitempty"`
+	Summary     LeaderboardSummary     `json:"summary"`
+	Nodes       []LeaderboardNode      `json:"nodes"`
+	Methodology Methodology            `json:"methodology"`
 }
 
 // SprintInfo exposes the active 7-day Season 1 competition sprint window and Base USDC prize table.
@@ -83,6 +85,49 @@ type SprintInfo struct {
 	EndsAt        string `json:"ends_at"`
 	PrizePoolUSDC int    `json:"prize_pool_usdc"`
 	PrizesUSDC    []int  `json:"prizes_usdc"`
+}
+
+// SprintRace exposes the daily cumulative points chart for Top 10 nodes across active sprint days.
+type SprintRace struct {
+	Days  []string         `json:"days"`
+	Lines []SprintRaceLine `json:"lines"`
+}
+
+// SprintRaceLine is one Top-10 node's cumulative daily series and sprint rank metrics.
+type SprintRaceLine struct {
+	Handle        string    `json:"handle"`
+	DisplayHandle string    `json:"display_handle,omitempty"`
+	XHandle       string    `json:"x_handle,omitempty"`
+	Values        []float64 `json:"values"`
+	RankNow       int       `json:"rank_now"`
+	BestRank      int       `json:"best_rank"`
+	DaysAtTop     int       `json:"days_at_top"`
+}
+
+// LeaderboardHighlights exposes Top-3 lists for live speed, memory, 24h tokens, and hardware class leaders.
+type LeaderboardHighlights struct {
+	FastestLive     []HighlightEntry `json:"fastest_live"`
+	HeaviestRigs    []HighlightEntry `json:"heaviest_rigs"`
+	TopTokens24h    []HighlightEntry `json:"top_tokens_24h"`
+	TopAppleSilicon []HighlightEntry `json:"top_apple_silicon"`
+	TopNVIDIA       []HighlightEntry `json:"top_nvidia"`
+}
+
+// HighlightEntry is a compact anonymized projection for highlight cards.
+type HighlightEntry struct {
+	Handle        string  `json:"handle"`
+	DisplayHandle string  `json:"display_handle,omitempty"`
+	XHandle       string  `json:"x_handle,omitempty"`
+	GPUTier       string  `json:"gpu_tier"`
+	RAMGB         int     `json:"ram_gb"`
+	HardwareClass string  `json:"hardware_class"`
+	WarmModel     string  `json:"warm_model,omitempty"`
+	LiveTokS      float64 `json:"live_tok_s"`
+	Tokens24h     int64   `json:"tokens_24h"`
+	GenesisPoints float64 `json:"genesis_points"`
+	WeeklyPoints  float64 `json:"weekly_points"`
+	GenesisBadge  string  `json:"genesis_badge,omitempty"`
+	Online        bool    `json:"online"`
 }
 
 // LeaderboardSummary aggregates public Season 1 participation without exposing internal IDs
@@ -106,6 +151,9 @@ type LeaderboardSummary struct {
 type LeaderboardNode struct {
 	Rank                int      `json:"rank"`
 	Handle              string   `json:"handle"`
+	DisplayHandle       string   `json:"display_handle,omitempty"`
+	XHandle             string   `json:"x_handle,omitempty"`
+	RankDelta24h        *int     `json:"rank_delta_24h,omitempty"`
 	HardwareClass       string   `json:"hardware_class"`
 	GPUTier             string   `json:"gpu_tier"`
 	RAMGB               int      `json:"ram_gb"`
@@ -149,6 +197,8 @@ type schemaFlags struct {
 	referralIssuers             bool
 	referralRedemptions         bool
 	genesisSeason1Slots         bool
+	genesisProviderProfiles     bool
+	genesisLeaderboardSnapshots bool
 }
 
 type providerCandidate struct {
@@ -184,6 +234,8 @@ type providerCandidate struct {
 	usdcCredits       int64
 	weeklyCredits     int64
 	activeDays        map[string]struct{}
+	dailyCredits      map[string]int64
+	dailyTokens       map[string]int64
 	lastServedAt      time.Time
 	genesisSlot       int
 	multiplier        int
@@ -196,6 +248,11 @@ type providerCandidate struct {
 
 // Compute builds a fresh anonymized Season 1 Genesis leaderboard snapshot.
 func Compute(ctx context.Context, cfg Config) (*LeaderboardPayload, error) {
+	payload, _, _, err := computeWithSnapshots(ctx, cfg)
+	return payload, err
+}
+
+func computeWithSnapshots(ctx context.Context, cfg Config) (*LeaderboardPayload, []SnapshotEntry, time.Time, error) {
 	now := time.Now().UTC()
 	if cfg.Now != nil {
 		now = cfg.Now().UTC()
@@ -214,8 +271,10 @@ func Compute(ctx context.Context, cfg Config) (*LeaderboardPayload, error) {
 		c, ok := candidates[pid]
 		if !ok {
 			c = &providerCandidate{
-				providerID: pid,
-				activeDays: make(map[string]struct{}),
+				providerID:   pid,
+				activeDays:   make(map[string]struct{}),
+				dailyCredits: make(map[string]int64),
+				dailyTokens:  make(map[string]int64),
 			}
 			candidates[pid] = c
 		}
@@ -225,6 +284,8 @@ func Compute(ctx context.Context, cfg Config) (*LeaderboardPayload, error) {
 	var flags schemaFlags
 	referralEdges := make(map[[2]string]struct{})
 	persistedSlots := make(map[string]PersistedSlot)
+	profiles := make(map[string]ProviderProfile)
+	ranks24h := make(map[string]int)
 	var providerOwners map[string]int64
 	var providerWallets map[string]map[string]struct{}
 	selfDealTablesOK := false
@@ -233,28 +294,28 @@ func Compute(ctx context.Context, cfg Config) (*LeaderboardPayload, error) {
 		var err error
 		flags, err = inspectSchema(ctx, cfg.ReadDB)
 		if err != nil {
-			return nil, fmt.Errorf("genesis inspect schema: %w", err)
+			return nil, nil, now, fmt.Errorf("genesis inspect schema: %w", err)
 		}
 
 		if flags.providerTokens {
 			if err := loadProviderTokens(ctx, cfg.ReadDB, getOrCreate); err != nil {
-				return nil, fmt.Errorf("genesis load tokens: %w", err)
+				return nil, nil, now, fmt.Errorf("genesis load tokens: %w", err)
 			}
 		}
 		if flags.ledgerProviderIdentitySnaps {
 			if err := loadIdentityRuntimeSources(ctx, cfg.ReadDB, candidates); err != nil {
-				return nil, fmt.Errorf("genesis load runtime sources: %w", err)
+				return nil, nil, now, fmt.Errorf("genesis load runtime sources: %w", err)
 			}
 		}
 		if flags.referralIssuers && flags.referralRedemptions {
 			if err := loadReferralEdges(ctx, cfg.ReadDB, referralEdges); err != nil {
-				return nil, fmt.Errorf("genesis load referral edges: %w", err)
+				return nil, nil, now, fmt.Errorf("genesis load referral edges: %w", err)
 			}
 		}
 		if flags.genesisSeason1Slots {
 			loaded, _, err := loadPersistedSlots(ctx, cfg.ReadDB)
 			if err != nil {
-				return nil, fmt.Errorf("genesis load slots: %w", err)
+				return nil, nil, now, fmt.Errorf("genesis load slots: %w", err)
 			}
 			persistedSlots = loaded
 			for pid, slot := range persistedSlots {
@@ -263,9 +324,23 @@ func Compute(ctx context.Context, cfg Config) (*LeaderboardPayload, error) {
 				c.persistedSlot = &slotCopy
 			}
 		}
+		if flags.genesisProviderProfiles {
+			loadedProfiles, err := LoadProfiles(ctx, cfg.ReadDB)
+			if err != nil {
+				return nil, nil, now, fmt.Errorf("genesis load profiles: %w", err)
+			}
+			profiles = loadedProfiles
+		}
+		if flags.genesisLeaderboardSnapshots {
+			loadedRanks, err := LoadRank24hAgo(ctx, cfg.ReadDB, now)
+			if err != nil {
+				return nil, nil, now, fmt.Errorf("genesis load 24h ranks: %w", err)
+			}
+			ranks24h = loadedRanks
+		}
 		providerOwners, providerWallets, selfDealTablesOK, err = billing.ProvidersShareOwnerOrWallet(ctx, cfg.ReadDB)
 		if err != nil {
-			return nil, fmt.Errorf("genesis load owner/wallet graph: %w", err)
+			return nil, nil, now, fmt.Errorf("genesis load owner/wallet graph: %w", err)
 		}
 	}
 
@@ -278,13 +353,13 @@ func Compute(ctx context.Context, cfg Config) (*LeaderboardPayload, error) {
 			if cfg.OnWarning != nil {
 				cfg.OnWarning("genesis postgres hardware profiles read failed", err)
 			}
-			return nil, fmt.Errorf("genesis load postgres hardware profiles: %w", err)
+			return nil, nil, now, fmt.Errorf("genesis load postgres hardware profiles: %w", err)
 		}
 		if err := loadPostgresVisibilityModes(ctx, cfg.HardwarePG, candidates); err != nil {
 			if cfg.OnWarning != nil {
 				cfg.OnWarning("genesis postgres visibility read failed", err)
 			}
-			return nil, fmt.Errorf("genesis load postgres visibility modes: %w", err)
+			return nil, nil, now, fmt.Errorf("genesis load postgres visibility modes: %w", err)
 		}
 	}
 
@@ -348,7 +423,7 @@ func Compute(ctx context.Context, cfg Config) (*LeaderboardPayload, error) {
 	if cfg.ReadDB != nil {
 		rows, err := billing.QueryGenesisPaidCredits(ctx, cfg.ReadDB, cfg.SeasonStart)
 		if err != nil {
-			return nil, fmt.Errorf("genesis query paid credits: %w", err)
+			return nil, nil, now, fmt.Errorf("genesis query paid credits: %w", err)
 		}
 		cutoff24h := now.Add(-24 * time.Hour)
 		cutoff7d := now.Add(-7 * 24 * time.Hour)
@@ -364,6 +439,7 @@ func Compute(ctx context.Context, cfg Config) (*LeaderboardPayload, error) {
 			c.usdcCredits += r.ProviderCredits
 
 			if ts, ok := parseFlexTime(r.TSUTC); ok {
+				day := ts.UTC().Format("2006-01-02")
 				if !ts.Before(cutoff24h) {
 					c.tokens24h += totalTok
 					c.requests24h++
@@ -371,7 +447,9 @@ func Compute(ctx context.Context, cfg Config) (*LeaderboardPayload, error) {
 				if !ts.Before(cutoff7d) {
 					c.weeklyCredits += r.ProviderCredits
 				}
-				c.activeDays[ts.UTC().Format("2006-01-02")] = struct{}{}
+				c.activeDays[day] = struct{}{}
+				c.dailyCredits[day] += r.ProviderCredits
+				c.dailyTokens[day] += totalTok
 				if ts.After(c.lastServedAt) {
 					c.lastServedAt = ts
 				}
@@ -478,10 +556,8 @@ func Compute(ctx context.Context, cfg Config) (*LeaderboardPayload, error) {
 			c.baseMultipliedPts = (baseUSD * 1000.0) * uptimeWeight * float64(c.multiplier)
 		}
 		if c.online {
-			// Capped 1x online readiness (0–50 pts, never multiplied by 2x Genesis)
-			// so live online rigs cleanly rank above offline standby nodes on Day 1.
-			speedBonus := math.Min(25.0, c.liveTokS*0.5)
-			c.readinessPts = round2(25.0 + speedBonus)
+			// Hardware-weighted 1x online readiness (25–150 pts, never multiplied by 2x Genesis).
+			c.readinessPts = computeReadinessPoints(c)
 		}
 		weeklyBase := (float64(c.weeklyCredits) / CreditsPerUSDC) * 1000.0 * uptimeWeight * float64(c.multiplier)
 		c.weeklyPts = round2(weeklyBase + c.readinessPts)
@@ -577,16 +653,29 @@ func Compute(ctx context.Context, cfg Config) (*LeaderboardPayload, error) {
 		}
 		medal := "pioneer"
 		switch {
-		case i < 3 && (c.online || c.usdcCredits > 0):
+		case i < 3 && c.usdcCredits >= 1_000_000 && c.tokensTotal >= 100_000:
 			medal = "grandmaster"
-		case i < 10 && (c.online || c.usdcCredits > 0):
+		case i < 10 && c.usdcCredits >= 250_000 && c.tokensTotal >= 25_000:
 			medal = "master"
-		case c.usdcCredits > 0 || c.online:
+		case c.tokensTotal > 0 || c.online:
 			medal = "contributor"
+		}
+		var displayHandle, xHandle string
+		if prof, ok := profiles[c.providerID]; ok {
+			displayHandle = prof.DisplayHandle
+			xHandle = prof.XHandle
+		}
+		var rankDelta24h *int
+		if prevRank, ok := ranks24h[c.providerID]; ok && prevRank > 0 {
+			delta := prevRank - (i + 1)
+			rankDelta24h = &delta
 		}
 		nodes = append(nodes, LeaderboardNode{
 			Rank:                i + 1,
 			Handle:              PseudonymizeNodeHandle(c.providerID),
+			DisplayHandle:       displayHandle,
+			XHandle:             xHandle,
+			RankDelta24h:        rankDelta24h,
 			HardwareClass:       c.hwSpec.Class,
 			GPUTier:             c.hwSpec.GPUTier,
 			RAMGB:               c.hwSpec.MemoryGB,
@@ -615,29 +704,318 @@ func Compute(ctx context.Context, cfg Config) (*LeaderboardPayload, error) {
 		})
 	}
 
+	sprint := &SprintInfo{
+		Name:          "Week 1 Sprint",
+		StartsAt:      "2026-12-08T00:00:00Z",
+		EndsAt:        "2026-12-15T00:00:00Z",
+		PrizePoolUSDC: 250,
+		PrizesUSDC:    []int{125, 75, 50},
+	}
+
+	rankedSnapshots := make([]SnapshotEntry, 0, len(eligible))
+	for i, c := range eligible {
+		rankedSnapshots = append(rankedSnapshots, SnapshotEntry{
+			ProviderID:    c.providerID,
+			Rank:          i + 1,
+			GenesisPoints: c.totalPts,
+			WeeklyPoints:  c.weeklyPts,
+		})
+	}
+
 	return &LeaderboardPayload{
 		Season:      SeasonNumber,
 		SeasonName:  SeasonName,
 		GeneratedAt: now.Format(time.RFC3339),
 		StaleAfter:  now.Add(refresh * 2).Format(time.RFC3339),
-		Sprint: &SprintInfo{
-			Name:          "Week 1 Sprint",
-			StartsAt:      "2026-12-08T00:00:00Z",
-			EndsAt:        "2026-12-15T00:00:00Z",
-			PrizePoolUSDC: 250,
-			PrizesUSDC:    []int{125, 75, 50},
-		},
-		Summary: summary,
-		Nodes:   nodes,
+		Sprint:      sprint,
+		Race:        buildSprintRace(eligible, profiles, sprint, now),
+		Highlights:  buildHighlights(eligible, profiles),
+		Summary:     summary,
+		Nodes:       nodes,
 		Methodology: Methodology{
-			Version:               "genesis-s1-v2",
-			TrafficRule:           "Paid inference scores 1,000 pts per $1.00 of verified settled provider credits (multiplied by active-day streak up to 1.2x and 2x Genesis). Online verified nodes also receive a capped 1x readiness score (25–50 pts). Demo traffic, free daily allowances, and owner self-tests earn 0 inference points.",
-			HardwareRequirements:  "Open to verified Apple Silicon (8 GB+ unified memory) and coordinator-verified NVIDIA nodes (16 GB+ GPU VRAM).",
+			Version:               "genesis-s1-v3",
+			TrafficRule:           "Paid inference scores 1,000 pts per $1.00 of verified settled provider credits (multiplied by active-day streak up to 1.2x and 2x Genesis). Online verified nodes also receive a hardware-weighted 1x online readiness score (25–150 pts, scaling with verified RAM/VRAM tier, live tok/s, warm model, and active days). Demo traffic, free daily allowances, and owner self-tests earn 0 inference points.",
+			HardwareRequirements:  "Open to verified Apple Silicon (8 GB+ unified memory; 32 GB+ / 64 GB+ recommended for larger catalog weights and higher readiness tier) and coordinator-verified NVIDIA nodes (16 GB+ GPU VRAM).",
 			GenesisMultiplierRule: "The first 100 eligible verified Apple Silicon and NVIDIA (16 GB+) nodes claim permanent Season 1 2x Genesis slots (revocable only if token custody or hardware trust is revoked).",
 			ReferralRule:          "Referring another verified Apple Silicon or NVIDIA (16 GB+) node earns +10% bonus Genesis Points on that node's base Season 1 points.",
 			AntiSelfDealingRule:   "Requests and referrals between accounts sharing a verified owner identity, payout/deposit wallet, or referral cluster are automatically excluded from points.",
 		},
-	}, nil
+	}, rankedSnapshots, now, nil
+}
+
+func computeReadinessPoints(c *providerCandidate) float64 {
+	if c == nil || !c.online {
+		return 0
+	}
+	const base = 25.0
+	var ramBonus float64
+	switch {
+	case c.hwSpec.MemoryGB >= 192:
+		ramBonus = 60.0
+	case c.hwSpec.MemoryGB >= 96:
+		ramBonus = 40.0
+	case c.hwSpec.MemoryGB >= 48:
+		ramBonus = 25.0
+	case c.hwSpec.MemoryGB >= 24:
+		ramBonus = 12.0
+	}
+	speedBonus := math.Min(25.0, math.Max(0, c.liveTokS)*0.5)
+	modelBonus := 0.0
+	if strings.TrimSpace(c.warmModel) != "" {
+		modelBonus = 15.0
+	}
+	streakBonus := math.Min(25.0, float64(len(c.activeDays))*5.0)
+	return round2(math.Min(150.0, base+ramBonus+speedBonus+modelBonus+streakBonus))
+}
+
+func buildSprintRace(eligible []*providerCandidate, profiles map[string]ProviderProfile, sprint *SprintInfo, now time.Time) *SprintRace {
+	today := now.UTC().Format("2006-01-02")
+	var days []string
+	if sprint != nil {
+		sprintStart, okStart := parseFlexTime(sprint.StartsAt)
+		sprintEnd, okEnd := parseFlexTime(sprint.EndsAt)
+		if okStart && okEnd && sprintEnd.After(sprintStart) {
+			startDay := sprintStart.UTC().Truncate(24 * time.Hour)
+			lastSprintDay := sprintEnd.Add(-time.Second).UTC().Truncate(24 * time.Hour)
+			todayDay := now.UTC().Truncate(24 * time.Hour)
+			if todayDay.Before(startDay) {
+				days = []string{today}
+			} else {
+				endDay := todayDay
+				if endDay.After(lastSprintDay) {
+					endDay = lastSprintDay
+				}
+				for d := startDay; !d.After(endDay); d = d.Add(24 * time.Hour) {
+					days = append(days, d.Format("2006-01-02"))
+				}
+			}
+		}
+	}
+	if len(days) == 0 {
+		days = []string{today}
+	}
+
+	topN := min(10, len(eligible))
+	lines := make([]SprintRaceLine, topN)
+	for i := 0; i < topN; i++ {
+		c := eligible[i]
+		var displayHandle, xHandle string
+		if prof, ok := profiles[c.providerID]; ok {
+			displayHandle = prof.DisplayHandle
+			xHandle = prof.XHandle
+		}
+		lines[i] = SprintRaceLine{
+			Handle:        PseudonymizeNodeHandle(c.providerID),
+			DisplayHandle: displayHandle,
+			XHandle:       xHandle,
+			Values:        make([]float64, len(days)),
+			RankNow:       i + 1,
+		}
+	}
+	if topN == 0 {
+		return &SprintRace{
+			Days:  days,
+			Lines: lines,
+		}
+	}
+
+	type dayScore struct {
+		idx       int
+		pts       float64
+		cumTokens int64
+		slot      int
+		handle    string
+	}
+	topIndexByPID := make(map[string]int, topN)
+	for i := 0; i < topN; i++ {
+		topIndexByPID[eligible[i].providerID] = i
+	}
+
+	scratch := make([]dayScore, len(eligible))
+	for di, day := range days {
+		if day == today {
+			for pos, c := range eligible {
+				if lineIdx, ok := topIndexByPID[c.providerID]; ok {
+					lines[lineIdx].Values[di] = c.totalPts
+					r := pos + 1
+					if lines[lineIdx].BestRank == 0 || r < lines[lineIdx].BestRank {
+						lines[lineIdx].BestRank = r
+					}
+					if r == 1 {
+						lines[lineIdx].DaysAtTop++
+					}
+				}
+			}
+			continue
+		}
+
+		for idx, c := range eligible {
+			var cumCredits, cumTokens int64
+			for rowDay, cr := range c.dailyCredits {
+				if rowDay <= day {
+					cumCredits += cr
+				}
+			}
+			for rowDay, tok := range c.dailyTokens {
+				if rowDay <= day {
+					cumTokens += tok
+				}
+			}
+			activeUpTo := 0
+			for activeDay := range c.activeDays {
+				if activeDay <= day {
+					activeUpTo++
+				}
+			}
+			pts := 0.0
+			if cumCredits > 0 {
+				uptimeWeight := 1.0 + math.Min(0.20, float64(activeUpTo)*0.02)
+				pts = round2((float64(cumCredits) / CreditsPerUSDC) * 1000.0 * uptimeWeight * float64(c.multiplier))
+			}
+			scratch[idx] = dayScore{
+				idx:       idx,
+				pts:       pts,
+				cumTokens: cumTokens,
+				slot:      c.genesisSlot,
+				handle:    PseudonymizeNodeHandle(c.providerID),
+			}
+		}
+		sort.Slice(scratch, func(i, j int) bool {
+			a, b := scratch[i], scratch[j]
+			if a.pts != b.pts {
+				return a.pts > b.pts
+			}
+			if a.cumTokens != b.cumTokens {
+				return a.cumTokens > b.cumTokens
+			}
+			if a.slot != b.slot {
+				if a.slot == 0 {
+					return false
+				}
+				if b.slot == 0 {
+					return true
+				}
+				return a.slot < b.slot
+			}
+			return a.handle < b.handle
+		})
+		for pos, ds := range scratch {
+			pid := eligible[ds.idx].providerID
+			if lineIdx, ok := topIndexByPID[pid]; ok {
+				lines[lineIdx].Values[di] = ds.pts
+				r := pos + 1
+				if lines[lineIdx].BestRank == 0 || r < lines[lineIdx].BestRank {
+					lines[lineIdx].BestRank = r
+				}
+				if r == 1 {
+					lines[lineIdx].DaysAtTop++
+				}
+			}
+		}
+	}
+
+	return &SprintRace{
+		Days:  days,
+		Lines: lines,
+	}
+}
+
+func buildHighlights(eligible []*providerCandidate, profiles map[string]ProviderProfile) *LeaderboardHighlights {
+	toEntry := func(c *providerCandidate) HighlightEntry {
+		badge := ""
+		if c.multiplier == GenesisMultiplierValue {
+			badge = "2x_genesis"
+		}
+		var displayHandle, xHandle string
+		if prof, ok := profiles[c.providerID]; ok {
+			displayHandle = prof.DisplayHandle
+			xHandle = prof.XHandle
+		}
+		return HighlightEntry{
+			Handle:        PseudonymizeNodeHandle(c.providerID),
+			DisplayHandle: displayHandle,
+			XHandle:       xHandle,
+			GPUTier:       c.hwSpec.GPUTier,
+			RAMGB:         c.hwSpec.MemoryGB,
+			HardwareClass: c.hwSpec.Class,
+			WarmModel:     c.warmModel,
+			LiveTokS:      c.liveTokS,
+			Tokens24h:     c.tokens24h,
+			GenesisPoints: c.totalPts,
+			WeeklyPoints:  c.weeklyPts,
+			GenesisBadge:  badge,
+			Online:        c.online,
+		}
+	}
+
+	top3 := func(filter func(*providerCandidate) bool, less func(a, b *providerCandidate) bool) []HighlightEntry {
+		filtered := make([]*providerCandidate, 0)
+		for _, c := range eligible {
+			if filter(c) {
+				filtered = append(filtered, c)
+			}
+		}
+		sort.SliceStable(filtered, func(i, j int) bool {
+			return less(filtered[i], filtered[j])
+		})
+		n := min(3, len(filtered))
+		out := make([]HighlightEntry, 0, n)
+		for i := 0; i < n; i++ {
+			out = append(out, toEntry(filtered[i]))
+		}
+		return out
+	}
+
+	return &LeaderboardHighlights{
+		FastestLive: top3(
+			func(c *providerCandidate) bool { return c.online && c.liveTokS > 0 },
+			func(a, b *providerCandidate) bool {
+				if a.liveTokS != b.liveTokS {
+					return a.liveTokS > b.liveTokS
+				}
+				return a.totalPts > b.totalPts
+			},
+		),
+		HeaviestRigs: top3(
+			func(c *providerCandidate) bool { return c.online && c.hwSpec.MemoryGB > 0 },
+			func(a, b *providerCandidate) bool {
+				if a.hwSpec.MemoryGB != b.hwSpec.MemoryGB {
+					return a.hwSpec.MemoryGB > b.hwSpec.MemoryGB
+				}
+				if a.liveTokS != b.liveTokS {
+					return a.liveTokS > b.liveTokS
+				}
+				return a.totalPts > b.totalPts
+			},
+		),
+		TopTokens24h: top3(
+			func(c *providerCandidate) bool { return c.tokens24h > 0 },
+			func(a, b *providerCandidate) bool {
+				if a.tokens24h != b.tokens24h {
+					return a.tokens24h > b.tokens24h
+				}
+				return a.totalPts > b.totalPts
+			},
+		),
+		TopAppleSilicon: top3(
+			func(c *providerCandidate) bool { return c.hwSpec.Class == HardwareClassAppleSilicon },
+			func(a, b *providerCandidate) bool {
+				if a.weeklyPts != b.weeklyPts {
+					return a.weeklyPts > b.weeklyPts
+				}
+				return a.totalPts > b.totalPts
+			},
+		),
+		TopNVIDIA: top3(
+			func(c *providerCandidate) bool { return c.hwSpec.Class == HardwareClassNVIDIA },
+			func(a, b *providerCandidate) bool {
+				if a.weeklyPts != b.weeklyPts {
+					return a.weeklyPts > b.weeklyPts
+				}
+				return a.totalPts > b.totalPts
+			},
+		),
+	}
 }
 
 func formatUSDCBucket(usd float64) string {
@@ -706,6 +1084,8 @@ func inspectSchema(ctx context.Context, db *sql.DB) (schemaFlags, error) {
 		referralIssuers:             present["referral_issuers"],
 		referralRedemptions:         present["referral_redemptions"],
 		genesisSeason1Slots:         present["genesis_season1_slots"],
+		genesisProviderProfiles:     present["genesis_provider_profiles"],
+		genesisLeaderboardSnapshots: present["genesis_leaderboard_snapshots"],
 	}, nil
 }
 

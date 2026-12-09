@@ -142,6 +142,12 @@ func setupTestDB(t *testing.T) (*sql.DB, *sql.DB) {
 	if err := InitSlotsTable(context.Background(), writeDB); err != nil {
 		t.Fatalf("InitSlotsTable: %v", err)
 	}
+	if err := InitProfilesTable(context.Background(), writeDB); err != nil {
+		t.Fatalf("InitProfilesTable: %v", err)
+	}
+	if err := InitSnapshotsTable(context.Background(), writeDB); err != nil {
+		t.Fatalf("InitSnapshotsTable: %v", err)
+	}
 
 	readDB, err := sql.Open("sqlite", "file:"+dbPath+"?mode=ro")
 	if err != nil {
@@ -388,9 +394,14 @@ INSERT INTO spec022_payable_request_credits (id, request_id, attempt_n, provider
 		t.Fatalf("expected apple exact USDC=1.25 & bucket=$1-$10, got %+v", apple)
 	}
 	// NVIDIA did NOT opt into exact visibility -> USDCEarned MUST be nil, USDCBucket = "<$1".
+	// v3 readiness: 25 (online) + 12 (24GB RAM) + 25 (speed cap) + 0 (no warm model) + 5 (1 active day) = 67.
+	// baseMultipliedPts = 0.50 * 1000 * 1.02 * 2 = 1020 -> total 1087.
 	nv := byHandle[PseudonymizeNodeHandle("prov_nvidia_secret")]
-	if nv.USDCEarned != nil || nv.USDCBucket != "<$1" || nv.GenesisPoints != 1070 {
-		t.Fatalf("expected nvidia bucketed-only USDC (<$1, nil exact, 1070 pts), got %+v", nv)
+	if nv.USDCEarned != nil || nv.USDCBucket != "<$1" || nv.GenesisPoints != 1087 {
+		t.Fatalf("expected nvidia bucketed-only USDC (<$1, nil exact, 1087 pts), got %+v", nv)
+	}
+	if payload.Methodology.Version != "genesis-s1-v3" {
+		t.Fatalf("Methodology.Version = %q, want genesis-s1-v3", payload.Methodology.Version)
 	}
 
 	// Privacy scan: zero internal IDs, hostnames, emails, wallets, or IPs.
@@ -698,5 +709,400 @@ VALUES (1, 'prov_legacy', 'apple_silicon', 'Apple M4 Max · 128 GB', 128, '2026-
 	slots, maxSlot, err := loadPersistedSlots(context.Background(), db)
 	if err != nil || maxSlot != 1 || slots["prov_legacy"].RevokedAtUTC == "" {
 		t.Fatalf("loadPersistedSlots after migration/revoke: err=%v max=%d slots=%+v", err, maxSlot, slots)
+	}
+}
+
+func TestWeightedReadinessScalingAndCap(t *testing.T) {
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	readDB, writeDB := setupTestDB(t)
+
+	// Give prov_cap 6 active days (streak bonus capped at 25: 6*5=30 -> 25) and 256 GB RAM (bonus 60),
+	// 100 tok/s (speed bonus 25), warm model (15) -> 25 + 60 + 25 + 15 + 25 = 150.0.
+	// Even with a 2x Genesis slot, readiness MUST remain 1x (150.0).
+	_, err := writeDB.Exec(`
+INSERT INTO provider_tokens (id, token_hash, token_prefix, provider_id, created_at) VALUES
+  ('t1', 'h1', 'p1', 'prov_8gb', '2026-12-01T00:00:00Z'),
+  ('t2', 'h2', 'p2', 'prov_24gb', '2026-12-01T00:00:01Z'),
+  ('t3', 'h3', 'p3', 'prov_48gb', '2026-12-01T00:00:02Z'),
+  ('t4', 'h4', 'p4', 'prov_96gb', '2026-12-01T00:00:03Z'),
+  ('t5', 'h5', 'p5', 'prov_cap', '2026-12-01T00:00:04Z');
+INSERT INTO allowance_grants (account_id, github_user_id) VALUES ('acct_b', 900);
+`)
+	if err != nil {
+		t.Fatalf("seed tokens: %v", err)
+	}
+
+	// Insert 6 distinct days of $0-ish? No, query requires >0 credits, so add 1 micro-credit per day?
+	// Wait: let's test prov_cap activeDays directly via 6 paid rows of 0? No, provider_credits must be >0.
+	// Use 1_000_000 credits ($1) split across 6 days so base is clean or test computeReadinessPoints + Compute!
+	for i := 0; i < 6; i++ {
+		dayTS := time.Date(2026, 12, 3+i, 10, 0, 0, 0, time.UTC).Format(time.RFC3339)
+		reqID := "req-cap-" + string(rune('a'+i))
+		extID := "ext-cap-" + string(rune('a'+i))
+		if _, err := writeDB.Exec(`INSERT INTO request_log (request_id, attempt_n, external_request_id, account_id) VALUES (?, 0, ?, 'acct_b')`, reqID, extID); err != nil {
+			t.Fatalf("seed rl %d: %v", i, err)
+		}
+		if _, err := writeDB.Exec(`INSERT INTO prepaid_holds (account_id, request_id, after_credit_id, status, charged_credits) VALUES ('acct_b', ?, 0, 'charged', 100)`, extID); err != nil {
+			t.Fatalf("seed ph %d: %v", i, err)
+		}
+		if _, err := writeDB.Exec(`INSERT INTO spec022_payable_request_credits (request_id, attempt_n, provider_id, ts_utc, model, prompt_tokens, completion_tokens, provider_credits) VALUES (?, 0, 'prov_cap', ?, 'qwen3-32b', 10, 10, 100)`, reqID, dayTS); err != nil {
+			t.Fatalf("seed lrc %d: %v", i, err)
+		}
+	}
+
+	payload, err := Compute(context.Background(), Config{
+		ReadDB:      readDB,
+		SlotWriteDB: writeDB,
+		LivePool: &stubPool{providers: []pool.Provider{
+			{
+				ProviderID: "prov_8gb", State: pool.StateReady,
+				AdmittedUnifiedMemoryGB: 8, AttestationStatus: pool.AttestationStatusAttested,
+				AttestationTier: pool.AttestationTierHardware, AdmittedChipNormalized: "apple m2",
+			},
+			{
+				ProviderID: "prov_24gb", State: pool.StateReady,
+				AdmittedUnifiedMemoryGB: 24, AttestationStatus: pool.AttestationStatusAttested,
+				AttestationTier: pool.AttestationTierHardware, AdmittedChipNormalized: "apple m4",
+			},
+			{
+				ProviderID: "prov_48gb", State: pool.StateReady,
+				AdmittedUnifiedMemoryGB: 48, AttestationStatus: pool.AttestationStatusAttested,
+				AttestationTier: pool.AttestationTierHardware, AdmittedChipNormalized: "apple m4 pro",
+			},
+			{
+				ProviderID: "prov_96gb", State: pool.StateReady,
+				AdmittedUnifiedMemoryGB: 96, AttestationStatus: pool.AttestationStatusAttested,
+				AttestationTier: pool.AttestationTierHardware, AdmittedChipNormalized: "apple m3 max",
+				ModelID: "llama-3.3-70b", ThroughputTPSSinceLast: 20,
+			},
+			{
+				ProviderID: "prov_cap", State: pool.StateReady,
+				AdmittedUnifiedMemoryGB: 256, AttestationStatus: pool.AttestationStatusAttested,
+				AttestationTier: pool.AttestationTierHardware, AdmittedChipNormalized: "apple m3 ultra",
+				ModelID: "qwen3-235b", ThroughputTPSSinceLast: 120,
+			},
+		}},
+		Now: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("Compute: %v", err)
+	}
+
+	byHandle := map[string]LeaderboardNode{}
+	for _, n := range payload.Nodes {
+		byHandle[n.Handle] = n
+	}
+
+	// 8 GB: 25 base + 0 RAM = 25
+	if got := byHandle[PseudonymizeNodeHandle("prov_8gb")].GenesisPoints; got != 25 {
+		t.Fatalf("8GB readiness = %v, want 25", got)
+	}
+	// 24 GB: 25 + 12 = 37
+	if got := byHandle[PseudonymizeNodeHandle("prov_24gb")].GenesisPoints; got != 37 {
+		t.Fatalf("24GB readiness = %v, want 37", got)
+	}
+	// 48 GB: 25 + 25 = 50
+	if got := byHandle[PseudonymizeNodeHandle("prov_48gb")].GenesisPoints; got != 50 {
+		t.Fatalf("48GB readiness = %v, want 50", got)
+	}
+	// 96 GB + warm model (15) + 20 tok/s (10) = 25 + 40 + 15 + 10 = 90
+	if got := byHandle[PseudonymizeNodeHandle("prov_96gb")].GenesisPoints; got != 90 {
+		t.Fatalf("96GB readiness = %v, want 90", got)
+	}
+	// 256 GB + warm model (15) + 120 tok/s (capped 25) + 6 active days (capped 25) = 150.0 readiness (1x)
+	// + baseMultipliedPts: 0.0006 * 1000 * 1.12 * 2 = 1.344 -> total 151.34
+	capNode := byHandle[PseudonymizeNodeHandle("prov_cap")]
+	if capNode.Multiplier != 2 || capNode.GenesisPoints != 151.34 {
+		t.Fatalf("prov_cap = %+v, want multiplier=2 and GenesisPoints=151.34 (readiness capped at 150 1x)", capNode)
+	}
+}
+
+func TestTruthfulMedalFloors(t *testing.T) {
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	readDB, writeDB := setupTestDB(t)
+
+	_, err := writeDB.Exec(`
+INSERT INTO provider_tokens (id, token_hash, token_prefix, provider_id, created_at) VALUES
+  ('t1', 'h1', 'p1', 'prov_gm', '2026-12-01T00:00:00Z'),
+  ('t2', 'h2', 'p2', 'prov_master', '2026-12-01T00:00:01Z'),
+  ('t3', 'h3', 'p3', 'prov_192tok_zero_usd', '2026-12-01T00:00:02Z'),
+  ('t4', 'h4', 'p4', 'prov_pioneer_offline', '2026-12-01T00:00:03Z');
+INSERT INTO allowance_grants (account_id, github_user_id) VALUES ('acct_b', 900);
+INSERT INTO request_log (request_id, attempt_n, external_request_id, account_id) VALUES
+  ('req-gm', 0, 'ext-gm', 'acct_b'),
+  ('req-m', 0, 'ext-m', 'acct_b');
+INSERT INTO prepaid_holds (account_id, request_id, after_credit_id, status, charged_credits) VALUES
+  ('acct_b', 'ext-gm', 0, 'charged', 1000000),
+  ('acct_b', 'ext-m', 0, 'charged', 250000);
+INSERT INTO spec022_payable_request_credits (request_id, attempt_n, provider_id, ts_utc, model, prompt_tokens, completion_tokens, provider_credits) VALUES
+  ('req-gm', 0, 'prov_gm', '2026-12-08T10:00:00Z', 'qwen3-32b', 60000, 40000, 1000000),
+  ('req-m', 0, 'prov_master', '2026-12-08T10:05:00Z', 'qwen3-32b', 15000, 10000, 250000);
+`)
+	if err != nil {
+		t.Fatalf("seed medals: %v", err)
+	}
+	// Pre-claim a slot for prov_pioneer_offline so it stays on board while offline with 0 tokens.
+	if _, err := writeDB.Exec(`
+INSERT INTO genesis_season1_slots (slot, provider_id, hardware_class, gpu_tier, ram_gb, claimed_at_utc)
+VALUES (1, 'prov_pioneer_offline', 'apple_silicon', 'Apple M4 Max · 64 GB', 64, '2026-12-07T00:00:00Z')`); err != nil {
+		t.Fatalf("seed offline slot: %v", err)
+	}
+
+	payload, err := Compute(context.Background(), Config{
+		ReadDB:      readDB,
+		SlotWriteDB: writeDB,
+		LivePool: &stubPool{providers: []pool.Provider{
+			{
+				ProviderID: "prov_gm", State: pool.StateReady,
+				AdmittedUnifiedMemoryGB: 64, AttestationStatus: pool.AttestationStatusAttested,
+				AttestationTier: pool.AttestationTierHardware, AdmittedChipNormalized: "apple m4 max",
+			},
+			{
+				ProviderID: "prov_master", State: pool.StateReady,
+				AdmittedUnifiedMemoryGB: 64, AttestationStatus: pool.AttestationStatusAttested,
+				AttestationTier: pool.AttestationTierHardware, AdmittedChipNormalized: "apple m4 max",
+			},
+			{
+				ProviderID: "prov_192tok_zero_usd", State: pool.StateReady,
+				AdmittedUnifiedMemoryGB: 192, AttestationStatus: pool.AttestationStatusAttested,
+				AttestationTier: pool.AttestationTierHardware, AdmittedChipNormalized: "apple m3 ultra",
+			},
+		}},
+		Now: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("Compute: %v", err)
+	}
+
+	byHandle := map[string]LeaderboardNode{}
+	for _, n := range payload.Nodes {
+		byHandle[n.Handle] = n
+	}
+
+	if got := byHandle[PseudonymizeNodeHandle("prov_gm")].MedalTier; got != "grandmaster" {
+		t.Fatalf("prov_gm medal = %q, want grandmaster", got)
+	}
+	if got := byHandle[PseudonymizeNodeHandle("prov_master")].MedalTier; got != "master" {
+		t.Fatalf("prov_master medal = %q, want master", got)
+	}
+	// Rank #3 online with $0 MUST be contributor (never grandmaster/master).
+	zeroNode := byHandle[PseudonymizeNodeHandle("prov_192tok_zero_usd")]
+	if zeroNode.Rank != 3 || zeroNode.MedalTier != "contributor" {
+		t.Fatalf("zero-USD top-3 node = %+v, want Rank=3 MedalTier=contributor", zeroNode)
+	}
+	if got := byHandle[PseudonymizeNodeHandle("prov_pioneer_offline")].MedalTier; got != "pioneer" {
+		t.Fatalf("offline 0-token node medal = %q, want pioneer", got)
+	}
+
+	// Verify standalone 192-token / $0 node at Rank #1 also gets contributor, NOT master.
+	readDB2, writeDB2 := setupTestDB(t)
+	_, _ = writeDB2.Exec(`
+INSERT INTO provider_tokens (id, token_hash, token_prefix, provider_id, created_at) VALUES ('t1', 'h1', 'p1', 'prov_low', '2026-12-01T00:00:00Z');
+INSERT INTO allowance_grants (account_id, github_user_id) VALUES ('acct_b', 900);
+INSERT INTO request_log (request_id, attempt_n, external_request_id, account_id) VALUES ('req-low', 0, 'ext-low', 'acct_b');
+INSERT INTO prepaid_holds (account_id, request_id, after_credit_id, status, charged_credits) VALUES ('acct_b', 'ext-low', 0, 'charged', 100);
+INSERT INTO spec022_payable_request_credits (request_id, attempt_n, provider_id, ts_utc, model, prompt_tokens, completion_tokens, provider_credits)
+VALUES ('req-low', 0, 'prov_low', '2026-12-08T10:00:00Z', 'qwen3-32b', 100, 92, 0);
+`)
+	// Note: provider_credits=0 is skipped by QueryGenesisPaidCredits; test online Rank #1 with $0 directly.
+	payload2, err := Compute(context.Background(), Config{
+		ReadDB:      readDB2,
+		SlotWriteDB: writeDB2,
+		LivePool: &stubPool{providers: []pool.Provider{
+			{
+				ProviderID: "prov_low", State: pool.StateReady,
+				AdmittedUnifiedMemoryGB: 64, AttestationStatus: pool.AttestationStatusAttested,
+				AttestationTier: pool.AttestationTierHardware, AdmittedChipNormalized: "apple m4 max",
+			},
+		}},
+		Now: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("Compute 2: %v", err)
+	}
+	if payload2.Nodes[0].Rank != 1 || payload2.Nodes[0].MedalTier != "contributor" {
+		t.Fatalf("rank #1 $0 node = %+v, want contributor", payload2.Nodes[0])
+	}
+}
+
+func TestSprintRaceDay1AndMultiDayCumulation(t *testing.T) {
+	readDB, writeDB := setupTestDB(t)
+	_, err := writeDB.Exec(`
+INSERT INTO provider_tokens (id, token_hash, token_prefix, provider_id, created_at) VALUES
+  ('t1', 'h1', 'p1', 'prov_a', '2026-12-01T00:00:00Z'),
+  ('t2', 'h2', 'p2', 'prov_b', '2026-12-01T00:00:01Z');
+INSERT INTO allowance_grants (account_id, github_user_id) VALUES ('acct_b', 900);
+INSERT INTO request_log (request_id, attempt_n, external_request_id, account_id) VALUES
+  ('req-b-d1', 0, 'ext-b-d1', 'acct_b'),
+  ('req-a-d1', 0, 'ext-a-d1', 'acct_b'),
+  ('req-a-d3', 0, 'ext-a-d3', 'acct_b');
+INSERT INTO prepaid_holds (account_id, request_id, after_credit_id, status, charged_credits) VALUES
+  ('acct_b', 'ext-b-d1', 0, 'charged', 3000000),
+  ('acct_b', 'ext-a-d1', 0, 'charged', 1000000),
+  ('acct_b', 'ext-a-d3', 0, 'charged', 4000000);
+INSERT INTO spec022_payable_request_credits (request_id, attempt_n, provider_id, ts_utc, model, prompt_tokens, completion_tokens, provider_credits) VALUES
+  ('req-b-d1', 0, 'prov_b', '2026-12-08T10:00:00Z', 'qwen3-32b', 1000, 1000, 3000000),
+  ('req-a-d1', 0, 'prov_a', '2026-12-08T11:00:00Z', 'qwen3-32b', 1000, 1000, 1000000),
+  ('req-a-d3', 0, 'prov_a', '2026-12-10T09:00:00Z', 'qwen3-32b', 1000, 1000, 4000000);
+`)
+	if err != nil {
+		t.Fatalf("seed sprint race: %v", err)
+	}
+
+	livePool := &stubPool{providers: []pool.Provider{
+		{
+			ProviderID: "prov_a", State: pool.StateReady,
+			AdmittedUnifiedMemoryGB: 64, AttestationStatus: pool.AttestationStatusAttested,
+			AttestationTier: pool.AttestationTierHardware, AdmittedChipNormalized: "apple m4 max",
+			ThroughputTPSSinceLast: 40,
+		},
+		{
+			ProviderID: "prov_b", State: pool.StateReady,
+			AdmittedUnifiedMemoryGB: 64, AttestationStatus: pool.AttestationStatusAttested,
+			AttestationTier: pool.AttestationTierHardware, AdmittedChipNormalized: "apple m4 max",
+			ThroughputTPSSinceLast: 40,
+		},
+	}}
+
+	// Day 1 (2026-12-08): immediately populated with 1 day, prov_b leads Day 1.
+	day1 := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	p1, err := Compute(context.Background(), Config{
+		ReadDB:      readDB,
+		SlotWriteDB: writeDB,
+		LivePool:    livePool,
+		SeasonStart: DefaultSeason1StartUTC,
+		Now:         func() time.Time { return day1 },
+	})
+	if err != nil {
+		t.Fatalf("Compute Day 1: %v", err)
+	}
+	// Note: Day 1 query also sees req-a-d3 unless now filters, wait: Compute passes SeasonStart only,
+	// so let's verify Day 3 (2026-12-10) where all 3 rows exist and are <= Day 3!
+	if p1.Race == nil || len(p1.Race.Days) != 1 || p1.Race.Days[0] != "2026-12-08" {
+		t.Fatalf("Day 1 Race days = %+v, want [2026-12-08]", p1.Race)
+	}
+
+	// Day 3 (2026-12-10): prov_b led Day 1 & Day 2 (DaysAtTop=2, RankNow=2, BestRank=1);
+	// prov_a overtook on Day 3 (DaysAtTop=1, RankNow=1, BestRank=1).
+	day3 := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	p3, err := Compute(context.Background(), Config{
+		ReadDB:      readDB,
+		SlotWriteDB: writeDB,
+		LivePool:    livePool,
+		SeasonStart: DefaultSeason1StartUTC,
+		Now:         func() time.Time { return day3 },
+	})
+	if err != nil {
+		t.Fatalf("Compute Day 3: %v", err)
+	}
+	if p3.Race == nil || len(p3.Race.Days) != 3 {
+		t.Fatalf("Day 3 Race = %+v, want 3 days", p3.Race)
+	}
+	if p3.Race.Days[0] != "2026-12-08" || p3.Race.Days[1] != "2026-12-09" || p3.Race.Days[2] != "2026-12-10" {
+		t.Fatalf("unexpected race days: %v", p3.Race.Days)
+	}
+
+	linesByHandle := map[string]SprintRaceLine{}
+	for _, l := range p3.Race.Lines {
+		linesByHandle[l.Handle] = l
+	}
+	lineA := linesByHandle[PseudonymizeNodeHandle("prov_a")]
+	lineB := linesByHandle[PseudonymizeNodeHandle("prov_b")]
+	if lineA.RankNow != 1 || lineA.BestRank != 1 || lineA.DaysAtTop != 1 {
+		t.Fatalf("prov_a race stats = %+v, want RankNow=1 BestRank=1 DaysAtTop=1", lineA)
+	}
+	if lineB.RankNow != 2 || lineB.BestRank != 1 || lineB.DaysAtTop != 2 {
+		t.Fatalf("prov_b race stats = %+v, want RankNow=2 BestRank=1 DaysAtTop=2", lineB)
+	}
+	if !(lineA.Values[0] <= lineA.Values[1] && lineA.Values[1] <= lineA.Values[2]) {
+		t.Fatalf("prov_a values not monotonically cumulative: %v", lineA.Values)
+	}
+}
+
+func TestLeaderboardHighlightsTop3(t *testing.T) {
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	readDB, writeDB := setupTestDB(t)
+	pgHW := setupTestPGHardwareDB(t)
+
+	_, _ = pgHW.Exec(`
+INSERT INTO provider_hardware_profiles (provider_id, chip_normalized, unified_memory_gb, verified) VALUES
+  ('nv1', 'nvidia rtx 4090', 24, TRUE),
+  ('nv2', 'nvidia h100', 80, TRUE);
+`)
+	_, _ = writeDB.Exec(`
+INSERT INTO provider_tokens (id, token_hash, token_prefix, provider_id, created_at) VALUES
+  ('t1', 'h1', 'p1', 'ap1', '2026-12-01T00:00:00Z'),
+  ('t2', 'h2', 'p2', 'ap2', '2026-12-01T00:00:01Z'),
+  ('t3', 'h3', 'p3', 'ap3', '2026-12-01T00:00:02Z'),
+  ('t4', 'h4', 'p4', 'ap4', '2026-12-01T00:00:03Z'),
+  ('t5', 'h5', 'p5', 'nv1', '2026-12-01T00:00:04Z'),
+  ('t6', 'h6', 'p6', 'nv2', '2026-12-01T00:00:05Z');
+INSERT INTO allowance_grants (account_id, github_user_id) VALUES ('acct_b', 900);
+INSERT INTO request_log (request_id, attempt_n, external_request_id, account_id) VALUES
+  ('r1', 0, 'e1', 'acct_b'),
+  ('r2', 0, 'e2', 'acct_b');
+INSERT INTO prepaid_holds (account_id, request_id, after_credit_id, status, charged_credits) VALUES
+  ('acct_b', 'e1', 0, 'charged', 500000),
+  ('acct_b', 'e2', 0, 'charged', 100000);
+INSERT INTO spec022_payable_request_credits (request_id, attempt_n, provider_id, ts_utc, model, prompt_tokens, completion_tokens, provider_credits) VALUES
+  ('r1', 0, 'nv2', '2026-12-08T10:00:00Z', 'qwen3-32b', 5000, 5000, 500000),
+  ('r2', 0, 'ap1', '2026-12-08T10:00:00Z', 'qwen3-32b', 1000, 1000, 100000);
+`)
+
+	payload, err := Compute(context.Background(), Config{
+		ReadDB:      readDB,
+		SlotWriteDB: writeDB,
+		HardwarePG:  pgHW,
+		LivePool: &stubPool{providers: []pool.Provider{
+			{
+				ProviderID: "ap1", State: pool.StateReady, AdmittedUnifiedMemoryGB: 192,
+				AttestationStatus: pool.AttestationStatusAttested, AttestationTier: pool.AttestationTierHardware,
+				AdmittedChipNormalized: "apple m3 ultra", ThroughputTPSSinceLast: 85, ModelID: "qwen3-235b",
+			},
+			{
+				ProviderID: "ap2", State: pool.StateReady, AdmittedUnifiedMemoryGB: 128,
+				AttestationStatus: pool.AttestationStatusAttested, AttestationTier: pool.AttestationTierHardware,
+				AdmittedChipNormalized: "apple m4 max", ThroughputTPSSinceLast: 70,
+			},
+			{
+				ProviderID: "ap3", State: pool.StateReady, AdmittedUnifiedMemoryGB: 64,
+				AttestationStatus: pool.AttestationStatusAttested, AttestationTier: pool.AttestationTierHardware,
+				AdmittedChipNormalized: "apple m4 max", ThroughputTPSSinceLast: 55,
+			},
+			{
+				ProviderID: "ap4", State: pool.StateReady, AdmittedUnifiedMemoryGB: 32,
+				AttestationStatus: pool.AttestationStatusAttested, AttestationTier: pool.AttestationTierHardware,
+				AdmittedChipNormalized: "apple m4 pro", ThroughputTPSSinceLast: 30,
+			},
+			{
+				ProviderID: "nv1", State: pool.StateReady, RuntimeSource: "vllm_loopback", ThroughputTPSSinceLast: 140,
+			},
+			{
+				ProviderID: "nv2", State: pool.StateReady, RuntimeSource: "vllm_loopback", ThroughputTPSSinceLast: 110,
+			},
+		}},
+		Now: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("Compute: %v", err)
+	}
+	if payload.Highlights == nil {
+		t.Fatal("expected Highlights to be populated")
+	}
+	h := payload.Highlights
+	if len(h.FastestLive) != 3 || h.FastestLive[0].Handle != PseudonymizeNodeHandle("nv1") {
+		t.Fatalf("FastestLive = %+v, want 3 entries starting with nv1", h.FastestLive)
+	}
+	if len(h.HeaviestRigs) != 3 || h.HeaviestRigs[0].Handle != PseudonymizeNodeHandle("ap1") || h.HeaviestRigs[0].RAMGB != 192 {
+		t.Fatalf("HeaviestRigs = %+v, want 3 entries starting with ap1 (192GB)", h.HeaviestRigs)
+	}
+	if len(h.TopTokens24h) != 2 || h.TopTokens24h[0].Handle != PseudonymizeNodeHandle("nv2") {
+		t.Fatalf("TopTokens24h = %+v, want 2 entries starting with nv2", h.TopTokens24h)
+	}
+	if len(h.TopAppleSilicon) != 3 || h.TopAppleSilicon[0].Handle != PseudonymizeNodeHandle("ap1") {
+		t.Fatalf("TopAppleSilicon = %+v, want 3 entries starting with ap1", h.TopAppleSilicon)
+	}
+	if len(h.TopNVIDIA) != 2 || h.TopNVIDIA[0].Handle != PseudonymizeNodeHandle("nv2") {
+		t.Fatalf("TopNVIDIA = %+v, want 2 entries starting with nv2", h.TopNVIDIA)
 	}
 }

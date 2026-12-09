@@ -1531,6 +1531,10 @@ func runCoordinator() (exitCode int) {
 		go startPayoutSIGHUPListener(shutdownCtx, *configPath, *configOverlay, payoutS2.tuning, payoutS2.rpcs, logger)
 	}
 
+	if err := genesis.InitProfilesTable(context.Background(), reqLogStore.DB()); err != nil {
+		logger.Warn().Err(err).Msg("genesis_provider_profiles table init failed")
+	}
+
 	// SPEC-017 v0.1.8 Step 3 — /v1/stats/* mux subtree. Mounts
 	// only when stats.enabled = true. The handler stack uses
 	// the stats_reader pool exclusively (no admin DSN, no
@@ -1539,9 +1543,12 @@ func runCoordinator() (exitCode int) {
 	// stats.malibu.tech/v1/stats/*; nginx vhost config
 	// (Step 4.B) routes both to this provider port.
 	if statsPools != nil {
-		// SPEC-017 v0.2.5 Season 1 Genesis Nodes public anonymized leaderboard.
+		// SPEC-017 v0.2.6 Season 1 Genesis Nodes public anonymized leaderboard.
 		if err := genesis.InitSlotsTable(context.Background(), reqLogStore.DB()); err != nil {
 			logger.Warn().Err(err).Msg("genesis_season1_slots table init failed")
+		}
+		if err := genesis.InitSnapshotsTable(context.Background(), reqLogStore.DB()); err != nil {
+			logger.Warn().Err(err).Msg("genesis_leaderboard_snapshots table init failed")
 		}
 		genesisService := genesis.NewService(genesis.Config{
 			ReadDB:      billingReadDB,
@@ -1682,6 +1689,7 @@ func runCoordinator() (exitCode int) {
 		hardwareEvidence,
 		enrollHandler,
 		providerWalletHandler(cfg, tokenStore, rewardsDB, payoutReadDB, rewards.NewPoolHeartbeatBridge(wsServer.PoolSnapshot), rewardAuditLimiter, autotuneEvidenceStore, logger),
+		genesis.NewProviderProfileHandler(billingReadDB, reqLogStore.DB(), tokenStore),
 		malibuAccrualHandler(cfg, tokenStore, rewardsDB, payoutReadDB, rewards.NewPoolHeartbeatBridge(wsServer.PoolSnapshot), autotuneEvidenceStore, logger),
 		malibuRewardAuditHandler(cfg, tokenStore, rewardsDB, rewardAuditLimiter),
 	)
@@ -4473,7 +4481,7 @@ func withPortalSessionMe(base http.Handler, store *auth.Store) http.Handler {
 	return mux
 }
 
-func buyerHandlerWithOptionalProviderEndpoints(base http.Handler, enabled bool, register, hardwareEvidence, enroll http.HandlerFunc, providerWallet, malibuAccrual, malibuRewardAudit http.Handler) http.Handler {
+func buyerHandlerWithOptionalProviderEndpoints(base http.Handler, enabled bool, register, hardwareEvidence, enroll http.HandlerFunc, providerWallet, providerProfile, malibuAccrual, malibuRewardAudit http.Handler) http.Handler {
 	mux := http.NewServeMux()
 	if enabled {
 		mux.HandleFunc("/v1/providers/register", register)
@@ -4483,6 +4491,9 @@ func buyerHandlerWithOptionalProviderEndpoints(base http.Handler, enabled bool, 
 		mux.Handle("/v1/provider/wallet", providerWallet)
 	} else {
 		mux.Handle("/v1/provider/wallet", walletMutationGuardHandler())
+	}
+	if providerProfile != nil {
+		mux.Handle("/v1/provider/profile", providerProfile)
 	}
 	if enroll != nil {
 		mux.HandleFunc("/v1/enroll", enroll)

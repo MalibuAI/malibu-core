@@ -376,6 +376,7 @@ type LeaderboardMiner struct {
 	CapGflopsPerSec  float64 `json:"cap_gflops_per_sec"`
 	Ready24h         float64 `json:"ready_24h"`
 	Live7d           float64 `json:"live_7d"`
+	SettleRate       float64 `json:"settle_rate,omitempty"`
 	SettledCount     int64   `json:"settled_count"`
 	TotalStakeFLOP   float64 `json:"total_stake_flop"`
 	PassivePoints    float64 `json:"passive_points"`

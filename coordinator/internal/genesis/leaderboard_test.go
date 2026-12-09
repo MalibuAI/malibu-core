@@ -1143,8 +1143,10 @@ INSERT INTO provider_tokens (id, token_hash, token_prefix, provider_id, created_
 				CapGflopsPerSec: 168170,
 				SettledCount:    4221,
 				SettledGN:       20360716,
-				TotalPoints:     420,
-				WeeklyPoints:    420,
+				Live7d:          0.99,
+				SettleRate:      0.90,
+				TotalPoints:     4.2,
+				WeeklyPoints:    4.2,
 				EstimatedVRAMGB: 24,
 				EstimatedTokS:   52.6,
 				SpeedEstimated:  true,
@@ -1173,6 +1175,12 @@ INSERT INTO provider_tokens (id, token_hash, token_prefix, provider_id, created_
 	}
 	if payload.Nodes[0].RAMGB != 24 || payload.Nodes[0].LiveTokS != 52.6 || payload.Nodes[0].SettledGN != 20360716 || !payload.Nodes[0].SpeedEstimated {
 		t.Fatalf("expected RAM/tok/volume telemetry on FLOP row, got %+v", payload.Nodes[0])
+	}
+	if payload.Nodes[0].GPUTier != "FLOP 168 TF/s · 24 GB+" {
+		t.Fatalf("expected unified 2-part GPU tier format, got %q", payload.Nodes[0].GPUTier)
+	}
+	if payload.Nodes[0].GenesisPoints <= 200 || payload.Nodes[0].WeeklyPoints != payload.Nodes[0].GenesisPoints {
+		t.Fatalf("expected unified accrued FLOP points > 200 even when raw TotalPoints is 4.2, got genesis=%v weekly=%v", payload.Nodes[0].GenesisPoints, payload.Nodes[0].WeeklyPoints)
 	}
 	if payload.Methodology.Version != "genesis-s1-v4" {
 		t.Fatalf("Methodology.Version = %q, want genesis-s1-v4", payload.Methodology.Version)

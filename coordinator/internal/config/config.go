@@ -2047,7 +2047,7 @@ func Default() Config {
 			TimeoutS: 3600,
 		},
 		Limits: LimitsConfig{
-			MaxChatRequestBodyBytes: 4 << 20,
+			MaxChatRequestBodyBytes: 16 << 20,
 		},
 		WS: WSConfig{
 			WriteBufferSize:             64,

@@ -2090,3 +2090,36 @@ func TestAnthropicMessagesTranslatesUserImageBlocks(t *testing.T) {
 		t.Fatalf("unexpected translated image URLs: %v, %v", img1, img2)
 	}
 }
+
+func TestAnthropicMessagesRejectsMalformedBase64AndUnsafeImageURLs(t *testing.T) {
+	called := false
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		called = true
+		return responseWithBody(http.StatusOK, nil, `{}`), nil
+	})}
+	h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(cfg *config.Config) {
+		cfg.Coordinator.BuyerURL = "http://coordinator.test"
+		cfg.Features.AnthropicMessagesEnabled = true
+	}, WithHTTPClient(client))
+	key := createAccountAndKey(t, store, cfg, "acct_anthropic_img_validate")
+	cases := []struct {
+		name string
+		src  string
+	}{
+		{"invalid_base64", `{"type":"base64","media_type":"image/png","data":"!!!not-base64!!!"}`},
+		{"file_scheme", `{"type":"url","url":"file:///etc/passwd"}`},
+		{"http_scheme", `{"type":"url","url":"http://example.com/a.png"}`},
+		{"metadata_ip", `{"type":"url","url":"https://169.254.169.254/latest/meta-data/"}`},
+		{"svg_data_url", `{"type":"url","url":"data:image/svg+xml;base64,PHN2Zy8+"}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			called = false
+			body := `{"model":"claude","max_tokens":16,"messages":[{"role":"user","content":[{"type":"image","source":` + tc.src + `}]}]}`
+			resp := postAnthropicMessages(t, h, key, body, nil)
+			if resp.Code != http.StatusBadRequest || called {
+				t.Fatalf("status=%d called=%v body=%s", resp.Code, called, resp.Body.String())
+			}
+		})
+	}
+}

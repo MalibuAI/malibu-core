@@ -812,6 +812,9 @@ func anthropicValidateContentRaw(path string, raw json.RawMessage, role string) 
 				if v, ok := src["data"]; !ok || json.Unmarshal(v, &data) != nil || strings.TrimSpace(data) == "" {
 					return fmt.Errorf("%s.source.data must be a non-empty string", blockPath)
 				}
+				if _, err := validateRoutedImageURL("data:"+mediaType+";base64,"+strings.TrimSpace(data), false, nil); err != nil {
+					return fmt.Errorf("%s.source.data is invalid: %w", blockPath, err)
+				}
 			case "url":
 				if err := anthropicRejectUnknownKeys(src, blockPath+".source", "type", "url"); err != nil {
 					return err
@@ -819,6 +822,9 @@ func anthropicValidateContentRaw(path string, raw json.RawMessage, role string) 
 				var imgURL string
 				if v, ok := src["url"]; !ok || json.Unmarshal(v, &imgURL) != nil || strings.TrimSpace(imgURL) == "" {
 					return fmt.Errorf("%s.source.url must be a non-empty string", blockPath)
+				}
+				if _, err := validateRoutedImageURL(imgURL, true, nil); err != nil {
+					return fmt.Errorf("%s.source.url is invalid: %w", blockPath, err)
 				}
 			default:
 				return fmt.Errorf("%s.source.type %q is not supported", blockPath, srcType)
@@ -951,9 +957,10 @@ func anthropicUserBlocksToChat(blocks []map[string]any) ([]map[string]any, error
 			case "base64":
 				mediaType, _ := src["media_type"].(string)
 				data, _ := src["data"].(string)
-				urlVal = "data:" + mediaType + ";base64," + data
+				urlVal = "data:" + strings.TrimSpace(mediaType) + ";base64," + strings.TrimSpace(data)
 			case "url":
-				urlVal, _ = src["url"].(string)
+				rawURL, _ := src["url"].(string)
+				urlVal = strings.TrimSpace(rawURL)
 			}
 			hasImage = true
 			mediaParts = append(mediaParts, map[string]any{

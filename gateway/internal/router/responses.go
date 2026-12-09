@@ -641,33 +641,22 @@ func responsesImagePartToChat(m map[string]any) (map[string]any, error) {
 	if urlStr == "" {
 		return nil, fmt.Errorf("input_image.image_url is required")
 	}
-	lower := strings.ToLower(urlStr)
-	if strings.HasPrefix(lower, "data:") {
-		header, payload, ok := strings.Cut(urlStr, ",")
-		if !ok || payload == "" {
-			return nil, fmt.Errorf("input_image.image_url is invalid")
-		}
-		switch strings.ToLower(header) {
-		case "data:image/png;base64",
-			"data:image/jpeg;base64",
-			"data:image/webp;base64",
-			"data:image/gif;base64":
-		default:
-			return nil, fmt.Errorf("input_image.image_url must use a supported image media type")
-		}
-	} else if !strings.HasPrefix(lower, "https://") {
-		return nil, fmt.Errorf("input_image.image_url must be a data:image/*;base64 URL or https:// URL")
+	validatedURL, err := validateRoutedImageURL(urlStr, true, nil)
+	if err != nil {
+		return nil, fmt.Errorf("input_image.image_url is invalid: %w", err)
 	}
-	imgObj := map[string]any{"url": urlStr}
-	if detail, ok := m["detail"].(string); ok && strings.TrimSpace(detail) != "" {
-		switch detail {
+	imgObj := map[string]any{"url": validatedURL}
+	if rawDetail, exists := m["detail"]; exists && rawDetail != nil {
+		detail, ok := rawDetail.(string)
+		if !ok {
+			return nil, fmt.Errorf("input_image.detail must be a string")
+		}
+		switch strings.TrimSpace(detail) {
 		case "auto", "low", "high":
-			imgObj["detail"] = detail
+			imgObj["detail"] = strings.TrimSpace(detail)
 		default:
 			return nil, fmt.Errorf("input_image.detail %q is invalid", detail)
 		}
-	} else if m["detail"] != nil {
-		return nil, fmt.Errorf("input_image.detail must be a string")
 	}
 	return map[string]any{"type": "image_url", "image_url": imgObj}, nil
 }

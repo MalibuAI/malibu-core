@@ -1195,3 +1195,28 @@ func reflectDeepEqualStrings(a, b []string) bool {
 	}
 	return true
 }
+
+func TestResponsesRejectsMalformedBase64UnsafeURLsAndBlankDetail(t *testing.T) {
+	for name, part := range map[string]string{
+		"invalid_base64": `{"type":"input_image","image_url":"data:image/png;base64,!!!"}`,
+		"svg_data":       `{"type":"input_image","image_url":"data:image/svg+xml;base64,PHN2Zy8+"}`,
+		"metadata_ip":    `{"type":"input_image","image_url":"https://169.254.169.254/latest/meta-data/"}`,
+		"http_scheme":    `{"type":"input_image","image_url":"http://example.com/a.png"}`,
+		"blank_detail":   `{"type":"input_image","image_url":"data:image/png;base64,AA==","detail":""}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			called := false
+			client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				called = true
+				return responseWithBody(http.StatusOK, nil, `{}`), nil
+			})}
+			h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, enableResponsesWithCoordinator, WithHTTPClient(client))
+			key := createAccountAndKey(t, store, cfg, "acct_resp_validate_"+name)
+			body := `{"model":"vision","store":false,"input":[{"role":"user","content":[` + part + `]}]}`
+			resp := postResponses(t, h, key, body, nil)
+			if resp.Code != http.StatusBadRequest || called {
+				t.Fatalf("status=%d called=%v body=%s", resp.Code, called, resp.Body.String())
+			}
+		})
+	}
+}

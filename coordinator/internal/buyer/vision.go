@@ -67,7 +67,7 @@ func (s *Server) modelHasVisionQualification(modelID string) bool {
 	qualifications := append([]config.VisionQualificationConfig(nil), s.visionQualifications...)
 	s.routingMu.RUnlock()
 	for _, q := range qualifications {
-		if strings.EqualFold(q.ModelID, modelID) && q.Runtime == engineClassNative && config.IsSupportedVisionMediaProfile(q.MediaProfile) && q.QualificationDigest != "" {
+		if q.ModelID == modelID && q.Runtime == engineClassNative && config.IsSupportedVisionMediaProfile(q.MediaProfile) && q.QualificationDigest != "" {
 			return true
 		}
 	}

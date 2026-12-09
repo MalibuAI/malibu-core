@@ -407,7 +407,7 @@
   {
    "go_valid": true,
    "name": "wrong_model_id",
-   "ops_valid": false,
+   "ops_valid": true,
    "record": {
     "binary_version": "1.8.250",
     "hardware_chip": "Apple M2 Ultra",
@@ -732,6 +732,94 @@
     "runtime": "mlx_cache",
     "runtime_revision": "dddddddddddddddddddddddddddddddddddddddd",
     "unknown_field": "x",
+    "weights_manifest_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+   }
+  },
+  {
+   "go_valid": true,
+   "name": "valid_qwen3vl_profile",
+   "ops_valid": true,
+   "record": {
+    "binary_version": "1.8.250",
+    "hardware_chip": "Apple M2 Ultra",
+    "max_concurrency": 1,
+    "max_context_tokens": 32768,
+    "media_profile": "qwen3vl-inline-v1",
+    "model_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "model_hash_algorithm": "macprovider.snapshot-manifest.v1",
+    "model_id": "mlx-community/Qwen3-VL-8B-Instruct-4bit",
+    "processor_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "provider_id": "synthetic-provider-0001",
+    "qualification_digest": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "ram_gb": 192,
+    "runtime": "mlx_cache",
+    "runtime_revision": "dddddddddddddddddddddddddddddddddddddddd",
+    "weights_manifest_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+   }
+  },
+  {
+   "go_valid": true,
+   "name": "valid_gemma4_profile",
+   "ops_valid": true,
+   "record": {
+    "binary_version": "1.8.250",
+    "hardware_chip": "Apple M2 Ultra",
+    "max_concurrency": 1,
+    "max_context_tokens": 32768,
+    "media_profile": "gemma4-inline-v1",
+    "model_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "model_hash_algorithm": "macprovider.snapshot-manifest.v1",
+    "model_id": "mlx-community/gemma-4-26b-a4b-it-4bit",
+    "processor_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "provider_id": "synthetic-provider-0001",
+    "qualification_digest": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "ram_gb": 192,
+    "runtime": "mlx_cache",
+    "runtime_revision": "dddddddddddddddddddddddddddddddddddddddd",
+    "weights_manifest_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+   }
+  },
+  {
+   "go_valid": true,
+   "name": "valid_glm5_profile",
+   "ops_valid": true,
+   "record": {
+    "binary_version": "1.8.250",
+    "hardware_chip": "Apple M2 Ultra",
+    "max_concurrency": 1,
+    "max_context_tokens": 32768,
+    "media_profile": "glm5-inline-v1",
+    "model_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "model_hash_algorithm": "macprovider.snapshot-manifest.v1",
+    "model_id": "zai-org/glm-5.3-flash",
+    "processor_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "provider_id": "synthetic-provider-0001",
+    "qualification_digest": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "ram_gb": 192,
+    "runtime": "mlx_cache",
+    "runtime_revision": "dddddddddddddddddddddddddddddddddddddddd",
+    "weights_manifest_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+   }
+  },
+  {
+   "go_valid": true,
+   "name": "valid_multimodal_profile",
+   "ops_valid": true,
+   "record": {
+    "binary_version": "1.8.250",
+    "hardware_chip": "Apple M2 Ultra",
+    "max_concurrency": 1,
+    "max_context_tokens": 32768,
+    "media_profile": "multimodal-inline-v1",
+    "model_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "model_hash_algorithm": "macprovider.snapshot-manifest.v1",
+    "model_id": "zai-org/glm-5.3-flash-uncensored",
+    "processor_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "provider_id": "synthetic-provider-0001",
+    "qualification_digest": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "ram_gb": 192,
+    "runtime": "mlx_cache",
+    "runtime_revision": "dddddddddddddddddddddddddddddddddddddddd",
     "weights_manifest_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
    }
   }

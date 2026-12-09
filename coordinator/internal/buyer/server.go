@@ -3016,6 +3016,14 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 	if !poolModelRequested && !s.pool.ModelKnown(req.Model) && s.resolveModelClass(req.Model) == nil {
 		if req.hasVision {
+			if req.Model == visionModelID || s.modelHasVisionQualification(req.Model) {
+				rec.setModel(req.Model)
+				rec.logBuyerFailure(http.StatusServiceUnavailable, "No vision-capable provider is currently available")
+				writeError(w, http.StatusServiceUnavailable, "vision_capacity_unavailable", "No vision-capable provider is currently available")
+				return
+			}
+			rec.setModel("")
+			rec.logBuyerFailure(http.StatusBadRequest, "Image input is supported only by the qualified vision model")
 			writeError(w, http.StatusBadRequest, "unsupported_media", "Image input is supported only by the qualified vision model")
 			return
 		}
@@ -9020,7 +9028,7 @@ func (s *Server) selectProviderExcluding(ctx context.Context, requestID string, 
 	if req.hasVision {
 		compatible := make([]pool.Provider, 0, len(providers))
 		for _, p := range providers {
-			if s.providerSupportsVision(p) {
+			if s.providerSupportsVision(p) && s.providerMatchesRequest(p, req.Model, class) {
 				compatible = append(compatible, p)
 			}
 		}

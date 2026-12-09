@@ -39,7 +39,7 @@ test("checkFeeMultiplier rejects spikes above configured threshold", () => {
   assert.equal(feeMultiplierToFixedU128(1.5), 1_500_000_000_000_000_000n);
 });
 
-test("sanitizeChatPayload strips gateway metadata and normalizes developer role", () => {
+test("sanitizeChatPayload strips gateway metadata, sampling overrides, and normalizes developer role", () => {
   const cleaned = sanitizeChatPayload(
     {
       model: "qwen/qwen3-14b",
@@ -48,6 +48,12 @@ test("sanitizeChatPayload strips gateway metadata and normalizes developer role"
         { role: "user", content: "Say pong" },
       ],
       max_tokens: 128,
+      temperature: 0,
+      top_p: 0.9,
+      seed: 42,
+      presence_penalty: 0.1,
+      frequency_penalty: 0.1,
+      logit_bias: { 123: -1 },
       store: false,
       prompt_cache_key: "secret-cache-key",
       stream_options: { include_usage: true },
@@ -60,6 +66,12 @@ test("sanitizeChatPayload strips gateway metadata and normalizes developer role"
   assert.equal(cleaned.version, "flop.chat-turn.v2");
   assert.equal(cleaned.messages[0].role, "system");
   assert.equal(cleaned.stream, false);
+  assert.equal("temperature" in cleaned, false);
+  assert.equal("top_p" in cleaned, false);
+  assert.equal("seed" in cleaned, false);
+  assert.equal("presence_penalty" in cleaned, false);
+  assert.equal("frequency_penalty" in cleaned, false);
+  assert.equal("logit_bias" in cleaned, false);
   assert.equal("store" in cleaned, false);
   assert.equal("prompt_cache_key" in cleaned, false);
   assert.equal("stream_options" in cleaned, false);

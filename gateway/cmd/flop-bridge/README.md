@@ -31,7 +31,9 @@ compute channels with FLOP miners.
    - Validates miner endpoints (`https://` public IPs/hosts only) against SSRF.
 3. **Gateway Integration**:
    - Accepts `max_completion_tokens`, normalizes `developer` -> `system`, strips
-     gateway metadata (`store`, `prompt_cache_key`, `stream_options`), and returns
+     gateway metadata (`store`, `prompt_cache_key`, `stream_options`) and client
+     sampling overrides (`temperature`, `top_p`, `seed`, penalties, `logit_bias`)
+     so turns match each FLOP model's pinned on-chain `DecodePolicy`, and returns
      both non-streaming JSON and SSE streams compatible with `router_backend`.
    - Supports direct routed models (`Qwen/Qwen3-14B`, `Qwen/Qwen3-32B-FP8`) as
      well as Apple Silicon spillover (`Qwen/Qwen3-8B` with `allow_spillover: true`).

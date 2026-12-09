@@ -45,7 +45,7 @@ session:
   balance_floor_flop: 50.0
   max_fee_multiplier: 1.5
   max_tokens: 2048
-  timeout_s: 240
+  timeout_s: 360
   offer_probe_timeout_s: 4
   bad_miner_ttl_s: 3600
   max_attempts: 2

@@ -2,14 +2,8 @@ const CHAT_TURN_ALLOWED_KEYS = new Set([
   "version",
   "model",
   "messages",
-  "temperature",
-  "top_p",
   "max_tokens",
-  "seed",
   "stop",
-  "presence_penalty",
-  "frequency_penalty",
-  "logit_bias",
   "tools",
   "tool_choice",
   "parallel_tool_calls",
@@ -79,7 +73,9 @@ export function checkFeeMultiplier(currentRaw, maxFeeMultiplier) {
 /**
  * Project incoming chat payload strictly to @flop-labs/sdk CHAT_TURN_KEYS,
  * stripping gateway-only keys (store, prompt_cache_key, stream_options) and
- * mapping developer role to system when needed.
+ * sampling overrides (temperature, top_p, seed, penalties, logit_bias) so
+ * turns always match the model's pinned on-chain DecodePolicy, while
+ * normalizing developer role to system.
  */
 export function sanitizeChatPayload(chat, fallbackModel, fallbackMaxTokens) {
   if (!chat || !Array.isArray(chat.messages) || chat.messages.length === 0) {

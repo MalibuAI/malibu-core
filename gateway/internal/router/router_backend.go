@@ -99,6 +99,7 @@ type routerBackendManager struct {
 	reloadMu               sync.Mutex
 	baseModels             []config.RouterBackendModelConfig
 	discoveredModels       []config.RouterBackendModelConfig
+	discoveredBySource     map[string][]config.RouterBackendModelConfig
 	lastReloadErr          string
 	client                 *http.Client
 	nonStreamClient        *http.Client
@@ -247,6 +248,7 @@ func newRouterBackendManager(cfg config.RouterBackendConfig, keyHashSecret strin
 	mgr := &routerBackendManager{
 		cfg:                    cfg,
 		baseModels:             append([]config.RouterBackendModelConfig(nil), cfg.Models...),
+		discoveredBySource:     make(map[string][]config.RouterBackendModelConfig),
 		client:                 &http.Client{Transport: cloneTransportWithHeaderTimeout(timeout), CheckRedirect: noRedirect},
 		nonStreamClient:        &http.Client{Transport: cloneTransportWithHeaderTimeout(nonStreamHeaderTimeout), CheckRedirect: noRedirect},
 		nonStreamHeaderTimeout: nonStreamHeaderTimeout,

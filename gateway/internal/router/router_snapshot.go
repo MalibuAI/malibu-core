@@ -111,13 +111,17 @@ func ValidateRouterSnapshot(
 	if snap.Version <= 0 {
 		return nil, "", errors.New("router snapshot version must be > 0")
 	}
-	if _, err := time.Parse(time.RFC3339, strings.TrimSpace(snap.GeneratedAt)); err != nil {
+	genAt, err := time.Parse(time.RFC3339, strings.TrimSpace(snap.GeneratedAt))
+	if err != nil {
 		return nil, "", fmt.Errorf("router snapshot generated_at must be RFC3339: %w", err)
 	}
 	if expRaw := strings.TrimSpace(snap.ExpiresAt); expRaw != "" {
 		expAt, err := time.Parse(time.RFC3339, expRaw)
 		if err != nil {
 			return nil, "", fmt.Errorf("router snapshot expires_at must be RFC3339: %w", err)
+		}
+		if !expAt.UTC().After(genAt.UTC()) {
+			return nil, "", fmt.Errorf("router snapshot expires_at %s must be after generated_at %s", expAt.UTC().Format(time.RFC3339), genAt.UTC().Format(time.RFC3339))
 		}
 		if now.UTC().After(expAt.UTC()) {
 			return nil, "", fmt.Errorf("router snapshot expired at %s", expAt.UTC().Format(time.RFC3339))
@@ -133,7 +137,7 @@ func ValidateRouterSnapshot(
 		return nil, "", errors.New("router snapshot models must be non-empty")
 	}
 	// Signed snapshots must never carry inline secret credentials; credentials stay
-	// in gateway.yaml / env: secrets on the host.
+	// in gateway.yaml / env: secrets on the host and are hydrated below.
 	for i, m := range snap.Models {
 		if strings.TrimSpace(m.APIKey) != "" || strings.TrimSpace(m.EHBPInboundToken) != "" {
 			return nil, "", fmt.Errorf("router snapshot models[%d] must not embed inline secrets", i)
@@ -144,11 +148,66 @@ func ValidateRouterSnapshot(
 			}
 		}
 	}
+	snap.Models = hydrateSnapshotModelCredentials(parentCfg.Models, snap.Models)
 	if err := config.ValidateRouterBackendModels(parentCfg, snap.Models); err != nil {
 		return nil, "", fmt.Errorf("router snapshot models invalid: %w", err)
 	}
 	digest := sha256.Sum256(raw)
 	return &snap, hex.EncodeToString(digest[:]), nil
+}
+
+// hydrateSnapshotModelCredentials copies host-side APIKey, EHBPInboundToken,
+// and per-upstream APIKey from gateway.yaml models into cloned snapshot models
+// (matching by model ID / normalized key and upstream BaseURL) so signed
+// snapshots stay secret-free while preserving multi-host and EHBP credentials.
+func hydrateSnapshotModelCredentials(hostModels, snapModels []config.RouterBackendModelConfig) []config.RouterBackendModelConfig {
+	byID := make(map[string]config.RouterBackendModelConfig, len(hostModels))
+	byNorm := make(map[string]config.RouterBackendModelConfig, len(hostModels))
+	for _, hm := range hostModels {
+		id := strings.ToLower(strings.TrimSpace(hm.ID))
+		if id != "" {
+			byID[id] = hm
+		}
+		if norm := config.NormalizeModelKey(hm.ID); norm != "" {
+			byNorm[norm] = hm
+		}
+	}
+	out := make([]config.RouterBackendModelConfig, len(snapModels))
+	for i, sm := range snapModels {
+		cloned := sm
+		cloned.Aliases = append([]string(nil), sm.Aliases...)
+		if len(sm.Upstreams) > 0 {
+			cloned.Upstreams = append([]config.RouterBackendUpstreamConfig(nil), sm.Upstreams...)
+		}
+		hm, ok := byID[strings.ToLower(strings.TrimSpace(sm.ID))]
+		if !ok {
+			hm, ok = byNorm[config.NormalizeModelKey(sm.ID)]
+		}
+		if ok {
+			if strings.TrimSpace(hm.APIKey) != "" && (strings.TrimSpace(sm.BaseURL) == "" || strings.EqualFold(strings.TrimSpace(sm.BaseURL), strings.TrimSpace(hm.BaseURL))) {
+				cloned.APIKey = hm.APIKey
+			}
+			if strings.TrimSpace(hm.EHBPInboundToken) != "" && strings.EqualFold(strings.TrimSpace(sm.EHBPUpstreamURL), strings.TrimSpace(hm.EHBPUpstreamURL)) {
+				cloned.EHBPInboundToken = hm.EHBPInboundToken
+			}
+			if len(cloned.Upstreams) > 0 && len(hm.Upstreams) > 0 {
+				upKeys := make(map[string]string, len(hm.Upstreams))
+				for _, hu := range hm.Upstreams {
+					if strings.TrimSpace(hu.APIKey) != "" {
+						upKeys[strings.ToLower(strings.TrimRight(strings.TrimSpace(hu.BaseURL), "/"))] = hu.APIKey
+					}
+				}
+				for j := range cloned.Upstreams {
+					key := strings.ToLower(strings.TrimRight(strings.TrimSpace(cloned.Upstreams[j].BaseURL), "/"))
+					if apiKey, found := upKeys[key]; found {
+						cloned.Upstreams[j].APIKey = apiKey
+					}
+				}
+			}
+		}
+		out[i] = cloned
+	}
+	return out
 }
 
 func (m *routerBackendManager) snapshotPaths() (string, string) {
@@ -243,12 +302,25 @@ func (m *routerBackendManager) reloadSnapshotBytes(raw, sigRaw []byte, now time.
 	defer m.reloadMu.Unlock()
 
 	cur := m.state.Load()
-	if cur != nil && cur.snapshotVersion > 0 && snap.Version < cur.snapshotVersion {
-		rollbackErr := fmt.Errorf("router snapshot version rollback rejected: %d < active %d", snap.Version, cur.snapshotVersion)
-		if !dryRun {
-			m.lastReloadErr = rollbackErr.Error()
+	if cur != nil && cur.snapshotVersion > 0 {
+		if snap.Version < cur.snapshotVersion {
+			rollbackErr := fmt.Errorf("router snapshot version rollback rejected: %d < active %d", snap.Version, cur.snapshotVersion)
+			return m.statusLocked(), rollbackErr
 		}
-		return m.statusLocked(), rollbackErr
+		if snap.Version == cur.snapshotVersion {
+			if digestHex != cur.snapshotSHA256 {
+				equivErr := fmt.Errorf("router snapshot version %d digest mismatch (equivocation rejected)", snap.Version)
+				if !dryRun {
+					m.lastReloadErr = equivErr.Error()
+				}
+				return m.statusLocked(), equivErr
+			}
+			// Identical snapshot already active; short-circuit no-op poll.
+			if !dryRun {
+				m.lastReloadErr = ""
+			}
+			return m.statusLocked(), nil
+		}
 	}
 	if dryRun {
 		merged, added := mergeBaseAndDiscoveredModels(snap.Models, m.discoveredModels)

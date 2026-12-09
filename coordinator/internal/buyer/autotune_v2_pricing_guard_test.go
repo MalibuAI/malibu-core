@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -168,18 +169,23 @@ func TestAutotuneV2SplitSigningKeyRolesExpiryAndAntiRollback(t *testing.T) {
 		t.Fatalf("expected sequence rollback rejection, got %v", err)
 	}
 
-	// Pricing key MUST NOT be able to sign autotune-candidates.json (role violation).
+	// Pricing key MUST NOT be able to sign autotune-candidates.json (role violation),
+	// including via retained previous-release candidate loaders.
 	signFeedForV2Test(t, dir, "rate-card.json", rcRaw, "online-pricing-1", prcPriv)
 	signFeedForV2Test(t, dir, "autotune-candidates.json", candRaw, "online-pricing-1", prcPriv)
 	if _, err := LoadAutotuneFeeds(cfg, WithAutotuneNow(func() time.Time { return now })); err == nil || !strings.Contains(err.Error(), "lacks required role") {
 		t.Fatalf("expected role violation when pricing key signs catalog, got %v", err)
 	}
+	if _, err := LoadPreviousAutotuneCandidateFeed(cfg); err == nil || !strings.Contains(err.Error(), "lacks required role") {
+		t.Fatalf("expected previous candidate loader to reject pricing-only key, got %v", err)
+	}
 }
 
 func TestValidateRateCardDeltaCircuitBreakers(t *testing.T) {
 	prev := map[string]config.RateCardEntry{
-		"default":  {PromptCreditsPerMtok: 1000, PromptCacheHitCreditsPerMtok: 250, CompletionCreditsPerMtok: 2000},
-		"qwen3-8b": {PromptCreditsPerMtok: 10000, PromptCacheHitCreditsPerMtok: 2500, CompletionCreditsPerMtok: 30000},
+		"default":               {PromptCreditsPerMtok: 1000, PromptCacheHitCreditsPerMtok: 250, CompletionCreditsPerMtok: 2000},
+		"qwen3-8b":              {PromptCreditsPerMtok: 10000, PromptCacheHitCreditsPerMtok: 2500, CompletionCreditsPerMtok: 30000},
+		"zai-org/glm-5.3-flash": {PromptCreditsPerMtok: 1000, PromptCacheHitCreditsPerMtok: 250, CompletionCreditsPerMtok: 2000},
 	}
 	guard := RateCardDeltaGuard{
 		MaxRelativeDelta:  0.50,
@@ -189,17 +195,56 @@ func TestValidateRateCardDeltaCircuitBreakers(t *testing.T) {
 
 	// Within 50% move -> pass.
 	okNext := map[string]config.RateCardEntry{
-		"default":  {PromptCreditsPerMtok: 1000, PromptCacheHitCreditsPerMtok: 250, CompletionCreditsPerMtok: 2000},
-		"qwen3-8b": {PromptCreditsPerMtok: 14000, PromptCacheHitCreditsPerMtok: 3500, CompletionCreditsPerMtok: 42000},
+		"default":               {PromptCreditsPerMtok: 1000, PromptCacheHitCreditsPerMtok: 250, CompletionCreditsPerMtok: 2000},
+		"qwen3-8b":              {PromptCreditsPerMtok: 14000, PromptCacheHitCreditsPerMtok: 3500, CompletionCreditsPerMtok: 42000},
+		"zai-org/glm-5.3-flash": {PromptCreditsPerMtok: 1000, PromptCacheHitCreditsPerMtok: 250, CompletionCreditsPerMtok: 2000},
 	}
 	if err := ValidateRateCardDelta(prev, okNext, guard); err != nil {
 		t.Fatalf("expected valid delta to pass, got %v", err)
 	}
 
+	// Invalid negative / NaN / -Inf bounds must fail closed (never silently disable).
+	for _, bad := range []RateCardDeltaGuard{
+		{MaxRelativeDelta: -0.5},
+		{MaxRelativeDelta: math.NaN()},
+		{MaxRelativeDelta: math.Inf(-1)},
+		{MinCreditsPerMtok: -10},
+		{MaxCreditsPerMtok: -10},
+	} {
+		if !bad.Active() {
+			t.Fatalf("invalid guard %+v must report Active()=true", bad)
+		}
+		if err := ValidateRateCardDelta(prev, okNext, bad); err == nil {
+			t.Fatalf("invalid guard %+v must fail closed", bad)
+		}
+	}
+
+	// Zero-rate prompt/completion bypass of MinCreditsPerMtok must fail closed.
+	zeroNext := map[string]config.RateCardEntry{
+		"default":               {PromptCreditsPerMtok: 1000, PromptCacheHitCreditsPerMtok: 250, CompletionCreditsPerMtok: 2000},
+		"qwen3-8b":              {PromptCreditsPerMtok: 0, PromptCacheHitCreditsPerMtok: 0, CompletionCreditsPerMtok: 30000},
+		"zai-org/glm-5.3-flash": {PromptCreditsPerMtok: 1000, PromptCacheHitCreditsPerMtok: 250, CompletionCreditsPerMtok: 2000},
+	}
+	if err := ValidateRateCardDelta(prev, zeroNext, RateCardDeltaGuard{MinCreditsPerMtok: 100}); err == nil || !strings.Contains(err.Error(), "below floor") {
+		t.Fatalf("expected zero-rate floor bypass rejection, got %v", err)
+	}
+
+	// Alias shadowing bypass must fail closed against the canonical baseline in prev.
+	aliasShadowNext := map[string]config.RateCardEntry{
+		"default":               {PromptCreditsPerMtok: 1000, PromptCacheHitCreditsPerMtok: 250, CompletionCreditsPerMtok: 2000},
+		"qwen3-8b":              {PromptCreditsPerMtok: 10000, PromptCacheHitCreditsPerMtok: 2500, CompletionCreditsPerMtok: 30000},
+		"zai-org/glm-5.3-flash": {PromptCreditsPerMtok: 1000, PromptCacheHitCreditsPerMtok: 250, CompletionCreditsPerMtok: 2000},
+		"z-ai/glm-5.3-flash":    {PromptCreditsPerMtok: 1000000, PromptCacheHitCreditsPerMtok: 250000, CompletionCreditsPerMtok: 2000000},
+	}
+	if err := ValidateRateCardDelta(prev, aliasShadowNext, guard); err == nil || !strings.Contains(err.Error(), "delta") {
+		t.Fatalf("expected alias shadowing delta breach rejection, got %v", err)
+	}
+
 	// > 50% move -> fail closed.
 	spikeNext := map[string]config.RateCardEntry{
-		"default":  {PromptCreditsPerMtok: 1000, PromptCacheHitCreditsPerMtok: 250, CompletionCreditsPerMtok: 2000},
-		"qwen3-8b": {PromptCreditsPerMtok: 20000, PromptCacheHitCreditsPerMtok: 2500, CompletionCreditsPerMtok: 30000},
+		"default":               {PromptCreditsPerMtok: 1000, PromptCacheHitCreditsPerMtok: 250, CompletionCreditsPerMtok: 2000},
+		"qwen3-8b":              {PromptCreditsPerMtok: 20000, PromptCacheHitCreditsPerMtok: 2500, CompletionCreditsPerMtok: 30000},
+		"zai-org/glm-5.3-flash": {PromptCreditsPerMtok: 1000, PromptCacheHitCreditsPerMtok: 250, CompletionCreditsPerMtok: 2000},
 	}
 	if err := ValidateRateCardDelta(prev, spikeNext, guard); err == nil || !strings.Contains(err.Error(), "delta") {
 		t.Fatalf("expected delta breach rejection, got %v", err)
@@ -207,8 +252,9 @@ func TestValidateRateCardDeltaCircuitBreakers(t *testing.T) {
 
 	// Floor breach -> fail closed.
 	floorNext := map[string]config.RateCardEntry{
-		"default":  {PromptCreditsPerMtok: 1000, PromptCacheHitCreditsPerMtok: 250, CompletionCreditsPerMtok: 2000},
-		"qwen3-8b": {PromptCreditsPerMtok: 50, PromptCacheHitCreditsPerMtok: 2500, CompletionCreditsPerMtok: 30000},
+		"default":               {PromptCreditsPerMtok: 1000, PromptCacheHitCreditsPerMtok: 250, CompletionCreditsPerMtok: 2000},
+		"qwen3-8b":              {PromptCreditsPerMtok: 50, PromptCacheHitCreditsPerMtok: 2500, CompletionCreditsPerMtok: 30000},
+		"zai-org/glm-5.3-flash": {PromptCreditsPerMtok: 1000, PromptCacheHitCreditsPerMtok: 250, CompletionCreditsPerMtok: 2000},
 	}
 	if err := ValidateRateCardDelta(prev, floorNext, guard); err == nil || !strings.Contains(err.Error(), "below floor") {
 		t.Fatalf("expected floor breach rejection, got %v", err)

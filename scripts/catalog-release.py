@@ -141,9 +141,18 @@ PACKAGE_RESOLVED_REPO_PATH = "phase3-binary/Package.resolved"
 PACKAGE_RESOLVED_PATH = ROOT / PACKAGE_RESOLVED_REPO_PATH
 NATIVE_MTP_TUPLE_INPUT_PATH = CATALOG_DIR / "native-mtp-admission-tuple.json"
 NATIVE_MTP_RELEASE_INPUT_PATH = CATALOG_DIR / "native-mtp-admission-release.json"
+DECOUPLED_DYNAMIC_FEEDS = frozenset({"demand-rank.json", RATE_CARD_FEED_NAME})
 NATIVE_MTP_BOUND_LEDGER_FEEDS = ARTIFACT_BOUND_LEDGER_FEEDS | {NATIVE_MTP_ADMISSION_FEED_NAME}
+ARTIFACT_BOUND_LEDGER_FEEDS_V2 = ARTIFACT_BOUND_LEDGER_FEEDS - DECOUPLED_DYNAMIC_FEEDS
+NATIVE_MTP_BOUND_LEDGER_FEEDS_V2 = NATIVE_MTP_BOUND_LEDGER_FEEDS - DECOUPLED_DYNAMIC_FEEDS
+NATIVE_MTP_BOUND_FEED_SETS = (NATIVE_MTP_BOUND_LEDGER_FEEDS, NATIVE_MTP_BOUND_LEDGER_FEEDS_V2)
 # Every feed set that carries the artifact feed (and so artifact_bindings).
-ARTIFACT_BEARING_FEED_SETS = (ARTIFACT_BOUND_LEDGER_FEEDS, NATIVE_MTP_BOUND_LEDGER_FEEDS)
+ARTIFACT_BEARING_FEED_SETS = (
+    ARTIFACT_BOUND_LEDGER_FEEDS,
+    NATIVE_MTP_BOUND_LEDGER_FEEDS,
+    ARTIFACT_BOUND_LEDGER_FEEDS_V2,
+    NATIVE_MTP_BOUND_LEDGER_FEEDS_V2,
+)
 NATIVE_MTP_SIDECAR_GENERATOR_PATH = ROOT / "scripts" / "native_mtp_admission_sidecar.py"
 # Below SPEC-023's 90-day sidecar maximum, so a weekly renewal never lapses.
 NATIVE_MTP_SIDECAR_VALIDITY_DAYS = 89
@@ -511,14 +520,22 @@ def validate_candidate(data: bytes, *, require_provenance: bool = True) -> dict:
 def validate_demand(data: bytes) -> dict:
     value = strict_json(data, "demand-rank")
     top = {"version", "generated_at", "source", "policy_version", "cold_start_floor", "diversification_band", "rows"}
-    exact_keys(value, top, top, "demand-rank")
+    exact_keys(value, top | {"expires_at", "sequence"}, top, "demand-rank")
     if value["source"] != "openrouter_completion_token_rank_operator_curated":
         fail("demand-rank: invalid source")
     if not isinstance(value["version"], str) or not value["version"] or value["version"].strip() != value["version"]:
         fail("demand-rank: version must be a non-empty trimmed string")
     if value["policy_version"] != "autotune-policy-v1":
         fail("demand-rank: policy_version required")
-    parse_time(value["generated_at"], "demand-rank")
+    generated_at = parse_timestamp(value["generated_at"], "demand-rank")
+    if "expires_at" in value:
+        expires_at = parse_timestamp(value["expires_at"], "demand-rank expires_at")
+        if expires_at <= generated_at:
+            fail("demand-rank: expires_at must be after generated_at")
+    if "sequence" in value:
+        seq = value["sequence"]
+        if not isinstance(seq, int) or isinstance(seq, bool) or seq < 0:
+            fail("demand-rank: sequence must be an integer >= 0")
     if not isinstance(value["cold_start_floor"], (int, float)) or isinstance(value["cold_start_floor"], bool) or value["cold_start_floor"] != 0.15:
         fail("demand-rank: cold_start_floor must equal 0.15")
     if not isinstance(value["diversification_band"], (int, float)) or isinstance(value["diversification_band"], bool) or value["diversification_band"] != 0.85:
@@ -1192,17 +1209,17 @@ def validate_rate_card(data: bytes) -> dict:
     value = strict_json(data, "rate-card")
     exact_keys(
         value,
-        {"version", "policy_version", "generated_at", "usd_per_million_credits", "rows"},
         {"version", "policy_version", "generated_at", "expires_at", "sequence", "usd_per_million_credits", "rows"},
+        {"version", "policy_version", "generated_at", "usd_per_million_credits", "rows"},
         "rate-card",
     )
     if not isinstance(value["version"], str) or not value["version"].strip() or value["version"].strip() != value["version"]:
         fail("rate-card: version required")
     if not isinstance(value["policy_version"], str) or not value["policy_version"].strip() or value["policy_version"].strip() != value["policy_version"]:
         fail("rate-card: policy_version required")
-    generated_at = parse_time(value["generated_at"], "rate-card generated_at")
+    generated_at = parse_timestamp(value["generated_at"], "rate-card generated_at")
     if "expires_at" in value:
-        expires_at = parse_time(value["expires_at"], "rate-card expires_at")
+        expires_at = parse_timestamp(value["expires_at"], "rate-card expires_at")
         if expires_at <= generated_at:
             fail("rate-card: expires_at must be after generated_at")
     if "sequence" in value:
@@ -2634,7 +2651,7 @@ def native_mtp_bound_row(record: object) -> bool:
     return (
         isinstance(record, dict)
         and isinstance(record.get("feeds"), dict)
-        and set(record["feeds"]) == NATIVE_MTP_BOUND_LEDGER_FEEDS
+        and set(record["feeds"]) in NATIVE_MTP_BOUND_FEED_SETS
     )
 
 
@@ -3656,7 +3673,7 @@ def release_record(
         # {generated_at, policy_version, feeds, artifact_bindings, intake_decision_sha256}.
         record["artifact_bindings"] = bindings
         record["intake_decision_sha256"] = intake_decision_sha256
-    if set(value["feeds"]) == NATIVE_MTP_BOUND_LEDGER_FEEDS:
+    if set(value["feeds"]) in NATIVE_MTP_BOUND_FEED_SETS:
         # SPEC-023 §12.5: a v4 row adds the sidecar feed record's SHA-256.
         record["native_mtp_admission_sha256"] = value["feeds"][NATIVE_MTP_ADMISSION_FEED_NAME]["sha256"]
     return release_id, record

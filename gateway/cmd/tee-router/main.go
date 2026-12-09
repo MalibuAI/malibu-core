@@ -502,22 +502,39 @@ func (tr *teeRouter) handleInference(w http.ResponseWriter, r *http.Request) {
 
 	routeState := tr.currentRouteState()
 	activeUpstreamBase := routeState.upstreamBase
+	bodyModel := extractPayloadModel(plainBody)
 	if len(routeState.allowedModels) > 0 {
-		checkModel := strings.ToLower(strings.TrimSpace(expectedModel))
-		if checkModel == "" {
-			checkModel = strings.ToLower(strings.TrimSpace(upstreamModel))
+		if bodyModel == "" {
+			clear(plainBody)
+			writeJSONError(w, http.StatusBadRequest, "invalid_request_error", "missing_model", "Missing required model field")
+			return
 		}
-		if _, ok := routeState.allowedModels[checkModel]; !ok {
+		if _, ok := routeState.allowedModels[strings.ToLower(bodyModel)]; !ok {
 			clear(plainBody)
 			writeJSONError(w, http.StatusBadRequest, "invalid_request_error", "model_not_allowed", "Model is not permitted by active tee-router route snapshot")
 			return
 		}
+		if expectedModel != "" {
+			if _, ok := routeState.allowedModels[strings.ToLower(strings.TrimSpace(expectedModel))]; !ok {
+				clear(plainBody)
+				writeJSONError(w, http.StatusBadRequest, "invalid_request_error", "model_not_allowed", "Expected model is not permitted by active tee-router route snapshot")
+				return
+			}
+		}
+		if upstreamModel != "" {
+			if _, ok := routeState.allowedModels[strings.ToLower(strings.TrimSpace(upstreamModel))]; !ok {
+				clear(plainBody)
+				writeJSONError(w, http.StatusBadRequest, "invalid_request_error", "model_not_allowed", "Upstream model is not permitted by active tee-router route snapshot")
+				return
+			}
+		}
 	}
 	if len(routeState.modelUpstreams) > 0 {
-		if target, ok := routeState.modelUpstreams[strings.ToLower(strings.TrimSpace(expectedModel))]; ok && target != nil {
-			activeUpstreamBase = target
-		} else if target, ok := routeState.modelUpstreams[strings.ToLower(strings.TrimSpace(upstreamModel))]; ok && target != nil {
-			activeUpstreamBase = target
+		for _, cand := range []string{bodyModel, expectedModel, upstreamModel} {
+			if target, ok := routeState.modelUpstreams[strings.ToLower(strings.TrimSpace(cand))]; ok && target != nil {
+				activeUpstreamBase = target
+				break
+			}
 		}
 	}
 
@@ -790,6 +807,16 @@ func scrubResponseModel(raw []byte, expectedModel string) []byte {
 		return raw
 	}
 	return out
+}
+
+func extractPayloadModel(raw []byte) string {
+	var envelope struct {
+		Model string `json:"model"`
+	}
+	if err := json.Unmarshal(raw, &envelope); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(envelope.Model)
 }
 
 func prepareUpstreamPayload(
@@ -1148,6 +1175,7 @@ func main() {
 	if router.snapshotPath != "" {
 		hupCh := make(chan os.Signal, 1)
 		signal.Notify(hupCh, syscall.SIGHUP)
+		defer signal.Stop(hupCh)
 		go func() {
 			for range hupCh {
 				if err := router.reloadRouteSnapshotFromDisk(time.Now().UTC()); err != nil {

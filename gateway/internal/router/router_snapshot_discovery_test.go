@@ -163,7 +163,19 @@ func TestRouterBackendSignedSnapshotHotReloadAndGuards(t *testing.T) {
 		t.Fatal("expected inline api_key in snapshot to fail closed")
 	}
 
-	// Valid v2 activates cleanly; rollback to v1 is rejected.
+	// Cross-host base_url without host-side credential must fail closed (prevents api_key exfiltration).
+	v2CrossHost := v1
+	v2CrossHost.Version = 2
+	v2CrossHost.Models = []config.RouterBackendModelConfig{{
+		ID: "openai/v2-model", UpstreamID: "openai/v2-model", BaseURL: "https://unrelated.example.invalid/v1",
+		MaxOutputTokens: 4096, ContextWindow: 32768,
+	}}
+	writeSnap(v2CrossHost, false)
+	if _, err := srv.ReloadRouterBackendSnapshot(false); err == nil {
+		t.Fatal("expected cross-host base_url without host credential to fail closed")
+	}
+
+	// Valid v2 activates cleanly; same-version equivocation and rollback to v1 are rejected.
 	v2 := v1
 	v2.Version = 2
 	v2.Models = []config.RouterBackendModelConfig{{
@@ -177,6 +189,20 @@ func TestRouterBackendSignedSnapshotHotReloadAndGuards(t *testing.T) {
 	}
 	if _, ok := srv.routerBackend.matchModel("openai/v2-model"); !ok {
 		t.Fatal("v2-model not active after v2 reload")
+	}
+	// Identical v2 re-reload is a clean no-op.
+	if stSame, err := srv.ReloadRouterBackendSnapshot(false); err != nil || stSame.SnapshotVersion != 2 {
+		t.Fatalf("idempotent v2 reload failed: err=%v status=%+v", err, stSame)
+	}
+	// Same version with different content (equivocation) fails closed.
+	v2Equiv := v2
+	v2Equiv.Models = []config.RouterBackendModelConfig{{
+		ID: "openai/v2-other", UpstreamID: "openai/v2-other", OwnedBy: "openai",
+		MaxOutputTokens: 4096, ContextWindow: 32768,
+	}}
+	writeSnap(v2Equiv, false)
+	if _, err := srv.ReloadRouterBackendSnapshot(false); err == nil || !strings.Contains(err.Error(), "equivocation") {
+		t.Fatalf("expected same-version equivocation rejection, got %v", err)
 	}
 
 	writeSnap(v1, false)

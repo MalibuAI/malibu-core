@@ -17,6 +17,10 @@ import (
 
 const (
 	maxDiscoveryModelsBodyBytes     = 4 << 20
+	maxDiscoveredModels             = 1024
+	maxDiscoveredModelIDLen         = 256
+	maxDiscoveredOwnedByLen         = 128
+	maxDiscoveryContextWindow       = 4_000_000
 	defaultDiscoveryPollSeconds     = 60
 	defaultDiscoveryTimeoutSeconds  = 10
 	defaultDiscoveryMaxOutputTokens = 8192
@@ -81,10 +85,20 @@ func discoveryPatternMatches(patterns []string, modelID string) bool {
 	return false
 }
 
+func hasASCIIControlOrWhitespace(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c <= 0x20 || c == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
 func discoveryModelPermitted(cfg config.RouterBackendDiscoveryConfig, modelID string) bool {
 	id := strings.TrimSpace(modelID)
 	norm := config.NormalizeModelKey(id)
-	if id == "" || norm == "" || strings.EqualFold(id, "default") || norm == "default" || config.IsPoolModelID(id) || strings.ContainsAny(id, " \t\r\n") {
+	if id == "" || norm == "" || len(id) > maxDiscoveredModelIDLen || strings.EqualFold(id, "default") || norm == "default" || config.IsPoolModelID(id) || hasASCIIControlOrWhitespace(id) {
 		return false
 	}
 	if len(cfg.Blocklist) > 0 && discoveryPatternMatches(cfg.Blocklist, id) {
@@ -94,6 +108,14 @@ func discoveryModelPermitted(cfg config.RouterBackendDiscoveryConfig, modelID st
 		return false
 	}
 	return true
+}
+
+func normalizeDiscoveryBaseURL(raw string) string {
+	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if strings.HasSuffix(trimmed, "/v1") {
+		return strings.TrimSuffix(trimmed, "/v1")
+	}
+	return trimmed
 }
 
 func discoveryModelsURL(baseURL string) (string, error) {
@@ -125,6 +147,9 @@ func convertDiscoveredModel(raw upstreamDiscoveredModel, src config.RouterBacken
 			ownedBy = "macprovider"
 		}
 	}
+	if len(ownedBy) > maxDiscoveredOwnedByLen {
+		ownedBy = ownedBy[:maxDiscoveredOwnedByLen]
+	}
 	ctxLen := raw.ContextLength
 	if ctxLen <= 0 {
 		ctxLen = raw.MaxContextTokens
@@ -145,6 +170,9 @@ func convertDiscoveredModel(raw upstreamDiscoveredModel, src config.RouterBacken
 		} else {
 			ctxLen = defaultDiscoveryContextWindow
 		}
+	}
+	if ctxLen > maxDiscoveryContextWindow {
+		ctxLen = maxDiscoveryContextWindow
 	}
 
 	maxOut := raw.MaxOutputTokens
@@ -195,7 +223,7 @@ func convertDiscoveredModel(raw upstreamDiscoveredModel, src config.RouterBacken
 		ID:                   id,
 		UpstreamID:           id,
 		OwnedBy:              ownedBy,
-		BaseURL:              strings.TrimSpace(src.BaseURL),
+		BaseURL:              normalizeDiscoveryBaseURL(src.BaseURL),
 		APIKey:               strings.TrimSpace(src.APIKey),
 		HeaderTimeoutSeconds: src.HeaderTimeoutSeconds,
 		AllowSpillover:       src.AllowSpillover,
@@ -244,8 +272,11 @@ func (s *Server) fetchDiscoveredModelsFromSource(ctx context.Context, client *ht
 	if err := json.Unmarshal(body, &parsed); err != nil {
 		return nil, fmt.Errorf("decode discovery response: %w", err)
 	}
-	out := make([]config.RouterBackendModelConfig, 0, len(parsed.Data))
+	out := make([]config.RouterBackendModelConfig, 0, min(len(parsed.Data), maxDiscoveredModels))
 	for _, raw := range parsed.Data {
+		if len(out) >= maxDiscoveredModels {
+			break
+		}
 		if !discoveryModelPermitted(discCfg, raw.ID) {
 			continue
 		}
@@ -309,29 +340,35 @@ func (s *Server) RefreshRouterBackendDiscovery(ctx context.Context) (int, error)
 		rateCache = rc
 	}
 
-	discoveredByNorm := make(map[string]config.RouterBackendModelConfig)
+	type sourceFetchResult struct {
+		key    string
+		models []config.RouterBackendModelConfig
+		ok     bool
+	}
+	results := make([]sourceFetchResult, 0, len(sources))
 	var firstErr error
 	succeededSources := 0
 	for _, src := range sources {
+		srcKey := normalizeDiscoveryBaseURL(src.BaseURL)
 		models, err := s.fetchDiscoveredModelsFromSource(reqCtx, client, src, discCfg)
 		if err != nil {
 			if firstErr == nil {
 				firstErr = err
 			}
+			results = append(results, sourceFetchResult{key: srcKey, ok: false})
 			continue
 		}
 		succeededSources++
+		filtered := make([]config.RouterBackendModelConfig, 0, len(models))
 		for _, m := range models {
 			if rateCache != nil {
 				if _, _, hasPrice := s.lookupPublicRateCardRowCached(rateCache, m.ID); !hasPrice {
 					continue
 				}
 			}
-			norm := config.NormalizeModelKey(m.ID)
-			if _, exists := discoveredByNorm[norm]; !exists {
-				discoveredByNorm[norm] = m
-			}
+			filtered = append(filtered, m)
 		}
+		results = append(results, sourceFetchResult{key: srcKey, models: filtered, ok: true})
 	}
 	if succeededSources == 0 {
 		if firstErr != nil {
@@ -340,6 +377,27 @@ func (s *Server) RefreshRouterBackendDiscovery(ctx context.Context) (int, error)
 		return 0, errors.New("no discovery sources configured")
 	}
 
+	mgr.reloadMu.Lock()
+	if mgr.discoveredBySource == nil {
+		mgr.discoveredBySource = make(map[string][]config.RouterBackendModelConfig, len(sources))
+	}
+	for _, res := range results {
+		if res.ok {
+			mgr.discoveredBySource[res.key] = res.models
+		}
+	}
+	discoveredByNorm := make(map[string]config.RouterBackendModelConfig)
+	for _, res := range results {
+		for _, m := range mgr.discoveredBySource[res.key] {
+			if len(discoveredByNorm) >= maxDiscoveredModels {
+				break
+			}
+			norm := config.NormalizeModelKey(m.ID)
+			if _, exists := discoveredByNorm[norm]; !exists {
+				discoveredByNorm[norm] = m
+			}
+		}
+	}
 	discovered := make([]config.RouterBackendModelConfig, 0, len(discoveredByNorm))
 	for _, m := range discoveredByNorm {
 		discovered = append(discovered, m)
@@ -348,7 +406,6 @@ func (s *Server) RefreshRouterBackendDiscovery(ctx context.Context) (int, error)
 		return discovered[i].ID < discovered[j].ID
 	})
 
-	mgr.reloadMu.Lock()
 	mgr.discoveredModels = discovered
 	cur := mgr.state.Load()
 	var prevSem map[string]chan struct{}
@@ -383,5 +440,5 @@ func (s *Server) RefreshRouterBackendDiscovery(ctx context.Context) (int, error)
 	mgr.reloadMu.Unlock()
 
 	s.invalidateDerivedRateCardCache()
-	return added, nil
+	return added, firstErr
 }

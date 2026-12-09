@@ -106,7 +106,7 @@ func TestTEERouterSignedSnapshotHotReloadPreservesIdentity(t *testing.T) {
 		t.Fatal("expected non-loopback http upstream rejection")
 	}
 
-	// Valid v2 succeeds; rollback to v1 fails.
+	// Valid v2 succeeds; same-version equivocation and rollback to v1 fail.
 	v2Raw, v2Sig := signTEESnapshotForTest(t, priv, "tee-ops-1", teeRouteSnapshotDoc{
 		SchemaVersion: teeRouteSnapshotSchemaV1,
 		Version:       2,
@@ -115,6 +115,15 @@ func TestTEERouterSignedSnapshotHotReloadPreservesIdentity(t *testing.T) {
 	})
 	if err := tr.reloadRouteSnapshotBytes(v2Raw, v2Sig, now); err != nil {
 		t.Fatalf("reload v2: %v", err)
+	}
+	v2EquivRaw, v2EquivSig := signTEESnapshotForTest(t, priv, "tee-ops-1", teeRouteSnapshotDoc{
+		SchemaVersion: teeRouteSnapshotSchemaV1,
+		Version:       2,
+		GeneratedAt:   now.Format(time.RFC3339),
+		UpstreamURL:   "http://127.0.0.1:8004",
+	})
+	if err := tr.reloadRouteSnapshotBytes(v2EquivRaw, v2EquivSig, now); err == nil || !strings.Contains(err.Error(), "equivocation") {
+		t.Fatalf("expected equivocation rejection, got %v", err)
 	}
 	if err := tr.reloadRouteSnapshotBytes(v1Raw, v1Sig, now); err == nil || !strings.Contains(err.Error(), "rollback") {
 		t.Fatalf("expected rollback rejection, got %v", err)

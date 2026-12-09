@@ -1345,6 +1345,17 @@ func ValidateRouterBackendModels(rb RouterBackendConfig, models []RouterBackendM
 			if err := validateRouterBackendURL(m.BaseURL, fmt.Sprintf("router_backend.models[%d].base_url", i)); err != nil {
 				return err
 			}
+			// Prevent sending the master router_backend.api_key to an unrelated
+			// host when per-model api_key is omitted (e.g. signed route snapshots).
+			if strings.TrimSpace(m.APIKey) == "" && strings.TrimSpace(rb.BaseURL) != "" {
+				if rbURL, err := url.Parse(strings.TrimSpace(rb.BaseURL)); err == nil {
+					if mURL, err := url.Parse(strings.TrimSpace(m.BaseURL)); err == nil {
+						if strings.ToLower(mURL.Host) != strings.ToLower(rbURL.Host) {
+							return fmt.Errorf("router_backend.models[%d].api_key must be set when base_url host %q differs from router_backend host %q", i, strings.ToLower(mURL.Host), strings.ToLower(rbURL.Host))
+						}
+					}
+				}
+			}
 		}
 		if strings.TrimSpace(m.EHBPUpstreamURL) != "" {
 			if err := validateRouterBackendURL(m.EHBPUpstreamURL, fmt.Sprintf("router_backend.models[%d].ehbp_upstream_url", i)); err != nil {
@@ -1357,12 +1368,15 @@ func ValidateRouterBackendModels(rb RouterBackendConfig, models []RouterBackendM
 		if m.ImageTokenBound < 0 {
 			return fmt.Errorf("router_backend.models[%d].image_token_bound must be >= 0", i)
 		}
-		parentBaseURL := strings.TrimSpace(m.BaseURL)
-		if parentBaseURL == "" {
-			parentBaseURL = strings.TrimSpace(rb.BaseURL)
+		// When m.APIKey is empty, upstreams that omit api_key inherit rb.APIKey,
+		// so their host must match rb.BaseURL's host. When m.APIKey is set, they
+		// inherit m.APIKey, so their host must match m.BaseURL (or rb.BaseURL).
+		credHostURL := strings.TrimSpace(rb.BaseURL)
+		if strings.TrimSpace(m.APIKey) != "" && strings.TrimSpace(m.BaseURL) != "" {
+			credHostURL = strings.TrimSpace(m.BaseURL)
 		}
 		var parentHost string
-		if pu, err := url.Parse(parentBaseURL); err == nil {
+		if pu, err := url.Parse(credHostURL); err == nil {
 			parentHost = strings.ToLower(pu.Host)
 		}
 		for j, u := range m.Upstreams {

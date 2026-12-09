@@ -71,11 +71,12 @@ func parseTEEKeyringJSON(raw string) (map[string]ed25519.PublicKey, error) {
 }
 
 func parseValidatedTEEUpstreamURL(raw string, allowInsecure bool) (*url.URL, error) {
-	u, err := url.Parse(strings.TrimSpace(raw))
+	trimmed := strings.TrimSpace(raw)
+	u, err := url.Parse(trimmed)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return nil, fmt.Errorf("invalid upstream url %q", raw)
 	}
-	if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+	if u.User != nil || u.ForceQuery || u.RawQuery != "" || u.Fragment != "" || strings.ContainsAny(trimmed, "?#") {
 		return nil, fmt.Errorf("upstream url %q must not contain userinfo, query, or fragment", raw)
 	}
 	if u.Scheme == "http" && !allowInsecure && !isLoopbackHost(u.Host) {
@@ -88,6 +89,7 @@ func validateTEERouteSnapshot(
 	raw, sigRaw []byte,
 	keyring map[string]ed25519.PublicKey,
 	fallbackBase *url.URL,
+	hasUpstreamKey bool,
 	allowInsecure bool,
 	now time.Time,
 ) (*teeRouteState, error) {
@@ -136,13 +138,17 @@ func validateTEERouteSnapshot(
 	if doc.Version <= 0 {
 		return nil, errors.New("snapshot version must be > 0")
 	}
-	if _, err := time.Parse(time.RFC3339, strings.TrimSpace(doc.GeneratedAt)); err != nil {
+	genAt, err := time.Parse(time.RFC3339, strings.TrimSpace(doc.GeneratedAt))
+	if err != nil {
 		return nil, fmt.Errorf("snapshot generated_at must be RFC3339: %w", err)
 	}
 	if expRaw := strings.TrimSpace(doc.ExpiresAt); expRaw != "" {
 		expAt, err := time.Parse(time.RFC3339, expRaw)
 		if err != nil {
 			return nil, fmt.Errorf("snapshot expires_at must be RFC3339: %w", err)
+		}
+		if !expAt.UTC().After(genAt.UTC()) {
+			return nil, fmt.Errorf("snapshot expires_at %s must be after generated_at %s", expAt.UTC().Format(time.RFC3339), genAt.UTC().Format(time.RFC3339))
 		}
 		if now.UTC().After(expAt.UTC()) {
 			return nil, fmt.Errorf("snapshot expired at %s", expAt.UTC().Format(time.RFC3339))
@@ -155,6 +161,9 @@ func validateTEERouteSnapshot(
 		if err != nil {
 			return nil, err
 		}
+		if hasUpstreamKey && fallbackBase != nil && !strings.EqualFold(parsed.Host, fallbackBase.Host) {
+			return nil, fmt.Errorf("snapshot upstream_url host %q differs from configured upstream host %q while upstream-api-key is set", parsed.Host, fallbackBase.Host)
+		}
 		baseURL = parsed
 	}
 	modelUpstreams := make(map[string]*url.URL, len(doc.ModelUpstreams))
@@ -166,6 +175,9 @@ func validateTEERouteSnapshot(
 		parsed, err := parseValidatedTEEUpstreamURL(rawURL, allowInsecure)
 		if err != nil {
 			return nil, fmt.Errorf("model_upstreams[%q]: %w", model, err)
+		}
+		if hasUpstreamKey && fallbackBase != nil && !strings.EqualFold(parsed.Host, fallbackBase.Host) {
+			return nil, fmt.Errorf("model_upstreams[%q] host %q differs from configured upstream host %q while upstream-api-key is set", model, parsed.Host, fallbackBase.Host)
 		}
 		modelUpstreams[key] = parsed
 	}
@@ -199,14 +211,22 @@ func (tr *teeRouter) currentRouteState() *teeRouteState {
 }
 
 func (tr *teeRouter) reloadRouteSnapshotBytes(raw, sigRaw []byte, now time.Time) error {
-	next, err := validateTEERouteSnapshot(raw, sigRaw, tr.snapshotKeyring, tr.upstreamBase, tr.allowInsecure, now)
+	next, err := validateTEERouteSnapshot(raw, sigRaw, tr.snapshotKeyring, tr.upstreamBase, tr.upstreamKey != "", tr.allowInsecure, now)
 	if err != nil {
 		return err
 	}
 	tr.snapshotReloadMu.Lock()
 	defer tr.snapshotReloadMu.Unlock()
-	if cur := tr.routeState.Load(); cur != nil && cur.version > 0 && next.version < cur.version {
-		return fmt.Errorf("tee-router snapshot version rollback rejected: %d < %d", next.version, cur.version)
+	if cur := tr.routeState.Load(); cur != nil && cur.version > 0 {
+		if next.version < cur.version {
+			return fmt.Errorf("tee-router snapshot version rollback rejected: %d < %d", next.version, cur.version)
+		}
+		if next.version == cur.version {
+			if next.sha256 != cur.sha256 {
+				return fmt.Errorf("tee-router snapshot version %d digest mismatch (equivocation rejected)", next.version)
+			}
+			return nil
+		}
 	}
 	tr.routeState.Store(next)
 	return nil

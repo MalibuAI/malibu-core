@@ -272,6 +272,14 @@ func LoadAutotuneFeeds(cfg config.AutotuneFeedsConfig, opts ...AutotuneFeedsLoad
 	// (macprovider.autotune-release.v2, issue #70), rate_card and demand_rank
 	// rotate independently under scoped pricing/demand keys with optional
 	// expires_at and monotonic sequence enforcement.
+	if enabledCount == 3 && manifestSchema == releaseManifestSchemaV2 {
+		if !rateCard.verification.HasSequence {
+			return AutotuneFeeds{}, fmt.Errorf("autotune.rate_card requires monotonic sequence under %s", releaseManifestSchemaV2)
+		}
+		if !demand.verification.HasSequence {
+			return AutotuneFeeds{}, fmt.Errorf("autotune.demand_rank requires monotonic sequence under %s", releaseManifestSchemaV2)
+		}
+	}
 	if enabledCount == 3 && manifestSchema != releaseManifestSchemaV2 {
 		if demand.verification.Version != candidates.verification.Version {
 			return AutotuneFeeds{}, fmt.Errorf(
@@ -474,6 +482,9 @@ func loadPreviousAutotuneFeedsFromDir(cfg config.AutotuneFeedsConfig, dir string
 	}
 	artifactsPath := filepath.Join(dir, "autotune-artifacts.json")
 	if _, statErr := os.Stat(artifactsPath); statErr == nil {
+		if err := cfg.ValidateKeyRoles(); err != nil {
+			return AutotuneFeeds{}, err
+		}
 		keyring, err := cfg.DecodePublicKeyring()
 		if err != nil {
 			return AutotuneFeeds{}, err
@@ -484,6 +495,9 @@ func loadPreviousAutotuneFeedsFromDir(cfg config.AutotuneFeedsConfig, dir string
 			return AutotuneFeeds{}, fmt.Errorf("verify %s artifact feed: %w", dir, err)
 		}
 		if artifacts.enabled() {
+			if !cfg.KeyHasRole(artifacts.verification.KeyID, config.AutotuneKeyRoleCatalog) {
+				return AutotuneFeeds{}, fmt.Errorf("verify %s artifact feed: signer key_id %q lacks required role %q", dir, artifacts.verification.KeyID, config.AutotuneKeyRoleCatalog)
+			}
 			if err := bindCatalogArtifactsFeed(artifacts, candidates); err != nil {
 				return AutotuneFeeds{}, fmt.Errorf("bind %s artifact feed: %w", dir, err)
 			}
@@ -500,6 +514,9 @@ func loadPreviousAutotuneFeedsFromDir(cfg config.AutotuneFeedsConfig, dir string
 // strict; this path exists so an A4 rollout can keep the exact July 10 release
 // as previous-target while publishing the in-band provenance release.
 func LoadPreviousAutotuneCandidateFeed(cfg config.AutotuneFeedsConfig) (AutotuneFeeds, error) {
+	if err := cfg.ValidateKeyRoles(); err != nil {
+		return AutotuneFeeds{}, err
+	}
 	keyring, err := cfg.DecodePublicKeyring()
 	if err != nil {
 		return AutotuneFeeds{}, err
@@ -513,6 +530,9 @@ func LoadPreviousAutotuneCandidateFeed(cfg config.AutotuneFeedsConfig) (Autotune
 	)
 	if err != nil {
 		return AutotuneFeeds{}, err
+	}
+	if candidates.enabled() && !cfg.KeyHasRole(candidates.verification.KeyID, config.AutotuneKeyRoleCatalog) {
+		return AutotuneFeeds{}, fmt.Errorf("autotune.autotune_candidates signer key_id %q lacks required role %q", candidates.verification.KeyID, config.AutotuneKeyRoleCatalog)
 	}
 	return AutotuneFeeds{
 		AutotuneCandidatesJSON:         candidates.jsonBytes,

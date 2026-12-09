@@ -176,6 +176,7 @@ type publicRateCardIndexedRow struct {
 
 type publicRateCardDerivedCache struct {
 	hash          [32]byte
+	routerState   *routerBackendState
 	doc           publicRateCardDoc
 	exact         map[string]json.RawMessage
 	lower         map[string]publicRateCardIndexedRow
@@ -186,10 +187,14 @@ type publicRateCardDerivedCache struct {
 
 func (s *Server) derivedRateCardCache(rawBody []byte) (*publicRateCardDerivedCache, bool) {
 	sum := sha256.Sum256(rawBody)
+	var curRouterState *routerBackendState
+	if s.routerBackend != nil {
+		curRouterState = s.routerBackend.currentState()
+	}
 	s.rateCardDerivedMu.Lock()
 	cached := s.rateCardDerived
 	s.rateCardDerivedMu.Unlock()
-	if cached != nil && cached.hash == sum {
+	if cached != nil && cached.hash == sum && cached.routerState == curRouterState {
 		return cached, true
 	}
 
@@ -205,11 +210,12 @@ func (s *Server) derivedRateCardCache(rawBody []byte) (*publicRateCardDerivedCac
 	sort.Strings(keys)
 
 	built := &publicRateCardDerivedCache{
-		hash:  sum,
-		doc:   doc,
-		exact: make(map[string]json.RawMessage, len(doc.Rows)),
-		lower: make(map[string]publicRateCardIndexedRow, len(doc.Rows)),
-		norm:  make(map[string]publicRateCardIndexedRow, len(doc.Rows)),
+		hash:        sum,
+		routerState: curRouterState,
+		doc:         doc,
+		exact:       make(map[string]json.RawMessage, len(doc.Rows)),
+		lower:       make(map[string]publicRateCardIndexedRow, len(doc.Rows)),
+		norm:        make(map[string]publicRateCardIndexedRow, len(doc.Rows)),
 	}
 	for _, k := range keys {
 		row := doc.Rows[k]
@@ -236,8 +242,8 @@ func (s *Server) derivedRateCardCache(rawBody []byte) (*publicRateCardDerivedCac
 	for k, v := range doc.Rows {
 		expandedRows[k] = v
 	}
-	if s.routerBackend != nil {
-		for _, m := range s.routerBackend.orderedModels() {
+	if curRouterState != nil {
+		for _, m := range curRouterState.ordered {
 			_, row, ok := s.lookupPublicRateCardRowCached(built, m.ID)
 			if !ok {
 				continue
@@ -266,7 +272,9 @@ func (s *Server) derivedRateCardCache(rawBody []byte) (*publicRateCardDerivedCac
 	built.expandedBytes = expandedBytes
 
 	s.rateCardDerivedMu.Lock()
-	s.rateCardDerived = built
+	if s.routerBackend == nil || s.routerBackend.currentState() == curRouterState {
+		s.rateCardDerived = built
+	}
 	s.rateCardDerivedMu.Unlock()
 	return built, true
 }

@@ -297,7 +297,7 @@ func TestWalletAuthFreeQuotaPrepaidOverflowAndIngressHeaderStrip(t *testing.T) {
 			if r.Header.Get(allowanceRequiredHeader) == "1" {
 				respHdr.Set(allowanceFundingHeader, allowanceFundingAllowance)
 			}
-			return responseWithBody(http.StatusOK, respHdr, `{"id":"chatcmpl_1","object":"chat.completion","created":1700000000,"model":"test-model","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":30,"total_tokens":40}}`), nil
+			return responseWithBody(http.StatusOK, respHdr, `{"id":"chatcmpl_1","object":"chat.completion","created":1700000000,"model":"test-model","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":25,"completion_tokens":15,"total_tokens":40}}`), nil
 		default:
 			return responseWithBody(http.StatusOK, hdr, `{}`), nil
 		}
@@ -389,7 +389,7 @@ func TestWalletAuthFreeQuotaPrepaidOverflowAndIngressHeaderStrip(t *testing.T) {
 		t.Fatalf("/v1/balance status=%d body=%s", balRec.Code, balRec.Body.String())
 	}
 	nowNano.Add(int64(6 * time.Second))
-	paidRec := postChat(t, h, login.APIKey, `{"model":"test-model","max_tokens":20,"messages":[{"role":"user","content":"paid"}]}`, map[string]string{"X-Request-ID": "00000000-0000-4000-8000-000000000103"})
+	paidRec := postChat(t, h, login.APIKey, `{"model":"test-model","max_tokens":40,"messages":[{"role":"user","content":"paid"}]}`, map[string]string{"X-Request-ID": "00000000-0000-4000-8000-000000000103"})
 	if paidRec.Code != http.StatusOK {
 		t.Fatalf("expected 200 OK via prepaid overflow after funding, got %d body=%s", paidRec.Code, paidRec.Body.String())
 	}

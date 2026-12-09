@@ -89,9 +89,9 @@ func TestAutotuneV2SplitSigningKeyRolesExpiryAndAntiRollback(t *testing.T) {
 				"model_revision":"1111111111111111111111111111111111111111",
 				"model_sha256":"2222222222222222222222222222222222222222222222222222222222222222",
 				"min_ram_gb":16,
-				"min_bandwidth_tier":"standard",
-				"bench_gate":{"min_decode_tps":10,"max_ttft_ms":5000,"min_prompt_tps":50},
-				"runtime_status":"verified"
+				"min_bandwidth_tier":"C",
+				"bench_gate":{"min_sustained_tps":10,"max_4k_ttft_ms":5000,"provenance":{"source":"legacy_unverified","notes":"test fixture"}},
+				"runtime_status":"recommendable"
 			}
 		}
 	}`)

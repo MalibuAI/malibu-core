@@ -2,7 +2,9 @@ package flop
 
 import (
 	"math"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -92,12 +94,11 @@ func EvaluateHardGates(m ParsedMiner, dailySnap *DailySnapshotMetrics, trailingD
 		res.Reasons = append(res.Reasons, "stake_below_1000_flop")
 	}
 
-	if raw.Calibration == nil || !raw.Calibration.LeaseActive || raw.Calibration.VerifiedJobs < minCalibrationJobs || raw.Calibration.CapGflopsPerSec < minCapGflopsPerSec {
+	capGflops := raw.EffectiveCapGflops()
+	if raw.Calibration == nil || !raw.Calibration.LeaseActive || raw.Calibration.VerifiedJobs < minCalibrationJobs || capGflops < minCapGflopsPerSec {
 		res.Reasons = append(res.Reasons, "calibration_gate_failed")
 	}
-	if raw.Calibration != nil {
-		res.CapGflopsPerS = raw.Calibration.CapGflopsPerSec
-	}
+	res.CapGflopsPerS = capGflops
 
 	if raw.Uptime == nil || raw.Uptime.Ready24h < minReady24h || raw.Uptime.Live7d < minLive7d {
 		res.Reasons = append(res.Reasons, "uptime_gate_failed")
@@ -112,13 +113,10 @@ func EvaluateHardGates(m ParsedMiner, dailySnap *DailySnapshotMetrics, trailingD
 	} else {
 		rel := raw.Reliability
 		res.SettledCount = rel.Settled
-		res.PaidFLOP = rel.PaidFLOP
-		res.GNTotal = rel.GNTotal
-		if res.GNTotal <= 0 {
-			res.GNTotal = rel.GN
-		}
+		res.PaidFLOP = rel.EffectivePaidFLOP()
+		res.GNTotal = rel.EffectiveGNTotal()
 
-		if rel.Slashes > 0 || rel.Disputes > 0 || rel.Fraud > 0 || rel.Degraded > 0 || rel.Voided > 0 {
+		if rel.Slashes > 0 || rel.EffectiveDisputes() > 0 || rel.EffectiveFraud() > 0 || rel.Degraded > 0 || rel.Voided > 0 {
 			res.Reasons = append(res.Reasons, "penalty_or_fraud_nonzero")
 		}
 		if rel.Settled < minSettledCount {
@@ -487,6 +485,13 @@ func BuildLeaderboardPayload(
 		summary.TotalActivePoints = round6(summary.TotalActivePoints + activePts)
 		summary.TotalPoints = round6(summary.TotalPoints + totalPts)
 
+		var latencyMs float64
+		if len(m.Raw.Endpoints) > 0 && m.Raw.Endpoints[0].LatencyMs > 0 {
+			latencyMs = math.Round(m.Raw.Endpoints[0].LatencyMs*10) / 10
+		}
+		estVRAM := EstimateFlopVRAMGB(m.Model, g.CapGflopsPerS)
+		estTokS := EstimateFlopTokS(m.Model, g.CapGflopsPerS)
+
 		rows = append(rows, LeaderboardMiner{
 			SS58Address:      m.SS58Address,
 			SS58Short:        m.SS58Short,
@@ -511,6 +516,11 @@ func BuildLeaderboardPayload(
 			WashStatus:       g.WashStatus,
 			BehindCDN:        m.BehindCDN,
 			ClusterSize:      m.ClusterSize,
+			LatencyMs:        latencyMs,
+			SettledGN:        math.Round(g.GNTotal),
+			EstimatedVRAMGB:  estVRAM,
+			EstimatedTokS:    estTokS,
+			SpeedEstimated:   estTokS > 0,
 		})
 	}
 
@@ -650,3 +660,53 @@ func microToPoints(micro int64) float64 {
 func round2(v float64) float64 { return math.Round(v*100) / 100 }
 func round4(v float64) float64 { return math.Round(v*10000) / 10000 }
 func round6(v float64) float64 { return math.Round(v*1000000) / 1000000 }
+
+var modelParamsBRegexp = regexp.MustCompile(`(?i)(\d+(?:\.\d+)?)\s*b(?:\b|[-_])`)
+
+func extractModelParamsB(model string) float64 {
+	m := modelParamsBRegexp.FindStringSubmatch(model)
+	if len(m) == 2 {
+		if v, err := strconv.ParseFloat(m[1], 64); err == nil && v > 0 {
+			return v
+		}
+	}
+	return 8.0
+}
+
+// EstimateFlopVRAMGB derives an honest minimum VRAM floor from the model size
+// class and verified GFLOPS benchmark when host VRAM is not directly reported.
+func EstimateFlopVRAMGB(model string, capGflops float64) int {
+	paramsB := extractModelParamsB(model)
+	vram := 8
+	switch {
+	case paramsB >= 65:
+		vram = 48
+	case paramsB >= 28:
+		vram = 24
+	case paramsB >= 7:
+		vram = 16
+	default:
+		vram = 8
+	}
+	if capGflops >= 350000 && vram < 48 {
+		vram = 48
+	} else if capGflops >= 150000 && paramsB >= 7 && vram < 24 {
+		vram = 24
+	}
+	return vram
+}
+
+// EstimateFlopTokS estimates calibrated decode throughput (tok/s) from verified
+// GFLOPS and model parameter count until live routed completions are observed.
+func EstimateFlopTokS(model string, capGflops float64) float64 {
+	if capGflops <= 0 {
+		return 0
+	}
+	paramsB := extractModelParamsB(model)
+	if paramsB <= 0 {
+		paramsB = 8.0
+	}
+	est := capGflops / (paramsB * 400.0)
+	est = clampRange(est, 8.0, 220.0)
+	return math.Round(est*10) / 10
+}

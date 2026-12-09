@@ -3,6 +3,7 @@ package flop
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -92,25 +93,26 @@ type CatalogSnapshot struct {
 
 // SnapshotMiner models a single miner record in the CC0 catalog snapshot.
 type SnapshotMiner struct {
-	Account     string               `json:"account"`
-	Handle      string               `json:"handle,omitempty"`
-	Moniker     string               `json:"moniker,omitempty"`
-	Status      string               `json:"status"`
-	Active      bool                 `json:"active"`
-	Model       string               `json:"model"`
-	MinEscrow   string               `json:"minEscrow,omitempty"`
-	Offers      FlexibleInt          `json:"offers,omitempty"`
-	OffersCount int                  `json:"offersCount,omitempty"`
-	TotalStake  FlexibleFloat        `json:"totalStake,omitempty"`
-	TotalStakeS FlexibleFloat        `json:"total_stake,omitempty"`
-	FirstSeenAt string               `json:"firstSeenAt,omitempty"`
-	KeyBinding  SnapshotKeyBinding   `json:"keyBinding"`
-	Uptime      *SnapshotUptime      `json:"uptime,omitempty"`
-	Reliability *SnapshotReliability `json:"reliability,omitempty"`
-	Calibration *SnapshotCalibration `json:"calibration,omitempty"`
-	Stake       *SnapshotStake       `json:"stake,omitempty"`
-	Canary      *SnapshotCanary      `json:"canary,omitempty"`
-	Endpoints   []SnapshotEndpoint   `json:"endpoints"`
+	Account         string               `json:"account"`
+	Handle          string               `json:"handle,omitempty"`
+	Moniker         string               `json:"moniker,omitempty"`
+	Status          string               `json:"status"`
+	Active          bool                 `json:"active"`
+	Model           string               `json:"model"`
+	MinEscrow       string               `json:"minEscrow,omitempty"`
+	Offers          FlexibleInt          `json:"offers,omitempty"`
+	OffersCount     int                  `json:"offersCount,omitempty"`
+	CapGflopsPerSec float64              `json:"capGflopsPerSec,omitempty"`
+	TotalStake      FlexibleFloat        `json:"totalStake,omitempty"`
+	TotalStakeS     FlexibleFloat        `json:"total_stake,omitempty"`
+	FirstSeenAt     string               `json:"firstSeenAt,omitempty"`
+	KeyBinding      SnapshotKeyBinding   `json:"keyBinding"`
+	Uptime          *SnapshotUptime      `json:"uptime,omitempty"`
+	Reliability     *SnapshotReliability `json:"reliability,omitempty"`
+	Calibration     *SnapshotCalibration `json:"calibration,omitempty"`
+	Stake           *SnapshotStake       `json:"stake,omitempty"`
+	Canary          *SnapshotCanary      `json:"canary,omitempty"`
+	Endpoints       []SnapshotEndpoint   `json:"endpoints"`
 }
 
 // EffectiveOffers returns the offer count advertised in the snapshot.
@@ -121,23 +123,43 @@ func (m SnapshotMiner) EffectiveOffers() int {
 	return m.OffersCount
 }
 
+func planckToFLOP(v float64) float64 {
+	if v >= 1e12 {
+		return v / 1e18
+	}
+	return v
+}
+
 // EffectiveStakeFLOP returns the total stake in FLOP across snapshot field variants.
 func (m SnapshotMiner) EffectiveStakeFLOP() float64 {
 	if float64(m.TotalStake) > 0 {
-		return float64(m.TotalStake)
+		return planckToFLOP(float64(m.TotalStake))
 	}
 	if float64(m.TotalStakeS) > 0 {
-		return float64(m.TotalStakeS)
+		return planckToFLOP(float64(m.TotalStakeS))
 	}
 	if m.Stake != nil {
 		if float64(m.Stake.TotalFLOP) > 0 {
-			return float64(m.Stake.TotalFLOP)
+			return planckToFLOP(float64(m.Stake.TotalFLOP))
 		}
 		if float64(m.Stake.Total) > 0 {
-			return float64(m.Stake.Total)
+			return planckToFLOP(float64(m.Stake.Total))
+		}
+		self := planckToFLOP(float64(m.Stake.Self))
+		ext := math.Max(planckToFLOP(float64(m.Stake.Delegated)), planckToFLOP(float64(m.Stake.Sponsored)))
+		if self+ext > 0 {
+			return self + ext
 		}
 	}
 	return 0
+}
+
+// EffectiveCapGflops returns the verified GFLOPS benchmark from calibration or top-level fallback.
+func (m SnapshotMiner) EffectiveCapGflops() float64 {
+	if m.Calibration != nil && m.Calibration.CapGflopsPerSec > 0 {
+		return m.Calibration.CapGflopsPerSec
+	}
+	return m.CapGflopsPerSec
 }
 
 // SnapshotKeyBinding carries key binding state from the snapshot.
@@ -153,19 +175,58 @@ type SnapshotUptime struct {
 
 // SnapshotReliability carries channel settlement, failure, and penalty metrics.
 type SnapshotReliability struct {
-	Settled          int64   `json:"settled"`
-	Timeouts         int64   `json:"timeouts"`
-	ForceOpenExpired int64   `json:"forceOpenExpired"`
-	OfferOpenFailed  int64   `json:"offerOpenFailed"`
-	ChannelsOpened   int64   `json:"channelsOpened"`
-	Slashes          int64   `json:"slashes"`
-	Disputes         int64   `json:"disputes"`
-	Fraud            int64   `json:"fraud"`
-	Degraded         int64   `json:"degraded"`
-	Voided           int64   `json:"voided"`
-	GNTotal          float64 `json:"gnTotal"`
-	GN               float64 `json:"gn"`
-	PaidFLOP         float64 `json:"paidFlop"`
+	Settled          int64         `json:"settled"`
+	Timeouts         int64         `json:"timeouts"`
+	ForceOpenExpired int64         `json:"forceOpenExpired"`
+	OfferOpenFailed  int64         `json:"offerOpenFailed"`
+	ChannelsOpened   int64         `json:"channelsOpened"`
+	Slashes          int64         `json:"slashes"`
+	Disputes         int64         `json:"disputes"`
+	DisputesOpened   int64         `json:"disputesOpened"`
+	Fraud            int64         `json:"fraud"`
+	FraudUpheld      int64         `json:"fraudUpheld"`
+	Degraded         int64         `json:"degraded"`
+	Voided           int64         `json:"voided"`
+	GNTotal          float64       `json:"gnTotal"`
+	GN               float64       `json:"gn"`
+	SettledGN        FlexibleFloat `json:"settledGn"`
+	PaidFLOP         float64       `json:"paidFlop"`
+	SettledMinerPaid FlexibleFloat `json:"settledMinerPaid"`
+}
+
+// EffectiveGNTotal returns total settled GN volume across schema variants.
+func (r SnapshotReliability) EffectiveGNTotal() float64 {
+	if r.GNTotal > 0 {
+		return r.GNTotal
+	}
+	if r.GN > 0 {
+		return r.GN
+	}
+	if float64(r.SettledGN) > 0 {
+		return float64(r.SettledGN)
+	}
+	return 0
+}
+
+// EffectivePaidFLOP returns total miner payout in FLOP across schema variants.
+func (r SnapshotReliability) EffectivePaidFLOP() float64 {
+	if r.PaidFLOP > 0 {
+		return r.PaidFLOP
+	}
+	if float64(r.SettledMinerPaid) > 0 {
+		return planckToFLOP(float64(r.SettledMinerPaid))
+	}
+	return 0
+}
+
+// EffectiveDisputes returns total disputes count across schema variants.
+func (r SnapshotReliability) EffectiveDisputes() int64 {
+	return r.Disputes + r.DisputesOpened
+}
+
+// EffectiveFraud returns total fraud count across schema variants.
+func (r SnapshotReliability) EffectiveFraud() int64 {
+	return r.Fraud + r.FraudUpheld
 }
 
 // SnapshotCalibration carries hardware lease and verified GFLOPS benchmark state.
@@ -179,6 +240,9 @@ type SnapshotCalibration struct {
 type SnapshotStake struct {
 	Total     FlexibleFloat `json:"total"`
 	TotalFLOP FlexibleFloat `json:"totalFlop"`
+	Self      FlexibleFloat `json:"self"`
+	Delegated FlexibleFloat `json:"delegated"`
+	Sponsored FlexibleFloat `json:"sponsored"`
 }
 
 // SnapshotCanary carries optional canary probe status.
@@ -189,8 +253,9 @@ type SnapshotCanary struct {
 
 // SnapshotEndpoint carries an advertised miner origin URL and status.
 type SnapshotEndpoint struct {
-	Origin string `json:"origin"`
-	Status string `json:"status"`
+	Origin    string  `json:"origin"`
+	Status    string  `json:"status"`
+	LatencyMs float64 `json:"latencyMs,omitempty"`
 }
 
 // FlexibleInt unmarshals either a JSON integer, numeric string, or JSON array (taking len).
@@ -325,6 +390,11 @@ type LeaderboardMiner struct {
 	WashStatus       string  `json:"wash_status"`
 	BehindCDN        bool    `json:"behind_cdn"`
 	ClusterSize      int     `json:"cluster_size"`
+	LatencyMs        float64 `json:"latency_ms,omitempty"`
+	SettledGN        float64 `json:"settled_gn,omitempty"`
+	EstimatedVRAMGB  int     `json:"estimated_vram_gb,omitempty"`
+	EstimatedTokS    float64 `json:"estimated_tok_s,omitempty"`
+	SpeedEstimated   bool    `json:"speed_estimated,omitempty"`
 }
 
 // LeaderboardHighlights exposes Top-3 featured cohorts.
@@ -514,7 +584,7 @@ type RoutedExecutionRecord struct {
 // or a base-unit 1e18 wei/planck integer string.
 func ParseMinEscrowFLOP(raw string) (float64, error) {
 	s := strings.TrimSpace(raw)
-	if s == "" {
+	if s == "" || strings.EqualFold(s, "null") {
 		return 0, nil
 	}
 	if strings.Contains(s, ".") {

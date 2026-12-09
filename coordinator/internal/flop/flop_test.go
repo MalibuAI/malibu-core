@@ -590,3 +590,75 @@ func TestStatsMuxFlopLeaderboardMountAndErrorNoStore(t *testing.T) {
 		t.Fatalf("expected public Cache-Control, got %q", recOK.Header().Get("Cache-Control"))
 	}
 }
+
+func TestLiveSnapshotSchemaDecodingAndTelemetryEstimates(t *testing.T) {
+	addr, _, _ := testMinerKey(t, "live-schema")
+	rawJSON := `{
+		"generatedAt": "2026-12-09T04:56:52.080Z",
+		"miners": [{
+			"account": "` + addr + `",
+			"status": "ok",
+			"model": "qwen/qwen3-8b",
+			"keyBinding": {"status": "bound", "via": "signed-offer"},
+			"capGflopsPerSec": 168170,
+			"calibration": {"leaseActive": true, "verifiedJobs": 64, "capGflopsPerSec": 168170},
+			"active": true,
+			"stake": {"self": "0", "delegated": "34999999999408000000000", "sponsored": "34999999999408000000000"},
+			"minEscrow": "3300000000000000000",
+			"offers": 52,
+			"uptime": {"ready24h": 0.829, "live7d": 0.997},
+			"reliability": {
+				"channelsOpened": 5582,
+				"settled": 4221,
+				"timeouts": 568,
+				"voided": 0,
+				"degraded": 0,
+				"forceOpenExpired": 419,
+				"offerOpenFailed": 381,
+				"disputesOpened": 0,
+				"fraudUpheld": 0,
+				"slashes": 0,
+				"settledMinerPaid": "27411229345785866493185",
+				"settledGn": "20360716"
+			},
+			"endpoints": [{"origin": "https://198-51-100-77.sslip.io", "status": "ok", "latencyMs": 551}]
+		}]
+	}`
+
+	var snap CatalogSnapshot
+	if err := json.Unmarshal([]byte(rawJSON), &snap); err != nil {
+		t.Fatalf("unmarshal live snapshot: %v", err)
+	}
+	parsed := ParseAndClusterMiners(context.Background(), snap, nil, nil, nil, false)
+	if len(parsed) != 1 {
+		t.Fatalf("parsed count = %d, want 1", len(parsed))
+	}
+	pm := parsed[0]
+	if stake := pm.Raw.EffectiveStakeFLOP(); stake < 34999 || stake > 35001 {
+		t.Fatalf("EffectiveStakeFLOP = %v, want ~35000 FLOP", stake)
+	}
+	g := EvaluateHardGates(pm, nil, 0)
+	if !g.Eligible || g.WashFlagged {
+		t.Fatalf("expected live-format miner to pass gates, got %+v", g)
+	}
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	payload := BuildLeaderboardPayload(parsed, map[string]GateResult{pm.PubkeyHex: g}, SeasonTotals{
+		PassiveByPubkey: map[string]int64{pm.PubkeyHex: 5 * PointsMicroPerPoint},
+	}, nil, now, now.Add(time.Minute))
+	if len(payload.Miners) != 1 {
+		t.Fatalf("payload miners = %d, want 1", len(payload.Miners))
+	}
+	m := payload.Miners[0]
+	if m.EstimatedVRAMGB != 24 {
+		t.Fatalf("EstimatedVRAMGB = %d, want 24", m.EstimatedVRAMGB)
+	}
+	if m.EstimatedTokS <= 0 || !m.SpeedEstimated {
+		t.Fatalf("expected estimated tok/s with SpeedEstimated=true, got (%v, %v)", m.EstimatedTokS, m.SpeedEstimated)
+	}
+	if m.SettledGN != 20360716 {
+		t.Fatalf("SettledGN = %v, want 20360716", m.SettledGN)
+	}
+	if m.LatencyMs != 551 {
+		t.Fatalf("LatencyMs = %v, want 551", m.LatencyMs)
+	}
+}

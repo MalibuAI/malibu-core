@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -155,5 +156,18 @@ func TestCoordinatorRetryPassesThroughOtherHostsAndResponses(t *testing.T) {
 	}
 	if sleeps.Load() != 0 {
 		t.Fatalf("non-coordinator host was retried %d times", sleeps.Load())
+	}
+}
+
+func TestCoordinatorRetryClassifiesServerClosedIdleAsBroken(t *testing.T) {
+	// net/http's unexported errServerClosedIdle: ambiguous, like EOF.
+	idle := errors.New("http: server closed idle connection")
+	closeReq, _ := http.NewRequest(http.MethodPost, "http://coord/internal/routed-billing/close", nil)
+	admitReq, _ := http.NewRequest(http.MethodPost, "http://coord/internal/routed-billing/admit", nil)
+	if !coordinatorRetryable(closeReq, idle) {
+		t.Fatal("idempotent close not retried after the server closed an idle connection")
+	}
+	if coordinatorRetryable(admitReq, idle) {
+		t.Fatal("admit retried after an ambiguous idle-connection close")
 	}
 }

@@ -12,7 +12,8 @@ import (
 )
 
 // coordinatorRetryBudget bounds how long one coordinator call may spend
-// retrying transport failures. It covers a fast coordinator restart (the
+// waiting between retries of transport failures (an attempt that starts
+// inside the budget may still take up to the connect timeout). It covers a fast coordinator restart (the
 // zero-downtime deploy restarts the coordinator in place while gateway
 // streams stay up) without turning a real outage into a long hang.
 const coordinatorRetryBudget = 3 * time.Second
@@ -102,6 +103,9 @@ func (t *coordinatorRetryTransport) RoundTrip(req *http.Request) (*http.Response
 			next.Body = body
 		}
 		if !t.sleep(req.Context().Done(), backoff) {
+			if next.Body != nil {
+				_ = next.Body.Close()
+			}
 			return resp, err
 		}
 		current = next
@@ -126,7 +130,14 @@ func coordinatorRetryable(req *http.Request, err error) bool {
 }
 
 // coordinatorNeverConnected reports a failure before any byte of the request
-// could reach the coordinator.
+// could reach the coordinator on THIS attempt. One caveat: net/http may itself
+// re-send a request it considers replayable (GET, or a POST carrying an
+// Idempotency-Key, which buyer chat completions forward) after a first send on
+// a reused connection; if that internal re-dial fails we see a dial error and
+// send again. That is safe only because such requests are idempotent at the
+// coordinator (GET, or Idempotency-Key dedupe). Routed-billing admit carries
+// no Idempotency-Key, so net/http never re-sends it and this classification
+// holds for it.
 func coordinatorNeverConnected(err error) bool {
 	var opErr *net.OpError
 	if errors.As(err, &opErr) && opErr.Op == "dial" {
@@ -136,8 +147,12 @@ func coordinatorNeverConnected(err error) bool {
 }
 
 // coordinatorConnectionBroken reports a connection lost before a response:
-// the request may or may not have been processed.
+// the request may or may not have been processed. net/http reports a
+// keep-alive connection the server closed while the request was being
+// assigned to it as an unexported, unwrapped "server closed idle connection"
+// error; it is just as ambiguous, so it is classified here by its text.
 func coordinatorConnectionBroken(err error) bool {
 	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
-		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE)
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) ||
+		strings.Contains(err.Error(), "server closed idle connection")
 }

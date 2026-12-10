@@ -65,6 +65,10 @@ func main() {
 		}
 		journalDir = dir
 		defer func() { _ = lock.Unlock() }()
+		// The orphan cutoff starts once this process owns its instance: a
+		// same-instance predecessor may have admitted rows while this one
+		// waited for the lock.
+		bootedAt = time.Now().UTC()
 	}
 
 	store, err := sqlite.Open(ctx, cfg.Storage.DBPath)
@@ -180,7 +184,7 @@ func main() {
 		journalBase:    cfg.SettlementJournalDir(),
 		recoverJournal: cfg.Settlement.JournalEnabled,
 		limit:          cfg.Settlement.JournalRecoveryBatchLimit,
-		timeout:        settlementJournalRecoveryTimeout,
+		timeout:        peerSweepTimeout,
 		openJournal:    func(dir string) (*journal.Journal, error) { return openSettlementJournalAt(cfg, dir) },
 		recoverer:      gatewayRouter,
 		releaser:       store,
@@ -225,6 +229,10 @@ func main() {
 	}()
 
 	waitForShutdownSignal(ctx, stop)
+	// A SIGHUP (router snapshot reload) reaching a draining process must not
+	// kill it: the reload loop has stopped, and SIGHUP's default action
+	// would cut every live stream.
+	signal.Ignore(syscall.SIGHUP)
 	gatewayRouter.StopBackgroundLoops()
 	// Background loops have already stopped (they all watch ctx); only the
 	// HTTP drain remains, so live streams finish and settle.
@@ -254,10 +262,12 @@ func waitForShutdownSignal(ctx context.Context, stop context.CancelFunc) {
 func runRouterSnapshotSIGHUP(ctx context.Context, srv *router.Server) {
 	ch := make(chan os.Signal, 1)
 	signal.Notify(ch, syscall.SIGHUP)
-	defer signal.Stop(ch)
 	for {
 		select {
 		case <-ctx.Done():
+			// Not signal.Stop: that restores SIGHUP's default (terminate)
+			// for the rest of the shutdown drain.
+			signal.Ignore(syscall.SIGHUP)
 			return
 		case <-ch:
 			st, err := srv.ReloadRouterBackendSnapshot(false)

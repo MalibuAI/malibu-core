@@ -15,7 +15,13 @@
 // predate this package never took its lock, so for "" a free lock is NOT
 // proof of death: a peer additionally requires the retired marker
 // (MarkRetired), written by the deploy tooling only after the legacy unit
-// has stopped, and cleared by any legacy-mode process at startup.
+// has stopped, cleared by any legacy-mode process at startup, ignored once
+// the legacy journal is written after it (LegacyAdoptable), and consumed by
+// the first successful adoption, so a stale marker cannot license a later one.
+//
+// A gateway binary that predates this package must never run alongside a
+// color: its startup sweep is not owner-scoped and it never takes the lock.
+// Roll back by swapping colors, not by starting an older binary.
 package instance
 
 import (
@@ -156,6 +162,36 @@ func MarkRetired(dir string) error {
 func Retired(dir string) bool {
 	_, err := os.Stat(filepath.Join(dir, retiredFileName))
 	return err == nil
+}
+
+// LegacyAdoptable reports whether a peer may adopt the legacy instance in
+// dir: the retired marker is present AND no file in dir (a journal segment)
+// was modified after the marker was written. A pre-lock legacy binary never
+// clears the marker, so a write after it is evidence that a legacy process
+// is alive again and must not be adopted.
+func LegacyAdoptable(dir string) bool {
+	marker, err := os.Stat(filepath.Join(dir, retiredFileName))
+	if err != nil {
+		return false
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if name == retiredFileName || name == lockFileName || entry.IsDir() {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return false
+		}
+		if info.ModTime().After(marker.ModTime()) {
+			return false
+		}
+	}
+	return true
 }
 
 // ClearRetired removes the retired marker; a legacy-mode process calls it at

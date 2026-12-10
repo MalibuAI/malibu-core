@@ -76,6 +76,7 @@ const quotaReservationsTableDDL = `CREATE TABLE IF NOT EXISTS quota_reservations
 	input_token_upper_bound INTEGER NOT NULL DEFAULT 0 CHECK (input_token_upper_bound >= 0),
 	max_output_tokens INTEGER NOT NULL DEFAULT 0 CHECK (max_output_tokens >= 0),
 	funding_source TEXT NOT NULL DEFAULT 'quota' CHECK (funding_source IN ('quota', 'allowance')),
+	owner_instance TEXT NOT NULL DEFAULT '',
 	PRIMARY KEY (account_id, request_id)
 )`
 
@@ -506,6 +507,7 @@ CREATE TABLE IF NOT EXISTS concurrency_reservations (
 	expires_at TEXT NOT NULL,
 	created_at TEXT NOT NULL,
 	released_at TEXT NOT NULL DEFAULT '',
+	owner_instance TEXT NOT NULL DEFAULT '',
 	PRIMARY KEY (account_id, request_id)
 );
 

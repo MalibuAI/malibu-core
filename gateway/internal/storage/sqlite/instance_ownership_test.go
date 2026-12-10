@@ -3,6 +3,7 @@ package sqlite
 import (
 	"context"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -166,5 +167,35 @@ func TestOwnerInstanceMigrationIsIdempotentAndKeepsSchemaVersion(t *testing.T) {
 	}
 	if after != before || after > maxKnownSchemaVersion {
 		t.Fatalf("schema version before=%d after=%d max=%d: owner_instance must not bump it", before, after, maxKnownSchemaVersion)
+	}
+}
+
+func TestDeadPeerProbeUsesOwnerIndexes(t *testing.T) {
+	store := openInstanceStore(t, filepath.Join(t.TempDir(), "gateway.db"), "green")
+	for table, index := range map[string]string{
+		"quota_reservations":       "idx_quota_active_owner",
+		"concurrency_reservations": "idx_concurrency_active_owner",
+	} {
+		rows, err := store.db.Query(`EXPLAIN QUERY PLAN SELECT 1 FROM `+table+` WHERE status = 'active' AND owner_instance = ?`, "blue")
+		if err != nil {
+			t.Fatalf("explain %s: %v", table, err)
+		}
+		plan := ""
+		for rows.Next() {
+			var id, parent, notUsed int
+			var detail string
+			if err := rows.Scan(&id, &parent, &notUsed, &detail); err != nil {
+				t.Fatal(err)
+			}
+			plan += detail + "; "
+		}
+		rows.Close()
+		if !strings.Contains(plan, index) {
+			t.Fatalf("%s probe plan %q does not use %s (a full scan under the sweep)", table, plan, index)
+		}
+	}
+	// Nothing pending: no write transaction, nothing released.
+	if quota, concurrency, err := store.ReleaseInstanceReservations(context.Background(), "blue", fixedTime()); err != nil || quota != 0 || concurrency != 0 {
+		t.Fatalf("empty release quota=%d concurrency=%d err=%v", quota, concurrency, err)
 	}
 }

@@ -28,12 +28,19 @@ const (
 
 // maxShutdownDrain caps the SIGTERM HTTP drain. The blue/green units give the
 // old color this long to finish streams after traffic has moved; their
-// TimeoutStopSec must exceed it (TestColorUnitsOutlastTheMaxShutdownDrain).
+// systemd TimeoutStopSec must exceed it.
 const maxShutdownDrain = 360 * time.Second
 
 // instanceLockWait bounds how long a starting process waits for its own
-// instance lock: a peer's dead-instance sweep may hold it for a moment.
-var instanceLockWait = 15 * time.Second
+// instance lock: a peer's dead-instance sweep may hold it for up to
+// peerSweepTimeout.
+var instanceLockWait = 45 * time.Second
+
+// peerSweepTimeout bounds one dead-peer adoption, and therefore how long a
+// sweep holds a peer's lock. It must stay well below instanceLockWait so a
+// peer restarting mid-sweep waits for the sweep instead of exiting as
+// "already running" (TestPeerSweepHoldsLockShorterThanStartupWait).
+const peerSweepTimeout = 20 * time.Second
 
 type runtimeOptions struct {
 	// Listen overrides cfg.Address() when non-empty.
@@ -56,6 +63,9 @@ func resolveRuntimeOptions(listenFlag, instanceFlag, drainFlag string, getenv fu
 		Instance:      pick(instanceFlag, envInstance),
 		ShutdownDrain: gracefulShutdownTimeout,
 	}
+	if err := instance.Validate(opts.Instance); err != nil {
+		return runtimeOptions{}, err
+	}
 	if opts.Listen != "" {
 		host, port, err := net.SplitHostPort(opts.Listen)
 		if err != nil {
@@ -65,12 +75,14 @@ func resolveRuntimeOptions(listenFlag, instanceFlag, drainFlag string, getenv fu
 		if err != nil || n < 1 || n > 65535 {
 			return runtimeOptions{}, fmt.Errorf("listen address %q: port must be 1-65535", opts.Listen)
 		}
-		if host != "" && net.ParseIP(host) == nil && host != "localhost" {
+		ip := net.ParseIP(host)
+		if host != "localhost" && ip == nil {
+			// Also rejects an empty host, which would bind every interface.
 			return runtimeOptions{}, fmt.Errorf("listen address %q: host must be an IP literal or localhost", opts.Listen)
 		}
-	}
-	if err := instance.Validate(opts.Instance); err != nil {
-		return runtimeOptions{}, err
+		if opts.Instance != instance.Legacy && host != "localhost" && !ip.IsLoopback() {
+			return runtimeOptions{}, fmt.Errorf("listen address %q: a blue/green instance must bind a loopback address behind the stable proxy", opts.Listen)
+		}
 	}
 	if raw := pick(drainFlag, envShutdownDrain); raw != "" {
 		secs, err := strconv.Atoi(raw)
@@ -153,7 +165,7 @@ func (p peerSweeper) sweepPeer(ctx context.Context, peer string) {
 	if info, err := os.Stat(dir); err != nil || !info.IsDir() {
 		return // that instance never ran on this host
 	}
-	if peer == instance.Legacy && !instance.Retired(dir) {
+	if peer == instance.Legacy && !instance.LegacyAdoptable(dir) {
 		return
 	}
 	lock, err := instance.TryLock(dir)
@@ -165,8 +177,8 @@ func (p peerSweeper) sweepPeer(ctx context.Context, peer string) {
 	}
 	defer func() { _ = lock.Unlock() }()
 	// Re-check under the lock: a legacy process may have started (and
-	// cleared the marker) between the probe and the lock.
-	if peer == instance.Legacy && !instance.Retired(dir) {
+	// cleared the marker, or written its journal) between the probe and the lock.
+	if peer == instance.Legacy && !instance.LegacyAdoptable(dir) {
 		return
 	}
 
@@ -209,6 +221,15 @@ func (p peerSweeper) sweepPeer(ctx context.Context, peer string) {
 	if quota > 0 || concurrency > 0 {
 		slog.Info("gateway dead peer reservations released",
 			"peer", instance.Label(peer), "quota_reservations", quota, "concurrency_reservations", concurrency)
+	}
+	if peer == instance.Legacy {
+		// Adoption complete: consume the marker so it can never license a
+		// later adoption of a legacy process started after this point.
+		if err := instance.ClearRetired(dir); err != nil {
+			slog.Warn("gateway legacy retired marker clear failed", "error", err)
+		} else {
+			slog.Info("gateway retired legacy instance adopted; marker consumed")
+		}
 	}
 }
 

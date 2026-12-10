@@ -49,7 +49,18 @@ func TestResolveRuntimeOptions(t *testing.T) {
 		t.Fatalf("flag precedence opts=%+v err=%v", opts, err)
 	}
 
+	// Legacy mode may bind a non-loopback address (as gateway.yaml may).
+	if _, err := resolveRuntimeOptions("0.0.0.0:9443", "", "", envMap(nil)); err != nil {
+		t.Fatalf("legacy 0.0.0.0: %v", err)
+	}
+	if _, err := resolveRuntimeOptions("localhost:19443", "green", "", envMap(nil)); err != nil {
+		t.Fatalf("green localhost: %v", err)
+	}
 	for _, bad := range []struct{ listen, inst, drain string }{
+		{":19443", "", ""},
+		{":19443", "blue", ""},
+		{"0.0.0.0:19443", "blue", ""},
+		{"10.0.0.5:19443", "green", ""},
 		{"19443", "", ""},
 		{"127.0.0.1:0", "", ""},
 		{"127.0.0.1:70000", "", ""},
@@ -191,6 +202,50 @@ func TestPeerSweepAdoptsOnlyProvablyDeadPeers(t *testing.T) {
 	sweeper.sweepDeadPeers(context.Background())
 	if len(rel.owners) != 2 || rel.owners[0] != "" || rel.owners[1] != "blue" {
 		t.Fatalf("owners after legacy retirement=%q want [\"\" blue]", rel.owners)
+	}
+	// The adoption consumed the marker: a legacy process started later is
+	// never adopted on a stale mark.
+	if instance.Retired(base) {
+		t.Fatal("retired marker not consumed by the legacy adoption")
+	}
+	rec.calls, rel.owners = nil, nil
+	sweeper.sweepDeadPeers(context.Background())
+	for _, owner := range rel.owners {
+		if owner == "" {
+			t.Fatal("legacy adopted again without a fresh marker")
+		}
+	}
+}
+
+func TestPeerSweepHoldsLockShorterThanStartupWait(t *testing.T) {
+	// A peer restarting while this process sweeps it must wait the sweep
+	// out, not exit as "already running".
+	if peerSweepTimeout*2 > instanceLockWait {
+		t.Fatalf("peerSweepTimeout=%s must be at most half of instanceLockWait=%s", peerSweepTimeout, instanceLockWait)
+	}
+}
+
+func TestPeerSweepRefusesLegacyJournalWrittenAfterMarker(t *testing.T) {
+	cfg := testJournalConfig(t)
+	base := cfg.SettlementJournalDir()
+	if err := os.MkdirAll(base, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := instance.MarkRetired(base); err != nil {
+		t.Fatal(err)
+	}
+	segment := filepath.Join(base, "segment-1-1.jsonl")
+	if err := os.WriteFile(segment, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	future := time.Now().Add(time.Minute)
+	if err := os.Chtimes(segment, future, future); err != nil {
+		t.Fatal(err)
+	}
+	rec, rel := &fakePeerRecoverer{}, &fakePeerReleaser{}
+	newTestSweeper(cfg, "green", rec, rel).sweepDeadPeers(context.Background())
+	if len(rec.calls) != 0 || len(rel.owners) != 0 {
+		t.Fatalf("adopted a legacy instance that wrote after retirement: %v %v", rec.calls, rel.owners)
 	}
 }
 

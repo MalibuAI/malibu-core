@@ -152,8 +152,10 @@ func (s *Store) Ping(ctx context.Context) error {
 // Unversioned additive columns (deliberately no bump):
 //   - quota_reservations.owner_instance / concurrency_reservations.owner_instance
 //     (blue/green gateway ownership, instance_ownership.go). An older gateway
-//     writes ” (legacy-owned) through the DEFAULT, which this binary handles,
-//     so old and new binaries may share the database during a swap.
+//     writes the empty string (legacy-owned) through the DEFAULT, which this
+//     binary handles, so a binary rollback needs no database restore. An older
+//     binary must still never RUN alongside a blue/green color: its startup
+//     sweep is not owner-scoped and would expire the color's live rows.
 //
 // At Open time the store reads the current applied version; if it
 // exceeds this constant the binary is older than the DB and refuses

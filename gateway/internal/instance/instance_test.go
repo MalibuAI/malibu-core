@@ -83,3 +83,35 @@ func TestRetiredMarker(t *testing.T) {
 		t.Fatalf("ClearRetired on missing marker: %v", err)
 	}
 }
+
+func TestLegacyAdoptableRefusesAJournalWrittenAfterTheMarker(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "settlement-journal")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	segment := filepath.Join(dir, "segment-1-1.jsonl")
+	if err := os.WriteFile(segment, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	past := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(segment, past, past); err != nil {
+		t.Fatal(err)
+	}
+	if LegacyAdoptable(dir) {
+		t.Fatal("adoptable without a marker")
+	}
+	if err := MarkRetired(dir); err != nil {
+		t.Fatal(err)
+	}
+	if !LegacyAdoptable(dir) {
+		t.Fatal("a retired legacy instance with an older journal must be adoptable")
+	}
+	// A pre-lock legacy binary started after retirement writes its journal.
+	future := time.Now().Add(time.Minute)
+	if err := os.Chtimes(segment, future, future); err != nil {
+		t.Fatal(err)
+	}
+	if LegacyAdoptable(dir) {
+		t.Fatal("a journal written after the marker means a live legacy writer; must not adopt")
+	}
+}

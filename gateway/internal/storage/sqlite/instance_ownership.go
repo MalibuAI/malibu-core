@@ -26,7 +26,10 @@ import (
 // UNVERSIONED on purpose: an older gateway sharing or rolling back onto this
 // database writes "" rows, which this binary treats as legacy-owned, so there
 // is no data hazard that would justify maxKnownSchemaVersion refusing it, and
-// refusing it would break both the blue/green overlap and binary rollback.
+// refusing it would break binary rollback and the one-time legacy-to-color
+// cutover (where the color starts while the legacy gateway still drains).
+// An older binary must never START while a color runs: its own startup sweep
+// is not owner-scoped.
 
 // ValidateInstanceName reports whether name is a known gateway instance
 // (internal/instance owns the set). The empty name is the legacy gateway.
@@ -45,7 +48,27 @@ func (s *Store) SetOwnerInstance(name string) error {
 // OwnerInstance returns the instance stamped on reservations this store admits.
 func (s *Store) OwnerInstance() string { return s.ownerInstance }
 
+// ensureReservationOwnerInstanceColumns adds owner_instance to databases
+// created before it was part of the table DDL (migrate.go owns the column
+// definition; this is only the upgrade path), then the partial indexes that
+// keep the per-sweep dead-peer probe off a full scan of these ever-growing
+// tables.
 func (s *Store) ensureReservationOwnerInstanceColumns(ctx context.Context) error {
+	if err := s.addReservationOwnerInstanceColumns(ctx); err != nil {
+		return err
+	}
+	for _, ddl := range []string{
+		`CREATE INDEX IF NOT EXISTS idx_quota_active_owner ON quota_reservations(owner_instance) WHERE status = 'active'`,
+		`CREATE INDEX IF NOT EXISTS idx_concurrency_active_owner ON concurrency_reservations(owner_instance) WHERE status = 'active'`,
+	} {
+		if _, err := s.db.ExecContext(ctx, ddl); err != nil {
+			return fmt.Errorf("create owner_instance index: %w", err)
+		}
+	}
+	return nil
+}
+
+func (s *Store) addReservationOwnerInstanceColumns(ctx context.Context) error {
 	for _, table := range []string{"quota_reservations", "concurrency_reservations"} {
 		found, err := s.tableHasColumn(ctx, table, "owner_instance")
 		if err != nil {
@@ -104,6 +127,19 @@ func (s *Store) ReleaseInstanceReservations(ctx context.Context, owner string, n
 	}
 	if now.IsZero() {
 		now = time.Now().UTC()
+	}
+	// The sweeper calls this every recovery interval for every dead peer, and
+	// a dead peer usually has nothing left. Probe on the partial indexes
+	// first so the common case never takes the write lock.
+	var pending int
+	if err := s.db.QueryRowContext(ctx, `
+		SELECT EXISTS (SELECT 1 FROM quota_reservations WHERE status = 'active' AND owner_instance = ?)
+		    OR EXISTS (SELECT 1 FROM concurrency_reservations WHERE status = 'active' AND owner_instance = ?)`,
+		owner, owner).Scan(&pending); err != nil {
+		return 0, 0, err
+	}
+	if pending == 0 {
+		return 0, 0, nil
 	}
 	tx, err := s.beginImmediate(ctx)
 	if err != nil {

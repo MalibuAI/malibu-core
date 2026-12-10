@@ -180,24 +180,6 @@ func TestPinnedIntelRootFingerprint(t *testing.T) {
 	}
 }
 
-// realQuoteBundle builds a bundle around a real quote. The real quote's
-// report_data cannot be reproduced from synthetic keys, so key binding is
-// expected to fail while DCAP checks are exercised.
-func realQuoteBundle(t *testing.T) AttestationBundle {
-	raw := loadQuote(t, "tdx_v5_quote.dat.hex")
-	res, err := VerifyDCAPQuote(raw, dcapTestNow)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return AttestationBundle{
-		ReportDataHex: hex.EncodeToString(res.ReportData[:]),
-		Boundary:      "tee",
-		RAMOnlyKey:    true,
-		Attested:      true,
-		QuoteHex:      hex.EncodeToString(raw),
-	}
-}
-
 func checkByName(res Result, name string) (CheckResult, bool) {
 	for _, c := range res.Checks {
 		if c.Name == name {
@@ -208,11 +190,11 @@ func checkByName(res Result, name string) (CheckResult, bool) {
 }
 
 func TestVerifyReportsDCAPAndMeasurementPins(t *testing.T) {
-	bundle := realQuoteBundle(t)
-	dcap, _ := VerifyDCAPQuote(loadQuote(t, "tdx_v5_quote.dat.hex"), dcapTestNow)
-	m := dcap.Measurements
+	withSyntheticRoot(t)
+	keys, bundle, raw := syntheticBundle(t, "good.dat.hex")
+	m := syntheticMeasurements(t, raw)
 
-	res := Verify([]byte("keys"), bundle, VerifyOptions{
+	res := Verify(keys, bundle, VerifyOptions{
 		RequireAttested: true,
 		ExpectedMRTD:    m.MRTD,
 		ExpectedRTMR:    [4]string{m.RTMR0, "", m.RTMR2, strings.ToUpper(m.RTMR3)},
@@ -226,18 +208,18 @@ func TestVerifyReportsDCAPAndMeasurementPins(t *testing.T) {
 			t.Fatalf("check %s = %+v (present=%v)", name, c, ok)
 		}
 	}
-	if res.Valid {
-		t.Fatal("synthetic keys cannot match a real quote's report_data; result must be INVALID")
+	if res.Status != StatusPartial {
+		t.Fatalf("status %s, want PARTIAL: %+v", res.Status, res.Checks)
 	}
 
 	// Wrong pin fails.
 	wrong := strings.Repeat("00", tdxMeasurementSize)
-	res = Verify([]byte("keys"), bundle, VerifyOptions{ExpectedRTMR: [4]string{"", wrong}, Now: dcapTestNow})
+	res = Verify(keys, bundle, VerifyOptions{ExpectedRTMR: [4]string{"", wrong}, Now: dcapTestNow})
 	if c, _ := checkByName(res, "expected_rtmr1"); c.Passed {
 		t.Fatal("wrong RTMR1 pin passed")
 	}
 	// Malformed pin fails.
-	res = Verify([]byte("keys"), bundle, VerifyOptions{ExpectedMRTD: "abcd", Now: dcapTestNow})
+	res = Verify(keys, bundle, VerifyOptions{ExpectedMRTD: "abcd", Now: dcapTestNow})
 	if c, _ := checkByName(res, "expected_mrtd"); c.Passed {
 		t.Fatal("malformed MRTD pin passed")
 	}
@@ -361,30 +343,21 @@ func TestVerifyDCAPQuoteReportsTDPolicyFields(t *testing.T) {
 }
 
 func TestCodeIdentityPinnedRequiresMRTDAndAllRTMRs(t *testing.T) {
-	raw := loadQuote(t, "tdx_v5_quote.dat.hex")
-	dcap, err := VerifyDCAPQuote(raw, dcapTestNow)
-	if err != nil {
-		t.Fatal(err)
-	}
-	m := dcap.Measurements
-	bundle := AttestationBundle{
-		ReportDataHex: hex.EncodeToString(dcap.ReportData[:]),
-		Boundary:      "tee",
-		Attested:      true,
-		QuoteHex:      hex.EncodeToString(raw),
-	}
+	withSyntheticRoot(t)
+	keys, bundle, raw := syntheticBundle(t, "good.dat.hex")
+	m := syntheticMeasurements(t, raw)
 	all := VerifyOptions{ExpectedMRTD: m.MRTD, ExpectedRTMR: [4]string{m.RTMR0, m.RTMR1, m.RTMR2, m.RTMR3}, ExpectedMRConfigID: m.MRConfigID, Now: dcapTestNow}
-	if res := Verify([]byte("k"), bundle, all); !res.CodeIdentityPinned {
+	if res := Verify(keys, bundle, all); !res.CodeIdentityPinned {
 		t.Fatalf("all code pins matched but CodeIdentityPinned=false: %+v", res.Checks)
 	}
 	partial := all
 	partial.ExpectedRTMR[3] = ""
-	if res := Verify([]byte("k"), bundle, partial); res.CodeIdentityPinned {
+	if res := Verify(keys, bundle, partial); res.CodeIdentityPinned {
 		t.Fatal("CodeIdentityPinned without an RTMR3 pin")
 	}
 	wrong := all
 	wrong.ExpectedMROwner = strings.Repeat("11", tdxMeasurementSize)
-	if c, _ := checkByName(Verify([]byte("k"), bundle, wrong), "expected_mrowner"); c.Passed {
+	if c, _ := checkByName(Verify(keys, bundle, wrong), "expected_mrowner"); c.Passed {
 		t.Fatal("wrong MROWNER pin passed")
 	}
 }
@@ -591,6 +564,72 @@ func TestVerifyReplayedQuoteDoesNotVouchForForeignKey(t *testing.T) {
 			t.Fatalf("%s: %+v", name, c)
 		}
 	}
+
+	// The whole genuine bundle copied unchanged (its report_data_hex matches the
+	// quote) and served next to other keys, with or without their real hash.
+	for _, keysSHA := range []string{"", hex.EncodeToString(sum[:])} {
+		copied := AttestationBundle{
+			OHTTPKeysSHA256: keysSHA, ReportDataHex: hex.EncodeToString(genuine.ReportData[:]),
+			Boundary: "tee", Attested: true, RAMOnlyKey: true, QuoteHex: hex.EncodeToString(raw),
+		}
+		if keysSHA == "" {
+			copied.OHTTPKeysSHA256 = hex.EncodeToString(genuine.ReportData[:32])
+		}
+		res := Verify(keys, copied, VerifyOptions{
+			RequireAttested: true, RequireRAMOnlyKey: true, Now: dcapTestNow,
+			ExpectedMRTD: m.MRTD, ExpectedRTMR: [4]string{m.RTMR0, m.RTMR1, m.RTMR2, m.RTMR3},
+		})
+		if res.Status != StatusInvalid || res.QuoteSignatureVerified || res.CodeIdentityPinned || res.TDXMeasurements != nil || res.PCKRootSHA256 != "" || res.TCBStatus != "" {
+			t.Fatalf("copied bundle vouched for a foreign key: %+v", res)
+		}
+		for _, name := range []string{"report_data_keys_binding", "expected_mrtd", "expected_rtmr0", "expected_rtmr3"} {
+			if c, ok := checkByName(res, name); !ok || c.Passed {
+				t.Fatalf("copied bundle %s: %+v", name, c)
+			}
+		}
+	}
+}
+
+func TestFetchBytesHeaderRules(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		hdr  http.Header
+		ok   bool
+	}{
+		{"plain", http.Header{"Content-Type": {"application/json"}}, true},
+		{"case and params", http.Header{"Content-Type": {" Application/JSON ; charset"}}, true},
+		{"identity encoding", http.Header{"Content-Type": {"application/json"}, "Content-Encoding": {"identity"}}, true},
+		{"two values", http.Header{"Content-Type": {"application/json", "application/json"}}, false},
+		{"non-ascii fold", http.Header{"Content-Type": {"appl\u0130cation/json"}}, false},
+		{"deflate", http.Header{"Content-Type": {"application/json"}, "Content-Encoding": {"deflate"}}, false},
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			for k, v := range tc.hdr {
+				w.Header()[k] = v
+			}
+			_, _ = w.Write([]byte("{}"))
+		}))
+		_, err := fetchBytes(context.Background(), srv.Client(), srv.URL, "application/json", maxResponseBytes)
+		srv.Close()
+		if (err == nil) != tc.ok {
+			t.Fatalf("%s: err=%v", tc.name, err)
+		}
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/ohttp-keys")
+		_, _ = w.Write(make([]byte, maxKeysBytes+1))
+	}))
+	defer srv.Close()
+	if _, err := fetchBytes(context.Background(), srv.Client(), srv.URL, "application/ohttp-keys", maxKeysBytes); err == nil {
+		t.Fatal("keys over 64 KiB accepted")
+	}
+}
+
+func TestBundleFieldsLowercaseASCIIOnly(t *testing.T) {
+	res := Verify([]byte("k"), AttestationBundle{Boundary: "TEE\u03a3", ConfinementHash: "\u0130A"}, VerifyOptions{})
+	if res.Boundary != "tee\u03a3" || res.ConfinementHash != "\u0130a" {
+		t.Fatalf("boundary=%q confinement=%q", res.Boundary, res.ConfinementHash)
+	}
 }
 
 func TestFetchAndVerifyMalformedBundleIsInvalid(t *testing.T) {
@@ -614,4 +653,17 @@ func TestFetchAndVerifyMalformedBundleIsInvalid(t *testing.T) {
 			t.Fatalf("%q: %+v", body, res)
 		}
 	}
+}
+
+func syntheticMeasurements(t *testing.T, raw []byte) TDXMeasurements {
+	t.Helper()
+	root, err := parsePCKCert(readFixture(t, "synthetic/test_root.der.hex"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := verifyDCAPQuoteWithRoot(raw, root, dcapTestNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return d.Measurements
 }

@@ -50,6 +50,7 @@ const (
 	tdxV5BodyTypeTD15        = 3
 	tdxV5BodySizeTD15        = 648
 	maxResponseBytes         = 1 << 20
+	maxKeysBytes             = 64 << 10 // same caps as the web relay
 )
 
 // AttestationBundle mirrors ehbp.TDXAttestationBundle returned by GET /v1/ehbp/attestation.
@@ -169,10 +170,10 @@ func Verify(ohttpKeys []byte, bundle AttestationBundle, opts VerifyOptions) Resu
 	res := Result{
 		QuoteSignatureVerified: false,
 		KeyID:                  bundle.KeyID,
-		ConfinementHash:        strings.ToLower(trimASCII(bundle.ConfinementHash)),
-		ModelWeightRootHash:    strings.ToLower(trimASCII(bundle.ModelWeightRootHash)),
-		BinaryZDRProofSHA256:   strings.ToLower(trimASCII(bundle.BinaryZDRProofSHA256)),
-		Boundary:               strings.ToLower(trimASCII(bundle.Boundary)),
+		ConfinementHash:        asciiLower(trimASCII(bundle.ConfinementHash)),
+		ModelWeightRootHash:    asciiLower(trimASCII(bundle.ModelWeightRootHash)),
+		BinaryZDRProofSHA256:   asciiLower(trimASCII(bundle.BinaryZDRProofSHA256)),
+		Boundary:               asciiLower(trimASCII(bundle.Boundary)),
 		RAMOnlyKey:             bundle.RAMOnlyKey,
 		Attested:               bundle.Attested,
 	}
@@ -242,7 +243,7 @@ func Verify(ohttpKeys []byte, bundle AttestationBundle, opts VerifyOptions) Resu
 				} else if subtle.ConstantTimeCompare(wantBytes, rdBytes[32:]) != 1 {
 					fail("expected_confinement_hash", "report_data[32:64] does not match expected confinement hash")
 				} else {
-					pass("expected_confinement_hash", strings.ToLower(wantConf))
+					pass("expected_confinement_hash", asciiLower(wantConf))
 				}
 			}
 
@@ -287,7 +288,7 @@ func Verify(ohttpKeys []byte, bundle AttestationBundle, opts VerifyOptions) Resu
 		} else if gErr != nil || len(gotBytes) != 32 || subtle.ConstantTimeCompare(wantBytes, gotBytes) != 1 {
 			fail("expected_weight_root_hash", "bundle model_weight_root_hash does not match expected dm-verity root hash")
 		} else {
-			pass("expected_weight_root_hash", strings.ToLower(wantWeight))
+			pass("expected_weight_root_hash", asciiLower(wantWeight))
 		}
 	}
 
@@ -300,7 +301,7 @@ func Verify(ohttpKeys []byte, bundle AttestationBundle, opts VerifyOptions) Resu
 		} else if gErr != nil || len(gotBytes) != 32 || subtle.ConstantTimeCompare(wantBytes, gotBytes) != 1 {
 			fail("expected_binary_zdr_proof", "bundle binary_zdr_proof_sha256 does not match expected binary ZDR proof digest")
 		} else {
-			pass("expected_binary_zdr_proof", strings.ToLower(wantProof))
+			pass("expected_binary_zdr_proof", asciiLower(wantProof))
 		}
 	}
 
@@ -362,11 +363,11 @@ func FetchAndVerify(ctx context.Context, client *http.Client, baseURL string, op
 	}
 
 	base := strings.TrimRight(parsed.String(), "/")
-	keysBytes, err := fetchBytes(ctx, &safeClient, base+KeysPath, "application/ohttp-keys")
+	keysBytes, err := fetchBytes(ctx, &safeClient, base+KeysPath, "application/ohttp-keys", maxKeysBytes)
 	if err != nil {
 		return Result{}, fmt.Errorf("fetch %s: %w", KeysPath, err)
 	}
-	attBytes, err := fetchBytes(ctx, &safeClient, base+AttestationPath, "application/json")
+	attBytes, err := fetchBytes(ctx, &safeClient, base+AttestationPath, "application/json", maxResponseBytes)
 	if err != nil {
 		return Result{}, fmt.Errorf("fetch %s: %w", AttestationPath, err)
 	}
@@ -377,11 +378,15 @@ func FetchAndVerify(ctx context.Context, client *http.Client, baseURL string, op
 	return Verify(keysBytes, bundle, opts), nil
 }
 
-func fetchBytes(ctx context.Context, client *http.Client, targetURL, expectedMediaType string) ([]byte, error) {
+// fetchBytes applies the same rules as the web relay (api/tee-attestation.js
+// in MalibuAI/malibu), so both verify the same bytes or both refuse.
+func fetchBytes(ctx context.Context, client *http.Client, targetURL, expectedMediaType string, maxBytes int) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
 		return nil, err
 	}
+	// Ask for the body as served: no transparent decompression on either side.
+	req.Header.Set("Accept-Encoding", "identity")
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
@@ -390,21 +395,26 @@ func fetchBytes(ctx context.Context, client *http.Client, targetURL, expectedMed
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("unexpected HTTP status %d", resp.StatusCode)
 	}
+	if ce := resp.Header.Values("Content-Encoding"); len(ce) > 0 && !(len(ce) == 1 && asciiLower(trimASCII(ce[0])) == "identity") {
+		return nil, fmt.Errorf("unexpected Content-Encoding %q", strings.Join(ce, ", "))
+	}
 	if expectedMediaType != "" {
-		// Same rule as the web relay: the media type before any parameters,
-		// trimmed and compared case-insensitively.
-		ct := resp.Header.Get("Content-Type")
+		// The media type before any parameters, ASCII-trimmed and compared
+		// ASCII case-insensitively. Exactly one value, ASCII only (fetch()
+		// joins repeated headers and reads bytes as latin1).
+		values := resp.Header.Values("Content-Type")
+		ct := strings.Join(values, ", ")
 		mediaType, _, _ := strings.Cut(ct, ";")
-		if strings.ToLower(trimASCII(mediaType)) != expectedMediaType {
+		if len(values) != 1 || !isASCII(ct) || asciiLower(trimASCII(mediaType)) != expectedMediaType {
 			return nil, fmt.Errorf("unexpected Content-Type %q (want %s)", ct, expectedMediaType)
 		}
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
+	data, err := io.ReadAll(io.LimitReader(resp.Body, int64(maxBytes)+1))
 	if err != nil {
 		return nil, err
 	}
-	if len(data) > maxResponseBytes {
-		return nil, errors.New("response exceeds 1 MiB limit")
+	if len(data) > maxBytes {
+		return nil, fmt.Errorf("response exceeds %d byte limit", maxBytes)
 	}
 	return data, nil
 }
@@ -483,4 +493,25 @@ func bundleFormatResult(err error) Result {
 		Checks:  []CheckResult{{Name: "bundle_format", Passed: false, Detail: err.Error()}},
 		Reasons: []string{err.Error()},
 	}
+}
+
+// asciiLower lowercases ASCII letters only, as the JavaScript verifier does,
+// so non-ASCII text is reported identically by both.
+func asciiLower(s string) string {
+	b := []byte(s)
+	for i, c := range b {
+		if 'A' <= c && c <= 'Z' {
+			b[i] = c + ('a' - 'A')
+		}
+	}
+	return string(b)
+}
+
+func isASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
 }

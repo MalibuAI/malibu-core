@@ -110,9 +110,11 @@ Intel SGX Root CA (DER SHA-256
 
 - **SPEC-054-R006**: A verifier MUST report `quote_signature_verified: true`
   (and report the quote's measurements, PCK root and `tcb_status`) only when
-  every check below passes and the quote's `report_data` equals the bundle's
-  `report_data_hex`, so a genuine quote replayed next to another key never
-  vouches for it. Checks run in this order and the first
+  every check below passes, the quote's `report_data` equals the bundle's
+  `report_data_hex`, and the bundle's key binding passes (`ohttp_keys_sha256`,
+  `report_data[0:32] == SHA256(served ohttp-keys)` and the confinement
+  binding), so a genuine quote, or a whole genuine bundle, replayed next to
+  another key never vouches for it. Checks run in this order and the first
   failure decides the stable error code, which both verifiers MUST report:
   1. `parse`: an Intel TDX v4 or v5 quote (at most 64 KiB; every length field
      at most 64 KiB; embedded PCK chain at most 32 KiB) with ECDSA-256-with-P-256
@@ -171,13 +173,16 @@ Intel SGX Root CA (DER SHA-256
   absent) MUST be `INVALID` with the single failed check `bundle_format`.
   Unpaired surrogate escapes in bundle strings read as U+FFFD. Bundle and pin
   strings are trimmed of ASCII whitespace (space, tab, CR, LF) only. A fetched
-  body's media type is the `Content-Type` value before any `;`, ASCII-trimmed
-  and lowercased.
+  body MUST have status 200, exactly one ASCII `Content-Type` whose value
+  before any `;`, ASCII-trimmed and ASCII-lowercased, is the expected media
+  type, and no `Content-Encoding` other than `identity`; key bodies are capped
+  at 64 KiB and attestation bodies at 1 MiB. Bundle fields are lowercased
+  ASCII-only.
 
   The EHBP key binding MUST be checked against the `report_data` of the
   DCAP-verified quote. Measurement pins (MRTD, RTMR0-3, MRCONFIGID, MROWNER,
   MROWNERCONFIG) MUST fail unless the quote is DCAP-verified and bound to the
-  bundle's key. When a quote is
+  served key as above. When a quote is
   checked (the bundle is attested, attestation is required, or a quote is
   present), verifiers MUST fail closed by default if DCAP verification fails;
   an explicit opt-out MAY record the failure as an advisory check. TCB level

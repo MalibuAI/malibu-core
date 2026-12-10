@@ -599,10 +599,11 @@ func verifyQuote(res *Result, quoteHex string, reportData []byte, opts VerifyOpt
 		fail("tdx_quote_report_data_binding", "TDX quote embedded report_data does not match report_data_hex")
 		return
 	}
-	if dcapErr == nil {
-		// Only a DCAP-verified quote bound to this bundle's key vouches for it:
-		// a genuine quote replayed next to another key must not report as
-		// verified, expose measurements, or satisfy measurement pins.
+	if dcapErr == nil && keyBindingPassed(res) {
+		// Only a DCAP-verified quote bound to the served key vouches for it: a
+		// genuine quote (or a whole genuine bundle) replayed next to another
+		// key must not report as verified, expose measurements, or satisfy
+		// measurement pins.
 		res.QuoteSignatureVerified = true
 		m := dcap.Measurements
 		res.TDXMeasurements = &m
@@ -610,7 +611,11 @@ func verifyQuote(res *Result, quoteHex string, reportData []byte, opts VerifyOpt
 		res.TCBStatus = TCBStatusNotEvaluated
 	}
 	detail := fmt.Sprintf("TDX v%d report_data binding matches", res.QuoteVersion)
-	if !res.QuoteSignatureVerified {
+	switch {
+	case res.QuoteSignatureVerified:
+	case dcapErr == nil:
+		detail += " (DCAP-verified quote, but not bound to the served key; it vouches for nothing)"
+	default:
 		detail += " (structural only; Intel DCAP signature not verified)"
 	}
 	pass("tdx_quote_report_data_binding", detail)
@@ -671,7 +676,7 @@ func checkMeasurementPins(res *Result, opts VerifyOptions, pass, fail func(name,
 			continue
 		}
 		if !res.QuoteSignatureVerified || res.TDXMeasurements == nil {
-			fail(p.name, "measurement pins require a DCAP-verified TDX quote bound to this key")
+			fail(p.name, "measurement pins require a DCAP-verified TDX quote bound to the served key")
 			continue
 		}
 		wantBytes, _ := hex.DecodeString(trimASCII(p.want))
@@ -681,10 +686,37 @@ func checkMeasurementPins(res *Result, opts VerifyOptions, pass, fail func(name,
 			continue
 		}
 		matched[p.name] = true
-		pass(p.name, strings.ToLower(trimASCII(p.want)))
+		pass(p.name, asciiLower(trimASCII(p.want)))
 	}
 	res.CodeIdentityPinned = res.QuoteSignatureVerified
 	for _, name := range codeIdentityPins {
 		res.CodeIdentityPinned = res.CodeIdentityPinned && matched[name]
 	}
+}
+
+// keyBindingChecks run before the quote is checked; all must pass, and
+// report_data_keys_binding must be present, for a quote to vouch for the key.
+var keyBindingChecks = map[string]bool{
+	"ohttp_keys_present":              true,
+	"ohttp_keys_sha256":               true,
+	"report_data_format":              true,
+	"report_data_keys_binding":        true,
+	"confinement_hash_format":         true,
+	"report_data_confinement_binding": true,
+}
+
+func keyBindingPassed(res *Result) bool {
+	bound := false
+	for _, c := range res.Checks {
+		if !keyBindingChecks[c.Name] {
+			continue
+		}
+		if !c.Passed {
+			return false
+		}
+		if c.Name == "report_data_keys_binding" {
+			bound = true
+		}
+	}
+	return bound
 }

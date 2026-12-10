@@ -17023,6 +17023,8 @@
       "state": "pending",
       "implementation": [
         "verify/internal/tee/dcap.go:VerifyDCAPQuote",
+        "verify/internal/tee/pckcert.go:parsePCKCert",
+        "verify/internal/tee/pckcert.go:parsePEMChain",
         "verify/internal/tee/dcap.go:verifyQuote",
         "verify/internal/cli/tee.go:runTEEWithClient"
       ],
@@ -17033,7 +17035,10 @@
         "verify/internal/cli/tee_test.go:TestRunTEEReturnsValidInvalidAndUsageExitCodes",
         "verify/internal/tee/dcap_test.go:TestDCAPFixtureSums",
         "verify/internal/tee/dcap_test.go:TestCodeIdentityPinnedRequiresMRTDAndAllRTMRs",
-        "verify/internal/tee/tee_test.go:TestVerifyRequireAttestedFalseAcceptsProxyBundleWithoutQuote"
+        "verify/internal/tee/tee_test.go:TestVerifyRequireAttestedFalseAcceptsProxyBundleWithoutQuote",
+        "verify/internal/tee/dcap_test.go:TestVerifyBundleVerdictsWithSignedQuote",
+        "verify/internal/tee/dcap_test.go:TestCheckBundleKeysRejectsCaseVariants",
+        "verify/internal/tee/dcap_diff_test.go:TestDCAPDifferentialCorpus"
       ],
       "journeys": [],
       "evidence": [],
@@ -17041,7 +17046,7 @@
         "verdict": "DECISION_REQUIRED",
         "owner": "@Augustas11",
         "issue": "https://github.com/Augustas11/macprovider/issues/2696",
-        "rationale": "Offline Intel DCAP verification (strict Intel PCK certificate profile to the pinned root, TD QE identity, attestation-key binding, quote signature, TD policy) and PARTIAL/VALID verdicts are implemented in the Go verifier and, with the same shared vector manifest, in the MalibuAI/malibu web verifier (src/tdx-dcap-core.mjs). Stays pending until a quote from the deployed tee-router enclave verifies in both verifiers before DNS cutover (MalibuAI/malibu-core#43 cutover runbook) and Intel PCS TCB/CRL collateral evaluation ships."
+        "rationale": "Offline Intel DCAP verification (strict Intel PCK certificate profile to the pinned root, TD QE identity, attestation-key binding, quote signature, TD policy) and PARTIAL/VALID verdicts are implemented in the Go verifier and, with the same shared vector manifest and a Go/JS differential corpus checked by MalibuAI/malibu CI, in the MalibuAI/malibu web verifier (src/tdx-dcap-core.mjs). Stays pending until a quote from the deployed tee-router enclave verifies in both verifiers before DNS cutover (MalibuAI/malibu-core#43 cutover runbook) and Intel PCS TCB/CRL collateral evaluation ships."
       }
     },
     {

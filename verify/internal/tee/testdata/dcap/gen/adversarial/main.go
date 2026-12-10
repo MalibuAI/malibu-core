@@ -600,5 +600,21 @@ func main() {
 		l.extFields = [][]byte{tlv(0xa3, []byte{})}
 		chainQuote("93_leaf_ext_wrapper_empty", l, I(), leafKey)
 	}
+	// Go/JS parity: names compare as raw bytes (a UTF-8 BOM is not stripped),
+	// and GeneralizedTime uses the proleptic Gregorian calendar (year 0 is a leap year).
+	{
+		l := L()
+		l.subject = name("\ufeffIntel SGX PCK Certificate")
+		chainQuote("94_leaf_cn_utf8_bom", l, I(), leafKey)
+		bomCA := name("\ufeffIntel SGX PCK Platform CA")
+		i := I()
+		i.subject = bomCA
+		l = L()
+		l.issuer = bomCA
+		chainQuote("95_inter_cn_utf8_bom", l, i, leafKey)
+		l = L()
+		l.validity = seq(gen("00000229000000Z"), utc("450101000000Z"))
+		chainQuote("96_leaf_gentime_year0_feb29", l, I(), leafKey)
+	}
 	fmt.Println("wrote vectors to", outDir)
 }

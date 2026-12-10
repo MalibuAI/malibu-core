@@ -140,7 +140,10 @@ func buildQuote(o quoteOpts) []byte {
 	for i := 136; i < 520; i++ {
 		body[i] = byte(i)
 	}
-	copy(body[520:], []byte("synthetic report_data"))
+	// report_data = SHA256(SyntheticOHTTPKeys) || 32 zero bytes, so bundle-level
+	// tests can bind these quotes to known HPKE key bytes.
+	keysSum := sha256.Sum256([]byte("malibu dcap synthetic ohttp-keys"))
+	copy(body[520:], keysSum[:])
 	signed := append(append([]byte{}, header...), body...)
 
 	attKey := must(ecdsa.GenerateKey(elliptic.P256(), rand.Reader))

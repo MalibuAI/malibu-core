@@ -133,7 +133,7 @@
     },
     "receipt-verification": {
       "spec_file": "golden/specs/receipt-verification.spec.json",
-      "spec_sha256": "84d404bcef1640f5137c0b78edaac5bbcddb9bb0f021c16b2761fd8195650cec",
+      "spec_sha256": "a266a21e9db01f93db77b9f0cdcebf0ad8c786b45761289690ad5528e4ada10c",
       "broken_config": "golden/specs/receipt-verification.broken.json",
       "broken_sha256": "bd2ad03eb805221e714f30666790c2263f09973bb86b9376736f63a68f774916",
       "modeled_files": [

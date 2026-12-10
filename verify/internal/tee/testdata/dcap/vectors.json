@@ -659,6 +659,24 @@
       "root": "adversarial",
       "valid": false,
       "error": "chain"
+    },
+    {
+      "file": "adversarial/94_leaf_cn_utf8_bom.dat",
+      "root": "adversarial",
+      "valid": false,
+      "error": "chain"
+    },
+    {
+      "file": "adversarial/95_inter_cn_utf8_bom.dat",
+      "root": "adversarial",
+      "valid": false,
+      "error": "chain"
+    },
+    {
+      "file": "adversarial/96_leaf_gentime_year0_feb29.dat",
+      "root": "adversarial",
+      "valid": true,
+      "version": 4
     }
   ]
 }

@@ -27,6 +27,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"reflect"
 	"strings"
 	"time"
 )
@@ -149,7 +150,7 @@ type Result struct {
 // and (for v5) body_type (TD 1.0 = 2 or TD 1.5 = 3) and body_size.
 func ParseTDXQuoteReportData(quoteHex string) ([ReportDataSize]byte, int, error) {
 	var out [ReportDataSize]byte
-	raw, err := hex.DecodeString(strings.TrimSpace(quoteHex))
+	raw, err := hex.DecodeString(trimASCII(quoteHex))
 	if err != nil {
 		return out, 0, errors.New("tdx quote is not valid hex")
 	}
@@ -167,10 +168,10 @@ func Verify(ohttpKeys []byte, bundle AttestationBundle, opts VerifyOptions) Resu
 	res := Result{
 		QuoteSignatureVerified: false,
 		KeyID:                  bundle.KeyID,
-		ConfinementHash:        strings.ToLower(strings.TrimSpace(bundle.ConfinementHash)),
-		ModelWeightRootHash:    strings.ToLower(strings.TrimSpace(bundle.ModelWeightRootHash)),
-		BinaryZDRProofSHA256:   strings.ToLower(strings.TrimSpace(bundle.BinaryZDRProofSHA256)),
-		Boundary:               strings.ToLower(strings.TrimSpace(bundle.Boundary)),
+		ConfinementHash:        strings.ToLower(trimASCII(bundle.ConfinementHash)),
+		ModelWeightRootHash:    strings.ToLower(trimASCII(bundle.ModelWeightRootHash)),
+		BinaryZDRProofSHA256:   strings.ToLower(trimASCII(bundle.BinaryZDRProofSHA256)),
+		Boundary:               strings.ToLower(trimASCII(bundle.Boundary)),
 		RAMOnlyKey:             bundle.RAMOnlyKey,
 		Attested:               bundle.Attested,
 	}
@@ -190,7 +191,7 @@ func Verify(ohttpKeys []byte, bundle AttestationBundle, opts VerifyOptions) Resu
 		sum := sha256.Sum256(ohttpKeys)
 		computedHex := hex.EncodeToString(sum[:])
 		res.OHTTPKeysSHA256 = computedHex
-		claimed, err := hex.DecodeString(strings.TrimSpace(bundle.OHTTPKeysSHA256))
+		claimed, err := hex.DecodeString(trimASCII(bundle.OHTTPKeysSHA256))
 		if err != nil || len(claimed) != 32 || subtle.ConstantTimeCompare(sum[:], claimed) != 1 {
 			fail("ohttp_keys_sha256", "bundle ohttp_keys_sha256 does not match SHA256(/.well-known/hpke-keys)")
 		} else {
@@ -198,7 +199,7 @@ func Verify(ohttpKeys []byte, bundle AttestationBundle, opts VerifyOptions) Resu
 		}
 
 		// 2. report_data_hex parses to 64 bytes and commits to SHA256(ohttp-keys) in [0:32]
-		rdBytes, rdErr := hex.DecodeString(strings.TrimSpace(bundle.ReportDataHex))
+		rdBytes, rdErr := hex.DecodeString(trimASCII(bundle.ReportDataHex))
 		if rdErr != nil || len(rdBytes) != ReportDataSize {
 			fail("report_data_format", "report_data_hex must be 128 hex characters (64 bytes)")
 		} else {
@@ -211,7 +212,7 @@ func Verify(ohttpKeys []byte, bundle AttestationBundle, opts VerifyOptions) Resu
 
 			// 3. report_data[32:64] commits to confinement_hash (or zeros if unset)
 			var expectedConf [32]byte
-			confStr := strings.TrimSpace(bundle.ConfinementHash)
+			confStr := trimASCII(bundle.ConfinementHash)
 			if confStr != "" {
 				decConf, decErr := hex.DecodeString(confStr)
 				if decErr != nil || len(decConf) != 32 {
@@ -233,7 +234,7 @@ func Verify(ohttpKeys []byte, bundle AttestationBundle, opts VerifyOptions) Resu
 			}
 
 			// 4. Optional pinned expected confinement hash check
-			if wantConf := strings.TrimSpace(opts.ExpectedConfinementHash); wantConf != "" {
+			if wantConf := trimASCII(opts.ExpectedConfinementHash); wantConf != "" {
 				wantBytes, wantErr := hex.DecodeString(wantConf)
 				if wantErr != nil || len(wantBytes) != 32 {
 					fail("expected_confinement_hash", "expected confinement hash must be 64 hex characters")
@@ -254,8 +255,8 @@ func Verify(ohttpKeys []byte, bundle AttestationBundle, opts VerifyOptions) Resu
 			}
 
 			// 6. TDX quote: Intel DCAP signature chain, then report_data binding
-			if bundle.Attested || opts.RequireAttested || strings.TrimSpace(bundle.QuoteHex) != "" {
-				if !bundle.Attested || strings.TrimSpace(bundle.QuoteHex) == "" {
+			if bundle.Attested || opts.RequireAttested || trimASCII(bundle.QuoteHex) != "" {
+				if !bundle.Attested || trimASCII(bundle.QuoteHex) == "" {
 					fail("tdx_quote_present", "TDX hardware attestation quote is missing or unattested")
 				} else {
 					verifyQuote(&res, bundle.QuoteHex, rdBytes, opts, pass, fail)
@@ -277,7 +278,7 @@ func Verify(ohttpKeys []byte, bundle AttestationBundle, opts VerifyOptions) Resu
 	}
 
 	// 8. Optional pinned dm-verity model weight root hash (#18)
-	if wantWeight := strings.TrimSpace(opts.ExpectedWeightRootHash); wantWeight != "" {
+	if wantWeight := trimASCII(opts.ExpectedWeightRootHash); wantWeight != "" {
 		wantBytes, wErr := hex.DecodeString(wantWeight)
 		gotBytes, gErr := hex.DecodeString(res.ModelWeightRootHash)
 		if wErr != nil || len(wantBytes) != 32 {
@@ -290,7 +291,7 @@ func Verify(ohttpKeys []byte, bundle AttestationBundle, opts VerifyOptions) Resu
 	}
 
 	// 9. Optional pinned Tier 3 binary ZDR proof digest (#15)
-	if wantProof := strings.TrimSpace(opts.ExpectedBinaryProofHash); wantProof != "" {
+	if wantProof := trimASCII(opts.ExpectedBinaryProofHash); wantProof != "" {
 		wantBytes, wErr := hex.DecodeString(wantProof)
 		gotBytes, gErr := hex.DecodeString(res.BinaryZDRProofSHA256)
 		if wErr != nil || len(wantBytes) != 32 {
@@ -369,6 +370,9 @@ func FetchAndVerify(ctx context.Context, client *http.Client, baseURL string, op
 		return Result{}, fmt.Errorf("fetch %s: %w", AttestationPath, err)
 	}
 	var bundle AttestationBundle
+	if err := checkBundleKeys(attBytes); err != nil {
+		return Result{}, fmt.Errorf("decode %s: %w", AttestationPath, err)
+	}
 	if err := json.Unmarshal(attBytes, &bundle); err != nil {
 		return Result{}, fmt.Errorf("decode %s: %w", AttestationPath, err)
 	}
@@ -403,4 +407,33 @@ func fetchBytes(ctx context.Context, client *http.Client, targetURL, expectedMed
 		return nil, errors.New("response exceeds 1 MiB limit")
 	}
 	return data, nil
+}
+
+// trimASCII trims only ASCII whitespace (space, tab, CR, LF), so this
+// verifier and the JavaScript one (which uses the same set) read bundle
+// fields identically; strings.TrimSpace and String.prototype.trim disagree
+// on U+0085 and U+FEFF.
+func trimASCII(s string) string {
+	return strings.Trim(s, " \t\r\n")
+}
+
+// checkBundleKeys rejects attestation bundles whose top-level keys differ
+// from a known field only in letter case. encoding/json matches keys
+// case-insensitively while JSON.parse does not, so such a bundle would read
+// differently in this CLI and in the web verifier.
+func checkBundleKeys(raw []byte) error {
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return err
+	}
+	t := reflect.TypeOf(AttestationBundle{})
+	for key := range m {
+		for i := 0; i < t.NumField(); i++ {
+			name, _, _ := strings.Cut(t.Field(i).Tag.Get("json"), ",")
+			if name != key && strings.EqualFold(name, key) {
+				return fmt.Errorf("attestation JSON key %q differs from field %q only in case", key, name)
+			}
+		}
+	}
+	return nil
 }

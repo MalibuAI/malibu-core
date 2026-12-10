@@ -109,43 +109,50 @@ Intel SGX Root CA (DER SHA-256
 `44a0196b2b99f889b8e149e95b807a350e7424964399e885a7cbb8ccfab674d3`).
 
 - **SPEC-054-R006**: A verifier MUST report `quote_signature_verified: true`
-  only when all of the following hold for an Intel TDX v4 or v5 quote (at most
-  64 KiB; every length field at most 64 KiB; embedded PCK chain at most 32 KiB)
-  with ECDSA-256-with-P-256 attestation keys, Intel's QE vendor ID
-  `939a7233f79c4ca9940a0db3957f0607`, and embedded certification data (type 6
-  containing a type 5 PEM PCK chain):
-  1. The PEM chain is strictly framed (exact BEGIN/END lines, LF or CRLF line
-     ends, blank lines only between blocks, canonical padded base64; trailing
-     NUL bytes ignored) and holds exactly a PCK leaf (`Intel SGX PCK
-     Certificate`, carrying the SGX extension `1.2.840.113741.1.13.1`, not a
-     CA, keyUsage digitalSignature if keyUsage is present) and an `Intel SGX
-     PCK Platform CA` or `Intel SGX PCK Processor CA` (a CA with keyUsage
-     keyCertSign), optionally followed by a byte-identical copy of the pinned
-     root. Every certificate MUST match the strict Intel profile: v3,
-     ECDSA-with-SHA256 without parameters in both algorithm fields, a positive
-     minimally encoded serial of at most 20 octets, Names of PrintableString or
-     UTF8String attributes with at most one CN, UTCTime/GeneralizedTime with
-     seconds and `Z`, an uncompressed P-256 public key, unique extensions of
-     which only basicConstraints and keyUsage may be critical, minimal DER
-     throughout, and no trailing data. The chain MUST verify to the pinned root
-     with every certificate inside its validity window.
-  2. The QE report signature verifies under the PCK leaf key, and the QE
-     report matches Intel's TD Quoting Enclave identity (`TD_QE`): MRSIGNER
+  only when every check below passes. Checks run in this order and the first
+  failure decides the stable error code, which both verifiers MUST report:
+  1. `parse`: an Intel TDX v4 or v5 quote (at most 64 KiB; every length field
+     at most 64 KiB; embedded PCK chain at most 32 KiB) with ECDSA-256-with-P-256
+     attestation keys, well-formed signature and certification data with no
+     trailing bytes, and nothing but zero padding after the signature data.
+     During parsing, a QE vendor ID other than Intel's
+     `939a7233f79c4ca9940a0db3957f0607` fails with `qe_identity`, and
+     certification data that is not type 6 holding a type 5 PEM PCK chain fails
+     with `no_pck_chain`.
+  2. `chain`: the PEM chain is strictly framed (exact BEGIN/END lines, LF or
+     CRLF line ends, blank lines allowed outside blocks, body lines of base64
+     characters only, canonical padded base64; trailing NUL bytes ignored) and
+     holds exactly a PCK leaf (`Intel SGX PCK Certificate`, carrying the SGX
+     extension `1.2.840.113741.1.13.1`, not a CA, keyUsage digitalSignature if
+     keyUsage is present) and an `Intel SGX PCK Platform CA` or `Intel SGX PCK
+     Processor CA` (a CA with keyUsage keyCertSign), optionally followed by a
+     byte-identical copy of the pinned root. Every certificate MUST match the
+     strict Intel profile: v3; ECDSA-with-SHA256 without parameters in both
+     algorithm fields; a positive, minimally encoded serial of at most 20
+     octets; Names of PrintableString or UTF8String attributes with at most
+     one CN, compared as raw bytes; UTCTime `YYMMDDHHMMSSZ` or GeneralizedTime
+     `YYYYMMDDHHMMSSZ`; an uncompressed P-256 public key; unique extensions of
+     which only basicConstraints and keyUsage may be critical; minimal DER
+     lengths, INTEGERs and OID arcs; and no trailing data. The chain MUST
+     verify to the pinned root with every certificate inside its validity
+     window.
+  3. `qe_signature`: the QE report signature verifies under the PCK leaf key.
+  4. `qe_identity`: the QE report matches Intel's TD Quoting Enclave identity
+     (`TD_QE`): MRSIGNER
      `dc9e2a7c6f948f17474e34a7fc43ed030f7c1563f1babddf6340c82e0e54a8c5`,
      ISVPRODID `2`, ATTRIBUTES under mask
      `fbffffffffffffff0000000000000000` equal to
      `11000000000000000000000000000000`, MISCSELECT `0`, and ISVSVN at least
      `4` (Intel PCS TD_QE identity, tcbEvaluationDataNumber 20, read
      2026-12-10; raising the floor needs a release of both verifiers).
-  3. QE `report_data[0:32]` equals `SHA256(attestation_key || qe_auth_data)`
-     and `report_data[32:64]` is zero.
-  4. The attestation key is a valid P-256 point, and the quote signature over
-     the quote header and TD report body (including the v5 body descriptor)
-     verifies under it.
-  5. The TD is not a debug TD (`TDATTRIBUTES` bit 0 clear), `SEAMATTRIBUTES` is
-     zero, and `MRSIGNERSEAM` is zero (Intel-signed TDX module).
-  6. Nothing other than zero padding follows the signature data, and the
-     signature data and certification data have no trailing bytes.
+  5. `qe_binding`: QE `report_data[0:32]` equals
+     `SHA256(attestation_key || qe_auth_data)` and `report_data[32:64]` is zero.
+  6. `attestation_key`: the attestation key is a valid P-256 point.
+  7. `quote_signature`: the quote signature over the quote header and TD report
+     body (including the v5 body descriptor) verifies under it.
+  8. `td_policy`: the TD is not a debug TD (`TDATTRIBUTES` bit 0 clear),
+     `SEAMATTRIBUTES` is zero, and `MRSIGNERSEAM` is zero (Intel-signed TDX
+     module).
 
   The EHBP key binding MUST be checked against the `report_data` of the
   DCAP-verified quote. Measurement pins (MRTD, RTMR0-3, MRCONFIGID, MROWNER,
@@ -157,11 +164,13 @@ Intel SGX Root CA (DER SHA-256
   and PCK CRL revocation are not evaluated offline; a DCAP-verified result MUST
   report `tcb_status: "not_evaluated"`.
 
-  A result with no failed check MUST be `VALID` only if the quote is
+  `status` is the authoritative verdict; `valid` only means that no required
+  check failed. A result with no failed check MUST be `VALID` only if the quote is
   DCAP-verified, MRTD and RTMR0-3 are all pinned and matched, and TCB status was
   evaluated; otherwise it MUST be `PARTIAL` and list its `limitations`
   (`quote_not_dcap_verified`, `code_identity_not_pinned`,
   `tcb_not_evaluated`). The Go and JavaScript verifiers MUST return the same
   outcome and DCAP error code for every entry of the shared vector manifest
-  `verify/internal/tee/testdata/dcap/vectors.json`, whose copy in the web
-  verifier is pinned by `SHA256SUMS`.
+  `verify/internal/tee/testdata/dcap/vectors.json`. The web verifier's copy
+  carries the same `SHA256SUMS`, and its CI compares those sums with this
+  repository's default branch.

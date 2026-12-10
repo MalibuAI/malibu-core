@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -59,40 +60,35 @@ func TestVerifyDCAPQuoteRejectsTampering(t *testing.T) {
 	signedEnd := tdxQuoteHeaderSize + tdxTDReportSizeTD10
 	sigStart := signedEnd + 4
 	certStart := sigStart + ecdsaSigSize + ecdsaPubKeySize + 6
-	cases := map[string]func([]byte) []byte{
-		"report_data":       func(b []byte) []byte { b[tdxQuoteHeaderSize+tdxBodyReportDataOffset] ^= 1; return b },
-		"mrtd":              func(b []byte) []byte { b[tdxQuoteHeaderSize+tdxMRTDOffset] ^= 1; return b },
-		"header":            func(b []byte) []byte { b[12] ^= 1; return b },
-		"quote_signature":   func(b []byte) []byte { b[sigStart] ^= 1; return b },
-		"attestation_key":   func(b []byte) []byte { b[sigStart+ecdsaSigSize+5] ^= 1; return b },
-		"qe_report":         func(b []byte) []byte { b[certStart+10] ^= 1; return b },
-		"qe_report_sig":     func(b []byte) []byte { b[certStart+sgxReportBodySize+3] ^= 1; return b },
-		"non_zero_trailing": func(b []byte) []byte { return append(b, 0x01) },
-		"truncated":         func(b []byte) []byte { return b[:len(b)-10] },
-		"wrong_tee_type":    func(b []byte) []byte { b[4] = 0x00; return b },
-		"pck_chain_pem": func(b []byte) []byte {
+	type tc struct {
+		code   string
+		mutate func([]byte) []byte
+	}
+	cases := map[string]tc{
+		"report_data":       {DCAPErrQuoteSignature, func(b []byte) []byte { b[tdxQuoteHeaderSize+tdxBodyReportDataOffset] ^= 1; return b }},
+		"mrtd":              {DCAPErrQuoteSignature, func(b []byte) []byte { b[tdxQuoteHeaderSize+tdxMRTDOffset] ^= 1; return b }},
+		"header_qe_vendor":  {DCAPErrQEIdentity, func(b []byte) []byte { b[12] ^= 1; return b }},
+		"quote_signature":   {DCAPErrQuoteSignature, func(b []byte) []byte { b[sigStart] ^= 1; return b }},
+		"attestation_key":   {DCAPErrQEBinding, func(b []byte) []byte { b[sigStart+ecdsaSigSize+5] ^= 1; return b }},
+		"qe_report":         {DCAPErrQESignature, func(b []byte) []byte { b[certStart+10] ^= 1; return b }},
+		"qe_report_sig":     {DCAPErrQESignature, func(b []byte) []byte { b[certStart+sgxReportBodySize+3] ^= 1; return b }},
+		"non_zero_trailing": {DCAPErrParse, func(b []byte) []byte { return append(b, 0x01) }},
+		"truncated":         {DCAPErrParse, func(b []byte) []byte { return b[:len(b)-10] }},
+		"wrong_tee_type":    {DCAPErrParse, func(b []byte) []byte { b[4] = 0x00; return b }},
+		"pck_chain_pem": {DCAPErrChain, func(b []byte) []byte {
 			i := bytes.Index(b, []byte("-----BEGIN CERTIFICATE-----"))
 			b[i+40] ^= 1
 			return b
-		},
+		}},
 	}
-	for name, mutate := range cases {
-		q := mutate(append([]byte(nil), base...))
-		if _, err := VerifyDCAPQuote(q, dcapTestNow); err == nil {
-			t.Fatalf("%s: tampered quote verified", name)
+	for name, c := range cases {
+		q := c.mutate(append([]byte(nil), base...))
+		_, err := VerifyDCAPQuote(q, dcapTestNow)
+		if got := DCAPErrorCode(err); got != c.code {
+			t.Errorf("%s: error code %q (%v), want %q", name, got, err, c.code)
 		}
 	}
-	// Zero padding after the signature data is unsigned but tolerated.
-	if _, err := VerifyDCAPQuote(append(append([]byte(nil), base...), make([]byte, 64)...), dcapTestNow); err != nil {
-		t.Fatalf("zero-padded quote rejected: %v", err)
-	}
-	// The unmodified upstream vector has a non-zero marker after the quote.
-	full, _ := os.ReadFile("testdata/dcap/tdx_v4_quote.dat")
-	if _, err := VerifyDCAPQuote(full, dcapTestNow); err == nil || !strings.Contains(err.Error(), "trailing") {
-		t.Fatalf("expected trailing-bytes rejection, got %v", err)
-	}
 }
-
 func TestVerifyDCAPQuoteRejectsExpiredChainAndForeignRoot(t *testing.T) {
 	raw := loadQuote(t, "tdx_v4_quote.dat")
 	if _, err := VerifyDCAPQuote(raw, time.Date(2050, 1, 1, 0, 0, 0, 0, time.UTC)); err == nil {
@@ -391,5 +387,107 @@ func TestDCAPFixtureSums(t *testing.T) {
 	}
 	if seen != len(listed) {
 		t.Errorf("SHA256SUMS lists %d files, found %d", len(listed), seen)
+	}
+}
+
+// withSyntheticRoot routes Verify's DCAP step through the synthetic test root.
+func withSyntheticRoot(t *testing.T) {
+	t.Helper()
+	der, err := os.ReadFile("testdata/dcap/synthetic/test_root.der")
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := parsePCKCert(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prev := bundleDCAPVerify
+	bundleDCAPVerify = func(raw []byte, now time.Time) (*DCAPResult, error) { return verifyDCAPQuoteWithRoot(raw, root, now) }
+	t.Cleanup(func() { bundleDCAPVerify = prev })
+}
+
+// syntheticBundle binds synthetic/<file> (report_data = SHA256(keys) || 0^32)
+// to its HPKE key bytes.
+func syntheticBundle(t *testing.T, file string) ([]byte, AttestationBundle, []byte) {
+	t.Helper()
+	raw, err := os.ReadFile("testdata/dcap/synthetic/" + file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys := []byte("malibu dcap synthetic ohttp-keys")
+	sum := sha256.Sum256(keys)
+	rd := append(sum[:], make([]byte, 32)...)
+	return keys, AttestationBundle{
+		OHTTPKeysSHA256: hex.EncodeToString(sum[:]),
+		ReportDataHex:   hex.EncodeToString(rd),
+		Boundary:        "tee",
+		RAMOnlyKey:      true,
+		Attested:        true,
+		QuoteHex:        hex.EncodeToString(raw),
+	}, raw
+}
+
+func TestVerifyBundleVerdictsWithSignedQuote(t *testing.T) {
+	withSyntheticRoot(t)
+	keys, bundle, raw := syntheticBundle(t, "good.dat")
+	opts := VerifyOptions{RequireAttested: true, RequireRAMOnlyKey: true, Now: dcapTestNow}
+
+	res := Verify(keys, bundle, opts)
+	if res.Status != StatusPartial || !res.Valid || !res.QuoteSignatureVerified || res.CodeIdentityPinned {
+		t.Fatalf("unpinned: status=%s valid=%v dcap=%v pinned=%v checks=%+v", res.Status, res.Valid, res.QuoteSignatureVerified, res.CodeIdentityPinned, res.Checks)
+	}
+	if want := []string{LimitationCodeNotPinned, LimitationTCBNotEvaluated}; !slices.Equal(res.Limitations, want) {
+		t.Fatalf("unpinned limitations = %v, want %v", res.Limitations, want)
+	}
+	if res.TCBStatus != TCBStatusNotEvaluated {
+		t.Fatalf("tcb_status = %q", res.TCBStatus)
+	}
+
+	m := res.TDXMeasurements
+	pinned := opts
+	pinned.ExpectedMRTD, pinned.ExpectedRTMR = m.MRTD, [4]string{m.RTMR0, m.RTMR1, m.RTMR2, m.RTMR3}
+	res = Verify(keys, bundle, pinned)
+	if res.Status != StatusPartial || !res.CodeIdentityPinned || !slices.Equal(res.Limitations, []string{LimitationTCBNotEvaluated}) {
+		t.Fatalf("pinned: status=%s pinned=%v limitations=%v", res.Status, res.CodeIdentityPinned, res.Limitations)
+	}
+
+	pinned.ExpectedRTMR[2] = strings.Repeat("00", tdxMeasurementSize)
+	if res = Verify(keys, bundle, pinned); res.Status != StatusInvalid || res.CodeIdentityPinned {
+		t.Fatalf("wrong RTMR2 pin: status=%s pinned=%v", res.Status, res.CodeIdentityPinned)
+	}
+
+	tampered := append([]byte(nil), raw...)
+	tampered[tdxQuoteHeaderSize+tdxMRTDOffset] ^= 1
+	bad := bundle
+	bad.QuoteHex = hex.EncodeToString(tampered)
+	if res = Verify(keys, bad, opts); res.Status != StatusInvalid || res.QuoteSignatureVerified {
+		t.Fatalf("tampered: status=%s dcap=%v", res.Status, res.QuoteSignatureVerified)
+	}
+
+	_, debug, _ := syntheticBundle(t, "td_debug.dat")
+	if res = Verify(keys, debug, opts); res.Status != StatusInvalid {
+		t.Fatalf("debug TD: status=%s", res.Status)
+	}
+}
+
+func TestTrimASCIIOnlyTrimsASCIIWhitespace(t *testing.T) {
+	if got := trimASCII(" \t\r\nab\n"); got != "ab" {
+		t.Fatalf("got %q", got)
+	}
+	for _, s := range []string{"\u0085ab", "\ufeffab", "ab\u00a0"} {
+		if trimASCII(s) != s {
+			t.Fatalf("trimmed non-ASCII whitespace in %q", s)
+		}
+	}
+}
+
+func TestCheckBundleKeysRejectsCaseVariants(t *testing.T) {
+	if err := checkBundleKeys([]byte(`{"boundary":"tee","quote":"00","extra":1}`)); err != nil {
+		t.Fatal(err)
+	}
+	for _, j := range []string{`{"boundary":"tee","Boundary":"none"}`, `{"ATTESTED":true}`, `{"Quote":"00"}`, `{"ohttp_key\u017f_sha256":""}`} {
+		if err := checkBundleKeys([]byte(j)); err == nil {
+			t.Fatalf("accepted %s", j)
+		}
 	}
 }

@@ -504,6 +504,11 @@ func VerifyDCAPQuote(raw []byte, now time.Time) (*DCAPResult, error) {
 	return verifyDCAPQuoteWithRoot(raw, root, now)
 }
 
+// bundleDCAPVerify is the DCAP verifier Verify uses. It is always
+// VerifyDCAPQuote (pinned Intel root) outside this package's tests, which
+// swap in a test root to exercise bundle verdicts with signed quotes.
+var bundleDCAPVerify = VerifyDCAPQuote
+
 func verifyDCAPQuoteWithRoot(raw []byte, root *pckCert, now time.Time) (*DCAPResult, error) {
 	raw = append([]byte(nil), raw...) // verify and report from one private copy
 	q, err := parseTDXQuote(raw)
@@ -548,7 +553,7 @@ func verifyDCAPQuoteWithRoot(raw []byte, root *pckCert, now time.Time) (*DCAPRes
 const tdxMeasurementHexLen = 2 * tdxMeasurementSize
 
 func verifyQuote(res *Result, quoteHex string, reportData []byte, opts VerifyOptions, pass, fail func(name, detail string)) {
-	raw, err := hex.DecodeString(strings.TrimSpace(quoteHex))
+	raw, err := hex.DecodeString(trimASCII(quoteHex))
 	if err != nil {
 		fail("tdx_quote_parse", "tdx quote is not valid hex")
 		return
@@ -557,7 +562,7 @@ func verifyQuote(res *Result, quoteHex string, reportData []byte, opts VerifyOpt
 	if now.IsZero() {
 		now = time.Now()
 	}
-	dcap, dcapErr := VerifyDCAPQuote(raw, now)
+	dcap, dcapErr := bundleDCAPVerify(raw, now)
 	var quotedRD [ReportDataSize]byte
 	if dcapErr == nil {
 		res.QuoteVersion = dcap.QuoteVersion
@@ -595,7 +600,7 @@ func verifyQuote(res *Result, quoteHex string, reportData []byte, opts VerifyOpt
 
 // ValidateMeasurementPin reports whether v is a well-formed 96-hex TD measurement pin.
 func ValidateMeasurementPin(v string) bool {
-	b, err := hex.DecodeString(strings.TrimSpace(v))
+	b, err := hex.DecodeString(trimASCII(v))
 	return err == nil && len(b) == tdxMeasurementSize
 }
 
@@ -640,7 +645,7 @@ var codeIdentityPins = []string{"expected_mrtd", "expected_rtmr0", "expected_rtm
 func checkMeasurementPins(res *Result, opts VerifyOptions, pass, fail func(name, detail string)) {
 	matched := map[string]bool{}
 	for _, p := range measurementPins(opts) {
-		if strings.TrimSpace(p.want) == "" {
+		if trimASCII(p.want) == "" {
 			continue
 		}
 		if !ValidateMeasurementPin(p.want) {
@@ -651,14 +656,14 @@ func checkMeasurementPins(res *Result, opts VerifyOptions, pass, fail func(name,
 			fail(p.name, "measurement pins require a DCAP-verified TDX quote")
 			continue
 		}
-		wantBytes, _ := hex.DecodeString(strings.TrimSpace(p.want))
+		wantBytes, _ := hex.DecodeString(trimASCII(p.want))
 		gotBytes, _ := hex.DecodeString(res.TDXMeasurements.field(p.name))
 		if subtle.ConstantTimeCompare(wantBytes, gotBytes) != 1 {
 			fail(p.name, fmt.Sprintf("%s does not match DCAP-verified quote measurement", strings.TrimPrefix(p.name, "expected_")))
 			continue
 		}
 		matched[p.name] = true
-		pass(p.name, strings.ToLower(strings.TrimSpace(p.want)))
+		pass(p.name, strings.ToLower(trimASCII(p.want)))
 	}
 	res.CodeIdentityPinned = res.QuoteSignatureVerified
 	for _, name := range codeIdentityPins {

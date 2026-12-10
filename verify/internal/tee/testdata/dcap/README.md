@@ -27,7 +27,9 @@ the tests trim it to its signed length before checking that it verifies. See
 (`synthetic/test_root.der`, subject names imitating Intel's, organization
 "Synthetic Test CA (not Intel)"). They exercise verifier policy that real
 quotes cannot: Intel TD Quoting Enclave identity, debug TDs, SEAM attributes,
-and the exact PCK chain shape. The test CA is only trusted through test-only
+and the exact PCK chain shape. Their report_data is
+`SHA256("malibu dcap synthetic ohttp-keys") || 0^32`, so bundle-level tests can
+bind them to known key bytes. The test CA is only trusted through test-only
 entry points; production verifiers trust only the pinned Intel root, so every
 synthetic quote fails against it. Regenerate from `verify/internal/tee` with:
 
@@ -66,4 +68,20 @@ find . -type f \( -name '*.dat' -o -name '*.der' -o -name 'vectors.json' \) | se
 ```
 
 then copy `synthetic/`, `adversarial/`, `vectors.json` and `SHA256SUMS` to
-`test/fixtures/dcap/` in MalibuAI/malibu. Both test suites check the sums.
+`test/fixtures/dcap/` in MalibuAI/malibu. Both test suites check their own
+sums, and MalibuAI/malibu's `Verify DCAP parity` workflow (on its pull
+requests and daily) fails if its `SHA256SUMS` differs from this repository's
+default branch.
+
+## Differential corpus
+
+`TestDCAPDifferentialCorpus` (`dcap_diff_test.go`) writes every single-byte
+flip of `synthetic/good.dat` and of the real v5 quote, plus newline variants
+of each PEM line, with this verifier's outcome for each. MalibuAI/malibu's
+`scripts/dcap-differential.mjs` runs the JavaScript verifier on the same
+corpus and fails on any difference; its parity workflow does this against
+this repository's default branch.
+
+```bash
+DCAP_DIFF_OUT=/tmp/dcap-diff go test -run TestDCAPDifferentialCorpus ./internal/tee
+```

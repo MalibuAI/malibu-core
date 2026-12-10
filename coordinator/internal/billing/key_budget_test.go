@@ -397,6 +397,30 @@ func TestKeyBudgetResetKeepsOpenHoldsCounted(t *testing.T) {
 	}
 }
 
+// SPEC-052-R006: a zero-bound hold open at a reset is still charged toward
+// the key once it settles.
+func TestKeyBudgetResetZeroBoundOpenHold(t *testing.T) {
+	reqStore, store := newRequestAndBillingStores(t)
+	ctx := context.Background()
+	prepaidAccount(t, store, "acct", 10_000_000)
+	if d, err := store.AdmitPrepaidForKey(ctx, "acct", "r0", "model-a", "key_a", 0, true, allowanceTestNow); err != nil || !d.Held {
+		t.Fatalf("%+v err %v", d, err)
+	}
+	gross := writeAllowanceAttempt(t, reqStore, store, "acct", "r0", "coord-1", 0, "provider-a")
+	if _, err := store.ResetKeySpend(ctx, "acct", "key_a", allowanceTestNow.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ClosePrepaidHold(ctx, "acct", "r0", allowanceTestNow); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ChargePrepaidHolds(ctx, allowanceTestNow.Add(prepaidChargeDelay), time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if got := keyBudgetOf(t, store, "acct", "key_a"); got.SpentCredits != gross {
+		t.Fatalf("zero-bound hold charged after the reset: %+v, want %d", got, gross)
+	}
+}
+
 // SPEC-052-R006: a request released below its pre-reset cost still counts
 // what it adds after the reset.
 func TestKeyBudgetResetThenReleaseThenRetry(t *testing.T) {

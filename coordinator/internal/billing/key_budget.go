@@ -44,11 +44,11 @@ CREATE TABLE IF NOT EXISTS prepaid_request_keys (
     epoch_unix_ns INTEGER NOT NULL CHECK(epoch_unix_ns >= 0),
     base_credits INTEGER NOT NULL DEFAULT 0 CHECK(base_credits >= 0),
     counted_credits INTEGER NOT NULL DEFAULT 0 CHECK(counted_credits >= 0),
-    open_credits INTEGER NOT NULL DEFAULT 0 CHECK(open_credits >= 0),
+    open_hold INTEGER NOT NULL DEFAULT 0 CHECK(open_hold IN (0, 1)),
     created_unix_ns INTEGER NOT NULL CHECK(created_unix_ns >= 0),
     PRIMARY KEY(account_id, request_id)
 );
-CREATE INDEX IF NOT EXISTS idx_prepaid_request_keys_open ON prepaid_request_keys(account_id, key_id) WHERE open_credits > 0;
+CREATE INDEX IF NOT EXISTS idx_prepaid_request_keys_open ON prepaid_request_keys(account_id, key_id) WHERE open_hold = 1;
 `
 
 // ErrKeyBudgetExceeded reports a hold the key's budget cannot cover, or a
@@ -146,11 +146,11 @@ SELECT
 // keep those holds counted and leave their settled charges as base, and the
 // key's spend becomes the sum. Fully settled requests rebase on their next
 // sync; their settled cost cannot change before then, since a charge needs an
-// open hold and admitting one syncs. It reads only the key's requests with
-// open holds, through a partial index.
+// open hold (of any bound, zero included) and admitting one syncs. It reads
+// only the key's requests with an open hold, through a partial index.
 func rebaseKeyRequestsTx(ctx context.Context, q allowanceDB, accountID, keyID string, newEpoch int64) (int64, error) {
 	rows, err := q.QueryContext(ctx, `
-SELECT request_id FROM prepaid_request_keys WHERE account_id = ? AND key_id = ? AND open_credits > 0`, accountID, keyID)
+SELECT request_id FROM prepaid_request_keys WHERE account_id = ? AND key_id = ? AND open_hold = 1`, accountID, keyID)
 	if err != nil {
 		return 0, fmt.Errorf("key budget: rebase list: %w", err)
 	}
@@ -178,13 +178,31 @@ SELECT request_id FROM prepaid_request_keys WHERE account_id = ? AND key_id = ? 
 		}
 		open := max(cost-settled, 0)
 		if _, err := q.ExecContext(ctx, `
-UPDATE prepaid_request_keys SET epoch_unix_ns = ?, base_credits = ?, counted_credits = ?, open_credits = ?
- WHERE account_id = ? AND request_id = ?`, newEpoch, settled, open, open, accountID, id); err != nil {
+UPDATE prepaid_request_keys SET epoch_unix_ns = ?, base_credits = ?, counted_credits = ?
+ WHERE account_id = ? AND request_id = ?`, newEpoch, settled, open, accountID, id); err != nil {
 			return 0, fmt.Errorf("key budget: rebase: %w", err)
 		}
 		total += open
 	}
 	return total, nil
+}
+
+// requestHasOpenHoldTx reports whether the request has a prepaid hold that
+// can still be charged: an uncharged fleet or fleet promo hold, or a routed
+// prepaid hold without a charge. A zero bound counts: its charge is the
+// ledger's, not capped by the bound.
+func requestHasOpenHoldTx(ctx context.Context, q allowanceDB, accountID, requestID string) (int, error) {
+	var open int
+	err := q.QueryRowContext(ctx, `
+SELECT EXISTS(SELECT 1 FROM prepaid_holds WHERE account_id = ?1 AND request_id = ?2 AND status <> 'charged')
+    OR EXISTS(SELECT 1 FROM promo_credit_holds WHERE account_id = ?1 AND request_id = ?2 AND source_type = 'fleet' AND status <> 'charged')
+    OR EXISTS(SELECT 1 FROM routed_holds rh LEFT JOIN routed_billing_charges rc ON rc.hold_id = rh.hold_id
+               WHERE rh.account_id = ?1 AND rh.request_id = ?2 AND rh.funding = 'prepaid' AND rc.hold_id IS NULL)`,
+		accountID, requestID).Scan(&open)
+	if err != nil {
+		return 0, fmt.Errorf("key budget: open hold: %w", err)
+	}
+	return open, nil
 }
 
 // requestSettledCostTx is the part of a request's cost already charged:
@@ -320,13 +338,13 @@ SELECT key_id, epoch_unix_ns, base_credits, counted_credits FROM prepaid_request
 	base = min(base, cost)
 	next := cost - base
 	delta := next - counted
-	settled, err := requestSettledCostTx(ctx, q, accountID, requestID)
+	openHold, err := requestHasOpenHoldTx(ctx, q, accountID, requestID)
 	if err != nil {
 		return keyRow{}, err
 	}
 	if _, err := q.ExecContext(ctx, `
-UPDATE prepaid_request_keys SET epoch_unix_ns = ?, base_credits = ?, counted_credits = ?, open_credits = ?
- WHERE account_id = ? AND request_id = ?`, epoch, base, next, max(cost-settled, 0), accountID, requestID); err != nil {
+UPDATE prepaid_request_keys SET epoch_unix_ns = ?, base_credits = ?, counted_credits = ?, open_hold = ?
+ WHERE account_id = ? AND request_id = ?`, epoch, base, next, openHold, accountID, requestID); err != nil {
 		return keyRow{}, fmt.Errorf("key budget: sync request: %w", err)
 	}
 	if delta != 0 {

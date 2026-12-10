@@ -7940,6 +7940,8 @@ var gatewayEmittedErrorCodes = []string{
 	"ehbp_disabled", "ehbp_keys_unavailable", "invalid_ehbp_encapsulated_key",
 	"privacy_mode_ehbp_unsupported", "ehbp_pool_unsupported",
 	"invalid_ehbp_family", "routed_model_demo_unsupported",
+	// SPEC-006-R031 instant signup.
+	"invalid_email", "invalid_agent", "email_not_accepted", "email_sign_in_required", "instant_signup_disabled",
 }
 
 // TestGatewayErrorCodeCompleteness closes L-R2-2 (round-2 3-lane re-audit):

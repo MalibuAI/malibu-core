@@ -3,7 +3,7 @@
   "paths": {
     "buyer-auth": {
       "spec_file": "golden/specs/buyer-auth.spec.json",
-      "spec_sha256": "d6d98f37d6c26a07973a1e84362871de9131df9ec12ea97940d0aa9b43082ad0",
+      "spec_sha256": "4cc74314e6c49a7b545d4b5287e486b54b6c813a7337f94c3204f1035ca38ff2",
       "broken_config": "golden/specs/buyer-auth.broken.json",
       "broken_sha256": "ef255780de884b7700458cba5be4fe0e70b0db9f7b2d85d03c98223b916e05f8",
       "modeled_files": [
@@ -19,6 +19,8 @@
         "gateway/internal/router/cors.go",
         "gateway/internal/storage/wallet_login.go",
         "gateway/internal/storage/sqlite/wallet_login.go",
+        "gateway/internal/router/instant_signup.go",
+        "gateway/internal/router/instant_signup_blocklist.go",
         "gateway/internal/storage/sqlite/instant_signup.go",
         "gateway/internal/storage/email.go"
       ]
@@ -42,7 +44,7 @@
     },
     "inference-loop": {
       "spec_file": "golden/specs/inference-loop.spec.json",
-      "spec_sha256": "4334052fdec355f0ecd0640912b8d8f3a34af5fd5430566166eb535ed35f272f",
+      "spec_sha256": "cdcaeba57eee542ff28a9c491fd3d0edeb64deb307f040040b10b34fb73858a9",
       "broken_config": "golden/specs/inference-loop.broken.json",
       "broken_sha256": "8da9771398d2f8423cf12de46a38f1555dc3f7e76ad99d3410c08a2156d0bf75",
       "modeled_files": [

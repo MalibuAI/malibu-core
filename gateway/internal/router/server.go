@@ -302,6 +302,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("/v1/auth/wallet/verify", s.withCORS(http.MethodPost, http.HandlerFunc(s.handleWalletAuthVerify)))
 	mux.HandleFunc("/auth/api-keys", s.handleAPIKeys)
 	mux.HandleFunc("/auth/api-keys/", s.handleAPIKeyAction)
+	mux.HandleFunc("/v1/signup/instant", s.handleInstantSignup)
 	if s.cfg.Auth.WalletSessions.Enabled {
 		mux.Handle("/auth/wallet-sessions/challenges", s.withCORSMethods([]string{http.MethodPost}, http.HandlerFunc(s.handleWalletSessionChallenges)))
 		mux.Handle("/auth/wallet-sessions", s.withCORSMethods([]string{http.MethodGet, http.MethodPost}, http.HandlerFunc(s.handleWalletSessions)))
@@ -2363,6 +2364,8 @@ var gatewayPermanentCodes = map[string]bool{
 	"oauth_callback_not_allowed": true, "oauth_action_unknown": true,
 	"oauth_return_to_not_allowed": true, "oauth_state_invalid": true,
 	"oauth_scope_forbidden": true, "invalid_handoff": true, "api_key_not_found": true,
+	// SPEC-006-R031 instant signup refusals.
+	"invalid_email": true, "invalid_agent": true, "email_not_accepted": true, "email_sign_in_required": true, "instant_signup_disabled": true,
 	"invalid_request_body": true, "request_too_large": true, "invalid_request": true, "invalid_tools": true,
 	"ehbp_disabled": true, "invalid_ehbp_encapsulated_key": true, "invalid_ehbp_family": true,
 	"privacy_mode_ehbp_unsupported": true, "ehbp_pool_unsupported": true,

@@ -38,6 +38,7 @@
         "GET /auth/github/callback",
         "POST /auth/handoff/exchange",
         "POST /auth/demo-session",
+        "POST /v1/signup/instant",
         "POST /auth/api-keys",
         "POST /auth/api-keys/{key_id}/revoke",
         "POST /auth/wallet-sessions/challenges",
@@ -70,6 +71,8 @@
         "gateway/internal/router/cors.go",
         "gateway/internal/storage/wallet_login.go",
         "gateway/internal/storage/sqlite/wallet_login.go",
+        "gateway/internal/router/instant_signup.go",
+        "gateway/internal/router/instant_signup_blocklist.go",
         "gateway/internal/storage/sqlite/instant_signup.go",
         "gateway/internal/storage/email.go"
       ],
@@ -99,7 +102,8 @@
         "gateway/internal/storage/sqlite/wallet_login_test.go",
         "gateway/internal/auth/golden_fuzz_test.go",
         "gateway/internal/auth/wallet_login_test.go",
-        "gateway/internal/router/wallet_auth_test.go"
+        "gateway/internal/router/wallet_auth_test.go",
+        "gateway/internal/router/instant_signup_test.go"
       ],
       "adrs": ["ADR-001", "ADR-002", "ADR-003", "ADR-004"]
     },

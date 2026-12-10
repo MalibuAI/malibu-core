@@ -15587,6 +15587,54 @@
       }
     },
     {
+      "requirement_id": "SPEC-006-R031",
+      "spec_id": "SPEC-006",
+      "state": "pending",
+      "implementation": [
+        "gateway/internal/router/instant_signup.go:func (s *Server) handleInstantSignup",
+        "gateway/internal/router/instant_signup.go:func normalizeSignupEmail",
+        "gateway/internal/router/instant_signup.go:func signupSubnetKey",
+        "gateway/internal/router/instant_signup_blocklist.go:func blockedSignupEmailDomain",
+        "gateway/internal/router/auth_helpers.go:func isInstantSignupAccount",
+        "gateway/internal/router/auth_helpers.go:func (s *Server) isInstantSignupBounded",
+        "gateway/internal/router/auth_helpers.go:func (s *Server) chatStartRateForAccount",
+        "gateway/internal/router/auth_helpers.go:func (s *Server) noteInstantFunding",
+        "gateway/internal/router/prepaid.go:func (s *Server) handleBalance",
+        "gateway/internal/router/prepaid.go:func hasSpendablePrepaidBalance",
+        "gateway/internal/storage/email.go:func DomainsForCanonicalEmail",
+        "gateway/internal/router/auth_helpers.go:func (s *Server) concurrencyLimitForAccount",
+        "gateway/internal/router/chat_proxy.go:func (s *Server) admitChatStart",
+        "gateway/internal/router/admin.go:func (s *Server) handleKillSwitch",
+        "gateway/internal/storage/email.go:func CanonicalEmail",
+        "gateway/internal/storage/sqlite/instant_signup.go:func (s *Store) CreateInstantSignupAccount"
+      ],
+      "tests": [
+        "gateway/internal/router/instant_signup_test.go:func TestInstantSignupMintsWorkingFreeTierKey",
+        "gateway/internal/router/instant_signup_test.go:func TestInstantSignupNeverMintsForExistingEmail",
+        "gateway/internal/router/instant_signup_test.go:func TestInstantSignupCaps",
+        "gateway/internal/router/instant_signup_test.go:func TestInstantSignupConcurrentSameEmailMintsOnce",
+        "gateway/internal/router/instant_signup_test.go:func TestInstantSignupRejectsBadInput",
+        "gateway/internal/router/instant_signup_test.go:func TestInstantSignupDisabled",
+        "gateway/internal/router/instant_signup_test.go:func TestInstantSignupOffWithoutKeyHashSecret",
+        "gateway/internal/router/instant_bounds_test.go:func TestInstantSignupBoundsAdmissionAcrossEndpoints",
+        "gateway/internal/router/instant_signup_test.go:func TestInstantSignupRuntimeKillSwitch",
+        "gateway/internal/router/instant_bounds_test.go:func TestInstantSignupFundingNeedsConfirmedBalance",
+        "gateway/internal/router/instant_bounds_test.go:func TestCapacityPauseKeepsInstantSignupOff",
+        "gateway/internal/router/instant_bounds_test.go:func TestInstantSignupConcurrencyBoundAtAdmission",
+        "gateway/internal/router/instant_bounds_test.go:func TestInstantFundingProbeFollowsSpendableBalance",
+        "gateway/internal/storage/email_test.go:func TestCanonicalEmail",
+        "gateway/internal/storage/sqlite/golden_db_trace_test.go:func TestGoldenDBTrace_BuyerAuth"
+      ],
+      "journeys": [],
+      "evidence": [],
+      "gap": {
+        "verdict": "UNKNOWN",
+        "owner": "@Augustas11",
+        "issue": "https://github.com/Augustas11/macprovider/issues/1023",
+        "rationale": "Instant signup is implemented with handler, cap, race and DB-trace tests; pending until the gateway release is live and an agent signup is observed through api.malibu.tech."
+      }
+    },
+    {
       "requirement_id": "SPEC-051-R001",
       "spec_id": "SPEC-051",
       "state": "pending",

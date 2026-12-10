@@ -318,9 +318,13 @@ func TestCoordinatorClientHasNoBodyTimeout(t *testing.T) {
 		t.Fatalf("coordinator client Timeout=%s; it MUST be 0 — a client-level timeout is a hidden "+
 			"second request wall that overrides the router's per-phase deadlines (#760)", client.Timeout)
 	}
-	transport, ok := client.Transport.(*http.Transport)
+	retrying, ok := client.Transport.(*coordinatorRetryTransport)
 	if !ok {
-		t.Fatalf("coordinator transport is %T, want *http.Transport", client.Transport)
+		t.Fatalf("coordinator transport is %T, want *coordinatorRetryTransport", client.Transport)
+	}
+	transport, ok := retrying.base.(*http.Transport)
+	if !ok {
+		t.Fatalf("coordinator base transport is %T, want *http.Transport", retrying.base)
 	}
 	if transport.ResponseHeaderTimeout != cfg.CoordinatorHeaderTimeout() {
 		t.Fatalf("ResponseHeaderTimeout=%s want %s — lowering it to the connect budget reintroduces the #92/#171 regression",

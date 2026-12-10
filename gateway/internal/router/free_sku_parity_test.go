@@ -10,6 +10,7 @@ import (
 
 // Every $0 free SKU the OpenRouter catalog can advertise must be a declared
 // free SKU in coordinator billing, so wholesale statements bill it $0 too.
+// No listing sets FreeID today, so this guards free ids added later.
 func TestOpenRouterFreeIDsAreDeclaredWholesaleFreeSKUs(t *testing.T) {
 	raw, err := os.ReadFile(filepath.Join("..", "..", "..", "coordinator", "internal", "billing", "formula.go"))
 	if err != nil {

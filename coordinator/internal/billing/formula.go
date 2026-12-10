@@ -278,6 +278,14 @@ var wholesaleFreeSKUs = map[string]struct{}{
 	"mlx-community/llama-3.2-3b-instruct-4bit-free": {},
 }
 
+// IsTEEModelID reports whether id names a TEE-only model (-tee suffix, raw or
+// after model-key normalization). TEE models are served only by the
+// gateway's TEE route, never by a pool provider.
+func IsTEEModelID(id string) bool {
+	raw := strings.ToLower(strings.TrimSpace(id))
+	return strings.HasSuffix(raw, "-tee") || strings.HasSuffix(NormalizeModelKey(raw), "-tee")
+}
+
 // IsWholesaleFreeSKU reports whether the original buyer model string is a
 // declared D1a / SPEC-006 free SKU (case-insensitive, trimmed, exact).
 // Callers MUST pass the unmodified request_log.model, not NormalizeModelKey

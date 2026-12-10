@@ -11429,19 +11429,12 @@ func poolSettlementRequiresEnforce(mode string) bool {
 	return strings.TrimSpace(mode) == billing.RouteSnapshotModeEnforce
 }
 
-// isTEEModelID reports whether id names a TEE-only model (-tee suffix, raw or
-// after model-key normalization).
-func isTEEModelID(id string) bool {
-	raw := strings.ToLower(strings.TrimSpace(id))
-	return strings.HasSuffix(raw, "-tee") || strings.HasSuffix(billing.NormalizeModelKey(raw), "-tee")
-}
-
 func modelIDEqual(a, b string) bool {
 	// TEE models are served only by the gateway's TEE route, so a -tee id on
 	// either side never matches a pool provider or a pool allowlist entry.
 	// Every provider selector (routing, relay-blind, privacy class, pinned)
 	// compares through here.
-	if isTEEModelID(a) || isTEEModelID(b) {
+	if billing.IsTEEModelID(a) || billing.IsTEEModelID(b) {
 		return false
 	}
 	// Catalog-key ↔ served HF-id equivalence via rate-card normalization

@@ -1,6 +1,6 @@
 # SPEC-052 - Prepaid Wallet Balance
 
-**Version:** 0.4.0
+**Version:** 0.5.0
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/Augustas11/macprovider/issues/2644
@@ -9,7 +9,7 @@ Issue: https://github.com/Augustas11/macprovider/issues/2644
 {
   "spec_id": "SPEC-052",
   "title": "Prepaid Wallet Balance",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "path": "specs/SPEC-052-prepaid-wallet-balance.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -181,6 +181,49 @@ coordinator check and write in one transaction, before it scales out.
 coordinator cannot say whether it has one; a coordinator without the
 key-budget route (404) holds no budget, so rotation goes ahead.
 
+### SPEC-052-R007 - Low-balance alerts
+
+An account MAY set one low-balance alert: a threshold in credits (1e-6 USDC,
+at most 10^15) and an HTTPS webhook. `GET /v1/balance/alerts` returns it
+(`threshold_credits`, `threshold_usdc`, `enabled`, `webhook_url`, `secret_set`,
+`last_result`, `last_sent_at`, `last_attempt_at`). `PUT /v1/balance/alerts`
+replaces it with `{"threshold_credits": integer, "webhook_url": string or null,
+"enabled": bool, "rotate_secret": bool (optional)}`; enabling needs a webhook
+and a positive threshold. The coordinator makes a signing secret when a webhook
+is first saved or on `rotate_secret`, and returns it once, in that answer only.
+`POST /v1/balance/alerts/test` sends one `balance.test` event to the saved
+webhook, at most once a minute (429 `alert_test_rate_limited`), and answers only
+`{delivered, status, result}`, never the receiver's body or headers. A key with
+a budget that SPEC-052-R006 locks may read the alert but not change or test it
+(403 `key_budget_locked`). The gateway relays the coordinator's refusals only as
+`invalid_request_body`, `invalid_threshold`, `invalid_webhook_url` (400),
+`webhook_not_configured` (409), `alert_test_rate_limited` (429) and otherwise
+503 `balance_alerts_unavailable`.
+
+The coordinator sweeps enabled alerts each minute. An alert is armed while the
+available balance (USDC and promo) is at or above its threshold. The first sweep
+that finds an armed alert below its threshold claims it, in one conditional
+write, and sends one `balance.low` event; it is not sent again until the
+balance is back at or above the threshold, and never within an hour of the
+last one. A failed delivery is retried with backoff (1, 4, 16, 60 minutes)
+under the same event `id`, at most 5 attempts per crossing. Saving the
+configuration re-arms the alert.
+
+Each event is a JSON POST with `Malibu-Event`, `Malibu-Delivery` (the event
+`id`) and `Malibu-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256 of
+"<t>.<body>" with the signing secret>`. The body carries `id`, `type`,
+`created_at`, `account_id`, `available_credits`, `available_usdc`,
+`threshold_credits` and `threshold_usdc`.
+
+A webhook URL MUST be `https://` on port 443 with a public host name or public
+IP, no credentials and no fragment, and is checked when saved. The coordinator
+MUST refuse to connect to any address that is not public unicast (loopback,
+private, link-local and metadata, shared, reserved, multicast, and IPv6
+prefixes that embed or tunnel to IPv4), checked at connect time for every
+address dialed, so a host that resolves or rebinds to a private address is
+not reached. It MUST NOT use a proxy or follow redirects, MUST bound each
+delivery to 5 seconds, and MUST NOT return the receiver's answer.
+
 ## 4. Implementation, tests, and journeys
 
 `CONFORMANCE.json` maps each requirement to its code and tests. The live journey is
@@ -188,6 +231,7 @@ one wallet top-up followed by one paid request through the Malibu gateway.
 
 ## 5. Changelog
 
+- 0.5.0 - Add SPEC-052-R007 low-balance alerts: `GET`/`PUT /v1/balance/alerts`, `POST /v1/balance/alerts/test`, signed `balance.low` webhooks once per crossing with cooldown and retries, and SSRF-safe delivery.
 - 0.4.0 - Add the buyer key routes `GET /v1/keys` and `PATCH /v1/keys/{key_id}`, the `key_budget_rotation_blocked` and `key_budget_locked` refusals (a budgeted key cannot change budgets or revoke other keys, except the sole key of a key-only account), and the gateway's per-account key-management serialization (single instance) to SPEC-052-R006.
 - 0.3.0 - Add SPEC-052-R006 per-key spending budgets (`key_budget_exceeded`).
 - 0.2.0 - Document `deposit_rails` and optional `tron_trc20` rail descriptor on `GET /v1/balance` (cross-referenced to SPEC-053-R006).

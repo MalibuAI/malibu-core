@@ -39,7 +39,8 @@ func isPrepaidAccount(accountID string) bool {
 }
 
 // handleBalance serves GET /v1/balance, POST /v1/balance/topup (x402),
-// POST /v1/balance/deposit-intent, POST /v1/balance/deposit-tx, and POST /v1/balance/account.
+// POST /v1/balance/deposit-intent, POST /v1/balance/deposit-tx, POST /v1/balance/account,
+// GET and PUT /v1/balance/alerts, and POST /v1/balance/alerts/test.
 func (s *Server) handleBalance(w http.ResponseWriter, r *http.Request) {
 	route, method := "balance", http.MethodGet
 	forwardBody := false
@@ -53,6 +54,12 @@ func (s *Server) handleBalance(w http.ResponseWriter, r *http.Request) {
 		route, method, forwardBody = "deposit-tx", http.MethodPost, true
 	case "/account":
 		s.handlePrepaidAccount(w, r)
+		return
+	case "/alerts":
+		s.handleBalanceAlerts(w, r, false)
+		return
+	case "/alerts/test":
+		s.handleBalanceAlerts(w, r, true)
 		return
 	default:
 		writeError(w, http.StatusNotFound, "invalid_request_error", "not_found", "Not Found")

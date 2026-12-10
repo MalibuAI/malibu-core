@@ -16918,6 +16918,44 @@
       }
     },
     {
+      "requirement_id": "SPEC-052-R007",
+      "spec_id": "SPEC-052",
+      "state": "pending",
+      "implementation": [
+        "coordinator/internal/webhook/webhook.go:ValidateURL",
+        "coordinator/internal/webhook/webhook.go:PublicAddr",
+        "coordinator/internal/webhook/webhook.go:NewClient",
+        "coordinator/internal/webhook/webhook.go:Post",
+        "coordinator/internal/billing/balance_alert.go:SetBalanceAlert",
+        "coordinator/internal/billing/balance_alert.go:ClaimBalanceAlert",
+        "coordinator/internal/billing/balance_alert.go:RecordBalanceAlertDelivery",
+        "coordinator/internal/billing/balance_alert.go:RearmBalanceAlert",
+        "coordinator/internal/billing/balance_alert.go:ClaimBalanceAlertTest",
+        "coordinator/internal/prepaid/balance_alerts.go:putBalanceAlert",
+        "coordinator/internal/prepaid/balance_alerts.go:testBalanceAlert",
+        "coordinator/internal/prepaid/balance_alerts.go:sweepBalanceAlerts",
+        "coordinator/internal/prepaid/balance_alerts.go:checkBalanceAlert",
+        "gateway/internal/router/balance_alerts.go:handleBalanceAlerts",
+        "gateway/internal/router/balance_alerts.go:callerKeyLocked"
+      ],
+      "tests": [
+        "coordinator/internal/webhook/webhook_test.go:TestPublicAddr",
+        "coordinator/internal/webhook/webhook_test.go:TestValidateURL",
+        "coordinator/internal/webhook/webhook_test.go:TestClientSignsAndRefusesPrivateAddresses",
+        "coordinator/internal/prepaid/balance_alerts_test.go:TestBalanceAlertConfiguration",
+        "coordinator/internal/prepaid/balance_alerts_test.go:TestBalanceAlertSweep",
+        "gateway/internal/router/balance_alerts_test.go:TestBalanceAlertsGateway"
+      ],
+      "journeys": [],
+      "evidence": [],
+      "gap": {
+        "verdict": "DECISION_REQUIRED",
+        "owner": "@Augustas11",
+        "issue": "https://github.com/Augustas11/macprovider/issues/2644",
+        "rationale": "Low-balance alerts are pending until a live account's balance crosses its threshold and its webhook receives one signed balance.low event."
+      }
+    },
+    {
       "requirement_id": "SPEC-053-R001",
       "spec_id": "SPEC-053",
       "state": "pending",

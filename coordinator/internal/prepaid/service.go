@@ -13,11 +13,13 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/augstar/macprovider-coordinator/internal/auth"
 	"github.com/augstar/macprovider-coordinator/internal/billing"
 	"github.com/augstar/macprovider-coordinator/internal/payout"
+	"github.com/augstar/macprovider-coordinator/internal/webhook"
 	"github.com/rs/zerolog"
 )
 
@@ -112,6 +114,8 @@ type Config struct {
 }
 
 type Service struct {
+	alertClient           *webhook.Client
+	alertClientOnce       sync.Once
 	cfg                   Config
 	verifyingContract     string
 	store                 Store
@@ -193,6 +197,9 @@ func New(cfg Config, store Store) *Service {
 // Run credits payments left pending and charges finished requests until ctx
 // ends.
 func (s *Service) Run(ctx context.Context) {
+	if store, ok := s.store.(BalanceAlertStore); ok {
+		go s.runBalanceAlerts(ctx, store)
+	}
 	t := time.NewTicker(chargeInterval)
 	defer t.Stop()
 	for {
@@ -347,6 +354,12 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.listKeyBudgets(w, r, account[0])
 	case strings.HasPrefix(route, "key-budgets/") && r.Method == http.MethodPut:
 		s.putKeyBudget(w, r, account[0], strings.TrimPrefix(route, "key-budgets/"))
+	case route == "balance-alerts" && r.Method == http.MethodGet:
+		s.getBalanceAlert(w, r, account[0])
+	case route == "balance-alerts" && r.Method == http.MethodPut:
+		s.putBalanceAlert(w, r, account[0])
+	case route == "balance-alerts/test" && r.Method == http.MethodPost:
+		s.testBalanceAlert(w, r, account[0])
 	default:
 		writeError(w, http.StatusNotFound, "invalid_request_error", "not_found", "Not found")
 	}

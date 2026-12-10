@@ -172,6 +172,9 @@ type Store interface {
 	storage.CapacityStore
 	storage.HealthStore
 	storage.ExplorerStore
+	// HasImportRecord reports whether the database was seeded by
+	// -import-db (deploy/tee/DB-IMPORT.md); see loadRuntimeKillSwitch.
+	HasImportRecord(ctx context.Context) (bool, error)
 }
 
 // ReadStore is the narrow, write-free view of the gateway database used
@@ -288,9 +291,24 @@ func New(cfg config.Config, store Store, oauth auth.OAuthProvider, opts ...Optio
 	return s
 }
 
+// loadRuntimeKillSwitch applies the stored runtime kill switch over the
+// config. If it cannot be read, an imported database (one carrying the
+// -import-db record) fails closed: every switch is set, because the
+// measured staging config is open and the stored lockdown is what keeps an
+// imported production database closed. A failed record lookup fails closed
+// too. A database without the record keeps the config, as before.
 func (s *Server) loadRuntimeKillSwitch(ctx context.Context) {
 	state, err := s.store.GetKillSwitch(ctx)
 	if err != nil {
+		imported, lookupErr := s.store.HasImportRecord(ctx)
+		if imported || lookupErr != nil {
+			s.cfg.KillSwitch.DemoOnly = true
+			s.cfg.KillSwitch.AllPublicAPI = true
+			s.cfg.KillSwitch.InstantSignupOff = true
+			slog.Error("runtime kill switch load failed; failing closed with every kill switch set",
+				"error", err, "import_record", imported, "import_record_error", lookupErr)
+			return
+		}
 		slog.Warn("runtime kill switch load failed", "error", err)
 		return
 	}

@@ -369,6 +369,14 @@ func readImportRecord(ctx context.Context, q interface {
 	return rec, true, nil
 }
 
+// HasImportRecord reports whether this database carries the import record
+// written by -import-db. router.loadRuntimeKillSwitch uses it to fail closed
+// when the kill switch of an imported database cannot be read.
+func (s *Store) HasImportRecord(ctx context.Context) (bool, error) {
+	_, found, err := readImportRecord(ctx, s.db)
+	return found, err
+}
+
 // ReadImportRecord reads the import record of an installed gateway.db over
 // a read-only connection. found is false for a database that was not
 // produced by -import-db.
@@ -380,4 +388,18 @@ func ReadImportRecord(ctx context.Context, path string) (ImportRecord, bool, err
 	defer db.Close()
 	db.SetMaxOpenConns(1)
 	return readImportRecord(ctx, db)
+}
+
+// ReadKillSwitch reads the runtime kill switch of an installed gateway.db
+// over a read-only connection, with the gateway's own reader
+// (Store.GetKillSwitch). -import-db calls it on every boot of an imported
+// database and fails the boot if it errors.
+func ReadKillSwitch(ctx context.Context, path string) (storage.KillSwitchState, error) {
+	db, err := sql.Open("sqlite", sqliteURIPath(path)+"?mode=ro&_pragma=busy_timeout%3d5000&_pragma=query_only(1)")
+	if err != nil {
+		return storage.KillSwitchState{}, err
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	return (&Store{db: db}).GetKillSwitch(ctx)
 }

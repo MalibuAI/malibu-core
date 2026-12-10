@@ -1210,3 +1210,38 @@ func TestNonImportedDatabaseRestarts(t *testing.T) {
 		t.Fatalf("real socket env: %v %v", out, err)
 	}
 }
+
+// TestImportedDatabaseUnreadableKillSwitchFailsBoot: on a boot of an
+// imported database, -import-db reads the runtime kill switch with the
+// gateway's own reader and fails the boot if it errors (the gateway would
+// otherwise rely on its fail-closed rule alone). Nothing is emitted.
+func TestImportedDatabaseUnreadableKillSwitchFailsBoot(t *testing.T) {
+	f := exportFixture(t, newSourceDB(t, nil))
+	dbPath := filepath.Join(t.TempDir(), "gateway.db")
+	if out, err := runImport(t, dbPath, f.env(), f.srv, nil); err != nil || out != OutcomeImported {
+		t.Fatalf("import: %v %v", out, err)
+	}
+	if out, err := runImport(t, dbPath, Env{}, nil, &fakeEmitter{}); err != nil || out != OutcomeRestart {
+		t.Fatalf("readable kill switch: %v %v", out, err)
+	}
+
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustExec(t, db, `UPDATE runtime_config SET value = '{not json' WHERE key = 'kill_switch'`)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	for name, env := range map[string]Env{"restart": {}, "already imported": f.env()} {
+		em := &fakeEmitter{}
+		out, err := runImport(t, dbPath, env, nil, em)
+		if err == nil || !strings.Contains(err.Error(), "read runtime kill switch") {
+			t.Fatalf("%s: got %v %v", name, out, err)
+		}
+		if len(em.events) != 0 {
+			t.Fatalf("%s: emitted %d event(s) for a failed boot", name, len(em.events))
+		}
+	}
+}

@@ -149,8 +149,8 @@ func (o *Options) logf(format string, args ...any) {
 //
 // Re-measurement: RTMR3 starts empty on every boot. So on every run where
 // gateway.db exists and carries an import record, the import event is
-// emitted again with the recorded sha. No socket configured, or a failed
-// emission, fails the run (closed). A database without a record (a normal,
+// emitted again with the recorded sha. No socket configured, an unreadable
+// runtime kill switch, or a failed emission, fails the run (closed). A database without a record (a normal,
 // non-import deploy) needs no socket, and nothing is emitted for it even
 // when one is configured.
 func Import(ctx context.Context, opts Options) (Outcome, error) {
@@ -201,6 +201,13 @@ func Import(ctx context.Context, opts Options) (Outcome, error) {
 		}
 		if found && emitter == nil {
 			return "", fmt.Errorf("imported database requires the measurement socket: set %s", EnvEventSocket)
+		}
+		// Belt and braces for the gateway's fail-closed rule: an imported
+		// database whose kill switch cannot be read does not boot.
+		if found {
+			if _, err := sqlite.ReadKillSwitch(ctx, dbPath); err != nil {
+				return "", fmt.Errorf("imported database: read runtime kill switch: %w", err)
+			}
 		}
 		if found && emitter != nil {
 			if err := emitImportEvent(ctx, emitter, record.SHA256); err != nil {

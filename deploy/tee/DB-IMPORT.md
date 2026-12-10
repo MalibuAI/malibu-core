@@ -303,11 +303,24 @@ can lift any part of the lockdown:
 
 Nothing lifts it automatically: no timer in the gateway calls these paths.
 
-The gateway applies the stored kill switch at startup only if it can read
-it; on a read error it keeps the measured config. So the measured staging
-config must set `kill_switch.all_public_api`, `kill_switch.demo_only` and
-`kill_switch.instant_signup_off` to `true` (the compose change in the
-follow-up enforces this), and a read error then falls back to locked.
+The measured staging config stays open (all three kill switches off), so
+the staging endpoint serves tests before any import. An imported database
+is closed by its stored kill switch, and the gateway fails closed when it
+cannot read it:
+
+- If the stored kill switch reads, the gateway applies it, as before.
+- If the read fails and the database carries the `db_import` record, or the
+  record lookup itself fails, the gateway sets `all_public_api`,
+  `demo_only` and `instant_signup_off` and logs at error level.
+- If the read fails and the database cleanly has no `db_import` record (a
+  normal, non-imported database), the gateway keeps the config and logs a
+  warning. Production behaviour is unchanged.
+
+As a second check, the import step reads the stored kill switch with the
+gateway's own reader on every boot where `gateway.db` carries an import
+record, and fails the boot if the read errors ("read runtime kill switch").
+Recovery is the same as for a missing socket: the volume is untouched, so
+fix the cause or destroy the volume and start over.
 
 ## Crash behaviour
 

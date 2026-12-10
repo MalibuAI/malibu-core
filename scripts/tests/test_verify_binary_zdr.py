@@ -57,6 +57,12 @@ class TestVerifyBinaryZDR(unittest.TestCase):
             self.assertFalse(proof["passed"])
             self.assertEqual(len(proof["violations"]), 3)
 
+    def test_default_policy_bans_persistence_entry_points(self) -> None:
+        from scripts.release.verify_binary_zdr import DEFAULT_BANNED_SYMBOL_PREFIXES
+
+        for sym in ("os.WriteFile", "os.Create", "os.Rename", "syscall.Creat", "os.MkdirAll"):
+            self.assertTrue(any(sym.startswith(p) for p in DEFAULT_BANNED_SYMBOL_PREFIXES), sym)
+
 
 if __name__ == "__main__":
     unittest.main()

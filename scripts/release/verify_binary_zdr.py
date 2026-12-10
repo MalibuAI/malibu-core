@@ -41,6 +41,22 @@ DEFAULT_BANNED_SYMBOL_PREFIXES = (
     "os.MkdirAll",
     "os.CreateTemp",
     "os.WriteFile",
+    # Write-only filesystem entry points. Each is absent from the zdr_ramonly
+    # tee-router today, so banning them keeps the gate zero-exception while
+    # closing the most direct alternatives to os.WriteFile. Generic
+    # os.OpenFile is still linked (os.Open needs it); write-flag use of it is
+    # rejected at source level by scripts/golden/lint_guards.py.
+    "os.Create",
+    "os.Rename",
+    "os.Truncate",
+    "os.Chmod",
+    "os.Chtimes",
+    "os.Link",
+    "os.Symlink",
+    "syscall.Creat",
+    "syscall.Rename",
+    "syscall.Ftruncate",
+    "syscall.Mknod",
 )
 
 

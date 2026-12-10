@@ -51,6 +51,9 @@ coordinator/dist/*.bak
 
 # Phase 5 gateway build artifacts
 gateway/dist/gateway-linux-amd64
+gateway/dist/tee-router-linux-amd64
+gateway/dist/tee-router-linux-amd64.*.json
+gateway/dist/.tee-router-stage.*
 
 # Phase 4 production config was previously gitignored to keep an inline
 # operator API key local. All secret-shaped fields are now env-indirected

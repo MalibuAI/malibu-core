@@ -40,7 +40,7 @@
     },
     "inference-loop": {
       "spec_file": "golden/specs/inference-loop.spec.json",
-      "spec_sha256": "99ef51e552a6103fdf204ca8659d573efdc1f09d13dfac084520a2f1b79eb0b4",
+      "spec_sha256": "d939a0d75416a9b7f59ed3d5574b6c074f2e310c46acff3a222e7d2a92d29080",
       "broken_config": "golden/specs/inference-loop.broken.json",
       "broken_sha256": "8da9771398d2f8423cf12de46a38f1555dc3f7e76ad99d3410c08a2156d0bf75",
       "modeled_files": [
@@ -61,6 +61,8 @@
         "gateway/internal/router/stream_ordering.go",
         "gateway/internal/router/stream_fsm.go",
         "gateway/cmd/tee-router/main.go",
+        "gateway/cmd/tee-router/keyfile_disk.go",
+        "gateway/cmd/tee-router/keyfile_ramonly.go",
         "coordinator/internal/buyer/catalog_models.go",
         "coordinator/internal/buyer/model_capabilities.go",
         "coordinator/internal/buyer/server.go",
@@ -167,14 +169,16 @@
     },
     "zdr-confinement": {
       "spec_file": "golden/specs/zdr-confinement.spec.json",
-      "spec_sha256": "f85032b2b31b4907b0c2cc4de44e68a1acfef4f0aca62ecda24e6c52956658b6",
+      "spec_sha256": "51291412640d0fff41fb8a47aedf4f14058ff9e30f26692612fbeb5229b431e1",
       "broken_config": "golden/specs/zdr-confinement.broken.json",
       "broken_sha256": "d08ebea4787ef04cbca8ed9c0ef500554164781ded750064b913888f4dfcde95",
       "modeled_files": [
         "ehbp/identity.go",
         "ehbp/middleware.go",
         "ehbp/tdx_binding.go",
-        "gateway/cmd/tee-router/main.go"
+        "gateway/cmd/tee-router/main.go",
+        "gateway/cmd/tee-router/keyfile_disk.go",
+        "gateway/cmd/tee-router/keyfile_ramonly.go"
       ]
     }
   }

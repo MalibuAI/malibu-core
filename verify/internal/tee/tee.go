@@ -2,12 +2,14 @@
 // EHBP RFC 9458 HPKE keys and Confined ZDR profile digests (SPEC-054, #20).
 //
 // Scope: this stdlib-only verifier parses Intel TDX v4/v5 quotes, verifies the
-// Intel DCAP ECDSA-P256 quote signature, QE report, and PCK certificate chain
-// against a pinned Intel SGX Root CA (see dcap.go), checks constant-time
-// `report_data` binding (`SHA256(ohttp-keys) || confinement_hash`), and can pin
-// expected MRTD / RTMR0-3 measurements. `Result.QuoteSignatureVerified` is true
-// only when the full DCAP chain verified. TCB level, QE Identity, and PCK CRL
-// collateral from Intel PCS are not evaluated (`tcb_status: not_evaluated`).
+// Intel DCAP ECDSA-P256 quote signature, Intel TD Quoting Enclave identity,
+// PCK certificate chain against a pinned Intel SGX Root CA, and TD policy (see
+// dcap.go and pckcert.go; SPEC-054-R006), checks constant-time `report_data`
+// binding (`SHA256(ohttp-keys) || confinement_hash`), and can pin TD
+// measurements. `Result.QuoteSignatureVerified` is true only when the full DCAP
+// chain verified. TCB level, QE Identity TCB levels, and PCK CRL collateral
+// from Intel PCS are not evaluated (`tcb_status: not_evaluated`), so a passing
+// result is reported as PARTIAL until that and code-identity pins are in place.
 //
 // Zero external dependencies (Go standard library only).
 package tee
@@ -70,10 +72,15 @@ type VerifyOptions struct {
 	ExpectedBinaryProofHash string
 	// ExpectedMRTD / ExpectedRTMR pin 96-hex (48-byte) TD measurements. Pins
 	// are only satisfied by measurements from a DCAP-verified quote.
-	ExpectedMRTD      string
-	ExpectedRTMR      [4]string
-	RequireAttested   bool
-	RequireRAMOnlyKey bool
+	ExpectedMRTD string
+	ExpectedRTMR [4]string
+	// ExpectedMRConfigID / ExpectedMROwner / ExpectedMROwnerConfig pin the
+	// 48-byte TD configuration fields the same way.
+	ExpectedMRConfigID    string
+	ExpectedMROwner       string
+	ExpectedMROwnerConfig string
+	RequireAttested       bool
+	RequireRAMOnlyKey     bool
 	// AllowUnsignedQuote downgrades a failed Intel DCAP check to an advisory
 	// result. The zero value requires a DCAP-verified quote whenever a quote
 	// is checked.
@@ -85,6 +92,21 @@ type VerifyOptions struct {
 
 // TCBStatusNotEvaluated reports that Intel PCS TCB/QE Identity/CRL collateral was not checked.
 const TCBStatusNotEvaluated = "not_evaluated"
+
+// Result statuses. PARTIAL means every required check passed but the result
+// does not establish everything a buyer relies on; Limitations says what.
+const (
+	StatusValid   = "VALID"
+	StatusPartial = "PARTIAL"
+	StatusInvalid = "INVALID"
+)
+
+// Limitations reported on a PARTIAL result.
+const (
+	LimitationNoDCAPQuote     = "quote_not_dcap_verified"
+	LimitationCodeNotPinned   = "code_identity_not_pinned"
+	LimitationTCBNotEvaluated = "tcb_not_evaluated"
+)
 
 // CheckResult records an individual cryptographic or policy check outcome.
 type CheckResult struct {
@@ -114,8 +136,12 @@ type Result struct {
 	TDXMeasurements        *TDXMeasurements `json:"tdx_measurements,omitempty"`
 	PCKRootSHA256          string           `json:"pck_root_sha256,omitempty"`
 	TCBStatus              string           `json:"tcb_status,omitempty"`
-	Checks                 []CheckResult    `json:"checks"`
-	Reasons                []string         `json:"reasons,omitempty"`
+	// CodeIdentityPinned is true when MRTD and RTMR0-3 were all pinned and
+	// matched a DCAP-verified quote.
+	CodeIdentityPinned bool          `json:"code_identity_pinned"`
+	Limitations        []string      `json:"limitations,omitempty"`
+	Checks             []CheckResult `json:"checks"`
+	Reasons            []string      `json:"reasons,omitempty"`
 }
 
 // ParseTDXQuoteReportData extracts the 64-byte report_data and quote version
@@ -228,7 +254,7 @@ func Verify(ohttpKeys []byte, bundle AttestationBundle, opts VerifyOptions) Resu
 			}
 
 			// 6. TDX quote: Intel DCAP signature chain, then report_data binding
-			if bundle.Attested || opts.RequireAttested || !opts.AllowUnsignedQuote || strings.TrimSpace(bundle.QuoteHex) != "" {
+			if bundle.Attested || opts.RequireAttested || strings.TrimSpace(bundle.QuoteHex) != "" {
 				if !bundle.Attested || strings.TrimSpace(bundle.QuoteHex) == "" {
 					fail("tdx_quote_present", "TDX hardware attestation quote is missing or unattested")
 				} else {
@@ -276,12 +302,25 @@ func Verify(ohttpKeys []byte, bundle AttestationBundle, opts VerifyOptions) Resu
 		}
 	}
 
-	if len(res.Reasons) == 0 {
-		res.Valid = true
-		res.Status = "VALID"
-	} else {
+	if len(res.Reasons) != 0 {
 		res.Valid = false
-		res.Status = "INVALID"
+		res.Status = StatusInvalid
+		return res
+	}
+	res.Valid = true
+	if !res.QuoteSignatureVerified {
+		res.Limitations = append(res.Limitations, LimitationNoDCAPQuote)
+	} else {
+		if !res.CodeIdentityPinned {
+			res.Limitations = append(res.Limitations, LimitationCodeNotPinned)
+		}
+		if res.TCBStatus == TCBStatusNotEvaluated {
+			res.Limitations = append(res.Limitations, LimitationTCBNotEvaluated)
+		}
+	}
+	res.Status = StatusValid
+	if len(res.Limitations) > 0 {
+		res.Status = StatusPartial
 	}
 	return res
 }

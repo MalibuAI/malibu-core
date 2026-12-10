@@ -31,6 +31,7 @@ func runTEEWithClient(args []string, stdout, stderr io.Writer, httpClient *http.
 	var expectedProof string
 	var expectedMRTD string
 	var expectedRTMR [4]string
+	var expectedMRConfigID, expectedMROwner, expectedMROwnerConfig string
 	var requireAttested bool
 	var requireQuoteSig bool
 	var requireRAMOnly bool
@@ -47,7 +48,10 @@ func runTEEWithClient(args []string, stdout, stderr io.Writer, httpClient *http.
 	for i := range expectedRTMR {
 		fs.StringVar(&expectedRTMR[i], fmt.Sprintf("expected-rtmr%d", i), "", fmt.Sprintf("optional 96-hex Intel TDX RTMR%d to pin (requires a DCAP-verified quote)", i))
 	}
-	fs.BoolVar(&requireQuoteSig, "require-quote-signature", true, "require Intel DCAP verification (quote signature, Intel TD QE identity, PCK chain to the pinned Intel SGX Root CA, non-debug TD); applies whenever a quote is checked, including with --require-attested=false")
+	fs.StringVar(&expectedMRConfigID, "expected-mrconfigid", "", "optional 96-hex Intel TDX MRCONFIGID to pin (requires a DCAP-verified quote)")
+	fs.StringVar(&expectedMROwner, "expected-mrowner", "", "optional 96-hex Intel TDX MROWNER to pin (requires a DCAP-verified quote)")
+	fs.StringVar(&expectedMROwnerConfig, "expected-mrownerconfig", "", "optional 96-hex Intel TDX MROWNERCONFIG to pin (requires a DCAP-verified quote)")
+	fs.BoolVar(&requireQuoteSig, "require-quote-signature", true, "when a quote is checked (attested bundle, --require-attested, or a quote present), require Intel DCAP verification: quote signature, Intel TD QE identity, PCK chain to the pinned Intel SGX Root CA, non-debug TD. false records DCAP failures (including debug TDs) as advisory and the result is at best PARTIAL")
 	fs.BoolVar(&requireAttested, "require-attested", true, "require a valid hardware TDX quote committing to report_data")
 	fs.BoolVar(&requireRAMOnly, "require-ram-only", true, "require ram_only_key=true")
 	fs.BoolVar(&allowInsecureHTTP, "allow-insecure-http", false, "allow cleartext http:// for non-loopback hosts (not recommended)")
@@ -89,13 +93,18 @@ func runTEEWithClient(args []string, stdout, stderr io.Writer, httpClient *http.
 		}
 	}
 
-	measurementPins := map[string]string{"--expected-mrtd": expectedMRTD}
+	measurementPins := []struct{ flagName, val string }{{"--expected-mrtd", expectedMRTD}}
 	for i, v := range expectedRTMR {
-		measurementPins[fmt.Sprintf("--expected-rtmr%d", i)] = v
+		measurementPins = append(measurementPins, struct{ flagName, val string }{fmt.Sprintf("--expected-rtmr%d", i), v})
 	}
-	for flagName, v := range measurementPins {
-		if strings.TrimSpace(v) != "" && !tee.ValidateMeasurementPin(v) {
-			fmt.Fprintf(stderr, "usage error: %s must be 96 hex characters\n", flagName)
+	measurementPins = append(measurementPins,
+		struct{ flagName, val string }{"--expected-mrconfigid", expectedMRConfigID},
+		struct{ flagName, val string }{"--expected-mrowner", expectedMROwner},
+		struct{ flagName, val string }{"--expected-mrownerconfig", expectedMROwnerConfig},
+	)
+	for _, pin := range measurementPins {
+		if strings.TrimSpace(pin.val) != "" && !tee.ValidateMeasurementPin(pin.val) {
+			fmt.Fprintf(stderr, "usage error: %s must be 96 hex characters\n", pin.flagName)
 			return exitUsage
 		}
 	}
@@ -112,6 +121,9 @@ func runTEEWithClient(args []string, stdout, stderr io.Writer, httpClient *http.
 		ExpectedBinaryProofHash: expectedProof,
 		ExpectedMRTD:            expectedMRTD,
 		ExpectedRTMR:            expectedRTMR,
+		ExpectedMRConfigID:      expectedMRConfigID,
+		ExpectedMROwner:         expectedMROwner,
+		ExpectedMROwnerConfig:   expectedMROwnerConfig,
 		RequireAttested:         requireAttested,
 		AllowUnsignedQuote:      !requireQuoteSig,
 		RequireRAMOnlyKey:       requireRAMOnly,
@@ -153,9 +165,12 @@ func runTEEWithClient(args []string, stdout, stderr io.Writer, httpClient *http.
 				fmt.Fprintf(stdout, "  mrtd:  %s\n  rtmr0: %s\n  rtmr1: %s\n  rtmr2: %s\n  rtmr3: %s\n  td_attributes: %s\n", m.MRTD, m.RTMR0, m.RTMR1, m.RTMR2, m.RTMR3, m.TDAttributes)
 			}
 			if res.QuoteSignatureVerified {
-				fmt.Fprintf(stdout, "  note: Intel DCAP quote signature, QE report, and PCK chain verified to pinned Intel SGX Root CA; TCB status not evaluated\n")
+				fmt.Fprintf(stdout, "  note: Intel DCAP quote, TD Quoting Enclave identity, PCK chain to pinned Intel SGX Root CA, and non-debug TD verified\n")
 			} else {
-				fmt.Fprintf(stdout, "  note: Intel DCAP quote signature NOT verified (structural report_data binding only)\n")
+				fmt.Fprintf(stdout, "  note: Intel DCAP quote NOT verified (structural report_data binding only)\n")
+			}
+			for _, l := range res.Limitations {
+				fmt.Fprintf(stdout, "  LIMITATION: %s\n", limitationText(l))
 			}
 			for _, reason := range res.Reasons {
 				fmt.Fprintf(stdout, "  FAIL: %s\n", reason)
@@ -163,8 +178,23 @@ func runTEEWithClient(args []string, stdout, stderr io.Writer, httpClient *http.
 		}
 	}
 
-	if res.Valid {
+	switch res.Status {
+	case tee.StatusValid:
 		return exitValid
+	case tee.StatusPartial:
+		return exitPartial
 	}
 	return exitInvalid
+}
+
+func limitationText(l string) string {
+	switch l {
+	case tee.LimitationNoDCAPQuote:
+		return "no Intel DCAP-verified TDX quote (hardware attestation not established)"
+	case tee.LimitationCodeNotPinned:
+		return "code identity not pinned: pass --expected-mrtd and --expected-rtmr0..3 to prove which image and app run in the TD"
+	case tee.LimitationTCBNotEvaluated:
+		return "TCB level and PCK revocation not evaluated against Intel PCS collateral"
+	}
+	return l
 }

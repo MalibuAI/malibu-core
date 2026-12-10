@@ -37,9 +37,33 @@ go run testdata/dcap/gen/main.go
 
 Regeneration creates new keys, so all synthetic files change together.
 
+## Adversarial quotes
+
+`adversarial/*.dat` are hand-built quotes signed under a second throwaway test
+root (`adversarial/root.der`). They cover DER, X.509 and PEM edge cases that a
+general-purpose certificate library would build or accept differently:
+non-minimal encodings, versions, critical extensions, name and time formats,
+compressed keys, trailing data, and PEM framing. Regenerate from
+`verify/internal/tee` with:
+
+```bash
+go run testdata/dcap/gen/adversarial/main.go
+```
+
 ## Shared manifest
 
-`vectors.json` lists every vector with its expected outcome and stable error
-code. The Go tests (`dcap_test.go:TestDCAPSharedVectors`) and the JavaScript
-tests in MalibuAI/malibu (`test/tdx-dcap.test.mjs`) both run it, so the two
-verifiers must agree on every entry.
+`vectors.json` lists every vector with its root, an optional single-byte
+`flip`, and the expected outcome and stable error code. The Go tests
+(`dcap_test.go:TestDCAPSharedVectors`) and the JavaScript tests in
+MalibuAI/malibu (`test/tdx-dcap.test.mjs`) both run it, so the two verifiers
+must agree on every entry.
+
+`SHA256SUMS` lists every vector file and the manifest. After regenerating or
+editing any of them, rebuild it from this directory with:
+
+```bash
+find . -type f \( -name '*.dat' -o -name '*.der' -o -name 'vectors.json' \) | sed 's|^\./||' | LC_ALL=C sort | xargs shasum -a 256 > SHA256SUMS
+```
+
+then copy `synthetic/`, `adversarial/`, `vectors.json` and `SHA256SUMS` to
+`test/fixtures/dcap/` in MalibuAI/malibu. Both test suites check the sums.

@@ -70,14 +70,14 @@ func TestRunTEEReturnsValidInvalidAndUsageExitCodes(t *testing.T) {
 		"--require-quote-signature=false",
 		"--json",
 	}, &out, &errBuf, srv.Client())
-	if code != exitValid {
-		t.Fatalf("exit = %d, want %d; stdout=%s stderr=%s", code, exitValid, out.String(), errBuf.String())
+	if code != exitPartial {
+		t.Fatalf("exit = %d, want %d (PARTIAL); stdout=%s stderr=%s", code, exitPartial, out.String(), errBuf.String())
 	}
 	var parsed tee.Result
 	if err := json.Unmarshal(out.Bytes(), &parsed); err != nil {
 		t.Fatalf("unmarshal JSON output: %v", err)
 	}
-	if !parsed.Valid || parsed.Status != "VALID" || parsed.QuoteSignatureVerified {
+	if !parsed.Valid || parsed.Status != tee.StatusPartial || parsed.QuoteSignatureVerified || len(parsed.Limitations) == 0 {
 		t.Fatalf("unexpected JSON result: %+v", parsed)
 	}
 

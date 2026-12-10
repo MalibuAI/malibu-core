@@ -6,9 +6,7 @@ import (
 	"crypto/elliptic"
 	"crypto/sha256"
 	"crypto/subtle"
-	"crypto/x509"
 	_ "embed"
-	"encoding/asn1"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/pem"
@@ -33,8 +31,13 @@ import (
 //  3. QE report_data[0:32] == SHA256(attestation_key || qe_auth_data) and
 //     QE report_data[32:64] is zero, binding the attestation key to the QE.
 //  4. The quote header || TD report body is signed by the attestation key.
-//  5. TD policy: the TD is not a debug TD (TDATTRIBUTES.DEBUG == 0) and
-//     SEAMATTRIBUTES is zero.
+//  5. TD policy: the TD is not a debug TD (TDATTRIBUTES.DEBUG == 0),
+//     SEAMATTRIBUTES is zero, MRSIGNERSEAM is zero (Intel-signed TDX module),
+//     and the quote header carries Intel's QE vendor ID.
+//
+// Certificates and PEM framing are parsed with the strict Intel profile in
+// pckcert.go rather than crypto/x509, so this verifier and the JavaScript one
+// accept exactly the same chains.
 //
 // Not verified here: TCB level / FMSPC status against Intel PCS TCB Info,
 // QE Identity TCB levels beyond the embedded ISVSVN floor, and PCK CRL
@@ -47,49 +50,51 @@ import (
 //go:embed intel_sgx_root_ca.pem
 var intelSGXRootCAPEM []byte
 
+// intelQEVendorID is the Intel Quoting Enclave vendor ID in the quote header.
+var intelQEVendorID = []byte{0x93, 0x9a, 0x72, 0x33, 0xf7, 0x9c, 0x4c, 0xa9, 0x94, 0x0a, 0x0d, 0xb3, 0x95, 0x7f, 0x06, 0x07}
+
 // IntelSGXRootCASHA256 is the SHA-256 fingerprint of the DER-encoded Intel SGX
 // Root CA published at certificates.trustedservices.intel.com.
 const IntelSGXRootCASHA256 = "44a0196b2b99f889b8e149e95b807a350e7424964399e885a7cbb8ccfab674d3"
 
 // Intel TD Quoting Enclave identity (Intel PCS tdx/certification/v4/qe/identity, id "TD_QE").
 const (
-	tdQEMRSignerHex     = "dc9e2a7c6f948f17474e34a7fc43ed030f7c1563f1babddf6340c82e0e54a8c5"
-	tdQEISVProdID       = 2
-	tdQEAttributesHex   = "11000000000000000000000000000000"
-	tdQEAttributesMask  = "fbffffffffffffff0000000000000000"
-	tdQEMiscSelect      = 0x00000000
-	tdQEMiscSelectMask  = 0xffffffff
-	tdQEMinISVSVN       = 4
-	pckLeafCN           = "Intel SGX PCK Certificate"
-	pckPlatformCACN     = "Intel SGX PCK Platform CA"
-	pckProcessorCACN    = "Intel SGX PCK Processor CA"
-	tdAttributesDebug   = 0x01
-	tdxTDReportSizeTD10 = 584
-	tdxSEAMAttrOffset   = 112
-	tdxTDAttrOffset     = 120
-	tdxXFAMOffset       = 128
-	tdxMRTDOffset       = 136
-	tdxMRConfigIDOffset = 184
-	tdxMROwnerOffset    = 232
-	tdxMROwnerCfgOffset = 280
-	tdxRTMR0Offset      = 328
-	tdxMeasurementSize  = 48
-	ecdsaSigSize        = 64
-	ecdsaPubKeySize     = 64
-	certDataTypeQE      = 6
-	certDataTypePCK     = 5
-	sgxReportBodySize   = 384
-	qeMiscSelectOffset  = 16
-	qeAttributesOffset  = 48
-	qeMRSignerOffset    = 128
-	qeISVProdIDOffset   = 256
-	qeISVSVNOffset      = 258
-	sgxReportDataOffset = 320
-	maxQuoteBytes       = 64 << 10
-	maxPCKChainBytes    = 32 << 10
+	tdQEMRSignerHex       = "dc9e2a7c6f948f17474e34a7fc43ed030f7c1563f1babddf6340c82e0e54a8c5"
+	tdQEISVProdID         = 2
+	tdQEAttributesHex     = "11000000000000000000000000000000"
+	tdQEAttributesMask    = "fbffffffffffffff0000000000000000"
+	tdQEMiscSelect        = 0x00000000
+	tdQEMiscSelectMask    = 0xffffffff
+	tdQEMinISVSVN         = 4 // Intel PCS TD_QE identity, tcbEvaluationDataNumber 20 (2026-12-10)
+	pckLeafCN             = "Intel SGX PCK Certificate"
+	pckPlatformCACN       = "Intel SGX PCK Platform CA"
+	pckProcessorCACN      = "Intel SGX PCK Processor CA"
+	tdAttributesDebug     = 0x01
+	tdxTDReportSizeTD10   = 584
+	tdxMRSignerSeamOffset = 64
+	tdxSEAMAttrOffset     = 112
+	tdxTDAttrOffset       = 120
+	tdxXFAMOffset         = 128
+	tdxMRTDOffset         = 136
+	tdxMRConfigIDOffset   = 184
+	tdxMROwnerOffset      = 232
+	tdxMROwnerCfgOffset   = 280
+	tdxRTMR0Offset        = 328
+	tdxMeasurementSize    = 48
+	ecdsaSigSize          = 64
+	ecdsaPubKeySize       = 64
+	certDataTypeQE        = 6
+	certDataTypePCK       = 5
+	sgxReportBodySize     = 384
+	qeMiscSelectOffset    = 16
+	qeAttributesOffset    = 48
+	qeMRSignerOffset      = 128
+	qeISVProdIDOffset     = 256
+	qeISVSVNOffset        = 258
+	sgxReportDataOffset   = 320
+	maxQuoteBytes         = 64 << 10
+	maxPCKChainBytes      = 32 << 10
 )
-
-var sgxPCKExtensionOID = asn1.ObjectIdentifier{1, 2, 840, 113741, 1, 13, 1}
 
 // DCAP error codes, shared with the JS verifier and testdata/dcap/vectors.json.
 const (
@@ -225,12 +230,11 @@ func parseTDXQuoteBody(raw []byte) (version int, body []byte, end int, err error
 	case 4:
 		body, err = r.take(tdxTDReportSizeTD10, "TD report body")
 	case 5:
-		bodyType, err := r.u16("v5 body_type")
-		if err != nil {
+		var bodyType, bodySize int
+		if bodyType, err = r.u16("v5 body_type"); err != nil {
 			return version, nil, 0, err
 		}
-		bodySize, err := r.u32("v5 body_size")
-		if err != nil {
+		if bodySize, err = r.u32("v5 body_size"); err != nil {
 			return version, nil, 0, err
 		}
 		switch {
@@ -262,6 +266,9 @@ func parseTDXQuote(raw []byte) (*parsedQuote, error) {
 	}
 	if attKeyType := binary.LittleEndian.Uint16(raw[2:4]); attKeyType != 2 {
 		return nil, dcapErr(DCAPErrParse, "unsupported attestation key type %d (want ECDSA-256-with-P-256 = 2)", attKeyType)
+	}
+	if !bytes.Equal(raw[12:28], intelQEVendorID) {
+		return nil, dcapErr(DCAPErrQEIdentity, "quote QE vendor ID is not Intel's")
 	}
 	q := &parsedQuote{version: version, tdBody: body, signedData: raw[:end]}
 	r := &byteReader{buf: raw, off: end}
@@ -386,7 +393,7 @@ func verifyRawECDSA(pub *ecdsa.PublicKey, msg, sig []byte) bool {
 	return ecdsa.Verify(pub, digest[:], r, s)
 }
 
-func pinnedIntelRoot() (*x509.Certificate, error) {
+func pinnedIntelRoot() (*pckCert, error) {
 	block, _ := pem.Decode(intelSGXRootCAPEM)
 	if block == nil {
 		return nil, errors.New("embedded Intel SGX Root CA is not PEM")
@@ -395,97 +402,48 @@ func pinnedIntelRoot() (*x509.Certificate, error) {
 	if hex.EncodeToString(sum[:]) != IntelSGXRootCASHA256 {
 		return nil, errors.New("embedded Intel SGX Root CA fingerprint mismatch")
 	}
-	return x509.ParseCertificate(block.Bytes)
+	return parsePCKCert(block.Bytes)
 }
 
-// parsePEMChain decodes a PEM certificate chain strictly: only whitespace may
-// surround or separate CERTIFICATE blocks, and blocks carry no headers.
-func parsePEMChain(chainPEM []byte) ([]*x509.Certificate, error) {
-	rest := bytes.TrimRight(chainPEM, "\x00")
-	var certs []*x509.Certificate
-	for {
-		rest = bytes.TrimLeft(rest, " \t\r\n")
-		if len(rest) == 0 {
-			break
-		}
-		if !bytes.HasPrefix(rest, []byte("-----BEGIN CERTIFICATE-----")) {
-			return nil, dcapErr(DCAPErrChain, "PCK certificate chain contains non-certificate PEM data")
-		}
-		block, next := pem.Decode(rest)
-		if block == nil || block.Type != "CERTIFICATE" || len(block.Headers) != 0 {
-			return nil, dcapErr(DCAPErrChain, "PCK certificate chain contains malformed PEM data")
-		}
-		cert, err := x509.ParseCertificate(block.Bytes)
-		if err != nil {
-			return nil, dcapErr(DCAPErrChain, "parse PCK certificate: %v", err)
-		}
-		certs = append(certs, cert)
-		rest = next
-	}
-	return certs, nil
-}
-
-func checkValidity(c *x509.Certificate, now time.Time, label string) error {
-	if now.Before(c.NotBefore) || now.After(c.NotAfter) {
-		return dcapErr(DCAPErrChain, "%s certificate is outside its validity window", label)
-	}
-	return nil
-}
-
-func hasExtension(c *x509.Certificate, oid asn1.ObjectIdentifier) bool {
-	for _, e := range c.Extensions {
-		if e.Id.Equal(oid) {
-			return true
-		}
-	}
-	return false
-}
-
-// verifyPCKChain enforces the exact Intel PCK chain shape against root.
-func verifyPCKChain(chainPEM []byte, root *x509.Certificate, now time.Time) (*x509.Certificate, error) {
-	certs, err := parsePEMChain(chainPEM)
+// verifyPCKChain enforces the exact Intel PCK chain shape against root using
+// the strict certificate profile in pckcert.go.
+func verifyPCKChain(chainPEM []byte, root *pckCert, now time.Time) (*pckCert, error) {
+	ders, err := parsePEMChain(chainPEM)
 	if err != nil {
 		return nil, err
 	}
-	if len(certs) != 2 && len(certs) != 3 {
-		return nil, dcapErr(DCAPErrChain, "PCK certificate chain must be leaf, PCK CA, and optionally the root (got %d certificates)", len(certs))
+	if len(ders) != 2 && len(ders) != 3 {
+		return nil, dcapErr(DCAPErrChain, "PCK certificate chain must be leaf, PCK CA, and optionally the root (got %d certificates)", len(ders))
 	}
-	if len(certs) == 3 && !bytes.Equal(certs[2].Raw, root.Raw) {
+	if len(ders) == 3 && !bytes.Equal(ders[2], root.raw) {
 		return nil, dcapErr(DCAPErrChain, "embedded root certificate does not match the pinned Intel SGX Root CA")
 	}
-	leaf, ca := certs[0], certs[1]
-	for _, c := range []*x509.Certificate{leaf, ca} {
-		if len(c.UnhandledCriticalExtensions) != 0 {
-			return nil, dcapErr(DCAPErrChain, "PCK chain certificate has an unknown critical extension")
-		}
-		if c.SignatureAlgorithm != x509.ECDSAWithSHA256 {
-			return nil, dcapErr(DCAPErrChain, "PCK chain certificate is not signed with ECDSA-SHA256")
-		}
+	leaf, err := parsePCKCert(ders[0])
+	if err != nil {
+		return nil, err
 	}
-	if !ca.BasicConstraintsValid || !ca.IsCA || (ca.Subject.CommonName != pckPlatformCACN && ca.Subject.CommonName != pckProcessorCACN) {
+	ca, err := parsePCKCert(ders[1])
+	if err != nil {
+		return nil, err
+	}
+	if !ca.isCA || !ca.hasKeyUsage || !ca.keyCertSign || (ca.subjectCN != pckPlatformCACN && ca.subjectCN != pckProcessorCACN) {
 		return nil, dcapErr(DCAPErrChain, "PCK chain intermediate is not an Intel SGX PCK Platform/Processor CA")
 	}
-	if leaf.IsCA || leaf.Subject.CommonName != pckLeafCN || !hasExtension(leaf, sgxPCKExtensionOID) {
+	if leaf.isCA || leaf.subjectCN != pckLeafCN || !leaf.hasSGXExt || (leaf.hasKeyUsage && !leaf.digitalSig) {
 		return nil, dcapErr(DCAPErrChain, "PCK chain leaf is not an Intel SGX PCK certificate")
 	}
-	if pub, ok := leaf.PublicKey.(*ecdsa.PublicKey); !ok || pub.Curve != elliptic.P256() {
-		return nil, dcapErr(DCAPErrChain, "PCK leaf public key is not ECDSA P-256")
-	}
-	if !bytes.Equal(ca.RawIssuer, root.RawSubject) || !bytes.Equal(leaf.RawIssuer, ca.RawSubject) {
-		return nil, dcapErr(DCAPErrChain, "PCK certificate chain issuer/subject names do not link")
-	}
 	for _, v := range []struct {
-		c     *x509.Certificate
+		c     *pckCert
 		label string
 	}{{leaf, "PCK leaf"}, {ca, "PCK CA"}, {root, "Intel SGX Root CA"}} {
-		if err := checkValidity(v.c, now, v.label); err != nil {
+		if err := v.c.checkValidity(now, v.label); err != nil {
 			return nil, err
 		}
 	}
-	if err := ca.CheckSignatureFrom(root); err != nil {
+	if !ca.signedBy(root) {
 		return nil, dcapErr(DCAPErrChain, "PCK CA certificate is not signed by the pinned Intel SGX Root CA")
 	}
-	if err := leaf.CheckSignatureFrom(ca); err != nil {
+	if !leaf.signedBy(ca) {
 		return nil, dcapErr(DCAPErrChain, "PCK leaf certificate is not signed by the PCK CA")
 	}
 	return leaf, nil
@@ -516,8 +474,14 @@ func checkQEIdentity(qe []byte) error {
 	return nil
 }
 
-// checkTDPolicy rejects debug TDs and non-zero SEAM attributes.
+// checkTDPolicy rejects debug TDs, non-zero SEAM attributes, and TDX modules
+// not signed by Intel (MRSIGNERSEAM must be zero for Intel-signed modules).
 func checkTDPolicy(body []byte) error {
+	for _, b := range body[tdxMRSignerSeamOffset : tdxMRSignerSeamOffset+tdxMeasurementSize] {
+		if b != 0 {
+			return dcapErr(DCAPErrTDPolicy, "TD report MRSIGNERSEAM is non-zero (TDX module not signed by Intel)")
+		}
+	}
 	if body[tdxTDAttrOffset]&tdAttributesDebug != 0 {
 		return dcapErr(DCAPErrTDPolicy, "TD is a debug TD (TDATTRIBUTES.DEBUG=1); its memory is readable by the host")
 	}
@@ -540,7 +504,7 @@ func VerifyDCAPQuote(raw []byte, now time.Time) (*DCAPResult, error) {
 	return verifyDCAPQuoteWithRoot(raw, root, now)
 }
 
-func verifyDCAPQuoteWithRoot(raw []byte, root *x509.Certificate, now time.Time) (*DCAPResult, error) {
+func verifyDCAPQuoteWithRoot(raw []byte, root *pckCert, now time.Time) (*DCAPResult, error) {
 	raw = append([]byte(nil), raw...) // verify and report from one private copy
 	q, err := parseTDXQuote(raw)
 	if err != nil {
@@ -550,7 +514,7 @@ func verifyDCAPQuoteWithRoot(raw []byte, root *x509.Certificate, now time.Time) 
 	if err != nil {
 		return nil, err
 	}
-	if !verifyRawECDSA(leaf.PublicKey.(*ecdsa.PublicKey), q.qeReport, q.qeReportSig) {
+	if !verifyRawECDSA(leaf.pub, q.qeReport, q.qeReportSig) {
 		return nil, dcapErr(DCAPErrQESignature, "QE report signature does not verify under PCK leaf key")
 	}
 	if err := checkQEIdentity(q.qeReport); err != nil {
@@ -572,7 +536,7 @@ func verifyDCAPQuoteWithRoot(raw []byte, root *x509.Certificate, now time.Time) 
 	if err := checkTDPolicy(q.tdBody); err != nil {
 		return nil, err
 	}
-	sum := sha256.Sum256(root.Raw)
+	sum := root.fingerprint()
 	return &DCAPResult{
 		QuoteVersion:    q.version,
 		ReportData:      q.reportData(),
@@ -635,18 +599,50 @@ func ValidateMeasurementPin(v string) bool {
 	return err == nil && len(b) == tdxMeasurementSize
 }
 
+// measurementPins lists the pinnable TD fields in a fixed order.
+func measurementPins(opts VerifyOptions) []struct{ name, want string } {
+	pins := []struct{ name, want string }{{"expected_mrtd", opts.ExpectedMRTD}}
+	for i, v := range opts.ExpectedRTMR {
+		pins = append(pins, struct{ name, want string }{fmt.Sprintf("expected_rtmr%d", i), v})
+	}
+	return append(pins,
+		struct{ name, want string }{"expected_mrconfigid", opts.ExpectedMRConfigID},
+		struct{ name, want string }{"expected_mrowner", opts.ExpectedMROwner},
+		struct{ name, want string }{"expected_mrownerconfig", opts.ExpectedMROwnerConfig},
+	)
+}
+
+func (m TDXMeasurements) field(pin string) string {
+	switch pin {
+	case "expected_mrtd":
+		return m.MRTD
+	case "expected_rtmr0":
+		return m.RTMR0
+	case "expected_rtmr1":
+		return m.RTMR1
+	case "expected_rtmr2":
+		return m.RTMR2
+	case "expected_rtmr3":
+		return m.RTMR3
+	case "expected_mrconfigid":
+		return m.MRConfigID
+	case "expected_mrowner":
+		return m.MROwner
+	case "expected_mrownerconfig":
+		return m.MROwnerConfig
+	}
+	return ""
+}
+
+// codeIdentityPins are the pins that together identify the TD image and app.
+var codeIdentityPins = []string{"expected_mrtd", "expected_rtmr0", "expected_rtmr1", "expected_rtmr2", "expected_rtmr3"}
+
 func checkMeasurementPins(res *Result, opts VerifyOptions, pass, fail func(name, detail string)) {
-	type pin struct{ name, want, got string }
-	var pins []pin
-	if strings.TrimSpace(opts.ExpectedMRTD) != "" {
-		pins = append(pins, pin{"expected_mrtd", opts.ExpectedMRTD, ""})
-	}
-	for i, want := range opts.ExpectedRTMR {
-		if strings.TrimSpace(want) != "" {
-			pins = append(pins, pin{fmt.Sprintf("expected_rtmr%d", i), want, ""})
+	matched := map[string]bool{}
+	for _, p := range measurementPins(opts) {
+		if strings.TrimSpace(p.want) == "" {
+			continue
 		}
-	}
-	for _, p := range pins {
 		if !ValidateMeasurementPin(p.want) {
 			fail(p.name, fmt.Sprintf("%s pin must be %d hex characters", p.name, tdxMeasurementHexLen))
 			continue
@@ -655,16 +651,17 @@ func checkMeasurementPins(res *Result, opts VerifyOptions, pass, fail func(name,
 			fail(p.name, "measurement pins require a DCAP-verified TDX quote")
 			continue
 		}
-		got := res.TDXMeasurements.MRTD
-		if p.name != "expected_mrtd" {
-			got = res.TDXMeasurements.RTMR(int(p.name[len(p.name)-1] - '0'))
-		}
 		wantBytes, _ := hex.DecodeString(strings.TrimSpace(p.want))
-		gotBytes, _ := hex.DecodeString(got)
+		gotBytes, _ := hex.DecodeString(res.TDXMeasurements.field(p.name))
 		if subtle.ConstantTimeCompare(wantBytes, gotBytes) != 1 {
 			fail(p.name, fmt.Sprintf("%s does not match DCAP-verified quote measurement", strings.TrimPrefix(p.name, "expected_")))
-		} else {
-			pass(p.name, strings.ToLower(strings.TrimSpace(p.want)))
+			continue
 		}
+		matched[p.name] = true
+		pass(p.name, strings.ToLower(strings.TrimSpace(p.want)))
+	}
+	res.CodeIdentityPinned = res.QuoteSignatureVerified
+	for _, name := range codeIdentityPins {
+		res.CodeIdentityPinned = res.CodeIdentityPinned && matched[name]
 	}
 }

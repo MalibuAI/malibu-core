@@ -125,6 +125,7 @@ type quoteOpts struct {
 	certType       uint16
 	chain          []byte
 	pckKey         *ecdsa.PrivateKey
+	attKeyOffCurve bool
 }
 
 func buildQuote(o quoteOpts) []byte {
@@ -144,6 +145,10 @@ func buildQuote(o quoteOpts) []byte {
 
 	attKey := must(ecdsa.GenerateKey(elliptic.P256(), rand.Reader))
 	attPub := elliptic.Marshal(elliptic.P256(), attKey.PublicKey.X, attKey.PublicKey.Y)[1:] //nolint:staticcheck
+	if o.attKeyOffCurve {
+		attPub = append([]byte(nil), attPub...)
+		attPub[63] ^= 0x01 // (x, y+1) is not on P-256; the QE binding still covers it
+	}
 	authData := []byte("synthetic-qe-auth-data-0123456789")
 
 	qe := make([]byte, 384)
@@ -229,6 +234,9 @@ func main() {
 	o = base()
 	o.qeAttributes = must(hex.DecodeString("1700000000000000e700000000000000")) // QE DEBUG bit set
 	write("qe_debug.dat", o)
+	o = base()
+	o.attKeyOffCurve = true
+	write("attestation_key_off_curve.dat", o)
 	o = base()
 	o.certType = 3
 	write("no_pck_chain.dat", o)

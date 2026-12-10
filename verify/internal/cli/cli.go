@@ -30,6 +30,7 @@ const (
 	exitValid        = 0
 	exitInvalid      = 1
 	exitInconclusive = 2
+	exitPartial      = 3 // tee: every required check passed, but see limitations
 	exitUsage        = 64
 	exitDataErr      = 65
 	exitSoftware     = 70

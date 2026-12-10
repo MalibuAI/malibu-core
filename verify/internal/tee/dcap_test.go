@@ -3,11 +3,13 @@ package tee
 import (
 	"bytes"
 	"crypto/sha256"
-	"crypto/x509"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
+	"io/fs"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -130,9 +132,9 @@ func TestPinnedIntelRootFingerprint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sum := sha256.Sum256(root.Raw)
-	if hex.EncodeToString(sum[:]) != IntelSGXRootCASHA256 || root.Subject.CommonName != "Intel SGX Root CA" {
-		t.Fatalf("unexpected pinned root %s", root.Subject)
+	sum := sha256.Sum256(root.raw)
+	if hex.EncodeToString(sum[:]) != IntelSGXRootCASHA256 || root.subjectCN != "Intel SGX Root CA" || !root.isCA {
+		t.Fatalf("unexpected pinned root %q", root.subjectCN)
 	}
 }
 
@@ -236,6 +238,7 @@ type dcapVector struct {
 	File         string `json:"file"`
 	Root         string `json:"root"`
 	TrimToSigned bool   `json:"trim_to_signed"`
+	Flip         *int   `json:"flip"`
 	Valid        bool   `json:"valid"`
 	Version      int    `json:"version"`
 	Error        string `json:"error"`
@@ -249,8 +252,9 @@ func TestDCAPSharedVectors(t *testing.T) {
 		t.Fatal(err)
 	}
 	var manifest struct {
-		Now     time.Time    `json:"now"`
-		Vectors []dcapVector `json:"vectors"`
+		Now     time.Time          `json:"now"`
+		Roots   map[string]*string `json:"roots"`
+		Vectors []dcapVector       `json:"vectors"`
 	}
 	if err := json.Unmarshal(data, &manifest); err != nil {
 		t.Fatal(err)
@@ -259,13 +263,18 @@ func TestDCAPSharedVectors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	synthDER, err := os.ReadFile("testdata/dcap/synthetic/test_root.der")
-	if err != nil {
-		t.Fatal(err)
-	}
-	synthRoot, err := x509.ParseCertificate(synthDER)
-	if err != nil {
-		t.Fatal(err)
+	roots := map[string]*pckCert{"intel": intelRoot}
+	for name, path := range manifest.Roots {
+		if path == nil {
+			continue
+		}
+		der, err := os.ReadFile("testdata/dcap/" + *path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if roots[name], err = parsePCKCert(der); err != nil {
+			t.Fatalf("root %s: %v", name, err)
+		}
 	}
 	for _, v := range manifest.Vectors {
 		name := v.File + "@" + v.Root
@@ -275,9 +284,14 @@ func TestDCAPSharedVectors(t *testing.T) {
 		} else if raw, err = os.ReadFile("testdata/dcap/" + v.File); err != nil {
 			t.Fatal(err)
 		}
-		root := intelRoot
-		if v.Root == "synthetic" {
-			root = synthRoot
+		root := roots[v.Root]
+		if root == nil {
+			t.Fatalf("%s: unknown root", name)
+		}
+		if v.Flip != nil {
+			raw = append([]byte(nil), raw...)
+			raw[*v.Flip] ^= 0x01
+			name += fmt.Sprintf("^%d", *v.Flip)
 		}
 		res, err := verifyDCAPQuoteWithRoot(raw, root, manifest.Now)
 		if v.Valid {
@@ -305,5 +319,77 @@ func TestVerifyDCAPQuoteReportsTDPolicyFields(t *testing.T) {
 	}
 	if m.MRTD != "7348651a34b2d2d3462822e3a750ec6110125f36757c78480bbfc69cc0d21fb001a1ced3ee19747dda8f750c3bc8f876" {
 		t.Fatalf("unexpected MRTD %s", m.MRTD)
+	}
+}
+
+func TestCodeIdentityPinnedRequiresMRTDAndAllRTMRs(t *testing.T) {
+	raw := loadQuote(t, "tdx_v5_quote.dat")
+	dcap, err := VerifyDCAPQuote(raw, dcapTestNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := dcap.Measurements
+	bundle := AttestationBundle{
+		ReportDataHex: hex.EncodeToString(dcap.ReportData[:]),
+		Boundary:      "tee",
+		Attested:      true,
+		QuoteHex:      hex.EncodeToString(raw),
+	}
+	all := VerifyOptions{ExpectedMRTD: m.MRTD, ExpectedRTMR: [4]string{m.RTMR0, m.RTMR1, m.RTMR2, m.RTMR3}, ExpectedMRConfigID: m.MRConfigID, Now: dcapTestNow}
+	if res := Verify([]byte("k"), bundle, all); !res.CodeIdentityPinned {
+		t.Fatalf("all code pins matched but CodeIdentityPinned=false: %+v", res.Checks)
+	}
+	partial := all
+	partial.ExpectedRTMR[3] = ""
+	if res := Verify([]byte("k"), bundle, partial); res.CodeIdentityPinned {
+		t.Fatal("CodeIdentityPinned without an RTMR3 pin")
+	}
+	wrong := all
+	wrong.ExpectedMROwner = strings.Repeat("11", tdxMeasurementSize)
+	if c, _ := checkByName(Verify([]byte("k"), bundle, wrong), "expected_mrowner"); c.Passed {
+		t.Fatal("wrong MROWNER pin passed")
+	}
+}
+
+// TestDCAPFixtureSums keeps testdata/dcap/SHA256SUMS in step with the vectors;
+// MalibuAI/malibu copies both and checks the same sums.
+func TestDCAPFixtureSums(t *testing.T) {
+	data, err := os.ReadFile("testdata/dcap/SHA256SUMS")
+	if err != nil {
+		t.Fatal(err)
+	}
+	listed := map[string]string{}
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		f := strings.Fields(line)
+		if len(f) != 2 {
+			t.Fatalf("bad SHA256SUMS line %q", line)
+		}
+		listed[f[1]] = f[0]
+	}
+	seen := 0
+	err = filepath.WalkDir("testdata/dcap", func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		rel := strings.TrimPrefix(path, "testdata/dcap/")
+		if !strings.HasSuffix(rel, ".dat") && !strings.HasSuffix(rel, ".der") && rel != "vectors.json" {
+			return nil
+		}
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		sum := sha256.Sum256(b)
+		if listed[rel] != hex.EncodeToString(sum[:]) {
+			t.Errorf("%s: not listed in SHA256SUMS or hash changed; regenerate SHA256SUMS and copy fixtures to MalibuAI/malibu", rel)
+		}
+		seen++
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if seen != len(listed) {
+		t.Errorf("SHA256SUMS lists %d files, found %d", len(listed), seen)
 	}
 }

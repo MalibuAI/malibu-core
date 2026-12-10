@@ -51,7 +51,7 @@ func runTEEWithClient(args []string, stdout, stderr io.Writer, httpClient *http.
 	fs.StringVar(&expectedMRConfigID, "expected-mrconfigid", "", "optional 96-hex Intel TDX MRCONFIGID to pin (requires a DCAP-verified quote)")
 	fs.StringVar(&expectedMROwner, "expected-mrowner", "", "optional 96-hex Intel TDX MROWNER to pin (requires a DCAP-verified quote)")
 	fs.StringVar(&expectedMROwnerConfig, "expected-mrownerconfig", "", "optional 96-hex Intel TDX MROWNERCONFIG to pin (requires a DCAP-verified quote)")
-	fs.BoolVar(&requireQuoteSig, "require-quote-signature", true, "when a quote is checked (attested bundle, --require-attested, or a quote present), require Intel DCAP verification: quote signature, Intel TD QE identity, PCK chain to the pinned Intel SGX Root CA, TD policy (non-debug, non-migratable, no reserved TD attribute bits, Intel-signed TDX module). false records DCAP failures (including TD policy failures) as advisory and the result is at best PARTIAL")
+	fs.BoolVar(&requireQuoteSig, "require-quote-signature", true, "when a quote is checked (attested bundle, --require-attested, or a quote present), require Intel DCAP verification: quote signature, Intel TD QE identity, PCK chain to the pinned Intel SGX Root CA, TD policy (non-debug, non-migratable, no reserved TD-under-debug attribute bits, Intel-signed TDX module). false records DCAP failures (including TD policy failures) as advisory and the result is at best PARTIAL")
 	fs.BoolVar(&requireAttested, "require-attested", true, "require a valid hardware TDX quote committing to report_data")
 	fs.BoolVar(&requireRAMOnly, "require-ram-only", true, "require ram_only_key=true")
 	fs.BoolVar(&allowInsecureHTTP, "allow-insecure-http", false, "allow cleartext http:// for non-loopback hosts (not recommended)")
@@ -200,4 +200,4 @@ func limitationText(l string) string {
 	return l
 }
 
-const tdPolicyText = "TD policy (non-debug, non-migratable, no reserved TD attribute bits, Intel-signed TDX module)"
+const tdPolicyText = "TD policy (non-debug, non-migratable, no reserved TD-under-debug attribute bits, Intel-signed TDX module)"

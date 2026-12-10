@@ -580,7 +580,7 @@ func verifyQuote(res *Result, quoteHex string, reportData []byte, opts VerifyOpt
 	if dcapErr == nil {
 		res.QuoteVersion = dcap.QuoteVersion
 		quotedRD = dcap.ReportData
-		pass("tdx_quote_dcap_signature", fmt.Sprintf("TDX v%d quote: ECDSA-P256 signature, Intel TD QE identity, PCK chain to pinned Intel SGX Root CA, TD policy (non-debug, non-migratable, no reserved TD attribute bits, Intel-signed TDX module) (TCB status not evaluated)", dcap.QuoteVersion))
+		pass("tdx_quote_dcap_signature", fmt.Sprintf("TDX v%d quote: ECDSA-P256 signature, Intel TD QE identity, PCK chain to pinned Intel SGX Root CA, TD policy (non-debug, non-migratable, no reserved TD-under-debug attribute bits, Intel-signed TDX module) (TCB status not evaluated)", dcap.QuoteVersion))
 	} else {
 		if !opts.AllowUnsignedQuote {
 			fail("tdx_quote_dcap_signature", "Intel DCAP verification failed: "+dcapErr.Error())

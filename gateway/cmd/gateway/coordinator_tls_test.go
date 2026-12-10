@@ -3,6 +3,7 @@ package main
 import (
 	"crypto/tls"
 	"net/http"
+	"sync/atomic"
 	"testing"
 
 	"github.com/augstar/macprovider-gateway/internal/config"
@@ -24,9 +25,9 @@ func coordinatorBaseTransport(t *testing.T, client *http.Client) *http.Transport
 
 func TestCoordinatorClientPresentsClientCertificate(t *testing.T) {
 	cert := testcerts.NewClient(t)
-	var sawPeerCert bool
+	var sawPeerCert atomic.Bool
 	srv := testcerts.NewMTLSServer(t, cert.CAPool, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		sawPeerCert = r.TLS != nil && len(r.TLS.PeerCertificates) == 1
+		sawPeerCert.Store(r.TLS != nil && len(r.TLS.PeerCertificates) == 1)
 		w.WriteHeader(http.StatusOK)
 	}))
 
@@ -50,8 +51,8 @@ func TestCoordinatorClientPresentsClientCertificate(t *testing.T) {
 		t.Fatalf("GET with client certificate: %v", err)
 	}
 	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusOK || !sawPeerCert {
-		t.Fatalf("status=%d sawPeerCert=%v", resp.StatusCode, sawPeerCert)
+	if resp.StatusCode != http.StatusOK || !sawPeerCert.Load() {
+		t.Fatalf("status=%d sawPeerCert=%v", resp.StatusCode, sawPeerCert.Load())
 	}
 }
 

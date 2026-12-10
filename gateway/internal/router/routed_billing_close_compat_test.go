@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/augstar/macprovider-gateway/internal/config"
@@ -147,22 +149,18 @@ func TestRoutedCloseCachedTokensFollowTheAdmitHitRate(t *testing.T) {
 	}
 }
 
-// The journal redrive applies the same rule from the journaled admit hit
-// rate; records written before the rate was journaled decode with rate 0.
+// The journal redrive: a record from before the rate was journaled (nil)
+// keeps its recorded cached count; a journaled 0 omits it; >0 sends it.
 func TestRoutedCloseRedriveAppliesTheCachedTokenRule(t *testing.T) {
+	var mu sync.Mutex
 	var bodies []string
-	strictOld := true
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body bytes.Buffer
 		_, _ = body.ReadFrom(r.Body)
+		mu.Lock()
 		bodies = append(bodies, body.String())
-		var err error
-		if strictOld {
-			err = strictDecode(t, body.Bytes(), new(preCacheBillingCloseRequest))
-		} else {
-			err = strictDecode(t, body.Bytes(), new(currentBillingCloseRequest))
-		}
-		if err != nil {
+		mu.Unlock()
+		if err := strictDecode(t, body.Bytes(), new(currentBillingCloseRequest)); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]any{"code": "invalid_request_body"}})
 			return
 		}
@@ -170,27 +168,64 @@ func TestRoutedCloseRedriveAppliesTheCachedTokenRule(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 	s := newCoordinatorTLSServer(t, func(c *config.Config) { c.Coordinator.BuyerURL = srv.URL })
-
-	var oldRec journal.Record
-	oldLine := `{"v":1,"kind":"effect","account_id":"a","request_id":"r1","effect":"routed_close","routed_hold_id":"rh_old","prompt_tokens":10,"completion_tokens":4,"routed_cached_prompt_tokens":6,"routed_settle_reason":"completed"}`
-	if err := json.Unmarshal([]byte(oldLine), &oldRec); err != nil || oldRec.Version != journal.RecordVersion {
-		t.Fatalf("old journal record no longer decodes: %+v %v", oldRec, err)
-	}
-	if res, err := s.redriveRoutedCloseEffect(context.Background(), s.journal, oldRec); err != nil || res != journal.RecoveredSettled {
-		t.Fatalf("redrive of a record without a hit rate against a pre-#102 coordinator: %q %v (bodies %v)", res, err, bodies)
+	lastBody := func() string {
+		mu.Lock()
+		defer mu.Unlock()
+		return bodies[len(bodies)-1]
 	}
 
-	strictOld = false
-	withRate := oldRec
-	withRate.RequestID, withRate.RoutedHoldID, withRate.RoutedPromptCacheHitRatePerMtok = "r2", "rh_new", 12
-	if res, err := s.redriveRoutedCloseEffect(context.Background(), s.journal, withRate); err != nil || res != journal.RecoveredSettled {
-		t.Fatalf("redrive with a hit rate: %q %v", res, err)
+	var legacy journal.Record
+	legacyLine := `{"v":1,"kind":"effect","account_id":"a","request_id":"r1","effect":"routed_close","routed_hold_id":"rh_old","prompt_tokens":10,"completion_tokens":4,"routed_cached_prompt_tokens":6,"routed_settle_reason":"completed"}`
+	if err := json.Unmarshal([]byte(legacyLine), &legacy); err != nil || legacy.Version != journal.RecordVersion || legacy.RoutedPromptCacheHitRatePerMtok != nil {
+		t.Fatalf("legacy journal record decode: %+v %v", legacy, err)
 	}
-	if last := bodies[len(bodies)-1]; !strings.Contains(last, `"cached_prompt_tokens":6`) {
-		t.Fatalf("redrive with a hit rate dropped the cached count: %s", last)
+	cases := []struct {
+		name     string
+		rate     *int64
+		wantSent bool
+	}{
+		{"legacy record without the rate", nil, true},
+		{"journaled zero rate", ptrInt64(0), false},
+		{"journaled nonzero rate", ptrInt64(12), true},
 	}
-	raw, _ := json.Marshal(withRate)
-	if !strings.Contains(string(raw), `"routed_prompt_cache_hit_rate_per_mtok":12`) {
-		t.Fatalf("hit rate not journaled: %s", raw)
+	for i, tc := range cases {
+		rec := legacy
+		rec.RequestID = fmt.Sprintf("r%d", i)
+		rec.RoutedHoldID = fmt.Sprintf("rh_%d", i)
+		rec.RoutedPromptCacheHitRatePerMtok = tc.rate
+		if res, err := s.redriveRoutedCloseEffect(context.Background(), s.journal, rec); err != nil || res != journal.RecoveredSettled {
+			t.Fatalf("%s: redrive %q %v", tc.name, res, err)
+		}
+		body := lastBody()
+		if sent := strings.Contains(body, `"cached_prompt_tokens":6`); sent != tc.wantSent {
+			t.Fatalf("%s: cached count sent=%v want %v: %s", tc.name, sent, tc.wantSent, body)
+		}
+		if !tc.wantSent && strings.Contains(body, "cached_prompt_tokens") {
+			t.Fatalf("%s: field present: %s", tc.name, body)
+		}
+	}
+}
+
+// A new record writes the rate even when it is 0, and reads back non-nil.
+func TestRoutedCloseJournalRecordKeepsAZeroRate(t *testing.T) {
+	rec := journal.Record{Version: journal.RecordVersion, Kind: journal.KindEffect, Effect: journal.EffectRoutedClose,
+		RoutedHoldID: "rh", RoutedCachedPromptTokens: 6, RoutedPromptCacheHitRatePerMtok: ptrInt64(0)}
+	raw, err := json.Marshal(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"routed_prompt_cache_hit_rate_per_mtok":0`) {
+		t.Fatalf("zero rate not written: %s", raw)
+	}
+	var back journal.Record
+	if err := json.Unmarshal(raw, &back); err != nil || back.RoutedPromptCacheHitRatePerMtok == nil || *back.RoutedPromptCacheHitRatePerMtok != 0 {
+		t.Fatalf("round trip: %+v %v", back, err)
+	}
+	// A gateway that still has the plain int64 field reads the number.
+	var older struct {
+		Rate int64 `json:"routed_prompt_cache_hit_rate_per_mtok,omitempty"`
+	}
+	if err := json.Unmarshal(raw, &older); err != nil {
+		t.Fatalf("older reader: %v", err)
 	}
 }

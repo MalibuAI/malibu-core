@@ -942,6 +942,21 @@ type routedBillingAdmitResponse struct {
 // rate, rejects the field, and charges cached tokens at the prompt rate; the
 // current one prices cached tokens at the prompt rate too when the hold's hit
 // rate is 0 (effectiveRoutedCacheRate), so dropping the count loses nothing.
+func ptrInt64(v int64) *int64 { return &v }
+
+// routedRedriveCachedTokens applies routedCloseCachedTokens to a journaled
+// close. A record without the rate (written before it was journaled) keeps
+// its recorded count, the behaviour it was written under.
+func routedRedriveCachedTokens(cached int64, hitRatePerMtok *int64) int64 {
+	if hitRatePerMtok == nil {
+		if cached < 0 {
+			return 0
+		}
+		return cached
+	}
+	return routedCloseCachedTokens(cached, *hitRatePerMtok)
+}
+
 func routedCloseCachedTokens(cached, hitRatePerMtok int64) int64 {
 	if hitRatePerMtok <= 0 || cached < 0 {
 		return 0
@@ -2347,7 +2362,7 @@ func (s *Server) dispatchRoutedChat(
 			RoutedHoldID:                    admitResp.HoldID,
 			PromptTokens:                    promptTok,
 			RoutedCachedPromptTokens:        cachedTok,
-			RoutedPromptCacheHitRatePerMtok: admitResp.PromptCacheHitRatePerMtok,
+			RoutedPromptCacheHitRatePerMtok: ptrInt64(admitResp.PromptCacheHitRatePerMtok),
 			CompletionTokens:                compTok,
 			RoutedUseBound:                  useBound,
 			RoutedSettleReason:              reason,

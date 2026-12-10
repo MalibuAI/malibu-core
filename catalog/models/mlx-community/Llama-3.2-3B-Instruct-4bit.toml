@@ -22,7 +22,3 @@ response_format = true
 [probe]
 max_prompt_tokens = 64
 reason = "Llama 3.2 chat template injects a fixed knowledge-cutoff and current-date system header."
-
-[verification]
-verified_at = "2026-12-10T00:37:23Z"
-probe_evidence = "https://github.com/MalibuAI/malibu-core/actions/runs/48441022796"

@@ -96,6 +96,8 @@ For each selected model the verifier checks, against `GET /v1/models` and
 - streaming SSE: valid chunks, terminal `finish_reason`, usage with
   `stream_options.include_usage`, and `[DONE]`
 
+- `response_format = true`: a `json_object` request returns a JSON object
+
 A model passes only when every behavioral check passes. HTTP 429/502/503
 after one retry marks the model `unavailable` for that run (runtime state,
 not a registry defect). Metadata parity is advisory on PRs, because
@@ -105,14 +107,36 @@ strict on the daily and manual runs.
 Probe reports record only status codes, error codes, and assertion results,
 never raw upstream messages or model output.
 
+A failure blocks the run (non-zero exit) only when the model is currently
+`verified` (a regression), when strict metadata parity finds drift, or when
+a strict full run finds live models with no registry entry. Failures of
+unverified models are known defects: they are reported, not blocking, so the
+daily alarm stays green until something new breaks.
+
+CI runs use `-public`, which keeps status codes, error codes, and token
+counts out of public logs and artifacts. Run locally without `-public` for
+detail.
+
 ## Verification status
 
 `catalog/dist/verified-models.json` lists every registry model with
 `verification.status`. It is `verified` only when the TOML has a
 `[verification]` block pointing at a probe run where that model passed;
-otherwise it is `unverified` (declared, not yet probe-proven). Add the block
-after a passing run; do not add it for models that failed or were
-unavailable.
+otherwise it is `unverified` (declared, not yet probe-proven). Blocks are written by the verifier, never by hand:
+
+```bash
+gh run download <run-id> -n model-probe-report
+cd gateway && go run ./cmd/model-verify -root .. \
+  -stamp-report ../model-probe-report.json \
+  -stamp-run-url https://github.com/MalibuAI/malibu-core/actions/runs/<run-id>
+go run ./cmd/model-verify -root .. -write
+```
+
+Only models that passed are stamped, and only when the report's
+`claims_sha256` matches the current TOML. The block stores that hash, so any
+later change to limits, capabilities, aliases, status, trust tier, or probe
+overrides fails `make model-registry-check` until the model is re-probed and
+re-stamped (or the block is removed).
 
 ## Router snapshots
 

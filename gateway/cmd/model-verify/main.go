@@ -44,6 +44,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 	concurrency := fs.Int("concurrency", 4, "models probed in parallel")
 	timeout := fs.Duration("timeout", 120*time.Second, "per-request timeout for live probes")
 	strictMetadata := fs.Bool("strict-metadata", false, "fail live probes on registry vs GET /models metadata drift (default: advisory)")
+	public := fs.Bool("public", false, "strip per-check details (status codes, error codes, token counts) from output for public CI logs")
+	stampReport := fs.String("stamp-report", "", "probe report JSON; write [verification] blocks for models that passed with unchanged claims")
+	stampRunURL := fs.String("stamp-run-url", "", "GitHub Actions run URL that produced -stamp-report")
 	reportPath := fs.String("report", "", "write the sanitized JSON probe report to this path")
 	snapRoutes := fs.String("snapshot-routes", "", "host-side route topology JSON; emits an unsigned "+routerSnapshotSchemaV1+" body")
 	snapOut := fs.String("snapshot-out", "", "output path for -snapshot-routes (default: stdout)")
@@ -68,6 +71,34 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 	if *rateCard == "" {
 		*rateCard = filepath.Join(*root, filepath.FromSlash(defaultRateCardPath))
+	}
+
+	if *stampReport != "" {
+		reg, lerrs := LoadRegistry(*root)
+		if len(lerrs) > 0 {
+			for _, e := range lerrs {
+				fmt.Fprintf(stderr, "FAIL %v\n", e)
+			}
+			return 1
+		}
+		raw, err := readBoundedFile(*stampReport, maxProbeResponseByte)
+		if err != nil {
+			fmt.Fprintf(stderr, "stamp: %v\n", err)
+			return 1
+		}
+		stamped, refused, err := StampVerification(*root, reg, raw, *stampRunURL)
+		for _, id := range stamped {
+			fmt.Fprintf(stdout, "stamped %s\n", id)
+		}
+		for _, id := range refused {
+			fmt.Fprintf(stderr, "refused %s: claims changed since the probe run\n", id)
+		}
+		if err != nil {
+			fmt.Fprintf(stderr, "stamp: %v\n", err)
+			return 1
+		}
+		fmt.Fprintln(stdout, "run with -write to regenerate catalog/dist")
+		return 0
 	}
 
 	reg, errs := LoadRegistry(*root)
@@ -124,7 +155,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		}
 		if *snapOut == "" {
 			_, _ = stdout.Write(out)
-		} else if err := os.WriteFile(*snapOut, out, 0o644); err != nil {
+		} else if err := writePrivateFile(*snapOut, out); err != nil {
 			fmt.Fprintf(stderr, "snapshot: %v\n", err)
 			return 1
 		}
@@ -156,13 +187,26 @@ func run(args []string, stdout, stderr io.Writer) int {
 		Timeout:     *timeout,
 
 		StrictMetadata: *strictMetadata,
+		FullRun:        strings.TrimSpace(*modelsArg) == "",
+		AllModels:      reg.Models,
+		Public:         *public,
 	}, targets)
 	if err != nil {
 		fmt.Fprintf(stderr, "live probes: %v\n", err)
 		return 1
 	}
+	for _, id := range rep.UnregisteredLive {
+		fmt.Fprintf(stdout, "UNREGISTERED %s (served by GET /models, no registry entry)\n", id)
+	}
 	for _, m := range rep.Models {
-		fmt.Fprintf(stdout, "%-7s %s", strings.ToUpper(m.Result), m.ID)
+		state := "unverified"
+		if m.Verified {
+			state = "verified"
+		}
+		if m.Blocking {
+			state += ", blocking"
+		}
+		fmt.Fprintf(stdout, "%-11s %s [%s]", strings.ToUpper(m.Result), m.ID, state)
 		if m.Reason != "" {
 			fmt.Fprintf(stdout, " (%s)", m.Reason)
 		}
@@ -173,7 +217,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 				if c.Advisory {
 					label = " (advisory)"
 				}
-				fmt.Fprintf(stdout, "        - %s%s: %s\n", c.Name, label, c.Detail)
+				line := "        - " + c.Name + label
+				if c.Detail != "" {
+					line += ": " + c.Detail
+				}
+				fmt.Fprintln(stdout, line)
 			}
 		}
 	}
@@ -258,4 +306,30 @@ func selectModels(reg *Registry, arg string) ([]Model, error) {
 		}
 	}
 	return out, nil
+}
+
+// writePrivateFile writes operator-only output (snapshot topology) with 0600
+// permissions via a temp file and rename, never following a symlink target.
+func writePrivateFile(p string, data []byte) error {
+	if st, err := os.Lstat(p); err == nil && !st.Mode().IsRegular() {
+		return fmt.Errorf("%s must be a regular file", p)
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(p), ".model-verify-*")
+	if err != nil {
+		return err
+	}
+	_, werr := tmp.Write(data)
+	if cerr := tmp.Close(); werr == nil {
+		werr = cerr
+	}
+	if werr == nil {
+		werr = os.Chmod(tmp.Name(), 0o600)
+	}
+	if werr == nil {
+		werr = os.Rename(tmp.Name(), p)
+	}
+	if werr != nil {
+		_ = os.Remove(tmp.Name())
+	}
+	return werr
 }

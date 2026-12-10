@@ -79,6 +79,9 @@ func (f *fakeGateway) handler(t *testing.T, model Model) http.Handler {
 			return
 		}
 		msg := map[string]any{"role": "assistant", "content": "ok"}
+		if _, ok := body["response_format"]; ok {
+			msg["content"] = `{"ok": true}`
+		}
 		finish := "stop"
 		if hasImage {
 			msg["content"] = f.visionAnswer
@@ -108,6 +111,7 @@ func probeTestModel(vision, customTools bool) Model {
 		ID: "acme/widget-1", DisplayName: "Widget 1", OwnedBy: "acme", Created: 1790000000,
 		Aliases: []string{"widget-1"}, ContextWindow: 131072, MaxOutputTokens: 32768,
 		TrustTier: trustTierRouted, Status: statusActive,
+		Verification: &Verification{VerifiedAt: "2026-12-01T00:00:00Z", ProbeEvidence: "https://github.com/MalibuAI/malibu-core/actions/runs/1"},
 		Capabilities: Capabilities{
 			Vision: vision, Tools: true, CustomTools: customTools, Reasoning: true,
 			SupportedReasoningEfforts: []string{"low", "high"}, ReasoningField: "reasoning_content", ResponseFormat: true,
@@ -157,7 +161,7 @@ func TestProbesPassAgainstConformingGateway(t *testing.T) {
 		for _, c := range rep.Models[0].Checks {
 			names[c.Name] = true
 		}
-		for _, want := range []string{"metadata_parity", "chat_basic", "tools_function_call", "custom_tools_passthrough", "reasoning_effort:low", "reasoning_effort:high", "stream_sse"} {
+		for _, want := range []string{"metadata_parity", "chat_basic", "tools_function_call", "custom_tools_passthrough", "reasoning_effort:low", "reasoning_effort:high", "response_format_json", "stream_sse"} {
 			if !names[want] {
 				t.Fatalf("missing check %q in %v", want, names)
 			}
@@ -298,5 +302,40 @@ func TestProbeMetadataDriftAdvisoryUnlessStrict(t *testing.T) {
 		if rep.Failed() != strict {
 			t.Fatalf("strict=%v: Failed()=%v report=%+v", strict, rep.Failed(), rep.Models[0])
 		}
+	}
+}
+
+func TestUnverifiedFailuresAreReportedNotBlocking(t *testing.T) {
+	m := probeTestModel(true, false)
+	m.Verification = nil
+	rep := runFakeProbe(t, &fakeGateway{promptTokens: 400, visionAnswer: "red"}, m)
+	if rep.Models[0].Result != resultFail || rep.Models[0].Blocking || rep.Failed() {
+		t.Fatalf("known failure of an unverified model must not block: %+v", rep.Models[0])
+	}
+	if rep.Models[0].ClaimsSHA256 != ClaimsSHA256(m) {
+		t.Fatal("report must carry the claims hash")
+	}
+}
+
+func TestPublicModeStripsDetailsAndFullRunFlagsUnregistered(t *testing.T) {
+	m := probeTestModel(true, false)
+	f := &fakeGateway{promptTokens: 400, visionAnswer: "red"}
+	srv := httptest.NewServer(f.handler(t, m))
+	defer srv.Close()
+	base, _ := validateAPIBase(srv.URL + "/v1")
+	rep, err := RunProbes(context.Background(), probeConfig{
+		APIBase: base, APIKey: testKey, Timeout: 10 * time.Second, Public: true,
+		StrictMetadata: true, FullRun: true, AllModels: []Model{{ID: "acme/other"}},
+	}, []Model{m})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range rep.Models[0].Checks {
+		if c.Detail != "" || c.HTTPStatus != 0 {
+			t.Fatalf("public mode leaked detail: %+v", c)
+		}
+	}
+	if len(rep.UnregisteredLive) != 1 || rep.UnregisteredLive[0] != m.ID || !rep.Failed() {
+		t.Fatalf("strict full run must flag live models missing from the registry: %v", rep.UnregisteredLive)
 	}
 }

@@ -32,8 +32,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: model-registry-probe-${{ github.ref }}
-  cancel-in-progress: true
+  group: model-registry-probe-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   probe:
@@ -78,10 +78,10 @@ jobs:
           case "$EVENT_NAME" in
             pull_request)
               strict=false
-              if git diff --name-only "$BASE_SHA" "$HEAD_SHA" -- gateway/cmd/model-verify | grep -q .; then
+              if git diff --name-only "$BASE_SHA...$HEAD_SHA" -- gateway/cmd/model-verify | grep -q .; then
                 models=""   # verifier changed: probe every active model
               else
-                models="$(git diff --name-only --diff-filter=AMR "$BASE_SHA" "$HEAD_SHA" -- 'catalog/models/*/*.toml' | paste -sd, -)"
+                models="$(git diff --name-only --diff-filter=AMR "$BASE_SHA...$HEAD_SHA" -- 'catalog/models/*/*.toml' | paste -sd, -)"
                 if [ -z "$models" ]; then
                   run=false  # only deletions or non-model files changed
                 fi
@@ -118,7 +118,9 @@ jobs:
             exit 1
           fi
           cd gateway
-          go run ./cmd/model-verify -root .. -live -api-base https://api.malibu.tech/v1 \
+          # -public keeps per-check status codes, error codes, and token counts
+          # out of public logs and artifacts; operators run locally for detail.
+          go run ./cmd/model-verify -root .. -live -public -api-base https://api.malibu.tech/v1 \
             -strict-metadata="$STRICT" -models "$MODELS" -report "$RUNNER_TEMP/model-probe-report.json"
 
       - name: Upload sanitized probe report

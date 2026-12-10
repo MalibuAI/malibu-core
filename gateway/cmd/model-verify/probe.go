@@ -32,6 +32,7 @@ const (
 	probeVisionPrompt    = "What single color fills this image? Answer with one word."
 	probeToolPrompt      = "What is the weather in Paris right now? Use the get_weather tool."
 	probeCustomPrompt    = "Call the emit_text tool with the text hello."
+	probeJSONPrompt      = "Return a JSON object with a single key named ok whose value is true."
 
 	resultPass        = "pass"
 	resultFail        = "fail"
@@ -64,6 +65,13 @@ type probeConfig struct {
 	// registry is deployed; scheduled runs on main are strict.
 	StrictMetadata bool
 	RetryDelay     time.Duration
+	// FullRun reports live models that have no registry entry.
+	FullRun bool
+	// AllModels is the full registry, used to resolve live ids by alias.
+	AllModels []Model
+	// Public strips per-check details (status codes, error codes, token
+	// counts) from reports and logs that land in public CI output.
+	Public bool
 }
 
 type checkResult struct {
@@ -80,10 +88,18 @@ type checkResult struct {
 }
 
 type modelReport struct {
-	ID     string        `json:"id"`
-	Result string        `json:"result"`
-	Reason string        `json:"reason,omitempty"`
-	Checks []checkResult `json:"checks"`
+	ID     string `json:"id"`
+	Result string `json:"result"`
+	Reason string `json:"reason,omitempty"`
+	// Verified is the registry verification status at probe time.
+	Verified bool `json:"verified"`
+	// Blocking marks a failure that fails the run: a verified model that
+	// regressed, or (with strict metadata) any drift from /v1/models.
+	// Failures of unverified models are known defects and are reported only.
+	Blocking bool `json:"blocking,omitempty"`
+	// ClaimsSHA256 binds a passing result to the exact registry claims probed.
+	ClaimsSHA256 string        `json:"claims_sha256"`
+	Checks       []checkResult `json:"checks"`
 }
 
 type probeReport struct {
@@ -92,12 +108,19 @@ type probeReport struct {
 	StartedAt     string        `json:"started_at"`
 	FinishedAt    string        `json:"finished_at"`
 	Models        []modelReport `json:"models"`
+	// UnregisteredLive lists /v1/models ids with no registry id or alias
+	// (strict full runs only).
+	UnregisteredLive []string `json:"unregistered_live,omitempty"`
+	strict           bool
 }
 
 // Failed reports whether any probed model failed.
 func (r probeReport) Failed() bool {
+	if r.strict && len(r.UnregisteredLive) > 0 {
+		return true
+	}
 	for _, m := range r.Models {
-		if m.Result == resultFail {
+		if m.Blocking {
 			return true
 		}
 	}
@@ -415,7 +438,7 @@ func (p *prober) checkChatBasic(ctx context.Context, m Model) checkResult {
 func (p *prober) checkVision(ctx context.Context, m Model) checkResult {
 	if !m.Capabilities.Vision {
 		return p.runCheck(ctx, "vision_rejected", chatBody(m, 16, visionContent(), nil), http.StatusBadRequest, func(_ int, raw []byte) error {
-			if !bytes.Contains(raw, []byte("unsupported_media")) {
+			if errorCode(raw) != "unsupported_media" {
 				return fmt.Errorf("HTTP 400 without unsupported_media code (error code %s)", errorCode(raw))
 			}
 			return nil
@@ -509,6 +532,23 @@ func (p *prober) checkEffort(ctx context.Context, m Model, effort string) checkR
 	return p.runCheck(ctx, "reasoning_effort:"+effort, chatBody(m, effortMaxTokens, probeChatPrompt, map[string]any{"reasoning_effort": effort}), http.StatusOK, func(_ int, raw []byte) error {
 		_, err := decodeChat(raw)
 		return err
+	})
+}
+
+func (p *prober) checkResponseFormat(ctx context.Context, m Model) checkResult {
+	extra := withLowestEffort(m, map[string]any{"response_format": map[string]any{"type": "json_object"}})
+	return p.runCheck(ctx, "response_format_json", chatBody(m, 1024, probeJSONPrompt, extra), http.StatusOK, func(_ int, raw []byte) error {
+		cr, err := decodeChat(raw)
+		if err != nil {
+			return err
+		}
+		text := strings.TrimSpace(cr.Choices[0].Message.text())
+		text = strings.TrimSuffix(strings.TrimPrefix(strings.TrimPrefix(text, "```json"), "```"), "```")
+		var obj map[string]any
+		if err := json.Unmarshal([]byte(strings.TrimSpace(text)), &obj); err != nil {
+			return fmt.Errorf("content is not a JSON object (%d chars)", len(text))
+		}
+		return nil
 	})
 }
 
@@ -640,6 +680,29 @@ func checkMetadata(m Model, lm liveModel) checkResult {
 }
 
 func (p *prober) probeModel(ctx context.Context, m Model, live map[string]liveModel) modelReport {
+	rep := p.probeModelChecks(ctx, m, live)
+	rep.Verified = m.Verification != nil
+	rep.ClaimsSHA256 = ClaimsSHA256(m)
+	if rep.Result == resultFail {
+		metaFail := false
+		for _, c := range rep.Checks {
+			if c.Name == "metadata_parity" && !c.Pass && !c.Advisory {
+				metaFail = true
+			}
+		}
+		notListed := len(rep.Checks) == 0
+		rep.Blocking = rep.Verified || metaFail || (notListed && p.cfg.StrictMetadata)
+	}
+	if p.cfg.Public {
+		for i := range rep.Checks {
+			rep.Checks[i].Detail = ""
+			rep.Checks[i].HTTPStatus = 0
+		}
+	}
+	return rep
+}
+
+func (p *prober) probeModelChecks(ctx context.Context, m Model, live map[string]liveModel) modelReport {
 	rep := modelReport{ID: m.ID}
 	lm, ok := live[m.ID]
 	if !ok {
@@ -668,7 +731,15 @@ func (p *prober) probeModel(ctx context.Context, m Model, live map[string]liveMo
 	for _, e := range m.Capabilities.SupportedReasoningEfforts {
 		rep.Checks = append(rep.Checks, p.checkEffort(ctx, m, e))
 	}
-	rep.Checks = append(rep.Checks, p.checkStream(ctx, m))
+	if m.Capabilities.ResponseFormat {
+		rep.Checks = append(rep.Checks, p.checkResponseFormat(ctx, m))
+	}
+	stream := p.checkStream(ctx, m)
+	if stream.Unavailable {
+		p.sleep(ctx)
+		stream = p.checkStream(ctx, m)
+	}
+	rep.Checks = append(rep.Checks, stream)
 	rep.Result = resultPass
 	unavailable := false
 	for _, c := range rep.Checks {
@@ -715,6 +786,14 @@ func RunProbes(ctx context.Context, cfg probeConfig, models []Model) (probeRepor
 	if err != nil {
 		return rep, err
 	}
+	rep.strict = cfg.StrictMetadata
+	if cfg.FullRun {
+		for _, id := range sortedKeys(live) {
+			if _, ok := resolveModelByKey(cfg.AllModels, id); !ok {
+				rep.UnregisteredLive = append(rep.UnregisteredLive, id)
+			}
+		}
+	}
 	rep.Models = make([]modelReport, len(models))
 	sem := make(chan struct{}, cfg.Concurrency)
 	var wg sync.WaitGroup
@@ -735,7 +814,11 @@ func RunProbes(ctx context.Context, cfg probeConfig, models []Model) (probeRepor
 // SummaryMarkdown renders a compact table for GITHUB_STEP_SUMMARY.
 func (r probeReport) SummaryMarkdown() string {
 	var b strings.Builder
-	b.WriteString("## Model registry live probes\n\n| Model | Result | Failed checks |\n|---|---|---|\n")
+	b.WriteString("## Model registry live probes\n\n")
+	if len(r.UnregisteredLive) > 0 {
+		fmt.Fprintf(&b, "Live models with no registry entry: %s\n\n", strings.Join(r.UnregisteredLive, ", "))
+	}
+	b.WriteString("| Model | Result | Verified | Blocking | Failed checks |\n|---|---|---|---|---|\n")
 	for _, m := range r.Models {
 		var failed []string
 		for _, c := range m.Checks {
@@ -744,13 +827,17 @@ func (r probeReport) SummaryMarkdown() string {
 				if c.Advisory {
 					label = " (advisory)"
 				}
-				failed = append(failed, fmt.Sprintf("`%s`%s: %s", c.Name, label, strings.ReplaceAll(c.Detail, "|", "/")))
+				entry := fmt.Sprintf("`%s`%s", c.Name, label)
+				if c.Detail != "" {
+					entry += ": " + strings.ReplaceAll(c.Detail, "|", "/")
+				}
+				failed = append(failed, entry)
 			}
 		}
 		if m.Reason != "" {
 			failed = append(failed, m.Reason)
 		}
-		fmt.Fprintf(&b, "| `%s` | %s | %s |\n", m.ID, m.Result, strings.Join(failed, "<br>"))
+		fmt.Fprintf(&b, "| `%s` | %s | %v | %v | %s |\n", m.ID, m.Result, m.Verified, m.Blocking, strings.Join(failed, "<br>"))
 	}
 	return b.String()
 }

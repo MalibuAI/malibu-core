@@ -235,6 +235,9 @@ func CheckArtifacts(root string, arts map[string][]byte) []error {
 			errs = append(errs, fmt.Errorf("%s is out of date with %s (run: make model-registry-generate)", rel, registryDir))
 		}
 	}
+	if st, lerr := os.Lstat(filepath.Join(root, filepath.FromSlash(distDir))); lerr == nil && !st.IsDir() {
+		return append(errs, fmt.Errorf("%s must be a real directory (symlinks are not allowed)", distDir))
+	}
 	entries, err := os.ReadDir(filepath.Join(root, filepath.FromSlash(distDir)))
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		errs = append(errs, fmt.Errorf("%s: %w", distDir, err))

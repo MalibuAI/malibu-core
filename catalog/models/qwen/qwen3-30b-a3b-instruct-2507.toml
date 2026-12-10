@@ -18,7 +18,3 @@ supported_reasoning_efforts = []
 reasoning_effort_map = {}
 reasoning_field = ""
 response_format = true
-
-[verification]
-verified_at = "2026-12-10T00:37:23Z"
-probe_evidence = "https://github.com/MalibuAI/malibu-core/actions/runs/48441022796"

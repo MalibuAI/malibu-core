@@ -159,10 +159,10 @@ func TestRegistryRejections(t *testing.T) {
 			return s + "\n[probe]\nmax_prompt_tokens = 20\nreason = \"harmony template system prompt\"\n"
 		}, "", "probe.max_prompt_tokens"},
 		{"verification without evidence url", func(s string) string {
-			return s + "\n[verification]\nverified_at = \"2026-12-01T00:00:00Z\"\nprobe_evidence = \"trust me\"\n"
+			return s + "\n[verification]\nverified_at = \"2026-12-01T00:00:00Z\"\nprobe_evidence = \"trust me\"\nclaims_sha256 = \"00\"\n"
 		}, "", "probe_evidence must be"},
 		{"verification non-UTC datetime", func(s string) string {
-			return s + "\n[verification]\nverified_at = \"2026-12-01T08:00:00+08:00\"\nprobe_evidence = \"https://github.com/MalibuAI/malibu-core/actions/runs/1\"\n"
+			return s + "\n[verification]\nverified_at = \"2026-12-01T08:00:00+08:00\"\nprobe_evidence = \"https://github.com/MalibuAI/malibu-core/actions/runs/1\"\nclaims_sha256 = \"00\"\n"
 		}, "", "UTC RFC 3339"},
 	}
 	for _, tc := range cases {
@@ -389,4 +389,45 @@ func TestBuildRouterSnapshot(t *testing.T) {
 	if _, _, err := BuildRouterSnapshot(reg, []byte(good), snapshotOptions{Version: 0, GeneratedAt: opts.GeneratedAt}); err == nil {
 		t.Error("version 0 must be rejected")
 	}
+}
+
+func TestStampVerificationBindsClaims(t *testing.T) {
+	root := fixtureRoot(t)
+	reg, errs := LoadRegistry(root)
+	if len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	var widget Model
+	for _, m := range reg.Models {
+		if m.ID == "acme/widget-1" {
+			widget = m
+		}
+	}
+	report := probeReport{SchemaVersion: probeReportSchema, FinishedAt: "2026-12-10T00:00:00Z", Models: []modelReport{
+		{ID: "acme/widget-1", Result: resultPass, ClaimsSHA256: ClaimsSHA256(widget)},
+		{ID: "acme/gadget-2", Result: resultPass, ClaimsSHA256: strings.Repeat("0", 64)},
+	}}
+	raw, _ := json.Marshal(report)
+	if _, _, err := StampVerification(root, reg, raw, "https://example.test/run/1"); err == nil {
+		t.Fatal("non-Actions evidence URL must be refused")
+	}
+	url := "https://github.com/MalibuAI/malibu-core/actions/runs/42"
+	stamped, refused, err := StampVerification(root, reg, raw, url)
+	if err != nil || len(stamped) != 1 || len(refused) != 1 || refused[0] != "acme/gadget-2" {
+		t.Fatalf("stamped=%v refused=%v err=%v", stamped, refused, err)
+	}
+	if errs := loadAndValidate(t, root); len(errs) != 0 {
+		t.Fatalf("stamped registry must validate: %v", errs)
+	}
+	// Re-stamping replaces the block instead of appending a second one.
+	if _, _, err := StampVerification(root, reg, raw, url); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(filepath.Join(root, "catalog/models/acme/widget-1.toml"))
+	if strings.Count(string(b), "[verification]") != 1 {
+		t.Fatalf("expected exactly one [verification] block:\n%s", b)
+	}
+	// Any claim change invalidates the block.
+	writeFile(t, root, "catalog/models/acme/widget-1.toml", strings.Replace(string(b), "max_output_tokens = 32768", "max_output_tokens = 65536", 1))
+	requireErrContaining(t, loadAndValidate(t, root), "claims changed since verification")
 }

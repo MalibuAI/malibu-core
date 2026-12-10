@@ -60,6 +60,7 @@ type ProbeOverrides struct {
 type Verification struct {
 	VerifiedAt    string `toml:"verified_at"`
 	ProbeEvidence string `toml:"probe_evidence"`
+	ClaimsSHA256  string `toml:"claims_sha256"`
 }
 
 // Model is one canonical registry entry (catalog/models/<org>/<model>.toml).
@@ -241,8 +242,8 @@ func loadModel(p, rel string) (*Model, []error) {
 		}
 	}
 	if md.IsDefined("verification") {
-		if !md.IsDefined("verification", "verified_at") || !md.IsDefined("verification", "probe_evidence") {
-			errs = append(errs, fmt.Errorf("%s: [verification] requires verified_at and probe_evidence", rel))
+		if !md.IsDefined("verification", "verified_at") || !md.IsDefined("verification", "probe_evidence") || !md.IsDefined("verification", "claims_sha256") {
+			errs = append(errs, fmt.Errorf("%s: [verification] requires verified_at, probe_evidence, and claims_sha256", rel))
 		}
 	}
 	m.RelPath = rel
@@ -436,6 +437,11 @@ func validateModelFields(m Model, now time.Time, add func(Model, string, ...any)
 		}
 		if !evidenceURLRe.MatchString(v.ProbeEvidence) {
 			add(m, "verification.probe_evidence must be a MalibuAI/malibu-core GitHub Actions run URL")
+		}
+		if !claimsSHA256Re.MatchString(v.ClaimsSHA256) {
+			add(m, "verification.claims_sha256 must be a lowercase hex SHA-256")
+		} else if got := ClaimsSHA256(m); got != v.ClaimsSHA256 {
+			add(m, "claims changed since verification (claims_sha256 %s != %s); re-run live probes and re-stamp, or remove [verification]", v.ClaimsSHA256[:12], got[:12])
 		}
 	}
 

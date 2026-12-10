@@ -75,13 +75,9 @@ func resolveRuntimeOptions(listenFlag, instanceFlag, drainFlag string, getenv fu
 		if err != nil || n < 1 || n > 65535 {
 			return runtimeOptions{}, fmt.Errorf("listen address %q: port must be 1-65535", opts.Listen)
 		}
-		ip := net.ParseIP(host)
-		if host != "localhost" && ip == nil {
+		if host != "localhost" && net.ParseIP(host) == nil {
 			// Also rejects an empty host, which would bind every interface.
 			return runtimeOptions{}, fmt.Errorf("listen address %q: host must be an IP literal or localhost", opts.Listen)
-		}
-		if opts.Instance != instance.Legacy && host != "localhost" && !ip.IsLoopback() {
-			return runtimeOptions{}, fmt.Errorf("listen address %q: a blue/green instance must bind a loopback address behind the stable proxy", opts.Listen)
 		}
 	}
 	if raw := pick(drainFlag, envShutdownDrain); raw != "" {
@@ -92,6 +88,27 @@ func resolveRuntimeOptions(listenFlag, instanceFlag, drainFlag string, getenv fu
 		opts.ShutdownDrain = time.Duration(secs) * time.Second
 	}
 	return opts, nil
+}
+
+// validateInstanceListen requires a blue/green instance to bind a loopback
+// address (behind the stable local proxy), whether the address came from
+// --listen / the environment or from gateway.yaml. The legacy instance may
+// bind whatever gateway.yaml allows.
+func validateInstanceListen(name, addr string) error {
+	if name == instance.Legacy {
+		return nil
+	}
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("listen address %q: %w", addr, err)
+	}
+	if host == "localhost" {
+		return nil
+	}
+	if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {
+		return fmt.Errorf("listen address %q: blue/green instance %s must bind a loopback address behind the stable proxy", addr, name)
+	}
+	return nil
 }
 
 // listenAddress is the address the HTTP server binds.

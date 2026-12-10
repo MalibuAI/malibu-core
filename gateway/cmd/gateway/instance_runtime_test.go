@@ -59,8 +59,6 @@ func TestResolveRuntimeOptions(t *testing.T) {
 	for _, bad := range []struct{ listen, inst, drain string }{
 		{":19443", "", ""},
 		{":19443", "blue", ""},
-		{"0.0.0.0:19443", "blue", ""},
-		{"10.0.0.5:19443", "green", ""},
 		{"19443", "", ""},
 		{"127.0.0.1:0", "", ""},
 		{"127.0.0.1:70000", "", ""},
@@ -147,7 +145,7 @@ func newTestSweeper(cfg config.Config, self string, rec *fakePeerRecoverer, rel 
 		recoverJournal: true,
 		limit:          100,
 		timeout:        5 * time.Second,
-		openJournal:    func(dir string) (*journal.Journal, error) { return openSettlementJournalAt(cfg, dir) },
+		openJournal:    func(dir string) (*journal.Journal, error) { return openPeerSettlementJournal(cfg, dir) },
 		recoverer:      rec,
 		releaser:       rel,
 		now:            time.Now,
@@ -287,5 +285,67 @@ func TestPeerSweepStopsOnShutdown(t *testing.T) {
 	}
 	if len(rec.calls) != 0 || len(rel.owners) != 0 {
 		t.Fatalf("swept after shutdown: %v %v", rec.calls, rel.owners)
+	}
+}
+
+func TestValidateInstanceListen(t *testing.T) {
+	for _, ok := range []struct{ inst, addr string }{
+		{"", "0.0.0.0:9443"},
+		{"blue", "127.0.0.1:19443"},
+		{"green", "[::1]:19444"},
+		{"green", "localhost:19444"},
+	} {
+		if err := validateInstanceListen(ok.inst, ok.addr); err != nil {
+			t.Fatalf("validateInstanceListen(%q, %q): %v", ok.inst, ok.addr, err)
+		}
+	}
+	// Colors must be loopback whether the address came from a flag or from
+	// gateway.yaml (cfg.Address()).
+	for _, bad := range []struct{ inst, addr string }{
+		{"blue", "0.0.0.0:19443"},
+		{"green", "10.0.0.5:19444"},
+		{"blue", ":19443"},
+	} {
+		if err := validateInstanceListen(bad.inst, bad.addr); err == nil {
+			t.Fatalf("validateInstanceListen(%q, %q) accepted", bad.inst, bad.addr)
+		}
+	}
+}
+
+func TestPartialLegacyAdoptionDoesNotBlockTheNextSweep(t *testing.T) {
+	// The adopter's own seals land in adopter-tagged segments in the legacy
+	// directory; they must not read as a live legacy writer.
+	cfg := testJournalConfig(t)
+	base := cfg.SettlementJournalDir()
+	if err := instance.MarkRetired(base); err != nil {
+		t.Fatal(err)
+	}
+	past := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(filepath.Join(base, ".retired"), past, past); err != nil {
+		t.Fatal(err)
+	}
+	peer, err := openPeerSettlementJournal(cfg, base)
+	if err != nil {
+		t.Fatalf("open peer journal: %v", err)
+	}
+	if err := peer.WriteSeal(journal.Key{AccountID: "a", RequestID: "r", Effect: journal.EffectSettle}, journal.SealSettled); err != nil {
+		t.Fatalf("adopter seal: %v", err)
+	}
+	_ = peer.Close()
+	if !instance.LegacyAdoptable(base) {
+		t.Fatal("an adopter's own seal segment blocked further adoption")
+	}
+	// The first pass stopped early (e.g. a coordinator blip): no release,
+	// marker kept; the next sweep resumes.
+	failing := &fakePeerRecoverer{summary: router.SettlementJournalRecoverySummary{Errors: 1}}
+	rel := &fakePeerReleaser{}
+	newTestSweeper(cfg, "green", failing, rel).sweepDeadPeers(context.Background())
+	if len(failing.calls) != 1 || len(rel.owners) != 0 || !instance.Retired(base) {
+		t.Fatalf("partial pass calls=%d releases=%v retired=%v", len(failing.calls), rel.owners, instance.Retired(base))
+	}
+	ok := &fakePeerRecoverer{}
+	newTestSweeper(cfg, "green", ok, rel).sweepDeadPeers(context.Background())
+	if len(ok.calls) != 1 || len(rel.owners) != 1 || rel.owners[0] != "" || instance.Retired(base) {
+		t.Fatalf("resumed adoption calls=%d owners=%q retired=%v", len(ok.calls), rel.owners, instance.Retired(base))
 	}
 }

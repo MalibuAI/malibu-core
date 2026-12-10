@@ -54,6 +54,10 @@ func main() {
 		slog.Error("invalid runtime options", "error", err)
 		os.Exit(1)
 	}
+	if err := validateInstanceListen(opts.Instance, opts.listenAddress(cfg)); err != nil {
+		slog.Error("invalid runtime options", "error", err)
+		os.Exit(1)
+	}
 	journalDir := instance.JournalDir(cfg.SettlementJournalDir(), opts.Instance)
 	if !*checkOnly {
 		// Taken first and released last (defer order): holding it is what
@@ -185,7 +189,7 @@ func main() {
 		recoverJournal: cfg.Settlement.JournalEnabled,
 		limit:          cfg.Settlement.JournalRecoveryBatchLimit,
 		timeout:        peerSweepTimeout,
-		openJournal:    func(dir string) (*journal.Journal, error) { return openSettlementJournalAt(cfg, dir) },
+		openJournal:    func(dir string) (*journal.Journal, error) { return openPeerSettlementJournal(cfg, dir) },
 		recoverer:      gatewayRouter,
 		releaser:       store,
 		now:            time.Now,
@@ -369,6 +373,19 @@ func newHTTPServer(addr string, handler http.Handler) *http.Server {
 // production does (the wiring, not a re-implementation of it).
 func openSettlementJournal(cfg config.Config) (*journal.Journal, error) {
 	return openSettlementJournalAt(cfg, cfg.SettlementJournalDir())
+}
+
+// openPeerSettlementJournal opens a dead peer instance's journal for
+// adoption: seals and quarantines this process writes there go to
+// adopter-tagged segments (journal.IsAdopterSegment).
+func openPeerSettlementJournal(cfg config.Config, dir string) (*journal.Journal, error) {
+	return journal.Open(journal.Options{
+		Dir:             dir,
+		Fsync:           cfg.Settlement.JournalFsync,
+		SegmentMaxBytes: cfg.Settlement.JournalSegmentMaxBytes,
+		MaxTotalBytes:   cfg.Settlement.JournalMaxTotalBytes,
+		Adopter:         true,
+	})
 }
 
 // openSettlementJournalAt opens the journal in dir (an instance's directory,

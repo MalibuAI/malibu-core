@@ -1285,6 +1285,9 @@ func (s *Store) ensureQuotaReservationStaleHeldStatus(ctx context.Context) error
 	if _, err := tx.ExecContext(ctx, `ALTER TABLE quota_reservations RENAME TO quota_reservations_legacy`); err != nil {
 		return fmt.Errorf("rename quota_reservations for stale_held migration: %w", err)
 	}
+	// The copy below lists columns explicitly. This rebuild only runs on
+	// databases that predate owner_instance; any future rebuild of this table
+	// MUST copy owner_instance too, or live rows would revert to legacy-owned.
 	if _, err := tx.ExecContext(ctx, quotaReservationsTableDDL); err != nil {
 		return fmt.Errorf("create quota_reservations with stale_held status: %w", err)
 	}

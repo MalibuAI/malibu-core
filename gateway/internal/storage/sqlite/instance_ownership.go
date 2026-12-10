@@ -133,8 +133,15 @@ func (s *Store) ReleaseInstanceReservations(ctx context.Context, owner string, n
 	// first so the common case never takes the write lock.
 	var pending int
 	if err := s.db.QueryRowContext(ctx, `
-		SELECT EXISTS (SELECT 1 FROM quota_reservations WHERE status = 'active' AND owner_instance = ?)
-		    OR EXISTS (SELECT 1 FROM concurrency_reservations WHERE status = 'active' AND owner_instance = ?)`,
+		SELECT EXISTS (
+			SELECT 1 FROM quota_reservations
+			WHERE status = 'active' AND owner_instance = ? AND settlement_hold = 0
+				AND NOT EXISTS (
+					SELECT 1 FROM wallet_session_reservations sr
+					WHERE sr.account_id = quota_reservations.account_id
+						AND sr.request_id = quota_reservations.request_id
+				)
+		) OR EXISTS (SELECT 1 FROM concurrency_reservations WHERE status = 'active' AND owner_instance = ?)`,
 		owner, owner).Scan(&pending); err != nil {
 		return 0, 0, err
 	}

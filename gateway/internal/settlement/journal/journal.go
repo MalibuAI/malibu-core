@@ -220,6 +220,21 @@ type Options struct {
 	MaxTotalBytes int64
 	// Now overrides the clock (tests).
 	Now func() time.Time
+	// Adopter marks a handle opened on ANOTHER (dead) gateway instance's
+	// journal to re-drive it. Segments it creates carry AdopterSegmentTag in
+	// their name, so they can be told apart from segments the journal's own
+	// instance wrote (IsAdopterSegment).
+	Adopter bool
+}
+
+// AdopterSegmentTag is the segment-name tag of segments written by an
+// adopting peer (Options.Adopter).
+const AdopterSegmentTag = "-adopt"
+
+// IsAdopterSegment reports whether a file name is a segment written by an
+// adopting peer rather than by the journal's own instance.
+func IsAdopterSegment(name string) bool {
+	return strings.HasPrefix(name, segmentPrefix) && strings.HasSuffix(name, AdopterSegmentTag+segmentSuffix)
 }
 
 // fileHandle is the narrow view of a segment file the journal writes
@@ -241,6 +256,7 @@ type Journal struct {
 	segmentMaxBytes int64
 	maxTotalBytes   int64
 	now             func() time.Time
+	adopter         bool
 
 	mu           sync.Mutex
 	file         fileHandle
@@ -289,6 +305,7 @@ func Open(opts Options) (*Journal, error) {
 		segmentMaxBytes: opts.SegmentMaxBytes,
 		maxTotalBytes:   opts.MaxTotalBytes,
 		now:             opts.Now,
+		adopter:         opts.Adopter,
 		wrapFile:        func(f fileHandle) fileHandle { return f },
 	}
 	if j.segmentMaxBytes <= 0 {
@@ -427,6 +444,9 @@ func (j *Journal) ensureSegmentLocked(need int64) error {
 		j.file = nil
 	}
 	name := segmentName(j.now(), os.Getpid())
+	if j.adopter {
+		name = strings.TrimSuffix(name, segmentSuffix) + AdopterSegmentTag + segmentSuffix
+	}
 	path := filepath.Join(j.dir, name)
 	// O_EXCL: two segments minted inside the same millisecond by the same
 	// pid would otherwise silently share a file.

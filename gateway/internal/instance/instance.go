@@ -31,6 +31,8 @@ import (
 	"path/filepath"
 	"syscall"
 	"time"
+
+	"github.com/augstar/macprovider-gateway/internal/settlement/journal"
 )
 
 const (
@@ -166,7 +168,8 @@ func Retired(dir string) bool {
 
 // LegacyAdoptable reports whether a peer may adopt the legacy instance in
 // dir: the retired marker is present AND no file in dir (a journal segment)
-// was modified after the marker was written. A pre-lock legacy binary never
+// other than an adopter's own segments was modified after the marker was
+// written. A pre-lock legacy binary never
 // clears the marker, so a write after it is evidence that a legacy process
 // is alive again and must not be adopted.
 func LegacyAdoptable(dir string) bool {
@@ -180,7 +183,11 @@ func LegacyAdoptable(dir string) bool {
 	}
 	for _, entry := range entries {
 		name := entry.Name()
-		if name == retiredFileName || name == lockFileName || entry.IsDir() {
+		// Adopter segments are written by a peer re-driving this journal
+		// under the lock (a partial adoption); they are not evidence of a
+		// live legacy writer, and counting them would block the adoption
+		// from ever completing.
+		if name == retiredFileName || name == lockFileName || entry.IsDir() || journal.IsAdopterSegment(name) {
 			continue
 		}
 		info, err := entry.Info()

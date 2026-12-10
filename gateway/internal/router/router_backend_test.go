@@ -3067,6 +3067,7 @@ func TestRouterBackend_FLOPBridgeEndToEnd(t *testing.T) {
 	pickerFalse := false
 	bridgeCfg.Picker = flopbridge.PickerConfig{Enabled: &pickerFalse}
 	bridgeCfg.Catalog.URL = catalogSrv.URL
+	bridgeCfg.Catalog.PickURL = ""
 	bridgeCfg.Catalog.TimeoutSeconds = 5
 
 	mockRunner := &flopMockRunner{}
@@ -3236,6 +3237,7 @@ func TestRouterFlopProofStrippedAndSubmittedAsync(t *testing.T) {
 	pickerFalse := false
 	bridgeCfg.Picker = flopbridge.PickerConfig{Enabled: &pickerFalse}
 	bridgeCfg.Catalog.URL = catalogSrv.URL
+	bridgeCfg.Catalog.PickURL = ""
 	bridgeCfg.Catalog.TimeoutSeconds = 5
 
 	var omitUsage atomic.Bool

@@ -89,7 +89,7 @@ func emailIdentityExistsTx(ctx context.Context, tx *immediateTx, identity storag
 		return true, nil
 	}
 	want := storage.CanonicalEmail(identity.ProviderUserID)
-	for _, domain := range storage.DomainsForCanonicalEmail(identity.ProviderUserID) {
+	for _, domain := range storage.DomainsForCanonicalEmail(want) {
 		domain = strings.ToLower(strings.TrimSpace(domain))
 		if domain == "" || strings.ContainsAny(domain, "%_\\") {
 			continue

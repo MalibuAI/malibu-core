@@ -267,7 +267,8 @@ func TestGoldenDBTrace_BuyerAuth(t *testing.T) {
 	verifyGoldenTrace(t, "buyer-auth.spec.json", instantTrace)
 
 	// Trace 4: a GitHub identity holds the email first; an instant signup for
-	// a canonical variant is refused and mints nothing.
+	// a canonical variant is refused and mints nothing, even when the caller
+	// passes the raw address rather than its canonical form.
 	claimAcctID := "acct_inst_golden_claim"
 	var claimTrace []goldenTraceStep
 	cBefore := snapshotInstantSignupDB(t, store, claimAcctID, "Claim.Me@gmail.com")
@@ -285,7 +286,7 @@ func TestGoldenDBTrace_BuyerAuth(t *testing.T) {
 	ck.AccountID = claimAcctID
 	if err := store.CreateInstantSignupAccount(ctx,
 		storage.Account{AccountID: claimAcctID, Status: "active", QuotaClass: "default", ConcurrencyClass: "instant_signup", CreatedAt: now},
-		storage.AccountIdentity{AccountID: claimAcctID, Provider: "instant_email", ProviderUserID: "claimme@gmail.com", Email: "claim.me+x@googlemail.com", CreatedAt: now},
+		storage.AccountIdentity{AccountID: claimAcctID, Provider: "instant_email", ProviderUserID: "claim.me+x@googlemail.com", Email: "claim.me+x@googlemail.com", CreatedAt: now},
 		storage.SignupEvent{EventID: "signup_golden_instant_claim", AccountID: claimAcctID, ClientIP: "198.51.100.5", Provider: "instant_email", CreatedAt: now},
 		ck,
 	); !errors.Is(err, storage.ErrEmailAccountExists) {

@@ -535,7 +535,7 @@ func TestServingTelemetryRelayBlindDispatchSuppressesDemandRow(t *testing.T) {
 	}
 	r := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 	r = r.WithContext(withDemandTelemetry(r.Context(), demand))
-	srv.dispatchRelayBlindChat(httptest.NewRecorder(), r, []byte(`{}`), "acct_relay", nil)
+	srv.dispatchRelayBlindChat(httptest.NewRecorder(), r, []byte(`{}`), "acct_relay", "", nil)
 	if _, ok := demand.snapshot(fixedNow(), http.StatusOK); ok {
 		t.Fatal("relay-blind dispatch left the demand row enabled")
 	}

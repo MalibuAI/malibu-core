@@ -136,12 +136,17 @@ func TestRouterBackendRefusalsAndFailClosedBilling(t *testing.T) {
 
 	var admitStatus atomic.Int32
 	var admitCode atomic.Value
+	var admitKeyID atomic.Value
 	admitStatus.Store(http.StatusNotFound)
 	admitCode.Store("not_found")
+	admitKeyID.Store("")
 
 	coordSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/internal/routed-billing/admit":
+			var admit routedBillingAdmitRequest
+			_ = json.NewDecoder(r.Body).Decode(&admit)
+			admitKeyID.Store(admit.KeyID)
 			st := int(admitStatus.Load())
 			code, _ := admitCode.Load().(string)
 			writeJSON(w, st, map[string]any{"error": map[string]string{"type": "error", "code": code, "message": code}})
@@ -234,6 +239,19 @@ func TestRouterBackendRefusalsAndFailClosedBilling(t *testing.T) {
 	wantBalanceMsg := "Insufficient balance. Get DeepSeek V4.1 Flash at $0.014/$0.105 per 1M (95% off DeepSeek's $0.30/$1.20 official API) on Malibu Plans at https://malibu.tech/plans - deposit $9 or $19 in Base USDC and keep 100% as non-expiring credits."
 	assertPlansErrorMessage(t, rec402.Body.String(), wantBalanceMsg)
 	assertBodyRetryable(t, rec402.Body.String(), false)
+	// SPEC-052-R006: admit carries the calling key, and the key's budget
+	// refusal reaches the buyer as a non-retryable 402.
+	normalKeyID, _ := admitKeyID.Load().(string)
+	if keys, err := store.ListAPIKeys(context.Background(), "acct-normal"); err != nil || len(keys) != 1 || normalKeyID != keys[0].KeyID {
+		t.Fatalf("admit key_id %q, keys %+v err %v", normalKeyID, keys, err)
+	}
+	admitCode.Store("key_budget_exceeded")
+	recBudget := routedReq("/v1/chat/completions", normalKey, "", "")
+	if recBudget.Code != http.StatusPaymentRequired {
+		t.Fatalf("key budget refusal expected 402, got %d %s", recBudget.Code, recBudget.Body.String())
+	}
+	assertErrorCode(t, recBudget.Body.String(), "key_budget_exceeded")
+	assertBodyRetryable(t, recBudget.Body.String(), false)
 
 	if upstreamHits.Load() != 0 {
 		t.Fatalf("upstreamHits=%d, expected 0 on refused requests", upstreamHits.Load())

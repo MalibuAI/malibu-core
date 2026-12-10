@@ -1,6 +1,6 @@
 # SPEC-052 - Prepaid Wallet Balance
 
-**Version:** 0.3.0
+**Version:** 0.4.0
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/Augustas11/macprovider/issues/2644
@@ -9,7 +9,7 @@ Issue: https://github.com/Augustas11/macprovider/issues/2644
 {
   "spec_id": "SPEC-052",
   "title": "Prepaid Wallet Balance",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "path": "specs/SPEC-052-prepaid-wallet-balance.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -148,6 +148,39 @@ MUST NOT roll back past this requirement while the gateway sends `key_id`,
 because routed admission decodes its body strictly; an older coordinator
 ignores the header, so budgets are not enforced on it.
 
+Buyers reach budgets with their API key. `GET /v1/keys` lists the calling
+account's keys, each with `key_id`, `key_prefix`, `status`, `current` (the key
+that sent the request), `budget_credits` (integer or null) and `spent_credits`;
+`budgets_available` is false, and the budget fields are absent, when the
+coordinator cannot answer; when it can, `current_key_locked` says whether the
+calling key may not change budgets or revoke other keys (see below). Budget
+and spend are integer credits of 1e-6 USDC,
+the unit of `bound_credits` (not the promo credits of `GET /v1/balance`); a
+budget is at most 10^15 credits. `PATCH /v1/keys/{key_id}` takes the internal PUT
+body, accepts nothing else, and answers `{key_id, budget_credits,
+spent_credits}`. It answers 404 `api_key_not_found` for a key that is not an
+active key of the calling account, before calling the coordinator; 400
+`invalid_request_body` or `invalid_budget` for a bad body; 403
+`key_budget_locked` when the calling key has a budget; and 503
+`key_budgets_unavailable` when the coordinator cannot answer. A budgeted key
+cannot lift its own limit, change another key's, or revoke another key
+(`POST /auth/api-keys/{key_id}/revoke` answers the same 403; a key may always
+revoke itself); an account with a sign-in gets a key without a budget by
+signing in. The one exception is the sole active key of a key-only account
+(a prepaid or instant-signup account, read from its id), which has no other
+way in: it manages its own budget, so its balance is never stranded, and its
+budget is a brake on whoever holds that key rather than a limit on them. Revoking another key answers 503
+`key_budgets_unavailable` when the coordinator cannot say whether the caller is
+locked. The gateway serializes, per account, each budget change, rotation and
+revocation of another key from its check to its write. That serialization is
+in-process and relies on SPEC-006's single gateway instance: a multi-replica
+gateway MUST replace it with a shared per-account lock, or have the
+coordinator check and write in one transaction, before it scales out.
+`POST /auth/api-keys` refuses to rotate a key with a budget with 409
+`key_budget_rotation_blocked`, and with 503 `key_budgets_unavailable` when the
+coordinator cannot say whether it has one; a coordinator without the
+key-budget route (404) holds no budget, so rotation goes ahead.
+
 ## 4. Implementation, tests, and journeys
 
 `CONFORMANCE.json` maps each requirement to its code and tests. The live journey is
@@ -155,6 +188,7 @@ one wallet top-up followed by one paid request through the Malibu gateway.
 
 ## 5. Changelog
 
+- 0.4.0 - Add the buyer key routes `GET /v1/keys` and `PATCH /v1/keys/{key_id}`, the `key_budget_rotation_blocked` and `key_budget_locked` refusals (a budgeted key cannot change budgets or revoke other keys, except the sole key of a key-only account), and the gateway's per-account key-management serialization (single instance) to SPEC-052-R006.
 - 0.3.0 - Add SPEC-052-R006 per-key spending budgets (`key_budget_exceeded`).
 - 0.2.0 - Document `deposit_rails` and optional `tron_trc20` rail descriptor on `GET /v1/balance` (cross-referenced to SPEC-053-R006).
 - 0.1.0 - Initial contract.

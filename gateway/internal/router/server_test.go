@@ -1223,7 +1223,17 @@ func TestModelsDisclosureFailsClosedWhenTopLevelTier2ActiveMetadataUnavailable(t
 }
 
 func TestKeyRotationPreservesHistory(t *testing.T) {
-	h, store, _, cfg := newTestHarness(t, fakeOAuth{})
+	// Rotation asks the coordinator whether the key has a SPEC-052-R006
+	// budget; this one has none.
+	coord := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/internal/prepaid/key-budgets" {
+			http.NotFound(w, r)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"data": []any{}})
+	}))
+	defer coord.Close()
+	h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(c *config.Config) { c.Coordinator.BuyerURL = coord.URL })
 	fullKey := createAccountAndKey(t, store, cfg, "acct_rotate")
 	if err := store.InsertUsageEvent(context.Background(), storage.UsageEvent{
 		RequestID: "req_usage", AccountID: "acct_rotate", WindowDate: "2026-05-29",
@@ -7866,6 +7876,7 @@ var gatewayEmittedErrorCodes = []string{
 	"account_lookup_failed", "account_request_rate_exceeded", "admin_state_write_failed",
 	"api_key_issuance_failed", "api_key_lookup_failed", "api_key_not_found",
 	"api_key_revoke_failed", "api_key_revoked", "api_key_rotation_failed",
+	"api_keys_unavailable", "invalid_budget", "key_budget_locked", "key_budget_rotation_blocked", "key_budgets_unavailable",
 	"capacity_signal_load_failed", "capacity_signal_store_failed", "capacity_signup_closed",
 	"capacity_tier_load_failed", "comment_too_long", "concurrency_reservation_failed",
 	"coordinator_models_error", "coordinator_rate_card_error", "coordinator_receipt_error", "coordinator_sticky_error", "coordinator_unavailable",

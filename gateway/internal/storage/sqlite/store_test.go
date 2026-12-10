@@ -137,6 +137,16 @@ func TestAccountScopedRevocationAndRotation(t *testing.T) {
 	if !newValidation.Active || newValidation.AccountID != "acct_a" {
 		t.Fatalf("new validation=%+v", newValidation)
 	}
+	// A revoked key does not rotate into a fresh one.
+	againHash := keyHash("key-a-again")
+	if err := store.RotateAPIKey(ctx, "key_a", "acct_a", storage.APIKey{
+		KeyID: "key_a_again", AccountID: "acct_a", KeyHash: againHash[:], KeyHashPrefix: "mp_again", Status: "active", CreatedAt: fixedTime(),
+	}, "account", "req_rotate_again"); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("rotating a revoked key err=%v, want ErrNotFound", err)
+	}
+	if _, err := store.ValidateAPIKeyHash(ctx, againHash[:]); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("rotation of a revoked key minted a key: %v", err)
+	}
 }
 
 func TestAppendOnlyEventTablesRejectMutation(t *testing.T) {

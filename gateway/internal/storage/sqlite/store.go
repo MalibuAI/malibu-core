@@ -1604,7 +1604,9 @@ func (s *Store) RotateAPIKey(ctx context.Context, oldKeyID, accountID string, ne
 	}
 	defer rollback(tx)
 	var existingAccountID string
-	if err := tx.QueryRowContext(ctx, `SELECT account_id FROM api_keys WHERE key_id = ? AND account_id = ?`, oldKeyID, accountID).Scan(&existingAccountID); err != nil {
+	// Only an active key rotates: a key revoked since its request was
+	// authenticated must not outlive the revoke through a fresh key.
+	if err := tx.QueryRowContext(ctx, `SELECT account_id FROM api_keys WHERE key_id = ? AND account_id = ? AND status = 'active'`, oldKeyID, accountID).Scan(&existingAccountID); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return storage.ErrNotFound
 		}
@@ -1621,8 +1623,14 @@ func (s *Store) RotateAPIKey(ctx context.Context, oldKeyID, accountID string, ne
 		newKey.KeyID, accountID, newKey.KeyHash, newKey.KeyHashPrefix, nonEmpty(newKey.Status, "active"), encodeTime(newKey.CreatedAt)); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE api_keys SET status = 'revoked', revoked_at = ? WHERE key_id = ? AND account_id = ?`, now, oldKeyID, accountID); err != nil {
+	res, err := tx.ExecContext(ctx, `UPDATE api_keys SET status = 'revoked', revoked_at = ? WHERE key_id = ? AND account_id = ? AND status = 'active'`, now, oldKeyID, accountID)
+	if err != nil {
 		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n != 1 {
+		return storage.ErrNotFound
 	}
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO api_key_events(key_id, account_id, request_id, event_type, actor, created_at)

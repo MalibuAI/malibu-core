@@ -211,7 +211,7 @@ func relayBlindRequiresValid(raw json.RawMessage) bool {
 	return json.Unmarshal(raw, &requires) == nil && requires != nil && relayblind.ValidRequires(requires)
 }
 
-func (s *Server) rejectRelayBlindEnvelopeIfRequired(w http.ResponseWriter, r *http.Request, body []byte, accountID string, walletSession *walletSessionAuth) bool {
+func (s *Server) rejectRelayBlindEnvelopeIfRequired(w http.ResponseWriter, r *http.Request, body []byte, accountID, keyID string, walletSession *walletSessionAuth) bool {
 	present, valid := privacyRequested(r)
 	if present && privacyPoolIntentDenied(r, accountID, false) {
 		writePrivacyClassError(w, privacyClassDowngrade, privacyIntentDowngradeMessage(r, accountID, false))
@@ -307,7 +307,7 @@ func (s *Server) rejectRelayBlindEnvelopeIfRequired(w http.ResponseWriter, r *ht
 		return true
 	}
 	if env.BuyerBinding != "" {
-		s.dispatchRelayBlindChat(w, r, body, accountID, walletSession)
+		s.dispatchRelayBlindChat(w, r, body, accountID, keyID, walletSession)
 		return true
 	}
 	if err := s.recordRelayBlindRequiredAudit(r, accountID, walletSessionID, endpointFamily, env, body, "relay_blind_required_unavailable"); err != nil {
@@ -486,7 +486,7 @@ func (s *Server) handleRelayBlindEndpointDisabledBody(w http.ResponseWriter, r *
 	}
 	present, valid := privacyRequested(r)
 	if relayblind.ValidEndpointFamily(env.EndpointFamily) && present && valid {
-		s.dispatchRelayBlindChat(w, r, body, relayBlindAccountID(authn), authn.WalletSession)
+		s.dispatchRelayBlindChat(w, r, body, relayBlindAccountID(authn), relayBlindKeyID(authn), authn.WalletSession)
 		return
 	}
 	if err := s.recordRelayBlindRequiredAudit(r, relayBlindAccountID(authn), walletSessionID, endpointFamily, env, body, "relay_blind_endpoint_unsupported"); err != nil {
@@ -640,6 +640,14 @@ func relayBlindEndpointFamilyFromRequest(r *http.Request) string {
 		return "messages"
 	}
 	return "chat_completions"
+}
+
+// relayBlindKeyID is the calling API key, empty for demo and wallet sessions.
+func relayBlindKeyID(authn authResult) string {
+	if authn.Demo || authn.WalletSession != nil || authn.Bearer == nil {
+		return ""
+	}
+	return authn.Bearer.KeyID
 }
 
 func relayBlindAccountID(authn authResult) string {

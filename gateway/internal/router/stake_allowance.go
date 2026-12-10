@@ -42,6 +42,7 @@ const (
 	allowanceDayHeader          = "X-MacProvider-Internal-Allowance-Day"
 	allowanceFundingHeader      = "X-MacProvider-Internal-Allowance-Funding"
 	allowanceActiveHeader       = "X-MacProvider-Internal-Allowance-Active"
+	allowanceKeyIDHeader        = "X-MacProvider-Internal-Allowance-Key-ID"
 
 	allowanceCacheMaxEntries = 100_000
 )
@@ -142,14 +143,17 @@ func (s *Server) persistFundingSource(account, reqID, source string) error {
 // against the account's allowance for day, the UTC day of the gateway's
 // quota reservation, so both sides account the request to the same day.
 // required marks a request whose paid quota is exhausted: only the allowance
-// may fund it.
-func setAllowanceRequestHeaders(h http.Header, model, day string, inputUpperBound, maxOutputTokens int64, required bool) {
+// may fund it. keyID is the calling API key, for its SPEC-052-R006 budget.
+func setAllowanceRequestHeaders(h http.Header, model, day string, inputUpperBound, maxOutputTokens int64, required bool, keyID string) {
 	h.Set(allowanceModelHeader, model)
 	h.Set(allowanceDayHeader, day)
 	h.Set(allowanceInputTokensHeader, strconv.FormatInt(inputUpperBound, 10))
 	h.Set(allowanceOutputTokensHeader, strconv.FormatInt(maxOutputTokens, 10))
 	if required {
 		h.Set(allowanceRequiredHeader, "1")
+	}
+	if keyID != "" {
+		h.Set(allowanceKeyIDHeader, keyID)
 	}
 }
 

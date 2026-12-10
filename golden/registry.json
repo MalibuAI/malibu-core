@@ -253,6 +253,8 @@
         "POST /v1/balance/deposit-tx",
         "GET /internal/prepaid/key-budgets",
         "PUT /internal/prepaid/key-budgets/{key_id}",
+        "GET /v1/keys",
+        "PATCH /v1/keys/{key_id}",
         "GET /v1/affiliate/me",
         "POST /v1/affiliate/click",
         "POST /v1/affiliate/attribute",
@@ -333,6 +335,7 @@
         "coordinator/internal/routedbilling/service.go",
         "gateway/internal/router/affiliate.go",
         "gateway/internal/router/prepaid.go",
+        "gateway/internal/router/key_budgets.go",
         "gateway/internal/settlement/journal/journal.go"
       ],
       "formal_spec": "golden/specs/billing-settlement.spec.json",

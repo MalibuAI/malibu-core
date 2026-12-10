@@ -327,6 +327,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/v1/stake", s.handleStakeProxy)
 	mux.HandleFunc("/v1/stake/", s.handleStakeProxy)
 	// SPEC-052 prepaid wallet balance & direct Base USDC deposits (#2709).
+	mux.Handle("/v1/keys", s.withCORSMethods([]string{http.MethodGet}, http.HandlerFunc(s.handleKeys)))
+	mux.Handle("/v1/keys/", s.withCORSMethods([]string{http.MethodPatch}, http.HandlerFunc(s.handleKeys)))
 	mux.Handle("/v1/balance", s.withCORSMethods([]string{http.MethodGet, http.MethodPost}, http.HandlerFunc(s.handleBalance)))
 	mux.Handle("/v1/balance/", s.withCORSMethods([]string{http.MethodGet, http.MethodPost}, http.HandlerFunc(s.handleBalance)))
 	// Base USDC Affiliate Program (#2710) & Node/Affiliate USDC Withdrawals (#2709).
@@ -2291,6 +2293,10 @@ func writeJSON(w http.ResponseWriter, status int, body any) {
 // false just because it took the fallback path.
 var gatewayRetryableByCode = map[string]bool{
 	// Transient availability/timeout — the buyer should retry (SPEC-006 §5.2).
+	// SPEC-052-R006 key list and budget calls whose store or coordinator is
+	// briefly unavailable.
+	"key_budgets_unavailable":    true,
+	"api_keys_unavailable":       true,
 	"no_provider_available":      true,
 	"provider_error":             true,
 	"provider_timeout":           true,
@@ -2511,6 +2517,10 @@ var gatewayPermanentCodes = map[string]bool{
 	"routed_model_endpoint_unsupported":     true,
 	"routed_model_unpriced":                 true,
 	"insufficient_balance":                  true,
+	"key_budget_exceeded":                   true,
+	"invalid_budget":                        true,
+	"key_budget_rotation_blocked":           true,
+	"key_budget_locked":                     true,
 	"allowance_exhausted":                   true,
 	"routed_backend_error":                  true,
 	"unsupported_media":                     true,

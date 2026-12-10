@@ -145,6 +145,7 @@ var coordinatorPassthroughCodes = map[string]bool{
 	"allowance_unavailable":                                   true,
 	"insufficient_balance":                                    true,
 	"insufficient_quota":                                      true,
+	"key_budget_exceeded":                                     true,
 	"provisional_quota_exceeded":                              true,
 	"quota_exhausted":                                         true,
 	"budget_reached":                                          true,
@@ -445,6 +446,8 @@ func canonicalMessageForCodeOrStatus(status int, code string) string {
 		return "Rate limit exceeded"
 	case "insufficient_balance":
 		return "Insufficient balance"
+	case "key_budget_exceeded":
+		return keyBudgetExceededMessage
 	case "provider_timeout":
 		return "Provider timed out"
 	case "provider_disconnected":

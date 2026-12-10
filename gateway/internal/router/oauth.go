@@ -323,12 +323,38 @@ func (s *Server) handleAPIKeys(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// SPEC-052-R006: a rotation would leave the new key without the old
+	// key's budget, so a key with a budget is not rotated.
+	unlock, locked := lockKeyManagement(r.Context(), validation.AccountID)
+	if !locked {
+		writeKeyBudgetsUnavailable(w)
+		return
+	}
+	defer unlock()
+	// A revoke may have landed while this request waited for the lock.
+	if keys, err := s.store.ListAPIKeys(r.Context(), validation.AccountID); err != nil {
+		writeError(w, http.StatusInternalServerError, "server_error", "api_keys_unavailable", "Could not list API keys")
+		return
+	} else if !accountHasActiveKey(keys, validation.KeyID) {
+		writeError(w, http.StatusForbidden, "permission_error", "api_key_revoked", "API key revoked")
+		return
+	}
+	if blocked, err := s.keyRotationBlocked(r.Context(), validation.AccountID, validation.KeyID, requestID(r)); err != nil {
+		writeKeyBudgetsUnavailable(w)
+		return
+	} else if blocked {
+		writeError(w, http.StatusConflict, "invalid_request_error", "key_budget_rotation_blocked", "This API key has a spending budget; remove the budget before rotating the key")
+		return
+	}
 	fullKey, key, err := s.keyMgr.Generate(validation.AccountID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "server_error", "api_key_issuance_failed", "Could not issue API key")
 		return
 	}
-	if err := s.store.RotateAPIKey(r.Context(), validation.KeyID, validation.AccountID, key, "account", requestID(r)); err != nil {
+	if err := s.store.RotateAPIKey(r.Context(), validation.KeyID, validation.AccountID, key, "account", requestID(r)); errors.Is(err, storage.ErrNotFound) {
+		writeError(w, http.StatusForbidden, "permission_error", "api_key_revoked", "API key revoked")
+		return
+	} else if err != nil {
 		writeError(w, http.StatusInternalServerError, "server_error", "api_key_rotation_failed", "Could not rotate API key")
 		return
 	}
@@ -350,6 +376,29 @@ func (s *Server) handleAPIKeyAction(w http.ResponseWriter, r *http.Request) {
 	validation, ok := s.requireBearer(w, r)
 	if !ok {
 		return
+	}
+	unlock, locked := lockKeyManagement(r.Context(), validation.AccountID)
+	if !locked {
+		writeKeyBudgetsUnavailable(w)
+		return
+	}
+	defer unlock()
+	if keyID != validation.KeyID {
+		// A revoke may have landed while this request waited for the lock.
+		if keys, err := s.store.ListAPIKeys(r.Context(), validation.AccountID); err != nil {
+			writeError(w, http.StatusInternalServerError, "server_error", "api_keys_unavailable", "Could not list API keys")
+			return
+		} else if !accountHasActiveKey(keys, validation.KeyID) {
+			writeError(w, http.StatusForbidden, "permission_error", "api_key_revoked", "API key revoked")
+			return
+		}
+		if locked, err := s.keyRevokeLocked(r.Context(), validation.AccountID, validation.KeyID, requestID(r)); err != nil {
+			writeKeyBudgetsUnavailable(w)
+			return
+		} else if locked {
+			writeKeyBudgetLocked(w)
+			return
+		}
 	}
 	if err := s.store.RevokeAPIKeyForAccount(r.Context(), validation.AccountID, keyID, "account", requestID(r)); err != nil {
 		if errors.Is(err, storage.ErrNotFound) {

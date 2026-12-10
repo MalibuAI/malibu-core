@@ -915,6 +915,9 @@ type routedBillingAdmitRequest struct {
 	Day                  string `json:"day"`
 	MaxPromptTokensBound int64  `json:"max_prompt_tokens_bound"`
 	MaxOutputTokensBound int64  `json:"max_output_tokens_bound"`
+	// KeyID is the calling API key (SPEC-052-R006); the coordinator decodes
+	// this body strictly, so it must run a version that knows the field.
+	KeyID string `json:"key_id,omitempty"`
 }
 
 type routedBillingAdmitResponse struct {
@@ -1051,6 +1054,8 @@ func (s *Server) callRoutedBillingJSON(ctx context.Context, path string, payload
 		return &routedBillingHTTPError{Status: http.StatusBadRequest, Type: "invalid_request_error", Code: "routed_model_unpriced", Message: "Routed model has no active pricing"}
 	case "insufficient_balance":
 		return &routedBillingHTTPError{Status: http.StatusPaymentRequired, Type: "insufficient_balance", Code: "insufficient_balance", Message: "Insufficient balance. " + malibuPlansOffer + "."}
+	case "key_budget_exceeded":
+		return &routedBillingHTTPError{Status: http.StatusPaymentRequired, Type: "insufficient_quota", Code: "key_budget_exceeded", Message: keyBudgetExceededMessage}
 	case "allowance_exhausted":
 		return &routedBillingHTTPError{Status: http.StatusTooManyRequests, Type: "insufficient_quota", Code: "allowance_exhausted", Message: "Daily stake allowance exhausted for routed request"}
 	case "routed_model_billing_unsupported":
@@ -2234,6 +2239,7 @@ func (s *Server) dispatchRoutedChat(
 		Day:                  now.Format("2006-01-02"),
 		MaxPromptTokensBound: promptBound,
 		MaxOutputTokensBound: effectiveMaxTokens,
+		KeyID:                subject.KeyID,
 	})
 	admitCancel()
 	if admitErr != nil {

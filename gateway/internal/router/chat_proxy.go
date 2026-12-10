@@ -81,7 +81,11 @@ type usageSubject struct {
 	// one wallet session. Provider prompt-cache keys are derived per scope so
 	// two credentials of one account never share cached prefixes, which would
 	// let one holder test guesses about the other's prompts.
-	CacheScope           string
+	CacheScope string
+	// KeyID is the API key that sent the request, passed to the coordinator
+	// with each prepaid and routed admission for its SPEC-052-R006 budget.
+	// Empty for wallet sessions and demo tokens.
+	KeyID                string
 	ReservationCreatedAt time.Time
 	// AllowanceFunded marks a request the coordinator admitted against the
 	// account's SPEC-050 allowance; its quota reservation does not draw on
@@ -282,7 +286,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			CacheScope:      "wallet_session:" + authn.WalletSession.Session.SessionID,
 		}
 	} else {
-		subject = usageSubject{AccountID: authn.Bearer.AccountID, CacheScope: "key:" + authn.Bearer.KeyID}
+		subject = usageSubject{AccountID: authn.Bearer.AccountID, CacheScope: "key:" + authn.Bearer.KeyID, KeyID: authn.Bearer.KeyID}
 	}
 	accountID = subject.AccountID
 	demand.setSubject(subject, s.cfg.Auth.KeyHashSecret)
@@ -360,7 +364,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	if !privacyOK {
 		return
 	}
-	if s.rejectRelayBlindEnvelopeIfRequired(w, r, body, subject.AccountID, authn.WalletSession) {
+	if s.rejectRelayBlindEnvelopeIfRequired(w, r, body, subject.AccountID, subject.KeyID, authn.WalletSession) {
 		return
 	}
 	if int64(len(body)) > s.cfg.Limits.RequestBodyBytes {
@@ -896,7 +900,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			// SPEC-050-R007: API-key requests are admitted against the
 			// account's allowance on the coordinator before dispatch.
 			if !authn.Demo && authn.WalletSession == nil {
-				setAllowanceRequestHeaders(upReq.Header, model, window, promptReservation, maxTokens, subject.AllowanceRequired)
+				setAllowanceRequestHeaders(upReq.Header, model, window, promptReservation, maxTokens, subject.AllowanceRequired, subject.KeyID)
 			}
 			// The request body remains buyer-authored because max_tokens is part
 			// of the receipt prompt hash. Carry the gateway's reserved output

@@ -1,0 +1,66 @@
+package billing
+
+import (
+	"context"
+	"errors"
+	"fmt"
+)
+
+// Shared funding rules for the gateway-metered hold lanes (routed §2.1d and
+// media §2.1e). Each lane maps the sentinels below to its own error.
+
+// KeyBudgetExceededMessage is the SPEC-052-R006 refusal text every hold lane
+// returns to the buyer.
+const KeyBudgetExceededMessage = "This API key has reached its spending budget; raise or reset it in the console"
+
+var (
+	errAutoAllowanceExhausted = errors.New("auto funding: allowance exhausted")
+	errAutoBillingUnsupported = errors.New("auto funding: account billing mode unsupported")
+)
+
+// prepaidKnownTx reports whether the account can pay from a prepaid balance:
+// it has a USDC balance row, a promo balance row, or a linked wallet.
+func prepaidKnownTx(ctx context.Context, q allowanceDB, accountID string) (bool, error) {
+	var known int
+	if err := q.QueryRowContext(ctx, `
+SELECT EXISTS(SELECT 1 FROM prepaid_balances WHERE account_id = ?1)
+    OR EXISTS(SELECT 1 FROM promo_credit_balances WHERE account_id = ?1)
+    OR EXISTS(SELECT 1 FROM account_wallet_links WHERE account_id = ?1)`, accountID).Scan(&known); err != nil {
+		return false, fmt.Errorf("billing: prepaid lookup: %w", err)
+	}
+	return known == 1, nil
+}
+
+// selectAutoFundingTx resolves funding "auto" for a hold of bound credits:
+// the day's stake allowance when it covers the whole bound; otherwise the
+// prepaid balance when overage is on and the account is prepaid-known; an
+// account with neither is unsupported (SPEC-050-R007, SPEC-052).
+func selectAutoFundingTx(ctx context.Context, q allowanceDB, accountID, day string, bound int64) (string, error) {
+	granted, spent, held, err := allowanceBalance(ctx, q, accountID, day)
+	if err != nil {
+		return "", err
+	}
+	overage, err := allowanceOverage(ctx, q, accountID)
+	if err != nil {
+		return "", err
+	}
+	known, err := prepaidKnownTx(ctx, q, accountID)
+	if err != nil {
+		return "", err
+	}
+	remaining := remainingAllowance(granted, spent, held)
+	switch {
+	case granted > 0 && remaining > 0 && remaining >= bound:
+		return RoutedFundingAllowance, nil
+	case granted > 0:
+		if !overage || !known {
+			return "", errAutoAllowanceExhausted
+		}
+		return RoutedFundingPrepaid, nil
+	default:
+		if !known {
+			return "", errAutoBillingUnsupported
+		}
+		return RoutedFundingPrepaid, nil
+	}
+}

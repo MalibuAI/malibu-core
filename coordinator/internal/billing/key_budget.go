@@ -14,8 +14,8 @@ import (
 // A request is attributed to the key that first admitted it with a prepaid
 // hold. Its cost is what it currently holds or has been charged on the
 // prepaid balance: for the fleet hold, the charged credits plus, while open,
-// the USDC and promo bounds; for a routed prepaid hold, its charge or, until
-// charged, its bound. prepaid_request_keys keeps, per request, how much of
+// the USDC and promo bounds; for a routed or media prepaid hold, its charge
+// or, until charged, its bound. prepaid_request_keys keeps, per request, how much of
 // that cost is counted toward the key (counted_credits) and how much is not
 // (base_credits: charges settled before the key took the request over or
 // before the key's last reset; holds still open then keep counting). prepaid_key_budgets keeps each key's
@@ -134,7 +134,10 @@ SELECT
              WHERE pc.account_id = ?1 AND pc.request_id = ?2 AND pc.source_type = 'fleet' AND pc.status <> 'charged'), 0)
 + COALESCE((SELECT SUM(COALESCE(rc.gross_credits, rh.bound_credits))
               FROM routed_holds rh LEFT JOIN routed_billing_charges rc ON rc.hold_id = rh.hold_id
-             WHERE rh.account_id = ?1 AND rh.request_id = ?2 AND rh.funding = 'prepaid'), 0)`,
+             WHERE rh.account_id = ?1 AND rh.request_id = ?2 AND rh.funding = 'prepaid'), 0)
++ COALESCE((SELECT SUM(COALESCE(mc.gross_credits, mh.bound_credits))
+              FROM media_holds mh LEFT JOIN media_billing_charges mc ON mc.hold_id = mh.hold_id
+             WHERE mh.account_id = ?1 AND mh.request_id = ?2 AND mh.funding = 'prepaid'), 0)`,
 		accountID, requestID).Scan(&cost)
 	if err != nil {
 		return 0, fmt.Errorf("key budget: request cost: %w", err)
@@ -197,7 +200,9 @@ func requestHasOpenHoldTx(ctx context.Context, q allowanceDB, accountID, request
 SELECT EXISTS(SELECT 1 FROM prepaid_holds WHERE account_id = ?1 AND request_id = ?2 AND status <> 'charged')
     OR EXISTS(SELECT 1 FROM promo_credit_holds WHERE account_id = ?1 AND request_id = ?2 AND source_type = 'fleet' AND status <> 'charged')
     OR EXISTS(SELECT 1 FROM routed_holds rh LEFT JOIN routed_billing_charges rc ON rc.hold_id = rh.hold_id
-               WHERE rh.account_id = ?1 AND rh.request_id = ?2 AND rh.funding = 'prepaid' AND rc.hold_id IS NULL)`,
+               WHERE rh.account_id = ?1 AND rh.request_id = ?2 AND rh.funding = 'prepaid' AND rc.hold_id IS NULL)
+    OR EXISTS(SELECT 1 FROM media_holds mh LEFT JOIN media_billing_charges mc ON mc.hold_id = mh.hold_id
+               WHERE mh.account_id = ?1 AND mh.request_id = ?2 AND mh.funding = 'prepaid' AND mc.hold_id IS NULL)`,
 		accountID, requestID).Scan(&open)
 	if err != nil {
 		return 0, fmt.Errorf("key budget: open hold: %w", err)
@@ -214,7 +219,10 @@ SELECT
   COALESCE((SELECT ph.charged_credits FROM prepaid_holds ph WHERE ph.account_id = ?1 AND ph.request_id = ?2), 0)
 + COALESCE((SELECT SUM(rc.gross_credits)
               FROM routed_holds rh JOIN routed_billing_charges rc ON rc.hold_id = rh.hold_id
-             WHERE rh.account_id = ?1 AND rh.request_id = ?2 AND rh.funding = 'prepaid'), 0)`,
+             WHERE rh.account_id = ?1 AND rh.request_id = ?2 AND rh.funding = 'prepaid'), 0)
++ COALESCE((SELECT SUM(mc.gross_credits)
+              FROM media_holds mh JOIN media_billing_charges mc ON mc.hold_id = mh.hold_id
+             WHERE mh.account_id = ?1 AND mh.request_id = ?2 AND mh.funding = 'prepaid'), 0)`,
 		accountID, requestID).Scan(&settled)
 	if err != nil {
 		return 0, fmt.Errorf("key budget: settled cost: %w", err)

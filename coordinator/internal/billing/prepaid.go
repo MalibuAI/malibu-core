@@ -177,6 +177,11 @@ SELECT COALESCE((SELECT paid_credits FROM prepaid_balances WHERE account_id = ?1
            COALESCE((SELECT SUM(gross_credits) FROM routed_billing_charges WHERE account_id = ?1 AND funding = 'prepaid'), 0)
          - COALESCE((SELECT SUM(promo_credits) FROM promo_credit_charges WHERE account_id = ?1 AND source_type = 'routed'), 0),
            0
+       )
+     + MAX(
+           COALESCE((SELECT SUM(gross_credits) FROM media_billing_charges WHERE account_id = ?1 AND funding = 'prepaid'), 0)
+         - COALESCE((SELECT SUM(promo_credits) FROM promo_credit_charges WHERE account_id = ?1 AND source_type = 'media'), 0),
+           0
        ),
        COALESCE((SELECT SUM(bound_credits) FROM prepaid_holds WHERE account_id = ?1 AND status <> 'charged'), 0)
      + COALESCE((
@@ -188,6 +193,16 @@ SELECT COALESCE((SELECT paid_credits FROM prepaid_balances WHERE account_id = ?1
               AND pch.source_type = 'routed'
               AND pch.status <> 'charged'
             WHERE rh.account_id = ?1 AND rh.funding = 'prepaid' AND rh.status = 'active'
+       ), 0)
+     + COALESCE((
+           SELECT SUM(MAX(mh.bound_credits - COALESCE(pch.bound_credits, 0), 0))
+             FROM media_holds mh
+             LEFT JOIN promo_credit_holds pch
+               ON pch.account_id = mh.account_id
+              AND pch.request_id = mh.request_id
+              AND pch.source_type = 'media'
+              AND pch.status <> 'charged'
+            WHERE mh.account_id = ?1 AND mh.funding = 'prepaid' AND mh.status = 'active'
        ), 0),
        COALESCE((SELECT granted_credits FROM promo_credit_balances WHERE account_id = ?1), 0),
        COALESCE((SELECT spent_credits FROM promo_credit_balances WHERE account_id = ?1), 0),

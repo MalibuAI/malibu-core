@@ -207,7 +207,11 @@ type Provider struct {
 	// forwardedInFlight is ConsumeForwardedSlot minus RestoreForwardedSlot.
 	// While it is >0 the coordinator owns occupancy; a Mac slots_free=0 from
 	// the still-running wave must not wipe a seat that just opened.
-	forwardedInFlight     int
+	forwardedInFlight int
+	// QueuedPrefillTokens tracks coordinator-booked estimated prompt prefill
+	// tokens currently in flight on this provider entry. Used by sticky-until-
+	// saturated prefix routing and Power-of-Two-Choices (P2C) spillover.
+	QueuedPrefillTokens   int64      `json:"-"`
 	ConnectedAt           time.Time  `json:"connected_at"`
 	BinaryVersion         string     `json:"binary_version"`
 	CompatibilitySetID    string     `json:"compatibility_set_id,omitempty"`
@@ -873,6 +877,27 @@ func (p Provider) RoutingEligible() bool {
 	return p.ListingEligible() && p.SlotsFree > 0
 }
 
+// InFlightRows returns the coordinator's best estimate of active and queued
+// inference rows on this provider entry, combining coordinator-tracked
+// forwarded dispatches, slot occupancy, and provider safety telemetry.
+func (p Provider) InFlightRows() int {
+	rows := p.forwardedInFlight
+	if p.SlotsTotal > 0 {
+		if occupied := p.SlotsTotal - p.SlotsFree; occupied > rows {
+			rows = occupied
+		}
+	}
+	if p.SafetyTelemetry != nil {
+		if tel := p.SafetyTelemetry.RequestsInFlight + p.SafetyTelemetry.RequestsQueued; tel > rows {
+			rows = tel
+		}
+	}
+	if rows < 0 {
+		return 0
+	}
+	return rows
+}
+
 // ListingEligible is RoutingEligible without the free-slot term: every
 // admission, trust, catalog, quarantine, safety-hold and SPEC-051 session
 // gate, but not momentary saturation (all slots in flight). GET /v1/models
@@ -1490,7 +1515,7 @@ func (r *Registry) RegisterAtDetailed(p *Provider, conn net.Conn, now time.Time)
 	}
 	// SPEC-002-R011: the handshake's warm set, each further member verified
 	// for its own model when the session's own model was.
-	r.applyWarmModelsLocked(p, p.WarmModels, map[string]int{}, nil, p.HashStatus != "", false)
+	r.applyWarmModelsLocked(p, p.WarmModels, map[string]int{}, map[string]int64{}, nil, p.HashStatus != "", false)
 	// SPEC-010-R007(b)(c): the identity verified at admission (hello) is the
 	// session's authority from its first heartbeat on, not from the first
 	// heartbeat that happens to verify.
@@ -2113,6 +2138,26 @@ func (r *Registry) ForwardedInFlight(providerID, assignedID string) int {
 		return 0
 	}
 	return p.forwardedInFlight
+}
+
+func addPrefillTokensSaturating(current, delta int64) int64 {
+	if delta <= 0 {
+		return current
+	}
+	if current > math.MaxInt64-delta {
+		return math.MaxInt64
+	}
+	return current + delta
+}
+
+func releasePrefillTokensClamped(current, delta int64) int64 {
+	if delta <= 0 {
+		return current
+	}
+	if delta >= current {
+		return 0
+	}
+	return current - delta
 }
 
 // RoutableSlotsFree reports the live seat count routing may reserve against:
@@ -3511,9 +3556,10 @@ func (r *Registry) applyHeartbeatLocked(providerID, assignedID string, hb Heartb
 	priorLoadingState := p.LastLoadingState
 	priorLoadingStartedAt := p.LoadingStartedAt
 	warmInFlight := warmInFlightLocked(p)
+	warmPrefill := warmPrefillLocked(p)
 	var demoted *WarmModel
 	if !hb.KeepWarmModels {
-		demoted = promoteWarmPrimaryLocked(p, hb.WarmModels, warmInFlight)
+		demoted = promoteWarmPrimaryLocked(p, hb.WarmModels, warmInFlight, warmPrefill)
 	}
 	p.LastHeartbeatAt = hb.At
 	p.recordConversationCache(hb.ConversationCache, hb.At)
@@ -3615,7 +3661,7 @@ func (r *Registry) applyHeartbeatLocked(providerID, assignedID string, hb Heartb
 		r.keepWarmModelsLocked(p)
 	} else {
 		p.warmModelsRejected = 0
-		r.applyWarmModelsLocked(p, hb.WarmModels, warmInFlight, demoted, true, hb.Status == StateReady || hb.Status == StateBusy)
+		r.applyWarmModelsLocked(p, hb.WarmModels, warmInFlight, warmPrefill, demoted, true, hb.Status == StateReady || hb.Status == StateBusy)
 	}
 	if len(hb.LastAutoupdateEvent) > 0 {
 		p.LastAutoupdateEvent = append(p.LastAutoupdateEvent[:0], hb.LastAutoupdateEvent...)

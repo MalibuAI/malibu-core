@@ -47,9 +47,6 @@ func New(cfg Config, store Store) *Service {
 	}
 }
 
-// keyBudgetExceededMessage is the SPEC-052-R006 refusal text.
-const keyBudgetExceededMessage = "This API key has reached its spending budget; raise or reset it in the console"
-
 type admitRequest struct {
 	AccountID            string `json:"account_id"`
 	RequestID            string `json:"request_id"`
@@ -170,7 +167,7 @@ func (s *Service) handleAdmit(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(err, billing.ErrRoutedInsufficientPrepaid):
 			writeError(w, http.StatusPaymentRequired, "insufficient_balance", "insufficient_balance", "Insufficient prepaid balance")
 		case errors.Is(err, billing.ErrKeyBudgetExceeded):
-			writeError(w, http.StatusPaymentRequired, "insufficient_quota", "key_budget_exceeded", keyBudgetExceededMessage)
+			writeError(w, http.StatusPaymentRequired, "insufficient_quota", "key_budget_exceeded", billing.KeyBudgetExceededMessage)
 		case errors.Is(err, billing.ErrRoutedAllowanceExhausted):
 			writeError(w, http.StatusTooManyRequests, "insufficient_quota", "allowance_exhausted", "Daily stake allowance exhausted")
 		case errors.Is(err, billing.ErrRoutedBillingUnsupported):

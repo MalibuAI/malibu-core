@@ -57,7 +57,11 @@ func (s *Store) LookupBuyerReceipt(ctx context.Context, accountID, requestID str
 		return BuyerReceiptView{}, 0, err
 	}
 	if len(owners) == 0 {
-		return s.lookupRoutedBuyerReceipt(ctx, accountID, requestID, operator)
+		view, status, err := s.lookupRoutedBuyerReceipt(ctx, accountID, requestID, operator)
+		if err != nil || status != http.StatusNotFound {
+			return view, status, err
+		}
+		return s.lookupMediaBuyerReceipt(ctx, accountID, requestID, operator)
 	}
 	authorizedAccount := ""
 	if operator {

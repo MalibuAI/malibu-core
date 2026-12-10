@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/augstar/macprovider-coordinator/internal/config"
 	"github.com/augstar/macprovider-coordinator/internal/jcs"
 )
 
@@ -98,6 +99,30 @@ SELECT COALESCE(SUM(MAX(rh.bound_credits - COALESCE(pch.bound_credits, 0), 0)), 
    AND pch.status <> 'charged'
  WHERE rh.account_id = ? AND rh.funding = 'prepaid' AND rh.status = 'active'`, account).Scan(&routedUSDCHeld)
 
+	// SPEC-005 §2.1e media lane: the traces run one media job at a time per
+	// account, so the account's media holds give the job's state.
+	mediaHoldStatus := "none"
+	var mediaActive, mediaClosed int
+	_ = store.db.QueryRowContext(ctx, `
+SELECT COALESCE(SUM(status = 'active'), 0), COALESCE(SUM(status = 'closed'), 0) FROM media_holds WHERE account_id = ?`, account).Scan(&mediaActive, &mediaClosed)
+	switch {
+	case mediaActive > 0:
+		mediaHoldStatus = "active"
+	case mediaClosed > 0:
+		mediaHoldStatus = "settled"
+	}
+	var mediaUSDCHeld, mediaPromoHeld int64
+	_ = store.db.QueryRowContext(ctx, `SELECT COALESCE(SUM(bound_credits), 0) FROM promo_credit_holds WHERE account_id = ? AND source_type = 'media' AND status <> 'charged'`, account).Scan(&mediaPromoHeld)
+	_ = store.db.QueryRowContext(ctx, `
+SELECT COALESCE(SUM(MAX(mh.bound_credits - COALESCE(pch.bound_credits, 0), 0)), 0)
+  FROM media_holds mh
+  LEFT JOIN promo_credit_holds pch
+    ON pch.account_id = mh.account_id
+   AND pch.request_id = mh.request_id
+   AND pch.source_type = 'media'
+   AND pch.status <> 'charged'
+ WHERE mh.account_id = ? AND mh.funding = 'prepaid' AND mh.status = 'active'`, account).Scan(&mediaUSDCHeld)
+
 	affStatus := "none"
 	_ = store.db.QueryRowContext(ctx, `SELECT status FROM affiliate_ledger WHERE referrer_account_id = ? OR referred_account_id = ? ORDER BY id DESC LIMIT 1`, account, account).Scan(&affStatus)
 
@@ -170,6 +195,9 @@ SELECT COUNT(*)
 		"promo_granted":          int(bal.PromoGranted / unitCredits),
 		"fleet_promo_held":       int(fleetPromoHeld / unitCredits),
 		"routed_promo_held":      int(routedPromoHeld / unitCredits),
+		"media_hold_status":      mediaHoldStatus,
+		"media_usdc_held":        int(mediaUSDCHeld / unitCredits),
+		"media_promo_held":       int(mediaPromoHeld / unitCredits),
 		"promo_spent":            int(bal.PromoSpent / unitCredits),
 		"affiliate_status":       affStatus,
 		"self_referral_detected": blockedCnt > 0,
@@ -275,6 +303,71 @@ func TestGoldenDBTrace_BillingSettlement(t *testing.T) {
 		}
 		after = snapshotPrepaidBillingDB(t, store, "", "", intentID, account, fleetReq, routedReq, unit)
 		trace = append(trace, goldenBillingTraceStep{Action: "CloseRoutedPrepaidHold", Before: before, After: after})
+
+		verifyBillingGoldenTrace(t, "billing-settlement.spec.json", trace)
+	})
+
+	// Trace 1b (SPEC-005 §2.1e): direct deposit + media split hold charged
+	// promo-only for a partial delivery, a media prepaid hold refunded on
+	// failure, and a media prepaid hold charged in full.
+	t.Run("DirectDeposit_MediaSplitPartial_Refund_Charge", func(t *testing.T) {
+		_, store := newRequestAndBillingStores(t)
+		store.SetMediaRateCard(config.MediaRateCard{"golden-img": {Kind: config.MediaKindImage, Images: []config.MediaImageRate{{Size: "s", Quality: "q", CreditsPerImage: unit}}}})
+		account := "acct_golden_media"
+		intentID := ""
+		var trace []goldenBillingTraceStep
+		snap := func() map[string]any {
+			return snapshotPrepaidBillingDB(t, store, "", "", intentID, account, "", "", unit)
+		}
+		step := func(action string, fn func()) {
+			t.Helper()
+			before := snap()
+			fn()
+			trace = append(trace, goldenBillingTraceStep{Action: action, Before: before, After: snap()})
+		}
+		admit := func(req string, n int64) MediaHold {
+			t.Helper()
+			h, err := store.AdmitMediaHold(ctx, MediaHoldAdmission{AccountID: account, RequestID: req, Model: "golden-img", Kind: "image",
+				Size: "s", Quality: "q", Units: n, Funding: RoutedFundingPrepaid, Now: allowanceTestNow})
+			if err != nil {
+				t.Fatalf("AdmitMediaHold(%s): %v", req, err)
+			}
+			return h
+		}
+		closeHold := func(h MediaHold, outcome string, delivered int64) {
+			t.Helper()
+			if _, err := store.CloseMediaHold(ctx, MediaCloseInput{HoldID: h.HoldID, Outcome: outcome, DeliveredUnits: delivered, Now: allowanceTestNow.Add(time.Minute)}); err != nil {
+				t.Fatalf("CloseMediaHold(%s): %v", h.RequestID, err)
+			}
+		}
+
+		step("GrantPromoCredit", func() {
+			if err := store.withImmediateTx(ctx, func(conn *sql.Conn) error {
+				_, err := grantPromoCreditsTx(ctx, conn, account, "admin_grant", unit, "golden-media-promo", "{}", allowanceTestNow)
+				return err
+			}); err != nil {
+				t.Fatalf("grantPromoCreditsTx: %v", err)
+			}
+		})
+		before := snap()
+		intent, err := store.CreateDepositIntent(ctx, account, "0xpayto", "wallet", "0xsender", 2*unit, 100, allowanceTestNow)
+		if err != nil {
+			t.Fatalf("CreateDepositIntent: %v", err)
+		}
+		intentID = intent.ID
+		trace = append(trace, goldenBillingTraceStep{Action: "OpenDepositIntent", Before: before, After: snap()})
+		step("ClaimDepositIntent", func() {
+			if _, err := store.CreditDirectDeposit(ctx, account, intentID, "0xsender", "0xpayto", "0xtxmedia1", 2*unit, 105, allowanceTestNow); err != nil {
+				t.Fatalf("CreditDirectDeposit: %v", err)
+			}
+		})
+		var h MediaHold
+		step("AdmitMediaSplitHold", func() { h = admit("media-split", 2) })
+		step("ChargeMediaSplitHoldPromoOnly", func() { closeHold(h, MediaOutcomeSucceeded, 1) })
+		step("AdmitMediaPrepaidHold", func() { h = admit("media-refund", 1) })
+		step("RefundMediaHold", func() { closeHold(h, MediaOutcomeFailed, 1) })
+		step("AdmitMediaPrepaidHold", func() { h = admit("media-charge", 1) })
+		step("ChargeMediaPrepaidHold", func() { closeHold(h, MediaOutcomeSucceeded, 1) })
 
 		verifyBillingGoldenTrace(t, "billing-settlement.spec.json", trace)
 	})

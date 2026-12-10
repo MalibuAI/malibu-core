@@ -214,7 +214,7 @@ jobs:
       - name: Run pull request reviewer
         env:
           MALIBU_API_KEY: ${{ secrets.MALIBU_API_KEY }}
-          REVIEWER_MODELS: ${{ vars.PR_REVIEWER_MODELS || vars.PR_REVIEWER_MODEL || 'malibu/z-ai/glm-5.3,malibu/deepseek/deepseek-v4.1-flash,malibu/anthropic/claude-sonnet-5.5' }}
+          REVIEWER_MODELS: ${{ vars.PR_REVIEWER_MODELS || vars.PR_REVIEWER_MODEL || 'malibu/deepseek/deepseek-v4.1-flash,malibu/z-ai/glm-5.3,malibu/anthropic/claude-sonnet-5.5' }}
           OPENCODE_PERMISSION: '{"*":"deny","read":{"*":"allow",".git":"deny",".git/**":"deny","*.env":"deny","*.env.*":"deny","**/.env":"deny","**/.env.*":"deny"},"glob":"allow","grep":"allow","mark-pr-ready":"allow","external_directory":"deny"}'
         run: |
           set -euo pipefail
@@ -250,29 +250,38 @@ jobs:
           Review this pull request using the trusted reviewer instructions. Start with `.pr-review/pull-request.json`, `.pr-review/diff.patch`, and `AGENTS.md`. Read relevant `docs/adrs/`, `golden/`, `specs/`, and nearby default-branch files when relevant to the changed files. Use only the read, glob, grep, and mark-pr-ready tools. Return only the final review comment in the agent's required output format. Never include progress narration or passed-check summaries.
           EOF
 
-          # Tiered per-attempt budgets fit inside timeout-minutes (28m) and the 30m pending-staleness window:
-          # primary gets 900s (15m) for large diffs, fallback 1 gets 360s (6m), fallback 2+ gets 300s (5m).
+          # Bounded per-attempt timeouts (with 30s SIGKILL backstop) fit well inside timeout-minutes (28m):
+          # attempts 1 and 2 get 300s (5m) each, and attempt 3+ gets 360s (6m), so a stalling model fails over promptly.
           succeeded=false
           attempt_idx=0
           for model in "${models[@]}"; do
-            if (( attempt_idx == 0 )); then
-              attempt_timeout=900
-            elif (( attempt_idx == 1 )); then
-              attempt_timeout=360
-            else
-              attempt_timeout=300
-            fi
             attempt_idx=$((attempt_idx + 1))
+            if (( attempt_idx <= 2 )); then
+              attempt_timeout=300
+            else
+              attempt_timeout=360
+            fi
             rm -f "$PR_REVIEW_READY_FILE" "$EVENTS_FILE" "$RESPONSE_FILE"
-            echo "::notice::Attempting PR review with model $model (timeout ${attempt_timeout}s)"
-            if timeout --kill-after=30s "${attempt_timeout}s" opencode run --agent pr-reviewer -m "$model" --format json < "$PROMPT_FILE" | tee "$EVENTS_FILE"; then
-              if jq -ers 'map(select(.type == "text") | .part.text) | last | select(type == "string" and test("\\S"))' "$EVENTS_FILE" > "$RESPONSE_FILE"; then
+            echo "::notice::Attempting PR review with model $model (attempt=${attempt_idx} timeout=${attempt_timeout}s)"
+            attempt_start=$SECONDS
+            attempt_rc=0
+            timeout --kill-after=30s "${attempt_timeout}s" opencode run --agent pr-reviewer -m "$model" --format json < "$PROMPT_FILE" | tee "$EVENTS_FILE" || attempt_rc=$?
+            elapsed=$((SECONDS - attempt_start))
+            if (( attempt_rc == 0 )); then
+              jq_rc=0
+              jq -ers 'map(select(.type == "text") | .part.text) | last | select(type == "string" and test("\\S"))' "$EVENTS_FILE" > "$RESPONSE_FILE" || jq_rc=$?
+              if (( jq_rc == 0 )) && [[ -s "$RESPONSE_FILE" ]]; then
                 succeeded=true
-                echo "::notice::PR review succeeded with model $model"
+                echo "::notice::PR review succeeded with model $model (attempt=${attempt_idx} elapsed=${elapsed}s)"
                 break
               fi
+              attempt_rc=${jq_rc:-1}
+              if (( attempt_rc == 0 )); then
+                attempt_rc=1
+              fi
             fi
-            echo "::warning::PR review attempt with model $model failed or produced no final response; trying next fallback if available."
+            echo "::warning::attempt=${attempt_idx} model=${model} rc=${attempt_rc} elapsed=${elapsed}s"
+            continue
           done
 
           if [[ "$succeeded" != true ]]; then

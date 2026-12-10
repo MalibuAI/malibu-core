@@ -136,7 +136,9 @@ func TestLoadRuntimeKillSwitchFailClosedOnImportedDB(t *testing.T) {
 		{"read error and record lookup error locks", killSwitchLoadStore{ksErr: readErr, recErr: errors.New("lookup failed")}, open, locked, 1},
 		{"read error without record keeps config", killSwitchLoadStore{ksErr: readErr}, config.KillSwitchConfig{InstantSignupOff: true}, config.KillSwitchConfig{InstantSignupOff: true}, 1},
 		{"no error applies stored state", killSwitchLoadStore{state: stored, imported: true}, locked, config.KillSwitchConfig{DemoOnly: true}, 0},
-		{"no error, never written, keeps config", killSwitchLoadStore{}, config.KillSwitchConfig{AllPublicAPI: true}, config.KillSwitchConfig{AllPublicAPI: true}, 0},
+		{"no stored state without record keeps config", killSwitchLoadStore{}, config.KillSwitchConfig{AllPublicAPI: true}, config.KillSwitchConfig{AllPublicAPI: true}, 1},
+		{"no stored state with import record locks", killSwitchLoadStore{imported: true}, open, locked, 1},
+		{"no stored state and record lookup error locks", killSwitchLoadStore{recErr: errors.New("lookup failed")}, open, locked, 1},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -154,52 +156,70 @@ func TestLoadRuntimeKillSwitchFailClosedOnImportedDB(t *testing.T) {
 }
 
 // TestLoadRuntimeKillSwitchCorruptImportedDBFailsClosed: the same rule
-// against a real imported database whose stored kill switch is corrupt, and
-// a non-imported database with the same corruption keeping its open config.
+// against real databases whose stored kill switch is unusable (bad JSON, a
+// deleted row, an unparseable updated_at). An imported database locks; a
+// non-imported one keeps its open config.
 func TestLoadRuntimeKillSwitchCorruptImportedDBFailsClosed(t *testing.T) {
 	ctx := context.Background()
-	for _, imported := range []bool{true, false} {
-		path := filepath.Join(t.TempDir(), "gateway.db")
-		seed, err := sqlite.Open(ctx, path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := seed.SetKillSwitch(ctx, storage.KillSwitchState{UpdatedAt: time.Now()}); err != nil {
-			t.Fatal(err)
-		}
-		if err := seed.Close(); err != nil {
-			t.Fatal(err)
-		}
-		if imported {
-			if _, err := sqlite.LockDownImportedDB(ctx, path, time.Now(), sqlite.ImportRecord{SHA256: strings.Repeat("cd", 32)}); err != nil {
+	corruptions := map[string]string{
+		"bad json":           `UPDATE runtime_config SET value = '{not json' WHERE key = 'kill_switch'`,
+		"row deleted":        `DELETE FROM runtime_config WHERE key = 'kill_switch'`,
+		"garbage updated_at": `UPDATE runtime_config SET updated_at = 'garbage' WHERE key = 'kill_switch'`,
+	}
+	for name, corrupt := range corruptions {
+		for _, imported := range []bool{true, false} {
+			path := filepath.Join(t.TempDir(), "gateway.db")
+			seed, err := sqlite.Open(ctx, path)
+			if err != nil {
 				t.Fatal(err)
 			}
+			if err := seed.SetKillSwitch(ctx, storage.KillSwitchState{UpdatedAt: time.Now()}); err != nil {
+				t.Fatal(err)
+			}
+			if err := seed.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if imported {
+				if _, err := sqlite.LockDownImportedDB(ctx, path, time.Now(), sqlite.ImportRecord{SHA256: strings.Repeat("cd", 32)}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			raw, err := sql.Open("sqlite", path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := raw.ExecContext(ctx, corrupt); err != nil {
+				t.Fatal(err)
+			}
+			if err := raw.Close(); err != nil {
+				t.Fatal(err)
+			}
+			store, err := sqlite.Open(ctx, path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if state, err := store.GetKillSwitch(ctx); err == nil && !state.UpdatedAt.IsZero() {
+				t.Fatalf("%s: kill switch still usable: %+v", name, state)
+			}
+			has, err := store.HasImportRecord(ctx)
+			if err != nil || has != imported {
+				t.Fatalf("%s: HasImportRecord = %v, %v; want %v", name, has, err, imported)
+			}
+			got := loadedKillSwitch(t, store, config.KillSwitchConfig{})
+			_ = store.Close()
+			if got.DemoOnly != imported || got.AllPublicAPI != imported || got.InstantSignupOff != imported {
+				t.Fatalf("%s, imported=%v: kill switch = %+v", name, imported, got)
+			}
 		}
-		raw, err := sql.Open("sqlite", path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := raw.ExecContext(ctx, `UPDATE runtime_config SET value = '{not json' WHERE key = 'kill_switch'`); err != nil {
-			t.Fatal(err)
-		}
-		if err := raw.Close(); err != nil {
-			t.Fatal(err)
-		}
-		store, err := sqlite.Open(ctx, path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := store.GetKillSwitch(ctx); err == nil {
-			t.Fatal("corrupt kill switch read without error")
-		}
-		has, err := store.HasImportRecord(ctx)
-		if err != nil || has != imported {
-			t.Fatalf("HasImportRecord = %v, %v; want %v", has, err, imported)
-		}
-		got := loadedKillSwitch(t, store, config.KillSwitchConfig{})
-		_ = store.Close()
-		if got.DemoOnly != imported || got.AllPublicAPI != imported || got.InstantSignupOff != imported {
-			t.Fatalf("imported=%v: kill switch = %+v", imported, got)
-		}
+	}
+}
+
+// TestLoadRuntimeKillSwitchNoRowNonImportedKeepsConfig: a fresh,
+// non-imported database that never wrote a kill switch keeps the config.
+func TestLoadRuntimeKillSwitchNoRowNonImportedKeepsConfig(t *testing.T) {
+	cfgKS := config.KillSwitchConfig{DemoOnly: true, InstantSignupOff: true}
+	got := loadedKillSwitch(t, openKillSwitchTestStore(t), cfgKS)
+	if got.DemoOnly != cfgKS.DemoOnly || got.AllPublicAPI != cfgKS.AllPublicAPI || got.InstantSignupOff != cfgKS.InstantSignupOff {
+		t.Fatalf("kill switch = %+v, want %+v", got, cfgKS)
 	}
 }

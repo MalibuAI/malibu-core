@@ -205,3 +205,51 @@ func TestLockdownCapacityTierKeepsPolicyCappedAt2(t *testing.T) {
 		}
 	}
 }
+
+// TestHasImportRecord: present after LockDownImportedDB, absent on a plain
+// database and on one without runtime_config (false, nil), and an error on
+// a closed database.
+func TestHasImportRecord(t *testing.T) {
+	ctx := context.Background()
+	open := func(t *testing.T, path string) *Store {
+		t.Helper()
+		s, err := Open(ctx, path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = s.Close() })
+		return s
+	}
+
+	plain := open(t, filepath.Join(t.TempDir(), "g.db"))
+	if has, err := plain.HasImportRecord(ctx); err != nil || has {
+		t.Fatalf("plain database: %v, %v", has, err)
+	}
+
+	importedPath := newImportTestDB(t, nil)
+	if _, err := LockDownImportedDB(ctx, importedPath, time.Now(), ImportRecord{SHA256: strings.Repeat("ab", 32)}); err != nil {
+		t.Fatal(err)
+	}
+	if has, err := open(t, importedPath).HasImportRecord(ctx); err != nil || !has {
+		t.Fatalf("imported database: %v, %v", has, err)
+	}
+
+	dropped := open(t, filepath.Join(t.TempDir(), "g.db"))
+	if _, err := dropped.db.ExecContext(ctx, `DROP TABLE runtime_config`); err != nil {
+		t.Fatal(err)
+	}
+	if has, err := dropped.HasImportRecord(ctx); err != nil || has {
+		t.Fatalf("no runtime_config table: %v, %v", has, err)
+	}
+
+	closed, err := Open(ctx, filepath.Join(t.TempDir(), "g.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := closed.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := closed.HasImportRecord(ctx); err == nil {
+		t.Fatal("closed database: no error")
+	}
+}

@@ -292,32 +292,33 @@ func New(cfg config.Config, store Store, oauth auth.OAuthProvider, opts ...Optio
 }
 
 // loadRuntimeKillSwitch applies the stored runtime kill switch over the
-// config. If it cannot be read, an imported database (one carrying the
-// -import-db record) fails closed: every switch is set, because the
-// measured staging config is open and the stored lockdown is what keeps an
+// config. If it cannot be used (a read error, or no usable state: a missing
+// row or an unparseable updated_at both read as a zero UpdatedAt), an
+// imported database (one carrying the -import-db record) fails closed:
+// every switch is set, because the stored lockdown is what keeps an
 // imported production database closed. A failed record lookup fails closed
-// too. A database without the record keeps the config, as before.
+// too, on any database. A database without the record keeps the config, as
+// before.
 func (s *Server) loadRuntimeKillSwitch(ctx context.Context) {
 	state, err := s.store.GetKillSwitch(ctx)
+	if err == nil && !state.UpdatedAt.IsZero() {
+		s.cfg.KillSwitch.DemoOnly = state.DemoOnly
+		s.cfg.KillSwitch.AllPublicAPI = state.AllPublicAPI
+		s.cfg.KillSwitch.InstantSignupOff = state.InstantSignupOff
+		return
+	}
+	imported, lookupErr := s.store.HasImportRecord(ctx)
+	if imported || lookupErr != nil {
+		s.cfg.KillSwitch.DemoOnly = true
+		s.cfg.KillSwitch.AllPublicAPI = true
+		s.cfg.KillSwitch.InstantSignupOff = true
+		slog.Error("runtime kill switch unusable; failing closed with every kill switch set",
+			"error", err, "stored_state", err == nil, "import_record", imported, "import_record_error", lookupErr)
+		return
+	}
 	if err != nil {
-		imported, lookupErr := s.store.HasImportRecord(ctx)
-		if imported || lookupErr != nil {
-			s.cfg.KillSwitch.DemoOnly = true
-			s.cfg.KillSwitch.AllPublicAPI = true
-			s.cfg.KillSwitch.InstantSignupOff = true
-			slog.Error("runtime kill switch load failed; failing closed with every kill switch set",
-				"error", err, "import_record", imported, "import_record_error", lookupErr)
-			return
-		}
 		slog.Warn("runtime kill switch load failed", "error", err)
-		return
 	}
-	if state.UpdatedAt.IsZero() {
-		return
-	}
-	s.cfg.KillSwitch.DemoOnly = state.DemoOnly
-	s.cfg.KillSwitch.AllPublicAPI = state.AllPublicAPI
-	s.cfg.KillSwitch.InstantSignupOff = state.InstantSignupOff
 }
 
 func (s *Server) Handler() http.Handler {

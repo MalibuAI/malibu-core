@@ -90,6 +90,7 @@ type Options struct {
 	downloader *downloader
 	emitter    EventEmitter
 	freeBytes  func(dir string) (uint64, error)
+	bootID     BootIDFunc
 }
 
 type validEnv struct {
@@ -153,6 +154,12 @@ func (o *Options) logf(format string, args ...any) {
 // runtime kill switch, or a failed emission, fails the run (closed). A database without a record (a normal,
 // non-import deploy) needs no socket, and nothing is emitted for it even
 // when one is configured.
+//
+// Per-boot proof: after a successful emission (and, on later boots, the
+// kill-switch check), the run writes BootProofName with the kernel boot id
+// and the sha. The gateway refuses to start on an imported database without
+// a proof for the current boot (CheckBootProof). Nothing is written for a
+// database without an import record.
 func Import(ctx context.Context, opts Options) (Outcome, error) {
 	if strings.TrimSpace(opts.DBPath) == "" {
 		return "", errors.New("storage.db_path is not set")
@@ -180,6 +187,9 @@ func Import(ctx context.Context, opts Options) (Outcome, error) {
 		return "", fmt.Errorf("%s must be set when an import is configured: the import must be measured", EnvEventSocket)
 	}
 	opts.emitter = emitter
+	if opts.bootID == nil {
+		opts.bootID = KernelBootID
+	}
 
 	exists, err := pathExists(dbPath)
 	if err != nil {
@@ -203,10 +213,17 @@ func Import(ctx context.Context, opts Options) (Outcome, error) {
 			return "", fmt.Errorf("imported database requires the measurement socket: set %s", EnvEventSocket)
 		}
 		// Belt and braces for the gateway's fail-closed rule: an imported
-		// database whose kill switch cannot be read does not boot.
+		// database whose kill switch cannot be read, is missing, or has an
+		// unparseable updated_at does not boot. The values are not checked:
+		// the operator may lift the lockdown through the admin path, which
+		// writes a valid row.
 		if found {
-			if _, err := sqlite.ReadKillSwitch(ctx, dbPath); err != nil {
+			ks, err := sqlite.ReadKillSwitch(ctx, dbPath)
+			if err != nil {
 				return "", fmt.Errorf("imported database: read runtime kill switch: %w", err)
+			}
+			if ks.UpdatedAt.IsZero() {
+				return "", errors.New("imported database: read runtime kill switch: no stored kill switch with a valid updated_at")
 			}
 		}
 		if found && emitter != nil {
@@ -214,6 +231,10 @@ func Import(ctx context.Context, opts Options) (Outcome, error) {
 				return "", err
 			}
 			opts.logf("re-emitted runtime event %s for the installed import", ImportEventName)
+			// Only after the kill-switch check and the emission.
+			if err := writeBootProofNow(&opts, dir, record.SHA256); err != nil {
+				return "", err
+			}
 		}
 		if env.allSet() {
 			return OutcomeAlreadyImported, nil
@@ -259,7 +280,8 @@ func pathExists(path string) (bool, error) {
 
 func isTempName(name string) bool { return strings.HasPrefix(name, tempPrefix) }
 
-// removeLeftovers deletes this tool's temp files and the marker. Called only
+// removeLeftovers deletes this tool's temp files, the marker and the boot
+// proof. Called only
 // when gateway.db is absent, where neither describes a database. A missing
 // directory has no leftovers.
 func removeLeftovers(dir string) error {
@@ -271,6 +293,9 @@ func removeLeftovers(dir string) error {
 	}
 	if err := os.Remove(filepath.Join(dir, MarkerName)); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("remove stale import marker: %w", err)
+	}
+	if err := os.Remove(filepath.Join(dir, BootProofName)); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("remove stale boot proof: %w", err)
 	}
 	return syncDir(dir)
 }
@@ -511,11 +536,25 @@ func importInto(ctx context.Context, opts *Options, dir, dbPath string, cfg vali
 		return err
 	}
 	// Installed: the database and its marker stay even if the final
-	// directory fsync fails.
+	// directory fsync or the boot proof fails.
 	markerWritten = false
 	if err := syncDir(dir); err != nil {
 		return fmt.Errorf("fsync database directory after install: %w", err)
 	}
+	return writeBootProofNow(opts, dir, cfg.shaHex)
+}
+
+// writeBootProofNow records that the imported database with sha was
+// measured on this boot. Callers run it only after a successful emission.
+func writeBootProofNow(opts *Options, dir, sha string) error {
+	id, err := opts.bootID()
+	if err != nil {
+		return err
+	}
+	if err := writeBootProof(dir, BootProof{BootID: id, SHA256: sha}); err != nil {
+		return err
+	}
+	opts.logf("wrote %s for this boot", BootProofName)
 	return nil
 }
 

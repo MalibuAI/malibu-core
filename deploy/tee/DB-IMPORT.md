@@ -13,13 +13,16 @@ It uses three modes of the gateway binary:
 | `gateway -export-db <src.db> -export-out <file> [-export-tmp <dir>]` | operator, next to production | Takes a consistent online snapshot of `<src.db>` (never writes its pages), encrypts it under a fresh random key, writes `<file>`, and prints `DB_IMPORT_KEY` and `DB_IMPORT_SHA256`. |
 | `gateway -config <gateway.yaml> -import-db` | CVM, one-shot, before the gateway, on every boot | Imports when configured and the volume is empty; on every boot re-emits the import event for an imported database. |
 
-The compose wiring of `-import-db` ships in a separate change together with
-an image repin. Until then the pinned image does not have these modes. That
-compose must run `-import-db` as a one-shot service before the gateway on
-EVERY boot, not only the first: the gateway service depends on it with
-`condition: service_completed_successfully`, so a failed or skipped import
-step (including a failed re-measurement) keeps the gateway down. It also
-sets the env names and mounts the guest-agent socket.
+`docker-compose.staging.yaml` runs `-import-db` as the one-shot service
+`db-import`; the pinned image has these modes only after a repin. It runs
+before the gateway on every boot, and the gateway service depends on it
+with `condition: service_completed_successfully`. On an unclean shutdown
+that ordering alone is not enough; the per-boot proof below closes the gap.
+
+`db-import` receives no gateway secrets: only `DB_IMPORT_URL`,
+`DB_IMPORT_KEY`, `DB_IMPORT_SHA256` and the literal `DB_IMPORT_EVENT_SOCKET`
+path. `-import-db` reads only `storage.db_path` (and `storage.driver`, which
+must be `sqlite`) from the config and resolves none of its `env:` secrets.
 
 ## What moves with the database
 
@@ -217,8 +220,9 @@ the imported database refuses to boot and the gateway stays down. That is
 deliberate: serving from an imported database without its measurement
 would let a verifier mistake it for a fresh one. Recovery:
 
-1. Read the import step's log: it names the missing socket or the agent's
-   error (never the key or the URL).
+1. Check the CVM's container status: `db-import` exited nonzero and the
+   gateway is not running (or restarting with exit code 4, see "Per-boot
+   proof").
 2. Restore the socket: fix the compose (the literal
    `DB_IMPORT_EVENT_SOCKET` value and the socket mount) and redeploy, or
    restart the CVM if the agent itself failed. The data volume is untouched
@@ -228,10 +232,39 @@ would let a verifier mistake it for a fresh one. Recovery:
    empty volume without the import env needs no socket; redoing the import
    needs a new export).
 
+## Per-boot proof
+
+dstack keeps `/var/lib/docker` on the data disk. After an unclean shutdown
+(a crash or a power loss), dockerd restarts the gateway itself
+(`restart: unless-stopped`) before compose runs `db-import`, so the
+compose ordering would not stop an imported database from being served
+before this boot's measurement. So:
+
+- On every successful run where `gateway.db` carries an import record (the
+  first import and every later boot), `-import-db` writes `.db-import-boot`
+  next to `gateway.db`: the kernel boot id
+  (`/proc/sys/kernel/random/boot_id`) and the import sha256, written
+  atomically. It writes the file only after the event emission (and, on
+  later boots, the kill-switch check) succeeded. For a database without an
+  import record it writes nothing.
+- At startup, right after opening the database and before it opens the
+  settlement journal, builds the router or listens, the gateway reads the
+  import record. If the database carries one, or the lookup fails, the
+  gateway starts only if `.db-import-boot` exists, holds the current boot
+  id, and holds the record's sha256. Otherwise it exits with code 4.
+  Under `restart: unless-stopped` it keeps retrying, and starts once
+  `db-import` has run on this boot. A database without the record needs no
+  file; nothing changes for it.
+
+Recovery when the gateway keeps exiting with code 4: check the CVM's
+container status for `db-import`. If it has not run on this boot, run the
+compose (or restart the CVM). If it exited nonzero, follow the recovery
+for a missing socket above.
+
 ## Verifying
 
-- The import step's log ends with `import-db: imported` (later boots:
-  `already-imported` with the env still set, `existing-database` without).
+- The CVM's container status shows `db-import` exited with code 0 and the
+  gateway running.
 - The kill switch reports all public APIs blocked, demo-only on and instant
   signup off.
 - The capacity tier is production's tier capped at 2: 0, 1 or 2 stay as
@@ -303,24 +336,34 @@ can lift any part of the lockdown:
 
 Nothing lifts it automatically: no timer in the gateway calls these paths.
 
-The measured staging config stays open (all three kill switches off), so
-the staging endpoint serves tests before any import. An imported database
-is closed by its stored kill switch, and the gateway fails closed when it
-cannot read it:
+The measured staging config leaves `kill_switch.all_public_api` off, so the
+staging endpoint serves tests before any import; `demo_only` and
+`instant_signup_off` are on (see `docker-compose.staging.yaml`). An imported
+database is closed by its stored kill switch, and the gateway fails closed
+when it cannot use it:
 
-- If the stored kill switch reads, the gateway applies it, as before.
-- If the read fails and the database carries the `db_import` record, or the
-  record lookup itself fails, the gateway sets `all_public_api`,
-  `demo_only` and `instant_signup_off` and logs at error level.
-- If the read fails and the database cleanly has no `db_import` record (a
-  normal, non-imported database), the gateway keeps the config and logs a
-  warning. Production behaviour is unchanged.
+- If the stored kill switch reads and has a valid `updated_at`, the gateway
+  applies it, as before.
+- Otherwise (a read error, a missing `kill_switch` row, or an `updated_at`
+  that does not parse), the gateway checks for the `db_import` record. If
+  the database carries it, or the record lookup itself fails, the gateway
+  sets `all_public_api`, `demo_only` and `instant_signup_off` and logs at
+  error level.
+- If the database cleanly has no `db_import` record (a normal, non-imported
+  database), the gateway keeps the config (and logs a warning on a read
+  error). Production behaviour is unchanged.
+
+Double failure: if the kill switch is unusable and the record lookup also
+fails, the gateway cannot tell whether the database was imported, so it
+locks every switch on any database, including one that was not imported.
 
 As a second check, the import step reads the stored kill switch with the
 gateway's own reader on every boot where `gateway.db` carries an import
-record, and fails the boot if the read errors ("read runtime kill switch").
-Recovery is the same as for a missing socket: the volume is untouched, so
-fix the cause or destroy the volume and start over.
+record, and fails the boot ("read runtime kill switch") if the read errors,
+the row is missing, or its `updated_at` does not parse. It does not check
+the values: a lockdown lifted through `POST /admin/kill-switch` writes a
+valid row and boots. Recovery is the same as for a missing socket: the
+volume is untouched, so fix the cause or destroy the volume and start over.
 
 ## Crash behaviour
 

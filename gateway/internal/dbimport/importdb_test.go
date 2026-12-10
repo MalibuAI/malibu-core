@@ -151,9 +151,13 @@ func (e *fakeEmitter) Emit(_ context.Context, event string, payload []byte) erro
 	return nil
 }
 
+const testBootIDValue = "00000000-0000-4000-8000-000000000001"
+
+func testBootID() (string, error) { return testBootIDValue, nil }
+
 func runImport(t *testing.T, dbPath string, env Env, srv *httptest.Server, emitter EventEmitter) (Outcome, error) {
 	t.Helper()
-	opts := Options{DBPath: dbPath, Env: env}
+	opts := Options{DBPath: dbPath, Env: env, bootID: testBootID}
 	if srv != nil {
 		opts.downloader = testDownloader(srv, 0, 30*time.Second)
 	}
@@ -227,12 +231,12 @@ func TestExportImportEndToEnd(t *testing.T) {
 	dbPath := filepath.Join(dir, "gateway.db")
 	emitter := &fakeEmitter{}
 	var log bytes.Buffer
-	opts := Options{DBPath: dbPath, Env: f.env(), downloader: testDownloader(f.srv, 0, 30*time.Second), emitter: emitter, Log: &log}
+	opts := Options{DBPath: dbPath, Env: f.env(), downloader: testDownloader(f.srv, 0, 30*time.Second), emitter: emitter, Log: &log, bootID: testBootID}
 	outcome, err := Import(context.Background(), opts)
 	if err != nil || outcome != OutcomeImported {
 		t.Fatalf("import: %v %v", outcome, err)
 	}
-	assertOnlyEntries(t, dir, MarkerName, "gateway.db")
+	assertOnlyEntries(t, dir, BootProofName, MarkerName, "gateway.db")
 	if strings.Contains(log.String(), f.key) || strings.Contains(log.String(), "presigned-secret") {
 		t.Fatalf("log leaks a secret: %s", log.String())
 	}
@@ -421,7 +425,7 @@ func TestImportDecisionRule(t *testing.T) {
 		if out, err := runImport(t, filepath.Join(dir, "gateway.db"), full, f.srv, nil); err != nil || out != OutcomeImported {
 			t.Fatalf("%v %v", out, err)
 		}
-		assertOnlyEntries(t, dir, MarkerName, "gateway.db")
+		assertOnlyEntries(t, dir, BootProofName, MarkerName, "gateway.db")
 	})
 	t.Run("invalid values", func(t *testing.T) {
 		for _, env := range []Env{
@@ -644,6 +648,9 @@ func TestImportCrashAfterMarkerThenEnvClearedThenSet(t *testing.T) {
 	if err := os.Rename(dbPath, filepath.Join(dir, tempPrefix+"crashed")); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.Remove(filepath.Join(dir, BootProofName)); err != nil { // written only after install
+		t.Fatal(err)
+	}
 	assertOnlyEntries(t, dir, MarkerName, tempPrefix+"crashed")
 
 	// Env cleared: fresh start, and the leftovers are gone.
@@ -677,7 +684,7 @@ func TestImportCrashAfterMarkerRerun(t *testing.T) {
 	if err != nil || out != OutcomeImported {
 		t.Fatalf("rerun: %v %v", out, err)
 	}
-	assertOnlyEntries(t, dir, MarkerName, "gateway.db")
+	assertOnlyEntries(t, dir, BootProofName, MarkerName, "gateway.db")
 	if len(emitter.events) != 2 {
 		t.Fatalf("events = %d, want a second identical event", len(emitter.events))
 	}
@@ -1163,12 +1170,12 @@ func TestImportUsesEventSocketFromEnv(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "data", "gateway.db")
 	env := f.env()
 	env.EventSocket = sock
-	opts := Options{DBPath: dbPath, Env: env, downloader: testDownloader(f.srv, 0, 30*time.Second)}
+	opts := Options{DBPath: dbPath, Env: env, downloader: testDownloader(f.srv, 0, 30*time.Second), bootID: testBootID}
 	if out, err := Import(context.Background(), opts); err != nil || out != OutcomeImported {
 		t.Fatalf("import: %v %v", out, err)
 	}
 	// Next boot, env cleared, socket still set: re-emitted.
-	if out, err := Import(context.Background(), Options{DBPath: dbPath, Env: Env{EventSocket: sock}}); err != nil || out != OutcomeRestart {
+	if out, err := Import(context.Background(), Options{DBPath: dbPath, Env: Env{EventSocket: sock}, bootID: testBootID}); err != nil || out != OutcomeRestart {
 		t.Fatalf("reboot: %v %v", out, err)
 	}
 	mu.Lock()
@@ -1213,35 +1220,65 @@ func TestNonImportedDatabaseRestarts(t *testing.T) {
 
 // TestImportedDatabaseUnreadableKillSwitchFailsBoot: on a boot of an
 // imported database, -import-db reads the runtime kill switch with the
-// gateway's own reader and fails the boot if it errors (the gateway would
-// otherwise rely on its fail-closed rule alone). Nothing is emitted.
+// gateway's own reader and fails the boot if it errors, is missing, or has
+// an unparseable updated_at. Nothing is emitted. A lifted (open) but valid
+// kill switch boots: the values are not checked.
 func TestImportedDatabaseUnreadableKillSwitchFailsBoot(t *testing.T) {
 	f := exportFixture(t, newSourceDB(t, nil))
-	dbPath := filepath.Join(t.TempDir(), "gateway.db")
-	if out, err := runImport(t, dbPath, f.env(), f.srv, nil); err != nil || out != OutcomeImported {
-		t.Fatalf("import: %v %v", out, err)
+	corruptions := map[string]string{
+		"bad json":           `UPDATE runtime_config SET value = '{not json' WHERE key = 'kill_switch'`,
+		"row deleted":        `DELETE FROM runtime_config WHERE key = 'kill_switch'`,
+		"garbage updated_at": `UPDATE runtime_config SET updated_at = 'garbage' WHERE key = 'kill_switch'`,
 	}
-	if out, err := runImport(t, dbPath, Env{}, nil, &fakeEmitter{}); err != nil || out != OutcomeRestart {
-		t.Fatalf("readable kill switch: %v %v", out, err)
+	for name, corrupt := range corruptions {
+		t.Run(name, func(t *testing.T) {
+			dbPath := filepath.Join(t.TempDir(), "gateway.db")
+			if out, err := runImport(t, dbPath, f.env(), f.srv, nil); err != nil || out != OutcomeImported {
+				t.Fatalf("import: %v %v", out, err)
+			}
+			if out, err := runImport(t, dbPath, Env{}, nil, &fakeEmitter{}); err != nil || out != OutcomeRestart {
+				t.Fatalf("readable kill switch: %v %v", out, err)
+			}
+
+			db, err := sql.Open("sqlite", dbPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			mustExec(t, db, corrupt)
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			for envName, env := range map[string]Env{"restart": {}, "already imported": f.env()} {
+				em := &fakeEmitter{}
+				out, err := runImport(t, dbPath, env, nil, em)
+				if err == nil || !strings.Contains(err.Error(), "read runtime kill switch") {
+					t.Fatalf("%s: got %v %v", envName, out, err)
+				}
+				if len(em.events) != 0 {
+					t.Fatalf("%s: emitted %d event(s) for a failed boot", envName, len(em.events))
+				}
+			}
+		})
 	}
 
-	db, err := sql.Open("sqlite", dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	mustExec(t, db, `UPDATE runtime_config SET value = '{not json' WHERE key = 'kill_switch'`)
-	if err := db.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	for name, env := range map[string]Env{"restart": {}, "already imported": f.env()} {
-		em := &fakeEmitter{}
-		out, err := runImport(t, dbPath, env, nil, em)
-		if err == nil || !strings.Contains(err.Error(), "read runtime kill switch") {
-			t.Fatalf("%s: got %v %v", name, out, err)
+	t.Run("lifted kill switch boots", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "gateway.db")
+		if out, err := runImport(t, dbPath, f.env(), f.srv, nil); err != nil || out != OutcomeImported {
+			t.Fatalf("import: %v %v", out, err)
 		}
-		if len(em.events) != 0 {
-			t.Fatalf("%s: emitted %d event(s) for a failed boot", name, len(em.events))
+		store, err := sqlite.Open(context.Background(), dbPath)
+		if err != nil {
+			t.Fatal(err)
 		}
-	}
+		if err := store.SetKillSwitch(context.Background(), storage.KillSwitchState{UpdatedAt: time.Now()}); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := runImport(t, dbPath, Env{}, nil, &fakeEmitter{}); err != nil || out != OutcomeRestart {
+			t.Fatalf("lifted kill switch: %v %v", out, err)
+		}
+	})
 }

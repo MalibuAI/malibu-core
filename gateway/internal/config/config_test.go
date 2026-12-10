@@ -2,6 +2,7 @@ package config
 
 import (
 	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -1249,5 +1250,70 @@ func TestRouterBackendAliasesValidation(t *testing.T) {
 	})
 	if err := normCollide.Validate(); err == nil {
 		t.Fatal("expected cross-model normalized alias collision to be rejected")
+	}
+}
+
+// TestLoadStoragePathIgnoresUnsetEnvSecrets: -import-db reads db_path from
+// a config whose secrets are env: references to unset variables, while Load
+// still fails closed on the same config.
+func TestLoadStoragePathIgnoresUnsetEnvSecrets(t *testing.T) {
+	const unset = "MP_TEST_LOADSTORAGEPATH_UNSET"
+	t.Setenv(unset, "")
+	body := `
+listen:
+  bind_address: 127.0.0.1
+  port: 9443
+public:
+  base_url: https://api.malibu.tech
+coordinator:
+  buyer_url: http://127.0.0.1:8443
+  operator_url: http://127.0.0.1:8444
+  operator_key: "env:` + unset + `"
+  service_token: "env:` + unset + `"
+storage:
+  driver: sqlite
+  db_path: /data/gateway.db
+auth:
+  key_hash_secret: "env:` + unset + `"
+  demo:
+    signing_secret: "env:` + unset + `"
+`
+	path := filepath.Join(t.TempDir(), "gateway.yaml")
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := LoadStoragePath(path)
+	if err != nil || got != "/data/gateway.db" {
+		t.Fatalf("LoadStoragePath = %q, %v", got, err)
+	}
+	if _, err := Load(path); err == nil || !strings.Contains(err.Error(), "env:"+unset) {
+		t.Fatalf("Load must still fail on the unset secret: %v", err)
+	}
+
+	write := func(t *testing.T, body string) string {
+		t.Helper()
+		p := filepath.Join(t.TempDir(), "gateway.yaml")
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	if got, err := LoadStoragePath(write(t, "listen:\n  port: 1\n")); err != nil || got != Default().Storage.DBPath {
+		t.Fatalf("default db_path: %q, %v", got, err)
+	}
+	if got, err := LoadStoragePath(write(t, "storage:\n  db_path: /x/g.db\n")); err != nil || got != "/x/g.db" {
+		t.Fatalf("partial storage block keeps the default driver: %q, %v", got, err)
+	}
+	for body, want := range map[string]string{
+		"storage:\n  db_path: \"\"\n":    "storage.db_path must be set",
+		"storage:\n  driver: postgres\n": "storage.driver must be sqlite",
+		"storage: [\n":                   "yaml",
+	} {
+		if _, err := LoadStoragePath(write(t, body)); err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("%q: got %v, want %q", body, err, want)
+		}
+	}
+	if _, err := LoadStoragePath(filepath.Join(t.TempDir(), "missing.yaml")); err == nil {
+		t.Fatal("missing file accepted")
 	}
 }

@@ -373,8 +373,15 @@ func readImportRecord(ctx context.Context, q interface {
 // written by -import-db. router.loadRuntimeKillSwitch uses it to fail closed
 // when the kill switch of an imported database cannot be read.
 func (s *Store) HasImportRecord(ctx context.Context) (bool, error) {
-	_, found, err := readImportRecord(ctx, s.db)
+	_, found, err := s.ImportRecord(ctx)
 	return found, err
+}
+
+// ImportRecord reads this database's import record; found is false for a
+// database that was not produced by -import-db. The gateway's startup gate
+// (dbimport.CheckBootProof) compares its sha256 with the per-boot proof.
+func (s *Store) ImportRecord(ctx context.Context) (ImportRecord, bool, error) {
+	return readImportRecord(ctx, s.db)
 }
 
 // ReadImportRecord reads the import record of an installed gateway.db over

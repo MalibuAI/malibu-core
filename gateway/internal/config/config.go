@@ -899,6 +899,33 @@ func Load(path string) (Config, error) {
 	return cfg, nil
 }
 
+// LoadStoragePath reads only what -import-db needs from the config at path:
+// storage.db_path, with the same defaults (Default) and the same storage
+// checks as Validate (driver sqlite, db_path set). It does not resolve env:
+// references and does not validate any other field, so the import step
+// needs none of the gateway's secrets. Gateway startup keeps using Load.
+func LoadStoragePath(path string) (string, error) {
+	cfg := Default()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	var doc struct {
+		Storage *StorageConfig `yaml:"storage"`
+	}
+	doc.Storage = &cfg.Storage
+	if err := yaml.Unmarshal(b, &doc); err != nil {
+		return "", err
+	}
+	if cfg.Storage.Driver != "sqlite" {
+		return "", fmt.Errorf("storage.driver must be sqlite for v1")
+	}
+	if cfg.Storage.DBPath == "" {
+		return "", fmt.Errorf("storage.db_path must be set")
+	}
+	return cfg.Storage.DBPath, nil
+}
+
 // resolveEnv expands "env:NAME" sentinels in secret-bearing fields by
 // reading the named environment variable. This is intentionally
 // duplicated from the coordinator-side resolver at

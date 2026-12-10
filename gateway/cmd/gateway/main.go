@@ -125,6 +125,18 @@ func main() {
 			slog.Warn("close storage failed", "error", err)
 		}
 	}()
+	// Per-boot proof (deploy/tee/DB-IMPORT.md): an imported database (or
+	// one whose import record cannot be read) starts only after -import-db
+	// measured it on this kernel boot. Checked on the primary handle right
+	// after Open, before the journal, the router and the listener, so an
+	// unmeasured imported database is never served. A database without the
+	// record needs nothing. Exit code exitImportBootUnproven; under
+	// restart: unless-stopped the gateway retries until db-import has run.
+	if err := dbimport.CheckBootProof(ctx, store, cfg.Storage.DBPath, dbimport.KernelBootID); err != nil {
+		slog.Error("refusing to start", "path", cfg.Storage.DBPath, "error", err)
+		_ = store.Close()
+		os.Exit(exitImportBootUnproven)
+	}
 	if err := store.SetOwnerInstance(opts.Instance); err != nil {
 		slog.Error("set gateway instance failed", "error", err)
 		os.Exit(1)

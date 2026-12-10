@@ -21,6 +21,7 @@ func TestBalanceAlertsGateway(t *testing.T) {
 	var mu sync.Mutex
 	var alertCalls []string
 	budgets := map[string]any{}
+	budgetsDown := false
 	answer := func() (int, string) {
 		return http.StatusOK, `{"threshold_credits":5000000,"enabled":true,"signing_secret":"whsec_x","webhook_url":"https://hooks.example.com/T0/secret-token","internal_note":"x"}`
 	}
@@ -33,6 +34,8 @@ func TestBalanceAlertsGateway(t *testing.T) {
 		defer mu.Unlock()
 		jsonHeader := http.Header{"Content-Type": []string{"application/json"}}
 		switch {
+		case r.URL.Path == "/internal/prepaid/key-budgets" && budgetsDown:
+			return responseWithBody(http.StatusInternalServerError, jsonHeader, `{}`), nil
 		case r.URL.Path == "/internal/prepaid/key-budgets":
 			var data []map[string]any
 			for k, b := range budgets {
@@ -128,6 +131,23 @@ func TestBalanceAlertsGateway(t *testing.T) {
 		strings.Contains(rec.Body.String(), "hooks.example.com") || !strings.Contains(rec.Body.String(), `"webhook_url_masked":true`) {
 		t.Fatalf("locked key read %d %s", rec.Code, rec.Body)
 	}
+	// A lock state the gateway cannot read is refused on every method, so
+	// an owner never receives a masked URL.
+	mu.Lock()
+	budgetsDown = true
+	mu.Unlock()
+	before = calls()
+	for _, req := range [][2]string{{http.MethodGet, "/v1/balance/alerts"}, {http.MethodPut, "/v1/balance/alerts"}, {http.MethodPost, "/v1/balance/alerts/test"}} {
+		if rec := do(req[0], req[1], ownerKey, put); rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "balance_alerts_unavailable") {
+			t.Fatalf("lock check down %s %s: %d %s", req[0], req[1], rec.Code, rec.Body)
+		}
+	}
+	if calls() != before {
+		t.Fatal("reached the coordinator without a lock state")
+	}
+	mu.Lock()
+	budgetsDown = false
+	mu.Unlock()
 	if rec := do(http.MethodDelete, "/v1/balance/alerts", ownerKey, ""); rec.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("delete %d", rec.Code)
 	}

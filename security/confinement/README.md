@@ -20,8 +20,7 @@ sha256sum security/confinement/gateway-tee.seccomp.json
 ## Zero-exception `zdr_ramonly` enclave build
 
 `gateway/scripts/build-tee-router.sh` is the single owner of the enclave `tee-router`
-build. `build-linux.sh`, CI (`tee-router-zdr`, required by `ci-required`) and the
-enclave image build all call it:
+build. `build-linux.sh` and CI (`tee-router-zdr`, required by `ci-required`) call it:
 
 ```bash
 cd gateway && bash scripts/build-tee-router.sh
@@ -48,9 +47,10 @@ The manifest generator rejects a proof when any of these hold:
 Scope of the gate:
 - It bans `os.WriteFile`, the other write-only filesystem entry points, SQLite, exec,
   plugin and ptrace symbols.
-- It cannot ban generic `os.OpenFile`, because `os.Open` needs it. Write-flag opens and
-  raw open syscalls in `ehbp/` and `gateway/cmd/tee-router/` are rejected at source level
-  by `scripts/golden/lint_guards.py` (Confined ZDR No-Write Guard).
+- It cannot ban generic `os.OpenFile`, because `os.Open` needs it. A source-level
+  heuristic in `scripts/golden/lint_guards.py` (Confined ZDR No-Write Guard) flags literal
+  write-flag opens and raw open syscalls in `ehbp/` and `gateway/cmd/tee-router/`. It does
+  not trace flags held in variables, aliased imports or numeric syscalls.
 - It is a symbol-level heuristic, not a machine-code proof. Runtime confinement (seccomp,
   read-only rootfs) remains the enforcement layer.
 

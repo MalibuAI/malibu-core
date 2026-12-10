@@ -4,8 +4,8 @@
 # Builds the static linux/amd64 `zdr_ramonly` tee-router, runs the zero-exception
 # binary ZDR gate on exactly those bytes, and only then moves the binary into
 # place and writes the `malibu.binary-zdr-proof.v1` proof plus the
-# `malibu.confinement-manifest.v1` that attaches it. Used by build-linux.sh, CI
-# (`tee-router-zdr`), and the enclave image build.
+# `malibu.confinement-manifest.v1` that attaches it. Called by build-linux.sh and
+# CI (`tee-router-zdr`).
 #
 # Outputs (in $OUT_DIR, default gateway/dist):
 #   tee-router-linux-amd64
@@ -36,16 +36,20 @@ python3 "$REPO_ROOT/scripts/release/verify_binary_zdr.py" \
   --binary "$STAGE/tee-router-linux-amd64" --name tee-router --require-static \
   --out "$STAGE/proof.json"
 
-mv -f "$STAGE/tee-router-linux-amd64" "$BIN"
-mv -f "$STAGE/proof.json" "$PROOF"
-
+# Manifest is generated against the staged bytes; all three outputs move into
+# place together so dist/ never pairs a new binary with a stale manifest.
 python3 "$REPO_ROOT/scripts/release/gen_confinement_manifest.py" \
   --release-version "$RELEASE_VERSION" --git-commit "$GIT_COMMIT" \
   --build-tag "$BUILD_TAGS" \
-  --artifact "tee-router=$BIN" \
+  --artifact "tee-router=$STAGE/tee-router-linux-amd64" \
   --profile "gateway-tee=$REPO_ROOT/security/confinement/gateway-tee.seccomp.json" \
   --zdr-spec "$REPO_ROOT/golden/specs/zdr-confinement.spec.json" \
-  --binary-zdr-proof "$PROOF" \
-  --out "$MANIFEST"
+  --binary-zdr-proof "$STAGE/proof.json" \
+  --out "$STAGE/manifest.json"
+
+rm -f "$BIN" "$PROOF" "$MANIFEST"
+mv -f "$STAGE/tee-router-linux-amd64" "$BIN"
+mv -f "$STAGE/proof.json" "$PROOF"
+mv -f "$STAGE/manifest.json" "$MANIFEST"
 
 echo "built $BIN (zdr_ramonly, zero-exception binary ZDR proof: $PROOF, manifest: $MANIFEST)"

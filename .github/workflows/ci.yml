@@ -374,7 +374,7 @@ jobs:
           python3 scripts/release/verify_binary_zdr.py --binary "$RUNNER_TEMP/tee-router-untagged" \
             --name tee-router --require-static --out "$RUNNER_TEMP/untagged-proof.json" || rc=$?
           test "$rc" -eq 1
-          grep -q 'os.WriteFile' "$RUNNER_TEMP/untagged-proof.json"
+          python3 -c 'import json,sys; v=json.load(open(sys.argv[1]))["violations"]; assert "forbidden symbol linked in binary: os.WriteFile" in v, v' "$RUNNER_TEMP/untagged-proof.json"
 
       - name: Upload binary, proof and manifest
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

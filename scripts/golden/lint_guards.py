@@ -63,15 +63,17 @@ ZDR_NON_LOGGING_DIRS: tuple[str, ...] = (
     "coordinator/internal/buyer",
     "coordinator/internal/ws",
 )
-# Confined ZDR No-Write Guard (#43): the enclave tee-router and ehbp must not
-# open files for writing. The binary gate cannot ban os.OpenFile (os.Open needs
-# it), so write-flag opens and raw open syscalls are rejected at source level.
+# Confined ZDR No-Write Guard (#43): no write-mode file opens in tee-router or
+# ehbp beyond the build-tagged non-enclave ehbp.FromFile (os.WriteFile, which the
+# zdr_ramonly binary gate rejects). The binary gate cannot ban os.OpenFile
+# (os.Open needs it), so literal write-flag opens and raw open syscalls are
+# rejected at source level. Heuristic: flags held in variables are not traced.
 ZDR_NO_WRITE_DIRS: tuple[str, ...] = (
     "ehbp",
     "gateway/cmd/tee-router",
 )
 ZDR_WRITE_OPEN_RE = re.compile(
-    r"\bos\.OpenFile\s*\([^;]*\bO_(?:WRONLY|RDWR|CREATE|APPEND|TRUNC)\b"
+    r"\bos\.OpenFile\s*\([^;{}]{0,200}?\bO_(?:WRONLY|RDWR|CREATE|APPEND|TRUNC)\b"
     r"|\bos\.Create(?:Temp)?\s*\("
     r"|\bsyscall\.(?:Open|Openat|Creat)\s*\("
     r"|\bunix\.(?:Open|Openat|Creat)\s*\("

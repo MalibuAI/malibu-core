@@ -935,13 +935,7 @@ type routedBillingAdmitResponse struct {
 	GlobalMultiplierPPM       int64  `json:"global_multiplier_ppm"`
 }
 
-// routedCloseCachedTokens is the cached_prompt_tokens a routed close sends:
-// the count only when the admit response carried a nonzero
-// prompt_cache_hit_rate_per_mtok, else 0 (omitted from the body). A
-// coordinator from before prompt-cache-hit billing (#102) never returns that
-// rate, rejects the field, and charges cached tokens at the prompt rate; the
-// current one prices cached tokens at the prompt rate too when the hold's hit
-// rate is 0 (effectiveRoutedCacheRate), so dropping the count loses nothing.
+// ptrInt64 returns a pointer to a copy of v.
 func ptrInt64(v int64) *int64 { return &v }
 
 // routedRedriveCachedTokens applies routedCloseCachedTokens to a journaled
@@ -957,6 +951,13 @@ func routedRedriveCachedTokens(cached int64, hitRatePerMtok *int64) int64 {
 	return routedCloseCachedTokens(cached, *hitRatePerMtok)
 }
 
+// routedCloseCachedTokens is the cached_prompt_tokens a routed close sends:
+// the count only when the admit response carried a nonzero
+// prompt_cache_hit_rate_per_mtok, else 0 (omitted from the body). A
+// coordinator from before prompt-cache-hit billing (#102) never returns that
+// rate, rejects the field, and charges cached tokens at the prompt rate; the
+// current one prices cached tokens at the prompt rate too when the hold's hit
+// rate is 0 (effectiveRoutedCacheRate), so dropping the count loses nothing.
 func routedCloseCachedTokens(cached, hitRatePerMtok int64) int64 {
 	if hitRatePerMtok <= 0 || cached < 0 {
 		return 0

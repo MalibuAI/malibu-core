@@ -9584,11 +9584,6 @@ func (s *Server) classForRequestWithBYOMContext(model string, providers []pool.P
 }
 
 func (s *Server) providerMatchesRequest(provider pool.Provider, model string, class *config.ModelClassConfig) bool {
-	// TEE models are served only by the gateway's TEE route; a pool provider
-	// never serves one, whichever side carries the -tee id.
-	if isTEEModelID(model) || isTEEModelID(provider.ModelID) {
-		return false
-	}
 	// A pool/ model id matches only a session bound (SPEC-047-R011) to
 	// exactly that entry; no served-model-name equivalence applies.
 	if poolmanifest.IsPoolModelID(model) {
@@ -11442,6 +11437,13 @@ func isTEEModelID(id string) bool {
 }
 
 func modelIDEqual(a, b string) bool {
+	// TEE models are served only by the gateway's TEE route, so a -tee id on
+	// either side never matches a pool provider or a pool allowlist entry.
+	// Every provider selector (routing, relay-blind, privacy class, pinned)
+	// compares through here.
+	if isTEEModelID(a) || isTEEModelID(b) {
+		return false
+	}
 	// Catalog-key ↔ served HF-id equivalence via rate-card normalization
 	// (issue #900). EqualFold alone rejects openai/gpt-oss-20b against
 	// mlx-community/gpt-oss-20b-MXFP4-Q8 even though pricing already

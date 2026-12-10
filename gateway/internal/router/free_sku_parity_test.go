@@ -1,0 +1,42 @@
+package router
+
+import (
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"testing"
+)
+
+// Every $0 free SKU the OpenRouter catalog can advertise must be a declared
+// free SKU in coordinator billing, so wholesale statements bill it $0 too.
+func TestOpenRouterFreeIDsAreDeclaredWholesaleFreeSKUs(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "..", "coordinator", "internal", "billing", "formula.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := string(raw)
+	start := strings.Index(src, "var wholesaleFreeSKUs = map[string]struct{}{")
+	if start < 0 {
+		t.Fatal("wholesaleFreeSKUs not found in coordinator billing")
+	}
+	end := strings.Index(src[start:], "\n}\n")
+	if end < 0 {
+		t.Fatal("wholesaleFreeSKUs block not terminated")
+	}
+	declared := map[string]bool{}
+	for _, m := range regexp.MustCompile(`"([^"]+)":\s*\{\}`).FindAllStringSubmatch(src[start:start+end], -1) {
+		declared[m[1]] = true
+	}
+	if len(declared) == 0 {
+		t.Fatal("no declared wholesale free SKUs parsed")
+	}
+	for _, listing := range openRouterListings {
+		if listing.FreeID == "" {
+			continue
+		}
+		if id := strings.ToLower(strings.TrimSpace(listing.FreeID)); !declared[id] {
+			t.Errorf("OpenRouter listing %q advertises free id %q, which coordinator billing does not declare as a wholesale free SKU", listing.PoolID, listing.FreeID)
+		}
+	}
+}

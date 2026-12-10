@@ -383,7 +383,7 @@ func openRouterServedListings(pool []openRouterPoolSnapshot, rateCard openRouter
 	for _, model := range pool {
 		id := strings.ToLower(model.ID)
 		// Trusted-pool models and free SKUs never appear as paid public rows.
-		if fixed[id] || strings.HasPrefix(id, "pool/") || strings.HasSuffix(id, "-free") || model.MaxContextTokens < 1 {
+		if fixed[id] || config.IsPoolModelID(id) || strings.HasSuffix(id, "-free") || model.MaxContextTokens < 1 {
 			continue
 		}
 		key, ok := openRouterRateCardKey(rateCard, model)

@@ -1,6 +1,6 @@
 # SPEC-054 - EHBP Encrypted Inference Transport
 
-**Version:** 0.2.0
+**Version:** 0.2.1
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/Augustas11/macprovider/issues/2696
@@ -18,6 +18,12 @@ request and response bodies between a buyer client and either:
 1. An Apple Silicon provider (`boundary: "provider"`), or
 2. A dedicated `tee-router` proxy (`boundary: "proxy"`, or `"enclave"` only when
    explicitly deployed inside a hardware TEE).
+
+**TEE route pinning (v0.2.1):** A gateway model configured with EHBP enabled
+and an EHBP upstream URL is a TEE-routed model. Key discovery and inference for
+it MUST use that configured route only, never the provider boundary, even when
+the coordinator reports providers for the same model id. Provider-boundary
+EHBP applies to every other model.
 
 **Key-Discovery Trust Boundary (v0.1.0):** Public key configurations are
 currently fetched over TLS from `/.well-known/hpke-keys` or `/v1/ehbp/keys`

@@ -396,7 +396,7 @@ func (s *Server) handleEHBPChat(
 	}
 	if hasNonEmptyHeaderValue(r.Header, "X-MacProvider-Pool") ||
 		hasNonEmptyHeaderValue(r.Header, "X-MacProvider-Pool-Select") ||
-		strings.HasPrefix(strings.ToLower(requestedModel), "pool/") {
+		config.IsPoolModelID(requestedModel) {
 		s.enforcePoolRejectionTimingFloor(start)
 		demand.markGatewayFailure(http.StatusBadRequest, "ehbp_pool_unsupported")
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "ehbp_pool_unsupported", "Trusted pool routing is not supported with EHBP")

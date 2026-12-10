@@ -165,6 +165,10 @@ env vars.
 - **Secrets:**
   - `COORDINATOR_OPERATOR_KEY`;
   - `COORDINATOR_SERVICE_TOKEN` (must differ from the operator key);
+  - `COORDINATOR_CLIENT_CERT_PEM` and `COORDINATOR_CLIENT_KEY_PEM`: the
+    gateway's TLS client certificate and private key for the coordinator
+    (mTLS on every buyer and operator URL request), each the standard
+    base64 of the PEM on one line (`base64 < cert.pem | tr -d '\n'`);
   - `MACPROVIDER_KEY_HASH_SECRET`;
   - `MACPROVIDER_DEMO_SIGNING_SECRET`;
   - `MALIBU_ROUTER_API_KEY`;
@@ -467,7 +471,7 @@ All four steps are required; each proves one link of the chain.
    Document: strict JSON (no duplicate keys, no raw CR); every key known and
    the keys this deployment sets present; `docker_compose_file` and
    `pre_launch_script` byte-equal to the repo files; `allowed_envs` exactly
-   the compose file's `${NAME:?...}` names (the 14 under "Required
+   the compose file's `${NAME:?...}` names (the 16 under "Required
    environment"); `port_policy` equal to `phala.toml` with exact JSON types;
    `runner` `docker-compose`; `public_logs`/`public_sysinfo` false,
    `public_tcbinfo` and `secure_time` true; KMS key provider, no local key

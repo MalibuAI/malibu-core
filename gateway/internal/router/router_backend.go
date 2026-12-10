@@ -935,10 +935,14 @@ type routedBillingAdmitResponse struct {
 	GlobalMultiplierPPM       int64  `json:"global_multiplier_ppm"`
 }
 
+// routedBillingCloseRequest: cached_prompt_tokens is omitted when zero. A
+// coordinator from before prompt-cache-hit billing (#102) decodes this body
+// strictly and does not know the field; the current coordinator reads a
+// missing value as 0. The other fields are the pre-#102 set.
 type routedBillingCloseRequest struct {
 	HoldID             string `json:"hold_id"`
 	PromptTokens       int64  `json:"prompt_tokens"`
-	CachedPromptTokens int64  `json:"cached_prompt_tokens"`
+	CachedPromptTokens int64  `json:"cached_prompt_tokens,omitempty"`
 	CompletionTokens   int64  `json:"completion_tokens"`
 	UseBound           bool   `json:"use_bound"`
 	SettleReason       string `json:"settle_reason"`
@@ -1005,7 +1009,8 @@ func (s *Server) callRoutedBillingJSON(ctx context.Context, path string, payload
 		client = s.routerBackend.billingClient
 	} else {
 		client = &http.Client{
-			Timeout: routedBillingTimeout,
+			Transport: s.coordinatorBillingTransport,
+			Timeout:   routedBillingTimeout,
 			CheckRedirect: func(*http.Request, []*http.Request) error {
 				return http.ErrUseLastResponse
 			},

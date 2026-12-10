@@ -136,7 +136,11 @@ func main() {
 	go runReservationReaper(ctx, store, time.Duration(cfg.Quotas.ReaperIntervalHours)*time.Hour)
 	go runOAuthStatePruner(ctx, store, time.Minute)
 
-	coordinatorClient := newCoordinatorClient(cfg)
+	coordinatorClient, err := newCoordinatorClient(cfg)
+	if err != nil {
+		slog.Error("coordinator client configuration invalid", "error", err)
+		os.Exit(1)
+	}
 	oauthClient := &http.Client{Timeout: 30 * time.Second}
 	oauth := auth.NewGitHubProvider(cfg.Auth.OAuth.GitHub, oauthClient)
 	gatewayRouter := newGatewayRouter(cfg, store, readStore, oauth, coordinatorClient, settlementJournal)
@@ -348,14 +352,25 @@ func drainHTTPServer(srv *http.Server, timeout time.Duration) {
 //     coordinator responses commit headers before provider work completes,
 //     and shortening it reintroduces the #92 / #171 regression where a
 //     slow-but-valid inference false-failed as coordinator_unavailable.
-func newCoordinatorClient(cfg config.Config) *http.Client {
+//
+// With coordinator.client_cert_pem / client_key_pem set, the transport also
+// presents that client certificate (mTLS; TLS 1.2 minimum, system roots for
+// the server certificate). Unset, the transport is unchanged.
+func newCoordinatorClient(cfg config.Config) (*http.Client, error) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
+	tlsCfg, err := cfg.Coordinator.TLSClientConfig()
+	if err != nil {
+		return nil, err
+	}
+	if tlsCfg != nil {
+		transport.TLSClientConfig = tlsCfg
+	}
 	transport.ResponseHeaderTimeout = cfg.CoordinatorHeaderTimeout()
 	connect := cfg.CoordinatorConnectTimeout()
 	transport.DialContext = (&net.Dialer{Timeout: connect, KeepAlive: 30 * time.Second}).DialContext
 	transport.TLSHandshakeTimeout = connect
 	retrying := newCoordinatorRetryTransport(transport, cfg.Coordinator.BuyerURL, cfg.Coordinator.OperatorURL)
-	return &http.Client{Timeout: 0, Transport: retrying}
+	return &http.Client{Timeout: 0, Transport: retrying}, nil
 }
 
 func newHTTPServer(addr string, handler http.Handler) *http.Server {

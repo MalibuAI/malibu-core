@@ -241,7 +241,7 @@ func (s *Server) reserveRelayBlindRoute(w http.ResponseWriter, r *http.Request, 
 // dispatchRelayBlindChat joins the ordinary quota/concurrency and response
 // settlement owners, without passing ciphertext through the plaintext parser,
 // prompt estimator, id-less dedupe, model rewriter, or retry loop.
-func (s *Server) dispatchRelayBlindChat(w http.ResponseWriter, r *http.Request, raw []byte, account string, sessionAuth *walletSessionAuth) {
+func (s *Server) dispatchRelayBlindChat(w http.ResponseWriter, r *http.Request, raw []byte, account, keyID string, sessionAuth *walletSessionAuth) {
 	// SPEC-006-R028: relay-blind and privacy-class requests write no demand
 	// row, whatever order the chat handler sets the row's fields in.
 	if demand := demandTelemetryFromContext(r.Context()); demand != nil {
@@ -345,7 +345,7 @@ func (s *Server) dispatchRelayBlindChat(w http.ResponseWriter, r *http.Request, 
 	}
 	now := s.now().UTC()
 	window := now.Format("2006-01-02")
-	subject := usageSubject{AccountID: account, WalletSessionID: session, ReservationCreatedAt: now}
+	subject := usageSubject{AccountID: account, WalletSessionID: session, KeyID: keyID, ReservationCreatedAt: now}
 	daily, resolvedClass, qErr := s.resolveQuotaAndBillingClass(r.Context(), subject.AccountID, "")
 	if qErr != nil {
 		writeError(w, http.StatusServiceUnavailable, "server_error", "storage_unavailable", "Could not load account quota class")
@@ -421,7 +421,7 @@ func (s *Server) dispatchRelayBlindChat(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	if sessionAuth == nil {
-		setAllowanceRequestHeaders(up.Header, env.Model, window, env.InputTokenUpperBound, env.MaxOutputTokens, subject.AllowanceRequired)
+		setAllowanceRequestHeaders(up.Header, env.Model, window, env.InputTokenUpperBound, env.MaxOutputTokens, subject.AllowanceRequired, subject.KeyID)
 	}
 	up.Header.Set(relayBlindExecutionHeader, consumed.ExecutionAuthorization)
 	// Chat is not built by relayBlindUpstream. Stamp the trusted marker on

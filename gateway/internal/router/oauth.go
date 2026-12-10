@@ -323,6 +323,15 @@ func (s *Server) handleAPIKeys(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// SPEC-052-R006: a rotation would leave the new key without the old
+	// key's budget, so a key with a budget is not rotated.
+	if blocked, err := s.keyRotationBlocked(r.Context(), validation.AccountID, validation.KeyID, requestID(r)); err != nil {
+		writeKeyBudgetsUnavailable(w)
+		return
+	} else if blocked {
+		writeError(w, http.StatusConflict, "invalid_request_error", "key_budget_rotation_blocked", "This API key has a spending budget; remove the budget before rotating the key")
+		return
+	}
 	fullKey, key, err := s.keyMgr.Generate(validation.AccountID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "server_error", "api_key_issuance_failed", "Could not issue API key")

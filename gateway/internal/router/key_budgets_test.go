@@ -1,0 +1,178 @@
+package router
+
+import (
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/augstar/macprovider-gateway/internal/config"
+)
+
+// SPEC-052-R006: the gateway passes the calling key with prepaid admission
+// (never a client-sent one), relays key_budget_exceeded, lists and changes
+// budgets only for the caller's keys, and refuses to rotate a budgeted key.
+func TestKeyBudgetGateway(t *testing.T) {
+	var mu sync.Mutex
+	var seenKeyIDs []string
+	var putBodies []string
+	budgets := map[string]*int64{}
+	exceeded := false
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		var body []byte
+		if r.Body != nil {
+			body, _ = io.ReadAll(r.Body)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		jsonHeader := http.Header{"Content-Type": []string{"application/json"}}
+		account := r.Header.Get(prepaidAccountHeader)
+		switch {
+		case r.URL.Path == "/internal/prepaid/topup":
+			return responseWithBody(http.StatusOK, jsonHeader, `{"paid":"5.000000","payment":"credited"}`), nil
+		case r.URL.Path == "/internal/prepaid/balance":
+			return responseWithBody(http.StatusOK, jsonHeader, `{"paid":"5.000000"}`), nil
+		case r.URL.Path == "/internal/prepaid/key-budgets" && r.Method == http.MethodGet:
+			if !isPrepaidAccount(account) {
+				t.Errorf("key budgets listed for %q", account)
+			}
+			var data []map[string]any
+			for k, b := range budgets {
+				data = append(data, map[string]any{"key_id": k, "budget_credits": b, "spent_credits": 7})
+			}
+			out, _ := json.Marshal(map[string]any{"data": data})
+			return responseWithBody(http.StatusOK, jsonHeader, string(out)), nil
+		case strings.HasPrefix(r.URL.Path, "/internal/prepaid/key-budgets/") && r.Method == http.MethodPut:
+			key := strings.TrimPrefix(r.URL.Path, "/internal/prepaid/key-budgets/")
+			putBodies = append(putBodies, string(body))
+			var req struct {
+				BudgetCredits *int64 `json:"budget_credits"`
+			}
+			_ = json.Unmarshal(body, &req)
+			budgets[key] = req.BudgetCredits
+			out, _ := json.Marshal(map[string]any{"key_id": key, "budget_credits": req.BudgetCredits, "spent_credits": 7})
+			return responseWithBody(http.StatusOK, jsonHeader, string(out)), nil
+		}
+		seenKeyIDs = append(seenKeyIDs, r.Header.Get(allowanceKeyIDHeader))
+		if exceeded {
+			return responseWithBody(http.StatusPaymentRequired, markedNoProviderHeaders(),
+				`{"error":{"code":"key_budget_exceeded","message":"`+keyBudgetExceededMessage+`","type":"insufficient_quota"}}`), nil
+		}
+		return responseWithBody(http.StatusOK, allowanceOKHeaders("allowance", "0"), retryChatSuccessBody), nil
+	})}
+	h, _, _, _ := newRetryHarness(t, client, func(cfg *config.Config) { cfg.Retry503.Enabled = false })
+	do := func(method, path, key, body string) *httptest.ResponseRecorder {
+		var rd io.Reader
+		if body != "" {
+			rd = strings.NewReader(body)
+		}
+		req := httptest.NewRequest(method, path, rd)
+		if key != "" {
+			req.Header.Set("Authorization", "Bearer "+key)
+		}
+		if method == http.MethodPost && strings.HasPrefix(path, "/v1/balance/topup") {
+			req.Header.Set("PAYMENT-SIGNATURE", "signed")
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	newAccount := func() (string, string) {
+		t.Helper()
+		rec := do(http.MethodPost, "/v1/balance/account", "", "")
+		var created struct {
+			Key string `json:"api_key"`
+		}
+		if rec.Code != http.StatusCreated || json.Unmarshal(rec.Body.Bytes(), &created) != nil || created.Key == "" {
+			t.Fatalf("create status %d body %s", rec.Code, rec.Body)
+		}
+		if rec := do(http.MethodPost, "/v1/balance/topup?amount=5", created.Key, ""); rec.Code != http.StatusOK {
+			t.Fatalf("topup %d %s", rec.Code, rec.Body)
+		}
+		rec = do(http.MethodGet, "/v1/keys", created.Key, "")
+		var keys struct {
+			Data []struct {
+				KeyID string `json:"key_id"`
+			} `json:"data"`
+		}
+		if json.Unmarshal(rec.Body.Bytes(), &keys) != nil || len(keys.Data) != 1 || keys.Data[0].KeyID == "" {
+			t.Fatalf("keys %d %s", rec.Code, rec.Body)
+		}
+		return created.Key, keys.Data[0].KeyID
+	}
+	key, _ := newAccount()
+
+	rec := do(http.MethodGet, "/v1/keys", key, "")
+	var list struct {
+		Data []struct {
+			KeyID     string `json:"key_id"`
+			KeyPrefix string `json:"key_prefix"`
+			Current   bool   `json:"current"`
+		} `json:"data"`
+		BudgetsAvailable bool `json:"budgets_available"`
+	}
+	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &list) != nil || len(list.Data) != 1 || !list.Data[0].Current ||
+		list.Data[0].KeyPrefix == "" || !list.BudgetsAvailable {
+		t.Fatalf("list %d %s", rec.Code, rec.Body)
+	}
+	keyID := list.Data[0].KeyID
+
+	if rec := postChat(t, h, key, chatBody(false), map[string]string{
+		"X-Request-ID":       "00000000-0000-4000-8000-000000000401",
+		allowanceKeyIDHeader: "key_forged",
+	}); rec.Code != http.StatusOK {
+		t.Fatalf("paid chat %d %s", rec.Code, rec.Body)
+	}
+	if len(seenKeyIDs) == 0 || seenKeyIDs[len(seenKeyIDs)-1] != keyID {
+		t.Fatalf("coordinator saw key ids %v, want %s", seenKeyIDs, keyID)
+	}
+	exceeded = true
+	if rec := postChat(t, h, key, chatBody(false), map[string]string{"X-Request-ID": "00000000-0000-4000-8000-000000000402"}); rec.Code != http.StatusPaymentRequired ||
+		!strings.Contains(rec.Body.String(), "key_budget_exceeded") {
+		t.Fatalf("budget refusal %d %s", rec.Code, rec.Body)
+	}
+	exceeded = false
+
+	if rec := do(http.MethodPatch, "/v1/keys/"+keyID, key, `{"budget_credits":2500000}`); rec.Code != http.StatusOK ||
+		!strings.Contains(rec.Body.String(), `"budget_credits":2500000`) {
+		t.Fatalf("patch %d %s", rec.Code, rec.Body)
+	}
+	if rec := do(http.MethodGet, "/v1/keys", key, ""); !strings.Contains(rec.Body.String(), `"budget_credits":2500000`) || !strings.Contains(rec.Body.String(), `"spent_credits":7`) {
+		t.Fatalf("list after patch %s", rec.Body)
+	}
+	sent := len(putBodies)
+	for _, bad := range []string{`{}`, `{"reset_spent":false}`, `{"budget_credits":-1}`, `{"budget_credits":1.5}`, `{"budget_credits":1,"x":1}`, `nope`} {
+		if rec := do(http.MethodPatch, "/v1/keys/"+keyID, key, bad); rec.Code != http.StatusBadRequest {
+			t.Fatalf("bad body %s: %d %s", bad, rec.Code, rec.Body)
+		}
+	}
+	if len(putBodies) != sent {
+		t.Fatalf("invalid bodies reached the coordinator: %v", putBodies[sent:])
+	}
+	otherKey, otherID := newAccount()
+	if rec := do(http.MethodPatch, "/v1/keys/"+otherID, key, `{"budget_credits":1}`); rec.Code != http.StatusNotFound {
+		t.Fatalf("another account's key: %d %s", rec.Code, rec.Body)
+	}
+	if rec := do(http.MethodPatch, "/v1/keys/"+keyID, otherKey, `{"budget_credits":1}`); rec.Code != http.StatusNotFound {
+		t.Fatalf("key changed by another account: %d %s", rec.Code, rec.Body)
+	}
+	if len(putBodies) != sent {
+		t.Fatalf("a foreign key reached the coordinator: %v", putBodies[sent:])
+	}
+	if rec := do(http.MethodDelete, "/v1/keys/"+keyID, key, ""); rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("delete %d", rec.Code)
+	}
+
+	if rec := do(http.MethodPost, "/auth/api-keys", key, ""); rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "key_budget_rotation_blocked") {
+		t.Fatalf("rotation of a budgeted key %d %s", rec.Code, rec.Body)
+	}
+	if rec := do(http.MethodPatch, "/v1/keys/"+keyID, key, `{"budget_credits":null}`); rec.Code != http.StatusOK {
+		t.Fatalf("clear %d %s", rec.Code, rec.Body)
+	}
+	if rec := do(http.MethodPost, "/auth/api-keys", key, ""); rec.Code != http.StatusCreated {
+		t.Fatalf("rotation without a budget %d %s", rec.Code, rec.Body)
+	}
+}

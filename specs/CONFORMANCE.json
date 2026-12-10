@@ -16871,7 +16871,15 @@
         "coordinator/internal/billing/routed_billing.go:CloseRoutedHold",
         "coordinator/internal/buyer/allowance_hook.go:admitAllowance",
         "coordinator/internal/prepaid/key_budgets.go:listKeyBudgets",
-        "coordinator/internal/prepaid/key_budgets.go:putKeyBudget"
+        "coordinator/internal/prepaid/key_budgets.go:putKeyBudget",
+        "gateway/internal/router/stake_allowance.go:setAllowanceRequestHeaders",
+        "gateway/internal/router/router_backend.go:callRoutedBillingJSON",
+        "gateway/internal/router/key_budgets.go:handleKeys",
+        "gateway/internal/router/key_budgets.go:listKeys",
+        "gateway/internal/router/key_budgets.go:patchKey",
+        "gateway/internal/router/key_budgets.go:validKeyBudgetBody",
+        "gateway/internal/router/key_budgets.go:keyRotationBlocked",
+        "gateway/internal/router/oauth.go:handleAPIKeys"
       ],
       "tests": [
         "coordinator/internal/billing/key_budget_test.go:TestKeyBudgetCapsFleetPrepaidHolds",
@@ -16886,7 +16894,9 @@
         "coordinator/internal/billing/key_budget_test.go:TestKeyBudgetRetryUnderAnotherKey",
         "coordinator/internal/prepaid/key_budgets_test.go:TestKeyBudgetEndpoints",
         "coordinator/internal/routedbilling/service_test.go:TestRoutedBillingServiceKeyBudget",
-        "coordinator/internal/buyer/prepaid_hook_test.go:TestPrepaidKeyBudgetRefusesBeforeTheHold"
+        "coordinator/internal/buyer/prepaid_hook_test.go:TestPrepaidKeyBudgetRefusesBeforeTheHold",
+        "gateway/internal/router/key_budgets_test.go:TestKeyBudgetGateway",
+        "gateway/internal/router/router_backend_test.go:TestRouterBackendRefusalsAndFailClosedBilling"
       ],
       "journeys": [],
       "evidence": [],

@@ -545,7 +545,7 @@ func normalizeDemandFailureReason(status int, code string) string {
 		return "all_providers_busy"
 	case "routed_backend_busy":
 		return "all_providers_busy"
-	case "quota_exhausted", "allowance_exhausted", "insufficient_balance":
+	case "quota_exhausted", "allowance_exhausted", "insufficient_balance", "key_budget_exceeded":
 		// allowance_exhausted is the coordinator's SPEC-050-R007 refusal once
 		// the stake allowance is spent and overage is off: a buyer limit.
 		return "quota_exhausted"
@@ -591,7 +591,7 @@ func normalizeProviderFailureReason(status int, code string) string {
 
 func knownDemandFailureCode(code string) bool {
 	switch code {
-	case "", "model_not_found", "no_provider_available", "routed_backend_busy", "quota_exhausted", "allowance_exhausted", "insufficient_balance",
+	case "", "model_not_found", "no_provider_available", "routed_backend_busy", "quota_exhausted", "allowance_exhausted", "insufficient_balance", "key_budget_exceeded",
 		"n_must_be_1", "invalid_request", "invalid_engine_selection",
 		"routed_model_demo_forbidden", "routed_model_wallet_session_forbidden",
 		"routed_model_endpoint_unsupported", "routed_model_billing_unsupported",

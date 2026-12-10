@@ -1,6 +1,6 @@
 # SPEC-052 - Prepaid Wallet Balance
 
-**Version:** 0.3.0
+**Version:** 0.4.0
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/Augustas11/macprovider/issues/2644
@@ -9,7 +9,7 @@ Issue: https://github.com/Augustas11/macprovider/issues/2644
 {
   "spec_id": "SPEC-052",
   "title": "Prepaid Wallet Balance",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "path": "specs/SPEC-052-prepaid-wallet-balance.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -148,6 +148,20 @@ MUST NOT roll back past this requirement while the gateway sends `key_id`,
 because routed admission decodes its body strictly; an older coordinator
 ignores the header, so budgets are not enforced on it.
 
+Buyers reach budgets with their API key. `GET /v1/keys` lists the calling
+account's keys, each with `key_id`, `key_prefix`, `status`, `current` (the key
+that sent the request), `budget_credits` (integer or null) and `spent_credits`;
+`budgets_available` is false, and the budget fields are absent, when the
+coordinator cannot answer. `PATCH /v1/keys/{key_id}` takes the internal PUT
+body, accepts nothing else, and answers `{key_id, budget_credits,
+spent_credits}`. It answers 404 `api_key_not_found` for a key that is not an
+active key of the calling account, before calling the coordinator; 400
+`invalid_request_body` or `invalid_budget` for a bad body; and 503
+`key_budgets_unavailable` when the coordinator cannot answer.
+`POST /auth/api-keys` refuses to rotate a key with a budget with 409
+`key_budget_rotation_blocked`, and with 503 `key_budgets_unavailable` when the
+coordinator cannot say whether it has one.
+
 ## 4. Implementation, tests, and journeys
 
 `CONFORMANCE.json` maps each requirement to its code and tests. The live journey is
@@ -155,6 +169,7 @@ one wallet top-up followed by one paid request through the Malibu gateway.
 
 ## 5. Changelog
 
+- 0.4.0 - Add the buyer key routes `GET /v1/keys` and `PATCH /v1/keys/{key_id}` and the `key_budget_rotation_blocked` refusal to SPEC-052-R006.
 - 0.3.0 - Add SPEC-052-R006 per-key spending budgets (`key_budget_exceeded`).
 - 0.2.0 - Document `deposit_rails` and optional `tron_trc20` rail descriptor on `GET /v1/balance` (cross-referenced to SPEC-053-R006).
 - 0.1.0 - Initial contract.

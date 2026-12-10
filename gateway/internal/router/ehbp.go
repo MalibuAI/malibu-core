@@ -513,6 +513,7 @@ func (s *Server) handleEHBPTEERequest(
 		Day:                  now.Format("2006-01-02"),
 		MaxPromptTokensBound: promptBound,
 		MaxOutputTokensBound: effectiveMaxTokens,
+		KeyID:                subject.KeyID,
 	})
 	admitCancel()
 	if admitErr != nil {
@@ -879,7 +880,7 @@ func (s *Server) handleEHBPCoordinatorRequest(
 			s.setCoordinatorChatContext(upReq.Header, r, subject.AccountID)
 			advertiseCapacityShed429(upReq.Header)
 			if !authn.Demo && authn.WalletSession == nil {
-				setAllowanceRequestHeaders(upReq.Header, model, window, promptUpperBound, maxTokens, subject.AllowanceRequired)
+				setAllowanceRequestHeaders(upReq.Header, model, window, promptUpperBound, maxTokens, subject.AllowanceRequired, subject.KeyID)
 			}
 			upReq.Header.Set(effectiveMaxOutputTokensHeader, strconv.FormatInt(maxTokens, 10))
 		}

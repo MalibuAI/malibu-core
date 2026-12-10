@@ -47,7 +47,7 @@ func runTEEWithClient(args []string, stdout, stderr io.Writer, httpClient *http.
 	for i := range expectedRTMR {
 		fs.StringVar(&expectedRTMR[i], fmt.Sprintf("expected-rtmr%d", i), "", fmt.Sprintf("optional 96-hex Intel TDX RTMR%d to pin (requires a DCAP-verified quote)", i))
 	}
-	fs.BoolVar(&requireQuoteSig, "require-quote-signature", true, "require Intel DCAP ECDSA-P256 quote signature, QE report, and PCK chain verification to the pinned Intel SGX Root CA")
+	fs.BoolVar(&requireQuoteSig, "require-quote-signature", true, "require Intel DCAP verification (quote signature, Intel TD QE identity, PCK chain to the pinned Intel SGX Root CA, non-debug TD); applies whenever a quote is checked, including with --require-attested=false")
 	fs.BoolVar(&requireAttested, "require-attested", true, "require a valid hardware TDX quote committing to report_data")
 	fs.BoolVar(&requireRAMOnly, "require-ram-only", true, "require ram_only_key=true")
 	fs.BoolVar(&allowInsecureHTTP, "allow-insecure-http", false, "allow cleartext http:// for non-loopback hosts (not recommended)")
@@ -113,7 +113,7 @@ func runTEEWithClient(args []string, stdout, stderr io.Writer, httpClient *http.
 		ExpectedMRTD:            expectedMRTD,
 		ExpectedRTMR:            expectedRTMR,
 		RequireAttested:         requireAttested,
-		RequireQuoteSignature:   requireQuoteSig,
+		AllowUnsignedQuote:      !requireQuoteSig,
 		RequireRAMOnlyKey:       requireRAMOnly,
 		AllowInsecureHTTP:       allowInsecureHTTP,
 	})
@@ -150,7 +150,7 @@ func runTEEWithClient(args []string, stdout, stderr io.Writer, httpClient *http.
 				fmt.Fprintf(stdout, "  confinement_hash:  %s\n", res.ConfinementHash)
 			}
 			if m := res.TDXMeasurements; m != nil {
-				fmt.Fprintf(stdout, "  mrtd:  %s\n  rtmr0: %s\n  rtmr1: %s\n  rtmr2: %s\n  rtmr3: %s\n", m.MRTD, m.RTMR0, m.RTMR1, m.RTMR2, m.RTMR3)
+				fmt.Fprintf(stdout, "  mrtd:  %s\n  rtmr0: %s\n  rtmr1: %s\n  rtmr2: %s\n  rtmr3: %s\n  td_attributes: %s\n", m.MRTD, m.RTMR0, m.RTMR1, m.RTMR2, m.RTMR3, m.TDAttributes)
 			}
 			if res.QuoteSignatureVerified {
 				fmt.Fprintf(stdout, "  note: Intel DCAP quote signature, QE report, and PCK chain verified to pinned Intel SGX Root CA; TCB status not evaluated\n")

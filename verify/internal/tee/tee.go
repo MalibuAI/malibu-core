@@ -16,7 +16,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
-	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -71,12 +70,15 @@ type VerifyOptions struct {
 	ExpectedBinaryProofHash string
 	// ExpectedMRTD / ExpectedRTMR pin 96-hex (48-byte) TD measurements. Pins
 	// are only satisfied by measurements from a DCAP-verified quote.
-	ExpectedMRTD          string
-	ExpectedRTMR          [4]string
-	RequireAttested       bool
-	RequireRAMOnlyKey     bool
-	RequireQuoteSignature bool
-	AllowInsecureHTTP     bool
+	ExpectedMRTD      string
+	ExpectedRTMR      [4]string
+	RequireAttested   bool
+	RequireRAMOnlyKey bool
+	// AllowUnsignedQuote downgrades a failed Intel DCAP check to an advisory
+	// result. The zero value requires a DCAP-verified quote whenever a quote
+	// is checked.
+	AllowUnsignedQuote bool
+	AllowInsecureHTTP  bool
 	// Now overrides the certificate validity time (zero means time.Now()).
 	Now time.Time
 }
@@ -88,7 +90,10 @@ const TCBStatusNotEvaluated = "not_evaluated"
 type CheckResult struct {
 	Name   string `json:"name"`
 	Passed bool   `json:"passed"`
-	Detail string `json:"detail,omitempty"`
+	// Advisory marks a failed check that policy did not require; it never
+	// makes the result INVALID.
+	Advisory bool   `json:"advisory,omitempty"`
+	Detail   string `json:"detail,omitempty"`
 }
 
 // Result is the structured verification output for `macprovider-verify tee`.
@@ -122,47 +127,11 @@ func ParseTDXQuoteReportData(quoteHex string) ([ReportDataSize]byte, int, error)
 	if err != nil {
 		return out, 0, errors.New("tdx quote is not valid hex")
 	}
-	if len(raw) < tdxQuoteHeaderSize {
-		return out, 0, errors.New("tdx quote shorter than 48-byte header")
+	version, body, _, err := parseTDXQuoteBody(raw)
+	if err != nil {
+		return out, version, err
 	}
-	version := int(binary.LittleEndian.Uint16(raw[0:2]))
-	teeType := binary.LittleEndian.Uint32(raw[4:8])
-	if teeType != tdxTeeTypeTDX {
-		return out, version, fmt.Errorf("unexpected quote tee_type 0x%08x (want TDX 0x%08x)", teeType, tdxTeeTypeTDX)
-	}
-	var off int
-	switch version {
-	case 4:
-		off = tdxQuoteHeaderSize + tdxBodyReportDataOffset
-		if len(raw) < tdxQuoteHeaderSize+tdxV5BodySizeTD10 {
-			return out, version, errors.New("tdx v4 quote truncated before end of TD 1.0 body")
-		}
-	case 5:
-		if len(raw) < tdxQuoteHeaderSize+tdxQuoteV5BodyDescriptor {
-			return out, version, errors.New("tdx v5 quote truncated before body descriptor")
-		}
-		bodyType := binary.LittleEndian.Uint16(raw[tdxQuoteHeaderSize : tdxQuoteHeaderSize+2])
-		bodySize := binary.LittleEndian.Uint32(raw[tdxQuoteHeaderSize+2 : tdxQuoteHeaderSize+6])
-		switch bodyType {
-		case tdxV5BodyTypeTD10:
-			if bodySize != tdxV5BodySizeTD10 {
-				return out, version, fmt.Errorf("tdx v5 TD1.0 body_size = %d, want %d", bodySize, tdxV5BodySizeTD10)
-			}
-		case tdxV5BodyTypeTD15:
-			if bodySize != tdxV5BodySizeTD15 {
-				return out, version, fmt.Errorf("tdx v5 TD1.5 body_size = %d, want %d", bodySize, tdxV5BodySizeTD15)
-			}
-		default:
-			return out, version, fmt.Errorf("unsupported tdx v5 body_type %d (want TD1.0=2 or TD1.5=3)", bodyType)
-		}
-		if len(raw) < tdxQuoteHeaderSize+tdxQuoteV5BodyDescriptor+int(bodySize) {
-			return out, version, errors.New("tdx v5 quote truncated before end of TD body")
-		}
-		off = tdxQuoteHeaderSize + tdxQuoteV5BodyDescriptor + tdxBodyReportDataOffset
-	default:
-		return out, version, fmt.Errorf("unsupported tdx quote version %d", version)
-	}
-	copy(out[:], raw[off:off+ReportDataSize])
+	copy(out[:], body[tdxBodyReportDataOffset:tdxBodyReportDataOffset+ReportDataSize])
 	return out, version, nil
 }
 
@@ -259,7 +228,7 @@ func Verify(ohttpKeys []byte, bundle AttestationBundle, opts VerifyOptions) Resu
 			}
 
 			// 6. TDX quote: Intel DCAP signature chain, then report_data binding
-			if bundle.Attested || opts.RequireAttested || opts.RequireQuoteSignature || strings.TrimSpace(bundle.QuoteHex) != "" {
+			if bundle.Attested || opts.RequireAttested || !opts.AllowUnsignedQuote || strings.TrimSpace(bundle.QuoteHex) != "" {
 				if !bundle.Attested || strings.TrimSpace(bundle.QuoteHex) == "" {
 					fail("tdx_quote_present", "TDX hardware attestation quote is missing or unattested")
 				} else {

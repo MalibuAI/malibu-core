@@ -1674,7 +1674,7 @@
         "verdict": "DECISION_REQUIRED",
         "owner": "@Augustas11",
         "issue": "https://github.com/Augustas11/macprovider/issues/2696",
-        "rationale": "SPEC-054 v0.1.0 specifies HPKE HTTP body encryption (EHBP) over TLS-discovered keys across provider and tee-router paths with RAM-only HPKE keygen and TDX report_data binding hook; full client-side quote verification is tracked in #20 and malibu#183."
+        "rationale": "SPEC-054 v0.2.0 specifies HPKE HTTP body encryption (EHBP) over TLS-discovered keys across provider and tee-router paths with RAM-only HPKE keygen and TDX report_data binding, plus offline client Intel DCAP quote verification (SPEC-054-R006); live enclave evidence is pending."
       }
     },
     {
@@ -17015,6 +17015,30 @@
         "owner": "@Augustas11",
         "issue": "https://github.com/Augustas11/macprovider/issues/2696",
         "rationale": "Default Go EHBP client requires authenticated EOF sentinel frames; Swift client parity is tracked in malibu-apple#2704; stays pending until live verification."
+      }
+    },
+    {
+      "requirement_id": "SPEC-054-R006",
+      "spec_id": "SPEC-054",
+      "state": "pending",
+      "implementation": [
+        "verify/internal/tee/dcap.go:VerifyDCAPQuote",
+        "verify/internal/tee/dcap.go:verifyQuote",
+        "verify/internal/cli/tee.go:runTEEWithClient"
+      ],
+      "tests": [
+        "verify/internal/tee/dcap_test.go:TestDCAPSharedVectors",
+        "verify/internal/tee/dcap_test.go:TestVerifyDCAPQuoteRejectsTampering",
+        "verify/internal/tee/dcap_test.go:TestVerifyRequireQuoteSignatureRejectsUnsignedQuote",
+        "verify/internal/cli/tee_test.go:TestRunTEEReturnsValidInvalidAndUsageExitCodes"
+      ],
+      "journeys": [],
+      "evidence": [],
+      "gap": {
+        "verdict": "DECISION_REQUIRED",
+        "owner": "@Augustas11",
+        "issue": "https://github.com/Augustas11/macprovider/issues/2696",
+        "rationale": "Offline Intel DCAP verification (PCK chain to pinned root, TD QE identity, attestation-key binding, quote signature, non-debug TD) is implemented in the Go verifier with a shared Go/JS vector manifest; stays pending until a quote from the deployed tee-router enclave verifies and TCB/CRL collateral evaluation is decided."
       }
     },
     {

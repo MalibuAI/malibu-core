@@ -1,10 +1,45 @@
 # DCAP test vectors
 
-- `tdx_v4_quote.dat`: `tdx_prod_quote_SPR_E4.dat`, a TDX v4 quote from a production
-  Intel platform.
-- `tdx_v5_quote.dat`: `quote_sample_v5.dat`, a TDX v5 sample quote.
+## Real Intel quotes
 
-Both come from `testing/testdata` in
-[google/go-tdx-guest](https://github.com/google/go-tdx-guest) (Apache License 2.0)
-and are used unmodified. Each quote carries its own PCK certificate chain, which ends
-at the Intel SGX Root CA pinned in `../../intel_sgx_root_ca.pem`.
+| File | Upstream file | SHA-256 |
+|---|---|---|
+| `tdx_v4_quote.dat` | `tdx_prod_quote_SPR_E4.dat` (TDX v4 quote from a production Intel platform) | `6dde5548bec99147fef832643301f113df99931547be26df8ac376c4eaa5b5a7` |
+| `tdx_v5_quote.dat` | `quote_sample_v5.dat` (TDX v5 sample quote) | `cf77a6e91e48291d5d338c5f3b5d0674225a4d13e7d83ff5e537a4914bf22e1d` |
+
+Both files are copied byte for byte from `testing/testdata` in
+[google/go-tdx-guest](https://github.com/google/go-tdx-guest) at commit
+`e38a164ba10ea0d4f8ec5411e121fca73c8c47e7`. They are licensed under the Apache
+License 2.0; the license text is in `LICENSE-APACHE-2.0`. The Intel
+certificates inside the quotes are included as Intel published them.
+
+Each quote carries its own PCK certificate chain, which ends at the Intel SGX
+Root CA pinned in `../../intel_sgx_root_ca.pem`.
+
+The upstream v4 file ends with a 39-byte non-zero test marker after the quote's
+signature data. Verifiers reject the file as shipped (unsigned trailing data);
+the tests trim it to its signed length before checking that it verifies. See
+`trim_to_signed` in `vectors.json`.
+
+## Synthetic quotes
+
+`synthetic/*.dat` are fully signed TDX v4 quotes under a throwaway test CA
+(`synthetic/test_root.der`, subject names imitating Intel's, organization
+"Synthetic Test CA (not Intel)"). They exercise verifier policy that real
+quotes cannot: Intel TD Quoting Enclave identity, debug TDs, SEAM attributes,
+and the exact PCK chain shape. The test CA is only trusted through test-only
+entry points; production verifiers trust only the pinned Intel root, so every
+synthetic quote fails against it. Regenerate from `verify/internal/tee` with:
+
+```bash
+go run testdata/dcap/gen/main.go
+```
+
+Regeneration creates new keys, so all synthetic files change together.
+
+## Shared manifest
+
+`vectors.json` lists every vector with its expected outcome and stable error
+code. The Go tests (`dcap_test.go:TestDCAPSharedVectors`) and the JavaScript
+tests in MalibuAI/malibu (`test/tdx-dcap.test.mjs`) both run it, so the two
+verifiers must agree on every entry.

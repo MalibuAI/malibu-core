@@ -1,6 +1,6 @@
 # SPEC-054 - EHBP Encrypted Inference Transport
 
-**Version:** 0.1.0
+**Version:** 0.2.0
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/Augustas11/macprovider/issues/2696
@@ -22,9 +22,10 @@ request and response bodies between a buyer client and either:
 **Key-Discovery Trust Boundary (v0.1.0):** Public key configurations are
 currently fetched over TLS from `/.well-known/hpke-keys` or `/v1/ehbp/keys`
 without hardware attestation signatures. Hardware-attested key pinning (Intel
-TDX quote verification) is out of scope for v0.1.0 and tracked in `#2697` and
-`#2699`. Implementations MUST NOT claim hardware TEE attestation when serving
-or consuming unattested keys.
+TDX quote verification) is not part of the v0.1.0 transport; client-side
+verification of a TDX attestation bundle is specified in §5 (v0.2.0).
+Implementations MUST NOT claim hardware TEE attestation when serving or
+consuming unattested keys.
 
 **Relay-Visible Metadata:** Even with EHBP enabled, intermediary relays
 (gateway and coordinator) observe the buyer account/API key, requested model
@@ -98,3 +99,46 @@ sessions are refused on routed/TEE EHBP models (`403`
   `rewards_excluded = true` and `positive_verification_excluded = true`.
 - **SPEC-054-R005**: Clients with explicit EHBP mode enabled MUST fail closed
   if a selected model does not advertise `capabilities.ehbp == true`.
+
+## 5. Client TDX Quote Verification (v0.2.0)
+
+This section applies to verifiers of a `tee-router` attestation bundle
+(`/v1/ehbp/attestation`), such as the `verify` CLI `tee` command and the public
+web verifier. Verification is offline: it uses only the quote and a pinned
+Intel SGX Root CA (DER SHA-256
+`44a0196b2b99f889b8e149e95b807a350e7424964399e885a7cbb8ccfab674d3`).
+
+- **SPEC-054-R006**: A verifier MUST report `quote_signature_verified: true`
+  only when all of the following hold for an Intel TDX v4 or v5 quote with
+  ECDSA-256-with-P-256 attestation keys and embedded certification data
+  (type 6 containing a type 5 PEM PCK chain):
+  1. The PCK chain is exactly PCK leaf (`Intel SGX PCK Certificate`, carrying
+     the SGX extension `1.2.840.113741.1.13.1`, not a CA, P-256 key) and an
+     `Intel SGX PCK Platform CA` or `Intel SGX PCK Processor CA` (a CA),
+     optionally followed by a byte-identical copy of the pinned root; it
+     verifies to the pinned root with every certificate inside its validity
+     window, no unknown critical extension, and ECDSA-SHA256 signatures.
+  2. The QE report signature verifies under the PCK leaf key, and the QE
+     report matches Intel's TD Quoting Enclave identity (`TD_QE`): MRSIGNER
+     `dc9e2a7c6f948f17474e34a7fc43ed030f7c1563f1babddf6340c82e0e54a8c5`,
+     ISVPRODID `2`, ATTRIBUTES under mask
+     `fbffffffffffffff0000000000000000` equal to
+     `11000000000000000000000000000000`, MISCSELECT `0`, and ISVSVN at least
+     `4`.
+  3. QE `report_data[0:32]` equals `SHA256(attestation_key || qe_auth_data)`
+     and `report_data[32:64]` is zero.
+  4. The quote signature over the quote header and TD report body (including
+     the v5 body descriptor) verifies under the attestation key.
+  5. The TD is not a debug TD (`TDATTRIBUTES` bit 0 clear) and
+     `SEAMATTRIBUTES` is zero.
+  6. Nothing other than zero padding follows the signature data.
+
+  The EHBP key binding MUST be checked against the `report_data` of the
+  DCAP-verified quote. Measurement pins (MRTD, RTMR0-3) MUST fail unless the
+  quote is DCAP-verified. Verifiers MUST fail closed by default when a quote
+  is checked and DCAP verification fails; an explicit opt-out MAY record the
+  failure as an advisory check. TCB level (Intel PCS TCB Info / FMSPC), QE
+  Identity TCB levels beyond the ISVSVN floor, and PCK CRL revocation are not
+  evaluated offline and MUST be reported as `tcb_status: "not_evaluated"`. The
+  Go and JavaScript verifiers MUST agree on the shared vector manifest
+  `verify/internal/tee/testdata/dcap/vectors.json`.

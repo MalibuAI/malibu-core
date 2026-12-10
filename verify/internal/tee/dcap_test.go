@@ -3,8 +3,10 @@ package tee
 import (
 	"bytes"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"os"
 	"strings"
 	"testing"
@@ -97,15 +99,19 @@ func TestVerifyDCAPQuoteRejectsExpiredChainAndForeignRoot(t *testing.T) {
 	// Trust comes only from the pinned root: a chain missing the intermediate
 	// CA cannot reach it, whatever root copy the quote embeds.
 	q := parseOrFail(t, raw)
+	root, err := pinnedIntelRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
 	pems := bytes.SplitAfter(q.pckChainPEM, []byte("-----END CERTIFICATE-----\n"))
 	leafAndRoot := append(append([]byte(nil), pems[0]...), pems[2]...)
-	if _, err := verifyPCKChain(leafAndRoot, dcapTestNow); err == nil {
+	if _, err := verifyPCKChain(leafAndRoot, root, dcapTestNow); err == nil {
 		t.Fatal("chain without intermediate CA verified")
 	}
-	if _, err := verifyPCKChain(pems[0], dcapTestNow); err == nil {
+	if _, err := verifyPCKChain(pems[0], root, dcapTestNow); err == nil {
 		t.Fatal("leaf-only chain verified")
 	}
-	if _, err := verifyPCKChain(q.pckChainPEM, dcapTestNow); err != nil {
+	if _, err := verifyPCKChain(q.pckChainPEM, root, dcapTestNow); err != nil {
 		t.Fatalf("intact chain rejected: %v", err)
 	}
 }
@@ -163,11 +169,10 @@ func TestVerifyReportsDCAPAndMeasurementPins(t *testing.T) {
 	m := dcap.Measurements
 
 	res := Verify([]byte("keys"), bundle, VerifyOptions{
-		RequireAttested:       true,
-		RequireQuoteSignature: true,
-		ExpectedMRTD:          m.MRTD,
-		ExpectedRTMR:          [4]string{m.RTMR0, "", m.RTMR2, strings.ToUpper(m.RTMR3)},
-		Now:                   dcapTestNow,
+		RequireAttested: true,
+		ExpectedMRTD:    m.MRTD,
+		ExpectedRTMR:    [4]string{m.RTMR0, "", m.RTMR2, strings.ToUpper(m.RTMR3)},
+		Now:             dcapTestNow,
 	})
 	if !res.QuoteSignatureVerified || res.TDXMeasurements == nil || res.TCBStatus != TCBStatusNotEvaluated {
 		t.Fatalf("expected DCAP-verified result, got %+v", res)
@@ -183,7 +188,7 @@ func TestVerifyReportsDCAPAndMeasurementPins(t *testing.T) {
 
 	// Wrong pin fails.
 	wrong := strings.Repeat("00", tdxMeasurementSize)
-	res = Verify([]byte("keys"), bundle, VerifyOptions{RequireQuoteSignature: true, ExpectedRTMR: [4]string{"", wrong}, Now: dcapTestNow})
+	res = Verify([]byte("keys"), bundle, VerifyOptions{ExpectedRTMR: [4]string{"", wrong}, Now: dcapTestNow})
 	if c, _ := checkByName(res, "expected_rtmr1"); c.Passed {
 		t.Fatal("wrong RTMR1 pin passed")
 	}
@@ -207,7 +212,7 @@ func TestVerifyRequireQuoteSignatureRejectsUnsignedQuote(t *testing.T) {
 		Attested:        true,
 		QuoteHex:        makeSyntheticTDXQuoteHex(4, tdxTeeTypeTDX, 0, tdxV5BodySizeTD10, rd),
 	}
-	res := Verify(keys, bundle, VerifyOptions{RequireAttested: true, RequireRAMOnlyKey: true, RequireQuoteSignature: true})
+	res := Verify(keys, bundle, VerifyOptions{RequireAttested: true, RequireRAMOnlyKey: true})
 	if res.Valid || res.QuoteSignatureVerified {
 		t.Fatalf("unsigned synthetic quote must fail when signature is required: %+v", res)
 	}
@@ -216,9 +221,89 @@ func TestVerifyRequireQuoteSignatureRejectsUnsignedQuote(t *testing.T) {
 	if c, _ := checkByName(res, "expected_mrtd"); c.Passed || res.Valid {
 		t.Fatalf("MRTD pin passed on unverified quote: %+v", res)
 	}
-	// Without the signature requirement the structural binding still verifies.
-	res = Verify(keys, bundle, VerifyOptions{RequireAttested: true, RequireRAMOnlyKey: true})
+	// With AllowUnsignedQuote the structural binding still verifies, and the
+	// failed DCAP check is recorded as advisory.
+	res = Verify(keys, bundle, VerifyOptions{RequireAttested: true, RequireRAMOnlyKey: true, AllowUnsignedQuote: true})
+	if c, _ := checkByName(res, "tdx_quote_dcap_signature"); c.Passed || !c.Advisory {
+		t.Fatalf("DCAP check should be advisory: %+v", c)
+	}
 	if !res.Valid || res.QuoteSignatureVerified {
 		t.Fatalf("structural-only verification changed: %+v", res)
+	}
+}
+
+type dcapVector struct {
+	File         string `json:"file"`
+	Root         string `json:"root"`
+	TrimToSigned bool   `json:"trim_to_signed"`
+	Valid        bool   `json:"valid"`
+	Version      int    `json:"version"`
+	Error        string `json:"error"`
+}
+
+// TestDCAPSharedVectors runs testdata/dcap/vectors.json, which the JS verifier
+// in MalibuAI/malibu also runs, so both verifiers enforce one policy.
+func TestDCAPSharedVectors(t *testing.T) {
+	data, err := os.ReadFile("testdata/dcap/vectors.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var manifest struct {
+		Now     time.Time    `json:"now"`
+		Vectors []dcapVector `json:"vectors"`
+	}
+	if err := json.Unmarshal(data, &manifest); err != nil {
+		t.Fatal(err)
+	}
+	intelRoot, err := pinnedIntelRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	synthDER, err := os.ReadFile("testdata/dcap/synthetic/test_root.der")
+	if err != nil {
+		t.Fatal(err)
+	}
+	synthRoot, err := x509.ParseCertificate(synthDER)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range manifest.Vectors {
+		name := v.File + "@" + v.Root
+		var raw []byte
+		if v.TrimToSigned {
+			raw = loadQuote(t, v.File)
+		} else if raw, err = os.ReadFile("testdata/dcap/" + v.File); err != nil {
+			t.Fatal(err)
+		}
+		root := intelRoot
+		if v.Root == "synthetic" {
+			root = synthRoot
+		}
+		res, err := verifyDCAPQuoteWithRoot(raw, root, manifest.Now)
+		if v.Valid {
+			if err != nil {
+				t.Errorf("%s: want valid, got %v", name, err)
+			} else if res.QuoteVersion != v.Version {
+				t.Errorf("%s: version %d, want %d", name, res.QuoteVersion, v.Version)
+			}
+			continue
+		}
+		if got := DCAPErrorCode(err); got != v.Error {
+			t.Errorf("%s: error code %q (%v), want %q", name, got, err, v.Error)
+		}
+	}
+}
+
+func TestVerifyDCAPQuoteReportsTDPolicyFields(t *testing.T) {
+	res, err := VerifyDCAPQuote(loadQuote(t, "tdx_v5_quote.dat"), dcapTestNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := res.Measurements
+	if m.TDAttributes != "0000001000000000" || len(m.XFAM) != 16 || len(m.MRConfigID) != tdxMeasurementHexLen || len(m.MROwner) != tdxMeasurementHexLen {
+		t.Fatalf("unexpected TD policy fields %+v", m)
+	}
+	if m.MRTD != "7348651a34b2d2d3462822e3a750ec6110125f36757c78480bbfc69cc0d21fb001a1ced3ee19747dda8f750c3bc8f876" {
+		t.Fatalf("unexpected MRTD %s", m.MRTD)
 	}
 }

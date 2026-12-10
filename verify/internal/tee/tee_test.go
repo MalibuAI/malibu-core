@@ -62,6 +62,7 @@ func TestVerifyValidTDXv4AndV5WithConfinement(t *testing.T) {
 		}
 
 		res := Verify(keys, bundle, VerifyOptions{
+			AllowUnsignedQuote:      true, // synthetic quotes carry no Intel DCAP signature
 			ExpectedConfinementHash: hex.EncodeToString(confSum[:]),
 			RequireAttested:         true,
 			RequireRAMOnlyKey:       true,
@@ -73,7 +74,7 @@ func TestVerifyValidTDXv4AndV5WithConfinement(t *testing.T) {
 			t.Fatalf("QuoteVersion = %d, want %d", res.QuoteVersion, tc.ver)
 		}
 		if res.QuoteSignatureVerified {
-			t.Fatalf("QuoteSignatureVerified must be false until DCAP PCK verification is implemented")
+			t.Fatalf("synthetic unsigned quote must not report QuoteSignatureVerified")
 		}
 	}
 }
@@ -162,6 +163,7 @@ func TestFetchAndVerifyBlocksRedirectsAndCleartextRemote(t *testing.T) {
 	defer srv.Close()
 
 	res, err := FetchAndVerify(context.Background(), srv.Client(), srv.URL, VerifyOptions{
+		AllowUnsignedQuote:      true, // synthetic quotes carry no Intel DCAP signature
 		ExpectedConfinementHash: hex.EncodeToString(confSum[:]),
 		RequireAttested:         true,
 		RequireRAMOnlyKey:       true,
@@ -198,6 +200,7 @@ func TestVerifyPinsModelWeightRootHashAndBinaryZDRProof(t *testing.T) {
 	}
 
 	okRes := Verify(keys, bundle, VerifyOptions{
+		AllowUnsignedQuote:      true, // synthetic quotes carry no Intel DCAP signature
 		ExpectedWeightRootHash:  hex.EncodeToString(weightSum[:]),
 		ExpectedBinaryProofHash: hex.EncodeToString(proofSum[:]),
 		RequireAttested:         true,
@@ -208,6 +211,7 @@ func TestVerifyPinsModelWeightRootHashAndBinaryZDRProof(t *testing.T) {
 	}
 
 	badWeightRes := Verify(keys, bundle, VerifyOptions{
+		AllowUnsignedQuote:     true, // synthetic quotes carry no Intel DCAP signature
 		ExpectedWeightRootHash: "0000000000000000000000000000000000000000000000000000000000000000",
 		RequireAttested:        true,
 	})
@@ -216,6 +220,7 @@ func TestVerifyPinsModelWeightRootHashAndBinaryZDRProof(t *testing.T) {
 	}
 
 	badProofRes := Verify(keys, bundle, VerifyOptions{
+		AllowUnsignedQuote:      true, // synthetic quotes carry no Intel DCAP signature
 		ExpectedBinaryProofHash: "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
 		RequireAttested:         true,
 	})

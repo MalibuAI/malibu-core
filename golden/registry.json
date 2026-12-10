@@ -253,7 +253,6 @@
         "POST /v1/balance/deposit-tx",
         "GET /internal/prepaid/key-budgets",
         "PUT /internal/prepaid/key-budgets/{key_id}",
-        "POST /internal/prepaid/key-budgets/{key_id}/inherit",
         "GET /v1/affiliate/me",
         "POST /v1/affiliate/click",
         "POST /v1/affiliate/attribute",

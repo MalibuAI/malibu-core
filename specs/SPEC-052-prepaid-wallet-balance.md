@@ -131,20 +131,18 @@ budget; a key that takes over a request started without a key counts its open
 holds but not its settled charges. A reset counts spend from then on: charges
 settled before it do not count again, while holds still open at the reset and
 anything added later do. Removing a budget removes the
-limit and keeps the spend. When a key is rotated its replacement MUST take the
-old key's budget, spend and requests, so later holds and charges of those
-requests count toward it. A key without a budget is not limited.
+limit and keeps the spend. A key without a budget is not limited. A budget
+belongs to one key id: until the coordinator can carry a budget, spend and
+requests to a rotated key's replacement, the gateway MUST NOT rotate a key that
+has a budget.
 
 The gateway reaches budgets through the coordinator's internal routes
 `GET /internal/prepaid/key-budgets`, `PUT /internal/prepaid/key-budgets/{key_id}`
 (`{"budget_credits": integer or null, "reset_spent": bool}`, or
-`{"reset_spent": true}` to reset and keep the budget) and
-`POST /internal/prepaid/key-budgets/{key_id}/inherit` (`{"from_key_id": ...}`;
-repeating it changes nothing). It MUST pass the calling key with each prepaid
+`{"reset_spent": true}` to reset and keep the budget). It MUST pass the calling key with each prepaid
 admission in the `X-MacProvider-Internal-Allowance-Key-ID` header and with each
 routed admission as `key_id`, MUST change or list budgets only for keys of the
-calling account, and MUST call inherit when it rotates a key, retrying until
-it succeeds. The gateway MUST deploy after the coordinator and the coordinator
+calling account. The gateway MUST deploy after the coordinator and the coordinator
 MUST NOT roll back past this requirement while the gateway sends `key_id`,
 because routed admission decodes its body strictly; an older coordinator
 ignores the header, so budgets are not enforced on it.

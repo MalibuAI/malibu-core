@@ -19,7 +19,7 @@ func (h *harness) putBudget(account, key, body string) *httptest.ResponseRecorde
 
 // SPEC-052-R006: the gateway sets, reads, resets and clears a key budget; a
 // body without budget_credits, a negative or fractional budget, and an
-// invalid key id are refused; a rotated key's replacement inherits it.
+// invalid key id are refused.
 func TestKeyBudgetEndpoints(t *testing.T) {
 	h := newHarness(t)
 	if rec := h.putBudget("acct", "key_1", `{"budget_credits":2500000}`); rec.Code != http.StatusOK ||
@@ -54,22 +54,6 @@ func TestKeyBudgetEndpoints(t *testing.T) {
 	}
 	if rec := h.putBudget("acct", "bad%20key", `{"budget_credits":1}`); rec.Code != http.StatusBadRequest {
 		t.Fatalf("invalid key id: %d %s", rec.Code, rec.Body)
-	}
-	inherit := func(to, body string) *httptest.ResponseRecorder {
-		req := httptest.NewRequest(http.MethodPost, Prefix+"key-budgets/"+to+"/inherit", strings.NewReader(body))
-		req.Header.Set("Authorization", "Bearer "+testToken)
-		req.Header.Set(AccountIDHeader, "acct")
-		rec := httptest.NewRecorder()
-		h.service.ServeHTTP(rec, req)
-		return rec
-	}
-	if rec := inherit("key_2", `{"from_key_id":"key_1"}`); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"budget_credits":2500000`) {
-		t.Fatalf("inherit: %d %s", rec.Code, rec.Body)
-	}
-	for _, bad := range []string{`{"from_key_id":"key_2"}`, `{"from_key_id":"bad key"}`, `{"from":"key_1"}`, `not json`} {
-		if rec := inherit("key_2", bad); rec.Code != http.StatusBadRequest {
-			t.Fatalf("inherit body %s: %d %s", bad, rec.Code, rec.Body)
-		}
 	}
 	if rec := h.putBudget("acct", "key_1", `{"budget_credits":null}`); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"budget_credits":null`) {
 		t.Fatalf("clear: %d %s", rec.Code, rec.Body)

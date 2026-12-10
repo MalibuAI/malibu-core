@@ -51,6 +51,7 @@
         "gateway.sqlite:oauth_handoffs",
         "gateway.sqlite:accounts",
         "gateway.sqlite:api_keys",
+        "gateway.sqlite:account_identities",
         "gateway.sqlite:api_key_events",
         "gateway.sqlite:wallet_auth_challenges",
         "gateway.sqlite:wallet_session_challenges",
@@ -68,7 +69,9 @@
         "gateway/internal/router/wallet_sessions.go",
         "gateway/internal/router/cors.go",
         "gateway/internal/storage/wallet_login.go",
-        "gateway/internal/storage/sqlite/wallet_login.go"
+        "gateway/internal/storage/sqlite/wallet_login.go",
+        "gateway/internal/storage/sqlite/instant_signup.go",
+        "gateway/internal/storage/email.go"
       ],
       "formal_spec": "golden/specs/buyer-auth.spec.json",
       "broken_config": "golden/specs/buyer-auth.broken.json",

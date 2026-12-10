@@ -3,7 +3,7 @@
   "paths": {
     "buyer-auth": {
       "spec_file": "golden/specs/buyer-auth.spec.json",
-      "spec_sha256": "4f7eb67dba477e7967ec69940af5a824e5abcdd66e28d4f0e922b1975d4cb360",
+      "spec_sha256": "a34c3787f269a6b5ac52a6792896ea50629188d3f4b00447cf5e77cc42f6fbce",
       "broken_config": "golden/specs/buyer-auth.broken.json",
       "broken_sha256": "ef255780de884b7700458cba5be4fe0e70b0db9f7b2d85d03c98223b916e05f8",
       "modeled_files": [
@@ -18,7 +18,9 @@
         "gateway/internal/router/wallet_sessions.go",
         "gateway/internal/router/cors.go",
         "gateway/internal/storage/wallet_login.go",
-        "gateway/internal/storage/sqlite/wallet_login.go"
+        "gateway/internal/storage/sqlite/wallet_login.go",
+        "gateway/internal/storage/sqlite/instant_signup.go",
+        "gateway/internal/storage/email.go"
       ]
     },
     "provider-onboarding": {

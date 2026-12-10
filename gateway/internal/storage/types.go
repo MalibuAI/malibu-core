@@ -665,10 +665,12 @@ type CapacityTier struct {
 }
 
 type KillSwitchState struct {
-	DemoOnly     bool      `json:"demo_only"`
-	AllPublicAPI bool      `json:"all_public_api"`
-	Version      int64     `json:"version"`
-	UpdatedAt    time.Time `json:"updated_at"`
+	DemoOnly     bool `json:"demo_only"`
+	AllPublicAPI bool `json:"all_public_api"`
+	// InstantSignupOff closes SPEC-006-R031 instant signup.
+	InstantSignupOff bool      `json:"instant_signup_off"`
+	Version          int64     `json:"version"`
+	UpdatedAt        time.Time `json:"updated_at"`
 }
 
 type ExplorerBuyerQuery struct {

@@ -367,8 +367,23 @@ type QuotasConfig struct {
 	AccountRequestRatePerSecond int   `yaml:"account_request_rate_per_second"`
 	DemoConcurrency             int   `yaml:"demo_concurrency"`
 	SignupAccountsPerIPPerDay   int   `yaml:"signup_accounts_per_ip_per_day"`
-	ReaperIntervalHours         uint  `yaml:"reaper_interval_hours"`
-	ReservationMaxAgeHours      uint  `yaml:"reservation_max_age_hours"`
+	// InstantSignupPerSubnetPerDay caps POST /v1/signup/instant accounts per
+	// IPv4 /24 or IPv6 /48 over 24h (SPEC-006-R031). The per-IP cap is the
+	// shared SignupAccountsPerIPPerDay every new account counts toward.
+	InstantSignupPerSubnetPerDay int `yaml:"instant_signup_per_subnet_per_day"`
+	// InstantSignupPerEmailPerDay caps instant-signup attempts per normalized
+	// email over 24h, whatever the outcome.
+	InstantSignupPerEmailPerDay int `yaml:"instant_signup_per_email_per_day"`
+	// InstantSignupGlobalPerDay caps instant-signup attempts across all
+	// clients over 24h.
+	InstantSignupGlobalPerDay int `yaml:"instant_signup_global_per_day"`
+	// InstantSignupConcurrency and InstantSignupRequestRatePerSecond bound an
+	// instant-signup account (acct_inst_ id) until the coordinator reports a
+	// positive prepaid balance for it (SPEC-006-R031).
+	InstantSignupConcurrency          int  `yaml:"instant_signup_concurrency"`
+	InstantSignupRequestRatePerSecond int  `yaml:"instant_signup_request_rate_per_second"`
+	ReaperIntervalHours               uint `yaml:"reaper_interval_hours"`
+	ReservationMaxAgeHours            uint `yaml:"reservation_max_age_hours"`
 	// IdlessDedupeWindowSeconds bounds how long after attempt 1's terminal
 	// an identical, id-less re-send is treated as a retry of that attempt
 	// (issue #762). 0 DISABLES id-less dedupe entirely — the operator kill
@@ -432,6 +447,8 @@ func (l LimitsConfig) MaxOutputTokensForModel(model string) int64 {
 type KillSwitchConfig struct {
 	DemoOnly     bool `yaml:"demo_only"`
 	AllPublicAPI bool `yaml:"all_public_api"`
+	// InstantSignupOff closes SPEC-006-R031 POST /v1/signup/instant at runtime.
+	InstantSignupOff bool `yaml:"instant_signup_off"`
 }
 
 type CapacityConfig struct {
@@ -572,6 +589,16 @@ type FeaturesConfig struct {
 	PrivacyClass             PrivacyClassConfig       `yaml:"privacy_class"`
 	TrustedPools             TrustedPoolsConfig       `yaml:"trusted_pools"`
 	EHBP                     EHBPConfig               `yaml:"ehbp"`
+	InstantSignup            InstantSignupConfig      `yaml:"instant_signup"`
+}
+
+// InstantSignupConfig configures SPEC-006-R031 POST /v1/signup/instant, the
+// browserless agent signup. Enabled by default. DefaultModel, when set, is
+// returned to the agent as the model to configure; empty omits the field.
+type InstantSignupConfig struct {
+	Enabled      bool   `yaml:"enabled"`
+	DefaultModel string `yaml:"default_model"`
+	ConsoleURL   string `yaml:"console_url"`
 }
 
 // EHBPConfig configures End-to-End Encrypted Inference via EHBP (HPKE HTTP Body Encryption).
@@ -705,13 +732,18 @@ func Default() Config {
 			// account_concurrency, wholesale_account_concurrency,
 			// account_request_rate_per_second, or demo_concurrency
 			// in gateway.yaml.
-			AccountConcurrency:          4,
-			WholesaleAccountConcurrency: 0,
-			AccountRequestRatePerSecond: 30,
-			DemoConcurrency:             2,
-			SignupAccountsPerIPPerDay:   3,
-			ReaperIntervalHours:         1,
-			ReservationMaxAgeHours:      24,
+			AccountConcurrency:                4,
+			WholesaleAccountConcurrency:       0,
+			AccountRequestRatePerSecond:       30,
+			DemoConcurrency:                   2,
+			SignupAccountsPerIPPerDay:         3,
+			InstantSignupPerSubnetPerDay:      10,
+			InstantSignupPerEmailPerDay:       3,
+			InstantSignupGlobalPerDay:         1000,
+			InstantSignupConcurrency:          2,
+			InstantSignupRequestRatePerSecond: 2,
+			ReaperIntervalHours:               1,
+			ReservationMaxAgeHours:            24,
 			// #762: 60s covers the SDK/OpenRouter retry ladder (which
 			// re-sends within seconds) without turning the gateway into a
 			// general response cache. Longer windows widen the only real
@@ -790,6 +822,9 @@ func Default() Config {
 		}, PrivacyClass: PrivacyClassConfig{Enabled: true}, EHBP: EHBPConfig{
 			Enabled:         true,
 			MaxRequestBytes: 4 << 20,
+		}, InstantSignup: InstantSignupConfig{
+			Enabled:    true,
+			ConsoleURL: "https://malibu.tech/console",
 		}},
 		RouterBackend: RouterBackendConfig{
 			Enabled:                 false,
@@ -1079,6 +1114,16 @@ func (c Config) Validate() error {
 	}
 	if c.Quotas.DemoConcurrency <= 0 {
 		return fmt.Errorf("quotas.demo_concurrency must be positive")
+	}
+	if c.Quotas.InstantSignupPerSubnetPerDay <= 0 || c.Quotas.InstantSignupPerEmailPerDay <= 0 || c.Quotas.InstantSignupGlobalPerDay <= 0 ||
+		c.Quotas.InstantSignupConcurrency <= 0 || c.Quotas.InstantSignupRequestRatePerSecond <= 0 {
+		return fmt.Errorf("quotas.instant_signup_* must be positive")
+	}
+	if u := strings.TrimSpace(c.Features.InstantSignup.ConsoleURL); u != "" {
+		parsed, err := url.Parse(u)
+		if err != nil || parsed.Scheme != "https" || parsed.Host == "" || parsed.User != nil {
+			return fmt.Errorf("features.instant_signup.console_url must be an absolute https URL")
+		}
 	}
 	if c.Quotas.WholesaleAccountConcurrency < 0 {
 		return fmt.Errorf("quotas.wholesale_account_concurrency must be >= 0")

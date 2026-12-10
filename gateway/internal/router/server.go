@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/augstar/macprovider-gateway/internal/auth"
@@ -36,8 +37,12 @@ type Server struct {
 	cfg config.Config
 	// buyerHold is the in-memory rollout buyer hold (SPEC-006-R027).
 	buyerHold buyerHoldState
-	cfgPath   string
-	store     Store
+	// instantFunding caches, per SPEC-006-R031 account, the last
+	// instant-funded answer (instantFundingEntry) until it expires.
+	instantFunding       sync.Map
+	instantFundingWrites atomic.Uint64
+	cfgPath              string
+	store                Store
 	// readOnlyStore, when non-nil, backs GET-only handlers (explorer +
 	// /v1/usage). M2-4 / PERF-4: the primary `store` is capped at
 	// MaxOpenConns=1 to serialize BEGIN IMMEDIATE writes; a slow explorer
@@ -282,6 +287,7 @@ func (s *Server) loadRuntimeKillSwitch(ctx context.Context) {
 	}
 	s.cfg.KillSwitch.DemoOnly = state.DemoOnly
 	s.cfg.KillSwitch.AllPublicAPI = state.AllPublicAPI
+	s.cfg.KillSwitch.InstantSignupOff = state.InstantSignupOff
 }
 
 func (s *Server) Handler() http.Handler {
@@ -296,6 +302,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("/v1/auth/wallet/verify", s.withCORS(http.MethodPost, http.HandlerFunc(s.handleWalletAuthVerify)))
 	mux.HandleFunc("/auth/api-keys", s.handleAPIKeys)
 	mux.HandleFunc("/auth/api-keys/", s.handleAPIKeyAction)
+	mux.HandleFunc("/v1/signup/instant", s.handleInstantSignup)
 	if s.cfg.Auth.WalletSessions.Enabled {
 		mux.Handle("/auth/wallet-sessions/challenges", s.withCORSMethods([]string{http.MethodPost}, http.HandlerFunc(s.handleWalletSessionChallenges)))
 		mux.Handle("/auth/wallet-sessions", s.withCORSMethods([]string{http.MethodGet, http.MethodPost}, http.HandlerFunc(s.handleWalletSessions)))
@@ -1467,7 +1474,7 @@ func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {
 			"daily_tokens_remaining": remaining, "daily_tokens_limit": limit,
 			"resets_at":               time.Unix(reset, 0).UTC().Format(time.RFC3339),
 			"concurrency_limit":       s.concurrencyLimitForAccount(validation.AccountID),
-			"request_rate_per_second": s.cfg.Quotas.AccountRequestRatePerSecond,
+			"request_rate_per_second": s.chatStartRateForAccount(validation.AccountID),
 		},
 		"settlement_disclosure": makeVerifiedModelSettlementDisclosure(s.cfg.Features.ResponsesAPIEnabled, s.cfg.Features.AnthropicMessagesEnabled),
 		"capacity":              map[string]any{"tier": tier.Tier},
@@ -2357,6 +2364,8 @@ var gatewayPermanentCodes = map[string]bool{
 	"oauth_callback_not_allowed": true, "oauth_action_unknown": true,
 	"oauth_return_to_not_allowed": true, "oauth_state_invalid": true,
 	"oauth_scope_forbidden": true, "invalid_handoff": true, "api_key_not_found": true,
+	// SPEC-006-R031 instant signup refusals.
+	"invalid_email": true, "invalid_agent": true, "email_not_accepted": true, "email_sign_in_required": true, "instant_signup_disabled": true,
 	"invalid_request_body": true, "request_too_large": true, "invalid_request": true, "invalid_tools": true,
 	"ehbp_disabled": true, "invalid_ehbp_encapsulated_key": true, "invalid_ehbp_family": true,
 	"privacy_mode_ehbp_unsupported": true, "ehbp_pool_unsupported": true,

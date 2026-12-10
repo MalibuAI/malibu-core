@@ -5,10 +5,12 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"errors"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/augstar/macprovider-gateway/internal/auth"
 	"github.com/augstar/macprovider-gateway/internal/storage"
@@ -259,7 +261,109 @@ func (s *Server) dailyQuotaForAccount(ctx context.Context, accountID string) int
 	return limit
 }
 
+// isInstantSignupAccount reports a SPEC-006-R031 instant-signup account. The
+// class is carried in the immutable account id, so every dispatch path
+// (bearer, wallet session, EHBP, relay-blind) knows it without a lookup and it
+// survives restarts and replicas.
+func isInstantSignupAccount(accountID string) bool {
+	return strings.HasPrefix(accountID, instantSignupAccountPrefix+"_")
+}
+
+// instantFundedMarker is the allowance row written only when the
+// coordinator reports a positive prepaid balance for an instant-signup
+// account, and cleared when a balance read reports none. Unlike the
+// optimistic prepaid marker (which a deposit intent or an unverified payment
+// header sets so routing can reach the coordinator), it is evidence of money.
+const instantFundedMarker = "instant_funded"
+
+const (
+	instantFundedPositiveTTL = 60 * time.Second
+	instantFundedNegativeTTL = 15 * time.Second
+	instantFundedErrorTTL    = 3 * time.Second
+	instantFundingSweepEvery = 1024
+)
+
+type instantFundingEntry struct {
+	funded bool
+	until  time.Time
+}
+
+// isInstantSignupBounded reports an instant-signup account without a
+// confirmed spendable balance. The answer is cached per account in its own
+// map (60s funded, 15s unfunded); a failed lookup counts as unfunded and is
+// not cached.
+func (s *Server) isInstantSignupBounded(accountID string) bool {
+	if !isInstantSignupAccount(accountID) {
+		return false
+	}
+	now := s.now()
+	if v, ok := s.instantFunding.Load(accountID); ok {
+		if e := v.(instantFundingEntry); now.Before(e.until) {
+			return !e.funded
+		}
+	}
+	store, ok := s.readStore().(allowanceStore)
+	if !ok {
+		return true
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+	defer cancel()
+	funded, err := store.AllowanceDayActive(ctx, accountID, instantFundedMarker)
+	if err != nil {
+		// Bounded, and briefly, so an outage does not add a lookup to every
+		// admission.
+		s.instantFunding.Store(accountID, instantFundingEntry{until: now.Add(instantFundedErrorTTL)})
+		return true
+	}
+	s.cacheInstantFunding(accountID, funded, now)
+	return !funded
+}
+
+func (s *Server) cacheInstantFunding(accountID string, funded bool, now time.Time) {
+	ttl := instantFundedNegativeTTL
+	if funded {
+		ttl = instantFundedPositiveTTL
+	}
+	s.instantFunding.Store(accountID, instantFundingEntry{funded: funded, until: now.Add(ttl)})
+	if s.instantFundingWrites.Add(1)%instantFundingSweepEvery == 0 {
+		s.instantFunding.Range(func(k, v any) bool {
+			if !now.Before(v.(instantFundingEntry).until) {
+				s.instantFunding.Delete(k)
+			}
+			return true
+		})
+	}
+}
+
+// noteInstantFunding records a coordinator balance answer for an
+// instant-signup account.
+func (s *Server) noteInstantFunding(accountID string, positive bool) {
+	if !isInstantSignupAccount(accountID) {
+		return
+	}
+	// Written straight to the store: the shared one-slot allowance cache could
+	// otherwise skip the write on a replica that saw this marker earlier.
+	if store, ok := s.store.(allowanceStore); ok {
+		if err := store.NoteAllowanceDay(context.Background(), accountID, instantFundedMarker, positive, s.now()); err != nil {
+			slog.Warn("instant funding record failed", "account_id", accountID, "error", err)
+			return
+		}
+	}
+	s.cacheInstantFunding(accountID, positive, s.now())
+}
+
+// chatStartRateForAccount is the per-account request-rate limit.
+func (s *Server) chatStartRateForAccount(accountID string) int {
+	if s.isInstantSignupBounded(accountID) {
+		return min(s.cfg.Quotas.InstantSignupRequestRatePerSecond, s.cfg.Quotas.AccountRequestRatePerSecond)
+	}
+	return s.cfg.Quotas.AccountRequestRatePerSecond
+}
+
 func (s *Server) concurrencyLimitForAccount(accountID string) int {
+	if s.isInstantSignupBounded(accountID) {
+		return min(s.cfg.Quotas.InstantSignupConcurrency, s.cfg.Quotas.AccountConcurrency)
+	}
 	if s.isWholesaleAccount(accountID) && s.cfg.Quotas.WholesaleAccountConcurrency > 0 {
 		return s.cfg.Quotas.WholesaleAccountConcurrency
 	}

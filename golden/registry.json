@@ -38,6 +38,7 @@
         "GET /auth/github/callback",
         "POST /auth/handoff/exchange",
         "POST /auth/demo-session",
+        "POST /v1/signup/instant",
         "POST /auth/api-keys",
         "POST /auth/api-keys/{key_id}/revoke",
         "POST /auth/wallet-sessions/challenges",
@@ -51,6 +52,7 @@
         "gateway.sqlite:oauth_handoffs",
         "gateway.sqlite:accounts",
         "gateway.sqlite:api_keys",
+        "gateway.sqlite:account_identities",
         "gateway.sqlite:api_key_events",
         "gateway.sqlite:wallet_auth_challenges",
         "gateway.sqlite:wallet_session_challenges",
@@ -68,7 +70,11 @@
         "gateway/internal/router/wallet_sessions.go",
         "gateway/internal/router/cors.go",
         "gateway/internal/storage/wallet_login.go",
-        "gateway/internal/storage/sqlite/wallet_login.go"
+        "gateway/internal/storage/sqlite/wallet_login.go",
+        "gateway/internal/router/instant_signup.go",
+        "gateway/internal/router/instant_signup_blocklist.go",
+        "gateway/internal/storage/sqlite/instant_signup.go",
+        "gateway/internal/storage/email.go"
       ],
       "formal_spec": "golden/specs/buyer-auth.spec.json",
       "broken_config": "golden/specs/buyer-auth.broken.json",
@@ -96,7 +102,8 @@
         "gateway/internal/storage/sqlite/wallet_login_test.go",
         "gateway/internal/auth/golden_fuzz_test.go",
         "gateway/internal/auth/wallet_login_test.go",
-        "gateway/internal/router/wallet_auth_test.go"
+        "gateway/internal/router/wallet_auth_test.go",
+        "gateway/internal/router/instant_signup_test.go"
       ],
       "adrs": ["ADR-001", "ADR-002", "ADR-003", "ADR-004"]
     },

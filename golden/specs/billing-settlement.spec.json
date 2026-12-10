@@ -1,8 +1,8 @@
 {
   "id": "billing-settlement",
   "name": "Prepaid Balance, Fleet/Routed Split Holds, Direct Deposits, Verified Loopback Settlement & Affiliate Commission Conservation",
-  "spec_version": "1.6.0",
-  "description": "Models prepaid Base USDC confirmation (x402 EIP-3009 and direct ERC-20 deposit intents) and dual-RPC Tron TRC-20 USDT watch-only BIP-44 deposits, isolated promo credits spent strictly before paid credits across independent fleet and routed hold dimensions, coordinator-verified NVIDIA llamacpp_loopback settlement gated on confirmed funding and bound Ed25519 receipts, affiliate commission accrual/maturation/conversion strictly gated on paid credit spend, and strict conservation invariants.",
+  "spec_version": "1.6.1",
+  "description": "Models prepaid Base USDC confirmation (x402 EIP-3009 and direct ERC-20 deposit intents) and dual-RPC Tron TRC-20 USDT watch-only BIP-44 deposits, isolated promo credits spent strictly before paid credits across independent fleet and routed hold dimensions, coordinator-verified NVIDIA llamacpp_loopback settlement gated on confirmed funding and bound Ed25519 receipts, affiliate commission accrual/maturation/conversion strictly gated on paid credit spend, and strict conservation invariants. The gateway-side SPEC-006-R031 instant_funded allowance marker is an admission hint written only from coordinator balance answers that show spendable credit; it moves no credit and is outside this ledger model.",
   "db_state_mapping": {
     "payment_status": "billing.sqlite:prepaid_payments.status (none | pending | credited | expired; includes idempotent Base USDC and Tron TRC-20 tx credits)",
     "deposit_intent_status": "billing.sqlite:prepaid_deposit_intents.status (none | open | claimed | expired) and prepaid_tron_deposit_addresses (watch-only BIP-44 address assignment)",

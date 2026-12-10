@@ -1,7 +1,9 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.101 (2026-12-07, Router Backend Phase B: per-model overrides, Apple Silicon spillover, and demo-session cookie binding)
+**Version:** 0.9.102 (2026-12-10, Browserless instant signup for coding agents)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.33, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.102 (2026-12-10):** Add `SPEC-006-R031`, browserless instant signup. `POST /v1/signup/instant` takes an email and an agent name and returns a free-tier account's first API key. The email is not verified, is never linked to another sign-in method, and an email whose canonical form any identity already carries gets `409` `email_sign_in_required` and no key. Each attempt spends the shared per-IP signup cap (IPv6 by /64), a per-subnet cap, a per-email cap and a network-wide daily cap. Instant accounts (`acct_inst_` ids) run under their own concurrency and request-rate bounds until funded. The kill switch gains `instant_signup_off`. New permanent codes: `invalid_email`, `invalid_agent`, `email_not_accepted`, `email_sign_in_required`, `instant_signup_disabled`.
 
 **Change log v0.9.101 (2026-12-07, Related: #2688, Related: #2682):** Amend `SPEC-006-R030` and `§6.8` for Router Backend Phase B and edge-resilient demo sessions. Adds optional per-model `router_backend.models[].{base_url, api_key, allow_spillover}` overrides, per-upstream circuit breakers isolated by endpoint URL, and opt-in Apple Silicon-first → routed spillover (`allow_spillover: true`) on gateway model-slot saturation or coordinator `503`/`429` saturation when BOTH `!priorProviderDispatch` and `X-MacProvider-Settlement-No-Prior-Dispatch == "1"` hold (refunding local reservations before routed dispatch and falling back to the original saturation response if routed billing declines). Updates `POST /auth/demo-session` to also issue a signed `HttpOnly` `mp_demo_session` session-binding cookie (`v: 2`, domain-separated HMAC, failing closed if invalid/mismatched; `/24` IPv4 and `/64` IPv6 subnet fallback without a cookie) with `Access-Control-Allow-Credentials: true` on demo-capable allowlisted origins.
 
@@ -5904,3 +5906,86 @@ later phases.
    record gateway `demand_events` with `served_path = "routed"` for the caller's
    `/v1/usage` breakdown, without storing raw prompts, outputs, or upstream host
    metadata.
+
+## SPEC-006-R031 — Browserless instant signup
+
+`POST /v1/signup/instant` lets a coding agent create a free-tier account and
+its first API key without a browser. It is on by default
+(`features.instant_signup.enabled`). The operator closes it at runtime with the
+kill switch field `instant_signup_off` (`POST /admin/kill-switch`, audited in
+`kill_switch_toggled`). It is also closed when `auth.key_hash_secret` is unset.
+Closed, it answers `503` `instant_signup_disabled`.
+
+**Request.** `Content-Type: application/json` (anything else is `415`
+`invalid_request_body`), at most 4 KiB, exactly one object with exactly two
+fields: `email` and `agent`. `agent` is one of `claude-code`, `cursor`,
+`codex`, `pi`, `opencode`, `hermes`, `other` (else `400` `invalid_agent`).
+`email` is a bare ASCII address with no display name, a local part of at most
+64 bytes and a DNS domain of at least two labels (else `400` `invalid_email`).
+Disposable-inbox domains, their subdomains, and reserved or private-use names
+are `400` `email_not_accepted`. Refused input spends no cap. The route answers
+no CORS preflight, so a web page cannot call it with a visitor's address.
+
+**Identity.** The address is stored lowercased. Its canonical form
+(`storage.CanonicalEmail`) drops a `+tag` and, for Gmail, dots, and folds
+`googlemail.com` into `gmail.com`. The account id has the prefix `acct_inst_`.
+The identity is provider `instant_email` with the canonical form as its user
+id. The email is unverified and carries no authority: no other sign-in method
+is ever linked to this account by email.
+
+**Caps.** In order, each attempt reserves a slot in: the capacity stop and the
+shared per-IP signup cap of §5.2 (`quotas.signup_accounts_per_ip_per_day`,
+default 3, which OAuth signups also count toward; for both, an IPv6 client is
+keyed by its /64); the per-subnet cap (`quotas.instant_signup_per_subnet_per_day`,
+default 10, per IPv4 /24 or IPv6 /48); the per-email cap
+(`quotas.instant_signup_per_email_per_day`, default 3, keyed by an HMAC of the
+canonical form under `auth.key_hash_secret`, never the address); and the
+network-wide cap (`quotas.instant_signup_global_per_day`, default 1000). A full
+cap is `429` `signup_rate_limited`, and later caps are then not spent. A closed
+capacity tier is `503` `capacity_signup_closed`. Slots are spent whatever the
+outcome, so testing which addresses have accounts costs the same as creating
+accounts. A third party can therefore use up an address's per-email slots for
+24 hours; that address can still sign in by GitHub or wallet.
+
+**Existing email.** When an identity of any provider carries an address whose
+canonical form equals the request's canonical form, the gateway MUST NOT create
+an account or mint a key. It answers `409` `email_sign_in_required` with a
+message that points to the console's key page and names no account, key or
+sign-in provider. The existence check reads the stored addresses in the
+candidate domains and compares canonical forms; it and the inserts run in one
+immediate SQLite transaction, so concurrent attempts for one address create at
+most one account. A `409` necessarily reveals that an address has an account;
+the caps bound how fast that can be probed.
+
+**Success.** The account (`quota_class` `default`, `concurrency_class`
+`instant_signup`), identity, signup event and API key are written in one
+transaction. The `201` response, sent `Cache-Control: no-store`, carries
+`api_key` (shown once), `key_id`, `key_prefix`, `base_url` (the public base URL
+plus `/v1`), `free_daily_tokens` (the account daily quota in force), `console_url`,
+`next_steps` (which say the key is the account's only credential: there is no
+password or email sign-in, and the Console takes it through "Paste an API
+key"), and `default_model` when `features.instant_signup.default_model` is
+set. No paid credit is granted. The audit event
+`api_key_minted_via_instant_signup` records the key id, key prefix and agent,
+never the email.
+
+**Bounds until funded.** An `acct_inst_` account runs under
+`quotas.instant_signup_concurrency` (default 2) and
+`quotas.instant_signup_request_rate_per_second` (default 2), each capped at the
+account default, on every dispatch path that admits by account: Chat
+Completions, Responses, Messages, EHBP, relay-blind and wallet sessions. The
+class is read from the account id, so it holds across restarts and replicas;
+the stored `concurrency_class` is informational. The account is funded once a
+coordinator balance answer (SPEC-052) reports spendable credit (`available` or
+promo `credit_balance` above zero) or a credited deposit; lifetime paid credits
+alone do not count. The gateway then records the shared `instant_funded`
+allowance marker and the account runs under the account defaults. A deposit
+credited in the background lifts the bounds at the account's next
+`GET /v1/balance`. A deposit intent, an
+unverified payment header or any other optimistic prepaid signal does not fund
+it. A balance read reporting none, or an allowance-only request the coordinator
+serves unfunded, clears the marker and the bounds return. When the coordinator
+refuses an allowance-only request with `402`, the gateway reads the balance and
+keeps the marker only while spendable credit remains. A failed marker
+lookup counts as unfunded for 3 seconds. Replicas cache the answer for at most 60 seconds
+(funded) or 15 seconds (unfunded). `GET /v1/usage` reports the limits in force.

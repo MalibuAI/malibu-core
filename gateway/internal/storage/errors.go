@@ -39,4 +39,7 @@ var (
 	ErrWalletSessionReplayCapacity  = errors.New("wallet session replay capacity exhausted")
 	ErrWalletSessionDispatchFence   = errors.New("wallet session dispatch fence rejected")
 	ErrRelayBlindReplay             = errors.New("relay-blind replay")
+	// ErrEmailAccountExists: SPEC-006-R031 instant signup never mints a key
+	// for an email any account already carries.
+	ErrEmailAccountExists = errors.New("an account already carries this email")
 )

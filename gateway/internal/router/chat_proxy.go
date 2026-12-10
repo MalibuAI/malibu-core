@@ -144,7 +144,7 @@ const (
 var errStreamingIdleTimeout = errors.New("streaming upstream idle timeout")
 
 func (s *Server) admitChatStart(w http.ResponseWriter, r *http.Request, accountID string) bool {
-	requestRate := s.chatStartLimits.allow(accountID, s.cfg.Quotas.AccountRequestRatePerSecond, s.now())
+	requestRate := s.chatStartLimits.allow(accountID, s.chatStartRateForAccount(accountID), s.now())
 	if requestRate.Admitted {
 		return true
 	}
@@ -1185,7 +1185,7 @@ func (s *Server) doCoordinatorChatWithRetry(upCtx context.Context, r *http.Reque
 			if err := upCtx.Err(); err != nil {
 				return resp, false, priorProviderDispatch, nil
 			}
-			retryRate := s.chatStartLimits.allow(accountID, s.cfg.Quotas.AccountRequestRatePerSecond, s.now())
+			retryRate := s.chatStartLimits.allow(accountID, s.chatStartRateForAccount(accountID), s.now())
 			if !retryRate.Admitted {
 				slog.Warn("gateway coord retry request rate limited",
 					"request_id", requestID(r),

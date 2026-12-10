@@ -4840,10 +4840,11 @@ func getKillSwitchTx(ctx context.Context, tx queryer) (storage.KillSwitchState, 
 
 func setKillSwitchTx(ctx context.Context, tx execer, state storage.KillSwitchState) error {
 	value, err := json.Marshal(struct {
-		DemoOnly     bool  `json:"demo_only"`
-		AllPublicAPI bool  `json:"all_public_api"`
-		Version      int64 `json:"version"`
-	}{DemoOnly: state.DemoOnly, AllPublicAPI: state.AllPublicAPI, Version: state.Version})
+		DemoOnly         bool  `json:"demo_only"`
+		AllPublicAPI     bool  `json:"all_public_api"`
+		InstantSignupOff bool  `json:"instant_signup_off,omitempty"`
+		Version          int64 `json:"version"`
+	}{DemoOnly: state.DemoOnly, AllPublicAPI: state.AllPublicAPI, InstantSignupOff: state.InstantSignupOff, Version: state.Version})
 	if err != nil {
 		return err
 	}

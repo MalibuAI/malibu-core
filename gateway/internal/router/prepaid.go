@@ -128,6 +128,11 @@ func (s *Server) handleBalance(w http.ResponseWriter, r *http.Request) {
 		unreachable()
 		return
 	}
+	if resp.StatusCode == http.StatusOK && hasSpendablePrepaidBalance(payload) {
+		s.noteInstantFunding(validation.AccountID, true)
+	} else if route == "balance" && resp.StatusCode == http.StatusOK {
+		s.noteInstantFunding(validation.AccountID, false)
+	}
 	if (route == "deposit-intent" || route == "deposit-tx") && resp.StatusCode/100 == 2 {
 		s.notePrepaid(r.Context(), validation.AccountID)
 	} else if hasPositivePrepaidBalance(payload) {
@@ -158,6 +163,23 @@ func hasPositivePrepaidBalance(payload []byte) bool {
 	}
 	return strings.Trim(balance.Paid, "0.") != "" ||
 		strings.Trim(balance.Available, "0.") != "" ||
+		strings.Trim(balance.CreditBalance, "0.") != "" ||
+		balance.Status == "credited"
+}
+
+// hasSpendablePrepaidBalance reports a coordinator answer showing credit the
+// account can still spend now (available or promo credit, or a deposit just
+// credited). Cumulative paid credits alone do not count.
+func hasSpendablePrepaidBalance(payload []byte) bool {
+	var balance struct {
+		Available     string `json:"available"`
+		CreditBalance string `json:"credit_balance"`
+		Status        string `json:"status"`
+	}
+	if json.Unmarshal(payload, &balance) != nil {
+		return false
+	}
+	return strings.Trim(balance.Available, "0.") != "" ||
 		strings.Trim(balance.CreditBalance, "0.") != "" ||
 		balance.Status == "credited"
 }
@@ -214,6 +236,7 @@ func (s *Server) probePrepaidBalanceAndNote(ctx context.Context, accountID strin
 	if err != nil || len(payload) > stakeProxyMaxResult {
 		return false
 	}
+	s.noteInstantFunding(accountID, hasSpendablePrepaidBalance(payload))
 	if hasPositivePrepaidBalance(payload) {
 		s.notePrepaid(ctx, accountID)
 		return true

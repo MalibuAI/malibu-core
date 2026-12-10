@@ -228,9 +228,11 @@ func (s *Store) CreditedTronDepositTxIDs(ctx context.Context, txids []string) (m
 }
 
 // RejectedTronDepositTxIDs returns the subset of raw lowercase Tron txids that
-// have already been finally rejected for accountID (dust below minimum, wrong
-// contract, REVERT, etc.) so background polling verifies each txid at most once.
-func (s *Store) RejectedTronDepositTxIDs(ctx context.Context, accountID string, txids []string) (map[string]bool, error) {
+// have already been finally rejected for accountID (wrong contract, REVERT,
+// invalid txid, or below_min_deposit under a threshold <= currentMinDepositCredits)
+// so background polling verifies each txid at most once while automatically
+// re-evaluating prior below_min_deposit txids if min_deposit_credits is lowered.
+func (s *Store) RejectedTronDepositTxIDs(ctx context.Context, accountID string, txids []string, currentMinDepositCredits int64) (map[string]bool, error) {
 	out := make(map[string]bool)
 	accountID = strings.TrimSpace(accountID)
 	if accountID == "" || len(txids) == 0 {
@@ -239,21 +241,23 @@ func (s *Store) RejectedTronDepositTxIDs(ctx context.Context, accountID string, 
 	const chunkSize = 200
 	for start := 0; start < len(txids); start += chunkSize {
 		end := min(start+chunkSize, len(txids))
-		args := make([]any, 0, 1+(end-start))
-		args = append(args, accountID)
+		args := make([]any, 0, 2+(end-start))
+		args = append(args, accountID, currentMinDepositCredits)
 		for _, id := range txids[start:end] {
 			tl := strings.ToLower(strings.TrimSpace(id))
 			if tl != "" {
 				args = append(args, tl)
 			}
 		}
-		if len(args) <= 1 {
+		if len(args) <= 2 {
 			continue
 		}
-		placeholders := strings.TrimSuffix(strings.Repeat("?,", len(args)-1), ",")
+		placeholders := strings.TrimSuffix(strings.Repeat("?,", len(args)-2), ",")
 		rows, err := s.db.QueryContext(ctx, `
 SELECT txid FROM prepaid_tron_rejected_txs
- WHERE account_id = ? AND txid IN (`+placeholders+`)`, args...)
+ WHERE account_id = ?
+   AND (reason <> 'below_min_deposit' OR min_deposit_credits <= ?)
+   AND txid IN (`+placeholders+`)`, args...)
 		if err != nil {
 			return nil, fmt.Errorf("prepaid: check rejected tron txids: %w", err)
 		}
@@ -275,12 +279,14 @@ SELECT txid FROM prepaid_tron_rejected_txs
 }
 
 // RecordRejectedTronDepositTx idempotently persists a finally rejected Tron
-// candidate txid for accountID so subsequent background ticks skip re-verifying it.
-func (s *Store) RecordRejectedTronDepositTx(ctx context.Context, accountID, txidLower, reason string, now time.Time) error {
+// candidate txid for accountID (together with the active minDepositCredits
+// threshold for below_min_deposit rejections) so subsequent background ticks
+// skip re-verifying it unless the minimum deposit threshold is lowered.
+func (s *Store) RecordRejectedTronDepositTx(ctx context.Context, accountID, txidLower, reason string, minDepositCredits int64, now time.Time) error {
 	accountID = strings.TrimSpace(accountID)
 	txidLower = strings.ToLower(strings.TrimSpace(txidLower))
 	reason = strings.TrimSpace(reason)
-	if accountID == "" || txidLower == "" {
+	if accountID == "" || txidLower == "" || minDepositCredits < 0 {
 		return ErrPrepaidInvalid
 	}
 	if reason == "" {
@@ -290,9 +296,13 @@ func (s *Store) RecordRejectedTronDepositTx(ctx context.Context, accountID, txid
 		now = time.Now().UTC()
 	}
 	_, err := s.db.ExecContext(ctx, `
-INSERT OR IGNORE INTO prepaid_tron_rejected_txs (account_id, txid, reason, rejected_at_utc)
-VALUES (?, ?, ?, ?)`,
-		accountID, txidLower, reason, now.UTC().Format(time.RFC3339Nano))
+INSERT INTO prepaid_tron_rejected_txs (account_id, txid, reason, min_deposit_credits, rejected_at_utc)
+VALUES (?, ?, ?, ?, ?)
+ON CONFLICT(account_id, txid) DO UPDATE SET
+    reason = excluded.reason,
+    min_deposit_credits = excluded.min_deposit_credits,
+    rejected_at_utc = excluded.rejected_at_utc`,
+		accountID, txidLower, reason, minDepositCredits, now.UTC().Format(time.RFC3339Nano))
 	if err != nil {
 		return fmt.Errorf("prepaid: record rejected tron txid: %w", err)
 	}

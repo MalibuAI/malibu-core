@@ -83,8 +83,8 @@ type TronDepositStore interface {
 	TouchTronDepositWatchCheck(ctx context.Context, accountID string, now time.Time) error
 	IsTronDepositCreditedToAccount(ctx context.Context, accountID, txidLower string) (bool, error)
 	CreditedTronDepositTxIDs(ctx context.Context, txids []string) (map[string]bool, error)
-	RejectedTronDepositTxIDs(ctx context.Context, accountID string, txids []string) (map[string]bool, error)
-	RecordRejectedTronDepositTx(ctx context.Context, accountID, txidLower, reason string, now time.Time) error
+	RejectedTronDepositTxIDs(ctx context.Context, accountID string, txids []string, currentMinDepositCredits int64) (map[string]bool, error)
+	RecordRejectedTronDepositTx(ctx context.Context, accountID, txidLower, reason string, minDepositCredits int64, now time.Time) error
 	CreditTronDeposit(ctx context.Context, accountID, payerAddr, payToTronAddr, txidLower string, amountCredits int64, blockNumber uint64, now time.Time) (int64, error)
 }
 
@@ -445,7 +445,7 @@ func (s *Service) reconcileTronDeposits(ctx context.Context, ts TronDepositStore
 				}
 				continue
 			}
-			alreadyRejected, rErr := ts.RejectedTronDepositTxIDs(tronCtx, addr.AccountID, candidates)
+			alreadyRejected, rErr := ts.RejectedTronDepositTxIDs(tronCtx, addr.AccountID, candidates, s.tronMinDepositCredits)
 			if rErr != nil {
 				if ctx.Err() == nil {
 					s.cfg.Logger.Warn().Err(rErr).Str("account_id", addr.AccountID).Msg("tron rejected txid check failed")
@@ -465,7 +465,12 @@ func (s *Service) reconcileTronDeposits(ctx context.Context, ts TronDepositStore
 				v := verifyTronTRC20Tx(tronCtx, s.tronRPCs, txid, s.tronContractHex20, addr.TronHexAddress, s.tronMinConfirmations, s.tronMinDepositCredits)
 				if v.err != nil {
 					if v.final && !v.retryable {
-						if recErr := ts.RecordRejectedTronDepositTx(tronCtx, addr.AccountID, txid, tronRejectReason(v.err), s.now().UTC()); recErr != nil && ctx.Err() == nil {
+						reason := tronRejectReason(v.err)
+						rejectThreshold := int64(0)
+						if reason == "below_min_deposit" {
+							rejectThreshold = s.tronMinDepositCredits
+						}
+						if recErr := ts.RecordRejectedTronDepositTx(tronCtx, addr.AccountID, txid, reason, rejectThreshold, s.now().UTC()); recErr != nil && ctx.Err() == nil {
 							s.cfg.Logger.Warn().Err(recErr).Str("account_id", addr.AccountID).Str("txid", txid).Msg("tron rejected txid persist failed")
 						}
 					}

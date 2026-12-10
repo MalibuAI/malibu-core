@@ -162,28 +162,40 @@ func TestRejectedTronDepositTxIDs_IdempotentAndAccountScoped(t *testing.T) {
 	tx1 := "1111111111111111111111111111111111111111111111111111111111111111"
 	tx2 := "2222222222222222222222222222222222222222222222222222222222222222"
 
-	if err := store.RecordRejectedTronDepositTx(ctx, "acct_a", tx1, "below_min_deposit", now); err != nil {
+	if err := store.RecordRejectedTronDepositTx(ctx, "acct_a", tx1, "below_min_deposit", 5_000_000, now); err != nil {
 		t.Fatalf("RecordRejectedTronDepositTx(1): %v", err)
 	}
 	// Idempotent repeat insert must succeed without error.
-	if err := store.RecordRejectedTronDepositTx(ctx, "acct_a", tx1, "below_min_deposit", now.Add(time.Minute)); err != nil {
+	if err := store.RecordRejectedTronDepositTx(ctx, "acct_a", tx1, "below_min_deposit", 5_000_000, now.Add(time.Minute)); err != nil {
 		t.Fatalf("RecordRejectedTronDepositTx(repeat): %v", err)
 	}
+	if err := store.RecordRejectedTronDepositTx(ctx, "acct_a", tx2, "not_creditable", 0, now); err != nil {
+		t.Fatalf("RecordRejectedTronDepositTx(tx2): %v", err)
+	}
 
-	gotA, err := store.RejectedTronDepositTxIDs(ctx, "acct_a", []string{tx1, tx2})
+	gotA, err := store.RejectedTronDepositTxIDs(ctx, "acct_a", []string{tx1, tx2}, 5_000_000)
 	if err != nil {
 		t.Fatalf("RejectedTronDepositTxIDs(acct_a): %v", err)
 	}
-	if !gotA[tx1] || gotA[tx2] {
-		t.Fatalf("acct_a rejected = %v, want only tx1", gotA)
+	if !gotA[tx1] || !gotA[tx2] {
+		t.Fatalf("acct_a rejected at 5M = %v, want tx1 and tx2", gotA)
 	}
 
-	// Account-scoped: rejecting tx1 for acct_a does not poison acct_b.
-	gotB, err := store.RejectedTronDepositTxIDs(ctx, "acct_b", []string{tx1, tx2})
+	// Lowering min_deposit_credits invalidates below_min_deposit (tx1) while keeping permanent rejections (tx2).
+	gotLower, err := store.RejectedTronDepositTxIDs(ctx, "acct_a", []string{tx1, tx2}, 1_000_000)
+	if err != nil {
+		t.Fatalf("RejectedTronDepositTxIDs(lower): %v", err)
+	}
+	if gotLower[tx1] || !gotLower[tx2] {
+		t.Fatalf("acct_a rejected at 1M = %v, want only tx2", gotLower)
+	}
+
+	// Account-scoped: rejecting tx1/tx2 for acct_a does not poison acct_b.
+	gotB, err := store.RejectedTronDepositTxIDs(ctx, "acct_b", []string{tx1, tx2}, 5_000_000)
 	if err != nil {
 		t.Fatalf("RejectedTronDepositTxIDs(acct_b): %v", err)
 	}
-	if gotB[tx1] {
+	if gotB[tx1] || gotB[tx2] {
 		t.Fatalf("acct_b rejected = %v, want empty", gotB)
 	}
 }

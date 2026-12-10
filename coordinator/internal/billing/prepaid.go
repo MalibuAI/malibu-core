@@ -99,6 +99,7 @@ CREATE TABLE IF NOT EXISTS prepaid_tron_rejected_txs (
     account_id TEXT NOT NULL,
     txid TEXT NOT NULL,
     reason TEXT NOT NULL,
+    min_deposit_credits INTEGER NOT NULL DEFAULT 0,
     rejected_at_utc TEXT NOT NULL,
     PRIMARY KEY(account_id, txid)
 );

@@ -236,6 +236,10 @@ USDT on Tron (6 decimals; `1 USDT base unit = 1 credit = $0.000001`):
   - Background reconciliation (`reconcileTronDeposits`) persists finalized
     per-account rejections (`below_min_deposit`, `not_creditable`, `invalid_tx`)
     in `prepaid_tron_rejected_txs` so each rejected candidate txid is verified
-    at most once across ticks, and enforces per-address, per-tick, and
+    at most once across ticks. For `below_min_deposit` rejections, the active
+    `min_deposit_credits` threshold is stored alongside the rejection so
+    lowering `min_deposit_credits` automatically re-evaluates prior dust
+    candidates while permanent rejections (`not_creditable`, `invalid_tx`)
+    remain skipped. Reconciliation enforces per-address, per-tick, and
     wall-clock verification budgets so Tron polling cannot stall
     `ChargePrepaidHolds`, x402 reconciliation, or Base deposit scanning.

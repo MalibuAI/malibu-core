@@ -564,6 +564,28 @@ func TestTronDeposits_RejectedTxIDsNotReverifiedAcrossTicks(t *testing.T) {
 	if s1.txLookupCalls[txConfirming] != confirmCallsBefore {
 		t.Fatalf("tick 4 re-verified already-credited tx")
 	}
+
+	// Tick 5: operator lowers min_deposit_credits below $4.99 -> txDust is automatically
+	// re-evaluated and auto-credited, while permanent rejections (REVERT, wrong contract) stay skipped.
+	svc.tronMinDepositCredits = 1_000_000
+	now = now.Add(20 * time.Second)
+	svc.tick(context.Background())
+
+	balAfterLower, err := store.PrepaidBalanceFor(context.Background(), "acct_negcache")
+	if err != nil {
+		t.Fatalf("PrepaidBalanceFor(after lower): %v", err)
+	}
+	if balAfterLower.PaidCredits != 14_990_000 {
+		t.Fatalf("PaidCredits after lowering min_deposit_credits = %d, want 14990000", balAfterLower.PaidCredits)
+	}
+	if got := s1.txLookupCalls[txDust]; got != 2 {
+		t.Fatalf("tick 5 dust lookup count = %d, want 2 (1 initial + 1 after threshold lowered)", got)
+	}
+	for _, id := range []string{txRevert, txWrongContract} {
+		if got := s1.txLookupCalls[id]; got != 1 {
+			t.Fatalf("tick 5 re-verified permanent rejection %s: count=%d, want 1", id[:8], got)
+		}
+	}
 }
 
 func TestTronDeposits_BoundedPerTickAndFairAddressRotation(t *testing.T) {

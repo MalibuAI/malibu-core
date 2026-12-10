@@ -925,3 +925,320 @@ func TestFlopBridgeRejectsMinerPinningAndSignsProof(t *testing.T) {
 	}
 	verifyProofHeader(t, recStream.Header().Get(BridgeProofHeader))
 }
+
+func TestSelectorFirstsetPickHappyPathAndPlanckParams(t *testing.T) {
+	pickAddr, _ := syntheticSS58(t, 42, 111)
+	fallbackAddr, _ := syntheticSS58(t, 42, 112)
+
+	var offerHits atomic.Int32
+	offerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/session/offer" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		offerHits.Add(1)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"offer": map[string]any{
+				"model":     "qwen/qwen3-14b",
+				"minEscrow": "790000000000000000",
+				"maxTokens": 2048,
+			},
+			"minerSignature": "0x01",
+		})
+	}))
+	defer offerSrv.Close()
+
+	var gotModel, gotMaxEscrow, gotN string
+	firstsetPickSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotModel = r.URL.Query().Get("model")
+		gotMaxEscrow = r.URL.Query().Get("max_escrow")
+		gotN = r.URL.Query().Get("n")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"model":      "qwen/qwen3-14b",
+			"maxEscrow":  "10000000000000000000",
+			"candidates": 122,
+			"pick": map[string]any{
+				"account": pickAddr,
+				"origin":  offerSrv.URL,
+				"price": map[string]any{
+					"minEscrow":   "790000000000000000",
+					"maxDuration": "1200",
+					"maxTurns":    1024,
+					"seenAt":      "2026-12-08T00:00:00Z",
+				},
+				"capGflopsPerSec": 71798,
+				"ready24h":        0.915,
+				"latencyMs":       682,
+				"lastReady":       "2026-12-08T00:00:00Z",
+			},
+			"fallbacks": []map[string]any{
+				{
+					"account": fallbackAddr,
+					"origin":  offerSrv.URL,
+					"price":   map[string]any{"minEscrow": "1000000000000000000"},
+				},
+			},
+		})
+	}))
+	defer firstsetPickSrv.Close()
+
+	var snapshotHits atomic.Int32
+	snapshotSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		snapshotHits.Add(1)
+		_ = json.NewEncoder(w).Encode(map[string]any{"miners": []any{}})
+	}))
+	defer snapshotSrv.Close()
+
+	cfg := testBridgeConfig(t, "", snapshotSrv.URL, nil, nil)
+	cfg.Picker.Enabled = boolPtr(false)
+	cfg.Catalog.PickURL = firstsetPickSrv.URL
+	cfg.Session.EscrowFLOP = 5.0
+	cfg.Session.MaxEscrowFLOP = 10.0
+
+	sel, err := NewSelector(cfg, NewSafeHTTPClient(5*time.Second, true))
+	if err != nil {
+		t.Fatalf("NewSelector: %v", err)
+	}
+	cands, err := sel.SelectCandidates(context.Background(), "qwen/qwen3-14b", 1024, nil, 1)
+	if err != nil {
+		t.Fatalf("SelectCandidates: %v", err)
+	}
+	if gotModel != "qwen/qwen3-14b" {
+		t.Fatalf("model query=%q want qwen/qwen3-14b", gotModel)
+	}
+	if gotMaxEscrow != "10000000000000000000" {
+		t.Fatalf("max_escrow query=%q want 10000000000000000000 (planck)", gotMaxEscrow)
+	}
+	if gotN != "6" {
+		t.Fatalf("n query=%q want 6 (MaxOfferProbeRank)", gotN)
+	}
+	if len(cands) != 1 || cands[0].Miner != pickAddr || cands[0].Source != "firstset-pick" {
+		t.Fatalf("unexpected candidates: %+v", cands)
+	}
+	if offerHits.Load() != 1 {
+		t.Fatalf("expected 1 /session/offer probe, got %d", offerHits.Load())
+	}
+	if snapshotHits.Load() != 0 {
+		t.Fatalf("expected snapshot.json NOT to be fetched when /v1/pick satisfies limit, got %d hits", snapshotHits.Load())
+	}
+}
+
+func TestSelectorFirstsetPickInternalFallbackAndMarkBad(t *testing.T) {
+	deadPickAddr, deadPickPub := syntheticSS58(t, 42, 121)
+	fallbackAddr, _ := syntheticSS58(t, 42, 122)
+
+	deadSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer deadSrv.Close()
+
+	healthySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"offer": map[string]any{
+				"model":     "qwen/qwen3-14b",
+				"minEscrow": "6000000000000000000",
+				"maxTokens": 2048,
+			},
+			"minerSignature": "0x02",
+		})
+	}))
+	defer healthySrv.Close()
+
+	firstsetPickSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"model":      "qwen/qwen3-14b",
+			"maxEscrow":  "10000000000000000000",
+			"candidates": 2,
+			"pick": map[string]any{
+				"account": deadPickAddr,
+				"origin":  deadSrv.URL,
+				"price":   map[string]any{"minEscrow": "5000000000000000000"},
+			},
+			"fallbacks": []map[string]any{
+				{
+					"account": fallbackAddr,
+					"origin":  healthySrv.URL,
+					"price":   map[string]any{"minEscrow": "6000000000000000000"},
+				},
+			},
+		})
+	}))
+	defer firstsetPickSrv.Close()
+
+	var snapshotHits atomic.Int32
+	snapshotSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		snapshotHits.Add(1)
+		_ = json.NewEncoder(w).Encode(map[string]any{"miners": []any{}})
+	}))
+	defer snapshotSrv.Close()
+
+	cfg := testBridgeConfig(t, "", snapshotSrv.URL, nil, nil)
+	cfg.Picker.Enabled = boolPtr(false)
+	cfg.Catalog.PickURL = firstsetPickSrv.URL
+
+	sel, err := NewSelector(cfg, NewSafeHTTPClient(5*time.Second, true))
+	if err != nil {
+		t.Fatalf("NewSelector: %v", err)
+	}
+	cands, err := sel.SelectCandidates(context.Background(), "qwen/qwen3-14b", 1024, nil, 1)
+	if err != nil {
+		t.Fatalf("SelectCandidates: %v", err)
+	}
+	if len(cands) != 1 || cands[0].Miner != fallbackAddr || cands[0].Source != "firstset-pick" || cands[0].EffectiveEscrowFLOP != 6.0 {
+		t.Fatalf("expected fallback[0] selected with escrow 6.0, got %+v", cands)
+	}
+	if !sel.isBad(deadPickPub) {
+		t.Fatalf("expected failed pick miner to be marked bad in cooldown")
+	}
+	if snapshotHits.Load() != 0 {
+		t.Fatalf("expected snapshot.json NOT to be fetched when /v1/pick fallback satisfied limit, got %d hits", snapshotHits.Load())
+	}
+}
+
+func TestSelectorFirstsetPickFallsBackToSnapshotOn404And500(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{name: "404_empty_pick", status: http.StatusNotFound, body: `{"pick":null,"fallbacks":[],"candidates":0}`},
+		{name: "500_server_error", status: http.StatusInternalServerError, body: `{"error":"internal"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			snapAddr, _ := syntheticSS58(t, 42, 131)
+
+			offerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"offer":          map[string]any{"model": "qwen/qwen3-14b", "minEscrow": "5000000000000000000"},
+					"minerSignature": "0x01",
+				})
+			}))
+			defer offerSrv.Close()
+
+			firstsetPickSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer firstsetPickSrv.Close()
+
+			var snapshotHits atomic.Int32
+			snapshotSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				snapshotHits.Add(1)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"miners": []map[string]any{
+						{
+							"account":     snapAddr,
+							"status":      "ok",
+							"active":      true,
+							"keyBinding":  map[string]any{"status": "bound"},
+							"model":       "qwen/qwen3-14b",
+							"minEscrow":   "5000000000000000000",
+							"uptime":      map[string]any{"ready24h": 1.0},
+							"reliability": map[string]any{"settled": 50, "slashes": 0},
+							"endpoints":   []map[string]any{{"origin": offerSrv.URL, "status": "ok"}},
+						},
+					},
+				})
+			}))
+			defer snapshotSrv.Close()
+
+			cfg := testBridgeConfig(t, "", snapshotSrv.URL, nil, nil)
+			cfg.Picker.Enabled = boolPtr(false)
+			cfg.Catalog.PickURL = firstsetPickSrv.URL
+
+			sel, err := NewSelector(cfg, NewSafeHTTPClient(5*time.Second, true))
+			if err != nil {
+				t.Fatalf("NewSelector: %v", err)
+			}
+			cands, err := sel.SelectCandidates(context.Background(), "qwen/qwen3-14b", 1024, nil, 1)
+			if err != nil {
+				t.Fatalf("SelectCandidates: %v", err)
+			}
+			if len(cands) != 1 || cands[0].Miner != snapAddr || cands[0].Source != "catalog" {
+				t.Fatalf("expected snapshot fallback candidate, got %+v", cands)
+			}
+			if snapshotHits.Load() != 1 {
+				t.Fatalf("expected 1 snapshot.json fallback hit, got %d", snapshotHits.Load())
+			}
+		})
+	}
+}
+
+func TestSelectorFirstsetPickChecksSnapshotForBoostedRoutingWeights(t *testing.T) {
+	pickAddr, pickPub := syntheticSS58(t, 42, 141)
+	boostedAddr, boostedPub := syntheticSS58(t, 42, 142)
+
+	offerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"offer":          map[string]any{"model": "qwen/qwen3-14b", "minEscrow": "5000000000000000000"},
+			"minerSignature": "0x01",
+		})
+	}))
+	defer offerSrv.Close()
+
+	firstsetPickSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"model":      "qwen/qwen3-14b",
+			"maxEscrow":  "10000000000000000000",
+			"candidates": 10,
+			"pick": map[string]any{
+				"account": pickAddr,
+				"origin":  offerSrv.URL,
+				"price":   map[string]any{"minEscrow": "5000000000000000000"},
+			},
+			"fallbacks": []any{},
+		})
+	}))
+	defer firstsetPickSrv.Close()
+
+	var snapshotHits atomic.Int32
+	snapshotSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		snapshotHits.Add(1)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"miners": []map[string]any{
+				{
+					"account":     boostedAddr,
+					"status":      "ok",
+					"active":      true,
+					"keyBinding":  map[string]any{"status": "bound"},
+					"model":       "qwen/qwen3-14b",
+					"minEscrow":   "5000000000000000000",
+					"uptime":      map[string]any{"ready24h": 0.95},
+					"reliability": map[string]any{"settled": 25, "slashes": 0},
+					"endpoints":   []map[string]any{{"origin": offerSrv.URL, "status": "ok"}},
+				},
+			},
+		})
+	}))
+	defer snapshotSrv.Close()
+
+	weightsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"weights": []map[string]any{
+				{"ss58_address": pickAddr, "pubkey_hex": hex.EncodeToString(pickPub[:]), "weight": 1.0, "excluded": false},
+				{"ss58_address": boostedAddr, "pubkey_hex": hex.EncodeToString(boostedPub[:]), "weight": 2.0, "excluded": false, "claimed": true},
+			},
+		})
+	}))
+	defer weightsSrv.Close()
+
+	cfg := testBridgeConfig(t, "", snapshotSrv.URL, nil, nil)
+	cfg.Picker.Enabled = boolPtr(false)
+	cfg.Catalog.PickURL = firstsetPickSrv.URL
+	cfg.RoutingWeightsURL = weightsSrv.URL
+
+	sel, err := NewSelector(cfg, NewSafeHTTPClient(5*time.Second, true))
+	if err != nil {
+		t.Fatalf("NewSelector: %v", err)
+	}
+	cands, err := sel.SelectCandidates(context.Background(), "qwen/qwen3-14b", 1024, nil, 1)
+	if err != nil {
+		t.Fatalf("SelectCandidates: %v", err)
+	}
+	if snapshotHits.Load() != 1 {
+		t.Fatalf("expected snapshot.json to be consulted for boosted routing weights, got %d hits", snapshotHits.Load())
+	}
+	if len(cands) != 1 || cands[0].Miner != boostedAddr {
+		t.Fatalf("expected 2.0x boosted miner %s first, got %+v", boostedAddr, cands)
+	}
+}

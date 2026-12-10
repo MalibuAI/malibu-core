@@ -26,6 +26,8 @@ const (
 	DefaultPickerURL = "https://flop.tensormesh.app/api/pick"
 	// DefaultCatalogURL points to the public Firstset FLOP catalog snapshot.
 	DefaultCatalogURL = "https://flop-catalog.firstset.xyz/v1/snapshot.json"
+	// DefaultCatalogPickURL points to the public Firstset FLOP miner picker.
+	DefaultCatalogPickURL = "https://flop-catalog.firstset.xyz/v1/pick"
 	// DefaultRPCURL points to the public FLOP testnet Substrate WSS endpoint.
 	DefaultRPCURL = "wss://testnet.flop.network"
 )
@@ -75,10 +77,11 @@ func (p PickerConfig) IsEnabled() bool {
 	return p.Enabled == nil || *p.Enabled
 }
 
-// CatalogConfig configures Firstset snapshot catalog discovery and filtering.
+// CatalogConfig configures Firstset pick and snapshot catalog discovery and filtering.
 type CatalogConfig struct {
 	Enabled           *bool  `yaml:"enabled"`
 	URL               string `yaml:"url"`
+	PickURL           string `yaml:"pick_url"`
 	CacheTTLSeconds   int    `yaml:"cache_ttl_s"`
 	TimeoutSeconds    int    `yaml:"timeout_s"`
 	MinSettled        int    `yaml:"min_settled"`
@@ -151,6 +154,7 @@ func DefaultConfig() Config {
 		Catalog: CatalogConfig{
 			Enabled:           &boolTrue2,
 			URL:               DefaultCatalogURL,
+			PickURL:           DefaultCatalogPickURL,
 			CacheTTLSeconds:   60,
 			TimeoutSeconds:    10,
 			MinSettled:        3,
@@ -291,6 +295,9 @@ func (c *Config) ApplyDefaults() {
 	}
 	if strings.TrimSpace(c.Catalog.URL) == "" {
 		c.Catalog.URL = def.Catalog.URL
+		if strings.TrimSpace(c.Catalog.PickURL) == "" {
+			c.Catalog.PickURL = def.Catalog.PickURL
+		}
 	}
 	if c.Catalog.CacheTTLSeconds == 0 {
 		c.Catalog.CacheTTLSeconds = def.Catalog.CacheTTLSeconds
@@ -434,6 +441,11 @@ func (c Config) validateDiscovery() error {
 	if c.Catalog.IsEnabled() {
 		if _, err := ValidateEndpointURL(c.Catalog.URL, c.Runner.AllowLoopbackMiners); err != nil {
 			return fmt.Errorf("catalog.url: %w", err)
+		}
+		if strings.TrimSpace(c.Catalog.PickURL) != "" {
+			if _, err := ValidateEndpointURL(c.Catalog.PickURL, c.Runner.AllowLoopbackMiners); err != nil {
+				return fmt.Errorf("catalog.pick_url: %w", err)
+			}
 		}
 		if c.Catalog.CacheTTLSeconds < 0 || c.Catalog.CacheTTLSeconds > 3600 {
 			return errors.New("catalog.cache_ttl_s must be between 0 and 3600")

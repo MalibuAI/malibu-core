@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -128,6 +130,11 @@ func (s *Server) handleBalance(w http.ResponseWriter, r *http.Request) {
 		unreachable()
 		return
 	}
+	if resp.StatusCode == http.StatusOK && hasSpendablePrepaidBalance(payload) {
+		s.noteInstantFunding(validation.AccountID, true)
+	} else if route == "balance" && resp.StatusCode == http.StatusOK {
+		s.noteInstantFunding(validation.AccountID, false)
+	}
 	if (route == "deposit-intent" || route == "deposit-tx") && resp.StatusCode/100 == 2 {
 		s.notePrepaid(r.Context(), validation.AccountID)
 	} else if hasPositivePrepaidBalance(payload) {
@@ -160,6 +167,29 @@ func hasPositivePrepaidBalance(payload []byte) bool {
 		strings.Trim(balance.Available, "0.") != "" ||
 		strings.Trim(balance.CreditBalance, "0.") != "" ||
 		balance.Status == "credited"
+}
+
+// hasSpendablePrepaidBalance reports a coordinator answer showing credit the
+// account can still spend now (available or promo credit, or a deposit just
+// credited). Cumulative paid credits alone do not count.
+func hasSpendablePrepaidBalance(payload []byte) bool {
+	var balance struct {
+		Available     string `json:"available"`
+		CreditBalance string `json:"credit_balance"`
+		Status        string `json:"status"`
+	}
+	if json.Unmarshal(payload, &balance) != nil {
+		return false
+	}
+	return positiveDecimal(balance.Available) || positiveDecimal(balance.CreditBalance) ||
+		balance.Status == "credited"
+}
+
+// positiveDecimal reports a finite decimal string above zero; empty,
+// malformed, zero and negative amounts are not spendable.
+func positiveDecimal(v string) bool {
+	f, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+	return err == nil && f > 0 && !math.IsInf(f, 0)
 }
 
 const prepaidZeroProbeCooldown = 5 * time.Second
@@ -214,6 +244,7 @@ func (s *Server) probePrepaidBalanceAndNote(ctx context.Context, accountID strin
 	if err != nil || len(payload) > stakeProxyMaxResult {
 		return false
 	}
+	s.noteInstantFunding(accountID, hasSpendablePrepaidBalance(payload))
 	if hasPositivePrepaidBalance(payload) {
 		s.notePrepaid(ctx, accountID)
 		return true

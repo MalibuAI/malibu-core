@@ -15,6 +15,7 @@ import (
 
 	"github.com/augstar/macprovider-gateway/internal/auth"
 	"github.com/augstar/macprovider-gateway/internal/config"
+	"github.com/augstar/macprovider-gateway/internal/dbimport"
 	"github.com/augstar/macprovider-gateway/internal/instance"
 	"github.com/augstar/macprovider-gateway/internal/router"
 	"github.com/augstar/macprovider-gateway/internal/settlement/journal"
@@ -35,6 +36,15 @@ func main() {
 	listenFlag := flag.String("listen", "", "override the listen address host:port (env "+envListen+"); blue/green colors bind loopback ports")
 	instanceFlag := flag.String("instance", "", "blue/green instance: blue or green; empty is the legacy single process (env "+envInstance+")")
 	drainFlag := flag.String("shutdown-drain-seconds", "", "SIGTERM HTTP drain bound, 1-360 (env "+envShutdownDrain+"; default 40)")
+	// One-shot database-transfer modes (deploy/tee/DB-IMPORT.md). Each
+	// exits before the instance lock, storage or journal are opened.
+	exportDB := flag.String("export-db", "", "operator: encrypt an online snapshot of this gateway.db (with -export-out) and exit")
+	exportOut := flag.String("export-out", "", "operator: ciphertext output path for -export-db (must not exist)")
+	exportTmp := flag.String("export-tmp", "", "operator: private directory for -export-db's temporary plaintext snapshot (default: the source database's directory; shared temp dirs are refused)")
+	journalStatus := flag.String("journal-status", "", "read-only: print unsealed/quarantined settlement-journal counts for a journal dir; exit 0 only when both are 0, else 3")
+	importDB := flag.Bool("import-db", false, "TEE one-shot: import an encrypted gateway.db into storage.db_path from DB_IMPORT_* env, then exit")
+	importMaxBytes := flag.Int64("import-max-bytes", dbimport.DefaultMaxCiphertextBytes, "maximum ciphertext size for -import-db")
+	importTimeout := flag.Duration("import-timeout", dbimport.DefaultDownloadTimeout, "overall download timeout for -import-db")
 	flag.Parse()
 	bootedAt := time.Now().UTC()
 	if *showVersion {
@@ -44,6 +54,35 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	if *journalStatus != "" || *exportDB != "" || *exportOut != "" || *exportTmp != "" || *importDB {
+		modes := 0
+		for _, on := range []bool{*journalStatus != "", *exportDB != "" || *exportOut != "" || *exportTmp != "", *importDB} {
+			if on {
+				modes++
+			}
+		}
+		if modes != 1 {
+			fmt.Fprintln(os.Stderr, "-journal-status, -export-db/-export-out and -import-db are mutually exclusive")
+			stop()
+			os.Exit(exitFailed)
+		}
+		var code int
+		switch {
+		case *journalStatus != "":
+			code = runJournalStatus(*journalStatus, os.Stdout, os.Stderr)
+		case *importDB:
+			code = runImportDB(ctx, *configPath, os.Getenv, *importMaxBytes, *importTimeout, os.Stdout, os.Stderr)
+		default:
+			// SIGHUP too (a dropped operator session): the deferred
+			// removal of the plaintext snapshot must still run.
+			exportCtx, exportStop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+			code = runExportDB(exportCtx, *exportDB, *exportOut, *exportTmp, os.Stdout, os.Stderr)
+			exportStop()
+		}
+		stop()
+		os.Exit(code)
+	}
 
 	cfg, err := config.Load(*configPath)
 	if err != nil {

@@ -98,6 +98,8 @@ var spec018RetryableByCode = map[string]bool{
 	"quota_exhausted":       false,
 	"insufficient_balance":  false,
 	"allowance_unavailable": true,
+	// SPEC-052-R006: the key's budget is spent until it is raised or reset.
+	"key_budget_exceeded": false,
 	// BYOM admission states below settlement_capable are intentionally
 	// terminal for the current request: retrying the same paid route must not
 	// imply earning or catalog-priced settlement.

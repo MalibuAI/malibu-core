@@ -673,6 +673,7 @@ type routedPreTokenProbeResult struct {
 	bufferedChunks   [][]byte
 	firstChunk       []byte
 	promptTok        int64
+	cachedPromptTok  int64
 	compTok          int64
 	sawUsage         bool
 	overOutputCap    bool
@@ -805,6 +806,12 @@ func probeRoutedSSEPreToken(
 		if meta.hasUsage && (meta.promptTok > 0 || meta.compTok > 0) {
 			if meta.promptTok > res.promptTok {
 				res.promptTok = meta.promptTok
+			}
+			if meta.cachedPromptTok > res.cachedPromptTok {
+				res.cachedPromptTok = meta.cachedPromptTok
+			}
+			if res.cachedPromptTok > res.promptTok {
+				res.cachedPromptTok = res.promptTok
 			}
 			if meta.compTok > res.compTok {
 				res.compTok = meta.compTok

@@ -367,10 +367,10 @@ func TestRouterBackendNonStreamingAllowlistScrubbingAndCacheKeyIsolation(t *test
 		t.Fatal("cached_prompt_tokens leaked in usage")
 	}
 	details, _ := usage["prompt_tokens_details"].(map[string]any)
-	if cached, _ := details["cached_tokens"].(float64); cached != 0 {
-		t.Fatalf("cached_tokens=%v, want 0", details["cached_tokens"])
+	if cached, _ := details["cached_tokens"].(float64); cached != 99 {
+		t.Fatalf("cached_tokens=%v, want 99", details["cached_tokens"])
 	}
-	if closedReq.PromptTokens != 120 || closedReq.CompletionTokens != 30 || closedReq.SettleReason != "completed" {
+	if closedReq.PromptTokens != 120 || closedReq.CachedPromptTokens != 99 || closedReq.CompletionTokens != 30 || closedReq.SettleReason != "completed" {
 		t.Fatalf("unexpected close request: %+v", closedReq)
 	}
 
@@ -481,15 +481,15 @@ func TestRouterBackendStreamingSSEZeroRetriesNoRedirectAndCrashRecovery(t *testi
 	if rec.Header().Get("X-Upstream-Secret") != "" {
 		t.Fatal("SSE leaked upstream header")
 	}
-	if strings.Contains(rec.Body.String(), `"cached_tokens":8`) || !strings.Contains(rec.Body.String(), `"cached_tokens":0`) {
-		t.Fatalf("SSE failed to scrub cached_tokens: %s", rec.Body.String())
+	if !strings.Contains(rec.Body.String(), `"cached_tokens":8`) {
+		t.Fatalf("SSE failed to preserve cached_tokens: %s", rec.Body.String())
 	}
 	if !strings.Contains(rec.Body.String(), `"model":"deepseek/deepseek-v4.1-flash-uncensored"`) {
 		t.Fatalf("SSE failed to restore canonical model: %s", rec.Body.String())
 	}
 	select {
 	case c := <-closedCh:
-		if c.PromptTokens != 10 || c.CompletionTokens != 5 || c.SettleReason != "completed" {
+		if c.PromptTokens != 10 || c.CachedPromptTokens != 8 || c.CompletionTokens != 5 || c.SettleReason != "completed" {
 			t.Fatalf("unexpected SSE close: %+v", c)
 		}
 	case <-time.After(time.Second):

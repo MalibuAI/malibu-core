@@ -26,6 +26,7 @@ CREATE TABLE IF NOT EXISTS routed_holds (
     max_output_tokens INTEGER NOT NULL CHECK(max_output_tokens >= 0),
     bound_credits INTEGER NOT NULL CHECK(bound_credits >= 0),
     prompt_rate_per_mtok INTEGER NOT NULL CHECK(prompt_rate_per_mtok > 0),
+    prompt_cache_hit_rate_per_mtok INTEGER NOT NULL DEFAULT 0 CHECK(prompt_cache_hit_rate_per_mtok >= 0),
     completion_rate_per_mtok INTEGER NOT NULL CHECK(completion_rate_per_mtok > 0),
     global_multiplier_ppm INTEGER NOT NULL CHECK(global_multiplier_ppm > 0),
     wholesale_applied INTEGER NOT NULL DEFAULT 0 CHECK(wholesale_applied IN (0,1)),
@@ -45,8 +46,9 @@ CREATE TABLE IF NOT EXISTS routed_billing_charges (
     day TEXT NOT NULL,
     prompt_tokens INTEGER NOT NULL CHECK(prompt_tokens >= 0),
     completion_tokens INTEGER NOT NULL CHECK(completion_tokens >= 0),
-    cached_prompt_tokens INTEGER NOT NULL DEFAULT 0 CHECK(cached_prompt_tokens = 0),
+    cached_prompt_tokens INTEGER NOT NULL DEFAULT 0 CHECK(cached_prompt_tokens >= 0 AND cached_prompt_tokens <= prompt_tokens),
     prompt_rate_per_mtok INTEGER NOT NULL CHECK(prompt_rate_per_mtok > 0),
+    prompt_cache_hit_rate_per_mtok INTEGER NOT NULL DEFAULT 0 CHECK(prompt_cache_hit_rate_per_mtok >= 0),
     completion_rate_per_mtok INTEGER NOT NULL CHECK(completion_rate_per_mtok > 0),
     global_multiplier_ppm INTEGER NOT NULL CHECK(global_multiplier_ppm > 0),
     wholesale_applied INTEGER NOT NULL DEFAULT 0 CHECK(wholesale_applied IN (0,1)),
@@ -81,18 +83,19 @@ const (
 )
 
 type RoutedHoldAdmission struct {
-	HoldID              string
-	AccountID           string
-	RequestID           string
-	Model               string
-	NormalizedModel     string
-	Funding             string
-	Day                 string
-	MaxPromptTokens     int64
-	MaxOutputTokens     int64
-	PromptRatePerMtok   int64
-	CompletionRateMtok  int64
-	GlobalMultiplierPPM int64
+	HoldID                    string
+	AccountID                 string
+	RequestID                 string
+	Model                     string
+	NormalizedModel           string
+	Funding                   string
+	Day                       string
+	MaxPromptTokens           int64
+	MaxOutputTokens           int64
+	PromptRatePerMtok         int64
+	PromptCacheHitRatePerMtok int64
+	CompletionRateMtok        int64
+	GlobalMultiplierPPM       int64
 	// KeyID is the API key that started the request, empty without one
 	// (SPEC-052-R006).
 	KeyID string
@@ -100,56 +103,59 @@ type RoutedHoldAdmission struct {
 }
 
 type RoutedHold struct {
-	HoldID              string `json:"hold_id"`
-	AccountID           string `json:"account_id"`
-	RequestID           string `json:"request_id"`
-	Model               string `json:"model"`
-	NormalizedModel     string `json:"normalized_model"`
-	Funding             string `json:"funding"`
-	Day                 string `json:"day"`
-	MaxPromptTokens     int64  `json:"max_prompt_tokens"`
-	MaxOutputTokens     int64  `json:"max_output_tokens"`
-	BoundCredits        int64  `json:"bound_credits"`
-	PromptRatePerMtok   int64  `json:"prompt_rate_per_mtok"`
-	CompletionRateMtok  int64  `json:"completion_rate_per_mtok"`
-	GlobalMultiplierPPM int64  `json:"global_multiplier_ppm"`
-	WholesaleApplied    bool   `json:"wholesale_applied,omitempty"`
-	Status              string `json:"status"`
-	CreatedAt           string `json:"created_at"`
-	ClosedAt            string `json:"closed_at,omitempty"`
+	HoldID                    string `json:"hold_id"`
+	AccountID                 string `json:"account_id"`
+	RequestID                 string `json:"request_id"`
+	Model                     string `json:"model"`
+	NormalizedModel           string `json:"normalized_model"`
+	Funding                   string `json:"funding"`
+	Day                       string `json:"day"`
+	MaxPromptTokens           int64  `json:"max_prompt_tokens"`
+	MaxOutputTokens           int64  `json:"max_output_tokens"`
+	BoundCredits              int64  `json:"bound_credits"`
+	PromptRatePerMtok         int64  `json:"prompt_rate_per_mtok"`
+	PromptCacheHitRatePerMtok int64  `json:"prompt_cache_hit_rate_per_mtok"`
+	CompletionRateMtok        int64  `json:"completion_rate_per_mtok"`
+	GlobalMultiplierPPM       int64  `json:"global_multiplier_ppm"`
+	WholesaleApplied          bool   `json:"wholesale_applied,omitempty"`
+	Status                    string `json:"status"`
+	CreatedAt                 string `json:"created_at"`
+	ClosedAt                  string `json:"closed_at,omitempty"`
 }
 
 type RoutedCloseInput struct {
-	HoldID           string
-	PromptTokens     int64
-	CompletionTokens int64
-	UseBound         bool
-	SettleReason     string
-	Now              time.Time
+	HoldID             string
+	PromptTokens       int64
+	CachedPromptTokens int64
+	CompletionTokens   int64
+	UseBound           bool
+	SettleReason       string
+	Now                time.Time
 }
 
 type RoutedCharge struct {
-	ChargeID            int64  `json:"charge_id"`
-	HoldID              string `json:"hold_id"`
-	RequestID           string `json:"request_id"`
-	AccountID           string `json:"account_id"`
-	Model               string `json:"model"`
-	NormalizedModel     string `json:"normalized_model"`
-	Funding             string `json:"funding"`
-	Day                 string `json:"day"`
-	PromptTokens        int64  `json:"prompt_tokens"`
-	CompletionTokens    int64  `json:"completion_tokens"`
-	CachedPromptTokens  int64  `json:"cached_prompt_tokens"`
-	PromptRatePerMtok   int64  `json:"prompt_rate_per_mtok"`
-	CompletionRateMtok  int64  `json:"completion_rate_per_mtok"`
-	GlobalMultiplierPPM int64  `json:"global_multiplier_ppm"`
-	WholesaleApplied    bool   `json:"wholesale_applied,omitempty"`
-	ProviderShareBps    int64  `json:"provider_share_bps"`
-	GrossCredits        int64  `json:"gross_credits"`
-	ProviderCredits     int64  `json:"provider_credits"`
-	OperatorCredits     int64  `json:"operator_credits"`
-	SettleReason        string `json:"settle_reason"`
-	ChargedAt           string `json:"charged_at"`
+	ChargeID                  int64  `json:"charge_id"`
+	HoldID                    string `json:"hold_id"`
+	RequestID                 string `json:"request_id"`
+	AccountID                 string `json:"account_id"`
+	Model                     string `json:"model"`
+	NormalizedModel           string `json:"normalized_model"`
+	Funding                   string `json:"funding"`
+	Day                       string `json:"day"`
+	PromptTokens              int64  `json:"prompt_tokens"`
+	CompletionTokens          int64  `json:"completion_tokens"`
+	CachedPromptTokens        int64  `json:"cached_prompt_tokens"`
+	PromptRatePerMtok         int64  `json:"prompt_rate_per_mtok"`
+	PromptCacheHitRatePerMtok int64  `json:"prompt_cache_hit_rate_per_mtok"`
+	CompletionRateMtok        int64  `json:"completion_rate_per_mtok"`
+	GlobalMultiplierPPM       int64  `json:"global_multiplier_ppm"`
+	WholesaleApplied          bool   `json:"wholesale_applied,omitempty"`
+	ProviderShareBps          int64  `json:"provider_share_bps"`
+	GrossCredits              int64  `json:"gross_credits"`
+	ProviderCredits           int64  `json:"provider_credits"`
+	OperatorCredits           int64  `json:"operator_credits"`
+	SettleReason              string `json:"settle_reason"`
+	ChargedAt                 string `json:"charged_at"`
 }
 
 func (s *Store) ensureRoutedBillingTables(ctx context.Context) error {
@@ -157,24 +163,131 @@ func (s *Store) ensureRoutedBillingTables(ctx context.Context) error {
 		return fmt.Errorf("routed billing schema: %w", err)
 	}
 	for _, item := range []struct {
-		table string
-		sql   string
+		table  string
+		column string
+		sql    string
 	}{
-		{"routed_holds", `ALTER TABLE routed_holds ADD COLUMN wholesale_applied INTEGER NOT NULL DEFAULT 0 CHECK(wholesale_applied IN (0,1))`},
-		{"routed_billing_charges", `ALTER TABLE routed_billing_charges ADD COLUMN wholesale_applied INTEGER NOT NULL DEFAULT 0 CHECK(wholesale_applied IN (0,1))`},
+		{"routed_holds", "wholesale_applied", `ALTER TABLE routed_holds ADD COLUMN wholesale_applied INTEGER NOT NULL DEFAULT 0 CHECK(wholesale_applied IN (0,1))`},
+		{"routed_holds", "prompt_cache_hit_rate_per_mtok", `ALTER TABLE routed_holds ADD COLUMN prompt_cache_hit_rate_per_mtok INTEGER NOT NULL DEFAULT 0 CHECK(prompt_cache_hit_rate_per_mtok >= 0)`},
+		{"routed_billing_charges", "wholesale_applied", `ALTER TABLE routed_billing_charges ADD COLUMN wholesale_applied INTEGER NOT NULL DEFAULT 0 CHECK(wholesale_applied IN (0,1))`},
 	} {
-		exists, err := s.columnExists(ctx, item.table, "wholesale_applied")
+		exists, err := s.columnExists(ctx, item.table, item.column)
 		if err != nil {
-			return fmt.Errorf("routed billing: check %s.wholesale_applied: %w", item.table, err)
+			return fmt.Errorf("routed billing: check %s.%s: %w", item.table, item.column, err)
 		}
 		if exists {
 			continue
 		}
 		if _, err := s.db.ExecContext(ctx, item.sql); err != nil {
-			return fmt.Errorf("routed billing: migrate %s.wholesale_applied: %w", item.table, err)
+			return fmt.Errorf("routed billing: migrate %s.%s: %w", item.table, item.column, err)
 		}
 	}
+	if err := s.migrateRoutedBillingChargesCacheSchema(ctx); err != nil {
+		return err
+	}
 	return nil
+}
+
+func (s *Store) migrateRoutedBillingChargesCacheSchema(ctx context.Context) error {
+	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		var ddl string
+		err := conn.QueryRowContext(ctx, `SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'routed_billing_charges'`).Scan(&ddl)
+		if err != nil {
+			return fmt.Errorf("routed billing: inspect routed_billing_charges ddl: %w", err)
+		}
+		if strings.Contains(ddl, "cached_prompt_tokens >= 0 AND cached_prompt_tokens <= prompt_tokens") &&
+			strings.Contains(ddl, "prompt_cache_hit_rate_per_mtok") {
+			return nil
+		}
+		const rebuildSQL = `
+DROP TABLE IF EXISTS routed_billing_charges_new;
+CREATE TABLE routed_billing_charges_new (
+    charge_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    hold_id TEXT NOT NULL UNIQUE,
+    request_id TEXT NOT NULL UNIQUE,
+    account_id TEXT NOT NULL,
+    model TEXT NOT NULL,
+    normalized_model TEXT NOT NULL,
+    funding TEXT NOT NULL CHECK(funding IN ('prepaid','allowance')),
+    day TEXT NOT NULL,
+    prompt_tokens INTEGER NOT NULL CHECK(prompt_tokens >= 0),
+    completion_tokens INTEGER NOT NULL CHECK(completion_tokens >= 0),
+    cached_prompt_tokens INTEGER NOT NULL DEFAULT 0 CHECK(cached_prompt_tokens >= 0 AND cached_prompt_tokens <= prompt_tokens),
+    prompt_rate_per_mtok INTEGER NOT NULL CHECK(prompt_rate_per_mtok > 0),
+    prompt_cache_hit_rate_per_mtok INTEGER NOT NULL DEFAULT 0 CHECK(prompt_cache_hit_rate_per_mtok >= 0),
+    completion_rate_per_mtok INTEGER NOT NULL CHECK(completion_rate_per_mtok > 0),
+    global_multiplier_ppm INTEGER NOT NULL CHECK(global_multiplier_ppm > 0),
+    wholesale_applied INTEGER NOT NULL DEFAULT 0 CHECK(wholesale_applied IN (0,1)),
+    provider_share_bps INTEGER NOT NULL DEFAULT 0 CHECK(provider_share_bps = 0),
+    gross_credits INTEGER NOT NULL CHECK(gross_credits >= 0),
+    provider_credits INTEGER NOT NULL DEFAULT 0 CHECK(provider_credits = 0),
+    operator_credits INTEGER NOT NULL CHECK(operator_credits = gross_credits),
+    settle_reason TEXT NOT NULL,
+    charged_at TEXT NOT NULL
+);
+INSERT INTO routed_billing_charges_new (
+    charge_id, hold_id, request_id, account_id, model, normalized_model, funding, day,
+    prompt_tokens, completion_tokens, cached_prompt_tokens,
+    prompt_rate_per_mtok, prompt_cache_hit_rate_per_mtok, completion_rate_per_mtok, global_multiplier_ppm,
+    wholesale_applied, provider_share_bps, gross_credits, provider_credits, operator_credits,
+    settle_reason, charged_at
+)
+SELECT
+    charge_id, hold_id, request_id, account_id, model, normalized_model, funding, day,
+    prompt_tokens, completion_tokens, cached_prompt_tokens,
+    prompt_rate_per_mtok, prompt_rate_per_mtok, completion_rate_per_mtok, global_multiplier_ppm,
+    wholesale_applied, provider_share_bps, gross_credits, provider_credits, operator_credits,
+    settle_reason, charged_at
+FROM routed_billing_charges;
+DROP TABLE routed_billing_charges;
+ALTER TABLE routed_billing_charges_new RENAME TO routed_billing_charges;
+CREATE INDEX IF NOT EXISTS idx_routed_charges_account ON routed_billing_charges(account_id, funding, day);
+CREATE INDEX IF NOT EXISTS idx_routed_charges_charged_at ON routed_billing_charges(charged_at);
+CREATE TRIGGER IF NOT EXISTS routed_billing_charges_no_update
+BEFORE UPDATE ON routed_billing_charges BEGIN SELECT RAISE(ABORT, 'routed_billing_charges is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS routed_billing_charges_no_delete
+BEFORE DELETE ON routed_billing_charges BEGIN SELECT RAISE(ABORT, 'routed_billing_charges is append-only'); END;
+`
+		if _, err := conn.ExecContext(ctx, rebuildSQL); err != nil {
+			return fmt.Errorf("routed billing: rebuild routed_billing_charges: %w", err)
+		}
+		return nil
+	})
+}
+
+func effectiveRoutedCacheRate(promptRate, cacheRate int64) int64 {
+	if cacheRate <= 0 || cacheRate > promptRate {
+		return promptRate
+	}
+	return cacheRate
+}
+
+// ComputeRoutedCredits prices prompt (split into uncached and cached tokens)
+// and completion tokens using ceiling rounding (matching AllowanceCreditBound)
+// so positive token counts never round down to zero credits and cached tokens
+// never cost more than uncached prompt tokens.
+func ComputeRoutedCredits(promptTokens, cachedPromptTokens, completionTokens int64, rate RateCardEntry, multiplierPPM int64) (int64, error) {
+	if promptTokens < 0 || promptTokens > maxBillableTokens ||
+		cachedPromptTokens < 0 || cachedPromptTokens > promptTokens ||
+		completionTokens < 0 || completionTokens > maxBillableTokens {
+		return 0, fmt.Errorf("%w: token count out of range", ErrRoutedInvalid)
+	}
+	if rate.PromptCreditsPerMtok <= 0 || rate.CompletionCreditsPerMtok <= 0 || multiplierPPM <= 0 {
+		return 0, fmt.Errorf("%w: non-positive rate or multiplier", ErrRoutedInvalid)
+	}
+	effectiveCacheRate := effectiveRoutedCacheRate(rate.PromptCreditsPerMtok, rate.PromptCacheHitCreditsPerMtok)
+	uncachedPrompt := promptTokens - cachedPromptTokens
+	n := new(big.Int).Mul(big.NewInt(uncachedPrompt), big.NewInt(rate.PromptCreditsPerMtok))
+	n.Add(n, new(big.Int).Mul(big.NewInt(cachedPromptTokens), big.NewInt(effectiveCacheRate)))
+	n.Add(n, new(big.Int).Mul(big.NewInt(completionTokens), big.NewInt(rate.CompletionCreditsPerMtok)))
+	n.Mul(n, big.NewInt(multiplierPPM))
+	d := big.NewInt(1_000_000_000_000)
+	n.Add(n, new(big.Int).Sub(d, big.NewInt(1)))
+	n.Quo(n, d)
+	if n.Sign() < 0 {
+		return 0, nil
+	}
+	return clampBigInt64(n), nil
 }
 
 // ComputeRoutedBoundCredits prices the upper-bound token budgets at list-price
@@ -272,6 +385,7 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 		}
 
 		effectivePromptRate := in.PromptRatePerMtok
+		effectiveCacheRate := effectiveRoutedCacheRate(in.PromptRatePerMtok, in.PromptCacheHitRatePerMtok)
 		effectiveCompletionRate := in.CompletionRateMtok
 		effectiveMultiplierPPM := in.GlobalMultiplierPPM
 		effectiveBound := boundCredits
@@ -311,12 +425,13 @@ SELECT EXISTS(SELECT 1 FROM prepaid_balances WHERE account_id = ?1)
 		}
 
 		if chosenFunding == RoutedFundingPrepaid {
-			if wsPrompt, wsCompletion, _, ok, err := wholesaleRateOverrideTx(ctx, conn, in.AccountID, in.NormalizedModel, in.Now); err != nil {
+			if wsPrompt, wsCompletion, wsCacheHit, ok, err := wholesaleRateOverrideTx(ctx, conn, in.AccountID, in.NormalizedModel, in.Now); err != nil {
 				return err
 			} else if ok {
 				// Guarantee members NEVER pay more than non-members on either leg,
 				// even if global_multiplier_ppm < 1_000_000 or PAYG rates drop below wholesale.
 				normalPrompt := scaleRateByMultiplierPPM(in.PromptRatePerMtok, in.GlobalMultiplierPPM)
+				normalCache := scaleRateByMultiplierPPM(effectiveCacheRate, in.GlobalMultiplierPPM)
 				normalCompletion := scaleRateByMultiplierPPM(in.CompletionRateMtok, in.GlobalMultiplierPPM)
 				if wsPrompt < normalPrompt || wsCompletion < normalCompletion {
 					chosenPrompt := min(normalPrompt, wsPrompt)
@@ -329,7 +444,12 @@ SELECT EXISTS(SELECT 1 FROM prepaid_balances WHERE account_id = ?1)
 						if err != nil {
 							return err
 						}
+						chosenCache := min(normalCache, chosenPrompt)
+						if wsCacheHit > 0 {
+							chosenCache = min(chosenCache, wsCacheHit)
+						}
 						effectivePromptRate = chosenPrompt
+						effectiveCacheRate = effectiveRoutedCacheRate(chosenPrompt, chosenCache)
 						effectiveCompletionRate = chosenCompletion
 						effectiveMultiplierPPM = 1_000_000
 						effectiveBound = wsBound
@@ -388,12 +508,12 @@ SELECT EXISTS(SELECT 1 FROM prepaid_balances WHERE account_id = ?1)
 INSERT INTO routed_holds (
     hold_id, account_id, request_id, model, normalized_model, funding, day,
     max_prompt_tokens, max_output_tokens, bound_credits,
-    prompt_rate_per_mtok, completion_rate_per_mtok, global_multiplier_ppm,
+    prompt_rate_per_mtok, prompt_cache_hit_rate_per_mtok, completion_rate_per_mtok, global_multiplier_ppm,
     wholesale_applied, status, created_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)`,
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)`,
 			holdID, in.AccountID, in.RequestID, in.Model, in.NormalizedModel, chosenFunding, day,
 			in.MaxPromptTokens, in.MaxOutputTokens, effectiveBound,
-			effectivePromptRate, effectiveCompletionRate, effectiveMultiplierPPM,
+			effectivePromptRate, effectiveCacheRate, effectiveCompletionRate, effectiveMultiplierPPM,
 			wholesaleAppliedInt, createdAt); err != nil {
 			return fmt.Errorf("routed billing: insert hold: %w", err)
 		}
@@ -402,22 +522,23 @@ INSERT INTO routed_holds (
 			return err
 		}
 		out = RoutedHold{
-			HoldID:              holdID,
-			AccountID:           in.AccountID,
-			RequestID:           in.RequestID,
-			Model:               in.Model,
-			NormalizedModel:     in.NormalizedModel,
-			Funding:             chosenFunding,
-			Day:                 day,
-			MaxPromptTokens:     in.MaxPromptTokens,
-			MaxOutputTokens:     in.MaxOutputTokens,
-			BoundCredits:        effectiveBound,
-			PromptRatePerMtok:   effectivePromptRate,
-			CompletionRateMtok:  effectiveCompletionRate,
-			GlobalMultiplierPPM: effectiveMultiplierPPM,
-			WholesaleApplied:    wholesaleApplied,
-			Status:              "active",
-			CreatedAt:           createdAt,
+			HoldID:                    holdID,
+			AccountID:                 in.AccountID,
+			RequestID:                 in.RequestID,
+			Model:                     in.Model,
+			NormalizedModel:           in.NormalizedModel,
+			Funding:                   chosenFunding,
+			Day:                       day,
+			MaxPromptTokens:           in.MaxPromptTokens,
+			MaxOutputTokens:           in.MaxOutputTokens,
+			BoundCredits:              effectiveBound,
+			PromptRatePerMtok:         effectivePromptRate,
+			PromptCacheHitRatePerMtok: effectiveCacheRate,
+			CompletionRateMtok:        effectiveCompletionRate,
+			GlobalMultiplierPPM:       effectiveMultiplierPPM,
+			WholesaleApplied:          wholesaleApplied,
+			Status:                    "active",
+			CreatedAt:                 createdAt,
 		}
 		return nil
 	})
@@ -460,10 +581,13 @@ func (s *Store) CloseRoutedHold(ctx context.Context, in RoutedCloseInput) (Route
 		}
 
 		promptTok := in.PromptTokens
+		cachedTok := in.CachedPromptTokens
 		compTok := in.CompletionTokens
+		effectiveCacheRate := effectiveRoutedCacheRate(hold.PromptRatePerMtok, hold.PromptCacheHitRatePerMtok)
 		var grossCredits int64
 		if in.UseBound {
 			promptTok = hold.MaxPromptTokens
+			cachedTok = 0
 			compTok = hold.MaxOutputTokens
 			grossCredits = hold.BoundCredits
 		} else {
@@ -472,14 +596,20 @@ func (s *Store) CloseRoutedHold(ctx context.Context, in RoutedCloseInput) (Route
 			} else if promptTok > hold.MaxPromptTokens {
 				promptTok = hold.MaxPromptTokens
 			}
+			if cachedTok < 0 {
+				cachedTok = 0
+			} else if cachedTok > promptTok {
+				cachedTok = promptTok
+			}
 			if compTok < 0 {
 				compTok = 0
 			} else if compTok > hold.MaxOutputTokens {
 				compTok = hold.MaxOutputTokens
 			}
-			computed, err := ComputeRoutedBoundCredits(promptTok, compTok, RateCardEntry{
-				PromptCreditsPerMtok:     hold.PromptRatePerMtok,
-				CompletionCreditsPerMtok: hold.CompletionRateMtok,
+			computed, err := ComputeRoutedCredits(promptTok, cachedTok, compTok, RateCardEntry{
+				PromptCreditsPerMtok:         hold.PromptRatePerMtok,
+				PromptCacheHitCreditsPerMtok: effectiveCacheRate,
+				CompletionCreditsPerMtok:     hold.CompletionRateMtok,
 			}, hold.GlobalMultiplierPPM)
 			if err != nil {
 				return err
@@ -499,13 +629,13 @@ func (s *Store) CloseRoutedHold(ctx context.Context, in RoutedCloseInput) (Route
 INSERT INTO routed_billing_charges (
     hold_id, request_id, account_id, model, normalized_model, funding, day,
     prompt_tokens, completion_tokens, cached_prompt_tokens,
-    prompt_rate_per_mtok, completion_rate_per_mtok, global_multiplier_ppm,
+    prompt_rate_per_mtok, prompt_cache_hit_rate_per_mtok, completion_rate_per_mtok, global_multiplier_ppm,
     wholesale_applied, provider_share_bps, gross_credits, provider_credits, operator_credits,
     settle_reason, charged_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 0, ?, 0, ?, ?, ?)`,
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, ?, ?, ?)`,
 			hold.HoldID, hold.RequestID, hold.AccountID, hold.Model, hold.NormalizedModel, hold.Funding, hold.Day,
-			promptTok, compTok,
-			hold.PromptRatePerMtok, hold.CompletionRateMtok, hold.GlobalMultiplierPPM,
+			promptTok, compTok, cachedTok,
+			hold.PromptRatePerMtok, effectiveCacheRate, hold.CompletionRateMtok, hold.GlobalMultiplierPPM,
 			wholesaleAppliedInt, grossCredits, grossCredits, in.SettleReason, chargedAt)
 		if err != nil {
 			return fmt.Errorf("routed billing: insert charge: %w", err)
@@ -533,27 +663,28 @@ INSERT INTO routed_billing_charges (
 			}
 		}
 		out = RoutedCharge{
-			ChargeID:            chargeID,
-			HoldID:              hold.HoldID,
-			RequestID:           hold.RequestID,
-			AccountID:           hold.AccountID,
-			Model:               hold.Model,
-			NormalizedModel:     hold.NormalizedModel,
-			Funding:             hold.Funding,
-			Day:                 hold.Day,
-			PromptTokens:        promptTok,
-			CompletionTokens:    compTok,
-			CachedPromptTokens:  0,
-			PromptRatePerMtok:   hold.PromptRatePerMtok,
-			CompletionRateMtok:  hold.CompletionRateMtok,
-			GlobalMultiplierPPM: hold.GlobalMultiplierPPM,
-			WholesaleApplied:    hold.WholesaleApplied,
-			ProviderShareBps:    0,
-			GrossCredits:        grossCredits,
-			ProviderCredits:     0,
-			OperatorCredits:     grossCredits,
-			SettleReason:        in.SettleReason,
-			ChargedAt:           chargedAt,
+			ChargeID:                  chargeID,
+			HoldID:                    hold.HoldID,
+			RequestID:                 hold.RequestID,
+			AccountID:                 hold.AccountID,
+			Model:                     hold.Model,
+			NormalizedModel:           hold.NormalizedModel,
+			Funding:                   hold.Funding,
+			Day:                       hold.Day,
+			PromptTokens:              promptTok,
+			CompletionTokens:          compTok,
+			CachedPromptTokens:        cachedTok,
+			PromptRatePerMtok:         hold.PromptRatePerMtok,
+			PromptCacheHitRatePerMtok: effectiveCacheRate,
+			CompletionRateMtok:        hold.CompletionRateMtok,
+			GlobalMultiplierPPM:       hold.GlobalMultiplierPPM,
+			WholesaleApplied:          hold.WholesaleApplied,
+			ProviderShareBps:          0,
+			GrossCredits:              grossCredits,
+			ProviderCredits:           0,
+			OperatorCredits:           grossCredits,
+			SettleReason:              in.SettleReason,
+			ChargedAt:                 chargedAt,
 		}
 		return nil
 	})
@@ -679,13 +810,13 @@ func scanRoutedHoldWhere(ctx context.Context, q allowanceDB, clause, arg string)
 	err := q.QueryRowContext(ctx, `
 SELECT hold_id, account_id, request_id, model, normalized_model, funding, day,
        max_prompt_tokens, max_output_tokens, bound_credits,
-       prompt_rate_per_mtok, completion_rate_per_mtok, global_multiplier_ppm,
+       prompt_rate_per_mtok, prompt_cache_hit_rate_per_mtok, completion_rate_per_mtok, global_multiplier_ppm,
        wholesale_applied, status, created_at, closed_at
   FROM routed_holds
  WHERE `+clause, arg).Scan(
 		&h.HoldID, &h.AccountID, &h.RequestID, &h.Model, &h.NormalizedModel, &h.Funding, &h.Day,
 		&h.MaxPromptTokens, &h.MaxOutputTokens, &h.BoundCredits,
-		&h.PromptRatePerMtok, &h.CompletionRateMtok, &h.GlobalMultiplierPPM,
+		&h.PromptRatePerMtok, &h.PromptCacheHitRatePerMtok, &h.CompletionRateMtok, &h.GlobalMultiplierPPM,
 		&wholesaleAppliedInt, &h.Status, &h.CreatedAt, &closed,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -713,14 +844,14 @@ func scanRoutedChargeWhere(ctx context.Context, q allowanceDB, clause, arg strin
 	err := q.QueryRowContext(ctx, `
 SELECT charge_id, hold_id, request_id, account_id, model, normalized_model, funding, day,
        prompt_tokens, completion_tokens, cached_prompt_tokens,
-       prompt_rate_per_mtok, completion_rate_per_mtok, global_multiplier_ppm,
+       prompt_rate_per_mtok, prompt_cache_hit_rate_per_mtok, completion_rate_per_mtok, global_multiplier_ppm,
        wholesale_applied, provider_share_bps, gross_credits, provider_credits, operator_credits,
        settle_reason, charged_at
   FROM routed_billing_charges
  WHERE `+clause, arg).Scan(
 		&c.ChargeID, &c.HoldID, &c.RequestID, &c.AccountID, &c.Model, &c.NormalizedModel, &c.Funding, &c.Day,
 		&c.PromptTokens, &c.CompletionTokens, &c.CachedPromptTokens,
-		&c.PromptRatePerMtok, &c.CompletionRateMtok, &c.GlobalMultiplierPPM,
+		&c.PromptRatePerMtok, &c.PromptCacheHitRatePerMtok, &c.CompletionRateMtok, &c.GlobalMultiplierPPM,
 		&wholesaleAppliedInt, &c.ProviderShareBps, &c.GrossCredits, &c.ProviderCredits, &c.OperatorCredits,
 		&c.SettleReason, &c.ChargedAt,
 	)

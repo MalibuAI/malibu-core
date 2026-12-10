@@ -64,7 +64,39 @@ func RateFor(rateCard map[string]RateCardEntry, model string) RateCardEntry {
 }
 
 func NormalizeModelKey(model string) string {
+	if catalogKey, ok := publicModelIDs[publicModelIDKey(model)]; ok {
+		return catalogKey
+	}
+	return normalizeModelKeyWithoutPublicIDs(model)
+}
+
+// publicModelIDKey is the exact spelling a public model ID (#117) is matched
+// on: lowercased, trimmed, and without one leading "malibu/". No namespace or
+// suffix normalization applies, so no other spelling changes resolution.
+func publicModelIDKey(model string) string {
+	return strings.TrimPrefix(strings.ToLower(strings.TrimSpace(model)), "malibu/")
+}
+
+// normalizeModelKeyWithoutPublicIDs is NormalizeModelKey without the
+// generated public model ID table (#117). ModelAliases lists equivalents with
+// it so GET /v1/models aliases do not change while public IDs are accept-only.
+//
+// One leading "malibu/" is a client's provider-qualified spelling of the bare
+// ID (malibu/glm-5.3-flash); no catalog key or served artifact uses that
+// namespace. It is dropped only when the result stays outside pool/: pool
+// gates (poolmanifest.IsPoolModelID) match the raw pool/ prefix, so a malibu/
+// spelling must never normalize into the pool namespace.
+func normalizeModelKeyWithoutPublicIDs(model string) string {
 	key := strings.ToLower(strings.TrimSpace(model))
+	if rest, ok := strings.CutPrefix(key, "malibu/"); ok {
+		if normalized := normalizeModelKeyBase(rest); !strings.HasPrefix(normalized, "pool/") {
+			return normalized
+		}
+	}
+	return normalizeModelKeyBase(key)
+}
+
+func normalizeModelKeyBase(key string) string {
 	namespace := ""
 	if slash := strings.IndexByte(key, '/'); slash >= 0 {
 		namespace = key[:slash]
@@ -190,7 +222,7 @@ func normalizeServedAlias(namespace, key string) string {
 // ModelAliases lists existing explicit identities accepted by routing for model.
 // It deliberately does not synthesize the unbounded namespace/suffix spellings.
 func ModelAliases(model string) []string {
-	normalized := NormalizeModelKey(model)
+	normalized := normalizeModelKeyWithoutPublicIDs(model)
 	candidates := map[string]bool{normalized: true}
 	if slash := strings.LastIndexByte(normalized, '/'); slash >= 0 {
 		candidates[normalized[slash+1:]] = true
@@ -201,7 +233,7 @@ func ModelAliases(model string) []string {
 	}
 	aliases := make([]string, 0)
 	for alias := range candidates {
-		if alias != "" && !strings.EqualFold(alias, model) && ModelsEquivalent(alias, model) {
+		if alias != "" && !strings.EqualFold(alias, model) && modelsEquivalentWithoutPublicIDs(alias, model) {
 			aliases = append(aliases, alias)
 		}
 	}
@@ -226,6 +258,17 @@ func ModelsEquivalent(a, b string) bool {
 		return false
 	}
 	return na == nb
+}
+
+func modelsEquivalentWithoutPublicIDs(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	if strings.EqualFold(a, b) {
+		return true
+	}
+	na := normalizeModelKeyWithoutPublicIDs(a)
+	return na != "" && na == normalizeModelKeyWithoutPublicIDs(b)
 }
 
 // IsWholesaleFreeSKU reports whether the original buyer model string is the

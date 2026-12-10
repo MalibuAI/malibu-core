@@ -1,4 +1,5 @@
 id = "google/gemini-4-neon"
+public_id = "gemini-4-neon"
 display_name = "Gemini 4 Neon"
 owned_by = "google"
 created = 1795006977

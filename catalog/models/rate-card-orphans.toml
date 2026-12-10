@@ -8,18 +8,22 @@
 
 [[orphan]]
 id = "hygaard/sage-s2.1-flash-oq4e-mtp"
+public_id = "sage-s2.1-flash"
 reason = "Not served by GET /v1/models; drop from the next signed rate-card release."
 
 [[orphan]]
 id = "liquidai/lfm3-1.7b"
+public_id = "lfm3-1.7b"
 reason = "Not served by GET /v1/models; drop from the next signed rate-card release."
 
 [[orphan]]
 id = "minimaxai/minimax-m3.1-flash-abliterated"
+public_id = "minimax-m3.1-flash-abliterated"
 reason = "Not served by GET /v1/models; drop from the next signed rate-card release."
 
 [[orphan]]
 id = "nemotron-3.5-bolt-74b-a9b"
+public_id = "nemotron-3.5-bolt-74b"
 reason = "Not served by GET /v1/models; drop from the next signed rate-card release."
 
 [[orphan]]
@@ -28,6 +32,7 @@ reason = "Not served by GET /v1/models; drop from the next signed rate-card rele
 
 [[orphan]]
 id = "openuncensored/inkling-2-mini-uncensored"
+public_id = "inkling-2-mini-uncensored"
 reason = "Not served by GET /v1/models; drop from the next signed rate-card release."
 
 [[orphan]]
@@ -44,4 +49,5 @@ reason = "Not served by GET /v1/models; drop from the next signed rate-card rele
 
 [[orphan]]
 id = "z-ai/glm-5.2"
+public_id = "glm-5.2"
 reason = "Not served by GET /v1/models; drop from the next signed rate-card release."

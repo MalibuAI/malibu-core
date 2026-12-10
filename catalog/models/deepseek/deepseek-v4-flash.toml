@@ -1,4 +1,5 @@
 id = "deepseek/deepseek-v4-flash"
+public_id = "deepseek-v4-flash"
 display_name = "DeepSeek V4 Flash"
 owned_by = "deepseek"
 created = 1777000666

@@ -29,6 +29,7 @@ catalog/dist/router-snapshot-metadata.json  generated router metadata (do not ed
 
 ```toml
 id = "acme/widget-1"            # canonical id; must match the file path
+public_id = "widget-1"          # clean buyer-facing id (#117); see Public IDs
 display_name = "Widget 1"       # human name, 1..80 chars
 owned_by = "acme"               # lowercase model author
 created = 1790000000            # Unix seconds
@@ -64,6 +65,43 @@ check. Efforts must follow the canonical order (`none`, `minimal`, `low`,
 `medium`, `high`, `xhigh`, `max`). Aliases are ASCII `<org>/<model>` or
 `<model>` and unique. String values are linted for URLs, IP addresses, local paths, and
 credential-shaped values.
+
+## Public IDs
+
+`public_id` is the short buyer-facing name (`glm-5.3-flash`, `qwen3-coder-30b`):
+lowercase, no namespace, and no quant or format suffix (`-free`, `-4bit`,
+`-8bit`, `-mxfp4-q8`). Entries in `rate-card-orphans.toml` may also carry
+one. It is an additional name for the model. The `id`, the `aliases`, the
+rate-card row and the artifact the nodes serve do not change, and every
+existing ID keeps resolving.
+
+A public ID is matched exactly: case-insensitive, trimmed, with an optional
+leading `malibu/`. Namespace and suffix normalization never apply to it, so
+look-alike spellings such as `mlx-community/Kimi-K3-4bit` resolve exactly as
+before. `make model-registry-generate` writes the table of public IDs that
+do not already resolve into
+`gateway/internal/config/public_model_ids_gen.go` and
+`coordinator/internal/billing/public_model_ids_gen.go`.
+`NormalizeModelKey` on both sides then routes and bills a public ID as its
+catalog key. The check rejects a public ID if it duplicates another public
+ID, or if it is, or already normalizes to, an existing registry id, alias,
+orphan or rate-card row with a different catalog key.
+
+Public IDs are permanent. `catalog/public-model-ids.lock.json` is
+append-only: generation adds new public IDs to it, and a locked ID keeps its
+catalog key after its model drops it. Assigning a locked ID to another model
+fails the check. `catalog/dist/public-model-ids.json` lists every public ID
+with its catalog key and registry id. `test/fixtures/model-key-golden.json`
+pins how every legacy ID resolved before public IDs existed, and the gateway
+and coordinator tests assert it.
+
+Public IDs and the `malibu/` prefix are request-time spellings handled by the
+Go gateway and coordinator only. The Python normalizer ports
+(`scripts/tests/fixtures/normalize_model_key_cases.json`) work on catalog
+keys and served artifact IDs, not on buyer request strings, and do not need
+them.
+
+Public IDs are accept-only for now: `GET /v1/models` does not list them yet.
 
 ## Commands
 

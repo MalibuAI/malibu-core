@@ -1,4 +1,5 @@
 id = "qwen/qwen3.8-27b"
+public_id = "qwen3.8-27b"
 display_name = "Qwen3.8 27B"
 owned_by = "qwen"
 created = 1786722910

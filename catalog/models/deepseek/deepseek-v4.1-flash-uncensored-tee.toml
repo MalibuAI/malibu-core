@@ -1,4 +1,5 @@
 id = "deepseek/deepseek-v4.1-flash-uncensored-tee"
+public_id = "deepseek-v4.1-flash-uncensored-tee"
 display_name = "DeepSeek V4.1 Flash Uncensored (TEE)"
 owned_by = "deepseek"
 created = 1796856677

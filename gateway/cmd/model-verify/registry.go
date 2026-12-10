@@ -66,6 +66,7 @@ type Verification struct {
 // Model is one canonical registry entry (catalog/models/<org>/<model>.toml).
 type Model struct {
 	ID              string          `toml:"id"`
+	PublicID        string          `toml:"public_id"`
 	DisplayName     string          `toml:"display_name"`
 	OwnedBy         string          `toml:"owned_by"`
 	Created         int64           `toml:"created"`
@@ -98,8 +99,9 @@ func (m Model) MaxPromptTokens() int {
 
 // Orphan is a rate-card row that intentionally maps to no registry model.
 type Orphan struct {
-	ID     string `toml:"id"`
-	Reason string `toml:"reason"`
+	ID       string `toml:"id"`
+	PublicID string `toml:"public_id"`
+	Reason   string `toml:"reason"`
 }
 
 type orphanFile struct {
@@ -110,10 +112,12 @@ type orphanFile struct {
 type Registry struct {
 	Models  []Model
 	Orphans []Orphan
+	// PublicIDLock is the append-only public ID -> catalog key lock (#117).
+	PublicIDLock map[string]string
 }
 
 var requiredModelKeys = [][]string{
-	{"id"}, {"display_name"}, {"owned_by"}, {"created"}, {"aliases"},
+	{"id"}, {"public_id"}, {"display_name"}, {"owned_by"}, {"created"}, {"aliases"},
 	{"context_window"}, {"max_output_tokens"}, {"trust_tier"}, {"uncensored"}, {"status"},
 	{"capabilities", "vision"}, {"capabilities", "tools"}, {"capabilities", "custom_tools"},
 	{"capabilities", "reasoning"}, {"capabilities", "supported_reasoning_efforts"},
@@ -198,6 +202,12 @@ func LoadRegistry(root string) (*Registry, []error) {
 		errs = append(errs, fmt.Errorf("walk %s: %w", registryDir, walkErr))
 	}
 	sort.Slice(reg.Models, func(i, j int) bool { return reg.Models[i].ID < reg.Models[j].ID })
+	lock, err := loadPublicIDLock(root)
+	if err != nil {
+		errs = append(errs, err)
+		lock = map[string]string{}
+	}
+	reg.PublicIDLock = lock
 	return reg, errs
 }
 
@@ -500,13 +510,13 @@ func validateUniqueness(models []Model) []error {
 			continue
 		}
 		claim(strings.ToLower(m.ID), byLower, o, "id", m.ID)
-		claim(config.NormalizeModelKey(m.ID), byNorm, o, "id (normalized)", m.ID)
+		claim(config.NormalizeModelKeyWithoutPublicIDs(m.ID), byNorm, o, "id (normalized)", m.ID)
 	}
 	for _, m := range models {
 		o := owner{m.ID, m.RelPath}
 		for _, a := range m.Aliases {
 			claim(strings.ToLower(a), byLower, o, "alias", a)
-			claim(config.NormalizeModelKey(a), byNorm, o, "alias (normalized)", a)
+			claim(config.NormalizeModelKeyWithoutPublicIDs(a), byNorm, o, "alias (normalized)", a)
 		}
 	}
 	return errs
@@ -560,16 +570,16 @@ func resolveModelByKey(models []Model, key string) (Model, bool) {
 			}
 		}
 	}
-	norm := config.NormalizeModelKey(key)
+	norm := config.NormalizeModelKeyWithoutPublicIDs(key)
 	if norm == "" {
 		return Model{}, false
 	}
 	for _, m := range models {
-		if config.NormalizeModelKey(m.ID) == norm {
+		if config.NormalizeModelKeyWithoutPublicIDs(m.ID) == norm {
 			return m, true
 		}
 		for _, a := range m.Aliases {
-			if config.NormalizeModelKey(a) == norm {
+			if config.NormalizeModelKeyWithoutPublicIDs(a) == norm {
 				return m, true
 			}
 		}

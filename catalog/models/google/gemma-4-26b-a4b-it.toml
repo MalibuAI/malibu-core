@@ -1,4 +1,5 @@
 id = "google/gemma-4-26b-a4b-it"
+public_id = "gemma-4-26b"
 display_name = "Gemma 4 26B A4B IT"
 owned_by = "google"
 created = 1775227989

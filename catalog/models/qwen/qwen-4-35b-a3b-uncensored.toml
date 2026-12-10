@@ -1,4 +1,5 @@
 id = "qwen/qwen-4-35b-a3b-uncensored"
+public_id = "qwen-4-35b-uncensored"
 display_name = "Qwen 4 35B A3B Uncensored"
 owned_by = "qwen"
 created = 1796856677

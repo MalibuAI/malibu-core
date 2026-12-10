@@ -13,6 +13,7 @@ import (
 )
 
 const validModelTOML = `id = "acme/widget-1"
+public_id = "widget-one"
 display_name = "Widget 1"
 owned_by = "acme"
 created = 1790000000
@@ -53,6 +54,7 @@ func fixtureRoot(t *testing.T) string {
 	writeFile(t, root, "catalog/models/acme/widget-1.toml", validModelTOML)
 	gadget := strings.NewReplacer(
 		`id = "acme/widget-1"`, `id = "acme/gadget-2"`,
+		`public_id = "widget-one"`, `public_id = "gadget-two"`,
 		`display_name = "Widget 1"`, `display_name = "Gadget 2"`,
 		`aliases = ["widget-1"]`, `aliases = []`,
 		`trust_tier = "routed"`, `trust_tier = "apple_silicon"`,
@@ -70,7 +72,8 @@ func loadAndValidate(t *testing.T, root string) []error {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return append(errs, ValidateRateCardParity(reg, rows)...)
+	errs = append(errs, ValidateRateCardParity(reg, rows)...)
+	return append(errs, ValidatePublicIDs(reg, rows)...)
 }
 
 func requireErrContaining(t *testing.T, errs []error, want string) {
@@ -111,6 +114,22 @@ func TestRegistryRejections(t *testing.T) {
 	}{
 		{"unknown key", func(s string) string { return s + "\n[extra]\nfoo = 1\n" }, "", "unknown keys"},
 		{"missing required key", func(s string) string { return strings.Replace(s, "uncensored = false\n", "", 1) }, "", `required key "uncensored"`},
+		{"missing public_id", func(s string) string { return strings.Replace(s, "public_id = \"widget-one\"\n", "", 1) }, "", `required key "public_id"`},
+		{"public_id with namespace", func(s string) string {
+			return strings.Replace(s, `public_id = "widget-one"`, `public_id = "acme/widget-1"`, 1)
+		}, "", "public_id \"acme/widget-1\" must match"},
+		{"public_id uppercase", func(s string) string {
+			return strings.Replace(s, `public_id = "widget-one"`, `public_id = "Widget-1"`, 1)
+		}, "", "must match"},
+		{"public_id quant suffix", func(s string) string {
+			return strings.Replace(s, `public_id = "widget-one"`, `public_id = "widget-1-4bit"`, 1)
+		}, "", "must not end in"},
+		{"public_id shadows another model", func(s string) string {
+			return strings.Replace(s, `public_id = "widget-one"`, `public_id = "gadget-two"`, 1)
+		}, "", "collides with"},
+		{"public_id shadows existing identity", func(s string) string {
+			return strings.Replace(s, `public_id = "widget-one"`, `public_id = "widget-1"`, 1)
+		}, "", "is an existing identity"},
 		{"missing capability key", func(s string) string { return strings.Replace(s, "custom_tools = false\n", "", 1) }, "", `"capabilities.custom_tools"`},
 		{"wrong path", nil, "catalog/models/other/widget-1.toml", "file must live at"},
 		{"reasoning without efforts", func(s string) string {
@@ -249,7 +268,7 @@ func TestArtifactsDeterministicAndDriftChecked(t *testing.T) {
 	if !reflect.DeepEqual(a1, a2) {
 		t.Fatal("artifacts are not deterministic")
 	}
-	if errs := CheckArtifacts(root, a1); len(errs) != 2 {
+	if errs := CheckArtifacts(root, a1); len(errs) != 6 {
 		t.Fatalf("missing artifacts must be reported, got %v", errs)
 	}
 	if err := WriteArtifacts(root, a1); err != nil {
@@ -260,6 +279,14 @@ func TestArtifactsDeterministicAndDriftChecked(t *testing.T) {
 	}
 	writeFile(t, root, "catalog/dist/verified-models.json", "{}\n")
 	requireErrContaining(t, CheckArtifacts(root, a1), "out of date")
+	writeFile(t, root, "coordinator/internal/billing/public_model_ids_gen.go", "package billing\n")
+	requireErrContaining(t, CheckArtifacts(root, a1), "public_model_ids_gen.go is out of date")
+	if !strings.Contains(string(a1[publicIDLockFile]), `"gadget-two": "acme/gadget-2"`) {
+		t.Fatalf("lock missing fixture entry:\n%s", a1[publicIDLockFile])
+	}
+	if !strings.Contains(string(a1["gateway/internal/config/public_model_ids_gen.go"]), `"gadget-two": "acme/gadget-2"`) {
+		t.Fatalf("generated public ID table missing fixture entry:\n%s", a1["gateway/internal/config/public_model_ids_gen.go"])
+	}
 	writeFile(t, root, "catalog/dist/extra.json", "{}\n")
 	requireErrContaining(t, CheckArtifacts(root, a1), "extra.json is not generated")
 	_ = os.Remove(filepath.Join(root, "catalog/dist/extra.json"))
@@ -430,4 +457,70 @@ func TestStampVerificationBindsClaims(t *testing.T) {
 	// Any claim change invalidates the block.
 	writeFile(t, root, "catalog/models/acme/widget-1.toml", strings.Replace(string(b), "max_output_tokens = 32768", "max_output_tokens = 65536", 1))
 	requireErrContaining(t, loadAndValidate(t, root), "claims changed since verification")
+}
+
+// #117: a public ID is permanent. Once locked it keeps its catalog key after
+// its model drops it, and it cannot be reassigned to another model.
+func TestPublicIDLockIsAppendOnly(t *testing.T) {
+	root := fixtureRoot(t)
+	reg, errs := LoadRegistry(root)
+	if len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	arts, err := Artifacts(reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteArtifacts(root, arts); err != nil {
+		t.Fatal(err)
+	}
+
+	// Renaming widget's public ID keeps the old one, still on widget.
+	raw, _ := os.ReadFile(filepath.Join(root, "catalog/models/acme/widget-1.toml"))
+	writeFile(t, root, "catalog/models/acme/widget-1.toml", strings.Replace(string(raw), `public_id = "widget-one"`, `public_id = "widget-uno"`, 1))
+	if errs := loadAndValidate(t, root); len(errs) != 0 {
+		t.Fatalf("renaming a public ID must be allowed: %v", errs)
+	}
+	reg, _ = LoadRegistry(root)
+	table := publicIDTable(reg)
+	if table["widget-one"] != "acme/widget-1" || table["widget-uno"] != "acme/widget-1" {
+		t.Fatalf("retired public ID dropped: %v", table)
+	}
+
+	// Reassigning the retired ID to gadget is refused.
+	raw, _ = os.ReadFile(filepath.Join(root, "catalog/models/acme/gadget-2.toml"))
+	writeFile(t, root, "catalog/models/acme/gadget-2.toml", strings.Replace(string(raw), `public_id = "gadget-two"`, `public_id = "widget-one"`, 1))
+	requireErrContaining(t, loadAndValidate(t, root), "cannot be reassigned")
+}
+
+func TestCheckPublicIDLockAppendOnly(t *testing.T) {
+	base := map[string]string{"widget-one": "acme/widget-1", "gadget-two": "acme/gadget-2"}
+	if errs := CheckPublicIDLockAppendOnly(base, map[string]string{"widget-one": "acme/widget-1", "gadget-two": "acme/gadget-2", "new-one": "acme/new-1"}); len(errs) != 0 {
+		t.Fatalf("appending must pass: %v", errs)
+	}
+	requireErrContaining(t, CheckPublicIDLockAppendOnly(base, map[string]string{"widget-one": "acme/widget-1"}), `"gadget-two" was removed`)
+	requireErrContaining(t, CheckPublicIDLockAppendOnly(base, map[string]string{"widget-one": "acme/other", "gadget-two": "acme/gadget-2"}), "cannot be reassigned")
+
+	root := fixtureRoot(t)
+	reg, _ := LoadRegistry(root)
+	arts, err := Artifacts(reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteArtifacts(root, arts); err != nil {
+		t.Fatal(err)
+	}
+	basePath := filepath.Join(t.TempDir(), "base.json")
+	if err := os.WriteFile(basePath, arts[publicIDLockFile], 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr strings.Builder
+	if code := run([]string{"-root", root, "-lock-base", basePath}, &stdout, &stderr); code != 0 {
+		t.Fatalf("unchanged lock must pass: %s", stderr.String())
+	}
+	writeFile(t, root, publicIDLockFile, "{\"schema_version\":\"malibu.public-model-ids-lock.v1\",\"comment\":\"\",\"public_ids\":{}}\n")
+	stderr.Reset()
+	if code := run([]string{"-root", root, "-lock-base", basePath}, &stdout, &stderr); code == 0 || !strings.Contains(stderr.String(), "was removed") {
+		t.Fatalf("emptied lock must fail: %d %s", code, stderr.String())
+	}
 }

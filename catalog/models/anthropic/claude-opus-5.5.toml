@@ -1,4 +1,5 @@
 id = "anthropic/claude-opus-5.5"
+public_id = "claude-opus-5.5"
 display_name = "Claude Opus 5.5"
 owned_by = "anthropic"
 created = 1790094732

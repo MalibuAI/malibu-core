@@ -1,4 +1,5 @@
 id = "z-ai/glm-4.5-air"
+public_id = "glm-4.5-air"
 display_name = "GLM 4.5 Air"
 owned_by = "z-ai"
 created = 1753471258

@@ -1,0 +1,335 @@
+{
+  "schema_version": "malibu.public-model-ids.v1",
+  "comment": "Generated from catalog/models/**/*.toml by gateway/cmd/model-verify -write. Do not edit.",
+  "models": [
+    {
+      "public_id": "claude-fable-5.2",
+      "catalog_key": "anthropic/claude-fable-5.2",
+      "registry_id": "anthropic/claude-fable-5.2",
+      "resolves_without_table": false,
+      "retired": false
+    },
+    {
+      "public_id": "claude-opus-5.5",
+      "catalog_key": "anthropic/claude-opus-5.5",
+      "registry_id": "anthropic/claude-opus-5.5",
+      "resolves_without_table": false,
+      "retired": false
+    },
+    {
+      "public_id": "claude-sonnet-5.5",
+      "catalog_key": "anthropic/claude-sonnet-5.5",
+      "registry_id": "anthropic/claude-sonnet-5.5",
+      "resolves_without_table": false,
+      "retired": false
+    },
+    {
+      "public_id": "daisyrose-27b",
+      "catalog_key": "radixark/daisyrose-27b",
+      "registry_id": "radixark/daisyrose-27b",
+      "resolves_without_table": true,
+      "retired": false
+    },
+    {
+      "public_id": "deepseek-v4-flash",
+      "catalog_key": "deepseek/deepseek-v4-flash",
+      "registry_id": "deepseek/deepseek-v4-flash",
+      "resolves_without_table": false,
+      "retired": false
+    },
+    {
+      "public_id": "deepseek-v4-flash-abliterated",
+      "catalog_key": "deepseek/deepseek-v4-flash-abliterated",
+      "registry_id": "deepseek/deepseek-v4-flash-abliterated",
+      "resolves_without_table": false,
+      "retired": false
+    },
+    {
+      "public_id": "deepseek-v4-pro-0813",
+      "catalog_key": "deepseek/deepseek-v4-pro-0813",
+      "registry_id": "deepseek/deepseek-v4-pro-0813",
+      "resolves_without_table": false,
+      "retired": false
+    },
+    {
+      "public_id": "deepseek-v4.1-flash",
+      "catalog_key": "deepseek/deepseek-v4.1-flash",
+      "registry_id": "deepseek/deepseek-v4.1-flash",
+      "resolves_without_table": false,
+      "retired": false
+    },
+    {
+      "public_id": "deepseek-v4.1-flash-uncensored",
+      "catalog_key": "deepseek/deepseek-v4.1-flash-uncensored",
+      "registry_id": "deepseek/deepseek-v4.1-flash-uncensored",
+      "resolves_without_table": false,
+      "retired": false
+    },
+    {
+      "public_id": "deepseek-v4.1-flash-uncensored-tee",
+      "catalog_key": "deepseek/deepseek-v4.1-flash-uncensored-tee",
+      "registry_id": "deepseek/deepseek-v4.1-flash-uncensored-tee",
+      "resolves_without_table": false,
+      "retired": false
+    },
+    {
+      "public_id": "dolphin-mistral-24b-venice",
+      "catalog_key": "cognitivecomputations/dolphin-mistral-24b-venice-edition",
+      "registry_id": "cognitivecomputations/dolphin-mistral-24b-venice-edition",
+      "resolves_without_table": false,
+      "retired": false
+    },
+    {
+      "public_id": "gemini-4-neon",
+      "catalog_key": "gemini-4-neon",
+      "registry_id": "google/gemini-4-neon",
+      "resolves_without_table": true,
+      "retired": false
+    },
+    {
+      "public_id": "gemma-4-26b",
+      "catalog_key": "google-gemma-4-26b-a4b-it",
+      "registry_id": "google/gemma-4-26b-a4b-it",
+      "resolves_without_table": false,
+      "retired": false
+    },
+    {
+      "public_id": "glm-4.5-air",
+      "catalog_key": "z-ai/glm-4.5-air",
+      "registry_id": "z-ai/glm-4.5-air",
+      "resolves_without_table": true,
+      "retired": false
+    },
+    {
+      "public_id": "glm-5.2",
+      "catalog_key": "z-ai/glm-5.2",
+      "registry_id": "z-ai/glm-5.2",
+      "resolves_without_table": true,
+      "retired": false
+    },
+    {
+      "public_id": "glm-5.3",
+      "catalog_key": "z-ai/glm-5.3",
+      "registry_id": "z-ai/glm-5.3",
+      "resolves_without_table": true,
+      "retired": false
+    },
+    {
+      "public_id": "glm-5.3-flash",
+      "catalog_key": "zai-org/glm-5.3-flash",
+      "registry_id": "z-ai/glm-5.3-flash",
+      "resolves_without_table": true,
+      "retired": false
+    },
+    {
+      "public_id": "glm-5.3-flash-uncensored",
+      "catalog_key": "zai-org/glm-5.3-flash-uncensored",
+      "registry_id": "Solstice-AI/GLM-5.3-Flash-UNCENSORED-mlx-oQ4e-DFlash2",
+      "resolves_without_table": true,
+      "retired": false
+    },
+    {
+      "public_id": "glm-5.3-uncensored",
+      "catalog_key": "zai-org/glm-5.3-uncensored",
+      "registry_id": "zai-org/glm-5.3-uncensored",
+      "resolves_without_table": false,
+      "retired": false
+    },
+    {
+      "public_id": "gpt-6.2-astra",
+      "catalog_key": "gpt-6.2-astra",
+      "registry_id": "openai/gpt-6.2-astra",
+      "resolves_without_table": true,
+      "retired": false
+    },
+    {
+      "public_id": "gpt-oss-120b",
+      "catalog_key": "openai/gpt-oss-120b",
+      "registry_id": "openai/gpt-oss-120b",
+      "resolves_without_table": true,
+      "retired": false
+    },
+    {
+      "public_id": "gpt-oss-20b",
+      "catalog_key": "openai/gpt-oss-20b",
+      "registry_id": "openai/gpt-oss-20b",
+      "resolves_without_table": true,
+      "retired": false
+    },
+    {
+      "public_id": "inkling-2-mini",
+      "catalog_key": "thinkingmachines/inkling-2-mini",
+      "registry_id": "thinkingmachines/inkling-2-mini",
+      "resolves_without_table": true,
+      "retired": false
+    },
+    {
+      "public_id": "inkling-2-mini-uncensored",
+      "catalog_key": "openuncensored/inkling-2-mini-uncensored",
+      "registry_id": "openuncensored/inkling-2-mini-uncensored",
+      "resolves_without_table": true,
+      "retired": false
+    },
+    {
+      "public_id": "kimi-k3",
+      "catalog_key": "moonshotai/kimi-k3",
+      "registry_id": "moonshotai/kimi-k3",
+      "resolves_without_table": false,
+      "retired": false
+    },
+    {
+      "public_id": "kimi-k3.1-pro",
+      "catalog_key": "moonshotai/kimi-k3.1-pro",
+      "registry_id": "moonshotai/kimi-k3.1-pro",
+      "resolves_without_table": false,
+      "retired": false
+    },
+    {
+      "public_id": "kimi-k3.1-pro-uncensored",
+      "catalog_key": "moonshotai/kimi-k3.1-pro-uncensored",
+      "registry_id": "moonshotai/kimi-k3.1-pro-uncensored",
+      "resolves_without_table": false,
+      "retired": false
+    },
+    {
+      "public_id": "lfm3-1.7b",
+      "catalog_key": "liquidai/lfm3-1.7b",
+      "registry_id": "liquidai/lfm3-1.7b",
+      "resolves_without_table": false,
+      "retired": false
+    },
+    {
+      "public_id": "llama-3.1-8b-instruct",
+      "catalog_key": "meta-llama/llama-3.1-8b-instruct",
+      "registry_id": "meta-llama/llama-3.1-8b-instruct",
+      "resolves_without_table": true,
+      "retired": false
+    },
+    {
+      "public_id": "llama-3.2-3b-instruct",
+      "catalog_key": "meta-llama/llama-3.2-3b-instruct",
+      "registry_id": "mlx-community/Llama-3.2-3B-Instruct-4bit",
+      "resolves_without_table": true,
+      "retired": false
+    },
+    {
+      "public_id": "minimax-m3.1-flash",
+      "catalog_key": "minimaxai/minimax-m3.1-flash",
+      "registry_id": "minimax/minimax-m3.1-flash",
+      "resolves_without_table": false,
+      "retired": false
+    },
+    {
+      "public_id": "minimax-m3.1-flash-abliterated",
+      "catalog_key": "minimaxai/minimax-m3.1-flash-abliterated",
+      "registry_id": "minimaxai/minimax-m3.1-flash-abliterated",
+      "resolves_without_table": false,
+      "retired": false
+    },
+    {
+      "public_id": "nemotron-3-nano-30b",
+      "catalog_key": "nemotron-3-nano-30b-a3b",
+      "registry_id": "nvidia/nemotron-3-nano-30b-a3b",
+      "resolves_without_table": false,
+      "retired": false
+    },
+    {
+      "public_id": "nemotron-3.5-bolt-74b",
+      "catalog_key": "nemotron-3.5-bolt-74b-a9b",
+      "registry_id": "nemotron-3.5-bolt-74b-a9b",
+      "resolves_without_table": false,
+      "retired": false
+    },
+    {
+      "public_id": "qwen-4-35b-uncensored",
+      "catalog_key": "qwen-4-35b-a3b-uncensored",
+      "registry_id": "qwen/qwen-4-35b-a3b-uncensored",
+      "resolves_without_table": false,
+      "retired": false
+    },
+    {
+      "public_id": "qwen3-30b-2507",
+      "catalog_key": "qwen3-30b-a3b-instruct-2507",
+      "registry_id": "qwen/qwen3-30b-a3b-instruct-2507",
+      "resolves_without_table": false,
+      "retired": false
+    },
+    {
+      "public_id": "qwen3-32b",
+      "catalog_key": "qwen3-32b",
+      "registry_id": "qwen/qwen3-32b",
+      "resolves_without_table": true,
+      "retired": false
+    },
+    {
+      "public_id": "qwen3-8b",
+      "catalog_key": "qwen3-8b",
+      "registry_id": "mlx-community/Qwen3-8B-4bit",
+      "resolves_without_table": true,
+      "retired": false
+    },
+    {
+      "public_id": "qwen3-coder-30b",
+      "catalog_key": "qwen3-coder-30b-a3b-instruct",
+      "registry_id": "qwen/qwen3-coder-30b-a3b-instruct",
+      "resolves_without_table": false,
+      "retired": false
+    },
+    {
+      "public_id": "qwen3.5-27b",
+      "catalog_key": "qwen3.5-27b",
+      "registry_id": "qwen/qwen3.5-27b",
+      "resolves_without_table": true,
+      "retired": false
+    },
+    {
+      "public_id": "qwen3.5-35b",
+      "catalog_key": "qwen3.5-35b-a3b",
+      "registry_id": "qwen/qwen3.5-35b-a3b",
+      "resolves_without_table": false,
+      "retired": false
+    },
+    {
+      "public_id": "qwen3.6-27b",
+      "catalog_key": "qwen3.6-27b",
+      "registry_id": "qwen/qwen3.6-27b",
+      "resolves_without_table": true,
+      "retired": false
+    },
+    {
+      "public_id": "qwen3.6-35b",
+      "catalog_key": "qwen3.6-35b-a3b",
+      "registry_id": "qwen/qwen3.6-35b-a3b",
+      "resolves_without_table": false,
+      "retired": false
+    },
+    {
+      "public_id": "qwen3.8-27b",
+      "catalog_key": "qwen3.8-27b",
+      "registry_id": "qwen/qwen3.8-27b",
+      "resolves_without_table": true,
+      "retired": false
+    },
+    {
+      "public_id": "qwen3.8-27b-uncensored",
+      "catalog_key": "qwen3.8-27b-uncensored",
+      "registry_id": "qwen3.8-27b-uncensored",
+      "resolves_without_table": true,
+      "retired": false
+    },
+    {
+      "public_id": "ripple-65b-preview",
+      "catalog_key": "ricursiveai/ripple-65b-preview",
+      "registry_id": "ricursiveai/ripple-65b-preview",
+      "resolves_without_table": false,
+      "retired": false
+    },
+    {
+      "public_id": "sage-s2.1-flash",
+      "catalog_key": "hygaard/sage-s2.1-flash-oq4e-mtp",
+      "registry_id": "hygaard/sage-s2.1-flash-oq4e-mtp",
+      "resolves_without_table": false,
+      "retired": false
+    }
+  ]
+}

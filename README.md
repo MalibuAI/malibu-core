@@ -1,5 +1,10 @@
 # Malibu Core
 
+[![Gateway status](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2FMalibuAI%2Fmalibu-core%2Fstatus-badges%2Fstatus.json)](https://api.malibu.tech/healthz)
+[![Gateway latency](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2FMalibuAI%2Fmalibu-core%2Fstatus-badges%2Flatency.json)](https://github.com/MalibuAI/malibu-core/actions/workflows/status-badge.yml)
+[![Probe-verified models](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2FMalibuAI%2Fmalibu-core%2Fstatus-badges%2Fverified-models.json)](catalog/dist/verified-models.json)
+[![Live models](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2FMalibuAI%2Fmalibu-core%2Fstatus-badges%2Fmodels-live.json)](https://api.malibu.tech/v1/models)
+
 Core backend services, protocol crates, signed catalog, and verification harness
 for the Malibu network (`MalibuAI/malibu-core`).
 

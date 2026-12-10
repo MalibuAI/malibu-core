@@ -77,8 +77,28 @@ func TestNormalizeRoutedReasoningEffortAndCapabilities(t *testing.T) {
 		t.Fatalf("unmapped high = (%q, %v), want (high, true)", got, ok)
 	}
 
+	// DeepSeek V4.1 Flash rejects "medium"; gateway normalizes medium -> high.
+	dsFlash := RouterBackendModelConfig{ID: "deepseek/deepseek-v4.1-flash", Reasoning: true}
+	if got := dsFlash.EffectiveSupportedReasoningEfforts(); !slices.Equal(got, []string{"none", "low", "high", "max"}) {
+		t.Fatalf("deepseek-v4.1-flash efforts = %v", got)
+	}
+	if got, ok := NormalizeRoutedReasoningEffort(dsFlash, "medium"); !ok || got != "high" {
+		t.Fatalf("deepseek-v4.1-flash medium = (%q, %v), want (high, true)", got, ok)
+	}
+
+	// Qwen 3.8 27B rejects "high" and "max"; gateway normalizes them to medium.
+	qwen38 := RouterBackendModelConfig{ID: "qwen/qwen3.8-27b", Reasoning: true}
+	if got := qwen38.EffectiveSupportedReasoningEfforts(); !slices.Equal(got, []string{"none", "low", "medium"}) {
+		t.Fatalf("qwen3.8-27b efforts = %v", got)
+	}
+	for _, in := range []string{"high", "max"} {
+		if got, ok := NormalizeRoutedReasoningEffort(qwen38, in); !ok || got != "medium" {
+			t.Fatalf("qwen3.8-27b %q = (%q, %v), want (medium, true)", in, got, ok)
+		}
+	}
+
 	// Unrestricted model leaves valid values untouched and rejects unknown values.
-	unrestricted := RouterBackendModelConfig{ID: "deepseek/deepseek-v4.1-flash", Reasoning: true}
+	unrestricted := RouterBackendModelConfig{ID: "z-ai/glm-5.3", Reasoning: true}
 	if got, ok := NormalizeRoutedReasoningEffort(unrestricted, "medium"); !ok || got != "medium" {
 		t.Fatalf("unrestricted medium = (%q, %v), want (medium, true)", got, ok)
 	}
@@ -96,19 +116,29 @@ func TestNormalizeRoutedReasoningEffortAndCapabilities(t *testing.T) {
 
 func TestIsOpenAICustomToolModel(t *testing.T) {
 	for _, id := range []string{"openai/gpt-6.2-astra", "gpt-6.2-astra", "openai/gpt-5-mini", "gpt-5"} {
+		if !IsOpenAIGPT5Or6Model(id) {
+			t.Fatalf("IsOpenAIGPT5Or6Model(%q) = false, want true", id)
+		}
+	}
+	for _, id := range []string{"openai/gpt-5-mini", "gpt-5"} {
 		if !IsOpenAICustomToolModel(id) {
 			t.Fatalf("IsOpenAICustomToolModel(%q) = false, want true", id)
 		}
 	}
-	for _, id := range []string{"openai/gpt-oss-20b", "openai/gpt-oss-120b", "zai-org/glm-5.3-flash", "qwen/qwen-4-35b-a3b-uncensored"} {
+	for _, id := range []string{"openai/gpt-6.2-astra", "gpt-6.2-astra", "openai/gpt-oss-20b", "openai/gpt-oss-120b", "zai-org/glm-5.3-flash", "qwen/qwen-4-35b-a3b-uncensored"} {
 		if IsOpenAICustomToolModel(id) {
 			t.Fatalf("IsOpenAICustomToolModel(%q) = true, want false", id)
 		}
 	}
 	boolFalse := false
-	explicitOff := RouterBackendModelConfig{ID: "openai/gpt-6.2-astra", CustomTools: &boolFalse}
+	explicitOff := RouterBackendModelConfig{ID: "openai/gpt-5", CustomTools: &boolFalse}
 	if explicitOff.EffectiveCustomTools() {
-		t.Fatal("explicit custom_tools:false must override GPT-5/6 default")
+		t.Fatal("explicit custom_tools:false must override GPT-5 default")
+	}
+	boolTrue := true
+	explicitOn := RouterBackendModelConfig{ID: "openai/gpt-6.2-astra", CustomTools: &boolTrue}
+	if !explicitOn.EffectiveCustomTools() {
+		t.Fatal("explicit custom_tools:true must override default")
 	}
 }
 

@@ -14,7 +14,11 @@ vision = true
 tools = true
 custom_tools = false
 reasoning = true
-supported_reasoning_efforts = ["low", "medium", "high"]
-reasoning_effort_map = {}
+supported_reasoning_efforts = ["none", "low", "medium"]
+reasoning_effort_map = { high = "medium", max = "medium" }
 reasoning_field = "reasoning_content"
 response_format = true
+
+[probe]
+max_prompt_tokens = 80
+reason = "Native Qwen 3.8 chat template framing adds ~50 tokens (verified clean with no hidden system prompt)."

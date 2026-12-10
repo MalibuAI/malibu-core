@@ -122,12 +122,16 @@
       "max_output_tokens": 131072,
       "owned_by": "deepseek",
       "reasoning": true,
+      "reasoning_effort_map": {
+        "medium": "high"
+      },
       "reasoning_field": "reasoning_content",
       "response_format": true,
       "supported_reasoning_efforts": [
+        "none",
         "low",
-        "medium",
-        "high"
+        "high",
+        "max"
       ],
       "tools": true,
       "vision": true
@@ -336,7 +340,7 @@
       ],
       "context_window": 400000,
       "created_at": 1794938423,
-      "custom_tools": true,
+      "custom_tools": false,
       "discovery_enrich": false,
       "id": "openai/gpt-6.2-astra",
       "max_output_tokens": 128000,
@@ -569,12 +573,16 @@
       "max_output_tokens": 235929,
       "owned_by": "qwen",
       "reasoning": true,
+      "reasoning_effort_map": {
+        "high": "medium",
+        "max": "medium"
+      },
       "reasoning_field": "reasoning_content",
       "response_format": true,
       "supported_reasoning_efforts": [
+        "none",
         "low",
-        "medium",
-        "high"
+        "medium"
       ],
       "tools": true,
       "vision": true

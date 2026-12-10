@@ -56,6 +56,7 @@ reason = "Chat template injects a fixed system preamble."
 [verification]                  # optional, written after a passing live probe
 verified_at = "2026-12-10T00:00:00Z"
 probe_evidence = "https://github.com/MalibuAI/malibu-core/actions/runs/<run-id>"
+claims_sha256 = "<64-hex-sha256>"
 ```
 
 Unknown keys, missing keys, symlinks, and files outside the layout fail the

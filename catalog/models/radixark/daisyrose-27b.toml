@@ -18,3 +18,7 @@ supported_reasoning_efforts = ["low", "medium", "high"]
 reasoning_effort_map = {}
 reasoning_field = "reasoning_content"
 response_format = true
+
+[probe]
+max_prompt_tokens = 80
+reason = "Native DaisyRose 27B chat template framing adds ~50 tokens (verified clean with no hidden system prompt)."

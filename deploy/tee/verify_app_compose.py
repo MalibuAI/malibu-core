@@ -41,8 +41,8 @@ It reports a match only if all of these hold, in this order:
      port_policy equals phala.toml, with exact JSON types;
    * every launch setting pinned (PINNED, PINNED_IF_PRESENT, OPTIONAL_ONE_OF,
      requirements) and the forbidden keys absent or empty;
-   * key_provider_id absent, null, empty or equal to X's
-     deploy/tee/kms-key-provider-id.txt (the reviewed KMS public key);
+   * key_provider_id present and equal to X's deploy/tee/kms-key-provider-id.txt
+     (the reviewed KMS public key; kms_enabled is pinned true);
    * the remaining platform metadata (name, salt, env_pubkey, version,
      default_gateway_domain) has exact type str and is printed.
 """
@@ -86,7 +86,11 @@ PINNED: dict[str, Any] = {
 REQUIRED_ONE_OF: dict[str, list[Any]] = {
     "manifest_version": [2, "3"],
 }
-REQUIRED = set(PINNED) | set(REQUIRED_ONE_OF) | {"docker_compose_file", "pre_launch_script", "allowed_envs", "port_policy"}
+REQUIRED = (
+    set(PINNED)
+    | set(REQUIRED_ONE_OF)
+    | {"docker_compose_file", "pre_launch_script", "allowed_envs", "port_policy", "key_provider_id"}
+)
 # Optional; when present, exactly this value and type.
 PINNED_IF_PRESENT: dict[str, Any] = {
     "key_provider": "kms",
@@ -104,9 +108,10 @@ OPTIONAL_ONE_OF: dict[str, list[Any]] = {
     "storage_discard": [None, False],
 }
 # key_provider_id identifies the KMS that releases the app keys (dstack 0.6.7
-# writes the KMS public key as hex SPKI DER). Absent, null, empty, or exactly
-# the reviewed value in KMS_PIN_FILE (lowercase hex of whole bytes, at most
-# KEY_PROVIDER_ID_MAX_BYTES, one line). The pin file is read from the deployed
+# writes the KMS public key as hex SPKI DER). Required, and exactly the
+# reviewed value in KMS_PIN_FILE (lowercase hex of whole bytes, at most
+# KEY_PROVIDER_ID_MAX_BYTES, one line): kms_enabled is pinned true, so every
+# accepted document names the reviewed KMS. The pin file is read from the deployed
 # commit's exported files, like phala.toml; it is not an image input.
 KMS_PIN_FILE = "kms-key-provider-id.txt"
 KEY_PROVIDER_ID_MAX_BYTES = 512
@@ -125,7 +130,7 @@ KNOWN_KEYS = (
     | set(OPTIONAL_ONE_OF)
     | FORBIDDEN
     | METADATA
-    | {"features", "requirements", "key_provider_id"}
+    | {"features", "requirements"}
 )
 
 
@@ -258,12 +263,14 @@ def verify(raw: bytes, deploy_dir: Path = DEPLOY_DIR) -> tuple[list[str], dict[s
     if kp_pin_error:
         errors.append(kp_pin_error)
     kp_id = doc.get("key_provider_id")
-    if kp_id is not None and not (type(kp_id) is str and (kp_id == "" or KEY_PROVIDER_ID_RE.match(kp_id))):
+    if "key_provider_id" not in doc:
+        pass  # reported as a missing required key
+    elif type(kp_id) is not str or not KEY_PROVIDER_ID_RE.match(kp_id):
         errors.append(
-            f"key_provider_id must be absent, null, empty or lowercase hex of at most "
-            f"{KEY_PROVIDER_ID_MAX_BYTES} bytes, got {kp_id!r}"
+            f"key_provider_id must be lowercase hex of at most {KEY_PROVIDER_ID_MAX_BYTES} bytes "
+            f"equal to deploy/tee/{KMS_PIN_FILE}, got {kp_id!r}"
         )
-    elif type(kp_id) is str and kp_id != "" and kp_pin is not None and kp_id != kp_pin:
+    elif kp_pin is not None and kp_id != kp_pin:
         errors.append(f"key_provider_id differs from deploy/tee/{KMS_PIN_FILE}, got {kp_id!r}")
     if "features" in doc:
         feats = doc["features"]

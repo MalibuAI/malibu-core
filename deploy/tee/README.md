@@ -479,9 +479,10 @@ All four steps are required; each proves one link of the chain.
    policy); `bash_script`, `init_script`, `docker_config` and
    `verity_volumes` absent or empty; `key_provider_id`, which identifies the
    KMS that releases the app keys (dstack 0.6.7: the KMS public key, hex SPKI
-   DER), absent, empty or byte-equal to the reviewed value in the deployed
+   DER), required and byte-equal to the reviewed value in the deployed
    commit's `deploy/tee/kms-key-provider-id.txt` (one line of lowercase hex;
-   a missing or malformed file fails the check), and printed. Only `name`,
+   a missing or malformed file fails the check; absent, null or empty in the
+   document fails too, since `kms_enabled` is pinned true), and printed. Only `name`,
    `salt`, `env_pubkey`, `version` and `default_gateway_domain` are free
    (exact type string) and printed. A KMS change is a reviewed PR to that
    file, like `phala.toml`; it is a verifier input, not an image input, so it

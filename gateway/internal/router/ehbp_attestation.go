@@ -132,18 +132,28 @@ func (st *ehbpAttestationState) get(
 	st.mu.Unlock()
 
 	if !joined {
+		// Like the /v1/models coalescer: the deferred cleanup always removes
+		// the flight and releases its waiters, also when fetch panics (the
+		// panic then continues to the request's recover middleware and the
+		// waiters see an error).
+		completedNormally := false
+		defer func() {
+			st.mu.Lock()
+			if !completedNormally {
+				f.res = ehbpAttestationResult{err: errEHBPAttestationUpstream}
+			} else if f.res.err == nil && f.res.status == http.StatusOK {
+				if st.cache == nil {
+					st.cache = make(map[string]ehbpAttestationCacheEntry)
+				}
+				st.cache[baseURL] = ehbpAttestationCacheEntry{body: f.res.body, expiresAt: now().Add(ehbpAttestationCacheTTL)}
+			}
+			delete(st.flights, baseURL)
+			close(f.done)
+			st.mu.Unlock()
+		}()
 		status, body, err := fetch(context.WithoutCancel(ctx), baseURL)
 		f.res = ehbpAttestationResult{status: status, body: body, err: err}
-		st.mu.Lock()
-		delete(st.flights, baseURL)
-		if err == nil && status == http.StatusOK {
-			if st.cache == nil {
-				st.cache = make(map[string]ehbpAttestationCacheEntry)
-			}
-			st.cache[baseURL] = ehbpAttestationCacheEntry{body: body, expiresAt: now().Add(ehbpAttestationCacheTTL)}
-		}
-		st.mu.Unlock()
-		close(f.done)
+		completedNormally = true
 		return f.res
 	}
 	select {

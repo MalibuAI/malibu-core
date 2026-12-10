@@ -326,13 +326,25 @@ type PrepaidDecision struct {
 	Held bool
 	// Short reports a new or retried request the balance cannot cover.
 	Short bool
+	// KeyBudgetShort reports a new request the calling key's budget cannot
+	// cover (SPEC-052-R006); no hold was written.
+	KeyBudgetShort bool
 }
 
 // AdmitPrepaid holds boundCredits for a request. Without canStart only a
 // retry of a request the balance already pays for is admitted, so every
 // attempt of one request has one payer. A retry must fit the balance too.
 func (s *Store) AdmitPrepaid(ctx context.Context, accountID, requestID, model string, boundCredits int64, canStart bool, now time.Time) (PrepaidDecision, error) {
-	if accountID == "" || requestID == "" || len(requestID) > 256 || boundCredits < 0 {
+	return s.AdmitPrepaidForKey(ctx, accountID, requestID, model, "", boundCredits, canStart, now)
+}
+
+// AdmitPrepaidForKey is AdmitPrepaid for a request started with API key keyID
+// (empty when the request has no key). A new hold that would take the key
+// past its budget is refused with KeyBudgetShort, and an admitted new request
+// is attributed to the key (SPEC-052-R006). A retry adds its bound to the
+// request's hold, so it is checked the same way.
+func (s *Store) AdmitPrepaidForKey(ctx context.Context, accountID, requestID, model, keyID string, boundCredits int64, canStart bool, now time.Time) (PrepaidDecision, error) {
+	if accountID == "" || requestID == "" || len(requestID) > 256 || boundCredits < 0 || (keyID != "" && !ValidKeyID(keyID)) {
 		return PrepaidDecision{}, ErrPrepaidInvalid
 	}
 	// Read-only fast path: an account with neither prepaid USDC nor promo credits takes no write lock.
@@ -383,6 +395,21 @@ SELECT bound_credits FROM promo_credit_holds
 			d.Short = true
 			return nil
 		case known:
+			// Each attempt adds its bound to the hold, so it counts against
+			// the key budget too; a replaced unbilled hold no longer does.
+			exclude := ""
+			if resetUnbilledClosed {
+				exclude = requestID
+			}
+			if err := checkKeyBudgetTx(ctx, conn, accountID, keyID, exclude, boundCredits); errors.Is(err, ErrKeyBudgetExceeded) {
+				d.KeyBudgetShort = true
+				return nil
+			} else if err != nil {
+				return err
+			}
+			if err := recordRequestKeyTx(ctx, conn, accountID, requestID, keyID, now); err != nil {
+				return err
+			}
 			// A charge is never undone: a charged hold opens again for new
 			// ledger rows only and adds their charge to the earlier one.
 			if err := upsertPromoHoldTx(ctx, conn, accountID, requestID, "fleet", promoBound, resetUnbilledClosed, now); err != nil {
@@ -407,6 +434,12 @@ UPDATE prepaid_holds SET bound_credits = ?1, created_at_utc = ?2, closed_at_utc 
 			d.Short = canStart
 			return nil
 		}
+		if err := checkKeyBudgetTx(ctx, conn, accountID, keyID, requestID, boundCredits); errors.Is(err, ErrKeyBudgetExceeded) {
+			d.KeyBudgetShort = true
+			return nil
+		} else if err != nil {
+			return err
+		}
 		if err := upsertPromoHoldTx(ctx, conn, accountID, requestID, "fleet", promoBound, false, now); err != nil {
 			return err
 		}
@@ -415,6 +448,9 @@ INSERT INTO prepaid_holds (account_id, request_id, model, bound_credits, after_c
 VALUES (?, ?, ?, ?, COALESCE((SELECT MAX(id) FROM ledger_request_credits), 0), 'active', ?, ?)`,
 			accountID, requestID, model, usdcBound, now.UTC().Format(time.RFC3339Nano), s.allowanceProcess.epoch()); err != nil {
 			return fmt.Errorf("prepaid: insert hold: %w", err)
+		}
+		if err := recordRequestKeyTx(ctx, conn, accountID, requestID, keyID, now); err != nil {
+			return err
 		}
 		d.Held = true
 		return nil

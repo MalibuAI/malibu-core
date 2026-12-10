@@ -93,7 +93,10 @@ type RoutedHoldAdmission struct {
 	PromptRatePerMtok   int64
 	CompletionRateMtok  int64
 	GlobalMultiplierPPM int64
-	Now                 time.Time
+	// KeyID is the API key that started the request, empty without one
+	// (SPEC-052-R006).
+	KeyID string
+	Now   time.Time
 }
 
 type RoutedHold struct {
@@ -226,7 +229,9 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 	if in.Funding == "" {
 		in.Funding = RoutedFundingAuto
 	}
-	if in.AccountID == "" || in.RequestID == "" || len(in.RequestID) > 256 || in.Model == "" || in.NormalizedModel == "" {
+	in.KeyID = strings.TrimSpace(in.KeyID)
+	if in.AccountID == "" || in.RequestID == "" || len(in.RequestID) > 256 || in.Model == "" || in.NormalizedModel == "" ||
+		(in.KeyID != "" && !ValidKeyID(in.KeyID)) {
 		return RoutedHold{}, ErrRoutedInvalid
 	}
 	if in.MaxPromptTokens <= 0 && in.MaxOutputTokens <= 0 {
@@ -351,6 +356,12 @@ SELECT EXISTS(SELECT 1 FROM prepaid_balances WHERE account_id = ?1)
 			}
 			if bal.Available() <= 0 || effectiveBound > bal.Available() {
 				return ErrRoutedInsufficientPrepaid
+			}
+			if err := checkKeyBudgetTx(ctx, conn, in.AccountID, in.KeyID, in.RequestID, effectiveBound); err != nil {
+				return err
+			}
+			if err := recordRequestKeyTx(ctx, conn, in.AccountID, in.RequestID, in.KeyID, in.Now); err != nil {
+				return err
 			}
 			promoBound := min(effectiveBound, bal.PromoAvailable())
 			if err := upsertPromoHoldTx(ctx, conn, in.AccountID, in.RequestID, "routed", promoBound, false, in.Now); err != nil {

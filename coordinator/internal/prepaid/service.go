@@ -343,6 +343,10 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.createDepositIntent(w, r, account[0])
 	case route == "deposit-tx" && r.Method == http.MethodPost:
 		s.submitDepositTx(w, r, account[0])
+	case route == "key-budgets" && r.Method == http.MethodGet:
+		s.listKeyBudgets(w, r, account[0])
+	case strings.HasPrefix(route, "key-budgets/") && r.Method == http.MethodPut:
+		s.putKeyBudget(w, r, account[0], strings.TrimPrefix(route, "key-budgets/"))
 	default:
 		writeError(w, http.StatusNotFound, "invalid_request_error", "not_found", "Not found")
 	}

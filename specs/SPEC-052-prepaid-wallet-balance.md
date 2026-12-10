@@ -1,6 +1,6 @@
 # SPEC-052 - Prepaid Wallet Balance
 
-**Version:** 0.2.0
+**Version:** 0.3.0
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/Augustas11/macprovider/issues/2644
@@ -9,7 +9,7 @@ Issue: https://github.com/Augustas11/macprovider/issues/2644
 {
   "spec_id": "SPEC-052",
   "title": "Prepaid Wallet Balance",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "path": "specs/SPEC-052-prepaid-wallet-balance.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -113,6 +113,21 @@ wallet signature, so nobody can reach a balance by having a buyer sign something
 The coordinator's internal routes MUST accept only the gateway's service
 credential.
 
+### SPEC-052-R006 - Per-key spending budgets
+
+An account MAY give each API key a budget in credits. A key's spend is the
+prepaid cost of the requests it started: the USDC and promo holds of a fleet
+request (its charge once charged) and the hold or charge of a routed prepaid
+request. The free daily quota and SPEC-050 allowance never count. Before
+writing a new hold, or adding a retry's bound to an existing one, the
+coordinator MUST refuse a request whose bound would take the key's spend past
+its budget, with 402 `insufficient_quota` / `key_budget_exceeded`, in the same
+transaction that checks the balance; no hold is written. A key without a budget
+is not limited. A budget counts the key's whole recorded spend until it is
+reset; a reset counts spend from then on, and removing a budget removes the
+limit. The gateway MUST pass the calling key with each prepaid or routed
+admission and MUST change a budget only for a key of the calling account.
+
 ## 4. Implementation, tests, and journeys
 
 `CONFORMANCE.json` maps each requirement to its code and tests. The live journey is
@@ -120,5 +135,6 @@ one wallet top-up followed by one paid request through the Malibu gateway.
 
 ## 5. Changelog
 
+- 0.3.0 - Add SPEC-052-R006 per-key spending budgets (`key_budget_exceeded`).
 - 0.2.0 - Document `deposit_rails` and optional `tron_trc20` rail descriptor on `GET /v1/balance` (cross-referenced to SPEC-053-R006).
 - 0.1.0 - Initial contract.

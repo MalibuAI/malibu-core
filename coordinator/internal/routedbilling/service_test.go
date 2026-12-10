@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -187,5 +188,29 @@ func TestRoutedBillingServiceAuthPricingAdmitAndClose(t *testing.T) {
 	})
 	if recDonation.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 routed_model_billing_unsupported, got %d body=%s", recDonation.Code, recDonation.Body.String())
+	}
+}
+
+// SPEC-052-R006: a routed prepaid admit past the calling key's budget is a
+// 402 key_budget_exceeded, and the same request under another key passes.
+func TestRoutedBillingServiceKeyBudget(t *testing.T) {
+	svc, store := newTestService(t, map[string]config.RateCardEntry{
+		"qwen-4-35b-a3b-uncensored": {PromptCreditsPerMtok: 1_000, CompletionCreditsPerMtok: 2_000},
+	})
+	budget := int64(200)
+	if _, err := store.SetKeyBudget(context.Background(), "acct-1", "key_small", &budget, false, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	req := admitRequest{
+		AccountID: "acct-1", RequestID: "req-key-1", Model: "qwen/qwen-4-35b-a3b-uncensored", Funding: "prepaid",
+		MaxPromptTokensBound: 100_000, MaxOutputTokensBound: 100_000, KeyID: "key_small",
+	}
+	rec := doReq(t, svc, "svc-token-test", "admit", req)
+	if rec.Code != http.StatusPaymentRequired || !strings.Contains(rec.Body.String(), "key_budget_exceeded") {
+		t.Fatalf("over the key budget: %d %s", rec.Code, rec.Body.String())
+	}
+	req.KeyID = "key_other"
+	if rec := doReq(t, svc, "svc-token-test", "admit", req); rec.Code != http.StatusOK {
+		t.Fatalf("another key: %d %s", rec.Code, rec.Body.String())
 	}
 }

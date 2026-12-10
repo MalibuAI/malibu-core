@@ -282,21 +282,38 @@ func (s *Selector) SelectCandidates(ctx context.Context, model string, requested
 		seenInCall[k] = struct{}{}
 	}
 
-	pickerPrioritized := false
+	hasPrioritized := false
 	if s.cfg.Picker.IsEnabled() {
 		if cand, ok := s.pickCandidate(ctx, model, requestedMaxTokens, maxEscrowWei, seenInCall, weights); ok {
 			selected = append(selected, cand)
 			seenInCall[cand.Pubkey] = struct{}{}
 			if routingPriorityWeight(cand.Pubkey, weights) > 1.0 {
-				pickerPrioritized = true
+				hasPrioritized = true
 			}
-			if len(selected) >= limit && (len(weights) == 0 || pickerPrioritized || !s.cfg.Catalog.IsEnabled()) {
+			if len(selected) >= limit && (len(weights) == 0 || hasPrioritized || !s.cfg.Catalog.IsEnabled()) {
 				return selected, nil
 			}
 		}
 	}
 
-	if s.cfg.Catalog.IsEnabled() {
+	if s.cfg.Catalog.IsEnabled() && strings.TrimSpace(s.cfg.Catalog.PickURL) != "" {
+		need := limit - len(selected)
+		if need < 1 {
+			need = 1
+		}
+		fromPick, err := s.selectFromFirstsetPick(ctx, model, requestedMaxTokens, maxEscrowWei, seenInCall, weights, need)
+		if err == nil {
+			for _, cand := range fromPick {
+				selected = append(selected, cand)
+				seenInCall[cand.Pubkey] = struct{}{}
+				if routingPriorityWeight(cand.Pubkey, weights) > 1.0 {
+					hasPrioritized = true
+				}
+			}
+		}
+	}
+
+	if s.cfg.Catalog.IsEnabled() && (len(selected) < limit || (len(weights) > 0 && !hasPrioritized)) {
 		need := limit - len(selected)
 		if need < 1 {
 			need = 1
@@ -306,6 +323,9 @@ func (s *Selector) SelectCandidates(ctx context.Context, model string, requested
 			for _, cand := range fromCat {
 				selected = append(selected, cand)
 				seenInCall[cand.Pubkey] = struct{}{}
+				if routingPriorityWeight(cand.Pubkey, weights) > 1.0 {
+					hasPrioritized = true
+				}
 			}
 		}
 	}
@@ -433,6 +453,154 @@ func (s *Selector) queryPicker(ctx context.Context, model string, escrow float64
 		parsed.Error = fmt.Sprintf("http %d", resp.StatusCode)
 	}
 	return parsed, nil
+}
+
+type firstsetPickPrice struct {
+	MinEscrow   string `json:"minEscrow"`
+	MaxDuration string `json:"maxDuration"`
+	MaxTurns    int    `json:"maxTurns"`
+	SeenAt      string `json:"seenAt"`
+}
+
+type firstsetPickItem struct {
+	Account         string             `json:"account"`
+	Origin          string             `json:"origin"`
+	ModelHash       string             `json:"modelHash"`
+	EnclaveKey      string             `json:"enclaveKey"`
+	Price           *firstsetPickPrice `json:"price"`
+	CapGflopsPerSec float64            `json:"capGflopsPerSec"`
+	Ready24h        float64            `json:"ready24h"`
+	LatencyMs       float64            `json:"latencyMs"`
+	LastReady       string             `json:"lastReady"`
+}
+
+type firstsetPickResponse struct {
+	Model      string             `json:"model"`
+	MaxEscrow  string             `json:"maxEscrow"`
+	Candidates int                `json:"candidates"`
+	Pick       *firstsetPickItem  `json:"pick"`
+	Fallbacks  []firstsetPickItem `json:"fallbacks"`
+}
+
+func (s *Selector) selectFromFirstsetPick(ctx context.Context, model string, requestedMaxTokens int, maxEscrowWei *big.Int, seen map[[32]byte]struct{}, weights map[[32]byte]routingWeightInfo, limit int) ([]Candidate, error) {
+	pickURL := strings.TrimSpace(s.cfg.Catalog.PickURL)
+	if pickURL == "" {
+		return nil, nil
+	}
+	u, err := url.Parse(pickURL)
+	if err != nil {
+		return nil, err
+	}
+	n := max(limit, s.cfg.Catalog.MaxOfferProbeRank)
+	if n < 1 {
+		n = 1
+	}
+	if n > 10 {
+		n = 10
+	}
+	q := u.Query()
+	q.Set("model", model)
+	q.Set("max_escrow", maxEscrowWei.String())
+	q.Set("n", strconv.Itoa(n))
+	u.RawQuery = q.Encode()
+
+	callCtx, cancel := context.WithTimeout(ctx, time.Duration(s.cfg.Catalog.TimeoutSeconds)*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(callCtx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", "application/json")
+	resp, err := s.httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, nil
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("firstset pick HTTP %d", resp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxOfferBodyBytes))
+	if err != nil {
+		return nil, err
+	}
+	var parsed firstsetPickResponse
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return nil, fmt.Errorf("decode firstset pick: %w", err)
+	}
+	if parsed.Model != "" && !strings.EqualFold(strings.TrimSpace(parsed.Model), strings.TrimSpace(model)) {
+		return nil, nil
+	}
+
+	items := make([]firstsetPickItem, 0, 1+len(parsed.Fallbacks))
+	if parsed.Pick != nil {
+		items = append(items, *parsed.Pick)
+	}
+	items = append(items, parsed.Fallbacks...)
+
+	localSeen := make(map[[32]byte]struct{}, len(items))
+	candidates := make([]Candidate, 0, len(items))
+	for _, item := range items {
+		_, pub, err := DecodeSS58(item.Account)
+		if err != nil {
+			continue
+		}
+		if _, dup := localSeen[pub]; dup {
+			continue
+		}
+		if !s.isEligible(pub, seen, weights) {
+			continue
+		}
+		endpoint, err := ValidateEndpointURL(item.Origin, s.cfg.Runner.AllowLoopbackMiners)
+		if err != nil {
+			continue
+		}
+		minWei := big.NewInt(0)
+		if item.Price != nil && strings.TrimSpace(item.Price.MinEscrow) != "" {
+			parsedWei, err := ParseWeiString(item.Price.MinEscrow)
+			if err != nil || parsedWei.Cmp(maxEscrowWei) > 0 {
+				continue
+			}
+			minWei = parsedWei
+		}
+		effFLOP := math.Max(s.cfg.Session.EscrowFLOP, WeiToFLOPFloat(minWei))
+		localSeen[pub] = struct{}{}
+		candidates = append(candidates, Candidate{
+			Miner:               strings.TrimSpace(item.Account),
+			Pubkey:              pub,
+			Endpoint:            endpoint,
+			Model:               model,
+			MinEscrowWei:        minWei,
+			EffectiveEscrowFLOP: effFLOP,
+			MaxTokens:           clampPositiveTokens(requestedMaxTokens, 0, s.cfg.Session.MaxTokens),
+			Source:              "firstset-pick",
+		})
+	}
+
+	if len(weights) > 0 && len(candidates) > 1 {
+		slices.SortStableFunc(candidates, func(a, b Candidate) int {
+			return cmp.Compare(routingPriorityWeight(b.Pubkey, weights), routingPriorityWeight(a.Pubkey, weights))
+		})
+	}
+
+	out := make([]Candidate, 0, limit)
+	for _, cand := range candidates {
+		if ctx.Err() != nil {
+			break
+		}
+		probed, ok := s.probeCandidateOffer(ctx, cand, maxEscrowWei)
+		if !ok {
+			s.MarkBad(cand.Pubkey, "firstset pick offer probe failed")
+			continue
+		}
+		out = append(out, probed)
+		if len(out) >= limit {
+			break
+		}
+	}
+	return out, nil
 }
 
 type catalogSnapshot struct {

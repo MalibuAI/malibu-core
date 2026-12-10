@@ -131,6 +131,29 @@ session:
 	if cfg.APIKey != "bridge-secret-token" || cfg.Wallet.URI != "//TestDevKeyOnly" {
 		t.Fatalf("env values were not resolved cleanly")
 	}
+	if cfg.Catalog.PickURL != DefaultCatalogPickURL {
+		t.Fatalf("Catalog.PickURL=%q want %q", cfg.Catalog.PickURL, DefaultCatalogPickURL)
+	}
+
+	// Explicit empty pick_url disables Firstset /v1/pick without ApplyDefaults overwriting it.
+	optOutPath := filepath.Join(dir, "optout.yaml")
+	if err := os.WriteFile(optOutPath, []byte(cfgYAML+"\ncatalog:\n  pick_url: \"\"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	optOutCfg, err := LoadConfig(optOutPath)
+	if err != nil {
+		t.Fatalf("LoadConfig opt-out failed: %v", err)
+	}
+	if optOutCfg.Catalog.PickURL != "" {
+		t.Fatalf("expected empty Catalog.PickURL on explicit opt-out, got %q", optOutCfg.Catalog.PickURL)
+	}
+
+	// Invalid catalog.pick_url must fail validation.
+	badPickCfg := cfg
+	badPickCfg.Catalog.PickURL = "http://flop-catalog.example.invalid/v1/pick"
+	if err := badPickCfg.Validate(); err == nil || !strings.Contains(err.Error(), "catalog.pick_url") {
+		t.Fatalf("expected catalog.pick_url validation error, got %v", err)
+	}
 	pubs, err := cfg.ExcludedPubkeys()
 	if err != nil {
 		t.Fatalf("ExcludedPubkeys failed: %v", err)

@@ -20,6 +20,7 @@ picker:
 
 catalog:
   enabled: true
+  pick_url: https://flop-catalog.firstset.xyz/v1/pick
   url: https://flop-catalog.firstset.xyz/v1/snapshot.json
   cache_ttl_s: 60
   timeout_s: 10

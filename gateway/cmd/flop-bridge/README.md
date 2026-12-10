@@ -14,8 +14,12 @@ compute channels with FLOP miners.
 1. **Miner Selection & Liveness**:
    - Queries TensorMesh picker (`https://flop.tensormesh.app/api/pick`) with
      dynamic `min_flop_now` adjustment capped at `session.max_escrow_flop`.
-   - Falls back to cached Firstset catalog snapshots
-     (`https://flop-catalog.firstset.xyz/v1/snapshot.json`), filtering bound,
+   - Queries Firstset's pick endpoint (`catalog.pick_url`, default
+     `https://flop-catalog.firstset.xyz/v1/pick`) with `max_escrow` in planck
+     (`10^-18` FLOP) so `flop-bridge` can route directly through Firstset
+     without downloading the full snapshot.
+   - Falls back to cached Firstset catalog snapshots (`catalog.url`, default
+     `https://flop-catalog.firstset.xyz/v1/snapshot.json`), filtering bound,
      active, unslashed miners ranked by settled success rate and 24h uptime.
    - Falls back to configured `static_miners` when discovery endpoints are down.
    - Excludes configured `excluded_miners` / `excluded_miners_file` across any

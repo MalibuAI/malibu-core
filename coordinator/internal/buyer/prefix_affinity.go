@@ -111,9 +111,10 @@ func (s *Server) applyPrefixAffinity(requestID string, headers http.Header, mode
 
 // applyPrefixSpilloverP2C runs Power-of-Two-Choices spillover among healthy
 // non-saturated candidates when an explicit SPEC-004 sticky provider was
-// bypassed due to saturation.
-func (s *Server) applyPrefixSpilloverP2C(requestID string, candidates []pool.Provider, dailyKey string, view *objectiveView) ([]pool.Provider, string) {
-	if !s.prefixAffinityEnabled || len(candidates) == 0 {
+// bypassed due to saturation. Hard-pinned and privacy-scoped requests are
+// never reordered.
+func (s *Server) applyPrefixSpilloverP2C(requestID string, headers http.Header, candidates []pool.Provider, dailyKey string, view *objectiveView) ([]pool.Provider, string) {
+	if !s.prefixAffinityEnabled || hasPinnedRoute(headers) || hasPrivacyRoutingHeader(headers) || len(candidates) == 0 {
 		return candidates, ""
 	}
 	decision := routing.OrderPrefixP2C(

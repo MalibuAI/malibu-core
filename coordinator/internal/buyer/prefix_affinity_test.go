@@ -264,14 +264,28 @@ func TestExplicitSticky_SpillsWhenSaturated(t *testing.T) {
 	if res != "miss" || reason != "saturated" {
 		t.Fatalf("explicit sticky on saturated provider: res=%q reason=%q, want miss/saturated", res, reason)
 	}
-	ordered, spillOutcome := s.applyPrefixSpilloverP2C("req-sat", cands, "2026-01-01", view)
+	ordered, spillOutcome := s.applyPrefixSpilloverP2C("req-sat", headers, cands, "2026-01-01", view)
 	if spillOutcome != string(routing.PrefixOutcomeSpilloverP2C) || ordered[0].ProviderID != "p2" {
 		t.Fatalf("spillover: outcome=%q first=%q, want spillover/p2", spillOutcome, ordered[0].ProviderID)
 	}
 
+	// Hard-pinned and privacy-scoped headers must bypass applyPrefixSpilloverP2C.
+	pinHdr := headers.Clone()
+	pinHdr.Set("X-MacProvider-Provider", "p1")
+	pinnedCands := []pool.Provider{makePrefixProvider("p1", 1, 4, 40, 12000), makePrefixProvider("p2", 3, 4, 40, 0)}
+	if got, out := s.applyPrefixSpilloverP2C("req-sat-pin", pinHdr, pinnedCands, "2026-01-01", view); out != "" || got[0].ProviderID != "p1" {
+		t.Fatalf("pinned spillover must be a no-op: out=%q first=%q", out, got[0].ProviderID)
+	}
+	privHdr := headers.Clone()
+	privHdr.Set(privacyClassHeader, "v1")
+	privCands := []pool.Provider{makePrefixProvider("p1", 1, 4, 40, 12000), makePrefixProvider("p2", 3, 4, 40, 0)}
+	if got, out := s.applyPrefixSpilloverP2C("req-sat-priv", privHdr, privCands, "2026-01-01", view); out != "" || got[0].ProviderID != "p1" {
+		t.Fatalf("privacy spillover must be a no-op: out=%q first=%q", out, got[0].ProviderID)
+	}
+
 	// Nil view safety + single non-saturated candidate keeps inner outcome label.
 	single := []pool.Provider{makePrefixProvider("p2", 3, 4, 40, 0)}
-	if _, out := s.applyPrefixSpilloverP2C("req-single", single, "2026-01-01", nil); out != string(routing.PrefixOutcomeSingleCandidate) {
+	if _, out := s.applyPrefixSpilloverP2C("req-single", headers, single, "2026-01-01", nil); out != string(routing.PrefixOutcomeSingleCandidate) {
 		t.Fatalf("single non-saturated spillover outcome=%q, want %q", out, routing.PrefixOutcomeSingleCandidate)
 	}
 	// Nil view safety on applyPrefixAffinity as well.

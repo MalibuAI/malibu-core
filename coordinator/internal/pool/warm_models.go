@@ -213,6 +213,24 @@ func warmInFlightLocked(p *Provider) map[string]int {
 	return out
 }
 
+// warmPrefillLocked is the coordinator's booked prefill token count per member,
+// keyed by model id; the primary's is the session's own count.
+func warmPrefillLocked(p *Provider) map[string]int64 {
+	out := map[string]int64{}
+	if p.WarmModels == nil {
+		out[warmModelKey(p.ModelID)] = p.QueuedPrefillTokens
+		return out
+	}
+	for _, m := range p.WarmModels {
+		if m.Primary {
+			out[warmModelKey(m.ModelID)] = p.QueuedPrefillTokens
+		} else {
+			out[warmModelKey(m.ModelID)] = m.QueuedPrefillTokens
+		}
+	}
+	return out
+}
+
 // promoteWarmPrimaryLocked moves the session-level in-flight count to the
 // member a heartbeat names primary (SPEC-011 R-3.10.3 promotion), so each
 // member keeps its own open dispatches. Coordinator occupancy guards that
@@ -222,7 +240,7 @@ func warmInFlightLocked(p *Provider) map[string]int {
 // another primary hands its count and holds to that member
 // (demoteLegacyModelLocked). Any other primary change (a legacy or one-member
 // session's warm swap) keeps the session's own swap handling.
-func promoteWarmPrimaryLocked(p *Provider, incoming []WarmModel, inFlight map[string]int) *WarmModel {
+func promoteWarmPrimaryLocked(p *Provider, incoming []WarmModel, inFlight map[string]int, prefill map[string]int64) *WarmModel {
 	if len(incoming) == 0 {
 		return nil
 	}
@@ -231,11 +249,9 @@ func promoteWarmPrimaryLocked(p *Provider, incoming []WarmModel, inFlight map[st
 	}
 	nextPrimary := warmModelKey(incoming[0].ModelID)
 	wasFurther := false
-	var nextPrefill int64
 	for _, m := range p.WarmModels {
 		if !m.Primary && warmModelKey(m.ModelID) == nextPrimary {
 			wasFurther = true
-			nextPrefill = m.QueuedPrefillTokens
 		}
 	}
 	if !wasFurther {
@@ -243,7 +259,7 @@ func promoteWarmPrimaryLocked(p *Provider, incoming []WarmModel, inFlight map[st
 	}
 	drainEmptyServedLocked(p)
 	p.forwardedInFlight = inFlight[nextPrimary]
-	p.QueuedPrefillTokens = nextPrefill
+	p.QueuedPrefillTokens = prefill[nextPrimary]
 	p.awaitingReadyOccupancy = false
 	p.ignoredLowerReadyReport = false
 	if p.queueFullHold {
@@ -342,7 +358,7 @@ func endedDispatchModelLocked(p *Provider, servedModelID string) string {
 //
 // demoted is the prior entry demoteLegacyModelLocked made for the legacy
 // session's own model, or nil.
-func (r *Registry) applyWarmModelsLocked(p *Provider, incoming []WarmModel, inFlight map[string]int, demoted *WarmModel, verify, serving bool) {
+func (r *Registry) applyWarmModelsLocked(p *Provider, incoming []WarmModel, inFlight map[string]int, prefill map[string]int64, demoted *WarmModel, verify, serving bool) {
 	if len(incoming) <= 1 {
 		p.WarmModels = nil
 		p.warmPins = nil
@@ -371,11 +387,9 @@ func (r *Registry) applyWarmModelsLocked(p *Provider, incoming []WarmModel, inFl
 		}
 		m.admissionCeilingExcluded = p.MaxAdmittedMinRAMGB > 0 && (!m.CatalogMinRAMKnown || m.CatalogMinRAMGB > p.MaxAdmittedMinRAMGB)
 		m.forwardedInFlight = inFlight[key]
+		m.QueuedPrefillTokens = prefill[key]
 		m.identityPin = p.warmPins[r.SanctionKey(m.ModelID)]
 		old, known := prior[key]
-		if known {
-			m.QueuedPrefillTokens = old.QueuedPrefillTokens
-		}
 		switch {
 		case m.State != WarmModelWarm:
 			m.SlotsFree = 0

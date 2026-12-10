@@ -9250,7 +9250,7 @@ func (s *Server) selectProviderExcluding(ctx context.Context, requestID string, 
 	prefixResult := ""
 	if stickyResult != "hit" && swarmResult != "hit" {
 		if stickyResult == "miss" && stickyMissReason == "saturated" {
-			candidates, prefixResult = s.applyPrefixSpilloverP2C(requestID, candidates, dailyKey, view)
+			candidates, prefixResult = s.applyPrefixSpilloverP2C(requestID, headers, candidates, dailyKey, view)
 		} else {
 			candidates, prefixResult = s.applyPrefixAffinity(requestID, headers, req.Model, candidates, dailyKey, view)
 		}

@@ -1,6 +1,17 @@
 package config
 
-import "testing"
+import (
+	"strings"
+	"testing"
+
+	"gopkg.in/yaml.v3"
+)
+
+// Standard BIP-32 Test Vector 1 master xpub/xprv (publicly published in BIP-0032).
+const (
+	testBIP32XPub = "xpub661MyMwAqRbcFtXgS5sYJABqqG9YLmC4Q1Rdap9gSE8NqtwybGhePY2gZ29ESFjqJoCu1Rupje8YtGqsefD265TMg7usUDFdp6W1EGMcet8"
+	testBIP32XPrv = "xprv9s21ZrQH143K3QTDL4LXw2F7HEK3wJUD2nW2nRk4stbPy6cq3jPPqjiChkVvvNKmPGJxWUtg6LnF5kejMRNNU3TGtRBeJgk33yuGBxrMPHi"
+)
 
 func TestValidatePrepaid(t *testing.T) {
 	const payTo, facilitator = "0x00000000000000000000000000000000000000aa", "https://pay.example"
@@ -9,15 +20,159 @@ func TestValidatePrepaid(t *testing.T) {
 		ok bool
 	}{
 		"off":            {PrepaidConfig{}, true},
-		"two endpoints":  {PrepaidConfig{payTo, facilitator, []string{"https://a.example", "https://b.example"}}, true},
-		"one endpoint":   {PrepaidConfig{payTo, facilitator, []string{"https://a.example"}}, false},
-		"same host":      {PrepaidConfig{payTo, facilitator, []string{"https://a.example/1", "https://A.example/2"}}, false},
-		"plain http":     {PrepaidConfig{payTo, facilitator, []string{"https://a.example", "http://b.example"}}, false},
-		"bad address":    {PrepaidConfig{"0x1", facilitator, []string{"https://a.example", "https://b.example"}}, false},
-		"no facilitator": {PrepaidConfig{payTo, "", []string{"https://a.example", "https://b.example"}}, false},
+		"two endpoints":  {PrepaidConfig{PayTo: payTo, FacilitatorURL: facilitator, RPCURLs: []string{"https://a.example", "https://b.example"}}, true},
+		"one endpoint":   {PrepaidConfig{PayTo: payTo, FacilitatorURL: facilitator, RPCURLs: []string{"https://a.example"}}, false},
+		"same host":      {PrepaidConfig{PayTo: payTo, FacilitatorURL: facilitator, RPCURLs: []string{"https://a.example/1", "https://A.example/2"}}, false},
+		"plain http":     {PrepaidConfig{PayTo: payTo, FacilitatorURL: facilitator, RPCURLs: []string{"https://a.example", "http://b.example"}}, false},
+		"bad address":    {PrepaidConfig{PayTo: "0x1", FacilitatorURL: facilitator, RPCURLs: []string{"https://a.example", "https://b.example"}}, false},
+		"no facilitator": {PrepaidConfig{PayTo: payTo, FacilitatorURL: "", RPCURLs: []string{"https://a.example", "https://b.example"}}, false},
 	} {
 		if err := (Config{Prepaid: tc.c}).validatePrepaid(); (err == nil) != tc.ok {
 			t.Errorf("%s: %v", name, err)
 		}
+	}
+}
+
+func TestValidatePrepaidTron(t *testing.T) {
+	twoRPCs := []TronRPCEndpoint{
+		{URL: "https://api.trongrid.io", APIKey: "k1", APIKeyHeader: "TRON-PRO-API-KEY"},
+		{URL: "https://tron-alt.example.com"},
+	}
+	for name, tc := range map[string]struct {
+		tron    PrepaidTronConfig
+		ok      bool
+		wantErr string
+	}{
+		"disabled when empty": {
+			tron: PrepaidTronConfig{},
+			ok:   true,
+		},
+		"valid watch-only xpub with defaults": {
+			tron: PrepaidTronConfig{
+				XPub:    testBIP32XPub,
+				RPCURLs: twoRPCs,
+			},
+			ok: true,
+		},
+		"rejects xprv loudly": {
+			tron: PrepaidTronConfig{
+				XPub:    testBIP32XPrv,
+				RPCURLs: twoRPCs,
+			},
+			ok:      false,
+			wantErr: "xprv",
+		},
+		"rejects corrupted checksum xpub": {
+			tron: PrepaidTronConfig{
+				XPub:    testBIP32XPub[:len(testBIP32XPub)-1] + "9",
+				RPCURLs: twoRPCs,
+			},
+			ok:      false,
+			wantErr: "checksum",
+		},
+		"rejects single rpc": {
+			tron: PrepaidTronConfig{
+				XPub:    testBIP32XPub,
+				RPCURLs: []TronRPCEndpoint{{URL: "https://api.trongrid.io"}},
+			},
+			ok:      false,
+			wantErr: "at least two",
+		},
+		"rejects duplicate rpc host": {
+			tron: PrepaidTronConfig{
+				XPub: testBIP32XPub,
+				RPCURLs: []TronRPCEndpoint{
+					{URL: "https://api.trongrid.io/a"},
+					{URL: "https://API.TRONGRID.IO/b"},
+				},
+			},
+			ok:      false,
+			wantErr: "own host",
+		},
+		"rejects plain http rpc": {
+			tron: PrepaidTronConfig{
+				XPub: testBIP32XPub,
+				RPCURLs: []TronRPCEndpoint{
+					{URL: "https://api.trongrid.io"},
+					{URL: "http://tron-alt.example.com"},
+				},
+			},
+			ok:      false,
+			wantErr: "https",
+		},
+		"rejects invalid usdt contract": {
+			tron: PrepaidTronConfig{
+				XPub:         testBIP32XPub,
+				USDTContract: "0x0000000000000000000000000000000000000001",
+				RPCURLs:      twoRPCs,
+			},
+			ok:      false,
+			wantErr: "usdt_contract",
+		},
+		"rejects negative confirmations": {
+			tron: PrepaidTronConfig{
+				XPub:             testBIP32XPub,
+				RPCURLs:          twoRPCs,
+				MinConfirmations: -1,
+			},
+			ok:      false,
+			wantErr: "min_confirmations",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := (Config{Prepaid: PrepaidConfig{Tron: tc.tron}}).validatePrepaid()
+			if (err == nil) != tc.ok {
+				t.Fatalf("got err=%v, want ok=%v", err, tc.ok)
+			}
+			if tc.wantErr != "" && (err == nil || !strings.Contains(strings.ToLower(err.Error()), strings.ToLower(tc.wantErr))) {
+				t.Fatalf("err=%v, want substring %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestPrepaidTronYAMLAndEnvResolve(t *testing.T) {
+	t.Setenv("TEST_TRON_XPUB", testBIP32XPub)
+	t.Setenv("TEST_TRON_API_KEY", "secret-grid-key")
+
+	raw := `
+prepaid:
+  tron:
+    xpub: "env:TEST_TRON_XPUB"
+    rpc_urls:
+      - url: "https://api.trongrid.io"
+        api_key: "env:TEST_TRON_API_KEY"
+      - "https://tron-alt.example.com"
+`
+	var cfg Config
+	if err := yaml.Unmarshal([]byte(raw), &cfg); err != nil {
+		t.Fatalf("yaml.Unmarshal: %v", err)
+	}
+	if err := cfg.resolveEnv(); err != nil {
+		t.Fatalf("resolveEnv: %v", err)
+	}
+	if cfg.Prepaid.Tron.XPub != testBIP32XPub {
+		t.Fatalf("xpub not resolved")
+	}
+	if len(cfg.Prepaid.Tron.RPCURLs) != 2 {
+		t.Fatalf("got %d rpc_urls, want 2", len(cfg.Prepaid.Tron.RPCURLs))
+	}
+	if cfg.Prepaid.Tron.RPCURLs[0].APIKey != "secret-grid-key" {
+		t.Fatalf("api_key not resolved: %q", cfg.Prepaid.Tron.RPCURLs[0].APIKey)
+	}
+	if cfg.Prepaid.Tron.RPCURLs[1].URL != "https://tron-alt.example.com" {
+		t.Fatalf("string rpc_url not parsed: %q", cfg.Prepaid.Tron.RPCURLs[1].URL)
+	}
+	if cfg.Prepaid.Tron.EffectiveUSDTContract() != DefaultTronUSDTContract {
+		t.Fatalf("default usdt_contract = %q", cfg.Prepaid.Tron.EffectiveUSDTContract())
+	}
+	if cfg.Prepaid.Tron.EffectiveMinConfirmations() != DefaultTronMinConfirmations {
+		t.Fatalf("default min_confirmations = %d", cfg.Prepaid.Tron.EffectiveMinConfirmations())
+	}
+	if cfg.Prepaid.Tron.EffectiveMinDepositCredits() != DefaultTronMinDepositCredits {
+		t.Fatalf("default min_deposit_credits = %d", cfg.Prepaid.Tron.EffectiveMinDepositCredits())
+	}
+	if err := cfg.validatePrepaid(); err != nil {
+		t.Fatalf("validatePrepaid: %v", err)
 	}
 }

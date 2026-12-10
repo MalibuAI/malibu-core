@@ -2893,6 +2893,30 @@ func (c *Config) resolveEnv() error {
 			c.Payout.Security.EncryptedWalletPath = v
 		}
 	}
+	if strings.TrimSpace(c.Prepaid.Tron.XPub) != "" {
+		if v, err := resolveEnvValue("prepaid.tron.xpub", c.Prepaid.Tron.XPub); err != nil {
+			return err
+		} else {
+			c.Prepaid.Tron.XPub = strings.TrimSpace(v)
+		}
+	}
+	for i := range c.Prepaid.Tron.RPCURLs {
+		ep := &c.Prepaid.Tron.RPCURLs[i]
+		if strings.TrimSpace(ep.URL) != "" {
+			if v, err := resolveEnvValue(fmt.Sprintf("prepaid.tron.rpc_urls[%d].url", i), ep.URL); err != nil {
+				return err
+			} else {
+				ep.URL = strings.TrimSpace(v)
+			}
+		}
+		if strings.TrimSpace(ep.APIKey) != "" {
+			if v, err := resolveEnvValue(fmt.Sprintf("prepaid.tron.rpc_urls[%d].api_key", i), ep.APIKey); err != nil {
+				return err
+			} else {
+				ep.APIKey = strings.TrimSpace(v)
+			}
+		}
+	}
 	return nil
 }
 

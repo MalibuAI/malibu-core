@@ -17,12 +17,27 @@ func withPrepaid(ctx context.Context, base http.Handler, cfg *config.Config, sto
 	if store == nil {
 		return base
 	}
+	tronRPCs := make([]prepaid.TronRPCEndpointConfig, 0, len(cfg.Prepaid.Tron.RPCURLs))
+	for _, ep := range cfg.Prepaid.Tron.RPCURLs {
+		tronRPCs = append(tronRPCs, prepaid.TronRPCEndpointConfig{
+			URL:          ep.URL,
+			APIKey:       ep.APIKey,
+			APIKeyHeader: ep.APIKeyHeader,
+		})
+	}
 	service := prepaid.New(prepaid.Config{
 		GatewayServiceToken: cfg.Auth.GatewayServiceToken,
 		PayTo:               cfg.Prepaid.PayTo,
 		VerifyingContract:   cfg.Payout.Security.HotWalletAddress,
 		FacilitatorURL:      cfg.Prepaid.FacilitatorURL,
 		RPCURLs:             cfg.Prepaid.RPCURLs,
+		Tron: prepaid.TronConfig{
+			XPub:              cfg.Prepaid.Tron.XPub,
+			USDTContract:      cfg.Prepaid.Tron.EffectiveUSDTContract(),
+			RPCURLs:           tronRPCs,
+			MinConfirmations:  cfg.Prepaid.Tron.EffectiveMinConfirmations(),
+			MinDepositCredits: cfg.Prepaid.Tron.EffectiveMinDepositCredits(),
+		},
 		// The allowance refresher renews the process lease at this interval.
 		LeaseTTL: 3 * time.Duration(cfg.StakeAllowance.RefreshCheckIntervalSeconds) * time.Second,
 		Logger:   logger.With().Str("subsystem", "prepaid").Logger(),

@@ -102,3 +102,54 @@ func TestPrepaidAccountPaysFromItsBalance(t *testing.T) {
 		t.Fatalf("chat after an unfunded answer: %d", rec.Code)
 	}
 }
+
+func TestPrepaidTronRailForwarding(t *testing.T) {
+	var gotIntentBody, gotTxBody string
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		raw, _ := io.ReadAll(r.Body)
+		jsonHeader := http.Header{"Content-Type": []string{"application/json"}}
+		switch r.URL.Path {
+		case "/internal/prepaid/deposit-intent":
+			gotIntentBody = string(raw)
+			return responseWithBody(http.StatusCreated, jsonHeader, `{"rail":"tron_trc20","deposit_address":"TUEZSdKsoDHQMeZwihtdoBiN46zxhGWYdH","status":"open"}`), nil
+		case "/internal/prepaid/deposit-tx":
+			gotTxBody = string(raw)
+			return responseWithBody(http.StatusOK, jsonHeader, `{"status":"credited","rail":"tron_trc20","credited_usdt":"10.000000"}`), nil
+		default:
+			return responseWithBody(http.StatusOK, jsonHeader, `{"paid":"0.000000","deposit_rails":["base_usdc","tron_trc20"]}`), nil
+		}
+	})}
+	h, _, _, _ := newRetryHarness(t, client, func(cfg *config.Config) { cfg.Retry503.Enabled = false })
+
+	// Create a prepaid account + API key.
+	createReq := httptest.NewRequest(http.MethodPost, "/v1/balance/account", nil)
+	createRec := httptest.NewRecorder()
+	h.ServeHTTP(createRec, createReq)
+	var created struct {
+		Key string `json:"api_key"`
+	}
+	if createRec.Code != http.StatusCreated || json.Unmarshal(createRec.Body.Bytes(), &created) != nil {
+		t.Fatalf("create account: %d %s", createRec.Code, createRec.Body)
+	}
+
+	// POST /v1/balance/deposit-intent with rail: "tron_trc20".
+	intentReq := httptest.NewRequest(http.MethodPost, "/v1/balance/deposit-intent", strings.NewReader(`{"rail":"tron_trc20"}`))
+	intentReq.Header.Set("Authorization", "Bearer "+created.Key)
+	intentReq.Header.Set("Content-Type", "application/json")
+	intentRec := httptest.NewRecorder()
+	h.ServeHTTP(intentRec, intentReq)
+	if intentRec.Code != http.StatusCreated || !strings.Contains(gotIntentBody, `"rail":"tron_trc20"`) {
+		t.Fatalf("deposit-intent status=%d forwarded=%q body=%s", intentRec.Code, gotIntentBody, intentRec.Body)
+	}
+
+	// POST /v1/balance/deposit-tx with rail: "tron_trc20".
+	txPayload := `{"rail":"tron_trc20","tx_hash":"` + strings.Repeat("a", 64) + `"}`
+	txReq := httptest.NewRequest(http.MethodPost, "/v1/balance/deposit-tx", strings.NewReader(txPayload))
+	txReq.Header.Set("Authorization", "Bearer "+created.Key)
+	txReq.Header.Set("Content-Type", "application/json")
+	txRec := httptest.NewRecorder()
+	h.ServeHTTP(txRec, txReq)
+	if txRec.Code != http.StatusOK || !strings.Contains(gotTxBody, `"rail":"tron_trc20"`) || !strings.Contains(gotTxBody, `"tx_hash"`) {
+		t.Fatalf("deposit-tx status=%d forwarded=%q body=%s", txRec.Code, gotTxBody, txRec.Body)
+	}
+}

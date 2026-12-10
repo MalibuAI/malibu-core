@@ -36,7 +36,9 @@ const (
 	settlePoll         = 2 * time.Second
 	chargeInterval     = 20 * time.Second
 	// pendingPerTick bounds the RPC calls of one background check.
-	pendingPerTick = 20
+	pendingPerTick   = 20
+	tronWatchPerTick = 20
+	tronWatchWindow  = 2 * time.Hour
 )
 
 var accountIDPattern = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,128}$`)
@@ -69,27 +71,55 @@ type AffiliateMaturationStore interface {
 	MatureAffiliateCommissions(ctx context.Context, now time.Time) (int64, error)
 }
 
-// Config wires the service. An empty PayTo takes no payments; balances already
-// paid in stay readable and spendable.
+// TronDepositStore is optionally implemented by billing.Store to manage
+// watch-only BIP-44 Tron TRC-20 USDT deposit addresses and idempotent settlement.
+type TronDepositStore interface {
+	GetOrCreateTronDepositAddress(ctx context.Context, accountID string, derive func(index uint32) (string, string, error), now time.Time) (billing.TronDepositAddress, error)
+	GetTronDepositAddress(ctx context.Context, accountID string) (billing.TronDepositAddress, error)
+	RecentlyViewedTronDepositAddresses(ctx context.Context, since time.Time, limit int) ([]billing.TronDepositAddress, error)
+	TouchTronDepositWatchCheck(ctx context.Context, accountID string, now time.Time) error
+	IsTronDepositCreditedToAccount(ctx context.Context, accountID, txidLower string) (bool, error)
+	CreditedTronDepositTxIDs(ctx context.Context, txids []string) (map[string]bool, error)
+	CreditTronDeposit(ctx context.Context, accountID, payerAddr, payToTronAddr, txidLower string, amountCredits int64, blockNumber uint64, now time.Time) (int64, error)
+}
+
+// TronConfig wires optional watch-only BIP-44 USDT (Tron TRC-20) deposits.
+type TronConfig struct {
+	XPub              string
+	USDTContract      string
+	RPCURLs           []TronRPCEndpointConfig
+	MinConfirmations  int
+	MinDepositCredits int64
+}
+
+// Config wires the service. An empty PayTo takes no Base payments; balances
+// already paid in stay readable and spendable.
 type Config struct {
 	GatewayServiceToken string
 	PayTo               string
 	VerifyingContract   string
 	FacilitatorURL      string
 	RPCURLs             []string
+	Tron                TronConfig
 	LeaseTTL            time.Duration
 	Logger              zerolog.Logger
 }
 
 type Service struct {
-	cfg               Config
-	verifyingContract string
-	store             Store
-	rpcs              []chain
-	client            *http.Client
-	now               func() time.Time
-	wait              time.Duration
-	poll              time.Duration
+	cfg                   Config
+	verifyingContract     string
+	store                 Store
+	rpcs                  []chain
+	tronHD                *TronHDKey
+	tronRPCs              []tronChain
+	tronContract          string
+	tronContractHex20     string
+	tronMinConfirmations  int
+	tronMinDepositCredits int64
+	client                *http.Client
+	now                   func() time.Time
+	wait                  time.Duration
+	poll                  time.Duration
 }
 
 func New(cfg Config, store Store) *Service {
@@ -100,6 +130,33 @@ func New(cfg Config, store Store) *Service {
 	}
 	for i, url := range cfg.RPCURLs {
 		s.rpcs = append(s.rpcs, payout.NewHTTPRPCClient(url, fmt.Sprintf("prepaid-%d", i), func() string { return "" }, 10*time.Second))
+	}
+	if xpub := strings.TrimSpace(cfg.Tron.XPub); xpub != "" {
+		hd, err := ParseTronXPub(xpub)
+		if err != nil {
+			s.cfg.Logger.Error().Err(err).Msg("prepaid tron xpub invalid; Tron TRC-20 deposits disabled")
+		} else {
+			contract := cmp.Or(strings.TrimSpace(cfg.Tron.USDTContract), "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t")
+			contractHex20, cErr := TronAddressToHex20(contract)
+			if cErr != nil {
+				s.cfg.Logger.Error().Err(cErr).Msg("prepaid tron usdt_contract invalid; Tron TRC-20 deposits disabled")
+			} else {
+				s.tronHD = hd
+				s.tronContract = contract
+				s.tronContractHex20 = contractHex20
+				s.tronMinConfirmations = cfg.Tron.MinConfirmations
+				if s.tronMinConfirmations <= 0 {
+					s.tronMinConfirmations = 19
+				}
+				s.tronMinDepositCredits = cfg.Tron.MinDepositCredits
+				if s.tronMinDepositCredits <= 0 {
+					s.tronMinDepositCredits = 5_000_000
+				}
+				for _, ep := range cfg.Tron.RPCURLs {
+					s.tronRPCs = append(s.tronRPCs, newHTTPTronRPCClient(ep))
+				}
+			}
+		}
 	}
 	return s
 }
@@ -137,6 +194,9 @@ func (s *Service) tick(ctx context.Context) {
 		} else if len(intents) > 0 {
 			s.reconcileDirectIntentBatch(ctx, ds, intents)
 		}
+	}
+	if ts, ok := s.store.(TronDepositStore); ok && s.tronOpen() {
+		s.reconcileTronDeposits(ctx, ts)
 	}
 	pending, err := s.store.PendingPrepaidPayments(ctx, pendingPerTick, s.now())
 	if err != nil {
@@ -289,12 +349,24 @@ func (s *Service) writeBalance(w http.ResponseWriter, r *http.Request, accountID
 		"spend_order":          []string{"credit", "allowance", "usdc"},
 		"payments_open":        s.open(),
 		"direct_deposits_open": s.directOpen(),
+		"deposit_rails":        s.enabledDepositRails(),
 		"chain":                "base",
 		"chain_id":             payout.PayoutChainID,
 		"usdc_contract":        payout.USDCContractAddressBase,
 	}
 	if depositAddr != "" {
 		body["deposit_address"] = depositAddr
+	}
+	if s.tronOpen() {
+		body["tron_trc20"] = map[string]any{
+			"enabled":           true,
+			"chain":             "tron",
+			"asset":             "USDT",
+			"usdt_contract":     s.tronContract,
+			"min_confirmations": s.tronMinConfirmations,
+			"min_deposit_usdt":  formatUSDC(s.tronMinDepositCredits),
+			"min_deposit_units": fmt.Sprintf("%d", s.tronMinDepositCredits),
+		}
 	}
 	if s.verifyingContract != "" {
 		body["verifying_contract"] = s.verifyingContract
@@ -313,17 +385,177 @@ func (s *Service) directOpen() bool {
 	return s.cfg.PayTo != "" && len(s.rpcs) > 0
 }
 
+func (s *Service) tronOpen() bool {
+	return s.tronHD != nil && s.tronContractHex20 != "" && len(s.tronRPCs) >= 2
+}
+
+func (s *Service) enabledDepositRails() []string {
+	rails := make([]string, 0, 2)
+	if s.directOpen() || s.open() {
+		rails = append(rails, billing.BaseUSDCDepositRail)
+	}
+	if s.tronOpen() {
+		rails = append(rails, billing.TronDepositRail)
+	}
+	return rails
+}
+
+func (s *Service) reconcileTronDeposits(ctx context.Context, ts TronDepositStore) {
+	now := s.now().UTC()
+	addrs, err := ts.RecentlyViewedTronDepositAddresses(ctx, now.Add(-tronWatchWindow), tronWatchPerTick)
+	if err != nil {
+		if ctx.Err() == nil {
+			s.cfg.Logger.Warn().Err(err).Msg("tron watched addresses lookup failed")
+		}
+		return
+	}
+	for _, addr := range addrs {
+		if ctx.Err() != nil {
+			return
+		}
+		candidates := s.discoverRecentTronTxIDs(ctx, addr.TronAddress)
+		if len(candidates) > 0 {
+			alreadyCredited, cErr := ts.CreditedTronDepositTxIDs(ctx, candidates)
+			if cErr != nil {
+				if ctx.Err() == nil {
+					s.cfg.Logger.Warn().Err(cErr).Str("account_id", addr.AccountID).Msg("tron credited txid check failed")
+				}
+				continue
+			}
+			for _, txid := range candidates {
+				if alreadyCredited[txid] {
+					continue
+				}
+				v := verifyTronTRC20Tx(ctx, s.tronRPCs, txid, s.tronContractHex20, addr.TronHexAddress, s.tronMinConfirmations, s.tronMinDepositCredits)
+				if !v.final || v.err != nil {
+					continue
+				}
+				bonus, crErr := ts.CreditTronDeposit(ctx, addr.AccountID, v.fromTronAddr, addr.TronAddress, txid, v.amountCredits, v.blockNumber, s.now().UTC())
+				if crErr != nil {
+					if !errors.Is(crErr, billing.ErrDepositTxAlreadyUsed) && ctx.Err() == nil {
+						s.cfg.Logger.Warn().Err(crErr).Str("account_id", addr.AccountID).Str("txid", txid).Msg("tron deposit auto-credit failed; retrying")
+					}
+					continue
+				}
+				s.cfg.Logger.Info().Str("account_id", addr.AccountID).Int64("credits", v.amountCredits).Int64("bonus", bonus).Str("txid", txid).Msg("Tron TRC-20 USDT deposit credited")
+			}
+		}
+		_ = ts.TouchTronDepositWatchCheck(ctx, addr.AccountID, s.now().UTC())
+	}
+}
+
+func (s *Service) discoverRecentTronTxIDs(ctx context.Context, tronAddress string) []string {
+	for _, rpc := range s.tronRPCs {
+		txids, err := rpc.ListRecentTRC20To(ctx, tronAddress, s.tronContract, 20)
+		if err == nil {
+			return txids
+		}
+	}
+	return nil
+}
+
+func (s *Service) createTronDepositIntent(w http.ResponseWriter, r *http.Request, accountID string) {
+	ts, ok := s.store.(TronDepositStore)
+	if !ok || !s.tronOpen() {
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "tron_deposits_unavailable", "Tron TRC-20 USDT deposits are not enabled")
+		return
+	}
+	addr, err := ts.GetOrCreateTronDepositAddress(r.Context(), accountID, s.tronHD.DeriveAddress, s.now().UTC())
+	if err != nil {
+		s.cfg.Logger.Warn().Err(err).Str("account_id", accountID).Msg("assign tron deposit address failed")
+		writeError(w, http.StatusServiceUnavailable, "server_error", "deposit_intent_failed", "Could not assign Tron deposit address")
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"rail":              billing.TronDepositRail,
+		"chain":             "tron",
+		"asset":             "USDT",
+		"deposit_address":   addr.TronAddress,
+		"pay_to":            addr.TronAddress,
+		"usdt_contract":     s.tronContract,
+		"min_confirmations": s.tronMinConfirmations,
+		"min_deposit_usdt":  formatUSDC(s.tronMinDepositCredits),
+		"min_deposit_units": fmt.Sprintf("%d", s.tronMinDepositCredits),
+		"status":            "open",
+	})
+}
+
+func (s *Service) submitTronDepositTx(w http.ResponseWriter, r *http.Request, accountID, rawTxID string) {
+	ts, ok := s.store.(TronDepositStore)
+	if !ok || !s.tronOpen() {
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "tron_deposits_unavailable", "Tron TRC-20 USDT deposits are not open")
+		return
+	}
+	txid := strings.ToLower(strings.TrimSpace(rawTxID))
+	if !tronTxIDPattern.MatchString(txid) {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_tx_hash", "tx_hash must be a 64-character hex Tron transaction ID")
+		return
+	}
+	addr, err := ts.GetTronDepositAddress(r.Context(), accountID)
+	if errors.Is(err, billing.ErrTronDepositAddressNotFound) {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "tron_address_not_assigned", "Request a Tron deposit address first before submitting a transaction")
+		return
+	}
+	if err != nil {
+		s.cfg.Logger.Warn().Err(err).Str("account_id", accountID).Msg("tron address lookup failed")
+		writeError(w, http.StatusServiceUnavailable, "server_error", "deposit_lookup_failed", "Could not look up Tron deposit address; retry shortly")
+		return
+	}
+	if alreadyOwn, aErr := ts.IsTronDepositCreditedToAccount(r.Context(), accountID, txid); aErr == nil && alreadyOwn {
+		writeError(w, http.StatusConflict, "invalid_request_error", "tx_already_credited", "This deposit transaction has already been credited")
+		return
+	}
+	v := verifyTronTRC20Tx(r.Context(), s.tronRPCs, txid, s.tronContractHex20, addr.TronHexAddress, s.tronMinConfirmations, s.tronMinDepositCredits)
+	if v.err != nil {
+		if v.retryable {
+			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "prepaid_unavailable", "Tron RPC unavailable; retry shortly")
+			return
+		}
+		if errors.Is(v.err, errTronBelowMinDeposit) {
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "below_min_deposit", fmt.Sprintf("USDT deposit (%s) is below the minimum deposit of %s USDT", formatUSDC(v.amountCredits), formatUSDC(s.tronMinDepositCredits)))
+			return
+		}
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_deposit_tx", v.err.Error())
+		return
+	}
+	if !v.final {
+		writeJSON(w, http.StatusAccepted, map[string]any{
+			"status":            "pending",
+			"rail":              billing.TronDepositRail,
+			"tx_hash":           txid,
+			"confirmations":     v.confirmations,
+			"min_confirmations": s.tronMinConfirmations,
+			"message":           "Transaction is confirming on Tron; retry shortly.",
+		})
+		return
+	}
+	bonus, err := ts.CreditTronDeposit(r.Context(), accountID, v.fromTronAddr, addr.TronAddress, txid, v.amountCredits, v.blockNumber, s.now().UTC())
+	if errors.Is(err, billing.ErrDepositTxAlreadyUsed) {
+		writeError(w, http.StatusConflict, "invalid_request_error", "tx_already_credited", "This deposit transaction has already been credited")
+		return
+	}
+	if err != nil {
+		s.cfg.Logger.Warn().Err(err).Str("account_id", accountID).Str("txid", txid).Msg("credit tron deposit failed")
+		writeError(w, http.StatusServiceUnavailable, "server_error", "deposit_credit_failed", "Could not credit deposit")
+		return
+	}
+	b, _ := s.store.PrepaidBalanceFor(r.Context(), accountID)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":              "credited",
+		"rail":                billing.TronDepositRail,
+		"tx_hash":             txid,
+		"credited_usdc":       formatUSDC(v.amountCredits),
+		"credited_usdt":       formatUSDC(v.amountCredits),
+		"referral_bonus_usdc": formatUSDC(bonus),
+		"available":           formatUSDC(b.Available()),
+		"usdc_available":      formatUSDC(b.USDCAvailable()),
+		"credit_balance":      formatUSDC(b.PromoAvailable()),
+	})
+}
+
 func (s *Service) createDepositIntent(w http.ResponseWriter, r *http.Request, accountID string) {
-	ds, ok := s.store.(DirectDepositStore)
-	if !ok {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "direct_deposits_unavailable", "Direct deposits are not enabled")
-		return
-	}
-	if s.cfg.PayTo == "" {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "deposits_closed", "Base USDC deposit address is not configured")
-		return
-	}
 	var req struct {
+		Rail            string `json:"rail"`
 		Mode            string `json:"mode"`
 		SenderAddress   string `json:"sender_address"`
 		SenderSignature string `json:"sender_signature"`
@@ -332,6 +564,24 @@ func (s *Service) createDepositIntent(w http.ResponseWriter, r *http.Request, ac
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 16<<10)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_json", "Invalid JSON body")
+		return
+	}
+	switch rail := strings.ToLower(strings.TrimSpace(req.Rail)); rail {
+	case "", billing.BaseUSDCDepositRail:
+	case billing.TronDepositRail:
+		s.createTronDepositIntent(w, r, accountID)
+		return
+	default:
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_rail", "Unsupported deposit rail")
+		return
+	}
+	ds, ok := s.store.(DirectDepositStore)
+	if !ok {
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "direct_deposits_unavailable", "Direct deposits are not enabled")
+		return
+	}
+	if s.cfg.PayTo == "" {
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "deposits_closed", "Base USDC deposit address is not configured")
 		return
 	}
 	amtCredits, err := parseUSDC(strings.TrimSpace(req.Amount))
@@ -428,19 +678,30 @@ func (s *Service) createDepositIntent(w http.ResponseWriter, r *http.Request, ac
 }
 
 func (s *Service) submitDepositTx(w http.ResponseWriter, r *http.Request, accountID string) {
-	ds, ok := s.store.(DirectDepositStore)
-	if !ok || !s.directOpen() {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "direct_deposits_unavailable", "Direct deposits are not open")
-		return
-	}
 	var req struct {
+		Rail      string `json:"rail"`
 		IntentID  string `json:"intent_id"`
 		TxHash    string `json:"tx_hash"`
+		TxID      string `json:"txid"`
 		Signature string `json:"signature"`
 		TsUtc     uint64 `json:"ts_utc"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 16<<10)).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_json", "Invalid JSON body")
+		return
+	}
+	switch rail := strings.ToLower(strings.TrimSpace(req.Rail)); rail {
+	case "", billing.BaseUSDCDepositRail:
+	case billing.TronDepositRail:
+		s.submitTronDepositTx(w, r, accountID, cmp.Or(req.TxHash, req.TxID))
+		return
+	default:
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_rail", "Unsupported deposit rail")
+		return
+	}
+	ds, ok := s.store.(DirectDepositStore)
+	if !ok || !s.directOpen() {
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "direct_deposits_unavailable", "Direct deposits are not open")
 		return
 	}
 	txHash := strings.ToLower(strings.TrimSpace(req.TxHash))

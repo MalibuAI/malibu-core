@@ -1,0 +1,310 @@
+package billing
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"math"
+	"strings"
+	"time"
+)
+
+const (
+	// TronDepositRail is the canonical rail identifier for USDT on Tron (TRC-20).
+	TronDepositRail = "tron_trc20"
+	// BaseUSDCDepositRail is the canonical rail identifier for USDC on Base.
+	BaseUSDCDepositRail = "base_usdc"
+)
+
+var (
+	// ErrTronDepositAddressNotFound indicates the account has not been assigned a Tron deposit address yet.
+	ErrTronDepositAddressNotFound = errors.New("prepaid: tron deposit address not found")
+	// ErrTronAddressMismatch indicates a deposit target does not match the account's assigned Tron address.
+	ErrTronAddressMismatch = errors.New("prepaid: tron deposit address does not belong to account")
+)
+
+// TronDepositAddress is an immutable, watch-only BIP-44 HD Tron deposit address
+// assigned monotonically to a single buyer account.
+type TronDepositAddress struct {
+	AccountID       string `json:"account_id"`
+	DerivationIndex uint32 `json:"derivation_index"`
+	TronAddress     string `json:"tron_address"`
+	TronHexAddress  string `json:"tron_hex_address"`
+	CreatedAtUTC    string `json:"created_at_utc"`
+}
+
+func tronTxHashKey(txidLower string) string {
+	return TronDepositRail + ":" + strings.ToLower(strings.TrimSpace(txidLower))
+}
+
+func tronTxNonceKey(txidLower string) string {
+	return "tx:" + tronTxHashKey(txidLower)
+}
+
+// GetOrCreateTronDepositAddress atomically returns the account's immutable Tron
+// deposit address or assigns the next monotonic BIP-44 derivation index (0, 1, 2, ...).
+// It also records the account in prepaid_tron_watch so the background poller
+// monitors recent addresses for incoming confirmed TRC-20 transfers.
+func (s *Store) GetOrCreateTronDepositAddress(
+	ctx context.Context,
+	accountID string,
+	derive func(index uint32) (tronAddress, tronHexAddress string, err error),
+	now time.Time,
+) (TronDepositAddress, error) {
+	accountID = strings.TrimSpace(accountID)
+	if accountID == "" || derive == nil {
+		return TronDepositAddress{}, ErrPrepaidInvalid
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	nowStamp := now.UTC().Format(time.RFC3339Nano)
+
+	var out TronDepositAddress
+	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		var idx int64
+		err := conn.QueryRowContext(ctx, `
+SELECT account_id, derivation_index, tron_address, tron_hex_address, created_at_utc
+  FROM prepaid_tron_deposit_addresses
+ WHERE account_id = ?`, accountID).Scan(
+			&out.AccountID, &idx, &out.TronAddress, &out.TronHexAddress, &out.CreatedAtUTC,
+		)
+		if err == nil {
+			out.DerivationIndex = uint32(idx)
+			_, wErr := conn.ExecContext(ctx, `
+INSERT INTO prepaid_tron_watch (account_id, viewed_at_utc, checked_at_utc)
+VALUES (?, ?, '')
+ON CONFLICT(account_id) DO UPDATE SET viewed_at_utc = excluded.viewed_at_utc`,
+				accountID, nowStamp)
+			return wErr
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("prepaid: lookup tron address: %w", err)
+		}
+
+		var nextIdx int64
+		if err := conn.QueryRowContext(ctx, `
+SELECT COALESCE(MAX(derivation_index) + 1, 0) FROM prepaid_tron_deposit_addresses`).Scan(&nextIdx); err != nil {
+			return fmt.Errorf("prepaid: next tron derivation index: %w", err)
+		}
+		if nextIdx < 0 || nextIdx > math.MaxInt32 {
+			return errors.New("prepaid: tron derivation index exhausted")
+		}
+		tronAddr, tronHex, dErr := derive(uint32(nextIdx))
+		if dErr != nil {
+			return fmt.Errorf("prepaid: derive tron address: %w", dErr)
+		}
+		tronAddr = strings.TrimSpace(tronAddr)
+		tronHex = strings.ToLower(strings.TrimSpace(tronHex))
+		if tronAddr == "" || tronHex == "" {
+			return ErrPrepaidInvalid
+		}
+		if _, err := conn.ExecContext(ctx, `
+INSERT INTO prepaid_tron_deposit_addresses (
+    account_id, derivation_index, tron_address, tron_hex_address, created_at_utc
+) VALUES (?, ?, ?, ?, ?)`,
+			accountID, nextIdx, tronAddr, tronHex, nowStamp); err != nil {
+			return fmt.Errorf("prepaid: insert tron address: %w", err)
+		}
+		if _, err := conn.ExecContext(ctx, `
+INSERT INTO prepaid_tron_watch (account_id, viewed_at_utc, checked_at_utc)
+VALUES (?, ?, '')
+ON CONFLICT(account_id) DO UPDATE SET viewed_at_utc = excluded.viewed_at_utc`,
+			accountID, nowStamp); err != nil {
+			return fmt.Errorf("prepaid: insert tron watch: %w", err)
+		}
+		out = TronDepositAddress{
+			AccountID:       accountID,
+			DerivationIndex: uint32(nextIdx),
+			TronAddress:     tronAddr,
+			TronHexAddress:  tronHex,
+			CreatedAtUTC:    nowStamp,
+		}
+		return nil
+	})
+	return out, err
+}
+
+// GetTronDepositAddress returns the account's assigned Tron deposit address if one exists.
+func (s *Store) GetTronDepositAddress(ctx context.Context, accountID string) (TronDepositAddress, error) {
+	var out TronDepositAddress
+	var idx int64
+	err := s.db.QueryRowContext(ctx, `
+SELECT account_id, derivation_index, tron_address, tron_hex_address, created_at_utc
+  FROM prepaid_tron_deposit_addresses
+ WHERE account_id = ?`, strings.TrimSpace(accountID)).Scan(
+		&out.AccountID, &idx, &out.TronAddress, &out.TronHexAddress, &out.CreatedAtUTC,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return TronDepositAddress{}, ErrTronDepositAddressNotFound
+	}
+	if err != nil {
+		return TronDepositAddress{}, fmt.Errorf("prepaid: get tron address: %w", err)
+	}
+	out.DerivationIndex = uint32(idx)
+	return out, nil
+}
+
+// RecentlyViewedTronDepositAddresses returns up to limit recently viewed Tron
+// deposit addresses in least-recently-checked order for bounded background polling.
+func (s *Store) RecentlyViewedTronDepositAddresses(ctx context.Context, since time.Time, limit int) ([]TronDepositAddress, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 20
+	}
+	rows, err := s.db.QueryContext(ctx, `
+SELECT a.account_id, a.derivation_index, a.tron_address, a.tron_hex_address, a.created_at_utc
+  FROM prepaid_tron_watch w
+  JOIN prepaid_tron_deposit_addresses a ON a.account_id = w.account_id
+ WHERE w.viewed_at_utc >= ?
+ ORDER BY w.checked_at_utc ASC, w.viewed_at_utc DESC
+ LIMIT ?`, since.UTC().Format(time.RFC3339Nano), limit)
+	if err != nil {
+		return nil, fmt.Errorf("prepaid: list tron watched addresses: %w", err)
+	}
+	defer rows.Close()
+	var out []TronDepositAddress
+	for rows.Next() {
+		var a TronDepositAddress
+		var idx int64
+		if err := rows.Scan(&a.AccountID, &idx, &a.TronAddress, &a.TronHexAddress, &a.CreatedAtUTC); err != nil {
+			return nil, err
+		}
+		a.DerivationIndex = uint32(idx)
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+// TouchTronDepositWatchCheck advances an account's background poll timestamp.
+func (s *Store) TouchTronDepositWatchCheck(ctx context.Context, accountID string, now time.Time) error {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	_, err := s.db.ExecContext(ctx, `
+UPDATE prepaid_tron_watch SET checked_at_utc = ? WHERE account_id = ?`,
+		now.UTC().Format(time.RFC3339Nano), strings.TrimSpace(accountID))
+	return err
+}
+
+// IsTronDepositCreditedToAccount reports whether ("tron_trc20", txid) has
+// already been credited to accountID.
+func (s *Store) IsTronDepositCreditedToAccount(ctx context.Context, accountID, txidLower string) (bool, error) {
+	var exists int
+	err := s.db.QueryRowContext(ctx, `
+SELECT EXISTS(SELECT 1 FROM prepaid_payments WHERE account_id = ? AND tx_hash = ?)`,
+		strings.TrimSpace(accountID), tronTxHashKey(txidLower)).Scan(&exists)
+	if err != nil {
+		return false, err
+	}
+	return exists == 1, nil
+}
+
+// CreditedTronDepositTxIDs returns the subset of raw lowercase Tron txids
+// already present in prepaid_payments.
+func (s *Store) CreditedTronDepositTxIDs(ctx context.Context, txids []string) (map[string]bool, error) {
+	out := make(map[string]bool)
+	if len(txids) == 0 {
+		return out, nil
+	}
+	keys := make([]string, 0, len(txids))
+	for _, id := range txids {
+		tl := strings.ToLower(strings.TrimSpace(id))
+		if tl != "" {
+			keys = append(keys, tronTxHashKey(tl))
+		}
+	}
+	credited, err := s.CreditedDirectDepositTxHashes(ctx, keys)
+	if err != nil {
+		return nil, err
+	}
+	prefix := TronDepositRail + ":"
+	for k := range credited {
+		if strings.HasPrefix(k, prefix) {
+			out[strings.TrimPrefix(k, prefix)] = true
+		}
+	}
+	return out, nil
+}
+
+// CreditTronDeposit atomically credits prepaid_balances idempotently keyed by
+// ("tron_trc20", txid) inside a single immediate transaction, verifies the
+// destination address belongs to accountID, and invokes the same referral
+// first-deposit bonus + self-referral reconciliation hooks as Base USDC.
+// Malibu Plans tier unlocks automatically read prepaid_balances.paid_credits.
+func (s *Store) CreditTronDeposit(
+	ctx context.Context,
+	accountID, payerAddr, payToTronAddr, txidLower string,
+	amountCredits int64,
+	blockNumber uint64,
+	now time.Time,
+) (int64, error) {
+	accountID = strings.TrimSpace(accountID)
+	payerKey := strings.ToLower(strings.TrimSpace(payerAddr))
+	payToTronAddr = strings.TrimSpace(payToTronAddr)
+	txidLower = strings.ToLower(strings.TrimSpace(txidLower))
+	if accountID == "" || payerKey == "" || payToTronAddr == "" || txidLower == "" || amountCredits <= 0 {
+		return 0, ErrPrepaidInvalid
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+
+	txHashKey := tronTxHashKey(txidLower)
+	nonce := tronTxNonceKey(txidLower)
+	nowStamp := now.UTC().Format(time.RFC3339Nano)
+
+	var bonusGranted int64
+	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		var assignedAddr string
+		err := conn.QueryRowContext(ctx, `
+SELECT tron_address FROM prepaid_tron_deposit_addresses WHERE account_id = ?`, accountID).Scan(&assignedAddr)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrTronDepositAddressNotFound
+		}
+		if err != nil {
+			return fmt.Errorf("prepaid: verify tron address ownership: %w", err)
+		}
+		if assignedAddr != payToTronAddr {
+			return ErrTronAddressMismatch
+		}
+
+		var existingAcct string
+		err = conn.QueryRowContext(ctx, `
+SELECT account_id FROM prepaid_payments WHERE tx_hash = ? LIMIT 1`, txHashKey).Scan(&existingAcct)
+		if err == nil {
+			return ErrDepositTxAlreadyUsed
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("prepaid: check tron txid: %w", err)
+		}
+
+		if _, err := conn.ExecContext(ctx, `
+INSERT INTO prepaid_payments (
+    payer, nonce, account_id, pay_to, amount_credits, from_block, valid_before,
+    status, tx_hash, created_at_utc, checked_at_utc, closed_at_utc
+) VALUES (?, ?, ?, ?, ?, ?, ?, 'credited', ?, ?, ?, ?)`,
+			payerKey, nonce, accountID, payToTronAddr, amountCredits, int64(blockNumber), now.UTC().Unix(),
+			txHashKey, nowStamp, nowStamp, nowStamp); err != nil {
+			if strings.Contains(err.Error(), "UNIQUE constraint") {
+				return ErrDepositTxAlreadyUsed
+			}
+			return fmt.Errorf("prepaid: insert tron payment: %w", err)
+		}
+
+		if _, err := conn.ExecContext(ctx, `
+INSERT INTO prepaid_balances (account_id, paid_credits) VALUES (?, ?)
+ON CONFLICT(account_id) DO UPDATE SET paid_credits = paid_credits + excluded.paid_credits`,
+			accountID, amountCredits); err != nil {
+			return fmt.Errorf("prepaid: tron balance credit: %w", err)
+		}
+
+		bonus, err := maybeGrantReferralFirstDepositBonusTx(ctx, conn, s.AffiliateConfig(), accountID, payerKey, amountCredits, now)
+		if err != nil {
+			return err
+		}
+		bonusGranted = bonus
+		return reconcileAccountSelfReferralsTx(ctx, conn, accountID)
+	})
+	return bonusGranted, err
+}

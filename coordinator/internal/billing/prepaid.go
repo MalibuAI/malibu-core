@@ -78,6 +78,23 @@ CREATE TABLE IF NOT EXISTS prepaid_holds (
     PRIMARY KEY(account_id, request_id)
 );
 CREATE INDEX IF NOT EXISTS idx_prepaid_holds_open ON prepaid_holds(account_id) WHERE status <> 'charged';
+CREATE TABLE IF NOT EXISTS prepaid_tron_deposit_addresses (
+    account_id TEXT PRIMARY KEY,
+    derivation_index INTEGER NOT NULL UNIQUE,
+    tron_address TEXT NOT NULL UNIQUE,
+    tron_hex_address TEXT NOT NULL UNIQUE,
+    created_at_utc TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS prepaid_tron_deposit_addresses_no_update
+BEFORE UPDATE ON prepaid_tron_deposit_addresses BEGIN SELECT RAISE(ABORT, 'prepaid_tron_deposit_addresses is immutable'); END;
+CREATE TRIGGER IF NOT EXISTS prepaid_tron_deposit_addresses_no_delete
+BEFORE DELETE ON prepaid_tron_deposit_addresses BEGIN SELECT RAISE(ABORT, 'prepaid_tron_deposit_addresses is immutable'); END;
+CREATE TABLE IF NOT EXISTS prepaid_tron_watch (
+    account_id TEXT PRIMARY KEY,
+    viewed_at_utc TEXT NOT NULL,
+    checked_at_utc TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_prepaid_tron_watch_recent ON prepaid_tron_watch(viewed_at_utc, checked_at_utc);
 `
 
 const (

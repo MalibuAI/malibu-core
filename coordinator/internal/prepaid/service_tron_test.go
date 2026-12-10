@@ -1,0 +1,455 @@
+package prepaid
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"math/big"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/augstar/macprovider-coordinator/internal/billing"
+	"github.com/augstar/macprovider-coordinator/internal/requestlog"
+	"github.com/rs/zerolog"
+)
+
+const (
+	testTronUSDTContract      = "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t"
+	testTronUSDTContractHex20 = "a614f803b6fd780986a42c78ec9c7f77e6ded13c"
+	testFakeUSDTContractHex20 = "1111111111111111111111111111111111111111"
+	testTronSenderHex20       = "2222222222222222222222222222222222222222"
+	testTronServiceToken      = "test-gw-token-tron"
+)
+
+type mockTronRPCState struct {
+	mu           sync.RWMutex
+	headBlock    uint64
+	txs          map[string]*tronTransaction
+	infos        map[string]*tronTransactionInfo
+	recentByAddr map[string][]string
+	seenAPIKey   string
+}
+
+func newMockTronRPCServer(t *testing.T, state *mockTronRPCState) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		state.mu.Lock()
+		if k := r.Header.Get("TRON-PRO-API-KEY"); k != "" {
+			state.seenAPIKey = k
+		}
+		state.mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/wallet/getnowblock":
+			state.mu.RLock()
+			head := state.headBlock
+			state.mu.RUnlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"block_header": map[string]any{
+					"raw_data": map[string]any{"number": head},
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/wallet/gettransactionbyid":
+			var req struct {
+				Value string `json:"value"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			state.mu.RLock()
+			tx := state.txs[strings.ToLower(req.Value)]
+			state.mu.RUnlock()
+			if tx == nil {
+				_, _ = w.Write([]byte(`{}`))
+				return
+			}
+			_ = json.NewEncoder(w).Encode(tx)
+		case r.Method == http.MethodPost && r.URL.Path == "/wallet/gettransactioninfobyid":
+			var req struct {
+				Value string `json:"value"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			state.mu.RLock()
+			info := state.infos[strings.ToLower(req.Value)]
+			state.mu.RUnlock()
+			if info == nil {
+				_, _ = w.Write([]byte(`{}`))
+				return
+			}
+			_ = json.NewEncoder(w).Encode(info)
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/accounts/") && strings.HasSuffix(r.URL.Path, "/transactions/trc20"):
+			trimmed := strings.TrimPrefix(r.URL.Path, "/v1/accounts/")
+			addr := strings.TrimSuffix(trimmed, "/transactions/trc20")
+			state.mu.RLock()
+			ids := append([]string(nil), state.recentByAddr[addr]...)
+			state.mu.RUnlock()
+			data := make([]map[string]any, 0, len(ids))
+			for _, id := range ids {
+				data = append(data, map[string]any{"transaction_id": id})
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": data})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func makeTronTransferFixture(txid, contractHex20, fromHex20, toHex20 string, amount *big.Int, blockNum uint64, contractRet, receiptResult string, includeReceipt bool) (*tronTransaction, *tronTransactionInfo) {
+	tx := &tronTransaction{
+		TxID: txid,
+		Ret: []struct {
+			ContractRet string `json:"contractRet"`
+		}{{ContractRet: contractRet}},
+	}
+	valBytes := make([]byte, 32)
+	if amount != nil {
+		b := amount.Bytes()
+		if len(b) <= 32 {
+			copy(valBytes[32-len(b):], b)
+		}
+	}
+	var receipt *tronReceipt
+	if includeReceipt {
+		receipt = &tronReceipt{Result: receiptResult}
+	}
+	info := &tronTransactionInfo{
+		ID:          txid,
+		BlockNumber: blockNum,
+		Receipt:     receipt,
+		Log: []tronEventLog{
+			{
+				Address: contractHex20,
+				Topics: []string{
+					trc20TransferTopicNoPrefix,
+					strings.Repeat("0", 24) + fromHex20,
+					strings.Repeat("0", 24) + toHex20,
+				},
+				Data: fmt.Sprintf("%064x", amount),
+			},
+		},
+	}
+	return tx, info
+}
+
+func openTestBillingStore(t *testing.T) *billing.Store {
+	t.Helper()
+	rl, err := requestlog.OpenStore(filepath.Join(t.TempDir(), "billing.sqlite"))
+	if err != nil {
+		t.Fatalf("requestlog.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = rl.Close() })
+	store, err := billing.NewStore(rl.DB())
+	if err != nil {
+		t.Fatalf("billing.NewStore: %v", err)
+	}
+	return store
+}
+
+func newTestTronService(t *testing.T, s1, s2 *mockTronRPCState) (*Service, *billing.Store, *httptest.Server, *httptest.Server) {
+	t.Helper()
+	srv1 := newMockTronRPCServer(t, s1)
+	srv2 := newMockTronRPCServer(t, s2)
+	store := openTestBillingStore(t)
+
+	svc := New(Config{
+		GatewayServiceToken: testTronServiceToken,
+		Tron: TronConfig{
+			XPub:         testTronBIP44XPub,
+			USDTContract: testTronUSDTContract,
+			RPCURLs: []TronRPCEndpointConfig{
+				{URL: srv1.URL, APIKey: "key-rpc-1", APIKeyHeader: "TRON-PRO-API-KEY"},
+				{URL: srv2.URL},
+			},
+			MinConfirmations:  19,
+			MinDepositCredits: 5_000_000,
+		},
+		Logger: zerolog.Nop(),
+	}, store)
+	return svc, store, srv1, srv2
+}
+
+func doTronReq(svc *Service, method, route, accountID string, body any) *httptest.ResponseRecorder {
+	var buf bytes.Buffer
+	if body != nil {
+		_ = json.NewEncoder(&buf).Encode(body)
+	}
+	req := httptest.NewRequest(method, Prefix+route, &buf)
+	req.Header.Set("Authorization", "Bearer "+testTronServiceToken)
+	req.Header.Set(AccountIDHeader, accountID)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	svc.ServeHTTP(rec, req)
+	return rec
+}
+
+func TestTronDeposits_EndToEndAndSecurityCases(t *testing.T) {
+	s1 := &mockTronRPCState{headBlock: 68_000_100, txs: map[string]*tronTransaction{}, infos: map[string]*tronTransactionInfo{}, recentByAddr: map[string][]string{}}
+	s2 := &mockTronRPCState{headBlock: 68_000_100, txs: map[string]*tronTransaction{}, infos: map[string]*tronTransactionInfo{}, recentByAddr: map[string][]string{}}
+	svc, _, _, _ := newTestTronService(t, s1, s2)
+
+	// 1. GET /balance advertises tron_trc20 rail.
+	balRec := doTronReq(svc, http.MethodGet, "balance", "acct_alice", nil)
+	if balRec.Code != http.StatusOK {
+		t.Fatalf("balance status %d: %s", balRec.Code, balRec.Body)
+	}
+	var balBody map[string]any
+	_ = json.Unmarshal(balRec.Body.Bytes(), &balBody)
+	rails, _ := balBody["deposit_rails"].([]any)
+	if len(rails) != 1 || rails[0] != "tron_trc20" {
+		t.Fatalf("deposit_rails = %v, want [tron_trc20]", rails)
+	}
+
+	// 2. Create Tron deposit intents for Alice (index 0) and Bob (index 1).
+	intentAlice := doTronReq(svc, http.MethodPost, "deposit-intent", "acct_alice", map[string]any{"rail": "tron_trc20"})
+	if intentAlice.Code != http.StatusCreated {
+		t.Fatalf("alice intent status %d: %s", intentAlice.Code, intentAlice.Body)
+	}
+	var aliceResp struct {
+		DepositAddress string `json:"deposit_address"`
+	}
+	_ = json.Unmarshal(intentAlice.Body.Bytes(), &aliceResp)
+	if aliceResp.DepositAddress != "TUEZSdKsoDHQMeZwihtdoBiN46zxhGWYdH" {
+		t.Fatalf("alice address = %q, want TUEZSdKsoDHQMeZwihtdoBiN46zxhGWYdH", aliceResp.DepositAddress)
+	}
+	aliceHex20, _ := TronAddressToHex20(aliceResp.DepositAddress)
+
+	intentBob := doTronReq(svc, http.MethodPost, "deposit-intent", "acct_bob", map[string]any{"rail": "tron_trc20"})
+	if intentBob.Code != http.StatusCreated {
+		t.Fatalf("bob intent status %d: %s", intentBob.Code, intentBob.Body)
+	}
+	var bobResp struct {
+		DepositAddress string `json:"deposit_address"`
+	}
+	_ = json.Unmarshal(intentBob.Body.Bytes(), &bobResp)
+	if bobResp.DepositAddress == aliceResp.DepositAddress {
+		t.Fatalf("alice and bob received identical deposit address")
+	}
+
+	addBoth := func(txid string, tx *tronTransaction, info *tronTransactionInfo) {
+		s1.mu.Lock()
+		s1.txs[txid], s1.infos[txid] = tx, info
+		s1.mu.Unlock()
+		s2.mu.Lock()
+		s2.txs[txid], s2.infos[txid] = tx, info
+		s2.mu.Unlock()
+	}
+
+	// 3. Valid deposit with exact net amount (19.234567 USDT after exchange withdrawal fee).
+	txValid := strings.Repeat("a", 64)
+	tx, info := makeTronTransferFixture(txValid, testTronUSDTContractHex20, testTronSenderHex20, aliceHex20, big.NewInt(19_234_567), 68_000_050, "SUCCESS", "SUCCESS", true)
+	addBoth(txValid, tx, info)
+
+	// Cross-account front-run attempt: Bob submits Alice's txid -> rejected 400!
+	bobFrontRun := doTronReq(svc, http.MethodPost, "deposit-tx", "acct_bob", map[string]any{"rail": "tron_trc20", "tx_hash": txValid})
+	if bobFrontRun.Code != http.StatusBadRequest {
+		t.Fatalf("bob front-run status %d, want 400: %s", bobFrontRun.Code, bobFrontRun.Body)
+	}
+
+	// Alice submits her own valid txid -> 200 credited exact net amount!
+	aliceOK := doTronReq(svc, http.MethodPost, "deposit-tx", "acct_alice", map[string]any{"rail": "tron_trc20", "tx_hash": txValid})
+	if aliceOK.Code != http.StatusOK {
+		t.Fatalf("alice submit status %d: %s", aliceOK.Code, aliceOK.Body)
+	}
+	var okBody map[string]any
+	_ = json.Unmarshal(aliceOK.Body.Bytes(), &okBody)
+	if okBody["credited_usdt"] != "19.234567" || okBody["available"] != "19.234567" {
+		t.Fatalf("unexpected credit response: %v", okBody)
+	}
+	// Verify API key header was sent to RPC 1.
+	s1.mu.RLock()
+	seenKey := s1.seenAPIKey
+	s1.mu.RUnlock()
+	if seenKey != "key-rpc-1" {
+		t.Fatalf("TRON-PRO-API-KEY not sent: got %q", seenKey)
+	}
+
+	// 4. Replay / idempotency -> 409 Conflict, balance unchanged.
+	replay := doTronReq(svc, http.MethodPost, "deposit-tx", "acct_alice", map[string]any{"rail": "tron_trc20", "tx_hash": txValid})
+	if replay.Code != http.StatusConflict {
+		t.Fatalf("replay status %d, want 409: %s", replay.Code, replay.Body)
+	}
+
+	// 5. Concurrent double-submit of a fresh txid -> exactly 1 succeeds, 9 get 409.
+	txConc := strings.Repeat("b", 64)
+	txC, infoC := makeTronTransferFixture(txConc, testTronUSDTContractHex20, testTronSenderHex20, aliceHex20, big.NewInt(10_000_000), 68_000_051, "SUCCESS", "SUCCESS", true)
+	addBoth(txConc, txC, infoC)
+	var wg sync.WaitGroup
+	var okCount, conflictCount atomic.Int32
+	for i := 0; i < 10; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			r := doTronReq(svc, http.MethodPost, "deposit-tx", "acct_alice", map[string]any{"rail": "tron_trc20", "tx_hash": txConc})
+			switch r.Code {
+			case http.StatusOK:
+				okCount.Add(1)
+			case http.StatusConflict:
+				conflictCount.Add(1)
+			default:
+				t.Errorf("unexpected concurrent status %d: %s", r.Code, r.Body)
+			}
+		}()
+	}
+	wg.Wait()
+	if okCount.Load() != 1 || conflictCount.Load() != 9 {
+		t.Fatalf("concurrent submit: ok=%d conflict=%d, want 1 and 9", okCount.Load(), conflictCount.Load())
+	}
+
+	// 6. REVERT in ret[0].contractRet -> 400 rejected.
+	txRev := strings.Repeat("c", 64)
+	txR, infoR := makeTronTransferFixture(txRev, testTronUSDTContractHex20, testTronSenderHex20, aliceHex20, big.NewInt(10_000_000), 68_000_052, "REVERT", "SUCCESS", true)
+	addBoth(txRev, txR, infoR)
+	if r := doTronReq(svc, http.MethodPost, "deposit-tx", "acct_alice", map[string]any{"rail": "tron_trc20", "tx_hash": txRev}); r.Code != http.StatusBadRequest {
+		t.Fatalf("REVERT status %d, want 400", r.Code)
+	}
+
+	// 7. OUT_OF_ENERGY in receipt.result -> 400 rejected.
+	txOOE := strings.Repeat("d", 64)
+	txO, infoO := makeTronTransferFixture(txOOE, testTronUSDTContractHex20, testTronSenderHex20, aliceHex20, big.NewInt(10_000_000), 68_000_053, "SUCCESS", "OUT_OF_ENERGY", true)
+	addBoth(txOOE, txO, infoO)
+	if r := doTronReq(svc, http.MethodPost, "deposit-tx", "acct_alice", map[string]any{"rail": "tron_trc20", "tx_hash": txOOE}); r.Code != http.StatusBadRequest {
+		t.Fatalf("OUT_OF_ENERGY status %d, want 400", r.Code)
+	}
+
+	// 8. Missing receipt -> 400 rejected.
+	txNoRec := strings.Repeat("e", 64)
+	txN, infoN := makeTronTransferFixture(txNoRec, testTronUSDTContractHex20, testTronSenderHex20, aliceHex20, big.NewInt(10_000_000), 68_000_054, "SUCCESS", "", false)
+	addBoth(txNoRec, txN, infoN)
+	if r := doTronReq(svc, http.MethodPost, "deposit-tx", "acct_alice", map[string]any{"rail": "tron_trc20", "tx_hash": txNoRec}); r.Code != http.StatusBadRequest {
+		t.Fatalf("missing receipt status %d, want 400", r.Code)
+	}
+
+	// 9. Unconfirmed block (< 19 confirmations: head=68000100, block=68000082 -> 18 confs) -> 202 pending.
+	txUnconf := strings.Repeat("f", 64)
+	txU, infoU := makeTronTransferFixture(txUnconf, testTronUSDTContractHex20, testTronSenderHex20, aliceHex20, big.NewInt(8_000_000), 68_000_082, "SUCCESS", "SUCCESS", true)
+	addBoth(txUnconf, txU, infoU)
+	if r := doTronReq(svc, http.MethodPost, "deposit-tx", "acct_alice", map[string]any{"rail": "tron_trc20", "tx_hash": txUnconf}); r.Code != http.StatusAccepted {
+		t.Fatalf("18-conf status %d, want 202: %s", r.Code, r.Body)
+	}
+
+	// 10. Fake USDT contract address -> 400 rejected.
+	txFake := "1" + strings.Repeat("0", 63)
+	txF, infoF := makeTronTransferFixture(txFake, testFakeUSDTContractHex20, testTronSenderHex20, aliceHex20, big.NewInt(100_000_000), 68_000_055, "SUCCESS", "SUCCESS", true)
+	addBoth(txFake, txF, infoF)
+	if r := doTronReq(svc, http.MethodPost, "deposit-tx", "acct_alice", map[string]any{"rail": "tron_trc20", "tx_hash": txFake}); r.Code != http.StatusBadRequest {
+		t.Fatalf("fake USDT status %d, want 400", r.Code)
+	}
+
+	// 11. Under-minimum dust ($4.999999 < $5.00) -> 400 below_min_deposit.
+	txDust := "2" + strings.Repeat("0", 63)
+	txD, infoD := makeTronTransferFixture(txDust, testTronUSDTContractHex20, testTronSenderHex20, aliceHex20, big.NewInt(4_999_999), 68_000_056, "SUCCESS", "SUCCESS", true)
+	addBoth(txDust, txD, infoD)
+	dustRec := doTronReq(svc, http.MethodPost, "deposit-tx", "acct_alice", map[string]any{"rail": "tron_trc20", "tx_hash": txDust})
+	if dustRec.Code != http.StatusBadRequest || !strings.Contains(dustRec.Body.String(), "below_min_deposit") {
+		t.Fatalf("dust status %d body %s, want 400 below_min_deposit", dustRec.Code, dustRec.Body)
+	}
+
+	// 12. uint256 overflow value -> 400 rejected.
+	txOvf := "3" + strings.Repeat("0", 63)
+	huge := new(big.Int).Lsh(big.NewInt(1), 200)
+	txOv, infoOv := makeTronTransferFixture(txOvf, testTronUSDTContractHex20, testTronSenderHex20, aliceHex20, huge, 68_000_057, "SUCCESS", "SUCCESS", true)
+	addBoth(txOvf, txOv, infoOv)
+	if r := doTronReq(svc, http.MethodPost, "deposit-tx", "acct_alice", map[string]any{"rail": "tron_trc20", "tx_hash": txOvf}); r.Code != http.StatusBadRequest {
+		t.Fatalf("overflow status %d, want 400", r.Code)
+	}
+
+	// 13. Dual-RPC disagreement (RPC 1 says 10 USDT, RPC 2 says 20 USDT) -> 503 retryable, 0 credits.
+	txDis := "4" + strings.Repeat("0", 63)
+	txD1, infoD1 := makeTronTransferFixture(txDis, testTronUSDTContractHex20, testTronSenderHex20, aliceHex20, big.NewInt(10_000_000), 68_000_058, "SUCCESS", "SUCCESS", true)
+	txD2, infoD2 := makeTronTransferFixture(txDis, testTronUSDTContractHex20, testTronSenderHex20, aliceHex20, big.NewInt(20_000_000), 68_000_058, "SUCCESS", "SUCCESS", true)
+	s1.mu.Lock()
+	s1.txs[txDis], s1.infos[txDis] = txD1, infoD1
+	s1.mu.Unlock()
+	s2.mu.Lock()
+	s2.txs[txDis], s2.infos[txDis] = txD2, infoD2
+	s2.mu.Unlock()
+	if r := doTronReq(svc, http.MethodPost, "deposit-tx", "acct_alice", map[string]any{"rail": "tron_trc20", "tx_hash": txDis}); r.Code != http.StatusServiceUnavailable {
+		t.Fatalf("RPC disagreement status %d, want 503: %s", r.Code, r.Body)
+	}
+
+	// Verify Alice's final balance equals ONLY txValid (19.234567) + txConc (10.000000) = 29.234567!
+	finalBal := doTronReq(svc, http.MethodGet, "balance", "acct_alice", nil)
+	var fb map[string]any
+	_ = json.Unmarshal(finalBal.Body.Bytes(), &fb)
+	if fb["paid"] != "29.234567" {
+		t.Fatalf("final paid = %v, want 29.234567", fb["paid"])
+	}
+}
+
+func TestTronDeposits_BackgroundPollerAutoCredits(t *testing.T) {
+	s1 := &mockTronRPCState{headBlock: 68_000_200, txs: map[string]*tronTransaction{}, infos: map[string]*tronTransactionInfo{}, recentByAddr: map[string][]string{}}
+	s2 := &mockTronRPCState{headBlock: 68_000_200, txs: map[string]*tronTransaction{}, infos: map[string]*tronTransactionInfo{}, recentByAddr: map[string][]string{}}
+	svc, store, _, _ := newTestTronService(t, s1, s2)
+	svc.now = func() time.Time { return time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC) }
+
+	// Buyer opens deposit modal -> gets assigned Tron address and added to watch list.
+	rec := doTronReq(svc, http.MethodPost, "deposit-intent", "acct_auto", map[string]any{"rail": "tron_trc20"})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("intent status %d: %s", rec.Code, rec.Body)
+	}
+	var resp struct {
+		DepositAddress string `json:"deposit_address"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &resp)
+	hex20, _ := TronAddressToHex20(resp.DepositAddress)
+
+	// Confirmed 15 USDT arrives on both RPCs and appears in RPC1's TRC-20 listing.
+	txAuto := "9" + strings.Repeat("8", 63)
+	txA, infoA := makeTronTransferFixture(txAuto, testTronUSDTContractHex20, testTronSenderHex20, hex20, big.NewInt(15_000_000), 68_000_100, "SUCCESS", "SUCCESS", true)
+	s1.mu.Lock()
+	s1.txs[txAuto], s1.infos[txAuto] = txA, infoA
+	s1.recentByAddr[resp.DepositAddress] = []string{txAuto}
+	s1.mu.Unlock()
+	s2.mu.Lock()
+	s2.txs[txAuto], s2.infos[txAuto] = txA, infoA
+	s2.mu.Unlock()
+
+	// Run one background tick -> auto-credited without buyer pasting txid!
+	svc.tick(context.Background())
+
+	bal, err := store.PrepaidBalanceFor(context.Background(), "acct_auto")
+	if err != nil {
+		t.Fatalf("PrepaidBalanceFor: %v", err)
+	}
+	if bal.PaidCredits != 15_000_000 {
+		t.Fatalf("auto-credited PaidCredits = %d, want 15000000", bal.PaidCredits)
+	}
+
+	// Second tick is idempotent (no double-credit).
+	svc.tick(context.Background())
+	bal2, _ := store.PrepaidBalanceFor(context.Background(), "acct_auto")
+	if bal2.PaidCredits != 15_000_000 {
+		t.Fatalf("second tick double-credited: %d", bal2.PaidCredits)
+	}
+}
+
+func TestTronDeposits_XPrvDisabledSafely(t *testing.T) {
+	store := openTestBillingStore(t)
+
+	svc := New(Config{
+		GatewayServiceToken: testTronServiceToken,
+		Tron: TronConfig{
+			XPub: bip32Vec1MasterXPrv, // private key MUST NOT enable Tron!
+			RPCURLs: []TronRPCEndpointConfig{
+				{URL: "https://a.example"},
+				{URL: "https://b.example"},
+			},
+		},
+		Logger: zerolog.Nop(),
+	}, store)
+	if svc.tronOpen() {
+		t.Fatalf("tronOpen() = true for xprv; must be disabled")
+	}
+	rec := doTronReq(svc, http.MethodPost, "deposit-intent", "acct_x", map[string]any{"rail": "tron_trc20"})
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503 when disabled", rec.Code)
+	}
+}

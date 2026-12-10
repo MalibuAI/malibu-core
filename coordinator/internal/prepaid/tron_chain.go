@@ -1,0 +1,456 @@
+package prepaid
+
+import (
+	"bytes"
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"math/big"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/augstar/macprovider-coordinator/internal/payout"
+)
+
+const (
+	// trc20TransferTopicNoPrefix is keccak256("Transfer(address,address,uint256)") without 0x.
+	trc20TransferTopicNoPrefix = "ddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+
+	tronRPCMaxBodyBytes = 2 << 20 // 2 MiB cap per FullNode response
+	tronRPCTimeout      = 10 * time.Second
+)
+
+var (
+	tronTxIDPattern              = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	errTronTransferNotCreditable = errors.New("transaction does not contain a confirmed Tron TRC-20 USDT transfer to your deposit address")
+	errTronBelowMinDeposit       = errors.New("USDT deposit is below the minimum deposit amount")
+	errTronRPCDisagreement       = errors.New("Tron RPC endpoints disagree about transfer transaction")
+)
+
+type tronTransaction struct {
+	TxID string `json:"txID"`
+	Ret  []struct {
+		ContractRet string `json:"contractRet"`
+	} `json:"ret"`
+}
+
+type tronReceipt struct {
+	Result string `json:"result"`
+}
+
+type tronEventLog struct {
+	Address string   `json:"address"`
+	Topics  []string `json:"topics"`
+	Data    string   `json:"data"`
+}
+
+type tronTransactionInfo struct {
+	ID             string         `json:"id"`
+	BlockNumber    uint64         `json:"blockNumber"`
+	BlockTimeStamp int64          `json:"blockTimeStamp"`
+	Receipt        *tronReceipt   `json:"receipt"`
+	Log            []tronEventLog `json:"log"`
+}
+
+// tronChain is the minimal Tron FullNode HTTP API surface needed for dual-RPC
+// TRC-20 deposit verification and optional candidate discovery.
+type tronChain interface {
+	GetNowBlock(ctx context.Context) (uint64, error)
+	GetTransactionByID(ctx context.Context, txid string) (*tronTransaction, error)
+	GetTransactionInfoByID(ctx context.Context, txid string) (*tronTransactionInfo, error)
+	ListRecentTRC20To(ctx context.Context, tronAddress, usdtContract string, limit int) ([]string, error)
+}
+
+// TronRPCEndpointConfig configures one Tron HTTP API endpoint.
+type TronRPCEndpointConfig struct {
+	URL          string
+	APIKey       string
+	APIKeyHeader string
+}
+
+type httpTronRPCClient struct {
+	baseURL      string
+	apiKey       string
+	apiKeyHeader string
+	client       *http.Client
+}
+
+func newHTTPTronRPCClient(ep TronRPCEndpointConfig) *httpTronRPCClient {
+	hdr := strings.TrimSpace(ep.APIKeyHeader)
+	if hdr == "" && strings.TrimSpace(ep.APIKey) != "" {
+		hdr = "TRON-PRO-API-KEY"
+	}
+	return &httpTronRPCClient{
+		baseURL:      strings.TrimRight(strings.TrimSpace(ep.URL), "/"),
+		apiKey:       strings.TrimSpace(ep.APIKey),
+		apiKeyHeader: hdr,
+		client:       &http.Client{Timeout: tronRPCTimeout},
+	}
+}
+
+func (c *httpTronRPCClient) doJSON(ctx context.Context, method, path string, reqBody any, out any) (int, error) {
+	var bodyReader io.Reader
+	if reqBody != nil {
+		raw, err := json.Marshal(reqBody)
+		if err != nil {
+			return 0, err
+		}
+		bodyReader = bytes.NewReader(raw)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, bodyReader)
+	if err != nil {
+		return 0, payout.WithoutURL(err)
+	}
+	if reqBody != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	req.Header.Set("Accept", "application/json")
+	if c.apiKey != "" && c.apiKeyHeader != "" {
+		req.Header.Set(c.apiKeyHeader, c.apiKey)
+	}
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return 0, payout.WithoutURL(err)
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, tronRPCMaxBodyBytes+1))
+	if err != nil {
+		return resp.StatusCode, err
+	}
+	if len(raw) > tronRPCMaxBodyBytes {
+		return resp.StatusCode, errors.New("tron rpc response exceeds size limit")
+	}
+	if resp.StatusCode != http.StatusOK {
+		return resp.StatusCode, fmt.Errorf("tron rpc HTTP %d", resp.StatusCode)
+	}
+	if out != nil {
+		if err := json.Unmarshal(raw, out); err != nil {
+			return resp.StatusCode, fmt.Errorf("tron rpc invalid json: %w", err)
+		}
+	}
+	return resp.StatusCode, nil
+}
+
+func (c *httpTronRPCClient) GetNowBlock(ctx context.Context) (uint64, error) {
+	var resp struct {
+		BlockHeader struct {
+			RawData struct {
+				Number uint64 `json:"number"`
+			} `json:"raw_data"`
+		} `json:"block_header"`
+	}
+	if _, err := c.doJSON(ctx, http.MethodPost, "/wallet/getnowblock", map[string]any{}, &resp); err != nil {
+		return 0, err
+	}
+	if resp.BlockHeader.RawData.Number == 0 {
+		return 0, errors.New("tron rpc returned empty block number")
+	}
+	return resp.BlockHeader.RawData.Number, nil
+}
+
+func (c *httpTronRPCClient) GetTransactionByID(ctx context.Context, txid string) (*tronTransaction, error) {
+	var resp tronTransaction
+	if _, err := c.doJSON(ctx, http.MethodPost, "/wallet/gettransactionbyid", map[string]string{"value": txid}, &resp); err != nil {
+		return nil, err
+	}
+	if resp.TxID == "" {
+		return nil, nil
+	}
+	return &resp, nil
+}
+
+func (c *httpTronRPCClient) GetTransactionInfoByID(ctx context.Context, txid string) (*tronTransactionInfo, error) {
+	var resp tronTransactionInfo
+	if _, err := c.doJSON(ctx, http.MethodPost, "/wallet/gettransactioninfobyid", map[string]string{"value": txid}, &resp); err != nil {
+		return nil, err
+	}
+	if resp.ID == "" {
+		return nil, nil
+	}
+	return &resp, nil
+}
+
+// ListRecentTRC20To queries TronGrid's v1 TRC-20 transfer listing for candidate
+// txid discovery. Results are NEVER trusted for crediting; every returned txid
+// MUST pass full dual-RPC verification across all configured endpoints.
+func (c *httpTronRPCClient) ListRecentTRC20To(ctx context.Context, tronAddress, usdtContract string, limit int) ([]string, error) {
+	if limit <= 0 || limit > 50 {
+		limit = 20
+	}
+	q := url.Values{}
+	q.Set("only_confirmed", "true")
+	q.Set("only_to", "true")
+	q.Set("contract_address", usdtContract)
+	q.Set("limit", fmt.Sprintf("%d", limit))
+	path := fmt.Sprintf("/v1/accounts/%s/transactions/trc20?%s", url.PathEscape(tronAddress), q.Encode())
+	var resp struct {
+		Success bool `json:"success"`
+		Data    []struct {
+			TransactionID string `json:"transaction_id"`
+		} `json:"data"`
+	}
+	if _, err := c.doJSON(ctx, http.MethodGet, path, nil, &resp); err != nil {
+		return nil, err
+	}
+	if !resp.Success {
+		return nil, errors.New("tron rpc trc20 list returned success=false")
+	}
+	seen := make(map[string]struct{}, len(resp.Data))
+	out := make([]string, 0, len(resp.Data))
+	for _, item := range resp.Data {
+		txid := strings.ToLower(strings.TrimSpace(item.TransactionID))
+		if !tronTxIDPattern.MatchString(txid) {
+			continue
+		}
+		if _, dup := seen[txid]; dup {
+			continue
+		}
+		seen[txid] = struct{}{}
+		out = append(out, txid)
+	}
+	return out, nil
+}
+
+type tronTransferVerification struct {
+	fromTronAddr  string
+	amountCredits int64
+	blockNumber   uint64
+	confirmations uint64
+	final         bool
+	retryable     bool
+	err           error
+}
+
+// verifyTronTRC20Tx verifies txid across ALL configured Tron RPC endpoints
+// (>= 2 distinct hosts must agree) that:
+//  1. Both tx.ret[0].contractRet == "SUCCESS" and info.receipt.result == "SUCCESS".
+//  2. head_block - tx_block >= minConfirmations on every endpoint.
+//  3. Event logs strictly emitted by usdtContractHex20 contain TRC-20 Transfer
+//     events whose `to` topic matches targetTronHex (the authenticated account's
+//     derived address).
+//  4. Total transferred value is >= minDepositCredits and does not overflow int64.
+func verifyTronTRC20Tx(
+	ctx context.Context,
+	rpcs []tronChain,
+	txid string,
+	usdtContractHex20 string,
+	targetTronHex string,
+	minConfirmations int,
+	minDepositCredits int64,
+) tronTransferVerification {
+	if len(rpcs) < 2 {
+		return tronTransferVerification{retryable: true, err: errors.New("at least two Tron RPC endpoints are required")}
+	}
+	txid = strings.ToLower(strings.TrimSpace(txid))
+	if !tronTxIDPattern.MatchString(txid) {
+		return tronTransferVerification{final: true, retryable: false, err: errors.New("invalid Tron txid")}
+	}
+	usdtHex20 := normalizeTronLogAddress20(usdtContractHex20)
+	targetHex20 := normalizeTronLogAddress20(targetTronHex)
+	if len(usdtHex20) != 40 || len(targetHex20) != 40 {
+		return tronTransferVerification{retryable: true, err: errors.New("invalid Tron contract or target address")}
+	}
+	if minConfirmations < 1 {
+		minConfirmations = 19
+	}
+
+	var (
+		firstOK       bool
+		fromHex20     string
+		amountCredits int64
+		blockNumber   uint64
+		minConfs      uint64
+	)
+
+	for i, rpc := range rpcs {
+		head, err := rpc.GetNowBlock(ctx)
+		if err != nil {
+			return tronTransferVerification{retryable: true, err: err}
+		}
+		tx, err := rpc.GetTransactionByID(ctx, txid)
+		if err != nil {
+			return tronTransferVerification{retryable: true, err: err}
+		}
+		info, err := rpc.GetTransactionInfoByID(ctx, txid)
+		if err != nil {
+			return tronTransferVerification{retryable: true, err: err}
+		}
+		if tx == nil || info == nil || info.BlockNumber == 0 {
+			return tronTransferVerification{final: false, retryable: true}
+		}
+		if !strings.EqualFold(tx.TxID, txid) || !strings.EqualFold(info.ID, txid) {
+			return tronTransferVerification{retryable: true, err: errors.New("Tron RPC returned mismatched txid")}
+		}
+		if head < info.BlockNumber {
+			return tronTransferVerification{blockNumber: info.BlockNumber, confirmations: 0, final: false, retryable: true}
+		}
+		confs := head - info.BlockNumber
+		if confs < uint64(minConfirmations) {
+			return tronTransferVerification{blockNumber: info.BlockNumber, confirmations: confs, final: false, retryable: true}
+		}
+		senderHex20, amt, ok := parseTronTRC20Transfer(tx, info, usdtHex20, targetHex20)
+		if i == 0 {
+			firstOK, fromHex20, amountCredits, blockNumber, minConfs = ok, senderHex20, amt, info.BlockNumber, confs
+			continue
+		}
+		if confs < minConfs {
+			minConfs = confs
+		}
+		if ok != firstOK || info.BlockNumber != blockNumber || (ok && (senderHex20 != fromHex20 || amt != amountCredits)) {
+			return tronTransferVerification{
+				blockNumber: blockNumber,
+				final:       false,
+				retryable:   true,
+				err:         errTronRPCDisagreement,
+			}
+		}
+	}
+
+	if !firstOK {
+		return tronTransferVerification{
+			blockNumber:   blockNumber,
+			confirmations: minConfs,
+			final:         true,
+			retryable:     false,
+			err:           errTronTransferNotCreditable,
+		}
+	}
+	if minDepositCredits > 0 && amountCredits < minDepositCredits {
+		return tronTransferVerification{
+			blockNumber:   blockNumber,
+			amountCredits: amountCredits,
+			confirmations: minConfs,
+			final:         true,
+			retryable:     false,
+			err:           errTronBelowMinDeposit,
+		}
+	}
+	fromBase58, err := TronHex20ToBase58(fromHex20)
+	if err != nil {
+		return tronTransferVerification{
+			blockNumber:   blockNumber,
+			confirmations: minConfs,
+			final:         true,
+			retryable:     false,
+			err:           errTronTransferNotCreditable,
+		}
+	}
+	return tronTransferVerification{
+		fromTronAddr:  fromBase58,
+		amountCredits: amountCredits,
+		blockNumber:   blockNumber,
+		confirmations: minConfs,
+		final:         true,
+		retryable:     false,
+	}
+}
+
+func parseTronTRC20Transfer(tx *tronTransaction, info *tronTransactionInfo, usdtHex20, targetHex20 string) (fromHex20 string, totalCredits int64, ok bool) {
+	if tx == nil || info == nil {
+		return "", 0, false
+	}
+	// Require BOTH outer transaction contractRet == "SUCCESS" AND smart contract receipt.result == "SUCCESS".
+	if len(tx.Ret) == 0 || tx.Ret[0].ContractRet != "SUCCESS" {
+		return "", 0, false
+	}
+	if info.Receipt == nil || info.Receipt.Result != "SUCCESS" {
+		return "", 0, false
+	}
+	for _, lg := range info.Log {
+		if normalizeTronLogAddress20(lg.Address) != usdtHex20 {
+			continue
+		}
+		if len(lg.Topics) != 3 {
+			continue
+		}
+		t0 := normalizeHexTopic64(lg.Topics[0])
+		t1 := normalizeHexTopic64(lg.Topics[1])
+		t2 := normalizeHexTopic64(lg.Topics[2])
+		if t0 != trc20TransferTopicNoPrefix || t1 == "" || t2 == "" {
+			continue
+		}
+		from, okFrom := topicToHex20(t1)
+		to, okTo := topicToHex20(t2)
+		if !okFrom || !okTo || to != targetHex20 {
+			continue
+		}
+		val, okVal := parseUint256Int64(lg.Data)
+		if !okVal || val <= 0 {
+			return "", 0, false
+		}
+		if math.MaxInt64-totalCredits < val {
+			return "", 0, false
+		}
+		totalCredits += val
+		if fromHex20 == "" {
+			fromHex20 = from
+		}
+	}
+	if totalCredits <= 0 || fromHex20 == "" {
+		return "", 0, false
+	}
+	return fromHex20, totalCredits, true
+}
+
+func normalizeTronLogAddress20(raw string) string {
+	s := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(raw), "0x"))
+	if len(s) == 42 && strings.HasPrefix(s, "41") {
+		s = s[2:]
+	}
+	if len(s) != 40 {
+		return ""
+	}
+	if _, err := hex.DecodeString(s); err != nil {
+		return ""
+	}
+	return s
+}
+
+func normalizeHexTopic64(raw string) string {
+	s := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(raw), "0x"))
+	if len(s) != 64 {
+		return ""
+	}
+	if _, err := hex.DecodeString(s); err != nil {
+		return ""
+	}
+	return s
+}
+
+func topicToHex20(topic64 string) (string, bool) {
+	if len(topic64) != 64 {
+		return "", false
+	}
+	for i := 0; i < 24; i++ {
+		if topic64[i] != '0' {
+			return "", false
+		}
+	}
+	return topic64[24:], true
+}
+
+func parseUint256Int64(rawHex string) (int64, bool) {
+	s := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(rawHex), "0x"))
+	if s == "" || len(s) > 64 {
+		return 0, false
+	}
+	if len(s)%2 == 1 {
+		s = "0" + s
+	}
+	b, err := hex.DecodeString(s)
+	if err != nil {
+		return 0, false
+	}
+	v := new(big.Int).SetBytes(b)
+	if !v.IsInt64() {
+		return 0, false
+	}
+	return v.Int64(), true
+}

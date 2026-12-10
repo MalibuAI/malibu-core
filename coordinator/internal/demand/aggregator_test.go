@@ -66,7 +66,7 @@ func TestParamsValidate(t *testing.T) {
 	}{
 		{"zero window", func(p *Params) { p.WindowDuration = 0 }},
 		{"too large window", func(p *Params) { p.WindowDuration = 31 * 24 * time.Hour }},
-		{"k below 5", func(p *Params) { p.KAnonymityMin = 4 }},
+		{"k below 7", func(p *Params) { p.KAnonymityMin = 6 }},
 		{"zero min spend", func(p *Params) { p.MinPrincipalSpendUSD = 0 }},
 		{"nan min spend", func(p *Params) { p.MinPrincipalSpendUSD = math.NaN() }},
 		{"share > 0.15", func(p *Params) { p.MaxPrincipalShare = 0.16 }},
@@ -283,7 +283,7 @@ func TestAdversarialWashTradingSelfDealingAndSybilClusterRejected(t *testing.T) 
 	models := testModels()
 
 	// Real demand on qwen
-	events := makePaidEvents(now, "qwen/qwen3.5-27b", 6, 10.0, "real")
+	events := makePaidEvents(now, "qwen/qwen3.5-27b", 7, 10.0, "real")
 
 	// Attack 1: Prepaid wash-trading where buyer's OwnerClusterID == ProviderOwnerClusterID
 	for i := 0; i < 20; i++ {
@@ -338,7 +338,7 @@ func TestAdversarialDuplicateRequestIDAndOutOfWindow(t *testing.T) {
 	params := DefaultParams()
 	models := testModels()
 
-	events := makePaidEvents(now, "qwen/qwen3.5-27b", 6, 10.0, "real")
+	events := makePaidEvents(now, "qwen/qwen3.5-27b", 7, 10.0, "real")
 	// Replay the same RequestID 100 times for glm
 	for i := 0; i < 100; i++ {
 		events = append(events, SignalEvent{
@@ -404,8 +404,8 @@ func TestAntiThrashSmoothingEMAAndStepDeltaAndDwellHysteresis(t *testing.T) {
 
 	// Refresh 1: glm is rank 1 (weight 1.0), qwen is rank 2 (weight 0.96).
 	ev1 := append(
-		makePaidEvents(t0, "zai-org/glm-5.3-flash", 6, 10.0, "r1-glm"),
-		makePaidEvents(t0, "qwen/qwen3.5-27b", 6, 9.6, "r1-qwen")...,
+		makePaidEvents(t0, "zai-org/glm-5.3-flash", 7, 10.0, "r1-glm"),
+		makePaidEvents(t0, "qwen/qwen3.5-27b", 7, 9.6, "r1-qwen")...,
 	)
 	res1, err := Aggregate(t0, params, models, ev1, nil)
 	if err != nil {
@@ -419,8 +419,8 @@ func TestAntiThrashSmoothingEMAAndStepDeltaAndDwellHysteresis(t *testing.T) {
 	// within deadband (0.05). Hysteresis must hold glm at rank 1 and qwen at rank 2.
 	t1 := t0.Add(6 * time.Hour)
 	ev2 := append(
-		makePaidEvents(t1, "zai-org/glm-5.3-flash", 6, 9.7, "r2-glm"),
-		makePaidEvents(t1, "qwen/qwen3.5-27b", 6, 10.0, "r2-qwen")...,
+		makePaidEvents(t1, "zai-org/glm-5.3-flash", 7, 9.7, "r2-glm"),
+		makePaidEvents(t1, "qwen/qwen3.5-27b", 7, 10.0, "r2-qwen")...,
 	)
 	res2, err := Aggregate(t1, params, models, ev2, &res1.NextState)
 	if err != nil {
@@ -435,7 +435,7 @@ func TestAntiThrashSmoothingEMAAndStepDeltaAndDwellHysteresis(t *testing.T) {
 	// Here qwen started at 0.96, llama had 0 -> stays <= 0.15.
 	// Let's test explicit step delta on glm dropping to 0:
 	t2 := t1.Add(30 * time.Hour) // past 24h dwell
-	ev3 := makePaidEvents(t2, "qwen/qwen3.5-27b", 6, 10.0, "r3-qwen")
+	ev3 := makePaidEvents(t2, "qwen/qwen3.5-27b", 7, 10.0, "r3-qwen")
 	res3, err := Aggregate(t2, params, models, ev3, &res2.NextState)
 	if err != nil {
 		t.Fatalf("res3: %v", err)
@@ -463,7 +463,7 @@ func TestAntiThrashSmoothingEMAAndStepDeltaAndDwellHysteresis(t *testing.T) {
 			},
 		},
 	}
-	evJump := makePaidEvents(t0.Add(72*time.Hour), "zai-org/glm-5.3-flash", 6, 10.0, "jump")
+	evJump := makePaidEvents(t0.Add(72*time.Hour), "zai-org/glm-5.3-flash", 7, 10.0, "jump")
 	resJump, err := Aggregate(t0.Add(72*time.Hour), params, models, evJump, &prev)
 	if err != nil {
 		t.Fatalf("resJump: %v", err)
@@ -484,11 +484,11 @@ func TestDeterministicCanonicalJSONOutput(t *testing.T) {
 	models := testModels()
 
 	evA := append(
-		makePaidEvents(now, "zai-org/glm-5.3-flash", 6, 10.0, "a"),
-		makePaidEvents(now, "qwen/qwen3.5-27b", 6, 5.0, "b")...,
+		makePaidEvents(now, "zai-org/glm-5.3-flash", 7, 10.0, "a"),
+		makePaidEvents(now, "qwen/qwen3.5-27b", 7, 5.0, "b")...,
 	)
 	// Add multiple fractional events per principal to exercise float64 accumulation order.
-	for i := 0; i < 6; i++ {
+	for i := 0; i < 7; i++ {
 		for j, amt := range []float64{0.1, 0.2, 0.3, 1.1234567, 0.0000001} {
 			evA = append(evA, SignalEvent{
 				RequestID:      fmt.Sprintf("frac-%d-%d", i, j),
@@ -571,9 +571,9 @@ func TestWhaleCapDoesNotCollapseOnDustPrincipal(t *testing.T) {
 	params := DefaultParams()
 	models := testModels()
 
-	// 5 equal $100 spenders on glm + 1 sub-cent dust spender ($0.000001) + 1 small qualifying spender ($0.10)
-	// Must NOT collapse glm's $500 demand below qwen's $200.
-	events := makePaidEvents(now, "zai-org/glm-5.3-flash", 5, 100.0, "glm-big")
+	// 7 equal $100 spenders on glm + 1 sub-cent dust spender ($0.000001) + 1 small qualifying spender ($0.10)
+	// Must NOT collapse glm's $700 demand below qwen's $280.
+	events := makePaidEvents(now, "zai-org/glm-5.3-flash", 7, 100.0, "glm-big")
 	events = append(events,
 		SignalEvent{
 			RequestID:      "dust-subcent",
@@ -596,7 +596,7 @@ func TestWhaleCapDoesNotCollapseOnDustPrincipal(t *testing.T) {
 			SettledUSD:     0.10,
 		},
 	)
-	events = append(events, makePaidEvents(now, "qwen/qwen3.5-27b", 5, 40.0, "qwen-mid")...)
+	events = append(events, makePaidEvents(now, "qwen/qwen3.5-27b", 7, 40.0, "qwen-mid")...)
 
 	res, err := Aggregate(now, params, models, events, nil)
 	if err != nil {

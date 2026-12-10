@@ -42,8 +42,10 @@ const (
 	DefaultWindowDuration = 7 * 24 * time.Hour
 	// DefaultKAnonymityMin is the minimum number of distinct paid owner-clusters
 	// above MinPrincipalSpendUSD required before lifting demand_weight above ColdStartFloor
-	// or supply_deficit_multiplier above 1.0.
-	DefaultKAnonymityMin = 5
+	// or supply_deficit_multiplier above 1.0. With MaxPrincipalShare = 0.15, at least
+	// ceil(1 / 0.15) = 7 distinct principals are required so no single principal can
+	// exceed 15% of a qualifying model's demand.
+	DefaultKAnonymityMin = 7
 	// DefaultMinPrincipalSpendUSD is the minimum settled USD spend for a principal
 	// to count toward k-anonymity.
 	DefaultMinPrincipalSpendUSD = 0.10
@@ -100,14 +102,18 @@ func (p Params) Validate() error {
 	if p.WindowDuration <= 0 || p.WindowDuration > 30*24*time.Hour {
 		return errors.New("demand: window_duration must be in (0, 720h]")
 	}
-	if p.KAnonymityMin < DefaultKAnonymityMin {
-		return fmt.Errorf("demand: k_anonymity_min must be >= %d", DefaultKAnonymityMin)
+	if !isFiniteNonNeg(p.MaxPrincipalShare) || p.MaxPrincipalShare <= 0 || p.MaxPrincipalShare > DefaultMaxPrincipalShare {
+		return fmt.Errorf("demand: max_principal_share must be finite and in (0, %.2f]", DefaultMaxPrincipalShare)
+	}
+	minK := int(math.Ceil(1.0 / p.MaxPrincipalShare))
+	if minK < DefaultKAnonymityMin {
+		minK = DefaultKAnonymityMin
+	}
+	if p.KAnonymityMin < minK {
+		return fmt.Errorf("demand: k_anonymity_min must be >= %d to enforce max_principal_share=%.2f", minK, p.MaxPrincipalShare)
 	}
 	if !isFiniteNonNeg(p.MinPrincipalSpendUSD) || p.MinPrincipalSpendUSD <= 0 {
 		return errors.New("demand: min_principal_spend_usd must be finite and > 0")
-	}
-	if !isFiniteNonNeg(p.MaxPrincipalShare) || p.MaxPrincipalShare <= 0 || p.MaxPrincipalShare > DefaultMaxPrincipalShare {
-		return fmt.Errorf("demand: max_principal_share must be finite and in (0, %.2f]", DefaultMaxPrincipalShare)
 	}
 	if !isFiniteNonNeg(p.EMAHalfLifeHours) || p.EMAHalfLifeHours <= 0 {
 		return errors.New("demand: ema_half_life_hours must be finite and > 0")
@@ -131,6 +137,10 @@ func (p Params) Validate() error {
 }
 
 // SignalEvent represents a single request/settlement telemetry event.
+//
+// Trust boundary: BuyerHash, OwnerClusterID, ProviderOwnerClusterID, TrafficClass,
+// Settled, and SettledUSD MUST be populated from authoritative server-side
+// settlement and ownership records (never from unverified client headers).
 type SignalEvent struct {
 	RequestID              string
 	Timestamp              time.Time
@@ -196,18 +206,19 @@ type Row struct {
 // AggregateResult contains the emitted Feed, updated state for the next refresh,
 // and diagnostic counters for observability/testing.
 type AggregateResult struct {
-	Feed                   Feed
-	NextState              PreviousState
-	AcceptedEvents         int
-	RejectedFreeOrDemo     int
-	RejectedUnsettled      int
-	RejectedFailure        int
-	RejectedSelfTest       int
-	RejectedSelfDealing    int
-	RejectedDuplicate      int
-	RejectedOutOfWindow    int
-	RejectedUnknownModel   int
-	RejectedInvalidAmounts int
+	Feed                      Feed
+	NextState                 PreviousState
+	AcceptedEvents            int
+	RejectedFreeOrDemo        int
+	RejectedUnsettled         int
+	RejectedFailure           int
+	RejectedSelfTest          int
+	RejectedSelfDealing       int
+	RejectedDuplicate         int
+	RejectedOutOfWindow       int
+	RejectedUnknownModel      int
+	RejectedMalformedIdentity int
+	RejectedInvalidAmounts    int
 }
 
 // Aggregate computes an anti-gamed demand-rank.json Feed from raw telemetry events,
@@ -266,7 +277,7 @@ func Aggregate(
 	for _, ev := range events {
 		reqID := strings.TrimSpace(ev.RequestID)
 		if reqID == "" {
-			res.RejectedInvalidAmounts++
+			res.RejectedMalformedIdentity++
 			continue
 		}
 
@@ -298,7 +309,7 @@ func Aggregate(
 
 		buyer := strings.TrimSpace(ev.BuyerHash)
 		if buyer == "" {
-			res.RejectedInvalidAmounts++
+			res.RejectedMalformedIdentity++
 			continue
 		}
 		principal := strings.TrimSpace(ev.OwnerClusterID)

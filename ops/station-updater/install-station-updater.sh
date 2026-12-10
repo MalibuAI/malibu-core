@@ -105,6 +105,7 @@ install -o "$INSTALL_OWNER" -g "$INSTALL_ROOT_GROUP" -m 0644 "$HERE/macprovider-
 for gated_unit in \
   macprovider-coordinator.service \
   macprovider-gateway.service \
+  macprovider-gateway@.service \
   canary-buyer.service \
   macprovider-archive-rotate.service \
   stats-billing-mirror.service; do

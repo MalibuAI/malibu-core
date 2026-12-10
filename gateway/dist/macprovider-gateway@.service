@@ -1,0 +1,50 @@
+[Unit]
+Description=Mac Provider Buyer API Gateway (%i color)
+Documentation=https://github.com/MalibuAI/malibu-core/blob/main/ops/runbooks/pearl-gateway-bluegreen.md
+After=network-online.target macprovider-coordinator.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=macprovider
+Group=macprovider
+WorkingDirectory=/opt/macprovider
+EnvironmentFile=-/etc/macprovider/gateway.env
+# MACPROVIDER_GATEWAY_LISTEN=<loopback>:<port>, written by the Pearl updater
+# from PEARL_UPDATER_GATEWAY_{BLUE,GREEN}_LISTEN. Read last, so it wins.
+EnvironmentFile=/etc/macprovider/gateway-%i.env
+# In-flight buyer streams finish on SIGTERM while the other color serves.
+Environment=MACPROVIDER_GATEWAY_SHUTDOWN_DRAIN_SECONDS=360
+
+# Each color runs its own copy of the installed gateway binary, so the
+# updater can install a candidate without touching the serving color.
+ExecStart=/opt/macprovider/gateway-%i --config /opt/macprovider/gateway.yaml --instance %i
+
+KillSignal=SIGTERM
+# The 360 s drain plus shutdown work; below the updater's 420 s stop bound.
+TimeoutStopSec=400
+Restart=on-failure
+RestartSec=5
+
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+# Covers gateway.db and the per-color settlement journal directories
+# (<journal>-blue, <journal>-green) next to it.
+ReadWritePaths=/opt/macprovider /var/lib/macprovider /var/log/macprovider
+
+# Two colors run together only while one drains after a swap.
+MemoryMax=384M
+TasksMax=256
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=macprovider-gateway-%i
+
+[Install]
+WantedBy=multi-user.target

@@ -313,6 +313,14 @@ quiesce_gateway() {
     return 0
   fi
   if service_exists; then
+    # Blue/green layout: the legacy unit is masked and a color writes the
+    # database; stopping the legacy unit would "succeed" with a live writer.
+    if [ "$(systemctl is-enabled "$GATEWAY_SERVICE_NAME" 2>/dev/null || true)" = "masked" ] ||
+      systemctl list-units --type=service --state=active,activating,deactivating,reloading --no-legend 2>/dev/null \
+        | awk '{print $1}' | grep -Eq "^${GATEWAY_SERVICE_NAME}@"; then
+      log "ERROR: blue/green gateway colors own the database; archive rotation does not quiesce them. Refusing."
+      exit 4
+    fi
     log "draining in-flight requests pre-stop (timeout=${GATEWAY_ARCHIVE_DRAIN_TIMEOUT_S}s)"
     drain_inflight || { log "ERROR: drain failed — refusing to stop gateway"; exit 4; }
     log "stopping $GATEWAY_SERVICE_NAME for prune window"

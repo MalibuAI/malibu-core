@@ -23,6 +23,12 @@ Pearl has four separate release/config sources of truth:
   `stats-inventory-sync-linux-amd64`, `stats-billing-mirror-linux-amd64`, and
   `stats-hardware-verifier-linux-amd64` and binds them in
   `pearl-release.json` `operator_artifacts` (issue #1721).
+  Each `components.<coordinator|gateway>` row carries `sha256` (the updater
+  pins those bytes), `embedded_version` (the tag compiled into the binary:
+  the release tag, or an earlier tag when the workflow re-published an
+  unchanged component byte for byte; never newer than the release), and an
+  informational `source_digest` the updater ignores
+  (see [pearl-gateway-bluegreen.md](pearl-gateway-bluegreen.md)).
 - **Provider app release**: the signed Mac provider CLI, Malibu.app package,
   standalone tarball, and provider artifact index. Release verification for
   this lane proves the standalone CLI and Malibu-embedded CLI byte identity;
@@ -556,7 +562,8 @@ to a steady zero, stops gateway
 then coordinator, and proves both inactive. Only after that full writer and
 service quiescence does it sequentially snapshot binaries, effective
 configuration, current release state, and SQLite databases and fsync the
-transaction. Only the SQLite `.backup` copy runs with traffic stopped; the copy
+transaction. Only the SQLite copy (a WAL checkpoint, then a plain file copy,
+refused if any writer is still running) runs with traffic stopped; the copy
 is checked after commit (see [Database snapshots](#database-snapshots)), and a
 release whose schema evidence is unchanged takes no database copy at all.
 Every snapshotted database gets an existence record, including
@@ -638,6 +645,13 @@ per-operation deadlines make reconciliation safe without an overriding
 systemd watchdog racing a bounded recovery step.
 
 ## Database snapshots
+
+With `PEARL_UPDATER_GATEWAY_LAYOUT=bluegreen`, a release whose schema is
+unchanged takes the zero-downtime path and no database snapshot at all; see
+[pearl-gateway-bluegreen.md](pearl-gateway-bluegreen.md). On the full path the
+rollback point is an offline copy: `PRAGMA wal_checkpoint(TRUNCATE)` on the
+stopped database, then a file copy whose source must not change while it is
+copied. `--snapshot` forces a rollback point even when the schema is unchanged.
 
 Measured on Pearl (2026-10-05/06), the 13 GB `coordinator.db` took ~2 minutes to
 `.backup` and 7-17 minutes to `PRAGMA integrity_check`, all with the network

@@ -700,6 +700,13 @@ $SCP "$SERVICE"    "$VPS_USER@$VPS_HOST:$DEPLOY_TMP/macprovider-gateway.service"
 $SCP "$NGINX_SITE" "$VPS_USER@$VPS_HOST:$DEPLOY_TMP/nginx-api.malibu.tech.conf"
 
 $SSH "set -e
+  # Blue/green gateway layout: installing this unit file would unmask the
+  # retired legacy unit next to the colors. Releases go through the updater.
+  if [ -e /etc/nginx/macprovider/gateway-active-upstream.conf ] ||
+    [ \"\$(systemctl is-enabled macprovider-gateway.service 2>/dev/null || true)\" = masked ]; then
+    echo 'blue/green gateway layout: refusing; deploy through the Pearl updater' >&2
+    exit 1
+  fi
   # #290 (mirrors #244 R5 SEC MED) — binary is root:macprovider 0750.
   # macprovider daemon can execute + read via group; only root can write.
   install -o root -g macprovider -m 0750 $DEPLOY_TMP/gateway-linux-amd64 /opt/macprovider/gateway

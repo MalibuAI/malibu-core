@@ -74,9 +74,27 @@ INDEPENDENT_ALERT_ACCOUNT = "macprovider"
 INDEPENDENT_ALERT_GROUP = "macprovider"
 STATS_SERVICE_ACCOUNT = "macprovider-stats"
 STATS_SERVICE_GROUP = "macprovider-stats"
+LEGACY_GATEWAY_UNIT = "macprovider-gateway.service"
+GATEWAY_LAYOUT_LEGACY = "legacy"
+GATEWAY_LAYOUT_BLUEGREEN = "bluegreen"
+GATEWAY_LAYOUTS = frozenset((GATEWAY_LAYOUT_LEGACY, GATEWAY_LAYOUT_BLUEGREEN))
+# Blue/green gateway colors run the template unit macprovider-gateway@<color>
+# on loopback-only ports behind the stable nginx listener the public site
+# proxies to. Each color runs its own copy of the installed gateway binary.
+GATEWAY_COLORS = ("blue", "green")
+GATEWAY_COLOR_UNITS = tuple(f"macprovider-gateway@{color}.service" for color in GATEWAY_COLORS)
+GATEWAY_UPSTREAM_FILE = Path("/etc/nginx/macprovider/gateway-active-upstream.conf")
+GATEWAY_COLOR_ENV_DIR = Path("/etc/macprovider")
+GATEWAY_COLOR_STATE_NAME = "gateway-color.json"
+# Color ports sit above every station service port (the stable gateway
+# listener, the coordinator, and other services on the host).
+GATEWAY_COLOR_MIN_PORT = 10000
+DEPLOY_MODE_FULL = "full"
+DEPLOY_MODE_ZERO_DOWNTIME = "zero_downtime"
 GATED_SERVICE_UNITS = (
     "macprovider-coordinator.service",
     "macprovider-gateway.service",
+    *GATEWAY_COLOR_UNITS,
     "canary-buyer.service",
     "macprovider-archive-rotate.service",
     "stats-billing-mirror.service",
@@ -207,6 +225,7 @@ TRANSACTION_DIRECTORY_RE = re.compile(r"^([0-9]+)-v(?:0|[1-9][0-9]*)\.(?:0|[1-9]
 DATABASE_SNAPSHOT_RE = re.compile(r"^[0-9]+\.sqlite$")
 ROLLBACK_POINT_UNVERIFIED_ALERT = "malibu-station-updater-alert@malibu-station-updater-rollback-point-unverified.service"
 ROLLBACK_POINT_REFUSED_ALERT = "malibu-station-updater-alert@malibu-station-updater-rollback-point-refused.service"
+GATEWAY_COLOR_CONVERGE_ALERT = "malibu-station-updater-alert@malibu-station-updater-gateway-color.service"
 ROLLBACK_STEPS = (
     "quiescence",
     "binaries",
@@ -406,6 +425,10 @@ class Config:
     minimum_bridge_remaining_s: int = 0
     release_mirror_gate: str = RELEASE_MIRROR_GATE_REQUIRED
     release_mirror_root: Path = Path("/var/www/malibu-download/releases")
+    gateway_layout: str = GATEWAY_LAYOUT_LEGACY
+    gateway_blue_listen: str = ""
+    gateway_green_listen: str = ""
+    coordinator_stop_grace_s: int = 20
 
 
 @dataclasses.dataclass(frozen=True)
@@ -413,6 +436,10 @@ class Component:
     asset: str
     sha256: str
     embedded_version: str
+
+    @property
+    def semver(self) -> SemVer:
+        return SemVer.parse(self.embedded_version)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -500,7 +527,10 @@ class InstalledRelease:
     def is_coherent_with(self, release: Release) -> bool:
         if self.requires_legacy_bootstrap:
             return False
-        if self.coordinator != release.version or self.gateway != release.version:
+        if (
+            self.coordinator != release.coordinator.semver
+            or self.gateway != release.gateway.semver
+        ):
             return False
         if self.coordinator_sha256 != release.coordinator.sha256 or self.gateway_sha256 != release.gateway.sha256:
             return False
@@ -518,6 +548,45 @@ class InstalledRelease:
             expected["catalog_release_id"] = release.catalog.release_id
             expected["catalog_policy_version"] = release.catalog.policy_version
         return all(self.durable.get(key) == value for key, value in expected.items())
+
+
+@dataclasses.dataclass(frozen=True)
+class ZeroDowntimePlan:
+    """A rollout that never stops the serving gateway: unchanged components
+    keep running, a changed gateway starts as the idle color and takes over
+    at the stable nginx listener, a changed coordinator restarts in place."""
+    active_color: str
+    candidate_color: str
+    coordinator_restart: bool
+    gateway_swap: bool
+
+    def journal_fields(self) -> dict[str, object]:
+        return {
+            "active_color": self.active_color,
+            "candidate_color": self.candidate_color,
+            "coordinator_restart": self.coordinator_restart,
+            "gateway_swap": self.gateway_swap,
+        }
+
+    @classmethod
+    def from_journal(cls, payload: object) -> "ZeroDowntimePlan":
+        if not isinstance(payload, dict) or set(payload) != {
+            "active_color",
+            "candidate_color",
+            "coordinator_restart",
+            "gateway_swap",
+        }:
+            raise UpdateError("phase journal zero-downtime plan is invalid")
+        active, candidate = payload["active_color"], payload["candidate_color"]
+        if (
+            active not in GATEWAY_COLORS
+            or candidate not in GATEWAY_COLORS
+            or active == candidate
+            or type(payload["coordinator_restart"]) is not bool
+            or type(payload["gateway_swap"]) is not bool
+        ):
+            raise UpdateError("phase journal zero-downtime plan is invalid")
+        return cls(active, candidate, payload["coordinator_restart"], payload["gateway_swap"])
 
 
 @dataclasses.dataclass(frozen=True)
@@ -812,10 +881,23 @@ def load_config(path: Path, *, trusted_uid: int | None = None) -> Config:
         "PEARL_UPDATER_MINIMUM_BRIDGE_REMAINING_S",
         "PEARL_UPDATER_RELEASE_MIRROR_GATE",
         "PEARL_UPDATER_RELEASE_MIRROR_ROOT",
+        "PEARL_UPDATER_GATEWAY_LAYOUT",
+        "PEARL_UPDATER_GATEWAY_BLUE_LISTEN",
+        "PEARL_UPDATER_GATEWAY_GREEN_LISTEN",
+        "PEARL_UPDATER_COORDINATOR_STOP_GRACE_S",
     }
     unknown = sorted(set(values) - known)
     if unknown:
         raise UpdateError(f"unknown updater configuration key: {unknown[0]}")
+    # No default ports: a station's listener layout is its own config.
+    blue_listen = values.get("PEARL_UPDATER_GATEWAY_BLUE_LISTEN", "")
+    green_listen = values.get("PEARL_UPDATER_GATEWAY_GREEN_LISTEN", "")
+    bluegreen_layout = values.get("PEARL_UPDATER_GATEWAY_LAYOUT", GATEWAY_LAYOUT_LEGACY) == GATEWAY_LAYOUT_BLUEGREEN
+    if bluegreen_layout or blue_listen or green_listen:
+        blue_listen = gateway_color_listen_value(blue_listen, "PEARL_UPDATER_GATEWAY_BLUE_LISTEN")
+        green_listen = gateway_color_listen_value(green_listen, "PEARL_UPDATER_GATEWAY_GREEN_LISTEN")
+        if blue_listen.rsplit(":", 1)[1] == green_listen.rsplit(":", 1)[1]:
+            raise UpdateError("blue and green gateway colors must listen on different ports")
     return Config(
         enabled=bool_value(values.get("PEARL_UPDATER_ENABLED", "0"), "PEARL_UPDATER_ENABLED"),
         minimum_version=SemVer.parse(values.get("PEARL_UPDATER_MINIMUM_VERSION", "1.8.26")),
@@ -901,7 +983,32 @@ def load_config(path: Path, *, trusted_uid: int | None = None) -> Config:
         release_mirror_root=Path(
             values.get("PEARL_UPDATER_RELEASE_MIRROR_ROOT", "/var/www/malibu-download/releases")
         ),
+        gateway_layout=enum_value(
+            values.get("PEARL_UPDATER_GATEWAY_LAYOUT", GATEWAY_LAYOUT_LEGACY),
+            "gateway layout",
+            GATEWAY_LAYOUTS,
+        ),
+        gateway_blue_listen=blue_listen,
+        gateway_green_listen=green_listen,
+        coordinator_stop_grace_s=bounded_int(
+            values.get("PEARL_UPDATER_COORDINATOR_STOP_GRACE_S", "20"),
+            "coordinator stop grace",
+            0,
+            120,
+        ),
     )
+
+
+def gateway_color_listen_value(value: str, name: str) -> str:
+    """A color's listen address: an IPv4 or IPv6 loopback literal and a
+    port above the station's service ports."""
+    match = re.fullmatch(r"(127\.0\.0\.1|\[::1\]):([0-9]{1,5})", value)
+    if match is None:
+        raise UpdateError(f"{name} must be 127.0.0.1:PORT or [::1]:PORT")
+    port = int(match.group(2))
+    if str(port) != match.group(2) or not GATEWAY_COLOR_MIN_PORT <= port <= 65535:
+        raise UpdateError(f"{name} port must be {GATEWAY_COLOR_MIN_PORT}-65535")
+    return value
 
 
 def sqlite_bin_value(value: str | None) -> Path | None:
@@ -1103,6 +1210,285 @@ class Updater:
         self.buyer_hold_dropin = BUYER_HOLD_DROPIN
         self.buyer_hold_dropin_reload_pending = False
         self.held_window_broken = False
+        # Gateway layout: the legacy single unit, or blue/green colors.
+        self.gateway_upstream_file = GATEWAY_UPSTREAM_FILE
+        self.gateway_color_env_dir = GATEWAY_COLOR_ENV_DIR
+        self.buyer_hold_dropin_root = BUYER_HOLD_DROPIN.parent.parent
+        self._gateway_unit: str | None = None
+        # --snapshot: take the database rollback point even when the schema
+        # is unchanged (forces the full transactional path).
+        self.force_snapshot = False
+        self.zero_downtime: ZeroDowntimePlan | None = None
+
+    # ---- gateway layout (legacy single unit, or blue/green colors) ----
+
+    @property
+    def bluegreen(self) -> bool:
+        return self.config.gateway_layout == GATEWAY_LAYOUT_BLUEGREEN
+
+    @staticmethod
+    def gateway_color_unit(color: str) -> str:
+        if color not in GATEWAY_COLORS:
+            raise UpdateError(f"unknown gateway color: {color!r}")
+        return f"macprovider-gateway@{color}.service"
+
+    @staticmethod
+    def gateway_unit_color(unit: str) -> str | None:
+        for color in GATEWAY_COLORS:
+            if unit == f"macprovider-gateway@{color}.service":
+                return color
+        return None
+
+    @staticmethod
+    def other_gateway_color(color: str) -> str:
+        if color not in GATEWAY_COLORS:
+            raise UpdateError(f"unknown gateway color: {color!r}")
+        return GATEWAY_COLORS[1] if color == GATEWAY_COLORS[0] else GATEWAY_COLORS[0]
+
+    def gateway_color_listen(self, color: str) -> str:
+        if color == "blue":
+            return self.config.gateway_blue_listen
+        if color == "green":
+            return self.config.gateway_green_listen
+        raise UpdateError(f"unknown gateway color: {color!r}")
+
+    def gateway_color_binary(self, color: str) -> Path:
+        self.gateway_color_unit(color)
+        return self.install_root / f"gateway-{color}"
+
+    def gateway_unit_binary(self, unit: str) -> Path:
+        color = self.gateway_unit_color(unit)
+        return self.install_root / "gateway" if color is None else self.gateway_color_binary(color)
+
+    @property
+    def gateway_unit(self) -> str:
+        """The unit serving buyers: the legacy unit, or the active color."""
+        if self._gateway_unit is None:
+            self.bind_gateway_unit(
+                self.gateway_color_unit(self.active_gateway_color()) if self.bluegreen else LEGACY_GATEWAY_UNIT
+            )
+        assert self._gateway_unit is not None
+        return self._gateway_unit
+
+    def bind_gateway_unit(self, unit: str) -> None:
+        color = self.gateway_unit_color(unit)
+        if unit != LEGACY_GATEWAY_UNIT and color is None:
+            raise UpdateError(f"unknown gateway unit: {unit!r}")
+        if (color is not None) != self.bluegreen:
+            raise UpdateError(f"gateway unit {unit} does not match PEARL_UPDATER_GATEWAY_LAYOUT")
+        self._gateway_unit = unit
+        if color is not None:
+            # The buyer-hold drop-in belongs to the unit it holds.
+            self.buyer_hold_dropin = self.buyer_hold_dropin_root / f"{unit}.d" / BUYER_HOLD_DROPIN.name
+
+    @property
+    def gateway_color_state_path(self) -> Path:
+        return self.state_root / GATEWAY_COLOR_STATE_NAME
+
+    def active_gateway_color(self) -> str:
+        path = self.gateway_color_state_path
+        if not _path_entry_exists(path):
+            raise UpdateError("blue/green gateway layout has no active color record; run the blue/green cutover first")
+        try:
+            payload = json.loads(
+                _read_trusted_text(path, "gateway color state", trusted_uid=self.trusted_uid, private=True)
+            )
+        except ValueError as exc:
+            raise UpdateError("gateway color state is invalid JSON") from exc
+        color = payload.get("active") if isinstance(payload, dict) else None
+        if not isinstance(color, str) or color not in GATEWAY_COLORS:
+            raise UpdateError("gateway color state names no valid active color")
+        return color
+
+    def _write_gateway_color_state(self, color: str) -> None:
+        self.gateway_color_unit(color)
+        self._ensure_private_directory(self.state_root, "updater state directory")
+        _secure_atomic_write(
+            self.gateway_color_state_path,
+            json.dumps({"active": color, "schema_version": 1}, sort_keys=True).encode("utf-8") + b"\n",
+        )
+
+    def render_gateway_upstream(self, color: str) -> bytes:
+        return (
+            "# Managed by malibu-station-update: the active blue/green gateway color.\n"
+            f"# active={color}\n"
+            f"server {self.gateway_color_listen(color)};\n"
+        ).encode("ascii")
+
+    def published_gateway_color(self) -> str | None:
+        """The color the stable nginx listener is configured to serve."""
+        if not _path_entry_exists(self.gateway_upstream_file):
+            return None
+        data = _read_trusted_text(
+            self.gateway_upstream_file,
+            "gateway upstream",
+            trusted_uid=self.trusted_uid,
+            limit=4096,
+        ).encode("utf-8")
+        for color in GATEWAY_COLORS:
+            if data == self.render_gateway_upstream(color):
+                return color
+        return None
+
+    def color_gateway_url(self, color: str, path: str = "/healthz") -> str:
+        return f"http://{self.gateway_color_listen(color)}{path}"
+
+    def color_gateway_version(self, color: str) -> str | None:
+        try:
+            health = self.get_json(self.color_gateway_url(color))
+        except Exception:
+            return None
+        version = health.get("version")
+        return version if health.get("status") == "ok" and isinstance(version, str) else None
+
+    def stable_gateway_version(self) -> str | None:
+        try:
+            health = self.get_json(GATEWAY_LOCAL_HEALTHZ_URL)
+        except Exception:
+            return None
+        version = health.get("version")
+        return version if health.get("status") == "ok" and isinstance(version, str) else None
+
+    def write_gateway_color_env(self, color: str) -> None:
+        """The color's listen address, read by the template unit's
+        EnvironmentFile=/etc/macprovider/gateway-%i.env."""
+        path = self.gateway_color_env_dir / f"gateway-{color}.env"
+        payload = f"MACPROVIDER_GATEWAY_LISTEN={self.gateway_color_listen(color)}\n".encode("ascii")
+        if _path_entry_exists(path):
+            self._trusted_regular_file(path, f"gateway {color} environment")
+            if path.read_bytes() == payload:
+                return
+        _secure_atomic_write(path, payload, mode=0o644, uid=self.trusted_uid)
+
+    def sync_gateway_color_binary(self, color: str) -> None:
+        """A color always starts from the installed gateway binary, so a
+        restore of that binary is also a restore of every later color start."""
+        source = self.install_root / "gateway"
+        info = self._trusted_regular_file(source, "installed gateway binary")
+        destination = self.gateway_color_binary(color)
+        source_sha = sha256_file(source)
+        if _path_entry_exists(destination):
+            self._trusted_regular_file(destination, f"gateway {color} binary")
+            if sha256_file(destination) == source_sha:
+                return
+        self.atomic_replace(
+            source,
+            destination,
+            uid=info.st_uid,
+            gid=info.st_gid,
+            mode=stat.S_IMODE(info.st_mode),
+        )
+        self.audit("gateway_color_binary_synced", "success", color=color, sha256=source_sha)
+
+    def prepare_gateway_color_start(self, unit: str) -> None:
+        color = self.gateway_unit_color(unit)
+        if color is None or self.service_active(unit):
+            # Never replace the binary under a running color.
+            return
+        self.write_gateway_color_env(color)
+        self.sync_gateway_color_binary(color)
+
+    def unit_running(self, unit: str) -> bool:
+        """Anything but a settled inactive/failed unit counts as running: a
+        gateway draining after stop --no-block is "deactivating" (systemctl
+        is-active exits 3 for it) and still writes the databases."""
+        result = self.run_command(
+            ["systemctl", "show", "--property=ActiveState", "--property=Job", unit],
+            check=False,
+            timeout=10,
+        )
+        if result.returncode != 0:
+            raise UpdateError(f"could not read the state of {unit}")
+        properties = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+        if "ActiveState" not in properties:
+            raise UpdateError(f"could not read the state of {unit}")
+        return properties["ActiveState"] not in ("inactive", "failed") or properties.get("Job", "") not in ("", "0")
+
+    def gateway_unit_running(self, unit: str) -> bool:
+        return self.unit_running(unit)
+
+    def gateway_color_active(self, color: str) -> bool:
+        return self.gateway_unit_running(self.gateway_color_unit(color))
+
+    def verify_gateway_layout(self) -> None:
+        """Before any rollout: exactly one gateway serves buyers, and it is
+        the one the stable listener points at."""
+        colors_active = {color: self.gateway_color_active(color) for color in GATEWAY_COLORS}
+        if not self.bluegreen:
+            if any(colors_active.values()):
+                raise UpdateError(
+                    "blue/green gateway colors are running; set PEARL_UPDATER_GATEWAY_LAYOUT=bluegreen"
+                )
+            self.bind_gateway_unit(LEGACY_GATEWAY_UNIT)
+            return
+        active = self.active_gateway_color()
+        published = self.published_gateway_color()
+        if published != active:
+            raise UpdateError(
+                f"stable gateway listener serves {published or 'no recognised color'}, "
+                f"but the active color record says {active}"
+            )
+        self.converge_gateway_colors("verify_layout")
+        colors_active = {color: self.gateway_color_active(color) for color in GATEWAY_COLORS}
+        if self.gateway_unit_running(LEGACY_GATEWAY_UNIT):
+            raise UpdateError("the legacy gateway unit is running alongside the blue/green colors")
+        if not colors_active[active]:
+            raise UpdateError(f"the active {active} gateway color is not running")
+        inactive = self.other_gateway_color(active)
+        if colors_active[inactive]:
+            raise UpdateError(
+                f"the {inactive} gateway color is still running (a previous rollout's drain); retry after it stops"
+            )
+        self.bind_gateway_unit(self.gateway_color_unit(active))
+
+    def publish_gateway_color(self, color: str, expected_version: str) -> None:
+        """Point the stable nginx listener at a color: write the upstream,
+        validate, reload (old workers finish their in-flight streams), record
+        the color, then wait until the listener answers from that color."""
+        payload = self.render_gateway_upstream(color)
+        upstream = self.gateway_upstream_file
+        previous: bytes | None = None
+        if _path_entry_exists(upstream):
+            self._trusted_regular_file(upstream, "gateway upstream")
+            previous = upstream.read_bytes()
+        self._journal_transition(
+            "gateway_publish_pending",
+            pending_action={"kind": "gateway_publish", "color": color},
+        )
+
+        def put_back(reason: str) -> UpdateError:
+            try:
+                if previous is None:
+                    upstream.unlink(missing_ok=True)
+                else:
+                    _secure_atomic_write(upstream, previous, mode=0o644, uid=self.trusted_uid)
+                self.run_command(["systemctl", "reload", "nginx.service"], check=False, timeout=60)
+            except Exception as exc:
+                return UpdateError(f"{reason}; restoring the previous upstream also failed: {exc}")
+            return UpdateError(reason)
+
+        if previous != payload:
+            _secure_atomic_write(upstream, payload, mode=0o644, uid=self.trusted_uid)
+            check = self.run_command(["nginx", "-t", "-q"], check=False, timeout=30)
+            if check.returncode != 0:
+                raise put_back(f"nginx rejected the {color} gateway upstream: {check.stderr.strip()[:500]}")
+            reload = self.run_command(["systemctl", "reload", "nginx.service"], check=False, timeout=60)
+            if reload.returncode != 0:
+                raise put_back(f"nginx reload for the {color} gateway upstream failed: {reload.stderr.strip()[:500]}")
+        self._write_gateway_color_state(color)
+        self.bind_gateway_unit(self.gateway_color_unit(color))
+        self._journal_transition(
+            "gateway_published",
+            pending_action=None,
+            gateway_published_color=color,
+            gateway_unit=self.gateway_unit,
+        )
+        self.wait_for(
+            f"stable gateway listener serving the {color} color",
+            self.config.service_health_timeout_s,
+            lambda: self.stable_gateway_version() == expected_version,
+        )
+        self.audit("gateway_color_published", "success", color=color, version=expected_version)
 
     def run_command(
         self,
@@ -1279,6 +1665,10 @@ class Updater:
             "provider_admission_rollout": dataclasses.asdict(release.provider_admission_rollout),
             "release_lane": release.release_lane,
         }
+        for name, component in (("coordinator", release.coordinator), ("gateway", release.gateway)):
+            if component.embedded_version != release.tag:
+                # A component re-published from an earlier release.
+                release_record[f"{name}_embedded_version"] = component.embedded_version
         if release.catalog is not None:
             release_record.update(
                 {
@@ -1891,7 +2281,10 @@ class Updater:
             timeout=30,
         )
         if result.returncode != 0:
-            raise UpdateError("catalog inner Ed25519 verification failed")
+            detail = (result.stderr or result.stdout or "").strip().splitlines()
+            raise UpdateError(
+                "catalog inner Ed25519 verification failed" + (f": {detail[-1][:300]}" if detail else "")
+            )
         self.audit(
             "release_catalog_verified",
             "success",
@@ -2094,7 +2487,17 @@ class Updater:
             if not isinstance(digest, str) or not SHA256_RE.fullmatch(digest):
                 raise UpdateError(f"release metadata {name} checksum invalid")
             if embedded not in (tag, str(version)):
-                raise UpdateError(f"release metadata {name} embedded version invalid")
+                # A component whose source is unchanged since an earlier
+                # release is re-published byte-for-byte (same sha256, the
+                # earlier tag embedded) so an unchanged component is never
+                # restarted. It may never claim a version newer than this one.
+                if (
+                    not isinstance(embedded, str)
+                    or not embedded.startswith("v")
+                    or not SEMVER_RE.fullmatch(embedded)
+                    or SemVer.parse(embedded) > version
+                ):
+                    raise UpdateError(f"release metadata {name} embedded version invalid")
             return Component(required_asset, digest, str(embedded))
 
         catalog_release: CatalogRelease | None = None
@@ -2575,7 +2978,7 @@ class Updater:
 
     def gateway_config_path(self) -> Path:
         result = self.run_command(
-            ["systemctl", "show", "--property=MainPID", "--value", "macprovider-gateway.service"],
+            ["systemctl", "show", "--property=MainPID", "--value", self.gateway_unit],
             check=False,
             timeout=10,
         )
@@ -2589,7 +2992,7 @@ class Updater:
         if len(payload) > 1024 * 1024:
             raise UpdateError("gateway cmdline exceeds the updater safety limit")
         argv = [os.fsdecode(item) for item in payload.split(b"\0") if item]
-        if not argv or Path(argv[0]) != self.install_root / "gateway":
+        if not argv or Path(argv[0]) != self.gateway_unit_binary(self.gateway_unit):
             raise UpdateError("running gateway executable does not match the pinned Pearl install path")
         values: list[str] = []
         for index, argument in enumerate(argv[1:]):
@@ -3899,9 +4302,9 @@ class Updater:
         self._journal_transition("deadman_restored", deadman_restore_required=False)
         self.audit("deadman_maintenance", "restored_active")
 
-    def get_json(self, url: str) -> dict[str, Any]:
+    def get_json(self, url: str, *, timeout: float | None = None) -> dict[str, Any]:
         request = urllib.request.Request(url, headers={"User-Agent": "malibu-station-updater/1"})
-        with urllib.request.urlopen(request, timeout=self.config.request_timeout_s) as response:
+        with urllib.request.urlopen(request, timeout=timeout or self.config.request_timeout_s) as response:
             if response.status != 200:
                 raise UpdateError(f"health request returned HTTP {response.status}: {url}")
             data = response.read(1024 * 1024 + 1)
@@ -4074,6 +4477,8 @@ class Updater:
             raise UpdateError(f"{unit} is not inactive")
 
     def systemctl(self, action: str, unit: str) -> None:
+        if action == "start":
+            self.prepare_gateway_color_start(unit)
         self._journal_transition(
             f"systemctl_{action}_pending",
             pending_action={"kind": "systemctl", "action": action, "unit": unit},
@@ -4401,11 +4806,20 @@ class Updater:
     def remove_buyer_hold_dropin(self, stage: str) -> bool:
         """Remove the start-held drop-in. Never raises (it runs in cleanup
         paths): a failure is audited and reported as False."""
-        path = self.buyer_hold_dropin
+        if self.bluegreen:
+            paths = [
+                self.buyer_hold_dropin_root / f"{unit}.d" / BUYER_HOLD_DROPIN.name
+                for unit in GATEWAY_COLOR_UNITS
+            ]
+        else:
+            paths = [self.buyer_hold_dropin]
         try:
-            existed = _path_entry_exists(path)
+            existed = False
+            for path in paths:
+                if _path_entry_exists(path):
+                    path.unlink()
+                    existed = True
             if existed:
-                path.unlink()
                 # systemd keeps the loaded drop-in until a reload succeeds.
                 self.buyer_hold_dropin_reload_pending = True
             # systemd's own state covers an updater killed between the unlink
@@ -4425,11 +4839,20 @@ class Updater:
     def buyer_hold_dropin_loaded(self) -> bool:
         """Does systemd still have the drop-in loaded for the gateway unit?
         An unreadable answer counts as loaded, so the reload runs."""
-        try:
-            listed = self._service_properties("macprovider-gateway.service", ("DropInPaths",)).get("DropInPaths", "")
-        except Exception:
-            return True
-        return str(self.buyer_hold_dropin) in listed.split()
+        if self.bluegreen:
+            expected = {
+                unit: self.buyer_hold_dropin_root / f"{unit}.d" / BUYER_HOLD_DROPIN.name for unit in GATEWAY_COLOR_UNITS
+            }
+        else:
+            expected = {LEGACY_GATEWAY_UNIT: self.buyer_hold_dropin}
+        for unit, path in expected.items():
+            try:
+                listed = self._service_properties(unit, ("DropInPaths",)).get("DropInPaths", "")
+            except Exception:
+                return True
+            if str(path) in listed.split():
+                return True
+        return False
 
     def require_buyer_hold_dropin_removed(self, stage: str) -> None:
         if not self.remove_buyer_hold_dropin(stage):
@@ -4478,7 +4901,8 @@ class Updater:
                 self.release_buyer_hold_best_effort("drain_failed")
             raise
 
-    def capture_rollout_state(self) -> None:
+    def capture_rollout_state(self, provider_restart: bool = True) -> None:
+        self.verify_gateway_layout()
         self.capture_database_paths()
         # A gateway that refuses the operator key would leave the hold
         # unusable mid-rollout; fail now, before anything stops.
@@ -4490,7 +4914,7 @@ class Updater:
         pool_ready = coord.get("pool_ready")
         if type(pool_ready) is not int or pool_ready < 0 or pool_ready > pool_size:
             raise UpdateError("coordinator health omitted a valid pool_ready")
-        if pool_size > 0 and not self.config.allow_provider_drain:
+        if provider_restart and pool_size > 0 and not self.config.allow_provider_drain:
             raise UpdateError(
                 f"provider drain protection: {pool_size} connected provider(s); set PEARL_UPDATER_ALLOW_PROVIDER_DRAIN=1 only after verifying graceful-drain-capable clients"
             )
@@ -4529,7 +4953,7 @@ class Updater:
         ]
         self.previous_services = {
             "macprovider-coordinator.service": self.service_active("macprovider-coordinator.service"),
-            "macprovider-gateway.service": self.service_active("macprovider-gateway.service"),
+            "macprovider-gateway.service": self.service_active(self.gateway_unit),
         }
         if not all(self.previous_services.values()):
             raise UpdateError("coordinator and gateway must both be active before rollout")
@@ -4541,6 +4965,7 @@ class Updater:
         self.previous_versions = self.read_installed_versions()
         self._journal_transition(
             "runtime_state_captured",
+            gateway_unit=self.gateway_unit,
             previous_services=dict(self.previous_services),
             canary_timer_was_active=self.canary_timer_was_active,
             canary_service_was_active=self.canary_service_was_active,
@@ -4550,6 +4975,33 @@ class Updater:
             previous_protected_providers=list(self.previous_protected_providers),
             previous_protected_fleet=list(self.previous_protected_fleet),
         )
+
+    def coordinator_stop_grace(self, stage: str) -> None:
+        """A short, bounded wait for the coordinator's in-flight requests
+        before a graceful stop; it never fails the rollout. A routed stream
+        keeps running on the gateway, whose coordinator client retries a
+        refused connection and whose settlement journal re-drives a close
+        the restart interrupted."""
+        active: object = None
+        deadline = time.monotonic() + self.config.coordinator_stop_grace_s
+        for attempt in range(self.config.coordinator_stop_grace_s + 1):
+            try:
+                active = self.get_json("http://127.0.0.1:8444/healthz", timeout=2).get("requests_active")
+            except Exception:
+                active = None
+            if active == 0:
+                return
+            if attempt == self.config.coordinator_stop_grace_s or time.monotonic() >= deadline:
+                with contextlib.suppress(Exception):
+                    self.audit(
+                        "coordinator_stop_grace",
+                        "expired",
+                        stage=stage,
+                        requests_active=active if type(active) is int else None,
+                        grace_s=self.config.coordinator_stop_grace_s,
+                    )
+                return
+            self.sleep(1)
 
     def coordinator_operator_token(self) -> str:
         raw = self.effective_coordinator_scalar("auth", "operator_key")
@@ -4589,15 +5041,11 @@ class Updater:
         self.assert_unit_quiescent("canary-buyer.timer")
         self.assert_unit_quiescent("canary-buyer.service")
         self.drain_gateway()
-        self.systemctl("stop", "macprovider-gateway.service")
-        self.assert_unit_quiescent("macprovider-gateway.service")
+        self.systemctl("stop", self.gateway_unit)
+        self.assert_unit_quiescent(self.gateway_unit)
         if self.gateway_reservations() != 0:
             raise UpdateError("gateway stopped with active reservations")
-        self.wait_for(
-            "coordinator active requests to drain",
-            self.config.gateway_drain_timeout_s,
-            lambda: self.get_json("http://127.0.0.1:8444/healthz").get("requests_active") == 0,
-        )
+        self.coordinator_stop_grace("full_rollout")
         self.systemctl("stop", "macprovider-coordinator.service")
         self.assert_unit_quiescent("macprovider-coordinator.service")
         self._journal_transition("traffic_quiesced")
@@ -4698,6 +5146,56 @@ class Updater:
         with destination.open("rb") as handle:
             os.fsync(handle.fileno())
 
+    def offline_database_copy(self, source: Path, destination: Path) -> None:
+        """The rollback point of a database whose writers are all stopped:
+        fold the write-ahead log into the main file, then copy that file.
+        A copy runs at disk speed (sqlite3 .backup copies page by page and
+        took tens of minutes on the money database). A checkpoint that
+        cannot finish, or a file that changes while it is copied, means a
+        writer is still running: the snapshot is refused, never retried as a
+        live .backup."""
+        wal = source.with_name(source.name + "-wal")
+        rollback_journal = source.with_name(source.name + "-journal")
+        if _path_entry_exists(rollback_journal) and rollback_journal.lstat().st_size != 0:
+            raise UpdateError(f"{source} has a hot rollback journal; a writer is still running or crashed")
+        checkpoint = self.run_command(
+            [
+                self.sqlite_binary(),
+                "-bail",
+                "-cmd",
+                f".timeout {SQLITE_SNAPSHOT_BUSY_TIMEOUT_MS}",
+                str(source),
+                "PRAGMA wal_checkpoint(TRUNCATE);",
+            ],
+            check=False,
+            timeout=self.config.sqlite_snapshot_timeout_s,
+        )
+        fields = checkpoint.stdout.strip().split("|")
+        if checkpoint.returncode != 0 or len(fields) != 3 or fields[0] != "0":
+            raise UpdateError(
+                f"could not checkpoint {source} before its offline copy; a writer may still be running: "
+                + " | ".join(self._output_head(checkpoint))
+            )
+
+        def file_state() -> list[tuple[int, int, int] | None]:
+            rows: list[tuple[int, int, int] | None] = []
+            for path in (source, wal):
+                try:
+                    entry = path.lstat()
+                except FileNotFoundError:
+                    rows.append(None)
+                    continue
+                rows.append((entry.st_ino, entry.st_size, entry.st_mtime_ns))
+            return rows
+
+        before = file_state()
+        if before[1] is not None and before[1][1] != 0:
+            raise UpdateError(f"{source} kept write-ahead log content after its checkpoint; a writer is still running")
+        self._durable_copy(source, destination)
+        if file_state() != before:
+            destination.unlink(missing_ok=True)
+            raise UpdateError(f"{source} changed while it was copied; a writer is still running")
+
     def sqlite_quick_check(self, path: Path) -> tuple[bool, list[str]]:
         """PRAGMA quick_check of a static snapshot; returns (ok, first output lines)."""
         try:
@@ -4784,6 +5282,8 @@ class Updater:
         try:
             if not self.databases:
                 return take("no databases are configured")
+            if self.force_snapshot:
+                return take("the operator requested a database snapshot (--snapshot)")
             if release.database_schema_fingerprint is None:
                 return take("candidate metadata carries no database schema fingerprint")
             state = self.state_root / "current-release.json"
@@ -5079,6 +5579,13 @@ class Updater:
         db_dir.mkdir(mode=0o700)
         manifest = []
         skip_databases, decision = self.database_snapshot_decision(release, component_manifest)
+        if not skip_databases and self.zero_downtime is not None:
+            # The serving gateway and coordinator are still writing: never
+            # copy a live database. Nothing is mutated yet; this aborts.
+            raise UpdateError(
+                "the zero-downtime rollout now needs a database rollback point: "
+                f"{decision.get('reason')}; rerun (it will take the full path)"
+            )
         if skip_databases:
             # An empty manifest makes rollback restore binaries, configuration,
             # and state only; the live databases are left untouched.
@@ -5089,7 +5596,7 @@ class Updater:
                 if not stat.S_ISREG(entry.st_mode) or entry.st_nlink != 1:
                     raise UpdateError(f"database snapshot source is not a safe regular file: {source}")
                 destination = db_dir / f"{index}.sqlite"
-                self.sqlite_backup(source, destination)
+                self.offline_database_copy(source, destination)
                 manifest.append(
                     {
                         "source": str(source),
@@ -5675,7 +6182,7 @@ class Updater:
             previous_target=old_target or "",
         )
 
-    def install_release(self, release: Release) -> None:
+    def install_release(self, release: Release, plan: "ZeroDowntimePlan | None" = None) -> None:
         if self.config_update is None:
             raise UpdateError("coordinator config update was not prepared")
         for component_name, component in (
@@ -5701,10 +6208,19 @@ class Updater:
                 and sha256_file(self.config_update.catalog_target) != self.config_update.catalog_original_sha256
             ):
                 raise UpdateError("coordinator Tier-2 catalog config changed after snapshot")
-        self.atomic_install(release.directory / release.coordinator.asset, self.install_root / "coordinator")
-        self.audit("release_component_installed", "success", candidate=release.tag, component="coordinator")
-        self.atomic_install(release.directory / release.gateway.asset, self.install_root / "gateway")
-        self.audit("release_component_installed", "success", candidate=release.tag, component="gateway")
+        if plan is None or plan.coordinator_restart:
+            self.atomic_install(release.directory / release.coordinator.asset, self.install_root / "coordinator")
+            self.audit("release_component_installed", "success", candidate=release.tag, component="coordinator")
+        else:
+            # The running coordinator keeps its binary file (and inode).
+            self.audit("release_component_installed", "unchanged", candidate=release.tag, component="coordinator")
+        if plan is None or plan.gateway_swap:
+            # Blue/green colors run their own copies, so replacing this file
+            # never touches the serving gateway.
+            self.atomic_install(release.directory / release.gateway.asset, self.install_root / "gateway")
+            self.audit("release_component_installed", "success", candidate=release.tag, component="gateway")
+        else:
+            self.audit("release_component_installed", "unchanged", candidate=release.tag, component="gateway")
         if self.stats_sidecar_holds:
             self.stats_sidecar_holds_applied = True
         for sidecar in self.stats_sidecar_holds:
@@ -5725,10 +6241,10 @@ class Updater:
             self.install_catalog(release)
         self.install_privacy_release_identity(release)
         installed_config_targets = []
-        for staged, destination in (
+        for staged, destination in (() if plan is not None else (
             (self.config_update.staged, self.config_update.target),
             (self.config_update.catalog_staged, self.config_update.catalog_target),
-        ):
+        )):
             if staged is None or destination is None or destination in installed_config_targets:
                 continue
             target_stat = destination.stat()
@@ -5782,7 +6298,11 @@ class Updater:
         advertised_version = release.provider_advertised_version
         if release.catalog is None and self.config_update is not None:
             advertised_version = self.config_update.next_version
-        return RuntimeIdentity(release.tag, release.tag, advertised_version)
+        return RuntimeIdentity(
+            release.coordinator.embedded_version,
+            release.gateway.embedded_version,
+            advertised_version,
+        )
 
     def local_coordinator_ready(self, release: Release, require_pool: bool) -> bool:
         return self.local_coordinator_identity_ready(self.release_identity(release), require_pool)
@@ -5898,7 +6418,14 @@ class Updater:
         self,
         release: Release,
         expected_require_hash_verified: str | None = None,
+        *,
+        coordinator_restarted: bool = True,
+        gateway_restarted: bool = True,
     ) -> None:
+        """A restarted process must have started after the effective
+        configuration was published. A process the zero-downtime path left
+        running (it may have SIGHUP-reloaded a newer config since) is proven
+        by binary inode, hash, and version only."""
         if release.catalog is not None:
             self.assert_effective_tier2_catalog_path(expected_require_hash_verified)
         identity = self.release_identity(release)
@@ -5925,15 +6452,15 @@ class Updater:
             "macprovider-coordinator.service",
             self.install_root / "coordinator",
             release.coordinator.sha256,
-            release.tag,
-            min_start_after_ns,
+            release.coordinator.embedded_version,
+            min_start_after_ns if coordinator_restarted else None,
         )
         gateway = self._prove_live_service_binary(
-            "macprovider-gateway.service",
-            self.install_root / "gateway",
+            self.gateway_unit,
+            self.gateway_unit_binary(self.gateway_unit),
             release.gateway.sha256,
-            release.tag,
-            min_start_after_ns,
+            release.gateway.embedded_version,
+            min_start_after_ns if gateway_restarted else None,
         )
         audit_fields: dict[str, object] = {
             "coordinator_pid": coordinator["pid"],
@@ -5972,14 +6499,14 @@ class Updater:
             "macprovider-coordinator.service",
             self.install_root / "coordinator",
             release.coordinator.sha256,
-            release.tag,
+            release.coordinator.embedded_version,
             None,
         )
         gateway = self._prove_live_service_binary(
-            "macprovider-gateway.service",
-            self.install_root / "gateway",
+            self.gateway_unit,
+            self.gateway_unit_binary(self.gateway_unit),
             release.gateway.sha256,
-            release.tag,
+            release.gateway.embedded_version,
             None,
         )
         runtime = self.coordinator_runtime_state or self.coordinator_runtime()
@@ -6900,7 +7427,7 @@ class Updater:
         )
 
     def gateway_unit_identity(self) -> dict[str, str]:
-        properties = self._service_properties("macprovider-gateway.service", ("InvocationID", "NRestarts"))
+        properties = self._service_properties(self.gateway_unit, ("InvocationID", "NRestarts"))
         invocation = properties.get("InvocationID", "")
         restarts = properties.get("NRestarts", "")
         if not re.fullmatch(r"[0-9a-f]{32}", invocation) or not restarts.isascii() or not restarts.isdigit():
@@ -6913,7 +7440,7 @@ class Updater:
         restart inside the window cannot come up open."""
         self._journal_transition("gateway_held_start_pending", gateway_held=True)
         self.install_buyer_hold_dropin()
-        self.systemctl("start", "macprovider-gateway.service")
+        self.systemctl("start", self.gateway_unit)
         self._journal_transition(
             "gateway_held_started",
             held_gateway_identity=self.gateway_unit_identity(),
@@ -7060,7 +7587,7 @@ class Updater:
             self.audit("gateway_buyer_hold", "released", stage="committed", candidate=release.tag)
             return
         self.require_buyer_hold_dropin_removed("committed_restart")
-        unit = "macprovider-gateway.service"
+        unit = self.gateway_unit
         self.systemctl("stop", unit)
         self.assert_unit_quiescent(unit)
         self.systemctl("start", unit)
@@ -7091,11 +7618,11 @@ class Updater:
         if start_held:
             self.start_gateway_buyer_held()
         else:
-            self.systemctl("start", "macprovider-gateway.service")
+            self.systemctl("start", self.gateway_unit)
         self.wait_for(
             "gateway systemd active state",
             self.config.service_health_timeout_s,
-            lambda: self.service_active("macprovider-gateway.service"),
+            lambda: self.service_active(self.gateway_unit),
         )
         self.wait_for("gateway health/version", self.config.service_health_timeout_s, lambda: self.local_gateway_ready(release))
         if start_held:
@@ -7277,7 +7804,7 @@ class Updater:
             "stats-billing-mirror.service",
             "canary-buyer.timer",
             "canary-buyer.service",
-            "macprovider-gateway.service",
+            self.gateway_unit,
             "macprovider-coordinator.service",
         ):
             self.systemctl("stop", unit)
@@ -7288,10 +7815,13 @@ class Updater:
             "stats-billing-mirror.service",
             "canary-buyer.timer",
             "canary-buyer.service",
-            "macprovider-gateway.service",
+            self.gateway_unit,
             "macprovider-coordinator.service",
         ):
             self.assert_unit_quiescent(unit)
+        for unit in (LEGACY_GATEWAY_UNIT, *GATEWAY_COLOR_UNITS):
+            if unit != self.gateway_unit and self.gateway_unit_running(unit):
+                raise UpdateError(f"{unit} is still running; a database restore needs every gateway stopped")
         self._journal_transition("rollback_quiescence_proven")
 
     def _rollback_completed_steps(self) -> list[str]:
@@ -7586,9 +8116,10 @@ class Updater:
         _fsync_directory(self.state_root)
 
     def restore_backend_runtime(self, identity: RuntimeIdentity, gateway_gate: Callable[[], None] | None = None) -> None:
-        if self.service_active("macprovider-gateway.service"):
-            self.systemctl("stop", "macprovider-gateway.service")
-            self.assert_unit_quiescent("macprovider-gateway.service")
+        gateway_unit = self.gateway_unit
+        if self.service_active(gateway_unit):
+            self.systemctl("stop", gateway_unit)
+            self.assert_unit_quiescent(gateway_unit)
         if self.previous_services.get("macprovider-coordinator.service"):
             if not self.service_active("macprovider-coordinator.service"):
                 self.systemctl("start", "macprovider-coordinator.service")
@@ -7610,12 +8141,12 @@ class Updater:
                 raise UpdateError("cannot restore gateway without its previously active coordinator")
             if gateway_gate is not None:
                 gateway_gate()
-            if not self.service_active("macprovider-gateway.service"):
-                self.systemctl("start", "macprovider-gateway.service")
+            if not self.service_active(gateway_unit):
+                self.systemctl("start", gateway_unit)
             self.wait_for(
                 "rolled-back gateway systemd active state",
                 self.config.service_health_timeout_s,
-                lambda: self.service_active("macprovider-gateway.service"),
+                lambda: self.service_active(gateway_unit),
             )
             self.wait_for(
                 "rolled-back gateway health/version",
@@ -7623,8 +8154,8 @@ class Updater:
                 lambda: self.local_gateway_identity_ready(identity),
             )
         else:
-            self.systemctl("stop", "macprovider-gateway.service")
-            self.assert_unit_quiescent("macprovider-gateway.service")
+            self.systemctl("stop", gateway_unit)
+            self.assert_unit_quiescent(gateway_unit)
 
     def _restore_backend_services(self, tx: Path, gateway_gate: Callable[[], None] | None = None) -> None:
         previous_runtime = self._transaction_json(tx, "previous-runtime.json")
@@ -7657,7 +8188,7 @@ class Updater:
             if desired:
                 child_permit = None
                 if unit == "macprovider-archive-rotate.service":
-                    child_permit = self.issue_start_permit("macprovider-gateway.service", ttl_s=600)
+                    child_permit = self.issue_start_permit(self.gateway_unit, ttl_s=600)
                 try:
                     self.systemctl("start", unit)
                 finally:
@@ -7727,6 +8258,9 @@ class Updater:
     def restore_transaction(self) -> None:
         if self.transaction is None:
             raise UpdateError("rollback transaction is unavailable")
+        if self.zero_downtime is not None:
+            self.restore_zero_downtime_transaction()
+            return
         tx = self.transaction
         self.validate_transaction(tx)
         self.stats_sidecar_holds_applied = False
@@ -7752,6 +8286,324 @@ class Updater:
         self._rollback_step("databases", lambda: self._restore_databases(tx))
         self._rollback_step("success_state", lambda: self._restore_success_state(tx))
         self._rollback_step("backend_services", lambda: self._restore_backend_services_open(tx))
+        self._rollback_step("auxiliary_services", self.restore_auxiliary_services)
+        self._rollback_step("serving_validation", lambda: self._prove_rollback_serving(tx))
+        self._rollback_step("auxiliary_timers", self.restore_auxiliary_timers)
+        self._rollback_step("canary_timer", self._restore_canary_timer)
+        self.rollback_armed = False
+        self.live_mutation_started = False
+        self._journal_transition(
+            "rollback_complete",
+            rollback_armed=False,
+            rollback_in_progress=False,
+            live_mutation_started=False,
+            success_persisted=False,
+        )
+
+    # ---- zero-downtime rollout (blue/green layout) ----
+
+    def select_zero_downtime_plan(self, release: Release) -> ZeroDowntimePlan | None:
+        """The zero-downtime path when nothing in this rollout can need a
+        database rollback point; None selects the full transactional path."""
+        if not self.bluegreen:
+            return None
+
+        def full(reason: str) -> None:
+            self.audit("deploy_mode_selected", DEPLOY_MODE_FULL, candidate=release.tag, reason=reason)
+            self._journal_transition("deploy_mode_selected", deploy_mode=DEPLOY_MODE_FULL)
+            return None
+
+        self.verify_gateway_layout()
+        if self.force_snapshot:
+            return full("the operator requested a database snapshot (--snapshot)")
+        if release.catalog is not None:
+            return full("catalog-bound releases change provider admission")
+        if self.config_update is None:
+            raise UpdateError("coordinator config update was not prepared")
+        if (
+            self.config_update.catalog_staged is not None
+            or sha256_file(self.config_update.staged) != self.config_update.original_sha256
+        ):
+            return full("the coordinator configuration changes")
+        installed = self.installed_release()
+        if installed.requires_legacy_bootstrap or installed.durable is None:
+            return full("no durable installed-release record")
+        self.capture_database_paths()
+        hashes = {"coordinator": installed.coordinator_sha256, "gateway": installed.gateway_sha256}
+        skip, evidence = self.database_snapshot_decision(release, hashes)
+        if not skip:
+            return full(f"a database rollback point is required: {evidence.get('reason')}")
+        active = self.active_gateway_color()
+        active_binary = self.gateway_color_binary(active)
+        self._trusted_regular_file(active_binary, f"gateway {active} binary")
+        plan = ZeroDowntimePlan(
+            active_color=active,
+            candidate_color=self.other_gateway_color(active),
+            coordinator_restart=installed.coordinator_sha256 != release.coordinator.sha256,
+            gateway_swap=(
+                installed.gateway_sha256 != release.gateway.sha256
+                or sha256_file(active_binary) != release.gateway.sha256
+            ),
+        )
+        self.audit("deploy_mode_selected", DEPLOY_MODE_ZERO_DOWNTIME, candidate=release.tag, **plan.journal_fields())
+        self._journal_transition(
+            "deploy_mode_selected",
+            deploy_mode=DEPLOY_MODE_ZERO_DOWNTIME,
+            zero_downtime=plan.journal_fields(),
+        )
+        return plan
+
+    def quiesce_for_zero_downtime(self) -> None:
+        """Only the canary and the auxiliary jobs stop; buyers keep flowing."""
+        for unit in ("macprovider-archive-rotate.timer", "stats-billing-mirror.timer"):
+            self.systemctl("stop", unit)
+        for unit in ("macprovider-archive-rotate.service", "stats-billing-mirror.service"):
+            self.systemctl("stop", unit)
+        for unit in AUXILIARY_UNITS:
+            self.assert_unit_quiescent(unit)
+        self.systemctl("stop", "canary-buyer.timer")
+        self.systemctl("stop", "canary-buyer.service")
+        self.assert_unit_quiescent("canary-buyer.timer")
+        self.assert_unit_quiescent("canary-buyer.service")
+        self._journal_transition("zero_downtime_quiesced")
+
+    def restart_coordinator_fast(self, release: Release) -> None:
+        """A changed coordinator restarts in place after a short grace. The
+        gateway keeps serving: admits during the restart fail fast or retry,
+        and in-flight routed streams settle through the settlement journal."""
+        unit = "macprovider-coordinator.service"
+        self._journal_transition("zero_downtime_coordinator_restart", zero_downtime_coordinator_touched=True)
+        self.coordinator_stop_grace(DEPLOY_MODE_ZERO_DOWNTIME)
+        self.systemctl("stop", unit)
+        self.assert_unit_quiescent(unit)
+        self.systemctl("start", unit)
+        self.wait_for(
+            "coordinator systemd active state",
+            self.config.service_health_timeout_s,
+            lambda: self.service_active(unit),
+        )
+        self.wait_for(
+            "coordinator health/version",
+            self.config.service_health_timeout_s,
+            lambda: self.local_coordinator_ready(release, False),
+        )
+
+    def start_gateway_color(self, release: Release, color: str) -> None:
+        """Start the idle color from the installed candidate binary and
+        prove it before any buyer can reach it."""
+        unit = self.gateway_color_unit(color)
+        self._journal_transition("zero_downtime_candidate_start", zero_downtime_candidate_touched=True)
+        self.systemctl("start", unit)
+        self.wait_for(
+            f"gateway {color} systemd active state",
+            self.config.service_health_timeout_s,
+            lambda: self.service_active(unit),
+        )
+        self.wait_for(
+            f"gateway {color} health/version",
+            self.config.service_health_timeout_s,
+            lambda: self.color_gateway_version(color) == release.gateway.embedded_version,
+        )
+        self._prove_live_service_binary(
+            unit,
+            self.gateway_color_binary(color),
+            release.gateway.sha256,
+            release.gateway.embedded_version,
+            None,
+        )
+        self.audit("gateway_color_started", "success", candidate=release.tag, color=color)
+
+    def roll_zero_downtime(self, release: Release, plan: ZeroDowntimePlan) -> None:
+        if release.catalog is not None:
+            raise UpdateError("a catalog-bound release cannot take the zero-downtime path")
+        self.verify_runtime_only_buyer_canary_policy(release)
+        if plan.coordinator_restart:
+            self.restart_coordinator_fast(release)
+        elif not self.local_coordinator_ready(release, False):
+            raise UpdateError("the running coordinator does not report the release's coordinator version")
+        self.ensure_coordinator_request_log_indexes()
+        if plan.gateway_swap:
+            self.start_gateway_color(release, plan.candidate_color)
+            # A reboot after the publish boots the candidate too; rollback
+            # makes the previous color the only boot color again.
+            self.enable_gateway_color_at_boot(plan.candidate_color)
+            self.publish_gateway_color(plan.candidate_color, release.gateway.embedded_version)
+        self.verify_live_runtime_binding(
+            release,
+            coordinator_restarted=plan.coordinator_restart,
+            gateway_restarted=plan.gateway_swap,
+        )
+        self.restore_auxiliary_services()
+        self.prove_serving_recovery(
+            self.release_identity(release),
+            disabled_replacement_gates=(
+                "public_identity,live_runtime_binding,ready_provider_floor,"
+                "hard_disabled_buyer_canary_posture"
+            ),
+        )
+        self.audit(
+            "provider_admission_rollout_policy",
+            "preserved",
+            release_lane=release.release_lane,
+            operator_policy=self.config.provider_admission_policy or "unspecified",
+        )
+        self.verify_buyer_canary_rollout_posture()
+        self.restore_auxiliary_timers()
+        self._restore_canary_timer()
+
+    def enable_gateway_color_at_boot(self, color: str) -> None:
+        enable = self.run_command(["systemctl", "enable", self.gateway_color_unit(color)], check=False, timeout=60)
+        if enable.returncode != 0:
+            raise UpdateError(f"could not enable the {color} gateway color at boot: {enable.stderr.strip()[:300]}")
+
+    def converge_gateway_colors(self, stage: str) -> None:
+        """Make the units match the published color, whatever an earlier run
+        left behind (a crash after its commit, a failed retire): only the
+        published color starts at boot, and once it serves, the other color
+        drains and exits. Never stops the published color."""
+        if not self.bluegreen:
+            return
+        active = self.active_gateway_color()
+        if self.published_gateway_color() != active:
+            return
+        other = self.other_gateway_color(active)
+        self.set_boot_gateway_color(active)
+        other_unit = self.gateway_color_unit(other)
+        if not self.gateway_color_active(active) or not self.service_active(other_unit):
+            return
+        result = self.run_command(["systemctl", "stop", "--no-block", other_unit], check=False, timeout=30)
+        if result.returncode != 0:
+            raise UpdateError(f"could not stop the unpublished {other} gateway color: {result.stderr.strip()[:300]}")
+        with contextlib.suppress(Exception):
+            self.audit("gateway_color_retired", "draining", color=other, unit=other_unit, stage=stage)
+
+    def set_boot_gateway_color(self, color: str) -> None:
+        """Only the serving color starts at boot."""
+        enable = self.run_command(["systemctl", "enable", self.gateway_color_unit(color)], check=False, timeout=60)
+        disable = self.run_command(
+            ["systemctl", "disable", self.gateway_color_unit(self.other_gateway_color(color))],
+            check=False,
+            timeout=60,
+        )
+        if enable.returncode != 0 or disable.returncode != 0:
+            raise UpdateError(f"could not make the {color} gateway color the boot color")
+
+    def retire_previous_gateway_color(self, plan: ZeroDowntimePlan) -> None:
+        """After the commit: the previous color drains its in-flight streams
+        (SIGTERM, up to the gateway's shutdown drain) and exits; the serving
+        color then adopts its settlement journal and reservations. Never
+        stops the color the stable listener serves."""
+        if not plan.gateway_swap:
+            return
+        try:
+            if self.published_gateway_color() != plan.candidate_color:
+                raise UpdateError("the stable listener does not serve the committed color")
+            self.converge_gateway_colors("retire")
+        except Exception as exc:
+            # Committed already: the next run converges again (and refuses
+            # to roll out until it can); make the failure loud now.
+            print(f"malibu-station-update: retiring the {plan.active_color} gateway color failed: {exc}", file=sys.stderr)
+            self.raise_critical_alert(GATEWAY_COLOR_CONVERGE_ALERT, color=plan.active_color, reason=str(exc)[:500])
+
+    def restore_zero_downtime_pre_mutation(self) -> None:
+        """Nothing serving was touched before the rollback point was armed:
+        bring back the canary and auxiliary jobs only."""
+        self.restore_auxiliary_services()
+        self.restore_auxiliary_timers()
+        self._restore_canary_timer()
+        self._journal_transition("runtime_state_restored")
+
+    def _restore_changed_binaries(self, tx: Path) -> None:
+        # Restoring an unchanged file would replace the running
+        # coordinator's inode for nothing.
+        for name in ("coordinator", "gateway"):
+            if sha256_file(self.install_root / name) != sha256_file(tx / name):
+                self.atomic_install(tx / name, self.install_root / name)
+        self._restore_operator_artifacts(tx)
+        self._restore_stats_sidecar_holds(tx)
+
+    def _restore_zero_downtime_services(self, plan: ZeroDowntimePlan, previous: RuntimeIdentity) -> None:
+        journal = self.journal or {}
+        coordinator_unit = "macprovider-coordinator.service"
+        coordinator_touched = plan.coordinator_restart and journal.get("zero_downtime_coordinator_touched") is True
+        if not coordinator_touched and not self.service_active(coordinator_unit):
+            # A reboot mid-rollout: the transaction gate held everything back.
+            self.systemctl("start", coordinator_unit)
+            self.wait_for(
+                "coordinator health/version",
+                self.config.service_health_timeout_s,
+                lambda: self.local_coordinator_identity_ready(previous, False),
+            )
+        if plan.gateway_swap and journal.get("zero_downtime_candidate_touched") is True:
+            old_unit = self.gateway_color_unit(plan.active_color)
+            if not self.service_active(old_unit):
+                # Starts from the restored installed binary.
+                self.systemctl("start", old_unit)
+            self.wait_for(
+                f"rolled-back gateway {plan.active_color} health/version",
+                self.config.service_health_timeout_s,
+                lambda: self.color_gateway_version(plan.active_color) == previous.gateway_version,
+            )
+            self.publish_gateway_color(plan.active_color, previous.gateway_version)
+            self.set_boot_gateway_color(plan.active_color)
+            candidate_unit = self.gateway_color_unit(plan.candidate_color)
+            # Graceful: buyers the candidate served drain, then the restored
+            # color adopts its journal.
+            result = self.run_command(["systemctl", "stop", "--no-block", candidate_unit], check=False, timeout=30)
+            if result.returncode != 0:
+                raise UpdateError(f"could not stop the candidate {plan.candidate_color} gateway color")
+            self.audit("gateway_color_retired", "draining", color=plan.candidate_color, unit=candidate_unit)
+        else:
+            active_unit = self.gateway_color_unit(plan.active_color)
+            if not self.service_active(active_unit):
+                self.systemctl("start", active_unit)
+                self.wait_for(
+                    f"gateway {plan.active_color} health/version",
+                    self.config.service_health_timeout_s,
+                    lambda: self.color_gateway_version(plan.active_color) == previous.gateway_version,
+                )
+            if self.published_gateway_color() != plan.active_color:
+                self.publish_gateway_color(plan.active_color, previous.gateway_version)
+            self.set_boot_gateway_color(plan.active_color)
+        if coordinator_touched:
+            unit = coordinator_unit
+            self.coordinator_stop_grace("zero_downtime_rollback")
+            if self.service_active(unit):
+                self.systemctl("stop", unit)
+                self.assert_unit_quiescent(unit)
+            self.systemctl("start", unit)
+            self.wait_for(
+                "rolled-back coordinator health/version",
+                self.config.service_health_timeout_s,
+                lambda: self.local_coordinator_identity_ready(previous, False),
+            )
+
+    def restore_zero_downtime_transaction(self) -> None:
+        """Roll back without stopping the serving gateway: restore changed
+        files, point the listener back at the previous color, restart the
+        coordinator only if it was restarted."""
+        if self.transaction is None or self.zero_downtime is None:
+            raise UpdateError("zero-downtime rollback transaction is unavailable")
+        tx = self.transaction
+        plan = self.zero_downtime
+        self.validate_transaction(tx)
+        if self._database_snapshot_rows(tx):
+            raise UpdateError("a zero-downtime transaction cannot carry a database rollback point")
+        self._journal_transition(
+            "rollback_in_progress",
+            rollback_in_progress=True,
+            rollback_armed=True,
+            success_persisted=False,
+        )
+        previous = RuntimeIdentity(**self._transaction_json(tx, "previous-runtime.json"))
+        noop: Callable[[], None] = lambda: None
+        self._rollback_step("quiescence", noop)
+        self._rollback_step("binaries", lambda: self._restore_changed_binaries(tx))
+        self._rollback_step("configurations", noop)
+        self._rollback_step("catalog", noop)
+        self._rollback_step("databases", noop)
+        self._rollback_step("success_state", lambda: self._restore_success_state(tx))
+        self._rollback_step("backend_services", lambda: self._restore_zero_downtime_services(plan, previous))
         self._rollback_step("auxiliary_services", self.restore_auxiliary_services)
         self._rollback_step("serving_validation", lambda: self._prove_rollback_serving(tx))
         self._rollback_step("auxiliary_timers", self.restore_auxiliary_timers)
@@ -7818,6 +8670,9 @@ class Updater:
         }
         if "release_lane" in payload:
             required.add("release_lane")
+        for name in ("coordinator", "gateway"):
+            if f"{name}_embedded_version" in payload:
+                required.add(f"{name}_embedded_version")
         has_catalog = "catalog_release_id" in payload or "catalog_policy_version" in payload or "catalog_files" in payload
         if has_catalog:
             required.update({"catalog_release_id", "catalog_policy_version", "catalog_files"})
@@ -7847,6 +8702,17 @@ class Updater:
             raise UpdateError("phase journal committed gateway hash is invalid")
         if release_lane not in (RELEASE_LANE_RUNTIME, RELEASE_LANE_RUNTIME_WITH_CATALOG):
             raise UpdateError("phase journal committed release lane is invalid")
+        embedded: dict[str, str] = {}
+        for name in ("coordinator", "gateway"):
+            value = payload.get(f"{name}_embedded_version", tag)
+            if value != tag and (
+                not isinstance(value, str)
+                or not value.startswith("v")
+                or not SEMVER_RE.fullmatch(value)
+                or SemVer.parse(value) > version
+            ):
+                raise UpdateError(f"phase journal committed {name} embedded version is invalid")
+            embedded[name] = value
         catalog_release: CatalogRelease | None = None
         if has_catalog:
             catalog_release_id = payload["catalog_release_id"]
@@ -7889,8 +8755,8 @@ class Updater:
             version,
             commit,
             advertised,
-            Component(COORDINATOR_ASSET, coordinator_sha, tag),
-            Component(GATEWAY_ASSET, gateway_sha, tag),
+            Component(COORDINATOR_ASSET, coordinator_sha, embedded["coordinator"]),
+            Component(GATEWAY_ASSET, gateway_sha, embedded["gateway"]),
             catalog_release,
             ProviderAdmissionRollout(
                 rollout["mode"],
@@ -8010,14 +8876,24 @@ class Updater:
         self._start_journal(release, previous)
         try:
             self.verify_buyer_canary_rollout_posture()
-            self.capture_rollout_state()
+            self.zero_downtime = self.select_zero_downtime_plan(release)
+            plan = self.zero_downtime
+            if plan is None:
+                self.capture_rollout_state()
+            else:
+                self.capture_rollout_state(provider_restart=plan.coordinator_restart)
             if self.databases:
                 # Select, trust-check, and log the SQLite binary before traffic stops.
                 self.sqlite_binary()
             self.enter_deadman_maintenance()
-            self.stop_for_rollout()
-            self.audit("traffic_quiesced", "success", candidate=release.tag)
+            if plan is None:
+                self.stop_for_rollout()
+                self.audit("traffic_quiesced", "success", candidate=release.tag)
+            else:
+                self.quiesce_for_zero_downtime()
             self.snapshot(release)
+            if plan is not None and self._database_snapshot_rows(self.transaction):
+                raise UpdateError("a zero-downtime rollout cannot carry a database rollback point")
             self.audit("rollback_snapshot_created", "success", candidate=release.tag, transaction=str(self.transaction))
             self.rollback_armed = True
             self.live_mutation_started = True
@@ -8026,9 +8902,14 @@ class Updater:
                 rollback_armed=True,
                 live_mutation_started=True,
             )
-            self.install_release(release)
-            self.audit("release_pair_installed", "success", candidate=release.tag)
-            self.verify_rollout(release)
+            if plan is None:
+                self.install_release(release)
+                self.audit("release_pair_installed", "success", candidate=release.tag)
+                self.verify_rollout(release)
+            else:
+                self.install_release(release, plan)
+                self.audit("release_pair_installed", "success", candidate=release.tag, deploy_mode="zero_downtime")
+                self.roll_zero_downtime(release, plan)
             self.audit("serving_gates_completed", "success", candidate=release.tag)
             if self.buyer_hold_until_commit:
                 self.verify_held_window("commit")
@@ -8057,7 +8938,10 @@ class Updater:
                     rollback_error = restore_exc
             elif self.previous_services:
                 try:
-                    self.restore_previous_services()
+                    if self.zero_downtime is not None:
+                        self.restore_zero_downtime_pre_mutation()
+                    else:
+                        self.restore_previous_services()
                 except Exception as restore_exc:
                     rollback_error = restore_exc
             deadman_error: Exception | None = None
@@ -8085,6 +8969,8 @@ class Updater:
                 raise UpdateError(f"rollout failed: {exc}; {'; '.join(details)}") from exc
             self._clear_journal()
             raise
+        if self.zero_downtime is not None:
+            self.retire_previous_gateway_color(self.zero_downtime)
         if self.buyer_hold_until_commit:
             # Committed: nothing can restore over buyer rows any more. A crash
             # before this line leaves no journal; --reconcile then releases.
@@ -8177,6 +9063,11 @@ class Updater:
             }:
                 raise UpdateError("phase journal previous service set is invalid")
             self.previous_services = dict(previous_services)
+            gateway_unit = payload.get("gateway_unit")
+            if gateway_unit is not None:
+                if not isinstance(gateway_unit, str):
+                    raise UpdateError("phase journal gateway unit is invalid")
+                self.bind_gateway_unit(gateway_unit)
             auxiliary_units = payload.get("previous_auxiliary_units", {})
             if not isinstance(auxiliary_units, dict):
                 raise UpdateError("phase journal auxiliary service state is invalid")
@@ -8296,6 +9187,11 @@ class Updater:
                 raise UpdateError("phase journal pre-install database schemas are invalid")
             self.database_restore = database_restore
             self.pre_install_database_schemas = pre_install
+            deploy_mode = payload.get("deploy_mode", DEPLOY_MODE_FULL)
+            if deploy_mode == DEPLOY_MODE_ZERO_DOWNTIME:
+                self.zero_downtime = ZeroDowntimePlan.from_journal(payload.get("zero_downtime"))
+            elif deploy_mode != DEPLOY_MODE_FULL:
+                raise UpdateError("phase journal deploy mode is invalid")
             held_identity = payload.get("held_gateway_identity")
             if held_identity is not None and (
                 not isinstance(held_identity, dict)
@@ -8308,13 +9204,18 @@ class Updater:
                 self.reconcile_committed_success(payload)
                 self.rollback_armed = False
                 self.live_mutation_started = False
+                if self.zero_downtime is not None:
+                    self.retire_previous_gateway_color(self.zero_downtime)
             elif self.rollback_armed or rollback_in_progress:
                 if self.transaction is None:
                     raise UpdateError("phase journal armed rollback without a transaction")
                 self.restore_transaction()
                 self.rollback_armed = False
             elif self.previous_services:
-                self.restore_previous_services()
+                if self.zero_downtime is not None:
+                    self.restore_zero_downtime_pre_mutation()
+                else:
+                    self.restore_previous_services()
             if self.deadman_restore_required:
                 self.restore_deadman_monitoring()
             self._journal_transition(
@@ -8391,6 +9292,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     mode.add_argument("--prove-current", action="store_true", help="prove the selected signed release is already serving from the single Tier-2 authority")
     mode.add_argument("--prove-hash-enforced", action="store_true", help="prove the selected signed release is serving three buyer cycles with hash enforcement active")
     parser.add_argument("--tag", help="select one exact vMAJOR.MINOR.PATCH release")
+    parser.add_argument(
+        "--snapshot",
+        action="store_true",
+        help="with --apply: take a database rollback point even when the schema is unchanged (full transactional path)",
+    )
     parser.add_argument("--source-dir", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--config", type=Path, default=CONFIG_PATH)
     return parser.parse_args(argv)
@@ -8398,6 +9304,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 
 def main(argv: list[str]) -> int:
     args = parse_args(argv)
+    if args.snapshot and not args.apply:
+        raise UpdateError("--snapshot is only valid with --apply")
     if (args.prove_current or args.prove_hash_enforced) and not args.tag:
         raise UpdateError("proof modes require --tag")
     testing = os.environ.get("MACPROVIDER_UPDATER_TESTING") == "1"
@@ -8504,6 +9412,7 @@ def _run_locked(args: argparse.Namespace, updater: "Updater", testing: bool, loc
                 updater.release_buyer_hold_best_effort("reconcile_without_journal")
             return 0
         updater.validate_policy_inputs(args.config)
+        updater.force_snapshot = bool(args.snapshot)
         try:
             release = updater.acquire_release(Path(temporary), args.source_dir, args.tag)
             release = updater.stage_candidate_validation(release, Path(temporary))
@@ -8578,6 +9487,8 @@ def _run_locked(args: argparse.Namespace, updater: "Updater", testing: bool, loc
             ),
             "buyer_canary_mode": updater.config.buyer_canary_mode,
             "deadman_maintenance": "betterstack-paused-during-apply",
+            "gateway_layout": updater.config.gateway_layout,
+            "database_snapshot": "forced" if updater.force_snapshot else "on_schema_change",
             "repository": PINNED_REPOSITORY,
         }
         print(json.dumps(plan, sort_keys=True))

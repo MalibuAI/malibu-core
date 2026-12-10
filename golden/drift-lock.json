@@ -180,7 +180,7 @@
     },
     "zdr-confinement": {
       "spec_file": "golden/specs/zdr-confinement.spec.json",
-      "spec_sha256": "51291412640d0fff41fb8a47aedf4f14058ff9e30f26692612fbeb5229b431e1",
+      "spec_sha256": "652a8cdffab60c45c4a3221bbe86d408ca21265e31a4f702d3e356ee25952601",
       "broken_config": "golden/specs/zdr-confinement.broken.json",
       "broken_sha256": "d08ebea4787ef04cbca8ed9c0ef500554164781ded750064b913888f4dfcde95",
       "modeled_files": [

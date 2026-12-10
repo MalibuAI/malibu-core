@@ -56,6 +56,12 @@ func newSourceDB(t *testing.T, mutate func(db *sql.DB)) string {
 	return path
 }
 
+func insertReplay(t *testing.T, db *sql.DB, req, state string) {
+	t.Helper()
+	mustExec(t, db, `INSERT INTO wallet_session_replays(session_id, request_id, method, canonical_route, semantic_headers_hash, raw_body_hash, state, created_at, updated_at)
+		VALUES('ws9', ?, 'POST', '/v1/chat/completions', x'00', x'00', ?, ?, ?)`, req, state, ts, ts)
+}
+
 func mustExec(t *testing.T, db *sql.DB, q string, args ...any) {
 	t.Helper()
 	if _, err := db.Exec(q, args...); err != nil {
@@ -152,8 +158,24 @@ func runImport(t *testing.T, dbPath string, env Env, srv *httptest.Server, emitt
 	}
 	if emitter != nil {
 		opts.emitter = emitter
+	} else if env.allSet() {
+		// Measurement is required whenever an import is configured.
+		opts.emitter = &fakeEmitter{}
 	}
 	return Import(context.Background(), opts)
+}
+
+// newEmptyGatewayDB is what a gateway's normal fresh start leaves: a
+// migrated database with no import record.
+func newEmptyGatewayDB(t *testing.T, dbPath string) {
+	t.Helper()
+	store, err := sqlite.Open(context.Background(), dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func dirNames(t *testing.T, dir string) []string {
@@ -248,17 +270,34 @@ func TestExportImportEndToEnd(t *testing.T) {
 	if err != nil || !state.AllPublicAPI || !state.DemoOnly || !state.InstantSignupOff || state.UpdatedAt.IsZero() {
 		t.Fatalf("kill switch = %+v err=%v", state, err)
 	}
+	// The import identity lives inside the database.
+	rec, found, err := sqlite.ReadImportRecord(context.Background(), dbPath)
+	if err != nil || !found || rec.SHA256 != f.sha || rec != sqlite.ImportRecord(m) {
+		t.Fatalf("import record = %+v found=%v err=%v (marker %+v)", rec, found, err, m)
+	}
 
-	// Rerun with the env still set: same import already applied.
+	// Rerun with the env still set (a reboot): already imported, and the
+	// event is emitted again because RTMR3 starts empty on every boot.
 	if outcome, err := Import(context.Background(), opts); err != nil || outcome != OutcomeAlreadyImported {
 		t.Fatalf("rerun: %v %v", outcome, err)
 	}
-	if len(emitter.events) != 1 {
-		t.Fatal("rerun emitted again")
+	if len(emitter.events) != 2 || hex.EncodeToString(emitter.payload[1]) != f.sha {
+		t.Fatalf("reboot did not re-emit: %v", emitter.events)
 	}
-	// Env cleared: normal restart.
-	if outcome, err := runImport(t, dbPath, Env{}, nil, nil); err != nil || outcome != OutcomeRestart {
+	// Env cleared, socket still configured: restart, re-emitted again.
+	if outcome, err := runImport(t, dbPath, Env{}, nil, emitter); err != nil || outcome != OutcomeRestart {
 		t.Fatalf("cleared env: %v %v", outcome, err)
+	}
+	if len(emitter.events) != 3 {
+		t.Fatalf("cleared env with socket did not re-emit: %d", len(emitter.events))
+	}
+	// Env cleared, no socket (a normal deploy): restart, nothing emitted.
+	if outcome, err := runImport(t, dbPath, Env{}, nil, nil); err != nil || outcome != OutcomeRestart {
+		t.Fatalf("cleared env, no socket: %v %v", outcome, err)
+	}
+	// A failing re-emission fails closed.
+	if _, err := runImport(t, dbPath, Env{}, nil, &fakeEmitter{err: errors.New("agent down")}); err == nil {
+		t.Fatal("failed re-emission did not fail the boot")
 	}
 }
 
@@ -290,22 +329,46 @@ func TestImportDecisionRule(t *testing.T) {
 			t.Fatalf("%v %v", out, err)
 		}
 	})
-	t.Run("b exists env no marker", func(t *testing.T) {
+	t.Run("b exists env no record", func(t *testing.T) {
 		dir := t.TempDir()
 		dbPath := filepath.Join(dir, "gateway.db")
-		os.WriteFile(dbPath, []byte("x"), 0o600)
+		newEmptyGatewayDB(t, dbPath)
 		_, err := runImport(t, dbPath, full, f.srv, nil)
 		if err == nil || !strings.Contains(err.Error(), "volume already has a database; refusing to import over it") {
 			t.Fatalf("got %v", err)
 		}
 	})
-	t.Run("b exists env other marker", func(t *testing.T) {
+	t.Run("b exists env, a matching marker file does not count", func(t *testing.T) {
 		dir := t.TempDir()
 		dbPath := filepath.Join(dir, "gateway.db")
-		os.WriteFile(dbPath, []byte("x"), 0o600)
-		writeMarker(filepath.Join(dir, MarkerName), Marker{SHA256: strings.Repeat("0", 64)})
+		newEmptyGatewayDB(t, dbPath)
+		writeMarker(filepath.Join(dir, MarkerName), Marker{SHA256: full.SHA256})
 		if _, err := runImport(t, dbPath, full, f.srv, nil); err == nil || !strings.Contains(err.Error(), "refusing to import over it") {
 			t.Fatalf("got %v", err)
+		}
+	})
+	t.Run("b exists env, unreadable database fails closed", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "gateway.db")
+		os.WriteFile(dbPath, []byte("not a database at all, long enough to be read as a header....................................................."), 0o600)
+		if _, err := runImport(t, dbPath, full, f.srv, nil); err == nil {
+			t.Fatal("garbage database accepted")
+		}
+	})
+	t.Run("measurement required", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "gateway.db")
+		_, err := Import(context.Background(), Options{DBPath: dbPath, Env: full, downloader: testDownloader(f.srv, 0, 30*time.Second)})
+		if err == nil || !strings.Contains(err.Error(), EnvEventSocket) {
+			t.Fatalf("got %v", err)
+		}
+		if _, err := os.Stat(dbPath); !os.IsNotExist(err) {
+			t.Fatal("unmeasured import installed a database")
+		}
+	})
+	t.Run("d allows lost+found", func(t *testing.T) {
+		dir := t.TempDir()
+		os.Mkdir(filepath.Join(dir, "lost+found"), 0o700)
+		if out, err := runImport(t, filepath.Join(dir, "gateway.db"), full, f.srv, nil); err != nil || out != OutcomeImported {
+			t.Fatalf("%v %v", out, err)
 		}
 	})
 	t.Run("c fresh", func(t *testing.T) {
@@ -448,10 +511,25 @@ func TestImportRefusals(t *testing.T) {
 				window_date, prompt_tokens, completion_tokens, max_total_tokens, token_source, outcome)
 				VALUES('acct','f1','int-1',?,'2026-12-01',1,1,10,'provider_reported','ok')`, ts)
 		}, "unresolved settlement fallback candidates=1"},
-		{"active wallet session reservation", func(db *sql.DB) {
+	}
+	for _, status := range []string{"active", "held", "quarantined"} {
+		status := status
+		inflight = append(inflight, struct {
+			name   string
+			mutate func(db *sql.DB)
+			want   string
+		}{"wallet session reservation " + status, func(db *sql.DB) {
 			mustExec(t, db, `INSERT INTO wallet_session_reservations(session_id, request_id, account_id, reserved_tokens, status, expires_at, created_at)
-				VALUES('ws1','w1','acct',10,'active',?,?)`, ts, ts)
-		}, "active wallet session reservations=1"},
+				VALUES('ws1','w1','acct',10,?,?,?)`, status, ts, ts)
+		}, "open wallet session reservations=1"})
+	}
+	for _, state := range []string{"claimed", "dispatch_armed", "dispatched"} {
+		state := state
+		inflight = append(inflight, struct {
+			name   string
+			mutate func(db *sql.DB)
+			want   string
+		}{"wallet session replay " + state, func(db *sql.DB) { insertReplay(t, db, "rp1", state) }, "pending wallet session replays=1"})
 	}
 	for _, tc := range inflight {
 		t.Run("in flight "+tc.name, func(t *testing.T) {
@@ -466,8 +544,13 @@ func TestImportRefusals(t *testing.T) {
 				window_date, prompt_tokens, completion_tokens, max_total_tokens, token_source, outcome)
 				VALUES('acct','f2','int-2',?,'2026-12-01',1,1,10,'provider_reported','ok')`, ts)
 			mustExec(t, db, `INSERT INTO concurrency_reservations(account_id, request_id, status, expires_at, created_at) VALUES('acct','c2','released',?,?)`, ts, ts)
-			mustExec(t, db, `INSERT INTO wallet_session_reservations(session_id, request_id, account_id, reserved_tokens, status, expires_at, created_at)
-				VALUES('ws2','w2','acct',10,'settled',?,?)`, ts, ts)
+			for i, status := range []string{"settled", "refunded", "stale_held"} {
+				mustExec(t, db, `INSERT INTO wallet_session_reservations(session_id, request_id, account_id, reserved_tokens, status, expires_at, created_at)
+					VALUES('ws2',?,'acct',10,?,?,?)`, fmt.Sprint("w", i), status, ts, ts)
+			}
+			for i, state := range []string{"metadata_only", "finalized", "refunded", "held", "quarantined", "stale_held"} {
+				insertReplay(t, db, fmt.Sprint("rpt", i), state)
+			}
 		}))
 		if out, err := runImport(t, filepath.Join(t.TempDir(), "gateway.db"), f.env(), f.srv, nil); err != nil || out != OutcomeImported {
 			t.Fatalf("%v %v", out, err)
@@ -476,7 +559,7 @@ func TestImportRefusals(t *testing.T) {
 	t.Run("free space", func(t *testing.T) {
 		dir := t.TempDir()
 		opts := Options{DBPath: filepath.Join(dir, "gateway.db"), Env: good.env(), downloader: testDownloader(good.srv, 0, 30*time.Second),
-			freeBytes: func(string) (uint64, error) { return 1024, nil }}
+			freeBytes: func(string) (uint64, error) { return 1024, nil }, emitter: &fakeEmitter{}}
 		_, err := Import(context.Background(), opts)
 		if err == nil || !strings.Contains(err.Error(), "free disk space") {
 			t.Fatalf("got %v", err)
@@ -486,7 +569,7 @@ func TestImportRefusals(t *testing.T) {
 	})
 	t.Run("download cap", func(t *testing.T) {
 		dir := t.TempDir()
-		opts := Options{DBPath: filepath.Join(dir, "gateway.db"), Env: good.env(), downloader: testDownloader(good.srv, 1000, 30*time.Second)}
+		opts := Options{DBPath: filepath.Join(dir, "gateway.db"), Env: good.env(), downloader: testDownloader(good.srv, 1000, 30*time.Second), emitter: &fakeEmitter{}}
 		_, err := Import(context.Background(), opts)
 		if err == nil || !strings.Contains(err.Error(), "cap") {
 			t.Fatalf("got %v", err)
@@ -533,10 +616,43 @@ func TestImportRefusals(t *testing.T) {
 
 // ---- crash recovery ---------------------------------------------------
 
-// A crash after the marker was written but before the rename leaves marker +
-// temp file and no gateway.db. The rerun must treat that as case (d): clean
-// both, import again, emit again.
-func TestImportCrashAfterMarkerBeforeRename(t *testing.T) {
+// A crash after the marker was written but before install leaves marker +
+// temp file and no gateway.db. If the operator then clears the env, that run
+// must remove both, the gateway's normal fresh start creates an EMPTY
+// gateway.db, and setting the env again must NOT report "already imported":
+// identity comes from the record inside the database, which an empty
+// database lacks.
+func TestImportCrashAfterMarkerThenEnvClearedThenSet(t *testing.T) {
+	f := exportFixture(t, newSourceDB(t, nil))
+	dir := filepath.Join(t.TempDir(), "data")
+	dbPath := filepath.Join(dir, "gateway.db")
+	if _, err := runImport(t, dbPath, f.env(), f.srv, nil); err != nil {
+		t.Fatal(err)
+	}
+	// Reconstruct the crash: the database is still under its temp name,
+	// the marker is already durable.
+	if err := os.Rename(dbPath, filepath.Join(dir, tempPrefix+"crashed")); err != nil {
+		t.Fatal(err)
+	}
+	assertOnlyEntries(t, dir, MarkerName, tempPrefix+"crashed")
+
+	// Env cleared: fresh start, and the leftovers are gone.
+	if out, err := runImport(t, dbPath, Env{}, nil, nil); err != nil || out != OutcomeFresh {
+		t.Fatalf("cleared env: %v %v", out, err)
+	}
+	assertOnlyEntries(t, dir)
+	newEmptyGatewayDB(t, dbPath) // the gateway's own fresh start
+
+	// Env set again: refused, never "already imported".
+	out, err := runImport(t, dbPath, f.env(), f.srv, nil)
+	if out == OutcomeAlreadyImported || err == nil || !strings.Contains(err.Error(), "refusing to import over it") {
+		t.Fatalf("empty database reported as imported: %v %v", out, err)
+	}
+}
+
+// The same crash, rerun with the env still set, imports again and emits a
+// second identical event.
+func TestImportCrashAfterMarkerRerun(t *testing.T) {
 	f := exportFixture(t, newSourceDB(t, nil))
 	dir := filepath.Join(t.TempDir(), "data")
 	dbPath := filepath.Join(dir, "gateway.db")
@@ -544,14 +660,9 @@ func TestImportCrashAfterMarkerBeforeRename(t *testing.T) {
 	if _, err := runImport(t, dbPath, f.env(), f.srv, emitter); err != nil {
 		t.Fatal(err)
 	}
-	// Reconstruct the on-disk state of the crash: the DB is still under its
-	// temp name, the marker is already durable.
-	leftover := filepath.Join(dir, tempPrefix+"crashed")
-	if err := os.Rename(dbPath, leftover); err != nil {
+	if err := os.Rename(dbPath, filepath.Join(dir, tempPrefix+"crashed")); err != nil {
 		t.Fatal(err)
 	}
-	assertOnlyEntries(t, dir, MarkerName, tempPrefix+"crashed")
-
 	out, err := runImport(t, dbPath, f.env(), f.srv, emitter)
 	if err != nil || out != OutcomeImported {
 		t.Fatalf("rerun: %v %v", out, err)
@@ -560,6 +671,73 @@ func TestImportCrashAfterMarkerBeforeRename(t *testing.T) {
 	if len(emitter.events) != 2 {
 		t.Fatalf("events = %d, want a second identical event", len(emitter.events))
 	}
+}
+
+// A crash between link and unlink leaves gateway.db plus a second name for
+// it; the next run keeps the database and drops the temp name.
+func TestImportCrashBetweenLinkAndUnlink(t *testing.T) {
+	f := exportFixture(t, newSourceDB(t, nil))
+	dir := filepath.Join(t.TempDir(), "data")
+	dbPath := filepath.Join(dir, "gateway.db")
+	if _, err := runImport(t, dbPath, f.env(), f.srv, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(dbPath, filepath.Join(dir, tempPrefix+"linked")); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := runImport(t, dbPath, f.env(), f.srv, nil); err != nil || out != OutcomeAlreadyImported {
+		t.Fatalf("%v %v", out, err)
+	}
+	// Reading the import record through the normal read-only connection may
+	// leave the WAL index files the gateway then uses; the temp name is gone.
+	for _, name := range dirNames(t, dir) {
+		if strings.HasPrefix(name, tempPrefix) {
+			t.Fatalf("temp name survived: %s", name)
+		}
+	}
+	if _, err := os.Stat(dbPath); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestInstallNeverReplaces(t *testing.T) {
+	for _, existing := range []string{"gateway.db", "gateway.db-wal", "gateway.db-shm"} {
+		dir := t.TempDir()
+		tmp := filepath.Join(dir, tempPrefix+"x")
+		os.WriteFile(tmp, []byte("imported"), 0o600)
+		os.WriteFile(filepath.Join(dir, existing), []byte("theirs"), 0o600)
+		if err := install(tmp, filepath.Join(dir, "gateway.db")); err == nil {
+			t.Fatalf("%s: install replaced or ignored it", existing)
+		}
+		if existing == "gateway.db" {
+			if b, _ := os.ReadFile(filepath.Join(dir, "gateway.db")); string(b) != "theirs" {
+				t.Fatal("existing gateway.db was replaced")
+			}
+		}
+	}
+	// link(2) itself refuses an existing target, even past the pre-check.
+	dir := t.TempDir()
+	tmp := filepath.Join(dir, tempPrefix+"x")
+	os.WriteFile(tmp, []byte("imported"), 0o600)
+	os.WriteFile(filepath.Join(dir, "gateway.db"), []byte("theirs"), 0o600)
+	if err := os.Link(tmp, filepath.Join(dir, "gateway.db")); err == nil {
+		t.Fatal("link replaced an existing file")
+	}
+}
+
+func TestImportRejectsHugeHeaderLength(t *testing.T) {
+	key := testKey(t)
+	// A header claiming 2^64-1 bytes, then one sealed chunk.
+	hdr := Header{ChunkSize: ChunkSize, PlaintextBytes: ^uint64(0)}.encode()
+	gcm, _ := newGCM(key)
+	ct := gcm.Seal(append([]byte(nil), hdr...), chunkNonce(0), []byte("x"), chunkAAD(hdr, 0, true))
+	f := serveFixture(t, ct, ExportResult{Key: key})
+	dir := t.TempDir()
+	_, err := runImport(t, filepath.Join(dir, "gateway.db"), f.env(), f.srv, nil)
+	if err == nil || !strings.Contains(err.Error(), "exceeds the download cap") {
+		t.Fatalf("got %v", err)
+	}
+	assertOnlyEntries(t, dir)
 }
 
 // ---- dstack emitter ---------------------------------------------------
@@ -843,5 +1021,27 @@ func TestExportWithConcurrentWriter(t *testing.T) {
 	_ = writer.QueryRow(`SELECT COUNT(*) FROM runtime_config WHERE key LIKE 'probe-0%'`).Scan(&srcRows)
 	if srcRows != total {
 		t.Fatalf("source has %d rows, writer committed %d", srcRows, total)
+	}
+}
+
+func TestExportTmpDir(t *testing.T) {
+	src := newSourceDB(t, nil)
+	if _, err := Export(context.Background(), src, filepath.Join(t.TempDir(), "a.enc"), os.TempDir()); err == nil || !strings.Contains(err.Error(), "shared temp directory") {
+		t.Fatalf("system temp dir accepted: %v", err)
+	}
+	ww := filepath.Join(t.TempDir(), "ww")
+	os.Mkdir(ww, 0o777)
+	os.Chmod(ww, 0o777)
+	if _, err := Export(context.Background(), src, filepath.Join(t.TempDir(), "b.enc"), ww); err == nil || !strings.Contains(err.Error(), "world-writable") {
+		t.Fatalf("world-writable dir accepted: %v", err)
+	}
+	// Default: the source's own directory, cleaned afterwards.
+	if _, err := Export(context.Background(), src, filepath.Join(t.TempDir(), "c.enc"), ""); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range dirNames(t, filepath.Dir(src)) {
+		if strings.HasPrefix(name, "malibu-db-export-") {
+			t.Fatalf("plaintext dir left next to the source: %s", name)
+		}
 	}
 }

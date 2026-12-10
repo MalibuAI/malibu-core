@@ -3,20 +3,20 @@
 This runbook seeds the TEE staging gateway with a copy of the production
 `gateway.db`, once. The copy travels encrypted. The CVM decrypts it, checks
 it, locks the public API, and records which database it imported in the TEE
-measurement before the gateway first starts.
+measurement before the gateway first starts, and again on every later boot.
 
 It uses three modes of the gateway binary:
 
 | Mode | Runs on | Effect |
 |---|---|---|
-| `gateway -journal-status <dir>` | operator, next to production | Read-only. Prints the unsealed and quarantined settlement-journal counts. Exit 0 only when both are 0 (and no line is unreadable), otherwise 3. |
-| `gateway -export-db <src.db> -export-out <file>` | operator, next to production | Takes an online snapshot of `<src.db>` (never writes it), encrypts it under a fresh random key, writes `<file>`, and prints `DB_IMPORT_KEY` and `DB_IMPORT_SHA256`. |
-| `gateway -config <gateway.yaml> -import-db` | CVM, one-shot, before the gateway | Downloads, decrypts and verifies the ciphertext, checks the database, locks the kill switch, emits a runtime event, then installs `gateway.db`. |
+| `gateway -journal-status <dir>` | operator, next to production | Read-only. Prints the settlement-journal counts. Exit 0 only when nothing is unsealed, quarantined, unreadable or torn; otherwise 3. |
+| `gateway -export-db <src.db> -export-out <file> [-export-tmp <dir>]` | operator, next to production | Takes a consistent online snapshot of `<src.db>` (never writes its pages), encrypts it under a fresh random key, writes `<file>`, and prints `DB_IMPORT_KEY` and `DB_IMPORT_SHA256`. |
+| `gateway -config <gateway.yaml> -import-db` | CVM, one-shot, before the gateway, on every boot | Imports when configured and the volume is empty; on every boot re-emits the import event for an imported database. |
 
 The compose wiring of `-import-db` (a one-shot service that the gateway
-depends on, the three env names, the guest-agent socket mount) ships in a
-separate change together with an image repin. Until then the pinned image does
-not have these modes.
+depends on, the env names, the guest-agent socket mount) ships in a separate
+change together with an image repin. Until then the pinned image does not
+have these modes.
 
 ## What moves with the database
 
@@ -30,7 +30,7 @@ instance lock files.
 
 ## Pre-checks (both cases)
 
-1. Every production settlement journal is empty. Run the check on the legacy
+1. Every production settlement journal is clean. Run the check on the legacy
    directory and on both blue/green directories (`settlement-journal`,
    `settlement-journal-blue`, `settlement-journal-green` next to the
    production database):
@@ -41,11 +41,11 @@ instance lock files.
    gateway -journal-status <data-dir>/settlement-journal-green
    ```
 
-   All three must exit 0 and print `unsealed=0 quarantined=0` (an absent
-   directory prints `absent` and counts as empty). The check never takes an
-   instance lock and never writes, so it is safe next to a running gateway.
-   Unsealed or quarantined effects are money that has not reached
-   `gateway.db`; importing now would leave them behind.
+   All three must exit 0 (an absent directory prints `absent` and counts as
+   clean). The check never takes an instance lock and never writes, so it is
+   safe next to a running gateway. Unsealed or quarantined effects are money
+   that has not reached `gateway.db`; an unreadable line or a torn tail (a
+   crash mid-append whose recovery has not run) may hide one.
 
 2. No in-flight rows. The import enforces this itself and refuses the
    database otherwise, but check first to avoid a wasted transfer:
@@ -54,7 +54,11 @@ instance lock files.
    - no `concurrency_reservations` row with `status = 'active'`;
    - no `settlement_fallback_candidates` row whose reservation is still
      active;
-   - no `wallet_session_reservations` row with `status = 'active'`.
+   - no `wallet_session_reservations` row with `status` in `active`,
+     `held` or `quarantined` (held and quarantined wallet reservations keep
+     an open settlement hold);
+   - no `wallet_session_replays` row with `state` in `claimed`,
+     `dispatch_armed` or `dispatched`.
 
    Terminal `stale_held` reservations keep `settlement_hold = 1` by design;
    they are not in flight and do not block the import.
@@ -107,9 +111,15 @@ separately from any rehearsal.
   logged anywhere. Copy both values straight into the CVM's encrypted env
   and do not store them elsewhere. A new export always needs the new key and
   sha.
-- The plaintext snapshot lives in a private temp directory and is removed on
-  every exit path, including Ctrl-C. Only a hard kill can leave it behind;
-  then delete the `malibu-db-export-*` temp directory by hand.
+- The plaintext snapshot lives in a 0700 `malibu-db-export-*` directory
+  inside `-export-tmp`, which defaults to the source database's own
+  directory (as private as the database, and on the same disk). A shared
+  temp directory (the system temp dir, `/tmp`, `/var/tmp`, `/dev/shm`) or
+  any world-writable directory is refused. The snapshot is removed on every
+  exit path, including Ctrl-C, SIGTERM and SIGHUP (a dropped session).
+  SIGKILL, SIGQUIT, an out-of-memory kill, a power loss or a host crash can
+  leave it behind; after any of these, delete the `malibu-db-export-*`
+  directory by hand.
 - Upload `gateway.db.enc` to a private object store and create a pre-signed
   GET URL that expires soon (hours, not days). The ciphertext is useless
   without the key, but keep it private anyway.
@@ -123,77 +133,126 @@ separately from any rehearsal.
    - `DB_IMPORT_SHA256`: from `-export-db`.
 
    All three or none: a partial set fails the import step and the gateway
-   does not start. `DB_IMPORT_EVENT_SOCKET` (the guest-agent socket) is set
-   by the compose file, not by the operator.
-2. The gateway data volume must be new and empty. The import refuses a volume
-   that holds anything except its own leftover temp files: a settlement
-   journal, lock files, `-wal`/`-shm` files or any other entry stop it. If
-   `gateway.db` already exists it refuses to import over it, unless that
-   exact import (same sha256) was already applied, in which case it exits 0.
+   does not start. The import must be measured: with the three values set,
+   `DB_IMPORT_EVENT_SOCKET` (the guest-agent socket, set by the compose
+   file, not by the operator) must be set too, or the step fails.
+2. The gateway data volume must be new and empty. The import refuses a
+   volume that holds anything except `lost+found` (after removing its own
+   leftovers, below): a settlement journal, lock files, `-wal`/`-shm` files
+   or any other entry stop it. If `gateway.db` already exists it never
+   imports over it; it exits 0 only if that database itself carries this
+   import's sha256 (see "Import identity").
 3. Deploy. The import step:
    1. downloads over https only (TLS 1.2+, system roots, no proxy, at most 3
       https-only redirects, every connection to a public address only:
-      loopback, private, link-local, CGNAT, metadata and similar ranges are
-      refused after DNS resolution), with a 30 minute overall timeout and an
-      8 GiB size cap (`-import-timeout`, `-import-max-bytes`);
+      loopback, private, link-local, CGNAT, metadata, IPv4-embedding IPv6
+      and similar ranges are refused after DNS resolution), with a 30 minute
+      overall timeout and an 8 GiB size cap (`-import-timeout`,
+      `-import-max-bytes`);
    2. stream-decrypts into a 0600 temp file in the data volume after
-      checking free space, rejecting any tampered, reordered, truncated or
-      extended ciphertext;
+      checking the header length against the cap and free space, rejecting
+      any tampered, reordered, truncated or extended ciphertext;
    3. checks the plaintext sha256 against both the ciphertext header and
       `DB_IMPORT_SHA256` (an older ciphertext cannot be replayed);
    4. opens the database read-only and immutable, requires
       `PRAGMA integrity_check` = `ok`, applies the gateway's schema-version
       gate (a database newer than the binary is refused), and refuses any
-      in-flight state;
-   5. locks the kill switch (below);
+      in-flight state (pre-check 2);
+   5. locks the database (below) and writes the import record into it;
    6. emits the runtime event `malibu-db-import`;
-   7. writes the marker `.db-import.json` and renames the temp file to
-      `gateway.db`.
+   7. writes the informational marker `.db-import.json`, then installs the
+      file as `gateway.db` with link-then-unlink, which can never replace
+      an existing `gateway.db`; it also refuses if a `gateway.db`, `-wal` or
+      `-shm` appeared meanwhile.
 
    Any failure removes the temp files, exits nonzero, and the gateway does
    not start. Error messages never contain the key, the URL path or query,
    or database content.
 
+The import step does not take the gateway's instance lock. That lock lives
+in the settlement-journal directory, so taking it would create that
+directory in the volume, and a failed attempt would then fail the
+empty-volume rule on every retry. The protection it would give comes from
+elsewhere: the step only writes when no `gateway.db` exists, the gateway
+service starts only after the step exits 0, and install never replaces an
+existing file.
+
+## Import identity
+
+The import record (sha256, schema version, plaintext bytes, import time) is
+a `runtime_config` row named `db_import` inside `gateway.db`, written in the
+same lockdown pass. "Already imported" is decided from that row only, so it
+cannot outlive or be separated from the database it describes. The
+`.db-import.json` file next to the database is an informational copy that
+nothing decides from. Whenever `gateway.db` is absent, the step removes its
+own temp files and that marker first, whatever the env says.
+
+## Measurement on every boot
+
+RTMR3 starts empty on every boot. So on every boot where `gateway.db`
+exists, carries an import record, and `DB_IMPORT_EVENT_SOCKET` is set, the
+step emits `malibu-db-import` again with the recorded sha256. If that
+emission fails, the step fails and the gateway does not start (fail
+closed). A normal deploy that never imported needs no socket: with no import
+env and no socket the step emits nothing.
+
 ## Verifying
 
-- The import step's log ends with `import-db: imported`.
-- The data volume holds `.db-import.json` with the expected `sha256`, the
-  schema version, the plaintext byte count and the import time. It holds no
-  URL and no key.
+- The import step's log ends with `import-db: imported` (later boots:
+  `already-imported` with the env still set, `existing-database` without).
+- The kill switch reports all public APIs blocked, demo-only on and instant
+  signup off; the capacity tier is 0.
 - The CVM event log has a runtime event `malibu-db-import` whose payload is
   the 32-byte sha256 (shown as the same 64 hex characters as
   `DB_IMPORT_SHA256`), and replaying the event log reproduces RTMR3 in the
-  quote. If the import step was interrupted and rerun, the same event can
-  appear more than once with the same payload; that is expected. Any other
-  payload means a different database was imported.
-- The kill switch reports all public APIs blocked, demo-only on and instant
-  signup off.
+  quote. If the first import was interrupted and rerun in the same boot, the
+  same event can appear more than once with the same payload; that is
+  expected. Any other payload means a different database was imported.
+- `.db-import.json` shows the same sha256. It holds no URL and no key.
 
 ## After the import: clear the env
 
 1. Remove `DB_IMPORT_URL`, `DB_IMPORT_KEY` and `DB_IMPORT_SHA256` from the
-   CVM's encrypted env and redeploy. With no import env and an existing
-   `gateway.db`, the import step exits 0 and the gateway starts normally.
-   (Leaving them set is also safe: the marker matches and the step exits 0
-   without downloading, but the key should not outlive its use.)
+   CVM's encrypted env and redeploy. Keep `DB_IMPORT_EVENT_SOCKET` set by
+   the compose file so every boot re-measures the import. (Leaving the
+   three set is also safe: the database's own record matches and the step
+   exits 0 without downloading, but the key should not outlive its use.)
 2. Delete the ciphertext object.
 
-## Kill switch
+## Kill switch and what can lift it
 
 Production's database may carry an open runtime kill switch, and a stored
 kill switch with a nonzero `updated_at` overrides the measured config when
-the gateway starts. So the import writes, through the store's own
-`SetKillSwitch`:
+the gateway starts. So the lockdown pass writes, through the store's own
+`SetKillSwitch` and `SetCapacityTier`:
 
-- `all_public_api` blocked;
-- `demo_only` on;
-- `instant_signup_off` on;
-- `updated_at` = the import time.
+- `all_public_api` blocked, `demo_only` on, `instant_signup_off` on,
+  `updated_at` = the import time;
+- capacity tier 0.
 
-The staging gateway therefore comes up closed whatever the imported database
-said. Only an explicit cutover step, through the authenticated kill-switch
-admin endpoint, may lift it. Lifting it is part of the cutover decision, not
-of the import.
+After that, exactly these authenticated admin actions (operator bearer key)
+can lift any part of the lockdown:
+
+1. `POST /admin/kill-switch`: sets any of the three values. This is the
+   intended cutover step.
+2. `POST /admin/capacity-signal` that escalates to tier 3 (a firing
+   `monthly_cost` at or above the monthly budget, or a firing
+   `provider_drop` of 2 or more), followed later by
+   `POST /admin/capacity-tier/evaluate` once no signal fires and the tier
+   cooldown has passed. That de-escalation from tier 3 clears
+   `all_public_api` only; `demo_only` and `instant_signup_off` stay on.
+   Resetting the tier to 0 removes the case where production's own tier 3
+   would let a single evaluate call lift it, but the two-step sequence
+   above stays possible. Do not send capacity signals to the staging
+   gateway before cutover.
+
+Nothing lifts it automatically: no timer in the gateway calls these paths.
+
+The gateway applies the stored kill switch at startup only if it can read
+it; on a read error it keeps the measured config. So the measured staging
+config must set `kill_switch.all_public_api`, `kill_switch.demo_only` and
+`kill_switch.instant_signup_off` to `true` (the compose change in the
+follow-up enforces this), and a read error then falls back to locked.
 
 ## Crash behaviour
 
@@ -201,11 +260,15 @@ of the import.
 |---|---|---|
 | any point before the event | temp files only | removes them, imports again |
 | the event, before the marker | temp files only, one event in RTMR3 | imports again, emits a second identical event |
-| the marker, before the rename | marker + temp file, no `gateway.db` | the marker alone does not count as a database: removes both, imports again |
-| the rename | `gateway.db` + marker | marker matches: exits 0 |
+| the marker, before install | marker + temp file, no `gateway.db` | removes both (with or without env), imports again if the env is still set |
+| link, before unlink | `gateway.db` + a second name for it | keeps `gateway.db` (it carries its record), removes the temp name |
+| install | `gateway.db` (+ marker) | the record matches: exits 0, re-emits the event |
 
-The event is emitted before the rename, so a failed emission never leaves an
-unmeasured `gateway.db` in place.
+The event is emitted before install, so a failed emission never leaves an
+unmeasured `gateway.db` in place. If the env is cleared after a crash, the
+leftovers are removed and the gateway starts with an empty database; setting
+the env again is then refused, because that database carries no import
+record.
 
 ## Rollback
 

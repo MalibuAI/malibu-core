@@ -2,7 +2,10 @@ package router
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -22,14 +25,19 @@ func TestImportLockdownOverridesOpenConfig(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Production-like: an explicitly open runtime kill switch.
+	// Production-like: an explicitly open runtime kill switch, and a
+	// capacity tier of 3 whose cooldown has long passed (the state from
+	// which /admin/capacity-tier/evaluate would lift all_public_api).
 	if err := seed.SetKillSwitch(ctx, storage.KillSwitchState{UpdatedAt: time.Now().Add(-time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := seed.SetCapacityTier(ctx, storage.CapacityTier{Tier: 3, Signals: "monthly_cost", UpdatedAt: time.Now().Add(-30 * 24 * time.Hour)}); err != nil {
 		t.Fatal(err)
 	}
 	if err := seed.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := sqlite.LockDownImportedDB(ctx, path, time.Now()); err != nil {
+	if _, err := sqlite.LockDownImportedDB(ctx, path, time.Now(), sqlite.ImportRecord{SHA256: strings.Repeat("ab", 32)}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -40,11 +48,29 @@ func TestImportLockdownOverridesOpenConfig(t *testing.T) {
 	t.Cleanup(func() { _ = store.Close() })
 	cfg := config.Default()
 	cfg.KillSwitch = config.KillSwitchConfig{}
+	cfg.Coordinator.OperatorKey = "operator-key"
 	srv := New(cfg, store, nil)
 	srv.mu.Lock()
 	got := srv.cfg.KillSwitch
 	srv.mu.Unlock()
 	if !got.AllPublicAPI || !got.DemoOnly || !got.InstantSignupOff {
 		t.Fatalf("imported lockdown not applied: %+v", got)
+	}
+
+	// The automatic lift path (tier-3 de-escalation) is neutralised: the
+	// import reset the tier to 0, so evaluate does not lift the pause.
+	req := httptest.NewRequest(http.MethodPost, "/admin/capacity-tier/evaluate", nil)
+	req.Header.Set("Authorization", "Bearer operator-key")
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"previous_tier":0`) {
+		t.Fatalf("evaluate status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	srv.mu.Lock()
+	got = srv.cfg.KillSwitch
+	srv.mu.Unlock()
+	state, err := store.GetKillSwitch(ctx)
+	if err != nil || !got.AllPublicAPI || !state.AllPublicAPI || !state.DemoOnly || !state.InstantSignupOff {
+		t.Fatalf("evaluate lifted the lockdown: runtime=%+v stored=%+v err=%v", got, state, err)
 	}
 }

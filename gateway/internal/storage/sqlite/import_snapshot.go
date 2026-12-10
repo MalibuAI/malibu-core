@@ -7,6 +7,7 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -80,7 +81,7 @@ func SnapshotInto(ctx context.Context, src, dst string) error {
 // ImportSnapshotReport is what InspectImportSnapshot found.
 type ImportSnapshotReport struct {
 	SchemaVersion int64
-	// In-flight state; the import refuses unless all five are zero.
+	// In-flight state; the import refuses unless all six are zero.
 	ActiveQuotaReservations       int64
 	ActiveConcurrencyReservations int64
 	// ActiveSettlementHolds: status='active' AND settlement_hold=1 (an
@@ -92,9 +93,15 @@ type ImportSnapshotReport struct {
 	// is resolved by its reservation leaving 'active'; rows are never
 	// deleted otherwise.
 	UnresolvedFallbackCandidates int64
-	// ActiveWalletSessionReservations: wallet_session_reservations with
-	// status='active' (0 when the table predates the database's schema).
-	ActiveWalletSessionReservations int64
+	// OpenWalletSessionReservations: wallet_session_reservations in
+	// 'active', 'held' or 'quarantined'. held/quarantined keep their quota
+	// reservation active with settlement_hold=1
+	// (transitionWalletSessionReservationTx), so they are open money.
+	// Terminal: settled, refunded, stale_held.
+	OpenWalletSessionReservations int64
+	// PendingWalletSessionReplays: wallet_session_replays in 'claimed',
+	// 'dispatch_armed' or 'dispatched' (admitted, not yet terminal).
+	PendingWalletSessionReplays int64
 	// Informational only.
 	StaleHeld int64
 }
@@ -103,7 +110,7 @@ type ImportSnapshotReport struct {
 func (r ImportSnapshotReport) InFlight() bool {
 	return r.ActiveQuotaReservations != 0 || r.ActiveConcurrencyReservations != 0 ||
 		r.ActiveSettlementHolds != 0 || r.UnresolvedFallbackCandidates != 0 ||
-		r.ActiveWalletSessionReservations != 0
+		r.OpenWalletSessionReservations != 0 || r.PendingWalletSessionReplays != 0
 }
 
 // ErrImportIntegrity is wrapped when PRAGMA integrity_check is not "ok".
@@ -192,11 +199,19 @@ func InspectImportSnapshot(ctx context.Context, path string) (ImportSnapshotRepo
 			WHERE qr.status = 'active'`},
 		{&report.StaleHeld, `SELECT COUNT(*) FROM quota_reservations WHERE status = 'stale_held'`},
 	}
+	// Both wallet tables arrived with schema v10; an older database has
+	// neither, and so no wallet state in flight.
 	if tables["wallet_session_reservations"] {
 		counts = append(counts, struct {
 			dst   *int64
 			query string
-		}{&report.ActiveWalletSessionReservations, `SELECT COUNT(*) FROM wallet_session_reservations WHERE status = 'active'`})
+		}{&report.OpenWalletSessionReservations, `SELECT COUNT(*) FROM wallet_session_reservations WHERE status IN ('active', 'held', 'quarantined')`})
+	}
+	if tables["wallet_session_replays"] {
+		counts = append(counts, struct {
+			dst   *int64
+			query string
+		}{&report.PendingWalletSessionReplays, `SELECT COUNT(*) FROM wallet_session_replays WHERE state IN ('claimed', 'dispatch_armed', 'dispatched')`})
 	}
 	for _, c := range counts {
 		if err := db.QueryRowContext(ctx, c.query).Scan(c.dst); err != nil {
@@ -214,11 +229,38 @@ func ImportLockdownKillSwitch(now time.Time) storage.KillSwitchState {
 	return storage.KillSwitchState{AllPublicAPI: true, DemoOnly: true, InstantSignupOff: true, UpdatedAt: now.UTC()}
 }
 
+// ImportLockdownCapacityTier resets the capacity tier to 0. The only
+// automatic path that lifts all_public_api is a de-escalation FROM tier 3
+// (router handleCapacityEvaluate -> setAllPublicPaused(false)); production's
+// tier may be 3, so the imported database starts at 0, from which evaluate
+// never lowers the tier and so never lifts the pause.
+func ImportLockdownCapacityTier(now time.Time) storage.CapacityTier {
+	return storage.CapacityTier{Tier: 0, Signals: "db_import_lockdown", UpdatedAt: now.UTC()}
+}
+
+// importRecordKey is the runtime_config row that identifies an imported
+// database. It lives INSIDE gateway.db, so it cannot outlive or be
+// separated from the database it describes (unlike a sidecar marker file).
+const importRecordKey = "db_import"
+
+// ImportRecord identifies the import a database came from.
+type ImportRecord struct {
+	SHA256         string `json:"sha256"`
+	SchemaVersion  int64  `json:"schema_version"`
+	PlaintextBytes uint64 `json:"plaintext_bytes"`
+	ImportedAt     string `json:"imported_at"`
+}
+
 // LockDownImportedDB opens path the way the gateway does (Open, which runs
-// Migrate), writes ImportLockdownKillSwitch through SetKillSwitch, reads it
-// back, checkpoints the WAL and closes. It fails if a -wal or -shm survives
-// the close, because the caller renames the main file alone.
-func LockDownImportedDB(ctx context.Context, path string, now time.Time) (storage.KillSwitchState, error) {
+// Migrate) and, through the store's own writers, sets
+// ImportLockdownKillSwitch (SetKillSwitch), ImportLockdownCapacityTier
+// (SetCapacityTier) and the import record. It reads all three back,
+// checkpoints the WAL and closes. It fails if a -wal or -shm survives the
+// close, because the caller installs the main file alone.
+func LockDownImportedDB(ctx context.Context, path string, now time.Time, record ImportRecord) (storage.KillSwitchState, error) {
+	if record.SHA256 == "" {
+		return storage.KillSwitchState{}, errors.New("import record needs a sha256")
+	}
 	store, err := Open(ctx, path)
 	if err != nil {
 		return storage.KillSwitchState{}, fmt.Errorf("open imported database: %w", err)
@@ -229,16 +271,37 @@ func LockDownImportedDB(ctx context.Context, path string, now time.Time) (storag
 			_ = store.Close()
 		}
 	}()
-	want := ImportLockdownKillSwitch(now)
-	if err := store.SetKillSwitch(ctx, want); err != nil {
+	if err := store.SetKillSwitch(ctx, ImportLockdownKillSwitch(now)); err != nil {
 		return storage.KillSwitchState{}, fmt.Errorf("write kill switch: %w", err)
 	}
+	if err := store.SetCapacityTier(ctx, ImportLockdownCapacityTier(now)); err != nil {
+		return storage.KillSwitchState{}, fmt.Errorf("reset capacity tier: %w", err)
+	}
+	value, err := json.Marshal(record)
+	if err != nil {
+		return storage.KillSwitchState{}, err
+	}
+	if _, err := store.db.ExecContext(ctx, `
+		INSERT INTO runtime_config(key, value, updated_at) VALUES(?, ?, ?)
+		ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+		importRecordKey, string(value), encodeTime(now.UTC())); err != nil {
+		return storage.KillSwitchState{}, fmt.Errorf("write import record: %w", err)
+	}
+
 	got, err := store.GetKillSwitch(ctx)
 	if err != nil {
 		return storage.KillSwitchState{}, fmt.Errorf("read back kill switch: %w", err)
 	}
 	if !got.AllPublicAPI || !got.DemoOnly || !got.InstantSignupOff || got.UpdatedAt.IsZero() {
 		return storage.KillSwitchState{}, errors.New("kill switch read back does not match the lockdown state")
+	}
+	tier, err := store.GetCapacityTier(ctx)
+	if err != nil || tier.Tier != 0 {
+		return storage.KillSwitchState{}, fmt.Errorf("capacity tier read back is not 0 (err=%v)", err)
+	}
+	back, found, err := readImportRecord(ctx, store.db)
+	if err != nil || !found || back != record {
+		return storage.KillSwitchState{}, fmt.Errorf("import record read back does not match (err=%v)", err)
 	}
 	if _, err := store.db.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
 		return storage.KillSwitchState{}, fmt.Errorf("checkpoint imported database: %w", err)
@@ -255,4 +318,38 @@ func LockDownImportedDB(ctx context.Context, path string, now time.Time) (storag
 		}
 	}
 	return got, nil
+}
+
+func readImportRecord(ctx context.Context, q interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}) (ImportRecord, bool, error) {
+	var value string
+	err := q.QueryRowContext(ctx, `SELECT value FROM runtime_config WHERE key = ?`, importRecordKey).Scan(&value)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ImportRecord{}, false, nil
+	}
+	if err != nil {
+		if strings.Contains(err.Error(), "no such table") {
+			return ImportRecord{}, false, nil
+		}
+		return ImportRecord{}, false, err
+	}
+	var rec ImportRecord
+	if err := json.Unmarshal([]byte(value), &rec); err != nil {
+		return ImportRecord{}, false, fmt.Errorf("decode import record: %w", err)
+	}
+	return rec, true, nil
+}
+
+// ReadImportRecord reads the import record of an installed gateway.db over
+// a read-only connection. found is false for a database that was not
+// produced by -import-db.
+func ReadImportRecord(ctx context.Context, path string) (ImportRecord, bool, error) {
+	db, err := sql.Open("sqlite", sqliteURIPath(path)+"?mode=ro&_pragma=busy_timeout%3d5000&_pragma=query_only(1)")
+	if err != nil {
+		return ImportRecord{}, false, err
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	return readImportRecord(ctx, db)
 }

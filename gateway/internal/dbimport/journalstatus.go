@@ -14,16 +14,18 @@ type JournalStatus struct {
 	Present     bool
 	Unsealed    int
 	Quarantined int
-	// Malformed lines may hide an effect record, so they also fail the
-	// check: a clean journal has no unreadable lines.
+	// Malformed lines and torn tails may hide an effect record, so they
+	// also fail the check.
 	Malformed int
 	TornTails int
 }
 
 // Clean reports whether a database snapshot may be taken against this
-// journal: nothing unsealed, nothing quarantined, nothing unreadable.
+// journal: nothing unsealed, nothing quarantined, nothing unreadable, and no
+// torn tail (a crash mid-append: a gateway died with an effect in flight,
+// and its recovery has not run since).
 func (s JournalStatus) Clean() bool {
-	return s.Unsealed == 0 && s.Quarantined == 0 && s.Malformed == 0
+	return s.Unsealed == 0 && s.Quarantined == 0 && s.Malformed == 0 && s.TornTails == 0
 }
 
 // ReadJournalStatus scans dir without opening the journal: no instance

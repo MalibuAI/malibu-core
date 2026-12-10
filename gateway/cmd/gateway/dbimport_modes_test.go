@@ -56,6 +56,20 @@ func TestJournalStatusMode(t *testing.T) {
 			os.MkdirAll(dir, 0o700)
 			os.WriteFile(filepath.Join(dir, "effects-1-1.jsonl"), []byte("{not json}\n"), 0o600)
 		}, exitJournalPending, "malformed=1"},
+		{"torn tail", func(t *testing.T, dir string) {
+			j := openTestJournal(t, dir)
+			j.WriteEffect(journal.Record{AccountID: "a", RequestID: "r1"})
+			j.WriteSeal(key("r1"), journal.SealSettled)
+			j.Close()
+			entries, _ := os.ReadDir(dir)
+			for _, e := range entries {
+				if strings.HasPrefix(e.Name(), "effects-") {
+					f, _ := os.OpenFile(filepath.Join(dir, e.Name()), os.O_APPEND|os.O_WRONLY, 0)
+					f.WriteString(`{"v":1,"kind":"eff`)
+					f.Close()
+				}
+			}
+		}, exitJournalPending, "torn_tails=1"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -95,7 +109,7 @@ func openTestJournal(t *testing.T, dir string) *journal.Journal {
 
 func TestExportModeRequiresBothPaths(t *testing.T) {
 	var stdout, stderr bytes.Buffer
-	if code := runExportDB(context.Background(), "", filepath.Join(t.TempDir(), "x"), &stdout, &stderr); code != exitFailed {
+	if code := runExportDB(context.Background(), "", filepath.Join(t.TempDir(), "x"), "", &stdout, &stderr); code != exitFailed {
 		t.Fatalf("code=%d", code)
 	}
 	if stdout.Len() != 0 {

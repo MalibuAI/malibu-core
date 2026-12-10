@@ -42,6 +42,12 @@ func TestCheckIP(t *testing.T) {
 		{"::ffff:10.0.0.1", true},
 		{"64:ff9b::a00:1", true},
 		{"2002:a00:1::1", true},
+		{"::a00:1", true},             // IPv4-compatible 10.0.0.1
+		{"::808:808", true},           // IPv4-compatible, any embedded address
+		{"2001:0:4136:e378::1", true}, // Teredo
+		{"192.88.99.1", true},
+		{"100::1", true},
+		{"64:ff9b::808:808", true}, // NAT64 of a public address: still refused
 		{"8.8.8.8", false},
 		{"1.1.1.1", false},
 		{"100.63.255.255", false},

@@ -70,13 +70,10 @@ func EnvFrom(getenv func(string) string) Env {
 	}
 }
 
-// Marker is the content of MarkerName. It never holds the URL or the key.
-type Marker struct {
-	SHA256         string `json:"sha256"`
-	SchemaVersion  int64  `json:"schema_version"`
-	PlaintextBytes uint64 `json:"plaintext_bytes"`
-	ImportedAt     string `json:"imported_at"`
-}
+// Marker is the content of MarkerName: an informational copy of the import
+// record that lives inside gateway.db. Nothing decides from it. It never
+// holds the URL or the key.
+type Marker sqlite.ImportRecord
 
 // Options configures Import.
 type Options struct {
@@ -136,15 +133,25 @@ func (o *Options) logf(format string, args ...any) {
 
 // Import applies the decision rule:
 //
-//	(a) some but not all of URL/KEY/SHA set        -> error
-//	(b) gateway.db exists, no import env           -> OutcomeRestart
-//	    gateway.db exists, import env, marker sha matches -> OutcomeAlreadyImported
-//	    gateway.db exists, import env, otherwise   -> error (never import over a DB)
-//	(c) no gateway.db, no import env               -> OutcomeFresh
-//	(d) no gateway.db, import env                  -> import into an "empty" dir
+//	(a) some but not all of URL/KEY/SHA set          -> error
+//	    import env set but no event socket           -> error (measurement is required)
+//	(b) gateway.db exists, no import env             -> OutcomeRestart
+//	    gateway.db exists, import env, the DB's own import record has
+//	    the pinned sha                               -> OutcomeAlreadyImported
+//	    gateway.db exists, import env, otherwise     -> error (never import over a DB)
+//	(c) no gateway.db, no import env                 -> OutcomeFresh
+//	(d) no gateway.db, import env                    -> import into an "empty" dir
 //
-// "Empty" tolerates only this tool's own crash leftovers (temp files and a
-// marker without a gateway.db), which are removed before importing.
+// Whenever gateway.db is absent, this tool's own leftovers (temp files and
+// the informational marker) are removed first, whatever the env says: they
+// describe no database. Identity comes only from the import record INSIDE
+// gateway.db (sqlite.ReadImportRecord), never from the marker file.
+//
+// Re-measurement: RTMR3 starts empty on every boot. So on every run where
+// gateway.db exists, carries an import record, and an event socket is
+// configured, the import event is emitted again with the recorded sha; a
+// failed emission fails the run (closed). With no socket configured (a
+// normal, non-import deploy) and no import env, nothing is emitted.
 func Import(ctx context.Context, opts Options) (Outcome, error) {
 	if strings.TrimSpace(opts.DBPath) == "" {
 		return "", errors.New("storage.db_path is not set")
@@ -164,27 +171,51 @@ func Import(ctx context.Context, opts Options) (Outcome, error) {
 			return "", err
 		}
 	}
+	emitter := opts.emitter
+	if emitter == nil && env.EventSocket != "" {
+		emitter = NewDstackEmitter(env.EventSocket)
+	}
+	if env.allSet() && emitter == nil {
+		return "", fmt.Errorf("%s must be set when an import is configured: the import must be measured", EnvEventSocket)
+	}
+	opts.emitter = emitter
 
 	exists, err := pathExists(dbPath)
 	if err != nil {
 		return "", err
 	}
 	if exists {
-		if !env.allSet() {
+		if err := removeTempFiles(dir); err != nil {
+			return "", err
+		}
+		if !env.allSet() && emitter == nil {
 			return OutcomeRestart, nil
 		}
-		marker, err := readMarker(filepath.Join(dir, MarkerName))
-		if err == nil && marker.SHA256 == cfg.shaHex {
-			// Leftovers of an earlier crashed attempt are ours and dead.
-			_ = removeTempFiles(dir)
+		record, found, err := sqlite.ReadImportRecord(ctx, dbPath)
+		if err != nil {
+			return "", fmt.Errorf("read import record: %w", err)
+		}
+		if env.allSet() && (!found || record.SHA256 != cfg.shaHex) {
+			return "", errors.New("volume already has a database; refusing to import over it (it does not carry this import's sha256)")
+		}
+		if found && emitter != nil {
+			if err := emitImportEvent(ctx, emitter, record.SHA256); err != nil {
+				return "", err
+			}
+			opts.logf("re-emitted runtime event %s for the installed import", ImportEventName)
+		}
+		if env.allSet() {
 			return OutcomeAlreadyImported, nil
 		}
-		return "", errors.New("volume already has a database; refusing to import over it (no matching import marker)")
+		return OutcomeRestart, nil
+	}
+
+	if err := removeLeftovers(dir); err != nil {
+		return "", err
 	}
 	if !env.allSet() {
 		return OutcomeFresh, nil
 	}
-
 	if err := prepareEmptyDir(dir); err != nil {
 		return "", err
 	}
@@ -192,6 +223,16 @@ func Import(ctx context.Context, opts Options) (Outcome, error) {
 		return "", err
 	}
 	return OutcomeImported, nil
+}
+
+func emitImportEvent(ctx context.Context, emitter EventEmitter, shaHex string) error {
+	raw, err := hex.DecodeString(shaHex)
+	if err != nil || len(raw) != sha256.Size {
+		return errors.New("import record holds a malformed sha256")
+	}
+	// Payload is the raw 32-byte digest; on the wire (and in the event
+	// log) it appears as the 64-char hex sha256.
+	return emitter.Emit(ctx, ImportEventName, raw)
 }
 
 func pathExists(path string) (bool, error) {
@@ -207,8 +248,30 @@ func pathExists(path string) (bool, error) {
 
 func isTempName(name string) bool { return strings.HasPrefix(name, tempPrefix) }
 
-// prepareEmptyDir creates dir if missing, refuses any entry that is not this
-// tool's own leftover, then removes the leftovers.
+// removeLeftovers deletes this tool's temp files and the marker. Called only
+// when gateway.db is absent, where neither describes a database. A missing
+// directory has no leftovers.
+func removeLeftovers(dir string) error {
+	if ok, err := pathExists(dir); err != nil || !ok {
+		return err
+	}
+	if err := removeTempFiles(dir); err != nil {
+		return err
+	}
+	if err := os.Remove(filepath.Join(dir, MarkerName)); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("remove stale import marker: %w", err)
+	}
+	return syncDir(dir)
+}
+
+// allowedInEmptyDir: a filesystem's lost+found directory (a fresh ext4
+// volume has one) is not data.
+func allowedInEmptyDir(e os.DirEntry) bool {
+	return e.Name() == "lost+found" && e.IsDir()
+}
+
+// prepareEmptyDir creates dir if missing and refuses any entry other than
+// lost+found. Leftovers were already removed by removeLeftovers.
 func prepareEmptyDir(dir string) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("create database directory: %w", err)
@@ -219,7 +282,7 @@ func prepareEmptyDir(dir string) error {
 	}
 	var foreign []string
 	for _, e := range entries {
-		if isTempName(e.Name()) || e.Name() == MarkerName {
+		if allowedInEmptyDir(e) {
 			continue
 		}
 		foreign = append(foreign, e.Name())
@@ -228,13 +291,7 @@ func prepareEmptyDir(dir string) error {
 		return fmt.Errorf("database directory is not empty (%d unexpected entr%s, e.g. %q); refusing to import",
 			len(foreign), map[bool]string{true: "y", false: "ies"}[len(foreign) == 1], foreign[0])
 	}
-	if err := removeTempFiles(dir); err != nil {
-		return err
-	}
-	if err := os.Remove(filepath.Join(dir, MarkerName)); err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("remove stale import marker: %w", err)
-	}
-	return syncDir(dir)
+	return nil
 }
 
 func removeTempFiles(dir string) error {
@@ -265,21 +322,22 @@ func randomSuffix() (string, error) {
 //
 //  1. decrypt into <dir>/.gateway.db.import-<rand> (0600), fsync
 //  2. env sha pin, immutable integrity / schema / in-flight checks
-//  3. kill-switch lockdown, checkpoint, close (no -wal/-shm left), fsync
-//  4. emit the dstack event (if configured)
-//  5. write + fsync the marker, fsync dir
-//  6. rename temp -> gateway.db, fsync dir
+//  3. lockdown: kill switch, capacity tier 0, and the import record (the
+//     sha, inside the database); checkpoint, close (no -wal/-shm), fsync
+//  4. emit the dstack event
+//  5. write + fsync the informational marker, fsync dir
+//  6. install: re-check that no gateway.db/-wal/-shm exists, then
+//     link(temp, gateway.db) — which fails if gateway.db appeared — unlink
+//     temp, fsync dir
 //
-// A crash anywhere in 1-4 leaves only temp files: the next run removes them
-// and starts over. A crash after 4 but before 5 leaves an event in RTMR3 but
-// no marker: the rerun imports again and emits a second, identical event (the
-// event log then shows the same sha twice, which a verifier accepts). A crash
-// after 5 but before 6 leaves marker + temp and no gateway.db: the marker
-// alone does not count, so the rerun is case (d) again, removes both and
-// redoes the import. A crash after the rename but before the dir fsync either
-// lost the rename (same as before) or kept it (gateway.db + matching marker:
-// case (b), already imported). The event is emitted before the rename so a
-// failed emission can never leave an unmeasured gateway.db in place.
+// Any crash before 6 leaves no gateway.db. Every run that finds no
+// gateway.db removes the temp files and the marker first (whatever the env
+// says), so the rerun starts over; a rerun after a crash past 4 emits a
+// second, identical event, which a verifier accepts. A crash between link
+// and unlink leaves gateway.db (complete, with its import record) plus a
+// second name for it; the next run sees gateway.db, removes the temp name,
+// and decides from the record. The event is emitted before install, so a
+// failed emission never leaves an unmeasured gateway.db in place.
 func importInto(ctx context.Context, opts *Options, dir, dbPath string, cfg validEnv) (retErr error) {
 	suffix, err := randomSuffix()
 	if err != nil {
@@ -327,7 +385,8 @@ func importInto(ctx context.Context, opts *Options, dir, dbPath string, cfg vali
 		return fmt.Errorf("create temp database: %w", err)
 	}
 	header, err := Decrypt(f, body, cfg.key, DecryptOptions{OnHeader: func(h Header) error {
-		if CiphertextSize(h.PlaintextBytes) > uint64(dl.maxBytes) {
+		// Bound the length before any arithmetic on it.
+		if dl.maxBytes <= 0 || h.PlaintextBytes > uint64(dl.maxBytes) || CiphertextSize(h.PlaintextBytes) > uint64(dl.maxBytes) {
 			return fmt.Errorf("header plaintext length %d exceeds the download cap", h.PlaintextBytes)
 		}
 		free, err := freeBytes(dir)
@@ -369,53 +428,71 @@ func importInto(ctx context.Context, opts *Options, dir, dbPath string, cfg vali
 	}
 	opts.logf("schema version %d; stale_held=%d (terminal, not in flight)", report.SchemaVersion, report.StaleHeld)
 	if report.InFlight() {
-		return fmt.Errorf("database has in-flight state; refusing to import (active quota reservations=%d, active concurrency reservations=%d, active settlement holds=%d, unresolved settlement fallback candidates=%d, active wallet session reservations=%d)",
+		return fmt.Errorf("database has in-flight state; refusing to import (active quota reservations=%d, active concurrency reservations=%d, active settlement holds=%d, unresolved settlement fallback candidates=%d, open wallet session reservations=%d, pending wallet session replays=%d)",
 			report.ActiveQuotaReservations, report.ActiveConcurrencyReservations,
 			report.ActiveSettlementHolds, report.UnresolvedFallbackCandidates,
-			report.ActiveWalletSessionReservations)
+			report.OpenWalletSessionReservations, report.PendingWalletSessionReplays)
 	}
 
-	if _, err := sqlite.LockDownImportedDB(ctx, tmpPath, now()); err != nil {
+	importedAt := now().UTC()
+	record := sqlite.ImportRecord{
+		SHA256:         cfg.shaHex,
+		SchemaVersion:  report.SchemaVersion,
+		PlaintextBytes: header.PlaintextBytes,
+		ImportedAt:     importedAt.Format(time.RFC3339),
+	}
+	if _, err := sqlite.LockDownImportedDB(ctx, tmpPath, importedAt, record); err != nil {
 		return fmt.Errorf("staging lockdown: %w", err)
 	}
 	if err := syncFile(tmpPath); err != nil {
 		return err
 	}
-	opts.logf("kill switch locked: all_public_api, demo_only, instant_signup_off")
+	opts.logf("locked: all_public_api, demo_only, instant_signup_off; capacity tier 0")
 
-	if opts.emitter == nil && opts.Env.EventSocket != "" {
-		opts.emitter = NewDstackEmitter(opts.Env.EventSocket)
+	if err := emitImportEvent(ctx, opts.emitter, cfg.shaHex); err != nil {
+		return err
 	}
-	if opts.emitter != nil {
-		// Payload is the raw 32-byte digest; on the wire (and in the
-		// event log) it appears as the 64-char hex sha256.
-		if err := opts.emitter.Emit(ctx, ImportEventName, cfg.sha[:]); err != nil {
-			return err
-		}
-		opts.logf("emitted runtime event %s", ImportEventName)
-	}
+	opts.logf("emitted runtime event %s", ImportEventName)
 
-	marker := Marker{
-		SHA256:         cfg.shaHex,
-		SchemaVersion:  report.SchemaVersion,
-		PlaintextBytes: header.PlaintextBytes,
-		ImportedAt:     now().UTC().Format(time.RFC3339),
-	}
 	markerWritten = true
-	if err := writeMarker(markerPath, marker); err != nil {
+	if err := writeMarker(markerPath, Marker(record)); err != nil {
 		return err
 	}
 	if err := syncDir(dir); err != nil {
 		return err
 	}
-	if err := os.Rename(tmpPath, dbPath); err != nil {
-		return fmt.Errorf("install imported database: %w", err)
+	if err := install(tmpPath, dbPath); err != nil {
+		return err
 	}
-	// Past the rename the import is in place with its marker; a failed
-	// directory fsync is reported but must not delete them.
+	// Installed: the database and its marker stay even if the final
+	// directory fsync fails.
 	markerWritten = false
 	if err := syncDir(dir); err != nil {
 		return fmt.Errorf("fsync database directory after install: %w", err)
+	}
+	return nil
+}
+
+// install puts tmp at dbPath without ever replacing an existing file:
+// link(2) fails with EEXIST if dbPath appeared meanwhile, where rename(2)
+// would silently replace it. A gateway's -wal/-shm without a gateway.db is
+// refused too: they would be replayed into the imported file.
+func install(tmp, dbPath string) error {
+	for _, p := range []string{dbPath, dbPath + "-wal", dbPath + "-shm", dbPath + "-journal"} {
+		if ok, err := pathExists(p); err != nil {
+			return err
+		} else if ok {
+			return fmt.Errorf("install refused: %s appeared during the import", filepath.Base(p))
+		}
+	}
+	if err := os.Link(tmp, dbPath); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return errors.New("install refused: gateway.db appeared during the import")
+		}
+		return fmt.Errorf("install imported database: %w", err)
+	}
+	if err := os.Remove(tmp); err != nil {
+		return fmt.Errorf("remove temp name after install: %w", err)
 	}
 	return nil
 }

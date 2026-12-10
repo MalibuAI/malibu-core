@@ -38,8 +38,8 @@ func runJournalStatus(dir string, stdout, stderr io.Writer) int {
 
 // runExportDB is -export-db <src> -export-out <file>. The key goes to stdout
 // only; errors go to stderr and never contain it.
-func runExportDB(ctx context.Context, src, out string, stdout, stderr io.Writer) int {
-	res, err := dbimport.Export(ctx, src, out, "")
+func runExportDB(ctx context.Context, src, out, tmpDir string, stdout, stderr io.Writer) int {
+	res, err := dbimport.Export(ctx, src, out, tmpDir)
 	if err != nil {
 		fmt.Fprintf(stderr, "export-db: %v\n", err)
 		return exitFailed

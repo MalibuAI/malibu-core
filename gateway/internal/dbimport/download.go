@@ -44,10 +44,14 @@ var blockedPrefixes = func() []netip.Prefix {
 		"198.18.0.0/15",  // benchmarking
 		"224.0.0.0/4",    // multicast
 		"240.0.0.0/4",    // reserved, includes broadcast
+		"192.88.99.0/24", // deprecated 6to4 relay anycast
+		"::/96",          // IPv4-compatible (deprecated): embeds an IPv4 address; includes ::/128
 		"::/128",         // unspecified
 		"::1/128",        // loopback
 		"64:ff9b::/96",   // NAT64: can embed any IPv4 address
 		"64:ff9b:1::/48", // local-use NAT64
+		"100::/64",       // discard-only
+		"2001::/32",      // Teredo: embeds an IPv4 address
 		"2002::/16",      // 6to4: embeds an IPv4 address
 		"fc00::/7",       // ULA (includes fd00:ec2::254 metadata)
 		"fe80::/10",      // link-local

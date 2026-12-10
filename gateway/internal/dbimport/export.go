@@ -29,8 +29,10 @@ type ExportResult struct {
 
 // Export snapshots src (never writing it), encrypts the snapshot under a
 // fresh random key into out (which must not exist), and removes the
-// plaintext snapshot on every return path. tmpDir "" uses the system temp
-// directory; the plaintext lives in a 0700 directory created inside it.
+// plaintext snapshot on every return path. The plaintext lives in a 0700
+// directory created inside tmpDir; "" means src's own directory, which is
+// already as private as the database. A shared temp directory is refused
+// (CheckExportTmpDir).
 func Export(ctx context.Context, src, out, tmpDir string) (ExportResult, error) {
 	if src == "" || out == "" {
 		return ExportResult{}, errors.New("export: -export-db and -export-out are both required")
@@ -45,6 +47,12 @@ func Export(ctx context.Context, src, out, tmpDir string) (ExportResult, error) 
 	}
 	if absSrc == absOut {
 		return ExportResult{}, errors.New("export: output must differ from the source database")
+	}
+	if tmpDir == "" {
+		tmpDir = filepath.Dir(absSrc)
+	}
+	if err := CheckExportTmpDir(tmpDir); err != nil {
+		return ExportResult{}, err
 	}
 	work, err := os.MkdirTemp(tmpDir, "malibu-db-export-")
 	if err != nil {
@@ -138,4 +146,42 @@ func (c ctxReader) Read(p []byte) (int, error) {
 		return 0, err
 	}
 	return c.r.Read(p)
+}
+
+// sharedTmpDirs are the well-known world-shared temp directories.
+var sharedTmpDirs = []string{"/tmp", "/var/tmp", "/dev/shm", "/private/tmp", "/private/var/tmp"}
+
+// CheckExportTmpDir refuses a directory other users can write into (the
+// plaintext snapshot would sit in a shared namespace): the system temp
+// directory, the well-known shared ones, and any world-writable directory.
+func CheckExportTmpDir(dir string) error {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return err
+	}
+	resolved, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return fmt.Errorf("export: temp dir: %w", err)
+	}
+	info, err := os.Stat(resolved)
+	if err != nil {
+		return fmt.Errorf("export: temp dir: %w", err)
+	}
+	if !info.IsDir() {
+		return errors.New("export: temp dir is not a directory")
+	}
+	candidates := append([]string{os.TempDir()}, sharedTmpDirs...)
+	for _, c := range candidates {
+		cr, err := filepath.EvalSymlinks(c)
+		if err != nil {
+			continue
+		}
+		if filepath.Clean(cr) == filepath.Clean(resolved) {
+			return fmt.Errorf("export: refusing shared temp directory %s for the plaintext snapshot; use -export-tmp with a private directory", dir)
+		}
+	}
+	if info.Mode().Perm()&0o002 != 0 {
+		return fmt.Errorf("export: refusing world-writable temp directory %s for the plaintext snapshot", dir)
+	}
+	return nil
 }

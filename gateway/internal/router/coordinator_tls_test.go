@@ -1,6 +1,7 @@
 package router
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -115,7 +116,9 @@ func TestFlopProofWorkerPresentsCoordinatorClientCertificate(t *testing.T) {
 		c.Coordinator.ClientCertPEM = cert.CertBase64()
 		c.Coordinator.ClientKeyPEM = cert.KeyBase64()
 	})
-	s.coordinatorTLS.RootCAs = testcerts.ServerPool(srv)
+	// The billing transport holds its own copy of the TLS config; trust the
+	// test server there before the first request.
+	s.coordinatorBillingTransport.(*http.Transport).TLSClientConfig.RootCAs = testcerts.ServerPool(srv)
 	s.routerBackend.enqueueFlopProof(flopProofSubmission{
 		submitURL: srv.URL + "/internal/flop/routed-execution",
 		bearer:    "service-token",
@@ -170,7 +173,15 @@ func TestNewUsesTheParsedCoordinatorTLSConfig(t *testing.T) {
 	t.Cleanup(func() { _ = store.Close() })
 	s := New(cfg, store, fakeOAuth{}, WithNow(fixedNow), WithCoordinatorTLSConfig(parsed))
 	tr, ok := s.coordinatorBillingTransport.(*http.Transport)
-	if !ok || tr.TLSClientConfig != parsed {
-		t.Fatal("routed-billing transport does not use the TLS config handed to New")
+	if !ok || tr.TLSClientConfig == nil {
+		t.Fatal("routed-billing transport has no TLS config")
+	}
+	// A per-transport copy (net/http writes NextProtos into it) of the config
+	// handed to New: same certificate, not the same struct.
+	if tr.TLSClientConfig == parsed {
+		t.Fatal("routed-billing transport shares the TLS config struct handed to New")
+	}
+	if len(tr.TLSClientConfig.Certificates) != 1 || !bytes.Equal(tr.TLSClientConfig.Certificates[0].Certificate[0], parsed.Certificates[0].Certificate[0]) {
+		t.Fatal("routed-billing transport does not carry the certificate handed to New")
 	}
 }

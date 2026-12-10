@@ -40,7 +40,9 @@ func (s *Server) applyCoordinatorClientCert() {
 	}
 	s.coordinatorTLS = tlsCfg
 	tr := cloneTransportWithHeaderTimeout(0)
-	tr.TLSClientConfig = tlsCfg
+	// A copy per transport: net/http (HTTP/2 setup) writes NextProtos into
+	// the transport's TLS config, so it must not be shared.
+	tr.TLSClientConfig = tlsCfg.Clone()
 	s.coordinatorBillingTransport = tr
 	if s.routerBackend != nil && s.routerBackend.billingClient != nil {
 		cloned := *s.routerBackend.billingClient

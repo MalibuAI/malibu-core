@@ -373,7 +373,8 @@ func newCoordinatorClient(cfg config.Config) (*http.Client, error) {
 func newCoordinatorClientTLS(cfg config.Config, tlsCfg *tls.Config) *http.Client {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	if tlsCfg != nil {
-		transport.TLSClientConfig = tlsCfg
+		// A copy per transport: net/http writes NextProtos into it.
+		transport.TLSClientConfig = tlsCfg.Clone()
 	}
 	transport.ResponseHeaderTimeout = cfg.CoordinatorHeaderTimeout()
 	connect := cfg.CoordinatorConnectTimeout()

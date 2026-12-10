@@ -174,10 +174,12 @@ type Record struct {
 	RoutedFunding            string `json:"routed_funding,omitempty"`
 	RoutedDay                string `json:"routed_day,omitempty"`
 	RoutedCachedPromptTokens int64  `json:"routed_cached_prompt_tokens,omitempty"`
-	// RoutedPromptCacheHitRatePerMtok is the admit response's cache-hit rate;
-	// zero (or absent, in records written before it existed) means the
-	// coordinator gave no cache discount, and the redriven close then sends
-	// no cached_prompt_tokens (routedCloseCachedTokens).
+	// RoutedPromptCacheHitRatePerMtok is the admit response's cache-hit rate.
+	// Zero means the coordinator returned no rate (a build that predates the
+	// field), or the record was written before this field existed; either way
+	// the redriven close sends no cached_prompt_tokens
+	// (routedCloseCachedTokens), and the coordinator bills those prompt
+	// tokens at the full prompt rate.
 	RoutedPromptCacheHitRatePerMtok int64  `json:"routed_prompt_cache_hit_rate_per_mtok,omitempty"`
 	RoutedUseBound                  bool   `json:"routed_use_bound,omitempty"`
 	RoutedSettleReason              string `json:"routed_settle_reason,omitempty"`

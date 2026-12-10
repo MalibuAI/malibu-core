@@ -3,7 +3,8 @@ name: PR Reviewer
 # Runs from the default branch (main) when PR Review Request completes, or by hand for one pull request.
 # PR Review Request comes from the pull request, so nothing from it is trusted:
 # - verify finds the open pull request whose head is the run's head SHA (set by GitHub) and decides whether to review it
-# - review runs the OpenCode reviewer on the trusted main checkout with PR metadata and diff fetched from the GitHub API
+# - review runs scripts/ci/pr_review.py (one model call, stdlib Python) on the trusted main checkout with PR metadata
+#   and diff fetched from the GitHub API
 # - label keeps "reviewer: ready" in line with the pr-reviewer commit status
 # Pull request code is never checked out or executed.
 #
@@ -19,6 +20,10 @@ on:
       pr:
         description: Pull request number to review again (same checks as an automatic review)
         required: true
+        type: string
+      model:
+        description: Optional model id for this review only (overrides the PR_REVIEWER_MODELS variable)
+        required: false
         type: string
 
 permissions: {}
@@ -120,7 +125,7 @@ jobs:
     needs: verify
     if: needs.verify.outputs.review == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 28
+    timeout-minutes: 12
     concurrency:
       group: pr-reviewer-${{ needs.verify.outputs.number }}
       cancel-in-progress: true
@@ -157,21 +162,6 @@ jobs:
         with:
           ref: main
           persist-credentials: false
-
-      - name: Install opencode
-        run: |
-          set -euo pipefail
-          OPENCODE_VERSION="1.19.4"
-          OPENCODE_ARCHIVE="opencode-linux-x64.tar.gz"
-          OPENCODE_SHA256="849bd6b3d959a1d2ef200ed1634a51c79a45ca236aa26665d75debd694805cce"
-          curl -fsSL "https://github.com/anomalyco/opencode/releases/download/v${OPENCODE_VERSION}/${OPENCODE_ARCHIVE}" \
-            -o "$RUNNER_TEMP/${OPENCODE_ARCHIVE}"
-          echo "${OPENCODE_SHA256}  $RUNNER_TEMP/${OPENCODE_ARCHIVE}" | sha256sum -c -
-          mkdir -p "$HOME/.opencode/bin"
-          tar -xzf "$RUNNER_TEMP/${OPENCODE_ARCHIVE}" -C "$HOME/.opencode/bin"
-          chmod 755 "$HOME/.opencode/bin/opencode"
-          test -x "$HOME/.opencode/bin/opencode"
-          echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"
 
       - name: Prepare pull request context
         env:
@@ -214,115 +204,14 @@ jobs:
       - name: Run pull request reviewer
         env:
           MALIBU_API_KEY: ${{ secrets.MALIBU_API_KEY }}
-          REVIEWER_MODELS: ${{ vars.PR_REVIEWER_MODELS || vars.PR_REVIEWER_MODEL || 'malibu/deepseek/deepseek-v4.1-flash,malibu/z-ai/glm-5.3,malibu/anthropic/claude-sonnet-5.5' }}
-          OPENCODE_PERMISSION: '{"*":"deny","read":{"*":"allow",".git":"deny",".git/**":"deny","*.env":"deny","*.env.*":"deny","**/.env":"deny","**/.env.*":"deny"},"glob":"allow","grep":"allow","mark-pr-ready":"allow","external_directory":"deny"}'
-        run: |
-          set -euo pipefail
-          if [[ -z "${MALIBU_API_KEY:-}" ]]; then
-            echo "::error::MALIBU_API_KEY secret is not configured."
-            exit 1
-          fi
-
-          IFS=',' read -r -a raw_models <<< "$REVIEWER_MODELS"
-          models=()
-          for raw in "${raw_models[@]}"; do
-            m="$(printf '%s' "$raw" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
-            if [[ -z "$m" ]]; then
-              continue
-            fi
-            if ! [[ "$m" =~ ^[a-zA-Z0-9][a-zA-Z0-9._:/-]*$ ]]; then
-              echo "::error::Invalid PR_REVIEWER_MODELS entry: $m"
-              exit 1
-            fi
-            models+=("$m")
-          done
-          if [[ "${#models[@]}" -eq 0 ]]; then
-            echo "::error::PR_REVIEWER_MODELS resolved to an empty list."
-            exit 1
-          fi
-
-          EVENTS_FILE="$RUNNER_TEMP/pr-reviewer-events.jsonl"
-          RESPONSE_FILE="$RUNNER_TEMP/pr-reviewer-response.md"
-          PROMPT_FILE="$RUNNER_TEMP/pr-reviewer-prompt.txt"
-          export PR_REVIEW_READY_FILE="$RUNNER_TEMP/pr-reviewer-ready"
-
-          cat <<'EOF' > "$PROMPT_FILE"
-          Review this pull request using the trusted reviewer instructions. Start with `.pr-review/pull-request.json`, `.pr-review/diff.patch`, and `AGENTS.md`. Read relevant `docs/adrs/`, `golden/`, `specs/`, and nearby default-branch files when relevant to the changed files. Use only the read, glob, grep, and mark-pr-ready tools. Return only the final review comment in the agent's required output format. Never include progress narration or passed-check summaries.
-          EOF
-
-          # Bounded per-attempt timeouts (with 30s SIGKILL backstop) fit well inside timeout-minutes (28m):
-          # attempts 1 and 2 get 300s (5m) each, and attempt 3+ gets 360s (6m), so a stalling model fails over promptly.
-          succeeded=false
-          attempt_idx=0
-          for model in "${models[@]}"; do
-            attempt_idx=$((attempt_idx + 1))
-            if (( attempt_idx <= 2 )); then
-              attempt_timeout=300
-            else
-              attempt_timeout=360
-            fi
-            rm -f "$PR_REVIEW_READY_FILE" "$EVENTS_FILE" "$RESPONSE_FILE"
-            echo "::notice::Attempting PR review with model $model (attempt=${attempt_idx} timeout=${attempt_timeout}s)"
-            attempt_start=$SECONDS
-            attempt_rc=0
-            timeout --kill-after=30s "${attempt_timeout}s" opencode run --agent pr-reviewer -m "$model" --format json < "$PROMPT_FILE" | tee "$EVENTS_FILE" || attempt_rc=$?
-            elapsed=$((SECONDS - attempt_start))
-            if (( attempt_rc == 0 )); then
-              jq_rc=0
-              jq -ers 'map(select(.type == "text") | .part.text) | last | select(type == "string" and test("\\S"))' "$EVENTS_FILE" > "$RESPONSE_FILE" || jq_rc=$?
-              if (( jq_rc == 0 )) && [[ -s "$RESPONSE_FILE" ]]; then
-                succeeded=true
-                echo "::notice::PR review succeeded with model $model (attempt=${attempt_idx} elapsed=${elapsed}s)"
-                break
-              fi
-              attempt_rc=${jq_rc:-1}
-              if (( attempt_rc == 0 )); then
-                attempt_rc=1
-              fi
-            fi
-            echo "::warning::attempt=${attempt_idx} model=${model} rc=${attempt_rc} elapsed=${elapsed}s"
-            continue
-          done
-
-          if [[ "$succeeded" != true ]]; then
-            echo "Pull request reviewer did not produce a final response across all configured models." >&2
-            exit 1
-          fi
+          PR_REVIEWER_MODELS: ${{ vars.PR_REVIEWER_MODELS || vars.PR_REVIEWER_MODEL || 'deepseek/deepseek-v4.1-flash' }}
+          PR_REVIEWER_MODEL_OVERRIDE: ${{ inputs.model }}
+        run: python3 scripts/ci/pr_review.py review --out "$RUNNER_TEMP/pr-review-result.json"
 
       - name: Post review
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          RESPONSE_FILE="$RUNNER_TEMP/pr-reviewer-response.md"
-          COMMENT_FILE="$RUNNER_TEMP/pr-reviewer-comment.md"
-          ready=false
-          if [[ -f "$RUNNER_TEMP/pr-reviewer-ready" ]] && ! grep -qiE '^##[[:space:]]+Action items' "$RESPONSE_FILE"; then
-            ready=true
-          fi
-
-          head="$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq '.head.sha')"
-          {
-            if [[ "$head" != "$RUN_HEAD_SHA" ]]; then
-              printf '> [!NOTE]\n> Stale: this reviews %s, but the pull request head is now %s.\n\n' "$RUN_HEAD_SHA" "$head"
-            fi
-            # Drop anything in the response that looks like our marker; the real one is the last line.
-            grep -viE '<!--[[:space:]]*pr-reviewer' "$RESPONSE_FILE" || true
-            printf '\n<!-- pr-reviewer sha=%s ready=%s -->\n' "$RUN_HEAD_SHA" "$ready"
-          } > "$COMMENT_FILE"
-
-          comment_url="$(gh pr comment "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --body-file "$COMMENT_FILE")"
-          if [[ "$ready" == true && "$head" == "$RUN_HEAD_SHA" ]]; then
-            gh pr edit "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --add-label "$READY_LABEL"
-          fi
-
-          if [[ "$ready" == true ]]; then
-            state=success description="PR #$PR_NUMBER: no actionable items"
-          else
-            state=failure description="PR #$PR_NUMBER: review found actionable items"
-          fi
-          gh api "repos/$GITHUB_REPOSITORY/statuses/$RUN_HEAD_SHA" -f state="$state" -f context=pr-reviewer \
-            -f description="$description" -f target_url="$comment_url" > /dev/null
+        run: python3 scripts/ci/pr_review.py post --result "$RUNNER_TEMP/pr-review-result.json"
 
       - name: Mark review errored
         if: failure() || cancelled()

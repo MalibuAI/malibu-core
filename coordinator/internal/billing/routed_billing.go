@@ -393,34 +393,14 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 
 		chosenFunding := in.Funding
 		if chosenFunding == RoutedFundingAuto {
-			granted, spent, held, err := allowanceBalance(ctx, conn, in.AccountID, day)
-			if err != nil {
-				return err
-			}
-			overage, err := allowanceOverage(ctx, conn, in.AccountID)
-			if err != nil {
-				return err
-			}
-			var prepaidKnown int
-			if err := conn.QueryRowContext(ctx, `
-SELECT EXISTS(SELECT 1 FROM prepaid_balances WHERE account_id = ?1)
-    OR EXISTS(SELECT 1 FROM promo_credit_balances WHERE account_id = ?1)
-    OR EXISTS(SELECT 1 FROM account_wallet_links WHERE account_id = ?1)`, in.AccountID).Scan(&prepaidKnown); err != nil {
-				return fmt.Errorf("routed billing: prepaid lookup: %w", err)
-			}
+			chosenFunding, err = selectAutoFundingTx(ctx, conn, in.AccountID, day, boundCredits)
 			switch {
-			case granted > 0 && remainingAllowance(granted, spent, held) > 0 && remainingAllowance(granted, spent, held) >= boundCredits:
-				chosenFunding = RoutedFundingAllowance
-			case granted > 0:
-				if !overage || prepaidKnown == 0 {
-					return ErrRoutedAllowanceExhausted
-				}
-				chosenFunding = RoutedFundingPrepaid
-			default:
-				if prepaidKnown == 0 {
-					return ErrRoutedBillingUnsupported
-				}
-				chosenFunding = RoutedFundingPrepaid
+			case errors.Is(err, errAutoAllowanceExhausted):
+				return ErrRoutedAllowanceExhausted
+			case errors.Is(err, errAutoBillingUnsupported):
+				return ErrRoutedBillingUnsupported
+			case err != nil:
+				return err
 			}
 		}
 
@@ -461,14 +441,11 @@ SELECT EXISTS(SELECT 1 FROM prepaid_balances WHERE account_id = ?1)
 
 		switch chosenFunding {
 		case RoutedFundingPrepaid:
-			var prepaidKnown int
-			if err := conn.QueryRowContext(ctx, `
-SELECT EXISTS(SELECT 1 FROM prepaid_balances WHERE account_id = ?1)
-    OR EXISTS(SELECT 1 FROM promo_credit_balances WHERE account_id = ?1)
-    OR EXISTS(SELECT 1 FROM account_wallet_links WHERE account_id = ?1)`, in.AccountID).Scan(&prepaidKnown); err != nil {
-				return fmt.Errorf("routed billing: prepaid lookup: %w", err)
+			prepaidKnown, err := prepaidKnownTx(ctx, conn, in.AccountID)
+			if err != nil {
+				return err
 			}
-			if prepaidKnown == 0 {
+			if !prepaidKnown {
 				return ErrRoutedBillingUnsupported
 			}
 			bal, err := prepaidBalance(ctx, conn, in.AccountID)

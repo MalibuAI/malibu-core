@@ -139,3 +139,134 @@ func TestGoldenPriority3_RoutedBillingAdmitCloseAndBalanceDeduction(t *testing.T
 		t.Fatalf("post-close balance status=%d body=%s, want held=0.000000 available=%s", status, string(body), wantAvail)
 	}
 }
+
+// integrationMediaImageModel is priced in the harness billing.media_rate_card.
+const integrationMediaImageModel = "integration/media-image"
+
+// TestGoldenPriority3_MediaBillingAdmitCloseRefundAndLineItems exercises the
+// SPEC-005 §2.1e media lane against real coordinator + gateway binaries:
+//  1. POST /internal/media-billing/admit holds n x per-image price.
+//  2. GET /v1/balance through the gateway shows the hold.
+//  3. POST /internal/media-billing/close (succeeded, fewer images delivered)
+//     charges only the delivered images and refunds the rest.
+//  4. A second job closed as failed is refunded in full.
+//  5. GET /internal/media-billing/charges lists both line items.
+func TestGoldenPriority3_MediaBillingAdmitCloseRefundAndLineItems(t *testing.T) {
+	s := newScenario(t, scenarioOpts{seedAccount: true, settlementReceiptProvider: true, settlementEnforceMode: true})
+	defer s.shutdown()
+
+	status, _, body := s.jsonRequest(http.MethodPost, "/v1/balance/account", nil, "")
+	var created struct {
+		APIKey    string `json:"api_key"`
+		AccountID string `json:"account_id"`
+	}
+	if status != http.StatusCreated || json.Unmarshal(body, &created) != nil {
+		t.Fatalf("create prepaid account status=%d body=%s", status, string(body))
+	}
+	coord := s.openCoordDB()
+	defer coord.Close()
+	for attempt := 0; ; attempt++ {
+		_, err := coord.Exec(`INSERT INTO prepaid_balances (account_id, paid_credits) VALUES (?, 5000000)`, created.AccountID)
+		if err == nil {
+			break
+		}
+		if attempt == 40 || !strings.Contains(err.Error(), "locked") {
+			t.Fatalf("seed prepaid_balances: %v", err)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	post := func(path, payload string) (int, []byte) {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodPost, s.coordProvURL+path, bytes.NewBufferString(payload))
+		if err != nil {
+			t.Fatalf("new request %s: %v", path, err)
+		}
+		req.Header.Set("Authorization", "Bearer "+s.serviceToken)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST %s: %v", path, err)
+		}
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, raw
+	}
+	balance := func() map[string]any {
+		t.Helper()
+		status, _, body := s.jsonRequest(http.MethodGet, "/v1/balance", map[string]string{"Authorization": "Bearer " + created.APIKey}, "")
+		var bal map[string]any
+		if status != http.StatusOK || json.Unmarshal(body, &bal) != nil {
+			t.Fatalf("GET /v1/balance status=%d body=%s", status, string(body))
+		}
+		return bal
+	}
+	type hold struct {
+		HoldID       string `json:"hold_id"`
+		BoundCredits int64  `json:"bound_credits"`
+		Funding      string `json:"funding"`
+	}
+	admit := func(requestID string, n int) hold {
+		t.Helper()
+		code, raw := post("/internal/media-billing/admit", fmt.Sprintf(`{"account_id":%q,"request_id":%q,"model":%q,"kind":"image","size":"1024x1024","quality":"standard","units":%d,"funding":"prepaid"}`,
+			created.AccountID, requestID, integrationMediaImageModel, n))
+		var h hold
+		if code != http.StatusOK || json.Unmarshal(raw, &h) != nil || h.HoldID == "" {
+			t.Fatalf("media admit status=%d body=%s", code, string(raw))
+		}
+		return h
+	}
+
+	// 1-2. Four images at 40000 credits hold 160000.
+	h := admit("00000000-0000-4000-8000-000000009401", 4)
+	if h.BoundCredits != 160_000 || h.Funding != "prepaid" {
+		t.Fatalf("media hold = %+v", h)
+	}
+	if bal := balance(); bal["held"] != "0.160000" {
+		t.Fatalf("balance during media job = %v, want held 0.160000", bal)
+	}
+
+	// 3. Two of four images delivered.
+	code, raw := post("/internal/media-billing/close", fmt.Sprintf(`{"hold_id":%q,"outcome":"succeeded","delivered_units":2}`, h.HoldID))
+	var charge struct {
+		GrossCredits    int64 `json:"gross_credits"`
+		RefundedCredits int64 `json:"refunded_credits"`
+		ProviderCredits int64 `json:"provider_credits"`
+	}
+	if code != http.StatusOK || json.Unmarshal(raw, &charge) != nil || charge.GrossCredits != 80_000 || charge.RefundedCredits != 80_000 || charge.ProviderCredits != 0 {
+		t.Fatalf("media close status=%d body=%s", code, string(raw))
+	}
+
+	// 4. A failed job is refunded in full.
+	h2 := admit("00000000-0000-4000-8000-000000009402", 1)
+	code, raw = post("/internal/media-billing/close", fmt.Sprintf(`{"hold_id":%q,"outcome":"failed","delivered_units":1}`, h2.HoldID))
+	if code != http.StatusOK || !strings.Contains(string(raw), `"gross_credits":0`) {
+		t.Fatalf("media refund status=%d body=%s", code, string(raw))
+	}
+	if bal := balance(); bal["held"] != "0.000000" || bal["available"] != "4.920000" {
+		t.Fatalf("balance after media jobs = %v, want held 0.000000 available 4.920000", bal)
+	}
+
+	// 5. Line items, newest first.
+	req, err := http.NewRequest(http.MethodGet, s.coordProvURL+"/internal/media-billing/charges?account_id="+created.AccountID, nil)
+	if err != nil {
+		t.Fatalf("new charges request: %v", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+s.serviceToken)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET charges: %v", err)
+	}
+	defer resp.Body.Close()
+	var list struct {
+		Data []struct {
+			Outcome      string `json:"outcome"`
+			GrossCredits int64  `json:"gross_credits"`
+		} `json:"data"`
+	}
+	listRaw, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK || json.Unmarshal(listRaw, &list) != nil || len(list.Data) != 2 ||
+		list.Data[0].Outcome != "failed" || list.Data[1].Outcome != "succeeded" || list.Data[1].GrossCredits != 80_000 {
+		t.Fatalf("media charges status=%d body=%s", resp.StatusCode, string(listRaw))
+	}
+}

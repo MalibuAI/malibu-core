@@ -1,7 +1,10 @@
 package billing
 
 import (
+	"errors"
 	"testing"
+
+	"github.com/augstar/macprovider-coordinator/internal/config"
 )
 
 // FuzzGoldenBillingSettlementFormula fuzzes billing credit calculation, model
@@ -41,6 +44,59 @@ func FuzzGoldenBillingSettlementFormula(f *testing.F) {
 				t.Fatalf("credit conservation violated: provider(%d)+operator(%d) != gross(%d)",
 					res.ProviderCredits, res.OperatorCredits, res.GrossCredits)
 			}
+		}
+	})
+}
+
+// FuzzGoldenBillingSettlementMediaPricing proves the SPEC-005 §2.1e media
+// arithmetic: an admitted price is exactly the table row, the bound is
+// units x price, and a close never bills more than the hold or a
+// non-succeeded job anything, with billed + refunded = bound.
+func FuzzGoldenBillingSettlementMediaPricing(f *testing.F) {
+	f.Add("image", "img", "1024x1024", "hd", int64(4), int64(40), "succeeded", int64(2))
+	f.Add("image", "IMG ", "1024X1024", "HD", int64(16), int64(1<<40), "succeeded", int64(99))
+	f.Add("video", "vid", "720p", "", int64(3600), int64(1<<40), "succeeded", int64(-5))
+	f.Add("video", "vid", "720p", "", int64(61), int64(8), "failed", int64(61))
+	f.Add("image", "'; DROP TABLE media_holds;--", "", "", int64(-1), int64(0), "timed_out", int64(1<<62))
+	f.Add("audio", "img", "1024x1024", "hd", int64(1), int64(1), "cancelled", int64(1))
+
+	f.Fuzz(func(t *testing.T, kind, model, size, quality string, units, unitPrice int64, outcome string, delivered int64) {
+		if unitPrice <= 0 || unitPrice > config.MaxMediaUnitCredits {
+			unitPrice = 1
+		}
+		card := config.MediaRateCard{
+			"img": {Kind: config.MediaKindImage, Images: []config.MediaImageRate{{Size: "1024x1024", Quality: "hd", CreditsPerImage: unitPrice}}},
+			"vid": {Kind: config.MediaKindVideo, Videos: []config.MediaVideoRate{{Resolution: "720p", MaxDurationSeconds: config.MaxMediaVideoSeconds, CreditsPerSecond: unitPrice}}},
+		}
+		if err := card.Validate(); err != nil {
+			t.Fatalf("seed card invalid: %v", err)
+		}
+		price, err := ResolveMediaPrice(card, kind, model, size, quality, units)
+		if err != nil {
+			if !errors.Is(err, ErrMediaInvalid) && !errors.Is(err, ErrMediaUnpriced) {
+				t.Fatalf("unexpected error class: %v", err)
+			}
+			return
+		}
+		if price.UnitCredits != unitPrice || units <= 0 {
+			t.Fatalf("resolved %+v for units=%d price=%d", price, units, unitPrice)
+		}
+		bound, err := mediaCredits(units, price.UnitCredits)
+		if err != nil || bound <= 0 || bound/units != price.UnitCredits {
+			t.Fatalf("bound = %d, %v", bound, err)
+		}
+		billed, gross, refunded, err := mediaSettlement(outcome, delivered, units, price.UnitCredits, bound)
+		if err != nil {
+			t.Fatalf("mediaSettlement: %v", err)
+		}
+		if billed < 0 || billed > units || gross < 0 || gross > bound || refunded < 0 || gross+refunded != bound || gross != billed*price.UnitCredits {
+			t.Fatalf("settlement billed=%d gross=%d refunded=%d bound=%d", billed, gross, refunded, bound)
+		}
+		if outcome != MediaOutcomeSucceeded && gross != 0 {
+			t.Fatalf("outcome %q billed %d", outcome, gross)
+		}
+		if _, _, _, err := mediaSettlement(outcome, delivered, units, price.UnitCredits, bound+1); err == nil {
+			t.Fatal("mismatched bound accepted")
 		}
 	})
 }

@@ -814,6 +814,17 @@ func (s *scenario) writeCoordinatorYAML(buyerPort, provPort int, stickyEnabled b
 		// Pinning is correct anyway: any operator using endpoint_url in
 		// production has the provider in their providers: list.
 		"providers": providers,
+		// SPEC-005 §2.1e media generation prices for the media billing E2E.
+		"billing": map[string]any{
+			"media_rate_card": map[string]any{
+				integrationMediaImageModel: map[string]any{
+					"kind": "image",
+					"images": []map[string]any{
+						{"size": "1024x1024", "quality": "standard", "credits_per_image": 40000},
+					},
+				},
+			},
+		},
 	}
 	if settlementCatalog.autotuneCatalogPath != "" {
 		cfg["autotune"] = map[string]any{

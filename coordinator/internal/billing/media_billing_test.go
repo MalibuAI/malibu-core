@@ -1,0 +1,570 @@
+package billing
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/augstar/macprovider-coordinator/internal/config"
+	"github.com/augstar/macprovider-coordinator/internal/requestlog"
+)
+
+var mediaTestNow = time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+
+func testMediaRateCard() config.MediaRateCard {
+	return config.MediaRateCard{
+		"img-model": {Kind: config.MediaKindImage, Images: []config.MediaImageRate{
+			{Size: "1024x1024", Quality: "standard", CreditsPerImage: 40},
+			{Size: "1024x1024", Quality: "hd", CreditsPerImage: 80},
+		}},
+		"vid-model": {Kind: config.MediaKindVideo, Videos: []config.MediaVideoRate{
+			{Resolution: "1280x720", MaxDurationSeconds: 10, CreditsPerSecond: 12},
+			{Resolution: "1280x720", MaxDurationSeconds: 60, CreditsPerSecond: 11},
+		}},
+	}
+}
+
+func openMediaTestStore(t *testing.T) *Store {
+	t.Helper()
+	store := openTestBillingStore(t)
+	if err := testMediaRateCard().Validate(); err != nil {
+		t.Fatalf("test media rate card: %v", err)
+	}
+	store.SetMediaRateCard(testMediaRateCard())
+	return store
+}
+
+func admitImage(t *testing.T, store *Store, account, req string, n int64) MediaHold {
+	t.Helper()
+	h, err := store.AdmitMediaHold(context.Background(), MediaHoldAdmission{
+		AccountID: account, RequestID: req, Model: "img-model", Kind: "image",
+		Size: "1024x1024", Quality: "standard", Units: n, Funding: RoutedFundingPrepaid, Now: mediaTestNow,
+	})
+	if err != nil {
+		t.Fatalf("AdmitMediaHold(%s): %v", req, err)
+	}
+	return h
+}
+
+func mustBalance(t *testing.T, store *Store, account string) PrepaidBalance {
+	t.Helper()
+	b, err := store.PrepaidBalanceFor(context.Background(), account)
+	if err != nil {
+		t.Fatalf("PrepaidBalanceFor: %v", err)
+	}
+	return b
+}
+
+func TestMediaBillingPrepaidHoldPartialSuccessChargesDeliveredUnits(t *testing.T) {
+	store := openMediaTestStore(t)
+	ctx := context.Background()
+	seedPrepaidAccount(t, store, "acct-m", 500)
+
+	var floorBefore int64
+	_ = store.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(contract), 0) FROM billing_compat_floor`).Scan(&floorBefore)
+	if floorBefore >= billingCompatContractMediaBilling {
+		t.Fatalf("compat floor %d before any media hold", floorBefore)
+	}
+
+	h := admitImage(t, store, "acct-m", "img-1", 4)
+	if h.BoundCredits != 160 || h.UnitCredits != 40 || h.Funding != RoutedFundingPrepaid || h.Status != "active" {
+		t.Fatalf("hold = %+v", h)
+	}
+	if b := mustBalance(t, store, "acct-m"); b.HeldCredits != 160 || b.Available() != 340 {
+		t.Fatalf("balance after admit = %+v (available %d)", b, b.Available())
+	}
+	var floor int64
+	if err := store.db.QueryRowContext(ctx, `SELECT contract FROM billing_compat_floor WHERE id = 1`).Scan(&floor); err != nil || floor != billingCompatContractMediaBilling {
+		t.Fatalf("compat floor after media hold = %d, %v", floor, err)
+	}
+
+	// Two of four images delivered; delivered count above the hold is clamped.
+	c, err := store.CloseMediaHold(ctx, MediaCloseInput{HoldID: h.HoldID, Outcome: MediaOutcomeSucceeded, DeliveredUnits: 2, Now: mediaTestNow})
+	if err != nil {
+		t.Fatalf("CloseMediaHold: %v", err)
+	}
+	if c.BilledUnits != 2 || c.GrossCredits != 80 || c.RefundedCredits != 80 || c.OperatorCredits != 80 || c.ProviderCredits != 0 {
+		t.Fatalf("charge = %+v", c)
+	}
+	if b := mustBalance(t, store, "acct-m"); b.HeldCredits != 0 || b.SpentCredits != 80 || b.Available() != 420 {
+		t.Fatalf("balance after close = %+v", b)
+	}
+
+	// Idempotent: the same close again returns the stored line item.
+	again, err := store.CloseMediaHold(ctx, MediaCloseInput{HoldID: h.HoldID, Outcome: MediaOutcomeSucceeded, DeliveredUnits: 2, Now: mediaTestNow})
+	if err != nil || again != c {
+		t.Fatalf("second close = %+v, %v; want %+v", again, err, c)
+	}
+	// Re-admitting a closed job is refused: a re-run must not reuse the
+	// stored charge and deliver a second result free.
+	if _, err := store.AdmitMediaHold(ctx, MediaHoldAdmission{
+		AccountID: "acct-m", RequestID: "img-1", Model: "img-model", Kind: "image",
+		Size: "1024x1024", Quality: "standard", Units: 4, Funding: RoutedFundingPrepaid, Now: mediaTestNow,
+	}); !errors.Is(err, ErrMediaHoldSettled) {
+		t.Fatalf("re-admit closed job: %v", err)
+	}
+	// A different outcome or unit count never looks like success.
+	if _, err := store.CloseMediaHold(ctx, MediaCloseInput{HoldID: h.HoldID, Outcome: MediaOutcomeFailed, Now: mediaTestNow}); !errors.Is(err, ErrMediaHoldSettled) {
+		t.Fatalf("close with another outcome: %v", err)
+	}
+	if _, err := store.CloseMediaHold(ctx, MediaCloseInput{HoldID: h.HoldID, Outcome: MediaOutcomeSucceeded, DeliveredUnits: 3, Now: mediaTestNow}); !errors.Is(err, ErrMediaHoldSettled) {
+		t.Fatalf("close with other units: %v", err)
+	}
+	if h.ReapAfter != mediaTestNow.Add(MediaHoldReapAge).Format(time.RFC3339Nano) || h.RateCardSHA256 != testMediaRateCard().Digest() || len(h.RateCardSHA256) != 64 {
+		t.Fatalf("hold reap_after/digest = %q/%q", h.ReapAfter, h.RateCardSHA256)
+	}
+
+	h2 := admitImage(t, store, "acct-m", "img-2", 1)
+	c2, err := store.CloseMediaHold(ctx, MediaCloseInput{HoldID: h2.HoldID, Outcome: MediaOutcomeSucceeded, DeliveredUnits: 99, Now: mediaTestNow})
+	if err != nil || c2.BilledUnits != 1 || c2.GrossCredits != 40 {
+		t.Fatalf("clamped close = %+v, %v", c2, err)
+	}
+}
+
+func TestMediaBillingFailureCancelTimeoutRefundEverything(t *testing.T) {
+	for _, outcome := range []string{MediaOutcomeFailed, MediaOutcomeCancelled, MediaOutcomeTimedOut} {
+		t.Run(outcome, func(t *testing.T) {
+			store := openMediaTestStore(t)
+			seedPrepaidAccount(t, store, "acct-r", 200)
+			h := admitImage(t, store, "acct-r", "img-r", 2)
+			// Delivered units never bill on a non-succeeded outcome.
+			c, err := store.CloseMediaHold(context.Background(), MediaCloseInput{HoldID: h.HoldID, Outcome: outcome, DeliveredUnits: 2, Now: mediaTestNow})
+			if err != nil {
+				t.Fatalf("CloseMediaHold: %v", err)
+			}
+			if c.GrossCredits != 0 || c.BilledUnits != 0 || c.RefundedCredits != 80 || c.Outcome != outcome {
+				t.Fatalf("charge = %+v", c)
+			}
+			if b := mustBalance(t, store, "acct-r"); b.SpentCredits != 0 || b.HeldCredits != 0 || b.Available() != 200 {
+				t.Fatalf("balance = %+v", b)
+			}
+		})
+	}
+}
+
+func TestMediaBillingPromoSpentBeforeUSDC(t *testing.T) {
+	store := openMediaTestStore(t)
+	ctx := context.Background()
+	seedPrepaidAccount(t, store, "acct-p", 100)
+	if err := store.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		_, err := grantPromoCreditsTx(ctx, conn, "acct-p", "admin_grant", 50, "media-promo-1", "{}", mediaTestNow)
+		return err
+	}); err != nil {
+		t.Fatalf("grant promo: %v", err)
+	}
+	h := admitImage(t, store, "acct-p", "img-p", 2) // bound 80: 50 promo + 30 USDC
+	b := mustBalance(t, store, "acct-p")
+	if b.PromoHeld != 50 || b.HeldCredits != 30 || b.Available() != 70 {
+		t.Fatalf("balance after admit = %+v", b)
+	}
+	if _, err := store.CloseMediaHold(ctx, MediaCloseInput{HoldID: h.HoldID, Outcome: MediaOutcomeSucceeded, DeliveredUnits: 1, Now: mediaTestNow}); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	b = mustBalance(t, store, "acct-p")
+	if b.PromoSpent != 40 || b.SpentCredits != 0 || b.PromoHeld != 0 || b.HeldCredits != 0 || b.Available() != 110 {
+		t.Fatalf("balance after close = %+v", b)
+	}
+}
+
+func TestMediaBillingJointBalanceWithRoutedAndAllowance(t *testing.T) {
+	store := openMediaTestStore(t)
+	ctx := context.Background()
+	seedPrepaidAccount(t, store, "acct-j", 100)
+	admitImage(t, store, "acct-j", "img-j1", 2) // holds 80
+	_, err := store.AdmitMediaHold(ctx, MediaHoldAdmission{
+		AccountID: "acct-j", RequestID: "img-j2", Model: "img-model", Kind: "image",
+		Size: "1024x1024", Quality: "standard", Units: 1, Funding: RoutedFundingPrepaid, Now: mediaTestNow,
+	})
+	if !errors.Is(err, ErrMediaInsufficientPrepaid) {
+		t.Fatalf("second hold past balance: %v", err)
+	}
+	// A routed hold sees the media hold too.
+	_, err = store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+		AccountID: "acct-j", RequestID: "routed-j", Model: "m", NormalizedModel: "m", Funding: RoutedFundingPrepaid,
+		MaxPromptTokens: 30_000, PromptRatePerMtok: 1000, CompletionRateMtok: 1000, GlobalMultiplierPPM: 1_000_000, Now: mediaTestNow,
+	})
+	if !errors.Is(err, ErrRoutedInsufficientPrepaid) {
+		t.Fatalf("routed hold past joint balance: %v", err)
+	}
+
+	day := mediaTestNow.Format("2006-01-02")
+	seedAllowanceGrant(t, store, "acct-a", day, 100)
+	h, err := store.AdmitMediaHold(ctx, MediaHoldAdmission{
+		AccountID: "acct-a", RequestID: "vid-a", Model: "vid-model", Kind: "video",
+		Size: "1280x720", Units: 8, Now: mediaTestNow, // auto funding, 8s x 12 = 96
+	})
+	if err != nil || h.Funding != RoutedFundingAllowance || h.BoundCredits != 96 {
+		t.Fatalf("allowance hold = %+v, %v", h, err)
+	}
+	granted, spent, held, err := allowanceBalance(ctx, store.db, "acct-a", day)
+	if err != nil || granted != 100 || spent != 0 || held != 96 {
+		t.Fatalf("allowance = %d/%d/%d, %v", granted, spent, held, err)
+	}
+	if _, err := store.CloseMediaHold(ctx, MediaCloseInput{HoldID: h.HoldID, Outcome: MediaOutcomeSucceeded, DeliveredUnits: 5, Now: mediaTestNow}); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	_, spent, held, _ = allowanceBalance(ctx, store.db, "acct-a", day)
+	if spent != 60 || held != 0 {
+		t.Fatalf("allowance after close spent=%d held=%d", spent, held)
+	}
+}
+
+func TestMediaBillingPricingAndAdmissionRefusals(t *testing.T) {
+	store := openMediaTestStore(t)
+	ctx := context.Background()
+	seedPrepaidAccount(t, store, "acct-x", 10_000)
+	base := MediaHoldAdmission{AccountID: "acct-x", Model: "img-model", Kind: "image", Size: "1024x1024", Quality: "standard", Units: 1, Now: mediaTestNow}
+
+	cases := []struct {
+		name string
+		mut  func(*MediaHoldAdmission)
+		want error
+	}{
+		{"unknown model", func(a *MediaHoldAdmission) { a.Model = "nope" }, ErrMediaUnpriced},
+		{"unknown quality", func(a *MediaHoldAdmission) { a.Quality = "ultra" }, ErrMediaUnpriced},
+		{"kind mismatch", func(a *MediaHoldAdmission) { a.Kind = "video"; a.Quality = "" }, ErrMediaUnpriced},
+		{"zero images", func(a *MediaHoldAdmission) { a.Units = 0 }, ErrMediaInvalid},
+		{"too many images", func(a *MediaHoldAdmission) { a.Units = config.MaxMediaImagesPerRequest + 1 }, ErrMediaInvalid},
+		{"video too long", func(a *MediaHoldAdmission) {
+			a.Model, a.Kind, a.Size, a.Quality, a.Units = "vid-model", "video", "1280x720", "", 61
+		}, ErrMediaUnpriced},
+		{"video with quality", func(a *MediaHoldAdmission) { a.Model, a.Kind, a.Size, a.Units = "vid-model", "video", "1280x720", 5 }, ErrMediaInvalid},
+		{"bad kind", func(a *MediaHoldAdmission) { a.Kind = "audio" }, ErrMediaInvalid},
+		{"bad funding", func(a *MediaHoldAdmission) { a.Funding = "card" }, ErrMediaInvalid},
+		{"bad key", func(a *MediaHoldAdmission) { a.KeyID = "bad key!" }, ErrMediaInvalid},
+	}
+	for i, tc := range cases {
+		in := base
+		in.RequestID = "refuse-" + string(rune('a'+i))
+		tc.mut(&in)
+		if _, err := store.AdmitMediaHold(ctx, in); !errors.Is(err, tc.want) {
+			t.Errorf("%s: err = %v, want %v", tc.name, err, tc.want)
+		}
+	}
+
+	// Video duration tiers: 10s uses the 10s tier, 11s the 60s tier.
+	in := base
+	in.RequestID, in.Model, in.Kind, in.Size, in.Quality, in.Units = "vid-10", "vid-model", "video", "1280x720", "", 10
+	h, err := store.AdmitMediaHold(ctx, in)
+	if err != nil || h.UnitCredits != 12 || h.TierMaxDurationSeconds != 10 || h.BoundCredits != 120 {
+		t.Fatalf("10s hold = %+v, %v", h, err)
+	}
+	in.RequestID, in.Units = "vid-11", 11
+	h, err = store.AdmitMediaHold(ctx, in)
+	if err != nil || h.UnitCredits != 11 || h.TierMaxDurationSeconds != 60 || h.BoundCredits != 121 {
+		t.Fatalf("11s hold = %+v, %v", h, err)
+	}
+	// A retried identical admission gets the same hold back, holding once.
+	before := mustBalance(t, store, "acct-x")
+	retry, err := store.AdmitMediaHold(ctx, in)
+	if err != nil || retry.HoldID != h.HoldID || retry.BoundCredits != h.BoundCredits {
+		t.Fatalf("retried admit = %+v, %v; want hold %s", retry, err, h.HoldID)
+	}
+	if after := mustBalance(t, store, "acct-x"); after != before {
+		t.Fatalf("retry changed balance %+v -> %+v", before, after)
+	}
+	// A retry under another API key is refused, not a budget bypass.
+	keyed := in
+	keyed.KeyID = "key-other"
+	if _, err := store.AdmitMediaHold(ctx, keyed); !errors.Is(err, ErrMediaHoldConflict) {
+		t.Fatalf("retry under another key: %v", err)
+	}
+	// A retry still recovers the hold after the table stops pricing it.
+	store.SetMediaRateCard(config.MediaRateCard{})
+	if again, err := store.AdmitMediaHold(ctx, in); err != nil || again.HoldID != h.HoldID {
+		t.Fatalf("retry after repricing = %+v, %v", again, err)
+	}
+	store.SetMediaRateCard(testMediaRateCard())
+	// Reusing the id for anything else is refused.
+	diff := in
+	diff.Units = 12
+	if _, err := store.AdmitMediaHold(ctx, diff); !errors.Is(err, ErrMediaHoldConflict) {
+		t.Fatalf("request_id reused with other units: %v", err)
+	}
+	other := in
+	other.AccountID = "acct-other"
+	if _, err := store.AdmitMediaHold(ctx, other); !errors.Is(err, ErrMediaHoldConflict) {
+		t.Fatalf("request_id reused by another account: %v", err)
+	}
+	// Unknown account billing mode.
+	none := base
+	none.AccountID, none.RequestID = "acct-none", "none-1"
+	if _, err := store.AdmitMediaHold(ctx, none); !errors.Is(err, ErrMediaBillingUnsupported) {
+		t.Fatalf("unknown account: %v", err)
+	}
+	// Prices frozen at admit: a new table does not reprice an open hold.
+	store.SetMediaRateCard(config.MediaRateCard{"vid-model": {Kind: config.MediaKindVideo, Videos: []config.MediaVideoRate{{Resolution: "1280x720", MaxDurationSeconds: 60, CreditsPerSecond: 1000}}}})
+	c, err := store.CloseMediaHold(ctx, MediaCloseInput{HoldID: h.HoldID, Outcome: MediaOutcomeSucceeded, DeliveredUnits: 11, Now: mediaTestNow})
+	if err != nil || c.GrossCredits != 121 {
+		t.Fatalf("close after reprice = %+v, %v", c, err)
+	}
+	if _, err := store.CloseMediaHold(ctx, MediaCloseInput{HoldID: "mh_missing", Outcome: MediaOutcomeFailed}); !errors.Is(err, ErrMediaHoldNotFound) {
+		t.Fatalf("missing hold: %v", err)
+	}
+	if _, err := store.CloseMediaHold(ctx, MediaCloseInput{HoldID: h.HoldID, Outcome: "done"}); !errors.Is(err, ErrMediaInvalid) {
+		t.Fatalf("bad outcome: %v", err)
+	}
+}
+
+func TestMediaBillingChargesAppendOnlyListAndReceipt(t *testing.T) {
+	store := openMediaTestStore(t)
+	ctx := context.Background()
+	seedPrepaidAccount(t, store, "acct-l", 1000)
+	for i, req := range []string{"l-1", "l-2", "l-3"} {
+		h := admitImage(t, store, "acct-l", req, 1)
+		if _, err := store.CloseMediaHold(ctx, MediaCloseInput{HoldID: h.HoldID, Outcome: MediaOutcomeSucceeded, DeliveredUnits: int64(i % 2), Now: mediaTestNow}); err != nil {
+			t.Fatalf("close: %v", err)
+		}
+	}
+	if _, err := store.db.ExecContext(ctx, `UPDATE media_billing_charges SET gross_credits = 0`); err == nil || !strings.Contains(err.Error(), "append-only") {
+		t.Fatalf("update allowed: %v", err)
+	}
+	if _, err := store.db.ExecContext(ctx, `DELETE FROM media_billing_charges`); err == nil || !strings.Contains(err.Error(), "append-only") {
+		t.Fatalf("delete allowed: %v", err)
+	}
+	page, err := store.ListMediaCharges(ctx, "acct-l", 0, 2)
+	if err != nil || len(page) != 2 || page[0].RequestID != "l-3" || page[1].RequestID != "l-2" {
+		t.Fatalf("page 1 = %+v, %v", page, err)
+	}
+	page, err = store.ListMediaCharges(ctx, "acct-l", page[1].ChargeID, 2)
+	if err != nil || len(page) != 1 || page[0].RequestID != "l-1" {
+		t.Fatalf("page 2 = %+v, %v", page, err)
+	}
+	if other, err := store.ListMediaCharges(ctx, "acct-other", 0, 10); err != nil || len(other) != 0 {
+		t.Fatalf("other account sees %d rows, %v", len(other), err)
+	}
+
+	view, status, err := store.LookupBuyerReceipt(ctx, "acct-l", "l-2", false)
+	if err != nil || status != 200 || view.Attempts[0].SettlementSource != "gateway_metered" || view.Attempts[0].TerminalState != MediaOutcomeSucceeded {
+		t.Fatalf("receipt = %+v, %d, %v", view, status, err)
+	}
+	if _, status, _ := store.LookupBuyerReceipt(ctx, "acct-other", "l-2", false); status != 403 {
+		t.Fatalf("non-owner receipt status = %d", status)
+	}
+}
+
+func TestMediaBillingReaperRefundsStaleHolds(t *testing.T) {
+	store := openMediaTestStore(t)
+	ctx := context.Background()
+	seedPrepaidAccount(t, store, "acct-s", 500)
+	old := admitImage(t, store, "acct-s", "stale", 2)
+	fresh, err := store.AdmitMediaHold(ctx, MediaHoldAdmission{
+		AccountID: "acct-s", RequestID: "fresh", Model: "img-model", Kind: "image", Size: "1024x1024", Quality: "hd",
+		Units: 1, Funding: RoutedFundingPrepaid, Now: mediaTestNow.Add(5 * time.Hour),
+	})
+	if err != nil {
+		t.Fatalf("fresh admit: %v", err)
+	}
+	n, err := store.ReapStaleMediaHolds(ctx, 6*time.Hour, 10, mediaTestNow.Add(7*time.Hour))
+	if err != nil || n != 1 {
+		t.Fatalf("reaped %d, %v", n, err)
+	}
+	c, found, err := store.LookupMediaBillingCharge(ctx, old.RequestID)
+	if err != nil || !found || c.Outcome != MediaOutcomeTimedOut || c.GrossCredits != 0 || c.RefundedCredits != 80 {
+		t.Fatalf("reaped charge = %+v, %v, %v", c, found, err)
+	}
+	if b := mustBalance(t, store, "acct-s"); b.HeldCredits != fresh.BoundCredits || b.SpentCredits != 0 {
+		t.Fatalf("balance = %+v", b)
+	}
+	// A late gateway close after the reaper refunded the job is refused, so
+	// the gateway cannot mistake it for a billed success.
+	if _, err := store.CloseMediaHold(ctx, MediaCloseInput{HoldID: old.HoldID, Outcome: MediaOutcomeSucceeded, DeliveredUnits: 2, Now: mediaTestNow.Add(8 * time.Hour)}); !errors.Is(err, ErrMediaHoldSettled) {
+		t.Fatalf("late close after reap: %v", err)
+	}
+}
+
+func TestMediaBillingKeyBudgetRefusesAndCounts(t *testing.T) {
+	store := openMediaTestStore(t)
+	ctx := context.Background()
+	seedPrepaidAccount(t, store, "acct-k", 1000)
+	budget := int64(100)
+	if _, err := store.SetKeyBudget(ctx, "acct-k", "key-1", &budget, false, mediaTestNow); err != nil {
+		t.Fatalf("SetKeyBudget: %v", err)
+	}
+	in := MediaHoldAdmission{AccountID: "acct-k", Model: "img-model", Kind: "image", Size: "1024x1024", Quality: "hd",
+		Units: 2, Funding: RoutedFundingPrepaid, KeyID: "key-1", Now: mediaTestNow}
+	in.RequestID = "k-over" // 160 > budget 100
+	if _, err := store.AdmitMediaHold(ctx, in); !errors.Is(err, ErrKeyBudgetExceeded) {
+		t.Fatalf("over-budget admit: %v", err)
+	}
+	if b := mustBalance(t, store, "acct-k"); b.HeldCredits != 0 {
+		t.Fatalf("refused admit left a hold: %+v", b)
+	}
+	keySpent := func() int64 {
+		t.Helper()
+		kb, err := store.KeyBudgets(ctx, "acct-k")
+		if err != nil {
+			t.Fatalf("KeyBudgets: %v", err)
+		}
+		for _, k := range kb {
+			if k.KeyID == "key-1" {
+				return k.SpentCredits
+			}
+		}
+		t.Fatal("key-1 missing from KeyBudgets")
+		return 0
+	}
+	in.RequestID, in.Units = "k-ok", 1 // 80
+	h, err := store.AdmitMediaHold(ctx, in)
+	if err != nil {
+		t.Fatalf("in-budget admit: %v", err)
+	}
+	if got := keySpent(); got != 80 {
+		t.Fatalf("open hold counts %d against the key, want 80", got)
+	}
+	if _, err := store.CloseMediaHold(ctx, MediaCloseInput{HoldID: h.HoldID, Outcome: MediaOutcomeFailed, Now: mediaTestNow}); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	if got := keySpent(); got != 0 {
+		t.Fatalf("refunded job still counts %d against the key", got)
+	}
+	in.RequestID = "k-paid"
+	h, err = store.AdmitMediaHold(ctx, in)
+	if err != nil {
+		t.Fatalf("second admit: %v", err)
+	}
+	if _, err := store.CloseMediaHold(ctx, MediaCloseInput{HoldID: h.HoldID, Outcome: MediaOutcomeSucceeded, DeliveredUnits: 1, Now: mediaTestNow}); err != nil {
+		t.Fatalf("close succeeded: %v", err)
+	}
+	if got := keySpent(); got != 80 {
+		t.Fatalf("succeeded job counts %d against the key, want 80", got)
+	}
+	// 80 spent + 80 more would pass the 100 budget.
+	in.RequestID = "k-over-2"
+	if _, err := store.AdmitMediaHold(ctx, in); !errors.Is(err, ErrKeyBudgetExceeded) {
+		t.Fatalf("admit past spent budget: %v", err)
+	}
+}
+
+// A database created before media billing keeps its promo rows and gains the
+// 'media' promo source on open, without recording the media compat floor.
+func TestMediaBillingWidensLegacyPromoSourceCheck(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "legacy.db")
+	reqStore, err := requestlog.OpenStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reqStore.Close() })
+	db := reqStore.DB()
+	legacy := strings.ReplaceAll(promoCreditsSchema, promoSourceTypeCheckV2, promoSourceTypeCheckV1)
+	if _, err := db.Exec(legacy); err != nil {
+		t.Fatalf("legacy schema: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO promo_credit_holds (account_id, request_id, source_type, bound_credits, status, created_at_utc) VALUES ('a', 'r', 'routed', 5, 'active', 'x')`); err != nil {
+		t.Fatalf("seed legacy row: %v", err)
+	}
+	store, err := NewStore(db)
+	if err != nil {
+		t.Fatalf("NewStore on legacy db: %v", err)
+	}
+	for _, table := range []string{"promo_credit_holds", "promo_credit_charges"} {
+		var ddl string
+		if err := db.QueryRow(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?`, table).Scan(&ddl); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(ddl, promoSourceTypeCheckV2) || strings.Contains(ddl, promoSourceTypeCheckV1) {
+			t.Fatalf("%s not widened: %s", table, ddl)
+		}
+	}
+	var n int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM promo_credit_holds WHERE source_type = 'routed'`).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("legacy promo row lost: %d, %v", n, err)
+	}
+	var floor int64
+	_ = db.QueryRow(`SELECT COALESCE(MAX(contract), 0) FROM billing_compat_floor`).Scan(&floor)
+	if floor >= billingCompatContractMediaBilling {
+		t.Fatalf("widening alone recorded floor %d", floor)
+	}
+	// The widened CHECK accepts media rows on the pooled connections, and a
+	// media promo split works end to end on the migrated database.
+	if _, err := db.Exec(`INSERT INTO promo_credit_holds (account_id, request_id, source_type, bound_credits, status, created_at_utc) VALUES ('a', 'm', 'media', 1, 'charged', 'x')`); err != nil {
+		t.Fatalf("media promo row refused after widening: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO promo_credit_holds (account_id, request_id, source_type, bound_credits, status, created_at_utc) VALUES ('a', 'n', 'video', 1, 'charged', 'x')`); err == nil {
+		t.Fatal("unknown source_type accepted after widening")
+	}
+	store.SetMediaRateCard(testMediaRateCard())
+	seedPrepaidAccount(t, store, "acct-legacy", 100)
+	if err := store.withImmediateTx(context.Background(), func(conn *sql.Conn) error {
+		_, err := grantPromoCreditsTx(context.Background(), conn, "acct-legacy", "admin_grant", 50, "legacy-promo", "{}", mediaTestNow)
+		return err
+	}); err != nil {
+		t.Fatalf("grant promo: %v", err)
+	}
+	h := admitImage(t, store, "acct-legacy", "legacy-img", 2)
+	if _, err := store.CloseMediaHold(context.Background(), MediaCloseInput{HoldID: h.HoldID, Outcome: MediaOutcomeSucceeded, DeliveredUnits: 2, Now: mediaTestNow}); err != nil {
+		t.Fatalf("close on migrated db: %v", err)
+	}
+	if b := mustBalance(t, store, "acct-legacy"); b.PromoSpent != 50 || b.SpentCredits != 30 {
+		t.Fatalf("migrated db balance = %+v", b)
+	}
+}
+
+// A keyed allowance-funded hold (no prepaid key attribution row) can still be
+// recovered by an identical retry, and not under another key.
+func TestMediaBillingKeyedAllowanceRetry(t *testing.T) {
+	store := openMediaTestStore(t)
+	ctx := context.Background()
+	day := mediaTestNow.Format("2006-01-02")
+	seedAllowanceGrant(t, store, "acct-ka", day, 1_000)
+	in := MediaHoldAdmission{AccountID: "acct-ka", RequestID: "ka-1", Model: "img-model", Kind: "image",
+		Size: "1024x1024", Quality: "standard", Units: 2, KeyID: "key-1", Now: mediaTestNow}
+	h, err := store.AdmitMediaHold(ctx, in)
+	if err != nil || h.Funding != RoutedFundingAllowance || h.KeyID != "key-1" {
+		t.Fatalf("admit = %+v, %v", h, err)
+	}
+	if again, err := store.AdmitMediaHold(ctx, in); err != nil || again.HoldID != h.HoldID {
+		t.Fatalf("keyed allowance retry = %+v, %v", again, err)
+	}
+	for _, k := range []string{"", "key-2"} {
+		other := in
+		other.KeyID = k
+		if _, err := store.AdmitMediaHold(ctx, other); !errors.Is(err, ErrMediaHoldConflict) {
+			t.Fatalf("retry under key %q: %v", k, err)
+		}
+	}
+}
+
+// Parallel admissions for one account never hold more than its balance,
+// across the media, routed and fleet lanes (BEGIN IMMEDIATE serializes the
+// joint balance read and the insert).
+func TestMediaBillingConcurrentAdmissionsNeverOverHold(t *testing.T) {
+	store := openMediaTestStore(t)
+	ctx := context.Background()
+	seedPrepaidAccount(t, store, "acct-c", 1_000) // room for 6 holds of 160
+	const workers = 16
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	admitted := 0
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			_, err := store.AdmitMediaHold(ctx, MediaHoldAdmission{
+				AccountID: "acct-c", RequestID: fmt.Sprintf("par-%d", i), Model: "img-model", Kind: "image",
+				Size: "1024x1024", Quality: "standard", Units: 4, Funding: RoutedFundingPrepaid, Now: mediaTestNow,
+			})
+			switch {
+			case err == nil:
+				mu.Lock()
+				admitted++
+				mu.Unlock()
+			case !errors.Is(err, ErrMediaInsufficientPrepaid):
+				t.Errorf("admit %d: %v", i, err)
+			}
+		}(i)
+	}
+	wg.Wait()
+	if admitted != 6 {
+		t.Fatalf("admitted %d holds of 160 on 1000 credits, want 6", admitted)
+	}
+	if b := mustBalance(t, store, "acct-c"); b.HeldCredits != 960 || b.Available() < 0 {
+		t.Fatalf("balance after parallel admits = %+v", b)
+	}
+}

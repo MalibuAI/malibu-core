@@ -88,7 +88,7 @@
     },
     "billing-settlement": {
       "spec_file": "golden/specs/billing-settlement.spec.json",
-      "spec_sha256": "53d43a66ad86c3b8e8a24e6972af7023e094beedd3253b82f541b0c8a8573be6",
+      "spec_sha256": "7feba77347d50c56eb86df21f6a5669b32b30c77ab366c0a6777dfb3d0179775",
       "broken_config": "golden/specs/billing-settlement.broken.json",
       "broken_sha256": "3cdee64440cdbf409e223ef11fde795d5d99d6367b5ae6186a217205886fe893",
       "modeled_files": [
@@ -103,6 +103,8 @@
         "coordinator/internal/billing/prepaid_tron.go",
         "coordinator/internal/billing/promo_credits.go",
         "coordinator/internal/billing/routed_billing.go",
+        "coordinator/internal/billing/media_billing.go",
+        "coordinator/internal/billing/hold_funding.go",
         "coordinator/internal/billing/settlement.go",
         "coordinator/internal/billing/settlement_finality.go",
         "coordinator/internal/billing/usdc.go",
@@ -117,6 +119,7 @@
         "coordinator/internal/prepaid/tron_chain.go",
         "coordinator/internal/prepaid/tron_hd.go",
         "coordinator/internal/routedbilling/service.go",
+        "coordinator/internal/mediabilling/service.go",
         "gateway/internal/router/affiliate.go",
         "gateway/internal/router/prepaid.go",
         "gateway/internal/router/key_budgets.go",

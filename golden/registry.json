@@ -245,7 +245,7 @@
     {
       "id": "billing-settlement",
       "name": "Billing, Prepaid Balance & Settlement",
-      "description": "Prepaid top-up/hold/charge, routed billing admit/close, stake allowance reservations, credit formula, and weekly settlement ledger finality.",
+      "description": "Prepaid top-up/hold/charge, routed billing admit/close, media generation hold/charge/refund, stake allowance reservations, credit formula, and weekly settlement ledger finality.",
       "entry_points": [
         "GET /v1/balance",
         "POST /v1/balance/topup",
@@ -285,6 +285,9 @@
         "POST /internal/payout-account/withdraw",
         "POST /internal/routed-billing/admit",
         "POST /internal/routed-billing/close",
+        "POST /internal/media-billing/admit",
+        "POST /internal/media-billing/close",
+        "GET /internal/media-billing/charges",
         "POST /admin/ledger/reconcile"
       ],
       "state_mutated": [
@@ -314,6 +317,8 @@
         "billing.sqlite:provider_verified_hardware",
         "billing.sqlite:routed_holds",
         "billing.sqlite:routed_billing_charges",
+        "billing.sqlite:media_holds",
+        "billing.sqlite:media_billing_charges",
         "billing.sqlite:ledger_request_credits",
         "billing.sqlite:ledger_operator_credits"
       ],
@@ -329,6 +334,8 @@
         "coordinator/internal/billing/prepaid_tron.go",
         "coordinator/internal/billing/promo_credits.go",
         "coordinator/internal/billing/routed_billing.go",
+        "coordinator/internal/billing/media_billing.go",
+        "coordinator/internal/billing/hold_funding.go",
         "coordinator/internal/billing/settlement.go",
         "coordinator/internal/billing/settlement_finality.go",
         "coordinator/internal/billing/usdc.go",
@@ -343,6 +350,7 @@
         "coordinator/internal/prepaid/tron_chain.go",
         "coordinator/internal/prepaid/tron_hd.go",
         "coordinator/internal/routedbilling/service.go",
+        "coordinator/internal/mediabilling/service.go",
         "gateway/internal/router/affiliate.go",
         "gateway/internal/router/prepaid.go",
         "gateway/internal/router/key_budgets.go",
@@ -374,7 +382,8 @@
         "coordinator/internal/billing/golden_db_trace_test.go",
         "coordinator/internal/billing/golden_fuzz_test.go",
         "coordinator/internal/billing/golden_priority1_test.go",
-        "coordinator/internal/billing/golden_priority3_payout_claim_test.go"
+        "coordinator/internal/billing/golden_priority3_payout_claim_test.go",
+        "coordinator/internal/billing/media_billing_test.go"
       ],
       "adrs": ["ADR-001", "ADR-002", "ADR-003", "ADR-004"]
     },

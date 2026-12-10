@@ -1928,6 +1928,10 @@ type BillingConfig struct {
 	// LedgerRollup rolls settled ledger detail rows up into per-payout
 	// aggregates (SPEC-022 R-15.11, SPEC-005 §7.8).
 	LedgerRollup LedgerRollupConfig `yaml:"ledger_rollup"`
+	// MediaRateCard prices image and video generation per output unit
+	// (SPEC-005 §2.1e). Empty means every media request is refused as
+	// unpriced. SIGHUP-reloadable; a hold freezes the price it admitted at.
+	MediaRateCard MediaRateCard `yaml:"media_rate_card"`
 }
 
 // LedgerRollupConfig bounds the hot ledger: once a request's evidence is
@@ -3602,6 +3606,9 @@ func (c Config) Validate() error {
 	}
 	if _, ok := c.Rewards.RateCard["default"]; !ok {
 		return fmt.Errorf("rewards.rate_card must contain default")
+	}
+	if err := c.Billing.MediaRateCard.Validate(); err != nil {
+		return err
 	}
 	for model, entry := range c.Rewards.RateCard {
 		cacheRate := entry.EffectivePromptCacheHitCreditsPerMtok()

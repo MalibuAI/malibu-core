@@ -67,7 +67,14 @@ func (s *Store) ensureSettlementAttemptOutputUsageSourceVocabulary(ctx context.C
 // 8 = SPEC-005 v0.6.33 (D1c): isolated routed billing holds and charges share
 // prepaid and stake-allowance availability checks. Recorded in the transaction
 // that inserts the first routed hold, so rollback stays possible until one exists.
-const billingCompatContract = billingCompatContractRoutedBilling
+// 9 = SPEC-005 v0.6.34 (D1d): media generation holds and charges share the
+// prepaid, promo, stake-allowance, and key-budget availability checks, which a
+// contract-8 binary would not subtract. Recorded in the transaction that
+// inserts the first media hold, so rollback stays possible until one exists.
+const billingCompatContract = billingCompatContractMediaBilling
+
+// billingCompatContractMediaBilling is contract 9 (SPEC-005 §2.1e, v0.6.34).
+const billingCompatContractMediaBilling = 9
 
 // billingCompatContractRoutedBilling is contract 8 (SPEC-005 §2.1d, v0.6.33).
 const billingCompatContractRoutedBilling = 8

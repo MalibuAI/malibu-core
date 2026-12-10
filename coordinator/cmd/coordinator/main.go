@@ -35,6 +35,7 @@ import (
 	"github.com/augstar/macprovider-coordinator/internal/genesis"
 	"github.com/augstar/macprovider-coordinator/internal/intake"
 	"github.com/augstar/macprovider-coordinator/internal/mdm"
+	"github.com/augstar/macprovider-coordinator/internal/mediabilling"
 	"github.com/augstar/macprovider-coordinator/internal/onboarding"
 	"github.com/augstar/macprovider-coordinator/internal/payout"
 	"github.com/augstar/macprovider-coordinator/internal/pool"
@@ -475,6 +476,7 @@ func runCoordinator() (exitCode int) {
 		os.Exit(1)
 	}
 	billingStore.SetForceCreditSettlementHoldSeconds(int64(cfg.Billing.ForceCreditSettlementHoldSeconds))
+	billingStore.SetMediaRateCard(cfg.Billing.MediaRateCard)
 	billingStore.SetEvidenceRetentionOptions(billing.EvidenceRetentionOptionsFromConfig(cfg.Billing.Retention, cfg.Settlement))
 	billingStore.SetLedgerRollupOptions(billing.LedgerRollupOptionsFromConfig(cfg.Billing.LedgerRollup, cfg.Billing.Retention, cfg.Settlement, cfg.Storage.RequestLogRetentionDays))
 	billingStore.SetRequestLogRetention(time.Duration(cfg.Storage.RequestLogRetentionDays) * 24 * time.Hour)
@@ -1339,6 +1341,7 @@ func runCoordinator() (exitCode int) {
 	// because disabling it is one way to stop pool traffic before a rollback.
 	startPoolSettlementExpirySweeper(shutdownCtx, billingStore, moneySQLiteActivity, logger)
 	startRoutedHoldReaper(shutdownCtx, billingStore, moneySQLiteActivity, logger)
+	startMediaHoldReaper(shutdownCtx, billingStore, moneySQLiteActivity, logger)
 	startProviderEarningsRollupRefresher(shutdownCtx, billingStore, moneySQLiteActivity, logger)
 	if privacyAuthority != nil {
 		buyerOpts = append(buyerOpts, buyer.WithPrivacyAuthority(privacyAuthority))
@@ -1358,6 +1361,10 @@ func runCoordinator() (exitCode int) {
 	routedBillingHandler := newRoutedBillingHandler(&cfg, billingStore, buyerServer, logger)
 	if routedBillingHandler != nil {
 		providerMux.Handle(routedbilling.Prefix, withMoneySQLiteActivity(routedBillingHandler, moneySQLiteActivity))
+	}
+	mediaBillingHandler := newMediaBillingHandler(&cfg, billingStore, logger)
+	if mediaBillingHandler != nil {
+		providerMux.Handle(mediabilling.Prefix, withMoneySQLiteActivity(mediaBillingHandler, moneySQLiteActivity))
 	}
 	providerMux.Handle("/internal/", buyerServer.InternalHandler())
 	if cfg.SourceEvidence.Enabled {
@@ -1769,6 +1776,7 @@ func runCoordinator() (exitCode int) {
 	buyerHandler = withStakeAllowance(buyerHandler, setupStakeAllowance(shutdownCtx, &cfg, reqLogStore.DB(), rewardsDB, billingStore, logger))
 	buyerHandler = withPrepaid(shutdownCtx, buyerHandler, &cfg, billingStore, logger)
 	buyerHandler = withRoutedBilling(buyerHandler, routedBillingHandler)
+	buyerHandler = withMediaBilling(buyerHandler, mediaBillingHandler)
 	buyerHandler = withAffiliateAndPayoutAccount(buyerHandler, &cfg, reqLogStore.DB(), billingStore, registry, logger)
 	buyerHandler = withFlopCampaign(buyerHandler, &cfg, flopService, logger)
 	buyerHandler = withPlans(buyerHandler, &cfg, billingStore, logger)
@@ -3390,44 +3398,14 @@ type routedHoldReaper interface {
 	ReapStaleRoutedHolds(context.Context, time.Duration, int, time.Time) (int, error)
 }
 
+// startRoutedHoldReaper closes stale active routed holds at bound credits.
 func startRoutedHoldReaper(ctx context.Context, reaper routedHoldReaper, idle moneySQLiteIdleTracker, logger zerolog.Logger) {
 	if reaper == nil {
 		return
 	}
-	go func() {
-		attempts := newMoneySQLiteMaintenanceAttemptState(time.Now())
-		sweep := func() {
-			attempts.MarkAttempt(time.Now())
-			sweepCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-			defer cancel()
-			now := time.Now().UTC()
-			closed, err := reaper.ReapStaleRoutedHolds(sweepCtx, routedHoldReaperAge, routedHoldReaperLimit, now)
-			if err != nil && ctx.Err() == nil {
-				logger.Error().Err(err).Int("closed", closed).Msg("routed hold reaper failed")
-				return
-			}
-			if closed > 0 {
-				logger.Info().Int("closed", closed).Msg("reaped stale active routed holds at bound credits")
-			}
-		}
-		sweepIfIdle := func() {
-			if shouldYieldMoneySQLiteMaintenance(idle, moneySQLiteMaintenanceMinIdle, attempts, moneySQLiteMaintenanceMaxDeferral, time.Now()) {
-				logger.Debug().Msg("routed hold reaper skipped during active buyer money-path traffic")
-				return
-			}
-			sweep()
-		}
-		ticker := time.NewTicker(routedHoldReaperInterval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				sweepIfIdle()
-			}
-		}
-	}()
+	startStaleHoldReaper(ctx, "routed hold reaper", routedHoldReaperInterval, func(sweepCtx context.Context, now time.Time) (int, error) {
+		return reaper.ReapStaleRoutedHolds(sweepCtx, routedHoldReaperAge, routedHoldReaperLimit, now)
+	}, "reaped stale active routed holds at bound credits", idle, logger)
 }
 
 type providerEarningsRollupRefresher interface {
@@ -5074,6 +5052,7 @@ func reloadCoordinatorConfig(configPath, configOverlay string, startupTier2 conf
 		// them.
 		billingSnapshotCommitted, billingSnapshotID = true, snapshotID
 		billingStores[0].SetSettlementConfig(cfg.Settlement)
+		billingStores[0].SetMediaRateCard(cfg.Billing.MediaRateCard)
 		billingStores[0].SetEvidenceRetentionOptions(billing.EvidenceRetentionOptionsFromConfig(cfg.Billing.Retention, cfg.Settlement))
 		billingStores[0].SetLedgerRollupOptions(billing.LedgerRollupOptionsFromConfig(cfg.Billing.LedgerRollup, cfg.Billing.Retention, cfg.Settlement, cfg.Storage.RequestLogRetentionDays))
 		if err := billingStores[0].SetCeilingRestatementEnabled(context.Background(), cfg.Billing.CeilingRestatementEnabled, "sighup"); err != nil {

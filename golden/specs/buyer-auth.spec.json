@@ -1,8 +1,8 @@
 {
   "id": "buyer-auth",
   "name": "Buyer Signup, Handoff, and API Key Lifecycle",
-  "spec_version": "1.1.8",
-  "description": "Models single-use OAuth state/handoff consumption, atomic signup account+identity creation, active/blocked account status, and idempotent API key mint/rotate/revoke monotonicity; ConsumeOAuthHandoff optionally forwards 90-day first-touch referral attribution best-effort without mutating OAuth/API-key atomicity, stateless HMAC mp_demo_session cookie binding fails closed without mutating SQLite state, wallet-session allowlists normalize canonical model aliases via NormalizeModelKey, shared multi-header and X-Api-Key/Anthropic-EHBP credential ambiguity rules enforce uniform bearer parsing without duplicate Vary headers while internal-header audit writes exclude ambiguous, paused, held, and revoked/blocked callers and recognize active wallet sessions, and CORS EHBP header allowlisting does not mutate OAuth/API-key SQLite state.",
+  "spec_version": "1.1.9",
+  "description": "Models single-use OAuth state/handoff consumption, atomic signup account+identity creation, active/blocked account status, and idempotent API key mint/rotate/revoke monotonicity; ConsumeOAuthHandoff optionally forwards 90-day first-touch referral attribution best-effort without mutating OAuth/API-key atomicity, stateless HMAC mp_demo_session cookie binding fails closed without mutating SQLite state, wallet-session allowlists normalize canonical model aliases via NormalizeModelKey, shared multi-header and X-Api-Key/Anthropic-EHBP credential ambiguity rules enforce uniform bearer parsing without duplicate Vary headers while internal-header audit writes exclude ambiguous, paused, held, and revoked/blocked callers and recognize active wallet sessions, and CORS EHBP header allowlisting does not mutate OAuth/API-key SQLite state; SPEC-006-R031 browserless instant signup atomically creates a default free-quota account, its unverified-email identity and its first API key in one transaction, refusing (without minting) any email an existing identity already carries.",
   "db_state_mapping": {
     "account_status": "gateway.sqlite:accounts.status",
     "quota_class": "gateway.sqlite:accounts.quota_class (none | default | prepaid)",
@@ -11,7 +11,9 @@
     "revoked_keys": "COUNT(*) FROM api_keys WHERE status='revoked'",
     "handoff_consumptions": "total times oauth_handoffs row transitioned consumed_at '' -> now",
     "wallet_challenge_status": "gateway.sqlite:wallet_auth_challenges (none | pending | consumed | expired)",
-    "wallet_challenge_consumptions": "total times wallet_auth_challenges row transitioned consumed_at '' -> now"
+    "wallet_challenge_consumptions": "total times wallet_auth_challenges row transitioned consumed_at '' -> now",
+    "email_claim": "gateway.sqlite:account_identities: whether an identity of any provider holds the instant-signup email's canonical form (none | claimed)",
+    "instant_mints": "gateway.sqlite:account_identities rows with provider 'instant_email' for that canonical email"
   },
   "variables": {
     "account_status": [
@@ -55,6 +57,15 @@
       "none",
       "default",
       "prepaid"
+    ],
+    "email_claim": [
+      "none",
+      "claimed"
+    ],
+    "instant_mints": [
+      0,
+      1,
+      2
     ]
   },
   "initial": {
@@ -65,7 +76,9 @@
     "handoff_consumptions": 0,
     "wallet_challenge_status": "none",
     "wallet_challenge_consumptions": 0,
-    "quota_class": "none"
+    "quota_class": "none",
+    "email_claim": "none",
+    "instant_mints": 0
   },
   "actions": [
     {
@@ -128,6 +141,29 @@
       }
     },
     {
+      "name": "InstantSignupCreateAccount",
+      "guard": "account_status == 'none' and active_keys == 0 and email_claim == 'none'",
+      "updates": {
+        "email_claim": "'claimed'",
+        "instant_mints": "instant_mints + 1",
+        "account_status": "'active'",
+        "quota_class": "'default'",
+        "active_keys": "active_keys + 1"
+      }
+    },
+    {
+      "name": "InstantSignupRefuseClaimedEmail",
+      "guard": "email_claim == 'claimed'",
+      "updates": {}
+    },
+    {
+      "name": "OtherProviderClaimsEmail",
+      "guard": "email_claim == 'none'",
+      "updates": {
+        "email_claim": "'claimed'"
+      }
+    },
+    {
       "name": "RotateAPIKey",
       "guard": "account_status == 'active' and active_keys > 0 and revoked_keys < 2",
       "updates": {
@@ -180,6 +216,21 @@
       "name": "NonNegativeKeyCounts",
       "expr": "active_keys >= 0 and revoked_keys >= 0",
       "description": "Active and revoked key counts never go negative."
+    },
+    {
+      "name": "InstantSignupKeyRequiresQuota",
+      "expr": "active_keys == 0 or quota_class != 'none'",
+      "description": "Every account holding an active key, including an instant-signup account, has an initialized quota class."
+    },
+    {
+      "name": "InstantMintAtMostOncePerEmail",
+      "expr": "instant_mints <= 1",
+      "description": "At most one instant-signup account and key exist per canonical email; once any provider's identity holds the email, instant signup is refused and mints nothing."
+    },
+    {
+      "name": "InstantMintImpliesClaim",
+      "expr": "instant_mints == 0 or email_claim == 'claimed'",
+      "description": "An instant-signup mint always leaves the email claimed."
     }
   ],
   "terminal_states": [

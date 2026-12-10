@@ -227,6 +227,78 @@ func (s *Store) CreditedTronDepositTxIDs(ctx context.Context, txids []string) (m
 	return out, nil
 }
 
+// RejectedTronDepositTxIDs returns the subset of raw lowercase Tron txids that
+// have already been finally rejected for accountID (dust below minimum, wrong
+// contract, REVERT, etc.) so background polling verifies each txid at most once.
+func (s *Store) RejectedTronDepositTxIDs(ctx context.Context, accountID string, txids []string) (map[string]bool, error) {
+	out := make(map[string]bool)
+	accountID = strings.TrimSpace(accountID)
+	if accountID == "" || len(txids) == 0 {
+		return out, nil
+	}
+	const chunkSize = 200
+	for start := 0; start < len(txids); start += chunkSize {
+		end := min(start+chunkSize, len(txids))
+		args := make([]any, 0, 1+(end-start))
+		args = append(args, accountID)
+		for _, id := range txids[start:end] {
+			tl := strings.ToLower(strings.TrimSpace(id))
+			if tl != "" {
+				args = append(args, tl)
+			}
+		}
+		if len(args) <= 1 {
+			continue
+		}
+		placeholders := strings.TrimSuffix(strings.Repeat("?,", len(args)-1), ",")
+		rows, err := s.db.QueryContext(ctx, `
+SELECT txid FROM prepaid_tron_rejected_txs
+ WHERE account_id = ? AND txid IN (`+placeholders+`)`, args...)
+		if err != nil {
+			return nil, fmt.Errorf("prepaid: check rejected tron txids: %w", err)
+		}
+		for rows.Next() {
+			var txid string
+			if err := rows.Scan(&txid); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			out[txid] = true
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		_ = rows.Close()
+	}
+	return out, nil
+}
+
+// RecordRejectedTronDepositTx idempotently persists a finally rejected Tron
+// candidate txid for accountID so subsequent background ticks skip re-verifying it.
+func (s *Store) RecordRejectedTronDepositTx(ctx context.Context, accountID, txidLower, reason string, now time.Time) error {
+	accountID = strings.TrimSpace(accountID)
+	txidLower = strings.ToLower(strings.TrimSpace(txidLower))
+	reason = strings.TrimSpace(reason)
+	if accountID == "" || txidLower == "" {
+		return ErrPrepaidInvalid
+	}
+	if reason == "" {
+		reason = "rejected"
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	_, err := s.db.ExecContext(ctx, `
+INSERT OR IGNORE INTO prepaid_tron_rejected_txs (account_id, txid, reason, rejected_at_utc)
+VALUES (?, ?, ?, ?)`,
+		accountID, txidLower, reason, now.UTC().Format(time.RFC3339Nano))
+	if err != nil {
+		return fmt.Errorf("prepaid: record rejected tron txid: %w", err)
+	}
+	return nil
+}
+
 // CreditTronDeposit atomically credits prepaid_balances idempotently keyed by
 // ("tron_trc20", txid) inside a single immediate transaction, verifies the
 // destination address belongs to accountID, and invokes the same referral

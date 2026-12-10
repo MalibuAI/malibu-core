@@ -36,9 +36,12 @@ const (
 	settlePoll         = 2 * time.Second
 	chargeInterval     = 20 * time.Second
 	// pendingPerTick bounds the RPC calls of one background check.
-	pendingPerTick   = 20
-	tronWatchPerTick = 20
-	tronWatchWindow  = 2 * time.Hour
+	pendingPerTick              = 20
+	tronWatchPerTick            = 20
+	tronWatchWindow             = 2 * time.Hour
+	tronVerifyPerTick           = 10
+	tronVerifyPerAddressPerTick = 4
+	tronReconcileTickBudget     = 8 * time.Second
 )
 
 var accountIDPattern = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,128}$`)
@@ -80,6 +83,8 @@ type TronDepositStore interface {
 	TouchTronDepositWatchCheck(ctx context.Context, accountID string, now time.Time) error
 	IsTronDepositCreditedToAccount(ctx context.Context, accountID, txidLower string) (bool, error)
 	CreditedTronDepositTxIDs(ctx context.Context, txids []string) (map[string]bool, error)
+	RejectedTronDepositTxIDs(ctx context.Context, accountID string, txids []string) (map[string]bool, error)
+	RecordRejectedTronDepositTx(ctx context.Context, accountID, txidLower, reason string, now time.Time) error
 	CreditTronDeposit(ctx context.Context, accountID, payerAddr, payToTronAddr, txidLower string, amountCredits int64, blockNumber uint64, now time.Time) (int64, error)
 }
 
@@ -400,37 +405,76 @@ func (s *Service) enabledDepositRails() []string {
 	return rails
 }
 
+func tronRejectReason(err error) string {
+	switch {
+	case errors.Is(err, errTronBelowMinDeposit):
+		return "below_min_deposit"
+	case errors.Is(err, errTronTransferNotCreditable):
+		return "not_creditable"
+	default:
+		return "invalid_tx"
+	}
+}
+
 func (s *Service) reconcileTronDeposits(ctx context.Context, ts TronDepositStore) {
+	tronCtx, cancel := context.WithTimeout(ctx, tronReconcileTickBudget)
+	defer cancel()
+
 	now := s.now().UTC()
-	addrs, err := ts.RecentlyViewedTronDepositAddresses(ctx, now.Add(-tronWatchWindow), tronWatchPerTick)
+	addrs, err := ts.RecentlyViewedTronDepositAddresses(tronCtx, now.Add(-tronWatchWindow), tronWatchPerTick)
 	if err != nil {
 		if ctx.Err() == nil {
 			s.cfg.Logger.Warn().Err(err).Msg("tron watched addresses lookup failed")
 		}
 		return
 	}
+	verifiedThisTick := 0
 	for _, addr := range addrs {
-		if ctx.Err() != nil {
+		if tronCtx.Err() != nil || verifiedThisTick >= tronVerifyPerTick {
 			return
 		}
-		candidates := s.discoverRecentTronTxIDs(ctx, addr.TronAddress)
+		candidates := s.discoverRecentTronTxIDs(tronCtx, addr.TronAddress)
+		if tronCtx.Err() != nil {
+			return
+		}
 		if len(candidates) > 0 {
-			alreadyCredited, cErr := ts.CreditedTronDepositTxIDs(ctx, candidates)
+			alreadyCredited, cErr := ts.CreditedTronDepositTxIDs(tronCtx, candidates)
 			if cErr != nil {
 				if ctx.Err() == nil {
 					s.cfg.Logger.Warn().Err(cErr).Str("account_id", addr.AccountID).Msg("tron credited txid check failed")
 				}
 				continue
 			}
+			alreadyRejected, rErr := ts.RejectedTronDepositTxIDs(tronCtx, addr.AccountID, candidates)
+			if rErr != nil {
+				if ctx.Err() == nil {
+					s.cfg.Logger.Warn().Err(rErr).Str("account_id", addr.AccountID).Msg("tron rejected txid check failed")
+				}
+				continue
+			}
+			verifiedForAddr := 0
 			for _, txid := range candidates {
-				if alreadyCredited[txid] {
+				if alreadyCredited[txid] || alreadyRejected[txid] {
 					continue
 				}
-				v := verifyTronTRC20Tx(ctx, s.tronRPCs, txid, s.tronContractHex20, addr.TronHexAddress, s.tronMinConfirmations, s.tronMinDepositCredits)
-				if !v.final || v.err != nil {
+				if tronCtx.Err() != nil || verifiedThisTick >= tronVerifyPerTick || verifiedForAddr >= tronVerifyPerAddressPerTick {
+					break
+				}
+				verifiedThisTick++
+				verifiedForAddr++
+				v := verifyTronTRC20Tx(tronCtx, s.tronRPCs, txid, s.tronContractHex20, addr.TronHexAddress, s.tronMinConfirmations, s.tronMinDepositCredits)
+				if v.err != nil {
+					if v.final && !v.retryable {
+						if recErr := ts.RecordRejectedTronDepositTx(tronCtx, addr.AccountID, txid, tronRejectReason(v.err), s.now().UTC()); recErr != nil && ctx.Err() == nil {
+							s.cfg.Logger.Warn().Err(recErr).Str("account_id", addr.AccountID).Str("txid", txid).Msg("tron rejected txid persist failed")
+						}
+					}
 					continue
 				}
-				bonus, crErr := ts.CreditTronDeposit(ctx, addr.AccountID, v.fromTronAddr, addr.TronAddress, txid, v.amountCredits, v.blockNumber, s.now().UTC())
+				if !v.final {
+					continue
+				}
+				bonus, crErr := ts.CreditTronDeposit(tronCtx, addr.AccountID, v.fromTronAddr, addr.TronAddress, txid, v.amountCredits, v.blockNumber, s.now().UTC())
 				if crErr != nil {
 					if !errors.Is(crErr, billing.ErrDepositTxAlreadyUsed) && ctx.Err() == nil {
 						s.cfg.Logger.Warn().Err(crErr).Str("account_id", addr.AccountID).Str("txid", txid).Msg("tron deposit auto-credit failed; retrying")

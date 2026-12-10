@@ -29,12 +29,13 @@ const (
 )
 
 type mockTronRPCState struct {
-	mu           sync.RWMutex
-	headBlock    uint64
-	txs          map[string]*tronTransaction
-	infos        map[string]*tronTransactionInfo
-	recentByAddr map[string][]string
-	seenAPIKey   string
+	mu            sync.RWMutex
+	headBlock     uint64
+	txs           map[string]*tronTransaction
+	infos         map[string]*tronTransactionInfo
+	recentByAddr  map[string][]string
+	txLookupCalls map[string]int
+	seenAPIKey    string
 }
 
 func newMockTronRPCServer(t *testing.T, state *mockTronRPCState) *httptest.Server {
@@ -62,9 +63,14 @@ func newMockTronRPCServer(t *testing.T, state *mockTronRPCState) *httptest.Serve
 				Value string `json:"value"`
 			}
 			_ = json.NewDecoder(r.Body).Decode(&req)
-			state.mu.RLock()
-			tx := state.txs[strings.ToLower(req.Value)]
-			state.mu.RUnlock()
+			key := strings.ToLower(req.Value)
+			state.mu.Lock()
+			if state.txLookupCalls == nil {
+				state.txLookupCalls = make(map[string]int)
+			}
+			state.txLookupCalls[key]++
+			tx := state.txs[key]
+			state.mu.Unlock()
 			if tx == nil {
 				_, _ = w.Write([]byte(`{}`))
 				return
@@ -451,5 +457,169 @@ func TestTronDeposits_XPrvDisabledSafely(t *testing.T) {
 	rec := doTronReq(svc, http.MethodPost, "deposit-intent", "acct_x", map[string]any{"rail": "tron_trc20"})
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("status = %d, want 503 when disabled", rec.Code)
+	}
+}
+
+func TestTronDeposits_RejectedTxIDsNotReverifiedAcrossTicks(t *testing.T) {
+	s1 := &mockTronRPCState{headBlock: 68_000_200, txs: map[string]*tronTransaction{}, infos: map[string]*tronTransactionInfo{}, recentByAddr: map[string][]string{}}
+	s2 := &mockTronRPCState{headBlock: 68_000_200, txs: map[string]*tronTransaction{}, infos: map[string]*tronTransactionInfo{}, recentByAddr: map[string][]string{}}
+	svc, store, _, _ := newTestTronService(t, s1, s2)
+	now := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
+	svc.now = func() time.Time { return now }
+
+	rec := doTronReq(svc, http.MethodPost, "deposit-intent", "acct_negcache", map[string]any{"rail": "tron_trc20"})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("intent status %d: %s", rec.Code, rec.Body)
+	}
+	var resp struct {
+		DepositAddress string `json:"deposit_address"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &resp)
+	hex20, _ := TronAddressToHex20(resp.DepositAddress)
+
+	txDust := "a" + strings.Repeat("1", 63)
+	txRevert := "b" + strings.Repeat("2", 63)
+	txWrongContract := "c" + strings.Repeat("3", 63)
+	txConfirming := "d" + strings.Repeat("4", 63)
+
+	addBoth := func(id string, tx *tronTransaction, info *tronTransactionInfo) {
+		s1.mu.Lock()
+		s1.txs[id], s1.infos[id] = tx, info
+		s1.mu.Unlock()
+		s2.mu.Lock()
+		s2.txs[id], s2.infos[id] = tx, info
+		s2.mu.Unlock()
+	}
+
+	tx1, info1 := makeTronTransferFixture(txDust, testTronUSDTContractHex20, testTronSenderHex20, hex20, big.NewInt(4_990_000), 68_000_100, "SUCCESS", "SUCCESS", true)
+	addBoth(txDust, tx1, info1)
+
+	tx2, info2 := makeTronTransferFixture(txRevert, testTronUSDTContractHex20, testTronSenderHex20, hex20, big.NewInt(15_000_000), 68_000_101, "REVERT", "REVERT", true)
+	addBoth(txRevert, tx2, info2)
+
+	tx3, info3 := makeTronTransferFixture(txWrongContract, testFakeUSDTContractHex20, testTronSenderHex20, hex20, big.NewInt(25_000_000), 68_000_102, "SUCCESS", "SUCCESS", true)
+	addBoth(txWrongContract, tx3, info3)
+
+	// Confirming tx has only 5 confirmations (head=68_000_200, block=68_000_195).
+	tx4, info4 := makeTronTransferFixture(txConfirming, testTronUSDTContractHex20, testTronSenderHex20, hex20, big.NewInt(10_000_000), 68_000_195, "SUCCESS", "SUCCESS", true)
+	addBoth(txConfirming, tx4, info4)
+
+	s1.mu.Lock()
+	s1.recentByAddr[resp.DepositAddress] = []string{txDust, txRevert, txWrongContract, txConfirming}
+	s1.mu.Unlock()
+
+	// Tick 1: all 4 candidates verified once; the 3 final rejections are persisted,
+	// while txConfirming stays pending (not rejected).
+	svc.tick(context.Background())
+
+	for _, id := range []string{txDust, txRevert, txWrongContract, txConfirming} {
+		if got := s1.txLookupCalls[id]; got != 1 {
+			t.Fatalf("tick 1 s1 lookup count for %s = %d, want 1", id[:8], got)
+		}
+	}
+
+	// Tick 2 (still unconfirmed): rejected txids MUST NOT be re-verified; confirming tx IS re-checked.
+	now = now.Add(20 * time.Second)
+	svc.tick(context.Background())
+
+	for _, id := range []string{txDust, txRevert, txWrongContract} {
+		if got := s1.txLookupCalls[id]; got != 1 {
+			t.Fatalf("tick 2 re-verified rejected tx %s: count=%d, want 1", id[:8], got)
+		}
+		if got := s2.txLookupCalls[id]; got != 1 {
+			t.Fatalf("tick 2 s2 re-verified rejected tx %s: count=%d, want 1", id[:8], got)
+		}
+	}
+	if got := s1.txLookupCalls[txConfirming]; got != 2 {
+		t.Fatalf("tick 2 confirming tx lookup count = %d, want 2", got)
+	}
+
+	// Advance chain head past min_confirmations -> Tick 3 credits txConfirming without touching rejected txids.
+	s1.mu.Lock()
+	s1.headBlock = 68_000_220
+	s1.mu.Unlock()
+	s2.mu.Lock()
+	s2.headBlock = 68_000_220
+	s2.mu.Unlock()
+	now = now.Add(20 * time.Second)
+	svc.tick(context.Background())
+
+	bal, err := store.PrepaidBalanceFor(context.Background(), "acct_negcache")
+	if err != nil {
+		t.Fatalf("PrepaidBalanceFor: %v", err)
+	}
+	if bal.PaidCredits != 10_000_000 {
+		t.Fatalf("PaidCredits = %d, want 10000000", bal.PaidCredits)
+	}
+	for _, id := range []string{txDust, txRevert, txWrongContract} {
+		if got := s1.txLookupCalls[id]; got != 1 {
+			t.Fatalf("tick 3 re-verified rejected tx %s: count=%d, want 1", id[:8], got)
+		}
+	}
+
+	// Tick 4: credited + rejected txids are all skipped (0 new lookups).
+	confirmCallsBefore := s1.txLookupCalls[txConfirming]
+	now = now.Add(20 * time.Second)
+	svc.tick(context.Background())
+	if s1.txLookupCalls[txConfirming] != confirmCallsBefore {
+		t.Fatalf("tick 4 re-verified already-credited tx")
+	}
+}
+
+func TestTronDeposits_BoundedPerTickAndFairAddressRotation(t *testing.T) {
+	s1 := &mockTronRPCState{headBlock: 68_000_200, txs: map[string]*tronTransaction{}, infos: map[string]*tronTransactionInfo{}, recentByAddr: map[string][]string{}}
+	s2 := &mockTronRPCState{headBlock: 68_000_200, txs: map[string]*tronTransaction{}, infos: map[string]*tronTransactionInfo{}, recentByAddr: map[string][]string{}}
+	svc, store, _, _ := newTestTronService(t, s1, s2)
+	now := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
+	svc.now = func() time.Time { return now }
+
+	recFlood := doTronReq(svc, http.MethodPost, "deposit-intent", "acct_flood", map[string]any{"rail": "tron_trc20"})
+	recReal := doTronReq(svc, http.MethodPost, "deposit-intent", "acct_real", map[string]any{"rail": "tron_trc20"})
+	var floodResp, realResp struct {
+		DepositAddress string `json:"deposit_address"`
+	}
+	_ = json.Unmarshal(recFlood.Body.Bytes(), &floodResp)
+	_ = json.Unmarshal(recReal.Body.Bytes(), &realResp)
+	floodHex20, _ := TronAddressToHex20(floodResp.DepositAddress)
+	realHex20, _ := TronAddressToHex20(realResp.DepositAddress)
+
+	// Flood acct_flood with 12 distinct dust txids.
+	floodTxIDs := make([]string, 0, 12)
+	for i := 0; i < 12; i++ {
+		txid := fmt.Sprintf("%064x", i+1)
+		floodTxIDs = append(floodTxIDs, txid)
+		tx, info := makeTronTransferFixture(txid, testTronUSDTContractHex20, testTronSenderHex20, floodHex20, big.NewInt(1_000_000), 68_000_100+uint64(i), "SUCCESS", "SUCCESS", true)
+		s1.txs[txid], s1.infos[txid] = tx, info
+		s2.txs[txid], s2.infos[txid] = tx, info
+	}
+	// Real 12 USDT deposit on acct_real.
+	txReal := "f" + strings.Repeat("e", 63)
+	txR, infoR := makeTronTransferFixture(txReal, testTronUSDTContractHex20, testTronSenderHex20, realHex20, big.NewInt(12_000_000), 68_000_150, "SUCCESS", "SUCCESS", true)
+	s1.txs[txReal], s1.infos[txReal] = txR, infoR
+	s2.txs[txReal], s2.infos[txReal] = txR, infoR
+
+	s1.recentByAddr[floodResp.DepositAddress] = floodTxIDs
+	s1.recentByAddr[realResp.DepositAddress] = []string{txReal}
+
+	// One tick MUST cap acct_flood at tronVerifyPerAddressPerTick AND still credit acct_real in the same tick.
+	svc.tick(context.Background())
+
+	floodVerified := 0
+	for _, id := range floodTxIDs {
+		floodVerified += s1.txLookupCalls[id]
+	}
+	if floodVerified != tronVerifyPerAddressPerTick {
+		t.Fatalf("flood address verified %d txids in 1 tick, want %d", floodVerified, tronVerifyPerAddressPerTick)
+	}
+	totalVerified := floodVerified + s1.txLookupCalls[txReal]
+	if totalVerified > tronVerifyPerTick {
+		t.Fatalf("total verified %d exceeded tronVerifyPerTick=%d", totalVerified, tronVerifyPerTick)
+	}
+	bal, err := store.PrepaidBalanceFor(context.Background(), "acct_real")
+	if err != nil {
+		t.Fatalf("PrepaidBalanceFor(acct_real): %v", err)
+	}
+	if bal.PaidCredits != 12_000_000 {
+		t.Fatalf("acct_real PaidCredits = %d, want 12000000 (starved by flood address)", bal.PaidCredits)
 	}
 }

@@ -95,6 +95,14 @@ CREATE TABLE IF NOT EXISTS prepaid_tron_watch (
     checked_at_utc TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_prepaid_tron_watch_recent ON prepaid_tron_watch(viewed_at_utc, checked_at_utc);
+CREATE TABLE IF NOT EXISTS prepaid_tron_rejected_txs (
+    account_id TEXT NOT NULL,
+    txid TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    rejected_at_utc TEXT NOT NULL,
+    PRIMARY KEY(account_id, txid)
+);
+CREATE INDEX IF NOT EXISTS idx_prepaid_tron_rejected_txs_at ON prepaid_tron_rejected_txs(rejected_at_utc);
 `
 
 const (

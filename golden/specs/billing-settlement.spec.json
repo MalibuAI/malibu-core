@@ -1,14 +1,15 @@
 {
   "id": "billing-settlement",
   "name": "Prepaid Balance, Fleet/Routed Split Holds, Direct Deposits, Verified Loopback Settlement & Affiliate Commission Conservation",
-  "spec_version": "1.6.0",
-  "description": "Models prepaid Base USDC confirmation (x402 EIP-3009 and direct ERC-20 deposit intents) and dual-RPC Tron TRC-20 USDT watch-only BIP-44 deposits, isolated promo credits spent strictly before paid credits across independent fleet and routed hold dimensions, coordinator-verified NVIDIA llamacpp_loopback settlement gated on confirmed funding and bound Ed25519 receipts, affiliate commission accrual/maturation/conversion strictly gated on paid credit spend, and strict conservation invariants.",
+  "spec_version": "1.7.0",
+  "description": "Models prepaid Base USDC confirmation (x402 EIP-3009 and direct ERC-20 deposit intents) and dual-RPC Tron TRC-20 USDT watch-only BIP-44 deposits (address assignment, first credit, and repeat top-ups), isolated promo credits spent strictly before paid credits across independent fleet and routed hold dimensions, coordinator-verified NVIDIA llamacpp_loopback settlement gated on confirmed funding and bound Ed25519 receipts, affiliate commission accrual/maturation/conversion strictly gated on paid credit spend, and strict conservation invariants.",
   "db_state_mapping": {
     "payment_status": "billing.sqlite:prepaid_payments.status (none | pending | credited | expired; includes idempotent Base USDC and Tron TRC-20 tx credits)",
-    "deposit_intent_status": "billing.sqlite:prepaid_deposit_intents.status (none | open | claimed | expired) and prepaid_tron_deposit_addresses (watch-only BIP-44 address assignment)",
+    "deposit_intent_status": "billing.sqlite:prepaid_deposit_intents.status (none | open | claimed | expired)",
+    "tron_address_assigned": "billing.sqlite:prepaid_tron_deposit_addresses row exists for account (false | true)",
     "fleet_hold_status": "billing.sqlite:prepaid_holds.status / promo_credit_holds(source_type='fleet').status (none | active | closed | charged)",
     "routed_hold_status": "billing.sqlite:routed_holds.status / promo_credit_holds(source_type='routed').status (none | active | charged)",
-    "paid_units": "billing.sqlite:prepaid_balances.paid_credits (normalized Base USDC units)",
+    "paid_units": "billing.sqlite:prepaid_balances.paid_credits (normalized paid credit units across Base USDC and Tron TRC-20 USDT)",
     "fleet_usdc_held": "prepaid_holds active/closed held USDC units (source_type='fleet')",
     "routed_usdc_held": "routed_holds active held USDC units (source_type='routed')",
     "spent_units": "billing.sqlite:prepaid_balances.spent_credits + routed USDC charges (paid Base USDC spend only)",
@@ -23,9 +24,10 @@
   "variables": {
     "payment_status": ["none", "pending", "credited", "expired"],
     "deposit_intent_status": ["none", "open", "claimed", "expired"],
+    "tron_address_assigned": [false, true],
     "fleet_hold_status": ["none", "active", "closed", "charged"],
     "routed_hold_status": ["none", "active", "charged"],
-    "paid_units": [0, 2],
+    "paid_units": [0, 1, 2],
     "fleet_usdc_held": [0, 1],
     "routed_usdc_held": [0, 1],
     "spent_units": [0, 1, 2],
@@ -40,6 +42,7 @@
   "initial": {
     "payment_status": "none",
     "deposit_intent_status": "none",
+    "tron_address_assigned": false,
     "fleet_hold_status": "none",
     "routed_hold_status": "none",
     "paid_units": 0,
@@ -57,7 +60,7 @@
   "actions": [
     {
       "name": "BeginPrepaidPayment",
-      "guard": "payment_status == 'none' and deposit_intent_status == 'none'",
+      "guard": "payment_status == 'none' and deposit_intent_status == 'none' and not tron_address_assigned",
       "updates": {
         "payment_status": "'pending'"
       }
@@ -79,7 +82,7 @@
     },
     {
       "name": "OpenDepositIntent",
-      "guard": "deposit_intent_status == 'none' and payment_status == 'none'",
+      "guard": "deposit_intent_status == 'none' and payment_status == 'none' and not tron_address_assigned",
       "updates": {
         "deposit_intent_status": "'open'"
       }
@@ -97,6 +100,21 @@
       "guard": "deposit_intent_status == 'open'",
       "updates": {
         "deposit_intent_status": "'expired'"
+      }
+    },
+    {
+      "name": "AssignTronDepositAddress",
+      "guard": "not tron_address_assigned and payment_status == 'none' and deposit_intent_status == 'none'",
+      "updates": {
+        "tron_address_assigned": "True"
+      }
+    },
+    {
+      "name": "CreditTronDeposit",
+      "guard": "tron_address_assigned and paid_units < 2",
+      "updates": {
+        "payment_status": "'credited'",
+        "paid_units": "paid_units + 1"
       }
     },
     {
@@ -395,7 +413,12 @@
     {
       "name": "PaidUnitsRequireConfirmedFunding",
       "expr": "paid_units == 0 or payment_status == 'credited' or deposit_intent_status == 'claimed'",
-      "description": "Paid Base USDC balance is only non-zero after on-chain x402 or direct deposit confirmation."
+      "description": "Paid credit balance is only non-zero after on-chain x402, direct Base USDC, or dual-RPC Tron TRC-20 confirmation."
+    },
+    {
+      "name": "TronCreditRequiresAssignedAddress",
+      "expr": "not tron_address_assigned or paid_units == 0 or payment_status == 'credited'",
+      "description": "A Tron-funded account only has non-zero paid units after confirmed on-chain TRC-20 credit to its assigned watch-only address."
     },
     {
       "name": "AffiliateRequiresPaidSpend",

@@ -153,3 +153,37 @@ func TestCreditTronDeposit_AffiliateBonusAndPlanUnlock(t *testing.T) {
 		t.Fatalf("balance = %+v, want paid=20000000 promo=2000000", bal)
 	}
 }
+
+func TestRejectedTronDepositTxIDs_IdempotentAndAccountScoped(t *testing.T) {
+	_, store := newRequestAndBillingStores(t)
+	ctx := context.Background()
+	now := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
+
+	tx1 := "1111111111111111111111111111111111111111111111111111111111111111"
+	tx2 := "2222222222222222222222222222222222222222222222222222222222222222"
+
+	if err := store.RecordRejectedTronDepositTx(ctx, "acct_a", tx1, "below_min_deposit", now); err != nil {
+		t.Fatalf("RecordRejectedTronDepositTx(1): %v", err)
+	}
+	// Idempotent repeat insert must succeed without error.
+	if err := store.RecordRejectedTronDepositTx(ctx, "acct_a", tx1, "below_min_deposit", now.Add(time.Minute)); err != nil {
+		t.Fatalf("RecordRejectedTronDepositTx(repeat): %v", err)
+	}
+
+	gotA, err := store.RejectedTronDepositTxIDs(ctx, "acct_a", []string{tx1, tx2})
+	if err != nil {
+		t.Fatalf("RejectedTronDepositTxIDs(acct_a): %v", err)
+	}
+	if !gotA[tx1] || gotA[tx2] {
+		t.Fatalf("acct_a rejected = %v, want only tx1", gotA)
+	}
+
+	// Account-scoped: rejecting tx1 for acct_a does not poison acct_b.
+	gotB, err := store.RejectedTronDepositTxIDs(ctx, "acct_b", []string{tx1, tx2})
+	if err != nil {
+		t.Fatalf("RejectedTronDepositTxIDs(acct_b): %v", err)
+	}
+	if gotB[tx1] {
+		t.Fatalf("acct_b rejected = %v, want empty", gotB)
+	}
+}

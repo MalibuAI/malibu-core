@@ -1,8 +1,8 @@
 {
   "id": "provider-onboarding",
   "name": "Provider Registration, Token Lifecycle & Pool Admission",
-  "spec_version": "1.2.1",
-  "description": "Models provider token minting (at most one active token per provider_id), WS admission into pool (including optional RFC 9458 EHBP public key config attachment, coordinator-verified NVIDIA llamacpp_loopback vs sandboxed/bypassed loopback, and reversible AdmissionEvidenceStale), trust tier promotion/rejection, and custody sweep kick on revocation.",
+  "spec_version": "1.2.2",
+  "description": "Models provider token minting (at most one active token per provider_id), WS admission into pool (including optional RFC 9458 EHBP public key config attachment, coordinator-verified NVIDIA llamacpp_loopback vs sandboxed/bypassed loopback, and reversible AdmissionEvidenceStale), trust tier promotion/rejection, and custody sweep kick on revocation. Pool entries additionally track coordinator-booked QueuedPrefillTokens and expose InFlightRows() for sticky-until-saturated P2C routing; registration, token lifecycle, and pool admission actions are unchanged.",
   "db_state_mapping": {
     "token_state": "auth.sqlite:provider_tokens (none | active | revoked)",
     "pool_state": "pool.Registry:in-memory state (offline | ready | draining)",

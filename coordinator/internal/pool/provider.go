@@ -207,7 +207,11 @@ type Provider struct {
 	// forwardedInFlight is ConsumeForwardedSlot minus RestoreForwardedSlot.
 	// While it is >0 the coordinator owns occupancy; a Mac slots_free=0 from
 	// the still-running wave must not wipe a seat that just opened.
-	forwardedInFlight     int
+	forwardedInFlight int
+	// QueuedPrefillTokens tracks coordinator-booked estimated prompt prefill
+	// tokens currently in flight on this provider entry. Used by sticky-until-
+	// saturated prefix routing and Power-of-Two-Choices (P2C) spillover.
+	QueuedPrefillTokens   int64      `json:"-"`
 	ConnectedAt           time.Time  `json:"connected_at"`
 	BinaryVersion         string     `json:"binary_version"`
 	CompatibilitySetID    string     `json:"compatibility_set_id,omitempty"`
@@ -871,6 +875,27 @@ type ReceiptPubkeyPrevious struct {
 // that model.
 func (p Provider) RoutingEligible() bool {
 	return p.ListingEligible() && p.SlotsFree > 0
+}
+
+// InFlightRows returns the coordinator's best estimate of active and queued
+// inference rows on this provider entry, combining coordinator-tracked
+// forwarded dispatches, slot occupancy, and provider safety telemetry.
+func (p Provider) InFlightRows() int {
+	rows := p.forwardedInFlight
+	if p.SlotsTotal > 0 {
+		if occupied := p.SlotsTotal - p.SlotsFree; occupied > rows {
+			rows = occupied
+		}
+	}
+	if p.SafetyTelemetry != nil {
+		if tel := p.SafetyTelemetry.RequestsInFlight + p.SafetyTelemetry.RequestsQueued; tel > rows {
+			rows = tel
+		}
+	}
+	if rows < 0 {
+		return 0
+	}
+	return rows
 }
 
 // ListingEligible is RoutingEligible without the free-slot term: every
@@ -2113,6 +2138,26 @@ func (r *Registry) ForwardedInFlight(providerID, assignedID string) int {
 		return 0
 	}
 	return p.forwardedInFlight
+}
+
+func addPrefillTokensSaturating(current, delta int64) int64 {
+	if delta <= 0 {
+		return current
+	}
+	if current > math.MaxInt64-delta {
+		return math.MaxInt64
+	}
+	return current + delta
+}
+
+func releasePrefillTokensClamped(current, delta int64) int64 {
+	if delta <= 0 {
+		return current
+	}
+	if delta >= current {
+		return 0
+	}
+	return current - delta
 }
 
 // RoutableSlotsFree reports the live seat count routing may reserve against:

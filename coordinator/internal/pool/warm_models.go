@@ -73,6 +73,9 @@ type WarmModel struct {
 	// like Provider.forwardedInFlight does for the primary. It follows the
 	// member by model id across heartbeats, promotion included.
 	forwardedInFlight int
+	// QueuedPrefillTokens tracks coordinator-booked estimated prompt prefill
+	// tokens currently in flight on this warm model entry.
+	QueuedPrefillTokens int64 `json:"-"`
 	// notLoaded records a model_not_loaded answer for this member; its entry
 	// is unavailable until the next heartbeat replaces the member list.
 	notLoaded bool
@@ -228,9 +231,11 @@ func promoteWarmPrimaryLocked(p *Provider, incoming []WarmModel, inFlight map[st
 	}
 	nextPrimary := warmModelKey(incoming[0].ModelID)
 	wasFurther := false
+	var nextPrefill int64
 	for _, m := range p.WarmModels {
 		if !m.Primary && warmModelKey(m.ModelID) == nextPrimary {
 			wasFurther = true
+			nextPrefill = m.QueuedPrefillTokens
 		}
 	}
 	if !wasFurther {
@@ -238,6 +243,7 @@ func promoteWarmPrimaryLocked(p *Provider, incoming []WarmModel, inFlight map[st
 	}
 	drainEmptyServedLocked(p)
 	p.forwardedInFlight = inFlight[nextPrimary]
+	p.QueuedPrefillTokens = nextPrefill
 	p.awaitingReadyOccupancy = false
 	p.ignoredLowerReadyReport = false
 	if p.queueFullHold {
@@ -263,9 +269,10 @@ func demoteLegacyModelLocked(p *Provider, incoming []WarmModel) *WarmModel {
 		if m.Primary || warmModelKey(m.ModelID) != old {
 			continue
 		}
-		prior := &WarmModel{ModelID: m.ModelID, SlotsFree: p.SlotsFree, refusalHold: p.queueFullHold}
+		prior := &WarmModel{ModelID: m.ModelID, SlotsFree: p.SlotsFree, refusalHold: p.queueFullHold, QueuedPrefillTokens: p.QueuedPrefillTokens}
 		drainEmptyServedLocked(p)
 		p.forwardedInFlight = 0
+		p.QueuedPrefillTokens = 0
 		p.awaitingReadyOccupancy = false
 		p.ignoredLowerReadyReport = false
 		if p.queueFullHold {
@@ -356,6 +363,7 @@ func (r *Registry) applyWarmModelsLocked(p *Provider, incoming []WarmModel, inFl
 		key := warmModelKey(m.ModelID)
 		if m.Primary {
 			m.forwardedInFlight = p.forwardedInFlight
+			m.QueuedPrefillTokens = p.QueuedPrefillTokens
 			m.ExpectedModelHash = p.ExpectedModelHash
 			m.HashStatus = p.HashStatus
 			m.admissionCeilingExcluded = false
@@ -365,6 +373,9 @@ func (r *Registry) applyWarmModelsLocked(p *Provider, incoming []WarmModel, inFl
 		m.forwardedInFlight = inFlight[key]
 		m.identityPin = p.warmPins[r.SanctionKey(m.ModelID)]
 		old, known := prior[key]
+		if known {
+			m.QueuedPrefillTokens = old.QueuedPrefillTokens
+		}
 		switch {
 		case m.State != WarmModelWarm:
 			m.SlotsFree = 0
@@ -547,6 +558,7 @@ func warmEntryView(session Provider, m WarmModel) Provider {
 	v.ComputeIntegrityPassing = m.computeIntegrityPassing
 	thermal := session.capacitySafetyHold && !session.queueFullHold
 	v.forwardedInFlight = m.forwardedInFlight
+	v.QueuedPrefillTokens = m.QueuedPrefillTokens
 	v.awaitingReadyOccupancy = false
 	v.ignoredLowerReadyReport = false
 	v.queueFullHold = false
@@ -837,6 +849,57 @@ func (r *Registry) ForwardedInFlightFor(providerID, assignedID, servedModelID st
 		return 0
 	default:
 		return p.WarmModels[idx].forwardedInFlight
+	}
+}
+
+// AddQueuedPrefillTokensFor records coordinator-booked estimated prompt prefill
+// tokens on the entry serving servedModelID.
+func (r *Registry) AddQueuedPrefillTokensFor(providerID, assignedID, servedModelID string, tokens int64) bool {
+	if tokens <= 0 {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	p := r.providers[providerID]
+	if p == nil || p.AssignedID != assignedID {
+		return false
+	}
+	switch idx := warmMemberIndexLocked(p, servedModelID); idx {
+	case warmMemberSession:
+		p.QueuedPrefillTokens = addPrefillTokensSaturating(p.QueuedPrefillTokens, tokens)
+		return true
+	case warmMemberMissing:
+		return false
+	default:
+		m := mutableWarmMemberLocked(p, idx)
+		m.QueuedPrefillTokens = addPrefillTokensSaturating(m.QueuedPrefillTokens, tokens)
+		return true
+	}
+}
+
+// ReleaseQueuedPrefillTokensFor subtracts previously booked prefill tokens from
+// the entry serving servedModelID, clamped at zero so stale or duplicate
+// releases never underflow.
+func (r *Registry) ReleaseQueuedPrefillTokensFor(providerID, assignedID, servedModelID string, tokens int64) bool {
+	if tokens <= 0 {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	p := r.providers[providerID]
+	if p == nil || p.AssignedID != assignedID {
+		return false
+	}
+	switch idx := warmMemberIndexLocked(p, endedDispatchModelLocked(p, servedModelID)); idx {
+	case warmMemberSession:
+		p.QueuedPrefillTokens = releasePrefillTokensClamped(p.QueuedPrefillTokens, tokens)
+		return true
+	case warmMemberMissing:
+		return false
+	default:
+		m := mutableWarmMemberLocked(p, idx)
+		m.QueuedPrefillTokens = releasePrefillTokensClamped(m.QueuedPrefillTokens, tokens)
+		return true
 	}
 }
 

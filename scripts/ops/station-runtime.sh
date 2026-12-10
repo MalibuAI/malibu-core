@@ -1634,7 +1634,7 @@ u="$d/ops/station-updater"
   for f in malibu-station-updater.service malibu-station-updater.timer malibu-station-updater-alert@.service malibu-station-updater-reconcile.service macprovider-tier2-enforcement-reconcile.service; do
     echo "$u/$f $root/etc/systemd/system/$f"
   done
-  for g in macprovider-coordinator.service macprovider-gateway.service canary-buyer.service macprovider-archive-rotate.service stats-billing-mirror.service; do
+  for g in macprovider-coordinator.service macprovider-gateway.service macprovider-gateway@.service canary-buyer.service macprovider-archive-rotate.service stats-billing-mirror.service; do
     echo "$u/malibu-station-updater-transaction-gate.conf $root/etc/systemd/system/$g.d/50-pearl-updater-transaction-gate.conf"
   done
 } | while read -r src dst; do

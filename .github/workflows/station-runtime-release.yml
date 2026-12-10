@@ -12,6 +12,11 @@ on:
         required: false
         default: true
         type: boolean
+      reuse_unchanged_components:
+        description: "Re-publish the previous signed coordinator/gateway binary when its source is unchanged (the Pearl updater then skips restarting it). Off by default: a reused binary reports its earlier version on /healthz"
+        required: false
+        default: false
+        type: boolean
 permissions:
   contents: read
 
@@ -184,6 +189,43 @@ jobs:
           install -m 0755 "$artifact_dir/stats-billing-mirror-linux-amd64" stats-billing-mirror-linux-amd64
           install -m 0755 "$artifact_dir/stats-hardware-verifier-linux-amd64" stats-hardware-verifier-linux-amd64
 
+      - name: Reuse unchanged runtime components
+        id: component_reuse
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OPENSSL_BIN: ${{ steps.protected_openssl.outputs.bin }}
+          REUSE_INPUT: ${{ github.event.inputs.reuse_unchanged_components }}
+        run: |
+          set -euo pipefail
+          tag="${{ steps.release_source.outputs.tag }}"
+          commit="${{ steps.release_source.outputs.commit }}"
+          reuse_flag=()
+          if [ "$REUSE_INPUT" != "true" ]; then
+            reuse_flag=(--no-reuse)
+          fi
+          decisions="$RUNNER_TEMP/component-reuse.env"
+          python3 scripts/station-component-reuse.py \
+            --tag "$tag" \
+            --commit "$commit" \
+            --repository "$GITHUB_REPOSITORY" \
+            --go-version "$(cd coordinator && GOTOOLCHAIN=local go version)" \
+            --public-key ops/station-updater/release-signing-public.pem \
+            --openssl "$OPENSSL_BIN" \
+            --assets . \
+            --output "$decisions" \
+            ${reuse_flag[@]+"${reuse_flag[@]}"}
+          cat "$decisions"
+          while IFS='=' read -r key value; do
+            case "$key" in
+              COORDINATOR_EMBEDDED_VERSION) echo "coordinator_embedded=$value" >> "$GITHUB_OUTPUT" ;;
+              COORDINATOR_SOURCE_DIGEST) echo "coordinator_source_digest=$value" >> "$GITHUB_OUTPUT" ;;
+              GATEWAY_EMBEDDED_VERSION) echo "gateway_embedded=$value" >> "$GITHUB_OUTPUT" ;;
+              GATEWAY_SOURCE_DIGEST) echo "gateway_source_digest=$value" >> "$GITHUB_OUTPUT" ;;
+              *) echo "::error::unexpected component reuse decision $key" >&2; exit 1 ;;
+            esac
+          done < "$decisions"
+
       - name: Sign Malibu Station runtime metadata and checksums
         id: assets
         shell: bash
@@ -224,6 +266,10 @@ jobs:
           STATS_INVENTORY_SYNC_SHA="$stats_inventory_sync_sha" \
           STATS_BILLING_MIRROR_SHA="$stats_billing_mirror_sha" \
           STATS_HARDWARE_VERIFIER_SHA="$stats_hardware_verifier_sha" \
+          COORDINATOR_EMBEDDED_VERSION="${{ steps.component_reuse.outputs.coordinator_embedded }}" \
+          COORDINATOR_SOURCE_DIGEST="${{ steps.component_reuse.outputs.coordinator_source_digest }}" \
+          GATEWAY_EMBEDDED_VERSION="${{ steps.component_reuse.outputs.gateway_embedded }}" \
+          GATEWAY_SOURCE_DIGEST="${{ steps.component_reuse.outputs.gateway_source_digest }}" \
           python3 - <<'PY'
           import json
           import os
@@ -248,12 +294,14 @@ jobs:
                   "coordinator": {
                       "asset": "coordinator-linux-amd64",
                       "sha256": os.environ["COORDINATOR_SHA"],
-                      "embedded_version": tag,
+                      "embedded_version": os.environ["COORDINATOR_EMBEDDED_VERSION"],
+                      "source_digest": os.environ["COORDINATOR_SOURCE_DIGEST"],
                   },
                   "gateway": {
                       "asset": "gateway-linux-amd64",
                       "sha256": os.environ["GATEWAY_SHA"],
-                      "embedded_version": tag,
+                      "embedded_version": os.environ["GATEWAY_EMBEDDED_VERSION"],
+                      "source_digest": os.environ["GATEWAY_SOURCE_DIGEST"],
                   },
               },
               "catalog": None,

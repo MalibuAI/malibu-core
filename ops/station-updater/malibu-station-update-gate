@@ -23,6 +23,8 @@ DEFAULT_LOCK = Path("/run/lock/malibu-station-updater.lock")
 GATED_UNITS = {
     "macprovider-coordinator.service",
     "macprovider-gateway.service",
+    "macprovider-gateway@blue.service",
+    "macprovider-gateway@green.service",
     "canary-buyer.service",
     "macprovider-archive-rotate.service",
     "stats-billing-mirror.service",

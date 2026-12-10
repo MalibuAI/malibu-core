@@ -218,6 +218,25 @@ jobs:
           make vet-integration
           make test-integration
 
+  station-updater:
+    name: station-updater (python tests)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Install sqlite3 CLI
+        run: command -v sqlite3 || (sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends sqlite3)
+
+      - name: Pearl station updater and release component reuse tests
+        run: |
+          PYTHONDONTWRITEBYTECODE=1 python3 ops/station-updater/test_station_updater.py
+          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest -v scripts.tests.test_station_component_reuse
+
   golden-paths:
     name: golden-paths (ADR lint + formal specs + drift lock + E2E/fuzz)
     runs-on: ubuntu-latest
@@ -544,6 +563,7 @@ jobs:
       - node
       - integration
       - golden-paths
+      - station-updater
       - spec-governance
       - model-registry
       - tee-router-zdr
@@ -562,6 +582,7 @@ jobs:
           NODE_RESULT: ${{ needs.node.result }}
           INTEGRATION_RESULT: ${{ needs.integration.result }}
           GOLDEN_PATHS_RESULT: ${{ needs.golden-paths.result }}
+          STATION_UPDATER_RESULT: ${{ needs.station-updater.result }}
           SPEC_GOVERNANCE_RESULT: ${{ needs.spec-governance.result }}
           MODEL_REGISTRY_RESULT: ${{ needs.model-registry.result }}
           TEE_ROUTER_ZDR_RESULT: ${{ needs.tee-router-zdr.result }}
@@ -584,6 +605,7 @@ jobs:
           require_success "node (go vet + test)" "$NODE_RESULT"
           require_success "integration (cross-service)" "$INTEGRATION_RESULT"
           require_success "golden-paths" "$GOLDEN_PATHS_RESULT"
+          require_success "station-updater" "$STATION_UPDATER_RESULT"
           require_success "spec-governance" "$SPEC_GOVERNANCE_RESULT"
           require_success "model-registry" "$MODEL_REGISTRY_RESULT"
           require_success "tee-router zdr_ramonly" "$TEE_ROUTER_ZDR_RESULT"

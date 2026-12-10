@@ -7,6 +7,7 @@ import grp
 import hashlib
 import importlib.machinery
 import importlib.util
+import contextlib
 import io
 import json
 import os
@@ -47,7 +48,22 @@ class FixtureUpdater(updater_module.Updater):
     def audit(self, event, outcome, **fields):
         pass
 
+    def gateway_color_active(self, color):
+        # Legacy-layout fixtures run no blue/green colors; blue/green tests
+        # set running_gateway_colors.
+        return color in getattr(self, "running_gateway_colors", ())
+
+    def gateway_unit_running(self, unit):
+        color = self.gateway_unit_color(unit)
+        if color is not None:
+            return self.gateway_color_active(color)
+        return self.service_active(unit)
+
     def run_command(self, argv, *, check=True, timeout, env=None, input_text=None):
+        if list(argv[:2]) in (["systemctl", "enable"], ["systemctl", "disable"]):
+            # Boot enablement of gateway colors; recorded, never run.
+            getattr(self, "boot_enablement", []).append(list(argv))
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
         if Path(argv[0]).name in (updater_module.COORDINATOR_ASSET, updater_module.GATEWAY_ASSET):
             if "--validate-config" in argv:
                 return subprocess.CompletedProcess(argv, 0, stdout="config: ok\n", stderr="")
@@ -507,6 +523,632 @@ class PearlUpdaterTests(unittest.TestCase):
 
         self.assertEqual(recovered.version, updater_module.SemVer.parse("1.8.27"))
         self.assertEqual(recovered.provider_advertised_version, "1.8.26")
+
+    # ---- Zero-downtime rollout: blue/green gateway colors ----
+
+    def bluegreen_fixture(self, active="blue"):
+        self.updater.config = dataclasses.replace(
+            self.updater.config,
+            gateway_layout="bluegreen",
+            gateway_blue_listen="127.0.0.1:21001",
+            gateway_green_listen="127.0.0.1:21002",
+        )
+        nginx = self.root / "nginx"
+        nginx.mkdir(exist_ok=True)
+        env_dir = self.root / "etc-macprovider"
+        env_dir.mkdir(exist_ok=True)
+        self.updater.gateway_upstream_file = nginx / "gateway-active-upstream.conf"
+        self.updater.gateway_color_env_dir = env_dir
+        self.updater.buyer_hold_dropin_root = self.root / "run-systemd"
+        self.updater.state_root.mkdir(parents=True, exist_ok=True)
+        self.updater.state_root.chmod(0o700)
+        self.updater._write_gateway_color_state(active)
+        self.updater.gateway_upstream_file.write_bytes(self.updater.render_gateway_upstream(active))
+        self.updater.running_gateway_colors = {active}
+        self.running_units = {"macprovider-coordinator.service", f"macprovider-gateway@{active}.service"}
+        self.updater.service_active = lambda unit: unit in self.running_units
+        self.updater._gateway_unit = None
+
+    def test_gateway_layout_config_is_loopback_only_above_station_ports(self):
+        config = self.root / "layout.conf"
+        both = "PEARL_UPDATER_GATEWAY_BLUE_LISTEN=127.0.0.1:21001\nPEARL_UPDATER_GATEWAY_GREEN_LISTEN=[::1]:21002\n"
+        config.write_text("PEARL_UPDATER_GATEWAY_LAYOUT=bluegreen\n" + both)
+        config.chmod(0o600)
+        loaded = updater_module.load_config(config, trusted_uid=os.geteuid())
+        self.assertEqual(loaded.gateway_layout, "bluegreen")
+        self.assertEqual((loaded.gateway_blue_listen, loaded.gateway_green_listen), ("127.0.0.1:21001", "[::1]:21002"))
+        legacy = updater_module.load_config(self.root / "absent.conf")
+        self.assertEqual((legacy.gateway_layout, legacy.gateway_blue_listen), ("legacy", ""))
+        for bad in (
+            "PEARL_UPDATER_GATEWAY_LAYOUT=rainbow\n",
+            # Blue/green needs both listeners spelled out: no default ports.
+            "PEARL_UPDATER_GATEWAY_LAYOUT=bluegreen\n",
+            "PEARL_UPDATER_GATEWAY_LAYOUT=bluegreen\nPEARL_UPDATER_GATEWAY_BLUE_LISTEN=127.0.0.1:21001\n",
+            both.replace("127.0.0.1:21001", "0.0.0.0:21001"),
+            both.replace("127.0.0.1:21001", "127.0.0.1:9999"),
+            both.replace("[::1]:21002", "127.0.0.1:9443"),
+            both.replace("[::1]:21002", "127.0.0.1:21001"),
+            both.replace("[::1]:21002", "127.0.0.1:021002"),
+            both.replace("[::1]:21002", "localhost:21002"),
+            "PEARL_UPDATER_COORDINATOR_STOP_GRACE_S=121\n",
+        ):
+            with self.subTest(bad=bad):
+                config.write_text(bad)
+                with self.assertRaises(updater_module.UpdateError):
+                    updater_module.load_config(config, trusted_uid=os.geteuid())
+        config.write_text("PEARL_UPDATER_COORDINATOR_STOP_GRACE_S=0\n")
+        self.assertEqual(updater_module.load_config(config, trusted_uid=os.geteuid()).coordinator_stop_grace_s, 0)
+
+    def test_legacy_layout_refuses_running_gateway_colors(self):
+        self.updater.running_gateway_colors = {"green"}
+        with self.assertRaisesRegex(updater_module.UpdateError, "colors are running"):
+            self.updater.verify_gateway_layout()
+        self.updater.running_gateway_colors = set()
+        self.updater.verify_gateway_layout()
+        self.assertEqual(self.updater.gateway_unit, "macprovider-gateway.service")
+
+    def test_bluegreen_layout_requires_exactly_the_published_color_running(self):
+        self.bluegreen_fixture("blue")
+        self.updater.verify_gateway_layout()
+        self.assertEqual(self.updater.gateway_unit, "macprovider-gateway@blue.service")
+        self.assertEqual(
+            self.updater.buyer_hold_dropin,
+            self.root / "run-systemd" / "macprovider-gateway@blue.service.d" / updater_module.BUYER_HOLD_DROPIN.name,
+        )
+        # The previous rollout's color is still draining.
+        self.updater.running_gateway_colors = {"blue", "green"}
+        with self.assertRaisesRegex(updater_module.UpdateError, "still running"):
+            self.updater.verify_gateway_layout()
+        self.updater.running_gateway_colors = {"blue"}
+        self.running_units.add("macprovider-gateway.service")
+        with self.assertRaisesRegex(updater_module.UpdateError, "legacy gateway unit is running"):
+            self.updater.verify_gateway_layout()
+        self.running_units.discard("macprovider-gateway.service")
+        self.updater.gateway_upstream_file.write_bytes(self.updater.render_gateway_upstream("green"))
+        with self.assertRaisesRegex(updater_module.UpdateError, "serves green"):
+            self.updater.verify_gateway_layout()
+        self.updater.gateway_upstream_file.write_bytes(b"server 127.0.0.1:9443;\n")
+        with self.assertRaisesRegex(updater_module.UpdateError, "no recognised color"):
+            self.updater.verify_gateway_layout()
+        self.updater.gateway_upstream_file.write_bytes(self.updater.render_gateway_upstream("blue"))
+        self.updater.running_gateway_colors = set()
+        with self.assertRaisesRegex(updater_module.UpdateError, "active blue gateway color is not running"):
+            self.updater.verify_gateway_layout()
+        self.updater.gateway_color_state_path.unlink()
+        with self.assertRaisesRegex(updater_module.UpdateError, "no active color record"):
+            self.updater.verify_gateway_layout()
+
+    def zero_downtime_journal(self):
+        release = self.verify()
+        self.updater._start_journal(release, updater_module.SemVer.parse("1.8.26"))
+        return release
+
+    def test_a_color_starts_from_the_installed_gateway_and_never_under_a_running_process(self):
+        self.bluegreen_fixture("blue")
+        self.zero_downtime_journal()
+        install = self.updater.install_root
+        install.mkdir(parents=True, exist_ok=True)
+        (install / "gateway").write_bytes(b"candidate gateway")
+        (install / "gateway").chmod(0o755)
+        self.updater.prepare_gateway_color_start("macprovider-gateway@green.service")
+        self.assertEqual((install / "gateway-green").read_bytes(), b"candidate gateway")
+        self.assertEqual(stat.S_IMODE((install / "gateway-green").stat().st_mode), 0o755)
+        self.assertEqual(
+            (self.updater.gateway_color_env_dir / "gateway-green.env").read_text(),
+            "MACPROVIDER_GATEWAY_LISTEN=127.0.0.1:21002\n",
+        )
+        # A running color keeps its binary even when the installed one moved on.
+        (install / "gateway-blue").write_bytes(b"serving gateway")
+        self.updater.prepare_gateway_color_start("macprovider-gateway@blue.service")
+        self.assertEqual((install / "gateway-blue").read_bytes(), b"serving gateway")
+        self.assertFalse((self.updater.gateway_color_env_dir / "gateway-blue.env").exists())
+        # The legacy unit is untouched by the color hook.
+        self.updater.prepare_gateway_color_start("macprovider-gateway.service")
+
+    def test_publish_swaps_the_upstream_reloads_nginx_and_waits_for_the_color(self):
+        self.bluegreen_fixture("blue")
+        self.zero_downtime_journal()
+        calls = []
+        self.updater.run_command = lambda argv, **_kw: calls.append(list(argv)) or subprocess.CompletedProcess(argv, 0, "", "")
+        self.updater.get_json = mock.Mock(return_value={"status": "ok", "version": "v1.8.27"})
+        self.updater.audit = mock.Mock()
+        self.updater.publish_gateway_color("green", "v1.8.27")
+        self.assertEqual(calls, [["nginx", "-t", "-q"], ["systemctl", "reload", "nginx.service"]])
+        self.assertEqual(self.updater.published_gateway_color(), "green")
+        self.assertEqual(self.updater.active_gateway_color(), "green")
+        self.assertEqual(self.updater.gateway_unit, "macprovider-gateway@green.service")
+        self.assertEqual(self.updater.journal["gateway_unit"], "macprovider-gateway@green.service")
+        self.assertEqual(stat.S_IMODE(self.updater.gateway_upstream_file.stat().st_mode), 0o644)
+        # Republishing the same color is idempotent (reconcile): no reload.
+        calls.clear()
+        self.updater.publish_gateway_color("green", "v1.8.27")
+        self.assertEqual(calls, [])
+
+    def test_publish_rejected_by_nginx_keeps_the_previous_color(self):
+        self.bluegreen_fixture("blue")
+        self.zero_downtime_journal()
+        calls = []
+
+        def run_command(argv, **_kw):
+            calls.append(list(argv))
+            code = 1 if argv[:2] == ["nginx", "-t"] else 0
+            return subprocess.CompletedProcess(argv, code, "", "bad upstream")
+
+        self.updater.run_command = run_command
+        with self.assertRaisesRegex(updater_module.UpdateError, "nginx rejected"):
+            self.updater.publish_gateway_color("green", "v1.8.27")
+        self.assertEqual(self.updater.published_gateway_color(), "blue")
+        self.assertEqual(self.updater.active_gateway_color(), "blue")
+        self.assertEqual(calls[-1], ["systemctl", "reload", "nginx.service"])
+
+    def zero_downtime_selection_fixture(self, *, coordinator_sha=None, gateway_sha=None, active_binary=None):
+        self.make_bundle(runtime_only=True)
+        release = self.verify()
+        self.bluegreen_fixture("blue")
+        staged = self.root / "staged.yaml"
+        staged.write_text("advertised: same\n")
+        self.updater.config_update = updater_module.ConfigUpdate(
+            target=self.root / "coordinator.yaml",
+            staged=staged,
+            original_sha256=updater_module.sha256_file(staged),
+            previous_version="1.8.26",
+            next_version="1.8.26",
+        )
+        install = self.updater.install_root
+        install.mkdir(parents=True, exist_ok=True)
+        (install / "gateway-blue").write_bytes(active_binary or b"blue binary")
+        self.updater.installed_release = mock.Mock(
+            return_value=updater_module.InstalledRelease(
+                updater_module.SemVer.parse("1.8.26"),
+                updater_module.SemVer.parse("1.8.26"),
+                coordinator_sha or release.coordinator.sha256,
+                gateway_sha or "0" * 64,
+                {"version": "1.8.26"},
+            )
+        )
+        self.updater.capture_database_paths = mock.Mock()
+        self.updater.database_snapshot_decision = mock.Mock(return_value=(True, {"reason": "same schema"}))
+        self.updater._start_journal(release, updater_module.SemVer.parse("1.8.26"))
+        self.updater.audit = mock.Mock()
+        return release
+
+    def test_zero_downtime_plan_restarts_only_changed_components(self):
+        release = self.zero_downtime_selection_fixture()
+        plan = self.updater.select_zero_downtime_plan(release)
+        self.assertEqual(plan, updater_module.ZeroDowntimePlan("blue", "green", False, True))
+        self.assertEqual(self.updater.journal["deploy_mode"], "zero_downtime")
+        self.assertEqual(
+            updater_module.ZeroDowntimePlan.from_journal(self.updater.journal["zero_downtime"]),
+            plan,
+        )
+        # A changed coordinator restarts; an unchanged gateway keeps serving.
+        release = self.zero_downtime_selection_fixture(
+            coordinator_sha="1" * 64,
+            gateway_sha=None,
+        )
+        gateway = (release.directory / release.gateway.asset).read_bytes()
+        (self.updater.install_root / "gateway-blue").write_bytes(gateway)
+        self.updater.installed_release.return_value = dataclasses.replace(
+            self.updater.installed_release.return_value,
+            gateway_sha256=release.gateway.sha256,
+        )
+        plan = self.updater.select_zero_downtime_plan(release)
+        self.assertEqual(plan, updater_module.ZeroDowntimePlan("blue", "green", True, False))
+
+    def test_zero_downtime_falls_back_to_the_full_path_when_a_rollback_point_is_needed(self):
+        release = self.zero_downtime_selection_fixture()
+        self.updater.database_snapshot_decision.return_value = (False, {"reason": "fingerprints differ"})
+        self.assertIsNone(self.updater.select_zero_downtime_plan(release))
+        self.assertEqual(self.updater.journal["deploy_mode"], "full")
+        self.updater.database_snapshot_decision.return_value = (True, {})
+        self.updater.force_snapshot = True
+        self.assertIsNone(self.updater.select_zero_downtime_plan(release))
+        self.updater.force_snapshot = False
+        self.updater.config_update.staged.write_text("advertised: changed\n")
+        self.assertIsNone(self.updater.select_zero_downtime_plan(release))
+        self.updater.config = dataclasses.replace(self.updater.config, gateway_layout="legacy")
+        self.updater.running_gateway_colors = set()
+        self.assertIsNone(self.updater.select_zero_downtime_plan(release))
+
+    def test_zero_downtime_apply_never_stops_the_serving_gateway(self):
+        release = self.verify()
+        plan = updater_module.ZeroDowntimePlan("blue", "green", False, True)
+        order = []
+        tx = self.root / "state" / "transactions" / "9-v1.8.27"
+        self.updater.verify_buyer_canary_rollout_posture = mock.Mock()
+        self.updater.select_zero_downtime_plan = mock.Mock(return_value=plan)
+        self.updater.capture_rollout_state = mock.Mock(side_effect=lambda **kw: order.append(("capture", kw)))
+        self.updater.enter_deadman_maintenance = mock.Mock()
+        self.updater.stop_for_rollout = mock.Mock(side_effect=AssertionError("full-path quiesce"))
+        self.updater.quiesce_for_zero_downtime = mock.Mock(side_effect=lambda: order.append("quiesce"))
+        self.updater.snapshot = mock.Mock(side_effect=lambda _r: (order.append("copy"), setattr(self.updater, "transaction", tx)))
+        self.updater._database_snapshot_rows = mock.Mock(return_value=[])
+        self.updater.install_release = mock.Mock(side_effect=lambda _r, p=None: order.append(("install", p)))
+        self.updater.roll_zero_downtime = mock.Mock(side_effect=lambda _r, _p: order.append("roll"))
+        self.updater.verify_rollout = mock.Mock(side_effect=AssertionError("full-path restart"))
+        self.updater.persist_success = mock.Mock(side_effect=lambda *_a: order.append("commit"))
+        self.updater.restore_deadman_monitoring = mock.Mock()
+        self.updater.retire_previous_gateway_color = mock.Mock(side_effect=lambda _p: order.append("retire"))
+        self.updater.apply(release, updater_module.SemVer.parse("1.8.26"))
+        self.assertEqual(
+            order,
+            [("capture", {"provider_restart": False}), "quiesce", "copy", ("install", plan), "roll", "commit", "retire"],
+        )
+
+    def test_zero_downtime_failure_rolls_back_without_retiring_the_serving_color(self):
+        release = self.verify()
+        plan = updater_module.ZeroDowntimePlan("blue", "green", True, True)
+        self.updater.verify_buyer_canary_rollout_posture = mock.Mock()
+        self.updater.select_zero_downtime_plan = mock.Mock(return_value=plan)
+        self.updater.capture_rollout_state = mock.Mock()
+        self.updater.enter_deadman_maintenance = mock.Mock()
+        self.updater.quiesce_for_zero_downtime = mock.Mock()
+        self.updater.snapshot = mock.Mock(side_effect=lambda _r: setattr(self.updater, "transaction", self.root / "tx"))
+        self.updater._database_snapshot_rows = mock.Mock(return_value=[])
+        self.updater.install_release = mock.Mock()
+        self.updater.roll_zero_downtime = mock.Mock(side_effect=updater_module.UpdateError("candidate unhealthy"))
+        self.updater.restore_zero_downtime_transaction = mock.Mock()
+        self.updater.restore_deadman_monitoring = mock.Mock()
+        self.updater.retire_previous_gateway_color = mock.Mock()
+        self.updater.capture_rollout_state.return_value = None
+        with self.assertRaisesRegex(updater_module.UpdateError, "candidate unhealthy"):
+            self.updater.apply(release, updater_module.SemVer.parse("1.8.26"))
+        self.updater.restore_zero_downtime_transaction.assert_called_once_with()
+        self.updater.retire_previous_gateway_color.assert_not_called()
+
+    def test_zero_downtime_snapshot_with_databases_is_refused(self):
+        release = self.verify()
+        self.updater.verify_buyer_canary_rollout_posture = mock.Mock()
+        self.updater.select_zero_downtime_plan = mock.Mock(return_value=updater_module.ZeroDowntimePlan("blue", "green", False, True))
+        self.updater.capture_rollout_state = mock.Mock()
+        self.updater.enter_deadman_maintenance = mock.Mock()
+        self.updater.quiesce_for_zero_downtime = mock.Mock()
+        self.updater.snapshot = mock.Mock(side_effect=lambda _r: setattr(self.updater, "transaction", self.root / "tx"))
+        self.updater._database_snapshot_rows = mock.Mock(return_value=[{"source": "/srv/gateway.db"}])
+        self.updater.install_release = mock.Mock()
+        self.updater.restore_zero_downtime_pre_mutation = mock.Mock()
+        self.updater.restore_deadman_monitoring = mock.Mock()
+        self.updater.previous_services = {"macprovider-coordinator.service": True, "macprovider-gateway.service": True}
+        with self.assertRaisesRegex(updater_module.UpdateError, "cannot carry a database rollback point"):
+            self.updater.apply(release, updater_module.SemVer.parse("1.8.26"))
+        self.updater.install_release.assert_not_called()
+        self.updater.restore_zero_downtime_pre_mutation.assert_called_once_with()
+
+    def roll_fixture(self, plan):
+        self.make_bundle(runtime_only=True)
+        release = self.verify()
+        self.bluegreen_fixture("blue")
+        calls = []
+        self.updater.systemctl = lambda action, unit: calls.append((action, unit))
+        for name in (
+            "verify_runtime_only_buyer_canary_policy",
+            "ensure_coordinator_request_log_indexes",
+            "verify_live_runtime_binding",
+            "restore_auxiliary_services",
+            "prove_serving_recovery",
+            "verify_buyer_canary_rollout_posture",
+            "restore_auxiliary_timers",
+            "_restore_canary_timer",
+            "start_gateway_color",
+            "publish_gateway_color",
+            "restart_coordinator_fast",
+        ):
+            setattr(self.updater, name, mock.Mock())
+        self.updater.local_coordinator_ready = mock.Mock(return_value=True)
+        self.updater.audit = mock.Mock()
+        return release, calls
+
+    def test_gateway_only_rollout_keeps_the_coordinator_running(self):
+        plan = updater_module.ZeroDowntimePlan("blue", "green", False, True)
+        release, calls = self.roll_fixture(plan)
+        self.updater.roll_zero_downtime(release, plan)
+        self.updater.restart_coordinator_fast.assert_not_called()
+        self.updater.start_gateway_color.assert_called_once_with(release, "green")
+        self.updater.publish_gateway_color.assert_called_once_with("green", release.gateway.embedded_version)
+        self.assertEqual(calls, [])
+
+    def test_coordinator_only_rollout_keeps_the_gateway_color(self):
+        plan = updater_module.ZeroDowntimePlan("blue", "green", True, False)
+        release, calls = self.roll_fixture(plan)
+        self.updater.roll_zero_downtime(release, plan)
+        self.updater.restart_coordinator_fast.assert_called_once_with(release)
+        self.updater.start_gateway_color.assert_not_called()
+        self.updater.publish_gateway_color.assert_not_called()
+
+    def test_catalog_release_never_takes_the_zero_downtime_path(self):
+        plan = updater_module.ZeroDowntimePlan("blue", "green", False, True)
+        release, _calls = self.roll_fixture(plan)
+        release = dataclasses.replace(release, catalog=updater_module.CatalogRelease("r", "p", {}))
+        with self.assertRaisesRegex(updater_module.UpdateError, "catalog-bound"):
+            self.updater.roll_zero_downtime(release, plan)
+
+    def test_fast_coordinator_restart_waits_only_a_bounded_grace(self):
+        release = self.zero_downtime_journal()
+        self.updater.config = dataclasses.replace(self.updater.config, coordinator_stop_grace_s=3)
+        calls = []
+        self.updater.systemctl = lambda action, unit: calls.append((action, unit))
+        self.updater.assert_unit_quiescent = mock.Mock()
+        self.updater.service_active = mock.Mock(return_value=True)
+        self.updater.local_coordinator_ready = mock.Mock(return_value=True)
+        self.updater.get_json = mock.Mock(return_value={"requests_active": 4})
+        sleeps = []
+        self.updater.sleep = sleeps.append
+        self.updater.audit = mock.Mock()
+        self.updater.restart_coordinator_fast(release)
+        self.assertEqual(sleeps, [1, 1, 1])
+        self.assertEqual(calls, [("stop", "macprovider-coordinator.service"), ("start", "macprovider-coordinator.service")])
+        self.assertTrue(self.updater.journal["zero_downtime_coordinator_touched"])
+        self.assertEqual(self.audit_events()["coordinator_stop_grace"].args[1], "expired")
+
+    def test_candidate_color_is_proven_before_it_is_published(self):
+        self.bluegreen_fixture("blue")
+        release = self.zero_downtime_journal()
+        calls = []
+        self.updater.systemctl = lambda action, unit: calls.append((action, unit))
+        self.running_units.add("macprovider-gateway@green.service")
+        self.updater.get_json = mock.Mock(return_value={"status": "ok", "version": release.gateway.embedded_version})
+        self.updater._prove_live_service_binary = mock.Mock()
+        self.updater.audit = mock.Mock()
+        self.updater.start_gateway_color(release, "green")
+        self.assertEqual(calls, [("start", "macprovider-gateway@green.service")])
+        self.assertEqual(self.updater.get_json.call_args.args[0], "http://127.0.0.1:21002/healthz")
+        self.updater._prove_live_service_binary.assert_called_once_with(
+            "macprovider-gateway@green.service",
+            self.updater.install_root / "gateway-green",
+            release.gateway.sha256,
+            release.gateway.embedded_version,
+            None,
+        )
+        self.assertTrue(self.updater.journal["zero_downtime_candidate_touched"])
+
+    def test_zero_downtime_rollback_points_back_at_the_previous_color(self):
+        self.bluegreen_fixture("green")
+        self.zero_downtime_journal()
+        self.updater.journal["zero_downtime_candidate_touched"] = True
+        plan = updater_module.ZeroDowntimePlan("blue", "green", False, True)
+        previous = updater_module.RuntimeIdentity("v1.8.26", "v1.8.26", "1.8.26")
+        self.running_units.add("macprovider-gateway@blue.service")
+        calls = []
+        self.updater.systemctl = lambda action, unit: calls.append((action, unit))
+        self.updater.color_gateway_version = mock.Mock(return_value="v1.8.26")
+        self.updater.publish_gateway_color = mock.Mock()
+        commands = []
+        self.updater.run_command = lambda argv, **_kw: commands.append(list(argv)) or subprocess.CompletedProcess(argv, 0, "", "")
+        self.updater.audit = mock.Mock()
+        self.updater._restore_zero_downtime_services(plan, previous)
+        self.updater.publish_gateway_color.assert_called_once_with("blue", "v1.8.26")
+        self.assertEqual(
+            commands,
+            [
+                ["systemctl", "enable", "macprovider-gateway@blue.service"],
+                ["systemctl", "disable", "macprovider-gateway@green.service"],
+                ["systemctl", "stop", "--no-block", "macprovider-gateway@green.service"],
+            ],
+        )
+        # The coordinator was never restarted, so the rollback leaves it alone.
+        self.assertEqual(calls, [])
+        # A stopped previous color is started (from the restored binary) first.
+        self.running_units.discard("macprovider-gateway@blue.service")
+        self.updater._restore_zero_downtime_services(plan, previous)
+        self.assertEqual(calls, [("start", "macprovider-gateway@blue.service")])
+
+    def test_reconcile_after_a_reboot_starts_the_coordinator_and_the_active_color(self):
+        # The transaction gate held both back at boot; nothing was touched.
+        self.bluegreen_fixture("blue")
+        self.zero_downtime_journal()
+        plan = updater_module.ZeroDowntimePlan("blue", "green", False, True)
+        previous = updater_module.RuntimeIdentity("v1.8.26", "v1.8.26", "1.8.26")
+        self.running_units.clear()
+        calls = []
+        self.updater.systemctl = lambda action, unit: calls.append((action, unit))
+        self.updater.local_coordinator_identity_ready = mock.Mock(return_value=True)
+        self.updater.color_gateway_version = mock.Mock(return_value="v1.8.26")
+        self.updater.publish_gateway_color = mock.Mock()
+        self.updater.boot_enablement = []
+        self.updater._restore_zero_downtime_services(plan, previous)
+        self.assertEqual(
+            calls,
+            [("start", "macprovider-coordinator.service"), ("start", "macprovider-gateway@blue.service")],
+        )
+        self.updater.publish_gateway_color.assert_not_called()
+        self.assertEqual(
+            self.updater.boot_enablement,
+            [
+                ["systemctl", "enable", "macprovider-gateway@blue.service"],
+                ["systemctl", "disable", "macprovider-gateway@green.service"],
+            ],
+        )
+
+    def test_a_draining_unit_counts_as_running(self):
+        for state, job, running in (
+            ("deactivating", "", True),
+            ("active", "", True),
+            ("inactive", "42", True),
+            ("inactive", "", False),
+            ("failed", "0", False),
+        ):
+            with self.subTest(state=state, job=job):
+                self.updater.run_command = mock.Mock(
+                    return_value=subprocess.CompletedProcess([], 0, f"ActiveState={state}\nJob={job}\n", "")
+                )
+                self.assertEqual(updater_module.Updater.unit_running(self.updater, "x.service"), running)
+        self.updater.run_command = mock.Mock(return_value=subprocess.CompletedProcess([], 1, "", "no bus"))
+        with self.assertRaisesRegex(updater_module.UpdateError, "could not read the state"):
+            updater_module.Updater.unit_running(self.updater, "x.service")
+
+    def test_layout_verification_converges_boot_colors_and_retires_an_orphan(self):
+        # A crash after an earlier commit left the previous color running
+        # and enabled.
+        self.bluegreen_fixture("green")
+        self.running_units.add("macprovider-gateway@blue.service")
+        self.updater.running_gateway_colors = {"green"}
+        commands = []
+
+        def run(argv, **_kw):
+            commands.append(list(argv))
+            if argv[:3] == ["systemctl", "stop", "--no-block"]:
+                self.updater.running_gateway_colors = {"blue", "green"}  # now draining
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        self.updater.run_command = run
+        self.updater.audit = mock.Mock()
+        # It retires the orphan, then refuses while it drains.
+        with self.assertRaisesRegex(updater_module.UpdateError, "blue gateway color is still running"):
+            self.updater.verify_gateway_layout()
+        self.assertEqual(
+            commands,
+            [
+                ["systemctl", "enable", "macprovider-gateway@green.service"],
+                ["systemctl", "disable", "macprovider-gateway@blue.service"],
+                ["systemctl", "stop", "--no-block", "macprovider-gateway@blue.service"],
+            ],
+        )
+
+    def test_unchanged_processes_skip_the_start_time_proof(self):
+        self.updater.release_identity = mock.Mock(return_value=mock.Mock())
+        self.updater.local_coordinator_identity_ready = mock.Mock(return_value=True)
+        self.updater.local_gateway_identity_ready = mock.Mock(return_value=True)
+        runtime = mock.Mock(base_config=self.root / "coordinator.yaml", overlay_config=None)
+        runtime.base_config.write_text("x: 1\n")
+        gateway_config = self.root / "gateway.yaml"
+        gateway_config.write_text("y: 1\n")
+        self.updater.coordinator_runtime = mock.Mock(return_value=runtime)
+        self.updater.gateway_config_path = mock.Mock(return_value=gateway_config)
+        self.updater._prove_live_service_binary = mock.Mock(return_value={"pid": 1, "inode": 2})
+        self.updater.audit = mock.Mock()
+        fake = mock.Mock(catalog=None, release_lane="stable")
+        updater_module.Updater.verify_live_runtime_binding(
+            self.updater, fake, coordinator_restarted=False, gateway_restarted=True
+        )
+        coordinator_call, gateway_call = self.updater._prove_live_service_binary.call_args_list
+        self.assertIsNone(coordinator_call.args[4])
+        self.assertIsInstance(gateway_call.args[4], int)
+
+    def test_offline_copy_refuses_a_hot_rollback_journal(self):
+        database = self.root / "hot.sqlite"
+        database.write_bytes(b"db")
+        (self.root / "hot.sqlite-journal").write_bytes(b"pending")
+        self.updater.run_command = mock.Mock()
+        with self.assertRaisesRegex(updater_module.UpdateError, "hot rollback journal"):
+            self.updater.offline_database_copy(database, self.root / "copy.sqlite")
+        self.updater.run_command.assert_not_called()
+
+    def test_bluegreen_hold_cleanup_removes_every_color_drop_in(self):
+        self.bluegreen_fixture("blue")
+        for color in ("blue", "green"):
+            path = self.root / "run-systemd" / f"macprovider-gateway@{color}.service.d" / updater_module.BUYER_HOLD_DROPIN.name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("[Service]\n")
+        self.updater._service_properties = mock.Mock(return_value={"DropInPaths": ""})
+        self.updater._daemon_reload = mock.Mock()
+        self.assertTrue(self.updater.remove_buyer_hold_dropin("reconcile"))
+        self.assertFalse(any((self.root / "run-systemd").rglob(updater_module.BUYER_HOLD_DROPIN.name)))
+        self.updater._daemon_reload.assert_called_once_with()
+
+    def test_zero_downtime_rollback_restores_only_changed_binaries(self):
+        install = self.updater.install_root
+        install.mkdir(parents=True, exist_ok=True)
+        tx = self.root / "tx-binaries"
+        tx.mkdir()
+        for name, live, saved in (("coordinator", b"same", b"same"), ("gateway", b"new gw", b"old gw")):
+            (install / name).write_bytes(live)
+            (tx / name).write_bytes(saved)
+        installed = []
+        self.updater.atomic_install = lambda source, destination: installed.append(destination.name)
+        self.updater._restore_operator_artifacts = mock.Mock()
+        self.updater._restore_stats_sidecar_holds = mock.Mock()
+        self.updater._restore_changed_binaries(tx)
+        self.assertEqual(installed, ["gateway"])
+
+    def test_retiring_the_previous_color_requires_the_candidate_to_be_published(self):
+        self.bluegreen_fixture("green")
+        self.running_units.add("macprovider-gateway@blue.service")
+        commands = []
+        self.updater.run_command = lambda argv, **_kw: commands.append(list(argv)) or subprocess.CompletedProcess(argv, 0, "", "")
+        self.updater.audit = mock.Mock()
+        self.updater.retire_previous_gateway_color(updater_module.ZeroDowntimePlan("blue", "green", False, True))
+        self.assertEqual(
+            commands,
+            [
+                ["systemctl", "enable", "macprovider-gateway@green.service"],
+                ["systemctl", "disable", "macprovider-gateway@blue.service"],
+                ["systemctl", "stop", "--no-block", "macprovider-gateway@blue.service"],
+            ],
+        )
+        commands.clear()
+        # Never stop the color the listener still serves; a failed retire
+        # raises the independent alert.
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.updater.retire_previous_gateway_color(updater_module.ZeroDowntimePlan("green", "blue", False, True))
+        self.assertEqual(
+            commands,
+            [["systemctl", "start", "--no-block", updater_module.GATEWAY_COLOR_CONVERGE_ALERT]],
+        )
+        commands.clear()
+        self.updater.retire_previous_gateway_color(updater_module.ZeroDowntimePlan("blue", "green", True, False))
+        self.assertEqual(commands, [])
+
+    def test_zero_downtime_journal_plan_is_validated(self):
+        good = {"active_color": "blue", "candidate_color": "green", "coordinator_restart": False, "gateway_swap": True}
+        self.assertEqual(updater_module.ZeroDowntimePlan.from_journal(good).candidate_color, "green")
+        for bad in (
+            None,
+            {**good, "candidate_color": "blue"},
+            {**good, "active_color": "red"},
+            {**good, "gateway_swap": 1},
+            {**good, "extra": True},
+        ):
+            with self.subTest(bad=bad), self.assertRaises(updater_module.UpdateError):
+                updater_module.ZeroDowntimePlan.from_journal(bad)
+
+    def test_reused_component_may_carry_an_earlier_embedded_version(self):
+        def reuse(version):
+            def mutate(metadata):
+                metadata["components"]["coordinator"]["embedded_version"] = version
+            return mutate
+
+        self.resign_bundle(reuse("v1.8.20"))
+        release = self.verify()
+        self.assertEqual(release.coordinator.embedded_version, "v1.8.20")
+        self.assertEqual(self.updater.release_identity(release).coordinator_version, "v1.8.20")
+        self.assertEqual(self.updater.release_identity(release).gateway_version, "v1.8.27")
+        self.updater._start_journal(release, updater_module.SemVer.parse("1.8.26"))
+        self.assertEqual(self.updater.journal["release"]["coordinator_embedded_version"], "v1.8.20")
+        self.assertNotIn("gateway_embedded_version", self.updater.journal["release"])
+        recovered = self.updater.committed_release(self.updater.journal["release"])
+        self.assertEqual(recovered.coordinator.embedded_version, "v1.8.20")
+        self.assertEqual(recovered.gateway.embedded_version, "v1.8.27")
+        coherent = updater_module.InstalledRelease(
+            updater_module.SemVer.parse("1.8.20"),
+            updater_module.SemVer.parse("1.8.27"),
+            release.coordinator.sha256,
+            release.gateway.sha256,
+            {
+                "schema_version": 1,
+                "version": "1.8.27",
+                "tag": "v1.8.27",
+                "commit": release.commit,
+                "coordinator_sha256": release.coordinator.sha256,
+                "gateway_sha256": release.gateway.sha256,
+                **(
+                    {"catalog_release_id": release.catalog.release_id, "catalog_policy_version": release.catalog.policy_version}
+                    if release.catalog is not None
+                    else {}
+                ),
+            },
+        )
+        self.assertTrue(coherent.is_coherent_with(release))
+        self.assertFalse(dataclasses.replace(coherent, coordinator=updater_module.SemVer.parse("1.8.27")).is_coherent_with(release))
+        for bad in ("v1.8.28", "1.8.20", "v1.8", None):
+            with self.subTest(bad=bad):
+                self.resign_bundle(reuse(bad))
+                with self.assertRaisesRegex(updater_module.UpdateError, "embedded version invalid"):
+                    self.verify()
+
+    def test_snapshot_flag_requires_apply(self):
+        with self.assertRaisesRegex(updater_module.UpdateError, "only valid with --apply"):
+            updater_module.main(["--plan", "--snapshot"])
+        self.assertTrue(updater_module.parse_args(["--apply", "--snapshot"]).snapshot)
 
     def test_runtime_only_release_verifies_without_catalog_feed_assets(self):
         self.make_bundle(runtime_only=True)
@@ -4968,6 +5610,13 @@ class PearlUpdaterTests(unittest.TestCase):
                 self.updater.verify_canary_authority()
 
     def test_canary_rollout_authority_hashes_match_issue_825_duplicate_fleet_runtime(self):
+        present = subprocess.run(
+            ["git", "-C", str(REPO_ROOT), "cat-file", "-e", f"{updater_module.CANARY_AUTHORITY_COMMIT}^{{commit}}"],
+            capture_output=True,
+        )
+        if present.returncode != 0:
+            # The authority commit predates this repository's history.
+            self.skipTest("canary authority commit is not in this repository's history")
         sources = {
             Path("/opt/macprovider-canary-buyer/probe.mjs"):
                 REPO_ROOT / "test/e2e/canary-buyer/probe.mjs",
@@ -7512,6 +8161,7 @@ class PearlUpdaterTests(unittest.TestCase):
         self.updater.audit = mock.Mock()
         self.sqlite_calls = []
         self.quick_check_output = "ok\n"
+        self.checkpoint_output = "0|0|0\n"
         self.schema_result = (0, self.LIVE_SCHEMA_OUTPUT)
         self.updater._sqlite_binary = "/opt/sqlite/bin/sqlite3"
         original_run = self.updater.run_command
@@ -7520,9 +8170,8 @@ class PearlUpdaterTests(unittest.TestCase):
             if argv[0] != "/opt/sqlite/bin/sqlite3":
                 return original_run(argv, check=check, timeout=timeout, env=env, input_text=input_text)
             self.sqlite_calls.append(list(argv))
-            if argv[-1].startswith(".backup"):
-                Path(argv[-1].split("'")[1]).write_bytes(b"snapshot-database")
-                return subprocess.CompletedProcess(argv, 0, "", "")
+            if "wal_checkpoint" in argv[-1]:
+                return subprocess.CompletedProcess(argv, 0, self.checkpoint_output, "")
             if "quick_check" in argv[-1]:
                 return subprocess.CompletedProcess(argv, 0, self.quick_check_output, "")
             if "sqlite_master" in argv[-1]:
@@ -7567,17 +8216,91 @@ class PearlUpdaterTests(unittest.TestCase):
         # rollback rule compares the started candidate against.
         copies = [call for call in self.sqlite_calls if "sqlite_master" not in call[-1]]
         self.assertEqual(len(copies), 1)
-        self.assertTrue(copies[0][-1].startswith(".backup"))
+        # An offline copy: checkpoint the stopped database, then copy the file.
+        self.assertEqual(copies[0][-1], "PRAGMA wal_checkpoint(TRUNCATE);")
         self.assertTrue(all("mode=ro" in call[-2] for call in self.sqlite_calls if "sqlite_master" in call[-1]))
-        # The copy waits out a lock the stopped coordinator is still releasing.
+        # The checkpoint waits out a lock the stopped coordinator is still releasing.
         call = copies[0]
         self.assertEqual(call[call.index("-cmd") + 1], ".timeout 60000")
-        self.assertFalse(any("check" in call[-1] for call in self.sqlite_calls))
+        manifest_rows = json.loads((tx / "database-manifest.json").read_text())
+        self.assertEqual((tx / "databases" / manifest_rows[0]["snapshot"]).read_bytes(), b"live-database")
+        self.assertFalse(any("quick_check" in call[-1] for call in self.sqlite_calls))
         manifest = json.loads((tx / "database-manifest.json").read_text())
         self.assertEqual([(row["source"], row["existed"]) for row in manifest], [(str(database), True)])
         taken = self.audit_events()["database_snapshot_taken"]
         self.assertEqual(taken.kwargs["snapshots"], [str(database)])
         self.assertIn("no database schema fingerprint", taken.kwargs["reason"])
+
+    def test_offline_copy_refuses_a_database_a_writer_still_holds(self):
+        release, database = self.database_snapshot_fixture(fingerprint=None)
+        # A busy checkpoint: another connection still holds the database.
+        self.checkpoint_output = "1|10|5\n"
+        with self.assertRaisesRegex(updater_module.UpdateError, "could not checkpoint"):
+            self.updater.snapshot(release)
+        self.assertFalse(any(call[-1].startswith(".backup") for call in self.sqlite_calls))
+
+    def test_offline_copy_refuses_leftover_wal_or_a_file_that_changes(self):
+        release, database = self.database_snapshot_fixture(fingerprint=None)
+        wal = database.with_name(database.name + "-wal")
+        wal.write_bytes(b"uncheckpointed frames")
+        with self.assertRaisesRegex(updater_module.UpdateError, "kept write-ahead log content"):
+            self.updater.offline_database_copy(database, self.root / "copy.sqlite")
+        wal.unlink()
+        original_copy = self.updater._durable_copy
+
+        def copy_while_written(source, destination):
+            original_copy(source, destination)
+            with database.open("ab") as handle:
+                handle.write(b"late write")
+
+        self.updater._durable_copy = copy_while_written
+        with self.assertRaisesRegex(updater_module.UpdateError, "changed while it was copied"):
+            self.updater.offline_database_copy(database, self.root / "copy.sqlite")
+        self.assertFalse((self.root / "copy.sqlite").exists())
+
+    def test_offline_copy_checkpoints_a_real_wal_database(self):
+        sqlite3 = shutil.which("sqlite3")
+        if sqlite3 is None:
+            self.skipTest("sqlite3 is not installed")
+        live = self.root / "live-wal.db"
+        subprocess.run(
+            [sqlite3, str(live), "PRAGMA journal_mode=wal; PRAGMA wal_autocheckpoint=0; CREATE TABLE t(a); INSERT INTO t VALUES (7);"],
+            check=True,
+            capture_output=True,
+        )
+        self.updater.audit = mock.Mock()
+        self.updater._sqlite_binary = sqlite3
+        copy = self.root / "copies" / "0.sqlite"
+        copy.parent.mkdir()
+        self.updater.offline_database_copy(live, copy)
+        self.assertEqual(sorted(path.name for path in copy.parent.iterdir()), ["0.sqlite"])
+        rows = subprocess.run(
+            [sqlite3, f"file:{copy}?mode=ro&immutable=1", "SELECT a FROM t;"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        self.assertEqual(rows, "7")
+
+    def test_zero_downtime_snapshot_never_copies_a_live_database(self):
+        release, database = self.database_snapshot_fixture(fingerprint=None)
+        self.updater.zero_downtime = updater_module.ZeroDowntimePlan("blue", "green", False, True)
+        with self.assertRaisesRegex(updater_module.UpdateError, "needs a database rollback point"):
+            self.updater.snapshot(release)
+        self.assertFalse(any("wal_checkpoint" in call[-1] for call in self.sqlite_calls))
+
+    def test_operator_snapshot_flag_forces_a_database_rollback_point(self):
+        release, database = self.database_snapshot_fixture()
+        self.write_durable_release(schemas={str(database): self.live_schema_digest()})
+        skip, _ = self.updater.database_snapshot_decision(
+            release,
+            {name: updater_module.sha256_file(self.updater.install_root / name) for name in ("coordinator", "gateway")},
+        )
+        self.assertTrue(skip)
+        self.updater.force_snapshot = True
+        skip, evidence = self.updater.database_snapshot_decision(release, {})
+        self.assertFalse(skip)
+        self.assertIn("--snapshot", evidence["reason"])
 
     def test_apply_restores_traffic_and_commits_before_checking_the_rollback_point(self):
         release = self.verify()
@@ -7889,7 +8612,7 @@ class PearlUpdaterTests(unittest.TestCase):
 
                 tx = self.updater.snapshot(release)
 
-                self.assertEqual(sum(call[-1].startswith(".backup") for call in self.sqlite_calls), 1)
+                self.assertEqual(sum("wal_checkpoint" in call[-1] for call in self.sqlite_calls), 1)
                 manifest = json.loads((tx / "database-manifest.json").read_text())
                 self.assertEqual([row["existed"] for row in manifest], [True])
                 self.assertIn("database_snapshot_taken", self.audit_events())
@@ -8905,7 +9628,7 @@ class PearlUpdaterTests(unittest.TestCase):
         self.assertIn("ConditionPathExists=/var/lib/malibu-station-updater/active-transaction.json", boot)
         self.assertIn("ExecStart=/usr/local/sbin/malibu-station-update --reconcile", boot)
         self.assertIn(
-            "Before=macprovider-coordinator.service macprovider-gateway.service "
+            "Before=macprovider-coordinator.service macprovider-gateway.service macprovider-gateway@blue.service macprovider-gateway@green.service "
             "canary-buyer.service canary-buyer.timer macprovider-archive-rotate.service "
             "macprovider-archive-rotate.timer stats-billing-mirror.service "
             "stats-billing-mirror.timer malibu-station-updater.service",
@@ -9007,10 +9730,14 @@ class PearlUpdaterTests(unittest.TestCase):
             installer,
         )
         for unit in updater_module.GATED_SERVICE_UNITS:
+            # Blue/green color instances share their template's drop-in.
+            unit_directory = unit
+            if updater_module.Updater.gateway_unit_color(unit) is not None:
+                unit_directory = "macprovider-gateway@.service"
             dropin = (
                 prefix
                 / "etc/systemd/system"
-                / f"{unit}.d"
+                / f"{unit_directory}.d"
                 / updater_module.TRANSACTION_GATE_DROPIN_NAME
             )
             self.assertEqual(dropin.read_text(), updater_module.TRANSACTION_GATE_DROPIN_TEXT)

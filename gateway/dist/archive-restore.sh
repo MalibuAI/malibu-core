@@ -189,6 +189,11 @@ EOF
   if command -v systemctl >/dev/null 2>&1 \
      && systemctl list-unit-files --type=service --no-legend 2>/dev/null \
         | awk '{print $1}' | grep -qx "${GATEWAY_SERVICE_NAME}.service"; then
+    if [ "$(systemctl is-enabled "$GATEWAY_SERVICE_NAME" 2>/dev/null || true)" = "masked" ] ||
+      systemctl list-units --type=service --state=active,activating,deactivating,reloading --no-legend 2>/dev/null \
+        | awk '{print $1}' | grep -Eq "^${GATEWAY_SERVICE_NAME}@"; then
+      fail "blue/green gateway colors own the database; archive restore does not quiesce them"
+    fi
     systemctl stop "$GATEWAY_SERVICE_NAME" || fail "failed to stop $GATEWAY_SERVICE_NAME"
   fi
 

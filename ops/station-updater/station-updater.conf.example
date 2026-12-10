@@ -22,12 +22,28 @@ PEARL_UPDATER_DOWNLOAD_ATTEMPTS=3
 PEARL_UPDATER_RETRY_BACKOFF_S=3
 PEARL_UPDATER_REQUEST_TIMEOUT_S=30
 PEARL_UPDATER_DOWNLOAD_TIMEOUT_S=300
+# Full transactional path only (schema migrations, catalog releases,
+# --snapshot): the buyer-hold drain before the gateway stops.
 PEARL_UPDATER_GATEWAY_DRAIN_TIMEOUT_S=90
 PEARL_UPDATER_GATEWAY_DRAIN_STEADY_S=5
+# legacy: one macprovider-gateway.service on 127.0.0.1:9443 (every rollout
+# stops it). bluegreen: macprovider-gateway@blue/@green behind the stable
+# nginx listener on 127.0.0.1:9443; a release whose schema is unchanged rolls
+# out with zero downtime (ops/runbooks/pearl-gateway-bluegreen.md). Switch only
+# after gateway-bluegreen-cutover.sh has run.
+PEARL_UPDATER_GATEWAY_LAYOUT=legacy
+# Required with bluegreen (no defaults): loopback-only color listeners,
+# 127.0.0.1:PORT or [::1]:PORT, two different free ports 10000-65535.
+#PEARL_UPDATER_GATEWAY_BLUE_LISTEN=127.0.0.1:<blue-port>
+#PEARL_UPDATER_GATEWAY_GREEN_LISTEN=127.0.0.1:<green-port>
+# Bounded wait for coordinator in-flight requests before a graceful
+# coordinator restart; never fails the rollout. 0-120.
+PEARL_UPDATER_COORDINATOR_STOP_GRACE_S=20
 PEARL_UPDATER_PROVIDER_RECOVERY_TIMEOUT_S=900
 PEARL_UPDATER_SERVICE_HEALTH_TIMEOUT_S=60
-# Bounds each SQLite snapshot step: the .backup copy (the only step taken with
-# traffic stopped) and the later PRAGMA quick_check of that copy. Scale with the
+# Bounds each SQLite snapshot step: the checkpoint before the offline file
+# copy (taken only with every writer stopped, and only when the schema changes
+# or --snapshot asks) and the later PRAGMA quick_check of that copy. Scale with the
 # largest money DB; 60-3600 s.
 PEARL_UPDATER_SQLITE_SNAPSHOT_TIMEOUT_S=900
 # SQLite CLI for .backup, quick_check, and schema reads. Unset selects

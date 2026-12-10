@@ -3,9 +3,12 @@ package router
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/augstar/macprovider-gateway/internal/config"
 	"github.com/augstar/macprovider-gateway/internal/storage/sqlite"
@@ -94,5 +97,80 @@ func TestRoutedBillingWithoutCertificateIsUnchanged(t *testing.T) {
 	}
 	if _, herr := s.admitRoutedBilling(context.Background(), routedBillingAdmitRequest{RequestID: "r1"}); herr == nil {
 		t.Fatal("admit succeeded against an mTLS server without a client certificate")
+	}
+}
+
+func TestFlopProofWorkerPresentsCoordinatorClientCertificate(t *testing.T) {
+	cert := testcerts.NewClient(t)
+	got := make(chan bool, 1)
+	srv := testcerts.NewMTLSServer(t, cert.CAPool, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case got <- r.TLS != nil && len(r.TLS.PeerCertificates) == 1:
+		default:
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	s := newCoordinatorTLSServer(t, func(c *config.Config) {
+		c.Coordinator.BuyerURL = srv.URL
+		c.Coordinator.ClientCertPEM = cert.CertBase64()
+		c.Coordinator.ClientKeyPEM = cert.KeyBase64()
+	})
+	s.coordinatorTLS.RootCAs = testcerts.ServerPool(srv)
+	s.routerBackend.enqueueFlopProof(flopProofSubmission{
+		submitURL: srv.URL + "/internal/flop/routed-execution",
+		bearer:    "service-token",
+		requestID: "r1",
+		holdID:    "rh_1",
+		proof:     "p",
+		model:     "m",
+	})
+	select {
+	case ok := <-got:
+		if !ok {
+			t.Fatal("flop proof request reached the coordinator without a client certificate")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("flop proof request never reached the mTLS coordinator")
+	}
+}
+
+func TestNewFailsClosedOnUnusableCoordinatorCertificate(t *testing.T) {
+	defer func() {
+		p := recover()
+		if p == nil {
+			t.Fatal("New started with an unusable coordinator client certificate")
+		}
+		if msg := fmt.Sprint(p); !strings.Contains(msg, "client_cert_pem and coordinator.client_key_pem must be set together") {
+			t.Fatalf("panic=%q", msg)
+		}
+	}()
+	newCoordinatorTLSServer(t, func(c *config.Config) {
+		c.Coordinator.BuyerURL = "https://127.0.0.1:1"
+		c.Coordinator.ClientCertPEM = testcerts.NewClient(t).CertBase64()
+	})
+}
+
+func TestNewUsesTheParsedCoordinatorTLSConfig(t *testing.T) {
+	cert := testcerts.NewClient(t)
+	c := config.CoordinatorConfig{ClientCertPEM: cert.CertBase64(), ClientKeyPEM: cert.KeyBase64()}
+	parsed, err := c.TLSClientConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Default()
+	cfg.Auth.KeyHashSecret = "test-key-hash-secret"
+	cfg.Coordinator.ServiceToken = "service-token"
+	cfg.Storage.DBPath = filepath.Join(t.TempDir(), "gateway.db")
+	cfg.Coordinator.ClientCertPEM = c.ClientCertPEM
+	cfg.Coordinator.ClientKeyPEM = c.ClientKeyPEM
+	store, err := sqlite.Open(context.Background(), cfg.Storage.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	s := New(cfg, store, fakeOAuth{}, WithNow(fixedNow), WithCoordinatorTLSConfig(parsed))
+	tr, ok := s.coordinatorBillingTransport.(*http.Transport)
+	if !ok || tr.TLSClientConfig != parsed {
+		t.Fatal("routed-billing transport does not use the TLS config handed to New")
 	}
 }

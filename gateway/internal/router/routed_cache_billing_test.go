@@ -99,6 +99,9 @@ func TestRoutedCacheBillingEndToEndEndpoints(t *testing.T) {
 				HoldID: "rh_cache_e2e", AccountID: "acct-cache-e2e", RequestID: "r1",
 				Model: "deepseek/deepseek-v4.1-flash-uncensored", NormalizedModel: "deepseek/deepseek-v4.1-flash-uncensored",
 				Funding: "prepaid", Day: "2026-12-09", BoundCredits: 500,
+				// A current coordinator returns the hold's cache-hit rate; the
+				// gateway sends cached_prompt_tokens only when it is nonzero.
+				PromptRatePerMtok: 100, PromptCacheHitRatePerMtok: 25,
 			})
 		case "/internal/routed-billing/close":
 			var req routedBillingCloseRequest

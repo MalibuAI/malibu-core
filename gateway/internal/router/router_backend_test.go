@@ -307,6 +307,7 @@ func TestRouterBackendNonStreamingAllowlistScrubbingAndCacheKeyIsolation(t *test
 				HoldID: "rh_test_1", AccountID: "acct-scrub", RequestID: "r1",
 				Model: "deepseek/deepseek-v4.1-flash-uncensored", NormalizedModel: "deepseek/deepseek-v4.1-flash-uncensored",
 				Funding: "prepaid", Day: "2026-12-06", BoundCredits: 500,
+				PromptRatePerMtok: 100, PromptCacheHitRatePerMtok: 25,
 			})
 		case "/internal/routed-billing/close":
 			_ = json.NewDecoder(r.Body).Decode(&closedReq)
@@ -430,6 +431,7 @@ func TestRouterBackendStreamingSSEZeroRetriesNoRedirectAndCrashRecovery(t *testi
 				HoldID: "rh_stream_1", AccountID: "acct-sse", RequestID: "r-sse",
 				Model: "deepseek/deepseek-v4.1-flash-uncensored", NormalizedModel: "deepseek/deepseek-v4.1-flash-uncensored",
 				Funding: "prepaid", Day: "2026-12-06", BoundCredits: 300,
+				PromptRatePerMtok: 100, PromptCacheHitRatePerMtok: 25,
 			})
 		case "/internal/routed-billing/close":
 			var req routedBillingCloseRequest

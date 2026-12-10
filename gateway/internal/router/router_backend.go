@@ -935,6 +935,20 @@ type routedBillingAdmitResponse struct {
 	GlobalMultiplierPPM       int64  `json:"global_multiplier_ppm"`
 }
 
+// routedCloseCachedTokens is the cached_prompt_tokens a routed close sends:
+// the count only when the admit response carried a nonzero
+// prompt_cache_hit_rate_per_mtok, else 0 (omitted from the body). A
+// coordinator from before prompt-cache-hit billing (#102) never returns that
+// rate, rejects the field, and charges cached tokens at the prompt rate; the
+// current one prices cached tokens at the prompt rate too when the hold's hit
+// rate is 0 (effectiveRoutedCacheRate), so dropping the count loses nothing.
+func routedCloseCachedTokens(cached, hitRatePerMtok int64) int64 {
+	if hitRatePerMtok <= 0 || cached < 0 {
+		return 0
+	}
+	return cached
+}
+
 // routedBillingCloseRequest: cached_prompt_tokens is omitted when zero. A
 // coordinator from before prompt-cache-hit billing (#102) decodes this body
 // strictly and does not know the field; the current coordinator reads a
@@ -2296,6 +2310,7 @@ func (s *Server) dispatchRoutedChat(
 		if cachedTok > promptTok {
 			cachedTok = promptTok
 		}
+		cachedTok = routedCloseCachedTokens(cachedTok, admitResp.PromptCacheHitRatePerMtok)
 		reqBody := routedBillingCloseRequest{
 			HoldID:             admitResp.HoldID,
 			PromptTokens:       promptTok,
@@ -2323,21 +2338,22 @@ func (s *Server) dispatchRoutedChat(
 			}
 		}
 		closeRec := journal.Record{
-			Version:                  journal.RecordVersion,
-			Kind:                     journal.KindEffect,
-			AccountID:                subject.AccountID,
-			RequestID:                reqID,
-			Effect:                   journal.EffectRoutedClose,
-			WrittenAtUnixMS:          s.now().UTC().UnixMilli(),
-			RoutedHoldID:             admitResp.HoldID,
-			PromptTokens:             promptTok,
-			RoutedCachedPromptTokens: cachedTok,
-			CompletionTokens:         compTok,
-			RoutedUseBound:           useBound,
-			RoutedSettleReason:       reason,
-			RoutedModel:              modelCfg.ID,
-			RoutedFunding:            admitResp.Funding,
-			RoutedDay:                admitResp.Day,
+			Version:                         journal.RecordVersion,
+			Kind:                            journal.KindEffect,
+			AccountID:                       subject.AccountID,
+			RequestID:                       reqID,
+			Effect:                          journal.EffectRoutedClose,
+			WrittenAtUnixMS:                 s.now().UTC().UnixMilli(),
+			RoutedHoldID:                    admitResp.HoldID,
+			PromptTokens:                    promptTok,
+			RoutedCachedPromptTokens:        cachedTok,
+			RoutedPromptCacheHitRatePerMtok: admitResp.PromptCacheHitRatePerMtok,
+			CompletionTokens:                compTok,
+			RoutedUseBound:                  useBound,
+			RoutedSettleReason:              reason,
+			RoutedModel:                     modelCfg.ID,
+			RoutedFunding:                   admitResp.Funding,
+			RoutedDay:                       admitResp.Day,
 		}
 		if wErr := s.journal.WriteEffect(closeRec); wErr == nil {
 			s.sealSettlementEffect(journal.Key{

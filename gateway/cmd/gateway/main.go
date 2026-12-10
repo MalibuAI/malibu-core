@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -136,14 +137,17 @@ func main() {
 	go runReservationReaper(ctx, store, time.Duration(cfg.Quotas.ReaperIntervalHours)*time.Hour)
 	go runOAuthStatePruner(ctx, store, time.Minute)
 
-	coordinatorClient, err := newCoordinatorClient(cfg)
+	// Parsed once; the coordinator client and the router's routed-billing
+	// client share it. A bad certificate stops the gateway here.
+	coordinatorTLS, err := cfg.Coordinator.TLSClientConfig()
 	if err != nil {
 		slog.Error("coordinator client configuration invalid", "error", err)
 		os.Exit(1)
 	}
+	coordinatorClient := newCoordinatorClientTLS(cfg, coordinatorTLS)
 	oauthClient := &http.Client{Timeout: 30 * time.Second}
 	oauth := auth.NewGitHubProvider(cfg.Auth.OAuth.GitHub, oauthClient)
-	gatewayRouter := newGatewayRouter(cfg, store, readStore, oauth, coordinatorClient, settlementJournal)
+	gatewayRouter := newGatewayRouter(cfg, store, readStore, oauth, coordinatorClient, settlementJournal, router.WithCoordinatorTLSConfig(coordinatorTLS))
 	// #763: drain whatever the previous process left unsealed BEFORE
 	// listening, then keep draining on a ticker. Startup alone is not
 	// enough — the H7 failure is a logical double-failure inside a running
@@ -357,11 +361,17 @@ func drainHTTPServer(srv *http.Server, timeout time.Duration) {
 // presents that client certificate (mTLS; TLS 1.2 minimum, system roots for
 // the server certificate). Unset, the transport is unchanged.
 func newCoordinatorClient(cfg config.Config) (*http.Client, error) {
-	transport := http.DefaultTransport.(*http.Transport).Clone()
 	tlsCfg, err := cfg.Coordinator.TLSClientConfig()
 	if err != nil {
 		return nil, err
 	}
+	return newCoordinatorClientTLS(cfg, tlsCfg), nil
+}
+
+// newCoordinatorClientTLS is newCoordinatorClient with the TLS client
+// configuration already parsed (nil: none configured).
+func newCoordinatorClientTLS(cfg config.Config, tlsCfg *tls.Config) *http.Client {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
 	if tlsCfg != nil {
 		transport.TLSClientConfig = tlsCfg
 	}
@@ -370,7 +380,7 @@ func newCoordinatorClient(cfg config.Config) (*http.Client, error) {
 	transport.DialContext = (&net.Dialer{Timeout: connect, KeepAlive: 30 * time.Second}).DialContext
 	transport.TLSHandshakeTimeout = connect
 	retrying := newCoordinatorRetryTransport(transport, cfg.Coordinator.BuyerURL, cfg.Coordinator.OperatorURL)
-	return &http.Client{Timeout: 0, Transport: retrying}, nil
+	return &http.Client{Timeout: 0, Transport: retrying}
 }
 
 func newHTTPServer(addr string, handler http.Handler) *http.Server {
@@ -425,14 +435,16 @@ func newGatewayRouter(
 	oauth auth.OAuthProvider,
 	coordinatorClient *http.Client,
 	settlementJournal router.SettlementJournal,
+	extra ...router.Option,
 ) *router.Server {
-	return router.New(cfg, store, oauth,
+	opts := []router.Option{
 		router.WithHTTPClient(coordinatorClient),
 		router.WithVersion(version),
 		router.WithReadStore(readStore),
 		router.WithSettlementJournal(settlementJournal),
 		router.WithBuyerHoldAtStart(os.Getenv(router.BuyerHoldStartEnv) == "1"),
-	)
+	}
+	return router.New(cfg, store, oauth, append(opts, extra...)...)
 }
 
 // settlementJournalRecoveryTimeout bounds one recovery pass (startup and

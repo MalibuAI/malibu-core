@@ -18,3 +18,8 @@ supported_reasoning_efforts = ["low", "medium", "high"]
 reasoning_effort_map = {}
 reasoning_field = "reasoning_content"
 response_format = true
+
+[verification]
+verified_at = "2026-12-10T00:52:18Z"
+probe_evidence = "https://github.com/MalibuAI/malibu-core/actions/runs/48443166999"
+claims_sha256 = "9a0536bf9b2dcdc8fdfb25faaf9c1bdc826caf3d084a804c41499cdaf9b4c063"

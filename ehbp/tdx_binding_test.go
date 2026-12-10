@@ -69,7 +69,7 @@ func TestDstackSocketQuoteProvider(t *testing.T) {
 		servePath string
 		wantPaths []string
 	}{
-		{"dstack 0.5+ socket", "/GetQuote", []string{"/GetQuote"}},
+		{"dstack 0.5.11+ socket", "/GetQuote", []string{"/GetQuote"}},
 		{"legacy prpc path", "/prpc/Dstack.GetQuote", []string{"/GetQuote", "/prpc/Dstack.GetQuote"}},
 		{"legacy tappd socket", "/prpc/Tappd.TdxQuote", []string{"/GetQuote", "/prpc/Dstack.GetQuote", "/prpc/Tappd.TdxQuote"}},
 	}
@@ -165,5 +165,59 @@ func TestDstackSocketQuoteProviderAllPathsMissing(t *testing.T) {
 	var rd [ReportDataSize]byte
 	if _, err := (&DstackSocketQuoteProvider{SocketPath: sockPath}).Quote(context.Background(), rd); err == nil {
 		t.Fatal("expected an error when no quote path answers")
+	}
+}
+
+func TestDstackSocketQuoteProviderKeepsFirstRealError(t *testing.T) {
+	sockDir, err := os.MkdirTemp("/tmp", "ehbp-tdx-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "dstack.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("listen unix: %v", err)
+	}
+	defer ln.Close()
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/GetQuote" {
+			http.Error(w, "quote failed", http.StatusInternalServerError)
+			return
+		}
+		http.NotFound(w, r)
+	})}
+	go func() { _ = srv.Serve(ln) }()
+	defer srv.Close()
+
+	var rd [ReportDataSize]byte
+	_, err = (&DstackSocketQuoteProvider{SocketPath: sockPath}).Quote(context.Background(), rd)
+	if err == nil || !strings.Contains(err.Error(), "/GetQuote returned HTTP 500") {
+		t.Fatalf("want the /GetQuote 500 reported, got %v", err)
+	}
+}
+
+func TestDstackSocketQuoteProviderRejectsEmptyQuote(t *testing.T) {
+	sockDir, err := os.MkdirTemp("/tmp", "ehbp-tdx-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "dstack.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("listen unix: %v", err)
+	}
+	defer ln.Close()
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"quote":"","event_log":""}`)
+	})}
+	go func() { _ = srv.Serve(ln) }()
+	defer srv.Close()
+
+	var rd [ReportDataSize]byte
+	if _, err := (&DstackSocketQuoteProvider{SocketPath: sockPath}).Quote(context.Background(), rd); err == nil {
+		t.Fatal("expected an error for an empty quote")
 	}
 }

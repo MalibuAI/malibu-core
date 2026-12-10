@@ -305,6 +305,18 @@ billing:
 #   pay_to: "0x..."
 #   facilitator_url: "https://..."
 #   rpc_urls: ["https://...", "https://..."]
+#   # Optional watch-only BIP-44 HD USDT (Tron TRC-20) prepaid deposits (#85).
+#   # Disabled cleanly when xpub is omitted. NEVER supply a private key / xprv.
+#   tron:
+#     xpub: "env:TRON_DEPOSIT_XPUB"
+#     usdt_contract: "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t"
+#     min_confirmations: 19
+#     min_deposit_credits: 5000000
+#     rpc_urls:
+#       - url: "https://api.trongrid.io"
+#         api_key: "env:TRONGRID_API_KEY"
+#         api_key_header: "TRON-PRO-API-KEY"
+#       - url: "https://tron-rpc.example.com"
 
 # SPEC-050 MALIBU stake allowance (#1062). Always on; the budget sets its size.
 # An account locks MALIBU its providers hold and gets a daily inference

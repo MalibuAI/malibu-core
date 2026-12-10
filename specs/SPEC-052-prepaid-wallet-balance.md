@@ -198,8 +198,10 @@ and clears it with the URL. `POST /v1/balance/alerts/test` sends one
 never the receiver's body or headers.
 
 A key with a budget that SPEC-052-R006 locks may read the alert, with
-`webhook_url` reduced to its scheme and host, but not change or test it (403
-`key_budget_locked`). The gateway relays only the fields above from the
+`webhook_url` replaced by `"https://…"` (not a valid webhook URL) and
+`webhook_url_masked: true`, but not change or test it (403
+`key_budget_locked`); when the gateway cannot tell whether the key is locked
+it answers 503 `balance_alerts_unavailable`. The gateway relays only the fields above from the
 coordinator, and its refusals only as `invalid_request_body`,
 `invalid_threshold`, `invalid_webhook_url` (400), `webhook_not_configured`
 (409), `alert_test_rate_limited` (429) and otherwise 503
@@ -208,8 +210,9 @@ over 4 KiB), `method_not_allowed`, `key_budget_locked` and authentication
 refusals. The coordinator MUST be deployed before the gateway routes.
 
 The coordinator sweeps enabled alerts each minute, least recently checked
-first, up to 200 a minute, so every alert is checked at least every
-ceil(N/200) minutes. An alert is armed while the available balance (USDC and
+first, up to 200 a minute with enough concurrent deliveries that a batch
+whose receivers all stall for the full 5 seconds still finishes within the
+minute, so every alert is checked about every ceil(N/200) minutes. An alert is armed while the available balance (USDC and
 promo) is at or above its threshold. A sweep that finds an armed alert below
 its threshold claims an attempt in one conditional write, which counts the
 attempt before it is made, and sends one `balance.low` event. A delivered
@@ -217,7 +220,8 @@ alert is not sent again until the balance is back at or above the threshold,
 and never within an hour of the last one. A failed or interrupted delivery is
 retried with backoff (1, 4, 16, 60 minutes) under the same event `id`, at most
 5 attempts per crossing. A save re-arms the alert, and an attempt or outcome
-from before a save does not apply to it. Delivery is at least once: receivers
+from before a save does not apply to it, except that a delivery made before
+the save still starts the hour of cooldown. Delivery is at least once: receivers
 SHOULD deduplicate on `id`.
 
 Each event is a JSON POST with `Malibu-Event`, `Malibu-Delivery` (the event

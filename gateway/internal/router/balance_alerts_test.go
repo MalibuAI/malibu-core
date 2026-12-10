@@ -125,7 +125,7 @@ func TestBalanceAlertsGateway(t *testing.T) {
 		return http.StatusOK, `{"threshold_credits":5000000,"enabled":true,"webhook_url":"https://hooks.example.com/T0/secret-token"}`
 	}
 	if rec := do(http.MethodGet, "/v1/balance/alerts", agentKey, ""); rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), "secret-token") ||
-		!strings.Contains(rec.Body.String(), `"webhook_url":"https://hooks.example.com/…"`) {
+		strings.Contains(rec.Body.String(), "hooks.example.com") || !strings.Contains(rec.Body.String(), `"webhook_url_masked":true`) {
 		t.Fatalf("locked key read %d %s", rec.Code, rec.Body)
 	}
 	if rec := do(http.MethodDelete, "/v1/balance/alerts", ownerKey, ""); rec.Code != http.StatusMethodNotAllowed {

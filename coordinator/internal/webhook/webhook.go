@@ -39,7 +39,8 @@ const (
 	DeliveryHeader  = "Malibu-Delivery"
 	userAgent       = "Malibu-Webhook/1"
 
-	defaultTimeout = 5 * time.Second
+	// DefaultTimeout bounds a whole delivery: connect, TLS, headers and body.
+	DefaultTimeout = 5 * time.Second
 	answerLimit    = 4 << 10
 	secretPrefix   = "whsec_"
 )
@@ -156,7 +157,7 @@ func NewClient(o Options) *Client {
 	}
 	timeout := o.Timeout
 	if timeout <= 0 {
-		timeout = defaultTimeout
+		timeout = DefaultTimeout
 	}
 	dialer := &net.Dialer{
 		Timeout: timeout,
@@ -229,6 +230,11 @@ func (c *Client) Post(ctx context.Context, rawURL, secret, event, deliveryID str
 	return Result{Delivered: resp.StatusCode/100 == 2, Status: resp.StatusCode}
 }
 
+func isDNSError(err error) bool {
+	var dnsErr *net.DNSError
+	return errors.As(err, &dnsErr)
+}
+
 func errorCategory(err error) string {
 	var netErr net.Error
 	switch {
@@ -236,6 +242,9 @@ func errorCategory(err error) string {
 		// Reported like any unreachable host, so the answer cannot tell
 		// an internal name that resolves privately from one that does not
 		// resolve.
+		return "connection_error"
+	case isDNSError(err):
+		// Likewise for every lookup failure, a lookup timeout included.
 		return "connection_error"
 	case errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()):
 		return "timeout"

@@ -199,13 +199,17 @@ RETURNING crossing_unix_ns`, MaxBalanceAlertAttempts, now.UnixNano(), now.UnixNa
 
 // RecordBalanceAlertDelivery stores the outcome of the delivery claimed at
 // claimedAt for configuration version. Delivery disarms the alert and clears
-// failures; a failure was already counted by the claim. An outcome for a
-// configuration saved over since, or for an older claim, is dropped.
+// failures; a failure was already counted by the claim. An outcome for an
+// older claim is dropped, and one for a configuration saved over since only
+// records that an alert was sent, so the cooldown still holds.
 func (s *Store) RecordBalanceAlertDelivery(ctx context.Context, accountID string, version int64, claimedAt time.Time, delivered bool, result string) error {
 	if delivered {
-		_, err := s.db.ExecContext(ctx, `UPDATE prepaid_balance_alerts SET armed = 0, failures = 0, last_sent_unix_ns = ?, last_result = ?
-WHERE account_id = ? AND config_version = ? AND last_attempt_unix_ns = ?`,
-			claimedAt.UnixNano(), result, accountID, version, claimedAt.UnixNano())
+		_, err := s.db.ExecContext(ctx, `UPDATE prepaid_balance_alerts SET last_sent_unix_ns = MAX(last_sent_unix_ns, ?),
+    armed = CASE WHEN config_version = ? THEN 0 ELSE armed END,
+    failures = CASE WHEN config_version = ? THEN 0 ELSE failures END,
+    last_result = CASE WHEN config_version = ? THEN ? ELSE last_result END
+WHERE account_id = ? AND last_attempt_unix_ns = ?`,
+			claimedAt.UnixNano(), version, version, version, result, accountID, claimedAt.UnixNano())
 		return err
 	}
 	_, err := s.db.ExecContext(ctx, `UPDATE prepaid_balance_alerts SET last_result = ?

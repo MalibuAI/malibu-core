@@ -5,7 +5,6 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"net/url"
 	"strconv"
 )
 
@@ -24,19 +23,10 @@ var balanceAlertFields = map[string][]string{
 	"balance-alerts/test": {"delivered", "status", "result"},
 }
 
-// maskWebhookURL keeps the scheme and host: a webhook URL's path and query
-// often carry a capability token, which a key-budget-locked key must not read.
-func maskWebhookURL(v any) any {
-	s, ok := v.(string)
-	if !ok || s == "" {
-		return v
-	}
-	u, err := url.Parse(s)
-	if err != nil || u.Host == "" {
-		return "https://…"
-	}
-	return u.Scheme + "://" + u.Host + "/…"
-}
+// maskedWebhookURL replaces a saved webhook URL for a key-budget-locked key:
+// any part of a webhook URL, host included, may carry a capability token. It
+// is not a valid webhook_url, so it can never be saved back by mistake.
+const maskedWebhookURL = "https://…"
 
 func writeBalanceAlertsUnavailable(w http.ResponseWriter) {
 	writeError(w, http.StatusServiceUnavailable, "service_unavailable", "balance_alerts_unavailable", "Balance alerts are unavailable; retry shortly")
@@ -77,19 +67,17 @@ func (s *Server) handleBalanceAlerts(w http.ResponseWriter, r *http.Request, tes
 		}
 		body = raw
 	}
+	// Fail closed: a request that cannot tell whether its key is locked is
+	// refused, so an owner never receives a masked URL it could save back.
 	locked, err := s.callerKeyLocked(r, validation.AccountID, validation.KeyID)
-	if method != http.MethodGet {
-		if err != nil {
-			writeBalanceAlertsUnavailable(w)
-			return
-		}
-		if locked {
-			writeKeyBudgetLocked(w)
-			return
-		}
+	if err != nil {
+		writeBalanceAlertsUnavailable(w)
+		return
 	}
-	// A read that cannot tell whether the key is locked is masked.
-	mask := locked || err != nil
+	if locked && method != http.MethodGet {
+		writeKeyBudgetLocked(w)
+		return
+	}
 	status, payload, err := s.callKeyBudgets(r.Context(), method, route, validation.AccountID, requestID(r), body)
 	if err != nil {
 		writeBalanceAlertsUnavailable(w)
@@ -109,9 +97,9 @@ func (s *Server) handleBalanceAlerts(w http.ResponseWriter, r *http.Request, tes
 				out[k] = v
 			}
 		}
-		if mask {
-			if v, ok := out["webhook_url"]; ok {
-				out["webhook_url"] = maskWebhookURL(v)
+		if locked {
+			if v, ok := out["webhook_url"].(string); ok && v != "" {
+				out["webhook_url"], out["webhook_url_masked"] = maskedWebhookURL, true
 			}
 		}
 		writeJSON(w, http.StatusOK, out)

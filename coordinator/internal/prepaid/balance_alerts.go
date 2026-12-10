@@ -40,7 +40,11 @@ const (
 	balanceAlertSweepInterval = time.Minute
 	balanceAlertSweepBatch    = 200
 	balanceAlertSweepBudget   = 45 * time.Second
-	balanceAlertWorkers       = 4
+	// balanceAlertWorkers is enough that a full batch whose receivers all
+	// stall for the whole delivery timeout still finishes inside the
+	// budget (ceil(200/32) x 5s = 35s < 45s), so slow receivers cannot
+	// delay other accounts' checks past the next sweep.
+	balanceAlertWorkers = 32
 	// balanceAlertCooldown spaces deliveries for one account, so a balance
 	// that hovers at the threshold does not alert on every small top-up.
 	balanceAlertCooldown     = time.Hour

@@ -258,6 +258,26 @@ func TestBalanceAlertClaimSurvivesCrashAndSaves(t *testing.T) {
 	if won, _, _ := h.store.ClaimBalanceAlert(ctx, a, h.now.Add(time.Minute)); won {
 		t.Fatal("a read from before the save claimed")
 	}
+
+	// A save during a delivery that succeeds: the send still starts the
+	// cooldown, so the next sweep does not alert again with a new id.
+	h.now = h.now.Add(2 * time.Hour)
+	a = read()
+	if won, _, err := h.store.ClaimBalanceAlert(ctx, a, h.now); err != nil || !won {
+		t.Fatalf("claim %v %v", won, err)
+	}
+	if _, _, err := h.store.SetBalanceAlert(ctx, "acct", 4_000_000, "https://example.com/hook", true, false, fixedSecret, h.now); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.store.RecordBalanceAlertDelivery(ctx, "acct", a.ConfigVersion, h.now, true, "http_204"); err != nil {
+		t.Fatal(err)
+	}
+	h.take()
+	h.now = h.now.Add(time.Minute)
+	h.sweep()
+	if got := h.take(); len(got) != 0 {
+		t.Fatalf("alerted again inside the cooldown: %+v", got)
+	}
 }
 
 // SPEC-052-R007: one alert per crossing below the threshold, re-armed when the
@@ -376,5 +396,15 @@ func TestBalanceAlertSweepReachesEveryAlert(t *testing.T) {
 	h.sweep()
 	if got := h.take(); len(got) != 1 || got[0].AccountID != "acct_zzz_last" {
 		t.Fatalf("second sweep: %+v", got)
+	}
+}
+
+// A full batch of receivers that all stall for the whole delivery timeout
+// still finishes inside the sweep budget, with a second to spare per round
+// for the store, so slow receivers cannot starve other accounts.
+func TestBalanceAlertSweepFitsBudget(t *testing.T) {
+	rounds := (balanceAlertSweepBatch + balanceAlertWorkers - 1) / balanceAlertWorkers
+	if worst := time.Duration(rounds) * (webhook.DefaultTimeout + time.Second); worst > balanceAlertSweepBudget {
+		t.Fatalf("worst-case sweep %v exceeds budget %v", worst, balanceAlertSweepBudget)
 	}
 }

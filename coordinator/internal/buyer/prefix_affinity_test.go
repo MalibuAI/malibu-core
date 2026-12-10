@@ -32,9 +32,29 @@ func makePrefixProvider(id string, slotsFree, slotsTotal int, tps float64, queue
 	}
 }
 
+func TestPrefixAffinity_DisabledByDefault(t *testing.T) {
+	now := time.Unix(1716768000, 0).UTC()
+	s := newTestPrefixBuyerServer(now)
+	if s.prefixAffinityEnabled {
+		t.Fatal("prefixAffinityEnabled must default to false (opt-in)")
+	}
+	headers := make(http.Header)
+	headers.Set("X-MacProvider-Account", "acct-1")
+	headers.Set(internalPrefixCacheHeader, "conv:prefix-disabled")
+	s.stickyStore(headers, makePrefixProvider("p1", 2, 4, 40, 0), "model-x")
+	if s.prefixAffinityMap.Len() != 0 {
+		t.Fatalf("disabled prefix affinity must not write map, len=%d", s.prefixAffinityMap.Len())
+	}
+	cands := []pool.Provider{makePrefixProvider("p1", 2, 4, 40, 0), makePrefixProvider("p2", 2, 4, 40, 0)}
+	if _, outcome := s.applyPrefixAffinity("req-off", headers, "model-x", cands, "2026-01-01", nil); outcome != "" {
+		t.Fatalf("disabled prefix affinity outcome=%q, want empty", outcome)
+	}
+}
+
 func TestPrefixAffinity_MultiTurnStickyWhileBelowSaturation(t *testing.T) {
 	now := time.Unix(1716768000, 0).UTC()
 	s := newTestPrefixBuyerServer(now, WithRoutingConfig(config.RoutingConfig{
+		PrefixAffinityEnabled:         true,
 		PrefixSaturationPrefillTokens: 16000,
 	}))
 
@@ -87,6 +107,7 @@ func TestPrefixAffinity_MultiTurnStickyWhileBelowSaturation(t *testing.T) {
 func TestPrefixAffinity_SaturationSpilloverViaP2C(t *testing.T) {
 	now := time.Unix(1716768000, 0).UTC()
 	s := newTestPrefixBuyerServer(now, WithRoutingConfig(config.RoutingConfig{
+		PrefixAffinityEnabled:         true,
 		PrefixSaturationPrefillTokens: 16000,
 	}))
 
@@ -119,7 +140,9 @@ func TestPrefixAffinity_SaturationSpilloverViaP2C(t *testing.T) {
 
 func TestPrefixAffinity_FailoverWhenPreferredAbsentOrDegraded(t *testing.T) {
 	now := time.Unix(1716768000, 0).UTC()
-	s := newTestPrefixBuyerServer(now)
+	s := newTestPrefixBuyerServer(now, WithRoutingConfig(config.RoutingConfig{
+		PrefixAffinityEnabled: true,
+	}))
 
 	headers := make(http.Header)
 	headers.Set("X-MacProvider-Account", "acct-1")
@@ -144,7 +167,9 @@ func TestPrefixAffinity_FailoverWhenPreferredAbsentOrDegraded(t *testing.T) {
 
 func TestPrefixAffinity_AccountIsolationAndPurge(t *testing.T) {
 	now := time.Unix(1716768000, 0).UTC()
-	s := newTestPrefixBuyerServer(now)
+	s := newTestPrefixBuyerServer(now, WithRoutingConfig(config.RoutingConfig{
+		PrefixAffinityEnabled: true,
+	}))
 
 	headersA := make(http.Header)
 	headersA.Set("X-MacProvider-Account", "acct-A")
@@ -187,7 +212,9 @@ func TestPrefixAffinity_AccountIsolationAndPurge(t *testing.T) {
 
 func TestPrefixAffinity_PrivacyAndHardPinBypass(t *testing.T) {
 	now := time.Unix(1716768000, 0).UTC()
-	s := newTestPrefixBuyerServer(now)
+	s := newTestPrefixBuyerServer(now, WithRoutingConfig(config.RoutingConfig{
+		PrefixAffinityEnabled: true,
+	}))
 
 	// Privacy header must prevent both store and lookup.
 	privHeaders := make(http.Header)
@@ -219,6 +246,7 @@ func TestExplicitSticky_SpillsWhenSaturated(t *testing.T) {
 		StickyEnabled:                 true,
 		StickyTTLS:                    1800,
 		StickyMaxEntries:              1000,
+		PrefixAffinityEnabled:         true,
 		PrefixSaturationPrefillTokens: 10000,
 	}))
 
@@ -239,6 +267,19 @@ func TestExplicitSticky_SpillsWhenSaturated(t *testing.T) {
 	ordered, spillOutcome := s.applyPrefixSpilloverP2C("req-sat", cands, "2026-01-01", view)
 	if spillOutcome != string(routing.PrefixOutcomeSpilloverP2C) || ordered[0].ProviderID != "p2" {
 		t.Fatalf("spillover: outcome=%q first=%q, want spillover/p2", spillOutcome, ordered[0].ProviderID)
+	}
+
+	// Nil view safety + single non-saturated candidate keeps inner outcome label.
+	single := []pool.Provider{makePrefixProvider("p2", 3, 4, 40, 0)}
+	if _, out := s.applyPrefixSpilloverP2C("req-single", single, "2026-01-01", nil); out != string(routing.PrefixOutcomeSingleCandidate) {
+		t.Fatalf("single non-saturated spillover outcome=%q, want %q", out, routing.PrefixOutcomeSingleCandidate)
+	}
+	// Nil view safety on applyPrefixAffinity as well.
+	nilViewHdr := make(http.Header)
+	nilViewHdr.Set("X-MacProvider-Account", "acct-1")
+	nilViewHdr.Set(internalPrefixCacheHeader, "conv:nil-view")
+	if _, out := s.applyPrefixAffinity("req-nil-view", nilViewHdr, "model-x", []pool.Provider{makePrefixProvider("p1", 2, 4, 40, 0), makePrefixProvider("p2", 2, 4, 40, 0)}, "2026-01-01", nil); out != string(routing.PrefixOutcomeColdP2C) {
+		t.Fatalf("nil-view applyPrefixAffinity outcome=%q, want %q", out, routing.PrefixOutcomeColdP2C)
 	}
 }
 
@@ -291,5 +332,23 @@ func TestPrefillTokenBookingAndRelease(t *testing.T) {
 	snap = registry.Snapshot()
 	if snap[0].QueuedPrefillTokens != 0 {
 		t.Fatalf("after queue-full refusal: queued_prefill_tokens=%d, want 0", snap[0].QueuedPrefillTokens)
+	}
+
+	// Repeated accept on the same forwardState must not double-book, and direct
+	// dropConsumedForwardedSlot (cancel/disconnect terminal) releases cleanly.
+	state3 := &forwardState{
+		provider:               pool.Provider{ProviderID: "p1", AssignedID: "asg-1"},
+		estimatedPrefillTokens: 2048,
+	}
+	s.noteProviderAcceptedRequest(state3)
+	s.noteProviderAcceptedRequest(state3)
+	snap = registry.Snapshot()
+	if snap[0].QueuedPrefillTokens != 2048 {
+		t.Fatalf("after repeated accept: queued_prefill_tokens=%d, want 2048 (no double-book)", snap[0].QueuedPrefillTokens)
+	}
+	s.dropConsumedForwardedSlot(state3)
+	snap = registry.Snapshot()
+	if snap[0].QueuedPrefillTokens != 0 {
+		t.Fatalf("after dropConsumedForwardedSlot: queued_prefill_tokens=%d, want 0", snap[0].QueuedPrefillTokens)
 	}
 }

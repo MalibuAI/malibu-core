@@ -686,6 +686,8 @@ routing:
   sticky_enabled: false        # default false: no sticky behavior
   sticky_ttl_s: 1800           # 30 minutes; used only when sticky_enabled=true
   sticky_max_entries: 10000    # bounded in-memory map
+  prefix_affinity_enabled: false # default false: opt-in sticky-until-saturated prefix P2C routing
+  prefix_saturation_prefill_tokens: 32768 # queued prefill token ceiling for saturation spillover (0 = default 32768)
 
   model_classes: {}            # default empty: exact model IDs only
   # Example:
@@ -719,6 +721,18 @@ Config validation requirements:
 
 - `sticky_ttl_s` MUST be positive when sticky is enabled.
 - `sticky_max_entries` MUST be positive when sticky is enabled.
+- `prefix_saturation_prefill_tokens` MUST be `>= 0`. When `prefix_affinity_enabled`
+  is `true`, prefix-keyed requests (`X-MacProvider-Internal-Conv-Cache`,
+  account-scoped, bypassing hard pins and privacy/relay-blind routes) stay pinned
+  to their warm provider while healthy and below `prefix_saturation_prefill_tokens`
+  (with `slots_free > 0`), and spill over via deterministic Power-of-Two-Choices
+  (P2C) over healthy non-saturated candidates ordered by
+  `in_flight_rows + queued_prefill_tokens` when saturated or absent. Explicit
+  sticky (`X-MacProvider-Internal-Conv`) also spills with
+  `sticky_miss_reason = "saturated"` into P2C spillover when
+  `prefix_affinity_enabled` is `true` and the sticky provider is saturated. When
+  `prefix_affinity_enabled` is `false` (default), baseline SPEC-002 and SPEC-004
+  selection is unchanged.
 - `model_classes` aliases MUST be non-empty strings and SHOULD be limited to
   the same safe ID character class as provider IDs plus `/` only if needed.
 - each class MUST contain at least one concrete model ID and a valid objective.

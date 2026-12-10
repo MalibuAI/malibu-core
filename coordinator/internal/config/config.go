@@ -1171,8 +1171,9 @@ type RoutingConfig struct {
 	StickyMaxEntries              int     `yaml:"sticky_max_entries"`
 	// PrefixAffinityEnabled controls sticky-until-saturated prefix routing
 	// with Power-of-Two-Choices (P2C) spillover for auto-prefix-keyed requests
-	// (X-MacProvider-Internal-Conv-Cache). Nil defaults to true.
-	PrefixAffinityEnabled *bool `yaml:"prefix_affinity_enabled,omitempty"`
+	// (X-MacProvider-Internal-Conv-Cache). Default false (opt-in, preserving
+	// SPEC-002 / SPEC-004 baseline routing when unset).
+	PrefixAffinityEnabled bool `yaml:"prefix_affinity_enabled"`
 	// PrefixSaturationPrefillTokens is the queued prefill token ceiling at or
 	// above which a preferred warm provider spills over via P2C. Zero uses the
 	// routing default (32768).

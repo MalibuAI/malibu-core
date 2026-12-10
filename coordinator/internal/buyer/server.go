@@ -627,9 +627,7 @@ func WithRoutingConfig(cfg config.RoutingConfig) Option {
 		if cfg.StickyMaxEntries > 0 {
 			s.stickyMaxEntries = cfg.StickyMaxEntries
 		}
-		if cfg.PrefixAffinityEnabled != nil {
-			s.prefixAffinityEnabled = *cfg.PrefixAffinityEnabled
-		}
+		s.prefixAffinityEnabled = cfg.PrefixAffinityEnabled
 		if cfg.PrefixSaturationPrefillTokens > 0 {
 			s.prefixSaturationPrefillTokens = int64(cfg.PrefixSaturationPrefillTokens)
 		}
@@ -1006,7 +1004,7 @@ func NewServer(registry *pool.Registry, logger zerolog.Logger, startedAt time.Ti
 		retryPerAttemptTimeout:        60 * time.Second,
 		stickyTTL:                     30 * time.Minute,
 		stickyMaxEntries:              10000,
-		prefixAffinityEnabled:         true,
+		prefixAffinityEnabled:         false,
 		prefixSaturationPrefillTokens: routing.DefaultPrefixSaturationPrefillTokens,
 		modelClasses:                  map[string]config.ModelClassConfig{},
 		provisionalWeight:             0.3,
@@ -10768,7 +10766,7 @@ func (s *Server) noteProviderAcceptedRequest(state *forwardState) {
 					state.consumedProviderID = provider.ProviderID
 					state.consumedAssignedID = provider.AssignedID
 					state.consumedServedModelID = booked
-					if state.estimatedPrefillTokens > 0 && s.pool.AddQueuedPrefillTokensFor(provider.ProviderID, provider.AssignedID, booked, state.estimatedPrefillTokens) {
+					if state.bookedPrefillTokens == 0 && state.estimatedPrefillTokens > 0 && s.pool.AddQueuedPrefillTokensFor(provider.ProviderID, provider.AssignedID, booked, state.estimatedPrefillTokens) {
 						state.bookedPrefillTokens = state.estimatedPrefillTokens
 						state.bookedPrefillProviderID = provider.ProviderID
 						state.bookedPrefillAssignedID = provider.AssignedID
@@ -10832,6 +10830,7 @@ func (s *Server) dropConsumedForwardedSlot(state *forwardState) {
 	if state == nil {
 		return
 	}
+	s.releaseBookedPrefillTokens(state)
 	state.slotConsumedOnAccept = false
 	state.consumedProviderID = ""
 	state.consumedAssignedID = ""

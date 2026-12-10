@@ -127,7 +127,10 @@ func (s *Server) applyPrefixSpilloverP2C(requestID string, candidates []pool.Pro
 	if decision.Outcome == "" {
 		return candidates, ""
 	}
-	return candidates, string(routing.PrefixOutcomeSpilloverP2C)
+	if decision.SaturatedCount > 0 {
+		return candidates, string(routing.PrefixOutcomeSpilloverP2C)
+	}
+	return candidates, string(decision.Outcome)
 }
 
 // prefixAffinityStore records the committed (provider, served_model) for a

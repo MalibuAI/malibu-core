@@ -44,7 +44,7 @@
     },
     "inference-loop": {
       "spec_file": "golden/specs/inference-loop.spec.json",
-      "spec_sha256": "4287b066076d047cd8bcc52a899829c57c20b0465d897a48a7ebc0056ed2f469",
+      "spec_sha256": "ead259f557f49975c2db332166d9fd9a5582e98a3e73da07e2ff2cdccf7e71cb",
       "broken_config": "golden/specs/inference-loop.broken.json",
       "broken_sha256": "8da9771398d2f8423cf12de46a38f1555dc3f7e76ad99d3410c08a2156d0bf75",
       "modeled_files": [
@@ -88,7 +88,7 @@
     },
     "billing-settlement": {
       "spec_file": "golden/specs/billing-settlement.spec.json",
-      "spec_sha256": "595b8ee124c551c186d292702f033e624acf0cf07dfbbb652e7f6dec4f108d0a",
+      "spec_sha256": "a2afd477ec5076530ecf208229b892ca3e5309de9c656da7752d6419eb37906a",
       "broken_config": "golden/specs/billing-settlement.broken.json",
       "broken_sha256": "3cdee64440cdbf409e223ef11fde795d5d99d6367b5ae6186a217205886fe893",
       "modeled_files": [
@@ -97,6 +97,7 @@
         "coordinator/internal/billing/formula.go",
         "coordinator/internal/billing/hotpath.go",
         "coordinator/internal/billing/key_budget.go",
+        "coordinator/internal/billing/balance_alert.go",
         "coordinator/internal/billing/prepaid.go",
         "coordinator/internal/billing/prepaid_direct.go",
         "coordinator/internal/billing/prepaid_tron.go",
@@ -110,6 +111,8 @@
         "coordinator/internal/payout/transfer_receipt.go",
         "coordinator/internal/prepaid/chain.go",
         "coordinator/internal/prepaid/key_budgets.go",
+        "coordinator/internal/prepaid/balance_alerts.go",
+        "coordinator/internal/webhook/webhook.go",
         "coordinator/internal/prepaid/service.go",
         "coordinator/internal/prepaid/tron_chain.go",
         "coordinator/internal/prepaid/tron_hd.go",
@@ -117,6 +120,7 @@
         "gateway/internal/router/affiliate.go",
         "gateway/internal/router/prepaid.go",
         "gateway/internal/router/key_budgets.go",
+        "gateway/internal/router/balance_alerts.go",
         "gateway/internal/settlement/journal/journal.go"
       ]
     },

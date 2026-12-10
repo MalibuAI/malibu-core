@@ -92,7 +92,9 @@
         "response_format": true
       },
       "verification": {
-        "status": "unverified"
+        "status": "verified",
+        "verified_at": "2026-12-10T02:22:45Z",
+        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48455703343"
       }
     },
     {
@@ -180,7 +182,9 @@
         "response_format": true
       },
       "verification": {
-        "status": "unverified"
+        "status": "verified",
+        "verified_at": "2026-12-10T02:22:45Z",
+        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48455703343"
       }
     },
     {
@@ -243,8 +247,8 @@
       },
       "verification": {
         "status": "verified",
-        "verified_at": "2026-12-10T00:52:18Z",
-        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48443166999"
+        "verified_at": "2026-12-10T02:22:45Z",
+        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48455703343"
       }
     },
     {
@@ -276,7 +280,9 @@
         "response_format": true
       },
       "verification": {
-        "status": "unverified"
+        "status": "verified",
+        "verified_at": "2026-12-10T02:22:45Z",
+        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48455703343"
       }
     },
     {
@@ -306,8 +312,8 @@
       },
       "verification": {
         "status": "verified",
-        "verified_at": "2026-12-10T00:52:18Z",
-        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48443166999"
+        "verified_at": "2026-12-10T02:22:45Z",
+        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48455703343"
       }
     },
     {
@@ -337,8 +343,8 @@
       },
       "verification": {
         "status": "verified",
-        "verified_at": "2026-12-10T00:52:18Z",
-        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48443166999"
+        "verified_at": "2026-12-10T02:22:45Z",
+        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48455703343"
       }
     },
     {
@@ -402,8 +408,8 @@
       },
       "verification": {
         "status": "verified",
-        "verified_at": "2026-12-10T00:52:18Z",
-        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48443166999"
+        "verified_at": "2026-12-10T02:22:45Z",
+        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48455703343"
       }
     },
     {
@@ -431,8 +437,8 @@
       },
       "verification": {
         "status": "verified",
-        "verified_at": "2026-12-10T00:52:18Z",
-        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48443166999"
+        "verified_at": "2026-12-10T02:22:45Z",
+        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48455703343"
       }
     },
     {
@@ -464,7 +470,9 @@
         "response_format": true
       },
       "verification": {
-        "status": "unverified"
+        "status": "verified",
+        "verified_at": "2026-12-10T02:22:45Z",
+        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48455703343"
       }
     },
     {
@@ -493,8 +501,8 @@
       },
       "verification": {
         "status": "verified",
-        "verified_at": "2026-12-10T00:52:18Z",
-        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48443166999"
+        "verified_at": "2026-12-10T02:22:45Z",
+        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48455703343"
       }
     },
     {
@@ -522,8 +530,8 @@
       },
       "verification": {
         "status": "verified",
-        "verified_at": "2026-12-10T00:52:18Z",
-        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48443166999"
+        "verified_at": "2026-12-10T02:22:45Z",
+        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48455703343"
       }
     },
     {
@@ -552,7 +560,9 @@
         "response_format": true
       },
       "verification": {
-        "status": "unverified"
+        "status": "verified",
+        "verified_at": "2026-12-10T02:22:45Z",
+        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48455703343"
       }
     },
     {
@@ -581,7 +591,9 @@
         "response_format": true
       },
       "verification": {
-        "status": "unverified"
+        "status": "verified",
+        "verified_at": "2026-12-10T02:22:45Z",
+        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48455703343"
       }
     },
     {
@@ -610,7 +622,9 @@
         "response_format": true
       },
       "verification": {
-        "status": "unverified"
+        "status": "verified",
+        "verified_at": "2026-12-10T02:22:45Z",
+        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48455703343"
       }
     },
     {
@@ -642,8 +656,8 @@
       },
       "verification": {
         "status": "verified",
-        "verified_at": "2026-12-10T00:52:18Z",
-        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48443166999"
+        "verified_at": "2026-12-10T02:22:45Z",
+        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48455703343"
       }
     },
     {
@@ -676,7 +690,9 @@
         "response_format": true
       },
       "verification": {
-        "status": "unverified"
+        "status": "verified",
+        "verified_at": "2026-12-10T02:22:45Z",
+        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48455703343"
       }
     },
     {
@@ -708,8 +724,8 @@
       },
       "verification": {
         "status": "verified",
-        "verified_at": "2026-12-10T00:52:18Z",
-        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48443166999"
+        "verified_at": "2026-12-10T02:22:45Z",
+        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48455703343"
       }
     },
     {
@@ -741,8 +757,8 @@
       },
       "verification": {
         "status": "verified",
-        "verified_at": "2026-12-10T00:52:18Z",
-        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48443166999"
+        "verified_at": "2026-12-10T02:22:45Z",
+        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48455703343"
       }
     },
     {
@@ -775,7 +791,9 @@
         "response_format": true
       },
       "verification": {
-        "status": "unverified"
+        "status": "verified",
+        "verified_at": "2026-12-10T02:22:45Z",
+        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48455703343"
       }
     },
     {
@@ -803,8 +821,8 @@
       },
       "verification": {
         "status": "verified",
-        "verified_at": "2026-12-10T00:52:18Z",
-        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48443166999"
+        "verified_at": "2026-12-10T02:22:45Z",
+        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48455703343"
       }
     },
     {
@@ -836,8 +854,8 @@
       },
       "verification": {
         "status": "verified",
-        "verified_at": "2026-12-10T00:52:18Z",
-        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48443166999"
+        "verified_at": "2026-12-10T02:22:45Z",
+        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48455703343"
       }
     },
     {
@@ -865,8 +883,8 @@
       },
       "verification": {
         "status": "verified",
-        "verified_at": "2026-12-10T00:52:18Z",
-        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48443166999"
+        "verified_at": "2026-12-10T02:22:45Z",
+        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48455703343"
       }
     },
     {
@@ -898,8 +916,8 @@
       },
       "verification": {
         "status": "verified",
-        "verified_at": "2026-12-10T00:52:18Z",
-        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48443166999"
+        "verified_at": "2026-12-10T02:22:45Z",
+        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48455703343"
       }
     },
     {
@@ -931,8 +949,8 @@
       },
       "verification": {
         "status": "verified",
-        "verified_at": "2026-12-10T00:52:18Z",
-        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48443166999"
+        "verified_at": "2026-12-10T02:22:45Z",
+        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48455703343"
       }
     },
     {
@@ -964,8 +982,8 @@
       },
       "verification": {
         "status": "verified",
-        "verified_at": "2026-12-10T00:52:18Z",
-        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48443166999"
+        "verified_at": "2026-12-10T02:22:45Z",
+        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48455703343"
       }
     },
     {
@@ -997,8 +1015,8 @@
       },
       "verification": {
         "status": "verified",
-        "verified_at": "2026-12-10T00:52:18Z",
-        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48443166999"
+        "verified_at": "2026-12-10T02:22:45Z",
+        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48455703343"
       }
     },
     {
@@ -1032,7 +1050,9 @@
         "response_format": true
       },
       "verification": {
-        "status": "unverified"
+        "status": "verified",
+        "verified_at": "2026-12-10T02:22:45Z",
+        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48455703343"
       }
     },
     {
@@ -1090,7 +1110,9 @@
         "response_format": true
       },
       "verification": {
-        "status": "unverified"
+        "status": "verified",
+        "verified_at": "2026-12-10T02:22:45Z",
+        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48455703343"
       }
     },
     {
@@ -1122,8 +1144,8 @@
       },
       "verification": {
         "status": "verified",
-        "verified_at": "2026-12-10T00:52:18Z",
-        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48443166999"
+        "verified_at": "2026-12-10T02:22:45Z",
+        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48455703343"
       }
     },
     {
@@ -1156,8 +1178,8 @@
       },
       "verification": {
         "status": "verified",
-        "verified_at": "2026-12-10T00:52:18Z",
-        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48443166999"
+        "verified_at": "2026-12-10T02:22:45Z",
+        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48455703343"
       }
     },
     {
@@ -1189,8 +1211,8 @@
       },
       "verification": {
         "status": "verified",
-        "verified_at": "2026-12-10T00:52:18Z",
-        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48443166999"
+        "verified_at": "2026-12-10T02:22:45Z",
+        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48455703343"
       }
     },
     {
@@ -1222,8 +1244,8 @@
       },
       "verification": {
         "status": "verified",
-        "verified_at": "2026-12-10T00:52:18Z",
-        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48443166999"
+        "verified_at": "2026-12-10T02:22:45Z",
+        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48455703343"
       }
     },
     {
@@ -1257,8 +1279,8 @@
       },
       "verification": {
         "status": "verified",
-        "verified_at": "2026-12-10T00:52:18Z",
-        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48443166999"
+        "verified_at": "2026-12-10T02:22:45Z",
+        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48455703343"
       }
     },
     {
@@ -1288,8 +1310,8 @@
       },
       "verification": {
         "status": "verified",
-        "verified_at": "2026-12-10T00:52:18Z",
-        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48443166999"
+        "verified_at": "2026-12-10T02:22:45Z",
+        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48455703343"
       }
     }
   ]

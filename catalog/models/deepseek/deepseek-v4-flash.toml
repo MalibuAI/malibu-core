@@ -22,3 +22,8 @@ response_format = true
 [probe]
 max_prompt_tokens = 128
 reason = "Native DeepSeek V4 chat template framing adds ~80-95 tokens (verified clean with no hidden system prompt)."
+
+[verification]
+verified_at = "2026-12-10T02:22:45Z"
+probe_evidence = "https://github.com/MalibuAI/malibu-core/actions/runs/48455703343"
+claims_sha256 = "49f7241844de92886cde6fc5ad237785087c246f85aa3ab2695277a3b64626f8"

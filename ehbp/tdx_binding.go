@@ -150,7 +150,10 @@ type DstackSocketQuoteProvider struct {
 	Timeout    time.Duration
 }
 
-// Quote posts report_data to dstack (/prpc/Dstack.GetQuote) with fallback to tappd (/prpc/Tappd.TdxQuote).
+// Quote posts report_data to the dstack guest agent. dstack OS 0.5.11 and later
+// serve GetQuote at /GetQuote on dstack.sock (0.6 also at /v0/GetQuote); the
+// /prpc/ paths are only tried as fallbacks for older agents and for a mounted
+// legacy tappd.sock.
 func (p *DstackSocketQuoteProvider) Quote(ctx context.Context, reportData [ReportDataSize]byte) (*TDXQuoteResponse, error) {
 	if p == nil || strings.TrimSpace(p.SocketPath) == "" {
 		return nil, Errorf(InvalidInput, "tdx quote socket path is required")
@@ -179,26 +182,35 @@ func (p *DstackSocketQuoteProvider) Quote(ctx context.Context, reportData [Repor
 	}
 
 	endpoints := []string{
+		"http://dstack/GetQuote",
 		"http://dstack/prpc/Dstack.GetQuote",
 		"http://tappd/prpc/Tappd.TdxQuote",
 	}
-	var lastErr error
+	// A 404 only means "not this path"; any other failure is kept so that a
+	// later 404 from a fallback path does not hide it.
+	var firstErr, lastErr error
+	fail := func(err error) {
+		lastErr = err
+		if firstErr == nil {
+			firstErr = err
+		}
+	}
 	for _, ep := range endpoints {
 		req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, ep, bytes.NewReader(payload))
 		if reqErr != nil {
-			lastErr = reqErr
+			fail(reqErr)
 			continue
 		}
 		req.Header.Set("Content-Type", "application/json")
 		resp, doErr := client.Do(req)
 		if doErr != nil {
-			lastErr = doErr
+			fail(doErr)
 			continue
 		}
 		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxTDXQuoteResponseBytes))
 		_ = resp.Body.Close()
 		if readErr != nil {
-			lastErr = readErr
+			fail(readErr)
 			continue
 		}
 		if resp.StatusCode == http.StatusNotFound {
@@ -206,7 +218,7 @@ func (p *DstackSocketQuoteProvider) Quote(ctx context.Context, reportData [Repor
 			continue
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			lastErr = fmt.Errorf("%s returned HTTP %d", ep, resp.StatusCode)
+			fail(fmt.Errorf("%s returned HTTP %d", ep, resp.StatusCode))
 			continue
 		}
 		var out TDXQuoteResponse
@@ -217,6 +229,9 @@ func (p *DstackSocketQuoteProvider) Quote(ctx context.Context, reportData [Repor
 			return nil, fmt.Errorf("tdx quote response missing quote field")
 		}
 		return &out, nil
+	}
+	if firstErr != nil {
+		return nil, fmt.Errorf("tdx quote request failed: %w", firstErr)
 	}
 	return nil, fmt.Errorf("tdx quote request failed: %w", lastErr)
 }

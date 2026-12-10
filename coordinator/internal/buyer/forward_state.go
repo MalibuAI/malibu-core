@@ -170,6 +170,14 @@ type forwardState struct {
 	// for (pool.ConsumeForwardedSlotBooked, SPEC-002-R011); empty for a
 	// provider without a warm set.
 	consumedServedModelID string
+	// estimatedPrefillTokens is the prompt token estimate computed at selection
+	// time; bookedPrefillTokens tracks the amount currently added to the pool
+	// entry's QueuedPrefillTokens so restore/failover always releases it once.
+	estimatedPrefillTokens     int64
+	bookedPrefillTokens        int64
+	bookedPrefillProviderID    string
+	bookedPrefillAssignedID    string
+	bookedPrefillServedModelID string
 	// acceptedOnUnconfirmedOccupancy records that the latest accepted
 	// attempt took its seat while the coordinator, not a Mac report, owned
 	// that provider's occupancy (pool.ConsumeForwardedSlotDetailed).

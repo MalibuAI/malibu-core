@@ -1159,16 +1159,25 @@ type RoutingConfig struct {
 	// session even when the provider is below the floor. CLI reconnect
 	// treats authoritative buyer_serving=false as a websocket teardown
 	// (Pearl 2026-09-18: operator-set 10.0 flapped the 3B Mac fleet).
-	MinProviderThroughputTPS      float64                     `yaml:"min_provider_throughput_tps"`
-	DefaultObjective              string                      `yaml:"default_objective"`
-	TiebreakRandomize             bool                        `yaml:"tiebreak_randomize"`
-	TiebreakEpsilon               float64                     `yaml:"tiebreak_epsilon"`
-	MaxRetries                    int                         `yaml:"max_retries"`
-	RetryPerAttemptTimeoutS       int                         `yaml:"retry_per_attempt_timeout_s"`
-	MaxProvidersFaultedPerRequest int                         `yaml:"max_providers_faulted_per_request"`
-	StickyEnabled                 bool                        `yaml:"sticky_enabled"`
-	StickyTTLS                    int                         `yaml:"sticky_ttl_s"`
-	StickyMaxEntries              int                         `yaml:"sticky_max_entries"`
+	MinProviderThroughputTPS      float64 `yaml:"min_provider_throughput_tps"`
+	DefaultObjective              string  `yaml:"default_objective"`
+	TiebreakRandomize             bool    `yaml:"tiebreak_randomize"`
+	TiebreakEpsilon               float64 `yaml:"tiebreak_epsilon"`
+	MaxRetries                    int     `yaml:"max_retries"`
+	RetryPerAttemptTimeoutS       int     `yaml:"retry_per_attempt_timeout_s"`
+	MaxProvidersFaultedPerRequest int     `yaml:"max_providers_faulted_per_request"`
+	StickyEnabled                 bool    `yaml:"sticky_enabled"`
+	StickyTTLS                    int     `yaml:"sticky_ttl_s"`
+	StickyMaxEntries              int     `yaml:"sticky_max_entries"`
+	// PrefixAffinityEnabled controls sticky-until-saturated prefix routing
+	// with Power-of-Two-Choices (P2C) spillover for auto-prefix-keyed requests
+	// (X-MacProvider-Internal-Conv-Cache). Default false (opt-in, preserving
+	// SPEC-002 / SPEC-004 baseline routing when unset).
+	PrefixAffinityEnabled bool `yaml:"prefix_affinity_enabled"`
+	// PrefixSaturationPrefillTokens is the queued prefill token ceiling at or
+	// above which a preferred warm provider spills over via P2C. Zero uses the
+	// routing default (32768).
+	PrefixSaturationPrefillTokens int                         `yaml:"prefix_saturation_prefill_tokens"`
 	ModelClasses                  map[string]ModelClassConfig `yaml:"model_classes"`
 	// VisionQualifications is the operator-reviewed allowlist for native image
 	// inference. It is deliberately empty by default: provider self-report and a
@@ -3315,6 +3324,9 @@ func (c Config) Validate() error {
 	}
 	if c.Routing.StickyTTLS <= 0 || c.Routing.StickyMaxEntries <= 0 {
 		return fmt.Errorf("routing sticky settings must be > 0")
+	}
+	if c.Routing.PrefixSaturationPrefillTokens < 0 {
+		return fmt.Errorf("routing.prefix_saturation_prefill_tokens must be >= 0")
 	}
 	switch c.Routing.DefaultObjective {
 	case "", "default", "fast", "balanced", "accurate":

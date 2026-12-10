@@ -308,14 +308,17 @@ type Server struct {
 	// buyerUXConformanceSHA256 is the SHA-256 of the record file in force.
 	buyerUXConformanceSHA256 string
 
-	maxRetries             int
-	retryPerAttemptTimeout time.Duration
-	maxFaultedPerRequest   int
-	stickyEnabled          bool
-	stickyTTL              time.Duration
-	stickyMaxEntries       int
-	stickyMap              *sticky.Map
-	swarmAffinityMap       *sticky.Map
+	maxRetries                    int
+	retryPerAttemptTimeout        time.Duration
+	maxFaultedPerRequest          int
+	stickyEnabled                 bool
+	stickyTTL                     time.Duration
+	stickyMaxEntries              int
+	stickyMap                     *sticky.Map
+	swarmAffinityMap              *sticky.Map
+	prefixAffinityEnabled         bool
+	prefixSaturationPrefillTokens int64
+	prefixAffinityMap             *sticky.Map
 	// stickyMismatchLimiter throttles the sticky_account_mismatch
 	// warn-log per conversation_key to defend against hostile-gateway
 	// log flooding. Issue #266 T1 operational-hygiene item.
@@ -623,6 +626,10 @@ func WithRoutingConfig(cfg config.RoutingConfig) Option {
 		}
 		if cfg.StickyMaxEntries > 0 {
 			s.stickyMaxEntries = cfg.StickyMaxEntries
+		}
+		s.prefixAffinityEnabled = cfg.PrefixAffinityEnabled
+		if cfg.PrefixSaturationPrefillTokens > 0 {
+			s.prefixSaturationPrefillTokens = int64(cfg.PrefixSaturationPrefillTokens)
 		}
 	}
 }
@@ -979,42 +986,44 @@ func (s *Server) recommendationRateCardState() (config.RewardsConfig, float64) {
 
 func NewServer(registry *pool.Registry, logger zerolog.Logger, startedAt time.Time, opts ...Option) *Server {
 	s := &Server{
-		pool:                     registry,
-		log:                      logger,
-		createdAt:                startedAt.Unix(),
-		preflightThreshold:       4096,
-		preflightTimeout:         5 * time.Second,
-		recoveryBackoff:          30 * time.Second,
-		recoveryMaxRetries:       3,
-		recoveryProbe:            true,
-		breakerThreshold:         2,
-		breakerWindow:            120 * time.Second,
-		requestTimeout:           300 * time.Second,
-		failoverEnabled:          true,
-		failoverTimeout:          5 * time.Second,
-		defaultObjective:         "default",
-		perf:                     routing.NewPerfStore(),
-		retryPerAttemptTimeout:   60 * time.Second,
-		stickyTTL:                30 * time.Minute,
-		stickyMaxEntries:         10000,
-		modelClasses:             map[string]config.ModelClassConfig{},
-		provisionalWeight:        0.3,
-		maxChatBodyBytes:         config.Default().Limits.MaxChatRequestBodyBytes,
-		poolCheckLast:            map[string]time.Time{},
-		poolReadinessSources:     map[string]receiptKeysBucket{},
-		poolReadinessLimiters:    map[string]receiptKeysBucket{},
-		poolCheckMaxEntries:      4096,
-		poolCheckTTL:             time.Minute,
-		receiptKeysLimiters:      map[string]receiptKeysBucket{},
-		receiptKeysMaxEntries:    4096,
-		receiptKeysTTL:           5 * time.Minute,
-		publicTrustPoolWork:      make(chan struct{}, 4),
-		streamingDowngrade:       newStreamingDowngradeStore(),
-		streamingTiming:          newStreamingTimingCollector(),
-		slotQueue:                newSlotQueue(slotQueueDefaultMaxPending),
-		slotQueueDeadline:        slotQueueDefaultDeadline,
-		slotQueuePollInterval:    slotQueueDefaultPollInterval,
-		poolRejectionTimingFloor: 50 * time.Millisecond,
+		pool:                          registry,
+		log:                           logger,
+		createdAt:                     startedAt.Unix(),
+		preflightThreshold:            4096,
+		preflightTimeout:              5 * time.Second,
+		recoveryBackoff:               30 * time.Second,
+		recoveryMaxRetries:            3,
+		recoveryProbe:                 true,
+		breakerThreshold:              2,
+		breakerWindow:                 120 * time.Second,
+		requestTimeout:                300 * time.Second,
+		failoverEnabled:               true,
+		failoverTimeout:               5 * time.Second,
+		defaultObjective:              "default",
+		perf:                          routing.NewPerfStore(),
+		retryPerAttemptTimeout:        60 * time.Second,
+		stickyTTL:                     30 * time.Minute,
+		stickyMaxEntries:              10000,
+		prefixAffinityEnabled:         false,
+		prefixSaturationPrefillTokens: routing.DefaultPrefixSaturationPrefillTokens,
+		modelClasses:                  map[string]config.ModelClassConfig{},
+		provisionalWeight:             0.3,
+		maxChatBodyBytes:              config.Default().Limits.MaxChatRequestBodyBytes,
+		poolCheckLast:                 map[string]time.Time{},
+		poolReadinessSources:          map[string]receiptKeysBucket{},
+		poolReadinessLimiters:         map[string]receiptKeysBucket{},
+		poolCheckMaxEntries:           4096,
+		poolCheckTTL:                  time.Minute,
+		receiptKeysLimiters:           map[string]receiptKeysBucket{},
+		receiptKeysMaxEntries:         4096,
+		receiptKeysTTL:                5 * time.Minute,
+		publicTrustPoolWork:           make(chan struct{}, 4),
+		streamingDowngrade:            newStreamingDowngradeStore(),
+		streamingTiming:               newStreamingTimingCollector(),
+		slotQueue:                     newSlotQueue(slotQueueDefaultMaxPending),
+		slotQueueDeadline:             slotQueueDefaultDeadline,
+		slotQueuePollInterval:         slotQueueDefaultPollInterval,
+		poolRejectionTimingFloor:      50 * time.Millisecond,
 		// Default trusted-proxy set mirrors config.Default()'s
 		// loopback-only posture so callers that construct via NewServer
 		// without WithTrustedProxies keep the production nginx-on-
@@ -1045,6 +1054,11 @@ func NewServer(registry *pool.Registry, logger zerolog.Logger, startedAt time.Ti
 	s.swarmAffinityMap = sticky.NewMap(sticky.Options{
 		TTL:        defaultSwarmAffinityTTL,
 		MaxEntries: defaultSwarmAffinityMaxEntries,
+		Now:        s.now,
+	})
+	s.prefixAffinityMap = sticky.NewMap(sticky.Options{
+		TTL:        defaultPrefixAffinityTTL,
+		MaxEntries: defaultPrefixAffinityMaxEntries,
 		Now:        s.now,
 	})
 	// stickyMismatchLimiter capacity mirrors stickyMap so a hostile
@@ -8691,6 +8705,9 @@ func (s *Server) selectProviderExcluding(ctx context.Context, requestID string, 
 		return pool.Provider{}, s.ownershipRefusal(false, nil)
 	}
 	estimatedTokens := routingRequestPromptTokenEstimate(req.raw, req.hasVision)
+	if state != nil {
+		state.estimatedPrefillTokens = int64(estimatedTokens)
+	}
 	admissionCtx, admissionCancel := newRouteSnapshotDispatchContext(ctx)
 	defer admissionCancel()
 	classResolution := s.classForRequestWithBYOMContext(req.Model, providers, admissionCtx)
@@ -9230,11 +9247,21 @@ func (s *Server) selectProviderExcluding(ctx context.Context, requestID string, 
 	if stickyResult != "hit" {
 		candidates, swarmResult, _ = s.applySwarmAffinity(requestID, headers, req.Model, class, candidates, view)
 	}
+	prefixResult := ""
+	if stickyResult != "hit" && swarmResult != "hit" {
+		if stickyResult == "miss" && stickyMissReason == "saturated" {
+			candidates, prefixResult = s.applyPrefixSpilloverP2C(requestID, headers, candidates, dailyKey, view)
+		} else {
+			candidates, prefixResult = s.applyPrefixAffinity(requestID, headers, req.Model, candidates, dailyKey, view)
+		}
+	}
 	var phaseDecision routeDecision
-	if stickyResult == "hit" || swarmResult == "hit" {
+	if stickyResult == "hit" || swarmResult == "hit" || prefixResult != "" {
 		phaseDecision = s.stickyRouteDecision(req, estimatedTokens, candidates)
 		if swarmResult == "hit" && stickyResult != "hit" {
 			phaseDecision.scope = "swarm"
+		} else if prefixResult != "" && stickyResult != "hit" && swarmResult != "hit" {
+			phaseDecision.scope = "prefix"
 		}
 	} else {
 		phaseDecision = s.applyPhaseOrder(requestID, req, estimatedTokens, candidates, dailyKey)
@@ -9242,8 +9269,10 @@ func (s *Server) selectProviderExcluding(ctx context.Context, requestID string, 
 	seed, draw, reason := int64(0), float64(0), "sticky_hit"
 	if swarmResult == "hit" && stickyResult != "hit" {
 		reason = "swarm_hit"
+	} else if prefixResult != "" && stickyResult != "hit" && swarmResult != "hit" {
+		reason = prefixResult
 	}
-	if stickyResult != "hit" && swarmResult != "hit" {
+	if stickyResult != "hit" && swarmResult != "hit" && prefixResult == "" {
 		if phaseDecision.basis == routing.BasisFallback {
 			candidates, seed, draw, reason = s.applyRandomTiebreak(requestID, candidates, objective, dailyKey, view)
 		} else {
@@ -9456,6 +9485,11 @@ func (s *Server) SetRoutingClasses(next map[string]config.ModelClassConfig) (cha
 	if s.swarmAffinityMap != nil {
 		for _, name := range changed {
 			invalidated += s.swarmAffinityMap.InvalidateClass(name)
+		}
+	}
+	if s.prefixAffinityMap != nil {
+		for _, name := range changed {
+			invalidated += s.prefixAffinityMap.InvalidateClass(name)
 		}
 	}
 	return changed, invalidated
@@ -9740,6 +9774,10 @@ func (s *Server) applySticky(requestID string, headers http.Header, model string
 		if candidate.ProviderID != entry.ProviderID || !stickyServedMatch(candidate, entry.ServedModelID) {
 			continue
 		}
+		if s.prefixAffinityEnabled && routing.IsSaturated(candidate, s.prefixSaturationConfig()) {
+			s.logRoutingDecisionWithCache(requestID, candidates, s.objectiveForRequest(headers, class), 0, 0, "sticky_miss_saturated", candidate.ProviderID, view)
+			return candidates, "miss", "saturated"
+		}
 		if i == 0 {
 			return candidates, "hit", ""
 		}
@@ -9773,6 +9811,7 @@ func (s *Server) stickyLookup(key string) (sticky.Entry, bool, string) {
 // sticky_account_mismatch audit event for ops visibility.
 func (s *Server) stickyStore(headers http.Header, provider pool.Provider, modelScope string) {
 	s.swarmAffinityStore(headers, provider, modelScope)
+	s.prefixAffinityStore(headers, provider, modelScope)
 	if !s.stickyEnabled || hasPinnedRoute(headers) {
 		return
 	}
@@ -9808,6 +9847,9 @@ func (s *Server) purgeStickyAccount(accountID string) int {
 	removed := s.stickyMap.PurgeAccount(accountID)
 	if s.swarmAffinityMap != nil {
 		removed += s.swarmAffinityMap.PurgeAccount(accountID)
+	}
+	if s.prefixAffinityMap != nil {
+		removed += s.prefixAffinityMap.PurgeAccount(accountID)
 	}
 	return removed
 }
@@ -10724,6 +10766,12 @@ func (s *Server) noteProviderAcceptedRequest(state *forwardState) {
 					state.consumedProviderID = provider.ProviderID
 					state.consumedAssignedID = provider.AssignedID
 					state.consumedServedModelID = booked
+					if s.prefixAffinityEnabled && state.bookedPrefillTokens == 0 && state.estimatedPrefillTokens > 0 && s.pool.AddQueuedPrefillTokensFor(provider.ProviderID, provider.AssignedID, booked, state.estimatedPrefillTokens) {
+						state.bookedPrefillTokens = state.estimatedPrefillTokens
+						state.bookedPrefillProviderID = provider.ProviderID
+						state.bookedPrefillAssignedID = provider.AssignedID
+						state.bookedPrefillServedModelID = booked
+					}
 				}
 			}
 			if s.slotQueue != nil && state.queuedSlotProviderID != "" {
@@ -10747,6 +10795,7 @@ func (s *Server) noteProviderAcceptedRequest(state *forwardState) {
 }
 
 func (s *Server) restoreConsumedForwardedSlot(state *forwardState) {
+	s.releaseBookedPrefillTokens(state)
 	if s == nil || s.pool == nil || state == nil || !state.slotConsumedOnAccept {
 		return
 	}
@@ -10764,10 +10813,24 @@ func (s *Server) restoreConsumedForwardedSlot(state *forwardState) {
 	s.dropConsumedForwardedSlot(state)
 }
 
+func (s *Server) releaseBookedPrefillTokens(state *forwardState) {
+	if s == nil || s.pool == nil || state == nil || state.bookedPrefillTokens <= 0 {
+		return
+	}
+	if state.bookedPrefillProviderID != "" && state.bookedPrefillAssignedID != "" {
+		s.pool.ReleaseQueuedPrefillTokensFor(state.bookedPrefillProviderID, state.bookedPrefillAssignedID, state.bookedPrefillServedModelID, state.bookedPrefillTokens)
+	}
+	state.bookedPrefillTokens = 0
+	state.bookedPrefillProviderID = ""
+	state.bookedPrefillAssignedID = ""
+	state.bookedPrefillServedModelID = ""
+}
+
 func (s *Server) dropConsumedForwardedSlot(state *forwardState) {
 	if state == nil {
 		return
 	}
+	s.releaseBookedPrefillTokens(state)
 	state.slotConsumedOnAccept = false
 	state.consumedProviderID = ""
 	state.consumedAssignedID = ""
@@ -10808,6 +10871,7 @@ func (s *Server) markForwardedSlotFull(state *forwardState) {
 	if s == nil || state == nil {
 		return
 	}
+	s.releaseBookedPrefillTokens(state)
 	if s.pool != nil {
 		providerID := state.provider.ProviderID
 		assignedID := state.provider.AssignedID

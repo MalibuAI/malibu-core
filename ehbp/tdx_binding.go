@@ -150,7 +150,10 @@ type DstackSocketQuoteProvider struct {
 	Timeout    time.Duration
 }
 
-// Quote posts report_data to dstack (/prpc/Dstack.GetQuote) with fallback to tappd (/prpc/Tappd.TdxQuote).
+// Quote posts report_data to the dstack guest agent. dstack OS 0.5 and later
+// serve GetQuote at /GetQuote on dstack.sock (0.6 also at /v0/GetQuote); the
+// /prpc/ paths are only tried as fallbacks for older agents and for a mounted
+// legacy tappd.sock.
 func (p *DstackSocketQuoteProvider) Quote(ctx context.Context, reportData [ReportDataSize]byte) (*TDXQuoteResponse, error) {
 	if p == nil || strings.TrimSpace(p.SocketPath) == "" {
 		return nil, Errorf(InvalidInput, "tdx quote socket path is required")
@@ -179,6 +182,7 @@ func (p *DstackSocketQuoteProvider) Quote(ctx context.Context, reportData [Repor
 	}
 
 	endpoints := []string{
+		"http://dstack/GetQuote",
 		"http://dstack/prpc/Dstack.GetQuote",
 		"http://tappd/prpc/Tappd.TdxQuote",
 	}

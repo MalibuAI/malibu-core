@@ -5,10 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"hash/fnv"
 	"io"
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 
 	"github.com/augstar/macprovider-gateway/internal/storage"
 )
@@ -34,6 +36,20 @@ type coordinatorKeyBudget struct {
 	KeyID         string `json:"key_id"`
 	BudgetCredits *int64 `json:"budget_credits"`
 	SpentCredits  int64  `json:"spent_credits"`
+}
+
+// keyManagementLocks serialize, per account, each budget change, rotation and
+// revocation of another key from its lock check to its write, so a key cannot
+// pass a check that a concurrent change is about to make false. SPEC-006 runs
+// one gateway instance, so a process lock covers every writer.
+var keyManagementLocks [64]sync.Mutex
+
+func lockKeyManagement(accountID string) func() {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(accountID))
+	mu := &keyManagementLocks[h.Sum32()%uint32(len(keyManagementLocks))]
+	mu.Lock()
+	return mu.Unlock
 }
 
 var (
@@ -185,17 +201,29 @@ func (s *Server) patchKey(w http.ResponseWriter, r *http.Request, keyID string) 
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", `Body must be {"budget_credits": integer or null, "reset_spent": bool}`)
 		return
 	}
-	// A budget limits the key that carries it: a key with a budget may not
-	// change any budget, its own included, so a budgeted key handed to an
-	// agent cannot lift its own limit. Fails closed when the coordinator
-	// cannot say.
+	unlock := lockKeyManagement(validation.AccountID)
+	defer unlock()
+	// Re-read the keys under the lock: a revoke may have landed since.
+	keys, err = s.store.ListAPIKeys(r.Context(), validation.AccountID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "server_error", "api_keys_unavailable", "Could not list API keys")
+		return
+	}
+	if !accountHasActiveKey(keys, validation.KeyID) {
+		writeError(w, http.StatusForbidden, "permission_error", "api_key_revoked", "API key revoked")
+		return
+	}
+	if !accountHasActiveKey(keys, keyID) {
+		writeError(w, http.StatusNotFound, "invalid_request_error", "api_key_not_found", "API key not found")
+		return
+	}
 	budgets, err := s.keyBudgetsFor(r.Context(), validation.AccountID, requestID(r))
 	if err != nil {
 		writeKeyBudgetsUnavailable(w)
 		return
 	}
-	if budgets[validation.KeyID].BudgetCredits != nil {
-		writeError(w, http.StatusForbidden, "permission_error", "key_budget_locked", "A key with a spending budget cannot change budgets; use a key without a budget")
+	if keyBudgetLocked(keys, budgets, validation.KeyID) {
+		writeKeyBudgetLocked(w)
 		return
 	}
 	status, payload, err := s.callKeyBudgets(r.Context(), http.MethodPut, "key-budgets/"+keyID, validation.AccountID, requestID(r), raw)
@@ -270,4 +298,48 @@ func (s *Server) keyRotationBlocked(ctx context.Context, accountID, keyID, reqID
 		return false, err
 	}
 	return budgets[keyID].BudgetCredits != nil, nil
+}
+
+// keyBudgetLocked reports whether the calling key may not manage keys: it has
+// a budget and another active key of the account has none. That key manages
+// the account, so a budgeted key handed to an agent cannot lift its own limit
+// or change or revoke another key. An account whose active keys all have
+// budgets (a prepaid account has only one key) manages them with any of them,
+// so its balance is never stranded.
+func keyBudgetLocked(keys []storage.APIKeySummary, budgets map[string]coordinatorKeyBudget, callerKeyID string) bool {
+	if budgets[callerKeyID].BudgetCredits == nil {
+		return false
+	}
+	for _, k := range keys {
+		if k.KeyID != callerKeyID && k.Status == "active" && budgets[k.KeyID].BudgetCredits == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func writeKeyBudgetLocked(w http.ResponseWriter) {
+	writeError(w, http.StatusForbidden, "permission_error", "key_budget_locked", "A key with a spending budget cannot change budgets or other keys while the account has a key without one; use that key")
+}
+
+// keyRevokeLocked reports whether the calling key may not revoke another key
+// (see keyBudgetLocked): revoking the account's unbudgeted keys would let a
+// budgeted key unlock itself. A key may always revoke itself. Fails closed
+// when budgets may exist but the coordinator cannot say.
+func (s *Server) keyRevokeLocked(ctx context.Context, accountID, callerKeyID, reqID string) (bool, error) {
+	budgets, err := s.keyBudgetsFor(ctx, accountID, reqID)
+	if errors.Is(err, errKeyBudgetsUnconfigured) || errors.Is(err, errKeyBudgetsAbsent) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if budgets[callerKeyID].BudgetCredits == nil {
+		return false, nil
+	}
+	keys, err := s.store.ListAPIKeys(ctx, accountID)
+	if err != nil {
+		return false, err
+	}
+	return keyBudgetLocked(keys, budgets, callerKeyID), nil
 }

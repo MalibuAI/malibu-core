@@ -16882,7 +16882,11 @@
         "gateway/internal/router/key_budgets.go:patchKey",
         "gateway/internal/router/key_budgets.go:validKeyBudgetBody",
         "gateway/internal/router/key_budgets.go:keyRotationBlocked",
-        "gateway/internal/router/oauth.go:handleAPIKeys"
+        "gateway/internal/router/oauth.go:handleAPIKeys",
+        "gateway/internal/router/oauth.go:handleAPIKeyAction",
+        "gateway/internal/router/key_budgets.go:keyBudgetLocked",
+        "gateway/internal/router/key_budgets.go:keyRevokeLocked",
+        "gateway/internal/router/key_budgets.go:lockKeyManagement"
       ],
       "tests": [
         "coordinator/internal/billing/key_budget_test.go:TestKeyBudgetCapsFleetPrepaidHolds",
@@ -16900,6 +16904,7 @@
         "coordinator/internal/buyer/prepaid_hook_test.go:TestPrepaidKeyBudgetRefusesBeforeTheHold",
         "gateway/internal/router/key_budgets_test.go:TestKeyBudgetGateway",
         "gateway/internal/router/key_budgets_test.go:TestKeyRotationWithoutKeyBudgetRoute",
+        "gateway/internal/router/key_budgets_test.go:TestKeyBudgetChangesAreSerialized",
         "gateway/internal/router/router_backend_test.go:TestRouterBackendRefusalsAndFailClosedBilling"
       ],
       "journeys": [],

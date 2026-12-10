@@ -1,6 +1,7 @@
 package router
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -8,8 +9,10 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/augstar/macprovider-gateway/internal/config"
+	"github.com/augstar/macprovider-gateway/internal/storage"
 )
 
 // SPEC-052-R006: the gateway passes the calling key with prepaid admission
@@ -48,12 +51,14 @@ func TestKeyBudgetGateway(t *testing.T) {
 		case strings.HasPrefix(r.URL.Path, "/internal/prepaid/key-budgets/") && r.Method == http.MethodPut:
 			key := strings.TrimPrefix(r.URL.Path, "/internal/prepaid/key-budgets/")
 			putBodies = append(putBodies, string(body))
-			var req struct {
-				BudgetCredits *int64 `json:"budget_credits"`
-			}
+			var req map[string]json.RawMessage
 			_ = json.Unmarshal(body, &req)
-			budgets[key] = req.BudgetCredits
-			out, _ := json.Marshal(map[string]any{"key_id": key, "budget_credits": req.BudgetCredits, "spent_credits": 7})
+			if raw, ok := req["budget_credits"]; ok {
+				var b *int64
+				_ = json.Unmarshal(raw, &b)
+				budgets[key] = b
+			}
+			out, _ := json.Marshal(map[string]any{"key_id": key, "budget_credits": budgets[key], "spent_credits": 7})
 			return responseWithBody(http.StatusOK, jsonHeader, string(out)), nil
 		}
 		seenKeyIDs = append(seenKeyIDs, r.Header.Get(allowanceKeyIDHeader))
@@ -158,6 +163,7 @@ func TestKeyBudgetGateway(t *testing.T) {
 	}
 	// A budgeted key cannot lift its own budget or change another key's; an
 	// unbudgeted key of the same account can.
+	otherKey, otherID := newAccount()
 	adminKey, admin := issueKey(t, store, cfg, account)
 	for _, target := range []string{keyID, admin.KeyID} {
 		for _, body := range []string{`{"budget_credits":null}`, `{"budget_credits":99999999}`, `{"reset_spent":true}`} {
@@ -169,7 +175,21 @@ func TestKeyBudgetGateway(t *testing.T) {
 	if len(putBodies) != sent {
 		t.Fatalf("a budgeted key reached the coordinator: %v", putBodies[sent:])
 	}
-	otherKey, otherID := newAccount()
+	// Nor can it revoke the unbudgeted key that manages it.
+	if rec := do(http.MethodPost, "/auth/api-keys/"+admin.KeyID+"/revoke", key, ""); rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "key_budget_locked") {
+		t.Fatalf("budgeted key revoked the managing key: %d %s", rec.Code, rec.Body)
+	}
+	// A prepaid account's only key manages its own budget, so its balance is
+	// never stranded behind a budget nobody can lift.
+	for _, body := range []string{`{"budget_credits":5}`, `{"budget_credits":10}`, `{"reset_spent":true}`, `{"budget_credits":null}`} {
+		if rec := do(http.MethodPatch, "/v1/keys/"+otherID, otherKey, body); rec.Code != http.StatusOK {
+			t.Fatalf("sole key %s: %d %s", body, rec.Code, rec.Body)
+		}
+	}
+	if b := budgets[otherID]; b != nil {
+		t.Fatalf("sole key budget not cleared: %d", *b)
+	}
+	sent = len(putBodies)
 	if rec := do(http.MethodPatch, "/v1/keys/"+otherID, key, `{"budget_credits":1}`); rec.Code != http.StatusNotFound {
 		t.Fatalf("another account's key: %d %s", rec.Code, rec.Body)
 	}
@@ -224,5 +244,93 @@ func TestKeyRotationWithoutKeyBudgetRoute(t *testing.T) {
 	listStatus = http.StatusServiceUnavailable
 	if rec := rotate(out.Key); rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "key_budgets_unavailable") {
 		t.Fatalf("rotation with a failing coordinator %d %s", rec.Code, rec.Body)
+	}
+}
+
+// A budgeted key's clear that passed its lock check cannot land after the
+// owner's budget: budget changes of one account are serialized from check to
+// write.
+func TestKeyBudgetChangesAreSerialized(t *testing.T) {
+	var mu sync.Mutex
+	budgets := map[string]*int64{}
+	firstPut := make(chan struct{})
+	release := make(chan struct{})
+	puts := 0
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		var body []byte
+		if r.Body != nil {
+			body, _ = io.ReadAll(r.Body)
+		}
+		jsonHeader := http.Header{"Content-Type": []string{"application/json"}}
+		switch {
+		case r.URL.Path == "/internal/prepaid/key-budgets":
+			mu.Lock()
+			var data []map[string]any
+			for k, b := range budgets {
+				data = append(data, map[string]any{"key_id": k, "budget_credits": b, "spent_credits": 0})
+			}
+			mu.Unlock()
+			out, _ := json.Marshal(map[string]any{"data": data})
+			return responseWithBody(http.StatusOK, jsonHeader, string(out)), nil
+		case strings.HasPrefix(r.URL.Path, "/internal/prepaid/key-budgets/"):
+			key := strings.TrimPrefix(r.URL.Path, "/internal/prepaid/key-budgets/")
+			mu.Lock()
+			puts++
+			first := puts == 1
+			mu.Unlock()
+			if first {
+				close(firstPut)
+				<-release
+			}
+			var req struct {
+				BudgetCredits *int64 `json:"budget_credits"`
+			}
+			_ = json.Unmarshal(body, &req)
+			mu.Lock()
+			budgets[key] = req.BudgetCredits
+			mu.Unlock()
+			out, _ := json.Marshal(map[string]any{"key_id": key, "budget_credits": req.BudgetCredits, "spent_credits": 0})
+			return responseWithBody(http.StatusOK, jsonHeader, string(out)), nil
+		}
+		return responseWithBody(http.StatusOK, jsonHeader, `{}`), nil
+	})}
+	h, store, _, cfg := newRetryHarness(t, client, func(cfg *config.Config) { cfg.Retry503.Enabled = false })
+	if err := store.CreateAccount(context.Background(), storage.Account{AccountID: "acct-race", Status: "active", QuotaClass: "default", ConcurrencyClass: "default", CreatedAt: fixedNow()}); err != nil {
+		t.Fatal(err)
+	}
+	agentKey, agent := issueKey(t, store, cfg, "acct-race")
+	ownerKey, _ := issueKey(t, store, cfg, "acct-race")
+	patch := func(key, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPatch, "/v1/keys/"+agent.KeyID, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+key)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	agentDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() { agentDone <- patch(agentKey, `{"budget_credits":null}`) }()
+	<-firstPut
+	ownerDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() { ownerDone <- patch(ownerKey, `{"budget_credits":100}`) }()
+	select {
+	case rec := <-ownerDone:
+		t.Fatalf("owner's change ran while the agent's was in flight: %d %s", rec.Code, rec.Body)
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(release)
+	if rec := <-agentDone; rec.Code != http.StatusOK {
+		t.Fatalf("agent %d %s", rec.Code, rec.Body)
+	}
+	if rec := <-ownerDone; rec.Code != http.StatusOK {
+		t.Fatalf("owner %d %s", rec.Code, rec.Body)
+	}
+	mu.Lock()
+	b := budgets[agent.KeyID]
+	mu.Unlock()
+	if b == nil || *b != 100 {
+		t.Fatalf("budget after the race %v, want 100", b)
+	}
+	if rec := patch(agentKey, `{"budget_credits":null}`); rec.Code != http.StatusForbidden {
+		t.Fatalf("agent clear after the owner's budget %d %s", rec.Code, rec.Body)
 	}
 }

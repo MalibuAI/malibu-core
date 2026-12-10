@@ -159,9 +159,15 @@ body, accepts nothing else, and answers `{key_id, budget_credits,
 spent_credits}`. It answers 404 `api_key_not_found` for a key that is not an
 active key of the calling account, before calling the coordinator; 400
 `invalid_request_body` or `invalid_budget` for a bad body; 403
-`key_budget_locked` when the calling key itself has a budget, so a budgeted
-key cannot lift its own limit or change another key's; and 503
-`key_budgets_unavailable` when the coordinator cannot answer.
+`key_budget_locked` when the calling key has a budget while another active key
+of the account has none; and 503 `key_budgets_unavailable` when the coordinator
+cannot answer. That unbudgeted key manages the account: a budgeted key cannot
+lift its own limit, change another key's, or revoke another key
+(`POST /auth/api-keys/{key_id}/revoke` answers the same 403; a key may always
+revoke itself). An account whose active keys all have budgets, such as a
+prepaid account with its one key, manages them with any of them, so its
+balance is never stranded. The gateway serializes, per account, each budget
+change, rotation and revocation of another key from its check to its write.
 `POST /auth/api-keys` refuses to rotate a key with a budget with 409
 `key_budget_rotation_blocked`, and with 503 `key_budgets_unavailable` when the
 coordinator cannot say whether it has one; a coordinator without the

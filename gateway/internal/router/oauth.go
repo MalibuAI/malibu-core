@@ -325,6 +325,8 @@ func (s *Server) handleAPIKeys(w http.ResponseWriter, r *http.Request) {
 	}
 	// SPEC-052-R006: a rotation would leave the new key without the old
 	// key's budget, so a key with a budget is not rotated.
+	unlock := lockKeyManagement(validation.AccountID)
+	defer unlock()
 	if blocked, err := s.keyRotationBlocked(r.Context(), validation.AccountID, validation.KeyID, requestID(r)); err != nil {
 		writeKeyBudgetsUnavailable(w)
 		return
@@ -359,6 +361,17 @@ func (s *Server) handleAPIKeyAction(w http.ResponseWriter, r *http.Request) {
 	validation, ok := s.requireBearer(w, r)
 	if !ok {
 		return
+	}
+	unlock := lockKeyManagement(validation.AccountID)
+	defer unlock()
+	if keyID != validation.KeyID {
+		if locked, err := s.keyRevokeLocked(r.Context(), validation.AccountID, validation.KeyID, requestID(r)); err != nil {
+			writeKeyBudgetsUnavailable(w)
+			return
+		} else if locked {
+			writeKeyBudgetLocked(w)
+			return
+		}
 	}
 	if err := s.store.RevokeAPIKeyForAccount(r.Context(), validation.AccountID, keyID, "account", requestID(r)); err != nil {
 		if errors.Is(err, storage.ErrNotFound) {

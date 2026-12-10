@@ -10,6 +10,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
 	"time"
@@ -121,6 +122,7 @@ type Service struct {
 	tronContractHex20     string
 	tronMinConfirmations  int
 	tronMinDepositCredits int64
+	tronTickBudget        time.Duration
 	client                *http.Client
 	now                   func() time.Time
 	wait                  time.Duration
@@ -128,7 +130,7 @@ type Service struct {
 }
 
 func New(cfg Config, store Store) *Service {
-	s := &Service{cfg: cfg, store: store, client: &http.Client{Timeout: facilitatorTimeout}, now: time.Now, wait: settleWait, poll: settlePoll}
+	s := &Service{cfg: cfg, store: store, tronTickBudget: tronReconcileTickBudget, client: &http.Client{Timeout: facilitatorTimeout}, now: time.Now, wait: settleWait, poll: settlePoll}
 	s.cfg.PayTo = strings.ToLower(cfg.PayTo)
 	if canon, err := payout.ParseAndCanonicalizeEIP55(strings.TrimSpace(cfg.VerifyingContract)); err == nil {
 		s.verifyingContract = canon
@@ -157,8 +159,30 @@ func New(cfg Config, store Store) *Service {
 				if s.tronMinDepositCredits <= 0 {
 					s.tronMinDepositCredits = 5_000_000
 				}
+				seenHosts := make(map[string]bool, len(cfg.Tron.RPCURLs))
+				rpcs := make([]tronChain, 0, len(cfg.Tron.RPCURLs))
+				validHosts := true
 				for _, ep := range cfg.Tron.RPCURLs {
-					s.tronRPCs = append(s.tronRPCs, newHTTPTronRPCClient(ep))
+					u, uErr := url.Parse(strings.TrimSpace(ep.URL))
+					if uErr != nil || u.Host == "" {
+						validHosts = false
+						break
+					}
+					hostKey := strings.ToLower(u.Hostname())
+					if hostKey == "127.0.0.1" || hostKey == "::1" || hostKey == "localhost" {
+						hostKey = strings.ToLower(u.Host)
+					}
+					if seenHosts[hostKey] {
+						validHosts = false
+						break
+					}
+					seenHosts[hostKey] = true
+					rpcs = append(rpcs, newHTTPTronRPCClient(ep))
+				}
+				if !validHosts || len(rpcs) < 2 {
+					s.cfg.Logger.Error().Msg("prepaid tron rpc_urls must contain >= 2 distinct hosts; Tron TRC-20 deposits disabled")
+				} else {
+					s.tronRPCs = rpcs
 				}
 			}
 		}
@@ -417,7 +441,11 @@ func tronRejectReason(err error) string {
 }
 
 func (s *Service) reconcileTronDeposits(ctx context.Context, ts TronDepositStore) {
-	tronCtx, cancel := context.WithTimeout(ctx, tronReconcileTickBudget)
+	budget := s.tronTickBudget
+	if budget <= 0 {
+		budget = tronReconcileTickBudget
+	}
+	tronCtx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
 
 	now := s.now().UTC()

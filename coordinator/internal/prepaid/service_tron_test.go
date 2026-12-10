@@ -645,3 +645,78 @@ func TestTronDeposits_BoundedPerTickAndFairAddressRotation(t *testing.T) {
 		t.Fatalf("acct_real PaidCredits = %d, want 12000000 (starved by flood address)", bal.PaidCredits)
 	}
 }
+
+func TestTronDeposits_DuplicateRPCHostDisabledSafely(t *testing.T) {
+	store := openTestBillingStore(t)
+	svc := New(Config{
+		GatewayServiceToken: testTronServiceToken,
+		Tron: TronConfig{
+			XPub: testTronBIP44XPub,
+			RPCURLs: []TronRPCEndpointConfig{
+				{URL: "https://rpc.example.com/a"},
+				{URL: "https://rpc.example.com/b"},
+			},
+		},
+		Logger: zerolog.Nop(),
+	}, store)
+	if svc.tronOpen() {
+		t.Fatalf("tronOpen() = true for duplicate RPC host; must fail closed")
+	}
+}
+
+func TestTronDeposits_TickBudgetPreventsStall(t *testing.T) {
+	store := openTestBillingStore(t)
+
+	// Blocking Tron RPC handler that stalls until request context is cancelled.
+	stallHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-time.After(5 * time.Second):
+		}
+	})
+	srv1 := httptest.NewServer(stallHandler)
+	defer srv1.Close()
+	srv2 := httptest.NewServer(stallHandler)
+	defer srv2.Close()
+
+	now := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
+	svc := New(Config{
+		GatewayServiceToken: testTronServiceToken,
+		Tron: TronConfig{
+			XPub: testTronBIP44XPub,
+			RPCURLs: []TronRPCEndpointConfig{
+				{URL: srv1.URL},
+				{URL: srv2.URL},
+			},
+		},
+		Logger: zerolog.Nop(),
+	}, store)
+	svc.now = func() time.Time { return now }
+	svc.tronTickBudget = 150 * time.Millisecond
+
+	rec := doTronReq(svc, http.MethodPost, "deposit-intent", "acct_stall", map[string]any{"rail": "tron_trc20"})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("intent status %d: %s", rec.Code, rec.Body)
+	}
+
+	// Seed an expired x402 pending payment so we can prove the post-Tron phase of tick() still runs.
+	_, err := store.BeginPrepaidPayment(context.Background(), billing.PrepaidPayment{
+		Payer:         "0xpayer",
+		Nonce:         "0xnonce1",
+		AccountID:     "acct_stall",
+		PayTo:         "0xpayto",
+		AmountCredits: 5_000_000,
+		FromBlock:     100,
+		ValidBefore:   now.Add(-time.Hour).Unix(),
+	}, now.Add(-2*time.Hour))
+	if err != nil {
+		t.Fatalf("BeginPrepaidPayment: %v", err)
+	}
+
+	start := time.Now()
+	svc.tick(context.Background())
+	elapsed := time.Since(start)
+	if elapsed > time.Second {
+		t.Fatalf("tick() stalled for %v despite 150ms tronTickBudget", elapsed)
+	}
+}

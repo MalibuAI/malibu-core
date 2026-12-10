@@ -1,0 +1,847 @@
+package dbimport
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/augstar/macprovider-gateway/internal/storage"
+	"github.com/augstar/macprovider-gateway/internal/storage/sqlite"
+)
+
+// ---- fixtures ---------------------------------------------------------
+
+// newSourceDB creates a migrated gateway.db and runs mutate against it with
+// a raw connection (rows the store API has no direct writer for).
+func newSourceDB(t *testing.T, mutate func(db *sql.DB)) string {
+	t.Helper()
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "source.db")
+	store, err := sqlite.Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Production may hold an explicitly OPEN runtime kill switch.
+	if err := store.SetKillSwitch(ctx, storage.KillSwitchState{UpdatedAt: time.Now().Add(-time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if mutate != nil {
+		db, err := sql.Open("sqlite", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mutate(db)
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return path
+}
+
+func mustExec(t *testing.T, db *sql.DB, q string, args ...any) {
+	t.Helper()
+	if _, err := db.Exec(q, args...); err != nil {
+		t.Fatalf("%s: %v", q, err)
+	}
+}
+
+const ts = "2026-12-01T00:00:00Z"
+
+func insertQuota(t *testing.T, db *sql.DB, req, status string, hold int) {
+	mustExec(t, db, `INSERT INTO quota_reservations(account_id, request_id, window_date, reserved_tokens, status, settlement_hold, expires_at, created_at)
+		VALUES('acct', ?, '2026-12-01', 10, ?, ?, ?, ?)`, req, status, hold, ts, ts)
+}
+
+// fixture is one exported ciphertext served over httptest TLS.
+type fixture struct {
+	srv    *httptest.Server
+	url    string
+	key    string
+	sha    string
+	result ExportResult
+}
+
+func exportFixture(t *testing.T, src string) *fixture {
+	t.Helper()
+	out := filepath.Join(t.TempDir(), "gateway.db.enc")
+	res, err := Export(context.Background(), src, out, t.TempDir())
+	if err != nil {
+		t.Fatalf("export: %v", err)
+	}
+	ct, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return serveFixture(t, ct, res)
+}
+
+func serveFixture(t *testing.T, ct []byte, res ExportResult) *fixture {
+	t.Helper()
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/obj" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write(ct)
+	}))
+	t.Cleanup(srv.Close)
+	return &fixture{
+		srv:    srv,
+		url:    srv.URL + "/obj?X-Signature=presigned-secret",
+		key:    base64.StdEncoding.EncodeToString(res.Key),
+		sha:    hex.EncodeToString(res.SHA256[:]),
+		result: res,
+	}
+}
+
+// encryptFixture encrypts arbitrary plaintext (e.g. a corrupt database).
+func encryptFixture(t *testing.T, plain []byte) *fixture {
+	t.Helper()
+	key := testKey(t)
+	sum := sha256.Sum256(plain)
+	var ct bytes.Buffer
+	if err := Encrypt(&ct, bytes.NewReader(plain), key, uint64(len(plain)), sum); err != nil {
+		t.Fatal(err)
+	}
+	return serveFixture(t, ct.Bytes(), ExportResult{Key: key, SHA256: sum, PlaintextBytes: uint64(len(plain))})
+}
+
+func (f *fixture) env() Env { return Env{URL: f.url, Key: f.key, SHA256: f.sha} }
+
+type fakeEmitter struct {
+	mu      sync.Mutex
+	events  []string
+	payload [][]byte
+	err     error
+}
+
+func (e *fakeEmitter) Emit(_ context.Context, event string, payload []byte) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.err != nil {
+		return e.err
+	}
+	e.events = append(e.events, event)
+	e.payload = append(e.payload, append([]byte(nil), payload...))
+	return nil
+}
+
+func runImport(t *testing.T, dbPath string, env Env, srv *httptest.Server, emitter EventEmitter) (Outcome, error) {
+	t.Helper()
+	opts := Options{DBPath: dbPath, Env: env}
+	if srv != nil {
+		opts.downloader = testDownloader(srv, 0, 30*time.Second)
+	}
+	if emitter != nil {
+		opts.emitter = emitter
+	}
+	return Import(context.Background(), opts)
+}
+
+func dirNames(t *testing.T, dir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	return names
+}
+
+func assertOnlyEntries(t *testing.T, dir string, want ...string) {
+	t.Helper()
+	got := dirNames(t, dir)
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("dir entries = %v, want %v", got, want)
+	}
+}
+
+// ---- end to end -------------------------------------------------------
+
+func TestExportImportEndToEnd(t *testing.T) {
+	src := newSourceDB(t, func(db *sql.DB) {
+		insertQuota(t, db, "settled-1", "settled", 0)
+		insertQuota(t, db, "stale-1", "stale_held", 1) // terminal, not in flight
+	})
+	srcBefore, err := os.ReadFile(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := exportFixture(t, src)
+	if after, _ := os.ReadFile(src); !bytes.Equal(after, srcBefore) {
+		t.Fatal("export modified the source database")
+	}
+	// A stopped gateway's database: the normal read connection may leave
+	// empty -wal/-shm, but nothing else, and the database file is unchanged.
+	for _, name := range dirNames(t, filepath.Dir(src)) {
+		if name != filepath.Base(src) && name != filepath.Base(src)+"-wal" && name != filepath.Base(src)+"-shm" {
+			t.Fatalf("export created %s next to the source", name)
+		}
+	}
+
+	dir := filepath.Join(t.TempDir(), "data")
+	dbPath := filepath.Join(dir, "gateway.db")
+	emitter := &fakeEmitter{}
+	var log bytes.Buffer
+	opts := Options{DBPath: dbPath, Env: f.env(), downloader: testDownloader(f.srv, 0, 30*time.Second), emitter: emitter, Log: &log}
+	outcome, err := Import(context.Background(), opts)
+	if err != nil || outcome != OutcomeImported {
+		t.Fatalf("import: %v %v", outcome, err)
+	}
+	assertOnlyEntries(t, dir, MarkerName, "gateway.db")
+	if strings.Contains(log.String(), f.key) || strings.Contains(log.String(), "presigned-secret") {
+		t.Fatalf("log leaks a secret: %s", log.String())
+	}
+
+	// Marker.
+	m, err := ReadMarker(filepath.Join(dir, MarkerName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.SHA256 != f.sha || m.PlaintextBytes != f.result.PlaintextBytes || m.SchemaVersion < 1 {
+		t.Fatalf("marker = %+v", m)
+	}
+	if _, err := time.Parse(time.RFC3339, m.ImportedAt); err != nil {
+		t.Fatalf("marker time: %v", err)
+	}
+	raw, _ := os.ReadFile(filepath.Join(dir, MarkerName))
+	if strings.Contains(string(raw), f.key) || strings.Contains(string(raw), "https") {
+		t.Fatalf("marker holds key or URL: %s", raw)
+	}
+	if info, _ := os.Stat(dbPath); info.Mode().Perm() != 0o600 {
+		t.Fatalf("gateway.db mode %v", info.Mode().Perm())
+	}
+
+	// Event: emitted once, payload is the raw digest.
+	if len(emitter.events) != 1 || emitter.events[0] != ImportEventName || hex.EncodeToString(emitter.payload[0]) != f.sha {
+		t.Fatalf("events = %v", emitter.events)
+	}
+
+	// Kill switch locked, with a nonzero updated_at, over the source's open state.
+	store, err := sqlite.Open(context.Background(), dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err := store.GetKillSwitch(context.Background())
+	_ = store.Close()
+	if err != nil || !state.AllPublicAPI || !state.DemoOnly || !state.InstantSignupOff || state.UpdatedAt.IsZero() {
+		t.Fatalf("kill switch = %+v err=%v", state, err)
+	}
+
+	// Rerun with the env still set: same import already applied.
+	if outcome, err := Import(context.Background(), opts); err != nil || outcome != OutcomeAlreadyImported {
+		t.Fatalf("rerun: %v %v", outcome, err)
+	}
+	if len(emitter.events) != 1 {
+		t.Fatal("rerun emitted again")
+	}
+	// Env cleared: normal restart.
+	if outcome, err := runImport(t, dbPath, Env{}, nil, nil); err != nil || outcome != OutcomeRestart {
+		t.Fatalf("cleared env: %v %v", outcome, err)
+	}
+}
+
+// ---- decision rule ----------------------------------------------------
+
+func TestImportDecisionRule(t *testing.T) {
+	f := exportFixture(t, newSourceDB(t, nil))
+	full := f.env()
+
+	t.Run("a partial env", func(t *testing.T) {
+		for _, env := range []Env{
+			{URL: full.URL},
+			{Key: full.Key},
+			{SHA256: full.SHA256},
+			{URL: full.URL, Key: full.Key},
+			{Key: full.Key, SHA256: full.SHA256},
+		} {
+			dbPath := filepath.Join(t.TempDir(), "gateway.db")
+			if _, err := runImport(t, dbPath, env, f.srv, nil); err == nil || !strings.Contains(err.Error(), "partial") {
+				t.Fatalf("env %+v: got %v", env.redacted(), err)
+			}
+		}
+	})
+	t.Run("b exists no env", func(t *testing.T) {
+		dir := t.TempDir()
+		dbPath := filepath.Join(dir, "gateway.db")
+		os.WriteFile(dbPath, []byte("x"), 0o600)
+		if out, err := runImport(t, dbPath, Env{}, nil, nil); err != nil || out != OutcomeRestart {
+			t.Fatalf("%v %v", out, err)
+		}
+	})
+	t.Run("b exists env no marker", func(t *testing.T) {
+		dir := t.TempDir()
+		dbPath := filepath.Join(dir, "gateway.db")
+		os.WriteFile(dbPath, []byte("x"), 0o600)
+		_, err := runImport(t, dbPath, full, f.srv, nil)
+		if err == nil || !strings.Contains(err.Error(), "volume already has a database; refusing to import over it") {
+			t.Fatalf("got %v", err)
+		}
+	})
+	t.Run("b exists env other marker", func(t *testing.T) {
+		dir := t.TempDir()
+		dbPath := filepath.Join(dir, "gateway.db")
+		os.WriteFile(dbPath, []byte("x"), 0o600)
+		writeMarker(filepath.Join(dir, MarkerName), Marker{SHA256: strings.Repeat("0", 64)})
+		if _, err := runImport(t, dbPath, full, f.srv, nil); err == nil || !strings.Contains(err.Error(), "refusing to import over it") {
+			t.Fatalf("got %v", err)
+		}
+	})
+	t.Run("c fresh", func(t *testing.T) {
+		dir := t.TempDir()
+		os.MkdirAll(filepath.Join(dir, "settlement-journal"), 0o700) // irrelevant without env
+		if out, err := runImport(t, filepath.Join(dir, "gateway.db"), Env{}, nil, nil); err != nil || out != OutcomeFresh {
+			t.Fatalf("%v %v", out, err)
+		}
+		if _, err := os.Stat(filepath.Join(dir, "gateway.db")); !os.IsNotExist(err) {
+			t.Fatal("fresh start created a database")
+		}
+	})
+	t.Run("d missing dir is created", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "new", "gateway.db")
+		if out, err := runImport(t, dbPath, full, f.srv, nil); err != nil || out != OutcomeImported {
+			t.Fatalf("%v %v", out, err)
+		}
+	})
+	for _, foreign := range []string{"settlement-journal", "gateway.db-wal", "gateway.db-shm", ".instance.lock", "notes.txt"} {
+		t.Run("d refuses "+foreign, func(t *testing.T) {
+			dir := t.TempDir()
+			if foreign == "settlement-journal" {
+				os.Mkdir(filepath.Join(dir, foreign), 0o700)
+			} else {
+				os.WriteFile(filepath.Join(dir, foreign), nil, 0o600)
+			}
+			_, err := runImport(t, filepath.Join(dir, "gateway.db"), full, f.srv, nil)
+			if err == nil || !strings.Contains(err.Error(), "not empty") {
+				t.Fatalf("got %v", err)
+			}
+			assertOnlyEntries(t, dir, foreign)
+		})
+	}
+	t.Run("d cleans leftovers", func(t *testing.T) {
+		dir := t.TempDir()
+		for _, n := range []string{tempPrefix + "dead", tempPrefix + "dead-wal", tempPrefix + "dead-shm"} {
+			os.WriteFile(filepath.Join(dir, n), []byte("junk"), 0o600)
+		}
+		writeMarker(filepath.Join(dir, MarkerName), Marker{SHA256: "stale"})
+		if out, err := runImport(t, filepath.Join(dir, "gateway.db"), full, f.srv, nil); err != nil || out != OutcomeImported {
+			t.Fatalf("%v %v", out, err)
+		}
+		assertOnlyEntries(t, dir, MarkerName, "gateway.db")
+	})
+	t.Run("invalid values", func(t *testing.T) {
+		for _, env := range []Env{
+			{URL: "http://x.example/obj", Key: full.Key, SHA256: full.SHA256},
+			{URL: full.URL, Key: "not-base64!!", SHA256: full.SHA256},
+			{URL: full.URL, Key: base64.StdEncoding.EncodeToString(make([]byte, 16)), SHA256: full.SHA256},
+			{URL: full.URL, Key: full.Key, SHA256: "abc"},
+		} {
+			if _, err := runImport(t, filepath.Join(t.TempDir(), "gateway.db"), env, f.srv, nil); err == nil {
+				t.Fatalf("env %+v accepted", env.redacted())
+			}
+		}
+	})
+}
+
+func (e Env) redacted() Env {
+	if e.Key != "" {
+		e.Key = "<set>"
+	}
+	return e
+}
+
+// ---- refusals ---------------------------------------------------------
+
+func expectRefusal(t *testing.T, f *fixture, env Env, want string) error {
+	t.Helper()
+	dir := t.TempDir()
+	_, err := runImport(t, filepath.Join(dir, "gateway.db"), env, f.srv, nil)
+	if err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("got %v, want %q", err, want)
+	}
+	// Nothing survives a failed import: no temp files, no marker, no DB.
+	assertOnlyEntries(t, dir)
+	return err
+}
+
+func TestImportRefusals(t *testing.T) {
+	var errs []error
+	var secrets []string
+	good := exportFixture(t, newSourceDB(t, nil))
+	secrets = append(secrets, good.key)
+
+	t.Run("sha pin mismatch", func(t *testing.T) {
+		other := exportFixture(t, newSourceDB(t, func(db *sql.DB) { insertQuota(t, db, "x", "settled", 0) }))
+		env := good.env()
+		env.SHA256 = other.sha // a valid ciphertext, but not the pinned one
+		errs = append(errs, expectRefusal(t, good, env, "does not match DB_IMPORT_SHA256"))
+	})
+	t.Run("wrong key", func(t *testing.T) {
+		env := good.env()
+		env.Key = base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{7}, KeySize))
+		secrets = append(secrets, env.Key)
+		errs = append(errs, expectRefusal(t, good, env, "failed authentication"))
+	})
+	t.Run("corrupt database", func(t *testing.T) {
+		src := newSourceDB(t, func(db *sql.DB) {
+			for i := 0; i < 200; i++ {
+				insertQuota(t, db, strings.Repeat("r", 200)+string(rune('a'+i%26))+hex.EncodeToString([]byte{byte(i)}), "settled", 0)
+			}
+		})
+		plainPath := filepath.Join(t.TempDir(), "plain.db")
+		if err := sqlite.SnapshotInto(context.Background(), src, plainPath); err != nil {
+			t.Fatal(err)
+		}
+		plain, _ := os.ReadFile(plainPath)
+		// Smash the middle of the file: page 1 (schema) stays readable.
+		for i := len(plain) / 2; i < len(plain)/2+4096 && i < len(plain); i++ {
+			plain[i] = 0xff
+		}
+		f := encryptFixture(t, plain)
+		secrets = append(secrets, f.key)
+		errs = append(errs, expectRefusal(t, f, f.env(), "integrity"))
+	})
+	t.Run("not a database", func(t *testing.T) {
+		f := encryptFixture(t, []byte("definitely not sqlite"))
+		errs = append(errs, expectRefusal(t, f, f.env(), "inspect imported database"))
+	})
+	t.Run("schema too new", func(t *testing.T) {
+		f := exportFixture(t, newSourceDB(t, func(db *sql.DB) {
+			mustExec(t, db, `INSERT INTO schema_migrations(version, applied_at) VALUES(9999, ?)`, ts)
+		}))
+		errs = append(errs, expectRefusal(t, f, f.env(), "exceeds this binary's max-known version"))
+	})
+	inflight := []struct {
+		name   string
+		mutate func(db *sql.DB)
+		want   string
+	}{
+		{"active quota reservation", func(db *sql.DB) { insertQuota(t, db, "q1", "active", 0) }, "active quota reservations=1"},
+		{"active concurrency reservation", func(db *sql.DB) {
+			mustExec(t, db, `INSERT INTO concurrency_reservations(account_id, request_id, status, expires_at, created_at) VALUES('acct','c1','active',?,?)`, ts, ts)
+		}, "active concurrency reservations=1"},
+		{"active settlement hold", func(db *sql.DB) { insertQuota(t, db, "h1", "active", 1) }, "active settlement holds=1"},
+		{"unresolved fallback candidate", func(db *sql.DB) {
+			insertQuota(t, db, "f1", "active", 1)
+			mustExec(t, db, `INSERT INTO settlement_fallback_candidates(account_id, request_id, required_internal_request_id, reservation_created_at,
+				window_date, prompt_tokens, completion_tokens, max_total_tokens, token_source, outcome)
+				VALUES('acct','f1','int-1',?,'2026-12-01',1,1,10,'provider_reported','ok')`, ts)
+		}, "unresolved settlement fallback candidates=1"},
+		{"active wallet session reservation", func(db *sql.DB) {
+			mustExec(t, db, `INSERT INTO wallet_session_reservations(session_id, request_id, account_id, reserved_tokens, status, expires_at, created_at)
+				VALUES('ws1','w1','acct',10,'active',?,?)`, ts, ts)
+		}, "active wallet session reservations=1"},
+	}
+	for _, tc := range inflight {
+		t.Run("in flight "+tc.name, func(t *testing.T) {
+			f := exportFixture(t, newSourceDB(t, tc.mutate))
+			errs = append(errs, expectRefusal(t, f, f.env(), tc.want))
+		})
+	}
+	t.Run("resolved fallback candidate is not in flight", func(t *testing.T) {
+		f := exportFixture(t, newSourceDB(t, func(db *sql.DB) {
+			insertQuota(t, db, "f2", "settled", 0)
+			mustExec(t, db, `INSERT INTO settlement_fallback_candidates(account_id, request_id, required_internal_request_id, reservation_created_at,
+				window_date, prompt_tokens, completion_tokens, max_total_tokens, token_source, outcome)
+				VALUES('acct','f2','int-2',?,'2026-12-01',1,1,10,'provider_reported','ok')`, ts)
+			mustExec(t, db, `INSERT INTO concurrency_reservations(account_id, request_id, status, expires_at, created_at) VALUES('acct','c2','released',?,?)`, ts, ts)
+			mustExec(t, db, `INSERT INTO wallet_session_reservations(session_id, request_id, account_id, reserved_tokens, status, expires_at, created_at)
+				VALUES('ws2','w2','acct',10,'settled',?,?)`, ts, ts)
+		}))
+		if out, err := runImport(t, filepath.Join(t.TempDir(), "gateway.db"), f.env(), f.srv, nil); err != nil || out != OutcomeImported {
+			t.Fatalf("%v %v", out, err)
+		}
+	})
+	t.Run("free space", func(t *testing.T) {
+		dir := t.TempDir()
+		opts := Options{DBPath: filepath.Join(dir, "gateway.db"), Env: good.env(), downloader: testDownloader(good.srv, 0, 30*time.Second),
+			freeBytes: func(string) (uint64, error) { return 1024, nil }}
+		_, err := Import(context.Background(), opts)
+		if err == nil || !strings.Contains(err.Error(), "free disk space") {
+			t.Fatalf("got %v", err)
+		}
+		assertOnlyEntries(t, dir)
+		errs = append(errs, err)
+	})
+	t.Run("download cap", func(t *testing.T) {
+		dir := t.TempDir()
+		opts := Options{DBPath: filepath.Join(dir, "gateway.db"), Env: good.env(), downloader: testDownloader(good.srv, 1000, 30*time.Second)}
+		_, err := Import(context.Background(), opts)
+		if err == nil || !strings.Contains(err.Error(), "cap") {
+			t.Fatalf("got %v", err)
+		}
+		assertOnlyEntries(t, dir)
+		errs = append(errs, err)
+	})
+	t.Run("http 404", func(t *testing.T) {
+		env := good.env()
+		env.URL = good.srv.URL + "/missing?X-Signature=presigned-secret"
+		errs = append(errs, expectRefusal(t, good, env, "HTTP 404"))
+	})
+	t.Run("event emission failure", func(t *testing.T) {
+		dir := t.TempDir()
+		_, err := runImport(t, filepath.Join(dir, "gateway.db"), good.env(), good.srv, &fakeEmitter{err: errors.New("agent down")})
+		if err == nil || !strings.Contains(err.Error(), "agent down") {
+			t.Fatalf("got %v", err)
+		}
+		assertOnlyEntries(t, dir) // the DB must not stay without its event
+		errs = append(errs, err)
+	})
+
+	t.Run("no secret in any error", func(t *testing.T) {
+		if len(errs) == 0 {
+			t.Fatal("no errors collected")
+		}
+		for _, err := range errs {
+			msg := err.Error()
+			for _, s := range secrets {
+				if strings.Contains(msg, s) {
+					t.Fatalf("error contains a key: %s", msg)
+				}
+				raw, _ := base64.StdEncoding.DecodeString(s)
+				if strings.Contains(msg, hex.EncodeToString(raw)) {
+					t.Fatalf("error contains a hex key: %s", msg)
+				}
+			}
+			if strings.Contains(msg, "presigned-secret") || strings.Contains(msg, "/obj") || strings.Contains(msg, "/missing") {
+				t.Fatalf("error contains the URL path or query: %s", msg)
+			}
+		}
+	})
+}
+
+// ---- crash recovery ---------------------------------------------------
+
+// A crash after the marker was written but before the rename leaves marker +
+// temp file and no gateway.db. The rerun must treat that as case (d): clean
+// both, import again, emit again.
+func TestImportCrashAfterMarkerBeforeRename(t *testing.T) {
+	f := exportFixture(t, newSourceDB(t, nil))
+	dir := filepath.Join(t.TempDir(), "data")
+	dbPath := filepath.Join(dir, "gateway.db")
+	emitter := &fakeEmitter{}
+	if _, err := runImport(t, dbPath, f.env(), f.srv, emitter); err != nil {
+		t.Fatal(err)
+	}
+	// Reconstruct the on-disk state of the crash: the DB is still under its
+	// temp name, the marker is already durable.
+	leftover := filepath.Join(dir, tempPrefix+"crashed")
+	if err := os.Rename(dbPath, leftover); err != nil {
+		t.Fatal(err)
+	}
+	assertOnlyEntries(t, dir, MarkerName, tempPrefix+"crashed")
+
+	out, err := runImport(t, dbPath, f.env(), f.srv, emitter)
+	if err != nil || out != OutcomeImported {
+		t.Fatalf("rerun: %v %v", out, err)
+	}
+	assertOnlyEntries(t, dir, MarkerName, "gateway.db")
+	if len(emitter.events) != 2 {
+		t.Fatalf("events = %d, want a second identical event", len(emitter.events))
+	}
+}
+
+// ---- dstack emitter ---------------------------------------------------
+
+func TestDstackEmitter(t *testing.T) {
+	sock := filepath.Join(shortTempDir(t), "d.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got struct {
+		path string
+		body map[string]string
+	}
+	fail := false
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got.path = r.URL.Path
+		_ = json.NewDecoder(r.Body).Decode(&got.body)
+		if fail {
+			_, _ = w.Write([]byte(`{"error":"rtmr busy"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{}`))
+	})}
+	go srv.Serve(ln)
+	t.Cleanup(func() { _ = srv.Close() })
+
+	digest := sha256.Sum256([]byte("db"))
+	em := NewDstackEmitter(sock)
+	if err := em.Emit(context.Background(), ImportEventName, digest[:]); err != nil {
+		t.Fatal(err)
+	}
+	if got.path != "/EmitEvent" || got.body["event"] != ImportEventName || got.body["payload"] != hex.EncodeToString(digest[:]) {
+		t.Fatalf("request = %+v", got)
+	}
+	fail = true
+	if err := em.Emit(context.Background(), ImportEventName, digest[:]); err == nil || !strings.Contains(err.Error(), "rtmr busy") {
+		t.Fatalf("rpc error not surfaced: %v", err)
+	}
+	if err := NewDstackEmitter(filepath.Join(shortTempDir(t), "missing.sock")).Emit(context.Background(), ImportEventName, digest[:]); err == nil {
+		t.Fatal("missing socket succeeded")
+	}
+}
+
+// shortTempDir keeps unix socket paths under the 104-byte macOS limit.
+func shortTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "dbi")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	return dir
+}
+
+// ---- export -----------------------------------------------------------
+
+func TestExportCleansPlaintextAndRefusesOverwrite(t *testing.T) {
+	src := newSourceDB(t, nil)
+	tmp := t.TempDir()
+	out := filepath.Join(t.TempDir(), "o.enc")
+	if _, err := Export(context.Background(), src, out, tmp); err != nil {
+		t.Fatal(err)
+	}
+	if names := dirNames(t, tmp); len(names) != 0 {
+		t.Fatalf("plaintext temp left behind: %v", names)
+	}
+	if _, err := Export(context.Background(), src, out, tmp); err == nil {
+		t.Fatal("overwrote an existing output")
+	}
+	if names := dirNames(t, tmp); len(names) != 0 {
+		t.Fatalf("plaintext temp left behind after failure: %v", names)
+	}
+	if _, err := Export(context.Background(), filepath.Join(tmp, "nope.db"), filepath.Join(tmp, "x.enc"), tmp); err == nil {
+		t.Fatal("missing source accepted")
+	}
+	if names := dirNames(t, tmp); len(names) != 0 {
+		t.Fatalf("export of a missing source left files: %v", names)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := Export(ctx, src, filepath.Join(t.TempDir(), "c.enc"), tmp); err == nil {
+		t.Fatal("cancelled export succeeded")
+	}
+	if names := dirNames(t, tmp); len(names) != 0 {
+		t.Fatalf("cancelled export left plaintext: %v", names)
+	}
+
+	var buf bytes.Buffer
+	res, _ := Export(context.Background(), src, filepath.Join(t.TempDir(), "p.enc"), tmp)
+	PrintExport(&buf, res, "p.enc")
+	for _, want := range []string{"DB_IMPORT_KEY=" + base64.StdEncoding.EncodeToString(res.Key), "DB_IMPORT_SHA256=" + hex.EncodeToString(res.SHA256[:]), "plaintext_bytes="} {
+		if !strings.Contains(buf.String(), want) {
+			t.Fatalf("output missing %q", want)
+		}
+	}
+}
+
+// Two exports of the same database use different keys.
+func TestExportFreshKeyPerRun(t *testing.T) {
+	src := newSourceDB(t, nil)
+	a, err := Export(context.Background(), src, filepath.Join(t.TempDir(), "a.enc"), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := Export(context.Background(), src, filepath.Join(t.TempDir(), "b.enc"), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Equal(a.Key, b.Key) {
+		t.Fatal("key reused across exports")
+	}
+}
+
+// The rehearsal path: an online snapshot while a gateway holds the database
+// open in WAL mode with uncheckpointed writes.
+func TestExportOnlineWhileWriterIsLive(t *testing.T) {
+	ctx := context.Background()
+	src := newSourceDB(t, nil)
+	live, err := sqlite.Open(ctx, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer live.Close()
+	if err := live.SetKillSwitch(ctx, storage.KillSwitchState{DemoOnly: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(src + "-wal"); err != nil {
+		t.Fatalf("expected a live WAL: %v", err)
+	}
+	before := dirNames(t, filepath.Dir(src))
+	out := filepath.Join(t.TempDir(), "live.enc")
+	res, err := Export(ctx, src, out, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertOnlyEntries(t, filepath.Dir(src), before...)
+	ct, _ := os.ReadFile(out)
+	var plain bytes.Buffer
+	if _, err := Decrypt(&plain, bytes.NewReader(ct), res.Key, DecryptOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	snap := filepath.Join(t.TempDir(), "snap.db")
+	if err := os.WriteFile(snap, plain.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// The uncheckpointed write is in the snapshot.
+	store, err := sqlite.OpenReadOnly(ctx, snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	state, err := store.GetKillSwitch(ctx)
+	if err != nil || !state.DemoOnly {
+		t.Fatalf("snapshot missed the WAL write: %+v %v", state, err)
+	}
+}
+
+// Rehearsal: export a live database while a writer commits continuously.
+// Each writer transaction inserts one row AND sets a counter to the row
+// count, so a torn (non point-in-time) snapshot would disagree with itself.
+func TestExportWithConcurrentWriter(t *testing.T) {
+	ctx := context.Background()
+	src := newSourceDB(t, nil)
+	writer, err := sql.Open("sqlite", src+"?_pragma=busy_timeout%3d5000&_pragma=journal_mode(WAL)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	writer.SetMaxOpenConns(1)
+	pad := strings.Repeat("p", 2000) // grow the file so the copy takes a while
+
+	stop := make(chan struct{})
+	wrote := make(chan int, 1)
+	writeErr := make(chan error, 1)
+	go func() {
+		n := 0
+		defer func() { wrote <- n }()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			tx, err := writer.Begin()
+			if err != nil {
+				writeErr <- err
+				return
+			}
+			if _, err := tx.Exec(`INSERT INTO runtime_config(key, value, updated_at) VALUES(?, ?, ?)`,
+				fmt.Sprintf("probe-%06d", n+1), pad, ts); err != nil {
+				_ = tx.Rollback()
+				writeErr <- err
+				return
+			}
+			if _, err := tx.Exec(`INSERT INTO runtime_config(key, value, updated_at) VALUES('probe-counter', ?, ?)
+				ON CONFLICT(key) DO UPDATE SET value = excluded.value`, fmt.Sprint(n+1), ts); err != nil {
+				_ = tx.Rollback()
+				writeErr <- err
+				return
+			}
+			if err := tx.Commit(); err != nil {
+				writeErr <- err
+				return
+			}
+			n++
+		}
+	}()
+	// Let the writer get going so the WAL is live and non-empty.
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		var c int
+		_ = writer.QueryRow(`SELECT COUNT(*) FROM runtime_config WHERE key LIKE 'probe-0%'`).Scan(&c)
+		if c >= 200 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if _, err := os.Stat(src + "-wal"); err != nil {
+		t.Fatalf("writer has no live WAL: %v", err)
+	}
+
+	out := filepath.Join(t.TempDir(), "live.enc")
+	res, exportErr := Export(ctx, src, out, t.TempDir())
+	close(stop)
+	total := <-wrote
+	select {
+	case err := <-writeErr:
+		t.Fatalf("writer failed during export: %v", err)
+	default:
+	}
+	if exportErr != nil {
+		t.Fatal(exportErr)
+	}
+
+	ct, _ := os.ReadFile(out)
+	var plain bytes.Buffer
+	if _, err := Decrypt(&plain, bytes.NewReader(ct), res.Key, DecryptOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	snap := filepath.Join(t.TempDir(), "snap.db")
+	if err := os.WriteFile(snap, plain.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// integrity_check = ok (and no in-flight state) through the importer's own check.
+	if _, err := sqlite.InspectImportSnapshot(ctx, snap); err != nil {
+		t.Fatalf("snapshot rejected: %v", err)
+	}
+	db, err := sql.Open("sqlite", "file:"+snap+"?mode=ro&immutable=1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var rows int
+	var counter string
+	if err := db.QueryRow(`SELECT COUNT(*) FROM runtime_config WHERE key LIKE 'probe-0%'`).Scan(&rows); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRow(`SELECT value FROM runtime_config WHERE key = 'probe-counter'`).Scan(&counter); err != nil {
+		t.Fatal(err)
+	}
+	if counter != fmt.Sprint(rows) {
+		t.Fatalf("snapshot is not point-in-time: %d rows, counter %s", rows, counter)
+	}
+	var maxKey string
+	_ = db.QueryRow(`SELECT MAX(key) FROM runtime_config WHERE key LIKE 'probe-0%'`).Scan(&maxKey)
+	if maxKey != fmt.Sprintf("probe-%06d", rows) {
+		t.Fatalf("snapshot rows are not a prefix: %d rows, max %s", rows, maxKey)
+	}
+	if rows < 200 || rows > total {
+		t.Fatalf("snapshot has %d rows, writer committed %d", rows, total)
+	}
+	t.Logf("writer committed %d transactions; snapshot holds %d", total, rows)
+
+	// The source survived the concurrent export intact.
+	var check string
+	if err := writer.QueryRow(`PRAGMA integrity_check`).Scan(&check); err != nil || check != "ok" {
+		t.Fatalf("source integrity_check = %q %v", check, err)
+	}
+	var srcRows int
+	_ = writer.QueryRow(`SELECT COUNT(*) FROM runtime_config WHERE key LIKE 'probe-0%'`).Scan(&srcRows)
+	if srcRows != total {
+		t.Fatalf("source has %d rows, writer committed %d", srcRows, total)
+	}
+}

@@ -1,0 +1,258 @@
+package sqlite
+
+// One-time gateway.db transfer support (deploy/tee/DB-IMPORT.md). The store
+// owns every SQL statement the importer runs, so the in-flight definitions
+// below stay next to the queries that create those rows.
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/augstar/macprovider-gateway/internal/storage"
+)
+
+// sqliteURIPath percent-encodes the characters SQLite's URI parser treats
+// specially, so any filesystem path survives the file: URI form.
+func sqliteURIPath(path string) string {
+	r := strings.NewReplacer("%", "%25", "?", "%3f", "#", "%23")
+	return "file:" + r.Replace(path)
+}
+
+// SnapshotInto writes a consistent copy of the database at src into dst
+// (which must not exist) with VACUUM INTO over a normal read-only
+// connection, so src's pages are never written. VACUUM INTO runs inside one
+// read transaction, so against a live WAL writer it copies one point-in-time
+// state, uncheckpointed frames included, without blocking the writer.
+//
+// Rule: always the normal (non-immutable) read connection. immutable=1 would
+// be safe only with proof that no writer can start during the copy, and the
+// absence of a -wal file is no such proof (a gateway can open the database a
+// moment later). The cost: on a stopped database the read-only open creates
+// empty -wal/-shm files that it cannot remove; the gateway reuses them on its
+// next start, and the database file itself is unchanged.
+//
+// The copy is switched to rollback journal mode so it is one self-contained
+// file that the importer's immutable open reads without a -wal or -shm.
+func SnapshotInto(ctx context.Context, src, dst string) error {
+	if src == "" || dst == "" {
+		return errors.New("snapshot: source and destination must be set")
+	}
+	if _, err := os.Stat(src); err != nil {
+		return fmt.Errorf("snapshot: source: %w", err)
+	}
+	params := "?mode=ro&_pragma=busy_timeout%3d5000"
+	db, err := sql.Open("sqlite", sqliteURIPath(src)+params)
+	if err != nil {
+		return err
+	}
+	db.SetMaxOpenConns(1)
+	if _, err := db.ExecContext(ctx, `VACUUM INTO ?`, dst); err != nil {
+		_ = db.Close()
+		return fmt.Errorf("snapshot: vacuum into: %w", err)
+	}
+	if err := db.Close(); err != nil {
+		return err
+	}
+	out, err := sql.Open("sqlite", sqliteURIPath(dst))
+	if err != nil {
+		return err
+	}
+	out.SetMaxOpenConns(1)
+	var mode string
+	if err := out.QueryRowContext(ctx, `PRAGMA journal_mode = DELETE`).Scan(&mode); err != nil {
+		_ = out.Close()
+		return fmt.Errorf("snapshot: set rollback journal: %w", err)
+	}
+	if err := out.Close(); err != nil {
+		return err
+	}
+	if !strings.EqualFold(mode, "delete") {
+		return fmt.Errorf("snapshot: journal mode is %q, want delete", mode)
+	}
+	return nil
+}
+
+// ImportSnapshotReport is what InspectImportSnapshot found.
+type ImportSnapshotReport struct {
+	SchemaVersion int64
+	// In-flight state; the import refuses unless all five are zero.
+	ActiveQuotaReservations       int64
+	ActiveConcurrencyReservations int64
+	// ActiveSettlementHolds: status='active' AND settlement_hold=1 (an
+	// open receipt-finality hold). Terminal 'stale_held' rows also carry
+	// settlement_hold=1 by design and are NOT in flight; see StaleHeld.
+	ActiveSettlementHolds int64
+	// UnresolvedFallbackCandidates: candidates whose reservation is still
+	// active (the lookupSettlementFallbackCandidate join). A candidate
+	// is resolved by its reservation leaving 'active'; rows are never
+	// deleted otherwise.
+	UnresolvedFallbackCandidates int64
+	// ActiveWalletSessionReservations: wallet_session_reservations with
+	// status='active' (0 when the table predates the database's schema).
+	ActiveWalletSessionReservations int64
+	// Informational only.
+	StaleHeld int64
+}
+
+// InFlight reports whether any gating count is nonzero.
+func (r ImportSnapshotReport) InFlight() bool {
+	return r.ActiveQuotaReservations != 0 || r.ActiveConcurrencyReservations != 0 ||
+		r.ActiveSettlementHolds != 0 || r.UnresolvedFallbackCandidates != 0 ||
+		r.ActiveWalletSessionReservations != 0
+}
+
+// ErrImportIntegrity is wrapped when PRAGMA integrity_check is not "ok".
+var ErrImportIntegrity = errors.New("database integrity check failed")
+
+// InspectImportSnapshot opens path read-only and immutable (no -wal, -shm or
+// journal can be created), then checks integrity, the schema version gate
+// this binary enforces at Open, and the in-flight state.
+func InspectImportSnapshot(ctx context.Context, path string) (ImportSnapshotReport, error) {
+	db, err := sql.Open("sqlite", sqliteURIPath(path)+"?mode=ro&immutable=1&_pragma=query_only(1)")
+	if err != nil {
+		return ImportSnapshotReport{}, err
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+
+	rows, err := db.QueryContext(ctx, `PRAGMA integrity_check`)
+	if err != nil {
+		return ImportSnapshotReport{}, fmt.Errorf("%w: %v", ErrImportIntegrity, err)
+	}
+	var results []string
+	for rows.Next() {
+		var line string
+		if err := rows.Scan(&line); err != nil {
+			_ = rows.Close()
+			return ImportSnapshotReport{}, fmt.Errorf("%w: %v", ErrImportIntegrity, err)
+		}
+		results = append(results, line)
+	}
+	if err := rows.Close(); err != nil {
+		return ImportSnapshotReport{}, err
+	}
+	if err := rows.Err(); err != nil {
+		return ImportSnapshotReport{}, fmt.Errorf("%w: %v", ErrImportIntegrity, err)
+	}
+	if len(results) != 1 || results[0] != "ok" {
+		// The detail names pages and tables, never row content.
+		return ImportSnapshotReport{}, fmt.Errorf("%w: %d problem line(s)", ErrImportIntegrity, len(results))
+	}
+
+	tables := map[string]bool{}
+	trows, err := db.QueryContext(ctx, `SELECT name FROM sqlite_master WHERE type = 'table'`)
+	if err != nil {
+		return ImportSnapshotReport{}, err
+	}
+	for trows.Next() {
+		var name string
+		if err := trows.Scan(&name); err != nil {
+			_ = trows.Close()
+			return ImportSnapshotReport{}, err
+		}
+		tables[name] = true
+	}
+	if err := trows.Close(); err != nil {
+		return ImportSnapshotReport{}, err
+	}
+	for _, required := range []string{"schema_migrations", "runtime_config", "quota_reservations", "concurrency_reservations", "settlement_fallback_candidates"} {
+		if !tables[required] {
+			return ImportSnapshotReport{}, fmt.Errorf("not an importable gateway database: table %s is missing", required)
+		}
+	}
+
+	// The same gate Open enforces: an older binary refuses a newer DB.
+	if err := (&Store{db: db}).checkSchemaVersionGate(ctx); err != nil {
+		return ImportSnapshotReport{}, err
+	}
+	var report ImportSnapshotReport
+	var version sql.NullInt64
+	if err := db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil {
+		return ImportSnapshotReport{}, err
+	}
+	if !version.Valid || version.Int64 < 1 {
+		return ImportSnapshotReport{}, errors.New("not an importable gateway database: schema_migrations is empty")
+	}
+	report.SchemaVersion = version.Int64
+
+	counts := []struct {
+		dst   *int64
+		query string
+	}{
+		{&report.ActiveQuotaReservations, `SELECT COUNT(*) FROM quota_reservations WHERE status = 'active'`},
+		{&report.ActiveConcurrencyReservations, `SELECT COUNT(*) FROM concurrency_reservations WHERE status = 'active'`},
+		{&report.ActiveSettlementHolds, `SELECT COUNT(*) FROM quota_reservations WHERE status = 'active' AND settlement_hold = 1`},
+		{&report.UnresolvedFallbackCandidates, `SELECT COUNT(*) FROM settlement_fallback_candidates c JOIN quota_reservations qr
+			ON qr.account_id = c.account_id AND qr.request_id = c.request_id AND qr.created_at = c.reservation_created_at
+			WHERE qr.status = 'active'`},
+		{&report.StaleHeld, `SELECT COUNT(*) FROM quota_reservations WHERE status = 'stale_held'`},
+	}
+	if tables["wallet_session_reservations"] {
+		counts = append(counts, struct {
+			dst   *int64
+			query string
+		}{&report.ActiveWalletSessionReservations, `SELECT COUNT(*) FROM wallet_session_reservations WHERE status = 'active'`})
+	}
+	for _, c := range counts {
+		if err := db.QueryRowContext(ctx, c.query).Scan(c.dst); err != nil {
+			return ImportSnapshotReport{}, err
+		}
+	}
+	return report, nil
+}
+
+// ImportLockdownKillSwitch is the state an imported staging database must
+// carry: every public API blocked, demo-only, instant signup off. A nonzero
+// UpdatedAt is what makes router.loadRuntimeKillSwitch apply it over the
+// measured config.
+func ImportLockdownKillSwitch(now time.Time) storage.KillSwitchState {
+	return storage.KillSwitchState{AllPublicAPI: true, DemoOnly: true, InstantSignupOff: true, UpdatedAt: now.UTC()}
+}
+
+// LockDownImportedDB opens path the way the gateway does (Open, which runs
+// Migrate), writes ImportLockdownKillSwitch through SetKillSwitch, reads it
+// back, checkpoints the WAL and closes. It fails if a -wal or -shm survives
+// the close, because the caller renames the main file alone.
+func LockDownImportedDB(ctx context.Context, path string, now time.Time) (storage.KillSwitchState, error) {
+	store, err := Open(ctx, path)
+	if err != nil {
+		return storage.KillSwitchState{}, fmt.Errorf("open imported database: %w", err)
+	}
+	closed := false
+	defer func() {
+		if !closed {
+			_ = store.Close()
+		}
+	}()
+	want := ImportLockdownKillSwitch(now)
+	if err := store.SetKillSwitch(ctx, want); err != nil {
+		return storage.KillSwitchState{}, fmt.Errorf("write kill switch: %w", err)
+	}
+	got, err := store.GetKillSwitch(ctx)
+	if err != nil {
+		return storage.KillSwitchState{}, fmt.Errorf("read back kill switch: %w", err)
+	}
+	if !got.AllPublicAPI || !got.DemoOnly || !got.InstantSignupOff || got.UpdatedAt.IsZero() {
+		return storage.KillSwitchState{}, errors.New("kill switch read back does not match the lockdown state")
+	}
+	if _, err := store.db.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
+		return storage.KillSwitchState{}, fmt.Errorf("checkpoint imported database: %w", err)
+	}
+	closed = true
+	if err := store.Close(); err != nil {
+		return storage.KillSwitchState{}, fmt.Errorf("close imported database: %w", err)
+	}
+	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+		if _, err := os.Lstat(path + suffix); err == nil {
+			return storage.KillSwitchState{}, fmt.Errorf("imported database left a %s file after close", suffix)
+		} else if !os.IsNotExist(err) {
+			return storage.KillSwitchState{}, err
+		}
+	}
+	return got, nil
+}

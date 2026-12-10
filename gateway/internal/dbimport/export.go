@@ -1,0 +1,141 @@
+// Package dbimport implements the one-time encrypted gateway.db transfer into
+// a TEE staging CVM: -export-db on the operator side, -import-db as a one-shot
+// step inside the CVM before the gateway starts, and the read-only
+// -journal-status pre-check. Runbook: deploy/tee/DB-IMPORT.md.
+package dbimport
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+
+	"github.com/augstar/macprovider-gateway/internal/storage/sqlite"
+)
+
+// ExportResult is what the operator needs to configure the import. Key is
+// secret: it is printed once to stdout and never logged.
+type ExportResult struct {
+	Key            []byte
+	SHA256         [sha256.Size]byte
+	PlaintextBytes uint64
+}
+
+// Export snapshots src (never writing it), encrypts the snapshot under a
+// fresh random key into out (which must not exist), and removes the
+// plaintext snapshot on every return path. tmpDir "" uses the system temp
+// directory; the plaintext lives in a 0700 directory created inside it.
+func Export(ctx context.Context, src, out, tmpDir string) (ExportResult, error) {
+	if src == "" || out == "" {
+		return ExportResult{}, errors.New("export: -export-db and -export-out are both required")
+	}
+	absSrc, err := filepath.Abs(src)
+	if err != nil {
+		return ExportResult{}, err
+	}
+	absOut, err := filepath.Abs(out)
+	if err != nil {
+		return ExportResult{}, err
+	}
+	if absSrc == absOut {
+		return ExportResult{}, errors.New("export: output must differ from the source database")
+	}
+	work, err := os.MkdirTemp(tmpDir, "malibu-db-export-")
+	if err != nil {
+		return ExportResult{}, fmt.Errorf("export: temp dir: %w", err)
+	}
+	defer os.RemoveAll(work)
+	if err := os.Chmod(work, 0o700); err != nil {
+		return ExportResult{}, err
+	}
+	plainPath := filepath.Join(work, "gateway.db")
+	if err := sqlite.SnapshotInto(ctx, absSrc, plainPath); err != nil {
+		return ExportResult{}, fmt.Errorf("export: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return ExportResult{}, err
+	}
+
+	sum, size, err := hashFile(plainPath)
+	if err != nil {
+		return ExportResult{}, fmt.Errorf("export: hash snapshot: %w", err)
+	}
+	key := make([]byte, KeySize)
+	if _, err := io.ReadFull(rand.Reader, key); err != nil {
+		return ExportResult{}, fmt.Errorf("export: generate key: %w", err)
+	}
+
+	in, err := os.Open(plainPath)
+	if err != nil {
+		return ExportResult{}, err
+	}
+	defer in.Close()
+	dst, err := os.OpenFile(absOut, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return ExportResult{}, fmt.Errorf("export: create output: %w", err)
+	}
+	ok := false
+	defer func() {
+		if !ok {
+			_ = dst.Close()
+			_ = os.Remove(absOut)
+		}
+	}()
+	if err := Encrypt(dst, ctxReader{ctx: ctx, r: in}, key, size, sum); err != nil {
+		return ExportResult{}, fmt.Errorf("export: encrypt: %w", err)
+	}
+	if err := dst.Sync(); err != nil {
+		return ExportResult{}, err
+	}
+	if err := dst.Close(); err != nil {
+		return ExportResult{}, err
+	}
+	ok = true
+	return ExportResult{Key: key, SHA256: sum, PlaintextBytes: size}, nil
+}
+
+// PrintExport writes the operator-facing values. This is the only place the
+// key is ever rendered.
+func PrintExport(w io.Writer, res ExportResult, out string) {
+	fmt.Fprintf(w, "# Encrypted gateway.db written to %s\n", out)
+	fmt.Fprintln(w, "# Store these as the CVM's ENCRYPTED env values; the key is shown only once.")
+	fmt.Fprintf(w, "DB_IMPORT_KEY=%s\n", base64.StdEncoding.EncodeToString(res.Key))
+	fmt.Fprintf(w, "DB_IMPORT_SHA256=%s\n", hex.EncodeToString(res.SHA256[:]))
+	fmt.Fprintf(w, "# plaintext_bytes=%d\n", res.PlaintextBytes)
+}
+
+func hashFile(path string) ([sha256.Size]byte, uint64, error) {
+	var sum [sha256.Size]byte
+	f, err := os.Open(path)
+	if err != nil {
+		return sum, 0, err
+	}
+	defer f.Close()
+	h := sha256.New()
+	n, err := io.Copy(h, f)
+	if err != nil {
+		return sum, 0, err
+	}
+	copy(sum[:], h.Sum(nil))
+	return sum, uint64(n), nil
+}
+
+// ctxReader stops a long stream promptly on SIGINT/SIGTERM so the deferred
+// cleanup of the plaintext runs.
+type ctxReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (c ctxReader) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return c.r.Read(p)
+}

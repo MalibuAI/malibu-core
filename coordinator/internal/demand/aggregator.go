@@ -27,7 +27,8 @@ const (
 	SourceID = "macprovider_buyer_supply_deficit_v1"
 	// ColdStartFloor is the locked SPEC-023 cold-start floor.
 	ColdStartFloor = 0.15
-	// DiversificationBand is the locked SPEC-023 diversification band.
+	// DiversificationBand is the locked SPEC-023 schema constant (retained in
+	// demand-rank.json for forward compatibility; not a cap on demand_weight).
 	DiversificationBand = 0.85
 
 	// MaxMinDwellHours is the upper bound enforced by validateDemandRankFeed.
@@ -99,14 +100,14 @@ func (p Params) Validate() error {
 	if p.WindowDuration <= 0 || p.WindowDuration > 30*24*time.Hour {
 		return errors.New("demand: window_duration must be in (0, 720h]")
 	}
-	if p.KAnonymityMin < 3 {
-		return errors.New("demand: k_anonymity_min must be >= 3")
+	if p.KAnonymityMin < DefaultKAnonymityMin {
+		return fmt.Errorf("demand: k_anonymity_min must be >= %d", DefaultKAnonymityMin)
 	}
 	if !isFiniteNonNeg(p.MinPrincipalSpendUSD) || p.MinPrincipalSpendUSD <= 0 {
 		return errors.New("demand: min_principal_spend_usd must be finite and > 0")
 	}
-	if !isFiniteNonNeg(p.MaxPrincipalShare) || p.MaxPrincipalShare <= 0 || p.MaxPrincipalShare > 0.50 {
-		return errors.New("demand: max_principal_share must be finite and in (0, 0.50]")
+	if !isFiniteNonNeg(p.MaxPrincipalShare) || p.MaxPrincipalShare <= 0 || p.MaxPrincipalShare > DefaultMaxPrincipalShare {
+		return fmt.Errorf("demand: max_principal_share must be finite and in (0, %.2f]", DefaultMaxPrincipalShare)
 	}
 	if !isFiniteNonNeg(p.EMAHalfLifeHours) || p.EMAHalfLifeHours <= 0 {
 		return errors.New("demand: ema_half_life_hours must be finite and > 0")
@@ -253,6 +254,14 @@ func Aggregate(
 		modelPrincipalSpend[k] = make(map[string]float64)
 	}
 
+	type acceptedEvent struct {
+		reqID     string
+		modelKey  string
+		principal string
+		usd       float64
+	}
+	accepted := make([]acceptedEvent, 0, len(events))
+
 	var res AggregateResult
 	for _, ev := range events {
 		reqID := strings.TrimSpace(ev.RequestID)
@@ -318,8 +327,22 @@ func Aggregate(
 		}
 
 		seenReqIDs[reqID] = struct{}{}
-		modelPrincipalSpend[modelKey][principal] += ev.SettledUSD
+		accepted = append(accepted, acceptedEvent{
+			reqID:     reqID,
+			modelKey:  modelKey,
+			principal: principal,
+			usd:       ev.SettledUSD,
+		})
 		res.AcceptedEvents++
+	}
+
+	// Sort accepted events by RequestID before float64 accumulation so output is
+	// strictly order-independent regardless of input slice order.
+	sort.Slice(accepted, func(i, j int) bool {
+		return accepted[i].reqID < accepted[j].reqID
+	})
+	for _, ae := range accepted {
+		modelPrincipalSpend[ae.modelKey][ae.principal] += ae.usd
 	}
 
 	// Compute whale-capped spend and k-anonymity qualification per model.
@@ -329,19 +352,19 @@ func Aggregate(
 
 	for _, k := range modelKeys {
 		spends := modelPrincipalSpend[k]
-		qualifyingCount := 0
-		for _, amt := range spends {
+		qualifyingSpends := make(map[string]float64, len(spends))
+		for pID, amt := range spends {
 			if amt >= params.MinPrincipalSpendUSD {
-				qualifyingCount++
+				qualifyingSpends[pID] = amt
 			}
 		}
-		if qualifyingCount < params.KAnonymityMin {
+		if len(qualifyingSpends) < params.KAnonymityMin {
 			qualifiesK[k] = false
 			cappedSpend[k] = 0
 			continue
 		}
 		qualifiesK[k] = true
-		total := computeWhaleCappedSpend(spends, params.MaxPrincipalShare)
+		total := computeWhaleCappedSpend(qualifyingSpends, params.MaxPrincipalShare)
 		cappedSpend[k] = total
 		if total > maxCappedSpend {
 			maxCappedSpend = total
@@ -536,9 +559,9 @@ func (f Feed) MarshalCanonicalJSON() ([]byte, error) {
 	return json.Marshal(f)
 }
 
-// computeWhaleCappedSpend caps every principal's contribution to at most
-// effectiveShare = max(maxShare, 1/len(spends)) of the resulting total spend
-// via water-filling, ensuring no single whale can arbitrarily inflate a model.
+// computeWhaleCappedSpend caps whale principals via water-filling so no
+// minority of whales can arbitrarily inflate a model's demand, while bounding
+// m <= (n-1)/2 so a small/dust principal cannot collapse a majority of normal spenders.
 func computeWhaleCappedSpend(spends map[string]float64, maxShare float64) float64 {
 	if len(spends) == 0 {
 		return 0
@@ -556,21 +579,20 @@ func computeWhaleCappedSpend(spends map[string]float64, maxShare float64) float6
 	sort.Float64s(vals)
 
 	p := math.Max(maxShare, 1.0/float64(n))
-	// Water-filling: find largest suffix of M whales such that M*p < 1 and
-	// every whale exceeds cap = (p / (1 - M*p)) * U, where U is sum of smaller principals.
 	prefixSum := make([]float64, n+1)
 	for i, v := range vals {
 		prefixSum[i+1] = prefixSum[i] + v
 	}
 
+	maxWhales := (n - 1) / 2
 	bestTotal := prefixSum[n]
-	for m := 1; m < n; m++ {
+	for m := 1; m <= maxWhales; m++ {
 		if float64(m)*p >= 1.0-1e-12 {
 			break
 		}
 		u := prefixSum[n-m]
 		capVal := (p / (1.0 - float64(m)*p)) * u
-		if vals[n-m] > capVal && (n-m == 0 || vals[n-m-1] <= capVal+1e-12) {
+		if vals[n-m] > capVal && vals[n-m-1] <= capVal+1e-12 {
 			bestTotal = u + float64(m)*capVal
 			break
 		}

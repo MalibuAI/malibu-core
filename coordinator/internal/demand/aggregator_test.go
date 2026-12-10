@@ -66,10 +66,10 @@ func TestParamsValidate(t *testing.T) {
 	}{
 		{"zero window", func(p *Params) { p.WindowDuration = 0 }},
 		{"too large window", func(p *Params) { p.WindowDuration = 31 * 24 * time.Hour }},
-		{"k below 3", func(p *Params) { p.KAnonymityMin = 2 }},
+		{"k below 5", func(p *Params) { p.KAnonymityMin = 4 }},
 		{"zero min spend", func(p *Params) { p.MinPrincipalSpendUSD = 0 }},
 		{"nan min spend", func(p *Params) { p.MinPrincipalSpendUSD = math.NaN() }},
-		{"share > 0.5", func(p *Params) { p.MaxPrincipalShare = 0.51 }},
+		{"share > 0.15", func(p *Params) { p.MaxPrincipalShare = 0.16 }},
 		{"zero share", func(p *Params) { p.MaxPrincipalShare = 0 }},
 		{"zero ema", func(p *Params) { p.EMAHalfLifeHours = 0 }},
 		{"step delta > 1", func(p *Params) { p.MaxWeightStepDelta = 1.1 }},
@@ -443,8 +443,11 @@ func TestAntiThrashSmoothingEMAAndStepDeltaAndDwellHysteresis(t *testing.T) {
 		t.Fatalf("sub-k model exceeded ColdStartFloor: %v", res3.Feed.Rows["zai-org/glm-5.3-flash"].DemandWeight)
 	}
 	// qwen is now rank 1, and its supply_deficit_multiplier step is bounded by MaxMultiplierStepDelta.
-	if math.Abs(res3.Feed.Rows["zai-org/glm-5.3-flash"].DemandWeight-res2.Feed.Rows["zai-org/glm-5.3-flash"].DemandWeight) > 1.0 {
-		t.Fatalf("unexpected weight")
+	if *res3.Feed.Rows["qwen/qwen3.5-27b"].Rank != 1 {
+		t.Fatalf("expected qwen at rank 1 after glm lost k-anonymity, got %v", *res3.Feed.Rows["qwen/qwen3.5-27b"].Rank)
+	}
+	if math.Abs(*res3.Feed.Rows["qwen/qwen3.5-27b"].SupplyDeficitMultiplier-*res2.Feed.Rows["qwen/qwen3.5-27b"].SupplyDeficitMultiplier) > params.MaxMultiplierStepDelta+1e-6 {
+		t.Fatalf("qwen multiplier step exceeded MaxMultiplierStepDelta")
 	}
 
 	// Test step delta bound directly on a model that stays k-anonymous while target jumps from 0.2 to 1.0.
@@ -482,6 +485,21 @@ func TestDeterministicCanonicalJSONOutput(t *testing.T) {
 		makePaidEvents(now, "zai-org/glm-5.3-flash", 6, 10.0, "a"),
 		makePaidEvents(now, "qwen/qwen3.5-27b", 6, 5.0, "b")...,
 	)
+	// Add multiple fractional events per principal to exercise float64 accumulation order.
+	for i := 0; i < 6; i++ {
+		for j, amt := range []float64{0.1, 0.2, 0.3, 1.1234567, 0.0000001} {
+			evA = append(evA, SignalEvent{
+				RequestID:      fmt.Sprintf("frac-%d-%d", i, j),
+				Timestamp:      now.Add(-time.Minute),
+				BuyerHash:      fmt.Sprintf("buyer-a-%d", i),
+				TrafficClass:   "paid",
+				RequestedModel: "zai-org/glm-5.3-flash",
+				TerminalResult: "success",
+				Settled:        true,
+				SettledUSD:     amt,
+			})
+		}
+	}
 	// Reverse order
 	evB := make([]SignalEvent, len(evA))
 	for i := range evA {
@@ -519,5 +537,52 @@ func TestDeterministicCanonicalJSONOutput(t *testing.T) {
 	}
 	if decoded["cold_start_floor"] != ColdStartFloor || decoded["diversification_band"] != DiversificationBand {
 		t.Fatalf("unexpected floor/band in JSON: %v", decoded)
+	}
+}
+
+func TestWhaleCapDoesNotCollapseOnDustPrincipal(t *testing.T) {
+	t.Parallel()
+	now := testBaseTime()
+	params := DefaultParams()
+	models := testModels()
+
+	// 5 equal $100 spenders on glm + 1 sub-cent dust spender ($0.000001) + 1 small qualifying spender ($0.10)
+	// Must NOT collapse glm's $500 demand below qwen's $200.
+	events := makePaidEvents(now, "zai-org/glm-5.3-flash", 5, 100.0, "glm-big")
+	events = append(events,
+		SignalEvent{
+			RequestID:      "dust-subcent",
+			Timestamp:      now.Add(-time.Minute),
+			BuyerHash:      "dust-buyer-1",
+			TrafficClass:   "paid",
+			RequestedModel: "zai-org/glm-5.3-flash",
+			TerminalResult: "success",
+			Settled:        true,
+			SettledUSD:     0.000001,
+		},
+		SignalEvent{
+			RequestID:      "dust-qualifying",
+			Timestamp:      now.Add(-time.Minute),
+			BuyerHash:      "dust-buyer-2",
+			TrafficClass:   "paid",
+			RequestedModel: "zai-org/glm-5.3-flash",
+			TerminalResult: "success",
+			Settled:        true,
+			SettledUSD:     0.10,
+		},
+	)
+	events = append(events, makePaidEvents(now, "qwen/qwen3.5-27b", 5, 40.0, "qwen-mid")...)
+
+	res, err := Aggregate(now, params, models, events, nil)
+	if err != nil {
+		t.Fatalf("Aggregate: %v", err)
+	}
+	glm := res.Feed.Rows["zai-org/glm-5.3-flash"]
+	qwen := res.Feed.Rows["qwen/qwen3.5-27b"]
+	if glm.DemandWeight != 1.0 || *glm.Rank != 1 {
+		t.Fatalf("dust principal collapsed glm: glm=%+v qwen=%+v", glm, qwen)
+	}
+	if qwen.DemandWeight < 0.35 || qwen.DemandWeight > 0.45 {
+		t.Fatalf("unexpected qwen weight=%v (want ~0.40)", qwen.DemandWeight)
 	}
 }

@@ -197,6 +197,24 @@ jobs:
       - name: Verify catalog/models registry and catalog/dist drift
         run: make model-registry-check
 
+      - name: Public model ID lock is append-only (#117)
+        env:
+          BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          set -euo pipefail
+          lock=catalog/public-model-ids.lock.json
+          if [ -z "$BASE_SHA" ] || [ "$BASE_SHA" = "0000000000000000000000000000000000000000" ]; then
+            echo "::error::no base revision to compare $lock against"
+            exit 1
+          fi
+          git fetch --no-tags --depth=1 origin "$BASE_SHA"
+          if ! git cat-file -e "$BASE_SHA:$lock" 2>/dev/null; then
+            echo "$lock does not exist at the base revision; nothing to compare."
+            exit 0
+          fi
+          git show "$BASE_SHA:$lock" > "$RUNNER_TEMP/public-model-ids.base.json"
+          cd gateway && go run ./cmd/model-verify -root .. -lock-base "$RUNNER_TEMP/public-model-ids.base.json"
+
   integration:
     name: integration (cross-service)
     runs-on: ubuntu-latest

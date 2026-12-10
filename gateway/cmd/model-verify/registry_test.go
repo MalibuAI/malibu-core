@@ -492,3 +492,35 @@ func TestPublicIDLockIsAppendOnly(t *testing.T) {
 	writeFile(t, root, "catalog/models/acme/gadget-2.toml", strings.Replace(string(raw), `public_id = "gadget-two"`, `public_id = "widget-one"`, 1))
 	requireErrContaining(t, loadAndValidate(t, root), "cannot be reassigned")
 }
+
+func TestCheckPublicIDLockAppendOnly(t *testing.T) {
+	base := map[string]string{"widget-one": "acme/widget-1", "gadget-two": "acme/gadget-2"}
+	if errs := CheckPublicIDLockAppendOnly(base, map[string]string{"widget-one": "acme/widget-1", "gadget-two": "acme/gadget-2", "new-one": "acme/new-1"}); len(errs) != 0 {
+		t.Fatalf("appending must pass: %v", errs)
+	}
+	requireErrContaining(t, CheckPublicIDLockAppendOnly(base, map[string]string{"widget-one": "acme/widget-1"}), `"gadget-two" was removed`)
+	requireErrContaining(t, CheckPublicIDLockAppendOnly(base, map[string]string{"widget-one": "acme/other", "gadget-two": "acme/gadget-2"}), "cannot be reassigned")
+
+	root := fixtureRoot(t)
+	reg, _ := LoadRegistry(root)
+	arts, err := Artifacts(reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteArtifacts(root, arts); err != nil {
+		t.Fatal(err)
+	}
+	basePath := filepath.Join(t.TempDir(), "base.json")
+	if err := os.WriteFile(basePath, arts[publicIDLockFile], 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr strings.Builder
+	if code := run([]string{"-root", root, "-lock-base", basePath}, &stdout, &stderr); code != 0 {
+		t.Fatalf("unchanged lock must pass: %s", stderr.String())
+	}
+	writeFile(t, root, publicIDLockFile, "{\"schema_version\":\"malibu.public-model-ids-lock.v1\",\"comment\":\"\",\"public_ids\":{}}\n")
+	stderr.Reset()
+	if code := run([]string{"-root", root, "-lock-base", basePath}, &stdout, &stderr); code == 0 || !strings.Contains(stderr.String(), "was removed") {
+		t.Fatalf("emptied lock must fail: %d %s", code, stderr.String())
+	}
+}

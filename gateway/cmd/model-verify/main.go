@@ -48,6 +48,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	stampReport := fs.String("stamp-report", "", "probe report JSON; write [verification] blocks for models that passed with unchanged claims")
 	stampRunURL := fs.String("stamp-run-url", "", "GitHub Actions run URL that produced -stamp-report")
 	reportPath := fs.String("report", "", "write the sanitized JSON probe report to this path")
+	lockBase := fs.String("lock-base", "", "public model ID lock from the base revision; fail unless every entry is kept with the same catalog key (#117)")
 	snapRoutes := fs.String("snapshot-routes", "", "host-side route topology JSON; emits an unsigned "+routerSnapshotSchemaV1+" body")
 	snapOut := fs.String("snapshot-out", "", "output path for -snapshot-routes (default: stdout)")
 	snapVersion := fs.Int64("snapshot-version", 0, "snapshot version for -snapshot-routes")
@@ -98,6 +99,27 @@ func run(args []string, stdout, stderr io.Writer) int {
 			return 1
 		}
 		fmt.Fprintln(stdout, "run with -write to regenerate catalog/dist")
+		return 0
+	}
+
+	if *lockBase != "" {
+		base, err := loadPublicIDLockFile(*lockBase)
+		if err != nil {
+			fmt.Fprintf(stderr, "FAIL lock base: %v\n", err)
+			return 1
+		}
+		current, err := loadPublicIDLock(*root)
+		if err != nil {
+			fmt.Fprintf(stderr, "FAIL %v\n", err)
+			return 1
+		}
+		if errs := CheckPublicIDLockAppendOnly(base, current); len(errs) > 0 {
+			for _, e := range errs {
+				fmt.Fprintf(stderr, "FAIL %v\n", e)
+			}
+			return 1
+		}
+		fmt.Fprintf(stdout, "public model ID lock OK: %d base entries kept, %d total\n", len(base), len(current))
 		return 0
 	}
 

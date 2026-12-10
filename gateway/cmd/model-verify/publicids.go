@@ -47,10 +47,32 @@ type publicIDLockDoc struct {
 
 // loadPublicIDLock reads the append-only public ID lock (absent: empty).
 func loadPublicIDLock(root string) (map[string]string, error) {
-	raw, err := readBoundedFile(filepath.Join(root, filepath.FromSlash(publicIDLockFile)), maxArtifactBytes)
+	lock, err := loadPublicIDLockFile(filepath.Join(root, filepath.FromSlash(publicIDLockFile)))
 	if errors.Is(err, os.ErrNotExist) {
 		return map[string]string{}, nil
 	}
+	return lock, err
+}
+
+// CheckPublicIDLockAppendOnly fails when the current lock drops or changes
+// any entry of the base revision's lock. Regeneration cannot catch that on
+// its own: once a model's TOML is gone too, the lock only matches itself.
+func CheckPublicIDLockAppendOnly(base, current map[string]string) []error {
+	var errs []error
+	for _, p := range sortedKeys(base) {
+		got, ok := current[p]
+		switch {
+		case !ok:
+			errs = append(errs, fmt.Errorf("%s: public_id %q was removed; locked public IDs are permanent", publicIDLockFile, p))
+		case got != base[p]:
+			errs = append(errs, fmt.Errorf("%s: public_id %q changed from %q to %q; locked public IDs cannot be reassigned", publicIDLockFile, p, base[p], got))
+		}
+	}
+	return errs
+}
+
+func loadPublicIDLockFile(path string) (map[string]string, error) {
+	raw, err := readBoundedFile(path, maxArtifactBytes)
 	if err != nil {
 		return nil, err
 	}

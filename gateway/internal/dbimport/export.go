@@ -55,7 +55,7 @@ func Export(ctx context.Context, src, out, tmpDir string) (ExportResult, error) 
 	if err := CheckExportTmpDir(tmpDir); err != nil {
 		return ExportResult{}, err
 	}
-	if err := checkExportSpace(absSrc, tmpDir); err != nil {
+	if err := checkExportSpace(absSrc, tmpDir, absOut); err != nil {
 		return ExportResult{}, err
 	}
 	work, err := os.MkdirTemp(tmpDir, "malibu-db-export-")
@@ -193,27 +193,59 @@ func CheckExportTmpDir(dir string) error {
 	return nil
 }
 
-// exportFreeBytes is the free-space probe; tests replace it.
-var exportFreeBytes = freeDiskBytes
+// exportFreeBytes and exportFSID probe the filesystems; tests replace them.
+var (
+	exportFreeBytes = freeDiskBytes
+	exportFSID      = fsID
+)
 
-// checkExportSpace requires room in tmpDir for a copy of the source and its
-// WAL (VACUUM INTO writes at most that much) plus 10%.
-func checkExportSpace(src, tmpDir string) error {
+func fsID(dir string) (uint64, error) {
+	info, err := os.Stat(dir)
+	if err != nil {
+		return 0, err
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return 0, errors.New("no device id")
+	}
+	return uint64(st.Dev), nil //nolint:unconvert // field type differs by OS
+}
+
+// checkExportSpace requires room for the plaintext snapshot in tmpDir (at
+// most the source plus its WAL; VACUUM INTO writes no more) and for the
+// ciphertext next to out (the snapshot plus the AEAD header and per-chunk
+// tags), each plus 10%. When both are on one filesystem, the sum is
+// required there, since both exist at once.
+func checkExportSpace(src, tmpDir, out string) error {
 	info, err := os.Stat(src)
 	if err != nil {
 		return fmt.Errorf("export: source: %w", err)
 	}
-	need := uint64(info.Size())
+	snap := uint64(info.Size())
 	if wal, err := os.Stat(src + "-wal"); err == nil {
-		need += uint64(wal.Size())
+		snap += uint64(wal.Size())
 	}
-	need += need / 10
-	free, err := exportFreeBytes(tmpDir)
-	if err != nil {
-		return fmt.Errorf("export: check free disk space: %w", err)
+	ct := CiphertextSize(snap)
+	outDir := filepath.Dir(out)
+	check := func(dir, what string, need uint64) error {
+		need += need / 10
+		free, err := exportFreeBytes(dir)
+		if err != nil {
+			return fmt.Errorf("export: check free disk space: %w", err)
+		}
+		if free < need {
+			return fmt.Errorf("export: not enough free disk space for %s: need %d bytes, have %d", what, need, free)
+		}
+		return nil
 	}
-	if free < need {
-		return fmt.Errorf("export: not enough free disk space in the temp directory: need %d bytes, have %d", need, free)
+	tmpFS, err1 := exportFSID(tmpDir)
+	outFS, err2 := exportFSID(outDir)
+	if err1 != nil || err2 != nil || tmpFS == outFS {
+		// Unknown counts as shared: the stricter check.
+		return check(tmpDir, "the snapshot and the ciphertext", snap+ct)
 	}
-	return nil
+	if err := check(tmpDir, "the snapshot", snap); err != nil {
+		return err
+	}
+	return check(outDir, "the ciphertext", ct)
 }

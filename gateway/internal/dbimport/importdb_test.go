@@ -1051,6 +1051,7 @@ func TestExportTmpDir(t *testing.T) {
 	if _, err := Export(context.Background(), src, filepath.Join(t.TempDir(), "g.enc"), gw); err == nil || !strings.Contains(err.Error(), "group- or world-writable") {
 		t.Fatalf("group-writable dir accepted: %v", err)
 	}
+	t.Cleanup(func() { exportFreeBytes, exportFSID = freeDiskBytes, fsID })
 	// Not enough free space: refused before VACUUM INTO writes anything.
 	exportFreeBytes = func(string) (uint64, error) { return 1, nil }
 	small := t.TempDir()
@@ -1058,6 +1059,50 @@ func TestExportTmpDir(t *testing.T) {
 	exportFreeBytes = freeDiskBytes
 	if err == nil || !strings.Contains(err.Error(), "not enough free disk space") {
 		t.Fatalf("free-space check: %v", err)
+	}
+	// Same filesystem: room for the snapshot alone is not enough, the
+	// ciphertext must fit too. Separate filesystems: each needs its own.
+	info, _ := os.Stat(src)
+	snap := uint64(info.Size())
+	if wal, err := os.Stat(src + "-wal"); err == nil {
+		snap += uint64(wal.Size())
+	}
+	oneCopy := snap + snap/10 + 1
+	outDir := t.TempDir()
+	exportFreeBytes = func(string) (uint64, error) { return oneCopy, nil }
+	exportFSID = func(string) (uint64, error) { return 7, nil }
+	_, err = Export(context.Background(), src, filepath.Join(outDir, "same.enc"), small)
+	if err == nil || !strings.Contains(err.Error(), "the snapshot and the ciphertext") {
+		t.Fatalf("same filesystem with room for one copy: %v", err)
+	}
+	exportFSID = func(dir string) (uint64, error) {
+		if dir == outDir {
+			return 2, nil
+		}
+		return 1, nil
+	}
+	exportFreeBytes = func(dir string) (uint64, error) {
+		if dir == outDir {
+			return 0, nil
+		}
+		return oneCopy, nil
+	}
+	_, err = Export(context.Background(), src, filepath.Join(outDir, "sep.enc"), small)
+	if err == nil || !strings.Contains(err.Error(), "for the ciphertext") {
+		t.Fatalf("separate filesystems, full output: %v", err)
+	}
+	exportFreeBytes = func(dir string) (uint64, error) {
+		if dir == outDir {
+			return 2 * oneCopy, nil // ciphertext = snapshot + AEAD overhead
+		}
+		return oneCopy, nil
+	}
+	if _, err := Export(context.Background(), src, filepath.Join(outDir, "ok.enc"), small); err != nil {
+		t.Fatalf("separate filesystems with room on each: %v", err)
+	}
+	exportFreeBytes, exportFSID = freeDiskBytes, fsID
+	if names := dirNames(t, small); len(names) != 0 {
+		t.Fatalf("export left files: %v", names)
 	}
 	if names := dirNames(t, small); len(names) != 0 {
 		t.Fatalf("free-space refusal left files: %v", names)
@@ -1130,5 +1175,38 @@ func TestImportUsesEventSocketFromEnv(t *testing.T) {
 	defer mu.Unlock()
 	if len(payloads) != 2 || payloads[0] != f.sha || payloads[1] != f.sha {
 		t.Fatalf("guest agent saw %v, want the sha twice", payloads)
+	}
+}
+
+// A real migrated gateway database (opened through the store, WAL, with
+// rows) that was never imported boots normally with or without the socket,
+// and nothing is emitted.
+func TestNonImportedDatabaseRestarts(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "gateway.db")
+	store, err := sqlite.Open(context.Background(), dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetKillSwitch(context.Background(), storage.KillSwitchState{DemoOnly: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetCapacityTier(context.Background(), storage.CapacityTier{Tier: 1}); err != nil {
+		t.Fatal(err)
+	}
+	// Keep the store open: a live WAL with uncheckpointed rows.
+	defer store.Close()
+	if _, err := os.Stat(dbPath + "-wal"); err != nil {
+		t.Fatalf("expected a live WAL: %v", err)
+	}
+	if out, err := Import(context.Background(), Options{DBPath: dbPath}); err != nil || out != OutcomeRestart {
+		t.Fatalf("no socket: %v %v", out, err)
+	}
+	em := &fakeEmitter{}
+	if out, err := Import(context.Background(), Options{DBPath: dbPath, emitter: em}); err != nil || out != OutcomeRestart || len(em.events) != 0 {
+		t.Fatalf("socket set: %v %v events=%d", out, err, len(em.events))
+	}
+	sock := filepath.Join(shortTempDir(t), "absent.sock") // never contacted
+	if out, err := Import(context.Background(), Options{DBPath: dbPath, Env: Env{EventSocket: sock}}); err != nil || out != OutcomeRestart {
+		t.Fatalf("real socket env: %v %v", out, err)
 	}
 }

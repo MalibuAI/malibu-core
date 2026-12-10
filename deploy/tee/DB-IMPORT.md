@@ -13,10 +13,13 @@ It uses three modes of the gateway binary:
 | `gateway -export-db <src.db> -export-out <file> [-export-tmp <dir>]` | operator, next to production | Takes a consistent online snapshot of `<src.db>` (never writes its pages), encrypts it under a fresh random key, writes `<file>`, and prints `DB_IMPORT_KEY` and `DB_IMPORT_SHA256`. |
 | `gateway -config <gateway.yaml> -import-db` | CVM, one-shot, before the gateway, on every boot | Imports when configured and the volume is empty; on every boot re-emits the import event for an imported database. |
 
-The compose wiring of `-import-db` (a one-shot service that the gateway
-depends on, the env names, the guest-agent socket mount) ships in a separate
-change together with an image repin. Until then the pinned image does not
-have these modes.
+The compose wiring of `-import-db` ships in a separate change together with
+an image repin. Until then the pinned image does not have these modes. That
+compose must run `-import-db` as a one-shot service before the gateway on
+EVERY boot, not only the first: the gateway service depends on it with
+`condition: service_completed_successfully`, so a failed or skipped import
+step (including a failed re-measurement) keeps the gateway down. It also
+sets the env names and mounts the guest-agent socket.
 
 ## What moves with the database
 
@@ -119,8 +122,10 @@ separately from any rehearsal.
   `/var/tmp`, `/dev/shm`) is always refused. When the operator runs the
   export as a different user than the one owning the data directory, pass
   `-export-tmp` with a private directory that user owns. Before copying,
-  the export requires free space there for the database plus its `-wal`
-  plus 10%. The snapshot is removed on every
+  the export checks free space: the snapshot needs the database plus its
+  `-wal`, the ciphertext needs that plus the encryption overhead, each plus
+  10%. When `-export-tmp` and `-export-out` are on the same filesystem, both
+  must fit there at once. The snapshot is removed on every
   exit path, including Ctrl-C, SIGTERM and SIGHUP (a dropped session).
   SIGKILL, SIGQUIT, an out-of-memory kill, a power loss or a host crash can
   leave it behind; after any of these, delete the `malibu-db-export-*`
@@ -206,6 +211,23 @@ database requires the measurement socket"; fail closed). A database without
 an import record needs no socket, and nothing is emitted for it even when
 the socket is set.
 
+If the guest-agent socket is unavailable (the socket mount is missing, the
+agent is down, or `DB_IMPORT_EVENT_SOCKET` was dropped from the compose),
+the imported database refuses to boot and the gateway stays down. That is
+deliberate: serving from an imported database without its measurement
+would let a verifier mistake it for a fresh one. Recovery:
+
+1. Read the import step's log: it names the missing socket or the agent's
+   error (never the key or the URL).
+2. Restore the socket: fix the compose (the literal
+   `DB_IMPORT_EVENT_SOCKET` value and the socket mount) and redeploy, or
+   restart the CVM if the agent itself failed. The data volume is untouched
+   by the failed boot, so nothing needs repair.
+3. If the socket cannot be restored, do not work around the check. Either
+   keep the gateway down, or destroy the volume and start over (a fresh
+   empty volume without the import env needs no socket; redoing the import
+   needs a new export).
+
 ## Verifying
 
 - The import step's log ends with `import-db: imported` (later boots:
@@ -244,12 +266,20 @@ the gateway starts. So the lockdown pass writes, through the store's own
 
 - `all_public_api` blocked, `demo_only` on, `instant_signup_off` on,
   `updated_at` = the import time;
-- capacity tier = min(production tier, 2).
+- capacity tier = min(production tier, 2), with `updated_at` = the import
+  time.
 
 Keeping production's tier keeps its capacity policy (tier 1 or higher
 closes signup, tier 2 or higher halves quotas). Capping it at 2 removes the
 one automatic lift: `/admin/capacity-tier/evaluate` clears `all_public_api`
-only when it de-escalates FROM tier 3; de-escalating from 2 or 1 never does.
+only when it de-escalates FROM tier 3. A de-escalation from 2 or 1 lowers
+the tier but cannot lift the lockdown.
+
+Resetting the tier's `updated_at` to the import time restarts both of its
+clocks: the cooldown before evaluate may de-escalate
+(`capacity.tier_cooldown_seconds`), and the 7-day clock after which a tier
+1 whose signals still fire escalates to tier 2. Neither can lift the
+lockdown.
 Cutover implication: the staging gateway starts with production's capacity
 restrictions (at most tier 2). Lifting the kill switch at cutover does not
 lower the tier; the operator decides separately whether to let evaluate

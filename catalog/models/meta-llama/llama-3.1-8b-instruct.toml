@@ -18,3 +18,7 @@ supported_reasoning_efforts = []
 reasoning_effort_map = {}
 reasoning_field = ""
 response_format = true
+
+[probe]
+max_prompt_tokens = 64
+reason = "Llama 3.1 chat template injects a fixed knowledge-cutoff and current-date system header."

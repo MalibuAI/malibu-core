@@ -1,0 +1,29 @@
+id = "meta-llama/llama-3.1-8b-instruct"
+display_name = "Llama 3.1 8B Instruct"
+owned_by = "meta-llama"
+created = 1721692800
+aliases = ["llama-3.1-8b-instruct"]
+context_window = 131072
+max_output_tokens = 117964
+trust_tier = "routed"
+uncensored = false
+status = "active"
+
+[capabilities]
+vision = false
+tools = true
+custom_tools = false
+reasoning = false
+supported_reasoning_efforts = []
+reasoning_effort_map = {}
+reasoning_field = ""
+response_format = true
+
+[probe]
+max_prompt_tokens = 64
+reason = "Llama 3.1 chat template injects a fixed knowledge-cutoff and current-date system header."
+
+[verification]
+verified_at = "2026-12-10T00:52:18Z"
+probe_evidence = "https://github.com/MalibuAI/malibu-core/actions/runs/48443166999"
+claims_sha256 = "6467c7fc54049bd4cdd50f2893f861bbbadb0b545aa025382c0bd529fcce77ef"

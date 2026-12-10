@@ -176,6 +176,27 @@ jobs:
         run: |
           cd node && go vet ./... && go test -race ./...
 
+  model-registry:
+    name: model-registry (schema + parity + generated drift)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: gateway/go.mod
+          cache-dependency-path: |
+            gateway/go.sum
+            relayblind/go.sum
+
+      - name: Verify catalog/models registry and catalog/dist drift
+        run: make model-registry-check
+
   integration:
     name: integration (cross-service)
     runs-on: ubuntu-latest
@@ -311,6 +332,7 @@ jobs:
       - integration
       - golden-paths
       - spec-governance
+      - model-registry
     if: always()
     steps:
       - name: Require all CI jobs
@@ -325,6 +347,7 @@ jobs:
           INTEGRATION_RESULT: ${{ needs.integration.result }}
           GOLDEN_PATHS_RESULT: ${{ needs.golden-paths.result }}
           SPEC_GOVERNANCE_RESULT: ${{ needs.spec-governance.result }}
+          MODEL_REGISTRY_RESULT: ${{ needs.model-registry.result }}
         run: |
           set -euo pipefail
           failed=0
@@ -343,4 +366,5 @@ jobs:
           require_success "integration (cross-service)" "$INTEGRATION_RESULT"
           require_success "golden-paths" "$GOLDEN_PATHS_RESULT"
           require_success "spec-governance" "$SPEC_GOVERNANCE_RESULT"
+          require_success "model-registry" "$MODEL_REGISTRY_RESULT"
           exit "$failed"

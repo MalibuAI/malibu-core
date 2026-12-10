@@ -1,0 +1,20 @@
+id = "qwen/qwen-4-35b-a3b-uncensored"
+display_name = "Qwen 4 35B A3B Uncensored"
+owned_by = "qwen"
+created = 1796856677
+aliases = ["qwen-4-35b-a3b-uncensored"]
+context_window = 1048576
+max_output_tokens = 131072
+trust_tier = "routed"
+uncensored = true
+status = "active"
+
+[capabilities]
+vision = true
+tools = true
+custom_tools = false
+reasoning = true
+supported_reasoning_efforts = ["none", "low", "high", "xhigh", "max"]
+reasoning_effort_map = {}
+reasoning_field = "reasoning_content"
+response_format = true

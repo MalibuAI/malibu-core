@@ -1,0 +1,20 @@
+id = "openai/gpt-6.2-astra"
+display_name = "GPT-6.2 Astra"
+owned_by = "openai"
+created = 1794938423
+aliases = ["gpt-6.2-astra"]
+context_window = 400000
+max_output_tokens = 128000
+trust_tier = "routed"
+uncensored = false
+status = "active"
+
+[capabilities]
+vision = true
+tools = true
+custom_tools = true
+reasoning = true
+supported_reasoning_efforts = ["none", "low", "medium", "high", "xhigh"]
+reasoning_effort_map = {}
+reasoning_field = "reasoning_content"
+response_format = true

@@ -1,0 +1,20 @@
+id = "minimax/minimax-m3.1-flash"
+display_name = "MiniMax M3.1 Flash"
+owned_by = "minimax"
+created = 1792379569
+aliases = ["minimax-m3.1-flash-oq3e-mtp", "minimaxai/minimax-m3.1-flash"]
+context_window = 1048576
+max_output_tokens = 262144
+trust_tier = "routed"
+uncensored = false
+status = "active"
+
+[capabilities]
+vision = true
+tools = true
+custom_tools = false
+reasoning = true
+supported_reasoning_efforts = ["low", "medium", "high"]
+reasoning_effort_map = {}
+reasoning_field = "reasoning_content"
+response_format = true

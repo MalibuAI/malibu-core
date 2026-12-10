@@ -1,0 +1,25 @@
+id = "z-ai/glm-5.3-flash"
+display_name = "GLM 5.3 Flash"
+owned_by = "z-ai"
+created = 1787752741
+aliases = ["glm-5.3-flash", "jundot/glm-5.3-flash-oq4e-mtp", "zai-org/glm-5.3-flash"]
+context_window = 1048576
+max_output_tokens = 65536
+trust_tier = "routed"
+uncensored = false
+status = "active"
+
+[capabilities]
+vision = true
+tools = true
+custom_tools = false
+reasoning = true
+supported_reasoning_efforts = ["low", "medium", "high"]
+reasoning_effort_map = {}
+reasoning_field = "reasoning_content"
+response_format = true
+
+[verification]
+verified_at = "2026-12-10T00:52:18Z"
+probe_evidence = "https://github.com/MalibuAI/malibu-core/actions/runs/48443166999"
+claims_sha256 = "13d61ba04aa039242123aff03bccb24c332e741e5c6f7aac9791541e667549fe"

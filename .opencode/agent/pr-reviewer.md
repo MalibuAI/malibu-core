@@ -34,6 +34,20 @@ Before evaluating the changes:
 3. If a change touches golden paths (`golden/`, `coordinator/`, `gateway/`, `verify/`, `relayblind/`), check the relevant ADRs in `docs/adrs/` (`ADR-001` through `ADR-004`) and `golden/registry.json`.
 4. If a change touches protocol or API contracts, check the relevant files in `specs/` and `schemas/`.
 5. If a change touches GitHub Actions workflows, verify least-privilege `permissions`, pinned third-party action commit SHAs, safe `env:` handling of untrusted inputs, and zero execution of untrusted PR code in privileged triggers.
+6. If a change touches `catalog/models/**`, `catalog/dist/**`, or `gateway/cmd/model-verify/**`, read `catalog/models/README.md` and enforce the model registry rules below.
+
+Model registry rules (`catalog/models/**`):
+
+- One TOML file per canonical model at `catalog/models/<org>/<model>.toml` (or `<owned_by>/<id>.toml` for ids without an org). The `id` must match the path.
+- Every required key is present: `id`, `display_name`, `owned_by`, `created` (Unix seconds), `aliases`, `context_window`, `max_output_tokens`, `trust_tier` (`tee`, `routed`, or `apple_silicon`), `uncensored`, `status`, and every `[capabilities]` key (`vision`, `tools`, `custom_tools`, `reasoning`, `supported_reasoning_efforts`, `reasoning_effort_map`, `reasoning_field`, `response_format`).
+- Cross-field sanity: `reasoning = true` needs non-empty `supported_reasoning_efforts` and `reasoning_field`; `reasoning = false` needs both empty and an empty effort map; effort map targets must be supported efforts; `custom_tools = true` needs `tools = true`; `max_output_tokens` must not exceed `context_window`.
+- Aliases are sorted and must not collide with any other id or alias, including under gateway model-key normalization.
+- The registry is static: flag any availability, health, price, cost, margin, upstream id, base URL, credential, hostname, IP, or local path in a model file. Prices belong only in the signed rate card.
+- A change to limits or capabilities must come with evidence. Flag edits that flip `vision`, `tools`, `custom_tools`, `reasoning`, or efforts, or raise limits, unless the PR's `model-registry-probe` behavioral checks pass for that model. Metadata parity with `/v1/models` is advisory on PRs. A `[verification]` block must be written by `model-verify -stamp-report` from a run where that model passed (never a failed or unavailable run); flag hand-written blocks or `claims_sha256` edits without a matching probe run.
+- A new `[probe] max_prompt_tokens` override needs a concrete `reason`; flag overrides that hide prompt bloat rather than explain a known chat template.
+- `catalog/dist/*.json` is generated. Flag hand edits, and flag TOML changes that do not regenerate it (`make model-registry-generate`).
+- Rate-card rows with no registry model must be listed in `catalog/models/rate-card-orphans.toml` with a reason; flag models removed from the registry while still priced, and orphans that resolve to a registry model.
+- Model names in `display_name` are human names (`DeepSeek V4.1 Flash Uncensored`), not API slugs.
 
 Focus only on actionable problems introduced by the pull request:
 

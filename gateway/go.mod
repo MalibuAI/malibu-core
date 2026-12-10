@@ -3,6 +3,7 @@ module github.com/augstar/macprovider-gateway
 go 1.26.11
 
 require (
+	github.com/BurntSushi/toml v1.5.0
 	github.com/augstar/macprovider-ehbp v0.0.0
 	github.com/augstar/macprovider-relayblind v0.0.0
 	github.com/augstar/macprovider-ss58 v0.0.0

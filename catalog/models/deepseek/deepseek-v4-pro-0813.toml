@@ -1,0 +1,25 @@
+id = "deepseek/deepseek-v4-pro-0813"
+display_name = "DeepSeek V4 Pro 0813"
+owned_by = "deepseek"
+created = 1786549364
+aliases = []
+context_window = 1048576
+max_output_tokens = 131072
+trust_tier = "routed"
+uncensored = false
+status = "active"
+
+[capabilities]
+vision = false
+tools = true
+custom_tools = false
+reasoning = true
+supported_reasoning_efforts = ["low", "medium", "high"]
+reasoning_effort_map = {}
+reasoning_field = "reasoning_content"
+response_format = true
+
+[verification]
+verified_at = "2026-12-10T00:52:18Z"
+probe_evidence = "https://github.com/MalibuAI/malibu-core/actions/runs/48443166999"
+claims_sha256 = "2a97925c2c300ff531cefdc2e065ad234cba5e266dce01d01f2a8ac5b3f2218b"

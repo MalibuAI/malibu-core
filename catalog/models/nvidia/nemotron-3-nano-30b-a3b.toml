@@ -1,0 +1,25 @@
+id = "nvidia/nemotron-3-nano-30b-a3b"
+display_name = "Nemotron 3 Nano 30B A3B"
+owned_by = "nvidia"
+created = 1765731275
+aliases = ["nemotron-3-nano-30b-a3b"]
+context_window = 262144
+max_output_tokens = 235929
+trust_tier = "routed"
+uncensored = false
+status = "active"
+
+[capabilities]
+vision = false
+tools = true
+custom_tools = false
+reasoning = true
+supported_reasoning_efforts = ["low", "medium", "high"]
+reasoning_effort_map = {}
+reasoning_field = "reasoning_content"
+response_format = true
+
+[verification]
+verified_at = "2026-12-10T00:52:18Z"
+probe_evidence = "https://github.com/MalibuAI/malibu-core/actions/runs/48443166999"
+claims_sha256 = "8f8dcb46cc2646333ef7ea387b203723cdf56b0d86b8d4539815f78c0fe2396f"

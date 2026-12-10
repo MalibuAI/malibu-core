@@ -1,0 +1,25 @@
+id = "deepseek/deepseek-v4.1-flash-uncensored-tee"
+display_name = "DeepSeek V4.1 Flash Uncensored (TEE)"
+owned_by = "deepseek"
+created = 1796856677
+aliases = []
+context_window = 1048576
+max_output_tokens = 131072
+trust_tier = "tee"
+uncensored = true
+status = "active"
+
+[capabilities]
+vision = true
+tools = true
+custom_tools = false
+reasoning = true
+supported_reasoning_efforts = ["low", "medium", "high"]
+reasoning_effort_map = {}
+reasoning_field = "reasoning_content"
+response_format = true
+
+[verification]
+verified_at = "2026-12-10T00:52:18Z"
+probe_evidence = "https://github.com/MalibuAI/malibu-core/actions/runs/48443166999"
+claims_sha256 = "1c0f1bc38bd2921b50d2ab417ce37fa5e6adc69691202cc3837372190f1ac1d9"

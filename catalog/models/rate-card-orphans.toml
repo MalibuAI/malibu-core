@@ -1,0 +1,47 @@
+# Rate-card rows that map to no canonical registry model.
+#
+# Every entry here is a priced model that live GET /v1/models no longer lists.
+# model-verify fails if a rate-card row is neither a registry id/alias nor
+# flagged here, if an entry here is no longer in the rate card, or if an entry
+# resolves to a registry model. Remove entries when the signed rate card drops
+# the row.
+
+[[orphan]]
+id = "hygaard/sage-s2.1-flash-oq4e-mtp"
+reason = "Not served by GET /v1/models; drop from the next signed rate-card release."
+
+[[orphan]]
+id = "liquidai/lfm3-1.7b"
+reason = "Not served by GET /v1/models; drop from the next signed rate-card release."
+
+[[orphan]]
+id = "minimaxai/minimax-m3.1-flash-abliterated"
+reason = "Not served by GET /v1/models; drop from the next signed rate-card release."
+
+[[orphan]]
+id = "nemotron-3.5-bolt-74b-a9b"
+reason = "Not served by GET /v1/models; drop from the next signed rate-card release."
+
+[[orphan]]
+id = "nemotron-3.5-lightning-30b-a3b"
+reason = "Not served by GET /v1/models; drop from the next signed rate-card release."
+
+[[orphan]]
+id = "openuncensored/inkling-2-mini-uncensored"
+reason = "Not served by GET /v1/models; drop from the next signed rate-card release."
+
+[[orphan]]
+id = "prism-ml/ternary-bonsai-2-2b-mlx-2bit"
+reason = "Not served by GET /v1/models; drop from the next signed rate-card release."
+
+[[orphan]]
+id = "qwen2-vl-2b-instruct"
+reason = "Not served by GET /v1/models; drop from the next signed rate-card release."
+
+[[orphan]]
+id = "qwen2.5-coder-32b-instruct"
+reason = "Not served by GET /v1/models; drop from the next signed rate-card release."
+
+[[orphan]]
+id = "z-ai/glm-5.2"
+reason = "Not served by GET /v1/models; drop from the next signed rate-card release."

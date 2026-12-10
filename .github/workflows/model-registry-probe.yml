@@ -1,0 +1,133 @@
+name: model-registry-probe
+
+# Executable capability conformance probes for the canonical model registry
+# (catalog/models/**/*.toml). Offline schema, parity, and drift checks run in
+# ci.yml on every PR; this workflow sends real requests with MALIBU_API_KEY.
+#
+# - pull_request: probes changed model files (every active model when the
+#   verifier changes). Metadata parity with /v1/models is advisory because
+#   production serves the old values until the merged registry is deployed.
+# - schedule (daily, main): probes every active model with strict metadata
+#   parity, so registry/runtime drift fails loudly.
+# - workflow_dispatch (main only): any subset, strict by default.
+on:
+  pull_request:
+    paths:
+      - "catalog/models/**"
+      - "gateway/cmd/model-verify/**"
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      models:
+        description: "Comma-separated canonical ids to probe (empty probes every active model)"
+        required: false
+        default: ""
+      strict_metadata:
+        description: "Fail on registry vs /v1/models metadata drift"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: model-registry-probe-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  probe:
+    name: model-registry live probes
+    # Fork PRs never receive secrets. Manual and scheduled runs use main only.
+    if: >-
+      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) ||
+      (github.event_name != 'pull_request' && github.ref == 'refs/heads/main')
+    # Operators can scope a low-balance probe key to this environment and add
+    # protection rules without changing the workflow.
+    environment: model-probe
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: gateway/go.mod
+          cache-dependency-path: |
+            gateway/go.sum
+            relayblind/go.sum
+
+      - name: Select models
+        id: select
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          INPUT_MODELS: ${{ github.event.inputs.models }}
+          INPUT_STRICT: ${{ github.event.inputs.strict_metadata }}
+        run: |
+          set -euo pipefail
+          models=""
+          run=true
+          strict=true
+          case "$EVENT_NAME" in
+            pull_request)
+              strict=false
+              if git diff --name-only "$BASE_SHA...$HEAD_SHA" -- gateway/cmd/model-verify | grep -q .; then
+                models=""   # verifier changed: probe every active model
+              else
+                models="$(git diff --name-only --diff-filter=AMR "$BASE_SHA...$HEAD_SHA" -- 'catalog/models/*/*.toml' | paste -sd, -)"
+                if [ -z "$models" ]; then
+                  run=false  # only deletions or non-model files changed
+                fi
+              fi
+              ;;
+            workflow_dispatch)
+              models="$INPUT_MODELS"
+              if [ "$INPUT_STRICT" = "false" ]; then strict=false; fi
+              ;;
+          esac
+          case "$models" in
+            *$'\n'*|*$'\r'*) echo "::error::models list must be a single line"; exit 1 ;;
+          esac
+          if ! [[ "$models" =~ ^[A-Za-z0-9._/,-]*$ ]]; then
+            echo "::error::models list contains unexpected characters"
+            exit 1
+          fi
+          {
+            echo "models=$models"
+            echo "run=$run"
+            echo "strict=$strict"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Live capability probes
+        if: steps.select.outputs.run == 'true'
+        env:
+          MALIBU_API_KEY: ${{ secrets.MALIBU_API_KEY }}
+          MODELS: ${{ steps.select.outputs.models }}
+          STRICT: ${{ steps.select.outputs.strict }}
+        run: |
+          set -euo pipefail
+          if [ -z "${MALIBU_API_KEY:-}" ]; then
+            echo "::error::MALIBU_API_KEY is not configured for this repository"
+            exit 1
+          fi
+          cd gateway
+          # -public keeps per-check status codes, error codes, and token counts
+          # out of public logs and artifacts; operators run locally for detail.
+          go run ./cmd/model-verify -root .. -live -public -api-base https://api.malibu.tech/v1 \
+            -strict-metadata="$STRICT" -models "$MODELS" -report "$RUNNER_TEMP/model-probe-report.json"
+
+      - name: Upload sanitized probe report
+        if: always() && steps.select.outputs.run == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: model-probe-report
+          path: ${{ runner.temp }}/model-probe-report.json
+          if-no-files-found: ignore
+          retention-days: 30

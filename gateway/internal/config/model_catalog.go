@@ -35,9 +35,9 @@ func ValidReasoningFieldValue(field string) bool {
 	}
 }
 
-// IsOpenAICustomToolModel reports whether any candidate model identifier names
-// a GPT-5/6+ family route that supports native ChatCompletionCustomTool items.
-func IsOpenAICustomToolModel(ids ...string) bool {
+// IsOpenAIGPT5Or6Model reports whether any candidate model identifier names an
+// OpenAI GPT-5/6 family route (excluding open-weight gpt-oss-* models).
+func IsOpenAIGPT5Or6Model(ids ...string) bool {
 	for _, raw := range ids {
 		s := strings.ToLower(strings.TrimSpace(raw))
 		if s == "" {
@@ -59,6 +59,21 @@ func IsOpenAICustomToolModel(ids ...string) bool {
 		}
 	}
 	return false
+}
+
+// IsOpenAICustomToolModel reports whether any candidate model identifier names
+// a GPT-5/6+ family route that supports native ChatCompletionCustomTool items
+// by default. Routes whose live upstream rejects type="custom" (such as
+// openai/gpt-6.2-astra) are excluded so gateway defaults match the verified
+// catalog and /v1/responses falls back to function-tool emulation.
+func IsOpenAICustomToolModel(ids ...string) bool {
+	for _, raw := range ids {
+		s := strings.ToLower(strings.TrimSpace(raw))
+		if s == "openai/gpt-6.2-astra" || s == "gpt-6.2-astra" {
+			return false
+		}
+	}
+	return IsOpenAIGPT5Or6Model(ids...)
 }
 
 // RestrictiveReasoningEfforts returns the upstream-accepted effort levels for
@@ -90,7 +105,7 @@ func DefaultAdvertisedReasoningEfforts(ids ...string) []string {
 	if restricted := RestrictiveReasoningEfforts(ids...); len(restricted) > 0 {
 		return restricted
 	}
-	if IsOpenAICustomToolModel(ids...) {
+	if IsOpenAIGPT5Or6Model(ids...) {
 		return []string{"none", "low", "medium", "high", "xhigh"}
 	}
 	return []string{"low", "medium", "high"}

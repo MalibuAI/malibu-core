@@ -1149,7 +1149,7 @@ func buildRoutedRequestPayload(
 	// supplied; promote "none" to "low" (when supported) so tool calls succeed.
 	if toolsVal, hasTools := out["tools"]; hasTools {
 		if toolItems, _ := toolsVal.([]any); len(toolItems) > 0 {
-			if eff, _ := out["reasoning_effort"].(string); eff == "none" && config.IsOpenAICustomToolModel(modelCfg.ID, upstreamID) {
+			if eff, _ := out["reasoning_effort"].(string); eff == "none" && config.IsOpenAIGPT5Or6Model(modelCfg.ID, upstreamID) {
 				for _, supported := range modelCfg.EffectiveSupportedReasoningEfforts() {
 					if supported == "low" {
 						out["reasoning_effort"] = "low"

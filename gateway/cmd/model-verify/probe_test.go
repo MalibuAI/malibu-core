@@ -339,3 +339,29 @@ func TestPublicModeStripsDetailsAndFullRunFlagsUnregistered(t *testing.T) {
 		t.Fatalf("strict full run must flag live models missing from the registry: %v", rep.UnregisteredLive)
 	}
 }
+
+func TestLowestNonZeroEffortAndNullResponseFormatRejected(t *testing.T) {
+	m := probeTestModel(false, false)
+	m.Capabilities.SupportedReasoningEfforts = []string{"none", "low", "medium", "high"}
+	if got := lowestNonZeroEffort(m); got != "low" {
+		t.Fatalf("lowestNonZeroEffort = %q, want low", got)
+	}
+	m.Capabilities.SupportedReasoningEfforts = []string{"none"}
+	if got := lowestNonZeroEffort(m); got != "none" {
+		t.Fatalf("lowestNonZeroEffort(none-only) = %q, want none", got)
+	}
+
+	// Literal JSON null must fail response_format_json.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []any{map[string]any{"index": 0, "message": map[string]any{"role": "assistant", "content": "null"}, "finish_reason": "stop"}},
+			"usage":   map[string]any{"prompt_tokens": 10, "completion_tokens": 1, "total_tokens": 11},
+		})
+	}))
+	defer srv.Close()
+	base, _ := validateAPIBase(srv.URL + "/v1")
+	p := &prober{cfg: probeConfig{APIBase: base, APIKey: testKey, Timeout: 5 * time.Second, Client: srv.Client()}}
+	if res := p.checkResponseFormat(context.Background(), probeTestModel(false, false)); res.Pass {
+		t.Fatal("checkResponseFormat must reject JSON literal null")
+	}
+}

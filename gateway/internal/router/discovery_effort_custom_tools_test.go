@@ -136,7 +136,7 @@ func TestModelsExposesReasoningEffortsCustomToolsAndCreatedAt(t *testing.T) {
 	}
 
 	gpt := parsed.Data[byID["openai/gpt-6.2-astra"]]
-	if !gpt.Available || !gpt.Capabilities.CustomTools || gpt.Created != 1796000000 || !slices.Equal(gpt.Capabilities.SupportedReasoningEfforts, []string{"none", "low", "medium", "high", "xhigh"}) {
+	if !gpt.Available || gpt.Capabilities.CustomTools || gpt.Created != 1796000000 || !slices.Equal(gpt.Capabilities.SupportedReasoningEfforts, []string{"none", "low", "medium", "high", "xhigh"}) {
 		t.Fatalf("gpt-6.2-astra metadata unexpected: %+v", gpt)
 	}
 
@@ -528,6 +528,7 @@ func TestRoutedCustomToolsPassthroughAndStrictGating(t *testing.T) {
 	defer coordSrv.Close()
 
 	customOff := false
+	customOn := true
 	h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(cfg *config.Config) {
 		testRouterBackendConfig(coordSrv.URL, upstreamSrv.URL)(cfg)
 		cfg.RouterBackend.Models = []config.RouterBackendModelConfig{
@@ -538,6 +539,7 @@ func TestRoutedCustomToolsPassthroughAndStrictGating(t *testing.T) {
 				MaxOutputTokens: 128000,
 				ContextWindow:   400000,
 				Tools:           true,
+				CustomTools:     &customOn,
 				Reasoning:       true,
 				ResponseFormat:  true,
 			},
@@ -1011,5 +1013,31 @@ func TestOpenAICustomToolModelPromotesNoneEffortWithTools(t *testing.T) {
 	}
 	if parsed["reasoning_effort"] != "none" {
 		t.Fatalf("reasoning_effort without tools = %v, want none", parsed["reasoning_effort"])
+	}
+
+	emptyTools := []byte(`{"model":"openai/gpt-6.2-astra","messages":[{"role":"user","content":"hi"}],"reasoning_effort":"none","tools":[]}`)
+	outEmptyTools, err := buildRoutedRequestPayload(emptyTools, chatRequest{Model: modelCfg.ID}, modelCfg, modelCfg.UpstreamID, 256, "ck")
+	if err != nil {
+		t.Fatalf("buildRoutedRequestPayload(emptyTools): %v", err)
+	}
+	parsed = nil
+	if err := json.Unmarshal(outEmptyTools, &parsed); err != nil {
+		t.Fatal(err)
+	}
+	if parsed["reasoning_effort"] != "none" {
+		t.Fatalf("reasoning_effort with empty tools = %v, want none", parsed["reasoning_effort"])
+	}
+
+	upperNone := []byte(`{"model":"openai/gpt-6.2-astra","messages":[{"role":"user","content":"hi"}],"reasoning_effort":" NONE ","tools":[{"type":"function","function":{"name":"ping","parameters":{"type":"object"}}}]}`)
+	outUpperNone, err := buildRoutedRequestPayload(upperNone, chatRequest{Model: modelCfg.ID}, modelCfg, modelCfg.UpstreamID, 256, "ck")
+	if err != nil {
+		t.Fatalf("buildRoutedRequestPayload(upperNone): %v", err)
+	}
+	parsed = nil
+	if err := json.Unmarshal(outUpperNone, &parsed); err != nil {
+		t.Fatal(err)
+	}
+	if parsed["reasoning_effort"] != "low" {
+		t.Fatalf("reasoning_effort with uppercase NONE + tools = %v, want low", parsed["reasoning_effort"])
 	}
 }

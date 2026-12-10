@@ -116,19 +116,29 @@ func TestNormalizeRoutedReasoningEffortAndCapabilities(t *testing.T) {
 
 func TestIsOpenAICustomToolModel(t *testing.T) {
 	for _, id := range []string{"openai/gpt-6.2-astra", "gpt-6.2-astra", "openai/gpt-5-mini", "gpt-5"} {
+		if !IsOpenAIGPT5Or6Model(id) {
+			t.Fatalf("IsOpenAIGPT5Or6Model(%q) = false, want true", id)
+		}
+	}
+	for _, id := range []string{"openai/gpt-5-mini", "gpt-5"} {
 		if !IsOpenAICustomToolModel(id) {
 			t.Fatalf("IsOpenAICustomToolModel(%q) = false, want true", id)
 		}
 	}
-	for _, id := range []string{"openai/gpt-oss-20b", "openai/gpt-oss-120b", "zai-org/glm-5.3-flash", "qwen/qwen-4-35b-a3b-uncensored"} {
+	for _, id := range []string{"openai/gpt-6.2-astra", "gpt-6.2-astra", "openai/gpt-oss-20b", "openai/gpt-oss-120b", "zai-org/glm-5.3-flash", "qwen/qwen-4-35b-a3b-uncensored"} {
 		if IsOpenAICustomToolModel(id) {
 			t.Fatalf("IsOpenAICustomToolModel(%q) = true, want false", id)
 		}
 	}
 	boolFalse := false
-	explicitOff := RouterBackendModelConfig{ID: "openai/gpt-6.2-astra", CustomTools: &boolFalse}
+	explicitOff := RouterBackendModelConfig{ID: "openai/gpt-5", CustomTools: &boolFalse}
 	if explicitOff.EffectiveCustomTools() {
-		t.Fatal("explicit custom_tools:false must override GPT-5/6 default")
+		t.Fatal("explicit custom_tools:false must override GPT-5 default")
+	}
+	boolTrue := true
+	explicitOn := RouterBackendModelConfig{ID: "openai/gpt-6.2-astra", CustomTools: &boolTrue}
+	if !explicitOn.EffectiveCustomTools() {
+		t.Fatal("explicit custom_tools:true must override default")
 	}
 }
 

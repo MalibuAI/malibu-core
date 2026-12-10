@@ -229,13 +229,28 @@ func ImportLockdownKillSwitch(now time.Time) storage.KillSwitchState {
 	return storage.KillSwitchState{AllPublicAPI: true, DemoOnly: true, InstantSignupOff: true, UpdatedAt: now.UTC()}
 }
 
-// ImportLockdownCapacityTier resets the capacity tier to 0. The only
-// automatic path that lifts all_public_api is a de-escalation FROM tier 3
-// (router handleCapacityEvaluate -> setAllPublicPaused(false)); production's
-// tier may be 3, so the imported database starts at 0, from which evaluate
-// never lowers the tier and so never lifts the pause.
-func ImportLockdownCapacityTier(now time.Time) storage.CapacityTier {
-	return storage.CapacityTier{Tier: 0, Signals: "db_import_lockdown", UpdatedAt: now.UTC()}
+// ImportLockdownMaxCapacityTier caps the imported capacity tier. Tiers keep
+// their production meaning (tier >= 1 closes signup, tier >= 2 halves
+// quotas), so the import keeps production's tier, but never above 2: the
+// only automatic path that clears all_public_api is a de-escalation FROM
+// tier 3 (router handleCapacityEvaluate calls setAllPublicPaused(false) only
+// when previous == 3). From 2 or below, evaluate never clears it.
+const ImportLockdownMaxCapacityTier = 2
+
+// ImportLockdownCapacityTier is min(production tier, 2).
+func ImportLockdownCapacityTier(prod storage.CapacityTier, now time.Time) storage.CapacityTier {
+	tier := prod.Tier
+	if tier > ImportLockdownMaxCapacityTier {
+		tier = ImportLockdownMaxCapacityTier
+	}
+	if tier < 0 {
+		tier = 0
+	}
+	signals := prod.Signals
+	if tier != prod.Tier {
+		signals = "db_import_lockdown"
+	}
+	return storage.CapacityTier{Tier: tier, Signals: signals, UpdatedAt: now.UTC()}
 }
 
 // importRecordKey is the runtime_config row that identifies an imported
@@ -249,21 +264,27 @@ type ImportRecord struct {
 	SchemaVersion  int64  `json:"schema_version"`
 	PlaintextBytes uint64 `json:"plaintext_bytes"`
 	ImportedAt     string `json:"imported_at"`
+	// OriginalCapacityTier is production's tier in the snapshot;
+	// CapacityTier is what the import installed (min(original, 2)).
+	// LockDownImportedDB fills both.
+	OriginalCapacityTier int `json:"original_capacity_tier"`
+	CapacityTier         int `json:"capacity_tier"`
 }
 
 // LockDownImportedDB opens path the way the gateway does (Open, which runs
 // Migrate) and, through the store's own writers, sets
 // ImportLockdownKillSwitch (SetKillSwitch), ImportLockdownCapacityTier
-// (SetCapacityTier) and the import record. It reads all three back,
-// checkpoints the WAL and closes. It fails if a -wal or -shm survives the
-// close, because the caller installs the main file alone.
-func LockDownImportedDB(ctx context.Context, path string, now time.Time, record ImportRecord) (storage.KillSwitchState, error) {
+// (SetCapacityTier) and the import record (with the tiers filled in). It
+// reads all three back, checkpoints the WAL and closes, and returns the
+// record as written. It fails if a -wal or -shm survives the close, because
+// the caller installs the main file alone.
+func LockDownImportedDB(ctx context.Context, path string, now time.Time, record ImportRecord) (ImportRecord, error) {
 	if record.SHA256 == "" {
-		return storage.KillSwitchState{}, errors.New("import record needs a sha256")
+		return ImportRecord{}, errors.New("import record needs a sha256")
 	}
 	store, err := Open(ctx, path)
 	if err != nil {
-		return storage.KillSwitchState{}, fmt.Errorf("open imported database: %w", err)
+		return ImportRecord{}, fmt.Errorf("open imported database: %w", err)
 	}
 	closed := false
 	defer func() {
@@ -272,52 +293,59 @@ func LockDownImportedDB(ctx context.Context, path string, now time.Time, record 
 		}
 	}()
 	if err := store.SetKillSwitch(ctx, ImportLockdownKillSwitch(now)); err != nil {
-		return storage.KillSwitchState{}, fmt.Errorf("write kill switch: %w", err)
+		return ImportRecord{}, fmt.Errorf("write kill switch: %w", err)
 	}
-	if err := store.SetCapacityTier(ctx, ImportLockdownCapacityTier(now)); err != nil {
-		return storage.KillSwitchState{}, fmt.Errorf("reset capacity tier: %w", err)
+	prodTier, err := store.GetCapacityTier(ctx)
+	if err != nil {
+		return ImportRecord{}, fmt.Errorf("read capacity tier: %w", err)
 	}
+	installTier := ImportLockdownCapacityTier(prodTier, now)
+	if err := store.SetCapacityTier(ctx, installTier); err != nil {
+		return ImportRecord{}, fmt.Errorf("cap capacity tier: %w", err)
+	}
+	record.OriginalCapacityTier = prodTier.Tier
+	record.CapacityTier = installTier.Tier
 	value, err := json.Marshal(record)
 	if err != nil {
-		return storage.KillSwitchState{}, err
+		return ImportRecord{}, err
 	}
 	if _, err := store.db.ExecContext(ctx, `
 		INSERT INTO runtime_config(key, value, updated_at) VALUES(?, ?, ?)
 		ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
 		importRecordKey, string(value), encodeTime(now.UTC())); err != nil {
-		return storage.KillSwitchState{}, fmt.Errorf("write import record: %w", err)
+		return ImportRecord{}, fmt.Errorf("write import record: %w", err)
 	}
 
 	got, err := store.GetKillSwitch(ctx)
 	if err != nil {
-		return storage.KillSwitchState{}, fmt.Errorf("read back kill switch: %w", err)
+		return ImportRecord{}, fmt.Errorf("read back kill switch: %w", err)
 	}
 	if !got.AllPublicAPI || !got.DemoOnly || !got.InstantSignupOff || got.UpdatedAt.IsZero() {
-		return storage.KillSwitchState{}, errors.New("kill switch read back does not match the lockdown state")
+		return ImportRecord{}, errors.New("kill switch read back does not match the lockdown state")
 	}
 	tier, err := store.GetCapacityTier(ctx)
-	if err != nil || tier.Tier != 0 {
-		return storage.KillSwitchState{}, fmt.Errorf("capacity tier read back is not 0 (err=%v)", err)
+	if err != nil || tier.Tier != installTier.Tier || tier.Tier > ImportLockdownMaxCapacityTier {
+		return ImportRecord{}, fmt.Errorf("capacity tier read back does not match the lockdown tier (err=%v)", err)
 	}
 	back, found, err := readImportRecord(ctx, store.db)
 	if err != nil || !found || back != record {
-		return storage.KillSwitchState{}, fmt.Errorf("import record read back does not match (err=%v)", err)
+		return ImportRecord{}, fmt.Errorf("import record read back does not match (err=%v)", err)
 	}
 	if _, err := store.db.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
-		return storage.KillSwitchState{}, fmt.Errorf("checkpoint imported database: %w", err)
+		return ImportRecord{}, fmt.Errorf("checkpoint imported database: %w", err)
 	}
 	closed = true
 	if err := store.Close(); err != nil {
-		return storage.KillSwitchState{}, fmt.Errorf("close imported database: %w", err)
+		return ImportRecord{}, fmt.Errorf("close imported database: %w", err)
 	}
 	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
 		if _, err := os.Lstat(path + suffix); err == nil {
-			return storage.KillSwitchState{}, fmt.Errorf("imported database left a %s file after close", suffix)
+			return ImportRecord{}, fmt.Errorf("imported database left a %s file after close", suffix)
 		} else if !os.IsNotExist(err) {
-			return storage.KillSwitchState{}, err
+			return ImportRecord{}, err
 		}
 	}
-	return got, nil
+	return record, nil
 }
 
 func readImportRecord(ctx context.Context, q interface {

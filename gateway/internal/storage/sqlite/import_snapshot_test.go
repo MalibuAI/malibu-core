@@ -130,12 +130,13 @@ func TestLockdownImportedDB(t *testing.T) {
 		t.Fatal("empty import record accepted")
 	}
 	rec := ImportRecord{SHA256: strings.Repeat("cd", 32), SchemaVersion: 19, PlaintextBytes: 4096, ImportedAt: "2026-12-11T00:00:00Z"}
-	state, err := LockDownImportedDB(ctx, path, time.Now(), rec)
+	written, err := LockDownImportedDB(ctx, path, time.Now(), rec)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !state.AllPublicAPI || !state.DemoOnly || !state.InstantSignupOff || state.UpdatedAt.IsZero() {
-		t.Fatalf("state = %+v", state)
+	rec.OriginalCapacityTier, rec.CapacityTier = 3, 2
+	if written != rec {
+		t.Fatalf("written record = %+v, want %+v", written, rec)
 	}
 	for _, side := range []string{"-wal", "-shm", "-journal"} {
 		if _, err := os.Stat(path + side); err == nil {
@@ -151,9 +152,9 @@ func TestLockdownImportedDB(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store.Close()
-	tier, err := store.GetCapacityTier(ctx)
-	if err != nil || tier.Tier != 0 {
-		t.Fatalf("tier = %+v err=%v", tier, err)
+	ks, err := store.GetKillSwitch(ctx)
+	if err != nil || !ks.AllPublicAPI || !ks.DemoOnly || !ks.InstantSignupOff || ks.UpdatedAt.IsZero() {
+		t.Fatalf("kill switch = %+v err=%v", ks, err)
 	}
 
 	// A database that was never imported has no record.
@@ -162,5 +163,45 @@ func TestLockdownImportedDB(t *testing.T) {
 	s2.Close()
 	if _, found, err := ReadImportRecord(ctx, plain); err != nil || found {
 		t.Fatalf("plain database: found=%v err=%v", found, err)
+	}
+}
+
+// Production's capacity policy survives the import, capped at 2: tier >= 1
+// still closes signup and tier >= 2 still halves quotas, while a tier-3
+// de-escalation (the automatic all_public_api lift) cannot happen.
+func TestLockdownCapacityTierKeepsPolicyCappedAt2(t *testing.T) {
+	ctx := context.Background()
+	for _, prod := range []int{0, 1, 2, 3} {
+		path := filepath.Join(t.TempDir(), "g.db")
+		store, err := Open(ctx, path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if prod > 0 {
+			if err := store.SetCapacityTier(ctx, storage.CapacityTier{Tier: prod, Signals: "monthly_cost", UpdatedAt: time.Now().Add(-time.Hour)}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		store.Close()
+		rec, err := LockDownImportedDB(ctx, path, time.Now(), ImportRecord{SHA256: strings.Repeat("ef", 32)})
+		if err != nil {
+			t.Fatalf("prod tier %d: %v", prod, err)
+		}
+		want := prod
+		if want > 2 {
+			want = 2
+		}
+		if rec.OriginalCapacityTier != prod || rec.CapacityTier != want {
+			t.Fatalf("prod tier %d: record = %+v", prod, rec)
+		}
+		store, err = Open(ctx, path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tier, err := store.GetCapacityTier(ctx)
+		store.Close()
+		if err != nil || tier.Tier != want {
+			t.Fatalf("prod tier %d: installed tier %+v err=%v", prod, tier, err)
+		}
 	}
 }

@@ -113,9 +113,14 @@ separately from any rehearsal.
   sha.
 - The plaintext snapshot lives in a 0700 `malibu-db-export-*` directory
   inside `-export-tmp`, which defaults to the source database's own
-  directory (as private as the database, and on the same disk). A shared
-  temp directory (the system temp dir, `/tmp`, `/var/tmp`, `/dev/shm`) or
-  any world-writable directory is refused. The snapshot is removed on every
+  directory (as private as the database, and on the same disk). That
+  directory must be owned by the exporting user and not group- or
+  world-writable; a shared temp directory (the system temp dir, `/tmp`,
+  `/var/tmp`, `/dev/shm`) is always refused. When the operator runs the
+  export as a different user than the one owning the data directory, pass
+  `-export-tmp` with a private directory that user owns. Before copying,
+  the export requires free space there for the database plus its `-wal`
+  plus 10%. The snapshot is removed on every
   exit path, including Ctrl-C, SIGTERM and SIGHUP (a dropped session).
   SIGKILL, SIGQUIT, an out-of-memory kill, a power loss or a host crash can
   leave it behind; after any of these, delete the `malibu-db-export-*`
@@ -134,11 +139,15 @@ separately from any rehearsal.
 
    All three or none: a partial set fails the import step and the gateway
    does not start. The import must be measured: with the three values set,
-   `DB_IMPORT_EVENT_SOCKET` (the guest-agent socket, set by the compose
-   file, not by the operator) must be set too, or the step fails.
-2. The gateway data volume must be new and empty. The import refuses a
-   volume that holds anything except `lost+found` (after removing its own
-   leftovers, below): a settlement journal, lock files, `-wal`/`-shm` files
+   `DB_IMPORT_EVENT_SOCKET` (the guest-agent socket) must be set too, or
+   the step fails. Its value must come from the compose file as a literal,
+   so it is part of the measured compose; it must never be set through the
+   encrypted env, which is not measured.
+2. The gateway data volume must be new and empty, and its filesystem must
+   support hard links (install uses link(2); the step probes this before
+   downloading anything and fails with a clear message otherwise). The
+   import refuses a volume that holds anything except `lost+found` (after
+   removing its own leftovers, below): a settlement journal, lock files, `-wal`/`-shm` files
    or any other entry stop it. If `gateway.db` already exists it never
    imports over it; it exits 0 only if that database itself carries this
    import's sha256 (see "Import identity").
@@ -190,31 +199,38 @@ own temp files and that marker first, whatever the env says.
 ## Measurement on every boot
 
 RTMR3 starts empty on every boot. So on every boot where `gateway.db`
-exists, carries an import record, and `DB_IMPORT_EVENT_SOCKET` is set, the
-step emits `malibu-db-import` again with the recorded sha256. If that
-emission fails, the step fails and the gateway does not start (fail
-closed). A normal deploy that never imported needs no socket: with no import
-env and no socket the step emits nothing.
+exists and carries an import record, the step emits `malibu-db-import`
+again with the recorded sha256. If `DB_IMPORT_EVENT_SOCKET` is not set, or
+the emission fails, the step fails and the gateway does not start ("imported
+database requires the measurement socket"; fail closed). A database without
+an import record needs no socket, and nothing is emitted for it even when
+the socket is set.
 
 ## Verifying
 
 - The import step's log ends with `import-db: imported` (later boots:
   `already-imported` with the env still set, `existing-database` without).
 - The kill switch reports all public APIs blocked, demo-only on and instant
-  signup off; the capacity tier is 0.
+  signup off.
+- The capacity tier is production's tier capped at 2: 0, 1 or 2 stay as
+  they were, 3 becomes 2. The import record (`original_capacity_tier`,
+  `capacity_tier`) shows both.
 - The CVM event log has a runtime event `malibu-db-import` whose payload is
   the 32-byte sha256 (shown as the same 64 hex characters as
   `DB_IMPORT_SHA256`), and replaying the event log reproduces RTMR3 in the
-  quote. If the first import was interrupted and rerun in the same boot, the
-  same event can appear more than once with the same payload; that is
-  expected. Any other payload means a different database was imported.
+  quote. The same event can appear more than once in one boot with the same
+  payload (a rerun after an interrupted import, a retried emission, or a
+  reply lost after the agent extended RTMR3), on any boot. A verifier must
+  accept N >= 1 identical `malibu-db-import` events; any event with a
+  different payload means a different database was imported.
 - `.db-import.json` shows the same sha256. It holds no URL and no key.
 
 ## After the import: clear the env
 
 1. Remove `DB_IMPORT_URL`, `DB_IMPORT_KEY` and `DB_IMPORT_SHA256` from the
-   CVM's encrypted env and redeploy. Keep `DB_IMPORT_EVENT_SOCKET` set by
-   the compose file so every boot re-measures the import. (Leaving the
+   CVM's encrypted env and redeploy. `DB_IMPORT_EVENT_SOCKET` stays set by
+   the compose file: every boot re-measures the import, and an imported
+   database refuses to boot without it. (Leaving the
    three set is also safe: the database's own record matches and the step
    exits 0 without downloading, but the key should not outlive its use.)
 2. Delete the ciphertext object.
@@ -228,7 +244,16 @@ the gateway starts. So the lockdown pass writes, through the store's own
 
 - `all_public_api` blocked, `demo_only` on, `instant_signup_off` on,
   `updated_at` = the import time;
-- capacity tier 0.
+- capacity tier = min(production tier, 2).
+
+Keeping production's tier keeps its capacity policy (tier 1 or higher
+closes signup, tier 2 or higher halves quotas). Capping it at 2 removes the
+one automatic lift: `/admin/capacity-tier/evaluate` clears `all_public_api`
+only when it de-escalates FROM tier 3; de-escalating from 2 or 1 never does.
+Cutover implication: the staging gateway starts with production's capacity
+restrictions (at most tier 2). Lifting the kill switch at cutover does not
+lower the tier; the operator decides separately whether to let evaluate
+de-escalate it or to keep it.
 
 After that, exactly these authenticated admin actions (operator bearer key)
 can lift any part of the lockdown:
@@ -241,7 +266,7 @@ can lift any part of the lockdown:
    `POST /admin/capacity-tier/evaluate` once no signal fires and the tier
    cooldown has passed. That de-escalation from tier 3 clears
    `all_public_api` only; `demo_only` and `instant_signup_off` stay on.
-   Resetting the tier to 0 removes the case where production's own tier 3
+   Capping the tier at 2 removes the case where production's own tier 3
    would let a single evaluate call lift it, but the two-step sequence
    above stays possible. Do not send capacity signals to the staging
    gateway before cutover.
@@ -262,7 +287,7 @@ follow-up enforces this), and a read error then falls back to locked.
 | the event, before the marker | temp files only, one event in RTMR3 | imports again, emits a second identical event |
 | the marker, before install | marker + temp file, no `gateway.db` | removes both (with or without env), imports again if the env is still set |
 | link, before unlink | `gateway.db` + a second name for it | keeps `gateway.db` (it carries its record), removes the temp name |
-| install | `gateway.db` (+ marker) | the record matches: exits 0, re-emits the event |
+| install | `gateway.db` (+ marker) | the record matches: exits 0, re-emits the event (fails without the socket) |
 
 The event is emitted before install, so a failed emission never leaves an
 unmeasured `gateway.db` in place. If the env is cleared after a crash, the

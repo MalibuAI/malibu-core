@@ -15,6 +15,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"syscall"
 
 	"github.com/augstar/macprovider-gateway/internal/storage/sqlite"
 )
@@ -52,6 +53,9 @@ func Export(ctx context.Context, src, out, tmpDir string) (ExportResult, error) 
 		tmpDir = filepath.Dir(absSrc)
 	}
 	if err := CheckExportTmpDir(tmpDir); err != nil {
+		return ExportResult{}, err
+	}
+	if err := checkExportSpace(absSrc, tmpDir); err != nil {
 		return ExportResult{}, err
 	}
 	work, err := os.MkdirTemp(tmpDir, "malibu-db-export-")
@@ -180,8 +184,36 @@ func CheckExportTmpDir(dir string) error {
 			return fmt.Errorf("export: refusing shared temp directory %s for the plaintext snapshot; use -export-tmp with a private directory", dir)
 		}
 	}
-	if info.Mode().Perm()&0o002 != 0 {
-		return fmt.Errorf("export: refusing world-writable temp directory %s for the plaintext snapshot", dir)
+	if info.Mode().Perm()&0o022 != 0 {
+		return fmt.Errorf("export: refusing group- or world-writable temp directory %s for the plaintext snapshot", dir)
+	}
+	if st, ok := info.Sys().(*syscall.Stat_t); ok && int(st.Uid) != os.Geteuid() {
+		return fmt.Errorf("export: temp directory %s is not owned by the exporting user; use -export-tmp with a private directory you own", dir)
+	}
+	return nil
+}
+
+// exportFreeBytes is the free-space probe; tests replace it.
+var exportFreeBytes = freeDiskBytes
+
+// checkExportSpace requires room in tmpDir for a copy of the source and its
+// WAL (VACUUM INTO writes at most that much) plus 10%.
+func checkExportSpace(src, tmpDir string) error {
+	info, err := os.Stat(src)
+	if err != nil {
+		return fmt.Errorf("export: source: %w", err)
+	}
+	need := uint64(info.Size())
+	if wal, err := os.Stat(src + "-wal"); err == nil {
+		need += uint64(wal.Size())
+	}
+	need += need / 10
+	free, err := exportFreeBytes(tmpDir)
+	if err != nil {
+		return fmt.Errorf("export: check free disk space: %w", err)
+	}
+	if free < need {
+		return fmt.Errorf("export: not enough free disk space in the temp directory: need %d bytes, have %d", need, free)
 	}
 	return nil
 }

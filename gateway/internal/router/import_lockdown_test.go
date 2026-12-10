@@ -37,7 +37,7 @@ func TestImportLockdownOverridesOpenConfig(t *testing.T) {
 	if err := seed.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := sqlite.LockDownImportedDB(ctx, path, time.Now(), sqlite.ImportRecord{SHA256: strings.Repeat("ab", 32)}); err != nil {
+	if _, err := sqlite.LockDownImportedDB(ctx, path, time.Now().Add(-30*24*time.Hour), sqlite.ImportRecord{SHA256: strings.Repeat("ab", 32)}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -58,12 +58,13 @@ func TestImportLockdownOverridesOpenConfig(t *testing.T) {
 	}
 
 	// The automatic lift path (tier-3 de-escalation) is neutralised: the
-	// import reset the tier to 0, so evaluate does not lift the pause.
+	// import capped production's tier 3 at 2, and evaluate de-escalating
+	// from 2 (cooldown long passed, no signal firing) does not lift it.
 	req := httptest.NewRequest(http.MethodPost, "/admin/capacity-tier/evaluate", nil)
 	req.Header.Set("Authorization", "Bearer operator-key")
 	rec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"previous_tier":0`) {
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"new_tier":1,"previous_tier":2`) {
 		t.Fatalf("evaluate status=%d body=%s", rec.Code, rec.Body.String())
 	}
 	srv.mu.Lock()

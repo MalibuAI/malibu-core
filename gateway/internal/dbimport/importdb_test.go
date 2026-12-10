@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -291,9 +292,10 @@ func TestExportImportEndToEnd(t *testing.T) {
 	if len(emitter.events) != 3 {
 		t.Fatalf("cleared env with socket did not re-emit: %d", len(emitter.events))
 	}
-	// Env cleared, no socket (a normal deploy): restart, nothing emitted.
-	if outcome, err := runImport(t, dbPath, Env{}, nil, nil); err != nil || outcome != OutcomeRestart {
-		t.Fatalf("cleared env, no socket: %v %v", outcome, err)
+	// Env cleared and no socket: an imported database must not boot
+	// unmeasured.
+	if _, err := runImport(t, dbPath, Env{}, nil, nil); err == nil || !strings.Contains(err.Error(), "imported database requires the measurement socket") {
+		t.Fatalf("imported database booted without the socket: %v", err)
 	}
 	// A failing re-emission fails closed.
 	if _, err := runImport(t, dbPath, Env{}, nil, &fakeEmitter{err: errors.New("agent down")}); err == nil {
@@ -352,6 +354,14 @@ func TestImportDecisionRule(t *testing.T) {
 		os.WriteFile(dbPath, []byte("not a database at all, long enough to be read as a header....................................................."), 0o600)
 		if _, err := runImport(t, dbPath, full, f.srv, nil); err == nil {
 			t.Fatal("garbage database accepted")
+		}
+	})
+	t.Run("socket set, non-imported database", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "gateway.db")
+		newEmptyGatewayDB(t, dbPath)
+		em := &fakeEmitter{}
+		if out, err := runImport(t, dbPath, Env{}, nil, em); err != nil || out != OutcomeRestart || len(em.events) != 0 {
+			t.Fatalf("%v %v events=%d", out, err, len(em.events))
 		}
 	})
 	t.Run("measurement required", func(t *testing.T) {
@@ -1035,6 +1045,23 @@ func TestExportTmpDir(t *testing.T) {
 	if _, err := Export(context.Background(), src, filepath.Join(t.TempDir(), "b.enc"), ww); err == nil || !strings.Contains(err.Error(), "world-writable") {
 		t.Fatalf("world-writable dir accepted: %v", err)
 	}
+	gw := filepath.Join(t.TempDir(), "gw")
+	os.Mkdir(gw, 0o770)
+	os.Chmod(gw, 0o770)
+	if _, err := Export(context.Background(), src, filepath.Join(t.TempDir(), "g.enc"), gw); err == nil || !strings.Contains(err.Error(), "group- or world-writable") {
+		t.Fatalf("group-writable dir accepted: %v", err)
+	}
+	// Not enough free space: refused before VACUUM INTO writes anything.
+	exportFreeBytes = func(string) (uint64, error) { return 1, nil }
+	small := t.TempDir()
+	_, err := Export(context.Background(), src, filepath.Join(t.TempDir(), "s.enc"), small)
+	exportFreeBytes = freeDiskBytes
+	if err == nil || !strings.Contains(err.Error(), "not enough free disk space") {
+		t.Fatalf("free-space check: %v", err)
+	}
+	if names := dirNames(t, small); len(names) != 0 {
+		t.Fatalf("free-space refusal left files: %v", names)
+	}
 	// Default: the source's own directory, cleaned afterwards.
 	if _, err := Export(context.Background(), src, filepath.Join(t.TempDir(), "c.enc"), ""); err != nil {
 		t.Fatal(err)
@@ -1043,5 +1070,65 @@ func TestExportTmpDir(t *testing.T) {
 		if strings.HasPrefix(name, "malibu-db-export-") {
 			t.Fatalf("plaintext dir left next to the source: %s", name)
 		}
+	}
+}
+
+func TestLinkErrorMapping(t *testing.T) {
+	for _, errno := range []syscall.Errno{syscall.EPERM, syscall.ENOTSUP, syscall.EOPNOTSUPP, syscall.EXDEV} {
+		err := linkError(&os.LinkError{Op: "link", Old: "a", New: "b", Err: errno})
+		if !strings.Contains(err.Error(), "does not support hard links") {
+			t.Fatalf("%v: %v", errno, err)
+		}
+	}
+	if err := linkError(&os.LinkError{Op: "link", Old: "a", New: "b", Err: syscall.ENOSPC}); strings.Contains(err.Error(), "does not support") {
+		t.Fatalf("ENOSPC mapped to no-hard-links: %v", err)
+	}
+	// The probe leaves nothing behind on a filesystem that supports links.
+	dir := t.TempDir()
+	if err := probeHardLinks(dir); err != nil {
+		t.Fatal(err)
+	}
+	assertOnlyEntries(t, dir)
+}
+
+// The production path: the emitter is built from DB_IMPORT_EVENT_SOCKET by
+// Import itself (no test seam), against a fake guest agent on a unix socket.
+func TestImportUsesEventSocketFromEnv(t *testing.T) {
+	sock := filepath.Join(shortTempDir(t), "d.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var payloads []string
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]string
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		if r.URL.Path == "/EmitEvent" && body["event"] == ImportEventName {
+			payloads = append(payloads, body["payload"])
+		}
+		mu.Unlock()
+		_, _ = w.Write([]byte(`{}`))
+	})}
+	go srv.Serve(ln)
+	t.Cleanup(func() { _ = srv.Close() })
+
+	f := exportFixture(t, newSourceDB(t, nil))
+	dbPath := filepath.Join(t.TempDir(), "data", "gateway.db")
+	env := f.env()
+	env.EventSocket = sock
+	opts := Options{DBPath: dbPath, Env: env, downloader: testDownloader(f.srv, 0, 30*time.Second)}
+	if out, err := Import(context.Background(), opts); err != nil || out != OutcomeImported {
+		t.Fatalf("import: %v %v", out, err)
+	}
+	// Next boot, env cleared, socket still set: re-emitted.
+	if out, err := Import(context.Background(), Options{DBPath: dbPath, Env: Env{EventSocket: sock}}); err != nil || out != OutcomeRestart {
+		t.Fatalf("reboot: %v %v", out, err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(payloads) != 2 || payloads[0] != f.sha || payloads[1] != f.sha {
+		t.Fatalf("guest agent saw %v, want the sha twice", payloads)
 	}
 }

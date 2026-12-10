@@ -148,10 +148,11 @@ func (o *Options) logf(format string, args ...any) {
 // gateway.db (sqlite.ReadImportRecord), never from the marker file.
 //
 // Re-measurement: RTMR3 starts empty on every boot. So on every run where
-// gateway.db exists, carries an import record, and an event socket is
-// configured, the import event is emitted again with the recorded sha; a
-// failed emission fails the run (closed). With no socket configured (a
-// normal, non-import deploy) and no import env, nothing is emitted.
+// gateway.db exists and carries an import record, the import event is
+// emitted again with the recorded sha. No socket configured, or a failed
+// emission, fails the run (closed). A database without a record (a normal,
+// non-import deploy) needs no socket, and nothing is emitted for it even
+// when one is configured.
 func Import(ctx context.Context, opts Options) (Outcome, error) {
 	if strings.TrimSpace(opts.DBPath) == "" {
 		return "", errors.New("storage.db_path is not set")
@@ -188,15 +189,18 @@ func Import(ctx context.Context, opts Options) (Outcome, error) {
 		if err := removeTempFiles(dir); err != nil {
 			return "", err
 		}
-		if !env.allSet() && emitter == nil {
-			return OutcomeRestart, nil
-		}
+		// Always read the record: an imported database must be measured
+		// on every boot, so it must never start silently without the
+		// socket.
 		record, found, err := sqlite.ReadImportRecord(ctx, dbPath)
 		if err != nil {
 			return "", fmt.Errorf("read import record: %w", err)
 		}
 		if env.allSet() && (!found || record.SHA256 != cfg.shaHex) {
 			return "", errors.New("volume already has a database; refusing to import over it (it does not carry this import's sha256)")
+		}
+		if found && emitter == nil {
+			return "", fmt.Errorf("imported database requires the measurement socket: set %s", EnvEventSocket)
 		}
 		if found && emitter != nil {
 			if err := emitImportEvent(ctx, emitter, record.SHA256); err != nil {
@@ -291,7 +295,41 @@ func prepareEmptyDir(dir string) error {
 		return fmt.Errorf("database directory is not empty (%d unexpected entr%s, e.g. %q); refusing to import",
 			len(foreign), map[bool]string{true: "y", false: "ies"}[len(foreign) == 1], foreign[0])
 	}
-	return nil
+	return probeHardLinks(dir)
+}
+
+// probeHardLinks proves dir supports link(2), which install relies on to
+// never replace an existing gateway.db, before any download or event. The
+// probe names use the temp prefix, so a crash mid-probe leaves only names
+// the next run removes.
+func probeHardLinks(dir string) error {
+	suffix, err := randomSuffix()
+	if err != nil {
+		return err
+	}
+	probe := filepath.Join(dir, tempPrefix+"probe-"+suffix)
+	linked := probe + "-link"
+	f, err := os.OpenFile(probe, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return fmt.Errorf("database directory is not writable: %w", err)
+	}
+	_ = f.Close()
+	defer os.Remove(probe)
+	if err := os.Link(probe, linked); err != nil {
+		return linkError(err)
+	}
+	return os.Remove(linked)
+}
+
+// linkError explains a link(2) failure that means "this filesystem cannot
+// hard-link".
+func linkError(err error) error {
+	for _, errno := range []syscall.Errno{syscall.EPERM, syscall.ENOTSUP, syscall.EOPNOTSUPP, syscall.EXDEV, syscall.EMLINK} {
+		if errors.Is(err, errno) {
+			return fmt.Errorf("the database volume does not support hard links (%v); the import installs gateway.db with link(2) so it can never replace an existing file, so the volume must support hard links", errno)
+		}
+	}
+	return fmt.Errorf("hard-link probe failed: %w", err)
 }
 
 func removeTempFiles(dir string) error {
@@ -441,13 +479,14 @@ func importInto(ctx context.Context, opts *Options, dir, dbPath string, cfg vali
 		PlaintextBytes: header.PlaintextBytes,
 		ImportedAt:     importedAt.Format(time.RFC3339),
 	}
-	if _, err := sqlite.LockDownImportedDB(ctx, tmpPath, importedAt, record); err != nil {
+	record, err = sqlite.LockDownImportedDB(ctx, tmpPath, importedAt, record)
+	if err != nil {
 		return fmt.Errorf("staging lockdown: %w", err)
 	}
 	if err := syncFile(tmpPath); err != nil {
 		return err
 	}
-	opts.logf("locked: all_public_api, demo_only, instant_signup_off; capacity tier 0")
+	opts.logf("locked: all_public_api, demo_only, instant_signup_off; capacity tier %d (production %d)", record.CapacityTier, record.OriginalCapacityTier)
 
 	if err := emitImportEvent(ctx, opts.emitter, cfg.shaHex); err != nil {
 		return err

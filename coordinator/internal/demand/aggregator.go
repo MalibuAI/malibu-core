@@ -1,0 +1,626 @@
+// Package demand implements the anti-gamed live buyer demand and
+// supply-deficit aggregator for demand-rank.json.
+//
+// It consumes settled, deduplicated paid demand events, enforces owner-cluster
+// self-dealing exclusion, per-principal whale caps, k-anonymity floors, and
+// multi-day EMA + step-delta + min_dwell_hours hysteresis smoothing, and emits
+// a deterministic Feed matching the coordinator's demand-rank.json schema.
+package demand
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"regexp"
+	"sort"
+	"strings"
+	"time"
+)
+
+const (
+	// PolicyVersion is the normative autotune policy version emitted in demand-rank.json.
+	PolicyVersion = "autotune-policy-v1"
+	// SourceID is the demand-rank.json source identifier accepted by coordinator's autotune_feeds.go.
+	SourceID = "macprovider_buyer_supply_deficit_v1"
+	// ColdStartFloor is the locked SPEC-023 cold-start floor.
+	ColdStartFloor = 0.15
+	// DiversificationBand is the locked SPEC-023 diversification band.
+	DiversificationBand = 0.85
+
+	// MaxMinDwellHours is the upper bound enforced by validateDemandRankFeed.
+	MaxMinDwellHours = 720
+	// MinSupplyDeficitMultiplier is the lower bound enforced by validateDemandRankFeed.
+	MinSupplyDeficitMultiplier = 0.5
+	// MaxSupplyDeficitMultiplier is the upper bound enforced by validateDemandRankFeed.
+	MaxSupplyDeficitMultiplier = 2.0
+
+	// DefaultWindowDuration bounds the lookback window for demand events.
+	DefaultWindowDuration = 7 * 24 * time.Hour
+	// DefaultKAnonymityMin is the minimum number of distinct paid owner-clusters
+	// above MinPrincipalSpendUSD required before lifting demand_weight above ColdStartFloor
+	// or supply_deficit_multiplier above 1.0.
+	DefaultKAnonymityMin = 5
+	// DefaultMinPrincipalSpendUSD is the minimum settled USD spend for a principal
+	// to count toward k-anonymity.
+	DefaultMinPrincipalSpendUSD = 0.10
+	// DefaultMaxPrincipalShare is the maximum fraction (15%) of a model's capped
+	// demand that any single buyer/owner-cluster may contribute.
+	DefaultMaxPrincipalShare = 0.15
+	// DefaultEMAHalfLifeHours is the multi-day EMA half-life (72h = 3 days).
+	DefaultEMAHalfLifeHours = 72.0
+	// DefaultMaxWeightStepDelta caps per-refresh demand_weight change.
+	DefaultMaxWeightStepDelta = 0.10
+	// DefaultMaxMultiplierStepDelta caps per-refresh supply_deficit_multiplier change.
+	DefaultMaxMultiplierStepDelta = 0.20
+	// DefaultMinDwellHours is the default hysteresis dwell window.
+	DefaultMinDwellHours = 24
+	// DefaultHysteresisDeadband prevents rank churn from tiny score differences
+	// during the min_dwell_hours window.
+	DefaultHysteresisDeadband = 0.02
+)
+
+var modelKeyPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._/-]{0,127}$`)
+
+// Params configures the anti-gaming and smoothing bounds of the aggregator.
+type Params struct {
+	WindowDuration         time.Duration
+	KAnonymityMin          int
+	MinPrincipalSpendUSD   float64
+	MaxPrincipalShare      float64
+	EMAHalfLifeHours       float64
+	MaxWeightStepDelta     float64
+	MaxMultiplierStepDelta float64
+	MinDwellHours          int
+	HysteresisDeadband     float64
+	FeedTTL                time.Duration
+}
+
+// DefaultParams returns production-safe anti-gaming defaults.
+func DefaultParams() Params {
+	return Params{
+		WindowDuration:         DefaultWindowDuration,
+		KAnonymityMin:          DefaultKAnonymityMin,
+		MinPrincipalSpendUSD:   DefaultMinPrincipalSpendUSD,
+		MaxPrincipalShare:      DefaultMaxPrincipalShare,
+		EMAHalfLifeHours:       DefaultEMAHalfLifeHours,
+		MaxWeightStepDelta:     DefaultMaxWeightStepDelta,
+		MaxMultiplierStepDelta: DefaultMaxMultiplierStepDelta,
+		MinDwellHours:          DefaultMinDwellHours,
+		HysteresisDeadband:     DefaultHysteresisDeadband,
+		FeedTTL:                24 * time.Hour,
+	}
+}
+
+// Validate enforces strong anti-gaming bounds on Params.
+func (p Params) Validate() error {
+	if p.WindowDuration <= 0 || p.WindowDuration > 30*24*time.Hour {
+		return errors.New("demand: window_duration must be in (0, 720h]")
+	}
+	if p.KAnonymityMin < 3 {
+		return errors.New("demand: k_anonymity_min must be >= 3")
+	}
+	if !isFiniteNonNeg(p.MinPrincipalSpendUSD) || p.MinPrincipalSpendUSD <= 0 {
+		return errors.New("demand: min_principal_spend_usd must be finite and > 0")
+	}
+	if !isFiniteNonNeg(p.MaxPrincipalShare) || p.MaxPrincipalShare <= 0 || p.MaxPrincipalShare > 0.50 {
+		return errors.New("demand: max_principal_share must be finite and in (0, 0.50]")
+	}
+	if !isFiniteNonNeg(p.EMAHalfLifeHours) || p.EMAHalfLifeHours <= 0 {
+		return errors.New("demand: ema_half_life_hours must be finite and > 0")
+	}
+	if !isFiniteNonNeg(p.MaxWeightStepDelta) || p.MaxWeightStepDelta <= 0 || p.MaxWeightStepDelta > 1.0 {
+		return errors.New("demand: max_weight_step_delta must be finite and in (0, 1.0]")
+	}
+	if !isFiniteNonNeg(p.MaxMultiplierStepDelta) || p.MaxMultiplierStepDelta <= 0 || p.MaxMultiplierStepDelta > 1.5 {
+		return errors.New("demand: max_multiplier_step_delta must be finite and in (0, 1.5]")
+	}
+	if p.MinDwellHours < 0 || p.MinDwellHours > MaxMinDwellHours {
+		return fmt.Errorf("demand: min_dwell_hours must be in [0, %d]", MaxMinDwellHours)
+	}
+	if !isFiniteNonNeg(p.HysteresisDeadband) || p.HysteresisDeadband > 0.5 {
+		return errors.New("demand: hysteresis_deadband must be finite and in [0, 0.5]")
+	}
+	if p.FeedTTL <= 0 {
+		return errors.New("demand: feed_ttl must be > 0")
+	}
+	return nil
+}
+
+// SignalEvent represents a single request/settlement telemetry event.
+type SignalEvent struct {
+	RequestID              string
+	Timestamp              time.Time
+	BuyerHash              string
+	OwnerClusterID         string
+	ProviderOwnerClusterID string
+	TrafficClass           string
+	RequestedModel         string
+	TerminalResult         string
+	FailureReason          string
+	Settled                bool
+	SettledUSD             float64
+	OwnerSelfTest          bool
+	SelfDealing            bool
+}
+
+// ModelSpec describes a catalog model's supply target and current ready supply.
+type ModelSpec struct {
+	Recommendable      bool
+	MinProviderTarget  int
+	ReadyProviderCount int
+}
+
+// PreviousRowState captures prior smoothed state for EMA, step-delta, and dwell hysteresis.
+type PreviousRowState struct {
+	DemandWeight            float64   `json:"demand_weight"`
+	SupplyDeficitMultiplier float64   `json:"supply_deficit_multiplier"`
+	Rank                    *int      `json:"rank"`
+	LastRankChangedAt       time.Time `json:"last_rank_changed_at"`
+}
+
+// PreviousState holds the prior refresh timestamp and per-model state.
+type PreviousState struct {
+	GeneratedAt time.Time                   `json:"generated_at"`
+	Sequence    int64                       `json:"sequence"`
+	Rows        map[string]PreviousRowState `json:"rows"`
+}
+
+// Feed is the deterministic demand-rank.json wire schema.
+type Feed struct {
+	Version             string         `json:"version"`
+	PolicyVersion       string         `json:"policy_version"`
+	GeneratedAt         string         `json:"generated_at"`
+	ExpiresAt           string         `json:"expires_at,omitempty"`
+	Sequence            *int64         `json:"sequence,omitempty"`
+	Source              string         `json:"source"`
+	ColdStartFloor      float64        `json:"cold_start_floor"`
+	DiversificationBand float64        `json:"diversification_band"`
+	Rows                map[string]Row `json:"rows"`
+}
+
+// Row is a single model entry in demand-rank.json.
+type Row struct {
+	DemandWeight            float64  `json:"demand_weight"`
+	Rank                    *int     `json:"rank"`
+	Recommendable           bool     `json:"recommendable"`
+	MinProviderTarget       int      `json:"min_provider_target"`
+	ReadyProviderCount      *int     `json:"ready_provider_count,omitempty"`
+	SupplyDeficitMultiplier *float64 `json:"supply_deficit_multiplier,omitempty"`
+	MinDwellHours           *int     `json:"min_dwell_hours,omitempty"`
+}
+
+// AggregateResult contains the emitted Feed, updated state for the next refresh,
+// and diagnostic counters for observability/testing.
+type AggregateResult struct {
+	Feed                   Feed
+	NextState              PreviousState
+	AcceptedEvents         int
+	RejectedFreeOrDemo     int
+	RejectedUnsettled      int
+	RejectedFailure        int
+	RejectedSelfTest       int
+	RejectedSelfDealing    int
+	RejectedDuplicate      int
+	RejectedOutOfWindow    int
+	RejectedUnknownModel   int
+	RejectedInvalidAmounts int
+}
+
+// Aggregate computes an anti-gamed demand-rank.json Feed from raw telemetry events,
+// catalog model specs, and optional previous state.
+func Aggregate(
+	now time.Time,
+	params Params,
+	models map[string]ModelSpec,
+	events []SignalEvent,
+	prev *PreviousState,
+) (AggregateResult, error) {
+	if err := params.Validate(); err != nil {
+		return AggregateResult{}, err
+	}
+	if len(models) == 0 {
+		return AggregateResult{}, errors.New("demand: models must not be empty")
+	}
+	nowUTC := now.UTC()
+	if nowUTC.IsZero() {
+		return AggregateResult{}, errors.New("demand: now must be non-zero")
+	}
+
+	modelKeys := make([]string, 0, len(models))
+	for k, spec := range models {
+		if !modelKeyPattern.MatchString(k) {
+			return AggregateResult{}, fmt.Errorf("demand: invalid model key %q", k)
+		}
+		if spec.MinProviderTarget < 0 {
+			return AggregateResult{}, fmt.Errorf("demand: model %q min_provider_target must be >= 0", k)
+		}
+		if spec.ReadyProviderCount < 0 {
+			return AggregateResult{}, fmt.Errorf("demand: model %q ready_provider_count must be >= 0", k)
+		}
+		modelKeys = append(modelKeys, k)
+	}
+	sort.Strings(modelKeys)
+
+	windowStart := nowUTC.Add(-params.WindowDuration)
+	seenReqIDs := make(map[string]struct{}, len(events))
+
+	// model -> principal -> summed settled USD
+	modelPrincipalSpend := make(map[string]map[string]float64, len(models))
+	for _, k := range modelKeys {
+		modelPrincipalSpend[k] = make(map[string]float64)
+	}
+
+	var res AggregateResult
+	for _, ev := range events {
+		reqID := strings.TrimSpace(ev.RequestID)
+		if reqID == "" {
+			res.RejectedInvalidAmounts++
+			continue
+		}
+		if _, dup := seenReqIDs[reqID]; dup {
+			res.RejectedDuplicate++
+			continue
+		}
+
+		evTime := ev.Timestamp.UTC()
+		if evTime.IsZero() || evTime.Before(windowStart) || evTime.After(nowUTC) {
+			res.RejectedOutOfWindow++
+			continue
+		}
+
+		if ev.OwnerSelfTest {
+			res.RejectedSelfTest++
+			continue
+		}
+
+		if strings.ToLower(strings.TrimSpace(ev.TrafficClass)) != "paid" {
+			res.RejectedFreeOrDemo++
+			continue
+		}
+
+		if strings.ToLower(strings.TrimSpace(ev.TerminalResult)) != "success" || strings.TrimSpace(ev.FailureReason) != "" {
+			res.RejectedFailure++
+			continue
+		}
+
+		if !ev.Settled {
+			res.RejectedUnsettled++
+			continue
+		}
+
+		buyer := strings.TrimSpace(ev.BuyerHash)
+		if buyer == "" {
+			res.RejectedInvalidAmounts++
+			continue
+		}
+		principal := strings.TrimSpace(ev.OwnerClusterID)
+		if principal == "" {
+			principal = buyer
+		}
+		provOwner := strings.TrimSpace(ev.ProviderOwnerClusterID)
+		if ev.SelfDealing || (provOwner != "" && (provOwner == principal || provOwner == buyer)) {
+			res.RejectedSelfDealing++
+			continue
+		}
+
+		modelKey := strings.TrimSpace(ev.RequestedModel)
+		if _, ok := models[modelKey]; !ok {
+			res.RejectedUnknownModel++
+			continue
+		}
+
+		if !isFiniteNonNeg(ev.SettledUSD) || ev.SettledUSD <= 0 {
+			res.RejectedInvalidAmounts++
+			continue
+		}
+
+		seenReqIDs[reqID] = struct{}{}
+		modelPrincipalSpend[modelKey][principal] += ev.SettledUSD
+		res.AcceptedEvents++
+	}
+
+	// Compute whale-capped spend and k-anonymity qualification per model.
+	cappedSpend := make(map[string]float64, len(models))
+	qualifiesK := make(map[string]bool, len(models))
+	maxCappedSpend := 0.0
+
+	for _, k := range modelKeys {
+		spends := modelPrincipalSpend[k]
+		qualifyingCount := 0
+		for _, amt := range spends {
+			if amt >= params.MinPrincipalSpendUSD {
+				qualifyingCount++
+			}
+		}
+		if qualifyingCount < params.KAnonymityMin {
+			qualifiesK[k] = false
+			cappedSpend[k] = 0
+			continue
+		}
+		qualifiesK[k] = true
+		total := computeWhaleCappedSpend(spends, params.MaxPrincipalShare)
+		cappedSpend[k] = total
+		if total > maxCappedSpend {
+			maxCappedSpend = total
+		}
+	}
+
+	// Compute EMA alpha from elapsed time since previous refresh.
+	alpha := 1.0
+	var dtHours float64
+	if prev != nil && !prev.GeneratedAt.IsZero() {
+		dtHours = nowUTC.Sub(prev.GeneratedAt.UTC()).Hours()
+		if dtHours <= 0 {
+			alpha = 0.0
+		} else {
+			alpha = 1.0 - math.Exp(-math.Ln2*dtHours/params.EMAHalfLifeHours)
+		}
+	}
+
+	rows := make(map[string]Row, len(models))
+	nextRows := make(map[string]PreviousRowState, len(models))
+	computedWeights := make(map[string]float64, len(models))
+
+	for _, k := range modelKeys {
+		spec := models[k]
+		var targetWeight float64
+		var targetMult float64
+
+		if qualifiesK[k] && maxCappedSpend > 0 {
+			targetWeight = cappedSpend[k] / maxCappedSpend
+			if targetWeight > 1.0 {
+				targetWeight = 1.0
+			}
+			targetMult = computeSupplyDeficitMultiplier(spec, true)
+		} else {
+			// Sub-k-anonymous models cannot lift above ColdStartFloor or neutral 1.0 multiplier.
+			if spec.Recommendable {
+				targetWeight = ColdStartFloor
+			} else {
+				targetWeight = 0.0
+			}
+			targetMult = 1.0
+		}
+
+		// Apply EMA + bounded step deltas when previous state exists for this model.
+		newWeight := targetWeight
+		newMult := targetMult
+		var prevRow *PreviousRowState
+		if prev != nil {
+			if pr, ok := prev.Rows[k]; ok {
+				prevRow = &pr
+				emaWeight := alpha*targetWeight + (1.0-alpha)*pr.DemandWeight
+				newWeight = clampDelta(emaWeight, pr.DemandWeight, params.MaxWeightStepDelta)
+
+				prevMult := pr.SupplyDeficitMultiplier
+				if prevMult < MinSupplyDeficitMultiplier || prevMult > MaxSupplyDeficitMultiplier {
+					prevMult = 1.0
+				}
+				emaMult := alpha*targetMult + (1.0-alpha)*prevMult
+				newMult = clampDelta(emaMult, prevMult, params.MaxMultiplierStepDelta)
+			}
+		}
+
+		// Hard security invariant: sub-k-anonymous models never lift above ColdStartFloor / 1.0.
+		if !qualifiesK[k] {
+			if newWeight > ColdStartFloor {
+				newWeight = ColdStartFloor
+			}
+			if newMult > 1.0 {
+				newMult = 1.0
+			}
+		}
+
+		newWeight = clamp(round6(newWeight), 0.0, 1.0)
+		newMult = clamp(round6(newMult), MinSupplyDeficitMultiplier, MaxSupplyDeficitMultiplier)
+		computedWeights[k] = newWeight
+
+		ready := spec.ReadyProviderCount
+		dwell := params.MinDwellHours
+		multCopy := newMult
+		rows[k] = Row{
+			DemandWeight:            newWeight,
+			Rank:                    nil,
+			Recommendable:           spec.Recommendable,
+			MinProviderTarget:       spec.MinProviderTarget,
+			ReadyProviderCount:      &ready,
+			SupplyDeficitMultiplier: &multCopy,
+			MinDwellHours:           &dwell,
+		}
+		var lastChanged time.Time
+		if prevRow != nil {
+			lastChanged = prevRow.LastRankChangedAt
+		}
+		nextRows[k] = PreviousRowState{
+			DemandWeight:            newWeight,
+			SupplyDeficitMultiplier: newMult,
+			LastRankChangedAt:       lastChanged,
+		}
+	}
+
+	// Deterministic ranking with min_dwell_hours hysteresis for recommendable k-anonymous models.
+	rankCandidates := make([]string, 0, len(models))
+	for _, k := range modelKeys {
+		if models[k].Recommendable && qualifiesK[k] && computedWeights[k] > 0 {
+			rankCandidates = append(rankCandidates, k)
+		}
+	}
+
+	// Sort by demand_weight descending, then model key ascending.
+	sort.Slice(rankCandidates, func(i, j int) bool {
+		ki, kj := rankCandidates[i], rankCandidates[j]
+		wi, wj := computedWeights[ki], computedWeights[kj]
+		if wi != wj {
+			return wi > wj
+		}
+		return ki < kj
+	})
+
+	// Apply min_dwell_hours hysteresis: if two adjacent models were previously ranked
+	// and at least one is still within its min_dwell_hours window AND their weight
+	// difference is within HysteresisDeadband, preserve their previous relative order.
+	if prev != nil && params.MinDwellHours > 0 && params.HysteresisDeadband > 0 {
+		dwellDur := time.Duration(params.MinDwellHours) * time.Hour
+		for pass := 0; pass < len(rankCandidates); pass++ {
+			swapped := false
+			for i := 0; i < len(rankCandidates)-1; i++ {
+				a, b := rankCandidates[i], rankCandidates[i+1]
+				pa, okA := prev.Rows[a]
+				pb, okB := prev.Rows[b]
+				if !okA || !okB || pa.Rank == nil || pb.Rank == nil {
+					continue
+				}
+				if *pb.Rank < *pa.Rank {
+					withinDwellA := !pa.LastRankChangedAt.IsZero() && nowUTC.Sub(pa.LastRankChangedAt.UTC()) < dwellDur
+					withinDwellB := !pb.LastRankChangedAt.IsZero() && nowUTC.Sub(pb.LastRankChangedAt.UTC()) < dwellDur
+					if (withinDwellA || withinDwellB) && math.Abs(computedWeights[a]-computedWeights[b]) <= params.HysteresisDeadband {
+						rankCandidates[i], rankCandidates[i+1] = b, a
+						swapped = true
+					}
+				}
+			}
+			if !swapped {
+				break
+			}
+		}
+	}
+
+	for idx, k := range rankCandidates {
+		r := idx + 1
+		row := rows[k]
+		row.Rank = &r
+		rows[k] = row
+
+		ns := nextRows[k]
+		rankCopy := r
+		ns.Rank = &rankCopy
+		if prev == nil {
+			ns.LastRankChangedAt = nowUTC
+		} else if pr, ok := prev.Rows[k]; !ok || pr.Rank == nil || *pr.Rank != r {
+			ns.LastRankChangedAt = nowUTC
+		}
+		nextRows[k] = ns
+	}
+
+	var seq int64 = 1
+	if prev != nil && prev.Sequence >= 0 {
+		seq = prev.Sequence + 1
+	}
+
+	feed := Feed{
+		PolicyVersion:       PolicyVersion,
+		GeneratedAt:         nowUTC.Format(time.RFC3339),
+		ExpiresAt:           nowUTC.Add(params.FeedTTL).Format(time.RFC3339),
+		Sequence:            &seq,
+		Source:              SourceID,
+		ColdStartFloor:      ColdStartFloor,
+		DiversificationBand: DiversificationBand,
+		Rows:                rows,
+	}
+	feed.Version = computeFeedVersion(nowUTC, seq, rows)
+
+	res.Feed = feed
+	res.NextState = PreviousState{
+		GeneratedAt: nowUTC,
+		Sequence:    seq,
+		Rows:        nextRows,
+	}
+	return res, nil
+}
+
+// MarshalCanonicalJSON serializes Feed deterministically with sorted keys.
+func (f Feed) MarshalCanonicalJSON() ([]byte, error) {
+	return json.Marshal(f)
+}
+
+// computeWhaleCappedSpend caps every principal's contribution to at most
+// effectiveShare = max(maxShare, 1/len(spends)) of the resulting total spend
+// via water-filling, ensuring no single whale can arbitrarily inflate a model.
+func computeWhaleCappedSpend(spends map[string]float64, maxShare float64) float64 {
+	if len(spends) == 0 {
+		return 0
+	}
+	vals := make([]float64, 0, len(spends))
+	for _, v := range spends {
+		if v > 0 && isFiniteNonNeg(v) {
+			vals = append(vals, v)
+		}
+	}
+	n := len(vals)
+	if n == 0 {
+		return 0
+	}
+	sort.Float64s(vals)
+
+	p := math.Max(maxShare, 1.0/float64(n))
+	// Water-filling: find largest suffix of M whales such that M*p < 1 and
+	// every whale exceeds cap = (p / (1 - M*p)) * U, where U is sum of smaller principals.
+	prefixSum := make([]float64, n+1)
+	for i, v := range vals {
+		prefixSum[i+1] = prefixSum[i] + v
+	}
+
+	bestTotal := prefixSum[n]
+	for m := 1; m < n; m++ {
+		if float64(m)*p >= 1.0-1e-12 {
+			break
+		}
+		u := prefixSum[n-m]
+		capVal := (p / (1.0 - float64(m)*p)) * u
+		if vals[n-m] > capVal && (n-m == 0 || vals[n-m-1] <= capVal+1e-12) {
+			bestTotal = u + float64(m)*capVal
+			break
+		}
+	}
+	return bestTotal
+}
+
+func computeSupplyDeficitMultiplier(spec ModelSpec, recommendableAndQualifies bool) float64 {
+	if !recommendableAndQualifies || spec.MinProviderTarget <= 0 {
+		return 1.0
+	}
+	ratio := float64(spec.ReadyProviderCount) / float64(spec.MinProviderTarget)
+	if ratio < 1.0 {
+		// Deficit: linearly scales from 1.0 (at target) to 2.0 (at 0 ready providers).
+		return clamp(1.0+(1.0-ratio), 1.0, MaxSupplyDeficitMultiplier)
+	}
+	// Surplus: linearly scales from 1.0 (at target) down to 0.5 (at >= 2x target).
+	return clamp(1.0-0.5*math.Min(1.0, ratio-1.0), MinSupplyDeficitMultiplier, 1.0)
+}
+
+func computeFeedVersion(nowUTC time.Time, seq int64, rows map[string]Row) string {
+	raw, _ := json.Marshal(rows)
+	sum := sha256.Sum256(raw)
+	return fmt.Sprintf("demand-%s-s%d-%s", nowUTC.Format("2006-01-02T15-04-05Z"), seq, hex.EncodeToString(sum[:6]))
+}
+
+func clampDelta(target, prev, maxDelta float64) float64 {
+	if target > prev+maxDelta {
+		return prev + maxDelta
+	}
+	if target < prev-maxDelta {
+		return prev - maxDelta
+	}
+	return target
+}
+
+func clamp(v, lo, hi float64) float64 {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
+func round6(v float64) float64 {
+	return math.Round(v*1e6) / 1e6
+}
+
+func isFiniteNonNeg(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0
+}

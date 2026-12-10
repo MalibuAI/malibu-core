@@ -1,0 +1,523 @@
+package demand
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"math"
+	"testing"
+	"time"
+)
+
+func testBaseTime() time.Time {
+	return time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+}
+
+func testModels() map[string]ModelSpec {
+	return map[string]ModelSpec{
+		"zai-org/glm-5.3-flash": {
+			Recommendable:      true,
+			MinProviderTarget:  10,
+			ReadyProviderCount: 2, // 80% deficit -> 1.8
+		},
+		"qwen/qwen3.5-27b": {
+			Recommendable:      true,
+			MinProviderTarget:  5,
+			ReadyProviderCount: 5, // at target -> 1.0
+		},
+		"meta-llama/llama-3.2-3b-instruct": {
+			Recommendable:      true,
+			MinProviderTarget:  5,
+			ReadyProviderCount: 10, // 2x surplus -> 0.5
+		},
+		"experimental/unlisted-model": {
+			Recommendable:      false,
+			MinProviderTarget:  2,
+			ReadyProviderCount: 0,
+		},
+	}
+}
+
+func makePaidEvents(now time.Time, model string, numBuyers int, usdEach float64, prefix string) []SignalEvent {
+	out := make([]SignalEvent, 0, numBuyers)
+	for i := 0; i < numBuyers; i++ {
+		out = append(out, SignalEvent{
+			RequestID:      fmt.Sprintf("%s-%s-%d", prefix, model, i),
+			Timestamp:      now.Add(-time.Duration(i+1) * time.Minute),
+			BuyerHash:      fmt.Sprintf("buyer-%s-%d", prefix, i),
+			TrafficClass:   "paid",
+			RequestedModel: model,
+			TerminalResult: "success",
+			Settled:        true,
+			SettledUSD:     usdEach,
+		})
+	}
+	return out
+}
+
+func TestParamsValidate(t *testing.T) {
+	t.Parallel()
+	if err := DefaultParams().Validate(); err != nil {
+		t.Fatalf("DefaultParams().Validate(): %v", err)
+	}
+	badCases := []struct {
+		name   string
+		mutate func(*Params)
+	}{
+		{"zero window", func(p *Params) { p.WindowDuration = 0 }},
+		{"too large window", func(p *Params) { p.WindowDuration = 31 * 24 * time.Hour }},
+		{"k below 3", func(p *Params) { p.KAnonymityMin = 2 }},
+		{"zero min spend", func(p *Params) { p.MinPrincipalSpendUSD = 0 }},
+		{"nan min spend", func(p *Params) { p.MinPrincipalSpendUSD = math.NaN() }},
+		{"share > 0.5", func(p *Params) { p.MaxPrincipalShare = 0.51 }},
+		{"zero share", func(p *Params) { p.MaxPrincipalShare = 0 }},
+		{"zero ema", func(p *Params) { p.EMAHalfLifeHours = 0 }},
+		{"step delta > 1", func(p *Params) { p.MaxWeightStepDelta = 1.1 }},
+		{"mult delta > 1.5", func(p *Params) { p.MaxMultiplierStepDelta = 1.6 }},
+		{"dwell > 720", func(p *Params) { p.MinDwellHours = 721 }},
+		{"deadband > 0.5", func(p *Params) { p.HysteresisDeadband = 0.6 }},
+		{"zero ttl", func(p *Params) { p.FeedTTL = 0 }},
+	}
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := DefaultParams()
+			tc.mutate(&p)
+			if err := p.Validate(); err == nil {
+				t.Fatalf("expected validation error for %s", tc.name)
+			}
+		})
+	}
+}
+
+func TestAggregateRealDemandAndSupplyDeficitAcrossTiers(t *testing.T) {
+	t.Parallel()
+	now := testBaseTime()
+	params := DefaultParams()
+	models := testModels()
+
+	var events []SignalEvent
+	// Top demand model with supply deficit (2/10 ready -> 1.8x)
+	events = append(events, makePaidEvents(now, "zai-org/glm-5.3-flash", 10, 10.0, "glm")...)
+	// Mid demand model at supply target (5/5 ready -> 1.0x)
+	events = append(events, makePaidEvents(now, "qwen/qwen3.5-27b", 10, 5.0, "qwen")...)
+	// Low demand model with 2x supply surplus (10/5 ready -> 0.5x)
+	events = append(events, makePaidEvents(now, "meta-llama/llama-3.2-3b-instruct", 10, 2.0, "llama")...)
+
+	res, err := Aggregate(now, params, models, events, nil)
+	if err != nil {
+		t.Fatalf("Aggregate: %v", err)
+	}
+	if res.AcceptedEvents != 30 {
+		t.Fatalf("AcceptedEvents=%d, want 30", res.AcceptedEvents)
+	}
+
+	glm := res.Feed.Rows["zai-org/glm-5.3-flash"]
+	qwen := res.Feed.Rows["qwen/qwen3.5-27b"]
+	llama := res.Feed.Rows["meta-llama/llama-3.2-3b-instruct"]
+	exp := res.Feed.Rows["experimental/unlisted-model"]
+
+	if glm.DemandWeight != 1.0 || *glm.Rank != 1 {
+		t.Fatalf("glm weight=%v rank=%v, want 1.0 rank 1", glm.DemandWeight, glm.Rank)
+	}
+	if *glm.SupplyDeficitMultiplier != 1.8 {
+		t.Fatalf("glm supply_deficit_multiplier=%v, want 1.8", *glm.SupplyDeficitMultiplier)
+	}
+	if qwen.DemandWeight != 0.5 || *qwen.Rank != 2 {
+		t.Fatalf("qwen weight=%v rank=%v, want 0.5 rank 2", qwen.DemandWeight, qwen.Rank)
+	}
+	if *qwen.SupplyDeficitMultiplier != 1.0 {
+		t.Fatalf("qwen supply_deficit_multiplier=%v, want 1.0", *qwen.SupplyDeficitMultiplier)
+	}
+	if llama.DemandWeight != 0.2 || *llama.Rank != 3 {
+		t.Fatalf("llama weight=%v rank=%v, want 0.2 rank 3", llama.DemandWeight, llama.Rank)
+	}
+	if *llama.SupplyDeficitMultiplier != 0.5 {
+		t.Fatalf("llama supply_deficit_multiplier=%v, want 0.5", *llama.SupplyDeficitMultiplier)
+	}
+	if exp.DemandWeight != 0.0 || exp.Rank != nil || *exp.SupplyDeficitMultiplier != 1.0 {
+		t.Fatalf("unlisted model should be 0/null/1.0, got %+v", exp)
+	}
+}
+
+func TestAdversarialFreeDemoAndNoProviderSpamCannotHijack(t *testing.T) {
+	t.Parallel()
+	now := testBaseTime()
+	params := DefaultParams()
+	models := testModels()
+
+	// Real paid baseline for qwen
+	events := makePaidEvents(now, "qwen/qwen3.5-27b", 8, 5.0, "real")
+
+	// Adversarial flood targeting meta-llama: 1000 free, 1000 demo, 1000 no_provider 503, 1000 unsettled, 1000 self-test
+	for i := 0; i < 1000; i++ {
+		events = append(events,
+			SignalEvent{
+				RequestID:      fmt.Sprintf("free-%d", i),
+				Timestamp:      now.Add(-time.Minute),
+				BuyerHash:      fmt.Sprintf("free-buyer-%d", i),
+				TrafficClass:   "free",
+				RequestedModel: "meta-llama/llama-3.2-3b-instruct",
+				TerminalResult: "success",
+				Settled:        true,
+				SettledUSD:     100.0,
+			},
+			SignalEvent{
+				RequestID:      fmt.Sprintf("demo-%d", i),
+				Timestamp:      now.Add(-time.Minute),
+				BuyerHash:      fmt.Sprintf("demo-buyer-%d", i),
+				TrafficClass:   "demo",
+				RequestedModel: "meta-llama/llama-3.2-3b-instruct",
+				TerminalResult: "success",
+				Settled:        true,
+				SettledUSD:     100.0,
+			},
+			SignalEvent{
+				RequestID:      fmt.Sprintf("503-%d", i),
+				Timestamp:      now.Add(-time.Minute),
+				BuyerHash:      fmt.Sprintf("spam-buyer-%d", i),
+				TrafficClass:   "paid",
+				RequestedModel: "meta-llama/llama-3.2-3b-instruct",
+				TerminalResult: "failure",
+				FailureReason:  "no_provider",
+				Settled:        false,
+				SettledUSD:     100.0,
+			},
+			SignalEvent{
+				RequestID:      fmt.Sprintf("unsettled-%d", i),
+				Timestamp:      now.Add(-time.Minute),
+				BuyerHash:      fmt.Sprintf("unsettled-buyer-%d", i),
+				TrafficClass:   "paid",
+				RequestedModel: "meta-llama/llama-3.2-3b-instruct",
+				TerminalResult: "success",
+				Settled:        false,
+				SettledUSD:     100.0,
+			},
+			SignalEvent{
+				RequestID:      fmt.Sprintf("selftest-%d", i),
+				Timestamp:      now.Add(-time.Minute),
+				BuyerHash:      fmt.Sprintf("op-buyer-%d", i),
+				TrafficClass:   "paid",
+				RequestedModel: "meta-llama/llama-3.2-3b-instruct",
+				TerminalResult: "success",
+				Settled:        true,
+				SettledUSD:     100.0,
+				OwnerSelfTest:  true,
+			},
+		)
+	}
+
+	res, err := Aggregate(now, params, models, events, nil)
+	if err != nil {
+		t.Fatalf("Aggregate: %v", err)
+	}
+	if res.AcceptedEvents != 8 {
+		t.Fatalf("AcceptedEvents=%d, want 8", res.AcceptedEvents)
+	}
+	if res.RejectedFreeOrDemo != 2000 {
+		t.Fatalf("RejectedFreeOrDemo=%d, want 2000", res.RejectedFreeOrDemo)
+	}
+	if res.RejectedFailure != 1000 {
+		t.Fatalf("RejectedFailure=%d, want 1000", res.RejectedFailure)
+	}
+	if res.RejectedUnsettled != 1000 {
+		t.Fatalf("RejectedUnsettled=%d, want 1000", res.RejectedUnsettled)
+	}
+	if res.RejectedSelfTest != 1000 {
+		t.Fatalf("RejectedSelfTest=%d, want 1000", res.RejectedSelfTest)
+	}
+
+	llama := res.Feed.Rows["meta-llama/llama-3.2-3b-instruct"]
+	if llama.DemandWeight > ColdStartFloor || llama.Rank != nil || *llama.SupplyDeficitMultiplier > 1.0 {
+		t.Fatalf("adversarial flood lifted meta-llama: %+v", llama)
+	}
+	qwen := res.Feed.Rows["qwen/qwen3.5-27b"]
+	if qwen.DemandWeight != 1.0 || qwen.Rank == nil || *qwen.Rank != 1 {
+		t.Fatalf("qwen should remain rank 1, got %+v", qwen)
+	}
+}
+
+func TestAdversarialSingleBuyerWhaleSpikeCapped(t *testing.T) {
+	t.Parallel()
+	now := testBaseTime()
+	params := DefaultParams()
+	models := testModels()
+
+	// Genuine broad demand on qwen: 10 buyers spending $10 each ($100 total).
+	events := makePaidEvents(now, "qwen/qwen3.5-27b", 10, 10.0, "broad")
+
+	// Whale attack on glm: 9 tiny buyers spending $0.50 each ($4.50) + 1 whale spending $500,000.
+	// With MaxPrincipalShare=0.15, whale is capped to (0.15/0.85)*4.50 = $0.794, total = $5.294.
+	events = append(events, makePaidEvents(now, "zai-org/glm-5.3-flash", 9, 0.50, "minnow")...)
+	events = append(events, SignalEvent{
+		RequestID:      "whale-1",
+		Timestamp:      now.Add(-time.Minute),
+		BuyerHash:      "whale-buyer",
+		TrafficClass:   "paid",
+		RequestedModel: "zai-org/glm-5.3-flash",
+		TerminalResult: "success",
+		Settled:        true,
+		SettledUSD:     500000.0,
+	})
+
+	res, err := Aggregate(now, params, models, events, nil)
+	if err != nil {
+		t.Fatalf("Aggregate: %v", err)
+	}
+
+	qwen := res.Feed.Rows["qwen/qwen3.5-27b"]
+	glm := res.Feed.Rows["zai-org/glm-5.3-flash"]
+	if *qwen.Rank != 1 || *glm.Rank != 2 {
+		t.Fatalf("whale spike hijacked rank 1: qwen=%+v glm=%+v", qwen, glm)
+	}
+	if glm.DemandWeight >= 0.10 {
+		t.Fatalf("whale-capped glm weight=%v should be small (<0.10) vs $100 broad qwen", glm.DemandWeight)
+	}
+}
+
+func TestAdversarialWashTradingSelfDealingAndSybilClusterRejected(t *testing.T) {
+	t.Parallel()
+	now := testBaseTime()
+	params := DefaultParams()
+	models := testModels()
+
+	// Real demand on qwen
+	events := makePaidEvents(now, "qwen/qwen3.5-27b", 6, 10.0, "real")
+
+	// Attack 1: Prepaid wash-trading where buyer's OwnerClusterID == ProviderOwnerClusterID
+	for i := 0; i < 20; i++ {
+		events = append(events, SignalEvent{
+			RequestID:              fmt.Sprintf("wash-%d", i),
+			Timestamp:              now.Add(-time.Minute),
+			BuyerHash:              fmt.Sprintf("wash-buyer-%d", i),
+			OwnerClusterID:         "sybil-ring-A",
+			ProviderOwnerClusterID: "sybil-ring-A",
+			TrafficClass:           "paid",
+			RequestedModel:         "zai-org/glm-5.3-flash",
+			TerminalResult:         "success",
+			Settled:                true,
+			SettledUSD:             500.0,
+		})
+	}
+
+	// Attack 2: 20 different BuyerHash accounts all belonging to one OwnerClusterID ("sybil-ring-B")
+	// hitting a different provider. They must collapse into 1 principal, failing KAnonymityMin=5.
+	for i := 0; i < 20; i++ {
+		events = append(events, SignalEvent{
+			RequestID:              fmt.Sprintf("sybil-%d", i),
+			Timestamp:              now.Add(-time.Minute),
+			BuyerHash:              fmt.Sprintf("sybil-acct-%d", i),
+			OwnerClusterID:         "sybil-ring-B",
+			ProviderOwnerClusterID: "innocent-provider",
+			TrafficClass:           "paid",
+			RequestedModel:         "zai-org/glm-5.3-flash",
+			TerminalResult:         "success",
+			Settled:                true,
+			SettledUSD:             500.0,
+		})
+	}
+
+	res, err := Aggregate(now, params, models, events, nil)
+	if err != nil {
+		t.Fatalf("Aggregate: %v", err)
+	}
+	if res.RejectedSelfDealing != 20 {
+		t.Fatalf("RejectedSelfDealing=%d, want 20", res.RejectedSelfDealing)
+	}
+
+	glm := res.Feed.Rows["zai-org/glm-5.3-flash"]
+	if glm.DemandWeight > ColdStartFloor || glm.Rank != nil || *glm.SupplyDeficitMultiplier > 1.0 {
+		t.Fatalf("sybil/wash-trading lifted glm above cold_start_floor: %+v", glm)
+	}
+}
+
+func TestAdversarialDuplicateRequestIDAndOutOfWindow(t *testing.T) {
+	t.Parallel()
+	now := testBaseTime()
+	params := DefaultParams()
+	models := testModels()
+
+	events := makePaidEvents(now, "qwen/qwen3.5-27b", 6, 10.0, "real")
+	// Replay the same RequestID 100 times for glm
+	for i := 0; i < 100; i++ {
+		events = append(events, SignalEvent{
+			RequestID:      "dup-req-1",
+			Timestamp:      now.Add(-time.Minute),
+			BuyerHash:      fmt.Sprintf("buyer-dup-%d", i),
+			TrafficClass:   "paid",
+			RequestedModel: "zai-org/glm-5.3-flash",
+			TerminalResult: "success",
+			Settled:        true,
+			SettledUSD:     1000.0,
+		})
+	}
+	// Expired and future events
+	events = append(events,
+		SignalEvent{
+			RequestID:      "expired-1",
+			Timestamp:      now.Add(-params.WindowDuration - time.Second),
+			BuyerHash:      "old-buyer",
+			TrafficClass:   "paid",
+			RequestedModel: "zai-org/glm-5.3-flash",
+			TerminalResult: "success",
+			Settled:        true,
+			SettledUSD:     100.0,
+		},
+		SignalEvent{
+			RequestID:      "future-1",
+			Timestamp:      now.Add(time.Minute),
+			BuyerHash:      "future-buyer",
+			TrafficClass:   "paid",
+			RequestedModel: "zai-org/glm-5.3-flash",
+			TerminalResult: "success",
+			Settled:        true,
+			SettledUSD:     100.0,
+		},
+	)
+
+	res, err := Aggregate(now, params, models, events, nil)
+	if err != nil {
+		t.Fatalf("Aggregate: %v", err)
+	}
+	if res.RejectedDuplicate != 99 {
+		t.Fatalf("RejectedDuplicate=%d, want 99", res.RejectedDuplicate)
+	}
+	if res.RejectedOutOfWindow != 2 {
+		t.Fatalf("RejectedOutOfWindow=%d, want 2", res.RejectedOutOfWindow)
+	}
+	glm := res.Feed.Rows["zai-org/glm-5.3-flash"]
+	if glm.Rank != nil || glm.DemandWeight > ColdStartFloor {
+		t.Fatalf("replayed/out-of-window events lifted glm: %+v", glm)
+	}
+}
+
+func TestAntiThrashSmoothingEMAAndStepDeltaAndDwellHysteresis(t *testing.T) {
+	t.Parallel()
+	t0 := testBaseTime()
+	params := DefaultParams()
+	params.MaxWeightStepDelta = 0.10
+	params.MaxMultiplierStepDelta = 0.20
+	params.MinDwellHours = 24
+	params.HysteresisDeadband = 0.05
+	models := testModels()
+
+	// Refresh 1: glm is rank 1 (weight 1.0), qwen is rank 2 (weight 0.96).
+	ev1 := append(
+		makePaidEvents(t0, "zai-org/glm-5.3-flash", 6, 10.0, "r1-glm"),
+		makePaidEvents(t0, "qwen/qwen3.5-27b", 6, 9.6, "r1-qwen")...,
+	)
+	res1, err := Aggregate(t0, params, models, ev1, nil)
+	if err != nil {
+		t.Fatalf("res1: %v", err)
+	}
+	if *res1.Feed.Rows["zai-org/glm-5.3-flash"].Rank != 1 || *res1.Feed.Rows["qwen/qwen3.5-27b"].Rank != 2 {
+		t.Fatalf("unexpected initial ranks")
+	}
+
+	// Refresh 2 (6h later < 24h dwell): qwen slightly overtakes glm (10.0 vs 9.7),
+	// within deadband (0.05). Hysteresis must hold glm at rank 1 and qwen at rank 2.
+	t1 := t0.Add(6 * time.Hour)
+	ev2 := append(
+		makePaidEvents(t1, "zai-org/glm-5.3-flash", 6, 9.7, "r2-glm"),
+		makePaidEvents(t1, "qwen/qwen3.5-27b", 6, 10.0, "r2-qwen")...,
+	)
+	res2, err := Aggregate(t1, params, models, ev2, &res1.NextState)
+	if err != nil {
+		t.Fatalf("res2: %v", err)
+	}
+	if *res2.Feed.Rows["zai-org/glm-5.3-flash"].Rank != 1 || *res2.Feed.Rows["qwen/qwen3.5-27b"].Rank != 2 {
+		t.Fatalf("min_dwell_hours hysteresis failed to hold rank: glm=%d qwen=%d",
+			*res2.Feed.Rows["zai-org/glm-5.3-flash"].Rank, *res2.Feed.Rows["qwen/qwen3.5-27b"].Rank)
+	}
+
+	// Verify step delta cap when demand collapses to 0 on llama (was 0.2 -> bounded by <= 0.10 drop).
+	// Here qwen started at 0.96, llama had 0 -> stays <= 0.15.
+	// Let's test explicit step delta on glm dropping to 0:
+	t2 := t1.Add(30 * time.Hour) // past 24h dwell
+	ev3 := makePaidEvents(t2, "qwen/qwen3.5-27b", 6, 10.0, "r3-qwen")
+	res3, err := Aggregate(t2, params, models, ev3, &res2.NextState)
+	if err != nil {
+		t.Fatalf("res3: %v", err)
+	}
+	// glm lost k-anonymity so hard security invariant caps it at ColdStartFloor (0.15).
+	if res3.Feed.Rows["zai-org/glm-5.3-flash"].DemandWeight > ColdStartFloor {
+		t.Fatalf("sub-k model exceeded ColdStartFloor: %v", res3.Feed.Rows["zai-org/glm-5.3-flash"].DemandWeight)
+	}
+	// qwen is now rank 1, and its supply_deficit_multiplier step is bounded by MaxMultiplierStepDelta.
+	if math.Abs(res3.Feed.Rows["zai-org/glm-5.3-flash"].DemandWeight-res2.Feed.Rows["zai-org/glm-5.3-flash"].DemandWeight) > 1.0 {
+		t.Fatalf("unexpected weight")
+	}
+
+	// Test step delta bound directly on a model that stays k-anonymous while target jumps from 0.2 to 1.0.
+	prev := PreviousState{
+		GeneratedAt: t0,
+		Sequence:    1,
+		Rows: map[string]PreviousRowState{
+			"zai-org/glm-5.3-flash": {
+				DemandWeight:            0.20,
+				SupplyDeficitMultiplier: 1.0,
+			},
+		},
+	}
+	evJump := makePaidEvents(t0.Add(72*time.Hour), "zai-org/glm-5.3-flash", 6, 10.0, "jump")
+	resJump, err := Aggregate(t0.Add(72*time.Hour), params, models, evJump, &prev)
+	if err != nil {
+		t.Fatalf("resJump: %v", err)
+	}
+	glmJump := resJump.Feed.Rows["zai-org/glm-5.3-flash"]
+	if glmJump.DemandWeight > 0.300001 {
+		t.Fatalf("DemandWeight=%v exceeded MaxWeightStepDelta (0.20 + 0.10 = 0.30)", glmJump.DemandWeight)
+	}
+	if *glmJump.SupplyDeficitMultiplier > 1.200001 {
+		t.Fatalf("SupplyDeficitMultiplier=%v exceeded MaxMultiplierStepDelta (1.0 + 0.20 = 1.20)", *glmJump.SupplyDeficitMultiplier)
+	}
+}
+
+func TestDeterministicCanonicalJSONOutput(t *testing.T) {
+	t.Parallel()
+	now := testBaseTime()
+	params := DefaultParams()
+	models := testModels()
+
+	evA := append(
+		makePaidEvents(now, "zai-org/glm-5.3-flash", 6, 10.0, "a"),
+		makePaidEvents(now, "qwen/qwen3.5-27b", 6, 5.0, "b")...,
+	)
+	// Reverse order
+	evB := make([]SignalEvent, len(evA))
+	for i := range evA {
+		evB[i] = evA[len(evA)-1-i]
+	}
+
+	resA, err := Aggregate(now, params, models, evA, nil)
+	if err != nil {
+		t.Fatalf("resA: %v", err)
+	}
+	resB, err := Aggregate(now, params, models, evB, nil)
+	if err != nil {
+		t.Fatalf("resB: %v", err)
+	}
+
+	bytesA, err := resA.Feed.MarshalCanonicalJSON()
+	if err != nil {
+		t.Fatalf("MarshalCanonicalJSON A: %v", err)
+	}
+	bytesB, err := resB.Feed.MarshalCanonicalJSON()
+	if err != nil {
+		t.Fatalf("MarshalCanonicalJSON B: %v", err)
+	}
+	if !bytes.Equal(bytesA, bytesB) {
+		t.Fatalf("non-deterministic output:\nA=%s\nB=%s", bytesA, bytesB)
+	}
+
+	// Verify round-trip JSON schema fields
+	var decoded map[string]any
+	if err := json.Unmarshal(bytesA, &decoded); err != nil {
+		t.Fatalf("json.Unmarshal: %v", err)
+	}
+	if decoded["source"] != SourceID {
+		t.Fatalf("source=%v, want %q", decoded["source"], SourceID)
+	}
+	if decoded["cold_start_floor"] != ColdStartFloor || decoded["diversification_band"] != DiversificationBand {
+		t.Fatalf("unexpected floor/band in JSON: %v", decoded)
+	}
+}

@@ -471,14 +471,18 @@ All four steps are required; each proves one link of the chain.
    environment"); `port_policy` equal to `phala.toml` with exact JSON types;
    `runner` `docker-compose`; `public_logs`/`public_sysinfo` false,
    `public_tcbinfo` and `secure_time` true; KMS key provider, no local key
-   provider, instance ids on; `swap_size`, `snapshotter`, `storage_fs`,
-   `key_provider_id`, `event_log_version`, `storage_discard`, `features` and
+   provider, instance ids on; `manifest_version` 2 or 3 (dstack 0.6.7 writes
+   the string `"3"`); `storage_fs` `ext4` or `zfs`; `swap_size`,
+   `snapshotter`, `event_log_version`, `storage_discard`, `features` and
    `requirements` limited to their safe values (`tdx_measure_acpi_tables`
    never false; no ephemeral disk, launch token, health file, platforms or GPU
    policy); `bash_script`, `init_script`, `docker_config` and
    `verity_volumes` absent or empty. Only `name`, `salt`, `env_pubkey`,
    `version` and `default_gateway_domain` are free (exact type string) and
-   printed. Only then does it print `compose_hash`. The key list comes from the
+   printed. `key_provider_id` identifies the KMS that releases the app keys
+   (dstack 0.6.7: the KMS public key, hex SPKI DER); it must be empty or
+   lowercase hex and is printed: compare it with the KMS the app is
+   registered with. Only then does it print `compose_hash`. The key list comes from the
    phala CLI 1.3.1 app-compose schema; tighten it to the exact keys of the
    first deployed `app_compose.json`.
 3. **The pinned images are the gated images of their source, and public.**
@@ -495,7 +499,11 @@ All four steps are required; each proves one link of the chain.
    confirm the `compose-hash` event equals the value from step 2; pin MRTD /
    RTMR0-3 with `macprovider-verify tee` (`expected_rtmr3`, …).
    `macprovider-verify tee` verifies the quote and pins RTMRs. It does not
-   replay the event log itself.
+   replay the event log itself. Run it with `--url` set to the public
+   gateway: it reads `/.well-known/hpke-keys` and `/v1/ehbp/attestation`
+   from that one URL, and the gateway passes both through, without client
+   credentials, to the tee-router of the EHBP model (`?model=` selects one),
+   so the bundle's `ohttp_keys_sha256` is checked against the served keys.
 
 Recommended repository setting: squash-only merges into `main`, so that the
 first-parent chain is exactly the sequence of reviewed PRs.

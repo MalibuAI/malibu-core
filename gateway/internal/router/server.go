@@ -314,6 +314,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("/.well-known/hpke-keys", s.withCORS(http.MethodGet, http.HandlerFunc(s.handleEHBPWellKnownKeys)))
 	mux.Handle("/v1/.well-known/hpke-keys", s.withCORS(http.MethodGet, http.HandlerFunc(s.handleEHBPWellKnownKeys)))
 	mux.Handle("/v1/ehbp/keys", s.withCORS(http.MethodGet, http.HandlerFunc(s.handleEHBPKeysJSON)))
+	mux.Handle(ehbpAttestationPath, s.withCORS(http.MethodGet, http.HandlerFunc(s.handleEHBPAttestation)))
 	mux.Handle("/v1/openrouter/models", s.withCORS(http.MethodGet, http.HandlerFunc(s.handleOpenRouterModels)))
 	mux.HandleFunc("/v1/usage", s.handleUsage)
 	mux.Handle("/v1/swarms/available", s.withCORS(http.MethodGet, http.HandlerFunc(s.handleSwarmsAvailable)))

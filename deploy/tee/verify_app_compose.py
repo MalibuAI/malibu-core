@@ -77,9 +77,13 @@ PINNED: dict[str, Any] = {
     "public_tcbinfo": True,
     "kms_enabled": True,
     "secure_time": True,
-    "manifest_version": 2,
 }
-REQUIRED = set(PINNED) | {"docker_compose_file", "pre_launch_script", "allowed_envs", "port_policy"}
+# Required, one of these values (exact type). dstack 0.6.7 writes the JSON
+# string "3"; earlier releases wrote the number 2.
+REQUIRED_ONE_OF: dict[str, list[Any]] = {
+    "manifest_version": [2, 3, "3"],
+}
+REQUIRED = set(PINNED) | set(REQUIRED_ONE_OF) | {"docker_compose_file", "pre_launch_script", "allowed_envs", "port_policy"}
 # Optional; when present, exactly this value and type.
 PINNED_IF_PRESENT: dict[str, Any] = {
     "key_provider": "kms",
@@ -92,11 +96,16 @@ PINNED_IF_PRESENT: dict[str, Any] = {
 OPTIONAL_ONE_OF: dict[str, list[Any]] = {
     "swap_size": [None, 0, "0"],
     "snapshotter": [None, "overlayfs"],
-    "storage_fs": ["ext4"],
-    "key_provider_id": [None, ""],
+    "storage_fs": ["ext4", "zfs"],
     "event_log_version": [None, 1, 2],
     "storage_discard": [None, False],
 }
+# key_provider_id identifies the KMS that releases the app keys (dstack 0.6.7
+# writes the KMS public key as hex SPKI DER). Absent, null, empty, or lowercase
+# hex of whole bytes, at most KEY_PROVIDER_ID_MAX_BYTES; printed for comparison
+# with the KMS the app is registered with.
+KEY_PROVIDER_ID_MAX_BYTES = 512
+KEY_PROVIDER_ID_RE = re.compile(r"(?:[0-9a-f]{2}){1,%d}\Z" % KEY_PROVIDER_ID_MAX_BYTES)
 FEATURES = {"kms", "tproxy-net"}
 # requirements: absent, null, or an object with only these keys and values.
 REQUIREMENTS_ONE_OF: dict[str, list[Any]] = {
@@ -106,7 +115,12 @@ REQUIREMENTS_ONE_OF: dict[str, list[Any]] = {
 FORBIDDEN = {"bash_script", "init_script", "docker_config", "verity_volumes"}
 METADATA = {"name", "salt", "env_pubkey", "version", "default_gateway_domain"}
 KNOWN_KEYS = (
-    REQUIRED | set(PINNED_IF_PRESENT) | set(OPTIONAL_ONE_OF) | FORBIDDEN | METADATA | {"features", "requirements"}
+    REQUIRED
+    | set(PINNED_IF_PRESENT)
+    | set(OPTIONAL_ONE_OF)
+    | FORBIDDEN
+    | METADATA
+    | {"features", "requirements", "key_provider_id"}
 )
 
 
@@ -209,9 +223,18 @@ def verify(raw: bytes, deploy_dir: Path = DEPLOY_DIR) -> tuple[list[str], dict[s
             errors.append(f"{key} must be {want!r} when present, got {doc[key]!r}")
     if "gateway_enabled" not in doc and "tproxy_enabled" not in doc:
         errors.append("gateway_enabled (or legacy tproxy_enabled) must be present and true")
+    for key, allowed in REQUIRED_ONE_OF.items():
+        if key in doc and not _one_of(doc[key], allowed):
+            errors.append(f"{key} must be one of {allowed!r}, got {doc[key]!r}")
     for key, allowed in OPTIONAL_ONE_OF.items():
         if key in doc and not _one_of(doc[key], allowed):
             errors.append(f"{key} must be absent or one of {allowed!r}, got {doc[key]!r}")
+    kp_id = doc.get("key_provider_id")
+    if kp_id is not None and not (type(kp_id) is str and (kp_id == "" or KEY_PROVIDER_ID_RE.match(kp_id))):
+        errors.append(
+            f"key_provider_id must be absent, null, empty or lowercase hex of at most "
+            f"{KEY_PROVIDER_ID_MAX_BYTES} bytes, got {kp_id!r}"
+        )
     if "features" in doc:
         feats = doc["features"]
         if type(feats) is not list or any(type(f) is not str for f in feats) or not set(feats) <= FEATURES:
@@ -234,6 +257,8 @@ def verify(raw: bytes, deploy_dir: Path = DEPLOY_DIR) -> tuple[list[str], dict[s
         if type(doc[key]) is not str and not (key == "salt" and doc[key] is None):
             errors.append(f"{key} must be a string, got {type(doc[key]).__name__}")
         info[key] = doc[key]
+    if "key_provider_id" in doc:
+        info["key_provider_id"] = kp_id
     return errors, info
 
 

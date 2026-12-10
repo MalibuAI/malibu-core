@@ -45,6 +45,14 @@ GOOD = {
 }
 
 
+# Shape of the dstack 0.6.7 key_provider_id: a P-256 SubjectPublicKeyInfo in
+# DER, as lowercase hex. The point bytes here are synthetic.
+LIVE_KP_ID = "3059301306072a8648ce3d020106082a8648ce3d03010703420004" + "11" * 64
+KP_ID_ERR = "key_provider_id must be absent, null, empty or lowercase hex"
+# The platform fields written by dstack 0.6.7 (manifest_version is a string).
+DSTACK_067_FIELDS = {"manifest_version": "3", "storage_fs": "zfs", "key_provider_id": LIVE_KP_ID, "init_script": []}
+
+
 def errors_for(doc: dict) -> list[str]:
     return vac.verify(json.dumps(doc, sort_keys=True).encode())[0]
 
@@ -78,17 +86,31 @@ CASES = {
     "secure_time off": (mutated(secure_time=False), "secure_time must be True"),
     "kms off": (mutated(kms_enabled=False), "kms_enabled must be True"),
     "kms as int": (mutated(kms_enabled=1), "kms_enabled must be True"),
-    "manifest as string": (mutated(manifest_version="2"), "manifest_version must be 2"),
+    "manifest 2 as string": (mutated(manifest_version="2"), "manifest_version must be one of"),
+    "manifest 4": (mutated(manifest_version=4), "manifest_version must be one of"),
+    "manifest 4 as string": (mutated(manifest_version="4"), "manifest_version must be one of"),
+    "manifest as float": (mutated(manifest_version=3.0), "manifest_version must be one of"),
+    "manifest as bool": (mutated(manifest_version=True), "manifest_version must be one of"),
+    "missing manifest": (mutated(manifest_version=KeyError), "missing key 'manifest_version'"),
     "local key provider": (mutated(local_key_provider_enabled=True), "local_key_provider_enabled must be False"),
     "key provider local": (mutated(key_provider="local"), "key_provider must be 'kms'"),
-    "key provider id set": (mutated(key_provider_id="abc"), "key_provider_id must be absent or one of"),
+    "key provider id odd length": (mutated(key_provider_id="abc"), KP_ID_ERR),
+    "key provider id uppercase": (mutated(key_provider_id=LIVE_KP_ID.upper()), KP_ID_ERR),
+    "key provider id not hex": (mutated(key_provider_id="zz"), KP_ID_ERR),
+    "key provider id 0x prefix": (mutated(key_provider_id="0x" + LIVE_KP_ID), KP_ID_ERR),
+    "key provider id trailing newline": (mutated(key_provider_id=LIVE_KP_ID + "\n"), KP_ID_ERR),
+    "key provider id space": (mutated(key_provider_id=" " + LIVE_KP_ID), KP_ID_ERR),
+    "key provider id too long": (mutated(key_provider_id="ab" * (vac.KEY_PROVIDER_ID_MAX_BYTES + 1)), KP_ID_ERR),
+    "key provider id as int": (mutated(key_provider_id=0), KP_ID_ERR),
+    "key provider id as list": (mutated(key_provider_id=[LIVE_KP_ID]), KP_ID_ERR),
     "no instance id": (mutated(no_instance_id=True), "no_instance_id must be False"),
     "no instance id as 0": (mutated(no_instance_id=0), "no_instance_id must be False"),
     "no gateway flag": (mutated(gateway_enabled=KeyError), "gateway_enabled (or legacy tproxy_enabled)"),
     "swap": (mutated(swap_size="4G"), "swap_size must be absent or one of"),
     "swap as false": (mutated(swap_size=False), "swap_size must be absent or one of"),
     "snapshotter stargz": (mutated(snapshotter="stargz"), "snapshotter must be absent or one of"),
-    "storage zfs": (mutated(storage_fs="zfs"), "storage_fs must be absent or one of"),
+    "storage btrfs": (mutated(storage_fs="btrfs"), "storage_fs must be absent or one of"),
+    "storage ZFS": (mutated(storage_fs="ZFS"), "storage_fs must be absent or one of"),
     "storage discard": (mutated(storage_discard=True), "storage_discard must be absent or one of"),
     "event log v3": (mutated(event_log_version=3), "event_log_version must be absent or one of"),
     "event log as bool": (mutated(event_log_version=True), "event_log_version must be absent or one of"),
@@ -129,11 +151,21 @@ class VerifyAppComposeTest(unittest.TestCase):
     def test_allowed_optional_values_pass(self) -> None:
         for extra in (
             {"swap_size": 0}, {"swap_size": None}, {"snapshotter": "overlayfs"}, {"storage_fs": "ext4"},
-            {"key_provider_id": ""}, {"event_log_version": 2}, {"storage_discard": False}, {"requirements": None},
+            {"key_provider_id": ""}, {"key_provider_id": None}, {"key_provider_id": LIVE_KP_ID},
+            {"key_provider_id": "ab" * vac.KEY_PROVIDER_ID_MAX_BYTES}, {"manifest_version": 3},
+            {"manifest_version": "3"}, {"storage_fs": "zfs"}, {"event_log_version": 2}, {"storage_discard": False}, {"requirements": None},
             {"requirements": {"tdx_measure_acpi_tables": True}}, {"tproxy_enabled": True},
         ):
             with self.subTest(extra):
                 self.assertEqual(errors_for({**GOOD, **extra}), [])
+
+    def test_dstack_067_document_passes_and_prints_key_provider_id(self) -> None:
+        doc = {**GOOD, **DSTACK_067_FIELDS}
+        errors, info = vac.verify(json.dumps(doc, sort_keys=True).encode())
+        self.assertEqual(errors, [])
+        self.assertEqual(info["key_provider_id"], LIVE_KP_ID)
+        errors, info = vac.verify(json.dumps(GOOD, sort_keys=True).encode())
+        self.assertNotIn("key_provider_id", info)
 
     def test_expected_envs_are_the_documented_fourteen(self) -> None:
         self.assertEqual(len(GOOD["allowed_envs"]), 14)

@@ -75,14 +75,31 @@ one. It is an additional name for the model. The `id`, the `aliases`, the
 rate-card row and the artifact the nodes serve do not change, and every
 existing ID keeps resolving.
 
-`make model-registry-generate` writes the public-ID-to-catalog-key table into
+A public ID is matched exactly: case-insensitive, trimmed, with an optional
+leading `malibu/`. Namespace and suffix normalization never apply to it, so
+look-alike spellings such as `mlx-community/Kimi-K3-4bit` resolve exactly as
+before. `make model-registry-generate` writes the table of public IDs that
+do not already resolve into
 `gateway/internal/config/public_model_ids_gen.go` and
-`coordinator/internal/billing/public_model_ids_gen.go`. `NormalizeModelKey`
-on both sides then routes and bills a public ID, with or without a leading
-`malibu/`, as its catalog key. The check rejects a public ID if it duplicates
-another public ID, or if it normalizes to a key that any registry id, alias,
-orphan or rate-card row already resolves to. That rule is what keeps legacy
-resolution unchanged.
+`coordinator/internal/billing/public_model_ids_gen.go`.
+`NormalizeModelKey` on both sides then routes and bills a public ID as its
+catalog key. The check rejects a public ID if it duplicates another public
+ID, or if it is, or already normalizes to, an existing registry id, alias,
+orphan or rate-card row with a different catalog key.
+
+Public IDs are permanent. `catalog/public-model-ids.lock.json` is
+append-only: generation adds new public IDs to it, and a locked ID keeps its
+catalog key after its model drops it. Assigning a locked ID to another model
+fails the check. `catalog/dist/public-model-ids.json` lists every public ID
+with its catalog key and registry id. `test/fixtures/model-key-golden.json`
+pins how every legacy ID resolved before public IDs existed, and the gateway
+and coordinator tests assert it.
+
+Public IDs and the `malibu/` prefix are request-time spellings handled by the
+Go gateway and coordinator only. The Python normalizer ports
+(`scripts/tests/fixtures/normalize_model_key_cases.json`) work on catalog
+keys and served artifact IDs, not on buyer request strings, and do not need
+them.
 
 Public IDs are accept-only for now: `GET /v1/models` does not list them yet.
 

@@ -1,7 +1,11 @@
 package billing
 
 import (
+	"encoding/json"
+	"os"
+	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -25,8 +29,10 @@ func TestPublicModelIDsResolveToCatalogKeys(t *testing.T) {
 		"qwen3-8b":                           "qwen3-8b",
 		"llama-3.2-3b-instruct":              "meta-llama/llama-3.2-3b-instruct",
 	}
-	if got := NormalizeModelKey("malibu/pool/abc/model"); got != "malibu/pool/abc/model" {
-		t.Errorf("malibu/pool/ must not normalize into the pool namespace: %q", got)
+	for _, spelling := range []string{"malibu/pool/abc/model", "MALIBU/pool/abc/model", "malibu/qwen/pool/abc/model", "malibu/mlx-community/pool/abc/model", "malibu/openai/pool/abc/model"} {
+		if got := NormalizeModelKey(spelling); strings.HasPrefix(got, "pool/") {
+			t.Errorf("%q must not normalize into the pool namespace: %q", spelling, got)
+		}
 	}
 	for public, want := range cases {
 		for _, spelling := range []string{public, "malibu/" + public, "Malibu/" + public} {
@@ -37,35 +43,61 @@ func TestPublicModelIDsResolveToCatalogKeys(t *testing.T) {
 	}
 }
 
-// #117 requirement 1: the public table never changes how an existing ID
-// resolves. Every generated key is outside the legacy identity space.
-func TestPublicModelIDsDoNotChangeLegacyResolution(t *testing.T) {
-	legacy := []string{
-		"Jundot/GLM-5.3-Flash-oQ4e-mtp", "Solstice-AI/GLM-5.3-Flash-UNCENSORED-mlx-oQ4e-DFlash2",
-		"grant-ai/GLM-5.3-Flash-Abliterated-MLX-4bit", "mlx-community/Qwen3-Coder-30B-A3B-Instruct-4bit",
-		"mlx-community/Qwen3-8B-4bit", "mlx-community/Llama-3.2-3B-Instruct-4bit",
-		"deepseek/deepseek-v4.1-flash", "deepseek/deepseek-v4.1-flash-uncensored",
-		"moonshotai/kimi-k3.1-pro-uncensored", "openai/gpt-6.2-astra", "qwen/qwen-4-35b-a3b-uncensored",
-		"zai-org/glm-5.3-flash", "z-ai/glm-5.3-flash", "glm-5.3-flash-uncensored",
-		"tensorfold/deepseek-v4-flash-0731-mxfp4-mlx", "autisticaf/huihui-qwen3.8-27b-abliterated-mlx",
-		"openai/gpt-oss-20b", "mlx-community/gpt-oss-20b-MXFP4-Q8", "qwen3-coder-30b-a3b-instruct-free",
+// #117 requirement 1, pinned against main: every legacy model ID in the
+// golden corpus (catalog ids and aliases, exact aliases, rate-card rows, the
+// live GET /v1/models snapshot, models.dev ids, and their case, namespace and
+// suffix variants) resolves exactly as it did before public IDs existed. Only
+// an input that is exactly a public ID may resolve differently.
+func TestModelKeyGoldenCorpusUnchanged(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "..", "test", "fixtures", "model-key-golden.json"))
+	if err != nil {
+		t.Fatal(err)
 	}
-	for alias, target := range exactModelKeyAliases {
-		legacy = append(legacy, alias, target)
+	var doc struct {
+		Cases map[string]string `json:"cases"`
 	}
-	for _, id := range legacy {
-		if got, want := NormalizeModelKey(id), legacyNormalizeModelKey(id); got != want {
-			t.Errorf("NormalizeModelKey(%q) = %q, legacy %q", id, got, want)
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if len(doc.Cases) < 500 {
+		t.Fatalf("golden corpus too small: %d", len(doc.Cases))
+	}
+	exempt := 0
+	for in, want := range doc.Cases {
+		if _, public := publicModelIDs[publicModelIDKey(in)]; public {
+			exempt++
+			continue
+		}
+		if got := NormalizeModelKey(in); got != want {
+			t.Errorf("NormalizeModelKey(%q) = %q, main returned %q", in, got, want)
+		}
+	}
+	if exempt == 0 {
+		t.Fatal("expected the corpus to contain bare public IDs")
+	}
+	// Look-alike spellings never fold onto a public ID's catalog key: the
+	// table matches the exact public spelling only.
+	for in, want := range map[string]string{
+		"mlx-community/Kimi-K3-4bit":   "kimi-k3",
+		"Qwen/Qwen3.5-35B":             "qwen3.5-35b",
+		"google/gemma-4-26b":           "gemma-4-26b",
+		"qwen/claude-opus-5.5":         "claude-opus-5.5",
+		"z-ai/glm-5.3-uncensored":      "z-ai/glm-5.3-uncensored",
+		"kimi-k3-free":                 "kimi-k3",
+		"malibu/mlx-community/kimi-k3": "kimi-k3",
+	} {
+		if got := NormalizeModelKey(in); got != want {
+			t.Errorf("NormalizeModelKey(%q) = %q, want unchanged %q", in, got, want)
 		}
 	}
 	for key, target := range publicModelIDs {
-		if legacyNormalizeModelKey(key) != key {
-			t.Errorf("public key %q is not a legacy normalized form", key)
+		if strings.ContainsAny(key, "/ ") || key != strings.ToLower(key) {
+			t.Errorf("public key %q is not a bare lowercase ID", key)
 		}
 		if _, isExact := exactModelKeyAliases[key]; isExact {
 			t.Errorf("public key %q shadows an exact alias", key)
 		}
-		if legacyNormalizeModelKey(target) != target || NormalizeModelKey(target) != target {
+		if normalizeModelKeyWithoutPublicIDs(target) != target || NormalizeModelKey(target) != target {
 			t.Errorf("public target %q is not a fixed point", target)
 		}
 	}

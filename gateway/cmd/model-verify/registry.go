@@ -112,6 +112,8 @@ type orphanFile struct {
 type Registry struct {
 	Models  []Model
 	Orphans []Orphan
+	// PublicIDLock is the append-only public ID -> catalog key lock (#117).
+	PublicIDLock map[string]string
 }
 
 var requiredModelKeys = [][]string{
@@ -200,6 +202,12 @@ func LoadRegistry(root string) (*Registry, []error) {
 		errs = append(errs, fmt.Errorf("walk %s: %w", registryDir, walkErr))
 	}
 	sort.Slice(reg.Models, func(i, j int) bool { return reg.Models[i].ID < reg.Models[j].ID })
+	lock, err := loadPublicIDLock(root)
+	if err != nil {
+		errs = append(errs, err)
+		lock = map[string]string{}
+	}
+	reg.PublicIDLock = lock
 	return reg, errs
 }
 
@@ -502,13 +510,13 @@ func validateUniqueness(models []Model) []error {
 			continue
 		}
 		claim(strings.ToLower(m.ID), byLower, o, "id", m.ID)
-		claim(config.NormalizeModelKey(m.ID), byNorm, o, "id (normalized)", m.ID)
+		claim(config.NormalizeModelKeyWithoutPublicIDs(m.ID), byNorm, o, "id (normalized)", m.ID)
 	}
 	for _, m := range models {
 		o := owner{m.ID, m.RelPath}
 		for _, a := range m.Aliases {
 			claim(strings.ToLower(a), byLower, o, "alias", a)
-			claim(config.NormalizeModelKey(a), byNorm, o, "alias (normalized)", a)
+			claim(config.NormalizeModelKeyWithoutPublicIDs(a), byNorm, o, "alias (normalized)", a)
 		}
 	}
 	return errs
@@ -562,16 +570,16 @@ func resolveModelByKey(models []Model, key string) (Model, bool) {
 			}
 		}
 	}
-	norm := config.NormalizeModelKey(key)
+	norm := config.NormalizeModelKeyWithoutPublicIDs(key)
 	if norm == "" {
 		return Model{}, false
 	}
 	for _, m := range models {
-		if config.NormalizeModelKey(m.ID) == norm {
+		if config.NormalizeModelKeyWithoutPublicIDs(m.ID) == norm {
 			return m, true
 		}
 		for _, a := range m.Aliases {
-			if config.NormalizeModelKey(a) == norm {
+			if config.NormalizeModelKeyWithoutPublicIDs(a) == norm {
 				return m, true
 			}
 		}

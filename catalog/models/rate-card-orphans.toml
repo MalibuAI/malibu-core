@@ -32,6 +32,7 @@ reason = "Not served by GET /v1/models; drop from the next signed rate-card rele
 
 [[orphan]]
 id = "openuncensored/inkling-2-mini-uncensored"
+public_id = "inkling-2-mini-uncensored"
 reason = "Not served by GET /v1/models; drop from the next signed rate-card release."
 
 [[orphan]]
@@ -48,4 +49,5 @@ reason = "Not served by GET /v1/models; drop from the next signed rate-card rele
 
 [[orphan]]
 id = "z-ai/glm-5.2"
+public_id = "glm-5.2"
 reason = "Not served by GET /v1/models; drop from the next signed rate-card release."

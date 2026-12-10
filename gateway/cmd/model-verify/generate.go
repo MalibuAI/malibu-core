@@ -164,11 +164,21 @@ func Artifacts(reg *Registry) (map[string][]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	lock, err := BuildPublicIDLock(reg)
+	if err != nil {
+		return nil, err
+	}
+	pm, err := BuildPublicIDMap(reg)
+	if err != nil {
+		return nil, err
+	}
 	return map[string][]byte{
 		distDir + "/" + verifiedModelsFile: vm,
 		distDir + "/" + routerMetadataFile: rm,
+		distDir + "/" + publicIDMapFile:    pm,
 		gatewayPublicIDsFile:               gw,
 		coordinatorPublicIDsFile:           co,
+		publicIDLockFile:                   lock,
 	}, nil
 }
 

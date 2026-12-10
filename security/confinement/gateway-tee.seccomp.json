@@ -23,8 +23,6 @@
         "clock_getres",
         "clock_gettime",
         "clock_nanosleep",
-        "clone",
-        "clone3",
         "close",
         "close_range",
         "connect",
@@ -136,6 +134,25 @@
         "writev"
       ],
       "action": "SCMP_ACT_ALLOW"
+    },
+    {
+      "names": ["clone"],
+      "action": "SCMP_ACT_ALLOW",
+      "comment": "Threads only: deny CLONE_NEWNS|NEWUTS|NEWIPC|NEWUSER|NEWPID|NEWNET|NEWCGROUP (mask 0x7E020000), as Docker's default profile does. Go creates threads with CLONE_VM|FS|FILES|SIGHAND|SYSVSEM|THREAD.",
+      "args": [
+        {
+          "index": 0,
+          "value": 2114060288,
+          "valueTwo": 0,
+          "op": "SCMP_CMP_MASKED_EQ"
+        }
+      ]
+    },
+    {
+      "names": ["clone3"],
+      "action": "SCMP_ACT_ERRNO",
+      "errnoRet": 38,
+      "comment": "ENOSYS: clone3 flags live in a struct seccomp cannot inspect; callers fall back to clone."
     }
   ]
 }

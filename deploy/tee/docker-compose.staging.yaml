@@ -1,0 +1,369 @@
+# Malibu gateway + tee-router - TEE staging CVM (Intel TDX, dstack OS >= 0.5.9).
+#
+# This file is the docker_compose_file that dstack measures into compose_hash,
+# together with deploy/tee/pre-launch.sh (pre_launch_script) and the port
+# policy from deploy/tee/phala.toml. Measured: services, images, hardening, the
+# gateway config and Caddyfile templates below, and the NAMES of the env var
+# references. NOT measured: the values of those variables (secrets, the
+# coordinator / router / upstream endpoints and the model IDs); they arrive as
+# encrypted env vars. See deploy/tee/README.md ("What is and is not measured").
+# scripts/check_tee_compose.py holds the canonical text of this file (only
+# the <pin> fields and TEE_ROUTER_CONFINEMENT_HASH may differ): change both in
+# the same diff (`check_tee_compose.py --print-expected canonical-compose`).
+#
+# Request path:
+#   Phala gateway (TLS, PROXY v2) -> caddy :8080 (proxy_protocol, sets XFF)
+#     -> gateway 172.30.250.3:9443 (trusts only caddy 172.30.250.2/32)
+#     -> tee-router 127.0.0.1:18443 (gateway and tee-router share the `netns`
+#        network namespace: ehbp_upstream_url must be https or loopback)
+#     -> TEE_ROUTER_UPSTREAM_URL (https)
+
+name: malibu-tee-staging
+
+# "unpinned": every pin field below must be the literal <pin>. "pinned": every
+# pin field must hold the values printed by deploy/tee/build-images.sh. When
+# this file changes, CI rebuilds from the pinned image-source-commit and fails
+# unless digests and proof match; later main commits do not affect the pins
+# (README "Pinning").
+x-malibu-pin-state: unpinned
+
+# Measured templates. They contain no dollar sign, so compose interpolation never
+# touches them; @@NAME@@ placeholders are filled by config-init from validated,
+# single-line env values.
+x-malibu-templates:
+  gateway_yaml: &gateway_yaml_template |
+    listen:
+      bind_address: 172.30.250.3
+      port: 9443
+
+    proxy:
+      # Only caddy may set X-Forwarded-For.
+      trusted_cidrs:
+        - 172.30.250.2/32
+
+    public:
+      base_url: "@@GATEWAY_PUBLIC_BASE_URL@@"
+
+    coordinator:
+      # Remote coordinator (buyer and operator APIs behind one HTTPS host,
+      # path-routed): https://<coordinator-link-host>/...
+      buyer_url: "@@COORDINATOR_BUYER_URL@@"
+      operator_url: "@@COORDINATOR_OPERATOR_URL@@"
+      operator_key: env:COORDINATOR_OPERATOR_KEY
+      service_token: env:COORDINATOR_SERVICE_TOKEN
+      require_settlement_trailers: false
+
+    storage:
+      driver: sqlite
+      db_path: /var/lib/malibu-gateway/gateway.db
+
+    auth:
+      key_prefix: mp_
+      key_hash: hmac_sha256
+      key_hash_secret: env:MACPROVIDER_KEY_HASH_SECRET
+      github_oauth_enabled: false
+      demo:
+        signing_secret: env:MACPROVIDER_DEMO_SIGNING_SECRET
+      wallet_sessions:
+        enabled: false
+
+    # Staging mints no public keys: instant signup off (config and kill
+    # switch) and demo sessions paused.
+    kill_switch:
+      demo_only: true
+      all_public_api: false
+      instant_signup_off: true
+
+    features:
+      instant_signup:
+        enabled: false
+      ehbp:
+        enabled: true
+        max_request_bytes: 2097152
+
+    router_backend:
+      enabled: true
+      base_url: "@@ROUTER_BACKEND_BASE_URL@@"
+      api_key: env:MALIBU_ROUTER_API_KEY
+      timeout_s: 120
+      max_concurrency: 16
+      per_model_concurrency: 8
+      breaker_failure_threshold: 5
+      breaker_cooldown_s: 30
+      models:
+        - id: "@@TEE_STAGING_MODEL_ID@@"
+          upstream_id: "@@TEE_STAGING_UPSTREAM_MODEL_ID@@"
+          owned_by: malibu-tee-staging
+          max_output_tokens: 8192
+          context_window: 32768
+          reasoning: false
+          tools: false
+          response_format: false
+          ehbp_enabled: true
+          ehbp_upstream_url: http://127.0.0.1:18443
+          ehbp_inbound_token: env:TEE_ROUTER_INBOUND_TOKEN
+
+  # The proxy_protocol `allow` range is added after the first deploy
+  # (README "Port policy and deploy").
+  caddyfile: &caddyfile_template |
+    {
+        admin off
+        persist_config off
+        auto_https off
+        servers :8080 {
+            listener_wrappers {
+                proxy_protocol {
+                    timeout 5s
+                    fallback_policy require
+                }
+            }
+        }
+    }
+
+    http://:8080 {
+        log {
+            output discard
+        }
+        reverse_proxy 172.30.250.3:9443 {
+            header_up X-Forwarded-For {remote_host}
+            header_up X-Real-IP {remote_host}
+            header_up X-Forwarded-Proto https
+        }
+    }
+
+services:
+  # One-shot renderer: validates the endpoint/model env values (single line,
+  # strict pattern; fails closed otherwise), fills the measured templates and
+  # writes them read-only into the staging-config volume.
+  config-init:
+    image: caddy:2.11.9-alpine@sha256:fc9cbc100585871d18d4e451cca7021785c90a7006087427ae5ceb3e4efe6424
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -eu
+        umask 022
+        nl='
+        '
+        cr="$$(printf '\r')"
+        url_re='^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$$'
+        model_re='^[A-Za-z0-9._/:-]{1,128}$$'
+        fail() { echo "config-init: $$1" >&2; exit 1; }
+        check() {
+          case "$$2" in *"$$nl"* | *"$$cr"*) fail "$$1 must be a single line" ;; esac
+          printf '%s\n' "$$2" | grep -Eq "$$3" || fail "$$1 does not match $$3"
+        }
+        check GATEWAY_PUBLIC_BASE_URL "$${GATEWAY_PUBLIC_BASE_URL:-}" "$$url_re"
+        check COORDINATOR_BUYER_URL "$${COORDINATOR_BUYER_URL:-}" "$$url_re"
+        check COORDINATOR_OPERATOR_URL "$${COORDINATOR_OPERATOR_URL:-}" "$$url_re"
+        check ROUTER_BACKEND_BASE_URL "$${ROUTER_BACKEND_BASE_URL:-}" "$$url_re"
+        check TEE_STAGING_MODEL_ID "$${TEE_STAGING_MODEL_ID:-}" "$$model_re"
+        check TEE_STAGING_UPSTREAM_MODEL_ID "$${TEE_STAGING_UPSTREAM_MODEL_ID:-}" "$$model_re"
+        out="$${CONFIG_OUT_DIR:-/out}"
+        printf '%s\n' "$$GATEWAY_YAML_TEMPLATE" | sed \
+          -e "s|@@GATEWAY_PUBLIC_BASE_URL@@|$$GATEWAY_PUBLIC_BASE_URL|g" \
+          -e "s|@@COORDINATOR_BUYER_URL@@|$$COORDINATOR_BUYER_URL|g" \
+          -e "s|@@COORDINATOR_OPERATOR_URL@@|$$COORDINATOR_OPERATOR_URL|g" \
+          -e "s|@@ROUTER_BACKEND_BASE_URL@@|$$ROUTER_BACKEND_BASE_URL|g" \
+          -e "s|@@TEE_STAGING_MODEL_ID@@|$$TEE_STAGING_MODEL_ID|g" \
+          -e "s|@@TEE_STAGING_UPSTREAM_MODEL_ID@@|$$TEE_STAGING_UPSTREAM_MODEL_ID|g" \
+          > "$$out/.gateway.yaml.tmp"
+        if grep -q '@@' "$$out/.gateway.yaml.tmp"; then fail "unrendered placeholder in gateway.yaml"; fi
+        printf '%s\n' "$$CADDYFILE_TEMPLATE" > "$$out/.Caddyfile.tmp"
+        chmod 0444 "$$out/.gateway.yaml.tmp" "$$out/.Caddyfile.tmp"
+        mv -f "$$out/.gateway.yaml.tmp" "$$out/gateway.yaml"
+        mv -f "$$out/.Caddyfile.tmp" "$$out/Caddyfile"
+        echo "config-init: rendered gateway.yaml and Caddyfile"
+    environment:
+      GATEWAY_YAML_TEMPLATE: *gateway_yaml_template
+      CADDYFILE_TEMPLATE: *caddyfile_template
+      GATEWAY_PUBLIC_BASE_URL: ${GATEWAY_PUBLIC_BASE_URL:?required}
+      COORDINATOR_BUYER_URL: ${COORDINATOR_BUYER_URL:?required}
+      COORDINATOR_OPERATOR_URL: ${COORDINATOR_OPERATOR_URL:?required}
+      ROUTER_BACKEND_BASE_URL: ${ROUTER_BACKEND_BASE_URL:?required}
+      TEE_STAGING_MODEL_ID: ${TEE_STAGING_MODEL_ID:?required}
+      TEE_STAGING_UPSTREAM_MODEL_ID: ${TEE_STAGING_UPSTREAM_MODEL_ID:?required}
+    volumes:
+      - staging-config:/out
+    network_mode: none
+    read_only: true
+    cap_drop:
+      - ALL
+    ipc: private
+    pids_limit: 32
+    ulimits:
+      core:
+        soft: 0
+        hard: 0
+    security_opt:
+      - no-new-privileges:true
+    restart: "no"
+    logging:
+      driver: none
+
+  # Holds the network namespace shared by gateway and tee-router, so either
+  # can restart without stranding the other on a dead namespace.
+  netns:
+    image: registry.k8s.io/pause:3.10.1@sha256:e5b941ef8f71de54dc3a13398226c269ba217d06650a21bd3afcf9d890cf1f41
+    networks:
+      edge:
+        ipv4_address: 172.30.250.3
+    read_only: true
+    cap_drop:
+      - ALL
+    ipc: private
+    pids_limit: 8
+    ulimits:
+      core:
+        soft: 0
+        hard: 0
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+    logging:
+      driver: none
+
+  caddy:
+    image: caddy:2.11.9-alpine@sha256:fc9cbc100585871d18d4e451cca7021785c90a7006087427ae5ceb3e4efe6424
+    command: ["caddy", "run", "--adapter", "caddyfile", "--config", "/etc/malibu/Caddyfile"]
+    user: "65532:65532"
+    environment:
+      XDG_CONFIG_HOME: /tmp/caddy-config
+      XDG_DATA_HOME: /tmp/caddy-data
+    depends_on:
+      config-init:
+        condition: service_completed_successfully
+        restart: true
+      gateway:
+        condition: service_started
+    ports:
+      - "8080:8080"
+    volumes:
+      - staging-config:/etc/malibu:ro
+    networks:
+      edge:
+        ipv4_address: 172.30.250.2
+    read_only: true
+    cap_drop:
+      - ALL
+    # Runs as non-root on :8080 and needs no privilege. The official caddy
+    # binary carries file capability cap_net_bind_service, and exec fails with
+    # EPERM unless that capability is in the bounding set; no-new-privileges
+    # keeps a non-root process from actually gaining it.
+    cap_add:
+      - NET_BIND_SERVICE
+    ipc: private
+    pids_limit: 256
+    ulimits:
+      core:
+        soft: 0
+        hard: 0
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m
+    restart: unless-stopped
+    logging:
+      driver: none
+
+  gateway:
+    # image-source-commit: <pin>
+    # image-inputs-id: <pin>
+    image: ghcr.io/malibuai/malibu-core-gateway@sha256:<pin>
+    command: ["-config", "/etc/malibu/gateway.yaml"]
+    depends_on:
+      config-init:
+        condition: service_completed_successfully
+        restart: true
+      netns:
+        condition: service_started
+    network_mode: service:netns
+    environment:
+      COORDINATOR_OPERATOR_KEY: ${COORDINATOR_OPERATOR_KEY:?required}
+      COORDINATOR_SERVICE_TOKEN: ${COORDINATOR_SERVICE_TOKEN:?required}
+      MACPROVIDER_KEY_HASH_SECRET: ${MACPROVIDER_KEY_HASH_SECRET:?required}
+      MACPROVIDER_DEMO_SIGNING_SECRET: ${MACPROVIDER_DEMO_SIGNING_SECRET:?required}
+      MALIBU_ROUTER_API_KEY: ${MALIBU_ROUTER_API_KEY:?required}
+      TEE_ROUTER_INBOUND_TOKEN: ${TEE_ROUTER_INBOUND_TOKEN:?required}
+    volumes:
+      - staging-config:/etc/malibu:ro
+      - gateway-data:/var/lib/malibu-gateway
+    read_only: true
+    cap_drop:
+      - ALL
+    ipc: private
+    pids_limit: 512
+    ulimits:
+      core:
+        soft: 0
+        hard: 0
+    # Docker's default seccomp profile. gateway-tee.seccomp.json is the
+    # tee-router profile; it omits syscalls that SQLite and the settlement
+    # journal use (README "Hardening").
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=32m
+    restart: unless-stopped
+    logging:
+      driver: none
+
+  tee-router:
+    # image-source-commit: <pin>
+    # image-inputs-id: <pin>
+    image: ghcr.io/malibuai/malibu-core-tee-router@sha256:<pin>
+    depends_on:
+      netns:
+        condition: service_started
+    # Same namespace as the gateway: listens on loopback only.
+    network_mode: service:netns
+    environment:
+      TEE_ROUTER_LISTEN: 127.0.0.1:18443
+      TEE_ROUTER_UPSTREAM_URL: ${TEE_ROUTER_UPSTREAM_URL:?required}
+      TEE_ROUTER_UPSTREAM_API_KEY: ${TEE_ROUTER_UPSTREAM_API_KEY:?required}
+      TEE_ROUTER_INBOUND_TOKEN: ${TEE_ROUTER_INBOUND_TOKEN:?required}
+      TEE_ROUTER_BOUNDARY: tee
+      TEE_ROUTER_REQUIRE_EHBP: "true"
+      TEE_ROUTER_STRICT_ZDR: "true"
+      TEE_ROUTER_TDX_QUOTE_SOCKET: /var/run/dstack.sock
+      # sha256 of security/confinement/gateway-tee.seccomp.json, the profile
+      # installed by pre-launch.sh and applied below (security_opt).
+      TEE_ROUTER_CONFINEMENT_HASH: c01ac14c46d0058f8e4dfedd410f307f70db977216c51ec5fd372205103648ce
+      # sha256 of the tee-router binary ZDR proof printed by tee-images.yml.
+      TEE_ROUTER_BINARY_ZDR_PROOF_SHA256: <pin>
+    volumes:
+      # The only mount: the dstack guest-agent socket, read-only. RAM-only
+      # otherwise (no key file, no data volume).
+      - type: bind
+        source: /var/run/dstack.sock
+        target: /var/run/dstack.sock
+        read_only: true
+    read_only: true
+    cap_drop:
+      - ALL
+    ipc: private
+    pids_limit: 256
+    ulimits:
+      core:
+        soft: 0
+        hard: 0
+    security_opt:
+      - no-new-privileges:true
+      - seccomp:/dstack/malibu-confinement/gateway-tee.seccomp.json
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m
+    restart: unless-stopped
+    logging:
+      driver: none
+
+networks:
+  edge:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.30.250.0/29
+
+volumes:
+  # KMS-encrypted CVM disk: gateway.db and <db dir>/settlement-journal.
+  gateway-data:
+  # Rendered configs, rewritten by config-init on every up. No secrets.
+  staging-config:

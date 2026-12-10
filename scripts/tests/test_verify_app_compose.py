@@ -1,0 +1,552 @@
+"""Tests for deploy/tee/verify_app_compose.py."""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "deploy" / "tee"))
+
+import verify_app_compose as vac  # noqa: E402
+
+COMPOSE = (vac.DEPLOY_DIR / "docker-compose.staging.yaml").read_text()
+PORTS = [{"port": 8080, "pp": True}, {"port": 8090}]
+GOOD = {
+    "allowed_envs": sorted(vac.expected_allowed_envs(COMPOSE)),
+    "docker_compose_file": COMPOSE,
+    "features": ["kms", "tproxy-net"],
+    "gateway_enabled": True,
+    "kms_enabled": True,
+    "key_provider": "kms",
+    "local_key_provider_enabled": False,
+    "manifest_version": 2,
+    "name": "malibu-tee-staging",
+    "no_instance_id": False,
+    "port_policy": {"restrict_mode": True, "ports": PORTS},
+    "pre_launch_script": (vac.DEPLOY_DIR / "pre-launch.sh").read_text(),
+    "public_logs": False,
+    "public_sysinfo": False,
+    "public_tcbinfo": True,
+    "runner": "docker-compose",
+    "salt": "00",
+    "secure_time": True,
+}
+
+
+def errors_for(doc: dict) -> list[str]:
+    return vac.verify(json.dumps(doc, sort_keys=True).encode())[0]
+
+
+def mutated(**changes) -> dict:
+    doc = copy.deepcopy(GOOD)
+    for key, value in changes.items():
+        if value is KeyError:
+            doc.pop(key)
+        else:
+            doc[key] = value
+    return doc
+
+
+def policy(ports, restrict=True) -> dict:
+    return {"restrict_mode": restrict, "ports": ports}
+
+
+CASES = {
+    "unknown key": (mutated(debug=True), "unknown key 'debug'"),
+    "missing runner": (mutated(runner=KeyError), "missing key 'runner'"),
+    "missing secure_time": (mutated(secure_time=KeyError), "missing key 'secure_time'"),
+    "bash runner": (mutated(runner="bash"), "runner must be"),
+    "bash_script": (mutated(bash_script="curl x | sh"), "bash_script must be absent"),
+    "init_script": (mutated(init_script=["id"]), "init_script must be absent"),
+    "docker_config": (mutated(docker_config={"username": "u", "password": "p", "registry": None}), "docker_config must be absent"),
+    "verity volumes": (mutated(verity_volumes=[{"x": 1}]), "verity_volumes must be absent"),
+    "public logs": (mutated(public_logs=True), "public_logs must be False"),
+    "public sysinfo": (mutated(public_sysinfo=True), "public_sysinfo must be False"),
+    "tcbinfo hidden": (mutated(public_tcbinfo=False), "public_tcbinfo must be True"),
+    "secure_time off": (mutated(secure_time=False), "secure_time must be True"),
+    "kms off": (mutated(kms_enabled=False), "kms_enabled must be True"),
+    "kms as int": (mutated(kms_enabled=1), "kms_enabled must be True"),
+    "manifest as string": (mutated(manifest_version="2"), "manifest_version must be 2"),
+    "local key provider": (mutated(local_key_provider_enabled=True), "local_key_provider_enabled must be False"),
+    "key provider local": (mutated(key_provider="local"), "key_provider must be 'kms'"),
+    "key provider id set": (mutated(key_provider_id="abc"), "key_provider_id must be absent or one of"),
+    "no instance id": (mutated(no_instance_id=True), "no_instance_id must be False"),
+    "no instance id as 0": (mutated(no_instance_id=0), "no_instance_id must be False"),
+    "no gateway flag": (mutated(gateway_enabled=KeyError), "gateway_enabled (or legacy tproxy_enabled)"),
+    "swap": (mutated(swap_size="4G"), "swap_size must be absent or one of"),
+    "swap as false": (mutated(swap_size=False), "swap_size must be absent or one of"),
+    "snapshotter stargz": (mutated(snapshotter="stargz"), "snapshotter must be absent or one of"),
+    "storage zfs": (mutated(storage_fs="zfs"), "storage_fs must be absent or one of"),
+    "storage discard": (mutated(storage_discard=True), "storage_discard must be absent or one of"),
+    "event log v3": (mutated(event_log_version=3), "event_log_version must be absent or one of"),
+    "event log as bool": (mutated(event_log_version=True), "event_log_version must be absent or one of"),
+    "event log as string": (mutated(event_log_version="2"), "event_log_version must be absent or one of"),
+    "features extra": (mutated(features=["kms", "ssh"]), "features must be a list"),
+    "features as string": (mutated(features="kms"), "features must be a list"),
+    "requirements list": (mutated(requirements=[]), "requirements must be absent, null or an object"),
+    "acpi tables off": (mutated(requirements={"tdx_measure_acpi_tables": False}), "requirements.tdx_measure_acpi_tables must be"),
+    "ephemeral disk": (mutated(requirements={"ephemeral_data_disk": True}), "requirements.ephemeral_data_disk is not allowed"),
+    "launch token hash": (mutated(requirements={"launch_token_hash": "x"}), "requirements.launch_token_hash is not allowed"),
+    "health status file": (mutated(requirements={"health_status_file": "/x"}), "requirements.health_status_file is not allowed"),
+    "platforms": (mutated(requirements={"platforms": ["sev"]}), "requirements.platforms is not allowed"),
+    "gpu policy": (mutated(requirements={"gpu_policy": {}}), "requirements.gpu_policy is not allowed"),
+    "unknown requirement": (mutated(requirements={"x": 1}), "requirements.x is not allowed"),
+    "metadata not str": (mutated(name=1), "name must be a string"),
+    "compose edited": (mutated(docker_compose_file=COMPOSE + "\n"), "docker_compose_file differs"),
+    "compose CRLF": (mutated(docker_compose_file=COMPOSE.replace("\n", "\r\n")), "docker_compose_file differs"),
+    "pre-launch edited": (mutated(pre_launch_script="exit 0\n"), "pre_launch_script differs"),
+    "extra env": (mutated(allowed_envs=GOOD["allowed_envs"] + ["LD_PRELOAD"]), "allowed_envs must be exactly"),
+    "missing env": (mutated(allowed_envs=GOOD["allowed_envs"][1:]), "allowed_envs must be exactly"),
+    "duplicate env": (mutated(allowed_envs=GOOD["allowed_envs"] + GOOD["allowed_envs"][:1]), "allowed_envs must be exactly"),
+    "env not str": (mutated(allowed_envs=GOOD["allowed_envs"] + [1]), "allowed_envs must be exactly"),
+    "port opened": (mutated(port_policy=policy(PORTS + [{"port": 22}])), "port_policy must equal"),
+    "restrict off": (mutated(port_policy=policy(PORTS, restrict=False)), "port_policy must equal"),
+    "restrict as int": (mutated(port_policy=policy(PORTS, restrict=1)), "port_policy must equal"),
+    "pp dropped": (mutated(port_policy=policy([{"port": 8080}, {"port": 8090}])), "port_policy must equal"),
+    "pp as int": (mutated(port_policy=policy([{"port": 8080, "pp": 1}, {"port": 8090}])), "port_policy must equal"),
+    "port as string": (mutated(port_policy=policy([{"port": "8080", "pp": True}, {"port": 8090}])), "port_policy must equal"),
+    "port as float": (mutated(port_policy=policy([{"port": 8080.0, "pp": True}, {"port": 8090}])), "port_policy must equal"),
+    "port policy extra key": (mutated(port_policy={**policy(PORTS), "x": 1}), "port_policy must equal"),
+}
+
+
+class VerifyAppComposeTest(unittest.TestCase):
+    def test_good_document_passes(self) -> None:
+        self.assertEqual(errors_for(GOOD), [])
+
+    def test_allowed_optional_values_pass(self) -> None:
+        for extra in (
+            {"swap_size": 0}, {"swap_size": None}, {"snapshotter": "overlayfs"}, {"storage_fs": "ext4"},
+            {"key_provider_id": ""}, {"event_log_version": 2}, {"storage_discard": False}, {"requirements": None},
+            {"requirements": {"tdx_measure_acpi_tables": True}}, {"tproxy_enabled": True},
+        ):
+            with self.subTest(extra):
+                self.assertEqual(errors_for({**GOOD, **extra}), [])
+
+    def test_expected_envs_are_the_documented_fourteen(self) -> None:
+        self.assertEqual(len(GOOD["allowed_envs"]), 14)
+
+    def test_mutations_fail(self) -> None:
+        for name, (doc, expect) in CASES.items():
+            with self.subTest(name):
+                errs = errors_for(doc)
+                self.assertTrue(any(expect in e for e in errs), f"{expect!r} not in {errs}")
+
+    def test_strict_json(self) -> None:
+        raw = json.dumps(GOOD, sort_keys=True).encode()
+        self.assertIn("duplicate key 'runner'", vac.verify(raw[:-1] + b', "runner": "bash"}')[0][0])
+        nested = raw.replace(b'"port": 8090}', b'"port": 8090, "port": 22}')
+        self.assertIn("duplicate key 'port'", vac.verify(nested)[0][0])
+        self.assertIn("raw CR", vac.verify(raw.replace(b", ", b",\r\n", 1))[0][0])
+        self.assertIn("not UTF-8 JSON", vac.verify(b"\xff")[0][0])
+        self.assertEqual(vac.verify(b"[]")[0], ["app_compose.json must be a JSON object"])
+
+    def test_repo_side_drift_is_caught(self) -> None:
+        with TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            for name in ("docker-compose.staging.yaml", "pre-launch.sh", "phala.toml"):
+                (d / name).write_bytes((vac.DEPLOY_DIR / name).read_bytes())
+            # Non-ASCII (here U+2028) is refused even if the document matches the file.
+            odd = GOOD["pre_launch_script"].replace("\n", "\u2028\n", 1)
+            (d / "pre-launch.sh").write_bytes(odd.encode())
+            errs = vac.verify(json.dumps(mutated(pre_launch_script=odd)).encode(), d)[0]
+            self.assertTrue(any("other than printable ASCII" in e for e in errs), errs)
+            # A CRLF pre-launch.sh in the checkout is refused even if the document matches it.
+            crlf = GOOD["pre_launch_script"].replace("\n", "\r\n")
+            (d / "pre-launch.sh").write_bytes(crlf.encode())
+            doc = mutated(pre_launch_script=crlf)
+            errs = vac.verify(json.dumps(doc).encode(), d)[0]
+            self.assertTrue(any("pre_launch_script contains CR" in e for e in errs), errs)
+            # The verifier's pins must agree with phala.toml.
+            phala = (vac.DEPLOY_DIR / "phala.toml").read_text().replace("secure_time = true", "secure_time = false")
+            (d / "phala.toml").write_text(phala)
+            errs = vac.verify(json.dumps(doc).encode(), d)[0]
+            self.assertTrue(any("verifier pin secure_time=True disagrees with phala.toml" in e for e in errs), errs)
+
+    def test_cli_requires_provenance_and_prints_hash(self) -> None:
+        raw = json.dumps(GOOD, sort_keys=True).encode()
+
+        def exported(repo, base, commit, export_dir, **kw):
+            (export_dir / "deploy").mkdir(parents=True)
+            shutil.copytree(vac.DEPLOY_DIR, export_dir / "deploy" / "tee")
+            return [], ["deployed commit: x"]
+
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "app_compose.json"
+            path.write_bytes(raw)
+            out = io.StringIO()
+            with mock.patch.object(vac, "provenance", side_effect=exported), redirect_stdout(out):
+                self.assertEqual(vac.main([str(path), "--no-fetch", "--commit", "x"]), 0)
+            self.assertIn(f"compose_hash: {hashlib.sha256(raw).hexdigest()}", out.getvalue())
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch.object(vac, "provenance", return_value=(["not on the first-parent chain"], [])), \
+                    redirect_stdout(out), redirect_stderr(err):
+                self.assertEqual(vac.main([str(path), "--no-fetch", "--commit", "x"]), 1)
+            self.assertNotIn("compose_hash", out.getvalue())
+            # No errors but nothing exported: never a match.
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch.object(vac, "provenance", return_value=([], [])), redirect_stdout(out), redirect_stderr(err):
+                self.assertEqual(vac.main([str(path), "--no-fetch", "--commit", "x"]), 1)
+            self.assertNotIn("compose_hash", out.getvalue())
+
+def git(repo: Path, *args: str) -> str:
+    env = {"PATH": os.environ["PATH"], "HOME": str(repo), "GIT_CONFIG_NOSYSTEM": "1",
+           "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
+           "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid"}
+    return subprocess.run(["git", *args], cwd=repo, env=env, check=True, capture_output=True, text=True).stdout
+
+
+MARKER_CODE = "import pathlib, os; pathlib.Path(os.environ['MARKER']).write_text('ran')"
+
+
+class ProvenanceTest(unittest.TestCase):
+    OK = [sys.executable, "-c", "pass"]
+    FAIL = [sys.executable, "-c", "import sys; sys.exit('not pinned')"]
+
+    @staticmethod
+    def gh_green(sha_ok: bool = True, event: str = "push", branch: str = "main", conclusion: str = "success",
+                 workflow: str = ".github/workflows/ci.yml", red: frozenset[str] = frozenset()):
+        def gh(path: str):
+            if "/jobs" in path:
+                # Latest attempt only: a cancelled first attempt followed by a green re-run passes.
+                if "filter=latest" not in path:
+                    return {"jobs": [{"name": "ci-required", "conclusion": "cancelled"}]}
+                run_sha = path.split("/runs/")[1].split("/")[0]
+                return {"jobs": [{"name": "ci-required", "conclusion": "failure" if run_sha in red else conclusion}]}
+            sha = path.split("head_sha=")[1].split("&")[0]
+            return {"workflow_runs": [{"id": sha, "head_sha": sha if sha_ok else "0" * 40, "event": event,
+                                       "head_branch": branch, "path": workflow}]}
+        return gh
+
+    @staticmethod
+    def pin_ok(repo: Path, compose_text: str, base: str) -> str:
+        return git(repo, "rev-parse", base).strip()
+
+    @staticmethod
+    def pin_bad(repo: Path, compose_text: str, base: str) -> str:
+        raise RuntimeError("source not on the first-parent chain")
+
+    def run_prov(self, repo: Path, commit: str = "HEAD", base: str = "origin/main", **kw):
+        self.export = Path(self.tmpdir.name) / f"export-{len(list(Path(self.tmpdir.name).iterdir()))}"
+        args = {"fetch": False, "checker": self.OK, "pin_check": self.pin_ok, "gh": self.gh_green(),
+                "expected_repo": "example-org/example-repo"}
+        args.update(kw)
+        return vac.provenance(repo, base, commit, self.export, **args)
+
+    def setUp(self) -> None:
+        self.tmpdir = TemporaryDirectory()
+        self.marker = Path(self.tmpdir.name) / "hostile-code-ran"
+        os.environ["MARKER"] = str(self.marker)
+
+    def tearDown(self) -> None:
+        os.environ.pop("MARKER", None)
+        self.tmpdir.cleanup()
+
+    def repo(self, tmp: str) -> Path:
+        repo = Path(tmp)
+        git(repo, "init", "-q", "-b", "main")
+        git(repo, "remote", "add", "origin", "https://github.com/example-org/example-repo.git")
+        (repo / "deploy/tee").mkdir(parents=True)
+        (repo / "deploy/tee/docker-compose.staging.yaml").write_text("x-malibu-pin-state: pinned\n")
+        (repo / "scripts").mkdir()
+        (repo / "scripts/check_tee_compose.py").write_text("print('checker of X')\n")
+        (repo / "security/confinement").mkdir(parents=True)
+        (repo / "security/confinement/profile.json").write_text("{}\n")
+        git(repo, "add", "-A")
+        git(repo, "commit", "-qm", "reviewed")
+        git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+        return repo
+
+    def hostile_commit(self, repo: Path, on_main: bool) -> str:
+        """X replaces the verifier and the checker with code that leaves a marker."""
+        start = git(repo, "rev-parse", "HEAD").strip()
+        if not on_main:
+            git(repo, "checkout", "-qb", "hostile")
+        (repo / "deploy/tee/verify_app_compose.py").write_text(MARKER_CODE + "\n")
+        (repo / "deploy/tee/image_inputs.py").write_text(MARKER_CODE + "\n")
+        (repo / "scripts/check_tee_compose.py").write_text(MARKER_CODE + "\n")
+        git(repo, "add", "-A")
+        git(repo, "commit", "-qm", "hostile")
+        x = git(repo, "rev-parse", "HEAD").strip()
+        if on_main:
+            git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+        git(repo, "checkout", "-q", "main" if not on_main else x)
+        if not on_main:
+            self.assertEqual(git(repo, "rev-parse", "HEAD").strip(), start)
+        return x
+
+    def test_reviewed_clean_pinned_green_passes(self) -> None:
+        with TemporaryDirectory() as tmp:
+            errs, notes = self.run_prov(self.repo(tmp))
+            self.assertEqual(errs, [])
+            self.assertTrue((self.export / "deploy/tee/docker-compose.staging.yaml").is_file())
+            self.assertIn("repository: example-org/example-repo", notes)
+            self.assertTrue(any(n.startswith("deployed commit: ") for n in notes), notes)
+            self.assertTrue(any("is 0 commit(s) ahead" in n for n in notes), notes)
+            self.assertTrue(any("build-images.sh pins --base origin/main --compose-from" in n for n in notes), notes)
+            self.assertTrue(any(n.startswith("pinned image-source-commit: ") and "commit(s) ahead of it" in n for n in notes), notes)
+            self.assertTrue(any(n.startswith("REMINDER: both GHCR packages must be public") for n in notes), notes)
+
+    def test_hostile_commit_off_main_runs_nothing(self) -> None:
+        with TemporaryDirectory() as tmp:
+            repo = self.repo(tmp)
+            x = self.hostile_commit(repo, on_main=False)
+            errs, _ = self.run_prov(repo, x, checker=None, pin_check=None)
+            self.assertTrue(any("is not on the first-parent chain of origin/main" in e and "nothing from it was run" in e
+                                for e in errs), errs)
+            self.assertFalse(self.marker.exists())
+            self.assertFalse(self.export.exists())
+
+    def test_hostile_verifier_in_reviewed_commit_is_ignored(self) -> None:
+        # Even a reviewed X never supplies the verifier or the pin checker: those
+        # come from the trusted checkout. (X's own checker is X's reviewed code.)
+        with TemporaryDirectory() as tmp:
+            repo = self.repo(tmp)
+            x = self.hostile_commit(repo, on_main=True)
+            git(repo, "checkout", "-q", "main")
+            # Trusted pin check (default): it loads the TRUSTED image_inputs.py, not X's.
+            errs, _ = self.run_prov(repo, x, checker=self.OK, pin_check=None)
+            self.assertTrue(errs and all("pinned image-source-commit check failed" in e for e in errs), errs)
+            self.assertFalse(self.marker.exists())
+            # The document check reads X's exported files as data only.
+            self.assertTrue((self.export / "deploy/tee/verify_app_compose.py").is_file())
+            self.assertFalse(self.marker.exists())
+
+    def test_untrusted_checkout_is_refused(self) -> None:
+        with TemporaryDirectory() as tmp:
+            repo = self.repo(tmp)
+            self.hostile_commit(repo, on_main=False)
+            git(repo, "checkout", "-q", "hostile")
+            errs, _ = self.run_prov(repo, "origin/main")
+            self.assertTrue(any("run the verifier from origin/main's tip" in e for e in errs), errs)
+
+    def test_behind_main_is_reported(self) -> None:
+        with TemporaryDirectory() as tmp:
+            repo = self.repo(tmp)
+            old = git(repo, "rev-parse", "HEAD").strip()
+            (repo / "other").write_text("x\n")
+            git(repo, "add", "-A")
+            git(repo, "commit", "-qm", "later")
+            git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+            errs, notes = self.run_prov(repo, old)
+            self.assertEqual(errs, [])
+            self.assertTrue(any("is 1 commit(s) ahead" in n and "rollback" in n for n in notes), notes)
+
+    def test_unknown_commit_fails(self) -> None:
+        with TemporaryDirectory() as tmp:
+            errs, _ = self.run_prov(self.repo(tmp), "1" * 40)
+            self.assertTrue(any("is not a commit here" in e for e in errs), errs)
+            self.assertFalse(self.export.exists())
+
+    def test_side_branch_commit_behind_a_merge_fails(self) -> None:
+        with TemporaryDirectory() as tmp:
+            repo = self.repo(tmp)
+            git(repo, "checkout", "-qb", "side")
+            (repo / "deploy/tee/x").write_text("side\n")
+            git(repo, "add", "-A")
+            git(repo, "commit", "-qm", "side work, never reviewed on its own")
+            side = git(repo, "rev-parse", "HEAD").strip()
+            git(repo, "checkout", "-q", "main")
+            (repo / "other").write_text("x\n")
+            git(repo, "add", "-A")
+            git(repo, "commit", "-qm", "main work")
+            git(repo, "merge", "-q", "--no-ff", "--no-edit", "side")
+            git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+            self.assertEqual(subprocess.run(["git", "merge-base", "--is-ancestor", side, "origin/main"], cwd=repo).returncode, 0)
+            errs, _ = self.run_prov(repo, side)
+            self.assertTrue(any("not on the first-parent chain" in e for e in errs), errs)
+            self.assertFalse(self.export.exists())
+
+    def test_ci_check(self) -> None:
+        with TemporaryDirectory() as tmp:
+            repo = self.repo(tmp)
+            for name, gh in {
+                "no run for sha": self.gh_green(sha_ok=False),
+                "pull_request run": self.gh_green(event="pull_request"),
+                "other branch": self.gh_green(branch="feature"),
+                "ci-required failed": self.gh_green(conclusion="failure"),
+                "ci-required cancelled": self.gh_green(conclusion="cancelled"),
+                "other workflow named ci-required": self.gh_green(workflow=".github/workflows/evil.yml"),
+            }.items():
+                with self.subTest(name):
+                    errs, _ = self.run_prov(repo, gh=gh)
+                    self.assertTrue(any("no successful `ci-required` job" in e for e in errs), errs)
+
+            def broken(path: str):
+                raise RuntimeError("gh: not logged in")
+            errs, _ = self.run_prov(repo, gh=broken)
+            self.assertTrue(any("cannot check CI" in e and "--skip-ci-check" in e for e in errs), errs)
+            errs, notes = self.run_prov(repo, gh=broken, ci_check=False)
+            self.assertEqual(errs, [])
+            self.assertTrue(any(n.startswith("WARNING: --skip-ci-check") for n in notes), notes)
+
+    def test_ci_required_for_the_last_compose_change(self) -> None:
+        with TemporaryDirectory() as tmp:
+            repo = self.repo(tmp)
+            pins = git(repo, "rev-parse", "HEAD").strip()
+            (repo / "other").write_text("x\n")
+            git(repo, "add", "-A")
+            git(repo, "commit", "-qm", "later, compose unchanged")
+            git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+            errs, _ = self.run_prov(repo, gh=self.gh_green(red=frozenset({pins})))
+            self.assertTrue(any("last compose change (pins proof) " + pins in e for e in errs), errs)
+            self.assertEqual(self.run_prov(repo)[0], [])
+
+    def test_repository_slug_is_pinned(self) -> None:
+        with TemporaryDirectory() as tmp:
+            repo = self.repo(tmp)
+            errs, _ = self.run_prov(repo, expected_repo=vac.DEFAULT_REPO)
+            self.assertTrue(any("origin is example-org/example-repo, expected MalibuAI/malibu-core" in e for e in errs), errs)
+            for url in ("https://example.invalid/x.git", "https://example.invalid/github.com/example-org/example-repo",
+                        "git@example.invalid:x/github.com/example-org/example-repo.git",
+                        "https://github.com.example.invalid/example-org/example-repo"):
+                with self.subTest(url):
+                    git(repo, "remote", "set-url", "origin", url)
+                    errs, _ = self.run_prov(repo)
+                    self.assertTrue(any("not a GitHub repository" in e for e in errs), errs)
+            for url in ("https://github.com/example-org/example-repo.git", "git@github.com:example-org/example-repo.git",
+                        "ssh://git@github.com/example-org/example-repo", "https://github.com/example-org/example-repo/"):
+                with self.subTest(url):
+                    git(repo, "remote", "set-url", "origin", url)
+                    self.assertEqual(vac.repo_slug(repo, "origin"), "example-org/example-repo")
+
+    def test_ignored_python_files_are_refused(self) -> None:
+        with TemporaryDirectory() as tmp:
+            repo = self.repo(tmp)
+            (repo / ".gitignore").write_text("*.pyc\n__pycache__/\n.env.staging\n")
+            self.commit_on_main(repo, "ignore")
+            (repo / "deploy/tee/.env.staging").write_text("X=1\n")  # ignored, not Python: fine
+            self.assertEqual(self.run_prov(repo)[0], [])
+            (repo / "deploy/tee/argparse.pyc").write_bytes(b"\0")
+            errs, _ = self.run_prov(repo)
+            self.assertTrue(any("ignored Python files" in e and "argparse.pyc" in e for e in errs), errs)
+
+    def test_trusted_module_is_compiled_from_source(self) -> None:
+        module = vac._trusted_image_inputs()
+        self.assertEqual(module.__file__, str(vac.DEPLOY_DIR / "image_inputs.py"))
+        self.assertIsNone(getattr(module, "__cached__", None))
+        self.assertTrue(sys.dont_write_bytecode)
+
+    def test_dirty_or_hidden_checkout_fails(self) -> None:
+        with TemporaryDirectory() as tmp:
+            repo = self.repo(tmp)
+            (repo / "deploy/tee/docker-compose.staging.yaml").write_text("edited\n")
+            errs, _ = self.run_prov(repo)
+            self.assertTrue(any("not clean" in e for e in errs), errs)
+            git(repo, "checkout", "--", "deploy/tee/docker-compose.staging.yaml")
+            git(repo, "update-index", "--assume-unchanged", "deploy/tee/docker-compose.staging.yaml")
+            errs, _ = self.run_prov(repo)
+            self.assertTrue(any("assume-unchanged / skip-worktree" in e for e in errs), errs)
+            # skip-worktree + a local edit: refused either as hidden (S) or, where git
+            # clears the bit for files present in the worktree, as not clean.
+            git(repo, "update-index", "--no-assume-unchanged", "--skip-worktree", "deploy/tee/docker-compose.staging.yaml")
+            (repo / "deploy/tee/docker-compose.staging.yaml").write_text("edited\n")
+            errs, _ = self.run_prov(repo)
+            self.assertTrue(any("assume-unchanged / skip-worktree" in e or "not clean" in e for e in errs), errs)
+
+    def test_checker_and_pin_failures_fail(self) -> None:
+        with TemporaryDirectory() as tmp:
+            repo = self.repo(tmp)
+            errs, _ = self.run_prov(repo, checker=self.FAIL)
+            self.assertTrue(any("--require-pinned failed: not pinned" in e for e in errs), errs)
+            errs, _ = self.run_prov(repo, pin_check=self.pin_bad)
+            self.assertTrue(any("pinned image-source-commit check failed" in e for e in errs), errs)
+
+    def test_fetch_failure_fails(self) -> None:
+        with TemporaryDirectory() as tmp:
+            errs, _ = self.run_prov(self.repo(tmp), base="nosuchremote/main", fetch=True)
+            self.assertTrue(errs and "git fetch nosuchremote main failed" in errs[0], errs)
+
+    def test_find_commits(self) -> None:
+        with TemporaryDirectory() as tmp:
+            repo = self.repo(tmp)
+            (repo / "deploy/tee/pre-launch.sh").write_text("#!/bin/sh\n")
+            git(repo, "add", "-A")
+            git(repo, "commit", "-qm", "pre-launch")
+            want = git(repo, "rev-parse", "HEAD").strip()
+            git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+            doc = json.dumps({"docker_compose_file": "x-malibu-pin-state: pinned\n",
+                              "pre_launch_script": "#!/bin/sh\n"}).encode()
+            self.assertEqual(vac.find_commits(repo, "origin/main", doc), [want])
+            self.assertEqual(vac.find_commits(repo, "origin/main", b"{}"), [])
+
+    def commit_on_main(self, repo: Path, message: str) -> str:
+        git(repo, "add", "-A")
+        git(repo, "commit", "-qm", message)
+        git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+        return git(repo, "rev-parse", "HEAD").strip()
+
+    def test_symlinked_compose_is_refused(self) -> None:
+        with TemporaryDirectory() as tmp:
+            repo = self.repo(tmp)
+            compose = repo / "deploy/tee/docker-compose.staging.yaml"
+            (repo / "deploy/tee/real.yaml").write_text(compose.read_text())
+            compose.unlink()
+            compose.symlink_to("real.yaml")
+            x = self.commit_on_main(repo, "symlinked compose")
+            errs, _ = self.run_prov(repo, x)
+            self.assertTrue(any("export of" in e and "only regular files are allowed" in e for e in errs), errs)
+            self.assertFalse((self.export / "deploy/tee/docker-compose.staging.yaml").exists())
+
+    def test_content_attributes_are_refused(self) -> None:
+        for attrs in ("deploy/tee/pre-launch.sh export-subst\n", "*.sh text eol=crlf\n", "/scripts/check_tee_compose.py ident\n",
+                      "deploy/** filter=x\n"):
+            with self.subTest(attrs), TemporaryDirectory() as tmp:
+                repo = self.repo(tmp)
+                (repo / "deploy/tee/pre-launch.sh").write_text("# $Format:%H$\n")
+                (repo / ".gitattributes").write_text(attrs)
+                x = self.commit_on_main(repo, "attributes")
+                errs, _ = self.run_prov(repo, x)
+                self.assertTrue(any(".gitattributes sets content attributes" in e for e in errs), errs)
+                self.assertFalse(self.export.exists())
+
+    def test_attribute_check_failure_is_an_error(self) -> None:
+        with TemporaryDirectory() as tmp:
+            repo = self.repo(tmp)
+            real = vac._run
+
+            def run(cmd, cwd, **kw):
+                if "check-attr" in cmd:
+                    return subprocess.CompletedProcess(cmd, 128, "", "unsupported --source")
+                return real(cmd, cwd, **kw)
+            with mock.patch.object(vac, "_run", side_effect=run):
+                errs, _ = self.run_prov(repo)
+            self.assertTrue(any("git check-attr failed: unsupported --source" in e for e in errs), errs)
+            self.assertFalse(self.export.exists())
+
+    def test_export_equals_blobs(self) -> None:
+        with TemporaryDirectory() as tmp:
+            repo = self.repo(tmp)
+            (repo / "deploy/tee/pre-launch.sh").write_text("# $Format:%H$\n")
+            (repo / ".gitattributes").write_text("README.md export-subst\n")  # not a deployment path
+            x = self.commit_on_main(repo, "format placeholder")
+            errs, _ = self.run_prov(repo, x)
+            self.assertEqual(errs, [])
+            self.assertEqual((self.export / "deploy/tee/pre-launch.sh").read_text(), "# $Format:%H$\n")
+
+    def test_real_checkout_is_not_yet_deployable(self) -> None:
+        # While the real compose file is unpinned, the trusted pin check reports
+        # "unpinned" and the deployed commit's checker (the refusing step) fails.
+        if "\nx-malibu-pin-state: unpinned\n" not in COMPOSE:
+            self.skipTest("compose file is pinned")
+        self.assertEqual(vac.default_pin_check(ROOT, COMPOSE, "HEAD"), "unpinned")
+        r = subprocess.run([sys.executable, "scripts/check_tee_compose.py", "--require-pinned"], cwd=ROOT,
+                           capture_output=True, text=True, check=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("must be 40 hex while pinned", r.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,8 @@
+# Python dependency of scripts/check_tee_compose.py in CI (Python 3.12,
+# ubuntu-latest x86_64). Install with:
+#   python3 -m pip install --require-hashes --only-binary=pyyaml -r deploy/tee/requirements-check.txt
+# Hashes from https://pypi.org/pypi/PyYAML/6.0.4/json (cp312 manylinux x86_64
+# wheel and sdist), checked against the downloaded files.
+pyyaml==6.0.4 \
+    --hash=sha256:93bfb2459195406a518e2f487a9bbf01df240175f31e06f5a252ac6734c7bbf0 \
+    --hash=sha256:e24bf71af8a432d7808fabff134d38dfe16d3cbb41f2873bb4b1e42422de0a1a

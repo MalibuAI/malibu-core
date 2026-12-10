@@ -1,0 +1,128 @@
+name: TEE images
+
+# Builds the gateway and tee-router images for the TEE staging CVM
+# (deploy/tee/README.md). The merge gate (build, ZDR gate, --no-cache
+# determinism; pinned-image check when the compose file changes) is the
+# `tee-images` job in ci.yml, required by ci-required. This workflow only
+# publishes HEAD's images, independent of the pins: pushes to main and manual
+# runs on main rebuild with DETERMINISM=1, push to GHCR by digest and print the
+# pin lines (image-source-commit = this commit) for
+# deploy/tee/docker-compose.staging.yaml. It runs in the
+# `tee-images-publish` environment (deployment branch policy: main only).
+# Token scope, precisely: the job's GITHUB_TOKEN (packages: write) exists for
+# the whole job, as for any job (pinned setup-* actions also receive it by
+# default as their `token` input, to download toolchains). No run step before
+# `docker login` reads it: the checkout does not persist it, and
+# build-images.sh `build` (build, gate, determinism) runs with no registry
+# login. Only the login step passes it to docker, immediately before `push`. After the push,
+# an anonymous pull check fails the run unless both packages are public.
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - gateway/**
+      - ehbp/**
+      - relayblind/**
+      - ss58/**
+      - deploy/tee/**
+      - security/confinement/**
+      - scripts/check_tee_compose.py
+      - scripts/tests/test_check_tee_compose.py
+      - scripts/tests/test_tee_image_inputs.py
+      - scripts/tests/test_verify_app_compose.py
+      - scripts/release/verify_binary_zdr.py
+      - .dockerignore
+      - .github/workflows/tee-images.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tee-images-${{ github.ref }}
+  # Never cancel a publish midway (push by digest, then tag).
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: tee images (build + ZDR gate + determinism + push to GHCR)
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: tee-images-publish
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      # Content-derived image identity (deploy/tee/image_inputs.py): no
+      # history needed.
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+
+      - name: Install Python test dependencies
+        run: python3 -m pip install --quiet --require-hashes --only-binary=pyyaml -r deploy/tee/requirements-check.txt
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: gateway/go.mod
+          cache: false
+
+      - name: Compose static check + unit tests
+        run: |
+          python3 scripts/check_tee_compose.py
+          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest scripts.tests.test_check_tee_compose \
+            scripts.tests.test_tee_image_inputs scripts.tests.test_verify_app_compose
+
+      # No registry credential exists yet: build, ZDR gate, --no-cache
+      # and determinism run without one.
+      - name: Build, gate, determinism (no credentials)
+        env:
+          DETERMINISM: "1"
+          OUT_DIR: ${{ runner.temp }}/tee-images
+        run: bash deploy/tee/build-images.sh build
+
+      # The credential is created here, immediately before the push phase.
+      - name: Log in to GHCR
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GHCR_USER: ${{ github.actor }}
+        run: printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USER" --password-stdin
+
+      - name: Push by digest, re-gate pushed tee-router, tag inputs-<image-inputs-id>
+        env:
+          IMAGE_OWNER: ${{ github.repository_owner }}
+          OUT_DIR: ${{ runner.temp }}/tee-images
+        run: bash deploy/tee/build-images.sh push
+
+      - name: Upload proof and build metadata
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: tee-images-publish
+          path: ${{ runner.temp }}/tee-images/*.json
+          if-no-files-found: warn
+
+      - name: Log out of GHCR
+        if: always()
+        run: docker logout ghcr.io
+
+      # The CVM pulls without credentials. New GHCR packages start private:
+      # make both public once (README "First pin"), then re-run this workflow.
+      - name: Anonymous pull check of the pushed digests (packages must be public)
+        env:
+          OUT_DIR: ${{ runner.temp }}/tee-images
+        run: |
+          if ! python3 deploy/tee/image_inputs.py check-public --state "$OUT_DIR/build-state.json"; then
+            echo "::error title=GHCR packages not public::make malibu-core-gateway and malibu-core-tee-router public, then re-run"
+            exit 1
+          fi

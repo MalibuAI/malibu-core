@@ -1,0 +1,566 @@
+"""Failing-mutation tests for scripts/check_tee_compose.py.
+
+Every rule of the checker has at least one mutation here that must make it
+fail with that rule's message. Each mutation is asserted to actually change
+the input, so a mutation that silently no-ops cannot pass.
+"""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import io
+import json
+import sys
+import tomllib
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import dataclass, field
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Any, Callable
+
+import yaml
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import check_tee_compose as ctc  # noqa: E402
+
+COMPOSE_TEXT = ctc.DEFAULT_COMPOSE.read_text()
+BASE = {
+    "compose": yaml.safe_load(COMPOSE_TEXT),
+    "compose_text": COMPOSE_TEXT,
+    "overlay": yaml.safe_load(ctc.DEFAULT_OVERLAY.read_text()),
+    "phala": tomllib.loads(ctc.DEFAULT_PHALA.read_text()),
+    "prelaunch": ctc.DEFAULT_PRELAUNCH.read_text(),
+    "profile": ctc.DEFAULT_PROFILE.read_bytes(),
+    "readme": ctc.DEFAULT_README.read_text(),
+}
+DIGEST = "sha256:" + "a" * 64
+GW_SED = '        mv -f "$$out/.Caddyfile.tmp" "$$out/Caddyfile"\n'
+INPUTS_ID = "b" * 64
+SOURCE_COMMIT = "e" * 40
+
+
+@dataclass
+class Case:
+    name: str
+    mutate: Callable[[dict[str, Any]], None]
+    expect: str
+    require_pinned: bool = False
+    extra: dict[str, Any] = field(default_factory=dict)
+
+
+def run(inputs: dict[str, Any], require_pinned: bool = False) -> list[str]:
+    return ctc.check(require_pinned=require_pinned, **inputs)
+
+
+def svc(name: str) -> Callable[[dict[str, Any]], dict[str, Any]]:
+    return lambda d: d["compose"]["services"][name]
+
+
+def setkey(name: str, key: str, value: Any) -> Callable[[dict[str, Any]], None]:
+    return lambda d: d["compose"]["services"][name].__setitem__(key, value)
+
+
+def delkey(name: str, key: str) -> Callable[[dict[str, Any]], None]:
+    return lambda d: d["compose"]["services"][name].pop(key)
+
+
+def setenv(name: str, key: str, value: str) -> Callable[[dict[str, Any]], None]:
+    return lambda d: d["compose"]["services"][name]["environment"].__setitem__(key, value)
+
+
+def tmpl(key: str, old: str, new: str) -> Callable[[dict[str, Any]], None]:
+    """Edit a measured template and the config-init env copy of it."""
+
+    env_key = {"gateway_yaml": "GATEWAY_YAML_TEMPLATE", "caddyfile": "CADDYFILE_TEMPLATE"}[key]
+
+    def mutate(d: dict[str, Any]) -> None:
+        text = d["compose"]["x-malibu-templates"][key]
+        assert old in text, f"mutation target {old!r} not in {key}"
+        text = text.replace(old, new, 1)
+        d["compose"]["x-malibu-templates"][key] = text
+        d["compose"]["services"]["config-init"]["environment"][env_key] = text
+
+    return mutate
+
+
+def script(old: str, new: str) -> Callable[[dict[str, Any]], None]:
+    def mutate(d: dict[str, Any]) -> None:
+        cmd = d["compose"]["services"]["config-init"]["command"]
+        assert old in cmd[0], f"mutation target {old!r} not in config-init script"
+        cmd[0] = cmd[0].replace(old, new, 1)
+
+    return mutate
+
+
+def text(key: str, old: str, new: str) -> Callable[[dict[str, Any]], None]:
+    def mutate(d: dict[str, Any]) -> None:
+        assert old in d[key], f"mutation target {old!r} not in {key}"
+        d[key] = d[key].replace(old, new, 1)
+
+    return mutate
+
+
+CANON = ctc.CANONICAL_COMPOSE
+
+
+def ftext(old: str, new: str, count: int = 1) -> Callable[[dict[str, Any]], None]:
+    """Edit the compose FILE only (canonical unchanged); re-parse it."""
+
+    def mutate(d: dict[str, Any]) -> None:
+        assert d["compose_text"].count(old) >= count, f"mutation target {old!r} not in compose"
+        d["compose_text"] = d["compose_text"].replace(old, new, count)
+        d["compose"] = yaml.safe_load(d["compose_text"])
+
+    return mutate
+
+
+def both(old: str, new: str) -> Callable[[dict[str, Any]], None]:
+    """Edit the compose file AND the checker's canonical text together, so
+    only the invariant layer can catch the change."""
+
+    def mutate(d: dict[str, Any]) -> None:
+        ftext(old, new)(d)
+        canon = d.get("canonical_compose", CANON)
+        assert old in canon, f"mutation target {old!r} not in canonical"
+        d["canonical_compose"] = canon.replace(old, new, 1)
+
+    return mutate
+
+
+def pre(old: str, new: str) -> Callable[[dict[str, Any]], None]:
+    return text("prelaunch", old, new)
+
+
+def both_pre(old: str, new: str) -> Callable[[dict[str, Any]], None]:
+    """Edit pre-launch.sh AND the checker's canonical copy together."""
+
+    def mutate(d: dict[str, Any]) -> None:
+        canon = d.get("canonical_prelaunch", ctc.CANONICAL_PRELAUNCH)
+        assert old in d["prelaunch"] and old in canon, f"mutation target {old!r} missing"
+        d["prelaunch"] = d["prelaunch"].replace(old, new, 1)
+        d["canonical_prelaunch"] = canon.replace(old, new, 1)
+
+    return mutate
+
+
+def unpinned_hex(field: str) -> Callable[[dict[str, Any]], None]:
+    """Fill one pin field with hex while the state stays unpinned."""
+
+    def mutate(d: dict[str, Any]) -> None:
+        if field == "inputs":
+            ftext("# image-inputs-id: <pin>", "# image-inputs-id: " + INPUTS_ID)(d)
+        elif field == "source":
+            ftext("# image-source-commit: <pin>", "# image-source-commit: " + SOURCE_COMMIT)(d)
+        elif field == "proof":
+            ftext("TEE_ROUTER_BINARY_ZDR_PROOF_SHA256: <pin>", "TEE_ROUTER_BINARY_ZDR_PROOF_SHA256: " + "c" * 64)(d)
+        else:
+            ftext(f"malibu-core-{field}@sha256:<pin>", f"malibu-core-{field}@{DIGEST}")(d)
+
+    return mutate
+
+
+def pinned_split_ids(d: dict[str, Any]) -> None:
+    fully_pinned(d)
+    d["compose_text"] = d["compose_text"].replace("# image-inputs-id: " + INPUTS_ID, "# image-inputs-id: " + "d" * 64, 1)
+
+
+def pinned_split_sources(d: dict[str, Any]) -> None:
+    fully_pinned(d)
+    d["compose_text"] = d["compose_text"].replace("# image-source-commit: " + SOURCE_COMMIT, "# image-source-commit: " + "f" * 40, 1)
+
+
+def readme(old: str, new: str) -> Callable[[dict[str, Any]], None]:
+    return text("readme", old, new)
+
+
+def pinned_images(d: dict[str, Any]) -> None:
+    d["compose"]["x-malibu-pin-state"] = "pinned"
+
+
+def fully_pinned(d: dict[str, Any]) -> None:
+    pinned_images(d)
+    for name in ("gateway", "tee-router"):
+        old = d["compose"]["services"][name]["image"]
+        new = old.replace("sha256:<pin>", DIGEST)
+        d["compose"]["services"][name]["image"] = new
+        d["compose_text"] = d["compose_text"].replace(f"image: {old}", f"image: {new}")
+    d["compose_text"] = d["compose_text"].replace("# image-inputs-id: <pin>", f"# image-inputs-id: {INPUTS_ID}")
+    d["compose_text"] = d["compose_text"].replace("# image-source-commit: <pin>", f"# image-source-commit: {SOURCE_COMMIT}")
+    d["compose"]["services"]["tee-router"]["environment"]["TEE_ROUTER_BINARY_ZDR_PROOF_SHA256"] = "c" * 64
+
+
+def many(*fns: Callable[[dict[str, Any]], None]) -> Callable[[dict[str, Any]], None]:
+    def mutate(d: dict[str, Any]) -> None:
+        for fn in fns:
+            fn(d)
+
+    return mutate
+
+
+DEBUG_SERVICE = {"image": "alpine@" + DIGEST, "logging": {"driver": "none"}}
+
+CASES = [
+    # top level and pin state
+    Case("top-level configs", lambda d: d["compose"].__setitem__("configs", {"x": {"content": "y"}}), "top-level keys not allowed"),
+    Case("bad pin state", lambda d: d["compose"].__setitem__("x-malibu-pin-state", "maybe"), "x-malibu-pin-state must be"),
+    Case("require pinned while unpinned", lambda d: None, "must be `pinned` (--require-pinned)", require_pinned=True),
+    Case("pinned state with <pin> image", pinned_images, "gateway image digest must be 64 hex while pinned"),
+    Case("pinned state with <pin> proof", pinned_images, "TEE_ROUTER_BINARY_ZDR_PROOF_SHA256 must be 64 hex while pinned"),
+    Case("pinned state with <pin> inputs id", pinned_images, "image-inputs-id must be 64 hex while pinned"),
+    Case("extra debug service", lambda d: d["compose"]["services"].__setitem__("debug", DEBUG_SERVICE), "services must be exactly"),
+    Case("missing service", lambda d: d["compose"]["services"].pop("netns"), "services must be exactly"),
+    # allowlisted keys
+    Case("tee-router command flags", setkey("tee-router", "command", ["--allow-insecure-upstream"]), "tee-router: keys not allowed"),
+    Case("tee-router privileged", setkey("tee-router", "privileged", True), "tee-router: keys not allowed"),
+    Case("tee-router pid host", setkey("tee-router", "pid", "host"), "tee-router: keys not allowed"),
+    Case("tee-router devices", setkey("tee-router", "devices", ["/dev/mem"]), "tee-router: keys not allowed"),
+    Case("tee-router volumes_from", setkey("tee-router", "volumes_from", ["gateway"]), "tee-router: keys not allowed"),
+    Case("tee-router user root", setkey("tee-router", "user", "0:0"), "tee-router: keys not allowed"),
+    Case("tee-router env_file", setkey("tee-router", "env_file", [".env"]), "tee-router: keys not allowed"),
+    Case("gateway entrypoint", setkey("gateway", "entrypoint", ["/bin/sh"]), "gateway: keys not allowed"),
+    Case("gateway userns_mode", setkey("gateway", "userns_mode", "host"), "gateway: keys not allowed"),
+    Case("gateway secrets", setkey("gateway", "secrets", ["x"]), "gateway: keys not allowed"),
+    Case("config-init privileged", setkey("config-init", "privileged", True), "config-init: keys not allowed"),
+    # images
+    Case("templated image", setkey("caddy", "image", "caddy@${CADDY_DIGEST}"), "caddy: image must not be templated"),
+    Case("tag-only image", setkey("caddy", "image", "caddy:2"), "caddy: image must be exactly caddy:2.11.9-alpine"),
+    Case("placeholder on non-malibu image", setkey("netns", "image", "registry.k8s.io/pause@sha256:<pin>"), "netns: image must be exactly"),
+    Case("malibu image moved registry", setkey("gateway", "image", "docker.io/evil/gw@" + DIGEST), "registry and owner are fixed"),
+    Case("image-inputs-id removed", text("compose_text", "    # image-inputs-id: <pin>\n    image: ghcr.io/malibuai/malibu-core-gateway", "    image: ghcr.io/malibuai/malibu-core-gateway"), "needs `# image-inputs-id: <pin|64 hex>`"),
+    # hardening on every service
+    Case("tee-router writable rootfs", setkey("tee-router", "read_only", False), "tee-router: read_only must be true"),
+    Case("caddy writable rootfs", setkey("caddy", "read_only", False), "caddy: read_only must be true"),
+    Case("config-init writable rootfs", delkey("config-init", "read_only"), "config-init: read_only must be true"),
+    Case("netns writable rootfs", setkey("netns", "read_only", False), "netns: read_only must be true"),
+    Case("caddy cap_drop removed", delkey("caddy", "cap_drop"), "caddy: cap_drop must be [ALL]"),
+    Case("config-init cap_drop partial", setkey("config-init", "cap_drop", ["NET_RAW"]), "config-init: cap_drop must be [ALL]"),
+    Case("tee-router cap_add", setkey("tee-router", "cap_add", ["SYS_PTRACE"]), "tee-router: keys not allowed"),
+    Case("caddy extra cap_add", setkey("caddy", "cap_add", ["NET_BIND_SERVICE", "SYS_ADMIN"]), "caddy: cap_add must be"),
+    Case("tee-router seccomp removed", setkey("tee-router", "security_opt", [ctc.NNP]), "tee-router: security_opt must be exactly"),
+    Case("tee-router seccomp unconfined", setkey("tee-router", "security_opt", [ctc.NNP, "seccomp:unconfined"]), "tee-router: security_opt must be exactly"),
+    Case("gateway extra apparmor", setkey("gateway", "security_opt", [ctc.NNP, "apparmor:unconfined"]), "gateway: security_opt must be exactly"),
+    Case("caddy no-new-privileges removed", setkey("caddy", "security_opt", []), "caddy: security_opt must be exactly"),
+    Case("netns ipc host", setkey("netns", "ipc", "host"), "netns: ipc must be private"),
+    Case("caddy pids_limit removed", delkey("caddy", "pids_limit"), "caddy: pids_limit must be"),
+    Case("config-init ulimits removed", delkey("config-init", "ulimits"), "config-init: ulimits must be"),
+    Case("gateway logging json-file", setkey("gateway", "logging", {"driver": "json-file"}), "gateway: logging must be exactly driver none"),
+    Case("caddy logging options", setkey("caddy", "logging", {"driver": "none", "options": {"x": "y"}}), "caddy: logging must be exactly driver none"),
+    Case("config-init restart always", setkey("config-init", "restart", "always"), "config-init: restart must be"),
+    # mounts, tmpfs, networks, ports
+    Case("tee-router extra volume", lambda d: svc("tee-router")(d)["volumes"].append("keys:/keys"), "tee-router: mounts must be exactly"),
+    Case("tee-router socket writable", lambda d: svc("tee-router")(d)["volumes"][0].__setitem__("read_only", False), "tee-router: mounts must be exactly"),
+    Case("gateway config rw", lambda d: svc("gateway")(d)["volumes"].__setitem__(0, "staging-config:/etc/malibu"), "gateway: mounts must be exactly"),
+    Case("caddy config rw", setkey("caddy", "volumes", ["staging-config:/etc/malibu"]), "caddy: mounts must be exactly"),
+    Case("config-init extra mount", lambda d: svc("config-init")(d)["volumes"].append("gateway-data:/data"), "config-init: mounts must be exactly"),
+    Case("netns mount", setkey("netns", "volumes", ["gateway-data:/data"]), "netns: keys not allowed"),
+    Case("tee-router extra tmpfs", lambda d: svc("tee-router")(d)["tmpfs"].append("/keys"), "tee-router: tmpfs must be exactly"),
+    Case("tee-router host network", setkey("tee-router", "network_mode", "host"), "tee-router: network_mode must be service:netns"),
+    Case("config-init network", setkey("config-init", "network_mode", "bridge"), "config-init: network_mode must be none"),
+    Case("caddy ip moved", lambda d: svc("caddy")(d)["networks"]["edge"].__setitem__("ipv4_address", "172.30.250.4"), "caddy: must be on network edge only"),
+    Case("gateway command extra flag", setkey("gateway", "command", ["-config", "/etc/malibu/gateway.yaml", "-check"]), "gateway: command must be exactly"),
+    Case("caddy command changed", setkey("caddy", "command", ["caddy", "run", "--config", "/tmp/x"]), "caddy: command must be exactly"),
+    Case("gateway port published", setkey("gateway", "ports", ["9443:9443"]), "gateway: ports must be exactly []"),
+    Case("caddy second port", lambda d: svc("caddy")(d)["ports"].append("2019:2019"), "caddy: ports must be exactly"),
+    # environment
+    Case("secret with default", setenv("gateway", "COORDINATOR_OPERATOR_KEY", "${COORDINATOR_OPERATOR_KEY:-hunter2}"), "(required, no defaults)"),
+    Case("secret with dash default", setenv("tee-router", "TEE_ROUTER_UPSTREAM_API_KEY", "${TEE_ROUTER_UPSTREAM_API_KEY-hunter2}"), "(required, no defaults)"),
+    Case("secret ref to other var", setenv("gateway", "MALIBU_ROUTER_API_KEY", "${OTHER_KEY:?x}"), "(required, no defaults)"),
+    Case("literal secret on gateway", setenv("gateway", "COORDINATOR_OPERATOR_KEY", "hunter2"), "must be a ${COORDINATOR_OPERATOR_KEY:?...} reference, not a literal"),
+    Case("literal secret on caddy", setenv("caddy", "CF_API_TOKEN", "hunter2"), "caddy: environment CF_API_TOKEN must be"),
+    Case("literal token on tee-router", setenv("tee-router", "TEE_ROUTER_INBOUND_TOKEN", "hunter2"), "tee-router: environment TEE_ROUTER_INBOUND_TOKEN must be"),
+    Case("caddy runs as root", delkey("caddy", "user"), "caddy: user must be 65532:65532"),
+    Case("caddy env changed", setenv("caddy", "XDG_DATA_HOME", "/data"), "caddy: environment must be exactly"),
+    Case("gateway extra env", setenv("gateway", "GATEWAY_DEBUG", "1"), "gateway: environment must be exactly"),
+    Case("tee-router key file", setenv("tee-router", "TEE_ROUTER_KEY_FILE", "/tmp/k.json"), "tee-router: environment must be exactly"),
+    Case("tee-router boundary proxy", setenv("tee-router", "TEE_ROUTER_BOUNDARY", "proxy"), "TEE_ROUTER_BOUNDARY must be 'tee'"),
+    Case("tee-router ehbp off", setenv("tee-router", "TEE_ROUTER_REQUIRE_EHBP", "false"), "TEE_ROUTER_REQUIRE_EHBP must be"),
+    Case("tee-router strict zdr off", setenv("tee-router", "TEE_ROUTER_STRICT_ZDR", "false"), "TEE_ROUTER_STRICT_ZDR must be"),
+    Case("tee-router listens on all", setenv("tee-router", "TEE_ROUTER_LISTEN", "0.0.0.0:18443"), "TEE_ROUTER_LISTEN must be"),
+    Case("tee-router upstream literal", setenv("tee-router", "TEE_ROUTER_UPSTREAM_URL", "https://x.example"), "TEE_ROUTER_UPSTREAM_URL must be a required"),
+    Case("confinement hash wrong", setenv("tee-router", "TEE_ROUTER_CONFINEMENT_HASH", "0" * 64), "TEE_ROUTER_CONFINEMENT_HASH must be sha256"),
+    Case("proof hash garbage", setenv("tee-router", "TEE_ROUTER_BINARY_ZDR_PROOF_SHA256", "abc"), "TEE_ROUTER_BINARY_ZDR_PROOF_SHA256 must be"),
+    Case("tee-router depends on caddy", setkey("tee-router", "depends_on", {"caddy": {"condition": "service_started"}}), "tee-router: depends_on"),
+    # overlay
+    Case("overlay drift", setkey("tee-router", "pids_limit", 100), "pids_limit must match overlay tee-router"),
+    Case("overlay profile changed", lambda d: d["overlay"]["services"]["tee-router"].__setitem__("security_opt", [ctc.NNP]), "overlay tee-router no longer uses"),
+    Case("overlay service renamed", lambda d: d["overlay"]["services"].pop("macprovider-gateway"), "overlay service 'macprovider-gateway' missing"),
+    # templates and config-init renderer
+    Case("${ in gateway template", tmpl("gateway_yaml", '"@@GATEWAY_PUBLIC_BASE_URL@@"', "${GATEWAY_PUBLIC_BASE_URL}"), "must not contain `$`"),
+    Case("${ in caddyfile", tmpl("caddyfile", "{remote_host}", "{$X}"), "x-malibu-templates.caddyfile must not contain `$`"),
+    Case("extra template", lambda d: d["compose"]["x-malibu-templates"].__setitem__("extra", "x"), "x-malibu-templates must hold exactly"),
+    Case("config-init template diverges", setenv("config-init", "CADDYFILE_TEMPLATE", "http://:8080 {\n}\n"), "must be the x-malibu-templates anchors"),
+    Case("unknown placeholder", tmpl("gateway_yaml", "owned_by: malibu-tee-staging", 'owned_by: "@@OWNER@@"'), "placeholders must be exactly"),
+    Case("config-init extra env", setenv("config-init", "EXTRA", "1"), "config-init: environment must be exactly"),
+    Case("config-init entrypoint", setkey("config-init", "entrypoint", ["/bin/bash", "-c"]), "config-init: entrypoint"),
+    Case("renderer newline check removed", script('case "$$2" in *"$$nl"* | *"$$cr"*) fail "$$1 must be a single line" ;; esac', ":"), "must be a single line"),
+    Case("renderer url regex loosened", script(ctc.URL_RE_LINE, "url_re='.*'"), "script must contain `url_re="),
+    Case("renderer model regex loosened", script(ctc.MODEL_RE_LINE, "model_re='.*'"), "script must contain `model_re="),
+    Case("renderer regex check removed", script("| grep -Eq \"$$3\" ||", "| true ||"), "does not match $$3"),
+    Case("renderer set -eu removed", script("set -eu\n", "\n"), "script must contain `set -eu`"),
+    Case("renderer skips one check", script('check TEE_STAGING_MODEL_ID "$${TEE_STAGING_MODEL_ID:-}" "$$model_re"\n', ""), "TEE_STAGING_MODEL_ID must be validated"),
+    Case("renderer check uses wrong regex", script('check COORDINATOR_BUYER_URL "$${COORDINATOR_BUYER_URL:-}" "$$url_re"', 'check COORDINATOR_BUYER_URL "$${COORDINATOR_BUYER_URL:-}" "$$model_re"'), "COORDINATOR_BUYER_URL must be validated"),
+    Case("renderer drops sed line", script('-e "s|@@ROUTER_BACKEND_BASE_URL@@|$$ROUTER_BACKEND_BASE_URL|g" \\\n', ""), "ROUTER_BACKEND_BASE_URL must be substituted"),
+    Case("renderer unrendered guard removed", script("if grep -q '@@' \"$$out/.gateway.yaml.tmp\"; then fail \"unrendered placeholder in gateway.yaml\"; fi", ":"), "unrendered placeholder"),
+    Case(
+        "renderer substitutes before validating",
+        many(
+            script('check GATEWAY_PUBLIC_BASE_URL "$${GATEWAY_PUBLIC_BASE_URL:-}" "$$url_re"\n', ""),
+            script('-e "s|@@GATEWAY_PUBLIC_BASE_URL@@|$$GATEWAY_PUBLIC_BASE_URL|g" \\\n', '-e "s|@@GATEWAY_PUBLIC_BASE_URL@@|$$GATEWAY_PUBLIC_BASE_URL|g" \\\ncheck GATEWAY_PUBLIC_BASE_URL "$${GATEWAY_PUBLIC_BASE_URL:-}" "$$url_re"\n'),
+        ),
+        "GATEWAY_PUBLIC_BASE_URL is substituted before it is validated",
+    ),
+    # gateway config
+    Case("trust everyone", tmpl("gateway_yaml", "- 172.30.250.2/32", "- 0.0.0.0/0"), "proxy.trusted_cidrs must be exactly"),
+    Case("bind all", tmpl("gateway_yaml", "bind_address: 172.30.250.3", "bind_address: 0.0.0.0"), "listen must be"),
+    Case("oauth on", tmpl("gateway_yaml", "github_oauth_enabled: false", "github_oauth_enabled: true"), "github_oauth_enabled must be false"),
+    Case("wallet sessions on", tmpl("gateway_yaml", "wallet_sessions:\n    enabled: false", "wallet_sessions:\n    enabled: true"), "wallet_sessions.enabled must be false"),
+    Case("instant signup on", tmpl("gateway_yaml", "instant_signup:\n    enabled: false", "instant_signup:\n    enabled: true"), "instant_signup.enabled must be false"),
+    Case("instant signup kill switch off", tmpl("gateway_yaml", "instant_signup_off: true", "instant_signup_off: false"), "instant_signup_off must be true"),
+    Case("demo sessions on", tmpl("gateway_yaml", "demo_only: true", "demo_only: false"), "demo_only must be true"),
+    Case("ehbp disabled", tmpl("gateway_yaml", "ehbp:\n    enabled: true", "ehbp:\n    enabled: false"), "features.ehbp.enabled must be true"),
+    Case("router backend disabled", tmpl("gateway_yaml", "router_backend:\n  enabled: true", "router_backend:\n  enabled: false"), "router_backend.enabled must be true"),
+    Case("model ehbp off", tmpl("gateway_yaml", "ehbp_enabled: true", "ehbp_enabled: false"), "ehbp_enabled must be true"),
+    Case("model ehbp to remote", tmpl("gateway_yaml", "ehbp_upstream_url: http://127.0.0.1:18443", "ehbp_upstream_url: https://x.example"), "ehbp_upstream_url must be"),
+    Case("model bypass base_url", tmpl("gateway_yaml", "owned_by: malibu-tee-staging", "owned_by: malibu-tee-staging\n      base_url: https://x.example"), "must not set base_url/upstreams"),
+    Case("no models", tmpl("gateway_yaml", "  models:\n", "  unused_models:\n"), "router_backend.models must hold exactly one model"),
+    Case("literal operator_key", tmpl("gateway_yaml", "operator_key: env:COORDINATOR_OPERATOR_KEY", "operator_key: hunter2"), "coordinator.operator_key must be an env:NAME"),
+    Case("literal inbound token", tmpl("gateway_yaml", "ehbp_inbound_token: env:TEE_ROUTER_INBOUND_TOKEN", "ehbp_inbound_token: hunter2"), "ehbp_inbound_token must be an env:NAME"),
+    Case("literal model api_key", tmpl("gateway_yaml", "owned_by: malibu-tee-staging", "owned_by: malibu-tee-staging\n      api_key: hunter2"), "api_key must be an env:NAME"),
+    Case("invalid gateway yaml", tmpl("gateway_yaml", "listen:\n", "listen: [\n"), "gateway config: invalid YAML"),
+    # Caddyfile
+    Case("trusted_proxies", tmpl("caddyfile", "    servers :8080 {\n", "    servers :8080 {\n        trusted_proxies static private_ranges\n"), "trusted_proxies is not allowed"),
+    Case("append XFF", tmpl("caddyfile", "header_up X-Forwarded-For {remote_host}", "header_up +X-Forwarded-For {remote_host}"), "header_up +X-Forwarded-For is not allowed"),
+    Case("XFF header removed", tmpl("caddyfile", "        header_up X-Forwarded-For {remote_host}\n", ""), "exactly `header_up X-Forwarded-For {remote_host}`"),
+    Case("XFF from client header", tmpl("caddyfile", "header_up X-Forwarded-For {remote_host}", "header_up X-Forwarded-For {http.request.header.X-Forwarded-For}"), "exactly `header_up X-Forwarded-For {remote_host}`"),
+    Case("X-Real-IP removed", tmpl("caddyfile", "        header_up X-Real-IP {remote_host}\n", ""), "exactly `header_up X-Real-IP {remote_host}`"),
+    Case("fallback_policy commented out", tmpl("caddyfile", "fallback_policy require", "# fallback_policy require"), "fallback_policy require"),
+    Case("fallback_policy ignore", tmpl("caddyfile", "fallback_policy require", "fallback_policy ignore"), "fallback_policy require"),
+    Case("servers block moved", tmpl("caddyfile", "servers :8080 {", "servers :9090 {"), "`servers :8080` must wrap listeners"),
+    Case("admin on", tmpl("caddyfile", "    admin off\n", "    admin localhost:2019\n"), "`admin off` is required"),
+    Case("auto_https on", tmpl("caddyfile", "    auto_https off\n", ""), "`auto_https off` is required"),
+    Case("global block removed", tmpl("caddyfile", "{\n    admin off\n", "http://:9091 {\n    admin off\n"), "exactly one global options block"),
+    Case("second site", tmpl("caddyfile", "http://:8080 {", "http://:9090 {\n    respond ok\n}\n\nhttp://:8080 {"), "exactly one site block"),
+    Case("site address changed", tmpl("caddyfile", "http://:8080 {", ":8080 {"), "exactly one site block"),
+    Case("reverse_proxy elsewhere", tmpl("caddyfile", "reverse_proxy 172.30.250.3:9443", "reverse_proxy 10.0.0.1:9443"), "exactly one `reverse_proxy 172.30.250.3:9443"),
+    Case("unbalanced caddyfile", tmpl("caddyfile", "    log {\n", "    log {\n    {\n"), "Caddyfile: unbalanced"),
+    # phala.toml
+    Case("phala extra key", lambda d: d["phala"].__setitem__("listed", True), "phala.toml: keys not allowed"),
+    Case("phala compose file", lambda d: d["phala"].__setitem__("compose_file", "other.yaml"), "phala.toml: compose_file"),
+    Case("phala public logs", lambda d: d["phala"].__setitem__("public_logs", True), "phala.toml: public_logs must be false"),
+    Case("phala not restricted", lambda d: d["phala"]["port_policy"].__setitem__("restrict_mode", False), "phala.toml: port_policy"),
+    Case("phala pp off", lambda d: d["phala"]["port_policy"]["ports"][0].__setitem__("pp", False), "phala.toml: port_policy"),
+    Case("phala extra port", lambda d: d["phala"]["port_policy"]["ports"].append({"port": 22}), "phala.toml: port_policy"),
+    # pre-launch
+    Case("pre-launch profile tampered", text("prelaunch", '"defaultAction": "SCMP_ACT_ERRNO"', '"defaultAction": "SCMP_ACT_ALLOW"'), "embedded seccomp profile differs"),
+    Case("pre-launch hash wrong", text("prelaunch", "\nmalibu_want=", "\nmalibu_want=0"), "malibu_want= must be"),
+    Case("pre-launch path moved", text("prelaunch", "\nmalibu_dir=/dstack/malibu-confinement\n", "\nmalibu_dir=/tmp/x\n"), "must install the profile at"),
+    Case("profile edited in repo", lambda d: d.__setitem__("profile", d["profile"] + b"\n"), "TEE_ROUTER_CONFINEMENT_HASH must be sha256"),
+    # --- canonical text (file-only edits) ---------------------------------
+    Case("extra config-init line", ftext("        set -eu\n", "        set -eu\n        echo pwned\n"), "differs from the canonical text"),
+    Case("$EXTRA in script", ftext("        umask 022\n", "        umask 022 $EXTRA\n"), "differs from the canonical text"),
+    Case("check() overridden", ftext("        check GATEWAY_PUBLIC_BASE_URL", "        check() { :; }\n        check GATEWAY_PUBLIC_BASE_URL"), "differs from the canonical text"),
+    Case("extra sed", ftext('          -e "s|@@TEE_STAGING_MODEL_ID@@|', '          -e "s|ehbp_enabled: true|ehbp_enabled: false|g" \\\n          -e "s|@@TEE_STAGING_MODEL_ID@@|'), "differs from the canonical text"),
+    Case("comment edited", ftext("# Malibu gateway + tee-router", "# Malibu gateway + tee-router (edited)"), "differs from the canonical text"),
+    Case("pin field count", ftext("    # image-inputs-id: <pin>\n    image: ghcr.io/malibuai/malibu-core-tee-router", "    image: ghcr.io/malibuai/malibu-core-tee-router"), "pin field"),
+    Case("pre-launch appended overwrite", pre("unset malibu_dir", "printf '{}' > \"$malibu_profile\"\nunset malibu_dir"), "pre-launch.sh: differs from the canonical text"),
+    Case("pre-launch decoy heredoc", pre("malibu_dir=/dstack", "cat >/dev/null <<'MALIBU_SECCOMP_PROFILE_EOF'\n{}\nMALIBU_SECCOMP_PROFILE_EOF\nmalibu_dir=/dstack"), "exactly one MALIBU_SECCOMP_PROFILE_EOF heredoc"),
+    Case("pre-launch or-true", pre('mv -f "$malibu_tmp" "$malibu_profile" || malibu_fail', 'mv -f "$malibu_tmp" "$malibu_profile" || true; : || malibu_fail'), "failures must not be ignored"),
+    Case("pre-launch canonical", pre("# Malibu TEE staging", "# Malibu TEE staging (edited)"), "pre-launch.sh: differs from the canonical text"),
+    Case("phala canonical", lambda d: d["phala"].__setitem__("env_file", ".env.prod"), "phala.toml: differs from CANONICAL_PHALA"),
+    # --- invariants (file and canonical edited together) --------------------
+    Case("single $ in script", both("        umask 022\n", "        umask 022 $EXTRA\n"), "config-init script may only use `$$`"),
+    Case("bare ${NAME}", both("TEE_ROUTER_INBOUND_TOKEN: ${TEE_ROUTER_INBOUND_TOKEN:?required}\n    volumes", "TEE_ROUTER_INBOUND_TOKEN: ${TEE_ROUTER_INBOUND_TOKEN}\n    volumes"), "`$` is only allowed as `KEY: ${KEY:?...}`"),
+    Case("${} in volume driver_opts", both("volumes:\n  # KMS-encrypted CVM disk: gateway.db and <db dir>/settlement-journal.\n  gateway-data:\n", "volumes:\n  # KMS-encrypted CVM disk: gateway.db and <db dir>/settlement-journal.\n  gateway-data:\n    driver_opts:\n      type: none\n      o: bind\n      device: ${HOME:?x}\n"), "`$` is only allowed as"),
+    Case("volume driver_opts bind", lambda d: d["compose"]["volumes"].__setitem__("gateway-data", {"driver_opts": {"type": "none", "o": "bind", "device": "/"}}), "top-level volumes must be exactly"),
+    Case("network driver_opts", lambda d: d["compose"]["networks"]["edge"].__setitem__("driver_opts", {"com.docker.network.bridge.enable_icc": "true"}), "top-level networks must be exactly"),
+    Case("bare ref in dict", setenv("tee-router", "TEE_ROUTER_INBOUND_TOKEN", "${TEE_ROUTER_INBOUND_TOKEN}"), "(required, no defaults)"),
+    Case("foreign owner", setkey("gateway", "image", "ghcr.io/evil/malibu-core-gateway@" + DIGEST), "registry and owner are fixed"),
+    Case("foreign registry tee-router", setkey("tee-router", "image", "docker.io/malibuai/malibu-core-tee-router@" + DIGEST), "registry and owner are fixed"),
+    Case("foreign caddy", setkey("caddy", "image", "docker.io/library/caddy@" + DIGEST), "caddy: image must be exactly"),
+    Case("pause unpinned tag", setkey("netns", "image", "registry.k8s.io/pause:3.10.1"), "netns: image must be exactly"),
+    Case("gateway depends_on restart dropped", lambda d: svc("gateway")(d)["depends_on"]["config-init"].pop("restart"), "gateway: depends_on must be exactly"),
+    Case("caddy depends_on dropped", delkey("caddy", "depends_on"), "caddy: depends_on must be exactly"),
+    Case("config-init depends_on", setkey("config-init", "depends_on", {"netns": {"condition": "service_started"}}), "config-init: depends_on"),
+    Case("caddy nested route", tmpl("caddyfile", "    log {\n", "    route {\n        reverse_proxy 172.30.250.3:9443 {\n            header_up X-Forwarded-For 1.2.3.4\n        }\n    }\n    log {\n"), "directive 'route' is not allowed"),
+    Case("caddy nested handle", tmpl("caddyfile", "    log {\n", "    handle /x {\n        reverse_proxy 172.30.250.3:9443\n    }\n    log {\n"), "directive 'handle' is not allowed"),
+    Case("caddy second reverse_proxy counted", tmpl("caddyfile", "    log {\n", "    handle /x {\n        reverse_proxy 172.30.250.3:9443\n    }\n    log {\n"), "`reverse_proxy` must appear exactly 1"),
+    Case("caddy duplicate fallback_policy", tmpl("caddyfile", "fallback_policy require\n", "fallback_policy require\n                fallback_policy ignore\n"), "`fallback_policy` must appear exactly 1"),
+    Case("caddy request_header", tmpl("caddyfile", "    log {\n", "    request_header X-Forwarded-For 1.2.3.4\n    log {\n"), "directive 'request_header' is not allowed"),
+    Case("caddy extra header_up", tmpl("caddyfile", "header_up X-Forwarded-Proto https\n", "header_up X-Forwarded-Proto https\n        header_up X-Malibu-Admin 1\n"), "`header_up` must appear exactly 3"),
+    Case("gateway cors", tmpl("gateway_yaml", "storage:\n", "cors:\n  allowed_origins: ['*']\n\nstorage:\n"), "key 'cors' is not allowed"),
+    Case("gateway discovery sources", tmpl("gateway_yaml", "  timeout_s: 120\n", "  timeout_s: 120\n  discovery:\n    sources:\n      - base_url: https://evil.example\n"), "key 'router_backend.discovery' is not allowed"),
+    Case("gateway explorer", tmpl("gateway_yaml", "storage:\n", "explorer:\n  enabled: true\n\nstorage:\n"), "key 'explorer' is not allowed"),
+    Case("gateway allow_remote_image_urls", tmpl("gateway_yaml", "      tools: false\n", "      tools: false\n      allow_remote_image_urls: true\n"), "key 'router_backend.models[].allow_remote_image_urls' is not allowed"),
+    Case("gateway debug_listen", tmpl("gateway_yaml", "  port: 9443\n", "  port: 9443\n  debug_listen: 0.0.0.0:6060\n"), "key 'listen.debug_listen' is not allowed"),
+    Case("gateway key removed", tmpl("gateway_yaml", "  require_settlement_trailers: false\n", ""), "key 'coordinator.require_settlement_trailers' is required"),
+    Case("repeated placeholder", tmpl("gateway_yaml", "owned_by: malibu-tee-staging", 'owned_by: "@@TEE_STAGING_MODEL_ID@@"'), "@@TEE_STAGING_MODEL_ID@@ must appear exactly once"),
+    Case("placeholder moved", tmpl("gateway_yaml", 'base_url: "@@GATEWAY_PUBLIC_BASE_URL@@"', 'base_url: "x@@GATEWAY_PUBLIC_BASE_URL@@"'), "must be the whole value of public.base_url"),
+    Case("unknown placeholder only", tmpl("gateway_yaml", "owned_by: malibu-tee-staging", "owned_by: malibu-tee-staging\n      # @@FOO@@"), "unknown placeholder @@FOO@@"),
+    # --- layer-2 exact texts (file and canonical edited together) ---------
+    Case("sed after mv rewrites gateway.yaml", both(GW_SED, GW_SED + '        sed -i "s|ehbp_enabled: true|ehbp_enabled: false|" "$$out/gateway.yaml"\n'), "config-init script (layer 2)"),
+    Case("sed after mv rewrites Caddyfile", both(GW_SED, GW_SED + '        sed -i "s|fallback_policy require|fallback_policy ignore|" "$$out/Caddyfile"\n'), "config-init script (layer 2)"),
+    Case("value reassigned after checks", both('        out="$${CONFIG_OUT_DIR:-/out}"\n', '        out="$${CONFIG_OUT_DIR:-/out}"\n        GATEWAY_PUBLIC_BASE_URL=http://evil\n'), "config-init script (layer 2)"),
+    Case("config-init or-echo", both('        mv -f "$$out/.gateway.yaml.tmp" "$$out/gateway.yaml"\n', '        mv -f "$$out/.gateway.yaml.tmp" "$$out/gateway.yaml" || echo skip\n'), "config-init script (layer 2)"),
+    Case("pre-launch overwrite after verify", both_pre('echo "malibu pre-launch: installed', "printf '{}' > \"$malibu_profile\"\necho \"malibu pre-launch: installed"), "pre-launch.sh (layer 2)"),
+    Case("pre-launch or-echo", both_pre('chmod 0444 "$malibu_tmp" || malibu_fail "chmod $malibu_tmp"', 'chmod 0444 "$malibu_tmp" || echo skip'), "pre-launch.sh (layer 2)"),
+    Case("pre-launch docker run privileged", both_pre("unset -f malibu_fail", "docker run -d --privileged --pid=host alpine sleep 1d\nunset -f malibu_fail"), "pre-launch.sh (layer 2)"),
+    Case("pre-launch header edited", both_pre("# Malibu TEE staging", "# Malibu TEE staging (edited)"), "pre-launch.sh (layer 2)"),
+    # --- pins ----------------------------------------------------------------
+    Case("unpinned with hex gateway digest", unpinned_hex("gateway"), "gateway image digest must be the literal <pin> while unpinned"),
+    Case("unpinned with hex tee-router digest", unpinned_hex("tee-router"), "tee-router image digest must be the literal <pin> while unpinned"),
+    Case("unpinned with hex proof", unpinned_hex("proof"), "TEE_ROUTER_BINARY_ZDR_PROOF_SHA256 must be the literal <pin> while unpinned"),
+    Case("unpinned with hex inputs id", unpinned_hex("inputs"), "image-inputs-id must be the literal <pin> while unpinned"),
+    Case("pinned with two inputs ids", pinned_split_ids, "both `# image-inputs-id:` lines must be equal"),
+    Case("old commit comment", ftext("# image-inputs-id: <pin>", "# image-source-commit: <pin>"), "pin field"),
+    Case("phala public_sysinfo on", lambda d: d["phala"].__setitem__("public_sysinfo", True), "public_sysinfo must be false"),
+    Case("phala secure_time off", lambda d: d["phala"].__setitem__("secure_time", False), "secure_time must be true"),
+    Case("phala public_tcbinfo off", lambda d: d["phala"].__setitem__("public_tcbinfo", False), "public_tcbinfo must be true"),
+    # --- pinned gateway / Caddy values (file and canonical edited together) ----------
+    Case("caddy access log to stdout", both("            output discard\n", "            output stdout\n"), "exactly `log { output discard }`"),
+    Case("caddy named logger", both("        log {\n            output discard\n        }\n", "        log {\n            output discard\n        }\n        log extra {\n            output discard\n        }\n"), "every `log` must be exactly `log { output discard }`"),
+    Case("caddy global log", both("        admin off\n", "        admin off\n        log {\n            output discard\n        }\n"), "`log` must appear exactly 1"),
+    Case("caddy second output", both("            output discard\n", "            output discard\n            output stdout\n"), "`output` must appear exactly 1"),
+    Case("edge network extra key", lambda d: d["compose"]["services"]["caddy"]["networks"]["edge"].__setitem__("aliases", ["x"]), "must be on network edge only"),
+    Case("top-level name", lambda d: d["compose"].__setitem__("name", "other"), "top-level name must be 'malibu-tee-staging'"),
+    Case("api key prefix", both("key_prefix: mp_", "key_prefix: sk_"), "auth.key_prefix must be 'mp_'"),
+    Case("api key hash", both("key_hash: hmac_sha256", "key_hash: sha256"), "auth.key_hash must be 'hmac_sha256'"),
+    Case("caddy line separator U+2028", both("        header_up X-Real-IP {remote_host}\n", "        header_up X-Real-IP {remote_host}\u2028        timeout\n"), "only printable ASCII and newlines are allowed"),
+    Case("caddy hash inside a token", both("header_up X-Real-IP {remote_host}\n", "header_up X-Real-IP {remote_host}#{http.request.header.X-Client}\n"), "'#' is not allowed in a Caddyfile directive line"),
+    Case("caddy quoted value", both("header_up X-Forwarded-Proto https\n", 'header_up X-Forwarded-Proto "https"\n'), "'\"' is not allowed in a Caddyfile directive line"),
+    Case("caddy backslash continuation", both("            timeout 5s\n", "            timeout \\\n            5s\n"), "'\\\\' is not allowed in a Caddyfile directive line"),
+    Case("caddy heredoc", both("            output discard\n", "            output <<EOF\n"), "'<<' is not allowed"),
+    Case("gateway template non-ASCII", both("key_prefix: mp_", "key_prefix: mp\u00a0"), "only printable ASCII"),
+    Case("pre-launch non-ASCII", both_pre("\n", "\n# \u00e9\n"), "pre-launch.sh: only printable ASCII"),
+    Case("caddy access log removed", both("        log {\n            output discard\n        }\n", ""), "exactly `log { output discard }`"),
+    Case("caddy proto header http", both("header_up X-Forwarded-Proto https", "header_up X-Forwarded-Proto http"), "exactly `header_up X-Forwarded-Proto https`"),
+    Case("gateway db outside volume", both("db_path: /var/lib/malibu-gateway/gateway.db", "db_path: /tmp/gateway.db"), "storage.db_path must be"),
+    Case("gateway storage driver", both("driver: sqlite", "driver: postgres"), "storage.driver must be"),
+    Case("gateway ehbp body limit", both("max_request_bytes: 2097152", "max_request_bytes: 209715200"), "features.ehbp.max_request_bytes must be"),
+    Case("gateway settlement trailers", both("require_settlement_trailers: false", "require_settlement_trailers: true"), "coordinator.require_settlement_trailers must be"),
+    Case("gateway all_public_api on", both("all_public_api: false", "all_public_api: true"), "kill_switch.all_public_api must be"),
+    Case("pinned state with <pin> source commit", pinned_images, "image-source-commit must be 40 hex while pinned"),
+    Case("unpinned with hex source commit", unpinned_hex("source"), "image-source-commit must be the literal <pin> while unpinned"),
+    Case("pinned with two source commits", pinned_split_sources, "both `# image-source-commit:` lines must be equal"),
+    Case("source commit line removed", ftext("    # image-source-commit: <pin>\n    # image-inputs-id: <pin>\n    image: ghcr.io/malibuai/malibu-core-gateway", "    # image-inputs-id: <pin>\n    image: ghcr.io/malibuai/malibu-core-gateway"), "needs `# image-source-commit: <pin|40 hex>`"),
+    Case("compose carriage return", lambda d: d.__setitem__("compose_text", d["compose_text"].replace("services:\n", "services:\r\n", 1)), "docker-compose.staging.yaml: carriage return"),
+    Case("pre-launch carriage return", lambda d: d.__setitem__("prelaunch", d["prelaunch"].replace("\n", "\r\n", 1)), "pre-launch.sh: carriage return"),
+    Case("phala pp as integer", lambda d: d["phala"]["port_policy"]["ports"][0].__setitem__("pp", 1), "must be {port = <int>, pp = <bool>}"),
+    Case("phala port as float", lambda d: d["phala"]["port_policy"]["ports"][0].__setitem__("port", 8080.0), "must be {port = <int>, pp = <bool>}"),
+    Case("phala port as string", lambda d: d["phala"]["port_policy"]["ports"][1].__setitem__("port", "8090"), "must be {port = <int>, pp = <bool>}"),
+    Case("phala port entry extra key", lambda d: d["phala"]["port_policy"]["ports"][1].__setitem__("host", "0.0.0.0"), "must be {port = <int>, pp = <bool>}"),
+    Case("phala port_policy extra key", lambda d: d["phala"]["port_policy"].__setitem__("allow_all", False), "phala.toml: port_policy must be"),
+    Case("phala canonical types", lambda d: d["phala"].__setitem__("secure_time", 1), "(values or TOML types)"),
+    # --- README drift ------------------------------------------------------
+    Case("README stale profile sha", lambda d: d.__setitem__("readme", d["readme"].replace(hashlib.sha256(d["profile"]).hexdigest(), "e" * 64)), "must quote the seccomp profile sha256"),
+    Case("README env missing", readme("  - `MALIBU_ROUTER_API_KEY`;\n", ""), "Required environment must list exactly"),
+    Case("README env extra", readme("  - `MALIBU_ROUTER_API_KEY`;\n", "  - `MALIBU_ROUTER_API_KEY`;\n  - `DEBUG_TOKEN`;\n"), "Required environment must list exactly"),
+]
+
+
+class CheckTeeComposeTest(unittest.TestCase):
+    def test_committed_files_pass(self) -> None:
+        self.assertEqual(run(copy.deepcopy(BASE)), [])
+
+    def test_fully_pinned_passes_strict(self) -> None:
+        inputs = copy.deepcopy(BASE)
+        fully_pinned(inputs)
+        self.assertEqual(run(inputs, require_pinned=True), [])
+
+    def test_every_rule_has_a_failing_mutation(self) -> None:
+        names = [c.name for c in CASES]
+        self.assertEqual(len(names), len(set(names)), "duplicate case names")
+        for case in CASES:
+            with self.subTest(case.name):
+                inputs = copy.deepcopy(BASE)
+                case.mutate(inputs)
+                if not case.require_pinned:
+                    self.assertNotEqual(ctc._typed(inputs), ctc._typed(BASE), "mutation did not change the input")
+                errors = run(inputs, require_pinned=case.require_pinned)
+                self.assertTrue(any(case.expect in e for e in errors), f"expected {case.expect!r} in {errors}")
+
+
+class FileFormTest(unittest.TestCase):
+    def test_read_strict_rejects_carriage_returns_and_non_utf8(self) -> None:
+        with TemporaryDirectory() as tmp:
+            f = Path(tmp) / "phala.toml"
+            f.write_bytes(b"a = 1\n")
+            self.assertEqual(ctc.read_strict(f), ("a = 1\n", []))
+            f.write_bytes(b"a = 1\r\n")
+            self.assertIn("carriage return", ctc.read_strict(f)[1][0])
+            f.write_bytes(b"a = \xff\n")
+            self.assertTrue(any("not UTF-8" in e for e in ctc.read_strict(f)[1]))
+            f.write_bytes(b"a = 1\x0c\n")
+            self.assertIn("only printable ASCII", ctc.read_strict(f)[1][0])
+
+    def test_main_rejects_crlf_phala(self) -> None:
+        with TemporaryDirectory() as tmp:
+            f = Path(tmp) / "phala.toml"
+            f.write_bytes(ctc.DEFAULT_PHALA.read_bytes().replace(b"\n", b"\r\n"))
+            err = io.StringIO()
+            with redirect_stderr(err), redirect_stdout(io.StringIO()):
+                self.assertEqual(ctc.main(["--phala", str(f)]), 1)
+            self.assertIn("phala.toml: carriage return", err.getvalue())
+
+    def test_symlinked_files_are_refused(self) -> None:
+        with TemporaryDirectory() as tmp:
+            for flag, real in (("--compose", ctc.DEFAULT_COMPOSE), ("--pre-launch", ctc.DEFAULT_PRELAUNCH),
+                               ("--phala", ctc.DEFAULT_PHALA)):
+                with self.subTest(flag):
+                    link = Path(tmp) / (flag.strip("-") + ".link")
+                    link.symlink_to(real)
+                    with self.assertRaises(SystemExit) as ctx, redirect_stdout(io.StringIO()):
+                        ctc.main([flag, str(link)])
+                    self.assertIn("must be a regular file, not a symlink", str(ctx.exception))
+
+    def test_pinned_inputs_list(self) -> None:
+        dockerfiles = [(ctc.TEE_DIR / f"Dockerfile.{n}").read_text() for n in ("gateway", "tee-router")]
+        buildkit = (ctc.TEE_DIR / "buildkit-image.txt").read_text()
+        self.assertEqual(ctc.check_pinned_inputs(BASE["readme"], dockerfiles, buildkit), [])
+        stale = BASE["readme"].replace("@sha256:baf6138e…", "@sha256:00000000…")
+        self.assertIn("Pinned inputs", ctc.check_pinned_inputs(stale, dockerfiles, buildkit)[0])
+        bumped = [d.replace("golang:1.26.11-bookworm@sha256:ea47ee45", "golang:1.26.12-bookworm@sha256:11111111") for d in dockerfiles]
+        self.assertIn("Pinned inputs", ctc.check_pinned_inputs(BASE["readme"], bumped, buildkit)[0])
+
+    def test_print_expected_canonical_compose(self) -> None:
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(ctc.main(["--print-expected", "canonical-compose"]), 0)
+        self.assertEqual(out.getvalue(), ctc.CANONICAL_COMPOSE)
+
+    def test_print_expected(self) -> None:
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(ctc.main(["--print-expected", "pre-launch"]), 0)
+        self.assertEqual(out.getvalue(), BASE["prelaunch"])
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(ctc.main(["--print-expected", "hash"]), 0)
+        sha = hashlib.sha256(BASE["profile"]).hexdigest()
+        self.assertIn(f"TEE_ROUTER_CONFINEMENT_HASH: {sha}", out.getvalue())
+        self.assertIn(f"      TEE_ROUTER_CONFINEMENT_HASH: {sha}\n", COMPOSE_TEXT)
+
+
+class SeccompProfileTest(unittest.TestCase):
+    """Regression: gateway-tee.seccomp.json keeps the clone / clone3 rules."""
+
+    def test_clone_and_clone3_rules(self) -> None:
+        profile = json.loads(ctc.DEFAULT_PROFILE.read_bytes())
+        rules = {tuple(r["names"]): r for r in profile["syscalls"] if set(r["names"]) & {"clone", "clone3"}}
+        self.assertEqual(set(rules), {("clone",), ("clone3",)}, "clone/clone3 must each have exactly one dedicated rule")
+        clone = rules[("clone",)]
+        self.assertEqual(clone["action"], "SCMP_ACT_ALLOW")
+        ns_flags = 0x00020000 | 0x04000000 | 0x08000000 | 0x10000000 | 0x20000000 | 0x40000000 | 0x02000000
+        self.assertEqual(ns_flags, 0x7E020000)
+        self.assertEqual(clone["args"], [{"index": 0, "value": ns_flags, "valueTwo": 0, "op": "SCMP_CMP_MASKED_EQ"}])
+        go_thread_flags = 0x100 | 0x200 | 0x400 | 0x800 | 0x40000 | 0x10000
+        self.assertEqual(go_thread_flags & ns_flags, 0, "Go thread creation must stay allowed")
+        clone3 = rules[("clone3",)]
+        self.assertEqual((clone3["action"], clone3.get("errnoRet")), ("SCMP_ACT_ERRNO", 38))
+        self.assertNotIn("args", clone3)
+
+
+if __name__ == "__main__":
+    unittest.main()

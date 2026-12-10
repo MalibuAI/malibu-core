@@ -1,0 +1,527 @@
+# TEE staging: gateway + tee-router in a Phala Cloud TDX CVM
+
+Staging deployment of the Malibu `gateway` and the enclave `tee-router` inside
+one Intel TDX CVM on Phala Cloud (dstack OS 0.5.9 or later). The coordinator
+stays remote and is reached over HTTPS at `<coordinator-link-host>`.
+
+This is a staging setup. See [What is and is not measured](#what-is-and-is-not-measured)
+and [Known limits](#known-limits).
+
+## Files
+
+| File | Purpose |
+|---|---|
+| `Dockerfile.gateway` | Static gateway (`CGO_ENABLED=0`, pure-Go sqlite) on distroless `static-debian12:nonroot`. Same flags as `gateway/scripts/build-linux.sh`, with `-X main.version=<image-inputs-id>`. |
+| `Dockerfile.tee-router` | Static `zdr_ramonly` tee-router, built with exactly the flags of `gateway/scripts/build-tee-router.sh`. The Dockerfile itself does not run the ZDR gate; only images produced by `build-images.sh` are gated. |
+| `build-images.sh` | `build [--source <commit>]`: builds both images from that commit's input blobs (default HEAD), gates the tee-router binary, optionally checks determinism. `pins --base <rev>`: checks the pinned image-source-commit is on the base's first-parent chain, clones it and runs ITS OWN `build-images.sh build`, then requires digests and proof to equal the pins (`--compose-from <commit>` reads the pins of another commit). `check-public`: anonymous pull of the pinned digests. `push` (after `docker login`, HEAD only): pushes by digest (a cache hit of the gated build), re-gates the pushed binary, then tags `inputs-<image-inputs-id>`. Called by the `ci.yml` job `tee-images` (`build`, `pins`) and by `.github/workflows/tee-images.yml` (`build`, then `push`). |
+| `image_inputs.py` | Defines the image inputs, the content-derived `image-inputs-id`, the build-context export, the fixed `SOURCE_DATE_EPOCH`, the pins (image-source-commit check and comparison), CI change detection and the build state (tests: `scripts/tests/test_tee_image_inputs.py`). |
+| `buildkit-image.txt` | The pinned BuildKit image. `build-images.sh` creates its builder from it; it is an image input. |
+| `verify_app_compose.py` | Runs from the `origin/main` tip and checks a deployed `app_compose.json` against `--commit X`, read as git objects only after X is proven reviewed (on `origin/main`'s first-parent chain, `ci-required` green) and passes `--require-pinned`; prints `compose_hash` (tests: `scripts/tests/test_verify_app_compose.py`). |
+| `docker-compose.staging.yaml` | The measured compose file: services `config-init`, `netns`, `caddy`, `gateway`, `tee-router`, and the gateway config and Caddyfile templates. |
+| `pre-launch.sh` | The measured `pre_launch_script`. It installs `security/confinement/gateway-tee.seccomp.json` (embedded byte for byte) at `/dstack/malibu-confinement/` and stops the launch unless its sha256 matches. |
+| `phala.toml` | Phala CLI project file: the compose file, the env file name, `public_logs = false`, `public_sysinfo = false`, `public_tcbinfo = true`, and the port policy. |
+| `../../.dockerignore` | Allowlist build context: only `gateway/`, `ehbp/`, `relayblind/` and `ss58/`, minus local state, configs and secrets. |
+| `../../scripts/check_tee_compose.py` | Exact-match checker. It holds the canonical text of the compose file and `pre-launch.sh` and the canonical `phala.toml` document; only the pin fields and the derived seccomp profile and hash may differ, so any deployment change must change the checker in the same diff. A second layer re-checks the security invariants and compares the config-init script and `pre-launch.sh` with texts it regenerates from their parts. It also checks that this README quotes the current profile sha256, lists exactly the compose file's env names and lists exactly the pinned images below. Measured texts must be printable ASCII plus newline, and the Caddyfile may use only whole-line `#` comments and no quotes, backticks, heredocs or backslashes, so the checker reads it the way Caddy does. It reads every file with no-follow: a symlink is refused (`--print-expected pre-launch|hash|canonical-compose` prints regenerated texts). Mutation tests are in `scripts/tests/test_check_tee_compose.py`. It runs in the `ci-required` job `tee-compose-check` and in `tee-images.yml`. |
+| `requirements-check.txt` | PyYAML for the checker in CI, pinned by version and sha256 (`pip install --require-hashes`). |
+
+Pinned inputs:
+
+- `golang:1.26.11-bookworm@sha256:ea47ee45…`
+- `gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872…`
+- `caddy:2.11.9-alpine@sha256:fc9cbc10…` (linux/amd64 manifest)
+- `registry.k8s.io/pause:3.10.1@sha256:e5b941ef…` (linux/amd64 manifest)
+- BuildKit `moby/buildkit:buildx-stable-1@sha256:baf6138e…` (`buildkit-image.txt`)
+
+## Request path and client IP
+
+```
+client --TLS--> Phala gateway --PROXY v2 + plain HTTP--> caddy :8080 (published, pp = true)
+  --> gateway 172.30.250.3:9443 (trusts X-Forwarded-For only from 172.30.250.2/32)
+  --> tee-router 127.0.0.1:18443 (same network namespace)
+  --> TEE_ROUTER_UPSTREAM_URL (https, chosen by env, NOT attested)
+```
+
+- The Phala gateway terminates TLS. With `pp = true` it prepends a PROXY v2
+  header that carries the client address. The gateway binary cannot parse
+  PROXY protocol, so Caddy sits in front of it.
+- Caddy's `proxy_protocol` uses `fallback_policy require`, so a connection
+  without the header is refused.
+- Caddy trusts no proxies. It *sets*
+  `X-Forwarded-For` / `X-Real-IP` to the PROXY-reported address and never
+  appends to a client-sent value.
+- `proxy.trusted_cidrs` is exactly Caddy's fixed address. Caddy runs as uid
+  65532.
+
+### Shared network namespace (`netns`)
+
+`validateRouterBackendURL` (`gateway/internal/config/config.go`) accepts
+`ehbp_upstream_url` only as `https://` or as plain `http://` to a loopback
+address. `http://tee-router:18443` fails `gateway -check`.
+
+A digest-pinned `pause` container, `netns`, owns the `edge` network address
+172.30.250.3. `gateway` and `tee-router` both use `network_mode: service:netns`:
+
+- tee-router listens on `127.0.0.1:18443`;
+- the gateway binds `172.30.250.3:9443`;
+- either one can restart without leaving the other on a dead namespace.
+
+No Go changes were needed.
+
+## What is and is not measured
+
+`compose_hash = sha256(app-compose.json)`. That JSON contains
+`docker_compose_file` (this compose file, byte for byte), `pre_launch_script`
+(`pre-launch.sh`, byte for byte), `port_policy`, `allowed_envs` (env var names)
+and platform fields.
+
+**Measured:**
+
+- services, images (by digest), hardening and mounts;
+- the gateway config template and the Caddyfile;
+- the config-init renderer;
+- the seccomp profile and its hash;
+- the port policy;
+- the *names* of the `${VAR}` references.
+
+**Not measured:**
+
+- the values of every env var:
+  - all secrets;
+  - `GATEWAY_PUBLIC_BASE_URL`, `COORDINATOR_BUYER_URL`,
+    `COORDINATOR_OPERATOR_URL`, `ROUTER_BACKEND_BASE_URL` and
+    `TEE_ROUTER_UPSTREAM_URL`;
+  - `TEE_STAGING_MODEL_ID` and `TEE_STAGING_UPSTREAM_MODEL_ID`.
+
+  These endpoints are configured per deployment through encrypted env vars.
+- **The `tee` boundary.** tee-router decrypts EHBP requests inside the CVM
+  and forwards them over TLS to `TEE_ROUTER_UPSTREAM_URL`, an env-configured
+  endpoint outside the CVM. The `tee` boundary covers EHBP decryption inside
+  the CVM (pending decision-log entry in `docs/decision-log.md`).
+- The rendered `gateway.yaml` / `Caddyfile`: config-init derives them from
+  the measured templates. Endpoint and model values must be a single line and
+  match `^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$` or
+  `^[A-Za-z0-9._/:-]{1,128}$`, or config-init fails and nothing starts. The
+  templates contain no `$`, so compose interpolation never touches them, and
+  config-init fills the quoted `@@NAME@@` placeholders.
+
+## Hardening and how it differs from the confinement overlay
+
+`gateway` and `tee-router` carry every setting of
+`security/confinement/malibu-core-tee.compose.confinement.yaml` (where
+`macprovider-gateway` is our `gateway`). `config-init`, `netns` and `caddy`
+get the same baseline:
+
+- `read_only`, `cap_drop: [ALL]`, `no-new-privileges`, private IPC;
+- a PID limit and a `core` ulimit of 0;
+- `logging: driver: none`.
+
+The checker enforces all of this as an allowlist. Documented exceptions:
+
+1. **tee-router seccomp: applied.** `pre-launch.sh` writes the repo profile to
+   `/dstack/malibu-confinement/gateway-tee.seccomp.json` and checks its sha256
+   (`c01ac14c46d0058f8e4dfedd410f307f70db977216c51ec5fd372205103648ce`).
+   Every step (mkdir, write, chmod, mv) fails closed, and the sha256 is
+   checked again on the installed file after the move.
+   tee-router uses `security_opt: seccomp:` with that path.
+   `TEE_ROUTER_CONFINEMENT_HASH` is set to that sha256: the same definition as
+   `security/confinement/README.md` (`sha256sum` of the profile file), which
+   tee-router binds into TDX `report_data`. The profile allows `clone` only
+   without namespace flags (`CLONE_NEWNS|NEWUTS|NEWIPC|NEWUSER|NEWPID|NEWNET|NEWCGROUP`,
+   the same mask as Docker's default profile) and makes `clone3` return
+   `ENOSYS`, so callers fall back to `clone`. The Go runtime creates threads
+   with `CLONE_VM|FS|FILES|SIGHAND|SYSVSEM|THREAD` only; tee-router is pure Go
+   (`CGO_ENABLED=0`) and does not fork.
+2. **gateway seccomp: Docker's default profile.** `gateway-tee.seccomp.json`
+   is the tee-router profile; it omits `pwrite64`, `fsync`, `fdatasync`,
+   `ftruncate`, `mkdirat`, `unlinkat` and `renameat`, which SQLite (WAL mode)
+   and the settlement journal (`os.MkdirAll`, probe file removal) use. A
+   gateway-specific profile is a planned to-do.
+3. **networks:** `network_mode: service:netns` replaces the overlay's
+   networks. No `llama-server` runs here.
+4. **Profile install order** (dstack design): `pre_launch_script` runs after
+   dockerd starts. A container keeps the profile it was created with, and
+   `docker compose up` creates tee-router only when the profile file exists.
+
+tee-router runs from RAM only: read-only rootfs, tmpfs only on `/tmp`, no key
+file (the HPKE identity is generated in memory). Its only mount is the
+read-only bind of `/var/run/dstack.sock`, used for TDX quotes; tee-router is
+the only service that mounts it. The gateway database
+(`/var/lib/malibu-gateway/gateway.db` plus `settlement-journal/`) lives on
+the named volume `gateway-data`, on the KMS-encrypted disk.
+
+`config-init` is a one-shot container that runs from the pinned Caddy image
+with a read-only rootfs, no network and no capabilities. It writes only to the
+`staging-config` volume, which is mounted read-only into `caddy` and `gateway`.
+Compose's `configs: content:` is not used because Compose refuses it for
+`read_only` services. `caddy` and `gateway` depend on config-init with
+`condition: service_completed_successfully` and `restart: true`, so a re-run
+of config-init (new env values) restarts them on the new config.
+
+## Required environment (names only)
+
+The values go in the untracked `.env.staging` and reach the CVM as encrypted
+env vars.
+
+- **Secrets:**
+  - `COORDINATOR_OPERATOR_KEY`;
+  - `COORDINATOR_SERVICE_TOKEN` (must differ from the operator key);
+  - `MACPROVIDER_KEY_HASH_SECRET`;
+  - `MACPROVIDER_DEMO_SIGNING_SECRET`;
+  - `MALIBU_ROUTER_API_KEY`;
+  - `TEE_ROUTER_INBOUND_TOKEN`;
+  - `TEE_ROUTER_UPSTREAM_API_KEY` (required and non-empty: `${NAME:?}`).
+- **Endpoints and model:**
+  - `GATEWAY_PUBLIC_BASE_URL`;
+  - `COORDINATOR_BUYER_URL` and `COORDINATOR_OPERATOR_URL`, both
+    `https://<coordinator-link-host>/…`;
+  - `ROUTER_BACKEND_BASE_URL`;
+  - `TEE_ROUTER_UPSTREAM_URL`;
+  - `TEE_STAGING_MODEL_ID` and `TEE_STAGING_UPSTREAM_MODEL_ID`.
+
+GitHub OAuth, wallet sessions, instant signup (config and kill switch) and demo
+sessions (`kill_switch.demo_only`) are off. `features.instant_signup.enabled:
+false` is a hard setting. The `kill_switch` values are only the **initial**
+state: an operator change through `/admin/kill-switch` is persisted in
+`gateway.db` and overrides the config at the next start. To-do: a config
+setting for wallet sign-in (`/v1/auth/wallet/challenge` + `/verify`) in
+`gateway/internal/config`.
+
+## Port policy and deploy
+
+`phala.toml` declares `restrict_mode = true` with two ports:
+
+- `8080` with `pp = true`: Caddy.
+- `8090` without `pp`: the dstack guest agent, which serves attestation info.
+
+The policy is stored in `app-compose.json`, so it is measured. Deploy from
+`deploy/tee`:
+
+```bash
+phala deploy --pre-launch-script pre-launch.sh       # new CVM
+phala deploy --pre-launch-script pre-launch.sh --cvm-id <vm-uuid>   # update
+```
+
+`phala.toml` has no pre-launch key (phala CLI 1.3.1), so pass the flag every
+time. You need a CLI with `phala port-policy`; older releases ignore the table
+without a warning.
+
+**After the first deploy: PROXY protocol `allow` range.**
+
+1. Read the dstack gateway's source range as seen inside the CVM.
+2. Add `allow <range>` to the `proxy_protocol` block of the Caddyfile template
+   in `docker-compose.staging.yaml` (one place: the config-init env copy is
+   the same YAML anchor), and replace the comment above `caddyfile`.
+3. In `scripts/check_tee_compose.py`: add `"allow"` to `CADDY_DIRECTIVES` and
+   `"allow": 1` to `CADDY_DIRECTIVE_COUNTS`, then replace the text of
+   `CANONICAL_COMPOSE` with the output of `python3 scripts/check_tee_compose.py
+   --print-expected canonical-compose`; add a mutation case in
+   `scripts/tests/test_check_tee_compose.py`.
+4. Update this section, merge, and redeploy (a new compose_hash, see "Known
+   limits").
+
+## Building, pinning and reproducing the images
+
+### Image identity (content-derived)
+
+Image bytes depend only on file contents, never on commit hashes or times, so
+squash merges and rebases rebuild the same digests:
+
+- **image-inputs-id** = sha256 of the exact output of
+  `git --no-replace-objects ls-tree -r -z --full-tree <commit> -- <inputs>`, one NUL-terminated
+  `<mode> blob <object id>\t<path>` record per file. Every entry must be a
+  regular file (mode 100644 or 100755); symlinks and submodules are rejected.
+  The inputs (`image_inputs.py`, `IMAGE_INPUTS`) are `gateway/`, `ehbp/`,
+  `relayblind/`, `ss58/`, `.dockerignore`, both Dockerfiles,
+  `build-images.sh`, `buildkit-image.txt`, `image_inputs.py` and
+  `scripts/release/verify_binary_zdr.py`. Print it with
+  `python3 deploy/tee/image_inputs.py id [--rev <commit>]`.
+- **Build context = exactly the hashed blobs.** `build-images.sh` exports
+  those blobs of the source commit (HEAD or `--source <commit>`; `pins` runs
+  the source commit's own script, which exports its own HEAD) with `git cat-file` (`image_inputs.py
+  export`) into `$OUT_DIR/context` and builds from there. Each blob is
+  re-hashed against its object id and replace refs are ignored, so
+  `.gitattributes` filters, line-ending conversion, `git replace`, ignored or
+  untracked files and uncommitted edits never reach an image. Commit a change before building
+  it; the script lists local changes it is ignoring.
+- `VERSION` (gateway `-X main.version`) = image-inputs-id.
+- `SOURCE_DATE_EPOCH` = `315532800` (1980-01-01T00:00:00Z), a constant.
+- linux/amd64, `rewrite-timestamp=true`, no provenance or SBOM attestations,
+  base images pinned by digest in the Dockerfiles, BuildKit pinned in
+  `buildkit-image.txt` (the script creates a builder named after its digest).
+- `Dockerfile.tee-router` uses exactly the env and `go build` flags of
+  `gateway/scripts/build-tee-router.sh` (plus `GOTOOLCHAIN=local`);
+  `scripts/tests/test_tee_image_inputs.py` enforces the parity.
+
+### CI
+
+- **Merge gate:** the `ci.yml` job `tee-images`, required by `ci-required`,
+  first computes what changed since the merge base (`image_inputs.py changes`):
+  - image inputs, `deploy/tee`, the checker or `security/confinement`
+    changed: `build-images.sh build` of HEAD with `DETERMINISM=1` (both
+    images, tee-router ZDR gate, `--no-cache` rebuild with identical digests);
+  - the compose file changed (pins, pin state or anything measured):
+    `build-images.sh pins --base <PR base | pushed main> --previous <rev>`:
+    the pinned image-source-commit must be on main's first-parent chain; it
+    is cloned and rebuilt with its own `build-images.sh` (and the Go version
+    of its own `gateway/go.mod`), and both digests and the proof sha256 must
+    equal the pins. A repin to an ancestor of the previously pinned source
+    (a rollback) is printed as a WARNING in the job summary;
+  - neither: it reports "pins not affected", skips the build and passes,
+    so docs-only changes never depend on registries.
+- **Publish:** `tee-images.yml` on `main` (environment `tee-images-publish`,
+  deployment branch policy main only) runs `build-images.sh build` of HEAD
+  with no registry credential, then `docker login`, then `build-images.sh
+  push`: a push-by-digest rebuild that is a BuildKit cache hit of the gated
+  build (the pushed digest must equal it), pull the tee-router back by digest,
+  re-gate it, require a byte-identical binary, and only then tag
+  `inputs-<image-inputs-id>` with `imagetools create --prefer-index=false`.
+  Publishing is independent of the pins.
+
+**Only digests are trusted.** The compose file pins images by digest, and
+nothing security-relevant resolves an image by tag. The `inputs-<id>` tag is a
+convenience label for people; the publish job never moves an existing tag.
+The publish job's `GITHUB_TOKEN` (`packages: write`) exists for the whole job,
+as for any job; no run step before `docker login` reads it, and the build
+phase runs without a registry login.
+
+The proof JSON and the buildx metadata are uploaded as a workflow artifact.
+`TEE_ROUTER_BINARY_ZDR_PROOF_SHA256` hashes the proof JSON, which records its
+`symbol_extractor` (`go-tool-nm` when Go is installed, else `nm`).
+
+### Pinning
+
+The pinned compose file records, for both Malibu images:
+
+- `# image-source-commit: <40 hex>`: a `main` commit whose input blobs the
+  pinned images were built from (the publish run of that commit printed the
+  pin lines);
+- `# image-inputs-id: <64 hex>`: the id of those inputs;
+- the image digests and `TEE_ROUTER_BINARY_ZDR_PROOF_SHA256`.
+
+Pins describe a build of their source commit, not of HEAD. A later commit on
+`main` that changes an image input does not invalidate them: they still name
+an older build that anyone can reproduce from the source commit. Any commit
+whose inputs hash to the same id builds the same digests (squash-safe).
+`image_inputs.py pin-source --compose deploy/tee/docker-compose.staging.yaml --base origin/main`
+refuses pins whose source
+commit is not on `main`'s **first-parent chain** (a PR-branch commit, a
+commit only reachable through a merged side branch, or an unmerged commit is
+unreviewed code) or whose inputs hash to a different id.
+
+**The pinned build is reproduced with the source commit's own tooling.**
+`pins` clones the source commit on its own (`git clone --shared`, so the
+current checkout is untouched) and runs that commit's `build-images.sh build`
+there, with its Dockerfiles, BuildKit pin, `image_inputs.py` and ZDR gate
+script, all reviewed with it. The current checkout only orchestrates and
+compares, so later changes to the build tooling on `main` do not break valid
+pins. Requirement: the source commit's tooling must still run on today's
+machines (bash, Docker, buildx, Go, the pinned base images on their
+registries); if it no longer does, repin to a newer `main` commit.
+
+While `x-malibu-pin-state: unpinned`, every pin field is the literal `<pin>`.
+While `pinned`, every pin field is hex. `check_tee_compose.py --require-pinned`
+checks presence and format only; that the pins equal what their source commit
+builds is proven by `build-images.sh pins` (CI whenever the compose file
+changes, and step 3 of "Verifying a deployment").
+
+**First pin:**
+
+1. Merge the unpinned deployment. `tee-images.yml` publishes the images of
+   that `main` commit; its summary prints the pin lines (image-source-commit,
+   image-inputs-id, both digests, the proof sha256).
+2. Open the pin PR: paste those lines into `docker-compose.staging.yaml` and
+   set `x-malibu-pin-state: pinned`. The compose file changed, so the merge
+   gate runs `pins`: it rebuilds the pinned source commit and must match.
+3. **Make both GHCR packages public** (required): package settings of
+   `malibu-core-gateway` and `malibu-core-tee-router` -> visibility public.
+   The CVM pulls without credentials. The publish run ends with an anonymous
+   pull check and fails until both are public; re-run it afterwards.
+4. Deploy only after the publish run that printed the lines is green. Before
+   every deploy, from a clean checkout of the `origin/main` tip, run
+   `python3 scripts/check_tee_compose.py --require-pinned` and
+   `bash deploy/tee/build-images.sh check-public` (anonymous pull of the
+   pinned digests, no credentials).
+
+**Steady state:**
+
+- *Gateway, tee-router or build changes* (anything in the image inputs,
+  including `buildkit-image.txt`): merge normally. A BuildKit or base-image
+  bump also updates this README's "Pinned inputs" in the same PR (the checker
+  compares them). The merge gate builds
+  HEAD; the pins are untouched and stay valid. To deploy the new images, wait
+  for their publish run, then open a repin PR with its pin lines. The publish
+  workflow keeps at most one pending run, so after several quick pushes to
+  `main` the next publish run may be for a later commit; repin to that one.
+  Only the publish run on `main` prints pasteable pin lines; CI builds of a
+  pull request print "not pinnable".
+- *Go version bumps*: both Dockerfiles pin the `golang` base image by digest
+  with `GOTOOLCHAIN=local`. A PR that raises the `go` directive in
+  `gateway/go.mod` also bumps both Dockerfile base images (and this README's
+  "Pinned inputs", which the checker compares) in the same PR.
+- *Compose-only changes* (Caddyfile, gateway config, hardening): the merge
+  gate re-proves the existing pins by rebuilding their source commit. A new
+  compose_hash needs authorization ("Known limits").
+- *Seccomp profile changes*: `security/confinement/gateway-tee.seccomp.json`
+  is embedded in `pre-launch.sh` and hashed into the compose file
+  (`TEE_ROUTER_CONFINEMENT_HASH`), so the PR changes the compose file too and
+  the pins are re-proven; the profile is not an image input. After editing
+  the profile:
+
+  ```bash
+  python3 scripts/check_tee_compose.py --print-expected pre-launch > deploy/tee/pre-launch.sh
+  python3 scripts/check_tee_compose.py --print-expected hash   # paste into the compose file and this README
+  python3 scripts/check_tee_compose.py
+  ```
+
+Branch protection does not have to require up-to-date branches: a PR that
+does not touch the compose file never re-checks pins, and one that does
+rebuilds the pinned source commit, which other PRs cannot change.
+
+### Reproducing the pinned images locally
+
+Requirements: Docker with buildx (the script creates a `docker-container`
+builder from the source commit's `buildkit-image.txt`), bash >= 4.4 (macOS
+ships 3.2: use Homebrew `bash`), git with full history, Python 3.12 with
+PyYAML, and on PATH the Go version of the **source commit's**
+`gateway/go.mod` (`git show <source>:gateway/go.mod`). The proof JSON records
+the symbol extractor (`go tool nm`, else `nm`) and the symbol count, so a
+different Go toolchain or a missing Go changes the proof hash even though the
+binary is identical; CI uses `actions/setup-go` with that `go.mod`. Network
+access to the registries is needed.
+
+Run it from the `origin/main` tip (trusted tooling); the deployed commit is
+only read, never checked out:
+
+```bash
+git clone https://github.com/MalibuAI/malibu-core && cd malibu-core   # at the origin/main tip
+python3 -m pip install --require-hashes --only-binary=pyyaml -r deploy/tee/requirements-check.txt
+DETERMINISM=1 OUT_DIR=/tmp/tee-images bash deploy/tee/build-images.sh pins --base origin/main --compose-from <deployed commit>
+bash deploy/tee/build-images.sh check-public --compose-from <deployed commit>
+```
+
+`--compose-from` reads the pins from the deployed commit's compose file (`git
+show`). `pins` checks that the pinned image-source-commit is on
+`origin/main`'s first-parent chain and that its inputs, under the source
+commit's own input list, hash to the pinned image-inputs-id, clones the source commit, runs
+its own `build-images.sh build` with `DETERMINISM=1` (checker, both images,
+ZDR gate, `--no-cache` rebuild), and exits non-zero unless both digests and
+the proof sha256 equal the pins. Exit 0 proves the pinned digests are the
+gated images of that reviewed source.
+
+## Verifying a deployment
+
+All four steps are required; each proves one link of the chain.
+
+1. **Fetch** `tcb_info.app_compose` from the guest agent on port 8090
+   (`https://<app-id>-8090.<phala-gateway-domain>`, also shown by the Phala
+   Trust Center), and save it byte for byte as `app_compose.json`.
+2. **The deployment is reviewed, CI-green, pinned repo state.** From a clean
+   clone at the `origin/main` tip (never a checkout of the deployed commit),
+   with `gh` authenticated (read access to Actions):
+
+   ```bash
+   git fetch origin && git checkout --detach origin/main
+   python3 -I -B deploy/tee/verify_app_compose.py app_compose.json                 # lists candidate commits
+   python3 -I -B deploy/tee/verify_app_compose.py app_compose.json --commit <deployed commit>
+   ```
+
+   `-I -B`: isolated mode (no script directory, user site or environment on
+   the import path) and no bytecode. The verifier also refuses ignored Python
+   files (`.pyc`, `__pycache__`) under the deployment paths and compiles the
+   trusted `image_inputs.py` from its source.
+
+   Trust order: the verifier, the pin check and the document rules come from
+   this trusted checkout. It requires the checkout to be on `main`'s
+   first-parent chain, clean and without assume-unchanged / skip-worktree
+   entries, and `origin` to be `MalibuAI/malibu-core` (`--repo` for another
+   repository); it prints the slug. The deployed commit is read only as git
+   objects, and none of its files is used before it is proven reviewed. Its
+   deployment paths are then exported from the raw blobs (`ls-tree` +
+   `cat-file`, each re-hashed); every entry must be a regular file, and a
+   commit whose `.gitattributes` sets `export-subst`, `ident`, `filter`, `eol`
+   or `text` on them is refused.
+   Without `--commit` it lists the `main` commits whose compose file and
+   `pre-launch.sh` equal the document.
+
+   Provenance: it fetches the base ref; the deployed commit is on `main`'s **first-parent** chain
+   (it was itself merged, not merely reachable through a merged side branch;
+   with squash-only merges every first-parent commit is one reviewed PR); a
+   push-to-`main` run of `.github/workflows/ci.yml` for that commit has a
+   successful `ci-required` job in its latest attempt (`gh api`;
+   `--skip-ci-check` exists for offline use and prints a loud warning). If
+   that run was cancelled because a newer push to `main` superseded it, re-run
+   it (or just `ci-required`) on that commit in the Actions UI; the verifier
+   accepts the successful re-run. The same holds for the commit that last
+   changed the compose file (the CI run that proved the pins). Only then are
+   the deployed commit's files exported to a temp dir, where its
+   `check_tee_compose.py --require-pinned` must pass; and
+   the pinned image-source-commit is on `main`'s first-parent chain and its
+   inputs hash to the pinned id. It prints the deployed commit and the pinned
+   source commit, each with how many commits `main` is ahead of it: **check
+   that this is the intended release**, since an older reviewed compose file
+   would pass every other check (silent rollback).
+
+   Document: strict JSON (no duplicate keys, no raw CR); every key known and
+   the keys this deployment sets present; `docker_compose_file` and
+   `pre_launch_script` byte-equal to the repo files; `allowed_envs` exactly
+   the compose file's `${NAME:?...}` names (the 14 under "Required
+   environment"); `port_policy` equal to `phala.toml` with exact JSON types;
+   `runner` `docker-compose`; `public_logs`/`public_sysinfo` false,
+   `public_tcbinfo` and `secure_time` true; KMS key provider, no local key
+   provider, instance ids on; `swap_size`, `snapshotter`, `storage_fs`,
+   `key_provider_id`, `event_log_version`, `storage_discard`, `features` and
+   `requirements` limited to their safe values (`tdx_measure_acpi_tables`
+   never false; no ephemeral disk, launch token, health file, platforms or GPU
+   policy); `bash_script`, `init_script`, `docker_config` and
+   `verity_volumes` absent or empty. Only `name`, `salt`, `env_pubkey`,
+   `version` and `default_gateway_domain` are free (exact type string) and
+   printed. Only then does it print `compose_hash`. The key list comes from the
+   phala CLI 1.3.1 app-compose schema; tighten it to the exact keys of the
+   first deployed `app_compose.json`.
+3. **The pinned images are the gated images of their source, and public.**
+   Run "Reproducing the pinned images locally" from the same `origin/main`
+   tip with `--compose-from <deployed commit>`; it rebuilds the pinned
+   image-source-commit with that commit's own tooling, so it stays valid
+   while `main` moves on, and must exit 0, as must `check-public`. Without
+   this step the pins are only what CI reported.
+4. **The CVM runs that compose_hash.** The compose hash is reproducible only
+   for the `compose-hash` event in RTMR3. The other RTMR3 events (app-id,
+   instance-id, key provider) and MRTD / RTMR0-2 come from the platform and the
+   dstack OS image, not from this repo. Check the TDX quote with DCAP; replay
+   `tcb_info.event_log` into RTMR3 and confirm it equals the quoted RTMR3;
+   confirm the `compose-hash` event equals the value from step 2; pin MRTD /
+   RTMR0-3 with `macprovider-verify tee` (`expected_rtmr3`, …).
+   `macprovider-verify tee` verifies the quote and pins RTMRs. It does not
+   replay the event log itself.
+
+Recommended repository setting: squash-only merges into `main`, so that the
+first-parent chain is exactly the sequence of reviewed PRs.
+
+## Known limits
+
+Upgrades, rollback and data:
+
+- **A new compose_hash needs authorization.** Any change to the compose file,
+  `pre-launch.sh` or the port policy is a new `compose_hash`, which must be
+  authorized for the app (KMS / on-chain allowlist) before it can boot or
+  receive keys.
+- **The data is tied to the app.** The `gateway-data` volume is encrypted
+  with keys derived for this app-id. A new app (new app-id) cannot read it.
+- **Back up and roll back with care.** Back up `gateway.db` before an
+  upgrade. A newer gateway migrates the schema
+  on boot, so rolling back to an older image after a migration may be
+  impossible without restoring that backup.
+- **Deleting the CVM loses unsettled data.** It destroys the volume, including
+  any unsettled settlement journal. Drain and reconcile first
+  (`/admin/settlement/reconcile`).
+
+First-deploy checklist:
+
+- **dstack socket:** tee-router (uid 65532) obtains a TDX quote through
+  `/var/run/dstack.sock`.
+- **Caddy as uid 65532** with `cap_add: NET_BIND_SERVICE` starts and listens
+  on :8080 (the capability lets `exec` of the file-capability binary succeed;
+  no-new-privileges applies).
+- **config-init** renders both configs with busybox `grep -E` (the renderer
+  is tested locally under `sh` and `dash`).
+- **tee-router** serves requests under `gateway-tee.seccomp.json`.

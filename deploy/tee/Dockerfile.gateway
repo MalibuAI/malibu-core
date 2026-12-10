@@ -1,0 +1,56 @@
+# Malibu gateway image for the TEE staging CVM (deploy/tee/README.md).
+#
+# Build context is the repository root: gateway/go.mod replaces the sibling
+# ehbp, relayblind and ss58 modules with ../<module>.
+#
+#   docker buildx build -f deploy/tee/Dockerfile.gateway --platform linux/amd64 \
+#     --build-arg VERSION=<image-inputs-id> --build-arg SOURCE_DATE_EPOCH=315532800 \
+#     --output type=image,rewrite-timestamp=true .
+#
+# Flags mirror gateway/scripts/build-linux.sh: static (CGO_ENABLED=0, pure-Go
+# modernc sqlite), -trimpath, -buildvcs=false, version stamped only through
+# -X main.version from the VERSION build arg.
+
+# golang:1.26.11-bookworm (multi-arch index digest)
+FROM golang:1.26.11-bookworm@sha256:ea47ee45f1284d60f9cc09cb2c3bb4f508c256b640bd8bb30342ff13d1adcb52 AS build
+
+ARG VERSION=dev
+ARG SOURCE_DATE_EPOCH=0
+ENV CGO_ENABLED=0 \
+    GOOS=linux \
+    GOARCH=amd64 \
+    GOENV=off \
+    GOWORK=off \
+    GOTOOLCHAIN=local \
+    GOFLAGS=-mod=readonly
+
+WORKDIR /src
+COPY gateway/go.mod gateway/go.sum gateway/
+COPY ehbp/go.mod ehbp/
+COPY relayblind/go.mod relayblind/
+COPY ss58/go.mod ss58/go.sum ss58/
+RUN cd gateway && go mod download
+
+COPY ehbp/ ehbp/
+COPY relayblind/ relayblind/
+COPY ss58/ ss58/
+COPY gateway/ gateway/
+
+RUN cd gateway \
+ && go build -trimpath -buildvcs=false -ldflags "-s -w -X main.version=${VERSION}" \
+      -o /out/malibu-gateway ./cmd/gateway \
+ && mkdir -p /out/data
+
+# gcr.io/distroless/static-debian12:nonroot (multi-arch index digest)
+FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab
+
+COPY --from=build /out/malibu-gateway /usr/local/bin/malibu-gateway
+# Empty, nonroot-owned mount point: Docker seeds a new named volume with the
+# image directory's ownership, so the nonroot gateway can create gateway.db
+# and settlement-journal/ on the volume without running as root.
+COPY --from=build --chown=65532:65532 /out/data /var/lib/malibu-gateway
+
+USER 65532:65532
+WORKDIR /var/lib/malibu-gateway
+ENTRYPOINT ["/usr/local/bin/malibu-gateway"]
+CMD ["-config", "/etc/malibu/gateway.yaml"]

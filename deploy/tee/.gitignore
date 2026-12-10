@@ -1,0 +1,3 @@
+# Secret values for phala deploy; never commit.
+.env.staging
+.env

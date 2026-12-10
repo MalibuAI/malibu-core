@@ -1,0 +1,22 @@
+# Build context for deploy/tee/Dockerfile.{gateway,tee-router} (context = repo
+# root). Allowlist: only the Go modules the images compile are sent.
+*
+!gateway/
+!ehbp/
+!relayblind/
+!ss58/
+
+# Never send build outputs, local state, configs or secrets.
+gateway/dist/
+**/*.db
+**/*.db-*
+**/*.sqlite*
+**/settlement-journal/
+**/.env
+**/.env.*
+**/*.pem
+**/*.key
+**/node_modules/
+**/.DS_Store
+gateway/gateway.yaml
+gateway/*.local.yaml

@@ -93,7 +93,10 @@ type RoutedHoldAdmission struct {
 	PromptRatePerMtok   int64
 	CompletionRateMtok  int64
 	GlobalMultiplierPPM int64
-	Now                 time.Time
+	// KeyID is the API key that started the request, empty without one
+	// (SPEC-052-R006).
+	KeyID string
+	Now   time.Time
 }
 
 type RoutedHold struct {
@@ -226,7 +229,9 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 	if in.Funding == "" {
 		in.Funding = RoutedFundingAuto
 	}
-	if in.AccountID == "" || in.RequestID == "" || len(in.RequestID) > 256 || in.Model == "" || in.NormalizedModel == "" {
+	in.KeyID = strings.TrimSpace(in.KeyID)
+	if in.AccountID == "" || in.RequestID == "" || len(in.RequestID) > 256 || in.Model == "" || in.NormalizedModel == "" ||
+		(in.KeyID != "" && !ValidKeyID(in.KeyID)) {
 		return RoutedHold{}, ErrRoutedInvalid
 	}
 	if in.MaxPromptTokens <= 0 && in.MaxOutputTokens <= 0 {
@@ -257,6 +262,7 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 
 	var out RoutedHold
 	err = s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		var ka keyAdmission
 		_, found, err := scanRoutedHoldByRequestID(ctx, conn, in.RequestID)
 		if err != nil {
 			return err
@@ -352,6 +358,10 @@ SELECT EXISTS(SELECT 1 FROM prepaid_balances WHERE account_id = ?1)
 			if bal.Available() <= 0 || effectiveBound > bal.Available() {
 				return ErrRoutedInsufficientPrepaid
 			}
+			ka, err = prepareKeyAdmissionTx(ctx, conn, in.AccountID, in.RequestID, in.KeyID, in.Now)
+			if err != nil {
+				return err
+			}
 			promoBound := min(effectiveBound, bal.PromoAvailable())
 			if err := upsertPromoHoldTx(ctx, conn, in.AccountID, in.RequestID, "routed", promoBound, false, in.Now); err != nil {
 				return err
@@ -386,6 +396,10 @@ INSERT INTO routed_holds (
 			effectivePromptRate, effectiveCompletionRate, effectiveMultiplierPPM,
 			wholesaleAppliedInt, createdAt); err != nil {
 			return fmt.Errorf("routed billing: insert hold: %w", err)
+		}
+		// SPEC-052-R006: a no-op unless a prepaid admission prepared a key.
+		if err := finishKeyAdmissionTx(ctx, conn, ka, in.Now); err != nil {
+			return err
 		}
 		out = RoutedHold{
 			HoldID:              holdID,
@@ -506,6 +520,9 @@ INSERT INTO routed_billing_charges (
 		if hold.Funding == RoutedFundingPrepaid {
 			_, usdcCharge, err := settlePromoHoldTx(ctx, conn, hold.AccountID, hold.RequestID, "routed", grossCredits, in.Now)
 			if err != nil {
+				return err
+			}
+			if _, err := syncRequestKeyTx(ctx, conn, hold.AccountID, hold.RequestID, in.Now); err != nil {
 				return err
 			}
 			if usdcCharge > 0 && !hold.WholesaleApplied {

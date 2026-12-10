@@ -326,13 +326,25 @@ type PrepaidDecision struct {
 	Held bool
 	// Short reports a new or retried request the balance cannot cover.
 	Short bool
+	// KeyBudgetShort reports a new request the calling key's budget cannot
+	// cover (SPEC-052-R006); no hold was written.
+	KeyBudgetShort bool
 }
 
 // AdmitPrepaid holds boundCredits for a request. Without canStart only a
 // retry of a request the balance already pays for is admitted, so every
 // attempt of one request has one payer. A retry must fit the balance too.
 func (s *Store) AdmitPrepaid(ctx context.Context, accountID, requestID, model string, boundCredits int64, canStart bool, now time.Time) (PrepaidDecision, error) {
-	if accountID == "" || requestID == "" || len(requestID) > 256 || boundCredits < 0 {
+	return s.AdmitPrepaidForKey(ctx, accountID, requestID, model, "", boundCredits, canStart, now)
+}
+
+// AdmitPrepaidForKey is AdmitPrepaid for a request started with API key keyID
+// (empty when the request has no key). A new hold that would take the key
+// past its budget is refused with KeyBudgetShort, and an admitted new request
+// is attributed to the key (SPEC-052-R006). A retry adds its bound to the
+// request's hold, so it is checked the same way.
+func (s *Store) AdmitPrepaidForKey(ctx context.Context, accountID, requestID, model, keyID string, boundCredits int64, canStart bool, now time.Time) (PrepaidDecision, error) {
+	if accountID == "" || requestID == "" || len(requestID) > 256 || boundCredits < 0 || (keyID != "" && !ValidKeyID(keyID)) {
 		return PrepaidDecision{}, ErrPrepaidInvalid
 	}
 	// Read-only fast path: an account with neither prepaid USDC nor promo credits takes no write lock.
@@ -383,13 +395,17 @@ SELECT bound_credits FROM promo_credit_holds
 			d.Short = true
 			return nil
 		case known:
+			ka, err := prepareKeyAdmissionTx(ctx, conn, accountID, requestID, keyID, now)
+			if err != nil {
+				return err
+			}
 			// A charge is never undone: a charged hold opens again for new
 			// ledger rows only and adds their charge to the earlier one.
 			if err := upsertPromoHoldTx(ctx, conn, accountID, requestID, "fleet", promoBound, resetUnbilledClosed, now); err != nil {
 				return err
 			}
 			d.Held = true
-			_, err := conn.ExecContext(ctx, `
+			_, err = conn.ExecContext(ctx, `
 UPDATE prepaid_holds SET bound_credits = ?1, created_at_utc = ?2, closed_at_utc = NULL,
        after_credit_id = CASE WHEN status = 'charged' THEN COALESCE((SELECT MAX(id) FROM ledger_request_credits), 0) ELSE after_credit_id END,
        open_attempts = CASE WHEN status = 'active' AND process_epoch = ?3 THEN open_attempts + 1 ELSE 1 END,
@@ -399,13 +415,19 @@ UPDATE prepaid_holds SET bound_credits = ?1, created_at_utc = ?2, closed_at_utc 
 			if err != nil {
 				return fmt.Errorf("prepaid: reopen hold: %w", err)
 			}
-			return nil
+			// Each attempt adds its bound to the hold, so the key's spend is
+			// checked once the hold is written; a refusal rolls it back.
+			return finishKeyAdmissionTx(ctx, conn, ka, now)
 		case !errors.Is(err, sql.ErrNoRows):
 			return fmt.Errorf("prepaid: hold lookup: %w", err)
 		}
 		if !canStart || !fits {
 			d.Short = canStart
 			return nil
+		}
+		ka, err := prepareKeyAdmissionTx(ctx, conn, accountID, requestID, keyID, now)
+		if err != nil {
+			return err
 		}
 		if err := upsertPromoHoldTx(ctx, conn, accountID, requestID, "fleet", promoBound, false, now); err != nil {
 			return err
@@ -416,9 +438,16 @@ VALUES (?, ?, ?, ?, COALESCE((SELECT MAX(id) FROM ledger_request_credits), 0), '
 			accountID, requestID, model, usdcBound, now.UTC().Format(time.RFC3339Nano), s.allowanceProcess.epoch()); err != nil {
 			return fmt.Errorf("prepaid: insert hold: %w", err)
 		}
+		if err := finishKeyAdmissionTx(ctx, conn, ka, now); err != nil {
+			return err
+		}
 		d.Held = true
 		return nil
 	})
+	if errors.Is(err, ErrKeyBudgetExceeded) {
+		// The transaction rolled back: no hold, promo hold or attribution.
+		return PrepaidDecision{KeyBudgetShort: true}, nil
+	}
 	if err != nil {
 		return PrepaidDecision{}, err
 	}
@@ -571,6 +600,9 @@ UPDATE prepaid_holds SET status = 'charged', charged_credits = charged_credits +
 		}
 		_, usdcCharge, err := settlePromoHoldTx(ctx, conn, accountID, requestID, "fleet", credits, now)
 		if err != nil {
+			return err
+		}
+		if _, err := syncRequestKeyTx(ctx, conn, accountID, requestID, now); err != nil {
 			return err
 		}
 		if usdcCharge > 0 {

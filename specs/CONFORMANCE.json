@@ -16851,6 +16851,53 @@
       }
     },
     {
+      "requirement_id": "SPEC-052-R006",
+      "spec_id": "SPEC-052",
+      "state": "pending",
+      "implementation": [
+        "coordinator/internal/billing/key_budget.go:requestPrepaidCostTx",
+        "coordinator/internal/billing/key_budget.go:requestSettledCostTx",
+        "coordinator/internal/billing/key_budget.go:prepareKeyAdmissionTx",
+        "coordinator/internal/billing/key_budget.go:finishKeyAdmissionTx",
+        "coordinator/internal/billing/key_budget.go:syncRequestKeyTx",
+        "coordinator/internal/billing/key_budget.go:rebaseKeyRequestsTx",
+        "coordinator/internal/billing/key_budget.go:requestHasOpenHoldTx",
+        "coordinator/internal/billing/key_budget.go:SetKeyBudget",
+        "coordinator/internal/billing/key_budget.go:ResetKeySpend",
+        "coordinator/internal/billing/key_budget.go:KeyBudgets",
+        "coordinator/internal/billing/prepaid.go:AdmitPrepaidForKey",
+        "coordinator/internal/billing/prepaid.go:chargePrepaidHold",
+        "coordinator/internal/billing/routed_billing.go:AdmitRoutedHold",
+        "coordinator/internal/billing/routed_billing.go:CloseRoutedHold",
+        "coordinator/internal/buyer/allowance_hook.go:admitAllowance",
+        "coordinator/internal/prepaid/key_budgets.go:listKeyBudgets",
+        "coordinator/internal/prepaid/key_budgets.go:putKeyBudget"
+      ],
+      "tests": [
+        "coordinator/internal/billing/key_budget_test.go:TestKeyBudgetCapsFleetPrepaidHolds",
+        "coordinator/internal/billing/key_budget_test.go:TestKeyBudgetCapsRoutedPrepaidHolds",
+        "coordinator/internal/billing/key_budget_test.go:TestKeyBudgetCountsChargesOnce",
+        "coordinator/internal/billing/key_budget_test.go:TestKeyBudgetResetCountsRetriesOfEarlierRequests",
+        "coordinator/internal/billing/key_budget_test.go:TestKeyBudgetResetThenReleaseThenRetry",
+        "coordinator/internal/billing/key_budget_test.go:TestKeyBudgetResetKeepsOpenHoldsCounted",
+        "coordinator/internal/billing/key_budget_test.go:TestKeyBudgetResetZeroBoundOpenHold",
+        "coordinator/internal/billing/key_budget_test.go:TestKeyBudgetRetryReplacingUnbilledHold",
+        "coordinator/internal/billing/key_budget_test.go:TestKeyBudgetResetThenSpilloverThenFleetRelease",
+        "coordinator/internal/billing/key_budget_test.go:TestKeyBudgetRetryUnderAnotherKey",
+        "coordinator/internal/prepaid/key_budgets_test.go:TestKeyBudgetEndpoints",
+        "coordinator/internal/routedbilling/service_test.go:TestRoutedBillingServiceKeyBudget",
+        "coordinator/internal/buyer/prepaid_hook_test.go:TestPrepaidKeyBudgetRefusesBeforeTheHold"
+      ],
+      "journeys": [],
+      "evidence": [],
+      "gap": {
+        "verdict": "DECISION_REQUIRED",
+        "owner": "@Augustas11",
+        "issue": "https://github.com/Augustas11/macprovider/issues/2644",
+        "rationale": "The coordinator enforces key budgets. The gateway half (forwarding the calling key, mapping key_budget_exceeded, PATCH /v1/keys/{key_id}, rotation of budgeted keys) follows and deploys after the coordinator. Pending until a budgeted key is refused through the live gateway."
+      }
+    },
+    {
       "requirement_id": "SPEC-053-R001",
       "spec_id": "SPEC-053",
       "state": "pending",

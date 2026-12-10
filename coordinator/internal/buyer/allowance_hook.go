@@ -24,6 +24,9 @@ const (
 	allowanceDayHeader          = "X-MacProvider-Internal-Allowance-Day"
 	allowanceFundingHeader      = "X-MacProvider-Internal-Allowance-Funding"
 	allowanceActiveHeader       = "X-MacProvider-Internal-Allowance-Active"
+	// allowanceKeyIDHeader names the API key that started the request, so a
+	// prepaid hold counts against its budget (SPEC-052-R006).
+	allowanceKeyIDHeader = "X-MacProvider-Internal-Allowance-Key-ID"
 
 	// allowanceHookTimeout bounds the admission and close writes so a slow
 	// billing database never holds a chat request.
@@ -69,6 +72,10 @@ func (s *Server) admitAllowance(w http.ResponseWriter, r *http.Request, rec *bil
 	if billingStore == nil {
 		return unavailable("no billing store")
 	}
+	keyID := strings.TrimSpace(r.Header.Get(allowanceKeyIDHeader))
+	if keyID != "" && !billing.ValidKeyID(keyID) {
+		return unavailable("invalid key id header")
+	}
 	input, okIn := parseAllowanceTokens(r.Header.Get(allowanceInputTokensHeader))
 	output, okOut := parseAllowanceTokens(r.Header.Get(allowanceOutputTokensHeader))
 	if !okIn || !okOut {
@@ -80,7 +87,7 @@ func (s *Server) admitAllowance(w http.ResponseWriter, r *http.Request, rec *bil
 	// SPEC-052: a retry of a request the prepaid balance already pays for stays
 	// on it; a new one uses the balance only after the free sources refused.
 	prepaid := func(canStart bool) (decided, ok bool) {
-		d, err := billingStore.AdmitPrepaid(ctx, accountID, externalRequestID, model, s.prepaidCreditBoundWithEconomics(model, input, output, econ), canStart, s.now())
+		d, err := billingStore.AdmitPrepaidForKey(ctx, accountID, externalRequestID, model, keyID, s.prepaidCreditBoundWithEconomics(model, input, output, econ), canStart, s.now())
 		switch {
 		case err != nil:
 			s.log.Warn().Err(err).Str("request_id", externalRequestID).Msg("prepaid admission failed")
@@ -92,6 +99,11 @@ func (s *Server) admitAllowance(w http.ResponseWriter, r *http.Request, rec *bil
 			rec.prepaid = true
 			rec.bindReservationEconomics(model, econ)
 			return true, true
+		case d.KeyBudgetShort:
+			msg := "This API key has reached its spending budget; raise or reset it in the console"
+			rec.logBuyerFailure(http.StatusPaymentRequired, msg)
+			writeErrorTyped(w, http.StatusPaymentRequired, "insufficient_quota", "key_budget_exceeded", msg)
+			return true, false
 		case d.Short:
 			msg := "Prepaid balance is too low for this request; add funds at /v1/balance/topup or lower max_tokens"
 			rec.logBuyerFailure(http.StatusPaymentRequired, msg)

@@ -66,3 +66,39 @@ func TestPrepaidBalanceFundsRequestsPastTheFreeQuota(t *testing.T) {
 		t.Fatalf("balance %+v err %v, want only the two paid requests' %d spent", b, err, gross)
 	}
 }
+
+// SPEC-052-R006: a prepaid request past the calling key's budget is a 402
+// key_budget_exceeded before any hold; another key on the account still pays.
+func TestPrepaidKeyBudgetRefusesBeforeTheHold(t *testing.T) {
+	h := newAllowanceHarness(t)
+	ctx := context.Background()
+	p := billing.PrepaidPayment{Payer: "0xpayer", Nonce: "n", AccountID: "acct_key", PayTo: "0xpayto", AmountCredits: 1_000_000}
+	if _, err := h.store.BeginPrepaidPayment(ctx, p, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.store.CreditPrepaidPayment(ctx, p.Payer, p.Nonce, "0xtx", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	zero := int64(0)
+	if _, err := h.store.SetKeyBudget(ctx, "acct_key", "key_zero", &zero, false, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	headers := allowanceHeaders("50", true)
+	headers[allowanceKeyIDHeader] = "key_zero"
+	rec := allowanceChat(h, "acct_key", "budgeted", headers)
+	if rec.Code != http.StatusPaymentRequired || !strings.Contains(rec.Body.String(), "key_budget_exceeded") ||
+		ledgerRowsFor(t, h, "acct_key", "budgeted") != 0 {
+		t.Fatalf("over the key budget: status %d body %s", rec.Code, rec.Body)
+	}
+	if b, err := h.store.PrepaidBalanceFor(ctx, "acct_key"); err != nil || b.HeldCredits != 0 {
+		t.Fatalf("refused request left a hold: %+v %v", b, err)
+	}
+	headers[allowanceKeyIDHeader] = "key_open"
+	if rec := allowanceChat(h, "acct_key", "open", headers); rec.Code != http.StatusOK {
+		t.Fatalf("key without a budget: status %d body %s", rec.Code, rec.Body)
+	}
+	headers[allowanceKeyIDHeader] = "bad key"
+	if rec := allowanceChat(h, "acct_key", "badkey", headers); rec.Code == http.StatusOK {
+		t.Fatalf("invalid key id header was admitted: status %d", rec.Code)
+	}
+}

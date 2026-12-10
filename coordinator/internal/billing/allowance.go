@@ -112,6 +112,9 @@ func (s *Store) ensureAllowanceTables(ctx context.Context) error {
 	if err := s.ensurePromoCreditTables(ctx); err != nil {
 		return err
 	}
+	if err := s.ensureKeyBudgetTables(ctx); err != nil {
+		return err
+	}
 	if err := s.ensureAffiliateTables(ctx); err != nil {
 		return err
 	}

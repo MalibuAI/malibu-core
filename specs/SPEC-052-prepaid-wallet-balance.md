@@ -1,6 +1,6 @@
 # SPEC-052 - Prepaid Wallet Balance
 
-**Version:** 0.2.0
+**Version:** 0.3.0
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/Augustas11/macprovider/issues/2644
@@ -9,7 +9,7 @@ Issue: https://github.com/Augustas11/macprovider/issues/2644
 {
   "spec_id": "SPEC-052",
   "title": "Prepaid Wallet Balance",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "path": "specs/SPEC-052-prepaid-wallet-balance.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -113,6 +113,41 @@ wallet signature, so nobody can reach a balance by having a buyer sign something
 The coordinator's internal routes MUST accept only the gateway's service
 credential.
 
+### SPEC-052-R006 - Per-key spending budgets
+
+An account MAY give each API key a budget in credits. A prepaid request is
+counted toward the key that first admitted it. Its cost is what it holds or
+has been charged on the balance: the fleet hold's charges plus, while open, its
+USDC and promo bounds, and each routed prepaid hold's charge or, until charged,
+its bound. A charge counts once whichever credits pay it; the free daily quota
+and SPEC-050 allowance never count. A key's spend is the cost of its requests,
+kept as a running total that changes with every hold and charge. After writing
+a new hold, or adding a retry's bound to one, and in the same transaction that
+checks the balance, the coordinator MUST refuse the request with 402
+`insufficient_quota` / `key_budget_exceeded` and write nothing if the key's
+spend is then past its budget, or was already at it and the request does not
+lower it (a retry replacing a larger unbilled hold can). A retry under a key other
+than the one that started the request is refused while either key has a
+budget; a key that takes over a request started without a key counts its open
+holds but not its settled charges. A reset counts spend from then on: charges
+settled before it do not count again, while holds still open at the reset and
+anything added later do. Removing a budget removes the
+limit and keeps the spend. A key without a budget is not limited. A budget
+belongs to one key id: until the coordinator can carry a budget, spend and
+requests to a rotated key's replacement, the gateway MUST NOT rotate a key that
+has a budget.
+
+The gateway reaches budgets through the coordinator's internal routes
+`GET /internal/prepaid/key-budgets`, `PUT /internal/prepaid/key-budgets/{key_id}`
+(`{"budget_credits": integer or null, "reset_spent": bool}`, or
+`{"reset_spent": true}` to reset and keep the budget). It MUST pass the calling key with each prepaid
+admission in the `X-MacProvider-Internal-Allowance-Key-ID` header and with each
+routed admission as `key_id`, MUST change or list budgets only for keys of the
+calling account. The gateway MUST deploy after the coordinator and the coordinator
+MUST NOT roll back past this requirement while the gateway sends `key_id`,
+because routed admission decodes its body strictly; an older coordinator
+ignores the header, so budgets are not enforced on it.
+
 ## 4. Implementation, tests, and journeys
 
 `CONFORMANCE.json` maps each requirement to its code and tests. The live journey is
@@ -120,5 +155,6 @@ one wallet top-up followed by one paid request through the Malibu gateway.
 
 ## 5. Changelog
 
+- 0.3.0 - Add SPEC-052-R006 per-key spending budgets (`key_budget_exceeded`).
 - 0.2.0 - Document `deposit_rails` and optional `tron_trc20` rail descriptor on `GET /v1/balance` (cross-referenced to SPEC-053-R006).
 - 0.1.0 - Initial contract.

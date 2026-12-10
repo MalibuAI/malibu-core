@@ -1,0 +1,143 @@
+package main
+
+import (
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
+	"syscall"
+	"time"
+)
+
+// coordinatorRetryBudget bounds how long one coordinator call may spend
+// retrying transport failures. It covers a fast coordinator restart (the
+// zero-downtime deploy restarts the coordinator in place while gateway
+// streams stay up) without turning a real outage into a long hang.
+const coordinatorRetryBudget = 3 * time.Second
+
+// coordinatorIdempotentPaths are POST endpoints whose server side is
+// idempotent per request body, so a call that may already have been
+// processed can be re-sent. /internal/routed-billing/close returns the
+// persisted charge for a hold that is already closed. ADMIT IS NOT HERE: a
+// replayed admit fails closed with a hold conflict, so admit (like every
+// other call) is retried only when the request provably never reached the
+// coordinator (dial failure).
+var coordinatorIdempotentPaths = map[string]bool{
+	"/internal/routed-billing/close": true,
+}
+
+// coordinatorRetryTransport retries coordinator-bound requests on transport
+// failures within coordinatorRetryBudget:
+//
+//   - connection never established (dial error / connection refused): any
+//     request — nothing reached the coordinator;
+//   - connection broken before a response (EOF / reset): only GET/HEAD/
+//     OPTIONS and coordinatorIdempotentPaths.
+//
+// Requests to any other host (router-backend upstreams, public feeds) and
+// any request that already has a response are passed through untouched; a
+// response, whatever its status, is never retried here.
+type coordinatorRetryTransport struct {
+	base   http.RoundTripper
+	hosts  map[string]bool
+	budget time.Duration
+	now    func() time.Time
+	sleep  func(<-chan struct{}, time.Duration) bool
+}
+
+func newCoordinatorRetryTransport(base http.RoundTripper, coordinatorURLs ...string) *coordinatorRetryTransport {
+	hosts := make(map[string]bool)
+	for _, raw := range coordinatorURLs {
+		if u, err := url.Parse(strings.TrimSpace(raw)); err == nil && u.Host != "" {
+			hosts[strings.ToLower(u.Host)] = true
+		}
+	}
+	return &coordinatorRetryTransport{
+		base:   base,
+		hosts:  hosts,
+		budget: coordinatorRetryBudget,
+		now:    time.Now,
+		sleep:  sleepOrDone,
+	}
+}
+
+// sleepOrDone waits d, returning false if done closes first.
+func sleepOrDone(done <-chan struct{}, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+func (t *coordinatorRetryTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if !t.hosts[strings.ToLower(req.URL.Host)] {
+		return t.base.RoundTrip(req)
+	}
+	deadline := t.now().Add(t.budget)
+	backoff := 100 * time.Millisecond
+	current := req
+	for {
+		resp, err := t.base.RoundTrip(current)
+		if err == nil || !coordinatorRetryable(req, err) || req.Context().Err() != nil {
+			return resp, err
+		}
+		if t.now().Add(backoff).After(deadline) {
+			return resp, err
+		}
+		next := req.Clone(req.Context())
+		if req.Body != nil && req.Body != http.NoBody {
+			if req.GetBody == nil {
+				return resp, err
+			}
+			body, bodyErr := req.GetBody()
+			if bodyErr != nil {
+				return resp, err
+			}
+			next.Body = body
+		}
+		if !t.sleep(req.Context().Done(), backoff) {
+			return resp, err
+		}
+		current = next
+		if backoff *= 2; backoff > time.Second {
+			backoff = time.Second
+		}
+	}
+}
+
+func coordinatorRetryable(req *http.Request, err error) bool {
+	if coordinatorNeverConnected(err) {
+		return true
+	}
+	if !coordinatorConnectionBroken(err) {
+		return false
+	}
+	switch req.Method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		return true
+	}
+	return coordinatorIdempotentPaths[req.URL.Path]
+}
+
+// coordinatorNeverConnected reports a failure before any byte of the request
+// could reach the coordinator.
+func coordinatorNeverConnected(err error) bool {
+	var opErr *net.OpError
+	if errors.As(err, &opErr) && opErr.Op == "dial" {
+		return true
+	}
+	return errors.Is(err, syscall.ECONNREFUSED)
+}
+
+// coordinatorConnectionBroken reports a connection lost before a response:
+// the request may or may not have been processed.
+func coordinatorConnectionBroken(err error) bool {
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE)
+}

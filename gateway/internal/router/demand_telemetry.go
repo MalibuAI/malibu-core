@@ -463,6 +463,14 @@ func (s *Server) startDemandTelemetryRetentionPruner() {
 	}(stop)
 }
 
+// StopBackgroundLoops stops the router's own periodic background loops at
+// SIGTERM, before the HTTP drain. Request-driven workers (settlement
+// reconcile nudges, flop proof submission) are deliberately NOT stopped:
+// they finish work that draining requests enqueue.
+func (s *Server) StopBackgroundLoops() {
+	s.stopDemandTelemetryRetentionPruner()
+}
+
 func (s *Server) stopDemandTelemetryRetentionPruner() {
 	if s == nil {
 		return

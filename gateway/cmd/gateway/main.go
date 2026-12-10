@@ -14,6 +14,7 @@ import (
 
 	"github.com/augstar/macprovider-gateway/internal/auth"
 	"github.com/augstar/macprovider-gateway/internal/config"
+	"github.com/augstar/macprovider-gateway/internal/instance"
 	"github.com/augstar/macprovider-gateway/internal/router"
 	"github.com/augstar/macprovider-gateway/internal/settlement/journal"
 	"github.com/augstar/macprovider-gateway/internal/storage/sqlite"
@@ -30,6 +31,9 @@ func main() {
 	configPath := flag.String("config", "gateway.yaml", "path to gateway YAML config")
 	checkOnly := flag.Bool("check", false, "load config, migrate storage, then exit")
 	showVersion := flag.Bool("version", false, "print build version and exit")
+	listenFlag := flag.String("listen", "", "override the listen address host:port (env "+envListen+"); blue/green colors bind loopback ports")
+	instanceFlag := flag.String("instance", "", "blue/green instance: blue or green; empty is the legacy single process (env "+envInstance+")")
+	drainFlag := flag.String("shutdown-drain-seconds", "", "SIGTERM HTTP drain bound, 1-360 (env "+envShutdownDrain+"; default 40)")
 	flag.Parse()
 	bootedAt := time.Now().UTC()
 	if *showVersion {
@@ -45,6 +49,23 @@ func main() {
 		slog.Error("load config failed", "path", *configPath, "error", err)
 		os.Exit(1)
 	}
+	opts, err := resolveRuntimeOptions(*listenFlag, *instanceFlag, *drainFlag, os.Getenv)
+	if err != nil {
+		slog.Error("invalid runtime options", "error", err)
+		os.Exit(1)
+	}
+	journalDir := instance.JournalDir(cfg.SettlementJournalDir(), opts.Instance)
+	if !*checkOnly {
+		// Taken first and released last (defer order): holding it is what
+		// tells a peer instance this one is alive.
+		lock, dir, err := acquireInstance(cfg, opts.Instance)
+		if err != nil {
+			slog.Error("acquire gateway instance failed", "instance", instance.Label(opts.Instance), "error", err)
+			os.Exit(1)
+		}
+		journalDir = dir
+		defer func() { _ = lock.Unlock() }()
+	}
 
 	store, err := sqlite.Open(ctx, cfg.Storage.DBPath)
 	if err != nil {
@@ -56,14 +77,18 @@ func main() {
 			slog.Warn("close storage failed", "error", err)
 		}
 	}()
+	if err := store.SetOwnerInstance(opts.Instance); err != nil {
+		slog.Error("set gateway instance failed", "error", err)
+		os.Exit(1)
+	}
 
 	// #763: open the durable settlement journal next to the database it
 	// protects. FAIL-CLOSED: a gateway that cannot journal cannot recover a
 	// dropped settlement, and a silently-disabled journal is exactly the
 	// hole the router's discard implementation would create.
-	settlementJournal, err := openSettlementJournal(cfg)
+	settlementJournal, err := openSettlementJournalAt(cfg, journalDir)
 	if err != nil {
-		slog.Error("open settlement journal failed", "dir", cfg.SettlementJournalDir(), "error", err)
+		slog.Error("open settlement journal failed", "dir", journalDir, "error", err)
 		os.Exit(1)
 	}
 	defer func() {
@@ -89,7 +114,12 @@ func main() {
 		}
 	}()
 
-	slog.Info("gateway initialized", "address", cfg.Address(), "db_path", cfg.Storage.DBPath)
+	slog.Info("gateway initialized",
+		"address", opts.listenAddress(cfg),
+		"instance", instance.Label(opts.Instance),
+		"db_path", cfg.Storage.DBPath,
+		"settlement_journal_dir", journalDir,
+		"shutdown_drain", opts.ShutdownDrain.String())
 	slog.Info("gateway oauth", "github_oauth", cfg.Auth.GitHubOAuthEnabled)
 	if *checkOnly {
 		return
@@ -142,6 +172,22 @@ func main() {
 	// #2268: after journal recovery and before the listener, so this process
 	// has admitted nothing and journaled settlements land first.
 	releaseOrphanedReservations(ctx, store, bootedAt)
+	// Blue/green: adopt the leftovers of any provably dead peer instance
+	// before listening, then keep checking (a peer that drains after this
+	// process starts is adopted once it exits).
+	sweeper := peerSweeper{
+		self:           opts.Instance,
+		journalBase:    cfg.SettlementJournalDir(),
+		recoverJournal: cfg.Settlement.JournalEnabled,
+		limit:          cfg.Settlement.JournalRecoveryBatchLimit,
+		timeout:        settlementJournalRecoveryTimeout,
+		openJournal:    func(dir string) (*journal.Journal, error) { return openSettlementJournalAt(cfg, dir) },
+		recoverer:      gatewayRouter,
+		releaser:       store,
+		now:            time.Now,
+	}
+	sweeper.sweepDeadPeers(ctx)
+	go runPeerSweeper(ctx, sweeper, time.Duration(cfg.Settlement.JournalRecoveryIntervalSeconds)*time.Second)
 	if cfg.RouterBackend.Enabled && cfg.RouterBackend.SnapshotPath != "" {
 		st, err := gatewayRouter.ReloadRouterBackendSnapshot(false)
 		if err != nil {
@@ -169,9 +215,9 @@ func main() {
 		}
 		go runRouterDiscoveryPoller(ctx, gatewayRouter, poll)
 	}
-	httpServer := newHTTPServer(cfg.Address(), gatewayRouter.Handler())
+	httpServer := newHTTPServer(opts.listenAddress(cfg), gatewayRouter.Handler())
 	go func() {
-		slog.Info("gateway listening", "address", cfg.Address())
+		slog.Info("gateway listening", "address", opts.listenAddress(cfg), "instance", instance.Label(opts.Instance))
 		if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			slog.Error("gateway listen failed", "error", err)
 			stop()
@@ -179,11 +225,16 @@ func main() {
 	}()
 
 	waitForShutdownSignal(ctx, stop)
-	drainHTTPServer(httpServer, gracefulShutdownTimeout)
+	gatewayRouter.StopBackgroundLoops()
+	// Background loops have already stopped (they all watch ctx); only the
+	// HTTP drain remains, so live streams finish and settle.
+	drainHTTPServer(httpServer, opts.ShutdownDrain)
 	slog.Info("gateway shutdown complete")
 }
 
-// gracefulShutdownTimeout bounds the SIGTERM drain: the listener closes at
+// gracefulShutdownTimeout is the DEFAULT SIGTERM drain (override with
+// -shutdown-drain-seconds / MACPROVIDER_GATEWAY_SHUTDOWN_DRAIN_SECONDS, up to
+// maxShutdownDrain for blue/green colors). It bounds the drain: the listener closes at
 // once (new buyer connections are refused before any reservation exists)
 // and requests already in flight, streams included, get this long to finish
 // and settle. It must stay below the unit's TimeoutStopSec (45 s) so
@@ -289,7 +340,8 @@ func newCoordinatorClient(cfg config.Config) *http.Client {
 	connect := cfg.CoordinatorConnectTimeout()
 	transport.DialContext = (&net.Dialer{Timeout: connect, KeepAlive: 30 * time.Second}).DialContext
 	transport.TLSHandshakeTimeout = connect
-	return &http.Client{Timeout: 0, Transport: transport}
+	retrying := newCoordinatorRetryTransport(transport, cfg.Coordinator.BuyerURL, cfg.Coordinator.OperatorURL)
+	return &http.Client{Timeout: 0, Transport: retrying}
 }
 
 func newHTTPServer(addr string, handler http.Handler) *http.Server {
@@ -306,8 +358,14 @@ func newHTTPServer(addr string, handler http.Handler) *http.Server {
 // named function so TestOpenSettlementJournal* can drive the same code path
 // production does (the wiring, not a re-implementation of it).
 func openSettlementJournal(cfg config.Config) (*journal.Journal, error) {
+	return openSettlementJournalAt(cfg, cfg.SettlementJournalDir())
+}
+
+// openSettlementJournalAt opens the journal in dir (an instance's directory,
+// see instance.JournalDir) with cfg's journal options.
+func openSettlementJournalAt(cfg config.Config, dir string) (*journal.Journal, error) {
 	return journal.Open(journal.Options{
-		Dir:             cfg.SettlementJournalDir(),
+		Dir:             dir,
 		Fsync:           cfg.Settlement.JournalFsync,
 		SegmentMaxBytes: cfg.Settlement.JournalSegmentMaxBytes,
 		MaxTotalBytes:   cfg.Settlement.JournalMaxTotalBytes,

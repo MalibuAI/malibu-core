@@ -1061,3 +1061,51 @@ func TestSettlementJournal_ConflictRefundFailureDoesNotConsumeAttempts(t *testin
 		t.Fatalf("hold not released once refunds work: %+v", snap)
 	}
 }
+
+// TestSettlementJournal_PeerRecoveryRedrivesDeadPeerJournal pins the
+// blue/green adoption path: a dead peer instance's journal (its own
+// directory) is re-driven with startup semantics — a young effect is NOT held
+// back by the grace window, because nothing can be live in a journal whose
+// owner's lock the caller holds — and the seal lands in the PEER journal, so
+// the effect is never re-driven twice. This process's own journal is
+// untouched.
+func TestSettlementJournal_PeerRecoveryRedrivesDeadPeerJournal(t *testing.T) {
+	srv, store, dbPath, own, _ := newJournalHarness(t, func(cfg *config.Config) {
+		cfg.Settlement.JournalRecoveryGraceSeconds = 60
+	})
+	peerCfg := srv.cfg
+	peerCfg.Settlement.JournalDir = srv.cfg.SettlementJournalDir() + "-blue"
+	peer := openTestJournal(t, peerCfg)
+	seedJournalReservation(t, store, "acct_peer", "req-peer", 100)
+	if err := peer.WriteEffect(journalSettleEffect("acct_peer", "req-peer")); err != nil {
+		t.Fatalf("WriteEffect: %v", err)
+	}
+
+	// This process's own pass does not see the peer's effect.
+	if summary, err := srv.RecoverSettlementJournal(context.Background(), 0); err != nil || summary.Unsealed != 0 {
+		t.Fatalf("own pass summary=%+v err=%v, want the peer journal invisible", summary, err)
+	}
+	summary, err := srv.RecoverPeerSettlementJournal(context.Background(), peer, 0)
+	if err != nil {
+		t.Fatalf("RecoverPeerSettlementJournal: %v", err)
+	}
+	if summary.Recovered != 1 || summary.Skipped != 0 || summary.Errors != 0 {
+		t.Fatalf("peer summary=%+v want recovered=1 with no grace skip", summary)
+	}
+	if state := gatewaySettlementSnapshot(t, dbPath, "acct_peer"); state.usageRows != 1 || state.settledRows != 1 {
+		t.Fatalf("state=%+v want the peer's bill settled once", state)
+	}
+	if scan, _ := peer.Scan(); len(scan.Unsealed) != 0 {
+		t.Fatalf("peer Unsealed=%d want 0: the seal must land in the peer journal", len(scan.Unsealed))
+	}
+	if scan, _ := own.Scan(); len(scan.Unsealed) != 0 {
+		t.Fatalf("own journal Unsealed=%d want 0", len(scan.Unsealed))
+	}
+	again, err := srv.RecoverPeerSettlementJournal(context.Background(), peer, 0)
+	if err != nil || again.Scanned != 0 {
+		t.Fatalf("second peer pass=%+v err=%v, want nothing to re-drive", again, err)
+	}
+	if _, err := srv.RecoverPeerSettlementJournal(context.Background(), nil, 0); err == nil {
+		t.Fatal("nil peer journal accepted")
+	}
+}

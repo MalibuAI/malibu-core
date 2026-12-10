@@ -30,6 +30,9 @@ import (
 type Store struct {
 	db            *sql.DB
 	demandPruneMu sync.Mutex
+	// ownerInstance is stamped on every reservation this store admits; see
+	// instance_ownership.go. "" is the legacy single-process gateway.
+	ownerInstance string
 }
 
 const (
@@ -145,6 +148,12 @@ func (s *Store) Ping(ctx context.Context) error {
 //	v19 — SPEC-050 (#1062): quota_reservations.funding_source and
 //	     allowance_active_days; an older gateway would count allowance-funded
 //	     usage against the paid daily quota, so it must refuse this database.
+//
+// Unversioned additive columns (deliberately no bump):
+//   - quota_reservations.owner_instance / concurrency_reservations.owner_instance
+//     (blue/green gateway ownership, instance_ownership.go). An older gateway
+//     writes ” (legacy-owned) through the DEFAULT, which this binary handles,
+//     so old and new binaries may share the database during a swap.
 //
 // At Open time the store reads the current applied version; if it
 // exceeds this constant the binary is older than the DB and refuses
@@ -266,6 +275,9 @@ func (s *Store) Migrate(ctx context.Context) error {
 		return err
 	}
 	if err := s.ensureWalletAuthChallengesTable(ctx); err != nil {
+		return err
+	}
+	if err := s.ensureReservationOwnerInstanceColumns(ctx); err != nil {
 		return err
 	}
 	// Stamp the schema version. We always insert v1 (preserves
@@ -1966,8 +1978,9 @@ func (s *Store) ReserveQuota(ctx context.Context, req storage.ReservationRequest
 	_, err = tx.ExecContext(ctx, `
 		INSERT INTO quota_reservations(account_id, request_id, window_date, reserved_tokens, status, expires_at, created_at,
 			requested_privacy_mode, effective_privacy_outcome, relay_blind_envelope_digest, relay_blind_key_record_digest,
-			relay_blind_kid, relay_blind_provider_binding_digest, input_token_upper_bound, max_output_tokens, funding_source)
-		VALUES(?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, args...)
+			relay_blind_kid, relay_blind_provider_binding_digest, input_token_upper_bound, max_output_tokens, funding_source,
+			owner_instance)
+		VALUES(?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, append(args, s.ownerInstance)...)
 	if err != nil {
 		if isUniqueConstraintError(err) {
 			return storage.QuotaDecision{}, storage.ErrReservationExists
@@ -2712,9 +2725,9 @@ func (s *Store) AcquireConcurrency(ctx context.Context, req storage.ConcurrencyR
 		return decision, storage.ErrQuotaExceeded
 	}
 	_, err = tx.ExecContext(ctx, `
-		INSERT INTO concurrency_reservations(account_id, request_id, status, expires_at, created_at)
-		VALUES(?, ?, 'active', ?, ?)`,
-		req.AccountID, req.RequestID, encodeTime(req.ExpiresAt), encodeTime(req.CreatedAt))
+		INSERT INTO concurrency_reservations(account_id, request_id, status, expires_at, created_at, owner_instance)
+		VALUES(?, ?, 'active', ?, ?, ?)`,
+		req.AccountID, req.RequestID, encodeTime(req.ExpiresAt), encodeTime(req.CreatedAt), s.ownerInstance)
 	if err != nil {
 		return storage.ConcurrencyDecision{}, err
 	}
@@ -3154,8 +3167,9 @@ func (s *Store) AdmitWalletSessionInference(ctx context.Context, req storage.Wal
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO quota_reservations(account_id, request_id, window_date, reserved_tokens, status, expires_at, created_at,
 			requested_privacy_mode, effective_privacy_outcome, relay_blind_envelope_digest, relay_blind_key_record_digest,
-			relay_blind_kid, relay_blind_provider_binding_digest, input_token_upper_bound, max_output_tokens)
-		VALUES(?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, args...); err != nil {
+			relay_blind_kid, relay_blind_provider_binding_digest, input_token_upper_bound, max_output_tokens,
+			owner_instance)
+		VALUES(?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, append(args, s.ownerInstance)...); err != nil {
 		if isUniqueConstraintError(err) {
 			return storage.WalletSessionAdmissionDecision{}, storage.ErrReservationExists
 		}
@@ -4528,10 +4542,13 @@ func (s *Store) ReapExpiredReservations(ctx context.Context, now time.Time) (int
 // ReleaseOrphanedReservations is the gateway's startup sweep (SPEC-006 §7.2,
 // v0.9.74). It expires every active quota reservation without a settlement
 // hold, and every active concurrency reservation, created in a second before
-// bootedAt's second. The gateway is the only writer of both tables (one
-// systemd unit per database), so a row from before this process started
-// belongs to an exited process whose stream is gone. It must run before the
-// listener starts, so this process has admitted nothing yet.
+// bootedAt's second AND owned by this store's instance (SetOwnerInstance).
+// Only one process per instance can run (the instance lock), so an own-instance
+// row from before this process started belongs to an exited process whose
+// stream is gone. Rows of a PEER instance are never touched here: during a
+// blue/green swap the peer may still be serving them; they are released by
+// ReleaseInstanceReservations once the peer is proven dead. It must run before
+// the listener starts, so this process has admitted nothing yet.
 //
 // The quota transition is the reaper's ('expired', settled_tokens = 0); only
 // the age test differs. Held rows stay with the SPEC-022 reconciler, and rows
@@ -4556,13 +4573,14 @@ func (s *Store) ReleaseOrphanedReservations(ctx context.Context, bootedAt, now t
 		UPDATE quota_reservations
 		SET status = 'expired', settled_tokens = 0, settled_at = ?
 		WHERE status = 'active' AND settlement_hold = 0 AND substr(created_at, 1, 19) < ?
+			AND owner_instance = ?
 			AND NOT EXISTS (
 				SELECT 1
 				FROM wallet_session_reservations sr
 				WHERE sr.account_id = quota_reservations.account_id
 					AND sr.request_id = quota_reservations.request_id
 			)`,
-		encodeTime(now.UTC()), cutoff)
+		encodeTime(now.UTC()), cutoff, s.ownerInstance)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -4572,8 +4590,8 @@ func (s *Store) ReleaseOrphanedReservations(ctx context.Context, bootedAt, now t
 	res, err = tx.ExecContext(ctx, `
 		UPDATE concurrency_reservations
 		SET status = 'expired', released_at = ?
-		WHERE status = 'active' AND substr(created_at, 1, 19) < ?`,
-		encodeTime(now.UTC()), cutoff)
+		WHERE status = 'active' AND substr(created_at, 1, 19) < ? AND owner_instance = ?`,
+		encodeTime(now.UTC()), cutoff, s.ownerInstance)
 	if err != nil {
 		return 0, 0, err
 	}

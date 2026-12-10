@@ -14,7 +14,7 @@ vision = true
 tools = true
 custom_tools = false
 reasoning = true
-supported_reasoning_efforts = ["low", "medium", "high"]
-reasoning_effort_map = {}
+supported_reasoning_efforts = ["none", "low", "high", "max"]
+reasoning_effort_map = { medium = "high" }
 reasoning_field = "reasoning_content"
 response_format = true

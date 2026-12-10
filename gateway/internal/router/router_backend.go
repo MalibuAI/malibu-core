@@ -1145,6 +1145,20 @@ func buildRoutedRequestPayload(
 			out[key] = decoded
 		}
 	}
+	// GPT-5/6 family routes reject reasoning_effort="none" when tools are
+	// supplied; promote "none" to "low" (when supported) so tool calls succeed.
+	if toolsVal, hasTools := out["tools"]; hasTools {
+		if toolItems, _ := toolsVal.([]any); len(toolItems) > 0 {
+			if eff, _ := out["reasoning_effort"].(string); eff == "none" && config.IsOpenAICustomToolModel(modelCfg.ID, upstreamID) {
+				for _, supported := range modelCfg.EffectiveSupportedReasoningEfforts() {
+					if supported == "low" {
+						out["reasoning_effort"] = "low"
+						break
+					}
+				}
+			}
+		}
+	}
 	if !customToolsAllowed {
 		if msgs, _ := out["messages"].([]map[string]any); len(msgs) > 0 {
 			for _, msg := range msgs {

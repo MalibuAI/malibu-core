@@ -77,8 +77,28 @@ func TestNormalizeRoutedReasoningEffortAndCapabilities(t *testing.T) {
 		t.Fatalf("unmapped high = (%q, %v), want (high, true)", got, ok)
 	}
 
+	// DeepSeek V4.1 Flash rejects "medium"; gateway normalizes medium -> high.
+	dsFlash := RouterBackendModelConfig{ID: "deepseek/deepseek-v4.1-flash", Reasoning: true}
+	if got := dsFlash.EffectiveSupportedReasoningEfforts(); !slices.Equal(got, []string{"none", "low", "high", "max"}) {
+		t.Fatalf("deepseek-v4.1-flash efforts = %v", got)
+	}
+	if got, ok := NormalizeRoutedReasoningEffort(dsFlash, "medium"); !ok || got != "high" {
+		t.Fatalf("deepseek-v4.1-flash medium = (%q, %v), want (high, true)", got, ok)
+	}
+
+	// Qwen 3.8 27B rejects "high" and "max"; gateway normalizes them to medium.
+	qwen38 := RouterBackendModelConfig{ID: "qwen/qwen3.8-27b", Reasoning: true}
+	if got := qwen38.EffectiveSupportedReasoningEfforts(); !slices.Equal(got, []string{"none", "low", "medium"}) {
+		t.Fatalf("qwen3.8-27b efforts = %v", got)
+	}
+	for _, in := range []string{"high", "max"} {
+		if got, ok := NormalizeRoutedReasoningEffort(qwen38, in); !ok || got != "medium" {
+			t.Fatalf("qwen3.8-27b %q = (%q, %v), want (medium, true)", in, got, ok)
+		}
+	}
+
 	// Unrestricted model leaves valid values untouched and rejects unknown values.
-	unrestricted := RouterBackendModelConfig{ID: "deepseek/deepseek-v4.1-flash", Reasoning: true}
+	unrestricted := RouterBackendModelConfig{ID: "z-ai/glm-5.3", Reasoning: true}
 	if got, ok := NormalizeRoutedReasoningEffort(unrestricted, "medium"); !ok || got != "medium" {
 		t.Fatalf("unrestricted medium = (%q, %v), want (medium, true)", got, ok)
 	}

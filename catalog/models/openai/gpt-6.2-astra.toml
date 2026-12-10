@@ -12,7 +12,7 @@ status = "active"
 [capabilities]
 vision = true
 tools = true
-custom_tools = true
+custom_tools = false
 reasoning = true
 supported_reasoning_efforts = ["none", "low", "medium", "high", "xhigh"]
 reasoning_effort_map = {}

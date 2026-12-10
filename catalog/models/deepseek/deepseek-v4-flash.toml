@@ -18,3 +18,7 @@ supported_reasoning_efforts = ["low", "medium", "high"]
 reasoning_effort_map = {}
 reasoning_field = "reasoning_content"
 response_format = true
+
+[probe]
+max_prompt_tokens = 128
+reason = "Native DeepSeek V4 chat template framing adds ~80-95 tokens (verified clean with no hidden system prompt)."

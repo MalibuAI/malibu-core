@@ -74,6 +74,10 @@ func RestrictiveReasoningEfforts(ids ...string) []string {
 				return []string{"none", "low", "high", "xhigh", "max"}
 			case "moonshotai/kimi-k3.1-pro-uncensored", "kimi-k3.1-pro-uncensored":
 				return []string{"low", "high", "max"}
+			case "deepseek/deepseek-v4.1-flash", "deepseek-v4.1-flash":
+				return []string{"none", "low", "high", "max"}
+			case "qwen/qwen3.8-27b", "qwen3.8-27b":
+				return []string{"none", "low", "medium"}
 			}
 		}
 	}

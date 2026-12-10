@@ -264,11 +264,14 @@
         "custom_tools": false,
         "reasoning": true,
         "supported_reasoning_efforts": [
+          "none",
           "low",
-          "medium",
-          "high"
+          "high",
+          "max"
         ],
-        "reasoning_effort_map": {},
+        "reasoning_effort_map": {
+          "medium": "high"
+        },
         "reasoning_field": "reasoning_content",
         "response_format": true
       },
@@ -659,7 +662,7 @@
       "capabilities": {
         "vision": true,
         "tools": true,
-        "custom_tools": true,
+        "custom_tools": false,
         "reasoning": true,
         "supported_reasoning_efforts": [
           "none",
@@ -1017,11 +1020,14 @@
         "custom_tools": false,
         "reasoning": true,
         "supported_reasoning_efforts": [
+          "none",
           "low",
-          "medium",
-          "high"
+          "medium"
         ],
-        "reasoning_effort_map": {},
+        "reasoning_effort_map": {
+          "high": "medium",
+          "max": "medium"
+        },
         "reasoning_field": "reasoning_content",
         "response_format": true
       },

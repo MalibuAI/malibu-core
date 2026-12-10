@@ -325,6 +325,37 @@ func chatBody(m Model, maxTokens int, content any, extra map[string]any) map[str
 	return body
 }
 
+func lowestNonZeroEffort(m Model) string {
+	if !m.Capabilities.Reasoning {
+		return ""
+	}
+	best, bestRank := "", len(config.CanonicalReasoningEffortOrder)
+	for _, e := range m.Capabilities.SupportedReasoningEfforts {
+		if e == "none" {
+			continue
+		}
+		for rank, level := range config.CanonicalReasoningEffortOrder {
+			if level == e && rank < bestRank {
+				best, bestRank = e, rank
+			}
+		}
+	}
+	if best == "" {
+		return lowestEffort(m)
+	}
+	return best
+}
+
+func withLowestNonZeroEffort(m Model, extra map[string]any) map[string]any {
+	if e := lowestNonZeroEffort(m); e != "" {
+		if extra == nil {
+			extra = map[string]any{}
+		}
+		extra["reasoning_effort"] = e
+	}
+	return extra
+}
+
 func withLowestEffort(m Model, extra map[string]any) map[string]any {
 	if e := lowestEffort(m); e != "" {
 		if extra == nil {
@@ -475,8 +506,10 @@ func (p *prober) checkTools(ctx context.Context, m Model) checkResult {
 		},
 	}}
 	// "auto" plus an explicit instruction tests the tools capability itself;
-	// tool_choice="required" support is a separate, narrower claim.
-	extra := withLowestEffort(m, map[string]any{"tools": tools, "tool_choice": "auto"})
+	// tool_choice="required" support is a separate, narrower claim. Use the
+	// lowest non-"none" effort so models that reject reasoning_effort="none"
+	// with tools (such as GPT-6.2) are probed cleanly.
+	extra := withLowestNonZeroEffort(m, map[string]any{"tools": tools, "tool_choice": "auto"})
 	return p.runCheck(ctx, "tools_function_call", chatBody(m, 1024, probeToolPrompt, extra), http.StatusOK, func(_ int, raw []byte) error {
 		cr, err := decodeChat(raw)
 		if err != nil {
@@ -506,7 +539,7 @@ func (p *prober) checkCustomTools(ctx context.Context, m Model) checkResult {
 		"type":   "custom",
 		"custom": map[string]any{"name": "emit_text", "description": "Emit raw text exactly as given."},
 	}}
-	extra := withLowestEffort(m, map[string]any{
+	extra := withLowestNonZeroEffort(m, map[string]any{
 		"tools":       tools,
 		"tool_choice": map[string]any{"type": "custom", "custom": map[string]any{"name": "emit_text"}},
 	})
@@ -545,7 +578,7 @@ func (p *prober) checkResponseFormat(ctx context.Context, m Model) checkResult {
 		text := strings.TrimSpace(cr.Choices[0].Message.text())
 		text = strings.TrimSuffix(strings.TrimPrefix(strings.TrimPrefix(text, "```json"), "```"), "```")
 		var obj map[string]any
-		if err := json.Unmarshal([]byte(strings.TrimSpace(text)), &obj); err != nil {
+		if err := json.Unmarshal([]byte(strings.TrimSpace(text)), &obj); err != nil || obj == nil {
 			return fmt.Errorf("content is not a JSON object (%d chars)", len(text))
 		}
 		return nil

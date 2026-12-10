@@ -179,8 +179,14 @@ func (s *Server) listKeys(w http.ResponseWriter, r *http.Request) {
 			key["spent_credits"] = b.SpentCredits
 		}
 	}
+	out := map[string]any{"object": "list", "data": data, "budgets_available": budgetErr == nil}
+	if budgetErr == nil {
+		// Whether the calling key may change budgets or revoke other keys,
+		// so a console can disable those actions instead of meeting a 403.
+		out["current_key_locked"] = keyBudgetLocked(validation.AccountID, keys, budgets, validation.KeyID)
+	}
 	setNoStoreHeaders(w.Header())
-	writeJSON(w, http.StatusOK, map[string]any{"object": "list", "data": data, "budgets_available": budgetErr == nil})
+	writeJSON(w, http.StatusOK, out)
 }
 
 // patchKey sets, resets or clears an active key's budget. Body:

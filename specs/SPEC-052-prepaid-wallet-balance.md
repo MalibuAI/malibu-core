@@ -152,7 +152,9 @@ Buyers reach budgets with their API key. `GET /v1/keys` lists the calling
 account's keys, each with `key_id`, `key_prefix`, `status`, `current` (the key
 that sent the request), `budget_credits` (integer or null) and `spent_credits`;
 `budgets_available` is false, and the budget fields are absent, when the
-coordinator cannot answer. Budget and spend are integer credits of 1e-6 USDC,
+coordinator cannot answer; when it can, `current_key_locked` says whether the
+calling key may not change budgets or revoke other keys (see below). Budget
+and spend are integer credits of 1e-6 USDC,
 the unit of `bound_credits` (not the promo credits of `GET /v1/balance`); a
 budget is at most 10^15 credits. `PATCH /v1/keys/{key_id}` takes the internal PUT
 body, accepts nothing else, and answers `{key_id, budget_credits,
@@ -186,7 +188,7 @@ one wallet top-up followed by one paid request through the Malibu gateway.
 
 ## 5. Changelog
 
-- 0.4.0 - Add the buyer key routes `GET /v1/keys` and `PATCH /v1/keys/{key_id}` and the `key_budget_rotation_blocked` refusal to SPEC-052-R006.
+- 0.4.0 - Add the buyer key routes `GET /v1/keys` and `PATCH /v1/keys/{key_id}`, the `key_budget_rotation_blocked` and `key_budget_locked` refusals (a budgeted key cannot change budgets or revoke other keys, except the sole key of a key-only account), and the gateway's per-account key-management serialization (single instance) to SPEC-052-R006.
 - 0.3.0 - Add SPEC-052-R006 per-key spending budgets (`key_budget_exceeded`).
 - 0.2.0 - Document `deposit_rails` and optional `tron_trc20` rail descriptor on `GET /v1/balance` (cross-referenced to SPEC-053-R006).
 - 0.1.0 - Initial contract.

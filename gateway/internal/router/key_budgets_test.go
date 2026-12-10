@@ -175,6 +175,12 @@ func TestKeyBudgetGateway(t *testing.T) {
 	if len(putBodies) != sent {
 		t.Fatalf("a budgeted key reached the coordinator: %v", putBodies[sent:])
 	}
+	if rec := do(http.MethodGet, "/v1/keys", key, ""); !strings.Contains(rec.Body.String(), `"current_key_locked":true`) {
+		t.Fatalf("budgeted key not shown locked: %s", rec.Body)
+	}
+	if rec := do(http.MethodGet, "/v1/keys", adminKey, ""); !strings.Contains(rec.Body.String(), `"current_key_locked":false`) {
+		t.Fatalf("unbudgeted key shown locked: %s", rec.Body)
+	}
 	// Nor can it revoke the unbudgeted key that manages it.
 	if rec := do(http.MethodPost, "/auth/api-keys/"+admin.KeyID+"/revoke", key, ""); rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "key_budget_locked") {
 		t.Fatalf("budgeted key revoked the managing key: %d %s", rec.Code, rec.Body)

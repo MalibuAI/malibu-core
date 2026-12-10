@@ -329,18 +329,21 @@ changes, and step 3 of "Verifying a deployment").
 1. Merge the unpinned deployment. `tee-images.yml` publishes the images of
    that `main` commit; its summary prints the pin lines (image-source-commit,
    image-inputs-id, both digests, the proof sha256).
-2. Open the pin PR: paste those lines into `docker-compose.staging.yaml` and
-   set `x-malibu-pin-state: pinned`. The compose file changed, so the merge
-   gate runs `pins`: it rebuilds the pinned source commit and must match.
-3. **Make both GHCR packages public** (required): package settings of
+2. **Make both GHCR packages public** (required): package settings of
    `malibu-core-gateway` and `malibu-core-tee-router` -> visibility public.
    The CVM pulls without credentials. The publish run ends with an anonymous
-   pull check and fails until both are public; re-run it afterwards.
-4. Deploy only after the publish run that printed the lines is green. Before
-   every deploy, from a clean checkout of the `origin/main` tip, run
+   pull check and fails until both are public; re-run it and wait for green.
+3. Open the pin PR: paste those lines into `docker-compose.staging.yaml` and
+   set `x-malibu-pin-state: pinned`. The compose file changed, so the merge
+   gate runs `pins`: it rebuilds the pinned source commit and must match.
+   Merging it starts another publish run; wait for it to be green.
+4. Before every deploy, from a clean checkout of the `origin/main` tip, run
    `python3 scripts/check_tee_compose.py --require-pinned` and
    `bash deploy/tee/build-images.sh check-public` (anonymous pull of the
    pinned digests, no credentials).
+5. The compose_hash of this deploy must be authorized for the app (KMS /
+   on-chain allowlist, see "Known limits") before the CVM can boot and
+   receive keys; then deploy.
 
 **Steady state:**
 

@@ -180,10 +180,12 @@ class CompareTest(unittest.TestCase):
 
     def test_pin_block_matches_compose_layout(self) -> None:
         compose = (ROOT / "deploy/tee/docker-compose.staging.yaml").read_text()
-        block = ii.pin_block("<pin>", "<pin>", "sha256:<pin>", "sha256:<pin>", "<pin>")
+        pins = ii.read_pins(compose)
+        values = tuple(pins[k][0] for k in ("image-source-commit", "image-inputs-id", "gateway", "tee-router", "proof"))
+        block = ii.pin_block(*values)
         for line in block.splitlines()[1:]:
             self.assertIn(line + "\n", compose)
-        self.assertIn("    # image-source-commit: <pin>\n    # image-inputs-id: <pin>\n    image: ghcr.io/malibuai/malibu-core-gateway@", compose)
+        self.assertIn(f"    # image-source-commit: {values[0]}\n    # image-inputs-id: {values[1]}\n    image: ghcr.io/malibuai/malibu-core-gateway@", compose)
 
 
 FAKE_BUILD = """#!/usr/bin/env bash

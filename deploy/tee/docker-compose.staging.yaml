@@ -25,7 +25,7 @@ name: malibu-tee-staging
 # this file changes, CI rebuilds from the pinned image-source-commit and fails
 # unless digests and proof match; later main commits do not affect the pins
 # (README "Pinning").
-x-malibu-pin-state: unpinned
+x-malibu-pin-state: pinned
 
 # Measured templates. They contain no dollar sign, so compose interpolation never
 # touches them; @@NAME@@ placeholders are filled by config-init from validated,
@@ -266,9 +266,9 @@ services:
       driver: none
 
   gateway:
-    # image-source-commit: <pin>
-    # image-inputs-id: <pin>
-    image: ghcr.io/malibuai/malibu-core-gateway@sha256:<pin>
+    # image-source-commit: 82d8a86922d24a20cce8e88d7dba349624ba6505
+    # image-inputs-id: 9f2a0d27e110f3b2617659fa808092fd056bfd5d917c3f621449601046355daf
+    image: ghcr.io/malibuai/malibu-core-gateway@sha256:b9f8b2d6bbe47e175f0ef614a9dbc3261a3eecd906073920c08d130965ee2cdf
     command: ["-config", "/etc/malibu/gateway.yaml"]
     depends_on:
       config-init:
@@ -308,9 +308,9 @@ services:
       driver: none
 
   tee-router:
-    # image-source-commit: <pin>
-    # image-inputs-id: <pin>
-    image: ghcr.io/malibuai/malibu-core-tee-router@sha256:<pin>
+    # image-source-commit: 82d8a86922d24a20cce8e88d7dba349624ba6505
+    # image-inputs-id: 9f2a0d27e110f3b2617659fa808092fd056bfd5d917c3f621449601046355daf
+    image: ghcr.io/malibuai/malibu-core-tee-router@sha256:481c7d95480c4f4cd82f7628afa5da060f808f2284a6d25dde0d2bc9d54ec87d
     depends_on:
       netns:
         condition: service_started
@@ -329,7 +329,7 @@ services:
       # installed by pre-launch.sh and applied below (security_opt).
       TEE_ROUTER_CONFINEMENT_HASH: c01ac14c46d0058f8e4dfedd410f307f70db977216c51ec5fd372205103648ce
       # sha256 of the tee-router binary ZDR proof printed by tee-images.yml.
-      TEE_ROUTER_BINARY_ZDR_PROOF_SHA256: <pin>
+      TEE_ROUTER_BINARY_ZDR_PROOF_SHA256: 88e8f8c34bb69c05f273765704a3ff83cfa4b148cb74e12714d8a790cb95328d
     volumes:
       # The only mount: the dstack guest-agent socket, read-only. RAM-only
       # otherwise (no key file, no data volume).

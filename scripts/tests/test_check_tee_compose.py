@@ -26,7 +26,23 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import check_tee_compose as ctc  # noqa: E402
 
-COMPOSE_TEXT = ctc.DEFAULT_COMPOSE.read_text()
+REPO_COMPOSE_TEXT = ctc.DEFAULT_COMPOSE.read_text()
+
+
+def unpinned(text: str) -> str:
+    """The compose text with every pin field reset to <pin> (pin state unpinned).
+
+    The mutation cases are written against the unpinned layout, so they keep
+    working once the repo file is pinned; the repo file itself is checked as-is
+    in test_repo_compose_passes_as_committed.
+    """
+    text = text.replace("x-malibu-pin-state: pinned\n", "x-malibu-pin-state: unpinned\n", 1)
+    for pattern, _count in ctc.PIN_PATTERNS[1:]:
+        text = pattern.sub(lambda m: m.group(1) + "<pin>", text)
+    return text
+
+
+COMPOSE_TEXT = unpinned(REPO_COMPOSE_TEXT)
 BASE = {
     "compose": yaml.safe_load(COMPOSE_TEXT),
     "compose_text": COMPOSE_TEXT,
@@ -463,6 +479,13 @@ CASES = [
 class CheckTeeComposeTest(unittest.TestCase):
     def test_committed_files_pass(self) -> None:
         self.assertEqual(run(copy.deepcopy(BASE)), [])
+
+    def test_repo_compose_passes_as_committed(self) -> None:
+        inputs = copy.deepcopy(BASE)
+        inputs["compose"] = yaml.safe_load(REPO_COMPOSE_TEXT)
+        inputs["compose_text"] = REPO_COMPOSE_TEXT
+        pinned = "x-malibu-pin-state: pinned\n" in REPO_COMPOSE_TEXT
+        self.assertEqual(run(inputs, require_pinned=pinned), [])
 
     def test_fully_pinned_passes_strict(self) -> None:
         inputs = copy.deepcopy(BASE)

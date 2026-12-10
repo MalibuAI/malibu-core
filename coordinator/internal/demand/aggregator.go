@@ -69,31 +69,33 @@ var modelKeyPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._/-]{0,127}$`)
 
 // Params configures the anti-gaming and smoothing bounds of the aggregator.
 type Params struct {
-	WindowDuration         time.Duration
-	KAnonymityMin          int
-	MinPrincipalSpendUSD   float64
-	MaxPrincipalShare      float64
-	EMAHalfLifeHours       float64
-	MaxWeightStepDelta     float64
-	MaxMultiplierStepDelta float64
-	MinDwellHours          int
-	HysteresisDeadband     float64
-	FeedTTL                time.Duration
+	WindowDuration          time.Duration
+	KAnonymityMin           int
+	MinPrincipalSpendUSD    float64
+	MaxPrincipalShare       float64
+	EMAHalfLifeHours        float64
+	MaxWeightStepDelta      float64
+	MaxMultiplierStepDelta  float64
+	MinDwellHours           int
+	HysteresisDeadband      float64
+	FeedTTL                 time.Duration
+	RequireOwnerAttribution bool
 }
 
 // DefaultParams returns production-safe anti-gaming defaults.
 func DefaultParams() Params {
 	return Params{
-		WindowDuration:         DefaultWindowDuration,
-		KAnonymityMin:          DefaultKAnonymityMin,
-		MinPrincipalSpendUSD:   DefaultMinPrincipalSpendUSD,
-		MaxPrincipalShare:      DefaultMaxPrincipalShare,
-		EMAHalfLifeHours:       DefaultEMAHalfLifeHours,
-		MaxWeightStepDelta:     DefaultMaxWeightStepDelta,
-		MaxMultiplierStepDelta: DefaultMaxMultiplierStepDelta,
-		MinDwellHours:          DefaultMinDwellHours,
-		HysteresisDeadband:     DefaultHysteresisDeadband,
-		FeedTTL:                24 * time.Hour,
+		WindowDuration:          DefaultWindowDuration,
+		KAnonymityMin:           DefaultKAnonymityMin,
+		MinPrincipalSpendUSD:    DefaultMinPrincipalSpendUSD,
+		MaxPrincipalShare:       DefaultMaxPrincipalShare,
+		EMAHalfLifeHours:        DefaultEMAHalfLifeHours,
+		MaxWeightStepDelta:      DefaultMaxWeightStepDelta,
+		MaxMultiplierStepDelta:  DefaultMaxMultiplierStepDelta,
+		MinDwellHours:           DefaultMinDwellHours,
+		HysteresisDeadband:      DefaultHysteresisDeadband,
+		FeedTTL:                 24 * time.Hour,
+		RequireOwnerAttribution: true,
 	}
 }
 
@@ -206,19 +208,20 @@ type Row struct {
 // AggregateResult contains the emitted Feed, updated state for the next refresh,
 // and diagnostic counters for observability/testing.
 type AggregateResult struct {
-	Feed                      Feed
-	NextState                 PreviousState
-	AcceptedEvents            int
-	RejectedFreeOrDemo        int
-	RejectedUnsettled         int
-	RejectedFailure           int
-	RejectedSelfTest          int
-	RejectedSelfDealing       int
-	RejectedDuplicate         int
-	RejectedOutOfWindow       int
-	RejectedUnknownModel      int
-	RejectedMalformedIdentity int
-	RejectedInvalidAmounts    int
+	Feed                       Feed
+	NextState                  PreviousState
+	AcceptedEvents             int
+	RejectedFreeOrDemo         int
+	RejectedUnsettled          int
+	RejectedFailure            int
+	RejectedSelfTest           int
+	RejectedSelfDealing        int
+	RejectedDuplicate          int
+	RejectedOutOfWindow        int
+	RejectedUnknownModel       int
+	RejectedMalformedIdentity  int
+	RejectedMissingAttribution int
+	RejectedInvalidAmounts     int
 }
 
 // Aggregate computes an anti-gamed demand-rank.json Feed from raw telemetry events,
@@ -313,10 +316,14 @@ func Aggregate(
 			continue
 		}
 		principal := strings.TrimSpace(ev.OwnerClusterID)
+		provOwner := strings.TrimSpace(ev.ProviderOwnerClusterID)
+		if params.RequireOwnerAttribution && (principal == "" || provOwner == "") {
+			res.RejectedMissingAttribution++
+			continue
+		}
 		if principal == "" {
 			principal = buyer
 		}
-		provOwner := strings.TrimSpace(ev.ProviderOwnerClusterID)
 		if ev.SelfDealing || (provOwner != "" && (provOwner == principal || provOwner == buyer)) {
 			res.RejectedSelfDealing++
 			continue

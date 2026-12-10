@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/augstar/macprovider-coordinator/internal/demand"
@@ -84,7 +85,7 @@ func run(args []string) error {
 	if err != nil {
 		return fmt.Errorf("marshal feed: %w", err)
 	}
-	if err := os.WriteFile(*outFeedPath, append(feedBytes, '\n'), 0o644); err != nil {
+	if err := writeAtomic(*outFeedPath, append(feedBytes, '\n'), 0o644); err != nil {
 		return fmt.Errorf("write feed: %w", err)
 	}
 
@@ -93,9 +94,40 @@ func run(args []string) error {
 		if err != nil {
 			return fmt.Errorf("marshal state: %w", err)
 		}
-		if err := os.WriteFile(*outStatePath, append(stateBytes, '\n'), 0o600); err != nil {
+		if err := writeAtomic(*outStatePath, append(stateBytes, '\n'), 0o600); err != nil {
 			return fmt.Errorf("write state: %w", err)
 		}
 	}
+	return nil
+}
+
+func writeAtomic(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".tmp-demand-rank-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return err
+	}
+	cleanup = false
 	return nil
 }

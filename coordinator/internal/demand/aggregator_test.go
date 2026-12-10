@@ -42,14 +42,16 @@ func makePaidEvents(now time.Time, model string, numBuyers int, usdEach float64,
 	out := make([]SignalEvent, 0, numBuyers)
 	for i := 0; i < numBuyers; i++ {
 		out = append(out, SignalEvent{
-			RequestID:      fmt.Sprintf("%s-%s-%d", prefix, model, i),
-			Timestamp:      now.Add(-time.Duration(i+1) * time.Minute),
-			BuyerHash:      fmt.Sprintf("buyer-%s-%d", prefix, i),
-			TrafficClass:   "paid",
-			RequestedModel: model,
-			TerminalResult: "success",
-			Settled:        true,
-			SettledUSD:     usdEach,
+			RequestID:              fmt.Sprintf("%s-%s-%d", prefix, model, i),
+			Timestamp:              now.Add(-time.Duration(i+1) * time.Minute),
+			BuyerHash:              fmt.Sprintf("buyer-%s-%d", prefix, i),
+			OwnerClusterID:         fmt.Sprintf("owner-%s-%d", prefix, i),
+			ProviderOwnerClusterID: "provider-owner-1",
+			TrafficClass:           "paid",
+			RequestedModel:         model,
+			TerminalResult:         "success",
+			Settled:                true,
+			SettledUSD:             usdEach,
 		})
 	}
 	return out
@@ -251,14 +253,16 @@ func TestAdversarialSingleBuyerWhaleSpikeCapped(t *testing.T) {
 	// With MaxPrincipalShare=0.15, whale is capped to (0.15/0.85)*4.50 = $0.794, total = $5.294.
 	events = append(events, makePaidEvents(now, "zai-org/glm-5.3-flash", 9, 0.50, "minnow")...)
 	events = append(events, SignalEvent{
-		RequestID:      "whale-1",
-		Timestamp:      now.Add(-time.Minute),
-		BuyerHash:      "whale-buyer",
-		TrafficClass:   "paid",
-		RequestedModel: "zai-org/glm-5.3-flash",
-		TerminalResult: "success",
-		Settled:        true,
-		SettledUSD:     500000.0,
+		RequestID:              "whale-1",
+		Timestamp:              now.Add(-time.Minute),
+		BuyerHash:              "whale-buyer",
+		OwnerClusterID:         "whale-owner",
+		ProviderOwnerClusterID: "provider-owner-1",
+		TrafficClass:           "paid",
+		RequestedModel:         "zai-org/glm-5.3-flash",
+		TerminalResult:         "success",
+		Settled:                true,
+		SettledUSD:             500000.0,
 	})
 
 	res, err := Aggregate(now, params, models, events, nil)
@@ -342,14 +346,16 @@ func TestAdversarialDuplicateRequestIDAndOutOfWindow(t *testing.T) {
 	// Replay the same RequestID 100 times for glm
 	for i := 0; i < 100; i++ {
 		events = append(events, SignalEvent{
-			RequestID:      "dup-req-1",
-			Timestamp:      now.Add(-time.Minute),
-			BuyerHash:      fmt.Sprintf("buyer-dup-%d", i),
-			TrafficClass:   "paid",
-			RequestedModel: "zai-org/glm-5.3-flash",
-			TerminalResult: "success",
-			Settled:        true,
-			SettledUSD:     1000.0,
+			RequestID:              "dup-req-1",
+			Timestamp:              now.Add(-time.Minute),
+			BuyerHash:              fmt.Sprintf("buyer-dup-%d", i),
+			OwnerClusterID:         fmt.Sprintf("owner-dup-%d", i),
+			ProviderOwnerClusterID: "provider-owner-1",
+			TrafficClass:           "paid",
+			RequestedModel:         "zai-org/glm-5.3-flash",
+			TerminalResult:         "success",
+			Settled:                true,
+			SettledUSD:             1000.0,
 		})
 	}
 	// Expired and future events
@@ -491,38 +497,44 @@ func TestDeterministicCanonicalJSONOutput(t *testing.T) {
 	for i := 0; i < 7; i++ {
 		for j, amt := range []float64{0.1, 0.2, 0.3, 1.1234567, 0.0000001} {
 			evA = append(evA, SignalEvent{
-				RequestID:      fmt.Sprintf("frac-%d-%d", i, j),
-				Timestamp:      now.Add(-time.Minute),
-				BuyerHash:      fmt.Sprintf("buyer-a-%d", i),
-				TrafficClass:   "paid",
-				RequestedModel: "zai-org/glm-5.3-flash",
-				TerminalResult: "success",
-				Settled:        true,
-				SettledUSD:     amt,
+				RequestID:              fmt.Sprintf("frac-%d-%d", i, j),
+				Timestamp:              now.Add(-time.Minute),
+				BuyerHash:              fmt.Sprintf("buyer-a-%d", i),
+				OwnerClusterID:         fmt.Sprintf("owner-a-%d", i),
+				ProviderOwnerClusterID: "provider-owner-1",
+				TrafficClass:           "paid",
+				RequestedModel:         "zai-org/glm-5.3-flash",
+				TerminalResult:         "success",
+				Settled:                true,
+				SettledUSD:             amt,
 			})
 		}
 	}
 	// Add conflicting duplicate RequestIDs with differing SettledUSD to verify order-independent dedup.
 	evA = append(evA,
 		SignalEvent{
-			RequestID:      "conflict-dup-1",
-			Timestamp:      now.Add(-time.Minute),
-			BuyerHash:      "buyer-b-0",
-			TrafficClass:   "paid",
-			RequestedModel: "qwen/qwen3.5-27b",
-			TerminalResult: "success",
-			Settled:        true,
-			SettledUSD:     99.0,
+			RequestID:              "conflict-dup-1",
+			Timestamp:              now.Add(-time.Minute),
+			BuyerHash:              "buyer-b-0",
+			OwnerClusterID:         "owner-b-0",
+			ProviderOwnerClusterID: "provider-owner-1",
+			TrafficClass:           "paid",
+			RequestedModel:         "qwen/qwen3.5-27b",
+			TerminalResult:         "success",
+			Settled:                true,
+			SettledUSD:             99.0,
 		},
 		SignalEvent{
-			RequestID:      "conflict-dup-1",
-			Timestamp:      now.Add(-time.Minute),
-			BuyerHash:      "buyer-b-0",
-			TrafficClass:   "paid",
-			RequestedModel: "qwen/qwen3.5-27b",
-			TerminalResult: "success",
-			Settled:        true,
-			SettledUSD:     1.0,
+			RequestID:              "conflict-dup-1",
+			Timestamp:              now.Add(-time.Minute),
+			BuyerHash:              "buyer-b-0",
+			OwnerClusterID:         "owner-b-0",
+			ProviderOwnerClusterID: "provider-owner-1",
+			TrafficClass:           "paid",
+			RequestedModel:         "qwen/qwen3.5-27b",
+			TerminalResult:         "success",
+			Settled:                true,
+			SettledUSD:             1.0,
 		},
 	)
 	// Reverse order
@@ -576,24 +588,28 @@ func TestWhaleCapDoesNotCollapseOnDustPrincipal(t *testing.T) {
 	events := makePaidEvents(now, "zai-org/glm-5.3-flash", 7, 100.0, "glm-big")
 	events = append(events,
 		SignalEvent{
-			RequestID:      "dust-subcent",
-			Timestamp:      now.Add(-time.Minute),
-			BuyerHash:      "dust-buyer-1",
-			TrafficClass:   "paid",
-			RequestedModel: "zai-org/glm-5.3-flash",
-			TerminalResult: "success",
-			Settled:        true,
-			SettledUSD:     0.000001,
+			RequestID:              "dust-subcent",
+			Timestamp:              now.Add(-time.Minute),
+			BuyerHash:              "dust-buyer-1",
+			OwnerClusterID:         "dust-owner-1",
+			ProviderOwnerClusterID: "provider-owner-1",
+			TrafficClass:           "paid",
+			RequestedModel:         "zai-org/glm-5.3-flash",
+			TerminalResult:         "success",
+			Settled:                true,
+			SettledUSD:             0.000001,
 		},
 		SignalEvent{
-			RequestID:      "dust-qualifying",
-			Timestamp:      now.Add(-time.Minute),
-			BuyerHash:      "dust-buyer-2",
-			TrafficClass:   "paid",
-			RequestedModel: "zai-org/glm-5.3-flash",
-			TerminalResult: "success",
-			Settled:        true,
-			SettledUSD:     0.10,
+			RequestID:              "dust-qualifying",
+			Timestamp:              now.Add(-time.Minute),
+			BuyerHash:              "dust-buyer-2",
+			OwnerClusterID:         "dust-owner-2",
+			ProviderOwnerClusterID: "provider-owner-1",
+			TrafficClass:           "paid",
+			RequestedModel:         "zai-org/glm-5.3-flash",
+			TerminalResult:         "success",
+			Settled:                true,
+			SettledUSD:             0.10,
 		},
 	)
 	events = append(events, makePaidEvents(now, "qwen/qwen3.5-27b", 7, 40.0, "qwen-mid")...)
@@ -609,5 +625,39 @@ func TestWhaleCapDoesNotCollapseOnDustPrincipal(t *testing.T) {
 	}
 	if qwen.DemandWeight < 0.35 || qwen.DemandWeight > 0.45 {
 		t.Fatalf("unexpected qwen weight=%v (want ~0.40)", qwen.DemandWeight)
+	}
+}
+
+func TestMissingOwnerAttributionRejected(t *testing.T) {
+	t.Parallel()
+	now := testBaseTime()
+	params := DefaultParams()
+	models := testModels()
+
+	var events []SignalEvent
+	for i := 0; i < 10; i++ {
+		events = append(events, SignalEvent{
+			RequestID:      fmt.Sprintf("no-attr-%d", i),
+			Timestamp:      now.Add(-time.Minute),
+			BuyerHash:      fmt.Sprintf("buyer-%d", i),
+			TrafficClass:   "paid",
+			RequestedModel: "zai-org/glm-5.3-flash",
+			TerminalResult: "success",
+			Settled:        true,
+			SettledUSD:     100.0,
+		})
+	}
+
+	res, err := Aggregate(now, params, models, events, nil)
+	if err != nil {
+		t.Fatalf("Aggregate: %v", err)
+	}
+	if res.AcceptedEvents != 0 || res.RejectedMissingAttribution != 10 {
+		t.Fatalf("expected all 10 unattributed events rejected, got accepted=%d missing=%d",
+			res.AcceptedEvents, res.RejectedMissingAttribution)
+	}
+	glm := res.Feed.Rows["zai-org/glm-5.3-flash"]
+	if glm.DemandWeight > ColdStartFloor || glm.Rank != nil || *glm.SupplyDeficitMultiplier > 1.0 {
+		t.Fatalf("unattributed events lifted glm: %+v", glm)
 	}
 }

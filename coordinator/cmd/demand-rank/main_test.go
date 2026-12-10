@@ -26,14 +26,16 @@ func TestDemandRankCLIProducesFeedAndState(t *testing.T) {
 	events := make([]demand.SignalEvent, 0, 7)
 	for i := 0; i < 7; i++ {
 		events = append(events, demand.SignalEvent{
-			RequestID:      fmt.Sprintf("req-%d", i),
-			Timestamp:      now.Add(-time.Minute),
-			BuyerHash:      fmt.Sprintf("buyer-%d", i),
-			TrafficClass:   "paid",
-			RequestedModel: "zai-org/glm-5.3-flash",
-			TerminalResult: "success",
-			Settled:        true,
-			SettledUSD:     10.0,
+			RequestID:              fmt.Sprintf("req-%d", i),
+			Timestamp:              now.Add(-time.Minute),
+			BuyerHash:              fmt.Sprintf("buyer-%d", i),
+			OwnerClusterID:         fmt.Sprintf("owner-%d", i),
+			ProviderOwnerClusterID: "provider-owner-1",
+			TrafficClass:           "paid",
+			RequestedModel:         "zai-org/glm-5.3-flash",
+			TerminalResult:         "success",
+			Settled:                true,
+			SettledUSD:             10.0,
 		})
 	}
 

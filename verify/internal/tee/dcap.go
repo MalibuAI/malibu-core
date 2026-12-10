@@ -31,10 +31,11 @@ import (
 //  3. QE report_data[0:32] == SHA256(attestation_key || qe_auth_data) and
 //     QE report_data[32:64] is zero, binding the attestation key to the QE.
 //  4. The quote header || TD report body is signed by the attestation key.
-//  5. TD policy: the TD is not a debug TD (TDATTRIBUTES.DEBUG == 0), has no
-//     reserved TUD bits and is not MIGRATABLE,
-//     SEAMATTRIBUTES is zero, MRSIGNERSEAM is zero (Intel-signed TDX module),
-//     and the quote header carries Intel's QE vendor ID.
+//  5. TD policy, in this order: MRSIGNERSEAM is zero (Intel-signed TDX
+//     module), the TD is not a debug TD (TDATTRIBUTES.DEBUG == 0), has no
+//     reserved TUD bits (1-7), is not MIGRATABLE (bit 29), and SEAMATTRIBUTES
+//     is zero. (The quote header's Intel QE vendor ID is checked while
+//     parsing.)
 //
 // Certificates and PEM framing are parsed with the strict Intel profile in
 // pckcert.go rather than crypto/x509, so this verifier and the JavaScript one
@@ -578,13 +579,8 @@ func verifyQuote(res *Result, quoteHex string, reportData []byte, opts VerifyOpt
 	var quotedRD [ReportDataSize]byte
 	if dcapErr == nil {
 		res.QuoteVersion = dcap.QuoteVersion
-		res.QuoteSignatureVerified = true
-		m := dcap.Measurements
-		res.TDXMeasurements = &m
-		res.PCKRootSHA256 = dcap.RootFingerprint
-		res.TCBStatus = TCBStatusNotEvaluated
 		quotedRD = dcap.ReportData
-		pass("tdx_quote_dcap_signature", fmt.Sprintf("TDX v%d quote: ECDSA-P256 signature, Intel TD QE identity, PCK chain to pinned Intel SGX Root CA, non-debug TD (TCB status not evaluated)", dcap.QuoteVersion))
+		pass("tdx_quote_dcap_signature", fmt.Sprintf("TDX v%d quote: ECDSA-P256 signature, Intel TD QE identity, PCK chain to pinned Intel SGX Root CA, TD policy (non-debug, non-migratable, no reserved TD attribute bits, Intel-signed TDX module) (TCB status not evaluated)", dcap.QuoteVersion))
 	} else {
 		if !opts.AllowUnsignedQuote {
 			fail("tdx_quote_dcap_signature", "Intel DCAP verification failed: "+dcapErr.Error())
@@ -602,6 +598,16 @@ func verifyQuote(res *Result, quoteHex string, reportData []byte, opts VerifyOpt
 	if subtle.ConstantTimeCompare(quotedRD[:], reportData) != 1 {
 		fail("tdx_quote_report_data_binding", "TDX quote embedded report_data does not match report_data_hex")
 		return
+	}
+	if dcapErr == nil {
+		// Only a DCAP-verified quote bound to this bundle's key vouches for it:
+		// a genuine quote replayed next to another key must not report as
+		// verified, expose measurements, or satisfy measurement pins.
+		res.QuoteSignatureVerified = true
+		m := dcap.Measurements
+		res.TDXMeasurements = &m
+		res.PCKRootSHA256 = dcap.RootFingerprint
+		res.TCBStatus = TCBStatusNotEvaluated
 	}
 	detail := fmt.Sprintf("TDX v%d report_data binding matches", res.QuoteVersion)
 	if !res.QuoteSignatureVerified {
@@ -665,7 +671,7 @@ func checkMeasurementPins(res *Result, opts VerifyOptions, pass, fail func(name,
 			continue
 		}
 		if !res.QuoteSignatureVerified || res.TDXMeasurements == nil {
-			fail(p.name, "measurement pins require a DCAP-verified TDX quote")
+			fail(p.name, "measurement pins require a DCAP-verified TDX quote bound to this key")
 			continue
 		}
 		wantBytes, _ := hex.DecodeString(trimASCII(p.want))

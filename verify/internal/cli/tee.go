@@ -51,7 +51,7 @@ func runTEEWithClient(args []string, stdout, stderr io.Writer, httpClient *http.
 	fs.StringVar(&expectedMRConfigID, "expected-mrconfigid", "", "optional 96-hex Intel TDX MRCONFIGID to pin (requires a DCAP-verified quote)")
 	fs.StringVar(&expectedMROwner, "expected-mrowner", "", "optional 96-hex Intel TDX MROWNER to pin (requires a DCAP-verified quote)")
 	fs.StringVar(&expectedMROwnerConfig, "expected-mrownerconfig", "", "optional 96-hex Intel TDX MROWNERCONFIG to pin (requires a DCAP-verified quote)")
-	fs.BoolVar(&requireQuoteSig, "require-quote-signature", true, "when a quote is checked (attested bundle, --require-attested, or a quote present), require Intel DCAP verification: quote signature, Intel TD QE identity, PCK chain to the pinned Intel SGX Root CA, non-debug TD. false records DCAP failures (including debug TDs) as advisory and the result is at best PARTIAL")
+	fs.BoolVar(&requireQuoteSig, "require-quote-signature", true, "when a quote is checked (attested bundle, --require-attested, or a quote present), require Intel DCAP verification: quote signature, Intel TD QE identity, PCK chain to the pinned Intel SGX Root CA, TD policy (non-debug, non-migratable, no reserved TD attribute bits, Intel-signed TDX module). false records DCAP failures (including TD policy failures) as advisory and the result is at best PARTIAL")
 	fs.BoolVar(&requireAttested, "require-attested", true, "require a valid hardware TDX quote committing to report_data")
 	fs.BoolVar(&requireRAMOnly, "require-ram-only", true, "require ram_only_key=true")
 	fs.BoolVar(&allowInsecureHTTP, "allow-insecure-http", false, "allow cleartext http:// for non-loopback hosts (not recommended)")
@@ -166,9 +166,9 @@ func runTEEWithClient(args []string, stdout, stderr io.Writer, httpClient *http.
 				fmt.Fprintf(stdout, "  mrtd:  %s\n  rtmr0: %s\n  rtmr1: %s\n  rtmr2: %s\n  rtmr3: %s\n  td_attributes: %s\n", m.MRTD, m.RTMR0, m.RTMR1, m.RTMR2, m.RTMR3, m.TDAttributes)
 			}
 			if res.QuoteSignatureVerified {
-				fmt.Fprintf(stdout, "  note: Intel DCAP quote, TD Quoting Enclave identity, PCK chain to pinned Intel SGX Root CA, and non-debug TD verified\n")
-			} else {
-				fmt.Fprintf(stdout, "  note: Intel DCAP quote NOT verified (structural report_data binding only)\n")
+				fmt.Fprintf(stdout, "  note: Intel DCAP quote, TD Quoting Enclave identity, PCK chain to pinned Intel SGX Root CA, and %s verified\n", tdPolicyText)
+			} else if !(len(res.Checks) == 1 && res.Checks[0].Name == "bundle_format") {
+				fmt.Fprintf(stdout, "  note: no Intel DCAP-verified quote is bound to this key\n")
 			}
 			for _, l := range res.Limitations {
 				fmt.Fprintf(stdout, "  LIMITATION: %s\n", limitationText(l))
@@ -199,3 +199,5 @@ func limitationText(l string) string {
 	}
 	return l
 }
+
+const tdPolicyText = "TD policy (non-debug, non-migratable, no reserved TD attribute bits, Intel-signed TDX module)"

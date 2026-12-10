@@ -24,13 +24,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"mime"
 	"net"
 	"net/http"
 	"net/url"
 	"reflect"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -391,9 +391,11 @@ func fetchBytes(ctx context.Context, client *http.Client, targetURL, expectedMed
 		return nil, fmt.Errorf("unexpected HTTP status %d", resp.StatusCode)
 	}
 	if expectedMediaType != "" {
-		ct := strings.TrimSpace(resp.Header.Get("Content-Type"))
-		mediaType, _, parseErr := mime.ParseMediaType(ct)
-		if parseErr != nil || !strings.EqualFold(mediaType, expectedMediaType) {
+		// Same rule as the web relay: the media type before any parameters,
+		// trimmed and compared case-insensitively.
+		ct := resp.Header.Get("Content-Type")
+		mediaType, _, _ := strings.Cut(ct, ";")
+		if strings.ToLower(trimASCII(mediaType)) != expectedMediaType {
 			return nil, fmt.Errorf("unexpected Content-Type %q (want %s)", ct, expectedMediaType)
 		}
 	}
@@ -427,6 +429,10 @@ func trimASCII(s string) string {
 // Unknown keys are ignored.
 func ParseAttestationBundle(raw []byte) (AttestationBundle, error) {
 	var bundle AttestationBundle
+	if !utf8.Valid(raw) {
+		// encoding/json and TextDecoder replace invalid bytes differently.
+		return bundle, errors.New("attestation bundle is not valid UTF-8")
+	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
 		return bundle, errors.New("attestation bundle is not a JSON object")

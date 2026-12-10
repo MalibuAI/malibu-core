@@ -2,6 +2,7 @@ package tee
 
 import (
 	"bytes"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -70,6 +71,17 @@ func TestDCAPDifferentialCorpus(t *testing.T) {
 					emit(fmt.Sprintf("%s_nl%d_%d", src.name, i, c), m)
 				}
 			}
+		}
+	}
+	// The generated vectors this run used, for the JS manifest run (hex, as
+	// the committed fixtures are stored).
+	for name, b := range generatedFixtures() {
+		path := filepath.Join(out, "fixtures", filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(hex.EncodeToString(b)+"\n"), 0o644); err != nil {
+			t.Fatal(err)
 		}
 	}
 	if err := os.WriteFile(filepath.Join(out, "now.txt"), []byte(dcapTestNow.Format(time.RFC3339)+"\n"), 0o644); err != nil {

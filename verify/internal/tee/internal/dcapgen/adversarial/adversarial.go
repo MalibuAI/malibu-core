@@ -1,12 +1,8 @@
-//go:build ignore
-
-// Adversarial DCAP vector generator. Builds certificates by hand so DER/X.509
-// and PEM edge cases can be expressed, signs everything under a throwaway test
-// root (adversarial/root.der, never trusted in production), and writes TDX
-// quotes to testdata/dcap/adversarial. Run from verify/internal/tee:
-//
-//	go run testdata/dcap/gen/adversarial/main.go
-package main
+// Package adversarial generates DCAP vectors whose certificates are built by
+// hand, so DER/X.509 and PEM edge cases can be expressed. Everything is signed
+// under a throwaway test root (root.der, never trusted in production).
+// Imported only by tests.
+package adversarial
 
 import (
 	"bytes"
@@ -20,25 +16,18 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/pem"
-	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 )
 
-var outDir = "testdata/dcap/adversarial"
+const outDir = ""
 
-// writeHex stores binary fixtures as lowercase hex, 64 characters per line,
-// so they stay reviewable as text.
+// files collects the generated fixtures by file name (raw bytes; the
+// exported copy is hex). Generate is not safe for concurrent use.
+var files map[string][]byte
+
 func writeHex(path string, b []byte) {
-	h := hex.EncodeToString(b)
-	var out strings.Builder
-	for len(h) > 64 {
-		out.WriteString(h[:64] + "\n")
-		h = h[64:]
-	}
-	out.WriteString(h + "\n")
-	must(0, os.WriteFile(path, []byte(out.String()), 0o644))
+	files[filepath.Base(path)] = append([]byte(nil), b...)
 }
 
 func must[T any](v T, err error) T {
@@ -304,8 +293,15 @@ func compressed(pub *ecdsa.PublicKey) []byte {
 	return append([]byte{prefix}, x...)
 }
 
-func main() {
-	must(0, os.MkdirAll(outDir, 0o755))
+// Generate returns every fixture by file name, freshly signed: keys and
+// signatures are random on each run, the outcome each one tests is not.
+func Generate() map[string][]byte {
+	files = map[string][]byte{}
+	generate()
+	return files
+}
+
+func generate() {
 	writeHex(filepath.Join(outDir, "root.der.hex"), rootDER)
 	L, I := leafSpec, interSpec
 
@@ -544,7 +540,12 @@ func main() {
 
 	// PEM tricks on an otherwise good chain.
 	{
+		// Vector 84 edits the base64 character before the padding, so the
+		// leaf's DER length must not be a multiple of 3 (signature lengths vary).
 		leafDER, interDER := build(L()), build(I())
+		for len(leafDER)%3 == 0 {
+			leafDER = build(L())
+		}
 		good := pemOf(leafDER, interDER, rootDER)
 		pw := func(name string, chain []byte) { write(name, buildQuote(qopts{chain: chain, pckKey: leafKey})) }
 		pw("70_pem_good_control", good)
@@ -584,13 +585,9 @@ func main() {
 		{
 			b := base64.StdEncoding.EncodeToString(leafDER)
 			idx := strings.IndexByte(b, '=')
-			if idx > 0 {
-				alpha := "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-				c := strings.IndexByte(alpha, b[idx-1])
-				b = b[:idx-1] + string(alpha[c|1]) + b[idx:]
-			} else {
-				fmt.Println("leaf b64 has no padding; 84 skipped")
-			}
+			alpha := "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+			c := strings.IndexByte(alpha, b[idx-1])
+			b = b[:idx-1] + string(alpha[c|1]) + b[idx:]
 			chain := append([]byte("-----BEGIN CERTIFICATE-----\n"+b+"\n-----END CERTIFICATE-----\n"), pemOf(interDER, rootDER)...)
 			pw("84_pem_noncanonical_b64_bits", chain)
 		}
@@ -633,5 +630,4 @@ func main() {
 		l.validity = seq(gen("00000229000000Z"), utc("450101000000Z"))
 		chainQuote("96_leaf_gentime_year0_feb29", l, I(), leafKey)
 	}
-	fmt.Println("wrote vectors to", outDir)
 }

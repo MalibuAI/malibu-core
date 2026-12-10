@@ -109,7 +109,10 @@ Intel SGX Root CA (DER SHA-256
 `44a0196b2b99f889b8e149e95b807a350e7424964399e885a7cbb8ccfab674d3`).
 
 - **SPEC-054-R006**: A verifier MUST report `quote_signature_verified: true`
-  only when every check below passes. Checks run in this order and the first
+  (and report the quote's measurements, PCK root and `tcb_status`) only when
+  every check below passes and the quote's `report_data` equals the bundle's
+  `report_data_hex`, so a genuine quote replayed next to another key never
+  vouches for it. Checks run in this order and the first
   failure decides the stable error code, which both verifiers MUST report:
   1. `parse`: an Intel TDX v4 or v5 quote (at most 64 KiB; every length field
      at most 64 KiB; embedded PCK chain at most 32 KiB) with ECDSA-256-with-P-256
@@ -159,16 +162,22 @@ Intel SGX Root CA (DER SHA-256
      is not migratable (`TDATTRIBUTES` bit 29 clear), so no migration TD can
      export its state; and `SEAMATTRIBUTES` is zero.
 
-  Verifiers MUST read an attestation bundle identically. A body that is not a
-  single JSON object (including one with a leading byte-order mark), that has
-  duplicate top-level keys, a key that differs from a bundle field only in
-  letter case, or a bundle field of the wrong JSON type (`null` means absent)
-  MUST be `INVALID` with the single failed check `bundle_format`. Bundle and
-  pin strings are trimmed of ASCII whitespace (space, tab, CR, LF) only.
+  Verifiers MUST read an attestation bundle identically. A body that is not
+  valid UTF-8, is not a single JSON object (including one with a leading
+  byte-order mark), nests deeper than 10000 levels (the top-level object
+  counts as one), has duplicate top-level keys (compared after unpaired
+  surrogate escapes become U+FFFD), a key that differs from a bundle field
+  only in letter case, or a bundle field of the wrong JSON type (`null` means
+  absent) MUST be `INVALID` with the single failed check `bundle_format`.
+  Unpaired surrogate escapes in bundle strings read as U+FFFD. Bundle and pin
+  strings are trimmed of ASCII whitespace (space, tab, CR, LF) only. A fetched
+  body's media type is the `Content-Type` value before any `;`, ASCII-trimmed
+  and lowercased.
 
   The EHBP key binding MUST be checked against the `report_data` of the
   DCAP-verified quote. Measurement pins (MRTD, RTMR0-3, MRCONFIGID, MROWNER,
-  MROWNERCONFIG) MUST fail unless the quote is DCAP-verified. When a quote is
+  MROWNERCONFIG) MUST fail unless the quote is DCAP-verified and bound to the
+  bundle's key. When a quote is
   checked (the bundle is attested, attestation is required, or a quote is
   present), verifiers MUST fail closed by default if DCAP verification fails;
   an explicit opt-out MAY record the failure as an advisory check. TCB level
@@ -183,7 +192,10 @@ Intel SGX Root CA (DER SHA-256
   (`quote_not_dcap_verified`, `code_identity_not_pinned`,
   `tcb_not_evaluated`). The Go and JavaScript verifiers MUST return the same
   outcome and DCAP error code for every entry of the shared vector manifest
-  `verify/internal/tee/testdata/dcap/vectors.json`. The web verifier's copy
-  carries the same `SHA256SUMS` and records the commit it was copied from; its
-  CI runs the Go/JS differential corpus at that commit and compares the sums
-  with this repository's default branch daily.
+  `verify/internal/tee/testdata/dcap/vectors.json`; its synthetic and
+  adversarial vectors are generated, freshly signed, on every run by
+  `verify/internal/tee/internal/dcapgen`. The web verifier's copy carries the
+  same `SHA256SUMS` and records the commit it was copied from; its CI
+  generates the vectors and the Go/JS differential corpus at that commit, runs
+  the JavaScript verifier on them, and compares the sums with this
+  repository's default branch daily.

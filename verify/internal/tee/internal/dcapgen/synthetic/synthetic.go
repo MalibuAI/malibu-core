@@ -1,12 +1,8 @@
-//go:build ignore
-
-// Generates synthetic, fully signed TDX v4 quotes under a throwaway test CA so
-// that verifier policy (QE identity, TD attributes, chain shape) can be tested
-// end to end. The test CA is NOT trusted in production: verifiers only use it
-// through test-only entry points. Run from verify/internal/tee:
-//
-//	go run testdata/dcap/gen/main.go
-package main
+// Package synthetic generates fully signed TDX v4 quotes under a throwaway
+// test CA so that verifier policy (QE identity, TD attributes, chain shape) is
+// tested end to end. The test CA is NOT trusted in production: verifiers use
+// it only through test-only entry points. Imported only by tests.
+package synthetic
 
 import (
 	"crypto/ecdsa"
@@ -20,13 +16,11 @@ import (
 	"encoding/hex"
 	"encoding/pem"
 	"math/big"
-	"os"
 	"path/filepath"
-	"strings"
 	"time"
 )
 
-const outDir = "testdata/dcap/synthetic"
+const outDir = ""
 
 var (
 	notBefore  = time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
@@ -35,17 +29,12 @@ var (
 	tdQEMRSign = must(hex.DecodeString("dc9e2a7c6f948f17474e34a7fc43ed030f7c1563f1babddf6340c82e0e54a8c5"))
 )
 
-// writeHex stores binary fixtures as lowercase hex, 64 characters per line,
-// so they stay reviewable as text.
+// files collects the generated fixtures by file name (raw bytes; the
+// exported copy is hex). Generate is not safe for concurrent use.
+var files map[string][]byte
+
 func writeHex(path string, b []byte) {
-	h := hex.EncodeToString(b)
-	var out strings.Builder
-	for len(h) > 64 {
-		out.WriteString(h[:64] + "\n")
-		h = h[64:]
-	}
-	out.WriteString(h + "\n")
-	must(0, os.WriteFile(path, []byte(out.String()), 0o644))
+	files[filepath.Base(path)] = append([]byte(nil), b...)
 }
 
 func must[T any](v T, err error) T {
@@ -206,8 +195,15 @@ func buildQuote(o quoteOpts) []byte {
 	return append(out, sig...)
 }
 
-func main() {
-	must(0, os.MkdirAll(outDir, 0o755))
+// Generate returns every fixture by file name, freshly signed: keys and
+// signatures are random on each run, the outcome each one tests is not.
+func Generate() map[string][]byte {
+	files = map[string][]byte{}
+	generate()
+	return files
+}
+
+func generate() {
 	root, rootKey := mkCert(certOpts{cn: "Intel SGX Root CA", isCA: true}, nil, nil, 1)
 	inter, interKey := mkCert(certOpts{cn: "Intel SGX PCK Platform CA", isCA: true}, root, rootKey, 2)
 	leaf, leafKey := mkCert(certOpts{cn: "Intel SGX PCK Certificate", sgxExt: true}, inter, interKey, 3)

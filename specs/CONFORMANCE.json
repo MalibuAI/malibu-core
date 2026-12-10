@@ -17039,6 +17039,8 @@
         "verify/internal/tee/tee_test.go:TestVerifyRequireAttestedFalseAcceptsProxyBundleWithoutQuote",
         "verify/internal/tee/dcap_test.go:TestVerifyBundleVerdictsWithSignedQuote",
         "verify/internal/tee/dcap_test.go:TestParseAttestationBundleIsStrict",
+        "verify/internal/tee/dcap_test.go:TestVerifyReplayedQuoteDoesNotVouchForForeignKey",
+        "verify/internal/tee/dcap_test.go:TestFetchAndVerifyMalformedBundleIsInvalid",
         "verify/internal/tee/dcap_diff_test.go:TestDCAPDifferentialCorpus"
       ],
       "journeys": [],

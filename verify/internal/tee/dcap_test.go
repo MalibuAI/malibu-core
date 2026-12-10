@@ -1,14 +1,21 @@
 package tee
 
 import (
+	"sync"
+
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/augstar/macprovider/verify/internal/tee/internal/dcapgen/adversarial"
+	"github.com/augstar/macprovider/verify/internal/tee/internal/dcapgen/synthetic"
 	"io/fs"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -19,10 +26,33 @@ import (
 
 var dcapTestNow = time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
 
-// readFixture reads testdata/dcap/<name>. Binary fixtures are stored as
-// "<file>.hex" (lowercase hex, wrapped) so that they stay reviewable text.
+// generatedFixtures holds the synthetic/ and adversarial/ vectors, generated
+// once per test binary from internal/dcapgen rather than committed: keys and
+// signatures are fresh on every run, the outcome vectors.json pins for each is
+// not.
+var generatedFixtures = sync.OnceValue(func() map[string][]byte {
+	m := map[string][]byte{}
+	for k, v := range synthetic.Generate() {
+		m["synthetic/"+k] = v
+	}
+	for k, v := range adversarial.Generate() {
+		m["adversarial/"+k] = v
+	}
+	return m
+})
+
+// readFixture returns the fixture <name>: a generated vector, or a file under
+// testdata/dcap. Committed binary fixtures are stored as "<file>.hex"
+// (lowercase hex, wrapped) so that they stay reviewable text.
 func readFixture(t *testing.T, name string) []byte {
 	t.Helper()
+	if strings.HasPrefix(name, "synthetic/") || strings.HasPrefix(name, "adversarial/") {
+		b, ok := generatedFixtures()[name]
+		if !ok {
+			t.Fatalf("%s: no such generated fixture", name)
+		}
+		return b
+	}
 	data, err := os.ReadFile("testdata/dcap/" + name)
 	if err != nil {
 		t.Fatal(err)
@@ -508,6 +538,8 @@ func TestParseAttestationBundleIsStrict(t *testing.T) {
 		`{"boundary":"tee","quote":"00","extra":1,"nested":{"boundary":1}}`,
 		`{"key_id":null,"attested":null}`,
 		" \n{\"boundary\":\"tee\"}\n",
+		// Nesting up to 10000 levels including the top-level object (encoding/json's limit).
+		`{"x":` + strings.Repeat("[", 9999) + strings.Repeat("]", 9999) + `}`,
 	}
 	for _, j := range ok {
 		if _, err := ParseAttestationBundle([]byte(j)); err != nil {
@@ -518,7 +550,9 @@ func TestParseAttestationBundleIsStrict(t *testing.T) {
 		`{"boundary":"tee","Boundary":"none"}`, `{"ATTESTED":true}`, `{"Quote":"00"}`, `{"ohttp_key\u017f_sha256":""}`,
 		`{"ram_only_key":true,"ram_only_key":null}`, `{"boundary":"tee","bound\u0061ry":"tee"}`,
 		`{"key_id":123}`, `{"event_log":{"a":1}}`, `{"attested":"true"}`, `{"confinement_hash":[]}`,
-		"\ufeff{}", `[]`, `null`, `"x"`, `{} {}`, `{"a":1`, ``,
+		"\ufeff{}", `[]`, `null`, `"x"`, `{} {}`, `{"a":1`, ``, `{"":1,"":2}`,
+		`{"\ud800":1,"\udbff":2}`, "{\"\xe2\x82\":1}", "{\"key_id\":\"\xff\"}",
+		`{"x":` + strings.Repeat("[", 10000) + strings.Repeat("]", 10000) + `}`,
 	}
 	for _, j := range bad {
 		if _, err := ParseAttestationBundle([]byte(j)); err == nil {
@@ -527,5 +561,57 @@ func TestParseAttestationBundleIsStrict(t *testing.T) {
 	}
 	if r := bundleFormatResult(errors.New("x")); r.Status != StatusInvalid || r.Valid || r.Checks[0].Name != "bundle_format" {
 		t.Fatalf("bundle format result: %+v", r)
+	}
+}
+
+// A genuine DCAP-verified quote replayed next to a different key must not
+// report as verified, expose measurements, or satisfy pins.
+func TestVerifyReplayedQuoteDoesNotVouchForForeignKey(t *testing.T) {
+	raw := loadQuote(t, "tdx_v5_quote.dat.hex")
+	genuine, err := VerifyDCAPQuote(raw, dcapTestNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys := []byte("attacker hpke keys")
+	sum := sha256.Sum256(keys)
+	rd := append(sum[:], make([]byte, 32)...)
+	m := genuine.Measurements
+	res := Verify(keys, AttestationBundle{
+		OHTTPKeysSHA256: hex.EncodeToString(sum[:]), ReportDataHex: hex.EncodeToString(rd),
+		Boundary: "tee", Attested: true, RAMOnlyKey: true, QuoteHex: hex.EncodeToString(raw),
+	}, VerifyOptions{
+		RequireAttested: true, RequireRAMOnlyKey: true, Now: dcapTestNow,
+		ExpectedMRTD: m.MRTD, ExpectedRTMR: [4]string{m.RTMR0, m.RTMR1, m.RTMR2, m.RTMR3},
+	})
+	if res.Status != StatusInvalid || res.QuoteSignatureVerified || res.CodeIdentityPinned || res.TDXMeasurements != nil || res.PCKRootSHA256 != "" || res.TCBStatus != "" {
+		t.Fatalf("replayed quote vouched for a foreign key: %+v", res)
+	}
+	for _, name := range []string{"tdx_quote_report_data_binding", "expected_mrtd", "expected_rtmr0", "expected_rtmr3"} {
+		if c, ok := checkByName(res, name); !ok || c.Passed {
+			t.Fatalf("%s: %+v", name, c)
+		}
+	}
+}
+
+func TestFetchAndVerifyMalformedBundleIsInvalid(t *testing.T) {
+	for _, body := range []string{`{"boundary":"tee","boundary":"tee"}`, `{"Boundary":"tee"}`, `{"key_id":1}`, `not json`, "{\"key_id\":\"\xff\"}"} {
+		mux := http.NewServeMux()
+		mux.HandleFunc(KeysPath, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/ohttp-keys")
+			_, _ = w.Write([]byte("k"))
+		})
+		mux.HandleFunc(AttestationPath, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "Application/JSON; charset")
+			_, _ = w.Write([]byte(body))
+		})
+		srv := httptest.NewServer(mux)
+		res, err := FetchAndVerify(context.Background(), srv.Client(), srv.URL, VerifyOptions{})
+		srv.Close()
+		if err != nil {
+			t.Fatalf("%q: %v", body, err)
+		}
+		if res.Status != StatusInvalid || len(res.Checks) != 1 || res.Checks[0].Name != "bundle_format" {
+			t.Fatalf("%q: %+v", body, res)
+		}
 	}
 }

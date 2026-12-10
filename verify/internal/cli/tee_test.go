@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/augstar/macprovider/verify/internal/tee"
@@ -105,5 +106,35 @@ func TestRunTEEReturnsValidInvalidAndUsageExitCodes(t *testing.T) {
 	}, &out, &errBuf, srv.Client())
 	if code != exitInvalid {
 		t.Fatalf("exit = %d, want %d on confinement mismatch", code, exitInvalid)
+	}
+}
+
+func TestRunTEEMalformedBundleIsInvalid(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc(tee.KeysPath, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/ohttp-keys")
+		_, _ = w.Write([]byte("k"))
+	})
+	mux.HandleFunc(tee.AttestationPath, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"boundary":"tee","boundary":"tee"}`))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	var out, errBuf bytes.Buffer
+	if code := runTEEWithClient([]string{"--url", srv.URL}, &out, &errBuf, srv.Client()); code != exitInvalid {
+		t.Fatalf("exit = %d, want %d; stdout=%s stderr=%s", code, exitInvalid, out.String(), errBuf.String())
+	}
+	if !strings.Contains(out.String(), "duplicate key") || strings.Contains(out.String(), "note:") {
+		t.Fatalf("text output: %s", out.String())
+	}
+	out.Reset()
+	if code := runTEEWithClient([]string{"--url", srv.URL, "--json"}, &out, &errBuf, srv.Client()); code != exitInvalid {
+		t.Fatalf("--json exit = %d, want %d", code, exitInvalid)
+	}
+	var res tee.Result
+	if err := json.Unmarshal(out.Bytes(), &res); err != nil || res.Status != tee.StatusInvalid || len(res.Checks) != 1 || res.Checks[0].Name != "bundle_format" {
+		t.Fatalf("--json: %v %s", err, out.String())
 	}
 }

@@ -40,16 +40,9 @@ fi
 REPRO_BUILD_FLAGS=(-trimpath -buildvcs=false)
 
 OUT="dist/gateway-linux-amd64"
-TEE_ROUTER_OUT="dist/tee-router-linux-amd64"
 mkdir -p dist
 CGO_ENABLED=0 GOENV=off GOFLAGS='' GOWORK=off GOOS=linux GOARCH=amd64 go build "${REPRO_BUILD_FLAGS[@]}" -ldflags "-s -w -X main.version=${VERSION}" -o "$OUT" ./cmd/gateway
 echo "built $OUT @ ${VERSION}"
-# tee-router is the enclave binary: build with the zdr_ramonly tag (no
-# --key-file / os.WriteFile path) and keep the symbol table so the shipped
-# bytes are exactly the bytes the binary ZDR gate inspected.
-CGO_ENABLED=0 GOENV=off GOFLAGS='' GOWORK=off GOOS=linux GOARCH=amd64 go build "${REPRO_BUILD_FLAGS[@]}" -tags zdr_ramonly -o "$TEE_ROUTER_OUT" ./cmd/tee-router
-echo "built $TEE_ROUTER_OUT @ ${VERSION}"
-python3 "$REPO_ROOT/scripts/release/verify_binary_zdr.py" \
-  --binary "$TEE_ROUTER_OUT" --name tee-router --require-static \
-  --out "dist/tee-router-linux-amd64.binary-zdr-proof.json"
-echo "verified $TEE_ROUTER_OUT (malibu.binary-zdr-proof.v1, zero exceptions)"
+# tee-router is the enclave binary: its build, binary ZDR gate, and manifest
+# have a single owner so shipped bytes are exactly the bytes the gate inspected.
+OUT_DIR=dist RELEASE_VERSION="$VERSION" bash scripts/build-tee-router.sh

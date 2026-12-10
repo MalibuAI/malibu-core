@@ -20,8 +20,11 @@ func TestNonEnclaveBuildLoadsPersistedIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("second load: %v", err)
 	}
-	a, _ := first.KeyFingerprint()
-	b, _ := second.KeyFingerprint()
+	a, errA := first.KeyFingerprint()
+	b, errB := second.KeyFingerprint()
+	if errA != nil || errB != nil || a == "" {
+		t.Fatalf("fingerprint: a=%q errA=%v errB=%v", a, errA, errB)
+	}
 	if a != b {
 		t.Fatalf("persisted identity changed across loads: %s != %s", a, b)
 	}

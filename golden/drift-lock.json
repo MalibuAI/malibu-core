@@ -61,6 +61,8 @@
         "gateway/internal/router/stream_ordering.go",
         "gateway/internal/router/stream_fsm.go",
         "gateway/cmd/tee-router/main.go",
+        "gateway/cmd/tee-router/keyfile_disk.go",
+        "gateway/cmd/tee-router/keyfile_ramonly.go",
         "coordinator/internal/buyer/catalog_models.go",
         "coordinator/internal/buyer/model_capabilities.go",
         "coordinator/internal/buyer/server.go",
@@ -167,14 +169,16 @@
     },
     "zdr-confinement": {
       "spec_file": "golden/specs/zdr-confinement.spec.json",
-      "spec_sha256": "67b1f440329e741514c0353e3f8d678f441cca22e58d613819365e61aed5c9b7",
+      "spec_sha256": "51291412640d0fff41fb8a47aedf4f14058ff9e30f26692612fbeb5229b431e1",
       "broken_config": "golden/specs/zdr-confinement.broken.json",
       "broken_sha256": "d08ebea4787ef04cbca8ed9c0ef500554164781ded750064b913888f4dfcde95",
       "modeled_files": [
         "ehbp/identity.go",
         "ehbp/middleware.go",
         "ehbp/tdx_binding.go",
-        "gateway/cmd/tee-router/main.go"
+        "gateway/cmd/tee-router/main.go",
+        "gateway/cmd/tee-router/keyfile_disk.go",
+        "gateway/cmd/tee-router/keyfile_ramonly.go"
       ]
     }
   }

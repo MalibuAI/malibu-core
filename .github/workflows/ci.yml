@@ -340,48 +340,50 @@ jobs:
         working-directory: gateway
         run: go test -count=1 -tags zdr_ramonly ./cmd/tee-router
 
-      - name: Build zdr_ramonly enclave binary
-        working-directory: gateway
-        run: |
-          mkdir -p dist
-          CGO_ENABLED=0 GOENV=off GOFLAGS='' GOWORK=off GOOS=linux GOARCH=amd64 \
-            go build -trimpath -buildvcs=false -tags zdr_ramonly \
-            -o dist/tee-router-linux-amd64 ./cmd/tee-router
+      - name: Binary ZDR gate + manifest tests
+        run: python3 -m unittest scripts.tests.test_verify_binary_zdr scripts.tests.test_confinement_manifest
 
-      - name: Binary ZDR gate (--require-static, zero --allow-symbol exceptions)
+      - name: Build, gate (--require-static, zero --allow-symbol exceptions) and attach proof to manifest
+        working-directory: gateway
+        env:
+          RELEASE_VERSION: ci-${{ github.sha }}
+        run: bash scripts/build-tee-router.sh
+
+      - name: Assert zero-exception proof is bound to the shipped binary
         run: |
           set -euo pipefail
-          python3 scripts/release/verify_binary_zdr.py \
-            --binary gateway/dist/tee-router-linux-amd64 --name tee-router \
-            --require-static --out gateway/dist/tee-router.binary-zdr-proof.json
           python3 - <<'PY'
-          import json
-          proof = json.load(open("gateway/dist/tee-router.binary-zdr-proof.json"))
-          assert proof["schema"] == "malibu.binary-zdr-proof.v1", proof["schema"]
-          assert proof["passed"] is True, proof["violations"]
-          assert proof["is_static_elf"] is True
-          assert proof["allowed_exceptions"] == [], proof["allowed_exceptions"]
-          print("binary ZDR proof:", proof["binary_sha256"])
+          import hashlib, json
+          base = "gateway/dist/tee-router-linux-amd64"
+          proof = json.load(open(base + ".binary-zdr-proof.json"))
+          manifest = json.load(open(base + ".confinement-manifest.json"))
+          sha = hashlib.sha256(open(base, "rb").read()).hexdigest()
+          assert proof["passed"] is True and proof["violations"] == [], proof["violations"]
+          assert proof["allowed_exceptions"] == [] and proof["is_static_elf"] is True
+          assert proof["binary_sha256"] == sha == manifest["binary_zdr_proof"]["binary_sha256"]
+          assert "-tags=zdr_ramonly" in manifest["reproducible_build_flags"]
+          print("binary ZDR proof bound to", sha)
           PY
 
-      - name: Attach proof to confinement release manifest
+      - name: Negative control (untagged build must fail the gate on os.WriteFile)
         run: |
-          python3 scripts/release/gen_confinement_manifest.py \
-            --release-version "ci-${GITHUB_SHA::12}" --git-commit "$GITHUB_SHA" \
-            --artifact tee-router=gateway/dist/tee-router-linux-amd64 \
-            --profile gateway-tee=security/confinement/gateway-tee.seccomp.json \
-            --zdr-spec golden/specs/zdr-confinement.spec.json \
-            --binary-zdr-proof gateway/dist/tee-router.binary-zdr-proof.json \
-            --out gateway/dist/malibu-confinement-manifest.json
-          cat gateway/dist/malibu-confinement-manifest.json
+          set -euo pipefail
+          (cd gateway && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+            go build -trimpath -buildvcs=false -o "$RUNNER_TEMP/tee-router-untagged" ./cmd/tee-router)
+          rc=0
+          python3 scripts/release/verify_binary_zdr.py --binary "$RUNNER_TEMP/tee-router-untagged" \
+            --name tee-router --require-static --out "$RUNNER_TEMP/untagged-proof.json" || rc=$?
+          test "$rc" -eq 1
+          grep -q 'os.WriteFile' "$RUNNER_TEMP/untagged-proof.json"
 
-      - name: Upload proof and manifest
+      - name: Upload binary, proof and manifest
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: tee-router-binary-zdr-proof
+          name: tee-router-zdr-ramonly
           path: |
-            gateway/dist/tee-router.binary-zdr-proof.json
-            gateway/dist/malibu-confinement-manifest.json
+            gateway/dist/tee-router-linux-amd64
+            gateway/dist/tee-router-linux-amd64.binary-zdr-proof.json
+            gateway/dist/tee-router-linux-amd64.confinement-manifest.json
           if-no-files-found: error
 
   ci-required:

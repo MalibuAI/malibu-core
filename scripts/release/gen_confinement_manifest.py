@@ -15,6 +15,9 @@ import sys
 from pathlib import Path
 from typing import Any
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from verify_binary_zdr import DEFAULT_BANNED_SYMBOL_PREFIXES  # noqa: E402
+
 HEX_COMMIT_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 
 
@@ -60,6 +63,7 @@ def build_manifest(
     zdr_spec_path: Path | None = None,
     weight_manifest_path: Path | None = None,
     binary_zdr_proof_path: Path | None = None,
+    build_tags: list[str] | None = None,
 ) -> dict[str, Any]:
     ver = release_version.strip()
     commit = git_commit.strip().lower()
@@ -81,7 +85,7 @@ def build_manifest(
             "CGO_ENABLED=0",
             "-trimpath",
             "-buildvcs=false",
-        ],
+        ] + ([f"-tags={','.join(sorted(set(build_tags)))}"] if build_tags else []),
         "artifacts": artifact_entries,
         "confinement_profiles": profile_entries,
     }
@@ -122,17 +126,26 @@ def build_manifest(
         if bp_json.get("schema") != "malibu.binary-zdr-proof.v1" or bp_json.get("passed") is not True:
             raise ValueError("binary-zdr-proof must be a passing 'malibu.binary-zdr-proof.v1' document")
         # Release manifests only accept zero-exception proofs from a static
-        # ELF: an --allow-symbol waiver must never reach a shipped enclave.
+        # ELF, produced by the real symbol scan with the full banned policy and
+        # bound by name and digest to an artifact in this manifest.
         if bp_json.get("allowed_exceptions") != []:
             raise ValueError("binary-zdr-proof must record zero allowed_exceptions")
+        if bp_json.get("violations") != []:
+            raise ValueError("binary-zdr-proof must record zero violations")
         if bp_json.get("is_static_elf") is not True:
             raise ValueError("binary-zdr-proof must attest a static ELF binary (--require-static)")
+        proof_banned = bp_json.get("banned_prefixes")
+        if not isinstance(proof_banned, list) or not set(DEFAULT_BANNED_SYMBOL_PREFIXES) <= set(proof_banned):
+            raise ValueError("binary-zdr-proof banned_prefixes must include the full default banned policy")
+        scanned = bp_json.get("symbols_scanned")
+        if bp_json.get("symbol_extractor") in (None, "", "override") or not isinstance(scanned, int) or scanned <= 0:
+            raise ValueError("binary-zdr-proof must come from a real symbol scan of the binary")
+        binary_name = str(bp_json.get("binary_name", ""))
         binary_sha = str(bp_json.get("binary_sha256", ""))
-        artifact_shas = {entry["sha256"] for entry in artifact_entries}
-        if artifact_entries and binary_sha not in artifact_shas:
-            raise ValueError("binary-zdr-proof binary_sha256 does not match any manifest artifact")
+        if not any(e["name"] == binary_name and e["sha256"] == binary_sha for e in artifact_entries):
+            raise ValueError("binary-zdr-proof binary_name/binary_sha256 must match a manifest --artifact")
         manifest["binary_zdr_proof"] = {
-            "binary_name": bp_json.get("binary_name", ""),
+            "binary_name": binary_name,
             "binary_sha256": binary_sha,
             "allowed_exceptions": [],
             "is_static_elf": True,
@@ -158,6 +171,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--zdr-spec", type=Path, default=None, help="Path to zdr-confinement.spec.json")
     parser.add_argument("--weight-manifest", type=Path, default=None, help="Optional path to malibu.model-weight-manifest.v1 (#18)")
     parser.add_argument("--binary-zdr-proof", type=Path, default=None, help="Optional path to malibu.binary-zdr-proof.v1 (#15)")
+    parser.add_argument("--build-tag", action="append", default=[], help="Go build tag used for the artifacts (recorded in reproducible_build_flags)")
     parser.add_argument("--out", type=Path, default=None, help="Write manifest JSON to path (default stdout)")
     args = parser.parse_args(argv)
 
@@ -172,6 +186,7 @@ def main(argv: list[str] | None = None) -> int:
             zdr_spec_path=args.zdr_spec,
             weight_manifest_path=args.weight_manifest,
             binary_zdr_proof_path=args.binary_zdr_proof,
+            build_tags=args.build_tag,
         )
     except (ValueError, FileNotFoundError, json.JSONDecodeError) as exc:
         print(f"error: {exc}", file=sys.stderr)

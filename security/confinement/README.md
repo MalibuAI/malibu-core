@@ -19,22 +19,42 @@ sha256sum security/confinement/gateway-tee.seccomp.json
 
 ## Zero-exception `zdr_ramonly` enclave build
 
-The enclave `tee-router` is built with the `zdr_ramonly` tag:
+`gateway/scripts/build-tee-router.sh` is the single owner of the enclave `tee-router`
+build. `build-linux.sh`, CI (`tee-router-zdr`, required by `ci-required`) and the
+enclave image build all call it:
 
 ```bash
-cd gateway
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
-  go build -trimpath -buildvcs=false -tags zdr_ramonly -o dist/tee-router-linux-amd64 ./cmd/tee-router
-python3 ../scripts/release/verify_binary_zdr.py \
-  --binary dist/tee-router-linux-amd64 --name tee-router --require-static \
-  --out dist/tee-router.binary-zdr-proof.json
+cd gateway && bash scripts/build-tee-router.sh
+# dist/tee-router-linux-amd64                                  static zdr_ramonly binary
+# dist/tee-router-linux-amd64.binary-zdr-proof.json            malibu.binary-zdr-proof.v1
+# dist/tee-router-linux-amd64.confinement-manifest.json        malibu.confinement-manifest.v1
 ```
 
-With the tag set, `--key-file` / `ehbp.FromFile` is compiled out, so `os.WriteFile`
-is never linked and HPKE keys exist only in RAM. Setting `--key-file` or
-`TEE_ROUTER_KEY_FILE` on this build fails at startup. CI (`tee-router-zdr`, required
-by `ci-required`) builds this binary, runs the binary ZDR gate with **no
-`--allow-symbol` exceptions**, and attaches the resulting `malibu.binary-zdr-proof.v1`
-to the `malibu.confinement-manifest.v1`. `gen_confinement_manifest.py` refuses any
-proof with exceptions, a non-static binary, or a `binary_sha256` that matches no
-manifest artifact.
+With `-tags zdr_ramonly`, `--key-file` / `ehbp.FromFile` is compiled out, so no code
+path persists HPKE keys. Setting `--key-file` or `TEE_ROUTER_KEY_FILE` on this build
+fails at startup. The script builds into a staging directory and runs
+`verify_binary_zdr.py --require-static` with **no `--allow-symbol` exceptions**. Only
+a passing binary is moved into `dist/`, so the shipped bytes are exactly the bytes the
+gate inspected. Then `gen_confinement_manifest.py` attaches the proof and records
+`-tags=zdr_ramonly` in `reproducible_build_flags`.
+
+The manifest generator rejects a proof when any of these hold:
+- it records exceptions or violations
+- the binary is not static
+- the banned policy is narrower than the default
+- it has no real symbol scan
+- its `binary_name` / `binary_sha256` match no `--artifact`
+
+Scope of the gate:
+- It bans `os.WriteFile`, the other write-only filesystem entry points, SQLite, exec,
+  plugin and ptrace symbols.
+- It cannot ban generic `os.OpenFile`, because `os.Open` needs it. Write-flag opens and
+  raw open syscalls in `ehbp/` and `gateway/cmd/tee-router/` are rejected at source level
+  by `scripts/golden/lint_guards.py` (Confined ZDR No-Write Guard).
+- It is a symbol-level heuristic, not a machine-code proof. Runtime confinement (seccomp,
+  read-only rootfs) remains the enforcement layer.
+
+To pin the deployed proof, pass the proof's SHA-256 to `tee-router
+--binary-zdr-proof-sha256` (`TEE_ROUTER_BINARY_ZDR_PROOF_SHA256`). It is then exposed at
+`GET /v1/ehbp/attestation`, and clients can check it with `macprovider-verify tee
+--expected-binary-proof`.

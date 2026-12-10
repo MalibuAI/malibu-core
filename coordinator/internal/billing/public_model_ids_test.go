@@ -122,3 +122,39 @@ func TestPublicModelIDsNotListedAsAliases(t *testing.T) {
 		t.Error("public ID matches a different model")
 	}
 }
+
+// The optional malibu/ prefix (#117 decision): "malibu/" + any legacy ID in
+// the golden corpus resolves exactly like that ID, except that it never
+// resolves into pool/.
+func TestMalibuPrefixResolvesLikeLegacyID(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "..", "test", "fixtures", "model-key-golden.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Cases map[string]string `json:"cases"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	checked := 0
+	for in := range doc.Cases {
+		if in != strings.TrimSpace(in) || strings.HasPrefix(strings.ToLower(in), "malibu/") {
+			continue
+		}
+		got, want := NormalizeModelKey("malibu/"+in), NormalizeModelKey(in)
+		if strings.HasPrefix(normalizeModelKeyWithoutPublicIDs(in), "pool/") {
+			if strings.HasPrefix(got, "pool/") {
+				t.Errorf("NormalizeModelKey(%q) = %q, must not resolve into pool/", "malibu/"+in, got)
+			}
+			continue
+		}
+		if got != want {
+			t.Errorf("NormalizeModelKey(%q) = %q, want %q (as %q)", "malibu/"+in, got, want, in)
+		}
+		checked++
+	}
+	if checked < 500 {
+		t.Fatalf("too few malibu/ cases checked: %d", checked)
+	}
+}

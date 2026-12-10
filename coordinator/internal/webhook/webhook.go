@@ -57,7 +57,8 @@ var blockedPrefixes = func() []netip.Prefix {
 	for _, p := range []string{
 		"0.0.0.0/8", "100.64.0.0/10", "192.0.0.0/24", "192.0.2.0/24", "198.18.0.0/15",
 		"198.51.100.0/24", "203.0.113.0/24", "240.0.0.0/4",
-		"64:ff9b::/96", "64:ff9b:1::/48", "100::/64", "2001::/32", "2001:db8::/32", "2002::/16", "fec0::/10",
+		"::/96", "::ffff:0:0:0/96", "64:ff9b::/96", "64:ff9b:1::/48", "100::/64", "2001::/23", "2001:db8::/32",
+		"2002::/16", "3fff::/20", "5f00::/16", "fec0::/10",
 	} {
 		out = append(out, netip.MustParsePrefix(p))
 	}
@@ -232,14 +233,13 @@ func errorCategory(err error) string {
 	var netErr net.Error
 	switch {
 	case errors.Is(err, ErrBlockedAddress):
-		return "blocked_address"
+		// Reported like any unreachable host, so the answer cannot tell
+		// an internal name that resolves privately from one that does not
+		// resolve.
+		return "connection_error"
 	case errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()):
 		return "timeout"
 	default:
-		var dnsErr *net.DNSError
-		if errors.As(err, &dnsErr) {
-			return "dns_error"
-		}
 		var certErr *tls.CertificateVerificationError
 		if errors.As(err, &certErr) {
 			return "tls_error"

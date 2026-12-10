@@ -22,7 +22,7 @@ func TestBalanceAlertsGateway(t *testing.T) {
 	var alertCalls []string
 	budgets := map[string]any{}
 	answer := func() (int, string) {
-		return http.StatusOK, `{"threshold_credits":5000000,"enabled":true,"signing_secret":"whsec_x"}`
+		return http.StatusOK, `{"threshold_credits":5000000,"enabled":true,"signing_secret":"whsec_x","webhook_url":"https://hooks.example.com/T0/secret-token","internal_note":"x"}`
 	}
 	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		var body []byte
@@ -72,7 +72,7 @@ func TestBalanceAlertsGateway(t *testing.T) {
 	if got := alertCalls[0]; got != "PUT /internal/prepaid/balance-alerts "+put {
 		t.Fatalf("forwarded %q", got)
 	}
-	if rec := do(http.MethodGet, "/v1/balance/alerts", ownerKey, ""); rec.Code != http.StatusOK {
+	if rec := do(http.MethodGet, "/v1/balance/alerts", ownerKey, ""); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "secret-token") || strings.Contains(rec.Body.String(), "internal_note") {
 		t.Fatalf("get %d %s", rec.Code, rec.Body)
 	}
 	before := calls()
@@ -121,7 +121,11 @@ func TestBalanceAlertsGateway(t *testing.T) {
 	if calls() != before {
 		t.Fatal("a locked key reached the coordinator")
 	}
-	if rec := do(http.MethodGet, "/v1/balance/alerts", agentKey, ""); rec.Code != http.StatusOK {
+	answer = func() (int, string) {
+		return http.StatusOK, `{"threshold_credits":5000000,"enabled":true,"webhook_url":"https://hooks.example.com/T0/secret-token"}`
+	}
+	if rec := do(http.MethodGet, "/v1/balance/alerts", agentKey, ""); rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), "secret-token") ||
+		!strings.Contains(rec.Body.String(), `"webhook_url":"https://hooks.example.com/…"`) {
 		t.Fatalf("locked key read %d %s", rec.Code, rec.Body)
 	}
 	if rec := do(http.MethodDelete, "/v1/balance/alerts", ownerKey, ""); rec.Code != http.StatusMethodNotAllowed {

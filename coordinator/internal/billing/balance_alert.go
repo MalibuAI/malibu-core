@@ -10,11 +10,11 @@ import (
 
 // SPEC-052-R007 low-balance alerts. One row per account keeps its threshold,
 // webhook and delivery state. An alert is armed while the balance is at or
-// above the threshold; the first sweep that finds it below claims it
-// (armed 1 -> 0 in one conditional UPDATE, so it is sent once per crossing),
-// and it re-arms only when the balance is back at or above the threshold or
-// the configuration changes. A failed delivery re-arms with a backoff until
-// MaxBalanceAlertAttempts.
+// above the threshold. The first sweep that finds it below claims an attempt
+// in one conditional UPDATE that counts the attempt before it is made, so a
+// crash mid-delivery becomes a retry rather than a lost alert. A delivered
+// alert disarms until the balance is back at or above the threshold or the
+// configuration changes; attempts stop at MaxBalanceAlertAttempts.
 const balanceAlertSchema = `
 CREATE TABLE IF NOT EXISTS prepaid_balance_alerts (
     account_id TEXT PRIMARY KEY,
@@ -29,9 +29,11 @@ CREATE TABLE IF NOT EXISTS prepaid_balance_alerts (
     last_result TEXT NOT NULL DEFAULT '',
     last_test_unix_ns INTEGER NOT NULL DEFAULT 0,
     crossing_unix_ns INTEGER NOT NULL DEFAULT 0,
+    last_checked_unix_ns INTEGER NOT NULL DEFAULT 0,
+    config_version INTEGER NOT NULL DEFAULT 0,
     updated_at_utc TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_prepaid_balance_alerts_enabled ON prepaid_balance_alerts(last_attempt_unix_ns) WHERE enabled = 1;
+CREATE INDEX IF NOT EXISTS idx_prepaid_balance_alerts_due ON prepaid_balance_alerts(last_checked_unix_ns) WHERE enabled = 1;
 `
 
 // MaxBalanceAlertAttempts bounds deliveries of one crossing.
@@ -50,6 +52,11 @@ type BalanceAlert struct {
 	LastAttempt      time.Time
 	LastResult       string
 	Configured       bool
+	// ConfigVersion changes on every save. A claim and its outcome apply only
+	// to the version they were made for, so a save during a delivery is
+	// never overwritten by it.
+	ConfigVersion int64
+	lastAttemptNs int64
 }
 
 func (s *Store) ensureBalanceAlertTables(ctx context.Context) error {
@@ -66,17 +73,18 @@ func unixNsTime(ns int64) time.Time {
 	return time.Unix(0, ns).UTC()
 }
 
-const balanceAlertColumns = `account_id, threshold_credits, COALESCE(webhook_url, ''), COALESCE(signing_secret, ''), enabled, armed, failures, last_sent_unix_ns, last_attempt_unix_ns, last_result`
+const balanceAlertColumns = `account_id, threshold_credits, COALESCE(webhook_url, ''), COALESCE(signing_secret, ''), enabled, armed, failures, last_sent_unix_ns, last_attempt_unix_ns, last_result, config_version`
 
 func scanBalanceAlert(row interface{ Scan(...any) error }) (BalanceAlert, error) {
 	var a BalanceAlert
 	var enabled, armed int
 	var sent, attempt int64
-	if err := row.Scan(&a.AccountID, &a.ThresholdCredits, &a.WebhookURL, &a.SigningSecret, &enabled, &armed, &a.Failures, &sent, &attempt, &a.LastResult); err != nil {
+	if err := row.Scan(&a.AccountID, &a.ThresholdCredits, &a.WebhookURL, &a.SigningSecret, &enabled, &armed, &a.Failures, &sent, &attempt, &a.LastResult, &a.ConfigVersion); err != nil {
 		return BalanceAlert{}, err
 	}
 	a.Enabled, a.Armed, a.Configured = enabled == 1, armed == 1, true
 	a.LastSent, a.LastAttempt = unixNsTime(sent), unixNsTime(attempt)
+	a.lastAttemptNs = attempt
 	return a, nil
 }
 
@@ -89,53 +97,68 @@ func (s *Store) BalanceAlertFor(ctx context.Context, accountID string) (BalanceA
 	return a, err
 }
 
-// SetBalanceAlert stores the configuration. newSecret replaces the signing
-// secret when non-empty. Any change re-arms the alert and clears failures.
-func (s *Store) SetBalanceAlert(ctx context.Context, accountID string, thresholdCredits int64, webhookURL string, enabled bool, newSecret string, now time.Time) (BalanceAlert, error) {
-	if thresholdCredits < 0 {
-		return BalanceAlert{}, ErrPrepaidInvalid
-	}
-	var urlArg any
-	if webhookURL != "" {
-		urlArg = webhookURL
-	}
-	var secretArg any
-	if newSecret != "" {
-		secretArg = newSecret
+// SetBalanceAlert stores the configuration in one transaction. The signing
+// secret belongs to the webhook URL: it is cleared with the URL, and a new one
+// is made by newSecret when a URL is first set, when it changes, or on
+// rotate. The new secret is returned, otherwise "". Any save re-arms the
+// alert, clears failures and bumps the config version.
+func (s *Store) SetBalanceAlert(ctx context.Context, accountID string, thresholdCredits int64, webhookURL string, enabled, rotate bool, newSecret func() (string, error), now time.Time) (BalanceAlert, string, error) {
+	if thresholdCredits < 0 || (enabled && webhookURL == "") {
+		return BalanceAlert{}, "", ErrPrepaidInvalid
 	}
 	enabledInt := 0
 	if enabled {
 		enabledInt = 1
 	}
 	var out BalanceAlert
+	var made string
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		var curURL, curSecret string
+		err := conn.QueryRowContext(ctx, `SELECT COALESCE(webhook_url, ''), COALESCE(signing_secret, '') FROM prepaid_balance_alerts WHERE account_id = ?`, accountID).Scan(&curURL, &curSecret)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		var urlArg, secretArg any
+		made = ""
+		if webhookURL != "" {
+			urlArg, secretArg = webhookURL, curSecret
+			if curSecret == "" || curURL != webhookURL || rotate {
+				if made, err = newSecret(); err != nil {
+					return err
+				}
+				secretArg = made
+			}
+		}
 		if _, err := conn.ExecContext(ctx, `
-INSERT INTO prepaid_balance_alerts (account_id, threshold_credits, webhook_url, signing_secret, enabled, armed, failures, updated_at_utc)
-VALUES (?, ?, ?, ?, ?, 1, 0, ?)
+INSERT INTO prepaid_balance_alerts (account_id, threshold_credits, webhook_url, signing_secret, enabled, armed, failures, config_version, updated_at_utc)
+VALUES (?, ?, ?, ?, ?, 1, 0, 1, ?)
 ON CONFLICT(account_id) DO UPDATE SET
     threshold_credits = excluded.threshold_credits,
     webhook_url = excluded.webhook_url,
-    signing_secret = COALESCE(excluded.signing_secret, prepaid_balance_alerts.signing_secret),
+    signing_secret = excluded.signing_secret,
     enabled = excluded.enabled,
     armed = 1,
     failures = 0,
+    config_version = prepaid_balance_alerts.config_version + 1,
     updated_at_utc = excluded.updated_at_utc`,
 			accountID, thresholdCredits, urlArg, secretArg, enabledInt, now.UTC().Format(time.RFC3339Nano)); err != nil {
 			return err
 		}
-		var err error
 		out, err = scanBalanceAlert(conn.QueryRowContext(ctx, `SELECT `+balanceAlertColumns+` FROM prepaid_balance_alerts WHERE account_id = ?`, accountID))
 		return err
 	})
-	return out, err
+	if err != nil {
+		return BalanceAlert{}, "", err
+	}
+	return out, made, nil
 }
 
 // EnabledBalanceAlerts lists enabled alerts with a webhook, least recently
-// attempted first.
+// checked first, so every alert is reached however many there are.
 func (s *Store) EnabledBalanceAlerts(ctx context.Context, limit int) ([]BalanceAlert, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT `+balanceAlertColumns+` FROM prepaid_balance_alerts
 WHERE enabled = 1 AND webhook_url IS NOT NULL AND signing_secret IS NOT NULL AND threshold_credits > 0
-ORDER BY last_attempt_unix_ns, account_id LIMIT ?`, limit)
+ORDER BY last_checked_unix_ns, account_id LIMIT ?`, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -151,15 +174,20 @@ ORDER BY last_attempt_unix_ns, account_id LIMIT ?`, limit)
 	return out, rows.Err()
 }
 
-// ClaimBalanceAlert disarms an armed, enabled alert for one delivery and
-// reports whether this caller won it, with the time the crossing was first
-// claimed: retries of one crossing share it, so receivers can deduplicate.
-func (s *Store) ClaimBalanceAlert(ctx context.Context, accountID string, now time.Time) (bool, time.Time, error) {
+// ClaimBalanceAlert claims one delivery attempt of the alert a, as the caller
+// read it, and reports whether this caller won it, with the time the crossing
+// was first claimed: retries of one crossing share it, so receivers can
+// deduplicate. The attempt is counted now; the last allowed attempt disarms.
+// A save, or another claim, since a was read makes the caller lose.
+func (s *Store) ClaimBalanceAlert(ctx context.Context, a BalanceAlert, now time.Time) (bool, time.Time, error) {
 	var crossing int64
-	err := s.db.QueryRowContext(ctx, `UPDATE prepaid_balance_alerts SET armed = 0, last_attempt_unix_ns = ?,
+	err := s.db.QueryRowContext(ctx, `UPDATE prepaid_balance_alerts SET
+    failures = failures + 1,
+    armed = CASE WHEN failures + 1 < ? THEN 1 ELSE 0 END,
+    last_attempt_unix_ns = ?,
     crossing_unix_ns = CASE WHEN failures = 0 THEN ? ELSE crossing_unix_ns END
-WHERE account_id = ? AND armed = 1 AND enabled = 1
-RETURNING crossing_unix_ns`, now.UnixNano(), now.UnixNano(), accountID).Scan(&crossing)
+WHERE account_id = ? AND armed = 1 AND enabled = 1 AND config_version = ? AND last_attempt_unix_ns = ?
+RETURNING crossing_unix_ns`, MaxBalanceAlertAttempts, now.UnixNano(), now.UnixNano(), a.AccountID, a.ConfigVersion, a.lastAttemptNs).Scan(&crossing)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, time.Time{}, nil
 	}
@@ -169,17 +197,25 @@ RETURNING crossing_unix_ns`, now.UnixNano(), now.UnixNano(), accountID).Scan(&cr
 	return true, unixNsTime(crossing), nil
 }
 
-// RecordBalanceAlertDelivery stores a claimed delivery's outcome. A failure
-// re-arms the alert for a retry until MaxBalanceAlertAttempts.
-func (s *Store) RecordBalanceAlertDelivery(ctx context.Context, accountID string, delivered bool, result string, now time.Time) error {
+// RecordBalanceAlertDelivery stores the outcome of the delivery claimed at
+// claimedAt for configuration version. Delivery disarms the alert and clears
+// failures; a failure was already counted by the claim. An outcome for a
+// configuration saved over since, or for an older claim, is dropped.
+func (s *Store) RecordBalanceAlertDelivery(ctx context.Context, accountID string, version int64, claimedAt time.Time, delivered bool, result string) error {
 	if delivered {
-		_, err := s.db.ExecContext(ctx, `UPDATE prepaid_balance_alerts SET failures = 0, last_sent_unix_ns = ?, last_result = ? WHERE account_id = ?`,
-			now.UnixNano(), result, accountID)
+		_, err := s.db.ExecContext(ctx, `UPDATE prepaid_balance_alerts SET armed = 0, failures = 0, last_sent_unix_ns = ?, last_result = ?
+WHERE account_id = ? AND config_version = ? AND last_attempt_unix_ns = ?`,
+			claimedAt.UnixNano(), result, accountID, version, claimedAt.UnixNano())
 		return err
 	}
-	_, err := s.db.ExecContext(ctx, `UPDATE prepaid_balance_alerts SET failures = failures + 1, last_result = ?,
-    armed = CASE WHEN failures + 1 < ? AND enabled = 1 THEN 1 ELSE 0 END
-WHERE account_id = ?`, result, MaxBalanceAlertAttempts, accountID)
+	_, err := s.db.ExecContext(ctx, `UPDATE prepaid_balance_alerts SET last_result = ?
+WHERE account_id = ? AND config_version = ? AND last_attempt_unix_ns = ?`, result, accountID, version, claimedAt.UnixNano())
+	return err
+}
+
+// TouchBalanceAlertCheck records that the sweep looked at the alert.
+func (s *Store) TouchBalanceAlertCheck(ctx context.Context, accountID string, now time.Time) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE prepaid_balance_alerts SET last_checked_unix_ns = ? WHERE account_id = ?`, now.UnixNano(), accountID)
 	return err
 }
 

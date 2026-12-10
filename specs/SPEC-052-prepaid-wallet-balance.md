@@ -189,40 +189,61 @@ at most 10^15) and an HTTPS webhook. `GET /v1/balance/alerts` returns it
 `last_result`, `last_sent_at`, `last_attempt_at`). `PUT /v1/balance/alerts`
 replaces it with `{"threshold_credits": integer, "webhook_url": string or null,
 "enabled": bool, "rotate_secret": bool (optional)}`; enabling needs a webhook
-and a positive threshold. The coordinator makes a signing secret when a webhook
-is first saved or on `rotate_secret`, and returns it once, in that answer only.
-`POST /v1/balance/alerts/test` sends one `balance.test` event to the saved
-webhook, at most once a minute (429 `alert_test_rate_limited`), and answers only
-`{delivered, status, result}`, never the receiver's body or headers. A key with
-a budget that SPEC-052-R006 locks may read the alert but not change or test it
-(403 `key_budget_locked`). The gateway relays the coordinator's refusals only as
-`invalid_request_body`, `invalid_threshold`, `invalid_webhook_url` (400),
-`webhook_not_configured` (409), `alert_test_rate_limited` (429) and otherwise
-503 `balance_alerts_unavailable`.
+and a positive threshold. The signing secret belongs to the webhook URL: the
+coordinator makes a new one when a URL is first saved, when the URL changes,
+or on `rotate_secret`, returns it once as `signing_secret` in that answer only,
+and clears it with the URL. `POST /v1/balance/alerts/test` sends one
+`balance.test` event to the saved webhook, at most once a minute (429
+`alert_test_rate_limited`), and answers only `{delivered, status, result}`,
+never the receiver's body or headers.
 
-The coordinator sweeps enabled alerts each minute. An alert is armed while the
-available balance (USDC and promo) is at or above its threshold. The first sweep
-that finds an armed alert below its threshold claims it, in one conditional
-write, and sends one `balance.low` event; it is not sent again until the
-balance is back at or above the threshold, and never within an hour of the
-last one. A failed delivery is retried with backoff (1, 4, 16, 60 minutes)
-under the same event `id`, at most 5 attempts per crossing. Saving the
-configuration re-arms the alert.
+A key with a budget that SPEC-052-R006 locks may read the alert, with
+`webhook_url` reduced to its scheme and host, but not change or test it (403
+`key_budget_locked`). The gateway relays only the fields above from the
+coordinator, and its refusals only as `invalid_request_body`,
+`invalid_threshold`, `invalid_webhook_url` (400), `webhook_not_configured`
+(409), `alert_test_rate_limited` (429) and otherwise 503
+`balance_alerts_unavailable`; it adds its own `request_too_large` (413, bodies
+over 4 KiB), `method_not_allowed`, `key_budget_locked` and authentication
+refusals. The coordinator MUST be deployed before the gateway routes.
+
+The coordinator sweeps enabled alerts each minute, least recently checked
+first, up to 200 a minute, so every alert is checked at least every
+ceil(N/200) minutes. An alert is armed while the available balance (USDC and
+promo) is at or above its threshold. A sweep that finds an armed alert below
+its threshold claims an attempt in one conditional write, which counts the
+attempt before it is made, and sends one `balance.low` event. A delivered
+alert is not sent again until the balance is back at or above the threshold,
+and never within an hour of the last one. A failed or interrupted delivery is
+retried with backoff (1, 4, 16, 60 minutes) under the same event `id`, at most
+5 attempts per crossing. A save re-arms the alert, and an attempt or outcome
+from before a save does not apply to it. Delivery is at least once: receivers
+SHOULD deduplicate on `id`.
 
 Each event is a JSON POST with `Malibu-Event`, `Malibu-Delivery` (the event
 `id`) and `Malibu-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256 of
-"<t>.<body>" with the signing secret>`. The body carries `id`, `type`,
-`created_at`, `account_id`, `available_credits`, `available_usdc`,
-`threshold_credits` and `threshold_usdc`.
+"<t>.<body>">`, keyed with the whole signing secret string (including
+`whsec_`) as UTF-8 bytes. `t` is the attempt time; receivers SHOULD reject a
+`t` more than 5 minutes from their clock. A rotation takes effect at once, so
+a retry after a rotation is signed with the new secret. The body carries `id`,
+`type`, `created_at` (when the crossing was first claimed, the same on every
+retry), `account_id`, `available_credits`, `available_usdc` (read at each
+attempt), `threshold_credits` and `threshold_usdc`. Fields MAY be added;
+receivers MUST ignore fields they do not know. `last_result` and the test
+`result` are one of `http_<status>`, `timeout`, `tls_error`,
+`connection_error` (including any address the coordinator refuses to reach,
+reported the same way so the answer reveals nothing about internal names) or
+`invalid_url`.
 
 A webhook URL MUST be `https://` on port 443 with a public host name or public
 IP, no credentials and no fragment, and is checked when saved. The coordinator
 MUST refuse to connect to any address that is not public unicast (loopback,
-private, link-local and metadata, shared, reserved, multicast, and IPv6
-prefixes that embed or tunnel to IPv4), checked at connect time for every
-address dialed, so a host that resolves or rebinds to a private address is
-not reached. It MUST NOT use a proxy or follow redirects, MUST bound each
-delivery to 5 seconds, and MUST NOT return the receiver's answer.
+private, link-local and metadata, shared, reserved, documentation, multicast,
+and IPv6 prefixes that embed or tunnel to IPv4), checked at connect time for
+every address dialed, so a host that resolves or rebinds to a private address
+is not reached. It MUST NOT use a proxy or follow redirects, MUST bound each
+delivery to 5 seconds, and MUST NOT return the receiver's answer. Signing
+secrets are stored in the billing database, which is handled as secret.
 
 ## 4. Implementation, tests, and journeys
 

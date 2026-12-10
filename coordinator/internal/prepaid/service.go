@@ -198,7 +198,12 @@ func New(cfg Config, store Store) *Service {
 // ends.
 func (s *Service) Run(ctx context.Context) {
 	if store, ok := s.store.(BalanceAlertStore); ok {
-		go s.runBalanceAlerts(ctx, store)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			s.runBalanceAlerts(ctx, store)
+		}()
+		defer func() { <-done }()
 	}
 	t := time.NewTicker(chargeInterval)
 	defer t.Stop()

@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -22,6 +23,7 @@ func TestPublicAddr(t *testing.T) {
 		"169.254.169.254": false, "100.64.0.1": false, "0.0.0.0": false, "255.255.255.255": false,
 		"::1": false, "fd00::1": false, "fe80::1": false, "::ffff:127.0.0.1": false, "::ffff:10.0.0.1": false,
 		"64:ff9b::a00:1": false, "2002:a00:1::": false, "2001:0:a00:1::": false, "198.18.0.1": false, "224.0.0.1": false,
+		"::7f00:1": false, "::ffff:0:7f00:1": false, "3fff::1": false, "5f00::1": false, "2001:100::1": false,
 	} {
 		if got := PublicAddr(netip.MustParseAddr(addr)); got != want {
 			t.Errorf("PublicAddr(%s)=%v want %v", addr, got, want)
@@ -51,7 +53,9 @@ func TestValidateURL(t *testing.T) {
 func TestClientSignsAndRefusesPrivateAddresses(t *testing.T) {
 	var gotSig, gotEvent string
 	var gotBody []byte
+	var srvHits atomic.Int32
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srvHits.Add(1)
 		gotSig, gotEvent = r.Header.Get(SignatureHeader), r.Header.Get(EventHeader)
 		gotBody, _ = io.ReadAll(r.Body)
 		w.WriteHeader(http.StatusNoContent)
@@ -68,7 +72,7 @@ func TestClientSignsAndRefusesPrivateAddresses(t *testing.T) {
 	tr := srv.Client().Transport.(*http.Transport).Clone()
 	blocked := NewClient(Options{TLSConfig: tr.TLSClientConfig})
 	blocked.http.Transport.(*http.Transport).DialContext = wrapDial(blocked.http.Transport.(*http.Transport).DialContext, srv.Listener.Addr().String())
-	if res := blocked.Post(context.Background(), url+"/hook", "whsec_x", "balance.test", "d1", body, now); res.Delivered || res.Err != "blocked_address" {
+	if res := blocked.Post(context.Background(), url+"/hook", "whsec_x", "balance.test", "d1", body, now); res.Delivered || res.Err != "connection_error" || srvHits.Load() != 0 {
 		t.Fatalf("loopback delivery: %+v", res)
 	}
 

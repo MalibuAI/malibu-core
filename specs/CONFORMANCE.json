@@ -16936,7 +16936,9 @@
         "coordinator/internal/prepaid/balance_alerts.go:sweepBalanceAlerts",
         "coordinator/internal/prepaid/balance_alerts.go:checkBalanceAlert",
         "gateway/internal/router/balance_alerts.go:handleBalanceAlerts",
-        "gateway/internal/router/balance_alerts.go:callerKeyLocked"
+        "gateway/internal/router/balance_alerts.go:callerKeyLocked",
+        "gateway/internal/router/balance_alerts.go:maskWebhookURL",
+        "gateway/internal/router/prepaid.go:handleBalance"
       ],
       "tests": [
         "coordinator/internal/webhook/webhook_test.go:TestPublicAddr",
@@ -16944,6 +16946,8 @@
         "coordinator/internal/webhook/webhook_test.go:TestClientSignsAndRefusesPrivateAddresses",
         "coordinator/internal/prepaid/balance_alerts_test.go:TestBalanceAlertConfiguration",
         "coordinator/internal/prepaid/balance_alerts_test.go:TestBalanceAlertSweep",
+        "coordinator/internal/prepaid/balance_alerts_test.go:TestBalanceAlertSweepReachesEveryAlert",
+        "coordinator/internal/prepaid/balance_alerts_test.go:TestBalanceAlertClaimSurvivesCrashAndSaves",
         "gateway/internal/router/balance_alerts_test.go:TestBalanceAlertsGateway"
       ],
       "journeys": [],

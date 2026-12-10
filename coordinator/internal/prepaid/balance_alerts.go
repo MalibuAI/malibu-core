@@ -23,11 +23,12 @@ import (
 // BalanceAlertStore is the alert surface of billing.Store.
 type BalanceAlertStore interface {
 	BalanceAlertFor(ctx context.Context, accountID string) (billing.BalanceAlert, error)
-	SetBalanceAlert(ctx context.Context, accountID string, thresholdCredits int64, webhookURL string, enabled bool, newSecret string, now time.Time) (billing.BalanceAlert, error)
+	SetBalanceAlert(ctx context.Context, accountID string, thresholdCredits int64, webhookURL string, enabled, rotate bool, newSecret func() (string, error), now time.Time) (billing.BalanceAlert, string, error)
 	EnabledBalanceAlerts(ctx context.Context, limit int) ([]billing.BalanceAlert, error)
-	ClaimBalanceAlert(ctx context.Context, accountID string, now time.Time) (bool, time.Time, error)
-	RecordBalanceAlertDelivery(ctx context.Context, accountID string, delivered bool, result string, now time.Time) error
+	ClaimBalanceAlert(ctx context.Context, a billing.BalanceAlert, now time.Time) (bool, time.Time, error)
+	RecordBalanceAlertDelivery(ctx context.Context, accountID string, version int64, claimedAt time.Time, delivered bool, result string) error
 	RearmBalanceAlert(ctx context.Context, accountID string) error
+	TouchBalanceAlertCheck(ctx context.Context, accountID string, now time.Time) error
 	ClaimBalanceAlertTest(ctx context.Context, accountID string, minInterval time.Duration, now time.Time) (bool, error)
 }
 
@@ -146,19 +147,7 @@ func (s *Service) putBalanceAlert(w http.ResponseWriter, r *http.Request, accoun
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_threshold", "An enabled alert needs a webhook_url and a positive threshold_credits")
 		return
 	}
-	current, err := store.BalanceAlertFor(r.Context(), accountID)
-	if err != nil {
-		writeError(w, http.StatusServiceUnavailable, "server_error", "balance_alerts_unavailable", "Balance alerts are unavailable; retry shortly")
-		return
-	}
-	newSecret := ""
-	if hookURL != "" && (current.SigningSecret == "" || req.RotateSecret) {
-		if newSecret, err = webhook.NewSecret(); err != nil {
-			writeError(w, http.StatusServiceUnavailable, "server_error", "balance_alerts_unavailable", "Balance alerts are unavailable; retry shortly")
-			return
-		}
-	}
-	a, err := store.SetBalanceAlert(r.Context(), accountID, *req.ThresholdCredits, hookURL, *req.Enabled, newSecret, s.now().UTC())
+	a, newSecret, err := store.SetBalanceAlert(r.Context(), accountID, *req.ThresholdCredits, hookURL, *req.Enabled, req.RotateSecret, webhook.NewSecret, s.now().UTC())
 	if err != nil {
 		s.cfg.Logger.Warn().Err(err).Msg("balance alert not saved")
 		writeError(w, http.StatusServiceUnavailable, "server_error", "balance_alerts_unavailable", "Balance alerts are unavailable; retry shortly")
@@ -187,6 +176,11 @@ func (s *Service) testBalanceAlert(w http.ResponseWriter, r *http.Request, accou
 		writeError(w, http.StatusConflict, "invalid_request_error", "webhook_not_configured", "Save a webhook_url before sending a test alert")
 		return
 	}
+	bal, err := s.store.PrepaidBalanceFor(r.Context(), accountID)
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "server_error", "balance_alerts_unavailable", "Balance alerts are unavailable; retry shortly")
+		return
+	}
 	now := s.now().UTC()
 	claimed, err := store.ClaimBalanceAlertTest(r.Context(), accountID, balanceAlertTestInterval, now)
 	if err != nil {
@@ -198,12 +192,7 @@ func (s *Service) testBalanceAlert(w http.ResponseWriter, r *http.Request, accou
 		writeError(w, http.StatusTooManyRequests, "rate_limit_error", "alert_test_rate_limited", "One test alert a minute; retry shortly")
 		return
 	}
-	bal, err := s.store.PrepaidBalanceFor(r.Context(), accountID)
-	if err != nil {
-		writeError(w, http.StatusServiceUnavailable, "server_error", "balance_alerts_unavailable", "Balance alerts are unavailable; retry shortly")
-		return
-	}
-	res := s.deliverBalanceAlert(r.Context(), a, EventBalanceTest, deliveryID(accountID, EventBalanceTest, now), bal.Available(), now)
+	res := s.deliverBalanceAlert(r.Context(), a, EventBalanceTest, deliveryID(accountID, EventBalanceTest, now), bal.Available(), now, now)
 	writeJSON(w, http.StatusOK, map[string]any{"delivered": res.Delivered, "status": res.Status, "result": res.String()})
 }
 
@@ -212,11 +201,14 @@ func deliveryID(accountID, event string, at time.Time) string {
 	return "evt_" + hex.EncodeToString(sum[:12])
 }
 
-func (s *Service) deliverBalanceAlert(ctx context.Context, a billing.BalanceAlert, event, id string, available int64, now time.Time) webhook.Result {
+// deliverBalanceAlert posts one event. created_at is when the event arose
+// (the crossing, for balance.low), so it is the same on every retry; the
+// signature timestamp is the attempt time.
+func (s *Service) deliverBalanceAlert(ctx context.Context, a billing.BalanceAlert, event, id string, available int64, createdAt, now time.Time) webhook.Result {
 	body, _ := json.Marshal(map[string]any{
 		"id":                id,
 		"type":              event,
-		"created_at":        now.Format(time.RFC3339),
+		"created_at":        createdAt.UTC().Format(time.RFC3339),
 		"account_id":        a.AccountID,
 		"available_credits": available,
 		"available_usdc":    formatUSDC(available),
@@ -285,8 +277,14 @@ func (s *Service) sweepBalanceAlerts(ctx context.Context, store BalanceAlertStor
 }
 
 func (s *Service) checkBalanceAlert(ctx context.Context, store BalanceAlertStore, a billing.BalanceAlert) {
+	if err := store.TouchBalanceAlertCheck(ctx, a.AccountID, s.now().UTC()); err != nil {
+		return
+	}
 	bal, err := s.store.PrepaidBalanceFor(ctx, a.AccountID)
 	if err != nil {
+		if ctx.Err() == nil {
+			s.cfg.Logger.Warn().Err(err).Msg("balance alert balance read failed")
+		}
 		return
 	}
 	available := bal.Available()
@@ -308,16 +306,17 @@ func (s *Service) checkBalanceAlert(ctx context.Context, store BalanceAlertStore
 	if a.Failures == 0 && !a.LastSent.IsZero() && now.Sub(a.LastSent) < balanceAlertCooldown {
 		return
 	}
-	won, crossing, err := store.ClaimBalanceAlert(ctx, a.AccountID, now)
+	won, crossing, err := store.ClaimBalanceAlert(ctx, a, now)
 	if err != nil || !won {
 		return
 	}
-	res := s.deliverBalanceAlert(ctx, a, EventBalanceLow, deliveryID(a.AccountID, EventBalanceLow, crossing), available, now)
-	// Record with a fresh context: the outcome must be stored even when the
-	// sweep budget ran out during the delivery.
-	recordCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	// A claimed delivery runs on its own clock (the client bounds it), not
+	// the sweep budget, so the budget running out never costs an attempt.
+	deliverCtx := context.WithoutCancel(ctx)
+	res := s.deliverBalanceAlert(deliverCtx, a, EventBalanceLow, deliveryID(a.AccountID, EventBalanceLow, crossing), available, crossing, now)
+	recordCtx, cancel := context.WithTimeout(deliverCtx, 5*time.Second)
 	defer cancel()
-	if err := store.RecordBalanceAlertDelivery(recordCtx, a.AccountID, res.Delivered, res.String(), now); err != nil {
+	if err := store.RecordBalanceAlertDelivery(recordCtx, a.AccountID, a.ConfigVersion, now, res.Delivered, res.String()); err != nil {
 		s.cfg.Logger.Warn().Err(err).Msg("balance alert outcome not stored")
 	}
 	if !res.Delivered {

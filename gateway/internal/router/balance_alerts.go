@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 )
 
@@ -15,6 +16,27 @@ import (
 // answer as fixed codes, never its raw error text.
 
 const balanceAlertBodyLimit = 4 << 10
+
+// balanceAlertFields are the only fields relayed from a coordinator 200, per
+// route; anything else the coordinator may add stays internal.
+var balanceAlertFields = map[string][]string{
+	"balance-alerts":      {"threshold_credits", "threshold_usdc", "enabled", "webhook_url", "secret_set", "signing_secret", "last_result", "last_sent_at", "last_attempt_at"},
+	"balance-alerts/test": {"delivered", "status", "result"},
+}
+
+// maskWebhookURL keeps the scheme and host: a webhook URL's path and query
+// often carry a capability token, which a key-budget-locked key must not read.
+func maskWebhookURL(v any) any {
+	s, ok := v.(string)
+	if !ok || s == "" {
+		return v
+	}
+	u, err := url.Parse(s)
+	if err != nil || u.Host == "" {
+		return "https://…"
+	}
+	return u.Scheme + "://" + u.Host + "/…"
+}
 
 func writeBalanceAlertsUnavailable(w http.ResponseWriter) {
 	writeError(w, http.StatusServiceUnavailable, "service_unavailable", "balance_alerts_unavailable", "Balance alerts are unavailable; retry shortly")
@@ -55,8 +77,8 @@ func (s *Server) handleBalanceAlerts(w http.ResponseWriter, r *http.Request, tes
 		}
 		body = raw
 	}
+	locked, err := s.callerKeyLocked(r, validation.AccountID, validation.KeyID)
 	if method != http.MethodGet {
-		locked, err := s.callerKeyLocked(r, validation.AccountID, validation.KeyID)
 		if err != nil {
 			writeBalanceAlertsUnavailable(w)
 			return
@@ -66,6 +88,8 @@ func (s *Server) handleBalanceAlerts(w http.ResponseWriter, r *http.Request, tes
 			return
 		}
 	}
+	// A read that cannot tell whether the key is locked is masked.
+	mask := locked || err != nil
 	status, payload, err := s.callKeyBudgets(r.Context(), method, route, validation.AccountID, requestID(r), body)
 	if err != nil {
 		writeBalanceAlertsUnavailable(w)
@@ -74,10 +98,21 @@ func (s *Server) handleBalanceAlerts(w http.ResponseWriter, r *http.Request, tes
 	setNoStoreHeaders(w.Header())
 	switch code := coordinatorErrorCode(payload); {
 	case status == http.StatusOK:
-		var out map[string]any
-		if json.Unmarshal(payload, &out) != nil {
+		var in map[string]any
+		if json.Unmarshal(payload, &in) != nil {
 			writeBalanceAlertsUnavailable(w)
 			return
+		}
+		out := map[string]any{}
+		for _, k := range balanceAlertFields[route] {
+			if v, ok := in[k]; ok {
+				out[k] = v
+			}
+		}
+		if mask {
+			if v, ok := out["webhook_url"]; ok {
+				out["webhook_url"] = maskWebhookURL(v)
+			}
 		}
 		writeJSON(w, http.StatusOK, out)
 	case status == http.StatusBadRequest && code == "invalid_webhook_url":

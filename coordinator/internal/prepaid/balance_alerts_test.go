@@ -188,6 +188,76 @@ func TestBalanceAlertConfiguration(t *testing.T) {
 	if json.Unmarshal(rec.Body.Bytes(), &rotated) != nil || rotated.Secret == "" || rotated.Secret == saved.Secret {
 		t.Fatalf("rotate: %s", rec.Body)
 	}
+	// The secret belongs to the URL: a new URL gets a new secret, and clearing
+	// the URL clears it.
+	rec = h.call(http.MethodPut, "balance-alerts", "acct", `{"threshold_credits":6000000,"webhook_url":"https://example.org/hook","enabled":true}`)
+	var moved struct {
+		Secret string `json:"signing_secret"`
+	}
+	if json.Unmarshal(rec.Body.Bytes(), &moved) != nil || moved.Secret == "" || moved.Secret == rotated.Secret {
+		t.Fatalf("new URL kept the old secret: %s", rec.Body)
+	}
+	if rec := h.call(http.MethodPut, "balance-alerts", "acct", `{"threshold_credits":6000000,"webhook_url":null,"enabled":false}`); !strings.Contains(rec.Body.String(), `"secret_set":false`) {
+		t.Fatalf("cleared URL kept the secret: %s", rec.Body)
+	}
+}
+
+func fixedSecret() (string, error) { return "whsec_x", nil }
+
+// SPEC-052-R007: an attempt is counted when claimed, so a crash between the
+// claim and its outcome becomes a retry; an outcome for a configuration saved
+// over during the delivery is dropped, and a stale read cannot claim.
+func TestBalanceAlertClaimSurvivesCrashAndSaves(t *testing.T) {
+	h := newAlertHarness(t)
+	ctx := context.Background()
+	if _, _, err := h.store.SetBalanceAlert(ctx, "acct", 5_000_000, "https://example.com/hook", true, false, fixedSecret, h.now); err != nil {
+		t.Fatal(err)
+	}
+	h.setPaid(t, "acct", 1_000_000)
+	read := func() billing.BalanceAlert {
+		a, err := h.store.BalanceAlertFor(ctx, "acct")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return a
+	}
+	a := read()
+	if won, _, err := h.store.ClaimBalanceAlert(ctx, a, h.now); err != nil || !won {
+		t.Fatalf("claim %v %v", won, err)
+	}
+	if won, _, _ := h.store.ClaimBalanceAlert(ctx, a, h.now); won {
+		t.Fatal("a stale read claimed twice")
+	}
+	// The process dies here: no outcome is recorded. After the backoff the
+	// sweep retries.
+	h.now = h.now.Add(2 * time.Minute)
+	h.sweep()
+	if got := h.take(); len(got) != 1 || got[0].Type != EventBalanceLow {
+		t.Fatalf("retry after a crash: %+v", got)
+	}
+
+	// A save during a delivery: the old outcome must not touch the new
+	// configuration.
+	if _, _, err := h.store.SetBalanceAlert(ctx, "acct", 5_000_000, "https://example.com/hook", true, false, fixedSecret, h.now); err != nil {
+		t.Fatal(err)
+	}
+	a = read()
+	claimedAt := h.now.Add(time.Second)
+	if won, _, err := h.store.ClaimBalanceAlert(ctx, a, claimedAt); err != nil || !won {
+		t.Fatalf("claim %v %v", won, err)
+	}
+	if _, _, err := h.store.SetBalanceAlert(ctx, "acct", 5_000_000, "https://example.com/hook", true, false, fixedSecret, h.now); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.store.RecordBalanceAlertDelivery(ctx, "acct", a.ConfigVersion, claimedAt, false, "timeout"); err != nil {
+		t.Fatal(err)
+	}
+	if got := read(); got.Failures != 0 || !got.Armed || got.LastResult == "timeout" {
+		t.Fatalf("old outcome leaked into the new configuration: %+v", got)
+	}
+	if won, _, _ := h.store.ClaimBalanceAlert(ctx, a, h.now.Add(time.Minute)); won {
+		t.Fatal("a read from before the save claimed")
+	}
 }
 
 // SPEC-052-R007: one alert per crossing below the threshold, re-armed when the
@@ -280,5 +350,31 @@ func TestBalanceAlertSweep(t *testing.T) {
 	h.sweep()
 	if got := h.take(); len(got) != 0 {
 		t.Fatalf("disabled alert sent: %+v", got)
+	}
+}
+
+// More enabled alerts than one sweep batch are all reached: the sweep takes
+// the least recently checked first.
+func TestBalanceAlertSweepReachesEveryAlert(t *testing.T) {
+	h := newAlertHarness(t)
+	ctx := context.Background()
+	for i := range balanceAlertSweepBatch + 50 {
+		account := "acct_" + strings.Repeat("a", 3) + string(rune('a'+i/26%26)) + string(rune('a'+i%26)) + strings.Repeat("0", i/676)
+		if _, _, err := h.store.SetBalanceAlert(ctx, account, 1_000_000, "https://example.com/hook", true, false, fixedSecret, h.now); err != nil {
+			t.Fatal(err)
+		}
+		h.setPaid(t, account, 10_000_000)
+	}
+	if _, _, err := h.store.SetBalanceAlert(ctx, "acct_zzz_last", 1_000_000, "https://example.com/hook", true, false, fixedSecret, h.now); err != nil {
+		t.Fatal(err)
+	}
+	h.sweep()
+	if got := h.take(); len(got) != 0 {
+		t.Fatalf("first batch alerted: %+v", got)
+	}
+	h.now = h.now.Add(time.Minute)
+	h.sweep()
+	if got := h.take(); len(got) != 1 || got[0].AccountID != "acct_zzz_last" {
+		t.Fatalf("second sweep: %+v", got)
 	}
 }

@@ -327,6 +327,14 @@ func (s *Server) handleAPIKeys(w http.ResponseWriter, r *http.Request) {
 	// key's budget, so a key with a budget is not rotated.
 	unlock := lockKeyManagement(validation.AccountID)
 	defer unlock()
+	// A revoke may have landed while this request waited for the lock.
+	if keys, err := s.store.ListAPIKeys(r.Context(), validation.AccountID); err != nil {
+		writeError(w, http.StatusInternalServerError, "server_error", "api_keys_unavailable", "Could not list API keys")
+		return
+	} else if !accountHasActiveKey(keys, validation.KeyID) {
+		writeError(w, http.StatusForbidden, "permission_error", "api_key_revoked", "API key revoked")
+		return
+	}
 	if blocked, err := s.keyRotationBlocked(r.Context(), validation.AccountID, validation.KeyID, requestID(r)); err != nil {
 		writeKeyBudgetsUnavailable(w)
 		return

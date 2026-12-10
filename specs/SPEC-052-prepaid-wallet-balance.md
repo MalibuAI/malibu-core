@@ -166,8 +166,13 @@ lift its own limit, change another key's, or revoke another key
 (`POST /auth/api-keys/{key_id}/revoke` answers the same 403; a key may always
 revoke itself). An account whose active keys all have budgets, such as a
 prepaid account with its one key, manages them with any of them, so its
-balance is never stranded. The gateway serializes, per account, each budget
-change, rotation and revocation of another key from its check to its write.
+balance is never stranded. Revoking another key answers 503
+`key_budgets_unavailable` when the coordinator cannot say whether the caller is
+locked. The gateway serializes, per account, each budget change, rotation and
+revocation of another key from its check to its write. That serialization is
+in-process and relies on SPEC-006's single gateway instance: a multi-replica
+gateway MUST replace it with a shared per-account lock, or have the
+coordinator check and write in one transaction, before it scales out.
 `POST /auth/api-keys` refuses to rotate a key with a budget with 409
 `key_budget_rotation_blocked`, and with 503 `key_budgets_unavailable` when the
 coordinator cannot say whether it has one; a coordinator without the

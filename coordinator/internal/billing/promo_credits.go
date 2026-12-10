@@ -34,7 +34,7 @@ BEFORE DELETE ON promo_credit_events BEGIN SELECT RAISE(ABORT, 'promo_credit_eve
 CREATE TABLE IF NOT EXISTS promo_credit_holds (
     account_id TEXT NOT NULL,
     request_id TEXT NOT NULL,
-    source_type TEXT NOT NULL CHECK(source_type IN ('fleet','routed')),
+    source_type TEXT NOT NULL CHECK(source_type IN ('fleet','routed','media')),
     bound_credits INTEGER NOT NULL CHECK(bound_credits >= 0),
     status TEXT NOT NULL CHECK(status IN ('active','closed','charged')),
     charged_credits INTEGER NOT NULL DEFAULT 0 CHECK(charged_credits >= 0),
@@ -47,7 +47,7 @@ CREATE TABLE IF NOT EXISTS promo_credit_charges (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     account_id TEXT NOT NULL,
     request_id TEXT NOT NULL,
-    source_type TEXT NOT NULL CHECK(source_type IN ('fleet','routed')),
+    source_type TEXT NOT NULL CHECK(source_type IN ('fleet','routed','media')),
     gross_credits INTEGER NOT NULL CHECK(gross_credits >= 0),
     promo_credits INTEGER NOT NULL CHECK(promo_credits >= 0),
     usdc_credits INTEGER NOT NULL CHECK(usdc_credits >= 0),

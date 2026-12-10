@@ -1,8 +1,8 @@
 {
   "id": "billing-settlement",
-  "name": "Prepaid Balance, Fleet/Routed Split Holds, Direct Deposits, Verified Loopback Settlement & Affiliate Commission Conservation",
-  "spec_version": "1.7.8",
-  "description": "Models prepaid Base USDC confirmation (x402 EIP-3009 and direct ERC-20 deposit intents) and dual-RPC Tron TRC-20 USDT watch-only BIP-44 deposits (address assignment, first credit, and repeat top-ups), isolated promo credits spent strictly before paid credits across independent fleet and routed hold dimensions (with dispatch-time frozen prompt_cache_hit_rate_per_mtok and bounded cached_prompt_tokens discount settlement capped by conservative uncached bound_credits), coordinator-verified NVIDIA llamacpp_loopback settlement gated on confirmed funding and bound Ed25519 receipts, affiliate commission accrual/maturation/conversion strictly gated on paid credit spend, and strict conservation invariants. The gateway-side SPEC-006-R031 instant_funded allowance marker is an admission hint written only from coordinator balance answers that show spendable credit; it moves no credit and is outside this ledger model. SPEC-052-R006 per-key budgets are an admission guard outside this ledger model: after a fleet or routed prepaid hold is written (or a retry adds to one), the coordinator recomputes the request's cost, updates the calling key's running spend, and rolls the whole transaction back if the key is past its budget, so a refused request writes no hold and moves no credit; charges only update the key's spend. SPEC-052-R006 gateway proxy: GET /v1/keys and PATCH /v1/keys/{key_id} reach the coordinator key-budget routes only for an active key of the bearer's own account, refuse any change from a budgeted key except the sole active key of a key-only (prepaid or instant-signup) account, which manages its own budget so its balance is never stranded, serialize each change per account from check to write, forward only the documented body shapes, and never write a hold, charge or balance; budget enforcement stays coordinator-authoritative at admission. SPEC-052-R007 low-balance alerts: prepaid_balance_alerts holds one alert per account; GET/PUT /internal/prepaid/balance-alerts and POST /internal/prepaid/balance-alerts/test (proxied by the gateway's /v1/balance/alerts routes, which refuse changes from a key-budget-locked key) read and write only that table, and the minute sweep only reads balances, so alerts never write a hold, charge or balance. Each delivery attempt is claimed by one conditional write that counts it first, a delivered alert stays disarmed until the balance recovers, and a save fences off older attempts; deliveries are signed, SSRF-checked at dial time and bounded. Gateway settlement journals are per gateway instance (blue/green): a stopped peer instance's journal is re-driven only while holding that instance's exclusive lock, so a re-drive never races the live settle it would duplicate, and the seals an adopter writes go to adopter-tagged segments; every re-drive remains an idempotent replay keyed by (account_id, request_id, effect). A routed_close record also carries the admit response's prompt-cache-hit rate (optional field, always written by new records, also when 0; record version unchanged). The inline close sends cached_prompt_tokens only when that rate is nonzero; the re-drive does the same for a recorded rate, and a record without the field (written before it existed) re-drives with its recorded cached count, as before. An omitted count is priced at the prompt rate, as the coordinator does for a zero hit rate. Seal, quarantine and replay semantics are unchanged.",
+  "name": "Prepaid Balance, Fleet/Routed/Media Split Holds, Direct Deposits, Verified Loopback Settlement & Affiliate Commission Conservation",
+  "spec_version": "1.8.1",
+  "description": "Models prepaid Base USDC confirmation (x402 EIP-3009 and direct ERC-20 deposit intents) and dual-RPC Tron TRC-20 USDT watch-only BIP-44 deposits (address assignment, first credit, and repeat top-ups), isolated promo credits spent strictly before paid credits across independent fleet and routed hold dimensions (with dispatch-time frozen prompt_cache_hit_rate_per_mtok and bounded cached_prompt_tokens discount settlement capped by conservative uncached bound_credits), coordinator-verified NVIDIA llamacpp_loopback settlement gated on confirmed funding and bound Ed25519 receipts, affiliate commission accrual/maturation/conversion strictly gated on paid credit spend, and strict conservation invariants. The gateway-side SPEC-006-R031 instant_funded allowance marker is an admission hint written only from coordinator balance answers that show spendable credit; it moves no credit and is outside this ledger model. SPEC-052-R006 per-key budgets are an admission guard outside this ledger model: after a fleet or routed prepaid hold is written (or a retry adds to one), the coordinator recomputes the request's cost, updates the calling key's running spend, and rolls the whole transaction back if the key is past its budget, so a refused request writes no hold and moves no credit; charges only update the key's spend. SPEC-052-R006 gateway proxy: GET /v1/keys and PATCH /v1/keys/{key_id} reach the coordinator key-budget routes only for an active key of the bearer's own account, refuse any change from a budgeted key except the sole active key of a key-only (prepaid or instant-signup) account, which manages its own budget so its balance is never stranded, serialize each change per account from check to write, forward only the documented body shapes, and never write a hold, charge or balance; budget enforcement stays coordinator-authoritative at admission. SPEC-052-R007 low-balance alerts: prepaid_balance_alerts holds one alert per account; GET/PUT /internal/prepaid/balance-alerts and POST /internal/prepaid/balance-alerts/test (proxied by the gateway's /v1/balance/alerts routes, which refuse changes from a key-budget-locked key) read and write only that table, and the minute sweep only reads balances, so alerts never write a hold, charge or balance. Each delivery attempt is claimed by one conditional write that counts it first, a delivered alert stays disarmed until the balance recovers, and a save fences off older attempts; deliveries are signed, SSRF-checked at dial time and bounded. Gateway settlement journals are per gateway instance (blue/green): a stopped peer instance's journal is re-driven only while holding that instance's exclusive lock, so a re-drive never races the live settle it would duplicate, and the seals an adopter writes go to adopter-tagged segments; every re-drive remains an idempotent replay keyed by (account_id, request_id, effect). A routed_close record also carries the admit response's prompt-cache-hit rate (optional field, always written by new records, also when 0; record version unchanged). The inline close sends cached_prompt_tokens only when that rate is nonzero; the re-drive does the same for a recorded rate, and a record without the field (written before it existed) re-drives with its recorded cached count, as before. An omitted count is priced at the prompt rate, as the coordinator does for a zero hit rate. Seal, quarantine and replay semantics are unchanged. SPEC-005 §2.1e media generation holds (media_holds / append-only media_billing_charges) are a third independent hold dimension priced per image or per second from billing.media_rate_card: admission holds the worst case (requested units x frozen unit price) promo-first against the same joint prepaid, promo and allowance balance, a succeeded job is charged its delivered units capped at the hold, and a failed, cancelled or timed-out job (including the stale-hold reaper) is refunded: the whole hold is released and nothing is spent. The code accrues no affiliate commission on media spend; this model's AccrueAffiliateCommission guard reads total paid spend and does not tell media spend apart, so that rule is proven by tests, not by this model. The model runs one media job per account at a time; concurrent media jobs are covered by the SQL joint balance reads under BEGIN IMMEDIATE and by TestMediaBillingConcurrentAdmissionsNeverOverHold.",
   "db_state_mapping": {
     "payment_status": "billing.sqlite:prepaid_payments.status (none | pending | credited | expired; includes idempotent Base USDC and Tron TRC-20 tx credits)",
     "deposit_intent_status": "billing.sqlite:prepaid_deposit_intents.status (none | open | claimed | expired)",
@@ -12,14 +12,17 @@
     "paid_units": "billing.sqlite:prepaid_balances.paid_credits (normalized paid credit units across Base USDC and Tron TRC-20 USDT)",
     "fleet_usdc_held": "prepaid_holds active/closed held USDC units (source_type='fleet')",
     "routed_usdc_held": "routed_holds active held USDC units (source_type='routed')",
-    "spent_units": "billing.sqlite:prepaid_balances.spent_credits + routed USDC charges (paid Base USDC spend only)",
+    "spent_units": "billing.sqlite:prepaid_balances.spent_credits + routed and media USDC charges (paid Base USDC spend only)",
     "promo_granted": "billing.sqlite:promo_credit_balances.granted_credits (normalized promo units)",
     "fleet_promo_held": "promo_credit_holds active/closed held promo units (source_type='fleet')",
     "routed_promo_held": "promo_credit_holds active held promo units (source_type='routed')",
     "promo_spent": "billing.sqlite:promo_credit_balances.spent_credits (normalized promo units)",
     "affiliate_status": "billing.sqlite:affiliate_ledger.status (none | pending | available | converted | void)",
     "self_referral_detected": "billing.sqlite:affiliate_attributions.blocked_reason != '' via account_wallet_links or account_payout_wallets",
-    "loopback_receipt_state": "billing.sqlite:ledger_request_credits + settlement_attempt_outputs for llamacpp_loopback (none | quarantined | verified_nvidia)"
+    "loopback_receipt_state": "billing.sqlite:ledger_request_credits + settlement_attempt_outputs for llamacpp_loopback (none | quarantined | verified_nvidia)",
+    "media_hold_status": "billing.sqlite:media_holds.status / promo_credit_holds(source_type='media').status (none | active | settled; settled = closed with a media_billing_charges row, charged or refunded)",
+    "media_usdc_held": "media_holds active held USDC units (bound_credits minus the media promo hold)",
+    "media_promo_held": "promo_credit_holds active held promo units (source_type='media')"
   },
   "variables": {
     "payment_status": ["none", "pending", "credited", "expired"],
@@ -37,7 +40,10 @@
     "promo_spent": [0, 1, 2],
     "affiliate_status": ["none", "pending", "available", "converted", "void"],
     "self_referral_detected": [false, true],
-    "loopback_receipt_state": ["none", "quarantined", "verified_nvidia"]
+    "loopback_receipt_state": ["none", "quarantined", "verified_nvidia"],
+    "media_hold_status": ["none", "active", "settled"],
+    "media_usdc_held": [0, 1],
+    "media_promo_held": [0, 1]
   },
   "initial": {
     "payment_status": "none",
@@ -55,7 +61,10 @@
     "promo_spent": 0,
     "affiliate_status": "none",
     "self_referral_detected": false,
-    "loopback_receipt_state": "none"
+    "loopback_receipt_state": "none",
+    "media_hold_status": "none",
+    "media_usdc_held": 0,
+    "media_promo_held": 0
   },
   "actions": [
     {
@@ -126,7 +135,7 @@
     },
     {
       "name": "AdmitFleetPromoHold",
-      "guard": "fleet_hold_status in ['none', 'charged'] and (promo_granted - promo_spent - fleet_promo_held - routed_promo_held) >= 1",
+      "guard": "fleet_hold_status in ['none', 'charged'] and (promo_granted - promo_spent - fleet_promo_held - routed_promo_held - media_promo_held) >= 1",
       "updates": {
         "fleet_hold_status": "'active'",
         "fleet_promo_held": "1",
@@ -135,7 +144,7 @@
     },
     {
       "name": "AdmitFleetSplitHold",
-      "guard": "fleet_hold_status in ['none', 'charged'] and (promo_granted - promo_spent - fleet_promo_held - routed_promo_held) >= 1 and (paid_units - spent_units - fleet_usdc_held - routed_usdc_held) >= 1",
+      "guard": "fleet_hold_status in ['none', 'charged'] and (promo_granted - promo_spent - fleet_promo_held - routed_promo_held - media_promo_held) >= 1 and (paid_units - spent_units - fleet_usdc_held - routed_usdc_held - media_usdc_held) >= 1",
       "updates": {
         "fleet_hold_status": "'active'",
         "fleet_promo_held": "1",
@@ -145,7 +154,7 @@
     },
     {
       "name": "AdmitFleetPrepaidHold",
-      "guard": "fleet_hold_status in ['none', 'charged'] and (promo_granted - promo_spent - fleet_promo_held - routed_promo_held) == 0 and (paid_units - spent_units - fleet_usdc_held - routed_usdc_held) >= 1",
+      "guard": "fleet_hold_status in ['none', 'charged'] and (promo_granted - promo_spent - fleet_promo_held - routed_promo_held - media_promo_held) == 0 and (paid_units - spent_units - fleet_usdc_held - routed_usdc_held - media_usdc_held) >= 1",
       "updates": {
         "fleet_hold_status": "'active'",
         "fleet_usdc_held": "1",
@@ -235,7 +244,7 @@
     },
     {
       "name": "AdmitRoutedPromoHold",
-      "guard": "routed_hold_status in ['none', 'charged'] and (promo_granted - promo_spent - fleet_promo_held - routed_promo_held) >= 1",
+      "guard": "routed_hold_status in ['none', 'charged'] and (promo_granted - promo_spent - fleet_promo_held - routed_promo_held - media_promo_held) >= 1",
       "updates": {
         "routed_hold_status": "'active'",
         "routed_promo_held": "1"
@@ -243,7 +252,7 @@
     },
     {
       "name": "AdmitRoutedSplitHold",
-      "guard": "routed_hold_status in ['none', 'charged'] and (promo_granted - promo_spent - fleet_promo_held - routed_promo_held) >= 1 and (paid_units - spent_units - fleet_usdc_held - routed_usdc_held) >= 1",
+      "guard": "routed_hold_status in ['none', 'charged'] and (promo_granted - promo_spent - fleet_promo_held - routed_promo_held - media_promo_held) >= 1 and (paid_units - spent_units - fleet_usdc_held - routed_usdc_held - media_usdc_held) >= 1",
       "updates": {
         "routed_hold_status": "'active'",
         "routed_promo_held": "1",
@@ -252,7 +261,7 @@
     },
     {
       "name": "AdmitRoutedPrepaidHold",
-      "guard": "routed_hold_status in ['none', 'charged'] and (promo_granted - promo_spent - fleet_promo_held - routed_promo_held) == 0 and (paid_units - spent_units - fleet_usdc_held - routed_usdc_held) >= 1",
+      "guard": "routed_hold_status in ['none', 'charged'] and (promo_granted - promo_spent - fleet_promo_held - routed_promo_held - media_promo_held) == 0 and (paid_units - spent_units - fleet_usdc_held - routed_usdc_held - media_usdc_held) >= 1",
       "updates": {
         "routed_hold_status": "'active'",
         "routed_usdc_held": "1"
@@ -320,6 +329,79 @@
       "updates": {
         "routed_hold_status": "'charged'",
         "routed_usdc_held": "0"
+      }
+    },
+    {
+      "name": "AdmitMediaPromoHold",
+      "guard": "media_hold_status in ['none', 'settled'] and (promo_granted - promo_spent - fleet_promo_held - routed_promo_held - media_promo_held) >= 1",
+      "updates": {
+        "media_hold_status": "'active'",
+        "media_promo_held": "1"
+      }
+    },
+    {
+      "name": "AdmitMediaSplitHold",
+      "guard": "media_hold_status in ['none', 'settled'] and (promo_granted - promo_spent - fleet_promo_held - routed_promo_held - media_promo_held) >= 1 and (paid_units - spent_units - fleet_usdc_held - routed_usdc_held - media_usdc_held) >= 1",
+      "updates": {
+        "media_hold_status": "'active'",
+        "media_promo_held": "1",
+        "media_usdc_held": "1"
+      }
+    },
+    {
+      "name": "AdmitMediaPrepaidHold",
+      "guard": "media_hold_status in ['none', 'settled'] and (promo_granted - promo_spent - fleet_promo_held - routed_promo_held - media_promo_held) == 0 and (paid_units - spent_units - fleet_usdc_held - routed_usdc_held - media_usdc_held) >= 1",
+      "updates": {
+        "media_hold_status": "'active'",
+        "media_usdc_held": "1"
+      }
+    },
+    {
+      "name": "ChargeMediaPromoHold",
+      "guard": "media_hold_status == 'active' and media_promo_held == 1 and media_usdc_held == 0",
+      "updates": {
+        "media_hold_status": "'settled'",
+        "media_promo_held": "0",
+        "promo_spent": "promo_spent + 1"
+      }
+    },
+    {
+      "name": "ChargeMediaSplitHold",
+      "guard": "media_hold_status == 'active' and media_promo_held == 1 and media_usdc_held == 1",
+      "updates": {
+        "media_hold_status": "'settled'",
+        "media_promo_held": "0",
+        "promo_spent": "promo_spent + 1",
+        "media_usdc_held": "0",
+        "spent_units": "spent_units + 1"
+      }
+    },
+    {
+      "name": "ChargeMediaSplitHoldPromoOnly",
+      "guard": "media_hold_status == 'active' and media_promo_held == 1 and media_usdc_held == 1",
+      "updates": {
+        "media_hold_status": "'settled'",
+        "media_promo_held": "0",
+        "promo_spent": "promo_spent + 1",
+        "media_usdc_held": "0"
+      }
+    },
+    {
+      "name": "ChargeMediaPrepaidHold",
+      "guard": "media_hold_status == 'active' and media_usdc_held == 1 and media_promo_held == 0",
+      "updates": {
+        "media_hold_status": "'settled'",
+        "media_usdc_held": "0",
+        "spent_units": "spent_units + 1"
+      }
+    },
+    {
+      "name": "RefundMediaHold",
+      "guard": "media_hold_status == 'active'",
+      "updates": {
+        "media_hold_status": "'settled'",
+        "media_promo_held": "0",
+        "media_usdc_held": "0"
       }
     },
     {
@@ -392,13 +474,13 @@
   "invariants": [
     {
       "name": "BalanceConservation",
-      "expr": "spent_units + fleet_usdc_held + routed_usdc_held <= paid_units",
-      "description": "Spent plus active held Base USDC credits across fleet and routed paths never exceed paid credits."
+      "expr": "spent_units + fleet_usdc_held + routed_usdc_held + media_usdc_held <= paid_units",
+      "description": "Spent plus active held Base USDC credits across fleet, routed and media paths never exceed paid credits."
     },
     {
       "name": "PromoConservation",
-      "expr": "promo_spent + fleet_promo_held + routed_promo_held <= promo_granted",
-      "description": "Spent plus active held promo credits across fleet and routed paths never exceed granted promo credits."
+      "expr": "promo_spent + fleet_promo_held + routed_promo_held + media_promo_held <= promo_granted",
+      "description": "Spent plus active held promo credits across fleet, routed and media paths never exceed granted promo credits."
     },
     {
       "name": "NoFleetHoldLeak",
@@ -409,6 +491,11 @@
       "name": "NoRoutedHoldLeak",
       "expr": "(routed_usdc_held + routed_promo_held > 0) == (routed_hold_status == 'active')",
       "description": "Routed held units are non-zero if and only if a routed hold is active."
+    },
+    {
+      "name": "NoMediaHoldLeak",
+      "expr": "(media_usdc_held + media_promo_held > 0) == (media_hold_status == 'active')",
+      "description": "Media held units are non-zero if and only if a media hold is active; a settled (charged or refunded) media job holds nothing."
     },
     {
       "name": "PaidUnitsRequireConfirmedFunding",
@@ -437,8 +524,8 @@
     }
   ],
   "terminal_states": [
-    "payment_status == 'expired' and fleet_hold_status in ['none', 'charged'] and routed_hold_status in ['none', 'charged'] and promo_spent == promo_granted",
-    "deposit_intent_status == 'expired' and fleet_hold_status in ['none', 'charged'] and routed_hold_status in ['none', 'charged'] and promo_spent == promo_granted",
-    "(payment_status == 'credited' or deposit_intent_status == 'claimed') and spent_units == paid_units and fleet_hold_status in ['none', 'charged'] and routed_hold_status in ['none', 'charged'] and fleet_usdc_held == 0 and routed_usdc_held == 0 and fleet_promo_held == 0 and routed_promo_held == 0 and promo_spent == promo_granted and (affiliate_status in ['converted', 'void'] or (self_referral_detected and affiliate_status == 'none'))"
+    "payment_status == 'expired' and fleet_hold_status in ['none', 'charged'] and routed_hold_status in ['none', 'charged'] and media_hold_status in ['none', 'settled'] and promo_spent == promo_granted",
+    "deposit_intent_status == 'expired' and fleet_hold_status in ['none', 'charged'] and routed_hold_status in ['none', 'charged'] and media_hold_status in ['none', 'settled'] and promo_spent == promo_granted",
+    "(payment_status == 'credited' or deposit_intent_status == 'claimed') and spent_units == paid_units and fleet_hold_status in ['none', 'charged'] and routed_hold_status in ['none', 'charged'] and media_hold_status in ['none', 'settled'] and fleet_usdc_held == 0 and routed_usdc_held == 0 and media_usdc_held == 0 and fleet_promo_held == 0 and routed_promo_held == 0 and media_promo_held == 0 and promo_spent == promo_granted and (affiliate_status in ['converted', 'void'] or (self_referral_detected and affiliate_status == 'none'))"
   ]
 }

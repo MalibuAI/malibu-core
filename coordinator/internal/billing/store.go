@@ -26,10 +26,12 @@ type Store struct {
 	selfDealMemo selfDealMemo
 	// allowanceProcess is this process's SPEC-050 allowance-hold epoch.
 	allowanceProcess allowanceProcessState
-	db               *sql.DB
-	readDB           atomic.Pointer[sql.DB]
-	now              func() time.Time
-	sqliteMetric     SQLiteMetrics
+	// mediaRateCard is billing.media_rate_card in force (SPEC-005 §2.1e).
+	mediaRateCard atomic.Pointer[config.MediaRateCard]
+	db            *sql.DB
+	readDB        atomic.Pointer[sql.DB]
+	now           func() time.Time
+	sqliteMetric  SQLiteMetrics
 	// routeSnapshotDB is an optional same-file SQLite handle reserved for
 	// durable pre-dispatch route snapshots. It avoids queueing those writes
 	// behind request_log pool users while SQLite still serializes the writer

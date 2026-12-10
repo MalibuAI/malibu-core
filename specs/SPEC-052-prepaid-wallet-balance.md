@@ -152,7 +152,9 @@ Buyers reach budgets with their API key. `GET /v1/keys` lists the calling
 account's keys, each with `key_id`, `key_prefix`, `status`, `current` (the key
 that sent the request), `budget_credits` (integer or null) and `spent_credits`;
 `budgets_available` is false, and the budget fields are absent, when the
-coordinator cannot answer. `PATCH /v1/keys/{key_id}` takes the internal PUT
+coordinator cannot answer. Budget and spend are integer credits of 1e-6 USDC,
+the unit of `bound_credits` (not the promo credits of `GET /v1/balance`); a
+budget is at most 10^15 credits. `PATCH /v1/keys/{key_id}` takes the internal PUT
 body, accepts nothing else, and answers `{key_id, budget_credits,
 spent_credits}`. It answers 404 `api_key_not_found` for a key that is not an
 active key of the calling account, before calling the coordinator; 400
@@ -162,7 +164,8 @@ key cannot lift its own limit or change another key's; and 503
 `key_budgets_unavailable` when the coordinator cannot answer.
 `POST /auth/api-keys` refuses to rotate a key with a budget with 409
 `key_budget_rotation_blocked`, and with 503 `key_budgets_unavailable` when the
-coordinator cannot say whether it has one.
+coordinator cannot say whether it has one; a coordinator without the
+key-budget route (404) holds no budget, so rotation goes ahead.
 
 ## 4. Implementation, tests, and journeys
 

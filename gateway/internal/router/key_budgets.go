@@ -22,6 +22,12 @@ import (
 const (
 	keyBudgetExceededMessage = "This API key has reached its spending budget; raise or reset it in the console"
 	keyBudgetBodyLimit       = 1 << 10
+	// keyBudgetListLimit bounds the coordinator's budget list. A row is about
+	// 100 bytes and the coordinator keeps one for every key that ever spent.
+	keyBudgetListLimit = 4 << 20
+	// maxKeyBudgetCredits caps a budget at 1e9 USDC (credits are 1e-6 USDC),
+	// well inside the integers a JavaScript console reads exactly.
+	maxKeyBudgetCredits = 1_000_000_000_000_000
 )
 
 type coordinatorKeyBudget struct {
@@ -30,7 +36,12 @@ type coordinatorKeyBudget struct {
 	SpentCredits  int64  `json:"spent_credits"`
 }
 
-var errKeyBudgetsUnconfigured = errors.New("key budgets: coordinator not configured")
+var (
+	errKeyBudgetsUnconfigured = errors.New("key budgets: coordinator not configured")
+	// errKeyBudgetsAbsent: the coordinator has no key-budget route (an older
+	// version, or no prepaid store), so no key can have a budget there.
+	errKeyBudgetsAbsent = errors.New("key budgets: coordinator has no key-budget route")
+)
 
 // callKeyBudgets calls the coordinator's internal key-budget route for the
 // account and returns its status and body.
@@ -56,8 +67,8 @@ func (s *Server) callKeyBudgets(ctx context.Context, method, route, accountID, r
 		return 0, nil, err
 	}
 	defer resp.Body.Close()
-	payload, err := io.ReadAll(io.LimitReader(resp.Body, stakeProxyMaxResult+1))
-	if err != nil || len(payload) > stakeProxyMaxResult {
+	payload, err := io.ReadAll(io.LimitReader(resp.Body, keyBudgetListLimit+1))
+	if err != nil || len(payload) > keyBudgetListLimit {
 		return 0, nil, errors.New("key budgets: unreadable coordinator answer")
 	}
 	return resp.StatusCode, payload, nil
@@ -68,6 +79,9 @@ func (s *Server) keyBudgetsFor(ctx context.Context, accountID, reqID string) (ma
 	status, payload, err := s.callKeyBudgets(ctx, http.MethodGet, "key-budgets", accountID, reqID, nil)
 	if err != nil {
 		return nil, err
+	}
+	if status == http.StatusNotFound {
+		return nil, errKeyBudgetsAbsent
 	}
 	if status != http.StatusOK {
 		return nil, errors.New("key budgets: coordinator refused the list")
@@ -188,7 +202,7 @@ func (s *Server) patchKey(w http.ResponseWriter, r *http.Request, keyID string) 
 	switch {
 	case err != nil || status >= 500 || status == http.StatusUnauthorized || status == http.StatusNotFound:
 		writeKeyBudgetsUnavailable(w)
-	case status == http.StatusBadRequest:
+	case status == http.StatusBadRequest && coordinatorErrorCode(payload) == "invalid_budget":
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_budget", "budget_credits must be a non-negative integer or null")
 	case status != http.StatusOK:
 		writeKeyBudgetsUnavailable(w)
@@ -222,7 +236,17 @@ func validKeyBudgetBody(raw []byte) bool {
 		return true
 	}
 	var v int64
-	return json.Unmarshal(req.BudgetCredits, &v) == nil && v >= 0
+	return json.Unmarshal(req.BudgetCredits, &v) == nil && v >= 0 && v <= maxKeyBudgetCredits
+}
+
+func coordinatorErrorCode(payload []byte) string {
+	var env struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	_ = json.Unmarshal(payload, &env)
+	return env.Error.Code
 }
 
 func accountHasActiveKey(keys []storage.APIKeySummary, keyID string) bool {
@@ -239,7 +263,7 @@ func accountHasActiveKey(keys []storage.APIKeySummary, keyID string) bool {
 // coordinator cannot say.
 func (s *Server) keyRotationBlocked(ctx context.Context, accountID, keyID, reqID string) (bool, error) {
 	budgets, err := s.keyBudgetsFor(ctx, accountID, reqID)
-	if errors.Is(err, errKeyBudgetsUnconfigured) {
+	if errors.Is(err, errKeyBudgetsUnconfigured) || errors.Is(err, errKeyBudgetsAbsent) {
 		return false, nil
 	}
 	if err != nil {

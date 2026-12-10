@@ -16874,6 +16874,9 @@
         "coordinator/internal/prepaid/key_budgets.go:putKeyBudget",
         "gateway/internal/router/stake_allowance.go:setAllowanceRequestHeaders",
         "gateway/internal/router/router_backend.go:callRoutedBillingJSON",
+        "gateway/internal/router/router_backend.go:dispatchRoutedChat",
+        "gateway/internal/router/ehbp.go:handleEHBPTEERequest",
+        "gateway/internal/router/relay_blind.go:relayBlindKeyID",
         "gateway/internal/router/key_budgets.go:handleKeys",
         "gateway/internal/router/key_budgets.go:listKeys",
         "gateway/internal/router/key_budgets.go:patchKey",
@@ -16896,6 +16899,7 @@
         "coordinator/internal/routedbilling/service_test.go:TestRoutedBillingServiceKeyBudget",
         "coordinator/internal/buyer/prepaid_hook_test.go:TestPrepaidKeyBudgetRefusesBeforeTheHold",
         "gateway/internal/router/key_budgets_test.go:TestKeyBudgetGateway",
+        "gateway/internal/router/key_budgets_test.go:TestKeyRotationWithoutKeyBudgetRoute",
         "gateway/internal/router/router_backend_test.go:TestRouterBackendRefusalsAndFailClosedBilling"
       ],
       "journeys": [],

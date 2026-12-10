@@ -148,7 +148,7 @@ func TestKeyBudgetGateway(t *testing.T) {
 		t.Fatalf("list after patch %s", rec.Body)
 	}
 	sent := len(putBodies)
-	for _, bad := range []string{`{}`, `{"reset_spent":false}`, `{"budget_credits":-1}`, `{"budget_credits":1.5}`, `{"budget_credits":1,"x":1}`, `nope`} {
+	for _, bad := range []string{`{}`, `{"reset_spent":false}`, `{"budget_credits":-1}`, `{"budget_credits":1.5}`, `{"budget_credits":1,"x":1}`, `{"budget_credits":1000000000000000001}`, `nope`} {
 		if rec := do(http.MethodPatch, "/v1/keys/"+keyID, key, bad); rec.Code != http.StatusBadRequest {
 			t.Fatalf("bad body %s: %d %s", bad, rec.Code, rec.Body)
 		}
@@ -191,5 +191,38 @@ func TestKeyBudgetGateway(t *testing.T) {
 	}
 	if rec := do(http.MethodPost, "/auth/api-keys", key, ""); rec.Code != http.StatusCreated {
 		t.Fatalf("rotation without a budget %d %s", rec.Code, rec.Body)
+	}
+}
+
+// A coordinator without the key-budget route (older, or no prepaid store) can
+// hold no budget, so rotation goes ahead; one that fails refuses it.
+func TestKeyRotationWithoutKeyBudgetRoute(t *testing.T) {
+	listStatus := http.StatusNotFound
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		jsonHeader := http.Header{"Content-Type": []string{"application/json"}}
+		if r.URL.Path == "/internal/prepaid/key-budgets" {
+			return responseWithBody(listStatus, jsonHeader, `{"error":{"code":"x"}}`), nil
+		}
+		return responseWithBody(http.StatusOK, jsonHeader, `{}`), nil
+	})}
+	h, store, _, cfg := newRetryHarness(t, client, func(cfg *config.Config) { cfg.Retry503.Enabled = false })
+	key := createAccountAndKey(t, store, cfg, "acct-rotate")
+	rotate := func(key string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/auth/api-keys", nil)
+		req.Header.Set("Authorization", "Bearer "+key)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	rec := rotate(key)
+	var out struct {
+		Key string `json:"api_key"`
+	}
+	if rec.Code != http.StatusCreated || json.Unmarshal(rec.Body.Bytes(), &out) != nil {
+		t.Fatalf("rotation without the route %d %s", rec.Code, rec.Body)
+	}
+	listStatus = http.StatusServiceUnavailable
+	if rec := rotate(out.Key); rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "key_budgets_unavailable") {
+		t.Fatalf("rotation with a failing coordinator %d %s", rec.Code, rec.Body)
 	}
 }

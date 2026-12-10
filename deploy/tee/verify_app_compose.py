@@ -41,6 +41,8 @@ It reports a match only if all of these hold, in this order:
      port_policy equals phala.toml, with exact JSON types;
    * every launch setting pinned (PINNED, PINNED_IF_PRESENT, OPTIONAL_ONE_OF,
      requirements) and the forbidden keys absent or empty;
+   * key_provider_id present and equal to X's deploy/tee/kms-key-provider-id.txt
+     (the reviewed KMS public key; kms_enabled is pinned true);
    * the remaining platform metadata (name, salt, env_pubkey, version,
      default_gateway_domain) has exact type str and is printed.
 """
@@ -57,6 +59,7 @@ import json  # noqa: E402
 import os  # noqa: E402
 import re  # noqa: E402
 import subprocess  # noqa: E402
+import stat  # noqa: E402
 import tempfile  # noqa: E402
 import tomllib  # noqa: E402
 import types  # noqa: E402
@@ -77,9 +80,17 @@ PINNED: dict[str, Any] = {
     "public_tcbinfo": True,
     "kms_enabled": True,
     "secure_time": True,
-    "manifest_version": 2,
 }
-REQUIRED = set(PINNED) | {"docker_compose_file", "pre_launch_script", "allowed_envs", "port_policy"}
+# Required, one of these values (exact type). dstack 0.6.7 writes the JSON
+# string "3"; earlier releases wrote the number 2.
+REQUIRED_ONE_OF: dict[str, list[Any]] = {
+    "manifest_version": [2, "3"],
+}
+REQUIRED = (
+    set(PINNED)
+    | set(REQUIRED_ONE_OF)
+    | {"docker_compose_file", "pre_launch_script", "allowed_envs", "port_policy", "key_provider_id"}
+)
 # Optional; when present, exactly this value and type.
 PINNED_IF_PRESENT: dict[str, Any] = {
     "key_provider": "kms",
@@ -92,11 +103,19 @@ PINNED_IF_PRESENT: dict[str, Any] = {
 OPTIONAL_ONE_OF: dict[str, list[Any]] = {
     "swap_size": [None, 0, "0"],
     "snapshotter": [None, "overlayfs"],
-    "storage_fs": ["ext4"],
-    "key_provider_id": [None, ""],
+    "storage_fs": ["ext4", "zfs"],
     "event_log_version": [None, 1, 2],
     "storage_discard": [None, False],
 }
+# key_provider_id identifies the KMS that releases the app keys (dstack 0.6.7
+# writes the KMS public key as hex SPKI DER). Required, and exactly the
+# reviewed value in KMS_PIN_FILE (lowercase hex of whole bytes, at most
+# KEY_PROVIDER_ID_MAX_BYTES, one line): kms_enabled is pinned true, so every
+# accepted document names the reviewed KMS. The pin file is read from the deployed
+# commit's exported files, like phala.toml; it is not an image input.
+KMS_PIN_FILE = "kms-key-provider-id.txt"
+KEY_PROVIDER_ID_MAX_BYTES = 512
+KEY_PROVIDER_ID_RE = re.compile(r"(?:[0-9a-f]{2}){1,%d}\Z" % KEY_PROVIDER_ID_MAX_BYTES)
 FEATURES = {"kms", "tproxy-net"}
 # requirements: absent, null, or an object with only these keys and values.
 REQUIREMENTS_ONE_OF: dict[str, list[Any]] = {
@@ -106,7 +125,12 @@ REQUIREMENTS_ONE_OF: dict[str, list[Any]] = {
 FORBIDDEN = {"bash_script", "init_script", "docker_config", "verity_volumes"}
 METADATA = {"name", "salt", "env_pubkey", "version", "default_gateway_domain"}
 KNOWN_KEYS = (
-    REQUIRED | set(PINNED_IF_PRESENT) | set(OPTIONAL_ONE_OF) | FORBIDDEN | METADATA | {"features", "requirements"}
+    REQUIRED
+    | set(PINNED_IF_PRESENT)
+    | set(OPTIONAL_ONE_OF)
+    | FORBIDDEN
+    | METADATA
+    | {"features", "requirements"}
 )
 
 
@@ -147,6 +171,26 @@ def _ports(policy: Any) -> Any:
             return None
         out.append((entry["port"], entry.get("pp", False)))
     return sorted(out)
+
+
+def read_kms_pin(deploy_dir: Path) -> tuple[str | None, str]:
+    """(pinned key_provider_id, error). The file must be a regular file holding
+    one line of lowercase hex; anything else is an error (no pin)."""
+    path = deploy_dir / KMS_PIN_FILE
+    name = f"deploy/tee/{KMS_PIN_FILE}"
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError as exc:
+        return None, f"{name} is required (the reviewed KMS key_provider_id): {exc.strerror}"
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None, f"{name} must be a regular file"
+        data = os.read(fd, 2 * KEY_PROVIDER_ID_MAX_BYTES + 2)
+    finally:
+        os.close(fd)
+    if not data.endswith(b"\n") or not KEY_PROVIDER_ID_RE.match(data[:-1].decode("ascii", "replace")):
+        return None, f"{name} must be one line of lowercase hex (at most {KEY_PROVIDER_ID_MAX_BYTES} bytes)"
+    return data[:-1].decode("ascii"), ""
 
 
 def verify(raw: bytes, deploy_dir: Path = DEPLOY_DIR) -> tuple[list[str], dict[str, Any]]:
@@ -209,9 +253,25 @@ def verify(raw: bytes, deploy_dir: Path = DEPLOY_DIR) -> tuple[list[str], dict[s
             errors.append(f"{key} must be {want!r} when present, got {doc[key]!r}")
     if "gateway_enabled" not in doc and "tproxy_enabled" not in doc:
         errors.append("gateway_enabled (or legacy tproxy_enabled) must be present and true")
+    for key, allowed in REQUIRED_ONE_OF.items():
+        if key in doc and not _one_of(doc[key], allowed):
+            errors.append(f"{key} must be one of {allowed!r}, got {doc[key]!r}")
     for key, allowed in OPTIONAL_ONE_OF.items():
         if key in doc and not _one_of(doc[key], allowed):
             errors.append(f"{key} must be absent or one of {allowed!r}, got {doc[key]!r}")
+    kp_pin, kp_pin_error = read_kms_pin(deploy_dir)
+    if kp_pin_error:
+        errors.append(kp_pin_error)
+    kp_id = doc.get("key_provider_id")
+    if "key_provider_id" not in doc:
+        pass  # reported as a missing required key
+    elif type(kp_id) is not str or not KEY_PROVIDER_ID_RE.match(kp_id):
+        errors.append(
+            f"key_provider_id must be lowercase hex of at most {KEY_PROVIDER_ID_MAX_BYTES} bytes "
+            f"equal to deploy/tee/{KMS_PIN_FILE}, got {kp_id!r}"
+        )
+    elif kp_pin is not None and kp_id != kp_pin:
+        errors.append(f"key_provider_id differs from deploy/tee/{KMS_PIN_FILE}, got {kp_id!r}")
     if "features" in doc:
         feats = doc["features"]
         if type(feats) is not list or any(type(f) is not str for f in feats) or not set(feats) <= FEATURES:
@@ -234,6 +294,8 @@ def verify(raw: bytes, deploy_dir: Path = DEPLOY_DIR) -> tuple[list[str], dict[s
         if type(doc[key]) is not str and not (key == "salt" and doc[key] is None):
             errors.append(f"{key} must be a string, got {type(doc[key]).__name__}")
         info[key] = doc[key]
+    if "key_provider_id" in doc:
+        info["key_provider_id"] = kp_id
     return errors, info
 
 

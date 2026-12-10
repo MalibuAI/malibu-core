@@ -7949,7 +7949,7 @@ var gatewayEmittedErrorCodes = []string{
 	"challenge_message_mismatch", "invalid_signature", "api_key_generation_failed",
 	"wallet_login_failed", "invalid_json",
 	// #21 EHBP end-to-end encrypted inference.
-	"ehbp_disabled", "ehbp_keys_unavailable", "invalid_ehbp_encapsulated_key",
+	"ehbp_disabled", "ehbp_keys_unavailable", "ehbp_attestation_unavailable", "invalid_ehbp_encapsulated_key",
 	"privacy_mode_ehbp_unsupported", "ehbp_pool_unsupported",
 	"invalid_ehbp_family", "routed_model_demo_unsupported",
 	// SPEC-006-R031 instant signup.

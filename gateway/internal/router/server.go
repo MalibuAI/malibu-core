@@ -85,6 +85,9 @@ type Server struct {
 	plansCatalogMu           sync.RWMutex
 	plansCatalogPayload      []byte
 	plansCatalogExpiresAt    time.Time
+	// ehbpAttestation holds the per-upstream single-flight and short success
+	// cache of GET /v1/ehbp/attestation (ehbp_attestation.go).
+	ehbpAttestation ehbpAttestationState
 	// idlessDedupe backs the #762 id-less retry replay/coalesce cache. It is
 	// per-process and non-authoritative; see idless_dedupe.go.
 	idlessDedupe *idlessDedupeIndex
@@ -314,6 +317,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("/.well-known/hpke-keys", s.withCORS(http.MethodGet, http.HandlerFunc(s.handleEHBPWellKnownKeys)))
 	mux.Handle("/v1/.well-known/hpke-keys", s.withCORS(http.MethodGet, http.HandlerFunc(s.handleEHBPWellKnownKeys)))
 	mux.Handle("/v1/ehbp/keys", s.withCORS(http.MethodGet, http.HandlerFunc(s.handleEHBPKeysJSON)))
+	mux.Handle(ehbpAttestationPath, s.withCORS(http.MethodGet, http.HandlerFunc(s.handleEHBPAttestation)))
 	mux.Handle("/v1/openrouter/models", s.withCORS(http.MethodGet, http.HandlerFunc(s.handleOpenRouterModels)))
 	mux.HandleFunc("/v1/usage", s.handleUsage)
 	mux.Handle("/v1/swarms/available", s.withCORS(http.MethodGet, http.HandlerFunc(s.handleSwarmsAvailable)))
@@ -2345,6 +2349,9 @@ var gatewayRetryableByCode = map[string]bool{
 	"routed_backend_busy":        true,
 	"ehbp_keys_unavailable":      true,
 	"ehbp_key_mismatch":          true,
+	// Same class as ehbp_keys_unavailable: the TEE attestation route is
+	// unconfigured or its upstream is unusable for now.
+	"ehbp_attestation_unavailable": true,
 }
 
 // gatewayPermanentCodes is the explicit "yes, false is correct" allow-list

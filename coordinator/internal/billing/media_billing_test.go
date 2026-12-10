@@ -568,3 +568,56 @@ func TestMediaBillingConcurrentAdmissionsNeverOverHold(t *testing.T) {
 		t.Fatalf("balance after parallel admits = %+v", b)
 	}
 }
+
+// Racing closes (gateway retries and the reaper) leave exactly one charge;
+// every loser gets the stored line item or ErrMediaHoldSettled.
+func TestMediaBillingConcurrentClosesChargeOnce(t *testing.T) {
+	store := openMediaTestStore(t)
+	ctx := context.Background()
+	seedPrepaidAccount(t, store, "acct-cc", 500)
+	h := admitImage(t, store, "acct-cc", "cc-1", 4)
+	var wg sync.WaitGroup
+	for i := 0; i < 12; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			var err error
+			switch i % 3 {
+			case 0:
+				_, err = store.CloseMediaHold(ctx, MediaCloseInput{HoldID: h.HoldID, Outcome: MediaOutcomeSucceeded, DeliveredUnits: 3, Now: mediaTestNow})
+			case 1:
+				_, err = store.CloseMediaHold(ctx, MediaCloseInput{HoldID: h.HoldID, Outcome: MediaOutcomeFailed, Now: mediaTestNow})
+			default:
+				_, err = store.ReapStaleMediaHolds(ctx, time.Hour, 10, mediaTestNow.Add(8*time.Hour))
+			}
+			if err != nil && !errors.Is(err, ErrMediaHoldSettled) {
+				t.Errorf("close %d: %v", i, err)
+			}
+		}(i)
+	}
+	wg.Wait()
+	var n int
+	if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM media_billing_charges WHERE hold_id = ?`, h.HoldID).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("charges for hold = %d, %v; want 1", n, err)
+	}
+	if b := mustBalance(t, store, "acct-cc"); b.HeldCredits != 0 {
+		t.Fatalf("held after racing closes = %+v", b)
+	}
+}
+
+// A media admission may not reuse a routed request id.
+func TestMediaBillingRefusesRoutedRequestID(t *testing.T) {
+	store := openMediaTestStore(t)
+	ctx := context.Background()
+	seedPrepaidAccount(t, store, "acct-rr", 50_000)
+	if _, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+		AccountID: "acct-rr", RequestID: "shared-1", Model: "m", NormalizedModel: "m", Funding: RoutedFundingPrepaid,
+		MaxPromptTokens: 1_000, PromptRatePerMtok: 1000, CompletionRateMtok: 1000, GlobalMultiplierPPM: 1_000_000, Now: mediaTestNow,
+	}); err != nil {
+		t.Fatalf("routed admit: %v", err)
+	}
+	if _, err := store.AdmitMediaHold(ctx, MediaHoldAdmission{AccountID: "acct-rr", RequestID: "shared-1", Model: "img-model", Kind: "image",
+		Size: "1024x1024", Quality: "standard", Units: 1, Funding: RoutedFundingPrepaid, Now: mediaTestNow}); !errors.Is(err, ErrMediaHoldConflict) {
+		t.Fatalf("media admit on routed request id: %v", err)
+	}
+}

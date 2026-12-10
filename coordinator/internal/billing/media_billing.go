@@ -387,6 +387,15 @@ func (s *Store) AdmitMediaHold(ctx context.Context, in MediaHoldAdmission) (Medi
 		if priceErr != nil {
 			return priceErr
 		}
+		// The routed lane shares the receipt lookup by request_id; a media
+		// job may not reuse one of its ids.
+		var routedTaken int
+		if err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM routed_holds WHERE request_id = ?)`, in.RequestID).Scan(&routedTaken); err != nil {
+			return fmt.Errorf("media billing: request_id lookup: %w", err)
+		}
+		if routedTaken == 1 {
+			return fmt.Errorf("%w: request_id belongs to a routed request", ErrMediaHoldConflict)
+		}
 
 		funding := in.Funding
 		if funding == RoutedFundingAuto {

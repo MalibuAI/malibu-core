@@ -22,3 +22,8 @@ response_format = true
 [probe]
 max_prompt_tokens = 80
 reason = "Native Qwen 3.8 chat template framing adds ~50 tokens (verified clean with no hidden system prompt)."
+
+[verification]
+verified_at = "2026-12-10T02:22:45Z"
+probe_evidence = "https://github.com/MalibuAI/malibu-core/actions/runs/48455703343"
+claims_sha256 = "c9335e6fff49282e10bfc6e7e874eccc4647e4ae8e0f55ca99f749b2fa2587ca"

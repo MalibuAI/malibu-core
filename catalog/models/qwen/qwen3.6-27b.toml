@@ -20,6 +20,6 @@ reasoning_field = "reasoning_content"
 response_format = true
 
 [verification]
-verified_at = "2026-12-10T00:52:18Z"
-probe_evidence = "https://github.com/MalibuAI/malibu-core/actions/runs/48443166999"
+verified_at = "2026-12-10T02:22:45Z"
+probe_evidence = "https://github.com/MalibuAI/malibu-core/actions/runs/48455703343"
 claims_sha256 = "1394eab687f84818af46c9015de83f248d117f7546105704f39cac01efd38ecd"

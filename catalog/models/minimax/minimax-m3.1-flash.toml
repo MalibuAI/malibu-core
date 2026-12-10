@@ -22,3 +22,8 @@ response_format = true
 [probe]
 max_prompt_tokens = 256
 reason = "Native MiniMax M3.1 chat template wraps prompts with ~190 tokens of fixed framing even with an explicit system prompt."
+
+[verification]
+verified_at = "2026-12-10T02:22:45Z"
+probe_evidence = "https://github.com/MalibuAI/malibu-core/actions/runs/48455703343"
+claims_sha256 = "fdbf1757b0fac574abce3ecd5ab69630cb0ee546769c202a48ca00adccb09278"

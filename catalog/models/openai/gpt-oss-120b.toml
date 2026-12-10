@@ -24,6 +24,6 @@ max_prompt_tokens = 96
 reason = "Harmony chat template injects a fixed system block (identity, knowledge cutoff, reasoning level, channels)."
 
 [verification]
-verified_at = "2026-12-10T00:52:18Z"
-probe_evidence = "https://github.com/MalibuAI/malibu-core/actions/runs/48443166999"
+verified_at = "2026-12-10T02:22:45Z"
+probe_evidence = "https://github.com/MalibuAI/malibu-core/actions/runs/48455703343"
 claims_sha256 = "230da8ec8d56f455e3c9870341fa89436c266a98248979101cf620de7f597852"

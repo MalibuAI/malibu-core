@@ -143,6 +143,18 @@ func TestRegistryRejections(t *testing.T) {
 		{"unsorted aliases", func(s string) string {
 			return strings.Replace(s, `aliases = ["widget-1"]`, `aliases = ["widget-1", "a-widget"]`, 1)
 		}, "", "aliases must be sorted"},
+		{"non-ascii alias", func(s string) string {
+			return strings.Replace(s, `aliases = ["widget-1"]`, `aliases = ["widget\u200b-1"]`, 1)
+		}, "", "ASCII only"},
+		{"duplicate alias", func(s string) string {
+			return strings.Replace(s, `aliases = ["widget-1"]`, `aliases = ["widget-1", "widget-1"]`, 1)
+		}, "", "listed twice"},
+		{"efforts out of order", func(s string) string {
+			return strings.Replace(s, `["low", "medium", "high"]`, `["high", "low", "medium"]`, 1)
+		}, "", "canonical order"},
+		{"huge context", func(s string) string {
+			return strings.Replace(s, "context_window = 131072", "context_window = 999999999", 1)
+		}, "", "context_window must be in"},
 		{"probe override too small", func(s string) string {
 			return s + "\n[probe]\nmax_prompt_tokens = 20\nreason = \"harmony template system prompt\"\n"
 		}, "", "probe.max_prompt_tokens"},
@@ -248,12 +260,31 @@ func TestArtifactsDeterministicAndDriftChecked(t *testing.T) {
 	}
 	writeFile(t, root, "catalog/dist/verified-models.json", "{}\n")
 	requireErrContaining(t, CheckArtifacts(root, a1), "out of date")
+	writeFile(t, root, "catalog/dist/extra.json", "{}\n")
+	requireErrContaining(t, CheckArtifacts(root, a1), "extra.json is not generated")
+	_ = os.Remove(filepath.Join(root, "catalog/dist/extra.json"))
+
+	// Symlinked artifacts are refused for both check and write.
+	target := filepath.Join(root, "outside.txt")
+	writeFile(t, root, "outside.txt", "keep me")
+	vmPath := filepath.Join(root, "catalog/dist/verified-models.json")
+	_ = os.Remove(vmPath)
+	if err := os.Symlink(target, vmPath); err != nil {
+		t.Fatal(err)
+	}
+	requireErrContaining(t, CheckArtifacts(root, a1), "symlinks are not allowed")
+	if err := WriteArtifacts(root, a1); err == nil {
+		t.Fatal("WriteArtifacts must refuse a symlinked artifact")
+	}
+	if got, _ := os.ReadFile(target); string(got) != "keep me" {
+		t.Fatal("symlink target was overwritten")
+	}
 
 	var vm verifiedModelsDoc
 	if err := json.Unmarshal(a1["catalog/dist/verified-models.json"], &vm); err != nil {
 		t.Fatal(err)
 	}
-	if len(vm.Models) != 2 || vm.Models[0].ID != "acme/gadget-2" {
+	if len(vm.Models) != 2 || vm.Models[0].ID != "acme/gadget-2" || vm.Models[0].Verification.Status != "unverified" {
 		t.Fatalf("verified models must include every model sorted by id: %+v", vm.Models)
 	}
 }

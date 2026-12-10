@@ -33,9 +33,18 @@ const (
 	probeToolPrompt      = "What is the weather in Paris right now? Use the get_weather tool."
 	probeCustomPrompt    = "Call the emit_text tool with the text hello."
 
-	resultPass    = "pass"
-	resultFail    = "fail"
-	resultSkipped = "skipped"
+	resultPass        = "pass"
+	resultFail        = "fail"
+	resultSkipped     = "skipped"
+	resultUnavailable = "unavailable"
+
+	// probeImageSide is the edge of the solid red probe image. A 1x1 image is
+	// degenerate after vision-encoder resizing and produced false negatives.
+	probeImageSide = 64
+	// effortMaxTokens leaves room for upstream thinking budgets so an effort
+	// is not rejected only because the probe asked for too few tokens.
+	effortMaxTokens = 2048
+	retryDelay      = 3 * time.Second
 )
 
 var (
@@ -50,6 +59,11 @@ type probeConfig struct {
 	Concurrency int
 	Timeout     time.Duration
 	Client      *http.Client
+	// StrictMetadata makes registry/live metadata drift fail the run. PRs run
+	// advisory because production serves the old values until the merged
+	// registry is deployed; scheduled runs on main are strict.
+	StrictMetadata bool
+	RetryDelay     time.Duration
 }
 
 type checkResult struct {
@@ -58,6 +72,11 @@ type checkResult struct {
 	HTTPStatus int    `json:"http_status,omitempty"`
 	Detail     string `json:"detail,omitempty"`
 	LatencyMS  int64  `json:"latency_ms"`
+	// Unavailable marks a check that could not run because the route had no
+	// serving capacity (HTTP 429/502/503 after one retry). It is not a pass.
+	Unavailable bool `json:"unavailable,omitempty"`
+	// Advisory marks a failed check that does not fail the run.
+	Advisory bool `json:"advisory,omitempty"`
 }
 
 type modelReport struct {
@@ -294,8 +313,12 @@ func withLowestEffort(m Model, extra map[string]any) map[string]any {
 }
 
 var redPixelDataURI = func() string {
-	img := image.NewRGBA(image.Rect(0, 0, 1, 1))
-	img.Set(0, 0, color.RGBA{R: 255, A: 255})
+	img := image.NewRGBA(image.Rect(0, 0, probeImageSide, probeImageSide))
+	for y := 0; y < probeImageSide; y++ {
+		for x := 0; x < probeImageSide; x++ {
+			img.Set(x, y, color.RGBA{R: 255, A: 255})
+		}
+	}
 	var buf bytes.Buffer
 	if err := png.Encode(&buf, img); err != nil {
 		panic(err)
@@ -311,11 +334,31 @@ func visionContent() []map[string]any {
 }
 
 // runCheck executes one chat request and applies assert to a 200 response.
+func isAvailabilityStatus(status int) bool {
+	return status == http.StatusTooManyRequests || status == http.StatusBadGateway || status == http.StatusServiceUnavailable
+}
+
+func (p *prober) sleep(ctx context.Context) {
+	t := time.NewTimer(p.cfg.RetryDelay)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+	case <-t.C:
+	}
+}
+
 func (p *prober) runCheck(ctx context.Context, name string, body map[string]any, wantStatus int, assert func(status int, raw []byte) error) checkResult {
 	start := time.Now()
 	status, raw, _, err := p.do(ctx, http.MethodPost, "/chat/completions", body)
+	if err == nil && isAvailabilityStatus(status) {
+		p.sleep(ctx)
+		status, raw, _, err = p.do(ctx, http.MethodPost, "/chat/completions", body)
+	}
 	res := checkResult{Name: name, HTTPStatus: status, LatencyMS: time.Since(start).Milliseconds()}
 	switch {
+	case err == nil && isAvailabilityStatus(status):
+		res.Unavailable = true
+		res.Detail = fmt.Sprintf("route unavailable: HTTP %d (error code %s)", status, errorCode(raw))
 	case err != nil:
 		res.Detail = p.redact(err.Error())
 	case status != wantStatus:
@@ -408,7 +451,9 @@ func (p *prober) checkTools(ctx context.Context, m Model) checkResult {
 			},
 		},
 	}}
-	extra := withLowestEffort(m, map[string]any{"tools": tools, "tool_choice": "required"})
+	// "auto" plus an explicit instruction tests the tools capability itself;
+	// tool_choice="required" support is a separate, narrower claim.
+	extra := withLowestEffort(m, map[string]any{"tools": tools, "tool_choice": "auto"})
 	return p.runCheck(ctx, "tools_function_call", chatBody(m, 1024, probeToolPrompt, extra), http.StatusOK, func(_ int, raw []byte) error {
 		cr, err := decodeChat(raw)
 		if err != nil {
@@ -438,15 +483,22 @@ func (p *prober) checkCustomTools(ctx context.Context, m Model) checkResult {
 		"type":   "custom",
 		"custom": map[string]any{"name": "emit_text", "description": "Emit raw text exactly as given."},
 	}}
-	extra := withLowestEffort(m, map[string]any{"tools": tools})
+	extra := withLowestEffort(m, map[string]any{
+		"tools":       tools,
+		"tool_choice": map[string]any{"type": "custom", "custom": map[string]any{"name": "emit_text"}},
+	})
 	return p.runCheck(ctx, "custom_tools_passthrough", chatBody(m, 1024, probeCustomPrompt, extra), http.StatusOK, func(_ int, raw []byte) error {
 		cr, err := decodeChat(raw)
 		if err != nil {
 			return err
 		}
-		for _, call := range cr.Choices[0].Message.ToolCalls {
-			if call.Type == "custom" && (call.Custom == nil || call.Custom.Name != "emit_text") {
-				return errors.New("custom tool call is missing custom.name")
+		calls := cr.Choices[0].Message.ToolCalls
+		if len(calls) == 0 {
+			return errors.New("no tool_calls in response; custom tool was dropped")
+		}
+		for _, call := range calls {
+			if call.Type != "custom" || call.Custom == nil || call.Custom.Name != "emit_text" || call.Custom.Input == "" {
+				return fmt.Errorf("expected a type=custom emit_text call with input, got type=%q", call.Type)
 			}
 		}
 		return nil
@@ -454,7 +506,7 @@ func (p *prober) checkCustomTools(ctx context.Context, m Model) checkResult {
 }
 
 func (p *prober) checkEffort(ctx context.Context, m Model, effort string) checkResult {
-	return p.runCheck(ctx, "reasoning_effort:"+effort, chatBody(m, 64, probeChatPrompt, map[string]any{"reasoning_effort": effort}), http.StatusOK, func(_ int, raw []byte) error {
+	return p.runCheck(ctx, "reasoning_effort:"+effort, chatBody(m, effortMaxTokens, probeChatPrompt, map[string]any{"reasoning_effort": effort}), http.StatusOK, func(_ int, raw []byte) error {
 		_, err := decodeChat(raw)
 		return err
 	})
@@ -493,6 +545,11 @@ func (p *prober) checkStream(ctx context.Context, m Model) checkResult {
 	}
 	defer resp.Body.Close()
 	res.HTTPStatus = resp.StatusCode
+	if isAvailabilityStatus(resp.StatusCode) {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		res.Unavailable = true
+		return finish(fmt.Sprintf("route unavailable: HTTP %d (error code %s)", resp.StatusCode, errorCode(b)))
+	}
 	if resp.StatusCode != http.StatusOK {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 		return finish(fmt.Sprintf("want HTTP 200, got %d (error code %s)", resp.StatusCode, errorCode(b)))
@@ -590,11 +647,13 @@ func (p *prober) probeModel(ctx context.Context, m Model, live map[string]liveMo
 		rep.Reason = "not listed by GET /models"
 		return rep
 	}
-	rep.Checks = append(rep.Checks, checkMetadata(m, lm))
+	meta := checkMetadata(m, lm)
+	meta.Advisory = !meta.Pass && !p.cfg.StrictMetadata
+	rep.Checks = append(rep.Checks, meta)
 	if lm.Available != nil && !*lm.Available {
 		rep.Result = resultSkipped
 		rep.Reason = "listed as unavailable (no serving capacity); behavioral probes skipped"
-		if !rep.Checks[0].Pass {
+		if !meta.Pass && !meta.Advisory {
 			rep.Result = resultFail
 		}
 		return rep
@@ -611,10 +670,21 @@ func (p *prober) probeModel(ctx context.Context, m Model, live map[string]liveMo
 	}
 	rep.Checks = append(rep.Checks, p.checkStream(ctx, m))
 	rep.Result = resultPass
+	unavailable := false
 	for _, c := range rep.Checks {
-		if !c.Pass {
+		switch {
+		case c.Pass || c.Advisory:
+		case c.Unavailable:
+			unavailable = true
+		default:
 			rep.Result = resultFail
 		}
+	}
+	if rep.Result == resultPass && unavailable {
+		// Capacity outages are runtime state, not registry defects; the model
+		// stays unverified for this run without failing it.
+		rep.Result = resultUnavailable
+		rep.Reason = "route unavailable during probes (HTTP 429/502/503 after retry)"
 	}
 	return rep
 }
@@ -630,6 +700,9 @@ func RunProbes(ctx context.Context, cfg probeConfig, models []Model) (probeRepor
 	}
 	if cfg.Timeout <= 0 {
 		cfg.Timeout = 120 * time.Second
+	}
+	if cfg.RetryDelay <= 0 {
+		cfg.RetryDelay = retryDelay
 	}
 	if cfg.Client == nil {
 		cfg.Client = &http.Client{
@@ -667,7 +740,11 @@ func (r probeReport) SummaryMarkdown() string {
 		var failed []string
 		for _, c := range m.Checks {
 			if !c.Pass {
-				failed = append(failed, fmt.Sprintf("`%s`: %s", c.Name, strings.ReplaceAll(c.Detail, "|", "/")))
+				label := ""
+				if c.Advisory {
+					label = " (advisory)"
+				}
+				failed = append(failed, fmt.Sprintf("`%s`%s: %s", c.Name, label, strings.ReplaceAll(c.Detail, "|", "/")))
 			}
 		}
 		if m.Reason != "" {

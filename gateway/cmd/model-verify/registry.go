@@ -33,6 +33,7 @@ const (
 
 	defaultMaxPromptTokens = 40
 	maxPromptTokensCeiling = 512
+	maxContextWindow       = 16 << 20
 	minCreatedUnix         = 1_500_000_000 // 2017-07-14
 	maxCreatedUnix         = 4_102_444_800 // 2100-01-01
 )
@@ -157,6 +158,9 @@ func LoadRegistry(root string) (*Registry, []error) {
 				return fs.SkipDir
 			}
 			return nil
+		}
+		if d.Name() == ".DS_Store" {
+			return nil // untracked Finder metadata on macOS checkouts
 		}
 		if !d.Type().IsRegular() {
 			errs = append(errs, fmt.Errorf("%s: not a regular file", rel))
@@ -324,8 +328,8 @@ func validateModelFields(m Model, now time.Time, add func(Model, string, ...any)
 	if m.Created < minCreatedUnix || m.Created > maxCreatedUnix {
 		add(m, "created %d must be a Unix timestamp in seconds between %d and %d", m.Created, minCreatedUnix, maxCreatedUnix)
 	}
-	if m.ContextWindow <= 0 {
-		add(m, "context_window must be > 0")
+	if m.ContextWindow <= 0 || m.ContextWindow > maxContextWindow {
+		add(m, "context_window must be in 1..%d", maxContextWindow)
 	}
 	if m.MaxOutputTokens <= 0 || m.MaxOutputTokens > config.ModelMaxOutputTokensCeiling {
 		add(m, "max_output_tokens must be in 1..%d", config.ModelMaxOutputTokensCeiling)
@@ -343,10 +347,24 @@ func validateModelFields(m Model, now time.Time, add func(Model, string, ...any)
 	default:
 		add(m, "status %q must be active or deprecated", m.Status)
 	}
+	seenAlias := map[string]struct{}{}
 	for i, a := range m.Aliases {
 		if strings.TrimSpace(a) != a || a == "" {
 			add(m, "aliases[%d] must be non-empty without surrounding whitespace", i)
 		}
+		if parts := strings.Split(a, "/"); len(parts) > 2 {
+			add(m, "aliases[%d] %q must be <org>/<model> or <model>", i, a)
+		} else {
+			for _, seg := range parts {
+				if !pathSegmentRe.MatchString(seg) {
+					add(m, "aliases[%d] segment %q must match %s (ASCII only)", i, seg, pathSegmentRe.String())
+				}
+			}
+		}
+		if _, dup := seenAlias[strings.ToLower(a)]; dup {
+			add(m, "aliases[%d] %q is listed twice", i, a)
+		}
+		seenAlias[strings.ToLower(a)] = struct{}{}
 		if strings.EqualFold(a, m.ID) {
 			add(m, "aliases[%d] %q repeats the canonical id", i, a)
 		}
@@ -381,6 +399,17 @@ func validateModelFields(m Model, now time.Time, add func(Model, string, ...any)
 		}
 		seenEffort[e] = struct{}{}
 	}
+	lastRank := -1
+	for _, e := range c.SupportedReasoningEfforts {
+		for rank, level := range config.CanonicalReasoningEffortOrder {
+			if level == e {
+				if rank <= lastRank {
+					add(m, "supported_reasoning_efforts must follow canonical order %v", config.CanonicalReasoningEffortOrder)
+				}
+				lastRank = rank
+			}
+		}
+	}
 	for k, v := range c.ReasoningEffortMap {
 		if _, ok := seenEffort[v]; !ok {
 			add(m, "reasoning_effort_map %q -> %q must target a supported_reasoning_efforts value", k, v)
@@ -402,8 +431,8 @@ func validateModelFields(m Model, now time.Time, add func(Model, string, ...any)
 		}
 	}
 	if v := m.Verification; v != nil {
-		if t, err := time.Parse(time.RFC3339, v.VerifiedAt); err != nil || !strings.HasSuffix(v.VerifiedAt, "Z") || t.After(now.Add(24*time.Hour)) {
-			add(m, "verification.verified_at must be a past UTC RFC 3339 string such as \"2026-12-10T00:00:00Z\"")
+		if t, err := time.Parse(time.RFC3339, v.VerifiedAt); err != nil || !strings.HasSuffix(v.VerifiedAt, "Z") || t.After(now.Add(time.Hour)) {
+			add(m, "verification.verified_at must be a UTC RFC 3339 string (not in the future) such as \"2026-12-10T00:00:00Z\"")
 		}
 		if !evidenceURLRe.MatchString(v.ProbeEvidence) {
 			add(m, "verification.probe_evidence must be a MalibuAI/malibu-core GitHub Actions run URL")
@@ -416,20 +445,30 @@ func validateModelFields(m Model, now time.Time, add func(Model, string, ...any)
 	if m.Probe != nil {
 		fields = append(fields, m.Probe.Reason)
 	}
-	for _, f := range fields {
+	for _, problem := range publicSafetyProblems(fields...) {
+		add(m, "%s", problem)
+	}
+}
+
+// publicSafetyProblems flags values that look like infrastructure details or
+// credentials. Everything under catalog/models is published.
+func publicSafetyProblems(values ...string) []string {
+	var out []string
+	for _, f := range values {
 		lower := strings.ToLower(f)
 		for _, term := range forbiddenTerms {
 			if strings.Contains(lower, term) {
-				add(m, "value %q contains forbidden public-safety term %q", f, term)
+				out = append(out, fmt.Sprintf("value %q contains forbidden public-safety term %q", f, term))
 			}
 		}
 		if ipv4Re.MatchString(f) {
-			add(m, "value %q looks like an IP address", f)
+			out = append(out, fmt.Sprintf("value %q looks like an IP address", f))
 		}
 		if secretKeyRe.MatchString(f) {
-			add(m, "value %q looks like a credential", f)
+			out = append(out, fmt.Sprintf("value %q looks like a credential", f))
 		}
 	}
+	return out
 }
 
 func validateUniqueness(models []Model) []error {

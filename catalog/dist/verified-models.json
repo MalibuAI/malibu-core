@@ -32,6 +32,9 @@
         "reasoning_effort_map": {},
         "reasoning_field": "reasoning_content",
         "response_format": true
+      },
+      "verification": {
+        "status": "unverified"
       }
     },
     {
@@ -58,6 +61,9 @@
         "reasoning_effort_map": {},
         "reasoning_field": "reasoning_content",
         "response_format": true
+      },
+      "verification": {
+        "status": "unverified"
       }
     },
     {
@@ -84,6 +90,9 @@
         "reasoning_effort_map": {},
         "reasoning_field": "reasoning_content",
         "response_format": true
+      },
+      "verification": {
+        "status": "unverified"
       }
     },
     {
@@ -110,6 +119,9 @@
         "reasoning_effort_map": {},
         "reasoning_field": "reasoning_content",
         "response_format": true
+      },
+      "verification": {
+        "status": "unverified"
       }
     },
     {
@@ -134,6 +146,9 @@
         "reasoning_effort_map": {},
         "reasoning_field": "",
         "response_format": true
+      },
+      "verification": {
+        "status": "unverified"
       }
     },
     {
@@ -163,6 +178,9 @@
         "reasoning_effort_map": {},
         "reasoning_field": "reasoning_content",
         "response_format": true
+      },
+      "verification": {
+        "status": "unverified"
       }
     },
     {
@@ -193,6 +211,9 @@
         "reasoning_effort_map": {},
         "reasoning_field": "reasoning_content",
         "response_format": true
+      },
+      "verification": {
+        "status": "unverified"
       }
     },
     {
@@ -219,6 +240,9 @@
         "reasoning_effort_map": {},
         "reasoning_field": "reasoning_content",
         "response_format": true
+      },
+      "verification": {
+        "status": "unverified"
       }
     },
     {
@@ -245,6 +269,9 @@
         "reasoning_effort_map": {},
         "reasoning_field": "reasoning_content",
         "response_format": true
+      },
+      "verification": {
+        "status": "unverified"
       }
     },
     {
@@ -271,6 +298,9 @@
         "reasoning_effort_map": {},
         "reasoning_field": "reasoning_content",
         "response_format": true
+      },
+      "verification": {
+        "status": "unverified"
       }
     },
     {
@@ -297,6 +327,9 @@
         "reasoning_effort_map": {},
         "reasoning_field": "reasoning_content",
         "response_format": true
+      },
+      "verification": {
+        "status": "unverified"
       }
     },
     {
@@ -325,6 +358,9 @@
         "reasoning_effort_map": {},
         "reasoning_field": "reasoning_content",
         "response_format": true
+      },
+      "verification": {
+        "status": "unverified"
       }
     },
     {
@@ -354,6 +390,9 @@
         "reasoning_effort_map": {},
         "reasoning_field": "reasoning_content",
         "response_format": true
+      },
+      "verification": {
+        "status": "unverified"
       }
     },
     {
@@ -378,6 +417,9 @@
         "reasoning_effort_map": {},
         "reasoning_field": "",
         "response_format": true
+      },
+      "verification": {
+        "status": "unverified"
       }
     },
     {
@@ -407,6 +449,9 @@
         "reasoning_effort_map": {},
         "reasoning_field": "reasoning_content",
         "response_format": true
+      },
+      "verification": {
+        "status": "unverified"
       }
     },
     {
@@ -432,6 +477,9 @@
         "reasoning_effort_map": {},
         "reasoning_field": "",
         "response_format": true
+      },
+      "verification": {
+        "status": "unverified"
       }
     },
     {
@@ -456,6 +504,9 @@
         "reasoning_effort_map": {},
         "reasoning_field": "",
         "response_format": true
+      },
+      "verification": {
+        "status": "unverified"
       }
     },
     {
@@ -482,6 +533,9 @@
         "reasoning_effort_map": {},
         "reasoning_field": "reasoning_content",
         "response_format": true
+      },
+      "verification": {
+        "status": "unverified"
       }
     },
     {
@@ -508,6 +562,9 @@
         "reasoning_effort_map": {},
         "reasoning_field": "reasoning_content",
         "response_format": true
+      },
+      "verification": {
+        "status": "unverified"
       }
     },
     {
@@ -534,6 +591,9 @@
         "reasoning_effort_map": {},
         "reasoning_field": "reasoning_content",
         "response_format": true
+      },
+      "verification": {
+        "status": "unverified"
       }
     },
     {
@@ -562,6 +622,9 @@
         "reasoning_effort_map": {},
         "reasoning_field": "reasoning_content",
         "response_format": true
+      },
+      "verification": {
+        "status": "unverified"
       }
     },
     {
@@ -592,6 +655,9 @@
         "reasoning_effort_map": {},
         "reasoning_field": "reasoning_content",
         "response_format": true
+      },
+      "verification": {
+        "status": "unverified"
       }
     },
     {
@@ -620,6 +686,9 @@
         "reasoning_effort_map": {},
         "reasoning_field": "reasoning_content",
         "response_format": true
+      },
+      "verification": {
+        "status": "unverified"
       }
     },
     {
@@ -648,6 +717,9 @@
         "reasoning_effort_map": {},
         "reasoning_field": "reasoning_content",
         "response_format": true
+      },
+      "verification": {
+        "status": "unverified"
       }
     },
     {
@@ -678,6 +750,9 @@
         "reasoning_effort_map": {},
         "reasoning_field": "reasoning_content",
         "response_format": true
+      },
+      "verification": {
+        "status": "unverified"
       }
     },
     {
@@ -702,6 +777,9 @@
         "reasoning_effort_map": {},
         "reasoning_field": "",
         "response_format": true
+      },
+      "verification": {
+        "status": "unverified"
       }
     },
     {
@@ -730,6 +808,9 @@
         "reasoning_effort_map": {},
         "reasoning_field": "reasoning_content",
         "response_format": true
+      },
+      "verification": {
+        "status": "unverified"
       }
     },
     {
@@ -754,6 +835,9 @@
         "reasoning_effort_map": {},
         "reasoning_field": "",
         "response_format": true
+      },
+      "verification": {
+        "status": "unverified"
       }
     },
     {
@@ -782,6 +866,9 @@
         "reasoning_effort_map": {},
         "reasoning_field": "reasoning_content",
         "response_format": true
+      },
+      "verification": {
+        "status": "unverified"
       }
     },
     {
@@ -810,6 +897,9 @@
         "reasoning_effort_map": {},
         "reasoning_field": "reasoning_content",
         "response_format": true
+      },
+      "verification": {
+        "status": "unverified"
       }
     },
     {
@@ -838,6 +928,9 @@
         "reasoning_effort_map": {},
         "reasoning_field": "reasoning_content",
         "response_format": true
+      },
+      "verification": {
+        "status": "unverified"
       }
     },
     {
@@ -866,6 +959,9 @@
         "reasoning_effort_map": {},
         "reasoning_field": "reasoning_content",
         "response_format": true
+      },
+      "verification": {
+        "status": "unverified"
       }
     },
     {
@@ -894,6 +990,9 @@
         "reasoning_effort_map": {},
         "reasoning_field": "reasoning_content",
         "response_format": true
+      },
+      "verification": {
+        "status": "unverified"
       }
     },
     {
@@ -918,6 +1017,9 @@
         "reasoning_effort_map": {},
         "reasoning_field": "",
         "response_format": true
+      },
+      "verification": {
+        "status": "unverified"
       }
     },
     {
@@ -946,6 +1048,9 @@
         "reasoning_effort_map": {},
         "reasoning_field": "reasoning_content",
         "response_format": true
+      },
+      "verification": {
+        "status": "unverified"
       }
     },
     {
@@ -974,6 +1079,9 @@
         "reasoning_effort_map": {},
         "reasoning_field": "reasoning_content",
         "response_format": true
+      },
+      "verification": {
+        "status": "unverified"
       }
     },
     {
@@ -1003,6 +1111,9 @@
         "reasoning_effort_map": {},
         "reasoning_field": "reasoning_content",
         "response_format": true
+      },
+      "verification": {
+        "status": "unverified"
       }
     },
     {
@@ -1031,6 +1142,9 @@
         "reasoning_effort_map": {},
         "reasoning_field": "reasoning_content",
         "response_format": false
+      },
+      "verification": {
+        "status": "unverified"
       }
     },
     {
@@ -1059,6 +1173,9 @@
         "reasoning_effort_map": {},
         "reasoning_field": "reasoning_content",
         "response_format": true
+      },
+      "verification": {
+        "status": "unverified"
       }
     },
     {
@@ -1089,6 +1206,9 @@
         "reasoning_effort_map": {},
         "reasoning_field": "reasoning_content",
         "response_format": true
+      },
+      "verification": {
+        "status": "unverified"
       }
     },
     {
@@ -1115,6 +1235,9 @@
         "reasoning_effort_map": {},
         "reasoning_field": "reasoning_content",
         "response_format": true
+      },
+      "verification": {
+        "status": "unverified"
       }
     }
   ]

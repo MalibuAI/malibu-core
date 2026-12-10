@@ -21,6 +21,8 @@ type fakeGateway struct {
 	rejectEffort    string
 	streamNoUsage   bool
 	noToolCalls     bool
+	dropCustomTool  bool
+	unavailable     bool
 	upstreamMessage string
 }
 
@@ -53,6 +55,11 @@ func (f *fakeGateway) handler(t *testing.T, model Model) http.Handler {
 			_, _ = fmt.Fprintf(w, `{"error":{"type":"invalid_request_error","code":"unsupported_reasoning_effort","message":%q}}`, f.upstreamMessage)
 			return
 		}
+		if f.unavailable {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":{"type":"api_error","code":"routed_backend_unavailable","message":"vendor-x down"}}`))
+			return
+		}
 		hasImage := strings.Contains(string(raw), "image_url")
 		if hasImage && !model.Capabilities.Vision {
 			w.WriteHeader(http.StatusBadRequest)
@@ -79,7 +86,9 @@ func (f *fakeGateway) handler(t *testing.T, model Model) http.Handler {
 		if _, ok := body["tools"]; ok && !f.noToolCalls {
 			tools, _ := body["tools"].([]any)
 			first, _ := tools[0].(map[string]any)
-			if first["type"] == "custom" {
+			if first["type"] == "custom" && f.dropCustomTool {
+				msg["content"] = "hello"
+			} else if first["type"] == "custom" {
 				msg["tool_calls"] = []any{map[string]any{"id": "c1", "type": "custom", "custom": map[string]any{"name": "emit_text", "input": "hello"}}}
 			} else {
 				msg["tool_calls"] = []any{map[string]any{"id": "c1", "type": "function", "function": map[string]any{"name": "get_weather", "arguments": `{"city":"Paris"}`}}}
@@ -114,7 +123,7 @@ func runFakeProbe(t *testing.T, f *fakeGateway, m Model) probeReport {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rep, err := RunProbes(context.Background(), probeConfig{APIBase: base, APIKey: testKey, Timeout: 10 * time.Second}, []Model{m})
+	rep, err := RunProbes(context.Background(), probeConfig{APIBase: base, APIKey: testKey, Timeout: 10 * time.Second, RetryDelay: time.Millisecond}, []Model{m})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -172,6 +181,11 @@ func TestProbesCatchRegressions(t *testing.T) {
 		{"stream without usage", fakeGateway{promptTokens: 12, visionAnswer: "red", streamNoUsage: true}, "stream_sse"},
 		{"no tool calls", fakeGateway{promptTokens: 12, visionAnswer: "red", noToolCalls: true}, "tools_function_call"},
 	}
+	custom := probeTestModel(true, true)
+	rep := runFakeProbe(t, &fakeGateway{promptTokens: 12, visionAnswer: "red", dropCustomTool: true}, custom)
+	if _, ok := failedChecks(rep)["custom_tools_passthrough"]; !ok || !rep.Failed() {
+		t.Fatalf("dropped custom tool must fail: %v", failedChecks(rep))
+	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			rep := runFakeProbe(t, &tc.f, probeTestModel(true, false))
@@ -197,7 +211,7 @@ func TestProbeMetadataDriftAndMissingModel(t *testing.T) {
 	base, _ := validateAPIBase(srv.URL + "/v1")
 	ghost := m
 	ghost.ID = "acme/ghost"
-	rep, err := RunProbes(context.Background(), probeConfig{APIBase: base, APIKey: testKey, Timeout: 10 * time.Second}, []Model{m, ghost})
+	rep, err := RunProbes(context.Background(), probeConfig{APIBase: base, APIKey: testKey, Timeout: 10 * time.Second, StrictMetadata: true}, []Model{m, ghost})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -255,5 +269,34 @@ func TestSelectModels(t *testing.T) {
 	}
 	if _, err := selectModels(reg, "acme/unknown"); err == nil {
 		t.Fatal("unknown id must be rejected")
+	}
+}
+
+func TestProbeUnavailableRouteIsNotAFailure(t *testing.T) {
+	rep := runFakeProbe(t, &fakeGateway{unavailable: true}, probeTestModel(true, false))
+	if rep.Failed() || rep.Models[0].Result != resultUnavailable {
+		t.Fatalf("capacity outage must be reported as unavailable, got %+v", rep.Models[0])
+	}
+	if strings.Contains(rep.SummaryMarkdown(), "vendor-x") {
+		t.Fatal("upstream message leaked")
+	}
+}
+
+func TestProbeMetadataDriftAdvisoryUnlessStrict(t *testing.T) {
+	m := probeTestModel(false, false)
+	served := m
+	served.MaxOutputTokens = 1024
+	f := &fakeGateway{promptTokens: 12}
+	srv := httptest.NewServer(f.handler(t, served))
+	defer srv.Close()
+	base, _ := validateAPIBase(srv.URL + "/v1")
+	for _, strict := range []bool{false, true} {
+		rep, err := RunProbes(context.Background(), probeConfig{APIBase: base, APIKey: testKey, Timeout: 10 * time.Second, StrictMetadata: strict}, []Model{m})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rep.Failed() != strict {
+			t.Fatalf("strict=%v: Failed()=%v report=%+v", strict, rep.Failed(), rep.Models[0])
+		}
 	}
 }

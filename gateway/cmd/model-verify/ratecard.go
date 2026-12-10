@@ -81,6 +81,9 @@ func ValidateRateCardParity(reg *Registry, rowKeys []string) []error {
 			errs = append(errs, fmt.Errorf("%s: orphan[%d] id must be non-empty without surrounding whitespace", orphansFileName, i))
 			continue
 		}
+		for _, problem := range publicSafetyProblems(o.ID, o.Reason) {
+			errs = append(errs, fmt.Errorf("%s: orphan[%d]: %s", orphansFileName, i, problem))
+		}
 		if len(strings.TrimSpace(o.Reason)) < 10 {
 			errs = append(errs, fmt.Errorf("%s: orphan %q needs a reason", orphansFileName, o.ID))
 		}

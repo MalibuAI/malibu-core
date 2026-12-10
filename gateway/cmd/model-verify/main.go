@@ -43,6 +43,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	modelsArg := fs.String("models", "", "comma-separated canonical ids or catalog/models/... TOML paths to probe (default: all active models)")
 	concurrency := fs.Int("concurrency", 4, "models probed in parallel")
 	timeout := fs.Duration("timeout", 120*time.Second, "per-request timeout for live probes")
+	strictMetadata := fs.Bool("strict-metadata", false, "fail live probes on registry vs GET /models metadata drift (default: advisory)")
 	reportPath := fs.String("report", "", "write the sanitized JSON probe report to this path")
 	snapRoutes := fs.String("snapshot-routes", "", "host-side route topology JSON; emits an unsigned "+routerSnapshotSchemaV1+" body")
 	snapOut := fs.String("snapshot-out", "", "output path for -snapshot-routes (default: stdout)")
@@ -153,6 +154,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		APIKey:      strings.TrimSpace(os.Getenv("MALIBU_API_KEY")),
 		Concurrency: *concurrency,
 		Timeout:     *timeout,
+
+		StrictMetadata: *strictMetadata,
 	}, targets)
 	if err != nil {
 		fmt.Fprintf(stderr, "live probes: %v\n", err)
@@ -166,7 +169,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout)
 		for _, c := range m.Checks {
 			if !c.Pass {
-				fmt.Fprintf(stdout, "        - %s: %s\n", c.Name, c.Detail)
+				label := ""
+				if c.Advisory {
+					label = " (advisory)"
+				}
+				fmt.Fprintf(stdout, "        - %s%s: %s\n", c.Name, label, c.Detail)
 			}
 		}
 	}

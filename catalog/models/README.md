@@ -5,6 +5,11 @@ verified limits, and verified capabilities. Everything that needs model
 metadata (router snapshots, `/v1/models` consumers, malibu.tech docs, Console,
 models.dev sync) is generated from these files.
 
+> **Rollout status.** Runtime does not read these files yet. Production
+> route metadata still comes from host config and signed router snapshots.
+> Until snapshots are built with `-snapshot-routes` (below), the daily strict
+> probe run is what catches drift between this registry and `/v1/models`.
+
 The registry is static and git-reviewed. It never holds runtime state or
 prices: health, circuit breakers, discovery, and the signed rate card stay in
 the dynamic runtime layer. It also never holds routing topology or
@@ -54,7 +59,9 @@ probe_evidence = "https://github.com/MalibuAI/malibu-core/actions/runs/<run-id>"
 ```
 
 Unknown keys, missing keys, symlinks, and files outside the layout fail the
-check. String values are linted for URLs, IP addresses, local paths, and
+check. Efforts must follow the canonical order (`none`, `minimal`, `low`,
+`medium`, `high`, `xhigh`, `max`). Aliases are ASCII `<org>/<model>` or
+`<model>` and unique. String values are linted for URLs, IP addresses, local paths, and
 credential-shaped values.
 
 ## Commands
@@ -67,7 +74,8 @@ MALIBU_API_KEY=... make model-registry-probe MODELS=acme/widget-1   # live probe
 
 `make model-registry-check` runs in CI on every PR. The
 `model-registry-probe` workflow runs live probes for changed model files on
-PRs and for any subset on manual dispatch.
+PRs (every active model when the verifier changes), for every active model
+daily on `main`, and for any subset on manual dispatch from `main`.
 
 ## Live probes
 
@@ -77,16 +85,34 @@ For each selected model the verifier checks, against `GET /v1/models` and
 - metadata parity with the live catalog (limits, capabilities, aliases, created)
 - basic chat: valid `finish_reason`, non-empty usage, and `prompt_tokens` at
   most 40 for a 10-token prompt (hidden prompt bloat)
-- `vision = true`: a 1x1 red PNG must be identified as red;
+- `vision = true`: a solid red 64x64 PNG must be identified as red (a 1x1
+  image is degenerate after encoder resizing and gave false negatives);
   `vision = false`: an image must get HTTP 400 `unsupported_media`
 - `tools = true`: a function tool call with valid JSON arguments
-- `custom_tools = true`: `type = "custom"` tool passthrough succeeds
+  (`tool_choice = "auto"` with an explicit instruction)
+- `custom_tools = true`: with the custom tool forced via `tool_choice`, the
+  response contains a `type = "custom"` call with input
 - every `supported_reasoning_efforts` value returns HTTP 200
 - streaming SSE: valid chunks, terminal `finish_reason`, usage with
   `stream_options.include_usage`, and `[DONE]`
 
+A model passes only when every behavioral check passes. HTTP 429/502/503
+after one retry marks the model `unavailable` for that run (runtime state,
+not a registry defect). Metadata parity is advisory on PRs, because
+production serves the old values until the merged registry is deployed, and
+strict on the daily and manual runs.
+
 Probe reports record only status codes, error codes, and assertion results,
 never raw upstream messages or model output.
+
+## Verification status
+
+`catalog/dist/verified-models.json` lists every registry model with
+`verification.status`. It is `verified` only when the TOML has a
+`[verification]` block pointing at a probe run where that model passed;
+otherwise it is `unverified` (declared, not yet probe-proven). Add the block
+after a passing run; do not add it for models that failed or were
+unavailable.
 
 ## Router snapshots
 

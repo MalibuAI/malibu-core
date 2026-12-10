@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -179,9 +181,15 @@ func hasSpendablePrepaidBalance(payload []byte) bool {
 	if json.Unmarshal(payload, &balance) != nil {
 		return false
 	}
-	return strings.Trim(balance.Available, "0.") != "" ||
-		strings.Trim(balance.CreditBalance, "0.") != "" ||
+	return positiveDecimal(balance.Available) || positiveDecimal(balance.CreditBalance) ||
 		balance.Status == "credited"
+}
+
+// positiveDecimal reports a finite decimal string above zero; empty,
+// malformed, zero and negative amounts are not spendable.
+func positiveDecimal(v string) bool {
+	f, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+	return err == nil && f > 0 && !math.IsInf(f, 0)
 }
 
 const prepaidZeroProbeCooldown = 5 * time.Second

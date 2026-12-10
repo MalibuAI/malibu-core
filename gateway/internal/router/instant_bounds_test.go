@@ -205,3 +205,21 @@ func TestInstantFundingProbeFollowsSpendableBalance(t *testing.T) {
 		t.Fatal("an emptied account kept its funded limits")
 	}
 }
+
+func TestHasSpendablePrepaidBalance(t *testing.T) {
+	for body, want := range map[string]bool{
+		`{"available":"0.400000"}`:                    true,
+		`{"credit_balance":"1"}`:                      true,
+		`{"status":"credited"}`:                       true,
+		`{"paid":"5.000000","available":"0.000000"}`:  false,
+		`{"available":"-0.500000"}`:                   false,
+		`{"available":"abc","credit_balance":"0.00"}`: false,
+		`{"available":"NaN"}`:                         false,
+		`{"available":"Inf"}`:                         false,
+		`not json`:                                    false,
+	} {
+		if got := hasSpendablePrepaidBalance([]byte(body)); got != want {
+			t.Errorf("hasSpendablePrepaidBalance(%s) = %v, want %v", body, got, want)
+		}
+	}
+}

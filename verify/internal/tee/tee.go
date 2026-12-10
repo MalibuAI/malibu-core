@@ -1,11 +1,13 @@
 // Package tee verifies Malibu Intel TDX hardware attestation bundles bound to
 // EHBP RFC 9458 HPKE keys and Confined ZDR profile digests (SPEC-054, #20).
 //
-// Scope: this stdlib-only verifier performs structural Intel TDX v4/v5 quote
-// parsing (`tee_type`, v5 `body_type`/`body_size`) and constant-time
-// `report_data` binding verification (`SHA256(ohttp-keys) || confinement_hash`).
-// It does NOT verify the Intel DCAP ECDSA-P256 / PCK certificate chain;
-// `Result.QuoteSignatureVerified` is always explicitly reported as `false`.
+// Scope: this stdlib-only verifier parses Intel TDX v4/v5 quotes, verifies the
+// Intel DCAP ECDSA-P256 quote signature, QE report, and PCK certificate chain
+// against a pinned Intel SGX Root CA (see dcap.go), checks constant-time
+// `report_data` binding (`SHA256(ohttp-keys) || confinement_hash`), and can pin
+// expected MRTD / RTMR0-3 measurements. `Result.QuoteSignatureVerified` is true
+// only when the full DCAP chain verified. TCB level, QE Identity, and PCK CRL
+// collateral from Intel PCS are not evaluated (`tcb_status: not_evaluated`).
 //
 // Zero external dependencies (Go standard library only).
 package tee
@@ -25,6 +27,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 )
 
 const (
@@ -66,10 +69,20 @@ type VerifyOptions struct {
 	ExpectedConfinementHash string
 	ExpectedWeightRootHash  string
 	ExpectedBinaryProofHash string
-	RequireAttested         bool
-	RequireRAMOnlyKey       bool
-	AllowInsecureHTTP       bool
+	// ExpectedMRTD / ExpectedRTMR pin 96-hex (48-byte) TD measurements. Pins
+	// are only satisfied by measurements from a DCAP-verified quote.
+	ExpectedMRTD          string
+	ExpectedRTMR          [4]string
+	RequireAttested       bool
+	RequireRAMOnlyKey     bool
+	RequireQuoteSignature bool
+	AllowInsecureHTTP     bool
+	// Now overrides the certificate validity time (zero means time.Now()).
+	Now time.Time
 }
+
+// TCBStatusNotEvaluated reports that Intel PCS TCB/QE Identity/CRL collateral was not checked.
+const TCBStatusNotEvaluated = "not_evaluated"
 
 // CheckResult records an individual cryptographic or policy check outcome.
 type CheckResult struct {
@@ -80,21 +93,24 @@ type CheckResult struct {
 
 // Result is the structured verification output for `macprovider-verify tee`.
 type Result struct {
-	Valid                  bool          `json:"valid"`
-	Status                 string        `json:"status"`
-	QuoteSignatureVerified bool          `json:"quote_signature_verified"`
-	KeyID                  string        `json:"key_id,omitempty"`
-	OHTTPKeysSHA256        string        `json:"ohttp_keys_sha256,omitempty"`
-	ReportDataHex          string        `json:"report_data_hex,omitempty"`
-	ConfinementHash        string        `json:"confinement_hash,omitempty"`
-	ModelWeightRootHash    string        `json:"model_weight_root_hash,omitempty"`
-	BinaryZDRProofSHA256   string        `json:"binary_zdr_proof_sha256,omitempty"`
-	Boundary               string        `json:"boundary,omitempty"`
-	RAMOnlyKey             bool          `json:"ram_only_key"`
-	Attested               bool          `json:"attested"`
-	QuoteVersion           int           `json:"quote_version,omitempty"`
-	Checks                 []CheckResult `json:"checks"`
-	Reasons                []string      `json:"reasons,omitempty"`
+	Valid                  bool             `json:"valid"`
+	Status                 string           `json:"status"`
+	QuoteSignatureVerified bool             `json:"quote_signature_verified"`
+	KeyID                  string           `json:"key_id,omitempty"`
+	OHTTPKeysSHA256        string           `json:"ohttp_keys_sha256,omitempty"`
+	ReportDataHex          string           `json:"report_data_hex,omitempty"`
+	ConfinementHash        string           `json:"confinement_hash,omitempty"`
+	ModelWeightRootHash    string           `json:"model_weight_root_hash,omitempty"`
+	BinaryZDRProofSHA256   string           `json:"binary_zdr_proof_sha256,omitempty"`
+	Boundary               string           `json:"boundary,omitempty"`
+	RAMOnlyKey             bool             `json:"ram_only_key"`
+	Attested               bool             `json:"attested"`
+	QuoteVersion           int              `json:"quote_version,omitempty"`
+	TDXMeasurements        *TDXMeasurements `json:"tdx_measurements,omitempty"`
+	PCKRootSHA256          string           `json:"pck_root_sha256,omitempty"`
+	TCBStatus              string           `json:"tcb_status,omitempty"`
+	Checks                 []CheckResult    `json:"checks"`
+	Reasons                []string         `json:"reasons,omitempty"`
 }
 
 // ParseTDXQuoteReportData extracts the 64-byte report_data and quote version
@@ -242,24 +258,19 @@ func Verify(ohttpKeys []byte, bundle AttestationBundle, opts VerifyOptions) Resu
 				}
 			}
 
-			// 6. TDX quote structural & report_data binding
-			if bundle.Attested || opts.RequireAttested || strings.TrimSpace(bundle.QuoteHex) != "" {
+			// 6. TDX quote: Intel DCAP signature chain, then report_data binding
+			if bundle.Attested || opts.RequireAttested || opts.RequireQuoteSignature || strings.TrimSpace(bundle.QuoteHex) != "" {
 				if !bundle.Attested || strings.TrimSpace(bundle.QuoteHex) == "" {
 					fail("tdx_quote_present", "TDX hardware attestation quote is missing or unattested")
 				} else {
-					quotedRD, qVer, qErr := ParseTDXQuoteReportData(bundle.QuoteHex)
-					res.QuoteVersion = qVer
-					if qErr != nil {
-						fail("tdx_quote_parse", qErr.Error())
-					} else if subtle.ConstantTimeCompare(quotedRD[:], rdBytes) != 1 {
-						fail("tdx_quote_report_data_binding", "TDX quote embedded report_data does not match report_data_hex")
-					} else {
-						pass("tdx_quote_report_data_binding", fmt.Sprintf("TDX v%d report_data binding matches (Intel DCAP PCK signature not verified locally)", qVer))
-					}
+					verifyQuote(&res, bundle.QuoteHex, rdBytes, opts, pass, fail)
 				}
 			}
 		}
 	}
+
+	// 6b. Optional pinned TD measurements (only from a DCAP-verified quote)
+	checkMeasurementPins(&res, opts, pass, fail)
 
 	// 7. RAM-only HPKE key policy
 	if opts.RequireRAMOnlyKey {

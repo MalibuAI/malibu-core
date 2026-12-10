@@ -50,9 +50,24 @@ func TestRunTEEReturnsValidInvalidAndUsageExitCodes(t *testing.T) {
 	defer srv.Close()
 
 	var out, errBuf bytes.Buffer
+	// The default requires an Intel DCAP-signed quote: an unsigned synthetic quote fails closed.
+	if code := runTEEWithClient([]string{"--url", srv.URL, "--json"}, &out, &errBuf, srv.Client()); code != exitInvalid {
+		t.Fatalf("unsigned quote with default --require-quote-signature exit = %d, want %d", code, exitInvalid)
+	}
+	out.Reset()
+	errBuf.Reset()
+
+	// Measurement pins must be 96 hex characters.
+	if code := runTEEWithClient([]string{"--url", srv.URL, "--expected-rtmr3", "abcd"}, &out, &errBuf, srv.Client()); code != exitUsage {
+		t.Fatalf("bad --expected-rtmr3 exit = %d, want %d", code, exitUsage)
+	}
+	out.Reset()
+	errBuf.Reset()
+
 	code := runTEEWithClient([]string{
 		"--url", srv.URL,
 		"--expected-confinement-hash", hex.EncodeToString(confSum[:]),
+		"--require-quote-signature=false",
 		"--json",
 	}, &out, &errBuf, srv.Client())
 	if code != exitValid {
@@ -86,6 +101,7 @@ func TestRunTEEReturnsValidInvalidAndUsageExitCodes(t *testing.T) {
 	code = runTEEWithClient([]string{
 		"--url", srv.URL,
 		"--expected-confinement-hash", "0000000000000000000000000000000000000000000000000000000000000000",
+		"--require-quote-signature=false",
 	}, &out, &errBuf, srv.Client())
 	if code != exitInvalid {
 		t.Fatalf("exit = %d, want %d on confinement mismatch", code, exitInvalid)

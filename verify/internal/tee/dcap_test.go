@@ -1,0 +1,224 @@
+package tee
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"os"
+	"strings"
+	"testing"
+	"time"
+)
+
+var dcapTestNow = time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
+
+// loadQuote returns a test vector trimmed to its signed length (the upstream
+// v4 vector carries an unsigned "extra bytes" test marker).
+func loadQuote(t *testing.T, name string) []byte {
+	t.Helper()
+	raw, err := os.ReadFile("testdata/dcap/" + name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signed := tdxQuoteHeaderSize + tdxTDReportSizeTD10
+	if binary.LittleEndian.Uint16(raw[0:2]) == 5 {
+		signed = tdxQuoteHeaderSize + tdxQuoteV5BodyDescriptor + int(binary.LittleEndian.Uint32(raw[50:54]))
+	}
+	sigLen := int(binary.LittleEndian.Uint32(raw[signed : signed+4]))
+	return raw[:signed+4+sigLen]
+}
+
+func TestVerifyDCAPQuoteRealVectors(t *testing.T) {
+	for _, tc := range []struct {
+		file    string
+		version int
+	}{{"tdx_v4_quote.dat", 4}, {"tdx_v5_quote.dat", 5}} {
+		raw := loadQuote(t, tc.file)
+		res, err := VerifyDCAPQuote(raw, dcapTestNow)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.file, err)
+		}
+		if res.QuoteVersion != tc.version || res.RootFingerprint != IntelSGXRootCASHA256 {
+			t.Fatalf("%s: unexpected result %+v", tc.file, res)
+		}
+		for i, m := range []string{res.Measurements.MRTD, res.Measurements.RTMR0, res.Measurements.RTMR1, res.Measurements.RTMR2, res.Measurements.RTMR3} {
+			if len(m) != tdxMeasurementHexLen {
+				t.Fatalf("%s: measurement %d has length %d", tc.file, i, len(m))
+			}
+		}
+	}
+}
+
+func TestVerifyDCAPQuoteRejectsTampering(t *testing.T) {
+	base := loadQuote(t, "tdx_v4_quote.dat")
+	signedEnd := tdxQuoteHeaderSize + tdxTDReportSizeTD10
+	sigStart := signedEnd + 4
+	certStart := sigStart + ecdsaSigSize + ecdsaPubKeySize + 6
+	cases := map[string]func([]byte) []byte{
+		"report_data":       func(b []byte) []byte { b[tdxQuoteHeaderSize+tdxBodyReportDataOffset] ^= 1; return b },
+		"mrtd":              func(b []byte) []byte { b[tdxQuoteHeaderSize+tdxMRTDOffset] ^= 1; return b },
+		"header":            func(b []byte) []byte { b[12] ^= 1; return b },
+		"quote_signature":   func(b []byte) []byte { b[sigStart] ^= 1; return b },
+		"attestation_key":   func(b []byte) []byte { b[sigStart+ecdsaSigSize+5] ^= 1; return b },
+		"qe_report":         func(b []byte) []byte { b[certStart+10] ^= 1; return b },
+		"qe_report_sig":     func(b []byte) []byte { b[certStart+sgxReportBodySize+3] ^= 1; return b },
+		"non_zero_trailing": func(b []byte) []byte { return append(b, 0x01) },
+		"truncated":         func(b []byte) []byte { return b[:len(b)-10] },
+		"wrong_tee_type":    func(b []byte) []byte { b[4] = 0x00; return b },
+		"pck_chain_pem": func(b []byte) []byte {
+			i := bytes.Index(b, []byte("-----BEGIN CERTIFICATE-----"))
+			b[i+40] ^= 1
+			return b
+		},
+	}
+	for name, mutate := range cases {
+		q := mutate(append([]byte(nil), base...))
+		if _, err := VerifyDCAPQuote(q, dcapTestNow); err == nil {
+			t.Fatalf("%s: tampered quote verified", name)
+		}
+	}
+	// Zero padding after the signature data is unsigned but tolerated.
+	if _, err := VerifyDCAPQuote(append(append([]byte(nil), base...), make([]byte, 64)...), dcapTestNow); err != nil {
+		t.Fatalf("zero-padded quote rejected: %v", err)
+	}
+	// The unmodified upstream vector has a non-zero marker after the quote.
+	full, _ := os.ReadFile("testdata/dcap/tdx_v4_quote.dat")
+	if _, err := VerifyDCAPQuote(full, dcapTestNow); err == nil || !strings.Contains(err.Error(), "trailing") {
+		t.Fatalf("expected trailing-bytes rejection, got %v", err)
+	}
+}
+
+func TestVerifyDCAPQuoteRejectsExpiredChainAndForeignRoot(t *testing.T) {
+	raw := loadQuote(t, "tdx_v4_quote.dat")
+	if _, err := VerifyDCAPQuote(raw, time.Date(2050, 1, 1, 0, 0, 0, 0, time.UTC)); err == nil {
+		t.Fatal("expired PCK chain verified")
+	}
+	// Trust comes only from the pinned root: a chain missing the intermediate
+	// CA cannot reach it, whatever root copy the quote embeds.
+	q := parseOrFail(t, raw)
+	pems := bytes.SplitAfter(q.pckChainPEM, []byte("-----END CERTIFICATE-----\n"))
+	leafAndRoot := append(append([]byte(nil), pems[0]...), pems[2]...)
+	if _, err := verifyPCKChain(leafAndRoot, dcapTestNow); err == nil {
+		t.Fatal("chain without intermediate CA verified")
+	}
+	if _, err := verifyPCKChain(pems[0], dcapTestNow); err == nil {
+		t.Fatal("leaf-only chain verified")
+	}
+	if _, err := verifyPCKChain(q.pckChainPEM, dcapTestNow); err != nil {
+		t.Fatalf("intact chain rejected: %v", err)
+	}
+}
+
+func parseOrFail(t *testing.T, raw []byte) *parsedQuote {
+	t.Helper()
+	q, err := parseTDXQuote(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return q
+}
+
+func TestPinnedIntelRootFingerprint(t *testing.T) {
+	root, err := pinnedIntelRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(root.Raw)
+	if hex.EncodeToString(sum[:]) != IntelSGXRootCASHA256 || root.Subject.CommonName != "Intel SGX Root CA" {
+		t.Fatalf("unexpected pinned root %s", root.Subject)
+	}
+}
+
+// realQuoteBundle builds a bundle around a real quote. The real quote's
+// report_data cannot be reproduced from synthetic keys, so key binding is
+// expected to fail while DCAP checks are exercised.
+func realQuoteBundle(t *testing.T) AttestationBundle {
+	raw := loadQuote(t, "tdx_v5_quote.dat")
+	res, err := VerifyDCAPQuote(raw, dcapTestNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return AttestationBundle{
+		ReportDataHex: hex.EncodeToString(res.ReportData[:]),
+		Boundary:      "tee",
+		RAMOnlyKey:    true,
+		Attested:      true,
+		QuoteHex:      hex.EncodeToString(raw),
+	}
+}
+
+func checkByName(res Result, name string) (CheckResult, bool) {
+	for _, c := range res.Checks {
+		if c.Name == name {
+			return c, true
+		}
+	}
+	return CheckResult{}, false
+}
+
+func TestVerifyReportsDCAPAndMeasurementPins(t *testing.T) {
+	bundle := realQuoteBundle(t)
+	dcap, _ := VerifyDCAPQuote(loadQuote(t, "tdx_v5_quote.dat"), dcapTestNow)
+	m := dcap.Measurements
+
+	res := Verify([]byte("keys"), bundle, VerifyOptions{
+		RequireAttested:       true,
+		RequireQuoteSignature: true,
+		ExpectedMRTD:          m.MRTD,
+		ExpectedRTMR:          [4]string{m.RTMR0, "", m.RTMR2, strings.ToUpper(m.RTMR3)},
+		Now:                   dcapTestNow,
+	})
+	if !res.QuoteSignatureVerified || res.TDXMeasurements == nil || res.TCBStatus != TCBStatusNotEvaluated {
+		t.Fatalf("expected DCAP-verified result, got %+v", res)
+	}
+	for _, name := range []string{"tdx_quote_dcap_signature", "tdx_quote_report_data_binding", "expected_mrtd", "expected_rtmr0", "expected_rtmr2", "expected_rtmr3"} {
+		if c, ok := checkByName(res, name); !ok || !c.Passed {
+			t.Fatalf("check %s = %+v (present=%v)", name, c, ok)
+		}
+	}
+	if res.Valid {
+		t.Fatal("synthetic keys cannot match a real quote's report_data; result must be INVALID")
+	}
+
+	// Wrong pin fails.
+	wrong := strings.Repeat("00", tdxMeasurementSize)
+	res = Verify([]byte("keys"), bundle, VerifyOptions{RequireQuoteSignature: true, ExpectedRTMR: [4]string{"", wrong}, Now: dcapTestNow})
+	if c, _ := checkByName(res, "expected_rtmr1"); c.Passed {
+		t.Fatal("wrong RTMR1 pin passed")
+	}
+	// Malformed pin fails.
+	res = Verify([]byte("keys"), bundle, VerifyOptions{ExpectedMRTD: "abcd", Now: dcapTestNow})
+	if c, _ := checkByName(res, "expected_mrtd"); c.Passed {
+		t.Fatal("malformed MRTD pin passed")
+	}
+}
+
+func TestVerifyRequireQuoteSignatureRejectsUnsignedQuote(t *testing.T) {
+	keys := []byte{0x00, 0x2d, 0x01}
+	sum := sha256.Sum256(keys)
+	var rd [ReportDataSize]byte
+	copy(rd[:32], sum[:])
+	bundle := AttestationBundle{
+		OHTTPKeysSHA256: hex.EncodeToString(sum[:]),
+		ReportDataHex:   hex.EncodeToString(rd[:]),
+		Boundary:        "tee",
+		RAMOnlyKey:      true,
+		Attested:        true,
+		QuoteHex:        makeSyntheticTDXQuoteHex(4, tdxTeeTypeTDX, 0, tdxV5BodySizeTD10, rd),
+	}
+	res := Verify(keys, bundle, VerifyOptions{RequireAttested: true, RequireRAMOnlyKey: true, RequireQuoteSignature: true})
+	if res.Valid || res.QuoteSignatureVerified {
+		t.Fatalf("unsigned synthetic quote must fail when signature is required: %+v", res)
+	}
+	// Measurement pins never pass without a DCAP-verified quote.
+	res = Verify(keys, bundle, VerifyOptions{RequireAttested: true, ExpectedMRTD: strings.Repeat("00", tdxMeasurementSize)})
+	if c, _ := checkByName(res, "expected_mrtd"); c.Passed || res.Valid {
+		t.Fatalf("MRTD pin passed on unverified quote: %+v", res)
+	}
+	// Without the signature requirement the structural binding still verifies.
+	res = Verify(keys, bundle, VerifyOptions{RequireAttested: true, RequireRAMOnlyKey: true})
+	if !res.Valid || res.QuoteSignatureVerified {
+		t.Fatalf("structural-only verification changed: %+v", res)
+	}
+}

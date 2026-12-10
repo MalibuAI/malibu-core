@@ -29,7 +29,10 @@ func runTEEWithClient(args []string, stdout, stderr io.Writer, httpClient *http.
 	var expectedConf string
 	var expectedWeight string
 	var expectedProof string
+	var expectedMRTD string
+	var expectedRTMR [4]string
 	var requireAttested bool
+	var requireQuoteSig bool
 	var requireRAMOnly bool
 	var allowInsecureHTTP bool
 	var asJSON bool
@@ -40,6 +43,11 @@ func runTEEWithClient(args []string, stdout, stderr io.Writer, httpClient *http.
 	fs.StringVar(&expectedConf, "expected-confinement-hash", "", "optional 64-hex SHA-256 confinement profile digest to pin")
 	fs.StringVar(&expectedWeight, "expected-weight-hash", "", "optional 64-hex dm-verity model weight root hash to pin (#18)")
 	fs.StringVar(&expectedProof, "expected-binary-proof", "", "optional 64-hex Tier 3 binary ZDR proof digest to pin (#15)")
+	fs.StringVar(&expectedMRTD, "expected-mrtd", "", "optional 96-hex Intel TDX MRTD to pin (requires a DCAP-verified quote)")
+	for i := range expectedRTMR {
+		fs.StringVar(&expectedRTMR[i], fmt.Sprintf("expected-rtmr%d", i), "", fmt.Sprintf("optional 96-hex Intel TDX RTMR%d to pin (requires a DCAP-verified quote)", i))
+	}
+	fs.BoolVar(&requireQuoteSig, "require-quote-signature", true, "require Intel DCAP ECDSA-P256 quote signature, QE report, and PCK chain verification to the pinned Intel SGX Root CA")
 	fs.BoolVar(&requireAttested, "require-attested", true, "require a valid hardware TDX quote committing to report_data")
 	fs.BoolVar(&requireRAMOnly, "require-ram-only", true, "require ram_only_key=true")
 	fs.BoolVar(&allowInsecureHTTP, "allow-insecure-http", false, "allow cleartext http:// for non-loopback hosts (not recommended)")
@@ -81,6 +89,17 @@ func runTEEWithClient(args []string, stdout, stderr io.Writer, httpClient *http.
 		}
 	}
 
+	measurementPins := map[string]string{"--expected-mrtd": expectedMRTD}
+	for i, v := range expectedRTMR {
+		measurementPins[fmt.Sprintf("--expected-rtmr%d", i)] = v
+	}
+	for flagName, v := range measurementPins {
+		if strings.TrimSpace(v) != "" && !tee.ValidateMeasurementPin(v) {
+			fmt.Fprintf(stderr, "usage error: %s must be 96 hex characters\n", flagName)
+			return exitUsage
+		}
+	}
+
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: timeout}
 	}
@@ -91,7 +110,10 @@ func runTEEWithClient(args []string, stdout, stderr io.Writer, httpClient *http.
 		ExpectedConfinementHash: expectedConf,
 		ExpectedWeightRootHash:  expectedWeight,
 		ExpectedBinaryProofHash: expectedProof,
+		ExpectedMRTD:            expectedMRTD,
+		ExpectedRTMR:            expectedRTMR,
 		RequireAttested:         requireAttested,
+		RequireQuoteSignature:   requireQuoteSig,
 		RequireRAMOnlyKey:       requireRAMOnly,
 		AllowInsecureHTTP:       allowInsecureHTTP,
 	})
@@ -127,7 +149,14 @@ func runTEEWithClient(args []string, stdout, stderr io.Writer, httpClient *http.
 			if res.ConfinementHash != "" {
 				fmt.Fprintf(stdout, "  confinement_hash:  %s\n", res.ConfinementHash)
 			}
-			fmt.Fprintf(stdout, "  note: structural TDX report_data binding verified; Intel DCAP PCK signature verification is not performed locally\n")
+			if m := res.TDXMeasurements; m != nil {
+				fmt.Fprintf(stdout, "  mrtd:  %s\n  rtmr0: %s\n  rtmr1: %s\n  rtmr2: %s\n  rtmr3: %s\n", m.MRTD, m.RTMR0, m.RTMR1, m.RTMR2, m.RTMR3)
+			}
+			if res.QuoteSignatureVerified {
+				fmt.Fprintf(stdout, "  note: Intel DCAP quote signature, QE report, and PCK chain verified to pinned Intel SGX Root CA; TCB status not evaluated\n")
+			} else {
+				fmt.Fprintf(stdout, "  note: Intel DCAP quote signature NOT verified (structural report_data binding only)\n")
+			}
 			for _, reason := range res.Reasons {
 				fmt.Fprintf(stdout, "  FAIL: %s\n", reason)
 			}

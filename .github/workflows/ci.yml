@@ -229,6 +229,12 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
 
+      - name: Set up Go (the catalog verifier authenticates Tier-2 signatures with it)
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: coordinator/go.mod
+          cache: false
+
       - name: Install sqlite3 CLI
         run: command -v sqlite3 || (sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends sqlite3)
 

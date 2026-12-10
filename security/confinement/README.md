@@ -16,3 +16,45 @@ sha256sum security/confinement/gateway-tee.seccomp.json
 ```
 
 `tee-router` commits `SHA256(ohttp-keys) || confinement_profile_hash` into the 64-byte Intel TDX `report_data` exposed at `GET /v1/ehbp/attestation`.
+
+## Zero-exception `zdr_ramonly` enclave build
+
+`gateway/scripts/build-tee-router.sh` is the single owner of the enclave `tee-router`
+build. `build-linux.sh` and CI (`tee-router-zdr`, required by `ci-required`) call it:
+
+```bash
+cd gateway && bash scripts/build-tee-router.sh
+# dist/tee-router-linux-amd64                                  static zdr_ramonly binary
+# dist/tee-router-linux-amd64.binary-zdr-proof.json            malibu.binary-zdr-proof.v1
+# dist/tee-router-linux-amd64.confinement-manifest.json        malibu.confinement-manifest.v1
+```
+
+With `-tags zdr_ramonly`, `--key-file` / `ehbp.FromFile` is compiled out, so no code
+path persists HPKE keys. Setting `--key-file` or `TEE_ROUTER_KEY_FILE` on this build
+fails at startup. The script builds into a staging directory and runs
+`verify_binary_zdr.py --require-static` with **no `--allow-symbol` exceptions**. Only
+a passing binary is moved into `dist/`, so the shipped bytes are exactly the bytes the
+gate inspected. Then `gen_confinement_manifest.py` attaches the proof and records
+`-tags=zdr_ramonly` in `reproducible_build_flags`.
+
+The manifest generator rejects a proof when any of these hold:
+- it records exceptions or violations
+- the binary is not static
+- the banned policy is narrower than the default
+- it has no real symbol scan
+- its `binary_name` / `binary_sha256` match no `--artifact`
+
+Scope of the gate:
+- It bans `os.WriteFile`, the other write-only filesystem entry points, SQLite, exec,
+  plugin and ptrace symbols.
+- It cannot ban generic `os.OpenFile`, because `os.Open` needs it. A source-level
+  heuristic in `scripts/golden/lint_guards.py` (Confined ZDR No-Write Guard) flags literal
+  write-flag opens and raw open syscalls in `ehbp/` and `gateway/cmd/tee-router/`. It does
+  not trace flags held in variables, aliased imports or numeric syscalls.
+- It is a symbol-level heuristic, not a machine-code proof. Runtime confinement (seccomp,
+  read-only rootfs) remains the enforcement layer.
+
+To pin the deployed proof, pass the proof's SHA-256 to `tee-router
+--binary-zdr-proof-sha256` (`TEE_ROUTER_BINARY_ZDR_PROOF_SHA256`). It is then exposed at
+`GET /v1/ehbp/attestation`, and clients can check it with `macprovider-verify tee
+--expected-binary-proof`.

@@ -188,6 +188,22 @@ class TestGoldenGuards(unittest.TestCase):
             tee_main.write_text("package main\nvar plainBody []byte\ntype x struct{ l *slog.Logger }\n", encoding="utf-8")
             self.assertFalse(any("ADR-004/ZDR" in f for f in lint_guards.check_repo(root)))
 
+            # 6. Write-mode file opens in the enclave path are rejected (#43).
+            write_opens = [
+                "f, _ := os.OpenFile(p, os.O_CREATE|os.O_WRONLY, 0o600)",
+                "f, _ := os.OpenFile(p,\n\t\tos.O_RDWR, 0)",
+                "f, _ := os.Create(p)",
+                "fd, _ := syscall.Open(p, 0, 0)",
+                "syscall.Syscall(syscall.SYS_OPENAT, 0, 0, 0)",
+            ]
+            for snippet in write_opens:
+                tee_main.write_text("package main\nfunc persist(p string) {\n\t" + snippet + "\n}\n", encoding="utf-8")
+                findings = lint_guards.check_repo(root)
+                self.assertTrue(any("write-mode file open" in f for f in findings), (snippet, findings))
+            # Read-only opens stay allowed.
+            tee_main.write_text("package main\nfunc read(p string) {\n\tf, _ := os.Open(p)\n\t_ = f\n}\n", encoding="utf-8")
+            self.assertFalse(any("write-mode file open" in f for f in lint_guards.check_repo(root)))
+
 
 if __name__ == "__main__":
     unittest.main()

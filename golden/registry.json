@@ -193,6 +193,8 @@
         "gateway/internal/router/stream_ordering.go",
         "gateway/internal/router/stream_fsm.go",
         "gateway/cmd/tee-router/main.go",
+        "gateway/cmd/tee-router/keyfile_disk.go",
+        "gateway/cmd/tee-router/keyfile_ramonly.go",
         "coordinator/internal/buyer/catalog_models.go",
         "coordinator/internal/buyer/model_capabilities.go",
         "coordinator/internal/buyer/server.go",
@@ -273,6 +275,7 @@
         "billing.sqlite:prepaid_deposit_intents",
         "billing.sqlite:prepaid_tron_deposit_addresses",
         "billing.sqlite:prepaid_tron_watch",
+        "billing.sqlite:prepaid_tron_rejected_txs",
         "billing.sqlite:prepaid_balances",
         "billing.sqlite:prepaid_holds",
         "billing.sqlite:promo_credit_balances",
@@ -533,7 +536,9 @@
         "ehbp/identity.go",
         "ehbp/middleware.go",
         "ehbp/tdx_binding.go",
-        "gateway/cmd/tee-router/main.go"
+        "gateway/cmd/tee-router/main.go",
+        "gateway/cmd/tee-router/keyfile_disk.go",
+        "gateway/cmd/tee-router/keyfile_ramonly.go"
       ],
       "formal_spec": "golden/specs/zdr-confinement.spec.json",
       "broken_config": "golden/specs/zdr-confinement.broken.json",

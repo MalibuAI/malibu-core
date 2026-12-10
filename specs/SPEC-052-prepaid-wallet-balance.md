@@ -1,6 +1,6 @@
 # SPEC-052 - Prepaid Wallet Balance
 
-**Version:** 0.1.0
+**Version:** 0.2.0
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/Augustas11/macprovider/issues/2644
@@ -9,7 +9,7 @@ Issue: https://github.com/Augustas11/macprovider/issues/2644
 {
   "spec_id": "SPEC-052",
   "title": "Prepaid Wallet Balance",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "path": "specs/SPEC-052-prepaid-wallet-balance.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -36,11 +36,11 @@ Issue: https://github.com/Augustas11/macprovider/issues/2644
 A buyer adds USDC from a wallet to a balance and pays per request from it, with
 or without a Malibu sign-in. Free daily tokens stay free and are used first.
 
-Out of scope: cards and fiat, automatic top-ups, refunds to a wallet, other
-tokens and chains, SPEC-040 wallet sessions and demo traffic. Direct ERC-20
-Base USDC deposits, isolated promotional credits, affiliate revshare, and
-Console payout account wallet binding / read-only summary are specified in
-**SPEC-053**.
+Out of scope: cards and fiat, automatic top-ups, refunds to a wallet, SPEC-040
+wallet sessions and demo traffic. Direct ERC-20 Base USDC deposits, watch-only
+BIP-44 Tron TRC-20 USDT deposits (`tron_trc20`), isolated promotional credits,
+affiliate revshare, and Console payout account wallet binding / read-only
+summary are specified in **SPEC-053**.
 
 ## 2. Dependencies and authority
 
@@ -101,7 +101,11 @@ credit.
 
 ### SPEC-052-R005 - Account surface
 
-`GET /v1/balance` returns paid, spent, held and available USDC.
+`GET /v1/balance` returns paid, spent, held and available balance, along with
+`deposit_rails` (listing enabled rails among `base_usdc` and `tron_trc20`) and,
+when the Tron TRC-20 USDT rail is enabled, the `tron_trc20` rail descriptor
+(`enabled`, `chain`, `asset`, `usdt_contract`, `min_confirmations`,
+`min_deposit_usdt`, `min_deposit_units`) as specified in **SPEC-053-R006**.
 `POST /v1/balance/account` issues an API key without a sign-in. It counts toward
 the SPEC-006 signup limit and closes with signup. Such an account has no free quota, and its key is the only way to
 its balance. The key is issued before any payment and never in exchange for a
@@ -116,4 +120,5 @@ one wallet top-up followed by one paid request through the Malibu gateway.
 
 ## 5. Changelog
 
+- 0.2.0 - Document `deposit_rails` and optional `tron_trc20` rail descriptor on `GET /v1/balance` (cross-referenced to SPEC-053-R006).
 - 0.1.0 - Initial contract.

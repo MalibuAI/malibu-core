@@ -1,0 +1,68 @@
+name: status-badge
+
+# Publishes shields.io endpoint JSON for the README badges: gateway status,
+# /healthz latency, probe-verified catalog models, and live /v1/models count.
+# The files live on the orphan branch `status-badges`, force-pushed as a single
+# commit each run so the branch never grows. Only derived values are written;
+# see scripts/status_badges.py.
+on:
+  schedule:
+    - cron: "7 * * * *"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - ".github/workflows/status-badge.yml"
+      - "scripts/status_badges.py"
+      - "scripts/tests/test_status_badges.py"
+
+permissions: {}
+
+concurrency:
+  group: status-badge-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: status badge script tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Unit tests
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest -v scripts.tests.test_status_badges
+
+  publish:
+    name: publish status badges
+    needs: test
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Probe gateway and write badge JSON
+        run: python3 scripts/status_badges.py --out "$RUNNER_TEMP/badges"
+      - name: Force-push single-commit status-badges branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/badges"
+          git init -q -b status-badges
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -- *.json
+          git commit -q -m "status badges ${GITHUB_RUN_ID}"
+          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          echo "::add-mask::${auth}"
+          git -c http.extraheader="AUTHORIZATION: basic ${auth}" \
+            push -q --force "https://github.com/${GITHUB_REPOSITORY}.git" HEAD:refs/heads/status-badges

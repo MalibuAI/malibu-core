@@ -1,10 +1,10 @@
 {
   "id": "zdr-confinement",
   "name": "Confined ZDR Enclave & Channel Binding",
-  "spec_version": "1.2.1",
-  "description": "Models Tier 2 Confined ZDR invariants across ephemeral RAM-only HPKE key generation, key rotation invalidation, zero-downtime Ed25519-signed route-snapshot hot-reload via atomic.Pointer without regenerating RAM-only HPKE identity, OS confinement activation, TDX report_data binding (SHA256(ohttp-keys) || confinement_hash), strict-ZDR cache isolation, error-abort zeroization, and post-response RAM zeroization.",
+  "spec_version": "1.3.0",
+  "description": "Models Tier 2 Confined ZDR invariants across ephemeral RAM-only HPKE key generation, key rotation invalidation, zero-downtime Ed25519-signed route-snapshot hot-reload via atomic.Pointer without regenerating RAM-only HPKE identity, OS confinement activation, TDX report_data binding (SHA256(ohttp-keys) || confinement_hash), strict-ZDR cache isolation, error-abort zeroization, and post-response RAM zeroization. Enclave builds (-tags zdr_ramonly) compile out the --key-file / ehbp.FromFile path, so no code path reaches persisted_disk; this is enforced outside the model by the zero-exception binary ZDR gate (os.WriteFile and other write-only filesystem entry points are not linked) and the source-level no-write-open lint guard.",
   "db_state_mapping": {
-    "hpke_key_state": "ehbp.Identity RAM residency (uninitialized | ram_ephemeral | persisted_disk)",
+    "hpke_key_state": "ehbp.Identity RAM residency (uninitialized | ram_ephemeral | persisted_disk); persisted_disk has no code path in zdr_ramonly builds (enforced by the binary ZDR gate and no-write lint, not by this model)",
     "tdx_binding": "ehbp.ReportDataWithConfinement TDX quote binding state",
     "os_confinement": "Linux seccomp/Landlock/prctl or macOS sandbox-exec enforcement state",
     "request_phase": "gateway/cmd/tee-router request lifecycle (idle | decrypting | inferring | zeroized)",

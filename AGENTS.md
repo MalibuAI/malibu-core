@@ -80,5 +80,6 @@ scripts/ops/station-runtime.sh status        # Malibu Station runtime train
 
 ## Operational Discipline
 
-- **Sensitive paths require a 4-lane audit** (code, security, architecture, adversarial verifier; 0 CRITICAL/HIGH/MEDIUM) before merge: `coordinator/internal/{billing,buyer,auth,payout,requestlog}/` and `gateway/internal/{router,auth,settlement}/`.
+- **Sensitive paths require a 4-lane audit** (code, security, architecture, adversarial verifier; 0 CRITICAL/HIGH/MEDIUM) before merge: `coordinator/internal/{billing,buyer,auth,payout,requestlog}/` and `gateway/internal/{router,auth,settlement}/`. Agents MUST post the 4-lane audit summary directly in the PR body or a PR comment before merging.
+- **PR merge gate (`ci-required` + `pr-reviewer`)**: `main` branch protection requires BOTH `ci-required` AND `pr-reviewer` (`SUCCESS` / `reviewer: ready` label). Before merging any PR, agents MUST inspect `gh pr view <num> --comments`, resolve all action items flagged by `pr-reviewer`, and wait for both checks to report `SUCCESS`.
 - **No expiry dates on live features** and **proven changes ship enabled by default**.

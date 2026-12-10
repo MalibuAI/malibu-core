@@ -1624,7 +1624,8 @@
       "status": "draft",
       "owner": "@Augustas11",
       "authority_domains": [
-        "base-usdc-affiliate-and-withdrawals"
+        "base-usdc-affiliate-and-withdrawals",
+        "tron-trc20-usdt-deposits"
       ],
       "supersedes": [],
       "depends_on": [
@@ -16912,6 +16913,46 @@
         "owner": "@Augustas11",
         "issue": "https://github.com/Augustas11/macprovider/issues/2709",
         "rationale": "Automated account withdrawal execution is split into a dedicated follow-up PR integrated with the SPEC-016 payout runner; POST /v1/payout/withdraw fails closed with 503 payouts_disabled."
+      }
+    },
+    {
+      "requirement_id": "SPEC-053-R006",
+      "spec_id": "SPEC-053",
+      "state": "pending",
+      "implementation": [
+        "coordinator/internal/billing/prepaid_tron.go:GetOrCreateTronDepositAddress",
+        "coordinator/internal/billing/prepaid_tron.go:CreditTronDeposit",
+        "coordinator/internal/billing/prepaid_tron.go:RejectedTronDepositTxIDs",
+        "coordinator/internal/billing/prepaid_tron.go:RecordRejectedTronDepositTx",
+        "coordinator/internal/config/prepaid.go:validatePrepaidTron",
+        "coordinator/internal/prepaid/service.go:New",
+        "coordinator/internal/prepaid/service.go:createTronDepositIntent",
+        "coordinator/internal/prepaid/service.go:submitTronDepositTx",
+        "coordinator/internal/prepaid/service.go:reconcileTronDeposits",
+        "coordinator/internal/prepaid/tron_chain.go:verifyTronTRC20Tx",
+        "coordinator/internal/prepaid/tron_hd.go:ParseTronXPub"
+      ],
+      "tests": [
+        "coordinator/internal/billing/prepaid_tron_test.go:TestTronDepositAddress_MonotonicAndImmutable",
+        "coordinator/internal/billing/prepaid_tron_test.go:TestCreditTronDeposit_IdempotentAndConcurrent",
+        "coordinator/internal/billing/prepaid_tron_test.go:TestRejectedTronDepositTxIDs_IdempotentAndAccountScoped",
+        "coordinator/internal/billing/golden_db_trace_test.go:TestGoldenDBTrace_BillingSettlement",
+        "coordinator/internal/config/prepaid_test.go:TestValidatePrepaidTron",
+        "coordinator/internal/prepaid/service_tron_test.go:TestTronDeposits_EndToEndAndSecurityCases",
+        "coordinator/internal/prepaid/service_tron_test.go:TestTronDeposits_BackgroundPollerAutoCredits",
+        "coordinator/internal/prepaid/service_tron_test.go:TestTronDeposits_RejectedTxIDsNotReverifiedAcrossTicks",
+        "coordinator/internal/prepaid/service_tron_test.go:TestTronDeposits_BoundedPerTickAndFairAddressRotation",
+        "coordinator/internal/prepaid/service_tron_test.go:TestTronDeposits_DuplicateRPCHostDisabledSafely",
+        "coordinator/internal/prepaid/service_tron_test.go:TestTronDeposits_TickBudgetPreventsStall",
+        "coordinator/internal/prepaid/tron_hd_test.go:TestTronHD_RejectsXPrvAndHardened"
+      ],
+      "journeys": [],
+      "evidence": [],
+      "gap": {
+        "verdict": "DECISION_REQUIRED",
+        "owner": "@Augustas11",
+        "issue": "https://github.com/Augustas11/macprovider/issues/2710",
+        "rationale": "SPEC-053-R006 watch-only BIP-44 Tron TRC-20 USDT deposit rail stays pending until verified with a live Tron mainnet deposit journey."
       }
     },
     {

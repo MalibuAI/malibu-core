@@ -63,6 +63,23 @@ ZDR_NON_LOGGING_DIRS: tuple[str, ...] = (
     "coordinator/internal/buyer",
     "coordinator/internal/ws",
 )
+# Confined ZDR No-Write Guard (#43): no write-mode file opens in tee-router or
+# ehbp beyond the build-tagged non-enclave ehbp.FromFile (os.WriteFile, which the
+# zdr_ramonly binary gate rejects). The binary gate cannot ban os.OpenFile
+# (os.Open needs it), so literal write-flag opens and raw open syscalls are
+# rejected at source level. Heuristic: flags held in variables are not traced.
+ZDR_NO_WRITE_DIRS: tuple[str, ...] = (
+    "ehbp",
+    "gateway/cmd/tee-router",
+)
+ZDR_WRITE_OPEN_RE = re.compile(
+    r"\bos\.OpenFile\s*\([^;{}]{0,200}?\bO_(?:WRONLY|RDWR|CREATE|APPEND|TRUNC)\b"
+    r"|\bos\.Create(?:Temp)?\s*\("
+    r"|\bsyscall\.(?:Open|Openat|Creat)\s*\("
+    r"|\bunix\.(?:Open|Openat|Creat)\s*\("
+    r"|\bSYS_(?:OPEN|OPENAT|OPENAT2|CREAT)\b"
+)
+
 ZDR_LOG_CALL_RE = re.compile(
     # Any logger value or alias (slog, logger, tr.logger, lg := logger; lg.Info, zerolog chains),
     # by method name rather than receiver name. `slog.Logger` (the type) is not a call.
@@ -374,6 +391,27 @@ def check_repo(root: Path) -> list[str]:
                         f"  Fix: remove plaintext body or Authorization material from log output."
                     )
                 i = j
+
+    # 8. Confined ZDR No-Write Guard (#43): no write-mode file opens in the enclave path.
+    for rel_dir in ZDR_NO_WRITE_DIRS:
+        scan_dir = root / rel_dir
+        if not scan_dir.exists():
+            continue
+        for go_file in sorted(scan_dir.rglob("*.go")):
+            if go_file.name.endswith("_test.go"):
+                continue
+            rel = go_file.relative_to(root).as_posix()
+            text = go_file.read_text(encoding="utf-8", errors="ignore")
+            code = "\n".join(
+                "" if line.lstrip().startswith("//") else line for line in text.splitlines()
+            )
+            for match in ZDR_WRITE_OPEN_RE.finditer(code):
+                lineno = code.count("\n", 0, match.start()) + 1
+                findings.append(
+                    f"[ADR-004/ZDR] {rel}:{lineno}: write-mode file open in the Confined ZDR enclave path is forbidden.\n"
+                    f"  Match: {match.group(0)[:120]}\n"
+                    f"  Fix: keep HPKE keys and plaintext in RAM; persistence belongs outside tee-router/ehbp."
+                )
 
     return findings
 

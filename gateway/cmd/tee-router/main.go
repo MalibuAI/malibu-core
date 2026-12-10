@@ -1141,7 +1141,7 @@ func main() {
 		err error
 	)
 	if cfg.KeyFile != "" {
-		id, err = ehbp.FromFile(cfg.KeyFile)
+		id, err = loadPersistedIdentity(cfg.KeyFile)
 	} else {
 		id, err = ehbp.NewIdentity()
 	}

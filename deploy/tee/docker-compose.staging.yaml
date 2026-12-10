@@ -266,9 +266,9 @@ services:
       driver: none
 
   gateway:
-    # image-source-commit: 6ae43ee180f938b5e51c9a83bdcdd1b30e6ee338
-    # image-inputs-id: 248e44bd621348fe15ed13f1700e811c014fc1d8f2babb95d1083f4f0b32dd37
-    image: ghcr.io/malibuai/malibu-core-gateway@sha256:a4cc825a6b22afcbe10a6cc63fa28e05ff99d64402b19209874146ca62e0edc1
+    # image-source-commit: a8ddb854d3116118263a9902cfcd908bdbc74673
+    # image-inputs-id: 473b45c377abcc1678a8efec0f13fe19bfe5cc04d772e64328c587799f9267b6
+    image: ghcr.io/malibuai/malibu-core-gateway@sha256:a95180bc73a73eb40e8cec7737ff079a7a892e240ded441fd5ea0c950d65c367
     command: ["-config", "/etc/malibu/gateway.yaml"]
     depends_on:
       config-init:
@@ -308,9 +308,9 @@ services:
       driver: none
 
   tee-router:
-    # image-source-commit: 6ae43ee180f938b5e51c9a83bdcdd1b30e6ee338
-    # image-inputs-id: 248e44bd621348fe15ed13f1700e811c014fc1d8f2babb95d1083f4f0b32dd37
-    image: ghcr.io/malibuai/malibu-core-tee-router@sha256:481c7d95480c4f4cd82f7628afa5da060f808f2284a6d25dde0d2bc9d54ec87d
+    # image-source-commit: a8ddb854d3116118263a9902cfcd908bdbc74673
+    # image-inputs-id: 473b45c377abcc1678a8efec0f13fe19bfe5cc04d772e64328c587799f9267b6
+    image: ghcr.io/malibuai/malibu-core-tee-router@sha256:052efef5566820fc068d54fa6c1665bc25dec33396597b33d3f2c51170a284aa
     depends_on:
       netns:
         condition: service_started
@@ -329,7 +329,7 @@ services:
       # installed by pre-launch.sh and applied below (security_opt).
       TEE_ROUTER_CONFINEMENT_HASH: c01ac14c46d0058f8e4dfedd410f307f70db977216c51ec5fd372205103648ce
       # sha256 of the tee-router binary ZDR proof printed by tee-images.yml.
-      TEE_ROUTER_BINARY_ZDR_PROOF_SHA256: 88e8f8c34bb69c05f273765704a3ff83cfa4b148cb74e12714d8a790cb95328d
+      TEE_ROUTER_BINARY_ZDR_PROOF_SHA256: e0f8eb2e5810282e75cafad87c519335ea3c606b78c226bf0e0130b8ddc4a724
     volumes:
       # The only mount: the dstack guest-agent socket, read-only. RAM-only
       # otherwise (no key file, no data volume).

@@ -125,7 +125,8 @@ kept as a running total that changes with every hold and charge. After writing
 a new hold, or adding a retry's bound to one, and in the same transaction that
 checks the balance, the coordinator MUST refuse the request with 402
 `insufficient_quota` / `key_budget_exceeded` and write nothing if the key's
-spend is then past its budget or already was at it. A retry under a key other
+spend is then past its budget, or was already at it and the request does not
+lower it (a retry replacing a larger unbilled hold can). A retry under a key other
 than the one that started the request is refused while either key has a
 budget; a key that takes over a request started without a key counts its open
 holds but not its settled charges. A reset counts spend from then on: charges

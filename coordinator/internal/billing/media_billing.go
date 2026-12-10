@@ -163,7 +163,9 @@ type MediaHold struct {
 }
 
 // MediaHoldReapAge is how long a media hold may stay open before the
-// stale-hold reaper refunds it as timed_out.
+// stale-hold reaper refunds it as timed_out. Gateways keep the reap_after
+// they were given, so this MUST NOT be shortened while holds may be open;
+// it may only grow.
 const MediaHoldReapAge = 6 * time.Hour
 
 func (h *MediaHold) setReapAfter() {
@@ -653,7 +655,7 @@ func (s *Store) ListMediaCharges(ctx context.Context, accountID string, beforeCh
 	}
 	// One row past a full page lets a caller tell whether more exist.
 	if limit <= 0 || limit > MaxMediaChargePage+1 {
-		limit = MaxMediaChargePage + 1
+		return nil, fmt.Errorf("%w: limit must be in [1, %d]", ErrMediaInvalid, MaxMediaChargePage+1)
 	}
 	if beforeChargeID <= 0 {
 		beforeChargeID = 1<<63 - 1

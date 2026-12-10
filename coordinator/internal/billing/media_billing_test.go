@@ -620,4 +620,15 @@ func TestMediaBillingRefusesRoutedRequestID(t *testing.T) {
 		Size: "1024x1024", Quality: "standard", Units: 1, Funding: RoutedFundingPrepaid, Now: mediaTestNow}); !errors.Is(err, ErrMediaHoldConflict) {
 		t.Fatalf("media admit on routed request id: %v", err)
 	}
+	// And the reverse: a routed admit may not reuse a media request id.
+	admitImage(t, store, "acct-rr", "media-1", 1)
+	if _, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+		AccountID: "acct-rr", RequestID: "media-1", Model: "m", NormalizedModel: "m", Funding: RoutedFundingPrepaid,
+		MaxPromptTokens: 1_000, PromptRatePerMtok: 1000, CompletionRateMtok: 1000, GlobalMultiplierPPM: 1_000_000, Now: mediaTestNow,
+	}); !errors.Is(err, ErrRoutedHoldConflict) {
+		t.Fatalf("routed admit on media request id: %v", err)
+	}
+	if _, err := store.ListMediaCharges(ctx, "acct-rr", 0, MaxMediaChargePage+2); !errors.Is(err, ErrMediaInvalid) {
+		t.Fatalf("oversized list limit: %v", err)
+	}
 }

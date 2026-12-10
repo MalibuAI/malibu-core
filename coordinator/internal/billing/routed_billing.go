@@ -383,6 +383,14 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 		if found {
 			return fmt.Errorf("%w: request_id already admitted", ErrRoutedHoldConflict)
 		}
+		// Media jobs share the receipt lookup by request_id (SPEC-005 §2.1e).
+		var mediaTaken int
+		if err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM media_holds WHERE request_id = ?)`, in.RequestID).Scan(&mediaTaken); err != nil {
+			return fmt.Errorf("routed billing: request_id lookup: %w", err)
+		}
+		if mediaTaken == 1 {
+			return fmt.Errorf("%w: request_id belongs to a media job", ErrRoutedHoldConflict)
+		}
 
 		effectivePromptRate := in.PromptRatePerMtok
 		effectiveCacheRate := effectiveRoutedCacheRate(in.PromptRatePerMtok, in.PromptCacheHitRatePerMtok)

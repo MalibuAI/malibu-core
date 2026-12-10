@@ -395,19 +395,8 @@ SELECT bound_credits FROM promo_credit_holds
 			d.Short = true
 			return nil
 		case known:
-			// Each attempt adds its bound to the hold, so it counts against
-			// the key budget too; a replaced unbilled hold no longer does.
-			exclude := ""
-			if resetUnbilledClosed {
-				exclude = requestID
-			}
-			if err := checkKeyBudgetTx(ctx, conn, accountID, keyID, exclude, boundCredits); errors.Is(err, ErrKeyBudgetExceeded) {
-				d.KeyBudgetShort = true
-				return nil
-			} else if err != nil {
-				return err
-			}
-			if err := recordRequestKeyTx(ctx, conn, accountID, requestID, keyID, now); err != nil {
+			ka, err := prepareKeyAdmissionTx(ctx, conn, accountID, requestID, keyID, now)
+			if err != nil {
 				return err
 			}
 			// A charge is never undone: a charged hold opens again for new
@@ -416,7 +405,7 @@ SELECT bound_credits FROM promo_credit_holds
 				return err
 			}
 			d.Held = true
-			_, err := conn.ExecContext(ctx, `
+			_, err = conn.ExecContext(ctx, `
 UPDATE prepaid_holds SET bound_credits = ?1, created_at_utc = ?2, closed_at_utc = NULL,
        after_credit_id = CASE WHEN status = 'charged' THEN COALESCE((SELECT MAX(id) FROM ledger_request_credits), 0) ELSE after_credit_id END,
        open_attempts = CASE WHEN status = 'active' AND process_epoch = ?3 THEN open_attempts + 1 ELSE 1 END,
@@ -426,7 +415,9 @@ UPDATE prepaid_holds SET bound_credits = ?1, created_at_utc = ?2, closed_at_utc 
 			if err != nil {
 				return fmt.Errorf("prepaid: reopen hold: %w", err)
 			}
-			return nil
+			// Each attempt adds its bound to the hold, so the key's spend is
+			// checked once the hold is written; a refusal rolls it back.
+			return finishKeyAdmissionTx(ctx, conn, ka, now)
 		case !errors.Is(err, sql.ErrNoRows):
 			return fmt.Errorf("prepaid: hold lookup: %w", err)
 		}
@@ -434,10 +425,8 @@ UPDATE prepaid_holds SET bound_credits = ?1, created_at_utc = ?2, closed_at_utc 
 			d.Short = canStart
 			return nil
 		}
-		if err := checkKeyBudgetTx(ctx, conn, accountID, keyID, requestID, boundCredits); errors.Is(err, ErrKeyBudgetExceeded) {
-			d.KeyBudgetShort = true
-			return nil
-		} else if err != nil {
+		ka, err := prepareKeyAdmissionTx(ctx, conn, accountID, requestID, keyID, now)
+		if err != nil {
 			return err
 		}
 		if err := upsertPromoHoldTx(ctx, conn, accountID, requestID, "fleet", promoBound, false, now); err != nil {
@@ -449,12 +438,16 @@ VALUES (?, ?, ?, ?, COALESCE((SELECT MAX(id) FROM ledger_request_credits), 0), '
 			accountID, requestID, model, usdcBound, now.UTC().Format(time.RFC3339Nano), s.allowanceProcess.epoch()); err != nil {
 			return fmt.Errorf("prepaid: insert hold: %w", err)
 		}
-		if err := recordRequestKeyTx(ctx, conn, accountID, requestID, keyID, now); err != nil {
+		if err := finishKeyAdmissionTx(ctx, conn, ka, now); err != nil {
 			return err
 		}
 		d.Held = true
 		return nil
 	})
+	if errors.Is(err, ErrKeyBudgetExceeded) {
+		// The transaction rolled back: no hold, promo hold or attribution.
+		return PrepaidDecision{KeyBudgetShort: true}, nil
+	}
 	if err != nil {
 		return PrepaidDecision{}, err
 	}
@@ -607,6 +600,9 @@ UPDATE prepaid_holds SET status = 'charged', charged_credits = charged_credits +
 		}
 		_, usdcCharge, err := settlePromoHoldTx(ctx, conn, accountID, requestID, "fleet", credits, now)
 		if err != nil {
+			return err
+		}
+		if _, err := syncRequestKeyTx(ctx, conn, accountID, requestID, now); err != nil {
 			return err
 		}
 		if usdcCharge > 0 {

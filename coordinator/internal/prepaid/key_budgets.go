@@ -17,6 +17,7 @@ import (
 type KeyBudgetStore interface {
 	KeyBudgets(ctx context.Context, accountID string) ([]billing.KeyBudget, error)
 	SetKeyBudget(ctx context.Context, accountID, keyID string, budget *int64, resetSpent bool, now time.Time) (billing.KeyBudget, error)
+	InheritKeyBudget(ctx context.Context, accountID, fromKey, toKey string, now time.Time) (billing.KeyBudget, error)
 }
 
 const keyBudgetBodyLimit = 1 << 10
@@ -82,13 +83,47 @@ func (s *Service) putKeyBudget(w http.ResponseWriter, r *http.Request, accountID
 	b, err := store.SetKeyBudget(r.Context(), accountID, keyID, budget, req.ResetSpent, s.now().UTC())
 	switch {
 	case errors.Is(err, billing.ErrPrepaidInvalid):
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_budget", "reset_spent needs a budget, and budget_credits must be a non-negative integer or null")
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_budget", "budget_credits must be a non-negative integer or null")
 	case err != nil:
 		s.cfg.Logger.Warn().Err(err).Msg("key budget update failed")
 		writeError(w, http.StatusServiceUnavailable, "server_error", "key_budgets_unavailable", "Key budgets are unavailable; retry shortly")
 	default:
 		writeJSON(w, http.StatusOK, b)
 	}
+}
+
+// inheritKeyBudget moves a rotated key's budget and spend to its
+// replacement. Body: {"from_key_id": "<old key id>"}.
+func (s *Service) inheritKeyBudget(w http.ResponseWriter, r *http.Request, accountID, toKey string) {
+	store, ok := s.keyBudgetStore(w)
+	if !ok {
+		return
+	}
+	raw, err := io.ReadAll(io.LimitReader(r.Body, keyBudgetBodyLimit+1))
+	if err != nil || len(raw) > keyBudgetBodyLimit {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Invalid request body")
+		return
+	}
+	var req struct {
+		FromKeyID string `json:"from_key_id"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil || dec.More() {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Body must be {\"from_key_id\": string}")
+		return
+	}
+	if !billing.ValidKeyID(toKey) || !billing.ValidKeyID(req.FromKeyID) || toKey == req.FromKeyID {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_key_id", "Invalid key id")
+		return
+	}
+	b, err := store.InheritKeyBudget(r.Context(), accountID, req.FromKeyID, toKey, s.now().UTC())
+	if err != nil {
+		s.cfg.Logger.Warn().Err(err).Msg("key budget inherit failed")
+		writeError(w, http.StatusServiceUnavailable, "server_error", "key_budgets_unavailable", "Key budgets are unavailable; retry shortly")
+		return
+	}
+	writeJSON(w, http.StatusOK, b)
 }
 
 var _ KeyBudgetStore = (*billing.Store)(nil)

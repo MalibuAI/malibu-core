@@ -115,18 +115,30 @@ credential.
 
 ### SPEC-052-R006 - Per-key spending budgets
 
-An account MAY give each API key a budget in credits. A key's spend is the
-prepaid cost of the requests it started: the USDC and promo holds of a fleet
-request (its charge once charged) and the hold or charge of a routed prepaid
-request. The free daily quota and SPEC-050 allowance never count. Before
-writing a new hold, or adding a retry's bound to an existing one, the
-coordinator MUST refuse a request whose bound would take the key's spend past
-its budget, with 402 `insufficient_quota` / `key_budget_exceeded`, in the same
-transaction that checks the balance; no hold is written. A key without a budget
-is not limited. A budget counts the key's whole recorded spend until it is
-reset; a reset counts spend from then on, and removing a budget removes the
-limit. The gateway MUST pass the calling key with each prepaid or routed
-admission and MUST change a budget only for a key of the calling account.
+An account MAY give each API key a budget in credits. A prepaid request is
+counted toward the key that first admitted it. Its cost is what it holds or
+has been charged on the balance: the fleet hold's charges plus, while open, its
+USDC and promo bounds, and each routed prepaid hold's charge or, until charged,
+its bound. A charge counts once whichever credits pay it; the free daily quota
+and SPEC-050 allowance never count. A key's spend is the cost of its requests,
+kept as a running total that changes with every hold and charge. After writing
+a new hold, or adding a retry's bound to one, and in the same transaction that
+checks the balance, the coordinator MUST refuse the request with 402
+`insufficient_quota` / `key_budget_exceeded` and write nothing if the key's
+spend is then past its budget or already was at it. A retry under a key other
+than the one that started the request is refused while either key has a
+budget. A reset counts spend from then on; cost a request had before the reset
+does not count again, but anything it adds does. Removing a budget removes the
+limit and keeps the spend. When a key is rotated its replacement MUST take the
+old key's budget and spend. A key without a budget is not limited.
+
+The gateway reaches budgets through the coordinator's internal routes
+`GET /internal/prepaid/key-budgets`, `PUT /internal/prepaid/key-budgets/{key_id}`
+(`{"budget_credits": integer or null, "reset_spent": bool}`) and
+`POST /internal/prepaid/key-budgets/{key_id}/inherit` (`{"from_key_id": ...}`).
+It MUST pass the calling key with each prepaid or routed admission, MUST change
+or list budgets only for keys of the calling account, and MUST deploy after the
+coordinator, whose routed admission decodes `key_id` strictly.
 
 ## 4. Implementation, tests, and journeys
 

@@ -345,6 +345,8 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.submitDepositTx(w, r, account[0])
 	case route == "key-budgets" && r.Method == http.MethodGet:
 		s.listKeyBudgets(w, r, account[0])
+	case strings.HasPrefix(route, "key-budgets/") && strings.HasSuffix(route, "/inherit") && r.Method == http.MethodPost:
+		s.inheritKeyBudget(w, r, account[0], strings.TrimSuffix(strings.TrimPrefix(route, "key-budgets/"), "/inherit"))
 	case strings.HasPrefix(route, "key-budgets/") && r.Method == http.MethodPut:
 		s.putKeyBudget(w, r, account[0], strings.TrimPrefix(route, "key-budgets/"))
 	default:

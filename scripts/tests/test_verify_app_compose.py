@@ -45,10 +45,13 @@ GOOD = {
 }
 
 
-# Shape of the dstack 0.6.7 key_provider_id: a P-256 SubjectPublicKeyInfo in
-# DER, as lowercase hex. The point bytes here are synthetic.
-LIVE_KP_ID = "3059301306072a8648ce3d020106082a8648ce3d03010703420004" + "11" * 64
+# The reviewed KMS key_provider_id (deploy/tee/kms-key-provider-id.txt): the
+# dstack KMS public key, a P-256 SubjectPublicKeyInfo in DER, as lowercase hex.
+LIVE_KP_ID = (vac.DEPLOY_DIR / vac.KMS_PIN_FILE).read_text().rstrip("\n")
+# Same shape, different (synthetic) point bytes.
+OTHER_KP_ID = "3059301306072a8648ce3d020106082a8648ce3d03010703420004" + "11" * 64
 KP_ID_ERR = "key_provider_id must be absent, null, empty or lowercase hex"
+KP_PIN_ERR = "key_provider_id differs from deploy/tee/kms-key-provider-id.txt"
 # The platform fields written by dstack 0.6.7 (manifest_version is a string).
 DSTACK_067_FIELDS = {"manifest_version": "3", "storage_fs": "zfs", "key_provider_id": LIVE_KP_ID, "init_script": []}
 
@@ -87,6 +90,7 @@ CASES = {
     "kms off": (mutated(kms_enabled=False), "kms_enabled must be True"),
     "kms as int": (mutated(kms_enabled=1), "kms_enabled must be True"),
     "manifest 2 as string": (mutated(manifest_version="2"), "manifest_version must be one of"),
+    "manifest 3 as number": (mutated(manifest_version=3), "manifest_version must be one of"),
     "manifest 4": (mutated(manifest_version=4), "manifest_version must be one of"),
     "manifest 4 as string": (mutated(manifest_version="4"), "manifest_version must be one of"),
     "manifest as float": (mutated(manifest_version=3.0), "manifest_version must be one of"),
@@ -103,6 +107,9 @@ CASES = {
     "key provider id too long": (mutated(key_provider_id="ab" * (vac.KEY_PROVIDER_ID_MAX_BYTES + 1)), KP_ID_ERR),
     "key provider id as int": (mutated(key_provider_id=0), KP_ID_ERR),
     "key provider id as list": (mutated(key_provider_id=[LIVE_KP_ID]), KP_ID_ERR),
+    "key provider id another key": (mutated(key_provider_id=OTHER_KP_ID), KP_PIN_ERR),
+    "key provider id truncated": (mutated(key_provider_id=LIVE_KP_ID[:-2]), KP_PIN_ERR),
+    "key provider id longest hex": (mutated(key_provider_id="ab" * vac.KEY_PROVIDER_ID_MAX_BYTES), KP_PIN_ERR),
     "no instance id": (mutated(no_instance_id=True), "no_instance_id must be False"),
     "no instance id as 0": (mutated(no_instance_id=0), "no_instance_id must be False"),
     "no gateway flag": (mutated(gateway_enabled=KeyError), "gateway_enabled (or legacy tproxy_enabled)"),
@@ -152,7 +159,6 @@ class VerifyAppComposeTest(unittest.TestCase):
         for extra in (
             {"swap_size": 0}, {"swap_size": None}, {"snapshotter": "overlayfs"}, {"storage_fs": "ext4"},
             {"key_provider_id": ""}, {"key_provider_id": None}, {"key_provider_id": LIVE_KP_ID},
-            {"key_provider_id": "ab" * vac.KEY_PROVIDER_ID_MAX_BYTES}, {"manifest_version": 3},
             {"manifest_version": "3"}, {"storage_fs": "zfs"}, {"event_log_version": 2}, {"storage_discard": False}, {"requirements": None},
             {"requirements": {"tdx_measure_acpi_tables": True}}, {"tproxy_enabled": True},
         ):
@@ -166,6 +172,47 @@ class VerifyAppComposeTest(unittest.TestCase):
         self.assertEqual(info["key_provider_id"], LIVE_KP_ID)
         errors, info = vac.verify(json.dumps(GOOD, sort_keys=True).encode())
         self.assertNotIn("key_provider_id", info)
+
+    def test_kms_pin_file_is_required_and_well_formed(self) -> None:
+        self.assertTrue(vac.KEY_PROVIDER_ID_RE.match(LIVE_KP_ID))
+        bad_pins = {
+            "missing": None,
+            "empty": b"",
+            "no newline": LIVE_KP_ID.encode(),
+            "two lines": (LIVE_KP_ID + "\n" + LIVE_KP_ID + "\n").encode(),
+            "uppercase": (LIVE_KP_ID.upper() + "\n").encode(),
+            "crlf": (LIVE_KP_ID + "\r\n").encode(),
+            "too long": ("ab" * (vac.KEY_PROVIDER_ID_MAX_BYTES + 1) + "\n").encode(),
+            "symlink": "symlink",
+            "directory": "directory",
+        }
+        for doc_kp in ("", LIVE_KP_ID, KeyError):
+            for name, content in bad_pins.items():
+                with self.subTest(pin=name, key_provider_id=doc_kp), TemporaryDirectory() as tmp:
+                    deploy = Path(tmp) / "tee"
+                    shutil.copytree(vac.DEPLOY_DIR, deploy, ignore=shutil.ignore_patterns(vac.KMS_PIN_FILE, "__pycache__"))
+                    pin = deploy / vac.KMS_PIN_FILE
+                    if content == "symlink":
+                        (deploy / "real-pin").write_text(LIVE_KP_ID + "\n")
+                        pin.symlink_to(deploy / "real-pin")
+                    elif content == "directory":
+                        pin.mkdir()
+                    elif content is not None:
+                        pin.write_bytes(content)
+                    doc = copy.deepcopy(GOOD) if doc_kp is KeyError else mutated(key_provider_id=doc_kp)
+                    errs = vac.verify(json.dumps(doc, sort_keys=True).encode(), deploy)[0]
+                    self.assertTrue(any("kms-key-provider-id.txt" in e for e in errs), errs)
+
+    def test_kms_pin_is_read_from_the_given_deploy_dir(self) -> None:
+        with TemporaryDirectory() as tmp:
+            deploy = Path(tmp) / "tee"
+            shutil.copytree(vac.DEPLOY_DIR, deploy, ignore=shutil.ignore_patterns("__pycache__"))
+            (deploy / vac.KMS_PIN_FILE).write_text(OTHER_KP_ID + "\n")
+            doc = mutated(key_provider_id=OTHER_KP_ID)
+            self.assertEqual(vac.verify(json.dumps(doc, sort_keys=True).encode(), deploy)[0], [])
+            doc = mutated(key_provider_id=LIVE_KP_ID)
+            errs = vac.verify(json.dumps(doc, sort_keys=True).encode(), deploy)[0]
+            self.assertTrue(any(KP_PIN_ERR in e for e in errs), errs)
 
     def test_expected_envs_are_the_documented_fourteen(self) -> None:
         self.assertEqual(len(GOOD["allowed_envs"]), 14)

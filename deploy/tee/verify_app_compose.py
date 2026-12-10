@@ -41,6 +41,8 @@ It reports a match only if all of these hold, in this order:
      port_policy equals phala.toml, with exact JSON types;
    * every launch setting pinned (PINNED, PINNED_IF_PRESENT, OPTIONAL_ONE_OF,
      requirements) and the forbidden keys absent or empty;
+   * key_provider_id absent, null, empty or equal to X's
+     deploy/tee/kms-key-provider-id.txt (the reviewed KMS public key);
    * the remaining platform metadata (name, salt, env_pubkey, version,
      default_gateway_domain) has exact type str and is printed.
 """
@@ -57,6 +59,7 @@ import json  # noqa: E402
 import os  # noqa: E402
 import re  # noqa: E402
 import subprocess  # noqa: E402
+import stat  # noqa: E402
 import tempfile  # noqa: E402
 import tomllib  # noqa: E402
 import types  # noqa: E402
@@ -81,7 +84,7 @@ PINNED: dict[str, Any] = {
 # Required, one of these values (exact type). dstack 0.6.7 writes the JSON
 # string "3"; earlier releases wrote the number 2.
 REQUIRED_ONE_OF: dict[str, list[Any]] = {
-    "manifest_version": [2, 3, "3"],
+    "manifest_version": [2, "3"],
 }
 REQUIRED = set(PINNED) | set(REQUIRED_ONE_OF) | {"docker_compose_file", "pre_launch_script", "allowed_envs", "port_policy"}
 # Optional; when present, exactly this value and type.
@@ -101,9 +104,11 @@ OPTIONAL_ONE_OF: dict[str, list[Any]] = {
     "storage_discard": [None, False],
 }
 # key_provider_id identifies the KMS that releases the app keys (dstack 0.6.7
-# writes the KMS public key as hex SPKI DER). Absent, null, empty, or lowercase
-# hex of whole bytes, at most KEY_PROVIDER_ID_MAX_BYTES; printed for comparison
-# with the KMS the app is registered with.
+# writes the KMS public key as hex SPKI DER). Absent, null, empty, or exactly
+# the reviewed value in KMS_PIN_FILE (lowercase hex of whole bytes, at most
+# KEY_PROVIDER_ID_MAX_BYTES, one line). The pin file is read from the deployed
+# commit's exported files, like phala.toml; it is not an image input.
+KMS_PIN_FILE = "kms-key-provider-id.txt"
 KEY_PROVIDER_ID_MAX_BYTES = 512
 KEY_PROVIDER_ID_RE = re.compile(r"(?:[0-9a-f]{2}){1,%d}\Z" % KEY_PROVIDER_ID_MAX_BYTES)
 FEATURES = {"kms", "tproxy-net"}
@@ -161,6 +166,26 @@ def _ports(policy: Any) -> Any:
             return None
         out.append((entry["port"], entry.get("pp", False)))
     return sorted(out)
+
+
+def read_kms_pin(deploy_dir: Path) -> tuple[str | None, str]:
+    """(pinned key_provider_id, error). The file must be a regular file holding
+    one line of lowercase hex; anything else is an error (no pin)."""
+    path = deploy_dir / KMS_PIN_FILE
+    name = f"deploy/tee/{KMS_PIN_FILE}"
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError as exc:
+        return None, f"{name} is required (the reviewed KMS key_provider_id): {exc.strerror}"
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None, f"{name} must be a regular file"
+        data = os.read(fd, 2 * KEY_PROVIDER_ID_MAX_BYTES + 2)
+    finally:
+        os.close(fd)
+    if not data.endswith(b"\n") or not KEY_PROVIDER_ID_RE.match(data[:-1].decode("ascii", "replace")):
+        return None, f"{name} must be one line of lowercase hex (at most {KEY_PROVIDER_ID_MAX_BYTES} bytes)"
+    return data[:-1].decode("ascii"), ""
 
 
 def verify(raw: bytes, deploy_dir: Path = DEPLOY_DIR) -> tuple[list[str], dict[str, Any]]:
@@ -229,12 +254,17 @@ def verify(raw: bytes, deploy_dir: Path = DEPLOY_DIR) -> tuple[list[str], dict[s
     for key, allowed in OPTIONAL_ONE_OF.items():
         if key in doc and not _one_of(doc[key], allowed):
             errors.append(f"{key} must be absent or one of {allowed!r}, got {doc[key]!r}")
+    kp_pin, kp_pin_error = read_kms_pin(deploy_dir)
+    if kp_pin_error:
+        errors.append(kp_pin_error)
     kp_id = doc.get("key_provider_id")
     if kp_id is not None and not (type(kp_id) is str and (kp_id == "" or KEY_PROVIDER_ID_RE.match(kp_id))):
         errors.append(
             f"key_provider_id must be absent, null, empty or lowercase hex of at most "
             f"{KEY_PROVIDER_ID_MAX_BYTES} bytes, got {kp_id!r}"
         )
+    elif type(kp_id) is str and kp_id != "" and kp_pin is not None and kp_id != kp_pin:
+        errors.append(f"key_provider_id differs from deploy/tee/{KMS_PIN_FILE}, got {kp_id!r}")
     if "features" in doc:
         feats = doc["features"]
         if type(feats) is not list or any(type(f) is not str for f in feats) or not set(feats) <= FEATURES:

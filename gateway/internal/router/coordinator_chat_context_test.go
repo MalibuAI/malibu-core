@@ -76,6 +76,7 @@ func TestEveryCoordinatorChatBuilderNegotiatesSignedFinality(t *testing.T) {
 	unresolvedAllowlist := map[string]bool{
 		"disclosure.go:coordinatorRoutingMetadataFresh":                   true, // GET operator /internal/routing
 		"ehbp.go:fetchEHBPUpstreamKeys":                                   true, // GET TEE /.well-known/hpke-keys
+		"ehbp_attestation.go:fetchEHBPUpstreamAttestation":                true, // GET TEE /v1/ehbp/attestation
 		"ehbp.go:forwardEHBPToTEE":                                        true, // POST TEE enclave /v1/{chat/completions,responses,messages}
 		"public_feeds.go:fetchPublicFeed":                                 true, // GET public stats and rate-card feeds
 		"receipts.go:fetchCoordinatorBuyerReceipt":                        true, // GET /internal/settlement/receipts

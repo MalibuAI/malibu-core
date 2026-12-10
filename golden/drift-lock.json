@@ -82,7 +82,7 @@
     },
     "billing-settlement": {
       "spec_file": "golden/specs/billing-settlement.spec.json",
-      "spec_sha256": "f2fc76fc89b3f26f74b0cac2e3b2fee77790271e380f5ccf780ab2d62bf071d8",
+      "spec_sha256": "fd5803693099e73d69066f4eb44f76605bda2484475ef36636b18a9923ba4e80",
       "broken_config": "golden/specs/billing-settlement.broken.json",
       "broken_sha256": "3cdee64440cdbf409e223ef11fde795d5d99d6367b5ae6186a217205886fe893",
       "modeled_files": [

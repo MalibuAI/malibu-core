@@ -273,6 +273,7 @@
         "billing.sqlite:prepaid_deposit_intents",
         "billing.sqlite:prepaid_tron_deposit_addresses",
         "billing.sqlite:prepaid_tron_watch",
+        "billing.sqlite:prepaid_tron_rejected_txs",
         "billing.sqlite:prepaid_balances",
         "billing.sqlite:prepaid_holds",
         "billing.sqlite:promo_credit_balances",

@@ -1,6 +1,6 @@
 # SPEC-053 - Base USDC Direct Deposits, Promo Credits, Affiliate Revshare, and Payout Account Surface
 
-**Version:** 0.1.0
+**Version:** 0.2.0
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/Augustas11/macprovider/issues/2710
@@ -9,11 +9,11 @@ Issue: https://github.com/Augustas11/macprovider/issues/2710
 {
   "spec_id": "SPEC-053",
   "title": "Base USDC Direct Deposits, Promo Credits, Affiliate Revshare, and Payout Account Surface",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "path": "specs/SPEC-053-base-usdc-deposits-affiliate-and-withdrawals.md",
   "status": "draft",
   "owner": "@Augustas11",
-  "authority_domains": ["base-usdc-affiliate-and-withdrawals"],
+  "authority_domains": ["base-usdc-affiliate-and-withdrawals", "tron-trc20-usdt-deposits"],
   "supersedes": [],
   "depends_on": ["SPEC-005", "SPEC-006", "SPEC-016", "SPEC-022", "SPEC-034", "SPEC-052"],
   "implementation_status": "pending-reconciliation",
@@ -33,28 +33,34 @@ Issue: https://github.com/Augustas11/macprovider/issues/2710
 
 ## 1. Purpose and scope
 
-This specification extends SPEC-052 and SPEC-005 with four Base-native USDC
-capabilities:
+This specification extends SPEC-052 and SPEC-005 with five prepaid deposit,
+promo credit, affiliate, and payout capabilities:
 
-1. Direct ERC-20 USDC deposits on Base (`chainId = 8453`) with cryptographic
-   sender proof (`wallet` mode) or unique micro-USDC tag matching (`address`
-   mode).
+1. Direct ERC-20 USDC deposits on Base (`chainId = 8453`, rail `base_usdc`)
+   with cryptographic sender proof (`wallet` mode) or unique micro-USDC tag
+   matching (`address` mode).
 2. Non-withdrawable promotional credit balances (`promo_credits`) consumed
-   strictly before paid Base USDC on both fleet and routed inference.
+   strictly before paid credits on both fleet and routed inference.
 3. Margin-capped lifetime Base USDC affiliate commissions with first-touch
    attribution, self-referral prevention, and a 7-day settlement hold.
 4. EIP-712 account payout wallet binding (`malibu-payout`) and read-only
    Console payout summary for eligible Apple Silicon / NVIDIA node providers
    and affiliate earners (`POST /v1/payout/withdraw` fails closed with `503`
    until integrated into SPEC-016's payout runner).
+5. Watch-only BIP-44 Tron TRC-20 USDT deposits (rail `tron_trc20`) with
+   monotonic per-account address derivation from an `xpub`, dual-RPC consensus,
+   configurable confirmation floor (`min_confirmations`), and minimum deposit
+   floor (`min_deposit_credits`).
 
-Out of scope: card/fiat rails, non-Base chains, unverified off-chain credits,
-and automated hot-wallet withdrawal execution (deferred to the follow-up
-SPEC-016 payout runner integration).
+Out of scope: card/fiat rails, chains other than Base USDC and Tron TRC-20
+USDT, custody of Tron private keys (`xprv`/seed) on the coordinator, unverified
+off-chain credits, and automated hot-wallet withdrawal execution (deferred to
+the follow-up SPEC-016 payout runner integration).
 
 ## 2. Dependencies and authority
 
-SPEC-053 owns `base-usdc-affiliate-and-withdrawals`, including the
+SPEC-053 owns `base-usdc-affiliate-and-withdrawals` and
+`tron-trc20-usdt-deposits`, including the
 `malibu-payout` EIP-712 domain (`version = "1"`, `chainId = 8453`,
 `verifyingContract` pinned to the configured payout hot wallet address) used
 for `WalletDepositIntent`, `DirectDepositClaim`, and
@@ -172,3 +178,68 @@ added to `prepaid_balances.paid_credits` or withdrawn as USDC.
 - `POST /v1/payout/withdraw` fails closed with `503 payouts_disabled` without
   mutating `ledger_payout_ready` or `affiliate_ledger` until the follow-up
   SPEC-016 payout runner integration lands.
+
+### SPEC-053-R006 - Watch-only Tron TRC-20 USDT deposits (`tron_trc20` rail)
+
+`GET /v1/balance`, `POST /v1/balance/deposit-intent`, and
+`POST /v1/balance/deposit-tx` support an optional `tron_trc20` deposit rail for
+USDT on Tron (6 decimals; `1 USDT base unit = 1 credit = $0.000001`):
+
+- **Rail dispatch and discovery:**
+  - `GET /v1/balance` returns `deposit_rails` (subset of `["base_usdc", "tron_trc20"]`
+    reflecting enabled rails) and, when `tron_trc20` is enabled, a `tron_trc20`
+    object with `enabled`, `chain` (`"tron"`), `asset` (`"USDT"`),
+    `usdt_contract`, `min_confirmations`, `min_deposit_usdt`, and
+    `min_deposit_units`.
+  - `POST /v1/balance/deposit-intent` and `POST /v1/balance/deposit-tx` accept
+    optional `rail` (`""` or `"base_usdc"` defaults to Base USDC;
+    `"tron_trc20"` dispatches to the Tron TRC-20 handler; any other value fails
+    closed with `400 invalid_rail`). When `tron_trc20` is disabled, Tron
+    requests fail closed with `503 tron_deposits_unavailable`.
+  - `POST /v1/balance/deposit-intent` with `rail: "tron_trc20"` returns `201`
+    with `rail`, `chain`, `asset`, `deposit_address`, `pay_to`,
+    `usdt_contract`, `min_confirmations`, `min_deposit_usdt`,
+    `min_deposit_units`, and `status: "open"`.
+  - `POST /v1/balance/deposit-tx` with `rail: "tron_trc20"` accepts `tx_hash`
+    or `txid` (64-character hex Tron transaction ID; invalid format fails with
+    `400 invalid_tx_hash`). It returns `200` (`status: "credited"`,
+    `credited_usdc`, `credited_usdt`, `referral_bonus_usdc`, updated balances)
+    once confirmed and credited, `202` (`status: "pending"`, `confirmations`,
+    `min_confirmations`) while still confirming, `400 below_min_deposit` for
+    transfers below `min_deposit_credits`, `400 invalid_deposit_tx` for
+    non-creditable/reverted/wrong-contract transfers, `409 tx_already_credited`
+    on replay, and `503 prepaid_unavailable` on transient RPC failure or
+    disagreement.
+- **Watch-only `xpub` constraint and immutable address assignment:**
+  - Coordinator configuration MUST accept only a BIP-32 extended public key
+    (`xpub`, non-hardened child derivation `m/44'/195'/0'/0/i`) and MUST reject
+    private key material (`xprv`, `tprv`, raw private keys, or mnemonics) so
+    the coordinator never holds Tron signing keys.
+  - Each account receives at most one immutable, monotonically indexed Tron
+    deposit address persisted in `prepaid_tron_deposit_addresses` (protected by
+    no-update and no-delete triggers).
+- **Dual-RPC consensus, confirmation floor, and minimum deposit:**
+  - Enabling `tron_trc20` requires `>= 2` Tron RPC endpoints on distinct hosts.
+  - A transaction is creditable only when every configured Tron RPC agrees on
+    block number, `head - block_number >= min_confirmations` (default `19`),
+    outer `contractRet == "SUCCESS"`, smart-contract receipt
+    `result == "SUCCESS"`, TRC-20 `Transfer` log on the configured USDT
+    contract directed to the account's assigned address, sender address, and
+    exact positive `uint256` amount fitting `int64`.
+  - Transfers with `amount_credits < min_deposit_credits` (default `5_000_000`
+    = `5.00 USDT`) MUST NOT be credited.
+- **Idempotent settlement and bounded background reconciliation:**
+  - `CreditTronDeposit` atomically verifies address ownership, inserts a unique
+    `prepaid_payments` row keyed by `("tron_trc20", txid)`, increments
+    `prepaid_balances.paid_credits`, and invokes the same referral
+    first-deposit bonus and self-referral reconciliation hooks as Base USDC.
+  - Background reconciliation (`reconcileTronDeposits`) persists finalized
+    per-account rejections (`below_min_deposit`, `not_creditable`, `invalid_tx`)
+    in `prepaid_tron_rejected_txs` so each rejected candidate txid is verified
+    at most once across ticks. For `below_min_deposit` rejections, the active
+    `min_deposit_credits` threshold is stored alongside the rejection so
+    lowering `min_deposit_credits` automatically re-evaluates prior dust
+    candidates while permanent rejections (`not_creditable`, `invalid_tx`)
+    remain skipped. Reconciliation enforces per-address, per-tick, and
+    wall-clock verification budgets so Tron polling cannot stall
+    `ChargePrepaidHolds`, x402 reconciliation, or Base deposit scanning.

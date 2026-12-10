@@ -896,6 +896,19 @@
       "issue": "https://github.com/Augustas11/macprovider/issues/2710"
     },
     {
+      "id": "tron-trc20-usdt-deposits",
+      "owner_spec": "SPEC-053",
+      "consumers": [
+        "SPEC-005",
+        "SPEC-006",
+        "SPEC-052"
+      ],
+      "status": "declared",
+      "requires_signed_journey_result": true,
+      "owner": "@Augustas11",
+      "issue": "https://github.com/Augustas11/macprovider/issues/2710"
+    },
+    {
       "id": "ehbp-encrypted-inference",
       "owner_spec": "SPEC-054",
       "consumers": [

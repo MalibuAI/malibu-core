@@ -220,7 +220,7 @@ func (s *Server) admitSignup(w http.ResponseWriter, ctx context.Context, ip stri
 		return storage.ErrQuotaExceeded
 	}
 	if err := s.store.ReservePublicIssuance(ctx, storage.PublicIssuanceReservation{
-		Surface: "signup", ClientIP: ip, WindowStart: now.Add(-24 * time.Hour), Limit: s.cfg.Quotas.SignupAccountsPerIPPerDay, CreatedAt: now,
+		Surface: "signup", ClientIP: signupIPKey(ip), WindowStart: now.Add(-24 * time.Hour), Limit: s.cfg.Quotas.SignupAccountsPerIPPerDay, CreatedAt: now,
 	}); err != nil {
 		if errors.Is(err, storage.ErrRateLimit) {
 			writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "signup_rate_limited", "Signup limit exceeded")

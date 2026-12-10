@@ -334,3 +334,43 @@ func TestKeyBudgetChangesAreSerialized(t *testing.T) {
 		t.Fatalf("agent clear after the owner's budget %d %s", rec.Code, rec.Body)
 	}
 }
+
+// The lock rule against the audit scenarios: a budgeted key stays locked on an
+// account with a sign-in, whatever the owner does with the other keys; only a
+// key-only account's sole key manages its own budget.
+func TestKeyBudgetLockedRule(t *testing.T) {
+	five := int64(5)
+	active := func(ids ...string) []storage.APIKeySummary {
+		var out []storage.APIKeySummary
+		for _, id := range ids {
+			out = append(out, storage.APIKeySummary{KeyID: id, Status: "active"})
+		}
+		return out
+	}
+	budgeted := func(ids ...string) map[string]coordinatorKeyBudget {
+		out := map[string]coordinatorKeyBudget{}
+		for _, id := range ids {
+			out[id] = coordinatorKeyBudget{KeyID: id, BudgetCredits: &five}
+		}
+		return out
+	}
+	for _, tc := range []struct {
+		name    string
+		account string
+		keys    []storage.APIKeySummary
+		budgets map[string]coordinatorKeyBudget
+		want    bool
+	}{
+		{"unbudgeted caller", "acct_x", active("k", "o"), budgeted("o"), false},
+		{"budgeted caller, owner unbudgeted", "acct_x", active("k", "o"), budgeted("k"), true},
+		{"owner budgeted every key", "acct_x", active("k", "o"), budgeted("k", "o"), true},
+		{"owner revoked their own key", "acct_x", active("k"), budgeted("k"), true},
+		{"prepaid sole key", "prepaid_x", active("k"), budgeted("k"), false},
+		{"instant sole key", "acct_inst_x", active("k"), budgeted("k"), false},
+		{"prepaid with a second key", "prepaid_x", active("k", "o"), budgeted("k", "o"), true},
+	} {
+		if got := keyBudgetLocked(tc.account, tc.keys, tc.budgets, "k"); got != tc.want {
+			t.Errorf("%s: locked %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}

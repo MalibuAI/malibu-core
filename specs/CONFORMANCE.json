@@ -16905,6 +16905,7 @@
         "gateway/internal/router/key_budgets_test.go:TestKeyBudgetGateway",
         "gateway/internal/router/key_budgets_test.go:TestKeyRotationWithoutKeyBudgetRoute",
         "gateway/internal/router/key_budgets_test.go:TestKeyBudgetChangesAreSerialized",
+        "gateway/internal/router/key_budgets_test.go:TestKeyBudgetLockedRule",
         "gateway/internal/router/router_backend_test.go:TestRouterBackendRefusalsAndFailClosedBilling"
       ],
       "journeys": [],

@@ -3,7 +3,7 @@
   "paths": {
     "buyer-auth": {
       "spec_file": "golden/specs/buyer-auth.spec.json",
-      "spec_sha256": "cd4ab914fb66609f35c9227cb18fa77cc1ed1c0b8c63d80ed36dc68868863992",
+      "spec_sha256": "83846392bc6551ede45561603998277504c12c8cbd52cd39e3e1d661ee83bc03",
       "broken_config": "golden/specs/buyer-auth.broken.json",
       "broken_sha256": "ef255780de884b7700458cba5be4fe0e70b0db9f7b2d85d03c98223b916e05f8",
       "modeled_files": [
@@ -88,7 +88,7 @@
     },
     "billing-settlement": {
       "spec_file": "golden/specs/billing-settlement.spec.json",
-      "spec_sha256": "7b6fafc67d2549a2c8b7ae49e3e92152926586071b1884066a33e5a187a9a746",
+      "spec_sha256": "27eaa8c6d86a1f50c651f225a7cafa82d1306d1278ec1cfebf4cdd70838e7f67",
       "broken_config": "golden/specs/billing-settlement.broken.json",
       "broken_sha256": "3cdee64440cdbf409e223ef11fde795d5d99d6367b5ae6186a217205886fe893",
       "modeled_files": [

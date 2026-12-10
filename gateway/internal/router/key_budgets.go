@@ -10,7 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-	"sync"
+	"time"
 
 	"github.com/augstar/macprovider-gateway/internal/storage"
 )
@@ -30,6 +30,9 @@ const (
 	// maxKeyBudgetCredits caps a budget at 1e9 USDC (credits are 1e-6 USDC),
 	// well inside the integers a JavaScript console reads exactly.
 	maxKeyBudgetCredits = 1_000_000_000_000_000
+	// keyBudgetCallTimeout bounds each coordinator call, some of which run
+	// under the account's key-management lock.
+	keyBudgetCallTimeout = 10 * time.Second
 )
 
 type coordinatorKeyBudget struct {
@@ -42,14 +45,24 @@ type coordinatorKeyBudget struct {
 // revocation of another key from its lock check to its write, so a key cannot
 // pass a check that a concurrent change is about to make false. SPEC-006 runs
 // one gateway instance, so a process lock covers every writer.
-var keyManagementLocks [64]sync.Mutex
+var keyManagementLocks = func() (locks [64]chan struct{}) {
+	for i := range locks {
+		locks[i] = make(chan struct{}, 1)
+	}
+	return locks
+}()
 
-func lockKeyManagement(accountID string) func() {
+// lockKeyManagement takes the account's lock, giving up when the request ends.
+func lockKeyManagement(ctx context.Context, accountID string) (func(), bool) {
 	h := fnv.New32a()
 	_, _ = h.Write([]byte(accountID))
-	mu := &keyManagementLocks[h.Sum32()%uint32(len(keyManagementLocks))]
-	mu.Lock()
-	return mu.Unlock
+	lock := keyManagementLocks[h.Sum32()%uint32(len(keyManagementLocks))]
+	select {
+	case lock <- struct{}{}:
+		return func() { <-lock }, true
+	case <-ctx.Done():
+		return nil, false
+	}
 }
 
 var (
@@ -66,7 +79,11 @@ func (s *Server) callKeyBudgets(ctx context.Context, method, route, accountID, r
 	if base == "" {
 		return 0, nil, errKeyBudgetsUnconfigured
 	}
-	ctx, cancel := context.WithTimeout(ctx, s.cfg.CoordinatorTimeout())
+	timeout := s.cfg.CoordinatorTimeout()
+	if timeout <= 0 || timeout > keyBudgetCallTimeout {
+		timeout = keyBudgetCallTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	upReq, err := newInternalUpstreamRequest(ctx, method, base+prepaidUpstreamPrefix+route, prepaidUpstreamPrefix, body)
 	if err != nil {
@@ -201,7 +218,11 @@ func (s *Server) patchKey(w http.ResponseWriter, r *http.Request, keyID string) 
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", `Body must be {"budget_credits": integer or null, "reset_spent": bool}`)
 		return
 	}
-	unlock := lockKeyManagement(validation.AccountID)
+	unlock, locked := lockKeyManagement(r.Context(), validation.AccountID)
+	if !locked {
+		writeKeyBudgetsUnavailable(w)
+		return
+	}
 	defer unlock()
 	// Re-read the keys under the lock: a revoke may have landed since.
 	keys, err = s.store.ListAPIKeys(r.Context(), validation.AccountID)
@@ -222,7 +243,7 @@ func (s *Server) patchKey(w http.ResponseWriter, r *http.Request, keyID string) 
 		writeKeyBudgetsUnavailable(w)
 		return
 	}
-	if keyBudgetLocked(keys, budgets, validation.KeyID) {
+	if keyBudgetLocked(validation.AccountID, keys, budgets, validation.KeyID) {
 		writeKeyBudgetLocked(w)
 		return
 	}
@@ -301,17 +322,21 @@ func (s *Server) keyRotationBlocked(ctx context.Context, accountID, keyID, reqID
 }
 
 // keyBudgetLocked reports whether the calling key may not manage keys: it has
-// a budget and another active key of the account has none. That key manages
-// the account, so a budgeted key handed to an agent cannot lift its own limit
-// or change or revoke another key. An account whose active keys all have
-// budgets (a prepaid account has only one key) manages them with any of them,
-// so its balance is never stranded.
-func keyBudgetLocked(keys []storage.APIKeySummary, budgets map[string]coordinatorKeyBudget, callerKeyID string) bool {
+// a budget, so a budgeted key handed to an agent cannot lift its own limit or
+// change or revoke another key. An account with a sign-in recovers by signing
+// in for a new key without a budget. A key-only account (prepaid or instant
+// signup: no sign-in, one key) has nothing else, so its only key manages its
+// own budget and its balance is never stranded; the budget there is a brake on
+// whoever holds that key, not a limit on it.
+func keyBudgetLocked(accountID string, keys []storage.APIKeySummary, budgets map[string]coordinatorKeyBudget, callerKeyID string) bool {
 	if budgets[callerKeyID].BudgetCredits == nil {
 		return false
 	}
+	if !isPrepaidAccount(accountID) && !isInstantSignupAccount(accountID) {
+		return true
+	}
 	for _, k := range keys {
-		if k.KeyID != callerKeyID && k.Status == "active" && budgets[k.KeyID].BudgetCredits == nil {
+		if k.KeyID != callerKeyID && k.Status == "active" {
 			return true
 		}
 	}
@@ -319,7 +344,7 @@ func keyBudgetLocked(keys []storage.APIKeySummary, budgets map[string]coordinato
 }
 
 func writeKeyBudgetLocked(w http.ResponseWriter) {
-	writeError(w, http.StatusForbidden, "permission_error", "key_budget_locked", "A key with a spending budget cannot change budgets or other keys while the account has a key without one; use that key")
+	writeError(w, http.StatusForbidden, "permission_error", "key_budget_locked", "A key with a spending budget cannot change budgets or other keys; use a key without a budget, or sign in for one")
 }
 
 // keyRevokeLocked reports whether the calling key may not revoke another key
@@ -341,5 +366,5 @@ func (s *Server) keyRevokeLocked(ctx context.Context, accountID, callerKeyID, re
 	if err != nil {
 		return false, err
 	}
-	return keyBudgetLocked(keys, budgets, callerKeyID), nil
+	return keyBudgetLocked(accountID, keys, budgets, callerKeyID), nil
 }

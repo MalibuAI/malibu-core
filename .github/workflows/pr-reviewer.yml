@@ -262,19 +262,26 @@ jobs:
               attempt_timeout=360
             fi
             rm -f "$PR_REVIEW_READY_FILE" "$EVENTS_FILE" "$RESPONSE_FILE"
-            echo "::notice::Attempting PR review with model $model (attempt ${attempt_idx}, timeout ${attempt_timeout}s)"
+            echo "::notice::Attempting PR review with model $model (attempt=${attempt_idx} timeout=${attempt_timeout}s)"
             attempt_start=$SECONDS
-            rc=0
-            timeout --kill-after=30s "${attempt_timeout}s" opencode run --agent pr-reviewer -m "$model" --format json < "$PROMPT_FILE" | tee "$EVENTS_FILE" || rc=$?
+            attempt_rc=0
+            timeout --kill-after=30s "${attempt_timeout}s" opencode run --agent pr-reviewer -m "$model" --format json < "$PROMPT_FILE" | tee "$EVENTS_FILE" || attempt_rc=$?
             elapsed=$((SECONDS - attempt_start))
-            if (( rc == 0 )); then
-              if jq -ers 'map(select(.type == "text") | .part.text) | last | select(type == "string" and test("\\S"))' "$EVENTS_FILE" > "$RESPONSE_FILE"; then
+            if (( attempt_rc == 0 )); then
+              jq_rc=0
+              jq -ers 'map(select(.type == "text") | .part.text) | last | select(type == "string" and test("\\S"))' "$EVENTS_FILE" > "$RESPONSE_FILE" || jq_rc=$?
+              if (( jq_rc == 0 )) && [[ -s "$RESPONSE_FILE" ]]; then
                 succeeded=true
-                echo "::notice::PR review succeeded with model $model (attempt ${attempt_idx}, elapsed=${elapsed}s)"
+                echo "::notice::PR review succeeded with model $model (attempt=${attempt_idx} elapsed=${elapsed}s)"
                 break
               fi
+              attempt_rc=${jq_rc:-1}
+              if (( attempt_rc == 0 )); then
+                attempt_rc=1
+              fi
             fi
-            echo "::warning::attempt ${attempt_idx} model=${model} exit=${rc} elapsed=${elapsed}s"
+            echo "::warning::attempt=${attempt_idx} model=${model} rc=${attempt_rc} elapsed=${elapsed}s"
+            continue
           done
 
           if [[ "$succeeded" != true ]]; then

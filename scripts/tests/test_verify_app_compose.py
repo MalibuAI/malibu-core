@@ -200,7 +200,7 @@ class VerifyAppComposeTest(unittest.TestCase):
                         pin.mkdir()
                     elif content is not None:
                         pin.write_bytes(content)
-                    doc = copy.deepcopy(GOOD) if doc_kp is KeyError else mutated(key_provider_id=doc_kp)
+                    doc = mutated(key_provider_id=doc_kp)
                     errs = vac.verify(json.dumps(doc, sort_keys=True).encode(), deploy)[0]
                     self.assertTrue(any(e.startswith("deploy/tee/kms-key-provider-id.txt ") for e in errs), errs)
 

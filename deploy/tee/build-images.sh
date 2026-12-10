@@ -62,6 +62,8 @@ set -euo pipefail
 shopt -s inherit_errexit
 cd "$(dirname "$0")/../.."
 export GIT_NO_REPLACE_OBJECTS=1
+# No interpreter writes bytecode into the checkout (ignored .pyc files are refused).
+export PYTHONDONTWRITEBYTECODE=1
 
 usage() {
   echo "usage: $0 build [--source <commit>] | pins --base <rev> [--previous <rev>] [--compose-from <commit>] | push | check-public [--compose-from <commit>]" >&2

@@ -1195,6 +1195,16 @@ class PearlUpdaterTests(unittest.TestCase):
         with self.assertRaisesRegex(updater_module.UpdateError, "must not carry provider advertised version"):
             self.updater.parse_metadata(payload, self.bundle)
 
+    def test_metadata_component_source_digest_is_informational(self):
+        # The release workflow records each component's source digest; the
+        # updater pins bytes by sha256 and ignores the digest.
+        self.make_bundle(runtime_only=True)
+        payload = json.loads((self.bundle / "pearl-release.json").read_text())
+        for row in payload["components"].values():
+            row["source_digest"] = "a" * 64
+        release = self.updater.parse_metadata(payload, self.bundle)
+        self.assertEqual(release.gateway.sha256, payload["components"]["gateway"]["sha256"])
+
     def test_runtime_only_metadata_rejects_provider_bridge_policy(self):
         self.make_bundle(runtime_only=True)
         payload = json.loads((self.bundle / "pearl-release.json").read_text())
@@ -5614,9 +5624,9 @@ class PearlUpdaterTests(unittest.TestCase):
             ["git", "-C", str(REPO_ROOT), "cat-file", "-e", f"{updater_module.CANARY_AUTHORITY_COMMIT}^{{commit}}"],
             capture_output=True,
         )
-        if present.returncode != 0:
-            # The authority commit predates this repository's history.
-            self.skipTest("canary authority commit is not in this repository's history")
+        # The authority commit predates this repository's history; the
+        # files checked in here must still hash to the pinned authority.
+        authority_in_history = present.returncode == 0
         sources = {
             Path("/opt/macprovider-canary-buyer/probe.mjs"):
                 REPO_ROOT / "test/e2e/canary-buyer/probe.mjs",
@@ -5634,6 +5644,12 @@ class PearlUpdaterTests(unittest.TestCase):
         self.assertEqual(set(updater_module.CANARY_AUTHORITY_FILES), set(sources))
         self.assertEqual(set(updater_module.CANARY_AUTHORITY_FILE_MODES), set(sources))
         for installed, source in sources.items():
+            self.assertEqual(
+                updater_module.CANARY_AUTHORITY_FILES[installed],
+                updater_module.sha256_file(source),
+            )
+            if not authority_in_history:
+                continue
             source_at_authority = subprocess.run(
                 [
                     "git",
@@ -5646,21 +5662,12 @@ class PearlUpdaterTests(unittest.TestCase):
             ).stdout
             self.assertEqual(
                 updater_module.CANARY_AUTHORITY_FILES[installed],
-                updater_module.sha256_file(source),
-            )
-            self.assertEqual(
-                updater_module.CANARY_AUTHORITY_FILES[installed],
                 hashlib.sha256(source_at_authority).hexdigest(),
             )
         self.assertEqual(updater_module.CANARY_AUTHORITY_VERSION, "no-buyer-provider-id-r1")
         self.assertEqual(
             updater_module.CANARY_AUTHORITY_COMMIT,
             "9bfc1bc422e474f7f7040a20bfc9d42ef896d02e",
-        )
-        subprocess.run(
-            ["git", "cat-file", "-e", f"{updater_module.CANARY_AUTHORITY_COMMIT}^{{commit}}"],
-            cwd=REPO_ROOT,
-            check=True,
         )
         self.assertEqual(
             updater_module.CANARY_AUTHORITY_FILE_MODES,

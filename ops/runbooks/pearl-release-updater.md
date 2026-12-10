@@ -23,6 +23,12 @@ Pearl has four separate release/config sources of truth:
   `stats-inventory-sync-linux-amd64`, `stats-billing-mirror-linux-amd64`, and
   `stats-hardware-verifier-linux-amd64` and binds them in
   `pearl-release.json` `operator_artifacts` (issue #1721).
+  Each `components.<coordinator|gateway>` row carries `sha256` (the updater
+  pins those bytes), `embedded_version` (the tag compiled into the binary:
+  the release tag, or an earlier tag when the workflow re-published an
+  unchanged component byte for byte; never newer than the release), and an
+  informational `source_digest` the updater ignores
+  (see [pearl-gateway-bluegreen.md](pearl-gateway-bluegreen.md)).
 - **Provider app release**: the signed Mac provider CLI, Malibu.app package,
   standalone tarball, and provider artifact index. Release verification for
   this lane proves the standalone CLI and Malibu-embedded CLI byte identity;

@@ -196,10 +196,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           OPENSSL_BIN: ${{ steps.protected_openssl.outputs.bin }}
           REUSE_INPUT: ${{ github.event.inputs.reuse_unchanged_components }}
+          RELEASE_TAG: ${{ steps.release_source.outputs.tag }}
+          RELEASE_COMMIT: ${{ steps.release_source.outputs.commit }}
         run: |
           set -euo pipefail
-          tag="${{ steps.release_source.outputs.tag }}"
-          commit="${{ steps.release_source.outputs.commit }}"
+          tag="$RELEASE_TAG"
+          commit="$RELEASE_COMMIT"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "unexpected release tag" >&2; exit 1; }
+          [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || { echo "unexpected release commit" >&2; exit 1; }
           reuse_flag=()
           if [ "$REUSE_INPUT" != "true" ]; then
             reuse_flag=(--no-reuse)

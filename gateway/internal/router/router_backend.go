@@ -921,25 +921,27 @@ type routedBillingAdmitRequest struct {
 }
 
 type routedBillingAdmitResponse struct {
-	HoldID              string `json:"hold_id"`
-	AccountID           string `json:"account_id"`
-	RequestID           string `json:"request_id"`
-	Model               string `json:"model"`
-	NormalizedModel     string `json:"normalized_model"`
-	Funding             string `json:"funding"`
-	Day                 string `json:"day"`
-	BoundCredits        int64  `json:"bound_credits"`
-	PromptRatePerMtok   int64  `json:"prompt_rate_per_mtok"`
-	CompletionRateMtok  int64  `json:"completion_rate_per_mtok"`
-	GlobalMultiplierPPM int64  `json:"global_multiplier_ppm"`
+	HoldID                    string `json:"hold_id"`
+	AccountID                 string `json:"account_id"`
+	RequestID                 string `json:"request_id"`
+	Model                     string `json:"model"`
+	NormalizedModel           string `json:"normalized_model"`
+	Funding                   string `json:"funding"`
+	Day                       string `json:"day"`
+	BoundCredits              int64  `json:"bound_credits"`
+	PromptRatePerMtok         int64  `json:"prompt_rate_per_mtok"`
+	PromptCacheHitRatePerMtok int64  `json:"prompt_cache_hit_rate_per_mtok"`
+	CompletionRateMtok        int64  `json:"completion_rate_per_mtok"`
+	GlobalMultiplierPPM       int64  `json:"global_multiplier_ppm"`
 }
 
 type routedBillingCloseRequest struct {
-	HoldID           string `json:"hold_id"`
-	PromptTokens     int64  `json:"prompt_tokens"`
-	CompletionTokens int64  `json:"completion_tokens"`
-	UseBound         bool   `json:"use_bound"`
-	SettleReason     string `json:"settle_reason"`
+	HoldID             string `json:"hold_id"`
+	PromptTokens       int64  `json:"prompt_tokens"`
+	CachedPromptTokens int64  `json:"cached_prompt_tokens"`
+	CompletionTokens   int64  `json:"completion_tokens"`
+	UseBound           bool   `json:"use_bound"`
+	SettleReason       string `json:"settle_reason"`
 }
 
 type routedBillingHTTPError struct {
@@ -2282,13 +2284,20 @@ func (s *Server) dispatchRoutedChat(
 	untrack := s.trackRoutedHold(admitResp.HoldID)
 	defer untrack()
 
-	closeHold := func(promptTok, compTok int64, useBound bool, reason string) {
+	closeHold := func(promptTok, cachedTok, compTok int64, useBound bool, reason string) {
+		if cachedTok < 0 {
+			cachedTok = 0
+		}
+		if cachedTok > promptTok {
+			cachedTok = promptTok
+		}
 		reqBody := routedBillingCloseRequest{
-			HoldID:           admitResp.HoldID,
-			PromptTokens:     promptTok,
-			CompletionTokens: compTok,
-			UseBound:         useBound,
-			SettleReason:     reason,
+			HoldID:             admitResp.HoldID,
+			PromptTokens:       promptTok,
+			CachedPromptTokens: cachedTok,
+			CompletionTokens:   compTok,
+			UseBound:           useBound,
+			SettleReason:       reason,
 		}
 		var cErr *routedBillingHTTPError
 		for attempt, delay := range []time.Duration{0, 150 * time.Millisecond, 400 * time.Millisecond} {
@@ -2309,20 +2318,21 @@ func (s *Server) dispatchRoutedChat(
 			}
 		}
 		closeRec := journal.Record{
-			Version:            journal.RecordVersion,
-			Kind:               journal.KindEffect,
-			AccountID:          subject.AccountID,
-			RequestID:          reqID,
-			Effect:             journal.EffectRoutedClose,
-			WrittenAtUnixMS:    s.now().UTC().UnixMilli(),
-			RoutedHoldID:       admitResp.HoldID,
-			PromptTokens:       promptTok,
-			CompletionTokens:   compTok,
-			RoutedUseBound:     useBound,
-			RoutedSettleReason: reason,
-			RoutedModel:        modelCfg.ID,
-			RoutedFunding:      admitResp.Funding,
-			RoutedDay:          admitResp.Day,
+			Version:                  journal.RecordVersion,
+			Kind:                     journal.KindEffect,
+			AccountID:                subject.AccountID,
+			RequestID:                reqID,
+			Effect:                   journal.EffectRoutedClose,
+			WrittenAtUnixMS:          s.now().UTC().UnixMilli(),
+			RoutedHoldID:             admitResp.HoldID,
+			PromptTokens:             promptTok,
+			RoutedCachedPromptTokens: cachedTok,
+			CompletionTokens:         compTok,
+			RoutedUseBound:           useBound,
+			RoutedSettleReason:       reason,
+			RoutedModel:              modelCfg.ID,
+			RoutedFunding:            admitResp.Funding,
+			RoutedDay:                admitResp.Day,
 		}
 		if wErr := s.journal.WriteEffect(closeRec); wErr == nil {
 			s.sealSettlementEffect(journal.Key{
@@ -2339,7 +2349,7 @@ func (s *Server) dispatchRoutedChat(
 	}
 
 	if r.Context().Err() != nil {
-		closeHold(0, 0, false, "client_disconnect_pre_dispatch")
+		closeHold(0, 0, 0, false, "client_disconnect_pre_dispatch")
 		demand.markTerminalOutcome(0, 0, "client_disconnect", true)
 		return true
 	}
@@ -2519,9 +2529,9 @@ func (s *Server) dispatchRoutedChat(
 				if r.Context().Err() != nil {
 					reqSent := (failP != nil && failP.wroteRequest) || (failS != nil && failS.wroteRequest)
 					if reqSent {
-						closeHold(0, 0, true, "client_disconnect_after_dispatch")
+						closeHold(0, 0, 0, true, "client_disconnect_after_dispatch")
 					} else {
-						closeHold(0, 0, false, "client_disconnect_pre_response")
+						closeHold(0, 0, 0, false, "client_disconnect_pre_response")
 					}
 					demand.markTerminalOutcome(0, 0, "client_disconnect", true)
 					return true
@@ -2587,7 +2597,7 @@ func (s *Server) dispatchRoutedChat(
 	for i := startIdx; resp == nil && i < len(targets); i++ {
 		target := targets[i]
 		if r.Context().Err() != nil {
-			closeHold(0, 0, false, "client_disconnect_pre_dispatch")
+			closeHold(0, 0, 0, false, "client_disconnect_pre_dispatch")
 			demand.markTerminalOutcome(0, 0, "client_disconnect", true)
 			return true
 		}
@@ -2644,9 +2654,9 @@ func (s *Server) dispatchRoutedChat(
 			reqSent := wroteRequest.Load()
 			if r.Context().Err() != nil {
 				if reqSent {
-					closeHold(0, 0, true, "client_disconnect_after_dispatch")
+					closeHold(0, 0, 0, true, "client_disconnect_after_dispatch")
 				} else {
-					closeHold(0, 0, false, "client_disconnect_pre_response")
+					closeHold(0, 0, 0, false, "client_disconnect_pre_response")
 				}
 				demand.markTerminalOutcome(0, 0, "client_disconnect", true)
 				return true
@@ -2719,7 +2729,7 @@ func (s *Server) dispatchRoutedChat(
 			}
 			_ = attemptResp.Body.Close()
 			if r.Context().Err() != nil {
-				closeHold(0, 0, true, "client_disconnect_after_dispatch")
+				closeHold(0, 0, 0, true, "client_disconnect_after_dispatch")
 				demand.markTerminalOutcome(0, 0, "client_disconnect", true)
 				return true
 			}
@@ -2766,7 +2776,7 @@ func (s *Server) dispatchRoutedChat(
 				w.Header().Set("Retry-After", strconv.Itoa(retryAfterSec))
 			}
 		}
-		closeHold(0, 0, false, lastCloseReason)
+		closeHold(0, 0, 0, false, lastCloseReason)
 		demand.markGatewayFailure(lastHTTPStatus, lastErrCode)
 		stripFlopHeaders(w.Header())
 		writeError(w, lastHTTPStatus, lastErrType, lastErrCode, lastErrMsg)
@@ -2780,24 +2790,24 @@ func (s *Server) dispatchRoutedChat(
 		respBytes, err := io.ReadAll(io.LimitReader(resp.Body, routedMaxResponseBytes+1))
 		if err != nil || int64(len(respBytes)) > routedMaxResponseBytes {
 			if r.Context().Err() != nil {
-				closeHold(0, 0, true, "client_disconnect_without_usage")
+				closeHold(0, 0, 0, true, "client_disconnect_without_usage")
 				demand.markTerminalOutcome(0, 0, "client_disconnect", true)
 				return true
 			}
 			recordTargetOutcome(routedUpstreamTarget{baseURL: endpoint}, false, http.StatusBadGateway, 0, time.Since(attemptWallStart), true)
-			closeHold(0, 0, true, "upstream_read_failed")
+			closeHold(0, 0, 0, true, "upstream_read_failed")
 			demand.markGatewayFailure(http.StatusBadGateway, "routed_backend_unavailable")
 			stripFlopHeaders(w.Header())
 			writeError(w, http.StatusBadGateway, "api_error", "routed_backend_unavailable", "Routed backend response invalid")
 			return true
 		}
-		cleanBytes, pTok, cTok, hasUsage, hasContent, err := normalizeRoutedCompletionJSON(respBytes, chat.Model, gatewayRespID)
+		cleanBytes, pTok, cachedTok, cTok, hasUsage, hasContent, err := normalizeRoutedCompletionJSON(respBytes, chat.Model, gatewayRespID)
 		if err != nil {
 			recordTargetOutcome(routedUpstreamTarget{baseURL: endpoint}, false, http.StatusBadGateway, 0, time.Since(attemptWallStart), true)
 			if errors.Is(err, errRoutedUpstreamErrorPayload) {
-				closeHold(0, 0, false, "upstream_error_payload")
+				closeHold(0, 0, 0, false, "upstream_error_payload")
 			} else {
-				closeHold(0, 0, true, "upstream_parse_failed")
+				closeHold(0, 0, 0, true, "upstream_parse_failed")
 			}
 			demand.markGatewayFailure(http.StatusBadGateway, "routed_backend_unavailable")
 			stripFlopHeaders(w.Header())
@@ -2807,7 +2817,7 @@ func (s *Server) dispatchRoutedChat(
 		if adapter := responsesAdapterFromContext(r.Context()); adapter != nil && !adapter.stream {
 			if err := adapter.prepareNonStreamingResponse(cleanBytes); err != nil {
 				recordTargetOutcome(routedUpstreamTarget{baseURL: endpoint}, false, http.StatusBadGateway, 0, time.Since(attemptWallStart), true)
-				closeHold(0, 0, true, "upstream_parse_failed")
+				closeHold(0, 0, 0, true, "upstream_parse_failed")
 				demand.markGatewayFailure(http.StatusBadGateway, "routed_backend_unavailable")
 				stripFlopHeaders(w.Header())
 				writeError(w, http.StatusBadGateway, "api_error", "routed_backend_unavailable", "Routed backend response invalid")
@@ -2817,7 +2827,7 @@ func (s *Server) dispatchRoutedChat(
 		if adapter := anthropicMessagesAdapterFromContext(r.Context()); adapter != nil && !adapter.stream {
 			if err := adapter.prepareNonStreamingResponse(cleanBytes); err != nil {
 				recordTargetOutcome(routedUpstreamTarget{baseURL: endpoint}, false, http.StatusBadGateway, 0, time.Since(attemptWallStart), true)
-				closeHold(0, 0, true, "upstream_parse_failed")
+				closeHold(0, 0, 0, true, "upstream_parse_failed")
 				demand.markGatewayFailure(http.StatusBadGateway, "routed_backend_unavailable")
 				stripFlopHeaders(w.Header())
 				writeError(w, http.StatusBadGateway, "api_error", "routed_backend_unavailable", "Routed backend response invalid")
@@ -2834,11 +2844,11 @@ func (s *Server) dispatchRoutedChat(
 			if cTok > effectiveMaxTokens {
 				cTok = effectiveMaxTokens
 			}
-			closeHold(pTok, cTok, false, "completed")
+			closeHold(pTok, cachedTok, cTok, false, "completed")
 			s.enqueueFlopProof(reqID, admitResp.HoldID, flopProof, modelCfg.ID)
 			demand.markTerminalOutcome(pTok, cTok, "ok", true)
 		} else {
-			closeHold(promptBound, effectiveMaxTokens, true, "completed_without_usage")
+			closeHold(promptBound, 0, effectiveMaxTokens, true, "completed_without_usage")
 			demand.markTerminalOutcome(promptBound, effectiveMaxTokens, "ok", true)
 		}
 		stripFlopHeaders(w.Header())
@@ -2863,38 +2873,39 @@ func (s *Server) dispatchRoutedChat(
 		flusher.Flush()
 	}
 
-	runStreamRelay := func() (pTok, cTok int64, sawUsage, relayedContent, cleanEOF bool, err error) {
+	runStreamRelay := func() (pTok, cachedTok, cTok int64, sawUsage, relayedContent, cleanEOF bool, err error) {
 		pTok = preTokenRes.promptTok
+		cachedTok = preTokenRes.cachedPromptTok
 		cTok = preTokenRes.compTok
 		sawUsage = preTokenRes.sawUsage
 		relayedContent = preTokenRes.hasContent
 		for _, chunk := range preTokenRes.bufferedChunks {
 			if wErr := emitNormalizedRoutedSSEChunk(r.Context(), w, flusher, chunk); wErr != nil {
-				return pTok, cTok, sawUsage, relayedContent, false, wErr
+				return pTok, cachedTok, cTok, sawUsage, relayedContent, false, wErr
 			}
 		}
 		if len(preTokenRes.firstChunk) > 0 {
 			if wErr := emitNormalizedRoutedSSEChunk(r.Context(), w, flusher, preTokenRes.firstChunk); wErr != nil {
-				return pTok, cTok, sawUsage, relayedContent, false, wErr
+				return pTok, cachedTok, cTok, sawUsage, relayedContent, false, wErr
 			}
 		}
 		if preTokenRes.overOutputCap {
-			return pTok, cTok, sawUsage, relayedContent, true, nil
+			return pTok, cachedTok, cTok, sawUsage, relayedContent, true, nil
 		}
 		return relayRoutedSSEScanner(
 			r.Context(), w, flusher, preTokenRes.scanner, preTokenRes.lr,
 			chat.Model, gatewayRespID, effectiveMaxTokens,
-			pTok, cTok, sawUsage, relayedContent,
+			pTok, cachedTok, cTok, sawUsage, relayedContent,
 		)
 	}
-	pTok, cTok, sawUsage, relayedContent, cleanEOF, sseErr := runStreamRelay()
+	pTok, cachedTok, cTok, sawUsage, relayedContent, cleanEOF, sseErr := runStreamRelay()
 	if sseErr != nil {
 		if r.Context().Err() != nil || errors.Is(sseErr, errRoutedDownstreamWrite) {
 			if sawUsage {
-				closeHold(pTok, cTok, false, "client_disconnect_with_usage")
+				closeHold(pTok, cachedTok, cTok, false, "client_disconnect_with_usage")
 				demand.markTerminalOutcome(pTok, cTok, "client_disconnect", true)
 			} else {
-				closeHold(0, 0, true, "client_disconnect_without_usage")
+				closeHold(0, 0, 0, true, "client_disconnect_without_usage")
 				demand.markTerminalOutcome(0, 0, "client_disconnect", true)
 			}
 			return true
@@ -2902,9 +2913,9 @@ func (s *Server) dispatchRoutedChat(
 		if errors.Is(sseErr, errRoutedStreamAdapterInvalid) {
 			recordTargetOutcome(routedUpstreamTarget{baseURL: endpoint}, false, http.StatusBadGateway, 0, time.Since(attemptWallStart), true)
 			if sawUsage {
-				closeHold(pTok, cTok, false, "invalid_provider_response")
+				closeHold(pTok, cachedTok, cTok, false, "invalid_provider_response")
 			} else {
-				closeHold(0, 0, true, "invalid_provider_response")
+				closeHold(0, 0, 0, true, "invalid_provider_response")
 			}
 			demand.markRoutedStreamError(pTok, cTok, "invalid_provider_response")
 			if flusher != nil {
@@ -2916,11 +2927,11 @@ func (s *Server) dispatchRoutedChat(
 			recordTargetOutcome(routedUpstreamTarget{baseURL: endpoint}, false, http.StatusBadGateway, 0, time.Since(attemptWallStart), true)
 		}
 		if sawUsage {
-			closeHold(pTok, cTok, false, "stream_error_with_usage")
+			closeHold(pTok, cachedTok, cTok, false, "stream_error_with_usage")
 		} else if errors.Is(sseErr, errRoutedUpstreamErrorPayload) && !relayedContent {
-			closeHold(0, 0, false, "upstream_sse_error")
+			closeHold(0, 0, 0, false, "upstream_sse_error")
 		} else {
-			closeHold(0, 0, true, "stream_incomplete")
+			closeHold(0, 0, 0, true, "stream_incomplete")
 		}
 		demand.markRoutedStreamError(pTok, cTok, "routed_backend_unavailable")
 		writeSSEError(w, "Routed stream failed", "api_error", "routed_backend_unavailable")
@@ -2932,9 +2943,9 @@ func (s *Server) dispatchRoutedChat(
 	if !cleanEOF {
 		recordTargetOutcome(routedUpstreamTarget{baseURL: endpoint}, false, http.StatusBadGateway, 0, time.Since(attemptWallStart), true)
 		if sawUsage {
-			closeHold(pTok, cTok, false, "stream_truncated_with_usage")
+			closeHold(pTok, cachedTok, cTok, false, "stream_truncated_with_usage")
 		} else {
-			closeHold(0, 0, true, "stream_truncated")
+			closeHold(0, 0, 0, true, "stream_truncated")
 		}
 		demand.markRoutedStreamError(pTok, cTok, "routed_backend_unavailable")
 		writeSSEError(w, "Routed stream ended before terminal marker", "api_error", "routed_backend_unavailable")
@@ -2969,10 +2980,10 @@ func (s *Server) dispatchRoutedChat(
 	if streamFailed {
 		recordTargetOutcome(routedUpstreamTarget{baseURL: endpoint}, false, http.StatusBadGateway, 0, time.Since(attemptWallStart), true)
 		if sawUsage {
-			closeHold(pTok, cTok, false, streamOutcome)
+			closeHold(pTok, cachedTok, cTok, false, streamOutcome)
 			demand.markRoutedStreamError(pTok, cTok, streamOutcome)
 		} else {
-			closeHold(promptBound, effectiveMaxTokens, true, streamOutcome)
+			closeHold(promptBound, 0, effectiveMaxTokens, true, streamOutcome)
 			demand.markRoutedStreamError(promptBound, effectiveMaxTokens, streamOutcome)
 		}
 		return true
@@ -2984,11 +2995,11 @@ func (s *Server) dispatchRoutedChat(
 				"account_id", subject.AccountID, "request_id", reqID, "model", modelCfg.ID,
 				"prompt_tokens", pTok, "prompt_bound", promptBound)
 		}
-		closeHold(pTok, cTok, false, "completed")
+		closeHold(pTok, cachedTok, cTok, false, "completed")
 		s.enqueueFlopProof(reqID, admitResp.HoldID, flopProof, modelCfg.ID)
 		demand.markTerminalOutcome(pTok, cTok, "ok", true)
 	} else {
-		closeHold(promptBound, effectiveMaxTokens, true, "completed_without_usage")
+		closeHold(promptBound, 0, effectiveMaxTokens, true, "completed_without_usage")
 		demand.markTerminalOutcome(promptBound, effectiveMaxTokens, "ok", true)
 	}
 	return true
@@ -3024,17 +3035,17 @@ func hasNonNullJSON(src map[string]json.RawMessage, key string) bool {
 	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null"))
 }
 
-func normalizeRoutedCompletionJSON(raw []byte, canonicalModel, gatewayRespID string) ([]byte, int64, int64, bool, bool, error) {
+func normalizeRoutedCompletionJSON(raw []byte, canonicalModel, gatewayRespID string) ([]byte, int64, int64, int64, bool, bool, error) {
 	var src map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &src); err != nil {
-		return nil, 0, 0, false, false, err
+		return nil, 0, 0, 0, false, false, err
 	}
 	if hasNonNullJSON(src, "error") {
-		return nil, 0, 0, false, false, errRoutedUpstreamErrorPayload
+		return nil, 0, 0, 0, false, false, errRoutedUpstreamErrorPayload
 	}
 	choices, hasContent, err := rebuildAllowlistedChoices(src["choices"], false)
 	if err != nil {
-		return nil, 0, 0, false, false, err
+		return nil, 0, 0, 0, false, false, err
 	}
 	out := map[string]any{
 		"id":      gatewayRespID,
@@ -3043,17 +3054,17 @@ func normalizeRoutedCompletionJSON(raw []byte, canonicalModel, gatewayRespID str
 		"choices": choices,
 	}
 	copyNumberJSON(src, out, "created")
-	var pTok, cTok int64
+	var pTok, cachedTok, cTok int64
 	var hasUsage bool
 	if hasNonNullJSON(src, "usage") {
-		cleanUsage, p, c, ok := scrubRoutedUsage(src["usage"])
+		cleanUsage, p, cached, c, ok := scrubRoutedUsage(src["usage"])
 		if ok {
 			out["usage"] = cleanUsage
-			pTok, cTok, hasUsage = p, c, true
+			pTok, cachedTok, cTok, hasUsage = p, cached, c, true
 		}
 	}
 	encoded, err := json.Marshal(out)
-	return encoded, pTok, cTok, hasUsage, hasContent, err
+	return encoded, pTok, cachedTok, cTok, hasUsage, hasContent, err
 }
 
 func emitNormalizedRoutedSSEChunk(ctx context.Context, w http.ResponseWriter, flusher http.Flusher, cleanChunk []byte) error {
@@ -3077,11 +3088,11 @@ func relayRoutedSSEScanner(
 	lr *io.LimitedReader,
 	canonicalModel, gatewayRespID string,
 	maxOutputTokens int64,
-	promptTok, compTok int64,
+	promptTok, cachedPromptTok, compTok int64,
 	sawUsage, relayedContent bool,
-) (outPromptTok, outCompTok int64, outSawUsage, outRelayedContent, cleanEOF bool, err error) {
+) (outPromptTok, outCachedPromptTok, outCompTok int64, outSawUsage, outRelayedContent, cleanEOF bool, err error) {
 	if scanner == nil || lr == nil {
-		return promptTok, compTok, sawUsage, relayedContent, false, errRoutedPreTokenEOF
+		return promptTok, cachedPromptTok, compTok, sawUsage, relayedContent, false, errRoutedPreTokenEOF
 	}
 	var dataLines []string
 	flushEvent := func() (done bool, flushErr error) {
@@ -3111,6 +3122,12 @@ func relayRoutedSSEScanner(
 			if meta.promptTok > promptTok {
 				promptTok = meta.promptTok
 			}
+			if meta.cachedPromptTok > cachedPromptTok {
+				cachedPromptTok = meta.cachedPromptTok
+			}
+			if cachedPromptTok > promptTok {
+				cachedPromptTok = promptTok
+			}
 			if meta.compTok > compTok {
 				compTok = meta.compTok
 			}
@@ -3131,19 +3148,19 @@ func relayRoutedSSEScanner(
 
 	for scanner.Scan() {
 		if ctx.Err() != nil {
-			return promptTok, compTok, sawUsage, relayedContent, false, ctx.Err()
+			return promptTok, cachedPromptTok, compTok, sawUsage, relayedContent, false, ctx.Err()
 		}
 		if lr.N <= 0 {
-			return promptTok, compTok, sawUsage, relayedContent, false, errRoutedStreamByteCap
+			return promptTok, cachedPromptTok, compTok, sawUsage, relayedContent, false, errRoutedStreamByteCap
 		}
 		line := strings.TrimRight(scanner.Text(), "\r")
 		if line == "" {
 			done, fErr := flushEvent()
 			if fErr != nil {
-				return promptTok, compTok, sawUsage, relayedContent, false, fErr
+				return promptTok, cachedPromptTok, compTok, sawUsage, relayedContent, false, fErr
 			}
 			if done {
-				return promptTok, compTok, sawUsage, relayedContent, true, nil
+				return promptTok, cachedPromptTok, compTok, sawUsage, relayedContent, true, nil
 			}
 			continue
 		}
@@ -3157,27 +3174,28 @@ func relayRoutedSSEScanner(
 		}
 	}
 	if scanErr := scanner.Err(); scanErr != nil {
-		return promptTok, compTok, sawUsage, relayedContent, false, scanErr
+		return promptTok, cachedPromptTok, compTok, sawUsage, relayedContent, false, scanErr
 	}
 	if lr.N <= 0 {
-		return promptTok, compTok, sawUsage, relayedContent, false, errRoutedStreamByteCap
+		return promptTok, cachedPromptTok, compTok, sawUsage, relayedContent, false, errRoutedStreamByteCap
 	}
 	if _, fErr := flushEvent(); fErr != nil {
-		return promptTok, compTok, sawUsage, relayedContent, false, fErr
+		return promptTok, cachedPromptTok, compTok, sawUsage, relayedContent, false, fErr
 	}
-	return promptTok, compTok, sawUsage, relayedContent, cleanEOF, nil
+	return promptTok, cachedPromptTok, compTok, sawUsage, relayedContent, cleanEOF, nil
 }
 
 type routedSSEChunkMeta struct {
-	cleanChunk   []byte
-	promptTok    int64
-	compTok      int64
-	hasUsage     bool
-	errStatus    int
-	hasContent   bool
-	finishReason string
-	hasToolCalls bool
-	choiceCount  int
+	cleanChunk      []byte
+	promptTok       int64
+	cachedPromptTok int64
+	compTok         int64
+	hasUsage        bool
+	errStatus       int
+	hasContent      bool
+	finishReason    string
+	hasToolCalls    bool
+	choiceCount     int
 }
 
 func normalizeRoutedSSEChunkDetailed(raw []byte, canonicalModel, gatewayRespID string) (routedSSEChunkMeta, error) {
@@ -3206,10 +3224,10 @@ func normalizeRoutedSSEChunkDetailed(raw []byte, canonicalModel, gatewayRespID s
 	}
 	copyNumberJSON(src, out, "created")
 	if hasNonNullJSON(src, "usage") {
-		cleanUsage, p, c, ok := scrubRoutedUsage(src["usage"])
+		cleanUsage, p, cached, c, ok := scrubRoutedUsage(src["usage"])
 		if ok && (p > 0 || c > 0) {
 			out["usage"] = cleanUsage
-			meta.promptTok, meta.compTok, meta.hasUsage = p, c, true
+			meta.promptTok, meta.cachedPromptTok, meta.compTok, meta.hasUsage = p, cached, c, true
 		}
 	}
 	encoded, err := json.Marshal(out)
@@ -3298,32 +3316,53 @@ func rebuildAllowlistedChoicesWithMeta(raw json.RawMessage, streaming bool) ([]m
 	return out, hasContent, firstFinishReason, hasToolCalls, nil
 }
 
-func scrubRoutedUsage(raw json.RawMessage) (map[string]any, int64, int64, bool) {
+func scrubRoutedUsage(raw json.RawMessage) (map[string]any, int64, int64, int64, bool) {
 	var u struct {
-		PromptTokens            *int64 `json:"prompt_tokens"`
-		CompletionTokens        *int64 `json:"completion_tokens"`
-		TotalTokens             *int64 `json:"total_tokens"`
-		ReasoningTokens         *int64 `json:"reasoning_tokens"`
+		PromptTokens         *int64 `json:"prompt_tokens"`
+		CompletionTokens     *int64 `json:"completion_tokens"`
+		TotalTokens          *int64 `json:"total_tokens"`
+		ReasoningTokens      *int64 `json:"reasoning_tokens"`
+		PromptCacheHitTokens *int64 `json:"prompt_cache_hit_tokens"`
+		CacheReadInputTokens *int64 `json:"cache_read_input_tokens"`
+		PromptTokensDetails  *struct {
+			CachedTokens *int64 `json:"cached_tokens"`
+		} `json:"prompt_tokens_details"`
+		InputTokensDetails *struct {
+			CachedTokens *int64 `json:"cached_tokens"`
+		} `json:"input_tokens_details"`
 		CompletionTokensDetails *struct {
 			ReasoningTokens *int64 `json:"reasoning_tokens"`
 		} `json:"completion_tokens_details"`
 	}
 	if err := json.Unmarshal(raw, &u); err != nil {
-		return nil, 0, 0, false
+		return nil, 0, 0, 0, false
 	}
 	if u.PromptTokens == nil || u.CompletionTokens == nil {
-		return nil, 0, 0, false
+		return nil, 0, 0, 0, false
 	}
 	p := *u.PromptTokens
 	c := *u.CompletionTokens
 	if p < 0 || c < 0 {
-		return nil, 0, 0, false
+		return nil, 0, 0, 0, false
 	}
 	if u.TotalTokens != nil && *u.TotalTokens < 0 {
-		return nil, 0, 0, false
+		return nil, 0, 0, 0, false
 	}
 	if p > math.MaxInt64-c {
-		return nil, 0, 0, false
+		return nil, 0, 0, 0, false
+	}
+	var cached int64
+	if u.PromptTokensDetails != nil && u.PromptTokensDetails.CachedTokens != nil && *u.PromptTokensDetails.CachedTokens > 0 {
+		cached = *u.PromptTokensDetails.CachedTokens
+	} else if u.InputTokensDetails != nil && u.InputTokensDetails.CachedTokens != nil && *u.InputTokensDetails.CachedTokens > 0 {
+		cached = *u.InputTokensDetails.CachedTokens
+	} else if u.PromptCacheHitTokens != nil && *u.PromptCacheHitTokens > 0 {
+		cached = *u.PromptCacheHitTokens
+	} else if u.CacheReadInputTokens != nil && *u.CacheReadInputTokens > 0 {
+		cached = *u.CacheReadInputTokens
+	}
+	if cached > p {
+		cached = p
 	}
 	total := p + c
 	out := map[string]any{
@@ -3331,7 +3370,7 @@ func scrubRoutedUsage(raw json.RawMessage) (map[string]any, int64, int64, bool) 
 		"completion_tokens": c,
 		"total_tokens":      total,
 		"prompt_tokens_details": map[string]any{
-			"cached_tokens": int64(0),
+			"cached_tokens": cached,
 		},
 	}
 	var reasoning int64
@@ -3349,7 +3388,7 @@ func scrubRoutedUsage(raw json.RawMessage) (map[string]any, int64, int64, bool) 
 			"reasoning_tokens": reasoning,
 		}
 	}
-	return out, p, c, true
+	return out, p, cached, c, true
 }
 
 func copyStringOrNullJSON(src map[string]json.RawMessage, dst map[string]any, keys ...string) {

@@ -428,11 +428,12 @@ func (s *Server) redriveRoutedCloseEffect(ctx context.Context, rec journal.Recor
 		reason = "journal_close_recovery"
 	}
 	return s.redriveRoutedCloseWithRequest(ctx, rec, routedBillingCloseRequest{
-		HoldID:           rec.RoutedHoldID,
-		PromptTokens:     rec.PromptTokens,
-		CompletionTokens: rec.CompletionTokens,
-		UseBound:         rec.RoutedUseBound,
-		SettleReason:     reason,
+		HoldID:             rec.RoutedHoldID,
+		PromptTokens:       rec.PromptTokens,
+		CachedPromptTokens: rec.RoutedCachedPromptTokens,
+		CompletionTokens:   rec.CompletionTokens,
+		UseBound:           rec.RoutedUseBound,
+		SettleReason:       reason,
 	}, true)
 }
 

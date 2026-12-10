@@ -52,7 +52,7 @@ type routedBackendDisclosure struct {
 
 // routedBackendDisclosureText is SPEC-006 v0.9.100 §1.6 property 13. Keep this
 // string byte-identical across disclosure.go and SPEC-006.
-const routedBackendDisclosureText = "Router-only catalog models are dispatched through the gateway's outbound router adapter rather than a local Mac provider. Prompts and responses are plaintext to the gateway and the external router backend. External routers provide no hardware attestation and emit no signed provider settlement receipts (`receipt: \"none\"`, settled as `gateway_metered` from gateway-observed usage). The gateway strips caller `user` labels, sets `store: false`, sends an opaque per-credential rotating HMAC `prompt_cache_key`, and scrubs `usage.prompt_tokens_details.cached_tokens` to `0` so shared-credential prefix caching cannot be probed across callers."
+const routedBackendDisclosureText = "Router-only catalog models are dispatched through the gateway's outbound router adapter rather than a local Mac provider. Prompts and responses are plaintext to the gateway and the external router backend. External routers provide no hardware attestation and emit no signed provider settlement receipts (`receipt: \"none\"`, settled as `gateway_metered` from gateway-observed usage). The gateway strips caller `user` labels, sets `store: false`, sends an opaque per-credential rotating HMAC `prompt_cache_key`, and bounds `usage.prompt_tokens_details.cached_tokens` to `[0, prompt_tokens]` for cache-hit discount settlement without cross-caller probing."
 
 // prefixCacheDisclosureText is SPEC-006 v0.9.28 §1.6 property 12. Keep this
 // string byte-identical across disclosure.go and SPEC-006 —

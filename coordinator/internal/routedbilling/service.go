@@ -63,38 +63,41 @@ type admitRequest struct {
 }
 
 type admitResponse struct {
-	HoldID              string `json:"hold_id"`
-	AccountID           string `json:"account_id"`
-	RequestID           string `json:"request_id"`
-	Model               string `json:"model"`
-	NormalizedModel     string `json:"normalized_model"`
-	Funding             string `json:"funding"`
-	Day                 string `json:"day"`
-	BoundCredits        int64  `json:"bound_credits"`
-	PromptRatePerMtok   int64  `json:"prompt_rate_per_mtok"`
-	CompletionRateMtok  int64  `json:"completion_rate_per_mtok"`
-	GlobalMultiplierPPM int64  `json:"global_multiplier_ppm"`
+	HoldID                    string `json:"hold_id"`
+	AccountID                 string `json:"account_id"`
+	RequestID                 string `json:"request_id"`
+	Model                     string `json:"model"`
+	NormalizedModel           string `json:"normalized_model"`
+	Funding                   string `json:"funding"`
+	Day                       string `json:"day"`
+	BoundCredits              int64  `json:"bound_credits"`
+	PromptRatePerMtok         int64  `json:"prompt_rate_per_mtok"`
+	PromptCacheHitRatePerMtok int64  `json:"prompt_cache_hit_rate_per_mtok"`
+	CompletionRateMtok        int64  `json:"completion_rate_per_mtok"`
+	GlobalMultiplierPPM       int64  `json:"global_multiplier_ppm"`
 }
 
 type closeRequest struct {
-	HoldID           string `json:"hold_id"`
-	PromptTokens     int64  `json:"prompt_tokens"`
-	CompletionTokens int64  `json:"completion_tokens"`
-	UseBound         bool   `json:"use_bound"`
-	SettleReason     string `json:"settle_reason"`
+	HoldID             string `json:"hold_id"`
+	PromptTokens       int64  `json:"prompt_tokens"`
+	CachedPromptTokens int64  `json:"cached_prompt_tokens"`
+	CompletionTokens   int64  `json:"completion_tokens"`
+	UseBound           bool   `json:"use_bound"`
+	SettleReason       string `json:"settle_reason"`
 }
 
 type closeResponse struct {
-	ChargeID         int64  `json:"charge_id"`
-	HoldID           string `json:"hold_id"`
-	RequestID        string `json:"request_id"`
-	Funding          string `json:"funding"`
-	PromptTokens     int64  `json:"prompt_tokens"`
-	CompletionTokens int64  `json:"completion_tokens"`
-	GrossCredits     int64  `json:"gross_credits"`
-	ProviderCredits  int64  `json:"provider_credits"`
-	OperatorCredits  int64  `json:"operator_credits"`
-	SettleReason     string `json:"settle_reason"`
+	ChargeID           int64  `json:"charge_id"`
+	HoldID             string `json:"hold_id"`
+	RequestID          string `json:"request_id"`
+	Funding            string `json:"funding"`
+	PromptTokens       int64  `json:"prompt_tokens"`
+	CachedPromptTokens int64  `json:"cached_prompt_tokens"`
+	CompletionTokens   int64  `json:"completion_tokens"`
+	GrossCredits       int64  `json:"gross_credits"`
+	ProviderCredits    int64  `json:"provider_credits"`
+	OperatorCredits    int64  `json:"operator_credits"`
+	SettleReason       string `json:"settle_reason"`
 }
 
 func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -147,19 +150,20 @@ func (s *Service) handleAdmit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	hold, err := s.store.AdmitRoutedHold(r.Context(), billing.RoutedHoldAdmission{
-		AccountID:           req.AccountID,
-		RequestID:           req.RequestID,
-		Model:               req.Model,
-		NormalizedModel:     matchedKey,
-		Funding:             req.Funding,
-		Day:                 req.Day,
-		MaxPromptTokens:     req.MaxPromptTokensBound,
-		MaxOutputTokens:     req.MaxOutputTokensBound,
-		PromptRatePerMtok:   entry.PromptCreditsPerMtok,
-		CompletionRateMtok:  entry.CompletionCreditsPerMtok,
-		GlobalMultiplierPPM: multiplierPPM,
-		KeyID:               req.KeyID,
-		Now:                 s.now(),
+		AccountID:                 req.AccountID,
+		RequestID:                 req.RequestID,
+		Model:                     req.Model,
+		NormalizedModel:           matchedKey,
+		Funding:                   req.Funding,
+		Day:                       req.Day,
+		MaxPromptTokens:           req.MaxPromptTokensBound,
+		MaxOutputTokens:           req.MaxOutputTokensBound,
+		PromptRatePerMtok:         entry.PromptCreditsPerMtok,
+		PromptCacheHitRatePerMtok: entry.EffectivePromptCacheHitCreditsPerMtok(),
+		CompletionRateMtok:        entry.CompletionCreditsPerMtok,
+		GlobalMultiplierPPM:       multiplierPPM,
+		KeyID:                     req.KeyID,
+		Now:                       s.now(),
 	})
 	if err != nil {
 		switch {
@@ -182,17 +186,18 @@ func (s *Service) handleAdmit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, admitResponse{
-		HoldID:              hold.HoldID,
-		AccountID:           hold.AccountID,
-		RequestID:           hold.RequestID,
-		Model:               hold.Model,
-		NormalizedModel:     hold.NormalizedModel,
-		Funding:             hold.Funding,
-		Day:                 hold.Day,
-		BoundCredits:        hold.BoundCredits,
-		PromptRatePerMtok:   hold.PromptRatePerMtok,
-		CompletionRateMtok:  hold.CompletionRateMtok,
-		GlobalMultiplierPPM: hold.GlobalMultiplierPPM,
+		HoldID:                    hold.HoldID,
+		AccountID:                 hold.AccountID,
+		RequestID:                 hold.RequestID,
+		Model:                     hold.Model,
+		NormalizedModel:           hold.NormalizedModel,
+		Funding:                   hold.Funding,
+		Day:                       hold.Day,
+		BoundCredits:              hold.BoundCredits,
+		PromptRatePerMtok:         hold.PromptRatePerMtok,
+		PromptCacheHitRatePerMtok: hold.PromptCacheHitRatePerMtok,
+		CompletionRateMtok:        hold.CompletionRateMtok,
+		GlobalMultiplierPPM:       hold.GlobalMultiplierPPM,
 	})
 }
 
@@ -203,12 +208,13 @@ func (s *Service) handleClose(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	charge, err := s.store.CloseRoutedHold(r.Context(), billing.RoutedCloseInput{
-		HoldID:           req.HoldID,
-		PromptTokens:     req.PromptTokens,
-		CompletionTokens: req.CompletionTokens,
-		UseBound:         req.UseBound,
-		SettleReason:     req.SettleReason,
-		Now:              s.now(),
+		HoldID:             req.HoldID,
+		PromptTokens:       req.PromptTokens,
+		CachedPromptTokens: req.CachedPromptTokens,
+		CompletionTokens:   req.CompletionTokens,
+		UseBound:           req.UseBound,
+		SettleReason:       req.SettleReason,
+		Now:                s.now(),
 	})
 	if err != nil {
 		switch {
@@ -225,16 +231,17 @@ func (s *Service) handleClose(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, closeResponse{
-		ChargeID:         charge.ChargeID,
-		HoldID:           charge.HoldID,
-		RequestID:        charge.RequestID,
-		Funding:          charge.Funding,
-		PromptTokens:     charge.PromptTokens,
-		CompletionTokens: charge.CompletionTokens,
-		GrossCredits:     charge.GrossCredits,
-		ProviderCredits:  charge.ProviderCredits,
-		OperatorCredits:  charge.OperatorCredits,
-		SettleReason:     charge.SettleReason,
+		ChargeID:           charge.ChargeID,
+		HoldID:             charge.HoldID,
+		RequestID:          charge.RequestID,
+		Funding:            charge.Funding,
+		PromptTokens:       charge.PromptTokens,
+		CachedPromptTokens: charge.CachedPromptTokens,
+		CompletionTokens:   charge.CompletionTokens,
+		GrossCredits:       charge.GrossCredits,
+		ProviderCredits:    charge.ProviderCredits,
+		OperatorCredits:    charge.OperatorCredits,
+		SettleReason:       charge.SettleReason,
 	})
 }
 

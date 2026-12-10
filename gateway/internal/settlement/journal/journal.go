@@ -168,13 +168,14 @@ type Record struct {
 	FundingSource string `json:"funding_source,omitempty"`
 
 	// Routed backend hold metadata (SPEC-006-R030).
-	RoutedHoldID       string `json:"routed_hold_id,omitempty"`
-	RoutedBoundCredits int64  `json:"routed_bound_credits,omitempty"`
-	RoutedModel        string `json:"routed_model,omitempty"`
-	RoutedFunding      string `json:"routed_funding,omitempty"`
-	RoutedDay          string `json:"routed_day,omitempty"`
-	RoutedUseBound     bool   `json:"routed_use_bound,omitempty"`
-	RoutedSettleReason string `json:"routed_settle_reason,omitempty"`
+	RoutedHoldID             string `json:"routed_hold_id,omitempty"`
+	RoutedBoundCredits       int64  `json:"routed_bound_credits,omitempty"`
+	RoutedModel              string `json:"routed_model,omitempty"`
+	RoutedFunding            string `json:"routed_funding,omitempty"`
+	RoutedDay                string `json:"routed_day,omitempty"`
+	RoutedCachedPromptTokens int64  `json:"routed_cached_prompt_tokens,omitempty"`
+	RoutedUseBound           bool   `json:"routed_use_bound,omitempty"`
+	RoutedSettleReason       string `json:"routed_settle_reason,omitempty"`
 
 	// Seal payload (kind == KindSeal): SealSettled or SealUsageEvent.
 	Result string `json:"result,omitempty"`

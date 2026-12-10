@@ -2281,7 +2281,10 @@ class Updater:
             timeout=30,
         )
         if result.returncode != 0:
-            raise UpdateError("catalog inner Ed25519 verification failed")
+            detail = (result.stderr or result.stdout or "").strip().splitlines()
+            raise UpdateError(
+                "catalog inner Ed25519 verification failed" + (f": {detail[-1][:300]}" if detail else "")
+            )
         self.audit(
             "release_catalog_verified",
             "success",

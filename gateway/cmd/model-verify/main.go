@@ -108,6 +108,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		errs = append(errs, fmt.Errorf("rate card: %w", err))
 	} else {
 		errs = append(errs, ValidateRateCardParity(reg, rows)...)
+		errs = append(errs, ValidatePublicIDs(reg, rows)...)
 	}
 	if len(errs) == 0 {
 		arts, aErr := Artifacts(reg)
@@ -118,7 +119,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 			if wErr := WriteArtifacts(*root, arts); wErr != nil {
 				errs = append(errs, wErr)
 			} else {
-				fmt.Fprintf(stdout, "wrote %d artifacts under %s\n", len(arts), distDir)
+				fmt.Fprintf(stdout, "wrote %d generated artifacts\n", len(arts))
 			}
 		default:
 			errs = append(errs, CheckArtifacts(*root, arts)...)

@@ -29,6 +29,7 @@ const (
 
 type verifiedModel struct {
 	ID              string       `json:"id"`
+	PublicID        string       `json:"public_id"`
 	DisplayName     string       `json:"display_name"`
 	OwnedBy         string       `json:"owned_by"`
 	Created         int64        `json:"created"`
@@ -85,6 +86,7 @@ func BuildVerifiedModels(reg *Registry) ([]byte, error) {
 		}
 		vm := verifiedModel{
 			ID:              m.ID,
+			PublicID:        m.PublicID,
 			DisplayName:     m.DisplayName,
 			OwnedBy:         m.OwnedBy,
 			Created:         m.Created,
@@ -154,9 +156,19 @@ func Artifacts(reg *Registry) (map[string][]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	gw, err := BuildPublicIDsGo(reg, "config")
+	if err != nil {
+		return nil, err
+	}
+	co, err := BuildPublicIDsGo(reg, "billing")
+	if err != nil {
+		return nil, err
+	}
 	return map[string][]byte{
 		distDir + "/" + verifiedModelsFile: vm,
 		distDir + "/" + routerMetadataFile: rm,
+		gatewayPublicIDsFile:               gw,
+		coordinatorPublicIDsFile:           co,
 	}, nil
 }
 

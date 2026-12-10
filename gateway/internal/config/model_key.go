@@ -9,7 +9,19 @@ import "strings"
 // two in step. TestNormalizeModelKeyMatchesCoordinatorAliases pins the
 // spellings that must collapse.
 func NormalizeModelKey(model string) string {
-	key := strings.ToLower(strings.TrimSpace(model))
+	normalized := LegacyNormalizeModelKey(model)
+	if catalogKey, ok := publicModelIDs[normalized]; ok {
+		return catalogKey
+	}
+	return normalized
+}
+
+// LegacyNormalizeModelKey is NormalizeModelKey without the generated public
+// model ID table (#117). model-verify generates that table from it, and
+// ModelAliases lists equivalents with it so GET /v1/models aliases do not
+// change while public IDs are accept-only.
+func LegacyNormalizeModelKey(model string) string {
+	key := trimMalibuPrefix(strings.ToLower(strings.TrimSpace(model)))
 	namespace := ""
 	if slash := strings.IndexByte(key, '/'); slash >= 0 {
 		namespace = key[:slash]
@@ -75,4 +87,15 @@ func normalizeServedModelAlias(namespace, key string) string {
 	default:
 		return key
 	}
+}
+
+// trimMalibuPrefix drops one leading "malibu/" so a client's provider-qualified
+// spelling (malibu/glm-5.3-flash) resolves like the bare ID (#117). No catalog
+// key or served artifact uses a malibu/ namespace. It never exposes a pool/
+// ID: pool gates match the raw pool/ prefix, so malibu/pool/... stays foreign.
+func trimMalibuPrefix(key string) string {
+	if rest, ok := strings.CutPrefix(key, "malibu/"); ok && !strings.HasPrefix(rest, "pool/") {
+		return rest
+	}
+	return key
 }

@@ -13,6 +13,7 @@ import (
 )
 
 const validModelTOML = `id = "acme/widget-1"
+public_id = "widget-one"
 display_name = "Widget 1"
 owned_by = "acme"
 created = 1790000000
@@ -53,6 +54,7 @@ func fixtureRoot(t *testing.T) string {
 	writeFile(t, root, "catalog/models/acme/widget-1.toml", validModelTOML)
 	gadget := strings.NewReplacer(
 		`id = "acme/widget-1"`, `id = "acme/gadget-2"`,
+		`public_id = "widget-one"`, `public_id = "gadget-two"`,
 		`display_name = "Widget 1"`, `display_name = "Gadget 2"`,
 		`aliases = ["widget-1"]`, `aliases = []`,
 		`trust_tier = "routed"`, `trust_tier = "apple_silicon"`,
@@ -70,7 +72,8 @@ func loadAndValidate(t *testing.T, root string) []error {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return append(errs, ValidateRateCardParity(reg, rows)...)
+	errs = append(errs, ValidateRateCardParity(reg, rows)...)
+	return append(errs, ValidatePublicIDs(reg, rows)...)
 }
 
 func requireErrContaining(t *testing.T, errs []error, want string) {
@@ -111,6 +114,22 @@ func TestRegistryRejections(t *testing.T) {
 	}{
 		{"unknown key", func(s string) string { return s + "\n[extra]\nfoo = 1\n" }, "", "unknown keys"},
 		{"missing required key", func(s string) string { return strings.Replace(s, "uncensored = false\n", "", 1) }, "", `required key "uncensored"`},
+		{"missing public_id", func(s string) string { return strings.Replace(s, "public_id = \"widget-one\"\n", "", 1) }, "", `required key "public_id"`},
+		{"public_id with namespace", func(s string) string {
+			return strings.Replace(s, `public_id = "widget-one"`, `public_id = "acme/widget-1"`, 1)
+		}, "", "public_id \"acme/widget-1\" must match"},
+		{"public_id uppercase", func(s string) string {
+			return strings.Replace(s, `public_id = "widget-one"`, `public_id = "Widget-1"`, 1)
+		}, "", "must match"},
+		{"public_id quant suffix", func(s string) string {
+			return strings.Replace(s, `public_id = "widget-one"`, `public_id = "widget-1-4bit"`, 1)
+		}, "", "must not end in"},
+		{"public_id shadows another model", func(s string) string {
+			return strings.Replace(s, `public_id = "widget-one"`, `public_id = "gadget-two"`, 1)
+		}, "", "collides with"},
+		{"public_id shadows existing identity", func(s string) string {
+			return strings.Replace(s, `public_id = "widget-one"`, `public_id = "widget-1"`, 1)
+		}, "", "which existing identity"},
 		{"missing capability key", func(s string) string { return strings.Replace(s, "custom_tools = false\n", "", 1) }, "", `"capabilities.custom_tools"`},
 		{"wrong path", nil, "catalog/models/other/widget-1.toml", "file must live at"},
 		{"reasoning without efforts", func(s string) string {
@@ -249,7 +268,7 @@ func TestArtifactsDeterministicAndDriftChecked(t *testing.T) {
 	if !reflect.DeepEqual(a1, a2) {
 		t.Fatal("artifacts are not deterministic")
 	}
-	if errs := CheckArtifacts(root, a1); len(errs) != 2 {
+	if errs := CheckArtifacts(root, a1); len(errs) != 4 {
 		t.Fatalf("missing artifacts must be reported, got %v", errs)
 	}
 	if err := WriteArtifacts(root, a1); err != nil {
@@ -260,6 +279,11 @@ func TestArtifactsDeterministicAndDriftChecked(t *testing.T) {
 	}
 	writeFile(t, root, "catalog/dist/verified-models.json", "{}\n")
 	requireErrContaining(t, CheckArtifacts(root, a1), "out of date")
+	writeFile(t, root, "coordinator/internal/billing/public_model_ids_gen.go", "package billing\n")
+	requireErrContaining(t, CheckArtifacts(root, a1), "public_model_ids_gen.go is out of date")
+	if !strings.Contains(string(a1["gateway/internal/config/public_model_ids_gen.go"]), `"gadget-two": "acme/gadget-2"`) {
+		t.Fatalf("generated public ID table missing fixture entry:\n%s", a1["gateway/internal/config/public_model_ids_gen.go"])
+	}
 	writeFile(t, root, "catalog/dist/extra.json", "{}\n")
 	requireErrContaining(t, CheckArtifacts(root, a1), "extra.json is not generated")
 	_ = os.Remove(filepath.Join(root, "catalog/dist/extra.json"))

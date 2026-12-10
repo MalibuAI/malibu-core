@@ -1,4 +1,5 @@
 id = "qwen/qwen3-30b-a3b-instruct-2507"
+public_id = "qwen3-30b-2507"
 display_name = "Qwen3 30B A3B Instruct 2507"
 owned_by = "qwen"
 created = 1753806965

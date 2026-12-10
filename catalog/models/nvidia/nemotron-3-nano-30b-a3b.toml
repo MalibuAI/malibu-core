@@ -1,4 +1,5 @@
 id = "nvidia/nemotron-3-nano-30b-a3b"
+public_id = "nemotron-3-nano-30b"
 display_name = "Nemotron 3 Nano 30B A3B"
 owned_by = "nvidia"
 created = 1765731275

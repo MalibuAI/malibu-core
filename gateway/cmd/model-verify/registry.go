@@ -66,6 +66,7 @@ type Verification struct {
 // Model is one canonical registry entry (catalog/models/<org>/<model>.toml).
 type Model struct {
 	ID              string          `toml:"id"`
+	PublicID        string          `toml:"public_id"`
 	DisplayName     string          `toml:"display_name"`
 	OwnedBy         string          `toml:"owned_by"`
 	Created         int64           `toml:"created"`
@@ -98,8 +99,9 @@ func (m Model) MaxPromptTokens() int {
 
 // Orphan is a rate-card row that intentionally maps to no registry model.
 type Orphan struct {
-	ID     string `toml:"id"`
-	Reason string `toml:"reason"`
+	ID       string `toml:"id"`
+	PublicID string `toml:"public_id"`
+	Reason   string `toml:"reason"`
 }
 
 type orphanFile struct {
@@ -113,7 +115,7 @@ type Registry struct {
 }
 
 var requiredModelKeys = [][]string{
-	{"id"}, {"display_name"}, {"owned_by"}, {"created"}, {"aliases"},
+	{"id"}, {"public_id"}, {"display_name"}, {"owned_by"}, {"created"}, {"aliases"},
 	{"context_window"}, {"max_output_tokens"}, {"trust_tier"}, {"uncensored"}, {"status"},
 	{"capabilities", "vision"}, {"capabilities", "tools"}, {"capabilities", "custom_tools"},
 	{"capabilities", "reasoning"}, {"capabilities", "supported_reasoning_efforts"},

@@ -1,4 +1,5 @@
 id = "ricursiveai/ripple-65b-preview"
+public_id = "ripple-65b-preview"
 display_name = "Ripple 65B Preview"
 owned_by = "ricursiveai"
 created = 1793818990

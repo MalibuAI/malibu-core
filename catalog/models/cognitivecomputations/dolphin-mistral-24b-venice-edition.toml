@@ -1,4 +1,5 @@
 id = "cognitivecomputations/dolphin-mistral-24b-venice-edition"
+public_id = "dolphin-mistral-24b-venice"
 display_name = "Dolphin Mistral 24B Venice Edition"
 owned_by = "cognitivecomputations"
 created = 1752094966

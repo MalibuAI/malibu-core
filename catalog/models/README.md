@@ -29,6 +29,7 @@ catalog/dist/router-snapshot-metadata.json  generated router metadata (do not ed
 
 ```toml
 id = "acme/widget-1"            # canonical id; must match the file path
+public_id = "widget-1"          # clean buyer-facing id (#117); see Public IDs
 display_name = "Widget 1"       # human name, 1..80 chars
 owned_by = "acme"               # lowercase model author
 created = 1790000000            # Unix seconds
@@ -64,6 +65,26 @@ check. Efforts must follow the canonical order (`none`, `minimal`, `low`,
 `medium`, `high`, `xhigh`, `max`). Aliases are ASCII `<org>/<model>` or
 `<model>` and unique. String values are linted for URLs, IP addresses, local paths, and
 credential-shaped values.
+
+## Public IDs
+
+`public_id` is the short buyer-facing name (`glm-5.3-flash`, `qwen3-coder-30b`):
+lowercase, no namespace, and no quant or format suffix (`-free`, `-4bit`,
+`-8bit`, `-mxfp4-q8`). Entries in `rate-card-orphans.toml` may also carry
+one. It is an additional name for the model. The `id`, the `aliases`, the
+rate-card row and the artifact the nodes serve do not change, and every
+existing ID keeps resolving.
+
+`make model-registry-generate` writes the public-ID-to-catalog-key table into
+`gateway/internal/config/public_model_ids_gen.go` and
+`coordinator/internal/billing/public_model_ids_gen.go`. `NormalizeModelKey`
+on both sides then routes and bills a public ID, with or without a leading
+`malibu/`, as its catalog key. The check rejects a public ID if it duplicates
+another public ID, or if it normalizes to a key that any registry id, alias,
+orphan or rate-card row already resolves to. That rule is what keeps legacy
+resolution unchanged.
+
+Public IDs are accept-only for now: `GET /v1/models` does not list them yet.
 
 ## Commands
 

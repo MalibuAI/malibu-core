@@ -1,4 +1,5 @@
 id = "qwen3.8-27b-uncensored"
+public_id = "qwen3.8-27b-uncensored"
 display_name = "Qwen3.8 27B Uncensored"
 owned_by = "macprovider"
 created = 1796342400

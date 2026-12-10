@@ -174,8 +174,16 @@ type Record struct {
 	RoutedFunding            string `json:"routed_funding,omitempty"`
 	RoutedDay                string `json:"routed_day,omitempty"`
 	RoutedCachedPromptTokens int64  `json:"routed_cached_prompt_tokens,omitempty"`
-	RoutedUseBound           bool   `json:"routed_use_bound,omitempty"`
-	RoutedSettleReason       string `json:"routed_settle_reason,omitempty"`
+	// RoutedPromptCacheHitRatePerMtok is the admit response's cache-hit rate.
+	// New routed_close records always set it, also to 0. nil means the
+	// record predates the field: the redriven close then sends the recorded
+	// cached count as before. 0 means the coordinator returned no rate (a
+	// build from before prompt-cache-hit billing): the count is omitted and
+	// those tokens are billed at the prompt rate. >0: the count is sent.
+	// Older gateways reading a new record decode the number as before.
+	RoutedPromptCacheHitRatePerMtok *int64 `json:"routed_prompt_cache_hit_rate_per_mtok,omitempty"`
+	RoutedUseBound                  bool   `json:"routed_use_bound,omitempty"`
+	RoutedSettleReason              string `json:"routed_settle_reason,omitempty"`
 
 	// Seal payload (kind == KindSeal): SealSettled or SealUsageEvent.
 	Result string `json:"result,omitempty"`

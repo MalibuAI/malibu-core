@@ -215,8 +215,10 @@ class VerifyAppComposeTest(unittest.TestCase):
             errs = vac.verify(json.dumps(doc, sort_keys=True).encode(), deploy)[0]
             self.assertTrue(any(KP_PIN_ERR in e for e in errs), errs)
 
-    def test_expected_envs_are_the_documented_fourteen(self) -> None:
-        self.assertEqual(len(GOOD["allowed_envs"]), 14)
+    def test_expected_envs_are_the_documented_sixteen(self) -> None:
+        self.assertEqual(len(GOOD["allowed_envs"]), 16)
+        self.assertIn("COORDINATOR_CLIENT_CERT_PEM", GOOD["allowed_envs"])
+        self.assertIn("COORDINATOR_CLIENT_KEY_PEM", GOOD["allowed_envs"])
 
     def test_mutations_fail(self) -> None:
         for name, (doc, expect) in CASES.items():

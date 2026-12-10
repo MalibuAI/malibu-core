@@ -465,7 +465,7 @@ func (s *Server) redriveRoutedCloseEffect(ctx context.Context, j SettlementJourn
 	return s.redriveRoutedCloseWithRequest(ctx, j, rec, routedBillingCloseRequest{
 		HoldID:             rec.RoutedHoldID,
 		PromptTokens:       rec.PromptTokens,
-		CachedPromptTokens: rec.RoutedCachedPromptTokens,
+		CachedPromptTokens: routedRedriveCachedTokens(rec.RoutedCachedPromptTokens, rec.RoutedPromptCacheHitRatePerMtok),
 		CompletionTokens:   rec.CompletionTokens,
 		UseBound:           rec.RoutedUseBound,
 		SettleReason:       reason,

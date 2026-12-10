@@ -3,6 +3,7 @@ package router
 import (
 	"context"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -85,6 +86,13 @@ type Server struct {
 	plansCatalogMu           sync.RWMutex
 	plansCatalogPayload      []byte
 	plansCatalogExpiresAt    time.Time
+	// coordinatorBillingTransport carries the coordinator client certificate
+	// for routed-billing calls when one is configured; nil otherwise
+	// (coordinator_tls.go).
+	coordinatorBillingTransport http.RoundTripper
+	// coordinatorTLS is the parsed coordinator client TLS configuration, or
+	// nil when no client certificate is configured.
+	coordinatorTLS *tls.Config
 	// ehbpAttestation holds the per-upstream single-flight and short success
 	// cache of GET /v1/ehbp/attestation (ehbp_attestation.go).
 	ehbpAttestation ehbpAttestationState
@@ -272,6 +280,7 @@ func New(cfg config.Config, store Store, oauth auth.OAuthProvider, opts ...Optio
 	for _, opt := range opts {
 		opt(s)
 	}
+	s.applyCoordinatorClientCert()
 	s.createdAt = s.now().Unix()
 	s.pruneDemandTelemetryRetention(context.Background())
 	s.startDemandTelemetryRetentionPruner()

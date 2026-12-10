@@ -83,7 +83,8 @@ GATEWAY_PLACEHOLDER_PATHS: dict[str, tuple[Any, ...]] = {
 GATEWAY_CONFIG_KEYS = {
     "auth", "auth.demo", "auth.demo.signing_secret", "auth.github_oauth_enabled", "auth.key_hash",
     "auth.key_hash_secret", "auth.key_prefix", "auth.wallet_sessions", "auth.wallet_sessions.enabled",
-    "coordinator", "coordinator.buyer_url", "coordinator.operator_key", "coordinator.operator_url",
+    "coordinator", "coordinator.buyer_url", "coordinator.client_cert_pem", "coordinator.client_key_pem",
+    "coordinator.operator_key", "coordinator.operator_url",
     "coordinator.require_settlement_trailers", "coordinator.service_token",
     "features", "features.ehbp", "features.ehbp.enabled", "features.ehbp.max_request_bytes",
     "features.instant_signup", "features.instant_signup.enabled",
@@ -103,6 +104,9 @@ GATEWAY_PINNED_VALUES: dict[tuple[str, ...], Any] = {
     ("storage", "db_path"): "/var/lib/malibu-gateway/gateway.db",
     ("features", "ehbp", "max_request_bytes"): 2097152,
     ("coordinator", "require_settlement_trailers"): False,
+    # mTLS client certificate (base64 PEM) from the encrypted env.
+    ("coordinator", "client_cert_pem"): "env:COORDINATOR_CLIENT_CERT_PEM",
+    ("coordinator", "client_key_pem"): "env:COORDINATOR_CLIENT_KEY_PEM",
     ("kill_switch", "all_public_api"): False,
     # API key format: changing either invalidates every issued key.
     ("auth", "key_prefix"): "mp_",
@@ -219,6 +223,8 @@ TEE_ROUTER_ENV = set(TEE_ROUTER_LITERAL_ENV) | TEE_ROUTER_REF_ENV | TEE_ROUTER_H
 GATEWAY_ENV = {
     "COORDINATOR_OPERATOR_KEY",
     "COORDINATOR_SERVICE_TOKEN",
+    "COORDINATOR_CLIENT_CERT_PEM",
+    "COORDINATOR_CLIENT_KEY_PEM",
     "MACPROVIDER_KEY_HASH_SECRET",
     "MACPROVIDER_DEMO_SIGNING_SECRET",
     "MALIBU_ROUTER_API_KEY",
@@ -1050,6 +1056,10 @@ x-malibu-templates:
       operator_url: "@@COORDINATOR_OPERATOR_URL@@"
       operator_key: env:COORDINATOR_OPERATOR_KEY
       service_token: env:COORDINATOR_SERVICE_TOKEN
+      # mTLS client certificate for every coordinator request (base64 of
+      # the PEM, so it fits in one env value).
+      client_cert_pem: env:COORDINATOR_CLIENT_CERT_PEM
+      client_key_pem: env:COORDINATOR_CLIENT_KEY_PEM
       require_settlement_trailers: false
 
     storage:
@@ -1279,6 +1289,8 @@ services:
     environment:
       COORDINATOR_OPERATOR_KEY: ${COORDINATOR_OPERATOR_KEY:?required}
       COORDINATOR_SERVICE_TOKEN: ${COORDINATOR_SERVICE_TOKEN:?required}
+      COORDINATOR_CLIENT_CERT_PEM: ${COORDINATOR_CLIENT_CERT_PEM:?required}
+      COORDINATOR_CLIENT_KEY_PEM: ${COORDINATOR_CLIENT_KEY_PEM:?required}
       MACPROVIDER_KEY_HASH_SECRET: ${MACPROVIDER_KEY_HASH_SECRET:?required}
       MACPROVIDER_DEMO_SIGNING_SECRET: ${MACPROVIDER_DEMO_SIGNING_SECRET:?required}
       MALIBU_ROUTER_API_KEY: ${MALIBU_ROUTER_API_KEY:?required}

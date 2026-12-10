@@ -935,10 +935,44 @@ type routedBillingAdmitResponse struct {
 	GlobalMultiplierPPM       int64  `json:"global_multiplier_ppm"`
 }
 
+// ptrInt64 returns a pointer to a copy of v.
+func ptrInt64(v int64) *int64 { return &v }
+
+// routedRedriveCachedTokens applies routedCloseCachedTokens to a journaled
+// close. A record without the rate (written before it was journaled) keeps
+// its recorded count, the behaviour it was written under.
+func routedRedriveCachedTokens(cached int64, hitRatePerMtok *int64) int64 {
+	if hitRatePerMtok == nil {
+		if cached < 0 {
+			return 0
+		}
+		return cached
+	}
+	return routedCloseCachedTokens(cached, *hitRatePerMtok)
+}
+
+// routedCloseCachedTokens is the cached_prompt_tokens a routed close sends:
+// the count only when the admit response carried a nonzero
+// prompt_cache_hit_rate_per_mtok, else 0 (omitted from the body). A
+// coordinator from before prompt-cache-hit billing (#102) never returns that
+// rate, rejects the field, and charges cached tokens at the prompt rate; the
+// current one prices cached tokens at the prompt rate too when the hold's hit
+// rate is 0 (effectiveRoutedCacheRate), so dropping the count loses nothing.
+func routedCloseCachedTokens(cached, hitRatePerMtok int64) int64 {
+	if hitRatePerMtok <= 0 || cached < 0 {
+		return 0
+	}
+	return cached
+}
+
+// routedBillingCloseRequest: cached_prompt_tokens is omitted when zero. A
+// coordinator from before prompt-cache-hit billing (#102) decodes this body
+// strictly and does not know the field; the current coordinator reads a
+// missing value as 0. The other fields are the pre-#102 set.
 type routedBillingCloseRequest struct {
 	HoldID             string `json:"hold_id"`
 	PromptTokens       int64  `json:"prompt_tokens"`
-	CachedPromptTokens int64  `json:"cached_prompt_tokens"`
+	CachedPromptTokens int64  `json:"cached_prompt_tokens,omitempty"`
 	CompletionTokens   int64  `json:"completion_tokens"`
 	UseBound           bool   `json:"use_bound"`
 	SettleReason       string `json:"settle_reason"`
@@ -1005,7 +1039,8 @@ func (s *Server) callRoutedBillingJSON(ctx context.Context, path string, payload
 		client = s.routerBackend.billingClient
 	} else {
 		client = &http.Client{
-			Timeout: routedBillingTimeout,
+			Transport: s.coordinatorBillingTransport,
+			Timeout:   routedBillingTimeout,
 			CheckRedirect: func(*http.Request, []*http.Request) error {
 				return http.ErrUseLastResponse
 			},
@@ -2291,6 +2326,7 @@ func (s *Server) dispatchRoutedChat(
 		if cachedTok > promptTok {
 			cachedTok = promptTok
 		}
+		cachedTok = routedCloseCachedTokens(cachedTok, admitResp.PromptCacheHitRatePerMtok)
 		reqBody := routedBillingCloseRequest{
 			HoldID:             admitResp.HoldID,
 			PromptTokens:       promptTok,
@@ -2318,21 +2354,22 @@ func (s *Server) dispatchRoutedChat(
 			}
 		}
 		closeRec := journal.Record{
-			Version:                  journal.RecordVersion,
-			Kind:                     journal.KindEffect,
-			AccountID:                subject.AccountID,
-			RequestID:                reqID,
-			Effect:                   journal.EffectRoutedClose,
-			WrittenAtUnixMS:          s.now().UTC().UnixMilli(),
-			RoutedHoldID:             admitResp.HoldID,
-			PromptTokens:             promptTok,
-			RoutedCachedPromptTokens: cachedTok,
-			CompletionTokens:         compTok,
-			RoutedUseBound:           useBound,
-			RoutedSettleReason:       reason,
-			RoutedModel:              modelCfg.ID,
-			RoutedFunding:            admitResp.Funding,
-			RoutedDay:                admitResp.Day,
+			Version:                         journal.RecordVersion,
+			Kind:                            journal.KindEffect,
+			AccountID:                       subject.AccountID,
+			RequestID:                       reqID,
+			Effect:                          journal.EffectRoutedClose,
+			WrittenAtUnixMS:                 s.now().UTC().UnixMilli(),
+			RoutedHoldID:                    admitResp.HoldID,
+			PromptTokens:                    promptTok,
+			RoutedCachedPromptTokens:        cachedTok,
+			RoutedPromptCacheHitRatePerMtok: ptrInt64(admitResp.PromptCacheHitRatePerMtok),
+			CompletionTokens:                compTok,
+			RoutedUseBound:                  useBound,
+			RoutedSettleReason:              reason,
+			RoutedModel:                     modelCfg.ID,
+			RoutedFunding:                   admitResp.Funding,
+			RoutedDay:                       admitResp.Day,
 		}
 		if wErr := s.journal.WriteEffect(closeRec); wErr == nil {
 			s.sealSettlementEffect(journal.Key{

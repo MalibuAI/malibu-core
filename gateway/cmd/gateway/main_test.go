@@ -312,7 +312,10 @@ func TestCoordinatorClientHasNoBodyTimeout(t *testing.T) {
 	// A 1s legacy wall: any request-spanning client timeout derived from it
 	// cuts the ~1.5s body below.
 	cfg.Timeouts.CoordinatorRequestSeconds = 1
-	client := newCoordinatorClient(cfg)
+	client, err := newCoordinatorClient(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	if client.Timeout != 0 {
 		t.Fatalf("coordinator client Timeout=%s; it MUST be 0 — a client-level timeout is a hidden "+

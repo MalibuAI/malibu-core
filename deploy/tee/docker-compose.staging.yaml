@@ -51,6 +51,10 @@ x-malibu-templates:
       operator_url: "@@COORDINATOR_OPERATOR_URL@@"
       operator_key: env:COORDINATOR_OPERATOR_KEY
       service_token: env:COORDINATOR_SERVICE_TOKEN
+      # mTLS client certificate for every coordinator request (base64 of
+      # the PEM, so it fits in one env value).
+      client_cert_pem: env:COORDINATOR_CLIENT_CERT_PEM
+      client_key_pem: env:COORDINATOR_CLIENT_KEY_PEM
       require_settlement_trailers: false
 
     storage:
@@ -280,6 +284,8 @@ services:
     environment:
       COORDINATOR_OPERATOR_KEY: ${COORDINATOR_OPERATOR_KEY:?required}
       COORDINATOR_SERVICE_TOKEN: ${COORDINATOR_SERVICE_TOKEN:?required}
+      COORDINATOR_CLIENT_CERT_PEM: ${COORDINATOR_CLIENT_CERT_PEM:?required}
+      COORDINATOR_CLIENT_KEY_PEM: ${COORDINATOR_CLIENT_KEY_PEM:?required}
       MACPROVIDER_KEY_HASH_SECRET: ${MACPROVIDER_KEY_HASH_SECRET:?required}
       MACPROVIDER_DEMO_SIGNING_SECRET: ${MACPROVIDER_DEMO_SIGNING_SECRET:?required}
       MALIBU_ROUTER_API_KEY: ${MALIBU_ROUTER_API_KEY:?required}

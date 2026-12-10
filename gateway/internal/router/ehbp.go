@@ -547,20 +547,23 @@ func (s *Server) handleEHBPTEERequest(
 			}
 		}
 		_ = s.journal.WriteEffect(journal.Record{
-			Version:            journal.RecordVersion,
-			Kind:               journal.KindEffect,
-			AccountID:          subject.AccountID,
-			RequestID:          reqID,
-			Effect:             journal.EffectRoutedClose,
-			WrittenAtUnixMS:    s.now().UTC().UnixMilli(),
-			RoutedHoldID:       admitResp.HoldID,
-			PromptTokens:       promptTok,
-			CompletionTokens:   compTok,
-			RoutedUseBound:     useBound,
-			RoutedSettleReason: reason,
-			RoutedModel:        modelCfg.ID,
-			RoutedFunding:      admitResp.Funding,
-			RoutedDay:          admitResp.Day,
+			Version:         journal.RecordVersion,
+			Kind:            journal.KindEffect,
+			AccountID:       subject.AccountID,
+			RequestID:       reqID,
+			Effect:          journal.EffectRoutedClose,
+			WrittenAtUnixMS: s.now().UTC().UnixMilli(),
+			RoutedHoldID:    admitResp.HoldID,
+			// EHBP closes send no cached count; the rate is recorded so the
+			// record has the same shape as other routed closes.
+			RoutedPromptCacheHitRatePerMtok: ptrInt64(admitResp.PromptCacheHitRatePerMtok),
+			PromptTokens:                    promptTok,
+			CompletionTokens:                compTok,
+			RoutedUseBound:                  useBound,
+			RoutedSettleReason:              reason,
+			RoutedModel:                     modelCfg.ID,
+			RoutedFunding:                   admitResp.Funding,
+			RoutedDay:                       admitResp.Day,
 		})
 		s.sealSettlementEffect(journal.Key{AccountID: subject.AccountID, RequestID: reqID, Effect: journal.EffectRoutedDispatch}, journal.SealSettled)
 		_ = cErr

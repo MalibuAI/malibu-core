@@ -294,6 +294,12 @@ type CoordinatorConfig struct {
 	// gateway that negotiate MAC'd trailers are both deployed, and turn it
 	// off before rolling the coordinator back.
 	RequireSettlementTrailers bool `yaml:"require_settlement_trailers"`
+	// ClientCertPEM / ClientKeyPEM: optional TLS client certificate the
+	// gateway presents on every request to the coordinator buyer and
+	// operator URLs (mTLS). Base64 (standard encoding) of the PEM, or the
+	// PEM itself; both or neither. See CoordinatorConfig.TLSClientConfig.
+	ClientCertPEM string `yaml:"client_cert_pem"`
+	ClientKeyPEM  string `yaml:"client_key_pem"`
 }
 
 type StorageConfig struct {
@@ -914,6 +920,8 @@ func (c *Config) resolveEnv() error {
 	}{
 		{"coordinator.operator_key", &c.Coordinator.OperatorKey},
 		{"coordinator.service_token", &c.Coordinator.ServiceToken},
+		{"coordinator.client_cert_pem", &c.Coordinator.ClientCertPEM},
+		{"coordinator.client_key_pem", &c.Coordinator.ClientKeyPEM},
 		{"auth.key_hash_secret", &c.Auth.KeyHashSecret},
 		{"auth.oauth.github.client_id", &c.Auth.OAuth.GitHub.ClientID},
 		{"auth.oauth.github.client_secret", &c.Auth.OAuth.GitHub.ClientSecret},
@@ -989,6 +997,9 @@ func resolveEnvValue(field, v string) (string, error) {
 func (c Config) Validate() error {
 	if c.Listen.BindAddress == "" {
 		return fmt.Errorf("listen.bind_address must be set")
+	}
+	if _, err := c.Coordinator.TLSClientConfig(); err != nil {
+		return err
 	}
 	if c.Listen.Port <= 0 || c.Listen.Port > 65535 {
 		return fmt.Errorf("listen.port must be between 1 and 65535")

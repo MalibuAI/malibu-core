@@ -818,3 +818,56 @@ func TestGoldenDBTrace_ReceiptVerification(t *testing.T) {
 
 	verifyBillingGoldenTrace(t, "receipt-verification.spec.json", trace)
 }
+
+func TestGoldenRoutedPromptCacheDiscountInvariant(t *testing.T) {
+	ctx := context.Background()
+	_, store := newRequestAndBillingStores(t)
+	account := "acct_golden_cache"
+	const unit = int64(1000)
+
+	// Credit 1*unit USDC (1,000 credits) so conservative uncached bound (1*unit) fits.
+	seedPrepaidAccount(t, store, account, unit)
+	rHold, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+		AccountID:                 account,
+		RequestID:                 "req_golden_cache_1",
+		Model:                     "anthropic/claude-sonnet-5.5",
+		NormalizedModel:           "anthropic/claude-sonnet-5.5",
+		Funding:                   RoutedFundingPrepaid,
+		MaxPromptTokens:           1_000_000,
+		MaxOutputTokens:           0,
+		PromptRatePerMtok:         unit,
+		PromptCacheHitRatePerMtok: unit / 10,
+		CompletionRateMtok:        unit * 2,
+		GlobalMultiplierPPM:       1_000_000,
+		Now:                       allowanceTestNow,
+	})
+	if err != nil {
+		t.Fatalf("AdmitRoutedHold: %v", err)
+	}
+	if rHold.BoundCredits != unit || rHold.PromptCacheHitRatePerMtok != unit/10 {
+		t.Fatalf("unexpected conservative hold: %+v", rHold)
+	}
+
+	// Settle with 90% cached prompt tokens -> 190 credits (<= bound 1000).
+	charge, err := store.CloseRoutedHold(ctx, RoutedCloseInput{
+		HoldID:             rHold.HoldID,
+		PromptTokens:       1_000_000,
+		CachedPromptTokens: 900_000,
+		CompletionTokens:   0,
+		SettleReason:       "completed",
+		Now:                allowanceTestNow.Add(time.Second),
+	})
+	if err != nil {
+		t.Fatalf("CloseRoutedHold: %v", err)
+	}
+	if charge.GrossCredits != 190 || charge.GrossCredits > rHold.BoundCredits {
+		t.Fatalf("conservation/discount invariant failed: gross=%d bound=%d", charge.GrossCredits, rHold.BoundCredits)
+	}
+	bal, err := store.PrepaidBalanceFor(ctx, account)
+	if err != nil {
+		t.Fatalf("PrepaidBalanceFor: %v", err)
+	}
+	if bal.SpentCredits != 190 || bal.HeldCredits != 0 || bal.Available() != unit-190 {
+		t.Fatalf("unexpected balance conservation after cache discount: %+v", bal)
+	}
+}

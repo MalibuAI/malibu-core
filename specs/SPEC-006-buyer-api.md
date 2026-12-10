@@ -5886,9 +5886,14 @@ later phases.
      domain tag). Only `Authorization`, `Content-Type`, and `Accept` headers are
      sent upstream.
    - Upstream JSON responses, SSE chunks, and error envelopes are rebuilt from
-     strict field allowlists with zero upstream headers copied. Any upstream
-     `usage.prompt_tokens_details.cached_tokens` or `cached_prompt_tokens` MUST
-     be overwritten to `0` on the buyer response and SSE usage chunk.
+     strict field allowlists with zero upstream headers copied. Upstream
+     cached prompt tokens (extracted from `usage.prompt_tokens_details.cached_tokens`,
+     `usage.input_tokens_details.cached_tokens`, `usage.prompt_cache_hit_tokens`,
+     or `usage.cache_read_input_tokens`) MUST be bounded to `[0, prompt_tokens]`
+     (ignoring negative values), preserved on `usage.prompt_tokens_details.cached_tokens`
+     in the buyer response and SSE usage chunk, and forwarded as
+     `cached_prompt_tokens` on `/internal/routed-billing/close` for
+     prompt-cache-hit discount settlement.
 5. **Concurrency and breaker isolation.** Outbound router calls pass through a
    dedicated global semaphore, per-model semaphore, and per-upstream circuit
    breaker keyed by resolved endpoint `base_url` (`router_backend.models[].base_url`

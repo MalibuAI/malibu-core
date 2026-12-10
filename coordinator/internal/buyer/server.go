@@ -10766,7 +10766,7 @@ func (s *Server) noteProviderAcceptedRequest(state *forwardState) {
 					state.consumedProviderID = provider.ProviderID
 					state.consumedAssignedID = provider.AssignedID
 					state.consumedServedModelID = booked
-					if state.bookedPrefillTokens == 0 && state.estimatedPrefillTokens > 0 && s.pool.AddQueuedPrefillTokensFor(provider.ProviderID, provider.AssignedID, booked, state.estimatedPrefillTokens) {
+					if s.prefixAffinityEnabled && state.bookedPrefillTokens == 0 && state.estimatedPrefillTokens > 0 && s.pool.AddQueuedPrefillTokensFor(provider.ProviderID, provider.AssignedID, booked, state.estimatedPrefillTokens) {
 						state.bookedPrefillTokens = state.estimatedPrefillTokens
 						state.bookedPrefillProviderID = provider.ProviderID
 						state.bookedPrefillAssignedID = provider.AssignedID

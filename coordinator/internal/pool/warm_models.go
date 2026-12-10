@@ -904,7 +904,7 @@ func (r *Registry) ReleaseQueuedPrefillTokensFor(providerID, assignedID, servedM
 	if p == nil || p.AssignedID != assignedID {
 		return false
 	}
-	switch idx := warmMemberIndexLocked(p, endedDispatchModelLocked(p, servedModelID)); idx {
+	switch idx := warmMemberIndexLocked(p, servedModelID); idx {
 	case warmMemberSession:
 		p.QueuedPrefillTokens = releasePrefillTokensClamped(p.QueuedPrefillTokens, tokens)
 		return true

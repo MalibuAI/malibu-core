@@ -313,7 +313,9 @@ func TestPrefillTokenBookingAndRelease(t *testing.T) {
 		LastActivityAt:   now,
 	}
 	registry.Register(&p, nil)
-	s := NewServer(registry, zerolog.Nop(), now)
+	s := NewServer(registry, zerolog.Nop(), now, WithRoutingConfig(config.RoutingConfig{
+		PrefixAffinityEnabled: true,
+	}))
 
 	state := &forwardState{
 		provider:               pool.Provider{ProviderID: "p1", AssignedID: "asg-1"},

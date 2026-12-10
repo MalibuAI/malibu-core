@@ -400,12 +400,14 @@ func fetchBytes(ctx context.Context, client *http.Client, targetURL, expectedMed
 	}
 	if expectedMediaType != "" {
 		// The media type before any parameters, ASCII-trimmed and compared
-		// ASCII case-insensitively. Exactly one value, ASCII only (fetch()
-		// joins repeated headers and reads bytes as latin1).
+		// ASCII case-insensitively. Exactly one value, ASCII only, and no
+		// comma: fetch() joins repeated headers with ", " and reads bytes as
+		// latin1, so the web relay can only apply these rules to the joined
+		// text.
 		values := resp.Header.Values("Content-Type")
 		ct := strings.Join(values, ", ")
 		mediaType, _, _ := strings.Cut(ct, ";")
-		if len(values) != 1 || !isASCII(ct) || asciiLower(trimASCII(mediaType)) != expectedMediaType {
+		if len(values) != 1 || !isASCII(ct) || strings.Contains(ct, ",") || asciiLower(trimASCII(mediaType)) != expectedMediaType {
 			return nil, fmt.Errorf("unexpected Content-Type %q (want %s)", ct, expectedMediaType)
 		}
 	}

@@ -160,7 +160,7 @@ func runTEEWithClient(args []string, stdout, stderr io.Writer, httpClient *http.
 				fmt.Fprintf(stdout, "  ohttp_keys_sha256: %s\n", res.OHTTPKeysSHA256)
 			}
 			if res.ConfinementHash != "" {
-				fmt.Fprintf(stdout, "  confinement_hash:  %s\n", res.ConfinementHash)
+				fmt.Fprintf(stdout, "  confinement_hash:  %q\n", res.ConfinementHash)
 			}
 			if m := res.TDXMeasurements; m != nil {
 				fmt.Fprintf(stdout, "  mrtd:  %s\n  rtmr0: %s\n  rtmr1: %s\n  rtmr2: %s\n  rtmr3: %s\n  td_attributes: %s\n", m.MRTD, m.RTMR0, m.RTMR1, m.RTMR2, m.RTMR3, m.TDAttributes)

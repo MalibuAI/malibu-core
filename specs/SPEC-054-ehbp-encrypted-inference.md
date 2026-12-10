@@ -173,7 +173,7 @@ Intel SGX Root CA (DER SHA-256
   absent) MUST be `INVALID` with the single failed check `bundle_format`.
   Unpaired surrogate escapes in bundle strings read as U+FFFD. Bundle and pin
   strings are trimmed of ASCII whitespace (space, tab, CR, LF) only. A fetched
-  body MUST have status 200, exactly one ASCII `Content-Type` whose value
+  body MUST have status 200, exactly one ASCII `Content-Type` without a comma whose value
   before any `;`, ASCII-trimmed and ASCII-lowercased, is the expected media
   type, and no `Content-Encoding` other than `identity`; key bodies are capped
   at 64 KiB and attestation bodies at 1 MiB. Bundle fields are lowercased

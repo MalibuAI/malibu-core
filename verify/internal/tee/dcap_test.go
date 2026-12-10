@@ -587,6 +587,9 @@ func TestVerifyReplayedQuoteDoesNotVouchForForeignKey(t *testing.T) {
 				t.Fatalf("copied bundle %s: %+v", name, c)
 			}
 		}
+		if c, _ := checkByName(res, "tdx_quote_report_data_binding"); !strings.Contains(c.Detail, "not bound to the served key") {
+			t.Fatalf("copied bundle binding detail: %q", c.Detail)
+		}
 	}
 }
 
@@ -600,6 +603,8 @@ func TestFetchBytesHeaderRules(t *testing.T) {
 		{"case and params", http.Header{"Content-Type": {" Application/JSON ; charset"}}, true},
 		{"identity encoding", http.Header{"Content-Type": {"application/json"}, "Content-Encoding": {"identity"}}, true},
 		{"two values", http.Header{"Content-Type": {"application/json", "application/json"}}, false},
+		{"two values, params first", http.Header{"Content-Type": {"application/json; a=b", "application/json"}}, false},
+		{"comma in one value", http.Header{"Content-Type": {"application/json; a=\"x,y\""}}, false},
 		{"non-ascii fold", http.Header{"Content-Type": {"appl\u0130cation/json"}}, false},
 		{"deflate", http.Header{"Content-Type": {"application/json"}, "Content-Encoding": {"deflate"}}, false},
 	} {

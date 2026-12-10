@@ -14,6 +14,7 @@ import os
 import pwd
 import shutil
 import stat
+import signal
 import subprocess
 import sys
 import tempfile
@@ -1100,6 +1101,1035 @@ class PearlUpdaterTests(unittest.TestCase):
         ):
             with self.subTest(bad=bad), self.assertRaises(updater_module.UpdateError):
                 updater_module.ZeroDowntimePlan.from_journal(bad)
+
+    # ---- signed-compatible schema changes ----
+
+    def test_metadata_schema_compatibility_list_is_validated(self):
+        self.make_bundle(runtime_only=True)
+        payload = json.loads((self.bundle / "pearl-release.json").read_text())
+        release = self.updater.parse_metadata(payload, self.bundle)
+        self.assertEqual(release.database_schema_compatible_from, ())
+        payload["database_schema_fingerprint"] = "f" * 64
+        payload["database_schema_compatible_from"] = ["a" * 64, "b" * 64]
+        release = self.updater.parse_metadata(payload, self.bundle)
+        self.assertEqual(release.database_schema_compatible_from, ("a" * 64, "b" * 64))
+        for bad in ("a" * 64, ["A" * 64], ["a" * 63], ["a" * 64, "a" * 64], ["f" * 64], ["a" * 64] * 65):
+            payload["database_schema_compatible_from"] = bad
+            with self.subTest(bad=str(bad)[:40]), self.assertRaisesRegex(updater_module.UpdateError, "compatibility list"):
+                self.updater.parse_metadata(payload, self.bundle)
+        payload["database_schema_compatible_from"] = ["a" * 64]
+        del payload["database_schema_fingerprint"]
+        with self.assertRaisesRegex(updater_module.UpdateError, "compatibility list"):
+            self.updater.parse_metadata(payload, self.bundle)
+
+    def compatible_decision_fixture(self, compatible_from=("a" * 64,)):
+        self.make_bundle(runtime_only=True)
+        # Colour rollouts of a compatible schema change are opt-in.
+        self.updater.config = dataclasses.replace(self.updater.config, compatible_schema_zero_downtime=True)
+        release = dataclasses.replace(
+            self.verify(),
+            database_schema_fingerprint="c" * 64,
+            database_schema_compatible_from=tuple(compatible_from),
+        )
+        db = self.root / "live.db"
+        db.unlink(missing_ok=True)
+        subprocess.run(["sqlite3", str(db), "CREATE TABLE t (a TEXT NOT NULL);"], check=True)
+        self.updater.databases = (db,)
+        digest = self.updater.database_schema_digest(db)
+        state = self.updater.state_root
+        state.mkdir(parents=True, exist_ok=True)
+        state.chmod(0o700)
+        hashes = {"coordinator": "1" * 64, "gateway": "2" * 64}
+        (state / "current-release.json").write_text(
+            json.dumps(
+                {
+                    "coordinator_sha256": hashes["coordinator"],
+                    "gateway_sha256": hashes["gateway"],
+                    "database_schema_fingerprint": "a" * 64,
+                    "database_schemas": {str(db): digest},
+                }
+            )
+        )
+        (state / "current-release.json").chmod(0o600)
+        return release, hashes, db
+
+    def test_compatible_schema_change_skips_the_rollback_point_only_on_blue_green_paths(self):
+        release, hashes, _db = self.compatible_decision_fixture()
+        skip, evidence = self.updater.database_snapshot_decision(release, hashes)
+        self.assertFalse(skip)
+        self.assertIn("fingerprint differs", evidence["reason"])
+        # Colour rollouts: off by default until a migration rehearsal exists.
+        self.updater.config = dataclasses.replace(self.updater.config, compatible_schema_zero_downtime=False)
+        self.assertFalse(self.updater.database_snapshot_decision(release, hashes, allow_compatible=True)[0])
+        # The attested one-time cutover does not depend on the setting.
+        skip, evidence = self.updater.database_snapshot_decision(release, hashes, allow_compatible=True, cutover=True)
+        self.assertTrue(skip)
+        self.assertEqual(evidence["schema_change"], "compatible")
+        self.updater.config = dataclasses.replace(self.updater.config, compatible_schema_zero_downtime=True)
+        skip, evidence = self.updater.database_snapshot_decision(release, hashes, allow_compatible=True)
+        self.assertTrue(skip)
+        self.assertEqual(evidence["schema_change"], "compatible")
+
+    def test_compatible_schema_change_requires_the_live_release_in_the_signed_list(self):
+        release, hashes, db = self.compatible_decision_fixture(compatible_from=("b" * 64,))
+        self.assertFalse(self.updater.database_snapshot_decision(release, hashes, allow_compatible=True)[0])
+        # A live schema changed since the installed release committed still
+        # needs a rollback point, signed list or not.
+        release, hashes, db = self.compatible_decision_fixture()
+        subprocess.run(["sqlite3", str(db), "CREATE TABLE drift (x);"], check=True)
+        skip, evidence = self.updater.database_snapshot_decision(release, hashes, allow_compatible=True)
+        self.assertFalse(skip)
+        self.assertIn("changed since the installed release committed", evidence["reason"])
+
+    def test_schema_structure_accepts_additive_and_rebuilt_tables(self):
+        db = self.root / "structure.db"
+        subprocess.run(
+            [
+                "sqlite3",
+                str(db),
+                "CREATE TABLE r (account_id TEXT NOT NULL, request_id TEXT NOT NULL, status TEXT NOT NULL, "
+                "PRIMARY KEY (account_id, request_id)); CREATE INDEX r_status ON r(status); "
+                "CREATE TABLE c (id INTEGER PRIMARY KEY, n INTEGER NOT NULL CHECK (n = 0), at TEXT NOT NULL);"
+                "CREATE TRIGGER c_no_delete BEFORE DELETE ON c BEGIN SELECT RAISE(ABORT, 'x'); END;",
+            ],
+            check=True,
+        )
+        before = self.updater.database_schema_structure(db)
+        self.assertEqual(before["columns"]["r"]["account_id"], ["TEXT", True, None, 1])
+        subprocess.run(
+            [
+                "sqlite3",
+                str(db),
+                "ALTER TABLE r ADD COLUMN owner_instance TEXT NOT NULL DEFAULT '';"
+                "CREATE INDEX r_owner ON r(owner_instance) WHERE status = 'active';"
+                "BEGIN IMMEDIATE; CREATE TABLE c_new (id INTEGER PRIMARY KEY, n INTEGER NOT NULL CHECK (n >= 0), "
+                "rate INTEGER NOT NULL DEFAULT 0, at TEXT NOT NULL); INSERT INTO c_new (id, n, at) SELECT id, n, at FROM c; "
+                "DROP TABLE c; ALTER TABLE c_new RENAME TO c; "
+                "CREATE TRIGGER c_no_delete BEFORE DELETE ON c BEGIN SELECT RAISE(ABORT, 'x'); END; COMMIT;"
+                "CREATE TABLE fresh (x TEXT NOT NULL);",
+            ],
+            check=True,
+        )
+        after = self.updater.database_schema_structure(db)
+        self.assertEqual(updater_module.schema_compatibility_violations(before, after), [])
+
+    def test_schema_structure_rejects_what_breaks_old_binaries(self):
+        before = {
+            "objects": [["index", "r_status", "r"], ["table", "r", "r"]],
+            "columns": {"r": {"a": ["TEXT", True, None, 1], "s": ["TEXT", False, None, 0]}},
+        }
+        cases = {
+            "removed index": ({"objects": [["table", "r", "r"]], "columns": before["columns"]}, "index r_status was removed"),
+            "removed column": (
+                {"objects": before["objects"], "columns": {"r": {"a": ["TEXT", True, None, 1]}}},
+                "column r.s was removed",
+            ),
+            "type change": (
+                {"objects": before["objects"], "columns": {"r": {"a": ["TEXT", True, None, 1], "s": ["INTEGER", False, None, 0]}}},
+                "column r.s changed",
+            ),
+            "now not null": (
+                {"objects": before["objects"], "columns": {"r": {"a": ["TEXT", True, None, 1], "s": ["TEXT", True, "''", 0]}}},
+                "column r.s changed",
+            ),
+            "new required column": (
+                {
+                    "objects": before["objects"],
+                    "columns": {"r": {**before["columns"]["r"], "o": ["TEXT", True, None, 0]}},
+                },
+                "NOT NULL without a default",
+            ),
+        }
+        cases["new trigger on an existing table"] = (
+            {
+                "objects": [*before["objects"], ["trigger", "r_no_update", "r", "CREATE TRIGGER r_no_update BEFORE UPDATE ON r BEGIN SELECT 1; END"]],
+                "columns": before["columns"],
+            },
+            "new trigger r_no_update",
+        )
+        cases["new unique index on an existing table"] = (
+            {
+                "objects": [*before["objects"], ["index", "r_u", "r", "CREATE UNIQUE INDEX r_u ON r(s)"]],
+                "columns": before["columns"],
+                "unique": {"r": ["s"]},
+            },
+            "new unique key (s) on existing table r",
+        )
+        sqlful = {
+            "objects": [["index", "r_status", "r", "CREATE INDEX r_status ON r(s)"], ["table", "r", "r", "CREATE TABLE r (...)"]],
+            "columns": before["columns"],
+            "unique": {"r": []},
+        }
+        for name, (after, expected) in cases.items():
+            if name.startswith("new "):
+                with self.subTest(name):
+                    violations = updater_module.schema_compatibility_violations(sqlful, after)
+                    self.assertTrue(any(expected in item for item in violations), violations)
+        changed = {"objects": [["index", "r_status", "r", "CREATE INDEX r_status ON r(s) WHERE s = 'x'"], sqlful["objects"][1]], "columns": before["columns"]}
+        self.assertIn("index r_status changed", updater_module.schema_compatibility_violations(sqlful, changed))
+        for name, (after, expected) in list(cases.items()):
+            if name.startswith("new "):
+                continue
+            with self.subTest(name):
+                violations = updater_module.schema_compatibility_violations(before, after)
+                self.assertTrue(any(expected in item for item in violations), violations)
+
+    def test_incompatible_migration_alerts_and_fails_the_rollout(self):
+        db = self.root / "migrated.db"
+        subprocess.run(["sqlite3", str(db), "CREATE TABLE t (a TEXT NOT NULL, b TEXT);"], check=True)
+        self.updater.databases = (db,)
+        self.updater.compatible_schema_change = True
+        self.updater.pre_install_schema_structures = {str(db): self.updater.database_schema_structure(db)}
+        self.updater.audit = mock.Mock()
+        self.updater.raise_critical_alert = mock.Mock()
+        self.updater.verify_compatible_schema("gateway")
+        self.updater.raise_critical_alert.assert_not_called()
+        subprocess.run(["sqlite3", str(db), "ALTER TABLE t DROP COLUMN b;"], check=True)
+        with self.assertRaisesRegex(updater_module.UpdateError, "not backward compatible \\(gateway\\).*t.b was removed"):
+            self.updater.verify_compatible_schema("gateway")
+        self.assertEqual(self.updater.raise_critical_alert.call_args.args[0], updater_module.SCHEMA_COMPAT_ALERT)
+        # Without a compatible change (schema unchanged), nothing is read.
+        self.updater.compatible_schema_change = False
+        self.updater.verify_compatible_schema("gateway")
+
+    def test_zero_downtime_roll_checks_the_schema_after_each_migration_before_publishing(self):
+        plan = updater_module.ZeroDowntimePlan("blue", "green", True, True)
+        release, _calls = self.roll_fixture(plan)
+        order = []
+        self.updater.restart_coordinator_fast = mock.Mock(side_effect=lambda _r: order.append("coordinator"))
+        self.updater.start_gateway_color = mock.Mock(side_effect=lambda _r, _c: order.append("start"))
+        self.updater.verify_compatible_schema = mock.Mock(side_effect=lambda stage: order.append(("schema", stage)))
+        self.updater.publish_gateway_color = mock.Mock(side_effect=lambda *_a: order.append("publish"))
+        self.updater.roll_zero_downtime(release, plan)
+        self.assertEqual(order, ["coordinator", ("schema", "coordinator"), "start", ("schema", "gateway"), "publish"])
+
+    def test_rollback_after_a_compatible_migration_records_the_live_schema(self):
+        release, hashes, db = self.compatible_decision_fixture()
+        subprocess.run(["sqlite3", str(db), "ALTER TABLE t ADD COLUMN o TEXT NOT NULL DEFAULT '';"], check=True)
+        self.updater.audit = mock.Mock()
+        self.updater._record_rolled_back_schema_extension()
+        state = json.loads((self.updater.state_root / "current-release.json").read_text())
+        self.assertNotIn("database_schema_extended_by", state)  # no compatible change in this run
+        self.updater.compatible_schema_change = True
+        self.updater.journal = {"candidate_schema_fingerprint": release.database_schema_fingerprint}
+        self.updater.verify_compatible_schema = mock.Mock()
+        self.updater._record_rolled_back_schema_extension()
+        self.updater.verify_compatible_schema.assert_called_once_with("rollback", raise_on_violation=False)
+        state = json.loads((self.updater.state_root / "current-release.json").read_text())
+        self.assertEqual(state["database_schema_extended_by"], release.database_schema_fingerprint)
+        self.assertEqual(state["database_schemas"], {str(db): self.updater.database_schema_digest(db)})
+        # A later candidate that rolls back before migrating keeps the
+        # earlier candidate's marker.
+        self.updater.journal = {"candidate_schema_fingerprint": "c" * 64}
+        self.updater._record_rolled_back_schema_extension()
+        state = json.loads((self.updater.state_root / "current-release.json").read_text())
+        self.assertEqual(state["database_schema_extended_by"], release.database_schema_fingerprint)
+        self.updater.journal = {"candidate_schema_fingerprint": release.database_schema_fingerprint}
+        # A retry of the same candidate keeps its skip evidence ...
+        self.assertTrue(self.updater.database_snapshot_decision(release, hashes, allow_compatible=True)[0])
+        # ... but not even the restored release itself: its commit would
+        # drop the evidence that the live schema carries the migration ...
+        same = dataclasses.replace(release, database_schema_fingerprint="a" * 64, database_schema_compatible_from=())
+        self.assertFalse(self.updater.database_snapshot_decision(same, hashes, allow_compatible=True)[0])
+        # ... but another candidate's proof never covered the kept migration.
+        other = dataclasses.replace(release, database_schema_fingerprint="d" * 64)
+        skip, evidence = self.updater.database_snapshot_decision(other, hashes, allow_compatible=True)
+        self.assertFalse(skip)
+        self.assertIn("rolled-back candidate", evidence["reason"])
+        # A kept schema that fails (or cannot run) the structural check is
+        # never evidence again.
+        self.updater.journal = {"candidate_schema_fingerprint": release.database_schema_fingerprint}
+        self.updater._journal_transition = lambda _phase, **updates: self.updater.journal.update(updates)
+        self.updater.verify_compatible_schema = mock.Mock(side_effect=updater_module.UpdateError("structures unavailable"))
+        self.updater._record_rolled_back_schema_extension()
+        state = json.loads((self.updater.state_root / "current-release.json").read_text())
+        self.assertNotIn("database_schemas", state)
+        self.assertNotIn("database_schema_extended_by", state)
+
+    def test_column_default_expression_is_balanced(self):
+        f = updater_module._column_default_expression
+        self.assertEqual(f("X INTEGER DEFAULT(MYFN()) NOT NULL"), "(MYFN())")
+        self.assertEqual(f("X INTEGER DEFAULT (0) REFERENCES T(ID)"), "(0)")
+        self.assertEqual(f("X TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP"), "CURRENT_TIMESTAMP")
+        self.assertEqual(f("X TEXT"), "")
+
+    def test_a_new_column_with_a_custom_collation_is_incompatible(self):
+        before_sql = "CREATE TABLE h (id INTEGER PRIMARY KEY, note TEXT)"
+        after_sql = "CREATE TABLE h (id INTEGER PRIMARY KEY, note TEXT, sk TEXT COLLATE ICU_ROOT, nk TEXT COLLATE NOCASE)"
+        cols = {"id": ["INTEGER", 0, None, 1], "note": ["TEXT", 0, None, 0]}
+        before = {"objects": [["table", "h", "h", before_sql]], "columns": {"h": cols}, "unique": {"h": []}}
+        after = {
+            "objects": [["table", "h", "h", after_sql]],
+            "columns": {"h": {**cols, "sk": ["TEXT", 0, None, 0], "nk": ["TEXT", 0, None, 0]}},
+            "unique": {"h": []},
+        }
+        self.assertEqual(
+            updater_module.schema_compatibility_violations(before, after),
+            ["new column h.sk uses collation ICU_ROOT"],
+        )
+
+    def test_compatible_change_records_pre_install_structures_durably(self):
+        db = self.root / "snap.db"
+        subprocess.run(["sqlite3", str(db), "CREATE TABLE t (a TEXT);"], check=True)
+        self.updater.databases = (db,)
+        self.zero_downtime_journal()
+        tx = self.root / "state" / "tx"
+        tx.mkdir(parents=True, mode=0o700)
+        self.updater.record_compatible_schema_change(tx, "c" * 64)
+        expected = {str(db): self.updater.database_schema_structure(db)}
+        self.assertTrue(self.updater.compatible_schema_change)
+        self.assertTrue(self.updater.journal["compatible_schema_change"])
+        self.assertEqual(self.updater.pre_install_schema_structures, expected)
+        # A reconcile reads them back from the transaction.
+        self.updater.pre_install_schema_structures = None
+        self.updater.transaction = tx
+        self.updater.audit = mock.Mock()
+        self.updater.verify_compatible_schema("reconcile")
+
+    # ---- one-time legacy -> blue/green cutover ----
+
+    def cutover_fixture(self):
+        self.make_bundle(runtime_only=True)
+        release = self.verify()
+        self.updater.config = dataclasses.replace(
+            self.updater.config,
+            gateway_layout="bluegreen",
+            gateway_blue_listen="127.0.0.1:21001",
+            gateway_green_listen="127.0.0.1:21002",
+            gateway_legacy_journal_dir=self.root / "settlement-journal",
+        )
+        (self.root / "settlement-journal").mkdir()
+        nginx = self.root / "nginx"
+        nginx.mkdir()
+        share = self.root / "share"
+        share.mkdir()
+        units = self.root / "systemd"
+        units.mkdir()
+        (share / "macprovider-gateway@.service").write_text("[Service]\nExecStart=/opt/macprovider/gateway-%i --instance %i\n")
+        (share / "nginx-gateway-bluegreen.conf").write_text("server { listen 127.0.0.1:9443; }\n")
+        (units / "macprovider-gateway.service").write_text("[Service]\nExecStart=/opt/macprovider/gateway\n")
+        self.updater.gateway_template_unit_source = share / "macprovider-gateway@.service"
+        self.updater.nginx_bluegreen_site_source = share / "nginx-gateway-bluegreen.conf"
+        self.updater.gateway_template_unit = units / "macprovider-gateway@.service"
+        self.updater.nginx_bluegreen_site = nginx / "sites-enabled-bluegreen.conf"
+        self.updater.legacy_gateway_unit_file = units / "macprovider-gateway.service"
+        self.updater.gateway_upstream_file = nginx / "gateway-active-upstream.conf"
+        self.updater.gateway_color_env_dir = self.root / "etc-macprovider"
+        self.updater.gateway_color_env_dir.mkdir()
+        self.updater._service_uid = os.geteuid()
+        self.updater.state_root.mkdir(parents=True, exist_ok=True)
+        self.updater.state_root.chmod(0o700)
+        self.running_units = {"macprovider-coordinator.service", "macprovider-gateway.service"}
+        self.updater.service_active = lambda unit: unit in self.running_units
+        self.updater.schedule_forward_reconcile = mock.Mock()
+        self.updater.cancel_forward_reconcile = mock.Mock()
+        self.updater.running_gateway_colors = set()
+        self.updater._gateway_unit = None
+        self.updater.audit = mock.Mock()
+        self.updater.legacy_unit_shape = mock.Mock(
+            return_value={
+                "FragmentPath": str(units / "macprovider-gateway.service"),
+                "User": "macprovider",
+                "ExecStart": "{ path=/x ; argv[]=" + str(self.updater.install_root / "gateway")
+                + " --config /opt/macprovider/gateway.yaml ; ignore_errors=no }",
+                "EnvironmentFiles": "/etc/macprovider/gateway.env (ignore_errors=yes)",
+            }
+        )
+        self.updater.nginx_worker_shutdown_timeout_set = mock.Mock(return_value=False)
+        self.updater.gateway_settlement_journal_dir = mock.Mock(return_value=self.root / "settlement-journal")
+        self.updater.nginx_serves_bluegreen_listener = mock.Mock(return_value=True)
+        self.updater.legacy_unit_masked = mock.Mock(return_value=True)
+        self.updater.archive_rotate_timer_enabled = mock.Mock(return_value=False)
+        self.updater.candidate_gateway_supports_instances = mock.Mock(return_value=True)
+        self.updater.installed_release = mock.Mock(
+            return_value=updater_module.InstalledRelease(
+                updater_module.SemVer.parse("1.8.26"),
+                updater_module.SemVer.parse("1.8.26"),
+                "1" * 64,
+                "2" * 64,
+                {"version": "1.8.26"},
+            )
+        )
+        self.updater.capture_database_paths = mock.Mock()
+        self.updater.database_snapshot_decision = mock.Mock(return_value=(True, {"schema_change": "compatible"}))
+        staged = self.root / "staged.yaml"
+        staged.write_text("advertised: same\n")
+        self.updater.config_update = updater_module.ConfigUpdate(
+            target=self.root / "coordinator.yaml",
+            staged=staged,
+            original_sha256=updater_module.sha256_file(staged),
+            previous_version="1.8.26",
+            next_version="1.8.26",
+        )
+        return release
+
+    def test_cutover_preflight_reports_a_zero_hold_plan(self):
+        release = self.cutover_fixture()
+        report = self.updater.cutover_preflight(release)
+        self.assertEqual(
+            report,
+            {
+                "color": "blue",
+                "listen": "127.0.0.1:21001",
+                "coordinator_restart": True,
+                "schema": "compatible",
+                "legacy_journal_dir": str(self.root / "settlement-journal"),
+                "legacy_memory_max": "unknown",
+                "template_memory_max": "unset",
+                "buyer_hold": False,
+            },
+        )
+        self.updater.database_snapshot_decision.assert_called_once()
+        self.assertTrue(self.updater.database_snapshot_decision.call_args.kwargs["allow_compatible"])
+        self.assertEqual(self.updater.gateway_unit, "macprovider-gateway.service")
+
+    def test_cutover_preflight_refusals(self):
+        def refuses(pattern, mutate):
+            release = self.cutover_fixture()
+            mutate()
+            with self.assertRaisesRegex(updater_module.UpdateError, pattern):
+                self.updater.cutover_preflight(release)
+            self.tearDown()
+            self.setUp()
+
+        refuses("PEARL_UPDATER_GATEWAY_LAYOUT=bluegreen", lambda: setattr(
+            self.updater, "config", dataclasses.replace(self.updater.config, gateway_layout="legacy")))
+        refuses("already exists", lambda: self.updater._write_gateway_color_state("blue"))
+        refuses("blue gateway color is running", lambda: setattr(self.updater, "running_gateway_colors", {"blue"}))
+        refuses("is not running", lambda: self.running_units.discard("macprovider-gateway.service"))
+        refuses("not a regular unit file", lambda: (
+            self.updater.legacy_gateway_unit_file.unlink(),
+            self.updater.legacy_gateway_unit_file.symlink_to("/dev/null"),
+        ))
+        refuses("loads environment the template does not", lambda: self.updater.legacy_unit_shape.return_value.update(
+            EnvironmentFiles="/etc/macprovider/gateway.env (ignore_errors=yes) /etc/other.env (ignore_errors=no)"))
+        refuses("blue/green template", lambda: self.updater.legacy_unit_shape.return_value.update(
+            ExecStart="{ path=/x ; argv[]=/opt/macprovider/gateway --config /etc/elsewhere.yaml ; }"))
+        refuses("worker_shutdown_timeout", lambda: setattr(
+            self.updater.nginx_worker_shutdown_timeout_set, "return_value", True))
+        refuses("predates blue/green instance ownership", lambda: setattr(
+            self.updater.candidate_gateway_supports_instances, "return_value", False))
+        refuses("needs no database rollback point, but: fingerprints differ", lambda: setattr(
+            self.updater.database_snapshot_decision, "return_value", (False, {"reason": "fingerprints differ"})))
+        refuses("legacy settlement journal", lambda: (self.root / "settlement-journal").rmdir())
+        refuses("cannot change the coordinator configuration", lambda: self.updater.config_update.staged.write_text("x\n"))
+        refuses("never takes a database snapshot", lambda: setattr(self.updater, "force_snapshot", True))
+
+    def test_legacy_unit_shape_parses_systemctl_show(self):
+        self.cutover_fixture()
+        shape = {
+            "FragmentPath": str(self.updater.legacy_gateway_unit_file),
+            "User": "macprovider",
+            "ExecStart": "{ path=" + str(self.updater.install_root / "gateway") + " ; argv[]="
+            + str(self.updater.install_root / "gateway")
+            + " --config /opt/macprovider/gateway.yaml ; ignore_errors=no ; start_time=[n/a] ; pid=0 ; code=(null) }",
+            "EnvironmentFiles": "",
+        }
+        self.updater.legacy_unit_shape = mock.Mock(return_value=shape)
+        self.updater.verify_legacy_unit_matches_template()
+        shape["User"] = "root"
+        with self.assertRaisesRegex(updater_module.UpdateError, "does not run as macprovider"):
+            self.updater.verify_legacy_unit_matches_template()
+
+    def test_cutover_apply_never_stops_the_legacy_gateway_before_the_color_is_proven(self):
+        release = self.cutover_fixture()
+        order = []
+        tx = self.root / "state" / "transactions" / "9-v1.8.27"
+        self.updater.cutover_requested = True
+        self.updater.verify_buyer_canary_rollout_posture = mock.Mock()
+        self.updater.capture_rollout_state = mock.Mock(side_effect=lambda **kw: order.append(("capture", kw)))
+        self.updater.enter_deadman_maintenance = mock.Mock()
+        self.updater.stop_for_rollout = mock.Mock(side_effect=AssertionError("full-path quiesce"))
+        self.updater.select_zero_downtime_plan = mock.Mock(side_effect=AssertionError("not a zero-downtime rollout"))
+        self.updater.quiesce_for_zero_downtime = mock.Mock(side_effect=lambda: order.append("quiesce"))
+        self.updater.snapshot = mock.Mock(side_effect=lambda _r: (order.append("snapshot"), setattr(self.updater, "transaction", tx)))
+        self.updater._database_snapshot_rows = mock.Mock(return_value=[])
+        self.updater.install_release = mock.Mock(side_effect=lambda _r, p=None: order.append(("install", p)))
+        self.updater.roll_cutover = mock.Mock(side_effect=lambda _r, _p: order.append("roll"))
+        self.updater.verify_rollout = mock.Mock(side_effect=AssertionError("full-path restart"))
+        self.updater.persist_success = mock.Mock(side_effect=lambda *_a: order.append("commit"))
+        self.updater.restore_deadman_monitoring = mock.Mock()
+        self.updater.retire_legacy_gateway_after_commit = mock.Mock(side_effect=lambda: order.append("retire_legacy"))
+        self.updater.apply(release, updater_module.SemVer.parse("1.8.26"))
+        plan = updater_module.CutoverPlan("blue", True)
+        self.assertEqual(
+            order,
+            [("capture", {"provider_restart": True}), "quiesce", "snapshot", ("install", plan), "roll", "commit", "retire_legacy"],
+        )
+        self.assertEqual(self.updater.cutover, plan)
+
+    def test_cutover_roll_proves_everything_before_the_handoff(self):
+        release = self.cutover_fixture()
+        plan = updater_module.CutoverPlan("blue", True)
+        self.updater.cutover = plan
+        self.updater._start_journal(release, updater_module.SemVer.parse("1.8.26"))
+        order = []
+        record = lambda name: mock.Mock(side_effect=lambda *a, **k: order.append(name))
+        self.updater.verify_runtime_only_buyer_canary_policy = mock.Mock()
+        self.updater.restart_coordinator_fast = record("coordinator_restart")
+        self.updater.verify_compatible_schema = mock.Mock(side_effect=lambda stage: order.append(("schema", stage)))
+        self.updater.local_coordinator_identity_ready = mock.Mock(side_effect=lambda *_a: order.append("providers") or True)
+        self.updater.ready_provider_floor_met = mock.Mock(side_effect=lambda: order.append("floor") or True)
+        self.updater.ensure_coordinator_request_log_indexes = mock.Mock()
+        self.updater.install_gateway_template_unit = record("template")
+        self.updater.start_gateway_color = record("start_blue")
+        self.updater.enable_gateway_color_at_boot = record("enable_blue")
+        self.updater.write_bluegreen_listener = record("listener")
+        self.updater.hand_off_stable_listener = record("handoff")
+        self.updater.finish_cutover_serving = record("serving_gates")
+        self.updater.schedule_forward_reconcile = record("retry_armed")
+        before = {signum: signal.getsignal(signum) for signum in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM)}
+        try:
+            self.updater.roll_cutover(release, plan)
+            # Ignored from the handoff to the commit, then restored.
+            self.assertEqual(signal.getsignal(signal.SIGTERM), signal.SIG_IGN)
+            self.updater._restore_ignored_signals()
+            self.assertEqual({signum: signal.getsignal(signum) for signum in before}, before)
+        finally:
+            for signum, handler in before.items():
+                signal.signal(signum, handler)
+        self.assertEqual(
+            order,
+            [
+                "retry_armed",
+                "coordinator_restart",
+                ("schema", "coordinator"),
+                "providers",
+                "floor",
+                "template",
+                "start_blue",
+                ("schema", "gateway"),
+                "listener",
+                "handoff",
+                "serving_gates",
+            ],
+        )
+        self.assertTrue(self.updater.journal["cutover_candidate_started"])
+
+    def test_cutover_listener_is_validated_before_the_handoff_and_removed_on_rejection(self):
+        self.cutover_fixture()
+        self.updater._start_journal(self.verify(), updater_module.SemVer.parse("1.8.26"))
+        commands = []
+
+        def run(argv, **_kw):
+            commands.append(list(argv))
+            return subprocess.CompletedProcess(argv, 1 if argv[:2] == ["nginx", "-t"] else 0, "", "bad include")
+
+        self.updater.run_command = run
+        with self.assertRaisesRegex(updater_module.UpdateError, "nginx rejected the blue/green loopback listener"):
+            self.updater.write_bluegreen_listener("blue")
+        self.assertFalse(self.updater.nginx_bluegreen_site.exists())
+        self.assertFalse(self.updater.gateway_upstream_file.exists())
+        self.assertNotIn(["systemctl", "reload", "nginx.service"], commands)
+        self.updater.run_command = lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "", "")
+        self.updater.write_bluegreen_listener("blue")
+        self.assertEqual(self.updater.published_gateway_color(), "blue")
+        self.assertEqual(self.updater.nginx_bluegreen_site.read_text(), "server { listen 127.0.0.1:9443; }\n")
+
+    def test_cutover_handoff_stops_legacy_then_lets_nginx_take_the_port(self):
+        release = self.cutover_fixture()
+        plan = updater_module.CutoverPlan("blue", False)
+        self.updater.cutover = plan
+        self.updater._start_journal(release, updater_module.SemVer.parse("1.8.26"))
+        self.updater.bind_gateway_unit("macprovider-gateway.service")
+        self.updater.running_gateway_colors = {"blue"}
+        commands = []
+        owners = iter([["gateway"], ["gateway"], [], ["nginx"]])
+        self.updater.stable_listener_owners = lambda: next(owners)
+        self.updater.stable_gateway_version = mock.Mock(return_value=release.gateway.embedded_version)
+        self.updater.run_command = lambda argv, **_kw: commands.append(list(argv)) or subprocess.CompletedProcess(argv, 0, "", "")
+        self.updater.hand_off_stable_listener(release, plan)
+        self.assertEqual(
+            commands,
+            [
+                ["systemctl", "disable", "macprovider-gateway.service"],
+                ["systemctl", "enable", "macprovider-gateway@blue.service"],
+                ["systemctl", "stop", "--no-block", "macprovider-gateway.service"],
+                ["systemctl", "reload-or-restart", "nginx.service"],
+            ],
+        )
+        self.assertTrue(self.updater.journal["cutover_handoff_started"])
+        self.assertEqual(self.updater.active_gateway_color(), "blue")
+        self.assertEqual(self.updater.gateway_unit, "macprovider-gateway@blue.service")
+
+    def test_cutover_failure_before_the_handoff_keeps_the_legacy_gateway(self):
+        release = self.cutover_fixture()
+        plan = updater_module.CutoverPlan("blue", False)
+        self.updater.cutover = plan
+        self.updater._start_journal(release, updater_module.SemVer.parse("1.8.26"))
+        self.updater.write_bluegreen_listener = updater_module.Updater.write_bluegreen_listener.__get__(self.updater)
+        self.updater.run_command = lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "", "")
+        self.updater.write_bluegreen_listener("blue")
+        self.updater.running_gateway_colors = {"blue"}
+        commands = []
+        calls = []
+
+        def run(argv, **_kw):
+            commands.append(list(argv))
+            if argv[:2] == ["systemctl", "stop"]:
+                self.updater.running_gateway_colors.discard("blue")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        self.updater.run_command = run
+        self.updater.systemctl = lambda action, unit: calls.append((action, unit))
+        self.updater.stable_gateway_version = mock.Mock(return_value="v1.8.26")
+        previous = updater_module.RuntimeIdentity("v1.8.26", "v1.8.26", "1.8.26")
+        self.updater._write_gateway_color_state("blue")
+        self.updater._restore_cutover_services(plan, previous)
+        # The layout returns to legacy: no color record is left behind.
+        self.assertFalse(self.updater.gateway_color_state_path.exists())
+        self.assertFalse(self.updater.nginx_bluegreen_site.exists())
+        self.assertFalse(self.updater.gateway_upstream_file.exists())
+        self.assertEqual(
+            commands,
+            [
+                ["systemctl", "reload-or-restart", "nginx.service"],
+                ["systemctl", "disable", "macprovider-gateway@blue.service"],
+                ["systemctl", "stop", "--no-block", "macprovider-gateway@blue.service"],
+                # A handoff that failed after disabling legacy at boot left it
+                # running but disabled: re-enabled even though it serves.
+                ["systemctl", "enable", "macprovider-gateway.service"],
+            ],
+        )
+        # The legacy gateway and the untouched coordinator keep running.
+        self.assertEqual(calls, [])
+        self.assertEqual(self.updater.gateway_unit, "macprovider-gateway.service")
+        # After a reboot the legacy gateway starts, but only once the color
+        # has exited (its startup sweep is not owner-scoped).
+        self.running_units.discard("macprovider-gateway.service")
+        self.updater.wait_for = mock.Mock(side_effect=lambda desc, _t, _c: calls.append(("wait", desc)))
+        self.updater._restore_cutover_services(plan, previous)
+        self.assertEqual(
+            calls,
+            [
+                ("wait", "the blue gateway color to exit"),
+                ("wait", "127.0.0.1:9443 released by nginx"),
+                ("start", "macprovider-gateway.service"),
+                ("wait", "legacy gateway health/version"),
+            ],
+        )
+        self.assertIn(["systemctl", "enable", "macprovider-gateway.service"], commands)
+
+    def test_cutover_after_the_handoff_only_completes_forward(self):
+        release = self.cutover_fixture()
+        self.updater.cutover = updater_module.CutoverPlan("blue", False)
+        self.updater._start_journal(release, updater_module.SemVer.parse("1.8.26"))
+        self.updater.transaction = self.root / "tx"
+        self.updater.journal["cutover_handoff_started"] = True
+        self.updater.raise_critical_alert = mock.Mock()
+        self.updater._restore_changed_binaries = mock.Mock(side_effect=AssertionError("restored after the handoff"))
+        self.updater.schedule_forward_reconcile = mock.Mock()
+        with self.assertRaisesRegex(updater_module.UpdateError, "only completes forward"):
+            self.updater.restore_transaction()
+        self.updater.schedule_forward_reconcile.assert_called_once_with()
+        self.assertEqual(self.updater.raise_critical_alert.call_args.args[0], updater_module.CUTOVER_FORWARD_ALERT)
+
+    def test_a_failed_cutover_reconcile_rearms_the_retry_timer(self):
+        release = self.cutover_fixture()
+        self.updater.cutover = updater_module.CutoverPlan("blue", False)
+        self.updater._start_journal(release, updater_module.SemVer.parse("1.8.26"))
+        self.updater._journal_transition(
+            "cutover_handoff_started",
+            deploy_mode="legacy_cutover",
+            cutover={"color": "blue", "coordinator_restart": False},
+            cutover_handoff_started=True,
+            rollback_armed=True,
+            live_mutation_started=True,
+        )
+        self.updater.cutover = None
+        self.updater.complete_cutover_forward = mock.Mock(side_effect=updater_module.UpdateError("nginx down"))
+        with self.assertRaisesRegex(updater_module.UpdateError, "nginx down"):
+            self.updater.reconcile()
+        self.updater.schedule_forward_reconcile.assert_called_once_with()
+
+    def test_reconcile_completes_a_cutover_past_the_handoff(self):
+        release = self.cutover_fixture()
+        self.updater.cutover = updater_module.CutoverPlan("blue", False)
+        self.updater._start_journal(release, updater_module.SemVer.parse("1.8.26"))
+        self.updater._journal_transition(
+            "cutover_handoff_started",
+            deploy_mode="legacy_cutover",
+            cutover={"color": "blue", "coordinator_restart": False},
+            cutover_handoff_started=True,
+            rollback_armed=True,
+            live_mutation_started=True,
+        )
+        self.updater.cutover = None
+        seen = []
+        self.updater.complete_cutover_forward = mock.Mock(side_effect=lambda: seen.append(self.updater.cutover))
+        self.updater.restore_transaction = mock.Mock(side_effect=AssertionError("rolled back past the handoff"))
+        self.updater.release_buyer_hold_best_effort = mock.Mock()
+        self.assertTrue(self.updater.reconcile())
+        self.updater.complete_cutover_forward.assert_called_once_with()
+        self.assertEqual(seen, [updater_module.CutoverPlan("blue", False)])
+        # Nothing of the recovered rollout carries into a following apply.
+        self.assertIsNone(self.updater.cutover)
+        self.assertFalse(self.updater.compatible_schema_change)
+        # An early refusal of a following apply restores nothing recovered.
+        self.assertEqual(self.updater.previous_services, {})
+        self.assertEqual(self.updater.previous_versions, {})
+        self.assertIsNone(self.updater._gateway_unit)
+        self.assertTrue(self.updater.post_commit_pending)
+
+    def test_reconcile_abandons_a_cutover_only_when_asked_and_only_past_the_handoff(self):
+        release = self.cutover_fixture()
+        self.updater.cutover = updater_module.CutoverPlan("blue", False)
+        self.updater._start_journal(release, updater_module.SemVer.parse("1.8.26"))
+        self.updater._journal_transition(
+            "cutover_handoff_started",
+            deploy_mode="legacy_cutover",
+            cutover={"color": "blue", "coordinator_restart": False},
+            cutover_handoff_started=True,
+            rollback_armed=True,
+            live_mutation_started=True,
+        )
+        self.updater.cutover = None
+        self.updater.abandon_cutover = True
+        self.updater.complete_cutover_forward = mock.Mock(side_effect=AssertionError("went forward"))
+        self.updater.restore_cutover_transaction = mock.Mock()
+        self.updater.release_buyer_hold_best_effort = mock.Mock()
+        self.assertTrue(self.updater.reconcile())
+        self.updater.restore_cutover_transaction.assert_called_once_with(abandon=True)
+        self.assertFalse(self.updater.post_commit_pending)
+        self.assertFalse(self.updater.journal_path.exists())
+        # Before the handoff the ordinary rollback applies; abandon refuses.
+        self.updater._start_journal(release, updater_module.SemVer.parse("1.8.26"))
+        self.updater._journal_transition(
+            "cutover_candidate_pending",
+            deploy_mode="legacy_cutover",
+            cutover={"color": "blue", "coordinator_restart": False},
+            rollback_armed=True,
+            live_mutation_started=True,
+        )
+        self.updater.cutover = None
+        with self.assertRaisesRegex(updater_module.UpdateError, "applies only to a cutover stopped after its legacy handoff"):
+            self.updater.reconcile()
+        with self.assertRaisesRegex(updater_module.UpdateError, "only valid with --reconcile"):
+            updater_module.main(["--apply", "--abandon-cutover"])
+
+    def test_abandoned_cutover_rollback_runs_past_the_handoff(self):
+        release = self.cutover_fixture()
+        self.updater.cutover = updater_module.CutoverPlan("blue", False)
+        self.updater._start_journal(release, updater_module.SemVer.parse("1.8.26"))
+        self.updater.transaction = self.root / "tx"
+        self.updater.journal["cutover_handoff_started"] = True
+        self.updater.validate_transaction = mock.Mock()
+        self.updater._database_snapshot_rows = mock.Mock(return_value=[])
+        self.updater._transaction_json = mock.Mock(return_value={"coordinator_version": "v1.8.26", "gateway_version": "v1.8.26", "advertised_version": "1.8.26"})
+        steps = []
+        self.updater._rollback_step = lambda name, _action: steps.append(name)
+        self.updater.restore_cutover_transaction(abandon=True)
+        self.assertIn("binaries", steps)
+        self.assertIn("backend_services", steps)
+
+    def test_forward_completion_stops_a_legacy_gateway_that_answers_the_same_version(self):
+        release = self.cutover_fixture()
+        plan = updater_module.CutoverPlan("blue", False)
+        self.updater.cutover = plan
+        self.updater._start_journal(release, updater_module.SemVer.parse("1.8.26"))
+        self.updater.journal["cutover_handoff_started"] = True
+        self.updater.running_gateway_colors = {"blue"}
+        self.running_units.add("macprovider-gateway@blue.service")
+        self.updater._write_gateway_color_state("blue")
+        self.updater.installed_release = mock.Mock(return_value=mock.Mock(is_coherent_with=mock.Mock(return_value=True)))
+        self.updater.enable_gateway_color_at_boot = mock.Mock()
+        self.updater.write_bluegreen_listener = mock.Mock()
+        self.updater.nginx_bluegreen_site.write_text("server {}\n")
+        # Legacy still holds the port and answers the release's version.
+        self.updater.stable_gateway_version = mock.Mock(return_value=release.gateway.embedded_version)
+        commands = []
+        owners = iter([["gateway"], ["gateway"], [], ["nginx"]])
+        self.updater.stable_listener_owners = lambda: next(owners)
+        self.updater.run_command = lambda argv, **_kw: commands.append(list(argv)) or subprocess.CompletedProcess(argv, 0, "", "")
+        self.updater.verify_compatible_schema = mock.Mock()
+        self.updater.finish_cutover_serving = mock.Mock()
+        self.updater.persist_success = mock.Mock()
+        self.updater.live_database_schema_digests = mock.Mock(return_value=None)
+        self.updater.retire_legacy_gateway_after_commit = mock.Mock()
+        self.updater.complete_cutover_forward()
+        self.updater.enable_gateway_color_at_boot.assert_called_with("blue")
+        self.assertIn(["systemctl", "disable", "macprovider-gateway.service"], commands)
+        self.assertIn(["systemctl", "stop", "--no-block", "macprovider-gateway.service"], commands)
+        self.updater.verify_compatible_schema.assert_called_once_with("reconcile", raise_on_violation=False)
+        # Re-running with nginx already on the port waits for nothing.
+        commands.clear()
+        self.running_units.discard("macprovider-gateway.service")
+        self.updater.stable_listener_owners = mock.Mock(return_value=["nginx"])
+        self.updater.hand_off_stable_listener(release, plan)
+        self.assertEqual(
+            commands,
+            [
+                ["systemctl", "disable", "macprovider-gateway.service"],
+                ["systemctl", "stop", "--no-block", "macprovider-gateway.service"],
+                ["systemctl", "reload-or-restart", "nginx.service"],
+            ],
+        )
+
+    def test_forward_retry_is_one_repeating_timer(self):
+        self.cutover_fixture()
+        del self.updater.schedule_forward_reconcile
+        del self.updater.cancel_forward_reconcile
+        commands = []
+        armed = {"rc": 3}
+        def run(argv, **_kw):
+            commands.append(list(argv))
+            return subprocess.CompletedProcess(argv, armed["rc"] if argv[:2] == ["systemctl", "is-active"] else 0, "", "")
+        self.updater.run_command = run
+        self.updater.schedule_forward_reconcile()
+        launch = commands[-1]
+        self.assertEqual(launch[:2], ["systemd-run", "--unit=malibu-station-updater-cutover-forward"])
+        self.assertIn("--timer-property=OnUnitInactiveSec=120", launch)
+        self.assertIn("--setenv=MALIBU_STATION_UPDATER_CUTOVER_RETRY=1", launch)
+        self.assertFalse(any("SuccessExitStatus" in arg for arg in launch))
+        self.assertIn("--property=OnFailure=malibu-station-updater-alert@malibu-station-updater-cutover-forward.service", launch)
+        self.assertFalse(any("%" in arg for arg in launch))
+        # Already armed: nothing new is launched.
+        commands.clear()
+        armed["rc"] = 0
+        self.updater.schedule_forward_reconcile()
+        self.assertFalse(any(cmd[0] == "systemd-run" for cmd in commands))
+        # Clearing a cutover journal stops the timer.
+        self.updater.cutover = updater_module.CutoverPlan("blue", False)
+        self.updater._clear_journal()
+        self.assertIn(["systemctl", "stop", "malibu-station-updater-cutover-forward.timer"], commands)
+
+    def test_a_failed_run_arms_the_retry_timer_while_a_cutover_journal_exists(self):
+        journal = self.root / "active-transaction.json"
+        calls = []
+        def fake_run(argv, **_kw):
+            calls.append(list(argv))
+            return subprocess.CompletedProcess(argv, 3 if argv[:2] == ["systemctl", "is-active"] else 0, "", "")
+        with mock.patch.object(updater_module.os, "geteuid", return_value=0), mock.patch.object(updater_module.subprocess, "run", side_effect=fake_run):
+            updater_module.arm_cutover_retry_if_journaled(journal)  # no journal
+            self.assertEqual(calls, [])
+            journal.write_text(json.dumps({"deploy_mode": "zero_downtime"}))
+            with mock.patch.object(updater_module.Path, "lstat", return_value=os.stat_result((0o100600, 0, 0, 1, 0, 0, 0, 0, 0, 0))):
+                updater_module.arm_cutover_retry_if_journaled(journal)
+                self.assertEqual(calls, [])
+                journal.write_text(json.dumps({"deploy_mode": "legacy_cutover"}))
+                updater_module.arm_cutover_retry_if_journaled(journal)
+        self.assertEqual(calls[-1][:2], ["systemd-run", "--unit=malibu-station-updater-cutover-forward"])
+
+    def test_forward_completion_starts_a_color_looping_in_auto_restart(self):
+        # At boot the enabled color is refused by the gate (no permit) and
+        # loops in activating/auto-restart: it looks "running" but is not
+        # active, and only the permitted start here brings it up.
+        release = self.cutover_fixture()
+        plan = updater_module.CutoverPlan("blue", False)
+        self.updater.cutover = plan
+        self.updater._start_journal(release, updater_module.SemVer.parse("1.8.26"))
+        self.updater.journal["cutover_handoff_started"] = True
+        self.updater.running_gateway_colors = {"blue"}
+        self.running_units.discard("macprovider-gateway.service")
+        self.updater.start_gateway_color = mock.Mock()
+        self.updater.hand_off_stable_listener = mock.Mock(side_effect=RuntimeError("stop here"))
+        self.updater.verify_compatible_schema = mock.Mock()
+        self.updater.installed_release = mock.Mock(return_value=mock.Mock(is_coherent_with=mock.Mock(return_value=True)))
+        with self.assertRaises(RuntimeError):
+            self.updater.complete_cutover_forward()
+        self.updater.start_gateway_color.assert_called_once_with(mock.ANY, "blue")
+
+    def test_stable_listener_owners_reads_process_names(self):
+        self.cutover_fixture()
+        out = 'LISTEN 0 511 127.0.0.1:9443 0.0.0.0:* users:(("nginx",pid=10,fd=6),("nginx",pid=11,fd=6))\n'
+        self.updater.run_command = lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, out, "")
+        self.assertEqual(self.updater.stable_listener_owners(), ["nginx", "nginx"])
+        self.assertEqual(self.updater._stable_listener_pids, [10, 11])
+        # The name alone is not enough: the listener's executable is checked.
+        self.assertFalse(self.updater.stable_listener_served_by_nginx())
+        self.updater._listener_pids_run_root_owned_nginx = mock.Mock(return_value=True)
+        self.assertTrue(self.updater.stable_listener_served_by_nginx())
+        out = 'LISTEN 0 511 127.0.0.1:9443 0.0.0.0:* users:(("nginx",pid=777",pid=31,fd=6))\n'
+        self.updater.stable_listener_owners()
+        self.assertEqual(self.updater._stable_listener_pids, [777, 31])
+        out = 'LISTEN 0 4096 127.0.0.1:9443 0.0.0.0:* users:(("gateway",pid=7,fd=3))\n'
+        self.assertFalse(self.updater.stable_listener_served_by_nginx())
+        out = ""
+        self.assertFalse(self.updater.stable_listener_bound())
+
+    def test_legacy_unit_shape_keeps_every_line_and_refuses_extra_environment(self):
+        self.cutover_fixture()
+        del self.updater.legacy_unit_shape
+        out = "\n".join(
+            [
+                "User=macprovider",
+                "ExecStart={ path=/x ; argv[]=" + str(self.updater.install_root / "gateway") + " --config /opt/macprovider/gateway.yaml ; ignore_errors=no }",
+                "EnvironmentFiles=/etc/macprovider/extra.env (ignore_errors=no)",
+                "EnvironmentFiles=/etc/macprovider/gateway.env (ignore_errors=yes)",
+                "Environment=",
+                f"FragmentPath={self.updater.legacy_gateway_unit_file}",
+            ]
+        )
+        self.updater.run_command = lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, out + "\n", "")
+        with self.assertRaisesRegex(updater_module.UpdateError, "extra.env"):
+            self.updater.verify_legacy_unit_matches_template()
+        out = out.replace("EnvironmentFiles=/etc/macprovider/extra.env (ignore_errors=no)\n", "").replace("Environment=", "Environment=FOO=1")
+        with self.assertRaisesRegex(updater_module.UpdateError, "sets Environment="):
+            self.updater.verify_legacy_unit_matches_template()
+        out = out.replace("Environment=FOO=1", "Environment=")
+        self.updater.verify_legacy_unit_matches_template()
+
+    def test_gateway_settlement_journal_dir_follows_the_gateway_config(self):
+        config = self.root / "gateway.yaml"
+        config.write_text("storage:\n  db_path: /var/lib/macprovider/gateway.db\n")
+        with mock.patch.object(updater_module, "LEGACY_GATEWAY_CONFIG", str(config)):
+            self.assertEqual(self.updater.gateway_settlement_journal_dir(), Path("/var/lib/macprovider/settlement-journal"))
+            config.write_text("storage:\n  db_path: /var/lib/macprovider/gateway.db\nsettlement:\n  journal_dir: /srv/journal/\n")
+            self.assertEqual(self.updater.gateway_settlement_journal_dir(), Path("/srv/journal"))
+
+    def test_committed_release_keeps_the_schema_fingerprint(self):
+        self.make_bundle(runtime_only=True)
+        release = dataclasses.replace(self.verify(), database_schema_fingerprint="e" * 64)
+        self.updater._start_journal(release, updater_module.SemVer.parse("1.8.26"))
+        restored = self.updater.committed_release(self.updater.journal["release"])
+        self.assertEqual(restored.database_schema_fingerprint, "e" * 64)
+        record = dict(self.updater.journal["release"], database_schema_fingerprint="nope")
+        with self.assertRaisesRegex(updater_module.UpdateError, "schema fingerprint is invalid"):
+            self.updater.committed_release(record)
+
+    def test_legacy_gateway_is_retired_only_after_it_exits(self):
+        self.cutover_fixture()
+        self.updater._write_gateway_color_state("blue")
+        commands = []
+        # Without this updater's handoff marker nothing is retired.
+        self.updater.run_command = lambda argv, **_kw: commands.append(list(argv)) or subprocess.CompletedProcess(argv, 0, "", "")
+        self.updater.legacy_gateway_exited = mock.Mock(return_value=True)
+        self.updater.retire_legacy_gateway()
+        self.assertEqual(commands, [])
+        self.updater.legacy_retirement_pending_path.write_text("1\n")
+        self.updater.run_command = lambda argv, **_kw: commands.append(list(argv)) or subprocess.CompletedProcess(argv, 0, "", "")
+        self.updater.legacy_gateway_exited = mock.Mock(return_value=False)
+        with self.assertRaisesRegex(updater_module.UpdateError, "still draining"):
+            self.updater.retire_legacy_gateway()
+        self.assertEqual(commands, [])
+        self.updater.legacy_gateway_exited.return_value = True
+        self.updater.retire_legacy_gateway()
+        self.assertEqual(commands[0][:5], ["setpriv", "--reuid=macprovider", "--regid=macprovider", "--init-groups", "--"])
+        self.assertEqual(commands[0][-1], str(self.root / "settlement-journal"))
+        self.assertEqual(commands[1:], [["systemctl", "daemon-reload"], ["systemctl", "mask", "macprovider-gateway.service"]])
+        self.assertFalse(self.updater.legacy_gateway_unit_file.exists())
+        self.assertTrue(self.updater.legacy_gateway_unit_file.with_name("macprovider-gateway.service.retired").exists())
+        # Done once: a masked (symlinked) or moved unit file is left alone.
+        commands.clear()
+        self.updater.retire_legacy_gateway()
+        self.assertEqual(commands, [])
+        # A retirement that moved the file but failed to mask finishes it.
+        self.updater.legacy_unit_masked.return_value = False
+        self.updater.legacy_retirement_pending_path.write_text("1\n")
+        self.updater.retire_legacy_gateway()
+        self.assertEqual(commands, [["systemctl", "daemon-reload"], ["systemctl", "mask", "macprovider-gateway.service"]])
+        self.assertFalse(self.updater.legacy_retirement_pending_path.exists())
+
+    def test_retired_marker_writer_writes_the_marker_as_the_journal_owner(self):
+        self.cutover_fixture()
+        commands = []
+
+        def run(argv, **_kw):
+            commands.append(list(argv))
+            # Run the payload without the privilege drop (tests run as the owner).
+            index = argv.index("python3")
+            return subprocess.run(argv[index:], capture_output=True, text=True)
+
+        self.updater.run_command = run
+        self.updater.write_legacy_retired_marker(self.root / "settlement-journal")
+        self.assertRegex((self.root / "settlement-journal" / ".retired").read_text(), r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ\n$")
+        self.assertEqual(stat.S_IMODE((self.root / "settlement-journal" / ".retired").stat().st_mode), 0o600)
+
+    def test_cutover_journal_plan_is_validated(self):
+        good = {"color": "blue", "coordinator_restart": True}
+        self.assertEqual(updater_module.CutoverPlan.from_journal(good), updater_module.CutoverPlan("blue", True))
+        for bad in (None, {**good, "color": "red"}, {**good, "coordinator_restart": 1}, {**good, "extra": 1}):
+            with self.subTest(bad=bad), self.assertRaises(updater_module.UpdateError):
+                updater_module.CutoverPlan.from_journal(bad)
+
+    def test_cutover_flag_requires_plan_or_apply_and_no_snapshot(self):
+        with self.assertRaisesRegex(updater_module.UpdateError, "only valid with --plan or --apply"):
+            updater_module.main(["--reconcile", "--cutover-bluegreen"])
+        with self.assertRaisesRegex(updater_module.UpdateError, "never takes a database snapshot"):
+            updater_module.main(["--apply", "--snapshot", "--cutover-bluegreen"])
+
+    def test_cutover_config_keys(self):
+        config = self.root / "cutover.conf"
+        config.write_text(
+            "PEARL_UPDATER_GATEWAY_LAYOUT=bluegreen\nPEARL_UPDATER_GATEWAY_BLUE_LISTEN=127.0.0.1:21001\n"
+            "PEARL_UPDATER_GATEWAY_GREEN_LISTEN=127.0.0.1:21002\nPEARL_UPDATER_COMPATIBLE_SCHEMA_ZERO_DOWNTIME=0\n"
+            "PEARL_UPDATER_GATEWAY_LEGACY_JOURNAL_DIR=/srv/journal\n"
+        )
+        config.chmod(0o600)
+        loaded = updater_module.load_config(config, trusted_uid=os.geteuid())
+        self.assertFalse(loaded.compatible_schema_zero_downtime)
+        self.assertEqual(loaded.gateway_legacy_journal_dir, Path("/srv/journal"))
+        defaults = updater_module.load_config(self.root / "absent.conf")
+        self.assertFalse(defaults.compatible_schema_zero_downtime)
+        for bad in ("relative/dir", "/srv/../etc", "/"):
+            config.write_text(f"PEARL_UPDATER_GATEWAY_LEGACY_JOURNAL_DIR={bad}\n")
+            with self.subTest(bad=bad), self.assertRaisesRegex(updater_module.UpdateError, "LEGACY_JOURNAL_DIR"):
+                updater_module.load_config(config, trusted_uid=os.geteuid())
+
+    def test_schema_structure_check_on_real_sqlite_constraint_changes(self):
+        def structure(sql: str) -> dict:
+            db = self.root / "real-structure.sqlite"
+            db.unlink(missing_ok=True)
+            subprocess.run(["sqlite3", str(db), sql], check=True)
+            return self.updater.database_schema_structure(db)
+
+        base = (
+            "CREATE TABLE q (\n  id INTEGER PRIMARY KEY,\n  -- a comment, with a comma: a, b\n"
+            "  a INTEGER NOT NULL DEFAULT 0,\n  b INTEGER NOT NULL DEFAULT 0,\n  acct TEXT NOT NULL DEFAULT '',\n"
+            "  kind TEXT NOT NULL DEFAULT '',\n  CHECK(a <= b),\n  UNIQUE(acct, kind)\n);"
+            " CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT);"
+            " INSERT INTO schema_migrations VALUES (19, 'x');"
+        )
+        before = structure(base)
+        # No-space constraints and comments are not columns.
+        self.assertEqual(updater_module.schema_compatibility_violations(before, before), [])
+        cases = {
+            "inline UNIQUE on an old column": (base.replace("a INTEGER NOT NULL DEFAULT 0,", "a INTEGER NOT NULL DEFAULT 0 UNIQUE,"), "new unique key"),
+            "removed table UNIQUE": (base.replace(",\n  UNIQUE(acct, kind)", ""), "unique key (acct,kind) on q was removed"),
+            "COLLATE added": (base.replace("acct TEXT NOT NULL DEFAULT ''", "acct TEXT NOT NULL DEFAULT '' COLLATE NOCASE"), "definition changed beyond its CHECK"),
+            "trigger on a new table writing an old one": (
+                base + " CREATE TABLE z (x); CREATE TRIGGER z_t AFTER INSERT ON z BEGIN DELETE FROM q; END;",
+                "new trigger z_t",
+            ),
+            "DEFAULT removed": (base.replace("b INTEGER NOT NULL DEFAULT 0,", "b INTEGER NOT NULL,"), "lost its default"),
+            "expression index": (base + " CREATE INDEX q_x ON q(json_extract(acct, '$.k'));", "new expression or partial index q_x"),
+            "partial index": (base + " CREATE INDEX q_p ON q(a) WHERE json_extract(acct, '$.k') = 1;", "new expression or partial index q_p"),
+            "JSON operator index": (base + " CREATE INDEX q_j ON q(acct ->> '$.k');", "new expression or partial index q_j"),
+            "function DEFAULT column": (
+                base.replace("  kind TEXT NOT NULL DEFAULT '',", "  kind TEXT NOT NULL DEFAULT '',\n  made INTEGER DEFAULT (abs(-1)),"),
+                "DEFAULT calls a function",
+            ),
+            "generated column": (
+                base.replace("  kind TEXT NOT NULL DEFAULT '',", "  kind TEXT NOT NULL DEFAULT '',\n  g INTEGER AS (a + b) VIRTUAL,"),
+                "is generated",
+            ),
+            "new table referencing an existing one": (
+                base + " CREATE TABLE child (id INTEGER PRIMARY KEY, q_id INTEGER NOT NULL REFERENCES q(id));",
+                "new table child references existing table q",
+            ),
+            "STRICT rebuild": (base.replace("\n);", "\n) STRICT;"), "options changed"),
+            "gate raised": (
+                base + " INSERT INTO schema_migrations VALUES (20, 'x');",
+                "version gate schema_migrations rose from 19 to 20",
+            ),
+        }
+        for name, (sql, expected) in cases.items():
+            with self.subTest(name):
+                violations = updater_module.schema_compatibility_violations(before, structure(sql))
+                self.assertTrue(any(expected in item for item in violations), violations)
+        allowed = {
+            "widened CHECK": base.replace("CHECK(a <= b)", "CHECK(a <= b + 1)"),
+            "new self-checked column": base.replace("kind TEXT NOT NULL DEFAULT '',", "kind TEXT NOT NULL DEFAULT '',\n  r INTEGER NOT NULL DEFAULT 0 CHECK(r >= 0),"),
+            "new column default naming a keyword": base.replace("kind TEXT NOT NULL DEFAULT '',", "kind TEXT NOT NULL DEFAULT '',\n  role TEXT NOT NULL DEFAULT 'primary',"),
+            "new plain index": base + " CREATE INDEX q_a ON q(a);",
+            "new partial index on a literal comparison": base + " CREATE INDEX q_k ON q(acct) WHERE kind = 'active';",
+            "partial index with IN and AND": base + " CREATE INDEX q_i ON q(acct) WHERE kind IN ('a', 'b') AND (a > 0);",
+            "NOCASE index": base + " CREATE INDEX q_n ON q(acct COLLATE NOCASE);",
+            "constant DEFAULT column": base.replace("  kind TEXT NOT NULL DEFAULT '',", "  kind TEXT NOT NULL DEFAULT '',\n  at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,\n  neg INTEGER NOT NULL DEFAULT (-1),"),
+        }
+        for name, sql in allowed.items():
+            with self.subTest(name):
+                self.assertEqual(updater_module.schema_compatibility_violations(before, structure(sql)), [])
 
     def test_reused_component_may_carry_an_earlier_embedded_version(self):
         def reuse(version):
@@ -8342,6 +9372,118 @@ class PearlUpdaterTests(unittest.TestCase):
         self.updater.run_deferred_post_commit()
         self.assertEqual(order.count("check"), 1)
 
+    def _interrupt_fixture(self):
+        release = self.verify()
+        self.updater.verify_buyer_canary_rollout_posture = mock.Mock()
+        self.updater.capture_rollout_state = mock.Mock()
+        self.updater.enter_deadman_maintenance = mock.Mock()
+        self.updater.stop_for_rollout = mock.Mock()
+        self.updater.snapshot = mock.Mock()
+        self.updater.install_release = mock.Mock()
+        self.updater.verify_rollout = mock.Mock()
+        self.updater.persist_success = mock.Mock()
+        self.updater.restore_deadman_monitoring = mock.Mock()
+        self.updater.restore_transaction = mock.Mock()
+        self.updater.restore_previous_services = mock.Mock()
+        return release
+
+    def test_interrupt_before_the_commit_rolls_back_in_process(self):
+        release = self._interrupt_fixture()
+
+        def interrupted(_release):
+            self.updater.rollback_armed = True
+            raise KeyboardInterrupt("signal 15")
+
+        self.updater.install_release = mock.Mock(side_effect=interrupted)
+        before = {signum: signal.getsignal(signum) for signum in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM)}
+        seen = []
+        self.updater.restore_transaction = mock.Mock(
+            side_effect=lambda: seen.append({signum: signal.getsignal(signum) for signum in before})
+        )
+        try:
+            with self.assertRaises(KeyboardInterrupt):
+                self.updater.apply(release, updater_module.SemVer.parse("1.8.26"))
+            self.updater.restore_transaction.assert_called_once()
+            # The rollback ran with every interrupt ignored, then handlers came back.
+            self.assertEqual(seen, [{signum: signal.SIG_IGN for signum in before}])
+            self.assertEqual({signum: signal.getsignal(signum) for signum in before}, before)
+            self.assertFalse(self.updater.journal_path.exists())
+        finally:
+            for signum, handler in before.items():
+                signal.signal(signum, handler)
+
+    def test_failed_monitoring_restore_after_the_commit_never_rolls_back(self):
+        release = self._interrupt_fixture()
+
+        def armed(_release):
+            self.updater.rollback_armed = True
+
+        self.updater.install_release = mock.Mock(side_effect=armed)
+        self.updater.restore_deadman_monitoring = mock.Mock(side_effect=updater_module.UpdateError("monitoring API down"))
+        with self.assertRaisesRegex(updater_module.UpdateError, "monitoring API down"):
+            self.updater.apply(release, updater_module.SemVer.parse("1.8.26"))
+        self.updater.persist_success.assert_called_once()
+        self.updater.restore_transaction.assert_not_called()
+        self.updater.restore_previous_services.assert_not_called()
+        # The journal stays for --reconcile to finish the commit.
+        self.assertTrue(self.updater.journal_path.exists())
+
+    def test_deadman_outage_after_the_commit_alerts_and_finishes_the_commit(self):
+        release = self._interrupt_fixture()
+
+        def armed(_release):
+            self.updater.rollback_armed = True
+            self.updater.deadman_previous_paused = False
+            self.updater.deadman_restore_required = True
+
+        self.updater.install_release = mock.Mock(side_effect=armed)
+        del self.updater.restore_deadman_monitoring
+        self.updater.deadman_request = mock.Mock(side_effect=updater_module.UpdateError("monitoring API down"))
+        self.updater.raise_critical_alert = mock.Mock(return_value=True)
+        self.updater.apply(release, updater_module.SemVer.parse("1.8.26"))
+        self.updater.restore_transaction.assert_not_called()
+        self.assertFalse(self.updater.journal_path.exists())
+        self.assertTrue(self.updater.post_commit_pending)
+        self.assertTrue(self.updater.deadman_restore_pending_path.exists())
+        self.updater.raise_critical_alert.assert_called_once()
+        self.assertEqual(self.updater.raise_critical_alert.call_args.args[0], updater_module.DEADMAN_RESTORE_ALERT)
+        self.assertFalse(self.updater.deadman_alert_undelivered)
+        # Every later run retries; success clears the marker.
+        self.updater.deadman_request = mock.Mock()
+        self.updater.reconcile()
+        self.updater.deadman_request.assert_called_once_with("PATCH", False)
+        self.assertFalse(self.updater.deadman_restore_pending_path.exists())
+
+    def test_undelivered_deadman_alert_is_remembered_for_main(self):
+        self.updater.deadman_previous_paused = False
+        self.updater.deadman_restore_required = True
+        self.updater.deadman_request = mock.Mock(side_effect=updater_module.UpdateError("monitoring API down"))
+        self.updater.raise_critical_alert = mock.Mock(return_value=False)
+        self.updater._start_journal(self.verify(), updater_module.SemVer.parse("1.8.26"))
+        self.updater.restore_deadman_monitoring_after_commit()
+        self.assertTrue(self.updater.deadman_restore_pending_path.exists())
+        self.assertTrue(self.updater.deadman_alert_undelivered)
+
+    def test_cutover_flags_cannot_be_abbreviated(self):
+        for argv in (["--apply", "--cutover"], ["--reconcile", "--abandon"]):
+            with self.subTest(argv=argv), self.assertRaises(SystemExit), mock.patch("sys.stderr"):
+                updater_module.parse_args(argv)
+
+    def test_interrupt_after_the_commit_never_rolls_back(self):
+        release = self._interrupt_fixture()
+        real_clear = self.updater._clear_journal
+
+        def interrupted_clear():
+            real_clear()
+            raise KeyboardInterrupt("signal 1")
+
+        self.updater._clear_journal = mock.Mock(side_effect=interrupted_clear)
+        with self.assertRaises(KeyboardInterrupt):
+            self.updater.apply(release, updater_module.SemVer.parse("1.8.26"))
+        self.updater.persist_success.assert_called_once()
+        self.updater.restore_transaction.assert_not_called()
+        self.updater.restore_previous_services.assert_not_called()
+
     def test_failed_rollback_point_check_alerts_and_never_rolls_back_a_healthy_release(self):
         release = self.verify()
         tx = self.root / "state" / "transactions" / "7-v1.8.27"
@@ -8641,6 +9783,40 @@ class PearlUpdaterTests(unittest.TestCase):
         state = json.loads((self.updater.state_root / "current-release.json").read_text())
         self.assertNotIn("database_schema_fingerprint", state)
         self.assertNotIn("database_schemas", state)
+
+    def test_commit_keeps_a_rolled_back_migration_marker_until_its_candidate_commits(self):
+        release, database = self.database_snapshot_fixture()
+        self.updater.transaction = self.root / "state" / "transactions" / "9-v1.8.27"
+        schemas = self.updater.live_database_schema_digests()
+        path = self.updater.state_root / "current-release.json"
+        self.updater.persist_success(release, updater_module.SemVer.parse("1.8.26"), schemas)
+        state = json.loads(path.read_text())
+        state["database_schema_extended_by"] = "9" * 64
+        path.write_text(json.dumps(state))
+        path.chmod(0o600)
+        # Another release commits: the migration is still on the databases.
+        self.updater.persist_success(release, updater_module.SemVer.parse("1.8.26"), schemas)
+        self.assertEqual(json.loads(path.read_text())["database_schema_extended_by"], "9" * 64)
+        # A release proven compatible from the extending candidate clears it.
+        proven = dataclasses.replace(release, database_schema_compatible_from=("9" * 64,))
+        self.updater.persist_success(proven, updater_module.SemVer.parse("1.8.26"), schemas)
+        self.assertNotIn("database_schema_extended_by", json.loads(path.read_text()))
+        state = json.loads(path.read_text())
+        state["database_schema_extended_by"] = "9" * 64
+        path.write_text(json.dumps(state))
+        path.chmod(0o600)
+        # The extending candidate commits: its schema is its own.
+        own = dataclasses.replace(release, database_schema_fingerprint="9" * 64)
+        self.updater.persist_success(own, updater_module.SemVer.parse("1.8.26"), schemas)
+        self.assertNotIn("database_schema_extended_by", json.loads(path.read_text()))
+        # Any release committed on the full path (rollback point) clears it.
+        state = json.loads(path.read_text())
+        state["database_schema_extended_by"] = "9" * 64
+        path.write_text(json.dumps(state))
+        path.chmod(0o600)
+        self.updater.database_restore = updater_module.DATABASE_RESTORE_ALLOWED
+        self.updater.persist_success(release, updater_module.SemVer.parse("1.8.26"), schemas)
+        self.assertNotIn("database_schema_extended_by", json.loads(path.read_text()))
 
     def test_release_metadata_rejects_an_invalid_schema_fingerprint(self):
         self.make_bundle(runtime_only=True)
@@ -9048,6 +10224,30 @@ class PearlUpdaterTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 1)
         self.assertIn("active Tier-2 enforcement transaction blocks", result.stderr)
+
+    def test_gate_refuses_the_legacy_gateway_once_a_color_owns_the_station(self):
+        gate = SCRIPT.with_name("malibu-station-update-gate")
+        env = {
+            **os.environ,
+            "MACPROVIDER_UPDATER_GATE_TESTING": "1",
+            "PEARL_UPDATER_GATE_JOURNAL": str(self.updater.journal_path),
+            "PEARL_UPDATER_GATE_ENFORCEMENT_JOURNAL": str(self.updater.journal_path.with_name("absent-enforcement.json")),
+            "PEARL_UPDATER_GATE_ROOT": str(self.updater.gate_state_root),
+            "PEARL_UPDATER_GATE_BOOT_ID": str(self.boot_id),
+            "PEARL_UPDATER_GATE_LOCK": str(self.updater.lock_path),
+        }
+        run = lambda unit: subprocess.run([str(gate), unit], text=True, capture_output=True, timeout=10, env=env)
+        self.updater.journal_path.parent.mkdir(parents=True, exist_ok=True)
+        self.assertEqual(run("macprovider-gateway.service").returncode, 0)
+        for marker in ("gateway-color.json", "legacy-gateway-retirement-pending"):
+            path = self.updater.journal_path.parent / marker
+            path.write_text("{}\n")
+            result = run("macprovider-gateway.service")
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("blocks macprovider-gateway.service", result.stderr)
+            # Colors and other units are unaffected outside a transaction.
+            self.assertEqual(run("macprovider-gateway@blue.service").returncode, 0)
+            path.unlink()
 
     def test_start_permit_is_removed_when_directory_sync_fails_after_publish(self):
         release = self.verify()
@@ -9632,15 +10832,13 @@ class PearlUpdaterTests(unittest.TestCase):
         self.assertIn("RefuseManualStop=yes", unit)
         boot = SCRIPT.with_name("malibu-station-updater-reconcile.service").read_text(encoding="utf-8")
         self.assertIn("TimeoutStartSec=infinity", boot)
-        self.assertIn("ConditionPathExists=/var/lib/malibu-station-updater/active-transaction.json", boot)
+        self.assertIn("ConditionPathExists=|/var/lib/malibu-station-updater/active-transaction.json", boot)
+        self.assertIn("ConditionPathExists=|/var/lib/malibu-station-updater/deadman-restore-pending", boot)
         self.assertIn("ExecStart=/usr/local/sbin/malibu-station-update --reconcile", boot)
-        self.assertIn(
-            "Before=macprovider-coordinator.service macprovider-gateway.service macprovider-gateway@blue.service macprovider-gateway@green.service "
-            "canary-buyer.service canary-buyer.timer macprovider-archive-rotate.service "
-            "macprovider-archive-rotate.timer stats-billing-mirror.service "
-            "stats-billing-mirror.timer malibu-station-updater.service",
-            boot,
-        )
+        # Not ordered before the units it starts (that deadlocks at boot);
+        # the transaction gate holds them back instead.
+        before = [line for line in boot.splitlines() if line.startswith("Before=")]
+        self.assertEqual(before, ["Before=malibu-station-updater.service"])
         self.assertIn("WantedBy=multi-user.target", boot)
         enforcement_boot = SCRIPT.with_name(
             "macprovider-tier2-enforcement-reconcile.service"
@@ -9726,6 +10924,16 @@ class PearlUpdaterTests(unittest.TestCase):
         for bundle_path in bundle:
             self.assertTrue((prefix / "usr/local/share/macprovider" / bundle_path).is_file(), bundle_path)
         self.assertTrue((prefix / "usr/local/share/macprovider/catalog-canary-proof.py").is_file())
+        # The cutover's template unit and loopback listener come from the
+        # reviewed repository, never from a release download.
+        for name, source in (
+            ("macprovider-gateway@.service", "gateway/dist/macprovider-gateway@.service"),
+            ("nginx-gateway-bluegreen.conf", "gateway/dist/nginx-gateway-bluegreen.conf"),
+        ):
+            self.assertEqual(
+                (prefix / "usr/local/share/malibu-station" / name).read_bytes(),
+                (REPO_ROOT / source).read_bytes(),
+            )
         self.assertEqual(
             (prefix / "usr/local/share/macprovider/scripts/coordinator_config_guard.py").read_bytes(),
             CONFIG_GUARD.read_bytes(),

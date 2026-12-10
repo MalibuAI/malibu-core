@@ -30,6 +30,8 @@ GATED_UNITS = {
     "stats-billing-mirror.service",
 }
 TEST_GATED_UNIT = "macprovider-pearl-gate-test.service"
+LEGACY_GATEWAY_UNIT = "macprovider-gateway.service"
+LEGACY_BLOCKING_MARKERS = ("gateway-color.json", "legacy-gateway-retirement-pending")
 
 
 class GateError(RuntimeError):
@@ -194,6 +196,14 @@ def main(argv: list[str]) -> int:
     ):
         raise GateError("transaction gate path overrides are test-only")
     uid = os.geteuid() if testing else 0
+    if argv[0] == LEGACY_GATEWAY_UNIT:
+        # Once a blue/green cutover has handed off (or committed), the
+        # pre-ownership legacy gateway must never start beside a color: its
+        # startup sweep would expire the color's in-flight reservations.
+        # Abandon removes both markers before it restarts it.
+        for marker in LEGACY_BLOCKING_MARKERS:
+            if path_entry(journal.parent / marker) is not None:
+                raise GateError(f"blue/green layout ({marker}) blocks {LEGACY_GATEWAY_UNIT}")
     if path_entry(enforcement_journal) is not None:
         trusted_directory(enforcement_journal.parent, uid)
         enforcement = trusted_json(enforcement_journal, uid)

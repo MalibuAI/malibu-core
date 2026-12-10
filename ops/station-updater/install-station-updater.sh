@@ -67,6 +67,10 @@ install -o "$INSTALL_OWNER" -g "$INSTALL_ROOT_GROUP" -m 0755 "$HERE/macprovider-
 install -o "$INSTALL_OWNER" -g "$INSTALL_ROOT_GROUP" -m 0755 "$HERE/malibu-station-update-gate" "$INSTALL_PREFIX/usr/local/sbin/malibu-station-update-gate"
 install -o "$INSTALL_OWNER" -g "$INSTALL_ROOT_GROUP" -m 0755 "$HERE/malibu-station-updater-alert" "$INSTALL_PREFIX/usr/local/sbin/malibu-station-updater-alert"
 install -o "$INSTALL_OWNER" -g "$INSTALL_ROOT_GROUP" -m 0644 "$HERE/release-signing-public.pem" "$INSTALL_PREFIX/usr/local/share/malibu-station/release-signing-public.pem"
+# The blue/green cutover installs these from the reviewed repository, never
+# from a release download (malibu-station-update --cutover-bluegreen).
+install -o "$INSTALL_OWNER" -g "$INSTALL_ROOT_GROUP" -m 0644 "$HERE/../../gateway/dist/macprovider-gateway@.service" "$INSTALL_PREFIX/usr/local/share/malibu-station/macprovider-gateway@.service"
+install -o "$INSTALL_OWNER" -g "$INSTALL_ROOT_GROUP" -m 0644 "$HERE/../../gateway/dist/nginx-gateway-bluegreen.conf" "$INSTALL_PREFIX/usr/local/share/malibu-station/nginx-gateway-bluegreen.conf"
 # #1688: ship exactly the catalog verifier bundle deploy-station-vps.sh ships.
 bundle_seen=" "
 while IFS= read -r bundle_path || [ -n "$bundle_path" ]; do

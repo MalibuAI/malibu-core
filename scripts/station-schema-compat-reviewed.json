@@ -1,0 +1,602 @@
+[
+  {
+    "table": "routed_holds",
+    "kind": "constraints",
+    "review_sha256": "50b8a65fab5b74d57f968c62a51646aece6e01ab75e9ef20efc46e8bb90f99b4",
+    "reason": "New column prompt_cache_hit_rate_per_mtok is NOT NULL DEFAULT 0 CHECK(>= 0); the old only INSERT lists its columns without it (gets 0, passes) and the old only UPDATE sets status/closed_at"
+  },
+  {
+    "table": "routed_holds",
+    "kind": "constraints",
+    "review_sha256": "aec13dd99e7354b773411af92d6e046d276f60c6f18d8941126fb07cdbec9d78",
+    "reason": "Column-exists-guarded ADD COLUMN prompt_cache_hit_rate_per_mtok NOT NULL DEFAULT 0 CHECK(>= 0); old rows and old inserts (named columns, column omitted) take the default 0, which the CHECK accepts"
+  },
+  {
+    "table": "routed_billing_charges",
+    "kind": "constraints",
+    "review_sha256": "c51a4058388f1281f720aa645a7a8c383b2fe9942787f1d54b6324f16028ed15",
+    "reason": "CHECK(cached_prompt_tokens = 0) widens to 0 <= cached_prompt_tokens <= prompt_tokens, which every old row and old insert (cached 0, prompt_tokens >= 0) satisfies; new prompt_cache_hit_rate_per_mtok is NOT NULL DEFAULT 0 CHECK(>= 0) and old inserts list columns explicitly without it"
+  },
+  {
+    "table": "routed_billing_charges",
+    "kind": "rebuild",
+    "review_sha256": "6383149771fa03178edb2c2c049906cda44c18e1854eb4a7742e3eea5599c42b",
+    "reason": "Rebuild keeps and copies every column, widens the cached_prompt_tokens CHECK, adds prompt_cache_hit_rate_per_mtok NOT NULL DEFAULT 0 CHECK(>= 0) (the copy fills historical rows with their prompt rate, which billing treats like 0: no cache discount), and recreates every SQLite index and trigger on routed_billing_charges identically"
+  },
+  {
+    "table": null,
+    "kind": "unanalyzable",
+    "review_sha256": "7f81cf3aabe8fcd15d827f57359b0907b31cd2fe6fc5493890f143d4fec8636a",
+    "reason": "ensureQuotaReservationStaleHeldStatus changed only by a comment; its DROP TABLE quota_reservations_legacy is the v7 stale_held rebuild, which returns early when sqlite_master's quota_reservations SQL already contains stale_held, as every v1.8.336 database's does"
+  },
+  {
+    "table": "quota_reservations",
+    "kind": "data_migration",
+    "review_sha256": "f278c3b74029e6b6069816dcaf86ddced00170e600efaedfcc6bec61473dfefb",
+    "reason": "Call site ReleaseInstanceReservations (instance_ownership.go), called only by the gateway's dead-peer sweeper while it holds the peer's exclusive instance lock: the reaper's own active->expired transition, limited to that dead owner_instance, excluding settlement-held and wallet-session rows; it writes only states old binaries already write and read"
+  },
+  {
+    "table": "concurrency_reservations",
+    "kind": "data_migration",
+    "review_sha256": "29132c20ab773a4de31dd8a84b20eaddc60c92dea0667c1fec29f27c49570d4b",
+    "reason": "Call site ReleaseInstanceReservations (instance_ownership.go), called only by the gateway's dead-peer sweeper while it holds the peer's exclusive instance lock: the reaper's own active->expired transition, limited to that dead owner_instance; it writes only states old binaries already write and read"
+  },
+  {
+    "table": "api_keys",
+    "kind": "data_migration",
+    "review_sha256": "2fe83d1e1f3d51ab5bede8e037bb11bcc4e1e50cdbb935c25d1cc7fa37cb7565",
+    "reason": "Call site RotateAPIKey (store.go), reached only from the OAuth key-rotation request handler: v1.8.336's revoke UPDATE plus AND status = 'active', so it revokes a subset of the rows the old statement did, with the same status/revoked_at values"
+  },
+  {
+    "table": "quota_reservations",
+    "kind": "data_migration",
+    "review_sha256": "a30ea918b6cedef05f5ff95a6e84a7e627e7beaf240556b44d31b95674b23c4d",
+    "reason": "Call site ReleaseOrphanedReservations (store.go), the gateway startup sweep called once from main: v1.8.336's sweep UPDATE plus AND owner_instance = <own instance>, so it expires a subset of the rows the old sweep did, with the same values"
+  },
+  {
+    "table": "concurrency_reservations",
+    "kind": "data_migration",
+    "review_sha256": "217b065a06141934cb3523815847a0586a0a616bf3d4a1707f7640a9c0fec16c",
+    "reason": "Call site ReleaseOrphanedReservations (store.go), the gateway startup sweep called once from main: v1.8.336's sweep UPDATE plus AND owner_instance = <own instance>, so it expires a subset of the rows the old sweep did, with the same values"
+  },
+  {
+    "table": "allowance_refresh_runs",
+    "kind": "reused",
+    "review_sha256": "4d424865afd73b6d14ec4850dccb11c06399ec5c2c5d2ea97664639a1fdc0fc1",
+    "reason": "ensureAllowanceTables (coordinator allowance.go) executes allowanceSchema unconditionally first in v1.8.336 and this release; this release only adds the ensureBalanceAlertTables call. The trigger is byte-identical to v1.8.336 and uses IF NOT EXISTS, so on a v1.8.336 database (which already has it) it is a no-op"
+  },
+  {
+    "table": "allowance_refresh_runs",
+    "kind": "reused",
+    "review_sha256": "3fd7e1e9adf7b803fc80eb86bc5857cfdaa7dc581fa4b612a0088beb477d35f3",
+    "reason": "ensureAllowanceTables (coordinator allowance.go) executes allowanceSchema unconditionally first in v1.8.336 and this release; this release only adds the ensureBalanceAlertTables call. The trigger is byte-identical to v1.8.336 and uses IF NOT EXISTS, so on a v1.8.336 database (which already has it) it is a no-op"
+  },
+  {
+    "table": "allowance_grants",
+    "kind": "reused",
+    "review_sha256": "c209c5e63838054d3771aec080991687c7208ddca2b76b56f59528ac4436bfa2",
+    "reason": "ensureAllowanceTables (coordinator allowance.go) executes allowanceSchema unconditionally first in v1.8.336 and this release; this release only adds the ensureBalanceAlertTables call. The trigger is byte-identical to v1.8.336 and uses IF NOT EXISTS, so on a v1.8.336 database (which already has it) it is a no-op"
+  },
+  {
+    "table": "allowance_grants",
+    "kind": "reused",
+    "review_sha256": "4849e1bbd5162303e38e59554deca4344f1cf52140524aa4839a5896769ef2ce",
+    "reason": "ensureAllowanceTables (coordinator allowance.go) executes allowanceSchema unconditionally first in v1.8.336 and this release; this release only adds the ensureBalanceAlertTables call. The trigger is byte-identical to v1.8.336 and uses IF NOT EXISTS, so on a v1.8.336 database (which already has it) it is a no-op"
+  },
+  {
+    "table": "routed_billing_charges",
+    "kind": "reused",
+    "review_sha256": "e7882b3950792f3d648a4365fb7f98ff418ab1585790e07e8f59f7d5394a1f50",
+    "reason": "ensureRoutedBillingTables (coordinator routed_billing.go) executes routedBillingSchema unconditionally first in v1.8.336 and this release; this release only makes the guarded ADD COLUMN list column-keyed, adds the prompt_cache_hit_rate_per_mtok entry and calls migrateRoutedBillingChargesCacheSchema. The trigger is byte-identical to v1.8.336 and uses IF NOT EXISTS, so on a v1.8.336 database (which already has it) it is a no-op"
+  },
+  {
+    "table": "routed_billing_charges",
+    "kind": "reused",
+    "review_sha256": "b0972dc2cd5b944f322ccb8d3c5155d43c9076adf711b25bfcd655c7bb50f744",
+    "reason": "ensureRoutedBillingTables (coordinator routed_billing.go) executes routedBillingSchema unconditionally first in v1.8.336 and this release; this release only makes the guarded ADD COLUMN list column-keyed, adds the prompt_cache_hit_rate_per_mtok entry and calls migrateRoutedBillingChargesCacheSchema. The trigger is byte-identical to v1.8.336 and uses IF NOT EXISTS, so on a v1.8.336 database (which already has it) it is a no-op"
+  },
+  {
+    "table": "relay_blind_replays",
+    "kind": "reused",
+    "review_sha256": "bcb22303051f9ffaf8f4fc47ac88d3f813bf39df2551c18173ae761980e77300",
+    "reason": "Store.Migrate (gateway store.go) executes relayBlindReplayDDL unconditionally in v1.8.336 and this release; this release changed Migrate only by appending the ensureReservationOwnerInstanceColumns call. The statement from relayBlindReplayDDL (migrate.go) is byte-identical to v1.8.336 and uses IF NOT EXISTS, so on a v1.8.336 database (which already has it) it is a no-op"
+  },
+  {
+    "table": "relay_blind_replays",
+    "kind": "reused",
+    "review_sha256": "1b04aa3fe3bf9fab829d7050dab071e3b2490895f3fd8320e0dc55c80f4fb421",
+    "reason": "Store.Migrate (gateway store.go) executes relayBlindReplayDDL unconditionally in v1.8.336 and this release; this release changed Migrate only by appending the ensureReservationOwnerInstanceColumns call. The statement from relayBlindReplayDDL (migrate.go) is byte-identical to v1.8.336 and uses IF NOT EXISTS, so on a v1.8.336 database (which already has it) it is a no-op"
+  },
+  {
+    "table": "relay_blind_replays",
+    "kind": "reused",
+    "review_sha256": "67ef6619667202d2346ff0239565f1fa929d54f20f556ff1518f88c7e16dcea2",
+    "reason": "Store.Migrate (gateway store.go) executes relayBlindReplayDDL unconditionally in v1.8.336 and this release; this release changed Migrate only by appending the ensureReservationOwnerInstanceColumns call. The statement from relayBlindReplayDDL (migrate.go) is byte-identical to v1.8.336 and uses IF NOT EXISTS, so on a v1.8.336 database (which already has it) it is a no-op"
+  },
+  {
+    "table": "demo_usage_events",
+    "kind": "reused",
+    "review_sha256": "2016c0166800d50bf491e3eb0d5e0cb0bcbadf1f37775178436271ccc9d63a3f",
+    "reason": "Store.Migrate (gateway store.go) executes demoUsageEventsAuxiliaryDDL unconditionally in v1.8.336 and this release; this release changed Migrate only by appending the ensureReservationOwnerInstanceColumns call. The statement from demoUsageEventsAuxiliaryDDL (migrate.go) is byte-identical to v1.8.336 and uses IF NOT EXISTS, so on a v1.8.336 database (which already has it) it is a no-op"
+  },
+  {
+    "table": "demo_usage_events",
+    "kind": "reused",
+    "review_sha256": "5c9798cb3395ee6e06f65412167a8ca29aa22db94284e14a47773d1b94b8b690",
+    "reason": "Store.Migrate (gateway store.go) executes demoUsageEventsAuxiliaryDDL unconditionally in v1.8.336 and this release; this release changed Migrate only by appending the ensureReservationOwnerInstanceColumns call. The statement from demoUsageEventsAuxiliaryDDL (migrate.go) is byte-identical to v1.8.336 and uses IF NOT EXISTS, so on a v1.8.336 database (which already has it) it is a no-op"
+  },
+  {
+    "table": "usage_events",
+    "kind": "reused",
+    "review_sha256": "9cc1b6d29b53f3e45b5bafbe33ddeee25ad30b93c799f26f205d850384ee5063",
+    "reason": "Store.Migrate (gateway store.go) executes usageEventsAuxiliaryDDL unconditionally in v1.8.336 and this release; this release changed Migrate only by appending the ensureReservationOwnerInstanceColumns call. The statement from usageEventsAuxiliaryDDL (migrate.go) is byte-identical to v1.8.336 and uses IF NOT EXISTS, so on a v1.8.336 database (which already has it) it is a no-op"
+  },
+  {
+    "table": "usage_events",
+    "kind": "reused",
+    "review_sha256": "fdb3c745a564f505a67b5a9d508fe4643b5568af5b87d63da34eb30179686fb6",
+    "reason": "Store.Migrate (gateway store.go) executes usageEventsAuxiliaryDDL unconditionally in v1.8.336 and this release; this release changed Migrate only by appending the ensureReservationOwnerInstanceColumns call. The statement from usageEventsAuxiliaryDDL (migrate.go) is byte-identical to v1.8.336 and uses IF NOT EXISTS, so on a v1.8.336 database (which already has it) it is a no-op"
+  },
+  {
+    "table": "demand_events",
+    "kind": "reused",
+    "review_sha256": "37eae0664db0b302b759f19c481cece023c5808991b9cc3a58928fe5901b8988",
+    "reason": "demandEventsUpdateTriggerDDL is concatenated into demandEventsDDL, which Store.Migrate executes unconditionally in v1.8.336 and this release; this release changed Migrate only by appending the ensureReservationOwnerInstanceColumns call. The trigger is byte-identical to v1.8.336 and uses IF NOT EXISTS, so on a v1.8.336 database (which already has it) it is a no-op"
+  },
+  {
+    "table": "swarm_usage_events",
+    "kind": "reused",
+    "review_sha256": "f5b1f694fcc1e0dc61b1d114c6aa093243589084846da6fb1ba654fa018d9cf9",
+    "reason": "Store.Migrate (gateway store.go) executes schemaSQL unconditionally in v1.8.336 and this release; this release changed Migrate only by appending the ensureReservationOwnerInstanceColumns call. The statement from schemaSQL (migrate.go) is byte-identical to v1.8.336 and uses IF NOT EXISTS, so on a v1.8.336 database (which already has it) it is a no-op"
+  },
+  {
+    "table": "feedback_events",
+    "kind": "reused",
+    "review_sha256": "b0c34f4a785cb849e1f3e2f31a8c112a28017e5ec885ea962b4d44d11cd78309",
+    "reason": "Store.Migrate (gateway store.go) executes schemaSQL unconditionally in v1.8.336 and this release; this release changed Migrate only by appending the ensureReservationOwnerInstanceColumns call. The statement from schemaSQL (migrate.go) is byte-identical to v1.8.336 and uses IF NOT EXISTS, so on a v1.8.336 database (which already has it) it is a no-op"
+  },
+  {
+    "table": "feedback_events",
+    "kind": "reused",
+    "review_sha256": "944714682937dd6e68973c5c7cae88118664241dac13d31d026a148813d4a9e9",
+    "reason": "Store.Migrate (gateway store.go) executes schemaSQL unconditionally in v1.8.336 and this release; this release changed Migrate only by appending the ensureReservationOwnerInstanceColumns call. The statement from schemaSQL (migrate.go) is byte-identical to v1.8.336 and uses IF NOT EXISTS, so on a v1.8.336 database (which already has it) it is a no-op"
+  },
+  {
+    "table": "audit_events",
+    "kind": "reused",
+    "review_sha256": "9f835d82d972e6d6052bc3c5b46d345bc84f6b818a452bb1ad36236ffb9bf90b",
+    "reason": "Store.Migrate (gateway store.go) executes schemaSQL unconditionally in v1.8.336 and this release; this release changed Migrate only by appending the ensureReservationOwnerInstanceColumns call. The statement from schemaSQL (migrate.go) is byte-identical to v1.8.336 and uses IF NOT EXISTS, so on a v1.8.336 database (which already has it) it is a no-op"
+  },
+  {
+    "table": "audit_events",
+    "kind": "reused",
+    "review_sha256": "e62468cb39ac0fe557a914704d94ab82246ee2bd801ed54ff5275c79f156de15",
+    "reason": "Store.Migrate (gateway store.go) executes schemaSQL unconditionally in v1.8.336 and this release; this release changed Migrate only by appending the ensureReservationOwnerInstanceColumns call. The statement from schemaSQL (migrate.go) is byte-identical to v1.8.336 and uses IF NOT EXISTS, so on a v1.8.336 database (which already has it) it is a no-op"
+  },
+  {
+    "table": "api_key_events",
+    "kind": "reused",
+    "review_sha256": "e1111fd0e8c1729e2fd30c4a561429fadf14b5a2e41302cef2bd367682913887",
+    "reason": "Store.Migrate (gateway store.go) executes schemaSQL unconditionally in v1.8.336 and this release; this release changed Migrate only by appending the ensureReservationOwnerInstanceColumns call. The statement from schemaSQL (migrate.go) is byte-identical to v1.8.336 and uses IF NOT EXISTS, so on a v1.8.336 database (which already has it) it is a no-op"
+  },
+  {
+    "table": "api_key_events",
+    "kind": "reused",
+    "review_sha256": "418ef207466b11a7881ff1ad1e21afb6116f97bad174a997f2c33e184344a11a",
+    "reason": "Store.Migrate (gateway store.go) executes schemaSQL unconditionally in v1.8.336 and this release; this release changed Migrate only by appending the ensureReservationOwnerInstanceColumns call. The statement from schemaSQL (migrate.go) is byte-identical to v1.8.336 and uses IF NOT EXISTS, so on a v1.8.336 database (which already has it) it is a no-op"
+  },
+  {
+    "table": "capacity_signal_events",
+    "kind": "reused",
+    "review_sha256": "110b9320e44f00bf55c26247fca5e426f64acc1610e13d6b2748a2abe8d2b918",
+    "reason": "Store.Migrate (gateway store.go) executes schemaSQL unconditionally in v1.8.336 and this release; this release changed Migrate only by appending the ensureReservationOwnerInstanceColumns call. The statement from schemaSQL (migrate.go) is byte-identical to v1.8.336 and uses IF NOT EXISTS, so on a v1.8.336 database (which already has it) it is a no-op"
+  },
+  {
+    "table": "capacity_signal_events",
+    "kind": "reused",
+    "review_sha256": "b447c1570ac315f5a5bff1d5fa82e9308113adfa205bd7ba5c34121bd5097760",
+    "reason": "Store.Migrate (gateway store.go) executes schemaSQL unconditionally in v1.8.336 and this release; this release changed Migrate only by appending the ensureReservationOwnerInstanceColumns call. The statement from schemaSQL (migrate.go) is byte-identical to v1.8.336 and uses IF NOT EXISTS, so on a v1.8.336 database (which already has it) it is a no-op"
+  },
+  {
+    "table": "signup_events",
+    "kind": "reused",
+    "review_sha256": "fa2ed6201b413e36d7fc3fc408e818647d71896376f85e860bc41ead7dd5f973",
+    "reason": "Store.Migrate (gateway store.go) executes schemaSQL unconditionally in v1.8.336 and this release; this release changed Migrate only by appending the ensureReservationOwnerInstanceColumns call. The statement from schemaSQL (migrate.go) is byte-identical to v1.8.336 and uses IF NOT EXISTS, so on a v1.8.336 database (which already has it) it is a no-op"
+  },
+  {
+    "table": "signup_events",
+    "kind": "reused",
+    "review_sha256": "a6ce78c828b6bd2192e33ab5b2ca16bbca46057138b1c720943ac2746ff2a38f",
+    "reason": "Store.Migrate (gateway store.go) executes schemaSQL unconditionally in v1.8.336 and this release; this release changed Migrate only by appending the ensureReservationOwnerInstanceColumns call. The statement from schemaSQL (migrate.go) is byte-identical to v1.8.336 and uses IF NOT EXISTS, so on a v1.8.336 database (which already has it) it is a no-op"
+  },
+  {
+    "table": "demo_session_events",
+    "kind": "reused",
+    "review_sha256": "f233cf3f7cfa58a8fac81f33a80ab1159698fcdc7c9069c45160dcb6d8c7c665",
+    "reason": "Store.Migrate (gateway store.go) executes schemaSQL unconditionally in v1.8.336 and this release; this release changed Migrate only by appending the ensureReservationOwnerInstanceColumns call. The statement from schemaSQL (migrate.go) is byte-identical to v1.8.336 and uses IF NOT EXISTS, so on a v1.8.336 database (which already has it) it is a no-op"
+  },
+  {
+    "table": "demo_session_events",
+    "kind": "reused",
+    "review_sha256": "99933d722c120cd1e8176c6b52fd1021037bcaceac2d4c5a66352e4ec2f4f082",
+    "reason": "Store.Migrate (gateway store.go) executes schemaSQL unconditionally in v1.8.336 and this release; this release changed Migrate only by appending the ensureReservationOwnerInstanceColumns call. The statement from schemaSQL (migrate.go) is byte-identical to v1.8.336 and uses IF NOT EXISTS, so on a v1.8.336 database (which already has it) it is a no-op"
+  },
+  {
+    "table": "concurrency_reservations",
+    "kind": "reused",
+    "review_sha256": "98a7d582283ccee5a9c5913f0a11e0b3c77ff8c0206014df9b1b7ff99a9cdcc0",
+    "reason": "Store.Migrate (gateway store.go) executes schemaSQL unconditionally in v1.8.336 and this release; this release changed Migrate only by appending the ensureReservationOwnerInstanceColumns call. The statement from schemaSQL (migrate.go) is byte-identical to v1.8.336 and uses IF NOT EXISTS, so on a v1.8.336 database (which already has it) it is a no-op"
+  },
+  {
+    "table": "quota_reservations",
+    "kind": "reused",
+    "review_sha256": "b66104b6ccb58d24dffd3de4ca768578f953746b1cff2070dea4958f06c8869f",
+    "reason": "ensureQuotaReservationStaleHeldStatus (gateway store.go) changed only by a comment; the statement is part of the v7 stale_held rebuild, which returns early when the quota_reservations SQL in sqlite_master already contains stale_held, as every v1.8.336 database's does"
+  },
+  {
+    "table": "quota_reservations_legacy",
+    "kind": "reused",
+    "review_sha256": "c13b5cdbfd8c3ff241e01c52d98edf436a5b75b144de4422ca3dd8294515bfaa",
+    "reason": "ensureQuotaReservationStaleHeldStatus (gateway store.go) changed only by a comment; the statement is part of the v7 stale_held rebuild, which returns early when the quota_reservations SQL in sqlite_master already contains stale_held, as every v1.8.336 database's does"
+  },
+  {
+    "table": "routed_holds",
+    "kind": "data_migration",
+    "review_sha256": "e0a02d005fc1c47824e033c082ac4a65b5faf020e18a540a8f43f5d8aa92556e",
+    "reason": "CloseRoutedHold (coordinator routed_billing.go, request path): this UPDATE that closes the hold is byte-identical to v1.8.336 in the same function; this release only changes how the charge INSERT computes and stores cached-prompt fields"
+  },
+  {
+    "table": "quota_reservations",
+    "kind": "data_migration",
+    "review_sha256": "6b3c17d26dfe943522004c01ab68dbab354cf06dd8f5e85ef093726e5bf41211",
+    "reason": "ensureQuotaReservationStaleHeldStatus (gateway store.go) changed only by a comment; the statement is part of the v7 stale_held rebuild, which returns early when the quota_reservations SQL in sqlite_master already contains stale_held, as every v1.8.336 database's does"
+  },
+  {
+    "table": "concurrency_reservations",
+    "kind": "data_migration",
+    "review_sha256": "37d154a4c1928bdff813d2d132239ddebf41226223c18f2794834b75220cbad8",
+    "reason": "AcquireConcurrency (gateway store.go, request path): this UPDATE expiring the caller's stale active row is byte-identical to v1.8.336 in the same function; this release only adds owner_instance to the following INSERT"
+  },
+  {
+    "table": "wallet_session_replays",
+    "kind": "data_migration",
+    "review_sha256": "fb581fe3877ce35a4222fa62c12d1a917f86544bee471cfe187330db4b152988",
+    "reason": "AdmitWalletSessionInference (gateway store.go, request path): this wallet_session_replays UPDATE is byte-identical to v1.8.336 in the same function; this release only adds owner_instance to the reservation INSERT"
+  },
+  {
+    "table": "plan_idempotency_keys",
+    "kind": "reused",
+    "review_sha256": "8ceec92e21a13c36335c083982f9eb50ca7efe191a4948d3db586805a7d177cd",
+    "reason": "ensurePlanTables (plans.go) is byte-identical to v1.8.336 with the same callers; its caller coordinator ensureAllowanceTables changed only by adding the ensureBalanceAlertTables call, and it still calls ensurePlanTables at the same point with no new or removed guard"
+  },
+  {
+    "table": "quota_reservations",
+    "kind": "reused",
+    "review_sha256": "29dae9baa3b3249bda119048f8e8de0c9ebe5499383b1545a882e98695700c6f",
+    "reason": "ensureQuotaReservationFundingSource (allowance_funding.go) is byte-identical to v1.8.336 with the same callers; its caller gateway Store.Migrate changed only by appending the ensureReservationOwnerInstanceColumns call after the existing steps, and it still calls ensureQuotaReservationFundingSource at the same point with no new or removed guard"
+  },
+  {
+    "table": "allowance_active_days",
+    "kind": "reused",
+    "review_sha256": "66b515d37f47e532ee6187ec778b2c6d187e712e9121f52d9acdd5ccf61672c2",
+    "reason": "ensureQuotaReservationFundingSource (allowance_funding.go) is byte-identical to v1.8.336 with the same callers; its caller gateway Store.Migrate changed only by appending the ensureReservationOwnerInstanceColumns call after the existing steps, and it still calls ensureQuotaReservationFundingSource at the same point with no new or removed guard"
+  },
+  {
+    "table": "quota_reservations",
+    "kind": "reused",
+    "review_sha256": "e832b97fa5091c742f1ae8ced714b650c7048d5fcc3934f06f898a320d1fa7e8",
+    "reason": "ensureRelayBlindSettlementDispatchColumns (relay_blind_settlement_dispatch.go) is byte-identical to v1.8.336 with the same callers; its caller gateway Store.Migrate changed only by appending the ensureReservationOwnerInstanceColumns call after the existing steps, and it still calls ensureRelayBlindSettlementDispatchColumns at the same point with no new or removed guard"
+  },
+  {
+    "table": "demand_events",
+    "kind": "reused",
+    "review_sha256": "21def24633cc9e7742f87f1fdb5fc9b103d7a3e52726cffc16bf2ecb960c04b6",
+    "reason": "ensureDemandEventsObservationColumns (store.go) is byte-identical to v1.8.336 with the same callers; its caller gateway Store.Migrate changed only by appending the ensureReservationOwnerInstanceColumns call after the existing steps, and it still calls ensureDemandEventsObservationColumns at the same point with no new or removed guard"
+  },
+  {
+    "table": "demand_events",
+    "kind": "reused",
+    "review_sha256": "46032564f690b49ddd79408f03d11013cefcc600cc91f78b37a91d1d1a5e1689",
+    "reason": "ensureDemandEventsServingTelemetryColumns (store.go) is byte-identical to v1.8.336 with the same callers; its caller gateway Store.Migrate changed only by appending the ensureReservationOwnerInstanceColumns call after the existing steps, and it still calls ensureDemandEventsServingTelemetryColumns at the same point with no new or removed guard"
+  },
+  {
+    "table": null,
+    "kind": "reused",
+    "review_sha256": "9b238e942e880f134bb633a85544ac33de1aa1f5427900565645594485a5f02f",
+    "reason": "ensureDemandEventsPrivacyBuckets (store.go) is byte-identical to v1.8.336 with the same callers; its caller gateway Store.Migrate changed only by appending the ensureReservationOwnerInstanceColumns call after the existing steps, and it still calls ensureDemandEventsPrivacyBuckets at the same point with no new or removed guard"
+  },
+  {
+    "table": "usage_events",
+    "kind": "reused",
+    "review_sha256": "51fd472183aecb4629e78331631640a079f68c566e9b6c4a22deaab874751c40",
+    "reason": "ensureUsageEventsPoolOperatorAttestedSource (store.go) is byte-identical to v1.8.336 with the same callers; its caller gateway Store.Migrate changed only by appending the ensureReservationOwnerInstanceColumns call after the existing steps, and it still calls ensureUsageEventsPoolOperatorAttestedSource at the same point with no new or removed guard"
+  },
+  {
+    "table": "usage_events_legacy",
+    "kind": "reused",
+    "review_sha256": "49a97633862e64841f387d04c78c015d8892c056506981c4b76347fd7b4939b7",
+    "reason": "ensureUsageEventsPoolOperatorAttestedSource (store.go) is byte-identical to v1.8.336 with the same callers; its caller gateway Store.Migrate changed only by appending the ensureReservationOwnerInstanceColumns call after the existing steps, and it still calls ensureUsageEventsPoolOperatorAttestedSource at the same point with no new or removed guard"
+  },
+  {
+    "table": "__go_expr__",
+    "kind": "reused",
+    "review_sha256": "b4cce0df3a1a6c342cd39fb24daaed0e5f7f696d4b224186fbb1e1895f0d6ed3",
+    "reason": "ensureRelayBlindAccountingColumns (store.go) is byte-identical to v1.8.336 with the same callers; its caller gateway Store.Migrate changed only by appending the ensureReservationOwnerInstanceColumns call after the existing steps, and it still calls ensureRelayBlindAccountingColumns at the same point with no new or removed guard"
+  },
+  {
+    "table": "quota_reservations",
+    "kind": "reused",
+    "review_sha256": "89b41b099b9888dc24cda1f5105475eeb6bcfed909d84735a0ab1abfd2611f81",
+    "reason": "ensureSettlementReconcileBacklogColumns (store.go) is byte-identical to v1.8.336 with the same callers; its caller gateway Store.Migrate changed only by appending the ensureReservationOwnerInstanceColumns call after the existing steps, and it still calls ensureSettlementReconcileBacklogColumns at the same point with no new or removed guard"
+  },
+  {
+    "table": "settlement_reconcile_attempts",
+    "kind": "reused",
+    "review_sha256": "23784bb1b469985050df55482109d7c4b77793f3c6d2f6665d6fea25b787e229",
+    "reason": "ensureSettlementReconcileBacklogColumns (store.go) is byte-identical to v1.8.336 with the same callers; its caller gateway Store.Migrate changed only by appending the ensureReservationOwnerInstanceColumns call after the existing steps, and it still calls ensureSettlementReconcileBacklogColumns at the same point with no new or removed guard"
+  },
+  {
+    "table": "settlement_reconcile_attempts",
+    "kind": "reused",
+    "review_sha256": "c44b46c7c96c192be8f1f874593d63e93ddc6e31bbdb463bb49dcbb14965bebd",
+    "reason": "ensureSettlementReconcileBacklogColumns (store.go) is byte-identical to v1.8.336 with the same callers; its caller gateway Store.Migrate changed only by appending the ensureReservationOwnerInstanceColumns call after the existing steps, and it still calls ensureSettlementReconcileBacklogColumns at the same point with no new or removed guard"
+  },
+  {
+    "table": "oauth_states",
+    "kind": "reused",
+    "review_sha256": "09b46b523871c505386a0e3b2425c7ce2e8f81cd21fc76a4ab0a502a292c82ec",
+    "reason": "ensureOAuthStateExpiresAtColumn (store.go) is byte-identical to v1.8.336 with the same callers; its caller gateway Store.Migrate changed only by appending the ensureReservationOwnerInstanceColumns call after the existing steps, and it still calls ensureOAuthStateExpiresAtColumn at the same point with no new or removed guard"
+  },
+  {
+    "table": "oauth_states",
+    "kind": "reused",
+    "review_sha256": "e483e0a21a4de6ee142c52b441798b90f44f3dfec571877498bdd78a769cfb5e",
+    "reason": "ensureOAuthStateExpiresAtColumn (store.go) is byte-identical to v1.8.336 with the same callers; its caller gateway Store.Migrate changed only by appending the ensureReservationOwnerInstanceColumns call after the existing steps, and it still calls ensureOAuthStateExpiresAtColumn at the same point with no new or removed guard"
+  },
+  {
+    "table": "oauth_states",
+    "kind": "reused",
+    "review_sha256": "59a0c26762709bd0074c6eaf2b1e1b857754836a16383cc2a41837bd2e89a7e6",
+    "reason": "ensureOAuthStateExpiresAtColumn (store.go) is byte-identical to v1.8.336 with the same callers; its caller gateway Store.Migrate changed only by appending the ensureReservationOwnerInstanceColumns call after the existing steps, and it still calls ensureOAuthStateExpiresAtColumn at the same point with no new or removed guard"
+  },
+  {
+    "table": "oauth_states",
+    "kind": "reused",
+    "review_sha256": "f4b0a877a91352c365d42233469c050d80cbb87086437ed58c4d0846575bba16",
+    "reason": "ensureOAuthStateActionColumn (store.go) is byte-identical to v1.8.336 with the same callers; its caller gateway Store.Migrate changed only by appending the ensureReservationOwnerInstanceColumns call after the existing steps, and it still calls ensureOAuthStateActionColumn at the same point with no new or removed guard"
+  },
+  {
+    "table": "oauth_states",
+    "kind": "reused",
+    "review_sha256": "ac3f545f206aa071de569e533a8fc015e47ebe3d143c79c9008b4573f58e34ac",
+    "reason": "ensureOAuthStateReturnToColumn (store.go) is byte-identical to v1.8.336 with the same callers; its caller gateway Store.Migrate changed only by appending the ensureReservationOwnerInstanceColumns call after the existing steps, and it still calls ensureOAuthStateReturnToColumn at the same point with no new or removed guard"
+  },
+  {
+    "table": "oauth_handoffs",
+    "kind": "reused",
+    "review_sha256": "ee968874a1165e178e329cfce3b9e560a7a5febb9d1f57419becbdf3c30eb162",
+    "reason": "ensureOAuthHandoffsTable (store.go) is byte-identical to v1.8.336 with the same callers; its caller gateway Store.Migrate changed only by appending the ensureReservationOwnerInstanceColumns call after the existing steps, and it still calls ensureOAuthHandoffsTable at the same point with no new or removed guard"
+  },
+  {
+    "table": "usage_events",
+    "kind": "reused",
+    "review_sha256": "7f7b96ce3e8c96bbcaab798d9a25c2ff91c67c2fde805aeb62271f72ebd10d9d",
+    "reason": "ensureUsageEventsCompositePK (store.go) is byte-identical to v1.8.336 with the same callers; its caller gateway Store.Migrate changed only by appending the ensureReservationOwnerInstanceColumns call after the existing steps, and it still calls ensureUsageEventsCompositePK at the same point with no new or removed guard"
+  },
+  {
+    "table": "usage_events_legacy",
+    "kind": "reused",
+    "review_sha256": "8a263be5a2c30380a3146604bd6629e4c8f84f823c14beb2559100a6d8b869b6",
+    "reason": "ensureUsageEventsCompositePK (store.go) is byte-identical to v1.8.336 with the same callers; its caller gateway Store.Migrate changed only by appending the ensureReservationOwnerInstanceColumns call after the existing steps, and it still calls ensureUsageEventsCompositePK at the same point with no new or removed guard"
+  },
+  {
+    "table": "demo_usage_events",
+    "kind": "reused",
+    "review_sha256": "2735b718ed2f9c3263c74437a62db40d2f4d2bcfd6329897b5e34d12450b9bcf",
+    "reason": "ensureDemoUsageEventsCompositePK (store.go) is byte-identical to v1.8.336 with the same callers; its caller gateway Store.Migrate changed only by appending the ensureReservationOwnerInstanceColumns call after the existing steps, and it still calls ensureDemoUsageEventsCompositePK at the same point with no new or removed guard"
+  },
+  {
+    "table": "demo_usage_events_legacy",
+    "kind": "reused",
+    "review_sha256": "43d9a36a59c7e68dd64e196fc64c67246dea472346407d97fedb308e6c8edfc2",
+    "reason": "ensureDemoUsageEventsCompositePK (store.go) is byte-identical to v1.8.336 with the same callers; its caller gateway Store.Migrate changed only by appending the ensureReservationOwnerInstanceColumns call after the existing steps, and it still calls ensureDemoUsageEventsCompositePK at the same point with no new or removed guard"
+  },
+  {
+    "table": "usage_events",
+    "kind": "reused",
+    "review_sha256": "b81b32a962c029a82bc65605b76a11c646549565fd549a3b903ebeead10da60f",
+    "reason": "ensureUsageEventsCoordinatorObservedSource (store.go) is byte-identical to v1.8.336 with the same callers; its caller gateway Store.Migrate changed only by appending the ensureReservationOwnerInstanceColumns call after the existing steps, and it still calls ensureUsageEventsCoordinatorObservedSource at the same point with no new or removed guard"
+  },
+  {
+    "table": "usage_events_legacy",
+    "kind": "reused",
+    "review_sha256": "30a67840f04135da84cd152c9d89d5233e9e4cd9bd60bad8ff5ca35f7d721acf",
+    "reason": "ensureUsageEventsCoordinatorObservedSource (store.go) is byte-identical to v1.8.336 with the same callers; its caller gateway Store.Migrate changed only by appending the ensureReservationOwnerInstanceColumns call after the existing steps, and it still calls ensureUsageEventsCoordinatorObservedSource at the same point with no new or removed guard"
+  },
+  {
+    "table": "quota_reservations",
+    "kind": "reused",
+    "review_sha256": "941a62d4150cb782101a86ea950d12dcbf582ad7a26da2e69cfb0631c894fe95",
+    "reason": "ensureQuotaSettlementHoldColumn (store.go) is byte-identical to v1.8.336 with the same callers; its caller gateway Store.Migrate changed only by appending the ensureReservationOwnerInstanceColumns call after the existing steps, and it still calls ensureQuotaSettlementHoldColumn at the same point with no new or removed guard"
+  },
+  {
+    "table": "wallet_session_request_map",
+    "kind": "reused",
+    "review_sha256": "f2c2670fb145e19aea3219cc1ca0c90342246ac49d48e6ca58c045465e544c9e",
+    "reason": "ensureWalletSessionRequestMapModelIDColumn (store.go) is byte-identical to v1.8.336 with the same callers; its caller gateway Store.Migrate changed only by appending the ensureReservationOwnerInstanceColumns call after the existing steps, and it still calls ensureWalletSessionRequestMapModelIDColumn at the same point with no new or removed guard"
+  },
+  {
+    "table": "wallet_session_replays",
+    "kind": "reused",
+    "review_sha256": "e3c13c5e7af7f7eac7cda1d1c864245bc9b18d554a19fac33ee124e15215ea56",
+    "reason": "ensureWalletSessionReplayDispatchColumns (store.go) is byte-identical to v1.8.336 with the same callers; its caller gateway Store.Migrate changed only by appending the ensureReservationOwnerInstanceColumns call after the existing steps, and it still calls ensureWalletSessionReplayDispatchColumns at the same point with no new or removed guard"
+  },
+  {
+    "table": "wallet_session_replays",
+    "kind": "reused",
+    "review_sha256": "675271224d3f59e68e9b80d77be017cf85b273f31db53397115bb0c996ee24c9",
+    "reason": "ensureWalletSessionReplayDispatchColumns (store.go) is byte-identical to v1.8.336 with the same callers; its caller gateway Store.Migrate changed only by appending the ensureReservationOwnerInstanceColumns call after the existing steps, and it still calls ensureWalletSessionReplayDispatchColumns at the same point with no new or removed guard"
+  },
+  {
+    "table": "wallet_session_replays",
+    "kind": "reused",
+    "review_sha256": "16c8cc52a109c7714a414f9a58cf0e5ef53a88234296c358cd0e45ddc77dd47a",
+    "reason": "ensureWalletSessionReplayDispatchColumns (store.go) is byte-identical to v1.8.336 with the same callers; its caller gateway Store.Migrate changed only by appending the ensureReservationOwnerInstanceColumns call after the existing steps, and it still calls ensureWalletSessionReplayDispatchColumns at the same point with no new or removed guard"
+  },
+  {
+    "table": "wallet_session_replays",
+    "kind": "reused",
+    "review_sha256": "3b8b3941cd34ab1504a9ca8feb3cf08232f97b8b3a0f750d3326506829e57a2d",
+    "reason": "ensureWalletSessionReplayDispatchColumns (store.go) is byte-identical to v1.8.336 with the same callers; its caller gateway Store.Migrate changed only by appending the ensureReservationOwnerInstanceColumns call after the existing steps, and it still calls ensureWalletSessionReplayDispatchColumns at the same point with no new or removed guard"
+  },
+  {
+    "table": "wallet_session_replays",
+    "kind": "reused",
+    "review_sha256": "845e473bc9b1fbdbb28f54bf925b6c4f9facef47c0360ee65c0ddaaa16fb657d",
+    "reason": "ensureWalletSessionReplayDispatchColumns (store.go) is byte-identical to v1.8.336 with the same callers; its caller gateway Store.Migrate changed only by appending the ensureReservationOwnerInstanceColumns call after the existing steps, and it still calls ensureWalletSessionReplayDispatchColumns at the same point with no new or removed guard"
+  },
+  {
+    "table": "wallet_session_replays",
+    "kind": "reused",
+    "review_sha256": "934c6b23dbc16692fa570ef6660bd88003f7f8eccb0f972fde213117fcb62a14",
+    "reason": "ensureWalletSessionReplayDispatchColumns (store.go) is byte-identical to v1.8.336 with the same callers; its caller gateway Store.Migrate changed only by appending the ensureReservationOwnerInstanceColumns call after the existing steps, and it still calls ensureWalletSessionReplayDispatchColumns at the same point with no new or removed guard"
+  },
+  {
+    "table": "wallet_session_replays",
+    "kind": "reused",
+    "review_sha256": "d44b9620b3e47c5a613cfa6ab593490b15883312a8998f605c2249eae8a0d763",
+    "reason": "ensureWalletSessionReplayDispatchColumns (store.go) is byte-identical to v1.8.336 with the same callers; its caller gateway Store.Migrate changed only by appending the ensureReservationOwnerInstanceColumns call after the existing steps, and it still calls ensureWalletSessionReplayDispatchColumns at the same point with no new or removed guard"
+  },
+  {
+    "table": "wallet_session_replays",
+    "kind": "reused",
+    "review_sha256": "1173434940a308bfe089f5d12cb612df7821ca867d1db57df9e8fe66f1172d63",
+    "reason": "ensureWalletSessionReplayDispatchColumns (store.go) is byte-identical to v1.8.336 with the same callers; its caller gateway Store.Migrate changed only by appending the ensureReservationOwnerInstanceColumns call after the existing steps, and it still calls ensureWalletSessionReplayDispatchColumns at the same point with no new or removed guard"
+  },
+  {
+    "table": "accounts",
+    "kind": "reused",
+    "review_sha256": "0a4eb2922c87c9088f2789dd32ee7001ba9d58d90862fb6302cec12662b630d9",
+    "reason": "ensureAccountsPrivacyRequiredColumn (store.go) is byte-identical to v1.8.336 with the same callers; its caller gateway Store.Migrate changed only by appending the ensureReservationOwnerInstanceColumns call after the existing steps, and it still calls ensureAccountsPrivacyRequiredColumn at the same point with no new or removed guard"
+  },
+  {
+    "table": "swarm_usage_events",
+    "kind": "reused",
+    "review_sha256": "63d0c316dfaedf4682ac72a40f814a2e4139fea7ac79a019845842f08e16cc6d",
+    "reason": "ensureSwarmUsageLatencyColumn (swarm_usage.go) is byte-identical to v1.8.336 with the same callers; its caller gateway Store.Migrate changed only by appending the ensureReservationOwnerInstanceColumns call after the existing steps, and it still calls ensureSwarmUsageLatencyColumn at the same point with no new or removed guard"
+  },
+  {
+    "table": "prepaid_request_keys",
+    "kind": "reused",
+    "review_sha256": "397e361ed4e5766f4b2048f4f060a0104abfc625c8587ce5229781c5c847a1e7",
+    "reason": "syncRequestKeyTx (key_budget.go) is byte-identical to v1.8.336 with the same callers; its caller coordinator CloseRoutedHold changed only how it computes and stores cached-prompt fields in the charge INSERT and returned struct, and it still calls syncRequestKeyTx at the same point with no new or removed guard"
+  },
+  {
+    "table": "prepaid_key_budgets",
+    "kind": "reused",
+    "review_sha256": "31a2dcc1da996717b56e16fd568e0d6b654c316ba97ef2890e52b5020e1fa099",
+    "reason": "syncRequestKeyTx (key_budget.go) is byte-identical to v1.8.336 with the same callers; its caller coordinator CloseRoutedHold changed only how it computes and stores cached-prompt fields in the charge INSERT and returned struct, and it still calls syncRequestKeyTx at the same point with no new or removed guard"
+  },
+  {
+    "table": "promo_credit_holds",
+    "kind": "reused",
+    "review_sha256": "4a24a17106f4e9fe0e5d1e18a47943b2da345fbdcd1b413aa585db4d29ff0746",
+    "reason": "upsertPromoHoldTx (promo_credits.go) is byte-identical to v1.8.336 with the same callers; its caller coordinator AdmitRoutedHold changed only by computing an effective cache-hit rate (wholesale override included) and storing it in the hold INSERT and returned struct, and it still calls upsertPromoHoldTx at the same point with no new or removed guard"
+  },
+  {
+    "table": "promo_credit_holds",
+    "kind": "reused",
+    "review_sha256": "26d06f29714d2cfb5b252f1b289b951f27c180c1d8120b9538bbf62256bfb2f7",
+    "reason": "upsertPromoHoldTx (promo_credits.go) is byte-identical to v1.8.336 with the same callers; its caller coordinator AdmitRoutedHold changed only by computing an effective cache-hit rate (wholesale override included) and storing it in the hold INSERT and returned struct, and it still calls upsertPromoHoldTx at the same point with no new or removed guard"
+  },
+  {
+    "table": "promo_credit_holds",
+    "kind": "reused",
+    "review_sha256": "e0d27ece9bfe980d2bec9c2f14b05bb51c0a7499105f05e09a152f6bc0a15bac",
+    "reason": "settlePromoHoldTx (promo_credits.go) is byte-identical to v1.8.336 with the same callers; its caller coordinator CloseRoutedHold changed only how it computes and stores cached-prompt fields in the charge INSERT and returned struct, and it still calls settlePromoHoldTx at the same point with no new or removed guard"
+  },
+  {
+    "table": "promo_credit_balances",
+    "kind": "reused",
+    "review_sha256": "2a077b1c5f47d33190c84d44828ec2f8d278dd970a8726b568d9b8182944a058",
+    "reason": "settlePromoHoldTx (promo_credits.go) is byte-identical to v1.8.336 with the same callers; its caller coordinator CloseRoutedHold changed only how it computes and stores cached-prompt fields in the charge INSERT and returned struct, and it still calls settlePromoHoldTx at the same point with no new or removed guard"
+  },
+  {
+    "table": "promo_credit_charges",
+    "kind": "reused",
+    "review_sha256": "fec3ad11f68e8e10cc302d1cbd21e6010d590bc01dfbb31280c735a1eedbdcc2",
+    "reason": "settlePromoHoldTx (promo_credits.go) is byte-identical to v1.8.336 with the same callers; its caller coordinator CloseRoutedHold changed only how it computes and stores cached-prompt fields in the charge INSERT and returned struct, and it still calls settlePromoHoldTx at the same point with no new or removed guard"
+  },
+  {
+    "table": "billing_compat_floor",
+    "kind": "reused",
+    "review_sha256": "585968bb1cb8c0fef6b037b14a965750a7ebcabda20c286bee839289209545e1",
+    "reason": "recordBillingCompatFloorExec (usage_source_migration.go) is byte-identical to v1.8.336 with the same callers; its caller coordinator AdmitRoutedHold changed only by computing an effective cache-hit rate (wholesale override included) and storing it in the hold INSERT and returned struct, and it still calls recordBillingCompatFloorExec at the same point with no new or removed guard"
+  },
+  {
+    "table": "demand_events",
+    "kind": "reused",
+    "review_sha256": "a7f9f4641e6acccafeeeb49f42e46981d665b01c20ba5b57c46f12cc9845e238",
+    "reason": "ensureDemandEventsPrivacyBuckets (store.go) is byte-identical to v1.8.336 with the same callers; its caller gateway Store.Migrate changed only by appending the ensureReservationOwnerInstanceColumns call after the existing steps, and it still calls ensureDemandEventsPrivacyBuckets at the same point with no new or removed guard"
+  },
+  {
+    "table": "usage_events",
+    "kind": "reused",
+    "review_sha256": "ade8e2c5bdbbdea7ba01905d5efba3fbbed4e2845bee4fbd425afed8fafbdedb",
+    "reason": "ensureUsageEventsPoolOperatorAttestedSource (store.go) is byte-identical to v1.8.336 with the same callers; its caller gateway Store.Migrate changed only by appending the ensureReservationOwnerInstanceColumns call after the existing steps, and it still calls ensureUsageEventsPoolOperatorAttestedSource at the same point with no new or removed guard"
+  },
+  {
+    "table": "oauth_states",
+    "kind": "reused",
+    "review_sha256": "8ef426ebdd1a172241426a9829921d288037862f9dcf63dcedbbb0104705f5ef",
+    "reason": "ensureOAuthStateExpiresAtColumn (store.go) is byte-identical to v1.8.336 with the same callers; its caller gateway Store.Migrate changed only by appending the ensureReservationOwnerInstanceColumns call after the existing steps, and it still calls ensureOAuthStateExpiresAtColumn at the same point with no new or removed guard"
+  },
+  {
+    "table": "usage_events",
+    "kind": "reused",
+    "review_sha256": "24046852697896a871f2041f207ae8ccffd8222a54bf266ba67815db8d6a3c6a",
+    "reason": "ensureUsageEventsCompositePK (store.go) is byte-identical to v1.8.336 with the same callers; its caller gateway Store.Migrate changed only by appending the ensureReservationOwnerInstanceColumns call after the existing steps, and it still calls ensureUsageEventsCompositePK at the same point with no new or removed guard"
+  },
+  {
+    "table": "demo_usage_events",
+    "kind": "reused",
+    "review_sha256": "678a12031eafb4f87ebeb6fbf45c7420aad522745dec124d3b9ff48e1b752b0d",
+    "reason": "ensureDemoUsageEventsCompositePK (store.go) is byte-identical to v1.8.336 with the same callers; its caller gateway Store.Migrate changed only by appending the ensureReservationOwnerInstanceColumns call after the existing steps, and it still calls ensureDemoUsageEventsCompositePK at the same point with no new or removed guard"
+  },
+  {
+    "table": "usage_events",
+    "kind": "reused",
+    "review_sha256": "6d3bde66ce40a56eb0cdcc78c5782043d8c1cb99b0ac8a10bb14885ea2142bf1",
+    "reason": "ensureUsageEventsCoordinatorObservedSource (store.go) is byte-identical to v1.8.336 with the same callers; its caller gateway Store.Migrate changed only by appending the ensureReservationOwnerInstanceColumns call after the existing steps, and it still calls ensureUsageEventsCoordinatorObservedSource at the same point with no new or removed guard"
+  },
+  {
+    "table": "wallet_session_replays",
+    "kind": "reused",
+    "review_sha256": "c3f17ab9a89e27d0869673fd8087ae1020296c49f3214ed5c4b4645604a7cefd",
+    "reason": "ensureWalletSessionReplayDispatchColumns (store.go) is byte-identical to v1.8.336 with the same callers; its caller gateway Store.Migrate changed only by appending the ensureReservationOwnerInstanceColumns call after the existing steps, and it still calls ensureWalletSessionReplayDispatchColumns at the same point with no new or removed guard"
+  },
+  {
+    "table": "quota_reservations",
+    "kind": "reused",
+    "review_sha256": "fe9e6996d2450f83246c125091d010ee27684cf9b81e49621ea2d966f54d85ab",
+    "reason": "reapExpiredReservationsTx (store.go) is byte-identical to v1.8.336 with the same callers; its caller gateway AdmitWalletSessionInference changed only by adding owner_instance to the reservation INSERT, and it still calls reapExpiredReservationsTx at the same point with no new or removed guard"
+  },
+  {
+    "table": "quota_reservations",
+    "kind": "reused",
+    "review_sha256": "64cc986c7f425cf77a472342516fd088faf1a954afb8ea5c3efcd0cc77573ba9",
+    "reason": "reapExpiredReservationsTx (store.go) is byte-identical to v1.8.336 with the same callers; its caller gateway ReserveQuota changed only by adding owner_instance to the reservation INSERT, and it still calls reapExpiredReservationsTx at the same point with no new or removed guard"
+  },
+  {
+    "table": "wallet_session_replays",
+    "kind": "reused",
+    "review_sha256": "f1115e4c1e2fa7b187970262412df5eb088d832eff89df18000c67b51fc33892",
+    "reason": "walletReplayMaterialMatchTx (store.go) is byte-identical to v1.8.336 with the same callers; its caller gateway AdmitWalletSessionInference changed only by adding owner_instance to the reservation INSERT, and it still calls walletReplayMaterialMatchTx at the same point with no new or removed guard"
+  },
+  {
+    "table": "accounts",
+    "kind": "reused",
+    "review_sha256": "1395721c2d92e1ef66f0ac995c43281902b209b16b0c60d46c6ebd5aa8d025be",
+    "reason": "ensureWalletAuthChallengesTable (wallet_login.go) is byte-identical to v1.8.336 with the same callers; its caller gateway Store.Migrate changed only by appending the ensureReservationOwnerInstanceColumns call after the existing steps, and it still calls ensureWalletAuthChallengesTable at the same point with no new or removed guard"
+  }
+]

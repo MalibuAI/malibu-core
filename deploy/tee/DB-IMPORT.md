@@ -13,16 +13,14 @@ It uses three modes of the gateway binary:
 | `gateway -export-db <src.db> -export-out <file> [-export-tmp <dir>]` | operator, next to production | Takes a consistent online snapshot of `<src.db>` (never writes its pages), encrypts it under a fresh random key, writes `<file>`, and prints `DB_IMPORT_KEY` and `DB_IMPORT_SHA256`. |
 | `gateway -config <gateway.yaml> -import-db` | CVM, one-shot, before the gateway, on every boot | Imports when configured and the volume is empty; on every boot re-emits the import event for an imported database. |
 
-`docker-compose.staging.yaml` runs `-import-db` as the one-shot service
-`db-import`; the pinned image has these modes only after a repin. It runs
-before the gateway on every boot, and the gateway service depends on it
-with `condition: service_completed_successfully`. On an unclean shutdown
-that ordering alone is not enough; the per-boot proof below closes the gap.
-
-`db-import` receives no gateway secrets: only `DB_IMPORT_URL`,
-`DB_IMPORT_KEY`, `DB_IMPORT_SHA256` and the literal `DB_IMPORT_EVENT_SOCKET`
-path. `-import-db` reads only `storage.db_path` (and `storage.driver`, which
-must be `sqlite`) from the config and resolves none of its `env:` secrets.
+The compose change that adds the one-shot `db-import` service (no gateway
+secrets, only the three `DB_IMPORT_*` values and the literal socket path;
+the gateway depends on it with `service_completed_successfully`) ships
+separately, together with the image repin. Until it lands, the pinned image
+and compose do not run these steps. `-import-db` reads only
+`storage.db_path` (and `storage.driver`, which must be `sqlite`) from the
+config and resolves none of its `env:` secrets, which is why `db-import`
+needs no gateway secrets.
 
 ## What moves with the database
 
@@ -234,8 +232,10 @@ would let a verifier mistake it for a fresh one. Recovery:
 
 ## Per-boot proof
 
-dstack keeps `/var/lib/docker` on the data disk. After an unclean shutdown
-(a crash or a power loss), dockerd restarts the gateway itself
+The proof is in this binary; it takes effect once the `db-import` wiring
+above is deployed. dstack keeps `/var/lib/docker` on the data disk. After
+an unclean shutdown (a crash or a power loss), dockerd restarts the gateway
+itself
 (`restart: unless-stopped`) before compose runs `db-import`, so the
 compose ordering would not stop an imported database from being served
 before this boot's measurement. So:
@@ -255,6 +255,27 @@ before this boot's measurement. So:
   Under `restart: unless-stopped` it keeps retrying, and starts once
   `db-import` has run on this boot. A database without the record needs no
   file; nothing changes for it.
+- A failed record lookup is retried (3 attempts over about 2 s). If it
+  still fails, the gateway exits with code 4 ("cannot determine whether the
+  database was imported"), distinct from a missing or stale proof
+  ("imported database not measured on this boot"). This is a deliberate
+  fail-closed exit and applies to any database, including one that was
+  never imported. It can only happen after repeated lookup errors right
+  after a successful open and migrate of the same database.
+- `gateway -check` runs the same gate, so it also exits with code 4 on an
+  imported database without this boot's proof.
+- Migrate runs before the gate (it is part of opening the database). That
+  is harmless: the proof binds the import's input sha256 (the record), not
+  the file's current bytes, and nothing is served before the gate passes.
+
+The design assumes that `docker compose up` at boot starts the exited
+one-shot `db-import` container again. The Compose reference says `up`
+"Builds, (re)creates, starts, and attaches to containers for a service"
+(docs.docker.com/reference/cli/docker/compose/up), but does not spell out
+the case of an existing exited container with unchanged configuration.
+Verify it on the CVM after the wiring lands (the gateway exits with code 4
+until `db-import` has run on the current boot, so a wrong assumption shows
+as a gateway that never starts, not as an unmeasured one).
 
 Recovery when the gateway keeps exiting with code 4: check the CVM's
 container status for `db-import`. If it has not run on this boot, run the

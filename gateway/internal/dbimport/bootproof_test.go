@@ -158,7 +158,7 @@ func TestCheckBootProof(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = closed.Close()
-	if err := CheckBootProof(ctx, closed, plain, testBootID); !errors.Is(err, ErrBootUnproven) {
+	if err := CheckBootProof(ctx, closed, plain, testBootID); !errors.Is(err, ErrImportUndetermined) || errors.Is(err, ErrBootUnproven) {
 		t.Fatalf("lookup error: %v", err)
 	}
 }

@@ -91,17 +91,24 @@ type ImportRecordReader interface {
 	ImportRecord(ctx context.Context) (sqlite.ImportRecord, bool, error)
 }
 
-// ErrBootUnproven is wrapped by every CheckBootProof refusal.
+// ErrBootUnproven is wrapped when an imported database has no valid proof
+// for this boot (missing, stale, mismatched, or the boot id is unreadable).
 var ErrBootUnproven = errors.New("imported database not measured on this boot (run -import-db first)")
+
+// ErrImportUndetermined is wrapped when the import record lookup fails, so
+// the gate cannot tell whether the database was imported. It fails closed
+// on any database, including one that was never imported.
+var ErrImportUndetermined = errors.New("cannot determine whether the database was imported")
 
 // CheckBootProof is the gateway's startup gate. A database without the
 // import record needs nothing. A database with the record, or one whose
 // record lookup fails, needs BootProofName next to dbPath with the current
-// boot id and the record's sha256.
+// boot id and the record's sha256. A failed lookup returns
+// ErrImportUndetermined; every other refusal ErrBootUnproven.
 func CheckBootProof(ctx context.Context, store ImportRecordReader, dbPath string, bootID BootIDFunc) error {
 	record, found, err := store.ImportRecord(ctx)
 	if err != nil {
-		return fmt.Errorf("%w: read import record: %v", ErrBootUnproven, err)
+		return fmt.Errorf("%w: %v", ErrImportUndetermined, err)
 	}
 	if !found {
 		return nil

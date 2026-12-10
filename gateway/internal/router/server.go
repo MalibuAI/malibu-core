@@ -2520,6 +2520,7 @@ var gatewayPermanentCodes = map[string]bool{
 	"key_budget_exceeded":                   true,
 	"invalid_budget":                        true,
 	"key_budget_rotation_blocked":           true,
+	"key_budget_locked":                     true,
 	"allowance_exhausted":                   true,
 	"routed_backend_error":                  true,
 	"unsupported_media":                     true,

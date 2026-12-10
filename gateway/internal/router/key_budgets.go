@@ -158,12 +158,30 @@ func (s *Server) patchKey(w http.ResponseWriter, r *http.Request, keyID string) 
 		return
 	}
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, keyBudgetBodyLimit))
-	if err != nil {
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
 		writeError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large", "Request body too large")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Could not read request body")
 		return
 	}
 	if !validKeyBudgetBody(raw) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", `Body must be {"budget_credits": integer or null, "reset_spent": bool}`)
+		return
+	}
+	// A budget limits the key that carries it: a key with a budget may not
+	// change any budget, its own included, so a budgeted key handed to an
+	// agent cannot lift its own limit. Fails closed when the coordinator
+	// cannot say.
+	budgets, err := s.keyBudgetsFor(r.Context(), validation.AccountID, requestID(r))
+	if err != nil {
+		writeKeyBudgetsUnavailable(w)
+		return
+	}
+	if budgets[validation.KeyID].BudgetCredits != nil {
+		writeError(w, http.StatusForbidden, "permission_error", "key_budget_locked", "A key with a spending budget cannot change budgets; use a key without a budget")
 		return
 	}
 	status, payload, err := s.callKeyBudgets(r.Context(), http.MethodPut, "key-budgets/"+keyID, validation.AccountID, requestID(r), raw)

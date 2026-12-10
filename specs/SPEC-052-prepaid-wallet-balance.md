@@ -156,7 +156,9 @@ coordinator cannot answer. `PATCH /v1/keys/{key_id}` takes the internal PUT
 body, accepts nothing else, and answers `{key_id, budget_credits,
 spent_credits}`. It answers 404 `api_key_not_found` for a key that is not an
 active key of the calling account, before calling the coordinator; 400
-`invalid_request_body` or `invalid_budget` for a bad body; and 503
+`invalid_request_body` or `invalid_budget` for a bad body; 403
+`key_budget_locked` when the calling key itself has a budget, so a budgeted
+key cannot lift its own limit or change another key's; and 503
 `key_budgets_unavailable` when the coordinator cannot answer.
 `POST /auth/api-keys` refuses to rotate a key with a budget with 409
 `key_budget_rotation_blocked`, and with 503 `key_budgets_unavailable` when the

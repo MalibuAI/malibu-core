@@ -63,7 +63,7 @@ func TestKeyBudgetGateway(t *testing.T) {
 		}
 		return responseWithBody(http.StatusOK, allowanceOKHeaders("allowance", "0"), retryChatSuccessBody), nil
 	})}
-	h, _, _, _ := newRetryHarness(t, client, func(cfg *config.Config) { cfg.Retry503.Enabled = false })
+	h, store, _, cfg := newRetryHarness(t, client, func(cfg *config.Config) { cfg.Retry503.Enabled = false })
 	do := func(method, path, key, body string) *httptest.ResponseRecorder {
 		var rd io.Reader
 		if body != "" {
@@ -80,15 +80,18 @@ func TestKeyBudgetGateway(t *testing.T) {
 		h.ServeHTTP(rec, req)
 		return rec
 	}
+	var lastAccount string
 	newAccount := func() (string, string) {
 		t.Helper()
 		rec := do(http.MethodPost, "/v1/balance/account", "", "")
 		var created struct {
-			Key string `json:"api_key"`
+			Key       string `json:"api_key"`
+			AccountID string `json:"account_id"`
 		}
 		if rec.Code != http.StatusCreated || json.Unmarshal(rec.Body.Bytes(), &created) != nil || created.Key == "" {
 			t.Fatalf("create status %d body %s", rec.Code, rec.Body)
 		}
+		lastAccount = created.AccountID
 		if rec := do(http.MethodPost, "/v1/balance/topup?amount=5", created.Key, ""); rec.Code != http.StatusOK {
 			t.Fatalf("topup %d %s", rec.Code, rec.Body)
 		}
@@ -119,6 +122,7 @@ func TestKeyBudgetGateway(t *testing.T) {
 		t.Fatalf("list %d %s", rec.Code, rec.Body)
 	}
 	keyID := list.Data[0].KeyID
+	account := lastAccount
 
 	if rec := postChat(t, h, key, chatBody(false), map[string]string{
 		"X-Request-ID":       "00000000-0000-4000-8000-000000000401",
@@ -152,6 +156,19 @@ func TestKeyBudgetGateway(t *testing.T) {
 	if len(putBodies) != sent {
 		t.Fatalf("invalid bodies reached the coordinator: %v", putBodies[sent:])
 	}
+	// A budgeted key cannot lift its own budget or change another key's; an
+	// unbudgeted key of the same account can.
+	adminKey, admin := issueKey(t, store, cfg, account)
+	for _, target := range []string{keyID, admin.KeyID} {
+		for _, body := range []string{`{"budget_credits":null}`, `{"budget_credits":99999999}`, `{"reset_spent":true}`} {
+			if rec := do(http.MethodPatch, "/v1/keys/"+target, key, body); rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "key_budget_locked") {
+				t.Fatalf("budgeted key changed %s with %s: %d %s", target, body, rec.Code, rec.Body)
+			}
+		}
+	}
+	if len(putBodies) != sent {
+		t.Fatalf("a budgeted key reached the coordinator: %v", putBodies[sent:])
+	}
 	otherKey, otherID := newAccount()
 	if rec := do(http.MethodPatch, "/v1/keys/"+otherID, key, `{"budget_credits":1}`); rec.Code != http.StatusNotFound {
 		t.Fatalf("another account's key: %d %s", rec.Code, rec.Body)
@@ -169,7 +186,7 @@ func TestKeyBudgetGateway(t *testing.T) {
 	if rec := do(http.MethodPost, "/auth/api-keys", key, ""); rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "key_budget_rotation_blocked") {
 		t.Fatalf("rotation of a budgeted key %d %s", rec.Code, rec.Body)
 	}
-	if rec := do(http.MethodPatch, "/v1/keys/"+keyID, key, `{"budget_credits":null}`); rec.Code != http.StatusOK {
+	if rec := do(http.MethodPatch, "/v1/keys/"+keyID, adminKey, `{"budget_credits":null}`); rec.Code != http.StatusOK {
 		t.Fatalf("clear %d %s", rec.Code, rec.Body)
 	}
 	if rec := do(http.MethodPost, "/auth/api-keys", key, ""); rec.Code != http.StatusCreated {

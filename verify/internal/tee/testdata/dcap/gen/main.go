@@ -22,6 +22,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -33,6 +34,19 @@ var (
 	sgxExtOID  = asn1.ObjectIdentifier{1, 2, 840, 113741, 1, 13, 1}
 	tdQEMRSign = must(hex.DecodeString("dc9e2a7c6f948f17474e34a7fc43ed030f7c1563f1babddf6340c82e0e54a8c5"))
 )
+
+// writeHex stores binary fixtures as lowercase hex, 64 characters per line,
+// so they stay reviewable as text.
+func writeHex(path string, b []byte) {
+	h := hex.EncodeToString(b)
+	var out strings.Builder
+	for len(h) > 64 {
+		out.WriteString(h[:64] + "\n")
+		h = h[64:]
+	}
+	out.WriteString(h + "\n")
+	must(0, os.WriteFile(path, []byte(out.String()), 0o644))
+}
 
 func must[T any](v T, err error) T {
 	if err != nil {
@@ -212,7 +226,7 @@ func main() {
 		return quoteOpts{qeProdID: 2, qeISVSVN: 4, certType: 6, chain: pemOf(leaf, inter, root), pckKey: leafKey}
 	}
 	write := func(name string, o quoteOpts) {
-		must(0, os.WriteFile(filepath.Join(outDir, name), buildQuote(o), 0o644))
+		writeHex(filepath.Join(outDir, name+".hex"), buildQuote(o))
 	}
 
 	write("good.dat", base())
@@ -268,5 +282,5 @@ func main() {
 	o.chain = append(append(pemOf(leaf), []byte("junk between certificates\n")...), pemOf(inter, root)...)
 	write("pem_junk.dat", o)
 
-	must(0, os.WriteFile(filepath.Join(outDir, "test_root.der"), root.Raw, 0o644))
+	writeHex(filepath.Join(outDir, "test_root.der.hex"), root.Raw)
 }

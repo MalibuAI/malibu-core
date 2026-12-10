@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 // TestDCAPDifferentialCorpus writes a mutation corpus and this verifier's
@@ -18,7 +19,8 @@ import (
 //
 // Mutants: every single-byte flip of a synthetic quote (synthetic root) and
 // the real v5 quote (pinned Intel root), plus each '\n' replaced by \v, \f,
-// space and \r. expected.txt lines are "<root> <file> <outcome>".
+// space and \r. expected.txt lines are "<root> <file> <outcome>"; now.txt
+// holds the verification time (RFC 3339).
 func TestDCAPDifferentialCorpus(t *testing.T) {
 	out := os.Getenv("DCAP_DIFF_OUT")
 	if out == "" {
@@ -27,11 +29,7 @@ func TestDCAPDifferentialCorpus(t *testing.T) {
 	if err := os.MkdirAll(out, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	synthDER, err := os.ReadFile("testdata/dcap/synthetic/test_root.der")
-	if err != nil {
-		t.Fatal(err)
-	}
-	synth, err := parsePCKCert(synthDER)
+	synth, err := parsePCKCert(readFixture(t, "synthetic/test_root.der.hex"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -43,15 +41,12 @@ func TestDCAPDifferentialCorpus(t *testing.T) {
 		name, root, file string
 		cert             *pckCert
 	}{
-		{"synth", "synthetic", "testdata/dcap/synthetic/good.dat", synth},
-		{"v5", "intel", "testdata/dcap/tdx_v5_quote.dat", intel},
+		{"synth", "synthetic", "synthetic/good.dat.hex", synth},
+		{"v5", "intel", "tdx_v5_quote.dat.hex", intel},
 	}
 	var lines bytes.Buffer
 	for _, src := range sources {
-		base, err := os.ReadFile(src.file)
-		if err != nil {
-			t.Fatal(err)
-		}
+		base := readFixture(t, src.file)
 		emit := func(name string, m []byte) {
 			if err := os.WriteFile(filepath.Join(out, name+".bin"), m, 0o644); err != nil {
 				t.Fatal(err)
@@ -76,6 +71,9 @@ func TestDCAPDifferentialCorpus(t *testing.T) {
 				}
 			}
 		}
+	}
+	if err := os.WriteFile(filepath.Join(out, "now.txt"), []byte(dcapTestNow.Format(time.RFC3339)+"\n"), 0o644); err != nil {
+		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(out, "expected.txt"), lines.Bytes(), 0o644); err != nil {
 		t.Fatal(err)

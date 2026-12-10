@@ -1,13 +1,17 @@
 # DCAP test vectors
 
+Binary fixtures (quotes and DER certificates) are stored as `<name>.hex`:
+lowercase hex, 64 characters per line, so the whole directory is reviewable
+text. The tests decode them on load.
+
 ## Real Intel quotes
 
-| File | Upstream file | SHA-256 |
+| File | Upstream file | SHA-256 of the decoded bytes |
 |---|---|---|
-| `tdx_v4_quote.dat` | `tdx_prod_quote_SPR_E4.dat` (TDX v4 quote from a production Intel platform) | `6dde5548bec99147fef832643301f113df99931547be26df8ac376c4eaa5b5a7` |
-| `tdx_v5_quote.dat` | `quote_sample_v5.dat` (TDX v5 sample quote) | `cf77a6e91e48291d5d338c5f3b5d0674225a4d13e7d83ff5e537a4914bf22e1d` |
+| `tdx_v4_quote.dat.hex` | `tdx_prod_quote_SPR_E4.dat` (TDX v4 quote from a production Intel platform) | `6dde5548bec99147fef832643301f113df99931547be26df8ac376c4eaa5b5a7` |
+| `tdx_v5_quote.dat.hex` | `quote_sample_v5.dat` (TDX v5 sample quote) | `cf77a6e91e48291d5d338c5f3b5d0674225a4d13e7d83ff5e537a4914bf22e1d` |
 
-Both files are copied byte for byte from `testing/testdata` in
+Both files hold, hex-encoded, the exact bytes of the upstream files in `testing/testdata` in
 [google/go-tdx-guest](https://github.com/google/go-tdx-guest) at commit
 `e38a164ba10ea0d4f8ec5411e121fca73c8c47e7`. They are licensed under the Apache
 License 2.0; the license text is in `LICENSE-APACHE-2.0`. The Intel
@@ -23,8 +27,8 @@ the tests trim it to its signed length before checking that it verifies. See
 
 ## Synthetic quotes
 
-`synthetic/*.dat` are fully signed TDX v4 quotes under a throwaway test CA
-(`synthetic/test_root.der`, subject names imitating Intel's, organization
+`synthetic/*.dat.hex` are fully signed TDX v4 quotes under a throwaway test CA
+(`synthetic/test_root.der.hex`, subject names imitating Intel's, organization
 "Synthetic Test CA (not Intel)"). They exercise verifier policy that real
 quotes cannot: Intel TD Quoting Enclave identity, debug TDs, SEAM attributes,
 and the exact PCK chain shape. Their report_data is
@@ -41,8 +45,8 @@ Regeneration creates new keys, so all synthetic files change together.
 
 ## Adversarial quotes
 
-`adversarial/*.dat` are hand-built quotes signed under a second throwaway test
-root (`adversarial/root.der`). They cover DER, X.509 and PEM edge cases that a
+`adversarial/*.dat.hex` are hand-built quotes signed under a second throwaway test
+root (`adversarial/root.der.hex`). They cover DER, X.509 and PEM edge cases that a
 general-purpose certificate library would build or accept differently:
 non-minimal encodings, versions, critical extensions, name and time formats,
 compressed keys, trailing data, and PEM framing. Regenerate from
@@ -64,23 +68,24 @@ must agree on every entry.
 editing any of them, rebuild it from this directory with:
 
 ```bash
-find . -type f \( -name '*.dat' -o -name '*.der' -o -name 'vectors.json' \) | sed 's|^\./||' | LC_ALL=C sort | xargs shasum -a 256 > SHA256SUMS
+find . -type f \( -name '*.hex' -o -name 'vectors.json' \) | sed 's|^\./||' | LC_ALL=C sort | xargs shasum -a 256 > SHA256SUMS
 ```
 
 then copy `synthetic/`, `adversarial/`, `vectors.json` and `SHA256SUMS` to
 `test/fixtures/dcap/` in MalibuAI/malibu. Both test suites check their own
-sums, and MalibuAI/malibu's `Verify DCAP parity` workflow (on its pull
-requests and daily) fails if its `SHA256SUMS` differs from this repository's
-default branch.
+sums. The copy also records the malibu-core commit it came from
+(`test/fixtures/dcap/SOURCE`). MalibuAI/malibu's `Verify DCAP parity`
+workflow checks the copy and runs the differential corpus against that commit
+on its pull requests, and against this repository's default branch daily, so
+a vector changed here but not copied there fails within a day.
 
 ## Differential corpus
 
 `TestDCAPDifferentialCorpus` (`dcap_diff_test.go`) writes every single-byte
-flip of `synthetic/good.dat` and of the real v5 quote, plus newline variants
+flip of `synthetic/good.dat.hex` and of the real v5 quote, plus newline variants
 of each PEM line, with this verifier's outcome for each. MalibuAI/malibu's
 `scripts/dcap-differential.mjs` runs the JavaScript verifier on the same
-corpus and fails on any difference; its parity workflow does this against
-this repository's default branch.
+corpus and fails on any difference (`now.txt` carries the verification time).
 
 ```bash
 DCAP_DIFF_OUT=/tmp/dcap-diff go test -run TestDCAPDifferentialCorpus ./internal/tee

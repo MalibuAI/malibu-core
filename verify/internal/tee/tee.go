@@ -15,6 +15,7 @@
 package tee
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -369,12 +370,9 @@ func FetchAndVerify(ctx context.Context, client *http.Client, baseURL string, op
 	if err != nil {
 		return Result{}, fmt.Errorf("fetch %s: %w", AttestationPath, err)
 	}
-	var bundle AttestationBundle
-	if err := checkBundleKeys(attBytes); err != nil {
-		return Result{}, fmt.Errorf("decode %s: %w", AttestationPath, err)
-	}
-	if err := json.Unmarshal(attBytes, &bundle); err != nil {
-		return Result{}, fmt.Errorf("decode %s: %w", AttestationPath, err)
+	bundle, err := ParseAttestationBundle(attBytes)
+	if err != nil {
+		return bundleFormatResult(err), nil
 	}
 	return Verify(keysBytes, bundle, opts), nil
 }
@@ -409,6 +407,9 @@ func fetchBytes(ctx context.Context, client *http.Client, targetURL, expectedMed
 	return data, nil
 }
 
+// TrimASCII trims ASCII whitespace only; see trimASCII.
+func TrimASCII(s string) string { return trimASCII(s) }
+
 // trimASCII trims only ASCII whitespace (space, tab, CR, LF), so this
 // verifier and the JavaScript one (which uses the same set) read bundle
 // fields identically; strings.TrimSpace and String.prototype.trim disagree
@@ -417,23 +418,63 @@ func trimASCII(s string) string {
 	return strings.Trim(s, " \t\r\n")
 }
 
-// checkBundleKeys rejects attestation bundles whose top-level keys differ
-// from a known field only in letter case. encoding/json matches keys
-// case-insensitively while JSON.parse does not, so such a bundle would read
-// differently in this CLI and in the web verifier.
-func checkBundleKeys(raw []byte) error {
-	var m map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &m); err != nil {
-		return err
+// ParseAttestationBundle strictly decodes a /v1/ehbp/attestation body. It
+// rejects anything the web verifier would read differently: a body that is
+// not a single JSON object (including a leading byte-order mark), duplicate
+// top-level keys, keys that differ from a bundle field only in letter case
+// (encoding/json matches keys case-insensitively, JSON.parse does not), and
+// bundle fields of the wrong JSON type (null is allowed and means absent).
+// Unknown keys are ignored.
+func ParseAttestationBundle(raw []byte) (AttestationBundle, error) {
+	var bundle AttestationBundle
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+		return bundle, errors.New("attestation bundle is not a JSON object")
 	}
-	t := reflect.TypeOf(AttestationBundle{})
-	for key := range m {
+	t := reflect.TypeOf(bundle)
+	seen := map[string]bool{}
+	for dec.More() {
+		tok, err := dec.Token()
+		if err != nil {
+			return bundle, fmt.Errorf("attestation bundle is not valid JSON: %w", err)
+		}
+		key, _ := tok.(string)
+		if seen[key] {
+			return bundle, fmt.Errorf("attestation bundle has duplicate key %q", key)
+		}
+		seen[key] = true
 		for i := 0; i < t.NumField(); i++ {
 			name, _, _ := strings.Cut(t.Field(i).Tag.Get("json"), ",")
 			if name != key && strings.EqualFold(name, key) {
-				return fmt.Errorf("attestation JSON key %q differs from field %q only in case", key, name)
+				return bundle, fmt.Errorf("attestation bundle key %q differs from field %q only in case", key, name)
 			}
 		}
+		var v json.RawMessage
+		if err := dec.Decode(&v); err != nil {
+			return bundle, fmt.Errorf("attestation bundle is not valid JSON: %w", err)
+		}
 	}
-	return nil
+	if _, err := dec.Token(); err != nil {
+		return bundle, fmt.Errorf("attestation bundle is not valid JSON: %w", err)
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return bundle, errors.New("attestation bundle has data after the JSON object")
+	}
+	if err := json.Unmarshal(raw, &bundle); err != nil {
+		var typeErr *json.UnmarshalTypeError
+		if errors.As(err, &typeErr) {
+			return bundle, fmt.Errorf("attestation bundle field %q has the wrong JSON type (%s)", typeErr.Field, typeErr.Value)
+		}
+		return bundle, fmt.Errorf("attestation bundle is not valid JSON: %w", err)
+	}
+	return bundle, nil
+}
+
+// bundleFormatResult is the INVALID result for a bundle ParseAttestationBundle rejects.
+func bundleFormatResult(err error) Result {
+	return Result{
+		Status:  StatusInvalid,
+		Checks:  []CheckResult{{Name: "bundle_format", Passed: false, Detail: err.Error()}},
+		Reasons: []string{err.Error()},
+	}
 }

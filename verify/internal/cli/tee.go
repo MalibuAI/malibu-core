@@ -85,7 +85,7 @@ func runTEEWithClient(args []string, stdout, stderr io.Writer, httpClient *http.
 		{"--expected-weight-hash", expectedWeight},
 		{"--expected-binary-proof", expectedProof},
 	} {
-		if trimmed := strings.TrimSpace(pin.val); trimmed != "" {
+		if trimmed := tee.TrimASCII(pin.val); trimmed != "" {
 			if b, err := hex.DecodeString(trimmed); err != nil || len(b) != 32 {
 				fmt.Fprintf(stderr, "usage error: %s must be 64 hex characters\n", pin.flagName)
 				return exitUsage
@@ -103,7 +103,7 @@ func runTEEWithClient(args []string, stdout, stderr io.Writer, httpClient *http.
 		struct{ flagName, val string }{"--expected-mrownerconfig", expectedMROwnerConfig},
 	)
 	for _, pin := range measurementPins {
-		if strings.TrimSpace(pin.val) != "" && !tee.ValidateMeasurementPin(pin.val) {
+		if tee.TrimASCII(pin.val) != "" && !tee.ValidateMeasurementPin(pin.val) {
 			fmt.Fprintf(stderr, "usage error: %s must be 96 hex characters\n", pin.flagName)
 			return exitUsage
 		}
@@ -153,7 +153,8 @@ func runTEEWithClient(args []string, stdout, stderr io.Writer, httpClient *http.
 			enc.SetIndent("", "  ")
 			_ = enc.Encode(res)
 		} else {
-			fmt.Fprintf(stdout, "%s  boundary=%s key_id=%s ram_only=%v attested=%v dcap_sig_verified=%v\n",
+			// Bundle-supplied strings are quoted so control characters cannot rewrite the line.
+			fmt.Fprintf(stdout, "%s  boundary=%q key_id=%q ram_only=%v attested=%v dcap_sig_verified=%v\n",
 				res.Status, res.Boundary, res.KeyID, res.RAMOnlyKey, res.Attested, res.QuoteSignatureVerified)
 			if res.OHTTPKeysSHA256 != "" {
 				fmt.Fprintf(stdout, "  ohttp_keys_sha256: %s\n", res.OHTTPKeysSHA256)

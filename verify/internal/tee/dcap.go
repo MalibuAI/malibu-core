@@ -31,7 +31,8 @@ import (
 //  3. QE report_data[0:32] == SHA256(attestation_key || qe_auth_data) and
 //     QE report_data[32:64] is zero, binding the attestation key to the QE.
 //  4. The quote header || TD report body is signed by the attestation key.
-//  5. TD policy: the TD is not a debug TD (TDATTRIBUTES.DEBUG == 0),
+//  5. TD policy: the TD is not a debug TD (TDATTRIBUTES.DEBUG == 0), has no
+//     reserved TUD bits and is not MIGRATABLE,
 //     SEAMATTRIBUTES is zero, MRSIGNERSEAM is zero (Intel-signed TDX module),
 //     and the quote header carries Intel's QE vendor ID.
 //
@@ -59,41 +60,46 @@ const IntelSGXRootCASHA256 = "44a0196b2b99f889b8e149e95b807a350e7424964399e885a7
 
 // Intel TD Quoting Enclave identity (Intel PCS tdx/certification/v4/qe/identity, id "TD_QE").
 const (
-	tdQEMRSignerHex       = "dc9e2a7c6f948f17474e34a7fc43ed030f7c1563f1babddf6340c82e0e54a8c5"
-	tdQEISVProdID         = 2
-	tdQEAttributesHex     = "11000000000000000000000000000000"
-	tdQEAttributesMask    = "fbffffffffffffff0000000000000000"
-	tdQEMiscSelect        = 0x00000000
-	tdQEMiscSelectMask    = 0xffffffff
-	tdQEMinISVSVN         = 4 // Intel PCS TD_QE identity, tcbEvaluationDataNumber 20 (2026-12-10)
-	pckLeafCN             = "Intel SGX PCK Certificate"
-	pckPlatformCACN       = "Intel SGX PCK Platform CA"
-	pckProcessorCACN      = "Intel SGX PCK Processor CA"
-	tdAttributesDebug     = 0x01
-	tdxTDReportSizeTD10   = 584
-	tdxMRSignerSeamOffset = 64
-	tdxSEAMAttrOffset     = 112
-	tdxTDAttrOffset       = 120
-	tdxXFAMOffset         = 128
-	tdxMRTDOffset         = 136
-	tdxMRConfigIDOffset   = 184
-	tdxMROwnerOffset      = 232
-	tdxMROwnerCfgOffset   = 280
-	tdxRTMR0Offset        = 328
-	tdxMeasurementSize    = 48
-	ecdsaSigSize          = 64
-	ecdsaPubKeySize       = 64
-	certDataTypeQE        = 6
-	certDataTypePCK       = 5
-	sgxReportBodySize     = 384
-	qeMiscSelectOffset    = 16
-	qeAttributesOffset    = 48
-	qeMRSignerOffset      = 128
-	qeISVProdIDOffset     = 256
-	qeISVSVNOffset        = 258
-	sgxReportDataOffset   = 320
-	maxQuoteBytes         = 64 << 10
-	maxPCKChainBytes      = 32 << 10
+	tdQEMRSignerHex    = "dc9e2a7c6f948f17474e34a7fc43ed030f7c1563f1babddf6340c82e0e54a8c5"
+	tdQEISVProdID      = 2
+	tdQEAttributesHex  = "11000000000000000000000000000000"
+	tdQEAttributesMask = "fbffffffffffffff0000000000000000"
+	tdQEMiscSelect     = 0x00000000
+	tdQEMiscSelectMask = 0xffffffff
+	tdQEMinISVSVN      = 4 // Intel PCS TD_QE identity, tcbEvaluationDataNumber 20 (2026-12-10)
+	pckLeafCN          = "Intel SGX PCK Certificate"
+	pckPlatformCACN    = "Intel SGX PCK Platform CA"
+	pckProcessorCACN   = "Intel SGX PCK Processor CA"
+	tdAttributesDebug  = 0x01 // TDATTRIBUTES bit 0 (byte 0)
+	// TDATTRIBUTES bits 1-7 (byte 0) are reserved TD-under-debug bits; bit 29
+	// (byte 3, 0x20) is MIGRATABLE. SEPT_VE_DISABLE (bit 28), PKS, KL and
+	// PERFMON are allowed.
+	tdAttributesTUDReserved = 0xfe
+	tdAttributesMigratable  = 0x20
+	tdxTDReportSizeTD10     = 584
+	tdxMRSignerSeamOffset   = 64
+	tdxSEAMAttrOffset       = 112
+	tdxTDAttrOffset         = 120
+	tdxXFAMOffset           = 128
+	tdxMRTDOffset           = 136
+	tdxMRConfigIDOffset     = 184
+	tdxMROwnerOffset        = 232
+	tdxMROwnerCfgOffset     = 280
+	tdxRTMR0Offset          = 328
+	tdxMeasurementSize      = 48
+	ecdsaSigSize            = 64
+	ecdsaPubKeySize         = 64
+	certDataTypeQE          = 6
+	certDataTypePCK         = 5
+	sgxReportBodySize       = 384
+	qeMiscSelectOffset      = 16
+	qeAttributesOffset      = 48
+	qeMRSignerOffset        = 128
+	qeISVProdIDOffset       = 256
+	qeISVSVNOffset          = 258
+	sgxReportDataOffset     = 320
+	maxQuoteBytes           = 64 << 10
+	maxPCKChainBytes        = 32 << 10
 )
 
 // DCAP error codes, shared with the JS verifier and testdata/dcap/vectors.json.
@@ -484,6 +490,12 @@ func checkTDPolicy(body []byte) error {
 	}
 	if body[tdxTDAttrOffset]&tdAttributesDebug != 0 {
 		return dcapErr(DCAPErrTDPolicy, "TD is a debug TD (TDATTRIBUTES.DEBUG=1); its memory is readable by the host")
+	}
+	if body[tdxTDAttrOffset]&tdAttributesTUDReserved != 0 {
+		return dcapErr(DCAPErrTDPolicy, "TD report TDATTRIBUTES has reserved TUD bits set")
+	}
+	if body[tdxTDAttrOffset+3]&tdAttributesMigratable != 0 {
+		return dcapErr(DCAPErrTDPolicy, "TD is migratable (TDATTRIBUTES.MIGRATABLE=1); a migration TD could export its state")
 	}
 	for _, b := range body[tdxSEAMAttrOffset : tdxSEAMAttrOffset+8] {
 		if b != 0 {

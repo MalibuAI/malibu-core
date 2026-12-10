@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -18,14 +19,29 @@ import (
 
 var dcapTestNow = time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
 
+// readFixture reads testdata/dcap/<name>. Binary fixtures are stored as
+// "<file>.hex" (lowercase hex, wrapped) so that they stay reviewable text.
+func readFixture(t *testing.T, name string) []byte {
+	t.Helper()
+	data, err := os.ReadFile("testdata/dcap/" + name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasSuffix(name, ".hex") {
+		return data
+	}
+	b, err := hex.DecodeString(strings.Join(strings.Fields(string(data)), ""))
+	if err != nil {
+		t.Fatalf("%s: %v", name, err)
+	}
+	return b
+}
+
 // loadQuote returns a test vector trimmed to its signed length (the upstream
 // v4 vector carries an unsigned "extra bytes" test marker).
 func loadQuote(t *testing.T, name string) []byte {
 	t.Helper()
-	raw, err := os.ReadFile("testdata/dcap/" + name)
-	if err != nil {
-		t.Fatal(err)
-	}
+	raw := readFixture(t, name)
 	signed := tdxQuoteHeaderSize + tdxTDReportSizeTD10
 	if binary.LittleEndian.Uint16(raw[0:2]) == 5 {
 		signed = tdxQuoteHeaderSize + tdxQuoteV5BodyDescriptor + int(binary.LittleEndian.Uint32(raw[50:54]))
@@ -38,7 +54,7 @@ func TestVerifyDCAPQuoteRealVectors(t *testing.T) {
 	for _, tc := range []struct {
 		file    string
 		version int
-	}{{"tdx_v4_quote.dat", 4}, {"tdx_v5_quote.dat", 5}} {
+	}{{"tdx_v4_quote.dat.hex", 4}, {"tdx_v5_quote.dat.hex", 5}} {
 		raw := loadQuote(t, tc.file)
 		res, err := VerifyDCAPQuote(raw, dcapTestNow)
 		if err != nil {
@@ -56,7 +72,7 @@ func TestVerifyDCAPQuoteRealVectors(t *testing.T) {
 }
 
 func TestVerifyDCAPQuoteRejectsTampering(t *testing.T) {
-	base := loadQuote(t, "tdx_v4_quote.dat")
+	base := loadQuote(t, "tdx_v4_quote.dat.hex")
 	signedEnd := tdxQuoteHeaderSize + tdxTDReportSizeTD10
 	sigStart := signedEnd + 4
 	certStart := sigStart + ecdsaSigSize + ecdsaPubKeySize + 6
@@ -90,7 +106,7 @@ func TestVerifyDCAPQuoteRejectsTampering(t *testing.T) {
 	}
 }
 func TestVerifyDCAPQuoteRejectsExpiredChainAndForeignRoot(t *testing.T) {
-	raw := loadQuote(t, "tdx_v4_quote.dat")
+	raw := loadQuote(t, "tdx_v4_quote.dat.hex")
 	if _, err := VerifyDCAPQuote(raw, time.Date(2050, 1, 1, 0, 0, 0, 0, time.UTC)); err == nil {
 		t.Fatal("expired PCK chain verified")
 	}
@@ -138,7 +154,7 @@ func TestPinnedIntelRootFingerprint(t *testing.T) {
 // report_data cannot be reproduced from synthetic keys, so key binding is
 // expected to fail while DCAP checks are exercised.
 func realQuoteBundle(t *testing.T) AttestationBundle {
-	raw := loadQuote(t, "tdx_v5_quote.dat")
+	raw := loadQuote(t, "tdx_v5_quote.dat.hex")
 	res, err := VerifyDCAPQuote(raw, dcapTestNow)
 	if err != nil {
 		t.Fatal(err)
@@ -163,7 +179,7 @@ func checkByName(res Result, name string) (CheckResult, bool) {
 
 func TestVerifyReportsDCAPAndMeasurementPins(t *testing.T) {
 	bundle := realQuoteBundle(t)
-	dcap, _ := VerifyDCAPQuote(loadQuote(t, "tdx_v5_quote.dat"), dcapTestNow)
+	dcap, _ := VerifyDCAPQuote(loadQuote(t, "tdx_v5_quote.dat.hex"), dcapTestNow)
 	m := dcap.Measurements
 
 	res := Verify([]byte("keys"), bundle, VerifyOptions{
@@ -264,11 +280,7 @@ func TestDCAPSharedVectors(t *testing.T) {
 		if path == nil {
 			continue
 		}
-		der, err := os.ReadFile("testdata/dcap/" + *path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if roots[name], err = parsePCKCert(der); err != nil {
+		if roots[name], err = parsePCKCert(readFixture(t, *path)); err != nil {
 			t.Fatalf("root %s: %v", name, err)
 		}
 	}
@@ -277,8 +289,8 @@ func TestDCAPSharedVectors(t *testing.T) {
 		var raw []byte
 		if v.TrimToSigned {
 			raw = loadQuote(t, v.File)
-		} else if raw, err = os.ReadFile("testdata/dcap/" + v.File); err != nil {
-			t.Fatal(err)
+		} else {
+			raw = readFixture(t, v.File)
 		}
 		root := roots[v.Root]
 		if root == nil {
@@ -305,7 +317,7 @@ func TestDCAPSharedVectors(t *testing.T) {
 }
 
 func TestVerifyDCAPQuoteReportsTDPolicyFields(t *testing.T) {
-	res, err := VerifyDCAPQuote(loadQuote(t, "tdx_v5_quote.dat"), dcapTestNow)
+	res, err := VerifyDCAPQuote(loadQuote(t, "tdx_v5_quote.dat.hex"), dcapTestNow)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -319,7 +331,7 @@ func TestVerifyDCAPQuoteReportsTDPolicyFields(t *testing.T) {
 }
 
 func TestCodeIdentityPinnedRequiresMRTDAndAllRTMRs(t *testing.T) {
-	raw := loadQuote(t, "tdx_v5_quote.dat")
+	raw := loadQuote(t, "tdx_v5_quote.dat.hex")
 	dcap, err := VerifyDCAPQuote(raw, dcapTestNow)
 	if err != nil {
 		t.Fatal(err)
@@ -368,7 +380,7 @@ func TestDCAPFixtureSums(t *testing.T) {
 			return err
 		}
 		rel := strings.TrimPrefix(path, "testdata/dcap/")
-		if !strings.HasSuffix(rel, ".dat") && !strings.HasSuffix(rel, ".der") && rel != "vectors.json" {
+		if !strings.HasSuffix(rel, ".hex") && rel != "vectors.json" {
 			return nil
 		}
 		b, err := os.ReadFile(path)
@@ -393,11 +405,7 @@ func TestDCAPFixtureSums(t *testing.T) {
 // withSyntheticRoot routes Verify's DCAP step through the synthetic test root.
 func withSyntheticRoot(t *testing.T) {
 	t.Helper()
-	der, err := os.ReadFile("testdata/dcap/synthetic/test_root.der")
-	if err != nil {
-		t.Fatal(err)
-	}
-	root, err := parsePCKCert(der)
+	root, err := parsePCKCert(readFixture(t, "synthetic/test_root.der.hex"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -410,10 +418,7 @@ func withSyntheticRoot(t *testing.T) {
 // to its HPKE key bytes.
 func syntheticBundle(t *testing.T, file string) ([]byte, AttestationBundle, []byte) {
 	t.Helper()
-	raw, err := os.ReadFile("testdata/dcap/synthetic/" + file)
-	if err != nil {
-		t.Fatal(err)
-	}
+	raw := readFixture(t, "synthetic/"+file)
 	keys := []byte("malibu dcap synthetic ohttp-keys")
 	sum := sha256.Sum256(keys)
 	rd := append(sum[:], make([]byte, 32)...)
@@ -429,7 +434,7 @@ func syntheticBundle(t *testing.T, file string) ([]byte, AttestationBundle, []by
 
 func TestVerifyBundleVerdictsWithSignedQuote(t *testing.T) {
 	withSyntheticRoot(t)
-	keys, bundle, raw := syntheticBundle(t, "good.dat")
+	keys, bundle, raw := syntheticBundle(t, "good.dat.hex")
 	opts := VerifyOptions{RequireAttested: true, RequireRAMOnlyKey: true, Now: dcapTestNow}
 
 	res := Verify(keys, bundle, opts)
@@ -463,10 +468,27 @@ func TestVerifyBundleVerdictsWithSignedQuote(t *testing.T) {
 	if res = Verify(keys, bad, opts); res.Status != StatusInvalid || res.QuoteSignatureVerified {
 		t.Fatalf("tampered: status=%s dcap=%v", res.Status, res.QuoteSignatureVerified)
 	}
+	assertOnlyDCAPFailure(t, "tampered", res, DCAPErrQuoteSignature)
 
-	_, debug, _ := syntheticBundle(t, "td_debug.dat")
+	_, debug, _ := syntheticBundle(t, "td_debug.dat.hex")
 	if res = Verify(keys, debug, opts); res.Status != StatusInvalid {
 		t.Fatalf("debug TD: status=%s", res.Status)
+	}
+	assertOnlyDCAPFailure(t, "debug TD", res, DCAPErrTDPolicy)
+}
+
+// assertOnlyDCAPFailure checks that the only failed check is the DCAP check,
+// failing with the given code, so the case fails for the reason it names.
+func assertOnlyDCAPFailure(t *testing.T, name string, res Result, code string) {
+	t.Helper()
+	var failed []CheckResult
+	for _, c := range res.Checks {
+		if !c.Passed {
+			failed = append(failed, c)
+		}
+	}
+	if len(failed) != 1 || failed[0].Name != "tdx_quote_dcap_signature" || !strings.Contains(failed[0].Detail, code+":") {
+		t.Fatalf("%s: failed checks %+v, want only tdx_quote_dcap_signature with %s", name, failed, code)
 	}
 }
 
@@ -481,13 +503,29 @@ func TestTrimASCIIOnlyTrimsASCIIWhitespace(t *testing.T) {
 	}
 }
 
-func TestCheckBundleKeysRejectsCaseVariants(t *testing.T) {
-	if err := checkBundleKeys([]byte(`{"boundary":"tee","quote":"00","extra":1}`)); err != nil {
-		t.Fatal(err)
+func TestParseAttestationBundleIsStrict(t *testing.T) {
+	ok := []string{
+		`{"boundary":"tee","quote":"00","extra":1,"nested":{"boundary":1}}`,
+		`{"key_id":null,"attested":null}`,
+		" \n{\"boundary\":\"tee\"}\n",
 	}
-	for _, j := range []string{`{"boundary":"tee","Boundary":"none"}`, `{"ATTESTED":true}`, `{"Quote":"00"}`, `{"ohttp_key\u017f_sha256":""}`} {
-		if err := checkBundleKeys([]byte(j)); err == nil {
-			t.Fatalf("accepted %s", j)
+	for _, j := range ok {
+		if _, err := ParseAttestationBundle([]byte(j)); err != nil {
+			t.Fatalf("rejected %s: %v", j, err)
 		}
+	}
+	bad := []string{
+		`{"boundary":"tee","Boundary":"none"}`, `{"ATTESTED":true}`, `{"Quote":"00"}`, `{"ohttp_key\u017f_sha256":""}`,
+		`{"ram_only_key":true,"ram_only_key":null}`, `{"boundary":"tee","bound\u0061ry":"tee"}`,
+		`{"key_id":123}`, `{"event_log":{"a":1}}`, `{"attested":"true"}`, `{"confinement_hash":[]}`,
+		"\ufeff{}", `[]`, `null`, `"x"`, `{} {}`, `{"a":1`, ``,
+	}
+	for _, j := range bad {
+		if _, err := ParseAttestationBundle([]byte(j)); err == nil {
+			t.Fatalf("accepted %q", j)
+		}
+	}
+	if r := bundleFormatResult(errors.New("x")); r.Status != StatusInvalid || r.Valid || r.Checks[0].Name != "bundle_format" {
+		t.Fatalf("bundle format result: %+v", r)
 	}
 }

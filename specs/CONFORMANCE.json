@@ -17025,6 +17025,7 @@
         "verify/internal/tee/dcap.go:VerifyDCAPQuote",
         "verify/internal/tee/pckcert.go:parsePCKCert",
         "verify/internal/tee/pckcert.go:parsePEMChain",
+        "verify/internal/tee/tee.go:ParseAttestationBundle",
         "verify/internal/tee/dcap.go:verifyQuote",
         "verify/internal/cli/tee.go:runTEEWithClient"
       ],
@@ -17037,7 +17038,7 @@
         "verify/internal/tee/dcap_test.go:TestCodeIdentityPinnedRequiresMRTDAndAllRTMRs",
         "verify/internal/tee/tee_test.go:TestVerifyRequireAttestedFalseAcceptsProxyBundleWithoutQuote",
         "verify/internal/tee/dcap_test.go:TestVerifyBundleVerdictsWithSignedQuote",
-        "verify/internal/tee/dcap_test.go:TestCheckBundleKeysRejectsCaseVariants",
+        "verify/internal/tee/dcap_test.go:TestParseAttestationBundleIsStrict",
         "verify/internal/tee/dcap_diff_test.go:TestDCAPDifferentialCorpus"
       ],
       "journeys": [],

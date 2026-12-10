@@ -28,6 +28,19 @@ import (
 
 var outDir = "testdata/dcap/adversarial"
 
+// writeHex stores binary fixtures as lowercase hex, 64 characters per line,
+// so they stay reviewable as text.
+func writeHex(path string, b []byte) {
+	h := hex.EncodeToString(b)
+	var out strings.Builder
+	for len(h) > 64 {
+		out.WriteString(h[:64] + "\n")
+		h = h[64:]
+	}
+	out.WriteString(h + "\n")
+	must(0, os.WriteFile(path, []byte(out.String()), 0o644))
+}
+
 func must[T any](v T, err error) T {
 	if err != nil {
 		panic(err)
@@ -273,7 +286,7 @@ func buildQuote(o qopts) []byte {
 }
 
 func write(name string, q []byte) {
-	must(0, os.WriteFile(filepath.Join(outDir, name+".dat"), q, 0o644))
+	writeHex(filepath.Join(outDir, name+".dat.hex"), q)
 }
 
 // chain builds a quote from leaf/inter specs (root embedded unless noRoot).
@@ -293,7 +306,7 @@ func compressed(pub *ecdsa.PublicKey) []byte {
 
 func main() {
 	must(0, os.MkdirAll(outDir, 0o755))
-	must(0, os.WriteFile(filepath.Join(outDir, "root.der"), rootDER, 0o644))
+	writeHex(filepath.Join(outDir, "root.der.hex"), rootDER)
 	L, I := leafSpec, interSpec
 
 	// Baselines.
@@ -320,6 +333,10 @@ func main() {
 	q = qopts{chain: pemOf(build(L()), build(I()), rootDER), pckKey: leafKey}
 	q.tdAttributes = [8]byte{0xfe, 0, 0, 0, 0, 0, 0, 0x80}
 	write("10_td_attr_tud_reserved_bits", buildQuote(q))
+	q.tdAttributes = [8]byte{0, 0, 0, 0x10, 0, 0, 0, 0x80} // SEPT_VE_DISABLE + PERFMON
+	write("10a_td_attr_sept_ve_disable_perfmon", buildQuote(q))
+	q.tdAttributes = [8]byte{0, 0, 0, 0x30, 0, 0, 0, 0} // SEPT_VE_DISABLE + MIGRATABLE
+	write("10b_td_attr_migratable", buildQuote(q))
 
 	// Intermediate key not P-256.
 	{

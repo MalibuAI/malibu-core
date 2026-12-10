@@ -115,10 +115,13 @@ Intel SGX Root CA (DER SHA-256
      at most 64 KiB; embedded PCK chain at most 32 KiB) with ECDSA-256-with-P-256
      attestation keys, well-formed signature and certification data with no
      trailing bytes, and nothing but zero padding after the signature data.
-     During parsing, a QE vendor ID other than Intel's
-     `939a7233f79c4ca9940a0db3957f0607` fails with `qe_identity`, and
-     certification data that is not type 6 holding a type 5 PEM PCK chain fails
-     with `no_pck_chain`.
+     Parsing reads the quote front to back and stops at the first problem:
+     size, header and body (including the v5 body descriptor), attestation key
+     type, QE vendor ID (anything other than Intel's
+     `939a7233f79c4ca9940a0db3957f0607` fails with `qe_identity`), signature
+     data, trailing padding, then certification data (anything other than type
+     6 holding a type 5 PEM PCK chain fails with `no_pck_chain`) and its
+     contents.
   2. `chain`: the PEM chain is strictly framed (exact BEGIN/END lines, LF or
      CRLF line ends, blank lines allowed outside blocks, body lines of base64
      characters only, canonical padded base64; trailing NUL bytes ignored) and
@@ -150,9 +153,18 @@ Intel SGX Root CA (DER SHA-256
   6. `attestation_key`: the attestation key is a valid P-256 point.
   7. `quote_signature`: the quote signature over the quote header and TD report
      body (including the v5 body descriptor) verifies under it.
-  8. `td_policy`: the TD is not a debug TD (`TDATTRIBUTES` bit 0 clear),
-     `SEAMATTRIBUTES` is zero, and `MRSIGNERSEAM` is zero (Intel-signed TDX
-     module).
+  8. `td_policy`, checked in this order: `MRSIGNERSEAM` is zero (Intel-signed
+     TDX module); the TD is not a debug TD (`TDATTRIBUTES` bit 0 clear); the
+     reserved TD-under-debug bits (`TDATTRIBUTES` bits 1-7) are clear; the TD
+     is not migratable (`TDATTRIBUTES` bit 29 clear), so no migration TD can
+     export its state; and `SEAMATTRIBUTES` is zero.
+
+  Verifiers MUST read an attestation bundle identically. A body that is not a
+  single JSON object (including one with a leading byte-order mark), that has
+  duplicate top-level keys, a key that differs from a bundle field only in
+  letter case, or a bundle field of the wrong JSON type (`null` means absent)
+  MUST be `INVALID` with the single failed check `bundle_format`. Bundle and
+  pin strings are trimmed of ASCII whitespace (space, tab, CR, LF) only.
 
   The EHBP key binding MUST be checked against the `report_data` of the
   DCAP-verified quote. Measurement pins (MRTD, RTMR0-3, MRCONFIGID, MROWNER,
@@ -172,5 +184,6 @@ Intel SGX Root CA (DER SHA-256
   `tcb_not_evaluated`). The Go and JavaScript verifiers MUST return the same
   outcome and DCAP error code for every entry of the shared vector manifest
   `verify/internal/tee/testdata/dcap/vectors.json`. The web verifier's copy
-  carries the same `SHA256SUMS`, and its CI compares those sums with this
-  repository's default branch.
+  carries the same `SHA256SUMS` and records the commit it was copied from; its
+  CI runs the Go/JS differential corpus at that commit and compares the sums
+  with this repository's default branch daily.

@@ -18,6 +18,7 @@ type KeyBudgetStore interface {
 	KeyBudgets(ctx context.Context, accountID string) ([]billing.KeyBudget, error)
 	SetKeyBudget(ctx context.Context, accountID, keyID string, budget *int64, resetSpent bool, now time.Time) (billing.KeyBudget, error)
 	InheritKeyBudget(ctx context.Context, accountID, fromKey, toKey string, now time.Time) (billing.KeyBudget, error)
+	ResetKeySpend(ctx context.Context, accountID, keyID string, now time.Time) (billing.KeyBudget, error)
 }
 
 const keyBudgetBodyLimit = 1 << 10
@@ -45,8 +46,10 @@ func (s *Service) listKeyBudgets(w http.ResponseWriter, r *http.Request, account
 }
 
 // putKeyBudget sets or clears one key's budget. Body:
-// {"budget_credits": <int >= 0 | null>, "reset_spent": <bool>}; a missing
-// budget_credits field is refused so a typo cannot clear a budget.
+// {"budget_credits": <int >= 0 | null>, "reset_spent": <bool>}. Without
+// budget_credits the body must be {"reset_spent": true}, which resets the
+// spend and keeps the budget; otherwise a missing field is refused so a typo
+// cannot clear a budget.
 func (s *Service) putKeyBudget(w http.ResponseWriter, r *http.Request, accountID, keyID string) {
 	store, ok := s.keyBudgetStore(w)
 	if !ok {
@@ -67,8 +70,18 @@ func (s *Service) putKeyBudget(w http.ResponseWriter, r *http.Request, accountID
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(&req); err != nil || dec.More() || len(req.BudgetCredits) == 0 {
+	if err := dec.Decode(&req); err != nil || dec.More() || (len(req.BudgetCredits) == 0 && !req.ResetSpent) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Body must be {\"budget_credits\": integer or null, \"reset_spent\": bool}")
+		return
+	}
+	if len(req.BudgetCredits) == 0 {
+		b, err := store.ResetKeySpend(r.Context(), accountID, keyID, s.now().UTC())
+		if err != nil {
+			s.cfg.Logger.Warn().Err(err).Msg("key budget reset failed")
+			writeError(w, http.StatusServiceUnavailable, "server_error", "key_budgets_unavailable", "Key budgets are unavailable; retry shortly")
+			return
+		}
+		writeJSON(w, http.StatusOK, b)
 		return
 	}
 	var budget *int64

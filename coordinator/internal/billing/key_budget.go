@@ -17,8 +17,8 @@ import (
 // the USDC and promo bounds; for a routed prepaid hold, its charge or, until
 // charged, its bound. prepaid_request_keys keeps, per request, how much of
 // that cost is counted toward the key (counted_credits) and how much is not
-// (base_credits: cost that existed before the key was attributed, or that was
-// counted before the key's last reset). prepaid_key_budgets keeps each key's
+// (base_credits: charges settled before the key took the request over or
+// before the key's last reset; holds still open then keep counting). prepaid_key_budgets keeps each key's
 // running spent_credits, the sum of counted_credits of its requests in the
 // current epoch. After every write that changes a request's cost the request
 // is synced: its cost is recomputed and the difference applied to the key, so
@@ -41,12 +41,13 @@ CREATE TABLE IF NOT EXISTS prepaid_request_keys (
     account_id TEXT NOT NULL,
     request_id TEXT NOT NULL,
     key_id TEXT NOT NULL,
-    epoch_unix_ns INTEGER NOT NULL CHECK(epoch_unix_ns >= 0),
+    epoch_unix_ns INTEGER NOT NULL CHECK(epoch_unix_ns >= -1),
     base_credits INTEGER NOT NULL DEFAULT 0 CHECK(base_credits >= 0),
     counted_credits INTEGER NOT NULL DEFAULT 0 CHECK(counted_credits >= 0),
     created_unix_ns INTEGER NOT NULL CHECK(created_unix_ns >= 0),
     PRIMARY KEY(account_id, request_id)
 );
+CREATE INDEX IF NOT EXISTS idx_prepaid_request_keys_key ON prepaid_request_keys(account_id, key_id);
 `
 
 // ErrKeyBudgetExceeded reports a hold the key's budget cannot cover, or a
@@ -140,6 +141,23 @@ SELECT
 	return cost, nil
 }
 
+// requestSettledCostTx is the part of a request's cost already charged:
+// the fleet hold's charges and the routed prepaid charges. It never falls.
+func requestSettledCostTx(ctx context.Context, q allowanceDB, accountID, requestID string) (int64, error) {
+	var settled int64
+	err := q.QueryRowContext(ctx, `
+SELECT
+  COALESCE((SELECT ph.charged_credits FROM prepaid_holds ph WHERE ph.account_id = ?1 AND ph.request_id = ?2), 0)
++ COALESCE((SELECT SUM(rc.gross_credits)
+              FROM routed_holds rh JOIN routed_billing_charges rc ON rc.hold_id = rh.hold_id
+             WHERE rh.account_id = ?1 AND rh.request_id = ?2 AND rh.funding = 'prepaid'), 0)`,
+		accountID, requestID).Scan(&settled)
+	if err != nil {
+		return 0, fmt.Errorf("key budget: settled cost: %w", err)
+	}
+	return settled, nil
+}
+
 // keyAdmission is prepared before an admission writes its hold and finished
 // after it.
 type keyAdmission struct {
@@ -179,9 +197,9 @@ SELECT key_id FROM prepaid_request_keys WHERE account_id = ? AND request_id = ?`
 		if err != nil {
 			return a, err
 		}
-		// Cost the request already had (a hold admitted without a key) is
-		// not this key's.
-		base, err := requestPrepaidCostTx(ctx, q, accountID, requestID)
+		// Charges the request settled before the key took it over are not
+		// the key's; holds still open are, until they settle.
+		base, err := requestSettledCostTx(ctx, q, accountID, requestID)
 		if err != nil {
 			return a, err
 		}
@@ -237,15 +255,22 @@ SELECT key_id, epoch_unix_ns, base_credits, counted_credits FROM prepaid_request
 		return keyRow{}, err
 	}
 	if epoch != kr.epoch {
-		base += counted
-		counted = 0
-		epoch = kr.epoch
+		// After a reset only the request's settled charges stay out of the
+		// key's spend; its open holds count again until they settle.
+		settled, err := requestSettledCostTx(ctx, q, accountID, requestID)
+		if err != nil {
+			return keyRow{}, err
+		}
+		base, counted, epoch = settled, 0, kr.epoch
 	}
 	cost, err := requestPrepaidCostTx(ctx, q, accountID, requestID)
 	if err != nil {
 		return keyRow{}, err
 	}
-	next := max(cost-base, 0)
+	// base is settled charges, which are never undone, so cost does not
+	// fall below it; min keeps that true if it ever did.
+	base = min(base, cost)
+	next := cost - base
 	delta := next - counted
 	if _, err := q.ExecContext(ctx, `
 UPDATE prepaid_request_keys SET epoch_unix_ns = ?, base_credits = ?, counted_credits = ?
@@ -334,9 +359,37 @@ UPDATE prepaid_key_budgets SET budget_credits = ?, spent_credits = ?, epoch_unix
 	return out, nil
 }
 
-// InheritKeyBudget moves a rotated key's budget and spend to its replacement:
-// toKey takes fromKey's budget and adds fromKey's spend to its own, and
-// fromKey keeps no budget. Requests started by fromKey stay attributed to it.
+// ResetKeySpend counts a key's spend again from now and keeps its budget.
+func (s *Store) ResetKeySpend(ctx context.Context, accountID, keyID string, now time.Time) (KeyBudget, error) {
+	if accountID == "" || !ValidKeyID(keyID) {
+		return KeyBudget{}, ErrPrepaidInvalid
+	}
+	var out KeyBudget
+	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		kr, err := ensureKeyRowTx(ctx, conn, accountID, keyID, now)
+		if err != nil {
+			return err
+		}
+		kr.epoch = max(now.UTC().UnixNano(), kr.epoch+1)
+		kr.spent = 0
+		if _, err := conn.ExecContext(ctx, `
+UPDATE prepaid_key_budgets SET spent_credits = 0, epoch_unix_ns = ?, updated_at_utc = ?
+ WHERE account_id = ? AND key_id = ?`, kr.epoch, now.UTC().Format(time.RFC3339Nano), accountID, keyID); err != nil {
+			return fmt.Errorf("key budget: reset: %w", err)
+		}
+		out = keyBudgetView(keyID, kr)
+		return nil
+	})
+	if err != nil {
+		return KeyBudget{}, err
+	}
+	return out, nil
+}
+
+// InheritKeyBudget moves a rotated key's budget, spend and requests to its
+// replacement, so later holds and charges of those requests count toward
+// toKey. fromKey is left with no budget and no spend. Repeating the call
+// changes nothing: an empty fromKey leaves toKey as it is.
 func (s *Store) InheritKeyBudget(ctx context.Context, accountID, fromKey, toKey string, now time.Time) (KeyBudget, error) {
 	if accountID == "" || !ValidKeyID(fromKey) || !ValidKeyID(toKey) || fromKey == toKey {
 		return KeyBudget{}, ErrPrepaidInvalid
@@ -351,20 +404,34 @@ func (s *Store) InheritKeyBudget(ctx context.Context, accountID, fromKey, toKey 
 		if err != nil {
 			return err
 		}
-		if ok {
+		if !ok {
+			out = keyBudgetView(toKey, to)
+			return nil
+		}
+		// Requests counted in fromKey's current epoch keep their counted
+		// amount; older ones are marked stale (-1) and rebase on their next
+		// sync, as after a reset.
+		if _, err := conn.ExecContext(ctx, `
+UPDATE prepaid_request_keys
+   SET key_id = ?1,
+       epoch_unix_ns = CASE WHEN epoch_unix_ns = ?2 THEN ?3 ELSE -1 END
+ WHERE account_id = ?4 AND key_id = ?5`, toKey, from.epoch, to.epoch, accountID, fromKey); err != nil {
+			return fmt.Errorf("key budget: inherit requests: %w", err)
+		}
+		if from.budget != nil {
 			to.budget = from.budget
-			to.spent += from.spent
-			stamp := now.UTC().Format(time.RFC3339Nano)
-			if _, err := conn.ExecContext(ctx, `
+		}
+		to.spent += from.spent
+		stamp := now.UTC().Format(time.RFC3339Nano)
+		if _, err := conn.ExecContext(ctx, `
 UPDATE prepaid_key_budgets SET budget_credits = ?, spent_credits = ?, updated_at_utc = ?
  WHERE account_id = ? AND key_id = ?`, nullableCredits(to.budget), to.spent, stamp, accountID, toKey); err != nil {
-				return fmt.Errorf("key budget: inherit: %w", err)
-			}
-			if _, err := conn.ExecContext(ctx, `
-UPDATE prepaid_key_budgets SET budget_credits = NULL, updated_at_utc = ?
+			return fmt.Errorf("key budget: inherit: %w", err)
+		}
+		if _, err := conn.ExecContext(ctx, `
+UPDATE prepaid_key_budgets SET budget_credits = NULL, spent_credits = 0, updated_at_utc = ?
  WHERE account_id = ? AND key_id = ?`, stamp, accountID, fromKey); err != nil {
-				return fmt.Errorf("key budget: inherit: %w", err)
-			}
+			return fmt.Errorf("key budget: inherit: %w", err)
 		}
 		out = keyBudgetView(toKey, to)
 		return nil

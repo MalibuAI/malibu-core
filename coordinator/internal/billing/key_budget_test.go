@@ -207,10 +207,11 @@ func TestKeyBudgetResetCountsRetriesOfEarlierRequests(t *testing.T) {
 	if _, err := store.SetKeyBudget(ctx, "acct", "key_a", budgetPtr(500_000), true, allowanceTestNow.Add(time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	if d := admit("old", 400_000, false); !d.Held {
+	// The hold still open at the reset counts again with what the retry adds.
+	if d := admit("old", 300_000, false); !d.Held {
 		t.Fatalf("retry within the budget %+v", d)
 	}
-	if d := admit("old", 400_000, false); !d.KeyBudgetShort {
+	if d := admit("old", 200_000, false); !d.KeyBudgetShort {
 		t.Fatalf("second retry past the budget %+v", d)
 	}
 	if d := admit("new", 200_000, true); !d.KeyBudgetShort {
@@ -224,6 +225,147 @@ func TestKeyBudgetResetCountsRetriesOfEarlierRequests(t *testing.T) {
 	}
 	if d := admit("zero", 0, true); !d.KeyBudgetShort {
 		t.Fatalf("a spent-out key started a zero-bound request %+v", d)
+	}
+}
+
+// SPEC-052-R006: a retry that replaces an unbilled closed hold counts its own
+// bound, after a reset and when the key took over a keyless request, whose
+// open hold counts toward the key.
+func TestKeyBudgetRetryReplacingUnbilledHold(t *testing.T) {
+	_, store := newRequestAndBillingStores(t)
+	ctx := context.Background()
+	prepaidAccount(t, store, "acct", 10_000_000)
+	admit := func(request, key string, bound int64, canStart bool) PrepaidDecision {
+		t.Helper()
+		d, err := store.AdmitPrepaidForKey(ctx, "acct", request, "model-a", key, bound, canStart, allowanceTestNow.Add(2*time.Second))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return d
+	}
+	closeHold := func(request string, times int) {
+		t.Helper()
+		for range times {
+			if err := store.ClosePrepaidHold(ctx, "acct", request, allowanceTestNow); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if d := admit("old", "key_a", 1_000_000, true); !d.Held {
+		t.Fatalf("%+v", d)
+	}
+	closeHold("old", 1)
+	if _, err := store.SetKeyBudget(ctx, "acct", "key_a", budgetPtr(1000), true, allowanceTestNow.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if d := admit("old", "key_a", 900_000, false); !d.KeyBudgetShort {
+		t.Fatalf("a retry replacing an unbilled hold escaped the budget after a reset %+v", d)
+	}
+	if d := admit("old", "key_a", 1000, false); !d.Held {
+		t.Fatalf("%+v", d)
+	}
+	if got := keyBudgetOf(t, store, "acct", "key_a"); got.SpentCredits != 1000 {
+		t.Fatalf("key_a %+v", got)
+	}
+
+	if _, err := store.SetKeyBudget(ctx, "acct", "key_b", budgetPtr(3_000_000), false, allowanceTestNow); err != nil {
+		t.Fatal(err)
+	}
+	if d := admit("r", "", 2_000_000, true); !d.Held {
+		t.Fatalf("%+v", d)
+	}
+	if d := admit("r", "key_b", 500, false); !d.Held {
+		t.Fatalf("%+v", d)
+	}
+	if got := keyBudgetOf(t, store, "acct", "key_b"); got.SpentCredits != 2_000_500 {
+		t.Fatalf("key_b took over an open keyless hold: %+v, want 2000500", got)
+	}
+	closeHold("r", 2)
+	if d := admit("r", "key_b", 3_100_000, false); !d.KeyBudgetShort {
+		t.Fatalf("a retry replacing a taken-over unbilled hold escaped the budget %+v", d)
+	}
+	if d := admit("r", "key_b", 2_900_000, false); !d.Held {
+		t.Fatalf("%+v", d)
+	}
+	if got := keyBudgetOf(t, store, "acct", "key_b"); got.SpentCredits != 2_900_000 {
+		t.Fatalf("key_b %+v", got)
+	}
+}
+
+// SPEC-052-R006: a routed spillover opened after a reset keeps counting when
+// the request's fleet hold settles below its bound.
+func TestKeyBudgetResetThenSpilloverThenFleetRelease(t *testing.T) {
+	store := openTestBillingStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	seedPrepaidAccount(t, store, "acct-prepaid", 1_000)
+	if _, err := store.SetKeyBudget(ctx, "acct-prepaid", "key_r", budgetPtr(300), false, now); err != nil {
+		t.Fatal(err)
+	}
+	if d, err := store.AdmitPrepaidForKey(ctx, "acct-prepaid", "spill-1", "test-model", "key_r", 250, true, now); err != nil || !d.Held {
+		t.Fatalf("%+v err %v", d, err)
+	}
+	if _, err := store.SetKeyBudget(ctx, "acct-prepaid", "key_r", budgetPtr(300), true, now.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ClosePrepaidHold(ctx, "acct-prepaid", "spill-1", now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+		AccountID: "acct-prepaid", RequestID: "spill-1",
+		Model: "deepseek/deepseek-v4.1-flash-uncensored", NormalizedModel: "deepseek/deepseek-v4.1-flash-uncensored",
+		Funding: RoutedFundingPrepaid, MaxPromptTokens: 100_000, MaxOutputTokens: 50_000,
+		PromptRatePerMtok: 1000, CompletionRateMtok: 2000, GlobalMultiplierPPM: 1_000_000,
+		KeyID: "key_r", Now: now.Add(2 * time.Second),
+	}); !errors.Is(err, ErrKeyBudgetExceeded) {
+		t.Fatalf("routed 200 on top of the open fleet 250 passed a 300 budget: %v", err)
+	}
+	if _, err := store.ChargePrepaidHolds(ctx, now.Add(prepaidChargeDelay), time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+		AccountID: "acct-prepaid", RequestID: "spill-1",
+		Model: "deepseek/deepseek-v4.1-flash-uncensored", NormalizedModel: "deepseek/deepseek-v4.1-flash-uncensored",
+		Funding: RoutedFundingPrepaid, MaxPromptTokens: 100_000, MaxOutputTokens: 50_000,
+		PromptRatePerMtok: 1000, CompletionRateMtok: 2000, GlobalMultiplierPPM: 1_000_000,
+		KeyID: "key_r", Now: now.Add(prepaidChargeDelay),
+	}); err != nil {
+		t.Fatalf("routed 200 after the fleet hold settled at 0: %v", err)
+	}
+	if got := keyBudgetOf(t, store, "acct-prepaid", "key_r"); got.SpentCredits != 200 {
+		t.Fatalf("key_r %+v, want the open routed 200", got)
+	}
+	if d, err := store.AdmitPrepaidForKey(ctx, "acct-prepaid", "r2", "test-model", "key_r", 200, true, now.Add(prepaidChargeDelay)); err != nil || !d.KeyBudgetShort {
+		t.Fatalf("new 200 next to the open routed 200 passed a 300 budget %+v err %v", d, err)
+	}
+}
+
+// SPEC-052-R006: a request released below its pre-reset cost still counts
+// what it adds after the reset.
+func TestKeyBudgetResetThenReleaseThenRetry(t *testing.T) {
+	_, store := newRequestAndBillingStores(t)
+	ctx := context.Background()
+	prepaidAccount(t, store, "acct", 10_000_000)
+	if _, err := store.SetKeyBudget(ctx, "acct", "key_a", budgetPtr(5_000_000), false, allowanceTestNow); err != nil {
+		t.Fatal(err)
+	}
+	if d, err := store.AdmitPrepaidForKey(ctx, "acct", "r1", "model-a", "key_a", 3_000_000, true, allowanceTestNow); err != nil || !d.Held {
+		t.Fatalf("%+v err %v", d, err)
+	}
+	if _, err := store.SetKeyBudget(ctx, "acct", "key_a", budgetPtr(5_000_000), true, allowanceTestNow.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ClosePrepaidHold(ctx, "acct", "r1", allowanceTestNow); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ChargePrepaidHolds(ctx, allowanceTestNow.Add(prepaidChargeDelay), time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if d, err := store.AdmitPrepaidForKey(ctx, "acct", "r1", "model-a", "key_a", 2_000_000, false, allowanceTestNow.Add(2*time.Second)); err != nil || !d.Held {
+		t.Fatalf("%+v err %v", d, err)
+	}
+	if got := keyBudgetOf(t, store, "acct", "key_a"); got.SpentCredits != 2_000_000 {
+		t.Fatalf("retry after reset and release, key spent %+v, want 2000000", got)
 	}
 }
 
@@ -259,11 +401,15 @@ func TestKeyBudgetRetryUnderAnotherKey(t *testing.T) {
 	if d := admit("r9", "", 400_000, true); !d.Held {
 		t.Fatalf("%+v", d)
 	}
-	if d := admit("r9", "key_c", 200_000, false); !d.Held {
+	// key_c takes over the keyless request, open hold included.
+	if d := admit("r9", "key_c", 200_000, false); !d.KeyBudgetShort {
+		t.Fatalf("taking over an open 400000 hold with 200000 more passed a 500000 budget %+v", d)
+	}
+	if d := admit("r9", "key_c", 100_000, false); !d.Held {
 		t.Fatalf("%+v", d)
 	}
-	if got := keyBudgetOf(t, store, "acct", "key_c"); got.SpentCredits != 200_000 {
-		t.Fatalf("key_c took over a keyless request: %+v, want only its own 200000", got)
+	if got := keyBudgetOf(t, store, "acct", "key_c"); got.SpentCredits != 500_000 {
+		t.Fatalf("key_c %+v", got)
 	}
 	if got := keyBudgetOf(t, store, "acct", "key_a"); got.SpentCredits != 100_000 {
 		t.Fatalf("key_a %+v", got)
@@ -288,8 +434,30 @@ func TestKeyBudgetInheritOnRotation(t *testing.T) {
 	if d, err := store.AdmitPrepaidForKey(ctx, "acct", "r2", "model-a", "key_new", 300_000, true, allowanceTestNow); err != nil || !d.KeyBudgetShort {
 		t.Fatalf("replacement key went past the inherited budget %+v err %v", d, err)
 	}
-	if old := keyBudgetOf(t, store, "acct", "key_old"); old.BudgetCredits != nil {
-		t.Fatalf("old key kept its budget %+v", old)
+	if old := keyBudgetOf(t, store, "acct", "key_old"); old.BudgetCredits != nil || old.SpentCredits != 0 {
+		t.Fatalf("old key kept its budget or spend %+v", old)
+	}
+	// A repeated call (a gateway retry) changes nothing.
+	again, err := store.InheritKeyBudget(ctx, "acct", "key_old", "key_new", allowanceTestNow)
+	if err != nil || again.BudgetCredits == nil || *again.BudgetCredits != 500_000 || again.SpentCredits != 300_000 {
+		t.Fatalf("repeated inherit %+v err %v", again, err)
+	}
+	// The old key's request now counts toward the new key: a retry of it is
+	// the new key's, and its release lowers the new key's spend.
+	if d, err := store.AdmitPrepaidForKey(ctx, "acct", "r1", "model-a", "key_new", 100_000, false, allowanceTestNow); err != nil || !d.Held {
+		t.Fatalf("retry of the rotated request under the new key %+v err %v", d, err)
+	}
+	if err := store.ClosePrepaidHold(ctx, "acct", "r1", allowanceTestNow); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ClosePrepaidHold(ctx, "acct", "r1", allowanceTestNow); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ChargePrepaidHolds(ctx, allowanceTestNow.Add(prepaidChargeDelay), time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if got := keyBudgetOf(t, store, "acct", "key_new"); got.SpentCredits != 0 {
+		t.Fatalf("an unbilled rotated request still counts toward the new key: %+v", got)
 	}
 	if _, err := store.InheritKeyBudget(ctx, "acct", "key_new", "key_new", allowanceTestNow); !errors.Is(err, ErrPrepaidInvalid) {
 		t.Fatalf("self inherit: %v", err)

@@ -29,6 +29,9 @@ func TestKeyBudgetEndpoints(t *testing.T) {
 	if rec := h.putBudget("acct", "key_1", `{"budget_credits":2500000,"reset_spent":true}`); rec.Code != http.StatusOK {
 		t.Fatalf("reset: %d %s", rec.Code, rec.Body)
 	}
+	if rec := h.putBudget("acct", "key_1", `{"reset_spent":true}`); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"budget_credits":2500000`) {
+		t.Fatalf("reset keeping the budget: %d %s", rec.Code, rec.Body)
+	}
 	rec := h.call(http.MethodGet, "key-budgets", "acct", "")
 	var list struct {
 		Data []struct {
@@ -44,7 +47,7 @@ func TestKeyBudgetEndpoints(t *testing.T) {
 	if other := h.call(http.MethodGet, "key-budgets", "acct_other", ""); !strings.Contains(other.Body.String(), `"data":[]`) {
 		t.Fatalf("another account sees the budget: %s", other.Body)
 	}
-	for _, bad := range []string{`{}`, `{"budget_credits":-1}`, `{"budget_credits":1.5}`, `{"budget_credits":"5"}`, `{"budget_credits":1,"extra":1}`, `not json`} {
+	for _, bad := range []string{`{}`, `{"reset_spent":false}`, `{"budget_credits":-1}`, `{"budget_credits":1.5}`, `{"budget_credits":"5"}`, `{"budget_credits":1,"extra":1}`, `not json`} {
 		if rec := h.putBudget("acct", "key_1", bad); rec.Code != http.StatusBadRequest {
 			t.Fatalf("body %s: %d %s", bad, rec.Code, rec.Body)
 		}

@@ -15,6 +15,12 @@ func IsPoolModelID(model string) bool {
 	if norm := NormalizeModelKey(trimmed); strings.HasPrefix(norm, "pool/") {
 		return true
 	}
+	// Any "pool" path segment is reserved, matching the coordinator gate.
+	for _, segment := range strings.Split(trimmed, "/") {
+		if strings.TrimSpace(segment) == "pool" {
+			return true
+		}
+	}
 	return false
 }
 

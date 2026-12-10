@@ -7,6 +7,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/augstar/macprovider-coordinator/internal/poolmanifest"
 )
 
 // #117: the approved public IDs resolve to their catalog keys, with or
@@ -156,5 +158,55 @@ func TestMalibuPrefixResolvesLikeLegacyID(t *testing.T) {
 	}
 	if checked < 500 {
 		t.Fatalf("too few malibu/ cases checked: %d", checked)
+	}
+}
+
+// Only declared free SKUs bill $0 on a wholesale statement; any other id
+// ending in -free bills as its paid model.
+func TestIsWholesaleFreeSKUOnlyDeclaredSKUs(t *testing.T) {
+	for _, in := range []string{"mlx-community/Llama-3.2-3B-Instruct-4bit-free", " MLX-COMMUNITY/llama-3.2-3b-instruct-4bit-free "} {
+		if !IsWholesaleFreeSKU(in) {
+			t.Errorf("IsWholesaleFreeSKU(%q) = false, want declared free SKU", in)
+		}
+	}
+	for _, in := range []string{
+		"mlx-community/Llama-3.2-3B-Instruct-4bit", "anthropic/claude-opus-5.5-free", "claude-opus-5.5-free",
+		"deepseek/deepseek-v4.1-flash-uncensored-free", "llama-3.2-3b-instruct-4bit-free", "meta-llama/llama-3.2-3b-instruct-free",
+		"malibu/mlx-community/llama-3.2-3b-instruct-4bit-free", "-free", "",
+	} {
+		if IsWholesaleFreeSKU(in) {
+			t.Errorf("IsWholesaleFreeSKU(%q) = true, want paid", in)
+		}
+	}
+}
+
+// The coordinator pool gate covers every spelling NormalizeModelKey folds
+// into pool/, so no alias reaches a pool model past it.
+func TestPoolGateCoversNormalizedPoolSpellings(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "..", "test", "fixtures", "model-key-golden.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Cases map[string]string `json:"cases"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	inputs := []string{"pool/x", "POOL/x", " pool/x", "qwen/pool/x", "openai/pool/x", "mlx-community/pool/x", "google/pool/x",
+		"meta-llama/pool/x", "nvidia/pool/x", "Qwen/Pool/x", "qwen/pool/x-free", "qwen/pool/x-4bit", "malibu/pool/x",
+		"malibu/qwen/pool/x", "mlx-community/qwen/pool/x", "qwen/ pool /x", "acme/pool/x"}
+	for in := range doc.Cases {
+		inputs = append(inputs, in, "qwen/"+in, "pool/"+in)
+	}
+	for _, in := range inputs {
+		if strings.HasPrefix(NormalizeModelKey(in), "pool/") && !poolmanifest.IsPoolModelID(in) {
+			t.Errorf("NormalizeModelKey(%q) = %q but the pool gate misses it", in, NormalizeModelKey(in))
+		}
+	}
+	for in := range doc.Cases {
+		if poolmanifest.IsPoolModelID(in) {
+			t.Errorf("legacy model %q gated as a pool id", in)
+		}
 	}
 }

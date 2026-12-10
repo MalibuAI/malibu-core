@@ -1045,3 +1045,24 @@ func TestWriteErrorEnvelopeRetryableField(t *testing.T) {
 		}
 	}
 }
+
+// TEE models are served only by the gateway's TEE route: a pool provider
+// never matches a -tee model, whichever side carries the id.
+func TestProviderMatchesRequestNeverServesTEEModels(t *testing.T) {
+	s := &Server{}
+	tee := "deepseek/deepseek-v4.1-flash-uncensored-tee"
+	for _, model := range []string{tee, "DeepSeek/DeepSeek-V4.1-Flash-Uncensored-TEE", "deepseek-v4.1-flash-uncensored-tee", "malibu/deepseek-v4.1-flash-uncensored-tee", tee + "-free", " " + tee + " "} {
+		if s.providerMatchesRequest(pool.Provider{ModelID: tee}, model, nil) {
+			t.Errorf("pool provider advertising %q matched TEE request %q", tee, model)
+		}
+	}
+	if s.providerMatchesRequest(pool.Provider{ModelID: "dealignai/DeepSeek-V4.1-Flash-1017-UNCENSORED-TEE"}, "dealignai/DeepSeek-V4.1-Flash-1017-UNCENSORED-TEE", nil) {
+		t.Error("pool provider advertising a -tee artifact must not match it")
+	}
+	if !s.providerMatchesRequest(pool.Provider{ModelID: "deepseek/deepseek-v4.1-flash-uncensored"}, "deepseek/deepseek-v4.1-flash-uncensored", nil) {
+		t.Error("non-TEE model must still match its provider")
+	}
+	if s.providerMatchesRequest(pool.Provider{ModelID: tee}, "fast-class", &config.ModelClassConfig{Objective: "cheap", Members: []string{tee}}) {
+		t.Error("a model class must not reach a -tee provider")
+	}
+}

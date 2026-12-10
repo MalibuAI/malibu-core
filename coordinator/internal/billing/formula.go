@@ -271,11 +271,20 @@ func modelsEquivalentWithoutPublicIDs(a, b string) bool {
 	return na != "" && na == normalizeModelKeyWithoutPublicIDs(b)
 }
 
-// IsWholesaleFreeSKU reports whether the original buyer model string is the
-// D1a / SPEC-006 free alias (trailing -free). Callers MUST pass the
-// unmodified request_log.model, not NormalizeModelKey output.
+// wholesaleFreeSKUs are the declared D1a / SPEC-006 free SKU wire ids. Only
+// these bill $0 on a wholesale statement; any other id ending in -free is
+// billed as its paid model.
+var wholesaleFreeSKUs = map[string]struct{}{
+	"mlx-community/llama-3.2-3b-instruct-4bit-free": {},
+}
+
+// IsWholesaleFreeSKU reports whether the original buyer model string is a
+// declared D1a / SPEC-006 free SKU (case-insensitive, trimmed, exact).
+// Callers MUST pass the unmodified request_log.model, not NormalizeModelKey
+// output.
 func IsWholesaleFreeSKU(model string) bool {
-	return strings.HasSuffix(strings.ToLower(strings.TrimSpace(model)), "-free")
+	_, ok := wholesaleFreeSKUs[strings.ToLower(strings.TrimSpace(model))]
+	return ok
 }
 
 // MatchesNormalizedKey reports whether model aligns with an already-

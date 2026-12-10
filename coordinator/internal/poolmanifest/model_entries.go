@@ -628,9 +628,21 @@ func ParsePoolModelID(id string) (poolID, slug string, ok bool) {
 	return m[1], m[2], true
 }
 
-// IsPoolModelID reports whether id is in the reserved pool/ namespace.
+// IsPoolModelID reports whether id is in the reserved pool/ namespace. Any
+// "pool" path segment counts, so a namespaced spelling that model-key
+// normalization could fold into pool/ (for example qwen/pool/x) is gated as
+// a pool id too.
 func IsPoolModelID(id string) bool {
-	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(id)), "pool/")
+	key := strings.ToLower(strings.TrimSpace(id))
+	if strings.HasPrefix(key, "pool/") {
+		return true
+	}
+	for _, segment := range strings.Split(key, "/") {
+		if strings.TrimSpace(segment) == "pool" {
+			return true
+		}
+	}
+	return false
 }
 
 // RuntimeSourceFormat is the artifact hash algorithm a runtime class serves

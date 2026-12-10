@@ -9584,6 +9584,11 @@ func (s *Server) classForRequestWithBYOMContext(model string, providers []pool.P
 }
 
 func (s *Server) providerMatchesRequest(provider pool.Provider, model string, class *config.ModelClassConfig) bool {
+	// TEE models are served only by the gateway's TEE route; a pool provider
+	// never serves one, whichever side carries the -tee id.
+	if isTEEModelID(model) || isTEEModelID(provider.ModelID) {
+		return false
+	}
 	// A pool/ model id matches only a session bound (SPEC-047-R011) to
 	// exactly that entry; no served-model-name equivalence applies.
 	if poolmanifest.IsPoolModelID(model) {
@@ -11427,6 +11432,13 @@ func (s *Server) settlementEnforceMode() bool {
 
 func poolSettlementRequiresEnforce(mode string) bool {
 	return strings.TrimSpace(mode) == billing.RouteSnapshotModeEnforce
+}
+
+// isTEEModelID reports whether id names a TEE-only model (-tee suffix, raw or
+// after model-key normalization).
+func isTEEModelID(id string) bool {
+	raw := strings.ToLower(strings.TrimSpace(id))
+	return strings.HasSuffix(raw, "-tee") || strings.HasSuffix(billing.NormalizeModelKey(raw), "-tee")
 }
 
 func modelIDEqual(a, b string) bool {

@@ -138,7 +138,7 @@ def build_manifest(
         if not isinstance(proof_banned, list) or not set(DEFAULT_BANNED_SYMBOL_PREFIXES) <= set(proof_banned):
             raise ValueError("binary-zdr-proof banned_prefixes must include the full default banned policy")
         scanned = bp_json.get("symbols_scanned")
-        if bp_json.get("symbol_extractor") in (None, "", "override") or not isinstance(scanned, int) or scanned <= 0:
+        if bp_json.get("symbol_extractor") in (None, "", "override") or not isinstance(scanned, int) or isinstance(scanned, bool) or scanned <= 0:
             raise ValueError("binary-zdr-proof must come from a real symbol scan of the binary")
         binary_name = str(bp_json.get("binary_name", ""))
         binary_sha = str(bp_json.get("binary_sha256", ""))

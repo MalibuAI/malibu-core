@@ -100,6 +100,7 @@ class TestConfinementManifest(unittest.TestCase):
             "weakened_policy": {"banned_prefixes": []},
             "override_extractor": {"symbol_extractor": "override"},
             "no_symbols": {"symbols_scanned": 0},
+            "bool_symbols": {"symbols_scanned": True},
             "name_mismatch": {"binary_name": "gateway"},
         }
         for label, overrides in cases.items():

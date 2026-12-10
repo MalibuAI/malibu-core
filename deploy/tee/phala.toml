@@ -1,0 +1,32 @@
+# Phala Cloud CLI project file for the TEE staging CVM (deploy/tee/README.md).
+# Deploy from this directory with
+#   phala deploy --pre-launch-script pre-launch.sh
+# phala.toml has no pre-launch key (phala CLI 1.3.1), so the flag is required:
+# without it the CVM gets Phala's default script, the seccomp profile is never
+# installed and tee-router fails to start (fail closed). No CVM identifier is
+# committed: pass --cvm-id <vm-uuid> when updating.
+# Needs a phala CLI release with `phala port-policy` (else [port_policy] is
+# silently ignored) and dstack OS >= 0.5.9.
+
+compose_file = "docker-compose.staging.yaml"
+# Untracked; holds the secret values. Never commit it (see .gitignore here).
+env_file = ".env.staging"
+# Containers use logging driver none; keep the guest log endpoint closed too.
+public_logs = false
+# No host/system info endpoint; the TCB info (event log, app_compose) stays
+# public so anyone can reproduce compose_hash (README "Verifying a deployment").
+public_sysinfo = false
+public_tcbinfo = true
+# Containers start only after the guest has a trusted time (TLS validity).
+secure_time = true
+
+# Recorded in app-compose.json, so it is part of the measured compose_hash.
+[port_policy]
+restrict_mode = true
+ports = [
+  # Caddy. The Phala gateway terminates TLS and prepends a PROXY v2 header;
+  # Caddy requires it (fallback_policy require) to recover the client IP.
+  { port = 8080, pp = true },
+  # dstack guest agent: public attestation info (compose_hash, TCB). No PROXY.
+  { port = 8090 },
+]

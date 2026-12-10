@@ -1,0 +1,514 @@
+#!/usr/bin/env python3
+"""Check a deployed app_compose.json against reviewed repo state; print compose_hash.
+
+Usage: from a clean checkout of the origin/main TIP (trusted code), never from
+a checkout of the deployed commit:
+
+    git fetch origin && git checkout --detach origin/main
+    python3 deploy/tee/verify_app_compose.py app_compose.json --commit <deployed commit>
+    python3 deploy/tee/verify_app_compose.py app_compose.json          # find candidate commits
+
+app_compose.json is `tcb_info.app_compose` from the dstack guest agent (port
+8090), saved byte for byte. compose_hash = sha256 of exactly those bytes.
+
+Trust order: everything here runs from the trusted checkout. The deployed
+commit X is only read as git objects (`git --no-replace-objects`), and no file
+of X is executed until X is proven to be reviewed main code.
+
+It reports a match only if all of these hold, in this order:
+
+1. Trusted checkout: this checkout's HEAD is on the first-parent chain of
+   <base-ref> (after `git fetch`), it is clean for the deployment paths and
+   has no assume-unchanged / skip-worktree entries there; `origin` is the
+   GitHub repository --repo (default MalibuAI/malibu-core).
+2. X is on the FIRST-PARENT chain of <base-ref> (itself a squash/merge result
+   on main, not a side-branch, PR-branch or unmerged commit), and (via `gh
+   api`) a push-to-main run of .github/workflows/ci.yml has a successful
+   `ci-required` job for X and for the commit that last changed the compose
+   file before X (the pins proof). `--skip-ci-check` drops the CI part with a
+   loud warning. It prints X, the pinned source and how far main is ahead.
+3. Only then: X's deployment files are exported from the raw git blobs
+   (regular files only; a .gitattributes content attribute on them is
+   refused) to a temp dir; X's own `scripts/check_tee_compose.py --require-pinned` runs there
+   (reviewed code of X; needs PyYAML), and the trusted image_inputs.py checks
+   that the pinned image-source-commit is on main's first-parent chain and
+   that its inputs hash to the pinned image-inputs-id.
+4. The whole document matches X's exported files (trusted logic below):
+   * strict JSON: UTF-8, no duplicate keys at any level, no raw CR;
+   * key set: every key known, the keys this deployment sets present;
+   * docker_compose_file / pre_launch_script equal the repo files byte for
+     byte; allowed_envs equals the compose file's `${NAME:?...}` names;
+     port_policy equals phala.toml, with exact JSON types;
+   * every launch setting pinned (PINNED, PINNED_IF_PRESENT, OPTIONAL_ONE_OF,
+     requirements) and the forbidden keys absent or empty;
+   * the remaining platform metadata (name, salt, env_pubkey, version,
+     default_gateway_domain) has exact type str and is printed.
+"""
+
+from __future__ import annotations
+
+import sys
+
+sys.dont_write_bytecode = True  # never leave or rely on .pyc files next to trusted code
+
+import argparse  # noqa: E402
+import hashlib  # noqa: E402
+import json  # noqa: E402
+import os  # noqa: E402
+import re  # noqa: E402
+import subprocess  # noqa: E402
+import tempfile  # noqa: E402
+import tomllib  # noqa: E402
+import types  # noqa: E402
+from pathlib import Path  # noqa: E402
+from typing import Any, Callable  # noqa: E402
+
+DEPLOY_DIR = Path(__file__).resolve().parent
+REPO_ROOT = DEPLOY_DIR.parent.parent
+CI_WORKFLOW = ".github/workflows/ci.yml"
+# Paths whose working-tree state must equal HEAD before the comparison.
+PROVENANCE_PATHS = ["deploy/tee", "scripts/check_tee_compose.py", "security/confinement"]
+
+# Required, exact value and exact type.
+PINNED: dict[str, Any] = {
+    "runner": "docker-compose",
+    "public_logs": False,
+    "public_sysinfo": False,
+    "public_tcbinfo": True,
+    "kms_enabled": True,
+    "secure_time": True,
+    "manifest_version": 2,
+}
+REQUIRED = set(PINNED) | {"docker_compose_file", "pre_launch_script", "allowed_envs", "port_policy"}
+# Optional; when present, exactly this value and type.
+PINNED_IF_PRESENT: dict[str, Any] = {
+    "key_provider": "kms",
+    "local_key_provider_enabled": False,
+    "no_instance_id": False,
+    "gateway_enabled": True,
+    "tproxy_enabled": True,
+}
+# Optional; when present, one of these values (exact type; None means JSON null).
+OPTIONAL_ONE_OF: dict[str, list[Any]] = {
+    "swap_size": [None, 0, "0"],
+    "snapshotter": [None, "overlayfs"],
+    "storage_fs": ["ext4"],
+    "key_provider_id": [None, ""],
+    "event_log_version": [None, 1, 2],
+    "storage_discard": [None, False],
+}
+FEATURES = {"kms", "tproxy-net"}
+# requirements: absent, null, or an object with only these keys and values.
+REQUIREMENTS_ONE_OF: dict[str, list[Any]] = {
+    "tdx_measure_acpi_tables": [None, True],
+    "health_check": [None, True, False],
+}
+FORBIDDEN = {"bash_script", "init_script", "docker_config", "verity_volumes"}
+METADATA = {"name", "salt", "env_pubkey", "version", "default_gateway_domain"}
+KNOWN_KEYS = (
+    REQUIRED | set(PINNED_IF_PRESENT) | set(OPTIONAL_ONE_OF) | FORBIDDEN | METADATA | {"features", "requirements"}
+)
+
+
+class DuplicateKey(ValueError):
+    pass
+
+
+def _no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise DuplicateKey(key)
+        out[key] = value
+    return out
+
+
+def _same(a: Any, b: Any) -> bool:
+    """Equal with exact JSON types (True is not 1, 0 is not False)."""
+    return type(a) is type(b) and a == b
+
+
+def _one_of(value: Any, allowed: list[Any]) -> bool:
+    return any(_same(value, a) for a in allowed)
+
+
+def expected_allowed_envs(compose_text: str) -> set[str]:
+    return set(re.findall(r"\$\{([A-Z][A-Z0-9_]*):\?", compose_text))
+
+
+def _ports(policy: Any) -> Any:
+    if not isinstance(policy, dict) or type(policy.get("ports")) is not list:
+        return None
+    out = []
+    for entry in policy["ports"]:
+        if type(entry) is not dict or set(entry) - {"port", "pp"} or "port" not in entry:
+            return None
+        if type(entry["port"]) is not int or ("pp" in entry and type(entry["pp"]) is not bool):
+            return None
+        out.append((entry["port"], entry.get("pp", False)))
+    return sorted(out)
+
+
+def verify(raw: bytes, deploy_dir: Path = DEPLOY_DIR) -> tuple[list[str], dict[str, Any]]:
+    """Return (errors, metadata values). Pure: no git, no subprocess."""
+    if b"\r" in raw:
+        return ["app_compose.json contains a raw CR byte"], {}
+    try:
+        doc = json.loads(raw.decode("utf-8"), object_pairs_hook=_no_duplicates)
+    except DuplicateKey as exc:
+        return [f"app_compose.json has a duplicate key {exc.args[0]!r}"], {}
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return [f"app_compose.json is not UTF-8 JSON: {exc}"], {}
+    if type(doc) is not dict:
+        return ["app_compose.json must be a JSON object"], {}
+    errors: list[str] = []
+    compose_text = (deploy_dir / "docker-compose.staging.yaml").read_bytes().decode("utf-8")
+    prelaunch = (deploy_dir / "pre-launch.sh").read_bytes().decode("utf-8")
+    phala = tomllib.loads((deploy_dir / "phala.toml").read_bytes().decode("utf-8"))
+
+    for key in sorted(set(doc) - KNOWN_KEYS):
+        errors.append(f"unknown key {key!r}")
+    for key in sorted(REQUIRED - set(doc)):
+        errors.append(f"missing key {key!r}")
+
+    for key, want in (("docker_compose_file", compose_text), ("pre_launch_script", prelaunch)):
+        if not _same(doc.get(key), want):
+            errors.append(f"{key} differs from the repo file (byte comparison)")
+        elif "\r" in doc[key]:
+            errors.append(f"{key} contains CR")
+        elif re.search(r"[^\x20-\x7e\n]", doc[key]):
+            errors.append(f"{key} contains a character other than printable ASCII and newline")
+    envs = doc.get("allowed_envs")
+    want_envs = expected_allowed_envs(compose_text)
+    if (
+        type(envs) is not list
+        or any(type(e) is not str for e in envs)
+        or len(envs) != len(set(envs))
+        or set(envs) != want_envs
+    ):
+        got = {e for e in envs if type(e) is str} if type(envs) is list else set()
+        errors.append(f"allowed_envs must be exactly {sorted(want_envs)} (strings, no duplicates); differs by {sorted(got ^ want_envs)}")
+    policy, want_policy = doc.get("port_policy"), phala.get("port_policy", {})
+    if (
+        type(policy) is not dict
+        or set(policy) != {"restrict_mode", "ports"}
+        or not _same(policy.get("restrict_mode"), want_policy.get("restrict_mode"))
+        or _ports(policy) is None
+        or _ports(policy) != _ports(want_policy)
+    ):
+        errors.append(f"port_policy must equal phala.toml [port_policy] with exact types, got {policy!r}")
+
+    for key, want in PINNED.items():
+        if key in doc and not _same(doc[key], want):
+            errors.append(f"{key} must be {want!r}, got {doc[key]!r}")
+    for key in ("public_logs", "public_sysinfo", "public_tcbinfo", "secure_time"):
+        if not _same(PINNED[key], phala.get(key)):
+            errors.append(f"verifier pin {key}={PINNED[key]!r} disagrees with phala.toml")
+    for key, want in PINNED_IF_PRESENT.items():
+        if key in doc and not _same(doc[key], want):
+            errors.append(f"{key} must be {want!r} when present, got {doc[key]!r}")
+    if "gateway_enabled" not in doc and "tproxy_enabled" not in doc:
+        errors.append("gateway_enabled (or legacy tproxy_enabled) must be present and true")
+    for key, allowed in OPTIONAL_ONE_OF.items():
+        if key in doc and not _one_of(doc[key], allowed):
+            errors.append(f"{key} must be absent or one of {allowed!r}, got {doc[key]!r}")
+    if "features" in doc:
+        feats = doc["features"]
+        if type(feats) is not list or any(type(f) is not str for f in feats) or not set(feats) <= FEATURES:
+            errors.append(f"features must be a list of strings from {sorted(FEATURES)}, got {feats!r}")
+    if "requirements" in doc and doc["requirements"] is not None:
+        req = doc["requirements"]
+        if type(req) is not dict:
+            errors.append(f"requirements must be absent, null or an object, got {req!r}")
+        else:
+            for key in sorted(set(req) - set(REQUIREMENTS_ONE_OF)):
+                errors.append(f"requirements.{key} is not allowed")
+            for key, allowed in REQUIREMENTS_ONE_OF.items():
+                if key in req and not _one_of(req[key], allowed):
+                    errors.append(f"requirements.{key} must be one of {allowed!r}, got {req[key]!r}")
+    for key in sorted(FORBIDDEN & set(doc)):
+        if doc[key] not in (None, "", []):
+            errors.append(f"{key} must be absent or empty, got {doc[key]!r}")
+    info: dict[str, Any] = {}
+    for key in sorted(METADATA & set(doc)):
+        if type(doc[key]) is not str and not (key == "salt" and doc[key] is None):
+            errors.append(f"{key} must be a string, got {type(doc[key]).__name__}")
+        info[key] = doc[key]
+    return errors, info
+
+
+GhApi = Callable[[str], Any]
+DEFAULT_REPO = "MalibuAI/malibu-core"
+COMPOSE_PATH = "deploy/tee/docker-compose.staging.yaml"
+PRELAUNCH_PATH = "deploy/tee/pre-launch.sh"
+
+
+def _run(cmd: list[str], repo: Path, **kw: Any) -> subprocess.CompletedProcess[str]:
+    if cmd and cmd[0] == "git":
+        cmd = ["git", "--no-replace-objects", *cmd[1:]]
+    env = {**os.environ, "GIT_NO_REPLACE_OBJECTS": "1"}
+    return subprocess.run(cmd, cwd=repo, capture_output=True, text=True, check=False, env=env, **kw)
+
+
+def _gh_api(path: str) -> Any:
+    r = subprocess.run(["gh", "api", path], capture_output=True, text=True, check=False)
+    if r.returncode != 0:
+        raise RuntimeError(r.stderr.strip() or f"gh api {path} failed")
+    return json.loads(r.stdout)
+
+
+GITHUB_REMOTE_RE = re.compile(
+    r"^(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)"
+    r"([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?\Z"
+)
+
+
+def repo_slug(repo: Path, remote: str) -> str:
+    url = _run(["git", "remote", "get-url", remote], repo).stdout.strip()
+    m = GITHUB_REMOTE_RE.match(url)
+    if not m:
+        raise RuntimeError(f"remote {remote!r} is not a GitHub repository")
+    return m.group(1)
+
+
+def ci_required_passed(slug: str, sha: str, branch: str, gh: GhApi) -> bool:
+    """True if a push-to-<branch> run of .github/workflows/ci.yml for `sha` has a
+    successful `ci-required` job in its latest attempt. A run cancelled by a newer
+    push counts once `ci-required` is re-run on it and passes."""
+    runs = gh(f"repos/{slug}/actions/runs?head_sha={sha}&event=push&branch={branch}&per_page=100")
+    for run in runs.get("workflow_runs", []):
+        if (run.get("head_sha") != sha or run.get("event") != "push" or run.get("head_branch") != branch
+                or run.get("path") != CI_WORKFLOW):
+            continue
+        jobs = gh(f"repos/{slug}/actions/runs/{run['id']}/jobs?filter=latest&per_page=100")
+        if any(j.get("name") == "ci-required" and j.get("conclusion") == "success" for j in jobs.get("jobs", [])):
+            return True
+    return False
+
+
+def first_parent_chain(repo: Path, base_ref: str) -> list[str]:
+    r = _run(["git", "rev-list", "--first-parent", base_ref], repo)
+    return r.stdout.split() if r.returncode == 0 else []
+
+
+def hidden_entries(repo: Path) -> str:
+    """assume-unchanged (lowercase tag) / skip-worktree (S) entries hide edits from `git status`."""
+    out = _run(["git", "ls-files", "-v", "--", *PROVENANCE_PATHS], repo).stdout
+    return "\n".join(line for line in out.splitlines() if line[:1].islower() or line.startswith("S "))
+
+
+CONTENT_ATTRIBUTES = ("export-subst", "ident", "filter", "eol", "text")
+
+
+def content_attributes(repo: Path, commit: str) -> list[str]:
+    """Attributes of `commit`'s own .gitattributes that would rewrite the deployment paths."""
+    names = _run(["git", "ls-tree", "-r", "-z", "--name-only", "--full-tree", commit, "--", *PROVENANCE_PATHS], repo)
+    paths = [n for n in names.stdout.split("\0") if n]
+    if not paths:
+        return []
+    r = _run(["git", "check-attr", "-z", "--source", commit, *CONTENT_ATTRIBUTES, "--", *paths], repo)
+    if r.returncode != 0:
+        return [f"git check-attr failed: {r.stderr.strip()}"]
+    fields = r.stdout.split("\0")
+    return [f"{fields[k]}: {fields[k + 1]}={fields[k + 2]}" for k in range(0, len(fields) - 2, 3)
+            if fields[k + 2] != "unspecified"]
+
+
+def export_commit(repo: Path, commit: str, dest: Path) -> None:
+    """Write PROVENANCE_PATHS of `commit` under dest from the raw git blobs
+    (trusted image_inputs.export: ls-tree + cat-file --batch, re-hashed, no
+    replace refs, regular files only). No attribute or filter applies."""
+    attrs = content_attributes(repo, commit)
+    if attrs:
+        raise RuntimeError(f"{commit}: .gitattributes sets content attributes on deployment paths: {attrs}")
+    try:
+        _trusted_image_inputs().export(repo, dest, commit, tuple(PROVENANCE_PATHS))
+    except SystemExit as exc:
+        raise RuntimeError(f"export of {commit} refused: {exc}") from None
+
+
+def _trusted_image_inputs() -> Any:
+    """The trusted checkout's image_inputs.py, compiled from its source bytes
+    (never from a cached .pyc)."""
+    path = DEPLOY_DIR / "image_inputs.py"
+    module = types.ModuleType("trusted_image_inputs")
+    module.__file__ = str(path)
+    sys.modules["trusted_image_inputs"] = module
+    exec(compile(path.read_bytes(), str(path), "exec"), module.__dict__)  # noqa: S102 (trusted checkout)
+    return module
+
+
+def default_pin_check(repo: Path, compose_text: str, base_ref: str) -> str:
+    """The pinned source commit, checked by the TRUSTED image_inputs.py. Raises on failure."""
+    try:
+        return _trusted_image_inputs().pin_source(repo, compose_text, base_ref) or "unpinned"
+    except SystemExit as exc:
+        raise RuntimeError(str(exc)) from None
+
+
+def provenance(
+    repo: Path,
+    base_ref: str,
+    commit: str,
+    export_dir: Path,
+    fetch: bool = True,
+    checker: list[str] | None = None,
+    ci_check: bool = True,
+    gh: GhApi | None = None,
+    pin_check: Callable[[Path, str, str], str] | None = None,
+    expected_repo: str = DEFAULT_REPO,
+) -> tuple[list[str], list[str]]:
+    """(errors, notes). On success X's deployment files are exported to export_dir."""
+    notes: list[str] = []
+    remote, _, branch = base_ref.partition("/")
+    if fetch:
+        r = _run(["git", "fetch", "--quiet", remote, branch], repo)
+        if r.returncode != 0:
+            return [f"git fetch {remote} {branch} failed: {r.stderr.strip()}"], notes
+
+    # 1. The checkout this code runs from must itself be reviewed main code.
+    errors: list[str] = []
+    chain = first_parent_chain(repo, base_ref)
+    tip = _run(["git", "rev-parse", "HEAD"], repo).stdout.strip()
+    if tip not in chain:
+        errors.append(f"this checkout ({tip}) is not on the first-parent chain of {base_ref}: "
+                      f"run the verifier from {base_ref}'s tip, never from the deployed commit")
+    status = _run(["git", "status", "--porcelain", "--", *PROVENANCE_PATHS], repo)
+    ignored = _run(["git", "status", "--porcelain", "--ignored", "--", *PROVENANCE_PATHS], repo).stdout.splitlines()
+    python_files = [line for line in ignored if line.startswith("!! ") and re.search(r"(\.pyc?|__pycache__/?)$", line)]
+    if python_files:
+        errors.append(f"ignored Python files under {PROVENANCE_PATHS} (remove them, e.g. `git clean -fdX deploy/tee`): "
+                      + ", ".join(line[3:] for line in python_files))
+    if status.returncode != 0 or status.stdout.strip():
+        errors.append(f"checkout is not clean for {PROVENANCE_PATHS}: {status.stdout.strip() or status.stderr.strip()}")
+    hidden = hidden_entries(repo)
+    if hidden:
+        errors.append(f"assume-unchanged / skip-worktree entries under {PROVENANCE_PATHS}: {hidden}")
+    try:
+        slug = repo_slug(repo, remote)
+        notes.append(f"repository: {slug}")
+        if slug.lower() != expected_repo.lower():
+            errors.append(f"{remote} is {slug}, expected {expected_repo} (pass --repo to verify another repository)")
+    except RuntimeError as exc:
+        errors.append(str(exc))
+        slug = ""
+    if errors:
+        return errors, notes
+
+    # 2. X must be reviewed main code before any of its files is used.
+    r = _run(["git", "rev-parse", "--verify", "--quiet", f"{commit}^{{commit}}"], repo)
+    sha = r.stdout.strip()
+    if r.returncode != 0 or not re.fullmatch(r"[0-9a-f]{40}", sha):
+        return [f"{commit!r} is not a commit here (fetch it?)"], notes
+    if sha not in chain:
+        return [f"deployed commit {sha} is not on the first-parent chain of {base_ref}: it was not itself "
+                "merged (squash or merge commit) into the reviewed branch; nothing from it was run"], notes
+    behind = _run(["git", "rev-list", "--count", f"{sha}..{base_ref}"], repo).stdout.strip()
+    subject = _run(["git", "log", "-1", "--format=%cs %s", sha], repo).stdout.strip()
+    notes.append(f"deployed commit: {sha} ({subject})")
+    notes.append(f"{base_ref} is {behind} commit(s) ahead of it: check this is the intended release, not a rollback")
+    pins_commit = _run(["git", "log", "--first-parent", "-1", "--format=%H", sha, "--", COMPOSE_PATH], repo).stdout.strip()
+    if ci_check:
+        for label, c in (("deployed commit", sha), ("last compose change (pins proof)", pins_commit)):
+            if not c or (label != "deployed commit" and c == sha):
+                continue
+            try:
+                if not ci_required_passed(slug, c, branch, gh or _gh_api):
+                    errors.append(f"no successful `ci-required` job from a push to {branch} for the {label} {c}")
+            except (RuntimeError, OSError, ValueError, KeyError) as exc:
+                errors.append(f"cannot check CI for {c} ({exc}); install/authenticate `gh` or pass --skip-ci-check")
+    else:
+        notes.append("WARNING: --skip-ci-check: the `ci-required` results on the reviewed branch were NOT verified")
+    if errors:
+        return errors, notes
+
+    # 3. Reviewed: export X's files and run X's checker; trusted pin check.
+    try:
+        export_commit(repo, sha, export_dir)
+    except RuntimeError as exc:
+        return [str(exc)], notes
+    cmd = checker if checker is not None else [sys.executable, "-B", "-P", "scripts/check_tee_compose.py", "--require-pinned"]
+    chk = _run(cmd, export_dir)
+    if chk.returncode != 0:
+        errors.append(f"{sha}: check_tee_compose.py --require-pinned failed: {(chk.stderr or chk.stdout).strip()}")
+    compose_text = (export_dir / COMPOSE_PATH).read_text()
+    try:
+        source = (pin_check or default_pin_check)(repo, compose_text, base_ref)
+        ahead = _run(["git", "rev-list", "--count", f"{source}..{base_ref}"], repo).stdout.strip()
+        notes.append(
+            f"pinned image-source-commit: {source} ({base_ref} is {ahead or '?'} commit(s) ahead of it); "
+            f"reproduce the pinned images from this trusted checkout with `DETERMINISM=1 bash "
+            f"deploy/tee/build-images.sh pins --base {base_ref} --compose-from {sha}` (README step 3)"
+        )
+        notes.append(f"REMINDER: both GHCR packages must be public (the CVM pulls without credentials): "
+                     f"`bash deploy/tee/build-images.sh check-public --compose-from {sha}` must pass before deploying")
+    except RuntimeError as exc:
+        errors.append(f"pinned image-source-commit check failed: {exc}")
+    return errors, notes
+
+
+def find_commits(repo: Path, base_ref: str, raw: bytes) -> list[str]:
+    """First-parent commits of base_ref whose compose file and pre-launch.sh equal the document's."""
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+        want = (doc["docker_compose_file"], doc["pre_launch_script"])
+    except (ValueError, KeyError, TypeError, UnicodeDecodeError):
+        return []
+    changes = _run(["git", "log", "--first-parent", "--format=%H", base_ref, "--", COMPOSE_PATH, PRELAUNCH_PATH], repo)
+    found = []
+    for c in changes.stdout.split():
+        files = tuple(_run(["git", "show", f"{c}:{path}"], repo).stdout for path in (COMPOSE_PATH, PRELAUNCH_PATH))
+        if files == want:
+            found.append(c)
+    return found
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("app_compose", type=Path)
+    parser.add_argument("--commit", help="the deployed commit (omit to list candidate main commits)")
+    parser.add_argument("--base-ref", default="origin/main", help="reviewed branch (default origin/main)")
+    parser.add_argument("--repo", default=None, help=f"expected GitHub repository of the remote (default {DEFAULT_REPO})")
+    parser.add_argument("--no-fetch", action="store_true", help="do not `git fetch` the base ref first")
+    parser.add_argument("--skip-ci-check", action="store_true",
+                        help="DANGEROUS: do not require green `ci-required` push runs (no gh / API access)")
+    args = parser.parse_args(argv)
+    raw = args.app_compose.read_bytes()
+    if not args.commit:
+        if not args.no_fetch:
+            remote, _, branch = args.base_ref.partition("/")
+            _run(["git", "fetch", "--quiet", remote, branch], REPO_ROOT)
+        found = find_commits(REPO_ROOT, args.base_ref, raw)
+        for c in found:
+            print(f"candidate: {c} (compose file and pre-launch.sh equal the document from here until the next change)")
+        print("re-run with --commit <candidate> (normally the newest)" if found else
+              f"no commit on the first-parent chain of {args.base_ref} has this compose file and pre-launch.sh",
+              file=sys.stderr)
+        return 2 if found else 1
+    with tempfile.TemporaryDirectory() as tmp:
+        export = Path(tmp) / "deployed"
+        errors, notes = provenance(REPO_ROOT, args.base_ref, args.commit, export, fetch=not args.no_fetch,
+                                   ci_check=not args.skip_ci_check, expected_repo=args.repo or DEFAULT_REPO)
+        for note in notes:
+            print(note, file=sys.stderr if note.startswith(("WARNING", "REMINDER")) else sys.stdout)
+        if args.skip_ci_check:
+            print("!" * 72 + "\nWARNING: CI results not verified (--skip-ci-check). Do not rely on this run alone.\n"
+                  + "!" * 72, file=sys.stderr)
+        if export.is_dir():
+            doc_errors, info = verify(raw, export / "deploy" / "tee")
+            errors += doc_errors
+            for key, value in sorted(info.items()):
+                print(f"platform field {key}: {json.dumps(value)}")
+        elif not errors:
+            errors.append("internal: the deployed commit's files were not exported")
+    for err in errors:
+        print(f"verify_app_compose: {err}", file=sys.stderr)
+    if errors:
+        return 1
+    print(f"app_compose.json matches reviewed, pinned commit {args.commit}")
+    print("compose_hash:", hashlib.sha256(raw).hexdigest())
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

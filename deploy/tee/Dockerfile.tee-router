@@ -1,0 +1,55 @@
+# Malibu tee-router image for the TEE staging CVM (deploy/tee/README.md).
+#
+# Build context is the repository root (gateway/go.mod replaces sibling
+# modules with ../<module>).
+#
+#   docker buildx build -f deploy/tee/Dockerfile.tee-router --platform linux/amd64 \
+#     --build-arg SOURCE_DATE_EPOCH=315532800 \
+#     --output type=image,rewrite-timestamp=true .
+#
+# The go build line is byte-for-byte the flag set of
+# gateway/scripts/build-tee-router.sh (the single owner of the enclave build):
+# CGO_ENABLED=0 GOENV=off GOFLAGS=-mod=readonly GOWORK=off linux/amd64,
+# -trimpath -buildvcs=false -tags zdr_ramonly, no -ldflags. The binary is not
+# stripped, so scripts/release/verify_binary_zdr.py can read its symbol table.
+#
+# This Dockerfile does NOT run the binary ZDR gate. Only images produced by
+# deploy/tee/build-images.sh are gated: it runs verify_binary_zdr.py
+# --require-static (zero exceptions) on the binary exported from this exact
+# build before pushing, and again on the binary pulled back from the pushed
+# digest. Do not deploy an image built any other way.
+
+# golang:1.26.11-bookworm (multi-arch index digest)
+FROM golang:1.26.11-bookworm@sha256:ea47ee45f1284d60f9cc09cb2c3bb4f508c256b640bd8bb30342ff13d1adcb52 AS build
+
+ARG SOURCE_DATE_EPOCH=0
+ENV CGO_ENABLED=0 \
+    GOOS=linux \
+    GOARCH=amd64 \
+    GOENV=off \
+    GOWORK=off \
+    GOTOOLCHAIN=local \
+    GOFLAGS=-mod=readonly
+
+WORKDIR /src
+COPY gateway/go.mod gateway/go.sum gateway/
+COPY ehbp/go.mod ehbp/
+COPY relayblind/go.mod relayblind/
+COPY ss58/go.mod ss58/go.sum ss58/
+RUN cd gateway && go mod download
+
+COPY ehbp/ ehbp/
+COPY relayblind/ relayblind/
+COPY ss58/ ss58/
+COPY gateway/ gateway/
+
+RUN cd gateway \
+ && go build -trimpath -buildvcs=false -tags zdr_ramonly -o /out/tee-router ./cmd/tee-router
+
+# gcr.io/distroless/static-debian12:nonroot (multi-arch index digest)
+FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab
+
+COPY --from=build /out/tee-router /usr/local/bin/tee-router
+
+USER 65532:65532
+ENTRYPOINT ["/usr/local/bin/tee-router"]

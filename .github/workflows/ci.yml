@@ -386,6 +386,151 @@ jobs:
             gateway/dist/tee-router-linux-amd64.confinement-manifest.json
           if-no-files-found: error
 
+  tee-compose-check:
+    name: tee staging compose allowlist check
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+
+      - name: Install Python test dependencies
+        run: python3 -m pip install --quiet --require-hashes --only-binary=pyyaml -r deploy/tee/requirements-check.txt
+
+      # While deploy/tee/docker-compose.staging.yaml says `x-malibu-pin-state:
+      # unpinned` every pin field must be the literal <pin>.
+      - name: Check deploy/tee compose, phala.toml, pre-launch.sh and README
+        run: python3 scripts/check_tee_compose.py
+
+      - name: Checker mutation tests, image-inputs id, app_compose verifier
+        run: |
+          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest -v \
+            scripts.tests.test_check_tee_compose \
+            scripts.tests.test_tee_image_inputs \
+            scripts.tests.test_verify_app_compose
+
+  tee-images:
+    name: tee images (build + ZDR gate + determinism; pinned-image check when the compose changes)
+    # Merge gate for deploy/tee. Always runs, so ci-required sees an explicit
+    # result; when nothing image-related changed it reports that and passes
+    # without touching registries. Pushing to GHCR happens only in
+    # .github/workflows/tee-images.yml on main.
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      # Full history: the merge base and the pinned image-source-commit.
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # images=1: image inputs, deploy/tee, the checker or the confinement
+      # profiles changed since the merge base. pins=1: the compose file changed
+      # (pins, pin state or anything measured). Unknown base: both 1.
+      - name: Detect what changed (stdlib only)
+        id: changes
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+        # Fails unless the output is exactly `images=<0|1>` and `pins=<0|1>`, so a
+        # crash can never read as "nothing changed".
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$(python3 deploy/tee/image_inputs.py changes --base "$BASE")"
+          echo "$out"
+          if [[ ! "$out" =~ ^images=([01])$'\n'pins=([01])$ ]]; then
+            echo "::error::unexpected change-detection output"
+            exit 1
+          fi
+          printf 'images=%s\npins=%s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" >>"$GITHUB_OUTPUT"
+
+      - name: Nothing image-related changed
+        if: steps.changes.outputs.images == '0' && steps.changes.outputs.pins == '0'
+        run: |
+          echo "tee images - no image inputs, deploy/tee, checker or confinement changes since the merge base; build skipped (pins not affected)" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Set up Python
+        if: steps.changes.outputs.images == '1' || steps.changes.outputs.pins == '1'
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+
+      - name: Install Python test dependencies
+        if: steps.changes.outputs.images == '1' || steps.changes.outputs.pins == '1'
+        run: python3 -m pip install --quiet --require-hashes --only-binary=pyyaml -r deploy/tee/requirements-check.txt
+
+      # Go provides `go tool nm` for the binary ZDR gate (same extractor as CI).
+      - name: Set up Go
+        if: steps.changes.outputs.images == '1' || steps.changes.outputs.pins == '1'
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: gateway/go.mod
+          cache: false
+
+      # build-images.sh creates its own builder from the BuildKit image pinned
+      # in deploy/tee/buildkit-image.txt (an image input).
+      - name: Build HEAD's images, gate tee-router, rebuild --no-cache
+        if: steps.changes.outputs.images == '1'
+        env:
+          DETERMINISM: "1"
+          OUT_DIR: ${{ runner.temp }}/tee-images
+        run: bash deploy/tee/build-images.sh build
+
+      # Pins describe the build of their image-source-commit, not HEAD, so they
+      # are re-proven only when the compose file changes. The source commit
+      # must be on main's first-parent chain (PR: the PR base; push: the pushed
+      # main), and it is rebuilt with ITS OWN build-images.sh; digests and proof
+      # must equal the pins. A repin to an older source is flagged in the
+      # summary. Unpinned: no-op.
+      # The proof records the symbol extractor (`go tool nm`), so the pinned
+      # build is reproduced with the Go version of the SOURCE commit's
+      # gateway/go.mod (HEAD's go.mod when unpinned).
+      - name: Select the Go version of the pinned image-source-commit
+        if: steps.changes.outputs.pins == '1'
+        env:
+          PINS_BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.sha }}
+          SOURCE_GO_MOD: ${{ runner.temp }}/pins-source/go.mod
+        run: |
+          mkdir -p "$(dirname "$SOURCE_GO_MOD")"
+          python3 deploy/tee/image_inputs.py show --rev HEAD --path deploy/tee/docker-compose.staging.yaml >"$RUNNER_TEMP/pins-compose.yaml"
+          source="$(python3 deploy/tee/image_inputs.py pin-source --compose "$RUNNER_TEMP/pins-compose.yaml" --base "$PINS_BASE")"
+          if [ "$source" = unpinned ]; then source=HEAD; fi
+          python3 deploy/tee/image_inputs.py show --rev "$source" --path gateway/go.mod >"$SOURCE_GO_MOD"
+
+      - name: Set up the source commit's Go
+        if: steps.changes.outputs.pins == '1'
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: ${{ runner.temp }}/pins-source/go.mod
+          cache: false
+
+      - name: Rebuild the pinned image-source-commit with its own tooling and compare the pins
+        if: steps.changes.outputs.pins == '1'
+        env:
+          DETERMINISM: "1"
+          OUT_DIR: ${{ runner.temp }}/tee-images-pins
+          PINS_BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.sha }}
+          PINS_PREVIOUS: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+        run: bash deploy/tee/build-images.sh pins --base "$PINS_BASE" --previous "$PINS_PREVIOUS"
+
+      - name: Upload proof and build metadata
+        if: always() && (steps.changes.outputs.images == '1' || steps.changes.outputs.pins == '1')
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: tee-images-build
+          path: |
+            ${{ runner.temp }}/tee-images/*.json
+            ${{ runner.temp }}/tee-images-pins/pins/source-build/*.json
+          if-no-files-found: warn
+
   ci-required:
     name: ci-required
     runs-on: ubuntu-latest
@@ -402,6 +547,8 @@ jobs:
       - spec-governance
       - model-registry
       - tee-router-zdr
+      - tee-compose-check
+      - tee-images
     if: always()
     steps:
       - name: Require all CI jobs
@@ -418,6 +565,8 @@ jobs:
           SPEC_GOVERNANCE_RESULT: ${{ needs.spec-governance.result }}
           MODEL_REGISTRY_RESULT: ${{ needs.model-registry.result }}
           TEE_ROUTER_ZDR_RESULT: ${{ needs.tee-router-zdr.result }}
+          TEE_COMPOSE_CHECK_RESULT: ${{ needs.tee-compose-check.result }}
+          TEE_IMAGES_RESULT: ${{ needs.tee-images.result }}
         run: |
           set -euo pipefail
           failed=0
@@ -438,4 +587,6 @@ jobs:
           require_success "spec-governance" "$SPEC_GOVERNANCE_RESULT"
           require_success "model-registry" "$MODEL_REGISTRY_RESULT"
           require_success "tee-router zdr_ramonly" "$TEE_ROUTER_ZDR_RESULT"
+          require_success "tee staging compose check" "$TEE_COMPOSE_CHECK_RESULT"
+          require_success "tee images (build + gate + determinism)" "$TEE_IMAGES_RESULT"
           exit "$failed"

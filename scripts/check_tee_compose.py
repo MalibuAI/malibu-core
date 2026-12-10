@@ -1,0 +1,1480 @@
+#!/usr/bin/env python3
+"""Exact-match guard for the TEE staging deployment (deploy/tee/).
+
+Two layers, both fail closed:
+
+1. Canonical text. deploy/tee/docker-compose.staging.yaml and
+   deploy/tee/pre-launch.sh must equal the canonical texts at the end of this
+   file byte for byte, and deploy/tee/phala.toml must parse to the canonical
+   document. The only variable parts are the pin fields (the two Malibu image
+   digests, their `# image-inputs-id:` lines,
+   TEE_ROUTER_BINARY_ZDR_PROOF_SHA256, `x-malibu-pin-state`) and the seccomp
+   profile and its sha256, which are derived from
+   security/confinement/gateway-tee.seccomp.json. Any change to the
+   deployment therefore has to change this file in the same diff.
+2. Invariants. Independently of the canonical text, the parsed files must
+   keep the security invariants (hardening on every service, exact mounts,
+   ports, images, commands and security_opt, the confinement overlay,
+   `${NAME:?...}`-only secrets, `$`-free templates, single validated
+   placeholders, the gateway config key allowlist and security flags, the
+   Caddyfile PROXY / client-IP rules, the port policy and the seccomp
+   installation). This catches a reviewer updating the canonical text and the
+   deployment together in an unsafe way.
+
+While `x-malibu-pin-state: unpinned` every pin field must be the literal
+`<pin>`; while `pinned` every pin field must be hex (CI then rebuilds and
+compares, deploy/tee/build-images.sh). `--require-pinned` is the pre-deploy
+gate. The README's quoted profile sha256 and env-name list are checked against
+the derived values too.
+
+Usage: python3 scripts/check_tee_compose.py [--require-pinned]
+"""
+
+from __future__ import annotations
+
+import argparse
+import difflib
+import hashlib
+import os
+import re
+import stat
+import sys
+import tomllib
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+TEE_DIR = REPO_ROOT / "deploy" / "tee"
+DEFAULT_COMPOSE = TEE_DIR / "docker-compose.staging.yaml"
+DEFAULT_PHALA = TEE_DIR / "phala.toml"
+DEFAULT_PRELAUNCH = TEE_DIR / "pre-launch.sh"
+DEFAULT_OVERLAY = REPO_ROOT / "security" / "confinement" / "malibu-core-tee.compose.confinement.yaml"
+DEFAULT_PROFILE = REPO_ROOT / "security" / "confinement" / "gateway-tee.seccomp.json"
+DEFAULT_README = TEE_DIR / "README.md"
+
+SECCOMP_PATH = "/dstack/malibu-confinement/gateway-tee.seccomp.json"
+DSTACK_SOCKET = "/var/run/dstack.sock"
+NNP = "no-new-privileges:true"
+EDGE = "edge"
+CADDY_IP = "172.30.250.2"
+NETNS_IP = "172.30.250.3"
+GATEWAY_PORT = 9443
+PUBLISHED_PORT = 8080
+TEE_ROUTER_LISTEN = "127.0.0.1:18443"
+URL_RE_LINE = "url_re='^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$$'"
+MODEL_RE_LINE = "model_re='^[A-Za-z0-9._/:-]{1,128}$$'"
+URL_PLACEHOLDERS = {
+    "GATEWAY_PUBLIC_BASE_URL",
+    "COORDINATOR_BUYER_URL",
+    "COORDINATOR_OPERATOR_URL",
+    "ROUTER_BACKEND_BASE_URL",
+}
+MODEL_PLACEHOLDERS = {"TEE_STAGING_MODEL_ID", "TEE_STAGING_UPSTREAM_MODEL_ID"}
+GATEWAY_PLACEHOLDER_PATHS: dict[str, tuple[Any, ...]] = {
+    "GATEWAY_PUBLIC_BASE_URL": ("public", "base_url"),
+    "COORDINATOR_BUYER_URL": ("coordinator", "buyer_url"),
+    "COORDINATOR_OPERATOR_URL": ("coordinator", "operator_url"),
+    "ROUTER_BACKEND_BASE_URL": ("router_backend", "base_url"),
+    "TEE_STAGING_MODEL_ID": ("router_backend", "models", 0, "id"),
+    "TEE_STAGING_UPSTREAM_MODEL_ID": ("router_backend", "models", 0, "upstream_id"),
+}
+GATEWAY_CONFIG_KEYS = {
+    "auth", "auth.demo", "auth.demo.signing_secret", "auth.github_oauth_enabled", "auth.key_hash",
+    "auth.key_hash_secret", "auth.key_prefix", "auth.wallet_sessions", "auth.wallet_sessions.enabled",
+    "coordinator", "coordinator.buyer_url", "coordinator.operator_key", "coordinator.operator_url",
+    "coordinator.require_settlement_trailers", "coordinator.service_token",
+    "features", "features.ehbp", "features.ehbp.enabled", "features.ehbp.max_request_bytes",
+    "features.instant_signup", "features.instant_signup.enabled",
+    "kill_switch", "kill_switch.all_public_api", "kill_switch.demo_only", "kill_switch.instant_signup_off",
+    "listen", "listen.bind_address", "listen.port", "proxy", "proxy.trusted_cidrs", "public", "public.base_url",
+    "router_backend", "router_backend.api_key", "router_backend.base_url", "router_backend.breaker_cooldown_s",
+    "router_backend.breaker_failure_threshold", "router_backend.enabled", "router_backend.max_concurrency",
+    "router_backend.models", "router_backend.models[].context_window", "router_backend.models[].ehbp_enabled",
+    "router_backend.models[].ehbp_inbound_token", "router_backend.models[].ehbp_upstream_url",
+    "router_backend.models[].id", "router_backend.models[].max_output_tokens", "router_backend.models[].owned_by",
+    "router_backend.models[].reasoning", "router_backend.models[].response_format", "router_backend.models[].tools",
+    "router_backend.models[].upstream_id", "router_backend.per_model_concurrency", "router_backend.timeout_s",
+    "storage", "storage.db_path", "storage.driver",
+}
+GATEWAY_PINNED_VALUES: dict[tuple[str, ...], Any] = {
+    ("storage", "driver"): "sqlite",
+    ("storage", "db_path"): "/var/lib/malibu-gateway/gateway.db",
+    ("features", "ehbp", "max_request_bytes"): 2097152,
+    ("coordinator", "require_settlement_trailers"): False,
+    ("kill_switch", "all_public_api"): False,
+    # API key format: changing either invalidates every issued key.
+    ("auth", "key_prefix"): "mp_",
+    ("auth", "key_hash"): "hmac_sha256",
+}
+CADDY_DIRECTIVES = {
+    "admin", "persist_config", "auto_https", "servers", "listener_wrappers", "proxy_protocol", "timeout",
+    "fallback_policy", "log", "output", "reverse_proxy", "header_up",
+}
+CADDY_DIRECTIVE_COUNTS = {"servers": 1, "listener_wrappers": 1, "proxy_protocol": 1, "fallback_policy": 1,
+                          "reverse_proxy": 1, "header_up": 3, "admin": 1, "log": 1, "output": 1}
+
+MALIBU_OWNER = "malibuai"
+CADDY_IMAGE = "caddy:2.11.9-alpine@sha256:fc9cbc100585871d18d4e451cca7021785c90a7006087427ae5ceb3e4efe6424"
+PAUSE_IMAGE = "registry.k8s.io/pause:3.10.1@sha256:e5b941ef8f71de54dc3a13398226c269ba217d06650a21bd3afcf9d890cf1f41"
+THIRD_PARTY_IMAGES = {"config-init": CADDY_IMAGE, "caddy": CADDY_IMAGE, "netns": PAUSE_IMAGE}
+IMAGE_RE = re.compile(r"^[a-z0-9][a-z0-9./_-]*(:[A-Za-z0-9._-]+)?@sha256:[0-9a-f]{64}$")
+COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
+NON_ASCII_RE = re.compile(r"[^\x20-\x7e\n]")
+HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+SECRET_ENV_RE = re.compile(r"(KEY|TOKEN|SECRET|PASSWORD)")
+REQUIRED_REF_RE = re.compile(r"^\$\{(?P<name>[A-Z][A-Z0-9_]*):\?[^}$]*\}$")
+SECRET_FIELD_RE = re.compile(r"(^|_)(key|secret|token|password)$|^api_key$")
+
+# Pin fields: the only parts of the compose file that may differ from the
+# canonical text. Each pattern must match the given number of lines.
+PIN_PATTERNS = [
+    (re.compile(r"^(x-malibu-pin-state: )(pinned|unpinned)$", re.M), 1),
+    (re.compile(r"^(    # image-source-commit: )(<pin>|[0-9a-f]{40})$", re.M), 2),
+    (re.compile(r"^(    # image-inputs-id: )(<pin>|[0-9a-f]{64})$", re.M), 2),
+    (re.compile(r"^(    image: ghcr\.io/malibuai/malibu-core-(?:gateway|tee-router)@sha256:)(<pin>|[0-9a-f]{64})$", re.M), 2),
+    (re.compile(r"^(      TEE_ROUTER_BINARY_ZDR_PROOF_SHA256: )(<pin>|[0-9a-f]{64})$", re.M), 1),
+]
+PIN_TOKEN = "<PIN>"
+PROFILE_SHA_TOKEN = "<PROFILE_SHA256>"
+PROFILE_JSON_TOKEN = "<PROFILE_JSON>"
+
+PROJECT_NAME = "malibu-tee-staging"
+TOP_LEVEL_KEYS = {"name", "x-malibu-pin-state", "x-malibu-templates", "services", "networks", "volumes"}
+EXPECTED_TOP_VOLUMES = {"gateway-data": None, "staging-config": None}
+EXPECTED_NETWORKS = {EDGE: {"driver": "bridge", "ipam": {"config": [{"subnet": "172.30.250.0/29"}]}}}
+HARDENING = {"read_only", "cap_drop", "ipc", "pids_limit", "ulimits", "security_opt", "logging", "restart"}
+ALLOWED_KEYS = {
+    "config-init": HARDENING | {"image", "entrypoint", "command", "environment", "volumes", "network_mode"},
+    "netns": HARDENING | {"image", "networks"},
+    "caddy": HARDENING
+    | {"image", "command", "user", "environment", "depends_on", "ports", "volumes", "networks", "cap_add", "tmpfs"},
+    "gateway": HARDENING
+    | {"image", "command", "depends_on", "network_mode", "environment", "volumes", "tmpfs"},
+    "tee-router": HARDENING | {"image", "depends_on", "network_mode", "environment", "volumes", "tmpfs"},
+}
+EXPECTED_DEPENDS_ON = {
+    "config-init": None,
+    "netns": None,
+    "caddy": {
+        "config-init": {"condition": "service_completed_successfully", "restart": True},
+        "gateway": {"condition": "service_started"},
+    },
+    "gateway": {
+        "config-init": {"condition": "service_completed_successfully", "restart": True},
+        "netns": {"condition": "service_started"},
+    },
+    "tee-router": {"netns": {"condition": "service_started"}},
+}
+EXPECTED_SECURITY_OPT = {
+    "config-init": [NNP],
+    "netns": [NNP],
+    "caddy": [NNP],
+    "gateway": [NNP],
+    "tee-router": [NNP, f"seccomp:{SECCOMP_PATH}"],
+}
+EXPECTED_MOUNTS: dict[str, list[Any]] = {
+    "config-init": ["staging-config:/out"],
+    "netns": [],
+    "caddy": ["staging-config:/etc/malibu:ro"],
+    "gateway": ["staging-config:/etc/malibu:ro", "gateway-data:/var/lib/malibu-gateway"],
+    "tee-router": [{"type": "bind", "source": DSTACK_SOCKET, "target": DSTACK_SOCKET, "read_only": True}],
+}
+EXPECTED_TMPFS = {
+    "config-init": [],
+    "netns": [],
+    "caddy": ["/tmp:rw,noexec,nosuid,nodev,size=16m"],
+    "gateway": ["/tmp:rw,noexec,nosuid,nodev,size=32m"],
+    "tee-router": ["/tmp:rw,noexec,nosuid,nodev,size=16m"],
+}
+EXPECTED_NETWORK_MODE = {
+    "config-init": "none",
+    "netns": None,
+    "caddy": None,
+    "gateway": "service:netns",
+    "tee-router": "service:netns",
+}
+EXPECTED_EDGE_IP = {"netns": NETNS_IP, "caddy": CADDY_IP}
+EXPECTED_COMMAND = {
+    "gateway": ["-config", "/etc/malibu/gateway.yaml"],
+    "caddy": ["caddy", "run", "--adapter", "caddyfile", "--config", "/etc/malibu/Caddyfile"],
+}
+EXPECTED_RESTART = {"config-init": "no"}
+# Overlay service -> staging service, and overlay keys a single-file dstack
+# compose cannot carry verbatim (README "Hardening").
+OVERLAY_SERVICES = {"tee-router": "tee-router", "macprovider-gateway": "gateway"}
+OVERLAY_EXEMPT_KEYS = {"networks", "security_opt"}
+
+TEE_ROUTER_LITERAL_ENV = {
+    "TEE_ROUTER_LISTEN": TEE_ROUTER_LISTEN,
+    "TEE_ROUTER_BOUNDARY": "tee",
+    "TEE_ROUTER_REQUIRE_EHBP": "true",
+    "TEE_ROUTER_STRICT_ZDR": "true",
+    "TEE_ROUTER_TDX_QUOTE_SOCKET": DSTACK_SOCKET,
+}
+TEE_ROUTER_REF_ENV = {"TEE_ROUTER_UPSTREAM_URL", "TEE_ROUTER_UPSTREAM_API_KEY", "TEE_ROUTER_INBOUND_TOKEN"}
+TEE_ROUTER_HASH_ENV = {"TEE_ROUTER_CONFINEMENT_HASH", "TEE_ROUTER_BINARY_ZDR_PROOF_SHA256"}
+TEE_ROUTER_ENV = set(TEE_ROUTER_LITERAL_ENV) | TEE_ROUTER_REF_ENV | TEE_ROUTER_HASH_ENV
+GATEWAY_ENV = {
+    "COORDINATOR_OPERATOR_KEY",
+    "COORDINATOR_SERVICE_TOKEN",
+    "MACPROVIDER_KEY_HASH_SECRET",
+    "MACPROVIDER_DEMO_SIGNING_SECRET",
+    "MALIBU_ROUTER_API_KEY",
+    "TEE_ROUTER_INBOUND_TOKEN",
+}
+CADDY_ENV = {"XDG_CONFIG_HOME": "/tmp/caddy-config", "XDG_DATA_HOME": "/tmp/caddy-data"}
+PRELAUNCH_BEGIN = "cat >\"$malibu_tmp\" <<'MALIBU_SECCOMP_PROFILE_EOF' || malibu_fail \"write $malibu_tmp\"\n"
+PRELAUNCH_END = "\nMALIBU_SECCOMP_PROFILE_EOF\n"
+
+
+def _env(service: dict[str, Any]) -> dict[str, str]:
+    raw = service.get("environment") or {}
+    if isinstance(raw, list):
+        return {str(i).partition("=")[0]: str(i).partition("=")[2] for i in raw}
+    return {str(k): "" if v is None else str(v) for k, v in raw.items()}
+
+
+def _edge_ip(service: dict[str, Any]) -> Any:
+    nets = service.get("networks")
+    if not isinstance(nets, dict) or set(nets) != {EDGE}:
+        return None
+    edge = nets[EDGE]
+    if not isinstance(edge, dict) or set(edge) != {"ipv4_address"}:
+        return None
+    return edge["ipv4_address"]
+
+
+# --- Caddyfile -----------------------------------------------------------------
+
+
+def check_ascii(name: str, text: str) -> list[str]:
+    """Measured text must be printable ASCII plus newline (one reading for every parser)."""
+    bad = NON_ASCII_RE.search(text)
+    if bad:
+        line = text.count("\n", 0, bad.start()) + 1
+        return [f"{name}: only printable ASCII and newlines are allowed, found {bad.group()!r} on line {line}"]
+    return []
+
+
+def parse_caddyfile(text: str) -> list[tuple[list[str], Any]]:
+    """Return [(tokens, children|None)] for the subset of Caddyfile syntax this
+    deployment uses, read the way Caddy's lexer reads it: lines end only at
+    newline, `#` comments only as whole lines; quotes, backticks, heredocs and
+    backslash continuations are refused."""
+    if NON_ASCII_RE.search(text):
+        raise ValueError("only printable ASCII and newlines are allowed")
+    root: list[tuple[list[str], Any]] = []
+    stack = [root]
+    for raw in text.split("\n"):
+        line = raw.strip(" ")
+        if not line or line.startswith("#"):
+            continue
+        for ch in ('"', "`", "\\", "<<", "#"):
+            if ch in line:
+                raise ValueError(f"{ch!r} is not allowed in a Caddyfile directive line: {line!r}")
+        if line == "}":
+            if len(stack) == 1:
+                raise ValueError("unbalanced '}' in Caddyfile")
+            stack.pop()
+            continue
+        tokens = line.split()
+        if tokens[-1] == "{":
+            children: list[tuple[list[str], Any]] = []
+            stack[-1].append((tokens[:-1], children))
+            stack.append(children)
+        else:
+            if "{" in tokens[:-1] or "}" in tokens:
+                raise ValueError(f"unsupported Caddyfile line: {line!r}")
+            stack[-1].append((tokens, None))
+    if len(stack) != 1:
+        raise ValueError("unbalanced '{' in Caddyfile")
+    return root
+
+
+def _walk(nodes: list[tuple[list[str], Any]]):
+    for tokens, children in nodes:
+        yield tokens, children
+        if children:
+            yield from _walk(children)
+
+
+def check_caddyfile(text: str) -> list[str]:
+    errors: list[str] = []
+    try:
+        tree = parse_caddyfile(text)
+    except ValueError as exc:
+        return [f"Caddyfile: {exc}"]
+    counts: dict[str, int] = {}
+    for tokens, body in _walk(tree):
+        if not tokens:
+            continue
+        counts[tokens[0]] = counts.get(tokens[0], 0) + 1
+        if tokens[0] == "log" and (tokens != ["log"] or body != [(["output", "discard"], None)]):
+            errors.append("Caddyfile: every `log` must be exactly `log { output discard }` (no named loggers)")
+        if tokens[0] == "trusted_proxies":
+            errors.append("Caddyfile: trusted_proxies is not allowed")
+        elif tokens[0] == "header_up" and len(tokens) > 1 and tokens[1].startswith(("+", "-", ">")):
+            errors.append(f"Caddyfile: header_up {tokens[1]} is not allowed (set headers, do not append)")
+        elif tokens[0] not in CADDY_DIRECTIVES and not tokens[0].startswith("http://"):
+            errors.append(f"Caddyfile: directive {tokens[0]!r} is not allowed (no route/handle/request_header/import)")
+    for directive, want in CADDY_DIRECTIVE_COUNTS.items():
+        if counts.get(directive, 0) != want:
+            errors.append(f"Caddyfile: `{directive}` must appear exactly {want} time(s), found {counts.get(directive, 0)}")
+    globals_ = [c for t, c in tree if t == [] and c is not None]
+    sites = [(t, c) for t, c in tree if t]
+    if len(globals_) != 1:
+        errors.append("Caddyfile: exactly one global options block is required")
+    if len(sites) != 1 or sites[0][0] != [f"http://:{PUBLISHED_PORT}"]:
+        errors.append(f"Caddyfile: exactly one site block `http://:{PUBLISHED_PORT}` is required")
+    if globals_:
+        g = globals_[0]
+        if (["admin", "off"], None) not in g:
+            errors.append("Caddyfile: `admin off` is required in the global block")
+        if (["auto_https", "off"], None) not in g:
+            errors.append("Caddyfile: `auto_https off` is required in the global block")
+        servers = [c for t, c in g if t and t[0] == "servers"]
+        ok = False
+        if len(servers) == 1 and [t for t, c in g if t and t[0] == "servers"][0] == ["servers", f":{PUBLISHED_PORT}"]:
+            for t, lw in servers[0]:
+                if t == ["listener_wrappers"] and lw is not None:
+                    pps = [c for tt, c in lw if tt == ["proxy_protocol"] and c is not None]
+                    if len(pps) == 1 and (["fallback_policy", "require"], None) in pps[0]:
+                        ok = True
+        if not ok:
+            errors.append(
+                f"Caddyfile: `servers :{PUBLISHED_PORT}` must wrap listeners in proxy_protocol "
+                "with `fallback_policy require`"
+            )
+    if len(sites) == 1:
+        rps = [(t, c) for t, c in sites[0][1] or [] if t and t[0] == "reverse_proxy"]
+        want = ["reverse_proxy", f"{NETNS_IP}:{GATEWAY_PORT}"]
+        if len(rps) != 1 or rps[0][0] != want or rps[0][1] is None:
+            errors.append(f"Caddyfile: exactly one `{' '.join(want)} {{...}}` is required")
+        else:
+            body = rps[0][1]
+            for header in ("X-Forwarded-For", "X-Real-IP"):
+                lines = [t for t, _ in body if t[:1] == ["header_up"] and len(t) > 1 and t[1].lower() == header.lower()]
+                if lines != [["header_up", header, "{remote_host}"]]:
+                    errors.append(f"Caddyfile: reverse_proxy must contain exactly `header_up {header} {{remote_host}}`")
+            proto = [t for t, _ in body if t[:2] == ["header_up", "X-Forwarded-Proto"]]
+            if proto != [["header_up", "X-Forwarded-Proto", "https"]]:
+                errors.append("Caddyfile: reverse_proxy must contain exactly `header_up X-Forwarded-Proto https`")
+        logs = [c for t, c in sites[0][1] or [] if t and t[0] == "log"]
+        if logs != [[(["output", "discard"], None)]]:
+            errors.append("Caddyfile: the site must hold exactly `log { output discard }` (no access logs)")
+    return errors
+
+
+# --- gateway config --------------------------------------------------------------
+
+
+def _secret_fields(node: Any, path: str = ""):
+    if isinstance(node, dict):
+        for key, value in node.items():
+            sub = f"{path}.{key}" if path else str(key)
+            if SECRET_FIELD_RE.search(str(key)) and not isinstance(value, (dict, list)):
+                yield sub, value
+            yield from _secret_fields(value, sub)
+    elif isinstance(node, list):
+        for i, value in enumerate(node):
+            yield from _secret_fields(value, f"{path}[{i}]")
+
+
+def _key_paths(node: Any, path: str = ""):
+    if isinstance(node, dict):
+        for key, value in node.items():
+            sub = f"{path}.{key}" if path else str(key)
+            yield sub
+            yield from _key_paths(value, sub)
+    elif isinstance(node, list):
+        for value in node:
+            yield from _key_paths(value, path + "[]")
+
+
+def check_gateway_config(text: str) -> list[str]:
+    if check_ascii("gateway config template", text):
+        return check_ascii("gateway config template", text)
+    try:
+        cfg = yaml.safe_load(text) or {}
+    except yaml.YAMLError as exc:
+        return [f"gateway config: invalid YAML: {exc}"]
+    errors: list[str] = []
+    paths = set(_key_paths(cfg))
+    for extra in sorted(paths - GATEWAY_CONFIG_KEYS):
+        errors.append(f"gateway config: key {extra!r} is not allowed")
+    for missing in sorted(GATEWAY_CONFIG_KEYS - paths):
+        errors.append(f"gateway config: key {missing!r} is required")
+    for name, keys in GATEWAY_PLACEHOLDER_PATHS.items():
+        token = f"@@{name}@@"
+        if text.count(token) != 1:
+            errors.append(f"gateway config: {token} must appear exactly once, found {text.count(token)}")
+        elif _dig_any(cfg, keys) != token:
+            errors.append(f"gateway config: {token} must be the whole value of {'.'.join(map(str, keys))}")
+    found = set(re.findall(r"@@([A-Za-z0-9_]+)@@", text))
+    for name in sorted(found - set(GATEWAY_PLACEHOLDER_PATHS)):
+        errors.append(f"gateway config: unknown placeholder @@{name}@@")
+    g = lambda *keys: _dig(cfg, keys)  # noqa: E731
+    if g("proxy", "trusted_cidrs") != [f"{CADDY_IP}/32"]:
+        errors.append(f"gateway config: proxy.trusted_cidrs must be exactly [{CADDY_IP}/32]")
+    if g("listen", "bind_address") != NETNS_IP or g("listen", "port") != GATEWAY_PORT:
+        errors.append(f"gateway config: listen must be {NETNS_IP}:{GATEWAY_PORT}")
+    if g("auth", "github_oauth_enabled") is not False:
+        errors.append("gateway config: auth.github_oauth_enabled must be false")
+    if g("auth", "wallet_sessions", "enabled") is not False:
+        errors.append("gateway config: auth.wallet_sessions.enabled must be false")
+    if g("features", "instant_signup", "enabled") is not False:
+        errors.append("gateway config: features.instant_signup.enabled must be false")
+    if g("kill_switch", "instant_signup_off") is not True:
+        errors.append("gateway config: kill_switch.instant_signup_off must be true")
+    if g("kill_switch", "demo_only") is not True:
+        errors.append("gateway config: kill_switch.demo_only must be true (demo sessions paused)")
+    if g("features", "ehbp", "enabled") is not True:
+        errors.append("gateway config: features.ehbp.enabled must be true")
+    if g("router_backend", "enabled") is not True:
+        errors.append("gateway config: router_backend.enabled must be true")
+    models = g("router_backend", "models") or []
+    if len(models) != 1:
+        errors.append("gateway config: router_backend.models must hold exactly one model")
+    for i, model in enumerate(models):
+        if model.get("ehbp_enabled") is not True:
+            errors.append(f"gateway config: models[{i}].ehbp_enabled must be true")
+        if model.get("ehbp_upstream_url") != f"http://{TEE_ROUTER_LISTEN}":
+            errors.append(f"gateway config: models[{i}].ehbp_upstream_url must be http://{TEE_ROUTER_LISTEN}")
+        if model.get("base_url") or model.get("upstreams"):
+            errors.append(f"gateway config: models[{i}] must not set base_url/upstreams")
+    for keys, want in GATEWAY_PINNED_VALUES.items():
+        got = g(*keys)
+        if type(got) is not type(want) or got != want:
+            errors.append(f"gateway config: {'.'.join(keys)} must be {want!r}")
+    for field, value in _secret_fields(cfg):
+        if not re.fullmatch(r"env:[A-Z][A-Z0-9_]*", str(value)):
+            errors.append(f"gateway config: {field} must be an env:NAME reference")
+    return errors
+
+
+def _dig_any(node: Any, keys: tuple[Any, ...]) -> Any:
+    for key in keys:
+        if isinstance(key, int):
+            if not isinstance(node, list) or len(node) <= key:
+                return None
+        elif not isinstance(node, dict):
+            return None
+        node = node[key] if isinstance(key, int) else node.get(key)
+    return node
+
+
+def _dig(node: Any, keys: tuple[str, ...]) -> Any:
+    for key in keys:
+        if not isinstance(node, dict):
+            return None
+        node = node.get(key)
+    return node
+
+
+# --- main check ----------------------------------------------------------------
+
+
+def _typed(value: Any) -> Any:
+    """Structure with exact types, so 1 != True and 8080 != 8080.0."""
+    if isinstance(value, dict):
+        return ("dict", tuple(sorted((k, _typed(v)) for k, v in value.items())))
+    if isinstance(value, list):
+        return ("list", tuple(_typed(v) for v in value))
+    return (type(value).__name__, value)
+
+
+def read_regular(path: Path) -> bytes:
+    """Bytes of a regular file; a symlink (or anything else) is refused, never followed."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError as exc:
+        raise SystemExit(f"check_tee_compose: {path}: must be a regular file, not a symlink ({exc.strerror})") from None
+    with os.fdopen(fd, "rb") as fh:
+        if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+            raise SystemExit(f"check_tee_compose: {path}: must be a regular file")
+        return fh.read()
+
+
+def read_strict(path: Path) -> tuple[str, list[str]]:
+    """UTF-8 text with no carriage returns (a measured file must have one byte form)."""
+    data = read_regular(path)
+    errors = [f"{path.name}: carriage return (\\r) is not allowed"] if b"\r" in data else []
+    if re.search(rb"[^\x20-\x7e\n\r]", data):
+        errors.append(f"{path.name}: only printable ASCII and newlines are allowed")
+    try:
+        return data.decode("utf-8"), errors
+    except UnicodeDecodeError as exc:
+        return data.decode("utf-8", "replace"), errors + [f"{path.name}: not UTF-8 ({exc})"]
+
+
+def check_pinned_inputs(readme: str, dockerfiles: list[str], buildkit: str) -> list[str]:
+    """README "Pinned inputs:" lists exactly the pinned base images, third-party images and BuildKit."""
+    want = set()
+    for text in dockerfiles:
+        want |= {m.group(1)[: m.group(1).index("@sha256:") + 16] for m in re.finditer(r"^FROM (\S+@sha256:[0-9a-f]{64})", text, re.M)}
+    refs = [*THIRD_PARTY_IMAGES.values(), *(line.strip() for line in buildkit.splitlines() if line.strip() and not line.startswith("#"))]
+    want |= {ref[: ref.index("@sha256:") + 16] for ref in refs}
+    m = re.search(r"\nPinned inputs:\n\n((?:- .*\n)+)", readme)
+    section = m.group(1) if m else ""
+    got = set(re.findall(r"^- (?:BuildKit )?`([^`\s]+@sha256:[0-9a-f]{8})…`", section, re.M))
+    if got != want:
+        return [f"README: \"Pinned inputs\" must list exactly {sorted(want)}, found {sorted(got)}"]
+    return []
+
+
+def canonical_compose_text(compose_text: str, profile: bytes) -> str:
+    """The compose file in CANONICAL_COMPOSE form (pins -> <PIN>, profile hash -> token)."""
+    for pattern, _count in PIN_PATTERNS:
+        compose_text = pattern.sub(lambda m: m.group(1) + PIN_TOKEN, compose_text)
+    return compose_text.replace(hashlib.sha256(profile).hexdigest(), PROFILE_SHA_TOKEN)
+
+
+def expected_outputs(profile: bytes) -> dict[str, str]:
+    """What a seccomp-profile change must paste (`--print-expected`)."""
+    sha = hashlib.sha256(profile).hexdigest()
+    return {
+        "pre-launch": expected_prelaunch(profile),
+        "hash": (
+            f"profile sha256: {sha}\n"
+            f"deploy/tee/docker-compose.staging.yaml:      TEE_ROUTER_CONFINEMENT_HASH: {sha}\n"
+            f"deploy/tee/README.md: ... checks its sha256 (`{sha}`) ...\n"
+        ),
+    }
+
+
+def check(
+    compose: dict[str, Any],
+    compose_text: str,
+    overlay: dict[str, Any],
+    phala: dict[str, Any],
+    prelaunch: str,
+    profile: bytes,
+    require_pinned: bool = False,
+    canonical_compose: str | None = None,
+    canonical_prelaunch: str | None = None,
+    canonical_phala: dict[str, Any] | None = None,
+    readme: str | None = None,
+) -> list[str]:
+    errors: list[str] = []
+    profile_sha = hashlib.sha256(profile).hexdigest()
+    canonical_compose = CANONICAL_COMPOSE if canonical_compose is None else canonical_compose
+    canonical_prelaunch = CANONICAL_PRELAUNCH if canonical_prelaunch is None else canonical_prelaunch
+    canonical_phala = CANONICAL_PHALA if canonical_phala is None else canonical_phala
+
+    # --- layer 1: canonical texts ------------------------------------------------
+    normalized = compose_text
+    for pattern, count in PIN_PATTERNS:
+        normalized, n = pattern.subn(lambda m: m.group(1) + PIN_TOKEN, normalized)
+        if n != count:
+            errors.append(f"compose: pin field {pattern.pattern!r} must match {count} line(s), found {n}")
+    errors += _text_diff("docker-compose.staging.yaml", canonical_compose.replace(PROFILE_SHA_TOKEN, profile_sha), normalized)
+    want_prelaunch = canonical_prelaunch.replace(PROFILE_JSON_TOKEN, profile.decode()).replace(PROFILE_SHA_TOKEN, profile_sha)
+    errors += _text_diff("pre-launch.sh", want_prelaunch, prelaunch)
+    if _typed(phala) != _typed(canonical_phala):
+        errors.append("phala.toml: differs from CANONICAL_PHALA in scripts/check_tee_compose.py (values or TOML types)")
+    for name, text in (("docker-compose.staging.yaml", compose_text), ("pre-launch.sh", prelaunch)):
+        if "\r" in text:
+            errors.append(f"{name}: carriage return (\\r) is not allowed")
+    errors += check_ascii("docker-compose.staging.yaml", compose_text)
+    errors += check_ascii("pre-launch.sh", prelaunch)
+    errors += check_dollars(compose_text)
+    if readme is not None:
+        errors += check_readme(readme, compose_text, profile)
+
+    # --- layer 2: invariants -----------------------------------------------------
+
+    if compose.get("name") != PROJECT_NAME:
+        errors.append(f"compose: top-level name must be {PROJECT_NAME!r}")
+    extra_top = set(compose) - TOP_LEVEL_KEYS
+    if extra_top:
+        errors.append(f"top-level keys not allowed: {sorted(extra_top)} (no configs/secrets/include)")
+    pin_state = compose.get("x-malibu-pin-state")
+    if pin_state not in ("pinned", "unpinned"):
+        errors.append("x-malibu-pin-state must be `pinned` or `unpinned`")
+    pinned = pin_state == "pinned" or require_pinned
+    if require_pinned and pin_state != "pinned":
+        errors.append("x-malibu-pin-state must be `pinned` (--require-pinned)")
+
+    services: dict[str, Any] = compose.get("services") or {}
+    if set(services) != set(ALLOWED_KEYS):
+        errors.append(f"services must be exactly {sorted(ALLOWED_KEYS)}, found {sorted(services)}")
+        return errors
+
+    for name, svc in services.items():
+        unknown = set(svc) - ALLOWED_KEYS[name]
+        if unknown:
+            errors.append(f"{name}: keys not allowed: {sorted(unknown)}")
+        image = str(svc.get("image", ""))
+        malibu = f"ghcr.io/{MALIBU_OWNER}/malibu-core-{name}@sha256:"
+        if "$" in image:
+            errors.append(f"{name}: image must not be templated")
+        elif name in THIRD_PARTY_IMAGES and image != THIRD_PARTY_IMAGES[name]:
+            errors.append(f"{name}: image must be exactly {THIRD_PARTY_IMAGES[name]}")
+        elif name not in THIRD_PARTY_IMAGES and not image.startswith(malibu):
+            errors.append(f"{name}: image must be {malibu}<digest> (registry and owner are fixed)")
+        if svc.get("depends_on") != EXPECTED_DEPENDS_ON[name]:
+            errors.append(f"{name}: depends_on must be exactly {EXPECTED_DEPENDS_ON[name]}")
+        if svc.get("read_only") is not True:
+            errors.append(f"{name}: read_only must be true")
+        if svc.get("cap_drop") != ["ALL"]:
+            errors.append(f"{name}: cap_drop must be [ALL]")
+        want_cap_add = ["NET_BIND_SERVICE"] if name == "caddy" else None
+        if svc.get("cap_add") != want_cap_add:
+            errors.append(f"{name}: cap_add must be {want_cap_add}")
+        if svc.get("security_opt") != EXPECTED_SECURITY_OPT[name]:
+            errors.append(f"{name}: security_opt must be exactly {EXPECTED_SECURITY_OPT[name]}")
+        if svc.get("ipc") != "private":
+            errors.append(f"{name}: ipc must be private")
+        pids = svc.get("pids_limit")
+        if not isinstance(pids, int) or isinstance(pids, bool) or not 0 < pids <= 512:
+            errors.append(f"{name}: pids_limit must be an integer in 1..512")
+        if svc.get("ulimits") != {"core": {"soft": 0, "hard": 0}}:
+            errors.append(f"{name}: ulimits must be exactly core 0/0")
+        if svc.get("logging") != {"driver": "none"}:
+            errors.append(f"{name}: logging must be exactly driver none")
+        if svc.get("restart", "unless-stopped") != EXPECTED_RESTART.get(name, "unless-stopped"):
+            errors.append(f"{name}: restart must be {EXPECTED_RESTART.get(name, 'unless-stopped')!r}")
+        if (svc.get("volumes") or []) != EXPECTED_MOUNTS[name]:
+            errors.append(f"{name}: mounts must be exactly {EXPECTED_MOUNTS[name]}")
+        if (svc.get("tmpfs") or []) != EXPECTED_TMPFS[name]:
+            errors.append(f"{name}: tmpfs must be exactly {EXPECTED_TMPFS[name]}")
+        if svc.get("network_mode") != EXPECTED_NETWORK_MODE[name]:
+            errors.append(f"{name}: network_mode must be {EXPECTED_NETWORK_MODE[name]}")
+        if name in EXPECTED_EDGE_IP and _edge_ip(svc) != EXPECTED_EDGE_IP[name]:
+            errors.append(f"{name}: must be on network {EDGE} only, at {EXPECTED_EDGE_IP[name]}")
+        if name in EXPECTED_COMMAND and svc.get("command") != EXPECTED_COMMAND[name]:
+            errors.append(f"{name}: command must be exactly {EXPECTED_COMMAND[name]}")
+        want_ports = [f"{PUBLISHED_PORT}:{PUBLISHED_PORT}"] if name == "caddy" else []
+        if (svc.get("ports") or []) != want_ports:
+            errors.append(f"{name}: ports must be exactly {want_ports}")
+        for key, value in _env(svc).items():
+            if "${" in value:
+                m = REQUIRED_REF_RE.match(value)
+                if not m or m.group("name") != key:
+                    errors.append(f"{name}: environment {key} must be ${{{key}:?...}} (required, no defaults)")
+            elif SECRET_ENV_RE.search(key) and key not in TEE_ROUTER_HASH_ENV:
+                errors.append(f"{name}: environment {key} must be a ${{{key}:?...}} reference, not a literal")
+
+    if services["caddy"].get("user") != "65532:65532":
+        errors.append("caddy: user must be 65532:65532")
+    if _env(services["caddy"]) != CADDY_ENV:
+        errors.append(f"caddy: environment must be exactly {CADDY_ENV}")
+    gw_env = _env(services["gateway"])
+    if set(gw_env) != GATEWAY_ENV:
+        errors.append(f"gateway: environment must be exactly {sorted(GATEWAY_ENV)}")
+
+    # --- tee-router -------------------------------------------------------------
+    tr_env = _env(services["tee-router"])
+    if set(tr_env) != TEE_ROUTER_ENV:
+        errors.append(f"tee-router: environment must be exactly {sorted(TEE_ROUTER_ENV)}")
+    for key, want in TEE_ROUTER_LITERAL_ENV.items():
+        if tr_env.get(key) != want:
+            errors.append(f"tee-router: {key} must be {want!r}")
+    for key in TEE_ROUTER_REF_ENV:
+        if not REQUIRED_REF_RE.match(tr_env.get(key, "")):
+            errors.append(f"tee-router: {key} must be a required ${{VAR}} reference")
+    if tr_env.get("TEE_ROUTER_CONFINEMENT_HASH") != profile_sha:
+        errors.append(f"tee-router: TEE_ROUTER_CONFINEMENT_HASH must be sha256 of the seccomp profile ({profile_sha})")
+
+    # --- pin fields ------------------------------------------------------------------
+    errors += check_pin_values(compose_text, services, pinned)
+    if compose.get("volumes") != EXPECTED_TOP_VOLUMES:
+        errors.append(f"top-level volumes must be exactly {EXPECTED_TOP_VOLUMES} (no driver_opts)")
+    if compose.get("networks") != EXPECTED_NETWORKS:
+        errors.append(f"top-level networks must be exactly {EXPECTED_NETWORKS}")
+
+    # --- overlay consistency ------------------------------------------------------
+    for overlay_name, name in OVERLAY_SERVICES.items():
+        want = (overlay.get("services") or {}).get(overlay_name)
+        if want is None:
+            errors.append(f"overlay service {overlay_name!r} missing")
+            continue
+        for key, value in want.items():
+            if key in OVERLAY_EXEMPT_KEYS:
+                continue
+            if services[name].get(key) != value:
+                errors.append(f"{name}: {key} must match overlay {overlay_name} ({value!r})")
+    tr_overlay = ((overlay.get("services") or {}).get("tee-router") or {}).get("security_opt") or []
+    if "seccomp:./security/confinement/gateway-tee.seccomp.json" not in tr_overlay:
+        errors.append("overlay tee-router no longer uses gateway-tee.seccomp.json; update the staging profile")
+
+    # --- templates and config-init ------------------------------------------------
+    templates = compose.get("x-malibu-templates") or {}
+    if set(templates) != {"gateway_yaml", "caddyfile"}:
+        errors.append("x-malibu-templates must hold exactly gateway_yaml and caddyfile")
+    for key, text in templates.items():
+        if "$" in str(text):
+            errors.append(f"x-malibu-templates.{key} must not contain `$` (no interpolation in measured templates)")
+    ci = services["config-init"]
+    ci_env = _env(ci)
+    if ci_env.get("GATEWAY_YAML_TEMPLATE") != templates.get("gateway_yaml") or ci_env.get(
+        "CADDYFILE_TEMPLATE"
+    ) != templates.get("caddyfile"):
+        errors.append("config-init: GATEWAY_YAML_TEMPLATE/CADDYFILE_TEMPLATE must be the x-malibu-templates anchors")
+    gw_template = str(templates.get("gateway_yaml", ""))
+    placeholders = set(re.findall(r"@@([A-Z0-9_]+)@@", gw_template))
+    if placeholders != URL_PLACEHOLDERS | MODEL_PLACEHOLDERS:
+        errors.append(f"gateway template placeholders must be exactly {sorted(URL_PLACEHOLDERS | MODEL_PLACEHOLDERS)}")
+    if set(ci_env) != {"GATEWAY_YAML_TEMPLATE", "CADDYFILE_TEMPLATE"} | URL_PLACEHOLDERS | MODEL_PLACEHOLDERS:
+        errors.append("config-init: environment must be exactly the two templates and the placeholder values")
+    if ci.get("entrypoint") != ["/bin/sh", "-c"]:
+        errors.append("config-init: entrypoint must be [/bin/sh, -c]")
+    cmd = ci.get("command")
+    script = cmd[0] if isinstance(cmd, list) and len(cmd) == 1 else ""
+    script_lines = [line.strip() for line in str(script).splitlines()]
+    required_lines = [
+        "set -eu",
+        URL_RE_LINE,
+        MODEL_RE_LINE,
+        "cr=\"$$(printf '\\r')\"",
+        'case "$$2" in *"$$nl"* | *"$$cr"*) fail "$$1 must be a single line" ;; esac',
+        "printf '%s\\n' \"$$2\" | grep -Eq \"$$3\" || fail \"$$1 does not match $$3\"",
+        "if grep -q '@@' \"$$out/.gateway.yaml.tmp\"; then fail \"unrendered placeholder in gateway.yaml\"; fi",
+    ]
+    for want in required_lines:
+        if want not in script_lines:
+            errors.append(f"config-init: script must contain `{want}`")
+    for ph in sorted(URL_PLACEHOLDERS | MODEL_PLACEHOLDERS):
+        regex = "url_re" if ph in URL_PLACEHOLDERS else "model_re"
+        check_line = 'check ' + ph + ' "$${' + ph + ':-}" "$$' + regex + '"'
+        sed_line = '-e "s|@@' + ph + "@@|$$" + ph + '|g" \\'
+        if check_line not in script_lines:
+            errors.append(f"config-init: {ph} must be validated with `{check_line}`")
+        if sed_line not in script_lines:
+            errors.append(f"config-init: {ph} must be substituted with `{sed_line}`")
+        elif check_line in script_lines and script_lines.index(sed_line) < script_lines.index(check_line):
+            errors.append(f"config-init: {ph} is substituted before it is validated")
+    if script != expected_config_init_script():
+        errors += _text_diff("config-init script (layer 2)", expected_config_init_script(), str(script))
+    errors += check_gateway_config(gw_template)
+    errors += check_caddyfile(str(templates.get("caddyfile", "")))
+
+    # --- phala.toml -----------------------------------------------------------------
+    allowed_phala = {"compose_file", "env_file", "public_logs", "public_sysinfo", "public_tcbinfo", "secure_time", "port_policy"}
+    if set(phala) - allowed_phala:
+        errors.append(f"phala.toml: keys not allowed: {sorted(set(phala) - allowed_phala)}")
+    if phala.get("compose_file") != "docker-compose.staging.yaml":
+        errors.append("phala.toml: compose_file must be docker-compose.staging.yaml")
+    if phala.get("public_logs") is not False:
+        errors.append("phala.toml: public_logs must be false")
+    if phala.get("public_sysinfo") is not False:
+        errors.append("phala.toml: public_sysinfo must be false")
+    if phala.get("public_tcbinfo") is not True:
+        errors.append("phala.toml: public_tcbinfo must be true (verifiers fetch tcb_info)")
+    if phala.get("secure_time") is not True:
+        errors.append("phala.toml: secure_time must be true")
+    policy = phala.get("port_policy") or {}
+    entries = policy.get("ports") if isinstance(policy, dict) else None
+    ports = []
+    for e in entries if isinstance(entries, list) else []:
+        if (not isinstance(e, dict) or set(e) - {"port", "pp"} or type(e.get("port")) is not int
+                or ("pp" in e and type(e["pp"]) is not bool)):
+            errors.append(f"phala.toml: port_policy entry {e!r} must be {{port = <int>, pp = <bool>}}")
+            continue
+        ports.append((e["port"], e.get("pp", False)))
+    if (not isinstance(policy, dict) or set(policy) != {"restrict_mode", "ports"} or policy.get("restrict_mode") is not True
+            or sorted(ports) != [(PUBLISHED_PORT, True), (8090, False)]):
+        errors.append(f"phala.toml: port_policy must be restrict_mode=true, ports {PUBLISHED_PORT} (pp) and 8090")
+
+    # --- pre-launch.sh ------------------------------------------------------------
+    begin, end = prelaunch.find(PRELAUNCH_BEGIN), prelaunch.find(PRELAUNCH_END)
+    embedded = prelaunch[begin + len(PRELAUNCH_BEGIN) : end + 1].encode() if 0 <= begin < end else b""
+    if embedded != profile:
+        errors.append("pre-launch.sh: embedded seccomp profile differs from security/confinement/gateway-tee.seccomp.json")
+    if prelaunch != expected_prelaunch(profile):
+        errors += _text_diff("pre-launch.sh (layer 2)", expected_prelaunch(profile), prelaunch)
+    if prelaunch.count("MALIBU_SECCOMP_PROFILE_EOF") != 2:
+        errors.append("pre-launch.sh: exactly one MALIBU_SECCOMP_PROFILE_EOF heredoc is allowed")
+    if f"\nmalibu_want={profile_sha}\n" not in prelaunch:
+        errors.append(f"pre-launch.sh: malibu_want= must be {profile_sha}")
+    path_lines = (f"\nmalibu_dir={Path(SECCOMP_PATH).parent}\n", f'\nmalibu_profile="$malibu_dir/{Path(SECCOMP_PATH).name}"\n')
+    if not all(line in prelaunch for line in path_lines):
+        errors.append(f"pre-launch.sh: must install the profile at {SECCOMP_PATH}")
+    if re.search(r"\|\|\s*(true|:)(\s|;|$)|set \+e", prelaunch):
+        errors.append("pre-launch.sh: failures must not be ignored (`|| true`, `|| :`, `set +e`)")
+    return errors
+
+
+
+
+# --- pin values ------------------------------------------------------------------
+
+
+def check_pin_values(compose_text: str, services: dict[str, Any], pinned: bool) -> list[str]:
+    """unpinned: every pin field is the literal `<pin>`; pinned: every one is hex."""
+    errors: list[str] = []
+    fields = {
+        "gateway image digest": [str(services["gateway"].get("image", "")).partition("@sha256:")[2]],
+        "tee-router image digest": [str(services["tee-router"].get("image", "")).partition("@sha256:")[2]],
+        "TEE_ROUTER_BINARY_ZDR_PROOF_SHA256": [_env(services["tee-router"]).get("TEE_ROUTER_BINARY_ZDR_PROOF_SHA256", "")],
+        "image-inputs-id": re.findall(r"^    # image-inputs-id: (\S+)$", compose_text, re.M),
+        "image-source-commit": re.findall(r"^    # image-source-commit: (\S+)$", compose_text, re.M),
+    }
+    if len(fields["image-inputs-id"]) != 2:
+        errors.append("compose: each Malibu image needs `# image-inputs-id: <pin|64 hex>` above it")
+    if len(fields["image-source-commit"]) != 2:
+        errors.append("compose: each Malibu image needs `# image-source-commit: <pin|40 hex>` above it")
+    for label, values in fields.items():
+        hex_re = COMMIT_RE if label == "image-source-commit" else HEX64_RE
+        for value in values:
+            if pinned and not hex_re.match(value):
+                errors.append(f"compose: {label} must be {'40' if hex_re is COMMIT_RE else '64'} hex while pinned, found {value!r}")
+            elif not pinned and value != "<pin>":
+                errors.append(f"compose: {label} must be the literal <pin> while unpinned, found {value!r}")
+    if len(set(fields["image-inputs-id"])) > 1:
+        errors.append("compose: both `# image-inputs-id:` lines must be equal (one build)")
+    if len(set(fields["image-source-commit"])) > 1:
+        errors.append("compose: both `# image-source-commit:` lines must be equal (one build)")
+    return errors
+
+
+# --- layer 2: texts regenerated from parts -----------------------------------------
+
+
+def expected_config_init_script() -> str:
+    """The config-init script, rebuilt from the placeholder table and regexes."""
+    lines = [
+        "set -eu",
+        "umask 022",
+        "nl='",
+        "'",
+        "cr=\"$$(printf '\\r')\"",
+        URL_RE_LINE,
+        MODEL_RE_LINE,
+        'fail() { echo "config-init: $$1" >&2; exit 1; }',
+        "check() {",
+        '  case "$$2" in *"$$nl"* | *"$$cr"*) fail "$$1 must be a single line" ;; esac',
+        "  printf '%s\\n' \"$$2\" | grep -Eq \"$$3\" || fail \"$$1 does not match $$3\"",
+        "}",
+    ]
+    names = list(GATEWAY_PLACEHOLDER_PATHS)
+    for name in names:
+        regex = "url_re" if name in URL_PLACEHOLDERS else "model_re"
+        lines.append(f'check {name} "$${{{name}:-}}" "$${regex}"')
+    lines.append('out="$${CONFIG_OUT_DIR:-/out}"')
+    lines.append("printf '%s\\n' \"$$GATEWAY_YAML_TEMPLATE\" | sed \\")
+    for name in names:
+        lines.append(f'  -e "s|@@{name}@@|$${name}|g" \\')
+    tmp_gw, tmp_caddy = '"$$out/.gateway.yaml.tmp"', '"$$out/.Caddyfile.tmp"'
+    lines += [
+        f"  > {tmp_gw}",
+        f"if grep -q '@@' {tmp_gw}; then fail \"unrendered placeholder in gateway.yaml\"; fi",
+        f"printf '%s\\n' \"$$CADDYFILE_TEMPLATE\" > {tmp_caddy}",
+        f"chmod 0444 {tmp_gw} {tmp_caddy}",
+        f'mv -f {tmp_gw} "$$out/gateway.yaml"',
+        f'mv -f {tmp_caddy} "$$out/Caddyfile"',
+        'echo "config-init: rendered gateway.yaml and Caddyfile"',
+    ]
+    return "\n".join(lines) + "\n"
+
+
+PRELAUNCH_HEADER = """\
+# shellcheck shell=bash
+# Malibu TEE staging pre-launch script (deploy/tee/README.md).
+#
+# Deployed with `phala deploy --pre-launch-script pre-launch.sh`; the text is
+# stored as app-compose.json `pre_launch_script`, so it is part of the measured
+# compose_hash. dstack sources it with bash in /dstack before
+# `docker compose up`; `exit 1` here stops the launch.
+#
+# It installs security/confinement/gateway-tee.seccomp.json, embedded below
+# byte for byte, at the fixed path that docker-compose.staging.yaml references
+# with `security_opt: seccomp:...`, and fails closed at every step unless the
+# installed file hashes to the repo profile's sha256 (also
+# TEE_ROUTER_CONFINEMENT_HASH). scripts/check_tee_compose.py requires this
+# file to equal its canonical text with the profile and hash derived from the
+# repo profile.
+#
+# This replaces the Phala Cloud default pre-launch script (registry login and
+# cleanup helpers); the images are public on GHCR, so no login is needed.
+"""
+
+
+def expected_prelaunch(profile: bytes) -> str:
+    """pre-launch.sh, rebuilt from SECCOMP_PATH and the profile."""
+    sha = hashlib.sha256(profile).hexdigest()
+    directory, name = str(Path(SECCOMP_PATH).parent), Path(SECCOMP_PATH).name
+    check_sum = lambda what, target: [  # noqa: E731
+        f'malibu_sum="$(sha256sum "{target}")" || malibu_fail "sha256sum {target}"',
+        'if [ "${malibu_sum%% *}" != "$malibu_want" ]; then',
+        *(['  rm -f "$malibu_tmp"'] if target == "$malibu_tmp" else []),
+        f'  malibu_fail "{what} profile sha256 ${{malibu_sum%% *}} != $malibu_want"',
+        "fi",
+    ]
+    lines = [
+        "malibu_fail() {",
+        '  echo "malibu pre-launch: FAILED: $*; refusing to start containers" >&2',
+        "  exit 1",
+        "}",
+        f"malibu_dir={directory}",
+        f'malibu_profile="$malibu_dir/{name}"',
+        f"malibu_want={sha}",
+        'mkdir -p "$malibu_dir" || malibu_fail "mkdir $malibu_dir"',
+        f'malibu_tmp="$(mktemp "$malibu_dir/.{name}.XXXXXX")" || malibu_fail "mktemp in $malibu_dir"',
+        PRELAUNCH_BEGIN.rstrip("\n"),
+        profile.decode().rstrip("\n"),
+        PRELAUNCH_END.strip("\n"),
+        *check_sum("written", "$malibu_tmp"),
+        'chmod 0444 "$malibu_tmp" || malibu_fail "chmod $malibu_tmp"',
+        'mv -f "$malibu_tmp" "$malibu_profile" || malibu_fail "mv to $malibu_profile"',
+        *check_sum("installed", "$malibu_profile"),
+        'echo "malibu pre-launch: installed $malibu_profile ($malibu_want)"',
+        "unset -f malibu_fail",
+        "unset malibu_dir malibu_profile malibu_want malibu_tmp malibu_sum",
+    ]
+    return PRELAUNCH_HEADER + "\n".join(lines) + "\n"
+
+
+# --- README drift ------------------------------------------------------------------
+
+
+def check_readme(readme: str, compose_text: str, profile: bytes) -> list[str]:
+    """deploy/tee/README.md quotes the profile sha256 and the env-name list."""
+    errors: list[str] = []
+    sha = hashlib.sha256(profile).hexdigest()
+    quoted = re.findall(r"checks its sha256\s*\(`([0-9a-f]{64})`\)", readme)
+    if quoted != [sha]:
+        errors.append(f"README: `checks its sha256 (...)` must quote the seccomp profile sha256 {sha}, found {quoted}")
+    names = set(re.findall(r"\$\{([A-Z][A-Z0-9_]*):\?", compose_text))
+    m = re.search(r"## Required environment \(names only\)\n(.*?)\n## ", readme, re.S)
+    listed = set(re.findall(r"`([A-Z][A-Z0-9_]{2,})`", m.group(1))) if m else set()
+    if listed != names:
+        errors.append(f"README: Required environment must list exactly {sorted(names)}; differs by {sorted(listed ^ names)}")
+    return errors
+
+
+def _text_diff(label: str, want: str, got: str) -> list[str]:
+    if want == got:
+        return []
+    diff = list(difflib.unified_diff(want.splitlines(), got.splitlines(), "canonical", label, n=0, lineterm=""))
+    shown = "; ".join(diff[2:8])
+    return [f"{label}: differs from the canonical text in scripts/check_tee_compose.py: {shown}"]
+
+
+def _config_init_command_lines(compose_text: str) -> set[int]:
+    """0-based line numbers of the config-init command script."""
+    try:
+        root = yaml.compose(compose_text)
+    except yaml.YAMLError:
+        return set()
+
+    def child(node: Any, key: str) -> Any:
+        if isinstance(node, yaml.MappingNode):
+            for k, v in node.value:
+                if isinstance(k, yaml.ScalarNode) and k.value == key:
+                    return v
+        return None
+
+    cmd = child(child(child(root, "services"), "config-init"), "command")
+    if not isinstance(cmd, yaml.SequenceNode) or len(cmd.value) != 1:
+        return set()
+    return set(range(cmd.value[0].start_mark.line, cmd.value[0].end_mark.line + 1))
+
+
+ENV_REF_LINE_RE = re.compile(r"^      (?P<key>[A-Z][A-Z0-9_]*): \$\{(?P<name>[A-Z][A-Z0-9_]*):\?[^}$]*\}$")
+
+
+def check_dollars(compose_text: str) -> list[str]:
+    """`$` only as `$$` in the config-init script or as `KEY: ${KEY:?...}` env values."""
+    errors: list[str] = []
+    script_lines = _config_init_command_lines(compose_text)
+    for lineno, line in enumerate(compose_text.splitlines()):
+        if "$" not in line:
+            continue
+        if lineno in script_lines:
+            if "$" in line.replace("$$", ""):
+                errors.append(f"compose line {lineno + 1}: config-init script may only use `$$`")
+            continue
+        m = ENV_REF_LINE_RE.match(line)
+        if not m or m.group("key") != m.group("name"):
+            errors.append(f"compose line {lineno + 1}: `$` is only allowed as `KEY: ${{KEY:?...}}` env values")
+    return errors
+
+
+# --- canonical texts --------------------------------------------------------------
+# The deployment files must equal these (pin fields and the derived seccomp
+# profile / hash excepted). Edit them together with deploy/tee/.
+
+CANONICAL_COMPOSE = r'''# Malibu gateway + tee-router - TEE staging CVM (Intel TDX, dstack OS >= 0.5.9).
+#
+# This file is the docker_compose_file that dstack measures into compose_hash,
+# together with deploy/tee/pre-launch.sh (pre_launch_script) and the port
+# policy from deploy/tee/phala.toml. Measured: services, images, hardening, the
+# gateway config and Caddyfile templates below, and the NAMES of the env var
+# references. NOT measured: the values of those variables (secrets, the
+# coordinator / router / upstream endpoints and the model IDs); they arrive as
+# encrypted env vars. See deploy/tee/README.md ("What is and is not measured").
+# scripts/check_tee_compose.py holds the canonical text of this file (only
+# the <pin> fields and TEE_ROUTER_CONFINEMENT_HASH may differ): change both in
+# the same diff (`check_tee_compose.py --print-expected canonical-compose`).
+#
+# Request path:
+#   Phala gateway (TLS, PROXY v2) -> caddy :8080 (proxy_protocol, sets XFF)
+#     -> gateway 172.30.250.3:9443 (trusts only caddy 172.30.250.2/32)
+#     -> tee-router 127.0.0.1:18443 (gateway and tee-router share the `netns`
+#        network namespace: ehbp_upstream_url must be https or loopback)
+#     -> TEE_ROUTER_UPSTREAM_URL (https)
+
+name: malibu-tee-staging
+
+# "unpinned": every pin field below must be the literal <pin>. "pinned": every
+# pin field must hold the values printed by deploy/tee/build-images.sh. When
+# this file changes, CI rebuilds from the pinned image-source-commit and fails
+# unless digests and proof match; later main commits do not affect the pins
+# (README "Pinning").
+x-malibu-pin-state: <PIN>
+
+# Measured templates. They contain no dollar sign, so compose interpolation never
+# touches them; @@NAME@@ placeholders are filled by config-init from validated,
+# single-line env values.
+x-malibu-templates:
+  gateway_yaml: &gateway_yaml_template |
+    listen:
+      bind_address: 172.30.250.3
+      port: 9443
+
+    proxy:
+      # Only caddy may set X-Forwarded-For.
+      trusted_cidrs:
+        - 172.30.250.2/32
+
+    public:
+      base_url: "@@GATEWAY_PUBLIC_BASE_URL@@"
+
+    coordinator:
+      # Remote coordinator (buyer and operator APIs behind one HTTPS host,
+      # path-routed): https://<coordinator-link-host>/...
+      buyer_url: "@@COORDINATOR_BUYER_URL@@"
+      operator_url: "@@COORDINATOR_OPERATOR_URL@@"
+      operator_key: env:COORDINATOR_OPERATOR_KEY
+      service_token: env:COORDINATOR_SERVICE_TOKEN
+      require_settlement_trailers: false
+
+    storage:
+      driver: sqlite
+      db_path: /var/lib/malibu-gateway/gateway.db
+
+    auth:
+      key_prefix: mp_
+      key_hash: hmac_sha256
+      key_hash_secret: env:MACPROVIDER_KEY_HASH_SECRET
+      github_oauth_enabled: false
+      demo:
+        signing_secret: env:MACPROVIDER_DEMO_SIGNING_SECRET
+      wallet_sessions:
+        enabled: false
+
+    # Staging mints no public keys: instant signup off (config and kill
+    # switch) and demo sessions paused.
+    kill_switch:
+      demo_only: true
+      all_public_api: false
+      instant_signup_off: true
+
+    features:
+      instant_signup:
+        enabled: false
+      ehbp:
+        enabled: true
+        max_request_bytes: 2097152
+
+    router_backend:
+      enabled: true
+      base_url: "@@ROUTER_BACKEND_BASE_URL@@"
+      api_key: env:MALIBU_ROUTER_API_KEY
+      timeout_s: 120
+      max_concurrency: 16
+      per_model_concurrency: 8
+      breaker_failure_threshold: 5
+      breaker_cooldown_s: 30
+      models:
+        - id: "@@TEE_STAGING_MODEL_ID@@"
+          upstream_id: "@@TEE_STAGING_UPSTREAM_MODEL_ID@@"
+          owned_by: malibu-tee-staging
+          max_output_tokens: 8192
+          context_window: 32768
+          reasoning: false
+          tools: false
+          response_format: false
+          ehbp_enabled: true
+          ehbp_upstream_url: http://127.0.0.1:18443
+          ehbp_inbound_token: env:TEE_ROUTER_INBOUND_TOKEN
+
+  # The proxy_protocol `allow` range is added after the first deploy
+  # (README "Port policy and deploy").
+  caddyfile: &caddyfile_template |
+    {
+        admin off
+        persist_config off
+        auto_https off
+        servers :8080 {
+            listener_wrappers {
+                proxy_protocol {
+                    timeout 5s
+                    fallback_policy require
+                }
+            }
+        }
+    }
+
+    http://:8080 {
+        log {
+            output discard
+        }
+        reverse_proxy 172.30.250.3:9443 {
+            header_up X-Forwarded-For {remote_host}
+            header_up X-Real-IP {remote_host}
+            header_up X-Forwarded-Proto https
+        }
+    }
+
+services:
+  # One-shot renderer: validates the endpoint/model env values (single line,
+  # strict pattern; fails closed otherwise), fills the measured templates and
+  # writes them read-only into the staging-config volume.
+  config-init:
+    image: caddy:2.11.9-alpine@sha256:fc9cbc100585871d18d4e451cca7021785c90a7006087427ae5ceb3e4efe6424
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -eu
+        umask 022
+        nl='
+        '
+        cr="$$(printf '\r')"
+        url_re='^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$$'
+        model_re='^[A-Za-z0-9._/:-]{1,128}$$'
+        fail() { echo "config-init: $$1" >&2; exit 1; }
+        check() {
+          case "$$2" in *"$$nl"* | *"$$cr"*) fail "$$1 must be a single line" ;; esac
+          printf '%s\n' "$$2" | grep -Eq "$$3" || fail "$$1 does not match $$3"
+        }
+        check GATEWAY_PUBLIC_BASE_URL "$${GATEWAY_PUBLIC_BASE_URL:-}" "$$url_re"
+        check COORDINATOR_BUYER_URL "$${COORDINATOR_BUYER_URL:-}" "$$url_re"
+        check COORDINATOR_OPERATOR_URL "$${COORDINATOR_OPERATOR_URL:-}" "$$url_re"
+        check ROUTER_BACKEND_BASE_URL "$${ROUTER_BACKEND_BASE_URL:-}" "$$url_re"
+        check TEE_STAGING_MODEL_ID "$${TEE_STAGING_MODEL_ID:-}" "$$model_re"
+        check TEE_STAGING_UPSTREAM_MODEL_ID "$${TEE_STAGING_UPSTREAM_MODEL_ID:-}" "$$model_re"
+        out="$${CONFIG_OUT_DIR:-/out}"
+        printf '%s\n' "$$GATEWAY_YAML_TEMPLATE" | sed \
+          -e "s|@@GATEWAY_PUBLIC_BASE_URL@@|$$GATEWAY_PUBLIC_BASE_URL|g" \
+          -e "s|@@COORDINATOR_BUYER_URL@@|$$COORDINATOR_BUYER_URL|g" \
+          -e "s|@@COORDINATOR_OPERATOR_URL@@|$$COORDINATOR_OPERATOR_URL|g" \
+          -e "s|@@ROUTER_BACKEND_BASE_URL@@|$$ROUTER_BACKEND_BASE_URL|g" \
+          -e "s|@@TEE_STAGING_MODEL_ID@@|$$TEE_STAGING_MODEL_ID|g" \
+          -e "s|@@TEE_STAGING_UPSTREAM_MODEL_ID@@|$$TEE_STAGING_UPSTREAM_MODEL_ID|g" \
+          > "$$out/.gateway.yaml.tmp"
+        if grep -q '@@' "$$out/.gateway.yaml.tmp"; then fail "unrendered placeholder in gateway.yaml"; fi
+        printf '%s\n' "$$CADDYFILE_TEMPLATE" > "$$out/.Caddyfile.tmp"
+        chmod 0444 "$$out/.gateway.yaml.tmp" "$$out/.Caddyfile.tmp"
+        mv -f "$$out/.gateway.yaml.tmp" "$$out/gateway.yaml"
+        mv -f "$$out/.Caddyfile.tmp" "$$out/Caddyfile"
+        echo "config-init: rendered gateway.yaml and Caddyfile"
+    environment:
+      GATEWAY_YAML_TEMPLATE: *gateway_yaml_template
+      CADDYFILE_TEMPLATE: *caddyfile_template
+      GATEWAY_PUBLIC_BASE_URL: ${GATEWAY_PUBLIC_BASE_URL:?required}
+      COORDINATOR_BUYER_URL: ${COORDINATOR_BUYER_URL:?required}
+      COORDINATOR_OPERATOR_URL: ${COORDINATOR_OPERATOR_URL:?required}
+      ROUTER_BACKEND_BASE_URL: ${ROUTER_BACKEND_BASE_URL:?required}
+      TEE_STAGING_MODEL_ID: ${TEE_STAGING_MODEL_ID:?required}
+      TEE_STAGING_UPSTREAM_MODEL_ID: ${TEE_STAGING_UPSTREAM_MODEL_ID:?required}
+    volumes:
+      - staging-config:/out
+    network_mode: none
+    read_only: true
+    cap_drop:
+      - ALL
+    ipc: private
+    pids_limit: 32
+    ulimits:
+      core:
+        soft: 0
+        hard: 0
+    security_opt:
+      - no-new-privileges:true
+    restart: "no"
+    logging:
+      driver: none
+
+  # Holds the network namespace shared by gateway and tee-router, so either
+  # can restart without stranding the other on a dead namespace.
+  netns:
+    image: registry.k8s.io/pause:3.10.1@sha256:e5b941ef8f71de54dc3a13398226c269ba217d06650a21bd3afcf9d890cf1f41
+    networks:
+      edge:
+        ipv4_address: 172.30.250.3
+    read_only: true
+    cap_drop:
+      - ALL
+    ipc: private
+    pids_limit: 8
+    ulimits:
+      core:
+        soft: 0
+        hard: 0
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+    logging:
+      driver: none
+
+  caddy:
+    image: caddy:2.11.9-alpine@sha256:fc9cbc100585871d18d4e451cca7021785c90a7006087427ae5ceb3e4efe6424
+    command: ["caddy", "run", "--adapter", "caddyfile", "--config", "/etc/malibu/Caddyfile"]
+    user: "65532:65532"
+    environment:
+      XDG_CONFIG_HOME: /tmp/caddy-config
+      XDG_DATA_HOME: /tmp/caddy-data
+    depends_on:
+      config-init:
+        condition: service_completed_successfully
+        restart: true
+      gateway:
+        condition: service_started
+    ports:
+      - "8080:8080"
+    volumes:
+      - staging-config:/etc/malibu:ro
+    networks:
+      edge:
+        ipv4_address: 172.30.250.2
+    read_only: true
+    cap_drop:
+      - ALL
+    # Runs as non-root on :8080 and needs no privilege. The official caddy
+    # binary carries file capability cap_net_bind_service, and exec fails with
+    # EPERM unless that capability is in the bounding set; no-new-privileges
+    # keeps a non-root process from actually gaining it.
+    cap_add:
+      - NET_BIND_SERVICE
+    ipc: private
+    pids_limit: 256
+    ulimits:
+      core:
+        soft: 0
+        hard: 0
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m
+    restart: unless-stopped
+    logging:
+      driver: none
+
+  gateway:
+    # image-source-commit: <PIN>
+    # image-inputs-id: <PIN>
+    image: ghcr.io/malibuai/malibu-core-gateway@sha256:<PIN>
+    command: ["-config", "/etc/malibu/gateway.yaml"]
+    depends_on:
+      config-init:
+        condition: service_completed_successfully
+        restart: true
+      netns:
+        condition: service_started
+    network_mode: service:netns
+    environment:
+      COORDINATOR_OPERATOR_KEY: ${COORDINATOR_OPERATOR_KEY:?required}
+      COORDINATOR_SERVICE_TOKEN: ${COORDINATOR_SERVICE_TOKEN:?required}
+      MACPROVIDER_KEY_HASH_SECRET: ${MACPROVIDER_KEY_HASH_SECRET:?required}
+      MACPROVIDER_DEMO_SIGNING_SECRET: ${MACPROVIDER_DEMO_SIGNING_SECRET:?required}
+      MALIBU_ROUTER_API_KEY: ${MALIBU_ROUTER_API_KEY:?required}
+      TEE_ROUTER_INBOUND_TOKEN: ${TEE_ROUTER_INBOUND_TOKEN:?required}
+    volumes:
+      - staging-config:/etc/malibu:ro
+      - gateway-data:/var/lib/malibu-gateway
+    read_only: true
+    cap_drop:
+      - ALL
+    ipc: private
+    pids_limit: 512
+    ulimits:
+      core:
+        soft: 0
+        hard: 0
+    # Docker's default seccomp profile. gateway-tee.seccomp.json is the
+    # tee-router profile; it omits syscalls that SQLite and the settlement
+    # journal use (README "Hardening").
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=32m
+    restart: unless-stopped
+    logging:
+      driver: none
+
+  tee-router:
+    # image-source-commit: <PIN>
+    # image-inputs-id: <PIN>
+    image: ghcr.io/malibuai/malibu-core-tee-router@sha256:<PIN>
+    depends_on:
+      netns:
+        condition: service_started
+    # Same namespace as the gateway: listens on loopback only.
+    network_mode: service:netns
+    environment:
+      TEE_ROUTER_LISTEN: 127.0.0.1:18443
+      TEE_ROUTER_UPSTREAM_URL: ${TEE_ROUTER_UPSTREAM_URL:?required}
+      TEE_ROUTER_UPSTREAM_API_KEY: ${TEE_ROUTER_UPSTREAM_API_KEY:?required}
+      TEE_ROUTER_INBOUND_TOKEN: ${TEE_ROUTER_INBOUND_TOKEN:?required}
+      TEE_ROUTER_BOUNDARY: tee
+      TEE_ROUTER_REQUIRE_EHBP: "true"
+      TEE_ROUTER_STRICT_ZDR: "true"
+      TEE_ROUTER_TDX_QUOTE_SOCKET: /var/run/dstack.sock
+      # sha256 of security/confinement/gateway-tee.seccomp.json, the profile
+      # installed by pre-launch.sh and applied below (security_opt).
+      TEE_ROUTER_CONFINEMENT_HASH: <PROFILE_SHA256>
+      # sha256 of the tee-router binary ZDR proof printed by tee-images.yml.
+      TEE_ROUTER_BINARY_ZDR_PROOF_SHA256: <PIN>
+    volumes:
+      # The only mount: the dstack guest-agent socket, read-only. RAM-only
+      # otherwise (no key file, no data volume).
+      - type: bind
+        source: /var/run/dstack.sock
+        target: /var/run/dstack.sock
+        read_only: true
+    read_only: true
+    cap_drop:
+      - ALL
+    ipc: private
+    pids_limit: 256
+    ulimits:
+      core:
+        soft: 0
+        hard: 0
+    security_opt:
+      - no-new-privileges:true
+      - seccomp:/dstack/malibu-confinement/gateway-tee.seccomp.json
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m
+    restart: unless-stopped
+    logging:
+      driver: none
+
+networks:
+  edge:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.30.250.0/29
+
+volumes:
+  # KMS-encrypted CVM disk: gateway.db and <db dir>/settlement-journal.
+  gateway-data:
+  # Rendered configs, rewritten by config-init on every up. No secrets.
+  staging-config:
+'''
+
+CANONICAL_PRELAUNCH = r'''# shellcheck shell=bash
+# Malibu TEE staging pre-launch script (deploy/tee/README.md).
+#
+# Deployed with `phala deploy --pre-launch-script pre-launch.sh`; the text is
+# stored as app-compose.json `pre_launch_script`, so it is part of the measured
+# compose_hash. dstack sources it with bash in /dstack before
+# `docker compose up`; `exit 1` here stops the launch.
+#
+# It installs security/confinement/gateway-tee.seccomp.json, embedded below
+# byte for byte, at the fixed path that docker-compose.staging.yaml references
+# with `security_opt: seccomp:...`, and fails closed at every step unless the
+# installed file hashes to the repo profile's sha256 (also
+# TEE_ROUTER_CONFINEMENT_HASH). scripts/check_tee_compose.py requires this
+# file to equal its canonical text with the profile and hash derived from the
+# repo profile.
+#
+# This replaces the Phala Cloud default pre-launch script (registry login and
+# cleanup helpers); the images are public on GHCR, so no login is needed.
+malibu_fail() {
+  echo "malibu pre-launch: FAILED: $*; refusing to start containers" >&2
+  exit 1
+}
+malibu_dir=/dstack/malibu-confinement
+malibu_profile="$malibu_dir/gateway-tee.seccomp.json"
+malibu_want=<PROFILE_SHA256>
+mkdir -p "$malibu_dir" || malibu_fail "mkdir $malibu_dir"
+malibu_tmp="$(mktemp "$malibu_dir/.gateway-tee.seccomp.json.XXXXXX")" || malibu_fail "mktemp in $malibu_dir"
+cat >"$malibu_tmp" <<'MALIBU_SECCOMP_PROFILE_EOF' || malibu_fail "write $malibu_tmp"
+<PROFILE_JSON>MALIBU_SECCOMP_PROFILE_EOF
+malibu_sum="$(sha256sum "$malibu_tmp")" || malibu_fail "sha256sum $malibu_tmp"
+if [ "${malibu_sum%% *}" != "$malibu_want" ]; then
+  rm -f "$malibu_tmp"
+  malibu_fail "written profile sha256 ${malibu_sum%% *} != $malibu_want"
+fi
+chmod 0444 "$malibu_tmp" || malibu_fail "chmod $malibu_tmp"
+mv -f "$malibu_tmp" "$malibu_profile" || malibu_fail "mv to $malibu_profile"
+malibu_sum="$(sha256sum "$malibu_profile")" || malibu_fail "sha256sum $malibu_profile"
+if [ "${malibu_sum%% *}" != "$malibu_want" ]; then
+  malibu_fail "installed profile sha256 ${malibu_sum%% *} != $malibu_want"
+fi
+echo "malibu pre-launch: installed $malibu_profile ($malibu_want)"
+unset -f malibu_fail
+unset malibu_dir malibu_profile malibu_want malibu_tmp malibu_sum
+'''
+
+CANONICAL_PHALA: dict[str, Any] = {'compose_file': 'docker-compose.staging.yaml',
+ 'env_file': '.env.staging',
+ 'public_logs': False,
+ 'public_sysinfo': False,
+ 'public_tcbinfo': True,
+ 'secure_time': True,
+ 'port_policy': {'restrict_mode': True, 'ports': [{'port': 8080, 'pp': True}, {'port': 8090}]}}
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--compose", type=Path, default=DEFAULT_COMPOSE)
+    parser.add_argument("--phala", type=Path, default=DEFAULT_PHALA)
+    parser.add_argument("--pre-launch", type=Path, default=DEFAULT_PRELAUNCH)
+    parser.add_argument("--overlay", type=Path, default=DEFAULT_OVERLAY)
+    parser.add_argument("--profile", type=Path, default=DEFAULT_PROFILE)
+    parser.add_argument("--readme", type=Path, default=DEFAULT_README)
+    parser.add_argument(
+        "--require-pinned",
+        action="store_true",
+        help="fail unless x-malibu-pin-state is pinned (pre-deploy gate)",
+    )
+    parser.add_argument(
+        "--print-expected",
+        choices=("pre-launch", "hash", "canonical-compose"),
+        help="print the regenerated pre-launch.sh (redirect it into deploy/tee/pre-launch.sh) or the "
+        "profile hash lines to paste after a seccomp profile change, then exit",
+    )
+    args = parser.parse_args(argv)
+    if args.print_expected == "canonical-compose":
+        # Paste between the r''' quotes of CANONICAL_COMPOSE after a compose-only change.
+        sys.stdout.write(canonical_compose_text(read_regular(args.compose).decode(), read_regular(args.profile)))
+        return 0
+    if args.print_expected:
+        sys.stdout.write(expected_outputs(read_regular(args.profile))[args.print_expected])
+        return 0
+    compose_text, errors = read_strict(args.compose)
+    prelaunch_text, more = read_strict(args.pre_launch)
+    phala_text, phala_errors = read_strict(args.phala)
+    errors += more + phala_errors
+    errors += check(
+        yaml.safe_load(compose_text),
+        compose_text,
+        yaml.safe_load(read_regular(args.overlay).decode()),
+        tomllib.loads(phala_text),
+        prelaunch_text,
+        read_regular(args.profile),
+        require_pinned=args.require_pinned,
+        readme=read_regular(args.readme).decode(),
+    )
+    if args.readme == DEFAULT_README:
+        dockerfiles = [read_regular(TEE_DIR / f"Dockerfile.{n}").decode() for n in ("gateway", "tee-router")]
+        buildkit = read_regular(TEE_DIR / "buildkit-image.txt").decode()
+        errors += check_pinned_inputs(read_regular(args.readme).decode(), dockerfiles, buildkit)
+    for err in errors:
+        print(f"check_tee_compose: {err}", file=sys.stderr)
+    if errors:
+        return 1
+    state = yaml.safe_load(compose_text).get("x-malibu-pin-state")
+    print(f"check_tee_compose: OK (pin state: {state})")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

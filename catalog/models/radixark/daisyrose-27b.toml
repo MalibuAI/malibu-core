@@ -1,0 +1,20 @@
+id = "radixark/daisyrose-27b"
+display_name = "DaisyRose 27B"
+owned_by = "radixark"
+created = 1795222188
+aliases = ["daisyrose-27b"]
+context_window = 262144
+max_output_tokens = 235929
+trust_tier = "routed"
+uncensored = false
+status = "active"
+
+[capabilities]
+vision = true
+tools = true
+custom_tools = false
+reasoning = true
+supported_reasoning_efforts = ["low", "medium", "high"]
+reasoning_effort_map = {}
+reasoning_field = "reasoning_content"
+response_format = true

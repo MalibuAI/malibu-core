@@ -1,0 +1,20 @@
+id = "openai/gpt-oss-20b"
+display_name = "gpt-oss-20b"
+owned_by = "openai"
+created = 1754414229
+aliases = ["gpt-oss-20b"]
+context_window = 131072
+max_output_tokens = 117964
+trust_tier = "routed"
+uncensored = false
+status = "active"
+
+[capabilities]
+vision = false
+tools = true
+custom_tools = false
+reasoning = true
+supported_reasoning_efforts = ["low", "medium", "high"]
+reasoning_effort_map = {}
+reasoning_field = "reasoning_content"
+response_format = true

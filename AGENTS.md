@@ -50,6 +50,10 @@ make golden-lint                           # ADR-001..004 lint + guard self-test
 make golden-specs                          # exhaustive BFS spec + broken-config check
 python3 scripts/golden/check_drift_lock.py --update  # after reviewing/updating a spec
 
+# Canonical model registry (catalog/models -> catalog/dist)
+make model-registry-check                  # schema, aliases, rate-card parity, generated drift
+make model-registry-generate               # regenerate catalog/dist after editing model TOML
+
 # Service builds, tests, and static checks
 make vet                                   # go vet across all Go modules
 make lint-coordinator                      # golangci-lint (depguard + forbidigo)
@@ -67,7 +71,7 @@ scripts/ops/station-runtime.sh status        # Malibu Station runtime train
 - `gateway/` — Go OpenAI-compatible gateway (buyer auth, routing, settlement journal).
 - `verify/` — Standalone Go receipt verifier CLI.
 - `relayblind/` — Shared relay-blind encryption, attestation, and directory module.
-- `catalog/` — Signed static feeds (`static/`) and autotune catalog metadata (`autotune/`).
+- `catalog/` — Signed static feeds (`static/`), autotune catalog metadata (`autotune/`), the canonical probe-verified model registry (`models/<org>/<model>.toml`, see `catalog/models/README.md`), and its generated artifacts (`dist/`, never hand-edited).
 - `golden/` — Golden path registry (`registry.json`), formal specs & broken proofs (`specs/`), and drift lock (`drift-lock.json`).
 - `docs/adrs/` — Core Architecture Decision Records (`ADR-001`..`ADR-004`).
 - `test/` — Cross-service integration harness (`test/integration/`), network harness, and protocol fixtures.

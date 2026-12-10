@@ -1,0 +1,20 @@
+id = "qwen/qwen3-coder-30b-a3b-instruct"
+display_name = "Qwen3 Coder 30B A3B Instruct"
+owned_by = "qwen"
+created = 1753972379
+aliases = ["qwen3-coder-30b-a3b-instruct"]
+context_window = 262144
+max_output_tokens = 235929
+trust_tier = "routed"
+uncensored = false
+status = "active"
+
+[capabilities]
+vision = false
+tools = true
+custom_tools = false
+reasoning = false
+supported_reasoning_efforts = []
+reasoning_effort_map = {}
+reasoning_field = ""
+response_format = true

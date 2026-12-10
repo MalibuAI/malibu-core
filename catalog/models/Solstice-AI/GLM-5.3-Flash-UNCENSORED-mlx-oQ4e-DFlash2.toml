@@ -1,0 +1,20 @@
+id = "Solstice-AI/GLM-5.3-Flash-UNCENSORED-mlx-oQ4e-DFlash2"
+display_name = "GLM 5.3 Flash Uncensored (MLX)"
+owned_by = "macprovider"
+created = 1794182400
+aliases = ["glm-5.3-flash-uncensored", "z-ai/glm-5.3-flash-uncensored", "zai-org/glm-5.3-flash-uncensored"]
+context_window = 200000
+max_output_tokens = 65536
+trust_tier = "apple_silicon"
+uncensored = true
+status = "active"
+
+[capabilities]
+vision = false
+tools = true
+custom_tools = false
+reasoning = true
+supported_reasoning_efforts = ["none", "low", "medium", "high", "max"]
+reasoning_effort_map = {}
+reasoning_field = "reasoning_content"
+response_format = true

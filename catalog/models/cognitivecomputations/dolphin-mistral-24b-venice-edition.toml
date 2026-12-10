@@ -1,0 +1,20 @@
+id = "cognitivecomputations/dolphin-mistral-24b-venice-edition"
+display_name = "Dolphin Mistral 24B Venice Edition"
+owned_by = "cognitivecomputations"
+created = 1752094966
+aliases = ["dolphin-mistral-24b-venice-edition"]
+context_window = 128000
+max_output_tokens = 8192
+trust_tier = "routed"
+uncensored = true
+status = "active"
+
+[capabilities]
+vision = false
+tools = false
+custom_tools = false
+reasoning = false
+supported_reasoning_efforts = []
+reasoning_effort_map = {}
+reasoning_field = ""
+response_format = true

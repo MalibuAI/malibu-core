@@ -1,0 +1,20 @@
+id = "z-ai/glm-5.3"
+display_name = "GLM 5.3"
+owned_by = "z-ai"
+created = 1787086655
+aliases = ["glm-5.3"]
+context_window = 1048576
+max_output_tokens = 131072
+trust_tier = "routed"
+uncensored = false
+status = "active"
+
+[capabilities]
+vision = false
+tools = true
+custom_tools = false
+reasoning = true
+supported_reasoning_efforts = ["low", "medium", "high"]
+reasoning_effort_map = {}
+reasoning_field = "reasoning_content"
+response_format = true

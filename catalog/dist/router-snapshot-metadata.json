@@ -1,0 +1,731 @@
+{
+  "schema_version": "malibu.router-snapshot-metadata.v1",
+  "target_schema_version": "macprovider.router-snapshot.v1",
+  "comment": "Generated from catalog/models/**/*.toml by gateway/cmd/model-verify -write. Do not edit.",
+  "models": [
+    {
+      "context_window": 200000,
+      "created_at": 1794253781,
+      "custom_tools": false,
+      "discovery_enrich": false,
+      "id": "anthropic/claude-fable-5.2",
+      "max_output_tokens": 64000,
+      "owned_by": "anthropic",
+      "reasoning": true,
+      "reasoning_field": "reasoning_content",
+      "response_format": true,
+      "supported_reasoning_efforts": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "tools": true,
+      "vision": true
+    },
+    {
+      "context_window": 200000,
+      "created_at": 1790094732,
+      "custom_tools": false,
+      "discovery_enrich": false,
+      "id": "anthropic/claude-opus-5.5",
+      "max_output_tokens": 64000,
+      "owned_by": "anthropic",
+      "reasoning": true,
+      "reasoning_field": "reasoning_content",
+      "response_format": true,
+      "supported_reasoning_efforts": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "tools": true,
+      "vision": true
+    },
+    {
+      "context_window": 200000,
+      "created_at": 1790618686,
+      "custom_tools": false,
+      "discovery_enrich": false,
+      "id": "anthropic/claude-sonnet-5.5",
+      "max_output_tokens": 64000,
+      "owned_by": "anthropic",
+      "reasoning": true,
+      "reasoning_field": "reasoning_content",
+      "response_format": true,
+      "supported_reasoning_efforts": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "tools": true,
+      "vision": true
+    },
+    {
+      "aliases": [
+        "dolphin-mistral-24b-venice-edition"
+      ],
+      "context_window": 128000,
+      "created_at": 1752094966,
+      "custom_tools": false,
+      "discovery_enrich": false,
+      "id": "cognitivecomputations/dolphin-mistral-24b-venice-edition",
+      "max_output_tokens": 8192,
+      "owned_by": "cognitivecomputations",
+      "response_format": true
+    },
+    {
+      "aliases": [
+        "deepseek-ai/deepseek-v4-flash-0731",
+        "tensorfold/deepseek-v4-flash-0731-mxfp4-mlx"
+      ],
+      "context_window": 1048576,
+      "created_at": 1777000666,
+      "custom_tools": false,
+      "discovery_enrich": false,
+      "id": "deepseek/deepseek-v4-flash",
+      "max_output_tokens": 262144,
+      "owned_by": "deepseek",
+      "reasoning": true,
+      "reasoning_field": "reasoning_content",
+      "response_format": true,
+      "supported_reasoning_efforts": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "tools": true
+    },
+    {
+      "context_window": 1048576,
+      "created_at": 1786549364,
+      "custom_tools": false,
+      "discovery_enrich": false,
+      "id": "deepseek/deepseek-v4-pro-0813",
+      "max_output_tokens": 131072,
+      "owned_by": "deepseek",
+      "reasoning": true,
+      "reasoning_field": "reasoning_content",
+      "response_format": true,
+      "supported_reasoning_efforts": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "tools": true
+    },
+    {
+      "context_window": 1048576,
+      "created_at": 1789021285,
+      "custom_tools": false,
+      "discovery_enrich": false,
+      "id": "deepseek/deepseek-v4.1-flash",
+      "max_output_tokens": 131072,
+      "owned_by": "deepseek",
+      "reasoning": true,
+      "reasoning_field": "reasoning_content",
+      "response_format": true,
+      "supported_reasoning_efforts": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "tools": true,
+      "vision": true
+    },
+    {
+      "context_window": 1048576,
+      "created_at": 1796856677,
+      "custom_tools": false,
+      "discovery_enrich": false,
+      "id": "deepseek/deepseek-v4.1-flash-uncensored",
+      "max_output_tokens": 131072,
+      "owned_by": "deepseek",
+      "reasoning": true,
+      "reasoning_field": "reasoning_content",
+      "response_format": true,
+      "supported_reasoning_efforts": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "tools": true,
+      "vision": true
+    },
+    {
+      "context_window": 1048576,
+      "created_at": 1796856677,
+      "custom_tools": false,
+      "discovery_enrich": false,
+      "id": "deepseek/deepseek-v4.1-flash-uncensored-tee",
+      "max_output_tokens": 131072,
+      "owned_by": "deepseek",
+      "reasoning": true,
+      "reasoning_field": "reasoning_content",
+      "response_format": true,
+      "supported_reasoning_efforts": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "tools": true,
+      "vision": true
+    },
+    {
+      "aliases": [
+        "gemini-4-neon"
+      ],
+      "context_window": 1000000,
+      "created_at": 1795006977,
+      "custom_tools": false,
+      "discovery_enrich": false,
+      "id": "google/gemini-4-neon",
+      "max_output_tokens": 65536,
+      "owned_by": "google",
+      "reasoning": true,
+      "reasoning_field": "reasoning_content",
+      "response_format": true,
+      "supported_reasoning_efforts": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "tools": true,
+      "vision": true
+    },
+    {
+      "aliases": [
+        "gemma-4-26b-a4b-it",
+        "google-gemma-4-26b-a4b-it"
+      ],
+      "context_window": 262144,
+      "created_at": 1775227989,
+      "custom_tools": false,
+      "discovery_enrich": false,
+      "id": "google/gemma-4-26b-a4b-it",
+      "max_output_tokens": 235929,
+      "owned_by": "google",
+      "reasoning": true,
+      "reasoning_field": "reasoning_content",
+      "response_format": true,
+      "supported_reasoning_efforts": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "tools": true,
+      "vision": true
+    },
+    {
+      "aliases": [
+        "llama-3.1-8b-instruct"
+      ],
+      "context_window": 131072,
+      "created_at": 1721692800,
+      "custom_tools": false,
+      "discovery_enrich": false,
+      "id": "meta-llama/llama-3.1-8b-instruct",
+      "max_output_tokens": 117964,
+      "owned_by": "meta-llama",
+      "response_format": true,
+      "tools": true
+    },
+    {
+      "aliases": [
+        "minimax-m3.1-flash-oq3e-mtp",
+        "minimaxai/minimax-m3.1-flash"
+      ],
+      "context_window": 1048576,
+      "created_at": 1792379569,
+      "custom_tools": false,
+      "discovery_enrich": false,
+      "id": "minimax/minimax-m3.1-flash",
+      "max_output_tokens": 262144,
+      "owned_by": "minimax",
+      "reasoning": true,
+      "reasoning_field": "reasoning_content",
+      "response_format": true,
+      "supported_reasoning_efforts": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "tools": true,
+      "vision": true
+    },
+    {
+      "context_window": 1048576,
+      "created_at": 1784215858,
+      "custom_tools": false,
+      "discovery_enrich": false,
+      "id": "moonshotai/kimi-k3",
+      "max_output_tokens": 131072,
+      "owned_by": "moonshotai",
+      "reasoning": true,
+      "reasoning_field": "reasoning_content",
+      "response_format": true,
+      "supported_reasoning_efforts": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "tools": true,
+      "vision": true
+    },
+    {
+      "context_window": 1048576,
+      "created_at": 1792778188,
+      "custom_tools": false,
+      "discovery_enrich": false,
+      "id": "moonshotai/kimi-k3.1-pro",
+      "max_output_tokens": 131072,
+      "owned_by": "moonshotai",
+      "reasoning": true,
+      "reasoning_field": "reasoning_content",
+      "response_format": true,
+      "supported_reasoning_efforts": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "tools": true,
+      "vision": true
+    },
+    {
+      "context_window": 1048576,
+      "created_at": 1796856677,
+      "custom_tools": false,
+      "discovery_enrich": false,
+      "id": "moonshotai/kimi-k3.1-pro-uncensored",
+      "max_output_tokens": 131072,
+      "owned_by": "moonshotai",
+      "reasoning": true,
+      "reasoning_field": "reasoning_content",
+      "response_format": true,
+      "supported_reasoning_efforts": [
+        "low",
+        "high",
+        "max"
+      ],
+      "tools": true,
+      "vision": true
+    },
+    {
+      "aliases": [
+        "nemotron-3-nano-30b-a3b"
+      ],
+      "context_window": 262144,
+      "created_at": 1765731275,
+      "custom_tools": false,
+      "discovery_enrich": false,
+      "id": "nvidia/nemotron-3-nano-30b-a3b",
+      "max_output_tokens": 235929,
+      "owned_by": "nvidia",
+      "reasoning": true,
+      "reasoning_field": "reasoning_content",
+      "response_format": true,
+      "supported_reasoning_efforts": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "tools": true
+    },
+    {
+      "aliases": [
+        "gpt-6.2-astra"
+      ],
+      "context_window": 400000,
+      "created_at": 1794938423,
+      "custom_tools": true,
+      "discovery_enrich": false,
+      "id": "openai/gpt-6.2-astra",
+      "max_output_tokens": 128000,
+      "owned_by": "openai",
+      "reasoning": true,
+      "reasoning_field": "reasoning_content",
+      "response_format": true,
+      "supported_reasoning_efforts": [
+        "none",
+        "low",
+        "medium",
+        "high",
+        "xhigh"
+      ],
+      "tools": true,
+      "vision": true
+    },
+    {
+      "aliases": [
+        "gpt-oss-120b"
+      ],
+      "context_window": 131072,
+      "created_at": 1754414231,
+      "custom_tools": false,
+      "discovery_enrich": false,
+      "id": "openai/gpt-oss-120b",
+      "max_output_tokens": 117964,
+      "owned_by": "openai",
+      "reasoning": true,
+      "reasoning_field": "reasoning_content",
+      "response_format": true,
+      "supported_reasoning_efforts": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "tools": true
+    },
+    {
+      "aliases": [
+        "gpt-oss-20b"
+      ],
+      "context_window": 131072,
+      "created_at": 1754414229,
+      "custom_tools": false,
+      "discovery_enrich": false,
+      "id": "openai/gpt-oss-20b",
+      "max_output_tokens": 117964,
+      "owned_by": "openai",
+      "reasoning": true,
+      "reasoning_field": "reasoning_content",
+      "response_format": true,
+      "supported_reasoning_efforts": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "tools": true
+    },
+    {
+      "aliases": [
+        "qwen-4-35b-a3b-uncensored"
+      ],
+      "context_window": 1048576,
+      "created_at": 1796856677,
+      "custom_tools": false,
+      "discovery_enrich": false,
+      "id": "qwen/qwen-4-35b-a3b-uncensored",
+      "max_output_tokens": 131072,
+      "owned_by": "qwen",
+      "reasoning": true,
+      "reasoning_field": "reasoning_content",
+      "response_format": true,
+      "supported_reasoning_efforts": [
+        "none",
+        "low",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "tools": true,
+      "vision": true
+    },
+    {
+      "aliases": [
+        "qwen3-30b-a3b-instruct-2507"
+      ],
+      "context_window": 262144,
+      "created_at": 1753806965,
+      "custom_tools": false,
+      "discovery_enrich": false,
+      "id": "qwen/qwen3-30b-a3b-instruct-2507",
+      "max_output_tokens": 235929,
+      "owned_by": "qwen",
+      "response_format": true,
+      "tools": true
+    },
+    {
+      "aliases": [
+        "qwen3-32b"
+      ],
+      "context_window": 131072,
+      "created_at": 1745875945,
+      "custom_tools": false,
+      "discovery_enrich": false,
+      "id": "qwen/qwen3-32b",
+      "max_output_tokens": 16384,
+      "owned_by": "qwen",
+      "reasoning": true,
+      "reasoning_field": "reasoning_content",
+      "response_format": true,
+      "supported_reasoning_efforts": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "tools": true
+    },
+    {
+      "aliases": [
+        "qwen3-coder-30b-a3b-instruct"
+      ],
+      "context_window": 262144,
+      "created_at": 1753972379,
+      "custom_tools": false,
+      "discovery_enrich": false,
+      "id": "qwen/qwen3-coder-30b-a3b-instruct",
+      "max_output_tokens": 235929,
+      "owned_by": "qwen",
+      "response_format": true,
+      "tools": true
+    },
+    {
+      "aliases": [
+        "qwen3.5-27b"
+      ],
+      "context_window": 262144,
+      "created_at": 1772053810,
+      "custom_tools": false,
+      "discovery_enrich": false,
+      "id": "qwen/qwen3.5-27b",
+      "max_output_tokens": 81920,
+      "owned_by": "qwen",
+      "reasoning": true,
+      "reasoning_field": "reasoning_content",
+      "response_format": true,
+      "supported_reasoning_efforts": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "tools": true,
+      "vision": true
+    },
+    {
+      "aliases": [
+        "qwen3.5-35b-a3b"
+      ],
+      "context_window": 262144,
+      "created_at": 1772053822,
+      "custom_tools": false,
+      "discovery_enrich": false,
+      "id": "qwen/qwen3.5-35b-a3b",
+      "max_output_tokens": 81920,
+      "owned_by": "qwen",
+      "reasoning": true,
+      "reasoning_field": "reasoning_content",
+      "response_format": true,
+      "supported_reasoning_efforts": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "tools": true,
+      "vision": true
+    },
+    {
+      "aliases": [
+        "qwen3.6-27b"
+      ],
+      "context_window": 262144,
+      "created_at": 1777255064,
+      "custom_tools": false,
+      "discovery_enrich": false,
+      "id": "qwen/qwen3.6-27b",
+      "max_output_tokens": 65536,
+      "owned_by": "qwen",
+      "reasoning": true,
+      "reasoning_field": "reasoning_content",
+      "response_format": true,
+      "supported_reasoning_efforts": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "tools": true,
+      "vision": true
+    },
+    {
+      "aliases": [
+        "qwen3.6-35b-a3b"
+      ],
+      "context_window": 262144,
+      "created_at": 1777260255,
+      "custom_tools": false,
+      "discovery_enrich": false,
+      "id": "qwen/qwen3.6-35b-a3b",
+      "max_output_tokens": 65536,
+      "owned_by": "qwen",
+      "reasoning": true,
+      "reasoning_field": "reasoning_content",
+      "response_format": true,
+      "supported_reasoning_efforts": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "tools": true,
+      "vision": true
+    },
+    {
+      "aliases": [
+        "qwen3.8-27b"
+      ],
+      "context_window": 1024000,
+      "created_at": 1786722910,
+      "custom_tools": false,
+      "discovery_enrich": false,
+      "id": "qwen/qwen3.8-27b",
+      "max_output_tokens": 235929,
+      "owned_by": "qwen",
+      "reasoning": true,
+      "reasoning_field": "reasoning_content",
+      "response_format": true,
+      "supported_reasoning_efforts": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "tools": true,
+      "vision": true
+    },
+    {
+      "aliases": [
+        "daisyrose-27b"
+      ],
+      "context_window": 262144,
+      "created_at": 1795222188,
+      "custom_tools": false,
+      "discovery_enrich": false,
+      "id": "radixark/daisyrose-27b",
+      "max_output_tokens": 235929,
+      "owned_by": "radixark",
+      "reasoning": true,
+      "reasoning_field": "reasoning_content",
+      "response_format": true,
+      "supported_reasoning_efforts": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "tools": true,
+      "vision": true
+    },
+    {
+      "aliases": [
+        "frogggias/ripple-65b-preview-mlx"
+      ],
+      "context_window": 131072,
+      "created_at": 1793818990,
+      "custom_tools": false,
+      "discovery_enrich": false,
+      "id": "ricursiveai/ripple-65b-preview",
+      "max_output_tokens": 117964,
+      "owned_by": "ricursiveai",
+      "reasoning": true,
+      "reasoning_field": "reasoning_content",
+      "response_format": true,
+      "supported_reasoning_efforts": [
+        "low",
+        "medium",
+        "high"
+      ]
+    },
+    {
+      "aliases": [
+        "inkling-2-mini",
+        "inkling-2-mini-oq4e-mtp"
+      ],
+      "context_window": 1048576,
+      "created_at": 1795227585,
+      "custom_tools": false,
+      "discovery_enrich": false,
+      "id": "thinkingmachines/inkling-2-mini",
+      "max_output_tokens": 65536,
+      "owned_by": "thinkingmachines",
+      "reasoning": true,
+      "reasoning_field": "reasoning_content",
+      "response_format": true,
+      "supported_reasoning_efforts": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "tools": true,
+      "vision": true
+    },
+    {
+      "aliases": [
+        "glm-4.5-air"
+      ],
+      "context_window": 131072,
+      "created_at": 1753471258,
+      "custom_tools": false,
+      "discovery_enrich": false,
+      "id": "z-ai/glm-4.5-air",
+      "max_output_tokens": 98304,
+      "owned_by": "z-ai",
+      "reasoning": true,
+      "reasoning_field": "reasoning_content",
+      "supported_reasoning_efforts": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "tools": true
+    },
+    {
+      "aliases": [
+        "glm-5.3"
+      ],
+      "context_window": 1048576,
+      "created_at": 1787086655,
+      "custom_tools": false,
+      "discovery_enrich": false,
+      "id": "z-ai/glm-5.3",
+      "max_output_tokens": 131072,
+      "owned_by": "z-ai",
+      "reasoning": true,
+      "reasoning_field": "reasoning_content",
+      "response_format": true,
+      "supported_reasoning_efforts": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "tools": true
+    },
+    {
+      "aliases": [
+        "glm-5.3-flash",
+        "jundot/glm-5.3-flash-oq4e-mtp",
+        "zai-org/glm-5.3-flash"
+      ],
+      "context_window": 1048576,
+      "created_at": 1787752741,
+      "custom_tools": false,
+      "discovery_enrich": false,
+      "id": "z-ai/glm-5.3-flash",
+      "max_output_tokens": 65536,
+      "owned_by": "z-ai",
+      "reasoning": true,
+      "reasoning_field": "reasoning_content",
+      "response_format": true,
+      "supported_reasoning_efforts": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "tools": true,
+      "vision": true
+    },
+    {
+      "context_window": 1048576,
+      "created_at": 1796856677,
+      "custom_tools": false,
+      "discovery_enrich": false,
+      "id": "zai-org/glm-5.3-uncensored",
+      "max_output_tokens": 131072,
+      "owned_by": "zai-org",
+      "reasoning": true,
+      "reasoning_field": "reasoning_content",
+      "response_format": true,
+      "supported_reasoning_efforts": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "tools": true
+    }
+  ]
+}

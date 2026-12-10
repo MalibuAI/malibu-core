@@ -1,0 +1,20 @@
+id = "qwen/qwen3-32b"
+display_name = "Qwen3 32B"
+owned_by = "qwen"
+created = 1745875945
+aliases = ["qwen3-32b"]
+context_window = 131072
+max_output_tokens = 16384
+trust_tier = "routed"
+uncensored = false
+status = "active"
+
+[capabilities]
+vision = false
+tools = true
+custom_tools = false
+reasoning = true
+supported_reasoning_efforts = ["low", "medium", "high"]
+reasoning_effort_map = {}
+reasoning_field = "reasoning_content"
+response_format = true

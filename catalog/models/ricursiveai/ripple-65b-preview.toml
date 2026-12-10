@@ -1,0 +1,20 @@
+id = "ricursiveai/ripple-65b-preview"
+display_name = "Ripple 65B Preview"
+owned_by = "ricursiveai"
+created = 1793818990
+aliases = ["frogggias/ripple-65b-preview-mlx"]
+context_window = 131072
+max_output_tokens = 117964
+trust_tier = "routed"
+uncensored = false
+status = "active"
+
+[capabilities]
+vision = false
+tools = false
+custom_tools = false
+reasoning = true
+supported_reasoning_efforts = ["low", "medium", "high"]
+reasoning_effort_map = {}
+reasoning_field = "reasoning_content"
+response_format = true

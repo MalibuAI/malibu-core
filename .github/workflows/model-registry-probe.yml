@@ -1,0 +1,91 @@
+name: model-registry-probe
+
+# Executable capability conformance probes for the canonical model registry
+# (catalog/models/**/*.toml). Offline schema, parity, and drift checks run in
+# ci.yml on every PR; this workflow sends real requests with MALIBU_API_KEY.
+on:
+  pull_request:
+    paths:
+      - "catalog/models/**"
+      - "gateway/cmd/model-verify/**"
+  workflow_dispatch:
+    inputs:
+      models:
+        description: "Comma-separated canonical ids to probe (empty probes every active model)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: model-registry-probe-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  probe:
+    name: model-registry live probes
+    # Secrets never reach fork PRs; skip them explicitly instead of failing.
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: gateway/go.mod
+          cache-dependency-path: |
+            gateway/go.sum
+            relayblind/go.sum
+
+      - name: Select models
+        id: select
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          INPUT_MODELS: ${{ github.event.inputs.models }}
+        run: |
+          set -euo pipefail
+          models=""
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            # Probe only the model files this PR adds or changes. When only the
+            # verifier changed, probe every active model.
+            models="$(git diff --name-only --diff-filter=AMR "$BASE_SHA" "$HEAD_SHA" -- 'catalog/models/*/*.toml' | paste -sd, -)"
+          else
+            models="$INPUT_MODELS"
+          fi
+          if ! printf '%s' "$models" | grep -Eq '^[A-Za-z0-9._/,-]*$'; then
+            echo "::error::models list contains unexpected characters"
+            exit 1
+          fi
+          echo "models=$models" >> "$GITHUB_OUTPUT"
+
+      - name: Live capability probes
+        env:
+          MALIBU_API_KEY: ${{ secrets.MALIBU_API_KEY }}
+          MODELS: ${{ steps.select.outputs.models }}
+        run: |
+          set -euo pipefail
+          if [ -z "${MALIBU_API_KEY:-}" ]; then
+            echo "::error::MALIBU_API_KEY is not configured for this repository"
+            exit 1
+          fi
+          cd gateway
+          go run ./cmd/model-verify -root .. -live -api-base https://api.malibu.tech/v1 \
+            -models "$MODELS" -report "$RUNNER_TEMP/model-probe-report.json"
+
+      - name: Upload sanitized probe report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: model-probe-report
+          path: ${{ runner.temp }}/model-probe-report.json
+          if-no-files-found: ignore
+          retention-days: 30

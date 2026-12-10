@@ -1,0 +1,20 @@
+id = "deepseek/deepseek-v4-flash"
+display_name = "DeepSeek V4 Flash"
+owned_by = "deepseek"
+created = 1777000666
+aliases = ["deepseek-ai/deepseek-v4-flash-0731", "tensorfold/deepseek-v4-flash-0731-mxfp4-mlx"]
+context_window = 1048576
+max_output_tokens = 262144
+trust_tier = "routed"
+uncensored = false
+status = "active"
+
+[capabilities]
+vision = false
+tools = true
+custom_tools = false
+reasoning = true
+supported_reasoning_efforts = ["low", "medium", "high"]
+reasoning_effort_map = {}
+reasoning_field = "reasoning_content"
+response_format = true

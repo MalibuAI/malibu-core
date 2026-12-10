@@ -5,7 +5,8 @@
         vet vet-coordinator vet-gateway vet-verify vet-relayblind vet-ss58 vet-integration vet-network-harness \
         lint-coordinator \
         golden-lint golden-specs golden-drift golden-affected golden-check \
-        build-linux check check-exceptions fmt fmt-check
+        build-linux check check-exceptions fmt fmt-check \
+        model-registry-check model-registry-generate model-registry-probe
 
 test: test-coordinator test-gateway test-verify test-relayblind test-ss58 test-integration
 
@@ -112,3 +113,16 @@ golden-affected:
 
 golden-check: golden-lint golden-specs golden-drift
 	python3 scripts/golden/run_affected.py --all
+
+# Canonical model registry (catalog/models/**/*.toml -> catalog/dist).
+MODEL_REGISTRY_API_BASE ?= https://api.malibu.tech/v1
+
+model-registry-check:
+	cd gateway && go run ./cmd/model-verify -root ..
+
+model-registry-generate:
+	cd gateway && go run ./cmd/model-verify -root .. -write
+
+# Live capability probes; reads MALIBU_API_KEY from the environment.
+model-registry-probe:
+	cd gateway && go run ./cmd/model-verify -root .. -live -api-base $(MODEL_REGISTRY_API_BASE) -models "$(MODELS)"

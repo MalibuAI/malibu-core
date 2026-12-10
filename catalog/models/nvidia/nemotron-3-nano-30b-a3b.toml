@@ -1,0 +1,20 @@
+id = "nvidia/nemotron-3-nano-30b-a3b"
+display_name = "Nemotron 3 Nano 30B A3B"
+owned_by = "nvidia"
+created = 1765731275
+aliases = ["nemotron-3-nano-30b-a3b"]
+context_window = 262144
+max_output_tokens = 235929
+trust_tier = "routed"
+uncensored = false
+status = "active"
+
+[capabilities]
+vision = false
+tools = true
+custom_tools = false
+reasoning = true
+supported_reasoning_efforts = ["low", "medium", "high"]
+reasoning_effort_map = {}
+reasoning_field = "reasoning_content"
+response_format = true

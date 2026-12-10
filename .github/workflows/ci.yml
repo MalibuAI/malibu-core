@@ -235,6 +235,9 @@ jobs:
           go-version-file: coordinator/go.mod
           cache: false
 
+      - name: Expose Go at a fixed path the catalog verifier trusts
+        run: sudo ln -sf "$(command -v go)" /usr/local/bin/go && /usr/local/bin/go version
+
       - name: Install sqlite3 CLI
         run: command -v sqlite3 || (sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends sqlite3)
 

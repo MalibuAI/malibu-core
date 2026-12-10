@@ -1223,7 +1223,17 @@ func TestModelsDisclosureFailsClosedWhenTopLevelTier2ActiveMetadataUnavailable(t
 }
 
 func TestKeyRotationPreservesHistory(t *testing.T) {
-	h, store, _, cfg := newTestHarness(t, fakeOAuth{})
+	// Rotation asks the coordinator whether the key has a SPEC-052-R006
+	// budget; this one has none.
+	coord := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/internal/prepaid/key-budgets" {
+			http.NotFound(w, r)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"data": []any{}})
+	}))
+	defer coord.Close()
+	h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(c *config.Config) { c.Coordinator.BuyerURL = coord.URL })
 	fullKey := createAccountAndKey(t, store, cfg, "acct_rotate")
 	if err := store.InsertUsageEvent(context.Background(), storage.UsageEvent{
 		RequestID: "req_usage", AccountID: "acct_rotate", WindowDate: "2026-05-29",

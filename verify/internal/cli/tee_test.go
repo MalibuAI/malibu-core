@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/augstar/macprovider/verify/internal/tee"
@@ -50,19 +51,34 @@ func TestRunTEEReturnsValidInvalidAndUsageExitCodes(t *testing.T) {
 	defer srv.Close()
 
 	var out, errBuf bytes.Buffer
+	// The default requires an Intel DCAP-signed quote: an unsigned synthetic quote fails closed.
+	if code := runTEEWithClient([]string{"--url", srv.URL, "--json"}, &out, &errBuf, srv.Client()); code != exitInvalid {
+		t.Fatalf("unsigned quote with default --require-quote-signature exit = %d, want %d", code, exitInvalid)
+	}
+	out.Reset()
+	errBuf.Reset()
+
+	// Measurement pins must be 96 hex characters.
+	if code := runTEEWithClient([]string{"--url", srv.URL, "--expected-rtmr3", "abcd"}, &out, &errBuf, srv.Client()); code != exitUsage {
+		t.Fatalf("bad --expected-rtmr3 exit = %d, want %d", code, exitUsage)
+	}
+	out.Reset()
+	errBuf.Reset()
+
 	code := runTEEWithClient([]string{
 		"--url", srv.URL,
 		"--expected-confinement-hash", hex.EncodeToString(confSum[:]),
+		"--require-quote-signature=false",
 		"--json",
 	}, &out, &errBuf, srv.Client())
-	if code != exitValid {
-		t.Fatalf("exit = %d, want %d; stdout=%s stderr=%s", code, exitValid, out.String(), errBuf.String())
+	if code != exitPartial {
+		t.Fatalf("exit = %d, want %d (PARTIAL); stdout=%s stderr=%s", code, exitPartial, out.String(), errBuf.String())
 	}
 	var parsed tee.Result
 	if err := json.Unmarshal(out.Bytes(), &parsed); err != nil {
 		t.Fatalf("unmarshal JSON output: %v", err)
 	}
-	if !parsed.Valid || parsed.Status != "VALID" || parsed.QuoteSignatureVerified {
+	if !parsed.Valid || parsed.Status != tee.StatusPartial || parsed.QuoteSignatureVerified || len(parsed.Limitations) == 0 {
 		t.Fatalf("unexpected JSON result: %+v", parsed)
 	}
 
@@ -86,8 +102,39 @@ func TestRunTEEReturnsValidInvalidAndUsageExitCodes(t *testing.T) {
 	code = runTEEWithClient([]string{
 		"--url", srv.URL,
 		"--expected-confinement-hash", "0000000000000000000000000000000000000000000000000000000000000000",
+		"--require-quote-signature=false",
 	}, &out, &errBuf, srv.Client())
 	if code != exitInvalid {
 		t.Fatalf("exit = %d, want %d on confinement mismatch", code, exitInvalid)
+	}
+}
+
+func TestRunTEEMalformedBundleIsInvalid(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc(tee.KeysPath, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/ohttp-keys")
+		_, _ = w.Write([]byte("k"))
+	})
+	mux.HandleFunc(tee.AttestationPath, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"boundary":"tee","boundary":"tee"}`))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	var out, errBuf bytes.Buffer
+	if code := runTEEWithClient([]string{"--url", srv.URL}, &out, &errBuf, srv.Client()); code != exitInvalid {
+		t.Fatalf("exit = %d, want %d; stdout=%s stderr=%s", code, exitInvalid, out.String(), errBuf.String())
+	}
+	if !strings.Contains(out.String(), "duplicate key") || strings.Contains(out.String(), "note:") {
+		t.Fatalf("text output: %s", out.String())
+	}
+	out.Reset()
+	if code := runTEEWithClient([]string{"--url", srv.URL, "--json"}, &out, &errBuf, srv.Client()); code != exitInvalid {
+		t.Fatalf("--json exit = %d, want %d", code, exitInvalid)
+	}
+	var res tee.Result
+	if err := json.Unmarshal(out.Bytes(), &res); err != nil || res.Status != tee.StatusInvalid || len(res.Checks) != 1 || res.Checks[0].Name != "bundle_format" {
+		t.Fatalf("--json: %v %s", err, out.String())
 	}
 }

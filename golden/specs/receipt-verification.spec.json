@@ -1,8 +1,8 @@
 {
   "id": "receipt-verification",
   "name": "Receipt Verification & Settlement Verdict Finality",
-  "spec_version": "1.0.2",
-  "description": "Models strict whitespace-free base64 receipt parsing, cryptographic signature verification, and monotonic terminal finality of settlement_receipt_verdicts (none -> pending -> verified | zero_settled | quarantined).",
+  "spec_version": "1.0.3",
+  "description": "Models strict whitespace-free base64 receipt parsing, cryptographic signature verification, and monotonic terminal finality of settlement_receipt_verdicts (none -> pending -> verified | zero_settled | quarantined). Exit codes of other verify CLI commands (for example tee PARTIAL = 3) are outside this model.",
   "db_state_mapping": {
     "sig_valid": "Ed25519 signature + JCS canonical hash check (unknown | valid | invalid)",
     "verdict": "billing.sqlite:settlement_receipt_verdicts.verdict (none | pending | verified | zero_settled | quarantined)",

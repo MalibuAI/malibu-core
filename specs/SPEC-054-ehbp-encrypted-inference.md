@@ -1,6 +1,6 @@
 # SPEC-054 - EHBP Encrypted Inference Transport
 
-**Version:** 0.1.0
+**Version:** 0.2.0
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/Augustas11/macprovider/issues/2696
@@ -22,9 +22,10 @@ request and response bodies between a buyer client and either:
 **Key-Discovery Trust Boundary (v0.1.0):** Public key configurations are
 currently fetched over TLS from `/.well-known/hpke-keys` or `/v1/ehbp/keys`
 without hardware attestation signatures. Hardware-attested key pinning (Intel
-TDX quote verification) is out of scope for v0.1.0 and tracked in `#2697` and
-`#2699`. Implementations MUST NOT claim hardware TEE attestation when serving
-or consuming unattested keys.
+TDX quote verification) is not part of the v0.1.0 transport; client-side
+verification of a TDX attestation bundle is specified in §5 (v0.2.0).
+Implementations MUST NOT claim hardware TEE attestation when serving or
+consuming unattested keys.
 
 **Relay-Visible Metadata:** Even with EHBP enabled, intermediary relays
 (gateway and coordinator) observe the buyer account/API key, requested model
@@ -98,3 +99,108 @@ sessions are refused on routed/TEE EHBP models (`403`
   `rewards_excluded = true` and `positive_verification_excluded = true`.
 - **SPEC-054-R005**: Clients with explicit EHBP mode enabled MUST fail closed
   if a selected model does not advertise `capabilities.ehbp == true`.
+
+## 5. Client TDX Quote Verification (v0.2.0)
+
+This section applies to verifiers of a `tee-router` attestation bundle
+(`/v1/ehbp/attestation`), such as the `verify` CLI `tee` command and the public
+web verifier. Verification is offline: it uses only the quote and a pinned
+Intel SGX Root CA (DER SHA-256
+`44a0196b2b99f889b8e149e95b807a350e7424964399e885a7cbb8ccfab674d3`).
+
+- **SPEC-054-R006**: A verifier MUST report `quote_signature_verified: true`
+  (and report the quote's measurements, PCK root and `tcb_status`) only when
+  every check below passes, the quote's `report_data` equals the bundle's
+  `report_data_hex`, and the bundle's key binding passes (`ohttp_keys_sha256`,
+  `report_data[0:32] == SHA256(served ohttp-keys)` and the confinement
+  binding), so a genuine quote, or a whole genuine bundle, replayed next to
+  another key never vouches for it. Checks run in this order and the first
+  failure decides the stable error code, which both verifiers MUST report:
+  1. `parse`: an Intel TDX v4 or v5 quote (at most 64 KiB; every length field
+     at most 64 KiB; embedded PCK chain at most 32 KiB) with ECDSA-256-with-P-256
+     attestation keys, well-formed signature and certification data with no
+     trailing bytes, and nothing but zero padding after the signature data.
+     Parsing reads the quote front to back and stops at the first problem:
+     size, header and body (including the v5 body descriptor), attestation key
+     type, QE vendor ID (anything other than Intel's
+     `939a7233f79c4ca9940a0db3957f0607` fails with `qe_identity`), signature
+     data, trailing padding, then certification data (anything other than type
+     6 holding a type 5 PEM PCK chain fails with `no_pck_chain`) and its
+     contents.
+  2. `chain`: the PEM chain is strictly framed (exact BEGIN/END lines, LF or
+     CRLF line ends, blank lines allowed outside blocks, body lines of base64
+     characters only, canonical padded base64; trailing NUL bytes ignored) and
+     holds exactly a PCK leaf (`Intel SGX PCK Certificate`, carrying the SGX
+     extension `1.2.840.113741.1.13.1`, not a CA, keyUsage digitalSignature if
+     keyUsage is present) and an `Intel SGX PCK Platform CA` or `Intel SGX PCK
+     Processor CA` (a CA with keyUsage keyCertSign), optionally followed by a
+     byte-identical copy of the pinned root. Every certificate MUST match the
+     strict Intel profile: v3; ECDSA-with-SHA256 without parameters in both
+     algorithm fields; a positive, minimally encoded serial of at most 20
+     octets; Names of PrintableString or UTF8String attributes with at most
+     one CN, compared as raw bytes; UTCTime `YYMMDDHHMMSSZ` or GeneralizedTime
+     `YYYYMMDDHHMMSSZ`; an uncompressed P-256 public key; unique extensions of
+     which only basicConstraints and keyUsage may be critical; minimal DER
+     lengths, INTEGERs and OID arcs; and no trailing data. The chain MUST
+     verify to the pinned root with every certificate inside its validity
+     window.
+  3. `qe_signature`: the QE report signature verifies under the PCK leaf key.
+  4. `qe_identity`: the QE report matches Intel's TD Quoting Enclave identity
+     (`TD_QE`): MRSIGNER
+     `dc9e2a7c6f948f17474e34a7fc43ed030f7c1563f1babddf6340c82e0e54a8c5`,
+     ISVPRODID `2`, ATTRIBUTES under mask
+     `fbffffffffffffff0000000000000000` equal to
+     `11000000000000000000000000000000`, MISCSELECT `0`, and ISVSVN at least
+     `4` (Intel PCS TD_QE identity, tcbEvaluationDataNumber 20, read
+     2026-12-10; raising the floor needs a release of both verifiers).
+  5. `qe_binding`: QE `report_data[0:32]` equals
+     `SHA256(attestation_key || qe_auth_data)` and `report_data[32:64]` is zero.
+  6. `attestation_key`: the attestation key is a valid P-256 point.
+  7. `quote_signature`: the quote signature over the quote header and TD report
+     body (including the v5 body descriptor) verifies under it.
+  8. `td_policy`, checked in this order: `MRSIGNERSEAM` is zero (Intel-signed
+     TDX module); the TD is not a debug TD (`TDATTRIBUTES` bit 0 clear); the
+     reserved TD-under-debug bits (`TDATTRIBUTES` bits 1-7) are clear; the TD
+     is not migratable (`TDATTRIBUTES` bit 29 clear), so no migration TD can
+     export its state; and `SEAMATTRIBUTES` is zero.
+
+  Verifiers MUST read an attestation bundle identically. A body that is not
+  valid UTF-8, is not a single JSON object (including one with a leading
+  byte-order mark), nests deeper than 10000 levels (the top-level object
+  counts as one), has duplicate top-level keys (compared after unpaired
+  surrogate escapes become U+FFFD), a key that differs from a bundle field
+  only in letter case, or a bundle field of the wrong JSON type (`null` means
+  absent) MUST be `INVALID` with the single failed check `bundle_format`.
+  Unpaired surrogate escapes in bundle strings read as U+FFFD. Bundle and pin
+  strings are trimmed of ASCII whitespace (space, tab, CR, LF) only. A fetched
+  body MUST have status 200, exactly one ASCII `Content-Type` without a comma whose value
+  before any `;`, ASCII-trimmed and ASCII-lowercased, is the expected media
+  type, and no `Content-Encoding` other than `identity`; key bodies are capped
+  at 64 KiB and attestation bodies at 1 MiB. Bundle fields are lowercased
+  ASCII-only.
+
+  The EHBP key binding MUST be checked against the `report_data` of the
+  DCAP-verified quote. Measurement pins (MRTD, RTMR0-3, MRCONFIGID, MROWNER,
+  MROWNERCONFIG) MUST fail unless the quote is DCAP-verified and bound to the
+  served key as above. When a quote is
+  checked (the bundle is attested, attestation is required, or a quote is
+  present), verifiers MUST fail closed by default if DCAP verification fails;
+  an explicit opt-out MAY record the failure as an advisory check. TCB level
+  (Intel PCS TCB Info / FMSPC), QE Identity TCB levels beyond the ISVSVN floor,
+  and PCK CRL revocation are not evaluated offline; a DCAP-verified result MUST
+  report `tcb_status: "not_evaluated"`.
+
+  `status` is the authoritative verdict; `valid` only means that no required
+  check failed. A result with no failed check MUST be `VALID` only if the quote is
+  DCAP-verified, MRTD and RTMR0-3 are all pinned and matched, and TCB status was
+  evaluated; otherwise it MUST be `PARTIAL` and list its `limitations`
+  (`quote_not_dcap_verified`, `code_identity_not_pinned`,
+  `tcb_not_evaluated`). The Go and JavaScript verifiers MUST return the same
+  outcome and DCAP error code for every entry of the shared vector manifest
+  `verify/internal/tee/testdata/dcap/vectors.json`; its synthetic and
+  adversarial vectors are generated, freshly signed, on every run by
+  `verify/internal/tee/internal/dcapgen`. The web verifier's copy carries the
+  same `SHA256SUMS` and records the commit it was copied from; its CI
+  generates the vectors and the Go/JS differential corpus at that commit, runs
+  the JavaScript verifier on them, and compares the sums with this
+  repository's default branch daily.

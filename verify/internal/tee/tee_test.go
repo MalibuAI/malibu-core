@@ -62,18 +62,21 @@ func TestVerifyValidTDXv4AndV5WithConfinement(t *testing.T) {
 		}
 
 		res := Verify(keys, bundle, VerifyOptions{
+			AllowUnsignedQuote:      true, // synthetic quotes carry no Intel DCAP signature
 			ExpectedConfinementHash: hex.EncodeToString(confSum[:]),
 			RequireAttested:         true,
 			RequireRAMOnlyKey:       true,
 		})
-		if !res.Valid || res.Status != "VALID" {
-			t.Fatalf("v%d bodyType=%d expected VALID, got %+v", tc.ver, tc.bodyType, res)
+		// Every required check passes, but an unsigned quote is not hardware
+		// attestation, so the result is PARTIAL.
+		if !res.Valid || res.Status != StatusPartial || len(res.Limitations) != 1 || res.Limitations[0] != LimitationNoDCAPQuote {
+			t.Fatalf("v%d bodyType=%d expected PARTIAL (quote_not_dcap_verified), got %+v", tc.ver, tc.bodyType, res)
 		}
 		if res.QuoteVersion != int(tc.ver) {
 			t.Fatalf("QuoteVersion = %d, want %d", res.QuoteVersion, tc.ver)
 		}
 		if res.QuoteSignatureVerified {
-			t.Fatalf("QuoteSignatureVerified must be false until DCAP PCK verification is implemented")
+			t.Fatalf("synthetic unsigned quote must not report QuoteSignatureVerified")
 		}
 	}
 }
@@ -162,6 +165,7 @@ func TestFetchAndVerifyBlocksRedirectsAndCleartextRemote(t *testing.T) {
 	defer srv.Close()
 
 	res, err := FetchAndVerify(context.Background(), srv.Client(), srv.URL, VerifyOptions{
+		AllowUnsignedQuote:      true, // synthetic quotes carry no Intel DCAP signature
 		ExpectedConfinementHash: hex.EncodeToString(confSum[:]),
 		RequireAttested:         true,
 		RequireRAMOnlyKey:       true,
@@ -198,6 +202,7 @@ func TestVerifyPinsModelWeightRootHashAndBinaryZDRProof(t *testing.T) {
 	}
 
 	okRes := Verify(keys, bundle, VerifyOptions{
+		AllowUnsignedQuote:      true, // synthetic quotes carry no Intel DCAP signature
 		ExpectedWeightRootHash:  hex.EncodeToString(weightSum[:]),
 		ExpectedBinaryProofHash: hex.EncodeToString(proofSum[:]),
 		RequireAttested:         true,
@@ -208,6 +213,7 @@ func TestVerifyPinsModelWeightRootHashAndBinaryZDRProof(t *testing.T) {
 	}
 
 	badWeightRes := Verify(keys, bundle, VerifyOptions{
+		AllowUnsignedQuote:     true, // synthetic quotes carry no Intel DCAP signature
 		ExpectedWeightRootHash: "0000000000000000000000000000000000000000000000000000000000000000",
 		RequireAttested:        true,
 	})
@@ -216,10 +222,32 @@ func TestVerifyPinsModelWeightRootHashAndBinaryZDRProof(t *testing.T) {
 	}
 
 	badProofRes := Verify(keys, bundle, VerifyOptions{
+		AllowUnsignedQuote:      true, // synthetic quotes carry no Intel DCAP signature
 		ExpectedBinaryProofHash: "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
 		RequireAttested:         true,
 	})
 	if badProofRes.Valid {
 		t.Fatalf("expected INVALID on binary ZDR proof mismatch, got %+v", badProofRes)
+	}
+}
+
+func TestVerifyRequireAttestedFalseAcceptsProxyBundleWithoutQuote(t *testing.T) {
+	keys := []byte("proxy-keys")
+	sum := sha256.Sum256(keys)
+	var rd [ReportDataSize]byte
+	copy(rd[:32], sum[:])
+	bundle := AttestationBundle{
+		OHTTPKeysSHA256: hex.EncodeToString(sum[:]),
+		ReportDataHex:   hex.EncodeToString(rd[:]),
+		Boundary:        "proxy",
+	}
+	// The default (DCAP required whenever a quote is checked) must not force a
+	// quote onto an unattested bundle when attestation is not required.
+	res := Verify(keys, bundle, VerifyOptions{})
+	if !res.Valid || res.Status != StatusPartial || len(res.Limitations) != 1 || res.Limitations[0] != LimitationNoDCAPQuote {
+		t.Fatalf("unattested proxy bundle: %+v", res)
+	}
+	if _, ok := checkByName(res, "tdx_quote_present"); ok {
+		t.Fatal("quote check ran although no quote was required or present")
 	}
 }

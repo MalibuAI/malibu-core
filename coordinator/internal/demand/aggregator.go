@@ -260,17 +260,13 @@ func Aggregate(
 		principal string
 		usd       float64
 	}
-	accepted := make([]acceptedEvent, 0, len(events))
+	candidates := make([]acceptedEvent, 0, len(events))
 
 	var res AggregateResult
 	for _, ev := range events {
 		reqID := strings.TrimSpace(ev.RequestID)
 		if reqID == "" {
 			res.RejectedInvalidAmounts++
-			continue
-		}
-		if _, dup := seenReqIDs[reqID]; dup {
-			res.RejectedDuplicate++
 			continue
 		}
 
@@ -326,31 +322,50 @@ func Aggregate(
 			continue
 		}
 
-		seenReqIDs[reqID] = struct{}{}
-		accepted = append(accepted, acceptedEvent{
+		candidates = append(candidates, acceptedEvent{
 			reqID:     reqID,
 			modelKey:  modelKey,
 			principal: principal,
 			usd:       ev.SettledUSD,
 		})
+	}
+
+	// Sort candidates deterministically before deduplication and float64 accumulation
+	// so both duplicate resolution (conservative min USD) and summation are strictly
+	// independent of input slice order.
+	sort.Slice(candidates, func(i, j int) bool {
+		if candidates[i].reqID != candidates[j].reqID {
+			return candidates[i].reqID < candidates[j].reqID
+		}
+		if candidates[i].usd != candidates[j].usd {
+			return candidates[i].usd < candidates[j].usd
+		}
+		if candidates[i].modelKey != candidates[j].modelKey {
+			return candidates[i].modelKey < candidates[j].modelKey
+		}
+		return candidates[i].principal < candidates[j].principal
+	})
+	for _, ae := range candidates {
+		if _, dup := seenReqIDs[ae.reqID]; dup {
+			res.RejectedDuplicate++
+			continue
+		}
+		seenReqIDs[ae.reqID] = struct{}{}
+		modelPrincipalSpend[ae.modelKey][ae.principal] += ae.usd
 		res.AcceptedEvents++
 	}
 
-	// Sort accepted events by RequestID before float64 accumulation so output is
-	// strictly order-independent regardless of input slice order.
-	sort.Slice(accepted, func(i, j int) bool {
-		return accepted[i].reqID < accepted[j].reqID
-	})
-	for _, ae := range accepted {
-		modelPrincipalSpend[ae.modelKey][ae.principal] += ae.usd
-	}
-
-	// Compute whale-capped spend and k-anonymity qualification per model.
+	// Compute whale-capped spend and k-anonymity qualification per recommendable model.
 	cappedSpend := make(map[string]float64, len(models))
 	qualifiesK := make(map[string]bool, len(models))
 	maxCappedSpend := 0.0
 
 	for _, k := range modelKeys {
+		if !models[k].Recommendable {
+			qualifiesK[k] = false
+			cappedSpend[k] = 0
+			continue
+		}
 		spends := modelPrincipalSpend[k]
 		qualifyingSpends := make(map[string]float64, len(spends))
 		for pID, amt := range spends {
@@ -392,14 +407,14 @@ func Aggregate(
 		var targetWeight float64
 		var targetMult float64
 
-		if qualifiesK[k] && maxCappedSpend > 0 {
+		if spec.Recommendable && qualifiesK[k] && maxCappedSpend > 0 {
 			targetWeight = cappedSpend[k] / maxCappedSpend
 			if targetWeight > 1.0 {
 				targetWeight = 1.0
 			}
 			targetMult = computeSupplyDeficitMultiplier(spec, true)
 		} else {
-			// Sub-k-anonymous models cannot lift above ColdStartFloor or neutral 1.0 multiplier.
+			// Non-recommendable or sub-k-anonymous models cannot lift above ColdStartFloor / neutral 1.0.
 			if spec.Recommendable {
 				targetWeight = ColdStartFloor
 			} else {

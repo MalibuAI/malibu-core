@@ -102,13 +102,15 @@ func TestAggregateRealDemandAndSupplyDeficitAcrossTiers(t *testing.T) {
 	events = append(events, makePaidEvents(now, "qwen/qwen3.5-27b", 10, 5.0, "qwen")...)
 	// Low demand model with 2x supply surplus (10/5 ready -> 0.5x)
 	events = append(events, makePaidEvents(now, "meta-llama/llama-3.2-3b-instruct", 10, 2.0, "llama")...)
+	// Non-recommendable model with heavy k-anonymous paid demand must remain 0 / null / 1.0
+	events = append(events, makePaidEvents(now, "experimental/unlisted-model", 10, 50.0, "exp")...)
 
 	res, err := Aggregate(now, params, models, events, nil)
 	if err != nil {
 		t.Fatalf("Aggregate: %v", err)
 	}
-	if res.AcceptedEvents != 30 {
-		t.Fatalf("AcceptedEvents=%d, want 30", res.AcceptedEvents)
+	if res.AcceptedEvents != 40 {
+		t.Fatalf("AcceptedEvents=%d, want 40", res.AcceptedEvents)
 	}
 
 	glm := res.Feed.Rows["zai-org/glm-5.3-flash"]
@@ -500,6 +502,29 @@ func TestDeterministicCanonicalJSONOutput(t *testing.T) {
 			})
 		}
 	}
+	// Add conflicting duplicate RequestIDs with differing SettledUSD to verify order-independent dedup.
+	evA = append(evA,
+		SignalEvent{
+			RequestID:      "conflict-dup-1",
+			Timestamp:      now.Add(-time.Minute),
+			BuyerHash:      "buyer-b-0",
+			TrafficClass:   "paid",
+			RequestedModel: "qwen/qwen3.5-27b",
+			TerminalResult: "success",
+			Settled:        true,
+			SettledUSD:     99.0,
+		},
+		SignalEvent{
+			RequestID:      "conflict-dup-1",
+			Timestamp:      now.Add(-time.Minute),
+			BuyerHash:      "buyer-b-0",
+			TrafficClass:   "paid",
+			RequestedModel: "qwen/qwen3.5-27b",
+			TerminalResult: "success",
+			Settled:        true,
+			SettledUSD:     1.0,
+		},
+	)
 	// Reverse order
 	evB := make([]SignalEvent, len(evA))
 	for i := range evA {

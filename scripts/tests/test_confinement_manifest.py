@@ -48,6 +48,63 @@ class TestConfinementManifest(unittest.TestCase):
             self.assertEqual(rc2, 0)
             self.assertEqual(out_path.read_bytes(), out_path_2.read_bytes())
 
+    def _write_proof(self, root: Path, binary: Path, **overrides: object) -> Path:
+        import hashlib
+
+        proof = {
+            "schema": "malibu.binary-zdr-proof.v1",
+            "binary_name": "tee-router",
+            "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
+            "allowed_exceptions": [],
+            "is_static_elf": True,
+            "passed": True,
+        }
+        proof.update(overrides)
+        path = root / "proof.json"
+        path.write_text(json.dumps(proof, sort_keys=True), encoding="utf-8")
+        return path
+
+    def test_binary_zdr_proof_zero_exceptions_attached(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            binary = root / "tee-router-linux-amd64"
+            binary.write_bytes(b"ELF-TEST-BINARY")
+            proof = self._write_proof(root, binary)
+            manifest = build_manifest(
+                release_version="v1.2.3",
+                git_commit="0123456789abcdef",
+                artifacts=[("tee-router", binary)],
+                confinement_profiles=[],
+                binary_zdr_proof_path=proof,
+            )
+            entry = manifest["binary_zdr_proof"]
+            self.assertEqual(entry["allowed_exceptions"], [])
+            self.assertTrue(entry["is_static_elf"])
+            self.assertEqual(entry["binary_sha256"], manifest["artifacts"][0]["sha256"])
+
+    def test_binary_zdr_proof_rejects_exceptions_dynamic_and_mismatch(self) -> None:
+        cases = {
+            "exceptions": {"allowed_exceptions": ["os.WriteFile"]},
+            "missing_exceptions": {"allowed_exceptions": None},
+            "dynamic": {"is_static_elf": False},
+            "mismatch": {"binary_sha256": "0" * 64},
+            "failed": {"passed": False},
+        }
+        for label, overrides in cases.items():
+            with self.subTest(label), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                binary = root / "tee-router-linux-amd64"
+                binary.write_bytes(b"ELF-TEST-BINARY")
+                proof = self._write_proof(root, binary, **overrides)
+                with self.assertRaises(ValueError):
+                    build_manifest(
+                        release_version="v1.2.3",
+                        git_commit="0123456789abcdef",
+                        artifacts=[("tee-router", binary)],
+                        confinement_profiles=[],
+                        binary_zdr_proof_path=proof,
+                    )
+
     def test_missing_file_fails_closed(self) -> None:
         rc = main([
             "--release-version", "v1.2.3",

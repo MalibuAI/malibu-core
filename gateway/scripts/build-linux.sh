@@ -44,5 +44,12 @@ TEE_ROUTER_OUT="dist/tee-router-linux-amd64"
 mkdir -p dist
 CGO_ENABLED=0 GOENV=off GOFLAGS='' GOWORK=off GOOS=linux GOARCH=amd64 go build "${REPRO_BUILD_FLAGS[@]}" -ldflags "-s -w -X main.version=${VERSION}" -o "$OUT" ./cmd/gateway
 echo "built $OUT @ ${VERSION}"
-CGO_ENABLED=0 GOENV=off GOFLAGS='' GOWORK=off GOOS=linux GOARCH=amd64 go build "${REPRO_BUILD_FLAGS[@]}" -ldflags "-s -w" -o "$TEE_ROUTER_OUT" ./cmd/tee-router
+# tee-router is the enclave binary: build with the zdr_ramonly tag (no
+# --key-file / os.WriteFile path) and keep the symbol table so the shipped
+# bytes are exactly the bytes the binary ZDR gate inspected.
+CGO_ENABLED=0 GOENV=off GOFLAGS='' GOWORK=off GOOS=linux GOARCH=amd64 go build "${REPRO_BUILD_FLAGS[@]}" -tags zdr_ramonly -o "$TEE_ROUTER_OUT" ./cmd/tee-router
 echo "built $TEE_ROUTER_OUT @ ${VERSION}"
+python3 "$REPO_ROOT/scripts/release/verify_binary_zdr.py" \
+  --binary "$TEE_ROUTER_OUT" --name tee-router --require-static \
+  --out "dist/tee-router-linux-amd64.binary-zdr-proof.json"
+echo "verified $TEE_ROUTER_OUT (malibu.binary-zdr-proof.v1, zero exceptions)"

@@ -121,9 +121,21 @@ def build_manifest(
         bp_json = json.loads(bp_raw.decode("utf-8"))
         if bp_json.get("schema") != "malibu.binary-zdr-proof.v1" or bp_json.get("passed") is not True:
             raise ValueError("binary-zdr-proof must be a passing 'malibu.binary-zdr-proof.v1' document")
+        # Release manifests only accept zero-exception proofs from a static
+        # ELF: an --allow-symbol waiver must never reach a shipped enclave.
+        if bp_json.get("allowed_exceptions") != []:
+            raise ValueError("binary-zdr-proof must record zero allowed_exceptions")
+        if bp_json.get("is_static_elf") is not True:
+            raise ValueError("binary-zdr-proof must attest a static ELF binary (--require-static)")
+        binary_sha = str(bp_json.get("binary_sha256", ""))
+        artifact_shas = {entry["sha256"] for entry in artifact_entries}
+        if artifact_entries and binary_sha not in artifact_shas:
+            raise ValueError("binary-zdr-proof binary_sha256 does not match any manifest artifact")
         manifest["binary_zdr_proof"] = {
             "binary_name": bp_json.get("binary_name", ""),
-            "binary_sha256": bp_json.get("binary_sha256", ""),
+            "binary_sha256": binary_sha,
+            "allowed_exceptions": [],
+            "is_static_elf": True,
             "proof_sha256": hashlib.sha256(bp_raw).hexdigest(),
         }
     return manifest

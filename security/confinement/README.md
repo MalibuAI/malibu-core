@@ -16,3 +16,25 @@ sha256sum security/confinement/gateway-tee.seccomp.json
 ```
 
 `tee-router` commits `SHA256(ohttp-keys) || confinement_profile_hash` into the 64-byte Intel TDX `report_data` exposed at `GET /v1/ehbp/attestation`.
+
+## Zero-exception `zdr_ramonly` enclave build
+
+The enclave `tee-router` is built with the `zdr_ramonly` tag:
+
+```bash
+cd gateway
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+  go build -trimpath -buildvcs=false -tags zdr_ramonly -o dist/tee-router-linux-amd64 ./cmd/tee-router
+python3 ../scripts/release/verify_binary_zdr.py \
+  --binary dist/tee-router-linux-amd64 --name tee-router --require-static \
+  --out dist/tee-router.binary-zdr-proof.json
+```
+
+With the tag set, `--key-file` / `ehbp.FromFile` is compiled out, so `os.WriteFile`
+is never linked and HPKE keys exist only in RAM. Setting `--key-file` or
+`TEE_ROUTER_KEY_FILE` on this build fails at startup. CI (`tee-router-zdr`, required
+by `ci-required`) builds this binary, runs the binary ZDR gate with **no
+`--allow-symbol` exceptions**, and attaches the resulting `malibu.binary-zdr-proof.v1`
+to the `malibu.confinement-manifest.v1`. `gen_confinement_manifest.py` refuses any
+proof with exceptions, a non-static binary, or a `binary_sha256` that matches no
+manifest artifact.

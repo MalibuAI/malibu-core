@@ -17,6 +17,11 @@ on:
         required: false
         default: false
         type: boolean
+      source_commit:
+        description: "Optional full SHA to release instead of main: it must descend from an earlier release tag through commits that are each patch-identical to a commit on main (a backport). The tag must be pushed first"
+        required: false
+        default: ""
+        type: string
       schema_compat_attested_from:
         description: "Oldest release (vX.Y.Z) whose binaries you reviewed to keep working beside this one: data migrations and coordinator/gateway API changes since it. Signs database_schema_compatible_from for proven releases at or above it (blue/green rollouts from them skip the database rollback point); empty signs an empty list"
         required: false
@@ -36,6 +41,7 @@ jobs:
     environment: production-release
     env:
       POSTURE_PROFILE: unattended
+      RELEASE_SOURCE_COMMIT: ${{ github.event.inputs.source_commit }}
     permissions:
       contents: write
     steps:
@@ -53,15 +59,32 @@ jobs:
           RELEASE_PRERELEASE_INPUT: "true"
         run: |
           set -euo pipefail
+          trusted_verify_dir="$RUNNER_TEMP/trusted-release-verify"
+          rm -rf "$trusted_verify_dir"
+          mkdir -p "$trusted_verify_dir"
+          install -m 0755 scripts/verify-release-source.sh "$trusted_verify_dir/verify-release-source.sh"
+          install -m 0755 scripts/verify-release-tag-target.sh "$trusted_verify_dir/verify-release-tag-target.sh"
           bash scripts/validate-release-inputs.sh \
             "$RELEASE_VERSION_INPUT" "$RELEASE_PRERELEASE_INPUT" false
           tag="$RELEASE_VERSION_INPUT"
-          commit="$(git rev-parse HEAD)"
-          bash scripts/verify-release-source.sh \
-            "$tag" "$commit" origin --require-existing
+          if [ -n "${RELEASE_SOURCE_COMMIT:-}" ]; then
+            bash "$trusted_verify_dir/verify-release-source.sh" \
+              "$tag" "$RELEASE_SOURCE_COMMIT" origin --require-existing --pre-checkout
+            git checkout --quiet --detach "$RELEASE_SOURCE_COMMIT"
+            commit="$(git rev-parse HEAD)"
+            [[ "$commit" == "$RELEASE_SOURCE_COMMIT" ]] || {
+              echo "::error::checked-out HEAD differs from verified source_commit" >&2
+              exit 1
+            }
+          else
+            commit="$(git rev-parse HEAD)"
+            bash "$trusted_verify_dir/verify-release-source.sh" \
+              "$tag" "$commit" origin --require-existing
+          fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "commit=$commit" >> "$GITHUB_OUTPUT"
           echo "prerelease=$RELEASE_PRERELEASE_INPUT" >> "$GITHUB_OUTPUT"
+          echo "verify_script=$trusted_verify_dir/verify-release-source.sh" >> "$GITHUB_OUTPUT"
 
       - name: Setup Go for Pearl binaries
         # Pinned to actions/setup-go v7.0.0.
@@ -437,7 +460,7 @@ jobs:
           set -euo pipefail
           tag="${{ steps.release_source.outputs.tag }}"
           commit="${{ steps.release_source.outputs.commit }}"
-          bash scripts/verify-release-source.sh "$tag" "$commit" origin --require-existing
+          bash "${{ steps.release_source.outputs.verify_script }}" "$tag" "$commit" origin --require-existing
           GH_TOKEN="$RELEASE_POSTURE_TOKEN" \
             bash scripts/verify-github-release-posture.sh \
               "$GITHUB_REPOSITORY" production-release 28995904
@@ -488,7 +511,7 @@ jobs:
           while IFS= read -r release_asset; do
             [ -n "$release_asset" ] && release_assets+=("$release_asset")
           done < release-assets.txt
-          bash scripts/verify-release-source.sh "$tag" "$commit" origin --require-existing
+          bash "${{ steps.release_source.outputs.verify_script }}" "$tag" "$commit" origin --require-existing
           GH_TOKEN="$RELEASE_POSTURE_TOKEN" \
             bash scripts/verify-github-release-posture.sh \
               "$GITHUB_REPOSITORY" production-release 28995904

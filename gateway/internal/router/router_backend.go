@@ -2228,7 +2228,11 @@ func (s *Server) dispatchRoutedChat(
 		return true
 	}
 
-	release, slotCode, acquired := s.routerBackend.acquireSlots(modelCfg.ID, subject.AccountID, s.concurrencyLimitForModel(subject.AccountID, modelCfg.ID))
+	accountConc := s.concurrencyLimitForModel(subject.AccountID, modelCfg.ID)
+	if strings.HasPrefix(subject.AccountID, "demo:") {
+		accountConc = s.cfg.Quotas.DemoConcurrency
+	}
+	release, slotCode, acquired := s.routerBackend.acquireSlots(modelCfg.ID, subject.AccountID, accountConc)
 	if !acquired {
 		if spillover {
 			return false

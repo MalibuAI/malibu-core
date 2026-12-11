@@ -674,6 +674,9 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if errors.Is(slotErr, errAccountConcurrency) {
+			if !authn.Demo && !isInstantSignupAccount(subject.AccountID) && s.isFreeAccountBoundedForModel(subject.AccountID, model) {
+				s.maybeProbeAccountFundingAsync(subject.AccountID)
+			}
 			setConcurrencyRateLimitHeaders(w, concurrencyLimit, 0, concurrencyRetryAfterSeconds, s.now())
 			demand.markGatewayFailure(http.StatusTooManyRequests, concurrencyErrCode)
 			writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", concurrencyErrCode, concurrencyErrMsg)
@@ -792,6 +795,9 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	})
 	if errors.Is(concurrencyErr, storage.ErrQuotaExceeded) {
 		s.refundWalletAwareReservation(subject, requestID(r))
+		if !authn.Demo && !isInstantSignupAccount(subject.AccountID) && s.isFreeAccountBoundedForModel(subject.AccountID, model) {
+			s.maybeProbeAccountFundingAsync(subject.AccountID)
+		}
 		slog.Warn("chat completion concurrency limited",
 			"request_id", requestID(r),
 			"account_id", subject.AccountID,

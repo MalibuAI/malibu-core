@@ -431,11 +431,11 @@ func (s *Server) cacheInstantFunding(accountID string, funded bool, now time.Tim
 }
 
 // noteAccountFunding records a coordinator balance answer for an account.
-// Wholesale and prepaid-only accounts bypass free-tier bounds directly and
-// never need a persisted funding row. Redundant writes matching a fresh cached
-// state are skipped to avoid unnecessary writes on the MaxOpenConns=1 primary.
+// Demo, wholesale, and prepaid-only accounts bypass free-tier funding rows and
+// never persist rows. Redundant writes matching a fresh cached state are
+// skipped to avoid unnecessary writes on the MaxOpenConns=1 primary.
 func (s *Server) noteAccountFunding(accountID string, positive bool) {
-	if accountID == "" || s.isWholesaleAccount(accountID) || isPrepaidAccount(accountID) {
+	if accountID == "" || strings.HasPrefix(accountID, "demo:") || s.isWholesaleAccount(accountID) || isPrepaidAccount(accountID) {
 		return
 	}
 	now := s.now()

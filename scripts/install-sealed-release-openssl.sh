@@ -178,6 +178,9 @@ case "$install_mode" in
       echo "reviewed OpenSSL source tarball digest drifted" >&2
       exit 2
     fi
+    # Remove any pre-existing openssl.cnf.dist so make install must regenerate
+    # it freshly from the verified source tarball.
+    rm -f /usr/local/etc/openssl@3/openssl.cnf.dist
     if env "${brew_env[@]}" brew list --versions openssl@3 >/dev/null 2>&1; then
       env "${brew_env[@]}" brew reinstall --build-from-source openssl@3 >&2
     else
@@ -199,9 +202,17 @@ fi
 if [ "$install_mode" = "bottle" ]; then
   config_file="$source_root/.bottle/etc/openssl@3/openssl.cnf"
 else
-  # OpenSSL make install always writes openssl.cnf.dist freshly from the
-  # verified source build, whereas an existing openssl.cnf is left untouched.
+  # OpenSSL make install writes openssl.cnf.dist freshly from the verified
+  # source build; verify it matches apps/openssl.cnf in the verified tarball.
   config_file="/usr/local/etc/openssl@3/openssl.cnf.dist"
+  expected_cnf="$work/expected-openssl.cnf"
+  tar -xOf "$artifact_path" \
+    "openssl-$expected_openssl_version/apps/openssl.cnf" >"$expected_cnf"
+  test -s "$expected_cnf"
+  if ! cmp -s "$config_file" "$expected_cnf"; then
+    echo "reviewed OpenSSL source config drifted from verified tarball" >&2
+    exit 2
+  fi
 fi
 receipt="$source_root/INSTALL_RECEIPT.json"
 python3 - "$receipt" "$expected_openssl_version" "$install_mode" <<'PY'

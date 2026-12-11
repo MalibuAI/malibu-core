@@ -224,20 +224,33 @@ func publicIDTable(reg *Registry) map[string]string {
 }
 
 // catalogKeyToPublicIDTable maps each active model/orphan catalog key to its
-// clean public model ID (#117), for gateway GET /v1/models publishing.
-func catalogKeyToPublicIDTable(reg *Registry) map[string]string {
+// clean public model ID (#117), for gateway GET /v1/models publishing. Fails
+// closed if two entries normalize to the same catalog key with different
+// public IDs.
+func catalogKeyToPublicIDTable(reg *Registry) (map[string]string, error) {
 	out := map[string]string{}
+	add := func(id, publicID string) error {
+		if publicID == "" {
+			return nil
+		}
+		key := config.NormalizeModelKeyWithoutPublicIDs(id)
+		if prev, exists := out[key]; exists && prev != publicID {
+			return fmt.Errorf("catalog key %q maps to conflicting public_ids %q and %q", key, prev, publicID)
+		}
+		out[key] = publicID
+		return nil
+	}
 	for _, o := range reg.Orphans {
-		if o.PublicID != "" {
-			out[config.NormalizeModelKeyWithoutPublicIDs(o.ID)] = o.PublicID
+		if err := add(o.ID, o.PublicID); err != nil {
+			return nil, err
 		}
 	}
 	for _, m := range reg.Models {
-		if m.PublicID != "" {
-			out[config.NormalizeModelKeyWithoutPublicIDs(m.ID)] = m.PublicID
+		if err := add(m.ID, m.PublicID); err != nil {
+			return nil, err
 		}
 	}
-	return out
+	return out, nil
 }
 
 // BuildPublicIDsGo renders the generated table for one Go package. The
@@ -257,7 +270,10 @@ func BuildPublicIDsGo(reg *Registry, pkg string) ([]byte, error) {
 	}
 	buf.WriteString("}\n")
 	if pkg == "config" {
-		reverse := catalogKeyToPublicIDTable(reg)
+		reverse, err := catalogKeyToPublicIDTable(reg)
+		if err != nil {
+			return nil, err
+		}
 		buf.WriteString("\n// catalogKeyToPublicID maps each registered catalog key onto its clean\n")
 		buf.WriteString("// public model ID (#117) for GET /v1/models.\n")
 		buf.WriteString("var catalogKeyToPublicID = map[string]string{\n")

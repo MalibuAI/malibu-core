@@ -858,7 +858,7 @@ func publishPublicModelIDs(body map[string]any, disclosure *tier1Disclosure) {
 			p.finalID = p.oldID
 		}
 		finalListedIDs[strings.ToLower(p.finalID)] = true
-		if !strings.EqualFold(p.finalID, p.oldID) {
+		if p.finalID != p.oldID {
 			renamed[p.oldID] = p.finalID
 		}
 	}

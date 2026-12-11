@@ -174,7 +174,8 @@ func TestPublicModelIDsFlagOffRestoresLegacyModelsOutput(t *testing.T) {
 	}
 	var models struct {
 		Data []struct {
-			ID string `json:"id"`
+			ID      string   `json:"id"`
+			Aliases []string `json:"aliases"`
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &models); err != nil {
@@ -183,6 +184,9 @@ func TestPublicModelIDsFlagOffRestoresLegacyModelsOutput(t *testing.T) {
 	var ids []string
 	for _, m := range models.Data {
 		ids = append(ids, m.ID)
+		if m.ID == canonical && slices.Contains(m.Aliases, "deepseek-v4.1-flash-uncensored") {
+			t.Fatalf("flag-off /v1/models must not advertise public ID alias: %v", m.Aliases)
+		}
 	}
 	if !slices.Contains(ids, canonical) || !slices.Contains(ids, "Solstice-AI/GLM-5.3-Flash-UNCENSORED-mlx-oQ4e-DFlash2") {
 		t.Fatalf("flag-off /v1/models did not restore legacy IDs: %v", ids)

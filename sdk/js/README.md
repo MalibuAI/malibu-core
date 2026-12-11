@@ -1,0 +1,98 @@
+# @malibu-ai/sdk
+
+Drop-in RFC 9458 EHBP encrypted inference transport for `https://api.malibu.tech` (Intel TDX attested). Zero runtime dependencies.
+
+## Install
+
+```bash
+npm install @malibu-ai/sdk openai
+# or with Anthropic SDK:
+npm install @malibu-ai/sdk @anthropic-ai/sdk
+```
+
+## Quickstart: OpenAI SDK (2 lines)
+
+```ts
+import OpenAI from "openai";
+import { createMalibuFetch, MALIBU_BASE_URL } from "@malibu-ai/sdk";
+
+const client = new OpenAI({
+  baseURL: MALIBU_BASE_URL,
+  apiKey: process.env.MALIBU_API_KEY,
+  fetch: createMalibuFetch(),
+});
+
+const response = await client.chat.completions.create({
+  model: "deepseek-v4.1-flash-uncensored-tee",
+  messages: [{ role: "user", content: "Summarize confidential computing in two sentences." }],
+});
+console.log(response.choices[0]?.message.content);
+```
+
+Streaming SSE works out of the box:
+
+```ts
+const stream = await client.chat.completions.create({
+  model: "glm-5.3-flash-uncensored",
+  messages: [{ role: "user", content: "Write a haiku about hardware enclaves." }],
+  stream: true,
+});
+for await (const chunk of stream) {
+  process.stdout.write(chunk.choices[0]?.delta?.content ?? "");
+}
+```
+
+## Quickstart: Anthropic SDK (2 lines)
+
+```ts
+import Anthropic from "@anthropic-ai/sdk";
+import { createMalibuFetch, MALIBU_ANTHROPIC_BASE_URL } from "@malibu-ai/sdk";
+
+const client = new Anthropic({
+  baseURL: MALIBU_ANTHROPIC_BASE_URL,
+  apiKey: process.env.MALIBU_API_KEY,
+  fetch: createMalibuFetch(),
+});
+
+const message = await client.messages.create({
+  model: "deepseek-v4.1-flash-uncensored-tee",
+  max_tokens: 256,
+  messages: [{ role: "user", content: "Hello from an encrypted channel." }],
+});
+console.log(message.content);
+```
+
+## Convenience Helpers
+
+```ts
+import { createOpenAI, createAnthropic } from "@malibu-ai/sdk";
+
+const openai = await createOpenAI({ apiKey: process.env.MALIBU_API_KEY });
+const anthropic = await createAnthropic({ apiKey: process.env.MALIBU_API_KEY });
+```
+
+## Intel TDX Attestation Pinning
+
+By default (`verifyAttestation: true`), the SDK fetches `/.well-known/hpke-keys` and `/v1/ehbp/attestation`, verifies the Intel TDX v4/v5 quote structure and TD policy, and verifies constant-time `report_data` binding to `SHA256(ohttp-keys)`. You can optionally pin hardware measurements:
+
+```ts
+const fetch = createMalibuFetch({
+  verifyAttestation: true,
+  attestationPolicy: {
+    expectedMrtd: "<96-hex-char-mrtd>",
+    expectedRtmr0: "<96-hex-char-rtmr0>",
+    expectedConfinementHash: "<64-hex-char-hash>",
+  },
+});
+```
+
+For local unattested development servers on loopback (`http://127.0.0.1:...` or `http://localhost:...`), pass `verifyAttestation: false`.
+
+## Security Properties
+
+- RFC 9180 HPKE (`DHKEM(X25519, HKDF-SHA256)` / `HKDF-SHA256` / `AES-256-GCM`) request encryption and derived `AES-256-GCM` streaming response decryption with authenticated end-of-stream framing.
+- Automatic bounded-TTL key caching, single-flight refresh, and transparent one-shot retry on HTTP 422 key rotation.
+- HTTPS-only by default (plain HTTP is rejected for all non-loopback hosts).
+- Redirect blocking on key discovery, attestation, and encrypted inference requests.
+- Bounded response reads for key discovery and attestation endpoints.
+- Never logs API keys, prompts, or completions.

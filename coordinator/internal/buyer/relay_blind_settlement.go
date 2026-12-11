@@ -99,7 +99,7 @@ func (b *billingRecorder) recordRelayBlindRouteSnapshot(ctx context.Context, pro
 	}
 	// R-2.1: the snapshot model is the selected session's served model, and
 	// it must agree with the envelope's canonical and provider models.
-	if !modelIDEqual(provider.ModelID, reservation.ProviderModel) || !modelIDEqual(provider.ModelID, reservation.Model) {
+	if !providerModelMatches(provider.ModelID, reservation.ProviderModel) || !providerModelMatches(provider.ModelID, reservation.Model) {
 		return nil, fmt.Errorf("relay-blind served model does not match the reservation")
 	}
 	promptHash, err := relayBlindEnvelopeDigestHex(reservation.EnvelopeDigest)

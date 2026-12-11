@@ -179,3 +179,17 @@ func TestMalibuPrefixResolvesLikeLegacyID(t *testing.T) {
 		t.Fatalf("too few malibu/ cases checked: %d", checked)
 	}
 }
+
+// Any "pool" path segment is reserved, matching the coordinator gate.
+func TestIsPoolModelIDReservesPoolSegment(t *testing.T) {
+	for _, in := range []string{"pool/x", "qwen/pool/x", "malibu/pool/x", "malibu/qwen/pool/x", "mlx-community/qwen/pool/x", "acme/pool/x", "Qwen/Pool/x"} {
+		if !IsPoolModelID(in) {
+			t.Errorf("IsPoolModelID(%q) = false", in)
+		}
+	}
+	for _, in := range []string{"qwen/qwen3-8b", "pool-party/model", "acme/pooled-x", "deepseek/deepseek-v4.1-flash"} {
+		if IsPoolModelID(in) {
+			t.Errorf("IsPoolModelID(%q) = true", in)
+		}
+	}
+}

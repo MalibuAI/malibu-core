@@ -1244,7 +1244,15 @@ func (s *Server) willDispatchRouted(ctx context.Context, r *http.Request, model 
 		return config.RouterBackendModelConfig{}, false, nil
 	}
 	modelCfg, isRouted := s.routerBackend.matchModel(model)
-	if !isRouted || (modelCfg.AllowSpillover && r != nil && hasNonEmptyHeaderValue(r.Header, poolSelectHeader)) {
+	if !isRouted {
+		return config.RouterBackendModelConfig{}, false, nil
+	}
+	// A TEE-routed model is served only by its configured TEE route: provider
+	// pool nodes advertising the same id never take its traffic.
+	if isTEERoutedModel(modelCfg) {
+		return modelCfg, true, nil
+	}
+	if modelCfg.AllowSpillover && r != nil && hasNonEmptyHeaderValue(r.Header, poolSelectHeader) {
 		return config.RouterBackendModelConfig{}, false, nil
 	}
 	candidates := make([]string, 0, 2+len(modelCfg.Aliases))
@@ -1276,6 +1284,12 @@ func (s *Server) willDispatchRouted(ctx context.Context, r *http.Request, model 
 		}
 	}
 	return modelCfg, true, nil
+}
+
+// isTEERoutedModel reports whether m is pinned to a TEE route: EHBP is
+// enabled and an EHBP upstream is configured.
+func isTEERoutedModel(m config.RouterBackendModelConfig) bool {
+	return m.EHBPEnabled && strings.TrimSpace(m.EHBPUpstreamURL) != ""
 }
 
 func routedModelCreatedAt(m config.RouterBackendModelConfig, fallback int64) int64 {

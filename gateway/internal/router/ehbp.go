@@ -179,29 +179,17 @@ func (s *Server) matchEHBPTEEModel(ctx context.Context, model string) (config.Ro
 	if targetModel == "" {
 		targetModel = strings.TrimSpace(s.cfg.Features.EHBP.DefaultModel)
 	}
+	// A TEE-routed model is served only by its configured TEE route; whether
+	// the coordinator also lists the id never moves its traffic to the pool.
 	if targetModel != "" {
 		m, ok := s.routerBackend.matchModel(targetModel)
-		if !ok || !m.EHBPEnabled || strings.TrimSpace(m.EHBPUpstreamURL) == "" {
+		if !ok || !isTEERoutedModel(m) {
 			return config.RouterBackendModelConfig{}, false, nil
 		}
-		coordServes, err := s.coordinatorServesModel(ctx, m.ID)
-		if err != nil {
-			return config.RouterBackendModelConfig{}, false, err
-		}
-		if !coordServes {
-			return m, true, nil
-		}
-		return config.RouterBackendModelConfig{}, false, nil
+		return m, true, nil
 	}
 	for _, m := range s.routerBackend.orderedModels() {
-		if !m.EHBPEnabled || strings.TrimSpace(m.EHBPUpstreamURL) == "" {
-			continue
-		}
-		coordServes, err := s.coordinatorServesModel(ctx, m.ID)
-		if err != nil {
-			continue
-		}
-		if !coordServes {
+		if isTEERoutedModel(m) {
 			return m, true, nil
 		}
 	}
@@ -408,7 +396,7 @@ func (s *Server) handleEHBPChat(
 	}
 	if hasNonEmptyHeaderValue(r.Header, "X-MacProvider-Pool") ||
 		hasNonEmptyHeaderValue(r.Header, "X-MacProvider-Pool-Select") ||
-		strings.HasPrefix(strings.ToLower(requestedModel), "pool/") {
+		config.IsPoolModelID(requestedModel) {
 		s.enforcePoolRejectionTimingFloor(start)
 		demand.markGatewayFailure(http.StatusBadRequest, "ehbp_pool_unsupported")
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "ehbp_pool_unsupported", "Trusted pool routing is not supported with EHBP")

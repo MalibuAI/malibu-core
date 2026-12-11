@@ -2652,7 +2652,7 @@ func (s *Server) applyHashVerification(entry *modelEntry, providers []pool.Provi
 	catalogUnavailable := false
 	for _, p := range providers {
 		// Hash-verification buckets are per served binary (literal ModelID),
-		// not per catalog-key billing equivalence. modelIDEqual/#900 aliases
+		// not per catalog-key billing equivalence. providerModelMatches/#900 aliases
 		// must not cross-contaminate /v1/models Pillar-A status across
 		// distinct HF ids that share a rate-card key.
 		// providers is the set handleModels listed (every listing gate,
@@ -8215,7 +8215,7 @@ func unsupportedMultiTurnNativeCandidate(req chatRequest, provider pool.Provider
 	}
 	if class != nil {
 		for _, member := range modelClassMembers(class) {
-			if modelIDEqual(provider.ModelID, member) {
+			if providerModelMatches(provider.ModelID, member) {
 				return !spec018MultiTurnProfileModel(member)
 			}
 		}
@@ -8225,7 +8225,7 @@ func unsupportedMultiTurnNativeCandidate(req chatRequest, provider pool.Provider
 		return false
 	}
 	for _, id := range catalogModelIDs() {
-		if !billing.ModelsEquivalent(req.Model, id) || !modelIDEqual(provider.ModelID, id) {
+		if !billing.ModelsEquivalent(req.Model, id) || !providerModelMatches(provider.ModelID, id) {
 			continue
 		}
 		return !spec018MultiTurnProfileModel(id)
@@ -8252,7 +8252,7 @@ func filterUnsupportedMultiTurnNativeCandidates(req chatRequest, providers []poo
 func anyProviderModelCandidate(providers []pool.Provider, model string, class *config.ModelClassConfig) bool {
 	if class == nil {
 		for _, provider := range providers {
-			if modelIDEqual(provider.ModelID, model) {
+			if providerModelMatches(provider.ModelID, model) {
 				return true
 			}
 		}
@@ -8260,7 +8260,7 @@ func anyProviderModelCandidate(providers []pool.Provider, model string, class *c
 	}
 	for _, provider := range providers {
 		for _, member := range modelClassMembers(class) {
-			if modelIDEqual(provider.ModelID, member) {
+			if providerModelMatches(provider.ModelID, member) {
 				return true
 			}
 		}
@@ -9563,7 +9563,7 @@ type modelClassResolution struct {
 
 func (s *Server) classForRequestWithBYOMContext(model string, providers []pool.Provider, ctx context.Context) modelClassResolution {
 	for _, p := range providers {
-		if !modelIDEqual(p.ModelID, model) {
+		if !providerModelMatches(p.ModelID, model) {
 			continue
 		}
 		if s.providerSlotQueueEligible(p) {
@@ -9590,10 +9590,10 @@ func (s *Server) providerMatchesRequest(provider pool.Provider, model string, cl
 		return class == nil && provider.ModelAdmissionPoolModelID != "" && provider.ModelAdmissionPoolModelID == model
 	}
 	if class == nil {
-		return modelIDEqual(provider.ModelID, model)
+		return providerModelMatches(provider.ModelID, model)
 	}
 	for _, member := range modelClassMembers(class) {
-		if modelIDEqual(provider.ModelID, member) {
+		if providerModelMatches(provider.ModelID, member) {
 			return true
 		}
 	}
@@ -10919,7 +10919,7 @@ func (s *Server) reconcileForwardedSlotAvailable(state *forwardState) {
 }
 
 func validatePinnedProvider(p pool.Provider, model string, estimatedTokens int, unavailableMessage string) (pool.Provider, *routeError) {
-	if !modelIDEqual(p.ModelID, model) {
+	if !providerModelMatches(p.ModelID, model) {
 		return pool.Provider{}, &routeError{status: http.StatusNotFound, code: "model_not_found", message: "Pinned provider serves different model"}
 	}
 	if p.MaxContextTokens < estimatedTokens {
@@ -11217,7 +11217,7 @@ func poolModelAllowed(model string, class *config.ModelClassConfig, allowlist []
 	members := modelClassMembers(class)
 	if len(members) == 0 {
 		for _, allowed := range allowlist {
-			if modelIDEqual(allowed, model) {
+			if providerModelMatches(allowed, model) {
 				return true
 			}
 		}
@@ -11226,7 +11226,7 @@ func poolModelAllowed(model string, class *config.ModelClassConfig, allowlist []
 	for _, member := range members {
 		memberAllowed := false
 		for _, allowed := range allowlist {
-			if modelIDEqual(allowed, member) {
+			if providerModelMatches(allowed, member) {
 				memberAllowed = true
 				break
 			}
@@ -11429,7 +11429,17 @@ func poolSettlementRequiresEnforce(mode string) bool {
 	return strings.TrimSpace(mode) == billing.RouteSnapshotModeEnforce
 }
 
-func modelIDEqual(a, b string) bool {
+// providerModelMatches reports whether a provider-advertised model id (or a
+// pool allowlist entry) can serve a requested model. It is a routing match,
+// not plain equality: TEE ids never match.
+func providerModelMatches(a, b string) bool {
+	// TEE models are served only by the gateway's TEE route, so a -tee id on
+	// either side never matches a pool provider or a pool allowlist entry.
+	// Every provider selector (routing, relay-blind, privacy class, pinned)
+	// compares through here.
+	if billing.IsTEEModelID(a) || billing.IsTEEModelID(b) {
+		return false
+	}
 	// Catalog-key ↔ served HF-id equivalence via rate-card normalization
 	// (issue #900). EqualFold alone rejects openai/gpt-oss-20b against
 	// mlx-community/gpt-oss-20b-MXFP4-Q8 even though pricing already

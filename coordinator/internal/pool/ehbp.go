@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/augstar/macprovider-coordinator/internal/billing"
 	"github.com/augstar/macprovider-ehbp"
 )
 
@@ -166,14 +167,23 @@ func (r *Registry) ResolveListingEHBPProviderExcluding(modelID string, excludePr
 }
 
 func providerServesModelEntry(p Provider, modelID string) bool {
-	if p.ServedModelID != "" {
-		return strings.EqualFold(strings.TrimSpace(p.ServedModelID), modelID)
+	// TEE models are served only by the gateway's TEE route: a -tee id on
+	// either side never matches.
+	if billing.IsTEEModelID(modelID) {
+		return false
 	}
-	if strings.EqualFold(strings.TrimSpace(p.ModelID), modelID) {
+	matches := func(advertised string) bool {
+		advertised = strings.TrimSpace(advertised)
+		return !billing.IsTEEModelID(advertised) && strings.EqualFold(advertised, modelID)
+	}
+	if p.ServedModelID != "" {
+		return matches(p.ServedModelID)
+	}
+	if matches(p.ModelID) {
 		return true
 	}
 	for _, supported := range p.SupportedModels {
-		if strings.EqualFold(strings.TrimSpace(supported), modelID) {
+		if matches(supported) {
 			return true
 		}
 	}

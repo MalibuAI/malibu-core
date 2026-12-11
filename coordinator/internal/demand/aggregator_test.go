@@ -343,13 +343,13 @@ func TestAdversarialDuplicateRequestIDAndOutOfWindow(t *testing.T) {
 	models := testModels()
 
 	events := makePaidEvents(now, "qwen/qwen3.5-27b", 7, 10.0, "real")
-	// Replay the same RequestID 100 times for glm
+	// Replay the exact same RequestID 100 times for glm
 	for i := 0; i < 100; i++ {
 		events = append(events, SignalEvent{
 			RequestID:              "dup-req-1",
 			Timestamp:              now.Add(-time.Minute),
-			BuyerHash:              fmt.Sprintf("buyer-dup-%d", i),
-			OwnerClusterID:         fmt.Sprintf("owner-dup-%d", i),
+			BuyerHash:              "buyer-dup-0",
+			OwnerClusterID:         "owner-dup-0",
 			ProviderOwnerClusterID: "provider-owner-1",
 			TrafficClass:           "paid",
 			RequestedModel:         "zai-org/glm-5.3-flash",
@@ -510,7 +510,7 @@ func TestDeterministicCanonicalJSONOutput(t *testing.T) {
 			})
 		}
 	}
-	// Add conflicting duplicate RequestIDs with differing SettledUSD to verify order-independent dedup.
+	// Add conflicting duplicate RequestIDs with differing SettledUSD: both must be rejected.
 	evA = append(evA,
 		SignalEvent{
 			RequestID:              "conflict-dup-1",
@@ -552,6 +552,9 @@ func TestDeterministicCanonicalJSONOutput(t *testing.T) {
 		t.Fatalf("resB: %v", err)
 	}
 
+	if resA.RejectedConflictingDup != 2 || resB.RejectedConflictingDup != 2 {
+		t.Fatalf("expected conflicting duplicates rejected: A=%d B=%d", resA.RejectedConflictingDup, resB.RejectedConflictingDup)
+	}
 	bytesA, err := resA.Feed.MarshalDeterministicJSON()
 	if err != nil {
 		t.Fatalf("MarshalDeterministicJSON A: %v", err)
@@ -737,5 +740,21 @@ func TestThreeModelHysteresisOrderConsistency(t *testing.T) {
 			*res2.Feed.Rows["zai-org/glm-5.3-flash"].Rank,
 			*res2.Feed.Rows["qwen/qwen3.5-27b"].Rank,
 			*res2.Feed.Rows["meta-llama/llama-3.2-3b-instruct"].Rank)
+	}
+}
+
+func TestNonIncreasingTimestampRejected(t *testing.T) {
+	t.Parallel()
+	now := testBaseTime()
+	prev := &PreviousState{
+		GeneratedAt: now,
+		Sequence:    1,
+		Rows:        map[string]PreviousRowState{},
+	}
+	if _, err := Aggregate(now, DefaultParams(), testModels(), nil, prev); err == nil {
+		t.Fatal("expected error when now == prev.GeneratedAt")
+	}
+	if _, err := Aggregate(now.Add(-time.Minute), DefaultParams(), testModels(), nil, prev); err == nil {
+		t.Fatal("expected error when now < prev.GeneratedAt")
 	}
 }

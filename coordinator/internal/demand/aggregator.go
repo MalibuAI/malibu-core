@@ -144,26 +144,26 @@ func (p Params) Validate() error {
 // Settled, and SettledUSD MUST be populated from authoritative server-side
 // settlement and ownership records (never from unverified client headers).
 type SignalEvent struct {
-	RequestID              string
-	Timestamp              time.Time
-	BuyerHash              string
-	OwnerClusterID         string
-	ProviderOwnerClusterID string
-	TrafficClass           string
-	RequestedModel         string
-	TerminalResult         string
-	FailureReason          string
-	Settled                bool
-	SettledUSD             float64
-	OwnerSelfTest          bool
-	SelfDealing            bool
+	RequestID              string    `json:"request_id"`
+	Timestamp              time.Time `json:"timestamp"`
+	BuyerHash              string    `json:"buyer_hash"`
+	OwnerClusterID         string    `json:"owner_cluster_id"`
+	ProviderOwnerClusterID string    `json:"provider_owner_cluster_id"`
+	TrafficClass           string    `json:"traffic_class"`
+	RequestedModel         string    `json:"requested_model"`
+	TerminalResult         string    `json:"terminal_result"`
+	FailureReason          string    `json:"failure_reason,omitempty"`
+	Settled                bool      `json:"settled"`
+	SettledUSD             float64   `json:"settled_usd"`
+	OwnerSelfTest          bool      `json:"owner_self_test,omitempty"`
+	SelfDealing            bool      `json:"self_dealing,omitempty"`
 }
 
 // ModelSpec describes a catalog model's supply target and current ready supply.
 type ModelSpec struct {
-	Recommendable      bool
-	MinProviderTarget  int
-	ReadyProviderCount int
+	Recommendable      bool `json:"recommendable"`
+	MinProviderTarget  int  `json:"min_provider_target"`
+	ReadyProviderCount int  `json:"ready_provider_count"`
 }
 
 // PreviousRowState captures prior smoothed state for EMA, step-delta, and dwell hysteresis.
@@ -208,20 +208,22 @@ type Row struct {
 // AggregateResult contains the emitted Feed, updated state for the next refresh,
 // and diagnostic counters for observability/testing.
 type AggregateResult struct {
-	Feed                       Feed
-	NextState                  PreviousState
-	AcceptedEvents             int
-	RejectedFreeOrDemo         int
-	RejectedUnsettled          int
-	RejectedFailure            int
-	RejectedSelfTest           int
-	RejectedSelfDealing        int
-	RejectedDuplicate          int
-	RejectedOutOfWindow        int
-	RejectedUnknownModel       int
-	RejectedMalformedIdentity  int
-	RejectedMissingAttribution int
-	RejectedInvalidAmounts     int
+	Feed                        Feed
+	NextState                   PreviousState
+	AcceptedEvents              int
+	RejectedFreeOrDemo          int
+	RejectedUnknownTrafficClass int
+	RejectedUnsettled           int
+	RejectedFailure             int
+	RejectedSelfTest            int
+	RejectedSelfDealing         int
+	RejectedDuplicate           int
+	RejectedConflictingDup      int
+	RejectedOutOfWindow         int
+	RejectedUnknownModel        int
+	RejectedMalformedIdentity   int
+	RejectedMissingAttribution  int
+	RejectedInvalidAmounts      int
 }
 
 // Aggregate computes an anti-gamed demand-rank.json Feed from raw telemetry events,
@@ -243,8 +245,13 @@ func Aggregate(
 	if nowUTC.IsZero() {
 		return AggregateResult{}, errors.New("demand: now must be non-zero")
 	}
-	if prev != nil && prev.Sequence < 0 {
-		return AggregateResult{}, errors.New("demand: previous state sequence must be >= 0")
+	if prev != nil {
+		if prev.Sequence < 0 {
+			return AggregateResult{}, errors.New("demand: previous state sequence must be >= 0")
+		}
+		if !prev.GeneratedAt.IsZero() && !nowUTC.After(prev.GeneratedAt.UTC()) {
+			return AggregateResult{}, errors.New("demand: now must be strictly after previous generated_at")
+		}
 	}
 
 	modelKeys := make([]string, 0, len(models))
@@ -263,7 +270,6 @@ func Aggregate(
 	sort.Strings(modelKeys)
 
 	windowStart := nowUTC.Add(-params.WindowDuration)
-	seenReqIDs := make(map[string]struct{}, len(events))
 
 	// model -> principal -> summed settled USD
 	modelPrincipalSpend := make(map[string]map[string]float64, len(models))
@@ -298,8 +304,14 @@ func Aggregate(
 			continue
 		}
 
-		if strings.ToLower(strings.TrimSpace(ev.TrafficClass)) != "paid" {
+		tc := strings.ToLower(strings.TrimSpace(ev.TrafficClass))
+		switch tc {
+		case "paid":
+		case "free", "demo":
 			res.RejectedFreeOrDemo++
+			continue
+		default:
+			res.RejectedUnknownTrafficClass++
 			continue
 		}
 
@@ -351,28 +363,34 @@ func Aggregate(
 		})
 	}
 
-	// Sort candidates deterministically before deduplication and float64 accumulation
-	// so both duplicate resolution (conservative min USD) and summation are strictly
-	// independent of input slice order.
-	sort.Slice(candidates, func(i, j int) bool {
-		if candidates[i].reqID != candidates[j].reqID {
-			return candidates[i].reqID < candidates[j].reqID
-		}
-		if candidates[i].usd != candidates[j].usd {
-			return candidates[i].usd < candidates[j].usd
-		}
-		if candidates[i].modelKey != candidates[j].modelKey {
-			return candidates[i].modelKey < candidates[j].modelKey
-		}
-		return candidates[i].principal < candidates[j].principal
-	})
+	// Group by RequestID deterministically: exact duplicates are deduplicated;
+	// conflicting duplicates (same RequestID with different model/principal/usd)
+	// are rejected entirely so an attacker cannot inject a conflicting replay.
+	byReqID := make(map[string][]acceptedEvent, len(candidates))
+	reqIDs := make([]string, 0, len(candidates))
 	for _, ae := range candidates {
-		if _, dup := seenReqIDs[ae.reqID]; dup {
-			res.RejectedDuplicate++
+		if _, exists := byReqID[ae.reqID]; !exists {
+			reqIDs = append(reqIDs, ae.reqID)
+		}
+		byReqID[ae.reqID] = append(byReqID[ae.reqID], ae)
+	}
+	sort.Strings(reqIDs)
+	for _, reqID := range reqIDs {
+		group := byReqID[reqID]
+		first := group[0]
+		conflict := false
+		for _, other := range group[1:] {
+			if other.modelKey != first.modelKey || other.principal != first.principal || other.usd != first.usd {
+				conflict = true
+				break
+			}
+		}
+		if conflict {
+			res.RejectedConflictingDup += len(group)
 			continue
 		}
-		seenReqIDs[ae.reqID] = struct{}{}
-		modelPrincipalSpend[ae.modelKey][ae.principal] += ae.usd
+		res.RejectedDuplicate += len(group) - 1
+		modelPrincipalSpend[first.modelKey][first.principal] += first.usd
 		res.AcceptedEvents++
 	}
 
@@ -650,6 +668,7 @@ func computeWhaleCappedSpend(spends map[string]float64, maxShare float64) float6
 	}
 
 	bestTotal := prefixSum[n]
+	found := false
 	for m := 1; m < n; m++ {
 		if float64(m)*p >= 1.0-1e-12 {
 			break
@@ -658,8 +677,30 @@ func computeWhaleCappedSpend(spends map[string]float64, maxShare float64) float6
 		capVal := (p / (1.0 - float64(m)*p)) * u
 		if vals[n-m] > capVal && vals[n-m-1] <= capVal+1e-12 {
 			bestTotal = u + float64(m)*capVal
+			found = true
 			break
 		}
+	}
+	if !found && vals[n-1] > p*bestTotal+1e-12 {
+		// Fixed-point fallback if numerical edge case missed the breakpoint.
+		total := bestTotal
+		for iter := 0; iter < 64; iter++ {
+			capVal := p * total
+			nextTotal := 0.0
+			for _, v := range vals {
+				if v > capVal {
+					nextTotal += capVal
+				} else {
+					nextTotal += v
+				}
+			}
+			if math.Abs(nextTotal-total) <= 1e-12 {
+				total = nextTotal
+				break
+			}
+			total = nextTotal
+		}
+		bestTotal = total
 	}
 	return bestTotal
 }

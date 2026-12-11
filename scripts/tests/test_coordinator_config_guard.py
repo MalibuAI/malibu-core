@@ -261,7 +261,18 @@ class InstalledWriterManifestTests(unittest.TestCase):
             text = (REPO / relative).read_text(encoding="utf-8")
             with self.subTest(path=relative):
                 self.assertIn(want, text)
-                self.assertNotIn("macprovider-pearl-updater.lock", text)
+                if relative == "scripts/catalog-content-release.sh":
+                    # catalog-content-release.sh probes the legacy lock read-only
+                    # inside PF_REMOTE_PRICING_STATE to refuse pricing if the
+                    # pre-migration updater is still running; it never takes it
+                    # as its own lease lock.
+                    non_probe = "\n".join(
+                        line for line in text.splitlines()
+                        if "LEGACY=" not in line and "flock -n /run/lock/macprovider-pearl-updater.lock" not in line
+                    )
+                    self.assertNotIn("macprovider-pearl-updater.lock", non_probe)
+                else:
+                    self.assertNotIn("macprovider-pearl-updater.lock", text)
 
     def test_updater_installer_installs_each_updater_owned_manifest_entry(self):
         installer = INSTALLER.read_text(encoding="utf-8")

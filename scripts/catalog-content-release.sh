@@ -752,6 +752,7 @@ IFS= read -r -d '' PF_REMOTE_PRICING_STATE <<'STATE' || true
 set -euo pipefail
 helper="$1"; overlay="$2"; record="$3"; buyer="$4"; root="$5"; cur="$6"
 shift 6
+if [ "$(id -u)" != 0 ]; then echo "NOT_ROOT=$(id -u)"; fi
 for spec in "$@"; do
   want="${spec%%=*}"; path="${spec#*=}"
   if [ -f "$path" ] && [ ! -L "$path" ]; then got="$(sha256sum "$path" | cut -d' ' -f1)"; else got=MISSING; fi
@@ -761,14 +762,21 @@ echo "REQUIRES=$(systemctl show -p Requires --value macprovider-coordinator 2>/d
 echo "WANTS=$(systemctl show -p Wants --value macprovider-coordinator 2>/dev/null || true)"
 echo "ALERT_LOADSTATE=$(systemctl show -p LoadState --value malibu-station-updater-alert@macprovider-coordinator-pricing-close.service.service 2>/dev/null || true)"
 # The pre-migration updater writes coordinator.yaml without this lane's guard
-# and is not in the installed-writers hash set: it must stay disabled, stopped,
-# and without an open transaction while pricing runs.
-for unit in macprovider-pearl-updater.timer macprovider-pearl-updater.service macprovider-pearl-updater-reconcile.service; do
+# and is not in the installed-writers hash set: its timer/service must stay
+# disabled and stopped, its reconcile unit must not be active (a migrated host
+# may leave reconcile enabled as a no-op when no legacy txn exists), its lock
+# must be free, and no legacy transaction may be open while pricing runs.
+for unit in macprovider-pearl-updater.timer macprovider-pearl-updater.service; do
   en="$(systemctl is-enabled "$unit" 2>/dev/null || true)"
-  ac="$(systemctl is-active "$unit" 2>/dev/null || true)"
-  case "$en" in enabled|enabled-runtime|linked|linked-runtime|alias|indirect) echo "LEGACY=$unit is $en" ;; esac
-  case "$ac" in active|activating|reloading|deactivating) echo "LEGACY=$unit is $ac" ;; esac
+  case "$en" in ""|disabled|static|masked|masked-runtime|not-found) ;; *) echo "LEGACY=$unit is $en" ;; esac
 done
+for unit in macprovider-pearl-updater.timer macprovider-pearl-updater.service macprovider-pearl-updater-reconcile.service; do
+  ac="$(systemctl is-active "$unit" 2>/dev/null || true)"
+  case "$ac" in ""|inactive|failed) ;; *) echo "LEGACY=$unit is $ac" ;; esac
+done
+if [ -e /run/lock/macprovider-pearl-updater.lock ] && ! flock -n /run/lock/macprovider-pearl-updater.lock true; then
+  echo "LEGACY=lock held /run/lock/macprovider-pearl-updater.lock"
+fi
 for txn in /var/lib/macprovider-pearl-updater/active-transaction.json /var/lib/macprovider-pearl-updater/tier2-enforcement-transaction.json; do
   if [ -e "$txn" ] || [ -L "$txn" ]; then echo "LEGACY=open transaction $txn"; fi
 done
@@ -849,6 +857,8 @@ for line in sys.stdin:
     elif key == "PRESTART" and val != "ok":
         hints.append("pricing recovery DISABLED: the recovery unit lacks the coordinator-pricing-recover --pre-start line "
                      "(a pre-#1693 deploy script reinstalled its units); re-run the #1693 enabling rollout from a tag whose ledger carries the live release (runbook runtime floor rule)")
+    elif key == "NOT_ROOT" and val:
+        problems.append("pricing host check must run as root (remote uid %s)" % val)
     elif key == "LEGACY" and val:
         legacy.append(val)
     elif key == "ALERT_LOADSTATE" and val != "loaded":

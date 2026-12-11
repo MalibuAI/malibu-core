@@ -16,7 +16,9 @@ lockstep: SPEC-005 v0.6.9 (SPEC-005-R011 money-table owner; SPEC-005-R013 price-
   (merge requires the `ci-required` check), the operator's acknowledgement of
   the verdict's `pricing_diff_sha256` for a pricing release, and offline
   signing; it no longer cites CODEOWNERS, and R019's acknowledged-moves file
-  and commit-bound yaml block are read from a reviewed commit on `main`. No
+  and commit-bound yaml block are anchored by a `main` commit passing
+  `ci-required`, offline signing, and the operator's `pricing_diff_sha256`
+  acknowledgement (no separate review-approval gate exists on `main`). No
   lane behaviour changes.
 - **v0.22.61 (2026-12-05)** — One-release intake. §16.3: a new key MAY be
   listed and promoted to `recommendable` in the same release; the "listed in
@@ -2563,7 +2565,8 @@ continuity, and every `SPEC-023-R017` rule not amended here apply unchanged.
    row that captures a normalized key) MUST be refused as
    `pricing-unacked-move` unless m is listed in
    `catalog/autotune/acknowledged-pricing-moves.json`, read from
-   the reviewed commit and included in the shipped byte
+   that `main` commit (passing `ci-required`, with offline signing and
+   operator `pricing_diff_sha256` acknowledgement) and included in the shipped byte
    manifest. One move is exempt (v0.18.1): m resolved to `default` in the live
    table and resolves in the candidate to an added row whose key is exactly m
    (byte-equal, not normalized). That is the effect of adding the row; it is
@@ -2579,8 +2582,9 @@ continuity, and every `SPEC-023-R017` rule not amended here apply unchanged.
    rows MUST equal the release's signed `rows` under the §3.3.1 rule-4 mapping;
    its sha256 is bound into the verdict and the shipped byte manifest and is
    re-verified under the lease. Price provenance comments live only inside
-   that block. The tracked file changes only through a reviewed commit on
-   `main`.
+   that block. The tracked file changes only through a commit on `main`
+   passing `ci-required`, paired with offline signing and the operator's
+   `pricing_diff_sha256` acknowledgement.
 4. **One writer.** While a pricing journal (`.pricing-txn`, rule 7) exists on
    the coordinator host, every writer of the live base `coordinator.yaml` or
    its overlay (the coordinator deploy, the host updater, the Tier-2

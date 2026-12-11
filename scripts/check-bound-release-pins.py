@@ -27,6 +27,7 @@ import pathlib
 import re
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -43,9 +44,32 @@ MAX_API_BYTES = 16 << 20
 TIMEOUT_SECONDS = 30
 
 
+AUTH_HOST = "api.github.com"
+
+
+class _StripAuthOnRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if redirected is not None:
+            redirected.remove_header("Authorization")
+            redirected.unredirected_hdrs.pop("Authorization", None)
+        return redirected
+
+
+_OPENER = urllib.request.build_opener(_StripAuthOnRedirect())
+
+
+def _allows_auth(url: str) -> bool:
+    parsed = urllib.parse.urlparse(url)
+    return parsed.scheme == "https" and parsed.hostname == AUTH_HOST
+
+
 def fetch(url: str, headers: dict[str, str] | None = None, limit: int = MAX_BYTES) -> bytes:
-    request = urllib.request.Request(url, headers={"User-Agent": "bound-release-pin-check", **(headers or {})})
-    with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:
+    req_headers = {"User-Agent": "bound-release-pin-check", **(headers or {})}
+    if not _allows_auth(url):
+        req_headers.pop("Authorization", None)
+    request = urllib.request.Request(url, headers=req_headers)
+    with _OPENER.open(request, timeout=TIMEOUT_SECONDS) as response:
         status = getattr(response, "status", None)
         if status not in (None, 200):
             raise OSError(f"HTTP {status}")

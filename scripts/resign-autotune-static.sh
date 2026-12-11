@@ -35,7 +35,7 @@ trap cleanup EXIT
 command -v swift >/dev/null 2>&1 || fatal "swift is required"
 command -v python3 >/dev/null 2>&1 || fatal "python3 is required"
 
-key_mode="$(stat -f '%A' "$KEY_PATH" 2>/dev/null || stat -c '%a' "$KEY_PATH" 2>/dev/null || echo '')"
+key_mode="$(stat -c '%a' "$KEY_PATH" 2>/dev/null || stat -f '%A' "$KEY_PATH" 2>/dev/null || echo '')"
 case "$key_mode" in
   600|400) ;;
   *) fatal "private key $KEY_PATH has permissions $key_mode; expected 0600 or 0400" ;;

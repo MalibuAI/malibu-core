@@ -239,6 +239,8 @@ jobs:
   station-updater:
     name: station-updater (python tests)
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     timeout-minutes: 15
     steps:
       - name: Checkout
@@ -284,6 +286,8 @@ jobs:
   catalog-lane-e2e:
     name: catalog-lane-e2e (content lane + pricing recovery, hermetic)
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     timeout-minutes: 45
     steps:
       - name: Checkout

@@ -99,6 +99,7 @@ test-catalog-lane:
 	bash -n scripts/publish-native-mtp-revocations.sh
 	python3 scripts/catalog-pricing-preflight.py
 	PYTHONDONTWRITEBYTECODE=1 python3 -m unittest -v \
+		scripts.tests.test_autotune_window \
 		scripts.tests.test_pearl_autotune_deploy_lock \
 		scripts.tests.test_catalog_canary_feed_cache_hold \
 		scripts.tests.test_coordinator_config_guard \

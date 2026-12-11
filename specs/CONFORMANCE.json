@@ -3581,7 +3581,7 @@
         "scripts/catalog-release.py:def cmd_continuity_check"
       ],
       "tests": [
-        "scripts/tests/test_catalog_artifact_feed.py::RenewalFlowTest"
+        "scripts/tests/test_catalog_renewal_flow.py::RenewalFlowTest"
       ],
       "journeys": [],
       "evidence": [],

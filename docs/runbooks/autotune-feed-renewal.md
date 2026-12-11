@@ -65,11 +65,9 @@ is no renewal workflow in this repository. Do **not** commit key material.
 `scripts/renew-autotune-static-feed.sh --deploy` (default without `--deploy` is
 dry-run):
 
-1. Builds an **ephemeral git worktree**. On Actions, restamps `GITHUB_SHA`
-   (the approved workflow commit), not a floating `origin/main`, and sets
-   `CATALOG_RELEASE_BASE_REF` to that SHA so `generate` can read the ledger
-   from a `fetch-depth: 1` checkout that has no `origin/main` ref. Locally,
-   restamps `origin/main`.
+1. Builds an **ephemeral git worktree** from `origin/main` (or the commit set
+   by `CATALOG_RELEASE_BASE_REF`, so `generate` can read the ledger from a
+   pinned ref).
 2. `catalog-release.py restamp --release-id … --generated-at …` re-stamps the
    release **source** inputs: `version` + `generated_at` on candidate/demand, and
    `generated_at` only on the rate card (its `version` is a rows-hash — a
@@ -91,11 +89,10 @@ dry-run):
    `scripts/tests/test_catalog_renewal_flow.py`.
 3. `catalog-release.py generate` → canonical bytes + manifest + ledger, then
    `resign-autotune-static.sh` signs the three static feeds — four once the
-   release is artifact-bound (`autotune-artifacts.json`). On Actions, generate
-   requires `CATALOG_RELEASE_REQUIRE_SEALED_GO_VERIFIER=1` so Tier-2
-   authentication uses the sealed Go at `/private/var/macprovider-go-verifier`
-   rather than Homebrew/`PATH`. `verify-directory` uses `OPENSSL_BIN` when set
-   (CI sealed bottle).
+   release is artifact-bound (`autotune-artifacts.json`). When
+   `CATALOG_RELEASE_REQUIRE_SEALED_GO_VERIFIER=1` is set, `generate` requires
+   the sealed Go verifier at `/private/var/macprovider-go-verifier` rather than
+   Homebrew/`PATH`. `verify-directory` uses `OPENSSL_BIN` when set.
 4. Assembles the release dir (9 files; 11 once artifact-bound: the artifact
    feed and its `.sig`) and gates it with
    `catalog-release.py verify-directory`.
@@ -228,6 +225,14 @@ curl -s https://coordinator.malibu.tech/v1/rate-card \
 ```
 
 `pool_size` should be unchanged across the HUP.
+
+**Syncing with `malibu-apple` after a renewal.** A dates-only renewal mints a
+fresh `release_id` that is never committed to `malibu-core`'s `main`, so it
+does not appear in `malibu-apple`'s `phase3-binary/catalog/autotune/release-ledger.json`.
+Before cutting a provider-app release in `malibu-apple`, confirm whether
+`malibu-apple`'s `verify-live-coordinator-release-rollout.yml` promotion gate
+accepts the live renewal (via content equivalence) or requires syncing/cutting
+a committed release from `malibu-core` first.
 
 ## Rollback
 

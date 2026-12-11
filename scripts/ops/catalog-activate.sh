@@ -961,7 +961,7 @@ $restore_cmd
       # check names the missing enabling-rollout step without needing a release.
       set_next catalog_activation read "Check the coordinator host is ready for a pricing release at $main_sha (no mutation)" \
         "scripts/catalog-content-release.sh --host-check --commit $main_sha" \
-        "preflight NO_GO: ${failed:-pricing_host_state}. pricing_host_state is the only failing check: install the tag's runtime pair, run the full coordinator/dist/deploy-station-vps.sh deploy from that tag, then the updater bundle from the running tag, until --host-check exits 0; then preflight again"
+        "preflight NO_GO: ${failed:-pricing_host_state}. pricing_host_state is the only failing check: run --host-check to see the failing prerequisite (enabling rollout, pre-migration updater, overlay keys, or unsettled card), fix it until --host-check exits 0, then preflight again"
       next_meta catalog_activation "$TREE_DOC#enabling-rollout-once"
     elif [ "$fresh" = true ]; then
       local hint=""

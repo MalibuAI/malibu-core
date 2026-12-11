@@ -162,6 +162,24 @@ class CheckBoundReleasePinsTest(unittest.TestCase):
         self.assertEqual(pins.DEFAULT_BASE_URL, "https://raw.githubusercontent.com/MalibuAI/malibu-apple")
         self.assertEqual(pins.DEFAULT_PINS_DIR, REPO / "catalog" / "autotune" / "bound-release-package-resolved")
 
+    def test_fetch_sends_auth_only_to_api_github_com(self) -> None:
+        self.assertTrue(pins._allows_auth("https://api.github.com/repos/MalibuAI/malibu-apple/compare/main...abc"))
+        self.assertFalse(pins._allows_auth("http://api.github.com/repos/MalibuAI/malibu-apple/compare/main...abc"))
+        self.assertFalse(pins._allows_auth("https://evil.example/compare/main...abc"))
+        self.assertFalse(pins._allows_auth("https://raw.githubusercontent.com/MalibuAI/malibu-apple/abc/f"))
+
+    def test_redirect_strips_authorization(self) -> None:
+        import urllib.request
+        handler = pins._StripAuthOnRedirect()
+        req = urllib.request.Request(
+            "https://api.github.com/repos/MalibuAI/malibu-apple/compare/main...abc",
+            headers={"Authorization": "Bearer secret-tok", "Accept": "application/vnd.github+json"},
+        )
+        redir = handler.redirect_request(req, None, 302, "Found", {}, "https://other.example/target")
+        self.assertIsNotNone(redir)
+        self.assertIsNone(redir.get_header("Authorization"))
+        self.assertNotIn("Authorization", redir.unredirected_hdrs)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -297,8 +297,9 @@ bundle installs only from the tag `/healthz` reports.
 The pre-migration updater (`macprovider-pearl-updater`, left installed by
 `ops/station-updater/migrate-pearl-to-station.sh` for rollback) must stay
 disabled: `pricing_host_state` refuses while
-`macprovider-pearl-updater.timer`, `.service` or
-`macprovider-pearl-updater-reconcile.service` is enabled or active, or while
+`macprovider-pearl-updater.timer` or `.service` is enabled or active, while
+`macprovider-pearl-updater-reconcile.service` is active, while
+`/run/lock/macprovider-pearl-updater.lock` is held, or while
 `/var/lib/macprovider-pearl-updater/` holds an open transaction.
 
 1. **Runtime pair: make `<tag>` the running tag.** On Pearl, install the signed
@@ -654,9 +655,10 @@ its own `phase3-binary/catalog/autotune/` and `phase3-binary/dist/static/`,
 and its `verify` checks `AutotuneCatalog.generated.swift` against that copy.
 
 **When.** Sync only after the lane has exited 0 for the release and it is
-live on Pearl, not when the release PR merges here. If that release is later
-rolled back (a rolled-back pricing release included), revert the malibu-apple
-sync PR as well.
+live on Pearl, not when the release PR merges here. Roll forward only: do not
+revert a `malibu-apple` sync PR if a release is later rolled back on Pearl;
+cut and ship the corrective release forward and sync `malibu-apple` once that
+forward release is live.
 
 **Why it is required.** malibu-apple's
 `.github/workflows/verify-live-coordinator-release-rollout.yml` reads apple's
@@ -683,9 +685,11 @@ release commit `<core-sha>` (`$APPLE` is the malibu-apple checkout):
    Then check nothing else differs:
    `diff -r --exclude=bound-release-package-resolved catalog/autotune "$APPLE/phase3-binary/catalog/autotune"`
    and `diff -r catalog/static "$APPLE/phase3-binary/dist/static"`.
-2. Regenerate the baked Swift from the same commit:
+2. Regenerate the baked Swift from the same commit (passing
+   `CATALOG_RELEASE_BASE_REF=<core-sha>` so `verify` reads the ledger at that
+   commit even on a detached checkout):
    ```bash
-   python3 scripts/catalog-release.py swift-generated \
+   CATALOG_RELEASE_BASE_REF=<core-sha> python3 scripts/catalog-release.py swift-generated \
      --output "$APPLE/phase3-binary/Sources/macprovider-cli/AutotuneCatalog.generated.swift"
    ```
    `swift-generated` runs `verify` first (pass `--previous-release-dir` as

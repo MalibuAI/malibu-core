@@ -153,7 +153,8 @@ exec sed -E \
       -e "s#base64 -d >\"\\\$work/cmd\"#base64 -d | pearl-rw >\"\\\$work/cmd\"#g" \
       -e "s#\\| base64 -d\\)\"; fi#| base64 -d | pearl-rw)\"; fi#g" \
       -e "s#st_uid != 0#st_uid != $CCR_UID#g" \
-      -e "s#st_gid != 0#st_gid != $CCR_GID#g"
+      -e "s#st_gid != 0#st_gid != $CCR_GID#g" \
+      -e "s#\"\\\$\(id -u\)\" != 0#\"\$(id -u)\" != $CCR_UID#g"
 RW
 cat >"$T/bin/rsync" <<'RSYNC'
 #!/usr/bin/env bash
@@ -227,9 +228,15 @@ case "$*" in
     [ ! -e "$CCR_TEST_CTL/restart-fails" ] || exit 1
     rm -f "$CCR_TEST_CTL/coord-stopped"
     kill -USR1 "$(cat "$CCR_FAKE/coordinator.pid")"; sleep 1 ;;
-  # The pre-migration updater: absent unless a test enables or starts it.
+  # The pre-migration updater: reconcile stays enabled on a migrated host
+  # (no-op without a legacy txn), while timer/service stay disabled unless a
+  # test enables or starts them.
+  "is-enabled macprovider-pearl-updater-reconcile.service")
+    echo enabled ;;
   "is-enabled macprovider-pearl-updater"*)
     if [ -e "$CCR_TEST_CTL/legacy-updater-enabled" ]; then echo enabled; else echo disabled; exit 1; fi ;;
+  "is-active macprovider-pearl-updater-reconcile.service")
+    if [ -e "$CCR_TEST_CTL/legacy-reconcile-active" ] || [ -e "$CCR_TEST_CTL/legacy-updater-active" ]; then echo active; else echo inactive; exit 3; fi ;;
   "is-active macprovider-pearl-updater"*)
     if [ -e "$CCR_TEST_CTL/legacy-updater-active" ]; then echo active; else echo inactive; exit 3; fi ;;
   is-active*) exit 0 ;;
@@ -1816,6 +1823,12 @@ grep -q '"detail": "pricing needs the #1693 enabling runtime release' "$T/out" |
 setup_env; touch "$CCR_TEST_CTL/legacy-updater-enabled"; pricing_no_go "pre-migration updater timer enabled" pricing_host_state
 grep -q 'the pre-migration updater is still live (macprovider-pearl-updater.timer is enabled' "$T/out" || fail "an enabled legacy updater must lead the detail: $(cat "$T/out")"
 setup_env; touch "$CCR_TEST_CTL/legacy-updater-active"; pricing_no_go "pre-migration updater running" pricing_host_state
+setup_env; touch "$CCR_TEST_CTL/legacy-reconcile-active"; pricing_no_go "pre-migration reconcile running" pricing_host_state
+setup_env; : >"$CCR_FAKE/run/lock/macprovider-pearl-updater.lock"
+flock "$CCR_FAKE/run/lock/macprovider-pearl-updater.lock" sleep 30 &
+legacy_lock_pid=$!; sleep 0.2
+pricing_no_go "pre-migration updater lock held" pricing_host_state
+kill "$legacy_lock_pid" 2>/dev/null || true; wait "$legacy_lock_pid" 2>/dev/null || true; rm -f "$CCR_FAKE/run/lock/macprovider-pearl-updater.lock"
 setup_env; mkdir -p "$CCR_FAKE/var/lib/macprovider-pearl-updater"; printf '{}' >"$CCR_FAKE/var/lib/macprovider-pearl-updater/active-transaction.json"
 pricing_no_go "pre-migration updater transaction open" pricing_host_state
 grep -q 'open transaction' "$T/out" || fail "an open legacy updater transaction must be named: $(cat "$T/out")"

@@ -519,6 +519,7 @@ func TestSustainedLoadAcceptance1793(t *testing.T) {
 		gatewayConfig: func(_ *scenario, m map[string]any) {
 			q := m["quotas"].(map[string]any)
 			q["account_concurrency"] = cfg.MaxInflight
+			q["free_account_concurrency"] = 0
 			q["account_daily_tokens"] = int64(1e12)
 		},
 	})

@@ -1214,6 +1214,7 @@ func (s *scenario) writeGatewayYAML(gwPort int, stickyEnabled bool, serviceToken
 			"demo_daily_tokens_per_ip":       10000,
 			"demo_sessions_per_ip_per_hour":  10,
 			"account_concurrency":            4,
+			"free_account_concurrency":       0,
 			"demo_concurrency":               4,
 			"signup_accounts_per_ip_per_day": 3,
 			"reaper_interval_hours":          24,

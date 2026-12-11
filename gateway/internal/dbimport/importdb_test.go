@@ -308,8 +308,8 @@ func TestImportDecisionRule(t *testing.T) {
 		}
 	})
 	t.Run("no event socket: import succeeds", func(t *testing.T) {
-		// dstack 0.6 has no app RTMR3 events: the import needs no socket,
-		// and a leftover DB_IMPORT_EVENT_SOCKET in the env is ignored.
+		// dstack 0.6 has no app RTMR3 events: the import needs no socket.
+		// A stale per-boot proof from an older build does not block it.
 		dir := t.TempDir()
 		dbPath := filepath.Join(dir, "gateway.db")
 		env := EnvFrom(func(name string) string {
@@ -320,11 +320,12 @@ func TestImportDecisionRule(t *testing.T) {
 				return full.Key
 			case EnvSHA256:
 				return full.SHA256
-			case "DB_IMPORT_EVENT_SOCKET":
-				return filepath.Join(dir, "missing.sock")
 			}
 			return ""
 		})
+		if err := os.WriteFile(filepath.Join(dir, ".db-import-boot"), []byte("stale"), 0o600); err != nil {
+			t.Fatal(err)
+		}
 		if out, err := runImport(t, dbPath, env, f.srv); err != nil || out != OutcomeImported {
 			t.Fatalf("%v %v", out, err)
 		}

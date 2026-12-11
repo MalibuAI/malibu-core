@@ -20,7 +20,7 @@ It uses three modes of the gateway binary:
 |---|---|---|
 | `gateway -journal-status <dir>` | operator, next to production | Read-only. Prints the settlement-journal counts. Exit 0 only when nothing is unsealed, quarantined, unreadable or torn; otherwise 3. |
 | `gateway -export-db <src.db> -export-out <file> [-export-tmp <dir>]` | operator, next to production | Takes a consistent online snapshot of `<src.db>` (never writes its pages), encrypts it under a fresh random key, writes `<file>`, and prints `DB_IMPORT_KEY` and `DB_IMPORT_SHA256`. |
-| `gateway -config <gateway.yaml> -import-db` | CVM, one-shot, before the gateway, on every boot | Imports when configured and the volume is empty; otherwise exits without touching the volume. |
+| `gateway -config <gateway.yaml> -import-db` | CVM, one-shot, before the gateway, on every boot | Imports when configured and the volume is empty. With the values blank it exits 0 and only clears its own leftover temp files; with the values set over an existing database it exits 0 only if that database carries this import's record, and refuses otherwise. |
 
 `docker-compose.staging.yaml` runs `-import-db` as the one-shot service
 `db-import` on every boot, on the same pinned gateway image. It gets no
@@ -147,6 +147,11 @@ separately from any rehearsal.
 - Delete the object as soon as the import has been verified.
 
 ## Deploying the import
+
+0. Prerequisite: the compose must pin a gateway image built from a commit
+   that contains this no-event import. An older pinned image still requires
+   the removed guest-agent event call: an import under it fails closed and
+   the gateway does not start.
 
 1. Fill in the three encrypted env values on the CVM (the names are
    already in the env file with empty values; README "Required

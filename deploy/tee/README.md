@@ -93,7 +93,7 @@ and platform fields.
     `TEE_ROUTER_UPSTREAM_URL`;
   - `TEE_STAGING_MODEL_ID` and `TEE_STAGING_UPSTREAM_MODEL_ID`;
   - the optional `DB_IMPORT_URL`, `DB_IMPORT_KEY` and `DB_IMPORT_SHA256`
-    (the import itself is measured by its runtime event, see
+    (the imported database is not measured; see
     [DB-IMPORT.md](DB-IMPORT.md)).
 
   These endpoints are configured per deployment through encrypted env vars.
@@ -191,7 +191,7 @@ one-shot (`restart: "no"`) before the gateway on every boot; the runbook is
   database (DB-IMPORT.md). The staging lockdown does not depend on it.
 
 A normal deploy leaves the three import values empty: the step then imports
-nothing and exits 0 without touching the volume.
+nothing and exits 0; it only clears its own leftover temp files.
 
 ## Required environment (names only)
 

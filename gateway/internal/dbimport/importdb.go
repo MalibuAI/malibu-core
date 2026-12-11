@@ -234,6 +234,11 @@ func removeLeftovers(dir string) error {
 	if err := os.Remove(filepath.Join(dir, MarkerName)); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("remove stale import marker: %w", err)
 	}
+	// Older builds wrote a per-boot proof next to gateway.db; it describes
+	// no database once gateway.db is absent.
+	if err := os.Remove(filepath.Join(dir, ".db-import-boot")); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("remove stale boot proof: %w", err)
+	}
 	return syncDir(dir)
 }
 

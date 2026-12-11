@@ -321,7 +321,7 @@ services:
   # One-shot `gateway -import-db`, before the gateway on every boot
   # (deploy/tee/DB-IMPORT.md). With the three DB_IMPORT_* values set it
   # imports an encrypted gateway.db into the empty gateway-data volume and
-  # locks it down; otherwise it exits without touching the volume. A normal
+  # locks it down; otherwise it only clears its own leftovers. A normal
   # deploy leaves the three values empty. Not measured: dstack 0.6 lets no
   # app extend RTMR3, so the attestation does not identify the imported
   # database. It reads only storage.driver and storage.db_path from the

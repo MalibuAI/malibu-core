@@ -294,6 +294,20 @@ func (s *Server) effectiveStreamCeiling(maxTokens, promptTokens int64, structure
 	return ceiling
 }
 
+// effectiveStreamCeilingForAccount applies the free-tier stream wall-time cap
+// (timeouts.free_stream_max_seconds) when accountID is serving on free daily
+// allowance without spendable paid/promo credit and is not exempt on model.
+func (s *Server) effectiveStreamCeilingForAccount(accountID, model string, maxTokens, promptTokens int64, structuredStreaming bool) time.Duration {
+	ceiling := s.effectiveStreamCeiling(maxTokens, promptTokens, structuredStreaming)
+	if s.cfg.Timeouts.FreeStreamMaxSeconds > 0 && s.isFreeAccountBoundedForModel(accountID, model) {
+		freeMax := time.Duration(s.cfg.Timeouts.FreeStreamMaxSeconds) * time.Second
+		if ceiling > freeMax {
+			ceiling = freeMax
+		}
+	}
+	return ceiling
+}
+
 func streamCeiling(maxTokens, promptTokens int64, cfg config.Config) time.Duration {
 	totalMS := int64(cfg.Timeouts.StreamCeilingFloorSeconds) * 1000
 	perTokenMS := int64(cfg.Timeouts.StreamCeilingPerTokenMS)

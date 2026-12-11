@@ -2228,7 +2228,7 @@ func (s *Server) dispatchRoutedChat(
 		return true
 	}
 
-	release, slotCode, acquired := s.routerBackend.acquireSlots(modelCfg.ID, subject.AccountID, s.concurrencyLimitForAccount(subject.AccountID))
+	release, slotCode, acquired := s.routerBackend.acquireSlots(modelCfg.ID, subject.AccountID, s.concurrencyLimitForAccountModel(subject.AccountID, modelCfg.ID))
 	if !acquired {
 		if spillover {
 			return false
@@ -2478,7 +2478,10 @@ func (s *Server) dispatchRoutedChat(
 	httpClient := s.routerBackend.nonStreamClient
 	if chat.Stream {
 		httpClient = s.routerBackend.client
-		if ceiling := s.effectiveStreamCeiling(effectiveMaxTokens, promptBound, chat.hasStructuredOutput()); ceiling > upBudget {
+		ceiling := s.effectiveStreamCeilingForAccount(subject.AccountID, modelCfg.ID, effectiveMaxTokens, promptBound, chat.hasStructuredOutput())
+		if s.cfg.Timeouts.FreeStreamMaxSeconds > 0 && s.isFreeAccountBoundedForModel(subject.AccountID, modelCfg.ID) {
+			upBudget = ceiling
+		} else if ceiling > upBudget {
 			upBudget = ceiling
 		}
 	} else if nonStream := s.cfg.NonStreamRequestTimeout(); nonStream > upBudget {

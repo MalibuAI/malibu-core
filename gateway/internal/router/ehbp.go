@@ -484,7 +484,7 @@ func (s *Server) handleEHBPTEERequest(
 		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "routed_backend_unavailable", "Routed backend temporarily unavailable")
 		return
 	}
-	release, slotCode, acquired := s.routerBackend.acquireSlots(modelCfg.ID, subject.AccountID, s.concurrencyLimitForAccount(subject.AccountID))
+	release, slotCode, acquired := s.routerBackend.acquireSlots(modelCfg.ID, subject.AccountID, s.concurrencyLimitForAccountModel(subject.AccountID, modelCfg.ID))
 	if !acquired {
 		demand.markGatewayFailure(http.StatusTooManyRequests, slotCode)
 		writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", slotCode, "Routed backend concurrency limit reached")
@@ -582,7 +582,10 @@ func (s *Server) handleEHBPTEERequest(
 		upBudget = timeout
 	}
 	if streamHint {
-		if ceiling := s.effectiveStreamCeiling(effectiveMaxTokens, promptBound, false); ceiling > upBudget {
+		ceiling := s.effectiveStreamCeilingForAccount(subject.AccountID, modelCfg.ID, effectiveMaxTokens, promptBound, false)
+		if s.cfg.Timeouts.FreeStreamMaxSeconds > 0 && s.isFreeAccountBoundedForModel(subject.AccountID, modelCfg.ID) {
+			upBudget = ceiling
+		} else if ceiling > upBudget {
 			upBudget = ceiling
 		}
 	}
@@ -761,7 +764,7 @@ func (s *Server) handleEHBPCoordinatorRequest(
 	promptEstimate := max(int64(len(encBody)/4), 256)
 	demand.setAttemptedTokens(promptEstimate, maxTokens)
 
-	requestBound := s.effectiveStreamCeiling(maxTokens, promptEstimate, false)
+	requestBound := s.effectiveStreamCeilingForAccount(subject.AccountID, model, maxTokens, promptEstimate, false)
 	deadlines.armCeiling(requestBound)
 
 	// Reserve against the same prompt-token upper bound the coordinator enforces
@@ -769,7 +772,7 @@ func (s *Server) handleEHBPCoordinatorRequest(
 	// can never settle past the wallet/allowance reservation.
 	promptUpperBound := max(int64(len(encBody)/2), 512)
 	reservationTokens := promptUpperBound + maxTokens
-	concurrencyLimit := s.concurrencyLimitForAccount(subject.AccountID)
+	concurrencyLimit := s.concurrencyLimitForAccountModel(subject.AccountID, model)
 	if authn.Demo {
 		concurrencyLimit = s.cfg.Quotas.DemoConcurrency
 	}

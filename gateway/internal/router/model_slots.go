@@ -61,6 +61,16 @@ func (m *modelSlots) leave(accountID string) {
 	}
 }
 
+// isModelSharedExempt reports whether accountID is explicitly exempted from
+// model's limits.model_shared_concurrency pool.
+func (s *Server) isModelSharedExempt(model, accountID string) bool {
+	if accountID == "" || model == "" {
+		return false
+	}
+	slots, limited := s.modelSlots[config.NormalizeModelKey(strings.ToUpper(model))]
+	return limited && slices.Contains(slots.exempt, accountID)
+}
+
 // acquireModelSlot takes one of the model's shared places, waiting up to
 // s.modelSlotWait. A hosted swarm seat keeps trying until its request ends,
 // because its siblings may hold every place, but goes to the back of the queue

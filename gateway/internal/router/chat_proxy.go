@@ -498,7 +498,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	promptEstimate := estimatePromptTokens(body)
 	requestBound := s.cfg.NonStreamRequestTimeout()
 	if chat.Stream {
-		requestBound = s.effectiveStreamCeiling(maxTokens, promptEstimate, structuredStreaming)
+		requestBound = s.effectiveStreamCeilingForAccount(subject.AccountID, model, maxTokens, promptEstimate, structuredStreaming)
 		deadlines.armCeiling(requestBound)
 	} else {
 		deadlines.armPhaseFromStart(deadlinePhaseNonStreamWall, requestBound)
@@ -656,7 +656,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "token_limit_overflow", "Requested token reservation overflows")
 		return
 	}
-	concurrencyLimit := s.concurrencyLimitForAccount(subject.AccountID)
+	concurrencyLimit := s.concurrencyLimitForAccountModel(subject.AccountID, model)
 	concurrencyErrCode := "account_concurrency_exceeded"
 	concurrencyErrMsg := "Account concurrency limit exceeded"
 	if authn.Demo {

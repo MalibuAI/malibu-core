@@ -38,10 +38,11 @@ type Server struct {
 	cfg config.Config
 	// buyerHold is the in-memory rollout buyer hold (SPEC-006-R027).
 	buyerHold buyerHoldState
-	// instantFunding caches, per SPEC-006-R031 account, the last
-	// instant-funded answer (instantFundingEntry) until it expires.
+	// instantFunding caches, per account, the last spendable-credit funding
+	// answer (instantFundingEntry) until it expires.
 	instantFunding       sync.Map
 	instantFundingWrites atomic.Uint64
+	fundingProbeInFlight sync.Map
 	cfgPath              string
 	store                Store
 	// readOnlyStore, when non-nil, backs GET-only handlers (explorer +

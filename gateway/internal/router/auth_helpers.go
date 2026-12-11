@@ -292,22 +292,23 @@ type instantFundingEntry struct {
 	until  time.Time
 }
 
-// isInstantSignupBounded reports an instant-signup account without a
-// confirmed spendable balance. The answer is cached per account in its own
-// map (60s funded, 15s unfunded); a failed lookup counts as unfunded for 3s.
-func (s *Server) isInstantSignupBounded(accountID string) bool {
-	if !isInstantSignupAccount(accountID) {
+// hasSpendableFunding reports whether accountID has a confirmed spendable
+// prepaid/promo credit balance recorded from the coordinator. The answer is
+// cached per account in its own map (60s funded, 15s unfunded); a failed
+// lookup counts as unfunded for 3s (fail-closed).
+func (s *Server) hasSpendableFunding(accountID string) bool {
+	if accountID == "" {
 		return false
 	}
 	now := s.now()
 	if v, ok := s.instantFunding.Load(accountID); ok {
 		if e := v.(instantFundingEntry); now.Before(e.until) {
-			return !e.funded
+			return e.funded
 		}
 	}
 	store, ok := s.readStore().(allowanceStore)
 	if !ok {
-		return true
+		return false
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
 	defer cancel()
@@ -316,10 +317,65 @@ func (s *Server) isInstantSignupBounded(accountID string) bool {
 		// Bounded, and briefly, so an outage does not add a lookup to every
 		// admission.
 		s.instantFunding.Store(accountID, instantFundingEntry{until: now.Add(instantFundedErrorTTL)})
-		return true
+		return false
 	}
 	s.cacheInstantFunding(accountID, funded, now)
-	return !funded
+	if !funded {
+		// An account that previously recorded prepaid activity (e.g. topped up
+		// before free-tier bounds deployed) may already hold spendable credit
+		// in the coordinator without having called /v1/balance yet. Probe in
+		// the background so admission stays fail-closed and non-blocking, and
+		// lift the bound automatically once the coordinator confirms balance > 0.
+		if prepaid, pErr := store.AllowanceDayActive(ctx, accountID, prepaidMarker); pErr == nil && prepaid {
+			s.maybeProbeAccountFundingAsync(accountID)
+		}
+	}
+	return funded
+}
+
+func (s *Server) maybeProbeAccountFundingAsync(accountID string) {
+	if accountID == "" || s.client == nil || strings.TrimSpace(s.coordinatorBuyerURL()) == "" || strings.TrimSpace(s.cfg.Coordinator.UpstreamCoordinatorBearer()) == "" {
+		return
+	}
+	if _, loaded := s.fundingProbeInFlight.LoadOrStore(accountID, struct{}{}); loaded {
+		return
+	}
+	go func() {
+		defer s.fundingProbeInFlight.Delete(accountID)
+		s.probePrepaidBalanceAndNote(context.Background(), accountID)
+	}()
+}
+
+// isInstantSignupBounded reports an instant-signup account without a
+// confirmed spendable balance.
+func (s *Server) isInstantSignupBounded(accountID string) bool {
+	if !isInstantSignupAccount(accountID) {
+		return false
+	}
+	return !s.hasSpendableFunding(accountID)
+}
+
+// isFreeAccountBounded reports whether accountID is serving on free daily
+// allowance without confirmed spendable paid/promo credit. Wholesale and
+// prepaid-only accounts are never free-tier bounded.
+func (s *Server) isFreeAccountBounded(accountID string) bool {
+	if accountID == "" {
+		return true
+	}
+	if s.isWholesaleAccount(accountID) || isPrepaidAccount(accountID) {
+		return false
+	}
+	return !s.hasSpendableFunding(accountID)
+}
+
+// isFreeAccountBoundedForModel reports whether accountID is subject to
+// free-tier bounds on model, exempting accounts listed in
+// limits.model_shared_concurrency[model].exempt_account_ids.
+func (s *Server) isFreeAccountBoundedForModel(accountID, model string) bool {
+	if s.isModelSharedExempt(model, accountID) {
+		return false
+	}
+	return s.isFreeAccountBounded(accountID)
 }
 
 func (s *Server) cacheInstantFunding(accountID string, funded bool, now time.Time) {
@@ -338,21 +394,26 @@ func (s *Server) cacheInstantFunding(accountID string, funded bool, now time.Tim
 	}
 }
 
-// noteInstantFunding records a coordinator balance answer for an
-// instant-signup account.
-func (s *Server) noteInstantFunding(accountID string, positive bool) {
-	if !isInstantSignupAccount(accountID) {
+// noteAccountFunding records a coordinator balance answer for an account.
+func (s *Server) noteAccountFunding(accountID string, positive bool) {
+	if accountID == "" {
 		return
 	}
 	// Written straight to the store: the shared one-slot allowance cache could
 	// otherwise skip the write on a replica that saw this marker earlier.
 	if store, ok := s.store.(allowanceStore); ok {
 		if err := store.NoteAllowanceDay(context.Background(), accountID, instantFundedMarker, positive, s.now()); err != nil {
-			slog.Warn("instant funding record failed", "account_id", accountID, "error", err)
+			slog.Warn("account funding record failed", "account_id", accountID, "error", err)
 			return
 		}
 	}
 	s.cacheInstantFunding(accountID, positive, s.now())
+}
+
+// noteInstantFunding records a coordinator balance answer (retained alias for
+// noteAccountFunding).
+func (s *Server) noteInstantFunding(accountID string, positive bool) {
+	s.noteAccountFunding(accountID, positive)
 }
 
 // chatStartRateForAccount is the per-account request-rate limit.
@@ -364,13 +425,24 @@ func (s *Server) chatStartRateForAccount(accountID string) int {
 }
 
 func (s *Server) concurrencyLimitForAccount(accountID string) int {
-	if s.isInstantSignupBounded(accountID) {
-		return min(s.cfg.Quotas.InstantSignupConcurrency, s.cfg.Quotas.AccountConcurrency)
-	}
+	return s.concurrencyLimitForAccountModel(accountID, "")
+}
+
+func (s *Server) concurrencyLimitForAccountModel(accountID, model string) int {
 	if s.isWholesaleAccount(accountID) && s.cfg.Quotas.WholesaleAccountConcurrency > 0 {
 		return s.cfg.Quotas.WholesaleAccountConcurrency
 	}
-	return s.cfg.Quotas.AccountConcurrency
+	limit := s.cfg.Quotas.AccountConcurrency
+	if s.isModelSharedExempt(model, accountID) {
+		return limit
+	}
+	if s.isInstantSignupBounded(accountID) {
+		limit = min(limit, s.cfg.Quotas.InstantSignupConcurrency)
+	}
+	if s.cfg.Quotas.FreeAccountConcurrency > 0 && s.isFreeAccountBounded(accountID) {
+		limit = min(limit, s.cfg.Quotas.FreeAccountConcurrency)
+	}
+	return limit
 }
 
 type authResult struct {

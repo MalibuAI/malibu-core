@@ -90,8 +90,11 @@ func TestInstantSignupMintsWorkingFreeTierKey(t *testing.T) {
 	if got := srv.chatStartRateForAccount(validation.AccountID); got != q.InstantSignupRequestRatePerSecond {
 		t.Fatalf("bounded request rate=%d want %d", got, q.InstantSignupRequestRatePerSecond)
 	}
-	if got := srv.concurrencyLimitForAccount("acct_regular"); got != q.AccountConcurrency {
-		t.Fatalf("non-instant account concurrency=%d", got)
+	if got := srv.concurrencyLimitForAccount("acct_regular"); got != q.FreeAccountConcurrency {
+		t.Fatalf("unfunded regular account concurrency=%d want %d", got, q.FreeAccountConcurrency)
+	}
+	if got := srv.chatStartRateForAccount("acct_regular"); got != q.AccountRequestRatePerSecond {
+		t.Fatalf("regular account request rate=%d want %d", got, q.AccountRequestRatePerSecond)
 	}
 	// The optimistic prepaid marker (deposit intent, unverified payment header)
 	// is not funding.

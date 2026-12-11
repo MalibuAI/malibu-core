@@ -1,6 +1,7 @@
 package router
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -624,17 +625,37 @@ func TestSwarmParallelSeatsStayWithinAccountLimits(t *testing.T) {
 	h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(cfg *config.Config) {
 		cfg.Coordinator.BuyerURL = "http://coordinator.test"
 		cfg.Quotas.AccountConcurrency = 4
-		cfg.Quotas.FreeAccountConcurrency = 0
 		cfg.Quotas.AccountDailyTokens = 100000
 		cfg.Limits.MaxTokensPerRequest = 32768
 	}, WithHTTPClient(client))
+	freeKey := createAccountAndKey(t, store, cfg, "acct_swarm_free_limits")
 	key := createAccountAndKey(t, store, cfg, "acct_swarm_limits")
+	if err := store.NoteAllowanceDay(context.Background(), "acct_swarm_limits", instantFundedMarker, true, time.Now()); err != nil {
+		t.Fatal(err)
+	}
 
 	agents := make([]string, maxSwarmAgents)
 	for i := range agents {
 		agents[i] = `{"agent_name":"lane` + string(rune('a'+i)) + `","model_name":"llama"}`
 	}
 	list := "[" + strings.Join(agents, ",") + "]"
+
+	// Unfunded free-tier account stays bounded to FreeAccountConcurrency (2) parallel seats.
+	freeResp := postSwarmJSON(t, h, "/v1/swarm/completions", freeKey,
+		`{"swarm_type":"CouncilAsAJudge","task":"review","agents":`+list+`}`, http.StatusOK)
+	var freeOut swarmCompletionResponse
+	if err := json.Unmarshal(freeResp.Body.Bytes(), &freeOut); err != nil {
+		t.Fatal(err)
+	}
+	if freeOut.Council == nil || !freeOut.Council.Passed || len(freeOut.Seats) != maxSwarmAgents {
+		t.Fatalf("free parallel council should pass on every lane, got council=%+v seats=%+v", freeOut.Council, freeOut.Seats)
+	}
+	if peak != 2 {
+		t.Fatalf("free account peak in-flight seats = %d, want free_account_concurrency of 2", peak)
+	}
+	mu.Lock()
+	peak = 0
+	mu.Unlock()
 
 	resp := postSwarmJSON(t, h, "/v1/swarm/completions", key,
 		`{"swarm_type":"CouncilAsAJudge","task":"review","agents":`+list+`}`, http.StatusOK)

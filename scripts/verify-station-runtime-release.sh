@@ -180,6 +180,24 @@ else:
     if metadata.get("provider_advertised_version") != version:
         fail("pearl-release.json provider_advertised_version does not match the tag")
 
+schema_fingerprint_re = re.compile(r"^[0-9a-f]{64}$")
+schema_fingerprint = metadata.get("database_schema_fingerprint")
+if schema_fingerprint is not None and (
+    not isinstance(schema_fingerprint, str) or not schema_fingerprint_re.fullmatch(schema_fingerprint)
+):
+    fail("pearl-release.json database_schema_fingerprint is invalid")
+if "database_schema_compatible_from" in metadata:
+    compatible_from = metadata["database_schema_compatible_from"]
+    if (
+        schema_fingerprint is None
+        or not isinstance(compatible_from, list)
+        or len(compatible_from) > 64
+        or not all(isinstance(fp, str) and schema_fingerprint_re.fullmatch(fp) for fp in compatible_from)
+        or len(set(compatible_from)) != len(compatible_from)
+        or schema_fingerprint in compatible_from
+    ):
+        fail("pearl-release.json database_schema_compatible_from must be a list of at most 64 unique lowercase sha256 fingerprints other than database_schema_fingerprint")
+
 components = metadata.get("components")
 if not isinstance(components, dict):
     fail("pearl-release.json components are missing")

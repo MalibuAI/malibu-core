@@ -86,11 +86,28 @@ GATEWAY_COLOR_UNITS = tuple(f"macprovider-gateway@{color}.service" for color in 
 GATEWAY_UPSTREAM_FILE = Path("/etc/nginx/macprovider/gateway-active-upstream.conf")
 GATEWAY_COLOR_ENV_DIR = Path("/etc/macprovider")
 GATEWAY_COLOR_STATE_NAME = "gateway-color.json"
+FORWARD_RECONCILE_UNIT = "malibu-station-updater-cutover-forward"
+CUTOVER_RETRY_ENV = "MALIBU_STATION_UPDATER_CUTOVER_RETRY"
 # Color ports sit above every station service port (the stable gateway
 # listener, the coordinator, and other services on the host).
 GATEWAY_COLOR_MIN_PORT = 10000
 DEPLOY_MODE_FULL = "full"
 DEPLOY_MODE_ZERO_DOWNTIME = "zero_downtime"
+DEPLOY_MODE_LEGACY_CUTOVER = "legacy_cutover"
+# The legacy -> blue/green cutover's first color, and the files the installer
+# ships from the reviewed repository (install-station-updater.sh).
+CUTOVER_COLOR = "blue"
+GATEWAY_TEMPLATE_UNIT_SOURCE = Path("/usr/local/share/malibu-station/macprovider-gateway@.service")
+GATEWAY_TEMPLATE_UNIT = Path("/etc/systemd/system/macprovider-gateway@.service")
+NGINX_BLUEGREEN_SITE_SOURCE = Path("/usr/local/share/malibu-station/nginx-gateway-bluegreen.conf")
+NGINX_BLUEGREEN_SITE = Path("/etc/nginx/sites-enabled/macprovider-gateway-bluegreen.conf")
+LEGACY_GATEWAY_UNIT_FILE = Path("/etc/systemd/system/macprovider-gateway.service")
+LEGACY_RETIRED_MARKER = ".retired"
+STABLE_GATEWAY_PORT = 9443
+# What the blue/green template unit starts; a legacy unit that runs anything
+# else would serve differently after the cutover.
+LEGACY_GATEWAY_CONFIG = "/opt/macprovider/gateway.yaml"
+LEGACY_GATEWAY_ENVIRONMENT_FILES = ("/etc/macprovider/gateway.env",)
 GATED_SERVICE_UNITS = (
     "macprovider-coordinator.service",
     "macprovider-gateway.service",
@@ -226,6 +243,13 @@ DATABASE_SNAPSHOT_RE = re.compile(r"^[0-9]+\.sqlite$")
 ROLLBACK_POINT_UNVERIFIED_ALERT = "malibu-station-updater-alert@malibu-station-updater-rollback-point-unverified.service"
 ROLLBACK_POINT_REFUSED_ALERT = "malibu-station-updater-alert@malibu-station-updater-rollback-point-refused.service"
 GATEWAY_COLOR_CONVERGE_ALERT = "malibu-station-updater-alert@malibu-station-updater-gateway-color.service"
+# The one-time legacy -> blue/green cutover could not finish after the legacy
+# gateway was stopped (it never rolls back past that point; see the runbook).
+CUTOVER_FORWARD_ALERT = "malibu-station-updater-alert@malibu-station-updater-cutover.service"
+# A signed-compatible schema change was not backward compatible on the live
+# databases (the rollback keeps the migrated databases).
+SCHEMA_COMPAT_ALERT = "malibu-station-updater-alert@malibu-station-updater-schema-compat.service"
+DEADMAN_RESTORE_ALERT = "malibu-station-updater-alert@malibu-station-updater-deadman.service"
 ROLLBACK_STEPS = (
     "quiescence",
     "binaries",
@@ -322,6 +346,10 @@ class NoEligibleRelease(UpdateError):
 
 class LockBusy(UpdateError):
     pass
+
+
+class UpdaterLockBusy(LockBusy):
+    """Another updater invocation (an apply, a reconcile) holds the lock."""
 
 
 class PricingTransactionRefused(UpdateError):
@@ -429,6 +457,14 @@ class Config:
     gateway_blue_listen: str = ""
     gateway_green_listen: str = ""
     coordinator_stop_grace_s: int = 20
+    # Blue/green colour rollouts only (the one-time cutover does not need
+    # it): a release whose signed metadata proves its schema change backward
+    # compatible with the live release rolls out without a database rollback
+    # point (and so without a buyer hold). Off by default until a
+    # pre-mutation migration rehearsal exists.
+    compatible_schema_zero_downtime: bool = False
+    # The legacy gateway's settlement journal, retired after the cutover.
+    gateway_legacy_journal_dir: Path = Path("/var/lib/macprovider/settlement-journal")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -497,6 +533,11 @@ class Release:
     # Signed by the release workflow (scripts/station-database-schema-fingerprint.py);
     # None means unknown, and the updater then always snapshots the databases.
     database_schema_fingerprint: str | None = None
+    # Signed by the release workflow (scripts/station-schema-compat.py): the
+    # fingerprints of earlier releases whose binaries keep working on this
+    # release's schema, so a blue/green rollout from one of them needs no
+    # database rollback point.
+    database_schema_compatible_from: tuple[str, ...] = ()
 
     @property
     def has_catalog(self) -> bool:
@@ -587,6 +628,325 @@ class ZeroDowntimePlan:
         ):
             raise UpdateError("phase journal zero-downtime plan is invalid")
         return cls(active, candidate, payload["coordinator_restart"], payload["gateway_swap"])
+
+
+def _table_definition_items(sql: str) -> list[str]:
+    """Top-level comma-separated items of a CREATE TABLE body (columns and
+    table constraints), quotes and nested parentheses respected."""
+    sql = _without_comments(sql)
+    start = sql.find("(")
+    if start < 0:
+        return []
+    items: list[str] = []
+    depth = 0
+    quote: str | None = None
+    current: list[str] = []
+    for char in sql[start + 1 :]:
+        if quote is not None:
+            current.append(char)
+            if char == quote:
+                quote = None
+            continue
+        if char in "'\"`[":
+            quote = "]" if char == "[" else char
+        elif char == "(":
+            depth += 1
+        elif char == ")":
+            if depth == 0:
+                break
+            depth -= 1
+        elif char == "," and depth == 0:
+            items.append("".join(current).strip())
+            current = []
+            continue
+        current.append(char)
+    if "".join(current).strip():
+        items.append("".join(current).strip())
+    return items
+
+
+def _without_comments(sql: str) -> str:
+    """Drop -- and /* */ comments outside quotes and bracket identifiers."""
+    out: list[str] = []
+    index = 0
+    quote: str | None = None
+    while index < len(sql):
+        char = sql[index]
+        if quote is not None:
+            out.append(char)
+            if char == quote:
+                quote = None
+            index += 1
+            continue
+        if char in "'\"`[":
+            quote = "]" if char == "[" else char
+        elif sql.startswith("--", index):
+            end = sql.find("\n", index)
+            index = len(sql) if end < 0 else end
+            continue
+        elif sql.startswith("/*", index):
+            end = sql.find("*/", index + 2)
+            index = len(sql) if end < 0 else end + 2
+            out.append(" ")
+            continue
+        out.append(char)
+        index += 1
+    return "".join(out)
+
+
+def _identifier(item: str) -> str:
+    match = re.match(r'\s*(?:"([^"]+)"|`([^`]+)`|\[([^\]]+)\]|([A-Za-z_][A-Za-z0-9_$]*))', item)
+    if match is None:
+        return ""
+    return next(group for group in match.groups() if group is not None).lower()
+
+
+def _without_literals(sql: str) -> str:
+    return re.sub(r"'(?:[^']|'')*'", "''", sql)
+
+
+def _normalized_sql(sql: object) -> str:
+    """Case, whitespace, and identifier quoting do not matter (SQLite
+    rewrites quoting on RENAME)."""
+    return " ".join(re.sub(r'["`\[\]]', "", str(sql or "")).upper().split())
+
+
+def _without_checks(item: str) -> str:
+    """Column definition text minus its CHECK clauses (reviewed at release
+    time)."""
+    out: list[str] = []
+    index = 0
+    upper = item.upper()
+    while index < len(item):
+        match = re.compile(r"(?:\bCONSTRAINT\s+(?:\"[^\"]*\"|`[^`]*`|\[[^\]]*\]|\w+)\s+)?\bCHECK\s*\(").search(upper, index)
+        if match is None:
+            out.append(item[index:])
+            break
+        out.append(item[index : match.start()])
+        depth = 0
+        cursor = match.end() - 1
+        while cursor < len(item):
+            if item[cursor] == "(":
+                depth += 1
+            elif item[cursor] == ")":
+                depth -= 1
+                if depth == 0:
+                    break
+            cursor += 1
+        index = cursor + 1
+    return " ".join("".join(out).upper().split())
+
+
+# Words followed by "(" in an index predicate that are not function calls.
+_SQL_NON_FUNCTION_WORDS = {"IN", "AND", "OR", "NOT", "EXISTS", "BETWEEN", "LIKE", "GLOB", "IS", "CASE", "WHEN", "THEN", "ELSE", "WHERE", "ON", "COLLATE", "ESCAPE"}
+
+_TABLE_CONSTRAINT_WORDS = {"constraint", "primary", "unique", "check", "foreign"}
+
+
+def _column_default_expression(item: str) -> str:
+    """The DEFAULT expression of a column definition: a balanced
+    parenthesized expression or a single token ("" when there is none)."""
+    match = re.search(r"\bDEFAULT\s*", item, re.IGNORECASE)
+    if match is None:
+        return ""
+    rest = item[match.end():]
+    if not rest.startswith("("):
+        return rest.split()[0] if rest.split() else ""
+    depth = 0
+    for index, char in enumerate(rest):
+        depth += char == "("
+        depth -= char == ")"
+        if depth == 0:
+            return rest[: index + 1]
+    return rest
+
+
+def schema_compatibility_violations(before: dict[str, Any], after: dict[str, Any]) -> list[str]:
+    """What breaks binaries built for `before` on the `after` schema: every
+    table, index, view, and trigger keeps existing and unchanged; every column
+    keeps its declared type, NOT NULL, primary-key position, and (when NOT
+    NULL) a default; a new column is nullable or has a default, and its
+    constraints mention no other column and add no REFERENCES or UNIQUE; no
+    new UNIQUE/PRIMARY KEY/FOREIGN KEY table constraint, unique index, or
+    trigger lands on an existing table. Column order and new objects are
+    allowed. CHECK changes on existing columns are judged at release time
+    (the static proof makes every rebuild a reviewed item)."""
+    violations: list[str] = []
+    after_objects = {(row[0], row[1]): row for row in after.get("objects", [])}
+    before_objects = {(row[0], row[1]): row for row in before.get("objects", [])}
+    before_tables = {name for kind, name in before_objects if kind == "table"}
+    for (kind, name), row in before_objects.items():
+        current = after_objects.get((kind, name))
+        if current is None:
+            violations.append(f"{kind} {name} was removed")
+        elif kind != "table" and len(row) > 3 and len(current) > 3 and _normalized_sql(row[3]) != _normalized_sql(current[3]):
+            # An index, view, or trigger the old binaries rely on changed.
+            violations.append(f"{kind} {name} changed")
+    for (kind, name), row in after_objects.items():
+        if (kind, name) in before_objects or len(row) < 4 or kind != "trigger":
+            continue
+        # A new trigger on an existing table, or one (on any table) that
+        # writes to an existing table, can reject or rewrite old writes.
+        words = {word.lower() for word in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", _without_literals(str(row[3] or "")))}
+        if row[2] in before_tables or words & {table.lower() for table in before_tables}:
+            violations.append(f"new trigger {name} touches existing table(s)")
+    for (kind, name), row in after_objects.items():
+        if kind != "index" or (kind, name) in before_objects or len(row) < 4 or row[2] not in before_tables:
+            continue
+        sql = _normalized_sql(_without_literals(str(row[3] or "")))
+        on = re.search(r"\bON\s+\S+?\s*\((.*)\)", sql)
+        keys = on.group(1) if on else ""
+        where = sql.split(" WHERE ", 1)[1] if " WHERE " in sql else ""
+        calls = {
+            word
+            for word in re.findall(r"([A-Z_][A-Z0-9_]*)\s*\(", keys + " " + where)
+            if word not in _SQL_NON_FUNCTION_WORDS
+        }
+        shape = keys + " " + where
+        if re.search(r"->|\bREGEXP\b|\bMATCH\b", shape):
+            calls.add("operator")
+        for collation in re.findall(r"\bCOLLATE\s+([A-Z_][A-Z0-9_]*)", shape):
+            if collation not in {"BINARY", "NOCASE", "RTRIM"}:
+                calls.add(collation)
+        if calls:
+            # A function in the key or the predicate runs on every old
+            # write too and can reject it (json_extract on non-JSON, ...).
+            # Plain columns and comparisons with literals cannot.
+            violations.append(f"new expression or partial index {name} on existing table {row[2]} calls a function")
+    lowered_tables = {table.lower(): table for table in before_tables}
+    for (kind, name), row in after_objects.items():
+        if kind != "table" or (kind, name) in before_objects or len(row) < 4:
+            continue
+        for target in re.findall(r"\bREFERENCES\s+[\"`\[]?([A-Za-z_][A-Za-z0-9_]*)", _without_comments(str(row[3] or "")), re.IGNORECASE):
+            if target.lower() in lowered_tables:
+                # foreign_keys=ON: an old DELETE of a parent row now fails
+                # (or cascades into the new table).
+                violations.append(f"new table {name} references existing table {lowered_tables[target.lower()]}")
+    before_gates = before.get("gates") or {}
+    after_gates = after.get("gates") or {}
+    for gate, value in before_gates.items():
+        current = after_gates.get(gate)
+        if isinstance(value, int) and isinstance(current, int) and current > value:
+            violations.append(f"version gate {gate} rose from {value} to {current}")
+    before_unique = before.get("unique")
+    after_unique = after.get("unique")
+    if isinstance(before_unique, dict) and isinstance(after_unique, dict):
+        for table in before_tables:
+            old_keys = set(before_unique.get(table, []))
+            new_keys = set(after_unique.get(table, []))
+            for key in sorted(old_keys - new_keys):
+                violations.append(f"unique key ({key}) on {table} was removed")
+            for key in sorted(new_keys - old_keys):
+                violations.append(f"new unique key ({key}) on existing table {table}")
+    after_columns = after.get("columns", {})
+    for table, columns in before.get("columns", {}).items():
+        current = after_columns.get(table)
+        if current is None:
+            continue  # reported as a removed table
+        for column, shape in columns.items():
+            if column not in current:
+                violations.append(f"column {table}.{column} was removed")
+            elif current[column][0] != shape[0] or current[column][1] != shape[1] or current[column][3] != shape[3]:
+                violations.append(f"column {table}.{column} changed from {shape} to {current[column]}")
+            elif shape[1] and shape[2] is not None and current[column][2] is None:
+                violations.append(f"NOT NULL column {table}.{column} lost its default")
+        for column, shape in current.items():
+            if column not in columns and shape[1] and shape[2] is None and not shape[3]:
+                violations.append(f"new column {table}.{column} is NOT NULL without a default")
+        before_sql = next((row[3] for row in before.get("objects", []) if row[0] == "table" and row[1] == table and len(row) > 3), None)
+        after_sql = next((row[3] for row in after.get("objects", []) if row[0] == "table" and row[1] == table and len(row) > 3), None)
+        if not before_sql or not after_sql:
+            continue
+
+        def options(sql: str) -> str:
+            text = _without_comments(str(sql))
+            return " ".join(text[text.rfind(")") + 1 :].upper().split())
+
+        if options(before_sql) != options(after_sql):
+            violations.append(f"table {table} options changed ({options(before_sql) or 'none'} -> {options(after_sql) or 'none'})")
+        old_names = {name.lower() for name in columns}
+        before_items = _table_definition_items(str(before_sql))
+        def is_check(text: str) -> bool:
+            return re.match(r"^(CONSTRAINT\s+\S+\s+)?CHECK\b", text) is not None
+
+        before_constraints = {
+            _normalized_sql(item) for item in before_items if _identifier(item) in _TABLE_CONSTRAINT_WORDS
+        }
+        before_columns = {
+            _identifier(item): _without_checks(_normalized_sql(item))
+            for item in before_items
+            if _identifier(item) not in _TABLE_CONSTRAINT_WORDS
+        }
+        after_items = _table_definition_items(str(after_sql))
+        after_constraints = {_normalized_sql(item) for item in after_items if _identifier(item) in _TABLE_CONSTRAINT_WORDS}
+        for removed in sorted(before_constraints - after_constraints):
+            if not is_check(removed):
+                violations.append(f"table constraint on {table} was removed: {removed[:120]}")
+        for item in after_items:
+            name = _identifier(item)
+            normalized = _normalized_sql(item)
+            if name in _TABLE_CONSTRAINT_WORDS:
+                if normalized not in before_constraints and not is_check(normalized):
+                    violations.append(f"new table constraint on {table}: {normalized[:120]}")
+                continue
+            if name in old_names:
+                # Type, NOT NULL, DEFAULT, COLLATE, REFERENCES, UNIQUE: all
+                # but CHECK (reviewed at release time) must stay as they were.
+                previous = before_columns.get(name)
+                if previous is not None and previous != _without_checks(normalized):
+                    violations.append(f"column {table}.{name} definition changed beyond its CHECK")
+                continue
+            # A new column: old writers never set it.
+            if re.search(r"\b(REFERENCES|UNIQUE|PRIMARY)\b", _without_literals(normalized)):
+                violations.append(f"new column {table}.{name} adds a REFERENCES/UNIQUE/PRIMARY KEY constraint")
+            bare = _without_literals(normalized)
+            for collation in re.findall(r"\bCOLLATE\s+([A-Z_][A-Z0-9_]*)", bare):
+                if collation not in {"BINARY", "NOCASE", "RTRIM"}:
+                    # Old binaries lack the collation: any index or
+                    # comparison on the column fails their writes.
+                    violations.append(f"new column {table}.{name} uses collation {collation}")
+            default_expr = _column_default_expression(_without_literals(_without_checks(normalized)))
+            if default_expr and (
+                any(word not in _SQL_NON_FUNCTION_WORDS for word in re.findall(r"([A-Z_][A-Z0-9_]*)\s*\(", default_expr))
+                or "->" in default_expr
+            ):
+                # Evaluated on every old insert that omits the column: old
+                # binaries may lack the function, or it fails on their rows.
+                violations.append(f"new column {table}.{name} DEFAULT calls a function")
+            if re.search(r"\bGENERATED\b|\bAS\s*\(", bare):
+                # Evaluated on every old write too.
+                violations.append(f"new column {table}.{name} is generated")
+            check = re.search(r"\bCHECK\s*\((.*)\)", _without_literals(item), re.IGNORECASE | re.DOTALL)
+            if check:
+                words = {word.lower() for word in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", check.group(1))}
+                others = sorted(words & (old_names - {name}))
+                if others:
+                    violations.append(f"new column {table}.{name} CHECK mentions existing column(s) {', '.join(others)}")
+    return violations
+
+
+@dataclasses.dataclass(frozen=True)
+class CutoverPlan:
+    """The one-time legacy -> blue/green cutover: the first color starts next
+    to the legacy gateway, then takes over the stable listener."""
+    color: str
+    coordinator_restart: bool
+    # install_release() reads the zero-downtime plan's fields.
+    gateway_swap: bool = True
+
+    def journal_fields(self) -> dict[str, object]:
+        return {"color": self.color, "coordinator_restart": self.coordinator_restart}
+
+    @classmethod
+    def from_journal(cls, payload: object) -> "CutoverPlan":
+        if (
+            not isinstance(payload, dict)
+            or set(payload) != {"color", "coordinator_restart"}
+            or payload["color"] not in GATEWAY_COLORS
+            or type(payload["coordinator_restart"]) is not bool
+        ):
+            raise UpdateError("phase journal cutover plan is invalid")
+        return cls(payload["color"], payload["coordinator_restart"])
 
 
 @dataclasses.dataclass(frozen=True)
@@ -885,6 +1245,8 @@ def load_config(path: Path, *, trusted_uid: int | None = None) -> Config:
         "PEARL_UPDATER_GATEWAY_BLUE_LISTEN",
         "PEARL_UPDATER_GATEWAY_GREEN_LISTEN",
         "PEARL_UPDATER_COORDINATOR_STOP_GRACE_S",
+        "PEARL_UPDATER_COMPATIBLE_SCHEMA_ZERO_DOWNTIME",
+        "PEARL_UPDATER_GATEWAY_LEGACY_JOURNAL_DIR",
     }
     unknown = sorted(set(values) - known)
     if unknown:
@@ -996,7 +1358,21 @@ def load_config(path: Path, *, trusted_uid: int | None = None) -> Config:
             0,
             120,
         ),
+        compatible_schema_zero_downtime=bool_value(
+            values.get("PEARL_UPDATER_COMPATIBLE_SCHEMA_ZERO_DOWNTIME", "0"),
+            "PEARL_UPDATER_COMPATIBLE_SCHEMA_ZERO_DOWNTIME",
+        ),
+        gateway_legacy_journal_dir=legacy_journal_dir_value(
+            values.get("PEARL_UPDATER_GATEWAY_LEGACY_JOURNAL_DIR", "/var/lib/macprovider/settlement-journal")
+        ),
     )
+
+
+def legacy_journal_dir_value(value: str) -> Path:
+    path = Path(value)
+    if not path.is_absolute() or ".." in path.parts or str(path) != value.rstrip("/") or path == Path("/"):
+        raise UpdateError("PEARL_UPDATER_GATEWAY_LEGACY_JOURNAL_DIR must be a normalized absolute directory")
+    return path
 
 
 def gateway_color_listen_value(value: str, name: str) -> str:
@@ -1099,7 +1475,7 @@ class FileLock:
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             os.close(descriptor)
-            raise LockBusy("another Pearl updater invocation holds the lock") from exc
+            raise UpdaterLockBusy("another Pearl updater invocation holds the lock") from exc
         except Exception:
             os.close(descriptor)
             raise
@@ -1172,6 +1548,8 @@ class Updater:
         self.stats_sidecar_holds: list[str] = []
         self.stats_sidecar_holds_applied = False
         self.isolate_candidate_network = isolate_candidate_network
+        self._signals_ignored_until_commit: dict[int, Any] = {}
+        self.deadman_alert_undelivered = False
         self.catalog_verifier = catalog_verifier
         self.autotune_window_module = autotune_window_module
         self._autotune_window: Any = None
@@ -1219,6 +1597,19 @@ class Updater:
         # is unchanged (forces the full transactional path).
         self.force_snapshot = False
         self.zero_downtime: ZeroDowntimePlan | None = None
+        self.cutover_requested = False
+        self.abandon_cutover = False
+        self.cutover: CutoverPlan | None = None
+        self.gateway_template_unit_source = GATEWAY_TEMPLATE_UNIT_SOURCE
+        self.gateway_template_unit = GATEWAY_TEMPLATE_UNIT
+        self.nginx_bluegreen_site_source = NGINX_BLUEGREEN_SITE_SOURCE
+        self.nginx_bluegreen_site = NGINX_BLUEGREEN_SITE
+        self.legacy_gateway_unit_file = LEGACY_GATEWAY_UNIT_FILE
+        self._service_uid: int | None = None
+        # A signed-compatible schema change: the live schemas before install,
+        # checked against the migrated ones (schema_compatibility_violations).
+        self.compatible_schema_change = False
+        self.pre_install_schema_structures: dict[str, dict[str, Any]] | None = None
 
     # ---- gateway layout (legacy single unit, or blue/green colors) ----
 
@@ -1274,7 +1665,8 @@ class Updater:
         color = self.gateway_unit_color(unit)
         if unit != LEGACY_GATEWAY_UNIT and color is None:
             raise UpdateError(f"unknown gateway unit: {unit!r}")
-        if (color is not None) != self.bluegreen:
+        # The cutover serves from the legacy unit until its handoff.
+        if (color is not None) != self.bluegreen and not (self.cutover is not None and color is None):
             raise UpdateError(f"gateway unit {unit} does not match PEARL_UPDATER_GATEWAY_LAYOUT")
         self._gateway_unit = unit
         if color is not None:
@@ -1413,6 +1805,9 @@ class Updater:
     def verify_gateway_layout(self) -> None:
         """Before any rollout: exactly one gateway serves buyers, and it is
         the one the stable listener points at."""
+        if self.cutover is not None:
+            self.verify_cutover_layout()
+            return
         colors_active = {color: self.gateway_color_active(color) for color in GATEWAY_COLORS}
         if not self.bluegreen:
             if any(colors_active.values()):
@@ -1429,6 +1824,8 @@ class Updater:
                 f"but the active color record says {active}"
             )
         self.converge_gateway_colors("verify_layout")
+        # A cutover whose post-commit legacy retirement failed finishes here.
+        self.retire_legacy_gateway()
         colors_active = {color: self.gateway_color_active(color) for color in GATEWAY_COLORS}
         if self.gateway_unit_running(LEGACY_GATEWAY_UNIT):
             raise UpdateError("the legacy gateway unit is running alongside the blue/green colors")
@@ -1665,6 +2062,8 @@ class Updater:
             "provider_admission_rollout": dataclasses.asdict(release.provider_admission_rollout),
             "release_lane": release.release_lane,
         }
+        if release.database_schema_fingerprint is not None:
+            release_record["database_schema_fingerprint"] = release.database_schema_fingerprint
         for name, component in (("coordinator", release.coordinator), ("gateway", release.gateway)):
             if component.embedded_version != release.tag:
                 # A component re-published from an earlier release.
@@ -1729,6 +2128,10 @@ class Updater:
         if _path_entry_exists(self.state_root):
             _fsync_directory(self.state_root)
         self.journal = None
+        if getattr(self, "cutover", None) is not None:
+            # Committed, rolled back before the handoff, or abandoned: the
+            # forward retry timer (if armed) has nothing left to do.
+            self.cancel_forward_reconcile()
 
     def audit(self, event: str, outcome: str, **fields: object) -> None:
         record = {
@@ -2555,6 +2958,16 @@ class Updater:
             not isinstance(schema_fingerprint, str) or not SHA256_RE.fullmatch(schema_fingerprint)
         ):
             raise UpdateError("release metadata database schema fingerprint is invalid")
+        compatible_from = metadata.get("database_schema_compatible_from", [])
+        if (
+            not isinstance(compatible_from, list)
+            or len(compatible_from) > 64
+            or any(not isinstance(value, str) or not SHA256_RE.fullmatch(value) for value in compatible_from)
+            or len(set(compatible_from)) != len(compatible_from)
+            or (compatible_from and schema_fingerprint is None)
+            or schema_fingerprint in compatible_from
+        ):
+            raise UpdateError("release metadata database schema compatibility list is invalid")
 
         return Release(
             tag,
@@ -2572,6 +2985,7 @@ class Updater:
             directory,
             release_lane,
             database_schema_fingerprint=schema_fingerprint,
+            database_schema_compatible_from=tuple(compatible_from),
         )
 
     def revoked_versions(self) -> set[SemVer]:
@@ -4291,6 +4705,44 @@ class Updater:
         self.audit("deadman_maintenance", "paused")
         self._journal_transition("deadman_paused")
 
+    @property
+    def deadman_restore_pending_path(self) -> Path:
+        return self.state_root / "deadman-restore-pending"
+
+    def restore_deadman_monitoring_after_commit(self) -> None:
+        """After the commit the dead-man API must not hold buyers or the
+        transaction gate: a failed restore alerts and leaves a durable
+        marker that every later updater run retries."""
+        try:
+            self.restore_deadman_monitoring()
+        except Exception as exc:
+            if self.deadman_previous_paused is not False:
+                raise
+            _secure_atomic_write(self.deadman_restore_pending_path, b"1\n")
+            self.deadman_restore_required = False
+            self._journal_transition("deadman_restore_deferred", deadman_restore_required=False)
+            self.audit("deadman_maintenance", "restore_deferred", reason=str(exc)[:500])
+            delivered = False
+            with contextlib.suppress(Exception):
+                delivered = self.raise_critical_alert(DEADMAN_RESTORE_ALERT, reason=str(exc)[:500])
+            # Undelivered: main() fails the run after the commit finished, so
+            # the unit's OnFailure alert still reports the paused monitoring.
+            self.deadman_alert_undelivered = self.deadman_alert_undelivered or not delivered
+
+    def retry_deferred_deadman_restore(self) -> None:
+        if not _path_entry_exists(self.deadman_restore_pending_path):
+            return
+        try:
+            self.deadman_request("PATCH", False)
+        except Exception as exc:
+            delivered = False
+            with contextlib.suppress(Exception):
+                delivered = self.raise_critical_alert(DEADMAN_RESTORE_ALERT, reason=str(exc)[:500])
+            self.deadman_alert_undelivered = self.deadman_alert_undelivered or not delivered
+            return
+        self.deadman_restore_pending_path.unlink(missing_ok=True)
+        self.audit("deadman_maintenance", "restored_active", deferred=True)
+
     def restore_deadman_monitoring(self) -> None:
         if not self.deadman_restore_required:
             return
@@ -5256,6 +5708,159 @@ class Updater:
             digest.update("\n".join([rows[0], *sorted(rows[1:])]).encode("utf-8") + b"\n")
         return digest.hexdigest()
 
+    def database_schema_structure(self, path: Path) -> dict[str, Any]:
+        """Tables, indexes, views, and triggers, and every table's columns
+        (declared type, NOT NULL, default, primary-key position)."""
+        entry = path.lstat()
+        if not stat.S_ISREG(entry.st_mode) or entry.st_nlink != 1:
+            raise UpdateError(f"database is not a safe regular file: {path}")
+        uri = self._sqlite_read_only_uri(path, immutable=False)
+
+        def rows(sql: str) -> list[dict[str, Any]]:
+            result = self.run_command(
+                [self.sqlite_binary(), "-bail", "-batch", "-json", uri, sql],
+                check=False,
+                timeout=60,
+            )
+            if result.returncode != 0:
+                raise UpdateError(f"could not read the schema of {path}: {' | '.join(self._output_head(result))}")
+            text = result.stdout.strip()
+            try:
+                value = json.loads(text) if text else []
+            except ValueError as exc:
+                raise UpdateError(f"could not read the schema of {path}: invalid JSON") from exc
+            if not isinstance(value, list) or any(not isinstance(row, dict) for row in value):
+                raise UpdateError(f"could not read the schema of {path}: unexpected output")
+            return value
+
+        user_objects = "name NOT LIKE 'sqlite\\_%' ESCAPE '\\'"
+        objects = rows(f"SELECT type, name, tbl_name, sql FROM sqlite_master WHERE {user_objects} ORDER BY type, name;")
+        columns = rows(
+            "SELECT m.name AS tbl, p.name AS name, p.type AS type, p.\"notnull\" AS nn, "
+            "p.dflt_value AS dflt, p.pk AS pk FROM sqlite_master AS m JOIN pragma_table_xinfo(m.name) AS p "
+            f"WHERE m.type = 'table' AND m.{user_objects} ORDER BY m.name, p.cid;"
+        )
+        structure: dict[str, Any] = {
+            "objects": sorted(
+                [str(row["type"]), str(row["name"]), str(row["tbl_name"]), "" if row.get("sql") is None else str(row["sql"])]
+                for row in objects
+            ),
+            "columns": {},
+        }
+        for row in columns:
+            dflt = row.get("dflt")
+            structure["columns"].setdefault(str(row["tbl"]), {})[str(row["name"])] = [
+                str(row.get("type") or "").upper(),
+                bool(row.get("nn")),
+                None if dflt is None else str(dflt),
+                int(row.get("pk") or 0),
+            ]
+        uniques = rows(
+            "SELECT m.name AS tbl, l.name AS idx, l.partial AS partial, "
+            "(SELECT group_concat(lower(coalesce(i.name, '<expr>')), ',') FROM pragma_index_info(l.name) AS i) AS cols "
+            "FROM sqlite_master AS m JOIN pragma_index_list(m.name) AS l "
+            f"WHERE m.type = 'table' AND m.{user_objects} AND l.\"unique\" = 1 ORDER BY m.name, l.name;"
+        )
+        structure["unique"] = {}
+        for row in uniques:
+            key = f"{row.get('cols') or ''}{'|partial' if row.get('partial') else ''}"
+            structure["unique"].setdefault(str(row["tbl"]), [])
+            if key not in structure["unique"][str(row["tbl"])]:
+                structure["unique"][str(row["tbl"])].append(key)
+        for keys in structure["unique"].values():
+            keys.sort()
+        # Version gates old binaries check at open: they must not rise.
+        present = {str(row["name"]) for row in rows(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('schema_migrations', 'billing_compat_floor');"
+        )}
+        gates: dict[str, int | None] = {}
+        if "schema_migrations" in present:
+            value = rows("SELECT MAX(version) AS v FROM schema_migrations;")
+            gates["schema_migrations"] = None if not value or value[0].get("v") is None else int(value[0]["v"])
+        if "billing_compat_floor" in present:
+            value = rows("SELECT MAX(contract) AS v FROM billing_compat_floor;")
+            gates["billing_compat_floor"] = None if not value or value[0].get("v") is None else int(value[0]["v"])
+        structure["gates"] = gates
+        return structure
+
+    def record_compatible_schema_change(self, tx: Path, candidate_fingerprint: str | None) -> None:
+        """The candidate migrates the live databases in place: capture what
+        the old binaries rely on before anything is installed."""
+        structures = {str(path): self.database_schema_structure(path) for path in self.databases}
+        self._write_json(tx / "database-structures.json", structures)
+        self.pre_install_schema_structures = structures
+        self.compatible_schema_change = True
+        self._journal_transition(
+            "compatible_schema_change_recorded",
+            compatible_schema_change=True,
+            candidate_schema_fingerprint=candidate_fingerprint,
+        )
+
+    def verify_compatible_schema(self, stage: str, *, raise_on_violation: bool = True) -> None:
+        """After the candidate migrated: the old binaries still serving (the
+        previous color, the legacy gateway) and the rollback target must keep
+        working on the live schema. Rollback never restores the databases on
+        this path, so a violation also raises a critical alert."""
+        if not self.compatible_schema_change:
+            return
+        before = self.pre_install_schema_structures
+        if before is None and self.transaction is not None:
+            before = self._transaction_json(self.transaction, "database-structures.json")
+        if not isinstance(before, dict) or set(before) != {str(path) for path in self.databases}:
+            raise UpdateError("pre-install database structures are unavailable for the compatibility check")
+        found: list[str] = []
+        for path in self.databases:
+            found.extend(f"{path}: {item}" for item in schema_compatibility_violations(before[str(path)], self.database_schema_structure(path)))
+        if found:
+            # The kept migration is known to break the old binaries: never
+            # let it serve as skip evidence again.
+            self._journal_transition("schema_violation_found", schema_violation_found=True)
+            self.raise_critical_alert(SCHEMA_COMPAT_ALERT, stage=stage, reason="; ".join(found)[:500])
+            if raise_on_violation:
+                raise UpdateError(f"the migrated schema is not backward compatible ({stage}): {'; '.join(found)[:1000]}")
+            return
+        self.audit("database_schema_compatible", "success", stage=stage)
+
+    def _record_rolled_back_schema_extension(self) -> None:
+        """A rollback keeps a compatible migration (the restored binaries run
+        on it): record the live schemas, so the next rollout from the restored
+        release still proves its schema evidence."""
+        if not self.compatible_schema_change:
+            return
+        path = self.state_root / "current-release.json"
+        if not _path_entry_exists(path):
+            return
+        state = json.loads(_read_trusted_text(path, "installed release state", trusted_uid=self.trusted_uid, private=True))
+        if not isinstance(state, dict) or "database_schemas" not in state:
+            return
+        if (self.journal or {}).get("schema_violation_found") is not True:
+            # The rollout may have stopped before its own check ran (a
+            # coordinator that died mid-migration): check what is kept.
+            try:
+                self.verify_compatible_schema("rollback", raise_on_violation=False)
+            except Exception:
+                self._journal_transition("schema_violation_found", schema_violation_found=True)
+        live = self.live_database_schema_digests()
+        candidate = (self.journal or {}).get("candidate_schema_fingerprint")
+        violated = (self.journal or {}).get("schema_violation_found") is True
+        if live and not violated and live == state.get("database_schemas"):
+            # Nothing migrated: the restored release's evidence stands,
+            # including an earlier rolled-back candidate's marker.
+            pass
+        elif live and not violated and isinstance(candidate, str) and SHA256_RE.fullmatch(candidate):
+            state["database_schemas"] = live
+            # The live schema is now the restored release's plus this
+            # candidate's migration: only this candidate's own proof (or the
+            # restored release itself) still describes it.
+            state["database_schema_extended_by"] = candidate
+        else:
+            # Unknown: the next rollout takes a rollback point.
+            state.pop("database_schema_extended_by", None)
+            state.pop("database_schemas", None)
+            state.pop("database_schema_fingerprint", None)
+        _secure_atomic_write(path, json.dumps(state, sort_keys=True, indent=2).encode("utf-8") + b"\n")
+        self.audit("database_schema_extension_recorded", "success" if live else "unknown")
+
     def live_database_schema_digests(self) -> dict[str, str] | None:
         """Schema digests recorded at commit; None (snapshot next time) on any doubt."""
         if not self.databases:
@@ -5267,9 +5872,18 @@ class Updater:
                 self.audit("database_schema_recorded", "failed", reason=str(exc))
             return None
 
-    def database_snapshot_decision(self, release: Release, installed_hashes: dict[str, str]) -> tuple[bool, dict[str, object]]:
+    def database_snapshot_decision(
+        self,
+        release: Release,
+        installed_hashes: dict[str, str],
+        *,
+        allow_compatible: bool = False,
+        cutover: bool = False,
+    ) -> tuple[bool, dict[str, object]]:
         """(skip, evidence). Skips only when every check below proves the
-        candidate keeps the schema the live databases already have."""
+        candidate keeps the schema the live databases already have, or (on
+        the blue/green paths, allow_compatible) when its signed metadata
+        proves its schema change backward compatible with the live release."""
         evidence: dict[str, object] = {
             "candidate_fingerprint": release.database_schema_fingerprint,
             "databases": [str(path) for path in self.databases],
@@ -5301,8 +5915,27 @@ class Updater:
             evidence["live_fingerprint"] = live_fingerprint
             if not isinstance(live_fingerprint, str) or not SHA256_RE.fullmatch(live_fingerprint):
                 return take("durable record carries no database schema fingerprint")
+            extended_by = durable.get("database_schema_extended_by")
+            if extended_by is not None and extended_by != release.database_schema_fingerprint and (
+                extended_by not in release.database_schema_compatible_from
+                # The list proves the extending candidate's binaries on this
+                # release's schema, not this release's binaries on the
+                # extended one: a release with the live fingerprint itself
+                # never migrated past it.
+                or release.database_schema_fingerprint == live_fingerprint
+            ):
+                # A rolled-back compatible migration is on the live databases;
+                # a proof that does not start from that candidate never
+                # covered it.
+                return take("the live schemas carry a rolled-back candidate's migration; a rollback point is required")
             if live_fingerprint != release.database_schema_fingerprint:
-                return take("candidate database schema fingerprint differs from the installed release")
+                if not (
+                    allow_compatible
+                    and (cutover or self.config.compatible_schema_zero_downtime)
+                    and live_fingerprint in release.database_schema_compatible_from
+                ):
+                    return take("candidate database schema fingerprint differs from the installed release")
+                evidence["schema_change"] = "compatible"
             recorded = durable.get("database_schemas")
             expected_paths = {str(path) for path in self.databases}
             if (
@@ -5318,7 +5951,13 @@ class Updater:
                     return take(f"live schema of {path} changed since the installed release committed")
         except Exception as exc:
             return take(f"schema evidence is unavailable: {exc}")
-        evidence["reason"] = "candidate and installed release share the schema fingerprint and the live schemas are unchanged"
+        if evidence.get("schema_change") == "compatible":
+            evidence["reason"] = (
+                "the candidate's signed metadata proves its schema change backward compatible with the "
+                "installed release, and the live schemas are unchanged since that release committed"
+            )
+        else:
+            evidence["reason"] = "candidate and installed release share the schema fingerprint and the live schemas are unchanged"
         return True, evidence
 
     def raise_critical_alert(self, unit: str, **fields: object) -> bool:
@@ -5578,13 +6217,22 @@ class Updater:
         db_dir = tx / "databases"
         db_dir.mkdir(mode=0o700)
         manifest = []
-        skip_databases, decision = self.database_snapshot_decision(release, component_manifest)
-        if not skip_databases and self.zero_downtime is not None:
+        skip_databases, decision = self.database_snapshot_decision(
+            release,
+            component_manifest,
+            allow_compatible=self.zero_downtime is not None or self.cutover is not None,
+            cutover=self.cutover is not None,
+        )
+        if skip_databases and decision.get("schema_change") == "compatible":
+            self.record_compatible_schema_change(tx, release.database_schema_fingerprint)
+        if not skip_databases and (self.zero_downtime is not None or self.cutover is not None):
             # The serving gateway and coordinator are still writing: never
             # copy a live database. Nothing is mutated yet; this aborts.
             raise UpdateError(
                 "the zero-downtime rollout now needs a database rollback point: "
                 f"{decision.get('reason')}; rerun (it will take the full path)"
+                if self.cutover is None
+                else f"the blue/green cutover needs no database rollback point, but: {decision.get('reason')}"
             )
         if skip_databases:
             # An empty manifest makes rollback restore binaries, configuration,
@@ -8258,6 +8906,9 @@ class Updater:
     def restore_transaction(self) -> None:
         if self.transaction is None:
             raise UpdateError("rollback transaction is unavailable")
+        if self.cutover is not None:
+            self.restore_cutover_transaction()
+            return
         if self.zero_downtime is not None:
             self.restore_zero_downtime_transaction()
             return
@@ -8330,7 +8981,7 @@ class Updater:
             return full("no durable installed-release record")
         self.capture_database_paths()
         hashes = {"coordinator": installed.coordinator_sha256, "gateway": installed.gateway_sha256}
-        skip, evidence = self.database_snapshot_decision(release, hashes)
+        skip, evidence = self.database_snapshot_decision(release, hashes, allow_compatible=True)
         if not skip:
             return full(f"a database rollback point is required: {evidence.get('reason')}")
         active = self.active_gateway_color()
@@ -8419,11 +9070,15 @@ class Updater:
         self.verify_runtime_only_buyer_canary_policy(release)
         if plan.coordinator_restart:
             self.restart_coordinator_fast(release)
+            self.verify_compatible_schema("coordinator")
         elif not self.local_coordinator_ready(release, False):
             raise UpdateError("the running coordinator does not report the release's coordinator version")
         self.ensure_coordinator_request_log_indexes()
         if plan.gateway_swap:
             self.start_gateway_color(release, plan.candidate_color)
+            # Before any buyer reaches the candidate: the previous color
+            # still serves on the migrated databases.
+            self.verify_compatible_schema("gateway")
             # A reboot after the publish boots the candidate too; rollback
             # makes the previous color the only boot color again.
             self.enable_gateway_color_at_boot(plan.candidate_color)
@@ -8567,6 +9222,15 @@ class Updater:
             self.set_boot_gateway_color(plan.active_color)
         if coordinator_touched:
             unit = coordinator_unit
+            if plan.gateway_swap and journal.get("zero_downtime_candidate_touched") is True:
+                # The draining candidate closes its holds against the
+                # coordinator that admitted them; the restored coordinator
+                # may not decode the candidate's newer requests.
+                self.wait_for(
+                    f"the candidate {plan.candidate_color} gateway color to exit",
+                    420,
+                    lambda: not self.gateway_color_active(plan.candidate_color),
+                )
             self.coordinator_stop_grace("zero_downtime_rollback")
             if self.service_active(unit):
                 self.systemctl("stop", unit)
@@ -8577,6 +9241,10 @@ class Updater:
                 self.config.service_health_timeout_s,
                 lambda: self.local_coordinator_identity_ready(previous, False),
             )
+
+    def _restore_success_state_keeping_schema(self, tx: Path) -> None:
+        self._restore_success_state(tx)
+        self._record_rolled_back_schema_extension()
 
     def restore_zero_downtime_transaction(self) -> None:
         """Roll back without stopping the serving gateway: restore changed
@@ -8602,7 +9270,7 @@ class Updater:
         self._rollback_step("configurations", noop)
         self._rollback_step("catalog", noop)
         self._rollback_step("databases", noop)
-        self._rollback_step("success_state", lambda: self._restore_success_state(tx))
+        self._rollback_step("success_state", lambda: self._restore_success_state_keeping_schema(tx))
         self._rollback_step("backend_services", lambda: self._restore_zero_downtime_services(plan, previous))
         self._rollback_step("auxiliary_services", self.restore_auxiliary_services)
         self._rollback_step("serving_validation", lambda: self._prove_rollback_serving(tx))
@@ -8670,6 +9338,8 @@ class Updater:
         }
         if "release_lane" in payload:
             required.add("release_lane")
+        if "database_schema_fingerprint" in payload:
+            required.add("database_schema_fingerprint")
         for name in ("coordinator", "gateway"):
             if f"{name}_embedded_version" in payload:
                 required.add(f"{name}_embedded_version")
@@ -8750,6 +9420,9 @@ class Updater:
         )
         if not bridge_rollout and not strict_rollout:
             raise UpdateError("phase journal committed provider-admission rollout is invalid")
+        schema_fingerprint = payload.get("database_schema_fingerprint")
+        if schema_fingerprint is not None and (not isinstance(schema_fingerprint, str) or not SHA256_RE.fullmatch(schema_fingerprint)):
+            raise UpdateError("phase journal committed database schema fingerprint is invalid")
         return Release(
             tag,
             version,
@@ -8765,6 +9438,7 @@ class Updater:
             ),
             Path("/committed-release"),
             release_lane,
+            database_schema_fingerprint=schema_fingerprint,
         )
 
     def reconcile_committed_success(self, payload: dict[str, Any]) -> None:
@@ -8776,8 +9450,53 @@ class Updater:
             # deploy; the in-memory hold list did not survive the crash.
             self.stats_sidecar_holds = [row["sidecar"] for row in self._stats_sidecar_hold_rows(self.transaction)]
             self.stats_sidecar_holds_applied = bool(self.stats_sidecar_holds)
-        self.verify_rollout(release)
+        if self.zero_downtime is not None or self.cutover is not None:
+            self.verify_committed_bluegreen(release)
+        else:
+            self.verify_rollout(release)
         self._journal_transition("committed_success_reverified")
+
+    def verify_committed_bluegreen(self, release: Release) -> None:
+        """A blue/green rollout crashed after its commit: the committed color
+        and coordinator serve (started if a reboot held them back); a process
+        the rollout did not restart is proven without the start-time bound."""
+        if self.cutover is not None:
+            coordinator_restarted, gateway_restarted = self.cutover.coordinator_restart, True
+        else:
+            assert self.zero_downtime is not None
+            coordinator_restarted = self.zero_downtime.coordinator_restart
+            gateway_restarted = self.zero_downtime.gateway_swap
+        coordinator_unit = "macprovider-coordinator.service"
+        if not self.service_active(coordinator_unit):
+            self.systemctl("start", coordinator_unit)
+        self.wait_for(
+            "coordinator health/version",
+            self.config.service_health_timeout_s,
+            lambda: self.local_coordinator_ready(release, False),
+        )
+        color = self.active_gateway_color()
+        # is-active, not "running": at boot a gated color loops in
+        # auto-restart (refused without a permit) until started here.
+        if not self.service_active(self.gateway_color_unit(color)):
+            self.systemctl("start", self.gateway_color_unit(color))
+        self.bind_gateway_unit(self.gateway_color_unit(color))
+        self.wait_for("gateway health/version", self.config.service_health_timeout_s, lambda: self.local_gateway_ready(release))
+        self.verify_live_runtime_binding(
+            release,
+            coordinator_restarted=coordinator_restarted,
+            gateway_restarted=gateway_restarted,
+        )
+        self.restore_auxiliary_services()
+        self.prove_serving_recovery(
+            self.release_identity(release),
+            disabled_replacement_gates=(
+                "public_identity,live_runtime_binding,ready_provider_floor,"
+                "hard_disabled_buyer_canary_posture"
+            ),
+        )
+        self.verify_buyer_canary_rollout_posture()
+        self.restore_auxiliary_timers()
+        self._restore_canary_timer()
 
     def persist_success(
         self,
@@ -8816,6 +9535,22 @@ class Updater:
         if release.database_schema_fingerprint is not None and database_schemas:
             state["database_schema_fingerprint"] = release.database_schema_fingerprint
             state["database_schemas"] = dict(database_schemas)
+            extended_by = previous_state.get("database_schema_extended_by") if isinstance(previous_state, dict) else None
+            if (
+                isinstance(extended_by, str)
+                and extended_by != release.database_schema_fingerprint
+                # A release proven compatible from the extending candidate
+                # was proven against that candidate's schema: its commit
+                # makes the live schema its own.
+                and extended_by not in release.database_schema_compatible_from
+                # A commit on the full path (rollback point taken) proved
+                # this release on the live schema as it stands.
+                and self.database_restore != DATABASE_RESTORE_ALLOWED
+            ):
+                # A rolled-back candidate's migration is still on the live
+                # databases: no proof against this release's own schema
+                # covers it until that candidate itself commits.
+                state["database_schema_extended_by"] = extended_by
         if release.catalog is not None:
             state.update(
                 {
@@ -8869,16 +9604,753 @@ class Updater:
                     f"per-generation wholesale pricing; not rolling out ({runbook})"
                 )
 
+    # ---- one-time legacy -> blue/green cutover ----
+
+    @property
+    def service_uid(self) -> int:
+        if self._service_uid is None:
+            try:
+                self._service_uid = pwd.getpwnam(BACKEND_SERVICE_ACCOUNT).pw_uid
+            except KeyError as exc:
+                raise UpdateError(f"{BACKEND_SERVICE_ACCOUNT} service account is missing") from exc
+        return self._service_uid
+
+    def legacy_unit_shape(self) -> dict[str, str]:
+        result = self.run_command(
+            [
+                "systemctl",
+                "show",
+                "--property=User",
+                "--property=ExecStart",
+                "--property=EnvironmentFiles",
+                "--property=Environment",
+                "--property=FragmentPath",
+                "--property=UnitFileState",
+                "--property=MemoryMax",
+                LEGACY_GATEWAY_UNIT,
+            ],
+            check=False,
+            timeout=10,
+        )
+        if result.returncode != 0:
+            raise UpdateError(f"could not read {LEGACY_GATEWAY_UNIT}")
+        # systemctl show prints one line per ExecStart/EnvironmentFiles
+        # entry: keep them all.
+        shape: dict[str, str] = {}
+        for line in result.stdout.splitlines():
+            if "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            shape[key] = f"{shape[key]}\n{value}" if key in shape else value
+        return shape
+
+    def verify_legacy_unit_matches_template(self) -> None:
+        """The first color must start the way the legacy gateway runs: same
+        service user, same gateway.yaml, no environment file the template
+        does not load."""
+        shape = self.legacy_unit_shape()
+        if shape.get("FragmentPath") != str(self.legacy_gateway_unit_file):
+            raise UpdateError(f"{LEGACY_GATEWAY_UNIT} is not loaded from {self.legacy_gateway_unit_file}")
+        if shape.get("User") != BACKEND_SERVICE_ACCOUNT:
+            raise UpdateError(f"{LEGACY_GATEWAY_UNIT} does not run as {BACKEND_SERVICE_ACCOUNT}")
+        commands = re.findall(r"argv\[\]=([^;]*)", shape.get("ExecStart", ""))
+        if len(commands) != 1:
+            raise UpdateError(f"{LEGACY_GATEWAY_UNIT} must run exactly one ExecStart command")
+        words = commands[0].split()
+        if not words or words[0] != str(self.install_root / "gateway") or words[1:] != ["--config", LEGACY_GATEWAY_CONFIG]:
+            raise UpdateError(
+                f"{LEGACY_GATEWAY_UNIT} runs {' '.join(words) or 'an unknown command'}; the blue/green template "
+                f"runs {self.install_root / 'gateway'}-<color> --config {LEGACY_GATEWAY_CONFIG}"
+            )
+        files = re.findall(r"(/[^\s;()]+)\s+\(ignore_errors=", shape.get("EnvironmentFiles", ""))
+        extra = sorted(set(files) - set(LEGACY_GATEWAY_ENVIRONMENT_FILES))
+        if extra:
+            raise UpdateError(f"{LEGACY_GATEWAY_UNIT} loads environment the template does not: {', '.join(extra)}")
+        template_environment = {"MACPROVIDER_GATEWAY_SHUTDOWN_DRAIN_SECONDS=360"}
+        environment = {item for item in re.split(r"\s+", shape.get("Environment", "").strip()) if item}
+        if environment - template_environment:
+            raise UpdateError(f"{LEGACY_GATEWAY_UNIT} sets Environment= (unit or drop-in) the template does not")
+
+    def verify_cutover_layout(self) -> None:
+        """Before the handoff: the legacy unit serves and no color runs."""
+        if any(self.gateway_color_active(color) for color in GATEWAY_COLORS) and (
+            self.journal is None or self.journal.get("cutover_candidate_started") is not True
+        ):
+            raise UpdateError("a blue/green gateway color is already running; see the runbook's cutover recovery")
+        if not self.service_active(LEGACY_GATEWAY_UNIT):
+            raise UpdateError(f"{LEGACY_GATEWAY_UNIT} is not running")
+        self.bind_gateway_unit(LEGACY_GATEWAY_UNIT)
+
+    def nginx_worker_shutdown_timeout_set(self) -> bool:
+        result = self.run_command(["nginx", "-T"], check=False, timeout=60)
+        if result.returncode != 0:
+            raise UpdateError(f"nginx -T failed: {result.stderr.strip()[:300]}")
+        return re.search(r"^\s*worker_shutdown_timeout\b", result.stdout, re.MULTILINE) is not None
+
+    def candidate_gateway_supports_instances(self, release: Release) -> bool:
+        result = self.run_candidate_command(
+            [str(release.directory / release.gateway.asset), "--help"],
+            timeout=30,
+            cwd=release.directory,
+        )
+        return re.search(r"(^|\s)-{1,2}instance\b", (result.stdout or "") + (result.stderr or "")) is not None
+
+    def archive_rotate_timer_enabled(self) -> bool:
+        result = self.run_command(["systemctl", "is-enabled", "macprovider-archive-rotate.timer"], check=False, timeout=10)
+        return result.stdout.strip() in ("enabled", "enabled-runtime")
+
+    def gateway_settlement_journal_dir(self) -> Path:
+        """Config.SettlementJournalDir: settlement.journal_dir, else a
+        settlement-journal sibling of storage.db_path."""
+        config = Path(LEGACY_GATEWAY_CONFIG)
+        text = _read_trusted_text(config, "gateway config", trusted_uid=self.trusted_uid)
+        explicit = self._yaml_section_scalar(text, config, "settlement", "journal_dir", required=False)
+        if explicit is not None and explicit.strip():
+            return Path(os.path.normpath(explicit.strip()))
+        database = self._yaml_section_scalar(text, config, "storage", "db_path", required=True)
+        assert database is not None
+        return Path(os.path.normpath(os.path.join(os.path.dirname(database), "settlement-journal")))
+
+    def cutover_preflight(self, release: Release) -> dict[str, object]:
+        """Read-only: everything the cutover needs, before anything changes.
+        The cutover takes no database rollback point and holds no buyer, so
+        the candidate must keep the live schema or prove its change
+        backward compatible (the legacy gateway serves on it meanwhile)."""
+        if not self.bluegreen:
+            raise UpdateError(
+                "set PEARL_UPDATER_GATEWAY_LAYOUT=bluegreen and both PEARL_UPDATER_GATEWAY_*_LISTEN keys before the cutover"
+            )
+        if self.force_snapshot:
+            raise UpdateError("the blue/green cutover never takes a database snapshot; drop --snapshot")
+        if release.catalog is not None:
+            raise UpdateError("a catalog-bound release cannot cut over; cut over with a runtime-only release")
+        for path in (self.gateway_color_state_path, self.gateway_upstream_file, self.nginx_bluegreen_site):
+            if _path_entry_exists(path):
+                raise UpdateError(f"{path} already exists: the cutover started or finished; see the runbook")
+        for color in GATEWAY_COLORS:
+            if self.gateway_color_active(color):
+                raise UpdateError(f"the {color} gateway color is running; see the runbook's cutover recovery")
+        if not self.service_active(LEGACY_GATEWAY_UNIT):
+            raise UpdateError(f"{LEGACY_GATEWAY_UNIT} is not running")
+        # Until the handoff the legacy unit serves buyers.
+        self._gateway_unit = LEGACY_GATEWAY_UNIT
+        unit_file = self.legacy_gateway_unit_file
+        if not _path_entry_exists(unit_file) or not stat.S_ISREG(unit_file.lstat().st_mode):
+            raise UpdateError(f"{unit_file} is not a regular unit file (masked already?)")
+        self.verify_legacy_unit_matches_template()
+        self._trusted_regular_file(self.gateway_template_unit_source, "blue/green gateway template unit")
+        self._trusted_regular_file(self.nginx_bluegreen_site_source, "blue/green nginx loopback listener")
+        journal_dir = self.config.gateway_legacy_journal_dir
+        try:
+            info = journal_dir.lstat()
+        except OSError as exc:
+            raise UpdateError(f"legacy settlement journal {journal_dir} is missing") from exc
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != self.service_uid:
+            raise UpdateError(f"legacy settlement journal {journal_dir} is not a {BACKEND_SERVICE_ACCOUNT}-owned directory")
+        if _path_entry_exists(journal_dir / LEGACY_RETIRED_MARKER):
+            raise UpdateError(f"{journal_dir / LEGACY_RETIRED_MARKER} already exists; the legacy journal looks retired")
+        color_journal = Path(f"{journal_dir}-{CUTOVER_COLOR}")
+        try:
+            writable_parent = journal_dir.parent.lstat().st_uid == self.service_uid
+            ready = _path_entry_exists(color_journal) and color_journal.lstat().st_uid == self.service_uid
+        except OSError as exc:
+            raise UpdateError(f"cannot inspect the settlement journal parent: {exc}") from exc
+        if not (writable_parent or ready):
+            raise UpdateError(
+                f"the {CUTOVER_COLOR} color cannot create {color_journal}: {journal_dir.parent} is not "
+                f"{BACKEND_SERVICE_ACCOUNT}-owned"
+            )
+        if self.archive_rotate_timer_enabled():
+            raise UpdateError("disable macprovider-archive-rotate.timer before the cutover")
+        if journal_dir != self.gateway_settlement_journal_dir():
+            raise UpdateError(
+                f"PEARL_UPDATER_GATEWAY_LEGACY_JOURNAL_DIR={journal_dir} is not the gateway's settlement journal "
+                f"({self.gateway_settlement_journal_dir()})"
+            )
+        if self.nginx_worker_shutdown_timeout_set():
+            raise UpdateError("nginx sets worker_shutdown_timeout; a reload would cut in-flight streams")
+        if not self.candidate_gateway_supports_instances(release):
+            raise UpdateError(f"the {release.tag} gateway predates blue/green instance ownership (--instance)")
+        installed = self.installed_release()
+        if installed.requires_legacy_bootstrap or installed.durable is None:
+            raise UpdateError("the cutover needs a durable installed-release record")
+        self.capture_database_paths()
+        hashes = {"coordinator": installed.coordinator_sha256, "gateway": installed.gateway_sha256}
+        skip, evidence = self.database_snapshot_decision(release, hashes, allow_compatible=True, cutover=True)
+        if not skip:
+            raise UpdateError(f"the blue/green cutover needs no database rollback point, but: {evidence.get('reason')}")
+        if self.config_update is None:
+            raise UpdateError("coordinator config update was not prepared")
+        if (
+            self.config_update.catalog_staged is not None
+            or sha256_file(self.config_update.staged) != self.config_update.original_sha256
+        ):
+            raise UpdateError("the cutover cannot change the coordinator configuration")
+        return {
+            "color": CUTOVER_COLOR,
+            "listen": self.gateway_color_listen(CUTOVER_COLOR),
+            "coordinator_restart": installed.coordinator_sha256 != release.coordinator.sha256,
+            "schema": evidence.get("schema_change", "unchanged"),
+            "legacy_journal_dir": str(journal_dir),
+            # The template bounds each color; compare before cutting over.
+            "legacy_memory_max": self.legacy_unit_shape().get("MemoryMax", "unknown"),
+            "template_memory_max": self.template_memory_max(),
+            "buyer_hold": False,
+        }
+
+    def template_memory_max(self) -> str:
+        text = self.gateway_template_unit_source.read_text(encoding="utf-8")
+        match = re.search(r"^MemoryMax=(\S+)$", text, re.MULTILINE)
+        return match.group(1) if match else "unset"
+
+    def select_cutover_plan(self, release: Release) -> CutoverPlan:
+        preflight = self.cutover_preflight(release)
+        plan = CutoverPlan(CUTOVER_COLOR, bool(preflight["coordinator_restart"]))
+        self.cutover = plan
+        self.audit("deploy_mode_selected", DEPLOY_MODE_LEGACY_CUTOVER, candidate=release.tag, **plan.journal_fields())
+        self._journal_transition(
+            "deploy_mode_selected",
+            deploy_mode=DEPLOY_MODE_LEGACY_CUTOVER,
+            cutover=plan.journal_fields(),
+        )
+        return plan
+
+    def _read_trusted_source(self, path: Path, description: str) -> bytes:
+        """Root-owned shipped file, read through the descriptor that was
+        checked (no second path walk, no symlink)."""
+        expected = self._trusted_regular_file(path, description)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0))
+        try:
+            info = os.fstat(fd)
+            if (info.st_dev, info.st_ino) != (expected.st_dev, expected.st_ino) or not stat.S_ISREG(info.st_mode):
+                raise UpdateError(f"{description} changed while it was read: {path}")
+            with os.fdopen(os.dup(fd), "rb") as handle:
+                return handle.read(1024 * 1024)
+        finally:
+            os.close(fd)
+
+    def install_gateway_template_unit(self) -> None:
+        source = self.gateway_template_unit_source
+        payload = self._read_trusted_source(source, "blue/green gateway template unit")
+        target = self.gateway_template_unit
+        if _path_entry_exists(target):
+            self._trusted_regular_file(target, "installed gateway template unit")
+            if target.read_bytes() == payload:
+                return
+        _secure_atomic_write(target, payload, mode=0o644, uid=self.trusted_uid)
+        reload = self.run_command(["systemctl", "daemon-reload"], check=False, timeout=60)
+        if reload.returncode != 0:
+            raise UpdateError(f"systemctl daemon-reload failed: {reload.stderr.strip()[:300]}")
+
+    def write_bluegreen_listener(self, color: str) -> None:
+        """The upstream file and the loopback site, validated but not loaded:
+        nginx binds 127.0.0.1:9443 only at the handoff's reload."""
+        self._journal_transition("cutover_listener_pending", cutover_listener_written=True)
+        site = self._read_trusted_source(self.nginx_bluegreen_site_source, "blue/green nginx loopback listener")
+        self.gateway_upstream_file.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+        _secure_atomic_write(self.gateway_upstream_file, self.render_gateway_upstream(color), mode=0o644, uid=self.trusted_uid)
+        _secure_atomic_write(self.nginx_bluegreen_site, site, mode=0o644, uid=self.trusted_uid)
+        check = self.run_command(["nginx", "-t", "-q"], check=False, timeout=30)
+        # Past the handoff the files are live: never remove them.
+        removable = not self.cutover_forward_only()
+        if check.returncode != 0:
+            if removable:
+                self.remove_bluegreen_listener()
+            raise UpdateError(f"nginx rejected the blue/green loopback listener: {check.stderr.strip()[:500]}")
+        if not self.nginx_serves_bluegreen_listener():
+            if removable:
+                self.remove_bluegreen_listener()
+            raise UpdateError(
+                f"nginx does not include {self.nginx_bluegreen_site} (no listen 127.0.0.1:{STABLE_GATEWAY_PORT} in nginx -T)"
+            )
+
+    def remove_bluegreen_listener(self) -> bool:
+        removed = False
+        for path in (self.nginx_bluegreen_site, self.gateway_upstream_file):
+            with contextlib.suppress(FileNotFoundError):
+                path.unlink()
+                removed = True
+        return removed
+
+    def stable_listener_owners(self) -> list[str]:
+        """Process names listening on the stable port ([] when free)."""
+        result = self.run_command(["ss", "-ltnpH", f"src 127.0.0.1:{STABLE_GATEWAY_PORT}"], check=False, timeout=10)
+        if result.returncode != 0:
+            raise UpdateError(f"could not read the listening sockets: {result.stderr.strip()[:300]}")
+        owners: list[str] = []
+        pids: list[int] = []
+        for line in result.stdout.splitlines():
+            if not line.strip():
+                continue
+            found = re.findall(r'\("([^"]+)",pid=(\d+)', line)
+            owners.extend(name for name, _pid in found) if found else owners.append("unknown")
+            # Names are chosen by the process (and may embed `",pid=`):
+            # verify every pid printed on the line.
+            pids.extend(int(pid) for pid in re.findall(r"pid=(\d+)", line))
+        self._stable_listener_pids = pids
+        return owners
+
+    def _listener_pids_run_root_owned_nginx(self) -> bool:
+        """The process name is chosen by the process: also require that each
+        listener runs a root-owned executable named nginx."""
+        for pid in getattr(self, "_stable_listener_pids", []):
+            try:
+                # The link target reads "... (deleted)" after a package
+                # upgrade; stat the link itself (the running inode).
+                exe = Path(os.readlink(f"/proc/{pid}/exe").removesuffix(" (deleted)"))
+                info = os.stat(f"/proc/{pid}/exe")
+            except OSError:
+                return False
+            if exe.name != "nginx" or info.st_uid != 0 or info.st_mode & 0o022:
+                return False
+            # Anyone may run the nginx binary on a high port: the listener
+            # must belong to nginx.service itself.
+            try:
+                cgroup = Path(f"/proc/{pid}/cgroup").read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                return False
+            # The system unit only: a user manager's nginx.service lives
+            # under user.slice and runs the same root-owned binary.
+            if not re.search(r"^0::/system\.slice/nginx\.service(?:/|$)", cgroup, re.MULTILINE):
+                return False
+        return True
+
+    def stable_listener_bound(self) -> bool:
+        return bool(self.stable_listener_owners())
+
+    def stable_listener_served_by_nginx(self) -> bool:
+        self._stable_listener_pids = []
+        owners = self.stable_listener_owners()
+        return bool(owners) and all(name == "nginx" for name in owners) and self._listener_pids_run_root_owned_nginx()
+
+    def nginx_serves_bluegreen_listener(self) -> bool:
+        """The configuration nginx would load (nginx -T parses the files)
+        must include the loopback listener on the stable port."""
+        result = self.run_command(["nginx", "-T"], check=False, timeout=60)
+        if result.returncode != 0:
+            raise UpdateError(f"nginx -T failed: {result.stderr.strip()[:300]}")
+        return re.search(rf"^\s*listen\s+127\.0\.0\.1:{STABLE_GATEWAY_PORT}\b", result.stdout, re.MULTILINE) is not None
+
+    def _reload_nginx(self, description: str) -> None:
+        """reload-or-restart: at boot nginx may not be active yet."""
+        result = None
+        for _attempt in range(3):
+            result = self.run_command(["systemctl", "reload-or-restart", "nginx.service"], check=False, timeout=60)
+            if result.returncode == 0:
+                return
+            self.sleep(1)
+        assert result is not None
+        raise UpdateError(f"nginx reload failed {description}: {result.stderr.strip()[:300]}")
+
+    def hand_off_stable_listener(self, release: Release, plan: CutoverPlan) -> None:
+        """The one-way door: stop the legacy gateway (it closes
+        127.0.0.1:9443 and drains its in-flight streams for up to its stop
+        timeout), let nginx take the port, and serve the color. Never rolled
+        back automatically: restarting the legacy gateway would expire the
+        color's in-flight reservations (its startup sweep predates owners)."""
+        self._journal_transition("cutover_handoff_started", cutover_handoff_started=True)
+        # Only a cutover this updater handed off retires the legacy unit.
+        _secure_atomic_write(self.legacy_retirement_pending_path, b"1\n")
+        # Idempotent: forward completion re-runs every step. Ownership of the
+        # port, not the answering version, decides (a same-version cutover
+        # answers identically from both).
+        disable = self.run_command(["systemctl", "disable", LEGACY_GATEWAY_UNIT], check=False, timeout=60)
+        if disable.returncode != 0:
+            raise UpdateError(f"could not disable {LEGACY_GATEWAY_UNIT} at boot: {disable.stderr.strip()[:300]}")
+        # The color starts at boot only once it owns the stable listener;
+        # enabled before the stop (a manager reload) to keep the gap short.
+        self.enable_gateway_color_at_boot(plan.color)
+        # Unconditional: also cancels a pending auto-restart.
+        stop = self.run_command(["systemctl", "stop", "--no-block", LEGACY_GATEWAY_UNIT], check=False, timeout=30)
+        if stop.returncode != 0:
+            raise UpdateError(f"could not stop {LEGACY_GATEWAY_UNIT}: {stop.stderr.strip()[:300]}")
+        if not self.stable_listener_served_by_nginx():
+            # Tight poll: new connections are refused from the legacy close
+            # until nginx binds the port.
+            deadline = time.monotonic() + 30
+            while self.stable_listener_bound():
+                if time.monotonic() >= deadline:
+                    raise UpdateError(
+                        f"127.0.0.1:{STABLE_GATEWAY_PORT} is still held by {', '.join(self.stable_listener_owners())} "
+                        f"30 s after stopping {LEGACY_GATEWAY_UNIT}"
+                    )
+                self.sleep(0.05)
+        self._reload_nginx(f"with 127.0.0.1:{STABLE_GATEWAY_PORT} free")
+        self.wait_for(
+            f"nginx holding 127.0.0.1:{STABLE_GATEWAY_PORT}",
+            30,
+            self.stable_listener_served_by_nginx,
+        )
+        self.wait_for(
+            f"stable gateway listener serving the {plan.color} color",
+            self.config.service_health_timeout_s,
+            lambda: self.stable_gateway_version() == release.gateway.embedded_version,
+        )
+        self._write_gateway_color_state(plan.color)
+        self.bind_gateway_unit(self.gateway_color_unit(plan.color))
+        self._journal_transition(
+            "gateway_published",
+            gateway_published_color=plan.color,
+            gateway_unit=self.gateway_unit,
+        )
+        self.audit("gateway_color_published", "success", color=plan.color, version=release.gateway.embedded_version, cutover=True)
+
+    def roll_cutover(self, release: Release, plan: CutoverPlan) -> None:
+        """Everything provable runs before the handoff, while the legacy
+        gateway still serves: the restarted coordinator with its providers,
+        the migrated schema, and the color on its own port."""
+        self.verify_runtime_only_buyer_canary_policy(release)
+        # Armed before the first mutation: a run killed outright (SIGHUP,
+        # SIGTERM, SIGKILL) is reconciled two minutes later, rolled back
+        # before the handoff or completed after it. While this run holds
+        # the lock the timer's runs are no-ops.
+        self.schedule_forward_reconcile(required=True)
+        identity = self.release_identity(release)
+        if plan.coordinator_restart:
+            self.restart_coordinator_fast(release)
+            self.verify_compatible_schema("coordinator")
+            self.wait_for(
+                "provider reconnect and warmup",
+                self.config.provider_recovery_timeout_s,
+                lambda: self.local_coordinator_identity_ready(identity, True),
+            )
+            self.wait_for("ready-provider floor", self.config.provider_recovery_timeout_s, self.ready_provider_floor_met)
+        elif not self.local_coordinator_ready(release, False):
+            raise UpdateError("the running coordinator does not report the release's coordinator version")
+        self.ensure_coordinator_request_log_indexes()
+        self.install_gateway_template_unit()
+        self._journal_transition("cutover_candidate_pending", cutover_candidate_started=True)
+        self.start_gateway_color(release, plan.color)
+        self.verify_compatible_schema("gateway")
+        self.write_bluegreen_listener(plan.color)
+        # From the legacy stop to the commit an interrupted terminal or a
+        # stop request must not strand the stable listener.
+        for signum in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM):
+            self._signals_ignored_until_commit.setdefault(signum, signal.signal(signum, signal.SIG_IGN))
+        try:
+            self.hand_off_stable_listener(release, plan)
+        except Exception as exc:
+            # Past the one-way door nothing serves 127.0.0.1:9443 until the
+            # handoff completes: retry once in-process (every step is
+            # idempotent) before leaving it to --reconcile.
+            self.audit("cutover_handoff_retry", "failed", reason=str(exc)[:500])
+            self.sleep(5)
+            if not self.service_active(self.gateway_color_unit(plan.color)):
+                self.start_gateway_color(release, plan.color)
+            self.hand_off_stable_listener(release, plan)
+        self.finish_cutover_serving(release, plan)
+
+    def _restore_ignored_signals(self) -> None:
+        """Committed: interrupts and stop requests work again, and later
+        child processes no longer inherit SIG_IGN."""
+        while self._signals_ignored_until_commit:
+            signum, handler = self._signals_ignored_until_commit.popitem()
+            with contextlib.suppress(Exception):
+                signal.signal(signum, handler if handler is not None else signal.SIG_DFL)
+
+    def finish_cutover_serving(self, release: Release, plan: CutoverPlan) -> None:
+        self.verify_live_runtime_binding(
+            release,
+            coordinator_restarted=plan.coordinator_restart,
+            gateway_restarted=True,
+        )
+        self.restore_auxiliary_services()
+        self.prove_serving_recovery(
+            self.release_identity(release),
+            disabled_replacement_gates=(
+                "public_identity,live_runtime_binding,ready_provider_floor,"
+                "hard_disabled_buyer_canary_posture"
+            ),
+        )
+        self.verify_buyer_canary_rollout_posture()
+        self.restore_auxiliary_timers()
+        self._restore_canary_timer()
+
+    def schedule_forward_reconcile(self, *, required: bool = False) -> None:
+        """Past the handoff nothing else restarts the color (the gate holds
+        it while the journal exists): a transient timer runs --reconcile two
+        minutes after arming and two minutes after every run, until the
+        journal is cleared (cancel_forward_reconcile). A run that finds the
+        apply still holding the updater lock exits 0 (that invocation owns
+        the work); any other failure, including a refused pricing
+        transaction, raises the updater alert and the timer fires again."""
+        result = arm_cutover_retry_timer(lambda argv, timeout: self.run_command(argv, check=False, timeout=timeout))
+        if result is None:
+            return
+        self.audit("cutover_forward_retry_scheduled", "success" if result.returncode == 0 else "failed", reason=result.stderr.strip()[:300])
+        if required and result.returncode != 0:
+            # Still before the handoff: refusing rolls back cheaply.
+            raise UpdateError(f"could not arm the cutover retry timer: {result.stderr.strip()[:300]}")
+
+    def cancel_forward_reconcile(self) -> None:
+        self.run_command(["systemctl", "stop", f"{FORWARD_RECONCILE_UNIT}.timer"], check=False, timeout=30)
+
+    def cutover_forward_only(self) -> bool:
+        return self.cutover is not None and self.journal is not None and self.journal.get("cutover_handoff_started") is True
+
+    def restore_cutover_transaction(self, *, abandon: bool = False) -> None:
+        """Before the handoff: stop the color, drop the unloaded listener
+        files, restore changed binaries, restart the coordinator only if it
+        was restarted. The legacy gateway never stopped. After the handoff:
+        refuse; --reconcile completes the cutover forward."""
+        if self.transaction is None or self.cutover is None:
+            raise UpdateError("cutover rollback transaction is unavailable")
+        if self.cutover_forward_only() and not abandon:
+            self.raise_critical_alert(CUTOVER_FORWARD_ALERT, reason="the cutover stopped after the legacy handoff")
+            self.schedule_forward_reconcile()
+            raise UpdateError(
+                "the cutover passed the legacy handoff and only completes forward: fix the cause, then run "
+                "malibu-station-update --reconcile (see the runbook's cutover recovery)"
+            )
+        tx = self.transaction
+        plan = self.cutover
+        self.validate_transaction(tx)
+        if self._database_snapshot_rows(tx):
+            raise UpdateError("a cutover transaction cannot carry a database rollback point")
+        self._journal_transition(
+            "rollback_in_progress",
+            rollback_in_progress=True,
+            rollback_armed=True,
+            success_persisted=False,
+        )
+        previous = RuntimeIdentity(**self._transaction_json(tx, "previous-runtime.json"))
+        noop: Callable[[], None] = lambda: None
+        self._rollback_step("quiescence", noop)
+        self._rollback_step("binaries", lambda: self._restore_changed_binaries(tx))
+        self._rollback_step("configurations", noop)
+        self._rollback_step("catalog", noop)
+        self._rollback_step("databases", noop)
+        self._rollback_step("success_state", lambda: self._restore_success_state_keeping_schema(tx))
+        self._rollback_step("backend_services", lambda: self._restore_cutover_services(plan, previous))
+        self._rollback_step("auxiliary_services", self.restore_auxiliary_services)
+        self._rollback_step("serving_validation", lambda: self._prove_rollback_serving(tx))
+        self._rollback_step("auxiliary_timers", self.restore_auxiliary_timers)
+        self._rollback_step("canary_timer", self._restore_canary_timer)
+        self.rollback_armed = False
+        self.live_mutation_started = False
+        self._journal_transition(
+            "rollback_complete",
+            rollback_armed=False,
+            rollback_in_progress=False,
+            live_mutation_started=False,
+            success_persisted=False,
+        )
+
+    def _restore_cutover_services(self, plan: CutoverPlan, previous: RuntimeIdentity) -> None:
+        journal = self.journal or {}
+        self.legacy_retirement_pending_path.unlink(missing_ok=True)
+        if self.remove_bluegreen_listener() or self.stable_listener_served_by_nginx():
+            # A reboot after the files were written lets nginx bind
+            # 127.0.0.1:9443 at boot (the gate held the legacy unit back);
+            # release it before the legacy gateway starts.
+            self._reload_nginx("after removing the loopback listener")
+        unit = self.gateway_color_unit(plan.color)
+        disable = self.run_command(["systemctl", "disable", unit], check=False, timeout=60)
+        if disable.returncode != 0:
+            raise UpdateError(f"could not disable the {plan.color} gateway color at boot")
+        if self.gateway_color_active(plan.color):
+            # It never served a buyer; graceful anyway.
+            stop = self.run_command(["systemctl", "stop", "--no-block", unit], check=False, timeout=30)
+            if stop.returncode != 0:
+                raise UpdateError(f"could not stop the {plan.color} gateway color")
+            self.audit("gateway_color_retired", "draining", color=plan.color, unit=unit, stage="cutover_rollback")
+        # Past the handoff blue served buyers: its draining closes go to
+        # the coordinator that admitted them, so it exits first.
+        self.wait_for(
+            f"the {plan.color} gateway color to exit",
+            420,
+            lambda: not self.gateway_color_active(plan.color),
+        )
+        # No color serves any more: the layout returns to legacy.
+        self.gateway_color_state_path.unlink(missing_ok=True)
+        coordinator_unit = "macprovider-coordinator.service"
+        coordinator_touched = plan.coordinator_restart and journal.get("zero_downtime_coordinator_touched") is True
+        if coordinator_touched or not self.service_active(coordinator_unit):
+            self.coordinator_stop_grace("cutover_rollback")
+            if self.service_active(coordinator_unit):
+                self.systemctl("stop", coordinator_unit)
+                self.assert_unit_quiescent(coordinator_unit)
+            self.systemctl("start", coordinator_unit)
+            self.wait_for(
+                "rolled-back coordinator health/version",
+                self.config.service_health_timeout_s,
+                lambda: self.local_coordinator_identity_ready(previous, False),
+            )
+        if not self.service_active(LEGACY_GATEWAY_UNIT):
+            # A reboot mid-cutover or an abandon: the transaction gate held
+            # it back. The color has exited (above): the legacy startup
+            # sweep is not owner-scoped.
+            self.wait_for(
+                f"127.0.0.1:{STABLE_GATEWAY_PORT} released by nginx",
+                30,
+                lambda: not self.stable_listener_bound(),
+            )
+            self.systemctl("start", LEGACY_GATEWAY_UNIT)
+        # Always: the handoff disables legacy at boot before it stops it, so a
+        # handoff that failed in between leaves it running but disabled.
+        enable = self.run_command(["systemctl", "enable", LEGACY_GATEWAY_UNIT], check=False, timeout=60)
+        if enable.returncode != 0:
+            raise UpdateError(f"could not re-enable {LEGACY_GATEWAY_UNIT}: {enable.stderr.strip()[:300]}")
+        self.bind_gateway_unit(LEGACY_GATEWAY_UNIT)
+        self.wait_for(
+            "legacy gateway health/version",
+            self.config.service_health_timeout_s,
+            lambda: self.stable_gateway_version() == previous.gateway_version,
+        )
+
+    def complete_cutover_forward(self) -> None:
+        """--reconcile after the handoff: finish serving from the color and
+        commit. Every step is idempotent; a failure keeps the journal."""
+        assert self.cutover is not None and self.journal is not None
+        plan = self.cutover
+        release = self.committed_release(self.journal.get("release"))
+        previous = SemVer.parse(str(self.journal.get("previous_version")))
+        if not self.installed_release().is_coherent_with(release):
+            raise UpdateError("the installed binaries are not the cutover release; see the runbook's cutover recovery")
+        if self.transaction is not None and _path_entry_exists(self.transaction / "database-structures.json"):
+            self.compatible_schema_change = True
+        color_unit = self.gateway_color_unit(plan.color)
+        if not self.service_active("macprovider-coordinator.service"):
+            self.systemctl("start", "macprovider-coordinator.service")
+        # is-active, not "running": at boot a gated color loops in
+        # auto-restart (refused without a permit) until started here.
+        if not self.service_active(self.gateway_color_unit(plan.color)):
+            self.start_gateway_color(release, plan.color)
+        self.enable_gateway_color_at_boot(plan.color)
+        if not _path_entry_exists(self.nginx_bluegreen_site) or self.published_gateway_color() != plan.color:
+            self.write_bluegreen_listener(plan.color)
+        # As in roll_cutover: a stop request must not strand the listener
+        # between the legacy stop and the nginx reload.
+        for signum in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM):
+            self._signals_ignored_until_commit.setdefault(signum, signal.signal(signum, signal.SIG_IGN))
+        try:
+            self.hand_off_stable_listener(release, plan)
+            # Past the handoff nothing can roll back: alert, never block.
+            self.verify_compatible_schema("reconcile", raise_on_violation=False)
+            self.finish_cutover_serving(release, plan)
+            self.persist_success(release, previous, self.live_database_schema_digests() if release.database_schema_fingerprint else None)
+            self.rollback_armed = False
+            self.live_mutation_started = False
+            self._journal_transition("complete", rollback_armed=False, live_mutation_started=False)
+            self.audit("rollout_completed", "success", candidate=release.tag, deploy_mode=DEPLOY_MODE_LEGACY_CUTOVER, reconciled=True)
+        finally:
+            self._restore_ignored_signals()
+        # reconcile() retires the legacy unit after clearing the journal (as
+        # apply does): the gate must not hold crash restarts for its drain.
+
+    def legacy_gateway_exited(self) -> bool:
+        return not self.gateway_unit_running(LEGACY_GATEWAY_UNIT)
+
+    def write_legacy_retired_marker(self, directory: Path) -> None:
+        """As the journal's owner, never by root inside a directory the
+        service user can write; no symlink is followed."""
+        code = (
+            "import datetime, os, sys\n"
+            "fd = os.open(sys.argv[1], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)\n"
+            "temp = '.retired.tmp'\n"
+            "try:\n    os.unlink(temp, dir_fd=fd)\nexcept FileNotFoundError:\n    pass\n"
+            "out = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd)\n"
+            "os.write(out, (datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ') + '\\n').encode())\n"
+            "os.fsync(out)\nos.close(out)\n"
+            f"os.rename(temp, {LEGACY_RETIRED_MARKER!r}, src_dir_fd=fd, dst_dir_fd=fd)\n"
+            "os.fsync(fd)\n"
+        )
+        result = self.run_command(
+            [
+                "setpriv",
+                f"--reuid={BACKEND_SERVICE_ACCOUNT}",
+                f"--regid={BACKEND_SERVICE_ACCOUNT}",
+                "--init-groups",
+                "--",
+                "python3",
+                "-I",
+                "-c",
+                code,
+                str(directory),
+            ],
+            check=False,
+            timeout=30,
+        )
+        if result.returncode != 0:
+            raise UpdateError(f"could not write the legacy retired marker: {result.stderr.strip()[:300]}")
+
+    def retire_legacy_gateway(self) -> None:
+        """After the cutover committed and the legacy gateway exited: mark
+        its journal retired (the color then adopts its leftovers), move its
+        unit file aside, and mask it. A no-op once done, or on a host that
+        never ran the legacy layout under this updater."""
+        unit_file = self.legacy_gateway_unit_file
+        if not self.bluegreen or not _path_entry_exists(self.gateway_color_state_path):
+            return
+        if not _path_entry_exists(self.legacy_retirement_pending_path):
+            return
+        retired_file = unit_file.with_name(unit_file.name + ".retired")
+        if not _path_entry_exists(unit_file) or not stat.S_ISREG(unit_file.lstat().st_mode):
+            if _path_entry_exists(retired_file) and not self.legacy_unit_masked():
+                # An earlier retirement moved the file but did not mask.
+                self._mask_legacy_gateway()
+            self.legacy_retirement_pending_path.unlink(missing_ok=True)
+            return
+        if not self.legacy_gateway_exited():
+            raise UpdateError(f"{LEGACY_GATEWAY_UNIT} is still draining; retire it after it exits")
+        journal_dir = self.config.gateway_legacy_journal_dir
+        try:
+            info = journal_dir.lstat()
+        except OSError as exc:
+            raise UpdateError(f"legacy settlement journal {journal_dir} is unreadable: {exc}") from exc
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != self.service_uid:
+            raise UpdateError(f"legacy settlement journal {journal_dir} is not a {BACKEND_SERVICE_ACCOUNT}-owned directory")
+        self.write_legacy_retired_marker(journal_dir)
+        os.replace(unit_file, retired_file)
+        self._mask_legacy_gateway()
+        self.legacy_retirement_pending_path.unlink(missing_ok=True)
+        self.audit("legacy_gateway_retired", "success", journal=str(journal_dir))
+
+    @property
+    def legacy_retirement_pending_path(self) -> Path:
+        return self.state_root / "legacy-gateway-retirement-pending"
+
+    def legacy_unit_masked(self) -> bool:
+        result = self.run_command(["systemctl", "is-enabled", LEGACY_GATEWAY_UNIT], check=False, timeout=10)
+        return result.stdout.strip() == "masked"
+
+    def _mask_legacy_gateway(self) -> None:
+        for argv in (["systemctl", "daemon-reload"], ["systemctl", "mask", LEGACY_GATEWAY_UNIT]):
+            result = self.run_command(argv, check=False, timeout=60)
+            if result.returncode != 0:
+                raise UpdateError(f"{' '.join(argv)} failed: {result.stderr.strip()[:300]}")
+
+    def retire_legacy_gateway_after_commit(self) -> None:
+        """Committed already: wait for the legacy drain (its stop timeout),
+        then retire it; a failure alerts and the next run's layout check
+        finishes it."""
+        try:
+            self.wait_for(f"{LEGACY_GATEWAY_UNIT} to exit", 420, self.legacy_gateway_exited)
+            self.retire_legacy_gateway()
+        except Exception as exc:
+            print(f"malibu-station-update: retiring the legacy gateway failed: {exc}", file=sys.stderr)
+            self.raise_critical_alert(GATEWAY_COLOR_CONVERGE_ALERT, color="legacy", reason=str(exc)[:500])
+
     def apply(self, release: Release, previous: SemVer) -> None:
         self.verify_runtime_only_buyer_canary_policy(release)
         self.require_pricing_runtime_floor(release)
         self.audit("rollout_started", "in_progress", candidate=release.tag, previous=str(previous))
         self._start_journal(release, previous)
+        committed = False
         try:
             self.verify_buyer_canary_rollout_posture()
-            self.zero_downtime = self.select_zero_downtime_plan(release)
-            plan = self.zero_downtime
-            if plan is None:
+            if self.cutover_requested:
+                self.select_cutover_plan(release)
+                # Before the first mutation (monitoring pause, job stops,
+                # install): a run killed from here on is reconciled.
+                self.schedule_forward_reconcile(required=True)
+                plan = None
+            else:
+                self.zero_downtime = self.select_zero_downtime_plan(release)
+                plan = self.zero_downtime
+            if self.cutover is not None:
+                self.capture_rollout_state(provider_restart=self.cutover.coordinator_restart)
+            elif plan is None:
                 self.capture_rollout_state()
             else:
                 self.capture_rollout_state(provider_restart=plan.coordinator_restart)
@@ -8886,13 +10358,13 @@ class Updater:
                 # Select, trust-check, and log the SQLite binary before traffic stops.
                 self.sqlite_binary()
             self.enter_deadman_maintenance()
-            if plan is None:
+            if plan is None and self.cutover is None:
                 self.stop_for_rollout()
                 self.audit("traffic_quiesced", "success", candidate=release.tag)
             else:
                 self.quiesce_for_zero_downtime()
             self.snapshot(release)
-            if plan is not None and self._database_snapshot_rows(self.transaction):
+            if (plan is not None or self.cutover is not None) and self._database_snapshot_rows(self.transaction):
                 raise UpdateError("a zero-downtime rollout cannot carry a database rollback point")
             self.audit("rollback_snapshot_created", "success", candidate=release.tag, transaction=str(self.transaction))
             self.rollback_armed = True
@@ -8902,7 +10374,11 @@ class Updater:
                 rollback_armed=True,
                 live_mutation_started=True,
             )
-            if plan is None:
+            if self.cutover is not None:
+                self.install_release(release, self.cutover)  # type: ignore[arg-type]
+                self.audit("release_pair_installed", "success", candidate=release.tag, deploy_mode=DEPLOY_MODE_LEGACY_CUTOVER)
+                self.roll_cutover(release, self.cutover)
+            elif plan is None:
                 self.install_release(release)
                 self.audit("release_pair_installed", "success", candidate=release.tag)
                 self.verify_rollout(release)
@@ -8917,8 +10393,12 @@ class Updater:
                 self.live_database_schema_digests() if release.database_schema_fingerprint is not None else None
             )
             self.persist_success(release, previous, database_schemas)
-            self.restore_deadman_monitoring()
+            # Persisted: nothing below may restore over the committed release.
+            # A failure from here keeps the journal (success_persisted), and
+            # --reconcile finishes the commit, monitoring included.
             self.rollback_armed = False
+            committed = True
+            self.restore_deadman_monitoring_after_commit()
             self.live_mutation_started = False
             self._journal_transition(
                 "complete",
@@ -8928,49 +10408,36 @@ class Updater:
             self.audit("rollout_completed", "success", candidate=release.tag, transaction=str(self.transaction))
             self._clear_journal()
             self.post_commit_pending = True
-        except Exception as exc:
-            rollback_error: Exception | None = None
-            rollback_attempted = self.rollback_armed
-            if rollback_attempted:
-                try:
-                    self.restore_transaction()
-                except Exception as restore_exc:
-                    rollback_error = restore_exc
-            elif self.previous_services:
-                try:
-                    if self.zero_downtime is not None:
-                        self.restore_zero_downtime_pre_mutation()
-                    else:
-                        self.restore_previous_services()
-                except Exception as restore_exc:
-                    rollback_error = restore_exc
-            deadman_error: Exception | None = None
-            if self.deadman_restore_required:
-                try:
-                    self.restore_deadman_monitoring()
-                except Exception as restore_exc:
-                    deadman_error = restore_exc
-            self.audit(
-                "rollout_failed",
-                "rolled_back"
-                if rollback_attempted and rollback_error is None and deadman_error is None
-                else "failed",
-                candidate=release.tag,
-                reason=str(exc),
-                rollback_error=str(rollback_error) if rollback_error else "",
-                deadman_error=str(deadman_error) if deadman_error else "",
-            )
-            if rollback_error or deadman_error:
-                details = []
-                if rollback_error:
-                    details.append(f"rollback also failed: {rollback_error}")
-                if deadman_error:
-                    details.append(f"dead-man restoration also failed: {deadman_error}")
-                raise UpdateError(f"rollout failed: {exc}; {'; '.join(details)}") from exc
-            self._clear_journal()
-            raise
-        if self.zero_downtime is not None:
-            self.retire_previous_gateway_color(self.zero_downtime)
+        except BaseException as exc:
+            if committed:
+                # A signal or a failed step after persist_success: the release
+                # is committed. With the journal still present --reconcile
+                # finishes the commit; once it is cleared the journal-less
+                # reconcile finishes a legacy retirement, and the next rollout
+                # converges a previous colour.
+                self._restore_ignored_signals()
+                raise
+            # Includes the KeyboardInterrupt a hangup, stop request, or Ctrl-C
+            # raises: roll back in process; a second one must not cut the
+            # rollback short.
+            for signum in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM):
+                with contextlib.suppress(Exception):
+                    self._signals_ignored_until_commit.setdefault(
+                        signum, signal.signal(signum, signal.SIG_IGN)
+                    )
+            try:
+                self._roll_back_failed_apply(release, exc)
+            finally:
+                self._restore_ignored_signals()
+        try:
+            if self.zero_downtime is not None:
+                self.retire_previous_gateway_color(self.zero_downtime)
+            if self.cutover is not None:
+                # Still under the cutover's ignored signals: a stop request
+                # does not interrupt the legacy retirement.
+                self.retire_legacy_gateway_after_commit()
+        finally:
+            self._restore_ignored_signals()
         if self.buyer_hold_until_commit:
             # Committed: nothing can restore over buyer rows any more. A crash
             # before this line leaves no journal; --reconcile then releases.
@@ -8979,6 +10446,49 @@ class Updater:
         # Committed. The rollback-point check and snapshot pruning run from
         # main() after the updater and config locks are released (#1793), so a
         # long quick_check never stalls config transactions.
+
+    def _roll_back_failed_apply(self, release: Release, exc: BaseException) -> None:
+        """apply() failed before its commit: restore, then re-raise."""
+        rollback_error: Exception | None = None
+        rollback_attempted = self.rollback_armed
+        if rollback_attempted:
+            try:
+                self.restore_transaction()
+            except Exception as restore_exc:
+                rollback_error = restore_exc
+        elif self.previous_services:
+            try:
+                if self.zero_downtime is not None or self.cutover is not None:
+                    self.restore_zero_downtime_pre_mutation()
+                else:
+                    self.restore_previous_services()
+            except Exception as restore_exc:
+                rollback_error = restore_exc
+        deadman_error: Exception | None = None
+        if self.deadman_restore_required:
+            try:
+                self.restore_deadman_monitoring()
+            except Exception as restore_exc:
+                deadman_error = restore_exc
+        self.audit(
+            "rollout_failed",
+            "rolled_back"
+            if rollback_attempted and rollback_error is None and deadman_error is None
+            else "failed",
+            candidate=release.tag,
+            reason=str(exc),
+            rollback_error=str(rollback_error) if rollback_error else "",
+            deadman_error=str(deadman_error) if deadman_error else "",
+        )
+        if rollback_error or deadman_error:
+            details = []
+            if rollback_error:
+                details.append(f"rollback also failed: {rollback_error}")
+            if deadman_error:
+                details.append(f"dead-man restoration also failed: {deadman_error}")
+            raise UpdateError(f"rollout failed: {exc}; {'; '.join(details)}") from exc
+        self._clear_journal()
+        raise exc
 
     def run_deferred_post_commit(self) -> None:
         """Run after_commit() once, after main() released its locks."""
@@ -9016,8 +10526,23 @@ class Updater:
                 self.audit("database_snapshot_pruned", "failed", reason=str(exc))
 
     def reconcile(self) -> bool:
+        with contextlib.suppress(Exception):
+            self.retry_deferred_deadman_restore()
         payload = self._load_journal()
         if payload is None:
+            # A cutover committed but its post-commit retirement was cut
+            # short (reboot, kill): finish it on every run, not only on the
+            # next rollout's layout check.
+            if os.environ.get(CUTOVER_RETRY_ENV) == "1":
+                # The cutover retry timer outlived its journal.
+                self.cancel_forward_reconcile()
+            if _path_entry_exists(self.legacy_retirement_pending_path):
+                try:
+                    if self.legacy_gateway_exited():
+                        self.retire_legacy_gateway()
+                except Exception as exc:
+                    with contextlib.suppress(Exception):
+                        self.raise_critical_alert(GATEWAY_COLOR_CONVERGE_ALERT, color="legacy", reason=str(exc)[:500])
             return False
         self.journal = payload
         self.reconciling = True
@@ -9064,10 +10589,8 @@ class Updater:
                 raise UpdateError("phase journal previous service set is invalid")
             self.previous_services = dict(previous_services)
             gateway_unit = payload.get("gateway_unit")
-            if gateway_unit is not None:
-                if not isinstance(gateway_unit, str):
-                    raise UpdateError("phase journal gateway unit is invalid")
-                self.bind_gateway_unit(gateway_unit)
+            if gateway_unit is not None and not isinstance(gateway_unit, str):
+                raise UpdateError("phase journal gateway unit is invalid")
             auxiliary_units = payload.get("previous_auxiliary_units", {})
             if not isinstance(auxiliary_units, dict):
                 raise UpdateError("phase journal auxiliary service state is invalid")
@@ -9190,8 +10713,18 @@ class Updater:
             deploy_mode = payload.get("deploy_mode", DEPLOY_MODE_FULL)
             if deploy_mode == DEPLOY_MODE_ZERO_DOWNTIME:
                 self.zero_downtime = ZeroDowntimePlan.from_journal(payload.get("zero_downtime"))
+            elif deploy_mode == DEPLOY_MODE_LEGACY_CUTOVER:
+                self.cutover = CutoverPlan.from_journal(payload.get("cutover"))
             elif deploy_mode != DEPLOY_MODE_FULL:
                 raise UpdateError("phase journal deploy mode is invalid")
+            compatible = payload.get("compatible_schema_change", False)
+            if type(compatible) is not bool:
+                raise UpdateError("phase journal compatible schema flag is invalid")
+            self.compatible_schema_change = compatible
+            if gateway_unit is not None:
+                self.bind_gateway_unit(gateway_unit)
+            elif self.cutover is not None:
+                self.bind_gateway_unit(LEGACY_GATEWAY_UNIT)
             held_identity = payload.get("held_gateway_identity")
             if held_identity is not None and (
                 not isinstance(held_identity, dict)
@@ -9200,24 +10733,47 @@ class Updater:
             ):
                 raise UpdateError("phase journal held gateway identity is invalid")
             self._journal_transition("reconciliation_started", boot_id=current_boot_id)
+            if self.abandon_cutover and (success_persisted or not self.cutover_forward_only()):
+                raise UpdateError(
+                    "--abandon-cutover applies only to a cutover stopped after its legacy handoff and before its commit"
+                )
             if success_persisted:
                 self.reconcile_committed_success(payload)
                 self.rollback_armed = False
                 self.live_mutation_started = False
                 if self.zero_downtime is not None:
                     self.retire_previous_gateway_color(self.zero_downtime)
+            elif self.cutover_forward_only() and (
+                self.abandon_cutover or (self.journal or {}).get("cutover_abandon_in_progress") is True
+            ):
+                # Operator emergency exit: the color cannot serve. Back to
+                # the legacy gateway on the restored binaries, started only
+                # after the color has exited (its sweep is not owner-scoped).
+                self.audit("cutover_abandon", "started")
+                # A crash mid-abandon resumes the abandon, never forward.
+                self._journal_transition("cutover_abandon_started", cutover_abandon_in_progress=True)
+                self.restore_cutover_transaction(abandon=True)
+                self.rollback_armed = False
+                self.audit("cutover_abandon", "success")
+            elif self.cutover_forward_only():
+                # Past the legacy handoff: never back to the legacy gateway.
+                self.complete_cutover_forward()
+                success_persisted = True
             elif self.rollback_armed or rollback_in_progress:
                 if self.transaction is None:
                     raise UpdateError("phase journal armed rollback without a transaction")
                 self.restore_transaction()
                 self.rollback_armed = False
             elif self.previous_services:
-                if self.zero_downtime is not None:
+                if self.zero_downtime is not None or self.cutover is not None:
                     self.restore_zero_downtime_pre_mutation()
                 else:
                     self.restore_previous_services()
             if self.deadman_restore_required:
-                self.restore_deadman_monitoring()
+                if success_persisted:
+                    self.restore_deadman_monitoring_after_commit()
+                else:
+                    self.restore_deadman_monitoring()
             self._journal_transition(
                 "reconciliation_complete",
                 rollback_armed=False,
@@ -9227,12 +10783,38 @@ class Updater:
             self._clear_journal()
             # Nothing restores over the live databases any more.
             self.release_buyer_hold_best_effort("reconcile")
+            if success_persisted and self.cutover is not None:
+                # Committed: wait out the legacy drain without the journal,
+                # so crash restarts of the color are not gated meanwhile.
+                self.retire_legacy_gateway_after_commit()
         except Exception as exc:
             with contextlib.suppress(Exception):
                 self.audit("rollout_reconciliation", "failed", reason=str(exc))
+            if self.cutover is not None:
+                # Forward completion, a rollback before the handoff (after a
+                # reboot nginx may hold 127.0.0.1:9443 for a stopped color)
+                # and an abandon all leave the port at risk: retry every
+                # two minutes until the journal clears.
+                with contextlib.suppress(Exception):
+                    self.schedule_forward_reconcile()
             raise
         finally:
             self.reconciling = False
+        # apply() may follow in this process: nothing of the recovered
+        # rollout carries over (an early apply refusal would otherwise
+        # "restore" the recovered rollout's services and gateway unit).
+        # The transaction stays: the deferred post-commit work verifies it.
+        self.cutover = None
+        self.zero_downtime = None
+        self.compatible_schema_change = False
+        self.pre_install_schema_structures = None
+        self.previous_services = {}
+        self.previous_auxiliary_units = {}
+        self.previous_versions = {}
+        self.canary_timer_was_active = False
+        self.canary_service_was_active = False
+        self._gateway_unit = None
+        self.rollback_armed = False
         if success_persisted:
             # A crash after the commit point skipped apply's post-commit work;
             # main() runs it after releasing the locks.
@@ -9284,7 +10866,8 @@ def coordinator_config_guard(
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description=__doc__)
+    # No abbreviations: __main__ recognises cutover runs by their full flags.
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--plan", action="store_true", help="verify and report the newest eligible release without changing Pearl")
     mode.add_argument("--apply", action="store_true", help="perform a guarded transactional rollout")
@@ -9292,6 +10875,16 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     mode.add_argument("--prove-current", action="store_true", help="prove the selected signed release is already serving from the single Tier-2 authority")
     mode.add_argument("--prove-hash-enforced", action="store_true", help="prove the selected signed release is serving three buyer cycles with hash enforcement active")
     parser.add_argument("--tag", help="select one exact vMAJOR.MINOR.PATCH release")
+    parser.add_argument(
+        "--cutover-bluegreen",
+        action="store_true",
+        help="with --plan or --apply: the one-time legacy -> blue/green gateway cutover (no buyer hold)",
+    )
+    parser.add_argument(
+        "--abandon-cutover",
+        action="store_true",
+        help="with --reconcile: emergency return to the legacy gateway from a cutover stopped after its handoff",
+    )
     parser.add_argument(
         "--snapshot",
         action="store_true",
@@ -9306,6 +10899,12 @@ def main(argv: list[str]) -> int:
     args = parse_args(argv)
     if args.snapshot and not args.apply:
         raise UpdateError("--snapshot is only valid with --apply")
+    if args.cutover_bluegreen and not (args.plan or args.apply):
+        raise UpdateError("--cutover-bluegreen is only valid with --plan or --apply")
+    if args.abandon_cutover and not args.reconcile:
+        raise UpdateError("--abandon-cutover is only valid with --reconcile")
+    if args.cutover_bluegreen and args.snapshot:
+        raise UpdateError("the blue/green cutover never takes a database snapshot")
     if (args.prove_current or args.prove_hash_enforced) and not args.tag:
         raise UpdateError("proof modes require --tag")
     testing = os.environ.get("MACPROVIDER_UPDATER_TESTING") == "1"
@@ -9377,7 +10976,10 @@ def main(argv: list[str]) -> int:
     )
     lock_uid = trusted_uid
     try:
-        return _run_locked(args, updater, testing, lock_uid)
+        code = _run_locked(args, updater, testing, lock_uid)
+        if updater.deadman_alert_undelivered:
+            raise UpdateError("dead-man monitoring restore deferred and its alert could not be queued")
+        return code
     finally:
         # #1793: the locks are released here; post-commit verification and
         # pruning never hold them.
@@ -9404,7 +11006,10 @@ def _run_locked(args: argparse.Namespace, updater: "Updater", testing: bool, loc
                 )
         if (args.prove_current or args.prove_hash_enforced) and updater._load_journal() is not None:
             raise UpdateError("proof modes refuse an active phase journal; run --reconcile first")
+        updater.abandon_cutover = bool(args.abandon_cutover)
         reconciled = updater.reconcile()
+        if args.abandon_cutover and not reconciled:
+            raise UpdateError("--abandon-cutover found no cutover journal")
         if args.reconcile:
             if not reconciled:
                 # No rollout journal: no restore is pending, so a hold an
@@ -9413,6 +11018,7 @@ def _run_locked(args: argparse.Namespace, updater: "Updater", testing: bool, loc
             return 0
         updater.validate_policy_inputs(args.config)
         updater.force_snapshot = bool(args.snapshot)
+        updater.cutover_requested = bool(args.cutover_bluegreen)
         try:
             release = updater.acquire_release(Path(temporary), args.source_dir, args.tag)
             release = updater.stage_candidate_validation(release, Path(temporary))
@@ -9491,11 +11097,15 @@ def _run_locked(args: argparse.Namespace, updater: "Updater", testing: bool, loc
             "database_snapshot": "forced" if updater.force_snapshot else "on_schema_change",
             "repository": PINNED_REPOSITORY,
         }
+        if updater.cutover_requested:
+            plan["deploy_mode"] = DEPLOY_MODE_LEGACY_CUTOVER
+            plan["cutover"] = updater.cutover_preflight(release)
+            plan["database_snapshot"] = "never"
         print(json.dumps(plan, sort_keys=True))
         updater.audit("release_plan", decision, **plan)
         if args.plan:
             return 0
-        if decision == "already_current":
+        if decision == "already_current" and not updater.cutover_requested:
             updater.skip_already_current_release(release, current)
             return 0
         # Fail closed on an untrusted or missing SQLite binary before the phase
@@ -9505,12 +11115,98 @@ def _run_locked(args: argparse.Namespace, updater: "Updater", testing: bool, loc
         return 0
 
 
+def arm_cutover_retry_timer(run: Callable[[list[str], int], subprocess.CompletedProcess[str]]) -> subprocess.CompletedProcess[str] | None:
+    """Arm the repeating cutover retry timer unless it is armed already
+    (None). Shared by the updater and the process entry point."""
+    if run(["systemctl", "is-active", "--quiet", f"{FORWARD_RECONCILE_UNIT}.timer"], 10).returncode == 0:
+        return None
+    # A failed earlier run would make the unit name collide.
+    run(["systemctl", "reset-failed", f"{FORWARD_RECONCILE_UNIT}.service"], 10)
+    return run(
+        [
+            "systemd-run",
+            f"--unit={FORWARD_RECONCILE_UNIT}",
+            "--on-active=120",
+            "--timer-property=OnUnitInactiveSec=120",
+            f"--setenv={CUTOVER_RETRY_ENV}=1",
+            f"--property=OnFailure=malibu-station-updater-alert@{FORWARD_RECONCILE_UNIT}.service",
+            "--property=UMask=0077",
+            "--setenv=PYTHONDONTWRITEBYTECODE=1",
+            "--description=Complete the blue/green cutover",
+            "/usr/local/sbin/malibu-station-update",
+            "--reconcile",
+        ],
+        30,
+    )
+
+
+def arm_cutover_retry_if_journaled(journal_path: Path = STATE_ROOT / "active-transaction.json") -> None:
+    """A run that failed before reconcile() parsed the journal (a refused
+    pricing transaction, a deploy lock, invalid recovery inputs) after a
+    reboot past the handoff: the transient timer did not survive the boot,
+    so arm it here whenever a cutover journal exists."""
+    if os.geteuid() != 0:
+        return
+    try:
+        info = journal_path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != 0:
+            return
+        payload = json.loads(journal_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if not isinstance(payload, dict) or payload.get("deploy_mode") != DEPLOY_MODE_LEGACY_CUTOVER:
+        return
+
+    def run(argv: list[str], timeout: int) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(argv, text=True, capture_output=True, timeout=timeout, check=False)
+
+    arm_cutover_retry_timer(run)
+
+
+def _raise_on_signal(signum: int, _frame: object) -> None:
+    # Cutover runs only: a hangup or stop request unwinds like Ctrl-C, so
+    # apply() rolls back in process and __main__ arms the cutover retry
+    # timer. roll_cutover ignores both from its handoff on. Other runs keep
+    # the default (a stop kills them; ExecStopPost or the boot reconcile
+    # resumes the journal), so a stop does not start an in-process rollback
+    # (one already running after a failure or Ctrl-C finishes first).
+    raise KeyboardInterrupt(f"signal {signum}")
+
+
+def _cutover_run(argv: list[str]) -> bool:
+    return (
+        "--cutover-bluegreen" in argv
+        or "--abandon-cutover" in argv
+        or os.environ.get(CUTOVER_RETRY_ENV) == "1"
+    )
+
+
 if __name__ == "__main__":
+    if _cutover_run(sys.argv[1:]):
+        for _signum in (signal.SIGHUP, signal.SIGTERM):
+            signal.signal(_signum, _raise_on_signal)
     try:
         raise SystemExit(main(sys.argv[1:]))
+    except UpdaterLockBusy as exc:
+        print(f"malibu-station-update: {exc}", file=sys.stderr)
+        # The cutover retry timer: the running invocation owns the work.
+        if os.environ.get(CUTOVER_RETRY_ENV) == "1":
+            raise SystemExit(0)
+        with contextlib.suppress(Exception):
+            arm_cutover_retry_if_journaled()
+        raise SystemExit(75)
     except (LockBusy, PricingTransactionRefused) as exc:
         print(f"malibu-station-update: {exc}", file=sys.stderr)
+        with contextlib.suppress(Exception):
+            arm_cutover_retry_if_journaled()
         raise SystemExit(75)
     except UpdateError as exc:
         print(f"malibu-station-update: {exc}", file=sys.stderr)
+        with contextlib.suppress(Exception):
+            arm_cutover_retry_if_journaled()
         raise SystemExit(1)
+    except BaseException:
+        # Including Ctrl-C/SIGTERM before the handoff ignores them.
+        with contextlib.suppress(Exception):
+            arm_cutover_retry_if_journaled()
+        raise

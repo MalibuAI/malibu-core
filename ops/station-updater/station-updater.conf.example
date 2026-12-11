@@ -28,14 +28,26 @@ PEARL_UPDATER_GATEWAY_DRAIN_TIMEOUT_S=90
 PEARL_UPDATER_GATEWAY_DRAIN_STEADY_S=5
 # legacy: one macprovider-gateway.service on 127.0.0.1:9443 (every rollout
 # stops it). bluegreen: macprovider-gateway@blue/@green behind the stable
-# nginx listener on 127.0.0.1:9443; a release whose schema is unchanged rolls
-# out with zero downtime (ops/runbooks/pearl-gateway-bluegreen.md). Switch only
-# after gateway-bluegreen-cutover.sh has run.
+# nginx listener on 127.0.0.1:9443; a release whose schema is unchanged, or
+# whose signed metadata proves its schema change backward compatible, rolls
+# out with no buyer hold (ops/runbooks/pearl-gateway-bluegreen.md). Set
+# bluegreen right before `malibu-station-update --apply --cutover-bluegreen`;
+# every other rollout refuses until that cutover has run.
 PEARL_UPDATER_GATEWAY_LAYOUT=legacy
 # Required with bluegreen (no defaults): loopback-only color listeners,
 # 127.0.0.1:PORT or [::1]:PORT, two different free ports 10000-65535.
 #PEARL_UPDATER_GATEWAY_BLUE_LISTEN=127.0.0.1:<blue-port>
 #PEARL_UPDATER_GATEWAY_GREEN_LISTEN=127.0.0.1:<green-port>
+# Blue/green colour rollouts only (the one-time cutover ignores it).
+# 1: a release whose signed database_schema_compatible_from lists the
+# installed release's schema fingerprint rolls out without a database
+# rollback point (the old binaries keep working on the migrated schema;
+# rollback keeps it). 0 (default): such releases take the full path (buyer
+# hold and snapshot). Set 1 only for a release whose attestation you
+# reviewed; there is no pre-mutation migration rehearsal yet.
+#PEARL_UPDATER_COMPATIBLE_SCHEMA_ZERO_DOWNTIME=0
+# The legacy gateway's settlement journal, retired after the cutover.
+#PEARL_UPDATER_GATEWAY_LEGACY_JOURNAL_DIR=/var/lib/macprovider/settlement-journal
 # Bounded wait for coordinator in-flight requests before a graceful
 # coordinator restart; never fails the rollout. 0-120.
 PEARL_UPDATER_COORDINATOR_STOP_GRACE_S=20

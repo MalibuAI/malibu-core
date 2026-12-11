@@ -679,6 +679,12 @@ class ProdComposeTest(unittest.TestCase):
         errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
         self.assertTrue(any("disable_http_challenge" in e for e in errs), errs)
 
+    def test_prod_rejects_none_or_missing_files(self) -> None:
+        _, prod_text, staging_doc, prod_phala, profile = self._load()
+        errs = ctc.check_prod(None, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
+        self.assertTrue(any("YAML mapping" in e for e in errs), errs)
+        self.assertEqual(ctc.main(["--prod-compose", "/nonexistent/docker-compose.prod.yaml"]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

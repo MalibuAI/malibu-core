@@ -1567,15 +1567,21 @@ CANONICAL_PROD_PHALA: dict[str, Any] = {
 
 
 def check_prod(
-    prod_compose: dict[str, Any],
+    prod_compose: dict[str, Any] | None,
     prod_compose_text: str,
-    staging_compose: dict[str, Any],
-    prod_phala: dict[str, Any],
+    staging_compose: dict[str, Any] | None,
+    prod_phala: dict[str, Any] | None,
     profile: bytes,
     require_pinned: bool = False,
 ) -> list[str]:
     """Validate deploy/tee/docker-compose.prod.yaml and deploy/tee/phala.prod.toml."""
     errors: list[str] = []
+    if not isinstance(prod_compose, dict):
+        return ["docker-compose.prod.yaml: must parse to a YAML mapping"]
+    if not isinstance(staging_compose, dict):
+        return ["docker-compose.staging.yaml: must parse to a YAML mapping"]
+    if not isinstance(prod_phala, dict):
+        return ["phala.prod.toml: must parse to a TOML table"]
     profile_sha = hashlib.sha256(profile).hexdigest()
     if "\r" in prod_compose_text:
         errors.append("docker-compose.prod.yaml: carriage return (\\r) is not allowed")
@@ -1595,10 +1601,13 @@ def check_prod(
     if require_pinned and pin_state != "pinned":
         errors.append("docker-compose.prod.yaml: x-malibu-pin-state must be 'pinned' (--require-pinned)")
 
-    services: dict[str, Any] = prod_compose.get("services") or {}
-    staging_services: dict[str, Any] = staging_compose.get("services") or {}
-    if set(services) != set(ALLOWED_KEYS):
-        errors.append(f"docker-compose.prod.yaml: services must be exactly {sorted(ALLOWED_KEYS)}, found {sorted(services)}")
+    services = prod_compose.get("services")
+    staging_services = staging_compose.get("services")
+    if not isinstance(services, dict) or set(services) != set(ALLOWED_KEYS):
+        errors.append(f"docker-compose.prod.yaml: services must be exactly {sorted(ALLOWED_KEYS)}")
+        return errors
+    if not isinstance(staging_services, dict) or set(staging_services) != set(ALLOWED_KEYS):
+        errors.append("docker-compose.staging.yaml: missing required services for prod image parity check")
         return errors
 
     errors += check_pin_values(prod_compose_text, services, pinned)
@@ -1609,6 +1618,8 @@ def check_prod(
     for name, svc in services.items():
         if svc.get("read_only") is not True:
             errors.append(f"docker-compose.prod.yaml: {name}: read_only must be true")
+        if svc.get("privileged"):
+            errors.append(f"docker-compose.prod.yaml: {name}: privileged must not be set")
         if svc.get("cap_drop") != ["ALL"]:
             errors.append(f"docker-compose.prod.yaml: {name}: cap_drop must be ['ALL']")
         cap_add = svc.get("cap_add")
@@ -1617,6 +1628,8 @@ def check_prod(
                 errors.append("docker-compose.prod.yaml: caddy: cap_add must be ['NET_BIND_SERVICE']")
         elif cap_add is not None:
             errors.append(f"docker-compose.prod.yaml: {name}: cap_add is only allowed on caddy")
+        if name != "caddy" and svc.get("ports") is not None:
+            errors.append(f"docker-compose.prod.yaml: {name}: only caddy may publish ports")
         if svc.get("ipc") != "private":
             errors.append(f"docker-compose.prod.yaml: {name}: ipc must be 'private'")
         if svc.get("logging") != {"driver": "none"}:
@@ -1627,13 +1640,24 @@ def check_prod(
 
     if services["caddy"].get("ports") != ["443:443"]:
         errors.append("docker-compose.prod.yaml: caddy: ports must be ['443:443']")
+    if services["gateway"].get("network_mode") != "service:netns":
+        errors.append("docker-compose.prod.yaml: gateway: network_mode must be 'service:netns'")
+    if services["tee-router"].get("network_mode") != "service:netns":
+        errors.append("docker-compose.prod.yaml: tee-router: network_mode must be 'service:netns'")
+    if services["config-init"].get("network_mode") != "none":
+        errors.append("docker-compose.prod.yaml: config-init: network_mode must be 'none'")
     db_vols = services["db-import"].get("volumes") or []
     if any("caddy-mtls" in str(v) or "dstack.sock" in str(v) for v in db_vols):
         errors.append("docker-compose.prod.yaml: db-import must never mount caddy-mtls or dstack.sock")
     if "caddy-data:/data" not in (services["caddy"].get("volumes") or []):
         errors.append("docker-compose.prod.yaml: caddy must mount caddy-data:/data for ACME cert persistence")
 
+    tr_vols = services["tee-router"].get("volumes") or []
+    if tr_vols != [{"type": "bind", "source": DSTACK_SOCKET, "target": DSTACK_SOCKET, "read_only": True}]:
+        errors.append("docker-compose.prod.yaml: tee-router must mount only /var/run/dstack.sock read-only")
     tr_env = _env(services["tee-router"])
+    if tr_env.get("TEE_ROUTER_BOUNDARY") != "tee":
+        errors.append("docker-compose.prod.yaml: tee-router TEE_ROUTER_BOUNDARY must be 'tee'")
     if tr_env.get("TEE_ROUTER_CONFINEMENT_HASH") != profile_sha:
         errors.append("docker-compose.prod.yaml: tee-router TEE_ROUTER_CONFINEMENT_HASH mismatch")
     if tr_env.get("TEE_ROUTER_REQUIRE_EHBP") != "true" or tr_env.get("TEE_ROUTER_STRICT_ZDR") != "true":
@@ -1658,11 +1682,16 @@ def check_prod(
         if required_cf not in cf_tmpl:
             errors.append(f"docker-compose.prod.yaml: caddyfile template missing {required_cf!r}")
     for required_gw in (
+        "bind_address: 172.30.250.3",
+        "port: 9443",
+        "- 172.30.250.2/32",
         "github_oauth_enabled: true",
         "client_id: env:GITHUB_OAUTH_CLIENT_ID",
         "client_secret: env:GITHUB_OAUTH_CLIENT_SECRET",
         "cache_key_secret: env:MALIBU_ROUTER_CACHE_SECRET",
         "require_settlement_trailers: true",
+        "monthly_budget_usd: @@CAPACITY_MONTHLY_BUDGET_USD@@",
+        "projected_cost_tier1_percent: @@CAPACITY_TIER1_PERCENT@@",
         "@@WHOLESALE_ACCOUNT_IDS_YAML@@",
         "@@CONCURRENCY_EXEMPT_IDS_YAML@@",
     ):
@@ -1716,7 +1745,9 @@ def main(argv: list[str] | None = None) -> int:
         require_pinned=args.require_pinned,
         readme=read_regular(args.readme).decode(),
     )
-    if args.prod_compose.exists() and args.prod_phala.exists():
+    if not args.prod_compose.exists() or not args.prod_phala.exists():
+        errors.append(f"missing prod deployment file(s): {args.prod_compose} / {args.prod_phala}")
+    else:
         prod_compose_text, prod_err = read_strict(args.prod_compose)
         prod_phala_text, prod_phala_err = read_strict(args.prod_phala)
         errors += prod_err + prod_phala_err

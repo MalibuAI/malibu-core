@@ -112,9 +112,9 @@ x-malibu-templates:
       all_public_api: false
 
     capacity:
-      monthly_budget_usd: 500
+      monthly_budget_usd: @@CAPACITY_MONTHLY_BUDGET_USD@@
       ready_provider_degraded_threshold: 1
-      projected_cost_tier1_percent: 80
+      projected_cost_tier1_percent: @@CAPACITY_TIER1_PERCENT@@
       tier_cooldown_seconds: 3600
 
     timeouts:
@@ -322,6 +322,7 @@ services:
         url_re='^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$$'
         domain_re='^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$$'
         idlist_re='^[A-Za-z0-9._-]+(,[A-Za-z0-9._-]+)*$$'
+        uint_re='^[0-9]{1,9}$$'
         b64_re='^[A-Za-z0-9+/=]+$$'
         fail() { echo "config-init: $$1" >&2; exit 1; }
         check() {
@@ -346,6 +347,8 @@ services:
         check TLS_DOMAIN "$${TLS_DOMAIN:-}" "$$domain_re"
         check GATEWAY_WHOLESALE_ACCOUNT_IDS "$${GATEWAY_WHOLESALE_ACCOUNT_IDS:-}" "$$idlist_re"
         check GATEWAY_CONCURRENCY_EXEMPT_IDS "$${GATEWAY_CONCURRENCY_EXEMPT_IDS:-}" "$$idlist_re"
+        check CAPACITY_MONTHLY_BUDGET_USD "$${CAPACITY_MONTHLY_BUDGET_USD:-}" "$$uint_re"
+        check CAPACITY_TIER1_PERCENT "$${CAPACITY_TIER1_PERCENT:-}" "$$uint_re"
         check ROUTER_BACKEND_MODELS_YAML_B64 "$${ROUTER_BACKEND_MODELS_YAML_B64:-}" "$$b64_re"
         check COORDINATOR_CLIENT_CERT_PEM "$${COORDINATOR_CLIENT_CERT_PEM:-}" "$$b64_re"
         check COORDINATOR_CLIENT_KEY_PEM "$${COORDINATOR_CLIENT_KEY_PEM:-}" "$$b64_re"
@@ -355,11 +358,14 @@ services:
         render_id_list "          " "$$GATEWAY_CONCURRENCY_EXEMPT_IDS" > /tmp/exempt.yaml
         printf '%s' "$$ROUTER_BACKEND_MODELS_YAML_B64" | base64 -d > /tmp/models.yaml
         if grep -q '@@' /tmp/models.yaml; then fail "placeholder token in models fragment"; fi
+        if grep -Eq '^[^ ]' /tmp/models.yaml; then fail "models fragment must be indented under router_backend"; fi
         printf '%s\n' "$$GATEWAY_YAML_TEMPLATE" | sed \
           -e "s|@@GATEWAY_PUBLIC_BASE_URL@@|$$GATEWAY_PUBLIC_BASE_URL|g" \
           -e "s|@@COORDINATOR_BUYER_URL@@|$$COORDINATOR_BUYER_URL|g" \
           -e "s|@@COORDINATOR_OPERATOR_URL@@|$$COORDINATOR_OPERATOR_URL|g" \
           -e "s|@@ROUTER_BACKEND_BASE_URL@@|$$ROUTER_BACKEND_BASE_URL|g" \
+          -e "s|@@CAPACITY_MONTHLY_BUDGET_USD@@|$$CAPACITY_MONTHLY_BUDGET_USD|g" \
+          -e "s|@@CAPACITY_TIER1_PERCENT@@|$$CAPACITY_TIER1_PERCENT|g" \
           -e "/^@@WHOLESALE_ACCOUNT_IDS_YAML@@$$/{r /tmp/wholesale.yaml" -e "d;}" \
           -e "/^@@CONCURRENCY_EXEMPT_IDS_YAML@@$$/{r /tmp/exempt.yaml" -e "d;}" \
           > "$$out/.gateway.yaml.tmp"
@@ -392,6 +398,8 @@ services:
       TLS_DOMAIN: ${TLS_DOMAIN:?required}
       GATEWAY_WHOLESALE_ACCOUNT_IDS: ${GATEWAY_WHOLESALE_ACCOUNT_IDS:?required}
       GATEWAY_CONCURRENCY_EXEMPT_IDS: ${GATEWAY_CONCURRENCY_EXEMPT_IDS:?required}
+      CAPACITY_MONTHLY_BUDGET_USD: ${CAPACITY_MONTHLY_BUDGET_USD:?required}
+      CAPACITY_TIER1_PERCENT: ${CAPACITY_TIER1_PERCENT:?required}
       ROUTER_BACKEND_MODELS_YAML_B64: ${ROUTER_BACKEND_MODELS_YAML_B64:?required}
       COORDINATOR_CLIENT_CERT_PEM: ${COORDINATOR_CLIENT_CERT_PEM:?required}
       COORDINATOR_CLIENT_KEY_PEM: ${COORDINATOR_CLIENT_KEY_PEM:?required}

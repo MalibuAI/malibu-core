@@ -691,9 +691,13 @@ class ProvenanceTest(unittest.TestCase):
             "secure_time": True,
             "key_provider_id": kp_pin,
         }
-        errs, info = vac.verify(json.dumps(doc).encode("utf-8"), vac.DEPLOY_DIR, target="prod")
+        raw = json.dumps(doc).encode("utf-8")
+        errs, info = vac.verify(raw, vac.DEPLOY_DIR, target="prod")
         self.assertEqual(errs, [])
         self.assertEqual(info["key_provider_id"], kp_pin)
+        # Cross-target mismatch must fail closed.
+        staging_errs, _ = vac.verify(raw, vac.DEPLOY_DIR, target="staging")
+        self.assertNotEqual(staging_errs, [])
 
 
 if __name__ == "__main__":

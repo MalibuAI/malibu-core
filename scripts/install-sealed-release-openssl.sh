@@ -180,6 +180,10 @@ case "$install_mode" in
     fi
     # Remove any pre-existing openssl.cnf.dist so make install must regenerate
     # it freshly from the verified source tarball.
+    if [ -L /usr/local/etc/openssl@3 ] || [ -L /usr/local/etc/openssl@3/openssl.cnf.dist ]; then
+      echo "reviewed OpenSSL config path must not be a symlink" >&2
+      exit 2
+    fi
     rm -f /usr/local/etc/openssl@3/openssl.cnf.dist
     if env "${brew_env[@]}" brew list --versions openssl@3 >/dev/null 2>&1; then
       env "${brew_env[@]}" brew reinstall --build-from-source openssl@3 >&2

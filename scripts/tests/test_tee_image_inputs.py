@@ -185,7 +185,17 @@ class CompareTest(unittest.TestCase):
         block = ii.pin_block(*values)
         for line in block.splitlines()[1:]:
             self.assertIn(line + "\n", compose)
-        self.assertIn(f"    # image-source-commit: {values[0]}\n    # image-inputs-id: {values[1]}\n    image: ghcr.io/malibuai/malibu-core-gateway@", compose)
+        self.assertIn(f"    # image-source-commit: {values[0]}\n    # image-inputs-id: {values[1]}\n    image: &gateway_image ghcr.io/malibuai/malibu-core-gateway@", compose)
+        # db-import runs the same image through the alias, so there is one gateway pin.
+        self.assertEqual(len(pins["gateway"]), 1)
+        self.assertIn("    image: *gateway_image\n", compose)
+
+    def test_read_pins_accepts_the_unanchored_gateway_line(self) -> None:
+        # Compose files of earlier reviewed commits carry no `&gateway_image` anchor.
+        old = pinned_compose().replace("image: &gateway_image ghcr.io", "image: ghcr.io")
+        self.assertNotEqual(old, pinned_compose())
+        self.assertEqual(ii.read_pins(old)["gateway"], [GATEWAY])
+        self.assertEqual(ii.compare(old, *self.VALUES), [])
 
 
 FAKE_BUILD = """#!/usr/bin/env bash

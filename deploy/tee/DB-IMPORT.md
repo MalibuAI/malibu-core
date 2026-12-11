@@ -13,11 +13,12 @@ It uses three modes of the gateway binary:
 | `gateway -export-db <src.db> -export-out <file> [-export-tmp <dir>]` | operator, next to production | Takes a consistent online snapshot of `<src.db>` (never writes its pages), encrypts it under a fresh random key, writes `<file>`, and prints `DB_IMPORT_KEY` and `DB_IMPORT_SHA256`. |
 | `gateway -config <gateway.yaml> -import-db` | CVM, one-shot, before the gateway, on every boot | Imports when configured and the volume is empty; on every boot re-emits the import event for an imported database. |
 
-The compose change that adds the one-shot `db-import` service (no gateway
-secrets, only the three `DB_IMPORT_*` values and the literal socket path;
-the gateway depends on it with `service_completed_successfully`) ships
-separately, together with the image repin. Until it lands, the pinned image
-and compose do not run these steps. `-import-db` reads only
+`docker-compose.staging.yaml` runs `-import-db` as the one-shot service
+`db-import` on every boot, on the same pinned gateway image. It gets no
+gateway secrets, only the three optional `DB_IMPORT_*` values and the
+literal socket path, and the gateway depends on it with
+`service_completed_successfully`. A normal deploy leaves the three values
+empty. `-import-db` reads only
 `storage.db_path` (and `storage.driver`, which must be `sqlite`) from the
 config and resolves none of its `env:` secrets, which is why `db-import`
 needs no gateway secrets.
@@ -232,8 +233,12 @@ would let a verifier mistake it for a fresh one. Recovery:
 
 ## Per-boot proof
 
-The proof is in this binary; it takes effect once the `db-import` wiring
-above is deployed. dstack keeps `/var/lib/docker` on the data disk. After
+The proof check is unconditional in the gateway binary: it refuses any
+database that carries the import record until `db-import` has written the
+proof for the current boot. It never affects a database without the record.
+Because the compose wiring and the image that contains this check ship
+together, an imported database is never booted without the import step.
+dstack keeps `/var/lib/docker` on the data disk. After
 an unclean shutdown (a crash or a power loss), dockerd restarts the gateway
 itself
 (`restart: unless-stopped`) before compose runs `db-import`, so the
@@ -273,9 +278,11 @@ one-shot `db-import` container again. The Compose reference says `up`
 "Builds, (re)creates, starts, and attaches to containers for a service"
 (docs.docker.com/reference/cli/docker/compose/up), but does not spell out
 the case of an existing exited container with unchanged configuration.
-Verify it on the CVM after the wiring lands (the gateway exits with code 4
+It must be verified on the CVM, with a synthetic imported database, before
+any real import. On an imported database the gateway exits with code 4
 until `db-import` has run on the current boot, so a wrong assumption shows
-as a gateway that never starts, not as an unmeasured one).
+as a gateway that never starts, not as an unmeasured one. A database
+without the import record is not affected either way.
 
 Recovery when the gateway keeps exiting with code 4: check the CVM's
 container status for `db-import`. If it has not run on this boot, run the

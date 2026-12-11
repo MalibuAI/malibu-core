@@ -37,7 +37,8 @@ It reports a match only if all of these hold, in this order:
    * strict JSON: UTF-8, no duplicate keys at any level, no raw CR;
    * key set: every key known, the keys this deployment sets present;
    * docker_compose_file / pre_launch_script equal the repo files byte for
-     byte; allowed_envs equals the compose file's `${NAME:?...}` names;
+     byte; allowed_envs equals the compose file's `${NAME:?...}` names plus
+     its `${NAME:-}` names, which may only be OPTIONAL_ENVS;
      port_policy equals phala.toml, with exact JSON types;
    * every launch setting pinned (PINNED, PINNED_IF_PRESENT, OPTIONAL_ONE_OF,
      requirements) and the forbidden keys absent or empty;
@@ -156,8 +157,24 @@ def _one_of(value: Any, allowed: list[Any]) -> bool:
     return any(_same(value, a) for a in allowed)
 
 
+# The only `${NAME:-}` references (empty default) the compose file may hold:
+# the optional one-time gateway.db import of the db-import service
+# (deploy/tee/DB-IMPORT.md). Every other reference is `${NAME:?...}`.
+OPTIONAL_ENVS = frozenset({"DB_IMPORT_URL", "DB_IMPORT_KEY", "DB_IMPORT_SHA256"})
+REQUIRED_ENV_REF_RE = re.compile(r"\$\{([A-Z][A-Z0-9_]*):\?")
+# `$${...}` is an escaped dollar (the config-init script), not a reference.
+OPTIONAL_ENV_REF_RE = re.compile(r"(?<!\$)\$\{([A-Z][A-Z0-9_]*):-\}")
+
+
+def optional_env_refs(compose_text: str) -> set[str]:
+    return set(OPTIONAL_ENV_REF_RE.findall(compose_text))
+
+
 def expected_allowed_envs(compose_text: str) -> set[str]:
-    return set(re.findall(r"\$\{([A-Z][A-Z0-9_]*):\?", compose_text))
+    """The `${NAME:?...}` names plus the `${NAME:-}` names that are OPTIONAL_ENVS
+    (verify() refuses a compose file with any other `${NAME:-}`)."""
+    required = set(REQUIRED_ENV_REF_RE.findall(compose_text))
+    return required | (optional_env_refs(compose_text) & OPTIONAL_ENVS)
 
 
 def _ports(policy: Any) -> Any:
@@ -224,6 +241,9 @@ def verify(raw: bytes, deploy_dir: Path = DEPLOY_DIR) -> tuple[list[str], dict[s
             errors.append(f"{key} contains a character other than printable ASCII and newline")
     envs = doc.get("allowed_envs")
     want_envs = expected_allowed_envs(compose_text)
+    stray = optional_env_refs(compose_text) - OPTIONAL_ENVS
+    if stray:
+        errors.append(f"docker-compose.staging.yaml: `${{NAME:-}}` is only allowed for {sorted(OPTIONAL_ENVS)}, found {sorted(stray)}")
     if (
         type(envs) is not list
         or any(type(e) is not str for e in envs)

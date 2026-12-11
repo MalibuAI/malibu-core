@@ -409,7 +409,7 @@ type QuotasConfig struct {
 	// 0 disables the free-tier concurrency cap.
 	FreeAccountConcurrency int  `yaml:"free_account_concurrency"`
 	ReaperIntervalHours    uint `yaml:"reaper_interval_hours"`
-	ReservationMaxAgeHours            uint `yaml:"reservation_max_age_hours"`
+	ReservationMaxAgeHours uint `yaml:"reservation_max_age_hours"`
 	// StaleSettlementHoldGraceHours is how long past its expiry a SPEC-022
 	// settlement hold in operator review for coordinator_finality_not_found
 	// stays active before the reaper re-checks it with the coordinator and,

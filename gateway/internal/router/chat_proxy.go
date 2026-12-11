@@ -656,7 +656,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "token_limit_overflow", "Requested token reservation overflows")
 		return
 	}
-	concurrencyLimit := s.concurrencyLimitForAccountModel(subject.AccountID, model)
+	concurrencyLimit := s.concurrencyLimitForModel(subject.AccountID, model)
 	concurrencyErrCode := "account_concurrency_exceeded"
 	concurrencyErrMsg := "Account concurrency limit exceeded"
 	if authn.Demo {

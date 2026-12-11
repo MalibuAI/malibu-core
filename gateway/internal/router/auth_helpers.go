@@ -326,7 +326,10 @@ func (s *Server) hasSpendableFunding(accountID string) bool {
 		// in the coordinator without having called /v1/balance yet. Probe in
 		// the background so admission stays fail-closed and non-blocking, and
 		// lift the bound automatically once the coordinator confirms balance > 0.
-		if prepaid, pErr := store.AllowanceDayActive(ctx, accountID, prepaidMarker); pErr == nil && prepaid {
+		prepaidCtx, prepaidCancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+		prepaid, pErr := store.AllowanceDayActive(prepaidCtx, accountID, prepaidMarker)
+		prepaidCancel()
+		if pErr == nil && prepaid {
 			s.maybeProbeAccountFundingAsync(accountID)
 		}
 	}
@@ -425,10 +428,10 @@ func (s *Server) chatStartRateForAccount(accountID string) int {
 }
 
 func (s *Server) concurrencyLimitForAccount(accountID string) int {
-	return s.concurrencyLimitForAccountModel(accountID, "")
+	return s.concurrencyLimitForModel(accountID, "")
 }
 
-func (s *Server) concurrencyLimitForAccountModel(accountID, model string) int {
+func (s *Server) concurrencyLimitForModel(accountID, model string) int {
 	if s.isWholesaleAccount(accountID) && s.cfg.Quotas.WholesaleAccountConcurrency > 0 {
 		return s.cfg.Quotas.WholesaleAccountConcurrency
 	}

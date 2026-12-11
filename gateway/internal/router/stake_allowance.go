@@ -203,7 +203,10 @@ func (s *Server) noteAllowanceResponse(r *http.Request, subject *usageSubject, r
 	if subject.AllowanceRequired && funding != allowanceFundingAllowance {
 		s.noteAllowanceDay(subject.AccountID, day, false)
 		if resp.StatusCode/100 == 2 {
-			// Served unfunded: this coordinator knows no SPEC-052 balance.
+			// Only reached when subject.AllowanceRequired is true (free daily
+			// quota was already exhausted and the gateway sent an allowance-only
+			// request) AND the coordinator did not mark allowance funding, i.e.
+			// the coordinator served it unfunded with no SPEC-052 balance.
 			s.noteAllowanceDay(subject.AccountID, prepaidMarker, false)
 			s.noteAccountFunding(subject.AccountID, false)
 		} else if resp.StatusCode == http.StatusPaymentRequired && subject.AccountID != "" {

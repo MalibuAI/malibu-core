@@ -624,6 +624,7 @@ func TestSwarmParallelSeatsStayWithinAccountLimits(t *testing.T) {
 	h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(cfg *config.Config) {
 		cfg.Coordinator.BuyerURL = "http://coordinator.test"
 		cfg.Quotas.AccountConcurrency = 4
+		cfg.Quotas.FreeAccountConcurrency = 0
 		cfg.Quotas.AccountDailyTokens = 100000
 		cfg.Limits.MaxTokensPerRequest = 32768
 	}, WithHTTPClient(client))

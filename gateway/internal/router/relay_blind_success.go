@@ -304,7 +304,7 @@ func (s *Server) dispatchRelayBlindChat(w http.ResponseWriter, r *http.Request, 
 		session = sessionAuth.Session.SessionID
 	}
 	w.Header().Set("X-MacProvider-Relay-Blind-Retry-Action", "new_reservation_and_envelope")
-	accountLimit := s.concurrencyLimitForAccountModel(account, env.Model)
+	accountLimit := s.concurrencyLimitForModel(account, env.Model)
 	releaseModelSlot, slotErr := s.acquireModelSlot(r.Context(), env.Model, account, accountLimit)
 	if slotErr != nil {
 		if errors.Is(slotErr, errAccountConcurrency) {

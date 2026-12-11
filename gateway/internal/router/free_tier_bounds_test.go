@@ -257,8 +257,8 @@ func TestFreeTierBoundsPolicyMatrix(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := srv.concurrencyLimitForAccountModel(tc.accountID, tc.model); got != tc.wantConc {
-				t.Fatalf("concurrencyLimitForAccountModel(%q, %q)=%d want %d", tc.accountID, tc.model, got, tc.wantConc)
+			if got := srv.concurrencyLimitForModel(tc.accountID, tc.model); got != tc.wantConc {
+				t.Fatalf("concurrencyLimitForModel(%q, %q)=%d want %d", tc.accountID, tc.model, got, tc.wantConc)
 			}
 			if got := srv.effectiveStreamCeilingForAccount(tc.accountID, tc.model, 32768, 0, false); got != tc.wantCeiling {
 				t.Fatalf("effectiveStreamCeilingForAccount(%q, %q)=%s want %s", tc.accountID, tc.model, got, tc.wantCeiling)
@@ -268,7 +268,7 @@ func TestFreeTierBoundsPolicyMatrix(t *testing.T) {
 
 	// Emptying a funded account restores both free-tier bounds.
 	srv.noteAccountFunding("acct_funded_regular", false)
-	if got := srv.concurrencyLimitForAccountModel("acct_funded_regular", glm); got != 2 {
+	if got := srv.concurrencyLimitForModel("acct_funded_regular", glm); got != 2 {
 		t.Fatalf("emptied account concurrency=%d want 2", got)
 	}
 	if got := srv.effectiveStreamCeilingForAccount("acct_funded_regular", glm, 32768, 0, false); got != 180*time.Second {
@@ -280,7 +280,7 @@ func TestFreeTierBoundsPolicyMatrix(t *testing.T) {
 	disabledCfg.Quotas.FreeAccountConcurrency = 0
 	disabledCfg.Timeouts.FreeStreamMaxSeconds = 0
 	disabledSrv := New(disabledCfg, store, nil)
-	if got := disabledSrv.concurrencyLimitForAccountModel("acct_free_user", glm); got != 1000 {
+	if got := disabledSrv.concurrencyLimitForModel("acct_free_user", glm); got != 1000 {
 		t.Fatalf("disabled free concurrency=%d want 1000", got)
 	}
 	if got := disabledSrv.effectiveStreamCeilingForAccount("acct_free_user", glm, 32768, 0, false); got != fullCeiling {

@@ -2228,7 +2228,7 @@ func (s *Server) dispatchRoutedChat(
 		return true
 	}
 
-	release, slotCode, acquired := s.routerBackend.acquireSlots(modelCfg.ID, subject.AccountID, s.concurrencyLimitForAccountModel(subject.AccountID, modelCfg.ID))
+	release, slotCode, acquired := s.routerBackend.acquireSlots(modelCfg.ID, subject.AccountID, s.concurrencyLimitForModel(subject.AccountID, modelCfg.ID))
 	if !acquired {
 		if spillover {
 			return false
@@ -2478,11 +2478,17 @@ func (s *Server) dispatchRoutedChat(
 	httpClient := s.routerBackend.nonStreamClient
 	if chat.Stream {
 		httpClient = s.routerBackend.client
-		ceiling := s.effectiveStreamCeilingForAccount(subject.AccountID, modelCfg.ID, effectiveMaxTokens, promptBound, chat.hasStructuredOutput())
+		if ceiling := s.effectiveStreamCeiling(effectiveMaxTokens, promptBound, chat.hasStructuredOutput()); ceiling > upBudget {
+			upBudget = ceiling
+		}
+		// Enforce timeouts.free_stream_max_seconds for free-tier accounts so
+		// runaway free streams terminate cleanly instead of inheriting the
+		// longer paid upstream budget.
 		if s.cfg.Timeouts.FreeStreamMaxSeconds > 0 && s.isFreeAccountBoundedForModel(subject.AccountID, modelCfg.ID) {
-			upBudget = ceiling
-		} else if ceiling > upBudget {
-			upBudget = ceiling
+			freeMax := time.Duration(s.cfg.Timeouts.FreeStreamMaxSeconds) * time.Second
+			if upBudget > freeMax {
+				upBudget = freeMax
+			}
 		}
 	} else if nonStream := s.cfg.NonStreamRequestTimeout(); nonStream > upBudget {
 		upBudget = nonStream

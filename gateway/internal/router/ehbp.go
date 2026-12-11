@@ -484,7 +484,7 @@ func (s *Server) handleEHBPTEERequest(
 		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "routed_backend_unavailable", "Routed backend temporarily unavailable")
 		return
 	}
-	release, slotCode, acquired := s.routerBackend.acquireSlots(modelCfg.ID, subject.AccountID, s.concurrencyLimitForAccountModel(subject.AccountID, modelCfg.ID))
+	release, slotCode, acquired := s.routerBackend.acquireSlots(modelCfg.ID, subject.AccountID, s.concurrencyLimitForModel(subject.AccountID, modelCfg.ID))
 	if !acquired {
 		demand.markGatewayFailure(http.StatusTooManyRequests, slotCode)
 		writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", slotCode, "Routed backend concurrency limit reached")
@@ -582,11 +582,17 @@ func (s *Server) handleEHBPTEERequest(
 		upBudget = timeout
 	}
 	if streamHint {
-		ceiling := s.effectiveStreamCeilingForAccount(subject.AccountID, modelCfg.ID, effectiveMaxTokens, promptBound, false)
+		if ceiling := s.effectiveStreamCeiling(effectiveMaxTokens, promptBound, false); ceiling > upBudget {
+			upBudget = ceiling
+		}
+		// Enforce timeouts.free_stream_max_seconds for free-tier accounts so
+		// runaway free streams terminate cleanly instead of inheriting the
+		// longer paid upstream budget.
 		if s.cfg.Timeouts.FreeStreamMaxSeconds > 0 && s.isFreeAccountBoundedForModel(subject.AccountID, modelCfg.ID) {
-			upBudget = ceiling
-		} else if ceiling > upBudget {
-			upBudget = ceiling
+			freeMax := time.Duration(s.cfg.Timeouts.FreeStreamMaxSeconds) * time.Second
+			if upBudget > freeMax {
+				upBudget = freeMax
+			}
 		}
 	}
 	upCtx, upCancel := context.WithTimeout(r.Context(), upBudget)
@@ -772,7 +778,7 @@ func (s *Server) handleEHBPCoordinatorRequest(
 	// can never settle past the wallet/allowance reservation.
 	promptUpperBound := max(int64(len(encBody)/2), 512)
 	reservationTokens := promptUpperBound + maxTokens
-	concurrencyLimit := s.concurrencyLimitForAccountModel(subject.AccountID, model)
+	concurrencyLimit := s.concurrencyLimitForModel(subject.AccountID, model)
 	if authn.Demo {
 		concurrencyLimit = s.cfg.Quotas.DemoConcurrency
 	}

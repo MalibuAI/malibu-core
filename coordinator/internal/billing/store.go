@@ -773,6 +773,9 @@ CREATE INDEX IF NOT EXISTS idx_lqr_request_latest ON ledger_quarantine_resolutio
 	if err := s.dropRedundantEvidenceIndexes(ctx); err != nil {
 		return err
 	}
+	if err := s.ensureSiblingEvidenceIndexes(ctx); err != nil {
+		return err
+	}
 	return s.validateRequestLog(ctx)
 }
 
@@ -1939,6 +1942,29 @@ var redundantEvidenceIndexes = []string{
 	"idx_srv_request",
 	"idx_srs_digest",
 	"idx_sao_output_hash",
+}
+
+// siblingEvidenceIndexes serve the scope-independent evidence checks that
+// decide whether a 429/503 sibling attempt may leave an external request's
+// finality aggregate (rejectionOnlySiblingWithoutEvidence). The other
+// evidence tables already have a request_id-leading index.
+var siblingEvidenceIndexes = []string{
+	`CREATE INDEX IF NOT EXISTS idx_sao_request_id ON settlement_attempt_outputs(request_id)`,
+	`CREATE INDEX IF NOT EXISTS idx_saoj_request_id ON settlement_attempt_output_journal(request_id)`,
+	`CREATE INDEX IF NOT EXISTS idx_srv_request_id ON settlement_receipt_verdicts(request_id)`,
+	`CREATE INDEX IF NOT EXISTS idx_seaf_request_id ON settlement_evidence_archived_finality(request_id)`,
+	`CREATE INDEX IF NOT EXISTS idx_prepaid_holds_request_id ON prepaid_holds(request_id)`,
+	`CREATE INDEX IF NOT EXISTS idx_pch_request_id ON promo_credit_holds(request_id)`,
+	`CREATE INDEX IF NOT EXISTS idx_allowance_reservations_request_id ON allowance_reservations(request_id)`,
+}
+
+func (s *Store) ensureSiblingEvidenceIndexes(ctx context.Context) error {
+	for _, ddl := range siblingEvidenceIndexes {
+		if _, err := s.db.ExecContext(ctx, ddl); err != nil {
+			return fmt.Errorf("create sibling evidence index: %w", err)
+		}
+	}
+	return nil
 }
 
 // dropRedundantEvidenceIndexes drops the R-15.10 indexes where an earlier

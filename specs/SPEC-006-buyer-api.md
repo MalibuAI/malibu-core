@@ -1,7 +1,9 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.110 (2026-12-12, Request inspector)
+**Version:** 0.9.111 (2026-12-12, Anthropic /v1/messages parity & streaming reliability)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.33, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.111 (2026-12-12, Related: MalibuAI/malibu-core#155):** Amend §5.4a and SPEC-006-R026 for full Anthropic `/v1/messages` parity and streaming reliability for coding agents (Claude Code) across Claude and non-Claude routed models: (1) `cache_control` markers (`{"type":"ephemeral","ttl"?: "5m"|"1h"}`) on `system`, `tools`, and `messages` blocks are validated, preserved on routed Anthropic Claude upstreams, and cleanly stripped without dropping text on OpenAI-compatible upstreams; `usage` surfaces both `cache_creation_input_tokens` and `cache_read_input_tokens` in non-streaming responses and streaming `message_start` / `message_delta` events (with `input_tokens = prompt_tokens - cache_read_input_tokens - cache_creation_input_tokens`); (2) `thinking` (with `signature`) and `redacted_thinking` (`data`) blocks round-trip cleanly across multi-turn tool loops (preserved on routed Claude upstreams via `thinking_blocks`, translated to `reasoning_content` without leaking opaque redacted data on OpenAI-compatible upstreams, and surfaced with preserved signatures and block indices in non-streaming and streaming responses); (3) `tool_choice` (`auto`, `any`, `none`, `{"type":"tool","name":...}`) and parallel `tool_use` / `tool_result` (including empty `{}` input and `is_error`) translate losslessly (`tool_choice: {"type":"none"}` does not trigger guaranteed-tool-selection failure handling); (4) `POST /v1/messages/count_tokens` is mounted alongside `/v1/messages` when `features.anthropic_messages_enabled` is true (authenticated, bounded by `limits.request_body_bytes`, zero billing hold/charge, deterministic `{"input_tokens": N}` estimate across `system`, `messages`, `tools`, and `thinking`/`redacted_thinking` blocks); (5) `/v1/messages` streaming keepalives emit valid Anthropic SSE `event: ping` (`data: {"type":"ping"}`) frames on both coordinator and routed streams, mid-stream upstream failures map to valid Anthropic SSE `event: error` frames, and routed streams that abort or terminate with zero reported tokens and zero emitted content blocks refund cleanly (`use_bound: false`).
 
 **Change log v0.9.110 (2026-12-12, Related: MalibuAI/malibu-core#156):** Add `SPEC-006-R034` and §5.5.2: authenticated `GET /v1/activity`, a paginated request inspector over the caller's own requests, newest first, one row per logical request (its latest attempt that reached a provider, else its latest attempt, named by the `X-Request-ID` the buyer got back). Fleet requests only for now: router-backend (including TEE), image and video requests are not listed yet. Query: `limit` (default 25, max 100), opaque `cursor` (sealed and bound to the account; keyset on the coordinator's record order), `key_id` (a key id or its visible prefix, of the caller's own keys only), `model` (matched under the canonical model equivalence, public IDs included), `status` (`all`, `ok`, `error`) and `window` (`24h`, `7d`, `30d`, never earlier than the coordinator's `request_log` retention; `window_start` reports the actual start). Each row carries metadata only: request id, time, public model ID, key id and visible key prefix, TTFT, total latency, decode tokens per second, prompt/cached/completion tokens, exact `cost_usd_micros` and `cache_savings_usd_micros` from billing records, `status`, `http_status` and an allowlisted `failure_reason`. No prompt, completion, header, tool-call, buyer IP, provider, pool or supplier identity, and no raw error text. Relay-blind requests are not listed. A key with a spending budget that cannot manage the account's keys (SPEC-052-R006) inspects only its own requests. Reads are capped at 30 a minute per account. The gateway reads through a new coordinator internal route, `GET /internal/activity/requests`, authenticated by the gateway service token, scoped by a gateway-set account header. New retryable codes: `activity_unavailable`, `activity_rate_limited` (sent with `Retry-After`). New permanent code: `ambiguous_key_id`.
 
@@ -2333,6 +2335,19 @@ document, or file content blocks; server tools; malformed or unsupported
 **v0.9.63:** `Anthropic-Beta` headers, body beta fields and other unknown
 top-level keys are accepted and ignored; `thinking` is supported (change log
 v0.9.63).
+**v0.9.111 (#155):** `cache_control` breakpoints (`{"type":"ephemeral","ttl"?: "5m"|"1h"}`)
+on `system`, `tools`, and `messages` content blocks are validated, preserved on
+routed Anthropic Claude upstreams, and stripped without dropping message text on
+OpenAI-compatible upstreams. Response `usage` surfaces both
+`cache_creation_input_tokens` and `cache_read_input_tokens` in non-streaming
+bodies and streaming `message_start` / `message_delta` events. Assistant
+`thinking` (with `signature`) and `redacted_thinking` (`data`) blocks round-trip
+cleanly across multi-turn parallel `tool_use` / `tool_result` loops. When
+`features.anthropic_messages_enabled` is true, `POST /v1/messages/count_tokens`
+is also mounted (authenticated, bounded by `limits.request_body_bytes`, zero
+billing hold/charge, returning deterministic `{"input_tokens": N}`). Routed
+`/v1/messages` streams that abort or terminate with zero tokens and zero emitted
+content blocks refund cleanly (`use_bound: false`).
 
 For non-streaming responses, OpenAI chat choices MUST be converted to
 Anthropic `message` envelopes with text and `tool_use` content blocks. For
@@ -5744,16 +5759,16 @@ Agent harnesses send first turns of 80k+ tokens; a provider that prefills at
 a few hundred tokens per second needs minutes before its first token.
 
 Keepalives. Every authenticated streaming response on `/v1/chat/completions`,
-`/v1/responses` and `/v1/messages` MUST receive `: keepalive` SSE comment
-lines every 15 s from the moment the gateway commits streaming headers until
-the stream's `[DONE]` or end. Wholesale accounts also receive one at once
-(their existing contract); for every other buyer the first comes after one
-interval, so a stream that finishes sooner is byte-identical to before. The
-Responses and Messages translators write the comment between whole
-translated events, never inside one. SSE comment lines are ignored by
-conforming parsers (WHATWG SSE; the OpenAI and Anthropic SDK decoders skip
-lines starting with `:`). Keepalives are not content: they never re-arm the
-first-token or decode-idle deadlines.
+`/v1/responses` and `/v1/messages` (on both coordinator and routed paths) MUST
+receive keepalives every 15 s from the moment the gateway commits streaming
+headers until the stream's `[DONE]` or end: `: keepalive` SSE comment lines on
+`/v1/chat/completions` and `/v1/responses`, and valid Anthropic SSE `event: ping`
+(`data: {"type":"ping"}`) frames on `/v1/messages` (v0.9.111). Wholesale
+accounts also receive one at once (their existing contract); for every other
+buyer the first comes after one interval, so a stream that finishes sooner is
+byte-identical to before. The Responses and Messages translators write the
+keepalive between whole translated events, never inside one. Keepalives are not
+content: they never re-arm the first-token or decode-idle deadlines.
 
 Decode progress (v0.9.72). Every streaming request to the coordinator MUST
 carry `X-MacProvider-Decode-Progress: 1`. The coordinator then writes a

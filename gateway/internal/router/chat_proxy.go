@@ -46,17 +46,20 @@ type chatRequest struct {
 }
 
 type tokenUsage struct {
-	PromptTokens            int64                   `json:"prompt_tokens"`
-	CachedPromptTokens      int64                   `json:"cached_prompt_tokens"`
-	CompletionTokens        int64                   `json:"completion_tokens"`
-	ReasoningTokens         int64                   `json:"reasoning_tokens"`
-	TotalTokens             int64                   `json:"total_tokens"`
-	PromptTokensDetails     promptTokensDetails     `json:"prompt_tokens_details"`
-	CompletionTokensDetails completionTokensDetails `json:"completion_tokens_details"`
+	PromptTokens             int64                   `json:"prompt_tokens"`
+	CachedPromptTokens       int64                   `json:"cached_prompt_tokens"`
+	CacheCreationInputTokens int64                   `json:"cache_creation_input_tokens,omitempty"`
+	CompletionTokens         int64                   `json:"completion_tokens"`
+	ReasoningTokens          int64                   `json:"reasoning_tokens"`
+	TotalTokens              int64                   `json:"total_tokens"`
+	PromptTokensDetails      promptTokensDetails     `json:"prompt_tokens_details"`
+	CompletionTokensDetails  completionTokensDetails `json:"completion_tokens_details"`
 }
 
 type promptTokensDetails struct {
-	CachedTokens int64 `json:"cached_tokens"`
+	CachedTokens        int64 `json:"cached_tokens"`
+	CacheWriteTokens    int64 `json:"cache_write_tokens,omitempty"`
+	CacheCreationTokens int64 `json:"cache_creation_tokens,omitempty"`
 }
 
 type completionTokensDetails struct {
@@ -65,6 +68,16 @@ type completionTokensDetails struct {
 
 func (u tokenUsage) observedCachedTokens() int64 {
 	return observedCachedTokensFromCounts(u.CachedPromptTokens, u.PromptTokensDetails.CachedTokens)
+}
+
+func (u tokenUsage) observedCacheCreationTokens() int64 {
+	if u.PromptTokensDetails.CacheWriteTokens != 0 {
+		return u.PromptTokensDetails.CacheWriteTokens
+	}
+	if u.PromptTokensDetails.CacheCreationTokens != 0 {
+		return u.PromptTokensDetails.CacheCreationTokens
+	}
+	return u.CacheCreationInputTokens
 }
 
 func observedCachedTokensFromCounts(billed, nested int64) int64 {

@@ -365,3 +365,44 @@ func TestLowestNonZeroEffortAndNullResponseFormatRejected(t *testing.T) {
 		t.Fatal("checkResponseFormat must reject JSON literal null")
 	}
 }
+
+func TestProbeMatchesPublicIDOnLiveModels(t *testing.T) {
+	m := probeTestModel(false, false)
+	m.PublicID = "widget-1"
+	m.Aliases = []string{"widget-1", "acme/widget-legacy"}
+
+	fg := &fakeGateway{promptTokens: 10}
+	inner := fg.handler(t, m)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/models", func(w http.ResponseWriter, r *http.Request) {
+		caps := m.Capabilities
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": []any{map[string]any{
+			"id": m.PublicID, "available": true, "context_length": m.ContextWindow,
+			"max_output_tokens": m.MaxOutputTokens, "created": m.Created,
+			"aliases": []string{m.ID, "acme/widget-legacy"},
+			"capabilities": map[string]any{
+				"vision": caps.Vision, "tools": caps.Tools, "custom_tools": caps.CustomTools, "reasoning": caps.Reasoning,
+				"reasoning_field": caps.ReasoningField, "response_format": caps.ResponseFormat,
+				"supported_reasoning_efforts": caps.SupportedReasoningEfforts,
+			},
+		}}})
+	})
+	mux.Handle("/v1/chat/completions", inner)
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	base, err := validateAPIBase(srv.URL + "/v1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep, err := RunProbes(context.Background(), probeConfig{
+		APIBase: base, APIKey: testKey, Timeout: 5 * time.Second, Client: srv.Client(),
+		StrictMetadata: true, FullRun: true, AllModels: []Model{m},
+	}, []Model{m})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Failed() || len(rep.UnregisteredLive) != 0 {
+		t.Fatalf("public_id live /v1/models must pass strict probe parity: %+v", rep)
+	}
+}

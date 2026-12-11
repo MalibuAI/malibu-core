@@ -45,17 +45,22 @@ func ModelAliases(model string, extraCandidates ...string) []string {
 	if model == "" {
 		return nil
 	}
-	// Listing uses the legacy normalization: public IDs (#117) resolve but are
-	// not advertised as aliases until GET /v1/models switches to them.
-	normalized := NormalizeModelKeyWithoutPublicIDs(model)
+	normalized := NormalizeModelKey(model)
 	candidates := map[string]struct{}{
 		normalized: {},
 	}
 	if slash := strings.LastIndexByte(normalized, '/'); slash >= 0 {
 		candidates[normalized[slash+1:]] = struct{}{}
 	}
+	if publicID := PublicModelIDFor(model); publicID != "" {
+		candidates[publicID] = struct{}{}
+	}
 	for alias, canonical := range exactModelKeyAliases {
 		candidates[alias] = struct{}{}
+		candidates[canonical] = struct{}{}
+	}
+	for publicID, canonical := range publicModelIDs {
+		candidates[publicID] = struct{}{}
 		candidates[canonical] = struct{}{}
 	}
 	for _, extra := range extraCandidates {
@@ -65,21 +70,10 @@ func ModelAliases(model string, extraCandidates ...string) []string {
 	}
 	out := make([]string, 0, len(candidates))
 	for alias := range candidates {
-		if alias != "" && !strings.EqualFold(alias, model) && modelsEquivalentWithoutPublicIDs(alias, model) {
+		if alias != "" && !strings.EqualFold(alias, model) && ModelsEquivalent(alias, model) {
 			out = append(out, alias)
 		}
 	}
 	sort.Strings(out)
 	return out
-}
-
-func modelsEquivalentWithoutPublicIDs(a, b string) bool {
-	if a == "" || b == "" {
-		return false
-	}
-	if strings.EqualFold(a, b) {
-		return true
-	}
-	na := NormalizeModelKeyWithoutPublicIDs(a)
-	return na != "" && na == NormalizeModelKeyWithoutPublicIDs(b)
 }

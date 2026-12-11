@@ -684,6 +684,64 @@ func (p *prober) checkStream(ctx context.Context, m Model) checkResult {
 	return finish("")
 }
 
+func expectedLiveAliases(m Model, liveID string) []string {
+	if strings.EqualFold(liveID, m.ID) {
+		return append([]string(nil), m.Aliases...)
+	}
+	seen := map[string]bool{strings.ToLower(liveID): true}
+	var out []string
+	add := func(s string) {
+		if s == "" {
+			return
+		}
+		l := strings.ToLower(s)
+		if seen[l] {
+			return
+		}
+		seen[l] = true
+		out = append(out, s)
+	}
+	add(m.ID)
+	for _, a := range m.Aliases {
+		add(a)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func findLiveModel(m Model, live map[string]liveModel) (liveModel, bool) {
+	if m.PublicID != "" {
+		if lm, ok := live[m.PublicID]; ok {
+			return lm, true
+		}
+	}
+	if lm, ok := live[m.ID]; ok {
+		return lm, true
+	}
+	primary := make([]string, 0, 2)
+	if m.PublicID != "" {
+		primary = append(primary, m.PublicID)
+	}
+	primary = append(primary, m.ID)
+	all := append(append([]string(nil), primary...), m.Aliases...)
+	for _, id := range sortedKeys(live) {
+		lm := live[id]
+		for _, c := range all {
+			if strings.EqualFold(lm.ID, c) {
+				return lm, true
+			}
+		}
+		for _, p := range primary {
+			for _, a := range lm.Aliases {
+				if strings.EqualFold(a, p) {
+					return lm, true
+				}
+			}
+		}
+	}
+	return liveModel{}, false
+}
+
 func checkMetadata(m Model, lm liveModel) checkResult {
 	var diffs []string
 	diff := func(field string, want, got any) {
@@ -704,7 +762,7 @@ func checkMetadata(m Model, lm liveModel) checkResult {
 	diff("supported_reasoning_efforts", c.SupportedReasoningEfforts, lm.Capabilities.SupportedReasoningEfforts)
 	liveAliases := append([]string(nil), lm.Aliases...)
 	sort.Strings(liveAliases)
-	diff("aliases", m.Aliases, liveAliases)
+	diff("aliases", expectedLiveAliases(m, lm.ID), liveAliases)
 	res := checkResult{Name: "metadata_parity", Pass: len(diffs) == 0}
 	if len(diffs) > 0 {
 		res.Detail = strings.Join(diffs, "; ")
@@ -737,7 +795,7 @@ func (p *prober) probeModel(ctx context.Context, m Model, live map[string]liveMo
 
 func (p *prober) probeModelChecks(ctx context.Context, m Model, live map[string]liveModel) modelReport {
 	rep := modelReport{ID: m.ID}
-	lm, ok := live[m.ID]
+	lm, ok := findLiveModel(m, live)
 	if !ok {
 		rep.Result = resultFail
 		rep.Reason = "not listed by GET /models"

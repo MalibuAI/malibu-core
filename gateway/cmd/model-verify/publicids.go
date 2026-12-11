@@ -223,6 +223,23 @@ func publicIDTable(reg *Registry) map[string]string {
 	return out
 }
 
+// catalogKeyToPublicIDTable maps each active model/orphan catalog key to its
+// clean public model ID (#117), for gateway GET /v1/models publishing.
+func catalogKeyToPublicIDTable(reg *Registry) map[string]string {
+	out := map[string]string{}
+	for _, o := range reg.Orphans {
+		if o.PublicID != "" {
+			out[config.NormalizeModelKeyWithoutPublicIDs(o.ID)] = o.PublicID
+		}
+	}
+	for _, m := range reg.Models {
+		if m.PublicID != "" {
+			out[config.NormalizeModelKeyWithoutPublicIDs(m.ID)] = m.PublicID
+		}
+	}
+	return out
+}
+
 // BuildPublicIDsGo renders the generated table for one Go package. The
 // gateway and the coordinator must normalize alike for one table to serve
 // both; TestExactModelKeyAliasesMatchCoordinator and the golden corpus pin that.
@@ -239,6 +256,16 @@ func BuildPublicIDsGo(reg *Registry, pkg string) ([]byte, error) {
 		fmt.Fprintf(&buf, "\t%q: %q,\n", k, table[k])
 	}
 	buf.WriteString("}\n")
+	if pkg == "config" {
+		reverse := catalogKeyToPublicIDTable(reg)
+		buf.WriteString("\n// catalogKeyToPublicID maps each registered catalog key onto its clean\n")
+		buf.WriteString("// public model ID (#117) for GET /v1/models.\n")
+		buf.WriteString("var catalogKeyToPublicID = map[string]string{\n")
+		for _, k := range sortedKeys(reverse) {
+			fmt.Fprintf(&buf, "\t%q: %q,\n", k, reverse[k])
+		}
+		buf.WriteString("}\n")
+	}
 	return format.Source(buf.Bytes())
 }
 

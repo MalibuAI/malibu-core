@@ -125,14 +125,152 @@ func TestRoutedPublicModelIDsResolveOnAllEndpoints(t *testing.T) {
 	}
 	found := false
 	for _, m := range models.Data {
-		if m.ID == canonical {
+		if m.ID == "deepseek-v4.1-flash-uncensored" {
 			found = true
+			if len(m.Aliases) == 0 || m.Aliases[0] != canonical {
+				t.Fatalf("expected previous id %q as aliases[0], got %v", canonical, m.Aliases)
+			}
 			if slices.Contains(m.Aliases, "deepseek-v4.1-flash-uncensored") {
-				t.Fatalf("public ID advertised before the /v1/models flip: %v", m.Aliases)
+				t.Fatalf("public ID must not be duplicated in aliases: %v", m.Aliases)
 			}
 		}
 	}
 	if !found {
-		t.Fatalf("routed model missing from /v1/models: %s", rec.Body.String())
+		t.Fatalf("routed model missing clean public ID from /v1/models: %s", rec.Body.String())
+	}
+}
+
+// #117: setting features.public_model_ids_enabled: false restores the legacy
+// GET /v1/models IDs while public IDs continue to resolve on inference.
+func TestPublicModelIDsFlagOffRestoresLegacyModelsOutput(t *testing.T) {
+	const canonical = "deepseek/deepseek-v4.1-flash-uncensored"
+	coordSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/poolz":
+			writeJSON(w, http.StatusOK, map[string]any{"pool": []any{}})
+		case "/v1/models":
+			writeJSON(w, http.StatusOK, map[string]any{"object": "list", "data": []any{
+				map[string]any{"id": "Solstice-AI/GLM-5.3-Flash-UNCENSORED-mlx-oQ4e-DFlash2", "object": "model", "owned_by": "macprovider", "aliases": []string{"glm-5.3-flash-uncensored"}},
+			}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer coordSrv.Close()
+
+	disabled := false
+	h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(c *config.Config) {
+		testRouterBackendConfig(coordSrv.URL, coordSrv.URL)(c)
+		c.Features.PublicModelIDsEnabled = &disabled
+	})
+	key := createAccountAndKey(t, store, cfg, "acct-public-ids-flag-off")
+
+	req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	req.Header.Set("Authorization", "Bearer "+key)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/v1/models status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var models struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &models); err != nil {
+		t.Fatalf("decode /v1/models: %v", err)
+	}
+	var ids []string
+	for _, m := range models.Data {
+		ids = append(ids, m.ID)
+	}
+	if !slices.Contains(ids, canonical) || !slices.Contains(ids, "Solstice-AI/GLM-5.3-Flash-UNCENSORED-mlx-oQ4e-DFlash2") {
+		t.Fatalf("flag-off /v1/models did not restore legacy IDs: %v", ids)
+	}
+}
+
+// #117: GET /v1/models rewrites coordinator HF slugs and routed vendor slugs
+// to clean public IDs, preserves previous ID at aliases[0], deduplicates,
+// remaps operator_constrained_privacy.models keys, and leaves unknown/pool IDs
+// intact.
+func TestModelsPublishesCleanPublicIDsAndRemapsPrivacyDisclosure(t *testing.T) {
+	const (
+		hfGLM  = "Solstice-AI/GLM-5.3-Flash-UNCENSORED-mlx-oQ4e-DFlash2"
+		hfQwen = "mlx-community/Qwen3-8B-4bit"
+	)
+	body := map[string]any{
+		"object": "list",
+		"data": []any{
+			map[string]any{
+				"id":      hfGLM,
+				"object":  "model",
+				"aliases": []any{"glm-5.3-flash-uncensored", "zai-org/glm-5.3-flash-uncensored"},
+			},
+			map[string]any{
+				"id":      hfQwen,
+				"object":  "model",
+				"aliases": []any{"qwen3-8b"},
+			},
+			map[string]any{
+				"id":      "custom/unregistered-model",
+				"object":  "model",
+				"aliases": []any{"qwen3-8b", "custom-alias"},
+			},
+			map[string]any{
+				"id":     "pool/p1/Solstice-AI/GLM-5.3-Flash-UNCENSORED-mlx-oQ4e-DFlash2",
+				"object": "model",
+			},
+		},
+	}
+	disclosure := tier1Disclosure{
+		OperatorConstrainedPrivacy: &operatorConstrainedPrivacyDisclosure{
+			Models: map[string]privacyProviderCounts{
+				hfGLM:  {CapableProviderCount: 1, IncapableProviderCount: 0},
+				hfQwen: {CapableProviderCount: 0, IncapableProviderCount: 1},
+			},
+		},
+	}
+
+	publishPublicModelIDs(body, &disclosure)
+
+	data := body["data"].([]any)
+	glm := data[0].(map[string]any)
+	if glm["id"] != "glm-5.3-flash-uncensored" {
+		t.Fatalf("glm id = %v, want glm-5.3-flash-uncensored", glm["id"])
+	}
+	glmAliases := glm["aliases"].([]string)
+	if len(glmAliases) != 2 || glmAliases[0] != hfGLM || glmAliases[1] != "zai-org/glm-5.3-flash-uncensored" {
+		t.Fatalf("glm aliases = %v, want [%s zai-org/glm-5.3-flash-uncensored]", glmAliases, hfGLM)
+	}
+
+	qwen := data[1].(map[string]any)
+	if qwen["id"] != "qwen3-8b" {
+		t.Fatalf("qwen id = %v, want qwen3-8b", qwen["id"])
+	}
+	qwenAliases := qwen["aliases"].([]string)
+	if len(qwenAliases) != 1 || qwenAliases[0] != hfQwen {
+		t.Fatalf("qwen aliases = %v, want [%s]", qwenAliases, hfQwen)
+	}
+
+	custom := data[2].(map[string]any)
+	if custom["id"] != "custom/unregistered-model" {
+		t.Fatalf("unregistered id changed: %v", custom["id"])
+	}
+	customAliases := custom["aliases"].([]string)
+	if len(customAliases) != 1 || customAliases[0] != "custom-alias" {
+		t.Fatalf("custom alias shadowing listed public ID must be stripped: %v", customAliases)
+	}
+
+	poolEntry := data[3].(map[string]any)
+	if poolEntry["id"] != "pool/p1/Solstice-AI/GLM-5.3-Flash-UNCENSORED-mlx-oQ4e-DFlash2" {
+		t.Fatalf("pool entry id must never be rewritten: %v", poolEntry["id"])
+	}
+
+	pm := disclosure.OperatorConstrainedPrivacy.Models
+	if pm["glm-5.3-flash-uncensored"].CapableProviderCount != 1 || pm["qwen3-8b"].IncapableProviderCount != 1 {
+		t.Fatalf("operator_constrained_privacy.models not remapped: %+v", pm)
+	}
+	if _, stale := pm[hfGLM]; stale {
+		t.Fatalf("stale HF key remained in operator_constrained_privacy.models: %+v", pm)
 	}
 }

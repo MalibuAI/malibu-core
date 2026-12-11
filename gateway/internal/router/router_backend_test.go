@@ -99,7 +99,7 @@ func TestRouterBackendModelsMergeAndStatusCoordinatorOnly(t *testing.T) {
 	var foundRouted bool
 	for _, item := range data {
 		m, _ := item.(map[string]any)
-		if m["id"] == "deepseek/deepseek-v4.1-flash-uncensored" && m["routed"] == true {
+		if m["id"] == "deepseek-v4.1-flash-uncensored" && m["routed"] == true {
 			foundRouted = true
 			if maxOut, _ := m["max_output_tokens"].(float64); int64(maxOut) != 2048 {
 				t.Fatalf("routed max_output_tokens=%v, want 2048", m["max_output_tokens"])
@@ -3644,7 +3644,7 @@ func TestRouterBackendModelsSchemaParityDisclosureBreakerAndSpilloverGuard(t *te
 	if _, exists := byID["down/breaker-open-route"]; exists {
 		t.Fatalf("breaker-open routed model leaked in /v1/models: %s", rec.Body.String())
 	}
-	routed, ok := byID["openai/gpt-6.2-astra"]
+	routed, ok := byID["gpt-6.2-astra"]
 	if !ok {
 		t.Fatalf("partial-breaker routed model missing from /v1/models: %s", rec.Body.String())
 	}
@@ -3671,7 +3671,7 @@ func TestRouterBackendModelsSchemaParityDisclosureBreakerAndSpilloverGuard(t *te
 		t.Fatalf("routed aliases=%v want configured alias + normalized alias", aliases)
 	}
 
-	poolEntry := byID["meta-llama/llama-3.2-3b-instruct"]
+	poolEntry := byID["llama-3.2-3b-instruct"]
 	if poolEntry == nil {
 		t.Fatalf("pool model missing: %+v", byID)
 	}

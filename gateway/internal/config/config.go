@@ -624,11 +624,20 @@ type PrivacyClassConfig struct {
 type FeaturesConfig struct {
 	ResponsesAPIEnabled      bool                     `yaml:"responses_api_enabled"`
 	AnthropicMessagesEnabled bool                     `yaml:"anthropic_messages_enabled"`
+	PublicModelIDsEnabled    *bool                    `yaml:"public_model_ids_enabled,omitempty"`
 	RelayBlindRequests       RelayBlindRequestsConfig `yaml:"relay_blind_requests"`
 	PrivacyClass             PrivacyClassConfig       `yaml:"privacy_class"`
 	TrustedPools             TrustedPoolsConfig       `yaml:"trusted_pools"`
 	EHBP                     EHBPConfig               `yaml:"ehbp"`
 	InstantSignup            InstantSignupConfig      `yaml:"instant_signup"`
+}
+
+// PublishPublicModelIDs reports whether GET /v1/models emits clean canonical
+// public model IDs (#117) as `id` with the previous `id` moved to `aliases[0]`.
+// Enabled by default; set features.public_model_ids_enabled: false to restore
+// legacy /v1/models IDs.
+func (f FeaturesConfig) PublishPublicModelIDs() bool {
+	return f.PublicModelIDsEnabled == nil || *f.PublicModelIDsEnabled
 }
 
 // InstantSignupConfig configures SPEC-006-R031 POST /v1/signup/instant, the

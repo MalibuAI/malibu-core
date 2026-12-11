@@ -122,7 +122,7 @@ func TestModelsExposesReasoningEffortsCustomToolsAndCreatedAt(t *testing.T) {
 		byID[item.ID] = i
 	}
 
-	qwen := parsed.Data[byID["qwen/qwen-4-35b-a3b-uncensored"]]
+	qwen := parsed.Data[byID["qwen-4-35b-uncensored"]]
 	if !qwen.Available || qwen.Capabilities.ReasoningField != "reasoning_content" || !slices.Equal(qwen.Capabilities.SupportedReasoningEfforts, []string{"none", "low", "high", "xhigh", "max"}) {
 		t.Fatalf("qwen metadata unexpected: %+v", qwen)
 	}
@@ -130,17 +130,17 @@ func TestModelsExposesReasoningEffortsCustomToolsAndCreatedAt(t *testing.T) {
 		t.Fatalf("qwen should not advertise custom_tools: %+v", qwen.Capabilities)
 	}
 
-	kimi := parsed.Data[byID["moonshotai/kimi-k3.1-pro-uncensored"]]
+	kimi := parsed.Data[byID["kimi-k3.1-pro-uncensored"]]
 	if !kimi.Available || kimi.Capabilities.ReasoningField != "reasoning_content" || !slices.Equal(kimi.Capabilities.SupportedReasoningEfforts, []string{"low", "high", "max"}) {
 		t.Fatalf("kimi metadata unexpected: %+v", kimi)
 	}
 
-	gpt := parsed.Data[byID["openai/gpt-6.2-astra"]]
+	gpt := parsed.Data[byID["gpt-6.2-astra"]]
 	if !gpt.Available || gpt.Capabilities.CustomTools || gpt.Created != 1796000000 || !slices.Equal(gpt.Capabilities.SupportedReasoningEfforts, []string{"none", "low", "medium", "high", "xhigh"}) {
 		t.Fatalf("gpt-6.2-astra metadata unexpected: %+v", gpt)
 	}
 
-	glm := parsed.Data[byID["zai-org/glm-5.3-flash-uncensored"]]
+	glm := parsed.Data[byID["glm-5.3-flash-uncensored"]]
 	if glm.Created != 1794182400 {
 		t.Fatalf("glm-5.3-flash-uncensored created=%d want 1794182400", glm.Created)
 	}
@@ -250,7 +250,7 @@ func TestModelsUpgradesIdleCoordinatorEntryToFullRoutedMetadataAndDisclosure(t *
 		byID[m["id"].(string)] = m
 	}
 
-	glm := byID["zai-org/glm-5.3-flash-uncensored"]
+	glm := byID["glm-5.3-flash-uncensored"]
 	if glm["available"] != true || glm["routed"] != true {
 		t.Fatalf("idle catalog entry not upgraded to available/routed: %+v", glm)
 	}
@@ -272,13 +272,13 @@ func TestModelsUpgradesIdleCoordinatorEntryToFullRoutedMetadataAndDisclosure(t *
 			}
 		}
 	}
-	if !slices.Contains(gotAliases, "glm-5.3-flash-uncensored") {
-		t.Fatalf("upgraded routed entry lost canonical alias from replaced idle placeholder: %+v", glm["aliases"])
+	if !slices.Contains(gotAliases, "zai-org/glm-5.3-flash-uncensored") {
+		t.Fatalf("upgraded routed entry lost legacy alias after public ID switch: %+v", glm["aliases"])
 	}
 
 	// Remaining idle model (available:false) must NOT trigger "partial" disclosure
 	// when no active pool providers are online.
-	qwenIdle := byID["qwen3.6-35b-a3b"]
+	qwenIdle := byID["qwen3.6-35b"]
 	if qwenIdle["available"] != false {
 		t.Fatalf("non-routed idle entry should remain available:false: %+v", qwenIdle)
 	}

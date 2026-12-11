@@ -15,6 +15,20 @@ func NormalizeModelKey(model string) string {
 	return NormalizeModelKeyWithoutPublicIDs(model)
 }
 
+// PublicModelIDFor returns the clean canonical public model ID (#117) for
+// model, or "" when model has no registered public ID. Pool-scoped IDs never
+// map to a public ID.
+func PublicModelIDFor(model string) string {
+	if IsPoolModelID(model) {
+		return ""
+	}
+	norm := NormalizeModelKey(model)
+	if norm == "" {
+		return ""
+	}
+	return catalogKeyToPublicID[norm]
+}
+
 // publicModelIDKey is the exact spelling a public model ID (#117) is matched
 // on: lowercased, trimmed, and without one leading "malibu/". No namespace or
 // suffix normalization applies, so no other spelling changes resolution.

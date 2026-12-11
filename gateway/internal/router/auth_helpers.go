@@ -310,9 +310,6 @@ func (s *Server) hasSpendableFunding(accountID string) bool {
 	}
 	store, ok := s.readStore().(allowanceStore)
 	if !ok {
-		store, ok = s.store.(allowanceStore)
-	}
-	if !ok {
 		return false
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)

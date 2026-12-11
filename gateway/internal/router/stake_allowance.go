@@ -225,6 +225,13 @@ func (s *Server) noteAllowanceResponse(r *http.Request, subject *usageSubject, r
 		return
 	}
 	subject.AllowanceFunded = true
+	// If the coordinator just funded this request from balance/allowance and
+	// the account is not yet marked spendable-funded locally, trigger a
+	// bounded background balance check so pre-existing paid accounts lift
+	// automatically without requiring a manual /v1/balance call.
+	if !s.hasSpendableFunding(subject.AccountID) {
+		s.maybeProbeAccountFundingAsync(subject.AccountID)
+	}
 	// The mark is retried because recovery paths that settle without this
 	// request's context (relay-blind finality and status reconciliation)
 	// read the funding from the reservation row.

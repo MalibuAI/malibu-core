@@ -264,6 +264,8 @@ func TestFreeTierBoundsPolicyMatrix(t *testing.T) {
 		{"wholesale on glm", "acct_wholesale", glm, 500, fullCeiling},
 		{"prepaid-only on glm", "prepaid_anon", glm, 1000, fullCeiling},
 		{"exempt partner on glm", "acct_exempt_partner", glm, 1000, fullCeiling},
+		{"exempt partner on glm uppercase", "acct_exempt_partner", "ZAI-ORG/GLM-5.3-Flash-Uncensored", 1000, fullCeiling},
+		{"exempt partner on glm alias", "acct_exempt_partner", "glm-5.3-flash-uncensored", 1000, fullCeiling},
 		{"exempt partner on other model (unfunded)", "acct_exempt_partner", "other/model", 2, 180 * time.Second},
 		{"exempt wholesale keeps wholesale cap", "acct_wholesale_exempt", glm, 500, fullCeiling},
 		{"exempt instant keeps instant cap", "acct_inst_exempt", glm, 2, fullCeiling},

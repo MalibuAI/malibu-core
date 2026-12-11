@@ -76,7 +76,7 @@ func (s *Server) buyerHeld(r *http.Request) bool {
 
 func (s *Server) writeBuyerHeld(w http.ResponseWriter, r *http.Request) {
 	const message = "The API is paused briefly for maintenance. Please retry shortly."
-	if r.URL.Path == "/v1/messages" && s.cfg.Features.AnthropicMessagesEnabled {
+	if (r.URL.Path == "/v1/messages" || r.URL.Path == "/v1/messages/count_tokens") && s.cfg.Features.AnthropicMessagesEnabled {
 		writeAnthropicMessagesError(w, http.StatusServiceUnavailable, "server_error", "public_api_paused", message)
 		return
 	}

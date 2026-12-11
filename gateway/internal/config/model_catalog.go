@@ -61,6 +61,32 @@ func IsOpenAIGPT5Or6Model(ids ...string) bool {
 	return false
 }
 
+// IsAnthropicClaudeModel reports whether any candidate model identifier names
+// an Anthropic Claude family route (e.g. "anthropic/claude-sonnet-4-5" or
+// "claude-opus-4-6"). Used to preserve Anthropic-native request extensions such
+// as cache_control breakpoints and thinking/redacted_thinking blocks while
+// keeping OpenAI-compatible upstreams free of unknown fields.
+func IsAnthropicClaudeModel(ids ...string) bool {
+	for _, raw := range ids {
+		s := strings.ToLower(strings.TrimSpace(StripMalibuModelPrefix(raw)))
+		if s == "" {
+			continue
+		}
+		if slash := strings.IndexByte(s, '/'); slash >= 0 {
+			ns := s[:slash]
+			base := s[slash+1:]
+			if ns == "anthropic" && strings.HasPrefix(base, "claude") {
+				return true
+			}
+			continue
+		}
+		if strings.HasPrefix(s, "claude-") || s == "claude" {
+			return true
+		}
+	}
+	return false
+}
+
 // IsOpenAICustomToolModel reports whether any candidate model identifier names
 // a GPT-5/6+ family route that supports native ChatCompletionCustomTool items
 // by default. Routes whose live upstream rejects type="custom" (such as

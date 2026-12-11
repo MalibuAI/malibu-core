@@ -19,10 +19,6 @@ const (
 	// exitJournalPending: -journal-status found unsealed, quarantined or
 	// unreadable settlement-journal records.
 	exitJournalPending = 3
-	// exitImportBootUnproven: the gateway refused to start on an imported
-	// database without this boot's -import-db proof
-	// (dbimport.CheckBootProof).
-	exitImportBootUnproven = 4
 )
 
 // runJournalStatus is -journal-status <dir>. It never opens the journal for
@@ -53,7 +49,7 @@ func runExportDB(ctx context.Context, src, out, tmpDir string, stdout, stderr io
 }
 
 // runImportDB is -import-db: the one-shot step that runs before the gateway
-// in the TEE CVM. It reads only storage.db_path from the gateway's config
+// in the TEE CVM. It reads only storage.driver and storage.db_path from the gateway's config
 // (config.LoadStoragePath, which resolves no env: secrets, so the step
 // needs none of them) and the DB_IMPORT_* environment.
 func runImportDB(ctx context.Context, configPath string, getenv func(string) string, maxBytes int64, timeout time.Duration, stdout, stderr io.Writer) int {

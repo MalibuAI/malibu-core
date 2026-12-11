@@ -278,11 +278,9 @@ services:
       config-init:
         condition: service_completed_successfully
         restart: true
-      # Compose ordering covers a clean boot: a failed import step,
-      # including a failed re-measurement, keeps the gateway down. After an
-      # unclean shutdown dockerd may restart the gateway first; then the
-      # binary's per-boot proof check (exit 4) keeps an imported database
-      # from being served until db-import has run this boot (DB-IMPORT.md).
+      # A failed import keeps the gateway down. Later boots of an imported
+      # database need nothing from db-import; the gateway keeps it locked
+      # if its kill switch cannot be read (DB-IMPORT.md).
       db-import:
         condition: service_completed_successfully
       netns:
@@ -320,13 +318,15 @@ services:
     logging:
       driver: none
 
-  # One-shot `gateway -import-db`, before the gateway on EVERY boot
+  # One-shot `gateway -import-db`, before the gateway on every boot
   # (deploy/tee/DB-IMPORT.md). With the three DB_IMPORT_* values set it
-  # imports an encrypted gateway.db into the empty gateway-data volume; on
-  # every boot it re-emits the malibu-db-import event for an imported
-  # database. A normal deploy leaves the three values empty. It reads only
-  # storage.db_path from the gateway config, so it gets none of the gateway
-  # secrets. Same image as the gateway (YAML alias, one pin).
+  # imports an encrypted gateway.db into the empty gateway-data volume and
+  # locks it down; otherwise it exits without touching the volume. A normal
+  # deploy leaves the three values empty. Not measured: dstack 0.6 lets no
+  # app extend RTMR3, so the attestation does not identify the imported
+  # database. It reads only storage.driver and storage.db_path from the
+  # gateway config, so it gets none of the gateway secrets and no dstack
+  # socket. Same image as the gateway (YAML alias, one pin).
   db-import:
     image: *gateway_image
     command: ["-config", "/etc/malibu/gateway.yaml", "-import-db"]
@@ -342,16 +342,9 @@ services:
       DB_IMPORT_URL: ${DB_IMPORT_URL:-}
       DB_IMPORT_KEY: ${DB_IMPORT_KEY:-}
       DB_IMPORT_SHA256: ${DB_IMPORT_SHA256:-}
-      # Literal, so the measured compose fixes where the event goes.
-      DB_IMPORT_EVENT_SOCKET: /var/run/dstack.sock
     volumes:
       - staging-config:/etc/malibu:ro
       - gateway-data:/var/lib/malibu-gateway
-      # The dstack guest-agent socket, read-only (as in tee-router).
-      - type: bind
-        source: /var/run/dstack.sock
-        target: /var/run/dstack.sock
-        read_only: true
     read_only: true
     cap_drop:
       - ALL

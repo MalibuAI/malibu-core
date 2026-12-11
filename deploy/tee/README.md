@@ -148,9 +148,8 @@ The checker enforces all of this as an allowlist. Documented exceptions:
 
 tee-router runs from RAM only: read-only rootfs, tmpfs only on `/tmp`, no key
 file (the HPKE identity is generated in memory). Its only mount is the
-read-only bind of `/var/run/dstack.sock`, used for TDX quotes. The only other
-service that mounts it (read-only, the same bind) is `db-import`, which emits
-the `malibu-db-import` runtime event through it. The gateway database
+read-only bind of `/var/run/dstack.sock`, used for TDX quotes; no other
+service mounts it. The gateway database
 (`/var/lib/malibu-gateway/gateway.db` plus `settlement-journal/`) lives on
 the named volume `gateway-data`, on the KMS-encrypted disk.
 
@@ -172,11 +171,10 @@ one-shot (`restart: "no"`) before the gateway on every boot; the runbook is
 - **Image:** the gateway's pinned image, through the YAML alias
   `*gateway_image` (one pin; the checker requires the two to be equal).
 - **Mounts:** `staging-config` read-only (the gateway config, for
-  `storage.db_path`), `gateway-data` read-write at the gateway's path, and the
-  read-only bind of `/var/run/dstack.sock`; no other host path.
+  `storage.db_path`), and `gateway-data` read-write at the gateway's path; no
+  host path, and no dstack socket.
 - **Env:** only the three optional import values as `${NAME:-}` (the only
-  `:-` references the checker accepts, and only in this service) and `DB_IMPORT_EVENT_SOCKET: /var/run/dstack.sock` as a literal,
-  so the measured compose fixes where the event goes. No gateway secret:
+  `:-` references the checker accepts, and only in this service). No gateway secret:
   the step reads only `storage.db_path` (and `storage.driver`) from the
   config and resolves none of its `env:` secrets.
 - **Network:** `edge` at 172.30.250.4, for the outbound https download; no
@@ -185,16 +183,15 @@ one-shot (`restart: "no"`) before the gateway on every boot; the runbook is
   the gateway depends on it with `condition: service_completed_successfully`
   (no `restart: true`), the same Compose mechanism that already orders
   config-init before caddy and the gateway. On a clean boot this ordering
-  keeps the gateway down when the import step fails or is skipped, including
-  a failed re-measurement of an imported database. After an unclean shutdown
-  dockerd may restart the gateway (`unless-stopped`) before compose runs
-  `db-import`; then the gateway binary's per-boot proof check (exit code 4)
-  is what keeps an imported database from being served until `db-import`
-  has run on this boot (DB-IMPORT.md "Per-boot proof").
+  keeps the gateway down when the import fails. Later boots need nothing
+  from the step, so an unclean shutdown where dockerd restarts the gateway
+  (`unless-stopped`) before compose runs `db-import` is harmless.
+- **Not measured:** dstack 0.6 lets no app extend RTMR3, so the attestation
+  proves the compose and the import code but does not identify the imported
+  database (DB-IMPORT.md). The staging lockdown does not depend on it.
 
 A normal deploy leaves the three import values empty: the step then imports
-nothing and exits 0 (it still re-emits the event if the volume holds an
-imported database).
+nothing and exits 0 without touching the volume.
 
 ## Required environment (names only)
 

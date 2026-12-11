@@ -223,12 +223,17 @@ def _pinned_intel_root() -> tuple[x509.Certificate, bytes]:
     return x509.load_der_x509_certificate(der), der
 
 
-def verify_dcap_quote_with_root(
+# Allowed 8-byte TDATTRIBUTES mask: SEPT_VE_DISABLE (bit 28), PKS (bit 30),
+# KL (bit 31), PERFMON (bit 63). DEBUG, reserved TUD, MIGRATABLE, TPA, and
+# all other reserved bits are rejected.
+_ALLOWED_TD_ATTRIBUTES_MASK = bytes([0x00, 0x00, 0x00, 0xD0, 0x00, 0x00, 0x00, 0x80])
+
+
+def verify_dcap_quote(
     raw: bytes,
-    root_der: bytes | None = None,
     now: datetime.datetime | None = None,
 ) -> VerifiedDCAPQuote:
-    """Verify Intel TDX v4/v5 quote using full DCAP ECDSA-P256 and PCK chain verification."""
+    """Verify Intel TDX v4/v5 quote using full DCAP ECDSA-P256 and PCK chain verification against the pinned Intel SGX Root CA."""
     if len(raw) < _HEADER_SIZE or len(raw) > MAX_QUOTE_BYTES:
         _fail("TDX quote length invalid")
 
@@ -280,11 +285,7 @@ def verify_dcap_quote_with_root(
         _fail("QE certification data has trailing bytes")
 
     # 1. Verify PCK certificate chain to pinned Intel SGX Root CA.
-    if root_der is not None:
-        root_cert = x509.load_der_x509_certificate(root_der)
-        root_raw = root_der
-    else:
-        root_cert, root_raw = _pinned_intel_root()
+    root_cert, root_raw = _pinned_intel_root()
 
     certs = _parse_pem_chain(pck_chain_pem)
     if len(certs) not in (2, 3):
@@ -370,15 +371,17 @@ def verify_dcap_quote_with_root(
             EHBPErrorCode.ATTESTATION_FAILED, "TDX quote ECDSA-P256 signature verification failed"
         ) from exc
 
-    # 5. Enforce TD policy.
+    # 5. Enforce TD policy (Intel-signed TDX module, strict 8-byte TDATTRIBUTES mask, zero SEAMATTRIBUTES).
     if not hmac.compare_digest(body[_MRSIGNERSEAM_OFFSET : _MRSIGNERSEAM_OFFSET + MEASUREMENT_BYTES], b"\x00" * MEASUREMENT_BYTES):
         _fail("TDX policy violation: non-zero MRSIGNERSEAM")
-    if body[_TD_ATTR_OFFSET] & 0x01:
+    td_attrs = body[_TD_ATTR_OFFSET : _TD_ATTR_OFFSET + 8]
+    if td_attrs[0] & 0x01:
         _fail("TDX policy violation: TD is in debug mode")
-    if body[_TD_ATTR_OFFSET] & 0xFE:
-        _fail("TDX policy violation: reserved TUD attribute bits set")
-    if body[_TD_ATTR_OFFSET + 3] & 0x20:
+    if td_attrs[3] & 0x20:
         _fail("TDX policy violation: TD is migratable")
+    for i in range(8):
+        if td_attrs[i] & (~_ALLOWED_TD_ATTRIBUTES_MASK[i] & 0xFF):
+            _fail(f"TDX policy violation: disallowed TDATTRIBUTES bit set at byte {i}")
     if not hmac.compare_digest(body[_SEAM_ATTR_OFFSET : _SEAM_ATTR_OFFSET + 8], b"\x00" * 8):
         _fail("TDX policy violation: non-zero SEAMATTRIBUTES")
 
@@ -398,8 +401,3 @@ def verify_dcap_quote_with_root(
         measurements=measurements,
         root_sha256=hashlib.sha256(root_raw).hexdigest(),
     )
-
-
-def verify_dcap_quote(raw: bytes, now: datetime.datetime | None = None) -> VerifiedDCAPQuote:
-    """Verify an Intel TDX v4/v5 quote against the pinned Intel SGX Root CA."""
-    return verify_dcap_quote_with_root(raw, None, now)

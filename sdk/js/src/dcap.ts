@@ -423,13 +423,17 @@ async function getPinnedIntelRoot(): Promise<ParsedCert> {
   return cachedIntelRoot;
 }
 
+// Allowed 8-byte TDATTRIBUTES mask: SEPT_VE_DISABLE (bit 28), PKS (bit 30),
+// KL (bit 31), PERFMON (bit 63). DEBUG, reserved TUD, MIGRATABLE, TPA, and
+// all other reserved bits are rejected.
+const ALLOWED_TD_ATTRIBUTES_MASK = new Uint8Array([0x00, 0x00, 0x00, 0xd0, 0x00, 0x00, 0x00, 0x80]);
+
 /**
  * Verifies an Intel TDX v4/v5 quote using full Intel DCAP ECDSA-P256 verification
- * against the pinned Intel SGX Root CA (or an explicit root DER in unit tests).
+ * against the pinned Intel SGX Root CA.
  */
-export async function verifyDCAPQuoteWithRoot(
+export async function verifyDCAPQuote(
   rawInput: Uint8Array,
-  rootDer?: Uint8Array,
   nowMs: number = Date.now(),
 ): Promise<VerifiedDCAPQuote> {
   const raw = rawInput.slice();
@@ -481,13 +485,7 @@ export async function verifyDCAPQuoteWithRoot(
   if (c.off !== certData.length) fail("QE certification data has trailing bytes");
 
   // 1. Verify PCK certificate chain to pinned Intel SGX Root CA.
-  const root = rootDer
-    ? await (async () => {
-        const parsed = parsePCKCert(rootDer);
-        parsed.key = await importP256Point(parsed.point, "root CA key");
-        return parsed;
-      })()
-    : await getPinnedIntelRoot();
+  const root = await getPinnedIntelRoot();
 
   const ders = parsePEMChain(pckChainPEM);
   if (ders.length !== 2 && ders.length !== 3) fail("PCK chain must have 2 or 3 certificates");
@@ -555,13 +553,18 @@ export async function verifyDCAPQuoteWithRoot(
     fail("TDX quote ECDSA-P256 signature verification failed");
   }
 
-  // 5. Enforce TD policy (Intel-signed TDX module, non-debug, non-migratable, zero SEAMATTRIBUTES).
+  // 5. Enforce TD policy (Intel-signed TDX module, strict 8-byte TDATTRIBUTES mask, zero SEAMATTRIBUTES).
   if (!isAllZero(body.subarray(MRSIGNERSEAM_OFFSET, MRSIGNERSEAM_OFFSET + MEASUREMENT_BYTES))) {
     fail("TDX policy violation: non-zero MRSIGNERSEAM");
   }
-  if ((body[TD_ATTR_OFFSET]! & 0x01) !== 0) fail("TDX policy violation: TD is in debug mode");
-  if ((body[TD_ATTR_OFFSET]! & 0xfe) !== 0) fail("TDX policy violation: reserved TUD attribute bits set");
-  if ((body[TD_ATTR_OFFSET + 3]! & 0x20) !== 0) fail("TDX policy violation: TD is migratable");
+  const tdAttrs = body.subarray(TD_ATTR_OFFSET, TD_ATTR_OFFSET + 8);
+  if ((tdAttrs[0]! & 0x01) !== 0) fail("TDX policy violation: TD is in debug mode");
+  if ((tdAttrs[3]! & 0x20) !== 0) fail("TDX policy violation: TD is migratable");
+  for (let i = 0; i < 8; i++) {
+    if ((tdAttrs[i]! & ~ALLOWED_TD_ATTRIBUTES_MASK[i]!) !== 0) {
+      fail(`TDX policy violation: disallowed TDATTRIBUTES bit set at byte ${i}`);
+    }
+  }
   if (!isAllZero(body.subarray(SEAM_ATTR_OFFSET, SEAM_ATTR_OFFSET + 8))) {
     fail("TDX policy violation: non-zero SEAMATTRIBUTES");
   }
@@ -584,11 +587,4 @@ export async function verifyDCAPQuoteWithRoot(
     measurements,
     rootSha256,
   };
-}
-
-/**
- * Verifies an Intel TDX v4/v5 quote against the pinned Intel SGX Root CA.
- */
-export async function verifyDCAPQuote(raw: Uint8Array, nowMs: number = Date.now()): Promise<VerifiedDCAPQuote> {
-  return verifyDCAPQuoteWithRoot(raw, undefined, nowMs);
 }

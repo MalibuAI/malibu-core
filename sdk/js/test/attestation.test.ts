@@ -75,12 +75,14 @@ describe("Intel TDX DCAP attestation verification", () => {
     assert.ok(res.reasons.some((r) => r.includes("report_data[0:32]")));
   });
 
-  it("fails closed when requireMeasurementPins is true and no pins are provided", async () => {
+  it("fails closed when requireMeasurementPins is true and only self-asserted confinement_hash is provided", async () => {
     const res = await verifyAttestationBundle(ohttpKeys, vectors.tdx_attestation.bundle, {
+      expectedConfinementHash: vectors.tdx_attestation.bundle.confinement_hash,
       requireMeasurementPins: true,
       nowMs: VECTOR_NOW_MS,
     });
     assert.equal(res.valid, false);
+    assert.equal(res.codeIdentityPinned, false);
     assert.ok(res.reasons.some((r) => r.includes("requireMeasurementPins")));
   });
 });

@@ -76,11 +76,16 @@ def test_real_dcap_quote_with_mismatched_key_fails_closed() -> None:
     assert any("report_data[0:32]" in r for r in res.reasons)
 
 
-def test_require_measurement_pins_fails_closed_when_unpinned() -> None:
+def test_require_measurement_pins_rejects_confinement_hash_only() -> None:
     res = verify_attestation_bundle(
         OHTTP_KEYS,
         VECTORS["tdx_attestation"]["bundle"],
-        AttestationPolicy(require_measurement_pins=True, now=VECTOR_NOW),
+        AttestationPolicy(
+            expected_confinement_hash=VECTORS["tdx_attestation"]["bundle"]["confinement_hash"],
+            require_measurement_pins=True,
+            now=VECTOR_NOW,
+        ),
     )
     assert not res.valid
+    assert not res.code_identity_pinned
     assert any("require_measurement_pins" in r for r in res.reasons)

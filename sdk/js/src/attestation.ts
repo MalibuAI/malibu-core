@@ -15,7 +15,6 @@ import {
   type TDXMeasurements,
   type VerifiedDCAPQuote,
   verifyDCAPQuote,
-  verifyDCAPQuoteWithRoot,
 } from "./dcap.js";
 
 export {
@@ -126,13 +125,16 @@ function validateBundleObject(input: unknown): { bundle?: AttestationBundle; err
  * Verifies full Intel DCAP ECDSA-P256 quote signature + PCK chain to the pinned
  * Intel SGX Root CA and constant-time report_data binding to SHA256(ohttp-keys).
  *
- * Internal `_rootDerForTesting` is only used by unit tests exercising synthetic roots.
+ * Trust model:
+ * - By default, verifies genuine Intel TDX hardware (pinned Intel SGX Root CA)
+ *   and key binding (SHA256(ohttp-keys) in report_data[0:32]).
+ * - For enclave code identity pinning, pass expectedMrtd / expectedRtmr0-3
+ *   and optionally set requireMeasurementPins: true.
  */
 export async function verifyAttestationBundle(
   ohttpKeysBytes: Uint8Array,
   bundleInput: unknown,
   policy: AttestationPolicy = {},
-  _rootDerForTesting?: Uint8Array,
 ): Promise<AttestationVerificationResult> {
   const reasons: string[] = [];
   const { bundle, error: objErr } = validateBundleObject(bundleInput);
@@ -210,8 +212,6 @@ export async function verifyAttestationBundle(
         const wantConf = hexToBytes(policy.expectedConfinementHash);
         if (!wantConf || wantConf.length !== 32 || !constantTimeEqual(wantConf, rdBytes.subarray(32, 64))) {
           reasons.push("report_data[32:64] does not match expectedConfinementHash");
-        } else {
-          matchedPinCount++;
         }
       }
 
@@ -223,11 +223,7 @@ export async function verifyAttestationBundle(
           reasons.push("TDX quote is not valid hex");
         } else {
           try {
-            const dcap = await verifyDCAPQuoteWithRoot(
-              rawQuote,
-              _rootDerForTesting,
-              policy.nowMs ?? Date.now(),
-            );
+            const dcap = await verifyDCAPQuote(rawQuote, policy.nowMs ?? Date.now());
             quoteVersion = dcap.version;
             if (!constantTimeEqual(dcap.reportData, rdBytes)) {
               reasons.push("TDX quote embedded report_data does not match report_data_hex");
@@ -278,7 +274,7 @@ export async function verifyAttestationBundle(
 
   const codeIdentityPinned = quoteSignatureVerified && matchedPinCount > 0;
   if (policy.requireMeasurementPins && !codeIdentityPinned) {
-    reasons.push("requireMeasurementPins is enabled but no hardware measurement or confinement pin was matched");
+    reasons.push("requireMeasurementPins is enabled but no hardware measurement pin (MRTD/RTMR0-3) was matched");
   }
 
   return {

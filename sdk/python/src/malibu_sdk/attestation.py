@@ -18,7 +18,6 @@ from .dcap import (
     TDXMeasurements,
     VerifiedDCAPQuote,
     verify_dcap_quote,
-    verify_dcap_quote_with_root,
 )
 from .errors import MalibuEHBPError
 
@@ -105,10 +104,15 @@ def verify_attestation_bundle(
     ohttp_keys_bytes: bytes,
     bundle: Any,
     policy: AttestationPolicy | None = None,
-    *,
-    _root_der_for_testing: bytes | None = None,
 ) -> AttestationVerificationResult:
-    """Verify full Intel DCAP quote signature + PCK chain and constant-time report_data binding."""
+    """Verify full Intel DCAP quote signature + PCK chain and constant-time report_data binding.
+
+    Trust model:
+    - By default, verifies genuine Intel TDX hardware (pinned Intel SGX Root CA)
+      and key binding (SHA256(ohttp-keys) in report_data[0:32]).
+    - For enclave code identity pinning, pass expected_mrtd / expected_rtmr0-3
+      and optionally set require_measurement_pins=True.
+    """
     pol = policy or AttestationPolicy()
     if not isinstance(bundle, dict):
         return AttestationVerificationResult(
@@ -213,8 +217,6 @@ def verify_attestation_bundle(
                 want_conf = _hex_to_bytes(pol.expected_confinement_hash)
                 if want_conf is None or len(want_conf) != 32 or not hmac.compare_digest(want_conf, rd_bytes[32:64]):
                     reasons.append("report_data[32:64] does not match expected_confinement_hash")
-                else:
-                    matched_pin_count += 1
 
             quote_hex = bundle.get("quote")
             if not attested or not isinstance(quote_hex, str) or not quote_hex.strip(" \t\r\n"):
@@ -225,9 +227,7 @@ def verify_attestation_bundle(
                     reasons.append("TDX quote is not valid hex")
                 else:
                     try:
-                        dcap = verify_dcap_quote_with_root(
-                            raw_quote, _root_der_for_testing, pol.now
-                        )
+                        dcap = verify_dcap_quote(raw_quote, pol.now)
                         quote_version = dcap.version
                         if not hmac.compare_digest(dcap.report_data, rd_bytes):
                             reasons.append("TDX quote embedded report_data does not match report_data_hex")
@@ -271,7 +271,7 @@ def verify_attestation_bundle(
     code_identity_pinned = quote_signature_verified and matched_pin_count > 0
     if pol.require_measurement_pins and not code_identity_pinned:
         reasons.append(
-            "require_measurement_pins is enabled but no hardware measurement or confinement pin was matched"
+            "require_measurement_pins is enabled but no hardware measurement pin (MRTD/RTMR0-3) was matched"
         )
 
     return AttestationVerificationResult(

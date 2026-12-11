@@ -4282,6 +4282,12 @@ func (s *Store) BuyerDemandTimeseries(ctx context.Context, buyerHash string, sin
 	if endBucket.Before(startBucket) {
 		endBucket = startBucket
 	}
+	// Defense-in-depth bound: never allocate more than 64 buckets even if a
+	// direct store caller passes a far-past since without retention clamping.
+	const maxTimeseriesBuckets = 64
+	if minStart := endBucket.Add(-time.Duration(maxTimeseriesBuckets-1) * step); startBucket.Before(minStart) {
+		startBucket = minStart
+	}
 	out := []storage.BuyerUsageBucket{}
 	for cur := startBucket; !cur.After(endBucket); cur = cur.Add(step) {
 		if b, ok := aggregated[cur]; ok {

@@ -10145,9 +10145,10 @@ class Updater:
             # release it before the legacy gateway starts.
             self._reload_nginx("after removing the loopback listener")
         unit = self.gateway_color_unit(plan.color)
-        disable = self.run_command(["systemctl", "disable", unit], check=False, timeout=60)
-        if disable.returncode != 0:
-            raise UpdateError(f"could not disable the {plan.color} gateway color at boot")
+        if self.gateway_template_unit.exists() or self.gateway_color_active(plan.color):
+            disable = self.run_command(["systemctl", "disable", unit], check=False, timeout=60)
+            if disable.returncode != 0:
+                raise UpdateError(f"could not disable the {plan.color} gateway color at boot")
         if self.gateway_color_active(plan.color):
             # It never served a buyer; graceful anyway.
             stop = self.run_command(["systemctl", "stop", "--no-block", unit], check=False, timeout=30)

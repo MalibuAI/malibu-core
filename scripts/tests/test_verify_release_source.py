@@ -163,7 +163,36 @@ class VerifyReleaseSourceTest(unittest.TestCase):
         git(self.work, "push", "-q", "origin", "v1.0.1")
         result = self.run_script(head, head)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("not on origin/main", result.stderr)
+        self.assertIn("does not match any commit on origin/main since", result.stderr)
+
+    def test_stacked_backport_onto_earlier_backport_tag_passes(self) -> None:
+        first = self.backport(self.fix)
+        git(self.work, "checkout", "-q", "main")
+        self.commit("d.txt", "second fix\n", "second fix")
+        second_fix = git(self.work, "rev-parse", "HEAD")
+        git(self.work, "push", "-q", "origin", "main")
+        git(self.work, "checkout", "-q", "-b", "release/v1.0.2", first)
+        git(self.work, "cherry-pick", second_fix)
+        head = git(self.work, "rev-parse", "HEAD")
+        git(self.work, "tag", "-a", "v1.0.2", "-m", "v1.0.2")
+        git(self.work, "push", "-q", "origin", "v1.0.2")
+        git(self.work, "checkout", "-q", "--detach", head)
+        env = {
+            **os.environ,
+            "GITHUB_EVENT_NAME": "workflow_dispatch",
+            "GITHUB_REF": "refs/heads/main",
+            "GITHUB_SHA": git(self.work, "rev-parse", "origin/main"),
+            "RELEASE_SOURCE_COMMIT": head,
+        }
+        result = subprocess.run(
+            ["bash", "scripts/verify-release-source.sh", "v1.0.2", head, "origin", "--require-existing"],
+            cwd=self.work,
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("2 commits from main", result.stdout)
 
     def test_backport_cannot_replay_commit_before_base_tag(self) -> None:
         head = self.backport(self.pre_base)

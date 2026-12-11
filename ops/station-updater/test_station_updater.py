@@ -1710,6 +1710,34 @@ class PearlUpdaterTests(unittest.TestCase):
         )
         self.assertIn(["systemctl", "enable", "macprovider-gateway.service"], commands)
 
+    def test_cutover_rollback_skips_disable_when_template_unit_not_installed(self):
+        self.cutover_fixture()
+        plan = updater_module.CutoverPlan("blue", True)
+        self.updater.cutover = plan
+        self.updater.journal = {"zero_downtime_coordinator_touched": True}
+        self.updater.running_gateway_colors = set()
+        self.assertFalse(self.updater.gateway_template_unit.exists())
+        commands = []
+        calls = []
+
+        def run(argv, **_kw):
+            commands.append(list(argv))
+            if argv[:2] == ["systemctl", "disable"]:
+                return subprocess.CompletedProcess(argv, 1, "", "Unit file macprovider-gateway@blue.service does not exist.")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        self.updater.run_command = run
+        self.updater.systemctl = lambda action, unit: calls.append((action, unit))
+        self.updater.coordinator_stop_grace = lambda stage: calls.append(("grace", stage))
+        self.updater.assert_unit_quiescent = lambda unit: calls.append(("quiescent", unit))
+        self.updater.local_coordinator_identity_ready = mock.Mock(return_value=True)
+        self.updater.stable_gateway_version = mock.Mock(return_value="v1.8.26")
+        previous = updater_module.RuntimeIdentity("v1.8.26", "v1.8.26", "1.8.26")
+        self.updater._restore_cutover_services(plan, previous)
+        self.assertNotIn(["systemctl", "disable", "macprovider-gateway@blue.service"], commands)
+        self.assertIn(["systemctl", "enable", "macprovider-gateway.service"], commands)
+        self.assertIn(("start", "macprovider-coordinator.service"), calls)
+
     def test_cutover_after_the_handoff_only_completes_forward(self):
         release = self.cutover_fixture()
         self.updater.cutover = updater_module.CutoverPlan("blue", False)

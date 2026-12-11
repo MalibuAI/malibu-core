@@ -2285,16 +2285,33 @@ func (s *Server) dispatchRoutedChat(
 	}
 	defer release()
 
-	videoMeter, videoErr := extractVideoInputMeterFromBody(rawBody)
-	if videoErr != nil {
+	hasVideoParts, videoCheckErr := requestHasVideoInputParts(rawBody)
+	if videoCheckErr != nil {
 		if spillover {
 			return false
 		}
 		demand.markGatewayFailure(http.StatusBadRequest, "invalid_video_input")
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_video_input", videoErr.Error())
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_video_input", videoCheckErr.Error())
+		return true
+	}
+	videoMeter := verifiedVideoInputMeterFromContext(r.Context())
+	if hasVideoParts && videoMeter == nil {
+		if spillover {
+			return false
+		}
+		demand.markGatewayFailure(http.StatusBadRequest, "invalid_video_input")
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_video_input", "Video input requires server-verified media metering")
 		return true
 	}
 	if videoMeter != nil {
+		if err := validateVerifiedVideoInputMeter(videoMeter); err != nil {
+			if spillover {
+				return false
+			}
+			demand.markGatewayFailure(http.StatusBadRequest, "invalid_video_input")
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_video_input", err.Error())
+			return true
+		}
 		if status, errType, code, msg, blocked := checkVideoInputFreeTierGate(subject, chat.Model); blocked {
 			if spillover {
 				return false

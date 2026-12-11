@@ -379,4 +379,81 @@ func TestRoutedBillingVideoInputVisualTokensSeparateAndReapAndNonVideoReject(t *
 	}); !errors.Is(err, ErrRoutedInvalid) {
 		t.Fatalf("expected ErrRoutedInvalid closing non-video hold with video_input, got %v", err)
 	}
+
+	// 4. Duration-only per_frame close settles against frozen estimated frames (> 0),
+	// while a zero-usage pre-dispatch error close refunds 0 video credits.
+	pfDur, err := ResolveVideoInputPrice(store.VideoInputRateCard(), "qwen3.5-27b", VideoInputUsage{DurationSeconds: 10})
+	if err != nil {
+		t.Fatalf("ResolveVideoInputPrice duration-only per_frame: %v", err)
+	}
+	durHold, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+		AccountID:                   "acct_vid2",
+		RequestID:                   "req-vid-dur-frame-1",
+		Model:                       "qwen3.5-27b",
+		NormalizedModel:             "qwen3.5-27b",
+		Funding:                     RoutedFundingPrepaid,
+		Day:                         "2026-12-11",
+		MaxPromptTokens:             10_000,
+		MaxOutputTokens:             1_000,
+		PromptRatePerMtok:           100_000,
+		CompletionRateMtok:          200_000,
+		GlobalMultiplierPPM:         1_000_000,
+		VideoPricingMode:            pfDur.PricingMode,
+		VideoMaxUnits:               pfDur.MaxUnits,
+		VideoUnitRate:               pfDur.UnitRate,
+		VideoRateCardSHA256:         pfDur.RateCardSHA256,
+		VideoVisualIncludedInPrompt: pfDur.VisualTokensIncludedInPrompt,
+		Now:                         now,
+	})
+	if err != nil {
+		t.Fatalf("AdmitRoutedHold durHold: %v", err)
+	}
+	durCharge, err := store.CloseRoutedHold(ctx, RoutedCloseInput{
+		HoldID:           durHold.HoldID,
+		PromptTokens:     1_000,
+		CompletionTokens: 100,
+		VideoInput:       &VideoInputUsage{DurationSeconds: 10}, // frames omitted
+		SettleReason:     "completed",
+		Now:              now.Add(time.Second),
+	})
+	if err != nil {
+		t.Fatalf("CloseRoutedHold durHold: %v", err)
+	}
+	if durCharge.VideoBilledUnits != 20 || durCharge.VideoCredits != 2_400 || durCharge.GrossCredits <= 2_400 {
+		t.Fatalf("duration-only per_frame close must bill estimated frames: %+v", durCharge)
+	}
+
+	refundHold, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+		AccountID:                   "acct_vid2",
+		RequestID:                   "req-vid-refund-1",
+		Model:                       "qwen3.5-27b",
+		NormalizedModel:             "qwen3.5-27b",
+		Funding:                     RoutedFundingPrepaid,
+		Day:                         "2026-12-11",
+		MaxPromptTokens:             10_000,
+		MaxOutputTokens:             1_000,
+		PromptRatePerMtok:           100_000,
+		CompletionRateMtok:          200_000,
+		GlobalMultiplierPPM:         1_000_000,
+		VideoPricingMode:            pfDur.PricingMode,
+		VideoMaxUnits:               pfDur.MaxUnits,
+		VideoUnitRate:               pfDur.UnitRate,
+		VideoRateCardSHA256:         pfDur.RateCardSHA256,
+		VideoVisualIncludedInPrompt: pfDur.VisualTokensIncludedInPrompt,
+		Now:                         now,
+	})
+	if err != nil {
+		t.Fatalf("AdmitRoutedHold refundHold: %v", err)
+	}
+	refundCharge, err := store.CloseRoutedHold(ctx, RoutedCloseInput{
+		HoldID:       refundHold.HoldID,
+		SettleReason: "upstream_error",
+		Now:          now.Add(time.Second),
+	})
+	if err != nil {
+		t.Fatalf("CloseRoutedHold refundHold: %v", err)
+	}
+	if refundCharge.VideoBilledUnits != 0 || refundCharge.VideoCredits != 0 || refundCharge.GrossCredits != 0 {
+		t.Fatalf("pre-dispatch error close must refund video hold in full: %+v", refundCharge)
+	}
 }

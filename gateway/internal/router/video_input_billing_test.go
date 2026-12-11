@@ -12,57 +12,51 @@ import (
 	"github.com/augstar/macprovider-gateway/internal/settlement/journal"
 )
 
-func TestExtractVideoInputMeterFromBody(t *testing.T) {
-	// Non-video request returns nil, nil.
-	m, err := extractVideoInputMeterFromBody([]byte(`{"model":"m","messages":[{"role":"user","content":"hello"}]}`))
-	if err != nil || m != nil {
-		t.Fatalf("non-video = (%+v, %v), want (nil, nil)", m, err)
+func TestRequestHasVideoInputPartsAndVerifiedMeterValidation(t *testing.T) {
+	// Non-video request returns false, nil.
+	has, err := requestHasVideoInputParts([]byte(`{"model":"m","messages":[{"role":"user","content":"hello"}]}`))
+	if err != nil || has {
+		t.Fatalf("non-video = (%v, %v), want (false, nil)", has, err)
 	}
 
-	// Chat completions with two video_url parts sums duration and frames.
-	body := []byte(`{
-		"model":"google/gemini-2.5-pro",
-		"messages":[{"role":"user","content":[
-			{"type":"text","text":"summarize"},
-			{"type":"video_url","video_url":{"url":"https://cdn.example/a.mp4","duration_seconds":12,"frames":24}},
-			{"type":"video_url","duration_seconds":8,"video_url":{"url":"https://cdn.example/b.mp4","visual_tokens":4096}}
-		]}]
-	}`)
-	m, err = extractVideoInputMeterFromBody(body)
-	if err != nil || m == nil {
-		t.Fatalf("valid video_url = (%+v, %v)", m, err)
-	}
-	if m.DurationSeconds != 20 || m.Frames != 24 || m.VisualTokens != 4096 {
-		t.Fatalf("unexpected summed meter: %+v", m)
+	// Chat completions video_url part detected.
+	has, err = requestHasVideoInputParts([]byte(`{"model":"m","messages":[{"role":"user","content":[{"type":"video_url","video_url":{"url":"https://cdn.example/a.mp4"}}]}]}`))
+	if err != nil || !has {
+		t.Fatalf("video_url = (%v, %v), want (true, nil)", has, err)
 	}
 
-	// Responses API input_video part.
-	respBody := []byte(`{"model":"m","input":[{"role":"user","content":[{"type":"input_video","duration_seconds":5}]}]}`)
-	m, err = extractVideoInputMeterFromBody(respBody)
-	if err != nil || m == nil || m.DurationSeconds != 5 {
-		t.Fatalf("input_video = (%+v, %v)", m, err)
+	// Responses API input_video part detected.
+	has, err = requestHasVideoInputParts([]byte(`{"model":"m","input":[{"role":"user","content":[{"type":"input_video","video_url":"https://cdn.example/a.mp4"}]}]}`))
+	if err != nil || !has {
+		t.Fatalf("input_video = (%v, %v), want (true, nil)", has, err)
 	}
 
-	// Equal top-level and nested duration_seconds on same part is not double-counted.
-	samePart := []byte(`{"messages":[{"role":"user","content":[{"type":"video_url","duration_seconds":10,"video_url":{"url":"https://cdn.example/a.mp4","duration_seconds":10}}]}]}`)
-	m, err = extractVideoInputMeterFromBody(samePart)
-	if err != nil || m == nil || m.DurationSeconds != 10 {
-		t.Fatalf("equal top/nested = (%+v, %v), want duration=10", m, err)
+	// Server-verified context round-trip + defensive copy.
+	inc := true
+	orig := &routedVideoInputPayload{DurationSeconds: 15, Frames: 30, VisualTokensIncludedInPrompt: &inc}
+	ctx := withVerifiedVideoInputMeter(context.Background(), orig)
+	orig.DurationSeconds = 1 // mutate caller copy
+	got := verifiedVideoInputMeterFromContext(ctx)
+	if got == nil || got.DurationSeconds != 15 || got.Frames != 30 {
+		t.Fatalf("verified meter round-trip failed: %+v", got)
+	}
+	if err := validateVerifiedVideoInputMeter(got); err != nil {
+		t.Fatalf("valid verified meter rejected: %v", err)
 	}
 
-	// Fail-closed cases: negative, float, overflow, conflicting, over-cap.
-	badBodies := []string{
-		`{"messages":[{"role":"user","content":[{"type":"video_url","duration_seconds":-1}]}]}`,
-		`{"messages":[{"role":"user","content":[{"type":"video_url","frames":1.5}]}]}`,
-		`{"messages":[{"role":"user","content":[{"type":"video_url","duration_seconds":999999999999999999999999}]}]}`,
-		`{"messages":[{"role":"user","content":[{"type":"video_url","duration_seconds":10,"video_url":{"duration_seconds":12}}]}]}`,
-		`{"messages":[{"role":"user","content":[{"type":"video_url","duration_seconds":3601}]}]}`,
-		`{"messages":[{"role":"user","content":[{"type":"video_url","frames":3601}]}]}`,
-		`{"messages":[{"role":"user","content":[{"type":"video_url","visual_tokens":10000001}]}]}`,
+	// Fail-closed validation on empty, negative, or over-cap verified meters.
+	badMeters := []*routedVideoInputPayload{
+		{},
+		{DurationSeconds: -1},
+		{Frames: -1},
+		{VisualTokens: -1},
+		{DurationSeconds: maxGatewayVideoInputDurationSeconds + 1},
+		{Frames: maxGatewayVideoInputFrames + 1},
+		{VisualTokens: maxGatewayVideoInputVisualTokens + 1},
 	}
-	for _, b := range badBodies {
-		if got, err := extractVideoInputMeterFromBody([]byte(b)); err == nil {
-			t.Errorf("expected error for %s, got %+v", b, got)
+	for _, bm := range badMeters {
+		if err := validateVerifiedVideoInputMeter(bm); err == nil {
+			t.Errorf("expected error for invalid verified meter %+v", bm)
 		}
 	}
 }
@@ -72,9 +66,13 @@ func TestCheckVideoInputFreeTierGate(t *testing.T) {
 	if status, _, code, _, blocked := checkVideoInputFreeTierGate(usageSubject{DemoIdentity: "demo-1"}, "google/gemini-2.5-pro"); !blocked || status != http.StatusForbidden || code != "video_input_requires_paid_account" {
 		t.Fatalf("demo session gate = (%d, %q, %v)", status, code, blocked)
 	}
-	// Free SKU blocked.
-	if status, _, code, _, blocked := checkVideoInputFreeTierGate(usageSubject{AccountID: "acct-1"}, "meta-llama/llama-3.2-3b-instruct-free"); !blocked || status != http.StatusForbidden || code != "video_input_requires_paid_account" {
-		t.Fatalf("free SKU gate = (%d, %q, %v)", status, code, blocked)
+	// Declared $0 free SKU blocked (SPEC-005 §2.1a D1a).
+	if status, _, code, _, blocked := checkVideoInputFreeTierGate(usageSubject{AccountID: "acct-1"}, "mlx-community/llama-3.2-3b-instruct-4bit-free"); !blocked || status != http.StatusForbidden || code != "video_input_requires_paid_account" {
+		t.Fatalf("declared free SKU gate = (%d, %q, %v)", status, code, blocked)
+	}
+	// Non-declared -free model ID (bills as paid model per D1a) is NOT blocked by free-SKU check.
+	if _, _, _, _, blocked := checkVideoInputFreeTierGate(usageSubject{AccountID: "acct-1"}, "google/gemini-2.5-pro-free"); blocked {
+		t.Fatal("non-declared -free paid model should not be blocked by free-SKU gate")
 	}
 	// Funded paid account + paid model allowed.
 	if _, _, _, _, blocked := checkVideoInputFreeTierGate(usageSubject{AccountID: "acct-1"}, "google/gemini-2.5-pro"); blocked {

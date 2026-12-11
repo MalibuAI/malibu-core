@@ -2,16 +2,23 @@ package router
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
+
+	"github.com/augstar/macprovider-gateway/internal/config"
 )
 
 const (
 	// Buyer-visible response headers for metered video input requests (#64).
+	// On non-streaming responses all three headers are stamped after hold close.
+	// On SSE streaming responses HTTP headers are committed before stream
+	// completion and final usage settlement, so only X-Malibu-Video-Pricing-Mode
+	// is emitted on the HTTP 200 response.
 	videoPricingModeHeader = "X-Malibu-Video-Pricing-Mode"
 	videoBilledUnitsHeader = "X-Malibu-Video-Billed-Units"
 	videoCreditsHeader     = "X-Malibu-Video-Credits"
@@ -24,7 +31,16 @@ const (
 
 var (
 	errInvalidVideoInputMetadata = errors.New("invalid video input metadata")
+
+	// declaredFreeVideoModels mirrors coordinator billing's wholesaleFreeModels
+	// (SPEC-005 §2.1a D1a) so free-tier video gating matches actual $0 SKUs
+	// rather than blocking paid models whose public id happens to end in -free.
+	declaredFreeVideoModels = map[string]struct{}{
+		"meta-llama/llama-3.2-3b-instruct": {},
+	}
 )
+
+type verifiedVideoInputMeterCtxKey struct{}
 
 // routedVideoInputPayload mirrors coordinator billing.VideoInputUsage on the
 // /internal/routed-billing/{admit,close} wire contract.
@@ -42,86 +58,75 @@ func (p *routedVideoInputPayload) hasAny() bool {
 	return p.DurationSeconds != 0 || p.Frames != 0 || p.VisualTokens != 0
 }
 
-// extractVideoInputMeterFromBody inspects chat-completions ("messages") or
-// Responses API ("input") JSON bodies for video_url / input_video parts and
-// aggregates any bounded duration_seconds / frames / visual_tokens metering
-// hints for pre-flight quota/balance hold estimation.
-//
-// Returns (nil, nil) when the request contains no video input parts.
-// Fails closed with an error if any video part carries negative, non-integer,
-// or over-cap metering values.
-func extractVideoInputMeterFromBody(rawBody []byte) (*routedVideoInputPayload, error) {
-	if !bytes.Contains(rawBody, []byte(`"video_url"`)) && !bytes.Contains(rawBody, []byte(`"input_video"`)) {
-		return nil, nil
+// withVerifiedVideoInputMeter attaches server-verified video media dimensions
+// (probed from the actual media container / extracted frames by #63) to ctx.
+// Client-declared request JSON fields are never trusted for billing.
+func withVerifiedVideoInputMeter(ctx context.Context, meter *routedVideoInputPayload) context.Context {
+	if meter == nil {
+		return ctx
 	}
-	dec := json.NewDecoder(bytes.NewReader(rawBody))
-	dec.UseNumber()
-	var root map[string]any
-	if err := dec.Decode(&root); err != nil {
-		return nil, fmt.Errorf("%w: invalid json", errInvalidVideoInputMetadata)
+	cp := *meter
+	if meter.VisualTokensIncludedInPrompt != nil {
+		b := *meter.VisualTokensIncludedInPrompt
+		cp.VisualTokensIncludedInPrompt = &b
 	}
-	var foundVideo bool
-	var out routedVideoInputPayload
+	return context.WithValue(ctx, verifiedVideoInputMeterCtxKey{}, &cp)
+}
 
-	inspectPart := func(part map[string]any) error {
-		typ, _ := part["type"].(string)
-		if typ != "video_url" && typ != "input_video" {
-			return nil
-		}
-		foundVideo = true
-		nested, _ := part["video_url"].(map[string]any)
-		parseMerged := func(key string) (int64, bool, error) {
-			topVal, topOK, err := parseNonNegInt64Field(part, key)
-			if err != nil {
-				return 0, false, err
-			}
-			var nestVal int64
-			var nestOK bool
-			if nested != nil {
-				nestVal, nestOK, err = parseNonNegInt64Field(nested, key)
-				if err != nil {
-					return 0, false, err
-				}
-			}
-			if topOK && nestOK {
-				if topVal != nestVal {
-					return 0, false, fmt.Errorf("%w: conflicting %s values on video part", errInvalidVideoInputMetadata, key)
-				}
-				return topVal, true, nil
-			}
-			if nestOK {
-				return nestVal, true, nil
-			}
-			return topVal, topOK, nil
-		}
-		if v, present, err := parseMerged("duration_seconds"); err != nil {
-			return err
-		} else if present {
-			if v > maxGatewayVideoInputDurationSeconds || out.DurationSeconds > maxGatewayVideoInputDurationSeconds-v {
-				return fmt.Errorf("%w: duration_seconds exceeds cap %d", errInvalidVideoInputMetadata, maxGatewayVideoInputDurationSeconds)
-			}
-			out.DurationSeconds += v
-		}
-		if v, present, err := parseMerged("frames"); err != nil {
-			return err
-		} else if present {
-			if v > maxGatewayVideoInputFrames || out.Frames > maxGatewayVideoInputFrames-v {
-				return fmt.Errorf("%w: frames exceeds cap %d", errInvalidVideoInputMetadata, maxGatewayVideoInputFrames)
-			}
-			out.Frames += v
-		}
-		if v, present, err := parseMerged("visual_tokens"); err != nil {
-			return err
-		} else if present {
-			if v > maxGatewayVideoInputVisualTokens || out.VisualTokens > maxGatewayVideoInputVisualTokens-v {
-				return fmt.Errorf("%w: visual_tokens exceeds cap %d", errInvalidVideoInputMetadata, maxGatewayVideoInputVisualTokens)
-			}
-			out.VisualTokens += v
-		}
+// verifiedVideoInputMeterFromContext returns the server-verified video meter
+// attached to ctx, or nil when no verified media probe populated it.
+func verifiedVideoInputMeterFromContext(ctx context.Context) *routedVideoInputPayload {
+	if ctx == nil {
 		return nil
 	}
+	meter, _ := ctx.Value(verifiedVideoInputMeterCtxKey{}).(*routedVideoInputPayload)
+	if meter == nil {
+		return nil
+	}
+	cp := *meter
+	if meter.VisualTokensIncludedInPrompt != nil {
+		b := *meter.VisualTokensIncludedInPrompt
+		cp.VisualTokensIncludedInPrompt = &b
+	}
+	return &cp
+}
 
-	inspectMessages := func(items []any) error {
+// validateVerifiedVideoInputMeter enforces bounded, non-negative dimensions on
+// a server-verified video input meter before admission.
+func validateVerifiedVideoInputMeter(m *routedVideoInputPayload) error {
+	if m == nil {
+		return nil
+	}
+	if m.DurationSeconds < 0 || m.Frames < 0 || m.VisualTokens < 0 {
+		return fmt.Errorf("%w: negative video input dimension", errInvalidVideoInputMetadata)
+	}
+	if !m.hasAny() {
+		return fmt.Errorf("%w: video input meter requires at least one positive dimension", errInvalidVideoInputMetadata)
+	}
+	if m.DurationSeconds > maxGatewayVideoInputDurationSeconds {
+		return fmt.Errorf("%w: duration_seconds exceeds cap %d", errInvalidVideoInputMetadata, maxGatewayVideoInputDurationSeconds)
+	}
+	if m.Frames > maxGatewayVideoInputFrames {
+		return fmt.Errorf("%w: frames exceeds cap %d", errInvalidVideoInputMetadata, maxGatewayVideoInputFrames)
+	}
+	if m.VisualTokens > maxGatewayVideoInputVisualTokens {
+		return fmt.Errorf("%w: visual_tokens exceeds cap %d", errInvalidVideoInputMetadata, maxGatewayVideoInputVisualTokens)
+	}
+	return nil
+}
+
+// requestHasVideoInputParts reports whether rawBody contains any chat
+// ("messages") or Responses API ("input") video_url / input_video content part.
+// It inspects structure only and never trusts client-declared billing numbers.
+func requestHasVideoInputParts(rawBody []byte) (bool, error) {
+	if !bytes.Contains(rawBody, []byte(`"video_url"`)) && !bytes.Contains(rawBody, []byte(`"input_video"`)) {
+		return false, nil
+	}
+	var root map[string]any
+	if err := json.Unmarshal(rawBody, &root); err != nil {
+		return false, fmt.Errorf("%w: invalid json", errInvalidVideoInputMetadata)
+	}
+	checkItems := func(items []any) bool {
 		for _, item := range items {
 			msg, ok := item.(map[string]any)
 			if !ok {
@@ -136,55 +141,43 @@ func extractVideoInputMeterFromBody(rawBody []byte) (*routedVideoInputPayload, e
 				if !ok {
 					continue
 				}
-				if err := inspectPart(part); err != nil {
-					return err
+				typ, _ := part["type"].(string)
+				if typ == "video_url" || typ == "input_video" {
+					return true
 				}
 			}
 		}
-		return nil
+		return false
 	}
-
-	if msgs, ok := root["messages"].([]any); ok {
-		if err := inspectMessages(msgs); err != nil {
-			return nil, err
-		}
+	if msgs, ok := root["messages"].([]any); ok && checkItems(msgs) {
+		return true, nil
 	}
-	if inputs, ok := root["input"].([]any); ok {
-		if err := inspectMessages(inputs); err != nil {
-			return nil, err
-		}
+	if inputs, ok := root["input"].([]any); ok && checkItems(inputs) {
+		return true, nil
 	}
-	if !foundVideo {
-		return nil, nil
-	}
-	return &out, nil
+	return false, nil
 }
 
-func parseNonNegInt64Field(m map[string]any, key string) (int64, bool, error) {
-	raw, ok := m[key]
-	if !ok || raw == nil {
-		return 0, false, nil
+// isDeclaredFreeVideoSKU matches SPEC-005 §2.1a (D1a): only a -free wire id
+// that resolves through NormalizeModelKey to a declared free model bills $0.
+func isDeclaredFreeVideoSKU(model string) bool {
+	raw := strings.ToLower(strings.TrimSpace(model))
+	if !strings.HasSuffix(raw, "-free") {
+		return false
 	}
-	num, ok := raw.(json.Number)
-	if !ok {
-		return 0, false, fmt.Errorf("%w: %s must be a non-negative integer", errInvalidVideoInputMetadata, key)
-	}
-	v, err := strconv.ParseInt(num.String(), 10, 64)
-	if err != nil || v < 0 {
-		return 0, false, fmt.Errorf("%w: %s must be a non-negative integer", errInvalidVideoInputMetadata, key)
-	}
-	return v, true, nil
+	_, ok := declaredFreeVideoModels[config.NormalizeModelKey(raw)]
+	return ok
 }
 
 // checkVideoInputFreeTierGate enforces free-tier gating for video inputs (#64):
-// demo sessions and declared -free SKUs cannot submit video inputs without a
+// demo sessions and declared $0 free SKUs cannot submit video inputs without a
 // paid/funded account path.
 func checkVideoInputFreeTierGate(subject usageSubject, model string) (status int, errType, code, msg string, blocked bool) {
 	if subject.DemoIdentity != "" || strings.TrimSpace(subject.AccountID) == "" {
 		return http.StatusForbidden, "permission_error", "video_input_requires_paid_account",
 			"Video input requires a funded account; demo sessions are not eligible", true
 	}
-	if strings.HasSuffix(strings.ToLower(strings.TrimSpace(model)), "-free") {
+	if isDeclaredFreeVideoSKU(model) {
 		return http.StatusForbidden, "permission_error", "video_input_requires_paid_account",
 			"Video input is not available on free-tier models", true
 	}
@@ -192,8 +185,8 @@ func checkVideoInputFreeTierGate(subject usageSubject, model string) (status int
 }
 
 // buildRoutedVideoCloseInput builds the close-time video_input payload from the
-// admitted video meter and any upstream-reported visual tokens. Returns nil for
-// non-video holds so pre-#64 coordinators never see unknown JSON fields.
+// server-verified admitted video meter and any upstream-reported visual tokens.
+// Returns nil for non-video holds so pre-#64 coordinators never see unknown JSON fields.
 func buildRoutedVideoCloseInput(admitVideoMode string, admitted *routedVideoInputPayload, reportedVisualTokens int64, includedInPrompt bool) *routedVideoInputPayload {
 	if strings.TrimSpace(admitVideoMode) == "" {
 		return nil
@@ -213,7 +206,7 @@ func buildRoutedVideoCloseInput(admitVideoMode string, admitted *routedVideoInpu
 }
 
 // writeVideoInputUsageHeaders stamps buyer-visible video input metering headers
-// on responses settled with video input pricing.
+// on non-streaming responses settled with video input pricing.
 func writeVideoInputUsageHeaders(h http.Header, mode string, billedUnits, credits int64) {
 	if h == nil || strings.TrimSpace(mode) == "" {
 		return

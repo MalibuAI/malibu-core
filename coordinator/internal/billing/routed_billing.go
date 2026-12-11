@@ -716,6 +716,14 @@ func (s *Store) CloseRoutedHold(ctx context.Context, in RoutedCloseInput) (Route
 			}
 			if hold.VideoPricingMode != "" {
 				rawUnits := videoInputUnitsForMode(hold.VideoPricingMode, in.VideoInput)
+				if rawUnits == 0 && ((in.VideoInput != nil && in.VideoInput.HasAny()) || promptTok > 0 || compTok > 0) {
+					// When a request was served (or closed with an estimated
+					// dimension such as duration_seconds on a per_frame model)
+					// and the direct billing unit was not reported at close,
+					// settle against the frozen admitted unit estimate rather
+					// than billing zero video credits.
+					rawUnits = hold.VideoMaxUnits
+				}
 				if rawUnits < 0 {
 					rawUnits = 0
 				} else if rawUnits > hold.VideoMaxUnits {

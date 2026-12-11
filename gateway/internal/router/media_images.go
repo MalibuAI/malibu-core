@@ -11,6 +11,7 @@ import (
 	_ "image/jpeg" // image.DecodeConfig for uploads
 	_ "image/png"  // image.DecodeConfig for uploads
 	"io"
+	"log/slog"
 	"mime"
 	"mime/multipart"
 	"net/http"
@@ -219,6 +220,43 @@ func (s *Server) handleImageEdits(w http.ResponseWriter, r *http.Request) {
 	s.handleImages(w, r, true)
 }
 
+// mediaFundedTTL is how long a coordinator balance answer showing money is
+// trusted for a prepaid account's image jobs.
+const mediaFundedTTL = 60 * time.Second
+
+// isUnfundedMediaAccount reports a key-only account (instant signup, or a
+// prepaid account created without sign-in) with no evidence of money. Such
+// an account can only pay through its prepaid balance, so it could never
+// pass the media admit; refusing it before the job slot and the journal
+// keeps free accounts from holding either. Evidence of money is only a
+// coordinator balance answer, never the optimistic prepaid marker a payment
+// attempt sets. The probe caches its own negative answers.
+func (s *Server) isUnfundedMediaAccount(ctx context.Context, accountID string) bool {
+	switch {
+	case isInstantSignupAccount(accountID):
+		return s.isInstantSignupBounded(accountID) && !s.probePrepaidBalanceAndNote(ctx, accountID)
+	case isPrepaidAccount(accountID):
+		now := time.Now()
+		if v, ok := s.mediaFunded.Load(accountID); ok && now.Before(v.(time.Time)) {
+			return false
+		}
+		if s.probePrepaidBalanceAndNote(ctx, accountID) {
+			s.mediaFunded.Store(accountID, now.Add(mediaFundedTTL))
+			if s.mediaFundedStores.Add(1)%256 == 0 {
+				s.mediaFunded.Range(func(k, v any) bool {
+					if !now.Before(v.(time.Time)) {
+						s.mediaFunded.CompareAndDelete(k, v)
+					}
+					return true
+				})
+			}
+			return false
+		}
+		return true
+	}
+	return false
+}
+
 func (s *Server) handleImages(w http.ResponseWriter, r *http.Request, edit bool) {
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
@@ -253,19 +291,18 @@ func (s *Server) handleImages(w http.ResponseWriter, r *http.Request, edit bool)
 	}
 	// An unfunded instant-signup account could never pass the media admit;
 	// refuse it before it can hold a job slot with a slow upload.
-	// A funded instant account whose marker is stale is re-probed once (the
-	// probe has its own per-account cooldown).
-	if s.isInstantSignupBounded(validation.AccountID) &&
-		!s.probePrepaidBalanceAndNote(r.Context(), validation.AccountID) {
-		writeError(w, http.StatusPaymentRequired, "insufficient_balance", "insufficient_balance", "Insufficient balance. "+malibuPlansOffer+".")
-		return
-	}
 	if s.imageDrain.isDraining() {
 		writeError(w, http.StatusServiceUnavailable, "server_error", "routed_backend_busy", "The gateway is restarting; retry shortly")
 		return
 	}
 	// Rate and concurrency admission come before any body bytes are held.
 	if !s.admitChatStart(w, r, validation.AccountID) {
+		return
+	}
+	// A funded instant account whose marker is stale is re-probed once (the
+	// probe has its own per-account cooldown).
+	if s.isUnfundedMediaAccount(r.Context(), validation.AccountID) {
+		writeError(w, http.StatusPaymentRequired, "insufficient_balance", "insufficient_balance", "Insufficient balance. "+malibuPlansOffer+".")
 		return
 	}
 	if !s.imageJobs.acquire(validation.AccountID, s.routerBackend.cfg.ImageJobConcurrency()) {
@@ -632,7 +669,14 @@ func (s *Server) callMediaBilling(ctx context.Context, path string, payload any,
 	// unexpected 4xx) is treated as definite too, never as success.
 	e.coordinatorCode = env.Error.Code
 	if e.coordinatorCode == "" {
-		e.coordinatorCode = "unknown"
+		switch call.status {
+		case http.StatusUnauthorized, http.StatusNotFound, http.StatusMethodNotAllowed:
+			// An auth or route answer with no billing code (a proxy, or a
+			// coordinator without the media routes) says nothing about the
+			// hold: transient, like no answer.
+		default:
+			e.coordinatorCode = "unknown"
+		}
 	}
 	switch env.Error.Code {
 	case "media_model_unpriced":
@@ -737,23 +781,79 @@ func (s *Server) confirmImageCharge(ctx context.Context, holdID string, delivere
 	return 0, imageChargeUnknown
 }
 
+// closeMediaJob sends a decided refund close for a job, re-sending it on
+// transient failures. Confirmed (or already closed) jobs are sealed; an
+// unconfirmed close is journaled for recovery to re-send identically.
+func (s *Server) closeMediaJob(ctx context.Context, job imageJob, req mediaBillingCloseRequest) {
+	var charge mediaBillingCharge
+	berr := s.callMediaBillingRetrying(ctx, mediaBillingClosePath, req, &charge, mediaBillingRetryWaits)
+	if berr == nil || mediaCloseAnswerIsFinal(berr.coordinatorCode) {
+		s.sealMediaAdmit(job.accountID, job.mediaRequestID)
+		return
+	}
+	if err := s.writeMediaCloseEffect(job.accountID, job.mediaRequestID, req); err != nil {
+		// The admit record is still unsealed; recovery re-admits and closes
+		// the hold failed.
+		slog.Warn("media close journal write failed; recovery will close the hold from its admit record",
+			"account_id", job.accountID, "request_id", job.mediaRequestID, "hold_id", req.HoldID, "error", err)
+	}
+}
+
 func (s *Server) runImageJob(w http.ResponseWriter, r *http.Request, job imageJob, release func()) {
-	// Admission is detached from the buyer's connection and re-sent on
-	// transient failures (an identical admit returns the stored hold), so a
-	// lost answer does not strand a hold the gateway never learned about.
-	var hold mediaBillingHold
-	if berr := s.callMediaBillingRetrying(r.Context(), mediaBillingAdmitPath, mediaBillingAdmitRequest{
+	admitReq := mediaBillingAdmitRequest{
 		AccountID: job.accountID, RequestID: job.mediaRequestID, Model: job.model.ID, Kind: "image",
 		Size: job.size, Quality: job.quality, Units: int64(job.n), Funding: "auto", KeyID: job.keyID,
-	}, &hold, mediaBillingRetryWaits); berr != nil {
+	}
+	// The job is tracked before its journal record exists, so recovery can
+	// never re-drive it while it runs here.
+	// A recent final refusal for this account, key or price is answered
+	// again without a journal write or an admit.
+	if berr := s.cachedMediaRefusal(admitReq); berr != nil {
+		writeError(w, berr.status, berr.typ, berr.code, berr.msg)
+		return
+	}
+	if s.mediaRefusalBudgetSpent(job.accountID) {
+		writeError(w, http.StatusTooManyRequests, "rate_limit_error", "rate_limited", "Too many refused image requests; check your balance and retry in a minute")
+		return
+	}
+	untrack := s.trackMediaJob(job.mediaRequestID)
+	defer untrack()
+	// No admit without a durable record of it (media_journal.go): whatever
+	// happens to this process from here on, recovery can find and close the
+	// hold.
+	if !s.mediaJournalHasRoom() {
+		slog.Error("settlement journal is near its byte cap; refusing new media jobs so chat and routed settlement keep their journal",
+			"account_id", job.accountID, "request_id", job.mediaRequestID)
+		writeError(w, http.StatusServiceUnavailable, "server_error", "media_billing_unavailable", "Image billing is temporarily unavailable; retry shortly")
+		return
+	}
+	if err := s.writeMediaAdmitEffect(admitReq); err != nil {
+		slog.Error("media admit journal write failed; refusing the image job before admission",
+			"account_id", job.accountID, "request_id", job.mediaRequestID, "error", err)
+		writeError(w, http.StatusServiceUnavailable, "server_error", "media_billing_unavailable", "Image billing is temporarily unavailable; retry shortly")
+		return
+	}
+	// Admission is detached from the buyer's connection and re-sent on
+	// transient failures (an identical admit returns the stored hold).
+	var hold mediaBillingHold
+	if berr := s.callMediaBillingRetrying(r.Context(), mediaBillingAdmitPath, admitReq, &hold, mediaBillingRetryWaits); berr != nil {
+		if mediaAdmitRefusalIsFinal(berr.coordinatorCode) {
+			s.sealMediaAdmit(job.accountID, job.mediaRequestID)
+			s.rememberMediaRefusal(admitReq, berr)
+		}
+		// Every admit that ended without a hold wrote a journal record, so
+		// it counts toward the account's budget, transient failures too
+		// (e.g. a coordinator without the media routes mid-rollout).
+		s.countMediaRefusal(job.accountID)
+		// Otherwise the record stays unsealed: recovery re-sends the
+		// identical admit and closes any hold that did land.
 		writeError(w, berr.status, berr.typ, berr.code, berr.msg)
 		return
 	}
 	if strings.TrimSpace(hold.HoldID) == "" || hold.Status != "active" || hold.MaxUnits != int64(job.n) {
 		// Never run a job the coordinator did not hold for exactly.
 		if hold.HoldID != "" && hold.Status == "active" {
-			var charge mediaBillingCharge
-			_ = s.callMediaBillingRetrying(r.Context(), mediaBillingClosePath, mediaBillingCloseRequest{HoldID: hold.HoldID, Outcome: "failed"}, &charge, mediaBillingRetryWaits)
+			s.closeMediaJob(r.Context(), job, mediaBillingCloseRequest{HoldID: hold.HoldID, Outcome: "failed"})
 		}
 		writeError(w, http.StatusServiceUnavailable, "server_error", "media_billing_unavailable", "Image billing is temporarily unavailable; retry shortly")
 		return
@@ -772,13 +872,18 @@ func (s *Server) runImageJob(w http.ResponseWriter, r *http.Request, job imageJo
 		if upErr.code == "image_upstream_timeout" {
 			outcome = "timed_out"
 		}
-		var charge mediaBillingCharge
-		_ = s.callMediaBillingRetrying(r.Context(), mediaBillingClosePath, mediaBillingCloseRequest{HoldID: hold.HoldID, Outcome: outcome}, &charge, mediaBillingRetryWaits)
+		s.closeMediaJob(r.Context(), job, mediaBillingCloseRequest{HoldID: hold.HoldID, Outcome: outcome})
 		writeError(w, upErr.status, upErr.typ, upErr.code, upErr.msg)
 		return
 	}
 	delivered := int64(min(len(result.Data), job.n))
 	billed, state := s.confirmImageCharge(r.Context(), hold.HoldID, delivered)
+	if state != imageChargeUnknown {
+		s.sealMediaAdmit(job.accountID, job.mediaRequestID)
+	}
+	// An unknown outcome leaves the admit record unsealed: recovery closes
+	// the hold failed if it is still open (these images were not
+	// delivered), and seals it if the charge did land.
 	release()
 	// SPEC-005 §2.1e.4: deliver only after a confirmed succeeded charge.
 	switch state {

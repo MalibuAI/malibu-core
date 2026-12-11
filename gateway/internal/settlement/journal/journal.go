@@ -90,6 +90,15 @@ const (
 	EffectSettle         = "settle"
 	EffectRoutedDispatch = "routed_dispatch"
 	EffectRoutedClose    = "routed_close"
+	// EffectMediaAdmit is written (fsynced) BEFORE a media admit is sent and
+	// carries the whole admit request. The coordinator answers an identical
+	// admit with the stored active hold, so recovery can always find the
+	// hold, even when the admit answer was lost, and close it failed.
+	EffectMediaAdmit = "media_admit"
+	// EffectMediaClose is a decided media close whose answer was never
+	// confirmed; recovery re-sends it identically. It supersedes the job's
+	// EffectMediaAdmit.
+	EffectMediaClose = "media_close"
 )
 
 // Seal results.
@@ -184,6 +193,20 @@ type Record struct {
 	RoutedPromptCacheHitRatePerMtok *int64 `json:"routed_prompt_cache_hit_rate_per_mtok,omitempty"`
 	RoutedUseBound                  bool   `json:"routed_use_bound,omitempty"`
 	RoutedSettleReason              string `json:"routed_settle_reason,omitempty"`
+
+	// Media job metadata (SPEC-005 §2.1e, SPEC-006-R032). A media_admit
+	// record carries the admit request; a media_close record carries the
+	// hold id, outcome and delivered units of the close.
+	MediaModel          string `json:"media_model,omitempty"`
+	MediaKind           string `json:"media_kind,omitempty"`
+	MediaSize           string `json:"media_size,omitempty"`
+	MediaQuality        string `json:"media_quality,omitempty"`
+	MediaUnits          int64  `json:"media_units,omitempty"`
+	MediaFunding        string `json:"media_funding,omitempty"`
+	MediaKeyID          string `json:"media_key_id,omitempty"`
+	MediaHoldID         string `json:"media_hold_id,omitempty"`
+	MediaOutcome        string `json:"media_outcome,omitempty"`
+	MediaDeliveredUnits int64  `json:"media_delivered_units,omitempty"`
 
 	// Seal payload (kind == KindSeal): SealSettled or SealUsageEvent.
 	Result string `json:"result,omitempty"`

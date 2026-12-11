@@ -116,12 +116,24 @@ type Server struct {
 	demandRetentionStop                   chan struct{}
 	// modelSlots holds the limits.model_shared_concurrency places, keyed by
 	// normalized model id. Read-only after New.
-	modelSlots         map[string]*modelSlots
-	modelSlotWait      time.Duration
-	routerBackend      *routerBackendManager
-	createdAt          int64
-	routedMu           sync.Mutex
-	routedInFlight     map[string]struct{}
+	modelSlots     map[string]*modelSlots
+	modelSlotWait  time.Duration
+	routerBackend  *routerBackendManager
+	createdAt      int64
+	routedMu       sync.Mutex
+	routedInFlight map[string]struct{}
+	// mediaMu guards mediaInFlight: media request ids of jobs running in
+	// this process, which journal recovery must not re-drive.
+	mediaMu       sync.Mutex
+	mediaInFlight map[string]struct{}
+	// mediaRefusals caches final media admit refusals (media_journal.go).
+	mediaRefusals            sync.Map
+	mediaRefusalStores       atomic.Int64
+	mediaRefusalWindows      sync.Map
+	mediaRefusalWindowStores atomic.Int64
+	// mediaFunded caches coordinator evidence that a prepaid account has money.
+	mediaFunded        sync.Map
+	mediaFundedStores  atomic.Int64
 	imageJobs          imageJobLimiter
 	imageDrain         imageDrainState
 	prepaidZeroProbeMu sync.Mutex

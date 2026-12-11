@@ -30,6 +30,12 @@ CREATE TABLE IF NOT EXISTS routed_holds (
     completion_rate_per_mtok INTEGER NOT NULL CHECK(completion_rate_per_mtok > 0),
     global_multiplier_ppm INTEGER NOT NULL CHECK(global_multiplier_ppm > 0),
     wholesale_applied INTEGER NOT NULL DEFAULT 0 CHECK(wholesale_applied IN (0,1)),
+    video_pricing_mode TEXT NOT NULL DEFAULT '',
+    video_max_units INTEGER NOT NULL DEFAULT 0 CHECK(video_max_units >= 0),
+    video_unit_rate INTEGER NOT NULL DEFAULT 0 CHECK(video_unit_rate >= 0),
+    video_bound_credits INTEGER NOT NULL DEFAULT 0 CHECK(video_bound_credits >= 0),
+    video_rate_card_sha256 TEXT NOT NULL DEFAULT '',
+    video_visual_included_in_prompt INTEGER NOT NULL DEFAULT 1 CHECK(video_visual_included_in_prompt IN (0,1)),
     status TEXT NOT NULL CHECK(status IN ('active','closed')),
     created_at TEXT NOT NULL,
     closed_at TEXT NULL
@@ -52,6 +58,11 @@ CREATE TABLE IF NOT EXISTS routed_billing_charges (
     completion_rate_per_mtok INTEGER NOT NULL CHECK(completion_rate_per_mtok > 0),
     global_multiplier_ppm INTEGER NOT NULL CHECK(global_multiplier_ppm > 0),
     wholesale_applied INTEGER NOT NULL DEFAULT 0 CHECK(wholesale_applied IN (0,1)),
+    video_pricing_mode TEXT NOT NULL DEFAULT '',
+    video_billed_units INTEGER NOT NULL DEFAULT 0 CHECK(video_billed_units >= 0),
+    video_unit_rate INTEGER NOT NULL DEFAULT 0 CHECK(video_unit_rate >= 0),
+    video_credits INTEGER NOT NULL DEFAULT 0 CHECK(video_credits >= 0),
+    video_visual_tokens_deducted INTEGER NOT NULL DEFAULT 0 CHECK(video_visual_tokens_deducted >= 0),
     provider_share_bps INTEGER NOT NULL DEFAULT 0 CHECK(provider_share_bps = 0),
     gross_credits INTEGER NOT NULL CHECK(gross_credits >= 0),
     provider_credits INTEGER NOT NULL DEFAULT 0 CHECK(provider_credits = 0),
@@ -99,28 +110,40 @@ type RoutedHoldAdmission struct {
 	// KeyID is the API key that started the request, empty without one
 	// (SPEC-052-R006).
 	KeyID string
-	Now   time.Time
+	// Optional frozen video-input pricing snapshot (SPEC-005 §2.1d, #64).
+	VideoPricingMode            string
+	VideoMaxUnits               int64
+	VideoUnitRate               int64
+	VideoRateCardSHA256         string
+	VideoVisualIncludedInPrompt bool
+	Now                         time.Time
 }
 
 type RoutedHold struct {
-	HoldID                    string `json:"hold_id"`
-	AccountID                 string `json:"account_id"`
-	RequestID                 string `json:"request_id"`
-	Model                     string `json:"model"`
-	NormalizedModel           string `json:"normalized_model"`
-	Funding                   string `json:"funding"`
-	Day                       string `json:"day"`
-	MaxPromptTokens           int64  `json:"max_prompt_tokens"`
-	MaxOutputTokens           int64  `json:"max_output_tokens"`
-	BoundCredits              int64  `json:"bound_credits"`
-	PromptRatePerMtok         int64  `json:"prompt_rate_per_mtok"`
-	PromptCacheHitRatePerMtok int64  `json:"prompt_cache_hit_rate_per_mtok"`
-	CompletionRateMtok        int64  `json:"completion_rate_per_mtok"`
-	GlobalMultiplierPPM       int64  `json:"global_multiplier_ppm"`
-	WholesaleApplied          bool   `json:"wholesale_applied,omitempty"`
-	Status                    string `json:"status"`
-	CreatedAt                 string `json:"created_at"`
-	ClosedAt                  string `json:"closed_at,omitempty"`
+	HoldID                      string `json:"hold_id"`
+	AccountID                   string `json:"account_id"`
+	RequestID                   string `json:"request_id"`
+	Model                       string `json:"model"`
+	NormalizedModel             string `json:"normalized_model"`
+	Funding                     string `json:"funding"`
+	Day                         string `json:"day"`
+	MaxPromptTokens             int64  `json:"max_prompt_tokens"`
+	MaxOutputTokens             int64  `json:"max_output_tokens"`
+	BoundCredits                int64  `json:"bound_credits"`
+	PromptRatePerMtok           int64  `json:"prompt_rate_per_mtok"`
+	PromptCacheHitRatePerMtok   int64  `json:"prompt_cache_hit_rate_per_mtok"`
+	CompletionRateMtok          int64  `json:"completion_rate_per_mtok"`
+	GlobalMultiplierPPM         int64  `json:"global_multiplier_ppm"`
+	WholesaleApplied            bool   `json:"wholesale_applied,omitempty"`
+	VideoPricingMode            string `json:"video_pricing_mode,omitempty"`
+	VideoMaxUnits               int64  `json:"video_max_units,omitempty"`
+	VideoUnitRate               int64  `json:"video_unit_rate,omitempty"`
+	VideoBoundCredits           int64  `json:"video_bound_credits,omitempty"`
+	VideoRateCardSHA256         string `json:"video_rate_card_sha256,omitempty"`
+	VideoVisualIncludedInPrompt bool   `json:"video_visual_included_in_prompt,omitempty"`
+	Status                      string `json:"status"`
+	CreatedAt                   string `json:"created_at"`
+	ClosedAt                    string `json:"closed_at,omitempty"`
 }
 
 type RoutedCloseInput struct {
@@ -128,6 +151,7 @@ type RoutedCloseInput struct {
 	PromptTokens       int64
 	CachedPromptTokens int64
 	CompletionTokens   int64
+	VideoInput         *VideoInputUsage
 	UseBound           bool
 	SettleReason       string
 	Now                time.Time
@@ -150,6 +174,11 @@ type RoutedCharge struct {
 	CompletionRateMtok        int64  `json:"completion_rate_per_mtok"`
 	GlobalMultiplierPPM       int64  `json:"global_multiplier_ppm"`
 	WholesaleApplied          bool   `json:"wholesale_applied,omitempty"`
+	VideoPricingMode          string `json:"video_pricing_mode,omitempty"`
+	VideoBilledUnits          int64  `json:"video_billed_units,omitempty"`
+	VideoUnitRate             int64  `json:"video_unit_rate,omitempty"`
+	VideoCredits              int64  `json:"video_credits,omitempty"`
+	VideoVisualTokensDeducted int64  `json:"video_visual_tokens_deducted,omitempty"`
 	ProviderShareBps          int64  `json:"provider_share_bps"`
 	GrossCredits              int64  `json:"gross_credits"`
 	ProviderCredits           int64  `json:"provider_credits"`
@@ -184,6 +213,34 @@ func (s *Store) ensureRoutedBillingTables(ctx context.Context) error {
 	}
 	if err := s.migrateRoutedBillingChargesCacheSchema(ctx); err != nil {
 		return err
+	}
+	for _, item := range []struct {
+		table  string
+		column string
+		sql    string
+	}{
+		{"routed_holds", "video_pricing_mode", `ALTER TABLE routed_holds ADD COLUMN video_pricing_mode TEXT NOT NULL DEFAULT ''`},
+		{"routed_holds", "video_max_units", `ALTER TABLE routed_holds ADD COLUMN video_max_units INTEGER NOT NULL DEFAULT 0 CHECK(video_max_units >= 0)`},
+		{"routed_holds", "video_unit_rate", `ALTER TABLE routed_holds ADD COLUMN video_unit_rate INTEGER NOT NULL DEFAULT 0 CHECK(video_unit_rate >= 0)`},
+		{"routed_holds", "video_bound_credits", `ALTER TABLE routed_holds ADD COLUMN video_bound_credits INTEGER NOT NULL DEFAULT 0 CHECK(video_bound_credits >= 0)`},
+		{"routed_holds", "video_rate_card_sha256", `ALTER TABLE routed_holds ADD COLUMN video_rate_card_sha256 TEXT NOT NULL DEFAULT ''`},
+		{"routed_holds", "video_visual_included_in_prompt", `ALTER TABLE routed_holds ADD COLUMN video_visual_included_in_prompt INTEGER NOT NULL DEFAULT 1 CHECK(video_visual_included_in_prompt IN (0,1))`},
+		{"routed_billing_charges", "video_pricing_mode", `ALTER TABLE routed_billing_charges ADD COLUMN video_pricing_mode TEXT NOT NULL DEFAULT ''`},
+		{"routed_billing_charges", "video_billed_units", `ALTER TABLE routed_billing_charges ADD COLUMN video_billed_units INTEGER NOT NULL DEFAULT 0 CHECK(video_billed_units >= 0)`},
+		{"routed_billing_charges", "video_unit_rate", `ALTER TABLE routed_billing_charges ADD COLUMN video_unit_rate INTEGER NOT NULL DEFAULT 0 CHECK(video_unit_rate >= 0)`},
+		{"routed_billing_charges", "video_credits", `ALTER TABLE routed_billing_charges ADD COLUMN video_credits INTEGER NOT NULL DEFAULT 0 CHECK(video_credits >= 0)`},
+		{"routed_billing_charges", "video_visual_tokens_deducted", `ALTER TABLE routed_billing_charges ADD COLUMN video_visual_tokens_deducted INTEGER NOT NULL DEFAULT 0 CHECK(video_visual_tokens_deducted >= 0)`},
+	} {
+		exists, err := s.columnExists(ctx, item.table, item.column)
+		if err != nil {
+			return fmt.Errorf("routed billing: check %s.%s: %w", item.table, item.column, err)
+		}
+		if exists {
+			continue
+		}
+		if _, err := s.db.ExecContext(ctx, item.sql); err != nil {
+			return fmt.Errorf("routed billing: migrate %s.%s: %w", item.table, item.column, err)
+		}
 	}
 	return nil
 }
@@ -343,11 +400,29 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 		in.Funding = RoutedFundingAuto
 	}
 	in.KeyID = strings.TrimSpace(in.KeyID)
+	in.VideoPricingMode = strings.TrimSpace(in.VideoPricingMode)
+	in.VideoRateCardSHA256 = strings.TrimSpace(in.VideoRateCardSHA256)
 	if in.AccountID == "" || in.RequestID == "" || len(in.RequestID) > 256 || in.Model == "" || in.NormalizedModel == "" ||
 		(in.KeyID != "" && !ValidKeyID(in.KeyID)) {
 		return RoutedHold{}, ErrRoutedInvalid
 	}
-	if in.MaxPromptTokens <= 0 && in.MaxOutputTokens <= 0 {
+	var videoBoundCredits int64
+	if in.VideoPricingMode != "" {
+		if in.VideoMaxUnits <= 0 || in.VideoUnitRate <= 0 {
+			return RoutedHold{}, fmt.Errorf("%w: video input units and rate must be positive", ErrRoutedInvalid)
+		}
+		vb, err := ComputeVideoInputCredits(in.VideoPricingMode, in.VideoMaxUnits, in.VideoUnitRate)
+		if err != nil {
+			return RoutedHold{}, fmt.Errorf("%w: %v", ErrRoutedInvalid, err)
+		}
+		if vb <= 0 {
+			return RoutedHold{}, fmt.Errorf("%w: computed video bound must be positive", ErrRoutedInvalid)
+		}
+		videoBoundCredits = vb
+	} else if in.VideoMaxUnits != 0 || in.VideoUnitRate != 0 || in.VideoRateCardSHA256 != "" {
+		return RoutedHold{}, fmt.Errorf("%w: video input fields require video_pricing_mode", ErrRoutedInvalid)
+	}
+	if in.MaxPromptTokens <= 0 && in.MaxOutputTokens <= 0 && videoBoundCredits <= 0 {
 		return RoutedHold{}, fmt.Errorf("%w: token bounds must be positive", ErrRoutedInvalid)
 	}
 	if in.Funding != RoutedFundingAuto && in.Funding != RoutedFundingPrepaid && in.Funding != RoutedFundingAllowance {
@@ -361,12 +436,25 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 		PromptCreditsPerMtok:     in.PromptRatePerMtok,
 		CompletionCreditsPerMtok: in.CompletionRateMtok,
 	}
-	boundCredits, err := ComputeRoutedBoundCredits(in.MaxPromptTokens, in.MaxOutputTokens, rate, in.GlobalMultiplierPPM)
-	if err != nil {
-		return RoutedHold{}, err
+	var textBoundCredits int64
+	if in.MaxPromptTokens > 0 || in.MaxOutputTokens > 0 {
+		var err error
+		textBoundCredits, err = ComputeRoutedBoundCredits(in.MaxPromptTokens, in.MaxOutputTokens, rate, in.GlobalMultiplierPPM)
+		if err != nil {
+			return RoutedHold{}, err
+		}
+	} else {
+		if in.MaxPromptTokens < 0 || in.MaxOutputTokens < 0 || in.PromptRatePerMtok <= 0 || in.CompletionRateMtok <= 0 || in.GlobalMultiplierPPM <= 0 {
+			return RoutedHold{}, fmt.Errorf("%w: invalid rates or negative token bounds", ErrRoutedInvalid)
+		}
+	}
+	boundCredits, ok := checkedAdd(textBoundCredits, videoBoundCredits)
+	if !ok || boundCredits <= 0 {
+		return RoutedHold{}, fmt.Errorf("%w: bound credits overflow", ErrRoutedInvalid)
 	}
 	holdID := strings.TrimSpace(in.HoldID)
 	if holdID == "" {
+		var err error
 		holdID, err = newRoutedHoldID()
 		if err != nil {
 			return RoutedHold{}, fmt.Errorf("routed billing: generate hold id: %w", err)
@@ -374,7 +462,7 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 	}
 
 	var out RoutedHold
-	err = s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		var ka keyAdmission
 		_, found, err := scanRoutedHoldByRequestID(ctx, conn, in.RequestID)
 		if err != nil {
@@ -425,12 +513,20 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 					chosenPrompt := min(normalPrompt, wsPrompt)
 					chosenCompletion := min(normalCompletion, wsCompletion)
 					if chosenPrompt > 0 && chosenCompletion > 0 {
-						wsBound, err := ComputeRoutedBoundCredits(in.MaxPromptTokens, in.MaxOutputTokens, RateCardEntry{
-							PromptCreditsPerMtok:     chosenPrompt,
-							CompletionCreditsPerMtok: chosenCompletion,
-						}, 1_000_000)
-						if err != nil {
-							return err
+						var wsTextBound int64
+						if in.MaxPromptTokens > 0 || in.MaxOutputTokens > 0 {
+							var err error
+							wsTextBound, err = ComputeRoutedBoundCredits(in.MaxPromptTokens, in.MaxOutputTokens, RateCardEntry{
+								PromptCreditsPerMtok:     chosenPrompt,
+								CompletionCreditsPerMtok: chosenCompletion,
+							}, 1_000_000)
+							if err != nil {
+								return err
+							}
+						}
+						wsBound, ok := checkedAdd(wsTextBound, videoBoundCredits)
+						if !ok {
+							return fmt.Errorf("%w: wholesale bound credits overflow", ErrRoutedInvalid)
 						}
 						chosenCache := min(normalCache, chosenPrompt)
 						if wsCacheHit > 0 {
@@ -489,17 +585,25 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 		if wholesaleApplied {
 			wholesaleAppliedInt = 1
 		}
+		videoVisualIncludedInt := 1
+		if in.VideoPricingMode != "" && !in.VideoVisualIncludedInPrompt {
+			videoVisualIncludedInt = 0
+		}
 		if _, err := conn.ExecContext(ctx, `
 INSERT INTO routed_holds (
     hold_id, account_id, request_id, model, normalized_model, funding, day,
     max_prompt_tokens, max_output_tokens, bound_credits,
     prompt_rate_per_mtok, prompt_cache_hit_rate_per_mtok, completion_rate_per_mtok, global_multiplier_ppm,
-    wholesale_applied, status, created_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)`,
+    wholesale_applied,
+    video_pricing_mode, video_max_units, video_unit_rate, video_bound_credits, video_rate_card_sha256, video_visual_included_in_prompt,
+    status, created_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)`,
 			holdID, in.AccountID, in.RequestID, in.Model, in.NormalizedModel, chosenFunding, day,
 			in.MaxPromptTokens, in.MaxOutputTokens, effectiveBound,
 			effectivePromptRate, effectiveCacheRate, effectiveCompletionRate, effectiveMultiplierPPM,
-			wholesaleAppliedInt, createdAt); err != nil {
+			wholesaleAppliedInt,
+			in.VideoPricingMode, in.VideoMaxUnits, in.VideoUnitRate, videoBoundCredits, in.VideoRateCardSHA256, videoVisualIncludedInt,
+			createdAt); err != nil {
 			return fmt.Errorf("routed billing: insert hold: %w", err)
 		}
 		// SPEC-052-R006: a no-op unless a prepaid admission prepared a key.
@@ -507,23 +611,29 @@ INSERT INTO routed_holds (
 			return err
 		}
 		out = RoutedHold{
-			HoldID:                    holdID,
-			AccountID:                 in.AccountID,
-			RequestID:                 in.RequestID,
-			Model:                     in.Model,
-			NormalizedModel:           in.NormalizedModel,
-			Funding:                   chosenFunding,
-			Day:                       day,
-			MaxPromptTokens:           in.MaxPromptTokens,
-			MaxOutputTokens:           in.MaxOutputTokens,
-			BoundCredits:              effectiveBound,
-			PromptRatePerMtok:         effectivePromptRate,
-			PromptCacheHitRatePerMtok: effectiveCacheRate,
-			CompletionRateMtok:        effectiveCompletionRate,
-			GlobalMultiplierPPM:       effectiveMultiplierPPM,
-			WholesaleApplied:          wholesaleApplied,
-			Status:                    "active",
-			CreatedAt:                 createdAt,
+			HoldID:                      holdID,
+			AccountID:                   in.AccountID,
+			RequestID:                   in.RequestID,
+			Model:                       in.Model,
+			NormalizedModel:             in.NormalizedModel,
+			Funding:                     chosenFunding,
+			Day:                         day,
+			MaxPromptTokens:             in.MaxPromptTokens,
+			MaxOutputTokens:             in.MaxOutputTokens,
+			BoundCredits:                effectiveBound,
+			PromptRatePerMtok:           effectivePromptRate,
+			PromptCacheHitRatePerMtok:   effectiveCacheRate,
+			CompletionRateMtok:          effectiveCompletionRate,
+			GlobalMultiplierPPM:         effectiveMultiplierPPM,
+			WholesaleApplied:            wholesaleApplied,
+			VideoPricingMode:            in.VideoPricingMode,
+			VideoMaxUnits:               in.VideoMaxUnits,
+			VideoUnitRate:               in.VideoUnitRate,
+			VideoBoundCredits:           videoBoundCredits,
+			VideoRateCardSHA256:         in.VideoRateCardSHA256,
+			VideoVisualIncludedInPrompt: in.VideoPricingMode != "" && in.VideoVisualIncludedInPrompt,
+			Status:                      "active",
+			CreatedAt:                   createdAt,
 		}
 		return nil
 	})
@@ -569,11 +679,24 @@ func (s *Store) CloseRoutedHold(ctx context.Context, in RoutedCloseInput) (Route
 		cachedTok := in.CachedPromptTokens
 		compTok := in.CompletionTokens
 		effectiveCacheRate := effectiveRoutedCacheRate(hold.PromptRatePerMtok, hold.PromptCacheHitRatePerMtok)
-		var grossCredits int64
+		var (
+			grossCredits   int64
+			videoUnits     int64
+			videoCredits   int64
+			visualDeducted int64
+		)
+		if hold.VideoPricingMode == "" && in.VideoInput != nil && (in.VideoInput.HasAny() || in.VideoInput.DurationSeconds < 0 || in.VideoInput.Frames < 0 || in.VideoInput.VisualTokens < 0) {
+			return fmt.Errorf("%w: video_input supplied for non-video hold", ErrRoutedInvalid)
+		}
+		if in.VideoInput != nil && (in.VideoInput.DurationSeconds < 0 || in.VideoInput.Frames < 0 || in.VideoInput.VisualTokens < 0) {
+			return fmt.Errorf("%w: negative video_input dimension", ErrRoutedInvalid)
+		}
 		if in.UseBound {
 			promptTok = hold.MaxPromptTokens
 			cachedTok = 0
 			compTok = hold.MaxOutputTokens
+			videoUnits = hold.VideoMaxUnits
+			videoCredits = hold.VideoBoundCredits
 			grossCredits = hold.BoundCredits
 		} else {
 			if promptTok < 0 {
@@ -591,7 +714,34 @@ func (s *Store) CloseRoutedHold(ctx context.Context, in RoutedCloseInput) (Route
 			} else if compTok > hold.MaxOutputTokens {
 				compTok = hold.MaxOutputTokens
 			}
-			computed, err := ComputeRoutedCredits(promptTok, cachedTok, compTok, RateCardEntry{
+			if hold.VideoPricingMode != "" {
+				rawUnits := videoInputUnitsForMode(hold.VideoPricingMode, in.VideoInput)
+				if rawUnits < 0 {
+					rawUnits = 0
+				} else if rawUnits > hold.VideoMaxUnits {
+					rawUnits = hold.VideoMaxUnits
+				}
+				videoUnits = rawUnits
+				vc, err := ComputeVideoInputCredits(hold.VideoPricingMode, videoUnits, hold.VideoUnitRate)
+				if err != nil {
+					return fmt.Errorf("%w: %v", ErrRoutedInvalid, err)
+				}
+				if vc > hold.VideoBoundCredits {
+					vc = hold.VideoBoundCredits
+				}
+				videoCredits = vc
+
+				includedInPrompt := hold.VideoVisualIncludedInPrompt
+				if in.VideoInput != nil && in.VideoInput.VisualTokensIncludedInPrompt != nil {
+					includedInPrompt = *in.VideoInput.VisualTokensIncludedInPrompt
+				}
+				var reportedVisual int64
+				if in.VideoInput != nil {
+					reportedVisual = in.VideoInput.VisualTokens
+				}
+				promptTok, cachedTok, visualDeducted = DeductVisualTokensFromPrompt(promptTok, cachedTok, reportedVisual, includedInPrompt)
+			}
+			computedText, err := ComputeRoutedCredits(promptTok, cachedTok, compTok, RateCardEntry{
 				PromptCreditsPerMtok:         hold.PromptRatePerMtok,
 				PromptCacheHitCreditsPerMtok: effectiveCacheRate,
 				CompletionCreditsPerMtok:     hold.CompletionRateMtok,
@@ -599,9 +749,11 @@ func (s *Store) CloseRoutedHold(ctx context.Context, in RoutedCloseInput) (Route
 			if err != nil {
 				return err
 			}
-			grossCredits = computed
-			if grossCredits > hold.BoundCredits {
+			total, ok := checkedAdd(computedText, videoCredits)
+			if !ok || total > hold.BoundCredits {
 				grossCredits = hold.BoundCredits
+			} else {
+				grossCredits = total
 			}
 		}
 
@@ -615,13 +767,17 @@ INSERT INTO routed_billing_charges (
     hold_id, request_id, account_id, model, normalized_model, funding, day,
     prompt_tokens, completion_tokens, cached_prompt_tokens,
     prompt_rate_per_mtok, prompt_cache_hit_rate_per_mtok, completion_rate_per_mtok, global_multiplier_ppm,
-    wholesale_applied, provider_share_bps, gross_credits, provider_credits, operator_credits,
+    wholesale_applied,
+    video_pricing_mode, video_billed_units, video_unit_rate, video_credits, video_visual_tokens_deducted,
+    provider_share_bps, gross_credits, provider_credits, operator_credits,
     settle_reason, charged_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, ?, ?, ?)`,
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, ?, ?, ?)`,
 			hold.HoldID, hold.RequestID, hold.AccountID, hold.Model, hold.NormalizedModel, hold.Funding, hold.Day,
 			promptTok, compTok, cachedTok,
 			hold.PromptRatePerMtok, effectiveCacheRate, hold.CompletionRateMtok, hold.GlobalMultiplierPPM,
-			wholesaleAppliedInt, grossCredits, grossCredits, in.SettleReason, chargedAt)
+			wholesaleAppliedInt,
+			hold.VideoPricingMode, videoUnits, hold.VideoUnitRate, videoCredits, visualDeducted,
+			grossCredits, grossCredits, in.SettleReason, chargedAt)
 		if err != nil {
 			return fmt.Errorf("routed billing: insert charge: %w", err)
 		}
@@ -664,6 +820,11 @@ INSERT INTO routed_billing_charges (
 			CompletionRateMtok:        hold.CompletionRateMtok,
 			GlobalMultiplierPPM:       hold.GlobalMultiplierPPM,
 			WholesaleApplied:          hold.WholesaleApplied,
+			VideoPricingMode:          hold.VideoPricingMode,
+			VideoBilledUnits:          videoUnits,
+			VideoUnitRate:             hold.VideoUnitRate,
+			VideoCredits:              videoCredits,
+			VideoVisualTokensDeducted: visualDeducted,
 			ProviderShareBps:          0,
 			GrossCredits:              grossCredits,
 			ProviderCredits:           0,
@@ -791,18 +952,23 @@ func scanRoutedHoldByRequestID(ctx context.Context, q allowanceDB, requestID str
 func scanRoutedHoldWhere(ctx context.Context, q allowanceDB, clause, arg string) (RoutedHold, bool, error) {
 	var h RoutedHold
 	var wholesaleAppliedInt int
+	var videoVisualIncludedInt int
 	var closed sql.NullString
 	err := q.QueryRowContext(ctx, `
 SELECT hold_id, account_id, request_id, model, normalized_model, funding, day,
        max_prompt_tokens, max_output_tokens, bound_credits,
        prompt_rate_per_mtok, prompt_cache_hit_rate_per_mtok, completion_rate_per_mtok, global_multiplier_ppm,
-       wholesale_applied, status, created_at, closed_at
+       wholesale_applied,
+       video_pricing_mode, video_max_units, video_unit_rate, video_bound_credits, video_rate_card_sha256, video_visual_included_in_prompt,
+       status, created_at, closed_at
   FROM routed_holds
  WHERE `+clause, arg).Scan(
 		&h.HoldID, &h.AccountID, &h.RequestID, &h.Model, &h.NormalizedModel, &h.Funding, &h.Day,
 		&h.MaxPromptTokens, &h.MaxOutputTokens, &h.BoundCredits,
 		&h.PromptRatePerMtok, &h.PromptCacheHitRatePerMtok, &h.CompletionRateMtok, &h.GlobalMultiplierPPM,
-		&wholesaleAppliedInt, &h.Status, &h.CreatedAt, &closed,
+		&wholesaleAppliedInt,
+		&h.VideoPricingMode, &h.VideoMaxUnits, &h.VideoUnitRate, &h.VideoBoundCredits, &h.VideoRateCardSHA256, &videoVisualIncludedInt,
+		&h.Status, &h.CreatedAt, &closed,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return RoutedHold{}, false, nil
@@ -811,6 +977,7 @@ SELECT hold_id, account_id, request_id, model, normalized_model, funding, day,
 		return RoutedHold{}, false, fmt.Errorf("routed billing: scan hold: %w", err)
 	}
 	h.WholesaleApplied = wholesaleAppliedInt == 1
+	h.VideoVisualIncludedInPrompt = h.VideoPricingMode != "" && videoVisualIncludedInt == 1
 	h.ClosedAt = closed.String
 	return h, true, nil
 }
@@ -830,14 +997,18 @@ func scanRoutedChargeWhere(ctx context.Context, q allowanceDB, clause, arg strin
 SELECT charge_id, hold_id, request_id, account_id, model, normalized_model, funding, day,
        prompt_tokens, completion_tokens, cached_prompt_tokens,
        prompt_rate_per_mtok, prompt_cache_hit_rate_per_mtok, completion_rate_per_mtok, global_multiplier_ppm,
-       wholesale_applied, provider_share_bps, gross_credits, provider_credits, operator_credits,
+       wholesale_applied,
+       video_pricing_mode, video_billed_units, video_unit_rate, video_credits, video_visual_tokens_deducted,
+       provider_share_bps, gross_credits, provider_credits, operator_credits,
        settle_reason, charged_at
   FROM routed_billing_charges
  WHERE `+clause, arg).Scan(
 		&c.ChargeID, &c.HoldID, &c.RequestID, &c.AccountID, &c.Model, &c.NormalizedModel, &c.Funding, &c.Day,
 		&c.PromptTokens, &c.CompletionTokens, &c.CachedPromptTokens,
 		&c.PromptRatePerMtok, &c.PromptCacheHitRatePerMtok, &c.CompletionRateMtok, &c.GlobalMultiplierPPM,
-		&wholesaleAppliedInt, &c.ProviderShareBps, &c.GrossCredits, &c.ProviderCredits, &c.OperatorCredits,
+		&wholesaleAppliedInt,
+		&c.VideoPricingMode, &c.VideoBilledUnits, &c.VideoUnitRate, &c.VideoCredits, &c.VideoVisualTokensDeducted,
+		&c.ProviderShareBps, &c.GrossCredits, &c.ProviderCredits, &c.OperatorCredits,
 		&c.SettleReason, &c.ChargedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {

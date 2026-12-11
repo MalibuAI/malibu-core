@@ -1941,6 +1941,11 @@ type BillingConfig struct {
 	// (SPEC-005 §2.1e). Empty means every media request is refused as
 	// unpriced. SIGHUP-reloadable; a hold freezes the price it admitted at.
 	MediaRateCard MediaRateCard `yaml:"media_rate_card"`
+	// VideoInputRateCard prices multimodal video inputs per second, per frame,
+	// or per million expanded visual tokens (SPEC-005 §2.1d, #64). Empty means
+	// every video-input request is refused as unpriced. SIGHUP-reloadable; a
+	// hold freezes the price it admitted at.
+	VideoInputRateCard VideoInputRateCard `yaml:"video_input_rate_card"`
 }
 
 // LedgerRollupConfig bounds the hot ledger: once a request's evidence is
@@ -3634,6 +3639,9 @@ func (c Config) Validate() error {
 		return fmt.Errorf("rewards.rate_card must contain default")
 	}
 	if err := c.Billing.MediaRateCard.Validate(); err != nil {
+		return err
+	}
+	if err := c.Billing.VideoInputRateCard.Validate(); err != nil {
 		return err
 	}
 	for model, entry := range c.Rewards.RateCard {

@@ -27,6 +27,10 @@ type Store interface {
 	CloseRoutedHold(ctx context.Context, in billing.RoutedCloseInput) (billing.RoutedCharge, error)
 }
 
+type videoInputRateCardReader interface {
+	VideoInputRateCard() config.VideoInputRateCard
+}
+
 type Config struct {
 	GatewayServiceToken string
 	RewardsConfig       func() config.RewardsConfig
@@ -57,44 +61,57 @@ type admitRequest struct {
 	MaxOutputTokensBound int64  `json:"max_output_tokens_bound"`
 	// KeyID is the API key that started the request (SPEC-052-R006).
 	KeyID string `json:"key_id,omitempty"`
+	// VideoInput carries optional video input bounds for multimodal requests (#64).
+	VideoInput *billing.VideoInputUsage `json:"video_input,omitempty"`
 }
 
 type admitResponse struct {
-	HoldID                    string `json:"hold_id"`
-	AccountID                 string `json:"account_id"`
-	RequestID                 string `json:"request_id"`
-	Model                     string `json:"model"`
-	NormalizedModel           string `json:"normalized_model"`
-	Funding                   string `json:"funding"`
-	Day                       string `json:"day"`
-	BoundCredits              int64  `json:"bound_credits"`
-	PromptRatePerMtok         int64  `json:"prompt_rate_per_mtok"`
-	PromptCacheHitRatePerMtok int64  `json:"prompt_cache_hit_rate_per_mtok"`
-	CompletionRateMtok        int64  `json:"completion_rate_per_mtok"`
-	GlobalMultiplierPPM       int64  `json:"global_multiplier_ppm"`
+	HoldID                      string `json:"hold_id"`
+	AccountID                   string `json:"account_id"`
+	RequestID                   string `json:"request_id"`
+	Model                       string `json:"model"`
+	NormalizedModel             string `json:"normalized_model"`
+	Funding                     string `json:"funding"`
+	Day                         string `json:"day"`
+	BoundCredits                int64  `json:"bound_credits"`
+	PromptRatePerMtok           int64  `json:"prompt_rate_per_mtok"`
+	PromptCacheHitRatePerMtok   int64  `json:"prompt_cache_hit_rate_per_mtok"`
+	CompletionRateMtok          int64  `json:"completion_rate_per_mtok"`
+	GlobalMultiplierPPM         int64  `json:"global_multiplier_ppm"`
+	VideoPricingMode            string `json:"video_pricing_mode,omitempty"`
+	VideoMaxUnits               int64  `json:"video_max_units,omitempty"`
+	VideoUnitRate               int64  `json:"video_unit_rate,omitempty"`
+	VideoBoundCredits           int64  `json:"video_bound_credits,omitempty"`
+	VideoRateCardSHA256         string `json:"video_rate_card_sha256,omitempty"`
+	VideoVisualIncludedInPrompt bool   `json:"video_visual_included_in_prompt,omitempty"`
 }
 
 type closeRequest struct {
-	HoldID             string `json:"hold_id"`
-	PromptTokens       int64  `json:"prompt_tokens"`
-	CachedPromptTokens int64  `json:"cached_prompt_tokens"`
-	CompletionTokens   int64  `json:"completion_tokens"`
-	UseBound           bool   `json:"use_bound"`
-	SettleReason       string `json:"settle_reason"`
+	HoldID             string                   `json:"hold_id"`
+	PromptTokens       int64                    `json:"prompt_tokens"`
+	CachedPromptTokens int64                    `json:"cached_prompt_tokens"`
+	CompletionTokens   int64                    `json:"completion_tokens"`
+	VideoInput         *billing.VideoInputUsage `json:"video_input,omitempty"`
+	UseBound           bool                     `json:"use_bound"`
+	SettleReason       string                   `json:"settle_reason"`
 }
 
 type closeResponse struct {
-	ChargeID           int64  `json:"charge_id"`
-	HoldID             string `json:"hold_id"`
-	RequestID          string `json:"request_id"`
-	Funding            string `json:"funding"`
-	PromptTokens       int64  `json:"prompt_tokens"`
-	CachedPromptTokens int64  `json:"cached_prompt_tokens"`
-	CompletionTokens   int64  `json:"completion_tokens"`
-	GrossCredits       int64  `json:"gross_credits"`
-	ProviderCredits    int64  `json:"provider_credits"`
-	OperatorCredits    int64  `json:"operator_credits"`
-	SettleReason       string `json:"settle_reason"`
+	ChargeID                  int64  `json:"charge_id"`
+	HoldID                    string `json:"hold_id"`
+	RequestID                 string `json:"request_id"`
+	Funding                   string `json:"funding"`
+	PromptTokens              int64  `json:"prompt_tokens"`
+	CachedPromptTokens        int64  `json:"cached_prompt_tokens"`
+	CompletionTokens          int64  `json:"completion_tokens"`
+	VideoPricingMode          string `json:"video_pricing_mode,omitempty"`
+	VideoBilledUnits          int64  `json:"video_billed_units,omitempty"`
+	VideoCredits              int64  `json:"video_credits,omitempty"`
+	VideoVisualTokensDeducted int64  `json:"video_visual_tokens_deducted,omitempty"`
+	GrossCredits              int64  `json:"gross_credits"`
+	ProviderCredits           int64  `json:"provider_credits"`
+	OperatorCredits           int64  `json:"operator_credits"`
+	SettleReason              string `json:"settle_reason"`
 }
 
 func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -146,7 +163,7 @@ func (s *Service) handleAdmit(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "routed_model_unpriced", "Rate multiplier must be positive")
 		return
 	}
-	hold, err := s.store.AdmitRoutedHold(r.Context(), billing.RoutedHoldAdmission{
+	admission := billing.RoutedHoldAdmission{
 		AccountID:                 req.AccountID,
 		RequestID:                 req.RequestID,
 		Model:                     req.Model,
@@ -161,7 +178,32 @@ func (s *Service) handleAdmit(w http.ResponseWriter, r *http.Request) {
 		GlobalMultiplierPPM:       multiplierPPM,
 		KeyID:                     req.KeyID,
 		Now:                       s.now(),
-	})
+	}
+	if req.VideoInput != nil {
+		var card config.VideoInputRateCard
+		if reader, ok := s.store.(videoInputRateCardReader); ok {
+			card = reader.VideoInputRateCard()
+		}
+		videoPrice, err := billing.ResolveVideoInputPrice(card, req.Model, *req.VideoInput)
+		if errors.Is(err, billing.ErrVideoInputUnpriced) && matchedKey != req.Model {
+			videoPrice, err = billing.ResolveVideoInputPrice(card, matchedKey, *req.VideoInput)
+		}
+		if err != nil {
+			switch {
+			case errors.Is(err, billing.ErrVideoInputUnpriced):
+				writeError(w, http.StatusBadRequest, "invalid_request_error", "video_input_unpriced", "Model has no active video input pricing")
+			default:
+				writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_video_input", err.Error())
+			}
+			return
+		}
+		admission.VideoPricingMode = videoPrice.PricingMode
+		admission.VideoMaxUnits = videoPrice.MaxUnits
+		admission.VideoUnitRate = videoPrice.UnitRate
+		admission.VideoRateCardSHA256 = videoPrice.RateCardSHA256
+		admission.VideoVisualIncludedInPrompt = videoPrice.VisualTokensIncludedInPrompt
+	}
+	hold, err := s.store.AdmitRoutedHold(r.Context(), admission)
 	if err != nil {
 		switch {
 		case errors.Is(err, billing.ErrRoutedInsufficientPrepaid):
@@ -183,18 +225,24 @@ func (s *Service) handleAdmit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, admitResponse{
-		HoldID:                    hold.HoldID,
-		AccountID:                 hold.AccountID,
-		RequestID:                 hold.RequestID,
-		Model:                     hold.Model,
-		NormalizedModel:           hold.NormalizedModel,
-		Funding:                   hold.Funding,
-		Day:                       hold.Day,
-		BoundCredits:              hold.BoundCredits,
-		PromptRatePerMtok:         hold.PromptRatePerMtok,
-		PromptCacheHitRatePerMtok: hold.PromptCacheHitRatePerMtok,
-		CompletionRateMtok:        hold.CompletionRateMtok,
-		GlobalMultiplierPPM:       hold.GlobalMultiplierPPM,
+		HoldID:                      hold.HoldID,
+		AccountID:                   hold.AccountID,
+		RequestID:                   hold.RequestID,
+		Model:                       hold.Model,
+		NormalizedModel:             hold.NormalizedModel,
+		Funding:                     hold.Funding,
+		Day:                         hold.Day,
+		BoundCredits:                hold.BoundCredits,
+		PromptRatePerMtok:           hold.PromptRatePerMtok,
+		PromptCacheHitRatePerMtok:   hold.PromptCacheHitRatePerMtok,
+		CompletionRateMtok:          hold.CompletionRateMtok,
+		GlobalMultiplierPPM:         hold.GlobalMultiplierPPM,
+		VideoPricingMode:            hold.VideoPricingMode,
+		VideoMaxUnits:               hold.VideoMaxUnits,
+		VideoUnitRate:               hold.VideoUnitRate,
+		VideoBoundCredits:           hold.VideoBoundCredits,
+		VideoRateCardSHA256:         hold.VideoRateCardSHA256,
+		VideoVisualIncludedInPrompt: hold.VideoVisualIncludedInPrompt,
 	})
 }
 
@@ -209,6 +257,7 @@ func (s *Service) handleClose(w http.ResponseWriter, r *http.Request) {
 		PromptTokens:       req.PromptTokens,
 		CachedPromptTokens: req.CachedPromptTokens,
 		CompletionTokens:   req.CompletionTokens,
+		VideoInput:         req.VideoInput,
 		UseBound:           req.UseBound,
 		SettleReason:       req.SettleReason,
 		Now:                s.now(),
@@ -228,17 +277,21 @@ func (s *Service) handleClose(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, closeResponse{
-		ChargeID:           charge.ChargeID,
-		HoldID:             charge.HoldID,
-		RequestID:          charge.RequestID,
-		Funding:            charge.Funding,
-		PromptTokens:       charge.PromptTokens,
-		CachedPromptTokens: charge.CachedPromptTokens,
-		CompletionTokens:   charge.CompletionTokens,
-		GrossCredits:       charge.GrossCredits,
-		ProviderCredits:    charge.ProviderCredits,
-		OperatorCredits:    charge.OperatorCredits,
-		SettleReason:       charge.SettleReason,
+		ChargeID:                  charge.ChargeID,
+		HoldID:                    charge.HoldID,
+		RequestID:                 charge.RequestID,
+		Funding:                   charge.Funding,
+		PromptTokens:              charge.PromptTokens,
+		CachedPromptTokens:        charge.CachedPromptTokens,
+		CompletionTokens:          charge.CompletionTokens,
+		VideoPricingMode:          charge.VideoPricingMode,
+		VideoBilledUnits:          charge.VideoBilledUnits,
+		VideoCredits:              charge.VideoCredits,
+		VideoVisualTokensDeducted: charge.VideoVisualTokensDeducted,
+		GrossCredits:              charge.GrossCredits,
+		ProviderCredits:           charge.ProviderCredits,
+		OperatorCredits:           charge.OperatorCredits,
+		SettleReason:              charge.SettleReason,
 	})
 }
 

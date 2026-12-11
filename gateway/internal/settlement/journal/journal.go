@@ -193,6 +193,11 @@ type Record struct {
 	RoutedPromptCacheHitRatePerMtok *int64 `json:"routed_prompt_cache_hit_rate_per_mtok,omitempty"`
 	RoutedUseBound                  bool   `json:"routed_use_bound,omitempty"`
 	RoutedSettleReason              string `json:"routed_settle_reason,omitempty"`
+	// Optional video input close fields for EffectRoutedClose (#64).
+	RoutedVideoDurationSeconds int64 `json:"routed_video_duration_seconds,omitempty"`
+	RoutedVideoFrames          int64 `json:"routed_video_frames,omitempty"`
+	RoutedVideoVisualTokens    int64 `json:"routed_video_visual_tokens,omitempty"`
+	RoutedVideoVisualIncluded  *bool `json:"routed_video_visual_included,omitempty"`
 
 	// Media job metadata (SPEC-005 §2.1e, SPEC-006-R032). A media_admit
 	// record carries the admit request; a media_close record carries the

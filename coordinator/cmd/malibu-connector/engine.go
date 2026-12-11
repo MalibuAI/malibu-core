@@ -307,7 +307,7 @@ func (e *engine) checkVLLM(ctx context.Context) (limits, error) {
 // forwardedFields are the buyer request fields the engine receives.
 var forwardedFields = []string{
 	"messages", "max_tokens", "temperature", "top_p", "stop", "seed", "presence_penalty", "frequency_penalty",
-	"response_format", "tools", "tool_choice", "parallel_tool_calls", "logit_bias",
+	"response_format", "tools", "tool_choice", "parallel_tool_calls", "logit_bias", "min_p",
 }
 
 func (e *engine) post(ctx context.Context, body map[string]any) (*http.Response, error) {

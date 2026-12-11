@@ -157,6 +157,11 @@ func TestSamplingControlsRouteOnlyToRuntimesThatApplyThem(t *testing.T) {
 		t.Fatalf("kept=%v rejected=%v, want only the byom provider", kept, rejected)
 	}
 
+	topLogprobs := chatRequest{Model: "model-a", raw: json.RawMessage(`{"model":"model-a","logprobs":true,"top_logprobs":3}`)}
+	if _, rejected := filterProbedCapabilityCandidatesForModel([]pool.Provider{byom}, topLogprobs, nil); !rejected {
+		t.Fatal("top_logprobs was routed to a provider that never reported it")
+	}
+
 	logprobsOnly := chatRequest{Model: "model-a", raw: json.RawMessage(`{"model":"model-a","logprobs":true}`)}
 	if routeErr := unsupportedProbedCapabilityRouteError(logprobsOnly); routeErr.code != "unsupported_probed_capability" {
 		t.Fatalf("logprobs refusal code = %q", routeErr.code)

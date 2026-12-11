@@ -105,7 +105,9 @@ func (p *Provider) SupportsProbedParam(modelID, param string) bool {
 		return true
 	}
 	if !p.ProbedCapabilitiesReported && len(p.ProbedCapabilities) == 0 {
-		return true
+		// top_logprobs needs logprobs relayed back to the buyer, which no
+		// unreported runtime path does, so it never takes the legacy pass.
+		return targetParam != ProbedParamTopLogprobs
 	}
 	targetModel := strings.TrimSpace(modelID)
 	if targetModel == "" {

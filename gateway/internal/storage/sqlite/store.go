@@ -4211,6 +4211,102 @@ func (s *Store) BuyerDemandUsage(ctx context.Context, buyerHash string, since, r
 	return models, recent, nil
 }
 
+// BuyerDemandTimeseries returns dense full-window aggregated time-series buckets
+// for one buyer across [since, until]: hourly UTC buckets when hourly is true,
+// else daily UTC buckets, zero-filling empty buckets and carrying per-model
+// totals so callers can compute exact per-model spend regardless of recent_requests cap.
+func (s *Store) BuyerDemandTimeseries(ctx context.Context, buyerHash string, since, until time.Time, hourly bool) ([]storage.BuyerUsageBucket, error) {
+	if buyerHash == "" {
+		return []storage.BuyerUsageBucket{}, nil
+	}
+	step := 24 * time.Hour
+	bucketExpr := `substr(created_at, 1, 10) || 'T00:00:00Z'`
+	truncateUTC := func(t time.Time) time.Time {
+		u := t.UTC()
+		return time.Date(u.Year(), u.Month(), u.Day(), 0, 0, 0, 0, time.UTC)
+	}
+	if hourly {
+		step = time.Hour
+		bucketExpr = `substr(created_at, 1, 13) || ':00:00Z'`
+		truncateUTC = func(t time.Time) time.Time {
+			u := t.UTC()
+			return time.Date(u.Year(), u.Month(), u.Day(), u.Hour(), 0, 0, 0, time.UTC)
+		}
+	}
+
+	startBucket := truncateUTC(since)
+	endBucket := truncateUTC(until)
+	if endBucket.Before(startBucket) {
+		endBucket = startBucket
+	}
+	// Defense-in-depth bound: clamp before the SQL scan as well as output allocation
+	// so a direct store caller passing a far-past since cannot trigger an unbounded scan.
+	const maxTimeseriesBuckets = 64
+	if minStart := endBucket.Add(-time.Duration(maxTimeseriesBuckets-1) * step); startBucket.Before(minStart) {
+		startBucket = minStart
+	}
+	querySince := since.UTC()
+	if querySince.Before(startBucket) {
+		querySince = startBucket
+	}
+
+	query := fmt.Sprintf(`
+		SELECT %s AS bucket_start, requested_model,
+			COUNT(*),
+			SUM(CASE WHEN terminal_result IN ('failure', 'timeout') THEN 1 ELSE 0 END),
+			SUM(prompt_tokens), SUM(cached_prompt_tokens), SUM(completion_tokens)
+		FROM demand_events
+		WHERE buyer_hash = ? AND created_at >= ? AND created_at <= ?
+		GROUP BY bucket_start, requested_model
+		ORDER BY bucket_start ASC, requested_model ASC`, bucketExpr)
+	rows, err := s.db.QueryContext(ctx, query, buyerHash, encodeTime(querySince), encodeTime(until.UTC()))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	aggregated := map[time.Time]*storage.BuyerUsageBucket{}
+	for rows.Next() {
+		var bucketRaw string
+		var m storage.BuyerModelUsage
+		if err := rows.Scan(&bucketRaw, &m.Model, &m.Requests, &m.FailedRequests, &m.PromptTokens, &m.CachedPromptTokens, &m.CompletionTokens); err != nil {
+			return nil, err
+		}
+		ts, err := time.Parse(time.RFC3339, bucketRaw)
+		if err != nil {
+			return nil, fmt.Errorf("parse demand timeseries bucket %q: %w", bucketRaw, err)
+		}
+		ts = ts.UTC()
+		b, ok := aggregated[ts]
+		if !ok {
+			b = &storage.BuyerUsageBucket{BucketStart: ts}
+			aggregated[ts] = b
+		}
+		b.Requests += m.Requests
+		b.FailedRequests += m.FailedRequests
+		b.PromptTokens += m.PromptTokens
+		b.CachedPromptTokens += m.CachedPromptTokens
+		b.CompletionTokens += m.CompletionTokens
+		b.Models = append(b.Models, m)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	out := []storage.BuyerUsageBucket{}
+	for cur := startBucket; !cur.After(endBucket); cur = cur.Add(step) {
+		if b, ok := aggregated[cur]; ok {
+			out = append(out, *b)
+		} else {
+			out = append(out, storage.BuyerUsageBucket{
+				BucketStart: cur,
+				Models:      []storage.BuyerModelUsage{},
+			})
+		}
+	}
+	return out, nil
+}
+
 // demandLatencyQuantityColumns are the SPEC-006-R028 quantities, in the
 // order DemandLatencyPercentiles fills a cell. Fixed names, never input.
 var demandLatencyQuantityColumns = []string{"gw_first_reasoning_ms", "gw_first_answer_ms", "gw_output_tps_millitokens"}

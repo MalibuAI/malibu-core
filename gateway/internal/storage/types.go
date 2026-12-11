@@ -252,6 +252,18 @@ type BuyerRecentRequest struct {
 	TotalLatencyMs     int64
 }
 
+// BuyerUsageBucket is one aggregated time bucket (hourly for today, daily for
+// 7d/30d) for a buyer's GET /v1/usage timeseries.
+type BuyerUsageBucket struct {
+	BucketStart        time.Time
+	Requests           int64
+	FailedRequests     int64
+	PromptTokens       int64
+	CachedPromptTokens int64
+	CompletionTokens   int64
+	Models             []BuyerModelUsage
+}
+
 type DemandSummaryQuery struct {
 	Since        time.Time
 	Until        time.Time

@@ -217,6 +217,7 @@ type ReadStore interface {
 	GetCapacityTier(ctx context.Context) (storage.CapacityTier, error)
 	DemandLatencyPercentiles(ctx context.Context, since, until time.Time) ([]storage.DemandLatencyCell, error)
 	BuyerDemandUsage(ctx context.Context, buyerHash string, since, recentSince time.Time, recentLimit int) ([]storage.BuyerModelUsage, []storage.BuyerRecentRequest, error)
+	BuyerDemandTimeseries(ctx context.Context, buyerHash string, since, until time.Time, hourly bool) ([]storage.BuyerUsageBucket, error)
 	GetSwarmUsageSummary(ctx context.Context, accountID, swarmID string) (storage.SwarmUsageSummary, error)
 	DemandServedPathLatencyPercentiles(ctx context.Context, since, until time.Time) ([]storage.DemandServedPathLatencyCell, error)
 }
@@ -1512,11 +1513,19 @@ func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {
 	// write no demand row, so they are absent here too. The breakdown is
 	// telemetry: a slow or failed read leaves it empty and keeps the quota.
 	demandCtx, cancelDemand := context.WithTimeout(r.Context(), usageDemandReadTimeout)
-	models, recent, err := s.readStore().BuyerDemandUsage(demandCtx, demandBuyerHash(s.cfg.Auth.KeyHashSecret, validation.AccountID), since, now.Add(-demandTelemetryRetention), usageRecentRequestsLimit)
+	buyerHash := demandBuyerHash(s.cfg.Auth.KeyHashSecret, validation.AccountID)
+	models, recent, err := s.readStore().BuyerDemandUsage(demandCtx, buyerHash, since, now.Add(-demandTelemetryRetention), usageRecentRequestsLimit)
 	cancelDemand()
 	if err != nil {
 		slog.Warn("gateway usage demand read failed", "error", err)
 		models, recent = nil, nil
+	}
+	tsCtx, cancelTS := context.WithTimeout(r.Context(), usageDemandReadTimeout)
+	timeseries, tsErr := s.readStore().BuyerDemandTimeseries(tsCtx, buyerHash, since, now, usageWindow == "today")
+	cancelTS()
+	if tsErr != nil {
+		slog.Warn("gateway usage timeseries read failed", "error", tsErr)
+		timeseries = nil
 	}
 	// The limit chat admission enforces for this account, wholesale included.
 	limit, billingClass, err := s.resolveQuotaAndBillingClass(r.Context(), validation.AccountID, validation.QuotaClass)
@@ -1548,6 +1557,7 @@ func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {
 		"keys":                  usageKeysJSON(keys),
 		"models":                usageModelsJSON(models),
 		"recent_requests":       usageRecentJSON(recent),
+		"timeseries":            usageTimeseriesJSON(timeseries),
 		"rating":                nil,
 	})
 }
@@ -1634,6 +1644,23 @@ func usageRecentJSON(recent []storage.BuyerRecentRequest) []map[string]any {
 			"result":               r.TerminalResult,
 			"failure_reason":       r.FailureReason,
 			"total_latency_ms":     r.TotalLatencyMs,
+		})
+	}
+	return out
+}
+
+func usageTimeseriesJSON(buckets []storage.BuyerUsageBucket) []map[string]any {
+	out := make([]map[string]any, 0, len(buckets))
+	for _, b := range buckets {
+		out = append(out, map[string]any{
+			"bucket_start":         b.BucketStart.UTC().Format(time.RFC3339),
+			"requests":             b.Requests,
+			"failed_requests":      b.FailedRequests,
+			"prompt_tokens":        b.PromptTokens,
+			"cached_prompt_tokens": b.CachedPromptTokens,
+			"completion_tokens":    b.CompletionTokens,
+			"total_tokens":         b.PromptTokens + b.CompletionTokens,
+			"models":               usageModelsJSON(b.Models),
 		})
 	}
 	return out

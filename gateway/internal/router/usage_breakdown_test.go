@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/augstar/macprovider-gateway/internal/config"
+	"github.com/augstar/macprovider-gateway/internal/storage"
 )
 
 type usageBreakdownBody struct {
@@ -27,7 +28,25 @@ type usageBreakdownBody struct {
 		TotalTokens      int64  `json:"total_tokens"`
 	} `json:"models"`
 	RecentRequests []map[string]any `json:"recent_requests"`
-	Keys           []map[string]any `json:"keys"`
+	Timeseries     []struct {
+		BucketStart        string `json:"bucket_start"`
+		Requests           int64  `json:"requests"`
+		FailedRequests     int64  `json:"failed_requests"`
+		PromptTokens       int64  `json:"prompt_tokens"`
+		CachedPromptTokens int64  `json:"cached_prompt_tokens"`
+		CompletionTokens   int64  `json:"completion_tokens"`
+		TotalTokens        int64  `json:"total_tokens"`
+		Models             []struct {
+			Model              string `json:"model"`
+			Requests           int64  `json:"requests"`
+			FailedRequests     int64  `json:"failed_requests"`
+			PromptTokens       int64  `json:"prompt_tokens"`
+			CachedPromptTokens int64  `json:"cached_prompt_tokens"`
+			CompletionTokens   int64  `json:"completion_tokens"`
+			TotalTokens        int64  `json:"total_tokens"`
+		} `json:"models"`
+	} `json:"timeseries"`
+	Keys []map[string]any `json:"keys"`
 }
 
 func decodeUsageBreakdown(t *testing.T, raw []byte) usageBreakdownBody {
@@ -180,5 +199,82 @@ func TestAllowanceExhaustedIsABuyerLimitInDemandRows(t *testing.T) {
 	}
 	if got := normalizeProviderFailureReason(http.StatusTooManyRequests, "allowance_exhausted"); got != "quota_exhausted" {
 		t.Fatalf("provider path allowance_exhausted -> %q, want quota_exhausted", got)
+	}
+}
+
+// MalibuAI/malibu#245: when >20 newest requests have 0 tokens (e.g. 402/503 bursts),
+// GET /v1/usage timeseries still returns earlier buckets with real token/spend activity.
+func TestUsageTimeseriesBeyondRecentLimitAndZeroTokenBursts(t *testing.T) {
+	h, store, _, cfg := newTestHarness(t, fakeOAuth{})
+	key := createAccountAndKey(t, store, cfg, "acct_usage_ts")
+	buyerHash := demandBuyerHash(cfg.Auth.KeyHashSecret, "acct_usage_ts")
+	now := fixedNow().UTC()
+
+	// Seed an earlier request 3 days ago with real tokens, plus 25 newest 0-token failures today.
+	if err := store.InsertDemandEvent(t.Context(), storage.DemandEvent{
+		RequestID:        "earlier-paid",
+		BuyerHash:        buyerHash,
+		TrafficClass:     "paid",
+		RequestedModel:   "zai-org/glm-5.3-flash",
+		TerminalResult:   "success",
+		PromptTokens:     1200,
+		CompletionTokens: 400,
+		TotalTokens:      1600,
+		CreatedAt:        now.Add(-3 * 24 * time.Hour),
+	}); err != nil {
+		t.Fatalf("InsertDemandEvent: %v", err)
+	}
+	for i := 0; i < 25; i++ {
+		if err := store.InsertDemandEvent(t.Context(), storage.DemandEvent{
+			RequestID:      "burst-err-" + string(rune('a'+i)),
+			BuyerHash:      buyerHash,
+			TrafficClass:   "paid",
+			RequestedModel: "zai-org/glm-5.3-flash",
+			TerminalResult: "failure",
+			FailureReason:  "quota_exhausted",
+			CreatedAt:      now,
+		}); err != nil {
+			t.Fatalf("InsertDemandEvent burst %d: %v", i, err)
+		}
+	}
+
+	// today: burst lands in the current UTC hour bucket
+	today := decodeUsageBreakdown(t, assertStatus(t, h, http.MethodGet, "/v1/usage?window=today", key, "", "1.2.3.4", http.StatusOK).Body.Bytes())
+	if len(today.RecentRequests) != usageRecentRequestsLimit {
+		t.Fatalf("recent_requests=%d, want %d", len(today.RecentRequests), usageRecentRequestsLimit)
+	}
+	wantHour := now.Truncate(time.Hour).Format(time.RFC3339)
+	foundTodayBucket := false
+	for _, b := range today.Timeseries {
+		if b.BucketStart == wantHour {
+			foundTodayBucket = true
+			if b.Requests != 25 {
+				t.Fatalf("today bucket %s requests=%d, want 25", wantHour, b.Requests)
+			}
+		}
+	}
+	if !foundTodayBucket {
+		t.Fatalf("today timeseries missing bucket %s: %+v", wantHour, today.Timeseries)
+	}
+
+	// 7d: recent_requests only has the 20 newest 0-token failures, while timeseries
+	// retains the earlier 3d-ago bucket with 1600 tokens and per-model breakdown
+	// across dense daily buckets (since..now = 8 UTC calendar days).
+	week := decodeUsageBreakdown(t, assertStatus(t, h, http.MethodGet, "/v1/usage?window=7d", key, "", "1.2.3.4", http.StatusOK).Body.Bytes())
+	if len(week.Timeseries) != 8 {
+		t.Fatalf("7d timeseries len=%d, want 8 dense daily buckets: %+v", len(week.Timeseries), week.Timeseries)
+	}
+	// day -3 is index 4 (days: -7, -6, -5, -4, -3, -2, -1, 0)
+	if week.Timeseries[4].TotalTokens != 1600 || len(week.Timeseries[4].Models) != 1 || week.Timeseries[4].Models[0].Model != "zai-org/glm-5.3-flash" || week.Timeseries[4].Models[0].TotalTokens != 1600 {
+		t.Fatalf("7d earlier bucket lost tokens/models: %+v", week.Timeseries[4])
+	}
+	if week.Timeseries[7].Requests != 25 || week.Timeseries[7].FailedRequests != 25 || week.Timeseries[7].Models[0].FailedRequests != 25 || week.Timeseries[7].Models[0].CachedPromptTokens != 0 {
+		t.Fatalf("7d burst bucket=%+v, want 25 failed requests", week.Timeseries[7])
+	}
+
+	// 30d: clamped to 14-day demandTelemetryRetention (15 dense daily buckets: -14..0).
+	month := decodeUsageBreakdown(t, assertStatus(t, h, http.MethodGet, "/v1/usage?window=30d", key, "", "1.2.3.4", http.StatusOK).Body.Bytes())
+	if len(month.Timeseries) != 15 {
+		t.Fatalf("30d timeseries len=%d, want 15 (clamped to 14d retention)", len(month.Timeseries))
 	}
 }

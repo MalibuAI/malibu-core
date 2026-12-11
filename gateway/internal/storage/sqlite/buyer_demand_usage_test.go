@@ -57,3 +57,51 @@ func TestBuyerDemandUsageWindowFailuresOrderAndRecentCutoff(t *testing.T) {
 		t.Fatalf("empty hash = %+v %+v %v, want nothing", models, recent, err)
 	}
 }
+
+func TestBuyerDemandTimeseriesHourlyAndDaily(t *testing.T) {
+	ctx := context.Background()
+	store := newTestStore(t)
+	day := time.Date(2026, 12, 10, 14, 0, 0, 0, time.UTC)
+
+	events := []storage.DemandEvent{
+		// Earlier hour on same day with real tokens
+		{RequestID: "h1-a", BuyerHash: "buyer_ts", TrafficClass: "paid", RequestedModel: "llama", TerminalResult: "success", PromptTokens: 100, CompletionTokens: 50, CreatedAt: day.Add(-4 * time.Hour)},
+		{RequestID: "h1-b", BuyerHash: "buyer_ts", TrafficClass: "paid", RequestedModel: "qwen", TerminalResult: "success", PromptTokens: 20, CompletionTokens: 10, CreatedAt: day.Add(-4*time.Hour + 5*time.Minute)},
+		// Later hour with 0-token failure
+		{RequestID: "h2-err", BuyerHash: "buyer_ts", TrafficClass: "paid", RequestedModel: "llama", TerminalResult: "failure", FailureReason: "quota_exhausted", CreatedAt: day},
+		// Prior day
+		{RequestID: "d-prev", BuyerHash: "buyer_ts", TrafficClass: "paid", RequestedModel: "llama", TerminalResult: "success", PromptTokens: 300, CompletionTokens: 100, CreatedAt: day.Add(-48 * time.Hour)},
+		// Other buyer must be excluded
+		{RequestID: "other", BuyerHash: "buyer_other", TrafficClass: "paid", RequestedModel: "llama", TerminalResult: "success", PromptTokens: 9999, CompletionTokens: 9999, CreatedAt: day},
+	}
+	for _, ev := range events {
+		if err := store.InsertDemandEvent(ctx, ev); err != nil {
+			t.Fatalf("InsertDemandEvent(%s): %v", ev.RequestID, err)
+		}
+	}
+
+	hourly, err := store.BuyerDemandTimeseries(ctx, "buyer_ts", time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC), day, true)
+	if err != nil {
+		t.Fatalf("hourly BuyerDemandTimeseries: %v", err)
+	}
+	if len(hourly) != 15 {
+		t.Fatalf("hourly len=%d, want 15 (00:00..14:00 dense UTC buckets)", len(hourly))
+	}
+	if hourly[10].Requests != 2 || hourly[10].PromptTokens != 120 || hourly[10].CompletionTokens != 60 || len(hourly[10].Models) != 2 {
+		t.Fatalf("hourly[10]=%+v", hourly[10])
+	}
+	if hourly[14].Requests != 1 || hourly[14].FailedRequests != 1 || hourly[14].PromptTokens != 0 {
+		t.Fatalf("hourly[14]=%+v", hourly[14])
+	}
+
+	daily, err := store.BuyerDemandTimeseries(ctx, "buyer_ts", day.Add(-7*24*time.Hour), day, false)
+	if err != nil {
+		t.Fatalf("daily BuyerDemandTimeseries: %v", err)
+	}
+	if len(daily) != 8 {
+		t.Fatalf("daily len=%d, want 8 dense daily buckets", len(daily))
+	}
+	if daily[5].PromptTokens != 300 || daily[7].Requests != 3 || daily[7].PromptTokens != 120 {
+		t.Fatalf("daily[5]=%+v daily[7]=%+v", daily[5], daily[7])
+	}
+}

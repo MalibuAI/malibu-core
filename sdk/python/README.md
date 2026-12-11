@@ -77,9 +77,11 @@ msg = client.messages.create(
 print(msg.content)
 ```
 
-## Intel TDX Attestation Pinning
+## Intel TDX DCAP Attestation & Pinning
 
-By default (`verify_attestation=True`), the SDK fetches `/.well-known/hpke-keys` and `/v1/ehbp/attestation`, validates the Intel TDX v4/v5 quote structure and TD policy, and verifies constant-time `report_data` binding to `SHA256(ohttp-keys)`. You can optionally pin hardware measurements:
+By default (`verify_attestation=True`), the SDK fetches `/.well-known/hpke-keys` and `/v1/ehbp/attestation`, verifies the full Intel DCAP ECDSA-P256 quote signature, Intel TD Quoting Enclave (`TD_QE`) identity, PCK certificate chain to the pinned Intel SGX Root CA, TD policy (non-debug, non-migratable, Intel-signed TDX module), and constant-time `report_data` binding to `SHA256(ohttp-keys)`.
+
+To enforce strict enclave code identity pinning in addition to Intel hardware verification, pin `MRTD`, `RTMR0-3`, or `confinement_hash` and set `require_measurement_pins=True`:
 
 ```python
 from malibu_sdk import AttestationPolicy, create_httpx_client
@@ -90,6 +92,7 @@ http_client = create_httpx_client(
         expected_mrtd="<96-hex-char-mrtd>",
         expected_rtmr0="<96-hex-char-rtmr0>",
         expected_confinement_hash="<64-hex-char-hash>",
+        require_measurement_pins=True,
     ),
 )
 ```

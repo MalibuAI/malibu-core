@@ -2,15 +2,16 @@ export {
   type AttestationBundle,
   type AttestationPolicy,
   type AttestationVerificationResult,
+  INTEL_SGX_ROOT_CA_SHA256,
   MAX_ATTESTATION_BYTES,
   MAX_QUOTE_BYTES,
   MEASUREMENT_BYTES,
   MEASUREMENT_HEX_LENGTH,
-  type ParsedTDXQuote,
-  parseTDXQuote,
   REPORT_DATA_SIZE,
   type TDXMeasurements,
+  type VerifiedDCAPQuote,
   verifyAttestationBundle,
+  verifyDCAPQuote,
 } from "./attestation.js";
 
 export {

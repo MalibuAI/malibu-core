@@ -1,6 +1,7 @@
 """Drop-in RFC 9458 EHBP encrypted inference SDK for Malibu AI."""
 
 from .attestation import (
+    INTEL_SGX_ROOT_CA_SHA256,
     MAX_ATTESTATION_BYTES,
     MAX_QUOTE_BYTES,
     MEASUREMENT_BYTES,
@@ -8,10 +9,10 @@ from .attestation import (
     REPORT_DATA_SIZE,
     AttestationPolicy,
     AttestationVerificationResult,
-    ParsedTDXQuote,
     TDXMeasurements,
-    parse_tdx_quote,
+    VerifiedDCAPQuote,
     verify_attestation_bundle,
+    verify_dcap_quote,
 )
 from .ehbp import (
     AES256_KEY_LENGTH,
@@ -93,6 +94,7 @@ __all__ = [
     "HPKERecipient",
     "HPKESender",
     "HPKE_REQUEST_INFO",
+    "INTEL_SGX_ROOT_CA_SHA256",
     "KDF_ID_HKDF_SHA256",
     "KEM_ID_DHKEM_X25519",
     "KEYS_MEDIA_TYPE",
@@ -114,7 +116,6 @@ __all__ = [
     "MalibuKeyManager",
     "PROBLEM_JSON_MEDIA_TYPE",
     "ParsedOhttpKeyConfig",
-    "ParsedTDXQuote",
     "REPORT_DATA_SIZE",
     "REQUEST_ENC_LENGTH",
     "RESPONSE_NONCE_HEADER",
@@ -123,14 +124,15 @@ __all__ = [
     "ResponseKeyMaterial",
     "SealedRequest",
     "TDXMeasurements",
+    "VerifiedDCAPQuote",
     "create_async_httpx_client",
     "create_httpx_client",
     "derive_response_keys",
     "is_reserved_ehbp_header",
     "parse_ohttp_keys",
-    "parse_tdx_quote",
     "seal_request_body",
     "setup_base_recipient",
     "setup_base_sender",
     "verify_attestation_bundle",
+    "verify_dcap_quote",
 ]

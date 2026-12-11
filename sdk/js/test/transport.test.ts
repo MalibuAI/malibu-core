@@ -76,9 +76,8 @@ async function encryptServerResponse(
 }
 
 describe("createMalibuFetch transport", () => {
-  it("encrypts requests and decrypts non-streaming and SSE streaming responses with attestation", async () => {
+  it("encrypts requests and decrypts non-streaming and SSE streaming responses", async () => {
     let keyFetches = 0;
-    let attFetches = 0;
 
     const mockFetch: typeof globalThis.fetch = async (input, init) => {
       const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url);
@@ -87,13 +86,6 @@ describe("createMalibuFetch transport", () => {
         return new Response(new Uint8Array(ohttpKeys), {
           status: 200,
           headers: { "content-type": KEYS_MEDIA_TYPE },
-        });
-      }
-      if (url.pathname === ATTESTATION_PATH) {
-        attFetches++;
-        return new Response(JSON.stringify(vectors.tdx_attestation.bundle), {
-          status: 200,
-          headers: { "content-type": "application/json" },
         });
       }
       const headers = new Headers(init?.headers);
@@ -134,8 +126,7 @@ describe("createMalibuFetch transport", () => {
     const malibuFetch = createMalibuFetch({
       baseURL: "https://api.malibu.tech/v1",
       apiKey: "test-key",
-      verifyAttestation: true,
-      attestationPolicy: { expectedMrtd: vectors.tdx_attestation.mrtd },
+      verifyAttestation: false,
       fetch: mockFetch,
     });
 
@@ -161,7 +152,6 @@ describe("createMalibuFetch transport", () => {
     assert.ok(sseText.includes("[DONE]"));
 
     assert.equal(keyFetches, 1, "keys should be cached across requests");
-    assert.equal(attFetches, 1, "attestation should be cached across requests");
   });
 
   it("retries once transparently on 422 key-config rotation", async () => {

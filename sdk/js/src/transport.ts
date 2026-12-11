@@ -1,5 +1,5 @@
 import type { AttestationPolicy } from "./attestation.js";
-import { concatBytes, utf8Bytes } from "./bytes.js";
+import { concatBytes, toArrayBuffer, utf8Bytes } from "./bytes.js";
 import {
   createResponseDecryptStream,
   ENCAPSULATED_KEY_HEADER,
@@ -151,7 +151,7 @@ async function checkKeyConfigMismatch(
   return {
     mismatch: false,
     title: "",
-    restoredResponse: new Response(rawBytes.buffer as ArrayBuffer, {
+    restoredResponse: new Response(toArrayBuffer(rawBytes), {
       status: resp.status,
       statusText: resp.statusText,
       headers: restoredHeaders,

@@ -71,9 +71,11 @@ const openai = await createOpenAI({ apiKey: process.env.MALIBU_API_KEY });
 const anthropic = await createAnthropic({ apiKey: process.env.MALIBU_API_KEY });
 ```
 
-## Intel TDX Attestation Pinning
+## Intel TDX DCAP Attestation & Pinning
 
-By default (`verifyAttestation: true`), the SDK fetches `/.well-known/hpke-keys` and `/v1/ehbp/attestation`, verifies the Intel TDX v4/v5 quote structure and TD policy, and verifies constant-time `report_data` binding to `SHA256(ohttp-keys)`. You can optionally pin hardware measurements:
+By default (`verifyAttestation: true`), the SDK fetches `/.well-known/hpke-keys` and `/v1/ehbp/attestation`, verifies the full Intel DCAP ECDSA-P256 quote signature, Intel TD Quoting Enclave (`TD_QE`) identity, PCK certificate chain to the pinned Intel SGX Root CA, TD policy (non-debug, non-migratable, Intel-signed TDX module), and constant-time `report_data` binding to `SHA256(ohttp-keys)`.
+
+To enforce strict enclave code identity pinning in addition to Intel hardware verification, pin `MRTD`, `RTMR0-3`, or `confinement_hash` and set `requireMeasurementPins: true`:
 
 ```ts
 const fetch = createMalibuFetch({
@@ -82,6 +84,7 @@ const fetch = createMalibuFetch({
     expectedMrtd: "<96-hex-char-mrtd>",
     expectedRtmr0: "<96-hex-char-rtmr0>",
     expectedConfinementHash: "<64-hex-char-hash>",
+    requireMeasurementPins: true,
   },
 });
 ```

@@ -1,43 +1,43 @@
-"""Intel TDX v4/v5 quote structure and /v1/ehbp/attestation binding verification."""
+"""Intel TDX DCAP quote and /v1/ehbp/attestation binding verification."""
 
 from __future__ import annotations
 
+import datetime
 import hashlib
 import hmac
 import re
-import struct
 from dataclasses import dataclass
 from typing import Any
 
-from .errors import EHBPErrorCode, MalibuEHBPError
+from .dcap import (
+    INTEL_SGX_ROOT_CA_SHA256,
+    MAX_QUOTE_BYTES,
+    MEASUREMENT_BYTES,
+    MEASUREMENT_HEX_LENGTH,
+    REPORT_DATA_SIZE,
+    TDXMeasurements,
+    VerifiedDCAPQuote,
+    verify_dcap_quote,
+    verify_dcap_quote_with_root,
+)
+from .errors import MalibuEHBPError
 
-REPORT_DATA_SIZE = 64
-MEASUREMENT_BYTES = 48
-MEASUREMENT_HEX_LENGTH = 96
+__all__ = [
+    "AttestationPolicy",
+    "AttestationVerificationResult",
+    "INTEL_SGX_ROOT_CA_SHA256",
+    "MAX_ATTESTATION_BYTES",
+    "MAX_QUOTE_BYTES",
+    "MEASUREMENT_BYTES",
+    "MEASUREMENT_HEX_LENGTH",
+    "REPORT_DATA_SIZE",
+    "TDXMeasurements",
+    "VerifiedDCAPQuote",
+    "verify_attestation_bundle",
+    "verify_dcap_quote",
+]
+
 MAX_ATTESTATION_BYTES = 512 * 1024
-MAX_QUOTE_BYTES = 64 * 1024
-
-_TDX_HEADER_SIZE = 48
-_TDX_V5_BODY_DESC_SIZE = 6
-_TDX_BODY_MIN_SIZE = 584
-_TDX_ATT_KEY_TYPE_ECDSA_P256 = 2
-_TDX_TEE_TYPE = 0x00000081
-
-_TDX_MRSIGNERSEAM_OFFSET = 64
-_TDX_SEAMATTR_OFFSET = 112
-_TDX_TDATTR_OFFSET = 120
-_TDX_MRTD_OFFSET = 136
-_TDX_MRCONFIGID_OFFSET = 184
-_TDX_MROWNER_OFFSET = 232
-_TDX_MROWNERCFG_OFFSET = 280
-_TDX_RTMR0_OFFSET = 328
-_TDX_REPORT_DATA_OFFSET = 520
-
-_TDX_TDATTR_DEBUG = 0x01
-_TDX_TDATTR_TUD_RESERVED = 0xFE
-_TDX_TDATTR_MIGRATABLE = 0x20
-
-_INTEL_QE_VENDOR_ID = bytes.fromhex("939a7233f79c4ca9940a0db3957f0607")
 _HEX_RE = re.compile(r"^[0-9a-f]+$")
 
 
@@ -55,25 +55,6 @@ def _is_all_zero(data: bytes) -> bool:
 
 
 @dataclass(frozen=True)
-class TDXMeasurements:
-    mrtd: str
-    rtmr0: str
-    rtmr1: str
-    rtmr2: str
-    rtmr3: str
-    mrconfigid: str
-    mrowner: str
-    mrownerconfig: str
-
-
-@dataclass(frozen=True)
-class ParsedTDXQuote:
-    version: int
-    report_data: bytes
-    measurements: TDXMeasurements
-
-
-@dataclass(frozen=True)
 class AttestationPolicy:
     """Optional pinning policy for /v1/ehbp/attestation verification."""
 
@@ -84,12 +65,15 @@ class AttestationPolicy:
     expected_rtmr2: str | None = None
     expected_rtmr3: str | None = None
     expected_rtmr: tuple[str | None, ...] | list[str | None] | None = None
-    require_ram_only_key: bool = True
+    require_measurement_pins: bool = False
+    now: datetime.datetime | None = None
 
 
 @dataclass(frozen=True)
 class AttestationVerificationResult:
     valid: bool
+    quote_signature_verified: bool
+    code_identity_pinned: bool
     key_id: str
     ohttp_keys_sha256: str
     report_data_hex: str
@@ -98,108 +82,9 @@ class AttestationVerificationResult:
     ram_only_key: bool
     attested: bool
     quote_version: int | None
+    pck_root_sha256: str
     measurements: TDXMeasurements | None
     reasons: tuple[str, ...]
-
-
-def parse_tdx_quote(raw: bytes) -> ParsedTDXQuote:
-    """Parse Intel TDX v4/v5 quote structure, enforce TD policy, and extract report_data + measurements."""
-    if len(raw) < _TDX_HEADER_SIZE + _TDX_BODY_MIN_SIZE + 4:
-        raise MalibuEHBPError(EHBPErrorCode.ATTESTATION_FAILED, "TDX quote is too short")
-    if len(raw) > MAX_QUOTE_BYTES:
-        raise MalibuEHBPError(EHBPErrorCode.ATTESTATION_FAILED, "TDX quote exceeds maximum size")
-
-    version, att_key_type, tee_type = struct.unpack_from("<HHI", raw, 0)
-    if version not in (4, 5):
-        raise MalibuEHBPError(
-            EHBPErrorCode.ATTESTATION_FAILED,
-            f"unsupported TDX quote version: {version}",
-        )
-    if att_key_type != _TDX_ATT_KEY_TYPE_ECDSA_P256:
-        raise MalibuEHBPError(
-            EHBPErrorCode.ATTESTATION_FAILED,
-            f"unsupported TDX attestation key type: {att_key_type}",
-        )
-    if tee_type != _TDX_TEE_TYPE:
-        raise MalibuEHBPError(
-            EHBPErrorCode.ATTESTATION_FAILED,
-            f"quote TEE type is not Intel TDX: 0x{tee_type:x}",
-        )
-    qe_vendor_id = raw[12:28]
-    if not hmac.compare_digest(qe_vendor_id, _INTEL_QE_VENDOR_ID):
-        raise MalibuEHBPError(
-            EHBPErrorCode.ATTESTATION_FAILED, "quote QE vendor ID is not Intel"
-        )
-
-    if version == 4:
-        body_offset = _TDX_HEADER_SIZE
-        body_size = _TDX_BODY_MIN_SIZE
-    else:
-        body_type, body_size = struct.unpack_from("<HI", raw, _TDX_HEADER_SIZE)
-        if body_type not in (2, 3):
-            raise MalibuEHBPError(
-                EHBPErrorCode.ATTESTATION_FAILED,
-                f"unsupported TDX v5 body type: {body_type}",
-            )
-        if body_size < _TDX_BODY_MIN_SIZE:
-            raise MalibuEHBPError(
-                EHBPErrorCode.ATTESTATION_FAILED,
-                f"TDX v5 body size too small: {body_size}",
-            )
-        body_offset = _TDX_HEADER_SIZE + _TDX_V5_BODY_DESC_SIZE
-
-    if body_offset + body_size + 4 > len(raw):
-        raise MalibuEHBPError(EHBPErrorCode.ATTESTATION_FAILED, "truncated TDX quote body")
-
-    (sig_data_len,) = struct.unpack_from("<I", raw, body_offset + body_size)
-    if sig_data_len == 0 or body_offset + body_size + 4 + sig_data_len > len(raw):
-        raise MalibuEHBPError(
-            EHBPErrorCode.ATTESTATION_FAILED, "invalid or truncated TDX quote signature data"
-        )
-
-    body = raw[body_offset : body_offset + body_size]
-
-    # TD policy checks matching verify/internal/tee/dcap.go:
-    if not _is_all_zero(body[_TDX_MRSIGNERSEAM_OFFSET : _TDX_MRSIGNERSEAM_OFFSET + 48]):
-        raise MalibuEHBPError(
-            EHBPErrorCode.ATTESTATION_FAILED,
-            "TDX policy violation: non-zero MRSIGNERSEAM",
-        )
-    if not _is_all_zero(body[_TDX_SEAMATTR_OFFSET : _TDX_SEAMATTR_OFFSET + 8]):
-        raise MalibuEHBPError(
-            EHBPErrorCode.ATTESTATION_FAILED,
-            "TDX policy violation: non-zero SEAMATTRIBUTES",
-        )
-    td_attr_b0 = body[_TDX_TDATTR_OFFSET]
-    td_attr_b3 = body[_TDX_TDATTR_OFFSET + 3]
-    if td_attr_b0 & _TDX_TDATTR_DEBUG:
-        raise MalibuEHBPError(
-            EHBPErrorCode.ATTESTATION_FAILED,
-            "TDX policy violation: TD is in debug mode",
-        )
-    if td_attr_b0 & _TDX_TDATTR_TUD_RESERVED:
-        raise MalibuEHBPError(
-            EHBPErrorCode.ATTESTATION_FAILED,
-            "TDX policy violation: reserved TUD attribute bits set",
-        )
-    if td_attr_b3 & _TDX_TDATTR_MIGRATABLE:
-        raise MalibuEHBPError(
-            EHBPErrorCode.ATTESTATION_FAILED,
-            "TDX policy violation: TD is migratable",
-        )
-
-    report_data = bytes(body[_TDX_REPORT_DATA_OFFSET : _TDX_REPORT_DATA_OFFSET + REPORT_DATA_SIZE])
-    measurements = TDXMeasurements(
-        mrtd=body[_TDX_MRTD_OFFSET : _TDX_MRTD_OFFSET + MEASUREMENT_BYTES].hex(),
-        mrconfigid=body[_TDX_MRCONFIGID_OFFSET : _TDX_MRCONFIGID_OFFSET + MEASUREMENT_BYTES].hex(),
-        mrowner=body[_TDX_MROWNER_OFFSET : _TDX_MROWNER_OFFSET + MEASUREMENT_BYTES].hex(),
-        mrownerconfig=body[_TDX_MROWNERCFG_OFFSET : _TDX_MROWNERCFG_OFFSET + MEASUREMENT_BYTES].hex(),
-        rtmr0=body[_TDX_RTMR0_OFFSET : _TDX_RTMR0_OFFSET + MEASUREMENT_BYTES].hex(),
-        rtmr1=body[_TDX_RTMR0_OFFSET + 48 : _TDX_RTMR0_OFFSET + 96].hex(),
-        rtmr2=body[_TDX_RTMR0_OFFSET + 96 : _TDX_RTMR0_OFFSET + 144].hex(),
-        rtmr3=body[_TDX_RTMR0_OFFSET + 144 : _TDX_RTMR0_OFFSET + 192].hex(),
-    )
-    return ParsedTDXQuote(version=version, report_data=report_data, measurements=measurements)
 
 
 _STRING_FIELDS = (
@@ -220,12 +105,16 @@ def verify_attestation_bundle(
     ohttp_keys_bytes: bytes,
     bundle: Any,
     policy: AttestationPolicy | None = None,
+    *,
+    _root_der_for_testing: bytes | None = None,
 ) -> AttestationVerificationResult:
-    """Verify cryptographic binding between fetched ohttp-keys bytes and /v1/ehbp/attestation."""
+    """Verify full Intel DCAP quote signature + PCK chain and constant-time report_data binding."""
     pol = policy or AttestationPolicy()
     if not isinstance(bundle, dict):
         return AttestationVerificationResult(
             valid=False,
+            quote_signature_verified=False,
+            code_identity_pinned=False,
             key_id="",
             ohttp_keys_sha256="",
             report_data_hex="",
@@ -234,6 +123,7 @@ def verify_attestation_bundle(
             ram_only_key=False,
             attested=False,
             quote_version=None,
+            pck_root_sha256="",
             measurements=None,
             reasons=("attestation bundle must be a JSON object",),
         )
@@ -243,6 +133,8 @@ def verify_attestation_bundle(
         if v is not None and not isinstance(v, str):
             return AttestationVerificationResult(
                 valid=False,
+                quote_signature_verified=False,
+                code_identity_pinned=False,
                 key_id="",
                 ohttp_keys_sha256="",
                 report_data_hex="",
@@ -251,6 +143,7 @@ def verify_attestation_bundle(
                 ram_only_key=False,
                 attested=False,
                 quote_version=None,
+                pck_root_sha256="",
                 measurements=None,
                 reasons=(f'attestation bundle field "{f}" must be a string',),
             )
@@ -259,6 +152,8 @@ def verify_attestation_bundle(
         if v is not None and not isinstance(v, bool):
             return AttestationVerificationResult(
                 valid=False,
+                quote_signature_verified=False,
+                code_identity_pinned=False,
                 key_id="",
                 ohttp_keys_sha256="",
                 report_data_hex="",
@@ -267,6 +162,7 @@ def verify_attestation_bundle(
                 ram_only_key=False,
                 attested=False,
                 quote_version=None,
+                pck_root_sha256="",
                 measurements=None,
                 reasons=(f'attestation bundle field "{f}" must be a boolean',),
             )
@@ -281,7 +177,10 @@ def verify_attestation_bundle(
     computed_keys_hex = ""
     report_data_hex = ""
     quote_version: int | None = None
+    quote_signature_verified = False
+    pck_root_sha256 = ""
     measurements: TDXMeasurements | None = None
+    matched_pin_count = 0
 
     if not ohttp_keys_bytes:
         reasons.append("ohttp-keys payload is empty")
@@ -314,9 +213,8 @@ def verify_attestation_bundle(
                 want_conf = _hex_to_bytes(pol.expected_confinement_hash)
                 if want_conf is None or len(want_conf) != 32 or not hmac.compare_digest(want_conf, rd_bytes[32:64]):
                     reasons.append("report_data[32:64] does not match expected_confinement_hash")
-
-            if boundary not in ("tee", "enclave"):
-                reasons.append(f'boundary "{boundary}" is not a hardware enclave ("tee" or "enclave")')
+                else:
+                    matched_pin_count += 1
 
             quote_hex = bundle.get("quote")
             if not attested or not isinstance(quote_hex, str) or not quote_hex.strip(" \t\r\n"):
@@ -327,16 +225,18 @@ def verify_attestation_bundle(
                     reasons.append("TDX quote is not valid hex")
                 else:
                     try:
-                        parsed = parse_tdx_quote(raw_quote)
-                        quote_version = parsed.version
-                        measurements = parsed.measurements
-                        if not hmac.compare_digest(parsed.report_data, rd_bytes):
+                        dcap = verify_dcap_quote_with_root(
+                            raw_quote, _root_der_for_testing, pol.now
+                        )
+                        quote_version = dcap.version
+                        if not hmac.compare_digest(dcap.report_data, rd_bytes):
                             reasons.append("TDX quote embedded report_data does not match report_data_hex")
+                        elif not reasons:
+                            quote_signature_verified = True
+                            pck_root_sha256 = dcap.root_sha256
+                            measurements = dcap.measurements
                     except MalibuEHBPError as exc:
                         reasons.append(exc.detail)
-
-    if pol.require_ram_only_key and not ram_only_key:
-        reasons.append("enclave does not report ram_only_key=true")
 
     rtmr_pins = list(pol.expected_rtmr) if pol.expected_rtmr is not None else []
     if len(rtmr_pins) > 4:
@@ -359,15 +259,25 @@ def verify_attestation_bundle(
         if want_bytes is None or len(want_bytes) != MEASUREMENT_BYTES:
             reasons.append(f"{pin_name} must be {MEASUREMENT_HEX_LENGTH} hex characters")
             continue
-        if measurements is None:
-            reasons.append(f"{pin_name} cannot be verified without a valid TDX quote")
+        if not quote_signature_verified or measurements is None:
+            reasons.append(f"{pin_name} requires a DCAP-verified TDX quote bound to the served key")
             continue
         got_bytes = bytes.fromhex(getattr(measurements, field_name))
         if not hmac.compare_digest(want_bytes, got_bytes):
-            reasons.append(f"{field_name} does not match TDX quote measurement")
+            reasons.append(f"{field_name} does not match DCAP-verified TDX quote measurement")
+        else:
+            matched_pin_count += 1
+
+    code_identity_pinned = quote_signature_verified and matched_pin_count > 0
+    if pol.require_measurement_pins and not code_identity_pinned:
+        reasons.append(
+            "require_measurement_pins is enabled but no hardware measurement or confinement pin was matched"
+        )
 
     return AttestationVerificationResult(
-        valid=len(reasons) == 0,
+        valid=len(reasons) == 0 and quote_signature_verified,
+        quote_signature_verified=quote_signature_verified,
+        code_identity_pinned=code_identity_pinned,
         key_id=key_id,
         ohttp_keys_sha256=computed_keys_hex,
         report_data_hex=report_data_hex,
@@ -376,6 +286,7 @@ def verify_attestation_bundle(
         ram_only_key=ram_only_key,
         attested=attested,
         quote_version=quote_version,
+        pck_root_sha256=pck_root_sha256,
         measurements=measurements,
         reasons=tuple(reasons),
     )

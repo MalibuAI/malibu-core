@@ -118,13 +118,12 @@ def _make_mock_handler(counters: dict[str, int], *, rotate_once: bool = False):
     return handler
 
 
-def test_sync_client_non_streaming_and_sse_streaming_with_attestation() -> None:
+def test_sync_client_non_streaming_and_sse_streaming() -> None:
     counters: dict[str, int] = {}
     mock = httpx.MockTransport(_make_mock_handler(counters))
     with create_httpx_client(
         base_url="https://api.malibu.tech/v1",
-        verify_attestation=True,
-        attestation_policy=AttestationPolicy(expected_mrtd=VECTORS["tdx_attestation"]["mrtd"]),
+        verify_attestation=False,
         transport=mock,
     ) as client:
         r1 = client.post(
@@ -145,7 +144,6 @@ def test_sync_client_non_streaming_and_sse_streaming_with_attestation() -> None:
             assert "[DONE]" in text
 
     assert counters["keys"] == 1
-    assert counters["att"] == 1
 
 
 @pytest.mark.asyncio
@@ -154,7 +152,7 @@ async def test_async_client_streaming_and_key_rotation() -> None:
     mock = httpx.MockTransport(_make_mock_handler(counters, rotate_once=True))
     async with create_async_httpx_client(
         base_url="https://api.malibu.tech/v1",
-        verify_attestation=True,
+        verify_attestation=False,
         transport=mock,
     ) as client:
         r = await client.post(

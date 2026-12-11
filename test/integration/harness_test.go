@@ -823,6 +823,12 @@ func (s *scenario) writeCoordinatorYAML(buyerPort, provPort int, stickyEnabled b
 						{"size": "1024x1024", "quality": "standard", "credits_per_image": 40000},
 					},
 				},
+				integrationMediaVideoModel: map[string]any{
+					"kind": "video",
+					"videos": []map[string]any{
+						{"resolution": "720x1280", "max_duration_seconds": 12, "credits_per_second": 10000},
+					},
+				},
 			},
 		},
 	}

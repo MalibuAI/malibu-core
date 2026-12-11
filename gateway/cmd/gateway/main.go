@@ -243,6 +243,9 @@ func main() {
 	}
 	sweeper.sweepDeadPeers(ctx)
 	go runPeerSweeper(ctx, sweeper, time.Duration(cfg.Settlement.JournalRecoveryIntervalSeconds)*time.Second)
+	// SPEC-006-R033: advance open video jobs (this gateway's and, once their
+	// lease lapses, a stopped peer's) until shutdown.
+	go gatewayRouter.RunVideoPoller(ctx)
 	if cfg.RouterBackend.Enabled && cfg.RouterBackend.SnapshotPath != "" {
 		st, err := gatewayRouter.ReloadRouterBackendSnapshot(false)
 		if err != nil {

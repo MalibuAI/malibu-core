@@ -484,11 +484,21 @@ func (s *Server) redriveRoutedCloseEffect(ctx context.Context, j SettlementJourn
 	if reason == "" {
 		reason = "journal_close_recovery"
 	}
+	var videoInput *routedVideoInputPayload
+	if rec.RoutedVideoDurationSeconds > 0 || rec.RoutedVideoFrames > 0 || rec.RoutedVideoVisualTokens > 0 || rec.RoutedVideoVisualIncluded != nil {
+		videoInput = &routedVideoInputPayload{
+			DurationSeconds:              rec.RoutedVideoDurationSeconds,
+			Frames:                       rec.RoutedVideoFrames,
+			VisualTokens:                 rec.RoutedVideoVisualTokens,
+			VisualTokensIncludedInPrompt: rec.RoutedVideoVisualIncluded,
+		}
+	}
 	return s.redriveRoutedCloseWithRequest(ctx, j, rec, routedBillingCloseRequest{
 		HoldID:             rec.RoutedHoldID,
 		PromptTokens:       rec.PromptTokens,
 		CachedPromptTokens: routedRedriveCachedTokens(rec.RoutedCachedPromptTokens, rec.RoutedPromptCacheHitRatePerMtok),
 		CompletionTokens:   rec.CompletionTokens,
+		VideoInput:         videoInput,
 		UseBound:           rec.RoutedUseBound,
 		SettleReason:       reason,
 	}, true)

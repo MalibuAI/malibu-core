@@ -922,21 +922,29 @@ type routedBillingAdmitRequest struct {
 	// KeyID is the calling API key (SPEC-052-R006); the coordinator decodes
 	// this body strictly, so it must run a version that knows the field.
 	KeyID string `json:"key_id,omitempty"`
+	// VideoInput carries optional bounded video-input metering hints (#64).
+	VideoInput *routedVideoInputPayload `json:"video_input,omitempty"`
 }
 
 type routedBillingAdmitResponse struct {
-	HoldID                    string `json:"hold_id"`
-	AccountID                 string `json:"account_id"`
-	RequestID                 string `json:"request_id"`
-	Model                     string `json:"model"`
-	NormalizedModel           string `json:"normalized_model"`
-	Funding                   string `json:"funding"`
-	Day                       string `json:"day"`
-	BoundCredits              int64  `json:"bound_credits"`
-	PromptRatePerMtok         int64  `json:"prompt_rate_per_mtok"`
-	PromptCacheHitRatePerMtok int64  `json:"prompt_cache_hit_rate_per_mtok"`
-	CompletionRateMtok        int64  `json:"completion_rate_per_mtok"`
-	GlobalMultiplierPPM       int64  `json:"global_multiplier_ppm"`
+	HoldID                      string `json:"hold_id"`
+	AccountID                   string `json:"account_id"`
+	RequestID                   string `json:"request_id"`
+	Model                       string `json:"model"`
+	NormalizedModel             string `json:"normalized_model"`
+	Funding                     string `json:"funding"`
+	Day                         string `json:"day"`
+	BoundCredits                int64  `json:"bound_credits"`
+	PromptRatePerMtok           int64  `json:"prompt_rate_per_mtok"`
+	PromptCacheHitRatePerMtok   int64  `json:"prompt_cache_hit_rate_per_mtok"`
+	CompletionRateMtok          int64  `json:"completion_rate_per_mtok"`
+	GlobalMultiplierPPM         int64  `json:"global_multiplier_ppm"`
+	VideoPricingMode            string `json:"video_pricing_mode,omitempty"`
+	VideoMaxUnits               int64  `json:"video_max_units,omitempty"`
+	VideoUnitRate               int64  `json:"video_unit_rate,omitempty"`
+	VideoBoundCredits           int64  `json:"video_bound_credits,omitempty"`
+	VideoRateCardSHA256         string `json:"video_rate_card_sha256,omitempty"`
+	VideoVisualIncludedInPrompt bool   `json:"video_visual_included_in_prompt,omitempty"`
 }
 
 // ptrInt64 returns a pointer to a copy of v.
@@ -974,12 +982,31 @@ func routedCloseCachedTokens(cached, hitRatePerMtok int64) int64 {
 // strictly and does not know the field; the current coordinator reads a
 // missing value as 0. The other fields are the pre-#102 set.
 type routedBillingCloseRequest struct {
-	HoldID             string `json:"hold_id"`
-	PromptTokens       int64  `json:"prompt_tokens"`
-	CachedPromptTokens int64  `json:"cached_prompt_tokens,omitempty"`
-	CompletionTokens   int64  `json:"completion_tokens"`
-	UseBound           bool   `json:"use_bound"`
-	SettleReason       string `json:"settle_reason"`
+	HoldID             string                   `json:"hold_id"`
+	PromptTokens       int64                    `json:"prompt_tokens"`
+	CachedPromptTokens int64                    `json:"cached_prompt_tokens,omitempty"`
+	CompletionTokens   int64                    `json:"completion_tokens"`
+	VideoInput         *routedVideoInputPayload `json:"video_input,omitempty"`
+	UseBound           bool                     `json:"use_bound"`
+	SettleReason       string                   `json:"settle_reason"`
+}
+
+type routedBillingCloseResponse struct {
+	ChargeID                  int64  `json:"charge_id"`
+	HoldID                    string `json:"hold_id"`
+	RequestID                 string `json:"request_id"`
+	Funding                   string `json:"funding"`
+	PromptTokens              int64  `json:"prompt_tokens"`
+	CachedPromptTokens        int64  `json:"cached_prompt_tokens"`
+	CompletionTokens          int64  `json:"completion_tokens"`
+	VideoPricingMode          string `json:"video_pricing_mode,omitempty"`
+	VideoBilledUnits          int64  `json:"video_billed_units,omitempty"`
+	VideoCredits              int64  `json:"video_credits,omitempty"`
+	VideoVisualTokensDeducted int64  `json:"video_visual_tokens_deducted,omitempty"`
+	GrossCredits              int64  `json:"gross_credits"`
+	ProviderCredits           int64  `json:"provider_credits"`
+	OperatorCredits           int64  `json:"operator_credits"`
+	SettleReason              string `json:"settle_reason"`
 }
 
 type routedBillingHTTPError struct {
@@ -1009,7 +1036,14 @@ func (s *Server) admitRoutedBilling(ctx context.Context, req routedBillingAdmitR
 }
 
 func (s *Server) closeRoutedBilling(ctx context.Context, req routedBillingCloseRequest) *routedBillingHTTPError {
-	return s.callRoutedBillingJSON(ctx, routedBillingClosePath, req, nil)
+	_, err := s.closeRoutedBillingWithResponse(ctx, req)
+	return err
+}
+
+func (s *Server) closeRoutedBillingWithResponse(ctx context.Context, req routedBillingCloseRequest) (routedBillingCloseResponse, *routedBillingHTTPError) {
+	var out routedBillingCloseResponse
+	err := s.callRoutedBillingJSON(ctx, routedBillingClosePath, req, &out)
+	return out, err
 }
 
 // coordinatorBillingCall is one service-token call to a coordinator billing
@@ -2251,6 +2285,45 @@ func (s *Server) dispatchRoutedChat(
 	}
 	defer release()
 
+	hasVideoParts, videoCheckErr := requestHasVideoInputParts(rawBody)
+	if videoCheckErr != nil {
+		if spillover {
+			return false
+		}
+		demand.markGatewayFailure(http.StatusBadRequest, "invalid_video_input")
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_video_input", videoCheckErr.Error())
+		return true
+	}
+	videoMeter := verifiedVideoInputMeterFromContext(r.Context())
+	if hasVideoParts || videoMeter != nil {
+		if status, errType, code, msg, blocked := checkVideoInputFreeTierGate(subject, chat.Model); blocked {
+			if spillover {
+				return false
+			}
+			demand.markGatewayFailure(status, code)
+			writeError(w, status, errType, code, msg)
+			return true
+		}
+	}
+	if hasVideoParts && videoMeter == nil {
+		if spillover {
+			return false
+		}
+		demand.markGatewayFailure(http.StatusBadRequest, "invalid_video_input")
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_video_input", "Video input requires server-verified media metering")
+		return true
+	}
+	if videoMeter != nil {
+		if err := validateVerifiedVideoInputMeter(videoMeter); err != nil {
+			if spillover {
+				return false
+			}
+			demand.markGatewayFailure(http.StatusBadRequest, "invalid_video_input")
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_video_input", err.Error())
+			return true
+		}
+	}
+
 	primaryUpstreamID := targets[0].upstreamID
 	cacheKey := s.routerBackend.cacheKeyFor(subject.CacheScope, primaryUpstreamID, now)
 	upstreamBody, err := buildRoutedRequestPayload(rawBody, chat, modelCfg, primaryUpstreamID, effectiveMaxTokens, cacheKey)
@@ -2338,6 +2411,7 @@ func (s *Server) dispatchRoutedChat(
 		MaxPromptTokensBound: promptBound,
 		MaxOutputTokensBound: effectiveMaxTokens,
 		KeyID:                subject.KeyID,
+		VideoInput:           videoMeter,
 	})
 	admitCancel()
 	if admitErr != nil {
@@ -2380,7 +2454,8 @@ func (s *Server) dispatchRoutedChat(
 	untrack := s.trackRoutedHold(admitResp.HoldID)
 	defer untrack()
 
-	closeHold := func(promptTok, cachedTok, compTok int64, useBound bool, reason string) {
+	var lastCloseResp routedBillingCloseResponse
+	closeHoldWithVisual := func(promptTok, cachedTok, compTok, visualTok int64, useBound bool, reason string) {
 		if cachedTok < 0 {
 			cachedTok = 0
 		}
@@ -2388,11 +2463,16 @@ func (s *Server) dispatchRoutedChat(
 			cachedTok = promptTok
 		}
 		cachedTok = routedCloseCachedTokens(cachedTok, admitResp.PromptCacheHitRatePerMtok)
+		var videoClose *routedVideoInputPayload
+		if useBound || promptTok > 0 || compTok > 0 || visualTok > 0 {
+			videoClose = buildRoutedVideoCloseInput(admitResp.VideoPricingMode, videoMeter, visualTok, admitResp.VideoVisualIncludedInPrompt)
+		}
 		reqBody := routedBillingCloseRequest{
 			HoldID:             admitResp.HoldID,
 			PromptTokens:       promptTok,
 			CachedPromptTokens: cachedTok,
 			CompletionTokens:   compTok,
+			VideoInput:         videoClose,
 			UseBound:           useBound,
 			SettleReason:       reason,
 		}
@@ -2401,7 +2481,11 @@ func (s *Server) dispatchRoutedChat(
 			if attempt > 0 {
 				time.Sleep(delay)
 			}
-			cErr = s.closeRoutedBilling(context.Background(), reqBody)
+			var closeResp routedBillingCloseResponse
+			closeResp, cErr = s.closeRoutedBillingWithResponse(context.Background(), reqBody)
+			if cErr == nil {
+				lastCloseResp = closeResp
+			}
 			if cErr == nil || cErr.Status == http.StatusNotFound || cErr.Status == http.StatusConflict {
 				s.sealSettlementEffect(journal.Key{
 					AccountID: subject.AccountID,
@@ -2432,6 +2516,12 @@ func (s *Server) dispatchRoutedChat(
 			RoutedFunding:                   admitResp.Funding,
 			RoutedDay:                       admitResp.Day,
 		}
+		if videoClose != nil {
+			closeRec.RoutedVideoDurationSeconds = videoClose.DurationSeconds
+			closeRec.RoutedVideoFrames = videoClose.Frames
+			closeRec.RoutedVideoVisualTokens = videoClose.VisualTokens
+			closeRec.RoutedVideoVisualIncluded = videoClose.VisualTokensIncludedInPrompt
+		}
 		if wErr := s.journal.WriteEffect(closeRec); wErr == nil {
 			s.sealSettlementEffect(journal.Key{
 				AccountID: subject.AccountID,
@@ -2444,6 +2534,9 @@ func (s *Server) dispatchRoutedChat(
 			slog.Warn("routed hold close and EffectRoutedClose journal write failed; journal recovery will close at bound",
 				"account_id", subject.AccountID, "request_id", reqID, "hold_id", admitResp.HoldID, "error", cErr, "journal_error", wErr)
 		}
+	}
+	closeHold := func(promptTok, cachedTok, compTok int64, useBound bool, reason string) {
+		closeHoldWithVisual(promptTok, cachedTok, compTok, 0, useBound, reason)
 	}
 
 	if r.Context().Err() != nil {
@@ -2897,7 +2990,7 @@ func (s *Server) dispatchRoutedChat(
 			writeError(w, http.StatusBadGateway, "api_error", "routed_backend_unavailable", "Routed backend response invalid")
 			return true
 		}
-		cleanBytes, pTok, cachedTok, cTok, hasUsage, hasContent, err := normalizeRoutedCompletionJSON(respBytes, chat.Model, gatewayRespID)
+		cleanBytes, pTok, cachedTok, visualTok, cTok, hasUsage, hasContent, err := normalizeRoutedCompletionJSONDetailed(respBytes, chat.Model, gatewayRespID)
 		if err != nil {
 			recordTargetOutcome(routedUpstreamTarget{baseURL: endpoint}, false, http.StatusBadGateway, 0, time.Since(attemptWallStart), true)
 			if errors.Is(err, errRoutedUpstreamErrorPayload) {
@@ -2940,14 +3033,19 @@ func (s *Server) dispatchRoutedChat(
 			if cTok > effectiveMaxTokens {
 				cTok = effectiveMaxTokens
 			}
-			closeHold(pTok, cachedTok, cTok, false, "completed")
+			closeHoldWithVisual(pTok, cachedTok, cTok, visualTok, false, "completed")
 			s.enqueueFlopProof(reqID, admitResp.HoldID, flopProof, modelCfg.ID)
 			demand.markTerminalOutcome(pTok, cTok, "ok", true)
 		} else {
-			closeHold(promptBound, 0, effectiveMaxTokens, true, "completed_without_usage")
+			closeHoldWithVisual(promptBound, 0, effectiveMaxTokens, visualTok, true, "completed_without_usage")
 			demand.markTerminalOutcome(promptBound, effectiveMaxTokens, "ok", true)
 		}
 		stripFlopHeaders(w.Header())
+		if lastCloseResp.VideoPricingMode != "" {
+			writeVideoInputUsageHeaders(w.Header(), lastCloseResp.VideoPricingMode, lastCloseResp.VideoBilledUnits, lastCloseResp.VideoCredits)
+		} else if admitResp.VideoPricingMode != "" {
+			w.Header().Set(videoPricingModeHeader, admitResp.VideoPricingMode)
+		}
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusOK)
@@ -2961,6 +3059,9 @@ func (s *Server) dispatchRoutedChat(
 		adapter.setPromptEstimate(promptBound)
 	}
 	stripFlopHeaders(w.Header())
+	if admitResp.VideoPricingMode != "" {
+		w.Header().Set(videoPricingModeHeader, admitResp.VideoPricingMode)
+	}
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
@@ -2969,32 +3070,33 @@ func (s *Server) dispatchRoutedChat(
 		flusher.Flush()
 	}
 
-	runStreamRelay := func() (pTok, cachedTok, cTok int64, sawUsage, relayedContent, cleanEOF bool, err error) {
+	runStreamRelay := func() (pTok, cachedTok, visualTok, cTok int64, sawUsage, relayedContent, cleanEOF bool, err error) {
 		pTok = preTokenRes.promptTok
 		cachedTok = preTokenRes.cachedPromptTok
+		visualTok = preTokenRes.visualTok
 		cTok = preTokenRes.compTok
 		sawUsage = preTokenRes.sawUsage
 		relayedContent = preTokenRes.hasContent
 		for _, chunk := range preTokenRes.bufferedChunks {
 			if wErr := emitNormalizedRoutedSSEChunk(r.Context(), w, flusher, chunk); wErr != nil {
-				return pTok, cachedTok, cTok, sawUsage, relayedContent, false, wErr
+				return pTok, cachedTok, visualTok, cTok, sawUsage, relayedContent, false, wErr
 			}
 		}
 		if len(preTokenRes.firstChunk) > 0 {
 			if wErr := emitNormalizedRoutedSSEChunk(r.Context(), w, flusher, preTokenRes.firstChunk); wErr != nil {
-				return pTok, cachedTok, cTok, sawUsage, relayedContent, false, wErr
+				return pTok, cachedTok, visualTok, cTok, sawUsage, relayedContent, false, wErr
 			}
 		}
 		if preTokenRes.overOutputCap {
-			return pTok, cachedTok, cTok, sawUsage, relayedContent, true, nil
+			return pTok, cachedTok, visualTok, cTok, sawUsage, relayedContent, true, nil
 		}
 		return relayRoutedSSEScanner(
 			r.Context(), w, flusher, preTokenRes.scanner, preTokenRes.lr,
 			chat.Model, gatewayRespID, effectiveMaxTokens,
-			pTok, cachedTok, cTok, sawUsage, relayedContent,
+			pTok, cachedTok, visualTok, cTok, sawUsage, relayedContent,
 		)
 	}
-	pTok, cachedTok, cTok, sawUsage, relayedContent, cleanEOF, sseErr := runStreamRelay()
+	pTok, cachedTok, visualTok, cTok, sawUsage, relayedContent, cleanEOF, sseErr := runStreamRelay()
 	if sseErr != nil {
 		if r.Context().Err() != nil || errors.Is(sseErr, errRoutedDownstreamWrite) {
 			if sawUsage {
@@ -3091,11 +3193,11 @@ func (s *Server) dispatchRoutedChat(
 				"account_id", subject.AccountID, "request_id", reqID, "model", modelCfg.ID,
 				"prompt_tokens", pTok, "prompt_bound", promptBound)
 		}
-		closeHold(pTok, cachedTok, cTok, false, "completed")
+		closeHoldWithVisual(pTok, cachedTok, cTok, visualTok, false, "completed")
 		s.enqueueFlopProof(reqID, admitResp.HoldID, flopProof, modelCfg.ID)
 		demand.markTerminalOutcome(pTok, cTok, "ok", true)
 	} else {
-		closeHold(promptBound, 0, effectiveMaxTokens, true, "completed_without_usage")
+		closeHoldWithVisual(promptBound, 0, effectiveMaxTokens, visualTok, true, "completed_without_usage")
 		demand.markTerminalOutcome(promptBound, effectiveMaxTokens, "ok", true)
 	}
 	return true
@@ -3132,16 +3234,21 @@ func hasNonNullJSON(src map[string]json.RawMessage, key string) bool {
 }
 
 func normalizeRoutedCompletionJSON(raw []byte, canonicalModel, gatewayRespID string) ([]byte, int64, int64, int64, bool, bool, error) {
+	encoded, pTok, cachedTok, _, cTok, hasUsage, hasContent, err := normalizeRoutedCompletionJSONDetailed(raw, canonicalModel, gatewayRespID)
+	return encoded, pTok, cachedTok, cTok, hasUsage, hasContent, err
+}
+
+func normalizeRoutedCompletionJSONDetailed(raw []byte, canonicalModel, gatewayRespID string) ([]byte, int64, int64, int64, int64, bool, bool, error) {
 	var src map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &src); err != nil {
-		return nil, 0, 0, 0, false, false, err
+		return nil, 0, 0, 0, 0, false, false, err
 	}
 	if hasNonNullJSON(src, "error") {
-		return nil, 0, 0, 0, false, false, errRoutedUpstreamErrorPayload
+		return nil, 0, 0, 0, 0, false, false, errRoutedUpstreamErrorPayload
 	}
 	choices, hasContent, err := rebuildAllowlistedChoices(src["choices"], false)
 	if err != nil {
-		return nil, 0, 0, 0, false, false, err
+		return nil, 0, 0, 0, 0, false, false, err
 	}
 	out := map[string]any{
 		"id":      gatewayRespID,
@@ -3150,17 +3257,17 @@ func normalizeRoutedCompletionJSON(raw []byte, canonicalModel, gatewayRespID str
 		"choices": choices,
 	}
 	copyNumberJSON(src, out, "created")
-	var pTok, cachedTok, cTok int64
+	var pTok, cachedTok, visualTok, cTok int64
 	var hasUsage bool
 	if hasNonNullJSON(src, "usage") {
-		cleanUsage, p, cached, c, ok := scrubRoutedUsage(src["usage"])
+		cleanUsage, p, cached, visual, c, ok := scrubRoutedUsageDetailed(src["usage"])
 		if ok {
 			out["usage"] = cleanUsage
-			pTok, cachedTok, cTok, hasUsage = p, cached, c, true
+			pTok, cachedTok, visualTok, cTok, hasUsage = p, cached, visual, c, true
 		}
 	}
 	encoded, err := json.Marshal(out)
-	return encoded, pTok, cachedTok, cTok, hasUsage, hasContent, err
+	return encoded, pTok, cachedTok, visualTok, cTok, hasUsage, hasContent, err
 }
 
 func emitNormalizedRoutedSSEChunk(ctx context.Context, w http.ResponseWriter, flusher http.Flusher, cleanChunk []byte) error {
@@ -3184,11 +3291,11 @@ func relayRoutedSSEScanner(
 	lr *io.LimitedReader,
 	canonicalModel, gatewayRespID string,
 	maxOutputTokens int64,
-	promptTok, cachedPromptTok, compTok int64,
+	promptTok, cachedPromptTok, visualTok, compTok int64,
 	sawUsage, relayedContent bool,
-) (outPromptTok, outCachedPromptTok, outCompTok int64, outSawUsage, outRelayedContent, cleanEOF bool, err error) {
+) (outPromptTok, outCachedPromptTok, outVisualTok, outCompTok int64, outSawUsage, outRelayedContent, cleanEOF bool, err error) {
 	if scanner == nil || lr == nil {
-		return promptTok, cachedPromptTok, compTok, sawUsage, relayedContent, false, errRoutedPreTokenEOF
+		return promptTok, cachedPromptTok, visualTok, compTok, sawUsage, relayedContent, false, errRoutedPreTokenEOF
 	}
 	var dataLines []string
 	flushEvent := func() (done bool, flushErr error) {
@@ -3224,6 +3331,9 @@ func relayRoutedSSEScanner(
 			if cachedPromptTok > promptTok {
 				cachedPromptTok = promptTok
 			}
+			if meta.visualTok > visualTok {
+				visualTok = meta.visualTok
+			}
 			if meta.compTok > compTok {
 				compTok = meta.compTok
 			}
@@ -3244,19 +3354,19 @@ func relayRoutedSSEScanner(
 
 	for scanner.Scan() {
 		if ctx.Err() != nil {
-			return promptTok, cachedPromptTok, compTok, sawUsage, relayedContent, false, ctx.Err()
+			return promptTok, cachedPromptTok, visualTok, compTok, sawUsage, relayedContent, false, ctx.Err()
 		}
 		if lr.N <= 0 {
-			return promptTok, cachedPromptTok, compTok, sawUsage, relayedContent, false, errRoutedStreamByteCap
+			return promptTok, cachedPromptTok, visualTok, compTok, sawUsage, relayedContent, false, errRoutedStreamByteCap
 		}
 		line := strings.TrimRight(scanner.Text(), "\r")
 		if line == "" {
 			done, fErr := flushEvent()
 			if fErr != nil {
-				return promptTok, cachedPromptTok, compTok, sawUsage, relayedContent, false, fErr
+				return promptTok, cachedPromptTok, visualTok, compTok, sawUsage, relayedContent, false, fErr
 			}
 			if done {
-				return promptTok, cachedPromptTok, compTok, sawUsage, relayedContent, true, nil
+				return promptTok, cachedPromptTok, visualTok, compTok, sawUsage, relayedContent, true, nil
 			}
 			continue
 		}
@@ -3270,21 +3380,22 @@ func relayRoutedSSEScanner(
 		}
 	}
 	if scanErr := scanner.Err(); scanErr != nil {
-		return promptTok, cachedPromptTok, compTok, sawUsage, relayedContent, false, scanErr
+		return promptTok, cachedPromptTok, visualTok, compTok, sawUsage, relayedContent, false, scanErr
 	}
 	if lr.N <= 0 {
-		return promptTok, cachedPromptTok, compTok, sawUsage, relayedContent, false, errRoutedStreamByteCap
+		return promptTok, cachedPromptTok, visualTok, compTok, sawUsage, relayedContent, false, errRoutedStreamByteCap
 	}
 	if _, fErr := flushEvent(); fErr != nil {
-		return promptTok, cachedPromptTok, compTok, sawUsage, relayedContent, false, fErr
+		return promptTok, cachedPromptTok, visualTok, compTok, sawUsage, relayedContent, false, fErr
 	}
-	return promptTok, cachedPromptTok, compTok, sawUsage, relayedContent, cleanEOF, nil
+	return promptTok, cachedPromptTok, visualTok, compTok, sawUsage, relayedContent, cleanEOF, nil
 }
 
 type routedSSEChunkMeta struct {
 	cleanChunk      []byte
 	promptTok       int64
 	cachedPromptTok int64
+	visualTok       int64
 	compTok         int64
 	hasUsage        bool
 	errStatus       int
@@ -3320,10 +3431,10 @@ func normalizeRoutedSSEChunkDetailed(raw []byte, canonicalModel, gatewayRespID s
 	}
 	copyNumberJSON(src, out, "created")
 	if hasNonNullJSON(src, "usage") {
-		cleanUsage, p, cached, c, ok := scrubRoutedUsage(src["usage"])
+		cleanUsage, p, cached, visual, c, ok := scrubRoutedUsageDetailed(src["usage"])
 		if ok && (p > 0 || c > 0) {
 			out["usage"] = cleanUsage
-			meta.promptTok, meta.cachedPromptTok, meta.compTok, meta.hasUsage = p, cached, c, true
+			meta.promptTok, meta.cachedPromptTok, meta.visualTok, meta.compTok, meta.hasUsage = p, cached, visual, c, true
 		}
 	}
 	encoded, err := json.Marshal(out)
@@ -3413,6 +3524,11 @@ func rebuildAllowlistedChoicesWithMeta(raw json.RawMessage, streaming bool) ([]m
 }
 
 func scrubRoutedUsage(raw json.RawMessage) (map[string]any, int64, int64, int64, bool) {
+	out, p, cached, _, c, ok := scrubRoutedUsageDetailed(raw)
+	return out, p, cached, c, ok
+}
+
+func scrubRoutedUsageDetailed(raw json.RawMessage) (map[string]any, int64, int64, int64, int64, bool) {
 	var u struct {
 		PromptTokens         *int64 `json:"prompt_tokens"`
 		CompletionTokens     *int64 `json:"completion_tokens"`
@@ -3420,32 +3536,38 @@ func scrubRoutedUsage(raw json.RawMessage) (map[string]any, int64, int64, int64,
 		ReasoningTokens      *int64 `json:"reasoning_tokens"`
 		PromptCacheHitTokens *int64 `json:"prompt_cache_hit_tokens"`
 		CacheReadInputTokens *int64 `json:"cache_read_input_tokens"`
+		VideoTokens          *int64 `json:"video_tokens"`
+		VisualTokens         *int64 `json:"visual_tokens"`
 		PromptTokensDetails  *struct {
 			CachedTokens *int64 `json:"cached_tokens"`
+			VideoTokens  *int64 `json:"video_tokens"`
+			VisualTokens *int64 `json:"visual_tokens"`
 		} `json:"prompt_tokens_details"`
 		InputTokensDetails *struct {
 			CachedTokens *int64 `json:"cached_tokens"`
+			VideoTokens  *int64 `json:"video_tokens"`
+			VisualTokens *int64 `json:"visual_tokens"`
 		} `json:"input_tokens_details"`
 		CompletionTokensDetails *struct {
 			ReasoningTokens *int64 `json:"reasoning_tokens"`
 		} `json:"completion_tokens_details"`
 	}
 	if err := json.Unmarshal(raw, &u); err != nil {
-		return nil, 0, 0, 0, false
+		return nil, 0, 0, 0, 0, false
 	}
 	if u.PromptTokens == nil || u.CompletionTokens == nil {
-		return nil, 0, 0, 0, false
+		return nil, 0, 0, 0, 0, false
 	}
 	p := *u.PromptTokens
 	c := *u.CompletionTokens
 	if p < 0 || c < 0 {
-		return nil, 0, 0, 0, false
+		return nil, 0, 0, 0, 0, false
 	}
 	if u.TotalTokens != nil && *u.TotalTokens < 0 {
-		return nil, 0, 0, 0, false
+		return nil, 0, 0, 0, 0, false
 	}
 	if p > math.MaxInt64-c {
-		return nil, 0, 0, 0, false
+		return nil, 0, 0, 0, 0, false
 	}
 	var cached int64
 	if u.PromptTokensDetails != nil && u.PromptTokensDetails.CachedTokens != nil && *u.PromptTokensDetails.CachedTokens > 0 {
@@ -3460,14 +3582,36 @@ func scrubRoutedUsage(raw json.RawMessage) (map[string]any, int64, int64, int64,
 	if cached > p {
 		cached = p
 	}
+	var visual int64
+	switch {
+	case u.PromptTokensDetails != nil && u.PromptTokensDetails.VideoTokens != nil && *u.PromptTokensDetails.VideoTokens > 0:
+		visual = *u.PromptTokensDetails.VideoTokens
+	case u.PromptTokensDetails != nil && u.PromptTokensDetails.VisualTokens != nil && *u.PromptTokensDetails.VisualTokens > 0:
+		visual = *u.PromptTokensDetails.VisualTokens
+	case u.InputTokensDetails != nil && u.InputTokensDetails.VideoTokens != nil && *u.InputTokensDetails.VideoTokens > 0:
+		visual = *u.InputTokensDetails.VideoTokens
+	case u.InputTokensDetails != nil && u.InputTokensDetails.VisualTokens != nil && *u.InputTokensDetails.VisualTokens > 0:
+		visual = *u.InputTokensDetails.VisualTokens
+	case u.VideoTokens != nil && *u.VideoTokens > 0:
+		visual = *u.VideoTokens
+	case u.VisualTokens != nil && *u.VisualTokens > 0:
+		visual = *u.VisualTokens
+	}
+	if visual > maxGatewayVideoInputVisualTokens {
+		visual = maxGatewayVideoInputVisualTokens
+	}
 	total := p + c
+	promptDetails := map[string]any{
+		"cached_tokens": cached,
+	}
+	if visual > 0 {
+		promptDetails["video_tokens"] = visual
+	}
 	out := map[string]any{
-		"prompt_tokens":     p,
-		"completion_tokens": c,
-		"total_tokens":      total,
-		"prompt_tokens_details": map[string]any{
-			"cached_tokens": cached,
-		},
+		"prompt_tokens":         p,
+		"completion_tokens":     c,
+		"total_tokens":          total,
+		"prompt_tokens_details": promptDetails,
 	}
 	var reasoning int64
 	if u.ReasoningTokens != nil && *u.ReasoningTokens > 0 {
@@ -3484,7 +3628,7 @@ func scrubRoutedUsage(raw json.RawMessage) (map[string]any, int64, int64, int64,
 			"reasoning_tokens": reasoning,
 		}
 	}
-	return out, p, cached, c, true
+	return out, p, cached, visual, c, true
 }
 
 func copyStringOrNullJSON(src map[string]json.RawMessage, dst map[string]any, keys ...string) {

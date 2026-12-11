@@ -7876,6 +7876,7 @@ var gatewayEmittedErrorCodes = []string{
 	"media_billing_unsupported", "media_charge_unconfirmed",
 	"video_store_unavailable", "video_upstream_error", "video_model_not_found", "video_not_found",
 	"video_not_ready", "video_already_completed", "video_expired", "video_request_rejected",
+	"video_input_unpriced", "invalid_video_input", "video_input_requires_paid_account",
 	"context_length_exceeded",
 	"account_blocked", "account_inactive", "account_concurrency_exceeded", "account_create_failed",
 	"account_lookup_failed", "account_request_rate_exceeded", "admin_state_write_failed",

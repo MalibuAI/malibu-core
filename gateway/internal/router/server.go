@@ -2613,6 +2613,8 @@ var gatewayPermanentCodes = map[string]bool{
 	// GET /v1/videos/{id} instead of retrying content or cancel.
 	"video_model_not_found": true, "video_not_found": true, "video_not_ready": true,
 	"video_already_completed": true, "video_expired": true, "video_request_rejected": true,
+	// #64 video input metering and free-tier gating refusals.
+	"video_input_unpriced": true, "invalid_video_input": true, "video_input_requires_paid_account": true,
 	// #2362: the daily token quota refills only at X-RateLimit-Reset (the
 	// next UTC day), so an automatic retry cannot succeed now. Agrees with
 	// the coordinator's table.

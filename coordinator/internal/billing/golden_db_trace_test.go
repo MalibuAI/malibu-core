@@ -122,6 +122,10 @@ SELECT outcome, billed_units FROM media_billing_charges WHERE account_id = ? ORD
 			mediaJobCharged = 1
 		}
 	}
+	mediaGatewayJob := "none"
+	if mediaHoldStatus == "active" {
+		mediaGatewayJob = "journaled"
+	}
 	var mediaUSDCHeld, mediaPromoHeld int64
 	_ = store.db.QueryRowContext(ctx, `SELECT COALESCE(SUM(bound_credits), 0) FROM promo_credit_holds WHERE account_id = ? AND source_type = 'media' AND status <> 'charged'`, account).Scan(&mediaPromoHeld)
 	_ = store.db.QueryRowContext(ctx, `
@@ -210,9 +214,11 @@ SELECT COUNT(*)
 		"media_usdc_held":       int(mediaUSDCHeld / unitCredits),
 		"media_promo_held":      int(mediaPromoHeld / unitCredits),
 		"media_job_charged":     mediaJobCharged,
-		// Delivery happens in the gateway and is never persisted here; the
-		// coordinator side of the trace never delivers.
-		"media_output_delivered": 0,
+		// The gateway journal is not persisted here. By the gateway's
+		// contract (proven by gateway/internal/router/media_journal_test.go)
+		// every media admit is journaled before it is sent and sealed when
+		// the hold settles, and this side of the trace never delivers.
+		"media_gateway_job":      mediaGatewayJob,
 		"promo_spent":            int(bal.PromoSpent / unitCredits),
 		"affiliate_status":       affStatus,
 		"self_referral_detected": blockedCnt > 0,

@@ -128,9 +128,13 @@ func (s *Server) recoverSettlementJournalIn(ctx context.Context, j SettlementJou
 		routedGrace = rbTimeout
 	}
 	hasCloseByHold := make(map[string]bool)
+	hasMediaClose := make(map[journal.Key]bool)
 	for _, rec := range scan.Unsealed {
 		if rec.Effect == journal.EffectRoutedClose && rec.RoutedHoldID != "" {
 			hasCloseByHold[rec.RoutedHoldID] = true
+		}
+		if rec.Effect == journal.EffectMediaClose {
+			hasMediaClose[journal.Key{AccountID: rec.AccountID, RequestID: rec.RequestID, Effect: journal.EffectMediaAdmit}] = true
 		}
 	}
 	for _, rec := range scan.Unsealed {
@@ -156,6 +160,18 @@ func (s *Server) recoverSettlementJournalIn(ctx context.Context, j SettlementJou
 			}
 		} else if rec.Effect == journal.EffectRoutedClose {
 			if !startup && s.isRoutedHoldInFlight(rec.RoutedHoldID) {
+				summary.Skipped++
+				continue
+			}
+		} else if rec.Effect == journal.EffectMediaAdmit || rec.Effect == journal.EffectMediaClose {
+			// The job's close record drives it and seals both.
+			if hasMediaClose[rec.Key()] {
+				continue
+			}
+			// A job still running in this process is never re-driven. A dead
+			// peer's journal (its lock held by the caller) and a fresh start
+			// have no live job to race.
+			if !startup && !peer && s.isMediaJobInFlight(rec.RequestID) {
 				summary.Skipped++
 				continue
 			}
@@ -261,6 +277,12 @@ func (s *Server) redriveSettlementEffect(ctx context.Context, j SettlementJourna
 	}
 	if rec.Effect == journal.EffectRoutedClose {
 		return s.redriveRoutedCloseEffect(ctx, j, rec)
+	}
+	if rec.Effect == journal.EffectMediaAdmit {
+		return s.redriveMediaAdmitEffect(ctx, j, rec)
+	}
+	if rec.Effect == journal.EffectMediaClose {
+		return s.redriveMediaCloseEffect(ctx, j, rec)
 	}
 	if rec.Effect != journal.EffectSettle {
 		// A future effect kind written by a newer build. Leave it alone

@@ -355,6 +355,7 @@
         "coordinator/internal/routedbilling/service.go",
         "coordinator/internal/mediabilling/service.go",
         "gateway/internal/router/media_images.go",
+        "gateway/internal/router/media_journal.go",
         "gateway/internal/router/affiliate.go",
         "gateway/internal/router/prepaid.go",
         "gateway/internal/router/key_budgets.go",
@@ -389,6 +390,7 @@
         "coordinator/internal/billing/golden_priority3_payout_claim_test.go",
         "coordinator/internal/billing/media_billing_test.go",
         "gateway/internal/router/media_images_test.go",
+        "gateway/internal/router/media_journal_test.go",
         "test/integration/golden_media_images_e2e_test.go"
       ],
       "adrs": ["ADR-001", "ADR-002", "ADR-003", "ADR-004"]

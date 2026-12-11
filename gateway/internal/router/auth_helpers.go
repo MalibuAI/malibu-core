@@ -432,20 +432,27 @@ func (s *Server) cacheInstantFunding(accountID string, funded bool, now time.Tim
 
 // noteAccountFunding records a coordinator balance answer for an account.
 // Wholesale and prepaid-only accounts bypass free-tier bounds directly and
-// never need a persisted funding row.
+// never need a persisted funding row. Redundant writes matching a fresh cached
+// state are skipped to avoid unnecessary writes on the MaxOpenConns=1 primary.
 func (s *Server) noteAccountFunding(accountID string, positive bool) {
 	if accountID == "" || s.isWholesaleAccount(accountID) || isPrepaidAccount(accountID) {
 		return
 	}
+	now := s.now()
+	if v, ok := s.instantFunding.Load(accountID); ok {
+		if e := v.(instantFundingEntry); now.Before(e.until) && e.funded == positive {
+			return
+		}
+	}
 	// Written straight to the store: the shared one-slot allowance cache could
 	// otherwise skip the write on a replica that saw this marker earlier.
 	if store, ok := s.store.(allowanceStore); ok {
-		if err := store.NoteAllowanceDay(context.Background(), accountID, instantFundedMarker, positive, s.now()); err != nil {
+		if err := store.NoteAllowanceDay(context.Background(), accountID, instantFundedMarker, positive, now); err != nil {
 			slog.Warn("account funding record failed", "account_id", accountID, "error", err)
 			return
 		}
 	}
-	s.cacheInstantFunding(accountID, positive, s.now())
+	s.cacheInstantFunding(accountID, positive, now)
 }
 
 // noteInstantFunding records a coordinator balance answer (retained alias for

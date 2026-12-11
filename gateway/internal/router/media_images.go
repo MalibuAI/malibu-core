@@ -200,7 +200,10 @@ func (s *Server) imageModels() []config.RouterBackendImageModelConfig {
 }
 
 func (s *Server) matchImageModel(model string) (config.RouterBackendImageModelConfig, bool) {
-	want := strings.ToLower(strings.TrimSpace(model))
+	if config.IsPoolModelID(model) {
+		return config.RouterBackendImageModelConfig{}, false
+	}
+	want := config.StripMalibuModelPrefix(model)
 	if want == "" {
 		return config.RouterBackendImageModelConfig{}, false
 	}

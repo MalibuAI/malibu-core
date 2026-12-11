@@ -215,3 +215,139 @@ func TestValidateRouterBackendDiscoveryEnrichmentAndEfforts(t *testing.T) {
 		t.Fatalf("expected unsupported target error, got %v", err)
 	}
 }
+
+func TestMalibuPrefixCapabilityParity(t *testing.T) {
+	t.Run("StripMalibuModelPrefix", func(t *testing.T) {
+		cases := []struct {
+			in   string
+			want string
+		}{
+			{"malibu/claude-sonnet-5.5", "claude-sonnet-5.5"},
+			{"  MALIBU/GPT-6.2-ASTRA  ", "gpt-6.2-astra"},
+			{"malibu/openai/gpt-5.4", "openai/gpt-5.4"},
+			{"malibu/malibu/gpt-5.4", "malibu/gpt-5.4"},
+			{"deepseek-v4.1-flash", "deepseek-v4.1-flash"},
+		}
+		for _, tc := range cases {
+			if got := StripMalibuModelPrefix(tc.in); got != tc.want {
+				t.Errorf("StripMalibuModelPrefix(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("OpenAIGPT5Or6AndCustomTools", func(t *testing.T) {
+		pairs := []struct {
+			base        string
+			prefixed    string
+			wantGPT5Or6 bool
+			wantCustom  bool
+			wantEfforts []string
+		}{
+			{"gpt-6.2-astra", "malibu/gpt-6.2-astra", true, false, []string{"none", "low", "medium", "high", "xhigh"}},
+			{"openai/gpt-6.2-astra", "malibu/openai/gpt-6.2-astra", true, false, []string{"none", "low", "medium", "high", "xhigh"}},
+			{"gpt-5.4", "malibu/gpt-5.4", true, true, []string{"none", "low", "medium", "high", "xhigh"}},
+			{"openai/gpt-5.4", "malibu/openai/gpt-5.4", true, true, []string{"none", "low", "medium", "high", "xhigh"}},
+			{"gpt-oss-120b", "malibu/gpt-oss-120b", false, false, []string{"low", "medium", "high"}},
+			{"openai/gpt-oss-120b", "malibu/openai/gpt-oss-120b", false, false, []string{"low", "medium", "high"}},
+			{"claude-sonnet-5.5", "malibu/claude-sonnet-5.5", false, false, []string{"low", "medium", "high"}},
+			{"anthropic/claude-sonnet-5.5", "malibu/anthropic/claude-sonnet-5.5", false, false, []string{"low", "medium", "high"}},
+		}
+		for _, tc := range pairs {
+			if got := IsOpenAIGPT5Or6Model(tc.base); got != tc.wantGPT5Or6 {
+				t.Errorf("IsOpenAIGPT5Or6Model(%q) = %v, want %v", tc.base, got, tc.wantGPT5Or6)
+			}
+			if got := IsOpenAIGPT5Or6Model(tc.prefixed); got != tc.wantGPT5Or6 {
+				t.Errorf("IsOpenAIGPT5Or6Model(%q) = %v, want %v", tc.prefixed, got, tc.wantGPT5Or6)
+			}
+			if got := IsOpenAICustomToolModel(tc.base); got != tc.wantCustom {
+				t.Errorf("IsOpenAICustomToolModel(%q) = %v, want %v", tc.base, got, tc.wantCustom)
+			}
+			if got := IsOpenAICustomToolModel(tc.prefixed); got != tc.wantCustom {
+				t.Errorf("IsOpenAICustomToolModel(%q) = %v, want %v", tc.prefixed, got, tc.wantCustom)
+			}
+			if got := DefaultAdvertisedReasoningEfforts(tc.prefixed); !slices.Equal(got, tc.wantEfforts) {
+				t.Errorf("DefaultAdvertisedReasoningEfforts(%q) = %v, want %v", tc.prefixed, got, tc.wantEfforts)
+			}
+			mBase := RouterBackendModelConfig{ID: tc.base, UpstreamID: tc.base}
+			mPrefixed := RouterBackendModelConfig{ID: tc.prefixed, UpstreamID: tc.prefixed}
+			if mPrefixed.EffectiveCustomTools() != mBase.EffectiveCustomTools() {
+				t.Errorf("EffectiveCustomTools(%q) = %v, want %v", tc.prefixed, mPrefixed.EffectiveCustomTools(), mBase.EffectiveCustomTools())
+			}
+			if !slices.Equal(mPrefixed.EffectiveSupportedReasoningEfforts(), mBase.EffectiveSupportedReasoningEfforts()) {
+				t.Errorf("EffectiveSupportedReasoningEfforts(%q) = %v, want %v", tc.prefixed, mPrefixed.EffectiveSupportedReasoningEfforts(), mBase.EffectiveSupportedReasoningEfforts())
+			}
+		}
+		// Only one leading malibu/ prefix is stripped.
+		if IsOpenAIGPT5Or6Model("malibu/malibu/gpt-5.4") {
+			t.Fatal("double malibu/ prefix must not match GPT-5/6")
+		}
+		if IsOpenAICustomToolModel("malibu/malibu/gpt-5.4") {
+			t.Fatal("double malibu/ prefix must not match OpenAI custom tools")
+		}
+	})
+
+	t.Run("RestrictiveReasoningEffortsAndNormalization", func(t *testing.T) {
+		pairs := []struct {
+			base     string
+			prefixed string
+			want     []string
+		}{
+			{"deepseek-v4.1-flash", "malibu/deepseek-v4.1-flash", []string{"none", "low", "high", "max"}},
+			{"deepseek/deepseek-v4.1-flash", "malibu/deepseek/deepseek-v4.1-flash", []string{"none", "low", "high", "max"}},
+			{"qwen-4-35b-uncensored", "malibu/qwen-4-35b-uncensored", []string{"none", "low", "high", "xhigh", "max"}},
+			{"qwen/qwen-4-35b-a3b-uncensored", "malibu/qwen/qwen-4-35b-a3b-uncensored", []string{"none", "low", "high", "xhigh", "max"}},
+			{"kimi-k3.1-pro-uncensored", "malibu/kimi-k3.1-pro-uncensored", []string{"low", "high", "max"}},
+			{"moonshotai/kimi-k3.1-pro-uncensored", "malibu/moonshotai/kimi-k3.1-pro-uncensored", []string{"low", "high", "max"}},
+			{"qwen3.8-27b", "malibu/qwen3.8-27b", []string{"none", "low", "medium"}},
+			{"qwen/qwen3.8-27b", "malibu/qwen/qwen3.8-27b", []string{"none", "low", "medium"}},
+		}
+		for _, tc := range pairs {
+			if got := RestrictiveReasoningEfforts(tc.base); !slices.Equal(got, tc.want) {
+				t.Errorf("RestrictiveReasoningEfforts(%q) = %v, want %v", tc.base, got, tc.want)
+			}
+			if got := RestrictiveReasoningEfforts(tc.prefixed); !slices.Equal(got, tc.want) {
+				t.Errorf("RestrictiveReasoningEfforts(%q) = %v, want %v", tc.prefixed, got, tc.want)
+			}
+			baseEff, baseOK := NormalizeRoutedReasoningEffort(RouterBackendModelConfig{ID: tc.base}, "medium")
+			prefEff, prefOK := NormalizeRoutedReasoningEffort(RouterBackendModelConfig{ID: tc.prefixed}, "medium")
+			if baseOK != prefOK || baseEff != prefEff {
+				t.Errorf("NormalizeRoutedReasoningEffort(%q, medium) = (%q,%v), want (%q,%v)", tc.prefixed, prefEff, prefOK, baseEff, baseOK)
+			}
+		}
+	})
+
+	t.Run("MetadataAndLimits", func(t *testing.T) {
+		for _, pair := range [][2]string{
+			{"glm-5.3-flash", "malibu/glm-5.3-flash"},
+			{"zai-org/glm-5.3-flash", "malibu/zai-org/glm-5.3-flash"},
+			{"deepseek-v4-flash", "malibu/deepseek-v4-flash"},
+			{"deepseek/deepseek-v4-flash", "malibu/deepseek/deepseek-v4-flash"},
+		} {
+			want := DefaultCatalogCreatedAt(pair[0])
+			if want == 0 {
+				t.Fatalf("expected non-zero created_at for %q", pair[0])
+			}
+			if got := DefaultCatalogCreatedAt(pair[1]); got != want {
+				t.Errorf("DefaultCatalogCreatedAt(%q) = %d, want %d", pair[1], got, want)
+			}
+		}
+
+		limits := LimitsConfig{
+			MaxTokensPerRequest: 4096,
+			ModelMaxOutputTokens: map[string]int64{
+				"anthropic/claude-sonnet-5.5":  16384,
+				"deepseek/deepseek-v4.1-flash": 8192,
+			},
+		}
+		for _, pair := range [][2]string{
+			{"claude-sonnet-5.5", "malibu/claude-sonnet-5.5"},
+			{"anthropic/claude-sonnet-5.5", "malibu/anthropic/claude-sonnet-5.5"},
+			{"deepseek-v4.1-flash", "malibu/deepseek-v4.1-flash"},
+			{"deepseek/deepseek-v4.1-flash", "malibu/deepseek/deepseek-v4.1-flash"},
+		} {
+			if got, want := limits.MaxOutputTokensForModel(pair[1]), limits.MaxOutputTokensForModel(pair[0]); got != want {
+				t.Errorf("MaxOutputTokensForModel(%q) = %d, want %d", pair[1], got, want)
+			}
+		}
+	})
+}

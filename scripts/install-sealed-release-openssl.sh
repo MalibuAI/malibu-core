@@ -3,18 +3,8 @@ set -euo pipefail
 
 readonly expected_arch="x86_64"
 readonly expected_macos_major="15"
-readonly expected_openssl_version="3.6.3"
-readonly expected_formula_revision="0"
-readonly expected_bottle_rebuild="1"
 readonly expected_bottle_tag="sequoia"
-readonly expected_bottle_sha256="5477285c4ebec45713873ae4002affece39e427c5f1b655c6a3df49c6b90f924"
-# GitHub macos-15-intel runners currently expose either reviewed Homebrew
-# formula text digest for this same OpenSSL 3.6.3 sequoia bottle.
-readonly -a expected_formula_sha256s=(
-  "e15cca35502166eb7a93940f3fe489e490b09a7b9e07ba3145d7ec1471bcd8d1"
-  "773b90da6562a4018e1b5033b01432500002c4636cdfd35acf68d1a4b457590c"
-  "00e19cdcb1b7d99058a8a15f316e5dce2e4b5cd2afee14b272e7f5448624801d"
-)
+readonly expected_cellar="/usr/local/Cellar"
 
 if [ "$#" -ne 1 ]; then
   echo "usage: $0 /private/var/macprovider-openssl-<name>" >&2
@@ -35,95 +25,204 @@ if [ "$actual_arch" != "$expected_arch" ] ||
   exit 2
 fi
 
+readonly -a brew_env=(
+  HOMEBREW_NO_AUTO_UPDATE=1
+  HOMEBREW_NO_INSTALL_UPGRADE=1
+  HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
+)
+
 work="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/reviewed-openssl.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 formula_json="$work/openssl-formula.json"
-HOMEBREW_NO_AUTO_UPDATE=1 brew info --json=v2 openssl@3 >"$formula_json"
-python3 - "$formula_json" \
-  "$expected_openssl_version" "$expected_formula_revision" \
-  "$expected_bottle_rebuild" "$expected_bottle_tag" \
-  "$expected_bottle_sha256" "${expected_formula_sha256s[@]}" <<'PY'
+env "${brew_env[@]}" brew info --json=v2 openssl@3 >"$formula_json"
+
+profile_out="$work/reviewed-profile.txt"
+python3 - "$formula_json" "$expected_bottle_tag" "$expected_cellar" >"$profile_out" <<'PY'
 import json
 import pathlib
 import sys
 
-(
-    metadata_path,
-    expected_version,
-    expected_revision,
-    expected_rebuild,
-    expected_tag,
-    expected_bottle_sha256,
-    *expected_formula_sha256s,
-) = sys.argv[1:]
-if not expected_formula_sha256s:
-    raise SystemExit("reviewed OpenSSL formula digest allowlist must not be empty")
+metadata_path, expected_tag, expected_cellar = sys.argv[1:]
 payload = json.loads(pathlib.Path(metadata_path).read_text(encoding="utf-8"))
 formulae = payload.get("formulae")
 if not isinstance(formulae, list) or len(formulae) != 1:
     raise SystemExit("reviewed OpenSSL formula metadata must contain one formula")
 formula = formulae[0]
-bottle = formula.get("bottle", {}).get("stable", {})
-bottle_file = bottle.get("files", {}).get(expected_tag, {})
-checks = {
-    "formula": (formula.get("full_name"), "openssl@3"),
-    "version": (formula.get("versions", {}).get("stable"), expected_version),
-    "revision": (str(formula.get("revision")), expected_revision),
-    "bottle rebuild": (str(bottle.get("rebuild")), expected_rebuild),
-    "bottle sha256": (bottle_file.get("sha256"), expected_bottle_sha256),
-    "bottle cellar": (bottle_file.get("cellar"), "/usr/local/Cellar"),
+if formula.get("full_name") != "openssl@3":
+    raise SystemExit(
+        f"reviewed OpenSSL formula drifted: expected 'openssl@3', got {formula.get('full_name')!r}"
+    )
+
+# Reviewed macos-15-intel profiles:
+# - 3.6.3 (runner image 20260824): pinned sequoia bottle.
+# - 3.5.10 (runner image 20261207.0896.2+): Homebrew rolled openssl@3 to 3.5 LTS
+#   and dropped Intel macOS bottles; verify the pinned upstream source tarball
+#   and formula digest and build from source.
+PROFILES = {
+    "3.6.3": {
+        "mode": "bottle",
+        "revision": "0",
+        "bottle_rebuild": "1",
+        "bottle_sha256": "5477285c4ebec45713873ae4002affece39e427c5f1b655c6a3df49c6b90f924",
+        "formula_sha256s": (
+            "e15cca35502166eb7a93940f3fe489e490b09a7b9e07ba3145d7ec1471bcd8d1",
+            "773b90da6562a4018e1b5033b01432500002c4636cdfd35acf68d1a4b457590c",
+            "00e19cdcb1b7d99058a8a15f316e5dce2e4b5cd2afee14b272e7f5448624801d",
+        ),
+    },
+    "3.5.10": {
+        "mode": "source",
+        "revision": "0",
+        "source_url": "https://github.com/openssl/openssl/releases/download/openssl-3.5.10/openssl-3.5.10.tar.gz",
+        "source_sha256": "809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03",
+        "formula_sha256s": (
+            "1568e01171e98bea6e97be109ad4b21f8d60d3da47b317a1e5709a0cd024ff95",
+        ),
+    },
 }
-for label, (actual, expected) in checks.items():
-    if actual != expected:
-        raise SystemExit(
-            f"reviewed OpenSSL {label} drifted: expected {expected!r}, got {actual!r}"
-        )
+
+actual_version = formula.get("versions", {}).get("stable")
+profile = PROFILES.get(actual_version)
+if profile is None:
+    raise SystemExit(
+        "reviewed OpenSSL version drifted: expected one of "
+        f"{sorted(PROFILES)!r}, got {actual_version!r}"
+    )
+
+actual_revision = str(formula.get("revision"))
+if actual_revision != profile["revision"]:
+    raise SystemExit(
+        f"reviewed OpenSSL revision drifted: expected {profile['revision']!r}, got {actual_revision!r}"
+    )
+
 actual_formula_sha256 = formula.get("ruby_source_checksum", {}).get("sha256")
-if actual_formula_sha256 not in expected_formula_sha256s:
+if actual_formula_sha256 not in profile["formula_sha256s"]:
     raise SystemExit(
         "reviewed OpenSSL formula sha256 drifted: expected one of "
-        f"{sorted(expected_formula_sha256s)!r}, got {actual_formula_sha256!r}"
+        f"{sorted(profile['formula_sha256s'])!r}, got {actual_formula_sha256!r}"
     )
+
+bottle = formula.get("bottle", {}).get("stable", {})
+bottle_files = bottle.get("files", {})
+if profile["mode"] == "bottle":
+    bottle_file = bottle_files.get(expected_tag, {})
+    checks = {
+        "bottle rebuild": (str(bottle.get("rebuild")), profile["bottle_rebuild"]),
+        "bottle sha256": (bottle_file.get("sha256"), profile["bottle_sha256"]),
+        "bottle cellar": (bottle_file.get("cellar"), expected_cellar),
+    }
+    for label, (actual, expected) in checks.items():
+        if actual != expected:
+            raise SystemExit(
+                f"reviewed OpenSSL {label} drifted: expected {expected!r}, got {actual!r}"
+            )
+    artifact_sha256 = profile["bottle_sha256"]
+else:
+    if expected_tag in bottle_files:
+        raise SystemExit(
+            f"reviewed OpenSSL {actual_version} unexpectedly gained an unreviewed {expected_tag!r} bottle"
+        )
+    stable_url = formula.get("urls", {}).get("stable", {})
+    checks = {
+        "source url": (stable_url.get("url"), profile["source_url"]),
+        "source sha256": (stable_url.get("checksum"), profile["source_sha256"]),
+    }
+    for label, (actual, expected) in checks.items():
+        if actual != expected:
+            raise SystemExit(
+                f"reviewed OpenSSL {label} drifted: expected {expected!r}, got {actual!r}"
+            )
+    artifact_sha256 = profile["source_sha256"]
+
+print(profile["mode"])
+print(actual_version)
+print(artifact_sha256)
 PY
 
-HOMEBREW_NO_AUTO_UPDATE=1 brew fetch --force \
-  --bottle-tag="$expected_bottle_tag" openssl@3 >&2
-bottle_path="$(
-  HOMEBREW_NO_AUTO_UPDATE=1 brew --cache \
-    --bottle-tag="$expected_bottle_tag" openssl@3
-)"
-test -f "$bottle_path"
-actual_bottle_sha256="$(shasum -a 256 "$bottle_path" | awk '{print $1}')"
-if [ "$actual_bottle_sha256" != "$expected_bottle_sha256" ]; then
-  echo "reviewed OpenSSL bottle digest drifted" >&2
-  exit 2
-fi
+{
+  IFS= read -r install_mode
+  IFS= read -r expected_openssl_version
+  IFS= read -r expected_artifact_sha256
+} <"$profile_out"
 
-if HOMEBREW_NO_AUTO_UPDATE=1 brew list --versions openssl@3 >/dev/null 2>&1; then
-  HOMEBREW_NO_AUTO_UPDATE=1 brew reinstall --force-bottle openssl@3 >&2
-else
-  HOMEBREW_NO_AUTO_UPDATE=1 brew install --force-bottle openssl@3 >&2
-fi
+case "$install_mode" in
+  bottle)
+    env "${brew_env[@]}" brew fetch --force \
+      --bottle-tag="$expected_bottle_tag" openssl@3 >&2
+    artifact_path="$(
+      env "${brew_env[@]}" brew --cache \
+        --bottle-tag="$expected_bottle_tag" openssl@3
+    )"
+    test -f "$artifact_path"
+    actual_artifact_sha256="$(shasum -a 256 "$artifact_path" | awk '{print $1}')"
+    if [ "$actual_artifact_sha256" != "$expected_artifact_sha256" ]; then
+      echo "reviewed OpenSSL bottle digest drifted" >&2
+      exit 2
+    fi
+    if env "${brew_env[@]}" brew list --versions openssl@3 >/dev/null 2>&1; then
+      env "${brew_env[@]}" brew reinstall --force-bottle openssl@3 >&2
+    else
+      env "${brew_env[@]}" brew install --force-bottle openssl@3 >&2
+    fi
+    ;;
+  source)
+    env "${brew_env[@]}" brew fetch --force \
+      --build-from-source openssl@3 >&2
+    artifact_path="$(
+      env "${brew_env[@]}" brew --cache \
+        --build-from-source openssl@3
+    )"
+    test -f "$artifact_path"
+    actual_artifact_sha256="$(shasum -a 256 "$artifact_path" | awk '{print $1}')"
+    if [ "$actual_artifact_sha256" != "$expected_artifact_sha256" ]; then
+      echo "reviewed OpenSSL source tarball digest drifted" >&2
+      exit 2
+    fi
+    if env "${brew_env[@]}" brew list --versions openssl@3 >/dev/null 2>&1; then
+      env "${brew_env[@]}" brew reinstall --build-from-source openssl@3 >&2
+    else
+      env "${brew_env[@]}" brew install --build-from-source openssl@3 >&2
+    fi
+    ;;
+  *)
+    echo "unexpected reviewed OpenSSL install mode: $install_mode" >&2
+    exit 2
+    ;;
+esac
 
-source_root="$(cd "$(brew --prefix openssl@3)" && pwd -P)"
-expected_source_root="/usr/local/Cellar/openssl@3/$expected_openssl_version"
+source_root="$(cd "$(env "${brew_env[@]}" brew --prefix openssl@3)" && pwd -P)"
+expected_source_root="$expected_cellar/openssl@3/$expected_openssl_version"
 if [ "$source_root" != "$expected_source_root" ]; then
   echo "reviewed OpenSSL cellar path drifted: $source_root" >&2
   exit 2
 fi
-config_root="$source_root/.bottle/etc/openssl@3"
+if [ "$install_mode" = "bottle" ]; then
+  config_file="$source_root/.bottle/etc/openssl@3/openssl.cnf"
+else
+  # OpenSSL make install always writes openssl.cnf.dist freshly from the
+  # verified source build, whereas an existing openssl.cnf is left untouched.
+  config_file="/usr/local/etc/openssl@3/openssl.cnf.dist"
+fi
 receipt="$source_root/INSTALL_RECEIPT.json"
-python3 - "$receipt" "$expected_openssl_version" <<'PY'
+python3 - "$receipt" "$expected_openssl_version" "$install_mode" <<'PY'
 import json
 import pathlib
 import sys
 
-receipt_path, expected_version = sys.argv[1:]
+receipt_path, expected_version, install_mode = sys.argv[1:]
 receipt = json.loads(pathlib.Path(receipt_path).read_text(encoding="utf-8"))
-if receipt.get("poured_from_bottle") is not True:
-    raise SystemExit("reviewed OpenSSL was not poured from its pinned bottle")
-if receipt.get("built_as_bottle") is not True:
-    raise SystemExit("reviewed OpenSSL receipt does not identify a bottle build")
+if install_mode == "bottle":
+    if receipt.get("poured_from_bottle") is not True:
+        raise SystemExit("reviewed OpenSSL was not poured from its pinned bottle")
+    if receipt.get("built_as_bottle") is not True:
+        raise SystemExit("reviewed OpenSSL receipt does not identify a bottle build")
+elif install_mode == "source":
+    if receipt.get("poured_from_bottle") is not False:
+        raise SystemExit("reviewed OpenSSL source build unexpectedly poured from a bottle")
+    if receipt.get("built_as_bottle") is not False:
+        raise SystemExit("reviewed OpenSSL source build receipt unexpectedly marks built_as_bottle")
+else:
+    raise SystemExit(f"unexpected install mode: {install_mode!r}")
 actual_version = receipt.get("source", {}).get("versions", {}).get("stable")
 if actual_version != expected_version:
     raise SystemExit(
@@ -136,7 +235,7 @@ for reviewed_file in \
   "$source_root/lib/libssl.3.dylib" \
   "$source_root/lib/libcrypto.3.dylib" \
   "$source_root/lib/ossl-modules/legacy.dylib" \
-  "$config_root/openssl.cnf"; do
+  "$config_file"; do
   test -f "$reviewed_file"
   test ! -L "$reviewed_file"
 done
@@ -159,7 +258,7 @@ sudo install -o root -g wheel -m 0444 \
   "$source_root/lib/ossl-modules/legacy.dylib" \
   "$sealed_root/lib/ossl-modules/legacy.dylib"
 sudo install -o root -g wheel -m 0444 \
-  "$config_root/openssl.cnf" "$sealed_root/etc/openssl.cnf"
+  "$config_file" "$sealed_root/etc/openssl.cnf"
 sudo install -o root -g wheel -m 0555 \
   "$script_root/sealed-release-openssl-wrapper.sh" "$wrapper"
 

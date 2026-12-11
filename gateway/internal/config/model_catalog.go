@@ -39,7 +39,7 @@ func ValidReasoningFieldValue(field string) bool {
 // OpenAI GPT-5/6 family route (excluding open-weight gpt-oss-* models).
 func IsOpenAIGPT5Or6Model(ids ...string) bool {
 	for _, raw := range ids {
-		s := strings.ToLower(strings.TrimSpace(raw))
+		s := StripMalibuModelPrefix(raw)
 		if s == "" {
 			continue
 		}
@@ -68,7 +68,7 @@ func IsOpenAIGPT5Or6Model(ids ...string) bool {
 // catalog and /v1/responses falls back to function-tool emulation.
 func IsOpenAICustomToolModel(ids ...string) bool {
 	for _, raw := range ids {
-		s := strings.ToLower(strings.TrimSpace(raw))
+		s := StripMalibuModelPrefix(raw)
 		if s == "openai/gpt-6.2-astra" || s == "gpt-6.2-astra" {
 			return false
 		}
@@ -81,7 +81,7 @@ func IsOpenAICustomToolModel(ids ...string) bool {
 // or nil when no upstream restriction is known.
 func RestrictiveReasoningEfforts(ids ...string) []string {
 	for _, raw := range ids {
-		s := strings.ToLower(strings.TrimSpace(raw))
+		s := StripMalibuModelPrefix(raw)
 		norm := NormalizeModelKey(raw)
 		for _, candidate := range []string{s, norm} {
 			switch candidate {

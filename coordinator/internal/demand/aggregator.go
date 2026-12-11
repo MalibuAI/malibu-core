@@ -460,8 +460,12 @@ func Aggregate(
 			}
 		}
 
-		// Hard security invariant: sub-k-anonymous models never lift above ColdStartFloor / 1.0.
-		if !qualifiesK[k] {
+		// Hard security invariant: non-recommendable models stay at 0 / 1.0;
+		// sub-k-anonymous models never lift above ColdStartFloor / 1.0.
+		if !spec.Recommendable {
+			newWeight = 0.0
+			newMult = 1.0
+		} else if !qualifiesK[k] {
 			if newWeight > ColdStartFloor {
 				newWeight = ColdStartFloor
 			}
@@ -587,8 +591,8 @@ func Aggregate(
 	return res, nil
 }
 
-// MarshalCanonicalJSON serializes Feed deterministically with sorted keys.
-func (f Feed) MarshalCanonicalJSON() ([]byte, error) {
+// MarshalDeterministicJSON serializes Feed deterministically with Go's sorted map keys.
+func (f Feed) MarshalDeterministicJSON() ([]byte, error) {
 	return json.Marshal(f)
 }
 

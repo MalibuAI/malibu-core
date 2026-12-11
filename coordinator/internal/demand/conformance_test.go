@@ -65,9 +65,9 @@ func TestFeedConformsToBuyerLoadAutotuneFeeds(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Aggregate: %v", err)
 	}
-	demandRaw, err := res.Feed.MarshalCanonicalJSON()
+	demandRaw, err := res.Feed.MarshalDeterministicJSON()
 	if err != nil {
-		t.Fatalf("MarshalCanonicalJSON: %v", err)
+		t.Fatalf("MarshalDeterministicJSON: %v", err)
 	}
 
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)

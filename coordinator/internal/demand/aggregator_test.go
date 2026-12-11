@@ -552,13 +552,13 @@ func TestDeterministicCanonicalJSONOutput(t *testing.T) {
 		t.Fatalf("resB: %v", err)
 	}
 
-	bytesA, err := resA.Feed.MarshalCanonicalJSON()
+	bytesA, err := resA.Feed.MarshalDeterministicJSON()
 	if err != nil {
-		t.Fatalf("MarshalCanonicalJSON A: %v", err)
+		t.Fatalf("MarshalDeterministicJSON A: %v", err)
 	}
-	bytesB, err := resB.Feed.MarshalCanonicalJSON()
+	bytesB, err := resB.Feed.MarshalDeterministicJSON()
 	if err != nil {
-		t.Fatalf("MarshalCanonicalJSON B: %v", err)
+		t.Fatalf("MarshalDeterministicJSON B: %v", err)
 	}
 	if !bytes.Equal(bytesA, bytesB) {
 		t.Fatalf("non-deterministic output:\nA=%s\nB=%s", bytesA, bytesB)

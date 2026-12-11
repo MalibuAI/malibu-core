@@ -81,7 +81,7 @@ func run(args []string) error {
 		return fmt.Errorf("aggregate: %w", err)
 	}
 
-	feedBytes, err := res.Feed.MarshalCanonicalJSON()
+	feedBytes, err := res.Feed.MarshalDeterministicJSON()
 	if err != nil {
 		return fmt.Errorf("marshal feed: %w", err)
 	}

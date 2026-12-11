@@ -219,11 +219,11 @@ func TestFreeTierBoundsPolicyMatrix(t *testing.T) {
 		c.Quotas.WholesaleAccountConcurrency = 500
 		c.Quotas.FreeAccountConcurrency = 2
 		c.Quotas.InstantSignupConcurrency = 2
-		c.Auth.WholesaleAccountIDs = []string{"acct_wholesale"}
+		c.Auth.WholesaleAccountIDs = []string{"acct_wholesale", "acct_wholesale_exempt"}
 		c.Limits.ModelSharedConcurrency = map[string]config.ModelSharedConcurrency{
 			"zai-org/glm-5.3-flash-uncensored": {
 				MaxInFlight:      4,
-				ExemptAccountIDs: []string{"acct_exempt_partner"},
+				ExemptAccountIDs: []string{"acct_exempt_partner", "acct_wholesale_exempt", "acct_inst_exempt"},
 			},
 		}
 		c.Timeouts.FreeStreamMaxSeconds = 180
@@ -253,6 +253,8 @@ func TestFreeTierBoundsPolicyMatrix(t *testing.T) {
 		{"prepaid-only on glm", "prepaid_anon", glm, 1000, fullCeiling},
 		{"exempt partner on glm", "acct_exempt_partner", glm, 1000, fullCeiling},
 		{"exempt partner on other model (unfunded)", "acct_exempt_partner", "other/model", 2, 180 * time.Second},
+		{"exempt wholesale keeps wholesale cap", "acct_wholesale_exempt", glm, 500, fullCeiling},
+		{"exempt instant keeps instant cap", "acct_inst_exempt", glm, 2, fullCeiling},
 	}
 
 	for _, tc := range cases {

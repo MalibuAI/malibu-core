@@ -321,12 +321,15 @@ func (s *Server) hasSpendableFunding(accountID string) bool {
 	}
 	s.cacheInstantFunding(accountID, funded, now)
 	if !funded {
-		// An account that previously recorded prepaid activity (e.g. topped up
-		// before free-tier bounds deployed) may already hold spendable credit
-		// in the coordinator without having called /v1/balance yet. Both the
+		// An account that previously recorded prepaid activity (prepaidMarker,
+		// written by /v1/balance/topup, deposit-intent, deposit-tx, or balance
+		// reads) may already hold spendable credit in the coordinator without
+		// having called /v1/balance since this feature deployed. Both the
 		// prepaidMarker check and the coordinator balance probe run off the
-		// admission hot path inside a bounded background worker so admission
-		// never pays more than one local lookup and stays fail-closed.
+		// admission hot path inside a bounded background worker (max 8 global,
+		// 2s timeout, per-account dedupe + 5s zero-probe cooldown) so admission
+		// never pays more than one local lookup, free-only accounts never
+		// amplify coordinator load, and pre-existing paid accounts auto-lift.
 		s.maybeProbeAccountFundingAsync(accountID, true)
 	}
 	return funded
@@ -458,13 +461,10 @@ func (s *Server) concurrencyLimitForModel(accountID, model string) int {
 		return s.cfg.Quotas.WholesaleAccountConcurrency
 	}
 	limit := s.cfg.Quotas.AccountConcurrency
-	if s.isModelSharedExempt(model, accountID) {
-		return limit
-	}
 	if s.isInstantSignupBounded(accountID) {
 		limit = min(limit, s.cfg.Quotas.InstantSignupConcurrency)
 	}
-	if s.cfg.Quotas.FreeAccountConcurrency > 0 && s.isFreeAccountBounded(accountID) {
+	if s.cfg.Quotas.FreeAccountConcurrency > 0 && s.isFreeAccountBoundedForModel(accountID, model) {
 		limit = min(limit, s.cfg.Quotas.FreeAccountConcurrency)
 	}
 	return limit

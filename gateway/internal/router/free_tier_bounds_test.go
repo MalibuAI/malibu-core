@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -133,6 +134,7 @@ func TestFreeTierAccountConcurrencyCapAndFundedLift(t *testing.T) {
 // paid/funded stream on the same server runs past that bound and completes.
 func TestFreeTierStreamWallTimeCapAndPaidUnaffected(t *testing.T) {
 	const paidReqID = "00000000-0000-4000-8000-000000009001"
+	var deadlineMu sync.Mutex
 	var freeUpstreamDeadline, paidUpstreamDeadline string
 	endless := seamStreamingUpstreamCtx(endlessContentStream(100 * time.Millisecond))
 	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
@@ -140,13 +142,17 @@ func TestFreeTierStreamWallTimeCapAndPaidUnaffected(t *testing.T) {
 			return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"application/json"}}, `{"paid":"10.000000","available":"5.000000"}`), nil
 		}
 		if r.Header.Get("X-Request-ID") == paidReqID {
+			deadlineMu.Lock()
 			paidUpstreamDeadline = r.Header.Get(gatewayStreamDeadlineHeader)
+			deadlineMu.Unlock()
 			// Run for 1.3s (> 1s free cap) and finish cleanly.
 			body := "data: {\"id\":\"cmpl-paid\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n"
 			time.Sleep(1300 * time.Millisecond)
 			return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"text/event-stream"}}, body), nil
 		}
+		deadlineMu.Lock()
 		freeUpstreamDeadline = r.Header.Get(gatewayStreamDeadlineHeader)
+		deadlineMu.Unlock()
 		return endless.Transport.RoundTrip(r)
 	})}
 
@@ -184,9 +190,12 @@ func TestFreeTierStreamWallTimeCapAndPaidUnaffected(t *testing.T) {
 	if !strings.Contains(terminal, requestTimeoutCode) || !strings.Contains(terminal, "streaming time limit of 1 s") {
 		t.Fatalf("free stream terminal=%q want request_timeout naming 1 s limit", terminal)
 	}
-	freeDeadlineMS, err := strconv.ParseInt(freeUpstreamDeadline, 10, 64)
+	deadlineMu.Lock()
+	gotFreeDeadline := freeUpstreamDeadline
+	deadlineMu.Unlock()
+	freeDeadlineMS, err := strconv.ParseInt(gotFreeDeadline, 10, 64)
 	if err != nil {
-		t.Fatalf("free upstream deadline=%q: %v", freeUpstreamDeadline, err)
+		t.Fatalf("free upstream deadline=%q: %v", gotFreeDeadline, err)
 	}
 	if got := time.UnixMilli(freeDeadlineMS); got.After(freeStart.Add(2 * time.Second)) {
 		t.Fatalf("free upstream deadline=%s exceeds 1s free cap (start=%s)", got, freeStart)
@@ -201,9 +210,12 @@ func TestFreeTierStreamWallTimeCapAndPaidUnaffected(t *testing.T) {
 	if strings.Contains(paidResp.Body.String(), requestTimeoutCode) {
 		t.Fatalf("paid stream hit timeout unexpectedly: %s", paidResp.Body.String())
 	}
-	paidDeadlineMS, err := strconv.ParseInt(paidUpstreamDeadline, 10, 64)
+	deadlineMu.Lock()
+	gotPaidDeadline := paidUpstreamDeadline
+	deadlineMu.Unlock()
+	paidDeadlineMS, err := strconv.ParseInt(gotPaidDeadline, 10, 64)
 	if err != nil {
-		t.Fatalf("paid upstream deadline=%q: %v", paidUpstreamDeadline, err)
+		t.Fatalf("paid upstream deadline=%q: %v", gotPaidDeadline, err)
 	}
 	if got := time.UnixMilli(paidDeadlineMS); got.Before(paidStart.Add(8 * time.Second)) {
 		t.Fatalf("paid upstream deadline=%s was wrongly capped (start=%s)", got, paidStart)
@@ -379,6 +391,47 @@ func TestFreeTierPrepaidMarkerAutoLiftsViaBackgroundProbe(t *testing.T) {
 	select {
 	case <-probed:
 		t.Fatal("pure free account without prepaidMarker unexpectedly probed coordinator")
+	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+// TestFreeTierCooldownEvictsExpiredWithoutBulkReset verifies that when the
+// per-account probe cooldown map reaches its 4096-entry bound, expired entries
+// are evicted without wiping active cooldowns for other accounts.
+func TestFreeTierCooldownEvictsExpiredWithoutBulkReset(t *testing.T) {
+	probed := make(chan string, 4)
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		probed <- r.Header.Get(prepaidAccountHeader)
+		return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"application/json"}}, `{"paid":"0","available":"0"}`), nil
+	})}
+	_, store, _, cfg := newRetryHarness(t, client, nil)
+	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+	srv := New(cfg, store, nil, WithHTTPClient(client), WithNow(func() time.Time { return now }))
+
+	srv.fundingProbeCooldownMu.Lock()
+	srv.fundingProbeCooldown = make(map[string]time.Time, 4096)
+	for i := 0; i < 4095; i++ {
+		srv.fundingProbeCooldown[fmt.Sprintf("acct_expired_%d", i)] = now.Add(-fundingProbeMinInterval - time.Second)
+	}
+	srv.fundingProbeCooldown["acct_active_hot"] = now.Add(-time.Second)
+	srv.fundingProbeCooldownMu.Unlock()
+
+	// Triggering a probe for a new account must evict expired entries while
+	// keeping acct_active_hot's cooldown intact.
+	srv.maybeProbeAccountFundingAsync("acct_new_trigger", false)
+	select {
+	case got := <-probed:
+		if got != "acct_new_trigger" {
+			t.Fatalf("probed=%q want acct_new_trigger", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected probe for acct_new_trigger")
+	}
+
+	srv.maybeProbeAccountFundingAsync("acct_active_hot", false)
+	select {
+	case got := <-probed:
+		t.Fatalf("active cooldown was wiped; unexpectedly probed %q", got)
 	case <-time.After(100 * time.Millisecond):
 	}
 }

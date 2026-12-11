@@ -365,7 +365,22 @@ func (s *Server) maybeProbeAccountFundingAsync(accountID string, requirePrepaidM
 	if s.fundingProbeCooldown == nil {
 		s.fundingProbeCooldown = make(map[string]time.Time)
 	} else if len(s.fundingProbeCooldown) >= 4096 {
-		clear(s.fundingProbeCooldown)
+		// Evict expired entries first; only if the map is still full, evict
+		// the single oldest entry so active cooldowns are never bulk-reset.
+		var oldestKey string
+		var oldestTime time.Time
+		for k, ts := range s.fundingProbeCooldown {
+			if now.Sub(ts) >= fundingProbeMinInterval {
+				delete(s.fundingProbeCooldown, k)
+				continue
+			}
+			if oldestKey == "" || ts.Before(oldestTime) {
+				oldestKey, oldestTime = k, ts
+			}
+		}
+		if len(s.fundingProbeCooldown) >= 4096 && oldestKey != "" {
+			delete(s.fundingProbeCooldown, oldestKey)
+		}
 	}
 	s.fundingProbeCooldown[accountID] = now
 	s.fundingProbeCooldownMu.Unlock()

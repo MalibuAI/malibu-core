@@ -246,15 +246,17 @@ func TestUsageTimeseriesBeyondRecentLimitAndZeroTokenBursts(t *testing.T) {
 	}
 
 	// 7d: recent_requests only has the 20 newest 0-token failures, while timeseries
-	// retains the earlier 3d-ago bucket with 1600 tokens and per-model breakdown.
+	// retains the earlier 3d-ago bucket with 1600 tokens and per-model breakdown
+	// across dense daily buckets (since..now = 8 UTC calendar days).
 	week := decodeUsageBreakdown(t, assertStatus(t, h, http.MethodGet, "/v1/usage?window=7d", key, "", "1.2.3.4", http.StatusOK).Body.Bytes())
-	if len(week.Timeseries) != 2 {
-		t.Fatalf("7d timeseries len=%d, want 2: %+v", len(week.Timeseries), week.Timeseries)
+	if len(week.Timeseries) != 8 {
+		t.Fatalf("7d timeseries len=%d, want 8 dense daily buckets: %+v", len(week.Timeseries), week.Timeseries)
 	}
-	if week.Timeseries[0].TotalTokens != 1600 || len(week.Timeseries[0].Models) != 1 || week.Timeseries[0].Models[0].Model != "zai-org/glm-5.3-flash" {
-		t.Fatalf("7d earlier bucket lost tokens/models: %+v", week.Timeseries[0])
+	// day -3 is index 4 (days: -7, -6, -5, -4, -3, -2, -1, 0)
+	if week.Timeseries[4].TotalTokens != 1600 || len(week.Timeseries[4].Models) != 1 || week.Timeseries[4].Models[0].Model != "zai-org/glm-5.3-flash" {
+		t.Fatalf("7d earlier bucket lost tokens/models: %+v", week.Timeseries[4])
 	}
-	if week.Timeseries[1].Requests != 25 || week.Timeseries[1].FailedRequests != 25 {
-		t.Fatalf("7d burst bucket=%+v, want 25 failed requests", week.Timeseries[1])
+	if week.Timeseries[7].Requests != 25 || week.Timeseries[7].FailedRequests != 25 {
+		t.Fatalf("7d burst bucket=%+v, want 25 failed requests", week.Timeseries[7])
 	}
 }

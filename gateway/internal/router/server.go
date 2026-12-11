@@ -217,7 +217,7 @@ type ReadStore interface {
 	GetCapacityTier(ctx context.Context) (storage.CapacityTier, error)
 	DemandLatencyPercentiles(ctx context.Context, since, until time.Time) ([]storage.DemandLatencyCell, error)
 	BuyerDemandUsage(ctx context.Context, buyerHash string, since, recentSince time.Time, recentLimit int) ([]storage.BuyerModelUsage, []storage.BuyerRecentRequest, error)
-	BuyerDemandTimeseries(ctx context.Context, buyerHash string, since time.Time, hourly bool) ([]storage.BuyerUsageBucket, error)
+	BuyerDemandTimeseries(ctx context.Context, buyerHash string, since, until time.Time, hourly bool) ([]storage.BuyerUsageBucket, error)
 	GetSwarmUsageSummary(ctx context.Context, accountID, swarmID string) (storage.SwarmUsageSummary, error)
 	DemandServedPathLatencyPercentiles(ctx context.Context, since, until time.Time) ([]storage.DemandServedPathLatencyCell, error)
 }
@@ -1515,14 +1515,15 @@ func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {
 	demandCtx, cancelDemand := context.WithTimeout(r.Context(), usageDemandReadTimeout)
 	buyerHash := demandBuyerHash(s.cfg.Auth.KeyHashSecret, validation.AccountID)
 	models, recent, err := s.readStore().BuyerDemandUsage(demandCtx, buyerHash, since, now.Add(-demandTelemetryRetention), usageRecentRequestsLimit)
-	var timeseries []storage.BuyerUsageBucket
-	if err == nil {
-		timeseries, err = s.readStore().BuyerDemandTimeseries(demandCtx, buyerHash, since, usageWindow == "today")
-	}
-	cancelDemand()
 	if err != nil {
 		slog.Warn("gateway usage demand read failed", "error", err)
-		models, recent, timeseries = nil, nil, nil
+		models, recent = nil, nil
+	}
+	timeseries, tsErr := s.readStore().BuyerDemandTimeseries(demandCtx, buyerHash, since, now, usageWindow == "today")
+	cancelDemand()
+	if tsErr != nil {
+		slog.Warn("gateway usage timeseries read failed", "error", tsErr)
+		timeseries = nil
 	}
 	// The limit chat admission enforces for this account, wholesale included.
 	limit, billingClass, err := s.resolveQuotaAndBillingClass(r.Context(), validation.AccountID, validation.QuotaClass)

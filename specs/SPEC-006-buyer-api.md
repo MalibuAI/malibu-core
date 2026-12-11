@@ -2724,6 +2724,28 @@ Response shape:
       "total_latency_ms": 1800
     }
   ],
+  "timeseries": [
+    {
+      "bucket_start": "2026-05-28T02:00:00Z",
+      "requests": 1,
+      "failed_requests": 0,
+      "prompt_tokens": 250,
+      "cached_prompt_tokens": 100,
+      "completion_tokens": 150,
+      "total_tokens": 400,
+      "models": [
+        {
+          "model": "mlx-community/Qwen2.5-7B-Instruct-4bit",
+          "requests": 1,
+          "failed_requests": 0,
+          "prompt_tokens": 250,
+          "cached_prompt_tokens": 100,
+          "completion_tokens": 150,
+          "total_tokens": 400
+        }
+      ]
+    }
+  ],
   "rating": {
     "latest": 3,
     "updated_at": "2026-05-28T02:10:00Z"
@@ -2779,7 +2801,11 @@ from the caller's own demand rows. `recent_requests` lists the caller's newest
 20 demand rows of the last 14 days, newest first, each with `created_at`,
 `model`, `stream`, `prompt_tokens`, `cached_prompt_tokens`,
 `completion_tokens`, `result` (`success`, `failure`, `cancellation`,
-`timeout`), `failure_reason` and `total_latency_ms`. `failure_reason` is the
+`timeout`), `failure_reason` and `total_latency_ms`. `timeseries` returns dense
+full-window aggregated buckets (hourly UTC for `today`, daily UTC for `7d` and
+`30d`, clamped to the 14-day retention window), each with `bucket_start`,
+`requests`, `failed_requests`, `prompt_tokens`, `cached_prompt_tokens`,
+`completion_tokens`, `total_tokens`, and per-bucket `models` breakdown. `failure_reason` is the
 coarse §R028 demand vocabulary, empty on success; each value groups related
 causes: `all_providers_busy` covers no Mac serving the model, every Mac busy
 and any other unclassified 429 or 503; `tenant_concurrency_limited` covers the

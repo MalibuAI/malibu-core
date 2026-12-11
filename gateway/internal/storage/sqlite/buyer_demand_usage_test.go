@@ -80,28 +80,28 @@ func TestBuyerDemandTimeseriesHourlyAndDaily(t *testing.T) {
 		}
 	}
 
-	hourly, err := store.BuyerDemandTimeseries(ctx, "buyer_ts", time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC), true)
+	hourly, err := store.BuyerDemandTimeseries(ctx, "buyer_ts", time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC), day, true)
 	if err != nil {
 		t.Fatalf("hourly BuyerDemandTimeseries: %v", err)
 	}
-	if len(hourly) != 2 {
-		t.Fatalf("hourly len=%d, want 2: %+v", len(hourly), hourly)
+	if len(hourly) != 15 {
+		t.Fatalf("hourly len=%d, want 15 (00:00..14:00 dense UTC buckets)", len(hourly))
 	}
-	if hourly[0].Requests != 2 || hourly[0].PromptTokens != 120 || hourly[0].CompletionTokens != 60 || len(hourly[0].Models) != 2 {
-		t.Fatalf("hourly[0]=%+v", hourly[0])
+	if hourly[10].Requests != 2 || hourly[10].PromptTokens != 120 || hourly[10].CompletionTokens != 60 || len(hourly[10].Models) != 2 {
+		t.Fatalf("hourly[10]=%+v", hourly[10])
 	}
-	if hourly[1].Requests != 1 || hourly[1].FailedRequests != 1 || hourly[1].PromptTokens != 0 {
-		t.Fatalf("hourly[1]=%+v", hourly[1])
+	if hourly[14].Requests != 1 || hourly[14].FailedRequests != 1 || hourly[14].PromptTokens != 0 {
+		t.Fatalf("hourly[14]=%+v", hourly[14])
 	}
 
-	daily, err := store.BuyerDemandTimeseries(ctx, "buyer_ts", day.Add(-7*24*time.Hour), false)
+	daily, err := store.BuyerDemandTimeseries(ctx, "buyer_ts", day.Add(-7*24*time.Hour), day, false)
 	if err != nil {
 		t.Fatalf("daily BuyerDemandTimeseries: %v", err)
 	}
-	if len(daily) != 2 {
-		t.Fatalf("daily len=%d, want 2: %+v", len(daily), daily)
+	if len(daily) != 8 {
+		t.Fatalf("daily len=%d, want 8 dense daily buckets", len(daily))
 	}
-	if daily[0].PromptTokens != 300 || daily[1].Requests != 3 || daily[1].PromptTokens != 120 {
-		t.Fatalf("daily=%+v", daily)
+	if daily[5].PromptTokens != 300 || daily[7].Requests != 3 || daily[7].PromptTokens != 120 {
+		t.Fatalf("daily[5]=%+v daily[7]=%+v", daily[5], daily[7])
 	}
 }

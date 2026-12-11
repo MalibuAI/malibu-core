@@ -150,7 +150,7 @@ type DemandTelemetryStore interface {
 	DemandLatencyPercentiles(ctx context.Context, since, until time.Time) ([]DemandLatencyCell, error)
 	DemandServedPathLatencyPercentiles(ctx context.Context, since, until time.Time) ([]DemandServedPathLatencyCell, error)
 	BuyerDemandUsage(ctx context.Context, buyerHash string, since, recentSince time.Time, recentLimit int) ([]BuyerModelUsage, []BuyerRecentRequest, error)
-	BuyerDemandTimeseries(ctx context.Context, buyerHash string, since time.Time, hourly bool) ([]BuyerUsageBucket, error)
+	BuyerDemandTimeseries(ctx context.Context, buyerHash string, since, until time.Time, hourly bool) ([]BuyerUsageBucket, error)
 }
 
 type SwarmUsageStore interface {

@@ -122,6 +122,26 @@ def _load_buyer_ux_module():
 
 
 BUYER_UX = _load_buyer_ux_module()
+MLX_ADMISSION_GATE_PATH = CATALOG_DIR / "mlx-admission-gate.json"
+MLX_ADMISSION_GATE_SCRIPT = ROOT / "scripts" / "mlx_admission_gate.py"
+
+
+def _load_mlx_admission_gate_module():
+    """The #73 MLX quantization precision floor & quality gate module ships
+    beside this verifier (catalog-verifier-bundle.txt); without it no copy of
+    the verifier runs."""
+    spec = importlib.util.spec_from_file_location("mlx_admission_gate", MLX_ADMISSION_GATE_SCRIPT)
+    if spec is None or not MLX_ADMISSION_GATE_SCRIPT.exists():
+        raise SystemExit(
+            f"catalog-release: {MLX_ADMISSION_GATE_SCRIPT} is missing; ship scripts/catalog-verifier-bundle.txt in full"
+        )
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["mlx_admission_gate"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+MLX_ADMISSION_GATE = _load_mlx_admission_gate_module()
 RATE_CARD_SOURCE_SCHEMA = "macprovider.rate-card-source.v1"
 MARKET_PEG_BIND_PATH = CATALOG_DIR / "market-peg-bind.json"
 MARKET_PEG_BIND_SCHEMA = "macprovider.market-peg-bind.v1"
@@ -2377,6 +2397,10 @@ def validate_artifact_models(models: object, label: str, *, allow_unmeasured_siz
             fail(f"{model_label}: primary_artifact_id {primary_id!r} does not name an artifact of this model")
         if artifacts[primary_id]["runtime_format"] != "mlx_safetensors":
             fail(f"{model_label}: primary_artifact_id must name an mlx_safetensors artifact")
+    try:
+        MLX_ADMISSION_GATE.validate_mlx_precision_floors(models, label)
+    except MLX_ADMISSION_GATE.MLXAdmissionGateError as exc:
+        fail(str(exc))
 
 
 def require_unique_artifact_hashes(models: dict, label: str) -> None:
@@ -2477,7 +2501,13 @@ def validate_artifact_source(
     return value
 
 
-def build_artifact_feed(source_obj: dict, candidate: bytes, candidate_obj: dict) -> bytes:
+def build_artifact_feed(
+    source_obj: dict,
+    candidate: bytes,
+    candidate_obj: dict,
+    *,
+    quality_gate_doc: dict | None = None,
+) -> bytes:
     """Materialise the published, release-bound artifact feed from the source."""
     value = {
         "candidate_catalog_sha256": sha256(candidate),
@@ -2491,6 +2521,11 @@ def build_artifact_feed(source_obj: dict, candidate: bytes, candidate_obj: dict)
     feed = canonical_sorted_bytes(value)
     validate_artifact_feed(feed, candidate, candidate_obj)
     require_feed_consumer_floor(value["models"])
+    try:
+        gate_doc = quality_gate_doc if quality_gate_doc is not None else MLX_ADMISSION_GATE.load_gate_document(MLX_ADMISSION_GATE_PATH)
+        MLX_ADMISSION_GATE.require_mlx_admission_quality_gate(value["models"], gate_doc, "autotune-artifacts")
+    except MLX_ADMISSION_GATE.MLXAdmissionGateError as exc:
+        fail(str(exc))
     return feed
 
 

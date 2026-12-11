@@ -274,7 +274,7 @@ func validateCatalogArtifactModels(models map[string]catalogArtifactModel) error
 			return fmt.Errorf("model %q primary_artifact_id must name an %s artifact", key, artifactPrimaryFormat)
 		}
 	}
-	return nil
+	return validateMLXPrecisionFloors(models)
 }
 
 func validateCatalogArtifactEntry(label string, entry catalogArtifactEntry) error {

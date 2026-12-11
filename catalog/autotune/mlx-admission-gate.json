@@ -1,0 +1,12 @@
+{
+  "default_policy": {
+    "max_kl_divergence": 0.05,
+    "max_perplexity_delta_pct": 2.5,
+    "min_effective_bits": 4.0,
+    "require_json_conformance": true,
+    "require_tool_conformance": true
+  },
+  "model_floors": {},
+  "records": {},
+  "schema_version": "macprovider.mlx-admission-gate.v1"
+}

@@ -10,3 +10,4 @@ scripts/native_mtp_binding_bundle.py
 scripts/sign-catalog.go
 scripts/autotune_window.py
 scripts/buyer_ux_conformance.py
+scripts/mlx_admission_gate.py

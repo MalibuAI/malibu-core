@@ -167,9 +167,18 @@ func (s *Store) requestSettlementFinalityForAccount(ctx context.Context, account
 		}
 		if resolvedFound {
 			finalities = append(finalities, resolved)
-		} else {
-			missingFinality = true
+			continue
 		}
+		if internalRequestID != requiredInternalRequestID {
+			excluded, err := s.rejectionOnlySiblingWithoutEvidence(ctx, internalRequestID, nowUnixMS)
+			if err != nil {
+				return RequestSettlementFinality{}, false, err
+			}
+			if excluded {
+				continue
+			}
+		}
+		missingFinality = true
 	}
 	if len(finalities) == 0 {
 		return RequestSettlementFinality{}, false, nil
@@ -189,6 +198,85 @@ func (s *Store) requestSettlementFinalityForAccount(ctx context.Context, account
 		finality.PendingAttempts++
 	}
 	return finality, true, nil
+}
+
+// siblingExclusionMinAge is the floor of the whole-request bound a 429/503
+// sibling must be past before it can leave the external aggregate. One
+// internal request id spans queue wait and every failover attempt, and the
+// store cannot see the queue or retry configuration, so the floor is far
+// longer than any realistic chain of them.
+const siblingExclusionMinAge = 24 * time.Hour
+
+// siblingExclusionBound is the whole-request bound: the larger of the floor
+// and the configured request timeout.
+func (s *Store) siblingExclusionBound() time.Duration {
+	if timeout := s.RelayBlindAttemptTimeout(); timeout > siblingExclusionMinAge {
+		return timeout
+	}
+	return siblingExclusionMinAge
+}
+
+// rejectionOnlySiblingWithoutEvidence reports whether an internal request id
+// logged under an external request may be left out of the external
+// aggregate: every request_log row for it is a 429 or 503, the end of its
+// newest row (ts_utc, the request start, plus latency_ms) is older than the
+// whole-request bound, and no billing evidence for it exists under any
+// account scope. Evidence is a ledger credit, archived credit, route
+// snapshot (including the route-snapshot journal), attempt output (including
+// the output journal, poisoned rows too), receipt verdict, archived
+// finality, or any admission hold or reservation in any state (prepaid,
+// routed, promo-credit, allowance or media). Such an attempt has nothing to settle, so it does not hold the
+// external request's finality pending (SPEC-022 R-8.6). Any other status,
+// any evidence, a row inside the bound, or a read error keeps the sibling.
+func (s *Store) rejectionOnlySiblingWithoutEvidence(ctx context.Context, internalRequestID string, nowUnixMS int64) (bool, error) {
+	if internalRequestID == "" {
+		return false, nil
+	}
+	if nowUnixMS <= 0 {
+		nowUnixMS = s.nowUTC().UnixMilli()
+	}
+	cutoff := sqliteTimeText(time.UnixMilli(nowUnixMS).Add(-s.siblingExclusionBound()))
+	readCtx, cancel := context.WithTimeout(ctx, settlementFinalityReadTimeout)
+	defer cancel()
+	var excluded bool
+	err := s.reader().QueryRowContext(readCtx, `
+SELECT EXISTS (SELECT 1 FROM request_log WHERE request_id = ?)
+   AND NOT EXISTS (SELECT 1 FROM request_log WHERE request_id = ? AND status NOT IN (429, 503))
+   AND NOT EXISTS (SELECT 1 FROM request_log WHERE request_id = ?
+                     AND (julianday(ts_utc) IS NULL
+                          OR julianday(ts_utc) + MAX(latency_ms, 0) / 86400000.0 >= julianday(?)))
+   AND NOT EXISTS (SELECT 1 FROM ledger_request_credits WHERE request_id = ?)
+   AND NOT EXISTS (SELECT 1 FROM settlement_evidence_archived_credits WHERE request_id = ?)
+   AND NOT EXISTS (SELECT 1 FROM settlement_route_snapshots WHERE request_id = ?)
+   AND NOT EXISTS (SELECT 1 FROM settlement_attempt_outputs WHERE request_id = ?)
+   AND NOT EXISTS (SELECT 1 FROM settlement_attempt_output_journal WHERE request_id = ?)
+   AND NOT EXISTS (SELECT 1 FROM settlement_receipt_verdicts WHERE request_id = ?)
+   AND NOT EXISTS (SELECT 1 FROM settlement_evidence_archived_finality WHERE request_id = ?)
+   AND NOT EXISTS (SELECT 1 FROM prepaid_holds WHERE request_id = ?)
+   AND NOT EXISTS (SELECT 1 FROM routed_holds WHERE request_id = ?)
+   AND NOT EXISTS (SELECT 1 FROM promo_credit_holds WHERE request_id = ?)
+   AND NOT EXISTS (SELECT 1 FROM allowance_reservations WHERE request_id = ?)
+   AND NOT EXISTS (SELECT 1 FROM media_holds WHERE request_id = ?)`,
+		internalRequestID, internalRequestID, internalRequestID, cutoff,
+		internalRequestID, internalRequestID, internalRequestID, internalRequestID,
+		internalRequestID, internalRequestID, internalRequestID,
+		internalRequestID, internalRequestID, internalRequestID, internalRequestID, internalRequestID).Scan(&excluded)
+	if err != nil || !excluded {
+		return false, err
+	}
+	// The route-snapshot journal is the authoritative snapshot copy when it
+	// is configured, and it lives in its own database.
+	if journalDB := s.routeSnapshotJournalDB.Load(); journalDB != nil {
+		var journaled bool
+		if err := journalDB.QueryRowContext(readCtx, `
+SELECT EXISTS (SELECT 1 FROM settlement_route_snapshot_journal WHERE request_id = ?)`, internalRequestID).Scan(&journaled); err != nil {
+			return false, err
+		}
+		if journaled {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 // defaultRelayBlindAttemptTimeout is the relay-blind dispatch bound used

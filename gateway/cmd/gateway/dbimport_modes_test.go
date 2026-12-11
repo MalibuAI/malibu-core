@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/augstar/macprovider-gateway/internal/settlement/journal"
 )
@@ -114,5 +115,27 @@ func TestExportModeRequiresBothPaths(t *testing.T) {
 	}
 	if stdout.Len() != 0 {
 		t.Fatalf("failure printed to stdout: %q", stdout.String())
+	}
+}
+
+// TestImportDBModeNeedsNoGatewaySecrets: -import-db reads storage.db_path
+// without resolving the config's env: secrets, so it runs with none of
+// them set.
+func TestImportDBModeNeedsNoGatewaySecrets(t *testing.T) {
+	const unset = "MP_TEST_IMPORTDB_UNSET_SECRET"
+	t.Setenv(unset, "")
+	dir := filepath.Join(t.TempDir(), "data")
+	cfgPath := filepath.Join(t.TempDir(), "gateway.yaml")
+	body := "coordinator:\n  operator_key: \"env:" + unset + "\"\n  service_token: \"env:" + unset + "\"\n" +
+		"auth:\n  key_hash_secret: \"env:" + unset + "\"\n" +
+		"storage:\n  driver: sqlite\n  db_path: " + filepath.Join(dir, "gateway.db") + "\n"
+	if err := os.WriteFile(cfgPath, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	getenv := func(string) string { return "" }
+	code := runImportDB(context.Background(), cfgPath, getenv, 1<<20, time.Second, &stdout, &stderr)
+	if code != exitOK || !strings.Contains(stdout.String(), "import-db: fresh-start") {
+		t.Fatalf("code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
 	}
 }

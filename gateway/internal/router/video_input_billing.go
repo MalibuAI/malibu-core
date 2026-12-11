@@ -116,10 +116,11 @@ func validateVerifiedVideoInputMeter(m *routedVideoInputPayload) error {
 }
 
 // requestHasVideoInputParts reports whether rawBody contains any video_url or
-// input_video content part or key anywhere in the JSON payload. It inspects
-// structure fail-closed and never trusts client-declared billing numbers.
+// input_video content part or key anywhere in the decoded JSON payload. It
+// always inspects decoded JSON (never relying on raw-byte substring matching)
+// so JSON Unicode escapes such as "video\u005furl" cannot bypass detection.
 func requestHasVideoInputParts(rawBody []byte) (bool, error) {
-	if !bytes.Contains(rawBody, []byte(`"video_url"`)) && !bytes.Contains(rawBody, []byte(`"input_video"`)) {
+	if len(bytes.TrimSpace(rawBody)) == 0 {
 		return false, nil
 	}
 	var root any

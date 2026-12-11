@@ -41,6 +41,12 @@ func TestRequestHasVideoInputPartsAndVerifiedMeterValidation(t *testing.T) {
 		t.Fatalf("nested video_url without type = (%v, %v), want (true, nil)", has, err)
 	}
 
+	// JSON Unicode-escaped video_url / input_video keys cannot bypass detection.
+	has, err = requestHasVideoInputParts([]byte(`{"model":"m","messages":[{"role":"user","content":[{"type":"video\u005furl","video\u005furl":{"url":"https://cdn.example/a.mp4"}}]}]}`))
+	if err != nil || !has {
+		t.Fatalf("unicode-escaped video_url = (%v, %v), want (true, nil)", has, err)
+	}
+
 	// Server-verified context round-trip + defensive copy.
 	inc := true
 	orig := &routedVideoInputPayload{DurationSeconds: 15, Frames: 30, VisualTokensIncludedInPrompt: &inc}

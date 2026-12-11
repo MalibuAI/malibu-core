@@ -161,11 +161,6 @@ func ResolveVideoInputPrice(card config.VideoInputRateCard, model string, usage 
 		return VideoInputPrice{}, fmt.Errorf("%w: computed video bound must be positive", ErrVideoInputInvalid)
 	}
 
-	included := entry.EffectiveVisualTokensIncludedInPrompt()
-	if usage.VisualTokensIncludedInPrompt != nil {
-		included = *usage.VisualTokensIncludedInPrompt
-	}
-
 	return VideoInputPrice{
 		Model:                        key,
 		PricingMode:                  entry.PricingMode,
@@ -173,7 +168,7 @@ func ResolveVideoInputPrice(card config.VideoInputRateCard, model string, usage 
 		MaxUnits:                     units,
 		BoundCredits:                 boundCredits,
 		RateCardSHA256:               card.Digest(),
-		VisualTokensIncludedInPrompt: included,
+		VisualTokensIncludedInPrompt: entry.EffectiveVisualTokensIncludedInPrompt(),
 	}, nil
 }
 

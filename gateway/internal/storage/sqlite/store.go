@@ -4211,6 +4211,63 @@ func (s *Store) BuyerDemandUsage(ctx context.Context, buyerHash string, since, r
 	return models, recent, nil
 }
 
+// BuyerDemandTimeseries returns full-window aggregated time-series buckets for
+// one buyer since `since`: hourly UTC buckets when hourly is true, else daily
+// UTC buckets, each carrying per-model totals so callers can compute exact
+// per-model spend across the entire window regardless of recent_requests cap.
+func (s *Store) BuyerDemandTimeseries(ctx context.Context, buyerHash string, since time.Time, hourly bool) ([]storage.BuyerUsageBucket, error) {
+	if buyerHash == "" {
+		return []storage.BuyerUsageBucket{}, nil
+	}
+	bucketExpr := `substr(created_at, 1, 10) || 'T00:00:00Z'`
+	if hourly {
+		bucketExpr = `substr(created_at, 1, 13) || ':00:00Z'`
+	}
+	query := fmt.Sprintf(`
+		SELECT %s AS bucket_start, requested_model,
+			COUNT(*),
+			SUM(CASE WHEN terminal_result IN ('failure', 'timeout') THEN 1 ELSE 0 END),
+			SUM(prompt_tokens), SUM(cached_prompt_tokens), SUM(completion_tokens)
+		FROM demand_events
+		WHERE buyer_hash = ? AND created_at >= ?
+		GROUP BY bucket_start, requested_model
+		ORDER BY bucket_start ASC, requested_model ASC`, bucketExpr)
+	rows, err := s.db.QueryContext(ctx, query, buyerHash, encodeTime(since.UTC()))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	buckets := []storage.BuyerUsageBucket{}
+	byKey := map[string]int{}
+	for rows.Next() {
+		var bucketRaw string
+		var m storage.BuyerModelUsage
+		if err := rows.Scan(&bucketRaw, &m.Model, &m.Requests, &m.FailedRequests, &m.PromptTokens, &m.CachedPromptTokens, &m.CompletionTokens); err != nil {
+			return nil, err
+		}
+		idx, ok := byKey[bucketRaw]
+		if !ok {
+			ts, _ := time.Parse(time.RFC3339, bucketRaw)
+			idx = len(buckets)
+			byKey[bucketRaw] = idx
+			buckets = append(buckets, storage.BuyerUsageBucket{
+				BucketStart: ts.UTC(),
+			})
+		}
+		buckets[idx].Requests += m.Requests
+		buckets[idx].FailedRequests += m.FailedRequests
+		buckets[idx].PromptTokens += m.PromptTokens
+		buckets[idx].CachedPromptTokens += m.CachedPromptTokens
+		buckets[idx].CompletionTokens += m.CompletionTokens
+		buckets[idx].Models = append(buckets[idx].Models, m)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return buckets, nil
+}
+
 // demandLatencyQuantityColumns are the SPEC-006-R028 quantities, in the
 // order DemandLatencyPercentiles fills a cell. Fixed names, never input.
 var demandLatencyQuantityColumns = []string{"gw_first_reasoning_ms", "gw_first_answer_ms", "gw_output_tps_millitokens"}

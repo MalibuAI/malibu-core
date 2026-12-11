@@ -22,6 +22,13 @@ if [ "$(id -u)" -ne 0 ] && [ "$TESTING" != "1" ]; then
 fi
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Before any change: the blue/green templates come from the same checkout.
+for repo_file in "$HERE/../../gateway/dist/macprovider-gateway@.service" "$HERE/../../gateway/dist/nginx-gateway-bluegreen.conf"; do
+  if [ ! -f "$repo_file" ]; then
+    echo "run the installer from a full malibu-core checkout; missing $repo_file" >&2
+    exit 1
+  fi
+done
 
 if [ "$TESTING" != "1" ]; then
   for required_command in python3 openssl sqlite3 ssh systemctl setpriv unshare chroot getent groupadd useradd; do

@@ -23,6 +23,17 @@ const (
 	DefaultTronMinDepositCredits int64 = 5_000_000
 	// DefaultTronAPIKeyHeader is the default HTTP header for TronGrid/FullNode API keys.
 	DefaultTronAPIKeyHeader = "TRON-PRO-API-KEY"
+
+	// DefaultStripeAPIBaseURL is the canonical Stripe REST API base URL.
+	DefaultStripeAPIBaseURL = "https://api.stripe.com"
+	// DefaultStripeMinTopUpCredits is $10.00 in micro-USD credits (1 USD = 1,000,000 credits).
+	DefaultStripeMinTopUpCredits int64 = 10_000_000
+	// DefaultStripeMaxTopUpCredits is $500.00 in micro-USD credits.
+	DefaultStripeMaxTopUpCredits int64 = 500_000_000
+	// DefaultStripeAutoRechargeMaxMonthlyCapCredits is $10,000.00 in micro-USD credits.
+	DefaultStripeAutoRechargeMaxMonthlyCapCredits int64 = 10_000_000_000
+	// DefaultStripeWebhookToleranceSeconds is the replay window for Stripe-Signature timestamps (5 minutes).
+	DefaultStripeWebhookToleranceSeconds = 300
 )
 
 // TronRPCEndpoint configures one Tron FullNode HTTP API endpoint.
@@ -89,14 +100,81 @@ func (t PrepaidTronConfig) EffectiveMinDepositCredits() int64 {
 	return DefaultTronMinDepositCredits
 }
 
+// PrepaidStripeConfig configures optional Stripe card top-ups and off-session
+// auto-recharge (SPEC-052-R008). Disabled cleanly when SecretKey is omitted.
+type PrepaidStripeConfig struct {
+	SecretKey                        string `yaml:"secret_key"`
+	WebhookSecret                    string `yaml:"webhook_secret"`
+	APIBaseURL                       string `yaml:"api_base_url"`
+	SuccessURL                       string `yaml:"success_url"`
+	CancelURL                        string `yaml:"cancel_url"`
+	MinTopUpCredits                  int64  `yaml:"min_topup_credits"`
+	MaxTopUpCredits                  int64  `yaml:"max_topup_credits"`
+	AutoRechargeMaxMonthlyCapCredits int64  `yaml:"auto_recharge_max_monthly_cap_credits"`
+	WebhookToleranceSeconds          int    `yaml:"webhook_tolerance_seconds"`
+}
+
+// Enabled reports whether Stripe card top-up is configured.
+func (s PrepaidStripeConfig) Enabled() bool {
+	return strings.TrimSpace(s.SecretKey) != ""
+}
+
+// LiveMode reports whether the configured Stripe secret key is a live-mode key.
+func (s PrepaidStripeConfig) LiveMode() bool {
+	k := strings.TrimSpace(s.SecretKey)
+	return strings.HasPrefix(k, "sk_live_") || strings.HasPrefix(k, "rk_live_")
+}
+
+// EffectiveAPIBaseURL returns the configured Stripe API base URL or the default.
+func (s PrepaidStripeConfig) EffectiveAPIBaseURL() string {
+	if v := strings.TrimRight(strings.TrimSpace(s.APIBaseURL), "/"); v != "" {
+		return v
+	}
+	return DefaultStripeAPIBaseURL
+}
+
+// EffectiveMinTopUpCredits returns the configured minimum card top-up or $10.00.
+func (s PrepaidStripeConfig) EffectiveMinTopUpCredits() int64 {
+	if s.MinTopUpCredits > 0 {
+		return s.MinTopUpCredits
+	}
+	return DefaultStripeMinTopUpCredits
+}
+
+// EffectiveMaxTopUpCredits returns the configured maximum card top-up or $500.00.
+func (s PrepaidStripeConfig) EffectiveMaxTopUpCredits() int64 {
+	if s.MaxTopUpCredits > 0 {
+		return s.MaxTopUpCredits
+	}
+	return DefaultStripeMaxTopUpCredits
+}
+
+// EffectiveAutoRechargeMaxMonthlyCapCredits returns the maximum allowed monthly auto-recharge cap or $10,000.00.
+func (s PrepaidStripeConfig) EffectiveAutoRechargeMaxMonthlyCapCredits() int64 {
+	if s.AutoRechargeMaxMonthlyCapCredits > 0 {
+		return s.AutoRechargeMaxMonthlyCapCredits
+	}
+	return DefaultStripeAutoRechargeMaxMonthlyCapCredits
+}
+
+// EffectiveWebhookToleranceSeconds returns the configured webhook replay window or 300 seconds.
+func (s PrepaidStripeConfig) EffectiveWebhookToleranceSeconds() int {
+	if s.WebhookToleranceSeconds > 0 {
+		return s.WebhookToleranceSeconds
+	}
+	return DefaultStripeWebhookToleranceSeconds
+}
+
 // PrepaidConfig is the SPEC-052 wallet top-up. PayTo is the Base address that
 // receives buyers' USDC; without it no Base payment is taken. Tron configures
-// optional watch-only TRC-20 USDT deposits. Values apply at coordinator start.
+// optional watch-only TRC-20 USDT deposits. Stripe configures optional card
+// top-ups and auto-recharge. Values apply at coordinator start.
 type PrepaidConfig struct {
-	PayTo          string            `yaml:"pay_to"`
-	FacilitatorURL string            `yaml:"facilitator_url"`
-	RPCURLs        []string          `yaml:"rpc_urls"`
-	Tron           PrepaidTronConfig `yaml:"tron"`
+	PayTo          string              `yaml:"pay_to"`
+	FacilitatorURL string              `yaml:"facilitator_url"`
+	RPCURLs        []string            `yaml:"rpc_urls"`
+	Tron           PrepaidTronConfig   `yaml:"tron"`
+	Stripe         PrepaidStripeConfig `yaml:"stripe"`
 }
 
 var evmAddressPattern = regexp.MustCompile(`^0x[0-9a-fA-F]{40}$`)
@@ -120,7 +198,75 @@ func (c Config) validatePrepaid() error {
 			return fmt.Errorf("prepaid.rpc_urls needs at least two endpoints, each on its own host")
 		}
 	}
-	return c.validatePrepaidTron()
+	if err := c.validatePrepaidTron(); err != nil {
+		return err
+	}
+	return c.validatePrepaidStripe()
+}
+
+func (c Config) validatePrepaidStripe() error {
+	s := c.Prepaid.Stripe
+	sk := strings.TrimSpace(s.SecretKey)
+	ws := strings.TrimSpace(s.WebhookSecret)
+	if sk == "" {
+		if ws != "" {
+			return fmt.Errorf("prepaid.stripe.webhook_secret is set without prepaid.stripe.secret_key")
+		}
+		return nil
+	}
+	isLive := strings.HasPrefix(sk, "sk_live_") || strings.HasPrefix(sk, "rk_live_")
+	isTest := strings.HasPrefix(sk, "sk_test_") || strings.HasPrefix(sk, "rk_test_")
+	if !isLive && !isTest {
+		return fmt.Errorf("prepaid.stripe.secret_key must start with sk_live_, sk_test_, rk_live_, or rk_test_")
+	}
+	if !strings.HasPrefix(ws, "whsec_") || len(ws) <= len("whsec_") {
+		return fmt.Errorf("prepaid.stripe.webhook_secret must be a non-empty whsec_ signing secret")
+	}
+	if apiBase := strings.TrimSpace(s.APIBaseURL); apiBase != "" {
+		u, err := url.Parse(apiBase)
+		if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil {
+			return fmt.Errorf("prepaid.stripe.api_base_url must be an https URL without credentials")
+		}
+	}
+	for _, pair := range []struct {
+		name string
+		raw  string
+	}{
+		{"prepaid.stripe.success_url", s.SuccessURL},
+		{"prepaid.stripe.cancel_url", s.CancelURL},
+	} {
+		if v := strings.TrimSpace(pair.raw); v != "" {
+			u, err := url.Parse(v)
+			if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil {
+				return fmt.Errorf("%s must be an https URL without credentials", pair.name)
+			}
+		}
+	}
+	if s.MinTopUpCredits < 0 {
+		return fmt.Errorf("prepaid.stripe.min_topup_credits must be >= 0")
+	}
+	if s.MaxTopUpCredits < 0 {
+		return fmt.Errorf("prepaid.stripe.max_topup_credits must be >= 0")
+	}
+	if s.AutoRechargeMaxMonthlyCapCredits < 0 {
+		return fmt.Errorf("prepaid.stripe.auto_recharge_max_monthly_cap_credits must be >= 0")
+	}
+	minTopUp := s.EffectiveMinTopUpCredits()
+	maxTopUp := s.EffectiveMaxTopUpCredits()
+	maxCap := s.EffectiveAutoRechargeMaxMonthlyCapCredits()
+	if minTopUp < 1_000_000 || minTopUp%10_000 != 0 {
+		return fmt.Errorf("prepaid.stripe.min_topup_credits must be at least $1.00 and a whole number of cents")
+	}
+	if maxTopUp%10_000 != 0 || maxTopUp < minTopUp {
+		return fmt.Errorf("prepaid.stripe.max_topup_credits must be a whole number of cents >= min_topup_credits")
+	}
+	if maxCap%10_000 != 0 || maxCap < maxTopUp {
+		return fmt.Errorf("prepaid.stripe.auto_recharge_max_monthly_cap_credits must be a whole number of cents >= max_topup_credits")
+	}
+	if s.WebhookToleranceSeconds < 0 || s.WebhookToleranceSeconds > 3600 {
+		return fmt.Errorf("prepaid.stripe.webhook_tolerance_seconds must be between 0 and 3600")
+	}
+	return nil
 }
 
 func (c Config) validatePrepaidTron() error {

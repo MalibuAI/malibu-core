@@ -395,7 +395,8 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("/v1/keys", s.withCORSMethods([]string{http.MethodGet}, http.HandlerFunc(s.handleKeys)))
 	mux.Handle("/v1/keys/", s.withCORSMethods([]string{http.MethodPatch}, http.HandlerFunc(s.handleKeys)))
 	mux.Handle("/v1/balance", s.withCORSMethods([]string{http.MethodGet, http.MethodPost}, http.HandlerFunc(s.handleBalance)))
-	mux.Handle("/v1/balance/", s.withCORSMethods([]string{http.MethodGet, http.MethodPost, http.MethodPut}, http.HandlerFunc(s.handleBalance)))
+	mux.Handle("/v1/balance/", s.withCORSMethods([]string{http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch}, http.HandlerFunc(s.handleBalance)))
+	mux.HandleFunc("/v1/webhooks/stripe", s.handleStripeWebhook)
 	// Base USDC Affiliate Program (#2710) & Node/Affiliate USDC Withdrawals (#2709).
 	mux.Handle("/v1/affiliate/", s.withCORSMethods([]string{http.MethodGet, http.MethodPost}, http.HandlerFunc(s.handleAffiliateProxy)))
 	mux.Handle("/v1/payout/", s.withCORSMethods([]string{http.MethodGet, http.MethodPost}, http.HandlerFunc(s.handlePayoutAccountProxy)))
@@ -2532,6 +2533,8 @@ var gatewayRetryableByCode = map[string]bool{
 	// SPEC-052-R007 balance alerts: coordinator briefly unavailable, or
 	// the once-a-minute test send.
 	"balance_alerts_unavailable": true,
+	"stripe_unavailable":         true,
+	"stripe_upstream_error":      true,
 	"alert_test_rate_limited":    true,
 	"no_provider_available":      true,
 	"provider_error":             true,
@@ -2782,6 +2785,12 @@ var gatewayPermanentCodes = map[string]bool{
 	"invalid_webhook_url":                   true,
 	"invalid_threshold":                     true,
 	"webhook_not_configured":                true,
+	"invalid_amount":                        true,
+	"invalid_auto_recharge":                 true,
+	"invalid_livemode":                      true,
+	"customer_mismatch":                     true,
+	"no_payment_method":                     true,
+	"stripe_account_frozen":                 true,
 	"allowance_exhausted":                   true,
 	"routed_backend_error":                  true,
 	"unsupported_media":                     true,

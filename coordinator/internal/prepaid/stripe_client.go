@@ -1,0 +1,294 @@
+package prepaid
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const stripeAPIMaxResponseBytes = 256 << 10
+
+var (
+	errStripeInvalidSignature = errors.New("stripe: invalid signature")
+	errStripeSignatureExpired = errors.New("stripe: signature timestamp outside tolerance")
+)
+
+// VerifyStripeSignature validates a Stripe-Signature header (`t=<unix>,v1=<hex>,...`)
+// against raw payload bytes and secret using constant-time HMAC-SHA256 with a
+// bounded replay tolerance window.
+func VerifyStripeSignature(payload []byte, sigHeader, secret string, now time.Time, tolerance time.Duration) error {
+	secret = strings.TrimSpace(secret)
+	sigHeader = strings.TrimSpace(sigHeader)
+	if secret == "" || sigHeader == "" {
+		return errStripeInvalidSignature
+	}
+	var ts int64
+	var hasTS bool
+	var sigs [][]byte
+	for _, part := range strings.Split(sigHeader, ",") {
+		part = strings.TrimSpace(part)
+		k, v, ok := strings.Cut(part, "=")
+		if !ok {
+			continue
+		}
+		switch strings.TrimSpace(k) {
+		case "t":
+			parsed, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+			if err != nil || parsed <= 0 {
+				return errStripeInvalidSignature
+			}
+			ts = parsed
+			hasTS = true
+		case "v1":
+			raw, err := hex.DecodeString(strings.TrimSpace(v))
+			if err != nil || len(raw) != sha256.Size {
+				continue
+			}
+			sigs = append(sigs, raw)
+		}
+	}
+	if !hasTS || len(sigs) == 0 {
+		return errStripeInvalidSignature
+	}
+	if tolerance > 0 {
+		diff := now.UTC().Sub(time.Unix(ts, 0).UTC())
+		if diff < 0 {
+			diff = -diff
+		}
+		if diff > tolerance {
+			return errStripeSignatureExpired
+		}
+	}
+	mac := hmac.New(sha256.New, []byte(secret))
+	_, _ = mac.Write([]byte(strconv.FormatInt(ts, 10)))
+	_, _ = mac.Write([]byte("."))
+	_, _ = mac.Write(payload)
+	expected := mac.Sum(nil)
+	for _, cand := range sigs {
+		if hmac.Equal(expected, cand) {
+			return nil
+		}
+	}
+	return errStripeInvalidSignature
+}
+
+type stripeAPIError struct {
+	HTTPStatus  int
+	Type        string `json:"type"`
+	Code        string `json:"code"`
+	DeclineCode string `json:"decline_code"`
+	Message     string `json:"message"`
+}
+
+func (e *stripeAPIError) Error() string {
+	if e == nil {
+		return ""
+	}
+	if e.DeclineCode != "" {
+		return fmt.Sprintf("stripe api %d: %s (%s)", e.HTTPStatus, e.Code, e.DeclineCode)
+	}
+	if e.Code != "" {
+		return fmt.Sprintf("stripe api %d: %s", e.HTTPStatus, e.Code)
+	}
+	return fmt.Sprintf("stripe api %d", e.HTTPStatus)
+}
+
+func isHardStripeDecline(apiErr *stripeAPIError) bool {
+	if apiErr == nil {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(apiErr.Code)) {
+	case "card_declined", "expired_card", "incorrect_cvc", "authentication_required",
+		"payment_intent_authentication_failure", "payment_method_unactivated",
+		"payment_method_invalid", "resource_missing":
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(apiErr.DeclineCode)) {
+	case "insufficient_funds", "lost_card", "stolen_card", "expired_card",
+		"do_not_honor", "fraudulent", "restricted_card", "generic_decline",
+		"authentication_required", "card_not_supported", "invalid_account":
+		return true
+	}
+	return false
+}
+
+type stripeAPIClient struct {
+	baseURL   string
+	secretKey string
+	http      *http.Client
+}
+
+func newStripeAPIClient(baseURL, secretKey string) *stripeAPIClient {
+	return &stripeAPIClient{
+		baseURL:   strings.TrimRight(strings.TrimSpace(baseURL), "/"),
+		secretKey: strings.TrimSpace(secretKey),
+		http:      &http.Client{Timeout: 15 * time.Second},
+	}
+}
+
+func (c *stripeAPIClient) doForm(ctx context.Context, method, path string, form url.Values, idempotencyKey string, out any) (*stripeAPIError, error) {
+	var body io.Reader
+	if form != nil {
+		body = strings.NewReader(form.Encode())
+	}
+	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, body)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.secretKey)
+	if form != nil {
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	}
+	if idempotencyKey != "" {
+		req.Header.Set("Idempotency-Key", idempotencyKey)
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, stripeAPIMaxResponseBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) > stripeAPIMaxResponseBytes {
+		return nil, errors.New("stripe api response too large")
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		var env struct {
+			Error stripeAPIError `json:"error"`
+		}
+		_ = json.Unmarshal(raw, &env)
+		apiErr := &env.Error
+		apiErr.HTTPStatus = resp.StatusCode
+		return apiErr, apiErr
+	}
+	if out != nil {
+		if err := json.Unmarshal(raw, out); err != nil {
+			return nil, fmt.Errorf("stripe api decode: %w", err)
+		}
+	}
+	return nil, nil
+}
+
+func (c *stripeAPIClient) CreateCustomer(ctx context.Context, accountID string) (string, error) {
+	form := url.Values{}
+	form.Set("metadata[account_id]", accountID)
+	var resp struct {
+		ID string `json:"id"`
+	}
+	if _, err := c.doForm(ctx, http.MethodPost, "/v1/customers", form, "customer:"+accountID, &resp); err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(resp.ID) == "" {
+		return "", errors.New("stripe create customer returned empty id")
+	}
+	return resp.ID, nil
+}
+
+type stripeCheckoutReq struct {
+	AccountID         string
+	CustomerID        string
+	AmountCents       int64
+	Credits           int64
+	SavePaymentMethod bool
+	SuccessURL        string
+	CancelURL         string
+}
+
+type stripeCheckoutResp struct {
+	ID  string `json:"id"`
+	URL string `json:"url"`
+}
+
+func (c *stripeAPIClient) CreateCheckoutSession(ctx context.Context, r stripeCheckoutReq) (stripeCheckoutResp, error) {
+	form := url.Values{}
+	form.Set("mode", "payment")
+	form.Set("customer", r.CustomerID)
+	form.Set("client_reference_id", r.AccountID)
+	form.Set("success_url", r.SuccessURL)
+	form.Set("cancel_url", r.CancelURL)
+	form.Set("line_items[0][quantity]", "1")
+	form.Set("line_items[0][price_data][currency]", "usd")
+	form.Set("line_items[0][price_data][unit_amount]", strconv.FormatInt(r.AmountCents, 10))
+	form.Set("line_items[0][price_data][product_data][name]", "Malibu Prepaid Balance Top-Up")
+	form.Set("metadata[account_id]", r.AccountID)
+	form.Set("metadata[credits]", strconv.FormatInt(r.Credits, 10))
+	form.Set("metadata[source]", "checkout")
+	form.Set("payment_intent_data[metadata][account_id]", r.AccountID)
+	form.Set("payment_intent_data[metadata][credits]", strconv.FormatInt(r.Credits, 10))
+	form.Set("payment_intent_data[metadata][source]", "checkout")
+	if r.SavePaymentMethod {
+		form.Set("payment_intent_data[setup_future_usage]", "off_session")
+		form.Set("metadata[save_payment_method]", "true")
+		form.Set("payment_intent_data[metadata][save_payment_method]", "true")
+	}
+	var resp stripeCheckoutResp
+	if _, err := c.doForm(ctx, http.MethodPost, "/v1/checkout/sessions", form, "", &resp); err != nil {
+		return stripeCheckoutResp{}, err
+	}
+	if resp.ID == "" || resp.URL == "" {
+		return stripeCheckoutResp{}, errors.New("stripe checkout session missing id or url")
+	}
+	return resp, nil
+}
+
+type stripeOffSessionPIReq struct {
+	AccountID       string
+	AttemptID       string
+	CustomerID      string
+	PaymentMethodID string
+	AmountCents     int64
+	Credits         int64
+}
+
+type stripePaymentIntentResp struct {
+	ID             string `json:"id"`
+	Status         string `json:"status"`
+	AmountReceived int64  `json:"amount_received"`
+	Currency       string `json:"currency"`
+}
+
+func (c *stripeAPIClient) CreateOffSessionPaymentIntent(ctx context.Context, r stripeOffSessionPIReq) (stripePaymentIntentResp, *stripeAPIError, error) {
+	form := url.Values{}
+	form.Set("amount", strconv.FormatInt(r.AmountCents, 10))
+	form.Set("currency", "usd")
+	form.Set("customer", r.CustomerID)
+	form.Set("payment_method", r.PaymentMethodID)
+	form.Set("off_session", "true")
+	form.Set("confirm", "true")
+	form.Set("metadata[account_id]", r.AccountID)
+	form.Set("metadata[credits]", strconv.FormatInt(r.Credits, 10))
+	form.Set("metadata[source]", "auto_recharge")
+	form.Set("metadata[attempt_id]", r.AttemptID)
+	var resp stripePaymentIntentResp
+	apiErr, err := c.doForm(ctx, http.MethodPost, "/v1/payment_intents", form, "autorecharge:"+r.AttemptID, &resp)
+	return resp, apiErr, err
+}
+
+func (c *stripeAPIClient) RetrievePaymentMethodCard(ctx context.Context, pmID string) (brand, last4 string, err error) {
+	pmID = strings.TrimSpace(pmID)
+	if pmID == "" {
+		return "", "", nil
+	}
+	var resp struct {
+		Card struct {
+			Brand string `json:"brand"`
+			Last4 string `json:"last4"`
+		} `json:"card"`
+	}
+	if _, err := c.doForm(ctx, http.MethodGet, "/v1/payment_methods/"+url.PathEscape(pmID), nil, "", &resp); err != nil {
+		return "", "", err
+	}
+	return resp.Card.Brand, resp.Card.Last4, nil
+}

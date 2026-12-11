@@ -52,10 +52,12 @@ promo credit, affiliate, and payout capabilities:
    configurable confirmation floor (`min_confirmations`), and minimum deposit
    floor (`min_deposit_credits`).
 
-Out of scope: card/fiat rails, chains other than Base USDC and Tron TRC-20
-USDT, custody of Tron private keys (`xprv`/seed) on the coordinator, unverified
-off-chain credits, and automated hot-wallet withdrawal execution (deferred to
-the follow-up SPEC-016 payout runner integration).
+Out of scope: card/fiat rails (see **SPEC-052-R008** for opt-in Stripe card
+top-ups and auto-recharge; Stripe card deposits are excluded from withdrawable
+crypto affiliate bonuses and commissions in v1), chains other than Base USDC
+and Tron TRC-20 USDT, custody of Tron private keys (`xprv`/seed) on the
+coordinator, unverified off-chain credits, and automated hot-wallet withdrawal
+execution (deferred to the follow-up SPEC-016 payout runner integration).
 
 ## 2. Dependencies and authority
 

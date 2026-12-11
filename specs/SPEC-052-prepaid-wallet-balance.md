@@ -1,6 +1,6 @@
 # SPEC-052 - Prepaid Wallet Balance
 
-**Version:** 0.5.0
+**Version:** 0.6.0
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/Augustas11/macprovider/issues/2644
@@ -9,7 +9,7 @@ Issue: https://github.com/Augustas11/macprovider/issues/2644
 {
   "spec_id": "SPEC-052",
   "title": "Prepaid Wallet Balance",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "path": "specs/SPEC-052-prepaid-wallet-balance.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -36,8 +36,9 @@ Issue: https://github.com/Augustas11/macprovider/issues/2644
 A buyer adds USDC from a wallet to a balance and pays per request from it, with
 or without a Malibu sign-in. Free daily tokens stay free and are used first.
 
-Out of scope: cards and fiat, automatic top-ups, refunds to a wallet, SPEC-040
-wallet sessions and demo traffic. Direct ERC-20 Base USDC deposits, watch-only
+Out of scope: refunds to a wallet, SPEC-040 wallet sessions and demo traffic.
+Opt-in Stripe card top-ups and off-session auto-recharge (`stripe_card`) are
+specified in **SPEC-052-R008**. Direct ERC-20 Base USDC deposits, watch-only
 BIP-44 Tron TRC-20 USDT deposits (`tron_trc20`), isolated promotional credits,
 affiliate revshare, and Console payout account wallet binding / read-only
 summary are specified in **SPEC-053**.
@@ -249,6 +250,62 @@ is not reached. It MUST NOT use a proxy or follow redirects, MUST bound each
 delivery to 5 seconds, and MUST NOT return the receiver's answer. Signing
 secrets are stored in the billing database, which is handled as secret.
 
+### SPEC-052-R008 - Opt-in Stripe card top-up and auto-recharge (`stripe_card`)
+
+When `prepaid.stripe` is configured on the coordinator (disabled cleanly by
+default when `secret_key` is omitted), `GET /v1/balance` includes `"stripe_card"`
+in `deposit_rails` and a `stripe_card` descriptor (`enabled`, `currency`,
+`min_topup_usd`, `max_topup_usd`, `auto_recharge_supported: true`).
+
+- **One-time card top-up (`POST /v1/balance/stripe/checkout`):**
+  - Requires a non-ephemeral API key that is not key-budget locked (`403
+    key_budget_locked`). Fails closed with `503 stripe_unavailable` when
+    disabled and `403 stripe_account_frozen` while a dispute is open.
+  - Accepts `{"amount_usd": number, "save_payment_method": bool}` in whole
+    cents within `[min_topup_credits, max_topup_credits]` (defaults `$10.00` to
+    `$500.00`, 100% credit-net: `$1.00` = `1,000,000` credits).
+  - Lazily binds one Stripe Customer per account in `prepaid_stripe_customers`
+    and creates a Checkout Session (`mode=payment`, `currency=usd`, optional
+    `setup_future_usage=off_session` when `save_payment_method=true`).
+- **Signed webhooks (`POST /v1/webhooks/stripe`):**
+  - Public gateway route, per-IP rate limited, 64 KiB body cap, requiring
+    `Stripe-Signature` and proxying exact raw bytes to coordinator
+    `/internal/prepaid/stripe/webhook` without logging raw payloads or secrets.
+  - Coordinator verifies `Stripe-Signature` (`t=<unix>,v1=<hex>...`, constant-time
+    HMAC-SHA256, `±300s` replay tolerance), enforces `event.livemode` parity with
+    the configured key (`sk_live_` vs `sk_test_`), and verifies `metadata[account_id]`
+    matches `prepaid_stripe_customers.stripe_customer_id`.
+  - Credits `checkout.session.completed` (`payment_status == "paid"`) and
+    `payment_intent.succeeded` idempotently on both `prepaid_stripe_events.event_id`
+    and `prepaid_payments.tx_hash = "stripe:<payment_intent_id>"` inside one
+    `BEGIN IMMEDIATE` transaction.
+  - **Chargeback & affiliate safety (v1):** Stripe deposits do not grant crypto
+    referral bonuses and are excluded from withdrawable crypto affiliate
+    commissions and Partner-tier qualification. `charge.refunded` and
+    `charge.dispute.created` deduct at most `RawUSDCAvailable()` from
+    `paid_credits` so `BalanceConservation` (`spent + held <= paid_credits`) is
+    never violated; any shortfall is recorded in `clawback_owed_credits` (offset
+    first on future Stripe top-ups). While `dispute_frozen = 1` or
+    `clawback_owed_credits > 0`, `Available()` is `0` (blocking all new fleet,
+    routed, and media prepaid admissions), checkouts are refused, and
+    auto-recharge is disabled until resolved (`charge.dispute.closed` `won`
+    restores clawed-back credits and unfreezes when no open disputes remain).
+- **Auto-recharge (`GET` / `PATCH /v1/balance/auto-recharge`):**
+  - `PATCH` updates `enabled`, `trigger_usd` (`>= $1.00`), `recharge_usd`
+    (within top-up bounds), and `monthly_cap_usd` (`>= recharge_usd`, capped at
+    `auto_recharge_max_monthly_cap_usd`, default `$10,000.00`). Key-budget-locked
+    keys may `GET` but receive `403 key_budget_locked` on `PATCH`. Enabling
+    requires a saved payment method and `!dispute_frozen`.
+  - Coordinator sweeps due accounts with an atomic per-account single-flight
+    lease (`inflight_attempt_id`, `inflight_until_utc`) and deterministic Stripe
+    `Idempotency-Key: autorecharge:<attempt_id>`, enforces the UTC-month cap,
+    applies cooldown (`15m` after success; `15m -> 1h -> 6h` on failures), and
+    trips a circuit breaker (`circuit_open = 1, enabled = 0`) after 3 consecutive
+    failures or immediately on hard card declines so a declined card never loops.
+- **Ops activation note:** Enabling `prepaid.stripe` in production requires
+  allowing `/internal/prepaid/stripe/` and `/internal/prepaid/auto-recharge` on
+  the gateway→coordinator mTLS ingress allowlist.
+
 ## 4. Implementation, tests, and journeys
 
 `CONFORMANCE.json` maps each requirement to its code and tests. The live journey is
@@ -256,6 +313,7 @@ one wallet top-up followed by one paid request through the Malibu gateway.
 
 ## 5. Changelog
 
+- 0.6.0 - Add SPEC-052-R008 opt-in Stripe card top-up (`POST /v1/balance/stripe/checkout`), signed webhooks (`POST /v1/webhooks/stripe`), conservation-safe refund/dispute freeze + clawback offset, v1 affiliate exclusion, and auto-recharge (`GET`/`PATCH /v1/balance/auto-recharge`).
 - 0.5.0 - Add SPEC-052-R007 low-balance alerts: `GET`/`PUT /v1/balance/alerts`, `POST /v1/balance/alerts/test`, signed `balance.low` webhooks once per crossing with cooldown and retries, and SSRF-safe delivery.
 - 0.4.0 - Add the buyer key routes `GET /v1/keys` and `PATCH /v1/keys/{key_id}`, the `key_budget_rotation_blocked` and `key_budget_locked` refusals (a budgeted key cannot change budgets or revoke other keys, except the sole key of a key-only account), and the gateway's per-account key-management serialization (single instance) to SPEC-052-R006.
 - 0.3.0 - Add SPEC-052-R006 per-key spending budgets (`key_budget_exceeded`).

@@ -706,8 +706,17 @@ SELECT COUNT(*)
  WHERE aa.referrer_account_id = ?1
    AND aa.blocked_reason = ''
    AND (
-       COALESCE((SELECT spent_credits FROM prepaid_balances pb WHERE pb.account_id = aa.referred_account_id), 0) >= ?2
-    OR COALESCE((SELECT SUM(usdc_credits) FROM promo_credit_charges pcc WHERE pcc.account_id = aa.referred_account_id), 0) >= ?2
+       (
+         NOT EXISTS(SELECT 1 FROM prepaid_stripe_payments sp WHERE sp.account_id = aa.referred_account_id)
+         AND (
+             COALESCE((SELECT spent_credits FROM prepaid_balances pb WHERE pb.account_id = aa.referred_account_id), 0) >= ?2
+          OR COALESCE((SELECT SUM(usdc_credits) FROM promo_credit_charges pcc WHERE pcc.account_id = aa.referred_account_id), 0) >= ?2
+         )
+       )
+    OR MIN(
+           COALESCE((SELECT spent_credits FROM prepaid_balances pb WHERE pb.account_id = aa.referred_account_id), 0),
+           COALESCE((SELECT SUM(amount_credits) FROM prepaid_payments pp WHERE pp.account_id = aa.referred_account_id AND pp.status = 'credited' AND pp.payer <> 'stripe'), 0)
+       ) >= ?2
     OR COALESCE((SELECT SUM(paid_spend_credits) FROM affiliate_ledger al WHERE al.referred_account_id = aa.referred_account_id AND al.status <> 'void'), 0) >= ?2
    )`, referrerAccountID, minSpend).Scan(&count)
 	if err != nil {
@@ -968,6 +977,30 @@ SELECT referrer_account_id, blocked_reason
 		return err
 	} else if reason != "" {
 		return blockAttributionTx(ctx, conn, accountID, reason)
+	}
+
+	// SPEC-052-R008: Stripe card deposits are excluded from withdrawable crypto
+	// affiliate commissions in v1 (reversible via chargeback). If the account has
+	// any Stripe deposits, cap commissionable spend strictly to non-Stripe
+	// (crypto) credited prepaid_payments minus spend already commissioned.
+	var hasStripe int
+	if err := conn.QueryRowContext(ctx, `
+SELECT EXISTS(SELECT 1 FROM prepaid_stripe_payments WHERE account_id = ?)`, accountID).Scan(&hasStripe); err != nil {
+		return fmt.Errorf("affiliate: lookup stripe deposits: %w", err)
+	}
+	if hasStripe == 1 {
+		var cryptoPaid, alreadyCommissioned int64
+		if err := conn.QueryRowContext(ctx, `
+SELECT COALESCE((SELECT SUM(amount_credits) FROM prepaid_payments WHERE account_id = ?1 AND status = 'credited' AND payer <> 'stripe'), 0),
+       COALESCE((SELECT SUM(paid_spend_credits) FROM affiliate_ledger WHERE referred_account_id = ?1 AND status <> 'void'), 0)`,
+			accountID).Scan(&cryptoPaid, &alreadyCommissioned); err != nil {
+			return fmt.Errorf("affiliate: lookup crypto eligible spend: %w", err)
+		}
+		remainingCryptoEligible := max(cryptoPaid-alreadyCommissioned, 0)
+		usdcSpendCredits = min(usdcSpendCredits, remainingCryptoEligible)
+		if usdcSpendCredits <= 0 {
+			return nil
+		}
 	}
 
 	payingCount, err := activePayingReferralsTx(ctx, conn, cfg, referrerID)

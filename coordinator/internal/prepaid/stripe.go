@@ -1,0 +1,605 @@
+package prepaid
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/augstar/macprovider-coordinator/internal/billing"
+)
+
+const (
+	stripeWebhookMaxBody        = 64 << 10
+	stripeAutoRechargeBatchSize = 10
+	stripeAutoRechargeLeaseTTL  = 2 * time.Minute
+	stripeAutoRechargeTickCap   = 8 * time.Second
+)
+
+// StripeStore is optionally implemented by billing.Store to support Stripe card
+// top-ups, webhooks, refunds/disputes, and auto-recharge (SPEC-052-R008).
+type StripeStore interface {
+	GetStripeCustomer(ctx context.Context, accountID string) (billing.StripeCustomer, bool, error)
+	BindStripeCustomer(ctx context.Context, accountID, stripeCustomerID string, now time.Time) (billing.StripeCustomer, error)
+	CreditStripeDeposit(ctx context.Context, in billing.StripeDepositInput, now time.Time) (billing.StripeDepositResult, error)
+	ApplyStripeRefund(ctx context.Context, eventID, paymentIntentID string, cumulativeRefundedCredits int64, now time.Time) (bool, error)
+	ApplyStripeDisputeCreated(ctx context.Context, eventID, disputeID, paymentIntentID string, amountCredits int64, now time.Time) (bool, error)
+	ApplyStripeDisputeClosed(ctx context.Context, eventID, disputeID, status string, now time.Time) (bool, error)
+	GetAutoRechargeSettings(ctx context.Context, accountID string, now time.Time) (billing.AutoRechargeSettings, error)
+	PatchAutoRechargeSettings(ctx context.Context, accountID string, patch billing.AutoRechargePatch, limits billing.AutoRechargeLimits, now time.Time) (billing.AutoRechargeSettings, error)
+	ClaimDueAutoRecharges(ctx context.Context, now time.Time, limit int, leaseTTL time.Duration) ([]billing.ClaimedAutoRecharge, error)
+	CompleteAutoRechargeAttempt(ctx context.Context, accountID, attemptID string, succeeded, hardDecline, advanceSeq bool, errCode string, rechargedCredits int64, now time.Time) error
+}
+
+// StripeConfig wires optional Stripe card top-up and auto-recharge.
+type StripeConfig struct {
+	SecretKey                        string
+	WebhookSecret                    string
+	APIBaseURL                       string
+	SuccessURL                       string
+	CancelURL                        string
+	MinTopUpCredits                  int64
+	MaxTopUpCredits                  int64
+	AutoRechargeMaxMonthlyCapCredits int64
+	WebhookTolerance                 time.Duration
+}
+
+func (s *Service) stripeOpen() bool {
+	if s.stripeClient == nil || strings.TrimSpace(s.cfg.Stripe.WebhookSecret) == "" {
+		return false
+	}
+	_, ok := s.store.(StripeStore)
+	return ok
+}
+
+func (s *Service) stripeAutoRechargeLimits() billing.AutoRechargeLimits {
+	return billing.AutoRechargeLimits{
+		MinTopUpCredits:     s.stripeMinTopUpCredits,
+		MaxTopUpCredits:     s.stripeMaxTopUpCredits,
+		MaxMonthlyCapCredit: s.stripeMaxMonthlyCapCredits,
+	}
+}
+
+func parseWholeCentUSDToCredits(v float64) (cents int64, credits int64, ok bool) {
+	if math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
+		return 0, 0, false
+	}
+	scaled := v * 100.0
+	rounded := math.Round(scaled)
+	if math.Abs(scaled-rounded) > 1e-6 {
+		return 0, 0, false
+	}
+	if rounded <= 0 || rounded > 1e9 {
+		return 0, 0, false
+	}
+	cents = int64(rounded)
+	return cents, cents * 10_000, true
+}
+
+func (s *Service) deriveCheckoutRedirectURLs(r *http.Request) (successURL, cancelURL string) {
+	successURL = strings.TrimSpace(s.cfg.Stripe.SuccessURL)
+	cancelURL = strings.TrimSpace(s.cfg.Stripe.CancelURL)
+	if successURL != "" && cancelURL != "" {
+		return successURL, cancelURL
+	}
+	base := "https://malibu.ai"
+	if raw := strings.TrimSpace(r.Header.Get(ResourceURLHeader)); raw != "" {
+		if u, err := url.Parse(raw); err == nil && u.Scheme != "" && u.Host != "" {
+			base = u.Scheme + "://" + u.Host
+		}
+	}
+	if successURL == "" {
+		successURL = base + "/console/billing?stripe=success"
+	}
+	if cancelURL == "" {
+		cancelURL = base + "/console/billing?stripe=cancel"
+	}
+	return successURL, cancelURL
+}
+
+func (s *Service) createStripeCheckout(w http.ResponseWriter, r *http.Request, accountID string) {
+	ss, ok := s.store.(StripeStore)
+	if !ok || !s.stripeOpen() {
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "stripe_unavailable", "Card top-ups are not enabled")
+		return
+	}
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 4<<10+1))
+	if err != nil || len(raw) > 4<<10 {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Invalid request body")
+		return
+	}
+	var req struct {
+		AmountUSD         float64 `json:"amount_usd"`
+		SavePaymentMethod bool    `json:"save_payment_method"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Body must be {\"amount_usd\": number, \"save_payment_method\": bool}")
+		return
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Request body must contain a single JSON object")
+		return
+	}
+	cents, credits, validAmt := parseWholeCentUSDToCredits(req.AmountUSD)
+	if !validAmt || credits < s.stripeMinTopUpCredits || credits > s.stripeMaxTopUpCredits {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_amount",
+			fmt.Sprintf("amount_usd must be whole cents between %s and %s", formatUSDC(s.stripeMinTopUpCredits), formatUSDC(s.stripeMaxTopUpCredits)))
+		return
+	}
+
+	cust, exists, err := ss.GetStripeCustomer(r.Context(), accountID)
+	if err != nil {
+		s.cfg.Logger.Warn().Err(err).Str("account_id", accountID).Msg("stripe customer lookup failed")
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "stripe_unavailable", "Could not initialize card checkout")
+		return
+	}
+	if exists && cust.DisputeFrozen {
+		writeError(w, http.StatusForbidden, "permission_error", "stripe_account_frozen", "Card top-ups are suspended while a payment dispute is open")
+		return
+	}
+	customerID := cust.StripeCustomerID
+	if !exists {
+		createdID, cErr := s.stripeClient.CreateCustomer(r.Context(), accountID)
+		if cErr != nil {
+			s.cfg.Logger.Warn().Err(cErr).Str("account_id", accountID).Msg("stripe customer creation failed")
+			writeError(w, http.StatusBadGateway, "api_error", "stripe_upstream_error", "Could not create Stripe checkout session")
+			return
+		}
+		bound, bErr := ss.BindStripeCustomer(r.Context(), accountID, createdID, s.now().UTC())
+		if bErr != nil {
+			s.cfg.Logger.Warn().Err(bErr).Str("account_id", accountID).Msg("stripe customer bind failed")
+			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "stripe_unavailable", "Could not bind Stripe customer")
+			return
+		}
+		customerID = bound.StripeCustomerID
+	}
+
+	successURL, cancelURL := s.deriveCheckoutRedirectURLs(r)
+	sess, err := s.stripeClient.CreateCheckoutSession(r.Context(), stripeCheckoutReq{
+		AccountID:         accountID,
+		CustomerID:        customerID,
+		AmountCents:       cents,
+		Credits:           credits,
+		SavePaymentMethod: req.SavePaymentMethod,
+		SuccessURL:        successURL,
+		CancelURL:         cancelURL,
+	})
+	if err != nil {
+		s.cfg.Logger.Warn().Err(err).Str("account_id", accountID).Msg("stripe checkout session creation failed")
+		writeError(w, http.StatusBadGateway, "api_error", "stripe_upstream_error", "Could not create Stripe checkout session")
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"session_id":          sess.ID,
+		"checkout_url":        sess.URL,
+		"amount_usd":          formatUSDC(credits),
+		"credits":             credits,
+		"save_payment_method": req.SavePaymentMethod,
+	})
+}
+
+func (s *Service) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
+	ss, ok := s.store.(StripeStore)
+	if !ok || !s.stripeOpen() {
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "stripe_unavailable", "Stripe webhooks are not enabled")
+		return
+	}
+	raw, err := io.ReadAll(io.LimitReader(r.Body, stripeWebhookMaxBody+1))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Could not read webhook body")
+		return
+	}
+	if len(raw) > stripeWebhookMaxBody {
+		writeError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large", "Webhook body too large")
+		return
+	}
+	sigHeader := r.Header.Get("Stripe-Signature")
+	if err := VerifyStripeSignature(raw, sigHeader, s.cfg.Stripe.WebhookSecret, s.now().UTC(), s.stripeWebhookTolerance); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_signature", "Invalid Stripe-Signature")
+		return
+	}
+
+	var event struct {
+		ID       string `json:"id"`
+		Type     string `json:"type"`
+		Livemode bool   `json:"livemode"`
+		Data     struct {
+			Object json.RawMessage `json:"object"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &event); err != nil || strings.TrimSpace(event.ID) == "" || strings.TrimSpace(event.Type) == "" {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Malformed Stripe event")
+		return
+	}
+	if event.Livemode != s.stripeLiveMode {
+		s.cfg.Logger.Warn().Str("event_id", event.ID).Str("event_type", event.Type).Bool("event_livemode", event.Livemode).Bool("expected_livemode", s.stripeLiveMode).Msg("stripe webhook livemode mismatch rejected")
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_livemode", "Stripe event livemode does not match configured key mode")
+		return
+	}
+
+	now := s.now().UTC()
+	switch event.Type {
+	case "checkout.session.completed":
+		var obj struct {
+			ID                string            `json:"id"`
+			Customer          string            `json:"customer"`
+			ClientReferenceID string            `json:"client_reference_id"`
+			PaymentIntent     string            `json:"payment_intent"`
+			PaymentStatus     string            `json:"payment_status"`
+			Currency          string            `json:"currency"`
+			AmountTotal       int64             `json:"amount_total"`
+			Metadata          map[string]string `json:"metadata"`
+		}
+		if err := json.Unmarshal(event.Data.Object, &obj); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Malformed checkout.session object")
+			return
+		}
+		if obj.PaymentStatus != "paid" || strings.ToLower(obj.Currency) != "usd" || obj.AmountTotal <= 0 || strings.TrimSpace(obj.PaymentIntent) == "" {
+			writeJSON(w, http.StatusOK, map[string]any{"received": true, "ignored": true})
+			return
+		}
+		accountID := strings.TrimSpace(obj.Metadata["account_id"])
+		if !accountIDPattern.MatchString(accountID) {
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_account", "Missing or invalid account_id metadata")
+			return
+		}
+		credits := obj.AmountTotal * 10_000
+		res, err := ss.CreditStripeDeposit(r.Context(), billing.StripeDepositInput{
+			EventID:           event.ID,
+			EventType:         event.Type,
+			PaymentIntentID:   obj.PaymentIntent,
+			AccountID:         accountID,
+			StripeCustomerID:  obj.Customer,
+			CheckoutSessionID: obj.ID,
+			Source:            "checkout",
+			AmountCredits:     credits,
+		}, now)
+		if errors.Is(err, billing.ErrStripeCustomerMismatch) {
+			s.cfg.Logger.Warn().Str("event_id", event.ID).Str("account_id", accountID).Msg("stripe webhook customer mismatch rejected")
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "customer_mismatch", "Stripe customer does not match account")
+			return
+		}
+		if err != nil {
+			s.cfg.Logger.Warn().Err(err).Str("event_id", event.ID).Str("account_id", accountID).Msg("stripe checkout credit failed")
+			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "stripe_unavailable", "Could not credit payment")
+			return
+		}
+		if !res.AlreadyProcessed && !res.AlreadyCredited {
+			s.cfg.Logger.Info().Str("event_id", event.ID).Str("account_id", accountID).Str("payment_intent_id", obj.PaymentIntent).Int64("credits", credits).Int64("net_paid", res.NetPaidCredits).Msg("stripe checkout deposit credited")
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"received": true, "credited": !res.AlreadyProcessed && !res.AlreadyCredited})
+
+	case "payment_intent.succeeded":
+		var obj struct {
+			ID             string            `json:"id"`
+			Customer       string            `json:"customer"`
+			PaymentMethod  string            `json:"payment_method"`
+			Currency       string            `json:"currency"`
+			AmountReceived int64             `json:"amount_received"`
+			Metadata       map[string]string `json:"metadata"`
+		}
+		if err := json.Unmarshal(event.Data.Object, &obj); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Malformed payment_intent object")
+			return
+		}
+		if strings.ToLower(obj.Currency) != "usd" || obj.AmountReceived <= 0 || strings.TrimSpace(obj.ID) == "" {
+			writeJSON(w, http.StatusOK, map[string]any{"received": true, "ignored": true})
+			return
+		}
+		accountID := strings.TrimSpace(obj.Metadata["account_id"])
+		if !accountIDPattern.MatchString(accountID) {
+			writeJSON(w, http.StatusOK, map[string]any{"received": true, "ignored": true})
+			return
+		}
+		source := strings.TrimSpace(obj.Metadata["source"])
+		if source != "auto_recharge" {
+			source = "checkout"
+		}
+		savePM := strings.EqualFold(strings.TrimSpace(obj.Metadata["save_payment_method"]), "true")
+		var brand, last4 string
+		if savePM && strings.TrimSpace(obj.PaymentMethod) != "" {
+			if b, l4, pmErr := s.stripeClient.RetrievePaymentMethodCard(r.Context(), obj.PaymentMethod); pmErr == nil {
+				brand, last4 = b, l4
+			}
+		}
+		credits := obj.AmountReceived * 10_000
+		res, err := ss.CreditStripeDeposit(r.Context(), billing.StripeDepositInput{
+			EventID:           event.ID,
+			EventType:         event.Type,
+			PaymentIntentID:   obj.ID,
+			AccountID:         accountID,
+			StripeCustomerID:  obj.Customer,
+			Source:            source,
+			AmountCredits:     credits,
+			SavePaymentMethod: savePM,
+			PaymentMethodID:   obj.PaymentMethod,
+			CardBrand:         brand,
+			CardLast4:         last4,
+		}, now)
+		if errors.Is(err, billing.ErrStripeCustomerMismatch) {
+			s.cfg.Logger.Warn().Str("event_id", event.ID).Str("account_id", accountID).Msg("stripe payment_intent customer mismatch rejected")
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "customer_mismatch", "Stripe customer does not match account")
+			return
+		}
+		if err != nil {
+			s.cfg.Logger.Warn().Err(err).Str("event_id", event.ID).Str("account_id", accountID).Msg("stripe payment_intent credit failed")
+			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "stripe_unavailable", "Could not credit payment")
+			return
+		}
+		if !res.AlreadyProcessed && !res.AlreadyCredited {
+			s.cfg.Logger.Info().Str("event_id", event.ID).Str("account_id", accountID).Str("payment_intent_id", obj.ID).Str("source", source).Int64("credits", credits).Msg("stripe payment_intent credited")
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"received": true, "credited": !res.AlreadyProcessed && !res.AlreadyCredited})
+
+	case "charge.refunded":
+		var obj struct {
+			PaymentIntent  string `json:"payment_intent"`
+			Currency       string `json:"currency"`
+			AmountRefunded int64  `json:"amount_refunded"`
+		}
+		if err := json.Unmarshal(event.Data.Object, &obj); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Malformed charge object")
+			return
+		}
+		if strings.ToLower(obj.Currency) != "usd" || strings.TrimSpace(obj.PaymentIntent) == "" || obj.AmountRefunded < 0 {
+			writeJSON(w, http.StatusOK, map[string]any{"received": true, "ignored": true})
+			return
+		}
+		if _, err := ss.ApplyStripeRefund(r.Context(), event.ID, obj.PaymentIntent, obj.AmountRefunded*10_000, now); err != nil {
+			if errors.Is(err, billing.ErrStripePaymentNotFound) {
+				s.cfg.Logger.Warn().Str("event_id", event.ID).Str("payment_intent_id", obj.PaymentIntent).Msg("stripe refund arrived before payment credit; requesting retry")
+				writeError(w, http.StatusServiceUnavailable, "service_unavailable", "stripe_unavailable", "Referenced payment not yet recorded; retry shortly")
+				return
+			}
+			s.cfg.Logger.Warn().Err(err).Str("event_id", event.ID).Str("payment_intent_id", obj.PaymentIntent).Msg("stripe refund apply failed")
+			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "stripe_unavailable", "Could not apply refund")
+			return
+		}
+		s.cfg.Logger.Info().Str("event_id", event.ID).Str("payment_intent_id", obj.PaymentIntent).Int64("amount_refunded_cents", obj.AmountRefunded).Msg("stripe refund processed")
+		writeJSON(w, http.StatusOK, map[string]any{"received": true})
+
+	case "charge.dispute.created":
+		var obj struct {
+			ID            string `json:"id"`
+			PaymentIntent string `json:"payment_intent"`
+			Currency      string `json:"currency"`
+			Amount        int64  `json:"amount"`
+		}
+		if err := json.Unmarshal(event.Data.Object, &obj); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Malformed dispute object")
+			return
+		}
+		if strings.ToLower(obj.Currency) != "usd" || strings.TrimSpace(obj.ID) == "" || strings.TrimSpace(obj.PaymentIntent) == "" || obj.Amount <= 0 {
+			writeJSON(w, http.StatusOK, map[string]any{"received": true, "ignored": true})
+			return
+		}
+		if _, err := ss.ApplyStripeDisputeCreated(r.Context(), event.ID, obj.ID, obj.PaymentIntent, obj.Amount*10_000, now); err != nil {
+			if errors.Is(err, billing.ErrStripePaymentNotFound) {
+				s.cfg.Logger.Warn().Str("event_id", event.ID).Str("dispute_id", obj.ID).Str("payment_intent_id", obj.PaymentIntent).Msg("stripe dispute arrived before payment credit; requesting retry")
+				writeError(w, http.StatusServiceUnavailable, "service_unavailable", "stripe_unavailable", "Referenced payment not yet recorded; retry shortly")
+				return
+			}
+			s.cfg.Logger.Warn().Err(err).Str("event_id", event.ID).Str("dispute_id", obj.ID).Msg("stripe dispute create failed")
+			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "stripe_unavailable", "Could not record dispute")
+			return
+		}
+		s.cfg.Logger.Warn().Str("event_id", event.ID).Str("dispute_id", obj.ID).Str("payment_intent_id", obj.PaymentIntent).Msg("stripe dispute created; account frozen")
+		writeJSON(w, http.StatusOK, map[string]any{"received": true})
+
+	case "charge.dispute.closed":
+		var obj struct {
+			ID     string `json:"id"`
+			Status string `json:"status"`
+		}
+		if err := json.Unmarshal(event.Data.Object, &obj); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Malformed dispute closed object")
+			return
+		}
+		if strings.TrimSpace(obj.ID) == "" {
+			writeJSON(w, http.StatusOK, map[string]any{"received": true, "ignored": true})
+			return
+		}
+		if _, err := ss.ApplyStripeDisputeClosed(r.Context(), event.ID, obj.ID, obj.Status, now); err != nil {
+			if errors.Is(err, billing.ErrStripeDisputeNotFound) {
+				s.cfg.Logger.Warn().Str("event_id", event.ID).Str("dispute_id", obj.ID).Msg("stripe dispute.closed arrived before dispute.created; requesting retry")
+				writeError(w, http.StatusServiceUnavailable, "service_unavailable", "stripe_unavailable", "Referenced dispute not yet recorded; retry shortly")
+				return
+			}
+			s.cfg.Logger.Warn().Err(err).Str("event_id", event.ID).Str("dispute_id", obj.ID).Msg("stripe dispute close failed")
+			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "stripe_unavailable", "Could not close dispute")
+			return
+		}
+		s.cfg.Logger.Info().Str("event_id", event.ID).Str("dispute_id", obj.ID).Str("status", obj.Status).Msg("stripe dispute closed")
+		writeJSON(w, http.StatusOK, map[string]any{"received": true})
+
+	default:
+		writeJSON(w, http.StatusOK, map[string]any{"received": true, "ignored": true})
+	}
+}
+
+func formatAutoRechargeResponse(st billing.AutoRechargeSettings) map[string]any {
+	return map[string]any{
+		"enabled":              st.Enabled,
+		"trigger_usd":          formatUSDC(st.TriggerCredits),
+		"recharge_usd":         formatUSDC(st.RechargeCredits),
+		"monthly_cap_usd":      formatUSDC(st.MonthlyCapCredits),
+		"monthly_spent_usd":    formatUSDC(st.MonthlyRechargedCredits),
+		"monthly_period":       st.MonthlyPeriodYM,
+		"has_payment_method":   st.HasPaymentMethod,
+		"card_brand":           st.CardBrand,
+		"card_last4":           st.CardLast4,
+		"circuit_open":         st.CircuitOpen,
+		"consecutive_failures": st.ConsecutiveFailures,
+		"last_error_code":      st.LastErrorCode,
+		"cooldown_until":       st.CooldownUntilUTC,
+		"last_recharged_at":    st.LastRechargedAtUTC,
+		"dispute_frozen":       st.DisputeFrozen,
+		"clawback_owed_usd":    formatUSDC(st.ClawbackOwedCredits),
+	}
+}
+
+func (s *Service) getAutoRecharge(w http.ResponseWriter, r *http.Request, accountID string) {
+	ss, ok := s.store.(StripeStore)
+	if !ok || !s.stripeOpen() {
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "stripe_unavailable", "Auto-recharge is not enabled")
+		return
+	}
+	st, err := ss.GetAutoRechargeSettings(r.Context(), accountID, s.now().UTC())
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "stripe_unavailable", "Could not read auto-recharge settings")
+		return
+	}
+	writeJSON(w, http.StatusOK, formatAutoRechargeResponse(st))
+}
+
+func (s *Service) patchAutoRecharge(w http.ResponseWriter, r *http.Request, accountID string) {
+	ss, ok := s.store.(StripeStore)
+	if !ok || !s.stripeOpen() {
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "stripe_unavailable", "Auto-recharge is not enabled")
+		return
+	}
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 4<<10+1))
+	if err != nil || len(raw) > 4<<10 {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Invalid request body")
+		return
+	}
+	var req struct {
+		Enabled       *bool    `json:"enabled"`
+		TriggerUSD    *float64 `json:"trigger_usd"`
+		RechargeUSD   *float64 `json:"recharge_usd"`
+		MonthlyCapUSD *float64 `json:"monthly_cap_usd"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Body must contain enabled, trigger_usd, recharge_usd, and/or monthly_cap_usd")
+		return
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Request body must contain a single JSON object")
+		return
+	}
+	var patch billing.AutoRechargePatch
+	patch.Enabled = req.Enabled
+	if req.TriggerUSD != nil {
+		_, cr, ok := parseWholeCentUSDToCredits(*req.TriggerUSD)
+		if !ok {
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_auto_recharge", "trigger_usd must be a positive whole-cent USD amount")
+			return
+		}
+		patch.TriggerCredits = &cr
+	}
+	if req.RechargeUSD != nil {
+		_, cr, ok := parseWholeCentUSDToCredits(*req.RechargeUSD)
+		if !ok {
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_auto_recharge", "recharge_usd must be a positive whole-cent USD amount")
+			return
+		}
+		patch.RechargeCredits = &cr
+	}
+	if req.MonthlyCapUSD != nil {
+		_, cr, ok := parseWholeCentUSDToCredits(*req.MonthlyCapUSD)
+		if !ok {
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_auto_recharge", "monthly_cap_usd must be a positive whole-cent USD amount")
+			return
+		}
+		patch.MonthlyCapCredits = &cr
+	}
+
+	st, err := ss.PatchAutoRechargeSettings(r.Context(), accountID, patch, s.stripeAutoRechargeLimits(), s.now().UTC())
+	switch {
+	case err == nil:
+		writeJSON(w, http.StatusOK, formatAutoRechargeResponse(st))
+	case errors.Is(err, billing.ErrStripeInvalidAutoRecharge):
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_auto_recharge", "Auto-recharge bounds are invalid")
+	case errors.Is(err, billing.ErrStripeNoPaymentMethod):
+		writeError(w, http.StatusConflict, "invalid_request_error", "no_payment_method", "Complete a card top-up with save_payment_method=true before enabling auto-recharge")
+	case errors.Is(err, billing.ErrStripeAccountFrozen):
+		writeError(w, http.StatusForbidden, "permission_error", "stripe_account_frozen", "Auto-recharge is unavailable while a dispute or clawback balance is open")
+	default:
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "stripe_unavailable", "Could not update auto-recharge settings")
+	}
+}
+
+func (s *Service) reconcileAutoRecharges(ctx context.Context, ss StripeStore) {
+	if !s.stripeOpen() {
+		return
+	}
+	deadline := s.now().Add(stripeAutoRechargeTickCap)
+	claimed, err := ss.ClaimDueAutoRecharges(ctx, s.now().UTC(), stripeAutoRechargeBatchSize, stripeAutoRechargeLeaseTTL)
+	if err != nil {
+		if ctx.Err() == nil {
+			s.cfg.Logger.Warn().Err(err).Msg("stripe auto-recharge claim failed")
+		}
+		return
+	}
+	for _, item := range claimed {
+		if ctx.Err() != nil || s.now().After(deadline) {
+			break
+		}
+		amountCents := item.RechargeCredits / 10_000
+		if amountCents <= 0 {
+			_ = ss.CompleteAutoRechargeAttempt(ctx, item.AccountID, item.AttemptID, false, true, true, "invalid_amount", 0, s.now().UTC())
+			continue
+		}
+		pi, apiErr, callErr := s.stripeClient.CreateOffSessionPaymentIntent(ctx, stripeOffSessionPIReq{
+			AccountID:       item.AccountID,
+			AttemptID:       item.AttemptID,
+			CustomerID:      item.StripeCustomerID,
+			PaymentMethodID: item.PaymentMethodID,
+			AmountCents:     amountCents,
+			Credits:         item.RechargeCredits,
+		})
+		if callErr != nil {
+			hard := isHardStripeDecline(apiErr)
+			// Only advance recharge_seq if Stripe explicitly rejected the request
+			// (apiErr != nil && 4xx); on transport/5xx ambiguity, keep the same
+			// recharge_seq so retry reuses the exact same Stripe Idempotency-Key.
+			advanceSeq := apiErr != nil && apiErr.HTTPStatus >= 400 && apiErr.HTTPStatus < 500
+			errCode := "stripe_error"
+			if apiErr != nil {
+				if apiErr.DeclineCode != "" {
+					errCode = apiErr.DeclineCode
+				} else if apiErr.Code != "" {
+					errCode = apiErr.Code
+				}
+			}
+			s.cfg.Logger.Warn().Str("account_id", item.AccountID).Str("attempt_id", item.AttemptID).Bool("hard_decline", hard).Str("error_code", errCode).Msg("stripe auto-recharge failed")
+			_ = ss.CompleteAutoRechargeAttempt(ctx, item.AccountID, item.AttemptID, false, hard, advanceSeq, errCode, 0, s.now().UTC())
+			continue
+		}
+		if pi.Status != "succeeded" {
+			hard := pi.Status == "requires_action" || pi.Status == "requires_payment_method"
+			_ = ss.CompleteAutoRechargeAttempt(ctx, item.AccountID, item.AttemptID, false, hard, hard, "pi_"+pi.Status, 0, s.now().UTC())
+			continue
+		}
+		credited := pi.AmountReceived * 10_000
+		if credited <= 0 {
+			credited = item.RechargeCredits
+		}
+		if _, cErr := ss.CreditStripeDeposit(ctx, billing.StripeDepositInput{
+			EventID:          "pi_sync:" + pi.ID,
+			EventType:        "payment_intent.succeeded",
+			PaymentIntentID:  pi.ID,
+			AccountID:        item.AccountID,
+			StripeCustomerID: item.StripeCustomerID,
+			Source:           "auto_recharge",
+			AmountCredits:    credited,
+		}, s.now().UTC()); cErr != nil {
+			s.cfg.Logger.Warn().Err(cErr).Str("account_id", item.AccountID).Str("payment_intent_id", pi.ID).Msg("stripe auto-recharge sync credit failed; keeping attempt sequence for reconciliation")
+			_ = ss.CompleteAutoRechargeAttempt(ctx, item.AccountID, item.AttemptID, false, false, false, "credit_reconcile_pending", 0, s.now().UTC())
+			continue
+		}
+		_ = ss.CompleteAutoRechargeAttempt(ctx, item.AccountID, item.AttemptID, true, false, true, "", credited, s.now().UTC())
+		s.cfg.Logger.Info().Str("account_id", item.AccountID).Str("payment_intent_id", pi.ID).Int64("credits", credited).Msg("stripe auto-recharge succeeded")
+	}
+}

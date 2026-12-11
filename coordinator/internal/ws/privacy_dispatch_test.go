@@ -19,7 +19,7 @@ func TestRelayBlindRejectionCodeKeepsPrivacyEvidenceOnPrivacyDispatch(t *testing
 			t.Fatalf("%s dropped for a privacy dispatch", code)
 		}
 	}
-	if !relayBlindRejectionCode("relay_blind_ciphertext_invalid", false) || !relayBlindRejectionCode("unsupported_sampling_penalty", true) {
+	if !relayBlindRejectionCode("relay_blind_ciphertext_invalid", false) || !relayBlindRejectionCode("unsupported_sampling_penalty", true) || !relayBlindRejectionCode("unsupported_sampling_parameter", false) {
 		t.Fatal("relay-blind rejection codes changed")
 	}
 	if relayBlindRejectionCode("relay_blind_committed_failed", true) {

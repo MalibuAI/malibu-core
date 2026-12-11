@@ -50,12 +50,40 @@ func requiredProbedParams(req chatRequest) []string {
 					add(pool.ProbedParamLogprobs)
 				}
 			}
+			if rawBias, ok := fields["logit_bias"]; ok {
+				var bias map[string]json.RawMessage
+				if err := json.Unmarshal(rawBias, &bias); err == nil && len(bias) > 0 {
+					add(pool.ProbedParamLogitBias)
+				}
+			}
+			for _, param := range []string{pool.ProbedParamTopLogprobs, pool.ProbedParamMinP} {
+				if rawValue, ok := fields[param]; ok {
+					var value float64
+					if err := json.Unmarshal(rawValue, &value); err == nil && value != 0 {
+						add(param)
+					}
+				}
+			}
 		}
 	}
 	return required
 }
 
-func unsupportedProbedCapabilityRouteError() *routeError {
+// unsupportedProbedCapabilityRouteError explains a capability refusal. A
+// sampling control no matching runtime applies gets SPEC-006 §5.4's
+// unsupported_sampling_parameter with param, so the buyer can drop it.
+func unsupportedProbedCapabilityRouteError(req chatRequest) *routeError {
+	for _, param := range requiredProbedParams(req) {
+		switch param {
+		case pool.ProbedParamLogitBias, pool.ProbedParamTopLogprobs, pool.ProbedParamMinP:
+			return &routeError{
+				status:  http.StatusBadRequest,
+				code:    "unsupported_sampling_parameter",
+				message: param + " is not supported by any provider serving this model; omit it",
+				param:   param,
+			}
+		}
+	}
 	return &routeError{
 		status:  http.StatusBadRequest,
 		code:    "unsupported_probed_capability",

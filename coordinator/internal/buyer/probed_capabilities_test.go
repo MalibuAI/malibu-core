@@ -119,3 +119,46 @@ func TestReasoningEffortRoutesToProviderWithoutReasoningCapability(t *testing.T)
 		t.Fatalf("filtered = %+v, rejected = %v; want the GLM provider to stay routable", filtered, rejected)
 	}
 }
+
+func TestSamplingControlsRouteOnlyToRuntimesThatApplyThem(t *testing.T) {
+	active := chatRequest{
+		Model: "model-a",
+		raw:   json.RawMessage(`{"model":"model-a","logit_bias":{"42":-100},"top_logprobs":3,"min_p":0.05}`),
+	}
+	want := []string{pool.ProbedParamLogitBias, pool.ProbedParamTopLogprobs, pool.ProbedParamMinP}
+	if got := requiredProbedParams(active); !reflect.DeepEqual(got, want) {
+		t.Fatalf("requiredProbedParams = %v, want %v", got, want)
+	}
+	neutral := chatRequest{
+		Model: "model-a",
+		raw:   json.RawMessage(`{"model":"model-a","logit_bias":{},"top_logprobs":0,"min_p":0,"logprobs":false}`),
+	}
+	if got := requiredProbedParams(neutral); len(got) != 0 {
+		t.Fatalf("neutral controls required %v", got)
+	}
+
+	native := pool.Provider{
+		ProviderID:                 "native",
+		ModelID:                    "model-a",
+		ProbedCapabilitiesReported: true,
+		ProbedCapabilities:         []pool.ProbedCapability{{ModelID: "model-a", Params: []string{pool.ProbedParamTools}}},
+	}
+	minP := chatRequest{Model: "model-a", raw: json.RawMessage(`{"model":"model-a","min_p":0.05}`)}
+	if _, rejected := filterProbedCapabilityCandidatesForModel([]pool.Provider{native}, minP, nil); !rejected {
+		t.Fatal("a native provider that does not apply min_p was routed")
+	}
+	routeErr := unsupportedProbedCapabilityRouteError(minP)
+	if routeErr.status != 400 || routeErr.code != "unsupported_sampling_parameter" || routeErr.param != pool.ProbedParamMinP {
+		t.Fatalf("route error = %+v", routeErr)
+	}
+
+	byom := pool.Provider{ProviderID: "byom", ModelID: "model-a"} // never reported: legacy, may apply it
+	if kept, rejected := filterProbedCapabilityCandidatesForModel([]pool.Provider{native, byom}, minP, nil); rejected || len(kept) != 1 || kept[0].ProviderID != "byom" {
+		t.Fatalf("kept=%v rejected=%v, want only the byom provider", kept, rejected)
+	}
+
+	logprobsOnly := chatRequest{Model: "model-a", raw: json.RawMessage(`{"model":"model-a","logprobs":true}`)}
+	if routeErr := unsupportedProbedCapabilityRouteError(logprobsOnly); routeErr.code != "unsupported_probed_capability" {
+		t.Fatalf("logprobs refusal code = %q", routeErr.code)
+	}
+}

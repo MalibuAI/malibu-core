@@ -99,7 +99,7 @@ jobs:
         id: release_toolchain
         shell: bash
         # Go-only runtime release: no Swift is compiled here, and the sealed
-        # OpenSSL bottle pins this job to macos-15-intel, so it records the
+        # OpenSSL installer pins this job to macos-15-intel, so it records the
         # reviewed signer toolchain (Xcode 16.4), not the Swift 6.3 build one.
         run: |
           set -euo pipefail
@@ -113,6 +113,8 @@ jobs:
         shell: bash
         env:
           HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_UPGRADE: "1"
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
         run: |
           set -euo pipefail
           sealed_bin="$(

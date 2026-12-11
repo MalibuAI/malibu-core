@@ -136,7 +136,10 @@ func (s *Server) videoModels() []config.RouterBackendVideoModelConfig {
 }
 
 func (s *Server) matchVideoModel(model string) (config.RouterBackendVideoModelConfig, bool) {
-	want := strings.ToLower(strings.TrimSpace(model))
+	if config.IsPoolModelID(model) {
+		return config.RouterBackendVideoModelConfig{}, false
+	}
+	want := config.StripMalibuModelPrefix(model)
 	if want == "" {
 		return config.RouterBackendVideoModelConfig{}, false
 	}

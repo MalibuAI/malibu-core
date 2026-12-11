@@ -29,11 +29,17 @@ func PublicModelIDFor(model string) string {
 	return catalogKeyToPublicID[norm]
 }
 
+// StripMalibuModelPrefix trims whitespace, lowercases, and strips at most one
+// leading "malibu/" provider prefix from model.
+func StripMalibuModelPrefix(model string) string {
+	return strings.TrimPrefix(strings.ToLower(strings.TrimSpace(model)), "malibu/")
+}
+
 // publicModelIDKey is the exact spelling a public model ID (#117) is matched
 // on: lowercased, trimmed, and without one leading "malibu/". No namespace or
 // suffix normalization applies, so no other spelling changes resolution.
 func publicModelIDKey(model string) string {
-	return strings.TrimPrefix(strings.ToLower(strings.TrimSpace(model)), "malibu/")
+	return StripMalibuModelPrefix(model)
 }
 
 // NormalizeModelKeyWithoutPublicIDs is NormalizeModelKey without the

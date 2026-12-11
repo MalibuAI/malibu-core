@@ -1612,7 +1612,7 @@ func (s *Server) forwardStreamingChat(w http.ResponseWriter, r *http.Request, re
 	// context grant when already known. Without it, this prompt cannot bound a
 	// different row's prefill: use the bounded fallback, without a new RPC.
 	s.mu.RLock()
-	contextTokens := int64(s.poolz.body.ServingMaxContextTokens[model])
+	contextTokens := int64(servingMaxContextTokensForModel(s.poolz.body.ServingMaxContextTokens, model))
 	s.mu.RUnlock()
 	if contextTokens > 0 {
 		contextTokens = max(contextTokens, promptEstimate)
@@ -2553,18 +2553,45 @@ func adaptiveDecodeIdleTimeout(model string, cfg config.Config, contextTokens in
 	return base
 }
 
-func expectedDecodeTokensPerSecond(model string) (float64, bool) {
-	name := strings.ToLower(model)
-	switch {
-	case strings.Contains(name, "70b"), strings.Contains(name, "72b"):
-		return 0.17, true
-	case strings.Contains(name, "30b"), strings.Contains(name, "32b"):
-		return 0.25, true
-	case strings.Contains(name, "20b"), strings.Contains(name, "22b"), strings.Contains(name, "24b"):
-		return 0.5, true
-	default:
-		return 0, false
+func servingMaxContextTokensForModel(serving map[string]int, model string) int {
+	if len(serving) == 0 || strings.TrimSpace(model) == "" {
+		return 0
 	}
+	if ctx, ok := serving[model]; ok {
+		return ctx
+	}
+	if config.IsPoolModelID(model) {
+		return 0
+	}
+	want := config.NormalizeModelKey(model)
+	if want == "" {
+		return 0
+	}
+	best := 0
+	for id, ctx := range serving {
+		if !config.IsPoolModelID(id) && config.NormalizeModelKey(id) == want && ctx > best {
+			best = ctx
+		}
+	}
+	return best
+}
+
+func expectedDecodeTokensPerSecond(model string) (float64, bool) {
+	candidates := []string{strings.ToLower(model)}
+	if norm := config.NormalizeModelKey(model); norm != "" && norm != candidates[0] {
+		candidates = append(candidates, norm)
+	}
+	for _, name := range candidates {
+		switch {
+		case strings.Contains(name, "70b"), strings.Contains(name, "72b"):
+			return 0.17, true
+		case strings.Contains(name, "30b"), strings.Contains(name, "32b"):
+			return 0.25, true
+		case strings.Contains(name, "20b"), strings.Contains(name, "22b"), strings.Contains(name, "24b"):
+			return 0.5, true
+		}
+	}
+	return 0, false
 }
 
 // readStreamingLineWithIdleTimeout reads one SSE line, giving up at deadline.

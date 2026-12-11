@@ -122,6 +122,8 @@ type Server struct {
 	createdAt          int64
 	routedMu           sync.Mutex
 	routedInFlight     map[string]struct{}
+	imageJobs          imageJobLimiter
+	imageDrain         imageDrainState
 	prepaidZeroProbeMu sync.Mutex
 	prepaidZeroProbe   map[string]time.Time
 	rateCardDerivedMu  sync.Mutex
@@ -353,6 +355,10 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("/v1/swarm/batch/completions", s.withCORS(http.MethodPost, http.HandlerFunc(s.handleSwarmBatchCompletions)))
 	mux.Handle("/v1/swarms/", s.withCORS(http.MethodGet, http.HandlerFunc(s.handleSwarmUsage)))
 	mux.Handle("/v1/chat/completions", s.withCORSWithCredentials(http.MethodPost, http.HandlerFunc(s.handleChatCompletions)))
+	// SPEC-006 §5.12 routed image generation, billed per image (SPEC-005 §2.1e).
+	mux.Handle("/v1/images/generations", s.withCORS(http.MethodPost, http.HandlerFunc(s.handleImageGenerations)))
+	mux.Handle("/v1/images/edits", s.withCORS(http.MethodPost, http.HandlerFunc(s.handleImageEdits)))
+	mux.Handle("/v1/media/charges", s.withCORS(http.MethodGet, http.HandlerFunc(s.handleMediaCharges)))
 	mux.Handle("/v1/receipts/", s.withCORS(http.MethodGet, http.HandlerFunc(s.handleBuyerReceipt)))
 	mux.HandleFunc("/v1/creator/", s.handleCreatorProxy)
 	// SPEC-050-R011 MALIBU stake allowance account surface.
@@ -2374,9 +2380,14 @@ var gatewayRetryableByCode = map[string]bool{
 	"capacity_signup_closed":     true,
 	"routed_billing_unavailable": true,
 	"routed_backend_unavailable": true,
-	"routed_backend_busy":        true,
-	"ehbp_keys_unavailable":      true,
-	"ehbp_key_mismatch":          true,
+	// SPEC-006 §5.12 image generation: billing or the image provider was
+	// briefly unavailable; the job was refunded and may be retried.
+	"media_billing_unavailable": true,
+	"image_upstream_error":      true,
+	"image_upstream_timeout":    true,
+	"routed_backend_busy":       true,
+	"ehbp_keys_unavailable":     true,
+	"ehbp_key_mismatch":         true,
 	// Same class as ehbp_keys_unavailable: the TEE attestation route is
 	// unconfigured or its upstream is unusable for now.
 	"ehbp_attestation_unavailable": true,
@@ -2391,6 +2402,12 @@ var gatewayRetryableByCode = map[string]bool{
 // code must be explicitly triaged into one set or the other rather than
 // silently defaulting to false.
 var gatewayPermanentCodes = map[string]bool{
+	// SPEC-006 §5.12 image generation refusals that a retry cannot change.
+	"image_model_not_found": true, "image_edits_unsupported": true, "image_url_delivery_unsupported": true,
+	"image_request_rejected": true, "media_model_unpriced": true, "media_billing_unsupported": true,
+	// The charge state of a completed image job is unknown: retrying could
+	// pay twice, so the caller must check /v1/media/charges first.
+	"media_charge_unconfirmed": true,
 	// #2362: the daily token quota refills only at X-RateLimit-Reset (the
 	// next UTC day), so an automatic retry cannot succeed now. Agrees with
 	// the coordinator's table.

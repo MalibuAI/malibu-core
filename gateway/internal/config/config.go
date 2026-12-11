@@ -69,6 +69,11 @@ type RouterBackendConfig struct {
 	SnapshotPollSeconds      int                          `yaml:"snapshot_poll_s,omitempty" json:"snapshot_poll_s,omitempty"`
 	Discovery                RouterBackendDiscoveryConfig `yaml:"discovery,omitempty" json:"discovery,omitempty"`
 	Models                   []RouterBackendModelConfig   `yaml:"models" json:"models"`
+	// ImageModels are routed image-generation models (SPEC-006 §5.12).
+	ImageModels []RouterBackendImageModelConfig `yaml:"image_models,omitempty" json:"image_models,omitempty"`
+	// ImageMaxConcurrency caps image jobs in flight per gateway instance,
+	// separately from chat streams (default 4; each job may hold tens of MiB).
+	ImageMaxConcurrency int `yaml:"image_max_concurrency,omitempty" json:"image_max_concurrency,omitempty"`
 }
 
 type RouterBackendDiscoveryConfig struct {
@@ -1505,8 +1510,11 @@ func validateRouterBackendConfig(rb RouterBackendConfig, keyHashSecret string) e
 			}
 		}
 	}
-	if len(rb.Models) == 0 && strings.TrimSpace(rb.SnapshotPath) == "" && !rb.Discovery.Enabled {
+	if len(rb.Models) == 0 && len(rb.ImageModels) == 0 && strings.TrimSpace(rb.SnapshotPath) == "" && !rb.Discovery.Enabled {
 		return fmt.Errorf("router_backend.models must contain at least one model when router_backend.enabled is true")
+	}
+	if err := ValidateRouterBackendImageModels(rb); err != nil {
+		return err
 	}
 	return ValidateRouterBackendModels(rb, rb.Models)
 }

@@ -1008,39 +1008,48 @@ func (s *Server) closeRoutedBilling(ctx context.Context, req routedBillingCloseR
 	return s.callRoutedBillingJSON(ctx, routedBillingClosePath, req, nil)
 }
 
-func (s *Server) callRoutedBillingJSON(ctx context.Context, path string, payload any, out any) *routedBillingHTTPError {
+// coordinatorBillingCall is one service-token call to a coordinator billing
+// lane (routed §2.1d, media §2.1e). transportFailed is set when no usable
+// HTTP answer came back (unreachable, unencodable, unreadable).
+type coordinatorBillingCall struct {
+	status          int
+	body            []byte
+	transportFailed bool
+}
+
+// doCoordinatorBillingJSON sends payload (nil for GET) to the coordinator
+// buyer listener with the gateway service token, without redirects, and
+// reads at most maxBody bytes of the answer.
+func (s *Server) doCoordinatorBillingJSON(ctx context.Context, method, path string, payload any, timeout time.Duration, maxBody int64) coordinatorBillingCall {
 	base := strings.TrimRight(s.coordinatorBuyerURL(), "/")
 	if base == "" {
-		return &routedBillingHTTPError{
-			Status: http.StatusServiceUnavailable, Type: "server_error", Code: "routed_billing_unavailable",
-			Message: "Coordinator routed billing unavailable",
-		}
+		return coordinatorBillingCall{transportFailed: true}
 	}
-	raw, err := json.Marshal(payload)
-	if err != nil {
-		return &routedBillingHTTPError{
-			Status: http.StatusInternalServerError, Type: "server_error", Code: "internal_error",
-			Message: "Could not encode routed billing request",
+	var body io.Reader
+	if payload != nil {
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			return coordinatorBillingCall{transportFailed: true}
 		}
+		body = bytes.NewReader(raw)
 	}
-	reqCtx, cancel := context.WithTimeout(ctx, routedBillingTimeout)
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, strings.TrimRight(s.coordinatorBuyerURL(), "/")+path, bytes.NewReader(raw))
+	req, err := http.NewRequestWithContext(reqCtx, method, base+path, body)
 	if err != nil {
-		return &routedBillingHTTPError{
-			Status: http.StatusServiceUnavailable, Type: "server_error", Code: "routed_billing_unavailable",
-			Message: "Coordinator routed billing unavailable",
-		}
+		return coordinatorBillingCall{transportFailed: true}
 	}
 	req.Header.Set("Authorization", "Bearer "+s.cfg.Coordinator.UpstreamCoordinatorBearer())
-	req.Header.Set("Content-Type", "application/json")
+	if payload != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	client := http.DefaultClient
-	if s.routerBackend != nil && s.routerBackend.billingClient != nil {
+	if s.routerBackend != nil && s.routerBackend.billingClient != nil && timeout <= routedBillingTimeout {
 		client = s.routerBackend.billingClient
 	} else {
 		client = &http.Client{
 			Transport: s.coordinatorBillingTransport,
-			Timeout:   routedBillingTimeout,
+			Timeout:   timeout,
 			CheckRedirect: func(*http.Request, []*http.Request) error {
 				return http.ErrUseLastResponse
 			},
@@ -1048,16 +1057,41 @@ func (s *Server) callRoutedBillingJSON(ctx context.Context, path string, payload
 	}
 	resp, err := client.Do(req)
 	if err != nil {
+		return coordinatorBillingCall{transportFailed: true}
+	}
+	defer resp.Body.Close()
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxBody))
+	if err != nil {
+		return coordinatorBillingCall{transportFailed: true}
+	}
+	return coordinatorBillingCall{status: resp.StatusCode, body: respBody}
+}
+
+// buyerBalanceRefusal maps the coordinator's shared balance refusals (every
+// gateway-metered lane) to the buyer answer; what names the job in the
+// allowance message.
+func buyerBalanceRefusal(code, what string) (int, string, string, string) {
+	switch code {
+	case "insufficient_balance":
+		return http.StatusPaymentRequired, "insufficient_balance", "insufficient_balance", "Insufficient balance. " + malibuPlansOffer + "."
+	case "key_budget_exceeded":
+		return http.StatusPaymentRequired, "insufficient_quota", "key_budget_exceeded", keyBudgetExceededMessage
+	default:
+		return http.StatusTooManyRequests, "insufficient_quota", "allowance_exhausted", "Daily stake allowance exhausted for " + what
+	}
+}
+
+func (s *Server) callRoutedBillingJSON(ctx context.Context, path string, payload any, out any) *routedBillingHTTPError {
+	call := s.doCoordinatorBillingJSON(ctx, http.MethodPost, path, payload, routedBillingTimeout, 64<<10)
+	if call.transportFailed || call.status >= 500 {
 		return &routedBillingHTTPError{
 			Status: http.StatusServiceUnavailable, Type: "server_error", Code: "routed_billing_unavailable",
 			Message: "Coordinator routed billing unavailable",
 		}
 	}
-	defer resp.Body.Close()
-	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+	if call.status >= 200 && call.status < 300 {
 		if out != nil {
-			if err := json.Unmarshal(respBody, out); err != nil {
+			if err := json.Unmarshal(call.body, out); err != nil {
 				return &routedBillingHTTPError{
 					Status: http.StatusServiceUnavailable, Type: "server_error", Code: "routed_billing_unavailable",
 					Message: "Coordinator routed billing response invalid",
@@ -1066,16 +1100,10 @@ func (s *Server) callRoutedBillingJSON(ctx context.Context, path string, payload
 		}
 		return nil
 	}
-	if resp.StatusCode == http.StatusNotFound && path == routedBillingAdmitPath {
+	if call.status == http.StatusNotFound && path == routedBillingAdmitPath {
 		return &routedBillingHTTPError{
 			Status: http.StatusServiceUnavailable, Type: "server_error", Code: "routed_billing_unavailable",
 			Message: "Coordinator routed billing endpoint unavailable",
-		}
-	}
-	if resp.StatusCode >= 500 {
-		return &routedBillingHTTPError{
-			Status: http.StatusServiceUnavailable, Type: "server_error", Code: "routed_billing_unavailable",
-			Message: "Coordinator routed billing unavailable",
 		}
 	}
 	var env struct {
@@ -1085,16 +1113,13 @@ func (s *Server) callRoutedBillingJSON(ctx context.Context, path string, payload
 			Message string `json:"message"`
 		} `json:"error"`
 	}
-	_ = json.Unmarshal(respBody, &env)
+	_ = json.Unmarshal(call.body, &env)
 	switch env.Error.Code {
 	case "routed_model_unpriced":
 		return &routedBillingHTTPError{Status: http.StatusBadRequest, Type: "invalid_request_error", Code: "routed_model_unpriced", Message: "Routed model has no active pricing"}
-	case "insufficient_balance":
-		return &routedBillingHTTPError{Status: http.StatusPaymentRequired, Type: "insufficient_balance", Code: "insufficient_balance", Message: "Insufficient balance. " + malibuPlansOffer + "."}
-	case "key_budget_exceeded":
-		return &routedBillingHTTPError{Status: http.StatusPaymentRequired, Type: "insufficient_quota", Code: "key_budget_exceeded", Message: keyBudgetExceededMessage}
-	case "allowance_exhausted":
-		return &routedBillingHTTPError{Status: http.StatusTooManyRequests, Type: "insufficient_quota", Code: "allowance_exhausted", Message: "Daily stake allowance exhausted for routed request"}
+	case "insufficient_balance", "key_budget_exceeded", "allowance_exhausted":
+		st, typ, code, msg := buyerBalanceRefusal(env.Error.Code, "routed request")
+		return &routedBillingHTTPError{Status: st, Type: typ, Code: code, Message: msg}
 	case "routed_model_billing_unsupported":
 		return &routedBillingHTTPError{Status: http.StatusForbidden, Type: "permission_error", Code: "routed_model_billing_unsupported", Message: "Account billing mode is unsupported on routed models"}
 	case "routed_hold_conflict":
@@ -1109,7 +1134,7 @@ func (s *Server) callRoutedBillingJSON(ctx context.Context, path string, payload
 			}
 		}
 		return &routedBillingHTTPError{
-			Status: resp.StatusCode, Type: env.Error.Type, Code: env.Error.Code, Message: env.Error.Message,
+			Status: call.status, Type: env.Error.Type, Code: env.Error.Code, Message: env.Error.Message,
 		}
 	}
 }
@@ -2032,6 +2057,38 @@ func (s *Server) tryRoutedSpilloverChat(
 	return s.dispatchRoutedChat(w, r, modelCfg, subject, rawBody, chat, demand, true, claimLocalReservation, onCommit)
 }
 
+// routedLaneRefusal is a SPEC-006-R030 fail-closed refusal for a request
+// that may not reach a plaintext routed upstream.
+type routedLaneRefusal struct {
+	status         int
+	typ, code, msg string
+}
+
+// routedLaneRefusalFor is the one owner of the SPEC-006-R030 gates shared by
+// every plaintext routed lane (chat, and images under SPEC-006-R032): only
+// the pool privacy mode, no hosted swarm, no trusted pool or engine
+// selectors, and no wholesale account. privacyRequired adds the account's
+// privacy_required policy and the privacy-class header for lanes that have
+// not already resolved them (chat resolves both before it gets here).
+func (s *Server) routedLaneRefusalFor(r *http.Request, accountID, requestedPrivacy string, privacyRequired bool) *routedLaneRefusal {
+	if requestedPrivacy != privacyModePool || privacyRequired {
+		return &routedLaneRefusal{http.StatusBadRequest, "invalid_request_error", privacyModeUnsatisfied, "Routed models do not support privacy-class mode"}
+	}
+	if strings.TrimSpace(r.Header.Get(swarmIDHeader)) != "" ||
+		isHostedSwarmSeat(r.Context()) {
+		return &routedLaneRefusal{http.StatusBadRequest, "invalid_request_error", "routed_model_endpoint_unsupported", "Routed models do not support hosted swarm endpoints"}
+	}
+	if hasNonEmptyHeaderValue(r.Header, poolSelectHeader) ||
+		hasNonEmptyHeaderValue(r.Header, engineSelectHeader) ||
+		hasNonEmptyHeaderValue(r.Header, "X-MacProvider-Engine") {
+		return &routedLaneRefusal{http.StatusForbidden, "permission_error", "routed_model_billing_unsupported", "Trusted pool and engine selectors are unsupported on routed models"}
+	}
+	if s.isWholesaleAccount(accountID) {
+		return &routedLaneRefusal{http.StatusForbidden, "permission_error", "routed_model_billing_unsupported", "Wholesale accounts are unsupported on routed models in Phase A"}
+	}
+	return nil
+}
+
 func (s *Server) handleRoutedChat(
 	w http.ResponseWriter,
 	r *http.Request,
@@ -2056,27 +2113,9 @@ func (s *Server) handleRoutedChat(
 		writeError(w, http.StatusForbidden, "permission_error", "routed_model_wallet_session_forbidden", "Wallet sessions cannot access routed models")
 		return
 	}
-	if requestedPrivacy != privacyModePool {
-		demand.markGatewayFailure(http.StatusBadRequest, privacyModeUnsatisfied)
-		writeError(w, http.StatusBadRequest, "invalid_request_error", privacyModeUnsatisfied, "Routed models do not support privacy-class mode")
-		return
-	}
-	if strings.TrimSpace(r.Header.Get(swarmIDHeader)) != "" ||
-		isHostedSwarmSeat(r.Context()) {
-		demand.markGatewayFailure(http.StatusBadRequest, "routed_model_endpoint_unsupported")
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "routed_model_endpoint_unsupported", "Routed models do not support hosted swarm endpoints")
-		return
-	}
-	if hasNonEmptyHeaderValue(r.Header, poolSelectHeader) ||
-		hasNonEmptyHeaderValue(r.Header, engineSelectHeader) ||
-		hasNonEmptyHeaderValue(r.Header, "X-MacProvider-Engine") {
-		demand.markGatewayFailure(http.StatusForbidden, "routed_model_billing_unsupported")
-		writeError(w, http.StatusForbidden, "permission_error", "routed_model_billing_unsupported", "Trusted pool and engine selectors are unsupported on routed models")
-		return
-	}
-	if s.isWholesaleAccount(subject.AccountID) {
-		demand.markGatewayFailure(http.StatusForbidden, "routed_model_billing_unsupported")
-		writeError(w, http.StatusForbidden, "permission_error", "routed_model_billing_unsupported", "Wholesale accounts are unsupported on routed models in Phase A")
+	if ref := s.routedLaneRefusalFor(r, subject.AccountID, requestedPrivacy, false); ref != nil {
+		demand.markGatewayFailure(ref.status, ref.code)
+		writeError(w, ref.status, ref.typ, ref.code, ref.msg)
 		return
 	}
 	if idemKey := strings.TrimSpace(r.Header.Get("Idempotency-Key")); idemKey != "" &&

@@ -313,3 +313,18 @@ cors:
 #   #         api_key: env:FLOP_BRIDGE_API_KEY
 #   #         upstream_id: qwen/qwen3-32b-fp8
 #   #         header_timeout_s: 150
+#   # Routed image generation (SPEC-006-R032): POST /v1/images/generations
+#   # and /v1/images/edits. Each id must match a coordinator
+#   # billing.media_rate_card key; sizes/qualities list the accepted tokens,
+#   # the first of each being the default. base_url/api_key default to the
+#   # router_backend values above. image_max_concurrency caps image jobs
+#   # in flight per gateway instance (default 4).
+#   image_max_concurrency: 4
+#   image_models:
+#   - id: example/image-model
+#     upstream_id: example-image-1
+#     sizes: [1024x1024, 1024x1536, 1536x1024]
+#     qualities: [medium, low, high]
+#     max_images: 4
+#     edits: true
+#     timeout_s: 180

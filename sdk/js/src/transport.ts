@@ -346,6 +346,10 @@ export interface MalibuOpenAIHelperOptions<TClient = unknown> extends MalibuClie
   clientOptions?: Record<string, unknown>;
 }
 
+function readEnv(name: string): string | undefined {
+  return typeof process !== "undefined" && process.env ? process.env[name] : undefined;
+}
+
 /**
  * Convenience helper that creates an OpenAI client wired to Malibu EHBP encryption.
  */
@@ -382,7 +386,7 @@ export async function createOpenAI<TClient = unknown>(
 
   return new OpenAICtor({
     ...(options.clientOptions ?? {}),
-    apiKey: options.apiKey ?? process.env.MALIBU_API_KEY ?? process.env.OPENAI_API_KEY,
+    apiKey: options.apiKey ?? readEnv("MALIBU_API_KEY") ?? readEnv("OPENAI_API_KEY"),
     baseURL,
     fetch: malibuFetch,
   });
@@ -433,7 +437,7 @@ export async function createAnthropic<TClient = unknown>(
 
   return new AnthropicCtor({
     ...(options.clientOptions ?? {}),
-    apiKey: options.apiKey ?? process.env.MALIBU_API_KEY ?? process.env.ANTHROPIC_API_KEY,
+    apiKey: options.apiKey ?? readEnv("MALIBU_API_KEY") ?? readEnv("ANTHROPIC_API_KEY"),
     baseURL,
     fetch: malibuFetch,
   });

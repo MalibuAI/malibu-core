@@ -60,8 +60,11 @@ export interface AttestationPolicy {
   /** Optional array [rtmr0, rtmr1, rtmr2, rtmr3] alternative to individual fields. */
   expectedRtmr?: readonly (string | undefined)[];
   /**
-   * When true, fail closed unless at least one hardware measurement or
-   * confinement pin (MRTD, RTMR0-3, or confinement hash) is configured and matched.
+   * When true, fail closed unless at least one Intel TDX hardware measurement
+   * pin (expectedMrtd or expectedRtmr0-3) is configured and matched.
+   * Note: expectedConfinementHash is checked against report_data[32:64] when
+   * set, but does not satisfy requireMeasurementPins on its own because
+   * report_data is guest-supplied rather than a hardware measurement register.
    */
   requireMeasurementPins?: boolean;
   /** Optional verification timestamp in ms (defaults to Date.now()). */

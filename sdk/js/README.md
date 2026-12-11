@@ -75,7 +75,7 @@ const anthropic = await createAnthropic({ apiKey: process.env.MALIBU_API_KEY });
 
 By default (`verifyAttestation: true`), the SDK fetches `/.well-known/hpke-keys` and `/v1/ehbp/attestation`, verifies the full Intel DCAP ECDSA-P256 quote signature, Intel TD Quoting Enclave (`TD_QE`) identity, PCK certificate chain to the pinned Intel SGX Root CA, TD policy (non-debug, non-migratable, Intel-signed TDX module), and constant-time `report_data` binding to `SHA256(ohttp-keys)`.
 
-To enforce strict enclave code identity pinning in addition to Intel hardware verification, pin `MRTD`, `RTMR0-3`, or `confinement_hash` and set `requireMeasurementPins: true`:
+To enforce strict enclave code identity pinning in addition to Intel hardware verification, pin hardware measurement registers (`expectedMrtd`, `expectedRtmr0-3`) and set `requireMeasurementPins: true` (you can also pin `expectedConfinementHash`):
 
 ```ts
 const fetch = createMalibuFetch({

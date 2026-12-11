@@ -583,7 +583,7 @@ cp "$root/scripts/catalog-content-release.sh" "$root/scripts/pearl_autotune_depl
    "$root/scripts/catalog-verifier-bundle.txt" "$root/scripts/autotune_window.py" \
    "$root/scripts/openrouter_pricing_engine.py" "$root/scripts/cb_release_baselines.py" \
    "$root/scripts/native_mtp_admission_sidecar.py" "$root/scripts/native_mtp_revocation_slots.py" \
-   "$root/scripts/buyer_ux_conformance.py" "$root/scripts/sign-catalog.go" "$R/scripts/"
+   "$root/scripts/buyer_ux_conformance.py" "$root/scripts/mlx_admission_gate.py" "$root/scripts/sign-catalog.go" "$R/scripts/"
 cp "$root/scripts/native_mtp_binding_bundle.py" "$R/scripts/"
 # A macOS checkout tags files with extended attributes (com.apple.provenance);
 # bsdtar would ship them as AppleDouble ._<name> members, which Pearl's GNU tar

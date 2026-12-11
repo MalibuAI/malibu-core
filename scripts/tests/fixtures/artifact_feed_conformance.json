@@ -25,7 +25,7 @@
     "source": "operator_curated_autotune_candidate_catalog",
     "version": "test-release"
   },
-  "case_count": 68,
+  "case_count": 73,
   "cases": [
     {
       "expect": "accept",
@@ -1251,7 +1251,14 @@
       "ops": [
         {
           "op": "set",
-          "path": ["models", "test-model", "artifacts", "gguf-q4", "source_ref", "file_path"],
+          "path": [
+            "models",
+            "test-model",
+            "artifacts",
+            "gguf-q4",
+            "source_ref",
+            "file_path"
+          ],
           "value": "Test-Model-Q4_K_M.gguf"
         }
       ],
@@ -1263,7 +1270,14 @@
       "ops": [
         {
           "op": "set",
-          "path": ["models", "test-model", "artifacts", "gguf-q4", "source_ref", "file_path"],
+          "path": [
+            "models",
+            "test-model",
+            "artifacts",
+            "gguf-q4",
+            "source_ref",
+            "file_path"
+          ],
           "value": "nested/Test-Model-Q4_K_M.gguf"
         }
       ],
@@ -1275,7 +1289,14 @@
       "ops": [
         {
           "op": "delete",
-          "path": ["models", "test-model", "artifacts", "gguf-q4", "source_ref", "file_path"]
+          "path": [
+            "models",
+            "test-model",
+            "artifacts",
+            "gguf-q4",
+            "source_ref",
+            "file_path"
+          ]
         }
       ],
       "spec": "\u00a73.7.4 v0.16.0 file_path"
@@ -1286,7 +1307,14 @@
       "ops": [
         {
           "op": "set",
-          "path": ["models", "test-model", "artifacts", "gguf-q4", "source_ref", "file_path"],
+          "path": [
+            "models",
+            "test-model",
+            "artifacts",
+            "gguf-q4",
+            "source_ref",
+            "file_path"
+          ],
           "value": "/Test-Model-Q4_K_M.gguf"
         }
       ],
@@ -1298,7 +1326,14 @@
       "ops": [
         {
           "op": "set",
-          "path": ["models", "test-model", "artifacts", "gguf-q4", "source_ref", "file_path"],
+          "path": [
+            "models",
+            "test-model",
+            "artifacts",
+            "gguf-q4",
+            "source_ref",
+            "file_path"
+          ],
           "value": "./Test-Model-Q4_K_M.gguf"
         }
       ],
@@ -1310,7 +1345,14 @@
       "ops": [
         {
           "op": "set",
-          "path": ["models", "test-model", "artifacts", "gguf-q4", "source_ref", "file_path"],
+          "path": [
+            "models",
+            "test-model",
+            "artifacts",
+            "gguf-q4",
+            "source_ref",
+            "file_path"
+          ],
           "value": "nested/../Test-Model-Q4_K_M.gguf"
         }
       ],
@@ -1322,7 +1364,14 @@
       "ops": [
         {
           "op": "set",
-          "path": ["models", "test-model", "artifacts", "gguf-q4", "source_ref", "file_path"],
+          "path": [
+            "models",
+            "test-model",
+            "artifacts",
+            "gguf-q4",
+            "source_ref",
+            "file_path"
+          ],
           "value": "Test-Model-Q4_K_M.bin"
         }
       ],
@@ -1334,7 +1383,14 @@
       "ops": [
         {
           "op": "set",
-          "path": ["models", "test-model", "artifacts", "gguf-q4", "source_ref", "file_path"],
+          "path": [
+            "models",
+            "test-model",
+            "artifacts",
+            "gguf-q4",
+            "source_ref",
+            "file_path"
+          ],
           "value": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.gguf"
         }
       ],
@@ -1346,7 +1402,14 @@
       "ops": [
         {
           "op": "set",
-          "path": ["models", "test-model", "artifacts", "gguf-q4", "source_ref", "digest"],
+          "path": [
+            "models",
+            "test-model",
+            "artifacts",
+            "gguf-q4",
+            "source_ref",
+            "digest"
+          ],
           "value": "sha256:4444444444444444444444444444444444444444444444444444444444444444"
         }
       ],
@@ -1358,7 +1421,14 @@
       "ops": [
         {
           "op": "set",
-          "path": ["models", "test-model", "artifacts", "gguf-q4", "source_ref", "library_tag"],
+          "path": [
+            "models",
+            "test-model",
+            "artifacts",
+            "gguf-q4",
+            "source_ref",
+            "library_tag"
+          ],
           "value": "test-model:q4_k_m"
         }
       ],
@@ -1370,7 +1440,13 @@
       "ops": [
         {
           "op": "set",
-          "path": ["models", "test-model", "artifacts", "gguf-q4", "source_ref"],
+          "path": [
+            "models",
+            "test-model",
+            "artifacts",
+            "gguf-q4",
+            "source_ref"
+          ],
           "value": {
             "digest": "sha256:4444444444444444444444444444444444444444444444444444444444444444",
             "file_path": "Test-Model-Q4_K_M.gguf",
@@ -1387,7 +1463,14 @@
       "ops": [
         {
           "op": "set",
-          "path": ["models", "test-model", "artifacts", "mlx-4bit", "source_ref", "file_path"],
+          "path": [
+            "models",
+            "test-model",
+            "artifacts",
+            "mlx-4bit",
+            "source_ref",
+            "file_path"
+          ],
           "value": "model.gguf"
         }
       ],
@@ -1406,6 +1489,171 @@
         }
       ],
       "spec": "\u00a73.7.3 \u2014 whole-string anchoring in every consumer"
+    },
+    {
+      "expect": "reject",
+      "name": "sub-floor 2bit secondary mlx artifact targeting 4bit canonical model key",
+      "ops": [
+        {
+          "op": "set",
+          "path": [
+            "models",
+            "test-model",
+            "artifacts",
+            "mlx-2bit"
+          ],
+          "value": {
+            "allowed_runtime_sources": [
+              "mlx_cache"
+            ],
+            "hash": "6666666666666666666666666666666666666666666666666666666666666666",
+            "hash_algorithm": "macprovider.snapshot-manifest.v1",
+            "min_ram_gb": 4,
+            "quantization": "2bit",
+            "runtime_format": "mlx_safetensors",
+            "size_bytes": 123456,
+            "source_ref": {
+              "kind": "huggingface_revision",
+              "repo_id": "mlx-community/Test-Model-2bit",
+              "revision": "3333333333333333333333333333333333333333"
+            },
+            "verification_status": "verified",
+            "verified_at": "2026-09-02"
+          }
+        }
+      ],
+      "spec": "#73 precision floor"
+    },
+    {
+      "expect": "reject",
+      "name": "sub-floor 3bit oq3e secondary mlx artifact targeting 4bit canonical model key",
+      "ops": [
+        {
+          "op": "set",
+          "path": [
+            "models",
+            "test-model",
+            "artifacts",
+            "mlx-oq3e"
+          ],
+          "value": {
+            "allowed_runtime_sources": [
+              "mlx_cache"
+            ],
+            "hash": "7777777777777777777777777777777777777777777777777777777777777777",
+            "hash_algorithm": "macprovider.snapshot-manifest.v1",
+            "min_ram_gb": 4,
+            "quantization": "oq3e-affine3-g64-mxfp8-mixed",
+            "runtime_format": "mlx_safetensors",
+            "size_bytes": 123456,
+            "source_ref": {
+              "kind": "huggingface_revision",
+              "repo_id": "mlx-community/Test-Model-oq3e",
+              "revision": "3333333333333333333333333333333333333333"
+            },
+            "verification_status": "verified",
+            "verified_at": "2026-09-02"
+          }
+        }
+      ],
+      "spec": "#73 precision floor"
+    },
+    {
+      "expect": "reject",
+      "name": "sub-floor 4bit secondary mlx artifact targeting 8bit primary canonical model key",
+      "ops": [
+        {
+          "op": "set",
+          "path": [
+            "models",
+            "test-model",
+            "artifacts",
+            "mlx-4bit",
+            "quantization"
+          ],
+          "value": "8bit"
+        },
+        {
+          "op": "set",
+          "path": [
+            "models",
+            "test-model",
+            "artifacts",
+            "mlx-4bit-alt"
+          ],
+          "value": {
+            "allowed_runtime_sources": [
+              "mlx_cache"
+            ],
+            "hash": "8888888888888888888888888888888888888888888888888888888888888888",
+            "hash_algorithm": "macprovider.snapshot-manifest.v1",
+            "min_ram_gb": 4,
+            "quantization": "4bit",
+            "runtime_format": "mlx_safetensors",
+            "size_bytes": 123456,
+            "source_ref": {
+              "kind": "huggingface_revision",
+              "repo_id": "mlx-community/Test-Model-4bit-alt",
+              "revision": "3333333333333333333333333333333333333333"
+            },
+            "verification_status": "verified",
+            "verified_at": "2026-09-02"
+          }
+        }
+      ],
+      "spec": "#73 precision floor"
+    },
+    {
+      "expect": "reject",
+      "name": "malformed mlx quantization metadata",
+      "ops": [
+        {
+          "op": "set",
+          "path": [
+            "models",
+            "test-model",
+            "artifacts",
+            "mlx-4bit",
+            "quantization"
+          ],
+          "value": "fast-quant"
+        }
+      ],
+      "spec": "#73 quantization grammar"
+    },
+    {
+      "expect": "accept",
+      "name": "passing mxfp4 secondary mlx artifact targeting 4bit canonical model key",
+      "ops": [
+        {
+          "op": "set",
+          "path": [
+            "models",
+            "test-model",
+            "artifacts",
+            "mlx-mxfp4"
+          ],
+          "value": {
+            "allowed_runtime_sources": [
+              "mlx_cache"
+            ],
+            "hash": "9999999999999999999999999999999999999999999999999999999999999999",
+            "hash_algorithm": "macprovider.snapshot-manifest.v1",
+            "min_ram_gb": 4,
+            "quantization": "mxfp4",
+            "runtime_format": "mlx_safetensors",
+            "size_bytes": 123456,
+            "source_ref": {
+              "kind": "huggingface_revision",
+              "repo_id": "mlx-community/Test-Model-mxfp4",
+              "revision": "3333333333333333333333333333333333333333"
+            },
+            "verification_status": "verified",
+            "verified_at": "2026-09-02"
+          }
+        }
+      ],
+      "spec": "#73 precision floor"
     }
   ],
   "description": "Shared SPEC-023 \u00a73.7 artifact-feed conformance corpus (BYOM v0.2 slice 2c). One candidate catalog, one valid feed, and mutation cases applied by the Python generator tests, the Go coordinator tests, and the Swift CLI tests, so the three consumers cannot drift on the closed schema, the identity matrix, release binding, or primary consistency. Mutation ops: {op: set, path: [...], value} and {op: delete, path: [...]}. The feed's candidate_catalog_sha256 is computed by each consumer from the canonical candidate bytes it signs or bakes before ops are applied; a case that sets it wins.",
@@ -1415,24 +1663,6 @@
     "models": {
       "test-model": {
         "artifacts": {
-          "mlx-4bit": {
-            "allowed_runtime_sources": [
-              "mlx_cache"
-            ],
-            "hash": "2222222222222222222222222222222222222222222222222222222222222222",
-            "hash_algorithm": "macprovider.snapshot-manifest.v1",
-            "min_ram_gb": 4,
-            "quantization": "4bit",
-            "runtime_format": "mlx_safetensors",
-            "size_bytes": 123456,
-            "source_ref": {
-              "kind": "huggingface_revision",
-              "repo_id": "mlx-community/Test-Model-4bit",
-              "revision": "1111111111111111111111111111111111111111"
-            },
-            "verification_status": "verified",
-            "verified_at": "2026-09-01"
-          },
           "gguf-q4": {
             "allowed_runtime_sources": [
               "llamacpp_loopback"
@@ -1451,6 +1681,24 @@
             },
             "verification_status": "verified",
             "verified_at": "2026-09-25"
+          },
+          "mlx-4bit": {
+            "allowed_runtime_sources": [
+              "mlx_cache"
+            ],
+            "hash": "2222222222222222222222222222222222222222222222222222222222222222",
+            "hash_algorithm": "macprovider.snapshot-manifest.v1",
+            "min_ram_gb": 4,
+            "quantization": "4bit",
+            "runtime_format": "mlx_safetensors",
+            "size_bytes": 123456,
+            "source_ref": {
+              "kind": "huggingface_revision",
+              "repo_id": "mlx-community/Test-Model-4bit",
+              "revision": "1111111111111111111111111111111111111111"
+            },
+            "verification_status": "verified",
+            "verified_at": "2026-09-01"
           }
         },
         "primary_artifact_id": "mlx-4bit",

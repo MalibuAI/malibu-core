@@ -109,28 +109,35 @@ type Config struct {
 	FacilitatorURL      string
 	RPCURLs             []string
 	Tron                TronConfig
+	Stripe              StripeConfig
 	LeaseTTL            time.Duration
 	Logger              zerolog.Logger
 }
 
 type Service struct {
-	alertClient           *webhook.Client
-	alertClientOnce       sync.Once
-	cfg                   Config
-	verifyingContract     string
-	store                 Store
-	rpcs                  []chain
-	tronHD                *TronHDKey
-	tronRPCs              []tronChain
-	tronContract          string
-	tronContractHex20     string
-	tronMinConfirmations  int
-	tronMinDepositCredits int64
-	tronTickBudget        time.Duration
-	client                *http.Client
-	now                   func() time.Time
-	wait                  time.Duration
-	poll                  time.Duration
+	alertClient                *webhook.Client
+	alertClientOnce            sync.Once
+	cfg                        Config
+	verifyingContract          string
+	store                      Store
+	rpcs                       []chain
+	tronHD                     *TronHDKey
+	tronRPCs                   []tronChain
+	tronContract               string
+	tronContractHex20          string
+	tronMinConfirmations       int
+	tronMinDepositCredits      int64
+	tronTickBudget             time.Duration
+	stripeClient               *stripeAPIClient
+	stripeLiveMode             bool
+	stripeMinTopUpCredits      int64
+	stripeMaxTopUpCredits      int64
+	stripeMaxMonthlyCapCredits int64
+	stripeWebhookTolerance     time.Duration
+	client                     *http.Client
+	now                        func() time.Time
+	wait                       time.Duration
+	poll                       time.Duration
 }
 
 func New(cfg Config, store Store) *Service {
@@ -191,6 +198,27 @@ func New(cfg Config, store Store) *Service {
 			}
 		}
 	}
+	if sk := strings.TrimSpace(cfg.Stripe.SecretKey); sk != "" && strings.TrimSpace(cfg.Stripe.WebhookSecret) != "" {
+		baseURL := cmp.Or(strings.TrimSpace(cfg.Stripe.APIBaseURL), "https://api.stripe.com")
+		s.stripeClient = newStripeAPIClient(baseURL, sk)
+		s.stripeLiveMode = strings.HasPrefix(sk, "sk_live_") || strings.HasPrefix(sk, "rk_live_")
+		s.stripeMinTopUpCredits = cfg.Stripe.MinTopUpCredits
+		if s.stripeMinTopUpCredits <= 0 {
+			s.stripeMinTopUpCredits = 10_000_000
+		}
+		s.stripeMaxTopUpCredits = cfg.Stripe.MaxTopUpCredits
+		if s.stripeMaxTopUpCredits <= 0 {
+			s.stripeMaxTopUpCredits = 500_000_000
+		}
+		s.stripeMaxMonthlyCapCredits = cfg.Stripe.AutoRechargeMaxMonthlyCapCredits
+		if s.stripeMaxMonthlyCapCredits <= 0 {
+			s.stripeMaxMonthlyCapCredits = 10_000_000_000
+		}
+		s.stripeWebhookTolerance = cfg.Stripe.WebhookTolerance
+		if s.stripeWebhookTolerance <= 0 {
+			s.stripeWebhookTolerance = 300 * time.Second
+		}
+	}
 	return s
 }
 
@@ -238,6 +266,9 @@ func (s *Service) tick(ctx context.Context) {
 	}
 	if ts, ok := s.store.(TronDepositStore); ok && s.tronOpen() {
 		s.reconcileTronDeposits(ctx, ts)
+	}
+	if ss, ok := s.store.(StripeStore); ok && s.stripeOpen() {
+		s.reconcileAutoRecharges(ctx, ss)
 	}
 	pending, err := s.store.PendingPrepaidPayments(ctx, pendingPerTick, s.now())
 	if err != nil {
@@ -341,12 +372,17 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "authentication_error", "unauthorized", "Unauthorized")
 		return
 	}
+	route := strings.TrimPrefix(r.URL.Path, Prefix)
+	if route == "stripe/webhook" && r.Method == http.MethodPost {
+		s.handleStripeWebhook(w, r)
+		return
+	}
 	account := r.Header.Values(AccountIDHeader)
 	if len(account) != 1 || !accountIDPattern.MatchString(account[0]) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_account", "Invalid account")
 		return
 	}
-	switch route := strings.TrimPrefix(r.URL.Path, Prefix); {
+	switch {
 	case route == "balance" && r.Method == http.MethodGet:
 		s.writeBalance(w, r, account[0], http.StatusOK, "")
 	case route == "topup" && r.Method == http.MethodPost:
@@ -365,6 +401,12 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.putBalanceAlert(w, r, account[0])
 	case route == "balance-alerts/test" && r.Method == http.MethodPost:
 		s.testBalanceAlert(w, r, account[0])
+	case route == "stripe/checkout" && r.Method == http.MethodPost:
+		s.createStripeCheckout(w, r, account[0])
+	case route == "auto-recharge" && r.Method == http.MethodGet:
+		s.getAutoRecharge(w, r, account[0])
+	case route == "auto-recharge" && r.Method == http.MethodPatch:
+		s.patchAutoRecharge(w, r, account[0])
 	default:
 		writeError(w, http.StatusNotFound, "invalid_request_error", "not_found", "Not found")
 	}
@@ -419,6 +461,21 @@ func (s *Service) writeBalance(w http.ResponseWriter, r *http.Request, accountID
 			"min_deposit_units": fmt.Sprintf("%d", s.tronMinDepositCredits),
 		}
 	}
+	if s.stripeOpen() {
+		body["stripe_card"] = map[string]any{
+			"enabled":                 true,
+			"currency":                "USD",
+			"min_topup_usd":           formatUSDC(s.stripeMinTopUpCredits),
+			"max_topup_usd":           formatUSDC(s.stripeMaxTopUpCredits),
+			"auto_recharge_supported": true,
+		}
+	}
+	if b.StripeDisputeFrozen {
+		body["stripe_dispute_frozen"] = true
+	}
+	if b.StripeClawbackOwed > 0 {
+		body["stripe_clawback_owed_usd"] = formatUSDC(b.StripeClawbackOwed)
+	}
 	if s.verifyingContract != "" {
 		body["verifying_contract"] = s.verifyingContract
 	}
@@ -441,12 +498,15 @@ func (s *Service) tronOpen() bool {
 }
 
 func (s *Service) enabledDepositRails() []string {
-	rails := make([]string, 0, 2)
+	rails := make([]string, 0, 3)
 	if s.directOpen() || s.open() {
 		rails = append(rails, billing.BaseUSDCDepositRail)
 	}
 	if s.tronOpen() {
 		rails = append(rails, billing.TronDepositRail)
+	}
+	if s.stripeOpen() {
+		rails = append(rails, billing.StripeDepositRail)
 	}
 	return rails
 }

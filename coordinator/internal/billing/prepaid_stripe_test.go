@@ -1,0 +1,373 @@
+package billing
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/augstar/macprovider-coordinator/internal/config"
+)
+
+func newTestStripeBillingStore(t *testing.T) *Store {
+	t.Helper()
+	_, store := newRequestAndBillingStores(t)
+	return store
+}
+
+func TestStripeDepositIdempotencyAndCustomerBinding(t *testing.T) {
+	store := newTestStripeBillingStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+
+	if _, err := store.BindStripeCustomer(ctx, "acct_1", "cus_1", now); err != nil {
+		t.Fatalf("BindStripeCustomer: %v", err)
+	}
+
+	// Mismatched customer must fail closed.
+	if _, err := store.CreditStripeDeposit(ctx, StripeDepositInput{
+		EventID:          "evt_bad",
+		EventType:        "payment_intent.succeeded",
+		PaymentIntentID:  "pi_1",
+		AccountID:        "acct_1",
+		StripeCustomerID: "cus_other",
+		AmountCredits:    10_000_000,
+	}, now); !errors.Is(err, ErrStripeCustomerMismatch) {
+		t.Fatalf("expected ErrStripeCustomerMismatch, got %v", err)
+	}
+
+	// First credit via checkout.session.completed.
+	res, err := store.CreditStripeDeposit(ctx, StripeDepositInput{
+		EventID:           "evt_1",
+		EventType:         "checkout.session.completed",
+		PaymentIntentID:   "pi_1",
+		AccountID:         "acct_1",
+		StripeCustomerID:  "cus_1",
+		CheckoutSessionID: "cs_1",
+		AmountCredits:     25_000_000,
+	}, now)
+	if err != nil {
+		t.Fatalf("CreditStripeDeposit #1: %v", err)
+	}
+	if res.AlreadyProcessed || res.AlreadyCredited || res.NetPaidCredits != 25_000_000 {
+		t.Fatalf("unexpected result #1: %+v", res)
+	}
+
+	// Duplicate event_id is a no-op.
+	res2, err := store.CreditStripeDeposit(ctx, StripeDepositInput{
+		EventID:          "evt_1",
+		EventType:        "checkout.session.completed",
+		PaymentIntentID:  "pi_1",
+		AccountID:        "acct_1",
+		StripeCustomerID: "cus_1",
+		AmountCredits:    25_000_000,
+	}, now)
+	if err != nil || !res2.AlreadyProcessed {
+		t.Fatalf("expected AlreadyProcessed on duplicate event_id, got %+v err=%v", res2, err)
+	}
+
+	// Second event (payment_intent.succeeded) for same payment_intent_id saves card without double-crediting.
+	res3, err := store.CreditStripeDeposit(ctx, StripeDepositInput{
+		EventID:           "evt_2",
+		EventType:         "payment_intent.succeeded",
+		PaymentIntentID:   "pi_1",
+		AccountID:         "acct_1",
+		StripeCustomerID:  "cus_1",
+		AmountCredits:     25_000_000,
+		SavePaymentMethod: true,
+		PaymentMethodID:   "pm_card_1",
+		CardBrand:         "visa",
+		CardLast4:         "4242",
+	}, now)
+	if err != nil || !res3.AlreadyCredited {
+		t.Fatalf("expected AlreadyCredited on same payment_intent_id, got %+v err=%v", res3, err)
+	}
+
+	bal, err := store.PrepaidBalanceFor(ctx, "acct_1")
+	if err != nil {
+		t.Fatalf("PrepaidBalanceFor: %v", err)
+	}
+	if bal.PaidCredits != 25_000_000 || bal.Available() != 25_000_000 {
+		t.Fatalf("expected 25_000_000 paid/available, got %+v", bal)
+	}
+	cust, ok, err := store.GetStripeCustomer(ctx, "acct_1")
+	if err != nil || !ok || cust.DefaultPaymentMethodID != "pm_card_1" || cust.CardLast4 != "4242" {
+		t.Fatalf("expected saved pm_card_1/4242, got %+v ok=%v err=%v", cust, ok, err)
+	}
+}
+
+func TestStripeRefundConservationAndClawbackOffset(t *testing.T) {
+	store := newTestStripeBillingStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+
+	if _, err := store.CreditStripeDeposit(ctx, StripeDepositInput{
+		EventID:          "evt_topup",
+		EventType:        "payment_intent.succeeded",
+		PaymentIntentID:  "pi_refund",
+		AccountID:        "acct_r",
+		StripeCustomerID: "cus_r",
+		AmountCredits:    20_000_000,
+	}, now); err != nil {
+		t.Fatalf("credit: %v", err)
+	}
+
+	// Simulate $15 already spent.
+	if _, err := store.db.ExecContext(ctx, `UPDATE prepaid_balances SET spent_credits = 15000000 WHERE account_id = 'acct_r'`); err != nil {
+		t.Fatalf("spend update: %v", err)
+	}
+
+	// Full $20 refund: only $5 is unspent, so paid_credits drops to $15 (preserving spent <= paid)
+	// and $15 shortfall is recorded in clawback_owed_credits.
+	if _, err := store.ApplyStripeRefund(ctx, "evt_ref_1", "pi_refund", 20_000_000, now); err != nil {
+		t.Fatalf("ApplyStripeRefund: %v", err)
+	}
+	bal, err := store.PrepaidBalanceFor(ctx, "acct_r")
+	if err != nil {
+		t.Fatalf("PrepaidBalanceFor: %v", err)
+	}
+	if bal.PaidCredits != 15_000_000 || bal.SpentCredits != 15_000_000 {
+		t.Fatalf("BalanceConservation violated: %+v", bal)
+	}
+	if bal.StripeClawbackOwed != 15_000_000 || bal.Available() != 0 || !bal.StripeBlocked() {
+		t.Fatalf("expected clawback_owed=15M and blocked, got %+v", bal)
+	}
+
+	// New $25 top-up offsets $15 clawback first, crediting net $10 to paid_credits.
+	res, err := store.CreditStripeDeposit(ctx, StripeDepositInput{
+		EventID:          "evt_topup_2",
+		EventType:        "payment_intent.succeeded",
+		PaymentIntentID:  "pi_2",
+		AccountID:        "acct_r",
+		StripeCustomerID: "cus_r",
+		AmountCredits:    25_000_000,
+	}, now.Add(time.Minute))
+	if err != nil {
+		t.Fatalf("CreditStripeDeposit #2: %v", err)
+	}
+	if res.ClawbackOffset != 15_000_000 || res.NetPaidCredits != 10_000_000 {
+		t.Fatalf("expected offset=15M net=10M, got %+v", res)
+	}
+	bal, err = store.PrepaidBalanceFor(ctx, "acct_r")
+	if err != nil {
+		t.Fatalf("PrepaidBalanceFor #2: %v", err)
+	}
+	if bal.StripeClawbackOwed != 0 || bal.Available() != 10_000_000 || bal.StripeBlocked() {
+		t.Fatalf("expected unblocked with 10M available, got %+v", bal)
+	}
+}
+
+func TestStripeDisputeFreezesInferenceAdmitsAndUnfreezesOnWon(t *testing.T) {
+	store := newTestStripeBillingStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+
+	if _, err := store.CreditStripeDeposit(ctx, StripeDepositInput{
+		EventID:          "evt_c1",
+		EventType:        "payment_intent.succeeded",
+		PaymentIntentID:  "pi_d1",
+		AccountID:        "acct_d",
+		StripeCustomerID: "cus_d",
+		AmountCredits:    20_000_000,
+	}, now); err != nil {
+		t.Fatalf("credit: %v", err)
+	}
+	// Also grant promo credit to verify dispute_frozen blocks even promo spend.
+	if err := store.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		_, err := grantPromoCreditsTx(ctx, conn, "acct_d", "admin_grant", 5_000_000, "ref_1", "{}", now)
+		return err
+	}); err != nil {
+		t.Fatalf("grantPromoCreditsTx: %v", err)
+	}
+
+	// Open dispute for $10 (leaving $10 paid + $5 promo unclawed, yet frozen).
+	if _, err := store.ApplyStripeDisputeCreated(ctx, "evt_disp_1", "dp_1", "pi_d1", 10_000_000, now); err != nil {
+		t.Fatalf("ApplyStripeDisputeCreated: %v", err)
+	}
+	// A subsequent charge.refunded for $10 on the same PI must NOT double-clawback.
+	if _, err := store.ApplyStripeRefund(ctx, "evt_ref_after_disp", "pi_d1", 10_000_000, now); err != nil {
+		t.Fatalf("ApplyStripeRefund after dispute: %v", err)
+	}
+	balFrozen, err := store.PrepaidBalanceFor(ctx, "acct_d")
+	if err != nil || balFrozen.PaidCredits != 10_000_000 {
+		t.Fatalf("expected 10M paid_credits (no double clawback), got %+v err=%v", balFrozen, err)
+	}
+	// Fleet prepaid admit must be blocked (Short: true, Held: false).
+	dec, err := store.AdmitPrepaid(ctx, "acct_d", "req_blocked", "llama-70b", 1_000_000, true, now)
+	if err != nil {
+		t.Fatalf("AdmitPrepaid: %v", err)
+	}
+	if dec.Held || !dec.Short {
+		t.Fatalf("expected frozen account admit to be rejected as Short, got %+v", dec)
+	}
+
+	// Dispute won: restores $10 and unfreezes account.
+	if _, err := store.ApplyStripeDisputeClosed(ctx, "evt_disp_won", "dp_1", "won", now.Add(time.Hour)); err != nil {
+		t.Fatalf("ApplyStripeDisputeClosed: %v", err)
+	}
+	dec2, err := store.AdmitPrepaid(ctx, "acct_d", "req_ok", "llama-70b", 1_000_000, true, now.Add(time.Hour))
+	if err != nil {
+		t.Fatalf("AdmitPrepaid after won: %v", err)
+	}
+	if !dec2.Held || dec2.Short {
+		t.Fatalf("expected admit to succeed after dispute won, got %+v", dec2)
+	}
+}
+
+func TestStripeDepositsExcludedFromCryptoAffiliateCommissions(t *testing.T) {
+	store := newTestStripeBillingStore(t)
+	cfg := config.DefaultAffiliateConfig()
+	cfg.Enabled = true
+	store.SetAffiliateConfig(cfg)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+
+	// Attribute acct_buyer to acct_ref.
+	dash, err := store.GetAffiliateDashboard(ctx, "acct_ref", 1001, 10, now)
+	if err != nil {
+		t.Fatalf("GetAffiliateDashboard: %v", err)
+	}
+	if _, _, err := store.AttributeReferral(ctx, "acct_buyer", 2002, dash.Code, time.Time{}, "signup", now); err != nil {
+		t.Fatalf("AttributeReferral: %v", err)
+	}
+
+	// Fund acct_buyer via Stripe only.
+	if _, err := store.CreditStripeDeposit(ctx, StripeDepositInput{
+		EventID:          "evt_aff_1",
+		EventType:        "payment_intent.succeeded",
+		PaymentIntentID:  "pi_aff_1",
+		AccountID:        "acct_buyer",
+		StripeCustomerID: "cus_buyer",
+		AmountCredits:    50_000_000,
+	}, now); err != nil {
+		t.Fatalf("CreditStripeDeposit: %v", err)
+	}
+
+	// No referral promo bonus should have been granted on card deposit.
+	bal, err := store.PrepaidBalanceFor(ctx, "acct_buyer")
+	if err != nil {
+		t.Fatalf("PrepaidBalanceFor: %v", err)
+	}
+	if bal.PromoGranted != 0 {
+		t.Fatalf("expected 0 promo bonus on Stripe deposit, got %d", bal.PromoGranted)
+	}
+
+	// Simulate spend: must accrue 0 affiliate commission.
+	err = store.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		return store.accrueAffiliateCommissionTx(ctx, conn, "acct_buyer", "routed", "routed:1:req1", "m", "m", 20_000_000, 20_000_000, 0, now)
+	})
+	if err != nil {
+		t.Fatalf("accrueAffiliateCommissionTx: %v", err)
+	}
+	var ledgerRows int
+	if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM affiliate_ledger WHERE referred_account_id = 'acct_buyer'`).Scan(&ledgerRows); err != nil {
+		t.Fatalf("count affiliate_ledger: %v", err)
+	}
+	if ledgerRows != 0 {
+		t.Fatalf("expected 0 affiliate_ledger rows for Stripe-funded spend, got %d", ledgerRows)
+	}
+}
+
+func TestAutoRechargeSingleFlightMonthlyCapAndCircuitBreaker(t *testing.T) {
+	store := newTestStripeBillingStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+	limits := AutoRechargeLimits{
+		MinTopUpCredits:     10_000_000,
+		MaxTopUpCredits:     500_000_000,
+		MaxMonthlyCapCredit: 10_000_000_000,
+	}
+
+	// Enabling without a saved card must fail.
+	enabled := true
+	if _, err := store.PatchAutoRechargeSettings(ctx, "acct_ar", AutoRechargePatch{Enabled: &enabled}, limits, now); !errors.Is(err, ErrStripeNoPaymentMethod) {
+		t.Fatalf("expected ErrStripeNoPaymentMethod, got %v", err)
+	}
+
+	// Credit with saved card, then spend down below trigger ($5).
+	if _, err := store.CreditStripeDeposit(ctx, StripeDepositInput{
+		EventID:           "evt_ar_init",
+		EventType:         "payment_intent.succeeded",
+		PaymentIntentID:   "pi_ar_init",
+		AccountID:         "acct_ar",
+		StripeCustomerID:  "cus_ar",
+		AmountCredits:     10_000_000,
+		SavePaymentMethod: true,
+		PaymentMethodID:   "pm_ar_1",
+		CardBrand:         "visa",
+		CardLast4:         "4242",
+	}, now); err != nil {
+		t.Fatalf("credit: %v", err)
+	}
+	if _, err := store.db.ExecContext(ctx, `UPDATE prepaid_balances SET spent_credits = 8000000 WHERE account_id = 'acct_ar'`); err != nil {
+		t.Fatalf("spend: %v", err)
+	}
+
+	trig := int64(5_000_000)
+	rech := int64(20_000_000)
+	capAmt := int64(20_000_000)
+	if _, err := store.PatchAutoRechargeSettings(ctx, "acct_ar", AutoRechargePatch{
+		Enabled:           &enabled,
+		TriggerCredits:    &trig,
+		RechargeCredits:   &rech,
+		MonthlyCapCredits: &capAmt,
+	}, limits, now); err != nil {
+		t.Fatalf("PatchAutoRechargeSettings: %v", err)
+	}
+
+	// Claim #1 succeeds; concurrent Claim #2 returns empty (single-flight lock).
+	due, err := store.ClaimDueAutoRecharges(ctx, now, 10, 2*time.Minute)
+	if err != nil || len(due) != 1 {
+		t.Fatalf("expected 1 due auto-recharge, got %+v err=%v", due, err)
+	}
+	due2, err := store.ClaimDueAutoRecharges(ctx, now.Add(10*time.Second), 10, 2*time.Minute)
+	if err != nil || len(due2) != 0 {
+		t.Fatalf("expected 0 due while inflight, got %+v err=%v", due2, err)
+	}
+
+	// Credit the auto-recharge deposit and complete succeeded -> hits monthly cap ($20/$20),
+	// so even after cooldown it won't trigger again this month (and spend down again so balance < trigger).
+	if _, err := store.CreditStripeDeposit(ctx, StripeDepositInput{
+		EventID:          "pi_sync:pi_ar_1",
+		EventType:        "payment_intent.succeeded",
+		PaymentIntentID:  "pi_ar_1",
+		AccountID:        "acct_ar",
+		StripeCustomerID: "cus_ar",
+		Source:           "auto_recharge",
+		AmountCredits:    20_000_000,
+	}, now.Add(4*time.Second)); err != nil {
+		t.Fatalf("CreditStripeDeposit auto_recharge: %v", err)
+	}
+	if _, err := store.db.ExecContext(ctx, `UPDATE prepaid_balances SET spent_credits = 28000000 WHERE account_id = 'acct_ar'`); err != nil {
+		t.Fatalf("spend #2: %v", err)
+	}
+	if err := store.CompleteAutoRechargeAttempt(ctx, "acct_ar", due[0].AttemptID, true, false, "", 20_000_000, now.Add(5*time.Second)); err != nil {
+		t.Fatalf("CompleteAutoRechargeAttempt: %v", err)
+	}
+	due3, err := store.ClaimDueAutoRecharges(ctx, now.Add(time.Hour), 10, 2*time.Minute)
+	if err != nil || len(due3) != 0 {
+		t.Fatalf("expected 0 due after monthly cap reached, got %+v err=%v", due3, err)
+	}
+
+	// Next month: cap resets; simulate hard decline -> trips circuit breaker immediately.
+	nextMonth := time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC)
+	due4, err := store.ClaimDueAutoRecharges(ctx, nextMonth, 10, 2*time.Minute)
+	if err != nil || len(due4) != 1 {
+		t.Fatalf("expected 1 due next month, got %+v err=%v", due4, err)
+	}
+	if err := store.CompleteAutoRechargeAttempt(ctx, "acct_ar", due4[0].AttemptID, false, true, "card_declined", 0, nextMonth.Add(time.Second)); err != nil {
+		t.Fatalf("CompleteAutoRechargeAttempt hard decline: %v", err)
+	}
+	st, err := store.GetAutoRechargeSettings(ctx, "acct_ar", nextMonth.Add(time.Minute))
+	if err != nil {
+		t.Fatalf("GetAutoRechargeSettings: %v", err)
+	}
+	if st.Enabled || !st.CircuitOpen || st.LastErrorCode != "card_declined" {
+		t.Fatalf("expected circuit_open=true and enabled=false after hard decline, got %+v", st)
+	}
+	due5, err := store.ClaimDueAutoRecharges(ctx, nextMonth.Add(24*time.Hour), 10, 2*time.Minute)
+	if err != nil || len(due5) != 0 {
+		t.Fatalf("expected 0 due while circuit open, got %+v err=%v", due5, err)
+	}
+}

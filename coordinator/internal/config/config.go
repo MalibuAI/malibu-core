@@ -2930,6 +2930,20 @@ func (c *Config) resolveEnv() error {
 			}
 		}
 	}
+	if strings.TrimSpace(c.Prepaid.Stripe.SecretKey) != "" {
+		if v, err := resolveEnvValue("prepaid.stripe.secret_key", c.Prepaid.Stripe.SecretKey); err != nil {
+			return err
+		} else {
+			c.Prepaid.Stripe.SecretKey = strings.TrimSpace(v)
+		}
+	}
+	if strings.TrimSpace(c.Prepaid.Stripe.WebhookSecret) != "" {
+		if v, err := resolveEnvValue("prepaid.stripe.webhook_secret", c.Prepaid.Stripe.WebhookSecret); err != nil {
+			return err
+		} else {
+			c.Prepaid.Stripe.WebhookSecret = strings.TrimSpace(v)
+		}
+	}
 	return nil
 }
 

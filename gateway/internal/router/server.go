@@ -395,7 +395,8 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("/v1/keys", s.withCORSMethods([]string{http.MethodGet}, http.HandlerFunc(s.handleKeys)))
 	mux.Handle("/v1/keys/", s.withCORSMethods([]string{http.MethodPatch}, http.HandlerFunc(s.handleKeys)))
 	mux.Handle("/v1/balance", s.withCORSMethods([]string{http.MethodGet, http.MethodPost}, http.HandlerFunc(s.handleBalance)))
-	mux.Handle("/v1/balance/", s.withCORSMethods([]string{http.MethodGet, http.MethodPost, http.MethodPut}, http.HandlerFunc(s.handleBalance)))
+	mux.Handle("/v1/balance/", s.withCORSMethods([]string{http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch}, http.HandlerFunc(s.handleBalance)))
+	mux.HandleFunc("/v1/webhooks/stripe", s.handleStripeWebhook)
 	// Base USDC Affiliate Program (#2710) & Node/Affiliate USDC Withdrawals (#2709).
 	mux.Handle("/v1/affiliate/", s.withCORSMethods([]string{http.MethodGet, http.MethodPost}, http.HandlerFunc(s.handleAffiliateProxy)))
 	mux.Handle("/v1/payout/", s.withCORSMethods([]string{http.MethodGet, http.MethodPost}, http.HandlerFunc(s.handlePayoutAccountProxy)))

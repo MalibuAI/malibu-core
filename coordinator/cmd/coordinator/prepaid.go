@@ -38,6 +38,17 @@ func withPrepaid(ctx context.Context, base http.Handler, cfg *config.Config, sto
 			MinConfirmations:  cfg.Prepaid.Tron.EffectiveMinConfirmations(),
 			MinDepositCredits: cfg.Prepaid.Tron.EffectiveMinDepositCredits(),
 		},
+		Stripe: prepaid.StripeConfig{
+			SecretKey:                        cfg.Prepaid.Stripe.SecretKey,
+			WebhookSecret:                    cfg.Prepaid.Stripe.WebhookSecret,
+			APIBaseURL:                       cfg.Prepaid.Stripe.EffectiveAPIBaseURL(),
+			SuccessURL:                       cfg.Prepaid.Stripe.SuccessURL,
+			CancelURL:                        cfg.Prepaid.Stripe.CancelURL,
+			MinTopUpCredits:                  cfg.Prepaid.Stripe.EffectiveMinTopUpCredits(),
+			MaxTopUpCredits:                  cfg.Prepaid.Stripe.EffectiveMaxTopUpCredits(),
+			AutoRechargeMaxMonthlyCapCredits: cfg.Prepaid.Stripe.EffectiveAutoRechargeMaxMonthlyCapCredits(),
+			WebhookTolerance:                 time.Duration(cfg.Prepaid.Stripe.EffectiveWebhookToleranceSeconds()) * time.Second,
+		},
 		// The allowance refresher renews the process lease at this interval.
 		LeaseTTL: 3 * time.Duration(cfg.StakeAllowance.RefreshCheckIntervalSeconds) * time.Second,
 		Logger:   logger.With().Str("subsystem", "prepaid").Logger(),

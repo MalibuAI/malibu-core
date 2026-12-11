@@ -176,3 +176,63 @@ prepaid:
 		t.Fatalf("validatePrepaid: %v", err)
 	}
 }
+
+func TestValidatePrepaidStripe(t *testing.T) {
+	tests := []struct {
+		name   string
+		stripe PrepaidStripeConfig
+		ok     bool
+	}{
+		{name: "disabled", stripe: PrepaidStripeConfig{}, ok: true},
+		{name: "webhook_without_secret", stripe: PrepaidStripeConfig{WebhookSecret: "whsec_test123"}, ok: false},
+		{name: "valid_test_key", stripe: PrepaidStripeConfig{SecretKey: "sk_test_123456", WebhookSecret: "whsec_test123"}, ok: true},
+		{name: "valid_live_key", stripe: PrepaidStripeConfig{SecretKey: "sk_live_123456", WebhookSecret: "whsec_live123", SuccessURL: "https://malibu.ai/console?ok=1", CancelURL: "https://malibu.ai/console?cancel=1"}, ok: true},
+		{name: "bad_key_prefix", stripe: PrepaidStripeConfig{SecretKey: "pk_live_123456", WebhookSecret: "whsec_test123"}, ok: false},
+		{name: "missing_webhook_secret", stripe: PrepaidStripeConfig{SecretKey: "sk_test_123456"}, ok: false},
+		{name: "bad_webhook_prefix", stripe: PrepaidStripeConfig{SecretKey: "sk_test_123456", WebhookSecret: "secret_123"}, ok: false},
+		{name: "http_api_base", stripe: PrepaidStripeConfig{SecretKey: "sk_test_123456", WebhookSecret: "whsec_123", APIBaseURL: "http://api.stripe.com"}, ok: false},
+		{name: "http_success_url", stripe: PrepaidStripeConfig{SecretKey: "sk_test_123456", WebhookSecret: "whsec_123", SuccessURL: "http://malibu.ai/ok"}, ok: false},
+		{name: "subcent_min_topup", stripe: PrepaidStripeConfig{SecretKey: "sk_test_123456", WebhookSecret: "whsec_123", MinTopUpCredits: 10_000_001}, ok: false},
+		{name: "min_gt_max", stripe: PrepaidStripeConfig{SecretKey: "sk_test_123456", WebhookSecret: "whsec_123", MinTopUpCredits: 20_000_000, MaxTopUpCredits: 10_000_000}, ok: false},
+		{name: "bad_tolerance", stripe: PrepaidStripeConfig{SecretKey: "sk_test_123456", WebhookSecret: "whsec_123", WebhookToleranceSeconds: 7200}, ok: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := (Config{Prepaid: PrepaidConfig{Stripe: tc.stripe}}).validatePrepaid()
+			if (err == nil) != tc.ok {
+				t.Fatalf("validatePrepaid() err = %v, want ok=%v", err, tc.ok)
+			}
+		})
+	}
+}
+
+func TestPrepaidStripeYAMLAndEnvResolve(t *testing.T) {
+	t.Setenv("TEST_STRIPE_SK", "sk_test_env_secret")
+	t.Setenv("TEST_STRIPE_WHSEC", "whsec_env_secret")
+
+	raw := `
+prepaid:
+  stripe:
+    secret_key: "env:TEST_STRIPE_SK"
+    webhook_secret: "env:TEST_STRIPE_WHSEC"
+`
+	var cfg Config
+	if err := yaml.Unmarshal([]byte(raw), &cfg); err != nil {
+		t.Fatalf("yaml.Unmarshal: %v", err)
+	}
+	if err := cfg.resolveEnv(); err != nil {
+		t.Fatalf("resolveEnv: %v", err)
+	}
+	if !cfg.Prepaid.Stripe.Enabled() || cfg.Prepaid.Stripe.LiveMode() {
+		t.Fatalf("expected enabled test mode, got enabled=%v live=%v", cfg.Prepaid.Stripe.Enabled(), cfg.Prepaid.Stripe.LiveMode())
+	}
+	if cfg.Prepaid.Stripe.EffectiveMinTopUpCredits() != DefaultStripeMinTopUpCredits {
+		t.Fatalf("default min_topup_credits = %d, want %d", cfg.Prepaid.Stripe.EffectiveMinTopUpCredits(), DefaultStripeMinTopUpCredits)
+	}
+	if cfg.Prepaid.Stripe.EffectiveMaxTopUpCredits() != DefaultStripeMaxTopUpCredits {
+		t.Fatalf("default max_topup_credits = %d, want %d", cfg.Prepaid.Stripe.EffectiveMaxTopUpCredits(), DefaultStripeMaxTopUpCredits)
+	}
+	if err := cfg.validatePrepaid(); err != nil {
+		t.Fatalf("validatePrepaid: %v", err)
+	}
+}

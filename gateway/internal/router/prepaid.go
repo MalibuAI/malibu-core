@@ -61,6 +61,12 @@ func (s *Server) handleBalance(w http.ResponseWriter, r *http.Request) {
 	case "/alerts/test":
 		s.handleBalanceAlerts(w, r, true)
 		return
+	case "/stripe/checkout":
+		s.handleStripeCheckout(w, r)
+		return
+	case "/auto-recharge":
+		s.handleAutoRecharge(w, r)
+		return
 	default:
 		writeError(w, http.StatusNotFound, "invalid_request_error", "not_found", "Not Found")
 		return

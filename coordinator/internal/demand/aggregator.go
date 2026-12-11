@@ -4,7 +4,9 @@
 // It consumes settled, deduplicated paid demand events, enforces owner-cluster
 // self-dealing exclusion, per-principal whale caps, k-anonymity floors, and
 // multi-day EMA + step-delta + min_dwell_hours hysteresis smoothing, and emits
-// a deterministic Feed matching the coordinator's demand-rank.json schema.
+// a deterministic Feed matching the existing SPEC-023 demand-rank.json schema
+// (validated by coordinator/internal/buyer/autotune_feeds.go::validateDemandRankFeed
+// with source = "macprovider_buyer_supply_deficit_v1").
 package demand
 
 import (
@@ -419,6 +421,11 @@ func Aggregate(
 		}
 		qualifiesK[k] = true
 		total := computeWhaleCappedSpend(qualifyingSpends, params.MaxPrincipalShare)
+		if !isFiniteNonNeg(total) {
+			qualifiesK[k] = false
+			cappedSpend[k] = 0
+			continue
+		}
 		cappedSpend[k] = total
 		if total > maxCappedSpend {
 			maxCappedSpend = total
@@ -446,9 +453,11 @@ func Aggregate(
 		var targetWeight float64
 		var targetMult float64
 
-		if spec.Recommendable && qualifiesK[k] && maxCappedSpend > 0 {
+		if spec.Recommendable && qualifiesK[k] && isFiniteNonNeg(maxCappedSpend) && maxCappedSpend > 0 {
 			targetWeight = cappedSpend[k] / maxCappedSpend
-			if targetWeight > 1.0 {
+			if !isFiniteNonNeg(targetWeight) {
+				targetWeight = 0.0
+			} else if targetWeight > 1.0 {
 				targetWeight = 1.0
 			}
 			targetMult = computeSupplyDeficitMultiplier(spec, true)

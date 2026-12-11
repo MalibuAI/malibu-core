@@ -91,11 +91,13 @@ const fetch = createMalibuFetch({
 
 For local unattested development servers on loopback (`http://127.0.0.1:...` or `http://localhost:...`), pass `verifyAttestation: false`.
 
-## Security Properties
+## Security Properties & Trust Model
 
 - RFC 9180 HPKE (`DHKEM(X25519, HKDF-SHA256)` / `HKDF-SHA256` / `AES-256-GCM`) request encryption and derived `AES-256-GCM` streaming response decryption with authenticated end-of-stream framing.
 - Automatic bounded-TTL key caching, single-flight refresh, and transparent one-shot retry on HTTP 422 key rotation.
+- Offline Intel DCAP ECDSA-P256 verification against the pinned Intel SGX Root CA. Note: Intel PCS TCB level and PCK CRL revocation collateral are not evaluated offline (`tcbStatus: "not_evaluated"`). By default, attestation verifies genuine Intel TDX hardware and key binding; pin `expectedMrtd` / `expectedRtmr0-3` with `requireMeasurementPins: true` for strict enclave code identity pinning.
 - HTTPS-only by default (plain HTTP is rejected for all non-loopback hosts).
+- Bodyless requests (such as `GET /v1/models`) and plaintext HTTP >= 400 error responses without `Ehbp-Response-Nonce` are protected by TLS only, not EHBP framing.
 - Redirect blocking on key discovery, attestation, and encrypted inference requests.
 - Bounded response reads for key discovery and attestation endpoints.
 - Never logs API keys, prompts, or completions.

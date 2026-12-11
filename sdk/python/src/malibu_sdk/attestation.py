@@ -37,6 +37,7 @@ __all__ = [
 ]
 
 MAX_ATTESTATION_BYTES = 512 * 1024
+TCB_STATUS_NOT_EVALUATED = "not_evaluated"
 _HEX_RE = re.compile(r"^[0-9a-f]+$")
 
 
@@ -82,6 +83,7 @@ class AttestationVerificationResult:
     attested: bool
     quote_version: int | None
     pck_root_sha256: str
+    tcb_status: str
     measurements: TDXMeasurements | None
     reasons: tuple[str, ...]
 
@@ -128,6 +130,7 @@ def verify_attestation_bundle(
             attested=False,
             quote_version=None,
             pck_root_sha256="",
+            tcb_status="",
             measurements=None,
             reasons=("attestation bundle must be a JSON object",),
         )
@@ -148,6 +151,7 @@ def verify_attestation_bundle(
                 attested=False,
                 quote_version=None,
                 pck_root_sha256="",
+                tcb_status="",
                 measurements=None,
                 reasons=(f'attestation bundle field "{f}" must be a string',),
             )
@@ -167,6 +171,7 @@ def verify_attestation_bundle(
                 attested=False,
                 quote_version=None,
                 pck_root_sha256="",
+                tcb_status="",
                 measurements=None,
                 reasons=(f'attestation bundle field "{f}" must be a boolean',),
             )
@@ -287,6 +292,7 @@ def verify_attestation_bundle(
         attested=attested,
         quote_version=quote_version,
         pck_root_sha256=pck_root_sha256,
+        tcb_status=TCB_STATUS_NOT_EVALUATED if quote_signature_verified else "",
         measurements=measurements,
         reasons=tuple(reasons),
     )

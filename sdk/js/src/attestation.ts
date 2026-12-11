@@ -29,6 +29,7 @@ export {
 };
 
 export const MAX_ATTESTATION_BYTES = 512 * 1024;
+export const TCB_STATUS_NOT_EVALUATED = "not_evaluated" as const;
 
 export interface AttestationBundle {
   key_id?: string;
@@ -86,6 +87,8 @@ export interface AttestationVerificationResult {
   readonly attested: boolean;
   readonly quoteVersion: 4 | 5 | null;
   readonly pckRootSha256: string;
+  /** Intel PCS TCB level and PCK CRL collateral are not evaluated offline. */
+  readonly tcbStatus: typeof TCB_STATUS_NOT_EVALUATED | "";
   readonly measurements: TDXMeasurements | null;
   readonly reasons: readonly string[];
 }
@@ -155,6 +158,7 @@ export async function verifyAttestationBundle(
       attested: false,
       quoteVersion: null,
       pckRootSha256: "",
+      tcbStatus: "",
       measurements: null,
       reasons: [objErr ?? "invalid attestation bundle"],
     };
@@ -293,6 +297,7 @@ export async function verifyAttestationBundle(
     attested,
     quoteVersion,
     pckRootSha256,
+    tcbStatus: quoteSignatureVerified ? TCB_STATUS_NOT_EVALUATED : "",
     measurements,
     reasons,
   };

@@ -202,7 +202,9 @@ def fully_pinned(d: dict[str, Any]) -> None:
         old = d["compose"]["services"][name]["image"]
         new = old.replace("sha256:<pin>", DIGEST)
         d["compose"]["services"][name]["image"] = new
-        d["compose_text"] = d["compose_text"].replace(f"image: {old}", f"image: {new}")
+        d["compose_text"] = d["compose_text"].replace(old, new)
+    # db-import runs the gateway image through the YAML alias.
+    d["compose"]["services"]["db-import"]["image"] = d["compose"]["services"]["gateway"]["image"]
     d["compose_text"] = d["compose_text"].replace("# image-inputs-id: <pin>", f"# image-inputs-id: {INPUTS_ID}")
     d["compose_text"] = d["compose_text"].replace("# image-source-commit: <pin>", f"# image-source-commit: {SOURCE_COMMIT}")
     d["compose"]["services"]["tee-router"]["environment"]["TEE_ROUTER_BINARY_ZDR_PROOF_SHA256"] = "c" * 64
@@ -217,6 +219,8 @@ def many(*fns: Callable[[dict[str, Any]], None]) -> Callable[[dict[str, Any]], N
 
 
 DEBUG_SERVICE = {"image": "alpine@" + DIGEST, "logging": {"driver": "none"}}
+GW_ENV_END = "      TEE_ROUTER_INBOUND_TOKEN: ${TEE_ROUTER_INBOUND_TOKEN:?required}\n    volumes:\n"
+IMPORT_SHA_LINE = "      DB_IMPORT_SHA256: ${DB_IMPORT_SHA256:-}\n"
 
 CASES = [
     # top level and pin state
@@ -245,7 +249,7 @@ CASES = [
     Case("tag-only image", setkey("caddy", "image", "caddy:2"), "caddy: image must be exactly caddy:2.11.9-alpine"),
     Case("placeholder on non-malibu image", setkey("netns", "image", "registry.k8s.io/pause@sha256:<pin>"), "netns: image must be exactly"),
     Case("malibu image moved registry", setkey("gateway", "image", "docker.io/evil/gw@" + DIGEST), "registry and owner are fixed"),
-    Case("image-inputs-id removed", text("compose_text", "    # image-inputs-id: <pin>\n    image: ghcr.io/malibuai/malibu-core-gateway", "    image: ghcr.io/malibuai/malibu-core-gateway"), "needs `# image-inputs-id: <pin|64 hex>`"),
+    Case("image-inputs-id removed", text("compose_text", "    # image-inputs-id: <pin>\n    image: &gateway_image ghcr.io/malibuai/malibu-core-gateway", "    image: &gateway_image ghcr.io/malibuai/malibu-core-gateway"), "needs `# image-inputs-id: <pin|64 hex>`"),
     # hardening on every service
     Case("tee-router writable rootfs", setkey("tee-router", "read_only", False), "tee-router: read_only must be true"),
     Case("caddy writable rootfs", setkey("caddy", "read_only", False), "caddy: read_only must be true"),
@@ -299,6 +303,60 @@ CASES = [
     Case("confinement hash wrong", setenv("tee-router", "TEE_ROUTER_CONFINEMENT_HASH", "0" * 64), "TEE_ROUTER_CONFINEMENT_HASH must be sha256"),
     Case("proof hash garbage", setenv("tee-router", "TEE_ROUTER_BINARY_ZDR_PROOF_SHA256", "abc"), "TEE_ROUTER_BINARY_ZDR_PROOF_SHA256 must be"),
     Case("tee-router depends on caddy", setkey("tee-router", "depends_on", {"caddy": {"condition": "service_started"}}), "tee-router: depends_on"),
+    # db-import (one-time gateway.db import, deploy/tee/DB-IMPORT.md)
+    Case("db-import extra optional env", setenv("db-import", "DB_IMPORT_DEBUG", "${DB_IMPORT_DEBUG:-}"), "db-import: environment must be exactly"),
+    Case("db-import extra optional env line", both(IMPORT_SHA_LINE, IMPORT_SHA_LINE + "      DB_IMPORT_DEBUG: ${DB_IMPORT_DEBUG:-}\n"), "`$` is only allowed as"),
+    Case("db-import optional default on secret", setenv("db-import", "COORDINATOR_OPERATOR_KEY", "${COORDINATOR_OPERATOR_KEY:-}"), "db-import: environment COORDINATOR_OPERATOR_KEY must be ${COORDINATOR_OPERATOR_KEY:?...}"),
+    Case("db-import gateway secret added", setenv("db-import", "MACPROVIDER_KEY_HASH_SECRET", "${MACPROVIDER_KEY_HASH_SECRET:?required}"), "db-import: environment must be exactly"),
+    Case("db-import gateway secret line", both(IMPORT_SHA_LINE, IMPORT_SHA_LINE + "      MALIBU_ROUTER_API_KEY: ${MALIBU_ROUTER_API_KEY:?required}\n"), "db-import: environment must be exactly"),
+    Case("gateway optional default", setenv("gateway", "MALIBU_ROUTER_API_KEY", "${MALIBU_ROUTER_API_KEY:-}"), "gateway: environment MALIBU_ROUTER_API_KEY must be ${MALIBU_ROUTER_API_KEY:?...}"),
+    Case("tee-router optional default", setenv("tee-router", "TEE_ROUTER_UPSTREAM_URL", "${TEE_ROUTER_UPSTREAM_URL:-}"), "(required, no defaults)"),
+    Case("import env on gateway", setenv("gateway", "DB_IMPORT_URL", "${DB_IMPORT_URL:-}"), "gateway: environment DB_IMPORT_URL must be ${DB_IMPORT_URL:?...}"),
+    Case("import env line on gateway", both(GW_ENV_END, GW_ENV_END.replace("    volumes:\n", "      DB_IMPORT_URL: ${DB_IMPORT_URL:-}\n    volumes:\n")), "`$` is only allowed as"),
+    Case("db-import optional with default", setenv("db-import", "DB_IMPORT_URL", "${DB_IMPORT_URL:-https://x.example/db}"), "db-import: environment DB_IMPORT_URL must be ${DB_IMPORT_URL:-}"),
+    Case("db-import optional made required", setenv("db-import", "DB_IMPORT_KEY", "${DB_IMPORT_KEY:?required}"), "db-import: DB_IMPORT_KEY must be exactly ${DB_IMPORT_KEY:-}"),
+    Case("db-import optional to other var", setenv("db-import", "DB_IMPORT_SHA256", "${DB_IMPORT_URL:-}"), "db-import: environment DB_IMPORT_SHA256 must be ${DB_IMPORT_SHA256:-}"),
+    Case("db-import optional literal", setenv("db-import", "DB_IMPORT_KEY", "c2VjcmV0"), "db-import: environment DB_IMPORT_KEY must be a ${DB_IMPORT_KEY:-} reference, not a literal"),
+    Case("db-import optional literal url", setenv("db-import", "DB_IMPORT_URL", "https://x.example/db"), "db-import: environment DB_IMPORT_URL must be a ${DB_IMPORT_URL:-} reference, not a literal"),
+    Case("db-import optional env missing", lambda d: svc("db-import")(d)["environment"].pop("DB_IMPORT_SHA256"), "db-import: environment must be exactly"),
+    Case("db-import socket env missing", lambda d: svc("db-import")(d)["environment"].pop("DB_IMPORT_EVENT_SOCKET"), "db-import: environment must be exactly"),
+    Case("db-import socket env moved", setenv("db-import", "DB_IMPORT_EVENT_SOCKET", "/tmp/dstack.sock"), "DB_IMPORT_EVENT_SOCKET must be the literal '/var/run/dstack.sock'"),
+    Case("db-import socket env from env", setenv("db-import", "DB_IMPORT_EVENT_SOCKET", "${DB_IMPORT_EVENT_SOCKET:?x}"), "DB_IMPORT_EVENT_SOCKET must be the literal"),
+    Case("db-import socket env optional", setenv("db-import", "DB_IMPORT_EVENT_SOCKET", "${DB_IMPORT_EVENT_SOCKET:-}"), "DB_IMPORT_EVENT_SOCKET must be the literal"),
+    Case("db-import image differs", setkey("db-import", "image", "ghcr.io/malibuai/malibu-core-gateway@" + DIGEST), "db-import: image must equal the gateway image"),
+    Case("db-import own image", setkey("db-import", "image", "ghcr.io/malibuai/malibu-core-db-import@" + DIGEST), "db-import: image must equal the gateway image"),
+    Case("db-import alias replaced", both("    image: *gateway_image\n", "    image: alpine@" + DIGEST + "\n"), "db-import: image must equal the gateway image"),
+    Case("db-import command without import", setkey("db-import", "command", ["-config", "/etc/malibu/gateway.yaml"]), "db-import: command must be exactly"),
+    Case("db-import command other config", setkey("db-import", "command", ["-config", "/tmp/gateway.yaml", "-import-db"]), "db-import: command must be exactly"),
+    Case("db-import entrypoint", setkey("db-import", "entrypoint", ["/bin/sh"]), "db-import: keys not allowed"),
+    Case("db-import user root", setkey("db-import", "user", "0:0"), "db-import: keys not allowed"),
+    Case("db-import ports", setkey("db-import", "ports", ["9443:9443"]), "db-import: keys not allowed"),
+    Case("db-import writable rootfs", setkey("db-import", "read_only", False), "db-import: read_only must be true"),
+    Case("db-import cap_drop removed", delkey("db-import", "cap_drop"), "db-import: cap_drop must be [ALL]"),
+    Case("db-import no-new-privileges removed", setkey("db-import", "security_opt", []), "db-import: security_opt must be exactly"),
+    Case("db-import seccomp unconfined", setkey("db-import", "security_opt", [ctc.NNP, "seccomp:unconfined"]), "db-import: security_opt must be exactly"),
+    Case("db-import ipc host", setkey("db-import", "ipc", "host"), "db-import: ipc must be private"),
+    Case("db-import ulimits removed", delkey("db-import", "ulimits"), "db-import: ulimits must be"),
+    Case("db-import logging json-file", setkey("db-import", "logging", {"driver": "json-file"}), "db-import: logging must be exactly driver none"),
+    Case("db-import restart unless-stopped", setkey("db-import", "restart", "unless-stopped"), "db-import: restart must be 'no'"),
+    Case("db-import restart default", delkey("db-import", "restart"), "db-import: restart must be 'no'"),
+    Case("db-import tmpfs exec", setkey("db-import", "tmpfs", ["/tmp:rw,size=32m"]), "db-import: tmpfs must be exactly"),
+    Case("db-import tmpfs size", setkey("db-import", "tmpfs", ["/tmp:rw,noexec,nosuid,nodev,size=1g"]), "db-import: tmpfs must be exactly"),
+    Case("db-import socket not read-only", lambda d: svc("db-import")(d)["volumes"][2].__setitem__("read_only", False), "db-import: mounts must be exactly"),
+    Case("db-import socket short form rw", lambda d: svc("db-import")(d)["volumes"].__setitem__(2, "/var/run/dstack.sock:/var/run/dstack.sock"), "db-import: mounts must be exactly"),
+    Case("db-import socket missing", lambda d: svc("db-import")(d)["volumes"].pop(2), "db-import: mounts must be exactly"),
+    Case("db-import extra host path", lambda d: svc("db-import")(d)["volumes"].append({"type": "bind", "source": "/", "target": "/host", "read_only": True}), "db-import: mounts must be exactly"),
+    Case("db-import config rw", lambda d: svc("db-import")(d)["volumes"].__setitem__(0, "staging-config:/etc/malibu"), "db-import: mounts must be exactly"),
+    Case("db-import data elsewhere", lambda d: svc("db-import")(d)["volumes"].__setitem__(1, "gateway-data:/data"), "db-import: mounts must be exactly"),
+    Case("db-import in netns", lambda d: (svc("db-import")(d).pop("networks"), svc("db-import")(d).__setitem__("network_mode", "service:netns")), "db-import: keys not allowed"),
+    Case("db-import ip moved", lambda d: svc("db-import")(d)["networks"]["edge"].__setitem__("ipv4_address", "172.30.250.5"), "db-import: must be on network edge only, at 172.30.250.4"),
+    Case("db-import network removed", delkey("db-import", "networks"), "db-import: must be on network edge only"),
+    Case("db-import depends_on dropped", delkey("db-import", "depends_on"), "db-import: depends_on must be exactly"),
+    Case("gateway depends_on import dropped", lambda d: svc("gateway")(d)["depends_on"].pop("db-import"), "gateway: depends_on must be exactly"),
+    Case("gateway depends_on import condition dropped", lambda d: svc("gateway")(d)["depends_on"]["db-import"].pop("condition"), "gateway: depends_on must be exactly"),
+    Case("gateway depends_on import started only", lambda d: svc("gateway")(d)["depends_on"]["db-import"].__setitem__("condition", "service_started"), "gateway: depends_on must be exactly"),
+    Case("gateway depends_on import restart", lambda d: svc("gateway")(d)["depends_on"]["db-import"].__setitem__("restart", True), "gateway: depends_on must be exactly"),
+    Case("db-import service removed", lambda d: d["compose"]["services"].pop("db-import"), "services must be exactly"),
     # overlay
     Case("overlay drift", setkey("tee-router", "pids_limit", 100), "pids_limit must match overlay tee-router"),
     Case("overlay profile changed", lambda d: d["overlay"]["services"]["tee-router"].__setitem__("security_opt", [ctc.NNP]), "overlay tee-router no longer uses"),
@@ -464,7 +522,7 @@ CASES = [
     Case("pinned state with <pin> source commit", pinned_images, "image-source-commit must be 40 hex while pinned"),
     Case("unpinned with hex source commit", unpinned_hex("source"), "image-source-commit must be the literal <pin> while unpinned"),
     Case("pinned with two source commits", pinned_split_sources, "both `# image-source-commit:` lines must be equal"),
-    Case("source commit line removed", ftext("    # image-source-commit: <pin>\n    # image-inputs-id: <pin>\n    image: ghcr.io/malibuai/malibu-core-gateway", "    # image-inputs-id: <pin>\n    image: ghcr.io/malibuai/malibu-core-gateway"), "needs `# image-source-commit: <pin|40 hex>`"),
+    Case("source commit line removed", ftext("    # image-source-commit: <pin>\n    # image-inputs-id: <pin>\n    image: &gateway_image ghcr.io/malibuai/malibu-core-gateway", "    # image-inputs-id: <pin>\n    image: &gateway_image ghcr.io/malibuai/malibu-core-gateway"), "needs `# image-source-commit: <pin|40 hex>`"),
     Case("compose carriage return", lambda d: d.__setitem__("compose_text", d["compose_text"].replace("services:\n", "services:\r\n", 1)), "docker-compose.staging.yaml: carriage return"),
     Case("pre-launch carriage return", lambda d: d.__setitem__("prelaunch", d["prelaunch"].replace("\n", "\r\n", 1)), "pre-launch.sh: carriage return"),
     Case("phala pp as integer", lambda d: d["phala"]["port_policy"]["ports"][0].__setitem__("pp", 1), "must be {port = <int>, pp = <bool>}"),
@@ -477,6 +535,7 @@ CASES = [
     Case("README stale profile sha", lambda d: d.__setitem__("readme", d["readme"].replace(hashlib.sha256(d["profile"]).hexdigest(), "e" * 64)), "must quote the seccomp profile sha256"),
     Case("README env missing", readme("  - `MALIBU_ROUTER_API_KEY`;\n", ""), "Required environment must list exactly"),
     Case("README env extra", readme("  - `MALIBU_ROUTER_API_KEY`;\n", "  - `MALIBU_ROUTER_API_KEY`;\n  - `DEBUG_TOKEN`;\n"), "Required environment must list exactly"),
+    Case("README optional env missing", readme("  - `DB_IMPORT_SHA256`.\n", ""), "Required environment must list exactly"),
 ]
 
 

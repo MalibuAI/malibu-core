@@ -215,10 +215,49 @@ class VerifyAppComposeTest(unittest.TestCase):
             errs = vac.verify(json.dumps(doc, sort_keys=True).encode(), deploy)[0]
             self.assertTrue(any(KP_PIN_ERR in e for e in errs), errs)
 
-    def test_expected_envs_are_the_documented_sixteen(self) -> None:
-        self.assertEqual(len(GOOD["allowed_envs"]), 16)
+    def test_expected_envs_are_the_documented_nineteen(self) -> None:
+        self.assertEqual(len(GOOD["allowed_envs"]), 19)
         self.assertIn("COORDINATOR_CLIENT_CERT_PEM", GOOD["allowed_envs"])
         self.assertIn("COORDINATOR_CLIENT_KEY_PEM", GOOD["allowed_envs"])
+        for name in ("DB_IMPORT_URL", "DB_IMPORT_KEY", "DB_IMPORT_SHA256"):
+            self.assertIn(name, GOOD["allowed_envs"])
+        # A literal, never an encrypted env (it is part of the measured compose).
+        self.assertNotIn("DB_IMPORT_EVENT_SOCKET", GOOD["allowed_envs"])
+        # The config-init script's escaped `$${NAME:-}` is not a reference.
+        self.assertIn("$${GATEWAY_PUBLIC_BASE_URL:-}", COMPOSE)
+        self.assertEqual(vac.optional_env_refs(COMPOSE), set(vac.OPTIONAL_ENVS))
+
+    def test_missing_optional_envs_explained(self) -> None:
+        envs = [e for e in GOOD["allowed_envs"] if e not in vac.OPTIONAL_ENVS]
+        self.assertEqual(len(envs), 16)
+        errs = errors_for(mutated(allowed_envs=envs))
+        self.assertTrue(any("allowed_envs must be exactly" in e for e in errs), errs)
+        hint = [e for e in errs if e.startswith("allowed_envs lacks the optional import names")]
+        self.assertEqual(len(hint), 1, errs)
+        self.assertIn("['DB_IMPORT_KEY', 'DB_IMPORT_SHA256', 'DB_IMPORT_URL']", hint[0])
+        self.assertIn("EMPTY values", hint[0])
+        # Only the optional names trigger the hint.
+        errs = errors_for(mutated(allowed_envs=GOOD["allowed_envs"][1:]))
+        self.assertFalse(any("lacks the optional import names" in e for e in errs), errs)
+
+    def test_escaped_required_ref_is_not_a_reference(self) -> None:
+        self.assertEqual(vac.expected_allowed_envs("x: $${NOT_A_REF:?x}\ny: ${REQ:?x}\n"), {"REQ"})
+
+    def test_optional_env_policy(self) -> None:
+        self.assertEqual(vac.expected_allowed_envs("A: ${DB_IMPORT_URL:-}\nB: ${OTHER:-}\nC: ${REQ:?x}\n"),
+                         {"DB_IMPORT_URL", "REQ"})
+        self.assertEqual(vac.expected_allowed_envs("A: ${DB_IMPORT_URL:-x}\n"), set())
+        with TemporaryDirectory() as tmp:
+            deploy = Path(tmp) / "tee"
+            shutil.copytree(vac.DEPLOY_DIR, deploy, ignore=shutil.ignore_patterns("__pycache__"))
+            path = deploy / "docker-compose.staging.yaml"
+            compose = COMPOSE.replace("${TEE_ROUTER_UPSTREAM_URL:?required}", "${TEE_ROUTER_UPSTREAM_URL:-}", 1)
+            self.assertNotEqual(compose, COMPOSE)
+            path.write_text(compose)
+            envs = sorted(vac.expected_allowed_envs(compose))
+            doc = mutated(docker_compose_file=compose, allowed_envs=envs)
+            errs = vac.verify(json.dumps(doc, sort_keys=True).encode(), deploy)[0]
+            self.assertTrue(any("is only allowed for" in e and "TEE_ROUTER_UPSTREAM_URL" in e for e in errs), errs)
 
     def test_mutations_fail(self) -> None:
         for name, (doc, expect) in CASES.items():

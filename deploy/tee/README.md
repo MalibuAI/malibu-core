@@ -17,7 +17,8 @@ and [Known limits](#known-limits).
 | `image_inputs.py` | Defines the image inputs, the content-derived `image-inputs-id`, the build-context export, the fixed `SOURCE_DATE_EPOCH`, the pins (image-source-commit check and comparison), CI change detection and the build state (tests: `scripts/tests/test_tee_image_inputs.py`). |
 | `buildkit-image.txt` | The pinned BuildKit image. `build-images.sh` creates its builder from it; it is an image input. |
 | `verify_app_compose.py` | Runs from the `origin/main` tip and checks a deployed `app_compose.json` against `--commit X`, read as git objects only after X is proven reviewed (on `origin/main`'s first-parent chain, `ci-required` green) and passes `--require-pinned`; prints `compose_hash` (tests: `scripts/tests/test_verify_app_compose.py`). |
-| `docker-compose.staging.yaml` | The measured compose file: services `config-init`, `netns`, `caddy`, `gateway`, `tee-router`, and the gateway config and Caddyfile templates. |
+| `docker-compose.staging.yaml` | The measured compose file: services `config-init`, `netns`, `caddy`, `db-import`, `gateway`, `tee-router`, and the gateway config and Caddyfile templates. |
+| `DB-IMPORT.md` | Runbook for the one-time encrypted `gateway.db` import that the `db-import` service runs (see [One-time database import](#one-time-database-import-db-import)). |
 | `pre-launch.sh` | The measured `pre_launch_script`. It installs `security/confinement/gateway-tee.seccomp.json` (embedded byte for byte) at `/dstack/malibu-confinement/` and stops the launch unless its sha256 matches. |
 | `phala.toml` | Phala CLI project file: the compose file, the env file name, `public_logs = false`, `public_sysinfo = false`, `public_tcbinfo = true`, and the port policy. |
 | `../../.dockerignore` | Allowlist build context: only `gateway/`, `ehbp/`, `relayblind/` and `ss58/`, minus local state, configs and secrets. |
@@ -90,7 +91,10 @@ and platform fields.
   - `GATEWAY_PUBLIC_BASE_URL`, `COORDINATOR_BUYER_URL`,
     `COORDINATOR_OPERATOR_URL`, `ROUTER_BACKEND_BASE_URL` and
     `TEE_ROUTER_UPSTREAM_URL`;
-  - `TEE_STAGING_MODEL_ID` and `TEE_STAGING_UPSTREAM_MODEL_ID`.
+  - `TEE_STAGING_MODEL_ID` and `TEE_STAGING_UPSTREAM_MODEL_ID`;
+  - the optional `DB_IMPORT_URL`, `DB_IMPORT_KEY` and `DB_IMPORT_SHA256`
+    (the import itself is measured by its runtime event, see
+    [DB-IMPORT.md](DB-IMPORT.md)).
 
   These endpoints are configured per deployment through encrypted env vars.
 - **The `tee` boundary.** tee-router decrypts EHBP requests inside the CVM
@@ -108,8 +112,8 @@ and platform fields.
 
 `gateway` and `tee-router` carry every setting of
 `security/confinement/malibu-core-tee.compose.confinement.yaml` (where
-`macprovider-gateway` is our `gateway`). `config-init`, `netns` and `caddy`
-get the same baseline:
+`macprovider-gateway` is our `gateway`). `config-init`, `netns`, `caddy` and
+`db-import` get the same baseline:
 
 - `read_only`, `cap_drop: [ALL]`, `no-new-privileges`, private IPC;
 - a PID limit and a `core` ulimit of 0;
@@ -144,18 +148,53 @@ The checker enforces all of this as an allowlist. Documented exceptions:
 
 tee-router runs from RAM only: read-only rootfs, tmpfs only on `/tmp`, no key
 file (the HPKE identity is generated in memory). Its only mount is the
-read-only bind of `/var/run/dstack.sock`, used for TDX quotes; tee-router is
-the only service that mounts it. The gateway database
+read-only bind of `/var/run/dstack.sock`, used for TDX quotes. The only other
+service that mounts it (read-only, the same bind) is `db-import`, which emits
+the `malibu-db-import` runtime event through it. The gateway database
 (`/var/lib/malibu-gateway/gateway.db` plus `settlement-journal/`) lives on
 the named volume `gateway-data`, on the KMS-encrypted disk.
 
 `config-init` is a one-shot container that runs from the pinned Caddy image
 with a read-only rootfs, no network and no capabilities. It writes only to the
-`staging-config` volume, which is mounted read-only into `caddy` and `gateway`.
+`staging-config` volume, which is mounted read-only into `caddy`, `db-import`
+and `gateway`.
 Compose's `configs: content:` is not used because Compose refuses it for
 `read_only` services. `caddy` and `gateway` depend on config-init with
 `condition: service_completed_successfully` and `restart: true`, so a re-run
 of config-init (new env values) restarts them on the new config.
+
+### One-time database import (`db-import`)
+
+`db-import` runs `gateway -config /etc/malibu/gateway.yaml -import-db` as a
+one-shot (`restart: "no"`) before the gateway on every boot; the runbook is
+[DB-IMPORT.md](DB-IMPORT.md).
+
+- **Image:** the gateway's pinned image, through the YAML alias
+  `*gateway_image` (one pin; the checker requires the two to be equal).
+- **Mounts:** `staging-config` read-only (the gateway config, for
+  `storage.db_path`), `gateway-data` read-write at the gateway's path, and the
+  read-only bind of `/var/run/dstack.sock`; no other host path.
+- **Env:** only the three optional import values as `${NAME:-}` (the only
+  `:-` references the checker accepts, and only in this service) and `DB_IMPORT_EVENT_SOCKET: /var/run/dstack.sock` as a literal,
+  so the measured compose fixes where the event goes. No gateway secret:
+  the step reads only `storage.db_path` (and `storage.driver`) from the
+  config and resolves none of its `env:` secrets.
+- **Network:** `edge` at 172.30.250.4, for the outbound https download; no
+  ports, not in the `netns` namespace.
+- **Order:** it depends on config-init (`service_completed_successfully`), and
+  the gateway depends on it with `condition: service_completed_successfully`
+  (no `restart: true`), the same Compose mechanism that already orders
+  config-init before caddy and the gateway. On a clean boot this ordering
+  keeps the gateway down when the import step fails or is skipped, including
+  a failed re-measurement of an imported database. After an unclean shutdown
+  dockerd may restart the gateway (`unless-stopped`) before compose runs
+  `db-import`; then the gateway binary's per-boot proof check (exit code 4)
+  is what keeps an imported database from being served until `db-import`
+  has run on this boot (DB-IMPORT.md "Per-boot proof").
+
+A normal deploy leaves the three import values empty: the step then imports
+nothing and exits 0 (it still re-emits the event if the volume holds an
+imported database).
 
 ## Required environment (names only)
 
@@ -181,6 +220,15 @@ env vars.
   - `ROUTER_BACKEND_BASE_URL`;
   - `TEE_ROUTER_UPSTREAM_URL`;
   - `TEE_STAGING_MODEL_ID` and `TEE_STAGING_UPSTREAM_MODEL_ID`.
+- **Optional, one-time database import** (`${NAME:-}`; all three or none,
+  see [DB-IMPORT.md](DB-IMPORT.md)). The names must ALWAYS be in the env
+  file, with EMPTY values on a normal deploy (`DB_IMPORT_URL=` and so on):
+  the CLI builds `allowed_envs` from the env file's keys, and
+  `verify_app_compose.py` requires all 19 names. After an import, blank the
+  values; do not remove the names.
+  - `DB_IMPORT_URL`;
+  - `DB_IMPORT_KEY`;
+  - `DB_IMPORT_SHA256`.
 
 GitHub OAuth, wallet sessions, instant signup (config and kill switch) and demo
 sessions (`kill_switch.demo_only`) are off. `features.instant_signup.enabled:
@@ -204,6 +252,12 @@ The policy is stored in `app-compose.json`, so it is measured. Deploy from
 phala deploy --pre-launch-script pre-launch.sh       # new CVM
 phala deploy --pre-launch-script pre-launch.sh --cvm-id <vm-uuid>   # update
 ```
+
+The CLI reads the env file named in `phala.toml` (`.env.staging`), encrypts
+its values and takes `allowed_envs` from its keys. It must hold every name
+under "Required environment", including the three `DB_IMPORT_*` names with
+empty values on a normal deploy; a missing name changes `allowed_envs` and
+`verify_app_compose.py` refuses the document.
 
 `phala.toml` has no pre-launch key (phala CLI 1.3.1), so pass the flag every
 time. You need a CLI with `phala port-policy`; older releases ignore the table
@@ -471,7 +525,8 @@ All four steps are required; each proves one link of the chain.
    Document: strict JSON (no duplicate keys, no raw CR); every key known and
    the keys this deployment sets present; `docker_compose_file` and
    `pre_launch_script` byte-equal to the repo files; `allowed_envs` exactly
-   the compose file's `${NAME:?...}` names (the 16 under "Required
+   the compose file's `${NAME:?...}` names plus its `${NAME:-}` names, which
+   may only be the three optional DB_IMPORT_* values (the 19 under "Required
    environment"); `port_policy` equal to `phala.toml` with exact JSON types;
    `runner` `docker-compose`; `public_logs`/`public_sysinfo` false,
    `public_tcbinfo` and `secure_time` true; KMS key provider, no local key

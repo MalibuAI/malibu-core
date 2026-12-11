@@ -225,7 +225,7 @@ def pin_block(source: str, inputs: str, gateway: str, tee_router: str, proof: st
         "x-malibu-pin-state: pinned\n"
         f"    # image-source-commit: {source}\n"
         f"    # image-inputs-id: {inputs}\n"
-        f"    image: ghcr.io/malibuai/malibu-core-gateway@{gateway}\n"
+        f"    image: &gateway_image ghcr.io/malibuai/malibu-core-gateway@{gateway}\n"
         f"    # image-source-commit: {source}\n"
         f"    # image-inputs-id: {inputs}\n"
         f"    image: ghcr.io/malibuai/malibu-core-tee-router@{tee_router}\n"
@@ -239,7 +239,8 @@ def read_pins(compose_text: str) -> dict[str, list[str]]:
         "state": state,
         "image-source-commit": re.findall(r"^    # image-source-commit: (\S+)$", compose_text, re.M),
         "image-inputs-id": re.findall(r"^    # image-inputs-id: (\S+)$", compose_text, re.M),
-        "gateway": re.findall(r"^    image: ghcr\.io/malibuai/malibu-core-gateway@(\S+)$", compose_text, re.M),
+        # `&gateway_image`: db-import runs the same image through a YAML alias.
+        "gateway": re.findall(r"^    image: (?:&gateway_image )?ghcr\.io/malibuai/malibu-core-gateway@(\S+)$", compose_text, re.M),
         "tee-router": re.findall(r"^    image: ghcr\.io/malibuai/malibu-core-tee-router@(\S+)$", compose_text, re.M),
         "proof": re.findall(r"^      TEE_ROUTER_BINARY_ZDR_PROOF_SHA256: (\S+)$", compose_text, re.M),
     }
@@ -385,8 +386,13 @@ def check_public(images: list[tuple[str, str]], fetch: Fetch = _http) -> list[st
 
 
 def pinned_images(compose_text: str) -> list[tuple[str, str]]:
+    """Exactly one gateway and one tee-router digest (db-import reuses the
+    gateway's through the YAML alias); anything else fails."""
     pins = read_pins(compose_text)
-    return [(f"malibuai/malibu-core-{k}", d) for k in ("gateway", "tee-router") for d in pins[k]]
+    for k in ("gateway", "tee-router"):
+        if len(pins[k]) != 1:
+            raise SystemExit(f"compose needs exactly one pinned {k} image line, found {len(pins[k])}")
+    return [(f"malibuai/malibu-core-{k}", pins[k][0]) for k in ("gateway", "tee-router")]
 
 
 def compare(compose_text: str, source: str, inputs: str, gateway: str, tee_router: str, proof: str) -> list[str]:

@@ -15,7 +15,8 @@ Two layers, both fail closed:
 2. Invariants. Independently of the canonical text, the parsed files must
    keep the security invariants (hardening on every service, exact mounts,
    ports, images, commands and security_opt, the confinement overlay,
-   `${NAME:?...}`-only secrets, `$`-free templates, single validated
+   `${NAME:?...}`-only secrets (the three optional DB_IMPORT_* values of the
+   db-import one-shot are the only `${NAME:-}`), `$`-free templates, single validated
    placeholders, the gateway config key allowlist and security flags, the
    Caddyfile PROXY / client-IP rules, the port policy and the seccomp
    installation). This catches a reviewer updating the canonical text and the
@@ -60,6 +61,7 @@ NNP = "no-new-privileges:true"
 EDGE = "edge"
 CADDY_IP = "172.30.250.2"
 NETNS_IP = "172.30.250.3"
+DB_IMPORT_IP = "172.30.250.4"
 GATEWAY_PORT = 9443
 PUBLISHED_PORT = 8080
 TEE_ROUTER_LISTEN = "127.0.0.1:18443"
@@ -129,6 +131,8 @@ NON_ASCII_RE = re.compile(r"[^\x20-\x7e\n]")
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 SECRET_ENV_RE = re.compile(r"(KEY|TOKEN|SECRET|PASSWORD)")
 REQUIRED_REF_RE = re.compile(r"^\$\{(?P<name>[A-Z][A-Z0-9_]*):\?[^}$]*\}$")
+# `${NAME:-}` (empty default, nothing else): only the optional db-import env.
+OPTIONAL_REF_RE = re.compile(r"^\$\{(?P<name>[A-Z][A-Z0-9_]*):-\}$")
 SECRET_FIELD_RE = re.compile(r"(^|_)(key|secret|token|password)$|^api_key$")
 
 # Pin fields: the only parts of the compose file that may differ from the
@@ -137,7 +141,7 @@ PIN_PATTERNS = [
     (re.compile(r"^(x-malibu-pin-state: )(pinned|unpinned)$", re.M), 1),
     (re.compile(r"^(    # image-source-commit: )(<pin>|[0-9a-f]{40})$", re.M), 2),
     (re.compile(r"^(    # image-inputs-id: )(<pin>|[0-9a-f]{64})$", re.M), 2),
-    (re.compile(r"^(    image: ghcr\.io/malibuai/malibu-core-(?:gateway|tee-router)@sha256:)(<pin>|[0-9a-f]{64})$", re.M), 2),
+    (re.compile(r"^(    image: (?:&gateway_image )?ghcr\.io/malibuai/malibu-core-(?:gateway|tee-router)@sha256:)(<pin>|[0-9a-f]{64})$", re.M), 2),
     (re.compile(r"^(      TEE_ROUTER_BINARY_ZDR_PROOF_SHA256: )(<pin>|[0-9a-f]{64})$", re.M), 1),
 ]
 PIN_TOKEN = "<PIN>"
@@ -157,7 +161,10 @@ ALLOWED_KEYS = {
     "gateway": HARDENING
     | {"image", "command", "depends_on", "network_mode", "environment", "volumes", "tmpfs"},
     "tee-router": HARDENING | {"image", "depends_on", "network_mode", "environment", "volumes", "tmpfs"},
+    "db-import": HARDENING | {"image", "command", "depends_on", "networks", "environment", "volumes", "tmpfs"},
 }
+# Services that run another service's pinned image (a YAML alias in the file).
+SAME_IMAGE_AS = {"db-import": "gateway"}
 EXPECTED_DEPENDS_ON = {
     "config-init": None,
     "netns": None,
@@ -167,9 +174,11 @@ EXPECTED_DEPENDS_ON = {
     },
     "gateway": {
         "config-init": {"condition": "service_completed_successfully", "restart": True},
+        "db-import": {"condition": "service_completed_successfully"},
         "netns": {"condition": "service_started"},
     },
     "tee-router": {"netns": {"condition": "service_started"}},
+    "db-import": {"config-init": {"condition": "service_completed_successfully"}},
 }
 EXPECTED_SECURITY_OPT = {
     "config-init": [NNP],
@@ -177,13 +186,16 @@ EXPECTED_SECURITY_OPT = {
     "caddy": [NNP],
     "gateway": [NNP],
     "tee-router": [NNP, f"seccomp:{SECCOMP_PATH}"],
+    "db-import": [NNP],
 }
+DSTACK_SOCKET_MOUNT = {"type": "bind", "source": DSTACK_SOCKET, "target": DSTACK_SOCKET, "read_only": True}
 EXPECTED_MOUNTS: dict[str, list[Any]] = {
     "config-init": ["staging-config:/out"],
     "netns": [],
     "caddy": ["staging-config:/etc/malibu:ro"],
     "gateway": ["staging-config:/etc/malibu:ro", "gateway-data:/var/lib/malibu-gateway"],
-    "tee-router": [{"type": "bind", "source": DSTACK_SOCKET, "target": DSTACK_SOCKET, "read_only": True}],
+    "tee-router": [DSTACK_SOCKET_MOUNT],
+    "db-import": ["staging-config:/etc/malibu:ro", "gateway-data:/var/lib/malibu-gateway", DSTACK_SOCKET_MOUNT],
 }
 EXPECTED_TMPFS = {
     "config-init": [],
@@ -191,6 +203,7 @@ EXPECTED_TMPFS = {
     "caddy": ["/tmp:rw,noexec,nosuid,nodev,size=16m"],
     "gateway": ["/tmp:rw,noexec,nosuid,nodev,size=32m"],
     "tee-router": ["/tmp:rw,noexec,nosuid,nodev,size=16m"],
+    "db-import": ["/tmp:rw,noexec,nosuid,nodev,size=32m"],
 }
 EXPECTED_NETWORK_MODE = {
     "config-init": "none",
@@ -198,13 +211,15 @@ EXPECTED_NETWORK_MODE = {
     "caddy": None,
     "gateway": "service:netns",
     "tee-router": "service:netns",
+    "db-import": None,
 }
-EXPECTED_EDGE_IP = {"netns": NETNS_IP, "caddy": CADDY_IP}
+EXPECTED_EDGE_IP = {"netns": NETNS_IP, "caddy": CADDY_IP, "db-import": DB_IMPORT_IP}
 EXPECTED_COMMAND = {
     "gateway": ["-config", "/etc/malibu/gateway.yaml"],
+    "db-import": ["-config", "/etc/malibu/gateway.yaml", "-import-db"],
     "caddy": ["caddy", "run", "--adapter", "caddyfile", "--config", "/etc/malibu/Caddyfile"],
 }
-EXPECTED_RESTART = {"config-init": "no"}
+EXPECTED_RESTART = {"config-init": "no", "db-import": "no"}
 # Overlay service -> staging service, and overlay keys a single-file dstack
 # compose cannot carry verbatim (README "Hardening").
 OVERLAY_SERVICES = {"tee-router": "tee-router", "macprovider-gateway": "gateway"}
@@ -231,6 +246,13 @@ GATEWAY_ENV = {
     "TEE_ROUTER_INBOUND_TOKEN",
 }
 CADDY_ENV = {"XDG_CONFIG_HOME": "/tmp/caddy-config", "XDG_DATA_HOME": "/tmp/caddy-data"}
+# db-import (deploy/tee/DB-IMPORT.md) reads only storage.db_path from the
+# gateway config, so it carries no gateway secret: only the three optional
+# import values (`${NAME:-}`: a normal deploy leaves them empty) and the event
+# socket as a literal, so the measured compose fixes it.
+DB_IMPORT_OPTIONAL_ENV = {"DB_IMPORT_URL", "DB_IMPORT_KEY", "DB_IMPORT_SHA256"}
+DB_IMPORT_LITERAL_ENV = {"DB_IMPORT_EVENT_SOCKET": DSTACK_SOCKET}
+DB_IMPORT_ENV = DB_IMPORT_OPTIONAL_ENV | set(DB_IMPORT_LITERAL_ENV)
 PRELAUNCH_BEGIN = "cat >\"$malibu_tmp\" <<'MALIBU_SECCOMP_PROFILE_EOF' || malibu_fail \"write $malibu_tmp\"\n"
 PRELAUNCH_END = "\nMALIBU_SECCOMP_PROFILE_EOF\n"
 
@@ -618,6 +640,9 @@ def check(
             errors.append(f"{name}: image must not be templated")
         elif name in THIRD_PARTY_IMAGES and image != THIRD_PARTY_IMAGES[name]:
             errors.append(f"{name}: image must be exactly {THIRD_PARTY_IMAGES[name]}")
+        elif name in SAME_IMAGE_AS:
+            if image != str(services[SAME_IMAGE_AS[name]].get("image", "")):
+                errors.append(f"{name}: image must equal the {SAME_IMAGE_AS[name]} image (one pin)")
         elif name not in THIRD_PARTY_IMAGES and not image.startswith(malibu):
             errors.append(f"{name}: image must be {malibu}<digest> (registry and owner are fixed)")
         if svc.get("depends_on") != EXPECTED_DEPENDS_ON[name]:
@@ -656,10 +681,16 @@ def check(
         if (svc.get("ports") or []) != want_ports:
             errors.append(f"{name}: ports must be exactly {want_ports}")
         for key, value in _env(svc).items():
-            if "${" in value:
+            if "${" in value and name == "db-import" and key in DB_IMPORT_OPTIONAL_ENV:
+                m = OPTIONAL_REF_RE.match(value)
+                if not m or m.group("name") != key:
+                    errors.append(f"{name}: environment {key} must be ${{{key}:-}} (optional, empty default)")
+            elif "${" in value:
                 m = REQUIRED_REF_RE.match(value)
                 if not m or m.group("name") != key:
                     errors.append(f"{name}: environment {key} must be ${{{key}:?...}} (required, no defaults)")
+            elif name == "db-import" and key in DB_IMPORT_OPTIONAL_ENV:
+                errors.append(f"{name}: environment {key} must be a ${{{key}:-}} reference, not a literal")
             elif SECRET_ENV_RE.search(key) and key not in TEE_ROUTER_HASH_ENV:
                 errors.append(f"{name}: environment {key} must be a ${{{key}:?...}} reference, not a literal")
 
@@ -670,6 +701,17 @@ def check(
     gw_env = _env(services["gateway"])
     if set(gw_env) != GATEWAY_ENV:
         errors.append(f"gateway: environment must be exactly {sorted(GATEWAY_ENV)}")
+
+    # --- db-import ----------------------------------------------------------------
+    di_env = _env(services["db-import"])
+    if set(di_env) != DB_IMPORT_ENV:
+        errors.append(f"db-import: environment must be exactly {sorted(DB_IMPORT_ENV)}")
+    for key in sorted(DB_IMPORT_OPTIONAL_ENV):
+        if di_env.get(key) != f"${{{key}:-}}":
+            errors.append(f"db-import: {key} must be exactly ${{{key}:-}} (optional, empty default)")
+    for key, want in DB_IMPORT_LITERAL_ENV.items():
+        if di_env.get(key) != want:
+            errors.append(f"db-import: {key} must be the literal {want!r} (measured, matches the socket mount)")
 
     # --- tee-router -------------------------------------------------------------
     tr_env = _env(services["tee-router"])
@@ -943,7 +985,8 @@ def check_readme(readme: str, compose_text: str, profile: bytes) -> list[str]:
     quoted = re.findall(r"checks its sha256\s*\(`([0-9a-f]{64})`\)", readme)
     if quoted != [sha]:
         errors.append(f"README: `checks its sha256 (...)` must quote the seccomp profile sha256 {sha}, found {quoted}")
-    names = set(re.findall(r"\$\{([A-Z][A-Z0-9_]*):\?", compose_text))
+    # `$${...}` is an escaped dollar (config-init script), not a reference.
+    names = set(re.findall(r"(?<!\$)\$\{([A-Z][A-Z0-9_]*):(?:\?|-\})", compose_text))
     m = re.search(r"## Required environment \(names only\)\n(.*?)\n## ", readme, re.S)
     listed = set(re.findall(r"`([A-Z][A-Z0-9_]{2,})`", m.group(1))) if m else set()
     if listed != names:
@@ -980,12 +1023,33 @@ def _config_init_command_lines(compose_text: str) -> set[int]:
 
 
 ENV_REF_LINE_RE = re.compile(r"^      (?P<key>[A-Z][A-Z0-9_]*): \$\{(?P<name>[A-Z][A-Z0-9_]*):\?[^}$]*\}$")
+OPTIONAL_REF_LINE_RE = re.compile(r"^      (?P<key>[A-Z][A-Z0-9_]*): \$\{(?P<name>[A-Z][A-Z0-9_]*):-\}$")
+
+
+def _service_lines(compose_text: str, service: str) -> set[int]:
+    """0-based line numbers of one service's entry in the compose file."""
+    try:
+        root = yaml.compose(compose_text)
+    except yaml.YAMLError:
+        return set()
+    services = None
+    if isinstance(root, yaml.MappingNode):
+        services = next((v for k, v in root.value if isinstance(k, yaml.ScalarNode) and k.value == "services"), None)
+    if not isinstance(services, yaml.MappingNode):
+        return set()
+    for k, v in services.value:
+        if isinstance(k, yaml.ScalarNode) and k.value == service:
+            return set(range(k.start_mark.line, v.end_mark.line + 1))
+    return set()
 
 
 def check_dollars(compose_text: str) -> list[str]:
-    """`$` only as `$$` in the config-init script or as `KEY: ${KEY:?...}` env values."""
+    """`$` only as `$$` in the config-init script, as `KEY: ${KEY:?...}` env
+    values, or as `KEY: ${KEY:-}` for the optional DB_IMPORT_* values inside
+    the db-import service."""
     errors: list[str] = []
     script_lines = _config_init_command_lines(compose_text)
+    import_lines = _service_lines(compose_text, "db-import")
     for lineno, line in enumerate(compose_text.splitlines()):
         if "$" not in line:
             continue
@@ -994,8 +1058,16 @@ def check_dollars(compose_text: str) -> list[str]:
                 errors.append(f"compose line {lineno + 1}: config-init script may only use `$$`")
             continue
         m = ENV_REF_LINE_RE.match(line)
-        if not m or m.group("key") != m.group("name"):
-            errors.append(f"compose line {lineno + 1}: `$` is only allowed as `KEY: ${{KEY:?...}}` env values")
+        if m and m.group("key") == m.group("name"):
+            continue
+        m = OPTIONAL_REF_LINE_RE.match(line)
+        if (m and m.group("key") == m.group("name") and m.group("name") in DB_IMPORT_OPTIONAL_ENV
+                and lineno in import_lines):
+            continue
+        errors.append(
+            f"compose line {lineno + 1}: `$` is only allowed as `KEY: ${{KEY:?...}}` env values "
+            f"(`${{KEY:-}}` only for {sorted(DB_IMPORT_OPTIONAL_ENV)} in db-import)"
+        )
     return errors
 
 
@@ -1277,12 +1349,19 @@ services:
   gateway:
     # image-source-commit: <PIN>
     # image-inputs-id: <PIN>
-    image: ghcr.io/malibuai/malibu-core-gateway@sha256:<PIN>
+    image: &gateway_image ghcr.io/malibuai/malibu-core-gateway@sha256:<PIN>
     command: ["-config", "/etc/malibu/gateway.yaml"]
     depends_on:
       config-init:
         condition: service_completed_successfully
         restart: true
+      # Compose ordering covers a clean boot: a failed import step,
+      # including a failed re-measurement, keeps the gateway down. After an
+      # unclean shutdown dockerd may restart the gateway first; then the
+      # binary's per-boot proof check (exit 4) keeps an imported database
+      # from being served until db-import has run this boot (DB-IMPORT.md).
+      db-import:
+        condition: service_completed_successfully
       netns:
         condition: service_started
     network_mode: service:netns
@@ -1315,6 +1394,56 @@ services:
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=32m
     restart: unless-stopped
+    logging:
+      driver: none
+
+  # One-shot `gateway -import-db`, before the gateway on EVERY boot
+  # (deploy/tee/DB-IMPORT.md). With the three DB_IMPORT_* values set it
+  # imports an encrypted gateway.db into the empty gateway-data volume; on
+  # every boot it re-emits the malibu-db-import event for an imported
+  # database. A normal deploy leaves the three values empty. It reads only
+  # storage.db_path from the gateway config, so it gets none of the gateway
+  # secrets. Same image as the gateway (YAML alias, one pin).
+  db-import:
+    image: *gateway_image
+    command: ["-config", "/etc/malibu/gateway.yaml", "-import-db"]
+    depends_on:
+      config-init:
+        condition: service_completed_successfully
+    # Outbound https for the download; its own edge address, no ports.
+    networks:
+      edge:
+        ipv4_address: 172.30.250.4
+    environment:
+      # Optional: all three or none (empty = no import).
+      DB_IMPORT_URL: ${DB_IMPORT_URL:-}
+      DB_IMPORT_KEY: ${DB_IMPORT_KEY:-}
+      DB_IMPORT_SHA256: ${DB_IMPORT_SHA256:-}
+      # Literal, so the measured compose fixes where the event goes.
+      DB_IMPORT_EVENT_SOCKET: /var/run/dstack.sock
+    volumes:
+      - staging-config:/etc/malibu:ro
+      - gateway-data:/var/lib/malibu-gateway
+      # The dstack guest-agent socket, read-only (as in tee-router).
+      - type: bind
+        source: /var/run/dstack.sock
+        target: /var/run/dstack.sock
+        read_only: true
+    read_only: true
+    cap_drop:
+      - ALL
+    ipc: private
+    pids_limit: 128
+    ulimits:
+      core:
+        soft: 0
+        hard: 0
+    # Docker's default seccomp profile, as the gateway (SQLite).
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=32m
+    restart: "no"
     logging:
       driver: none
 

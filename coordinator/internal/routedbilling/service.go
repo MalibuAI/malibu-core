@@ -193,7 +193,8 @@ func (s *Service) handleAdmit(w http.ResponseWriter, r *http.Request) {
 			case errors.Is(err, billing.ErrVideoInputUnpriced):
 				writeError(w, http.StatusBadRequest, "invalid_request_error", "video_input_unpriced", "Model has no active video input pricing")
 			default:
-				writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_video_input", err.Error())
+				s.cfg.Logger.Warn().Err(err).Str("account_id", req.AccountID).Str("request_id", req.RequestID).Msg("routed billing invalid video_input")
+				writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_video_input", "Invalid video input parameters")
 			}
 			return
 		}

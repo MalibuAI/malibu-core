@@ -2295,6 +2295,16 @@ func (s *Server) dispatchRoutedChat(
 		return true
 	}
 	videoMeter := verifiedVideoInputMeterFromContext(r.Context())
+	if hasVideoParts || videoMeter != nil {
+		if status, errType, code, msg, blocked := checkVideoInputFreeTierGate(subject, chat.Model); blocked {
+			if spillover {
+				return false
+			}
+			demand.markGatewayFailure(status, code)
+			writeError(w, status, errType, code, msg)
+			return true
+		}
+	}
 	if hasVideoParts && videoMeter == nil {
 		if spillover {
 			return false
@@ -2310,14 +2320,6 @@ func (s *Server) dispatchRoutedChat(
 			}
 			demand.markGatewayFailure(http.StatusBadRequest, "invalid_video_input")
 			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_video_input", err.Error())
-			return true
-		}
-		if status, errType, code, msg, blocked := checkVideoInputFreeTierGate(subject, chat.Model); blocked {
-			if spillover {
-				return false
-			}
-			demand.markGatewayFailure(status, code)
-			writeError(w, status, errType, code, msg)
 			return true
 		}
 	}

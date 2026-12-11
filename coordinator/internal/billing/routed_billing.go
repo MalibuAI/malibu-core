@@ -688,7 +688,7 @@ func (s *Store) CloseRoutedHold(ctx context.Context, in RoutedCloseInput) (Route
 			videoCredits   int64
 			visualDeducted int64
 		)
-		if hold.VideoPricingMode == "" && in.VideoInput != nil && (in.VideoInput.HasAny() || in.VideoInput.DurationSeconds < 0 || in.VideoInput.Frames < 0 || in.VideoInput.VisualTokens < 0) {
+		if hold.VideoPricingMode == "" && in.VideoInput != nil {
 			return fmt.Errorf("%w: video_input supplied for non-video hold", ErrRoutedInvalid)
 		}
 		if in.VideoInput != nil && (in.VideoInput.DurationSeconds < 0 || in.VideoInput.Frames < 0 || in.VideoInput.VisualTokens < 0) {
@@ -742,10 +742,9 @@ func (s *Store) CloseRoutedHold(ctx context.Context, in RoutedCloseInput) (Route
 				}
 				videoCredits = vc
 
+				// Always honor the frozen per-model hold contract for prompt
+				// visual-token deduction; close-time callers cannot override it.
 				includedInPrompt := hold.VideoVisualIncludedInPrompt
-				if in.VideoInput != nil && in.VideoInput.VisualTokensIncludedInPrompt != nil {
-					includedInPrompt = *in.VideoInput.VisualTokensIncludedInPrompt
-				}
 				var reportedVisual int64
 				if in.VideoInput != nil {
 					reportedVisual = in.VideoInput.VisualTokens

@@ -211,17 +211,20 @@ func TestRoutedBillingVideoInputZeroDoubleBillingAndConservation(t *testing.T) {
 	}
 
 	// Close with 8s actual video, 50,000 prompt_tokens that INCLUDE 40,000 visual tokens, and 5,000 completion tokens.
+	// Even if a caller passes VisualTokensIncludedInPrompt=false at close, the frozen hold setting (true) MUST win.
 	// Deducted visual tokens = 40,000 -> billable text prompt = 10,000 @ 100,000/mtok = 1,000 credits.
 	// Completion = 5,000 @ 200,000/mtok = 1,000 credits.
 	// Video = 8s @ 500 = 4,000 credits.
 	// Total gross = 1,000 + 1,000 + 4,000 = 6,000 credits (promo pays 5,000, USDC pays 1,000).
+	overrideFalse := false
 	charge, err := store.CloseRoutedHold(ctx, RoutedCloseInput{
 		HoldID:           hold.HoldID,
 		PromptTokens:     50_000,
 		CompletionTokens: 5_000,
 		VideoInput: &VideoInputUsage{
-			DurationSeconds: 8,
-			VisualTokens:    40_000,
+			DurationSeconds:              8,
+			VisualTokens:                 40_000,
+			VisualTokensIncludedInPrompt: &overrideFalse,
 		},
 		SettleReason: "completed",
 		Now:          now.Add(time.Second),
@@ -352,7 +355,8 @@ func TestRoutedBillingVideoInputVisualTokensSeparateAndReapAndNonVideoReject(t *
 		t.Fatalf("unexpected reaped charge: found=%v err=%v charge=%+v hold=%+v", found, err, reapedCharge, staleHold)
 	}
 
-	// 3. Non-video hold must fail closed if video_input is supplied at close.
+	// 3. Non-video hold must fail closed if any non-nil video_input is supplied at close
+	// (including an all-zero struct with only VisualTokensIncludedInPrompt set).
 	plainHold, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
 		AccountID:           "acct_vid2",
 		RequestID:           "req-plain-1",
@@ -370,14 +374,15 @@ func TestRoutedBillingVideoInputVisualTokensSeparateAndReapAndNonVideoReject(t *
 	if err != nil {
 		t.Fatalf("AdmitRoutedHold plain: %v", err)
 	}
+	incTrue := true
 	if _, err := store.CloseRoutedHold(ctx, RoutedCloseInput{
 		HoldID:           plainHold.HoldID,
 		PromptTokens:     100,
 		CompletionTokens: 100,
-		VideoInput:       &VideoInputUsage{DurationSeconds: 5},
+		VideoInput:       &VideoInputUsage{VisualTokensIncludedInPrompt: &incTrue},
 		Now:              now.Add(time.Second),
 	}); !errors.Is(err, ErrRoutedInvalid) {
-		t.Fatalf("expected ErrRoutedInvalid closing non-video hold with video_input, got %v", err)
+		t.Fatalf("expected ErrRoutedInvalid closing non-video hold with non-nil video_input, got %v", err)
 	}
 
 	// 4. Duration-only per_frame close settles against frozen estimated frames (> 0),

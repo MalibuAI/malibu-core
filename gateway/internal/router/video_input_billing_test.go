@@ -312,4 +312,13 @@ func TestDispatchRoutedChatWithVerifiedVideoInputMeter(t *testing.T) {
 	if len(closeReqs) != 2 || !closeReqs[1].UseBound || closeReqs[1].SettleReason != "completed_without_usage" {
 		t.Fatalf("case 2 expected UseBound=true completed_without_usage, got %+v", closeReqs)
 	}
+
+	// Case 3: Demo session with video_url part and NO meter still hits free-tier gate (403) before meter check.
+	demoBody := []byte(`{"model":"google/gemini-2.5-pro","max_tokens":64,"messages":[{"role":"user","content":[{"type":"video_url","video_url":{"url":"https://cdn.example/v.mp4"}}]}]}`)
+	req3 := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	rec3 := httptest.NewRecorder()
+	handled3 := srv.dispatchRoutedChat(rec3, req3, modelCfg, usageSubject{DemoIdentity: "demo-1"}, demoBody, chat, &demandTelemetryState{}, false, false, nil)
+	if !handled3 || rec3.Code != http.StatusForbidden || !strings.Contains(rec3.Body.String(), "video_input_requires_paid_account") {
+		t.Fatalf("case 3 demo+no-meter: handled=%v code=%d body=%s", handled3, rec3.Code, rec3.Body.String())
+	}
 }

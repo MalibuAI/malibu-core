@@ -131,8 +131,8 @@ install -m 0644 "$STAGE_DIR/malibu-station-updater.timer" /etc/systemd/system/ma
 install -m 0644 "$STAGE_DIR/malibu-station-updater-reconcile.service" /etc/systemd/system/malibu-station-updater-reconcile.service
 install -m 0644 "$STAGE_DIR/malibu-station-updater-alert@.service" /etc/systemd/system/malibu-station-updater-alert@.service
 
-# Disable legacy pearl updater timer and reconcile unit without touching running coordinator/gateway
-systemctl disable --now macprovider-pearl-updater.timer macprovider-pearl-updater-reconcile.service >/dev/null 2>&1 || true
+# Disable legacy pearl updater timer without touching running coordinator/gateway
+systemctl disable --now macprovider-pearl-updater.timer >/dev/null 2>&1 || true
 systemctl daemon-reload
 systemctl enable --now malibu-station-updater.timer
 

@@ -434,8 +434,10 @@ func (s *Server) cacheInstantFunding(accountID string, funded bool, now time.Tim
 }
 
 // noteAccountFunding records a coordinator balance answer for an account.
+// Wholesale and prepaid-only accounts bypass free-tier bounds directly and
+// never need a persisted funding row.
 func (s *Server) noteAccountFunding(accountID string, positive bool) {
-	if accountID == "" {
+	if accountID == "" || s.isWholesaleAccount(accountID) || isPrepaidAccount(accountID) {
 		return
 	}
 	// Written straight to the store: the shared one-slot allowance cache could

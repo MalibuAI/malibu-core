@@ -1274,10 +1274,12 @@ func (c Config) Validate() error {
 	if c.Timeouts.CoordinatorConnectSeconds <= 0 || c.Timeouts.CoordinatorAdmissionSeconds <= 0 ||
 		c.Timeouts.FirstTokenSeconds < 0 || c.Timeouts.StreamCeilingFloorSeconds <= 0 ||
 		c.Timeouts.StreamCeilingPerTokenMS <= 0 || c.Timeouts.StreamCeilingMaxSeconds <= 0 ||
-		c.Timeouts.FreeStreamMaxSeconds < 0 ||
 		c.Timeouts.NonStreamRequestSeconds < 0 || c.Timeouts.FirstTokenPrefillTokensPerSecond < 0 ||
 		c.Timeouts.DecodeIdleSharedPrefillMaxMS < 0 {
 		return fmt.Errorf("timeouts phase budgets must be positive")
+	}
+	if c.Timeouts.FreeStreamMaxSeconds < 0 {
+		return fmt.Errorf("timeouts.free_stream_max_seconds must be >= 0")
 	}
 	if c.Timeouts.CoordinatorAdmissionSeconds < c.Timeouts.CoordinatorConnectSeconds {
 		return fmt.Errorf("timeouts.coordinator_admission_seconds (%d) must be >= timeouts.coordinator_connect_seconds (%d) — admission spans the connect attempt plus the retry loop",

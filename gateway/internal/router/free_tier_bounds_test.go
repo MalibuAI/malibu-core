@@ -369,3 +369,54 @@ func TestFreeTierCooldownEvictsExpiredWithoutBulkReset(t *testing.T) {
 	case <-time.After(100 * time.Millisecond):
 	}
 }
+
+// TestFreeTierTopUpAndDepositTxLiftWithoutBalanceCall verifies that a regular
+// account funded via POST /v1/balance/topup or POST /v1/balance/deposit-tx
+// (returning spendable credit or status="credited") lifts immediately without
+// ever calling GET /v1/balance.
+func TestFreeTierTopUpAndDepositTxLiftWithoutBalanceCall(t *testing.T) {
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		jsonHeader := http.Header{"Content-Type": []string{"application/json"}}
+		switch r.URL.Path {
+		case "/internal/prepaid/topup":
+			return responseWithBody(http.StatusOK, jsonHeader, `{"paid":"5.000000","available":"5.000000"}`), nil
+		case "/internal/prepaid/deposit-tx":
+			return responseWithBody(http.StatusOK, jsonHeader, `{"status":"credited"}`), nil
+		default:
+			t.Fatalf("unexpected upstream path %q (should not require /internal/prepaid/balance)", r.URL.Path)
+			return nil, nil
+		}
+	})}
+	h, store, _, cfg := newRetryHarness(t, client, func(c *config.Config) {
+		c.Quotas.AccountConcurrency = 10
+		c.Quotas.FreeAccountConcurrency = 2
+	})
+
+	topupKey := createAccountAndKey(t, store, cfg, "acct_regular_topup")
+	depositKey := createAccountAndKey(t, store, cfg, "acct_regular_deposit_tx")
+
+	req1 := httptest.NewRequest(http.MethodPost, "/v1/balance/topup?amount=5", nil)
+	req1.Header.Set("Authorization", "Bearer "+topupKey)
+	rec1 := httptest.NewRecorder()
+	h.ServeHTTP(rec1, req1)
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("topup status=%d body=%s", rec1.Code, rec1.Body.String())
+	}
+
+	req2 := httptest.NewRequest(http.MethodPost, "/v1/balance/deposit-tx", strings.NewReader(`{"tx_hash":"0xabc"}`))
+	req2.Header.Set("Authorization", "Bearer "+depositKey)
+	req2.Header.Set("Content-Type", "application/json")
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("deposit-tx status=%d body=%s", rec2.Code, rec2.Body.String())
+	}
+
+	srv := New(cfg, store, nil)
+	if got := srv.concurrencyLimitForAccount("acct_regular_topup"); got != 10 {
+		t.Fatalf("topup account concurrency=%d want 10", got)
+	}
+	if got := srv.concurrencyLimitForAccount("acct_regular_deposit_tx"); got != 10 {
+		t.Fatalf("deposit-tx account concurrency=%d want 10", got)
+	}
+}

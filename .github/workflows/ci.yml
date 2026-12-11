@@ -269,6 +269,32 @@ jobs:
       - name: Catalog content lane script tests
         run: make test-catalog-lane
 
+  catalog-lane-e2e:
+    name: catalog-lane-e2e (content lane + pricing recovery, hermetic)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Set up Go (the catalog verifier authenticates Tier-2 signatures with it)
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: coordinator/go.mod
+          cache: false
+
+      - name: Expose Go at a fixed path the catalog verifier trusts
+        run: sudo ln -sf "$(command -v go)" /usr/local/bin/go && /usr/local/bin/go version
+
+      - name: Install sqlite3 CLI
+        run: command -v sqlite3 || (sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends sqlite3)
+
+      - name: Catalog content lane end-to-end and pricing recovery tests
+        run: make test-catalog-lane-e2e
+
   golden-paths:
     name: golden-paths (ADR lint + formal specs + drift lock + E2E/fuzz)
     runs-on: ubuntu-latest
@@ -596,6 +622,7 @@ jobs:
       - integration
       - golden-paths
       - station-updater
+      - catalog-lane-e2e
       - spec-governance
       - model-registry
       - tee-router-zdr
@@ -615,6 +642,7 @@ jobs:
           INTEGRATION_RESULT: ${{ needs.integration.result }}
           GOLDEN_PATHS_RESULT: ${{ needs.golden-paths.result }}
           STATION_UPDATER_RESULT: ${{ needs.station-updater.result }}
+          CATALOG_LANE_E2E_RESULT: ${{ needs.catalog-lane-e2e.result }}
           SPEC_GOVERNANCE_RESULT: ${{ needs.spec-governance.result }}
           MODEL_REGISTRY_RESULT: ${{ needs.model-registry.result }}
           TEE_ROUTER_ZDR_RESULT: ${{ needs.tee-router-zdr.result }}
@@ -638,6 +666,7 @@ jobs:
           require_success "integration (cross-service)" "$INTEGRATION_RESULT"
           require_success "golden-paths" "$GOLDEN_PATHS_RESULT"
           require_success "station-updater" "$STATION_UPDATER_RESULT"
+          require_success "catalog-lane-e2e" "$CATALOG_LANE_E2E_RESULT"
           require_success "spec-governance" "$SPEC_GOVERNANCE_RESULT"
           require_success "model-registry" "$MODEL_REGISTRY_RESULT"
           require_success "tee-router zdr_ramonly" "$TEE_ROUTER_ZDR_RESULT"

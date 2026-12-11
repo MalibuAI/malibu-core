@@ -57,7 +57,7 @@ Walk the list top to bottom and stop at the first match. It follows
    weekly schedule: malibu-apple's `renew-release-discovery-head.yml` is dispatch-only (#1938,
    #1944), and current CLIs accept a head past its `expires_at`. An operator
    renews on demand when older CLIs must rediscover a target
-   (malibu-apple `docs/runbooks/autotune-feed-renewal.md`). The content lane refuses these with
+   (`scripts/renew-autotune-static-feed.sh`, `docs/runbooks/autotune-feed-renewal.md`). The content lane refuses these with
    `lane=freshness-or-noop`. A renewal never carries a price change: rate-card
    drift vs live fails the renewal and names the pricing path or the runtime
    lane (`SPEC-023-R016`).
@@ -98,6 +98,17 @@ no signing key and never re-signs. The release is built from
 
 ### Prerequisites
 
+- **Host readiness, before any pricing release.** `pricing_host_state` is GO
+  only after a full malibu-core `coordinator/dist/deploy-station-vps.sh` deploy
+  (it installs `coordinator-pricing-recover`, the recovery and closer units,
+  the guard drop-in, `/opt/macprovider/coordinator-config-guard.sh` and
+  `coordinator-deploy-recover`) **and** the updater bundle from the same tag
+  (`malibu-station-update`, `macprovider-tier2-enforcement-watchdog`,
+  `coordinator_config_guard.py`). Copies installed from any other tree hash
+  differently and stay NO_GO. Run
+  `scripts/catalog-content-release.sh --host-check --commit <sha>` first (read
+  only); follow [Enabling rollout (once)](#enabling-rollout-once) until it
+  exits 0.
 - A clean checkout whose `scripts/` tooling is byte-equal to the commit
   (`tooling_matches_commit`). The commit must be on `origin/main`.
 - Pearl SSH: `PEARL_SSH` (an ssh destination or ssh_config alias, default
@@ -321,11 +332,11 @@ advertising older releases; a fourth activation in a row can make
 
 ### Author the PR
 
-One PR, reviewed by CODEOWNERS, carrying all of:
+One PR to `main` (it merges only with `ci-required` green), carrying all of:
 
 - `catalog/autotune/rate-card.json` (and the rest of the
-  release: signatures, `release.json`, ledger row), cut and signed as in
-  malibu-apple `docs/runbooks/catalog-artifact-feed-release.md`. Change only the three
+  release: signatures, `release.json`, ledger row), cut and signed offline as
+  in [Cutting and signing a release](#cutting-and-signing-a-release). Change only the three
   credit fields of `rows`, add rows, or remove non-`default` rows. Leave
   `usd_per_million_credits`, `provider_share_bps`, `global_multiplier_ppm`,
   `policy_version`, and schema versions alone.
@@ -493,6 +504,52 @@ The same coordinator release changed how D1a wholesale statements price
   fails closed (`wholesale row links conflicting billing config
   generations`).
 
+## Cutting and signing a release
+
+Every lane ships bytes that were signed **offline**, on the operator machine
+that holds the static-feed key, and merged to `main`; nothing re-signs on
+Pearl. A cut is three commands from a clean checkout of `origin/main`:
+
+```bash
+# 1. Re-date the sources (a content cut edits the sources first; a
+#    freshness-only renewal changes nothing else):
+python3 scripts/catalog-release.py restamp \
+  --release-id <published-YYYY-MM-DD-name> --generated-at <YYYY-MM-DDTHH:MM:SSZ>
+# 2. Generate, sign every feed and release.json, regenerate, verify.
+#    AUTOTUNE_PREVIOUS_RELEASE_DIR is the previous signed release directory
+#    (the live release: Pearl's releases/<current>, or one assembled from the
+#    previous commit's catalog/autotune + catalog/static); it is required once
+#    the catalog is artifact-bound.
+AUTOTUNE_PREVIOUS_RELEASE_DIR=<previous release dir> scripts/resign-autotune-static.sh
+# 3. Re-check from a clean state before opening the PR:
+python3 scripts/catalog-release.py verify --previous-release-dir <previous release dir>
+```
+
+`resign-autotune-static.sh` refuses a key file that is not mode 0600/0400 or
+that does not derive the keyring's active/bridge public key for
+`AUTOTUNE_STATIC_KEY_ID` (default `streamvc-autotune-static-v4`; key at
+`~/.config/macprovider/keys/autotune-static-<ver>.private.base64` unless
+`AUTOTUNE_STATIC_PRIVATE_KEY_PATH` is set). It signs with Swift CryptoKit
+(`swift -e`, an operator Mac), verifies every signature it wrote before
+replacing a sidecar, signs the final `release.json`, and ends with
+`catalog-release.py verify`.
+
+The provider CLI bakes the same release (`AutotuneCatalog.generated.swift`),
+built in malibu-apple. This checkout has no Swift tree, so `generate` does not
+write it; produce it on demand and commit it there:
+
+```bash
+python3 scripts/catalog-release.py swift-generated --output <malibu-apple>/phase3-binary/Sources/macprovider-cli/AutotuneCatalog.generated.swift
+```
+
+A native-MTP admission binds a provider release by commit
+(`native-mtp-admission-release.json` `source_commit`). Its mlx-swift-lm pin is
+read from that commit's `phase3-binary/Package.resolved`; when the commit is
+not in this repository, from
+`catalog/autotune/bound-release-package-resolved/<commit>.json`, which must be
+byte-identical to that file in malibu-apple. Rebinding to a new provider
+release adds its copy in the same PR.
+
 ## Window semantics
 
 - `.previous-target` holds **at most 3** `releases/<id>` lines. Activation
@@ -605,7 +662,7 @@ steps below. They do not restore `coordinator.yaml`, and a hand swap of
    version. Coordinator-direct feeds and sigs are byte-equal to
    `releases/<prior>/`. `/v1/autotune-release` reports the prior release id.
    Then restart the canary onto the prior release.
-7. Release the locks, and re-enable the updater timer and the renewal workflow.
+7. Release the locks, and re-enable the updater timer.
    Leave the failed release directory in `releases/`. The next run refuses a
    directory name that already exists, so rename or remove it deliberately
    before any retry.
@@ -823,7 +880,7 @@ hand.
    timers listed in `stopped_sidecar_timers` (deploy recovery under the
    global lock leaves sidecars stopped; check the migration-019 note in
    `coordinator-deploy-recover` before `stats-inventory-sync`).
-6. Unfreeze: re-enable the updater timer and the renewal workflow.
+6. Unfreeze: re-enable the updater timer.
 
 ### Closer failure alert
 

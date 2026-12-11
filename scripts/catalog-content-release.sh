@@ -233,8 +233,9 @@ CATALOG_CANARY_SSH_KEY="${CATALOG_CANARY_SSH_KEY:-$HOME/.ssh/macprovider_canary_
 CATALOG_CANARY_INSTALL_DIR="${CATALOG_CANARY_INSTALL_DIR:-macprovider/catalog-release}"
 CATALOG_WINDOW_OVERRIDE_REASON="${CATALOG_WINDOW_OVERRIDE_REASON:-}"
 
-# SSH to Pearl: BatchMode; with an explicit identity, a pinned known_hosts.
-SSH_OPTS=(-o ConnectTimeout=15 -o BatchMode=yes)
+# SSH to Pearl: BatchMode and strict host-key checking always (an unknown or
+# changed host key refuses); with an explicit identity, a pinned known_hosts.
+SSH_OPTS=(-o ConnectTimeout=15 -o BatchMode=yes -o StrictHostKeyChecking=yes)
 if [ -n "${PEARL_SSH_IDENTITY:-}" ]; then
   case "$PEARL_SSH_IDENTITY" in *[!A-Za-z0-9._/+=@-]*) fatal "unsafe PEARL_SSH_IDENTITY path" ;; esac
   [ -f "$PEARL_SSH_IDENTITY" ] || fatal "PEARL_SSH_IDENTITY is not a file"
@@ -244,7 +245,7 @@ if [ -n "${PEARL_SSH_IDENTITY:-}" ]; then
   [ -n "$PEARL_SSH_KNOWN_HOSTS" ] || fatal "PEARL_SSH_IDENTITY needs PEARL_SSH_KNOWN_HOSTS (a pinned known_hosts file)"
   case "$PEARL_SSH_KNOWN_HOSTS" in ""|*[!A-Za-z0-9._/+=@-]*) fatal "unsafe PEARL_SSH_KNOWN_HOSTS path" ;; esac
   [ -f "$PEARL_SSH_KNOWN_HOSTS" ] || fatal "PEARL_SSH_KNOWN_HOSTS is not a file"
-  SSH_OPTS+=(-i "$PEARL_SSH_IDENTITY" -o IdentitiesOnly=yes -o "UserKnownHostsFile=$PEARL_SSH_KNOWN_HOSTS" -o StrictHostKeyChecking=yes -p 22)
+  SSH_OPTS+=(-i "$PEARL_SSH_IDENTITY" -o IdentitiesOnly=yes -o "UserKnownHostsFile=$PEARL_SSH_KNOWN_HOSTS" -p 22)
 fi
 SSH() { ssh "${SSH_OPTS[@]}" "$PEARL_SSH" "$@"; }
 RSYNC_RSH="ssh"
@@ -495,7 +496,7 @@ PY
 # ---------------------------------------------------------------------------
 # Preflight.
 # ---------------------------------------------------------------------------
-TOOLING_FILES="scripts/catalog-content-release.sh scripts/lib/autotune-activate.sh scripts/lib/catalog-canary-token.sh scripts/lib/coordinator-config-guard.sh scripts/pearl_autotune_deploy_lock.py scripts/catalog-verifier-bundle.txt ops/station-updater/catalog-canary-proof.py coordinator/dist/coordinator-pricing-recover"
+TOOLING_FILES="scripts/catalog-content-release.sh scripts/lib/autotune-activate.sh scripts/lib/catalog-canary-token.sh scripts/lib/catalog-window-override.sh scripts/lib/coordinator-config-guard.sh scripts/pearl_autotune_deploy_lock.py scripts/catalog-verifier-bundle.txt ops/station-updater/catalog-canary-proof.py coordinator/dist/coordinator-pricing-recover"
 
 pf_commit() {
   case "$COMMIT" in

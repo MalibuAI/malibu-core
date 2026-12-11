@@ -72,6 +72,9 @@ CATALOG_DIR = ROOT / "catalog" / "autotune"
 STATIC_DIR = ROOT / "catalog" / "static"
 SWIFT_SOURCE = ROOT / "phase3-binary" / "Sources" / "macprovider-cli" / "AutotuneRecommend.swift"
 SWIFT_GENERATED = ROOT / "phase3-binary" / "Sources" / "macprovider-cli" / "AutotuneCatalog.generated.swift"
+# The provider CLI's Swift tree lives in malibu-apple. In a checkout without it
+# `generate` skips the baked snapshot and `swift-generated --output` emits it
+# on demand for that repository.
 GO_REJECTED_RELEASES_GENERATED = ROOT / "coordinator" / "internal" / "autotune" / "rejected_release_ids.generated.go"
 KEYS_PATH = CATALOG_DIR / "trusted-keys.json"
 MANIFEST_PATH = CATALOG_DIR / "release.json"
@@ -139,6 +142,10 @@ NATIVE_MTP_MANIFEST_NAME = "native-mtp-artifact-manifest.json"
 NATIVE_MTP_BANK_NAME = "native-mtp-selftest-bank.json"
 PACKAGE_RESOLVED_REPO_PATH = "phase3-binary/Package.resolved"
 PACKAGE_RESOLVED_PATH = ROOT / PACKAGE_RESOLVED_REPO_PATH
+# Package.resolved of bound provider releases whose commit this repository
+# lacks (the provider app is built in malibu-apple), one <commit>.json each,
+# byte-identical to `git show <commit>:phase3-binary/Package.resolved` there.
+BOUND_PACKAGE_RESOLVED_DIR = CATALOG_DIR / "bound-release-package-resolved"
 NATIVE_MTP_TUPLE_INPUT_PATH = CATALOG_DIR / "native-mtp-admission-tuple.json"
 NATIVE_MTP_RELEASE_INPUT_PATH = CATALOG_DIR / "native-mtp-admission-release.json"
 DECOUPLED_DYNAMIC_FEEDS = frozenset({"demand-rank.json", RATE_CARD_FEED_NAME})
@@ -672,7 +679,13 @@ def sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def require_swift_source() -> None:
+    if not SWIFT_SOURCE.is_file():
+        fail(f"{SWIFT_SOURCE.relative_to(ROOT)} is not in this checkout (the provider CLI's Swift tree is in malibu-apple)")
+
+
 def extract_baked(name: str) -> dict:
+    require_swift_source()
     source = SWIFT_SOURCE.read_text()
     match = re.search(rf"static let {re.escape(name)} = \"\"\"\n(.*?)\n    \"\"\"", source, re.S)
     if not match:
@@ -2952,11 +2965,45 @@ def mlx_swift_lm_pin(resolved_text: str, where: str) -> str:
     return revision
 
 
+def commit_in_repo(commit: str) -> bool:
+    try:
+        probe = subprocess.run(
+            ["git", "-C", str(ROOT), "cat-file", "-e", f"{commit}^{{commit}}"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired, ValueError) as error:
+        fail(f"native-MTP runtime_revision: git cat-file for bound release {commit} failed: {error}")
+    return probe.returncode == 0
+
+
+def pinned_bound_package_resolved(source_commit: str) -> str:
+    """The committed Package.resolved copy for a bound release this repository
+    lacks. Missing, a symlink, or not a regular file refuses."""
+    path = BOUND_PACKAGE_RESOLVED_DIR / f"{source_commit}.json"
+    if path.is_symlink() or not path.is_file():
+        fail(
+            f"native-MTP runtime_revision: bound release {source_commit} is not in this repository and "
+            f"{path.relative_to(ROOT)} is missing; commit the provider repository's "
+            f"{PACKAGE_RESOLVED_REPO_PATH} at that commit there (byte-identical)"
+        )
+    try:
+        return path.read_bytes().decode("utf-8")
+    except (OSError, UnicodeDecodeError) as error:
+        fail(f"native-MTP runtime_revision: cannot read {path.relative_to(ROOT)}: {error}")
+
+
 def bound_release_package_resolved(source_commit: object) -> str:
     """Package.resolved at the provider release the admission is bound to.
-    A commit this repository lacks, or any git failure, refuses."""
+
+    A commit this repository has is read from git and nothing else; a commit
+    it lacks is read only from its committed pinned copy
+    (BOUND_PACKAGE_RESOLVED_DIR). Anything else, or any git failure, refuses."""
     if not isinstance(source_commit, str) or re.fullmatch(r"[0-9a-f]{40}", source_commit) is None:
         fail(f"native-MTP release input: source_commit {source_commit!r} is not a full lowercase commit id")
+    if not commit_in_repo(source_commit):
+        return pinned_bound_package_resolved(source_commit)
     try:
         shown = subprocess.run(
             ["git", "-C", str(ROOT), "show", f"{source_commit}:{PACKAGE_RESOLVED_REPO_PATH}"],
@@ -6277,7 +6324,8 @@ def generate(
         (STATIC_DIR / NATIVE_MTP_ADMISSION_FEED_NAME).write_bytes(native_mtp)
         (STATIC_DIR / NATIVE_MTP_MANIFEST_NAME).write_bytes(native_mtp_manifest)
         (STATIC_DIR / NATIVE_MTP_BANK_NAME).write_bytes(native_mtp_bank)
-    SWIFT_GENERATED.write_text(swift_text)
+    if SWIFT_GENERATED.parent.is_dir():
+        SWIFT_GENERATED.write_text(swift_text)
     # A manifest signature covers exact bytes: a regenerated release.json that
     # differs drops the stale signature until the signing step re-signs it.
     if MANIFEST_SIGNATURE_PATH.exists() and (not MANIFEST_PATH.exists() or MANIFEST_PATH.read_bytes() != manifest_bytes):
@@ -6295,6 +6343,7 @@ def generate(
 
 
 def migrate_swift_source() -> None:
+    require_swift_source()
     source = SWIFT_SOURCE.read_text()
     if "static let bakedCandidateCatalogJSON" not in source:
         return
@@ -6418,6 +6467,19 @@ MARKET_PEG_INPUT_NAMES = (
     "openrouter_pricing_policy.json",
 )
 MARKET_PEG_EVIDENCE_ROOT = ROOT / "docs" / "research" / "openrouter-snapshots"
+
+
+def write_generated_swift(output: pathlib.Path) -> None:
+    """Write the baked CLI snapshot of the committed release to `output`: the
+    exact text `verify` requires of SWIFT_GENERATED when that file exists."""
+    candidate = (CATALOG_DIR / "autotune-candidates.json").read_bytes()
+    demand = (CATALOG_DIR / "demand-rank.json").read_bytes()
+    rate_card = (CATALOG_DIR / RATE_CARD_FEED_NAME).read_bytes()
+    cb_policy = (CATALOG_DIR / CB_POLICY_FEED_NAME).read_bytes()
+    candidate_obj = validate_candidate(candidate)
+    artifacts, _ = published_artifact_feed(candidate, candidate_obj, ARTIFACT_FEED_PATH)
+    output.write_text(generated_swift(candidate, demand, rate_card, cb_policy, artifacts=artifacts))
+    print(f"catalog-release: wrote the baked catalog snapshot to {output}")
 
 
 def verify(
@@ -8320,6 +8382,11 @@ def main() -> int:
         action="store_true",
         help="require the four --market-* inputs and bind this cut to the replayed OpenRouter proposals",
     )
+    swift_parser = sub.add_parser(
+        "swift-generated",
+        help="write AutotuneCatalog.generated.swift for the committed release (for the provider CLI's Swift tree)",
+    )
+    swift_parser.add_argument("--output", type=pathlib.Path, required=True)
     verify_parser = sub.add_parser("verify")
     verify_parser.add_argument("--intake-audit-dir", type=pathlib.Path, help="see generate --intake-audit-dir")
     verify_parser.add_argument(
@@ -8631,6 +8698,8 @@ def main() -> int:
                     fail("generate: market ingest requires all four --market-* paths")
                 market_args = None
             generate(args.signer_key_id, args.previous_release_dir, args.activate_artifact_feed, args.intake_audit_dir, market_args, market_pegged=args.market_pegged)
+        elif args.command == "swift-generated":
+            write_generated_swift(args.output)
         elif args.command == "verify":
             verify(args.previous_release_dir, args.intake_audit_dir, args.market_peg_dir)
         elif args.command == "status":

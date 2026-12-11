@@ -40,6 +40,8 @@
 #                             buyer_ux_conformance_records counts its owed masks too; a
 #                             runtime that ignores owed entries blocks (release the runtime)
 #   5 catalog_preflight       catalog-content-release.sh --preflight (read-only)
+#                             (a pricing release whose pricing_host_state fails
+#                             is pointed at --host-check, also read-only)
 #   6 catalog_activation      catalog-content-release.sh --deploy (content lane; a pricing
 #                             release runs with CATALOG_PRICING_ACK=<the verdict's
 #                             pricing_diff_sha256>), or the full deploy-station-vps.sh activation
@@ -951,6 +953,13 @@ $restore_cmd
 # its /v1/status catalog.release_id == $R (kickstart again at once if it came up on the old release)."
       next_meta catalog_activation "$ROLLOUT_DOC#catalog-activation-full-deploy" \
         "coordinator restart: seconds; a failed activation strands adopters for 3-11 min"
+    elif [ "$fresh" = true ] && printf '%s' "$failed" | grep -q 'pricing_host_state:'; then
+      # The host is not ready for a pricing release: the read-only host check
+      # names the missing deploy/updater-bundle step without needing a release.
+      set_next catalog_activation read "Check the coordinator host is ready for a pricing release at $main_sha (no mutation)" \
+        "scripts/catalog-content-release.sh --host-check --commit $main_sha" \
+        "preflight NO_GO on pricing_host_state: run a full coordinator/dist/deploy-station-vps.sh deploy and the updater bundle from the running tag until --host-check exits 0, then preflight again"
+      next_meta catalog_activation "$TREE_DOC#enabling-rollout-once"
     elif [ "$fresh" = true ]; then
       local hint=""
       case "$failed" in *canary_reachable:*) [ "$p_paused" = false ] || hint=" ($paused_why)" ;; esac

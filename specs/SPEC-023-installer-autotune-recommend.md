@@ -2384,9 +2384,12 @@ app release, through the operator-local catalog-content lane
      40-hex commit that is an ancestor of `origin/main`, or that commit lacks
      the release ledger or the serving-exclusion list. The predecessor ledger
      and the exclusion list MUST be read from that reviewed commit, not from
-     the operator's working tree. Review of `phase3-binary/catalog/**` and
-     `phase3-binary/dist/static/**` is anchored by CODEOWNERS and branch
-     protection.
+     the operator's working tree. Review of `catalog/autotune/**` and
+     `catalog/static/**` is anchored by `main` branch protection (merge
+     requires the `ci-required` check), the operator's acknowledgement of the
+     verdict's `pricing_diff_sha256` for a pricing release, and offline
+     signing: the lane never signs, and only bytes signed with the static-feed
+     key off the coordinator host are shipped.
    - `future-static-feed` — a static feed `generated_at` is more than 10
      minutes in the future. A feed that is merely 14 days old or older is a
      stale warning under §3.5 rule 8, not a content-lane refusal, including
@@ -2549,8 +2552,8 @@ continuity, and every `SPEC-023-R017` rule not amended here apply unchanged.
    some m moves onto `default` or onto a different row (a removal, or an added
    row that captures a normalized key) MUST be refused as
    `pricing-unacked-move` unless m is listed in
-   `phase3-binary/catalog/autotune/acknowledged-pricing-moves.json`, read from
-   the reviewed commit (CODEOWNERS-covered) and included in the shipped byte
+   `catalog/autotune/acknowledged-pricing-moves.json`, read from
+   the reviewed commit and included in the shipped byte
    manifest. One move is exempt (v0.18.1): m resolved to `default` in the live
    table and resolves in the candidate to an added row whose key is exactly m
    (byte-equal, not normalized). That is the effect of adding the row; it is
@@ -2566,7 +2569,8 @@ continuity, and every `SPEC-023-R017` rule not amended here apply unchanged.
    rows MUST equal the release's signed `rows` under the §3.3.1 rule-4 mapping;
    its sha256 is bound into the verdict and the shipped byte manifest and is
    re-verified under the lease. Price provenance comments live only inside
-   that block. The tracked file is CODEOWNERS-covered.
+   that block. The tracked file changes only through a reviewed commit on
+   `main`.
 4. **One writer.** While a pricing journal (`.pricing-txn`, rule 7) exists on
    the coordinator host, every writer of the live base `coordinator.yaml` or
    its overlay (the coordinator deploy, the host updater, the Tier-2

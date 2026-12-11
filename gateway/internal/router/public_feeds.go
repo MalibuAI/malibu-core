@@ -418,10 +418,6 @@ func (s *Server) handlePublicStatsRoutability(w http.ResponseWriter, r *http.Req
 	s.proxyPublicUpstream(w, r, s.coordinatorOperatorURL(), publicStatsRoutabilityPath, "coordinator_stats_error", "Coordinator stats error")
 }
 
-func (s *Server) handlePublicStatsModels(w http.ResponseWriter, r *http.Request) {
-	s.proxyPublicUpstream(w, r, s.coordinatorOperatorURL(), publicStatsModelsPath, "coordinator_stats_error", "Coordinator stats error")
-}
-
 func (s *Server) handlePublicStatsProviders(w http.ResponseWriter, r *http.Request) {
 	s.proxyPublicUpstream(w, r, s.coordinatorOperatorURL(), publicStatsProvidersPath, "coordinator_stats_error", "Coordinator stats error")
 }

@@ -21,7 +21,6 @@ const (
 	testRateCardSig                 = `{"key_id":"test","signature":"deadbeef"}` + "\n"
 	testStatsBody                   = `{"generated_at":"2026-08-16T00:00:00Z","network":{"tokens_served_total":1}}` + "\n"
 	testStatsRoutabilityBody        = `{"generated_at":"2026-08-16T00:00:00Z","summary":{"state":"operational"}}` + "\n"
-	testStatsModelsBody             = `{"generated_at":"2026-08-16T00:00:00Z","models":[]}` + "\n"
 	testStatsProvidersBody          = `{"generated_at":"2026-08-16T00:00:00Z","providers":[]}` + "\n"
 	testStatsGenesisLeaderboardBody = `{"season":1,"generated_at":"2026-08-16T00:00:00Z","summary":{"genesis_slots_total":100,"genesis_slots_claimed":0},"nodes":[]}` + "\n"
 	testStatsFlopLeaderboardBody    = `{"campaign":"FLOP Pioneer Campaign","generated_at":"2026-08-16T00:00:00Z","summary":{"total_miners":0},"miners":[]}` + "\n"
@@ -55,8 +54,6 @@ func TestPublicFeedsUnauthenticatedExactBytes(t *testing.T) {
 			}, testStatsBody), nil
 		case r.URL.Host == "operator.test" && r.URL.Path == "/v1/stats/routability":
 			return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"application/json"}}, testStatsRoutabilityBody), nil
-		case r.URL.Host == "operator.test" && r.URL.Path == "/v1/stats/models":
-			return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"application/json"}}, testStatsModelsBody), nil
 		case r.URL.Host == "operator.test" && r.URL.Path == "/v1/stats/providers":
 			return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"application/json"}}, testStatsProvidersBody), nil
 		case r.URL.Host == "operator.test" && r.URL.Path == "/v1/stats/genesis-leaderboard":
@@ -113,10 +110,6 @@ func TestPublicFeedsUnauthenticatedExactBytes(t *testing.T) {
 	routability := assertStatus(t, h, http.MethodGet, "/v1/stats/routability", "sk-should-not-forward", "", "192.0.2.10", http.StatusOK)
 	if got := routability.Body.String(); got != testStatsRoutabilityBody {
 		t.Fatalf("stats routability body=%q want exact upstream bytes", got)
-	}
-	models := assertStatus(t, h, http.MethodGet, "/v1/stats/models", "", "", "192.0.2.10", http.StatusOK)
-	if got := models.Body.String(); got != testStatsModelsBody {
-		t.Fatalf("stats models body=%q want exact upstream bytes", got)
 	}
 	providers := assertStatus(t, h, http.MethodGet, "/v1/stats/providers", "", "", "192.0.2.10", http.StatusOK)
 	if got := providers.Body.String(); got != testStatsProvidersBody {
@@ -453,8 +446,8 @@ func TestPublicStatsRateLimitAppliesBeforeCachePerEndpoint(t *testing.T) {
 		switch r.URL.Path {
 		case "/v1/stats/routability":
 			return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"application/json"}}, testStatsRoutabilityBody), nil
-		case "/v1/stats/models":
-			return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"application/json"}}, testStatsModelsBody), nil
+		case "/v1/stats/providers":
+			return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"application/json"}}, testStatsProvidersBody), nil
 		default:
 			t.Errorf("unexpected upstream %s", r.URL.String())
 			return responseWithBody(http.StatusNotFound, nil, ""), nil
@@ -482,9 +475,9 @@ func TestPublicStatsRateLimitAppliesBeforeCachePerEndpoint(t *testing.T) {
 		t.Fatalf("rate-limit body missing code: %s", limited.Body.String())
 	}
 
-	models := assertStatus(t, h, http.MethodGet, "/v1/stats/models", "", "", "192.0.2.10", http.StatusOK)
-	if got := models.Body.String(); got != testStatsModelsBody {
-		t.Fatalf("models body=%q want independent endpoint success", got)
+	providers := assertStatus(t, h, http.MethodGet, "/v1/stats/providers", "", "", "192.0.2.10", http.StatusOK)
+	if got := providers.Body.String(); got != testStatsProvidersBody {
+		t.Fatalf("providers body=%q want independent endpoint success", got)
 	}
 	otherIP := assertStatus(t, h, http.MethodGet, "/v1/stats/routability", "", "", "192.0.2.11", http.StatusOK)
 	if got := otherIP.Body.String(); got != testStatsRoutabilityBody {
@@ -496,8 +489,8 @@ func TestPublicStatsRateLimitAppliesBeforeCachePerEndpoint(t *testing.T) {
 	if pathHits["/v1/stats/routability"] != 1 {
 		t.Fatalf("routability upstream hits=%d want 1; limiter must count cached reads", pathHits["/v1/stats/routability"])
 	}
-	if pathHits["/v1/stats/models"] != 1 {
-		t.Fatalf("models upstream hits=%d want 1", pathHits["/v1/stats/models"])
+	if pathHits["/v1/stats/providers"] != 1 {
+		t.Fatalf("providers upstream hits=%d want 1", pathHits["/v1/stats/providers"])
 	}
 }
 

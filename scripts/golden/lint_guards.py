@@ -218,6 +218,20 @@ def check_repo(root: Path) -> list[str]:
                     f"[ADR-003] golden path {pid!r} lists missing owner file {owner!r}.\n"
                     f"  Fix: update golden/registry.json and run `python3 scripts/golden/check_drift_lock.py --update`."
                 )
+        external = p.get("external_owner_files", {})
+        if not isinstance(external, dict):
+            external = {"<invalid>": [None]}
+        for repo, files in external.items():
+            bad = (
+                not isinstance(repo, str) or not repo or repo == "malibu-core"
+                or not isinstance(files, list) or not files
+                or any(not isinstance(f, str) or not f or f.startswith(("/", "../")) or ".." in f.split("/") for f in files)
+            )
+            if bad:
+                findings.append(
+                    f"[ADR-003] golden path {pid!r} has invalid external_owner_files for {repo!r}.\n"
+                    f"  Fix: map a non-core repo name to a non-empty list of repo-relative paths."
+                )
         if not p.get("e2e_test"):
             findings.append(
                 f"[ADR-003] golden path {pid!r} has no e2e_test.\n"

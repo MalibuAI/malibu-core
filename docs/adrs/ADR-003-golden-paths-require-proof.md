@@ -24,6 +24,14 @@ Changes that touch neither golden-path owner files nor `core_files` skip the
 heavy path tests and stay fast. Changes to `core_files` run the full suite
 across all 7 paths.
 
+Code in another repository can feed a golden path too. Each path lists those
+files under `external_owner_files["<repo>"]`. That repository runs
+`run_affected.py --repo <repo> --repo-root <checkout>` (malibu-apple:
+`make golden-affected`), which runs this repository's proofs for the paths its
+diff touches. It fails closed when a mapped file no longer exists, so a rename
+cannot silently skip the proofs. These proofs exercise this repository's code,
+not the other repository's build; they check the seam the change crosses.
+
 ## Enforcement
 
 - `scripts/golden/verify_specs.py`

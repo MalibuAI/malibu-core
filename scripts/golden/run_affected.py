@@ -7,6 +7,9 @@ Maps changed files -> affected golden paths from golden/registry.json:
     broken_config, or test_files -> runs ONLY those touched paths.
   - No golden path or core files changed -> skips heavy Go/E2E runs and exits 0.
   - Any git diff error FAILS CLOSED (exit 1) so proofs cannot be silently skipped.
+  - --repo NAME maps another repo's changed files through each path's
+    external_owner_files[NAME]; --repo-root reads that repo's git diff.
+    Core/guard patterns apply only to malibu-core itself.
 """
 
 from __future__ import annotations
@@ -20,6 +23,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 REGISTRY_PATH = REPO_ROOT / "golden" / "registry.json"
+CORE_REPO = "malibu-core"
 
 
 def matches_any(rel_path: str, patterns: list[str]) -> bool:
@@ -38,23 +42,23 @@ def validate_git_ref(name: str, ref: str) -> None:
         raise ValueError(f"invalid git ref for {name}: {ref!r}")
 
 
-def git_changed_files(base: str | None, head: str | None) -> list[str]:
+def git_changed_files(base: str | None, head: str | None, root: Path = REPO_ROOT) -> list[str]:
     if base and head:
         validate_git_ref("--base", base)
         validate_git_ref("--head", head)
         diff_range = f"{base}...{head}"
-        cmd = ["git", "-C", str(REPO_ROOT), "diff", "--name-only", "--no-renames", diff_range, "--"]
+        cmd = ["git", "-C", str(root), "diff", "--name-only", "--no-renames", diff_range, "--"]
     else:
-        cmd = ["git", "-C", str(REPO_ROOT), "diff", "--name-only", "--no-renames", "origin/main...HEAD", "--"]
+        cmd = ["git", "-C", str(root), "diff", "--name-only", "--no-renames", "origin/main...HEAD", "--"]
     res = subprocess.run(cmd, capture_output=True, text=True)
     if res.returncode != 0:
         raise RuntimeError(f"git diff failed (rc={res.returncode}): {res.stderr.strip()}")
     files = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
     if not base and not head:
         for extra_cmd in (
-            ["git", "-C", str(REPO_ROOT), "diff", "--name-only", "--no-renames", "--"],
-            ["git", "-C", str(REPO_ROOT), "diff", "--cached", "--name-only", "--no-renames", "--"],
-            ["git", "-C", str(REPO_ROOT), "ls-files", "--others", "--exclude-standard"],
+            ["git", "-C", str(root), "diff", "--name-only", "--no-renames", "--"],
+            ["git", "-C", str(root), "diff", "--cached", "--name-only", "--no-renames", "--"],
+            ["git", "-C", str(root), "ls-files", "--others", "--exclude-standard"],
         ):
             wt = subprocess.run(extra_cmd, capture_output=True, text=True)
             if wt.returncode != 0:
@@ -65,9 +69,20 @@ def git_changed_files(base: str | None, head: str | None) -> list[str]:
     return files
 
 
-def resolve_affected(registry: dict, changed: list[str], force_all: bool) -> tuple[str, list[dict]]:
+def resolve_affected(
+    registry: dict, changed: list[str], force_all: bool, repo: str = CORE_REPO
+) -> tuple[str, list[dict]]:
     if force_all:
         return "all (forced)", registry["paths"]
+
+    if repo != CORE_REPO:
+        affected = [
+            p for p in registry["paths"]
+            if any(matches_any(f, p.get("external_owner_files", {}).get(repo, [])) for f in changed)
+        ]
+        if not affected:
+            return f"none (fast skip — no {repo} file mapped to a golden path)", []
+        return f"selective via {repo} (" + ", ".join(p["id"] for p in affected) + ")", affected
 
     full_patterns = list(registry.get("core_files", [])) + list(registry.get("protected_guard_files", []))
     for f in changed:
@@ -102,16 +117,51 @@ def main() -> int:
     parser.add_argument("--all", action="store_true", help="Force running all golden paths.")
     parser.add_argument("--dry-run", action="store_true", help="Print selected paths without running Go tests.")
     parser.add_argument("--changed-files", nargs="*", help="Explicit list of changed files.")
+    parser.add_argument("--repo", default=CORE_REPO, help="Repo the changed files belong to (e.g. malibu-apple).")
+    parser.add_argument("--repo-root", help="Checkout of --repo to read the git diff from.")
     args = parser.parse_args()
 
     registry = json.loads(REGISTRY_PATH.read_text(encoding="utf-8"))
+    if args.repo != CORE_REPO and args.changed_files is None and not args.repo_root and not args.all:
+        print(f"FAIL golden-affected: --repo {args.repo} needs --repo-root or --changed-files.", file=sys.stderr)
+        return 1
+    if args.repo_root:
+        same_root = Path(args.repo_root).resolve() == REPO_ROOT.resolve()
+        if args.repo == CORE_REPO or same_root:
+            print(
+                "FAIL golden-affected: --repo-root names another repo's checkout and needs a matching --repo "
+                "(a malibu-core checkout always runs with core guard patterns).",
+                file=sys.stderr,
+            )
+            return 1
+    if args.repo != CORE_REPO and args.changed_files is not None and not args.changed_files:
+        print(f"FAIL golden-affected: --repo {args.repo} got an empty --changed-files list.", file=sys.stderr)
+        return 1
+    if args.repo != CORE_REPO and not any(args.repo in p.get("external_owner_files", {}) for p in registry["paths"]):
+        print(f"FAIL golden-affected: no golden path maps files from repo {args.repo!r}.", file=sys.stderr)
+        return 1
     if args.all:
         changed: list[str] = []
     elif args.changed_files is not None:
         changed = args.changed_files
     else:
         try:
-            changed = git_changed_files(args.base, args.head)
+            root = Path(args.repo_root).resolve() if args.repo_root else REPO_ROOT
+            if args.repo != CORE_REPO:
+                missing = sorted({
+                    f for p in registry["paths"]
+                    for f in p.get("external_owner_files", {}).get(args.repo, [])
+                    if "*" not in f and not (root / f).exists()
+                })
+                if missing:
+                    print(
+                        f"FAIL golden-affected: {args.repo} files mapped in golden/registry.json are missing "
+                        f"(renamed or removed?): {', '.join(missing)}.\n"
+                        "Fix (ADR-003): update external_owner_files in malibu-core.",
+                        file=sys.stderr,
+                    )
+                    return 1
+            changed = git_changed_files(args.base, args.head, root)
         except (ValueError, RuntimeError) as exc:
             print(
                 f"FAIL golden-affected: could not determine changed files ({exc}).\n"
@@ -120,7 +170,7 @@ def main() -> int:
             )
             return 1
 
-    mode, affected = resolve_affected(registry, changed, args.all)
+    mode, affected = resolve_affected(registry, changed, args.all, args.repo)
 
     print(f"golden-affected: {mode}")
     if args.dry_run or not affected:

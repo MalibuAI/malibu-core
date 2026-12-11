@@ -160,7 +160,18 @@
         "coordinator/internal/auth/golden_db_trace_test.go",
         "coordinator/internal/onboarding/golden_fuzz_test.go"
       ],
-      "adrs": ["ADR-001", "ADR-002", "ADR-003", "ADR-004"]
+      "adrs": ["ADR-001", "ADR-002", "ADR-003", "ADR-004"],
+      "external_owner_files": {
+        "malibu-apple": [
+          "phase3-binary/Sources/macprovider-cli/AppAttestCommand.swift",
+          "phase3-binary/Sources/macprovider-cli/EnrollCommand.swift",
+          "phase3-binary/Sources/macprovider-cli/MDMEnrollment.swift",
+          "phase3-binary/Sources/macprovider-cli/SEAttestationBuilder.swift",
+          "phase3-binary/Sources/macprovider-cli/Tier2Attestation.swift",
+          "phase3-binary/Sources/macprovider-cli/CoordinatorClient.swift",
+          "phase3-binary/Sources/macprovider-cli/CoordinatorReadinessClient.swift"
+        ]
+      }
     },
     {
       "id": "inference-loop",
@@ -240,7 +251,20 @@
         "test/integration/golden_paths_ehbp_test.go",
         "gateway/internal/router/golden_fuzz_test.go"
       ],
-      "adrs": ["ADR-001", "ADR-002", "ADR-003", "ADR-004"]
+      "adrs": ["ADR-001", "ADR-002", "ADR-003", "ADR-004"],
+      "external_owner_files": {
+        "malibu-apple": [
+          "phase3-binary/Sources/macprovider-cli/CoordinatorClient.swift",
+          "phase3-binary/Sources/macprovider-cli/InferenceRelay.swift",
+          "phase3-binary/Sources/macprovider-cli/ProbedCapabilities.swift",
+          "phase3-binary/Sources/macprovider-cli/ModelRuntime.swift",
+          "phase3-binary/Sources/macprovider-cli/EHBPRelayHelpers.swift",
+          "phase3-binary/Sources/macprovider-cli/ShardGroupRuntime.swift",
+          "phase3-binary/Sources/macprovider-cli/ShardMemberRuntime.swift",
+          "phase3-binary/Sources/MacProviderCore/ChatCompletionRequest.swift",
+          "phase3-binary/Sources/MacProviderCore/ChatCompletionRequestWire.swift"
+        ]
+      }
     },
     {
       "id": "billing-settlement",
@@ -398,7 +422,13 @@
         "test/integration/golden_media_images_e2e_test.go",
         "test/integration/golden_media_videos_e2e_test.go"
       ],
-      "adrs": ["ADR-001", "ADR-002", "ADR-003", "ADR-004"]
+      "adrs": ["ADR-001", "ADR-002", "ADR-003", "ADR-004"],
+      "external_owner_files": {
+        "malibu-apple": [
+          "phase3-binary/Sources/macprovider-cli/InferenceRelay.swift",
+          "phase3-binary/Sources/macprovider-cli/ReceiptBuilder.swift"
+        ]
+      }
     },
     {
       "id": "provider-payouts",
@@ -457,7 +487,14 @@
         "coordinator/internal/payout/golden_fuzz_test.go",
         "coordinator/internal/payout/golden_priority1_test.go"
       ],
-      "adrs": ["ADR-001", "ADR-002", "ADR-003", "ADR-004"]
+      "adrs": ["ADR-001", "ADR-002", "ADR-003", "ADR-004"],
+      "external_owner_files": {
+        "malibu-apple": [
+          "phase3-binary/Sources/macprovider-cli/PayoutAddressClient.swift",
+          "phase3-binary/Sources/macprovider-cli/PayoutAddressCommand.swift",
+          "phase3-binary/Sources/macprovider-cli/ProviderWalletStatusClient.swift"
+        ]
+      }
     },
     {
       "id": "receipt-verification",
@@ -510,7 +547,16 @@
         "verify/internal/receipt/golden_fuzz_test.go",
         "verify/internal/verify/golden_priority1_test.go"
       ],
-      "adrs": ["ADR-001", "ADR-002", "ADR-003", "ADR-004"]
+      "adrs": ["ADR-001", "ADR-002", "ADR-003", "ADR-004"],
+      "external_owner_files": {
+        "malibu-apple": [
+          "phase3-binary/Sources/macprovider-cli/ReceiptBuilder.swift",
+          "phase3-binary/Sources/macprovider-cli/ReceiptKeyStore.swift",
+          "phase3-binary/Sources/macprovider-cli/CachedReceiptKeyStore.swift",
+          "phase3-binary/Sources/macprovider-cli/InMemoryReceiptKeyStore.swift",
+          "phase3-binary/Sources/macprovider-cli/ReceiptAudit.swift"
+        ]
+      }
     },
     {
       "id": "trust-pools",
@@ -566,7 +612,19 @@
         "coordinator/internal/trustpool/golden_fuzz_test.go",
         "coordinator/internal/trustpool/golden_priority3_snapshot_test.go"
       ],
-      "adrs": ["ADR-001", "ADR-002", "ADR-003", "ADR-004"]
+      "adrs": ["ADR-001", "ADR-002", "ADR-003", "ADR-004"],
+      "external_owner_files": {
+        "malibu-apple": [
+          "phase3-binary/Sources/macprovider-cli/RelayBlindProvider.swift",
+          "phase3-binary/Sources/macprovider-cli/RelayBlindKeyCommand.swift",
+          "phase3-binary/Sources/macprovider-cli/RelayBlindCatalogModels.swift",
+          "phase3-binary/Sources/macprovider-cli/PrivacyPostureResponder.swift",
+          "phase3-binary/Sources/macprovider-cli/PrivacyCodeBound.swift",
+          "phase3-binary/Sources/macprovider-cli/PrivacyClass.swift",
+          "phase3-binary/Sources/macprovider-cli/CreatorPoolSigning.swift",
+          "phase3-binary/Sources/macprovider-cli/PoolModelServe.swift"
+        ]
+      }
     },
     {
       "id": "zdr-confinement",

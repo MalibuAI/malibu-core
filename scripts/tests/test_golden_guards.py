@@ -78,6 +78,52 @@ class TestGoldenGuards(unittest.TestCase):
         self.assertEqual(res.returncode, 0, msg=res.stdout + res.stderr)
         self.assertIn("fast skip", res.stdout)
 
+    def _affected(self, *args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            ["python3", "scripts/golden/run_affected.py", "--dry-run", *args],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+        )
+
+    def test_external_repo_files_select_mapped_paths_only(self) -> None:
+        res = self._affected(
+            "--repo", "malibu-apple", "--changed-files",
+            "phase3-binary/Sources/macprovider-cli/ProbedCapabilities.swift",
+        )
+        self.assertEqual(res.returncode, 0, msg=res.stdout + res.stderr)
+        self.assertIn("selective via malibu-apple (inference-loop)", res.stdout)
+
+    def test_external_repo_core_named_files_do_not_force_all(self) -> None:
+        # A malibu-apple file that shares a name with a core guard file maps only
+        # through external_owner_files, never through core/guard patterns.
+        res = self._affected("--repo", "malibu-apple", "--changed-files", "Makefile", "README.md")
+        self.assertEqual(res.returncode, 0, msg=res.stdout + res.stderr)
+        self.assertIn("fast skip", res.stdout)
+
+    def test_external_repo_fails_closed_when_unknown_or_without_input(self) -> None:
+        unknown = self._affected("--repo", "not-a-repo", "--changed-files", "x.swift")
+        self.assertNotEqual(unknown.returncode, 0)
+        no_input = self._affected("--repo", "malibu-apple")
+        self.assertNotEqual(no_input.returncode, 0)
+        bad_root = self._affected("--repo", "malibu-apple", "--repo-root", "/nonexistent-golden-root")
+        self.assertNotEqual(bad_root.returncode, 0)
+
+    def test_external_repo_root_missing_mapped_file_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            res = self._affected("--repo", "malibu-apple", "--repo-root", tmp)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("renamed or removed", res.stderr)
+
+    def test_repo_root_cannot_skip_core_guards(self) -> None:
+        core_as_external = self._affected("--repo", "malibu-apple", "--repo-root", str(REPO_ROOT))
+        self.assertNotEqual(core_as_external.returncode, 0)
+        with tempfile.TemporaryDirectory() as tmp:
+            no_repo = self._affected("--repo-root", tmp)
+        self.assertNotEqual(no_repo.returncode, 0)
+        empty = self._affected("--repo", "malibu-apple", "--changed-files")
+        self.assertNotEqual(empty.returncode, 0)
+
     def test_git_diff_errors_fail_closed(self) -> None:
         for script in ("scripts/golden/check_drift_lock.py", "scripts/golden/run_affected.py"):
             res = subprocess.run(

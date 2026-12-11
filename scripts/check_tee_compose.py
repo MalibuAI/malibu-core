@@ -50,6 +50,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 TEE_DIR = REPO_ROOT / "deploy" / "tee"
 DEFAULT_COMPOSE = TEE_DIR / "docker-compose.staging.yaml"
 DEFAULT_PHALA = TEE_DIR / "phala.toml"
+DEFAULT_PROD_COMPOSE = TEE_DIR / "docker-compose.prod.yaml"
+DEFAULT_PROD_PHALA = TEE_DIR / "phala.prod.toml"
 DEFAULT_PRELAUNCH = TEE_DIR / "pre-launch.sh"
 DEFAULT_OVERLAY = REPO_ROOT / "security" / "confinement" / "malibu-core-tee.compose.confinement.yaml"
 DEFAULT_PROFILE = REPO_ROOT / "security" / "confinement" / "gateway-tee.seccomp.json"
@@ -1553,10 +1555,128 @@ CANONICAL_PHALA: dict[str, Any] = {'compose_file': 'docker-compose.staging.yaml'
  'port_policy': {'restrict_mode': True, 'ports': [{'port': 8080, 'pp': True}, {'port': 8090}]}}
 
 
+CANONICAL_PROD_PHALA: dict[str, Any] = {
+    "compose_file": "docker-compose.prod.yaml",
+    "env_file": ".env.prod",
+    "public_logs": False,
+    "public_sysinfo": False,
+    "public_tcbinfo": True,
+    "secure_time": True,
+    "port_policy": {"restrict_mode": True, "ports": [{"port": 443, "pp": True}, {"port": 8090}]},
+}
+
+
+def check_prod(
+    prod_compose: dict[str, Any],
+    prod_compose_text: str,
+    staging_compose: dict[str, Any],
+    prod_phala: dict[str, Any],
+    profile: bytes,
+    require_pinned: bool = False,
+) -> list[str]:
+    """Validate deploy/tee/docker-compose.prod.yaml and deploy/tee/phala.prod.toml."""
+    errors: list[str] = []
+    profile_sha = hashlib.sha256(profile).hexdigest()
+    if "\r" in prod_compose_text:
+        errors.append("docker-compose.prod.yaml: carriage return (\\r) is not allowed")
+    errors += check_ascii("docker-compose.prod.yaml", prod_compose_text)
+    errors += check_dollars(prod_compose_text)
+    if _typed(prod_phala) != _typed(CANONICAL_PROD_PHALA):
+        errors.append("phala.prod.toml: differs from CANONICAL_PROD_PHALA (values or TOML types)")
+    if prod_compose.get("name") != "malibu-tee-prod":
+        errors.append("docker-compose.prod.yaml: top-level name must be 'malibu-tee-prod'")
+    extra_top = set(prod_compose) - TOP_LEVEL_KEYS
+    if extra_top:
+        errors.append(f"docker-compose.prod.yaml: top-level keys not allowed: {sorted(extra_top)}")
+    pin_state = prod_compose.get("x-malibu-pin-state")
+    if pin_state not in ("pinned", "unpinned"):
+        errors.append("docker-compose.prod.yaml: x-malibu-pin-state must be 'pinned' or 'unpinned'")
+    pinned = pin_state == "pinned" or require_pinned
+    if require_pinned and pin_state != "pinned":
+        errors.append("docker-compose.prod.yaml: x-malibu-pin-state must be 'pinned' (--require-pinned)")
+
+    services: dict[str, Any] = prod_compose.get("services") or {}
+    staging_services: dict[str, Any] = staging_compose.get("services") or {}
+    if set(services) != set(ALLOWED_KEYS):
+        errors.append(f"docker-compose.prod.yaml: services must be exactly {sorted(ALLOWED_KEYS)}, found {sorted(services)}")
+        return errors
+
+    errors += check_pin_values(prod_compose_text, services, pinned)
+    for svc_name in ("gateway", "tee-router", "caddy", "netns", "config-init", "db-import"):
+        if services[svc_name].get("image") != staging_services[svc_name].get("image"):
+            errors.append(f"docker-compose.prod.yaml: {svc_name}.image must match docker-compose.staging.yaml")
+
+    for name, svc in services.items():
+        if svc.get("read_only") is not True:
+            errors.append(f"docker-compose.prod.yaml: {name}: read_only must be true")
+        if svc.get("cap_drop") != ["ALL"]:
+            errors.append(f"docker-compose.prod.yaml: {name}: cap_drop must be ['ALL']")
+        cap_add = svc.get("cap_add")
+        if name == "caddy":
+            if cap_add != ["NET_BIND_SERVICE"]:
+                errors.append("docker-compose.prod.yaml: caddy: cap_add must be ['NET_BIND_SERVICE']")
+        elif cap_add is not None:
+            errors.append(f"docker-compose.prod.yaml: {name}: cap_add is only allowed on caddy")
+        if svc.get("ipc") != "private":
+            errors.append(f"docker-compose.prod.yaml: {name}: ipc must be 'private'")
+        if svc.get("logging") != {"driver": "none"}:
+            errors.append(f"docker-compose.prod.yaml: {name}: logging must be {{driver: none}}")
+        sec = svc.get("security_opt") or []
+        if NNP not in sec:
+            errors.append(f"docker-compose.prod.yaml: {name}: security_opt must include {NNP}")
+
+    if services["caddy"].get("ports") != ["443:443"]:
+        errors.append("docker-compose.prod.yaml: caddy: ports must be ['443:443']")
+    db_vols = services["db-import"].get("volumes") or []
+    if any("caddy-mtls" in str(v) or "dstack.sock" in str(v) for v in db_vols):
+        errors.append("docker-compose.prod.yaml: db-import must never mount caddy-mtls or dstack.sock")
+    if "caddy-data:/data" not in (services["caddy"].get("volumes") or []):
+        errors.append("docker-compose.prod.yaml: caddy must mount caddy-data:/data for ACME cert persistence")
+
+    tr_env = _env(services["tee-router"])
+    if tr_env.get("TEE_ROUTER_CONFINEMENT_HASH") != profile_sha:
+        errors.append("docker-compose.prod.yaml: tee-router TEE_ROUTER_CONFINEMENT_HASH mismatch")
+    if tr_env.get("TEE_ROUTER_REQUIRE_EHBP") != "true" or tr_env.get("TEE_ROUTER_STRICT_ZDR") != "true":
+        errors.append("docker-compose.prod.yaml: tee-router must require EHBP and strict ZDR")
+    if f"seccomp:{SECCOMP_PATH}" not in (services["tee-router"].get("security_opt") or []):
+        errors.append(f"docker-compose.prod.yaml: tee-router must apply seccomp:{SECCOMP_PATH}")
+
+    templates = prod_compose.get("x-malibu-templates") or {}
+    gw_tmpl = templates.get("gateway_yaml", "")
+    cf_tmpl = templates.get("caddyfile", "")
+    if "$" in gw_tmpl or "$" in cf_tmpl:
+        errors.append("docker-compose.prod.yaml: templates must not contain '$'")
+    for required_cf in (
+        "disable_http_challenge",
+        "fallback_policy require",
+        "output discard",
+        "/_relay/*",
+        "/v1/stats/router.json",
+        "/ws/provider",
+        "tls_client_auth /etc/caddy-mtls/client.crt /etc/caddy-mtls/client.key",
+    ):
+        if required_cf not in cf_tmpl:
+            errors.append(f"docker-compose.prod.yaml: caddyfile template missing {required_cf!r}")
+    for required_gw in (
+        "github_oauth_enabled: true",
+        "client_id: env:GITHUB_OAUTH_CLIENT_ID",
+        "client_secret: env:GITHUB_OAUTH_CLIENT_SECRET",
+        "cache_key_secret: env:MALIBU_ROUTER_CACHE_SECRET",
+        "require_settlement_trailers: true",
+        "@@WHOLESALE_ACCOUNT_IDS_YAML@@",
+        "@@CONCURRENCY_EXEMPT_IDS_YAML@@",
+    ):
+        if required_gw not in gw_tmpl:
+            errors.append(f"docker-compose.prod.yaml: gateway_yaml template missing {required_gw!r}")
+    return errors
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--compose", type=Path, default=DEFAULT_COMPOSE)
     parser.add_argument("--phala", type=Path, default=DEFAULT_PHALA)
+    parser.add_argument("--prod-compose", type=Path, default=DEFAULT_PROD_COMPOSE)
+    parser.add_argument("--prod-phala", type=Path, default=DEFAULT_PROD_PHALA)
     parser.add_argument("--pre-launch", type=Path, default=DEFAULT_PRELAUNCH)
     parser.add_argument("--overlay", type=Path, default=DEFAULT_OVERLAY)
     parser.add_argument("--profile", type=Path, default=DEFAULT_PROFILE)
@@ -1584,16 +1704,30 @@ def main(argv: list[str] | None = None) -> int:
     prelaunch_text, more = read_strict(args.pre_launch)
     phala_text, phala_errors = read_strict(args.phala)
     errors += more + phala_errors
+    staging_doc = yaml.safe_load(compose_text)
+    profile_bytes = read_regular(args.profile)
     errors += check(
-        yaml.safe_load(compose_text),
+        staging_doc,
         compose_text,
         yaml.safe_load(read_regular(args.overlay).decode()),
         tomllib.loads(phala_text),
         prelaunch_text,
-        read_regular(args.profile),
+        profile_bytes,
         require_pinned=args.require_pinned,
         readme=read_regular(args.readme).decode(),
     )
+    if args.prod_compose.exists() and args.prod_phala.exists():
+        prod_compose_text, prod_err = read_strict(args.prod_compose)
+        prod_phala_text, prod_phala_err = read_strict(args.prod_phala)
+        errors += prod_err + prod_phala_err
+        errors += check_prod(
+            yaml.safe_load(prod_compose_text),
+            prod_compose_text,
+            staging_doc,
+            tomllib.loads(prod_phala_text),
+            profile_bytes,
+            require_pinned=args.require_pinned,
+        )
     if args.readme == DEFAULT_README:
         dockerfiles = [read_regular(TEE_DIR / f"Dockerfile.{n}").decode() for n in ("gateway", "tee-router")]
         buildkit = read_regular(TEE_DIR / "buildkit-image.txt").decode()
@@ -1602,7 +1736,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"check_tee_compose: {err}", file=sys.stderr)
     if errors:
         return 1
-    state = yaml.safe_load(compose_text).get("x-malibu-pin-state")
+    state = staging_doc.get("x-malibu-pin-state")
     print(f"check_tee_compose: OK (pin state: {state})")
     return 0
 

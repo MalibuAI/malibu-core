@@ -1,0 +1,614 @@
+# Malibu gateway + tee-router - TEE production CVM (Intel TDX, dstack OS >= 0.5.9).
+#
+# Measured into compose_hash together with deploy/tee/pre-launch.sh and
+# deploy/tee/phala.prod.toml. Measured: services, pinned image digests,
+# hardening, the gateway config and Caddyfile templates below, and the NAMES
+# of the env var references. NOT measured: the values of those variables
+# (secrets, OAuth credentials, wholesale/exempt account IDs, upstream URLs,
+# and private model/router definitions); they arrive as Phala encrypted env
+# vars.
+#
+# Request path:
+#   Phala gateway (L4 SNI passthrough via _dstack-app-address TXT, PROXY v2)
+#     -> caddy :443 (proxy_protocol + Let's Encrypt TLS-ALPN-01)
+#       -> /v1/*, /auth/*, /account, /docs, /privacy, /healthz, /.well-known/*
+#          -> gateway 172.30.250.3:9443 (trusts only caddy 172.30.250.2/32)
+#             -> tee-router 127.0.0.1:18443 (shared netns, RAM-only ZDR)
+#                -> TEE_ROUTER_UPSTREAM_URL (https)
+#       -> /_relay/*, /v1/stats/router.json, /ws/provider
+#          -> UPSTREAM_ORIGIN_URL (mTLS client cert, non-gateway origin routes)
+
+name: malibu-tee-prod
+
+x-malibu-pin-state: pinned
+
+# Measured templates. Contain no dollar sign so compose interpolation never
+# touches them; @@NAME@@ placeholders are filled by config-init from validated
+# encrypted env values.
+x-malibu-templates:
+  gateway_yaml: &gateway_yaml_template |
+    listen:
+      bind_address: 172.30.250.3
+      port: 9443
+
+    proxy:
+      # Only caddy may set X-Forwarded-For.
+      trusted_cidrs:
+        - 172.30.250.2/32
+
+    public:
+      base_url: "@@GATEWAY_PUBLIC_BASE_URL@@"
+      account_path: /account
+
+    coordinators:
+      - name: primary
+        base_url: "@@COORDINATOR_BUYER_URL@@"
+        weight: 1
+        enabled: true
+
+    coordinator:
+      buyer_url: "@@COORDINATOR_BUYER_URL@@"
+      operator_url: "@@COORDINATOR_OPERATOR_URL@@"
+      operator_key: env:COORDINATOR_OPERATOR_KEY
+      service_token: env:COORDINATOR_SERVICE_TOKEN
+      client_cert_pem: env:COORDINATOR_CLIENT_CERT_PEM
+      client_key_pem: env:COORDINATOR_CLIENT_KEY_PEM
+      poolz_poll_interval_s: 10
+      require_settlement_trailers: true
+
+    storage:
+      driver: sqlite
+      db_path: /var/lib/malibu-gateway/gateway.db
+
+    auth:
+      key_prefix: mp_
+      key_hash: hmac_sha256
+      key_hash_secret: env:MACPROVIDER_KEY_HASH_SECRET
+      github_oauth_enabled: true
+      email_magic_link_enabled: false
+      oauth:
+        return_to_allowlist:
+          - https://malibu.tech/console/auth/callback.html
+          - https://www.malibu.tech/console/auth/callback.html
+        callback_allowlist:
+          - https://api.malibu.tech/auth/github/callback
+        github:
+          client_id: env:GITHUB_OAUTH_CLIENT_ID
+          client_secret: env:GITHUB_OAUTH_CLIENT_SECRET
+          authorize_url: https://github.com/login/oauth/authorize
+          token_url: https://github.com/login/oauth/access_token
+          user_url: https://api.github.com/user
+      demo:
+        signing_secret: env:MACPROVIDER_DEMO_SIGNING_SECRET
+      wholesale_account_ids:
+    @@WHOLESALE_ACCOUNT_IDS_YAML@@
+
+    quotas:
+      account_daily_tokens: 1000000
+      demo_daily_tokens_per_ip: 1000
+      demo_sessions_per_ip_per_hour: 10
+      account_concurrency: 1000
+      wholesale_account_concurrency: 1000
+      signup_accounts_per_ip_per_day: 3
+      reaper_interval_hours: 1
+      reservation_max_age_hours: 24
+
+    limits:
+      model_shared_concurrency:
+        zai-org/glm-5.3-flash-uncensored:
+          max_in_flight: 4
+          exempt_account_ids:
+    @@CONCURRENCY_EXEMPT_IDS_YAML@@
+      model_max_output_tokens:
+        zai-org/glm-5.3-flash-uncensored: 65536
+        zai-org/glm-5.3-flash: 65536
+      max_tokens_per_request: 32768
+      demo_max_tokens_per_request: 512
+      max_feedback_comment_bytes: 2000
+      request_body_bytes: 33554432
+
+    kill_switch:
+      demo_only: false
+      all_public_api: false
+
+    capacity:
+      monthly_budget_usd: 500
+      ready_provider_degraded_threshold: 1
+      projected_cost_tier1_percent: 80
+      tier_cooldown_seconds: 3600
+
+    timeouts:
+      coordinator_request_seconds: 300
+      stream_ceiling_max_seconds: 3600
+      non_stream_request_seconds: 3660
+      coordinator_header_timeout_seconds: 3660
+      first_token_seconds: 300
+      streaming_cancel_ms: 500
+      streaming_idle_ms: 10000
+
+    routing:
+      sticky_enabled: true
+      sticky_ttl_s: 1800
+
+    cors:
+      allowed_origins:
+        - https://console.streamvc.live
+        - https://streamvc.live
+        - https://malibu.tech
+        - https://www.malibu.tech
+
+    features:
+      relay_blind_requests:
+        enabled: true
+        replay_retention_seconds: 600
+        timestamp_max_skew_seconds: 60
+        route_reservation_ttl_seconds: 30
+        max_encrypted_request_bytes: 1048576
+        metadata_requests_per_minute: 120
+        replay_max_rows_per_account: 10000
+        replay_max_bytes_per_account: 4194304
+        algorithms:
+          - x25519-hkdf-sha256-a256gcm-v1
+      privacy_class:
+        enabled: true
+      trusted_pools:
+        rejection_timing_floor_ms: 150
+        enabled: true
+        coordinator_authorizes: true
+      responses_api_enabled: true
+      anthropic_messages_enabled: true
+
+    settlement:
+      reconcile_enabled: true
+      reconcile_interval_s: 30
+      reconcile_batch_limit: 100
+      reconcile_request_timeout_s: 10
+
+    retry_503:
+      enabled: true
+      retry_no_provider_available: true
+      max_attempts: 3
+      backoff_base_ms: 100
+      backoff_max_ms: 500
+
+    router_backend:
+      enabled: true
+      base_url: "@@ROUTER_BACKEND_BASE_URL@@"
+      api_key: env:MALIBU_ROUTER_API_KEY
+      cache_key_secret: env:MALIBU_ROUTER_CACHE_SECRET
+      timeout_s: 120
+      max_concurrency: 16
+      per_model_concurrency: 8
+      breaker_failure_threshold: 5
+      breaker_cooldown_s: 30
+
+  caddyfile: &caddyfile_template |
+    {
+        admin off
+        persist_config off
+        auto_https disable_redirects
+        servers :443 {
+            protocols h1 h2
+            listener_wrappers {
+                proxy_protocol {
+                    timeout 5s
+                    fallback_policy require
+                }
+                tls
+            }
+        }
+    }
+
+    @@TLS_DOMAIN@@:443 {
+        tls {
+            issuer acme {
+                disable_http_challenge
+            }
+        }
+
+        log {
+            output discard
+        }
+
+        header {
+            Strict-Transport-Security "max-age=31536000; includeSubDomains"
+            X-Content-Type-Options "nosniff"
+            Referrer-Policy "no-referrer"
+            Permissions-Policy "geolocation=(), microphone=(), camera=(), payment=()"
+        }
+
+        @blocked {
+            path /v1/pool/check /admin/* /poolz
+        }
+        handle @blocked {
+            header Content-Type application/json
+            respond `{"error":{"message":"Not Found","type":"invalid_request_error","code":"not_found"}}` 404
+        }
+
+        @stats_router {
+            path /v1/stats/router.json
+        }
+        handle @stats_router {
+            reverse_proxy @@UPSTREAM_ORIGIN_URL@@ {
+                header_up Host {upstream_hostport}
+                header_up X-Real-IP {remote_host}
+                header_up X-Forwarded-For {remote_host}
+                header_up X-Forwarded-Proto https
+                transport http {
+                    tls_client_auth /etc/caddy-mtls/client.crt /etc/caddy-mtls/client.key
+                    read_timeout 30s
+                    write_timeout 30s
+                }
+            }
+        }
+
+        @relay {
+            path /_relay/*
+        }
+        handle @relay {
+            reverse_proxy @@UPSTREAM_ORIGIN_URL@@ {
+                flush_interval -1
+                header_up Host {upstream_hostport}
+                header_up X-Real-IP {remote_host}
+                header_up X-Forwarded-For {remote_host}
+                header_up X-Forwarded-Proto https
+                transport http {
+                    tls_client_auth /etc/caddy-mtls/client.crt /etc/caddy-mtls/client.key
+                    read_timeout 3660s
+                    write_timeout 3660s
+                }
+            }
+        }
+
+        @ws_provider {
+            path /ws/provider
+        }
+        handle @ws_provider {
+            reverse_proxy @@UPSTREAM_ORIGIN_URL@@ {
+                flush_interval -1
+                header_up Host {upstream_hostport}
+                header_up X-Real-IP {remote_host}
+                header_up X-Forwarded-For {remote_host}
+                header_up X-Forwarded-Proto https
+                transport http {
+                    tls_client_auth /etc/caddy-mtls/client.crt /etc/caddy-mtls/client.key
+                    read_timeout 86400s
+                    write_timeout 86400s
+                }
+            }
+        }
+
+        @gateway {
+            path /v1/* /auth/* /account /docs /privacy /healthz /.well-known/*
+        }
+        handle @gateway {
+            reverse_proxy 172.30.250.3:9443 {
+                flush_interval -1
+                header_up -X-MacProvider-Internal-Conv
+                header_up -X-MacProvider-Internal-Conv-Cache
+                header_up -X-MacProvider-Internal-Source
+                header_up -X-MacProvider-Internal-Wholesale
+                header_up X-Forwarded-For {remote_host}
+                header_up X-Real-IP {remote_host}
+                header_up X-Forwarded-Proto https
+                transport http {
+                    read_timeout 1000s
+                    write_timeout 1000s
+                }
+            }
+        }
+
+        handle {
+            header Content-Type application/json
+            respond `{"error":{"message":"Not Found","type":"invalid_request_error","code":"not_found"}}` 404
+        }
+    }
+
+services:
+  # One-shot renderer: validates encrypted env values (single line, strict
+  # pattern; fails closed otherwise), renders gateway.yaml and Caddyfile into
+  # prod-config, and writes Caddy's mTLS client cert/key into a separate
+  # caddy-mtls volume (never mounted on db-import).
+  config-init:
+    image: caddy:2.11.9-alpine@sha256:fc9cbc100585871d18d4e451cca7021785c90a7006087427ae5ceb3e4efe6424
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -eu
+        umask 022
+        nl='
+        '
+        cr="$$(printf '\r')"
+        url_re='^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$$'
+        domain_re='^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$$'
+        idlist_re='^[A-Za-z0-9._-]+(,[A-Za-z0-9._-]+)*$$'
+        b64_re='^[A-Za-z0-9+/=]+$$'
+        fail() { echo "config-init: $$1" >&2; exit 1; }
+        check() {
+          case "$$2" in *"$$nl"* | *"$$cr"*) fail "$$1 must be a single line" ;; esac
+          printf '%s\n' "$$2" | grep -Eq "$$3" || fail "$$1 does not match $$3"
+        }
+        render_id_list() {
+          indent="$$1"
+          raw="$$2"
+          old_ifs="$$IFS"
+          IFS=','
+          for item in $$raw; do
+            printf '%s- %s\n' "$$indent" "$$item"
+          done
+          IFS="$$old_ifs"
+        }
+        check GATEWAY_PUBLIC_BASE_URL "$${GATEWAY_PUBLIC_BASE_URL:-}" "$$url_re"
+        check COORDINATOR_BUYER_URL "$${COORDINATOR_BUYER_URL:-}" "$$url_re"
+        check COORDINATOR_OPERATOR_URL "$${COORDINATOR_OPERATOR_URL:-}" "$$url_re"
+        check ROUTER_BACKEND_BASE_URL "$${ROUTER_BACKEND_BASE_URL:-}" "$$url_re"
+        check UPSTREAM_ORIGIN_URL "$${UPSTREAM_ORIGIN_URL:-}" "$$url_re"
+        check TLS_DOMAIN "$${TLS_DOMAIN:-}" "$$domain_re"
+        check GATEWAY_WHOLESALE_ACCOUNT_IDS "$${GATEWAY_WHOLESALE_ACCOUNT_IDS:-}" "$$idlist_re"
+        check GATEWAY_CONCURRENCY_EXEMPT_IDS "$${GATEWAY_CONCURRENCY_EXEMPT_IDS:-}" "$$idlist_re"
+        check ROUTER_BACKEND_MODELS_YAML_B64 "$${ROUTER_BACKEND_MODELS_YAML_B64:-}" "$$b64_re"
+        check COORDINATOR_CLIENT_CERT_PEM "$${COORDINATOR_CLIENT_CERT_PEM:-}" "$$b64_re"
+        check COORDINATOR_CLIENT_KEY_PEM "$${COORDINATOR_CLIENT_KEY_PEM:-}" "$$b64_re"
+        out="$${CONFIG_OUT_DIR:-/out}"
+        mtls="$${MTLS_OUT_DIR:-/mtls}"
+        render_id_list "    " "$$GATEWAY_WHOLESALE_ACCOUNT_IDS" > /tmp/wholesale.yaml
+        render_id_list "          " "$$GATEWAY_CONCURRENCY_EXEMPT_IDS" > /tmp/exempt.yaml
+        printf '%s' "$$ROUTER_BACKEND_MODELS_YAML_B64" | base64 -d > /tmp/models.yaml
+        if grep -q '@@' /tmp/models.yaml; then fail "placeholder token in models fragment"; fi
+        printf '%s\n' "$$GATEWAY_YAML_TEMPLATE" | sed \
+          -e "s|@@GATEWAY_PUBLIC_BASE_URL@@|$$GATEWAY_PUBLIC_BASE_URL|g" \
+          -e "s|@@COORDINATOR_BUYER_URL@@|$$COORDINATOR_BUYER_URL|g" \
+          -e "s|@@COORDINATOR_OPERATOR_URL@@|$$COORDINATOR_OPERATOR_URL|g" \
+          -e "s|@@ROUTER_BACKEND_BASE_URL@@|$$ROUTER_BACKEND_BASE_URL|g" \
+          -e "/^@@WHOLESALE_ACCOUNT_IDS_YAML@@$$/{r /tmp/wholesale.yaml" -e "d;}" \
+          -e "/^@@CONCURRENCY_EXEMPT_IDS_YAML@@$$/{r /tmp/exempt.yaml" -e "d;}" \
+          > "$$out/.gateway.yaml.tmp"
+        cat /tmp/models.yaml >> "$$out/.gateway.yaml.tmp"
+        if grep -q '@@' "$$out/.gateway.yaml.tmp"; then fail "unrendered placeholder in gateway.yaml"; fi
+        printf '%s\n' "$$CADDYFILE_TEMPLATE" | sed \
+          -e "s|@@TLS_DOMAIN@@|$$TLS_DOMAIN|g" \
+          -e "s|@@UPSTREAM_ORIGIN_URL@@|$$UPSTREAM_ORIGIN_URL|g" \
+          > "$$out/.Caddyfile.tmp"
+        if grep -q '@@' "$$out/.Caddyfile.tmp"; then fail "unrendered placeholder in Caddyfile"; fi
+        chmod 0444 "$$out/.gateway.yaml.tmp" "$$out/.Caddyfile.tmp"
+        mv -f "$$out/.gateway.yaml.tmp" "$$out/gateway.yaml"
+        mv -f "$$out/.Caddyfile.tmp" "$$out/Caddyfile"
+        umask 077
+        printf '%s' "$$COORDINATOR_CLIENT_CERT_PEM" | base64 -d > "$$mtls/.client.crt.tmp"
+        printf '%s' "$$COORDINATOR_CLIENT_KEY_PEM" | base64 -d > "$$mtls/.client.key.tmp"
+        chmod 0400 "$$mtls/.client.crt.tmp" "$$mtls/.client.key.tmp"
+        mv -f "$$mtls/.client.crt.tmp" "$$mtls/client.crt"
+        mv -f "$$mtls/.client.key.tmp" "$$mtls/client.key"
+        rm -f /tmp/wholesale.yaml /tmp/exempt.yaml /tmp/models.yaml
+        echo "config-init: rendered gateway.yaml, Caddyfile and caddy mTLS credentials"
+    environment:
+      GATEWAY_YAML_TEMPLATE: *gateway_yaml_template
+      CADDYFILE_TEMPLATE: *caddyfile_template
+      GATEWAY_PUBLIC_BASE_URL: ${GATEWAY_PUBLIC_BASE_URL:?required}
+      COORDINATOR_BUYER_URL: ${COORDINATOR_BUYER_URL:?required}
+      COORDINATOR_OPERATOR_URL: ${COORDINATOR_OPERATOR_URL:?required}
+      ROUTER_BACKEND_BASE_URL: ${ROUTER_BACKEND_BASE_URL:?required}
+      UPSTREAM_ORIGIN_URL: ${UPSTREAM_ORIGIN_URL:?required}
+      TLS_DOMAIN: ${TLS_DOMAIN:?required}
+      GATEWAY_WHOLESALE_ACCOUNT_IDS: ${GATEWAY_WHOLESALE_ACCOUNT_IDS:?required}
+      GATEWAY_CONCURRENCY_EXEMPT_IDS: ${GATEWAY_CONCURRENCY_EXEMPT_IDS:?required}
+      ROUTER_BACKEND_MODELS_YAML_B64: ${ROUTER_BACKEND_MODELS_YAML_B64:?required}
+      COORDINATOR_CLIENT_CERT_PEM: ${COORDINATOR_CLIENT_CERT_PEM:?required}
+      COORDINATOR_CLIENT_KEY_PEM: ${COORDINATOR_CLIENT_KEY_PEM:?required}
+    volumes:
+      - prod-config:/out
+      - caddy-mtls:/mtls
+    network_mode: none
+    read_only: true
+    cap_drop:
+      - ALL
+    ipc: private
+    pids_limit: 32
+    ulimits:
+      core:
+        soft: 0
+        hard: 0
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=4m
+    restart: "no"
+    logging:
+      driver: none
+
+  # Shared network namespace for gateway and tee-router.
+  netns:
+    image: registry.k8s.io/pause:3.10.1@sha256:e5b941ef8f71de54dc3a13398226c269ba217d06650a21bd3afcf9d890cf1f41
+    networks:
+      edge:
+        ipv4_address: 172.30.250.3
+    read_only: true
+    cap_drop:
+      - ALL
+    ipc: private
+    pids_limit: 8
+    ulimits:
+      core:
+        soft: 0
+        hard: 0
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+    logging:
+      driver: none
+
+  caddy:
+    image: caddy:2.11.9-alpine@sha256:fc9cbc100585871d18d4e451cca7021785c90a7006087427ae5ceb3e4efe6424
+    command: ["caddy", "run", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"]
+    depends_on:
+      config-init:
+        condition: service_completed_successfully
+        restart: true
+      netns:
+        condition: service_started
+    networks:
+      edge:
+        ipv4_address: 172.30.250.2
+    ports:
+      - "443:443"
+    environment:
+      XDG_DATA_HOME: /data
+      XDG_CONFIG_HOME: /tmp/caddy-config
+    volumes:
+      - prod-config:/etc/caddy:ro
+      - caddy-mtls:/etc/caddy-mtls:ro
+      - caddy-data:/data
+    read_only: true
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    ipc: private
+    pids_limit: 256
+    ulimits:
+      core:
+        soft: 0
+        hard: 0
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m
+    restart: unless-stopped
+    logging:
+      driver: none
+
+  gateway:
+    # image-source-commit: acca005a891eac1ba8389d4fccf8f6ab8cb045d3
+    # image-inputs-id: 0051174e50bff36a85ff0bd635df019cbdfb278605884d255d8ef548af4be305
+    image: &gateway_image ghcr.io/malibuai/malibu-core-gateway@sha256:c4758f04599ac309f3004b5e4974c5cc2fb2d5369d8bbd472c4d4ec8946e112e
+    command: ["-config", "/etc/malibu/gateway.yaml"]
+    depends_on:
+      config-init:
+        condition: service_completed_successfully
+        restart: true
+      db-import:
+        condition: service_completed_successfully
+      netns:
+        condition: service_started
+    network_mode: service:netns
+    environment:
+      COORDINATOR_OPERATOR_KEY: ${COORDINATOR_OPERATOR_KEY:?required}
+      COORDINATOR_SERVICE_TOKEN: ${COORDINATOR_SERVICE_TOKEN:?required}
+      COORDINATOR_CLIENT_CERT_PEM: ${COORDINATOR_CLIENT_CERT_PEM:?required}
+      COORDINATOR_CLIENT_KEY_PEM: ${COORDINATOR_CLIENT_KEY_PEM:?required}
+      MACPROVIDER_KEY_HASH_SECRET: ${MACPROVIDER_KEY_HASH_SECRET:?required}
+      MACPROVIDER_DEMO_SIGNING_SECRET: ${MACPROVIDER_DEMO_SIGNING_SECRET:?required}
+      GITHUB_OAUTH_CLIENT_ID: ${GITHUB_OAUTH_CLIENT_ID:?required}
+      GITHUB_OAUTH_CLIENT_SECRET: ${GITHUB_OAUTH_CLIENT_SECRET:?required}
+      MALIBU_ROUTER_API_KEY: ${MALIBU_ROUTER_API_KEY:?required}
+      MALIBU_ROUTER_CACHE_SECRET: ${MALIBU_ROUTER_CACHE_SECRET:?required}
+      MALIBU_RELAY_API_KEY: ${MALIBU_RELAY_API_KEY:?required}
+      MALIBU_TEE_API_KEY: ${MALIBU_TEE_API_KEY:?required}
+      TEE_ROUTER_INBOUND_TOKEN: ${TEE_ROUTER_INBOUND_TOKEN:?required}
+    volumes:
+      - prod-config:/etc/malibu:ro
+      - gateway-data:/var/lib/malibu-gateway
+    read_only: true
+    cap_drop:
+      - ALL
+    ipc: private
+    pids_limit: 512
+    ulimits:
+      core:
+        soft: 0
+        hard: 0
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=32m
+    restart: unless-stopped
+    logging:
+      driver: none
+
+  db-import:
+    image: *gateway_image
+    command: ["-config", "/etc/malibu/gateway.yaml", "-import-db"]
+    depends_on:
+      config-init:
+        condition: service_completed_successfully
+    networks:
+      edge:
+        ipv4_address: 172.30.250.4
+    environment:
+      DB_IMPORT_URL: ${DB_IMPORT_URL:-}
+      DB_IMPORT_KEY: ${DB_IMPORT_KEY:-}
+      DB_IMPORT_SHA256: ${DB_IMPORT_SHA256:-}
+    volumes:
+      - prod-config:/etc/malibu:ro
+      - gateway-data:/var/lib/malibu-gateway
+    read_only: true
+    cap_drop:
+      - ALL
+    ipc: private
+    pids_limit: 128
+    ulimits:
+      core:
+        soft: 0
+        hard: 0
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=32m
+    restart: "no"
+    logging:
+      driver: none
+
+  tee-router:
+    # image-source-commit: acca005a891eac1ba8389d4fccf8f6ab8cb045d3
+    # image-inputs-id: 0051174e50bff36a85ff0bd635df019cbdfb278605884d255d8ef548af4be305
+    image: ghcr.io/malibuai/malibu-core-tee-router@sha256:052efef5566820fc068d54fa6c1665bc25dec33396597b33d3f2c51170a284aa
+    depends_on:
+      netns:
+        condition: service_started
+    network_mode: service:netns
+    environment:
+      TEE_ROUTER_LISTEN: 127.0.0.1:18443
+      TEE_ROUTER_UPSTREAM_URL: ${TEE_ROUTER_UPSTREAM_URL:?required}
+      TEE_ROUTER_UPSTREAM_API_KEY: ${TEE_ROUTER_UPSTREAM_API_KEY:?required}
+      TEE_ROUTER_INBOUND_TOKEN: ${TEE_ROUTER_INBOUND_TOKEN:?required}
+      TEE_ROUTER_BOUNDARY: tee
+      TEE_ROUTER_REQUIRE_EHBP: "true"
+      TEE_ROUTER_STRICT_ZDR: "true"
+      TEE_ROUTER_TDX_QUOTE_SOCKET: /var/run/dstack.sock
+      TEE_ROUTER_CONFINEMENT_HASH: c01ac14c46d0058f8e4dfedd410f307f70db977216c51ec5fd372205103648ce
+      TEE_ROUTER_BINARY_ZDR_PROOF_SHA256: e0f8eb2e5810282e75cafad87c519335ea3c606b78c226bf0e0130b8ddc4a724
+    volumes:
+      - type: bind
+        source: /var/run/dstack.sock
+        target: /var/run/dstack.sock
+        read_only: true
+    read_only: true
+    cap_drop:
+      - ALL
+    ipc: private
+    pids_limit: 256
+    ulimits:
+      core:
+        soft: 0
+        hard: 0
+    security_opt:
+      - no-new-privileges:true
+      - seccomp:/dstack/malibu-confinement/gateway-tee.seccomp.json
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m
+    restart: unless-stopped
+    logging:
+      driver: none
+
+networks:
+  edge:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.30.250.0/29
+
+volumes:
+  prod-config:
+  caddy-mtls:
+  caddy-data:
+  gateway-data:

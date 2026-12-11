@@ -210,7 +210,13 @@ def read_kms_pin(deploy_dir: Path) -> tuple[str | None, str]:
     return data[:-1].decode("ascii"), ""
 
 
-def verify(raw: bytes, deploy_dir: Path = DEPLOY_DIR) -> tuple[list[str], dict[str, Any]]:
+def _target_files(target: str) -> tuple[str, str]:
+    if target == "prod":
+        return "docker-compose.prod.yaml", "phala.prod.toml"
+    return "docker-compose.staging.yaml", "phala.toml"
+
+
+def verify(raw: bytes, deploy_dir: Path = DEPLOY_DIR, target: str = "staging") -> tuple[list[str], dict[str, Any]]:
     """Return (errors, metadata values). Pure: no git, no subprocess."""
     if b"\r" in raw:
         return ["app_compose.json contains a raw CR byte"], {}
@@ -223,9 +229,10 @@ def verify(raw: bytes, deploy_dir: Path = DEPLOY_DIR) -> tuple[list[str], dict[s
     if type(doc) is not dict:
         return ["app_compose.json must be a JSON object"], {}
     errors: list[str] = []
-    compose_text = (deploy_dir / "docker-compose.staging.yaml").read_bytes().decode("utf-8")
+    compose_name, phala_name = _target_files(target)
+    compose_text = (deploy_dir / compose_name).read_bytes().decode("utf-8")
     prelaunch = (deploy_dir / "pre-launch.sh").read_bytes().decode("utf-8")
-    phala = tomllib.loads((deploy_dir / "phala.toml").read_bytes().decode("utf-8"))
+    phala = tomllib.loads((deploy_dir / phala_name).read_bytes().decode("utf-8"))
 
     for key in sorted(set(doc) - KNOWN_KEYS):
         errors.append(f"unknown key {key!r}")
@@ -536,17 +543,19 @@ def provenance(
     return errors, notes
 
 
-def find_commits(repo: Path, base_ref: str, raw: bytes) -> list[str]:
+def find_commits(repo: Path, base_ref: str, raw: bytes, target: str = "staging") -> list[str]:
     """First-parent commits of base_ref whose compose file and pre-launch.sh equal the document's."""
     try:
         doc = json.loads(raw.decode("utf-8"))
         want = (doc["docker_compose_file"], doc["pre_launch_script"])
     except (ValueError, KeyError, TypeError, UnicodeDecodeError):
         return []
-    changes = _run(["git", "log", "--first-parent", "--format=%H", base_ref, "--", COMPOSE_PATH, PRELAUNCH_PATH], repo)
+    compose_name, _ = _target_files(target)
+    compose_path = f"deploy/tee/{compose_name}"
+    changes = _run(["git", "log", "--first-parent", "--format=%H", base_ref, "--", compose_path, PRELAUNCH_PATH], repo)
     found = []
     for c in changes.stdout.split():
-        files = tuple(_run(["git", "show", f"{c}:{path}"], repo).stdout for path in (COMPOSE_PATH, PRELAUNCH_PATH))
+        files = tuple(_run(["git", "show", f"{c}:{path}"], repo).stdout for path in (compose_path, PRELAUNCH_PATH))
         if files == want:
             found.append(c)
     return found
@@ -555,6 +564,8 @@ def find_commits(repo: Path, base_ref: str, raw: bytes) -> list[str]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("app_compose", type=Path)
+    parser.add_argument("--target", choices=("staging", "prod"), default="staging",
+                        help="deployment target compose/phala pair (default staging)")
     parser.add_argument("--commit", help="the deployed commit (omit to list candidate main commits)")
     parser.add_argument("--base-ref", default="origin/main", help="reviewed branch (default origin/main)")
     parser.add_argument("--repo", default=None, help=f"expected GitHub repository of the remote (default {DEFAULT_REPO})")
@@ -567,7 +578,7 @@ def main(argv: list[str] | None = None) -> int:
         if not args.no_fetch:
             remote, _, branch = args.base_ref.partition("/")
             _run(["git", "fetch", "--quiet", remote, branch], REPO_ROOT)
-        found = find_commits(REPO_ROOT, args.base_ref, raw)
+        found = find_commits(REPO_ROOT, args.base_ref, raw, target=args.target)
         for c in found:
             print(f"candidate: {c} (compose file and pre-launch.sh equal the document from here until the next change)")
         print("re-run with --commit <candidate> (normally the newest)" if found else
@@ -584,7 +595,7 @@ def main(argv: list[str] | None = None) -> int:
             print("!" * 72 + "\nWARNING: CI results not verified (--skip-ci-check). Do not rely on this run alone.\n"
                   + "!" * 72, file=sys.stderr)
         if export.is_dir():
-            doc_errors, info = verify(raw, export / "deploy" / "tee")
+            doc_errors, info = verify(raw, export / "deploy" / "tee", target=args.target)
             errors += doc_errors
             for key, value in sorted(info.items()):
                 print(f"platform field {key}: {json.dumps(value)}")

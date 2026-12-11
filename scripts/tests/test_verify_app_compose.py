@@ -669,5 +669,32 @@ class ProvenanceTest(unittest.TestCase):
         self.assertIn("must be 40 hex while pinned", r.stderr)
 
 
+    def test_verify_prod_target(self) -> None:
+        prod_compose = (vac.DEPLOY_DIR / "docker-compose.prod.yaml").read_text()
+        prod_phala = vac.tomllib.loads((vac.DEPLOY_DIR / "phala.prod.toml").read_text())
+        prelaunch = (vac.DEPLOY_DIR / "pre-launch.sh").read_text()
+        kp_pin, err = vac.read_kms_pin(vac.DEPLOY_DIR)
+        self.assertEqual(err, "")
+        doc = {
+            "manifest_version": "3",
+            "name": "malibu-core-tee-prod",
+            "runner": "docker-compose",
+            "docker_compose_file": prod_compose,
+            "pre_launch_script": prelaunch,
+            "allowed_envs": sorted(vac.expected_allowed_envs(prod_compose)),
+            "port_policy": prod_phala["port_policy"],
+            "public_logs": False,
+            "public_sysinfo": False,
+            "public_tcbinfo": True,
+            "kms_enabled": True,
+            "gateway_enabled": True,
+            "secure_time": True,
+            "key_provider_id": kp_pin,
+        }
+        errs, info = vac.verify(json.dumps(doc).encode("utf-8"), vac.DEPLOY_DIR, target="prod")
+        self.assertEqual(errs, [])
+        self.assertEqual(info["key_provider_id"], kp_pin)
+
+
 if __name__ == "__main__":
     unittest.main()

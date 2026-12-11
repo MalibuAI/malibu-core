@@ -153,20 +153,6 @@ func TestFeedConformsToBuyerLoadAutotuneFeeds(t *testing.T) {
 	}
 	candPath, candSig := writeSigned("autotune-candidates", candRaw)
 
-	rateRows := map[string]any{
-		"default": map[string]any{
-			"prompt_rate_per_mtok":           100,
-			"prompt_cache_hit_rate_per_mtok": 10,
-			"completion_rate_per_mtok":       200,
-			"provider_share_bps":             8000,
-			"global_multiplier_ppm":          1000000,
-		},
-	}
-	// Compute projection hash using buyer's own canonical format by letting LoadAutotuneFeeds
-	// validate demand-rank; rate-card version is checked against its projection hash, so we use
-	// the static rate-card fixture if needed, or we can just check demand-rank via LoadAutotuneFeeds
-	// with a valid rate-card from catalog/static.
-	_ = rateRows
 	staticRate, err := os.ReadFile(filepath.Join("..", "..", "..", "catalog", "static", "rate-card.json"))
 	if err != nil {
 		t.Fatalf("read static rate-card: %v", err)
@@ -198,5 +184,32 @@ func TestFeedConformsToBuyerLoadAutotuneFeeds(t *testing.T) {
 	}
 	if feeds.DemandRankVerification.Version != res.Feed.Version {
 		t.Fatalf("version=%q, want %q", feeds.DemandRankVerification.Version, res.Feed.Version)
+	}
+
+	// Negative control: prove LoadAutotuneFeeds reaches validateDemandRankFeed and
+	// rejects an out-of-bounds supply_deficit_multiplier on demand-rank.json.
+	var badFeed map[string]any
+	if err := json.Unmarshal(demandRaw, &badFeed); err != nil {
+		t.Fatal(err)
+	}
+	badRows := badFeed["rows"].(map[string]any)
+	badRows["zai-org/glm-5.3-flash"].(map[string]any)["supply_deficit_multiplier"] = 2.5
+	badRaw, err := json.Marshal(badFeed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	badDemPath, badDemSig := writeSigned("demand-rank-bad", badRaw)
+	if _, err := buyer.LoadAutotuneFeeds(config.AutotuneFeedsConfig{
+		RateCardPath:              rcPath,
+		RateCardSigPath:           rcSig,
+		DemandRankPath:            badDemPath,
+		DemandRankSigPath:         badDemSig,
+		AutotuneCandidatesPath:    candPath,
+		AutotuneCandidatesSigPath: candSig,
+		PublicKeys: map[string]string{
+			"test-key": base64.StdEncoding.EncodeToString(pub),
+		},
+	}); err == nil {
+		t.Fatal("expected buyer.LoadAutotuneFeeds to reject out-of-bounds supply_deficit_multiplier=2.5")
 	}
 }

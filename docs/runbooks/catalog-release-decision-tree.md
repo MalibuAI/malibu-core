@@ -261,12 +261,45 @@ A full coordinator deploy alone does not enable pricing: it installs the
 recovery helper, the closer unit and the shell guard, but not the Pearl
 updater, the Tier-2 enforcement watchdog or the Python guard module, and the
 pricing preflight hashes all of them against the release commit on
-`origin/main` (`scripts/pricing-lane-installed-writers.txt`). Pick a signed
-release tag `<tag>` on `main` whose copies of every file in that list equal
-`origin/main`'s (`git diff --quiet <tag> origin/main -- <files>`), then do these
-steps in this order. Each step needs the one before it: the full deploy
+`origin/main` (`scripts/pricing-lane-installed-writers.txt`).
+
+**Which tag.** Use a signed release tag `<tag>` on `main` cut **after** the
+change that ported this lane (pinned `bound-release-package-resolved/` copies)
+merged. The full deploy runs the tag's own `catalog-release.py verify`, and
+the catalog binds a provider release that is not in this repository's
+history; an older tag (v1.8.336-v1.8.338) has no pinned copy and aborts the
+deploy at that verify. The tag must also carry `origin/main`'s bytes of every
+file `--host-check` hashes: the five `PRICING_INSTALLED_FILES` entries in
+`scripts/catalog-content-release.sh` (`coordinator/dist/coordinator-pricing-recover`,
+`coordinator/dist/systemd/macprovider-coordinator-deploy-recovery.service`,
+`coordinator/dist/systemd/macprovider-coordinator-deploy-guard.conf`,
+`coordinator/dist/systemd/macprovider-coordinator-pricing-close.service`,
+`scripts/lib/coordinator-config-guard.sh`) and every repo path in
+`scripts/pricing-lane-installed-writers.txt`:
+
+```bash
+git diff --quiet <tag> origin/main -- \
+  coordinator/dist/coordinator-pricing-recover coordinator/dist/systemd \
+  scripts/lib/coordinator-config-guard.sh scripts/pricing-lane-installed-writers.txt \
+  $(awk '!/^#/ && NF {print $2}' scripts/pricing-lane-installed-writers.txt)
+```
+
+If any differs, steps 1-3 install the tag's bytes, `--host-check` and every
+pricing preflight hash them against `origin/main`, and `pricing_host_state`
+stays NO_GO naming the file (`... is sha ..., not the commit's guard-bearing
+bytes`); the updater bundle (step 3) also refuses such a tag for its three
+writers. Cut a new tag instead.
+
+Do the steps in this order. Each step needs the one before it: the full deploy
 refuses unless the tag's coordinator is already installed, and the updater
 bundle installs only from the tag `/healthz` reports.
+
+The pre-migration updater (`macprovider-pearl-updater`, left installed by
+`ops/station-updater/migrate-pearl-to-station.sh` for rollback) must stay
+disabled: `pricing_host_state` refuses while
+`macprovider-pearl-updater.timer`, `.service` or
+`macprovider-pearl-updater-reconcile.service` is enabled or active, or while
+`/var/lib/macprovider-pearl-updater/` holds an open transaction.
 
 1. **Runtime pair: make `<tag>` the running tag.** On Pearl, install the signed
    coordinator/gateway pair of `<tag>` with the installed updater
@@ -560,6 +593,7 @@ git archive origin/main catalog/static catalog/autotune | tar -x -C "$SRC"
 find "$SRC/catalog/static" -maxdepth 1 -type f -exec cp {} "$PREV"/ \;
 cp "$SRC"/catalog/autotune/release.json "$SRC"/catalog/autotune/tier2-catalog.json \
    "$SRC"/catalog/autotune/trusted-keys.json "$PREV"/
+[ ! -f "$SRC"/catalog/autotune/release.json.sig ] || cp "$SRC"/catalog/autotune/release.json.sig "$PREV"/
 
 # 1. Author: a price change edits catalog/autotune/rate-card-source.json and
 #    the matching rewards.rate_card rows of coordinator/dist/coordinator.yaml
@@ -579,6 +613,7 @@ python3 scripts/catalog-release.py verify --previous-release-dir "$PREV"
 NEW="$(mktemp -d)"
 find catalog/static -maxdepth 1 -type f -exec cp {} "$NEW"/ \;
 cp catalog/autotune/release.json catalog/autotune/tier2-catalog.json catalog/autotune/trusted-keys.json "$NEW"/
+[ ! -f catalog/autotune/release.json.sig ] || cp catalog/autotune/release.json.sig "$NEW"/
 python3 scripts/catalog-release.py pricing-only-check --incoming "$NEW" --live "$PREV"   # pricing corrections
 python3 scripts/catalog-release.py compare-live --incoming "$NEW" --live "$PREV" \
   --ledger catalog/autotune/release-ledger.json                                         # verdict "descends"
@@ -598,6 +633,11 @@ that does not derive the keyring's active/bridge public key for
 replacing a sidecar, signs the final `release.json`, and ends with
 `catalog-release.py verify`.
 
+The market-peg evidence (`docs/research/openrouter-snapshots/`) is produced in
+malibu-apple and is not in this repository: a market-pegged cut must pass the
+`--market-*` inputs (and `verify --market-peg-dir`) explicitly, pointing at
+that evidence.
+
 A native-MTP admission binds a provider release by commit
 (`native-mtp-admission-release.json` `source_commit`). Its mlx-swift-lm pin is
 read from that commit's `phase3-binary/Package.resolved`; when the commit is
@@ -612,19 +652,52 @@ its copy in the same PR.
 The provider CLI ships a baked copy of the release. malibu-apple bakes it from
 its own `phase3-binary/catalog/autotune/` and `phase3-binary/dist/static/`,
 and its `verify` checks `AutotuneCatalog.generated.swift` against that copy.
-After a release merges here, sync it in **one** malibu-apple PR:
 
-1. Copy `catalog/autotune/*` and `catalog/static/*` from the malibu-core
-   release commit into `phase3-binary/catalog/autotune/` and
-   `phase3-binary/dist/static/`.
-2. Regenerate the baked Swift from that same commit:
+**When.** Sync only after the lane has exited 0 for the release and it is
+live on Pearl, not when the release PR merges here. If that release is later
+rolled back (a rolled-back pricing release included), revert the malibu-apple
+sync PR as well.
+
+**Why it is required.** malibu-apple's
+`.github/workflows/verify-live-coordinator-release-rollout.yml` reads apple's
+`phase3-binary/catalog/autotune/release-ledger.json` and refuses a live
+catalog newer than that ledger records, so the sync must land before the next
+provider-app release.
+
+**How**, in **one** malibu-apple PR, from a clean checkout of the malibu-core
+release commit `<core-sha>` (`$APPLE` is the malibu-apple checkout):
+
+1. Copy the release files. The two trees hold the same files and
+   subdirectories except `bound-release-package-resolved/`, which exists only
+   here and is not copied:
+   ```bash
+   find catalog/autotune -mindepth 1 -maxdepth 1 -type f -exec cp {} "$APPLE/phase3-binary/catalog/autotune/" \;
+   for d in snapshot-manifests testdata; do
+     rm -rf "$APPLE/phase3-binary/catalog/autotune/$d"
+     cp -R "catalog/autotune/$d" "$APPLE/phase3-binary/catalog/autotune/$d"
+   done
+   find catalog/static -mindepth 1 -maxdepth 1 -type f -exec cp {} "$APPLE/phase3-binary/dist/static/" \;
+   rm -rf "$APPLE/phase3-binary/dist/static/keys"
+   cp -R catalog/static/keys "$APPLE/phase3-binary/dist/static/keys"
+   ```
+   Then check nothing else differs:
+   `diff -r --exclude=bound-release-package-resolved catalog/autotune "$APPLE/phase3-binary/catalog/autotune"`
+   and `diff -r catalog/static "$APPLE/phase3-binary/dist/static"`.
+2. Regenerate the baked Swift from the same commit:
    ```bash
    python3 scripts/catalog-release.py swift-generated \
-     --output <malibu-apple>/phase3-binary/Sources/macprovider-cli/AutotuneCatalog.generated.swift
+     --output "$APPLE/phase3-binary/Sources/macprovider-cli/AutotuneCatalog.generated.swift"
    ```
    `swift-generated` runs `verify` first (pass `--previous-release-dir` as
    for `verify`) and writes nothing if the release does not verify.
-3. Run malibu-apple's `scripts/catalog-release.py verify` before opening the PR.
+3. Set `phase3-binary/catalog/malibu-core-source.txt` to `<core-sha>` (40 hex).
+   malibu-apple's CI pins its catalog copy to that malibu-core commit once
+   that check is in place.
+4. Run malibu-apple's `scripts/catalog-release.py verify` before opening the PR.
+
+malibu-apple's `catalog-release.py` does not accept a v2 manifest or the
+`expires_at` / `sequence` fields. A release cut here with them cannot be
+mirrored until malibu-apple's copy is updated to read them.
 
 This checkout has no Swift tree, so `generate` never writes the Swift file.
 
@@ -653,7 +726,7 @@ This checkout has no Swift tree, so `generate` never writes the Swift file.
     `deploy-station-vps.sh`.
   - `CATALOG_REGRESSION_OVERRIDE_REASON='<why>'`: runtime deploy over a
     `regression` verdict.
-- Audit log: `/var/lib/macprovider/catalog-window-overrides.jsonl` (root-only,
+- Override log: `/var/lib/macprovider/catalog-window-overrides.jsonl` (root-only,
   append-only). Record kinds:
   - `content_lane_window_coverage`: content-lane coverage override (reason,
     uncovered, incoming, live, commit, ts).
@@ -898,7 +971,7 @@ hand.
    the command in step 3 takes and holds them. Leave the coordinator stopped.
    Delete neither the snapshot nor the journal.
 2. **Record.** Save `txn.json`, `ls -la /opt/macprovider/.coordinator-deploy-rollback/`,
-   and the command's output from step 3 in the incident.
+   and the command's output from step 3 in the rollout issue.
 3. **Resolve the deploy snapshot:**
    ```bash
    sudo python3 -I /opt/macprovider/coordinator-pricing-recover --resolve-deploy-conflict
@@ -1110,4 +1183,4 @@ restart. Once the floor marker exists, `deploy-station-vps.sh` refuses the
 override whenever the tag's rate rows differ from the live release's
 (`refusing CATALOG_REGRESSION_OVERRIDE_REASON: the pricing runtime floor
 exists ...`). A content-only regression with equal rate rows keeps the
-audited override.
+logged override.

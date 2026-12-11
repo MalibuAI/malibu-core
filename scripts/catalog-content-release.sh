@@ -744,7 +744,9 @@ pricing_only_waive_canary() {
 # #1693 L2 host state, read-only, as root on Pearl: no foreign recovery state,
 # no pricing keys in the overlay, the installed guard-bearing writers and the
 # pricing recovery helper/units hash to the commit's bytes, the coordinator
-# requires the recovery unit and wants the closer, the alert unit loads, and
+# requires the recovery unit and wants the closer, the alert unit loads, the
+# pre-migration updater (macprovider-pearl-updater, which a migrated host keeps
+# installed for rollback) is neither enabled, active, nor mid-transaction, and
 # the served card == on-disk current card == applied record card.
 IFS= read -r -d '' PF_REMOTE_PRICING_STATE <<'STATE' || true
 set -euo pipefail
@@ -758,6 +760,18 @@ done
 echo "REQUIRES=$(systemctl show -p Requires --value macprovider-coordinator 2>/dev/null || true)"
 echo "WANTS=$(systemctl show -p Wants --value macprovider-coordinator 2>/dev/null || true)"
 echo "ALERT_LOADSTATE=$(systemctl show -p LoadState --value malibu-station-updater-alert@macprovider-coordinator-pricing-close.service.service 2>/dev/null || true)"
+# The pre-migration updater writes coordinator.yaml without this lane's guard
+# and is not in the installed-writers hash set: it must stay disabled, stopped,
+# and without an open transaction while pricing runs.
+for unit in macprovider-pearl-updater.timer macprovider-pearl-updater.service macprovider-pearl-updater-reconcile.service; do
+  en="$(systemctl is-enabled "$unit" 2>/dev/null || true)"
+  ac="$(systemctl is-active "$unit" 2>/dev/null || true)"
+  case "$en" in enabled|enabled-runtime|linked|linked-runtime|alias|indirect) echo "LEGACY=$unit is $en" ;; esac
+  case "$ac" in active|activating|reloading|deactivating) echo "LEGACY=$unit is $ac" ;; esac
+done
+for txn in /var/lib/macprovider-pearl-updater/active-transaction.json /var/lib/macprovider-pearl-updater/tier2-enforcement-transaction.json; do
+  if [ -e "$txn" ] || [ -L "$txn" ]; then echo "LEGACY=open transaction $txn"; fi
+done
 # A pre-#1693 deploy script (even an aborted one) reinstalls a recovery unit
 # without the pricing pre-start: journals would no longer be restored at boot.
 if grep -qE '^ExecStart=/usr/bin/python3 -I [^ ]*/coordinator-pricing-recover --pre-start$' /etc/systemd/system/macprovider-coordinator-deploy-recovery.service 2>/dev/null; then
@@ -821,7 +835,7 @@ LIST
 import json, re, sys
 hexre = re.compile(r"[0-9a-f]{64}")
 # Operator hints lead: the detail is truncated for display.
-hints, problems, rec = [], [], None
+hints, problems, legacy, rec = [], [], [], None
 served = disk = None
 for line in sys.stdin:
     key, _, val = line.rstrip("\n").partition("=")
@@ -835,6 +849,8 @@ for line in sys.stdin:
     elif key == "PRESTART" and val != "ok":
         hints.append("pricing recovery DISABLED: the recovery unit lacks the coordinator-pricing-recover --pre-start line "
                      "(a pre-#1693 deploy script reinstalled its units); re-run the #1693 enabling rollout from a tag whose ledger carries the live release (runbook runtime floor rule)")
+    elif key == "LEGACY" and val:
+        legacy.append(val)
     elif key == "ALERT_LOADSTATE" and val != "loaded":
         problems.append("malibu-station-updater-alert@.service is not loadable (%s)" % (val or "?"))
     elif key == "FOREIGN" and val:
@@ -850,6 +866,10 @@ for line in sys.stdin:
             rec = json.loads(val)
         except ValueError:
             rec = None
+if legacy:
+    hints.append("the pre-migration updater is still live (%s): it writes coordinator.yaml outside the pricing guard; "
+                 "run systemctl disable --now macprovider-pearl-updater.timer, let any open legacy transaction finish "
+                 "or recover, and keep malibu-station-updater as the only updater" % ", ".join(legacy))
 if not isinstance(rec, dict):
     problems.append("applied identity unknown: no parseable applied-config record")
     rec = {}

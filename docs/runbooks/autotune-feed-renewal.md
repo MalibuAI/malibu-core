@@ -270,6 +270,3 @@ pid="$(systemctl show -p MainPID --value macprovider-coordinator)"
 echo "rolled back current away from $expected"
 RB
 ```
-
-See also `autotune-feed-30day-freshness-expiry-fleetwide` (incident + manual
-procedure this automates).

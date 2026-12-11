@@ -130,6 +130,26 @@ class UnusableGitRefusesTests(unittest.TestCase):
     def test_a_working_repository_reports_an_absent_object_as_absent(self) -> None:
         self.assertFalse(cr.commit_in_repo("e" * 40))
 
+    def test_only_the_exact_missing_answer_means_absent(self) -> None:
+        commit = "f" * 40
+        def answer(stdout, returncode=0, stderr=""):
+            return mock.patch.object(cr.subprocess, "run", return_value=subprocess.CompletedProcess(
+                ["git"], returncode, stdout=stdout, stderr=stderr))
+        with answer(f"{commit}^{{commit}} missing\n"):
+            self.assertFalse(cr.commit_in_repo(commit))
+        with answer(f"{commit} commit 1234\n"):
+            self.assertTrue(cr.commit_in_repo(commit))
+        for bad in ("", f"{commit}^{{commit}} ambiguous\n", f"{commit} blob 12\n", "garbage\n"):
+            with self.subTest(stdout=bad), answer(bad):
+                with self.assertRaisesRegex(cr.CatalogError, "unexpected git cat-file answer"):
+                    cr.commit_in_repo(commit)
+        with answer("", returncode=128, stderr="fatal: bad object store"):
+            with self.assertRaisesRegex(cr.CatalogError, "not a usable git repository"):
+                cr.commit_in_repo(commit)
+
+    def test_a_present_commit_is_present(self) -> None:
+        self.assertTrue(cr.commit_in_repo(head_commit()))
+
 
 class CommittedPinnedCopiesTests(unittest.TestCase):
     def test_every_committed_copy_is_a_bound_release_absent_here_with_one_pin(self) -> None:

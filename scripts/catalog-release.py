@@ -2968,32 +2968,31 @@ def mlx_swift_lm_pin(resolved_text: str, where: str) -> str:
 def commit_in_repo(commit: str) -> bool:
     """Whether this repository's object store has `commit`.
 
-    False only when git works and the object is absent. A checkout where git
-    itself is unusable (no repository, no git binary, a broken object store)
-    refuses instead of answering "absent", so it never falls back to a pinned
-    copy."""
+    Asked through `git cat-file --batch-check`: only its exact "<name> missing"
+    answer means absent (False), and only "<commit> commit <size>" means
+    present (True). Any other outcome (no repository, no git binary, a broken
+    object store, a non-zero exit, unexpected output) refuses, so an unusable
+    git never falls back to a pinned copy."""
+    name = f"{commit}^{{commit}}"
     try:
-        usable = subprocess.run(
-            ["git", "-C", str(ROOT), "rev-parse", "--git-dir"],
-            stdout=subprocess.DEVNULL,
+        probe = subprocess.run(
+            ["git", "-C", str(ROOT), "cat-file", "--batch-check"],
+            input=name + "\n",
+            stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
             timeout=30,
         )
     except (OSError, subprocess.TimeoutExpired, ValueError) as error:
         fail(f"native-MTP runtime_revision: git is unusable in {ROOT}: {error}")
-    if usable.returncode != 0:
-        fail(f"native-MTP runtime_revision: {ROOT} is not a usable git repository: {usable.stderr.strip()}")
-    try:
-        probe = subprocess.run(
-            ["git", "-C", str(ROOT), "cat-file", "-e", f"{commit}^{{commit}}"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=30,
-        )
-    except (OSError, subprocess.TimeoutExpired, ValueError) as error:
-        fail(f"native-MTP runtime_revision: git cat-file for bound release {commit} failed: {error}")
-    return probe.returncode == 0
+    if probe.returncode != 0:
+        fail(f"native-MTP runtime_revision: {ROOT} is not a usable git repository: {probe.stderr.strip()}")
+    answer = probe.stdout.strip()
+    if answer == f"{name} missing":
+        return False
+    if re.fullmatch(rf"{re.escape(commit)} commit [0-9]+", answer):
+        return True
+    fail(f"native-MTP runtime_revision: unexpected git cat-file answer for bound release {commit}: {answer!r}")
 
 
 def pinned_bound_package_resolved(source_commit: str) -> str:

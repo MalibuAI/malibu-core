@@ -137,6 +137,7 @@ exec sed -E \
       -e "s#\"/opt\"#\"$CCR_FAKE/opt\"#g" \
       -e "s#/run/lock/#$CCR_FAKE/run/lock/#g" \
       -e "s#/var/lib/malibu-station-updater/#$CCR_FAKE/var/lib/malibu-station-updater/#g" \
+      -e "s#/var/lib/macprovider-pearl-updater/#$CCR_FAKE/var/lib/macprovider-pearl-updater/#g" \
       -e "s#install -d -o macprovider -g macprovider -m 0750 /var/lib/macprovider#mkdir -p $CCR_FAKE/var/lib/macprovider#g" \
       -e "s#/var/lib/macprovider/#$CCR_FAKE/var/lib/macprovider/#g" \
       -e "s#/run/macprovider/#$CCR_FAKE/run/macprovider/#g" \
@@ -226,6 +227,11 @@ case "$*" in
     [ ! -e "$CCR_TEST_CTL/restart-fails" ] || exit 1
     rm -f "$CCR_TEST_CTL/coord-stopped"
     kill -USR1 "$(cat "$CCR_FAKE/coordinator.pid")"; sleep 1 ;;
+  # The pre-migration updater: absent unless a test enables or starts it.
+  "is-enabled macprovider-pearl-updater"*)
+    if [ -e "$CCR_TEST_CTL/legacy-updater-enabled" ]; then echo enabled; else echo disabled; exit 1; fi ;;
+  "is-active macprovider-pearl-updater"*)
+    if [ -e "$CCR_TEST_CTL/legacy-updater-active" ]; then echo active; else echo inactive; exit 3; fi ;;
   is-active*) exit 0 ;;
   *) echo "fake systemctl: unsupported $*" >&2; exit 1 ;;
 esac
@@ -1807,6 +1813,12 @@ pricing_no_go "pricing keys in the overlay" pricing_host_state
 setup_env; touch "$CCR_TEST_CTL/record-legacy"; kill -USR1 "$(cat "$CCR_FAKE/coordinator.pid")"; sleep 1
 pricing_no_go "pre-#1693 coordinator record" pricing_host_state
 grep -q '"detail": "pricing needs the #1693 enabling runtime release' "$T/out" || fail "a legacy record must lead with the enabling release hint: $(cat "$T/out")"
+setup_env; touch "$CCR_TEST_CTL/legacy-updater-enabled"; pricing_no_go "pre-migration updater timer enabled" pricing_host_state
+grep -q 'the pre-migration updater is still live (macprovider-pearl-updater.timer is enabled' "$T/out" || fail "an enabled legacy updater must lead the detail: $(cat "$T/out")"
+setup_env; touch "$CCR_TEST_CTL/legacy-updater-active"; pricing_no_go "pre-migration updater running" pricing_host_state
+setup_env; mkdir -p "$CCR_FAKE/var/lib/macprovider-pearl-updater"; printf '{}' >"$CCR_FAKE/var/lib/macprovider-pearl-updater/active-transaction.json"
+pricing_no_go "pre-migration updater transaction open" pricing_host_state
+grep -q 'open transaction' "$T/out" || fail "an open legacy updater transaction must be named: $(cat "$T/out")"
 setup_env; pricing_no_go "commit block does not bind the card" content_gate "$BADBLOCK_COMMIT"
 setup_env; touch "$CCR_TEST_CTL/dryload-parity-skew"; pricing_no_go "dry-load parity mismatch" coordinator_dry_load
 # An added row capturing only its own key (default -> the row) is GO with no
@@ -1967,7 +1979,7 @@ grep -q '"detail": "pricing recovery DISABLED: the recovery unit lacks the coord
   fail "E2 V10: the disabled-recovery hint must lead the detail: $(cat "$T/out")"
 grep -q 'macprovider-coordinator-pricing-close.service is missing' "$T/out" || fail "E2 V10: the full problem list must survive (not cut at 600 chars): $(cat "$T/out")"
 
-# Enabling rollout step 4: --host-check proves pricing readiness read-only.
+# Enabling rollout step 5: --host-check proves pricing readiness read-only.
 setup_env
 runc "$PRICE_COMMIT" --host-check
 [ "$RC" -eq 0 ] && [ "$(verdict_check pricing_host_state)" = true ] || fail "--host-check on a pricing-ready host must pass (rc=$RC): $(cat "$T/out") $(tail -n 5 "$T/err")"
@@ -1976,7 +1988,10 @@ prior_pair "--host-check"
 setup_env; touch "$CCR_TEST_CTL/record-legacy"; kill -USR1 "$(cat "$CCR_FAKE/coordinator.pid")"; sleep 1
 runc "$PRICE_COMMIT" --host-check
 [ "$RC" -eq 3 ] && [ "$(verdict_check pricing_host_state)" = false ] || fail "--host-check against a pre-#1693 coordinator must fail (rc=$RC): $(cat "$T/out")"
-note "ok: --host-check exercises pricing_host_state read-only (ready -> 0, pre-#1693 coordinator -> 3)"
+setup_env; touch "$CCR_TEST_CTL/legacy-updater-enabled"
+runc "$PRICE_COMMIT" --host-check
+[ "$RC" -eq 3 ] && [ "$(verdict_check pricing_host_state)" = false ] || fail "--host-check with the pre-migration updater enabled must fail (rc=$RC): $(cat "$T/out")"
+note "ok: --host-check exercises pricing_host_state read-only (ready -> 0, pre-#1693 coordinator or live pre-migration updater -> 3)"
 
 # V8 bugs 3/5: the operator stops the coordinator instead of letting it apply
 # the HUP; the rollback does not signal a stopped coordinator, restarts it,

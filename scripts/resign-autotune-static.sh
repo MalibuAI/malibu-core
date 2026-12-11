@@ -89,8 +89,8 @@ if [ ! -f "$CATALOG_DIR/autotune-artifacts.json" ]; then
   fi
 fi
 
-private_b64="$(tr -d '[:space:]' < "$KEY_PATH")"
-[ -n "$private_b64" ] || fatal "private key file is empty"
+# Emptiness is checked without reading the key into a shell variable.
+grep -q '[^[:space:]]' "$KEY_PATH" || fatal "private key file is empty"
 
 # The private key is passed to the Swift signer as a FILE PATH, never as bytes in
 # the child process environment (process env is a leakage surface even on the

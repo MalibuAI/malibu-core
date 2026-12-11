@@ -93,4 +93,18 @@ func TestDemandRankCLIProducesFeedAndState(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("run 2: %v", err)
 	}
+	feed2Bytes, err := os.ReadFile(outFeed2)
+	if err != nil {
+		t.Fatalf("read out feed 2: %v", err)
+	}
+	var feed2 demand.Feed
+	if err := json.Unmarshal(feed2Bytes, &feed2); err != nil {
+		t.Fatalf("unmarshal feed 2: %v", err)
+	}
+	if feed2.Sequence == nil || *feed2.Sequence != 2 {
+		t.Fatalf("feed2.Sequence=%v, want 2", feed2.Sequence)
+	}
+	if feed2.Rows["zai-org/glm-5.3-flash"].DemandWeight != 1.0 {
+		t.Fatalf("feed2 weight=%v, want 1.0", feed2.Rows["zai-org/glm-5.3-flash"].DemandWeight)
+	}
 }

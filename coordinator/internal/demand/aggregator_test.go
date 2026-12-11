@@ -689,3 +689,53 @@ func TestWhaleCapStrictlyEnforcesMaxPrincipalShareWithFourWhalesAndDust(t *testi
 		t.Fatalf("4-whale + 3-dust sybil cluster bypassed 15%% cap: glm.DemandWeight=%v", glm.DemandWeight)
 	}
 }
+
+func TestNegativePreviousSequenceRejected(t *testing.T) {
+	t.Parallel()
+	now := testBaseTime()
+	prev := &PreviousState{
+		GeneratedAt: now.Add(-time.Hour),
+		Sequence:    -1,
+		Rows:        map[string]PreviousRowState{},
+	}
+	if _, err := Aggregate(now, DefaultParams(), testModels(), nil, prev); err == nil {
+		t.Fatal("expected error for negative prev.Sequence")
+	}
+}
+
+func TestThreeModelHysteresisOrderConsistency(t *testing.T) {
+	t.Parallel()
+	t0 := testBaseTime()
+	params := DefaultParams()
+	params.MinDwellHours = 24
+	params.HysteresisDeadband = 0.05
+	models := testModels()
+
+	// Initial: glm=1, qwen=2, llama=3
+	ev1 := append(makePaidEvents(t0, "zai-org/glm-5.3-flash", 7, 10.0, "h1-g"),
+		makePaidEvents(t0, "qwen/qwen3.5-27b", 7, 9.8, "h1-q")...)
+	ev1 = append(ev1, makePaidEvents(t0, "meta-llama/llama-3.2-3b-instruct", 7, 9.6, "h1-l")...)
+	res1, err := Aggregate(t0, params, models, ev1, nil)
+	if err != nil {
+		t.Fatalf("res1: %v", err)
+	}
+
+	// 6h later (within 24h dwell): reverse weights slightly within deadband (llama > qwen > glm).
+	// All three must retain their initial ranks (glm=1, qwen=2, llama=3).
+	t1 := t0.Add(6 * time.Hour)
+	ev2 := append(makePaidEvents(t1, "zai-org/glm-5.3-flash", 7, 9.6, "h2-g"),
+		makePaidEvents(t1, "qwen/qwen3.5-27b", 7, 9.8, "h2-q")...)
+	ev2 = append(ev2, makePaidEvents(t1, "meta-llama/llama-3.2-3b-instruct", 7, 10.0, "h2-l")...)
+	res2, err := Aggregate(t1, params, models, ev2, &res1.NextState)
+	if err != nil {
+		t.Fatalf("res2: %v", err)
+	}
+	if *res2.Feed.Rows["zai-org/glm-5.3-flash"].Rank != 1 ||
+		*res2.Feed.Rows["qwen/qwen3.5-27b"].Rank != 2 ||
+		*res2.Feed.Rows["meta-llama/llama-3.2-3b-instruct"].Rank != 3 {
+		t.Fatalf("3-model hysteresis failed: glm=%d qwen=%d llama=%d",
+			*res2.Feed.Rows["zai-org/glm-5.3-flash"].Rank,
+			*res2.Feed.Rows["qwen/qwen3.5-27b"].Rank,
+			*res2.Feed.Rows["meta-llama/llama-3.2-3b-instruct"].Rank)
+	}
+}

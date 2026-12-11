@@ -243,6 +243,9 @@ func Aggregate(
 	if nowUTC.IsZero() {
 		return AggregateResult{}, errors.New("demand: now must be non-zero")
 	}
+	if prev != nil && prev.Sequence < 0 {
+		return AggregateResult{}, errors.New("demand: previous state sequence must be >= 0")
+	}
 
 	modelKeys := make([]string, 0, len(models))
 	for k, spec := range models {
@@ -441,23 +444,34 @@ func Aggregate(
 			targetMult = 1.0
 		}
 
-		// Apply EMA + bounded step deltas when previous state exists for this model.
+		// Apply EMA + bounded step deltas when previous state exists.
+		// If prev exists but omits this model (newly added model), start from
+		// cold-start baseline so a single refresh cannot jump 0 -> 1.0.
 		newWeight := targetWeight
 		newMult := targetMult
 		var prevRow *PreviousRowState
 		if prev != nil {
-			if pr, ok := prev.Rows[k]; ok {
-				prevRow = &pr
-				emaWeight := alpha*targetWeight + (1.0-alpha)*pr.DemandWeight
-				newWeight = clampDelta(emaWeight, pr.DemandWeight, params.MaxWeightStepDelta)
-
-				prevMult := pr.SupplyDeficitMultiplier
-				if prevMult < MinSupplyDeficitMultiplier || prevMult > MaxSupplyDeficitMultiplier {
-					prevMult = 1.0
+			pr, ok := prev.Rows[k]
+			if !ok {
+				baselineWeight := 0.0
+				if spec.Recommendable {
+					baselineWeight = ColdStartFloor
 				}
-				emaMult := alpha*targetMult + (1.0-alpha)*prevMult
-				newMult = clampDelta(emaMult, prevMult, params.MaxMultiplierStepDelta)
+				pr = PreviousRowState{
+					DemandWeight:            baselineWeight,
+					SupplyDeficitMultiplier: 1.0,
+				}
 			}
+			prevRow = &pr
+			emaWeight := alpha*targetWeight + (1.0-alpha)*pr.DemandWeight
+			newWeight = clampDelta(emaWeight, pr.DemandWeight, params.MaxWeightStepDelta)
+
+			prevMult := pr.SupplyDeficitMultiplier
+			if prevMult < MinSupplyDeficitMultiplier || prevMult > MaxSupplyDeficitMultiplier {
+				prevMult = 1.0
+			}
+			emaMult := alpha*targetMult + (1.0-alpha)*prevMult
+			newMult = clampDelta(emaMult, prevMult, params.MaxMultiplierStepDelta)
 		}
 
 		// Hard security invariant: non-recommendable models stay at 0 / 1.0;
@@ -519,31 +533,45 @@ func Aggregate(
 		return ki < kj
 	})
 
-	// Apply min_dwell_hours hysteresis: if two adjacent models were previously ranked
-	// and at least one is still within its min_dwell_hours window AND their weight
-	// difference is within HysteresisDeadband, preserve their previous relative order.
+	// Apply min_dwell_hours hysteresis: start from previous rank order for
+	// previously ranked models, then promote a challenger ahead of an incumbent
+	// only when its weight exceeds the incumbent by > HysteresisDeadband or
+	// the incumbent's min_dwell_hours window has elapsed.
 	if prev != nil && params.MinDwellHours > 0 && params.HysteresisDeadband > 0 {
 		dwellDur := time.Duration(params.MinDwellHours) * time.Hour
-		for pass := 0; pass < len(rankCandidates); pass++ {
-			swapped := false
-			for i := 0; i < len(rankCandidates)-1; i++ {
-				a, b := rankCandidates[i], rankCandidates[i+1]
-				pa, okA := prev.Rows[a]
-				pb, okB := prev.Rows[b]
-				if !okA || !okB || pa.Rank == nil || pb.Rank == nil {
-					continue
+		sort.SliceStable(rankCandidates, func(i, j int) bool {
+			ki, kj := rankCandidates[i], rankCandidates[j]
+			pi, okI := prev.Rows[ki]
+			pj, okJ := prev.Rows[kj]
+			if okI && pi.Rank != nil && okJ && pj.Rank != nil {
+				if *pi.Rank != *pj.Rank {
+					return *pi.Rank < *pj.Rank
 				}
-				if *pb.Rank < *pa.Rank {
-					withinDwellA := !pa.LastRankChangedAt.IsZero() && nowUTC.Sub(pa.LastRankChangedAt.UTC()) < dwellDur
-					withinDwellB := !pb.LastRankChangedAt.IsZero() && nowUTC.Sub(pb.LastRankChangedAt.UTC()) < dwellDur
-					if (withinDwellA || withinDwellB) && math.Abs(computedWeights[a]-computedWeights[b]) <= params.HysteresisDeadband {
-						rankCandidates[i], rankCandidates[i+1] = b, a
-						swapped = true
-					}
-				}
+			} else if okI && pi.Rank != nil {
+				return true
+			} else if okJ && pj.Rank != nil {
+				return false
 			}
-			if !swapped {
-				break
+			wi, wj := computedWeights[ki], computedWeights[kj]
+			if wi != wj {
+				return wi > wj
+			}
+			return ki < kj
+		})
+		for i := 1; i < len(rankCandidates); i++ {
+			for j := i; j > 0; j-- {
+				challenger, incumbent := rankCandidates[j], rankCandidates[j-1]
+				wc, wi := computedWeights[challenger], computedWeights[incumbent]
+				if wc <= wi {
+					break
+				}
+				pi, okI := prev.Rows[incumbent]
+				incumbentInDwell := okI && pi.Rank != nil && !pi.LastRankChangedAt.IsZero() && nowUTC.Sub(pi.LastRankChangedAt.UTC()) < dwellDur
+				if !incumbentInDwell || wc-wi > params.HysteresisDeadband {
+					rankCandidates[j], rankCandidates[j-1] = incumbent, challenger
+				} else {
+					break
+				}
 			}
 		}
 	}

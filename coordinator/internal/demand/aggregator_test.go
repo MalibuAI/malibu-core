@@ -661,3 +661,31 @@ func TestMissingOwnerAttributionRejected(t *testing.T) {
 		t.Fatalf("unattributed events lifted glm: %+v", glm)
 	}
 }
+
+func TestWhaleCapStrictlyEnforcesMaxPrincipalShareWithFourWhalesAndDust(t *testing.T) {
+	t.Parallel()
+	now := testBaseTime()
+	params := DefaultParams()
+	models := testModels()
+
+	// 4 large principals ($100 each) + 3 small qualifying principals ($0.10 each) on glm
+	// vs 7 equal $10 principals ($70 total) on qwen.
+	// Strict water-filling caps each of the 4 large principals to 15% of glm's capped total:
+	// u = 0.30, cap = (0.15 / 0.40) * 0.30 = 0.1125, total = 0.75 (not $400.30).
+	events := makePaidEvents(now, "zai-org/glm-5.3-flash", 4, 100.0, "glm-whale")
+	events = append(events, makePaidEvents(now, "zai-org/glm-5.3-flash", 3, 0.10, "glm-small")...)
+	events = append(events, makePaidEvents(now, "qwen/qwen3.5-27b", 7, 10.0, "qwen-broad")...)
+
+	res, err := Aggregate(now, params, models, events, nil)
+	if err != nil {
+		t.Fatalf("Aggregate: %v", err)
+	}
+	qwen := res.Feed.Rows["qwen/qwen3.5-27b"]
+	glm := res.Feed.Rows["zai-org/glm-5.3-flash"]
+	if *qwen.Rank != 1 || qwen.DemandWeight != 1.0 {
+		t.Fatalf("expected broad qwen at rank 1, got %+v", qwen)
+	}
+	if glm.DemandWeight > 0.02 {
+		t.Fatalf("4-whale + 3-dust sybil cluster bypassed 15%% cap: glm.DemandWeight=%v", glm.DemandWeight)
+	}
+}

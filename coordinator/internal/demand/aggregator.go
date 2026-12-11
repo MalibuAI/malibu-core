@@ -592,9 +592,9 @@ func (f Feed) MarshalCanonicalJSON() ([]byte, error) {
 	return json.Marshal(f)
 }
 
-// computeWhaleCappedSpend caps whale principals via water-filling so no
-// minority of whales can arbitrarily inflate a model's demand, while bounding
-// m <= (n-1)/2 so a small/dust principal cannot collapse a majority of normal spenders.
+// computeWhaleCappedSpend caps every principal via strict water-filling so no
+// single principal can ever contribute more than maxShare (15%) of a model's
+// qualifying demand (requires len(spends) >= ceil(1/maxShare)).
 func computeWhaleCappedSpend(spends map[string]float64, maxShare float64) float64 {
 	if len(spends) == 0 {
 		return 0
@@ -617,9 +617,8 @@ func computeWhaleCappedSpend(spends map[string]float64, maxShare float64) float6
 		prefixSum[i+1] = prefixSum[i] + v
 	}
 
-	maxWhales := (n - 1) / 2
 	bestTotal := prefixSum[n]
-	for m := 1; m <= maxWhales; m++ {
+	for m := 1; m < n; m++ {
 		if float64(m)*p >= 1.0-1e-12 {
 			break
 		}

@@ -138,9 +138,9 @@ func (s *Server) handleBalance(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if resp.StatusCode == http.StatusOK && hasSpendablePrepaidBalance(payload) {
-		s.noteInstantFunding(validation.AccountID, true)
+		s.noteAccountFunding(validation.AccountID, true)
 	} else if route == "balance" && resp.StatusCode == http.StatusOK {
-		s.noteInstantFunding(validation.AccountID, false)
+		s.noteAccountFunding(validation.AccountID, false)
 	}
 	if (route == "deposit-intent" || route == "deposit-tx") && resp.StatusCode/100 == 2 {
 		s.notePrepaid(r.Context(), validation.AccountID)
@@ -251,7 +251,7 @@ func (s *Server) probePrepaidBalanceAndNote(ctx context.Context, accountID strin
 	if err != nil || len(payload) > stakeProxyMaxResult {
 		return false
 	}
-	s.noteInstantFunding(accountID, hasSpendablePrepaidBalance(payload))
+	s.noteAccountFunding(accountID, hasSpendablePrepaidBalance(payload))
 	if hasPositivePrepaidBalance(payload) {
 		s.notePrepaid(ctx, accountID)
 		return true

@@ -328,7 +328,10 @@ func (s *Server) hasSpendableFunding(accountID string) bool {
 const fundingProbeMinInterval = 15 * time.Second
 
 func (s *Server) maybeProbeAccountFundingAsync(accountID string) {
-	if accountID == "" || s.client == nil || s.fundingProbeSem == nil || strings.TrimSpace(s.coordinatorBuyerURL()) == "" || strings.TrimSpace(s.cfg.Coordinator.UpstreamCoordinatorBearer()) == "" {
+	if accountID == "" || strings.HasPrefix(accountID, "demo:") || s.isWholesaleAccount(accountID) || isPrepaidAccount(accountID) {
+		return
+	}
+	if s.client == nil || s.fundingProbeSem == nil || strings.TrimSpace(s.coordinatorBuyerURL()) == "" || strings.TrimSpace(s.cfg.Coordinator.UpstreamCoordinatorBearer()) == "" {
 		return
 	}
 	now := s.now()

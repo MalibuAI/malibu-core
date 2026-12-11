@@ -309,3 +309,47 @@ func TestFreeTierBoundsPolicyMatrix(t *testing.T) {
 		t.Fatalf("usage concurrency_limit=%d want 2", usage.Quota.ConcurrencyLimit)
 	}
 }
+
+// TestFreeTierPrepaidMarkerAutoLiftsViaBackgroundProbe verifies that a
+// pre-existing paid account with prepaidMarker in gateway.db (that has not yet
+// called GET /v1/balance after deploy) starts fail-closed and lifts
+// automatically once the bounded background probe receives spendable credit.
+func TestFreeTierPrepaidMarkerAutoLiftsViaBackgroundProbe(t *testing.T) {
+	probed := make(chan struct{}, 1)
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/internal/prepaid/balance" {
+			select {
+			case probed <- struct{}{}:
+			default:
+			}
+			return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"application/json"}}, `{"paid":"20.000000","available":"12.500000"}`), nil
+		}
+		return responseWithBody(http.StatusNotFound, nil, `{}`), nil
+	})}
+	_, store, _, cfg := newRetryHarness(t, client, func(c *config.Config) {
+		c.Quotas.AccountConcurrency = 10
+		c.Quotas.FreeAccountConcurrency = 2
+	})
+	srv := New(cfg, store, nil, WithHTTPClient(client))
+	const acct = "acct_preexisting_paid"
+	srv.notePrepaid(context.Background(), acct)
+
+	// First check fails closed and triggers bounded background probe.
+	if got := srv.concurrencyLimitForAccount(acct); got != 2 {
+		t.Fatalf("initial check before probe completed: concurrency=%d want 2 (fail-closed)", got)
+	}
+	select {
+	case <-probed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("background funding probe did not fire for account with prepaidMarker")
+	}
+	// Wait briefly for noteAccountFunding to update the in-memory cache.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if srv.concurrencyLimitForAccount(acct) == 10 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("funded account did not auto-lift after background probe: concurrency=%d want 10", srv.concurrencyLimitForAccount(acct))
+}

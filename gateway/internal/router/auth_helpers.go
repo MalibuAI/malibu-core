@@ -323,29 +323,46 @@ func (s *Server) hasSpendableFunding(accountID string) bool {
 	if !funded {
 		// An account that previously recorded prepaid activity (e.g. topped up
 		// before free-tier bounds deployed) may already hold spendable credit
-		// in the coordinator without having called /v1/balance yet. Probe in
-		// the background so admission stays fail-closed and non-blocking, and
-		// lift the bound automatically once the coordinator confirms balance > 0.
-		prepaidCtx, prepaidCancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
-		prepaid, pErr := store.AllowanceDayActive(prepaidCtx, accountID, prepaidMarker)
-		prepaidCancel()
-		if pErr == nil && prepaid {
-			s.maybeProbeAccountFundingAsync(accountID)
-		}
+		// in the coordinator without having called /v1/balance yet. Both the
+		// prepaidMarker check and the coordinator balance probe run off the
+		// admission hot path inside a bounded background worker so admission
+		// never pays more than one local lookup and stays fail-closed.
+		s.maybeProbeAccountFundingAsync(accountID, true)
 	}
 	return funded
 }
 
-func (s *Server) maybeProbeAccountFundingAsync(accountID string) {
-	if accountID == "" || s.client == nil || strings.TrimSpace(s.coordinatorBuyerURL()) == "" || strings.TrimSpace(s.cfg.Coordinator.UpstreamCoordinatorBearer()) == "" {
+func (s *Server) maybeProbeAccountFundingAsync(accountID string, requirePrepaidMarker bool) {
+	if accountID == "" || s.client == nil || s.fundingProbeSem == nil || strings.TrimSpace(s.coordinatorBuyerURL()) == "" || strings.TrimSpace(s.cfg.Coordinator.UpstreamCoordinatorBearer()) == "" {
 		return
 	}
 	if _, loaded := s.fundingProbeInFlight.LoadOrStore(accountID, struct{}{}); loaded {
 		return
 	}
+	select {
+	case s.fundingProbeSem <- struct{}{}:
+	default:
+		s.fundingProbeInFlight.Delete(accountID)
+		return
+	}
 	go func() {
-		defer s.fundingProbeInFlight.Delete(accountID)
-		s.probePrepaidBalanceAndNote(context.Background(), accountID)
+		defer func() {
+			<-s.fundingProbeSem
+			s.fundingProbeInFlight.Delete(accountID)
+		}()
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if requirePrepaidMarker {
+			store, ok := s.readStore().(allowanceStore)
+			if !ok {
+				return
+			}
+			prepaid, err := store.AllowanceDayActive(ctx, accountID, prepaidMarker)
+			if err != nil || !prepaid {
+				return
+			}
+		}
+		s.probePrepaidBalanceAndNote(ctx, accountID)
 	}()
 }
 
@@ -427,6 +444,11 @@ func (s *Server) chatStartRateForAccount(accountID string) int {
 	return s.cfg.Quotas.AccountRequestRatePerSecond
 }
 
+// concurrencyLimitForAccount returns the model-agnostic concurrency limit for
+// accountID (used by /v1/usage and multi-model swarm fan-out). Per-request
+// inference admission (Chat Completions, Anthropic Messages, Responses, EHBP,
+// Routed Backend, and Relay-Blind) calls concurrencyLimitForModel with the
+// resolved model so limits.model_shared_concurrency exemptions apply.
 func (s *Server) concurrencyLimitForAccount(accountID string) int {
 	return s.concurrencyLimitForModel(accountID, "")
 }

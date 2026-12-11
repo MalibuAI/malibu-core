@@ -43,6 +43,7 @@ type Server struct {
 	instantFunding       sync.Map
 	instantFundingWrites atomic.Uint64
 	fundingProbeInFlight sync.Map
+	fundingProbeSem      chan struct{}
 	cfgPath              string
 	store                Store
 	// readOnlyStore, when non-nil, backs GET-only handlers (explorer +
@@ -300,6 +301,7 @@ func New(cfg config.Config, store Store, oauth auth.OAuthProvider, opts ...Optio
 		publicFeedCache:          make(map[string]publicFeedCacheEntry),
 		modelSlots:               newModelSlots(cfg.Limits.ModelSharedConcurrency),
 		modelSlotWait:            modelSlotWait,
+		fundingProbeSem:          make(chan struct{}, 8),
 		routerBackend:            newRouterBackendManager(cfg.RouterBackend, cfg.Auth.KeyHashSecret, cfg.NonStreamRequestTimeout()),
 		routedInFlight:           make(map[string]struct{}),
 	}

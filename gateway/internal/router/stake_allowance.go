@@ -212,7 +212,7 @@ func (s *Server) noteAllowanceResponse(r *http.Request, subject *usageSubject, r
 		} else if resp.StatusCode == http.StatusPaymentRequired && subject.AccountID != "" {
 			// A 402 can mean "too little for this request" with credit left,
 			// so let a balance read decide whether the account is still funded.
-			s.maybeProbeAccountFundingAsync(subject.AccountID)
+			s.maybeProbeAccountFundingAsync(subject.AccountID, false)
 		}
 		subject.AllowanceFunded = false
 		if err := s.markFundingWithRetry(subject.AccountID, requestID(r), storage.FundingSourceQuota); err != nil {

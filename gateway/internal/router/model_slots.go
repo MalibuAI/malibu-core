@@ -62,7 +62,9 @@ func (m *modelSlots) leave(accountID string) {
 }
 
 // isModelSharedExempt reports whether accountID is explicitly exempted from
-// model's limits.model_shared_concurrency pool.
+// model's limits.model_shared_concurrency pool. Safe without locking because
+// s.modelSlots and each entry's exempt slice are constructed once in New and
+// never mutated afterward.
 func (s *Server) isModelSharedExempt(model, accountID string) bool {
 	if accountID == "" || model == "" {
 		return false

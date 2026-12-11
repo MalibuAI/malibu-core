@@ -1,0 +1,28 @@
+# Phala Cloud CLI project file for the TEE production CVM (api.malibu.tech).
+# Deploy from deploy/tee with:
+#   phala deploy --config phala.prod.toml --pre-launch-script pre-launch.sh -e <env.prod> --cvm-id <cvm-id> --wait
+# Always pass --pre-launch-script pre-launch.sh so the seccomp profile is
+# installed (fail closed).
+
+compose_file = "docker-compose.prod.yaml"
+# Untracked; holds the secret values. Never commit it.
+env_file = ".env.prod"
+# Containers use logging driver none; keep the guest log endpoint closed too.
+public_logs = false
+# Keep TCB info (event log, app_compose) public so anyone can reproduce compose_hash.
+public_sysinfo = false
+public_tcbinfo = true
+# Containers start only after the guest has trusted time (TLS validity).
+secure_time = true
+
+# Recorded in app-compose.json, so it is part of the measured compose_hash.
+[port_policy]
+restrict_mode = true
+ports = [
+  # Caddy on :443. Phala dstack-gateway performs L4 SNI passthrough via
+  # _dstack-app-address TXT and prepends PROXY v2; Caddy terminates TLS
+  # directly (Let's Encrypt TLS-ALPN-01) inside the TEE.
+  { port = 443, pp = true },
+  # dstack guest agent: public attestation info (compose_hash, TCB). No PROXY.
+  { port = 8090 },
+]

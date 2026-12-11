@@ -643,5 +643,48 @@ class SeccompProfileTest(unittest.TestCase):
         self.assertNotIn("args", clone3)
 
 
+class ProdComposeTest(unittest.TestCase):
+    """Production TEE compose (deploy/tee/docker-compose.prod.yaml + phala.prod.toml) invariants."""
+
+    def _load(self):
+        prod_text = ctc.DEFAULT_PROD_COMPOSE.read_text()
+        prod_doc = yaml.safe_load(prod_text)
+        staging_doc = yaml.safe_load(ctc.DEFAULT_COMPOSE.read_text())
+        prod_phala = tomllib.loads(ctc.DEFAULT_PROD_PHALA.read_text())
+        profile = ctc.DEFAULT_PROFILE.read_bytes()
+        return prod_doc, prod_text, staging_doc, prod_phala, profile
+
+    def test_prod_compose_passes(self) -> None:
+        prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()
+        errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
+        self.assertEqual(errs, [])
+
+    def test_prod_rejects_db_import_mtls_mount(self) -> None:
+        prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()
+        prod_doc["services"]["db-import"]["volumes"].append("caddy-mtls:/etc/caddy-mtls:ro")
+        errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
+        self.assertTrue(any("db-import must never mount caddy-mtls" in e for e in errs), errs)
+
+    def test_prod_rejects_image_drift_from_staging(self) -> None:
+        prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()
+        prod_doc["services"]["gateway"]["image"] = "ghcr.io/malibuai/malibu-core-gateway@sha256:" + "0" * 64
+        errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
+        self.assertTrue(any("gateway.image must match docker-compose.staging.yaml" in e for e in errs), errs)
+
+    def test_prod_rejects_missing_tls_alpn_or_origin_routes(self) -> None:
+        prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()
+        prod_doc["x-malibu-templates"]["caddyfile"] = prod_doc["x-malibu-templates"]["caddyfile"].replace(
+            "disable_http_challenge", "removed"
+        )
+        errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
+        self.assertTrue(any("disable_http_challenge" in e for e in errs), errs)
+
+    def test_prod_rejects_none_or_missing_files(self) -> None:
+        _, prod_text, staging_doc, prod_phala, profile = self._load()
+        errs = ctc.check_prod(None, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
+        self.assertTrue(any("YAML mapping" in e for e in errs), errs)
+        self.assertEqual(ctc.main(["--prod-compose", "/nonexistent/docker-compose.prod.yaml"]), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

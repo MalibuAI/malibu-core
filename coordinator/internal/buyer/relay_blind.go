@@ -740,7 +740,7 @@ func (s *Server) selectRelayBlindProvider(ctx context.Context, accountID, model 
 		if requireFree {
 			eligible = provider.RoutingEligible()
 		}
-		if !eligible || !provider.IsWSTunneled() || !modelIDEqual(provider.ModelID, model) {
+		if !eligible || !provider.IsWSTunneled() || !providerModelMatches(provider.ModelID, model) {
 			continue
 		}
 		// SPEC-047-R011: a session bound to a pool model entry serves only

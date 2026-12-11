@@ -2486,7 +2486,7 @@ func (r *Registry) recordCanaryResult(providerID, assignedID string, passed bool
 }
 
 // providerServesActiveModel reports whether p's ACTIVE loaded model is modelID
-// under exact case-folded identity. Unlike buyer routing's modelIDEqual
+// under exact case-folded identity. Unlike buyer routing's providerModelMatches
 // (billing.ModelsEquivalent after #900), this stays EqualFold-only: canary
 // sole-provider floor and redundancy telemetry compare provider-to-provider
 // served ModelIDs (HF form), and deliberately treat quantization / catalog

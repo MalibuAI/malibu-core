@@ -161,18 +161,21 @@ func TestMalibuPrefixResolvesLikeLegacyID(t *testing.T) {
 	}
 }
 
-// Only declared free SKUs bill $0 on a wholesale statement; any other id
-// ending in -free bills as its paid model.
+// Only declared free SKUs bill $0 on a wholesale statement: an id ending in
+// -free that resolves to a declared free model. Any other id ending in -free
+// bills as its paid model.
 func TestIsWholesaleFreeSKUOnlyDeclaredSKUs(t *testing.T) {
-	for _, in := range []string{"mlx-community/Llama-3.2-3B-Instruct-4bit-free", " MLX-COMMUNITY/llama-3.2-3b-instruct-4bit-free "} {
+	for _, in := range []string{
+		"mlx-community/Llama-3.2-3B-Instruct-4bit-free", " MLX-COMMUNITY/llama-3.2-3b-instruct-4bit-free ",
+		"llama-3.2-3b-instruct-free", "malibu/mlx-community/llama-3.2-3b-instruct-4bit-free", "meta-llama/llama-3.2-3b-instruct-free",
+	} {
 		if !IsWholesaleFreeSKU(in) {
 			t.Errorf("IsWholesaleFreeSKU(%q) = false, want declared free SKU", in)
 		}
 	}
 	for _, in := range []string{
-		"mlx-community/Llama-3.2-3B-Instruct-4bit", "anthropic/claude-opus-5.5-free", "claude-opus-5.5-free",
-		"deepseek/deepseek-v4.1-flash-uncensored-free", "llama-3.2-3b-instruct-4bit-free", "meta-llama/llama-3.2-3b-instruct-free",
-		"malibu/mlx-community/llama-3.2-3b-instruct-4bit-free", "-free", "",
+		"mlx-community/Llama-3.2-3B-Instruct-4bit", "meta-llama/llama-3.2-3b-instruct", "anthropic/claude-opus-5.5-free", "claude-opus-5.5-free",
+		"deepseek/deepseek-v4.1-flash-uncensored-free", "mlx-community/Qwen3-8B-4bit-free", "-free", "",
 	} {
 		if IsWholesaleFreeSKU(in) {
 			t.Errorf("IsWholesaleFreeSKU(%q) = true, want paid", in)

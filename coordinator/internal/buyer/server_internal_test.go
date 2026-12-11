@@ -1068,18 +1068,18 @@ func TestProviderMatchesRequestNeverServesTEEModels(t *testing.T) {
 }
 
 // Every provider selector (routing, relay-blind, privacy class, pinned)
-// compares through modelIDEqual, so the -tee guard lives there.
-func TestModelIDEqualNeverMatchesTEEModels(t *testing.T) {
+// compares through providerModelMatches, so the -tee guard lives there.
+func TestProviderModelMatchesNeverMatchesTEEModels(t *testing.T) {
 	tee := "deepseek/deepseek-v4.1-flash-uncensored-tee"
 	for _, pair := range [][2]string{
 		{tee, tee}, {tee, "DeepSeek/DeepSeek-V4.1-Flash-Uncensored-TEE"}, {tee, "deepseek-v4.1-flash-uncensored-tee"},
 		{tee, "malibu/deepseek-v4.1-flash-uncensored-tee"}, {tee + "-free", tee}, {"dealignai/DeepSeek-V4.1-Flash-1017-UNCENSORED-TEE", "dealignai/deepseek-v4.1-flash-1017-uncensored-tee"},
 	} {
-		if modelIDEqual(pair[0], pair[1]) || modelIDEqual(pair[1], pair[0]) {
-			t.Errorf("modelIDEqual(%q, %q) = true, want false for a TEE model", pair[0], pair[1])
+		if providerModelMatches(pair[0], pair[1]) || providerModelMatches(pair[1], pair[0]) {
+			t.Errorf("providerModelMatches(%q, %q) = true, want false for a TEE model", pair[0], pair[1])
 		}
 	}
-	if !modelIDEqual("openai/gpt-oss-20b", "mlx-community/gpt-oss-20b-MXFP4-Q8") {
+	if !providerModelMatches("openai/gpt-oss-20b", "mlx-community/gpt-oss-20b-MXFP4-Q8") {
 		t.Error("non-TEE equivalence must still hold")
 	}
 }

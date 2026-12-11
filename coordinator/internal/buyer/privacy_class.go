@@ -362,7 +362,7 @@ func (s *Server) selectPrivacyProvider(ctx context.Context, accountID, model str
 		if owned[provider.ProviderID] {
 			continue
 		}
-		if !relayBlindBindable(provider) || !provider.IsWSTunneled() || !modelIDEqual(provider.ModelID, model) {
+		if !relayBlindBindable(provider) || !provider.IsWSTunneled() || !providerModelMatches(provider.ModelID, model) {
 			continue
 		}
 		// SPEC-022 R-14.1: a session bound to a pool model entry serves only

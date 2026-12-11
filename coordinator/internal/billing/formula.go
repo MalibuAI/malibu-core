@@ -271,13 +271,6 @@ func modelsEquivalentWithoutPublicIDs(a, b string) bool {
 	return na != "" && na == normalizeModelKeyWithoutPublicIDs(b)
 }
 
-// wholesaleFreeSKUs are the declared D1a / SPEC-006 free SKU wire ids. Only
-// these bill $0 on a wholesale statement; any other id ending in -free is
-// billed as its paid model.
-var wholesaleFreeSKUs = map[string]struct{}{
-	"mlx-community/llama-3.2-3b-instruct-4bit-free": {},
-}
-
 // IsTEEModelID reports whether id names a TEE-only model (-tee suffix, raw or
 // after model-key normalization). TEE models are served only by the
 // gateway's TEE route, never by a pool provider.
@@ -286,12 +279,24 @@ func IsTEEModelID(id string) bool {
 	return strings.HasSuffix(raw, "-tee") || strings.HasSuffix(NormalizeModelKey(raw), "-tee")
 }
 
+// wholesaleFreeModels are the catalog keys of the declared D1a / SPEC-006
+// free SKUs (today the Llama 3.2 3B free alias,
+// mlx-community/llama-3.2-3b-instruct-4bit-free).
+var wholesaleFreeModels = map[string]struct{}{
+	"meta-llama/llama-3.2-3b-instruct": {},
+}
+
 // IsWholesaleFreeSKU reports whether the original buyer model string is a
-// declared D1a / SPEC-006 free SKU (case-insensitive, trimmed, exact).
-// Callers MUST pass the unmodified request_log.model, not NormalizeModelKey
-// output.
+// declared D1a / SPEC-006 free SKU: it ends in -free and resolves, through
+// NormalizeModelKey, to a declared free model. Any other id ending in -free
+// bills as its paid model. Callers MUST pass the unmodified
+// request_log.model, not NormalizeModelKey output.
 func IsWholesaleFreeSKU(model string) bool {
-	_, ok := wholesaleFreeSKUs[strings.ToLower(strings.TrimSpace(model))]
+	raw := strings.ToLower(strings.TrimSpace(model))
+	if !strings.HasSuffix(raw, "-free") {
+		return false
+	}
+	_, ok := wholesaleFreeModels[NormalizeModelKey(raw)]
 	return ok
 }
 

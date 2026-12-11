@@ -1515,12 +1515,14 @@ func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {
 	demandCtx, cancelDemand := context.WithTimeout(r.Context(), usageDemandReadTimeout)
 	buyerHash := demandBuyerHash(s.cfg.Auth.KeyHashSecret, validation.AccountID)
 	models, recent, err := s.readStore().BuyerDemandUsage(demandCtx, buyerHash, since, now.Add(-demandTelemetryRetention), usageRecentRequestsLimit)
+	cancelDemand()
 	if err != nil {
 		slog.Warn("gateway usage demand read failed", "error", err)
 		models, recent = nil, nil
 	}
-	timeseries, tsErr := s.readStore().BuyerDemandTimeseries(demandCtx, buyerHash, since, now, usageWindow == "today")
-	cancelDemand()
+	tsCtx, cancelTS := context.WithTimeout(r.Context(), usageDemandReadTimeout)
+	timeseries, tsErr := s.readStore().BuyerDemandTimeseries(tsCtx, buyerHash, since, now, usageWindow == "today")
+	cancelTS()
 	if tsErr != nil {
 		slog.Warn("gateway usage timeseries read failed", "error", tsErr)
 		timeseries = nil

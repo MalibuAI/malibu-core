@@ -4240,10 +4240,10 @@ func (s *Store) BuyerDemandTimeseries(ctx context.Context, buyerHash string, sin
 			SUM(CASE WHEN terminal_result IN ('failure', 'timeout') THEN 1 ELSE 0 END),
 			SUM(prompt_tokens), SUM(cached_prompt_tokens), SUM(completion_tokens)
 		FROM demand_events
-		WHERE buyer_hash = ? AND created_at >= ?
+		WHERE buyer_hash = ? AND created_at >= ? AND created_at <= ?
 		GROUP BY bucket_start, requested_model
 		ORDER BY bucket_start ASC, requested_model ASC`, bucketExpr)
-	rows, err := s.db.QueryContext(ctx, query, buyerHash, encodeTime(since.UTC()))
+	rows, err := s.db.QueryContext(ctx, query, buyerHash, encodeTime(since.UTC()), encodeTime(until.UTC()))
 	if err != nil {
 		return nil, err
 	}

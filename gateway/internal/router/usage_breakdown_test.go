@@ -230,19 +230,29 @@ func TestUsageTimeseriesBeyondRecentLimitAndZeroTokenBursts(t *testing.T) {
 			RequestedModel: "zai-org/glm-5.3-flash",
 			TerminalResult: "failure",
 			FailureReason:  "quota_exhausted",
-			CreatedAt:      now.Add(time.Duration(i+1) * time.Second),
+			CreatedAt:      now,
 		}); err != nil {
 			t.Fatalf("InsertDemandEvent burst %d: %v", i, err)
 		}
 	}
 
-	// today: 1 hourly bucket with 25 0-token requests
+	// today: burst lands in the current UTC hour bucket
 	today := decodeUsageBreakdown(t, assertStatus(t, h, http.MethodGet, "/v1/usage?window=today", key, "", "1.2.3.4", http.StatusOK).Body.Bytes())
 	if len(today.RecentRequests) != usageRecentRequestsLimit {
 		t.Fatalf("recent_requests=%d, want %d", len(today.RecentRequests), usageRecentRequestsLimit)
 	}
-	if len(today.Timeseries) == 0 || today.Timeseries[0].Requests != 25 {
-		t.Fatalf("today timeseries=%+v, want 25 requests in today's bucket", today.Timeseries)
+	wantHour := now.Truncate(time.Hour).Format(time.RFC3339)
+	foundTodayBucket := false
+	for _, b := range today.Timeseries {
+		if b.BucketStart == wantHour {
+			foundTodayBucket = true
+			if b.Requests != 25 {
+				t.Fatalf("today bucket %s requests=%d, want 25", wantHour, b.Requests)
+			}
+		}
+	}
+	if !foundTodayBucket {
+		t.Fatalf("today timeseries missing bucket %s: %+v", wantHour, today.Timeseries)
 	}
 
 	// 7d: recent_requests only has the 20 newest 0-token failures, while timeseries
@@ -258,5 +268,11 @@ func TestUsageTimeseriesBeyondRecentLimitAndZeroTokenBursts(t *testing.T) {
 	}
 	if week.Timeseries[7].Requests != 25 || week.Timeseries[7].FailedRequests != 25 {
 		t.Fatalf("7d burst bucket=%+v, want 25 failed requests", week.Timeseries[7])
+	}
+
+	// 30d: clamped to 14-day demandTelemetryRetention (15 dense daily buckets: -14..0).
+	month := decodeUsageBreakdown(t, assertStatus(t, h, http.MethodGet, "/v1/usage?window=30d", key, "", "1.2.3.4", http.StatusOK).Body.Bytes())
+	if len(month.Timeseries) != 15 {
+		t.Fatalf("30d timeseries len=%d, want 15 (clamped to 14d retention)", len(month.Timeseries))
 	}
 }

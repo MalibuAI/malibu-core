@@ -40,8 +40,8 @@
 #                             buyer_ux_conformance_records counts its owed masks too; a
 #                             runtime that ignores owed entries blocks (release the runtime)
 #   5 catalog_preflight       catalog-content-release.sh --preflight (read-only)
-#                             (a pricing release whose pricing_host_state fails
-#                             is pointed at --host-check, also read-only)
+#                             (a pricing release whose only failing check is
+#                             pricing_host_state is pointed at --host-check, also read-only)
 #   6 catalog_activation      catalog-content-release.sh --deploy (content lane; a pricing
 #                             release runs with CATALOG_PRICING_ACK=<the verdict's
 #                             pricing_diff_sha256>), or the full deploy-station-vps.sh activation
@@ -835,7 +835,7 @@ $RB_NATIVE_POOL_CANARY"
 
   gather_buyer_ux_conformance
 
-  local verdict="$OPS_STATE_DIR/$OPS_SCOPE/preflight-$main_sha.json" fresh=false go="" pricing="" pricing_only=false lane_detail="" failed="" owed_pf=""
+  local verdict="$OPS_STATE_DIR/$OPS_SCOPE/preflight-$main_sha.json" fresh=false go="" pricing="" pricing_only=false lane_detail="" failed="" failed_names="" owed_pf=""
   # Owed evidence (e) outlives the release that deferred it: one ledger entry
   # per owed model, open until a buyer_serving_e2e record names that model.
   local owed_dir="$OPS_STATE_DIR/catalog-owed-e2e" deploy_log="$OPS_STATE_DIR/$OPS_SCOPE/deploy-$main_sha.log"
@@ -848,6 +848,9 @@ $RB_NATIVE_POOL_CANARY"
     [ "$pricing_only" = true ] || pricing_only=false
     lane_detail="$(json_field "$verdict" 'next((c["detail"] for c in d["checks"] if c["name"] == "content_gate" and not c["ok"]), "")')"
     failed="$(json_field "$verdict" '"; ".join("%s: %s" % (c["name"], c["detail"][:200]) for c in d["checks"] if not c["ok"] and not c["detail"].startswith("not run:"))')"
+    # The names of the failing checks that ran; the --host-check hint below
+    # fires only when pricing_host_state is the sole one.
+    failed_names="$(json_field "$verdict" '" ".join(c["name"] for c in d["checks"] if not c["ok"] and not c["detail"].startswith("not run:"))')"
     owed_pf="$(json_field "$verdict" '", ".join(m["model_id"] for m in d.get("buyer_serving_e2e_owed") or [])')"
     # The digest reaches a step command: anything but a sha256 is refused.
     if [ -n "$pricing" ] && ! [[ "$pricing" =~ ^[0-9a-f]{64}$ ]]; then
@@ -953,16 +956,19 @@ $restore_cmd
 # its /v1/status catalog.release_id == $R (kickstart again at once if it came up on the old release)."
       next_meta catalog_activation "$ROLLOUT_DOC#catalog-activation-full-deploy" \
         "coordinator restart: seconds; a failed activation strands adopters for 3-11 min"
-    elif [ "$fresh" = true ] && printf '%s' "$failed" | grep -q 'pricing_host_state:'; then
-      # The host is not ready for a pricing release: the read-only host check
-      # names the missing deploy/updater-bundle step without needing a release.
+    elif [ "$fresh" = true ] && [ "$failed_names" = pricing_host_state ]; then
+      # Only the host is not ready for a pricing release: the read-only host
+      # check names the missing enabling-rollout step without needing a release.
       set_next catalog_activation read "Check the coordinator host is ready for a pricing release at $main_sha (no mutation)" \
         "scripts/catalog-content-release.sh --host-check --commit $main_sha" \
-        "preflight NO_GO on pricing_host_state: run a full coordinator/dist/deploy-station-vps.sh deploy and the updater bundle from the running tag until --host-check exits 0, then preflight again"
+        "preflight NO_GO only on pricing_host_state: install the tag's runtime pair, run the full coordinator/dist/deploy-station-vps.sh deploy from that tag, then the updater bundle from the running tag, until --host-check exits 0; then preflight again"
       next_meta catalog_activation "$TREE_DOC#enabling-rollout-once"
     elif [ "$fresh" = true ]; then
       local hint=""
       case "$failed" in *canary_reachable:*) [ "$p_paused" = false ] || hint=" ($paused_why)" ;; esac
+      case " $failed_names " in
+        *" pricing_host_state "*) hint="$hint; pricing_host_state also fails: once the rest pass, scripts/catalog-content-release.sh --host-check --commit $main_sha names the missing enabling-rollout step" ;;
+      esac
       set_next catalog_activation blocked "Activate $R" "python3 -m json.tool '$verdict'" \
         "preflight NO_GO: ${failed:-see the verdict}$hint; fix every failing check, then preflight again"
     fi

@@ -102,13 +102,14 @@ no signing key and never re-signs. The release is built from
   only after a full malibu-core `coordinator/dist/deploy-station-vps.sh` deploy
   (it installs `coordinator-pricing-recover`, the recovery and closer units,
   the guard drop-in, `/opt/macprovider/coordinator-config-guard.sh` and
-  `coordinator-deploy-recover`) **and** the updater bundle from the same tag
-  (`malibu-station-update`, `macprovider-tier2-enforcement-watchdog`,
-  `coordinator_config_guard.py`). Copies installed from any other tree hash
-  differently and stay NO_GO. Run
-  `scripts/catalog-content-release.sh --host-check --commit <sha>` first (read
-  only); follow [Enabling rollout (once)](#enabling-rollout-once) until it
-  exits 0.
+  `coordinator-deploy-recover`) **and** the updater bundle installed from the
+  running tag (`malibu-station-update`, `macprovider-tier2-enforcement-watchdog`,
+  `coordinator_config_guard.py`). Every one of those files is hashed against
+  the release commit on `origin/main`; a copy installed from a tree whose bytes
+  differ stays NO_GO. Run
+  `scripts/catalog-content-release.sh --host-check --commit <origin/main sha>`
+  first (read only); follow [Enabling rollout (once)](#enabling-rollout-once)
+  until it exits 0.
 - A clean checkout whose `scripts/` tooling is byte-equal to the commit
   (`tooling_matches_commit`). The commit must be on `origin/main`.
 - Pearl SSH: `PEARL_SSH` (an ssh destination or ssh_config alias, default
@@ -257,70 +258,78 @@ keeps every canary gate.
 ### Enabling rollout (once)
 
 A full coordinator deploy alone does not enable pricing: it installs the
-coordinator binary, the recovery helper, the closer unit and the shell guard,
-but not the Pearl updater, the Tier-2 enforcement watchdog or the Python guard
-module, and preflight hashes all of them against the commit
-(`scripts/pricing-lane-installed-writers.txt`). Do these steps in order, all
-from the same signed tag `<tag>` on `main`:
+recovery helper, the closer unit and the shell guard, but not the Pearl
+updater, the Tier-2 enforcement watchdog or the Python guard module, and the
+pricing preflight hashes all of them against the release commit on
+`origin/main` (`scripts/pricing-lane-installed-writers.txt`). Pick a signed
+release tag `<tag>` on `main` whose copies of every file in that list equal
+`origin/main`'s (`git diff --quiet <tag> origin/main -- <files>`), then do these
+steps in this order. Each step needs the one before it: the full deploy
+refuses unless the tag's coordinator is already installed, and the updater
+bundle installs only from the tag `/healthz` reports.
 
-1. **Updater bundle first.** From a clean worktree at `origin/main`, run
-   `PEARL_RUNTIME_TASK=updater-bundle scripts/ops/station-runtime.sh status`,
-   then `next --run`. It stages `git archive` of the running tag on Pearl,
-   checks the staged writers against the tag, takes the updater and
-   coordinator-deploy locks, and runs `ops/station-updater/install-station-updater.sh`
-   from the staged tree as root. This installs the guard-bearing
-   `malibu-station-update`, `macprovider-tier2-enforcement-watchdog` and
-   `/usr/local/share/macprovider/scripts/coordinator_config_guard.py`. No
-   restart: the installer only runs `systemctl daemon-reload`. The task
-   refuses a running tag whose copies of those files differ from
-   `origin/main`'s (the pricing preflight hashes `origin/main`). It is a
-   prerequisite here, not deferred maintenance.
-2. **Runtime pair, then the full coordinator deploy.**
-   - On Pearl, install the signed coordinator/gateway pair of `<tag>` with the
-     updater ([Pearl release updater](../../ops/runbooks/pearl-release-updater.md)):
-     `sudo /usr/local/sbin/malibu-station-update --plan --tag <tag>`, then
-     `sudo /usr/local/sbin/malibu-station-update --apply --tag <tag>`.
-     `deploy-station-vps.sh` never replaces the coordinator binary by itself
-     (`refusing coordinator-only replacement`).
-   - From the operator machine, on a clean checkout of `<tag>`, run the full
-     deploy `coordinator/dist/deploy-station-vps.sh` with
-     `CONFIG_MODE=preserve-live` (never a binary swap). This installs the
-     applied-config record fields, `coordinator-pricing-recover`, the recovery
-     unit with both `ExecStart=` lines, the closer unit, the guard drop-in with
-     `Wants=`, and `/opt/macprovider/coordinator-config-guard.sh`.
+1. **Runtime pair: make `<tag>` the running tag.** On Pearl, install the signed
+   coordinator/gateway pair of `<tag>` with the installed updater
+   ([Pearl release updater](../../ops/runbooks/pearl-release-updater.md)):
+   `sudo /usr/local/sbin/malibu-station-update --plan --tag <tag>`, then
+   `sudo /usr/local/sbin/malibu-station-update --apply --tag <tag>`.
+   `deploy-station-vps.sh` never replaces the coordinator binary by itself
+   (`refusing coordinator-only replacement`).
+2. **Full coordinator deploy from `<tag>`.** From the operator machine, on a
+   clean checkout of `<tag>` (the script refuses anything but a signed
+   release-tag checkout), run `coordinator/dist/deploy-station-vps.sh` with
+   `CONFIG_MODE=preserve-live` (never a binary swap). This installs the
+   applied-config record fields, `coordinator-pricing-recover`, the recovery
+   unit with both `ExecStart=` lines, the closer unit, the guard drop-in with
+   `Wants=`, `/opt/macprovider/coordinator-config-guard.sh` and
+   `coordinator-deploy-recover`.
    - **Connected providers.** Pearl normally has connected providers, so the
      deploy refuses early (`Refusing EARLY (pre-scp)`, exit 4). Run the enabling
      deploy in the low-traffic window with `FORCE_RESTART=1`: the restart drops
      every provider session once (providers reconnect on their own) and the
      override is written to `/var/lib/macprovider/last-deploy-bypass.json`.
      Record the bypass in the rollout issue. Do not drain providers by hand.
-3. **Verify the host.** `/healthz` reports the tag;
+3. **Updater bundle from the running tag.** From a clean worktree at
+   `origin/main`, run
+   `PEARL_RUNTIME_TASK=updater-bundle scripts/ops/station-runtime.sh status`,
+   then `next --run`. It reads the running tag from `/healthz`, requires it to
+   be origin's signed annotated tag on `origin/main` with the same
+   `malibu-station-update`, `macprovider-tier2-enforcement-watchdog` and
+   `coordinator_config_guard.py` bytes as `origin/main`, stages `git archive`
+   of that tag on Pearl, takes the updater and coordinator-deploy locks, and
+   runs `ops/station-updater/install-station-updater.sh` from the staged tree
+   as root. No restart: the installer only runs `systemctl daemon-reload`.
+4. **Verify the host.** `/healthz` reports the tag;
    `systemctl show -p Requires,Wants macprovider-coordinator` lists the recovery
    and closer units; `systemctl show -p LoadState --value malibu-station-updater-alert@macprovider-coordinator-pricing-close.service.service`
    is `loaded` (the closer's `OnFailure=` instance); `/run/macprovider/coordinator-applied-config.json` carries
    `rate_table_sha256`, `signed_rate_card_sha256`, `autotune_release_id` and
-   `billing_snapshot_id`; and every line of
-   `scripts/pricing-lane-installed-writers.txt` hashes equal on the host and at
-   the tag.
-4. **Host check.** From the operator machine, on the clean `<tag>` checkout:
+   `billing_snapshot_id`.
+5. **Host check.** From the operator machine, on a clean checkout of
+   `origin/main`:
    ```bash
-   scripts/catalog-content-release.sh --host-check --commit <tag commit>
+   scripts/catalog-content-release.sh --host-check --commit "$(git rev-parse origin/main)"
    ```
    It is read-only and needs no release: it runs `pricing_host_state` (plus
-   commit, tooling, lock, journal and applied-config checks) against `<tag>` and
-   prints one JSON verdict. Exit 0 = Pearl is ready for a pricing correction;
-   any failing check names the step above that was skipped (the detail leads
-   with the operator hint). A `--preflight` of the live release itself cannot
-   pass (`rollback_preconditions: ... already exists on Pearl`), and a
-   non-pricing preflight never runs `pricing_host_state`.
+   commit, tooling, lock, journal and applied-config checks) against that
+   commit and prints one JSON verdict. The commit is the one the pricing
+   release will be cut from (`origin/main`), not the tag's: the installed
+   files are hashed against it. Exit 0 = Pearl is ready for a pricing
+   correction; any failing check names the step above that was skipped (the
+   detail leads with the operator hint). `scripts/ops/catalog-activate.sh`
+   points here when a pricing preflight fails only on `pricing_host_state`.
+   A `--preflight` of the live release itself cannot pass
+   (`rollback_preconditions: ... already exists on Pearl`), and a non-pricing
+   preflight never runs `pricing_host_state`.
 
-If a later tag changes any file in the installed-writers list, repeat step 1
-once that tag is running, before the next pricing correction.
+If `origin/main` later changes any file in the installed-writers list, repeat
+steps 1-5 with a tag that carries the change before the next pricing
+correction.
 
 **Runtime floor.** The first pricing correction's journal `begin` writes
 `/opt/macprovider/.pricing-runtime-floor`. From then on the enabling runtime
 is the minimum: never deploy, restore, or update to a coordinator older than
-it ([Pricing runtime floor](#pricing-runtime-floor)). Treat step 2's tag as
+it ([Pricing runtime floor](#pricing-runtime-floor)). Treat step 1's tag as
 that floor from the moment you run the first correction.
 
 **Window slots.** Every pricing correction mints a new release id and takes
@@ -334,20 +343,25 @@ advertising older releases; a fourth activation in a row can make
 
 One PR to `main` (it merges only with `ci-required` green), carrying all of:
 
-- `catalog/autotune/rate-card.json` (and the rest of the
-  release: signatures, `release.json`, ledger row), cut and signed offline as
-  in [Cutting and signing a release](#cutting-and-signing-a-release). Change only the three
-  credit fields of `rows`, add rows, or remove non-`default` rows. Leave
+- The price change in `catalog/autotune/rate-card-source.json`, the authoring
+  source ([Rate-card source](#rate-card-source)). Never edit `rate-card.json`
+  by hand: `generate` rebuilds both copies (`catalog/autotune/rate-card.json`
+  and `catalog/static/rate-card.json`) from the source. Change only the three
+  credit fields of a row, add rows, or remove non-`default` rows. Leave
   `usd_per_million_credits`, `provider_share_bps`, `global_multiplier_ppm`,
   `policy_version`, and schema versions alone.
 - The matching `rewards.rate_card` block of
   `coordinator/dist/coordinator.yaml`
-  (`python3 scripts/catalog-release.py emit-coordinator-rate-card`, pasted
-  over the old rows). The lane installs this block verbatim, so price
-  provenance comments go inside it. Edit nothing else in the file: the lane
-  proves the rest of Pearl's live yaml is unchanged, and a
-  `rewards.provider_share` / `rewards.global_multiplier` change is runtime
-  lane.
+  (`python3 scripts/catalog-release.py emit-coordinator-rate-card` projects it
+  from the source; paste the changed rows over the old ones). The lane
+  installs this block verbatim, so price provenance comments go inside it.
+  Edit nothing else in the file: the lane proves the rest of Pearl's live yaml
+  is unchanged, and a `rewards.provider_share` / `rewards.global_multiplier`
+  change is runtime lane.
+- The re-cut, signed release under a **new** release id (signatures,
+  `release.json`, ledger row), cut offline as in
+  [Cutting and signing a release](#cutting-and-signing-a-release), including
+  its `pricing-only-check` and `compare-live` against the live release.
 - `catalog/autotune/acknowledged-pricing-moves.json`: one entry
   `{"model": "<served name>", "from_row": "<old row key>", "to_row": "<new row key>"}`
   for every served model that resolves to a different row after the change
@@ -508,22 +522,72 @@ The same coordinator release changed how D1a wholesale statements price
 
 Every lane ships bytes that were signed **offline**, on the operator machine
 that holds the static-feed key, and merged to `main`; nothing re-signs on
-Pearl. A cut is three commands from a clean checkout of `origin/main`:
+Pearl. Work from a clean branch off `origin/main`.
+
+### Rate-card source
+
+`catalog/autotune/rate-card-source.json` is the SPEC-023 §3.3.1 rule 3
+authoring source of the rate card. Closed top level `{schema_version,
+generated_at, policy_version, usd_per_million_credits, provider_share_bps,
+global_multiplier_ppm, rows, classes}`. It is never served, never baked, never
+bound in `release.json` and never in the ledger feed set. `generate` expands it
+into the published `rate-card.json` `rows`:
+
+- An explicit source `rows` entry always wins over its key's class.
+- Class expansion fills only keys with no explicit row; `rate_class` lives on
+  the artifact feed's model entry (`autotune-artifacts-source.json`), never on
+  a candidate row. A `recommendable` key whose class has no rates in `classes`
+  fails the release closed.
+- `classes` carry only the three credit-rate fields. `provider_share_bps` and
+  `global_multiplier_ppm` are release-global and are written onto every
+  published row from the source's top level.
+
+The release gate (§3.3.1 rule 9, run by `generate` and `verify`) refuses to
+cut until `coordinator/dist/coordinator.yaml` `rewards.rate_card` agrees with
+the published rows row for row, and `provider_share_bps / 10000` and
+`global_multiplier_ppm / 1000000` equal `rewards.provider_share` and
+`rewards.global_multiplier`. `emit-coordinator-rate-card` prints the block the
+source requires (`--from-source` projects classes from
+`autotune-artifacts-source.json` while a class change is being authored).
+
+### Steps
 
 ```bash
-# 1. Re-date the sources (a content cut edits the sources first; a
-#    freshness-only renewal changes nothing else):
+# 0. The previous signed release directory: origin/main's published feeds
+#    and sidecars plus its release.json, tier2-catalog.json and trusted-keys.json.
+PREV="$(mktemp -d)"; SRC="$(mktemp -d)"
+git archive origin/main catalog/static catalog/autotune | tar -x -C "$SRC"
+find "$SRC/catalog/static" -maxdepth 1 -type f -exec cp {} "$PREV"/ \;
+cp "$SRC"/catalog/autotune/release.json "$SRC"/catalog/autotune/tier2-catalog.json \
+   "$SRC"/catalog/autotune/trusted-keys.json "$PREV"/
+
+# 1. Author: a price change edits catalog/autotune/rate-card-source.json and
+#    the matching rewards.rate_card rows of coordinator/dist/coordinator.yaml
+#    (and acknowledged-pricing-moves.json when a served name changes rows):
+python3 scripts/catalog-release.py emit-coordinator-rate-card
+
+# 2. Restamp with a NEW release id (every cut, pricing or freshness, mints one):
 python3 scripts/catalog-release.py restamp \
   --release-id <published-YYYY-MM-DD-name> --generated-at <YYYY-MM-DDTHH:MM:SSZ>
-# 2. Generate, sign every feed and release.json, regenerate, verify.
-#    AUTOTUNE_PREVIOUS_RELEASE_DIR is the previous signed release directory
-#    (the live release: Pearl's releases/<current>, or one assembled from the
-#    previous commit's catalog/autotune + catalog/static); it is required once
-#    the catalog is artifact-bound.
-AUTOTUNE_PREVIOUS_RELEASE_DIR=<previous release dir> scripts/resign-autotune-static.sh
-# 3. Re-check from a clean state before opening the PR:
-python3 scripts/catalog-release.py verify --previous-release-dir <previous release dir>
+
+# 3. Generate, sign every feed and release.json, regenerate, verify:
+AUTOTUNE_PREVIOUS_RELEASE_DIR="$PREV" scripts/resign-autotune-static.sh
+
+# 4. Re-check against the previous release before opening the PR. Assemble the
+#    new release the same way from the working tree, then:
+python3 scripts/catalog-release.py verify --previous-release-dir "$PREV"
+NEW="$(mktemp -d)"
+find catalog/static -maxdepth 1 -type f -exec cp {} "$NEW"/ \;
+cp catalog/autotune/release.json catalog/autotune/tier2-catalog.json catalog/autotune/trusted-keys.json "$NEW"/
+python3 scripts/catalog-release.py pricing-only-check --incoming "$NEW" --live "$PREV"   # pricing corrections
+python3 scripts/catalog-release.py compare-live --incoming "$NEW" --live "$PREV" \
+  --ledger catalog/autotune/release-ledger.json                                         # verdict "descends"
 ```
+
+`pricing-only-check` passes only when the release differs from the previous
+one in the credit rates of existing rate-card rows; a content cut fails it by
+design and goes through the canary gates instead. The lane reruns both checks
+against Pearl's live release under the lease.
 
 `resign-autotune-static.sh` refuses a key file that is not mode 0600/0400 or
 that does not derive the keyring's active/bridge public key for
@@ -534,21 +598,35 @@ that does not derive the keyring's active/bridge public key for
 replacing a sidecar, signs the final `release.json`, and ends with
 `catalog-release.py verify`.
 
-The provider CLI bakes the same release (`AutotuneCatalog.generated.swift`),
-built in malibu-apple. This checkout has no Swift tree, so `generate` does not
-write it; produce it on demand and commit it there:
-
-```bash
-python3 scripts/catalog-release.py swift-generated --output <malibu-apple>/phase3-binary/Sources/macprovider-cli/AutotuneCatalog.generated.swift
-```
-
 A native-MTP admission binds a provider release by commit
 (`native-mtp-admission-release.json` `source_commit`). Its mlx-swift-lm pin is
 read from that commit's `phase3-binary/Package.resolved`; when the commit is
 not in this repository, from
-`catalog/autotune/bound-release-package-resolved/<commit>.json`, which must be
-byte-identical to that file in malibu-apple. Rebinding to a new provider
-release adds its copy in the same PR.
+`catalog/autotune/bound-release-package-resolved/<commit>.json`. CI
+(`scripts/check-bound-release-pins.py`) byte-compares every such copy with
+malibu-apple's file at that commit. Rebinding to a new provider release adds
+its copy in the same PR.
+
+## malibu-apple baked catalog
+
+The provider CLI ships a baked copy of the release. malibu-apple bakes it from
+its own `phase3-binary/catalog/autotune/` and `phase3-binary/dist/static/`,
+and its `verify` checks `AutotuneCatalog.generated.swift` against that copy.
+After a release merges here, sync it in **one** malibu-apple PR:
+
+1. Copy `catalog/autotune/*` and `catalog/static/*` from the malibu-core
+   release commit into `phase3-binary/catalog/autotune/` and
+   `phase3-binary/dist/static/`.
+2. Regenerate the baked Swift from that same commit:
+   ```bash
+   python3 scripts/catalog-release.py swift-generated \
+     --output <malibu-apple>/phase3-binary/Sources/macprovider-cli/AutotuneCatalog.generated.swift
+   ```
+   `swift-generated` runs `verify` first (pass `--previous-release-dir` as
+   for `verify`) and writes nothing if the release does not verify.
+3. Run malibu-apple's `scripts/catalog-release.py verify` before opening the PR.
+
+This checkout has no Swift tree, so `generate` never writes the Swift file.
 
 ## Window semantics
 

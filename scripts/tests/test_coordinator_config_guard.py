@@ -113,6 +113,13 @@ GUARDED = {
         'CONFIG_GUARD_MODULE = Path("/usr/local/share/macprovider/scripts/coordinator_config_guard.py")',
         "with FileLock(), ConfigGuard():",
     ),
+    # Autotune `current` + SIGHUP writer: refuses an abandoned journal; its
+    # publish runs under aa_publish's flock -n on the same lock set.
+    "scripts/renew-autotune-static-feed.sh": (
+        'PRICING_TXN="${REMOTE_AUTOTUNE_DIR%/*}/.pricing-txn"',
+        "refusing: pricing transaction journal present at $PRICING_TXN",
+        "--recover-pricing-txn",
+    ),
 }
 # S3 (the pricing lane slice) guards these itself.
 S3_OWNED = {

@@ -107,7 +107,8 @@ test-catalog-lane:
 		scripts.tests.test_catalog_content_gate \
 		scripts.tests.test_catalog_compare_live \
 		scripts.tests.test_catalog_pricing_lane \
-		scripts.tests.test_renew_served_feed_check
+		scripts.tests.test_renew_served_feed_check \
+		scripts.tests.test_check_bound_release_pins
 	bash scripts/test-autotune-activate.sh
 	bash scripts/test-renew-autotune-static-feed.sh
 

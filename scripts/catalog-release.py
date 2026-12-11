@@ -2966,6 +2966,24 @@ def mlx_swift_lm_pin(resolved_text: str, where: str) -> str:
 
 
 def commit_in_repo(commit: str) -> bool:
+    """Whether this repository's object store has `commit`.
+
+    False only when git works and the object is absent. A checkout where git
+    itself is unusable (no repository, no git binary, a broken object store)
+    refuses instead of answering "absent", so it never falls back to a pinned
+    copy."""
+    try:
+        usable = subprocess.run(
+            ["git", "-C", str(ROOT), "rev-parse", "--git-dir"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired, ValueError) as error:
+        fail(f"native-MTP runtime_revision: git is unusable in {ROOT}: {error}")
+    if usable.returncode != 0:
+        fail(f"native-MTP runtime_revision: {ROOT} is not a usable git repository: {usable.stderr.strip()}")
     try:
         probe = subprocess.run(
             ["git", "-C", str(ROOT), "cat-file", "-e", f"{commit}^{{commit}}"],
@@ -2997,9 +3015,12 @@ def pinned_bound_package_resolved(source_commit: str) -> str:
 def bound_release_package_resolved(source_commit: object) -> str:
     """Package.resolved at the provider release the admission is bound to.
 
-    A commit this repository has is read from git and nothing else; a commit
-    it lacks is read only from its committed pinned copy
-    (BOUND_PACKAGE_RESOLVED_DIR). Anything else, or any git failure, refuses."""
+    A commit this repository has is read from git and nothing else. A commit
+    absent from a working git repository is read only from its committed
+    pinned copy (BOUND_PACKAGE_RESOLVED_DIR), which CI byte-compares against
+    the provider repository (scripts/check-bound-release-pins.py). A malformed
+    id, an unusable git, a missing pinned copy, or a failing `git show`
+    refuses."""
     if not isinstance(source_commit, str) or re.fullmatch(r"[0-9a-f]{40}", source_commit) is None:
         fail(f"native-MTP release input: source_commit {source_commit!r} is not a full lowercase commit id")
     if not commit_in_repo(source_commit):
@@ -6469,9 +6490,13 @@ MARKET_PEG_INPUT_NAMES = (
 MARKET_PEG_EVIDENCE_ROOT = ROOT / "docs" / "research" / "openrouter-snapshots"
 
 
-def write_generated_swift(output: pathlib.Path) -> None:
+def write_generated_swift(output: pathlib.Path, previous_release_dir: pathlib.Path | None = None) -> None:
     """Write the baked CLI snapshot of the committed release to `output`: the
-    exact text `verify` requires of SWIFT_GENERATED when that file exists."""
+    exact text `verify` requires of SWIFT_GENERATED when that file exists.
+
+    The committed release is verified first (signatures, manifest, ledger and
+    drift checks); a release that does not verify writes nothing."""
+    verify(previous_release_dir)
     candidate = (CATALOG_DIR / "autotune-candidates.json").read_bytes()
     demand = (CATALOG_DIR / "demand-rank.json").read_bytes()
     rate_card = (CATALOG_DIR / RATE_CARD_FEED_NAME).read_bytes()
@@ -8387,6 +8412,11 @@ def main() -> int:
         help="write AutotuneCatalog.generated.swift for the committed release (for the provider CLI's Swift tree)",
     )
     swift_parser.add_argument("--output", type=pathlib.Path, required=True)
+    swift_parser.add_argument(
+        "--previous-release-dir",
+        type=pathlib.Path,
+        help="passed to the verify that runs before writing (see verify --previous-release-dir)",
+    )
     verify_parser = sub.add_parser("verify")
     verify_parser.add_argument("--intake-audit-dir", type=pathlib.Path, help="see generate --intake-audit-dir")
     verify_parser.add_argument(
@@ -8699,7 +8729,7 @@ def main() -> int:
                 market_args = None
             generate(args.signer_key_id, args.previous_release_dir, args.activate_artifact_feed, args.intake_audit_dir, market_args, market_pegged=args.market_pegged)
         elif args.command == "swift-generated":
-            write_generated_swift(args.output)
+            write_generated_swift(args.output, args.previous_release_dir)
         elif args.command == "verify":
             verify(args.previous_release_dir, args.intake_audit_dir, args.market_peg_dir)
         elif args.command == "status":

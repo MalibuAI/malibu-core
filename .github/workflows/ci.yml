@@ -269,6 +269,11 @@ jobs:
       - name: Catalog content lane script tests
         run: make test-catalog-lane
 
+      # A pinned Package.resolved copy stands in for a malibu-apple commit this
+      # repository lacks; it must stay byte-equal to that file at that commit.
+      - name: Bound release Package.resolved pins match malibu-apple
+        run: python3 scripts/check-bound-release-pins.py
+
   catalog-lane-e2e:
     name: catalog-lane-e2e (content lane + pricing recovery, hermetic)
     runs-on: ubuntu-latest

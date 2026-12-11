@@ -186,7 +186,8 @@
 #
 # One-time task (PEARL_RUNTIME_TASK=updater-bundle): install the Pearl updater
 # bundle (docs/runbooks/catalog-release-decision-tree.md "Enabling rollout
-# (once)" step 1; ops/runbooks/pearl-release-updater.md) from the RUNNING tag,
+# (once)" step 3, after the runtime pair and the full deploy of that tag;
+# ops/runbooks/pearl-release-updater.md) from the RUNNING tag,
 # so the guard-bearing writers the pricing preflight hashes
 # (scripts/pricing-lane-installed-writers.txt) are that tag's bytes:
 #   1 bundle_source     read-only, local: the tag /healthz reports is origin's

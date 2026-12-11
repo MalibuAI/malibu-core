@@ -106,6 +106,31 @@ class PresentCommitNeverUsesPinnedCopyTests(unittest.TestCase):
                     cr.bound_release_package_resolved(commit)
 
 
+class UnusableGitRefusesTests(unittest.TestCase):
+    def test_a_directory_that_is_not_a_repository_refuses_instead_of_reading_a_pin(self) -> None:
+        commit = "c" * 40
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp) / "checkout"
+            pins = root / "pins"
+            pins.mkdir(parents=True)
+            (pins / f"{commit}.json").write_text(RESOLVED)
+            env = dict(os.environ, GIT_CEILING_DIRECTORIES=tmp)
+            with mock.patch.object(cr, "ROOT", root), mock.patch.object(cr, "BOUND_PACKAGE_RESOLVED_DIR", pins), \
+                    mock.patch.dict(os.environ, env):
+                with self.assertRaisesRegex(cr.CatalogError, "not a usable git repository"):
+                    cr.commit_in_repo(commit)
+                with self.assertRaisesRegex(cr.CatalogError, "not a usable git repository"):
+                    cr.bound_release_package_resolved(commit)
+
+    def test_a_missing_git_binary_refuses(self) -> None:
+        with mock.patch.object(cr.subprocess, "run", side_effect=FileNotFoundError("git")):
+            with self.assertRaisesRegex(cr.CatalogError, "git is unusable"):
+                cr.commit_in_repo("d" * 40)
+
+    def test_a_working_repository_reports_an_absent_object_as_absent(self) -> None:
+        self.assertFalse(cr.commit_in_repo("e" * 40))
+
+
 class CommittedPinnedCopiesTests(unittest.TestCase):
     def test_every_committed_copy_is_a_bound_release_absent_here_with_one_pin(self) -> None:
         directory = REPO / "catalog" / "autotune" / "bound-release-package-resolved"
@@ -144,6 +169,19 @@ class SwiftSnapshotTests(unittest.TestCase):
                 artifacts=artifacts,
             )
             self.assertEqual(out.read_text(), want)
+
+    def test_swift_generated_verifies_the_release_before_writing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = pathlib.Path(tmp) / "AutotuneCatalog.generated.swift"
+            calls = []
+            def refuse(previous_release_dir=None, *rest):
+                calls.append(previous_release_dir)
+                raise cr.CatalogError("release does not verify")
+            with mock.patch.object(cr, "verify", side_effect=refuse):
+                with self.assertRaisesRegex(cr.CatalogError, "does not verify"):
+                    cr.write_generated_swift(out, pathlib.Path(tmp) / "prev")
+            self.assertEqual(calls, [pathlib.Path(tmp) / "prev"])
+            self.assertFalse(out.exists())
 
     def test_swift_source_readers_refuse_without_the_swift_tree(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

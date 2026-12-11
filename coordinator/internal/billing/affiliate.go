@@ -713,6 +713,10 @@ SELECT COUNT(*)
           OR COALESCE((SELECT SUM(usdc_credits) FROM promo_credit_charges pcc WHERE pcc.account_id = aa.referred_account_id), 0) >= ?2
          )
        )
+    OR MIN(
+           COALESCE((SELECT spent_credits FROM prepaid_balances pb WHERE pb.account_id = aa.referred_account_id), 0),
+           COALESCE((SELECT SUM(amount_credits) FROM prepaid_payments pp WHERE pp.account_id = aa.referred_account_id AND pp.status = 'credited' AND pp.payer <> 'stripe'), 0)
+       ) >= ?2
     OR COALESCE((SELECT SUM(paid_spend_credits) FROM affiliate_ledger al WHERE al.referred_account_id = aa.referred_account_id AND al.status <> 'void'), 0) >= ?2
    )`, referrerAccountID, minSpend).Scan(&count)
 	if err != nil {

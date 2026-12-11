@@ -35,7 +35,7 @@ type StripeStore interface {
 	GetAutoRechargeSettings(ctx context.Context, accountID string, now time.Time) (billing.AutoRechargeSettings, error)
 	PatchAutoRechargeSettings(ctx context.Context, accountID string, patch billing.AutoRechargePatch, limits billing.AutoRechargeLimits, now time.Time) (billing.AutoRechargeSettings, error)
 	ClaimDueAutoRecharges(ctx context.Context, now time.Time, limit int, leaseTTL time.Duration) ([]billing.ClaimedAutoRecharge, error)
-	CompleteAutoRechargeAttempt(ctx context.Context, accountID, attemptID string, succeeded, hardDecline bool, errCode string, rechargedCredits int64, now time.Time) error
+	CompleteAutoRechargeAttempt(ctx context.Context, accountID, attemptID string, succeeded, hardDecline, advanceSeq bool, errCode string, rechargedCredits int64, now time.Time) error
 }
 
 // StripeConfig wires optional Stripe card top-up and auto-recharge.
@@ -355,6 +355,11 @@ func (s *Service) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if _, err := ss.ApplyStripeRefund(r.Context(), event.ID, obj.PaymentIntent, obj.AmountRefunded*10_000, now); err != nil {
+			if errors.Is(err, billing.ErrStripePaymentNotFound) {
+				s.cfg.Logger.Warn().Str("event_id", event.ID).Str("payment_intent_id", obj.PaymentIntent).Msg("stripe refund arrived before payment credit; requesting retry")
+				writeError(w, http.StatusServiceUnavailable, "service_unavailable", "stripe_unavailable", "Referenced payment not yet recorded; retry shortly")
+				return
+			}
 			s.cfg.Logger.Warn().Err(err).Str("event_id", event.ID).Str("payment_intent_id", obj.PaymentIntent).Msg("stripe refund apply failed")
 			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "stripe_unavailable", "Could not apply refund")
 			return
@@ -378,6 +383,11 @@ func (s *Service) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if _, err := ss.ApplyStripeDisputeCreated(r.Context(), event.ID, obj.ID, obj.PaymentIntent, obj.Amount*10_000, now); err != nil {
+			if errors.Is(err, billing.ErrStripePaymentNotFound) {
+				s.cfg.Logger.Warn().Str("event_id", event.ID).Str("dispute_id", obj.ID).Str("payment_intent_id", obj.PaymentIntent).Msg("stripe dispute arrived before payment credit; requesting retry")
+				writeError(w, http.StatusServiceUnavailable, "service_unavailable", "stripe_unavailable", "Referenced payment not yet recorded; retry shortly")
+				return
+			}
 			s.cfg.Logger.Warn().Err(err).Str("event_id", event.ID).Str("dispute_id", obj.ID).Msg("stripe dispute create failed")
 			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "stripe_unavailable", "Could not record dispute")
 			return
@@ -413,22 +423,22 @@ func (s *Service) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 
 func formatAutoRechargeResponse(st billing.AutoRechargeSettings) map[string]any {
 	return map[string]any{
-		"enabled":               st.Enabled,
-		"trigger_usd":           formatUSDC(st.TriggerCredits),
-		"recharge_usd":          formatUSDC(st.RechargeCredits),
-		"monthly_cap_usd":       formatUSDC(st.MonthlyCapCredits),
-		"monthly_spent_usd":     formatUSDC(st.MonthlyRechargedCredits),
-		"monthly_period":        st.MonthlyPeriodYM,
-		"has_payment_method":    st.HasPaymentMethod,
-		"card_brand":            st.CardBrand,
-		"card_last4":            st.CardLast4,
-		"circuit_open":          st.CircuitOpen,
-		"consecutive_failures":  st.ConsecutiveFailures,
-		"last_error_code":       st.LastErrorCode,
-		"cooldown_until":        st.CooldownUntilUTC,
-		"last_recharged_at":     st.LastRechargedAtUTC,
-		"dispute_frozen":        st.DisputeFrozen,
-		"clawback_owed_usd":     formatUSDC(st.ClawbackOwedCredits),
+		"enabled":              st.Enabled,
+		"trigger_usd":          formatUSDC(st.TriggerCredits),
+		"recharge_usd":         formatUSDC(st.RechargeCredits),
+		"monthly_cap_usd":      formatUSDC(st.MonthlyCapCredits),
+		"monthly_spent_usd":    formatUSDC(st.MonthlyRechargedCredits),
+		"monthly_period":       st.MonthlyPeriodYM,
+		"has_payment_method":   st.HasPaymentMethod,
+		"card_brand":           st.CardBrand,
+		"card_last4":           st.CardLast4,
+		"circuit_open":         st.CircuitOpen,
+		"consecutive_failures": st.ConsecutiveFailures,
+		"last_error_code":      st.LastErrorCode,
+		"cooldown_until":       st.CooldownUntilUTC,
+		"last_recharged_at":    st.LastRechargedAtUTC,
+		"dispute_frozen":       st.DisputeFrozen,
+		"clawback_owed_usd":    formatUSDC(st.ClawbackOwedCredits),
 	}
 }
 
@@ -533,7 +543,7 @@ func (s *Service) reconcileAutoRecharges(ctx context.Context, ss StripeStore) {
 		}
 		amountCents := item.RechargeCredits / 10_000
 		if amountCents <= 0 {
-			_ = ss.CompleteAutoRechargeAttempt(ctx, item.AccountID, item.AttemptID, false, true, "invalid_amount", 0, s.now().UTC())
+			_ = ss.CompleteAutoRechargeAttempt(ctx, item.AccountID, item.AttemptID, false, true, true, "invalid_amount", 0, s.now().UTC())
 			continue
 		}
 		pi, apiErr, callErr := s.stripeClient.CreateOffSessionPaymentIntent(ctx, stripeOffSessionPIReq{
@@ -546,6 +556,10 @@ func (s *Service) reconcileAutoRecharges(ctx context.Context, ss StripeStore) {
 		})
 		if callErr != nil {
 			hard := isHardStripeDecline(apiErr)
+			// Only advance recharge_seq if Stripe explicitly rejected the request
+			// (apiErr != nil && 4xx); on transport/5xx ambiguity, keep the same
+			// recharge_seq so retry reuses the exact same Stripe Idempotency-Key.
+			advanceSeq := apiErr != nil && apiErr.HTTPStatus >= 400 && apiErr.HTTPStatus < 500
 			errCode := "stripe_error"
 			if apiErr != nil {
 				if apiErr.DeclineCode != "" {
@@ -555,12 +569,12 @@ func (s *Service) reconcileAutoRecharges(ctx context.Context, ss StripeStore) {
 				}
 			}
 			s.cfg.Logger.Warn().Str("account_id", item.AccountID).Str("attempt_id", item.AttemptID).Bool("hard_decline", hard).Str("error_code", errCode).Msg("stripe auto-recharge failed")
-			_ = ss.CompleteAutoRechargeAttempt(ctx, item.AccountID, item.AttemptID, false, hard, errCode, 0, s.now().UTC())
+			_ = ss.CompleteAutoRechargeAttempt(ctx, item.AccountID, item.AttemptID, false, hard, advanceSeq, errCode, 0, s.now().UTC())
 			continue
 		}
 		if pi.Status != "succeeded" {
 			hard := pi.Status == "requires_action" || pi.Status == "requires_payment_method"
-			_ = ss.CompleteAutoRechargeAttempt(ctx, item.AccountID, item.AttemptID, false, hard, "pi_"+pi.Status, 0, s.now().UTC())
+			_ = ss.CompleteAutoRechargeAttempt(ctx, item.AccountID, item.AttemptID, false, hard, hard, "pi_"+pi.Status, 0, s.now().UTC())
 			continue
 		}
 		credited := pi.AmountReceived * 10_000
@@ -576,9 +590,11 @@ func (s *Service) reconcileAutoRecharges(ctx context.Context, ss StripeStore) {
 			Source:           "auto_recharge",
 			AmountCredits:    credited,
 		}, s.now().UTC()); cErr != nil {
-			s.cfg.Logger.Warn().Err(cErr).Str("account_id", item.AccountID).Str("payment_intent_id", pi.ID).Msg("stripe auto-recharge sync credit failed; webhook will reconcile")
+			s.cfg.Logger.Warn().Err(cErr).Str("account_id", item.AccountID).Str("payment_intent_id", pi.ID).Msg("stripe auto-recharge sync credit failed; keeping attempt sequence for reconciliation")
+			_ = ss.CompleteAutoRechargeAttempt(ctx, item.AccountID, item.AttemptID, false, false, false, "credit_reconcile_pending", 0, s.now().UTC())
+			continue
 		}
-		_ = ss.CompleteAutoRechargeAttempt(ctx, item.AccountID, item.AttemptID, true, false, "", credited, s.now().UTC())
+		_ = ss.CompleteAutoRechargeAttempt(ctx, item.AccountID, item.AttemptID, true, false, true, "", credited, s.now().UTC())
 		s.cfg.Logger.Info().Str("account_id", item.AccountID).Str("payment_intent_id", pi.ID).Int64("credits", credited).Msg("stripe auto-recharge succeeded")
 	}
 }

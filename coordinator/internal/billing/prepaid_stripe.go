@@ -2,9 +2,7 @@ package billing
 
 import (
 	"context"
-	"crypto/rand"
 	"database/sql"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
@@ -36,6 +34,8 @@ var (
 	ErrStripeNoPaymentMethod = errors.New("prepaid: no saved stripe payment method")
 	// ErrStripeInvalidAutoRecharge indicates invalid auto-recharge bounds.
 	ErrStripeInvalidAutoRecharge = errors.New("prepaid: invalid auto-recharge settings")
+	// ErrStripePaymentNotFound indicates a refund or dispute arrived before the payment was credited.
+	ErrStripePaymentNotFound = errors.New("prepaid: stripe payment not found")
 )
 
 const prepaidStripeSchema = `
@@ -96,6 +96,7 @@ CREATE TABLE IF NOT EXISTS prepaid_stripe_auto_recharge (
     circuit_open INTEGER NOT NULL DEFAULT 0 CHECK(circuit_open IN (0, 1)),
     last_error_code TEXT NOT NULL DEFAULT '',
     cooldown_until_utc TEXT NOT NULL DEFAULT '',
+    recharge_seq INTEGER NOT NULL DEFAULT 0 CHECK(recharge_seq >= 0),
     inflight_attempt_id TEXT NOT NULL DEFAULT '',
     inflight_until_utc TEXT NOT NULL DEFAULT '',
     last_recharged_at_utc TEXT NOT NULL DEFAULT '',
@@ -493,7 +494,7 @@ SELECT account_id, credited_credits, refunded_credits
   FROM prepaid_stripe_payments
  WHERE payment_intent_id = ?`, paymentIntentID).Scan(&accountID, &credited, &prevRefunded)
 		if errors.Is(err, sql.ErrNoRows) {
-			return nil
+			return ErrStripePaymentNotFound
 		}
 		if err != nil {
 			return fmt.Errorf("prepaid stripe: lookup payment for refund: %w", err)
@@ -595,7 +596,7 @@ SELECT account_id, credited_credits, refunded_credits
   FROM prepaid_stripe_payments
  WHERE payment_intent_id = ?`, paymentIntentID).Scan(&accountID, &credited, &refunded)
 		if errors.Is(err, sql.ErrNoRows) {
-			return nil
+			return ErrStripePaymentNotFound
 		}
 		if err != nil {
 			return fmt.Errorf("prepaid stripe: lookup payment for dispute: %w", err)
@@ -680,11 +681,14 @@ VALUES (?, 'charge.dispute.closed', '', '', ?)`, eventID, stamp)
 SELECT account_id, status, clawed_back_credits, shortfall_credits
   FROM prepaid_stripe_disputes
  WHERE dispute_id = ?`, disputeID).Scan(&accountID, &curStatus, &clawedBack, &shortfall)
-		if errors.Is(err, sql.ErrNoRows) || curStatus != "open" {
+		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
 		if err != nil {
 			return fmt.Errorf("prepaid stripe: lookup dispute: %w", err)
+		}
+		if curStatus != "open" {
+			return nil
 		}
 		_, _ = conn.ExecContext(ctx, `UPDATE prepaid_stripe_events SET account_id = ? WHERE event_id = ?`, accountID, eventID)
 
@@ -896,7 +900,7 @@ func (s *Store) ClaimDueAutoRecharges(ctx context.Context, now time.Time, limit 
 		rows, err := conn.QueryContext(ctx, `
 SELECT ar.account_id, c.stripe_customer_id, c.default_payment_method_id,
        ar.trigger_credits, ar.recharge_credits, ar.monthly_cap_credits,
-       ar.monthly_period_ym, ar.monthly_recharged_credits
+       ar.monthly_period_ym, ar.monthly_recharged_credits, ar.recharge_seq
   FROM prepaid_stripe_auto_recharge ar
   JOIN prepaid_stripe_customers c ON c.account_id = ar.account_id
  WHERE ar.enabled = 1
@@ -912,13 +916,13 @@ SELECT ar.account_id, c.stripe_customer_id, c.default_payment_method_id,
 			return fmt.Errorf("prepaid stripe: query due auto-recharges: %w", err)
 		}
 		type candidate struct {
-			accountID, custID, pmID, periodYM                   string
-			trigger, recharge, monthlyCap, monthlyRecharged     int64
+			accountID, custID, pmID, periodYM                            string
+			trigger, recharge, monthlyCap, monthlyRecharged, rechargeSeq int64
 		}
 		var candidates []candidate
 		for rows.Next() {
 			var c candidate
-			if err := rows.Scan(&c.accountID, &c.custID, &c.pmID, &c.trigger, &c.recharge, &c.monthlyCap, &c.periodYM, &c.monthlyRecharged); err != nil {
+			if err := rows.Scan(&c.accountID, &c.custID, &c.pmID, &c.trigger, &c.recharge, &c.monthlyCap, &c.periodYM, &c.monthlyRecharged, &c.rechargeSeq); err != nil {
 				_ = rows.Close()
 				return err
 			}
@@ -948,7 +952,7 @@ SELECT ar.account_id, c.stripe_customer_id, c.default_payment_method_id,
 			if monthSpent+c.recharge > c.monthlyCap {
 				continue
 			}
-			attemptID := newStripeAttemptID()
+			attemptID := fmt.Sprintf("ar_%s_%d", c.accountID, c.rechargeSeq)
 			res, err := conn.ExecContext(ctx, `
 UPDATE prepaid_stripe_auto_recharge
    SET inflight_attempt_id = ?, inflight_until_utc = ?, updated_at_utc = ?
@@ -977,11 +981,13 @@ UPDATE prepaid_stripe_auto_recharge
 }
 
 // CompleteAutoRechargeAttempt releases the per-account single-flight lease and
-// updates monthly spend, cooldown, and circuit-breaker state.
+// updates cooldown, circuit-breaker state, and recharge_seq. When advanceSeq is
+// false (e.g. an ambiguous transport timeout), recharge_seq is preserved so the
+// retry sends the exact same Stripe Idempotency-Key and cannot double-charge.
 func (s *Store) CompleteAutoRechargeAttempt(
 	ctx context.Context,
 	accountID, attemptID string,
-	succeeded, hardDecline bool,
+	succeeded, hardDecline, advanceSeq bool,
 	errCode string,
 	rechargedCredits int64,
 	now time.Time,
@@ -1009,6 +1015,10 @@ SELECT inflight_attempt_id, consecutive_failures
 		if err != nil {
 			return fmt.Errorf("prepaid stripe: lookup auto-recharge attempt: %w", err)
 		}
+		seqDelta := int64(0)
+		if succeeded || hardDecline || advanceSeq {
+			seqDelta = 1
+		}
 		if succeeded {
 			cooldownUntil := now.UTC().Add(stripeAutoRechargeSuccessCooldown).Format(time.RFC3339Nano)
 			_, err = conn.ExecContext(ctx, `
@@ -1017,12 +1027,13 @@ UPDATE prepaid_stripe_auto_recharge
        circuit_open = 0,
        last_error_code = '',
        cooldown_until_utc = ?,
+       recharge_seq = recharge_seq + ?,
        inflight_attempt_id = '',
        inflight_until_utc = '',
        last_recharged_at_utc = ?,
        updated_at_utc = ?
  WHERE account_id = ? AND inflight_attempt_id = ?`,
-				cooldownUntil, nowStamp, nowStamp, accountID, attemptID)
+				cooldownUntil, seqDelta, nowStamp, nowStamp, accountID, attemptID)
 			return err
 		}
 
@@ -1051,17 +1062,12 @@ UPDATE prepaid_stripe_auto_recharge
        circuit_open = ?,
        last_error_code = ?,
        cooldown_until_utc = ?,
+       recharge_seq = recharge_seq + ?,
        inflight_attempt_id = '',
        inflight_until_utc = '',
        updated_at_utc = ?
  WHERE account_id = ? AND inflight_attempt_id = ?`,
-			enabledVal, failures, circuitVal, strings.TrimSpace(errCode), cooldownUntil, nowStamp, accountID, attemptID)
+			enabledVal, failures, circuitVal, strings.TrimSpace(errCode), cooldownUntil, seqDelta, nowStamp, accountID, attemptID)
 		return err
 	})
-}
-
-func newStripeAttemptID() string {
-	var b [16]byte
-	_, _ = rand.Read(b[:])
-	return "ar_" + hex.EncodeToString(b[:])
 }

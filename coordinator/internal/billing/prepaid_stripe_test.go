@@ -102,6 +102,12 @@ func TestStripeRefundConservationAndClawbackOffset(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
 
+	// Out-of-order refund before payment is credited must return ErrStripePaymentNotFound
+	// and NOT poison prepaid_stripe_events so Stripe's retry succeeds later.
+	if _, err := store.ApplyStripeRefund(ctx, "evt_ref_early", "pi_refund", 5_000_000, now); !errors.Is(err, ErrStripePaymentNotFound) {
+		t.Fatalf("expected ErrStripePaymentNotFound for out-of-order refund, got %v", err)
+	}
+
 	if _, err := store.CreditStripeDeposit(ctx, StripeDepositInput{
 		EventID:          "evt_topup",
 		EventType:        "payment_intent.succeeded",
@@ -342,7 +348,7 @@ func TestAutoRechargeSingleFlightMonthlyCapAndCircuitBreaker(t *testing.T) {
 	if _, err := store.db.ExecContext(ctx, `UPDATE prepaid_balances SET spent_credits = 28000000 WHERE account_id = 'acct_ar'`); err != nil {
 		t.Fatalf("spend #2: %v", err)
 	}
-	if err := store.CompleteAutoRechargeAttempt(ctx, "acct_ar", due[0].AttemptID, true, false, "", 20_000_000, now.Add(5*time.Second)); err != nil {
+	if err := store.CompleteAutoRechargeAttempt(ctx, "acct_ar", due[0].AttemptID, true, false, true, "", 20_000_000, now.Add(5*time.Second)); err != nil {
 		t.Fatalf("CompleteAutoRechargeAttempt: %v", err)
 	}
 	due3, err := store.ClaimDueAutoRecharges(ctx, now.Add(time.Hour), 10, 2*time.Minute)
@@ -350,13 +356,25 @@ func TestAutoRechargeSingleFlightMonthlyCapAndCircuitBreaker(t *testing.T) {
 		t.Fatalf("expected 0 due after monthly cap reached, got %+v err=%v", due3, err)
 	}
 
-	// Next month: cap resets; simulate hard decline -> trips circuit breaker immediately.
+	// Next month: cap resets; ambiguous transport failure (advanceSeq=false) must preserve
+	// the exact same deterministic AttemptID so Stripe Idempotency-Key stays identical on retry.
 	nextMonth := time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC)
 	due4, err := store.ClaimDueAutoRecharges(ctx, nextMonth, 10, 2*time.Minute)
 	if err != nil || len(due4) != 1 {
 		t.Fatalf("expected 1 due next month, got %+v err=%v", due4, err)
 	}
-	if err := store.CompleteAutoRechargeAttempt(ctx, "acct_ar", due4[0].AttemptID, false, true, "card_declined", 0, nextMonth.Add(time.Second)); err != nil {
+	if err := store.CompleteAutoRechargeAttempt(ctx, "acct_ar", due4[0].AttemptID, false, false, false, "timeout", 0, nextMonth.Add(time.Second)); err != nil {
+		t.Fatalf("CompleteAutoRechargeAttempt ambiguous failure: %v", err)
+	}
+	due4Retry, err := store.ClaimDueAutoRecharges(ctx, nextMonth.Add(20*time.Minute), 10, 2*time.Minute)
+	if err != nil || len(due4Retry) != 1 {
+		t.Fatalf("expected 1 due on retry after backoff, got %+v err=%v", due4Retry, err)
+	}
+	if due4Retry[0].AttemptID != due4[0].AttemptID {
+		t.Fatalf("expected stable AttemptID across ambiguous retry, got %q != %q", due4Retry[0].AttemptID, due4[0].AttemptID)
+	}
+	// Hard decline -> trips circuit breaker immediately.
+	if err := store.CompleteAutoRechargeAttempt(ctx, "acct_ar", due4Retry[0].AttemptID, false, true, true, "card_declined", 0, nextMonth.Add(21*time.Minute)); err != nil {
 		t.Fatalf("CompleteAutoRechargeAttempt hard decline: %v", err)
 	}
 	st, err := store.GetAutoRechargeSettings(ctx, "acct_ar", nextMonth.Add(time.Minute))

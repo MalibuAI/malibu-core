@@ -7882,6 +7882,7 @@ var gatewayEmittedErrorCodes = []string{
 	"api_key_issuance_failed", "api_key_lookup_failed", "api_key_not_found",
 	"api_key_revoke_failed", "api_key_revoked", "api_key_rotation_failed",
 	"balance_alerts_unavailable", "alert_test_rate_limited", "invalid_webhook_url", "invalid_threshold", "webhook_not_configured",
+	"stripe_unavailable", "stripe_upstream_error", "invalid_amount", "invalid_auto_recharge", "invalid_livemode", "customer_mismatch", "no_payment_method", "stripe_account_frozen",
 	"api_keys_unavailable", "invalid_budget", "key_budget_locked", "key_budget_rotation_blocked", "key_budgets_unavailable",
 	"capacity_signal_load_failed", "capacity_signal_store_failed", "capacity_signup_closed",
 	"capacity_tier_load_failed", "comment_too_long", "concurrency_reservation_failed",

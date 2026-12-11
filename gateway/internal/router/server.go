@@ -2533,6 +2533,8 @@ var gatewayRetryableByCode = map[string]bool{
 	// SPEC-052-R007 balance alerts: coordinator briefly unavailable, or
 	// the once-a-minute test send.
 	"balance_alerts_unavailable": true,
+	"stripe_unavailable":         true,
+	"stripe_upstream_error":      true,
 	"alert_test_rate_limited":    true,
 	"no_provider_available":      true,
 	"provider_error":             true,
@@ -2783,6 +2785,12 @@ var gatewayPermanentCodes = map[string]bool{
 	"invalid_webhook_url":                   true,
 	"invalid_threshold":                     true,
 	"webhook_not_configured":                true,
+	"invalid_amount":                        true,
+	"invalid_auto_recharge":                 true,
+	"invalid_livemode":                      true,
+	"customer_mismatch":                     true,
+	"no_payment_method":                     true,
+	"stripe_account_frozen":                 true,
 	"allowance_exhausted":                   true,
 	"routed_backend_error":                  true,
 	"unsupported_media":                     true,

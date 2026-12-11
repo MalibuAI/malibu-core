@@ -26,7 +26,7 @@
       "prompt_rate_per_mtok": 13500
     }
   },
-  "generated_at": "2026-12-08T00:00:00Z",
+  "generated_at": "2026-12-11T12:04:06Z",
   "global_multiplier_ppm": 1000000,
   "policy_version": "autotune-policy-v1",
   "provider_share_bps": 9000,
@@ -67,9 +67,9 @@
       "prompt_rate_per_mtok": 290000
     },
     "deepseek/deepseek-v4.1-flash": {
-      "completion_rate_per_mtok": 120000,
-      "prompt_cache_hit_rate_per_mtok": 4000,
-      "prompt_rate_per_mtok": 20000
+      "completion_rate_per_mtok": 175000,
+      "prompt_cache_hit_rate_per_mtok": 6000,
+      "prompt_rate_per_mtok": 42000
     },
     "deepseek/deepseek-v4.1-flash-uncensored": {
       "completion_rate_per_mtok": 480000,
@@ -267,9 +267,9 @@
       "prompt_rate_per_mtok": 96000
     },
     "zai-org/glm-5.3-uncensored": {
-      "completion_rate_per_mtok": 1600000,
-      "prompt_cache_hit_rate_per_mtok": 100000,
-      "prompt_rate_per_mtok": 400000
+      "completion_rate_per_mtok": 3150000,
+      "prompt_cache_hit_rate_per_mtok": 190000,
+      "prompt_rate_per_mtok": 1250000
     }
   },
   "schema_version": "macprovider.rate-card-source.v1",

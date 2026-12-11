@@ -18,7 +18,7 @@ import (
 
 func TestFeedConformsToBuyerLoadAutotuneFeeds(t *testing.T) {
 	t.Parallel()
-	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	now := time.Now().UTC().Truncate(time.Second)
 	models := map[string]demand.ModelSpec{
 		"zai-org/glm-5.3-flash": {
 			Recommendable:      true,

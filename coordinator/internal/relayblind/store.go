@@ -957,7 +957,7 @@ func reservationPrivacyFlag(class string) int {
 
 func acceptedBoundRejection(privacy bool, code string) bool {
 	switch code {
-	case "relay_blind_ciphertext_invalid", "relay_blind_decrypt_failed", "unsupported_sampling_penalty":
+	case "relay_blind_ciphertext_invalid", "relay_blind_decrypt_failed", "unsupported_sampling_penalty", "unsupported_sampling_parameter":
 		return true
 	case "privacy_class_posture_stale", "privacy_class_downgrade_rejected":
 		return privacy

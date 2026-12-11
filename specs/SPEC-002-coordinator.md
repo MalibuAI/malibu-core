@@ -1,6 +1,8 @@
 # SPEC-002 — Phase 4 Coordinator: Mac Provider Request Router
 
-**Version:** 1.6.47 (2026-12-05, established provider tokens get a pre-login overflow pool)
+**Version:** 1.6.48 (2026-12-11, unapplied sampling controls are rejected before dispatch)
+
+**Change log v1.6.48 (2026-12-11):** The request table adds `logit_bias`, `top_logprobs` and `min_p`. The coordinator validates their shape before routing and routes a non-neutral value only to providers whose `probed_capabilities` include the field; when a provider serves the model but none qualifies it returns HTTP 400 `unsupported_sampling_parameter` with `param`. It accepts the same code as provider relay-blind rejection evidence, surfaced as non-retryable HTTP 400 (SPEC-006 v0.9.106 §5.4, SPEC-041).
 
 **Change log v1.6.47 (2026-12-05):** R-7.9.6a. When the shared pre-login pool
 (`ws.max_unauthenticated_conn`) is full, an upgrade carrying an established
@@ -3540,6 +3542,9 @@ inline so this spec is self-contained for build session use; if SPEC-001
 | `stop` | string or array | null | Max 4 stop sequences. |
 | `presence_penalty` | float | 0.0 | MUST be omitted or `0.0`. Valid non-zero values within the legacy `-2.0` to `2.0` range are rejected with HTTP 400 `unsupported_sampling_penalty` and `param: "presence_penalty"` until the native MLX runtime applies the penalty in every serving path; malformed or out-of-range values remain `invalid_request`. Plaintext requests are rejected before provider dispatch. Relay-blind encrypted envelopes are rejected by provider validation before generation or billing and surfaced by the coordinator as non-retryable HTTP 400. |
 | `frequency_penalty` | float | 0.0 | MUST be omitted or `0.0`. Valid non-zero values within the legacy `-2.0` to `2.0` range are rejected with HTTP 400 `unsupported_sampling_penalty` and `param: "frequency_penalty"` until the native MLX runtime applies the penalty in every serving path; malformed or out-of-range values remain `invalid_request`. Plaintext requests are rejected before provider dispatch. Relay-blind encrypted envelopes are rejected by provider validation before generation or billing and surfaced by the coordinator as non-retryable HTTP 400. |
+| `logit_bias` | object | absent | Neutral when absent, `null` or `{}`; otherwise MUST be an object of numbers (`invalid_request`). Applied only by runtimes that report `logit_bias` in `probed_capabilities`; see SPEC-006 §5.4. |
+| `top_logprobs` | integer | absent | Neutral when absent, `null` or `0`; otherwise an integer up to 20 (`invalid_request`). Applied only by runtimes that report `top_logprobs`; see SPEC-006 §5.4. |
+| `min_p` | float | absent | Neutral when absent, `null` or `0`; otherwise a number up to 1 (`invalid_request`). Applied only by runtimes that report `min_p`; see SPEC-006 §5.4. |
 | `seed` | int | null | Passed through to provider. |
 | `user` | string | null | Logged at DEBUG only. |
 | `response_format` | object | `{type:"text"}` | `type` ∈ {`"text"`, `"json_object"`}. Other values rejected 400. `content_filter` is Tier 2-reserved; v1 rejects 400. |

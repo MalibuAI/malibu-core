@@ -12,6 +12,12 @@ const (
 	ProbedParamJSONSchema = "json_schema"
 	ProbedParamLogprobs   = "logprobs"
 	ProbedParamReasoning  = "reasoning"
+	// Sampling controls a runtime applies (SPEC-006 §5.4). Native MLX
+	// providers never report them, so requests that set them route only to
+	// runtimes that do (or to providers that predate capability reporting).
+	ProbedParamLogitBias   = "logit_bias"
+	ProbedParamTopLogprobs = "top_logprobs"
+	ProbedParamMinP        = "min_p"
 )
 
 // ProbedCapability records the parameter capabilities a provider verified via
@@ -26,7 +32,8 @@ type ProbedCapability struct {
 // IsValidProbedParam reports whether param is a canonical probed capability name.
 func IsValidProbedParam(param string) bool {
 	switch strings.ToLower(strings.TrimSpace(param)) {
-	case ProbedParamTools, ProbedParamJSONObject, ProbedParamJSONSchema, ProbedParamLogprobs, ProbedParamReasoning:
+	case ProbedParamTools, ProbedParamJSONObject, ProbedParamJSONSchema, ProbedParamLogprobs, ProbedParamReasoning,
+		ProbedParamLogitBias, ProbedParamTopLogprobs, ProbedParamMinP:
 		return true
 	default:
 		return false
@@ -98,7 +105,9 @@ func (p *Provider) SupportsProbedParam(modelID, param string) bool {
 		return true
 	}
 	if !p.ProbedCapabilitiesReported && len(p.ProbedCapabilities) == 0 {
-		return true
+		// top_logprobs needs logprobs relayed back to the buyer, which no
+		// unreported runtime path does, so it never takes the legacy pass.
+		return targetParam != ProbedParamTopLogprobs
 	}
 	targetModel := strings.TrimSpace(modelID)
 	if targetModel == "" {

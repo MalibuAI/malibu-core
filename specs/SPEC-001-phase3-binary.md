@@ -1,6 +1,8 @@
 # SPEC-001 — Phase 3 Binary: Mac Provider Inference CLI
 
-**Version:** 1.9.68 (2026-12-06, a turn whose tool calls were all dropped ends in tool_calls_dropped)
+**Version:** 1.9.69 (2026-12-11, unapplied sampling controls are rejected)
+
+**Change log v1.9.69 (2026-12-11):** The request table adds `logit_bias`, `top_logprobs` and `min_p` (SPEC-006 v0.9.106 §5.4). A runtime reports each in `probed_capabilities` only if it applies it; the native MLX runtime applies none of them, and does not return logprobs, so it MUST NOT report `logit_bias`, `top_logprobs`, `min_p` or `logprobs`. It MUST reject a non-neutral value before generation or billing with HTTP 400 `unsupported_sampling_parameter` on every dispatch path, including after relay-blind decryption and in shard groups.
 
 **Change log v1.9.68 (2026-12-06, Related: #2675):** FR-27 and §6.5: a new
 `inference_response_end` status, `tool_calls_dropped` (`retryable:false`),
@@ -3028,6 +3030,9 @@ Example legacy response (with `\/`), which consumers MUST still tolerate:
 | `stop` | string or array | null | Max 4 stop sequences. |
 | `presence_penalty` | float | 0.0 | MUST be omitted or `0.0`. Valid non-zero values within the legacy `-2.0` to `2.0` range are rejected with HTTP 400 `unsupported_sampling_penalty` and `param: "presence_penalty"` until the native MLX runtime applies the penalty in every serving path; malformed or out-of-range values remain `invalid_request`. Relay-blind providers reject the same non-zero plaintext after decrypting the envelope but before generation or billing. |
 | `frequency_penalty` | float | 0.0 | MUST be omitted or `0.0`. Valid non-zero values within the legacy `-2.0` to `2.0` range are rejected with HTTP 400 `unsupported_sampling_penalty` and `param: "frequency_penalty"` until the native MLX runtime applies the penalty in every serving path; malformed or out-of-range values remain `invalid_request`. Relay-blind providers reject the same non-zero plaintext after decrypting the envelope but before generation or billing. |
+| `logit_bias` | object | absent | Neutral when absent, `null` or `{}`; otherwise MUST be an object of numbers (`invalid_request`). Applied only by runtimes that report `logit_bias` in `probed_capabilities`; see SPEC-006 §5.4. |
+| `top_logprobs` | integer | absent | Neutral when absent, `null` or `0`; otherwise an integer up to 20 (`invalid_request`). Applied only by runtimes that report `top_logprobs`; see SPEC-006 §5.4. |
+| `min_p` | float | absent | Neutral when absent, `null` or `0`; otherwise a number up to 1 (`invalid_request`). Applied only by runtimes that report `min_p`; see SPEC-006 §5.4. |
 | `seed` | int | null | Passed to MLX for deterministic decoding if supported. |
 | `user` | string | null | Logged at DEBUG level for diagnostics only. |
 | `response_format` | object | `{type:"text"}` | `type` is `"text"` or `"json_object"`. `"json_object"` engages MLX structured-decoding hint if available. Any other value rejected with 400. |
@@ -3035,7 +3040,9 @@ Example legacy response (with `\/`), which consumers MUST still tolerate:
 | `tool_choice` | string or object | null | Parsed, not acted upon in Tier 1. |
 
 Unknown top-level fields are silently ignored (forward-compatible) and
-logged at DEBUG level.
+logged at DEBUG level. Fields listed in the table above are not unknown: a
+provider MUST NOT silently ignore a non-neutral sampling control it does not
+apply.
 
 The `model` field in `/v1/chat/completions` requests and the `id`
 field returned by `/v1/models` are compared case-insensitively in

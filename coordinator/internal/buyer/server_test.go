@@ -4572,6 +4572,59 @@ func TestChatCompletionsRejectsNonDefaultSamplingPenalties(t *testing.T) {
 	}
 }
 
+func TestChatCompletionsRejectsMalformedSamplingControls(t *testing.T) {
+	tests := []struct {
+		name, field, value string
+	}{
+		{name: "min_p string", field: "min_p", value: `"0.05"`},
+		{name: "min_p above one", field: "min_p", value: "1.5"},
+		{name: "top_logprobs fractional", field: "top_logprobs", value: "1.5"},
+		{name: "top_logprobs negative", field: "top_logprobs", value: "-1"},
+		{name: "logit_bias array", field: "logit_bias", value: `[1]`},
+		{name: "logit_bias string value", field: "logit_bias", value: `{"1":"x"}`},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			registry := pool.NewRegistry([]config.ProviderConfig{{ProviderID: "p1", EndpointURL: "https://provider.example"}})
+			registerWithEndpoint(registry, "p1", "s1", "model-a", pool.StateReady, 20000, 1, "https://provider.example", 30)
+			server := buyer.NewServer(registry, zerolog.Nop(), time.Unix(1716768000, 0))
+
+			body := []byte(`{"model":"model-a","messages":[{"role":"user","content":"hello"}],"` + tc.field + `":` + tc.value + `}`)
+			rr := postChat(t, server, body, nil)
+
+			if rr.Code != http.StatusBadRequest {
+				t.Fatalf("status=%d body=%s", rr.Code, rr.Body.String())
+			}
+			assertErrorEnvelopeWithParam(t, rr, "invalid_request", "invalid_request_error", tc.field)
+		})
+	}
+}
+
+func TestChatCompletionsAcceptsNeutralSamplingControls(t *testing.T) {
+	for _, extra := range []string{
+		`"logit_bias":{}`, `"logit_bias":null`, `"top_logprobs":0`, `"top_logprobs":null`, `"min_p":0`, `"min_p":null`,
+	} {
+		t.Run(extra, func(t *testing.T) {
+			var received bool
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				received = true
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"id":"x","object":"chat.completion","model":"model-a","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`))
+			}))
+			defer upstream.Close()
+			registry := pool.NewRegistry([]config.ProviderConfig{{ProviderID: "p1", EndpointURL: upstream.URL}})
+			registerWithEndpoint(registry, "p1", "s1", "model-a", pool.StateReady, 20000, 1, upstream.URL, 30)
+			server := buyer.NewServer(registry, zerolog.Nop(), time.Unix(1716768000, 0))
+
+			body := []byte(`{"model":"model-a","messages":[{"role":"user","content":"hello"}],` + extra + `}`)
+			rr := postChat(t, server, body, nil)
+			if rr.Code == http.StatusBadRequest || !received {
+				t.Fatalf("neutral %s rejected: status=%d received=%v body=%s", extra, rr.Code, received, rr.Body.String())
+			}
+		})
+	}
+}
+
 func TestConcreteModelIDDispatchesUnchanged(t *testing.T) {
 	const concreteModel = "mlx-community/Qwen2.5-7B-Instruct-4bit"
 	requestBody := []byte("{\n  \"model\":\"" + concreteModel + "\",\n  \"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],\n  \"max_tokens\":8,\n  \"metadata\":{\"trace\":\"identity\"}\n}")

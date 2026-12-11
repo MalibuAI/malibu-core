@@ -7718,7 +7718,40 @@ func validateOptionalFields(raw map[string]json.RawMessage, stream bool) (int, s
 			return http.StatusBadRequest, "invalid_request", "n must be 1", ""
 		}
 	}
+	if status, code, msg, param := validateSamplingControlTypes(raw); status != 0 {
+		return status, code, msg, param
+	}
 	return 0, "", "", ""
+}
+
+// validateSamplingControlTypes checks the shape of sampling controls that only
+// some runtimes apply (SPEC-006 §5.4). Malformed values are invalid_request
+// here; well-formed non-neutral values route only to providers reporting the
+// matching capability (requiredProbedParams).
+func validateSamplingControlTypes(raw map[string]json.RawMessage) (int, string, string, string) {
+	if v, ok := raw["logit_bias"]; ok && !isJSONNull(v) {
+		var bias map[string]float64
+		if err := json.Unmarshal(v, &bias); err != nil {
+			return http.StatusBadRequest, "invalid_request", "logit_bias must be an object of numbers", "logit_bias"
+		}
+	}
+	if v, ok := raw["top_logprobs"]; ok && !isJSONNull(v) {
+		var n int
+		if err := json.Unmarshal(v, &n); err != nil || n < 0 || n > 20 {
+			return http.StatusBadRequest, "invalid_request", "top_logprobs must be an integer from 0 to 20", "top_logprobs"
+		}
+	}
+	if v, ok := raw["min_p"]; ok && !isJSONNull(v) {
+		var f float64
+		if err := json.Unmarshal(v, &f); err != nil || f < 0 || f > 1 {
+			return http.StatusBadRequest, "invalid_request", "min_p must be a number from 0 to 1", "min_p"
+		}
+	}
+	return 0, "", "", ""
+}
+
+func isJSONNull(v json.RawMessage) bool {
+	return string(bytes.TrimSpace(v)) == "null"
 }
 
 // validateResponseFormatSchema returns the request-validation verdict and, for
@@ -8538,6 +8571,8 @@ type routeError struct {
 	// entryNotLoaded marks a warm-set entry's preflight model_not_loaded
 	// answer (SPEC-002-R011): the entry is closed and selection moves on.
 	entryNotLoaded bool
+	// param names the rejected request field, when there is one.
+	param string
 }
 
 func byomNonSettlementRouteError(model string) *routeError {
@@ -8922,7 +8957,7 @@ func (s *Server) selectProviderExcluding(ctx context.Context, requestID string, 
 					return provider, routeErr
 				}
 				if reqParams := requiredProbedParams(req); len(reqParams) > 0 && !provider.SupportsAllProbedParams(provider.ModelID, reqParams) {
-					return pool.Provider{}, unsupportedProbedCapabilityRouteError()
+					return pool.Provider{}, unsupportedProbedCapabilityRouteError(req)
 				}
 				if !s.checkQuota(provider) {
 					return pool.Provider{}, &routeError{status: http.StatusTooManyRequests, code: "provisional_quota_exceeded", message: "Pinned metered provider is over request quota"}
@@ -8977,7 +9012,7 @@ func (s *Server) selectProviderExcluding(ctx context.Context, requestID string, 
 					return provider, routeErr
 				}
 				if reqParams := requiredProbedParams(req); len(reqParams) > 0 && !provider.SupportsAllProbedParams(provider.ModelID, reqParams) {
-					return pool.Provider{}, unsupportedProbedCapabilityRouteError()
+					return pool.Provider{}, unsupportedProbedCapabilityRouteError(req)
 				}
 				if !s.checkQuota(provider) {
 					return pool.Provider{}, &routeError{status: http.StatusTooManyRequests, code: "provisional_quota_exceeded", message: "Pinned metered provider is over request quota"}
@@ -9049,7 +9084,7 @@ func (s *Server) selectProviderExcluding(ctx context.Context, requestID string, 
 	if compatible, rejected := filterProbedCapabilityCandidatesForModel(providers, req, func(p pool.Provider) bool {
 		return s.providerMatchesRequest(p, req.Model, class)
 	}); rejected {
-		return pool.Provider{}, unsupportedProbedCapabilityRouteError()
+		return pool.Provider{}, unsupportedProbedCapabilityRouteError(req)
 	} else {
 		providers = compatible
 	}
@@ -12949,7 +12984,11 @@ func writeRouteError(w http.ResponseWriter, err *routeError) {
 		w.Header().Set(routeSnapshotPressureHeader, "1")
 	}
 	if err.typ != "" {
-		writeErrorTyped(w, err.status, err.typ, err.code, err.message)
+		writeErrorTypedParam(w, err.status, err.typ, err.code, err.message, err.param)
+		return
+	}
+	if err.param != "" {
+		writeErrorWithParam(w, err.status, err.code, err.message, err.param)
 		return
 	}
 	writeError(w, err.status, err.code, err.message)

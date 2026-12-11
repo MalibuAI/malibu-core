@@ -1,8 +1,8 @@
 {
   "id": "trust-pools",
   "name": "Trust Pool Lifecycle & Emergency Root-Compromise Freeze",
-  "spec_version": "1.0.1",
-  "description": "Models trust pool lifecycle transitions (created -> active -> paused/draining -> retired), emergency root-compromise freeze, and terminal retirement irreversibility.",
+  "spec_version": "1.0.2",
+  "description": "Models trust pool lifecycle transitions (created -> active -> paused/draining -> retired), emergency root-compromise freeze, and terminal retirement irreversibility. Relay-blind pre-generation sampling rejection (unsupported_sampling_parameter) leaves pool lifecycle and freeze invariants unchanged.",
   "db_state_mapping": {
     "lifecycle": "trustpool.sqlite:trustpool_events reconstructed lifecycle (none | created | active | paused | draining | retired)",
     "frozen": "trustpool_events EventRootCompromiseFrozen active flag",

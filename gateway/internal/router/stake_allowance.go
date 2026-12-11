@@ -203,14 +203,9 @@ func (s *Server) noteAllowanceResponse(r *http.Request, subject *usageSubject, r
 	if subject.AllowanceRequired && funding != allowanceFundingAllowance {
 		s.noteAllowanceDay(subject.AccountID, day, false)
 		if resp.StatusCode/100 == 2 {
-			// Only reached when subject.AllowanceRequired is true (free daily
-			// quota was already exhausted and the gateway sent an allowance-only
-			// request) AND the coordinator did not mark allowance funding.
-			// Clear the optimistic prepaid marker and let a bounded balance
-			// probe confirm whether spendable credit remains before changing
-			// instant_funded.
+			// Served unfunded: this coordinator knows no SPEC-052 balance.
 			s.noteAllowanceDay(subject.AccountID, prepaidMarker, false)
-			s.maybeProbeAccountFundingAsync(subject.AccountID)
+			s.noteAccountFunding(subject.AccountID, false)
 		} else if resp.StatusCode == http.StatusPaymentRequired && subject.AccountID != "" {
 			// A 402 can mean "too little for this request" with credit left,
 			// so let a balance read decide whether the account is still funded.
@@ -227,13 +222,6 @@ func (s *Server) noteAllowanceResponse(r *http.Request, subject *usageSubject, r
 		return
 	}
 	subject.AllowanceFunded = true
-	// If the coordinator just funded this request from balance/allowance and
-	// the account is not yet marked spendable-funded locally, trigger a
-	// bounded background balance check so pre-existing paid accounts lift
-	// automatically without requiring a manual /v1/balance call.
-	if !s.hasSpendableFunding(subject.AccountID) {
-		s.maybeProbeAccountFundingAsync(subject.AccountID)
-	}
 	// The mark is retried because recovery paths that settle without this
 	// request's context (relay-blind finality and status reconciliation)
 	// read the funding from the reservation row.

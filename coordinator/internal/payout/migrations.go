@@ -332,6 +332,12 @@ func AssertSameDB(ctx context.Context, db *sql.DB) error {
 		if err := rows.Scan(&seq, &name, &file); err != nil {
 			return fmt.Errorf("payout.AssertSameDB: scan database_list: %w", err)
 		}
+		// SQLite materializes a built-in "temp" schema (with an empty file
+		// path) on a connection after temporary objects or table-rebuild
+		// migrations; it is not an ATTACHed database.
+		if name == "temp" && file == "" {
+			continue
+		}
 		databases++
 		if name == "main" {
 			mainFile = file

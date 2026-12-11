@@ -670,6 +670,17 @@ embeds modernc SQLite 3.53.2, and the system 3.45.1 CLI rounds `julianday()` of
 sub-millisecond timestamps differently, so its `integrity_check` falsely
 reported `idx_srao_drained_retention` rows missing and forced a rollback.
 
+**Dead-man restore after commit.** Once success is persisted nothing rolls
+back. If the dead-man API cannot be reached to restore the heartbeat then, the
+updater raises the `malibu-station-updater-deadman` alert, writes
+`deadman-restore-pending` in its state directory, and finishes the commit
+(buyer hold released, journal cleared). Every later updater run (`--reconcile`,
+the daily timer, and the boot reconcile unit, which the marker also starts)
+retries the restore and removes the marker once it succeeds; until then
+external dead-man alerting stays paused. If the local alert cannot be queued
+either, the run exits non-zero after the commit so the unit's own failure
+alert fires. Delete the marker before pausing the dead-man deliberately.
+
 **Check after commit.** The copy is checked with `PRAGMA quick_check` (not
 `integrity_check`), opened `mode=ro&immutable=1` so no `-wal`/`-shm` files are
 created beside it. The check runs after the release has passed every serving
@@ -751,6 +762,24 @@ configuration, and state, and leaves the live databases untouched
 recorded in `current-release.json` at commit, but only when the release carries
 a fingerprint and every digest was readable. Releases published before this
 field existed, and the first rollout onto it, therefore always copy.
+
+**Blue/green: skip when the change is proven backward compatible.** In the
+blue/green layout (and for the one-time cutover) condition 3 also holds when
+the installed release's fingerprint is listed in the candidate's signed
+`database_schema_compatible_from` (computed by
+`scripts/station-schema-compat.py` in the release workflow, signed only
+for releases at or above the workflow input `schema_compat_attested_from`) and
+either the rollout is the one-time cutover or
+`PEARL_UPDATER_COMPATIBLE_SCHEMA_ZERO_DOWNTIME=1` (off by default; the
+compatibility script is a reviewer aid, so the skip rests on the
+attestation and the runtime check). The updater then
+records the live schema structure in the transaction
+(`database-structures.json`), checks the migrated databases against it after
+each component starts, and on rollback keeps the migrated databases and
+records their digests as the restored release's evidence
+(`database_schema_extended_by`, kept until that candidate, a release whose signed list includes its fingerprint, or a full-path release with a restorable rollback point commits; any release other than the first two takes a rollback point meanwhile). The full transactional path never uses the
+list to skip a rollback point (its commit only reads it to clear that record). See `ops/runbooks/pearl-gateway-bluegreen.md` (Backward-compatible
+schema changes).
 
 **Retention.** After every successful commit, the updater keeps the
 `databases/` payloads (`N.sqlite` and any `-wal`/`-shm`) of the newest

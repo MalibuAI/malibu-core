@@ -22,6 +22,13 @@ if [ "$(id -u)" -ne 0 ] && [ "$TESTING" != "1" ]; then
 fi
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Before any change: the blue/green templates come from the same checkout.
+for repo_file in "$HERE/../../gateway/dist/macprovider-gateway@.service" "$HERE/../../gateway/dist/nginx-gateway-bluegreen.conf"; do
+  if [ ! -f "$repo_file" ]; then
+    echo "run the installer from a full malibu-core checkout; missing $repo_file" >&2
+    exit 1
+  fi
+done
 
 if [ "$TESTING" != "1" ]; then
   for required_command in python3 openssl sqlite3 ssh systemctl setpriv unshare chroot getent groupadd useradd; do
@@ -67,6 +74,10 @@ install -o "$INSTALL_OWNER" -g "$INSTALL_ROOT_GROUP" -m 0755 "$HERE/macprovider-
 install -o "$INSTALL_OWNER" -g "$INSTALL_ROOT_GROUP" -m 0755 "$HERE/malibu-station-update-gate" "$INSTALL_PREFIX/usr/local/sbin/malibu-station-update-gate"
 install -o "$INSTALL_OWNER" -g "$INSTALL_ROOT_GROUP" -m 0755 "$HERE/malibu-station-updater-alert" "$INSTALL_PREFIX/usr/local/sbin/malibu-station-updater-alert"
 install -o "$INSTALL_OWNER" -g "$INSTALL_ROOT_GROUP" -m 0644 "$HERE/release-signing-public.pem" "$INSTALL_PREFIX/usr/local/share/malibu-station/release-signing-public.pem"
+# The blue/green cutover installs these from the reviewed repository, never
+# from a release download (malibu-station-update --cutover-bluegreen).
+install -o "$INSTALL_OWNER" -g "$INSTALL_ROOT_GROUP" -m 0644 "$HERE/../../gateway/dist/macprovider-gateway@.service" "$INSTALL_PREFIX/usr/local/share/malibu-station/macprovider-gateway@.service"
+install -o "$INSTALL_OWNER" -g "$INSTALL_ROOT_GROUP" -m 0644 "$HERE/../../gateway/dist/nginx-gateway-bluegreen.conf" "$INSTALL_PREFIX/usr/local/share/malibu-station/nginx-gateway-bluegreen.conf"
 # #1688: ship exactly the catalog verifier bundle deploy-station-vps.sh ships.
 bundle_seen=" "
 while IFS= read -r bundle_path || [ -n "$bundle_path" ]; do

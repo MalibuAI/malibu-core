@@ -56,7 +56,8 @@ if [[ -n "$source_commit" ]]; then
     awk -v own="refs/tags/$tag" '$2 ~ /^refs\/tags\/v[0-9]+\.[0-9]+\.[0-9]+(\^\{\})?$/ && $2 != own && $2 != own "^{}" { print $1 }')"
   commit="$expected_commit"
   backport_commits=()
-  until grep -qxF "$commit" <<<"$release_tag_commits"; do
+  until grep -qxF "$commit" <<<"$release_tag_commits" &&
+    git merge-base --is-ancestor "$commit" refs/remotes/origin/main; do
     [[ "${#backport_commits[@]}" -lt 20 ]] || die "backport source is not within 20 commits of a release tag"
     parents="$(git rev-list --parents -n 1 "$commit" | awk '{ print NF - 1 }')"
     [[ "$parents" == 1 ]] || die "backport commit $commit is not a single-parent commit"
@@ -66,8 +67,6 @@ if [[ -n "$source_commit" ]]; then
   base_commit="$commit"
   backported="${#backport_commits[@]}"
   [[ "$backported" -gt 0 ]] || die "backport source is itself a release tag commit"
-  git merge-base --is-ancestor "$base_commit" refs/remotes/origin/main ||
-    die "backport base release tag commit $base_commit is not on origin/main"
   main_patch_ids="$(git log -p "$base_commit..refs/remotes/origin/main" | git patch-id --stable | awk '{ print $1 }')"
   for backport_commit in "${backport_commits[@]}"; do
     patch_id="$(git show --format= "$backport_commit" | git patch-id --stable | awk '{ print $1 }')"

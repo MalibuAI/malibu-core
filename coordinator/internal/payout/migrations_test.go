@@ -2,6 +2,7 @@ package payout
 
 import (
 	"context"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -66,6 +67,30 @@ func TestMigrate_Idempotent(t *testing.T) {
 	}
 	if err := AssertTriggersPresent(context.Background(), db); err != nil {
 		t.Fatalf("AssertTriggersPresent: %v", err)
+	}
+}
+
+func TestAssertSameDB_IgnoresBuiltInTempSchemaAndRejectsAttachedDB(t *testing.T) {
+	db := openTestDB(t)
+	ctx := context.Background()
+
+	// Materialize SQLite's built-in temp schema on the single connection,
+	// matching what happens after table-rebuild migrations.
+	if _, err := db.ExecContext(ctx, `CREATE TEMP TABLE _assert_same_db_probe (id INTEGER)`); err != nil {
+		t.Fatalf("create temp table: %v", err)
+	}
+	if err := AssertSameDB(ctx, db); err != nil {
+		t.Fatalf("AssertSameDB must ignore built-in temp schema, got: %v", err)
+	}
+
+	// A real ATTACHed database must still be rejected per SPEC-016 §3.1.
+	attachedPath := filepath.Join(t.TempDir(), "attached.db")
+	if _, err := db.ExecContext(ctx, `ATTACH DATABASE ? AS extra`, attachedPath); err != nil {
+		t.Fatalf("attach extra db: %v", err)
+	}
+	err := AssertSameDB(ctx, db)
+	if err == nil || !strings.Contains(err.Error(), "ATTACHed DBs are rejected") {
+		t.Fatalf("AssertSameDB must reject ATTACHed DB, got: %v", err)
 	}
 }
 

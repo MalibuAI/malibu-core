@@ -264,6 +264,11 @@ jobs:
           PYTHONDONTWRITEBYTECODE=1 python3 ops/station-updater/test_station_updater.py
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest -v scripts.tests.test_station_component_reuse
 
+      # The catalog-content release lane runs on the station updater's lock
+      # set, guard and canary proof, so its hermetic tests ride this job.
+      - name: Catalog content lane script tests
+        run: make test-catalog-lane
+
   golden-paths:
     name: golden-paths (ADR lint + formal specs + drift lock + E2E/fuzz)
     runs-on: ubuntu-latest

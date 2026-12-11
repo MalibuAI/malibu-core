@@ -20,7 +20,7 @@ It uses three modes of the gateway binary:
 |---|---|---|
 | `gateway -journal-status <dir>` | operator, next to production | Read-only. Prints the settlement-journal counts. Exit 0 only when nothing is unsealed, quarantined, unreadable or torn; otherwise 3. |
 | `gateway -export-db <src.db> -export-out <file> [-export-tmp <dir>]` | operator, next to production | Takes a consistent online snapshot of `<src.db>` (never writes its pages), encrypts it under a fresh random key, writes `<file>`, and prints `DB_IMPORT_KEY` and `DB_IMPORT_SHA256`. |
-| `gateway -config <gateway.yaml> -import-db` | CVM, one-shot, before the gateway, on every boot | Imports when configured and the volume is empty. With the values blank it exits 0 and only clears its own leftover temp files; with the values set over an existing database it exits 0 only if that database carries this import's record, and refuses otherwise. |
+| `gateway -config <gateway.yaml> -import-db` | CVM, one-shot, before the gateway, on every boot | Imports when configured and the volume is empty. With the values blank it exits 0 and only clears its own leftover files (temp files, marker, an old boot proof); with the values set over an existing database it exits 0 only if that database carries this import's record, and refuses otherwise. |
 
 `docker-compose.staging.yaml` runs `-import-db` as the one-shot service
 `db-import` on every boot, on the same pinned gateway image. It gets no
@@ -214,7 +214,8 @@ same lockdown pass. "Already imported" is decided from that row only, so it
 cannot outlive or be separated from the database it describes. The
 `.db-import.json` file next to the database is an informational copy that
 nothing decides from. Whenever `gateway.db` is absent, the step removes its
-own temp files and that marker first, whatever the env says.
+own temp files, that marker and any per-boot proof left by an older build
+first, whatever the env says.
 
 ## Later boots
 

@@ -191,7 +191,7 @@ one-shot (`restart: "no"`) before the gateway on every boot; the runbook is
   database (DB-IMPORT.md). The staging lockdown does not depend on it.
 
 A normal deploy leaves the three import values empty: the step then imports
-nothing and exits 0; it only clears its own leftover temp files.
+nothing and exits 0; it only clears its own leftover files (temp files, marker, an old boot proof).
 
 ## Required environment (names only)
 

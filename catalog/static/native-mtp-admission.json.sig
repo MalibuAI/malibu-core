@@ -1,1 +1,1 @@
-{"key_id":"streamvc-autotune-static-v4","alg":"ed25519","signature":"TK92gMiaNfeHsETSPrClXEXkcvDiZ1beDE/f+pdK5TfOFnEaqdHXAsw5dZvLDDlHwDa174X7U6SpA8AXTCmrDA=="}
+{"key_id":"streamvc-autotune-static-v4","alg":"ed25519","signature":"/8THHbiCxYhTQZBcYgbS3O9ok4WAUsy32n3bK0ezrKQaaK5KGAqHbRzfAjEYOTPoVJb1CfxE6ExrlGjEYoYxBA=="}

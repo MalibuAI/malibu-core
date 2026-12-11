@@ -1,6 +1,6 @@
 {
-  "autotune_candidates_sha256": "4ef42d6645740e056acdb4ae9974811c24efc2e01c1ace05b71d0e84c1f64f36",
-  "generated_at": "2026-12-08T00:00:00Z",
+  "autotune_candidates_sha256": "3ded3fafa9935885ec4376d6084c7f17862a1e26a4698a4dd7d0122f4f79160a",
+  "generated_at": "2026-12-11T12:04:06Z",
   "models": [
     {
       "catalog_key": "deepseek/deepseek-v4-flash-abliterated",
@@ -249,6 +249,6 @@
     }
   ],
   "policy_version": "autotune-policy-v1",
-  "release_id": "published-2026-12-08-nvidia-uncensored-gguf-v310",
+  "release_id": "published-2026-12-11-routed-reprice-v311",
   "schema_version": "macprovider.tier2-identity-binding.v1"
 }

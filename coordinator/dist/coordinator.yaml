@@ -534,10 +534,10 @@ rewards:
       prompt_credits_per_mtok: 120000        # $0.12/M
       prompt_cache_hit_credits_per_mtok: 30000 # $0.03/M prefix-cache hit
       completion_credits_per_mtok: 720000    # $0.72/M
-    zai-org/glm-5.3-uncensored:            # #2688 router backend Phase A row
-      prompt_credits_per_mtok: 400000        # $0.40/M
-      prompt_cache_hit_credits_per_mtok: 100000 # $0.10/M prefix-cache hit
-      completion_credits_per_mtok: 1600000   # $1.60/M
+    zai-org/glm-5.3-uncensored:            # #2688 router backend Phase A row; v311 reprice 2026-12-11
+      prompt_credits_per_mtok: 1250000       # $1.25/M
+      prompt_cache_hit_credits_per_mtok: 190000 # $0.19/M prefix-cache hit
+      completion_credits_per_mtok: 3150000   # $3.15/M
     # #2688 router backend Phase B rows
     anthropic/claude-fable-5.2:            # #2688 router backend Phase B row
       prompt_credits_per_mtok: 4250000       # $4.25/M
@@ -555,10 +555,10 @@ rewards:
       prompt_credits_per_mtok: 290000        # $0.29/M
       prompt_cache_hit_credits_per_mtok: 10000  # $0.01/M prefix-cache hit
       completion_credits_per_mtok: 850000    # $0.85/M
-    deepseek/deepseek-v4.1-flash:          # #2688 router backend Phase B row
-      prompt_credits_per_mtok: 20000         # $0.02/M
-      prompt_cache_hit_credits_per_mtok: 4000   # $0.004/M prefix-cache hit
-      completion_credits_per_mtok: 120000    # $0.12/M
+    deepseek/deepseek-v4.1-flash:          # #2688 router backend Phase B row; v311 reprice 2026-12-11
+      prompt_credits_per_mtok: 42000         # $0.042/M
+      prompt_cache_hit_credits_per_mtok: 6000   # $0.006/M prefix-cache hit
+      completion_credits_per_mtok: 175000    # $0.175/M
     deepseek/deepseek-v4.1-flash-uncensored-tee: # #2688 router backend Phase B row
       prompt_credits_per_mtok: 290000        # $0.29/M
       prompt_cache_hit_credits_per_mtok: 29000  # $0.029/M prefix-cache hit

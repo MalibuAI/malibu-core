@@ -263,7 +263,7 @@ func TestUsageTimeseriesBeyondRecentLimitAndZeroTokenBursts(t *testing.T) {
 		t.Fatalf("7d timeseries len=%d, want 8 dense daily buckets: %+v", len(week.Timeseries), week.Timeseries)
 	}
 	// day -3 is index 4 (days: -7, -6, -5, -4, -3, -2, -1, 0)
-	if week.Timeseries[4].TotalTokens != 1600 || len(week.Timeseries[4].Models) != 1 || week.Timeseries[4].Models[0].Model != "zai-org/glm-5.3-flash" {
+	if week.Timeseries[4].TotalTokens != 1600 || len(week.Timeseries[4].Models) != 1 || week.Timeseries[4].Models[0].Model != "zai-org/glm-5.3-flash" || week.Timeseries[4].Models[0].TotalTokens != 1600 {
 		t.Fatalf("7d earlier bucket lost tokens/models: %+v", week.Timeseries[4])
 	}
 	if week.Timeseries[7].Requests != 25 || week.Timeseries[7].FailedRequests != 25 {

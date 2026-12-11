@@ -116,14 +116,15 @@ func validateVerifiedVideoInputMeter(m *routedVideoInputPayload) error {
 }
 
 // requestHasVideoInputParts reports whether rawBody contains any video_url or
-// input_video content part or key anywhere in the decoded JSON payload. It
-// always inspects decoded JSON (never relying on raw-byte substring matching)
-// so JSON Unicode escapes such as "video\u005furl" cannot bypass detection.
+// input_video content part or key inside top-level "messages" or "input".
+// It always decodes JSON (so Unicode escapes such as "video\u005furl" inside
+// messages/input cannot bypass detection) while leaving unrelated top-level
+// fields such as "tools" / "functions" parameter schemas untouched.
 func requestHasVideoInputParts(rawBody []byte) (bool, error) {
 	if len(bytes.TrimSpace(rawBody)) == 0 {
 		return false, nil
 	}
-	var root any
+	var root map[string]any
 	if err := json.Unmarshal(rawBody, &root); err != nil {
 		return false, fmt.Errorf("%w: invalid json", errInvalidVideoInputMetadata)
 	}
@@ -151,7 +152,13 @@ func requestHasVideoInputParts(rawBody []byte) (bool, error) {
 		}
 		return false
 	}
-	return walk(root), nil
+	if msgs, ok := root["messages"]; ok && walk(msgs) {
+		return true, nil
+	}
+	if inputs, ok := root["input"]; ok && walk(inputs) {
+		return true, nil
+	}
+	return false, nil
 }
 
 // isDeclaredFreeVideoSKU matches SPEC-005 §2.1a (D1a): only a -free wire id

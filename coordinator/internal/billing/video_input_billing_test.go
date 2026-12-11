@@ -415,8 +415,8 @@ func TestRoutedBillingVideoInputVisualTokensSeparateAndReapAndNonVideoReject(t *
 	}
 	durCharge, err := store.CloseRoutedHold(ctx, RoutedCloseInput{
 		HoldID:           durHold.HoldID,
-		PromptTokens:     1_000,
-		CompletionTokens: 100,
+		PromptTokens:     250,
+		CompletionTokens: 50,
 		VideoInput:       &VideoInputUsage{DurationSeconds: 10}, // frames omitted
 		SettleReason:     "completed",
 		Now:              now.Add(time.Second),
@@ -424,8 +424,10 @@ func TestRoutedBillingVideoInputVisualTokensSeparateAndReapAndNonVideoReject(t *
 	if err != nil {
 		t.Fatalf("CloseRoutedHold durHold: %v", err)
 	}
-	if durCharge.VideoBilledUnits != 20 || durCharge.VideoCredits != 2_400 || durCharge.GrossCredits <= 2_400 {
-		t.Fatalf("duration-only per_frame close must bill estimated frames: %+v", durCharge)
+	// Partial text: ceil(250*100k/1M + 50*200k/1M) = 25 + 10 = 35 credits.
+	// Video: 20 estimated frames * 120 = 2,400 credits. Gross = 2,435 < hold.BoundCredits (3,600).
+	if durCharge.VideoBilledUnits != 20 || durCharge.VideoCredits != 2_400 || durCharge.GrossCredits != 2_435 || durCharge.GrossCredits >= durHold.BoundCredits {
+		t.Fatalf("duration-only per_frame close with partial tokens mismatch: charge=%+v hold=%+v", durCharge, durHold)
 	}
 
 	refundHold, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
@@ -460,5 +462,84 @@ func TestRoutedBillingVideoInputVisualTokensSeparateAndReapAndNonVideoReject(t *
 	}
 	if refundCharge.VideoBilledUnits != 0 || refundCharge.VideoCredits != 0 || refundCharge.GrossCredits != 0 {
 		t.Fatalf("pre-dispatch error close must refund video hold in full: %+v", refundCharge)
+	}
+}
+
+func TestRoutedBillingVideoInputWholesaleOverride(t *testing.T) {
+	store := openTestBillingStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 11, 17, 0, 0, 0, time.UTC)
+
+	store.SetVideoInputRateCard(config.VideoInputRateCard{
+		"deepseek/deepseek-v4.1-flash": {
+			PricingMode:        config.VideoInputPricingModePerSecond,
+			CreditsPerSecond:   500,
+			MaxDurationSeconds: 120,
+		},
+	})
+	// Deposit enough for Builder subscription (19,000,000) + 500,000 working balance.
+	seedPrepaidAccount(t, store, "acct_ws_vid", 19_500_000)
+	if _, err := store.SubscribePlan(ctx, "acct_ws_vid", "builder", true, now); err != nil {
+		t.Fatalf("SubscribePlan(builder): %v", err)
+	}
+	balBefore, err := store.PrepaidBalanceFor(ctx, "acct_ws_vid")
+	if err != nil {
+		t.Fatalf("PrepaidBalanceFor before: %v", err)
+	}
+
+	price, err := ResolveVideoInputPrice(store.VideoInputRateCard(), "deepseek/deepseek-v4.1-flash", VideoInputUsage{DurationSeconds: 10})
+	if err != nil {
+		t.Fatalf("ResolveVideoInputPrice: %v", err)
+	}
+	// List rates: 50,000 / 250,000 (text bound 300,000).
+	// Builder T2 wholesale rates: 14,000 / 105,000 (text bound 119,000).
+	// Video bound: 10s * 500 = 5,000 (included exactly once -> total bound 124,000).
+	hold, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+		AccountID:                   "acct_ws_vid",
+		RequestID:                   "req-ws-vid-1",
+		Model:                       "deepseek/deepseek-v4.1-flash",
+		NormalizedModel:             "deepseek/deepseek-v4.1-flash",
+		Funding:                     RoutedFundingPrepaid,
+		Day:                         "2026-12-11",
+		MaxPromptTokens:             1_000_000,
+		MaxOutputTokens:             1_000_000,
+		PromptRatePerMtok:           50_000,
+		CompletionRateMtok:          250_000,
+		GlobalMultiplierPPM:         1_000_000,
+		VideoPricingMode:            price.PricingMode,
+		VideoMaxUnits:               price.MaxUnits,
+		VideoUnitRate:               price.UnitRate,
+		VideoRateCardSHA256:         price.RateCardSHA256,
+		VideoVisualIncludedInPrompt: price.VisualTokensIncludedInPrompt,
+		Now:                         now.Add(time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("AdmitRoutedHold(wholesale+video): %v", err)
+	}
+	if !hold.WholesaleApplied || hold.PromptRatePerMtok != 14_000 || hold.CompletionRateMtok != 105_000 || hold.VideoBoundCredits != 5_000 || hold.BoundCredits != 124_000 {
+		t.Fatalf("unexpected wholesale+video hold: %+v", hold)
+	}
+
+	// Close with 500k prompt (7,000) + 200k completion (21,000) + 6s video (3,000) = 31,000 gross.
+	charge, err := store.CloseRoutedHold(ctx, RoutedCloseInput{
+		HoldID:           hold.HoldID,
+		PromptTokens:     500_000,
+		CompletionTokens: 200_000,
+		VideoInput:       &VideoInputUsage{DurationSeconds: 6},
+		SettleReason:     "completed",
+		Now:              now.Add(2 * time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("CloseRoutedHold(wholesale+video): %v", err)
+	}
+	if !charge.WholesaleApplied || charge.VideoBilledUnits != 6 || charge.VideoCredits != 3_000 || charge.GrossCredits != 31_000 || charge.GrossCredits > hold.BoundCredits {
+		t.Fatalf("unexpected wholesale+video charge: %+v", charge)
+	}
+	balAfter, err := store.PrepaidBalanceFor(ctx, "acct_ws_vid")
+	if err != nil {
+		t.Fatalf("PrepaidBalanceFor after: %v", err)
+	}
+	if balAfter.HeldCredits != 0 || balAfter.SpentCredits-balBefore.SpentCredits != 31_000 || balBefore.Available()-balAfter.Available() != 31_000 {
+		t.Fatalf("balance conservation mismatch: before=%+v after=%+v", balBefore, balAfter)
 	}
 }

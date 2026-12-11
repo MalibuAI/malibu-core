@@ -47,6 +47,17 @@ func TestRequestHasVideoInputPartsAndVerifiedMeterValidation(t *testing.T) {
 		t.Fatalf("unicode-escaped video_url = (%v, %v), want (true, nil)", has, err)
 	}
 
+	// Tool/function schemas with a "video_url" or "input_video" parameter name must NOT trigger video rejection.
+	toolsBody := []byte(`{
+		"model":"m",
+		"messages":[{"role":"user","content":"call the downloader"}],
+		"tools":[{"type":"function","function":{"name":"fetch_clip","parameters":{"type":"object","properties":{"video_url":{"type":"string"},"input_video":{"type":"string"}}}}}]
+	}`)
+	has, err = requestHasVideoInputParts(toolsBody)
+	if err != nil || has {
+		t.Fatalf("tools schema with video_url param = (%v, %v), want (false, nil)", has, err)
+	}
+
 	// Server-verified context round-trip + defensive copy.
 	inc := true
 	orig := &routedVideoInputPayload{DurationSeconds: 15, Frames: 30, VisualTokensIncludedInPrompt: &inc}

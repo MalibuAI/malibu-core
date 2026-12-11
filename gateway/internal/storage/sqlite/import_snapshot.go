@@ -378,8 +378,7 @@ func (s *Store) HasImportRecord(ctx context.Context) (bool, error) {
 }
 
 // ImportRecord reads this database's import record; found is false for a
-// database that was not produced by -import-db. The gateway's startup gate
-// (dbimport.CheckBootProof) compares its sha256 with the per-boot proof.
+// database that was not produced by -import-db.
 func (s *Store) ImportRecord(ctx context.Context) (ImportRecord, bool, error) {
 	return readImportRecord(ctx, s.db)
 }
@@ -395,18 +394,4 @@ func ReadImportRecord(ctx context.Context, path string) (ImportRecord, bool, err
 	defer db.Close()
 	db.SetMaxOpenConns(1)
 	return readImportRecord(ctx, db)
-}
-
-// ReadKillSwitch reads the runtime kill switch of an installed gateway.db
-// over a read-only connection, with the gateway's own reader
-// (Store.GetKillSwitch). -import-db calls it on every boot of an imported
-// database and fails the boot if it errors.
-func ReadKillSwitch(ctx context.Context, path string) (storage.KillSwitchState, error) {
-	db, err := sql.Open("sqlite", sqliteURIPath(path)+"?mode=ro&_pragma=busy_timeout%3d5000&_pragma=query_only(1)")
-	if err != nil {
-		return storage.KillSwitchState{}, err
-	}
-	defer db.Close()
-	db.SetMaxOpenConns(1)
-	return (&Store{db: db}).GetKillSwitch(ctx)
 }

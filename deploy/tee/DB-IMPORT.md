@@ -2,8 +2,17 @@
 
 This runbook seeds the TEE staging gateway with a copy of the production
 `gateway.db`, once. The copy travels encrypted. The CVM decrypts it, checks
-it, locks the public API, and records which database it imported in the TEE
-measurement before the gateway first starts, and again on every later boot.
+it, locks the public API, and records which database it imported inside the
+database, before the gateway first starts.
+
+The attestation does not identify the imported database. dstack 0.6 removed
+the guest agent's `EmitEvent` call (runtime RTMR3 events are system-owned;
+apps cannot extend them), so there is no app event to record it in. The
+quote proves the measured compose (`compose_hash`), and with it the pinned
+gateway image and the import code; which database was imported is known
+only from the import record inside `gateway.db` and from the operator's own
+copy of `DB_IMPORT_SHA256`. The staging lockdown below does not depend on
+any measurement.
 
 It uses three modes of the gateway binary:
 
@@ -11,12 +20,12 @@ It uses three modes of the gateway binary:
 |---|---|---|
 | `gateway -journal-status <dir>` | operator, next to production | Read-only. Prints the settlement-journal counts. Exit 0 only when nothing is unsealed, quarantined, unreadable or torn; otherwise 3. |
 | `gateway -export-db <src.db> -export-out <file> [-export-tmp <dir>]` | operator, next to production | Takes a consistent online snapshot of `<src.db>` (never writes its pages), encrypts it under a fresh random key, writes `<file>`, and prints `DB_IMPORT_KEY` and `DB_IMPORT_SHA256`. |
-| `gateway -config <gateway.yaml> -import-db` | CVM, one-shot, before the gateway, on every boot | Imports when configured and the volume is empty; on every boot re-emits the import event for an imported database. |
+| `gateway -config <gateway.yaml> -import-db` | CVM, one-shot, before the gateway, on every boot | Imports when configured and the volume is empty. With the values blank it exits 0 and only clears its own leftover files (temp files, marker, an old boot proof); with the values set over an existing database it exits 0 only if that database carries this import's record, and refuses otherwise. |
 
 `docker-compose.staging.yaml` runs `-import-db` as the one-shot service
 `db-import` on every boot, on the same pinned gateway image. It gets no
-gateway secrets, only the three optional `DB_IMPORT_*` values and the
-literal socket path, and the gateway depends on it with
+gateway secrets and no dstack socket, only the three optional `DB_IMPORT_*`
+values, and the gateway depends on it with
 `service_completed_successfully`. A normal deploy leaves the three values
 empty. `-import-db` reads only
 `storage.db_path` (and `storage.driver`, which must be `sqlite`) from the
@@ -139,6 +148,11 @@ separately from any rehearsal.
 
 ## Deploying the import
 
+0. Prerequisite: the compose must pin a gateway image built from a commit
+   that contains this no-event import. An older pinned image still requires
+   the removed guest-agent event call: an import under it fails closed and
+   the gateway does not start.
+
 1. Fill in the three encrypted env values on the CVM (the names are
    already in the env file with empty values; README "Required
    environment"):
@@ -147,11 +161,9 @@ separately from any rehearsal.
    - `DB_IMPORT_SHA256`: from `-export-db`.
 
    All three or none: a partial set fails the import step and the gateway
-   does not start. The import must be measured: with the three values set,
-   `DB_IMPORT_EVENT_SOCKET` (the guest-agent socket) must be set too, or
-   the step fails. Its value must come from the compose file as a literal,
-   so it is part of the measured compose; it must never be set through the
-   encrypted env, which is not measured.
+   does not start. Keep your own record of `DB_IMPORT_SHA256` (for example
+   in the change ticket): it is the only identity of the imported database
+   outside the database itself.
 2. The gateway data volume must be new and empty, and its filesystem must
    support hard links (install uses link(2); the step probes this before
    downloading anything and fails with a clear message otherwise). The
@@ -177,8 +189,7 @@ separately from any rehearsal.
       gate (a database newer than the binary is refused), and refuses any
       in-flight state (pre-check 2);
    5. locks the database (below) and writes the import record into it;
-   6. emits the runtime event `malibu-db-import`;
-   7. writes the informational marker `.db-import.json`, then installs the
+   6. writes the informational marker `.db-import.json`, then installs the
       file as `gateway.db` with link-then-unlink, which can never replace
       an existing `gateway.db`; it also refuses if a `gateway.db`, `-wal` or
       `-shm` appeared meanwhile.
@@ -203,93 +214,24 @@ same lockdown pass. "Already imported" is decided from that row only, so it
 cannot outlive or be separated from the database it describes. The
 `.db-import.json` file next to the database is an informational copy that
 nothing decides from. Whenever `gateway.db` is absent, the step removes its
-own temp files and that marker first, whatever the env says.
+own temp files, that marker and any per-boot proof left by an older build
+first, whatever the env says.
 
-## Measurement on every boot
+## Later boots
 
-RTMR3 starts empty on every boot. So on every boot where `gateway.db`
-exists and carries an import record, the step emits `malibu-db-import`
-again with the recorded sha256. If `DB_IMPORT_EVENT_SOCKET` is not set, or
-the emission fails, the step fails and the gateway does not start ("imported
-database requires the measurement socket"; fail closed). A database without
-an import record needs no socket, and nothing is emitted for it even when
-the socket is set.
+On a later boot (the three values blank) the step exits 0 without reading
+`gateway.db`. With the three values still set it reads the import record
+and exits 0 when it matches, without downloading. An imported database
+needs nothing else from this step: the gateway itself keeps it locked if
+its kill switch cannot be read ("Kill switch and what can lift it"), on
+every boot path, including after an unclean shutdown where dockerd restarts
+the gateway before compose runs `db-import`.
 
-If the guest-agent socket is unavailable (the socket mount is missing, the
-agent is down, or `DB_IMPORT_EVENT_SOCKET` was dropped from the compose),
-the imported database refuses to boot and the gateway stays down. That is
-deliberate: serving from an imported database without its measurement
-would let a verifier mistake it for a fresh one. Recovery:
-
-1. Check the CVM's container status: `db-import` exited nonzero and the
-   gateway is not running (or restarting with exit code 4, see "Per-boot
-   proof").
-2. Restore the socket: fix the compose (the literal
-   `DB_IMPORT_EVENT_SOCKET` value and the socket mount) and redeploy, or
-   restart the CVM if the agent itself failed. The data volume is untouched
-   by the failed boot, so nothing needs repair.
-3. If the socket cannot be restored, do not work around the check. Either
-   keep the gateway down, or destroy the volume and start over (a fresh
-   empty volume without the import env needs no socket; redoing the import
-   needs a new export).
-
-## Per-boot proof
-
-The proof check is unconditional in the gateway binary: it refuses any
-database that carries the import record until `db-import` has written the
-proof for the current boot. It never affects a database without the record.
-Because the compose wiring and the image that contains this check ship
-together, an imported database is never booted without the import step.
-dstack keeps `/var/lib/docker` on the data disk. After
-an unclean shutdown (a crash or a power loss), dockerd restarts the gateway
-itself
-(`restart: unless-stopped`) before compose runs `db-import`, so the
-compose ordering would not stop an imported database from being served
-before this boot's measurement. So:
-
-- On every successful run where `gateway.db` carries an import record (the
-  first import and every later boot), `-import-db` writes `.db-import-boot`
-  next to `gateway.db`: the kernel boot id
-  (`/proc/sys/kernel/random/boot_id`) and the import sha256, written
-  atomically. It writes the file only after the event emission (and, on
-  later boots, the kill-switch check) succeeded. For a database without an
-  import record it writes nothing.
-- At startup, right after opening the database and before it opens the
-  settlement journal, builds the router or listens, the gateway reads the
-  import record. If the database carries one, or the lookup fails, the
-  gateway starts only if `.db-import-boot` exists, holds the current boot
-  id, and holds the record's sha256. Otherwise it exits with code 4.
-  Under `restart: unless-stopped` it keeps retrying, and starts once
-  `db-import` has run on this boot. A database without the record needs no
-  file; nothing changes for it.
-- A failed record lookup is retried (3 attempts over about 2 s). If it
-  still fails, the gateway exits with code 4 ("cannot determine whether the
-  database was imported"), distinct from a missing or stale proof
-  ("imported database not measured on this boot"). This is a deliberate
-  fail-closed exit and applies to any database, including one that was
-  never imported. It can only happen after repeated lookup errors right
-  after a successful open and migrate of the same database.
-- `gateway -check` runs the same gate, so it also exits with code 4 on an
-  imported database without this boot's proof.
-- Migrate runs before the gate (it is part of opening the database). That
-  is harmless: the proof binds the import's input sha256 (the record), not
-  the file's current bytes, and nothing is served before the gate passes.
-
-The design assumes that `docker compose up` at boot starts the exited
-one-shot `db-import` container again. The Compose reference says `up`
-"Builds, (re)creates, starts, and attaches to containers for a service"
-(docs.docker.com/reference/cli/docker/compose/up), but does not spell out
-the case of an existing exited container with unchanged configuration.
-It must be verified on the CVM, with a synthetic imported database, before
-any real import. On an imported database the gateway exits with code 4
-until `db-import` has run on the current boot, so a wrong assumption shows
-as a gateway that never starts, not as an unmeasured one. A database
-without the import record is not affected either way.
-
-Recovery when the gateway keeps exiting with code 4: check the CVM's
-container status for `db-import`. If it has not run on this boot, run the
-compose (or restart the CVM). If it exited nonzero, follow the recovery
-for a missing socket above.
+Recovery when `db-import` fails: check the CVM's container status for its
+exit code (there is no log, see "Residual risk"). The data volume is left
+as it was before the run, so fix the cause (env values, the ciphertext URL,
+disk space) and redeploy, or destroy the volume and start over with a new
+export.
 
 ## Verifying
 
@@ -300,38 +242,32 @@ for a missing socket above.
 - The capacity tier is production's tier capped at 2: 0, 1 or 2 stay as
   they were, 3 becomes 2. The import record (`original_capacity_tier`,
   `capacity_tier`) shows both.
-- The CVM event log has a runtime event `malibu-db-import` whose payload is
-  the 32-byte sha256 (shown as the same 64 hex characters as
-  `DB_IMPORT_SHA256`), and replaying the event log reproduces RTMR3 in the
-  quote. The same event can appear more than once in one boot with the same
-  payload (a rerun after an interrupted import, a retried emission, or a
-  reply lost after the agent extended RTMR3), on any boot. A verifier must
-  accept N >= 1 identical `malibu-db-import` events; any event with a
-  different payload means a different database was imported.
-- `.db-import.json` shows the same sha256. It holds no URL and no key.
+- `.db-import.json` shows the same sha256 as your record of
+  `DB_IMPORT_SHA256`. It holds no URL and no key.
+- `verify_app_compose.py` matches the deployed compose to a reviewed
+  commit (README "Verifying a deployment"). That proves the code that ran
+  the import, not which database it imported.
 
 ## After the import: clear the env
 
 1. Blank `DB_IMPORT_URL`, `DB_IMPORT_KEY` and `DB_IMPORT_SHA256` in the
    CVM's encrypted env (keep the names with empty values: `allowed_envs`
-   comes from the env file's keys and must keep all three) and redeploy. `DB_IMPORT_EVENT_SOCKET` stays set by
-   the compose file: every boot re-measures the import, and an imported
-   database refuses to boot without it. (Leaving the
+   comes from the env file's keys and must keep all three) and redeploy.
+   (Leaving the
    three set is also safe: the database's own record matches and the step
    exits 0 without downloading, but the key should not outlive its use.)
 2. Delete the ciphertext object.
 
 ## Residual risk
 
-- `db-import` holds the whole guest-agent socket API (quotes, key
-  derivation, runtime events), as tee-router does, and has outbound
-  network access for the download.
+- Nothing in the attestation identifies the imported database (above). A
+  verifier who needs to know which database staging runs must trust the
+  operator's record of the sha and the record inside the database.
+- `db-import` has outbound network access for the download, and no dstack
+  socket.
 - It parses an operator-supplied SQLite file, but only after the AEAD
   authentication of the ciphertext and the `DB_IMPORT_SHA256` pin, so its
   input is trusted operator data, not attacker input.
-- A future hardening could split the download from the parse (no socket in
-  the networked step) or put a proxy in front of the socket that allows
-  only `EmitEvent`.
 - With `logging: driver: none`, a failed `db-import` shows only its exit
   code in the CVM's container status; there is no log to read.
 
@@ -402,26 +338,16 @@ Double failure: if the kill switch is unusable and the record lookup also
 fails, the gateway cannot tell whether the database was imported, so it
 locks every switch on any database, including one that was not imported.
 
-As a second check, the import step reads the stored kill switch with the
-gateway's own reader on every boot where `gateway.db` carries an import
-record, and fails the boot ("read runtime kill switch") if the read errors,
-the row is missing, or its `updated_at` does not parse. It does not check
-the values: a lockdown lifted through `POST /admin/kill-switch` writes a
-valid row and boots. Recovery is the same as for a missing socket: the
-volume is untouched, so fix the cause or destroy the volume and start over.
-
 ## Crash behaviour
 
 | Interrupted after | On disk | Next run |
 |---|---|---|
-| any point before the event | temp files only | removes them, imports again |
-| the event, before the marker | temp files only, one event in RTMR3 | imports again, emits a second identical event |
+| any point before the marker | temp files only | removes them, imports again |
 | the marker, before install | marker + temp file, no `gateway.db` | removes both (with or without env), imports again if the env is still set |
 | link, before unlink | `gateway.db` + a second name for it | keeps `gateway.db` (it carries its record), removes the temp name |
-| install | `gateway.db` (+ marker) | the record matches: exits 0, re-emits the event (fails without the socket) |
+| install | `gateway.db` (+ marker) | the record matches: exits 0 |
 
-The event is emitted before install, so a failed emission never leaves an
-unmeasured `gateway.db` in place. If the env is cleared after a crash, the
+If the env is cleared after a crash, the
 leftovers are removed and the gateway starts with an empty database; setting
 the env again is then refused, because that database carries no import
 record.

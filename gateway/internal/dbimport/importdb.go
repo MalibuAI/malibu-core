@@ -21,11 +21,16 @@ import (
 )
 
 // Environment variables read by -import-db.
+//
+// There is no measurement step: dstack 0.6 removed the guest agent's
+// EmitEvent call (runtime RTMR3 events are system-owned and apps cannot
+// extend them), so the attestation does not identify the imported
+// database. Its identity is the import record inside gateway.db plus the
+// operator's own copy of DB_IMPORT_SHA256 (deploy/tee/DB-IMPORT.md).
 const (
-	EnvURL         = "DB_IMPORT_URL"
-	EnvKey         = "DB_IMPORT_KEY"
-	EnvSHA256      = "DB_IMPORT_SHA256"
-	EnvEventSocket = "DB_IMPORT_EVENT_SOCKET"
+	EnvURL    = "DB_IMPORT_URL"
+	EnvKey    = "DB_IMPORT_KEY"
+	EnvSHA256 = "DB_IMPORT_SHA256"
 )
 
 const (
@@ -54,19 +59,17 @@ const (
 
 // Env holds the raw import environment values.
 type Env struct {
-	URL         string
-	Key         string
-	SHA256      string
-	EventSocket string
+	URL    string
+	Key    string
+	SHA256 string
 }
 
 // EnvFrom reads the import environment through getenv.
 func EnvFrom(getenv func(string) string) Env {
 	return Env{
-		URL:         strings.TrimSpace(getenv(EnvURL)),
-		Key:         strings.TrimSpace(getenv(EnvKey)),
-		SHA256:      strings.TrimSpace(getenv(EnvSHA256)),
-		EventSocket: strings.TrimSpace(getenv(EnvEventSocket)),
+		URL:    strings.TrimSpace(getenv(EnvURL)),
+		Key:    strings.TrimSpace(getenv(EnvKey)),
+		SHA256: strings.TrimSpace(getenv(EnvSHA256)),
 	}
 }
 
@@ -88,9 +91,7 @@ type Options struct {
 
 	// Test seams, unexported so no flag or env can reach them.
 	downloader *downloader
-	emitter    EventEmitter
 	freeBytes  func(dir string) (uint64, error)
-	bootID     BootIDFunc
 }
 
 type validEnv struct {
@@ -135,7 +136,6 @@ func (o *Options) logf(format string, args ...any) {
 // Import applies the decision rule:
 //
 //	(a) some but not all of URL/KEY/SHA set          -> error
-//	    import env set but no event socket           -> error (measurement is required)
 //	(b) gateway.db exists, no import env             -> OutcomeRestart
 //	    gateway.db exists, import env, the DB's own import record has
 //	    the pinned sha                               -> OutcomeAlreadyImported
@@ -148,18 +148,11 @@ func (o *Options) logf(format string, args ...any) {
 // describe no database. Identity comes only from the import record INSIDE
 // gateway.db (sqlite.ReadImportRecord), never from the marker file.
 //
-// Re-measurement: RTMR3 starts empty on every boot. So on every run where
-// gateway.db exists and carries an import record, the import event is
-// emitted again with the recorded sha. No socket configured, an unreadable
-// runtime kill switch, or a failed emission, fails the run (closed). A database without a record (a normal,
-// non-import deploy) needs no socket, and nothing is emitted for it even
-// when one is configured.
-//
-// Per-boot proof: after a successful emission (and, on later boots, the
-// kill-switch check), the run writes BootProofName with the kernel boot id
-// and the sha. The gateway refuses to start on an imported database without
-// a proof for the current boot (CheckBootProof). Nothing is written for a
-// database without an import record.
+// A later boot of an imported database needs nothing from this step: with
+// the env cleared it exits OutcomeRestart without reading the database.
+// The gateway's own startup keeps an imported database locked when its
+// runtime kill switch cannot be read (router loadRuntimeKillSwitch), on
+// every boot path.
 func Import(ctx context.Context, opts Options) (Outcome, error) {
 	if strings.TrimSpace(opts.DBPath) == "" {
 		return "", errors.New("storage.db_path is not set")
@@ -179,18 +172,6 @@ func Import(ctx context.Context, opts Options) (Outcome, error) {
 			return "", err
 		}
 	}
-	emitter := opts.emitter
-	if emitter == nil && env.EventSocket != "" {
-		emitter = NewDstackEmitter(env.EventSocket)
-	}
-	if env.allSet() && emitter == nil {
-		return "", fmt.Errorf("%s must be set when an import is configured: the import must be measured", EnvEventSocket)
-	}
-	opts.emitter = emitter
-	if opts.bootID == nil {
-		opts.bootID = KernelBootID
-	}
-
 	exists, err := pathExists(dbPath)
 	if err != nil {
 		return "", err
@@ -199,47 +180,17 @@ func Import(ctx context.Context, opts Options) (Outcome, error) {
 		if err := removeTempFiles(dir); err != nil {
 			return "", err
 		}
-		// Always read the record: an imported database must be measured
-		// on every boot, so it must never start silently without the
-		// socket.
+		if !env.allSet() {
+			return OutcomeRestart, nil
+		}
 		record, found, err := sqlite.ReadImportRecord(ctx, dbPath)
 		if err != nil {
 			return "", fmt.Errorf("read import record: %w", err)
 		}
-		if env.allSet() && (!found || record.SHA256 != cfg.shaHex) {
+		if !found || record.SHA256 != cfg.shaHex {
 			return "", errors.New("volume already has a database; refusing to import over it (it does not carry this import's sha256)")
 		}
-		if found && emitter == nil {
-			return "", fmt.Errorf("imported database requires the measurement socket: set %s", EnvEventSocket)
-		}
-		// Belt and braces for the gateway's fail-closed rule: an imported
-		// database whose kill switch cannot be read, is missing, or has an
-		// unparseable updated_at does not boot. The values are not checked:
-		// the operator may lift the lockdown through the admin path, which
-		// writes a valid row.
-		if found {
-			ks, err := sqlite.ReadKillSwitch(ctx, dbPath)
-			if err != nil {
-				return "", fmt.Errorf("imported database: read runtime kill switch: %w", err)
-			}
-			if ks.UpdatedAt.IsZero() {
-				return "", errors.New("imported database: read runtime kill switch: no stored kill switch with a valid updated_at")
-			}
-		}
-		if found && emitter != nil {
-			if err := emitImportEvent(ctx, emitter, record.SHA256); err != nil {
-				return "", err
-			}
-			opts.logf("re-emitted runtime event %s for the installed import", ImportEventName)
-			// Only after the kill-switch check and the emission.
-			if err := writeBootProofNow(&opts, dir, record.SHA256); err != nil {
-				return "", err
-			}
-		}
-		if env.allSet() {
-			return OutcomeAlreadyImported, nil
-		}
-		return OutcomeRestart, nil
+		return OutcomeAlreadyImported, nil
 	}
 
 	if err := removeLeftovers(dir); err != nil {
@@ -257,16 +208,6 @@ func Import(ctx context.Context, opts Options) (Outcome, error) {
 	return OutcomeImported, nil
 }
 
-func emitImportEvent(ctx context.Context, emitter EventEmitter, shaHex string) error {
-	raw, err := hex.DecodeString(shaHex)
-	if err != nil || len(raw) != sha256.Size {
-		return errors.New("import record holds a malformed sha256")
-	}
-	// Payload is the raw 32-byte digest; on the wire (and in the event
-	// log) it appears as the 64-char hex sha256.
-	return emitter.Emit(ctx, ImportEventName, raw)
-}
-
 func pathExists(path string) (bool, error) {
 	_, err := os.Lstat(path)
 	if err == nil {
@@ -280,9 +221,8 @@ func pathExists(path string) (bool, error) {
 
 func isTempName(name string) bool { return strings.HasPrefix(name, tempPrefix) }
 
-// removeLeftovers deletes this tool's temp files, the marker and the boot
-// proof. Called only
-// when gateway.db is absent, where neither describes a database. A missing
+// removeLeftovers deletes this tool's temp files and the marker. Called
+// only when gateway.db is absent, where neither describes a database. A missing
 // directory has no leftovers.
 func removeLeftovers(dir string) error {
 	if ok, err := pathExists(dir); err != nil || !ok {
@@ -294,7 +234,9 @@ func removeLeftovers(dir string) error {
 	if err := os.Remove(filepath.Join(dir, MarkerName)); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("remove stale import marker: %w", err)
 	}
-	if err := os.Remove(filepath.Join(dir, BootProofName)); err != nil && !os.IsNotExist(err) {
+	// Older builds wrote a per-boot proof next to gateway.db; it describes
+	// no database once gateway.db is absent.
+	if err := os.Remove(filepath.Join(dir, ".db-import-boot")); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("remove stale boot proof: %w", err)
 	}
 	return syncDir(dir)
@@ -331,7 +273,7 @@ func prepareEmptyDir(dir string) error {
 }
 
 // probeHardLinks proves dir supports link(2), which install relies on to
-// never replace an existing gateway.db, before any download or event. The
+// never replace an existing gateway.db, before any download. The
 // probe names use the temp prefix, so a crash mid-probe leaves only names
 // the next run removes.
 func probeHardLinks(dir string) error {
@@ -392,22 +334,20 @@ func randomSuffix() (string, error) {
 //
 //  1. decrypt into <dir>/.gateway.db.import-<rand> (0600), fsync
 //  2. env sha pin, immutable integrity / schema / in-flight checks
-//  3. lockdown: kill switch, capacity tier 0, and the import record (the
-//     sha, inside the database); checkpoint, close (no -wal/-shm), fsync
-//  4. emit the dstack event
-//  5. write + fsync the informational marker, fsync dir
-//  6. install: re-check that no gateway.db/-wal/-shm exists, then
+//  3. lockdown: kill switch, capacity tier capped at 2, and the import
+//     record (the sha, inside the database); checkpoint, close (no
+//     -wal/-shm), fsync
+//  4. write + fsync the informational marker, fsync dir
+//  5. install: re-check that no gateway.db/-wal/-shm exists, then
 //     link(temp, gateway.db) — which fails if gateway.db appeared — unlink
 //     temp, fsync dir
 //
-// Any crash before 6 leaves no gateway.db. Every run that finds no
+// Any crash before 5 leaves no gateway.db. Every run that finds no
 // gateway.db removes the temp files and the marker first (whatever the env
-// says), so the rerun starts over; a rerun after a crash past 4 emits a
-// second, identical event, which a verifier accepts. A crash between link
-// and unlink leaves gateway.db (complete, with its import record) plus a
-// second name for it; the next run sees gateway.db, removes the temp name,
-// and decides from the record. The event is emitted before install, so a
-// failed emission never leaves an unmeasured gateway.db in place.
+// says), so the rerun starts over. A crash between link and unlink leaves
+// gateway.db (complete, with its import record) plus a second name for it;
+// the next run sees gateway.db, removes the temp name, and decides from the
+// record.
 func importInto(ctx context.Context, opts *Options, dir, dbPath string, cfg validEnv) (retErr error) {
 	suffix, err := randomSuffix()
 	if err != nil {
@@ -520,11 +460,6 @@ func importInto(ctx context.Context, opts *Options, dir, dbPath string, cfg vali
 	}
 	opts.logf("locked: all_public_api, demo_only, instant_signup_off; capacity tier %d (production %d)", record.CapacityTier, record.OriginalCapacityTier)
 
-	if err := emitImportEvent(ctx, opts.emitter, cfg.shaHex); err != nil {
-		return err
-	}
-	opts.logf("emitted runtime event %s", ImportEventName)
-
 	markerWritten = true
 	if err := writeMarker(markerPath, Marker(record)); err != nil {
 		return err
@@ -536,25 +471,12 @@ func importInto(ctx context.Context, opts *Options, dir, dbPath string, cfg vali
 		return err
 	}
 	// Installed: the database and its marker stay even if the final
-	// directory fsync or the boot proof fails.
+	// directory fsync fails.
 	markerWritten = false
 	if err := syncDir(dir); err != nil {
 		return fmt.Errorf("fsync database directory after install: %w", err)
 	}
-	return writeBootProofNow(opts, dir, cfg.shaHex)
-}
-
-// writeBootProofNow records that the imported database with sha was
-// measured on this boot. Callers run it only after a successful emission.
-func writeBootProofNow(opts *Options, dir, sha string) error {
-	id, err := opts.bootID()
-	if err != nil {
-		return err
-	}
-	if err := writeBootProof(dir, BootProof{BootID: id, SHA256: sha}); err != nil {
-		return err
-	}
-	opts.logf("wrote %s for this boot", BootProofName)
+	opts.logf("installed gateway.db (import sha256 %s)", cfg.shaHex)
 	return nil
 }
 

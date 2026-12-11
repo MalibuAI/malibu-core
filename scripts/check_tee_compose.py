@@ -195,7 +195,7 @@ EXPECTED_MOUNTS: dict[str, list[Any]] = {
     "caddy": ["staging-config:/etc/malibu:ro"],
     "gateway": ["staging-config:/etc/malibu:ro", "gateway-data:/var/lib/malibu-gateway"],
     "tee-router": [DSTACK_SOCKET_MOUNT],
-    "db-import": ["staging-config:/etc/malibu:ro", "gateway-data:/var/lib/malibu-gateway", DSTACK_SOCKET_MOUNT],
+    "db-import": ["staging-config:/etc/malibu:ro", "gateway-data:/var/lib/malibu-gateway"],
 }
 EXPECTED_TMPFS = {
     "config-init": [],
@@ -246,13 +246,13 @@ GATEWAY_ENV = {
     "TEE_ROUTER_INBOUND_TOKEN",
 }
 CADDY_ENV = {"XDG_CONFIG_HOME": "/tmp/caddy-config", "XDG_DATA_HOME": "/tmp/caddy-data"}
-# db-import (deploy/tee/DB-IMPORT.md) reads only storage.db_path from the
-# gateway config, so it carries no gateway secret: only the three optional
-# import values (`${NAME:-}`: a normal deploy leaves them empty) and the event
-# socket as a literal, so the measured compose fixes it.
+# db-import (deploy/tee/DB-IMPORT.md) reads only storage.driver and
+# storage.db_path from the gateway config, so it carries no gateway secret:
+# only the three optional import values (`${NAME:-}`: a normal deploy leaves
+# them empty). It has no dstack socket: dstack 0.6 lets no app extend RTMR3,
+# so there is nothing for it to measure.
 DB_IMPORT_OPTIONAL_ENV = {"DB_IMPORT_URL", "DB_IMPORT_KEY", "DB_IMPORT_SHA256"}
-DB_IMPORT_LITERAL_ENV = {"DB_IMPORT_EVENT_SOCKET": DSTACK_SOCKET}
-DB_IMPORT_ENV = DB_IMPORT_OPTIONAL_ENV | set(DB_IMPORT_LITERAL_ENV)
+DB_IMPORT_ENV = set(DB_IMPORT_OPTIONAL_ENV)
 PRELAUNCH_BEGIN = "cat >\"$malibu_tmp\" <<'MALIBU_SECCOMP_PROFILE_EOF' || malibu_fail \"write $malibu_tmp\"\n"
 PRELAUNCH_END = "\nMALIBU_SECCOMP_PROFILE_EOF\n"
 
@@ -709,9 +709,6 @@ def check(
     for key in sorted(DB_IMPORT_OPTIONAL_ENV):
         if di_env.get(key) != f"${{{key}:-}}":
             errors.append(f"db-import: {key} must be exactly ${{{key}:-}} (optional, empty default)")
-    for key, want in DB_IMPORT_LITERAL_ENV.items():
-        if di_env.get(key) != want:
-            errors.append(f"db-import: {key} must be the literal {want!r} (measured, matches the socket mount)")
 
     # --- tee-router -------------------------------------------------------------
     tr_env = _env(services["tee-router"])
@@ -1355,11 +1352,9 @@ services:
       config-init:
         condition: service_completed_successfully
         restart: true
-      # Compose ordering covers a clean boot: a failed import step,
-      # including a failed re-measurement, keeps the gateway down. After an
-      # unclean shutdown dockerd may restart the gateway first; then the
-      # binary's per-boot proof check (exit 4) keeps an imported database
-      # from being served until db-import has run this boot (DB-IMPORT.md).
+      # A failed import keeps the gateway down. Later boots of an imported
+      # database need nothing from db-import; the gateway keeps it locked
+      # if its kill switch cannot be read (DB-IMPORT.md).
       db-import:
         condition: service_completed_successfully
       netns:
@@ -1397,13 +1392,15 @@ services:
     logging:
       driver: none
 
-  # One-shot `gateway -import-db`, before the gateway on EVERY boot
+  # One-shot `gateway -import-db`, before the gateway on every boot
   # (deploy/tee/DB-IMPORT.md). With the three DB_IMPORT_* values set it
-  # imports an encrypted gateway.db into the empty gateway-data volume; on
-  # every boot it re-emits the malibu-db-import event for an imported
-  # database. A normal deploy leaves the three values empty. It reads only
-  # storage.db_path from the gateway config, so it gets none of the gateway
-  # secrets. Same image as the gateway (YAML alias, one pin).
+  # imports an encrypted gateway.db into the empty gateway-data volume and
+  # locks it down; otherwise it only clears its own leftovers. A normal
+  # deploy leaves the three values empty. Not measured: dstack 0.6 lets no
+  # app extend RTMR3, so the attestation does not identify the imported
+  # database. It reads only storage.driver and storage.db_path from the
+  # gateway config, so it gets none of the gateway secrets and no dstack
+  # socket. Same image as the gateway (YAML alias, one pin).
   db-import:
     image: *gateway_image
     command: ["-config", "/etc/malibu/gateway.yaml", "-import-db"]
@@ -1419,16 +1416,9 @@ services:
       DB_IMPORT_URL: ${DB_IMPORT_URL:-}
       DB_IMPORT_KEY: ${DB_IMPORT_KEY:-}
       DB_IMPORT_SHA256: ${DB_IMPORT_SHA256:-}
-      # Literal, so the measured compose fixes where the event goes.
-      DB_IMPORT_EVENT_SOCKET: /var/run/dstack.sock
     volumes:
       - staging-config:/etc/malibu:ro
       - gateway-data:/var/lib/malibu-gateway
-      # The dstack guest-agent socket, read-only (as in tee-router).
-      - type: bind
-        source: /var/run/dstack.sock
-        target: /var/run/dstack.sock
-        read_only: true
     read_only: true
     cap_drop:
       - ALL

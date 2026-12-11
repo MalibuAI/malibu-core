@@ -221,7 +221,7 @@ class VerifyAppComposeTest(unittest.TestCase):
         self.assertIn("COORDINATOR_CLIENT_KEY_PEM", GOOD["allowed_envs"])
         for name in ("DB_IMPORT_URL", "DB_IMPORT_KEY", "DB_IMPORT_SHA256"):
             self.assertIn(name, GOOD["allowed_envs"])
-        # A literal, never an encrypted env (it is part of the measured compose).
+        # Gone with the RTMR3 event (dstack 0.6): never an allowed env.
         self.assertNotIn("DB_IMPORT_EVENT_SOCKET", GOOD["allowed_envs"])
         # The config-init script's escaped `$${NAME:-}` is not a reference.
         self.assertIn("$${GATEWAY_PUBLIC_BASE_URL:-}", COMPOSE)

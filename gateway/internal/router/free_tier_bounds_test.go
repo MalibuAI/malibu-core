@@ -255,6 +255,7 @@ func TestFreeTierBoundsPolicyMatrix(t *testing.T) {
 		{"exempt partner on other model (unfunded)", "acct_exempt_partner", "other/model", 2, 180 * time.Second},
 		{"exempt wholesale keeps wholesale cap", "acct_wholesale_exempt", glm, 500, fullCeiling},
 		{"exempt instant keeps instant cap", "acct_inst_exempt", glm, 2, fullCeiling},
+		{"demo / empty account stays free-bounded", "", glm, 2, 180 * time.Second},
 	}
 
 	for _, tc := range cases {
@@ -264,6 +265,9 @@ func TestFreeTierBoundsPolicyMatrix(t *testing.T) {
 			}
 			if got := srv.effectiveStreamCeilingForAccount(tc.accountID, tc.model, 32768, 0, false); got != tc.wantCeiling {
 				t.Fatalf("effectiveStreamCeilingForAccount(%q, %q)=%s want %s", tc.accountID, tc.model, got, tc.wantCeiling)
+			}
+			if got := srv.effectiveRoutedStreamBudget(tc.accountID, tc.model, 300*time.Second, 32768, 0, false); got != tc.wantCeiling {
+				t.Fatalf("effectiveRoutedStreamBudget(%q, %q)=%s want %s", tc.accountID, tc.model, got, tc.wantCeiling)
 			}
 		})
 	}

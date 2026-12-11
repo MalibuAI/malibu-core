@@ -2478,18 +2478,7 @@ func (s *Server) dispatchRoutedChat(
 	httpClient := s.routerBackend.nonStreamClient
 	if chat.Stream {
 		httpClient = s.routerBackend.client
-		if ceiling := s.effectiveStreamCeiling(effectiveMaxTokens, promptBound, chat.hasStructuredOutput()); ceiling > upBudget {
-			upBudget = ceiling
-		}
-		// Enforce timeouts.free_stream_max_seconds for free-tier accounts so
-		// runaway free streams terminate cleanly instead of inheriting the
-		// longer paid upstream budget.
-		if s.cfg.Timeouts.FreeStreamMaxSeconds > 0 && s.isFreeAccountBoundedForModel(subject.AccountID, modelCfg.ID) {
-			freeMax := time.Duration(s.cfg.Timeouts.FreeStreamMaxSeconds) * time.Second
-			if upBudget > freeMax {
-				upBudget = freeMax
-			}
-		}
+		upBudget = s.effectiveRoutedStreamBudget(subject.AccountID, modelCfg.ID, upBudget, effectiveMaxTokens, promptBound, chat.hasStructuredOutput())
 	} else if nonStream := s.cfg.NonStreamRequestTimeout(); nonStream > upBudget {
 		upBudget = nonStream
 	}

@@ -308,6 +308,9 @@ func (s *Server) hasSpendableFunding(accountID string) bool {
 	}
 	store, ok := s.readStore().(allowanceStore)
 	if !ok {
+		store, ok = s.store.(allowanceStore)
+	}
+	if !ok {
 		return false
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
@@ -397,8 +400,9 @@ func (s *Server) isInstantSignupBounded(accountID string) bool {
 }
 
 // isFreeAccountBounded reports whether accountID is serving on free daily
-// allowance without confirmed spendable paid/promo credit. Wholesale and
-// prepaid-only accounts are never free-tier bounded.
+// allowance without confirmed spendable paid/promo credit. Demo/empty-account
+// subjects are intentionally treated as free-tier (no spendable credit).
+// Wholesale and prepaid-only accounts are never free-tier bounded.
 func (s *Server) isFreeAccountBounded(accountID string) bool {
 	if accountID == "" {
 		return true

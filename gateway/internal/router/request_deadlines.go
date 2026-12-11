@@ -308,6 +308,24 @@ func (s *Server) effectiveStreamCeilingForAccount(accountID, model string, maxTo
 	return ceiling
 }
 
+// effectiveRoutedStreamBudget computes the upstream context timeout for a
+// routed or EHBP streaming request: it raises baseBudget to the request's
+// stream ceiling when larger, then clamps free-tier accounts to
+// timeouts.free_stream_max_seconds so runaway free streams terminate cleanly.
+func (s *Server) effectiveRoutedStreamBudget(accountID, model string, baseBudget time.Duration, maxTokens, promptTokens int64, structuredStreaming bool) time.Duration {
+	budget := baseBudget
+	if ceiling := s.effectiveStreamCeiling(maxTokens, promptTokens, structuredStreaming); ceiling > budget {
+		budget = ceiling
+	}
+	if s.cfg.Timeouts.FreeStreamMaxSeconds > 0 && s.isFreeAccountBoundedForModel(accountID, model) {
+		freeMax := time.Duration(s.cfg.Timeouts.FreeStreamMaxSeconds) * time.Second
+		if budget > freeMax {
+			budget = freeMax
+		}
+	}
+	return budget
+}
+
 func streamCeiling(maxTokens, promptTokens int64, cfg config.Config) time.Duration {
 	totalMS := int64(cfg.Timeouts.StreamCeilingFloorSeconds) * 1000
 	perTokenMS := int64(cfg.Timeouts.StreamCeilingPerTokenMS)

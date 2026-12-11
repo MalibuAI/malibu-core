@@ -582,18 +582,7 @@ func (s *Server) handleEHBPTEERequest(
 		upBudget = timeout
 	}
 	if streamHint {
-		if ceiling := s.effectiveStreamCeiling(effectiveMaxTokens, promptBound, false); ceiling > upBudget {
-			upBudget = ceiling
-		}
-		// Enforce timeouts.free_stream_max_seconds for free-tier accounts so
-		// runaway free streams terminate cleanly instead of inheriting the
-		// longer paid upstream budget.
-		if s.cfg.Timeouts.FreeStreamMaxSeconds > 0 && s.isFreeAccountBoundedForModel(subject.AccountID, modelCfg.ID) {
-			freeMax := time.Duration(s.cfg.Timeouts.FreeStreamMaxSeconds) * time.Second
-			if upBudget > freeMax {
-				upBudget = freeMax
-			}
-		}
+		upBudget = s.effectiveRoutedStreamBudget(subject.AccountID, modelCfg.ID, upBudget, effectiveMaxTokens, promptBound, false)
 	}
 	upCtx, upCancel := context.WithTimeout(r.Context(), upBudget)
 	defer upCancel()

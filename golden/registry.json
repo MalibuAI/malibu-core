@@ -356,6 +356,8 @@
         "coordinator/internal/mediabilling/service.go",
         "gateway/internal/router/media_images.go",
         "gateway/internal/router/media_journal.go",
+        "gateway/internal/router/media_videos.go",
+        "gateway/internal/storage/sqlite/video_jobs.go",
         "gateway/internal/router/affiliate.go",
         "gateway/internal/router/prepaid.go",
         "gateway/internal/router/key_budgets.go",
@@ -391,7 +393,10 @@
         "coordinator/internal/billing/media_billing_test.go",
         "gateway/internal/router/media_images_test.go",
         "gateway/internal/router/media_journal_test.go",
-        "test/integration/golden_media_images_e2e_test.go"
+        "gateway/internal/router/media_videos_test.go",
+        "gateway/internal/storage/sqlite/video_jobs_test.go",
+        "test/integration/golden_media_images_e2e_test.go",
+        "test/integration/golden_media_videos_e2e_test.go"
       ],
       "adrs": ["ADR-001", "ADR-002", "ADR-003", "ADR-004"]
     },

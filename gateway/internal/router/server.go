@@ -132,8 +132,15 @@ type Server struct {
 	mediaRefusalWindows      sync.Map
 	mediaRefusalWindowStores atomic.Int64
 	// mediaFunded caches coordinator evidence that a prepaid account has money.
-	mediaFunded        sync.Map
-	mediaFundedStores  atomic.Int64
+	mediaFunded       sync.Map
+	mediaFundedStores atomic.Int64
+	// Video jobs (media_videos.go): this process's lease owner id, the
+	// last prune, and the content download limiter.
+	videoOwnerOnce     sync.Once
+	videoOwnerID       string
+	videoPrunedAt      time.Time
+	videoPruneMu       sync.Mutex
+	videoDownloads     imageJobLimiter
 	imageJobs          imageJobLimiter
 	imageDrain         imageDrainState
 	prepaidZeroProbeMu sync.Mutex
@@ -371,6 +378,8 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("/v1/images/generations", s.withCORS(http.MethodPost, http.HandlerFunc(s.handleImageGenerations)))
 	mux.Handle("/v1/images/edits", s.withCORS(http.MethodPost, http.HandlerFunc(s.handleImageEdits)))
 	mux.Handle("/v1/media/charges", s.withCORS(http.MethodGet, http.HandlerFunc(s.handleMediaCharges)))
+	mux.Handle("/v1/videos", s.withCORSMethods([]string{http.MethodGet, http.MethodPost}, http.HandlerFunc(s.handleVideos)))
+	mux.Handle("/v1/videos/", s.withCORSMethods([]string{http.MethodGet, http.MethodPost, http.MethodDelete}, http.HandlerFunc(s.handleVideoByID)))
 	mux.Handle("/v1/receipts/", s.withCORS(http.MethodGet, http.HandlerFunc(s.handleBuyerReceipt)))
 	mux.HandleFunc("/v1/creator/", s.handleCreatorProxy)
 	// SPEC-050-R011 MALIBU stake allowance account surface.
@@ -450,6 +459,7 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	}
 	_, _ = w.Write([]byte(s.idlessDedupe.prometheus()))
 	_, _ = w.Write([]byte(s.journal.MetricsSnapshot().Prometheus()))
+	_, _ = w.Write([]byte(s.videoMetricsPrometheus(r.Context())))
 }
 
 func (s *Server) middleware(next http.Handler) http.Handler {
@@ -489,6 +499,11 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 		ctx = context.WithValue(ctx, requestIDClassKey{}, requestIDClass)
 		defer func() {
 			if recovered := recover(); recovered != nil {
+				if recovered == http.ErrAbortHandler {
+					// A deliberate abort of a response already being
+					// streamed: let net/http drop the connection.
+					panic(recovered)
+				}
 				slog.Error("panic recovered", "panic", recovered, "request_id", requestID, "path", r.URL.Path, "stack", string(debug.Stack()))
 				if r.URL.Path == "/v1/messages" && s.cfg.Features.AnthropicMessagesEnabled {
 					writeAnthropicMessagesError(w, http.StatusInternalServerError, "server_error", "internal_error", "Internal server error")
@@ -2397,9 +2412,13 @@ var gatewayRetryableByCode = map[string]bool{
 	"media_billing_unavailable": true,
 	"image_upstream_error":      true,
 	"image_upstream_timeout":    true,
-	"routed_backend_busy":       true,
-	"ehbp_keys_unavailable":     true,
-	"ehbp_key_mismatch":         true,
+	// SPEC-006-R033 video jobs: the job store or the video provider was
+	// briefly unavailable (a refused create was refunded).
+	"video_store_unavailable": true,
+	"video_upstream_error":    true,
+	"routed_backend_busy":     true,
+	"ehbp_keys_unavailable":   true,
+	"ehbp_key_mismatch":       true,
 	// Same class as ehbp_keys_unavailable: the TEE attestation route is
 	// unconfigured or its upstream is unusable for now.
 	"ehbp_attestation_unavailable": true,
@@ -2420,6 +2439,10 @@ var gatewayPermanentCodes = map[string]bool{
 	// The charge state of a completed image job is unknown: retrying could
 	// pay twice, so the caller must check /v1/media/charges first.
 	"media_charge_unconfirmed": true,
+	// SPEC-006-R033 video job refusals that a retry cannot change: poll
+	// GET /v1/videos/{id} instead of retrying content or cancel.
+	"video_model_not_found": true, "video_not_found": true, "video_not_ready": true,
+	"video_already_completed": true, "video_expired": true, "video_request_rejected": true,
 	// #2362: the daily token quota refills only at X-RateLimit-Reset (the
 	// next UTC day), so an automatic retry cannot succeed now. Agrees with
 	// the coordinator's table.

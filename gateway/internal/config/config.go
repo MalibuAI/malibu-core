@@ -74,6 +74,15 @@ type RouterBackendConfig struct {
 	// ImageMaxConcurrency caps image jobs in flight per gateway instance,
 	// separately from chat streams (default 4; each job may hold tens of MiB).
 	ImageMaxConcurrency int `yaml:"image_max_concurrency,omitempty" json:"image_max_concurrency,omitempty"`
+	// VideoModels are routed asynchronous video models (SPEC-006-R033).
+	VideoModels []RouterBackendVideoModelConfig `yaml:"video_models,omitempty" json:"video_models,omitempty"`
+	// VideoMaxActivePerAccount and VideoMaxActive cap video jobs that are
+	// not yet terminal (defaults 2 and 32).
+	VideoMaxActivePerAccount int `yaml:"video_max_active_per_account,omitempty" json:"video_max_active_per_account,omitempty"`
+	VideoMaxActive           int `yaml:"video_max_active,omitempty" json:"video_max_active,omitempty"`
+	// VideoMaxCreatesPerHour caps video jobs one account may create per
+	// hour (default 30).
+	VideoMaxCreatesPerHour int `yaml:"video_max_creates_per_hour,omitempty" json:"video_max_creates_per_hour,omitempty"`
 }
 
 type RouterBackendDiscoveryConfig struct {
@@ -1510,10 +1519,13 @@ func validateRouterBackendConfig(rb RouterBackendConfig, keyHashSecret string) e
 			}
 		}
 	}
-	if len(rb.Models) == 0 && len(rb.ImageModels) == 0 && strings.TrimSpace(rb.SnapshotPath) == "" && !rb.Discovery.Enabled {
+	if len(rb.Models) == 0 && len(rb.ImageModels) == 0 && len(rb.VideoModels) == 0 && strings.TrimSpace(rb.SnapshotPath) == "" && !rb.Discovery.Enabled {
 		return fmt.Errorf("router_backend.models must contain at least one model when router_backend.enabled is true")
 	}
 	if err := ValidateRouterBackendImageModels(rb); err != nil {
+		return err
+	}
+	if err := ValidateRouterBackendVideoModels(rb); err != nil {
 		return err
 	}
 	return ValidateRouterBackendModels(rb, rb.Models)

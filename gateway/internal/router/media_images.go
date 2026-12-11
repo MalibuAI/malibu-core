@@ -72,12 +72,17 @@ type imageJobLimiter struct {
 }
 
 func (l *imageJobLimiter) acquire(account string, globalCap int) bool {
+	return l.acquireN(account, globalCap, imageAccountCap(globalCap))
+}
+
+// acquireN is acquire with an explicit per-account cap.
+func (l *imageJobLimiter) acquireN(account string, globalCap, perAccount int) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.byAccount == nil {
 		l.byAccount = map[string]int{}
 	}
-	if l.total >= max(globalCap, 1) || l.byAccount[account] >= imageAccountCap(globalCap) {
+	if l.total >= max(globalCap, 1) || l.byAccount[account] >= max(perAccount, 1) {
 		return false
 	}
 	l.total++
@@ -622,6 +627,9 @@ type mediaBillingHold struct {
 	Status       string `json:"status"`
 	MaxUnits     int64  `json:"max_units"`
 	BoundCredits int64  `json:"bound_credits"`
+	// ReapAfter is when the coordinator's stale-hold reaper refunds the
+	// hold (RFC 3339); video jobs end well before it.
+	ReapAfter string `json:"reap_after"`
 }
 
 type mediaBillingCloseRequest struct {
@@ -785,17 +793,23 @@ func (s *Server) confirmImageCharge(ctx context.Context, holdID string, delivere
 // transient failures. Confirmed (or already closed) jobs are sealed; an
 // unconfirmed close is journaled for recovery to re-send identically.
 func (s *Server) closeMediaJob(ctx context.Context, job imageJob, req mediaBillingCloseRequest) {
+	s.closeMediaHold(ctx, job.accountID, job.mediaRequestID, req)
+}
+
+// closeMediaHold is closeMediaJob for any media request journaled by its
+// admit record.
+func (s *Server) closeMediaHold(ctx context.Context, accountID, requestID string, req mediaBillingCloseRequest) {
 	var charge mediaBillingCharge
 	berr := s.callMediaBillingRetrying(ctx, mediaBillingClosePath, req, &charge, mediaBillingRetryWaits)
 	if berr == nil || mediaCloseAnswerIsFinal(berr.coordinatorCode) {
-		s.sealMediaAdmit(job.accountID, job.mediaRequestID)
+		s.sealMediaAdmit(accountID, requestID)
 		return
 	}
-	if err := s.writeMediaCloseEffect(job.accountID, job.mediaRequestID, req); err != nil {
+	if err := s.writeMediaCloseEffect(accountID, requestID, req); err != nil {
 		// The admit record is still unsealed; recovery re-admits and closes
 		// the hold failed.
 		slog.Warn("media close journal write failed; recovery will close the hold from its admit record",
-			"account_id", job.accountID, "request_id", job.mediaRequestID, "hold_id", req.HoldID, "error", err)
+			"account_id", accountID, "request_id", requestID, "hold_id", req.HoldID, "error", err)
 	}
 }
 

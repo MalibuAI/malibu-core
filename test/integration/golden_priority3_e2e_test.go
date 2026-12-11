@@ -143,6 +143,9 @@ func TestGoldenPriority3_RoutedBillingAdmitCloseAndBalanceDeduction(t *testing.T
 // integrationMediaImageModel is priced in the harness billing.media_rate_card.
 const integrationMediaImageModel = "integration/media-image"
 
+// integrationMediaVideoModel is priced per second in the same rate card.
+const integrationMediaVideoModel = "integration/media-video"
+
 // TestGoldenPriority3_MediaBillingAdmitCloseRefundAndLineItems exercises the
 // SPEC-005 §2.1e media lane against real coordinator + gateway binaries:
 //  1. POST /internal/media-billing/admit holds n x per-image price.

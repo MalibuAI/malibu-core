@@ -156,6 +156,10 @@ func (s *Store) Ping(ctx context.Context) error {
 //     binary handles, so a binary rollback needs no database restore. An older
 //     binary must still never RUN alongside a blue/green color: its startup
 //     sweep is not owner-scoped and would expire the color's live rows.
+//   - video_jobs (table, video_jobs.go; SPEC-006-R033). An older gateway
+//     ignores it; holds of jobs no newer gateway closes are refunded by the
+//     coordinator's stale-hold reaper. Rows are inserted with
+//     synchronous=FULL because they stand in for sealed journal records.
 //
 // At Open time the store reads the current applied version; if it
 // exceeds this constant the binary is older than the DB and refuses
@@ -280,6 +284,9 @@ func (s *Store) Migrate(ctx context.Context) error {
 		return err
 	}
 	if err := s.ensureReservationOwnerInstanceColumns(ctx); err != nil {
+		return err
+	}
+	if err := s.ensureVideoJobsTable(ctx); err != nil {
 		return err
 	}
 	// Stamp the schema version. We always insert v1 (preserves

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/augstar/macprovider-gateway/internal/settlement/journal"
+	"github.com/augstar/macprovider-gateway/internal/storage"
 )
 
 // Media jobs use the per-instance settlement journal (SPEC-006-R032 item 5,
@@ -246,11 +247,31 @@ func mediaCloseAnswerIsFinal(code string) bool {
 
 // mediaKindAbandonsOnRecovery reports a media kind whose job lives inside
 // one HTTP request, so an unsealed admit record with no live job means the
-// job is over and its hold can only be refunded. Synchronous images are;
-// an async kind (video, #66) outlives its request and must define its own
-// recovery before its records are re-driven.
+// job is over and its hold can only be refunded. Synchronous images are.
+// Video (media_videos.go) has its own recovery: its admit record is only
+// refunded when no job row exists (redriveVideoAdmitEffect). Any other
+// async kind must define its own recovery before its records are
+// re-driven.
 func mediaKindAbandonsOnRecovery(kind string) bool {
 	return kind == "image"
+}
+
+// videoJobRecorded reports whether a video admit reached its job row. The
+// row is written before the upstream create, so a request without one never
+// started an upstream job.
+func (s *Server) videoJobRecorded(ctx context.Context, requestID string) (bool, error) {
+	vs, ok := s.videoStore()
+	if !ok {
+		return false, errors.New("video job store unavailable")
+	}
+	_, err := vs.GetVideoJobByRequest(ctx, requestID)
+	switch {
+	case err == nil:
+		return true, nil
+	case errors.Is(err, storage.ErrNotFound):
+		return false, nil
+	}
+	return false, err
 }
 
 // mediaAnswerIsTransient reports a coordinator answer that says nothing
@@ -267,7 +288,23 @@ func mediaAnswerIsTransient(berr *mediaBillingError) bool {
 
 func (s *Server) redriveMediaAdmitEffect(ctx context.Context, j SettlementJournal, rec journal.Record) (string, error) {
 	key := rec.Key()
-	if !mediaKindAbandonsOnRecovery(rec.MediaKind) {
+	switch {
+	case rec.MediaKind == "video":
+		// A video job with a row belongs to the video poller (the row,
+		// written fully synced, is its durable record): this admit record
+		// is done.
+		found, err := s.videoJobRecorded(ctx, rec.RequestID)
+		if err != nil {
+			return "", errMediaJournalTransient
+		}
+		if found {
+			s.sealMediaJobIn(j, rec.AccountID, rec.RequestID)
+			s.journalAttempts.clear(key)
+			return journal.RecoveredSettled, nil
+		}
+		// No row: no upstream job was ever started, so any hold is
+		// refunded like an abandoned image job's.
+	case !mediaKindAbandonsOnRecovery(rec.MediaKind):
 		// Left for the kind's own recovery; never refunded by guesswork.
 		return journal.RecoveredRetry, nil
 	}

@@ -360,7 +360,7 @@ func TestMediaJournalCloseAnswersThatEndTheJob(t *testing.T) {
 // record is left alone until that kind defines its own recovery.
 func TestMediaJournalLeavesNonImageJobsAlone(t *testing.T) {
 	mr := newMediaJournalRig(t)
-	req := mediaBillingAdmitRequest{AccountID: "acct-img", RequestID: "vid_1", Model: "test/video-model", Kind: "video", Size: "1280x720", Quality: "standard", Units: 5, Funding: "auto"}
+	req := mediaBillingAdmitRequest{AccountID: "acct-img", RequestID: "aud_1", Model: "test/audio-model", Kind: "audio", Size: "1280x720", Quality: "standard", Units: 5, Funding: "auto"}
 	if err := mr.srv.writeMediaAdmitEffect(req); err != nil {
 		t.Fatal(err)
 	}
@@ -370,10 +370,10 @@ func TestMediaJournalLeavesNonImageJobsAlone(t *testing.T) {
 		}
 	}
 	if n := mr.srv.journalAttempts.next(journal.Key{AccountID: req.AccountID, RequestID: req.RequestID, Effect: journal.EffectMediaAdmit}); n != 1 {
-		t.Fatalf("leaving a video record alone consumed %d quarantine attempts", n-1)
+		t.Fatalf("leaving an audio record alone consumed %d quarantine attempts", n-1)
 	}
 	if len(mr.admits) != 0 || len(mr.closes) != 0 || len(mr.unsealed(t)) != 1 {
-		t.Fatalf("video record touched: admits %d closes %d unsealed %d", len(mr.admits), len(mr.closes), len(mr.unsealed(t)))
+		t.Fatalf("audio record touched: admits %d closes %d unsealed %d", len(mr.admits), len(mr.closes), len(mr.unsealed(t)))
 	}
 }
 

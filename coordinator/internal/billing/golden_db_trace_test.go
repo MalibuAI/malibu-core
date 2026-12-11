@@ -111,6 +111,17 @@ SELECT COALESCE(SUM(status = 'active'), 0), COALESCE(SUM(status = 'closed'), 0) 
 	case mediaClosed > 0:
 		mediaHoldStatus = "settled"
 	}
+	// media_job_charged: the latest settled media job billed at least one
+	// unit; an active (re-admitted) job has not been charged yet.
+	mediaJobCharged := 0
+	if mediaHoldStatus == "settled" {
+		var billed int64
+		var outcome string
+		if err := store.db.QueryRowContext(ctx, `
+SELECT outcome, billed_units FROM media_billing_charges WHERE account_id = ? ORDER BY charge_id DESC LIMIT 1`, account).Scan(&outcome, &billed); err == nil && outcome == MediaOutcomeSucceeded && billed >= 1 {
+			mediaJobCharged = 1
+		}
+	}
 	var mediaUSDCHeld, mediaPromoHeld int64
 	_ = store.db.QueryRowContext(ctx, `SELECT COALESCE(SUM(bound_credits), 0) FROM promo_credit_holds WHERE account_id = ? AND source_type = 'media' AND status <> 'charged'`, account).Scan(&mediaPromoHeld)
 	_ = store.db.QueryRowContext(ctx, `
@@ -183,21 +194,25 @@ SELECT COUNT(*)
 		t.Fatalf("PrepaidBalanceFor: %v", err)
 	}
 	return map[string]any{
-		"payment_status":         payStatus,
-		"deposit_intent_status":  intentStatus,
-		"tron_address_assigned":  tronAssigned,
-		"fleet_hold_status":      fleetHoldStatus,
-		"routed_hold_status":     routedHoldStatus,
-		"paid_units":             int(bal.PaidCredits / unitCredits),
-		"fleet_usdc_held":        int(fleetUSDCHeld / unitCredits),
-		"routed_usdc_held":       int(routedUSDCHeld / unitCredits),
-		"spent_units":            int(bal.SpentCredits / unitCredits),
-		"promo_granted":          int(bal.PromoGranted / unitCredits),
-		"fleet_promo_held":       int(fleetPromoHeld / unitCredits),
-		"routed_promo_held":      int(routedPromoHeld / unitCredits),
-		"media_hold_status":      mediaHoldStatus,
-		"media_usdc_held":        int(mediaUSDCHeld / unitCredits),
-		"media_promo_held":       int(mediaPromoHeld / unitCredits),
+		"payment_status":        payStatus,
+		"deposit_intent_status": intentStatus,
+		"tron_address_assigned": tronAssigned,
+		"fleet_hold_status":     fleetHoldStatus,
+		"routed_hold_status":    routedHoldStatus,
+		"paid_units":            int(bal.PaidCredits / unitCredits),
+		"fleet_usdc_held":       int(fleetUSDCHeld / unitCredits),
+		"routed_usdc_held":      int(routedUSDCHeld / unitCredits),
+		"spent_units":           int(bal.SpentCredits / unitCredits),
+		"promo_granted":         int(bal.PromoGranted / unitCredits),
+		"fleet_promo_held":      int(fleetPromoHeld / unitCredits),
+		"routed_promo_held":     int(routedPromoHeld / unitCredits),
+		"media_hold_status":     mediaHoldStatus,
+		"media_usdc_held":       int(mediaUSDCHeld / unitCredits),
+		"media_promo_held":      int(mediaPromoHeld / unitCredits),
+		"media_job_charged":     mediaJobCharged,
+		// Delivery happens in the gateway and is never persisted here; the
+		// coordinator side of the trace never delivers.
+		"media_output_delivered": 0,
 		"promo_spent":            int(bal.PromoSpent / unitCredits),
 		"affiliate_status":       affStatus,
 		"self_referral_detected": blockedCnt > 0,

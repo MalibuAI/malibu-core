@@ -44,7 +44,7 @@
     },
     "inference-loop": {
       "spec_file": "golden/specs/inference-loop.spec.json",
-      "spec_sha256": "cca042c0fda6fa6cd7d9fc637ab0a74024584d9b33e990cd0c586ce745969a6b",
+      "spec_sha256": "4952ffa6c1468595409646a6a131ce5a619625d825bf4d46162f441d3c9e68f1",
       "broken_config": "golden/specs/inference-loop.broken.json",
       "broken_sha256": "8da9771398d2f8423cf12de46a38f1555dc3f7e76ad99d3410c08a2156d0bf75",
       "modeled_files": [
@@ -88,7 +88,7 @@
     },
     "billing-settlement": {
       "spec_file": "golden/specs/billing-settlement.spec.json",
-      "spec_sha256": "91f9495bcb724bd2c2b18410bd275aa38b0c1e918614916427a1e8b8f28ac126",
+      "spec_sha256": "0b69fea586a96138cb2c8b611268eb37949831fdf163fbe8d51c9ff2afb42293",
       "broken_config": "golden/specs/billing-settlement.broken.json",
       "broken_sha256": "3cdee64440cdbf409e223ef11fde795d5d99d6367b5ae6186a217205886fe893",
       "modeled_files": [
@@ -120,6 +120,7 @@
         "coordinator/internal/prepaid/tron_hd.go",
         "coordinator/internal/routedbilling/service.go",
         "coordinator/internal/mediabilling/service.go",
+        "gateway/internal/router/media_images.go",
         "gateway/internal/router/affiliate.go",
         "gateway/internal/router/prepaid.go",
         "gateway/internal/router/key_budgets.go",

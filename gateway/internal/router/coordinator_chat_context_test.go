@@ -81,6 +81,8 @@ func TestEveryCoordinatorChatBuilderNegotiatesSignedFinality(t *testing.T) {
 		"public_feeds.go:fetchPublicFeed":                                 true, // GET public stats and rate-card feeds
 		"receipts.go:fetchCoordinatorBuyerReceipt":                        true, // GET /internal/settlement/receipts
 		"router_backend.go:newRoutedChatRequest":                          true, // POST configured outbound router backend
+		"router_backend.go:doCoordinatorBillingJSON":                      true, // POST/GET coordinator /internal/{routed,media}-billing/*
+		"media_images.go:callImageUpstream":                               true, // POST configured image upstream /v1/images/*
 		"router_backend.go:runFlopProofWorker":                            true, // POST coordinator /internal/flop/routed-execution
 		"router_discovery.go:fetchDiscoveredModelsFromSource":             true, // GET configured outbound router /v1/models
 		"server.go:handleStickyDelete":                                    true, // DELETE operator /internal/sticky

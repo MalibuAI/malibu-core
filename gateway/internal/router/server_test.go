@@ -7871,6 +7871,9 @@ func TestBYOMNonSettlementUnavailableIsPermanent(t *testing.T) {
 // the CURRENT known set has no silent gaps, and giving the next audit
 // round a single, greppable checklist to diff a fresh sweep against.
 var gatewayEmittedErrorCodes = []string{
+	"media_billing_unavailable", "image_upstream_error", "image_upstream_timeout", "image_model_not_found",
+	"image_edits_unsupported", "image_url_delivery_unsupported", "image_request_rejected", "media_model_unpriced",
+	"media_billing_unsupported", "media_charge_unconfirmed",
 	"context_length_exceeded",
 	"account_blocked", "account_inactive", "account_concurrency_exceeded", "account_create_failed",
 	"account_lookup_failed", "account_request_rate_exceeded", "admin_state_write_failed",

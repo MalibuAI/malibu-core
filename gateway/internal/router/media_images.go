@@ -1,0 +1,1021 @@
+package router
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"image"
+	_ "image/jpeg" // image.DecodeConfig for uploads
+	_ "image/png"  // image.DecodeConfig for uploads
+	"io"
+	"mime"
+	"mime/multipart"
+	"net/http"
+	"net/textproto"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/augstar/macprovider-gateway/internal/config"
+)
+
+// SPEC-006 §5.12: routed image generation on POST /v1/images/generations and
+// POST /v1/images/edits, billed per image through the coordinator media lane
+// (SPEC-005 §2.1e). Images are returned inline as b64_json only, and only
+// after the coordinator confirms a succeeded charge. Nothing is stored.
+
+const (
+	mediaBillingAdmitPath   = "/internal/media-billing/admit"
+	mediaBillingClosePath   = "/internal/media-billing/close"
+	mediaBillingChargesPath = "/internal/media-billing/charges"
+
+	// imageGenerationsMaxBody bounds a JSON generations request.
+	imageGenerationsMaxBody = 256 << 10
+	// imageEditsMaxBody bounds a multipart edits request (images + mask).
+	imageEditsMaxBody = 32 << 20
+	// imageEditsMaxFiles bounds the input images of one edit.
+	imageEditsMaxFiles = 16
+	// imagePromptMaxChars bounds a prompt.
+	imagePromptMaxChars = 32000
+	// imageUpstreamMaxBody bounds an upstream answer (16 inline images).
+	// Worst-case memory is about image_max_concurrency x (edit input +
+	// this + its re-encode).
+	imageUpstreamMaxBody = 64 << 20
+	// imageWriteTimeout bounds writing the delivered images.
+	imageWriteTimeout = 2 * time.Minute
+	// imageJobsPerAccount is the most concurrent image jobs one account may
+	// hold; imageAccountCap keeps it a quarter of the instance cap so one
+	// account can never fill every slot.
+	imageJobsPerAccount = 4
+	// imageBodyReadTimeout bounds reading a request body, so a slow upload
+	// cannot hold a job slot for the server-wide read timeout.
+	imageGenerationsReadTimeout = 10 * time.Second
+	imageEditsReadTimeout       = 20 * time.Second
+	// imageDrainReserve is how much of a SIGTERM drain is kept for aborted
+	// jobs to close their holds and answer.
+	imageDrainReserve = 10 * time.Second
+	// mediaChargesMaxBody bounds the coordinator charges answer.
+	mediaChargesMaxBody = 1 << 20
+)
+
+// imageJobLimiter caps concurrent image jobs per account and overall.
+type imageJobLimiter struct {
+	mu        sync.Mutex
+	total     int
+	byAccount map[string]int
+}
+
+func (l *imageJobLimiter) acquire(account string, globalCap int) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.byAccount == nil {
+		l.byAccount = map[string]int{}
+	}
+	if l.total >= max(globalCap, 1) || l.byAccount[account] >= imageAccountCap(globalCap) {
+		return false
+	}
+	l.total++
+	l.byAccount[account]++
+	return true
+}
+
+// imageAccountCap is the per-account share of an instance cap: a quarter of
+// it, at least 1 and at most imageJobsPerAccount.
+func imageAccountCap(globalCap int) int {
+	return min(imageJobsPerAccount, max(1, globalCap/4))
+}
+
+// imageDrainState lets a SIGTERM drain end image jobs cleanly: no new job
+// is admitted, and an upstream call still running near the drain deadline is
+// aborted so its hold closes failed (refunded) while the process can still
+// answer the buyer, instead of being cut off with the hold open.
+type imageDrainState struct {
+	once     sync.Once
+	mu       sync.Mutex
+	draining bool
+	abort    context.Context
+	cancel   context.CancelFunc
+}
+
+func (d *imageDrainState) init() {
+	d.once.Do(func() { d.abort, d.cancel = context.WithCancel(context.Background()) })
+}
+
+func (d *imageDrainState) isDraining() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.draining
+}
+
+func (d *imageDrainState) aborted() context.Context {
+	d.init()
+	return d.abort
+}
+
+// BeginImageDrain is called on SIGTERM with the HTTP drain bound. It refuses
+// new image jobs at once and aborts in-flight upstream calls with enough of
+// the drain left to close their holds and answer.
+func (s *Server) BeginImageDrain(drain time.Duration) {
+	d := &s.imageDrain
+	d.init()
+	d.mu.Lock()
+	if d.draining {
+		d.mu.Unlock()
+		return
+	}
+	d.draining = true
+	d.mu.Unlock()
+	reserve := min(imageDrainReserve, drain/2)
+	time.AfterFunc(drain-reserve, d.cancel)
+}
+
+func (l *imageJobLimiter) release(account string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.total--
+	if l.byAccount[account]--; l.byAccount[account] <= 0 {
+		delete(l.byAccount, account)
+	}
+}
+
+var imageUpstreamTransport = cloneTransportWithHeaderTimeout(time.Duration(config.MaxImageModelTimeoutSeconds) * time.Second)
+
+// imageJob is one validated image request.
+type imageJob struct {
+	model          config.RouterBackendImageModelConfig
+	edit           bool
+	prompt         string
+	n              int
+	size           string
+	quality        string
+	outputFormat   string
+	background     string
+	moderation     string
+	style          string
+	images         []imageUpload
+	mask           *imageUpload
+	accountID      string
+	keyID          string
+	mediaRequestID string
+}
+
+type imageUpload struct {
+	filename    string
+	contentType string
+	data        []byte
+}
+
+// imageRequestError is a buyer-facing validation refusal.
+type imageRequestError struct {
+	status int
+	typ    string
+	code   string
+	msg    string
+}
+
+func (e *imageRequestError) write(w http.ResponseWriter) {
+	writeError(w, e.status, e.typ, e.code, e.msg)
+}
+
+func badImageRequest(msg string) *imageRequestError {
+	return &imageRequestError{status: http.StatusBadRequest, typ: "invalid_request_error", code: "invalid_request", msg: msg}
+}
+
+func (s *Server) imageModels() []config.RouterBackendImageModelConfig {
+	if s.routerBackend == nil {
+		return nil
+	}
+	return s.routerBackend.cfg.ImageModels
+}
+
+func (s *Server) matchImageModel(model string) (config.RouterBackendImageModelConfig, bool) {
+	want := strings.ToLower(strings.TrimSpace(model))
+	if want == "" {
+		return config.RouterBackendImageModelConfig{}, false
+	}
+	for _, m := range s.imageModels() {
+		if m.ID == want {
+			return m, true
+		}
+		for _, a := range m.Aliases {
+			if strings.ToLower(strings.TrimSpace(a)) == want {
+				return m, true
+			}
+		}
+	}
+	return config.RouterBackendImageModelConfig{}, false
+}
+
+func (s *Server) handleImageGenerations(w http.ResponseWriter, r *http.Request) {
+	s.handleImages(w, r, false)
+}
+
+func (s *Server) handleImageEdits(w http.ResponseWriter, r *http.Request) {
+	s.handleImages(w, r, true)
+}
+
+func (s *Server) handleImages(w http.ResponseWriter, r *http.Request, edit bool) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
+		return
+	}
+	validation, ok := s.requireBearer(w, r)
+	if !ok {
+		return
+	}
+	if len(s.imageModels()) == 0 {
+		writeError(w, http.StatusNotFound, "invalid_request_error", "image_model_not_found", "No image generation models are available")
+		return
+	}
+	// SPEC-006-R030 gates for every plaintext routed lane, before the body
+	// is read: an invalid privacy header is refused like any non-pool mode.
+	mode, modeOK := requestedPrivacyMode(r)
+	if !modeOK || len(r.Header.Values(privacyClassHeader)) > 0 {
+		mode = ""
+	}
+	if ref := s.routedLaneRefusalFor(r, validation.AccountID, mode, validation.PrivacyRequired); ref != nil {
+		writeError(w, ref.status, ref.typ, ref.code, ref.msg)
+		return
+	}
+	maxBody := int64(imageGenerationsMaxBody)
+	if edit {
+		maxBody = imageEditsMaxBody
+	}
+	if r.ContentLength > maxBody {
+		writeError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large", "Request body too large")
+		return
+	}
+	// An unfunded instant-signup account could never pass the media admit;
+	// refuse it before it can hold a job slot with a slow upload.
+	// A funded instant account whose marker is stale is re-probed once (the
+	// probe has its own per-account cooldown).
+	if s.isInstantSignupBounded(validation.AccountID) &&
+		!s.probePrepaidBalanceAndNote(r.Context(), validation.AccountID) {
+		writeError(w, http.StatusPaymentRequired, "insufficient_balance", "insufficient_balance", "Insufficient balance. "+malibuPlansOffer+".")
+		return
+	}
+	if s.imageDrain.isDraining() {
+		writeError(w, http.StatusServiceUnavailable, "server_error", "routed_backend_busy", "The gateway is restarting; retry shortly")
+		return
+	}
+	// Rate and concurrency admission come before any body bytes are held.
+	if !s.admitChatStart(w, r, validation.AccountID) {
+		return
+	}
+	if !s.imageJobs.acquire(validation.AccountID, s.routerBackend.cfg.ImageJobConcurrency()) {
+		writeError(w, http.StatusTooManyRequests, "rate_limit_error", "routed_backend_busy", "Too many image jobs in progress; retry shortly")
+		return
+	}
+	readTimeout := imageGenerationsReadTimeout
+	if edit {
+		readTimeout = imageEditsReadTimeout
+	}
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(readTimeout))
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { s.imageJobs.release(validation.AccountID) }) }
+	defer release()
+	var job imageJob
+	var reqErr *imageRequestError
+	if edit {
+		job, reqErr = s.parseImageEdit(w, r)
+	} else {
+		job, reqErr = s.parseImageGeneration(w, r)
+	}
+	if reqErr != nil {
+		// Keep the read deadline and drop the connection, so an unread
+		// remainder can never be trickled in without a deadline.
+		w.Header().Set("Connection", "close")
+		reqErr.write(w)
+		return
+	}
+	// Consume any remainder (bounded by the body limit and the deadline),
+	// then clear the deadline so it can never cancel the request context
+	// while the job runs (as oversize_body.go does).
+	if _, err := io.Copy(io.Discard, r.Body); err != nil {
+		w.Header().Set("Connection", "close")
+		badImageRequest("request body could not be read").write(w)
+		return
+	}
+	_ = http.NewResponseController(w).SetReadDeadline(time.Time{})
+	job.accountID = validation.AccountID
+	job.keyID = validation.KeyID
+	// SPEC-005 §2.1e.3: media request ids are minted here, in their own
+	// namespace, never taken from the caller.
+	job.mediaRequestID = "img_" + newUUID()
+	w.Header().Set("X-Request-ID", job.mediaRequestID)
+	s.runImageJob(w, r, job, release)
+}
+
+// imageGenerationBody is the accepted generations JSON. Unknown fields are
+// refused so a misspelled option never silently changes the price.
+type imageGenerationBody struct {
+	Model             string  `json:"model"`
+	Prompt            string  `json:"prompt"`
+	N                 *int    `json:"n"`
+	Size              *string `json:"size"`
+	Quality           *string `json:"quality"`
+	ResponseFormat    *string `json:"response_format"`
+	OutputFormat      *string `json:"output_format"`
+	OutputCompression *int    `json:"output_compression"`
+	Background        *string `json:"background"`
+	Moderation        *string `json:"moderation"`
+	Style             *string `json:"style"`
+	User              *string `json:"user"`
+}
+
+func (s *Server) parseImageGeneration(w http.ResponseWriter, r *http.Request) (imageJob, *imageRequestError) {
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, imageGenerationsMaxBody))
+	if err != nil {
+		drainIfMaxBytesExceeded(w, r, err, imageGenerationsMaxBody+1)
+		return imageJob{}, &imageRequestError{status: http.StatusRequestEntityTooLarge, typ: "invalid_request_error", code: "request_too_large", msg: "Request body too large"}
+	}
+	var body imageGenerationBody
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&body); err != nil {
+		return imageJob{}, badImageRequest("Request body must be a JSON object with supported image fields")
+	}
+	if dec.More() {
+		return imageJob{}, badImageRequest("Request body must be a single JSON object")
+	}
+	if body.OutputCompression != nil {
+		return imageJob{}, badImageRequest("output_compression is not supported")
+	}
+	fields := imageFields{
+		model: body.Model, prompt: body.Prompt, n: body.N, size: body.Size, quality: body.Quality,
+		responseFormat: body.ResponseFormat, outputFormat: body.OutputFormat, background: body.Background,
+		moderation: body.Moderation, style: body.Style,
+	}
+	return s.buildImageJob(fields, false)
+}
+
+type imageFields struct {
+	model, prompt                                                              string
+	n                                                                          *int
+	size, quality, responseFormat, outputFormat, background, moderation, style *string
+}
+
+var (
+	imageOutputFormats = map[string]bool{"png": true, "jpeg": true, "webp": true}
+	imageBackgrounds   = map[string]bool{"auto": true, "transparent": true, "opaque": true}
+	imageModerations   = map[string]bool{"auto": true, "low": true}
+	imageStyles        = map[string]bool{"vivid": true, "natural": true}
+)
+
+func optionalImageToken(v *string, allowed map[string]bool, name string) (string, *imageRequestError) {
+	if v == nil {
+		return "", nil
+	}
+	t := config.NormalizeImageToken(*v)
+	if !allowed[t] {
+		return "", badImageRequest(fmt.Sprintf("%s is not supported: %q", name, *v))
+	}
+	return t, nil
+}
+
+func (s *Server) buildImageJob(f imageFields, edit bool) (imageJob, *imageRequestError) {
+	model, ok := s.matchImageModel(f.model)
+	if !ok {
+		return imageJob{}, &imageRequestError{status: http.StatusNotFound, typ: "invalid_request_error", code: "image_model_not_found", msg: "Unknown image model"}
+	}
+	if edit && !model.Edits {
+		return imageJob{}, &imageRequestError{status: http.StatusBadRequest, typ: "invalid_request_error", code: "image_edits_unsupported", msg: "This model does not support image edits"}
+	}
+	prompt := strings.TrimSpace(f.prompt)
+	if prompt == "" {
+		return imageJob{}, badImageRequest("prompt is required")
+	}
+	if len([]rune(prompt)) > imagePromptMaxChars {
+		return imageJob{}, badImageRequest(fmt.Sprintf("prompt must be at most %d characters", imagePromptMaxChars))
+	}
+	job := imageJob{model: model, edit: edit, prompt: prompt, n: 1, size: model.Sizes[0], quality: model.Qualities[0]}
+	if f.n != nil {
+		job.n = *f.n
+	}
+	if job.n < 1 || job.n > model.MaxImages {
+		return imageJob{}, badImageRequest(fmt.Sprintf("n must be in [1, %d] for this model", model.MaxImages))
+	}
+	if f.size != nil {
+		job.size = config.NormalizeImageToken(*f.size)
+		if !model.HasSize(job.size) {
+			return imageJob{}, badImageRequest(fmt.Sprintf("size %q is not supported; use one of %s", *f.size, strings.Join(model.Sizes, ", ")))
+		}
+	}
+	if f.quality != nil {
+		job.quality = config.NormalizeImageToken(*f.quality)
+		if !model.HasQuality(job.quality) {
+			return imageJob{}, badImageRequest(fmt.Sprintf("quality %q is not supported; use one of %s", *f.quality, strings.Join(model.Qualities, ", ")))
+		}
+	}
+	if f.responseFormat != nil {
+		switch config.NormalizeImageToken(*f.responseFormat) {
+		case "b64_json":
+		case "url":
+			return imageJob{}, &imageRequestError{status: http.StatusBadRequest, typ: "invalid_request_error", code: "image_url_delivery_unsupported", msg: "response_format \"url\" is not available yet; use \"b64_json\""}
+		default:
+			return imageJob{}, badImageRequest("response_format must be \"b64_json\"")
+		}
+	}
+	var reqErr *imageRequestError
+	if job.outputFormat, reqErr = optionalImageToken(f.outputFormat, imageOutputFormats, "output_format"); reqErr != nil {
+		return imageJob{}, reqErr
+	}
+	if job.background, reqErr = optionalImageToken(f.background, imageBackgrounds, "background"); reqErr != nil {
+		return imageJob{}, reqErr
+	}
+	if job.moderation, reqErr = optionalImageToken(f.moderation, imageModerations, "moderation"); reqErr != nil {
+		return imageJob{}, reqErr
+	}
+	if job.style, reqErr = optionalImageToken(f.style, imageStyles, "style"); reqErr != nil {
+		return imageJob{}, reqErr
+	}
+	return job, nil
+}
+
+func (s *Server) parseImageEdit(w http.ResponseWriter, r *http.Request) (imageJob, *imageRequestError) {
+	mediaType, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || mediaType != "multipart/form-data" || params["boundary"] == "" {
+		return imageJob{}, badImageRequest("image edits must be sent as multipart/form-data")
+	}
+	mr := multipart.NewReader(http.MaxBytesReader(w, r.Body, imageEditsMaxBody), params["boundary"])
+	var f imageFields
+	var images []imageUpload
+	var mask *imageUpload
+	str := func(v string) *string { return &v }
+	for {
+		part, err := mr.NextPart()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			var mbe *http.MaxBytesError
+			if errors.As(err, &mbe) {
+				return imageJob{}, &imageRequestError{status: http.StatusRequestEntityTooLarge, typ: "invalid_request_error", code: "request_too_large", msg: "Request body too large"}
+			}
+			return imageJob{}, badImageRequest("multipart body is malformed")
+		}
+		name := part.FormName()
+		data, err := io.ReadAll(part)
+		_ = part.Close()
+		if err != nil {
+			var mbe *http.MaxBytesError
+			if errors.As(err, &mbe) {
+				return imageJob{}, &imageRequestError{status: http.StatusRequestEntityTooLarge, typ: "invalid_request_error", code: "request_too_large", msg: "Request body too large"}
+			}
+			return imageJob{}, badImageRequest("multipart body is malformed")
+		}
+		switch name {
+		case "image", "image[]":
+			if len(images) >= imageEditsMaxFiles {
+				return imageJob{}, badImageRequest(fmt.Sprintf("at most %d input images are allowed", imageEditsMaxFiles))
+			}
+			up, reqErr := imageUploadFromPart(data)
+			if reqErr != nil {
+				return imageJob{}, reqErr
+			}
+			images = append(images, up)
+		case "mask":
+			if mask != nil {
+				return imageJob{}, badImageRequest("only one mask is allowed")
+			}
+			up, reqErr := imageUploadFromPart(data)
+			if reqErr != nil {
+				return imageJob{}, reqErr
+			}
+			mask = &up
+		case "model":
+			f.model = string(data)
+		case "prompt":
+			f.prompt = string(data)
+		case "n":
+			n, err := strconv.Atoi(strings.TrimSpace(string(data)))
+			if err != nil {
+				return imageJob{}, badImageRequest("n must be an integer")
+			}
+			f.n = &n
+		case "size":
+			f.size = str(string(data))
+		case "quality":
+			f.quality = str(string(data))
+		case "response_format":
+			f.responseFormat = str(string(data))
+		case "output_format":
+			f.outputFormat = str(string(data))
+		case "background":
+			f.background = str(string(data))
+		case "moderation":
+			f.moderation = str(string(data))
+		case "user":
+		default:
+			return imageJob{}, badImageRequest(fmt.Sprintf("unsupported field %q", name))
+		}
+	}
+	if len(images) == 0 {
+		return imageJob{}, badImageRequest("at least one image is required")
+	}
+	job, reqErr := s.buildImageJob(f, true)
+	if reqErr != nil {
+		return imageJob{}, reqErr
+	}
+	job.images, job.mask = images, mask
+	return job, nil
+}
+
+func imageUploadFromPart(data []byte) (imageUpload, *imageRequestError) {
+	if len(data) == 0 {
+		return imageUpload{}, badImageRequest("uploaded images must not be empty")
+	}
+	ct, ok := sniffImage(data)
+	if !ok {
+		return imageUpload{}, badImageRequest("uploaded images must be valid PNG, JPEG or WebP images")
+	}
+	name := "image"
+	switch ct {
+	case "image/png":
+		name += ".png"
+	case "image/jpeg":
+		name += ".jpg"
+	case "image/webp":
+		name += ".webp"
+	}
+	return imageUpload{filename: name, contentType: ct, data: data}, nil
+}
+
+// sniffImage accepts PNG and JPEG only when their header decodes, and WebP
+// only with a well-formed RIFF/WEBP container and a known first chunk.
+func sniffImage(data []byte) (string, bool) {
+	ct := http.DetectContentType(data)
+	switch ct {
+	case "image/png", "image/jpeg":
+		cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
+		return ct, err == nil && cfg.Width > 0 && cfg.Height > 0
+	case "image/webp":
+		if len(data) < 16 || string(data[0:4]) != "RIFF" || string(data[8:12]) != "WEBP" {
+			return "", false
+		}
+		switch string(data[12:16]) {
+		case "VP8 ", "VP8L", "VP8X":
+			return ct, true
+		}
+	}
+	return "", false
+}
+
+// Media billing wire types (coordinator/internal/mediabilling).
+type mediaBillingAdmitRequest struct {
+	AccountID string `json:"account_id"`
+	RequestID string `json:"request_id"`
+	Model     string `json:"model"`
+	Kind      string `json:"kind"`
+	Size      string `json:"size"`
+	Quality   string `json:"quality"`
+	Units     int64  `json:"units"`
+	Funding   string `json:"funding"`
+	KeyID     string `json:"key_id,omitempty"`
+}
+
+type mediaBillingHold struct {
+	HoldID       string `json:"hold_id"`
+	Status       string `json:"status"`
+	MaxUnits     int64  `json:"max_units"`
+	BoundCredits int64  `json:"bound_credits"`
+}
+
+type mediaBillingCloseRequest struct {
+	HoldID         string `json:"hold_id"`
+	Outcome        string `json:"outcome"`
+	DeliveredUnits int64  `json:"delivered_units"`
+}
+
+type mediaBillingCharge struct {
+	HoldID      string `json:"hold_id"`
+	Outcome     string `json:"outcome"`
+	BilledUnits int64  `json:"billed_units"`
+}
+
+// mediaBillingError is a coordinator refusal mapped to the buyer answer.
+type mediaBillingError struct {
+	status          int
+	typ, code, msg  string
+	coordinatorCode string
+}
+
+func mediaBillingUnavailable() *mediaBillingError {
+	return &mediaBillingError{status: http.StatusServiceUnavailable, typ: "server_error", code: "media_billing_unavailable", msg: "Image billing is temporarily unavailable; retry shortly"}
+}
+
+func (s *Server) callMediaBilling(ctx context.Context, path string, payload any, out any) *mediaBillingError {
+	call := s.doCoordinatorBillingJSON(ctx, http.MethodPost, path, payload, routedBillingTimeout, 64<<10)
+	if call.transportFailed || call.status >= 500 {
+		return mediaBillingUnavailable()
+	}
+	if call.status >= 200 && call.status < 300 {
+		if err := json.Unmarshal(call.body, out); err != nil {
+			return mediaBillingUnavailable()
+		}
+		return nil
+	}
+	var env struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	_ = json.Unmarshal(call.body, &env)
+	e := mediaBillingUnavailable()
+	// Any coordinator answer with a code is definite; an empty code (an
+	// unexpected 4xx) is treated as definite too, never as success.
+	e.coordinatorCode = env.Error.Code
+	if e.coordinatorCode == "" {
+		e.coordinatorCode = "unknown"
+	}
+	switch env.Error.Code {
+	case "media_model_unpriced":
+		e.status, e.typ, e.code, e.msg = http.StatusBadRequest, "invalid_request_error", "media_model_unpriced", "This image model, size and quality has no active price"
+	case "insufficient_balance", "key_budget_exceeded", "allowance_exhausted":
+		e.status, e.typ, e.code, e.msg = buyerBalanceRefusal(env.Error.Code, "image generation")
+	case "media_billing_unsupported":
+		e.status, e.typ, e.code, e.msg = http.StatusForbidden, "permission_error", "media_billing_unsupported", "Account billing mode is unsupported for image generation"
+	}
+	// media_hold_conflict, media_hold_settled, invalid_request and anything
+	// else stay media_billing_unavailable: the gateway mints every id and
+	// body, so these are never the caller's to fix, and the job must not run
+	// or deliver.
+	return e
+}
+
+// mediaBillingRetryWaits paces re-sends of an identical admit or close; both
+// are idempotent on the coordinator (SPEC-005 §2.1e items 3-4).
+var mediaBillingRetryWaits = []time.Duration{0, 150 * time.Millisecond, 400 * time.Millisecond}
+
+// imageChargeConfirmWindow bounds how long a completed job keeps re-sending
+// its succeeded close before it settles the outcome another way.
+var imageChargeConfirmWindow = 30 * time.Second
+
+// callMediaBillingRetrying re-sends an identical request on transient
+// failures only, detached from the buyer's connection.
+func (s *Server) callMediaBillingRetrying(ctx context.Context, path string, payload any, out any, waits []time.Duration) *mediaBillingError {
+	ctx = context.WithoutCancel(ctx)
+	var last *mediaBillingError
+	for _, wait := range waits {
+		if wait > 0 {
+			time.Sleep(wait)
+		}
+		if last = s.callMediaBilling(ctx, path, payload, out); last == nil || last.coordinatorCode != "" {
+			return last
+		}
+	}
+	return last
+}
+
+// imageChargeState is what the gateway knows about a completed job's charge.
+type imageChargeState int
+
+const (
+	imageChargeUnknown imageChargeState = iota
+	imageChargeConfirmed
+	imageChargeRefunded
+)
+
+// confirmImageCharge settles a completed job (SPEC-006-R032 item 5). It
+// re-sends the identical succeeded close for imageChargeConfirmWindow. If
+// that never confirms, it asks for a failed close: a 200 means the refund is
+// confirmed; media_hold_settled means the succeeded charge did land. Only a
+// charge for this hold billing between 1 and delivered images counts.
+func (s *Server) confirmImageCharge(ctx context.Context, holdID string, delivered int64) (int64, imageChargeState) {
+	ctx = context.WithoutCancel(ctx)
+	valid := func(c mediaBillingCharge) bool {
+		return c.HoldID == holdID && c.Outcome == "succeeded" && c.BilledUnits >= 1 && c.BilledUnits <= delivered
+	}
+	deadline := time.Now().Add(imageChargeConfirmWindow)
+	wait := 150 * time.Millisecond
+	for attempt := 0; ; attempt++ {
+		var charge mediaBillingCharge
+		berr := s.callMediaBilling(ctx, mediaBillingClosePath, mediaBillingCloseRequest{HoldID: holdID, Outcome: "succeeded", DeliveredUnits: delivered}, &charge)
+		switch {
+		case berr == nil && valid(charge):
+			return charge.BilledUnits, imageChargeConfirmed
+		case berr == nil:
+			// A charge that does not match what was sent is never delivered
+			// against, and its state is not this gateway's to guess.
+			return 0, imageChargeUnknown
+		case berr.coordinatorCode == "media_hold_settled":
+			// Closed differently (the reaper refunded it): nothing charged.
+			return 0, imageChargeRefunded
+		case berr.coordinatorCode != "":
+			return 0, imageChargeUnknown
+		}
+		if time.Now().Add(wait).After(deadline) || s.imageDrain.aborted().Err() != nil {
+			break
+		}
+		time.Sleep(wait)
+		wait = min(wait*2, 4*time.Second)
+	}
+	var charge mediaBillingCharge
+	berr := s.callMediaBillingRetrying(ctx, mediaBillingClosePath, mediaBillingCloseRequest{HoldID: holdID, Outcome: "failed"}, &charge, mediaBillingRetryWaits)
+	switch {
+	case berr == nil && charge.HoldID == holdID && charge.Outcome == "failed":
+		return 0, imageChargeRefunded
+	case berr != nil && berr.coordinatorCode == "media_hold_settled":
+		// Closed some other way. An identical succeeded close returns the
+		// stored line item only if that is what committed; a refund (the
+		// reaper) answers media_hold_settled again.
+		var stored mediaBillingCharge
+		berr = s.callMediaBillingRetrying(ctx, mediaBillingClosePath, mediaBillingCloseRequest{HoldID: holdID, Outcome: "succeeded", DeliveredUnits: delivered}, &stored, mediaBillingRetryWaits)
+		switch {
+		case berr == nil && valid(stored):
+			return stored.BilledUnits, imageChargeConfirmed
+		case berr != nil && berr.coordinatorCode == "media_hold_settled":
+			return 0, imageChargeRefunded
+		}
+	}
+	return 0, imageChargeUnknown
+}
+
+func (s *Server) runImageJob(w http.ResponseWriter, r *http.Request, job imageJob, release func()) {
+	// Admission is detached from the buyer's connection and re-sent on
+	// transient failures (an identical admit returns the stored hold), so a
+	// lost answer does not strand a hold the gateway never learned about.
+	var hold mediaBillingHold
+	if berr := s.callMediaBillingRetrying(r.Context(), mediaBillingAdmitPath, mediaBillingAdmitRequest{
+		AccountID: job.accountID, RequestID: job.mediaRequestID, Model: job.model.ID, Kind: "image",
+		Size: job.size, Quality: job.quality, Units: int64(job.n), Funding: "auto", KeyID: job.keyID,
+	}, &hold, mediaBillingRetryWaits); berr != nil {
+		writeError(w, berr.status, berr.typ, berr.code, berr.msg)
+		return
+	}
+	if strings.TrimSpace(hold.HoldID) == "" || hold.Status != "active" || hold.MaxUnits != int64(job.n) {
+		// Never run a job the coordinator did not hold for exactly.
+		if hold.HoldID != "" && hold.Status == "active" {
+			var charge mediaBillingCharge
+			_ = s.callMediaBillingRetrying(r.Context(), mediaBillingClosePath, mediaBillingCloseRequest{HoldID: hold.HoldID, Outcome: "failed"}, &charge, mediaBillingRetryWaits)
+		}
+		writeError(w, http.StatusServiceUnavailable, "server_error", "media_billing_unavailable", "Image billing is temporarily unavailable; retry shortly")
+		return
+	}
+
+	// An admitted generation always runs to completion, detached from the
+	// buyer's connection; a completed job is charged even if the buyer left
+	// (operator decision, SPEC-005 §2.1e item 9, SPEC-006-R032 item 5).
+	upCtx, cancelUp := context.WithCancel(context.WithoutCancel(r.Context()))
+	stopAbort := context.AfterFunc(s.imageDrain.aborted(), cancelUp)
+	result, upErr := s.callImageUpstream(upCtx, job)
+	stopAbort()
+	cancelUp()
+	if upErr != nil {
+		outcome := "failed"
+		if upErr.code == "image_upstream_timeout" {
+			outcome = "timed_out"
+		}
+		var charge mediaBillingCharge
+		_ = s.callMediaBillingRetrying(r.Context(), mediaBillingClosePath, mediaBillingCloseRequest{HoldID: hold.HoldID, Outcome: outcome}, &charge, mediaBillingRetryWaits)
+		writeError(w, upErr.status, upErr.typ, upErr.code, upErr.msg)
+		return
+	}
+	delivered := int64(min(len(result.Data), job.n))
+	billed, state := s.confirmImageCharge(r.Context(), hold.HoldID, delivered)
+	release()
+	// SPEC-005 §2.1e.4: deliver only after a confirmed succeeded charge.
+	switch state {
+	case imageChargeRefunded:
+		writeError(w, http.StatusServiceUnavailable, "server_error", "media_billing_unavailable", "Image billing could not confirm the charge; the job was not delivered and was not charged")
+		return
+	case imageChargeUnknown:
+		writeError(w, http.StatusBadGateway, "server_error", "media_charge_unconfirmed", "Image billing could not confirm whether this job was charged, so the images were not delivered. Check GET /v1/media/charges for request "+job.mediaRequestID+" before retrying")
+		return
+	}
+	out := imageGenerationResponse{Created: result.Created, Data: result.Data[:billed]}
+	if out.Created == 0 {
+		out.Created = time.Now().Unix()
+	}
+	if job.outputFormat != "" {
+		out.OutputFormat = job.outputFormat
+	}
+	// A slow reader cannot hold the write forever.
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(imageWriteTimeout))
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(out)
+}
+
+type imageDatum struct {
+	B64JSON       string `json:"b64_json"`
+	RevisedPrompt string `json:"revised_prompt,omitempty"`
+}
+
+type imageGenerationResponse struct {
+	Created      int64        `json:"created"`
+	Data         []imageDatum `json:"data"`
+	OutputFormat string       `json:"output_format,omitempty"`
+}
+
+// callImageUpstream sends the rebuilt request and keeps only valid inline
+// images from the answer; no upstream header or other field is relayed.
+func (s *Server) callImageUpstream(ctx context.Context, job imageJob) (imageGenerationResponse, *imageRequestError) {
+	baseURL := strings.TrimRight(job.model.BaseURL, "/")
+	apiKey := job.model.APIKey
+	if baseURL == "" {
+		baseURL, apiKey = strings.TrimRight(s.routerBackend.cfg.BaseURL, "/"), s.routerBackend.cfg.APIKey
+	}
+	var body bytes.Buffer
+	contentType := "application/json"
+	path := "/v1/images/generations"
+	if job.edit {
+		path = "/v1/images/edits"
+		mw := multipart.NewWriter(&body)
+		fields := [][2]string{
+			{"model", job.model.UpstreamID}, {"prompt", job.prompt}, {"n", strconv.Itoa(job.n)},
+			{"size", job.size}, {"quality", job.quality}, {"response_format", "b64_json"},
+		}
+		for _, kv := range [][2]string{{"output_format", job.outputFormat}, {"background", job.background}, {"moderation", job.moderation}} {
+			if kv[1] != "" {
+				fields = append(fields, kv)
+			}
+		}
+		for _, kv := range fields {
+			if err := mw.WriteField(kv[0], kv[1]); err != nil {
+				return imageGenerationResponse{}, imageUpstreamFailed()
+			}
+		}
+		write := func(field string, up imageUpload) error {
+			h := make(textproto.MIMEHeader)
+			h.Set("Content-Disposition", fmt.Sprintf(`form-data; name=%q; filename=%q`, field, up.filename))
+			h.Set("Content-Type", up.contentType)
+			pw, err := mw.CreatePart(h)
+			if err != nil {
+				return err
+			}
+			_, err = pw.Write(up.data)
+			return err
+		}
+		field := "image"
+		if len(job.images) > 1 {
+			field = "image[]"
+		}
+		for _, up := range job.images {
+			if err := write(field, up); err != nil {
+				return imageGenerationResponse{}, imageUpstreamFailed()
+			}
+		}
+		if job.mask != nil {
+			if err := write("mask", *job.mask); err != nil {
+				return imageGenerationResponse{}, imageUpstreamFailed()
+			}
+		}
+		if err := mw.Close(); err != nil {
+			return imageGenerationResponse{}, imageUpstreamFailed()
+		}
+		contentType = mw.FormDataContentType()
+	} else {
+		payload := map[string]any{
+			"model": job.model.UpstreamID, "prompt": job.prompt, "n": job.n,
+			"size": job.size, "quality": job.quality, "response_format": "b64_json",
+		}
+		for k, v := range map[string]string{"output_format": job.outputFormat, "background": job.background, "moderation": job.moderation, "style": job.style} {
+			if v != "" {
+				payload[k] = v
+			}
+		}
+		if err := json.NewEncoder(&body).Encode(payload); err != nil {
+			return imageGenerationResponse{}, imageUpstreamFailed()
+		}
+	}
+	timeout := time.Duration(job.model.Timeout()) * time.Second
+	upCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(upCtx, http.MethodPost, baseURL+path, &body)
+	if err != nil {
+		return imageGenerationResponse{}, imageUpstreamFailed()
+	}
+	req.Header.Set("Authorization", "Bearer "+apiKey)
+	req.Header.Set("Content-Type", contentType)
+	req.Header.Set("Accept", "application/json")
+	client := &http.Client{Transport: imageUpstreamTransport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	resp, err := client.Do(req)
+	if err != nil {
+		if errors.Is(upCtx.Err(), context.DeadlineExceeded) {
+			return imageGenerationResponse{}, &imageRequestError{status: http.StatusGatewayTimeout, typ: "server_error", code: "image_upstream_timeout", msg: "Image generation timed out; you were not charged"}
+		}
+		return imageGenerationResponse{}, imageUpstreamFailed()
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, imageUpstreamMaxBody+1))
+	if err != nil || len(raw) > imageUpstreamMaxBody {
+		if errors.Is(upCtx.Err(), context.DeadlineExceeded) {
+			return imageGenerationResponse{}, &imageRequestError{status: http.StatusGatewayTimeout, typ: "server_error", code: "image_upstream_timeout", msg: "Image generation timed out; you were not charged"}
+		}
+		return imageGenerationResponse{}, imageUpstreamFailed()
+	}
+	switch {
+	case resp.StatusCode == http.StatusTooManyRequests:
+		return imageGenerationResponse{}, &imageRequestError{status: http.StatusTooManyRequests, typ: "rate_limit_error", code: "routed_backend_busy", msg: "The image provider is busy; retry shortly. You were not charged"}
+	case resp.StatusCode == http.StatusBadRequest:
+		return imageGenerationResponse{}, &imageRequestError{status: http.StatusBadRequest, typ: "invalid_request_error", code: "image_request_rejected", msg: "The image provider rejected this request (for example its content policy); you were not charged"}
+	case resp.StatusCode < 200 || resp.StatusCode >= 300:
+		return imageGenerationResponse{}, imageUpstreamFailed()
+	}
+	var parsed struct {
+		Created int64 `json:"created"`
+		Data    []struct {
+			B64JSON       string `json:"b64_json"`
+			RevisedPrompt string `json:"revised_prompt"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return imageGenerationResponse{}, imageUpstreamFailed()
+	}
+	out := imageGenerationResponse{Created: parsed.Created}
+	for _, d := range parsed.Data {
+		decoded, err := base64.StdEncoding.DecodeString(d.B64JSON)
+		if _, ok := sniffImage(decoded); err != nil || len(decoded) == 0 || !ok {
+			continue
+		}
+		out.Data = append(out.Data, imageDatum{B64JSON: d.B64JSON, RevisedPrompt: d.RevisedPrompt})
+	}
+	if len(out.Data) == 0 {
+		return imageGenerationResponse{}, imageUpstreamFailed()
+	}
+	return out, nil
+}
+
+func imageUpstreamFailed() *imageRequestError {
+	return &imageRequestError{status: http.StatusBadGateway, typ: "server_error", code: "image_upstream_error", msg: "Image generation failed upstream; you were not charged"}
+}
+
+// handleMediaCharges serves GET /v1/media/charges: the caller's own media
+// line items (SPEC-005 §2.1e.7), newest first.
+func (s *Server) handleMediaCharges(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
+		return
+	}
+	validation, ok := s.requireBearer(w, r)
+	if !ok {
+		return
+	}
+	q := r.URL.Query()
+	params := []string{"account_id=" + url.QueryEscape(validation.AccountID)}
+	if v := q.Get("limit"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 || n > 200 {
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", "limit must be in [1, 200]")
+			return
+		}
+		params = append(params, "limit="+strconv.Itoa(n))
+	}
+	if v := q.Get("before_charge_id"); v != "" {
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || n < 1 {
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", "before_charge_id must be a positive integer")
+			return
+		}
+		params = append(params, "before_charge_id="+strconv.FormatInt(n, 10))
+	}
+	call := s.doCoordinatorBillingJSON(r.Context(), http.MethodGet, mediaBillingChargesPath+"?"+strings.Join(params, "&"), nil, s.cfg.CoordinatorTimeout(), mediaChargesMaxBody+1)
+	var list struct {
+		Data               []buyerMediaCharge `json:"data"`
+		HasMore            bool               `json:"has_more"`
+		NextBeforeChargeID int64              `json:"next_before_charge_id"`
+	}
+	if call.transportFailed || call.status != http.StatusOK || len(call.body) > mediaChargesMaxBody || json.Unmarshal(call.body, &list) != nil {
+		writeError(w, http.StatusServiceUnavailable, "server_error", "media_billing_unavailable", "Media charges are temporarily unavailable")
+		return
+	}
+	if list.Data == nil {
+		list.Data = []buyerMediaCharge{}
+	}
+	out := map[string]any{"object": "list", "data": list.Data, "has_more": list.HasMore}
+	if list.HasMore && list.NextBeforeChargeID > 0 {
+		out["next_before_charge_id"] = list.NextBeforeChargeID
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(out)
+}
+
+// buyerMediaCharge is the allowlisted buyer view of one media line item:
+// no hold id, account id, or provider/operator split.
+type buyerMediaCharge struct {
+	ChargeID        int64  `json:"charge_id"`
+	RequestID       string `json:"request_id"`
+	Model           string `json:"model"`
+	Kind            string `json:"kind"`
+	Size            string `json:"size"`
+	Quality         string `json:"quality,omitempty"`
+	Funding         string `json:"funding"`
+	HeldUnits       int64  `json:"held_units"`
+	BilledUnits     int64  `json:"billed_units"`
+	UnitCredits     int64  `json:"unit_credits"`
+	GrossCredits    int64  `json:"gross_credits"`
+	RefundedCredits int64  `json:"refunded_credits"`
+	Outcome         string `json:"outcome"`
+	ChargedAt       string `json:"charged_at"`
+}

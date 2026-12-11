@@ -36,6 +36,8 @@ var (
 	ErrStripeInvalidAutoRecharge = errors.New("prepaid: invalid auto-recharge settings")
 	// ErrStripePaymentNotFound indicates a refund or dispute arrived before the payment was credited.
 	ErrStripePaymentNotFound = errors.New("prepaid: stripe payment not found")
+	// ErrStripeDisputeNotFound indicates a dispute.closed event arrived before dispute.created.
+	ErrStripeDisputeNotFound = errors.New("prepaid: stripe dispute not found")
 )
 
 const prepaidStripeSchema = `
@@ -675,14 +677,14 @@ VALUES (?, 'charge.dispute.closed', '', '', ?)`, eventID, stamp)
 			return nil
 		}
 
-		var accountID, curStatus string
+		var accountID, paymentIntentID, curStatus string
 		var clawedBack, shortfall int64
 		err = conn.QueryRowContext(ctx, `
-SELECT account_id, status, clawed_back_credits, shortfall_credits
+SELECT account_id, payment_intent_id, status, clawed_back_credits, shortfall_credits
   FROM prepaid_stripe_disputes
- WHERE dispute_id = ?`, disputeID).Scan(&accountID, &curStatus, &clawedBack, &shortfall)
+ WHERE dispute_id = ?`, disputeID).Scan(&accountID, &paymentIntentID, &curStatus, &clawedBack, &shortfall)
 		if errors.Is(err, sql.ErrNoRows) {
-			return nil
+			return ErrStripeDisputeNotFound
 		}
 		if err != nil {
 			return fmt.Errorf("prepaid stripe: lookup dispute: %w", err)
@@ -698,11 +700,21 @@ UPDATE prepaid_stripe_disputes SET status = ?, updated_at_utc = ? WHERE dispute_
 			return fmt.Errorf("prepaid stripe: update dispute status: %w", err)
 		}
 		if outcome == "won" {
-			if clawedBack > 0 {
+			// Cap restore to non-refunded portion of the payment so a payment that
+			// was also refunded can never be double-credited on dispute win.
+			var credited, refunded int64
+			if pErr := conn.QueryRowContext(ctx, `
+SELECT credited_credits, refunded_credits FROM prepaid_stripe_payments WHERE payment_intent_id = ?`,
+				paymentIntentID).Scan(&credited, &refunded); pErr != nil && !errors.Is(pErr, sql.ErrNoRows) {
+				return fmt.Errorf("prepaid stripe: lookup payment for dispute win: %w", pErr)
+			}
+			maxRestorable := max(credited-refunded, 0)
+			restore := min(clawedBack, maxRestorable)
+			if restore > 0 {
 				if _, err := conn.ExecContext(ctx, `
 INSERT INTO prepaid_balances (account_id, paid_credits) VALUES (?, ?)
 ON CONFLICT(account_id) DO UPDATE SET paid_credits = paid_credits + excluded.paid_credits`,
-					accountID, clawedBack); err != nil {
+					accountID, restore); err != nil {
 					return fmt.Errorf("prepaid stripe: restore won dispute credits: %w", err)
 				}
 			}

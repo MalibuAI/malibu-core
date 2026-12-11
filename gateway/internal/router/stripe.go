@@ -53,7 +53,7 @@ func (s *Server) callStripeInternal(ctx context.Context, method, route, accountI
 	if accountID != "" {
 		upReq.Header.Set(prepaidAccountHeader, accountID)
 	}
-	if pub := strings.TrimRight(s.cfg.Public.BaseURL, "/"); pub != "" {
+	if pub := strings.TrimRight(s.cfg.Public.BaseURL, "/"); pub != "" && route == "stripe/checkout" {
 		upReq.Header.Set(prepaidResourceHeader, pub+"/v1/balance/stripe/checkout")
 	}
 	if reqID != "" {

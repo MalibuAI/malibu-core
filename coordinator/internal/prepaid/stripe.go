@@ -409,6 +409,11 @@ func (s *Service) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if _, err := ss.ApplyStripeDisputeClosed(r.Context(), event.ID, obj.ID, obj.Status, now); err != nil {
+			if errors.Is(err, billing.ErrStripeDisputeNotFound) {
+				s.cfg.Logger.Warn().Str("event_id", event.ID).Str("dispute_id", obj.ID).Msg("stripe dispute.closed arrived before dispute.created; requesting retry")
+				writeError(w, http.StatusServiceUnavailable, "service_unavailable", "stripe_unavailable", "Referenced dispute not yet recorded; retry shortly")
+				return
+			}
 			s.cfg.Logger.Warn().Err(err).Str("event_id", event.ID).Str("dispute_id", obj.ID).Msg("stripe dispute close failed")
 			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "stripe_unavailable", "Could not close dispute")
 			return

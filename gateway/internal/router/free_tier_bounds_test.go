@@ -267,7 +267,8 @@ func TestFreeTierBoundsPolicyMatrix(t *testing.T) {
 		{"exempt partner on other model (unfunded)", "acct_exempt_partner", "other/model", 2, 180 * time.Second},
 		{"exempt wholesale keeps wholesale cap", "acct_wholesale_exempt", glm, 500, fullCeiling},
 		{"exempt instant keeps instant cap", "acct_inst_exempt", glm, 2, fullCeiling},
-		{"demo / empty account stays free-bounded", "", glm, 2, 180 * time.Second},
+		{"demo synthetic subject stays free-bounded", "demo:1.2.3.4", glm, 2, 180 * time.Second},
+		{"empty subject stays free-bounded", "", glm, 2, 180 * time.Second},
 	}
 
 	for _, tc := range cases {
@@ -328,73 +329,6 @@ func TestFreeTierBoundsPolicyMatrix(t *testing.T) {
 	}
 }
 
-// TestFreeTierPrepaidMarkerAutoLiftsViaBackgroundProbe verifies that a
-// pre-existing paid account with prepaidMarker in gateway.db (that has not yet
-// called GET /v1/balance after deploy) starts fail-closed and lifts
-// automatically once the bounded background probe receives spendable credit.
-func TestFreeTierPrepaidMarkerAutoLiftsViaBackgroundProbe(t *testing.T) {
-	probed := make(chan struct{}, 1)
-	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		if r.URL.Path == "/internal/prepaid/balance" {
-			select {
-			case probed <- struct{}{}:
-			default:
-			}
-			return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"application/json"}}, `{"paid":"20.000000","available":"12.500000"}`), nil
-		}
-		return responseWithBody(http.StatusNotFound, nil, `{}`), nil
-	})}
-	_, store, _, cfg := newRetryHarness(t, client, func(c *config.Config) {
-		c.Quotas.AccountConcurrency = 10
-		c.Quotas.FreeAccountConcurrency = 2
-	})
-	srv := New(cfg, store, nil, WithHTTPClient(client))
-	const acct = "acct_preexisting_paid"
-	srv.notePrepaid(context.Background(), acct)
-
-	// First check fails closed and triggers bounded background probe.
-	if got := srv.concurrencyLimitForAccount(acct); got != 2 {
-		t.Fatalf("initial check before probe completed: concurrency=%d want 2 (fail-closed)", got)
-	}
-	select {
-	case <-probed:
-	case <-time.After(3 * time.Second):
-		t.Fatal("background funding probe did not fire for account with prepaidMarker")
-	}
-	// Wait briefly for noteAccountFunding to update the in-memory cache.
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if srv.concurrencyLimitForAccount(acct) == 10 {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if got := srv.concurrencyLimitForAccount(acct); got != 10 {
-		t.Fatalf("funded account did not auto-lift after background probe: concurrency=%d want 10", got)
-	}
-
-	// Second probe within fundingProbeMinInterval (e.g. repeated 402s) must be
-	// suppressed by the per-account cooldown.
-	srv.maybeProbeAccountFundingAsync(acct, false)
-	select {
-	case <-probed:
-		t.Fatal("probe fired within per-account cooldown window")
-	case <-time.After(100 * time.Millisecond):
-	}
-
-	// Marker-less free account must NOT trigger outbound coordinator probes on
-	// cold admission.
-	const freeAcct = "acct_pure_free_no_marker"
-	if got := srv.concurrencyLimitForAccount(freeAcct); got != 2 {
-		t.Fatalf("pure free account concurrency=%d want 2", got)
-	}
-	select {
-	case <-probed:
-		t.Fatal("pure free account without prepaidMarker unexpectedly probed coordinator")
-	case <-time.After(100 * time.Millisecond):
-	}
-}
-
 // TestFreeTierCooldownEvictsExpiredWithoutBulkReset verifies that when the
 // per-account probe cooldown map reaches its 4096-entry bound, expired entries
 // are evicted without wiping active cooldowns for other accounts.
@@ -418,7 +352,7 @@ func TestFreeTierCooldownEvictsExpiredWithoutBulkReset(t *testing.T) {
 
 	// Triggering a probe for a new account must evict expired entries while
 	// keeping acct_active_hot's cooldown intact.
-	srv.maybeProbeAccountFundingAsync("acct_new_trigger", false)
+	srv.maybeProbeAccountFundingAsync("acct_new_trigger")
 	select {
 	case got := <-probed:
 		if got != "acct_new_trigger" {
@@ -428,7 +362,7 @@ func TestFreeTierCooldownEvictsExpiredWithoutBulkReset(t *testing.T) {
 		t.Fatal("expected probe for acct_new_trigger")
 	}
 
-	srv.maybeProbeAccountFundingAsync("acct_active_hot", false)
+	srv.maybeProbeAccountFundingAsync("acct_active_hot")
 	select {
 	case got := <-probed:
 		t.Fatalf("active cooldown was wiped; unexpectedly probed %q", got)

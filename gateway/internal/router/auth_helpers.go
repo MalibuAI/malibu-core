@@ -273,11 +273,13 @@ func isInstantSignupAccount(accountID string) bool {
 	return strings.HasPrefix(accountID, instantSignupAccountPrefix+"_")
 }
 
-// instantFundedMarker is the allowance row written only when the
-// coordinator reports a positive prepaid balance for an instant-signup
-// account, and cleared when a balance read reports none. Unlike the
-// optimistic prepaid marker (which a deposit intent or an unverified payment
-// header sets so routing can reach the coordinator), it is evidence of money.
+// instantFundedMarker is the durable, non-date allowance row written only when
+// the coordinator reports a positive prepaid balance for an account, and
+// cleared when a balance read reports none. Like prepaidMarker, "instant_funded"
+// sorts lexicographically after every YYYY-MM-DD date, so the weekly prune
+// never removes it on day rollover. Unlike the optimistic prepaid marker (which
+// a deposit intent or an unverified payment header sets so routing can reach
+// the coordinator), it is evidence of spendable money.
 const instantFundedMarker = "instant_funded"
 
 const (
@@ -323,25 +325,12 @@ func (s *Server) hasSpendableFunding(accountID string) bool {
 		return false
 	}
 	s.cacheInstantFunding(accountID, funded, now)
-	if !funded {
-		// An account that previously recorded prepaid activity (prepaidMarker,
-		// written by /v1/balance/topup, deposit-intent, deposit-tx, or balance
-		// reads) may already hold spendable credit in the coordinator without
-		// having called /v1/balance since this feature deployed. Both the
-		// prepaidMarker check and the coordinator balance probe run off the
-		// admission hot path inside a bounded background worker (max 8 global,
-		// 2s timeout, per-account 15s cooldown) so admission never pays more
-		// than one local lookup, free-only accounts never send outbound
-		// coordinator balance calls on cold admission, and pre-existing paid
-		// accounts auto-lift.
-		s.maybeProbeAccountFundingAsync(accountID, true)
-	}
 	return funded
 }
 
 const fundingProbeMinInterval = 15 * time.Second
 
-func (s *Server) maybeProbeAccountFundingAsync(accountID string, requirePrepaidMarker bool) {
+func (s *Server) maybeProbeAccountFundingAsync(accountID string) {
 	if accountID == "" || s.client == nil || s.fundingProbeSem == nil || strings.TrimSpace(s.coordinatorBuyerURL()) == "" || strings.TrimSpace(s.cfg.Coordinator.UpstreamCoordinatorBearer()) == "" {
 		return
 	}
@@ -391,16 +380,6 @@ func (s *Server) maybeProbeAccountFundingAsync(accountID string, requirePrepaidM
 		}()
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		if requirePrepaidMarker {
-			store, ok := s.readStore().(allowanceStore)
-			if !ok {
-				return
-			}
-			prepaid, err := store.AllowanceDayActive(ctx, accountID, prepaidMarker)
-			if err != nil || !prepaid {
-				return
-			}
-		}
 		s.probePrepaidBalanceAndNote(ctx, accountID)
 	}()
 }
@@ -415,11 +394,11 @@ func (s *Server) isInstantSignupBounded(accountID string) bool {
 }
 
 // isFreeAccountBounded reports whether accountID is serving on free daily
-// allowance without confirmed spendable paid/promo credit. Demo/empty-account
-// subjects are intentionally treated as free-tier (no spendable credit).
-// Wholesale and prepaid-only accounts are never free-tier bounded.
+// allowance without confirmed spendable paid/promo credit. Demo subjects
+// ("demo:<ip>" or empty) are intentionally treated as free-tier without a DB
+// lookup. Wholesale and prepaid-only accounts are never free-tier bounded.
 func (s *Server) isFreeAccountBounded(accountID string) bool {
-	if accountID == "" {
+	if accountID == "" || strings.HasPrefix(accountID, "demo:") {
 		return true
 	}
 	if s.isWholesaleAccount(accountID) || isPrepaidAccount(accountID) {

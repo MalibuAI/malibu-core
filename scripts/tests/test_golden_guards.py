@@ -119,6 +119,11 @@ class TestGoldenGuards(unittest.TestCase):
         core_as_external = self._affected("--repo", "malibu-apple", "--repo-root", str(REPO_ROOT))
         self.assertNotEqual(core_as_external.returncode, 0)
         with tempfile.TemporaryDirectory() as tmp:
+            fake_core = Path(tmp) / "core-clone"
+            (fake_core / "golden").mkdir(parents=True)
+            (fake_core / "golden" / "registry.json").write_text("{}", encoding="utf-8")
+            clone_as_external = self._affected("--repo", "malibu-apple", "--repo-root", str(fake_core))
+            self.assertNotEqual(clone_as_external.returncode, 0)
             no_repo = self._affected("--repo-root", tmp)
         self.assertNotEqual(no_repo.returncode, 0)
         empty = self._affected("--repo", "malibu-apple", "--changed-files")

@@ -110,6 +110,35 @@ def run_cmd(cmd: list[str], cwd: Path) -> int:
     return res.returncode
 
 
+def is_core_checkout(root: Path) -> bool:
+    resolved = root.resolve()
+    if resolved == REPO_ROOT.resolve():
+        return True
+    if (resolved / "golden" / "registry.json").exists() or (resolved / "scripts" / "golden" / "run_affected.py").exists():
+        return True
+    try:
+        core_common = subprocess.run(
+            ["git", "rev-parse", "--git-common-dir"],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+        )
+        root_common = subprocess.run(
+            ["git", "rev-parse", "--git-common-dir"],
+            cwd=str(resolved),
+            capture_output=True,
+            text=True,
+        )
+        if core_common.returncode == 0 and root_common.returncode == 0:
+            core_dir = (REPO_ROOT / core_common.stdout.strip()).resolve()
+            root_dir = (resolved / root_common.stdout.strip()).resolve()
+            if core_dir == root_dir:
+                return True
+    except OSError:
+        pass
+    return False
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run golden-path proofs for changed files.")
     parser.add_argument("--base", help="Base git SHA.")
@@ -126,8 +155,7 @@ def main() -> int:
         print(f"FAIL golden-affected: --repo {args.repo} needs --repo-root or --changed-files.", file=sys.stderr)
         return 1
     if args.repo_root:
-        same_root = Path(args.repo_root).resolve() == REPO_ROOT.resolve()
-        if args.repo == CORE_REPO or same_root:
+        if args.repo == CORE_REPO or is_core_checkout(Path(args.repo_root)):
             print(
                 "FAIL golden-affected: --repo-root names another repo's checkout and needs a matching --repo "
                 "(a malibu-core checkout always runs with core guard patterns).",

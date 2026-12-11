@@ -1,11 +1,26 @@
 # SPEC-022 - Verified model settlement
 
-Version: v0.4.21
+Version: v0.4.22
 Status: Draft, lock-ready after round-4 closure
 Date drafted: 2026-06-30
 Depends on: SPEC-001, SPEC-002, SPEC-005, SPEC-006, SPEC-008, SPEC-010, SPEC-011, SPEC-015, SPEC-016, SPEC-042, SPEC-046, SPEC-047
 
 ## Change log
+
+### v0.4.22 (2026-12-11)
+
+R-8.7 adds an automatic end for an operator-review hold whose reason is
+`coordinator_finality_not_found`. Such a hold used to stay active until an
+operator resolved it, and the reconciler never retried it. Once the hold is
+past its expiry plus a configured grace (default 24 hours, 0 disables), the
+gateway asks the coordinator again with the hold's bound internal request id.
+The grace is at least 24 hours. Only a fresh authoritative "finality not
+found" moves the hold to `stale_held`: terminal, no buyer debit, no provider
+credit. Any other answer, a lookup error, or a hold with no bound internal
+request id leaves it for the operator. Other review reasons, wallet-session
+holds, relay-blind holds and allowance-funded holds are never aged out. The
+age-out starts only after startup journal recovery. No wire, receipt or
+schema change.
 
 ### v0.4.21 (2026-12-05)
 
@@ -1607,7 +1622,20 @@ persisted for at least one hour, measured from the first such answer the
 gateway recorded for the hold (not from the reservation's creation). Any
 other not-found answer (a wrong operator URL, an intermediary, a coordinator
 whose settlement store is unavailable) MUST NOT start that hour; the hold is
-retried on backoff instead. An operator resolves an operator-review hold.
+retried on backoff instead. An operator resolves an operator-review hold,
+with one automatic exception (v0.4.22): a hold in operator review for
+`coordinator_finality_not_found` that is past its expiry plus the gateway's
+configured grace (default 24 hours, minimum 24 hours; 0 disables) is checked again with the
+coordinator, bound to the hold's internal request id. If and only if that
+fresh lookup returns the coordinator's authoritative "finality not found",
+the gateway moves the hold to `stale_held`: terminal, with no buyer debit and
+no provider credit. A found answer, any other not-found, a lookup error, or a
+hold with no bound internal request id leaves it for the operator. Holds in
+review for any other reason, holds bound to a wallet session, relay-blind
+holds (any relay-blind metadata, settlement mode or internal request id), and
+allowance-funded holds are never aged out. A gateway ages out only holds
+owned by its own instance or by the legacy gateway, and only after its
+startup settlement-journal recovery has run.
 
 ### R-9. Rollout, migration, and rollback (SPEC-022-R009)
 

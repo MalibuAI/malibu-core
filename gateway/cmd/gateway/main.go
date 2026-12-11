@@ -19,6 +19,7 @@ import (
 	"github.com/augstar/macprovider-gateway/internal/instance"
 	"github.com/augstar/macprovider-gateway/internal/router"
 	"github.com/augstar/macprovider-gateway/internal/settlement/journal"
+	"github.com/augstar/macprovider-gateway/internal/storage"
 	"github.com/augstar/macprovider-gateway/internal/storage/sqlite"
 )
 
@@ -246,6 +247,11 @@ func main() {
 	// SPEC-006-R033: advance open video jobs (this gateway's and, once their
 	// lease lapses, a stopped peer's) until shutdown.
 	go gatewayRouter.RunVideoPoller(ctx)
+	// SPEC-022 R-8.7: the stale-hold age-out starts only after startup
+	// journal recovery and the dead-peer sweep, so a journaled settlement
+	// lands before its hold can be aged out.
+	go runStaleSettlementHoldAgeOut(ctx, gatewayRouter, time.Duration(cfg.Quotas.ReaperIntervalHours)*time.Hour,
+		time.Duration(cfg.Quotas.StaleSettlementHoldGraceHours)*time.Hour)
 	if cfg.RouterBackend.Enabled && cfg.RouterBackend.SnapshotPath != "" {
 		st, err := gatewayRouter.ReloadRouterBackendSnapshot(false)
 		if err != nil {
@@ -645,6 +651,55 @@ const terminalReservationRetention = 7 * 24 * time.Hour
 type reservationReaper interface {
 	ReapExpiredReservations(context.Context, time.Time) (int64, error)
 	DeleteTerminalQuotaReservations(context.Context, time.Time) (int64, error)
+}
+
+// staleSettlementHoldAger is the router's SPEC-022 R-8.7 stale-hold
+// age-out, which asks the coordinator before each transition.
+type staleSettlementHoldAger interface {
+	AgeOutStaleSettlementHolds(ctx context.Context, grace time.Duration, after storage.StaleSettlementHoldCursor, limit int) (router.StaleSettlementHoldAgeOutSummary, error)
+}
+
+// staleSettlementHoldBatch bounds one age-out pass; a larger backlog drains
+// over later passes, which resume after the last row the pass reached.
+const staleSettlementHoldBatch = 500
+
+// runStaleSettlementHoldAgeOut runs the SPEC-022 R-8.7 stale-hold age-out
+// once at start and then every interval. A grace of 0 or a nil ager
+// disables it.
+func runStaleSettlementHoldAgeOut(ctx context.Context, ager staleSettlementHoldAger, interval, grace time.Duration) {
+	if ager == nil || grace <= 0 {
+		return
+	}
+	if interval <= 0 {
+		interval = time.Hour
+	}
+	// cursor is where the next pass resumes; only this goroutine uses it.
+	var cursor storage.StaleSettlementHoldCursor
+	pass := func() {
+		summary, err := ager.AgeOutStaleSettlementHolds(ctx, grace, cursor, staleSettlementHoldBatch)
+		if err != nil {
+			slog.Warn("stale settlement hold age-out failed", "error", err)
+			return
+		}
+		cursor = summary.Next
+		if summary.Scanned > 0 {
+			slog.Info("stale settlement hold age-out pass",
+				"scanned", summary.Scanned, "checked", summary.Checked, "aged_out", summary.AgedOut,
+				"skipped", summary.Skipped, "conflict", summary.Conflict, "errors", summary.Errors,
+				"stopped", summary.Stopped, "grace_hours", int(grace.Hours()))
+		}
+	}
+	pass()
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			pass()
+		}
+	}
 }
 
 type oauthStatePruner interface {

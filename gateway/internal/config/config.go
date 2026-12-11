@@ -404,6 +404,14 @@ type QuotasConfig struct {
 	InstantSignupRequestRatePerSecond int  `yaml:"instant_signup_request_rate_per_second"`
 	ReaperIntervalHours               uint `yaml:"reaper_interval_hours"`
 	ReservationMaxAgeHours            uint `yaml:"reservation_max_age_hours"`
+	// StaleSettlementHoldGraceHours is how long past its expiry a SPEC-022
+	// settlement hold in operator review for coordinator_finality_not_found
+	// stays active before the reaper re-checks it with the coordinator and,
+	// on a fresh authoritative not-found, moves it to stale_held (terminal,
+	// no debit). That ends reconciler retries and clears the review backlog;
+	// the hold's own daily window has long passed, so today's quota is not
+	// affected. 0 disables the age-out; otherwise it must be at least 24.
+	StaleSettlementHoldGraceHours uint `yaml:"stale_settlement_hold_grace_hours"`
 	// IdlessDedupeWindowSeconds bounds how long after attempt 1's terminal
 	// an identical, id-less re-send is treated as a retry of that attempt
 	// (issue #762). 0 DISABLES id-less dedupe entirely — the operator kill
@@ -764,6 +772,7 @@ func Default() Config {
 			InstantSignupRequestRatePerSecond: 2,
 			ReaperIntervalHours:               1,
 			ReservationMaxAgeHours:            24,
+			StaleSettlementHoldGraceHours:     24,
 			// #762: 60s covers the SDK/OpenRouter retry ladder (which
 			// re-sends within seconds) without turning the gateway into a
 			// general response cache. Longer windows widen the only real
@@ -1185,6 +1194,9 @@ func (c Config) Validate() error {
 	}
 	if c.Quotas.ReservationMaxAgeHours < 2 {
 		return fmt.Errorf("quotas.reservation_max_age_hours must be >= 2")
+	}
+	if c.Quotas.StaleSettlementHoldGraceHours != 0 && c.Quotas.StaleSettlementHoldGraceHours < 24 {
+		return fmt.Errorf("quotas.stale_settlement_hold_grace_hours must be 0 (disabled) or >= 24")
 	}
 	// 0 is legal (kill switch). The upper bound keeps a typo from turning the
 	// bounded retry-dedupe index into a long-lived response cache.

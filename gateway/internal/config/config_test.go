@@ -19,6 +19,14 @@ func TestQuotaReaperDefaults(t *testing.T) {
 	if cfg.Quotas.ReservationMaxAgeHours != 24 {
 		t.Fatalf("ReservationMaxAgeHours=%d want 24", cfg.Quotas.ReservationMaxAgeHours)
 	}
+	if cfg.Quotas.StaleSettlementHoldGraceHours != 24 {
+		t.Fatalf("StaleSettlementHoldGraceHours=%d want 24", cfg.Quotas.StaleSettlementHoldGraceHours)
+	}
+	disabled := validTestConfig()
+	disabled.Quotas.StaleSettlementHoldGraceHours = 0
+	if err := disabled.Validate(); err != nil {
+		t.Fatalf("stale settlement hold grace 0 (disabled) rejected: %v", err)
+	}
 }
 
 func TestRequestTokenLimitDefaults(t *testing.T) {
@@ -598,6 +606,10 @@ func TestQuotaReaperConfigValidation(t *testing.T) {
 		"zero reaper interval": {
 			mutate: func(cfg *Config) { cfg.Quotas.ReaperIntervalHours = 0 },
 			want:   "quotas.reaper_interval_hours must be >= 1",
+		},
+		"short stale settlement hold grace": {
+			mutate: func(cfg *Config) { cfg.Quotas.StaleSettlementHoldGraceHours = 23 },
+			want:   "quotas.stale_settlement_hold_grace_hours must be 0 (disabled) or >= 24",
 		},
 		"short reservation max age": {
 			mutate: func(cfg *Config) { cfg.Quotas.ReservationMaxAgeHours = 1 },

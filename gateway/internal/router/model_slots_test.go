@@ -63,6 +63,7 @@ func newSlotHarness(t *testing.T, maxInFlight int, wait time.Duration) *slotHarn
 		cfg.Quotas.AccountDailyTokens = 10_000_000
 		cfg.Quotas.DemoDailyTokensPerIP = 100_000
 		cfg.Quotas.AccountConcurrency = 8
+		cfg.Quotas.FreeAccountConcurrency = 0
 		cfg.Features.ResponsesAPIEnabled = true
 		cfg.Features.AnthropicMessagesEnabled = true
 		if maxInFlight > 0 {

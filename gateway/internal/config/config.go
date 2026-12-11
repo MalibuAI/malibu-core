@@ -400,10 +400,16 @@ type QuotasConfig struct {
 	// InstantSignupConcurrency and InstantSignupRequestRatePerSecond bound an
 	// instant-signup account (acct_inst_ id) until the coordinator reports a
 	// positive prepaid balance for it (SPEC-006-R031).
-	InstantSignupConcurrency          int  `yaml:"instant_signup_concurrency"`
-	InstantSignupRequestRatePerSecond int  `yaml:"instant_signup_request_rate_per_second"`
-	ReaperIntervalHours               uint `yaml:"reaper_interval_hours"`
-	ReservationMaxAgeHours            uint `yaml:"reservation_max_age_hours"`
+	InstantSignupConcurrency          int `yaml:"instant_signup_concurrency"`
+	InstantSignupRequestRatePerSecond int `yaml:"instant_signup_request_rate_per_second"`
+	// FreeAccountConcurrency caps concurrent in-flight requests per account
+	// serving on free daily allowance without spendable paid/promo credit
+	// (covering regular GitHub/wallet free accounts as well as acct_inst_*).
+	// Paid/funded, wholesale, and model-exempt accounts keep normal limits.
+	// 0 disables the free-tier concurrency cap.
+	FreeAccountConcurrency int  `yaml:"free_account_concurrency"`
+	ReaperIntervalHours    uint `yaml:"reaper_interval_hours"`
+	ReservationMaxAgeHours uint `yaml:"reservation_max_age_hours"`
 	// StaleSettlementHoldGraceHours is how long past its expiry a SPEC-022
 	// settlement hold in operator review for coordinator_finality_not_found
 	// stays active before the reaper re-checks it with the coordinator and,
@@ -515,6 +521,11 @@ type TimeoutsConfig struct {
 	StreamCeilingFloorSeconds int `yaml:"stream_ceiling_floor_seconds"`
 	StreamCeilingPerTokenMS   int `yaml:"stream_ceiling_per_token_ms"`
 	StreamCeilingMaxSeconds   int `yaml:"stream_ceiling_max_seconds"`
+	// FreeStreamMaxSeconds caps the streaming wall-time ceiling for accounts
+	// serving on free daily allowance without spendable paid/promo credit.
+	// Paid/funded, wholesale, and model-exempt accounts keep the full ceiling.
+	// 0 disables the free-tier stream cap.
+	FreeStreamMaxSeconds int `yaml:"free_stream_max_seconds"`
 	// NonStreamRequestSeconds is the flat wall retained for non-streaming
 	// requests, where the coordinator buffers the whole response and there
 	// are no intermediate phases to observe. 0 (the default) inherits
@@ -770,6 +781,7 @@ func Default() Config {
 			InstantSignupGlobalPerDay:         1000,
 			InstantSignupConcurrency:          2,
 			InstantSignupRequestRatePerSecond: 2,
+			FreeAccountConcurrency:            2,
 			ReaperIntervalHours:               1,
 			ReservationMaxAgeHours:            24,
 			StaleSettlementHoldGraceHours:     24,
@@ -808,6 +820,7 @@ func Default() Config {
 			StreamCeilingFloorSeconds:   60,
 			StreamCeilingPerTokenMS:     250,
 			StreamCeilingMaxSeconds:     3600,
+			FreeStreamMaxSeconds:        180,
 			NonStreamRequestSeconds:     0, // inherit coordinator_request_seconds
 			StreamingIdleMS:             10000,
 			// One full served-context prefill on a shared provider (#2192).
@@ -1180,6 +1193,9 @@ func (c Config) Validate() error {
 		c.Quotas.InstantSignupConcurrency <= 0 || c.Quotas.InstantSignupRequestRatePerSecond <= 0 {
 		return fmt.Errorf("quotas.instant_signup_* must be positive")
 	}
+	if c.Quotas.FreeAccountConcurrency < 0 {
+		return fmt.Errorf("quotas.free_account_concurrency must be >= 0")
+	}
 	if u := strings.TrimSpace(c.Features.InstantSignup.ConsoleURL); u != "" {
 		parsed, err := url.Parse(u)
 		if err != nil || parsed.Scheme != "https" || parsed.Host == "" || parsed.User != nil {
@@ -1261,6 +1277,9 @@ func (c Config) Validate() error {
 		c.Timeouts.NonStreamRequestSeconds < 0 || c.Timeouts.FirstTokenPrefillTokensPerSecond < 0 ||
 		c.Timeouts.DecodeIdleSharedPrefillMaxMS < 0 {
 		return fmt.Errorf("timeouts phase budgets must be positive")
+	}
+	if c.Timeouts.FreeStreamMaxSeconds < 0 {
+		return fmt.Errorf("timeouts.free_stream_max_seconds must be >= 0")
 	}
 	if c.Timeouts.CoordinatorAdmissionSeconds < c.Timeouts.CoordinatorConnectSeconds {
 		return fmt.Errorf("timeouts.coordinator_admission_seconds (%d) must be >= timeouts.coordinator_connect_seconds (%d) — admission spans the connect attempt plus the retry loop",

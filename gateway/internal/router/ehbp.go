@@ -484,7 +484,7 @@ func (s *Server) handleEHBPTEERequest(
 		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "routed_backend_unavailable", "Routed backend temporarily unavailable")
 		return
 	}
-	release, slotCode, acquired := s.routerBackend.acquireSlots(modelCfg.ID, subject.AccountID, s.concurrencyLimitForAccount(subject.AccountID))
+	release, slotCode, acquired := s.routerBackend.acquireSlots(modelCfg.ID, subject.AccountID, s.concurrencyLimitForModel(subject.AccountID, modelCfg.ID))
 	if !acquired {
 		demand.markGatewayFailure(http.StatusTooManyRequests, slotCode)
 		writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", slotCode, "Routed backend concurrency limit reached")
@@ -582,9 +582,7 @@ func (s *Server) handleEHBPTEERequest(
 		upBudget = timeout
 	}
 	if streamHint {
-		if ceiling := s.effectiveStreamCeiling(effectiveMaxTokens, promptBound, false); ceiling > upBudget {
-			upBudget = ceiling
-		}
+		upBudget = s.effectiveRoutedStreamBudget(subject.AccountID, modelCfg.ID, upBudget, effectiveMaxTokens, promptBound, false)
 	}
 	upCtx, upCancel := context.WithTimeout(r.Context(), upBudget)
 	defer upCancel()
@@ -761,7 +759,7 @@ func (s *Server) handleEHBPCoordinatorRequest(
 	promptEstimate := max(int64(len(encBody)/4), 256)
 	demand.setAttemptedTokens(promptEstimate, maxTokens)
 
-	requestBound := s.effectiveStreamCeiling(maxTokens, promptEstimate, false)
+	requestBound := s.effectiveStreamCeilingForAccount(subject.AccountID, model, maxTokens, promptEstimate, false)
 	deadlines.armCeiling(requestBound)
 
 	// Reserve against the same prompt-token upper bound the coordinator enforces
@@ -769,7 +767,7 @@ func (s *Server) handleEHBPCoordinatorRequest(
 	// can never settle past the wallet/allowance reservation.
 	promptUpperBound := max(int64(len(encBody)/2), 512)
 	reservationTokens := promptUpperBound + maxTokens
-	concurrencyLimit := s.concurrencyLimitForAccount(subject.AccountID)
+	concurrencyLimit := s.concurrencyLimitForModel(subject.AccountID, model)
 	if authn.Demo {
 		concurrencyLimit = s.cfg.Quotas.DemoConcurrency
 	}

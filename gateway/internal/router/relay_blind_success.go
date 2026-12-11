@@ -304,7 +304,10 @@ func (s *Server) dispatchRelayBlindChat(w http.ResponseWriter, r *http.Request, 
 		session = sessionAuth.Session.SessionID
 	}
 	w.Header().Set("X-MacProvider-Relay-Blind-Retry-Action", "new_reservation_and_envelope")
-	accountLimit := s.concurrencyLimitForAccount(account)
+	accountLimit := s.concurrencyLimitForModel(account, env.Model)
+	if strings.HasPrefix(account, "demo:") {
+		accountLimit = s.cfg.Quotas.DemoConcurrency
+	}
 	releaseModelSlot, slotErr := s.acquireModelSlot(r.Context(), env.Model, account, accountLimit)
 	if slotErr != nil {
 		if errors.Is(slotErr, errAccountConcurrency) {
@@ -386,12 +389,12 @@ func (s *Server) dispatchRelayBlindChat(w http.ResponseWriter, r *http.Request, 
 	defer deadlines.Stop()
 	bound := s.cfg.NonStreamRequestTimeout()
 	if env.Stream {
-		bound = s.relayBlindStreamCeiling(env)
+		bound = s.relayBlindStreamCeilingForAccount(account, env)
 		deadlines.armCeiling(bound)
 	} else {
 		deadlines.armPhaseFromStart(deadlinePhaseNonStreamWall, bound)
 	}
-	if _, err = s.store.AcquireConcurrency(r.Context(), storage.ConcurrencyRequest{AccountID: account, RequestID: requestID(r), Limit: s.cfg.Quotas.AccountConcurrency, CreatedAt: now, ExpiresAt: now.Add(bound + time.Minute)}); err != nil {
+	if _, err = s.store.AcquireConcurrency(r.Context(), storage.ConcurrencyRequest{AccountID: account, RequestID: requestID(r), Limit: accountLimit, CreatedAt: now, ExpiresAt: now.Add(bound + time.Minute)}); err != nil {
 		_ = s.refundWalletAwareReservation(subject, requestID(r))
 		writeError(w, 429, "rate_limit_exceeded", "account_concurrency_exceeded", "Account concurrency exceeded")
 		return
@@ -915,4 +918,8 @@ func relayBlindDecodedCiphertextBytes(ciphertext string) int64 {
 // the prefill term (SPEC-006 §17.5.1).
 func (s *Server) relayBlindStreamCeiling(env relayblind.Envelope) time.Duration {
 	return s.effectiveStreamCeiling(env.MaxOutputTokens, env.InputTokenUpperBound, false)
+}
+
+func (s *Server) relayBlindStreamCeilingForAccount(account string, env relayblind.Envelope) time.Duration {
+	return s.effectiveStreamCeilingForAccount(account, env.Model, env.MaxOutputTokens, env.InputTokenUpperBound, false)
 }

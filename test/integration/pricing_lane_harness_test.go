@@ -387,6 +387,7 @@ func newPricingLane(t *testing.T, opts pricingLaneOpts) *pricingLane {
 		}
 		quotas := gw["quotas"].(map[string]any)
 		quotas["account_concurrency"] = opts.gatewayConcurrency
+		quotas["free_account_concurrency"] = 0
 		quotas["account_daily_tokens"] = 100000000
 		writeYAML2(t, s.gatewayYAML, gw)
 	}

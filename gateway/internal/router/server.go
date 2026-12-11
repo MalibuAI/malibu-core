@@ -38,12 +38,16 @@ type Server struct {
 	cfg config.Config
 	// buyerHold is the in-memory rollout buyer hold (SPEC-006-R027).
 	buyerHold buyerHoldState
-	// instantFunding caches, per SPEC-006-R031 account, the last
-	// instant-funded answer (instantFundingEntry) until it expires.
-	instantFunding       sync.Map
-	instantFundingWrites atomic.Uint64
-	cfgPath              string
-	store                Store
+	// instantFunding caches, per account, the last spendable-credit funding
+	// answer (instantFundingEntry) until it expires.
+	instantFunding         sync.Map
+	instantFundingWrites   atomic.Uint64
+	fundingProbeInFlight   sync.Map
+	fundingProbeSem        chan struct{}
+	fundingProbeCooldownMu sync.Mutex
+	fundingProbeCooldown   map[string]time.Time
+	cfgPath                string
+	store                  Store
 	// readOnlyStore, when non-nil, backs GET-only handlers (explorer +
 	// /v1/usage). M2-4 / PERF-4: the primary `store` is capped at
 	// MaxOpenConns=1 to serialize BEGIN IMMEDIATE writes; a slow explorer
@@ -299,6 +303,7 @@ func New(cfg config.Config, store Store, oauth auth.OAuthProvider, opts ...Optio
 		publicFeedCache:          make(map[string]publicFeedCacheEntry),
 		modelSlots:               newModelSlots(cfg.Limits.ModelSharedConcurrency),
 		modelSlotWait:            modelSlotWait,
+		fundingProbeSem:          make(chan struct{}, 8),
 		routerBackend:            newRouterBackendManager(cfg.RouterBackend, cfg.Auth.KeyHashSecret, cfg.NonStreamRequestTimeout()),
 		routedInFlight:           make(map[string]struct{}),
 	}

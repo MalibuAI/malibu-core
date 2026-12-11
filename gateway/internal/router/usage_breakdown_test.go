@@ -88,8 +88,8 @@ func TestUsageReportsLimitsModelsAndRecentRequestsForTheCallerOnly(t *testing.T)
 	if body.Quota.ResetsAt != "2026-05-30T00:00:00Z" {
 		t.Fatalf("resets_at = %q, want the next UTC midnight", body.Quota.ResetsAt)
 	}
-	if body.Quota.ConcurrencyLimit != cfg.Quotas.AccountConcurrency || body.Quota.RequestRatePerSecond != cfg.Quotas.AccountRequestRatePerSecond {
-		t.Fatalf("limits = %+v, want the configured account limits", body.Quota)
+	if body.Quota.ConcurrencyLimit != cfg.Quotas.FreeAccountConcurrency || body.Quota.RequestRatePerSecond != cfg.Quotas.AccountRequestRatePerSecond {
+		t.Fatalf("limits = %+v, want the configured free-tier concurrency (%d) and account rate (%d)", body.Quota, cfg.Quotas.FreeAccountConcurrency, cfg.Quotas.AccountRequestRatePerSecond)
 	}
 	if len(body.Models) != 1 || body.Models[0].Model != "llama" || body.Models[0].Requests != 2 || body.Models[0].FailedRequests != 2 {
 		t.Fatalf("models = %+v, want two failed llama requests", body.Models)

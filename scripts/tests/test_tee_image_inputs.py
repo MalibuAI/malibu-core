@@ -422,6 +422,23 @@ class CheckPublicTest(unittest.TestCase):
         self.assertEqual(ii.pinned_images(pinned_compose()), [("malibuai/malibu-core-gateway", GATEWAY),
                                                               ("malibuai/malibu-core-tee-router", TEE_ROUTER)])
 
+    def test_pinned_images_requires_exactly_one_digest_each(self) -> None:
+        compose = pinned_compose()
+        gw_line = next(line for line in compose.splitlines() if "malibu-core-gateway@" in line)
+        tr_line = next(line for line in compose.splitlines() if "malibu-core-tee-router@" in line)
+        cases = {
+            "second gateway": compose + gw_line.replace("&gateway_image ", "") + "\n",
+            "second tee-router": compose + tr_line + "\n",
+            "no gateway": compose.replace(gw_line + "\n", ""),
+            "no tee-router": compose.replace(tr_line + "\n", ""),
+        }
+        for name, text in cases.items():
+            with self.subTest(name):
+                self.assertNotEqual(text, compose)
+                with self.assertRaises(SystemExit) as ctx:
+                    ii.pinned_images(text)
+                self.assertIn("exactly one pinned", str(ctx.exception))
+
 
 class PinsReproductionTest(unittest.TestCase):
     """`pins` rebuilds the source commit with the SOURCE's own build tooling."""

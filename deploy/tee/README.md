@@ -177,16 +177,20 @@ one-shot (`restart: "no"`) before the gateway on every boot; the runbook is
 - **Env:** only the three optional import values as `${NAME:-}` (the only
   `:-` references the checker accepts, and only in this service) and `DB_IMPORT_EVENT_SOCKET: /var/run/dstack.sock` as a literal,
   so the measured compose fixes where the event goes. No gateway secret:
-  the step reads only `storage.db_path` from the config (this needs a gateway
-  build whose `-import-db` does not resolve the config's `env:` secrets).
+  the step reads only `storage.db_path` (and `storage.driver`) from the
+  config and resolves none of its `env:` secrets.
 - **Network:** `edge` at 172.30.250.4, for the outbound https download; no
   ports, not in the `netns` namespace.
 - **Order:** it depends on config-init (`service_completed_successfully`), and
   the gateway depends on it with `condition: service_completed_successfully`
   (no `restart: true`), the same Compose mechanism that already orders
-  config-init before caddy and the gateway. A failed or skipped import step,
-  including a failed re-measurement of an imported database, keeps the
-  gateway down.
+  config-init before caddy and the gateway. On a clean boot this ordering
+  keeps the gateway down when the import step fails or is skipped, including
+  a failed re-measurement of an imported database. After an unclean shutdown
+  dockerd may restart the gateway (`unless-stopped`) before compose runs
+  `db-import`; then the gateway binary's per-boot proof check (exit code 4)
+  is what keeps an imported database from being served until `db-import`
+  has run on this boot (DB-IMPORT.md "Per-boot proof").
 
 A normal deploy leaves the three import values empty: the step then imports
 nothing and exits 0 (it still re-emits the event if the volume holds an
@@ -216,8 +220,12 @@ env vars.
   - `ROUTER_BACKEND_BASE_URL`;
   - `TEE_ROUTER_UPSTREAM_URL`;
   - `TEE_STAGING_MODEL_ID` and `TEE_STAGING_UPSTREAM_MODEL_ID`.
-- **Optional, one-time database import** (`${NAME:-}`; all three or none; a
-  normal deploy leaves them empty, see [DB-IMPORT.md](DB-IMPORT.md)):
+- **Optional, one-time database import** (`${NAME:-}`; all three or none,
+  see [DB-IMPORT.md](DB-IMPORT.md)). The names must ALWAYS be in the env
+  file, with EMPTY values on a normal deploy (`DB_IMPORT_URL=` and so on):
+  the CLI builds `allowed_envs` from the env file's keys, and
+  `verify_app_compose.py` requires all 19 names. After an import, blank the
+  values; do not remove the names.
   - `DB_IMPORT_URL`;
   - `DB_IMPORT_KEY`;
   - `DB_IMPORT_SHA256`.
@@ -244,6 +252,12 @@ The policy is stored in `app-compose.json`, so it is measured. Deploy from
 phala deploy --pre-launch-script pre-launch.sh       # new CVM
 phala deploy --pre-launch-script pre-launch.sh --cvm-id <vm-uuid>   # update
 ```
+
+The CLI reads the env file named in `phala.toml` (`.env.staging`), encrypts
+its values and takes `allowed_envs` from its keys. It must hold every name
+under "Required environment", including the three `DB_IMPORT_*` names with
+empty values on a normal deploy; a missing name changes `allowed_envs` and
+`verify_app_compose.py` refuses the document.
 
 `phala.toml` has no pre-launch key (phala CLI 1.3.1), so pass the flag every
 time. You need a CLI with `phala port-policy`; older releases ignore the table

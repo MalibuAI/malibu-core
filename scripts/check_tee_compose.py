@@ -203,7 +203,7 @@ EXPECTED_TMPFS = {
     "caddy": ["/tmp:rw,noexec,nosuid,nodev,size=16m"],
     "gateway": ["/tmp:rw,noexec,nosuid,nodev,size=32m"],
     "tee-router": ["/tmp:rw,noexec,nosuid,nodev,size=16m"],
-    "db-import": ["/tmp:rw,noexec,nosuid,nodev,size=16m"],
+    "db-import": ["/tmp:rw,noexec,nosuid,nodev,size=32m"],
 }
 EXPECTED_NETWORK_MODE = {
     "config-init": "none",
@@ -689,6 +689,8 @@ def check(
                 m = REQUIRED_REF_RE.match(value)
                 if not m or m.group("name") != key:
                     errors.append(f"{name}: environment {key} must be ${{{key}:?...}} (required, no defaults)")
+            elif name == "db-import" and key in DB_IMPORT_OPTIONAL_ENV:
+                errors.append(f"{name}: environment {key} must be a ${{{key}:-}} reference, not a literal")
             elif SECRET_ENV_RE.search(key) and key not in TEE_ROUTER_HASH_ENV:
                 errors.append(f"{name}: environment {key} must be a ${{{key}:?...}} reference, not a literal")
 
@@ -1353,8 +1355,11 @@ services:
       config-init:
         condition: service_completed_successfully
         restart: true
-      # A failed or skipped import step, including a failed re-measurement,
-      # keeps the gateway down (DB-IMPORT.md).
+      # Compose ordering covers a clean boot: a failed import step,
+      # including a failed re-measurement, keeps the gateway down. After an
+      # unclean shutdown dockerd may restart the gateway first; then the
+      # binary's per-boot proof check (exit 4) keeps an imported database
+      # from being served until db-import has run this boot (DB-IMPORT.md).
       db-import:
         condition: service_completed_successfully
       netns:
@@ -1437,7 +1442,7 @@ services:
     security_opt:
       - no-new-privileges:true
     tmpfs:
-      - /tmp:rw,noexec,nosuid,nodev,size=16m
+      - /tmp:rw,noexec,nosuid,nodev,size=32m
     restart: "no"
     logging:
       driver: none

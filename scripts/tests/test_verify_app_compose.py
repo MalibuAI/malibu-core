@@ -227,6 +227,22 @@ class VerifyAppComposeTest(unittest.TestCase):
         self.assertIn("$${GATEWAY_PUBLIC_BASE_URL:-}", COMPOSE)
         self.assertEqual(vac.optional_env_refs(COMPOSE), set(vac.OPTIONAL_ENVS))
 
+    def test_missing_optional_envs_explained(self) -> None:
+        envs = [e for e in GOOD["allowed_envs"] if e not in vac.OPTIONAL_ENVS]
+        self.assertEqual(len(envs), 16)
+        errs = errors_for(mutated(allowed_envs=envs))
+        self.assertTrue(any("allowed_envs must be exactly" in e for e in errs), errs)
+        hint = [e for e in errs if e.startswith("allowed_envs lacks the optional import names")]
+        self.assertEqual(len(hint), 1, errs)
+        self.assertIn("['DB_IMPORT_KEY', 'DB_IMPORT_SHA256', 'DB_IMPORT_URL']", hint[0])
+        self.assertIn("EMPTY values", hint[0])
+        # Only the optional names trigger the hint.
+        errs = errors_for(mutated(allowed_envs=GOOD["allowed_envs"][1:]))
+        self.assertFalse(any("lacks the optional import names" in e for e in errs), errs)
+
+    def test_escaped_required_ref_is_not_a_reference(self) -> None:
+        self.assertEqual(vac.expected_allowed_envs("x: $${NOT_A_REF:?x}\ny: ${REQ:?x}\n"), {"REQ"})
+
     def test_optional_env_policy(self) -> None:
         self.assertEqual(vac.expected_allowed_envs("A: ${DB_IMPORT_URL:-}\nB: ${OTHER:-}\nC: ${REQ:?x}\n"),
                          {"DB_IMPORT_URL", "REQ"})

@@ -161,8 +161,8 @@ def _one_of(value: Any, allowed: list[Any]) -> bool:
 # the optional one-time gateway.db import of the db-import service
 # (deploy/tee/DB-IMPORT.md). Every other reference is `${NAME:?...}`.
 OPTIONAL_ENVS = frozenset({"DB_IMPORT_URL", "DB_IMPORT_KEY", "DB_IMPORT_SHA256"})
-REQUIRED_ENV_REF_RE = re.compile(r"\$\{([A-Z][A-Z0-9_]*):\?")
 # `$${...}` is an escaped dollar (the config-init script), not a reference.
+REQUIRED_ENV_REF_RE = re.compile(r"(?<!\$)\$\{([A-Z][A-Z0-9_]*):\?")
 OPTIONAL_ENV_REF_RE = re.compile(r"(?<!\$)\$\{([A-Z][A-Z0-9_]*):-\}")
 
 
@@ -252,6 +252,13 @@ def verify(raw: bytes, deploy_dir: Path = DEPLOY_DIR) -> tuple[list[str], dict[s
     ):
         got = {e for e in envs if type(e) is str} if type(envs) is list else set()
         errors.append(f"allowed_envs must be exactly {sorted(want_envs)} (strings, no duplicates); differs by {sorted(got ^ want_envs)}")
+        missing_optional = sorted((want_envs - got) & OPTIONAL_ENVS)
+        if missing_optional:
+            errors.append(
+                f"allowed_envs lacks the optional import names {missing_optional}: keep DB_IMPORT_URL, "
+                "DB_IMPORT_KEY and DB_IMPORT_SHA256 in the encrypted env file with EMPTY values on every "
+                "normal deploy (blank them after an import, do not remove them); see deploy/tee/README.md"
+            )
     policy, want_policy = doc.get("port_policy"), phala.get("port_policy", {})
     if (
         type(policy) is not dict

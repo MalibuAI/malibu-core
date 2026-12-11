@@ -139,7 +139,9 @@ separately from any rehearsal.
 
 ## Deploying the import
 
-1. Set three encrypted env values on the CVM:
+1. Fill in the three encrypted env values on the CVM (the names are
+   already in the env file with empty values; README "Required
+   environment"):
    - `DB_IMPORT_URL`: the pre-signed https URL;
    - `DB_IMPORT_KEY`: from `-export-db`;
    - `DB_IMPORT_SHA256`: from `-export-db`.
@@ -310,13 +312,28 @@ for a missing socket above.
 
 ## After the import: clear the env
 
-1. Remove `DB_IMPORT_URL`, `DB_IMPORT_KEY` and `DB_IMPORT_SHA256` from the
-   CVM's encrypted env and redeploy. `DB_IMPORT_EVENT_SOCKET` stays set by
+1. Blank `DB_IMPORT_URL`, `DB_IMPORT_KEY` and `DB_IMPORT_SHA256` in the
+   CVM's encrypted env (keep the names with empty values: `allowed_envs`
+   comes from the env file's keys and must keep all three) and redeploy. `DB_IMPORT_EVENT_SOCKET` stays set by
    the compose file: every boot re-measures the import, and an imported
    database refuses to boot without it. (Leaving the
    three set is also safe: the database's own record matches and the step
    exits 0 without downloading, but the key should not outlive its use.)
 2. Delete the ciphertext object.
+
+## Residual risk
+
+- `db-import` holds the whole guest-agent socket API (quotes, key
+  derivation, runtime events), as tee-router does, and has outbound
+  network access for the download.
+- It parses an operator-supplied SQLite file, but only after the AEAD
+  authentication of the ciphertext and the `DB_IMPORT_SHA256` pin, so its
+  input is trusted operator data, not attacker input.
+- A future hardening could split the download from the parse (no socket in
+  the networked step) or put a proxy in front of the socket that allows
+  only `EmitEvent`.
+- With `logging: driver: none`, a failed `db-import` shows only its exit
+  code in the CVM's container status; there is no log to read.
 
 ## Kill switch and what can lift it
 

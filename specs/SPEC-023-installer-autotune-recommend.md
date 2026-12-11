@@ -1,6 +1,6 @@
 # SPEC-023 — Installer-Integrated Autotune Recommend
 
-version: v0.22.61
+version: v0.22.62
 status: LOCKED
 owner: operator (a11)
 last-locked: 2026-10-02
@@ -8,6 +8,18 @@ lockstep: SPEC-005 v0.6.9 (SPEC-005-R011 money-table owner; SPEC-005-R013 price-
 
 ## Change log
 
+- **v0.22.62 (2026-12-11)** — Catalog paths and review anchor for the
+  malibu-core repository. `SPEC-023-R017` (§3.7.9) and `SPEC-023-R019`
+  (§3.7.10) name `catalog/autotune/**` and `catalog/static/**` in place of
+  the `phase3-binary/` paths, and `acknowledged-pricing-moves.json` moves with
+  them. The `unverified-commit` review anchor is `main` branch protection
+  (merge requires the `ci-required` check), the operator's acknowledgement of
+  the verdict's `pricing_diff_sha256` for a pricing release, and offline
+  signing; it no longer cites CODEOWNERS, and R019's acknowledged-moves file
+  and commit-bound yaml block are anchored by a `main` commit passing
+  `ci-required`, offline signing, and the operator's `pricing_diff_sha256`
+  acknowledgement (no separate review-approval gate exists on `main`). No
+  lane behaviour changes.
 - **v0.22.61 (2026-12-05)** — One-release intake. §16.3: a new key MAY be
   listed and promoted to `recommendable` in the same release; the "listed in
   a prior release" promotion condition is removed. A `listed` row cannot
@@ -2384,9 +2396,12 @@ app release, through the operator-local catalog-content lane
      40-hex commit that is an ancestor of `origin/main`, or that commit lacks
      the release ledger or the serving-exclusion list. The predecessor ledger
      and the exclusion list MUST be read from that reviewed commit, not from
-     the operator's working tree. Review of `phase3-binary/catalog/**` and
-     `phase3-binary/dist/static/**` is anchored by CODEOWNERS and branch
-     protection.
+     the operator's working tree. Review of `catalog/autotune/**` and
+     `catalog/static/**` is anchored by `main` branch protection (merge
+     requires the `ci-required` check), the operator's acknowledgement of the
+     verdict's `pricing_diff_sha256` for a pricing release, and offline
+     signing: the lane never signs, and only bytes signed with the static-feed
+     key off the coordinator host are shipped.
    - `future-static-feed` — a static feed `generated_at` is more than 10
      minutes in the future. A feed that is merely 14 days old or older is a
      stale warning under §3.5 rule 8, not a content-lane refusal, including
@@ -2549,8 +2564,9 @@ continuity, and every `SPEC-023-R017` rule not amended here apply unchanged.
    some m moves onto `default` or onto a different row (a removal, or an added
    row that captures a normalized key) MUST be refused as
    `pricing-unacked-move` unless m is listed in
-   `phase3-binary/catalog/autotune/acknowledged-pricing-moves.json`, read from
-   the reviewed commit (CODEOWNERS-covered) and included in the shipped byte
+   `catalog/autotune/acknowledged-pricing-moves.json`, read from
+   that `main` commit (passing `ci-required`, with offline signing and
+   operator `pricing_diff_sha256` acknowledgement) and included in the shipped byte
    manifest. One move is exempt (v0.18.1): m resolved to `default` in the live
    table and resolves in the candidate to an added row whose key is exactly m
    (byte-equal, not normalized). That is the effect of adding the row; it is
@@ -2566,7 +2582,9 @@ continuity, and every `SPEC-023-R017` rule not amended here apply unchanged.
    rows MUST equal the release's signed `rows` under the §3.3.1 rule-4 mapping;
    its sha256 is bound into the verdict and the shipped byte manifest and is
    re-verified under the lease. Price provenance comments live only inside
-   that block. The tracked file is CODEOWNERS-covered.
+   that block. The tracked file changes only through a commit on `main`
+   passing `ci-required`, paired with offline signing and the operator's
+   `pricing_diff_sha256` acknowledgement.
 4. **One writer.** While a pricing journal (`.pricing-txn`, rule 7) exists on
    the coordinator host, every writer of the live base `coordinator.yaml` or
    its overlay (the coordinator deploy, the host updater, the Tier-2

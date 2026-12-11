@@ -1,7 +1,7 @@
 # Root Makefile — Go core, protocol, verifier, integration, and golden-path gates.
 
 .PHONY: test test-coordinator test-coordinator-race test-coordinator-billing-race test-coordinator-integration \
-        test-gateway test-verify test-relayblind test-ss58 test-integration test-dist \
+        test-gateway test-verify test-relayblind test-ss58 test-integration test-dist test-catalog-lane test-catalog-lane-e2e \
         vet vet-coordinator vet-gateway vet-verify vet-relayblind vet-ss58 vet-integration vet-network-harness \
         lint-coordinator \
         golden-lint golden-specs golden-drift golden-affected golden-check \
@@ -84,6 +84,40 @@ check: check-exceptions
 test-dist:
 	bash coordinator/dist/test/check_deploy_config_test.sh
 	bash coordinator/dist/test/coordinator_release_tag_guard.test.sh
+
+# Catalog-content release lane (scripts/catalog-content-release.sh) and the
+# shared activation/lease and one-writer guard libraries it runs on. Hermetic:
+# no coordinator host, no root (fake ssh + a Python flock shim).
+test-catalog-lane:
+	bash -n scripts/catalog-content-release.sh
+	bash -n scripts/lib/autotune-activate.sh
+	bash -n scripts/lib/catalog-canary-token.sh
+	bash -n scripts/lib/catalog-window-override.sh
+	bash -n scripts/lib/coordinator-config-guard.sh
+	bash -n scripts/renew-autotune-static-feed.sh
+	bash -n scripts/resign-autotune-static.sh
+	bash -n scripts/publish-native-mtp-revocations.sh
+	python3 scripts/catalog-pricing-preflight.py
+	PYTHONDONTWRITEBYTECODE=1 python3 -m unittest -v \
+		scripts.tests.test_autotune_window \
+		scripts.tests.test_pearl_autotune_deploy_lock \
+		scripts.tests.test_catalog_canary_feed_cache_hold \
+		scripts.tests.test_coordinator_config_guard \
+		scripts.tests.test_catalog_pricing_preflight \
+		scripts.tests.test_catalog_release_split_repo \
+		scripts.tests.test_catalog_content_gate \
+		scripts.tests.test_catalog_compare_live \
+		scripts.tests.test_catalog_pricing_lane \
+		scripts.tests.test_renew_served_feed_check \
+		scripts.tests.test_check_bound_release_pins
+	bash scripts/test-autotune-activate.sh
+	bash scripts/test-renew-autotune-static-feed.sh
+
+# The lane end to end against a fake Pearl (ssh/systemd/curl stubs) and the
+# pricing recovery helper's dist test. Slower; CI runs it as its own job.
+test-catalog-lane-e2e:
+	bash scripts/test-catalog-content-release.sh
+	bash coordinator/dist/test/coordinator_pricing_recover.test.sh
 
 GO_MODULES := ehbp coordinator gateway verify relayblind ss58 test/integration test/network-harness
 

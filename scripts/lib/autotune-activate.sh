@@ -1,7 +1,7 @@
 # shellcheck shell=bash
 # Shared operator-side activation of a signed autotune release on Pearl (#1688).
 #
-# scripts/renew-autotune-static-feed.sh (weekly freshness restamp) and the
+# scripts/renew-autotune-static-feed.sh (on-demand freshness restamp) and the
 # catalog-content lane activate a release with THIS machinery, not copies:
 # ship + sha-verify the lock validator, the .previous-target window writer and
 # the catalog-verifier bundle; stage the release under an immutable name; under

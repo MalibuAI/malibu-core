@@ -1,0 +1,277 @@
+# Autotune Static Feed Renewal (freshness re-stamp)
+
+**No scheduled renewal (#1938, SPEC-023 v0.22.22).** Providers since SPEC-023
+v0.22.15 treat feed age as advisory: an old but validly signed feed still joins,
+prices and matches artifacts. The weekly signed restamp, its Tuesday watch and
+the 6-hourly freshness alarm are retired. A restamp is now an on-demand operator
+step, for example when a provider still runs a CLI that predates v0.22.15
+(those fail closed 30 days after `generated_at`) or a native-MTP admission must
+be re-signed for a CLI that predates v0.22.20 before its `expires_at`.
+
+Native-MTP revocation slots are published on demand too. Providers keep
+enforcing the newest verified revocation body they hold after it ages out
+(SPEC-023 v0.22.23), so a missed publish never turns native MTP off.
+`scripts/publish-native-mtp-revocations.sh --deploy` publishes a batch, and a
+restamp of a native-bound release runs it.
+
+Since #1268 the coordinator hot-reloads the feed on `SIGHUP`
+(`reloadCoordinatorConfig` swaps the WS admission catalog and the buyer-served
+`/v1/*` bytes atomically, fail-closed). A **dates-only restamp** is
+zero-disruption for already-connected sockets. A **content catalog cut** is
+not: hello `catalog_release_id` is frozen at `serve` start (live fetch or the
+CLI baked catalog). One `.previous-target` hop is the wrong primitive for that:
+providers still advertising the release two hops back lose admission.
+
+`.previous-target` is a window of **at most three** `releases/<id>` lines.
+Publish prepends the outgoing current and keeps the next two unique retained
+releases. A fourth line is fail-closed. Do not replace the file with a single
+hop.
+
+This three-release window is a deploy/rollback mitigation, not the durable
+compatibility primitive. The durable primitive is SPEC-023-R010 row-continuity:
+for every provider-facing content cut, unchanged selected rows must stay
+admissible by row identity plus `PolicyEquivalent` even when a running provider
+is still advertising an older live or baked catalog document. A content publish
+that would depend solely on `.previous-target` depth to keep unchanged rows in
+the pool is not ready for production.
+
+## Security model — signing stays off the production host
+
+The Ed25519 feed-signing key (`streamvc-autotune-static-v4`) is what protects
+clients from a compromised coordinator serving forged feeds. It **MUST NOT**
+live on Pearl. A Pearl-root signer that mints client-trusted feeds and retargets
+`autotune/current` is the same mutation surface as `deploy-station-vps.sh`.
+
+A restamp runs where the key already lives (an operator machine). It signs with
+Swift CryptoKit, authenticates the previous signed release with the Go
+verifier, verifies signatures with OpenSSL 3, and rsyncs **only signed bytes**
+to Pearl. The private key is never a file on the coordinator host. `catalog-release.py` does not take Go from PATH.
+
+A Pearl compromise therefore still cannot mint a validly-signed feed.
+
+## Operator inputs (not in the repo)
+
+A restamp runs on the operator machine that holds the feed-signing key. There
+is no renewal workflow in this repository. Do **not** commit key material.
+
+| Input | What it is |
+| --- | --- |
+| `AUTOTUNE_STATIC_PRIVATE_KEY_PATH` | Raw 32-byte Ed25519 seed, base64, mode 0600 or 0400. Default `~/.config/macprovider/keys/autotune-static-<ver>.private.base64` for `AUTOTUNE_STATIC_KEY_ID` (default `streamvc-autotune-static-v4`). `resign-autotune-static.sh` refuses a key that does not derive the keyring's public key for that id. |
+| `PEARL_SSH` | ssh destination or ssh_config alias of the coordinator host (default `pearl`). Host keys are always checked strictly. |
+| `PEARL_SSH_IDENTITY` + `PEARL_SSH_KNOWN_HOSTS` | Optional dedicated deploy key (mode 0600/0400) and the pinned known_hosts file it requires. |
+
+## What a restamp does
+
+`scripts/renew-autotune-static-feed.sh --deploy` (default without `--deploy` is
+dry-run):
+
+1. Builds an **ephemeral git worktree** from `origin/main` (or the commit set
+   by `CATALOG_RELEASE_BASE_REF`, so `generate` can read the ledger from a
+   pinned ref).
+2. `catalog-release.py restamp --release-id … --generated-at …` re-stamps the
+   release **source** inputs: `version` + `generated_at` on candidate/demand, and
+   `generated_at` only on the rate card (its `version` is a rows-hash — a
+   freshness renewal must not change it). Content is otherwise byte-identical.
+   Once the catalog is artifact-bound (`catalog-release.py status` reports
+   `post-activation`), the script first fetches Pearl's live `current` release
+   directory as the previous signed release (or honours
+   `AUTOTUNE_PREVIOUS_RELEASE_DIR`), which `generate` authenticates against the
+   keyring and the ledger before it will cut the next release.
+   The rate card is re-dated at `rate-card-source.json`, because `rate-card.json`
+   is MATERIALISED from that source by step 3: re-dating the generated file
+   directly is reverted by the very next `generate`, and the atomic-release check
+   then aborts the renewal on a rate-card `generated_at` that no longer matches
+   the candidate catalog. The generator exclusively writes `rate-card.json`. A
+   checkout with no `rate-card-source.json` falls back to re-dating the published
+   file, which is the source of truth there. The executable regression for the
+   whole restamp → generate → verify sequence, in both the four-feed and
+   five-feed states, is `RenewalFlowTest` in
+   `scripts/tests/test_catalog_renewal_flow.py`.
+3. `catalog-release.py generate` → canonical bytes + manifest + ledger, then
+   `resign-autotune-static.sh` signs the three static feeds — four once the
+   release is artifact-bound (`autotune-artifacts.json`). When
+   `CATALOG_RELEASE_REQUIRE_SEALED_GO_VERIFIER=1` is set, `generate` requires
+   the sealed Go verifier at `/private/var/macprovider-go-verifier` rather than
+   Homebrew/`PATH`. `verify-directory` uses `OPENSSL_BIN` when set.
+4. Assembles the release dir (9 files; 11 once artifact-bound: the artifact
+   feed and its `.sig`) and gates it with
+   `catalog-release.py verify-directory`.
+5. **Dry-run stops here.** With `--deploy`:
+   - refuses to run if the signing-host clock is skewed >120s vs Pearl;
+   - takes `.renew.lock` (no concurrent autotune publishes);
+   - **content-continuity guard**: compares the new feed (dates stripped) against
+     the live feed and ABORTS on any model/gate/rate-card-row difference — a real
+     catalog change must go through a reviewed release, never this cron. A
+     rows-only price correction ships through the catalog-content lane's
+     pricing path; a `usd_per_million_credits`, `provider_share_bps`, or
+     `global_multiplier_ppm` change needs a runtime release
+     (`docs/runbooks/catalog-release-decision-tree.md`, SPEC-023-R016/R019);
+   - rsyncs the signed dir into `releases/`;
+   - holds the same Pearl deploy locks as `deploy-station-vps.sh`
+     (`/run/lock/malibu-station-updater.lock` then
+     `/opt/macprovider/.coordinator-deploy.lock`, non-blocking). Lock files
+     are validated first (`scripts/pearl_autotune_deploy_lock.py`: regular
+     file, root:root, `0600`, nlink 1, `O_NOFOLLOW`) and never created;
+   - re-checks content continuity **under those locks** so a coordinator
+     catalog deploy cannot be overwritten by this restamp;
+   - resolves coordinator `MainPID` before mutating, records the outgoing
+     release as `.previous-target`, atomically retargets `current`, `SIGHUP`s;
+   - verifies served `/v1/rate-card` `generated_at` **exactly** equals this
+     run's stamp. Rollback of `current` / `.previous-target` runs **only if
+     this run already swapped `current`**, and only while holding the same
+     locks. A lock-held or pre-swap failure does not rollback (that would be
+     the first mutation and can clobber an in-flight coordinator deploy).
+
+## Content catalog cuts
+
+Freshness restamps are dates-only and MUST continue to use the continuity guard
+above. A content catalog cut is different: it may add rows, reprice rows, change
+status, or adjust serving policy. Before a content cut reaches Pearl, run a
+catalog-admission compatibility report against the intended current release and
+the fleet's known live/baked provider catalog distribution. For every current
+buyer-serving model key the report must classify one of:
+
+- `row_continuity_ok`: row identity is unchanged and `PolicyEquivalent` to the
+  intended current row. These providers survive without restart under
+  SPEC-023-R010 when their document is in `.previous-target` or
+  `.row-continuity-target`.
+- `intentional_policy_change`: row identity or admission-authoritative policy
+  changed. The release notes must name the operational effect and the expected
+  provider restart/update path.
+- `stale_or_untrusted`: the old document, signer, tombstone status, or artifact
+  evidence cannot be authenticated. This remains fail-closed.
+
+The report must also identify any fleet share that is relying on a CLI baked
+catalog fallback. Baked fallback is a provenance/refresh diagnostic, not a
+hostile-catalog verdict, when the selected row is still row-continuity-ok.
+
+Do not use a broad `releases/` directory scan as an admission substitute. If a
+row needs compatibility beyond the bounded `.previous-target` window, list the
+older signed release in `.row-continuity-target` (below).
+
+### Row-continuity evidence: `.row-continuity-target` (SPEC-023 v0.15.1, #1705)
+
+`<autotune-root>/.row-continuity-target` holds at most **8** `releases/<id>`
+lines (`#` comments allowed). The coordinator loads each one with the same
+keyring signature check as `.previous-target` and admits a provider still
+advertising that document **only** when its selected row identity and
+`PolicyEquivalent` policy equal the current release's row. Such sessions show
+`catalog_admission_mode = row_continuity` in `/admin` and journal
+`provider admitted by catalog row continuity`. Deploy, renewal, and rollback
+never write this file. A missing or unverifiable entry admits nobody and does
+not block boot; a ninth line or a malformed line does.
+
+Keep in it every signed document a shipped CLI bakes and that providers still
+run: at minimum the baked catalog of each CLI version at or above the fleet
+floor. After adding or removing a line, `SIGHUP` the coordinator, unless a
+pricing transaction journal exists (`test -e /opt/macprovider/.pricing-txn`):
+then resolve it first (`docs/runbooks/catalog-release-decision-tree.md`
+§pricing-txn). Remove a line once no connected provider advertises that
+release.
+
+One-time Pearl step for the 2026-09-23 recurrence. The v1.8.123 CLI bakes
+`published-2026-09-02-gpt-oss-120b-v1`:
+
+```bash
+ssh pearl
+root=/opt/macprovider/autotune
+ls -d "$root"/releases/published-2026-09-02-gpt-oss-120b-v1*
+# verify the dir has autotune-candidates.json + .sig, then:
+printf '%s\n' '# CLI baked catalogs still in the fleet (SPEC-023-R010)' \
+  "releases/$(basename "$(ls -d "$root"/releases/published-2026-09-02-gpt-oss-120b-v1* | head -1)")" \
+  | sudo tee "$root/.row-continuity-target"
+sudo systemctl kill -s HUP macprovider-coordinator
+journalctl -u macprovider-coordinator --since -5m | grep -E 'row-continuity|row continuity'
+```
+
+If that release directory was pruned, restore its signed bytes from the
+catalog release artifacts first. Never hand-edit a candidate JSON; the signature
+must verify.
+
+A content publish that would evict buyer-serving unchanged rows whose document
+is in neither file must still be delayed or paired with a controlled provider
+restart/upgrade plan. CLIs built after #1705 also refetch the signed live
+catalog on `catalog_incompatible` and adopt it when their served row is
+unchanged, so they recover without a restart.
+
+## Schedule
+
+None. There is no scheduled feed restamp, revocation publish, or discovery-head
+renewal (SPEC-020 v0.1.22, SPEC-023 v0.22.23). The discovery head can still be
+renewed on demand through malibu-apple's `scripts/ops/discovery-renew.sh` (the
+discovery head belongs to the provider CLI release) for CLIs older than
+SPEC-020 v0.1.22. Do **not** install a laptop
+LaunchAgent or a Pearl signer.
+
+## Running a restamp
+
+An operator at a machine that already holds the key runs:
+
+```bash
+scripts/renew-autotune-static-feed.sh            # build + verify, no prod contact
+scripts/renew-autotune-static-feed.sh --deploy   # publish + hot-reload + verify
+```
+
+Env overrides: `PEARL_SSH` (default `pearl`), `PEARL_SSH_IDENTITY`,
+`PEARL_SSH_KNOWN_HOSTS`, `REMOTE_AUTOTUNE_DIR`, `COORDINATOR_UNIT`,
+`COORDINATOR_HEALTH_URL`, `AUTOTUNE_STATIC_KEY_ID`,
+`AUTOTUNE_STATIC_PRIVATE_KEY_PATH`, `OPENSSL_BIN`.
+
+Verify after a run:
+
+```bash
+curl -s https://coordinator.malibu.tech/v1/rate-card \
+  | python3 -c 'import sys,json;print(json.load(sys.stdin)["generated_at"])'
+```
+
+`pool_size` should be unchanged across the HUP.
+
+**Syncing with `malibu-apple` after a renewal.** A dates-only renewal mints a
+fresh `release_id` that is never committed to `malibu-core`'s `main`, so it
+does not appear in `malibu-apple`'s `phase3-binary/catalog/autotune/release-ledger.json`.
+Before cutting a provider-app release in `malibu-apple`, confirm whether
+`malibu-apple`'s `verify-live-coordinator-release-rollout.yml` promotion gate
+accepts the live renewal (via content equivalence) or requires syncing/cutting
+a committed release from `malibu-core` first.
+
+## Rollback
+
+The prior release is retained as `.previous-target` and its directory is left in
+`releases/`. Automated rollback holds the Pearl deploy locks, then:
+
+- restores `current` and `.previous-target` if `current` still points at the
+  failed renewal;
+- restores `.previous-target` only if `current` never moved;
+- does nothing if `current` already points at a newer release.
+
+Manual rollback must do the same. Replace `<failed-release-id>` with the
+renewal directory that should be undone:
+
+```bash
+expected='releases/<failed-renewal-id>'
+orig_prev='releases/<pre-renewal-previous-id>'  # or __EMPTY__ if there was none
+ssh pearl bash -s -- "$expected" "$orig_prev" <<'RB'
+set -euo pipefail
+root=/opt/macprovider/autotune
+expected="$1"
+orig_prev="$2"
+[ "$orig_prev" = "__EMPTY__" ] && orig_prev=""
+exec 8</run/lock/malibu-station-updater.lock
+flock -n 8 || { echo "Pearl updater lock held; not mutating" >&2; exit 1; }
+exec 9</opt/macprovider/.coordinator-deploy.lock
+flock -n 9 || { echo "coordinator deploy lock held; not mutating" >&2; exit 1; }
+live="$(readlink "$root/current")"
+live="${live#./}"
+[ "$live" = "$expected" ] || {
+  echo "current is $live, not $expected; not mutating" >&2
+  exit 0
+}
+prev="$(cat "$root/.previous-target")"
+ln -sfn "$prev" "$root/.current.rb"
+mv -Tf "$root/.current.rb" "$root/current"
+if [ -n "$orig_prev" ]; then printf '%s\n' "$orig_prev" > "$root/.previous-target"; else rm -f "$root/.previous-target"; fi
+pid="$(systemctl show -p MainPID --value macprovider-coordinator)"
+[ -n "$pid" ] && [ "$pid" != "0" ] && kill -HUP "$pid"
+echo "rolled back current away from $expected"
+RB
+```

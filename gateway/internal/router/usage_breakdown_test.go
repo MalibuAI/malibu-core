@@ -37,11 +37,13 @@ type usageBreakdownBody struct {
 		CompletionTokens   int64  `json:"completion_tokens"`
 		TotalTokens        int64  `json:"total_tokens"`
 		Models             []struct {
-			Model            string `json:"model"`
-			Requests         int64  `json:"requests"`
-			PromptTokens     int64  `json:"prompt_tokens"`
-			CompletionTokens int64  `json:"completion_tokens"`
-			TotalTokens      int64  `json:"total_tokens"`
+			Model              string `json:"model"`
+			Requests           int64  `json:"requests"`
+			FailedRequests     int64  `json:"failed_requests"`
+			PromptTokens       int64  `json:"prompt_tokens"`
+			CachedPromptTokens int64  `json:"cached_prompt_tokens"`
+			CompletionTokens   int64  `json:"completion_tokens"`
+			TotalTokens        int64  `json:"total_tokens"`
 		} `json:"models"`
 	} `json:"timeseries"`
 	Keys []map[string]any `json:"keys"`
@@ -266,7 +268,7 @@ func TestUsageTimeseriesBeyondRecentLimitAndZeroTokenBursts(t *testing.T) {
 	if week.Timeseries[4].TotalTokens != 1600 || len(week.Timeseries[4].Models) != 1 || week.Timeseries[4].Models[0].Model != "zai-org/glm-5.3-flash" || week.Timeseries[4].Models[0].TotalTokens != 1600 {
 		t.Fatalf("7d earlier bucket lost tokens/models: %+v", week.Timeseries[4])
 	}
-	if week.Timeseries[7].Requests != 25 || week.Timeseries[7].FailedRequests != 25 {
+	if week.Timeseries[7].Requests != 25 || week.Timeseries[7].FailedRequests != 25 || week.Timeseries[7].Models[0].FailedRequests != 25 || week.Timeseries[7].Models[0].CachedPromptTokens != 0 {
 		t.Fatalf("7d burst bucket=%+v, want 25 failed requests", week.Timeseries[7])
 	}
 

@@ -115,47 +115,42 @@ func validateVerifiedVideoInputMeter(m *routedVideoInputPayload) error {
 	return nil
 }
 
-// requestHasVideoInputParts reports whether rawBody contains any chat
-// ("messages") or Responses API ("input") video_url / input_video content part.
-// It inspects structure only and never trusts client-declared billing numbers.
+// requestHasVideoInputParts reports whether rawBody contains any video_url or
+// input_video content part or key anywhere in the JSON payload. It inspects
+// structure fail-closed and never trusts client-declared billing numbers.
 func requestHasVideoInputParts(rawBody []byte) (bool, error) {
 	if !bytes.Contains(rawBody, []byte(`"video_url"`)) && !bytes.Contains(rawBody, []byte(`"input_video"`)) {
 		return false, nil
 	}
-	var root map[string]any
+	var root any
 	if err := json.Unmarshal(rawBody, &root); err != nil {
 		return false, fmt.Errorf("%w: invalid json", errInvalidVideoInputMetadata)
 	}
-	checkItems := func(items []any) bool {
-		for _, item := range items {
-			msg, ok := item.(map[string]any)
-			if !ok {
-				continue
+	var walk func(v any) bool
+	walk = func(v any) bool {
+		switch x := v.(type) {
+		case map[string]any:
+			if typ, _ := x["type"].(string); typ == "video_url" || typ == "input_video" {
+				return true
 			}
-			parts, ok := msg["content"].([]any)
-			if !ok {
-				continue
-			}
-			for _, rawPart := range parts {
-				part, ok := rawPart.(map[string]any)
-				if !ok {
-					continue
+			for k, val := range x {
+				if k == "video_url" || k == "input_video" {
+					return true
 				}
-				typ, _ := part["type"].(string)
-				if typ == "video_url" || typ == "input_video" {
+				if walk(val) {
+					return true
+				}
+			}
+		case []any:
+			for _, elem := range x {
+				if walk(elem) {
 					return true
 				}
 			}
 		}
 		return false
 	}
-	if msgs, ok := root["messages"].([]any); ok && checkItems(msgs) {
-		return true, nil
-	}
-	if inputs, ok := root["input"].([]any); ok && checkItems(inputs) {
-		return true, nil
-	}
-	return false, nil
+	return walk(root), nil
 }
 
 // isDeclaredFreeVideoSKU matches SPEC-005 §2.1a (D1a): only a -free wire id

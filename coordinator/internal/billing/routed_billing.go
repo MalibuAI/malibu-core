@@ -408,6 +408,9 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 	}
 	var videoBoundCredits int64
 	if in.VideoPricingMode != "" {
+		if IsWholesaleFreeSKU(in.Model) {
+			return RoutedHold{}, fmt.Errorf("%w: video input is not permitted on free-tier SKUs", ErrRoutedInvalid)
+		}
 		if in.VideoMaxUnits <= 0 || in.VideoUnitRate <= 0 {
 			return RoutedHold{}, fmt.Errorf("%w: video input units and rate must be positive", ErrRoutedInvalid)
 		}

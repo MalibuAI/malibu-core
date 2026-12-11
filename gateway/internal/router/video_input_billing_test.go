@@ -6,6 +6,10 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
 	"testing"
 
 	"github.com/augstar/macprovider-gateway/internal/config"
@@ -29,6 +33,12 @@ func TestRequestHasVideoInputPartsAndVerifiedMeterValidation(t *testing.T) {
 	has, err = requestHasVideoInputParts([]byte(`{"model":"m","input":[{"role":"user","content":[{"type":"input_video","video_url":"https://cdn.example/a.mp4"}]}]}`))
 	if err != nil || !has {
 		t.Fatalf("input_video = (%v, %v), want (true, nil)", has, err)
+	}
+
+	// Nested/malformed video_url without type is still detected fail-closed.
+	has, err = requestHasVideoInputParts([]byte(`{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"hi","video_url":{"url":"https://cdn.example/a.mp4"}}]}]}`))
+	if err != nil || !has {
+		t.Fatalf("nested video_url without type = (%v, %v), want (true, nil)", has, err)
 	}
 
 	// Server-verified context round-trip + defensive copy.
@@ -143,5 +153,163 @@ func TestRedriveRoutedCloseEffectCarriesVideoInput(t *testing.T) {
 	}
 	if decoded.VideoInput == nil || decoded.VideoInput.DurationSeconds != 8 || decoded.VideoInput.VisualTokens != 800 || decoded.VideoInput.VisualTokensIncludedInPrompt == nil || !*decoded.VideoInput.VisualTokensIncludedInPrompt {
 		t.Fatalf("unexpected redriven video_input: %+v", decoded.VideoInput)
+	}
+}
+
+// ADR-002 drift lock: declaredFreeVideoModels in gateway must stay identical to
+// wholesaleFreeModels in coordinator/internal/billing/formula.go.
+func TestDeclaredFreeVideoModelsMatchCoordinatorWholesaleFreeModels(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "..", "coordinator", "internal", "billing", "formula.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := string(raw)
+	start := strings.Index(src, "var wholesaleFreeModels = map[string]struct{}{")
+	if start < 0 {
+		t.Fatal("wholesaleFreeModels not found in coordinator billing")
+	}
+	end := strings.Index(src[start:], "\n}\n")
+	if end < 0 {
+		t.Fatal("wholesaleFreeModels block not terminated")
+	}
+	coordModels := map[string]struct{}{}
+	for _, m := range regexp.MustCompile(`"([^"]+)":\s*\{\}`).FindAllStringSubmatch(src[start:start+end], -1) {
+		coordModels[m[1]] = struct{}{}
+	}
+	if len(coordModels) != len(declaredFreeVideoModels) {
+		t.Fatalf("declaredFreeVideoModels=%v != coordinator wholesaleFreeModels=%v", declaredFreeVideoModels, coordModels)
+	}
+	for k := range coordModels {
+		if _, ok := declaredFreeVideoModels[k]; !ok {
+			t.Fatalf("missing coordinator free model %q in declaredFreeVideoModels", k)
+		}
+	}
+}
+
+// End-to-end integration test showing the #63 handoff contract:
+// withVerifiedVideoInputMeter attaches server-probed dimensions to the request
+// context, dispatchRoutedChat forwards video_input on admit & close, stamps
+// X-Malibu-Video-* headers on completion, and settles at bound when upstream
+// omits usage (completed_without_usage).
+func TestDispatchRoutedChatWithVerifiedVideoInputMeter(t *testing.T) {
+	var (
+		admitReqs []routedBillingAdmitRequest
+		closeReqs []routedBillingCloseRequest
+		omitUsage bool
+	)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if omitUsage {
+			_, _ = w.Write([]byte(`{"id":"up-2","object":"chat.completion","model":"gemini","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"id":"up-1","object":"chat.completion","model":"gemini","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":2650,"completion_tokens":20,"prompt_tokens_details":{"cached_tokens":0,"video_tokens":2600}}}`))
+	}))
+	defer upstream.Close()
+
+	coord := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case routedBillingAdmitPath:
+			var req routedBillingAdmitRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			admitReqs = append(admitReqs, req)
+			_ = json.NewEncoder(w).Encode(routedBillingAdmitResponse{
+				HoldID:                      "rh_vid_int",
+				AccountID:                   req.AccountID,
+				RequestID:                   req.RequestID,
+				Model:                       req.Model,
+				NormalizedModel:             req.Model,
+				Funding:                     "prepaid",
+				Day:                         req.Day,
+				BoundCredits:                10_000,
+				PromptRatePerMtok:           100_000,
+				CompletionRateMtok:          200_000,
+				GlobalMultiplierPPM:         1_000_000,
+				VideoPricingMode:            "per_second",
+				VideoMaxUnits:               10,
+				VideoUnitRate:               500,
+				VideoBoundCredits:           5_000,
+				VideoVisualIncludedInPrompt: true,
+			})
+		case routedBillingClosePath:
+			var req routedBillingCloseRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			closeReqs = append(closeReqs, req)
+			billed := int64(10)
+			if req.VideoInput != nil && req.VideoInput.DurationSeconds > 0 {
+				billed = req.VideoInput.DurationSeconds
+			}
+			_ = json.NewEncoder(w).Encode(routedBillingCloseResponse{
+				ChargeID:         1,
+				HoldID:           req.HoldID,
+				RequestID:        "req-vid-int",
+				VideoPricingMode: "per_second",
+				VideoBilledUnits: billed,
+				VideoCredits:     billed * 500,
+				GrossCredits:     billed*500 + 100,
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer coord.Close()
+
+	modelCfg := config.RouterBackendModelConfig{
+		ID:              "google/gemini-2.5-pro",
+		UpstreamID:      "gemini",
+		BaseURL:         upstream.URL,
+		APIKey:          "test-key",
+		ContextWindow:   65536,
+		MaxOutputTokens: 4096,
+	}
+	srv := newCoordinatorTLSServer(t, func(cfg *config.Config) {
+		cfg.Coordinator.BuyerURL = coord.URL
+		cfg.RouterBackend.Enabled = true
+		cfg.RouterBackend.Models = []config.RouterBackendModelConfig{modelCfg}
+	})
+
+	rawBody := []byte(`{"model":"google/gemini-2.5-pro","max_tokens":64,"messages":[{"role":"user","content":"describe video"}]}`)
+	var chat chatRequest
+	if err := json.Unmarshal(rawBody, &chat); err != nil {
+		t.Fatal(err)
+	}
+	subject := usageSubject{AccountID: "acct_vid_int", KeyID: "key_vid_int"}
+
+	// Case 1: completed with usage (includes upstream video_tokens=2600).
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	req = req.WithContext(withVerifiedVideoInputMeter(req.Context(), &routedVideoInputPayload{DurationSeconds: 10}))
+	rec := httptest.NewRecorder()
+	handled := srv.dispatchRoutedChat(rec, req, modelCfg, subject, rawBody, chat, &demandTelemetryState{}, false, false, nil)
+	if !handled || rec.Code != http.StatusOK {
+		t.Fatalf("case 1: handled=%v code=%d body=%s", handled, rec.Code, rec.Body.String())
+	}
+	if rec.Header().Get(videoPricingModeHeader) != "per_second" || rec.Header().Get(videoBilledUnitsHeader) != "10" || rec.Header().Get(videoCreditsHeader) != "5000" {
+		t.Fatalf("case 1 headers = %+v", rec.Header())
+	}
+	if len(admitReqs) != 1 || admitReqs[0].VideoInput == nil || admitReqs[0].VideoInput.DurationSeconds != 10 {
+		t.Fatalf("case 1 admitReqs = %+v", admitReqs)
+	}
+	if len(closeReqs) != 1 || closeReqs[0].VideoInput == nil || closeReqs[0].VideoInput.DurationSeconds != 10 || closeReqs[0].VideoInput.VisualTokens != 2600 || closeReqs[0].UseBound {
+		t.Fatalf("case 1 closeReqs = %+v", closeReqs)
+	}
+
+	// Case 2: completed_without_usage settles with UseBound=true (full text+video bound).
+	omitUsage = true
+	req2 := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	req2 = req2.WithContext(withVerifiedVideoInputMeter(req2.Context(), &routedVideoInputPayload{DurationSeconds: 10}))
+	rec2 := httptest.NewRecorder()
+	handled2 := srv.dispatchRoutedChat(rec2, req2, modelCfg, subject, rawBody, chat, &demandTelemetryState{}, false, false, nil)
+	if !handled2 || rec2.Code != http.StatusOK {
+		t.Fatalf("case 2: handled=%v code=%d body=%s", handled2, rec2.Code, rec2.Body.String())
+	}
+	if len(closeReqs) != 2 || !closeReqs[1].UseBound || closeReqs[1].SettleReason != "completed_without_usage" {
+		t.Fatalf("case 2 expected UseBound=true completed_without_usage, got %+v", closeReqs)
 	}
 }

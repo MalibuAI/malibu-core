@@ -810,7 +810,7 @@ func (s *Server) buildRoutedModelEntry(m config.RouterBackendModelConfig, create
 		"owned_by":             ownedBy,
 		"available":            true,
 		"routed":               true,
-		"aliases":              routedModelAliases(m, seenExactLower),
+		"aliases":              routedModelAliases(m, seenExactLower, s.cfg.Features.PublishPublicModelIDs()),
 		"max_output_tokens":    maxOut,
 		"supported_parameters": supportedParametersForCapabilities(m.Tools, m.Reasoning, m.ResponseFormat),
 		"capabilities":         caps,
@@ -837,10 +837,14 @@ func supportedParametersForCapabilities(tools, reasoning, responseFormat bool) [
 	return params
 }
 
-func routedModelAliases(m config.RouterBackendModelConfig, seenExactLower map[string]bool) []string {
+func routedModelAliases(m config.RouterBackendModelConfig, seenExactLower map[string]bool, includePublicIDs bool) []string {
 	candidates := make([]string, 0, len(m.Aliases)+4)
 	candidates = append(candidates, m.Aliases...)
-	candidates = append(candidates, config.ModelAliases(m.ID, m.Aliases...)...)
+	if includePublicIDs {
+		candidates = append(candidates, config.ModelAliases(m.ID, m.Aliases...)...)
+	} else {
+		candidates = append(candidates, config.ModelAliasesWithoutPublicIDs(m.ID, m.Aliases...)...)
+	}
 	out := make([]string, 0, len(candidates))
 	for _, candidate := range candidates {
 		alias := strings.TrimSpace(candidate)

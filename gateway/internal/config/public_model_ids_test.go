@@ -133,13 +133,36 @@ func TestModelKeyGoldenCorpusUnchanged(t *testing.T) {
 	}
 }
 
-func TestPublicModelIDsNotAdvertisedBeforeFlip(t *testing.T) {
+func TestModelAliasesIncludesPublicModelIDs(t *testing.T) {
 	for model, public := range map[string]string{
 		"deepseek/deepseek-v4.1-flash-uncensored": "deepseek-v4.1-flash-uncensored",
 		"anthropic/claude-opus-5.5":               "claude-opus-5.5",
+		"z-ai/glm-5.3-flash":                      "glm-5.3-flash",
 	} {
-		if aliases := ModelAliases(model); slices.Contains(aliases, public) {
-			t.Errorf("ModelAliases(%q) advertises public ID %q before the flip: %v", model, public, aliases)
+		if aliases := ModelAliases(model); !slices.Contains(aliases, public) {
+			t.Errorf("ModelAliases(%q) missing public ID %q: %v", model, public, aliases)
+		}
+	}
+}
+
+func TestPublicModelIDFor(t *testing.T) {
+	cases := map[string]string{
+		"Solstice-AI/GLM-5.3-Flash-UNCENSORED-mlx-oQ4e-DFlash2": "glm-5.3-flash-uncensored",
+		"zai-org/glm-5.3-flash":                                 "glm-5.3-flash",
+		"z-ai/glm-5.3-flash":                                    "glm-5.3-flash",
+		"mlx-community/Qwen3-8B-4bit":                           "qwen3-8b",
+		"mlx-community/Llama-3.2-3B-Instruct-4bit":              "llama-3.2-3b-instruct",
+		"deepseek/deepseek-v4.1-flash-uncensored":               "deepseek-v4.1-flash-uncensored",
+		"deepseek/deepseek-v4.1-flash-uncensored-tee":           "deepseek-v4.1-flash-uncensored-tee",
+		"qwen/qwen-4-35b-a3b-uncensored":                        "qwen-4-35b-uncensored",
+		"qwen/qwen3-coder-30b-a3b-instruct":                     "qwen3-coder-30b",
+		"malibu/deepseek-v4.1-flash-uncensored":                 "deepseek-v4.1-flash-uncensored",
+		"pool/abc/qwen3-8b":                                     "",
+		"custom/unregistered-model":                             "",
+	}
+	for in, want := range cases {
+		if got := PublicModelIDFor(in); got != want {
+			t.Errorf("PublicModelIDFor(%q) = %q, want %q", in, got, want)
 		}
 	}
 }

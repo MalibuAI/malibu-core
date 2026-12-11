@@ -556,12 +556,13 @@ func toRouteConfig(m Model) config.RouterBackendModelConfig {
 	return c
 }
 
-// resolveModelByKey finds the registry model whose id or alias matches key
-// exactly (case-insensitive) or under gateway model-key normalization.
+// resolveModelByKey finds the registry model whose public_id, id, or alias
+// matches key exactly (case-insensitive) or under gateway model-key
+// normalization.
 func resolveModelByKey(models []Model, key string) (Model, bool) {
 	lower := strings.ToLower(strings.TrimSpace(key))
 	for _, m := range models {
-		if strings.ToLower(m.ID) == lower {
+		if (m.PublicID != "" && strings.ToLower(m.PublicID) == lower) || strings.ToLower(m.ID) == lower {
 			return m, true
 		}
 		for _, a := range m.Aliases {

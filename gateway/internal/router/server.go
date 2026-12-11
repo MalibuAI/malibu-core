@@ -796,6 +796,9 @@ func (s *Server) buildModelsPayload(ctx context.Context, reqID string, r *http.R
 	if !ok {
 		return nil, http.StatusBadGateway, "api_error", "tier2_metadata_unavailable", "Coordinator Tier-2 metadata unavailable"
 	}
+	if poolID == "" && s.cfg.Features.PublishPublicModelIDs() {
+		publishPublicModelIDs(body, &disclosure)
+	}
 	body["tier1_disclosure"] = disclosure
 	body["onboarding"] = modelsOnboardingMetadata()
 	encoded, err := json.Marshal(body)
@@ -803,6 +806,138 @@ func (s *Server) buildModelsPayload(ctx context.Context, reqID string, r *http.R
 		return nil, http.StatusBadGateway, "api_error", "coordinator_models_error", "Coordinator models error"
 	}
 	return encoded, 0, "", "", ""
+}
+
+// publishPublicModelIDs rewrites each GET /v1/models entry's `id` to its clean
+// canonical public model ID (#117) when registered and collision-free, moving
+// the previous `id` to the front of `aliases` so legacy clients and metadata
+// matchers still see it.
+func publishPublicModelIDs(body map[string]any, disclosure *tier1Disclosure) {
+	data, ok := body["data"].([]any)
+	if !ok || len(data) == 0 {
+		return
+	}
+	type plan struct {
+		entry   map[string]any
+		oldID   string
+		pubID   string
+		finalID string
+	}
+	plans := make([]plan, len(data))
+	targetCounts := make(map[string]int, len(data))
+	for i, item := range data {
+		entry, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		oldID, _ := entry["id"].(string)
+		if oldID == "" || strings.HasPrefix(strings.ToLower(oldID), "pool/") {
+			continue
+		}
+		pubID := config.PublicModelIDFor(oldID)
+		if pubID != "" && !isPublicModelID(pubID) {
+			pubID = ""
+		}
+		proposed := oldID
+		if pubID != "" {
+			proposed = pubID
+		}
+		targetCounts[strings.ToLower(proposed)]++
+		plans[i] = plan{entry: entry, oldID: oldID, pubID: pubID}
+	}
+	finalListedIDs := make(map[string]bool, len(data))
+	renamed := make(map[string]string)
+	for i := range plans {
+		p := &plans[i]
+		if p.entry == nil {
+			continue
+		}
+		if p.pubID != "" && targetCounts[strings.ToLower(p.pubID)] == 1 {
+			p.finalID = p.pubID
+		} else {
+			p.finalID = p.oldID
+		}
+		finalListedIDs[strings.ToLower(p.finalID)] = true
+		if p.finalID != p.oldID {
+			renamed[p.oldID] = p.finalID
+		}
+	}
+	for i := range plans {
+		p := &plans[i]
+		if p.entry == nil {
+			continue
+		}
+		changedID := p.finalID != p.oldID
+		if changedID {
+			p.entry["id"] = p.finalID
+		}
+		rawAliases, hasAliases := p.entry["aliases"]
+		existingAliases := extractStringSlice(rawAliases)
+		if !strings.EqualFold(p.finalID, p.oldID) || hasAliases {
+			rebuilt := make([]string, 0, len(existingAliases)+1)
+			seen := make(map[string]bool, len(existingAliases)+1)
+			appendAlias := func(alias string) {
+				alias = strings.TrimSpace(alias)
+				if alias == "" || len(rebuilt) >= 64 {
+					return
+				}
+				lower := strings.ToLower(alias)
+				if seen[lower] || finalListedIDs[lower] {
+					return
+				}
+				seen[lower] = true
+				rebuilt = append(rebuilt, alias)
+			}
+			if !strings.EqualFold(p.finalID, p.oldID) {
+				appendAlias(p.oldID)
+			}
+			for _, a := range existingAliases {
+				appendAlias(a)
+			}
+			p.entry["aliases"] = rebuilt
+		}
+		if len(renamed) > 0 {
+			if members := extractStringSlice(p.entry["members"]); len(members) > 0 {
+				updated := make([]string, len(members))
+				for j, m := range members {
+					if newID, ok := renamed[m]; ok {
+						updated[j] = newID
+					} else {
+						updated[j] = m
+					}
+				}
+				p.entry["members"] = updated
+			}
+		}
+	}
+	if disclosure != nil && disclosure.OperatorConstrainedPrivacy != nil && len(disclosure.OperatorConstrainedPrivacy.Models) > 0 && len(renamed) > 0 {
+		remapped := make(map[string]privacyProviderCounts, len(disclosure.OperatorConstrainedPrivacy.Models))
+		for id, counts := range disclosure.OperatorConstrainedPrivacy.Models {
+			if newID, ok := renamed[id]; ok {
+				remapped[newID] = counts
+			} else {
+				remapped[id] = counts
+			}
+		}
+		disclosure.OperatorConstrainedPrivacy.Models = remapped
+	}
+}
+
+func extractStringSlice(v any) []string {
+	switch s := v.(type) {
+	case []string:
+		return s
+	case []any:
+		out := make([]string, 0, len(s))
+		for _, item := range s {
+			if str, ok := item.(string); ok {
+				out = append(out, str)
+			}
+		}
+		return out
+	default:
+		return nil
+	}
 }
 
 func stripModelsEHBPCapability(body map[string]any, ehbpEnabled bool) {

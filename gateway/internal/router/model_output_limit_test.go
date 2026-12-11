@@ -205,13 +205,13 @@ func TestModelsAdvertisesMaxOutputTokens(t *testing.T) {
 	got := map[string]int64{}
 	for _, entry := range body.Data {
 		got[entry.ID] = entry.MaxOutputTokens
-		if entry.ID == "zai-org/glm-5.3-flash" {
+		if entry.ID == "glm-5.3-flash" {
 			if entry.Capabilities == nil || entry.Capabilities.MaxOutputTokens != 131072 {
 				t.Fatalf("GLM capabilities=%+v want max_output_tokens 131072", entry.Capabilities)
 			}
 		}
 	}
-	if got["zai-org/glm-5.3-flash"] != 131072 || got["llama"] != 32768 {
+	if got["glm-5.3-flash"] != 131072 || got["llama"] != 32768 {
 		t.Fatalf("max_output_tokens=%v want GLM 131072, llama 32768", got)
 	}
 }

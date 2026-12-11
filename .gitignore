@@ -98,3 +98,6 @@ scratchpad/615-audit/
 # published as a release asset, never committed (HermeticReleaseTest copies the
 # catalog directory and must not pick it up).
 catalog/autotune/release.json.sig
+
+# local gateway build output
+/gateway/gateway

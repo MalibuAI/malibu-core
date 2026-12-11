@@ -93,6 +93,13 @@ type UsageStore interface {
 	RecordSettlementFinalityNotFound(ctx context.Context, reservation ActiveReservation, at time.Time) (time.Time, error)
 	ClearSettlementFinalityNotFound(ctx context.Context, reservation ActiveReservation) error
 	MarkSettlementHoldOperatorReview(ctx context.Context, reservation ActiveReservation, reason string, reviewedAt time.Time) error
+	// ListStaleSettlementHoldCandidates and MarkStaleSettlementHold are the
+	// SPEC-022 R-8.7 stale-hold age-out: list eligible operator-review holds,
+	// then move one to stale_held by compare-and-swap after the caller has
+	// re-checked it with the coordinator. The list resumes strictly after
+	// the given cursor (zero value: from the start).
+	ListStaleSettlementHoldCandidates(ctx context.Context, now time.Time, grace time.Duration, after StaleSettlementHoldCursor, limit int) ([]ActiveReservation, error)
+	MarkStaleSettlementHold(ctx context.Context, reservation ActiveReservation, now time.Time, grace time.Duration) error
 	SettlementHoldBacklogStats(ctx context.Context, now time.Time) (SettlementHoldBacklogStats, error)
 	SaveSettlementFallbackCandidate(ctx context.Context, candidate SettlementFallbackCandidate) error
 	LookupSettlementFallbackCandidate(ctx context.Context, reservation ActiveReservation) (SettlementFallbackCandidate, error)

@@ -970,3 +970,18 @@ type ExplorerHealth struct {
 	FeedbackEventsWindow          int       `json:"feedback_events_window"`
 	AuditEventsWindow             int       `json:"audit_events_window"`
 }
+
+// StaleSettlementHoldCursor is the position of a SPEC-022 R-8.7 age-out
+// candidate in list order (expiry, then account and request id). A pass
+// resumes after the last candidate the previous pass reached, so holds the
+// coordinator keeps answering for cannot starve the rest of the backlog.
+type StaleSettlementHoldCursor struct {
+	ExpiresAt time.Time
+	AccountID string
+	RequestID string
+}
+
+// IsZero reports whether the cursor is the start of the list.
+func (c StaleSettlementHoldCursor) IsZero() bool {
+	return c.ExpiresAt.IsZero() && c.AccountID == "" && c.RequestID == ""
+}

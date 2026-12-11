@@ -387,7 +387,7 @@ func Aggregate(
 		spends := modelPrincipalSpend[k]
 		qualifyingSpends := make(map[string]float64, len(spends))
 		for pID, amt := range spends {
-			if amt >= params.MinPrincipalSpendUSD {
+			if isFiniteNonNeg(amt) && amt >= params.MinPrincipalSpendUSD {
 				qualifyingSpends[pID] = amt
 			}
 		}

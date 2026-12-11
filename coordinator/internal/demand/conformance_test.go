@@ -30,6 +30,16 @@ func TestFeedConformsToBuyerLoadAutotuneFeeds(t *testing.T) {
 			MinProviderTarget:  5,
 			ReadyProviderCount: 5,
 		},
+		"meta-llama/llama-3.2-3b-instruct": {
+			Recommendable:      true,
+			MinProviderTarget:  5,
+			ReadyProviderCount: 1, // sub-k-anonymity lockout case
+		},
+		"experimental/unlisted-model": {
+			Recommendable:      false,
+			MinProviderTarget:  2,
+			ReadyProviderCount: 0, // non-recommendable lockout case
+		},
 	}
 	var events []demand.SignalEvent
 	for i := 0; i < 8; i++ {
@@ -59,6 +69,35 @@ func TestFeedConformsToBuyerLoadAutotuneFeeds(t *testing.T) {
 				SettledUSD:             5.0,
 			},
 		)
+	}
+	// Sub-k-anonymity (only 2 buyers) and non-recommendable demand
+	for i := 0; i < 2; i++ {
+		events = append(events, demand.SignalEvent{
+			RequestID:              fmt.Sprintf("llama-subk-%d", i),
+			Timestamp:              now.Add(-time.Minute),
+			BuyerHash:              fmt.Sprintf("buyer-llama-%d", i),
+			OwnerClusterID:         fmt.Sprintf("owner-llama-%d", i),
+			ProviderOwnerClusterID: "provider-owner-1",
+			TrafficClass:           "paid",
+			RequestedModel:         "meta-llama/llama-3.2-3b-instruct",
+			TerminalResult:         "success",
+			Settled:                true,
+			SettledUSD:             50.0,
+		})
+	}
+	for i := 0; i < 8; i++ {
+		events = append(events, demand.SignalEvent{
+			RequestID:              fmt.Sprintf("exp-%d", i),
+			Timestamp:              now.Add(-time.Minute),
+			BuyerHash:              fmt.Sprintf("buyer-exp-%d", i),
+			OwnerClusterID:         fmt.Sprintf("owner-exp-%d", i),
+			ProviderOwnerClusterID: "provider-owner-1",
+			TrafficClass:           "paid",
+			RequestedModel:         "experimental/unlisted-model",
+			TerminalResult:         "success",
+			Settled:                true,
+			SettledUSD:             50.0,
+		})
 	}
 
 	res, err := demand.Aggregate(now, demand.DefaultParams(), models, events, nil)

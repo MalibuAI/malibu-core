@@ -327,27 +327,45 @@ func (s *Server) hasSpendableFunding(accountID string) bool {
 		// having called /v1/balance since this feature deployed. Both the
 		// prepaidMarker check and the coordinator balance probe run off the
 		// admission hot path inside a bounded background worker (max 8 global,
-		// 2s timeout, per-account dedupe + 5s zero-probe cooldown) so admission
-		// never pays more than one local lookup, free-only accounts never
-		// amplify coordinator load, and pre-existing paid accounts auto-lift.
+		// 2s timeout, per-account 15s cooldown) so admission never pays more
+		// than one local lookup, free-only accounts never send outbound
+		// coordinator balance calls on cold admission, and pre-existing paid
+		// accounts auto-lift.
 		s.maybeProbeAccountFundingAsync(accountID, true)
 	}
 	return funded
 }
 
+const fundingProbeMinInterval = 15 * time.Second
+
 func (s *Server) maybeProbeAccountFundingAsync(accountID string, requirePrepaidMarker bool) {
 	if accountID == "" || s.client == nil || s.fundingProbeSem == nil || strings.TrimSpace(s.coordinatorBuyerURL()) == "" || strings.TrimSpace(s.cfg.Coordinator.UpstreamCoordinatorBearer()) == "" {
 		return
 	}
+	now := s.now()
+	s.fundingProbeCooldownMu.Lock()
+	if last, ok := s.fundingProbeCooldown[accountID]; ok && now.Sub(last) < fundingProbeMinInterval {
+		s.fundingProbeCooldownMu.Unlock()
+		return
+	}
 	if _, loaded := s.fundingProbeInFlight.LoadOrStore(accountID, struct{}{}); loaded {
+		s.fundingProbeCooldownMu.Unlock()
 		return
 	}
 	select {
 	case s.fundingProbeSem <- struct{}{}:
 	default:
 		s.fundingProbeInFlight.Delete(accountID)
+		s.fundingProbeCooldownMu.Unlock()
 		return
 	}
+	if s.fundingProbeCooldown == nil {
+		s.fundingProbeCooldown = make(map[string]time.Time)
+	} else if len(s.fundingProbeCooldown) >= 4096 {
+		clear(s.fundingProbeCooldown)
+	}
+	s.fundingProbeCooldown[accountID] = now
+	s.fundingProbeCooldownMu.Unlock()
 	go func() {
 		defer func() {
 			<-s.fundingProbeSem

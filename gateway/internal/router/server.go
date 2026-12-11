@@ -40,12 +40,14 @@ type Server struct {
 	buyerHold buyerHoldState
 	// instantFunding caches, per account, the last spendable-credit funding
 	// answer (instantFundingEntry) until it expires.
-	instantFunding       sync.Map
-	instantFundingWrites atomic.Uint64
-	fundingProbeInFlight sync.Map
-	fundingProbeSem      chan struct{}
-	cfgPath              string
-	store                Store
+	instantFunding         sync.Map
+	instantFundingWrites   atomic.Uint64
+	fundingProbeInFlight   sync.Map
+	fundingProbeSem        chan struct{}
+	fundingProbeCooldownMu sync.Mutex
+	fundingProbeCooldown   map[string]time.Time
+	cfgPath                string
+	store                  Store
 	// readOnlyStore, when non-nil, backs GET-only handlers (explorer +
 	// /v1/usage). M2-4 / PERF-4: the primary `store` is capped at
 	// MaxOpenConns=1 to serialize BEGIN IMMEDIATE writes; a slow explorer

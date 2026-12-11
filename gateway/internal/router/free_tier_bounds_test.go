@@ -349,9 +349,32 @@ func TestFreeTierPrepaidMarkerAutoLiftsViaBackgroundProbe(t *testing.T) {
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		if srv.concurrencyLimitForAccount(acct) == 10 {
-			return
+			break
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	t.Fatalf("funded account did not auto-lift after background probe: concurrency=%d want 10", srv.concurrencyLimitForAccount(acct))
+	if got := srv.concurrencyLimitForAccount(acct); got != 10 {
+		t.Fatalf("funded account did not auto-lift after background probe: concurrency=%d want 10", got)
+	}
+
+	// Second probe within fundingProbeMinInterval (e.g. repeated 402s) must be
+	// suppressed by the per-account cooldown.
+	srv.maybeProbeAccountFundingAsync(acct, false)
+	select {
+	case <-probed:
+		t.Fatal("probe fired within per-account cooldown window")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	// Marker-less free account must NOT trigger outbound coordinator probes on
+	// cold admission.
+	const freeAcct = "acct_pure_free_no_marker"
+	if got := srv.concurrencyLimitForAccount(freeAcct); got != 2 {
+		t.Fatalf("pure free account concurrency=%d want 2", got)
+	}
+	select {
+	case <-probed:
+		t.Fatal("pure free account without prepaidMarker unexpectedly probed coordinator")
+	case <-time.After(100 * time.Millisecond):
+	}
 }

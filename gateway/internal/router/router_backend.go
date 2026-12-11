@@ -121,6 +121,12 @@ type routerBackendManager struct {
 	adaptiveMu sync.Mutex
 	adaptive   map[string]*routedModelAdaptiveState
 
+	prefixAffinityOnce sync.Once
+	prefixAffinity     *routedPrefixAffinityMap
+
+	legInFlightMu sync.Mutex
+	legInFlight   map[string]int
+
 	flopProofOnce sync.Once
 	flopProofCh   chan flopProofSubmission
 }
@@ -2159,8 +2165,12 @@ func (s *Server) handleRoutedChat(
 	if idemKey := strings.TrimSpace(r.Header.Get("Idempotency-Key")); idemKey != "" &&
 		requestIDClass(r) == retry503RequestIDClassGatewayGenerated {
 		routedReqID := deterministicRoutedIdempotencyRequestID(subject.AccountID, idemKey)
+		if curID := requestID(r); strings.Contains(curID, ":fb:") {
+			routedReqID += curID[strings.Index(curID, ":fb:"):]
+		} else {
+			w.Header().Set("X-Request-ID", routedReqID)
+		}
 		r = r.WithContext(context.WithValue(r.Context(), requestIDKey{}, routedReqID))
-		w.Header().Set("X-Request-ID", routedReqID)
 	}
 
 	s.dispatchRoutedChat(w, r, modelCfg, subject, rawBody, chat, demand, false, true, nil)
@@ -2245,7 +2255,9 @@ func (s *Server) dispatchRoutedChat(
 	}
 	now := s.now().UTC()
 	rawTargets := s.routerBackend.upstreamsFor(modelCfg)
-	targets, allBroken, allCooled := s.routerBackend.selectTargetsForAttempt(modelCfg, rawTargets, now)
+	sortMode := malibuSortModeFromContext(r.Context())
+	prefixKey := s.routerBackend.prefixAffinityKeyForRequest(subject, modelCfg, r, chat)
+	targets, allBroken, allCooled := s.routerBackend.selectTargetsForAttemptWithOptions(modelCfg, rawTargets, now, sortMode, prefixKey)
 	if allCooled {
 		if spillover {
 			return false
@@ -2838,8 +2850,10 @@ func (s *Server) dispatchRoutedChat(
 		}
 
 		attemptStart := time.Now()
+		releaseLeg := s.routerBackend.acquireLegInFlight(target.baseURL)
 		attemptResp, doErr := attemptClient.Do(upReq)
 		if doErr != nil {
+			releaseLeg()
 			reqSent := wroteRequest.Load()
 			if r.Context().Err() != nil {
 				if reqSent {
@@ -2891,6 +2905,7 @@ func (s *Server) dispatchRoutedChat(
 				resp = attemptResp
 				endpoint = target.baseURL
 				attemptWallStart = attemptStart
+				defer releaseLeg()
 				break
 			}
 			hadAnyAttempt = true
@@ -2914,8 +2929,10 @@ func (s *Server) dispatchRoutedChat(
 				endpoint = target.baseURL
 				preTokenRes = &probe
 				attemptWallStart = attemptStart
+				defer releaseLeg()
 				break
 			}
+			releaseLeg()
 			_ = attemptResp.Body.Close()
 			if r.Context().Err() != nil {
 				closeHold(0, 0, 0, true, "client_disconnect_after_dispatch")
@@ -2937,6 +2954,7 @@ func (s *Server) dispatchRoutedChat(
 		retryAfter := parseRetryAfterDuration(attemptResp.Header.Get("Retry-After"), s.now().UTC())
 		_, _ = io.Copy(io.Discard, io.LimitReader(attemptResp.Body, 64<<10))
 		_ = attemptResp.Body.Close()
+		releaseLeg()
 		elapsed := time.Since(attemptStart)
 
 		if isRoutedFailoverStatus(attemptResp.StatusCode, multiUpstream) {
@@ -3023,8 +3041,14 @@ func (s *Server) dispatchRoutedChat(
 				return true
 			}
 		}
-		wallDur := time.Since(attemptWallStart)
-		recordTargetOutcome(routedUpstreamTarget{baseURL: endpoint}, true, http.StatusOK, 0, wallDur, false)
+		elapsed := time.Since(attemptWallStart)
+		tps := 0.0
+		if cTok > 0 && elapsed > 0 {
+			tps = float64(cTok) / elapsed.Seconds()
+		}
+		s.routerBackend.recordSuccess(endpoint)
+		s.routerBackend.recordAdaptiveOutcomeWithTPS(modelCfg, endpoint, true, 0, float64(elapsed)/float64(time.Millisecond), tps, s.now().UTC())
+		s.routerBackend.storePrefixAffinity(prefixKey, endpoint, s.now().UTC())
 		if hasUsage && !(pTok == 0 && cTok == 0 && hasContent) {
 			if pTok > promptBound {
 				slog.Warn("routed upstream prompt tokens exceeded reserved bound",
@@ -3065,6 +3089,7 @@ func (s *Server) dispatchRoutedChat(
 		adapter.setPromptEstimate(promptBound)
 	}
 	stripFlopHeaders(w.Header())
+	s.routerBackend.storePrefixAffinity(prefixKey, endpoint, s.now().UTC())
 	if admitResp.VideoPricingMode != "" {
 		w.Header().Set(videoPricingModeHeader, admitResp.VideoPricingMode)
 	}

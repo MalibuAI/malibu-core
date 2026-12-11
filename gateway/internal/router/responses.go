@@ -313,6 +313,7 @@ func (a *responsesAdapter) translateRequest(body []byte) ([]byte, *responsesTran
 	}
 	var req struct {
 		Model              string           `json:"model"`
+		Models             json.RawMessage  `json:"models"`
 		Input              json.RawMessage  `json:"input"`
 		Instructions       *string          `json:"instructions"`
 		Tools              []map[string]any `json:"tools"`
@@ -338,8 +339,12 @@ func (a *responsesAdapter) translateRequest(body []byte) ([]byte, *responsesTran
 	if err := json.Unmarshal(body, &req); err != nil {
 		return nil, &responsesTranslationError{code: "invalid_request", message: "Malformed JSON"}
 	}
+	candidates, candErr := extractChatModelCandidates(req.Models, req.Model)
+	if candErr != nil {
+		return nil, &responsesTranslationError{code: "invalid_request", message: candErr.Error()}
+	}
 	if strings.TrimSpace(req.Model) == "" {
-		return nil, &responsesTranslationError{code: "invalid_request", message: "model is required"}
+		req.Model = candidates[0]
 	}
 	if len(bytes.TrimSpace(req.Input)) == 0 || bytes.Equal(bytes.TrimSpace(req.Input), []byte("null")) {
 		return nil, &responsesTranslationError{code: "invalid_request", message: "input is required"}
@@ -369,6 +374,9 @@ func (a *responsesAdapter) translateRequest(body []byte) ([]byte, *responsesTran
 		"model":    req.Model,
 		"messages": messages,
 		"stream":   req.Stream,
+	}
+	if len(req.Models) > 0 {
+		chat["models"] = req.Models
 	}
 	if req.MaxOutputTokens != nil {
 		chat["max_tokens"] = *req.MaxOutputTokens

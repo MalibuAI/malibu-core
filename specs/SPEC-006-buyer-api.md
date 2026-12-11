@@ -2233,6 +2233,43 @@ NOT establish image qualification.
    selection, receipt binding and unchanged text/tool behavior. CI mocks do not
    substitute for Studio or approved released-provider live acceptance.
 
+#### 5.4.6 OpenRouter `models` fallback array, `X-Malibu-Sort`, and routed-lane sticky prefix affinity (#152)
+
+1. **OpenRouter `models: [...]` fallback array.** `POST /v1/chat/completions`,
+   `POST /v1/messages`, and `POST /v1/responses` accept an optional `models`
+   array of 1 to 5 non-empty model ID strings alongside or in place of `model`.
+   Empty arrays, oversized arrays (`> 5`), `null`, non-array values, or
+   non-string/blank elements MUST fail closed with HTTP 400 `invalid_request`.
+   Each candidate is normalized and deduplicated through
+   `PublicModelIDFor` / `NormalizeModelKey` while enforcing per-model tier,
+   free-SKU, and video-input gates.
+2. **Pre-stream fallback and hold conservation (ADR-003).** Fallback across
+   `models` MUST occur ONLY on pre-stream failures (pre-dispatch admission
+   gates, upstream HTTP 429 or `>= 500`, or connection/pre-token failure BEFORE
+   any response headers/bytes or SSE chunks are written to the buyer). Once
+   streaming or any 2xx response byte has started, fallback MUST NEVER occur.
+   At most one billing hold/quota reservation may be active at any time; any
+   opened hold on a failed candidate MUST be closed/refunded at zero before
+   attempting the next candidate.
+3. **`X-Malibu-Sort` header.** Buyers may supply `X-Malibu-Sort` with one of
+   `latency`, `throughput`, `price`, or `privacy`. Duplicate, empty, or unknown
+   values MUST fail closed with HTTP 400 `invalid_sort_header`.
+   - `privacy` MUST restrict candidate models and upstream selection strictly to
+     attested Intel TDX TEE routes (`ehbp_enabled` with configured
+     `ehbp_upstream_url`) and fail closed with HTTP 400
+     `privacy_mode_unsatisfied` if no attested TEE route is eligible; it MUST
+     NEVER fall back to non-TEE or coordinator-pool routes.
+   - `price`, `latency`, and `throughput` order eligible candidates using
+     cached rate-card pricing and observed router latency/tokens-per-second
+     metrics without violating `X-Malibu-Sort` invariants.
+4. **Routed-lane sticky conversation/prefix affinity.** Multi-leg routed-lane
+   models compute an opaque HMAC-SHA256 conversation/prefix key (using the
+   §5.4.1 scaffold/first-user prefix discipline partitioned by `account_id`,
+   `CacheScope`, `model`, `prompt_cache_key`, and `user`, storing zero prompt
+   text) in a bounded-capacity, bounded-TTL LRU map to keep multi-turn coding
+   sessions on the same healthy, unsaturated upstream leg, spilling over
+   cleanly when that leg is unhealthy, saturated, or trips a breaker.
+
 ### 5.4a `POST /v1/messages` experimental facade
 
 `POST /v1/messages` is a default-off Anthropic Messages compatibility facade.

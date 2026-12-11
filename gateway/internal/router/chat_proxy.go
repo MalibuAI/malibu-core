@@ -31,6 +31,8 @@ import (
 
 type chatRequest struct {
 	Model               string            `json:"model"`
+	Models              json.RawMessage   `json:"models,omitempty"`
+	Candidates          []string          `json:"-"`
 	Messages            []json.RawMessage `json:"messages"`
 	MaxTokens           *int64            `json:"max_tokens"`
 	MaxCompletionTokens json.RawMessage   `json:"max_completion_tokens"`
@@ -300,6 +302,11 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", swarmErrCode, swarmErrMsg)
 		return
 	}
+	sortMode, sortErrCode, sortErrMsg := parseMalibuSortHeader(r)
+	if sortErrCode != "" {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", sortErrCode, sortErrMsg)
+		return
+	}
 	if !authn.Demo {
 		var knownQuotaClass string
 		if authn.Bearer != nil {
@@ -408,8 +415,104 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	// onto deterministic call_[a-f0-9]{32} values before coordinator
 	// validation. Already-valid IDs are unchanged.
 	body = rewriteChatRequestToolCallIDs(body)
-	model = chat.Model
 	streamMode = chat.Stream
+	if chat.N != nil && *chat.N != 1 {
+		model = chat.Model
+		demand.markGatewayFailure(http.StatusBadRequest, "n_must_be_1")
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "n_must_be_1", "n must be 1")
+		return
+	}
+
+	candidates := chat.Candidates
+	if len(candidates) == 0 && strings.TrimSpace(chat.Model) != "" {
+		candidates = []string{strings.TrimSpace(chat.Model)}
+	}
+	if sortMode == sortModePrivacy {
+		candidates = s.filterPrivacyCandidates(candidates)
+		if len(candidates) == 0 {
+			model = chat.Model
+			demand.markGatewayFailure(http.StatusBadRequest, privacyModeUnsatisfied)
+			writeError(w, http.StatusBadRequest, "invalid_request_error", privacyModeUnsatisfied, "X-Malibu-Sort: privacy requires an attested TEE route")
+			return
+		}
+	}
+	if len(candidates) > 1 {
+		candidates = s.sortCandidateModels(upCtx, candidates, sortMode)
+	}
+	if sortMode != "" {
+		r = r.WithContext(withMalibuSortMode(r.Context(), sortMode))
+	}
+
+	origReqID := requestID(r)
+	for i, candModel := range candidates {
+		model = candModel
+		candChat := chat
+		candChat.Model = candModel
+		candChat.Models = nil
+		candChat.Candidates = []string{candModel}
+		candBody := body
+		if len(chat.Models) > 0 || candModel != chat.Model {
+			rewritten, rwErr := rewriteBodyForCandidateModel(body, candModel)
+			if rwErr != nil {
+				writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", "Malformed JSON")
+				return
+			}
+			candBody = rewritten
+		}
+		candReq := r
+		if i > 0 {
+			attemptReqID := origReqID + ":fb:" + strconv.Itoa(i)
+			candReq = r.WithContext(context.WithValue(r.Context(), requestIDKey{}, attemptReqID))
+		}
+		var attemptW *fallbackAttemptWriter
+		targetW := w
+		if len(candidates) > 1 && i < len(candidates)-1 {
+			attemptW = newFallbackAttemptWriter(w)
+			targetW = attemptW
+		}
+		s.dispatchSingleModelChat(
+			targetW, candReq, upCtx, start, deadlines, timing, sw,
+			authn, subject, requestedPrivacy, dailyQuota, maxAllowed,
+			originalBody, candBody, dedupeEntrypoint, dedupeBody,
+			candChat, demand, swarmID, seatID, &swarmRecordEligible,
+		)
+		if attemptW == nil {
+			return
+		}
+		if attemptW.committed {
+			return
+		}
+		if !attemptW.shouldRetryPreStreamFallback(r.Context()) {
+			attemptW.flushBufferedToDst()
+			return
+		}
+	}
+}
+
+func (s *Server) dispatchSingleModelChat(
+	w http.ResponseWriter,
+	r *http.Request,
+	upCtx context.Context,
+	start time.Time,
+	deadlines *requestDeadlines,
+	timing *gatewayPhaseTiming,
+	sw *statusWriter,
+	authn authResult,
+	subject usageSubject,
+	requestedPrivacy string,
+	dailyQuota int64,
+	maxAllowed int64,
+	originalBody []byte,
+	body []byte,
+	dedupeEntrypoint string,
+	dedupeBody []byte,
+	chat chatRequest,
+	demand *demandTelemetryState,
+	swarmID string,
+	seatID string,
+	swarmRecordEligible *bool,
+) {
+	model := chat.Model
 	// SPEC-006 §5.4: a per-model output limit replaces the gateway-wide cap
 	// for that model. An omitted max_tokens keeps the gateway-wide default
 	// (or the model limit when lower) so the quota reservation and stream
@@ -438,13 +541,8 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	// privacy/relay-blind gating, rate-limit admission, and body parsing have
 	// all passed. Relay-blind / privacy-class executions never record swarm
 	// metadata or emit reusable swarm routing affinity.
-	if swarmID != "" && !authn.Demo && accountID != "" && relayBlindExecutionFor(r) == nil {
-		swarmRecordEligible = true
-	}
-	if chat.N != nil && *chat.N != 1 {
-		demand.markGatewayFailure(http.StatusBadRequest, "n_must_be_1")
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "n_must_be_1", "n must be 1")
-		return
+	if swarmID != "" && !authn.Demo && subject.AccountID != "" && relayBlindExecutionFor(r) == nil {
+		*swarmRecordEligible = true
 	}
 	if s.routerBackend != nil {
 		if modelCfg, isRouted, poolErr := s.willDispatchRouted(r.Context(), r, chat.Model); poolErr != nil {
@@ -553,7 +651,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			// load-bearing: it makes the terminal defer below a no-op, so
 			// only the claim winner can ever publish or drop.
 			dedupeFingerprint = ""
-			swarmRecordEligible = false
+			*swarmRecordEligible = false
 			demand.suppress()
 			// Adopt attempt 1's id for the rest of the request. The response
 			// header must be overwritten too — the middleware already wrote
@@ -673,7 +771,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		// Nothing ran. A swarm row here would block the row of a retry, or of
 		// an in-flight original, with the same request ID. A hosted seat has
 		// its own request ID, so its failure is recorded.
-		swarmRecordEligible = swarmRecordEligible && isHostedSwarmSeat(r.Context())
+		*swarmRecordEligible = *swarmRecordEligible && isHostedSwarmSeat(r.Context())
 		if r.Context().Err() != nil {
 			return
 		}
@@ -705,6 +803,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	reservationMaxAge := time.Duration(s.cfg.Quotas.ReservationMaxAgeHours) * time.Hour
 	var decision storage.QuotaDecision
 	var sessionDecision storage.WalletSessionAdmissionDecision
+	var err error
 	if authn.WalletSession != nil {
 		sessionDecision, err = s.admitWalletSessionInference(r, authn.WalletSession, originalBody, model, reservationTokens, dailyQuota, window, subject.ReservationCreatedAt, s.now().Add(reservationMaxAge))
 		decision = sessionDecision.AccountQuota
@@ -742,7 +841,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		if errors.Is(err, storage.ErrReservationExists) {
 			// Do not write a 409 failure row under an active (account_id, request_id)
 			// owned by the in-flight original attempt.
-			swarmRecordEligible = false
+			*swarmRecordEligible = false
 			if authn.WalletSession != nil {
 				s.recordWalletSessionAudit(r.Context(), subject.AccountID, subject.WalletSessionID, "wallet_session_rejected", "gateway", map[string]any{
 					"request_id":      requestID(r),
@@ -942,7 +1041,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			if deadline := deadlines.ceilingDeadline(); chat.Stream && !structuredStreaming && !deadline.IsZero() {
 				upReq.Header.Set(gatewayStreamDeadlineHeader, strconv.FormatInt(deadline.UnixMilli(), 10))
 			}
-			if swarmRecordEligible && relayBlindExecutionFor(r) == nil && strings.TrimSpace(s.cfg.Auth.KeyHashSecret) != "" {
+			if *swarmRecordEligible && relayBlindExecutionFor(r) == nil && strings.TrimSpace(s.cfg.Auth.KeyHashSecret) != "" {
 				upReq.Header.Set(internalSwarmHeader, s.deriveSwarmAffinityKey(subject.AccountID, swarmID))
 			}
 		}
@@ -4992,8 +5091,16 @@ func parseChatRequest(body []byte) (chatRequest, error) {
 	if err := json.Unmarshal(body, &req); err != nil {
 		return chatRequest{}, errors.New("Malformed JSON")
 	}
-	if strings.TrimSpace(req.Model) == "" {
+	if strings.TrimSpace(req.Model) == "" && len(req.Models) == 0 {
 		return chatRequest{}, errors.New("model is required")
+	}
+	candidates, candErr := extractChatModelCandidates(req.Models, req.Model)
+	if candErr != nil {
+		return chatRequest{}, candErr
+	}
+	req.Candidates = candidates
+	if strings.TrimSpace(req.Model) == "" {
+		req.Model = candidates[0]
 	}
 	if len(req.Messages) == 0 {
 		return chatRequest{}, errors.New("messages is required")

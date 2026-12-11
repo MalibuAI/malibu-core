@@ -1562,7 +1562,7 @@ CANONICAL_PROD_PHALA: dict[str, Any] = {
     "public_sysinfo": False,
     "public_tcbinfo": True,
     "secure_time": True,
-    "port_policy": {"restrict_mode": True, "ports": [{"port": 443, "pp": True}, {"port": 8090}]},
+    "port_policy": {"restrict_mode": True, "ports": [{"port": 443, "pp": True}, {"port": 8080, "pp": True}, {"port": 8090}]},
 }
 
 
@@ -1638,8 +1638,8 @@ def check_prod(
         if NNP not in sec:
             errors.append(f"docker-compose.prod.yaml: {name}: security_opt must include {NNP}")
 
-    if services["caddy"].get("ports") != ["443:443"]:
-        errors.append("docker-compose.prod.yaml: caddy: ports must be ['443:443']")
+    if services["caddy"].get("ports") != ["443:443", "8080:8080"]:
+        errors.append("docker-compose.prod.yaml: caddy: ports must be ['443:443', '8080:8080']")
     if services["gateway"].get("network_mode") != "service:netns":
         errors.append("docker-compose.prod.yaml: gateway: network_mode must be 'service:netns'")
     if services["tee-router"].get("network_mode") != "service:netns":

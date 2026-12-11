@@ -23,6 +23,9 @@ ports = [
   # _dstack-app-address TXT and prepends PROXY v2; Caddy terminates TLS
   # directly (Let's Encrypt TLS-ALPN-01) inside the TEE.
   { port = 443, pp = true },
+  # Caddy on :8080 (Phala platform HTTPS URL with PROXY v2) for pre-flip
+  # verification and zero-SSH operator /admin/* access.
+  { port = 8080, pp = true },
   # dstack guest agent: public attestation info (compose_hash, TCB). No PROXY.
   { port = 8090 },
 ]

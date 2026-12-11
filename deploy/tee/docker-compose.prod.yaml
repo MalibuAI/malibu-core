@@ -197,15 +197,17 @@ x-malibu-templates:
                 tls
             }
         }
-    }
-
-    @@TLS_DOMAIN@@:443 {
-        tls {
-            issuer acme {
-                disable_http_challenge
+        servers :8080 {
+            listener_wrappers {
+                proxy_protocol {
+                    timeout 5s
+                    fallback_policy require
+                }
             }
         }
+    }
 
+    (malibu_routes) {
         log {
             output discard
         }
@@ -218,7 +220,7 @@ x-malibu-templates:
         }
 
         @blocked {
-            path /v1/pool/check /admin/* /poolz
+            path /v1/pool/check /poolz
         }
         handle @blocked {
             header Content-Type application/json
@@ -279,7 +281,7 @@ x-malibu-templates:
         }
 
         @gateway {
-            path /v1/* /auth/* /account /docs /privacy /healthz /.well-known/*
+            path /v1/* /auth/* /account /docs /privacy /healthz /.well-known/* /admin/*
         }
         handle @gateway {
             reverse_proxy 172.30.250.3:9443 {
@@ -302,6 +304,19 @@ x-malibu-templates:
             header Content-Type application/json
             respond `{"error":{"message":"Not Found","type":"invalid_request_error","code":"not_found"}}` 404
         }
+    }
+
+    @@TLS_DOMAIN@@:443 {
+        tls {
+            issuer acme {
+                disable_http_challenge
+            }
+        }
+        import malibu_routes
+    }
+
+    http://:8080 {
+        import malibu_routes
     }
 
 services:
@@ -459,6 +474,7 @@ services:
         ipv4_address: 172.30.250.2
     ports:
       - "443:443"
+      - "8080:8080"
     environment:
       XDG_DATA_HOME: /data
       XDG_CONFIG_HOME: /tmp/caddy-config

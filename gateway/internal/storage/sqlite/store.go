@@ -4234,6 +4234,22 @@ func (s *Store) BuyerDemandTimeseries(ctx context.Context, buyerHash string, sin
 		}
 	}
 
+	startBucket := truncateUTC(since)
+	endBucket := truncateUTC(until)
+	if endBucket.Before(startBucket) {
+		endBucket = startBucket
+	}
+	// Defense-in-depth bound: clamp before the SQL scan as well as output allocation
+	// so a direct store caller passing a far-past since cannot trigger an unbounded scan.
+	const maxTimeseriesBuckets = 64
+	if minStart := endBucket.Add(-time.Duration(maxTimeseriesBuckets-1) * step); startBucket.Before(minStart) {
+		startBucket = minStart
+	}
+	querySince := since.UTC()
+	if querySince.Before(startBucket) {
+		querySince = startBucket
+	}
+
 	query := fmt.Sprintf(`
 		SELECT %s AS bucket_start, requested_model,
 			COUNT(*),
@@ -4243,7 +4259,7 @@ func (s *Store) BuyerDemandTimeseries(ctx context.Context, buyerHash string, sin
 		WHERE buyer_hash = ? AND created_at >= ? AND created_at <= ?
 		GROUP BY bucket_start, requested_model
 		ORDER BY bucket_start ASC, requested_model ASC`, bucketExpr)
-	rows, err := s.db.QueryContext(ctx, query, buyerHash, encodeTime(since.UTC()), encodeTime(until.UTC()))
+	rows, err := s.db.QueryContext(ctx, query, buyerHash, encodeTime(querySince), encodeTime(until.UTC()))
 	if err != nil {
 		return nil, err
 	}
@@ -4277,17 +4293,6 @@ func (s *Store) BuyerDemandTimeseries(ctx context.Context, buyerHash string, sin
 		return nil, err
 	}
 
-	startBucket := truncateUTC(since)
-	endBucket := truncateUTC(until)
-	if endBucket.Before(startBucket) {
-		endBucket = startBucket
-	}
-	// Defense-in-depth bound: never allocate more than 64 buckets even if a
-	// direct store caller passes a far-past since without retention clamping.
-	const maxTimeseriesBuckets = 64
-	if minStart := endBucket.Add(-time.Duration(maxTimeseriesBuckets-1) * step); startBucket.Before(minStart) {
-		startBucket = minStart
-	}
 	out := []storage.BuyerUsageBucket{}
 	for cur := startBucket; !cur.After(endBucket); cur = cur.Add(step) {
 		if b, ok := aggregated[cur]; ok {

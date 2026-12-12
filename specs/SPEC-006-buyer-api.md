@@ -1,7 +1,9 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.109 (2026-12-12, `models` fallback, X-Malibu-Sort, routed sticky affinity)
+**Version:** 0.9.110 (2026-12-12, Request inspector)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.33, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.110 (2026-12-12, Related: MalibuAI/malibu-core#156):** Add `SPEC-006-R034` and §5.5.2: authenticated `GET /v1/activity`, a paginated request inspector over the caller's own requests, newest first, one row per logical request (its latest attempt that reached a provider, else its latest attempt, named by the `X-Request-ID` the buyer got back). Fleet requests only for now: router-backend (including TEE), image and video requests are not listed yet. Query: `limit` (default 25, max 100), opaque `cursor` (sealed and bound to the account; keyset on the coordinator's record order), `key_id` (a key id or its visible prefix, of the caller's own keys only), `model` (matched under the canonical model equivalence, public IDs included), `status` (`all`, `ok`, `error`) and `window` (`24h`, `7d`, `30d`, never earlier than the coordinator's `request_log` retention; `window_start` reports the actual start). Each row carries metadata only: request id, time, public model ID, key id and visible key prefix, TTFT, total latency, decode tokens per second, prompt/cached/completion tokens, exact `cost_usd_micros` and `cache_savings_usd_micros` from billing records, `status`, `http_status` and an allowlisted `failure_reason`. No prompt, completion, header, tool-call, buyer IP, provider, pool or supplier identity, and no raw error text. Relay-blind requests are not listed. A key with a spending budget that cannot manage the account's keys (SPEC-052-R006) inspects only its own requests. Reads are capped at 30 a minute per account. The gateway reads through a new coordinator internal route, `GET /internal/activity/requests`, authenticated by the gateway service token, scoped by a gateway-set account header. New retryable codes: `activity_unavailable`, `activity_rate_limited` (sent with `Retry-After`). New permanent code: `ambiguous_key_id`.
 
 **Change log v0.9.109 (2026-12-12, Related: MalibuAI/malibu-core#152):** Add §5.4.6: OpenRouter-compatible `models` fallback (at most 5 distinct candidates with `model`; pre-stream only; a candidate is retried only after an attempt proven uncharged; buyer-supplied request identities are served by the first candidate only), the `X-Malibu-Sort` header (`latency`, `throughput`, `price`, and fail-closed `privacy` pinned to the TEE route's host), and routed-lane sticky prefix affinity. New permanent code: `invalid_sort_header`; the existing `privacy_mode_unsatisfied` also covers an unsatisfiable `privacy` sort.
 
@@ -677,6 +679,9 @@ changing them:
 - `SPEC-006-R030` — Router Backend Phase A: router-only chat completions,
   isolated routed billing, and privacy-preserving passthrough (v0.9.100,
   `Related: #2688`).
+- `SPEC-006-R034` — Request inspector: authenticated, account-scoped,
+  keyset-paginated `GET /v1/activity` returning per-request metadata only
+  (§5.5.2, v0.9.110, `Related: MalibuAI/malibu-core#156`).
 
 `requirement_id_migration` is `complete`. R004–R022 are not promoted from
 this close. Signed journey-result evidence is still required before any of
@@ -2970,6 +2975,168 @@ without a coordinator `request_log` row, `GET /v1/receipts/{request_id}` returns
 HTTP 200 with `"surface": "metadata"`, `"receipt": "none"`, and one attempt entry
 carrying `"settlement_outcome": "gateway_metered"` and `"settlement_source":
 "gateway_metered"`, subject to the same owner authorization and 401/403/404 rules.
+
+### 5.5.2 `GET /v1/activity`
+
+`SPEC-006-R034`. `GET /v1/activity` lists the caller's own requests, newest
+first, for debugging: what ran, how fast, what it cost and why it failed. It
+is a metadata view.
+
+Scope: fleet requests, the ones the coordinator records in `request_log`.
+Requests the gateway routes to a router backend (including TEE) and image and
+video requests are not listed yet; `GET /v1/usage` still counts them. It MUST NOT return any prompt, completion, request or
+response header, tool call or tool result, buyer IP, provider id,
+provider-assigned id, pool id, supplier or upstream name, or raw error text.
+
+Authentication:
+
+- Bearer token required. The account read is the one the token belongs to;
+  no parameter or header names another account.
+- A key with a spending budget that cannot manage the account's keys
+  (`current_key_locked` in `GET /v1/keys`, SPEC-052-R006) reads only its own
+  requests: its reads are scoped to its own `key_id`, and a `key_id` naming
+  another key is `403` `key_budget_locked`. When budgets exist but cannot be
+  read the request fails closed with `503` `activity_unavailable`.
+
+Request query parameters (each at most once):
+
+- `limit`: integer 1 to 100, default 25.
+- `cursor`: the `next_cursor` of a previous page, opaque. It is sealed and
+  bound to the account that received it: it names a position and the walk's
+  window start, grants no access, reveals nothing, and is `400`
+  `invalid_cursor` when edited, sent by another account, issued before a
+  gateway service token rotation, or when the walk's window start is more
+  than 31 days old.
+- `key_id`: a key id or the visible `key_prefix` of one of the caller's keys.
+  A value matching none of them matches no request. A prefix shared by more
+  than one key is `400` `ambiguous_key_id`.
+- `model`: a model id; matches requests whose model is the same model under
+  the canonical model equivalence (aliases, `malibu/` spelling and public
+  model IDs included). A filter that would match more spellings than the
+  read bounds allow fails with `503` `activity_unavailable`; it never
+  returns a partial match.
+- `status`: `all` (default), `ok` or `error`.
+- `window`: `24h` (default), `7d` or `30d`.
+
+Invalid values are `400` with `invalid_limit`, `invalid_cursor`,
+`invalid_key_id`, `invalid_model`, `invalid_status` or `invalid_window`.
+Reads are capped at 30 a minute per account (`429`
+`activity_rate_limited`).
+
+Response shape:
+
+```json
+{
+  "object": "list",
+  "window": "7d",
+  "window_start": "2026-12-05T12:00:00Z",
+  "data": [
+    {
+      "request_id": "req_...",
+      "created_at": "2026-12-12T11:00:00Z",
+      "model": "glm-5.3-flash",
+      "key_id": "key_...",
+      "key_prefix": "mp_live_ab12",
+      "ttft_ms": 211,
+      "total_latency_ms": 1234,
+      "decode_tok_per_s": 125.0,
+      "prompt_tokens": 2000,
+      "cached_prompt_tokens": 1000,
+      "completion_tokens": 500,
+      "cost_usd_micros": 2750,
+      "cache_savings_usd_micros": 750,
+      "status": "ok",
+      "http_status": 200,
+      "failure_reason": null
+    }
+  ],
+  "has_more": true,
+  "next_cursor": "q7Vd..."
+}
+```
+
+Rows:
+
+- One row per logical request. A logical request is the `X-Request-ID` the
+  gateway returned for it, and `request_id` is that value, so a row matches
+  the response the buyer got; a pinned retry shows once. The row is the
+  request's latest attempt that reached a provider, or its latest attempt
+  when none did: an attempt that did no provider work (an idempotent
+  replay's `409`, an admission refusal) never hides one that ran.
+  A request is in a window when that shown attempt started in it.
+- Order is the order requests were recorded, newest first. A request is
+  recorded when it ends, so `created_at` (its start) can be slightly out of
+  order between neighbouring rows. Pages never repeat a row and never skip
+  one: a request that ends while a buyer walks the pages appears above the
+  first page.
+- `model` is the canonical public model ID when one is registered, else the
+  model as the request named it. It is `null` when the request recorded no
+  model (an unknown model is recorded blank) or a value outside the model
+  alphabet; such a row is still listed.
+- `key_id` and `key_prefix` are set when the request was attributed to one
+  of the caller's keys (prepaid key attribution, SPEC-052-R006), else `null`.
+  The key itself and its hash are never returned.
+- `ttft_ms`, `decode_tok_per_s` and the token counts are `null` when
+  unknown. `decode_tok_per_s` is completion tokens over decode time.
+- `cost_usd_micros` is the exact amount charged to the prepaid balance for
+  the request, in credits (1 credit = 1e-6 USDC): its charged prepaid hold,
+  promo and USDC parts together. `null` while the hold is open (including a
+  hold a retry reopened), and for requests no prepaid hold paid (allowance or
+  plan funded).
+- `cache_savings_usd_micros` is what the cached prompt tokens saved against
+  the uncached prompt rate, summed over the request's payable attempts, each
+  priced with the config-snapshot rates frozen with it and the charge
+  formula. An attempt counts only when that recomputation reproduces the
+  amount the ledger recorded for it. `null` when any payable attempt with
+  cached tokens cannot be priced that way (not yet in the ledger, a pool
+  model, a missing or unreadable snapshot, or rates or amounts that disagree
+  with the ledger). It is reported whatever paid for the request.
+- `status` is `ok` for a 2xx request that recorded no error, else `error`.
+- `failure_reason` is `null` for `ok`. For `error` it is the recorded error
+  code when that code is a registered buyer-visible code (§5.2), else
+  `request_failed`.
+- Relay-blind requests are not listed.
+
+Window:
+
+- `window_start` is where the read actually started: `window` back from now,
+  moved forward to the coordinator's `request_log` retention
+  (`storage.request_log_retention_days`, 14 by default; SPEC-005 §2.1b). A
+  `30d` window on a 14-day deployment therefore starts 14 days back.
+- A walk keeps its first page's window: a page read with a cursor uses the
+  window start the cursor carries, whatever `window` it names, so a later
+  page never drops a row because the window's lower bound moved meanwhile.
+
+Gateway to coordinator:
+
+- The gateway reads `GET /internal/activity/requests` on the coordinator
+  buyer listener with the gateway service token and the caller's validated
+  account in `X-MacProvider-Activity-Account-ID`. Query: `since`, `limit`,
+  `status` and, when set, `cursor`, the resolved `key_id` and `model`. The
+  coordinator rejects unknown or repeated parameters.
+- The coordinator mounts the route only when it requires gateway context
+  (`coordinator.require_gateway_context`), so every `request_log` account
+  id it reads was set by the gateway.
+- The coordinator reads through its read-only database handle, bounds each
+  read to 3 seconds, allows at most 2 reads in flight across all accounts
+  and 1 per account (a read past either is `503` at once), and filters
+  every query by the account.
+- The gateway builds each public row from an explicit field list; a field
+  the coordinator adds is not passed on without a change here. It checks
+  every row first: a well-formed request id, time and status, no negative
+  number, and under a key filter (including a budget-locked key's) only
+  rows of that key; a missing or unusual model is shown as `null`, not
+  refused. A cursor the coordinator refuses is passed on as `400`
+  `invalid_cursor`. Any other failure of the coordinator, or an answer that
+  is malformed, fails those checks or is longer than asked, is `503`
+  `activity_unavailable`.
+- `coordinator migrate-indexes` builds the read index
+  `idx_request_log_account_id` on `request_log(account_id, id DESC) WHERE
+  account_id IS NOT NULL`, reported by `migrate-indexes --check` as the
+  `account_id_order` key (SPEC-002 v1.6.49). The read stays correct without
+  it, only slower. Its first build holds the database writer lock, so it is
+  made on the full-restart path or under a brief buyer hold, not under live
+  zero-downtime traffic (SPEC-002 v1.6.49).
 
 ### 5.6 `GET /v1/status`
 

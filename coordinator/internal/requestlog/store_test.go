@@ -874,8 +874,8 @@ func TestMigrationStateReportsPerKeyStatesAndAggregate(t *testing.T) {
 	if status.Aggregate != "unindexed" {
 		t.Fatalf("aggregate=%q, want unindexed (state B both keys)", status.Aggregate)
 	}
-	if len(status.Keys) != 2 {
-		t.Fatalf("len(keys)=%d, want 2: %#v", len(status.Keys), status.Keys)
+	if len(status.Keys) != 3 {
+		t.Fatalf("len(keys)=%d, want 3: %#v", len(status.Keys), status.Keys)
 	}
 	for _, k := range status.Keys {
 		if k.State != "unindexed" {

@@ -377,6 +377,8 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle(ehbpAttestationPath, s.withCORS(http.MethodGet, http.HandlerFunc(s.handleEHBPAttestation)))
 	mux.Handle("/v1/openrouter/models", s.withCORS(http.MethodGet, http.HandlerFunc(s.handleOpenRouterModels)))
 	mux.HandleFunc("/v1/usage", s.handleUsage)
+	// SPEC-006 §5.5.2 request inspector (malibu-core#156).
+	mux.Handle("/v1/activity", s.withCORSMethods([]string{http.MethodGet}, http.HandlerFunc(s.handleActivity)))
 	mux.Handle("/v1/swarms/available", s.withCORS(http.MethodGet, http.HandlerFunc(s.handleSwarmsAvailable)))
 	mux.Handle("/v1/swarm/completions", s.withCORS(http.MethodPost, http.HandlerFunc(s.handleSwarmCompletions)))
 	mux.Handle("/v1/swarm/batch/completions", s.withCORS(http.MethodPost, http.HandlerFunc(s.handleSwarmBatchCompletions)))
@@ -2532,6 +2534,8 @@ var gatewayRetryableByCode = map[string]bool{
 	// briefly unavailable.
 	"key_budgets_unavailable": true,
 	"api_keys_unavailable":    true,
+	// SPEC-006-R034 request inspector: coordinator briefly unavailable.
+	"activity_unavailable": true,
 	// SPEC-052-R007 balance alerts: coordinator briefly unavailable, or
 	// the once-a-minute test send.
 	"balance_alerts_unavailable": true,
@@ -2567,6 +2571,7 @@ var gatewayRetryableByCode = map[string]bool{
 	"wallet_session_storage_conflict":   true,
 	"relay_blind_metadata_rate_limited": true,
 	"usage_rate_limited":                true,
+	"activity_rate_limited":             true,
 	"relay_blind_key_expired":           true,
 	"relay_blind_decrypt_failed":        true,
 	"relay_blind_provider_unsupported":  true,
@@ -2627,6 +2632,8 @@ var gatewayPermanentCodes = map[string]bool{
 	"invalid_buyer_hold":      true,
 	"context_length_exceeded": true,
 	"method_not_allowed":      true, "invalid_window": true, "invalid_kill_switch": true,
+	// SPEC-006-R034: a key prefix shared by several of the caller's keys.
+	"ambiguous_key_id":            true,
 	"invalid_kill_switch_version": true, "invalid_capacity_signal": true,
 	"byom_non_settlement_unavailable": true,
 	"invalid_operator_token":          true, "invalid_demo_token": true, "missing_bearer_token": true,

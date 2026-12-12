@@ -7813,7 +7813,7 @@ func TestGatewayRetryableByCodeClassification(t *testing.T) {
 		"demo_concurrency_exceeded",
 		"relay_blind_metadata_rate_limited", "relay_blind_key_expired",
 		"relay_blind_decrypt_failed", "relay_blind_provider_unsupported",
-		"usage_rate_limited",
+		"usage_rate_limited", "activity_rate_limited", "activity_unavailable",
 		// Round-2 sweep (M-R2-3 + capacity-pause extension): wording on all
 		// three already promises the buyer this resolves with time.
 		"public_api_paused", "demo_paused", "capacity_signup_closed",
@@ -7837,6 +7837,7 @@ func TestGatewayRetryableByCodeClassification(t *testing.T) {
 		"relay_blind_downgrade_rejected", "relay_blind_endpoint_unsupported",
 		"relay_blind_ciphertext_invalid",
 		"relay_blind_committed_failed",
+		"ambiguous_key_id",
 		// #2362: the daily quota refills only at the next UTC day; agrees
 		// with the coordinator. X-RateLimit-Reset names the refill.
 		"quota_exhausted",
@@ -7885,6 +7886,7 @@ var gatewayEmittedErrorCodes = []string{
 	"balance_alerts_unavailable", "alert_test_rate_limited", "invalid_webhook_url", "invalid_threshold", "webhook_not_configured",
 	"stripe_unavailable", "stripe_upstream_error", "invalid_amount", "invalid_auto_recharge", "invalid_livemode", "customer_mismatch", "no_payment_method", "stripe_account_frozen",
 	"api_keys_unavailable", "invalid_budget", "key_budget_locked", "key_budget_rotation_blocked", "key_budgets_unavailable",
+	"activity_unavailable", "activity_rate_limited", "ambiguous_key_id",
 	"capacity_signal_load_failed", "capacity_signal_store_failed", "capacity_signup_closed",
 	"capacity_tier_load_failed", "comment_too_long", "concurrency_reservation_failed",
 	"coordinator_models_error", "coordinator_rate_card_error", "coordinator_receipt_error", "coordinator_sticky_error", "coordinator_unavailable",

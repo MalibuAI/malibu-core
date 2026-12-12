@@ -1776,6 +1776,7 @@ func runCoordinator() (exitCode int) {
 	buyerHandler = withReferralAdvocacy(buyerHandler, referralStatus, referralChallenge, referralVerify)
 	buyerHandler = withStakeAllowance(buyerHandler, setupStakeAllowance(shutdownCtx, &cfg, reqLogStore.DB(), rewardsDB, billingStore, logger))
 	buyerHandler = withPrepaid(shutdownCtx, buyerHandler, &cfg, billingStore, logger)
+	buyerHandler = withActivity(buyerHandler, &cfg, billingReadDB, logger)
 	buyerHandler = withRoutedBilling(buyerHandler, routedBillingHandler)
 	buyerHandler = withMediaBilling(buyerHandler, mediaBillingHandler)
 	buyerHandler = withAffiliateAndPayoutAccount(buyerHandler, &cfg, reqLogStore.DB(), billingStore, registry, logger)

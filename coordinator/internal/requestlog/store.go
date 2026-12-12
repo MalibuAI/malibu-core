@@ -950,6 +950,18 @@ var migrationKeyDefs = []struct {
 		IndexName: "idx_request_log_account_external_request_id",
 		DDL:       `CREATE INDEX idx_request_log_account_external_request_id ON request_log(account_id, external_request_id) WHERE account_id IS NOT NULL AND external_request_id IS NOT NULL`,
 	},
+	{
+		// SPEC-002 v1.6.49 / SPEC-006 §5.5.2 request inspector
+		// (malibu-core#156): one account's rows newest first, keyset-paged
+		// on id. A read key, not a reconciliation key: reconciliation
+		// tooling depends only on the two keys above. Listed here so
+		// migrate-indexes builds it and --check reports it, and a deploy
+		// that runs migrate-indexes on a non-indexed --check builds it.
+		Key:       "account_id_order",
+		Columns:   []string{"account_id", "id"},
+		IndexName: "idx_request_log_account_id",
+		DDL:       `CREATE INDEX idx_request_log_account_id ON request_log(account_id, id DESC) WHERE account_id IS NOT NULL`,
+	},
 }
 
 // MigrationState introspects PRAGMA table_info(request_log) and
@@ -1004,6 +1016,18 @@ func (s *Store) MigrationState(ctx context.Context) (MigrationStatus, error) {
 		}
 	}
 	return out, nil
+}
+
+func (s *Store) indexPresent(ctx context.Context, name string) (bool, error) {
+	var existing string
+	switch err := s.db.QueryRowContext(ctx, `SELECT name FROM sqlite_master WHERE type='index' AND name=?`, name).Scan(&existing); err {
+	case nil:
+		return true, nil
+	case sql.ErrNoRows:
+		return false, nil
+	default:
+		return false, err
+	}
 }
 
 // AttemptNStatus reports the per-column migration state of
@@ -1173,20 +1197,20 @@ func (s *Store) MigrateIndexes(ctx context.Context) error {
 	// migrationKeyDefs registry so MigrateIndexes and MigrationState
 	// cannot drift on index names.
 	for _, def := range migrationKeyDefs {
-		var existing string
-		switch err := s.db.QueryRowContext(ctx, `SELECT name FROM sqlite_master WHERE type='index' AND name=?`, def.IndexName).Scan(&existing); err {
-		case nil:
-			continue
-		case sql.ErrNoRows:
-			// fall through and create
-		default:
-			return err
-		}
-		if _, err := s.db.ExecContext(ctx, def.DDL); err != nil {
+		if err := s.createIndexIfAbsent(ctx, def.IndexName, def.DDL); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func (s *Store) createIndexIfAbsent(ctx context.Context, name, ddl string) error {
+	present, err := s.indexPresent(ctx, name)
+	if err != nil || present {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, ddl)
+	return err
 }
 
 func (s *Store) columns(ctx context.Context) (map[string]bool, error) {

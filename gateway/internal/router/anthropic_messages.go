@@ -76,7 +76,11 @@ type anthropicMessagesAdapter struct {
 	thinkingOpen        bool
 	thinkingSignature   string
 	emittedContentBlock bool
-	nativeHints         *anthropicNativeHints
+	// structuredThinkingAllowed: signatures and redacted/encrypted reasoning
+	// may be surfaced. Off by default (fleet/coordinator providers); set only
+	// by the routed lane when the serving upstream is a Claude model.
+	structuredThinkingAllowed bool
+	nativeHints               *anthropicNativeHints
 }
 
 // anthropicNativeHints captures Anthropic-native request metadata (cache_control
@@ -241,7 +245,7 @@ func newAnthropicMessagesAdapter(dst http.ResponseWriter, requestID string, now 
 // being appended, so a provider that resends the full value cannot produce a
 // corrupt concatenation.
 func (a *anthropicMessagesAdapter) appendThinkingSignature(sig string) {
-	if a.thinkingSignature != "" && strings.HasPrefix(sig, a.thinkingSignature) {
+	if len(a.thinkingSignature) >= 16 && len(sig) >= len(a.thinkingSignature) && strings.HasPrefix(sig, a.thinkingSignature) {
 		a.thinkingSignature = sig
 		return
 	}
@@ -1602,11 +1606,16 @@ func (a *anthropicMessagesAdapter) translateNonStreamingResponse(body []byte) ([
 		return nil, err
 	}
 	if a.thinkingRequested {
-		structuredThinking := anthropicStructuredThinkingBlocksFromRaw(choice.Message.ThinkingBlocks, choice.Message.ReasoningDetails)
+		var structuredThinking []map[string]any
+		signature := ""
+		if a.structuredThinkingAllowed {
+			structuredThinking = anthropicStructuredThinkingBlocksFromRaw(choice.Message.ThinkingBlocks, choice.Message.ReasoningDetails)
+			signature = choice.Message.ReasoningSignature
+		}
 		if len(structuredThinking) > 0 {
 			content = append(content, structuredThinking...)
 		} else if reasoning := firstNonEmpty(extractReasoningText(choice.Message.ReasoningContent), extractReasoningText(choice.Message.Reasoning)); reasoning != "" {
-			content = append(content, map[string]any{"type": "thinking", "thinking": reasoning, "signature": choice.Message.ReasoningSignature})
+			content = append(content, map[string]any{"type": "thinking", "thinking": reasoning, "signature": signature})
 		}
 	}
 	if text, err := anthropicResponseContentToText(choice.Message.Content); err != nil {
@@ -1796,10 +1805,13 @@ func (a *anthropicMessagesAdapter) handleChatStreamLine(line string) {
 		return
 	}
 	if a.thinkingRequested {
-		if sig := anthropicStringFromAny(delta["reasoning_signature"]); sig != "" {
-			a.appendThinkingSignature(sig)
+		handledStructured := false
+		if a.structuredThinkingAllowed {
+			if sig := anthropicStringFromAny(delta["reasoning_signature"]); sig != "" {
+				a.appendThinkingSignature(sig)
+			}
+			handledStructured = a.emitStructuredThinkingDeltas(delta["thinking_blocks"], delta["reasoning_details"])
 		}
-		handledStructured := a.emitStructuredThinkingDeltas(delta["thinking_blocks"], delta["reasoning_details"])
 		if !handledStructured {
 			reasoning := firstNonEmpty(extractReasoningTextFromAny(delta["reasoning_content"]), extractReasoningTextFromAny(delta["reasoning"]))
 			if reasoning != "" {
@@ -3086,6 +3098,10 @@ func extractAnthropicNativeHints(systemRaw json.RawMessage, tools []map[string]a
 				case "text":
 					s, _ := b["text"].(string)
 					cc := cloneCacheControlMap(b["cache_control"])
+					if s == "" {
+						// Claude rejects cache_control on empty text.
+						cc = nil
+					}
 					if cc != nil {
 						hasTextCC = true
 					}
@@ -3148,6 +3164,9 @@ func extractAnthropicNativeHints(systemRaw json.RawMessage, tools []map[string]a
 				cc := cloneCacheControlMap(b["cache_control"])
 				if s != "" {
 					pendingHasText = true
+				} else {
+					// Claude rejects cache_control on empty text.
+					cc = nil
 				}
 				if cc != nil {
 					pendingHasCC = true
@@ -3166,7 +3185,7 @@ func extractAnthropicNativeHints(systemRaw json.RawMessage, tools []map[string]a
 				cc := cloneCacheControlMap(b["cache_control"])
 				isError, _ := b["is_error"].(bool)
 				textVal, _ := anthropicToolResultContentToChatText(b["content"], isError)
-				if cc != nil {
+				if cc != nil && textVal != "" {
 					if hints.msgCacheControls == nil {
 						hints.msgCacheControls = make(map[int]anthropicMessageCacheHint)
 					}

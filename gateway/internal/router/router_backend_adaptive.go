@@ -1537,7 +1537,7 @@ func (s *Server) tryHedgedStreamPair(
 			maxBufChunks,
 			maxBufBytes,
 			anthropicSingleChoice,
-			anthropicSingleChoice && config.IsAnthropicClaudeModel(target.upstreamID),
+			anthropicSingleChoice && !modelCfg.DisableAnthropicNative && config.IsAnthropicClaudeModel(target.upstreamID),
 		)
 		out.elapsed = time.Since(start)
 		if probeErr != nil {

@@ -2724,7 +2724,7 @@ func (s *Server) dispatchRoutedChat(
 	// reasoning from another provider would come back as a "signed" block
 	// that Claude rejects on the next turn.
 	keepThinkingFor := func(upstreamID string) bool {
-		return anthropicSingleChoice && config.IsAnthropicClaudeModel(upstreamID)
+		return anthropicSingleChoice && !modelCfg.DisableAnthropicNative && config.IsAnthropicClaudeModel(upstreamID)
 	}
 
 	recordTargetOutcome := func(target routedUpstreamTarget, ok bool, status int, retryAfter time.Duration, elapsed time.Duration, countBreaker bool) {
@@ -3112,6 +3112,9 @@ func (s *Server) dispatchRoutedChat(
 			writeError(w, http.StatusBadGateway, "api_error", "routed_backend_unavailable", "Routed backend response invalid")
 			return true
 		}
+		if adapter := anthropicMessagesAdapterFromContext(r.Context()); adapter != nil {
+			adapter.structuredThinkingAllowed = keepThinkingFor(servedUpstreamID)
+		}
 		cleanBytes, pTok, cachedTok, visualTok, cTok, hasUsage, hasContent, err := normalizeRoutedCompletionJSONDetailed(respBytes, chat.Model, gatewayRespID, keepThinkingFor(servedUpstreamID))
 		if err != nil {
 			recordTargetOutcome(routedUpstreamTarget{baseURL: endpoint}, false, http.StatusBadGateway, 0, time.Since(attemptWallStart), true)
@@ -3209,6 +3212,9 @@ func (s *Server) dispatchRoutedChat(
 		}
 	}
 	stripFlopHeaders(w.Header())
+	if adapter := anthropicMessagesAdapterFromContext(r.Context()); adapter != nil {
+		adapter.structuredThinkingAllowed = keepThinkingFor(servedUpstreamID)
+	}
 	s.routerBackend.storePrefixAffinity(prefixKey, endpoint, s.now().UTC())
 	if admitResp.VideoPricingMode != "" {
 		w.Header().Set(videoPricingModeHeader, admitResp.VideoPricingMode)

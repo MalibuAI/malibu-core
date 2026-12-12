@@ -2359,8 +2359,9 @@ cleanly across multi-turn parallel `tool_use` / `tool_result` loops. An assistan
 message carrying any thinking block without a signature (or redacted block
 without data), such as one produced by a non-Claude model, forwards no thinking
 blocks and keeps the plain reasoning text instead. Responses surface signatures
-and redacted/encrypted reasoning only when the serving upstream is a Claude
-model; reasoning from any other upstream is returned as plain thinking text. `count_tokens` accepts
+and redacted/encrypted reasoning only when the serving routed upstream is a
+Claude model whose route has not opted out; reasoning from any other upstream
+(including fleet providers) is returned as plain thinking text. `count_tokens` accepts
 exactly the bodies `/v1/messages` accepts, with `max_tokens` optional. When
 `features.anthropic_messages_enabled` is true, `POST /v1/messages/count_tokens`
 is also mounted (authenticated, bounded by `limits.request_body_bytes`, zero

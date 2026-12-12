@@ -268,14 +268,21 @@ func TestThinkingBlocksNeverCarryCacheControl(t *testing.T) {
 // A provider resending the full signature must not corrupt it.
 func TestAppendThinkingSignatureDoesNotDuplicate(t *testing.T) {
 	a := newAnthropicMessagesAdapter(nil, "", nil)
-	a.appendThinkingSignature("abc")
-	a.appendThinkingSignature("def")
-	if a.thinkingSignature != "abcdef" {
-		t.Fatalf("chunked signature = %q", a.thinkingSignature)
+	a.appendThinkingSignature("a")
+	a.appendThinkingSignature("ab")
+	if a.thinkingSignature != "aab" {
+		t.Fatalf("short chunks must append: %q", a.thinkingSignature)
 	}
-	a.appendThinkingSignature("abcdef")
-	if a.thinkingSignature != "abcdef" {
-		t.Fatalf("repeated signature = %q", a.thinkingSignature)
+	full := "EqQBCkYIBhgCIkCsignaturepart"
+	b := newAnthropicMessagesAdapter(nil, "", nil)
+	b.appendThinkingSignature(full[:20])
+	b.appendThinkingSignature(full[20:])
+	if b.thinkingSignature != full {
+		t.Fatalf("chunked signature = %q", b.thinkingSignature)
+	}
+	b.appendThinkingSignature(full)
+	if b.thinkingSignature != full {
+		t.Fatalf("repeated full signature = %q", b.thinkingSignature)
 	}
 }
 
@@ -295,5 +302,38 @@ func TestNonClaudeLegDoesNotSurfaceStructuredThinking(t *testing.T) {
 	keep, _, _, _, _, _, _, err := normalizeRoutedCompletionJSONDetailed(body, "m", "id", config.IsAnthropicClaudeModel("anthropic/claude-sonnet-4-5"))
 	if err != nil || !strings.Contains(string(keep), "reasoning_details") {
 		t.Fatalf("Claude leg must keep structured thinking: %s %v", keep, err)
+	}
+}
+
+// Signatures and redacted reasoning are surfaced only when the routed lane
+// marked the serving upstream as Claude; fleet providers never get them through.
+func TestAdapterStructuredThinkingOffByDefault(t *testing.T) {
+	body := []byte(`{"id":"x","object":"chat.completion","created":1,"model":"m","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"hi","reasoning_content":"plain","reasoning_signature":"sig","thinking_blocks":[{"type":"redacted_thinking","data":"blob"}]}}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`)
+	a := newAnthropicMessagesAdapter(nil, "id", nil)
+	a.thinkingRequested = true
+	out, err := a.translateNonStreamingResponse(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(out), "blob") || strings.Contains(string(out), "redacted_thinking") || strings.Contains(string(out), `"sig"`) {
+		t.Fatalf("fleet response must not surface structured thinking: %s", out)
+	}
+	if !strings.Contains(string(out), "plain") {
+		t.Fatalf("plain reasoning must still be returned: %s", out)
+	}
+	a2 := newAnthropicMessagesAdapter(nil, "id", nil)
+	a2.thinkingRequested = true
+	a2.structuredThinkingAllowed = true
+	out2, err := a2.translateNonStreamingResponse(body)
+	if err != nil || !strings.Contains(string(out2), "redacted_thinking") {
+		t.Fatalf("Claude leg must surface structured thinking: %s %v", out2, err)
+	}
+}
+
+// Claude rejects cache_control on empty text, including empty tool results.
+func TestEmptyTextNeverCarriesCacheControl(t *testing.T) {
+	hints := claudeHintsFor(t, "", `[{"role":"user","content":"q"},{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"f","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"","cache_control":{"type":"ephemeral"}},{"type":"text","text":"","cache_control":{"type":"ephemeral"}}]}]`)
+	if hints != nil && len(hints.msgCacheControls) > 0 {
+		t.Fatalf("empty text / tool_result must not keep cache_control: %+v", hints.msgCacheControls)
 	}
 }

@@ -369,6 +369,7 @@ func (s *Store) AdmitMediaHold(ctx context.Context, in MediaHoldAdmission) (Medi
 	}
 
 	var out MediaHold
+	var alertEnqueued bool
 	err = s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		// A retry of the same admission (lost response, gateway restart)
 		// gets the stored hold back; anything else reusing the id is refused.
@@ -430,7 +431,7 @@ func (s *Store) AdmitMediaHold(ctx context.Context, in MediaHoldAdmission) (Medi
 			if bal.Available() <= 0 || bound > bal.Available() {
 				return ErrMediaInsufficientPrepaid
 			}
-			if ka, err = prepareKeyAdmissionTx(ctx, conn, in.AccountID, in.RequestID, in.KeyID, in.Now); err != nil {
+			if ka, err = prepareKeyAdmissionTx(ctx, conn, in.AccountID, in.RequestID, in.KeyID, price.Model, in.Now); err != nil {
 				return err
 			}
 			if err := upsertPromoHoldTx(ctx, conn, in.AccountID, in.RequestID, "media", min(bound, bal.PromoAvailable()), true, in.Now); err != nil {
@@ -460,9 +461,10 @@ INSERT INTO media_holds (
 			return fmt.Errorf("media billing: insert hold: %w", err)
 		}
 		// SPEC-052-R006: a no-op unless a prepaid admission prepared a key.
-		if err := finishKeyAdmissionTx(ctx, conn, ka, in.Now); err != nil {
+		if err := finishKeyAdmissionTx(ctx, conn, &ka, in.Now); err != nil {
 			return err
 		}
+		alertEnqueued = alertEnqueued || ka.alertEnqueued
 		out = MediaHold{
 			HoldID:                 holdID,
 			AccountID:              in.AccountID,
@@ -485,6 +487,10 @@ INSERT INTO media_holds (
 		out.setReapAfter()
 		return nil
 	})
+	if err == nil && alertEnqueued {
+		s.notifyKeySpendAlert()
+	}
+	s.alertOnKeyBudgetReached(ctx, err, in.AccountID, in.KeyID, in.Now)
 	return out, err
 }
 
@@ -509,6 +515,7 @@ func (s *Store) CloseMediaHold(ctx context.Context, in MediaCloseInput) (MediaCh
 	}
 
 	var out MediaCharge
+	var alertEnqueued bool
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		hold, found, err := scanMediaHoldWhere(ctx, conn, `hold_id = ?`, in.HoldID)
 		if err != nil {
@@ -566,9 +573,11 @@ INSERT INTO media_billing_charges (
 			if _, _, err := settlePromoHoldTx(ctx, conn, hold.AccountID, hold.RequestID, "media", gross, in.Now); err != nil {
 				return err
 			}
-			if _, err := syncRequestKeyTx(ctx, conn, hold.AccountID, hold.RequestID, in.Now); err != nil {
+			_, enqueued, err := syncRequestKeyTx(ctx, conn, hold.AccountID, hold.RequestID, in.Now)
+			if err != nil {
 				return err
 			}
+			alertEnqueued = alertEnqueued || enqueued
 		}
 		out = MediaCharge{
 			ChargeID:        chargeID,
@@ -594,6 +603,9 @@ INSERT INTO media_billing_charges (
 		}
 		return nil
 	})
+	if err == nil && alertEnqueued {
+		s.notifyKeySpendAlert()
+	}
 	return out, err
 }
 

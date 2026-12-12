@@ -63,6 +63,29 @@ func RateFor(rateCard map[string]RateCardEntry, model string) RateCardEntry {
 	return RateCardEntry{}
 }
 
+var catalogKeyToPublicID = func() map[string]string {
+	m := make(map[string]string, len(publicModelIDs))
+	for pub, canon := range publicModelIDs {
+		m[canon] = pub
+	}
+	return m
+}()
+
+// PublicModelIDFor returns the clean canonical public model ID (#117) for
+// model when one is registered, or "" otherwise. Pool-scoped IDs never map to
+// a public ID.
+func PublicModelIDFor(model string) string {
+	trimmed := strings.ToLower(strings.TrimSpace(model))
+	if trimmed == "" || strings.HasPrefix(trimmed, "pool/") || strings.Contains(trimmed, "/pool/") {
+		return ""
+	}
+	norm := NormalizeModelKey(model)
+	if norm == "" || strings.HasPrefix(norm, "pool/") || strings.Contains(norm, "/pool/") {
+		return ""
+	}
+	return catalogKeyToPublicID[norm]
+}
+
 func NormalizeModelKey(model string) string {
 	if catalogKey, ok := publicModelIDs[publicModelIDKey(model)]; ok {
 		return catalogKey

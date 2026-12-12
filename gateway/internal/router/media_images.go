@@ -350,6 +350,10 @@ func (s *Server) handleImages(w http.ResponseWriter, r *http.Request, edit bool)
 	_ = http.NewResponseController(w).SetReadDeadline(time.Time{})
 	job.accountID = validation.AccountID
 	job.keyID = validation.KeyID
+	if ok, _, _ := s.enforceKeyAllowedModelFor(w, r, &validation, job.model.ID); !ok {
+		release()
+		return
+	}
 	// SPEC-005 §2.1e.3: media request ids are minted here, in their own
 	// namespace, never taken from the caller.
 	job.mediaRequestID = "img_" + newUUID()
@@ -694,6 +698,8 @@ func (s *Server) callMediaBilling(ctx context.Context, path string, payload any,
 		e.status, e.typ, e.code, e.msg = http.StatusBadRequest, "invalid_request_error", "media_model_unpriced", "This image model, size and quality has no active price"
 	case "insufficient_balance", "key_budget_exceeded", "allowance_exhausted":
 		e.status, e.typ, e.code, e.msg = buyerBalanceRefusal(env.Error.Code, "image generation")
+	case "model_not_allowed_for_key":
+		e.status, e.typ, e.code, e.msg = http.StatusForbidden, "permission_error", "model_not_allowed_for_key", keyModelNotAllowedMessage
 	case "media_billing_unsupported":
 		e.status, e.typ, e.code, e.msg = http.StatusForbidden, "permission_error", "media_billing_unsupported", "Account billing mode is unsupported for image generation"
 	}

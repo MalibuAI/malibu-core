@@ -13,6 +13,10 @@ import (
 // returns to the buyer.
 const KeyBudgetExceededMessage = "This API key has reached its spending budget; raise or reset it in the console"
 
+// KeyModelNotAllowedMessage is the SPEC-052-R006 refusal text returned when
+// a key with a non-empty allowed_models allowlist requests another model.
+const KeyModelNotAllowedMessage = "This API key is not allowed to use the requested model"
+
 var (
 	errAutoAllowanceExhausted = errors.New("auto funding: allowance exhausted")
 	errAutoBillingUnsupported = errors.New("auto funding: account billing mode unsupported")

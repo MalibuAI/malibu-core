@@ -99,6 +99,11 @@ func (s *Server) admitAllowance(w http.ResponseWriter, r *http.Request, rec *bil
 			rec.prepaid = true
 			rec.bindReservationEconomics(model, econ)
 			return true, true
+		case d.KeyModelDenied:
+			msg := billing.KeyModelNotAllowedMessage
+			rec.logBuyerFailure(http.StatusForbidden, msg)
+			writeErrorTyped(w, http.StatusForbidden, "permission_error", "model_not_allowed_for_key", msg)
+			return true, false
 		case d.KeyBudgetShort:
 			msg := "This API key has reached its spending budget; raise or reset it in the console"
 			rec.logBuyerFailure(http.StatusPaymentRequired, msg)

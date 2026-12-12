@@ -461,6 +461,9 @@ func (s *Server) createVideo(w http.ResponseWriter, r *http.Request, vs videoJob
 
 	// SPEC-005 §2.1e.3: media request ids are minted here, never taken
 	// from the caller.
+	if ok, _, _ := s.enforceKeyAllowedModelFor(w, r, &validation, req.model.ID); !ok {
+		return
+	}
 	requestID := "vid_" + newUUID()
 	w.Header().Set("X-Request-ID", requestID)
 	admitReq := mediaBillingAdmitRequest{

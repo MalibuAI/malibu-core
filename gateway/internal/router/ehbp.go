@@ -406,6 +406,10 @@ func (s *Server) handleEHBPChat(
 		strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/event-stream")
 	*streamOut = streamHint
 	*modelOut = requestedModel
+	if ok, status, code := s.enforceKeyAllowedModelFor(w, r, authn.Bearer, requestedModel); !ok {
+		demand.markGatewayFailure(status, code)
+		return
+	}
 
 	if teeModel, isTEE, matchErr := s.matchEHBPTEEModel(r.Context(), requestedModel); matchErr != nil {
 		demand.markGatewayFailure(http.StatusServiceUnavailable, "coordinator_unavailable")

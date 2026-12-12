@@ -467,6 +467,7 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 	}
 
 	var out RoutedHold
+	var alertEnqueued bool
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		var ka keyAdmission
 		_, found, err := scanRoutedHoldByRequestID(ctx, conn, in.RequestID)
@@ -564,7 +565,7 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 			if bal.Available() <= 0 || effectiveBound > bal.Available() {
 				return ErrRoutedInsufficientPrepaid
 			}
-			ka, err = prepareKeyAdmissionTx(ctx, conn, in.AccountID, in.RequestID, in.KeyID, in.Now)
+			ka, err = prepareKeyAdmissionTx(ctx, conn, in.AccountID, in.RequestID, in.KeyID, in.Model, in.Now)
 			if err != nil {
 				return err
 			}
@@ -612,9 +613,10 @@ INSERT INTO routed_holds (
 			return fmt.Errorf("routed billing: insert hold: %w", err)
 		}
 		// SPEC-052-R006: a no-op unless a prepaid admission prepared a key.
-		if err := finishKeyAdmissionTx(ctx, conn, ka, in.Now); err != nil {
+		if err := finishKeyAdmissionTx(ctx, conn, &ka, in.Now); err != nil {
 			return err
 		}
+		alertEnqueued = alertEnqueued || ka.alertEnqueued
 		out = RoutedHold{
 			HoldID:                      holdID,
 			AccountID:                   in.AccountID,
@@ -642,6 +644,10 @@ INSERT INTO routed_holds (
 		}
 		return nil
 	})
+	if err == nil && alertEnqueued {
+		s.notifyKeySpendAlert()
+	}
+	s.alertOnKeyBudgetReached(ctx, err, in.AccountID, in.KeyID, in.Now)
 	return out, err
 }
 
@@ -662,6 +668,7 @@ func (s *Store) CloseRoutedHold(ctx context.Context, in RoutedCloseInput) (Route
 	}
 
 	var out RoutedCharge
+	var alertEnqueued bool
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		hold, found, err := scanRoutedHoldByID(ctx, conn, in.HoldID)
 		if err != nil {
@@ -805,9 +812,11 @@ INSERT INTO routed_billing_charges (
 			if err != nil {
 				return err
 			}
-			if _, err := syncRequestKeyTx(ctx, conn, hold.AccountID, hold.RequestID, in.Now); err != nil {
+			_, enqueued, err := syncRequestKeyTx(ctx, conn, hold.AccountID, hold.RequestID, in.Now)
+			if err != nil {
 				return err
 			}
+			alertEnqueued = alertEnqueued || enqueued
 			if usdcCharge > 0 && !hold.WholesaleApplied {
 				refID := fmt.Sprintf("routed:%d:%s", chargeID, hold.RequestID)
 				if err := s.accrueAffiliateCommissionTx(ctx, conn, hold.AccountID, "routed", refID, hold.Model, hold.NormalizedModel, usdcCharge, grossCredits, 0, in.Now); err != nil {
@@ -846,6 +855,9 @@ INSERT INTO routed_billing_charges (
 		}
 		return nil
 	})
+	if err == nil && alertEnqueued {
+		s.notifyKeySpendAlert()
+	}
 	return out, err
 }
 

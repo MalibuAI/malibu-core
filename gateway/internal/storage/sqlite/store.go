@@ -1457,25 +1457,53 @@ func (s *Store) CreateAPIKey(ctx context.Context, key storage.APIKey) error {
 	if key.CreatedAt.IsZero() {
 		key.CreatedAt = time.Now().UTC()
 	}
-	_, err := s.db.ExecContext(ctx, `
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO api_keys(key_id, account_id, key_hash, key_hash_prefix, status, created_at)
 		VALUES(?, ?, ?, ?, ?, ?)`,
-		key.KeyID, key.AccountID, key.KeyHash, key.KeyHashPrefix, nonEmpty(key.Status, "active"), encodeTime(key.CreatedAt))
+		key.KeyID, key.AccountID, key.KeyHash, key.KeyHashPrefix, nonEmpty(key.Status, "active"), encodeTime(key.CreatedAt)); err != nil {
+		return err
+	}
+	if err := insertNewKeyAllowedModels(ctx, tx, key.KeyID, key.CreatedAt); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// insertNewKeyAllowedModels records a new key's allowlist mirror as synced and
+// empty: a key id that did not exist before has no coordinator policy, so its
+// first request needs no coordinator read.
+func insertNewKeyAllowedModels(ctx context.Context, q interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}, keyID string, now time.Time) error {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	_, err := q.ExecContext(ctx, `
+		INSERT INTO api_key_allowed_models(key_id, allowed_models_json, updated_at)
+		VALUES(?, '[]', ?) ON CONFLICT(key_id) DO NOTHING`, keyID, encodeTime(now))
 	return err
 }
 
 func (s *Store) ValidateAPIKeyHash(ctx context.Context, keyHash []byte) (storage.KeyValidation, error) {
 	row := s.db.QueryRowContext(ctx, `
 		SELECT k.key_id, k.account_id, k.status, k.key_hash_prefix, k.created_at,
-		       a.status, a.quota_class, a.concurrency_class, a.privacy_required
+		       a.status, a.quota_class, a.concurrency_class, a.privacy_required,
+		       m.allowed_models_json
 		FROM api_keys k
 		JOIN accounts a ON a.account_id = k.account_id
+		LEFT JOIN api_key_allowed_models m ON m.key_id = k.key_id
 		WHERE k.key_hash = ?
 		LIMIT 1`, keyHash)
 	var validation storage.KeyValidation
 	var privacyRequired int
 	var created string
-	if err := row.Scan(&validation.KeyID, &validation.AccountID, &validation.KeyStatus, &validation.KeyHashPrefix, &created, &validation.AccountStatus, &validation.QuotaClass, &validation.ConcurrencyClass, &privacyRequired); err != nil {
+	var allowedJSON sql.NullString
+	if err := row.Scan(&validation.KeyID, &validation.AccountID, &validation.KeyStatus, &validation.KeyHashPrefix, &created, &validation.AccountStatus, &validation.QuotaClass, &validation.ConcurrencyClass, &privacyRequired, &allowedJSON); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return storage.KeyValidation{}, storage.ErrNotFound
 		}
@@ -1484,7 +1512,61 @@ func (s *Store) ValidateAPIKeyHash(ctx context.Context, keyHash []byte) (storage
 	validation.PrivacyRequired = privacyRequired != 0
 	validation.CreatedAt = decodeTime(created)
 	validation.Active = validation.KeyStatus == "active" && validation.AccountStatus == "active"
+	// No row, or an unreadable one, leaves the key unsynced so the caller
+	// re-reads the coordinator instead of treating it as unrestricted.
+	if allowedJSON.Valid {
+		var models []string
+		if err := json.Unmarshal([]byte(allowedJSON.String), &models); err == nil {
+			validation.AllowedModels = models
+			validation.AllowedModelsSynced = true
+		}
+	}
 	return validation, nil
+}
+
+// SetAPIKeyAllowedModels mirrors a key's canonical allowed_models allowlist in
+// gateway.db so inference routes can fail closed before dispatch without an
+// extra coordinator round-trip (SPEC-052-R006).
+func (s *Store) SetAPIKeyAllowedModels(ctx context.Context, keyID string, allowedModels []string, now time.Time) error {
+	if allowedModels == nil {
+		allowedModels = []string{}
+	}
+	raw, err := json.Marshal(allowedModels)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, `
+		INSERT INTO api_key_allowed_models(key_id, allowed_models_json, updated_at)
+		VALUES(?, ?, ?)
+		ON CONFLICT(key_id) DO UPDATE SET allowed_models_json = excluded.allowed_models_json, updated_at = excluded.updated_at`,
+		keyID, string(raw), encodeTime(now))
+	return err
+}
+
+// InsertAPIKeyAllowedModelsIfAbsent stores a re-read allowlist only when the
+// key has no mirror row, so a slow re-read never overwrites a newer value
+// written by a PATCH.
+func (s *Store) InsertAPIKeyAllowedModelsIfAbsent(ctx context.Context, keyID string, allowedModels []string, now time.Time) error {
+	if allowedModels == nil {
+		allowedModels = []string{}
+	}
+	raw, err := json.Marshal(allowedModels)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, `
+		INSERT INTO api_key_allowed_models(key_id, allowed_models_json, updated_at)
+		VALUES(?, ?, ?)
+		ON CONFLICT(key_id) DO NOTHING`,
+		keyID, string(raw), encodeTime(now))
+	return err
+}
+
+// InvalidateAPIKeyAllowedModels drops the key's mirror row, so the next
+// inference request re-reads the allowlist from the coordinator.
+func (s *Store) InvalidateAPIKeyAllowedModels(ctx context.Context, keyID string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM api_key_allowed_models WHERE key_id = ?`, keyID)
+	return err
 }
 
 func (s *Store) ListAPIKeys(ctx context.Context, accountID string) ([]storage.APIKeySummary, error) {
@@ -1647,6 +1729,9 @@ func (s *Store) RotateAPIKey(ctx context.Context, oldKeyID, accountID string, ne
 		newKey.KeyID, accountID, newKey.KeyHash, newKey.KeyHashPrefix, nonEmpty(newKey.Status, "active"), encodeTime(newKey.CreatedAt)); err != nil {
 		return err
 	}
+	if err := insertNewKeyAllowedModels(ctx, tx, newKey.KeyID, newKey.CreatedAt); err != nil {
+		return err
+	}
 	res, err := tx.ExecContext(ctx, `UPDATE api_keys SET status = 'revoked', revoked_at = ? WHERE key_id = ? AND account_id = ? AND status = 'active'`, now, oldKeyID, accountID)
 	if err != nil {
 		return err
@@ -1786,6 +1871,9 @@ func (s *Store) ConsumeOAuthHandoff(ctx context.Context, tokenHash []byte, key s
 		INSERT INTO api_keys(key_id, account_id, key_hash, key_hash_prefix, status, created_at)
 		VALUES(?, ?, ?, ?, 'active', ?)`,
 		key.KeyID, handoff.AccountID, key.KeyHash, key.KeyHashPrefix, encodeTime(now.UTC())); err != nil {
+		return storage.OAuthHandoff{}, err
+	}
+	if err := insertNewKeyAllowedModels(ctx, tx, key.KeyID, now.UTC()); err != nil {
 		return storage.OAuthHandoff{}, err
 	}
 	_, err = tx.ExecContext(ctx, `UPDATE oauth_handoffs SET consumed_at = ? WHERE token_hash = ?`, encodeTime(now.UTC()), tokenHash)

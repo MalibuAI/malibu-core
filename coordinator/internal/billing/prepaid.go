@@ -369,6 +369,10 @@ type PrepaidDecision struct {
 	// KeyBudgetShort reports a new request the calling key's budget cannot
 	// cover (SPEC-052-R006); no hold was written.
 	KeyBudgetShort bool
+	// KeyModelDenied reports a request whose model is outside the calling
+	// key's non-empty allowed_models allowlist (SPEC-052-R006); no hold was
+	// written.
+	KeyModelDenied bool
 }
 
 // AdmitPrepaid holds boundCredits for a request. Without canStart only a
@@ -398,6 +402,7 @@ SELECT EXISTS(SELECT 1 FROM prepaid_balances WHERE account_id = ?1)
 		return PrepaidDecision{}, nil
 	}
 	var d PrepaidDecision
+	var alertEnqueued bool
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		balance, err := prepaidBalance(ctx, conn, accountID)
 		if err != nil {
@@ -435,7 +440,7 @@ SELECT bound_credits FROM promo_credit_holds
 			d.Short = true
 			return nil
 		case known:
-			ka, err := prepareKeyAdmissionTx(ctx, conn, accountID, requestID, keyID, now)
+			ka, err := prepareKeyAdmissionTx(ctx, conn, accountID, requestID, keyID, model, now)
 			if err != nil {
 				return err
 			}
@@ -457,7 +462,11 @@ UPDATE prepaid_holds SET bound_credits = ?1, created_at_utc = ?2, closed_at_utc 
 			}
 			// Each attempt adds its bound to the hold, so the key's spend is
 			// checked once the hold is written; a refusal rolls it back.
-			return finishKeyAdmissionTx(ctx, conn, ka, now)
+			if err := finishKeyAdmissionTx(ctx, conn, &ka, now); err != nil {
+				return err
+			}
+			alertEnqueued = alertEnqueued || ka.alertEnqueued
+			return nil
 		case !errors.Is(err, sql.ErrNoRows):
 			return fmt.Errorf("prepaid: hold lookup: %w", err)
 		}
@@ -465,7 +474,7 @@ UPDATE prepaid_holds SET bound_credits = ?1, created_at_utc = ?2, closed_at_utc 
 			d.Short = canStart
 			return nil
 		}
-		ka, err := prepareKeyAdmissionTx(ctx, conn, accountID, requestID, keyID, now)
+		ka, err := prepareKeyAdmissionTx(ctx, conn, accountID, requestID, keyID, model, now)
 		if err != nil {
 			return err
 		}
@@ -478,18 +487,26 @@ VALUES (?, ?, ?, ?, COALESCE((SELECT MAX(id) FROM ledger_request_credits), 0), '
 			accountID, requestID, model, usdcBound, now.UTC().Format(time.RFC3339Nano), s.allowanceProcess.epoch()); err != nil {
 			return fmt.Errorf("prepaid: insert hold: %w", err)
 		}
-		if err := finishKeyAdmissionTx(ctx, conn, ka, now); err != nil {
+		if err := finishKeyAdmissionTx(ctx, conn, &ka, now); err != nil {
 			return err
 		}
+		alertEnqueued = alertEnqueued || ka.alertEnqueued
 		d.Held = true
 		return nil
 	})
+	if errors.Is(err, ErrKeyModelNotAllowed) {
+		return PrepaidDecision{KeyModelDenied: true}, nil
+	}
 	if errors.Is(err, ErrKeyBudgetExceeded) {
 		// The transaction rolled back: no hold, promo hold or attribution.
+		s.alertOnKeyBudgetReached(ctx, err, accountID, keyID, now)
 		return PrepaidDecision{KeyBudgetShort: true}, nil
 	}
 	if err != nil {
 		return PrepaidDecision{}, err
+	}
+	if alertEnqueued {
+		s.notifyKeySpendAlert()
 	}
 	return d, nil
 }
@@ -619,7 +636,8 @@ SELECT EXISTS(
 }
 
 func (s *Store) chargePrepaidHold(ctx context.Context, accountID, requestID, closedAt string, now time.Time) error {
-	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+	var alertEnqueued bool
+	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		var credits, providerCredits int64
 		if err := conn.QueryRowContext(ctx, `SELECT COALESCE(SUM(gross_credits), 0), COALESCE(SUM(provider_credits), 0) FROM spec022_payable_request_credits lrc WHERE`+prepaidRequestRowsSQL,
 			accountID, requestID).Scan(&credits, &providerCredits); err != nil {
@@ -642,9 +660,11 @@ UPDATE prepaid_holds SET status = 'charged', charged_credits = charged_credits +
 		if err != nil {
 			return err
 		}
-		if _, err := syncRequestKeyTx(ctx, conn, accountID, requestID, now); err != nil {
+		_, enqueued, err := syncRequestKeyTx(ctx, conn, accountID, requestID, now)
+		if err != nil {
 			return err
 		}
+		alertEnqueued = enqueued
 		if usdcCharge > 0 {
 			var paidBefore, spentBefore int64
 			if err := conn.QueryRowContext(ctx, `SELECT paid_credits, spent_credits FROM prepaid_balances WHERE account_id = ?`, accountID).Scan(&paidBefore, &spentBefore); err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -664,4 +684,8 @@ ON CONFLICT(account_id) DO UPDATE SET spent_credits = spent_credits + excluded.s
 		}
 		return nil
 	})
+	if err == nil && alertEnqueued {
+		s.notifyKeySpendAlert()
+	}
+	return err
 }

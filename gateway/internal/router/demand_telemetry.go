@@ -633,7 +633,7 @@ func normalizeProviderFailureReason(status int, code string) string {
 
 func knownDemandFailureCode(code string) bool {
 	switch code {
-	case "", "model_not_found", "no_provider_available", "routed_backend_busy", "quota_exhausted", "allowance_exhausted", "insufficient_balance", "key_budget_exceeded",
+	case "", "model_not_found", "no_provider_available", "routed_backend_busy", "quota_exhausted", "allowance_exhausted", "insufficient_balance", "key_budget_exceeded", "model_not_allowed_for_key",
 		"n_must_be_1", "invalid_request", "invalid_engine_selection",
 		"routed_model_demo_forbidden", "routed_model_wallet_session_forbidden",
 		"routed_model_endpoint_unsupported", "routed_model_billing_unsupported",

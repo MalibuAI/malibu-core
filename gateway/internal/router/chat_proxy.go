@@ -388,7 +388,15 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	if !privacyOK {
 		return
 	}
-	if s.rejectRelayBlindEnvelopeIfRequired(w, r, body, subject.AccountID, subject.KeyID, authn.WalletSession) {
+	var keyAllowedModels []string
+	if authn.Bearer != nil {
+		if err := s.syncKeyAllowedModels(r.Context(), authn.Bearer, requestID(r)); err != nil {
+			writeKeyBudgetsUnavailable(w)
+			return
+		}
+		keyAllowedModels = authn.Bearer.AllowedModels
+	}
+	if s.rejectRelayBlindEnvelopeIfRequired(w, r, body, subject.AccountID, subject.KeyID, keyAllowedModels, authn.WalletSession) {
 		return
 	}
 	if int64(len(body)) > s.cfg.Limits.RequestBodyBytes {
@@ -575,6 +583,10 @@ func (s *Server) dispatchSingleModelChat(
 	// metadata or emit reusable swarm routing affinity.
 	if swarmID != "" && !authn.Demo && subject.AccountID != "" && relayBlindExecutionFor(r) == nil {
 		*swarmRecordEligible = true
+	}
+	if ok, status, code := s.enforceKeyAllowedModelFor(w, r, authn.Bearer, chat.Model); !ok {
+		demand.markGatewayFailure(status, code)
+		return
 	}
 	if s.routerBackend != nil {
 		if modelCfg, isRouted, poolErr := s.willDispatchRouted(r.Context(), r, chat.Model); poolErr != nil {

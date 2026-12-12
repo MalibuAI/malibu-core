@@ -7885,7 +7885,8 @@ var gatewayEmittedErrorCodes = []string{
 	"api_key_revoke_failed", "api_key_revoked", "api_key_rotation_failed",
 	"balance_alerts_unavailable", "alert_test_rate_limited", "invalid_webhook_url", "invalid_threshold", "webhook_not_configured",
 	"stripe_unavailable", "stripe_upstream_error", "invalid_amount", "invalid_auto_recharge", "invalid_livemode", "customer_mismatch", "no_payment_method", "stripe_account_frozen",
-	"api_keys_unavailable", "invalid_budget", "key_budget_locked", "key_budget_rotation_blocked", "key_budgets_unavailable",
+	"api_keys_unavailable", "invalid_budget", "invalid_allowed_models", "invalid_budget_interval", "invalid_spend_alert",
+	"key_budget_locked", "key_budget_rotation_blocked", "key_budgets_unavailable", "model_not_allowed_for_key",
 	"activity_unavailable", "activity_rate_limited", "ambiguous_key_id",
 	"capacity_signal_load_failed", "capacity_signal_store_failed", "capacity_signup_closed",
 	"capacity_tier_load_failed", "comment_too_long", "concurrency_reservation_failed",
@@ -8245,6 +8246,11 @@ func issueKey(t *testing.T, store *sqlite.Store, cfg config.Config, accountID st
 	fullKey, summary, err := auth.NewKeyManager(cfg.Auth.KeyPrefix, cfg.Auth.KeyHash, cfg.Auth.KeyHashSecret).Generate(accountID)
 	if err == nil {
 		err = store.CreateAPIKey(context.Background(), summary)
+	}
+	if err == nil {
+		// A freshly issued key holds no policy: start it with a synced, empty
+		// allowlist mirror so tests do not depend on a coordinator re-read.
+		err = store.SetAPIKeyAllowedModels(context.Background(), summary.KeyID, nil, fixedNow())
 	}
 	if err != nil {
 		t.Fatalf("issue key: %v", err)

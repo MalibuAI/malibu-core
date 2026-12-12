@@ -2,6 +2,7 @@ package router
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,42 +10,87 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/augstar/macprovider-gateway/internal/config"
 	"github.com/augstar/macprovider-gateway/internal/storage"
 )
 
-// SPEC-052-R006 per-key spending budgets, gateway side. The coordinator holds
-// budgets and enforces them at admission; the gateway passes the calling key
-// with each admission (setAllowanceRequestHeaders, routed admit key_id), lists
-// and changes budgets only for keys of the calling account, and refuses to
-// rotate a key that has a budget.
+// SPEC-052-R006 per-key safety controls (spending budgets, rolling UTC reset
+// windows, allowed_models allowlists, and spend-alert webhooks), gateway side.
+// The coordinator stores key policies and enforces budgets + allowlists at
+// admission; the gateway enforces allowed_models before inference dispatch /
+// hold admission, passes the calling key with each admission, lists and changes
+// policies only for active keys of the calling account, and enforces
+// current_key_locked across every safety control field.
 
 const (
-	keyBudgetExceededMessage = "This API key has reached its spending budget; raise or reset it in the console"
-	keyBudgetBodyLimit       = 1 << 10
-	// keyBudgetListLimit bounds the coordinator's budget list. A row is about
-	// 100 bytes and the coordinator keeps one for every key that ever spent.
+	keyBudgetExceededMessage  = "This API key has reached its spending budget; raise or reset it in the console"
+	keyModelNotAllowedMessage = "This API key is not allowed to use the requested model"
+	keyBudgetBodyLimit        = 8 << 10
+	// keyBudgetListLimit bounds the coordinator's budget list.
 	keyBudgetListLimit = 4 << 20
 	// maxKeyBudgetCredits caps a budget at 1e9 USDC (credits are 1e-6 USDC),
 	// well inside the integers a JavaScript console reads exactly.
-	maxKeyBudgetCredits = 1_000_000_000_000_000
+	maxKeyBudgetCredits        = 1_000_000_000_000_000
+	maxKeyAllowedModels        = 50
+	maxKeyAllowedModelLen      = 256
+	maxKeySpendAlertThresholds = 10
+	maxKeyWebhookURLLen        = 2048
 	// keyBudgetCallTimeout bounds each coordinator call, some of which run
 	// under the account's key-management lock.
 	keyBudgetCallTimeout = 10 * time.Second
 )
 
-type coordinatorKeyBudget struct {
-	KeyID         string `json:"key_id"`
-	BudgetCredits *int64 `json:"budget_credits"`
-	SpentCredits  int64  `json:"spent_credits"`
+type keyAllowedModelsStore interface {
+	SetAPIKeyAllowedModels(ctx context.Context, keyID string, allowedModels []string, now time.Time) error
+	InvalidateAPIKeyAllowedModels(ctx context.Context, keyID string) error
+	InsertAPIKeyAllowedModelsIfAbsent(ctx context.Context, keyID string, allowedModels []string, now time.Time) error
 }
 
-// keyManagementLocks serialize, per account, each budget change, rotation and
-// revocation of another key from its lock check to its write, so a key cannot
-// pass a check that a concurrent change is about to make false. SPEC-006 runs
-// one gateway instance, so a process lock covers every writer.
+// keyAllowedModelsGenerations counts mirror invalidations per key. A re-read
+// stores its answer only if no invalidation happened while it was in flight.
+var keyAllowedModelsGenerations sync.Map // key id -> *atomic.Uint64
+
+// keyAllowedModelsLocks serializes a re-read's generation check and insert
+// against an invalidation's bump and delete for the same key.
+var keyAllowedModelsLocks sync.Map // key id -> *sync.Mutex
+
+func keyAllowedModelsLock(keyID string) *sync.Mutex {
+	v, _ := keyAllowedModelsLocks.LoadOrStore(keyID, new(sync.Mutex))
+	return v.(*sync.Mutex)
+}
+
+func keyAllowedModelsGeneration(keyID string) *atomic.Uint64 {
+	v, _ := keyAllowedModelsGenerations.LoadOrStore(keyID, new(atomic.Uint64))
+	return v.(*atomic.Uint64)
+}
+
+type coordinatorKeyBudget struct {
+	KeyID                   string   `json:"key_id"`
+	BudgetCredits           *int64   `json:"budget_credits"`
+	SpentCredits            int64    `json:"spent_credits"`
+	BudgetInterval          string   `json:"budget_interval,omitempty"`
+	BudgetPeriodStart       string   `json:"budget_period_start,omitempty"`
+	AllowedModels           []string `json:"allowed_models,omitempty"`
+	SpendAlertWebhookURL    string   `json:"spend_alert_webhook_url,omitempty"`
+	SpendAlertThresholdsPct []int    `json:"spend_alert_thresholds_pct,omitempty"`
+	SpendAlertSecretSet     bool     `json:"spend_alert_secret_set,omitempty"`
+	SpendAlertSigningSecret string   `json:"spend_alert_signing_secret,omitempty"`
+}
+
+func (b coordinatorKeyBudget) hasSafetyControl() bool {
+	return b.BudgetCredits != nil || len(b.AllowedModels) > 0 || b.SpendAlertWebhookURL != ""
+}
+
+// keyManagementLocks serialize, per account, each budget/policy change,
+// rotation and revocation of another key from its lock check to its write, so
+// a key cannot pass a check that a concurrent change is about to make false.
+// SPEC-006 runs one gateway instance, so a process lock covers every writer.
 var keyManagementLocks = func() (locks [64]chan struct{}) {
 	for i := range locks {
 		locks[i] = make(chan struct{}, 1)
@@ -107,7 +153,7 @@ func (s *Server) callKeyBudgets(ctx context.Context, method, route, accountID, r
 	return resp.StatusCode, payload, nil
 }
 
-// keyBudgetsFor returns the account's budgets by key id.
+// keyBudgetsFor returns the account's key policies by key id.
 func (s *Server) keyBudgetsFor(ctx context.Context, accountID, reqID string) (map[string]coordinatorKeyBudget, error) {
 	status, payload, err := s.callKeyBudgets(ctx, http.MethodGet, "key-budgets", accountID, reqID, nil)
 	if err != nil {
@@ -130,6 +176,135 @@ func (s *Server) keyBudgetsFor(ctx context.Context, accountID, reqID string) (ma
 		byKey[b.KeyID] = b
 	}
 	return byKey, nil
+}
+
+// keyModelAllowed reports whether model is permitted under allowedModels.
+// Empty allowedModels allows all models; non-empty fails closed using
+// NormalizeModelKey equivalence.
+func keyModelAllowed(allowedModels []string, model string) bool {
+	if len(allowedModels) == 0 {
+		return true
+	}
+	reqNorm := config.NormalizeModelKey(model)
+	if reqNorm == "" {
+		return false
+	}
+	for _, allowed := range allowedModels {
+		if config.NormalizeModelKey(allowed) == reqNorm {
+			return true
+		}
+	}
+	return false
+}
+
+// enforceKeyAllowedModel fails closed with HTTP 403 model_not_allowed_for_key
+// when the calling API key has a non-empty allowed_models allowlist that does
+// not include model. Returns true when dispatch may proceed.
+func enforceKeyAllowedModel(w http.ResponseWriter, allowedModels []string, model string) bool {
+	if len(allowedModels) == 0 {
+		return true
+	}
+	if !keyModelAllowed(allowedModels, model) {
+		writeError(w, http.StatusForbidden, "permission_error", "model_not_allowed_for_key", keyModelNotAllowedMessage)
+		return false
+	}
+	return true
+}
+
+// The gateway keeps a mirror of each key's allowed_models (the coordinator is
+// the source of truth). A key with no mirror row is "unsynced": its first
+// inference request re-reads the coordinator and fails closed with 503 when
+// the coordinator cannot answer. Every write path either stores the
+// coordinator's value or leaves the key unsynced, never a stale value.
+
+// mirrorKeyAllowedModels stores the coordinator's allowlist for keyID. If the
+// write fails it falls back to invalidating the row; it returns an error only
+// when the key may still carry a stale mirror.
+func (s *Server) mirrorKeyAllowedModels(ctx context.Context, keyID string, allowedModels []string) error {
+	st, ok := s.store.(keyAllowedModelsStore)
+	if !ok {
+		return nil
+	}
+	// The coordinator has already committed: a client disconnect must not
+	// abort the local write.
+	ctx = context.WithoutCancel(ctx)
+	if err := st.SetAPIKeyAllowedModels(ctx, keyID, allowedModels, time.Now().UTC()); err == nil {
+		return nil
+	}
+	mu := keyAllowedModelsLock(keyID)
+	mu.Lock()
+	defer mu.Unlock()
+	keyAllowedModelsGeneration(keyID).Add(1)
+	return st.InvalidateAPIKeyAllowedModels(ctx, keyID)
+}
+
+// invalidateKeyAllowedModels marks keyID unsynced before its policy changes,
+// so a crash between the coordinator commit and the mirror write cannot
+// leave the old allowlist in force.
+func (s *Server) invalidateKeyAllowedModels(ctx context.Context, keyID string) error {
+	st, ok := s.store.(keyAllowedModelsStore)
+	if !ok {
+		return nil
+	}
+	mu := keyAllowedModelsLock(keyID)
+	mu.Lock()
+	defer mu.Unlock()
+	keyAllowedModelsGeneration(keyID).Add(1)
+	return st.InvalidateAPIKeyAllowedModels(ctx, keyID)
+}
+
+// syncKeyAllowedModels fills v.AllowedModels from the coordinator when the
+// gateway mirror for the key is missing or unreadable, and stores the answer.
+// A coordinator without key budgets (unconfigured or no route) holds no
+// policy, so the key is unrestricted. Any other failure is returned so the
+// caller fails closed.
+func (s *Server) syncKeyAllowedModels(ctx context.Context, v *storage.KeyValidation, reqID string) error {
+	if v == nil || v.AllowedModelsSynced {
+		return nil
+	}
+	gen := keyAllowedModelsGeneration(v.KeyID)
+	before := gen.Load()
+	budgets, err := s.keyBudgetsFor(ctx, v.AccountID, reqID)
+	switch {
+	case errors.Is(err, errKeyBudgetsUnconfigured), errors.Is(err, errKeyBudgetsAbsent):
+		// No policy can be read, so this request runs unrestricted, but
+		// nothing is stored: the key is re-read once the route answers.
+		v.AllowedModels = nil
+		v.AllowedModelsSynced = true
+		return nil
+	case err != nil:
+		return err
+	}
+	own := budgets[v.KeyID].AllowedModels
+	// Store only the caller's own key, only if its row is still absent and no
+	// PATCH invalidated it meanwhile; a PATCH's own rewrite always wins.
+	if st, ok := s.store.(keyAllowedModelsStore); ok {
+		mu := keyAllowedModelsLock(v.KeyID)
+		mu.Lock()
+		if gen.Load() == before {
+			_ = st.InsertAPIKeyAllowedModelsIfAbsent(context.WithoutCancel(ctx), v.KeyID, own, time.Now().UTC())
+		}
+		mu.Unlock()
+	}
+	v.AllowedModels = own
+	v.AllowedModelsSynced = true
+	return nil
+}
+
+// enforceKeyAllowedModelFor syncs the key's allowlist if needed and applies
+// it. It writes the refusal and returns false when dispatch must stop.
+func (s *Server) enforceKeyAllowedModelFor(w http.ResponseWriter, r *http.Request, v *storage.KeyValidation, model string) (ok bool, status int, code string) {
+	if v == nil {
+		return true, 0, ""
+	}
+	if err := s.syncKeyAllowedModels(r.Context(), v, requestID(r)); err != nil {
+		writeKeyBudgetsUnavailable(w)
+		return false, http.StatusServiceUnavailable, "key_budgets_unavailable"
+	}
+	if !enforceKeyAllowedModel(w, v.AllowedModels, model) {
+		return false, http.StatusForbidden, "model_not_allowed_for_key"
+	}
+	return true, 0, ""
 }
 
 func writeKeyBudgetsUnavailable(w http.ResponseWriter) {
@@ -155,8 +330,50 @@ func (s *Server) handleKeys(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// listKeys gives the account's keys with their budget and spend. Without the
-// coordinator the keys are listed with budgets_available false.
+func nonNilStrings(v []string) []string {
+	if v == nil {
+		return []string{}
+	}
+	return v
+}
+
+func nonNilInts(v []int) []int {
+	if v == nil {
+		return []int{}
+	}
+	return v
+}
+
+func keyBudgetPublicFields(b coordinatorKeyBudget, locked bool) map[string]any {
+	out := map[string]any{
+		"key_id":                     b.KeyID,
+		"budget_credits":             b.BudgetCredits,
+		"spent_credits":              b.SpentCredits,
+		"budget_interval":            cmp.Or(b.BudgetInterval, "none"),
+		"budget_period_start":        nil,
+		"allowed_models":             nonNilStrings(b.AllowedModels),
+		"spend_alert_webhook_url":    nil,
+		"spend_alert_thresholds_pct": nonNilInts(b.SpendAlertThresholdsPct),
+		"spend_alert_secret_set":     b.SpendAlertSecretSet,
+	}
+	if b.BudgetPeriodStart != "" {
+		out["budget_period_start"] = b.BudgetPeriodStart
+	}
+	if b.SpendAlertWebhookURL != "" {
+		if locked {
+			out["spend_alert_webhook_url"] = maskedWebhookURL
+		} else {
+			out["spend_alert_webhook_url"] = b.SpendAlertWebhookURL
+		}
+	}
+	if b.SpendAlertSigningSecret != "" && !locked {
+		out["spend_alert_signing_secret"] = b.SpendAlertSigningSecret
+	}
+	return out
+}
+
+// listKeys gives the account's keys with their safety controls and spend.
+// Without the coordinator the keys are listed with budgets_available false.
 func (s *Server) listKeys(w http.ResponseWriter, r *http.Request) {
 	validation, ok := s.requireBearer(w, r)
 	if !ok {
@@ -168,6 +385,10 @@ func (s *Server) listKeys(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	budgets, budgetErr := s.keyBudgetsFor(r.Context(), validation.AccountID, requestID(r))
+	locked := false
+	if budgetErr == nil {
+		locked = keyBudgetLocked(validation.AccountID, keys, budgets, validation.KeyID)
+	}
 	data := usageKeysJSON(keys)
 	for _, key := range data {
 		id, _ := key["key_id"].(string)
@@ -175,23 +396,215 @@ func (s *Server) listKeys(w http.ResponseWriter, r *http.Request) {
 		key["current"] = id == validation.KeyID
 		if budgetErr == nil {
 			b := budgets[id]
-			key["budget_credits"] = b.BudgetCredits
-			key["spent_credits"] = b.SpentCredits
+			b.KeyID = id
+			for k, v := range keyBudgetPublicFields(b, locked) {
+				if k != "key_id" {
+					key[k] = v
+				}
+			}
 		}
 	}
 	out := map[string]any{"object": "list", "data": data, "budgets_available": budgetErr == nil}
 	if budgetErr == nil {
-		// Whether the calling key may change budgets or revoke other keys,
-		// so a console can disable those actions instead of meeting a 403.
-		out["current_key_locked"] = keyBudgetLocked(validation.AccountID, keys, budgets, validation.KeyID)
+		// Whether the calling key may change safety controls or revoke other
+		// keys, so a console can disable those actions instead of meeting 403.
+		out["current_key_locked"] = locked
 	}
 	setNoStoreHeaders(w.Header())
 	writeJSON(w, http.StatusOK, out)
 }
 
-// patchKey sets, resets or clears an active key's budget. Body:
-// {"budget_credits": integer >= 0 or null, "reset_spent": bool}, or
-// {"reset_spent": true} to reset and keep the budget.
+type keyPatchValidationError struct {
+	code string
+	msg  string
+}
+
+func (e *keyPatchValidationError) Error() string { return e.msg }
+
+// normalizeKeyBudgetPatchBody validates and canonicalizes a PATCH
+// /v1/keys/{key_id} body so the gateway only forwards documented fields and
+// normalizes allowed_models through NormalizeModelKey / PublicModelIDFor.
+func normalizeKeyBudgetPatchBody(raw []byte) ([]byte, *keyPatchValidationError) {
+	var req struct {
+		BudgetCredits           json.RawMessage `json:"budget_credits"`
+		ResetSpent              *bool           `json:"reset_spent"`
+		BudgetInterval          json.RawMessage `json:"budget_interval"`
+		AllowedModels           json.RawMessage `json:"allowed_models"`
+		SpendAlertWebhookURL    json.RawMessage `json:"spend_alert_webhook_url"`
+		SpendAlertThresholdsPct json.RawMessage `json:"spend_alert_thresholds_pct"`
+		RotateSpendAlertSecret  *bool           `json:"rotate_spend_alert_secret"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil || dec.More() {
+		return nil, &keyPatchValidationError{
+			code: "invalid_request_body",
+			msg:  "Invalid key safety controls request body",
+		}
+	}
+	resetSpent := req.ResetSpent != nil && *req.ResetSpent
+	rotateSecret := req.RotateSpendAlertSecret != nil && *req.RotateSpendAlertSecret
+	hasAction := len(req.BudgetCredits) > 0 || resetSpent ||
+		len(req.BudgetInterval) > 0 || len(req.AllowedModels) > 0 ||
+		len(req.SpendAlertWebhookURL) > 0 || len(req.SpendAlertThresholdsPct) > 0 ||
+		rotateSecret
+	if !hasAction {
+		return nil, &keyPatchValidationError{
+			code: "invalid_request_body",
+			msg:  "At least one key safety control field is required",
+		}
+	}
+
+	out := make(map[string]any)
+	if len(req.BudgetCredits) > 0 {
+		if string(req.BudgetCredits) == "null" {
+			out["budget_credits"] = nil
+		} else {
+			var v int64
+			if err := json.Unmarshal(req.BudgetCredits, &v); err != nil || v < 0 || v > maxKeyBudgetCredits {
+				return nil, &keyPatchValidationError{
+					code: "invalid_budget",
+					msg:  "budget_credits must be a non-negative integer or null",
+				}
+			}
+			out["budget_credits"] = v
+		}
+	}
+	if resetSpent {
+		out["reset_spent"] = true
+	}
+	if len(req.BudgetInterval) > 0 {
+		if string(req.BudgetInterval) == "null" {
+			out["budget_interval"] = "none"
+		} else {
+			var interval string
+			if err := json.Unmarshal(req.BudgetInterval, &interval); err != nil {
+				return nil, &keyPatchValidationError{
+					code: "invalid_budget_interval",
+					msg:  "budget_interval must be one of none, daily, weekly, monthly",
+				}
+			}
+			switch interval {
+			case "none", "daily", "weekly", "monthly":
+				out["budget_interval"] = interval
+			default:
+				return nil, &keyPatchValidationError{
+					code: "invalid_budget_interval",
+					msg:  "budget_interval must be one of none, daily, weekly, monthly",
+				}
+			}
+		}
+	}
+	if len(req.AllowedModels) > 0 {
+		if string(req.AllowedModels) == "null" {
+			out["allowed_models"] = []string{}
+		} else {
+			var rawModels []string
+			if err := json.Unmarshal(req.AllowedModels, &rawModels); err != nil || len(rawModels) > maxKeyAllowedModels {
+				return nil, &keyPatchValidationError{
+					code: "invalid_allowed_models",
+					msg:  "allowed_models must be an array of up to 50 model IDs or null",
+				}
+			}
+			seenNorm := make(map[string]struct{}, len(rawModels))
+			canon := make([]string, 0, len(rawModels))
+			for _, m := range rawModels {
+				trimmed := strings.TrimSpace(m)
+				if trimmed == "" || len(trimmed) > maxKeyAllowedModelLen {
+					return nil, &keyPatchValidationError{
+						code: "invalid_allowed_models",
+						msg:  "allowed_models must contain non-empty model IDs of at most 256 characters",
+					}
+				}
+				norm := config.NormalizeModelKey(trimmed)
+				if norm == "" {
+					return nil, &keyPatchValidationError{
+						code: "invalid_allowed_models",
+						msg:  "allowed_models contains an invalid model ID",
+					}
+				}
+				if _, dup := seenNorm[norm]; dup {
+					continue
+				}
+				seenNorm[norm] = struct{}{}
+				if pub := config.PublicModelIDFor(trimmed); pub != "" {
+					canon = append(canon, pub)
+				} else {
+					canon = append(canon, norm)
+				}
+			}
+			sort.Strings(canon)
+			out["allowed_models"] = canon
+		}
+	}
+	if len(req.SpendAlertWebhookURL) > 0 {
+		if string(req.SpendAlertWebhookURL) == "null" {
+			out["spend_alert_webhook_url"] = nil
+		} else {
+			var hookURL string
+			if err := json.Unmarshal(req.SpendAlertWebhookURL, &hookURL); err != nil || len(hookURL) > maxKeyWebhookURLLen {
+				return nil, &keyPatchValidationError{
+					code: "invalid_webhook_url",
+					msg:  "spend_alert_webhook_url must be https:// on port 443 with a public host name, no credentials and no fragment",
+				}
+			}
+			if hookURL != "" {
+				u, err := url.Parse(hookURL)
+				if err != nil || strings.TrimSpace(hookURL) != hookURL || u.Scheme != "https" || u.Opaque != "" || u.User != nil || u.Fragment != "" || u.RawFragment != "" || (u.Port() != "" && u.Port() != "443") || u.Hostname() == "" {
+					return nil, &keyPatchValidationError{
+						code: "invalid_webhook_url",
+						msg:  "spend_alert_webhook_url must be https:// on port 443 with a public host name, no credentials and no fragment",
+					}
+				}
+			}
+			out["spend_alert_webhook_url"] = hookURL
+		}
+	}
+	if len(req.SpendAlertThresholdsPct) > 0 {
+		if string(req.SpendAlertThresholdsPct) == "null" {
+			out["spend_alert_thresholds_pct"] = []int{}
+		} else {
+			var rawThresholds []int
+			if err := json.Unmarshal(req.SpendAlertThresholdsPct, &rawThresholds); err != nil || len(rawThresholds) > maxKeySpendAlertThresholds {
+				return nil, &keyPatchValidationError{
+					code: "invalid_spend_alert",
+					msg:  "spend_alert_thresholds_pct must be an array of up to 10 integers from 1 to 100",
+				}
+			}
+			seen := make(map[int]struct{}, len(rawThresholds))
+			norm := make([]int, 0, len(rawThresholds))
+			for _, pct := range rawThresholds {
+				if pct < 1 || pct > 100 {
+					return nil, &keyPatchValidationError{
+						code: "invalid_spend_alert",
+						msg:  "spend_alert_thresholds_pct values must be integers from 1 to 100",
+					}
+				}
+				if _, dup := seen[pct]; dup {
+					continue
+				}
+				seen[pct] = struct{}{}
+				norm = append(norm, pct)
+			}
+			sort.Ints(norm)
+			out["spend_alert_thresholds_pct"] = norm
+		}
+	}
+	if rotateSecret {
+		out["rotate_spend_alert_secret"] = true
+	}
+
+	encoded, err := json.Marshal(out)
+	if err != nil {
+		return nil, &keyPatchValidationError{
+			code: "invalid_request_body",
+			msg:  "Invalid key safety controls request body",
+		}
+	}
+	return encoded, nil
+}
+
+// patchKey updates an active key's safety controls.
 func (s *Server) patchKey(w http.ResponseWriter, r *http.Request, keyID string) {
 	validation, ok := s.requireBearer(w, r)
 	if !ok {
@@ -220,8 +633,9 @@ func (s *Server) patchKey(w http.ResponseWriter, r *http.Request, keyID string) 
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Could not read request body")
 		return
 	}
-	if !validKeyBudgetBody(raw) {
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", `Body must be {"budget_credits": integer or null, "reset_spent": bool}`)
+	forwardBody, valErr := normalizeKeyBudgetPatchBody(raw)
+	if valErr != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", valErr.code, valErr.msg)
 		return
 	}
 	unlock, locked := lockKeyManagement(r.Context(), validation.AccountID)
@@ -253,12 +667,39 @@ func (s *Server) patchKey(w http.ResponseWriter, r *http.Request, keyID string) 
 		writeKeyBudgetLocked(w)
 		return
 	}
-	status, payload, err := s.callKeyBudgets(r.Context(), http.MethodPut, "key-budgets/"+keyID, validation.AccountID, requestID(r), raw)
+	if err := s.invalidateKeyAllowedModels(r.Context(), keyID); err != nil {
+		writeKeyBudgetsUnavailable(w)
+		return
+	}
+	// The PUT may commit even when its answer is lost, so it is not
+	// cancellable, and any outcome other than a stored mirror invalidates
+	// again: a re-read that raced the PUT then never stores the old value.
+	putCtx := context.WithoutCancel(r.Context())
+	mirrored := false
+	defer func() {
+		if !mirrored {
+			_ = s.invalidateKeyAllowedModels(putCtx, keyID)
+		}
+	}()
+	status, payload, err := s.callKeyBudgets(putCtx, http.MethodPut, "key-budgets/"+keyID, validation.AccountID, requestID(r), forwardBody)
 	switch {
 	case err != nil || status >= 500 || status == http.StatusUnauthorized || status == http.StatusNotFound:
 		writeKeyBudgetsUnavailable(w)
-	case status == http.StatusBadRequest && coordinatorErrorCode(payload) == "invalid_budget":
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_budget", "budget_credits must be a non-negative integer or null")
+	case status == http.StatusBadRequest:
+		switch coordinatorErrorCode(payload) {
+		case "invalid_budget":
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_budget", "budget_credits must be a non-negative integer or null")
+		case "invalid_allowed_models":
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_allowed_models", "allowed_models must contain at most 50 valid model IDs")
+		case "invalid_budget_interval":
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_budget_interval", "budget_interval must be one of none, daily, weekly, monthly")
+		case "invalid_webhook_url":
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_webhook_url", "spend_alert_webhook_url must be https:// on port 443 with a public host name, no credentials and no fragment")
+		case "invalid_spend_alert":
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_spend_alert", "Invalid spend alert configuration")
+		default:
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Invalid key safety controls request body")
+		}
 	case status != http.StatusOK:
 		writeKeyBudgetsUnavailable(w)
 	default:
@@ -267,31 +708,12 @@ func (s *Server) patchKey(w http.ResponseWriter, r *http.Request, keyID string) 
 			writeKeyBudgetsUnavailable(w)
 			return
 		}
+		// Best effort: on failure the key stays unsynced (invalidated above)
+		// and its next inference request re-reads the coordinator.
+		mirrored = s.mirrorKeyAllowedModels(putCtx, keyID, b.AllowedModels) == nil
 		setNoStoreHeaders(w.Header())
-		writeJSON(w, http.StatusOK, map[string]any{"key_id": b.KeyID, "budget_credits": b.BudgetCredits, "spent_credits": b.SpentCredits})
+		writeJSON(w, http.StatusOK, keyBudgetPublicFields(b, false))
 	}
-}
-
-// validKeyBudgetBody accepts exactly the documented body shapes, so the
-// gateway never forwards anything the coordinator was not built for.
-func validKeyBudgetBody(raw []byte) bool {
-	var req struct {
-		BudgetCredits json.RawMessage `json:"budget_credits"`
-		ResetSpent    *bool           `json:"reset_spent"`
-	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&req); err != nil || dec.More() {
-		return false
-	}
-	if len(req.BudgetCredits) == 0 {
-		return req.ResetSpent != nil && *req.ResetSpent
-	}
-	if string(req.BudgetCredits) == "null" {
-		return true
-	}
-	var v int64
-	return json.Unmarshal(req.BudgetCredits, &v) == nil && v >= 0 && v <= maxKeyBudgetCredits
 }
 
 func coordinatorErrorCode(payload []byte) string {
@@ -313,9 +735,10 @@ func accountHasActiveKey(keys []storage.APIKeySummary, keyID string) bool {
 	return false
 }
 
-// keyRotationBlocked reports whether the key has a budget, which a rotation
-// would drop (SPEC-052-R006). It fails closed when budgets may exist but the
-// coordinator cannot say.
+// keyRotationBlocked reports whether the key has any safety control (budget,
+// allowed_models, or spend-alert webhook), which a rotation would drop
+// (SPEC-052-R006). It fails closed when policies may exist but the coordinator
+// cannot say.
 func (s *Server) keyRotationBlocked(ctx context.Context, accountID, keyID, reqID string) (bool, error) {
 	budgets, err := s.keyBudgetsFor(ctx, accountID, reqID)
 	if errors.Is(err, errKeyBudgetsUnconfigured) || errors.Is(err, errKeyBudgetsAbsent) {
@@ -324,18 +747,18 @@ func (s *Server) keyRotationBlocked(ctx context.Context, accountID, keyID, reqID
 	if err != nil {
 		return false, err
 	}
-	return budgets[keyID].BudgetCredits != nil, nil
+	return budgets[keyID].hasSafetyControl(), nil
 }
 
 // keyBudgetLocked reports whether the calling key may not manage keys: it has
-// a budget, so a budgeted key handed to an agent cannot lift its own limit or
-// change or revoke another key. An account with a sign-in recovers by signing
-// in for a new key without a budget. A key-only account (prepaid or instant
-// signup: no sign-in, one key) has nothing else, so its only key manages its
-// own budget and its balance is never stranded; the budget there is a brake on
-// whoever holds that key, not a limit on it.
+// a budget, model allowlist, or spend-alert webhook, so a scoped key handed to
+// an agent cannot widen its own limits or change or revoke another key. An
+// account with a sign-in recovers by signing in for a new unrestricted key. A
+// key-only account (prepaid or instant signup: no sign-in, one key) has nothing
+// else, so its sole active key manages its own controls and its balance is
+// never stranded.
 func keyBudgetLocked(accountID string, keys []storage.APIKeySummary, budgets map[string]coordinatorKeyBudget, callerKeyID string) bool {
-	if budgets[callerKeyID].BudgetCredits == nil {
+	if !budgets[callerKeyID].hasSafetyControl() {
 		return false
 	}
 	if !isPrepaidAccount(accountID) && !isInstantSignupAccount(accountID) {
@@ -350,13 +773,13 @@ func keyBudgetLocked(accountID string, keys []storage.APIKeySummary, budgets map
 }
 
 func writeKeyBudgetLocked(w http.ResponseWriter) {
-	writeError(w, http.StatusForbidden, "permission_error", "key_budget_locked", "A key with a spending budget cannot change budgets or other keys; use a key without a budget, or sign in for one")
+	writeError(w, http.StatusForbidden, "permission_error", "key_budget_locked", "A key with spending or model restrictions cannot change key safety controls or other keys; use an unrestricted key, or sign in for one")
 }
 
 // keyRevokeLocked reports whether the calling key may not revoke another key
-// (see keyBudgetLocked): revoking the account's unbudgeted keys would let a
-// budgeted key unlock itself. A key may always revoke itself. Fails closed
-// when budgets may exist but the coordinator cannot say.
+// (see keyBudgetLocked): revoking the account's unrestricted keys would let a
+// restricted key unlock itself. A key may always revoke itself. Fails closed
+// when policies may exist but the coordinator cannot say.
 func (s *Server) keyRevokeLocked(ctx context.Context, accountID, callerKeyID, reqID string) (bool, error) {
 	budgets, err := s.keyBudgetsFor(ctx, accountID, reqID)
 	if errors.Is(err, errKeyBudgetsUnconfigured) || errors.Is(err, errKeyBudgetsAbsent) {
@@ -365,7 +788,7 @@ func (s *Server) keyRevokeLocked(ctx context.Context, accountID, callerKeyID, re
 	if err != nil {
 		return false, err
 	}
-	if budgets[callerKeyID].BudgetCredits == nil {
+	if !budgets[callerKeyID].hasSafetyControl() {
 		return false, nil
 	}
 	keys, err := s.store.ListAPIKeys(ctx, accountID)

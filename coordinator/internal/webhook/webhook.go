@@ -34,10 +34,12 @@ const (
 	MaxURLLength = 2048
 	// SignatureHeader carries "t=<unix seconds>,v1=<hex HMAC-SHA256>" over
 	// "<t>.<body>" with the account's signing secret.
-	SignatureHeader = "Malibu-Signature"
-	EventHeader     = "Malibu-Event"
-	DeliveryHeader  = "Malibu-Delivery"
-	userAgent       = "Malibu-Webhook/1"
+	SignatureHeader  = "Malibu-Signature"
+	XSignatureHeader = "X-Malibu-Signature"
+	XTimestampHeader = "X-Malibu-Timestamp"
+	EventHeader      = "Malibu-Event"
+	DeliveryHeader   = "Malibu-Delivery"
+	userAgent        = "Malibu-Webhook/1"
 
 	// DefaultTimeout bounds a whole delivery: connect, TLS, headers and body.
 	DefaultTimeout = 5 * time.Second
@@ -135,6 +137,52 @@ func Sign(secret string, t time.Time, body []byte) string {
 	return "t=" + ts + ",v1=" + hex.EncodeToString(mac.Sum(nil))
 }
 
+// VerifySignature checks a "t=<unix>,v1=<hex>" signature header against secret
+// and body in constant time, enforcing maxAge if maxAge > 0.
+func VerifySignature(secret, header string, body []byte, now time.Time, maxAge time.Duration) bool {
+	if secret == "" || header == "" {
+		return false
+	}
+	var tsStr, sigHex string
+	for _, part := range strings.Split(header, ",") {
+		k, v, ok := strings.Cut(strings.TrimSpace(part), "=")
+		if !ok {
+			continue
+		}
+		switch k {
+		case "t":
+			tsStr = v
+		case "v1":
+			sigHex = v
+		}
+	}
+	if tsStr == "" || sigHex == "" {
+		return false
+	}
+	ts, err := strconv.ParseInt(tsStr, 10, 64)
+	if err != nil {
+		return false
+	}
+	if maxAge > 0 {
+		diff := now.Unix() - ts
+		if diff < 0 {
+			diff = -diff
+		}
+		if time.Duration(diff)*time.Second > maxAge {
+			return false
+		}
+	}
+	got, err := hex.DecodeString(sigHex)
+	if err != nil {
+		return false
+	}
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte(tsStr))
+	mac.Write([]byte{'.'})
+	mac.Write(body)
+	return hmac.Equal(got, mac.Sum(nil))
+}
+
 // Client posts events. The zero value is not usable; use NewClient.
 type Client struct {
 	http *http.Client
@@ -216,11 +264,14 @@ func (c *Client) Post(ctx context.Context, rawURL, secret, event, deliveryID str
 	if err != nil {
 		return Result{Err: "invalid_url"}
 	}
+	sig := Sign(secret, now, body)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", userAgent)
 	req.Header.Set(EventHeader, event)
 	req.Header.Set(DeliveryHeader, deliveryID)
-	req.Header.Set(SignatureHeader, Sign(secret, now, body))
+	req.Header.Set(SignatureHeader, sig)
+	req.Header.Set(XSignatureHeader, sig)
+	req.Header.Set(XTimestampHeader, strconv.FormatInt(now.Unix(), 10))
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return Result{Err: errorCategory(err)}

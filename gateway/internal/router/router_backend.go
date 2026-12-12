@@ -1402,6 +1402,31 @@ func routedModelCreatedAt(m config.RouterBackendModelConfig, fallback int64) int
 	return time.Now().UTC().Unix()
 }
 
+func stripRoutedToolCacheControl(tool map[string]any) (map[string]any, bool) {
+	_, top := tool["cache_control"]
+	fn, _ := tool["function"].(map[string]any)
+	_, inner := fn["cache_control"]
+	if !top && !inner {
+		return tool, false
+	}
+	clean := make(map[string]any, len(tool))
+	for k, v := range tool {
+		if k != "cache_control" {
+			clean[k] = v
+		}
+	}
+	if inner {
+		cleanFn := make(map[string]any, len(fn))
+		for k, v := range fn {
+			if k != "cache_control" {
+				cleanFn[k] = v
+			}
+		}
+		clean["function"] = cleanFn
+	}
+	return clean, true
+}
+
 func validateAndNormalizeRoutedTools(raw any, customAllowed bool) (any, error) {
 	items, ok := raw.([]any)
 	if !ok {
@@ -1423,6 +1448,14 @@ func validateAndNormalizeRoutedTools(raw any, customAllowed bool) (any, error) {
 		if !strings.EqualFold(strings.TrimSpace(typ), "custom") {
 			if hasCustom && !customAllowed {
 				return nil, &routedClientRequestError{code: "unsupported_tool_type", message: "custom tools are not supported on this route"}
+			}
+			// Buyer tool-level cache_control is never forwarded: tools lead
+			// the upstream prompt-cache prefix, ahead of the per-credential
+			// cache scope, so a tools-only cache entry would be shared.
+			if clean, stripped := stripRoutedToolCacheControl(tool); stripped {
+				out[i] = clean
+				changed = true
+				continue
 			}
 			out[i] = item
 			continue
@@ -2672,6 +2705,7 @@ func (s *Server) dispatchRoutedChat(
 		resp             *http.Response
 		cancelWin        func()
 		endpoint         string
+		servedUpstreamID string
 		preTokenRes      *routedPreTokenProbeResult
 		attemptWallStart = time.Now()
 		lastCloseReason  = "upstream_error"
@@ -2685,6 +2719,13 @@ func (s *Server) dispatchRoutedChat(
 		startIdx         = 0
 	)
 	anthropicSingleChoice := anthropicMessagesAdapterFromContext(r.Context()) != nil
+	// Structured thinking (signatures, redacted/encrypted reasoning) is
+	// surfaced to /v1/messages buyers only from a Claude upstream: opaque
+	// reasoning from another provider would come back as a "signed" block
+	// that Claude rejects on the next turn.
+	keepThinkingFor := func(upstreamID string) bool {
+		return anthropicSingleChoice && config.IsAnthropicClaudeModel(upstreamID)
+	}
 
 	recordTargetOutcome := func(target routedUpstreamTarget, ok bool, status int, retryAfter time.Duration, elapsed time.Duration, countBreaker bool) {
 		attemptNow := s.now().UTC()
@@ -2782,6 +2823,7 @@ func (s *Server) dispatchRoutedChat(
 				s.routerBackend.recordTTFT(modelCfg, win.target.baseURL, promptBound, win.probe.ttft, s.now().UTC())
 				resp = win.resp
 				endpoint = win.target.baseURL
+				servedUpstreamID = win.target.upstreamID
 				pr := win.probe
 				preTokenRes = &pr
 				attemptWallStart = time.Now()
@@ -2963,6 +3005,7 @@ func (s *Server) dispatchRoutedChat(
 			if !chat.Stream {
 				resp = attemptResp
 				endpoint = target.baseURL
+				servedUpstreamID = target.upstreamID
 				attemptWallStart = attemptStart
 				defer releaseLeg()
 				break
@@ -2981,11 +3024,13 @@ func (s *Server) dispatchRoutedChat(
 				maxPreTokenChunks,
 				maxPreTokenBytes,
 				anthropicSingleChoice,
+				keepThinkingFor(target.upstreamID),
 			)
 			if probeErr == nil {
 				s.routerBackend.recordTTFT(modelCfg, target.baseURL, promptBound, probe.ttft, s.now().UTC())
 				resp = attemptResp
 				endpoint = target.baseURL
+				servedUpstreamID = target.upstreamID
 				preTokenRes = &probe
 				attemptWallStart = attemptStart
 				defer releaseLeg()
@@ -3067,7 +3112,7 @@ func (s *Server) dispatchRoutedChat(
 			writeError(w, http.StatusBadGateway, "api_error", "routed_backend_unavailable", "Routed backend response invalid")
 			return true
 		}
-		cleanBytes, pTok, cachedTok, visualTok, cTok, hasUsage, hasContent, err := normalizeRoutedCompletionJSONDetailed(respBytes, chat.Model, gatewayRespID, anthropicMessagesAdapterFromContext(r.Context()) != nil)
+		cleanBytes, pTok, cachedTok, visualTok, cTok, hasUsage, hasContent, err := normalizeRoutedCompletionJSONDetailed(respBytes, chat.Model, gatewayRespID, keepThinkingFor(servedUpstreamID))
 		if err != nil {
 			recordTargetOutcome(routedUpstreamTarget{baseURL: endpoint}, false, http.StatusBadGateway, 0, time.Since(attemptWallStart), true)
 			if errors.Is(err, errRoutedUpstreamErrorPayload) {
@@ -3214,7 +3259,7 @@ func (s *Server) dispatchRoutedChat(
 			r.Context(), streamWriter, keepalive, preTokenRes.scanner, preTokenRes.lr,
 			chat.Model, gatewayRespID, effectiveMaxTokens,
 			pTok, cachedTok, visualTok, cTok, sawUsage, relayedContent,
-			anthropicSingleChoice,
+			keepThinkingFor(servedUpstreamID),
 		)
 	}
 	pTok, cachedTok, visualTok, cTok, sawUsage, relayedContent, cleanEOF, sseErr := runStreamRelay()

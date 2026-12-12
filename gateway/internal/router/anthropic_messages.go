@@ -84,8 +84,7 @@ type anthropicMessagesAdapter struct {
 // so routed Claude upstreams can preserve them while OpenAI-compatible upstreams
 // receive a strictly allowlisted chat payload with no unknown fields.
 type anthropicNativeHints struct {
-	systemBlocks      []map[string]any
-	toolCacheControls map[int]map[string]any
+	systemBlocks []map[string]any
 	// msgCacheControls maps translated chat message index -> content block cache_control
 	// (either a single block cache_control or per-block text parts).
 	msgCacheControls map[int]anthropicMessageCacheHint
@@ -235,6 +234,18 @@ func newAnthropicMessagesAdapter(dst http.ResponseWriter, requestID string, now 
 		now:       now,
 		toolCalls: make(map[int]*anthropicStreamToolCall),
 	}
+}
+
+// appendThinkingSignature accumulates a streamed signature. A chunk that
+// repeats the whole signature so far (or extends it) replaces it instead of
+// being appended, so a provider that resends the full value cannot produce a
+// corrupt concatenation.
+func (a *anthropicMessagesAdapter) appendThinkingSignature(sig string) {
+	if a.thinkingSignature != "" && strings.HasPrefix(sig, a.thinkingSignature) {
+		a.thinkingSignature = sig
+		return
+	}
+	a.thinkingSignature += sig
 }
 
 func anthropicMessagesAdapterFromContext(ctx context.Context) *anthropicMessagesAdapter {
@@ -1786,7 +1797,7 @@ func (a *anthropicMessagesAdapter) handleChatStreamLine(line string) {
 	}
 	if a.thinkingRequested {
 		if sig := anthropicStringFromAny(delta["reasoning_signature"]); sig != "" {
-			a.thinkingSignature += sig
+			a.appendThinkingSignature(sig)
 		}
 		handledStructured := a.emitStructuredThinkingDeltas(delta["thinking_blocks"], delta["reasoning_details"])
 		if !handledStructured {
@@ -1911,7 +1922,7 @@ func (a *anthropicMessagesAdapter) emitStructuredThinkingDeltas(thinkingBlocksRa
 					handled = true
 				}
 				if sig != "" {
-					a.thinkingSignature += sig
+					a.appendThinkingSignature(sig)
 					handled = true
 				}
 			case "redacted_thinking", "reasoning.encrypted":
@@ -3010,7 +3021,7 @@ func extractAnthropicNativeHints(systemRaw json.RawMessage, tools []map[string]a
 				if cc != nil {
 					sysHasCC = true
 				}
-				if text == "" && cc == nil {
+				if text == "" {
 					continue
 				}
 				entry := map[string]any{"type": "text", "text": text}
@@ -3026,16 +3037,8 @@ func extractAnthropicNativeHints(systemRaw json.RawMessage, tools []map[string]a
 		}
 	}
 
-	// 2. Tools with cache_control.
-	for i, tool := range tools {
-		if cc := cloneCacheControlMap(tool["cache_control"]); cc != nil {
-			if hints.toolCacheControls == nil {
-				hints.toolCacheControls = make(map[int]map[string]any)
-			}
-			hints.toolCacheControls[i] = cc
-			hasAny = true
-		}
-	}
+	// 2. Tool-level cache_control is never forwarded (tools precede the
+	// per-credential cache scope in the upstream cache prefix).
 
 	// 3. Message content blocks with cache_control and assistant thinking blocks.
 	chatIdx := systemMsgCount
@@ -3069,10 +3072,9 @@ func extractAnthropicNativeHints(systemRaw json.RawMessage, tools []map[string]a
 					if strings.TrimSpace(sig) == "" {
 						unsignedThinking = true
 					}
+					// cache_control is never forwarded on thinking blocks:
+					// Claude rejects it there.
 					tb := map[string]any{"type": "thinking", "thinking": tText, "signature": sig}
-					if cc := cloneCacheControlMap(b["cache_control"]); cc != nil {
-						tb["cache_control"] = cc
-					}
 					thinkingBlocks = append(thinkingBlocks, tb)
 				case "redacted_thinking":
 					data, _ := b["data"].(string)
@@ -3080,9 +3082,6 @@ func extractAnthropicNativeHints(systemRaw json.RawMessage, tools []map[string]a
 						unsignedThinking = true
 					}
 					tb := map[string]any{"type": "redacted_thinking", "data": data}
-					if cc := cloneCacheControlMap(b["cache_control"]); cc != nil {
-						tb["cache_control"] = cc
-					}
 					thinkingBlocks = append(thinkingBlocks, tb)
 				case "text":
 					s, _ := b["text"].(string)
@@ -3351,6 +3350,12 @@ func estimateAnthropicCountTokens(body []byte) (int64, *anthropicMessagesTransla
 	var raw map[string]json.RawMessage
 	if err := json.Unmarshal(body, &raw); err != nil || raw == nil {
 		return 0, &anthropicMessagesTranslationError{typ: "invalid_request_error", code: "invalid_request_body", message: "Malformed JSON"}
+	}
+	if mt, ok := raw["max_tokens"]; ok {
+		var n int64
+		if json.Unmarshal(mt, &n) == nil && n < 0 {
+			return 0, &anthropicMessagesTranslationError{typ: "invalid_request_error", code: "invalid_request", message: "max_tokens must be non-negative"}
+		}
 	}
 	translateBody := body
 	if _, ok := raw["max_tokens"]; !ok {

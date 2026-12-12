@@ -1194,6 +1194,7 @@ func probeRoutedSSEPreToken(
 	maxOutputTokens, maxStreamBytes int64,
 	maxBufferedChunks, maxBufferedBytes int,
 	anthropicSingleChoice bool,
+	keepStructuredThinking bool,
 ) (routedPreTokenProbeResult, error) {
 	if maxStreamBytes <= 0 {
 		maxStreamBytes = routedMaxStreamBytes
@@ -1281,7 +1282,7 @@ func probeRoutedSSEPreToken(
 			res.scanner = nil
 			return false, errRoutedPreTokenEOF
 		}
-		meta, parseErr := normalizeRoutedSSEChunkDetailed([]byte(payload), canonicalModel, gatewayRespID, anthropicSingleChoice)
+		meta, parseErr := normalizeRoutedSSEChunkDetailed([]byte(payload), canonicalModel, gatewayRespID, keepStructuredThinking)
 		if parseErr != nil {
 			return false, parseErr
 		}
@@ -1536,6 +1537,7 @@ func (s *Server) tryHedgedStreamPair(
 			maxBufChunks,
 			maxBufBytes,
 			anthropicSingleChoice,
+			anthropicSingleChoice && config.IsAnthropicClaudeModel(target.upstreamID),
 		)
 		out.elapsed = time.Since(start)
 		if probeErr != nil {

@@ -524,3 +524,27 @@ func TestCheckPublicIDLockAppendOnly(t *testing.T) {
 		t.Fatalf("emptied lock must fail: %d %s", code, stderr.String())
 	}
 }
+
+// A route can switch the Anthropic-native passthrough off in the signed
+// topology.
+func TestBuildRouterSnapshotCarriesDisableAnthropicNative(t *testing.T) {
+	reg, errs := LoadRegistry(fixtureRoot(t))
+	if len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	opts := snapshotOptions{Version: 7, GeneratedAt: "2026-12-10T00:00:00Z"}
+	topo := `{"routes":{"acme/widget-1":{"upstream_id":"vendor-widget","disable_anthropic_native":true,"upstreams":[{"base_url":"https://up.example.test/v1"}]}}}`
+	out, _, err := BuildRouterSnapshot(reg, []byte(topo), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var snap struct {
+		Models []map[string]any `json:"models"`
+	}
+	if err := json.Unmarshal(out, &snap); err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.Models) != 1 || snap.Models[0]["disable_anthropic_native"] != true {
+		t.Fatalf("snapshot must carry disable_anthropic_native: %s", out)
+	}
+}

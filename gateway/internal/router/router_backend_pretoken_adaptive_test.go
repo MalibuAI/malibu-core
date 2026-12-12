@@ -788,7 +788,7 @@ func TestAuditEdgeCasesStickyNonEquivSingleHeaderAndHedgedParity(t *testing.T) {
 		t.Fatalf("huge Retry-After expected %v, got %v", maxRateLimitRetryAfter, got)
 	}
 	byteStream := io.NopCloser(strings.NewReader("data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"}}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"tok\"}}]}\n\n"))
-	if _, err := probeRoutedSSEPreToken(context.Background(), byteStream, time.Second, time.Now(), "openai/gpt-6.2-astra", "chatcmpl-1", 10, 1024, 16, 20, false); err == nil {
+	if _, err := probeRoutedSSEPreToken(context.Background(), byteStream, time.Second, time.Now(), "openai/gpt-6.2-astra", "chatcmpl-1", 10, 1024, 16, 20, false, false); err == nil {
 		t.Fatal("expected PreTokenBufferBytes overflow error when maxBufferedBytes=20")
 	}
 
@@ -798,7 +798,7 @@ func TestAuditEdgeCasesStickyNonEquivSingleHeaderAndHedgedParity(t *testing.T) {
 			"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"extra\"}}]}\n\n" +
 			"data: [DONE]\n\n",
 	))
-	probeRes, err := probeRoutedSSEPreToken(context.Background(), bigUsageStream, time.Second, time.Now(), "openai/gpt-6.2-astra", "chatcmpl-2", 10, 8192, 16, 1024, false)
+	probeRes, err := probeRoutedSSEPreToken(context.Background(), bigUsageStream, time.Second, time.Now(), "openai/gpt-6.2-astra", "chatcmpl-2", 10, 8192, 16, 1024, false, false)
 	if err != nil || !probeRes.overOutputCap || probeRes.compTok != 10 {
 		t.Fatalf("expected overOutputCap=true and compTok=10, got over=%v compTok=%d err=%v", probeRes.overOutputCap, probeRes.compTok, err)
 	}

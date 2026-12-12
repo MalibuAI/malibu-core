@@ -204,3 +204,96 @@ func TestRoutedPayloadAnthropicNativeGate(t *testing.T) {
 		t.Fatal("disable_anthropic_native must turn the passthrough off")
 	}
 }
+
+// The host gateway.yaml can switch the passthrough off for a snapshot route,
+// but cannot switch it back on.
+func TestHydrateSnapshotKeepsDisableAnthropicNative(t *testing.T) {
+	snap := []config.RouterBackendModelConfig{{ID: "anthropic/claude-sonnet-4-5"}, {ID: "anthropic/claude-opus-4-5", DisableAnthropicNative: true}}
+	host := []config.RouterBackendModelConfig{{ID: "anthropic/claude-sonnet-4-5", DisableAnthropicNative: true}, {ID: "anthropic/claude-opus-4-5"}}
+	out := hydrateSnapshotModelCredentials(host, snap)
+	if !out[0].DisableAnthropicNative || !out[1].DisableAnthropicNative {
+		t.Fatalf("disable flag must survive hydration from either side: %+v", out)
+	}
+}
+
+// Tool-level cache_control is never forwarded on any routed surface.
+func TestRoutedToolsDropCacheControl(t *testing.T) {
+	raw := []any{map[string]any{"type": "function", "cache_control": map[string]any{"type": "ephemeral"},
+		"function": map[string]any{"name": "f", "parameters": map[string]any{}, "cache_control": map[string]any{"type": "ephemeral"}}}}
+	out, err := validateAndNormalizeRoutedTools(raw, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := json.Marshal(out)
+	if strings.Contains(string(b), "cache_control") || !strings.Contains(string(b), `"name":"f"`) {
+		t.Fatalf("tools must drop cache_control and keep the function: %s", b)
+	}
+	if strings.Contains(mustMarshal(t, raw), "cache_control") == false {
+		t.Fatal("input tools must not be mutated")
+	}
+}
+
+func mustMarshal(t *testing.T, v any) string {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+// With no system message, the salt becomes a new leading system message.
+func TestAnthropicCacheSaltWithoutSystemMessage(t *testing.T) {
+	hints := claudeHintsFor(t, "", `[{"role":"user","content":[{"type":"text","text":"q","cache_control":{"type":"ephemeral"}}]}]`)
+	out := map[string]any{"messages": []map[string]any{{"role": "user", "content": "q"}}}
+	applyAnthropicNativeHints(out, hints, "rk_a")
+	msgs := out["messages"].([]map[string]any)
+	if len(msgs) != 2 || msgs[0]["role"] != "system" || !strings.Contains(mustMarshal(t, msgs[1]), "cache_control") {
+		t.Fatalf("salt must lead as a system message and the user breakpoint stay on the user message: %s", mustMarshal(t, msgs))
+	}
+}
+
+// cache_control on thinking blocks is never forwarded, and alone does not
+// trigger the salt.
+func TestThinkingBlocksNeverCarryCacheControl(t *testing.T) {
+	hints := claudeHintsFor(t, "", `[{"role":"user","content":"q"},{"role":"assistant","content":[{"type":"thinking","thinking":"t","signature":"sig","cache_control":{"type":"ephemeral"}},{"type":"text","text":"a"}]}]`)
+	out := map[string]any{"messages": []map[string]any{{"role": "user", "content": "q"}, {"role": "assistant", "content": "a"}}}
+	applyAnthropicNativeHints(out, hints, "rk_a")
+	b := mustMarshal(t, out)
+	if strings.Contains(b, "cache_control") || strings.Contains(b, "cache scope") || !strings.Contains(b, `"signature":"sig"`) {
+		t.Fatalf("thinking must be forwarded without cache_control or salt: %s", b)
+	}
+}
+
+// A provider resending the full signature must not corrupt it.
+func TestAppendThinkingSignatureDoesNotDuplicate(t *testing.T) {
+	a := newAnthropicMessagesAdapter(nil, "", nil)
+	a.appendThinkingSignature("abc")
+	a.appendThinkingSignature("def")
+	if a.thinkingSignature != "abcdef" {
+		t.Fatalf("chunked signature = %q", a.thinkingSignature)
+	}
+	a.appendThinkingSignature("abcdef")
+	if a.thinkingSignature != "abcdef" {
+		t.Fatalf("repeated signature = %q", a.thinkingSignature)
+	}
+}
+
+// Structured thinking from a non-Claude upstream never reaches /v1/messages
+// buyers as signed or redacted blocks.
+func TestNonClaudeLegDoesNotSurfaceStructuredThinking(t *testing.T) {
+	body := []byte(`{"id":"x","object":"chat.completion","created":1,"model":"m","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"hi","reasoning_signature":"sig","reasoning_details":[{"type":"reasoning.encrypted","data":"blob"}]}}]}`)
+	clean, _, _, _, _, _, _, err := normalizeRoutedCompletionJSONDetailed(body, "m", "id", config.IsAnthropicClaudeModel("openai/gpt-6.2-astra"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, leaked := range []string{"reasoning_details", "blob", "reasoning_signature"} {
+		if strings.Contains(string(clean), leaked) {
+			t.Fatalf("non-Claude leg leaked %q: %s", leaked, clean)
+		}
+	}
+	keep, _, _, _, _, _, _, err := normalizeRoutedCompletionJSONDetailed(body, "m", "id", config.IsAnthropicClaudeModel("anthropic/claude-sonnet-4-5"))
+	if err != nil || !strings.Contains(string(keep), "reasoning_details") {
+		t.Fatalf("Claude leg must keep structured thinking: %s %v", keep, err)
+	}
+}

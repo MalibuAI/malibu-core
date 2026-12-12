@@ -184,6 +184,9 @@ func hydrateSnapshotModelCredentials(hostModels, snapModels []config.RouterBacke
 			hm, ok = byNorm[config.NormalizeModelKey(sm.ID)]
 		}
 		if ok {
+			// The host can switch the Anthropic-native passthrough off for a
+			// route without re-signing a snapshot; it can never switch it on.
+			cloned.DisableAnthropicNative = sm.DisableAnthropicNative || hm.DisableAnthropicNative
 			if strings.TrimSpace(hm.APIKey) != "" && (strings.TrimSpace(sm.BaseURL) == "" || strings.EqualFold(strings.TrimSpace(sm.BaseURL), strings.TrimSpace(hm.BaseURL))) {
 				cloned.APIKey = hm.APIKey
 			}

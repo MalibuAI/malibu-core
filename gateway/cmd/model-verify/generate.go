@@ -292,15 +292,16 @@ type routeTopology struct {
 }
 
 type routeEntry struct {
-	UpstreamID           string                               `json:"upstream_id,omitempty"`
-	BaseURL              string                               `json:"base_url,omitempty"`
-	HeaderTimeoutSeconds int                                  `json:"header_timeout_s,omitempty"`
-	Upstreams            []config.RouterBackendUpstreamConfig `json:"upstreams,omitempty"`
-	AllowSpillover       bool                                 `json:"allow_spillover,omitempty"`
-	AllowRemoteImageURLs bool                                 `json:"allow_remote_image_urls,omitempty"`
-	ImageTokenBound      int                                  `json:"image_token_bound,omitempty"`
-	EHBPEnabled          bool                                 `json:"ehbp_enabled,omitempty"`
-	EHBPUpstreamURL      string                               `json:"ehbp_upstream_url,omitempty"`
+	UpstreamID             string                               `json:"upstream_id,omitempty"`
+	BaseURL                string                               `json:"base_url,omitempty"`
+	HeaderTimeoutSeconds   int                                  `json:"header_timeout_s,omitempty"`
+	Upstreams              []config.RouterBackendUpstreamConfig `json:"upstreams,omitempty"`
+	AllowSpillover         bool                                 `json:"allow_spillover,omitempty"`
+	AllowRemoteImageURLs   bool                                 `json:"allow_remote_image_urls,omitempty"`
+	ImageTokenBound        int                                  `json:"image_token_bound,omitempty"`
+	EHBPEnabled            bool                                 `json:"ehbp_enabled,omitempty"`
+	EHBPUpstreamURL        string                               `json:"ehbp_upstream_url,omitempty"`
+	DisableAnthropicNative bool                                 `json:"disable_anthropic_native,omitempty"`
 }
 
 type routerSnapshotDoc struct {
@@ -408,6 +409,7 @@ func BuildRouterSnapshot(reg *Registry, topologyRaw []byte, opts snapshotOptions
 		c.ImageTokenBound = r.ImageTokenBound
 		c.EHBPEnabled = r.EHBPEnabled
 		c.EHBPUpstreamURL = r.EHBPUpstreamURL
+		c.DisableAnthropicNative = r.DisableAnthropicNative
 		models = append(models, c)
 	}
 

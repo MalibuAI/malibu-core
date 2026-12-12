@@ -499,6 +499,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		demand.resetForFallbackAttempt()
+		sw.resetForFallbackAttempt()
 	}
 }
 
@@ -4860,6 +4861,13 @@ type transformedDedupeCapture interface {
 
 type cleanSSEErrorDedupeTransformer interface {
 	dedupeCleanSSEError(code string) bool
+}
+
+// resetForFallbackAttempt clears flags a discarded, proven-uncharged `models`
+// attempt may have set, so they never decide the next attempt's dedupe fate.
+func (sw *statusWriter) resetForFallbackAttempt() {
+	sw.poisoned = false
+	sw.billedReply = false
 }
 
 // armDedupeCapture starts recording the buyer-visible body, up to limit bytes.

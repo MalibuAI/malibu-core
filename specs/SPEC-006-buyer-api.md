@@ -2259,7 +2259,9 @@ NOT establish image qualification.
    attempting the next candidate. The gateway falls back only when the failed
    attempt is proven uncharged: it never reserved coordinator-lane quota, and
    any routed hold it opened was confirmed closed at zero tokens without
-   `use_bound`. A charged, bound, or unconfirmed close, a coordinator-lane
+   `use_bound`. A routed admit that fails without a definite 4xx refusal (a
+   transport error, an unreadable reply, or a coordinator 5xx) may have created
+   a hold and ends the request. A charged, bound, or unconfirmed close, a coordinator-lane
    attempt, `X-Should-Retry: false`, `settlement_failed`, an expired request
    deadline, or a buyer disconnect ends the request with that attempt's
    response. Fallback attempts run under derived request ids

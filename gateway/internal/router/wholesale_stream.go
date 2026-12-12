@@ -97,10 +97,10 @@ func unwrapStatusWriter(w http.ResponseWriter) (*statusWriter, bool) {
 		w = wrap.w
 	}
 	// Dedupe and billed-reply flags of a `models` attempt belong to the
-	// request's statusWriter. An attempt that is later discarded for fallback
-	// was proven uncharged, so a flag it sets (poison) only makes the final
-	// response more conservative. Capture bytes reach sw only via writes,
-	// which a buffered attempt never forwards.
+	// request's statusWriter. Flags set by an attempt that is then discarded
+	// for fallback are cleared before the next attempt
+	// (statusWriter.resetForFallbackAttempt). Capture bytes reach sw only via
+	// writes, which a buffered attempt never forwards.
 	if attempt, ok := w.(*fallbackAttemptWriter); ok {
 		w = attempt.dst
 	}

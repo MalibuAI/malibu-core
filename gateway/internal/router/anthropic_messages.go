@@ -3030,6 +3030,9 @@ func extractAnthropicNativeHints(systemRaw json.RawMessage, tools []map[string]a
 				}
 				text, _ := b["text"].(string)
 				cc := cloneCacheControlMap(b["cache_control"])
+				if text == "" {
+					cc = nil
+				}
 				if cc != nil {
 					sysHasCC = true
 				}

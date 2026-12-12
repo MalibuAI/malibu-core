@@ -513,6 +513,11 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 		demand.resetForFallbackAttempt()
 		sw.resetForFallbackAttempt()
+		// Each candidate decides afresh whether structured thinking may be
+		// surfaced; only a routed Claude leg turns it back on.
+		if adapter := anthropicMessagesAdapterFromContext(r.Context()); adapter != nil {
+			adapter.structuredThinkingAllowed = false
+		}
 	}
 }
 

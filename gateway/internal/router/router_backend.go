@@ -3112,10 +3112,12 @@ func (s *Server) dispatchRoutedChat(
 			writeError(w, http.StatusBadGateway, "api_error", "routed_backend_unavailable", "Routed backend response invalid")
 			return true
 		}
-		if adapter := anthropicMessagesAdapterFromContext(r.Context()); adapter != nil {
-			adapter.structuredThinkingAllowed = keepThinkingFor(servedUpstreamID)
-		}
 		cleanBytes, pTok, cachedTok, visualTok, cTok, hasUsage, hasContent, err := normalizeRoutedCompletionJSONDetailed(respBytes, chat.Model, gatewayRespID, keepThinkingFor(servedUpstreamID))
+		if err == nil {
+			if adapter := anthropicMessagesAdapterFromContext(r.Context()); adapter != nil {
+				adapter.structuredThinkingAllowed = keepThinkingFor(servedUpstreamID)
+			}
+		}
 		if err != nil {
 			recordTargetOutcome(routedUpstreamTarget{baseURL: endpoint}, false, http.StatusBadGateway, 0, time.Since(attemptWallStart), true)
 			if errors.Is(err, errRoutedUpstreamErrorPayload) {

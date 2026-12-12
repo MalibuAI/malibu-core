@@ -1171,6 +1171,7 @@ type routedPreTokenProbeResult struct {
 	firstChunk       []byte
 	promptTok        int64
 	cachedPromptTok  int64
+	cacheCreationTok int64
 	visualTok        int64
 	compTok          int64
 	sawUsage         bool
@@ -1280,7 +1281,7 @@ func probeRoutedSSEPreToken(
 			res.scanner = nil
 			return false, errRoutedPreTokenEOF
 		}
-		meta, parseErr := normalizeRoutedSSEChunkDetailed([]byte(payload), canonicalModel, gatewayRespID)
+		meta, parseErr := normalizeRoutedSSEChunkDetailed([]byte(payload), canonicalModel, gatewayRespID, anthropicSingleChoice)
 		if parseErr != nil {
 			return false, parseErr
 		}
@@ -1310,6 +1311,12 @@ func probeRoutedSSEPreToken(
 			}
 			if res.cachedPromptTok > res.promptTok {
 				res.cachedPromptTok = res.promptTok
+			}
+			if meta.cacheCreationTok > res.cacheCreationTok {
+				res.cacheCreationTok = meta.cacheCreationTok
+			}
+			if res.cacheCreationTok > res.promptTok-res.cachedPromptTok {
+				res.cacheCreationTok = res.promptTok - res.cachedPromptTok
 			}
 			if meta.visualTok > res.visualTok {
 				res.visualTok = meta.visualTok
@@ -1480,8 +1487,12 @@ func (s *Server) tryHedgedStreamPair(
 		start := time.Now()
 		bodyBytes := primaryBody
 		if target.upstreamID != primaryUpstreamID {
+			var nativeHints *anthropicNativeHints
+			if adapter := anthropicMessagesAdapterFromContext(r.Context()); adapter != nil {
+				nativeHints = adapter.nativeHints
+			}
 			attemptCacheKey := s.routerBackend.cacheKeyFor(cacheScope, target.upstreamID, now)
-			rebuilt, err := buildRoutedRequestPayload(rawBody, chat, modelCfg, target.upstreamID, effectiveMaxTokens, attemptCacheKey)
+			rebuilt, err := buildRoutedRequestPayloadWithHints(rawBody, chat, modelCfg, target.upstreamID, effectiveMaxTokens, attemptCacheKey, nativeHints)
 			if err != nil {
 				out.reqErr = err
 				return out

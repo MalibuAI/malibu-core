@@ -150,7 +150,11 @@ func TestStreamingKeepalivesReachEveryBuyerOnAllSurfaces(t *testing.T) {
 			if code := resp.Result().StatusCode; code != http.StatusOK {
 				t.Fatalf("status=%d body=%s", code, body)
 			}
-			if !strings.Contains(body, "\n\n: keepalive\n\n") && !strings.HasPrefix(body, ": keepalive\n\n") {
+			if surface == "messages" {
+				if !strings.Contains(body, "event: ping\ndata: {\"type\":\"ping\"}\n\n") {
+					t.Fatalf("no standalone Anthropic ping event:\n%s", body)
+				}
+			} else if !strings.Contains(body, "\n\n: keepalive\n\n") && !strings.HasPrefix(body, ": keepalive\n\n") {
 				t.Fatalf("no standalone keepalive comment:\n%s", body)
 			}
 			// Comments sit between whole events; every data line still parses.

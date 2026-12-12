@@ -388,7 +388,12 @@ SELECT DISTINCT c.model FROM `+src.charges+` c
 // (no_provider_available) can spill over to the routed lane under the same
 // request id; the inspector shows that request once, as its routed row, and
 // only when the walk lists that row.
-func SpilledRequestIDs(ctx context.Context, db ActivityQueryer, accountID string, ids []string, ceiling int64, since time.Time) (map[string]bool, error) {
+//
+// models, when non-nil, are the routed spellings a model filter matches: a
+// spilled attempt is then hidden only when its routed row has one of them,
+// so a filter never drops the request from both lanes for a spelling that
+// differs between them.
+func SpilledRequestIDs(ctx context.Context, db ActivityQueryer, accountID string, ids []string, ceiling int64, since time.Time, models []string) (map[string]bool, error) {
 	out := map[string]bool{}
 	if len(ids) == 0 || ceiling <= 1 {
 		return out, nil
@@ -407,7 +412,7 @@ func SpilledRequestIDs(ctx context.Context, db ActivityQueryer, accountID string
 	// One point lookup per id on the UNIQUE request_id (an IN list may
 	// plan as a scan); account, ceiling and window are checked on each row
 	// found, so another account's line item never matches.
-	point := `SELECT c.request_id, c.account_id, c.charge_id, h.created_at FROM routed_billing_charges c
+	point := `SELECT c.request_id, c.account_id, c.charge_id, h.created_at, c.model FROM routed_billing_charges c
   JOIN routed_holds h ON h.hold_id = c.hold_id WHERE c.request_id = ?`
 	rows, err := db.QueryContext(ctx, point+strings.Repeat("\nUNION ALL "+point, len(ids)-1), args...)
 	if err != nil {
@@ -415,13 +420,20 @@ func SpilledRequestIDs(ctx context.Context, db ActivityQueryer, accountID string
 	}
 	defer rows.Close()
 	from := sinceText(since)
+	var match map[string]bool
+	if models != nil {
+		match = make(map[string]bool, len(models))
+		for _, m := range models {
+			match[m] = true
+		}
+	}
 	for rows.Next() {
-		var id, account, created string
+		var id, account, created, model string
 		var charge int64
-		if err := rows.Scan(&id, &account, &charge, &created); err != nil {
+		if err := rows.Scan(&id, &account, &charge, &created, &model); err != nil {
 			return nil, err
 		}
-		if account == accountID && charge < ceiling && created >= from {
+		if account == accountID && charge < ceiling && created >= from && (match == nil || match[model]) {
 			out[id] = true
 		}
 	}

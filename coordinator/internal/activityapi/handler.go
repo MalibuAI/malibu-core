@@ -458,7 +458,14 @@ func (h *Handler) read(ctx context.Context, account requestlog.AuthenticatedAcco
 	}
 	var lanes [laneCount]lane
 	var err error
-	if lanes[laneFleet], err = h.fleetLane(ctx, db, account, q, c, fleetModels, model != ""); err != nil {
+	var spillModels []string
+	if model != "" {
+		spillModels = sourceModels
+		if spillModels == nil {
+			spillModels = []string{}
+		}
+	}
+	if lanes[laneFleet], err = h.fleetLane(ctx, db, account, q, c, fleetModels, model != "", spillModels); err != nil {
 		return Page{}, err
 	}
 	sq := billing.ActivitySourceQuery{Since: q.Since, Limit: q.Limit, KeyID: q.KeyID, Status: string(q.Status)}
@@ -543,7 +550,7 @@ merge:
 // fleetLane reads the fleet lane below the cursor's position: rows until it
 // holds a page of visible ones (hidden spillover attempts do not count), the
 // lane ends, or fleetFetchRounds reads were made.
-func (h *Handler) fleetLane(ctx context.Context, db requestlog.ActivityQueryer, account requestlog.AuthenticatedAccount, q requestlog.ActivityQuery, c cursor, models []string, filtered bool) (lane, error) {
+func (h *Handler) fleetLane(ctx context.Context, db requestlog.ActivityQueryer, account requestlog.AuthenticatedAccount, q requestlog.ActivityQuery, c cursor, models []string, filtered bool, spillModels []string) (lane, error) {
 	pos := c.pos[laneFleet]
 	if pos == laneDone {
 		return lane{}, nil
@@ -571,7 +578,7 @@ func (h *Handler) fleetLane(ctx context.Context, db requestlog.ActivityQueryer, 
 		if err != nil {
 			return lane{}, err
 		}
-		spilled, err := billing.SpilledRequestIDs(ctx, db, account.ID(), ids, c.routedCeil, q.Since)
+		spilled, err := billing.SpilledRequestIDs(ctx, db, account.ID(), ids, c.routedCeil, q.Since, spillModels)
 		if err != nil {
 			return lane{}, err
 		}

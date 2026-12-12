@@ -187,7 +187,7 @@ func TestActivitySourceReadsUseIndexes(t *testing.T) {
 		if _, err := ActivitySourceModels(ctx, rec, "acct", q.Since, 10); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := SpilledRequestIDs(ctx, rec, "acct", []string{"r0", "r1"}, 1<<40, q.Since); err != nil {
+		if _, err := SpilledRequestIDs(ctx, rec, "acct", []string{"r0", "r1"}, 1<<40, q.Since, nil); err != nil {
 			t.Fatal(err)
 		}
 		if _, _, err := ActivitySourceCeilings(ctx, rec); err != nil {
@@ -232,11 +232,18 @@ func TestSpilledRequestIDsBounds(t *testing.T) {
 	if err != nil || routed != 5 {
 		t.Fatalf("ceiling = %d %v", routed, err)
 	}
-	got, err := SpilledRequestIDs(ctx, db, "acct", []string{"in", "foreign", "old", "late", "missing"}, 4, sourceTestNow.Add(-time.Hour))
+	got, err := SpilledRequestIDs(ctx, db, "acct", []string{"in", "foreign", "old", "late", "missing"}, 4, sourceTestNow.Add(-time.Hour), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(got) != 1 || !got["in"] {
 		t.Fatalf("spilled = %v, want only in", got)
+	}
+	// Under a model filter, only a routed row of a matching spelling hides.
+	for models, want := range map[string]int{"kimi-k3": 1, "other-model": 0} {
+		got, err := SpilledRequestIDs(ctx, db, "acct", []string{"in"}, 4, sourceTestNow.Add(-time.Hour), []string{models})
+		if err != nil || len(got) != want {
+			t.Fatalf("models %s: spilled = %v %v", models, got, err)
+		}
 	}
 }

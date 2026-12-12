@@ -1457,14 +1457,21 @@ func (s *Store) CreateAPIKey(ctx context.Context, key storage.APIKey) error {
 	if key.CreatedAt.IsZero() {
 		key.CreatedAt = time.Now().UTC()
 	}
-	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO api_keys(key_id, account_id, key_hash, key_hash_prefix, status, created_at)
-		VALUES(?, ?, ?, ?, ?, ?)`,
-		key.KeyID, key.AccountID, key.KeyHash, key.KeyHashPrefix, nonEmpty(key.Status, "active"), encodeTime(key.CreatedAt))
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
-	return insertNewKeyAllowedModels(ctx, s.db, key.KeyID, key.CreatedAt)
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO api_keys(key_id, account_id, key_hash, key_hash_prefix, status, created_at)
+		VALUES(?, ?, ?, ?, ?, ?)`,
+		key.KeyID, key.AccountID, key.KeyHash, key.KeyHashPrefix, nonEmpty(key.Status, "active"), encodeTime(key.CreatedAt)); err != nil {
+		return err
+	}
+	if err := insertNewKeyAllowedModels(ctx, tx, key.KeyID, key.CreatedAt); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // insertNewKeyAllowedModels records a new key's allowlist mirror as synced and

@@ -1,6 +1,8 @@
 # SPEC-002 — Phase 4 Coordinator: Mac Provider Request Router
 
-**Version:** 1.6.48 (2026-12-11, unapplied sampling controls are rejected before dispatch)
+**Version:** 1.6.49 (2026-12-12, request inspector read index)
+
+**Change log v1.6.49 (2026-12-12, Related: MalibuAI/malibu-core#156):** The `request_log` migration-key registry gains a third key, `account_id_order` (column `account_id`, index `idx_request_log_account_id ON request_log(account_id, id DESC) WHERE account_id IS NOT NULL`), the read index of the SPEC-006 §5.5.2 request inspector. It is a read key, not a composite reconciliation key: reconciliation tooling still depends only on `external_request_id` and `account_external_request_id`. Because it is in the registry, `coordinator migrate-indexes` builds it, `migrate-indexes --check` reports it in `keys` with the same per-key states, and it counts in the aggregate `migration_state`: a deployment that has built the two reconciliation indexes but not this one reports `unindexed` until `migrate-indexes` runs, so a deploy that runs `migrate-indexes` whenever `--check` is not `indexed` builds it once. Like the other indexes it is never built from the daemon start-up path. `CREATE INDEX` holds the database writer lock for the whole build, and the daemon's writes wait at most its busy timeout (5 s): on a deployment whose `request_log` takes longer to index, prepaid admissions, `request_log` inserts and hold charges fail while it builds. Operators MUST therefore make the first build of this index on the full-restart path, under a brief buyer hold, or by running `coordinator migrate-indexes` by hand in a quiet window before the deploy, never under live zero-downtime traffic. Until it is built the deploy does not report the indexes healthy, and the inspector stays correct, only slower.
 
 **Change log v1.6.48 (2026-12-11):** The request table adds `logit_bias`, `top_logprobs` and `min_p`. The coordinator validates their shape before routing and routes a non-neutral value only to providers whose `probed_capabilities` include the field; when a provider serves the model but none qualifies it returns HTTP 400 `unsupported_sampling_parameter` with `param`. It accepts the same code as provider relay-blind rejection evidence, surfaced as non-retryable HTTP 400 (SPEC-006 v0.9.106 §5.4, SPEC-041).
 
@@ -793,7 +795,11 @@ ready/free report. Degraded, draining, and unavailable remain ineligible.
   v1.5.0 added separate composite keys at different times
   (`idx_request_log_external_request_id` and
   `idx_request_log_account_external_request_id` respectively) and
-  may be at different states on the same deployment.
+  may be at different states on the same deployment. The registry
+  also holds one read key, `account_id_order`
+  (`idx_request_log_account_id`, v1.6.49), the read index of the
+  SPEC-006 §5.5.2 request inspector. It follows the same states and
+  counts in the aggregate, but no reconciliation join depends on it.
 - **Canonical state vocabulary.** The strings `"legacy"`,
   `"unindexed"`, `"indexed"` are normative. Reconciliation
   harnesses, dashboards, and operator tooling MUST emit these
@@ -2414,11 +2420,14 @@ CREATE INDEX idx_request_log_external_request_id ON request_log(external_request
     WHERE external_request_id IS NOT NULL;
 CREATE INDEX idx_request_log_account_external_request_id ON request_log(account_id, external_request_id)
     WHERE account_id IS NOT NULL AND external_request_id IS NOT NULL;
+-- v1.6.49 (SPEC-006 §5.5.2 request inspector read key `account_id_order`):
+CREATE INDEX idx_request_log_account_id ON request_log(account_id, id DESC)
+    WHERE account_id IS NOT NULL;
 ```
 
 The `idx_request_log_ts_utc` index supports SPEC-005 v0.3 reconciliation scans (24h startup, 7d nightly, ad-hoc admin ranges) at 10K-provider scale. The composite `(request_id, id)` index supports the SPEC-005 § 8.2 attempt-ordinal fallback and SPEC-004 multi-attempt log queries. The partial-NULL `external_request_id` and `(account_id, external_request_id)` indexes support closing-the-books reconciliation joins to gateway `usage_events` and `audit_events` (whether run as out-of-process harnesses or via a future coordinator-hosted reconciliation endpoint).
 
-Migration: existing deployments MUST apply `ALTER TABLE request_log ADD COLUMN error_code TEXT NULL`, `ALTER TABLE request_log ADD COLUMN external_request_id TEXT NULL` (v1.4.2 R-2), `ALTER TABLE request_log ADD COLUMN account_id TEXT NULL` (v1.5.0), `ALTER TABLE request_log ADD COLUMN attempt_n INTEGER NULL` (v1.5.2), `ALTER TABLE request_log ADD COLUMN queue_wait_ms REAL NOT NULL DEFAULT 0` (v1.5.3), `ALTER TABLE request_log ADD COLUMN ttft_ms REAL NULL` (v1.5.6), and `ALTER TABLE request_log ADD COLUMN decode_ms REAL NULL` (v1.5.6), and create the four indexes above. The two partial-NULL reconciliation indexes are built via `coordinator migrate-indexes`, NOT from daemon startup. The `attempt_n`, `ttft_ms`, and `decode_ms` columns require no index (they are per-row attributes, not join keys); the operator backfill subcommand `coordinator backfill-attempt-n` populates legacy NULL `attempt_n` rows once per deployment. Legacy `ttft_ms` / `decode_ms` rows remain NULL.
+Migration: existing deployments MUST apply `ALTER TABLE request_log ADD COLUMN error_code TEXT NULL`, `ALTER TABLE request_log ADD COLUMN external_request_id TEXT NULL` (v1.4.2 R-2), `ALTER TABLE request_log ADD COLUMN account_id TEXT NULL` (v1.5.0), `ALTER TABLE request_log ADD COLUMN attempt_n INTEGER NULL` (v1.5.2), `ALTER TABLE request_log ADD COLUMN queue_wait_ms REAL NOT NULL DEFAULT 0` (v1.5.3), `ALTER TABLE request_log ADD COLUMN ttft_ms REAL NULL` (v1.5.6), and `ALTER TABLE request_log ADD COLUMN decode_ms REAL NULL` (v1.5.6), and create the five indexes above. The two partial-NULL reconciliation indexes and the v1.6.49 read index are built via `coordinator migrate-indexes`, NOT from daemon startup. The `attempt_n`, `ttft_ms`, and `decode_ms` columns require no index (they are per-row attributes, not join keys); the operator backfill subcommand `coordinator backfill-attempt-n` populates legacy NULL `attempt_n` rows once per deployment. Legacy `ttft_ms` / `decode_ms` rows remain NULL.
 
 **Per-key migration-state machine (v1.5.1).** Because ALTER TABLE migrations run at daemon startup but the partial-NULL composite indexes are built only by the operator subcommand `coordinator migrate-indexes`, each composite reconciliation key on `request_log` has its OWN three-state migration:
 

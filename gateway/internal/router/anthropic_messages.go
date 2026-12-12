@@ -3105,10 +3105,13 @@ func extractAnthropicNativeHints(systemRaw json.RawMessage, tools []map[string]a
 
 		// User message may expand into multiple chat messages (user + tool messages).
 		var pendingTextBlocks []map[string]any
+		pendingHasText := false
 		pendingHasCC := false
 		pendingHasMedia := false
 		flushPendingUser := func() {
-			if len(pendingTextBlocks) == 0 && !pendingHasMedia {
+			if !pendingHasText && !pendingHasMedia {
+				pendingTextBlocks = nil
+				pendingHasCC = false
 				return
 			}
 			if pendingHasCC && !pendingHasMedia && len(pendingTextBlocks) > 0 {
@@ -3120,6 +3123,7 @@ func extractAnthropicNativeHints(systemRaw json.RawMessage, tools []map[string]a
 			}
 			chatIdx++
 			pendingTextBlocks = nil
+			pendingHasText = false
 			pendingHasCC = false
 			pendingHasMedia = false
 		}
@@ -3129,10 +3133,13 @@ func extractAnthropicNativeHints(systemRaw json.RawMessage, tools []map[string]a
 			case "text":
 				s, _ := b["text"].(string)
 				cc := cloneCacheControlMap(b["cache_control"])
+				if s != "" {
+					pendingHasText = true
+				}
 				if cc != nil {
 					pendingHasCC = true
 				}
-				if s != "" {
+				if s != "" || cc != nil {
 					entry := map[string]any{"type": "text", "text": s}
 					if cc != nil {
 						entry["cache_control"] = cc
@@ -3189,12 +3196,19 @@ func applyAnthropicNativeHints(out map[string]any, hints *anthropicNativeHints) 
 		}
 	}
 	if len(hints.toolCacheControls) > 0 {
-		if tools, ok := out["tools"].([]any); ok {
+		switch tools := out["tools"].(type) {
+		case []any:
 			for idx, cc := range hints.toolCacheControls {
 				if idx >= 0 && idx < len(tools) {
 					if tm, ok := tools[idx].(map[string]any); ok {
 						tm["cache_control"] = cc
 					}
+				}
+			}
+		case []map[string]any:
+			for idx, cc := range hints.toolCacheControls {
+				if idx >= 0 && idx < len(tools) && tools[idx] != nil {
+					tools[idx]["cache_control"] = cc
 				}
 			}
 		}

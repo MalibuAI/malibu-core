@@ -72,6 +72,7 @@ CREATE TABLE IF NOT EXISTS routed_billing_charges (
 );
 CREATE INDEX IF NOT EXISTS idx_routed_charges_account ON routed_billing_charges(account_id, funding, day);
 CREATE INDEX IF NOT EXISTS idx_routed_charges_charged_at ON routed_billing_charges(charged_at);
+CREATE INDEX IF NOT EXISTS idx_routed_charges_account_id ON routed_billing_charges(account_id, charge_id);
 CREATE TRIGGER IF NOT EXISTS routed_billing_charges_no_update
 BEFORE UPDATE ON routed_billing_charges BEGIN SELECT RAISE(ABORT, 'routed_billing_charges is append-only'); END;
 CREATE TRIGGER IF NOT EXISTS routed_billing_charges_no_delete
@@ -300,6 +301,7 @@ DROP TABLE routed_billing_charges;
 ALTER TABLE routed_billing_charges_new RENAME TO routed_billing_charges;
 CREATE INDEX IF NOT EXISTS idx_routed_charges_account ON routed_billing_charges(account_id, funding, day);
 CREATE INDEX IF NOT EXISTS idx_routed_charges_charged_at ON routed_billing_charges(charged_at);
+CREATE INDEX IF NOT EXISTS idx_routed_charges_account_id ON routed_billing_charges(account_id, charge_id);
 CREATE TRIGGER IF NOT EXISTS routed_billing_charges_no_update
 BEFORE UPDATE ON routed_billing_charges BEGIN SELECT RAISE(ABORT, 'routed_billing_charges is append-only'); END;
 CREATE TRIGGER IF NOT EXISTS routed_billing_charges_no_delete

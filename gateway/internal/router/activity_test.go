@@ -94,14 +94,14 @@ func getActivity(h http.Handler, key, query string) *httptest.ResponseRecorder {
 func TestActivityGatewayScopesReadToCallerAccount(t *testing.T) {
 	h, coord, ownerKey, owner, _, agent := newActivityHarness(t)
 	coord.page = `{"data":[
-	  {"request_id":"r1","created_at":"2026-05-28T23:00:00Z","model":"anthropic/claude-opus-5.5","key_id":"` + owner.KeyID + `",
+	  {"request_id":"r1","created_at":"2026-05-28T23:00:00Z","kind":"text","model":"anthropic/claude-opus-5.5","key_id":"` + owner.KeyID + `",
 	   "ttft_ms":120,"total_latency_ms":900,"decode_tok_per_s":55.5,"prompt_tokens":1000,"cached_prompt_tokens":400,"completion_tokens":100,
 	   "cost_usd_micros":840,"cache_savings_usd_micros":360,"status":"ok","http_status":200,"failure_reason":null,
 	   "provider_id":"supplier-x","error":"raw upstream text","buyer_ip":"203.0.113.9","prompt":"top secret"},
-	  {"request_id":"r2","created_at":"2026-05-28T22:00:00Z","model":"pool/p1/qwen","key_id":"key-of-another-account",
+	  {"request_id":"r2","created_at":"2026-05-28T22:00:00Z","kind":"text","model":"pool/p1/qwen","key_id":"key-of-another-account",
 	   "ttft_ms":null,"total_latency_ms":10,"decode_tok_per_s":null,"prompt_tokens":null,"cached_prompt_tokens":null,"completion_tokens":null,
 	   "cost_usd_micros":null,"cache_savings_usd_micros":null,"status":"error","http_status":502,"failure_reason":"Supplier X: meltdown!"},
-	  {"request_id":"r3","created_at":"2026-05-28T21:00:00Z","model":"glm-unknown","key_id":"` + agent.KeyID + `",
+	  {"request_id":"r3","created_at":"2026-05-28T21:00:00Z","kind":"text","model":"glm-unknown","key_id":"` + agent.KeyID + `",
 	   "total_latency_ms":5,"status":"error","http_status":503,"failure_reason":"no_provider_available"}
 	],"next_cursor":"YTF8Y3Vyc29y"}`
 
@@ -143,7 +143,7 @@ func TestActivityGatewayScopesReadToCallerAccount(t *testing.T) {
 	if out.Object != "list" || out.Window != "24h" || !out.HasMore || out.NextCursor == nil || *out.NextCursor != "YTF8Y3Vyc29y" || len(out.Data) != 3 {
 		t.Fatalf("envelope = %+v", out)
 	}
-	wantKeys := "cache_savings_usd_micros,cached_prompt_tokens,completion_tokens,cost_usd_micros,created_at,decode_tok_per_s,failure_reason,http_status,key_id,key_prefix,model,prompt_tokens,request_id,status,total_latency_ms,ttft_ms"
+	wantKeys := "cache_savings_usd_micros,cached_prompt_tokens,completion_tokens,cost_usd_micros,created_at,decode_tok_per_s,failure_reason,http_status,key_id,key_prefix,kind,model,prompt_tokens,request_id,status,total_latency_ms,ttft_ms"
 	for _, row := range out.Data {
 		keys := make([]string, 0, len(row))
 		for k := range row {
@@ -247,7 +247,7 @@ func TestActivityGatewayBudgetedKeySeesOnlyItsOwnRequests(t *testing.T) {
 		t.Fatalf("owner read: %d %s", rec.Code, rec.Body)
 	}
 	// A coordinator row of another key never reaches a budget-locked key.
-	coord.page = `{"data":[{"request_id":"r9","created_at":"2026-05-28T23:00:00Z","model":"m","key_id":"` + owner.KeyID + `",
+	coord.page = `{"data":[{"request_id":"r9","created_at":"2026-05-28T23:00:00Z","kind":"text","model":"m","key_id":"` + owner.KeyID + `",
 	  "total_latency_ms":1,"status":"ok","http_status":200}],"next_cursor":null}`
 	if rec := getActivity(h, agentKey, ""); rec.Code != http.StatusServiceUnavailable || strings.Contains(rec.Body.String(), "r9") {
 		t.Fatalf("foreign-key row passed to a budget-locked key: %d %s", rec.Code, rec.Body)
@@ -288,27 +288,45 @@ func TestValidActivityRow(t *testing.T) {
 	i := func(v int64) *int64 { return &v }
 	f := func(v float64) *float64 { return &v }
 	k := func(v string) *string { return &v }
+	n := func(v int) *int { return &v }
 	good := activityUpstreamRequest{RequestID: "req_1", CreatedAt: "2026-12-12T11:00:00Z", Model: k("malibu/glm-5.3-flash"), KeyID: k("key-1"),
 		TTFTMs: i(10), TotalLatencyMs: 20, DecodeTokPerS: f(55), PromptTokens: i(1), CachedPromptTokens: i(0), CompletionTokens: i(1),
-		CostUSDMicros: i(5), CacheSavingsUSDMicros: i(0), Status: "ok", HTTPStatus: 200}
+		CostUSDMicros: i(5), CacheSavingsUSDMicros: i(0), Status: "ok", HTTPStatus: n(200), Kind: "text"}
 	if !validActivityRow(good, "") || !validActivityRow(good, "key-1") {
 		t.Fatal("good row refused")
 	}
 	for name, mut := range map[string]func(*activityUpstreamRequest){
-		"bad request id": func(r *activityUpstreamRequest) { r.RequestID = "a b" },
-		"bad created_at": func(r *activityUpstreamRequest) { r.CreatedAt = "yesterday" },
-		"bad status":     func(r *activityUpstreamRequest) { r.Status = "weird" },
-		"http 999":       func(r *activityUpstreamRequest) { r.HTTPStatus = 999 },
-		"negative cost":  func(r *activityUpstreamRequest) { r.CostUSDMicros = i(-1) },
-		"negative ttft":  func(r *activityUpstreamRequest) { r.TTFTMs = i(-1) },
-		"negative total": func(r *activityUpstreamRequest) { r.TotalLatencyMs = -1 },
-		"bad rate":       func(r *activityUpstreamRequest) { r.DecodeTokPerS = f(-3) },
-		"other key":      func(r *activityUpstreamRequest) { r.KeyID = k("key-2") },
+		"bad request id":  func(r *activityUpstreamRequest) { r.RequestID = "a b" },
+		"bad created_at":  func(r *activityUpstreamRequest) { r.CreatedAt = "yesterday" },
+		"bad status":      func(r *activityUpstreamRequest) { r.Status = "weird" },
+		"http 999":        func(r *activityUpstreamRequest) { r.HTTPStatus = n(999) },
+		"http 0":          func(r *activityUpstreamRequest) { r.HTTPStatus = n(0) },
+		"no kind or http": func(r *activityUpstreamRequest) { r.Kind, r.HTTPStatus = "", nil },
+		"bad kind":        func(r *activityUpstreamRequest) { r.Kind = "audio" },
+		"negative cost":   func(r *activityUpstreamRequest) { r.CostUSDMicros = i(-1) },
+		"negative ttft":   func(r *activityUpstreamRequest) { r.TTFTMs = i(-1) },
+		"negative total":  func(r *activityUpstreamRequest) { r.TotalLatencyMs = -1 },
+		"bad rate":        func(r *activityUpstreamRequest) { r.DecodeTokPerS = f(-3) },
+		"other key":       func(r *activityUpstreamRequest) { r.KeyID = k("key-2") },
 	} {
 		row := good
 		mut(&row)
 		if validActivityRow(row, "key-1") {
 			t.Errorf("%s accepted", name)
+		}
+	}
+	// A row from a coordinator that predates kind is a fleet text row.
+	legacy := good
+	legacy.Kind = ""
+	if !validActivityRow(legacy, "key-1") || activityRowKind(legacy.Kind) != "text" {
+		t.Error("pre-kind fleet row refused")
+	}
+	// A routed or media row records no HTTP status.
+	for _, kind := range []string{"text", "image", "video"} {
+		row := good
+		row.HTTPStatus, row.Kind = nil, kind
+		if !validActivityRow(row, "key-1") {
+			t.Errorf("%s row without http_status refused", kind)
 		}
 	}
 	// A blank or unusual model never fails the page; it is shown as null.
@@ -323,7 +341,7 @@ func TestValidActivityRow(t *testing.T) {
 
 func TestActivityGatewayBlankModelRowAndRefusedCursor(t *testing.T) {
 	h, coord, ownerKey, _, _, _ := newActivityHarness(t)
-	coord.page = `{"data":[{"request_id":"r1","created_at":"2026-05-28T23:00:00Z","model":null,"key_id":null,
+	coord.page = `{"data":[{"request_id":"r1","created_at":"2026-05-28T23:00:00Z","kind":"text","model":null,"key_id":null,
 	  "total_latency_ms":1,"status":"error","http_status":404,"failure_reason":"model_not_found"}],"next_cursor":null}`
 	rec := getActivity(h, ownerKey, "")
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"model":null`) {
@@ -406,5 +424,35 @@ func TestActivityGatewayReportsCoordinatorWindowStart(t *testing.T) {
 		if got := windowStart(`{"window_start":"` + bad + `","data":[],"next_cursor":null}`); got != asked {
 			t.Fatalf("window_start %q from %q, want %q", got, bad, asked)
 		}
+	}
+}
+
+// Routed (router-backend, TEE) and media rows (malibu-core#169) carry their
+// kind and no HTTP status.
+func TestActivityGatewayRoutedAndMediaRows(t *testing.T) {
+	h, coord, ownerKey, owner, _, _ := newActivityHarness(t)
+	coord.page = `{"data":[
+	  {"request_id":"video_1","created_at":"2026-05-28T23:00:00Z","kind":"video","model":"video-model-1","key_id":"` + owner.KeyID + `",
+	   "total_latency_ms":20000,"cost_usd_micros":0,"status":"error","http_status":null,"failure_reason":"request_canceled"},
+	  {"request_id":"req-routed","created_at":"2026-05-28T22:00:00Z","kind":"text","model":"kimi-k3","key_id":null,
+	   "total_latency_ms":1500,"prompt_tokens":2000,"cached_prompt_tokens":1000,"completion_tokens":500,
+	   "cost_usd_micros":2750,"cache_savings_usd_micros":750,"status":"ok","http_status":null,"failure_reason":null}
+	],"next_cursor":null}`
+	rec := getActivity(h, ownerKey, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d %s", rec.Code, rec.Body)
+	}
+	var body struct {
+		Data []map[string]any `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil || len(body.Data) != 2 {
+		t.Fatalf("body %s (%v)", rec.Body, err)
+	}
+	video, routed := body.Data[0], body.Data[1]
+	if video["kind"] != "video" || video["http_status"] != nil || video["failure_reason"] != "request_canceled" || video["key_id"] != owner.KeyID {
+		t.Fatalf("video row = %v", video)
+	}
+	if routed["kind"] != "text" || routed["http_status"] != nil || routed["cache_savings_usd_micros"] != float64(750) || routed["status"] != "ok" {
+		t.Fatalf("routed row = %v", routed)
 	}
 }

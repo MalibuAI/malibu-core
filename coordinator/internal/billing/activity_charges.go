@@ -119,7 +119,8 @@ func activityTables(ctx context.Context, db ActivityQueryer) (map[string]bool, e
 	rows, err := db.QueryContext(ctx, `
 SELECT name FROM sqlite_master WHERE type IN ('table', 'view') AND name IN (
   'prepaid_holds', 'request_log', 'ledger_request_credits', 'spec022_payable_request_credits',
-  'ledger_provider_identity_snapshots', 'ledger_config_snapshots')`)
+  'ledger_provider_identity_snapshots', 'ledger_config_snapshots',
+  'routed_billing_charges', 'routed_holds', 'media_billing_charges', 'media_holds', 'prepaid_request_keys')`)
 	if err != nil {
 		return nil, err
 	}

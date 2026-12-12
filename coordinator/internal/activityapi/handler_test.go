@@ -207,7 +207,7 @@ func TestActivityReturnsMetadataOnly(t *testing.T) {
 		t.Fatalf("page = %+v", page)
 	}
 	wantKeys := []string{"cache_savings_usd_micros", "cached_prompt_tokens", "completion_tokens", "cost_usd_micros", "created_at",
-		"decode_tok_per_s", "failure_reason", "http_status", "key_id", "model", "prompt_tokens", "request_id", "status",
+		"decode_tok_per_s", "failure_reason", "http_status", "key_id", "kind", "model", "prompt_tokens", "request_id", "status",
 		"total_latency_ms", "ttft_ms"}
 	for _, row := range raw {
 		keys := make([]string, 0, len(row))
@@ -232,7 +232,7 @@ func TestActivityReturnsMetadataOnly(t *testing.T) {
 		ok.KeyID == nil || *ok.KeyID != "key-1" || *ok.TTFTMs != 211 || ok.TotalLatencyMs != 1234 ||
 		*ok.PromptTokens != 2000 || *ok.CachedPromptTokens != 1000 || *ok.CompletionTokens != 500 ||
 		ok.CostUSDMicros == nil || *ok.CostUSDMicros != 2750 || ok.CacheSavingsUSDMicros == nil || *ok.CacheSavingsUSDMicros != 750 ||
-		*ok.DecodeTokPerS != 125 || ok.HTTPStatus != 200 {
+		*ok.DecodeTokPerS != 125 || ok.HTTPStatus == nil || *ok.HTTPStatus != 200 || ok.Kind != "text" {
 		t.Fatalf("req-ok = %+v", ok)
 	}
 	known, odd := page.Data[1], page.Data[2]

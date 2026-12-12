@@ -16,12 +16,13 @@ import (
 	"github.com/augstar/macprovider-gateway/internal/storage"
 )
 
-// SPEC-006 §5.5.2 request inspector (malibu-core#156): GET /v1/activity pages
-// through the caller's own requests, newest first, metadata only. The
-// coordinator owns request_log and the billing records, so the gateway reads
-// them through its internal activity route for the caller's validated account
-// and rebuilds every row from an explicit field list; nothing the coordinator
-// sends is proxied as is.
+// SPEC-006 §5.5.2 request inspector (malibu-core#156, #169): GET /v1/activity
+// pages through the caller's own requests, newest first, metadata only:
+// fleet requests, router-backend (including TEE) requests, and image and
+// video jobs. The coordinator owns request_log and the billing records, so
+// the gateway reads them through its internal activity route for the
+// caller's validated account and rebuilds every row from an explicit field
+// list; nothing the coordinator sends is proxied as is.
 //
 // ZDR: no prompt, completion, header, tool-call or raw error text exists on
 // this path, and no provider, pool or supplier identity: failure_reason is a
@@ -70,6 +71,7 @@ var activityWindows = map[string]time.Duration{
 type activityUpstreamRequest struct {
 	RequestID             string   `json:"request_id"`
 	CreatedAt             string   `json:"created_at"`
+	Kind                  string   `json:"kind"`
 	Model                 *string  `json:"model"`
 	KeyID                 *string  `json:"key_id"`
 	TTFTMs                *int64   `json:"ttft_ms"`
@@ -81,8 +83,9 @@ type activityUpstreamRequest struct {
 	CostUSDMicros         *int64   `json:"cost_usd_micros"`
 	CacheSavingsUSDMicros *int64   `json:"cache_savings_usd_micros"`
 	Status                string   `json:"status"`
-	HTTPStatus            int      `json:"http_status"`
-	FailureReason         *string  `json:"failure_reason"`
+	// HTTPStatus is nil for routed and media requests, which record none.
+	HTTPStatus    *int    `json:"http_status"`
+	FailureReason *string `json:"failure_reason"`
 }
 
 type activityUpstreamPage struct {
@@ -349,7 +352,12 @@ func validActivityRow(row activityUpstreamRequest, keyID string) bool {
 	if row.Status != "ok" && row.Status != "error" {
 		return false
 	}
-	if row.HTTPStatus < 100 || row.HTTPStatus > 599 || row.TotalLatencyMs < 0 {
+	switch row.Kind {
+	case "text", "image", "video":
+	default:
+		return false
+	}
+	if (row.HTTPStatus != nil && (*row.HTTPStatus < 100 || *row.HTTPStatus > 599)) || row.TotalLatencyMs < 0 {
 		return false
 	}
 	for _, v := range []*int64{row.TTFTMs, row.PromptTokens, row.CachedPromptTokens, row.CompletionTokens, row.CostUSDMicros, row.CacheSavingsUSDMicros} {
@@ -406,6 +414,7 @@ func activityRowJSON(row activityUpstreamRequest, prefixes map[string]string) ma
 	return map[string]any{
 		"request_id":               row.RequestID,
 		"created_at":               row.CreatedAt,
+		"kind":                     row.Kind,
 		"model":                    activityRowModel(row.Model),
 		"key_id":                   keyID,
 		"key_prefix":               keyPrefix,

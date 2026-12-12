@@ -1,7 +1,9 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.111 (2026-12-12, Anthropic /v1/messages parity & streaming reliability)
+**Version:** 0.9.112 (2026-12-13, Request inspector: routed and media requests)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.33, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.112 (2026-12-13, Related: MalibuAI/malibu-core#169):** `GET /v1/activity` (§5.5.2, `SPEC-006-R034`) lists every buyer request: router-backend requests (including TEE) and image and video jobs join fleet requests, read from their settled routed and media billing line items, under the same sealed cursor, which now holds a position in each of the three lanes and pages them as one deterministic newest-first merge. Rows gain `kind` (`text`, `image`, `video`); `http_status` is `null` for routed and media rows, which record none. A routed or media row's `cost_usd_micros` is its line item's charge when prepaid funded (`null` when allowance funded), `total_latency_ms` runs from admission to settlement, `cache_savings_usd_micros` of a routed row is recomputed with the routed charge formula and the rates frozen on the line item (`null` for media), and `failure_reason` is a registered buyer-visible code. A fleet attempt refused before dispatch that spilled over to the routed lane under the same request id is listed once, as its routed row. The `key_id`, `model`, `status` and `window` filters apply to every lane. New coordinator index `idx_routed_charges_account_id` on `routed_billing_charges(account_id, charge_id)`, created at coordinator start; its first build is made on the full-restart path or under a brief buyer hold. Cursors issued before this version are `400` `invalid_cursor`.
 
 **Change log v0.9.111 (2026-12-12, Related: MalibuAI/malibu-core#155):** Amend §5.4a and SPEC-006-R026 for full Anthropic `/v1/messages` parity and streaming reliability for coding agents (Claude Code) across Claude and non-Claude routed models: (1) `cache_control` markers (`{"type":"ephemeral","ttl"?: "5m"|"1h"}`) on `system`, `tools`, and `messages` blocks are validated; on routed Anthropic Claude upstreams (by upstream model id, per-route opt-out `disable_anthropic_native`) `system`/`messages` breakpoints are preserved behind a per-credential cache-scope block placed first, so cached prefixes are never shared across credentials, while tool-level breakpoints (on every routed surface), `ttl`, and breakpoints on thinking or empty text blocks are not forwarded (cache writes and the scope block bill at the input rate; the scope rotates every 12 hours); they are cleanly stripped without dropping text on OpenAI-compatible upstreams; `usage` surfaces both `cache_creation_input_tokens` and `cache_read_input_tokens` in non-streaming responses and streaming `message_start` / `message_delta` events (with `input_tokens = prompt_tokens - cache_read_input_tokens - cache_creation_input_tokens`); (2) `thinking` (with `signature`) and `redacted_thinking` (`data`) blocks round-trip cleanly across multi-turn tool loops (preserved on routed Claude upstreams via `thinking_blocks` when every block of the message is signed, surfaced only from Claude upstreams, translated to `reasoning_content` without leaking opaque redacted data on OpenAI-compatible upstreams, and surfaced with preserved signatures and block indices in non-streaming and streaming responses); (3) `tool_choice` (`auto`, `any`, `none`, `{"type":"tool","name":...}`) and parallel `tool_use` / `tool_result` (including empty `{}` input and `is_error`) translate losslessly (`tool_choice: {"type":"none"}` does not trigger guaranteed-tool-selection failure handling); (4) `POST /v1/messages/count_tokens` is mounted alongside `/v1/messages` when `features.anthropic_messages_enabled` is true (authenticated, bounded by `limits.request_body_bytes`, zero billing hold/charge, deterministic `{"input_tokens": N}` estimate across `system`, `messages`, `tools`, and `thinking`/`redacted_thinking` blocks); (5) `/v1/messages` streaming keepalives emit valid Anthropic SSE `event: ping` (`data: {"type":"ping"}`) frames on both coordinator and routed streams, mid-stream upstream failures map to valid Anthropic SSE `event: error` frames, and routed streams that abort or terminate with zero reported tokens and zero emitted content blocks refund cleanly (`use_bound: false`).
 
@@ -683,7 +685,9 @@ changing them:
   `Related: #2688`).
 - `SPEC-006-R034` — Request inspector: authenticated, account-scoped,
   keyset-paginated `GET /v1/activity` returning per-request metadata only
-  (§5.5.2, v0.9.110, `Related: MalibuAI/malibu-core#156`).
+  (§5.5.2, v0.9.110, `Related: MalibuAI/malibu-core#156`); fleet, routed
+  (including TEE) and media requests (v0.9.112,
+  `Related: MalibuAI/malibu-core#169`).
 
 `requirement_id_migration` is `complete`. R004–R022 are not promoted from
 this close. Signed journey-result evidence is still required before any of
@@ -3018,11 +3022,19 @@ carrying `"settlement_outcome": "gateway_metered"` and `"settlement_source":
 first, for debugging: what ran, how fast, what it cost and why it failed. It
 is a metadata view.
 
-Scope: fleet requests, the ones the coordinator records in `request_log`.
-Requests the gateway routes to a router backend (including TEE) and image and
-video requests are not listed yet; `GET /v1/usage` still counts them. It MUST NOT return any prompt, completion, request or
+Scope: every buyer request, in three lanes:
+
+- fleet requests, the ones the coordinator records in `request_log`;
+- routed requests, the ones the gateway sends to a router backend
+  (including TEE), from their settled `routed_billing_charges` line items;
+- image and video jobs, from their settled `media_billing_charges` line
+  items.
+
+A routed or media request is listed once it has settled; one still running
+is not listed yet. It MUST NOT return any prompt, completion, request or
 response header, tool call or tool result, buyer IP, provider id,
-provider-assigned id, pool id, supplier or upstream name, or raw error text.
+provider-assigned id, pool id, supplier or upstream name, route host, rate
+card, or raw error text or settle reason.
 
 Authentication:
 
@@ -3038,8 +3050,8 @@ Request query parameters (each at most once):
 
 - `limit`: integer 1 to 100, default 25.
 - `cursor`: the `next_cursor` of a previous page, opaque. It is sealed and
-  bound to the account that received it: it names a position and the walk's
-  window start, grants no access, reveals nothing, and is `400`
+  bound to the account that received it: it names a position in each lane
+  and the walk's window start, grants no access, reveals nothing, and is `400`
   `invalid_cursor` when edited, sent by another account, issued before a
   gateway service token rotation, or when the walk's window start is more
   than 31 days old.
@@ -3070,6 +3082,7 @@ Response shape:
     {
       "request_id": "req_...",
       "created_at": "2026-12-12T11:00:00Z",
+      "kind": "text",
       "model": "glm-5.3-flash",
       "key_id": "key_...",
       "key_prefix": "mp_live_ab12",
@@ -3100,25 +3113,43 @@ Rows:
   when none did: an attempt that did no provider work (an idempotent
   replay's `409`, an admission refusal) never hides one that ran.
   A request is in a window when that shown attempt started in it.
-- Order is the order requests were recorded, newest first. A request is
-  recorded when it ends, so `created_at` (its start) can be slightly out of
-  order between neighbouring rows. Pages never repeat a row and never skip
-  one: a request that ends while a buyer walks the pages appears above the
-  first page.
+- Order: each lane is read in the order its requests were recorded, newest
+  first, and the lanes are merged by `created_at`, newest first (a tie goes
+  to fleet, then routed, then media). A request is recorded when it ends,
+  so `created_at` (its start) can be slightly out of order between
+  neighbouring rows. Pages never repeat a row and never skip one: a request
+  recorded after a walk's first page appears above that first page, in no
+  lane of the walk.
+- `kind` is `text` for fleet and routed chat requests, `image` or `video`
+  for media jobs.
+- A fleet attempt the coordinator refused before any dispatch that spilled
+  over to the routed lane under the same `X-Request-ID` is listed once, as
+  its routed row. A page can therefore hold fewer than `limit` rows while
+  `has_more` is true.
 - `model` is the canonical public model ID when one is registered, else the
   model as the request named it. It is `null` when the request recorded no
   model (an unknown model is recorded blank) or a value outside the model
   alphabet; such a row is still listed.
 - `key_id` and `key_prefix` are set when the request was attributed to one
-  of the caller's keys (prepaid key attribution, SPEC-052-R006), else `null`.
+  of the caller's keys (prepaid key attribution, SPEC-052-R006; a media
+  job's key is recorded on its hold), else `null`. An allowance-funded
+  routed request has no key attribution, so a `key_id` filter or a
+  budget-locked key does not list it.
   The key itself and its hash are never returned.
 - `ttft_ms`, `decode_tok_per_s` and the token counts are `null` when
-  unknown. `decode_tok_per_s` is completion tokens over decode time.
+  unknown. `decode_tok_per_s` is completion tokens over decode time. Routed
+  and media rows have no `ttft_ms` or `decode_tok_per_s`; media rows have no
+  token counts. A routed or media row's `total_latency_ms` runs from
+  admission to settlement.
 - `cost_usd_micros` is the exact amount charged to the prepaid balance for
   the request, in credits (1 credit = 1e-6 USDC): its charged prepaid hold,
   promo and USDC parts together. `null` while the hold is open (including a
   hold a retry reopened), and for requests no prepaid hold paid (allowance or
-  plan funded).
+  plan funded). For a routed or media row it is the line item's charge
+  (`gross_credits`, promo and USDC parts together, the amount billing
+  conservation settled) when prepaid funded, `0` for a media job that failed,
+  was cancelled or timed out (its hold was refunded in full), and `null` when
+  allowance funded.
 - `cache_savings_usd_micros` is what the cached prompt tokens saved against
   the uncached prompt rate, summed over the request's payable attempts, each
   priced with the config-snapshot rates frozen with it and the charge
@@ -3126,11 +3157,24 @@ Rows:
   amount the ledger recorded for it. `null` when any payable attempt with
   cached tokens cannot be priced that way (not yet in the ledger, a pool
   model, a missing or unreadable snapshot, or rates or amounts that disagree
-  with the ledger). It is reported whatever paid for the request.
+  with the ledger). It is reported whatever paid for the request. For a
+  routed row it is the line item's charge recomputed with every prompt token
+  at the uncached rate, minus the charge: the routed charge formula with the
+  rates and multiplier frozen on the line item, video-input credits added
+  and capped at the hold's bound as settlement caps them. `null` when that
+  formula does not reproduce the recorded charge (a bound settlement, a
+  restatement). Always `null` for media rows.
 - `status` is `ok` for a 2xx request that recorded no error, else `error`.
+  A routed row is `ok` when it settled as completed (with or without
+  reported usage); a media row is `ok` when the job succeeded.
+- `http_status` is the fleet request's response status; `null` for routed
+  and media rows, which record none.
 - `failure_reason` is `null` for `ok`. For `error` it is the recorded error
   code when that code is a registered buyer-visible code (§5.2), else
-  `request_failed`.
+  `request_failed`. A routed or media failure is reported as
+  `request_canceled` (client disconnect, cancelled job), `provider_timeout`
+  (upstream timeout, timed-out job), `provider_error` (another upstream
+  failure) or `request_failed`; the settle reason itself is never returned.
 - Relay-blind requests are not listed.
 
 Window:
@@ -3138,7 +3182,9 @@ Window:
 - `window_start` is where the read actually started: `window` back from now,
   moved forward to the coordinator's `request_log` retention
   (`storage.request_log_retention_days`, 14 by default; SPEC-005 §2.1b). A
-  `30d` window on a 14-day deployment therefore starts 14 days back.
+  `30d` window on a 14-day deployment therefore starts 14 days back. The
+  same start applies to every lane. A routed or media request is in a window
+  when its hold was admitted in it.
 - A walk keeps its first page's window: a page read with a cursor uses the
   window start the cursor carries, whatever `window` it names, so a later
   page never drops a row because the window's lower bound moved meanwhile.
@@ -3173,6 +3219,16 @@ Gateway to coordinator:
   it, only slower. Its first build holds the database writer lock, so it is
   made on the full-restart path or under a brief buyer hold, not under live
   zero-downtime traffic (SPEC-002 v1.6.49).
+- The routed lane reads `routed_billing_charges` through the index
+  `idx_routed_charges_account_id` on `(account_id, charge_id)`, created with
+  the routed billing schema at coordinator start (the media lane's
+  `idx_media_charges_account_id` already exists). Its first build holds the
+  database writer lock for the time it takes to index the table, so the
+  coordinator version that adds it is deployed on the full-restart path or
+  under a brief buyer hold, not under live zero-downtime traffic. Each lane
+  read is bounded below by the lowest line item of the window's days, found
+  on the `(account_id, funding, day)` index, so it never walks the account's
+  older history.
 
 ### 5.6 `GET /v1/status`
 

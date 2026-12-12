@@ -64,15 +64,22 @@ def _strip_content_headers(headers: httpx.Headers) -> list[tuple[bytes, bytes]]:
     ]
 
 
+def _content_encoded(headers: httpx.Headers) -> bool:
+    return any(v.strip().lower() not in ("", "identity") for v in headers.get_list("content-encoding"))
+
+
 def _build_encrypted_request(
     request: httpx.Request, encap_key_hex: str, ciphertext: bytes
 ) -> httpx.Request:
     filtered = [
         (k, v)
         for k, v in request.headers.raw
-        if k.lower() not in (b"content-length", b"transfer-encoding")
+        if k.lower() not in (b"content-length", b"transfer-encoding", b"accept-encoding")
     ]
     filtered.append((ENCAPSULATED_KEY_HEADER.encode("ascii"), encap_key_hex.encode("ascii")))
+    # The response body is EHBP frames, decrypted straight from the transport stream, so it
+    # must arrive without Content-Encoding (httpx would otherwise ask for gzip).
+    filtered.append((b"accept-encoding", b"identity"))
     return httpx.Request(
         method=request.method,
         url=request.url,
@@ -188,12 +195,16 @@ class MalibuHTTPXTransport(httpx.BaseTransport):
                             self._key_manager.refresh_stale_key(state.key_config.fingerprint)
                             continue
                         raise MalibuEHBPError(EHBPErrorCode.KEY_CONFIG_MISMATCH, title)
-                    return httpx.Response(
+                    # The body was read decoded, so its Content-Encoding no longer applies.
+                    problem = httpx.Response(
                         status_code=resp.status_code,
-                        headers=resp.headers,
+                        headers=httpx.Headers(_strip_content_headers(resp.headers)),
                         content=bytes(body),
                         extensions=resp.extensions,
                     )
+                    if not resp.headers.get_list(RESPONSE_NONCE_HEADER):
+                        return problem
+                    resp = problem  # an encrypted problem response: authenticate and decrypt it below
 
                 if 300 <= resp.status_code < 400:
                     resp.close()
@@ -212,6 +223,11 @@ class MalibuHTTPXTransport(httpx.BaseTransport):
                         f"status {resp.status_code} cannot carry an authenticated frame",
                     )
 
+                if _content_encoded(resp.headers):
+                    resp.close()
+                    raise MalibuEHBPError(
+                        EHBPErrorCode.INVALID_INPUT, "encrypted response must not carry a Content-Encoding"
+                    )
                 try:
                     aead = _build_response_aead(resp, bytes(sealed.exported_secret), sealed.request_enc)
                 except Exception:
@@ -318,12 +334,16 @@ class AsyncMalibuHTTPXTransport(httpx.AsyncBaseTransport):
                             await self._key_manager.refresh_stale_key(state.key_config.fingerprint)
                             continue
                         raise MalibuEHBPError(EHBPErrorCode.KEY_CONFIG_MISMATCH, title)
-                    return httpx.Response(
+                    # The body was read decoded, so its Content-Encoding no longer applies.
+                    problem = httpx.Response(
                         status_code=resp.status_code,
-                        headers=resp.headers,
+                        headers=httpx.Headers(_strip_content_headers(resp.headers)),
                         content=bytes(body),
                         extensions=resp.extensions,
                     )
+                    if not resp.headers.get_list(RESPONSE_NONCE_HEADER):
+                        return problem
+                    resp = problem  # an encrypted problem response: authenticate and decrypt it below
 
                 if 300 <= resp.status_code < 400:
                     await resp.aclose()
@@ -342,6 +362,11 @@ class AsyncMalibuHTTPXTransport(httpx.AsyncBaseTransport):
                         f"status {resp.status_code} cannot carry an authenticated frame",
                     )
 
+                if _content_encoded(resp.headers):
+                    await resp.aclose()
+                    raise MalibuEHBPError(
+                        EHBPErrorCode.INVALID_INPUT, "encrypted response must not carry a Content-Encoding"
+                    )
                 try:
                     aead = _build_response_aead(resp, bytes(sealed.exported_secret), sealed.request_enc)
                 except Exception:

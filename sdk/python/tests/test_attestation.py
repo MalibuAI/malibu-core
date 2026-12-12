@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import datetime
 import json
 import struct
@@ -9,6 +10,7 @@ import pytest
 
 from malibu_sdk import (
     INTEL_SGX_ROOT_CA_SHA256,
+    MALIBU_TEE_IMAGE_PINS,
     AttestationPolicy,
     EHBPErrorCode,
     MalibuEHBPError,
@@ -89,3 +91,44 @@ def test_require_measurement_pins_rejects_confinement_hash_only() -> None:
     assert not res.valid
     assert not res.code_identity_pinned
     assert any("require_measurement_pins" in r for r in res.reasons)
+
+
+LIVE = VECTORS["live_gateway_attestation"]
+LIVE_KEYS = bytes.fromhex(LIVE["ohttp_keys_hex"])
+LIVE_NOW = datetime.datetime.fromisoformat(LIVE["captured_at"].replace("Z", "+00:00"))
+
+
+def _live(policy: AttestationPolicy):
+    return verify_attestation_bundle(LIVE_KEYS, LIVE["bundle"], dataclasses.replace(policy, now=LIVE_NOW))
+
+
+def test_unpinned_default_verifies_hardware_and_key_binding_only() -> None:
+    res = _live(AttestationPolicy())
+    assert res.valid and res.quote_signature_verified
+    assert not res.code_identity_pinned
+
+
+def test_image_pins_match_the_live_gateway_but_are_not_code_identity() -> None:
+    res = _live(MALIBU_TEE_IMAGE_PINS)
+    assert res.valid and not res.code_identity_pinned
+    strict = _live(dataclasses.replace(MALIBU_TEE_IMAGE_PINS, require_measurement_pins=True))
+    assert not strict.valid
+    assert any("MRTD and RTMR0-3" in r for r in strict.reasons), strict.reasons
+
+
+def test_all_five_registers_pin_code_identity() -> None:
+    rtmr3 = _live(AttestationPolicy()).measurements.rtmr3
+    res = _live(dataclasses.replace(MALIBU_TEE_IMAGE_PINS, expected_rtmr3=rtmr3, require_measurement_pins=True))
+    assert list(res.reasons) == []
+    assert res.valid and res.code_identity_pinned
+
+
+def test_mismatched_or_empty_pins_fail_closed() -> None:
+    res = _live(dataclasses.replace(MALIBU_TEE_IMAGE_PINS, expected_rtmr1="00" * 48))
+    assert not res.valid and any(r.startswith("rtmr1 does not match") for r in res.reasons)
+    for policy in (
+        AttestationPolicy(expected_mrtd=""),
+        AttestationPolicy(expected_rtmr=["", "", ""]),
+        AttestationPolicy(expected_confinement_hash=""),
+    ):
+        assert not _live(policy).valid, policy

@@ -75,19 +75,27 @@ const anthropic = await createAnthropic({ apiKey: process.env.MALIBU_API_KEY });
 
 By default (`verifyAttestation: true`), the SDK fetches `/.well-known/hpke-keys` and `/v1/ehbp/attestation`, verifies the full Intel DCAP ECDSA-P256 quote signature, Intel TD Quoting Enclave (`TD_QE`) identity, PCK certificate chain to the pinned Intel SGX Root CA, TD policy (non-debug, non-migratable, Intel-signed TDX module), and constant-time `report_data` binding to `SHA256(ohttp-keys)`.
 
-To enforce strict enclave code identity pinning in addition to Intel hardware verification, pin hardware measurement registers (`expectedMrtd`, `expectedRtmr0-3`) and set `requireMeasurementPins: true` (you can also pin `expectedConfinementHash`):
+**What the default proves, and what it does not.** With no pins, a passing check proves the key you encrypt to is held by a genuine Intel TDX machine. It does not prove that machine runs Malibu's code: `codeIdentityPinned` is `false`.
+
+To pin code identity, pin all five measurement registers and set `requireMeasurementPins`. `codeIdentityPinned` is `true` only when MRTD and RTMR0-3 all match, the same rule as the `malibu-verify tee` CLI. MRTD and RTMR0-2 measure the TDX firmware and the dstack OS image, which other CVMs on the same image share. RTMR3 measures the application and changes with every Malibu release. `MALIBU_TEE_IMAGE_PINS` holds Malibu's published MRTD and RTMR0-2 (from https://malibu.tech/verify) as an opt-in starting point. On their own they only reject machines on a different image, and a CVM image upgrade changes them.
 
 ```ts
+import { MALIBU_TEE_IMAGE_PINS, createMalibuFetch } from "@malibu-ai/sdk";
+
 const fetch = createMalibuFetch({
-  verifyAttestation: true,
   attestationPolicy: {
-    expectedMrtd: "<96-hex-char-mrtd>",
-    expectedRtmr0: "<96-hex-char-rtmr0>",
-    expectedConfinementHash: "<64-hex-char-hash>",
+    ...MALIBU_TEE_IMAGE_PINS,             // MRTD + RTMR0-2: the published CVM image
+    expectedRtmr3: "<96-hex-char-rtmr3>", // the application release you reviewed
     requireMeasurementPins: true,
   },
 });
 ```
+
+The current RTMR3 is shown on https://malibu.tech/verify and in `malibu-verify tee --json` ([MalibuAI/malibu-core](https://github.com/MalibuAI/malibu-core), `verify/`). To tie it to reviewed source, check the deployment's `app_compose.json` with `deploy/tee/verify_app_compose.py` (see `deploy/tee/README.md`). It changes with each release, so re-pin when Malibu deploys.
+
+An empty string is a malformed pin and fails verification; leave a field unset instead. `expectedConfinementHash` pins are checked against `report_data[32:64]`, which the guest supplies, so they never count toward code identity.
+
+The SDKs accept only these TD attribute bits: SEPT_VE_DISABLE (28), PKS (30), KL (31) and PERFMON (63). That is stricter than the `malibu-verify` CLI, which rejects only DEBUG, the reserved TD-under-debug bits and MIGRATABLE.
 
 For local unattested development servers on loopback (`http://127.0.0.1:...` or `http://localhost:...`), pass `verifyAttestation: false`.
 
@@ -95,7 +103,7 @@ For local unattested development servers on loopback (`http://127.0.0.1:...` or 
 
 - RFC 9180 HPKE (`DHKEM(X25519, HKDF-SHA256)` / `HKDF-SHA256` / `AES-256-GCM`) request encryption and derived `AES-256-GCM` streaming response decryption with authenticated end-of-stream framing.
 - Automatic bounded-TTL key caching, single-flight refresh, and transparent one-shot retry on HTTP 422 key rotation.
-- Offline Intel DCAP ECDSA-P256 verification against the pinned Intel SGX Root CA. Note: Intel PCS TCB level and PCK CRL revocation collateral are not evaluated offline (`tcbStatus: "not_evaluated"`). By default, attestation verifies genuine Intel TDX hardware and key binding; pin `expectedMrtd` / `expectedRtmr0-3` with `requireMeasurementPins: true` for strict enclave code identity pinning.
+- Offline Intel DCAP ECDSA-P256 verification against the pinned Intel SGX Root CA. Note: Intel PCS TCB level and PCK CRL revocation collateral are not evaluated offline (`tcbStatus: "not_evaluated"`). By default, attestation verifies genuine Intel TDX hardware and key binding only, not code identity; pin MRTD and RTMR0-3 with `requireMeasurementPins` for that.
 - HTTPS-only by default (plain HTTP is rejected for all non-loopback hosts).
 - Bodyless requests (such as `GET /v1/models`) and plaintext HTTP >= 400 error responses without `Ehbp-Response-Nonce` are protected by TLS only, not EHBP framing.
 - Redirect blocking on key discovery, attestation, and encrypted inference requests.

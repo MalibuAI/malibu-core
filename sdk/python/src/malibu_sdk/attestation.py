@@ -69,6 +69,21 @@ class AttestationPolicy:
     now: datetime.datetime | None = None
 
 
+# Malibu's published MRTD and RTMR0-2 for the production gateway, as listed on
+# https://malibu.tech/verify. They measure the TDX firmware and the dstack OS
+# image (kernel, boot configuration), which other CVMs on the same image share,
+# so they do NOT pin Malibu's application: that is RTMR3, which changes with
+# every release. Opt-in only: pass them as a policy to reject TDX machines on
+# any other image, and add an RTMR3 pin for full code identity. A CVM image
+# upgrade changes these values.
+MALIBU_TEE_IMAGE_PINS = AttestationPolicy(
+    expected_mrtd="2a674327c50218dba880066b349b8d559d749ed68dce33fd651c184a877d084b07a9e583767a7ad5da13ed91deec2b70",
+    expected_rtmr0="68102e7b524af310f7b7d426ce75481e36c40f5d513a9009c046e9d37e31551f0134d954b496a3357fd61d03f07ffe96",
+    expected_rtmr1="21d36d7a206505748362d8d6621add7d1ffd286f9f0621a9186f78f4cf83d7534453349f8ba88e4855e43c083628c33a",
+    expected_rtmr2="d234c5ee806a40c0290470f72eba805ef56d002a03b671b663370d9567a4fde7e0e9b16860a12bf4c5bbafa75f5a85a6",
+)
+
+
 @dataclass(frozen=True)
 class AttestationVerificationResult:
     valid: bool
@@ -218,7 +233,7 @@ def verify_attestation_bundle(
             elif not _is_all_zero(rd_bytes[32:64]):
                 reasons.append("report_data[32:64] is non-zero without confinement_hash")
 
-            if pol.expected_confinement_hash:
+            if pol.expected_confinement_hash is not None:
                 want_conf = _hex_to_bytes(pol.expected_confinement_hash)
                 if want_conf is None or len(want_conf) != 32 or not hmac.compare_digest(want_conf, rd_bytes[32:64]):
                     reasons.append("report_data[32:64] does not match expected_confinement_hash")
@@ -252,13 +267,13 @@ def verify_attestation_bundle(
 
     pin_checks = [
         ("expected_mrtd", "mrtd", pol.expected_mrtd),
-        ("expected_rtmr0", "rtmr0", pol.expected_rtmr0 or _pin_at(0)),
-        ("expected_rtmr1", "rtmr1", pol.expected_rtmr1 or _pin_at(1)),
-        ("expected_rtmr2", "rtmr2", pol.expected_rtmr2 or _pin_at(2)),
-        ("expected_rtmr3", "rtmr3", pol.expected_rtmr3 or _pin_at(3)),
+        ("expected_rtmr0", "rtmr0", pol.expected_rtmr0 if pol.expected_rtmr0 is not None else _pin_at(0)),
+        ("expected_rtmr1", "rtmr1", pol.expected_rtmr1 if pol.expected_rtmr1 is not None else _pin_at(1)),
+        ("expected_rtmr2", "rtmr2", pol.expected_rtmr2 if pol.expected_rtmr2 is not None else _pin_at(2)),
+        ("expected_rtmr3", "rtmr3", pol.expected_rtmr3 if pol.expected_rtmr3 is not None else _pin_at(3)),
     ]
     for pin_name, field_name, expected in pin_checks:
-        if not expected:
+        if expected is None:  # an empty string is a malformed pin, not "unset"
             continue
         want_bytes = _hex_to_bytes(expected)
         if want_bytes is None or len(want_bytes) != MEASUREMENT_BYTES:
@@ -273,11 +288,11 @@ def verify_attestation_bundle(
         else:
             matched_pin_count += 1
 
-    code_identity_pinned = quote_signature_verified and matched_pin_count > 0
+    # Code identity needs every register: MRTD and RTMR0-2 measure the shared CVM image,
+    # RTMR3 the application (same rule as the Go verifier).
+    code_identity_pinned = quote_signature_verified and matched_pin_count == len(pin_checks) and not reasons
     if pol.require_measurement_pins and not code_identity_pinned:
-        reasons.append(
-            "require_measurement_pins is enabled but no hardware measurement pin (MRTD/RTMR0-3) was matched"
-        )
+        reasons.append("require_measurement_pins is enabled but MRTD and RTMR0-3 are not all pinned and matched")
 
     return AttestationVerificationResult(
         valid=len(reasons) == 0 and quote_signature_verified,

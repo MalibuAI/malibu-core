@@ -5,7 +5,9 @@ import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
+  type AttestationPolicy,
   INTEL_SGX_ROOT_CA_SHA256,
+  MALIBU_TEE_IMAGE_PINS,
   verifyAttestationBundle,
   verifyDCAPQuote,
 } from "../src/attestation.js";
@@ -84,5 +86,45 @@ describe("Intel TDX DCAP attestation verification", () => {
     assert.equal(res.valid, false);
     assert.equal(res.codeIdentityPinned, false);
     assert.ok(res.reasons.some((r) => r.includes("requireMeasurementPins")));
+  });
+});
+
+describe("measurement pinning on a real gateway quote", () => {
+  const live = vectors.live_gateway_attestation;
+  const liveKeys = hexToBytes(live.ohttp_keys_hex)!;
+  const nowMs = Date.parse(live.captured_at);
+  const check = (policy: AttestationPolicy) => verifyAttestationBundle(liveKeys, live.bundle, { ...policy, nowMs });
+
+  it("verifies hardware and key binding without pinning code identity by default", async () => {
+    const res = await check({});
+    assert.equal(res.valid, true);
+    assert.equal(res.quoteSignatureVerified, true);
+    assert.equal(res.codeIdentityPinned, false);
+  });
+
+  it("image pins match the live gateway but are not code identity", async () => {
+    const res = await check(MALIBU_TEE_IMAGE_PINS);
+    assert.equal(res.valid, true);
+    assert.equal(res.codeIdentityPinned, false);
+    const strict = await check({ ...MALIBU_TEE_IMAGE_PINS, requireMeasurementPins: true });
+    assert.equal(strict.valid, false);
+    assert.ok(strict.reasons.some((r) => r.includes("MRTD and RTMR0-3")), strict.reasons.join("; "));
+  });
+
+  it("all five registers pin code identity", async () => {
+    const rtmr3 = (await check({})).measurements!.rtmr3;
+    const res = await check({ ...MALIBU_TEE_IMAGE_PINS, expectedRtmr3: rtmr3, requireMeasurementPins: true });
+    assert.deepEqual(res.reasons, []);
+    assert.equal(res.valid, true);
+    assert.equal(res.codeIdentityPinned, true);
+  });
+
+  it("mismatched or empty pins fail closed", async () => {
+    const res = await check({ ...MALIBU_TEE_IMAGE_PINS, expectedRtmr1: "00".repeat(48) });
+    assert.equal(res.valid, false);
+    assert.ok(res.reasons.some((r) => r.startsWith("rtmr1 does not match")), res.reasons.join("; "));
+    for (const policy of [{ expectedMrtd: "" }, { expectedRtmr: ["", "", ""] }, { expectedConfinementHash: "" }]) {
+      assert.equal((await check(policy)).valid, false, JSON.stringify(policy));
+    }
   });
 });

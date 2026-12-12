@@ -9,6 +9,7 @@ export {
   MEASUREMENT_HEX_LENGTH,
   REPORT_DATA_SIZE,
   type TDXMeasurements,
+  MALIBU_TEE_IMAGE_PINS,
   type VerifiedDCAPQuote,
   verifyAttestationBundle,
   verifyDCAPQuote,

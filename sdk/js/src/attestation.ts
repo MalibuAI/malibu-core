@@ -61,16 +61,30 @@ export interface AttestationPolicy {
   /** Optional array [rtmr0, rtmr1, rtmr2, rtmr3] alternative to individual fields. */
   expectedRtmr?: readonly (string | undefined)[];
   /**
-   * When true, fail closed unless at least one Intel TDX hardware measurement
-   * pin (expectedMrtd or expectedRtmr0-3) is configured and matched.
-   * Note: expectedConfinementHash is checked against report_data[32:64] when
-   * set, but does not satisfy requireMeasurementPins on its own because
-   * report_data is guest-supplied rather than a hardware measurement register.
+   * When true, fail closed unless MRTD and RTMR0-3 are all pinned and match
+   * (full code identity). expectedConfinementHash never satisfies it: it is
+   * checked against report_data[32:64], which the guest supplies.
    */
   requireMeasurementPins?: boolean;
   /** Optional verification timestamp in ms (defaults to Date.now()). */
   nowMs?: number;
 }
+
+/**
+ * Malibu's published MRTD and RTMR0-2 for the production gateway, as listed on
+ * https://malibu.tech/verify. They measure the TDX firmware and the dstack OS
+ * image (kernel, boot configuration), which other CVMs on the same image share,
+ * so they do NOT pin Malibu's application: that is RTMR3, which changes with
+ * every release. Opt-in only: pass them as a policy to reject TDX machines on
+ * any other image, and add an RTMR3 pin for full code identity. A CVM image
+ * upgrade changes these values.
+ */
+export const MALIBU_TEE_IMAGE_PINS: Readonly<AttestationPolicy> = Object.freeze({
+  expectedMrtd: "2a674327c50218dba880066b349b8d559d749ed68dce33fd651c184a877d084b07a9e583767a7ad5da13ed91deec2b70",
+  expectedRtmr0: "68102e7b524af310f7b7d426ce75481e36c40f5d513a9009c046e9d37e31551f0134d954b496a3357fd61d03f07ffe96",
+  expectedRtmr1: "21d36d7a206505748362d8d6621add7d1ffd286f9f0621a9186f78f4cf83d7534453349f8ba88e4855e43c083628c33a",
+  expectedRtmr2: "d234c5ee806a40c0290470f72eba805ef56d002a03b671b663370d9567a4fde7e0e9b16860a12bf4c5bbafa75f5a85a6",
+});
 
 export interface AttestationVerificationResult {
   readonly valid: boolean;
@@ -215,7 +229,7 @@ export async function verifyAttestationBundle(
         reasons.push("report_data[32:64] is non-zero without confinement_hash");
       }
 
-      if (policy.expectedConfinementHash) {
+      if (policy.expectedConfinementHash !== undefined) {
         const wantConf = hexToBytes(policy.expectedConfinementHash);
         if (!wantConf || wantConf.length !== 32 || !constantTimeEqual(wantConf, rdBytes.subarray(32, 64))) {
           reasons.push("report_data[32:64] does not match expectedConfinementHash");
@@ -261,7 +275,7 @@ export async function verifyAttestationBundle(
   ];
 
   for (const [pinName, field, expected] of pinChecks) {
-    if (!expected) continue;
+    if (expected === undefined) continue; // an empty string is a malformed pin, not "unset"
     const wantBytes = hexToBytes(expected);
     if (!wantBytes || wantBytes.length !== MEASUREMENT_BYTES) {
       reasons.push(`${pinName} must be ${MEASUREMENT_HEX_LENGTH} hex characters`);
@@ -279,9 +293,11 @@ export async function verifyAttestationBundle(
     }
   }
 
-  const codeIdentityPinned = quoteSignatureVerified && matchedPinCount > 0;
+  // Code identity needs every register: MRTD and RTMR0-2 measure the shared CVM image,
+  // RTMR3 the application (same rule as the Go verifier).
+  const codeIdentityPinned = quoteSignatureVerified && matchedPinCount === pinChecks.length && reasons.length === 0;
   if (policy.requireMeasurementPins && !codeIdentityPinned) {
-    reasons.push("requireMeasurementPins is enabled but no hardware measurement pin (MRTD/RTMR0-3) was matched");
+    reasons.push("requireMeasurementPins is enabled but MRTD and RTMR0-3 are not all pinned and matched");
   }
 
   return {

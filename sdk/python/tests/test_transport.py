@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gzip
 import json
 import os
 import struct
@@ -223,3 +224,69 @@ def test_attestation_failure_fails_closed() -> None:
         with pytest.raises(MalibuEHBPError) as exc_info:
             client.post("https://api.malibu.tech/v1/chat/completions", json={"model": "x"})
         assert exc_info.value.code == EHBPErrorCode.ATTESTATION_FAILED
+
+
+def _keys_or_none(request: httpx.Request) -> httpx.Response | None:
+    if request.url.path == KEYS_PATH:
+        return httpx.Response(200, content=OHTTP_KEYS, headers={"content-type": KEYS_MEDIA_TYPE})
+    return None
+
+
+def test_encrypted_problem_response_is_authenticated_and_decrypted() -> None:
+    problem = {"type": "https://malibu.tech/problems/invalid-request", "title": "bad request"}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        keys = _keys_or_none(request)
+        if keys is not None:
+            return keys
+        _, exported, enc = _decrypt_server_request(request.headers[ENCAPSULATED_KEY_HEADER], request.read())
+        nonce_hex, body = _encrypt_server_response(exported, enc, [json.dumps(problem).encode("utf-8")])
+        return httpx.Response(
+            422, content=body, headers={"content-type": PROBLEM_JSON_MEDIA_TYPE, RESPONSE_NONCE_HEADER: nonce_hex}
+        )
+
+    with create_httpx_client(
+        base_url="https://api.malibu.tech/v1", verify_attestation=False, transport=httpx.MockTransport(handler)
+    ) as client:
+        r = client.post("https://api.malibu.tech/v1/chat/completions", json={"model": "m"})
+        assert r.status_code == 422
+        assert r.json() == problem
+
+
+def test_plaintext_problem_response_passes_through() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        keys = _keys_or_none(request)
+        if keys is not None:
+            return keys
+        return httpx.Response(422, json={"title": "plain"}, headers={"content-type": PROBLEM_JSON_MEDIA_TYPE})
+
+    with create_httpx_client(
+        base_url="https://api.malibu.tech/v1", verify_attestation=False, transport=httpx.MockTransport(handler)
+    ) as client:
+        r = client.post("https://api.malibu.tech/v1/chat/completions", json={"model": "m"})
+        assert r.status_code == 422
+        assert r.json() == {"title": "plain"}
+
+
+def test_encrypted_requests_ask_for_identity_and_refuse_encoded_responses() -> None:
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        keys = _keys_or_none(request)
+        if keys is not None:
+            return keys
+        seen.append(request.headers.get("accept-encoding", ""))
+        _, exported, enc = _decrypt_server_request(request.headers[ENCAPSULATED_KEY_HEADER], request.read())
+        nonce_hex, body = _encrypt_server_response(exported, enc, [b"{}"])
+        # A hop that gzips the EHBP frames anyway (real gzip, so the mock transport can read it).
+        return httpx.Response(
+            200, content=gzip.compress(body), headers={"content-encoding": "gzip", RESPONSE_NONCE_HEADER: nonce_hex}
+        )
+
+    with create_httpx_client(
+        base_url="https://api.malibu.tech/v1", verify_attestation=False, transport=httpx.MockTransport(handler)
+    ) as client:
+        with pytest.raises(MalibuEHBPError) as err:
+            client.post("https://api.malibu.tech/v1/chat/completions", json={"model": "m"})
+        assert err.value.code == EHBPErrorCode.INVALID_INPUT
+    assert seen == ["identity"]

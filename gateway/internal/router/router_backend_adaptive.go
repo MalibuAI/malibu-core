@@ -1492,7 +1492,7 @@ func (s *Server) tryHedgedStreamPair(
 				nativeHints = adapter.nativeHints
 			}
 			attemptCacheKey := s.routerBackend.cacheKeyFor(cacheScope, target.upstreamID, now)
-			rebuilt, err := buildRoutedRequestPayloadWithHints(rawBody, chat, modelCfg, target.upstreamID, effectiveMaxTokens, attemptCacheKey, nativeHints)
+			rebuilt, err := buildRoutedRequestPayloadWithHints(rawBody, chat, modelCfg, target.upstreamID, effectiveMaxTokens, attemptCacheKey, nativeHints, anthropicCacheSaltFor(cacheScope, attemptCacheKey))
 			if err != nil {
 				out.reqErr = err
 				return out

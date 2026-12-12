@@ -1194,7 +1194,17 @@ func buildRoutedRequestPayload(
 	maxCompletionTokens int64,
 	cacheKey string,
 ) ([]byte, error) {
-	return buildRoutedRequestPayloadWithHints(rawBody, chat, modelCfg, upstreamID, maxCompletionTokens, cacheKey, nil)
+	return buildRoutedRequestPayloadWithHints(rawBody, chat, modelCfg, upstreamID, maxCompletionTokens, cacheKey, nil, "")
+}
+
+// anthropicCacheSaltFor returns the per-credential prompt-cache salt for
+// Claude upstreams: the credential's routed cache key, or "" when the request
+// has no credential scope (then cache_control is not forwarded at all).
+func anthropicCacheSaltFor(cacheScope, cacheKey string) string {
+	if strings.TrimSpace(cacheScope) == "" {
+		return ""
+	}
+	return cacheKey
 }
 
 func buildRoutedRequestPayloadWithHints(
@@ -1205,6 +1215,7 @@ func buildRoutedRequestPayloadWithHints(
 	maxCompletionTokens int64,
 	cacheKey string,
 	hints *anthropicNativeHints,
+	cacheSalt string,
 ) ([]byte, error) {
 	var rawMap map[string]json.RawMessage
 	if err := json.Unmarshal(rawBody, &rawMap); err != nil {
@@ -1298,8 +1309,10 @@ func buildRoutedRequestPayloadWithHints(
 			}
 		}
 	}
-	if hints != nil && config.IsAnthropicClaudeModel(modelCfg.ID, upstreamID) {
-		applyAnthropicNativeHints(out, hints)
+	// The upstream id alone decides: a non-Claude failover leg of a claude-*
+	// catalog model must not receive Anthropic-native fields.
+	if hints != nil && !modelCfg.DisableAnthropicNative && config.IsAnthropicClaudeModel(upstreamID) {
+		applyAnthropicNativeHints(out, hints, cacheSalt)
 	}
 	return json.Marshal(out)
 }
@@ -2368,7 +2381,7 @@ func (s *Server) dispatchRoutedChat(
 	}
 	primaryUpstreamID := targets[0].upstreamID
 	cacheKey := s.routerBackend.cacheKeyFor(subject.CacheScope, primaryUpstreamID, now)
-	upstreamBody, err := buildRoutedRequestPayloadWithHints(rawBody, chat, modelCfg, primaryUpstreamID, effectiveMaxTokens, cacheKey, nativeHints)
+	upstreamBody, err := buildRoutedRequestPayloadWithHints(rawBody, chat, modelCfg, primaryUpstreamID, effectiveMaxTokens, cacheKey, nativeHints, anthropicCacheSaltFor(subject.CacheScope, cacheKey))
 	if err != nil {
 		if spillover {
 			return false
@@ -2867,7 +2880,7 @@ func (s *Server) dispatchRoutedChat(
 		attemptBody := upstreamBody
 		if target.upstreamID != primaryUpstreamID {
 			attemptCacheKey := s.routerBackend.cacheKeyFor(subject.CacheScope, target.upstreamID, now)
-			rebuilt, buildErr := buildRoutedRequestPayloadWithHints(rawBody, chat, modelCfg, target.upstreamID, effectiveMaxTokens, attemptCacheKey, nativeHints)
+			rebuilt, buildErr := buildRoutedRequestPayloadWithHints(rawBody, chat, modelCfg, target.upstreamID, effectiveMaxTokens, attemptCacheKey, nativeHints, anthropicCacheSaltFor(subject.CacheScope, attemptCacheKey))
 			if buildErr != nil {
 				lastCloseReason = "request_build_failed"
 				lastHTTPStatus = http.StatusServiceUnavailable
@@ -3628,7 +3641,10 @@ func rebuildAllowlistedChoicesWithMeta(raw json.RawMessage, streaming, keepStruc
 				return nil, false, "", false, err
 			}
 			cleanMsg := make(map[string]any, 6)
-			copyStringOrNullJSON(m, cleanMsg, "role", "content", "reasoning_content", "reasoning_signature", "refusal")
+			copyStringOrNullJSON(m, cleanMsg, "role", "content", "reasoning_content", "refusal")
+			if keepStructuredThinking {
+				copyStringOrNullJSON(m, cleanMsg, "reasoning_signature")
+			}
 			if _, hasRC := cleanMsg["reasoning_content"]; !hasRC || cleanMsg["reasoning_content"] == "" || cleanMsg["reasoning_content"] == nil {
 				if rawRC, ok := m["reasoning_content"]; ok {
 					if reasoningStr := extractReasoningText(rawRC); reasoningStr != "" {

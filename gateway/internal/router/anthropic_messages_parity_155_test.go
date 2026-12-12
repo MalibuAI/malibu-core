@@ -203,8 +203,16 @@ func TestAnthropicMessagesParity155_CacheControlAndUsage(t *testing.T) {
 		t.Fatalf("captured %d upstream bodies, want 3", len(capturedBodies))
 	}
 	claudeJSON := mustJSON(t, capturedBodies[0])
-	if !strings.Contains(claudeJSON, `"cache_control"`) || !strings.Contains(claudeJSON, `"ttl":"1h"`) {
+	if !strings.Contains(claudeJSON, `"cache_control"`) {
 		t.Fatalf("claude upstream body must preserve cache_control markers: %s", claudeJSON)
+	}
+	// Breakpoints use the upstream default TTL: a buyer "1h" is not forwarded.
+	if strings.Contains(claudeJSON, `"ttl"`) {
+		t.Fatalf("claude upstream body must not forward cache_control ttl: %s", claudeJSON)
+	}
+	// Per-credential isolation: the first system block is the cache-scope salt.
+	if !strings.Contains(claudeJSON, `"messages":[{"content":[{"text":"[cache scope `) {
+		t.Fatalf("claude upstream body must lead with the per-credential cache salt: %s", claudeJSON)
 	}
 	dsJSON := mustJSON(t, capturedBodies[2])
 	if strings.Contains(dsJSON, `"cache_control"`) {

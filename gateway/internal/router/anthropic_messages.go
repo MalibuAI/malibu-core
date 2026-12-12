@@ -3,6 +3,8 @@ package router
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -2975,9 +2977,10 @@ func cloneCacheControlMap(v any) map[string]any {
 	if typ, ok := m["type"].(string); ok && typ != "" {
 		out["type"] = typ
 	}
-	if ttl, ok := m["ttl"].(string); ok && ttl != "" {
-		out["ttl"] = ttl
-	}
+	// ttl is not forwarded: every breakpoint uses the upstream default
+	// (5 minutes). Longer-lived cache writes cost a higher input multiplier
+	// upstream that routed billing does not price, so a buyer's "1h" is
+	// served as the default TTL.
 	if len(out) == 0 {
 		return nil
 	}
@@ -3052,12 +3055,20 @@ func extractAnthropicNativeHints(systemRaw json.RawMessage, tools []map[string]a
 			var thinkingBlocks []map[string]any
 			var textBlocks []map[string]any
 			hasTextCC := false
+			// Claude rejects a thinking block without a valid signature (or
+			// redacted_thinking without data), e.g. one produced by a
+			// non-Claude turn. Such a message keeps the reasoning_content
+			// fallback and forwards no thinking blocks.
+			unsignedThinking := false
 			for _, b := range blocks {
 				typ, _ := b["type"].(string)
 				switch typ {
 				case "thinking":
 					tText, _ := b["thinking"].(string)
 					sig, _ := b["signature"].(string)
+					if strings.TrimSpace(sig) == "" {
+						unsignedThinking = true
+					}
 					tb := map[string]any{"type": "thinking", "thinking": tText, "signature": sig}
 					if cc := cloneCacheControlMap(b["cache_control"]); cc != nil {
 						tb["cache_control"] = cc
@@ -3065,6 +3076,9 @@ func extractAnthropicNativeHints(systemRaw json.RawMessage, tools []map[string]a
 					thinkingBlocks = append(thinkingBlocks, tb)
 				case "redacted_thinking":
 					data, _ := b["data"].(string)
+					if strings.TrimSpace(data) == "" {
+						unsignedThinking = true
+					}
 					tb := map[string]any{"type": "redacted_thinking", "data": data}
 					if cc := cloneCacheControlMap(b["cache_control"]); cc != nil {
 						tb["cache_control"] = cc
@@ -3085,7 +3099,7 @@ func extractAnthropicNativeHints(systemRaw json.RawMessage, tools []map[string]a
 					}
 				}
 			}
-			if len(thinkingBlocks) > 0 {
+			if len(thinkingBlocks) > 0 && !unsignedThinking {
 				if hints.assistantThinkingBlocks == nil {
 					hints.assistantThinkingBlocks = make(map[int][]map[string]any)
 				}
@@ -3177,42 +3191,102 @@ func extractAnthropicNativeHints(systemRaw json.RawMessage, tools []map[string]a
 // applyAnthropicNativeHints attaches preserved cache_control markers and
 // assistant thinking/redacted_thinking blocks onto a routed Claude payload.
 // Must ONLY be called when targeting an Anthropic Claude model route.
-func applyAnthropicNativeHints(out map[string]any, hints *anthropicNativeHints) {
+// applyAnthropicNativeHints restores Anthropic-native request extensions on a
+// payload bound for a Claude upstream.
+//
+// Prompt-cache isolation: Claude's explicit prompt cache is keyed on the exact
+// prefix (tools, then system, then messages) across the whole upstream
+// account, so prompt_cache_key does not separate credentials. cache_control is
+// therefore forwarded only with a non-empty cacheSalt (derived per credential),
+// which is placed as the first system block so every cacheable prefix differs
+// per credential. Tool-level breakpoints are never forwarded: tools precede the
+// salt, so a tools-only prefix would be shared. Without a salt every
+// cache_control is removed.
+func applyAnthropicNativeHints(out map[string]any, hints *anthropicNativeHints, cacheSalt string) {
 	if hints == nil || out == nil {
 		return
 	}
+	isolated := cacheSalt != ""
+	usedCacheControl := false
+	prepare := func(blocks []map[string]any) []map[string]any {
+		if anthropicBlocksCarryCacheControl(blocks) {
+			if isolated {
+				usedCacheControl = true
+				return blocks
+			}
+			return anthropicBlocksWithoutCacheControl(blocks)
+		}
+		return blocks
+	}
 	msgs, _ := out["messages"].([]map[string]any)
 	if len(hints.systemBlocks) > 0 && len(msgs) > 0 && msgs[0]["role"] == "system" {
-		msgs[0]["content"] = hints.systemBlocks
+		msgs[0]["content"] = prepare(hints.systemBlocks)
 	}
 	for idx, hint := range hints.msgCacheControls {
 		if idx >= 0 && idx < len(msgs) && len(hint.blocks) > 0 {
-			msgs[idx]["content"] = hint.blocks
+			msgs[idx]["content"] = prepare(hint.blocks)
 		}
 	}
 	for idx, tb := range hints.assistantThinkingBlocks {
 		if idx >= 0 && idx < len(msgs) && msgs[idx]["role"] == "assistant" && len(tb) > 0 {
-			msgs[idx]["thinking_blocks"] = tb
+			msgs[idx]["thinking_blocks"] = prepare(tb)
 		}
 	}
-	if len(hints.toolCacheControls) > 0 {
-		switch tools := out["tools"].(type) {
-		case []any:
-			for idx, cc := range hints.toolCacheControls {
-				if idx >= 0 && idx < len(tools) {
-					if tm, ok := tools[idx].(map[string]any); ok {
-						tm["cache_control"] = cc
-					}
-				}
+	if usedCacheControl {
+		out["messages"] = prependAnthropicCacheSalt(msgs, cacheSalt)
+	}
+}
+
+func anthropicBlocksCarryCacheControl(blocks []map[string]any) bool {
+	for _, b := range blocks {
+		if _, ok := b["cache_control"]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func anthropicBlocksWithoutCacheControl(blocks []map[string]any) []map[string]any {
+	out := make([]map[string]any, 0, len(blocks))
+	for _, b := range blocks {
+		c := make(map[string]any, len(b))
+		for k, v := range b {
+			if k != "cache_control" {
+				c[k] = v
 			}
+		}
+		out = append(out, c)
+	}
+	return out
+}
+
+// anthropicCacheSaltText is an inert, per-credential marker; it reveals
+// nothing about the credential (a truncated hash of an HMAC-derived key).
+func anthropicCacheSaltText(cacheSalt string) string {
+	sum := sha256.Sum256([]byte("anthropic-cache-scope-v1\x00" + cacheSalt))
+	return "[cache scope " + hex.EncodeToString(sum[:12]) + "]"
+}
+
+func prependAnthropicCacheSalt(msgs []map[string]any, cacheSalt string) []map[string]any {
+	salt := map[string]any{"type": "text", "text": anthropicCacheSaltText(cacheSalt)}
+	if len(msgs) > 0 && msgs[0]["role"] == "system" {
+		switch c := msgs[0]["content"].(type) {
+		case string:
+			blocks := []map[string]any{salt}
+			if c != "" {
+				blocks = append(blocks, map[string]any{"type": "text", "text": c})
+			}
+			msgs[0]["content"] = blocks
+			return msgs
 		case []map[string]any:
-			for idx, cc := range hints.toolCacheControls {
-				if idx >= 0 && idx < len(tools) && tools[idx] != nil {
-					tools[idx]["cache_control"] = cc
-				}
-			}
+			msgs[0]["content"] = append([]map[string]any{salt}, c...)
+			return msgs
+		case []any:
+			msgs[0]["content"] = append([]any{salt}, c...)
+			return msgs
 		}
 	}
+	return append([]map[string]any{{"role": "system", "content": []map[string]any{salt}}}, msgs...)
 }
 
 // handleAnthropicCountTokens serves POST /v1/messages/count_tokens:
@@ -3267,113 +3341,37 @@ func (s *Server) handleAnthropicCountTokens(w http.ResponseWriter, r *http.Reque
 }
 
 func estimateAnthropicCountTokens(body []byte) (int64, *anthropicMessagesTranslationError) {
+	// count_tokens accepts exactly the bodies /v1/messages accepts, except that
+	// max_tokens is optional, by running the same translation on a throwaway
+	// adapter. Duplicate keys are checked on the original bytes because the
+	// max_tokens placeholder below re-encodes the top-level object.
 	if anthropicRawHasDuplicateKeys(body) {
 		return 0, &anthropicMessagesTranslationError{typ: "invalid_request_error", code: "invalid_request", message: "request body contains duplicate keys"}
 	}
 	var raw map[string]json.RawMessage
-	if err := json.Unmarshal(body, &raw); err != nil {
+	if err := json.Unmarshal(body, &raw); err != nil || raw == nil {
 		return 0, &anthropicMessagesTranslationError{typ: "invalid_request_error", code: "invalid_request_body", message: "Malformed JSON"}
 	}
-	for key, value := range raw {
-		switch key {
-		// `models` (the #152 fallback list) is accepted as on /v1/messages and
-		// does not change the count: counting uses the request's content.
-		case "model", "models", "max_tokens", "system", "messages", "tools", "tool_choice", "stream", "stop_sequences", "temperature", "top_p", "metadata", "service_tier", "thinking", "output_config", "output_format":
-		case "top_k":
-			return 0, &anthropicMessagesTranslationError{typ: "invalid_request_error", code: "unsupported_content_shape", message: "top_k is not supported"}
-		default:
-			for _, known := range anthropicKnownTopLevelKeys {
-				if strings.EqualFold(key, known) {
-					return 0, &anthropicMessagesTranslationError{typ: "invalid_request_error", code: "unsupported_content_shape", message: fmt.Sprintf("%s is not supported", key)}
-				}
-			}
+	translateBody := body
+	if _, ok := raw["max_tokens"]; !ok {
+		raw["max_tokens"] = json.RawMessage("1")
+		encoded, err := json.Marshal(raw)
+		if err != nil {
+			return 0, &anthropicMessagesTranslationError{typ: "invalid_request_error", code: "invalid_request", message: "Could not encode count_tokens payload"}
 		}
-		if anthropicRawHasDuplicateKeys(value) {
-			return 0, &anthropicMessagesTranslationError{typ: "invalid_request_error", code: "invalid_request", message: fmt.Sprintf("%s contains duplicate keys", key)}
-		}
+		translateBody = encoded
 	}
-	if err := anthropicValidateRequestRawTypes(raw); err != nil {
-		return 0, &anthropicMessagesTranslationError{typ: "invalid_request_error", code: "unsupported_content_shape", message: err.Error()}
+	payload, terr := newAnthropicMessagesAdapter(nil, "", nil).translateRequest(nil, translateBody)
+	if terr != nil {
+		return 0, terr
 	}
-	if err := anthropicValidateNestedRequest(raw); err != nil {
-		return 0, &anthropicMessagesTranslationError{typ: "invalid_request_error", code: "unsupported_content_shape", message: err.Error()}
-	}
+	tokens := estimatePromptTokens(payload)
+	// redacted_thinking data is opaque upstream state the translated payload
+	// does not carry, but Claude upstreams still bill it as input.
 	var req struct {
-		Model      string                  `json:"model"`
-		MaxTokens  *int64                  `json:"max_tokens"`
-		System     json.RawMessage         `json:"system"`
-		Messages   []anthropicInputMessage `json:"messages"`
-		Tools      []map[string]any        `json:"tools"`
-		ToolChoice any                     `json:"tool_choice"`
-		Thinking   json.RawMessage         `json:"thinking"`
+		Messages []anthropicInputMessage `json:"messages"`
 	}
-	if err := json.Unmarshal(body, &req); err != nil {
-		return 0, &anthropicMessagesTranslationError{typ: "invalid_request_error", code: "invalid_request_body", message: "Malformed JSON"}
-	}
-	if strings.TrimSpace(req.Model) == "" {
-		return 0, &anthropicMessagesTranslationError{typ: "invalid_request_error", code: "invalid_request", message: "model is required"}
-	}
-	if req.MaxTokens != nil && *req.MaxTokens < 0 {
-		return 0, &anthropicMessagesTranslationError{typ: "invalid_request_error", code: "invalid_request", message: "max_tokens must be non-negative"}
-	}
-	if len(req.Messages) == 0 {
-		return 0, &anthropicMessagesTranslationError{typ: "invalid_request_error", code: "invalid_request", message: "messages is required"}
-	}
-	systemMessages, err := anthropicSystemToChatMessages(req.System)
-	if err != nil {
-		return 0, &anthropicMessagesTranslationError{typ: "invalid_request_error", code: "unsupported_content_shape", message: err.Error()}
-	}
-	messages, err := anthropicMessagesToChatMessages(req.Messages)
-	if err != nil {
-		return 0, &anthropicMessagesTranslationError{typ: "invalid_request_error", code: "unsupported_content_shape", message: err.Error()}
-	}
-	chatMessages := append(systemMessages, messages...)
-	payload := map[string]any{
-		"model":    req.Model,
-		"messages": chatMessages,
-	}
-	_, reasoningEffort, err := anthropicThinkingToReasoningEffort(req.Thinking)
-	if err != nil {
-		return 0, &anthropicMessagesTranslationError{typ: "invalid_request_error", code: "unsupported_content_shape", message: err.Error()}
-	}
-	if reasoningEffort != "" {
-		payload["reasoning_effort"] = reasoningEffort
-	}
-	if err := anthropicApplyOutputConfig(raw, payload, reasoningEffort, req.Thinking); err != nil {
-		return 0, err
-	}
-	var chatTools []map[string]any
-	if len(req.Tools) > 0 {
-		tools, err := anthropicToolsToChatTools(req.Tools)
-		if err != nil {
-			return 0, &anthropicMessagesTranslationError{typ: "invalid_request_error", code: "unsupported_content_shape", message: err.Error()}
-		}
-		payload["tools"] = tools
-		chatTools = tools
-	}
-	if req.ToolChoice != nil {
-		toolChoice, _, err := anthropicToolChoiceToChatToolChoice(req.ToolChoice)
-		if err != nil {
-			return 0, &anthropicMessagesTranslationError{typ: "invalid_request_error", code: "unsupported_content_shape", message: err.Error()}
-		}
-		if toolChoice == "required" && len(chatTools) == 0 {
-			return 0, &anthropicMessagesTranslationError{typ: "invalid_request_error", code: "invalid_tools", message: "tool_choice requires at least one function tool"}
-		}
-		if named, ok := toolChoice.(map[string]any); ok {
-			function := named["function"].(map[string]any)
-			if !responsesChatToolsContainName(chatTools, function["name"].(string)) {
-				return 0, &anthropicMessagesTranslationError{typ: "invalid_request_error", code: "invalid_tools", message: "tool_choice references an unavailable function"}
-			}
-		}
-		payload["tool_choice"] = toolChoice
-	}
-	encoded, err := json.Marshal(payload)
-	if err != nil {
-		return 0, &anthropicMessagesTranslationError{typ: "invalid_request_error", code: "invalid_request", message: "Could not encode count_tokens payload"}
-	}
-	tokens := estimatePromptTokens(encoded)
-	// Account deterministically for any redacted_thinking data omitted from the
-	// translated chat body so token estimates reflect full conversation context.
+	_ = json.Unmarshal(body, &req)
 	var redactedBytes int64
 	for _, msg := range req.Messages {
 		var blocks []map[string]any

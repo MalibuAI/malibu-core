@@ -2,27 +2,43 @@ package billing
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"regexp"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
 	"time"
 )
 
-// SPEC-052-R006 per-API-key spend budgets.
+// SPEC-052-R006 per-API-key safety controls: spending budgets, rolling UTC
+// reset windows (daily/weekly/monthly), canonical allowed_models allowlists,
+// and once-per-period spend-alert webhooks.
 //
 // A request is attributed to the key that first admitted it with a prepaid
 // hold. Its cost is what it currently holds or has been charged on the
 // prepaid balance: for the fleet hold, the charged credits plus, while open,
 // the USDC and promo bounds; for a routed or media prepaid hold, its charge
-// or, until charged, its bound. prepaid_request_keys keeps, per request, how much of
-// that cost is counted toward the key (counted_credits) and how much is not
-// (base_credits: charges settled before the key took the request over or
-// before the key's last reset; holds still open then keep counting). prepaid_key_budgets keeps each key's
-// running spent_credits, the sum of counted_credits of its requests in the
-// current epoch. After every write that changes a request's cost the request
-// is synced: its cost is recomputed and the difference applied to the key, so
-// a budget check costs O(1) whatever the key's history.
+// or, until charged, its bound. prepaid_request_keys keeps, per request, how
+// much of that cost is counted toward the key (counted_credits) and how much
+// is not (base_credits: charges settled before the key took the request over
+// or before the key's last reset; holds still open then keep counting).
+// prepaid_key_budgets keeps each key's running spent_credits, the sum of
+// counted_credits of its requests in the current epoch. After every write that
+// changes a request's cost the request is synced: its cost is recomputed and
+// the difference applied to the key, so a budget check costs O(1) whatever the
+// key's history.
+//
+// When budget_interval is daily, weekly, or monthly, rollover happens
+// atomically inside the billing transaction whenever now crosses into a new
+// UTC period (budget_period_start_utc), rebasing open holds into a fresh epoch
+// without any cron race.
 //
 // An admission is checked after its hold is written, in the same immediate
 // transaction as the balance check; a refusal rolls the transaction back, so a
@@ -34,6 +50,12 @@ CREATE TABLE IF NOT EXISTS prepaid_key_budgets (
     budget_credits INTEGER CHECK(budget_credits IS NULL OR budget_credits >= 0),
     spent_credits INTEGER NOT NULL DEFAULT 0,
     epoch_unix_ns INTEGER NOT NULL DEFAULT 0 CHECK(epoch_unix_ns >= 0),
+    allowed_models_json TEXT NOT NULL DEFAULT '[]',
+    budget_interval TEXT NOT NULL DEFAULT 'none' CHECK(budget_interval IN ('none', 'daily', 'weekly', 'monthly')),
+    budget_period_start_utc TEXT NOT NULL DEFAULT '',
+    spend_alert_webhook_url TEXT NOT NULL DEFAULT '',
+    spend_alert_signing_secret TEXT NOT NULL DEFAULT '',
+    spend_alert_thresholds_json TEXT NOT NULL DEFAULT '[]',
     updated_at_utc TEXT NOT NULL,
     PRIMARY KEY(account_id, key_id)
 );
@@ -49,45 +71,385 @@ CREATE TABLE IF NOT EXISTS prepaid_request_keys (
     PRIMARY KEY(account_id, request_id)
 );
 CREATE INDEX IF NOT EXISTS idx_prepaid_request_keys_open ON prepaid_request_keys(account_id, key_id) WHERE open_hold = 1;
+CREATE TABLE IF NOT EXISTS prepaid_key_spend_alerts (
+    account_id TEXT NOT NULL,
+    key_id TEXT NOT NULL,
+    budget_period_start_utc TEXT NOT NULL,
+    threshold_pct INTEGER NOT NULL CHECK(threshold_pct >= 1 AND threshold_pct <= 100),
+    event_id TEXT NOT NULL,
+    spent_credits INTEGER NOT NULL CHECK(spent_credits >= 0),
+    budget_credits INTEGER NOT NULL CHECK(budget_credits > 0),
+    budget_interval TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'delivered', 'failed')),
+    attempts INTEGER NOT NULL DEFAULT 0 CHECK(attempts >= 0),
+    next_attempt_unix_ns INTEGER NOT NULL DEFAULT 0 CHECK(next_attempt_unix_ns >= 0),
+    last_result TEXT NOT NULL DEFAULT '',
+    created_at_utc TEXT NOT NULL,
+    updated_at_utc TEXT NOT NULL,
+    PRIMARY KEY(account_id, key_id, budget_period_start_utc, threshold_pct)
+);
+CREATE INDEX IF NOT EXISTS idx_prepaid_key_spend_alerts_pending
+    ON prepaid_key_spend_alerts(status, next_attempt_unix_ns)
+    WHERE status = 'pending';
 `
 
-// ErrKeyBudgetExceeded reports a hold the key's budget cannot cover, or a
-// retry of a request whose key differs from the caller's while either key has
-// a budget.
-var ErrKeyBudgetExceeded = errors.New("prepaid: key budget exceeded")
+const (
+	// MaxKeyAllowedModels bounds a key's canonical model allowlist.
+	MaxKeyAllowedModels = 50
+	// MaxKeyAllowedModelLen bounds each raw model ID string in allowed_models.
+	MaxKeyAllowedModelLen = 256
+	// MaxKeySpendAlertThresholds bounds the number of percentage thresholds per key.
+	MaxKeySpendAlertThresholds = 10
+
+	BudgetIntervalNone    = "none"
+	BudgetIntervalDaily   = "daily"
+	BudgetIntervalWeekly  = "weekly"
+	BudgetIntervalMonthly = "monthly"
+)
+
+var (
+	// ErrKeyBudgetExceeded reports a hold the key's budget cannot cover, or a
+	// retry of a request whose key differs from the caller's while either key has
+	// a budget.
+	ErrKeyBudgetExceeded = errors.New("prepaid: key budget exceeded")
+	// errKeyBudgetReached is the ErrKeyBudgetExceeded refusal of a request
+	// that would take the key past its budget (not an attribution clash).
+	errKeyBudgetReached = fmt.Errorf("%w: budget reached", ErrKeyBudgetExceeded)
+	// ErrKeyModelNotAllowed reports a request whose model is outside the key's
+	// non-empty allowed_models allowlist.
+	ErrKeyModelNotAllowed = errors.New("prepaid: model not allowed for key")
+	// ErrKeyAllowedModelsInvalid reports an invalid allowed_models value.
+	ErrKeyAllowedModelsInvalid = errors.New("prepaid: invalid allowed_models")
+	// ErrKeyBudgetIntervalInvalid reports an invalid budget_interval value.
+	ErrKeyBudgetIntervalInvalid = errors.New("prepaid: invalid budget_interval")
+	// ErrKeySpendAlertInvalid reports invalid spend-alert webhook or threshold settings.
+	ErrKeySpendAlertInvalid = errors.New("prepaid: invalid spend alert configuration")
+)
 
 var keyIDPattern = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,128}$`)
 
 // ValidKeyID reports a key id the budget tables accept.
 func ValidKeyID(keyID string) bool { return keyIDPattern.MatchString(keyID) }
 
-// KeyBudget is one key's budget and spend. BudgetCredits is nil when the key
-// has no budget.
+// ValidBudgetInterval reports whether interval is a supported budget reset window.
+func ValidBudgetInterval(interval string) bool {
+	switch interval {
+	case BudgetIntervalNone, BudgetIntervalDaily, BudgetIntervalWeekly, BudgetIntervalMonthly:
+		return true
+	default:
+		return false
+	}
+}
+
+// BudgetPeriodStart returns the deterministic UTC period start (RFC3339) for
+// interval at now, or "" when interval is "none". Weekly periods start on
+// Monday 00:00:00 UTC; monthly periods start on day 1 at 00:00:00 UTC.
+func BudgetPeriodStart(interval string, now time.Time) string {
+	t := now.UTC()
+	switch interval {
+	case BudgetIntervalDaily:
+		return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.UTC).Format(time.RFC3339)
+	case BudgetIntervalWeekly:
+		offset := (int(t.Weekday()) + 6) % 7 // Monday=0 .. Sunday=6
+		return time.Date(t.Year(), t.Month(), t.Day()-offset, 0, 0, 0, 0, time.UTC).Format(time.RFC3339)
+	case BudgetIntervalMonthly:
+		return time.Date(t.Year(), t.Month(), 1, 0, 0, 0, 0, time.UTC).Format(time.RFC3339)
+	default:
+		return ""
+	}
+}
+
+// CanonicalAllowedModelID normalizes a model ID through NormalizeModelKey and
+// PublicModelIDFor, returning the clean public ID when registered or the
+// normalized catalog key otherwise.
+func CanonicalAllowedModelID(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || len(trimmed) > MaxKeyAllowedModelLen {
+		return ""
+	}
+	norm := NormalizeModelKey(trimmed)
+	if norm == "" {
+		return ""
+	}
+	if pub := PublicModelIDFor(trimmed); pub != "" {
+		return pub
+	}
+	return norm
+}
+
+// NormalizeAllowedModels validates, canonicalizes, deduplicates, and sorts an
+// allowed_models list. Empty or nil returns an empty non-nil slice.
+func NormalizeAllowedModels(models []string) ([]string, error) {
+	if len(models) > MaxKeyAllowedModels {
+		return nil, ErrKeyAllowedModelsInvalid
+	}
+	if len(models) == 0 {
+		return []string{}, nil
+	}
+	seenNorm := make(map[string]struct{}, len(models))
+	out := make([]string, 0, len(models))
+	for _, raw := range models {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || len(trimmed) > MaxKeyAllowedModelLen {
+			return nil, ErrKeyAllowedModelsInvalid
+		}
+		norm := NormalizeModelKey(trimmed)
+		if norm == "" {
+			return nil, ErrKeyAllowedModelsInvalid
+		}
+		if _, dup := seenNorm[norm]; dup {
+			continue
+		}
+		seenNorm[norm] = struct{}{}
+		canon := PublicModelIDFor(trimmed)
+		if canon == "" {
+			canon = norm
+		}
+		out = append(out, canon)
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+// KeyModelAllowed reports whether model is permitted under allowedModels.
+// An empty allowlist allows all models; a non-empty allowlist fails closed.
+func KeyModelAllowed(allowedModels []string, model string) bool {
+	if len(allowedModels) == 0 {
+		return true
+	}
+	reqNorm := NormalizeModelKey(model)
+	if reqNorm == "" {
+		return false
+	}
+	for _, allowed := range allowedModels {
+		if NormalizeModelKey(allowed) == reqNorm {
+			return true
+		}
+	}
+	return false
+}
+
+// NormalizeSpendAlertThresholds validates, deduplicates, and sorts threshold
+// percentages in [1, 100].
+func NormalizeSpendAlertThresholds(thresholds []int) ([]int, error) {
+	if len(thresholds) > MaxKeySpendAlertThresholds {
+		return nil, ErrKeySpendAlertInvalid
+	}
+	if len(thresholds) == 0 {
+		return []int{}, nil
+	}
+	seen := make(map[int]struct{}, len(thresholds))
+	out := make([]int, 0, len(thresholds))
+	for _, pct := range thresholds {
+		if pct < 1 || pct > 100 {
+			return nil, ErrKeySpendAlertInvalid
+		}
+		if _, dup := seen[pct]; dup {
+			continue
+		}
+		seen[pct] = struct{}{}
+		out = append(out, pct)
+	}
+	sort.Ints(out)
+	return out, nil
+}
+
+// KeyBudget is one key's safety controls and spend. BudgetCredits is nil when
+// the key has no budget. SpendAlertSigningSecret is never serialized here.
 type KeyBudget struct {
-	KeyID         string `json:"key_id"`
-	BudgetCredits *int64 `json:"budget_credits"`
-	SpentCredits  int64  `json:"spent_credits"`
+	KeyID                   string   `json:"key_id"`
+	BudgetCredits           *int64   `json:"budget_credits"`
+	SpentCredits            int64    `json:"spent_credits"`
+	BudgetInterval          string   `json:"budget_interval"`
+	BudgetPeriodStart       string   `json:"budget_period_start,omitempty"`
+	AllowedModels           []string `json:"allowed_models"`
+	SpendAlertWebhookURL    string   `json:"spend_alert_webhook_url,omitempty"`
+	SpendAlertThresholdsPct []int    `json:"spend_alert_thresholds_pct"`
+	SpendAlertSecretSet     bool     `json:"spend_alert_secret_set"`
+}
+
+// KeyBudgetUpdate describes a partial update to one key's safety controls.
+type KeyBudgetUpdate struct {
+	SetBudgetCredits        bool
+	BudgetCredits           *int64
+	ResetSpent              bool
+	SetBudgetInterval       bool
+	BudgetInterval          string
+	SetAllowedModels        bool
+	AllowedModels           []string
+	SetSpendAlertWebhookURL bool
+	SpendAlertWebhookURL    string
+	SetSpendAlertThresholds bool
+	SpendAlertThresholdsPct []int
+	RotateSpendAlertSecret  bool
+}
+
+// KeySpendAlert is one pending per-key threshold crossing queued for async
+// signed webhook delivery.
+type KeySpendAlert struct {
+	AccountID         string
+	KeyID             string
+	BudgetPeriodStart string
+	ThresholdPct      int
+	EventID           string
+	SpentCredits      int64
+	BudgetCredits     int64
+	BudgetInterval    string
+	WebhookURL        string
+	SigningSecret     string
+	Attempts          int
+	CreatedAt         time.Time
+}
+
+// SetKeySpendAlertNotifier registers a non-blocking callback invoked after a
+// billing transaction commits new key spend-alert rows.
+func (s *Store) SetKeySpendAlertNotifier(fn func()) {
+	if fn == nil {
+		s.keySpendAlertNotify.Store(nil)
+		return
+	}
+	s.keySpendAlertNotify.Store(&fn)
+}
+
+func (s *Store) notifyKeySpendAlert() {
+	if fn := s.keySpendAlertNotify.Load(); fn != nil && *fn != nil {
+		(*fn)()
+	}
 }
 
 func (s *Store) ensureKeyBudgetTables(ctx context.Context) error {
 	if _, err := s.db.ExecContext(ctx, keyBudgetSchema); err != nil {
 		return fmt.Errorf("key budget schema: %w", err)
 	}
+	for _, item := range []struct {
+		column string
+		sql    string
+	}{
+		{"allowed_models_json", `ALTER TABLE prepaid_key_budgets ADD COLUMN allowed_models_json TEXT NOT NULL DEFAULT '[]'`},
+		{"budget_interval", `ALTER TABLE prepaid_key_budgets ADD COLUMN budget_interval TEXT NOT NULL DEFAULT 'none' CHECK(budget_interval IN ('none', 'daily', 'weekly', 'monthly'))`},
+		{"budget_period_start_utc", `ALTER TABLE prepaid_key_budgets ADD COLUMN budget_period_start_utc TEXT NOT NULL DEFAULT ''`},
+		{"spend_alert_webhook_url", `ALTER TABLE prepaid_key_budgets ADD COLUMN spend_alert_webhook_url TEXT NOT NULL DEFAULT ''`},
+		{"spend_alert_signing_secret", `ALTER TABLE prepaid_key_budgets ADD COLUMN spend_alert_signing_secret TEXT NOT NULL DEFAULT ''`},
+		{"spend_alert_thresholds_json", `ALTER TABLE prepaid_key_budgets ADD COLUMN spend_alert_thresholds_json TEXT NOT NULL DEFAULT '[]'`},
+	} {
+		exists, err := s.columnExists(ctx, "prepaid_key_budgets", item.column)
+		if err != nil {
+			return fmt.Errorf("key budget: check prepaid_key_budgets.%s: %w", item.column, err)
+		}
+		if exists {
+			continue
+		}
+		if _, err := s.db.ExecContext(ctx, item.sql); err != nil {
+			return fmt.Errorf("key budget: migrate prepaid_key_budgets.%s: %w", item.column, err)
+		}
+	}
 	return nil
 }
 
 type keyRow struct {
-	budget *int64
-	spent  int64
-	epoch  int64
+	budget                  *int64
+	spent                   int64
+	epoch                   int64
+	allowedModels           []string
+	budgetInterval          string
+	budgetPeriodStart       string
+	spendAlertWebhookURL    string
+	spendAlertSigningSecret string
+	spendAlertThresholds    []int
+}
+
+func parseStringSliceJSON(raw string) []string {
+	if raw == "" || raw == "[]" {
+		return []string{}
+	}
+	var out []string
+	if err := json.Unmarshal([]byte(raw), &out); err != nil || out == nil {
+		// An unreadable allowlist matches no model (fail closed) instead of
+		// reading as empty, which would allow every model.
+		return []string{unreadableAllowedModelsSentinel}
+	}
+	return out
+}
+
+// unreadableAllowedModelsSentinel stands for a stored allowlist that could not
+// be parsed; NormalizeModelKey maps no model ID to it.
+const unreadableAllowedModelsSentinel = "\x00unreadable-allowed-models"
+
+// alertOnKeyBudgetReached queues the key's 100% (and higher) spend-alert
+// thresholds after an admission was refused at the budget. The refused
+// transaction rolled back, so without this the 100% alert would rarely fire.
+func (s *Store) alertOnKeyBudgetReached(ctx context.Context, err error, accountID, keyID string, now time.Time) {
+	if keyID == "" || !errors.Is(err, errKeyBudgetReached) {
+		return
+	}
+	ctx = context.WithoutCancel(ctx)
+	enqueued := false
+	txErr := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		kr, ok, err := loadKeyRowTx(ctx, conn, accountID, keyID)
+		if err != nil || !ok {
+			return err
+		}
+		if kr, err = rolloverKeyRowTx(ctx, conn, accountID, keyID, kr, now); err != nil {
+			return err
+		}
+		if kr.budget == nil {
+			return nil
+		}
+		enqueued, err = enqueueKeySpendAlertsTx(ctx, conn, accountID, keyID, kr, true, now)
+		return err
+	})
+	if txErr == nil && enqueued {
+		s.notifyKeySpendAlert()
+	}
+}
+
+func parseIntSliceJSON(raw string) []int {
+	if raw == "" || raw == "[]" {
+		return []int{}
+	}
+	var out []int
+	if err := json.Unmarshal([]byte(raw), &out); err != nil || out == nil {
+		return []int{}
+	}
+	return out
+}
+
+func marshalStringSliceJSON(v []string) string {
+	if len(v) == 0 {
+		return "[]"
+	}
+	b, err := json.Marshal(v)
+	if err != nil {
+		return "[]"
+	}
+	return string(b)
+}
+
+func marshalIntSliceJSON(v []int) string {
+	if len(v) == 0 {
+		return "[]"
+	}
+	b, err := json.Marshal(v)
+	if err != nil {
+		return "[]"
+	}
+	return string(b)
 }
 
 func loadKeyRowTx(ctx context.Context, q allowanceDB, accountID, keyID string) (keyRow, bool, error) {
 	var r keyRow
 	var budget sql.NullInt64
+	var allowedJSON, thresholdsJSON string
 	err := q.QueryRowContext(ctx, `
-SELECT budget_credits, spent_credits, epoch_unix_ns FROM prepaid_key_budgets WHERE account_id = ? AND key_id = ?`,
-		accountID, keyID).Scan(&budget, &r.spent, &r.epoch)
+SELECT budget_credits, spent_credits, epoch_unix_ns,
+       allowed_models_json, budget_interval, budget_period_start_utc,
+       spend_alert_webhook_url, spend_alert_signing_secret, spend_alert_thresholds_json
+  FROM prepaid_key_budgets WHERE account_id = ? AND key_id = ?`,
+		accountID, keyID).Scan(
+		&budget, &r.spent, &r.epoch,
+		&allowedJSON, &r.budgetInterval, &r.budgetPeriodStart,
+		&r.spendAlertWebhookURL, &r.spendAlertSigningSecret, &thresholdsJSON,
+	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return keyRow{}, false, nil
 	}
@@ -98,6 +460,11 @@ SELECT budget_credits, spent_credits, epoch_unix_ns FROM prepaid_key_budgets WHE
 		v := budget.Int64
 		r.budget = &v
 	}
+	if r.budgetInterval == "" {
+		r.budgetInterval = BudgetIntervalNone
+	}
+	r.allowedModels = parseStringSliceJSON(allowedJSON)
+	r.spendAlertThresholds = parseIntSliceJSON(thresholdsJSON)
 	return r, true, nil
 }
 
@@ -118,6 +485,37 @@ ON CONFLICT(account_id, key_id) DO NOTHING`, accountID, keyID, now.UTC().Format(
 	}
 	r, _, err := loadKeyRowTx(ctx, q, accountID, keyID)
 	return r, err
+}
+
+// rolloverKeyRowTx atomically resets spent_credits inside the active billing
+// transaction when a key's rolling UTC budget_interval enters a new period.
+func rolloverKeyRowTx(ctx context.Context, q allowanceDB, accountID, keyID string, kr keyRow, now time.Time) (keyRow, error) {
+	if kr.budgetInterval == "" || kr.budgetInterval == BudgetIntervalNone {
+		return kr, nil
+	}
+	periodStart := BudgetPeriodStart(kr.budgetInterval, now)
+	// Roll forward only. Callers read the clock before taking the write
+	// lock, so a caller that waited across a boundary may hold an earlier
+	// period than the one already stored; rolling back would discard the
+	// stored period's settled spend. RFC3339 UTC strings compare in time
+	// order.
+	if periodStart == "" || (kr.budgetPeriodStart != "" && periodStart <= kr.budgetPeriodStart) {
+		return kr, nil
+	}
+	kr.budgetPeriodStart = periodStart
+	kr.epoch = max(now.UTC().UnixNano(), kr.epoch+1)
+	var err error
+	if kr.spent, err = rebaseKeyRequestsTx(ctx, q, accountID, keyID, kr.epoch); err != nil {
+		return keyRow{}, err
+	}
+	if _, err := q.ExecContext(ctx, `
+UPDATE prepaid_key_budgets
+   SET spent_credits = ?, epoch_unix_ns = ?, budget_period_start_utc = ?, updated_at_utc = ?
+ WHERE account_id = ? AND key_id = ?`,
+		kr.spent, kr.epoch, kr.budgetPeriodStart, now.UTC().Format(time.RFC3339Nano), accountID, keyID); err != nil {
+		return keyRow{}, fmt.Errorf("key budget: rollover: %w", err)
+	}
+	return kr, nil
 }
 
 // requestPrepaidCostTx is what a request holds or has been charged on the
@@ -236,12 +634,14 @@ type keyAdmission struct {
 	accountID, requestID string
 	keyID                string // key the request's cost is counted toward; "" for none
 	spentBefore          int64
+	alertEnqueued        bool
 }
 
 // prepareKeyAdmissionTx attributes the request to callerKey if it is new to
-// the budget tables, and refuses a retry whose attributed key differs from
-// the caller's while either key has a budget.
-func prepareKeyAdmissionTx(ctx context.Context, q allowanceDB, accountID, requestID, callerKey string, now time.Time) (keyAdmission, error) {
+// the budget tables, enforces the key's allowed_models allowlist (defense in
+// depth), performs atomic UTC period rollover if due, and refuses a retry
+// whose attributed key differs from the caller's while either key has a budget.
+func prepareKeyAdmissionTx(ctx context.Context, q allowanceDB, accountID, requestID, callerKey, model string, now time.Time) (keyAdmission, error) {
 	a := keyAdmission{accountID: accountID, requestID: requestID}
 	var attributed string
 	err := q.QueryRowContext(ctx, `
@@ -258,6 +658,17 @@ SELECT key_id FROM prepaid_request_keys WHERE account_id = ? AND request_id = ?`
 					return a, ErrKeyBudgetExceeded
 				}
 			}
+			// The caller's own allowlist applies even when it reuses a
+			// request id attributed to another key.
+			if callerKey != "" {
+				ckr, ok, err := loadKeyRowTx(ctx, q, accountID, callerKey)
+				if err != nil {
+					return a, err
+				}
+				if ok && len(ckr.allowedModels) > 0 && !KeyModelAllowed(ckr.allowedModels, model) {
+					return a, ErrKeyModelNotAllowed
+				}
+			}
 		}
 		a.keyID = attributed
 	case !errors.Is(err, sql.ErrNoRows):
@@ -266,6 +677,13 @@ SELECT key_id FROM prepaid_request_keys WHERE account_id = ? AND request_id = ?`
 		return a, nil
 	default:
 		kr, err := ensureKeyRowTx(ctx, q, accountID, callerKey, now)
+		if err != nil {
+			return a, err
+		}
+		if len(kr.allowedModels) > 0 && !KeyModelAllowed(kr.allowedModels, model) {
+			return a, ErrKeyModelNotAllowed
+		}
+		kr, err = rolloverKeyRowTx(ctx, q, accountID, callerKey, kr, now)
 		if err != nil {
 			return a, err
 		}
@@ -281,10 +699,21 @@ VALUES (?, ?, ?, ?, ?, 0, ?)`, accountID, requestID, callerKey, kr.epoch, base, 
 			return a, fmt.Errorf("key budget: attribute: %w", err)
 		}
 		a.keyID = callerKey
+		a.spentBefore = kr.spent
+		return a, nil
 	}
-	kr, _, err := loadKeyRowTx(ctx, q, accountID, a.keyID)
+	kr, ok, err := loadKeyRowTx(ctx, q, accountID, a.keyID)
 	if err != nil {
 		return a, err
+	}
+	if ok {
+		if len(kr.allowedModels) > 0 && !KeyModelAllowed(kr.allowedModels, model) {
+			return a, ErrKeyModelNotAllowed
+		}
+		kr, err = rolloverKeyRowTx(ctx, q, accountID, a.keyID, kr, now)
+		if err != nil {
+			return a, err
+		}
 	}
 	a.spentBefore = kr.spent
 	return a, nil
@@ -293,53 +722,136 @@ VALUES (?, ?, ?, ?, ?, 0, ?)`, accountID, requestID, callerKey, kr.epoch, base, 
 // finishKeyAdmissionTx syncs the request after its hold was written and
 // refuses the admission if the key is over its budget, or was already spent
 // out before it. The caller must roll back on ErrKeyBudgetExceeded.
-func finishKeyAdmissionTx(ctx context.Context, q allowanceDB, a keyAdmission, now time.Time) error {
+func finishKeyAdmissionTx(ctx context.Context, q allowanceDB, a *keyAdmission, now time.Time) error {
 	if a.keyID == "" {
 		return nil
 	}
-	kr, err := syncRequestKeyTx(ctx, q, a.accountID, a.requestID, now)
+	kr, enqueued, err := syncRequestKeyTx(ctx, q, a.accountID, a.requestID, now)
 	if err != nil {
 		return err
 	}
 	// Refuse past the budget, and refuse a key already at its budget anything
 	// that does not lower its spend (a zero bound included).
 	if kr.budget != nil && (kr.spent > *kr.budget || (a.spentBefore >= *kr.budget && kr.spent >= a.spentBefore)) {
-		return ErrKeyBudgetExceeded
+		return errKeyBudgetReached
 	}
+	a.alertEnqueued = enqueued
 	return nil
+}
+
+func thresholdReached(spent, budget int64, pct int) bool {
+	if budget <= 0 || pct <= 0 {
+		return false
+	}
+	if spent >= budget {
+		return true
+	}
+	// Both spent and budget are capped well below math.MaxInt64/100, but guard
+	// against overflow defensively.
+	if spent > math.MaxInt64/100 || budget > math.MaxInt64/100 {
+		return (spent / 100) >= (budget*int64(pct))/10000
+	}
+	return spent*100 >= budget*int64(pct)
+}
+
+func keySpendAlertEventID(accountID, keyID, periodKey string, pct int) string {
+	sum := sha256.Sum256([]byte(accountID + "|" + keyID + "|" + periodKey + "|" + strconv.Itoa(pct)))
+	return "evt_kba_" + hex.EncodeToString(sum[:12])
+}
+
+// maxPendingKeySpendAlertsPerAccount caps undelivered alerts per account;
+// further crossings are dropped until the queue drains.
+const maxPendingKeySpendAlertsPerAccount = 50
+
+// keySpendAlertsPerAccountPerSweep keeps one account's slow webhook from
+// taking every delivery slot in a sweep.
+const keySpendAlertsPerAccountPerSweep = 2
+
+// enqueueKeySpendAlertsTx queues the thresholds the key's spend has reached.
+// With refusedAtBudget it queues only thresholds of 100% and above: an
+// admission was refused because it would pass the budget, which says nothing
+// about lower thresholds. The stored spend is always the key's real spend.
+func enqueueKeySpendAlertsTx(ctx context.Context, q allowanceDB, accountID, keyID string, kr keyRow, refusedAtBudget bool, now time.Time) (bool, error) {
+	if kr.budget == nil || *kr.budget <= 0 || kr.spendAlertWebhookURL == "" || kr.spendAlertSigningSecret == "" || len(kr.spendAlertThresholds) == 0 {
+		return false, nil
+	}
+	periodKey := kr.budgetPeriodStart
+	if periodKey == "" {
+		periodKey = "epoch:" + strconv.FormatInt(kr.epoch, 10)
+	}
+	// Bound one account's share of the shared delivery queue.
+	var pending int
+	if err := q.QueryRowContext(ctx, `
+SELECT COUNT(*) FROM prepaid_key_spend_alerts WHERE account_id = ? AND status = 'pending'`, accountID).Scan(&pending); err != nil {
+		return false, fmt.Errorf("key budget: count pending spend alerts: %w", err)
+	}
+	if pending >= maxPendingKeySpendAlertsPerAccount {
+		return false, nil
+	}
+	nowStr := now.UTC().Format(time.RFC3339Nano)
+	enqueued := false
+	for _, pct := range kr.spendAlertThresholds {
+		reached := thresholdReached(kr.spent, *kr.budget, pct)
+		if refusedAtBudget {
+			reached = pct >= 100
+		}
+		if !reached {
+			continue
+		}
+		eventID := keySpendAlertEventID(accountID, keyID, periodKey, pct)
+		res, err := q.ExecContext(ctx, `
+INSERT OR IGNORE INTO prepaid_key_spend_alerts
+    (account_id, key_id, budget_period_start_utc, threshold_pct, event_id,
+     spent_credits, budget_credits, budget_interval, status, attempts,
+     next_attempt_unix_ns, last_result, created_at_utc, updated_at_utc)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, '', ?, ?)`,
+			accountID, keyID, periodKey, pct, eventID,
+			kr.spent, *kr.budget, kr.budgetInterval, now.UTC().UnixNano(), nowStr, nowStr)
+		if err != nil {
+			return false, fmt.Errorf("key budget: enqueue spend alert: %w", err)
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			enqueued = true
+		}
+	}
+	return enqueued, nil
 }
 
 // syncRequestKeyTx recomputes an attributed request's cost and applies the
 // change to its key's spend. A request last counted before the key's reset
 // keeps that amount as its base; only cost beyond it counts again.
-func syncRequestKeyTx(ctx context.Context, q allowanceDB, accountID, requestID string, now time.Time) (keyRow, error) {
+func syncRequestKeyTx(ctx context.Context, q allowanceDB, accountID, requestID string, now time.Time) (keyRow, bool, error) {
 	var keyID string
 	var epoch, base, counted int64
 	err := q.QueryRowContext(ctx, `
 SELECT key_id, epoch_unix_ns, base_credits, counted_credits FROM prepaid_request_keys WHERE account_id = ? AND request_id = ?`,
 		accountID, requestID).Scan(&keyID, &epoch, &base, &counted)
 	if errors.Is(err, sql.ErrNoRows) {
-		return keyRow{}, nil
+		return keyRow{}, false, nil
 	}
 	if err != nil {
-		return keyRow{}, fmt.Errorf("key budget: attribution lookup: %w", err)
+		return keyRow{}, false, fmt.Errorf("key budget: attribution lookup: %w", err)
 	}
 	kr, err := ensureKeyRowTx(ctx, q, accountID, keyID, now)
 	if err != nil {
-		return keyRow{}, err
+		return keyRow{}, false, err
+	}
+	kr, err = rolloverKeyRowTx(ctx, q, accountID, keyID, kr, now)
+	if err != nil {
+		return keyRow{}, false, err
 	}
 	if epoch != kr.epoch {
 		// After a reset only the request's settled charges stay out of the
 		// key's spend; its open holds count again until they settle.
 		settled, err := requestSettledCostTx(ctx, q, accountID, requestID)
 		if err != nil {
-			return keyRow{}, err
+			return keyRow{}, false, err
 		}
 		base, counted, epoch = settled, 0, kr.epoch
 	}
 	cost, err := requestPrepaidCostTx(ctx, q, accountID, requestID)
 	if err != nil {
-		return keyRow{}, err
+		return keyRow{}, false, err
 	}
 	// base is settled charges, which are never undone, so cost does not
 	// fall below it; min keeps that true if it ever did.
@@ -348,54 +860,133 @@ SELECT key_id, epoch_unix_ns, base_credits, counted_credits FROM prepaid_request
 	delta := next - counted
 	openHold, err := requestHasOpenHoldTx(ctx, q, accountID, requestID)
 	if err != nil {
-		return keyRow{}, err
+		return keyRow{}, false, err
 	}
 	if _, err := q.ExecContext(ctx, `
 UPDATE prepaid_request_keys SET epoch_unix_ns = ?, base_credits = ?, counted_credits = ?, open_hold = ?
  WHERE account_id = ? AND request_id = ?`, epoch, base, next, openHold, accountID, requestID); err != nil {
-		return keyRow{}, fmt.Errorf("key budget: sync request: %w", err)
+		return keyRow{}, false, fmt.Errorf("key budget: sync request: %w", err)
 	}
 	if delta != 0 {
 		if _, err := q.ExecContext(ctx, `
 UPDATE prepaid_key_budgets SET spent_credits = MAX(spent_credits + ?, 0)
  WHERE account_id = ? AND key_id = ?`, delta, accountID, keyID); err != nil {
-			return keyRow{}, fmt.Errorf("key budget: sync key: %w", err)
+			return keyRow{}, false, fmt.Errorf("key budget: sync key: %w", err)
 		}
 		kr.spent = max(kr.spent+delta, 0)
 	}
-	return kr, nil
+	enqueued, err := enqueueKeySpendAlertsTx(ctx, q, accountID, keyID, kr, false, now)
+	if err != nil {
+		return keyRow{}, false, err
+	}
+	return kr, enqueued, nil
 }
 
-// KeyBudgets lists the budget and spend of every key of the account that has
-// a budget or recorded prepaid spend.
+// KeyBudgets lists the safety controls and spend of every key of the account
+// that has a policy or recorded prepaid spend, applying any due UTC rollover.
 func (s *Store) KeyBudgets(ctx context.Context, accountID string) ([]KeyBudget, error) {
+	return s.KeyBudgetsAt(ctx, accountID, s.now().UTC())
+}
+
+// KeyBudgetsAt lists the account's key safety controls at now, rolling over
+// any rolling-interval keys whose UTC period has advanced.
+func (s *Store) KeyBudgetsAt(ctx context.Context, accountID string, now time.Time) ([]KeyBudget, error) {
 	if accountID == "" {
 		return nil, ErrPrepaidInvalid
 	}
-	rows, err := s.db.QueryContext(ctx, `
-SELECT key_id, budget_credits, spent_credits FROM prepaid_key_budgets WHERE account_id = ? ORDER BY key_id`, accountID)
+	out, staleKeys, err := s.readKeyBudgets(ctx, accountID, now)
 	if err != nil {
-		return nil, fmt.Errorf("key budget: list: %w", err)
+		return nil, err
+	}
+	if len(staleKeys) == 0 {
+		return out, nil
+	}
+	if err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		for _, keyID := range staleKeys {
+			kr, ok, err := loadKeyRowTx(ctx, conn, accountID, keyID)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				continue
+			}
+			if _, err := rolloverKeyRowTx(ctx, conn, accountID, keyID, kr, now); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	out, _, err = s.readKeyBudgets(ctx, accountID, now)
+	return out, err
+}
+
+func (s *Store) readKeyBudgets(ctx context.Context, accountID string, now time.Time) ([]KeyBudget, []string, error) {
+	rows, err := s.db.QueryContext(ctx, `
+SELECT key_id, budget_credits, spent_credits,
+       allowed_models_json, budget_interval, budget_period_start_utc,
+       spend_alert_webhook_url, spend_alert_signing_secret, spend_alert_thresholds_json
+  FROM prepaid_key_budgets WHERE account_id = ? ORDER BY key_id`, accountID)
+	if err != nil {
+		return nil, nil, fmt.Errorf("key budget: list: %w", err)
 	}
 	defer rows.Close()
 	out := []KeyBudget{}
+	var stale []string
 	for rows.Next() {
-		var b KeyBudget
+		var keyID string
+		var r keyRow
 		var budget sql.NullInt64
-		if err := rows.Scan(&b.KeyID, &budget, &b.SpentCredits); err != nil {
-			return nil, err
+		var allowedJSON, thresholdsJSON string
+		if err := rows.Scan(
+			&keyID, &budget, &r.spent,
+			&allowedJSON, &r.budgetInterval, &r.budgetPeriodStart,
+			&r.spendAlertWebhookURL, &r.spendAlertSigningSecret, &thresholdsJSON,
+		); err != nil {
+			return nil, nil, err
 		}
 		if budget.Valid {
 			v := budget.Int64
-			b.BudgetCredits = &v
+			r.budget = &v
 		}
-		out = append(out, b)
+		if r.budgetInterval == "" {
+			r.budgetInterval = BudgetIntervalNone
+		}
+		r.allowedModels = parseStringSliceJSON(allowedJSON)
+		r.spendAlertThresholds = parseIntSliceJSON(thresholdsJSON)
+		if r.budgetInterval != BudgetIntervalNone && r.budgetPeriodStart != BudgetPeriodStart(r.budgetInterval, now) {
+			stale = append(stale, keyID)
+		}
+		out = append(out, keyBudgetView(keyID, r))
 	}
-	return out, rows.Err()
+	return out, stale, rows.Err()
 }
 
 func keyBudgetView(keyID string, r keyRow) KeyBudget {
-	return KeyBudget{KeyID: keyID, BudgetCredits: r.budget, SpentCredits: r.spent}
+	interval := r.budgetInterval
+	if interval == "" {
+		interval = BudgetIntervalNone
+	}
+	allowed := r.allowedModels
+	if allowed == nil {
+		allowed = []string{}
+	}
+	thresholds := r.spendAlertThresholds
+	if thresholds == nil {
+		thresholds = []int{}
+	}
+	return KeyBudget{
+		KeyID:                   keyID,
+		BudgetCredits:           r.budget,
+		SpentCredits:            r.spent,
+		BudgetInterval:          interval,
+		BudgetPeriodStart:       r.budgetPeriodStart,
+		AllowedModels:           slices.Clone(allowed),
+		SpendAlertWebhookURL:    r.spendAlertWebhookURL,
+		SpendAlertThresholdsPct: slices.Clone(thresholds),
+		SpendAlertSecretSet:     r.spendAlertSigningSecret != "",
+	}
 }
 
 func nullableCredits(v *int64) any {
@@ -405,65 +996,249 @@ func nullableCredits(v *int64) any {
 	return *v
 }
 
-// SetKeyBudget sets (budget non-nil) or removes (nil) a key's budget. With
-// resetSpent the key's spend counts again from now. Removing a budget keeps
-// the key's spend and epoch.
-func (s *Store) SetKeyBudget(ctx context.Context, accountID, keyID string, budget *int64, resetSpent bool, now time.Time) (KeyBudget, error) {
-	if accountID == "" || !ValidKeyID(keyID) || (budget != nil && *budget < 0) {
-		return KeyBudget{}, ErrPrepaidInvalid
+// UpdateKeyBudget applies a partial update to one key's safety controls.
+// Returns a newly generated signing secret once when the webhook URL is first
+// configured, changed, or explicitly rotated.
+func (s *Store) UpdateKeyBudget(ctx context.Context, accountID, keyID string, u KeyBudgetUpdate, newSecret func() (string, error), now time.Time) (KeyBudget, string, error) {
+	if accountID == "" || !ValidKeyID(keyID) {
+		return KeyBudget{}, "", ErrPrepaidInvalid
+	}
+	if u.SetBudgetCredits && u.BudgetCredits != nil && *u.BudgetCredits < 0 {
+		return KeyBudget{}, "", ErrPrepaidInvalid
+	}
+	if u.SetBudgetInterval && !ValidBudgetInterval(u.BudgetInterval) {
+		return KeyBudget{}, "", ErrKeyBudgetIntervalInvalid
+	}
+	var normModels []string
+	if u.SetAllowedModels {
+		var err error
+		normModels, err = NormalizeAllowedModels(u.AllowedModels)
+		if err != nil {
+			return KeyBudget{}, "", err
+		}
+	}
+	var normThresholds []int
+	if u.SetSpendAlertThresholds {
+		var err error
+		normThresholds, err = NormalizeSpendAlertThresholds(u.SpendAlertThresholdsPct)
+		if err != nil {
+			return KeyBudget{}, "", err
+		}
 	}
 	var out KeyBudget
+	var returnedSecret string
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		kr, err := ensureKeyRowTx(ctx, conn, accountID, keyID, now)
 		if err != nil {
 			return err
 		}
-		kr.budget = budget
-		if resetSpent {
+		kr, err = rolloverKeyRowTx(ctx, conn, accountID, keyID, kr, now)
+		if err != nil {
+			return err
+		}
+		if u.SetBudgetCredits {
+			kr.budget = u.BudgetCredits
+		}
+		if u.SetBudgetInterval {
+			changed := u.BudgetInterval != kr.budgetInterval
+			kr.budgetInterval = u.BudgetInterval
+			if changed {
+				kr.budgetPeriodStart = BudgetPeriodStart(kr.budgetInterval, now)
+				// A new window starts from what is still open, not from
+				// spend counted under the old window.
+				kr.epoch = max(now.UTC().UnixNano(), kr.epoch+1)
+				if kr.spent, err = rebaseKeyRequestsTx(ctx, conn, accountID, keyID, kr.epoch); err != nil {
+					return err
+				}
+			}
+		}
+		if u.SetAllowedModels {
+			kr.allowedModels = normModels
+		}
+		if u.SetSpendAlertWebhookURL {
+			if u.SpendAlertWebhookURL == "" {
+				kr.spendAlertWebhookURL = ""
+				kr.spendAlertSigningSecret = ""
+			} else {
+				if u.SpendAlertWebhookURL != kr.spendAlertWebhookURL || kr.spendAlertSigningSecret == "" {
+					if newSecret == nil {
+						return ErrKeySpendAlertInvalid
+					}
+					sec, err := newSecret()
+					if err != nil {
+						return fmt.Errorf("key budget: new webhook secret: %w", err)
+					}
+					kr.spendAlertSigningSecret = sec
+					returnedSecret = sec
+				}
+				kr.spendAlertWebhookURL = u.SpendAlertWebhookURL
+				if !u.SetSpendAlertThresholds && len(kr.spendAlertThresholds) == 0 {
+					kr.spendAlertThresholds = []int{80, 100}
+				}
+			}
+		}
+		if u.SetSpendAlertThresholds {
+			kr.spendAlertThresholds = normThresholds
+		}
+		if u.RotateSpendAlertSecret {
+			if kr.spendAlertWebhookURL == "" {
+				return ErrKeySpendAlertInvalid
+			}
+			if returnedSecret == "" {
+				if newSecret == nil {
+					return ErrKeySpendAlertInvalid
+				}
+				sec, err := newSecret()
+				if err != nil {
+					return fmt.Errorf("key budget: rotate webhook secret: %w", err)
+				}
+				kr.spendAlertSigningSecret = sec
+				returnedSecret = sec
+			}
+		}
+		if u.ResetSpent {
 			kr.epoch = max(now.UTC().UnixNano(), kr.epoch+1)
 			if kr.spent, err = rebaseKeyRequestsTx(ctx, conn, accountID, keyID, kr.epoch); err != nil {
 				return err
 			}
 		}
 		if _, err := conn.ExecContext(ctx, `
-UPDATE prepaid_key_budgets SET budget_credits = ?, spent_credits = ?, epoch_unix_ns = ?, updated_at_utc = ?
- WHERE account_id = ? AND key_id = ?`, nullableCredits(kr.budget), kr.spent, kr.epoch, now.UTC().Format(time.RFC3339Nano), accountID, keyID); err != nil {
+UPDATE prepaid_key_budgets
+   SET budget_credits = ?, spent_credits = ?, epoch_unix_ns = ?,
+       allowed_models_json = ?, budget_interval = ?, budget_period_start_utc = ?,
+       spend_alert_webhook_url = ?, spend_alert_signing_secret = ?, spend_alert_thresholds_json = ?,
+       updated_at_utc = ?
+ WHERE account_id = ? AND key_id = ?`,
+			nullableCredits(kr.budget), kr.spent, kr.epoch,
+			marshalStringSliceJSON(kr.allowedModels), kr.budgetInterval, kr.budgetPeriodStart,
+			kr.spendAlertWebhookURL, kr.spendAlertSigningSecret, marshalIntSliceJSON(kr.spendAlertThresholds),
+			now.UTC().Format(time.RFC3339Nano), accountID, keyID); err != nil {
 			return fmt.Errorf("key budget: update: %w", err)
 		}
 		out = keyBudgetView(keyID, kr)
 		return nil
 	})
 	if err != nil {
-		return KeyBudget{}, err
+		return KeyBudget{}, "", err
 	}
-	return out, nil
+	return out, returnedSecret, nil
+}
+
+// SetKeyBudget sets (budget non-nil) or removes (nil) a key's budget. With
+// resetSpent the key's spend counts again from now. Removing a budget keeps
+// the key's spend and epoch.
+func (s *Store) SetKeyBudget(ctx context.Context, accountID, keyID string, budget *int64, resetSpent bool, now time.Time) (KeyBudget, error) {
+	out, _, err := s.UpdateKeyBudget(ctx, accountID, keyID, KeyBudgetUpdate{
+		SetBudgetCredits: true,
+		BudgetCredits:    budget,
+		ResetSpent:       resetSpent,
+	}, nil, now)
+	return out, err
 }
 
 // ResetKeySpend counts a key's spend again from now and keeps its budget.
 func (s *Store) ResetKeySpend(ctx context.Context, accountID, keyID string, now time.Time) (KeyBudget, error) {
-	if accountID == "" || !ValidKeyID(keyID) {
-		return KeyBudget{}, ErrPrepaidInvalid
+	out, _, err := s.UpdateKeyBudget(ctx, accountID, keyID, KeyBudgetUpdate{
+		ResetSpent: true,
+	}, nil, now)
+	return out, err
+}
+
+// PendingKeySpendAlerts returns due pending per-key spend alerts joined with
+// each key's current webhook URL and signing secret.
+func (s *Store) PendingKeySpendAlerts(ctx context.Context, limit int, now time.Time) ([]KeySpendAlert, error) {
+	if limit <= 0 {
+		limit = 50
 	}
-	var out KeyBudget
-	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		kr, err := ensureKeyRowTx(ctx, conn, accountID, keyID, now)
-		if err != nil {
-			return err
-		}
-		kr.epoch = max(now.UTC().UnixNano(), kr.epoch+1)
-		if kr.spent, err = rebaseKeyRequestsTx(ctx, conn, accountID, keyID, kr.epoch); err != nil {
-			return err
-		}
-		if _, err := conn.ExecContext(ctx, `
-UPDATE prepaid_key_budgets SET spent_credits = ?, epoch_unix_ns = ?, updated_at_utc = ?
- WHERE account_id = ? AND key_id = ?`, kr.spent, kr.epoch, now.UTC().Format(time.RFC3339Nano), accountID, keyID); err != nil {
-			return fmt.Errorf("key budget: reset: %w", err)
-		}
-		out = keyBudgetView(keyID, kr)
-		return nil
-	})
+	rows, err := s.db.QueryContext(ctx, `
+SELECT account_id, key_id, budget_period_start_utc, threshold_pct, event_id,
+       spent_credits, budget_credits, budget_interval,
+       spend_alert_webhook_url, spend_alert_signing_secret, attempts, created_at_utc
+  FROM (
+SELECT a.account_id, a.key_id, a.budget_period_start_utc, a.threshold_pct, a.event_id,
+       a.spent_credits, a.budget_credits, a.budget_interval,
+       b.spend_alert_webhook_url, b.spend_alert_signing_secret, a.attempts, a.created_at_utc,
+       a.next_attempt_unix_ns,
+       ROW_NUMBER() OVER (PARTITION BY a.account_id ORDER BY a.next_attempt_unix_ns ASC, a.created_at_utc ASC) AS account_rank
+  FROM prepaid_key_spend_alerts a
+  JOIN prepaid_key_budgets b ON b.account_id = a.account_id AND b.key_id = a.key_id
+ WHERE a.status = 'pending' AND a.next_attempt_unix_ns <= ?
+  )
+ WHERE account_rank <= ?
+ ORDER BY next_attempt_unix_ns ASC, created_at_utc ASC
+ LIMIT ?`, now.UTC().UnixNano(), keySpendAlertsPerAccountPerSweep, limit)
 	if err != nil {
-		return KeyBudget{}, err
+		return nil, fmt.Errorf("key spend alerts: pending: %w", err)
 	}
-	return out, nil
+	defer rows.Close()
+	out := make([]KeySpendAlert, 0)
+	for rows.Next() {
+		var a KeySpendAlert
+		var createdStr string
+		if err := rows.Scan(
+			&a.AccountID, &a.KeyID, &a.BudgetPeriodStart, &a.ThresholdPct, &a.EventID,
+			&a.SpentCredits, &a.BudgetCredits, &a.BudgetInterval,
+			&a.WebhookURL, &a.SigningSecret, &a.Attempts, &createdStr,
+		); err != nil {
+			return nil, err
+		}
+		if t, err := time.Parse(time.RFC3339Nano, createdStr); err == nil {
+			a.CreatedAt = t.UTC()
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+// ClaimKeySpendAlert atomically claims one delivery attempt so concurrent
+// workers cannot deliver the same attempt twice.
+func (s *Store) ClaimKeySpendAlert(ctx context.Context, a KeySpendAlert, claimLease time.Duration, now time.Time) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `
+UPDATE prepaid_key_spend_alerts
+   SET attempts = attempts + 1, next_attempt_unix_ns = ?, updated_at_utc = ?
+ WHERE account_id = ? AND key_id = ? AND budget_period_start_utc = ? AND threshold_pct = ?
+   AND status = 'pending' AND attempts = ?`,
+		now.UTC().Add(claimLease).UnixNano(), now.UTC().Format(time.RFC3339Nano),
+		a.AccountID, a.KeyID, a.BudgetPeriodStart, a.ThresholdPct, a.Attempts)
+	if err != nil {
+		return false, fmt.Errorf("key spend alerts: claim: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	return n == 1, nil
+}
+
+// RecordKeySpendAlertOutcome stores the result of a claimed delivery attempt.
+func (s *Store) RecordKeySpendAlertOutcome(ctx context.Context, a KeySpendAlert, delivered, exhausted bool, result string, nextRetryAt, now time.Time) error {
+	status := "pending"
+	nextUnix := nextRetryAt.UTC().UnixNano()
+	switch {
+	case delivered:
+		status = "delivered"
+		nextUnix = 0
+	case exhausted:
+		status = "failed"
+		nextUnix = 0
+	}
+	if _, err := s.db.ExecContext(ctx, `
+UPDATE prepaid_key_spend_alerts
+   SET status = ?, last_result = ?, next_attempt_unix_ns = ?, updated_at_utc = ?
+ WHERE account_id = ? AND key_id = ? AND budget_period_start_utc = ? AND threshold_pct = ?
+   AND status = 'pending' AND attempts = ?`,
+		status, result, nextUnix, now.UTC().Format(time.RFC3339Nano),
+		a.AccountID, a.KeyID, a.BudgetPeriodStart, a.ThresholdPct, a.Attempts); err != nil {
+		return fmt.Errorf("key spend alerts: record outcome: %w", err)
+	}
+	return nil
+}
+
+// PruneKeySpendAlerts deletes delivered and failed alerts last updated
+// before cutoff. Pending alerts are never pruned.
+func (s *Store) PruneKeySpendAlerts(ctx context.Context, cutoff time.Time) (int64, error) {
+	res, err := s.db.ExecContext(ctx, `
+DELETE FROM prepaid_key_spend_alerts
+ WHERE status IN ('delivered', 'failed') AND updated_at_utc < ?`, cutoff.UTC().Format(time.RFC3339Nano))
+	if err != nil {
+		return 0, fmt.Errorf("key spend alerts: prune: %w", err)
+	}
+	return res.RowsAffected()
 }

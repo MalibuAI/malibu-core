@@ -30,10 +30,12 @@ type Store struct {
 	mediaRateCard atomic.Pointer[config.MediaRateCard]
 	// videoInputRateCard is billing.video_input_rate_card in force (SPEC-005 §2.1d, #64).
 	videoInputRateCard atomic.Pointer[config.VideoInputRateCard]
-	db                 *sql.DB
-	readDB             atomic.Pointer[sql.DB]
-	now                func() time.Time
-	sqliteMetric       SQLiteMetrics
+	// keySpendAlertNotify wakes the async key spend-alert delivery worker after commit.
+	keySpendAlertNotify atomic.Pointer[func()]
+	db                  *sql.DB
+	readDB              atomic.Pointer[sql.DB]
+	now                 func() time.Time
+	sqliteMetric        SQLiteMetrics
 	// routeSnapshotDB is an optional same-file SQLite handle reserved for
 	// durable pre-dispatch route snapshots. It avoids queueing those writes
 	// behind request_log pool users while SQLite still serializes the writer

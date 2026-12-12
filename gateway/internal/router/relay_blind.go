@@ -157,6 +157,9 @@ func (s *Server) handleRelayBlindRouteReservations(w http.ResponseWriter, r *htt
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "relay_blind_route_reservation_invalid", "Invalid relay-blind route reservation")
 		return
 	}
+	if ok, _, _ := s.enforceKeyAllowedModelFor(w, r, authn.Bearer, req.Model); !ok {
+		return
+	}
 	routeReservationCap, ok := relayBlindRouteReservationTokenCap(req.InputTokenUpperBound, req.MaxOutputTokens)
 	if !ok {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "relay_blind_route_reservation_invalid", "Invalid relay-blind route reservation")
@@ -211,7 +214,7 @@ func relayBlindRequiresValid(raw json.RawMessage) bool {
 	return json.Unmarshal(raw, &requires) == nil && requires != nil && relayblind.ValidRequires(requires)
 }
 
-func (s *Server) rejectRelayBlindEnvelopeIfRequired(w http.ResponseWriter, r *http.Request, body []byte, accountID, keyID string, walletSession *walletSessionAuth) bool {
+func (s *Server) rejectRelayBlindEnvelopeIfRequired(w http.ResponseWriter, r *http.Request, body []byte, accountID, keyID string, allowedModels []string, walletSession *walletSessionAuth) bool {
 	present, valid := privacyRequested(r)
 	if present && privacyPoolIntentDenied(r, accountID, false) {
 		writePrivacyClassError(w, privacyClassDowngrade, privacyIntentDowngradeMessage(r, accountID, false))
@@ -267,6 +270,8 @@ func (s *Server) rejectRelayBlindEnvelopeIfRequired(w http.ResponseWriter, r *ht
 			s.rejectRelayBlindEnvelopePrecheck(w, r, accountID, walletSession, endpointFamily, body, status, code, message)
 			return true
 		}
+	} else if !enforceKeyAllowedModel(w, allowedModels, env.Model) {
+		return true
 	}
 	if walletSession == nil && relayBlindTokenBoundsInvalid(env.InputTokenUpperBound, env.MaxOutputTokens, env.ReservationTokenCap, relayBlindMaxOutputTokensForRequest(s, r)) {
 		s.rejectRelayBlindEnvelopePrecheck(w, r, accountID, walletSession, endpointFamily, body, http.StatusBadRequest, "relay_blind_envelope_invalid", "Invalid relay-blind request envelope")
@@ -453,6 +458,8 @@ func (s *Server) handleRelayBlindEndpointDisabledBody(w http.ResponseWriter, r *
 			s.rejectRelayBlindEnvelopePrecheck(w, r, relayBlindAccountID(authn), authn.WalletSession, endpointFamily, body, status, code, message)
 			return
 		}
+	} else if ok, _, _ := s.enforceKeyAllowedModelFor(w, r, authn.Bearer, env.Model); !ok {
+		return
 	}
 	if authn.WalletSession == nil && relayBlindTokenBoundsInvalid(env.InputTokenUpperBound, env.MaxOutputTokens, env.ReservationTokenCap, relayBlindMaxOutputTokensForAuth(s, authn)) {
 		s.rejectRelayBlindEnvelopePrecheck(w, r, relayBlindAccountID(authn), authn.WalletSession, endpointFamily, body, http.StatusBadRequest, "relay_blind_envelope_invalid", "Invalid relay-blind request envelope")

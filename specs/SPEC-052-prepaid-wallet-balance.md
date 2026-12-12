@@ -1,6 +1,6 @@
 # SPEC-052 - Prepaid Wallet Balance
 
-**Version:** 0.6.0
+**Version:** 0.7.0
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/Augustas11/macprovider/issues/2644
@@ -9,7 +9,7 @@ Issue: https://github.com/Augustas11/macprovider/issues/2644
 {
   "spec_id": "SPEC-052",
   "title": "Prepaid Wallet Balance",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "path": "specs/SPEC-052-prepaid-wallet-balance.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -177,10 +177,78 @@ revocation of another key from its check to its write. That serialization is
 in-process and relies on SPEC-006's single gateway instance: a multi-replica
 gateway MUST replace it with a shared per-account lock, or have the
 coordinator check and write in one transaction, before it scales out.
-`POST /auth/api-keys` refuses to rotate a key with a budget with 409
+`POST /auth/api-keys` refuses to rotate a key with a budget, non-empty
+`allowed_models`, or `spend_alert_webhook_url` with 409
 `key_budget_rotation_blocked`, and with 503 `key_budgets_unavailable` when the
 coordinator cannot say whether it has one; a coordinator without the
-key-budget route (404) holds no budget, so rotation goes ahead.
+key-budget route (404) holds no policy, so rotation goes ahead.
+
+#### Key Safety Controls (`allowed_models`, Rolling Budget Windows, & Spend-Alert Webhooks)
+
+`GET /v1/keys` and `PATCH /v1/keys/{key_id}` (and the internal coordinator
+`key-budgets` routes) extend each key's policy additively:
+
+- **`allowed_models`**: optional bounded array (at most 50 entries, each <= 256
+  chars) of canonical model IDs normalized through `NormalizeModelKey` and
+  `PublicModelIDFor` (empty `[]` or `null` allows all models). Requests outside
+  a non-empty allowlist MUST fail closed with HTTP `403` `permission_error` /
+  `model_not_allowed_for_key` before inference dispatch or hold admission (on
+  gateway chat, messages, responses, EHBP, relay-blind, image, and video routes
+  via `api_key_allowed_models`, and defense-in-depth inside coordinator prepaid
+  hold admission). The gateway keeps a mirror of each key's allowlist; a key
+  whose mirror row is missing or unreadable is re-read from the coordinator on
+  its first inference request, and the request fails closed with `503
+  key_budgets_unavailable` when the coordinator cannot answer. `PATCH`
+  invalidates the mirror before the coordinator update and rewrites it after,
+  so a failure at any point leaves the key re-read rather than stale. A
+  re-read stores only the caller's own key, only while its row is still
+  absent, so it never overwrites a newer value. A coordinator without the
+  key-budget route is treated as holding no policy for that request and is
+  not stored. The
+  coordinator check backs this up on prepaid-funded admissions only; an
+  unreadable stored allowlist matches no model. Deploy order: coordinator
+  first, then gateway; a gateway colour older than this change must not take
+  traffic once any key has an allowlist or webhook.
+- **`budget_interval`**: `none` (default, lifetime cap) | `daily` | `weekly`
+  (Monday 00:00:00 UTC) | `monthly` (1st of month 00:00:00 UTC), accompanied by
+  `budget_period_start` (RFC3339 UTC string or `null` when `none`). Period
+  rollover resets `spent_credits` atomically inside the billing transaction
+  whenever a new UTC period begins, rebasing open holds into a fresh epoch
+  without cron races. Rollover only moves forward in time. Changing
+  `budget_interval` starts a fresh epoch from the key's open holds.
+- **`spend_alert_webhook_url` & `spend_alert_thresholds_pct`**: optional HTTPS
+  webhook URL (port 443, public host, no credentials, no fragment; validated
+  via `webhook.ValidateURL`) and up to 10 unique integer thresholds in `[1,
+  100]` (defaulting to `[80, 100]` when a URL is first configured without
+  explicit thresholds). Setting, changing, or rotating (`rotate_spend_alert_secret:
+  true`) generates an HMAC-SHA256 signing secret (`whsec_...`) returned once as
+  `spend_alert_signing_secret` in the `PATCH` response and never returned on
+  `GET /v1/keys` (`spend_alert_secret_set: true`).
+  - Deliveries emit `key.budget_threshold` JSON events signed with both
+    `Malibu-Signature` and `X-Malibu-Signature` (`t=<unix>,v1=<hex>`) plus
+    `X-Malibu-Timestamp`, delivered asynchronously on a bounded worker pool
+    with short timeout (5s) and bounded retries (never blocking inference or
+    billing transactions).
+  - Dial-time SSRF enforcement via `net.Dialer.Control` blocks loopback, RFC
+    1918 private ranges, CGNAT `100.64.0.0/10`, link-local/metadata
+    `169.254.0.0/16`, IPv6 loopback/ULA/link-local, and IPv4-mapped IPv6
+    addresses, rejects redirects, and never logs webhook secrets or raw API
+    keys.
+  - Thresholds are evaluated on admitted spend (open holds included). An
+    admission refused at the budget still queues the 100% threshold (with
+    the key's real spend), so the 100% event fires; lower thresholds fire
+    only on real crossings. At most 50 undelivered alerts are queued per
+    account and each delivery sweep takes at most 2 per account; delivered
+    and failed alerts are deleted after 90 days.
+  - Firing is deduplicated once per `(account_id, key_id, budget_period_start,
+    threshold_pct)` (or current epoch when `budget_interval == "none"`).
+- **`current_key_locked` enforcement**: any key with `budget_credits`,
+  non-empty `allowed_models`, or `spend_alert_webhook_url` is locked (except
+  the sole active key of a key-only prepaid or instant-signup account). A
+  locked key MUST be rejected with `403 key_budget_locked` when attempting to
+  modify any safety control field via `PATCH /v1/keys/{key_id}` or revoke
+  another key, sees `spend_alert_webhook_url` masked to `"https://…"` on
+  `GET /v1/keys`, and MAY still revoke itself.
 
 ### SPEC-052-R007 - Low-balance alerts
 
@@ -313,6 +381,7 @@ one wallet top-up followed by one paid request through the Malibu gateway.
 
 ## 5. Changelog
 
+- 0.7.0 - Extend SPEC-052-R006 with per-key `allowed_models` allowlists (`403 model_not_allowed_for_key`), rolling UTC `budget_interval` (`none`|`daily`|`weekly`|`monthly`) atomic rollover, SSRF-safe HMAC-signed `spend_alert_webhook_url` + `spend_alert_thresholds_pct` with once-per-period deduplication, and extended `current_key_locked` enforcement across all new fields.
 - 0.6.0 - Add SPEC-052-R008 opt-in Stripe card top-up (`POST /v1/balance/stripe/checkout`), signed webhooks (`POST /v1/webhooks/stripe`), conservation-safe refund/dispute freeze + clawback offset, v1 affiliate exclusion, and auto-recharge (`GET`/`PATCH /v1/balance/auto-recharge`).
 - 0.5.0 - Add SPEC-052-R007 low-balance alerts: `GET`/`PUT /v1/balance/alerts`, `POST /v1/balance/alerts/test`, signed `balance.low` webhooks once per crossing with cooldown and retries, and SSRF-safe delivery.
 - 0.4.0 - Add the buyer key routes `GET /v1/keys` and `PATCH /v1/keys/{key_id}`, the `key_budget_rotation_blocked` and `key_budget_locked` refusals (a budgeted key cannot change budgets or revoke other keys, except the sole key of a key-only account), and the gateway's per-account key-management serialization (single instance) to SPEC-052-R006.

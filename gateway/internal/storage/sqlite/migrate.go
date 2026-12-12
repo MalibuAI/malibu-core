@@ -484,6 +484,12 @@ CREATE TABLE IF NOT EXISTS api_keys (
 CREATE INDEX IF NOT EXISTS idx_api_keys_hash ON api_keys(key_hash);
 CREATE INDEX IF NOT EXISTS idx_api_keys_account ON api_keys(account_id);
 
+CREATE TABLE IF NOT EXISTS api_key_allowed_models (
+	key_id TEXT PRIMARY KEY,
+	allowed_models_json TEXT NOT NULL DEFAULT '[]',
+	updated_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS api_key_events (
 	event_id INTEGER PRIMARY KEY AUTOINCREMENT,
 	key_id TEXT NOT NULL,

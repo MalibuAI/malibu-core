@@ -1467,15 +1467,18 @@ func (s *Store) CreateAPIKey(ctx context.Context, key storage.APIKey) error {
 func (s *Store) ValidateAPIKeyHash(ctx context.Context, keyHash []byte) (storage.KeyValidation, error) {
 	row := s.db.QueryRowContext(ctx, `
 		SELECT k.key_id, k.account_id, k.status, k.key_hash_prefix, k.created_at,
-		       a.status, a.quota_class, a.concurrency_class, a.privacy_required
+		       a.status, a.quota_class, a.concurrency_class, a.privacy_required,
+		       m.allowed_models_json
 		FROM api_keys k
 		JOIN accounts a ON a.account_id = k.account_id
+		LEFT JOIN api_key_allowed_models m ON m.key_id = k.key_id
 		WHERE k.key_hash = ?
 		LIMIT 1`, keyHash)
 	var validation storage.KeyValidation
 	var privacyRequired int
 	var created string
-	if err := row.Scan(&validation.KeyID, &validation.AccountID, &validation.KeyStatus, &validation.KeyHashPrefix, &created, &validation.AccountStatus, &validation.QuotaClass, &validation.ConcurrencyClass, &privacyRequired); err != nil {
+	var allowedJSON sql.NullString
+	if err := row.Scan(&validation.KeyID, &validation.AccountID, &validation.KeyStatus, &validation.KeyHashPrefix, &created, &validation.AccountStatus, &validation.QuotaClass, &validation.ConcurrencyClass, &privacyRequired, &allowedJSON); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return storage.KeyValidation{}, storage.ErrNotFound
 		}
@@ -1484,7 +1487,61 @@ func (s *Store) ValidateAPIKeyHash(ctx context.Context, keyHash []byte) (storage
 	validation.PrivacyRequired = privacyRequired != 0
 	validation.CreatedAt = decodeTime(created)
 	validation.Active = validation.KeyStatus == "active" && validation.AccountStatus == "active"
+	// No row, or an unreadable one, leaves the key unsynced so the caller
+	// re-reads the coordinator instead of treating it as unrestricted.
+	if allowedJSON.Valid {
+		var models []string
+		if err := json.Unmarshal([]byte(allowedJSON.String), &models); err == nil {
+			validation.AllowedModels = models
+			validation.AllowedModelsSynced = true
+		}
+	}
 	return validation, nil
+}
+
+// SetAPIKeyAllowedModels mirrors a key's canonical allowed_models allowlist in
+// gateway.db so inference routes can fail closed before dispatch without an
+// extra coordinator round-trip (SPEC-052-R006).
+func (s *Store) SetAPIKeyAllowedModels(ctx context.Context, keyID string, allowedModels []string, now time.Time) error {
+	if allowedModels == nil {
+		allowedModels = []string{}
+	}
+	raw, err := json.Marshal(allowedModels)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, `
+		INSERT INTO api_key_allowed_models(key_id, allowed_models_json, updated_at)
+		VALUES(?, ?, ?)
+		ON CONFLICT(key_id) DO UPDATE SET allowed_models_json = excluded.allowed_models_json, updated_at = excluded.updated_at`,
+		keyID, string(raw), encodeTime(now))
+	return err
+}
+
+// InsertAPIKeyAllowedModelsIfAbsent stores a re-read allowlist only when the
+// key has no mirror row, so a slow re-read never overwrites a newer value
+// written by a PATCH.
+func (s *Store) InsertAPIKeyAllowedModelsIfAbsent(ctx context.Context, keyID string, allowedModels []string, now time.Time) error {
+	if allowedModels == nil {
+		allowedModels = []string{}
+	}
+	raw, err := json.Marshal(allowedModels)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, `
+		INSERT INTO api_key_allowed_models(key_id, allowed_models_json, updated_at)
+		VALUES(?, ?, ?)
+		ON CONFLICT(key_id) DO NOTHING`,
+		keyID, string(raw), encodeTime(now))
+	return err
+}
+
+// InvalidateAPIKeyAllowedModels drops the key's mirror row, so the next
+// inference request re-reads the allowlist from the coordinator.
+func (s *Store) InvalidateAPIKeyAllowedModels(ctx context.Context, keyID string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM api_key_allowed_models WHERE key_id = ?`, keyID)
+	return err
 }
 
 func (s *Store) ListAPIKeys(ctx context.Context, accountID string) ([]storage.APIKeySummary, error) {

@@ -47,6 +47,10 @@ type KeyValidation struct {
 	KeyHashPrefix    string
 	Active           bool
 	CreatedAt        time.Time
+	AllowedModels    []string
+	// AllowedModelsSynced: the gateway holds a readable mirror of the key's
+	// allowed_models. False means it must be re-read from the coordinator.
+	AllowedModelsSynced bool
 }
 
 type OAuthState struct {

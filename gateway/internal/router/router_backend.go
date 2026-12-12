@@ -1164,6 +1164,8 @@ func (s *Server) callRoutedBillingJSON(ctx context.Context, path string, payload
 	case "insufficient_balance", "key_budget_exceeded", "allowance_exhausted":
 		st, typ, code, msg := buyerBalanceRefusal(env.Error.Code, "routed request")
 		return &routedBillingHTTPError{Status: st, Type: typ, Code: code, Message: msg}
+	case "model_not_allowed_for_key":
+		return &routedBillingHTTPError{Status: http.StatusForbidden, Type: "permission_error", Code: "model_not_allowed_for_key", Message: keyModelNotAllowedMessage}
 	case "routed_model_billing_unsupported":
 		return &routedBillingHTTPError{Status: http.StatusForbidden, Type: "permission_error", Code: "routed_model_billing_unsupported", Message: "Account billing mode is unsupported on routed models"}
 	case "routed_hold_conflict":

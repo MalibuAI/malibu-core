@@ -228,7 +228,7 @@ func (s *Server) cachedMediaRefusal(req mediaBillingAdmitRequest) *mediaBillingE
 // the stored hold before any of these checks).
 func mediaAdmitRefusalIsFinal(code string) bool {
 	switch code {
-	case "insufficient_balance", "key_budget_exceeded", "allowance_exhausted",
+	case "insufficient_balance", "key_budget_exceeded", "model_not_allowed_for_key", "allowance_exhausted",
 		"media_model_unpriced", "media_billing_unsupported", "invalid_request", "invalid_request_body":
 		return true
 	}

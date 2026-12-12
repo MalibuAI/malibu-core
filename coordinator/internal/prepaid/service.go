@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/augstar/macprovider-coordinator/internal/auth"
@@ -115,6 +116,8 @@ type Config struct {
 }
 
 type Service struct {
+	// keySpendAlertLastPrune: unix ns of the last spend-alert retention sweep.
+	keySpendAlertLastPrune     atomic.Int64
 	alertClient                *webhook.Client
 	alertClientOnce            sync.Once
 	cfg                        Config
@@ -230,6 +233,14 @@ func (s *Service) Run(ctx context.Context) {
 		go func() {
 			defer close(done)
 			s.runBalanceAlerts(ctx, store)
+		}()
+		defer func() { <-done }()
+	}
+	if store, ok := s.store.(KeySpendAlertStore); ok {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			s.runKeySpendAlerts(ctx, store)
 		}()
 		defer func() { <-done }()
 	}

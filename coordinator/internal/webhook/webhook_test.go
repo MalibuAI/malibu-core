@@ -107,3 +107,90 @@ func wrapDial(dial func(context.Context, string, string) (net.Conn, error), targ
 		return dial(ctx, network, target)
 	}
 }
+
+func TestXMalibuSignatureAndVerify(t *testing.T) {
+	var gotSig, gotXSig, gotTS string
+	var gotBody []byte
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotSig = r.Header.Get(SignatureHeader)
+		gotXSig = r.Header.Get(XSignatureHeader)
+		gotTS = r.Header.Get(XTimestampHeader)
+		gotBody, _ = io.ReadAll(r.Body)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	c := NewClient(Options{
+		AllowAddr: func(netip.Addr) bool { return true },
+		TLSConfig: srv.Client().Transport.(*http.Transport).TLSClientConfig,
+		Dial:      wrapDial((&net.Dialer{}).DialContext, srv.Listener.Addr().String()),
+	})
+	now := time.Date(2026, 4, 17, 12, 0, 0, 0, time.UTC)
+	secret := "whsec_verify_test_secret"
+	body := []byte(`{"type":"key.budget_threshold","threshold_pct":80}`)
+	res := c.Post(context.Background(), "https://hooks.example.com/spend", secret, "key.budget_threshold", "evt_1", body, now)
+	if !res.Delivered || res.Status != http.StatusNoContent {
+		t.Fatalf("Post: %+v", res)
+	}
+	if gotSig == "" || gotXSig != gotSig {
+		t.Fatalf("signature headers mismatch: Malibu-Signature=%q X-Malibu-Signature=%q", gotSig, gotXSig)
+	}
+	if gotTS != "1776427200" {
+		t.Fatalf("X-Malibu-Timestamp = %q, want 1776427200", gotTS)
+	}
+	if !VerifySignature(secret, gotXSig, gotBody, now.Add(30*time.Second), 5*time.Minute) {
+		t.Fatal("VerifySignature rejected valid signature")
+	}
+	if VerifySignature(secret, gotXSig, []byte(`{"tampered":true}`), now, 5*time.Minute) {
+		t.Fatal("VerifySignature accepted tampered body")
+	}
+	if VerifySignature("whsec_wrong", gotXSig, gotBody, now, 5*time.Minute) {
+		t.Fatal("VerifySignature accepted wrong secret")
+	}
+	if VerifySignature(secret, gotXSig, gotBody, now.Add(10*time.Minute), 5*time.Minute) {
+		t.Fatal("VerifySignature accepted expired timestamp")
+	}
+}
+
+func TestSSRFBlockedAddressesAndURLRules(t *testing.T) {
+	blockedIPs := []string{
+		"127.0.0.1", "127.0.0.53",
+		"10.0.0.1", "172.16.0.1", "192.168.1.1",
+		"100.64.0.1", "100.127.255.254", // CGNAT
+		"169.254.169.254",         // link-local / cloud metadata
+		"::1",                     // IPv6 loopback
+		"fc00::1", "fd12:3456::1", // IPv6 ULA
+		"fe80::1",                // IPv6 link-local
+		"::ffff:127.0.0.1",       // IPv4-mapped IPv6 loopback
+		"::ffff:10.0.0.1",        // IPv4-mapped IPv6 RFC1918
+		"::ffff:169.254.169.254", // IPv4-mapped IPv6 metadata
+		"::ffff:100.64.0.1",      // IPv4-mapped IPv6 CGNAT
+	}
+	for _, ip := range blockedIPs {
+		addr := netip.MustParseAddr(ip)
+		if PublicAddr(addr) {
+			t.Errorf("PublicAddr(%s) = true, want false", ip)
+		}
+	}
+	for _, pub := range []string{"1.1.1.1", "8.8.8.8", "2606:4700:4700::1111"} {
+		if !PublicAddr(netip.MustParseAddr(pub)) {
+			t.Errorf("PublicAddr(%s) = false, want true", pub)
+		}
+	}
+	for _, badURL := range []string{
+		"http://hooks.example.com/spend",
+		"https://user:pass@hooks.example.com/spend",
+		"https://hooks.example.com:8443/spend",
+		"https://hooks.example.com/spend#frag",
+		"https://169.254.169.254/latest/meta-data",
+		"https://127.0.0.1/hook",
+		"https://[::1]/hook",
+		"https://[::ffff:127.0.0.1]/hook",
+		"https://metadata.internal/hook",
+		"https://service.localhost/hook",
+	} {
+		if err := ValidateURL(badURL); err == nil {
+			t.Errorf("ValidateURL(%q) = nil, want error", badURL)
+		}
+	}
+}

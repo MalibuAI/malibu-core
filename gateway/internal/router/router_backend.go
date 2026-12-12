@@ -3023,7 +3023,8 @@ func (s *Server) dispatchRoutedChat(
 				return true
 			}
 		}
-		recordTargetOutcome(routedUpstreamTarget{baseURL: endpoint}, true, http.StatusOK, 0, time.Since(attemptWallStart), false)
+		wallDur := time.Since(attemptWallStart)
+		recordTargetOutcome(routedUpstreamTarget{baseURL: endpoint}, true, http.StatusOK, 0, wallDur, false)
 		if hasUsage && !(pTok == 0 && cTok == 0 && hasContent) {
 			if pTok > promptBound {
 				slog.Warn("routed upstream prompt tokens exceeded reserved bound",
@@ -3035,9 +3036,13 @@ func (s *Server) dispatchRoutedChat(
 			}
 			closeHoldWithVisual(pTok, cachedTok, cTok, visualTok, false, "completed")
 			s.enqueueFlopProof(reqID, admitResp.HoldID, flopProof, modelCfg.ID)
+			// Non-streaming routed responses do not separate prefill (TTFT) from
+			// decode duration; record cached prompt tokens and uptime only.
+			demand.setRoutedStats(0, 0, cachedTok, true)
 			demand.markTerminalOutcome(pTok, cTok, "ok", true)
 		} else {
 			closeHoldWithVisual(promptBound, 0, effectiveMaxTokens, visualTok, true, "completed_without_usage")
+			demand.setRoutedStats(0, 0, 0, false)
 			demand.markTerminalOutcome(promptBound, effectiveMaxTokens, "ok", true)
 		}
 		stripFlopHeaders(w.Header())
@@ -3055,6 +3060,7 @@ func (s *Server) dispatchRoutedChat(
 
 	// Streaming SSE response: first meaningful token already arrived in preTokenRes,
 	// so commit HTTP 200 and replay buffered metadata + first token chunk now.
+	firstTokenWall := time.Now()
 	if adapter := anthropicMessagesAdapterFromContext(r.Context()); adapter != nil {
 		adapter.setPromptEstimate(promptBound)
 	}
@@ -3187,6 +3193,7 @@ func (s *Server) dispatchRoutedChat(
 		return true
 	}
 	recordTargetOutcome(routedUpstreamTarget{baseURL: endpoint}, true, http.StatusOK, 0, preTokenRes.ttft, false)
+	decodeDur := time.Since(firstTokenWall)
 	if sawUsage {
 		if pTok > promptBound {
 			slog.Warn("routed upstream prompt tokens exceeded reserved bound",
@@ -3195,9 +3202,11 @@ func (s *Server) dispatchRoutedChat(
 		}
 		closeHoldWithVisual(pTok, cachedTok, cTok, visualTok, false, "completed")
 		s.enqueueFlopProof(reqID, admitResp.HoldID, flopProof, modelCfg.ID)
+		demand.setRoutedStats(preTokenRes.ttft, decodeDur, cachedTok, true)
 		demand.markTerminalOutcome(pTok, cTok, "ok", true)
 	} else {
 		closeHoldWithVisual(promptBound, 0, effectiveMaxTokens, visualTok, true, "completed_without_usage")
+		demand.setRoutedStats(preTokenRes.ttft, 0, 0, false)
 		demand.markTerminalOutcome(promptBound, effectiveMaxTokens, "ok", true)
 	}
 	return true

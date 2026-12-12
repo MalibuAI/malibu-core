@@ -87,6 +87,7 @@ type Server struct {
 	usageReadLimits          *requestRateLimiter
 	plansLimits              *requestRateLimiter
 	publicStatsLimits        *publicStatsRateLimiter
+	modelStats               *modelStatsAggregator
 	plansCatalogMu           sync.RWMutex
 	plansCatalogPayload      []byte
 	plansCatalogExpiresAt    time.Time
@@ -297,6 +298,7 @@ func New(cfg config.Config, store Store, oauth auth.OAuthProvider, opts ...Optio
 		usageReadLimits:          newRequestRateLimiter(),
 		plansLimits:              newRequestRateLimiter(),
 		publicStatsLimits:        newPublicStatsRateLimiter(),
+		modelStats:               newModelStatsAggregator(),
 		idlessDedupe:             newIdlessDedupeIndex(),
 		journal:                  discardSettlementJournal{},
 		journalAttempts:          newSettlementJournalAttempts(),

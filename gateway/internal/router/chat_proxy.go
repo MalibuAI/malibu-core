@@ -255,6 +255,10 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		attrs = append(attrs, timing.attrs(now)...)
 		slog.Info("chat completion", attrs...)
 		s.flushDemandTelemetry(r, demand, sw.statusCode)
+		// /v1/chat/completions, /v1/messages, and /v1/responses all delegate
+		// through handleChatCompletions, so recording here covers all buyer
+		// text-inference endpoints.
+		s.recordPublicModelStats(demand, timing, sw.statusCode, now)
 		if swarmRecordEligible {
 			s.recordSwarmUsage(r, accountID, swarmID, seatID, model, demand, sw.statusCode, w.Header().Get("X-MacProvider-Receipt"))
 		}

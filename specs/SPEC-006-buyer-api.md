@@ -1003,6 +1003,7 @@ This section is read-only design input and MUST NOT be treated as a place to pro
   - `GET /v1/rate-card` and `GET /v1/rate-card.sig` (unauthenticated public recommendation feed; same bytes as coordinator)
     - **Staleness bound (v0.9.36, `SPEC-006-R008`).** The gateway MUST NOT serve a cached rate-card body or signature older than 300 s, MUST cache and refresh the body and its signature as one unit, and MUST forward the coordinator's `Cache-Control` header (`public, max-age=300`) unchanged. A coordinator price change is therefore visible through the gateway plus one direct client cache that honors `max-age` within 600 s. This is the gateway half of the SPEC-005 §13.2 propagation contract (SPEC-005-R013 I3), which SPEC-005 owns; further caches are unbounded, and the feed is informational — buyer billing never reads it.
   - `GET /v1/stats/overview` (unauthenticated public SPEC-017 snapshot; same body as stats host)
+  - `GET /v1/stats/models` (unauthenticated public rolling 24h per-model live telemetry on `api.malibu.tech`: `ttft_p50_ms`, `ttft_p95_ms`, `decode_tok_per_s_p50`, `uptime_24h_pct`, `cache_hit_rate_pct`, `sample_count_24h`, keyed strictly by canonical public model ID with minimum observation floors (`uptime >= 5`, `percentiles >= 10`) and `Cache-Control: public, max-age=30`; maintained in-memory per gateway instance so the rolling window resets on restart and warms cleanly behind the observation floors; zero prompts, account IDs, pool/private models, or upstream/provider identifiers; `stats.malibu.tech/v1/stats/models` remains the SPEC-017 coordinator routability projection)
   - `GET /v1/network-stats` (compatibility alias for `/v1/stats/overview`)
   - `POST /v1/feedback`
   - OAuth callbacks at `/auth/github/callback` (and `/auth/email/callback` if email magic link is implemented)
@@ -1289,6 +1290,7 @@ The gateway MUST be restartable independently of the coordinator.
 - `GET /v1/rate-card`
 - `GET /v1/rate-card.sig`
 - `GET /v1/stats/overview`
+- `GET /v1/stats/models`
 - `GET /v1/network-stats` as an alias of `/v1/stats/overview`
 - `POST /v1/feedback`
 - `/auth/github/callback`

@@ -28,42 +28,48 @@ var demandTelemetryPruneInterval = time.Hour
 type demandTelemetryContextKey struct{}
 
 type demandTelemetryState struct {
-	mu                     sync.Mutex
-	startedAt              time.Time
-	requestID              string
-	accountID              string
-	buyerHash              string
-	trafficClass           string
-	requestedModel         string
-	routedModel            string
-	providerID             string
-	poolID                 string
-	engineClass            string
-	stream                 bool
-	structuredOutput       bool
-	toolsRequested         bool
-	maxOutputTokens        int64
-	requestedPromptTokens  int64
-	requestedOutputTokens  int64
-	promptTokens           int64
-	cachedPromptTokens     int64
-	completionTokens       int64
-	reasoningTokens        int64
-	totalTokens            int64
-	terminalResult         string
-	failureReason          string
-	eligibleProviderExists bool
-	substituted            bool
-	queueLatencyMs         int64
-	timeToFirstTokenMs     int64
-	providerPrefillMs      int64
-	providerDecodeMs       int64
-	outputTPSMilliTokens   int64
-	totalLatencyMs         int64
-	serving                servingTelemetrySnapshot
-	providerTiming         providerTimingLabels
-	verifiedUsageComplete  bool
-	suppressed             bool
+	mu                       sync.Mutex
+	startedAt                time.Time
+	requestID                string
+	accountID                string
+	buyerHash                string
+	trafficClass             string
+	requestedModel           string
+	routedModel              string
+	providerID               string
+	poolID                   string
+	engineClass              string
+	stream                   bool
+	structuredOutput         bool
+	toolsRequested           bool
+	maxOutputTokens          int64
+	requestedPromptTokens    int64
+	requestedOutputTokens    int64
+	promptTokens             int64
+	cachedPromptTokens       int64
+	completionTokens         int64
+	reasoningTokens          int64
+	totalTokens              int64
+	terminalResult           string
+	failureReason            string
+	eligibleProviderExists   bool
+	substituted              bool
+	queueLatencyMs           int64
+	timeToFirstTokenMs       int64
+	providerPrefillMs        int64
+	providerDecodeMs         int64
+	outputTPSMilliTokens     int64
+	totalLatencyMs           int64
+	serving                  servingTelemetrySnapshot
+	providerTiming           providerTimingLabels
+	verifiedUsageComplete    bool
+	tokenUsageObserved       bool
+	suppressed               bool
+	poolScoped               bool
+	routedTTFTMs             int64
+	routedDecodeDurationMs   int64
+	routedCachedPromptTokens int64
+	routedUsageObserved      bool
 }
 
 func newDemandTelemetryState(startedAt time.Time, requestID string) *demandTelemetryState {
@@ -113,6 +119,7 @@ func (d *demandTelemetryState) setRequest(chat chatRequest, poolID, engineClass 
 	d.structuredOutput = chat.hasStructuredOutput()
 	d.toolsRequested = demandToolsRequested(chat.Tools)
 	d.poolID = strings.TrimSpace(poolID)
+	d.poolScoped = d.poolScoped || config.IsPoolModelID(chat.Model) || d.poolID != ""
 	d.engineClass = strings.TrimSpace(engineClass)
 	if maxOutputTokens >= 0 {
 		d.maxOutputTokens = maxOutputTokens
@@ -185,6 +192,7 @@ func (d *demandTelemetryState) markVerifiedUsageComplete(tokenSource, outcome st
 func (d *demandTelemetryState) setTokenUsage(usage tokenUsage) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.tokenUsageObserved = true
 	d.promptTokens = maxInt64(usage.PromptTokens, 0)
 	d.cachedPromptTokens = maxInt64(usage.observedCachedTokens(), 0)
 	d.completionTokens = maxInt64(usage.CompletionTokens, 0)
@@ -285,6 +293,18 @@ func (d *demandTelemetryState) setRoutedPath(path string) {
 	d.serving.servedPath = path
 }
 
+func (d *demandTelemetryState) setRoutedStats(ttft, decodeDuration time.Duration, cachedPromptTokens int64, usageObserved bool) {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.routedTTFTMs = maxInt64(ttft.Milliseconds(), 0)
+	d.routedDecodeDurationMs = maxInt64(decodeDuration.Milliseconds(), 0)
+	d.routedCachedPromptTokens = maxInt64(cachedPromptTokens, 0)
+	d.routedUsageObserved = usageObserved
+}
+
 func (d *demandTelemetryState) resetForRoutedSpillover() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -300,6 +320,10 @@ func (d *demandTelemetryState) resetForRoutedSpillover() {
 	d.providerPrefillMs = 0
 	d.providerDecodeMs = 0
 	d.outputTPSMilliTokens = 0
+	d.routedTTFTMs = 0
+	d.routedDecodeDurationMs = 0
+	d.routedCachedPromptTokens = 0
+	d.routedUsageObserved = false
 	d.serving = servingTelemetrySnapshot{servedPath: "routed"}
 }
 

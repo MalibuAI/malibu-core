@@ -708,13 +708,17 @@ func (s *Server) dispatchSingleModelChat(
 					s.idlessDedupe.drop(dedupeFingerprint, requestID(r))
 					panic(recovered)
 				}
-				// A `models` attempt that never reached the buyer (its error
-				// is buffered for a possible fallback) owns no response:
-				// drop its claim, and do not finish the endpoint adapters,
-				// which belong to whichever attempt does reach the buyer.
+				// A buffered `models` attempt that will fall back owns no
+				// response: drop its claim and leave the endpoint adapters to
+				// the attempt that reaches the buyer. Otherwise its buffered
+				// response is the buyer's: deliver it now so the normal
+				// publish/drop decision below sees the real outcome.
 				if attemptW, ok := w.(*fallbackAttemptWriter); ok && !attemptW.committed {
-					s.idlessDedupe.drop(dedupeFingerprint, requestID(r))
-					return
+					if attemptW.shouldRetryPreStreamFallback(r.Context(), upCtx, fallbackAttemptLedgerFrom(r)) {
+						s.idlessDedupe.drop(dedupeFingerprint, requestID(r))
+						return
+					}
+					attemptW.flushBufferedToDst()
 				}
 				adapter := responsesAdapterFromContext(r.Context())
 				if adapter != nil {

@@ -201,6 +201,7 @@
         "gateway/internal/router/ehbp.go",
         "gateway/internal/router/router_backend.go",
         "gateway/internal/router/router_backend_adaptive.go",
+        "gateway/internal/router/router_fallback_sort.go",
         "gateway/internal/router/router_discovery.go",
         "gateway/internal/router/router_snapshot.go",
         "gateway/internal/router/responses.go",

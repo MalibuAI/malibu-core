@@ -19,6 +19,8 @@ type fallbackBillingHarness struct {
 	mu       sync.Mutex
 	admitted []string
 	closes   []recordedHoldClose
+	// admitFail makes the routed admit for these models answer 500.
+	admitFail map[string]bool
 }
 
 func (fh *fallbackBillingHarness) send(t *testing.T, body string, hdr map[string]string) *httptest.ResponseRecorder {
@@ -60,7 +62,12 @@ func newFallbackBillingHarness(t *testing.T, acct string, mod func(cfg *config.C
 			}
 			fh.mu.Lock()
 			fh.admitted = append(fh.admitted, req.Model)
+			fail := fh.admitFail[req.Model]
 			fh.mu.Unlock()
+			if fail {
+				http.Error(w, "boom", http.StatusInternalServerError)
+				return
+			}
 			writeJSON(w, http.StatusOK, routedBillingAdmitResponse{
 				HoldID: fmt.Sprintf("hold-%d", seq.Add(1)), BoundCredits: 1000, Funding: "prepaid", Day: req.Day,
 			})
@@ -208,5 +215,30 @@ func TestModelAndModelsTogetherCappedAtFiveCandidates(t *testing.T) {
 	}
 	if got, err := extractChatModelCandidates(models, "m1"); err != nil || len(got) != 5 {
 		t.Fatalf("model duplicating a models entry: got=%v err=%v, want 5 candidates", got, err)
+	}
+}
+
+// A routed admit that fails with a 5xx may still have created a hold (later
+// reaped at its bound), so it must not fall back.
+func TestModelsFallbackNeverRunsAfterAnUnconfirmedAdmit(t *testing.T) {
+	var aHits, bHits atomic.Int64
+	okA := okUpstream(t, "from-a", &aHits)
+	okB := okUpstream(t, "from-b", &bHits)
+	fh := newFallbackBillingHarness(t, "acct-fallback-admit5xx", func(cfg *config.Config) {
+		cfg.RouterBackend.Models = []config.RouterBackendModelConfig{
+			{ID: "model-a", UpstreamID: "model-a", BaseURL: okA.URL, MaxOutputTokens: 1024, ContextWindow: 32768},
+			{ID: "model-b", UpstreamID: "model-b", BaseURL: okB.URL, MaxOutputTokens: 1024, ContextWindow: 32768},
+		}
+	})
+	fh.mu.Lock()
+	fh.admitFail = map[string]bool{"model-a": true}
+	fh.mu.Unlock()
+	rec := fh.send(t, `{"models":["model-a","model-b"],"messages":[{"role":"user","content":"hi"}]}`, nil)
+	if rec.Code < 500 {
+		t.Fatalf("status=%d body=%s, want the admit failure passed through", rec.Code, rec.Body.String())
+	}
+	admitted, _ := fh.snapshot()
+	if len(admitted) != 1 || aHits.Load() != 0 || bHits.Load() != 0 {
+		t.Fatalf("fell back after an unconfirmed admit: admitted=%v a=%d b=%d", admitted, aHits.Load(), bHits.Load())
 	}
 }

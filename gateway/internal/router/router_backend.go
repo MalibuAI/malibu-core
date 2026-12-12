@@ -2438,6 +2438,12 @@ func (s *Server) dispatchRoutedChat(
 	})
 	admitCancel()
 	if admitErr != nil {
+		// Only a definite 4xx refusal proves no hold exists. A transport
+		// failure, coordinator 5xx or unreadable response may have created a
+		// hold that is later reaped at its bound: never fall back from it.
+		if admitErr.Status < 400 || admitErr.Status >= 500 {
+			markFallbackBilled(r)
+		}
 		if admitErr.Status == http.StatusConflict {
 			if claimLocalReservation {
 				if err := s.store.RefundReservation(context.Background(), subject.AccountID, reqID, s.now().Unix()); err != nil {
@@ -2592,6 +2598,8 @@ func (s *Server) dispatchRoutedChat(
 	if err := s.journal.WriteEffect(journalRec); err != nil {
 		slog.Error("routed dispatch journal write failed; closing hold before dispatch",
 			"account_id", subject.AccountID, "request_id", reqID, "hold_id", admitResp.HoldID, "error", err)
+		// The hold may stay open if this close fails: never fall back from here.
+		markFallbackBilled(r)
 		for attempt := 0; attempt < 2; attempt++ {
 			if cErr := s.closeRoutedBilling(context.Background(), routedBillingCloseRequest{
 				HoldID:       admitResp.HoldID,

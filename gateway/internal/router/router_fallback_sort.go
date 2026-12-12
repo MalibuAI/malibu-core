@@ -473,6 +473,7 @@ func (w *fallbackAttemptWriter) flushBufferedToDst() {
 	if code == 0 {
 		code = http.StatusInternalServerError
 	}
+	w.committed = true
 	w.copyHeadersToDst()
 	w.dst.WriteHeader(code)
 	if w.buf.Len() > 0 {
@@ -516,7 +517,7 @@ func (w *fallbackAttemptWriter) shouldRetryPreStreamFallback(ctx, upCtx context.
 	case "quota_exhausted", "duplicate_request_id", "wallet_session_storage_conflict",
 		"invalid_request", "invalid_request_body", "invalid_sort_header",
 		"n_must_be_1", "unsupported_sampling_parameter", "invalid_conversation_tag",
-		"settlement_failed", "privacy_mode_unsatisfied", "tool_calls_dropped",
+		"settlement_failed", "privacy_mode_unsatisfied", "tool_calls_dropped", "routed_billing_unavailable",
 		"quota_reservation_failed", "request_timeout", "provider_timeout":
 		return false
 	}

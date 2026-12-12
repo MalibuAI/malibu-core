@@ -1,7 +1,9 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.108 (2026-12-11, Unapplied sampling controls)
+**Version:** 0.9.109 (2026-12-12, `models` fallback, X-Malibu-Sort, routed sticky affinity)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.33, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.109 (2026-12-12, Related: MalibuAI/malibu-core#152):** Add §5.4.6: OpenRouter-compatible `models` fallback (at most 5 distinct candidates with `model`; pre-stream only; a candidate is retried only after an attempt proven uncharged; buyer-supplied request identities are served by the first candidate only), the `X-Malibu-Sort` header (`latency`, `throughput`, `price`, and fail-closed `privacy` pinned to the TEE route's host), and routed-lane sticky prefix affinity. New permanent code: `invalid_sort_header`; the existing `privacy_mode_unsatisfied` also covers an unsatisfiable `privacy` sort.
 
 **Change log v0.9.108 (2026-12-11):** Amend §5.4. `logit_bias`, `top_logprobs` and `min_p` join the probed-capability rule already used for `logprobs: true`: a request with a non-neutral value routes only to a provider whose live `probed_capabilities` report for the model includes that field. When a provider serves the model but none qualifies, the coordinator returns HTTP 400 `unsupported_sampling_parameter` with `param`. A provider whose runtime does not apply a control MUST NOT report it and MUST reject a non-neutral value before generation or billing, including after relay-blind decryption; coordinators surface that as a non-retryable 400. Malformed values are `invalid_request`. New permanent code: `unsupported_sampling_parameter`.
 
@@ -2241,7 +2243,7 @@ NOT establish image qualification.
    Empty arrays, oversized arrays (`> 5`), `null`, non-array values, or
    non-string/blank elements MUST fail closed with HTTP 400 `invalid_request`.
    `model` and `models` together MUST name at most 5 distinct candidates
-   (`model`, when present, is tried first). Each candidate is normalized and
+   (`model`, when present, is tried first unless `X-Malibu-Sort` reorders the candidates). Each candidate is normalized and
    deduplicated through `PublicModelIDFor` / `NormalizeModelKey` while
    enforcing per-model tier, free-SKU, and video-input gates. A request that
    carries a buyer-supplied identity (a UUID `X-Request-ID` or an

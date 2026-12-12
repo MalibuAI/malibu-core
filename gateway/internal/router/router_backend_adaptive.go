@@ -23,19 +23,19 @@ import (
 )
 
 const (
-	routedScoreWindowCap        = 32
-	routedScoreWindowTTL        = 5 * time.Minute
-	routedScoreHalfLife         = 60 * time.Second
-	defaultAdaptiveHysteresis   = 0.08
-	defaultRateLimitCooldown    = 15 * time.Second
-	maxRateLimitCooldown        = 60 * time.Second
-	maxRateLimitRetryAfter      = 120 * time.Second
-	rateLimitStreakResetWindow  = 60 * time.Second
-	defaultTTFTBucketCount      = 4
-	defaultTTFTBucketCap        = 128
-	defaultTTFTMinLearnSamples  = 5
-	defaultTTFTMinCutoffMs      = 500
-	defaultPreTokenBufferChunks = 16
+	routedScoreWindowCap          = 32
+	routedScoreWindowTTL          = 5 * time.Minute
+	routedScoreHalfLife           = 60 * time.Second
+	defaultAdaptiveHysteresis     = 0.08
+	defaultRateLimitCooldown      = 15 * time.Second
+	maxRateLimitCooldown          = 60 * time.Second
+	maxRateLimitRetryAfter        = 120 * time.Second
+	rateLimitStreakResetWindow    = 60 * time.Second
+	defaultTTFTBucketCount        = 4
+	defaultTTFTBucketCap          = 128
+	defaultTTFTMinLearnSamples    = 5
+	defaultTTFTMinCutoffMs        = 500
+	defaultPreTokenBufferChunks   = 16
 	defaultPreTokenBufferBytes    = 128 << 10
 	maxPreTokenKeepaliveBytes     = 64 << 10
 	routedPrefixAffinityMaxCap    = 4096

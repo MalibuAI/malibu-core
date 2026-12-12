@@ -135,11 +135,11 @@ func TestModelsFallbackValidationAcrossEndpoints(t *testing.T) {
 }
 
 type recordedHoldClose struct {
-	HoldID       string  `json:"hold_id"`
-	PromptTokens int64   `json:"prompt_tokens"`
-	CompTokens   int64   `json:"completion_tokens"`
-	UseBound     bool    `json:"use_bound"`
-	SettleReason string  `json:"settle_reason"`
+	HoldID       string `json:"hold_id"`
+	PromptTokens int64  `json:"prompt_tokens"`
+	CompTokens   int64  `json:"completion_tokens"`
+	UseBound     bool   `json:"use_bound"`
+	SettleReason string `json:"settle_reason"`
 }
 
 func TestModelsFallbackOrderingSingleHoldZeroDoubleChargeAcrossAllEndpoints(t *testing.T) {

@@ -669,6 +669,104 @@ class ProvenanceTest(unittest.TestCase):
         self.assertIn("must be 40 hex while pinned", r.stderr)
 
 
+    # Minimal pinned compose text in the shape image_inputs.read_pins parses.
+    @staticmethod
+    def pinned_text(gateway: str = "1" * 64, router: str = "2" * 64, tag: str = "staging") -> str:
+        return (f"# {tag}\nx-malibu-pin-state: pinned\nservices:\n  gateway:\n"
+                f"    # image-source-commit: {'a' * 40}\n    # image-inputs-id: {'b' * 64}\n"
+                f"    image: &gateway_image ghcr.io/malibuai/malibu-core-gateway@sha256:{gateway}\n"
+                f"  tee-router:\n    # image-source-commit: {'a' * 40}\n    # image-inputs-id: {'b' * 64}\n"
+                f"    image: ghcr.io/malibuai/malibu-core-tee-router@sha256:{router}\n")
+
+    def prod_repo(self, tmp: str, prod_text: str | None = None) -> Path:
+        repo = self.repo(tmp)
+        (repo / "deploy/tee/docker-compose.staging.yaml").write_text(self.pinned_text())
+        (repo / "deploy/tee/docker-compose.prod.yaml").write_text(
+            self.pinned_text(tag="prod") if prod_text is None else prod_text)
+        self.commit_on_main(repo, "prod compose")
+        return repo
+
+    def test_prod_target_checks_the_prod_compose_file(self) -> None:
+        with TemporaryDirectory() as tmp:
+            repo = self.prod_repo(tmp)
+            seen: list[str] = []
+
+            def pin_check(r: Path, compose_text: str, base: str) -> str:
+                seen.append(compose_text)
+                return self.pin_ok(r, compose_text, base)
+            errs, notes = self.run_prov(repo, target="prod", pin_check=pin_check)
+            self.assertEqual(errs, [])
+            self.assertEqual(seen, [self.pinned_text(tag="prod")])
+            self.assertIn("target: prod (deploy/tee/docker-compose.prod.yaml)", notes)
+            self.assertTrue(any("whose pins the prod file was checked to equal" in n for n in notes), notes)
+            # The default target is unchanged: staging's compose file is the one checked.
+            seen.clear()
+            errs, notes = self.run_prov(repo, pin_check=pin_check)
+            self.assertEqual(errs, [])
+            self.assertEqual(seen, [self.pinned_text()])
+            self.assertIn("target: staging (deploy/tee/docker-compose.staging.yaml)", notes)
+
+    def test_prod_target_pins_proof_is_the_last_prod_compose_change(self) -> None:
+        with TemporaryDirectory() as tmp:
+            repo = self.prod_repo(tmp)
+            prod_change = git(repo, "rev-parse", "HEAD").strip()
+            (repo / "other").write_text("x\n")
+            self.commit_on_main(repo, "later, compose files unchanged")
+            errs, _ = self.run_prov(repo, target="prod", gh=self.gh_green(red=frozenset({prod_change})))
+            self.assertTrue(any("last compose change (pins proof) " + prod_change in e for e in errs), errs)
+            # A later prod-only edit moves prod's pins proof but not staging's.
+            (repo / "deploy/tee/docker-compose.prod.yaml").write_text(self.pinned_text(tag="prod v2"))
+            prod_v2 = self.commit_on_main(repo, "prod-only edit")
+            errs, _ = self.run_prov(repo, target="prod", gh=self.gh_green(red=frozenset({prod_v2})))
+            self.assertTrue(any("for the deployed commit " + prod_v2 in e for e in errs), errs)
+            errs, _ = self.run_prov(repo, target="staging", gh=self.gh_green(red=frozenset({prod_v2})))
+            self.assertTrue(any("deployed commit " + prod_v2 in e for e in errs), errs)
+            self.assertFalse(any("pins proof" in e for e in errs), errs)
+            # Staging's own pins proof is still required for prod (prod reuses staging's pins).
+            errs, _ = self.run_prov(repo, prod_v2, target="prod", gh=self.gh_green(red=frozenset({prod_change})))
+            self.assertTrue(any("last staging compose change (pins proof) " + prod_change in e for e in errs), errs)
+
+    def test_prod_target_fails_when_prod_pins_differ_from_staging(self) -> None:
+        for name, text in {
+            "gateway digest": self.pinned_text(gateway="3" * 64, tag="prod"),
+            "tee-router digest": self.pinned_text(router="4" * 64, tag="prod"),
+            "unpinned": self.pinned_text(tag="prod").replace("pin-state: pinned", "pin-state: unpinned"),
+        }.items():
+            with self.subTest(name), TemporaryDirectory() as tmp:
+                repo = self.prod_repo(tmp, text)
+                errs, _ = self.run_prov(repo, target="prod")
+                self.assertTrue(any("docker-compose.prod.yaml:" in e and "differ from docker-compose.staging.yaml" in e
+                                    for e in errs), errs)
+                # Staging alone is unaffected by the prod file.
+                self.assertEqual(self.run_prov(repo, target="staging")[0], [])
+
+    def test_prod_target_without_prod_compose_fails(self) -> None:
+        with TemporaryDirectory() as tmp:
+            errs, _ = self.run_prov(self.repo(tmp), target="prod")
+            self.assertTrue(any("deploy/tee/docker-compose.prod.yaml is missing" in e for e in errs), errs)
+
+    def test_unknown_target_is_refused(self) -> None:
+        with TemporaryDirectory() as tmp:
+            errs, _ = self.run_prov(self.repo(tmp), target="production")
+            self.assertTrue(errs and "unknown target 'production'" in errs[0], errs)
+            self.assertFalse(self.export.exists())
+
+    def test_cli_passes_target_to_provenance(self) -> None:
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "app_compose.json"
+            path.write_bytes(b"{}")
+            for argv, want in (([], "staging"), (["--target", "prod"], "prod"), (["--target", "staging"], "staging")):
+                with self.subTest(argv), \
+                        mock.patch.object(vac, "provenance", return_value=(["stop"], [])) as prov, \
+                        redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                    self.assertEqual(vac.main([str(path), "--no-fetch", "--commit", "x", *argv]), 1)
+                    self.assertEqual(prov.call_args.kwargs["target"], want)
+
+    def test_real_prod_compose_pins_equal_staging(self) -> None:
+        prod = (vac.DEPLOY_DIR / "docker-compose.prod.yaml").read_text()
+        self.assertEqual(vac.prod_pin_parity(prod, COMPOSE), [])
+
+
     def test_verify_prod_target(self) -> None:
         prod_compose = (vac.DEPLOY_DIR / "docker-compose.prod.yaml").read_text()
         prod_phala = vac.tomllib.loads((vac.DEPLOY_DIR / "phala.prod.toml").read_text())

@@ -1,55 +1,52 @@
-# macprovider-verify
+# malibu-verify
 
-Buyer-side verification for SPEC-015 signed inference receipts.
+Buyer-side verification for Malibu: SPEC-015 signed inference receipts, and TEE gateway attestation (`tee` subcommand).
 
-`macprovider-verify` checks an `X-MacProvider-Receipt` value against the buyer's recorded request and response, resolves the provider receipt key, and returns a deterministic `valid`, `invalid`, or `inconclusive` result.
+`malibu-verify` is the current name of the verifier. `macprovider-verify` is the same CLI under its original name, still built for backward compatibility; every command below works with either binary.
 
-## Install
+`malibu-verify` checks an `X-MacProvider-Receipt` value against the buyer's recorded request and response, resolves the provider receipt key, and returns a deterministic `valid`, `invalid`, or `inconclusive` result. `malibu-verify tee` checks the attestation of a Malibu TEE gateway.
 
-Release artifacts are published on tags named `verify-v<version>`, for example `verify-v1.1.1`. `verify-v1.1.0` and `verify-v1.0.0` are deprecated: both default `--provider-id` key lookup to `coordinator.streamvc.live`, which is not Malibu infrastructure. Pass `--pubkey` or `--coordinator https://coordinator.malibu.tech` on those binaries. `verify-v1.1.0` also rejects current v0.3 buyer receipts (`model_hash` present); no flag works around that. Upgrade to `verify-v1.1.1`.
+## Build from source
 
-### macOS Apple Silicon
+Source: [MalibuAI/malibu-core](https://github.com/MalibuAI/malibu-core), directory `verify/`. The verifier is pure Go (no cgo) and needs the Go version named in [`go.mod`](go.mod).
 
-```sh
-VERSION=1.1.1
-gh release download "verify-v${VERSION}" --repo Augustas11/macprovider \
-  --pattern "macprovider-verify-${VERSION}-darwin-arm64" \
-  --pattern "macprovider-verify-${VERSION}-darwin-arm64.sha256"
-shasum -a 256 -c "macprovider-verify-${VERSION}-darwin-arm64.sha256"
-chmod +x "macprovider-verify-${VERSION}-darwin-arm64"
-sudo install -m 0755 "macprovider-verify-${VERSION}-darwin-arm64" /usr/local/bin/macprovider-verify
-```
-
-### macOS Intel
+From a checkout of `MalibuAI/malibu-core`, build and check the TEE gateway:
 
 ```sh
-VERSION=1.1.1
-gh release download "verify-v${VERSION}" --repo Augustas11/macprovider \
-  --pattern "macprovider-verify-${VERSION}-darwin-amd64" \
-  --pattern "macprovider-verify-${VERSION}-darwin-amd64.sha256"
-shasum -a 256 -c "macprovider-verify-${VERSION}-darwin-amd64.sha256"
-chmod +x "macprovider-verify-${VERSION}-darwin-amd64"
-sudo install -m 0755 "macprovider-verify-${VERSION}-darwin-amd64" /usr/local/bin/macprovider-verify
+cd verify && CGO_ENABLED=0 go build -o malibu-verify ./cmd/malibu-verify
+./malibu-verify tee --url https://api.malibu.tech --json
 ```
 
-### Linux amd64
+`make build` (in `verify/`) builds both `malibu-verify` and `macprovider-verify`; `make build-all` cross-compiles both for darwin-arm64, darwin-amd64 and linux-amd64 into `dist/`.
+
+### Release binaries
+
+Releases use tags named `verify-v<version>`. No `verify-v*` release is published from `MalibuAI/malibu-core` yet; build from source as above. Older `verify-v1.1.0` and `verify-v1.0.0` binaries are deprecated: both default `--provider-id` key lookup to `coordinator.streamvc.live`, which is not Malibu infrastructure (pass `--pubkey` or `--coordinator https://coordinator.malibu.tech` on those), and `verify-v1.1.0` also rejects current v0.3 buyer receipts (`model_hash` present). Use a build of this source (1.1.1 or later).
+
+## TEE attestation
 
 ```sh
-VERSION=1.1.1
-gh release download "verify-v${VERSION}" --repo Augustas11/macprovider \
-  --pattern "macprovider-verify-${VERSION}-linux-amd64" \
-  --pattern "macprovider-verify-${VERSION}-linux-amd64.sha256"
-sha256sum -c "macprovider-verify-${VERSION}-linux-amd64.sha256"
-chmod +x "macprovider-verify-${VERSION}-linux-amd64"
-sudo install -m 0755 "macprovider-verify-${VERSION}-linux-amd64" /usr/local/bin/macprovider-verify
+./malibu-verify tee --url https://api.malibu.tech --json
 ```
 
-## Quickstart
+`tee` fetches the gateway's attestation bundle from `--url`, checks the Intel TDX quote (Intel DCAP: quote signature, QE identity, PCK chain to the pinned Intel SGX root CA, TD policy), that the quote's `report_data` commits to the published OHTTP keys and confinement profile, and that the key is RAM-only. A run that passes every required check but has limitations reports `PARTIAL` and lists them in `limitations`, for example `code_identity_not_pinned` (pass `--expected-mrtd` and `--expected-rtmr0`..`--expected-rtmr3` to pin which image and app run in the TD) and `tcb_not_evaluated` (TCB level and PCK revocation are not checked against Intel PCS collateral). Run `./malibu-verify tee --help` for every pin flag (`--expected-confinement-hash`, `--expected-binary-proof`, `--expected-weight-hash`, `--expected-mrconfigid`, and others).
+
+| Code | `tee` result |
+|---|---|
+| 0 | `VALID`: every required check passed and no limitation is listed |
+| 3 | `PARTIAL`: every required check passed; read the listed `limitations` |
+| 1 | `INVALID` |
+| 2 | `INCONCLUSIVE` (for example, the attestation could not be fetched) |
+| 64 | Usage error |
+
+To tie the running deployment to reviewed source, compare its `app_compose.json` with `deploy/tee/verify_app_compose.py` (see [`deploy/tee/README.md`](../deploy/tee/README.md)).
+
+## Receipt verification
 
 Verify a captured receipt header when you already have the canonical prompt and output hashes:
 
 ```sh
-macprovider-verify \
+./malibu-verify \
   --receipt "$X_MACPROVIDER_RECEIPT" \
   --prompt-hash "$PROMPT_SHA256_HEX" \
   --output-hash "$OUTPUT_SHA256_HEX" \
@@ -60,14 +57,14 @@ macprovider-verify \
 To verify raw buyer captures instead, place the receipt, OpenAI request body, OpenAI response body, and `provider_id` in a bundle JSON file and run:
 
 ```sh
-macprovider-verify --bundle receipt-bundle.json --json
+./malibu-verify --bundle receipt-bundle.json --json
 ```
 
 ## CLI Reference
 
 | Flag | Semantics |
 |---|---|
-| `--version` | Print `macprovider-verify <binary-version> (verifies up to SPEC-015 v<max-spec-version>)` and exit 0. |
+| `--version` | Print (from either binary) `macprovider-verify <binary-version> (verifies up to SPEC-015 v<max-spec-version>)` and exit 0. |
 | `--help` | Print usage and all supported flags, then exit 0. |
 | `--bundle <path|->` | Verify a bundle JSON file. Use `-` to read the bundle from stdin. Mutually exclusive with `--receipt`. |
 | `--receipt <value>` | Verify a raw `X-MacProvider-Receipt` header value in header+hashes mode. Requires `--prompt-hash` and `--output-hash`. Mutually exclusive with `--bundle`. |
@@ -115,7 +112,7 @@ JSON mode emits one line conforming to the shipped Draft-07 schema:
 
 ## Version Compatibility
 
-| macprovider-verify | SPEC-015 receipt versions verified |
+| Verifier version | SPEC-015 receipt versions verified |
 |---|---|
 | 1.0.x | 0.2.0 through 0.2.4. Deprecated. Default key host is `coordinator.streamvc.live`. |
 | 1.1.0 | Deprecated. Rejects v0.3 tuples that contain `model_hash` (exit 65, `unknown field "model_hash"`) and defaults key lookup to `coordinator.streamvc.live`. |
@@ -135,7 +132,7 @@ In short, a `valid` result proves that a holder of the provider signing key sign
 
 Report verifier bugs through GitHub Issues with:
 
-- `macprovider-verify --version` output
+- `malibu-verify --version` output
 - the command mode used (`--bundle`, `--receipt`, or stdin)
 - exit code
 - stdout and stderr

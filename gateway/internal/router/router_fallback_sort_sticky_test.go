@@ -435,6 +435,7 @@ func TestMalibuSortPrivacyFailsClosedAndRestrictsToAttestedTEERoutes(t *testing.
 		cfg.Coordinator.BuyerURL = coordSrv.URL
 		cfg.Coordinator.OperatorURL = coordSrv.URL
 		cfg.RouterBackend.Enabled = true
+		cfg.Features.EHBP.Enabled = true
 		cfg.RouterBackend.TimeoutSeconds = 5
 		cfg.RouterBackend.Models = []config.RouterBackendModelConfig{
 			{

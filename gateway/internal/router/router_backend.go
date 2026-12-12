@@ -2256,6 +2256,17 @@ func (s *Server) dispatchRoutedChat(
 	now := s.now().UTC()
 	rawTargets := s.routerBackend.upstreamsFor(modelCfg)
 	sortMode := malibuSortModeFromContext(r.Context())
+	if sortMode == sortModePrivacy {
+		rawTargets = privacyTargets(modelCfg, rawTargets)
+		if len(rawTargets) == 0 || !s.cfg.Features.EHBP.Enabled {
+			if spillover {
+				return false
+			}
+			demand.markGatewayFailure(http.StatusBadRequest, privacyModeUnsatisfied)
+			writeError(w, http.StatusBadRequest, "invalid_request_error", privacyModeUnsatisfied, "X-Malibu-Sort: privacy requires an attested TEE route")
+			return true
+		}
+	}
 	prefixKey := s.routerBackend.prefixAffinityKeyForRequest(subject, modelCfg, r, chat)
 	targets, allBroken, allCooled := s.routerBackend.selectTargetsForAttemptWithOptions(modelCfg, rawTargets, now, sortMode, prefixKey)
 	if allCooled {
@@ -2468,6 +2479,10 @@ func (s *Server) dispatchRoutedChat(
 
 	var lastCloseResp routedBillingCloseResponse
 	closeHoldWithVisual := func(promptTok, cachedTok, compTok, visualTok int64, useBound bool, reason string) {
+		// `models` fallback: only a confirmed close at zero tokens without
+		// use_bound leaves this attempt uncharged; anything else (a charge,
+		// a bound close, an unconfirmed or failed close) stops fallback.
+		zeroClose := !useBound && promptTok == 0 && compTok == 0 && visualTok == 0
 		if cachedTok < 0 {
 			cachedTok = 0
 		}
@@ -2504,12 +2519,16 @@ func (s *Server) dispatchRoutedChat(
 					RequestID: reqID,
 					Effect:    journal.EffectRoutedDispatch,
 				}, journal.SealSettled)
+				if cErr != nil || !zeroClose {
+					markFallbackBilled(r)
+				}
 				return
 			}
 			if cErr.Status >= 400 && cErr.Status < 500 {
 				break
 			}
 		}
+		markFallbackBilled(r)
 		closeRec := journal.Record{
 			Version:                         journal.RecordVersion,
 			Kind:                            journal.KindEffect,

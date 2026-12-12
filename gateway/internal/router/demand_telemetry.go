@@ -305,6 +305,16 @@ func (d *demandTelemetryState) setRoutedStats(ttft, decodeDuration time.Duration
 	d.routedUsageObserved = usageObserved
 }
 
+// resetForFallbackAttempt clears the per-attempt outcome of a failed `models`
+// candidate so the next candidate's row carries only its own provider,
+// timing and terminal result.
+func (d *demandTelemetryState) resetForFallbackAttempt() {
+	d.resetForRoutedSpillover()
+	d.mu.Lock()
+	d.serving = servingTelemetrySnapshot{}
+	d.mu.Unlock()
+}
+
 func (d *demandTelemetryState) resetForRoutedSpillover() {
 	d.mu.Lock()
 	defer d.mu.Unlock()

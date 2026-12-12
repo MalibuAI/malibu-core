@@ -7,8 +7,10 @@ import (
 	"errors"
 	"math"
 	"net/http"
+	"net/url"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/augstar/macprovider-gateway/internal/config"
 )
@@ -146,8 +148,15 @@ func extractChatModelCandidates(rawModels json.RawMessage, primaryModel string) 
 	if len(out) == 0 {
 		return nil, errors.New("model is required")
 	}
+	if len(out) > maxModelCandidates {
+		return nil, errors.New("model and models together must name at most 5 distinct candidates")
+	}
 	return out, nil
 }
+
+// maxModelCandidates caps the distinct candidates of one request (`model`
+// plus `models`), bounding fan-out to five dispatch attempts.
+const maxModelCandidates = 5
 
 // rewriteBodyForCandidateModel rewrites the JSON request body to target a
 // single candidate model and removes any `models` fallback array so upstream
@@ -170,8 +179,36 @@ func (s *Server) isAttestedTEERoute(model string) bool {
 	if s == nil || s.routerBackend == nil {
 		return false
 	}
+	if !s.cfg.Features.EHBP.Enabled {
+		return false
+	}
 	modelCfg, ok := s.routerBackend.matchModel(model)
 	return ok && isTEERoutedModel(modelCfg)
+}
+
+// privacyTargets keeps only the upstream legs served by the model's TEE
+// route (same scheme and host as its EHBP upstream). Under
+// X-Malibu-Sort: privacy a plaintext prompt must never reach another leg,
+// including verified-equivalent failover legs.
+func privacyTargets(modelCfg config.RouterBackendModelConfig, targets []routedUpstreamTarget) []routedUpstreamTarget {
+	if !isTEERoutedModel(modelCfg) {
+		return nil
+	}
+	teeURL, err := url.Parse(strings.TrimSpace(modelCfg.EHBPUpstreamURL))
+	if err != nil || teeURL.Host == "" {
+		return nil
+	}
+	out := make([]routedUpstreamTarget, 0, len(targets))
+	for _, t := range targets {
+		u, err := url.Parse(t.baseURL)
+		if err != nil {
+			continue
+		}
+		if strings.EqualFold(u.Scheme, teeURL.Scheme) && strings.EqualFold(u.Host, teeURL.Host) {
+			out = append(out, t)
+		}
+	}
+	return out
 }
 
 func (s *Server) filterPrivacyCandidates(candidates []string) []string {
@@ -288,6 +325,63 @@ func (s *Server) candidateModelThroughputRank(model string) float64 {
 // 2xx status or response body is written (preventing any fallback once
 // streaming or response bytes have begun), and buffers non-2xx pre-stream
 // error responses so retryable failures can fall back cleanly.
+// fallbackAttemptLedger records what one `models` candidate attempt did to
+// billing. The next candidate may run only if this attempt provably left the
+// buyer uncharged: it never entered the coordinator lane (whose settlement
+// finality the gateway cannot unwind), and any routed hold it opened was
+// closed at zero tokens without use_bound.
+type fallbackAttemptLedger struct {
+	mu              sync.Mutex
+	coordinatorLane bool
+	billed          bool
+}
+
+type fallbackAttemptLedgerKey struct{}
+
+func withFallbackAttemptLedger(ctx context.Context) (context.Context, *fallbackAttemptLedger) {
+	l := &fallbackAttemptLedger{}
+	return context.WithValue(ctx, fallbackAttemptLedgerKey{}, l), l
+}
+
+func fallbackAttemptLedgerFrom(r *http.Request) *fallbackAttemptLedger {
+	if r == nil {
+		return nil
+	}
+	l, _ := r.Context().Value(fallbackAttemptLedgerKey{}).(*fallbackAttemptLedger)
+	return l
+}
+
+// markFallbackCoordinatorLane records that the attempt reserved quota for
+// the coordinator lane.
+func markFallbackCoordinatorLane(r *http.Request) {
+	if l := fallbackAttemptLedgerFrom(r); l != nil {
+		l.mu.Lock()
+		l.coordinatorLane = true
+		l.mu.Unlock()
+	}
+}
+
+// markFallbackBilled records a non-zero, bound, or unconfirmed settlement.
+func markFallbackBilled(r *http.Request) {
+	if l := fallbackAttemptLedgerFrom(r); l != nil {
+		l.mu.Lock()
+		l.billed = true
+		l.mu.Unlock()
+	}
+}
+
+func (l *fallbackAttemptLedger) provenUncharged() bool {
+	if l == nil {
+		return false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return !l.coordinatorLane && !l.billed
+}
+
+// fallbackBufferedBodyCap bounds the buffered body of a non-final attempt.
+const fallbackBufferedBodyCap = 64 << 10
+
 type fallbackAttemptWriter struct {
 	dst       http.ResponseWriter
 	header    http.Header
@@ -331,7 +425,14 @@ func (w *fallbackAttemptWriter) Write(p []byte) (int, error) {
 		w.commit(w.status)
 		return w.dst.Write(p)
 	}
-	return w.buf.Write(p)
+	if room := fallbackBufferedBodyCap - w.buf.Len(); room > 0 {
+		if len(p) > room {
+			w.buf.Write(p[:room])
+		} else {
+			w.buf.Write(p)
+		}
+	}
+	return len(p), nil
 }
 
 func (w *fallbackAttemptWriter) Flush() {
@@ -347,11 +448,21 @@ func (w *fallbackAttemptWriter) commit(code int) {
 		return
 	}
 	w.committed = true
+	w.copyHeadersToDst()
+	w.dst.WriteHeader(code)
+}
+
+// copyHeadersToDst copies the attempt's headers onto the real response. Vary
+// is merged so the middleware's auth-mode Vary values survive.
+func (w *fallbackAttemptWriter) copyHeadersToDst() {
 	dstH := w.dst.Header()
 	for k, vals := range w.header {
+		if k == "Vary" {
+			dstH[k] = append(dstH[k], vals...)
+			continue
+		}
 		dstH[k] = append([]string(nil), vals...)
 	}
-	w.dst.WriteHeader(code)
 }
 
 func (w *fallbackAttemptWriter) flushBufferedToDst() {
@@ -362,10 +473,7 @@ func (w *fallbackAttemptWriter) flushBufferedToDst() {
 	if code == 0 {
 		code = http.StatusInternalServerError
 	}
-	dstH := w.dst.Header()
-	for k, vals := range w.header {
-		dstH[k] = append([]string(nil), vals...)
-	}
+	w.copyHeadersToDst()
 	w.dst.WriteHeader(code)
 	if w.buf.Len() > 0 {
 		_, _ = w.dst.Write(w.buf.Bytes())
@@ -389,8 +497,15 @@ func (w *fallbackAttemptWriter) errorCode() string {
 
 // shouldRetryPreStreamFallback reports whether a buffered non-2xx pre-stream
 // failure should fall back to the next candidate in `models: [...]`.
-func (w *fallbackAttemptWriter) shouldRetryPreStreamFallback(ctx context.Context) bool {
-	if w.committed || (ctx != nil && ctx.Err() != nil) {
+func (w *fallbackAttemptWriter) shouldRetryPreStreamFallback(ctx, upCtx context.Context, ledger *fallbackAttemptLedger) bool {
+	if w.committed || (ctx != nil && ctx.Err() != nil) || (upCtx != nil && upCtx.Err() != nil) {
+		return false
+	}
+	// Money first: fall back only when this attempt provably charged nothing.
+	if !ledger.provenUncharged() {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(w.header.Get("X-Should-Retry")), "false") {
 		return false
 	}
 	if w.status == 0 {
@@ -400,7 +515,9 @@ func (w *fallbackAttemptWriter) shouldRetryPreStreamFallback(ctx context.Context
 	switch code {
 	case "quota_exhausted", "duplicate_request_id", "wallet_session_storage_conflict",
 		"invalid_request", "invalid_request_body", "invalid_sort_header",
-		"n_must_be_1", "unsupported_sampling_parameter", "invalid_conversation_tag":
+		"n_must_be_1", "unsupported_sampling_parameter", "invalid_conversation_tag",
+		"settlement_failed", "privacy_mode_unsatisfied", "tool_calls_dropped",
+		"quota_reservation_failed", "request_timeout", "provider_timeout":
 		return false
 	}
 	if w.status == http.StatusTooManyRequests || w.status >= http.StatusInternalServerError {
@@ -408,7 +525,7 @@ func (w *fallbackAttemptWriter) shouldRetryPreStreamFallback(ctx context.Context
 	}
 	switch code {
 	case "routed_model_demo_forbidden", "routed_model_wallet_session_forbidden",
-		"video_input_requires_paid_account", "privacy_mode_unsatisfied",
+		"video_input_requires_paid_account",
 		"routed_backend_unavailable", "routed_backend_busy", "no_provider_available":
 		return true
 	}

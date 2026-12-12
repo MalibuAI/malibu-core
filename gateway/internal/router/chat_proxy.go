@@ -439,6 +439,14 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	if len(candidates) > 1 {
 		candidates = s.sortCandidateModels(upCtx, candidates, sortMode)
 	}
+	// A buyer-supplied request identity (UUID X-Request-ID or Idempotency-Key)
+	// is a durable dedupe key for exactly one dispatch. Fallback attempts run
+	// under derived ids, so a retry of the same identity could dispatch and
+	// bill again; such requests are served by the first candidate only.
+	if len(candidates) > 1 && (requestIDClass(r) == retry503RequestIDClassClientSupplied ||
+		strings.TrimSpace(r.Header.Get("Idempotency-Key")) != "") {
+		candidates = candidates[:1]
+	}
 	if sortMode != "" {
 		r = r.WithContext(withMalibuSortMode(r.Context(), sortMode))
 	}
@@ -465,10 +473,14 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			candReq = r.WithContext(context.WithValue(r.Context(), requestIDKey{}, attemptReqID))
 		}
 		var attemptW *fallbackAttemptWriter
+		var ledger *fallbackAttemptLedger
 		targetW := w
 		if len(candidates) > 1 && i < len(candidates)-1 {
 			attemptW = newFallbackAttemptWriter(w)
 			targetW = attemptW
+			var ledgerCtx context.Context
+			ledgerCtx, ledger = withFallbackAttemptLedger(candReq.Context())
+			candReq = candReq.WithContext(ledgerCtx)
 		}
 		s.dispatchSingleModelChat(
 			targetW, candReq, upCtx, start, deadlines, timing, sw,
@@ -482,10 +494,11 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		if attemptW.committed {
 			return
 		}
-		if !attemptW.shouldRetryPreStreamFallback(r.Context()) {
+		if !attemptW.shouldRetryPreStreamFallback(r.Context(), upCtx, ledger) {
 			attemptW.flushBufferedToDst()
 			return
 		}
+		demand.resetForFallbackAttempt()
 	}
 }
 
@@ -695,6 +708,14 @@ func (s *Server) dispatchSingleModelChat(
 					s.idlessDedupe.drop(dedupeFingerprint, requestID(r))
 					panic(recovered)
 				}
+				// A `models` attempt that never reached the buyer (its error
+				// is buffered for a possible fallback) owns no response:
+				// drop its claim, and do not finish the endpoint adapters,
+				// which belong to whichever attempt does reach the buyer.
+				if attemptW, ok := w.(*fallbackAttemptWriter); ok && !attemptW.committed {
+					s.idlessDedupe.drop(dedupeFingerprint, requestID(r))
+					return
+				}
 				adapter := responsesAdapterFromContext(r.Context())
 				if adapter != nil {
 					adapter.finish()
@@ -804,6 +825,7 @@ func (s *Server) dispatchSingleModelChat(
 	var decision storage.QuotaDecision
 	var sessionDecision storage.WalletSessionAdmissionDecision
 	var err error
+	markFallbackCoordinatorLane(r)
 	if authn.WalletSession != nil {
 		sessionDecision, err = s.admitWalletSessionInference(r, authn.WalletSession, originalBody, model, reservationTokens, dailyQuota, window, subject.ReservationCreatedAt, s.now().Add(reservationMaxAge))
 		decision = sessionDecision.AccountQuota

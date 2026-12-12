@@ -96,6 +96,15 @@ func unwrapStatusWriter(w http.ResponseWriter) (*statusWriter, bool) {
 	if wrap, ok := w.(*wholesaleStreamWriter); ok {
 		w = wrap.w
 	}
+	// A committed `models` attempt writes straight through to the request's
+	// statusWriter, so dedupe capture/poison state must reach it. An
+	// uncommitted attempt is buffered and may be discarded: leave sw alone.
+	if attempt, ok := w.(*fallbackAttemptWriter); ok {
+		if !attempt.committed {
+			return nil, false
+		}
+		w = attempt.dst
+	}
 	sw, ok := w.(*statusWriter)
 	return sw, ok
 }

@@ -2240,9 +2240,13 @@ NOT establish image qualification.
    array of 1 to 5 non-empty model ID strings alongside or in place of `model`.
    Empty arrays, oversized arrays (`> 5`), `null`, non-array values, or
    non-string/blank elements MUST fail closed with HTTP 400 `invalid_request`.
-   Each candidate is normalized and deduplicated through
-   `PublicModelIDFor` / `NormalizeModelKey` while enforcing per-model tier,
-   free-SKU, and video-input gates.
+   `model` and `models` together MUST name at most 5 distinct candidates
+   (`model`, when present, is tried first). Each candidate is normalized and
+   deduplicated through `PublicModelIDFor` / `NormalizeModelKey` while
+   enforcing per-model tier, free-SKU, and video-input gates. A request that
+   carries a buyer-supplied identity (a UUID `X-Request-ID` or an
+   `Idempotency-Key`) is served by its first candidate only: that identity
+   deduplicates exactly one dispatch. EHBP-encrypted requests ignore `models`.
 2. **Pre-stream fallback and hold conservation (ADR-003).** Fallback across
    `models` MUST occur ONLY on pre-stream failures (pre-dispatch admission
    gates, upstream HTTP 429 or `>= 500`, or connection/pre-token failure BEFORE
@@ -2250,13 +2254,23 @@ NOT establish image qualification.
    streaming or any 2xx response byte has started, fallback MUST NEVER occur.
    At most one billing hold/quota reservation may be active at any time; any
    opened hold on a failed candidate MUST be closed/refunded at zero before
-   attempting the next candidate.
+   attempting the next candidate. The gateway falls back only when the failed
+   attempt is proven uncharged: it never reserved coordinator-lane quota, and
+   any routed hold it opened was confirmed closed at zero tokens without
+   `use_bound`. A charged, bound, or unconfirmed close, a coordinator-lane
+   attempt, `X-Should-Retry: false`, `settlement_failed`, an expired request
+   deadline, or a buyer disconnect ends the request with that attempt's
+   response. Fallback attempts run under derived request ids
+   (`<request_id>:fb:<n>`).
 3. **`X-Malibu-Sort` header.** Buyers may supply `X-Malibu-Sort` with one of
    `latency`, `throughput`, `price`, or `privacy`. Duplicate, empty, or unknown
    values MUST fail closed with HTTP 400 `invalid_sort_header`.
    - `privacy` MUST restrict candidate models and upstream selection strictly to
      attested Intel TDX TEE routes (`ehbp_enabled` with configured
-     `ehbp_upstream_url`) and fail closed with HTTP 400
+     `ehbp_upstream_url`, with EHBP enabled on the gateway); only upstream legs
+     on the scheme and host of `ehbp_upstream_url` may receive the request,
+     including on failover. The prompt reaches the gateway in plaintext over
+     TLS; use EHBP for end-to-end encryption. It fails closed with HTTP 400
      `privacy_mode_unsatisfied` if no attested TEE route is eligible; it MUST
      NEVER fall back to non-TEE or coordinator-pool routes.
    - `price`, `latency`, and `throughput` order eligible candidates using

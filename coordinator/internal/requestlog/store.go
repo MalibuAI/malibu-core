@@ -958,7 +958,7 @@ var migrationKeyDefs = []struct {
 		// migrate-indexes builds it and --check reports it, and a deploy
 		// that runs migrate-indexes on a non-indexed --check builds it.
 		Key:       "account_id_order",
-		Columns:   []string{"account_id"},
+		Columns:   []string{"account_id", "id"},
 		IndexName: "idx_request_log_account_id",
 		DDL:       `CREATE INDEX idx_request_log_account_id ON request_log(account_id, id DESC) WHERE account_id IS NOT NULL`,
 	},

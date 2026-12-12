@@ -333,8 +333,34 @@ func TestActivityPagesWithSealedCursor(t *testing.T) {
 	}
 	// It carries no readable row id.
 	raw, _ := base64.RawURLEncoding.DecodeString(cursor)
-	if strings.Contains(string(raw), "a1|") || len(raw) != 12+8+16 {
+	if strings.Contains(string(raw), "a1|") || len(raw) != 12+cursorPlainLen+16 {
 		t.Fatalf("cursor is not sealed: %q", raw)
+	}
+}
+
+// A walk keeps its first page's window even as now moves on: a later page
+// never drops a row because the lower bound advanced.
+func TestActivityCursorPinsTheWalkWindow(t *testing.T) {
+	h, _ := newTestHandler(t)
+	later := testNow.Add(time.Hour)
+	q := baseQuery()
+	q.Set("since", testNow.Add(-190*time.Minute).Format(time.RFC3339))
+	q.Set("limit", "2")
+	first, _ := decodePage(t, call(h, "acct-a", q))
+	if first.NextCursor == nil || first.WindowStart != "2026-12-12T08:50:00Z" {
+		t.Fatalf("first page = %+v", first)
+	}
+	h.cfg.Now = func() time.Time { return later }
+	q.Set("since", later.Add(-190*time.Minute).Format(time.RFC3339))
+	q.Set("cursor", *first.NextCursor)
+	second, _ := decodePage(t, call(h, "acct-a", q))
+	if len(second.Data) != 1 || second.Data[0].RequestID != "req-odd-fail" || second.WindowStart != "2026-12-12T08:50:00Z" {
+		t.Fatalf("row at the window's old edge dropped mid-walk: %+v", second)
+	}
+	// A stale walk is refused.
+	h.cfg.Now = func() time.Time { return testNow.Add(MaxWindow + 48*time.Hour) }
+	if rec := call(h, "acct-a", q); rec.Code != http.StatusBadRequest {
+		t.Fatalf("stale cursor: %d", rec.Code)
 	}
 }
 

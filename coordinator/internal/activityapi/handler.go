@@ -125,13 +125,23 @@ func cursorAEAD(token string) (cipher.AEAD, error) {
 
 func cursorAAD(account string) []byte { return []byte("activity-cursor|" + account) }
 
-func (h *Handler) sealCursor(account string, c requestlog.ActivityCursor) (string, error) {
-	nonce := make([]byte, h.aead.NonceSize(), h.aead.NonceSize()+8+h.aead.Overhead())
+// cursorPlainLen is a cursor's sealed content: the position (a request_log
+// row id) and the walk's window start, so every page of one walk reads the
+// same window as its first page.
+const cursorPlainLen = 16
+
+// cursorMaxAge bounds how old a walk's window start may be: past MaxWindow
+// plus a day, a cursor is stale.
+const cursorMaxAge = MaxWindow + 24*time.Hour
+
+func (h *Handler) sealCursor(account string, c requestlog.ActivityCursor, since time.Time) (string, error) {
+	nonce := make([]byte, h.aead.NonceSize(), h.aead.NonceSize()+cursorPlainLen+h.aead.Overhead())
 	if _, err := rand.Read(nonce); err != nil {
 		return "", err
 	}
-	var plain [8]byte
-	binary.BigEndian.PutUint64(plain[:], uint64(c.ID))
+	var plain [cursorPlainLen]byte
+	binary.BigEndian.PutUint64(plain[:8], uint64(c.ID))
+	binary.BigEndian.PutUint64(plain[8:], uint64(since.UnixNano()))
 	return base64.RawURLEncoding.EncodeToString(h.aead.Seal(nonce, nonce, plain[:], cursorAAD(account))), nil
 }
 
@@ -159,23 +169,28 @@ func (h *Handler) acquire(account string) (func(), bool) {
 
 var errInvalidCursor = errors.New("activityapi: invalid cursor")
 
-func (h *Handler) openCursor(account, raw string) (requestlog.ActivityCursor, error) {
+func (h *Handler) openCursor(account, raw string, now time.Time) (requestlog.ActivityCursor, time.Time, error) {
 	if len(raw) > 128 {
-		return requestlog.ActivityCursor{}, errInvalidCursor
+		return requestlog.ActivityCursor{}, time.Time{}, errInvalidCursor
 	}
 	b, err := base64.RawURLEncoding.DecodeString(raw)
-	if err != nil || len(b) != h.aead.NonceSize()+8+h.aead.Overhead() {
-		return requestlog.ActivityCursor{}, errInvalidCursor
+	if err != nil || len(b) != h.aead.NonceSize()+cursorPlainLen+h.aead.Overhead() {
+		return requestlog.ActivityCursor{}, time.Time{}, errInvalidCursor
 	}
 	plain, err := h.aead.Open(nil, b[:h.aead.NonceSize()], b[h.aead.NonceSize():], cursorAAD(account))
 	if err != nil {
-		return requestlog.ActivityCursor{}, errInvalidCursor
+		return requestlog.ActivityCursor{}, time.Time{}, errInvalidCursor
 	}
-	id := binary.BigEndian.Uint64(plain)
-	if id == 0 || id > math.MaxInt64 {
-		return requestlog.ActivityCursor{}, errInvalidCursor
+	id := binary.BigEndian.Uint64(plain[:8])
+	nanos := binary.BigEndian.Uint64(plain[8:])
+	if id == 0 || id > math.MaxInt64 || nanos == 0 || nanos > math.MaxInt64 {
+		return requestlog.ActivityCursor{}, time.Time{}, errInvalidCursor
 	}
-	return requestlog.ActivityCursor{ID: int64(id)}, nil
+	since := time.Unix(0, int64(nanos)).UTC()
+	if since.After(now) || since.Before(now.Add(-cursorMaxAge)) {
+		return requestlog.ActivityCursor{}, time.Time{}, errInvalidCursor
+	}
+	return requestlog.ActivityCursor{ID: int64(id)}, since, nil
 }
 
 // Request is one request's metadata on the internal wire.
@@ -291,12 +306,15 @@ func (h *Handler) parseQuery(w http.ResponseWriter, r *http.Request, account str
 	}
 	q := requestlog.ActivityQuery{Since: since, Limit: limit}
 	if c := v.Get("cursor"); c != "" {
-		cur, err := h.openCursor(account, c)
+		cur, walkSince, err := h.openCursor(account, c, now)
 		if err != nil {
 			writeError(w, http.StatusBadRequest, "invalid_cursor", "Invalid cursor")
 			return requestlog.ActivityQuery{}, "", false
 		}
+		// A walk keeps its first page's window: a later page never drops
+		// rows because the window's lower bound moved meanwhile.
 		q.Cursor = &cur
+		q.Since = walkSince
 	}
 	if k := v.Get("key_id"); k != "" {
 		if !keyIDPattern.MatchString(k) {
@@ -345,7 +363,7 @@ func (h *Handler) read(ctx context.Context, account requestlog.AuthenticatedAcco
 		out.Data = append(out.Data, h.request(row, charges[row.RequestID]))
 	}
 	if rows.Next != nil {
-		next, err := h.sealCursor(account.ID(), *rows.Next)
+		next, err := h.sealCursor(account.ID(), *rows.Next, q.Since)
 		if err != nil {
 			return Page{}, err
 		}

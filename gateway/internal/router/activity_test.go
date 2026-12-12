@@ -393,9 +393,16 @@ func TestActivityGatewayReportsCoordinatorWindowStart(t *testing.T) {
 	if got := windowStart(`{"window_start":"` + later + `","data":[],"next_cursor":null}`); got != later {
 		t.Fatalf("window_start %q, want the coordinator's %q", got, later)
 	}
-	// An earlier or malformed start is ignored.
+	// On a later page the coordinator reports the walk's pinned, earlier
+	// start; the answer says so.
 	earlier := since.Add(-time.Hour).Format(time.RFC3339)
-	for _, bad := range []string{earlier, "yesterday"} {
+	if got := windowStart(`{"window_start":"` + earlier + `","data":[],"next_cursor":null}`); got != earlier {
+		t.Fatalf("window_start %q, want the walk's %q", got, earlier)
+	}
+	// A start beyond any window, in the future, or malformed is ignored.
+	ancient := since.Add(-30 * 24 * time.Hour).Format(time.RFC3339)
+	future := time.Now().Add(48 * time.Hour).UTC().Format(time.RFC3339)
+	for _, bad := range []string{ancient, future, "yesterday"} {
 		if got := windowStart(`{"window_start":"` + bad + `","data":[],"next_cursor":null}`); got != asked {
 			t.Fatalf("window_start %q from %q, want %q", got, bad, asked)
 		}

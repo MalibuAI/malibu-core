@@ -37,6 +37,10 @@ const (
 	activityCallTimeout       = 5 * time.Second
 	activityResponseByteLimit = 1 << 20
 	activityDefaultWindow     = "24h"
+	// activityMaxWindowStartAge bounds a coordinator window_start the
+	// gateway reports: the longest window plus the coordinator's one-day
+	// grace for a walk's pinned start.
+	activityMaxWindowStartAge = 31 * 24 * time.Hour
 )
 
 var (
@@ -174,10 +178,12 @@ func (s *Server) handleActivity(w http.ResponseWriter, r *http.Request) {
 		writeActivityUnavailable(w)
 		return
 	}
-	// The coordinator starts no earlier than its request_log retention
-	// (14 days by default), so a 30d window can start later than asked.
+	// window_start is where the coordinator's read started: no earlier than
+	// its request_log retention (14 days by default), so a 30d window can
+	// start later than asked, and on a later page the walk's first-page
+	// start, which the sealed cursor carries.
 	start := since
-	if t, err := time.Parse(time.RFC3339, page.WindowStart); err == nil && t.After(since) && !t.After(now) {
+	if t, err := time.Parse(time.RFC3339, page.WindowStart); err == nil && !t.After(now) && t.After(now.Add(-activityMaxWindowStartAge)) {
 		start = t
 	}
 	writeJSON(w, http.StatusOK, activityResponse(params.window, start, page.Data, prefixes, page.NextCursor))

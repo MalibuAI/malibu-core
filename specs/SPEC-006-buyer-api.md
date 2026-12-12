@@ -3002,9 +3002,10 @@ Request query parameters (each at most once):
 
 - `limit`: integer 1 to 100, default 25.
 - `cursor`: the `next_cursor` of a previous page, opaque. It is sealed and
-  bound to the account that received it: it names a position, grants no
-  access, reveals nothing, and is `400` `invalid_cursor` when edited, sent
-  by another account, or issued before a gateway service token rotation.
+  bound to the account that received it: it names a position and the walk's
+  window start, grants no access, reveals nothing, and is `400`
+  `invalid_cursor` when edited, sent by another account, issued before a
+  gateway service token rotation, or older than 31 days.
 - `key_id`: a key id or the visible `key_prefix` of one of the caller's keys.
   A value matching none of them matches no request. A prefix shared by more
   than one key is `400` `ambiguous_key_id`.
@@ -3101,6 +3102,9 @@ Window:
   moved forward to the coordinator's `request_log` retention
   (`storage.request_log_retention_days`, 14 by default; SPEC-005 §2.1b). A
   `30d` window on a 14-day deployment therefore starts 14 days back.
+- A walk keeps its first page's window: a page read with a cursor uses the
+  window start the cursor carries, whatever `window` it names, so a later
+  page never drops a row because the window's lower bound moved meanwhile.
 
 Gateway to coordinator:
 

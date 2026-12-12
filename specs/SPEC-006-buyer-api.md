@@ -3005,7 +3005,8 @@ Request query parameters (each at most once):
   bound to the account that received it: it names a position and the walk's
   window start, grants no access, reveals nothing, and is `400`
   `invalid_cursor` when edited, sent by another account, issued before a
-  gateway service token rotation, or older than 31 days.
+  gateway service token rotation, or when the walk's window start is more
+  than 31 days old.
 - `key_id`: a key id or the visible `key_prefix` of one of the caller's keys.
   A value matching none of them matches no request. A prefix shared by more
   than one key is `400` `ambiguous_key_id`.

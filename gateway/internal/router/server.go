@@ -417,6 +417,7 @@ func (s *Server) Handler() http.Handler {
 	}
 	if s.cfg.Features.AnthropicMessagesEnabled {
 		mux.Handle("/v1/messages", s.withCORS(http.MethodPost, http.HandlerFunc(s.handleAnthropicMessages)))
+		mux.Handle("/v1/messages/count_tokens", s.withCORS(http.MethodPost, http.HandlerFunc(s.handleAnthropicCountTokens)))
 	} else {
 		mux.Handle("/v1/messages", s.withCORS(http.MethodPost, http.HandlerFunc(s.handleRelayBlindMessagesDisabled)))
 	}
@@ -495,7 +496,7 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 		}
 		w.Header().Set("X-Request-ID", requestID)
 		if s.publicPaused(r.URL.Path) {
-			if r.URL.Path == "/v1/messages" && s.cfg.Features.AnthropicMessagesEnabled {
+			if (r.URL.Path == "/v1/messages" || r.URL.Path == "/v1/messages/count_tokens") && s.cfg.Features.AnthropicMessagesEnabled {
 				writeAnthropicMessagesError(w, http.StatusServiceUnavailable, "server_error", "public_api_paused", "Mac Provider beta is paused while capacity catches up. Please retry later.")
 				return
 			}
@@ -516,7 +517,7 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 					panic(recovered)
 				}
 				slog.Error("panic recovered", "panic", recovered, "request_id", requestID, "path", r.URL.Path, "stack", string(debug.Stack()))
-				if r.URL.Path == "/v1/messages" && s.cfg.Features.AnthropicMessagesEnabled {
+				if (r.URL.Path == "/v1/messages" || r.URL.Path == "/v1/messages/count_tokens") && s.cfg.Features.AnthropicMessagesEnabled {
 					writeAnthropicMessagesError(w, http.StatusInternalServerError, "server_error", "internal_error", "Internal server error")
 					return
 				}

@@ -1194,6 +1194,29 @@ func buildRoutedRequestPayload(
 	maxCompletionTokens int64,
 	cacheKey string,
 ) ([]byte, error) {
+	return buildRoutedRequestPayloadWithHints(rawBody, chat, modelCfg, upstreamID, maxCompletionTokens, cacheKey, nil, "")
+}
+
+// anthropicCacheSaltFor returns the per-credential prompt-cache salt for
+// Claude upstreams: the credential's routed cache key, or "" when the request
+// has no credential scope (then cache_control is not forwarded at all).
+func anthropicCacheSaltFor(cacheScope, cacheKey string) string {
+	if strings.TrimSpace(cacheScope) == "" {
+		return ""
+	}
+	return cacheKey
+}
+
+func buildRoutedRequestPayloadWithHints(
+	rawBody []byte,
+	chat chatRequest,
+	modelCfg config.RouterBackendModelConfig,
+	upstreamID string,
+	maxCompletionTokens int64,
+	cacheKey string,
+	hints *anthropicNativeHints,
+	cacheSalt string,
+) ([]byte, error) {
 	var rawMap map[string]json.RawMessage
 	if err := json.Unmarshal(rawBody, &rawMap); err != nil {
 		return nil, err
@@ -1286,6 +1309,11 @@ func buildRoutedRequestPayload(
 			}
 		}
 	}
+	// The upstream id alone decides: a non-Claude failover leg of a claude-*
+	// catalog model must not receive Anthropic-native fields.
+	if hints != nil && !modelCfg.DisableAnthropicNative && config.IsAnthropicClaudeModel(upstreamID) {
+		applyAnthropicNativeHints(out, hints, cacheSalt)
+	}
 	return json.Marshal(out)
 }
 
@@ -1374,6 +1402,31 @@ func routedModelCreatedAt(m config.RouterBackendModelConfig, fallback int64) int
 	return time.Now().UTC().Unix()
 }
 
+func stripRoutedToolCacheControl(tool map[string]any) (map[string]any, bool) {
+	_, top := tool["cache_control"]
+	fn, _ := tool["function"].(map[string]any)
+	_, inner := fn["cache_control"]
+	if !top && !inner {
+		return tool, false
+	}
+	clean := make(map[string]any, len(tool))
+	for k, v := range tool {
+		if k != "cache_control" {
+			clean[k] = v
+		}
+	}
+	if inner {
+		cleanFn := make(map[string]any, len(fn))
+		for k, v := range fn {
+			if k != "cache_control" {
+				cleanFn[k] = v
+			}
+		}
+		clean["function"] = cleanFn
+	}
+	return clean, true
+}
+
 func validateAndNormalizeRoutedTools(raw any, customAllowed bool) (any, error) {
 	items, ok := raw.([]any)
 	if !ok {
@@ -1395,6 +1448,14 @@ func validateAndNormalizeRoutedTools(raw any, customAllowed bool) (any, error) {
 		if !strings.EqualFold(strings.TrimSpace(typ), "custom") {
 			if hasCustom && !customAllowed {
 				return nil, &routedClientRequestError{code: "unsupported_tool_type", message: "custom tools are not supported on this route"}
+			}
+			// Buyer tool-level cache_control is never forwarded: tools lead
+			// the upstream prompt-cache prefix, ahead of the per-credential
+			// cache scope, so a tools-only cache entry would be shared.
+			if clean, stripped := stripRoutedToolCacheControl(tool); stripped {
+				out[i] = clean
+				changed = true
+				continue
 			}
 			out[i] = item
 			continue
@@ -2347,9 +2408,13 @@ func (s *Server) dispatchRoutedChat(
 		}
 	}
 
+	var nativeHints *anthropicNativeHints
+	if adapter := anthropicMessagesAdapterFromContext(r.Context()); adapter != nil {
+		nativeHints = adapter.nativeHints
+	}
 	primaryUpstreamID := targets[0].upstreamID
 	cacheKey := s.routerBackend.cacheKeyFor(subject.CacheScope, primaryUpstreamID, now)
-	upstreamBody, err := buildRoutedRequestPayload(rawBody, chat, modelCfg, primaryUpstreamID, effectiveMaxTokens, cacheKey)
+	upstreamBody, err := buildRoutedRequestPayloadWithHints(rawBody, chat, modelCfg, primaryUpstreamID, effectiveMaxTokens, cacheKey, nativeHints, anthropicCacheSaltFor(subject.CacheScope, cacheKey))
 	if err != nil {
 		if spillover {
 			return false
@@ -2640,6 +2705,7 @@ func (s *Server) dispatchRoutedChat(
 		resp             *http.Response
 		cancelWin        func()
 		endpoint         string
+		servedUpstreamID string
 		preTokenRes      *routedPreTokenProbeResult
 		attemptWallStart = time.Now()
 		lastCloseReason  = "upstream_error"
@@ -2653,6 +2719,13 @@ func (s *Server) dispatchRoutedChat(
 		startIdx         = 0
 	)
 	anthropicSingleChoice := anthropicMessagesAdapterFromContext(r.Context()) != nil
+	// Structured thinking (signatures, redacted/encrypted reasoning) is
+	// surfaced to /v1/messages buyers only from a Claude upstream: opaque
+	// reasoning from another provider would come back as a "signed" block
+	// that Claude rejects on the next turn.
+	keepThinkingFor := func(upstreamID string) bool {
+		return anthropicSingleChoice && !modelCfg.DisableAnthropicNative && config.IsAnthropicClaudeModel(upstreamID)
+	}
 
 	recordTargetOutcome := func(target routedUpstreamTarget, ok bool, status int, retryAfter time.Duration, elapsed time.Duration, countBreaker bool) {
 		attemptNow := s.now().UTC()
@@ -2750,6 +2823,7 @@ func (s *Server) dispatchRoutedChat(
 				s.routerBackend.recordTTFT(modelCfg, win.target.baseURL, promptBound, win.probe.ttft, s.now().UTC())
 				resp = win.resp
 				endpoint = win.target.baseURL
+				servedUpstreamID = win.target.upstreamID
 				pr := win.probe
 				preTokenRes = &pr
 				attemptWallStart = time.Now()
@@ -2848,7 +2922,7 @@ func (s *Server) dispatchRoutedChat(
 		attemptBody := upstreamBody
 		if target.upstreamID != primaryUpstreamID {
 			attemptCacheKey := s.routerBackend.cacheKeyFor(subject.CacheScope, target.upstreamID, now)
-			rebuilt, buildErr := buildRoutedRequestPayload(rawBody, chat, modelCfg, target.upstreamID, effectiveMaxTokens, attemptCacheKey)
+			rebuilt, buildErr := buildRoutedRequestPayloadWithHints(rawBody, chat, modelCfg, target.upstreamID, effectiveMaxTokens, attemptCacheKey, nativeHints, anthropicCacheSaltFor(subject.CacheScope, attemptCacheKey))
 			if buildErr != nil {
 				lastCloseReason = "request_build_failed"
 				lastHTTPStatus = http.StatusServiceUnavailable
@@ -2931,6 +3005,7 @@ func (s *Server) dispatchRoutedChat(
 			if !chat.Stream {
 				resp = attemptResp
 				endpoint = target.baseURL
+				servedUpstreamID = target.upstreamID
 				attemptWallStart = attemptStart
 				defer releaseLeg()
 				break
@@ -2949,11 +3024,13 @@ func (s *Server) dispatchRoutedChat(
 				maxPreTokenChunks,
 				maxPreTokenBytes,
 				anthropicSingleChoice,
+				keepThinkingFor(target.upstreamID),
 			)
 			if probeErr == nil {
 				s.routerBackend.recordTTFT(modelCfg, target.baseURL, promptBound, probe.ttft, s.now().UTC())
 				resp = attemptResp
 				endpoint = target.baseURL
+				servedUpstreamID = target.upstreamID
 				preTokenRes = &probe
 				attemptWallStart = attemptStart
 				defer releaseLeg()
@@ -3035,7 +3112,12 @@ func (s *Server) dispatchRoutedChat(
 			writeError(w, http.StatusBadGateway, "api_error", "routed_backend_unavailable", "Routed backend response invalid")
 			return true
 		}
-		cleanBytes, pTok, cachedTok, visualTok, cTok, hasUsage, hasContent, err := normalizeRoutedCompletionJSONDetailed(respBytes, chat.Model, gatewayRespID)
+		cleanBytes, pTok, cachedTok, visualTok, cTok, hasUsage, hasContent, err := normalizeRoutedCompletionJSONDetailed(respBytes, chat.Model, gatewayRespID, keepThinkingFor(servedUpstreamID))
+		if err == nil {
+			if adapter := anthropicMessagesAdapterFromContext(r.Context()); adapter != nil {
+				adapter.structuredThinkingAllowed = keepThinkingFor(servedUpstreamID)
+			}
+		}
 		if err != nil {
 			recordTargetOutcome(routedUpstreamTarget{baseURL: endpoint}, false, http.StatusBadGateway, 0, time.Since(attemptWallStart), true)
 			if errors.Is(err, errRoutedUpstreamErrorPayload) {
@@ -3113,9 +3195,28 @@ func (s *Server) dispatchRoutedChat(
 	// so commit HTTP 200 and replay buffered metadata + first token chunk now.
 	firstTokenWall := time.Now()
 	if adapter := anthropicMessagesAdapterFromContext(r.Context()); adapter != nil {
-		adapter.setPromptEstimate(promptBound)
+		if preTokenRes.sawUsage && preTokenRes.promptTok > 0 {
+			cached := preTokenRes.cachedPromptTok
+			if cached < 0 || cached > preTokenRes.promptTok {
+				cached = 0
+			}
+			created := preTokenRes.cacheCreationTok
+			if created < 0 || created > preTokenRes.promptTok-cached {
+				created = 0
+			}
+			adapter.setStartUsage(anthropicUsage{
+				InputTokens:              preTokenRes.promptTok - cached - created,
+				CacheCreationInputTokens: created,
+				CacheReadInputTokens:     cached,
+			})
+		} else {
+			adapter.setPromptEstimate(promptBound)
+		}
 	}
 	stripFlopHeaders(w.Header())
+	if adapter := anthropicMessagesAdapterFromContext(r.Context()); adapter != nil {
+		adapter.structuredThinkingAllowed = keepThinkingFor(servedUpstreamID)
+	}
 	s.routerBackend.storePrefixAffinity(prefixKey, endpoint, s.now().UTC())
 	if admitResp.VideoPricingMode != "" {
 		w.Header().Set(videoPricingModeHeader, admitResp.VideoPricingMode)
@@ -3128,6 +3229,20 @@ func (s *Server) dispatchRoutedChat(
 		flusher.Flush()
 	}
 
+	// Emit SSE keepalives (Anthropic `event: ping` on /v1/messages, `: keepalive`
+	// on Chat/Responses) during long thinking or tool-generation pauses (#155).
+	keepalive := &wholesaleStreamWriter{w: w, flusher: flusher}
+	streamWriter := http.ResponseWriter(keepalive)
+	stopKeepalives := startWholesaleKeepalives(r.Context().Done(), keepalive, false)
+	defer stopKeepalives()
+
+	noDeliveredContent := func(relayedContent bool) bool {
+		if adapter := anthropicMessagesAdapterFromContext(r.Context()); adapter != nil {
+			return !relayedContent || !adapter.hasEmittedContentBlock()
+		}
+		return !relayedContent
+	}
+
 	runStreamRelay := func() (pTok, cachedTok, visualTok, cTok int64, sawUsage, relayedContent, cleanEOF bool, err error) {
 		pTok = preTokenRes.promptTok
 		cachedTok = preTokenRes.cachedPromptTok
@@ -3136,12 +3251,12 @@ func (s *Server) dispatchRoutedChat(
 		sawUsage = preTokenRes.sawUsage
 		relayedContent = preTokenRes.hasContent
 		for _, chunk := range preTokenRes.bufferedChunks {
-			if wErr := emitNormalizedRoutedSSEChunk(r.Context(), w, flusher, chunk); wErr != nil {
+			if wErr := emitNormalizedRoutedSSEChunk(r.Context(), streamWriter, keepalive, chunk); wErr != nil {
 				return pTok, cachedTok, visualTok, cTok, sawUsage, relayedContent, false, wErr
 			}
 		}
 		if len(preTokenRes.firstChunk) > 0 {
-			if wErr := emitNormalizedRoutedSSEChunk(r.Context(), w, flusher, preTokenRes.firstChunk); wErr != nil {
+			if wErr := emitNormalizedRoutedSSEChunk(r.Context(), streamWriter, keepalive, preTokenRes.firstChunk); wErr != nil {
 				return pTok, cachedTok, visualTok, cTok, sawUsage, relayedContent, false, wErr
 			}
 		}
@@ -3149,12 +3264,17 @@ func (s *Server) dispatchRoutedChat(
 			return pTok, cachedTok, visualTok, cTok, sawUsage, relayedContent, true, nil
 		}
 		return relayRoutedSSEScanner(
-			r.Context(), w, flusher, preTokenRes.scanner, preTokenRes.lr,
+			r.Context(), streamWriter, keepalive, preTokenRes.scanner, preTokenRes.lr,
 			chat.Model, gatewayRespID, effectiveMaxTokens,
 			pTok, cachedTok, visualTok, cTok, sawUsage, relayedContent,
+			keepThinkingFor(servedUpstreamID),
 		)
 	}
 	pTok, cachedTok, visualTok, cTok, sawUsage, relayedContent, cleanEOF, sseErr := runStreamRelay()
+	stopKeepalives()
+	keepalive.hold()
+	defer keepalive.release()
+	emptyZeroTokens := !sawUsage && noDeliveredContent(relayedContent) && pTok == 0 && cTok == 0
 	if sseErr != nil {
 		if r.Context().Err() != nil || errors.Is(sseErr, errRoutedDownstreamWrite) {
 			if sawUsage {
@@ -3170,6 +3290,8 @@ func (s *Server) dispatchRoutedChat(
 			recordTargetOutcome(routedUpstreamTarget{baseURL: endpoint}, false, http.StatusBadGateway, 0, time.Since(attemptWallStart), true)
 			if sawUsage {
 				closeHold(pTok, cachedTok, cTok, false, "invalid_provider_response")
+			} else if emptyZeroTokens {
+				closeHold(0, 0, 0, false, "invalid_provider_response")
 			} else {
 				closeHold(0, 0, 0, true, "invalid_provider_response")
 			}
@@ -3186,6 +3308,8 @@ func (s *Server) dispatchRoutedChat(
 			closeHold(pTok, cachedTok, cTok, false, "stream_error_with_usage")
 		} else if errors.Is(sseErr, errRoutedUpstreamErrorPayload) && !relayedContent {
 			closeHold(0, 0, 0, false, "upstream_sse_error")
+		} else if emptyZeroTokens {
+			closeHold(0, 0, 0, false, "empty_stream_abort")
 		} else {
 			closeHold(0, 0, 0, true, "stream_incomplete")
 		}
@@ -3200,6 +3324,8 @@ func (s *Server) dispatchRoutedChat(
 		recordTargetOutcome(routedUpstreamTarget{baseURL: endpoint}, false, http.StatusBadGateway, 0, time.Since(attemptWallStart), true)
 		if sawUsage {
 			closeHold(pTok, cachedTok, cTok, false, "stream_truncated_with_usage")
+		} else if emptyZeroTokens {
+			closeHold(0, 0, 0, false, "empty_stream_truncated")
 		} else {
 			closeHold(0, 0, 0, true, "stream_truncated")
 		}
@@ -3210,7 +3336,7 @@ func (s *Server) dispatchRoutedChat(
 		}
 		return true
 	}
-	if !sawUsage {
+	if !sawUsage && !emptyZeroTokens {
 		if adapter := anthropicMessagesAdapterFromContext(r.Context()); adapter != nil {
 			adapter.setFallbackStreamUsage(promptBound, effectiveMaxTokens)
 		}
@@ -3222,6 +3348,8 @@ func (s *Server) dispatchRoutedChat(
 	if flusher != nil {
 		flusher.Flush()
 	}
+	// Re-evaluate after [DONE] in case the adapter emitted no content blocks.
+	emptyZeroTokens = !sawUsage && noDeliveredContent(relayedContent) && pTok == 0 && cTok == 0
 	streamFailed := doneErr != nil
 	streamOutcome := "invalid_provider_response"
 	if adapter := anthropicMessagesAdapterFromContext(r.Context()); adapter != nil && adapter.hasStreamInvalid() {
@@ -3238,10 +3366,21 @@ func (s *Server) dispatchRoutedChat(
 		if sawUsage {
 			closeHold(pTok, cachedTok, cTok, false, streamOutcome)
 			demand.markRoutedStreamError(pTok, cTok, streamOutcome)
+		} else if emptyZeroTokens {
+			closeHold(0, 0, 0, false, streamOutcome)
+			demand.markRoutedStreamError(0, 0, streamOutcome)
 		} else {
 			closeHold(promptBound, 0, effectiveMaxTokens, true, streamOutcome)
 			demand.markRoutedStreamError(promptBound, effectiveMaxTokens, streamOutcome)
 		}
+		return true
+	}
+	if emptyZeroTokens {
+		// Upstream terminated cleanly with zero tokens and zero delivered content
+		// blocks before first content delivery: refund hold cleanly (#155).
+		recordTargetOutcome(routedUpstreamTarget{baseURL: endpoint}, false, http.StatusBadGateway, 0, time.Since(attemptWallStart), true)
+		closeHold(0, 0, 0, false, "empty_stream_no_content")
+		demand.markRoutedStreamError(0, 0, "empty_stream_no_content")
 		return true
 	}
 	recordTargetOutcome(routedUpstreamTarget{baseURL: endpoint}, true, http.StatusOK, 0, preTokenRes.ttft, false)
@@ -3295,11 +3434,11 @@ func hasNonNullJSON(src map[string]json.RawMessage, key string) bool {
 }
 
 func normalizeRoutedCompletionJSON(raw []byte, canonicalModel, gatewayRespID string) ([]byte, int64, int64, int64, bool, bool, error) {
-	encoded, pTok, cachedTok, _, cTok, hasUsage, hasContent, err := normalizeRoutedCompletionJSONDetailed(raw, canonicalModel, gatewayRespID)
+	encoded, pTok, cachedTok, _, cTok, hasUsage, hasContent, err := normalizeRoutedCompletionJSONDetailed(raw, canonicalModel, gatewayRespID, false)
 	return encoded, pTok, cachedTok, cTok, hasUsage, hasContent, err
 }
 
-func normalizeRoutedCompletionJSONDetailed(raw []byte, canonicalModel, gatewayRespID string) ([]byte, int64, int64, int64, int64, bool, bool, error) {
+func normalizeRoutedCompletionJSONDetailed(raw []byte, canonicalModel, gatewayRespID string, keepStructuredThinking bool) ([]byte, int64, int64, int64, int64, bool, bool, error) {
 	var src map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &src); err != nil {
 		return nil, 0, 0, 0, 0, false, false, err
@@ -3307,7 +3446,7 @@ func normalizeRoutedCompletionJSONDetailed(raw []byte, canonicalModel, gatewayRe
 	if hasNonNullJSON(src, "error") {
 		return nil, 0, 0, 0, 0, false, false, errRoutedUpstreamErrorPayload
 	}
-	choices, hasContent, err := rebuildAllowlistedChoices(src["choices"], false)
+	choices, hasContent, _, _, err := rebuildAllowlistedChoicesWithMeta(src["choices"], false, keepStructuredThinking)
 	if err != nil {
 		return nil, 0, 0, 0, 0, false, false, err
 	}
@@ -3332,6 +3471,10 @@ func normalizeRoutedCompletionJSONDetailed(raw []byte, canonicalModel, gatewayRe
 }
 
 func emitNormalizedRoutedSSEChunk(ctx context.Context, w http.ResponseWriter, flusher http.Flusher, cleanChunk []byte) error {
+	if wrap, ok := w.(*wholesaleStreamWriter); ok {
+		wrap.hold()
+		defer wrap.release()
+	}
 	if _, wErr := fmt.Fprintf(w, "data: %s\n\n", cleanChunk); wErr != nil {
 		return fmt.Errorf("%w: %v", errRoutedDownstreamWrite, wErr)
 	}
@@ -3354,6 +3497,7 @@ func relayRoutedSSEScanner(
 	maxOutputTokens int64,
 	promptTok, cachedPromptTok, visualTok, compTok int64,
 	sawUsage, relayedContent bool,
+	keepStructuredThinking bool,
 ) (outPromptTok, outCachedPromptTok, outVisualTok, outCompTok int64, outSawUsage, outRelayedContent, cleanEOF bool, err error) {
 	if scanner == nil || lr == nil {
 		return promptTok, cachedPromptTok, visualTok, compTok, sawUsage, relayedContent, false, errRoutedPreTokenEOF
@@ -3372,7 +3516,7 @@ func relayRoutedSSEScanner(
 			cleanEOF = true
 			return true, nil
 		}
-		meta, parseErr := normalizeRoutedSSEChunkDetailed([]byte(payload), canonicalModel, gatewayRespID)
+		meta, parseErr := normalizeRoutedSSEChunkDetailed([]byte(payload), canonicalModel, gatewayRespID, keepStructuredThinking)
 		if parseErr != nil {
 			return false, parseErr
 		}
@@ -3453,20 +3597,21 @@ func relayRoutedSSEScanner(
 }
 
 type routedSSEChunkMeta struct {
-	cleanChunk      []byte
-	promptTok       int64
-	cachedPromptTok int64
-	visualTok       int64
-	compTok         int64
-	hasUsage        bool
-	errStatus       int
-	hasContent      bool
-	finishReason    string
-	hasToolCalls    bool
-	choiceCount     int
+	cleanChunk       []byte
+	promptTok        int64
+	cachedPromptTok  int64
+	cacheCreationTok int64
+	visualTok        int64
+	compTok          int64
+	hasUsage         bool
+	errStatus        int
+	hasContent       bool
+	finishReason     string
+	hasToolCalls     bool
+	choiceCount      int
 }
 
-func normalizeRoutedSSEChunkDetailed(raw []byte, canonicalModel, gatewayRespID string) (routedSSEChunkMeta, error) {
+func normalizeRoutedSSEChunkDetailed(raw []byte, canonicalModel, gatewayRespID string, keepStructuredThinking bool) (routedSSEChunkMeta, error) {
 	var meta routedSSEChunkMeta
 	var src map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &src); err != nil {
@@ -3476,7 +3621,7 @@ func normalizeRoutedSSEChunkDetailed(raw []byte, canonicalModel, gatewayRespID s
 		meta.errStatus = sseErrorStatusCode(src["error"])
 		return meta, nil
 	}
-	choices, hasContent, finishReason, hasToolCalls, err := rebuildAllowlistedChoicesWithMeta(src["choices"], true)
+	choices, hasContent, finishReason, hasToolCalls, err := rebuildAllowlistedChoicesWithMeta(src["choices"], true, keepStructuredThinking)
 	if err != nil {
 		return meta, err
 	}
@@ -3496,6 +3641,11 @@ func normalizeRoutedSSEChunkDetailed(raw []byte, canonicalModel, gatewayRespID s
 		if ok && (p > 0 || c > 0) {
 			out["usage"] = cleanUsage
 			meta.promptTok, meta.cachedPromptTok, meta.visualTok, meta.compTok, meta.hasUsage = p, cached, visual, c, true
+			if pd, ok := cleanUsage["prompt_tokens_details"].(map[string]any); ok {
+				if cw, ok := pd["cache_write_tokens"].(int64); ok && cw > 0 {
+					meta.cacheCreationTok = cw
+				}
+			}
 		}
 	}
 	encoded, err := json.Marshal(out)
@@ -3504,11 +3654,11 @@ func normalizeRoutedSSEChunkDetailed(raw []byte, canonicalModel, gatewayRespID s
 }
 
 func rebuildAllowlistedChoices(raw json.RawMessage, streaming bool) ([]map[string]any, bool, error) {
-	choices, hasContent, _, _, err := rebuildAllowlistedChoicesWithMeta(raw, streaming)
+	choices, hasContent, _, _, err := rebuildAllowlistedChoicesWithMeta(raw, streaming, false)
 	return choices, hasContent, err
 }
 
-func rebuildAllowlistedChoicesWithMeta(raw json.RawMessage, streaming bool) ([]map[string]any, bool, string, bool, error) {
+func rebuildAllowlistedChoicesWithMeta(raw json.RawMessage, streaming, keepStructuredThinking bool) ([]map[string]any, bool, string, bool, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		if !streaming {
@@ -3543,8 +3693,11 @@ func rebuildAllowlistedChoicesWithMeta(raw json.RawMessage, streaming bool) ([]m
 			if err := json.Unmarshal(msgRaw, &m); err != nil {
 				return nil, false, "", false, err
 			}
-			cleanMsg := make(map[string]any, 5)
+			cleanMsg := make(map[string]any, 6)
 			copyStringOrNullJSON(m, cleanMsg, "role", "content", "reasoning_content", "refusal")
+			if keepStructuredThinking {
+				copyStringOrNullJSON(m, cleanMsg, "reasoning_signature")
+			}
 			if _, hasRC := cleanMsg["reasoning_content"]; !hasRC || cleanMsg["reasoning_content"] == "" || cleanMsg["reasoning_content"] == nil {
 				if rawRC, ok := m["reasoning_content"]; ok {
 					if reasoningStr := extractReasoningText(rawRC); reasoningStr != "" {
@@ -3559,6 +3712,21 @@ func rebuildAllowlistedChoicesWithMeta(raw json.RawMessage, streaming bool) ([]m
 						cleanMsg["reasoning_content"] = reasoningStr
 						hasContent = true
 					}
+				}
+			}
+			// Structured thinking (signatures, encrypted reasoning) is kept only
+			// for the /v1/messages adapter, which turns it into Anthropic thinking
+			// blocks; /v1/chat/completions keeps its existing response shape.
+			if rawTB, ok := m["thinking_blocks"]; keepStructuredThinking && ok && !bytes.Equal(bytes.TrimSpace(rawTB), []byte("null")) {
+				if blocks := scrubAllowlistedThinkingBlocks(rawTB); len(blocks) > 0 {
+					cleanMsg["thinking_blocks"] = blocks
+					hasContent = true
+				}
+			}
+			if rawRD, ok := m["reasoning_details"]; keepStructuredThinking && ok && !bytes.Equal(bytes.TrimSpace(rawRD), []byte("null")) {
+				if details := scrubAllowlistedReasoningDetails(rawRD); len(details) > 0 {
+					cleanMsg["reasoning_details"] = details
+					hasContent = true
 				}
 			}
 			for _, f := range []string{"content", "reasoning_content", "refusal"} {
@@ -3584,6 +3752,39 @@ func rebuildAllowlistedChoicesWithMeta(raw json.RawMessage, streaming bool) ([]m
 	return out, hasContent, firstFinishReason, hasToolCalls, nil
 }
 
+func scrubAllowlistedThinkingBlocks(raw json.RawMessage) []map[string]any {
+	var items []map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &items); err != nil {
+		return nil
+	}
+	out := make([]map[string]any, 0, len(items))
+	for _, item := range items {
+		clean := make(map[string]any, 4)
+		copyStringOrNullJSON(item, clean, "type", "thinking", "signature", "data")
+		if typ, _ := clean["type"].(string); typ == "thinking" || typ == "redacted_thinking" {
+			out = append(out, clean)
+		}
+	}
+	return out
+}
+
+func scrubAllowlistedReasoningDetails(raw json.RawMessage) []map[string]any {
+	var items []map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &items); err != nil {
+		return nil
+	}
+	out := make([]map[string]any, 0, len(items))
+	for _, item := range items {
+		clean := make(map[string]any, 5)
+		copyStringOrNullJSON(item, clean, "type", "text", "signature", "data", "id", "format")
+		copyNumberJSON(item, clean, "index")
+		if typ, _ := clean["type"].(string); typ == "reasoning.text" || typ == "reasoning.encrypted" || typ == "reasoning.summary" {
+			out = append(out, clean)
+		}
+	}
+	return out
+}
+
 func scrubRoutedUsage(raw json.RawMessage) (map[string]any, int64, int64, int64, bool) {
 	out, p, cached, _, c, ok := scrubRoutedUsageDetailed(raw)
 	return out, p, cached, c, ok
@@ -3591,23 +3792,28 @@ func scrubRoutedUsage(raw json.RawMessage) (map[string]any, int64, int64, int64,
 
 func scrubRoutedUsageDetailed(raw json.RawMessage) (map[string]any, int64, int64, int64, int64, bool) {
 	var u struct {
-		PromptTokens         *int64 `json:"prompt_tokens"`
-		CompletionTokens     *int64 `json:"completion_tokens"`
-		TotalTokens          *int64 `json:"total_tokens"`
-		ReasoningTokens      *int64 `json:"reasoning_tokens"`
-		PromptCacheHitTokens *int64 `json:"prompt_cache_hit_tokens"`
-		CacheReadInputTokens *int64 `json:"cache_read_input_tokens"`
-		VideoTokens          *int64 `json:"video_tokens"`
-		VisualTokens         *int64 `json:"visual_tokens"`
-		PromptTokensDetails  *struct {
-			CachedTokens *int64 `json:"cached_tokens"`
-			VideoTokens  *int64 `json:"video_tokens"`
-			VisualTokens *int64 `json:"visual_tokens"`
+		PromptTokens             *int64 `json:"prompt_tokens"`
+		CompletionTokens         *int64 `json:"completion_tokens"`
+		TotalTokens              *int64 `json:"total_tokens"`
+		ReasoningTokens          *int64 `json:"reasoning_tokens"`
+		PromptCacheHitTokens     *int64 `json:"prompt_cache_hit_tokens"`
+		CacheReadInputTokens     *int64 `json:"cache_read_input_tokens"`
+		CacheCreationInputTokens *int64 `json:"cache_creation_input_tokens"`
+		VideoTokens              *int64 `json:"video_tokens"`
+		VisualTokens             *int64 `json:"visual_tokens"`
+		PromptTokensDetails      *struct {
+			CachedTokens        *int64 `json:"cached_tokens"`
+			CacheWriteTokens    *int64 `json:"cache_write_tokens"`
+			CacheCreationTokens *int64 `json:"cache_creation_tokens"`
+			VideoTokens         *int64 `json:"video_tokens"`
+			VisualTokens        *int64 `json:"visual_tokens"`
 		} `json:"prompt_tokens_details"`
 		InputTokensDetails *struct {
-			CachedTokens *int64 `json:"cached_tokens"`
-			VideoTokens  *int64 `json:"video_tokens"`
-			VisualTokens *int64 `json:"visual_tokens"`
+			CachedTokens        *int64 `json:"cached_tokens"`
+			CacheWriteTokens    *int64 `json:"cache_write_tokens"`
+			CacheCreationTokens *int64 `json:"cache_creation_tokens"`
+			VideoTokens         *int64 `json:"video_tokens"`
+			VisualTokens        *int64 `json:"visual_tokens"`
 		} `json:"input_tokens_details"`
 		CompletionTokensDetails *struct {
 			ReasoningTokens *int64 `json:"reasoning_tokens"`
@@ -3643,6 +3849,22 @@ func scrubRoutedUsageDetailed(raw json.RawMessage) (map[string]any, int64, int64
 	if cached > p {
 		cached = p
 	}
+	var cacheWrite int64
+	switch {
+	case u.PromptTokensDetails != nil && u.PromptTokensDetails.CacheWriteTokens != nil && *u.PromptTokensDetails.CacheWriteTokens > 0:
+		cacheWrite = *u.PromptTokensDetails.CacheWriteTokens
+	case u.PromptTokensDetails != nil && u.PromptTokensDetails.CacheCreationTokens != nil && *u.PromptTokensDetails.CacheCreationTokens > 0:
+		cacheWrite = *u.PromptTokensDetails.CacheCreationTokens
+	case u.InputTokensDetails != nil && u.InputTokensDetails.CacheWriteTokens != nil && *u.InputTokensDetails.CacheWriteTokens > 0:
+		cacheWrite = *u.InputTokensDetails.CacheWriteTokens
+	case u.InputTokensDetails != nil && u.InputTokensDetails.CacheCreationTokens != nil && *u.InputTokensDetails.CacheCreationTokens > 0:
+		cacheWrite = *u.InputTokensDetails.CacheCreationTokens
+	case u.CacheCreationInputTokens != nil && *u.CacheCreationInputTokens > 0:
+		cacheWrite = *u.CacheCreationInputTokens
+	}
+	if cacheWrite > p-cached {
+		cacheWrite = p - cached
+	}
 	var visual int64
 	switch {
 	case u.PromptTokensDetails != nil && u.PromptTokensDetails.VideoTokens != nil && *u.PromptTokensDetails.VideoTokens > 0:
@@ -3664,6 +3886,9 @@ func scrubRoutedUsageDetailed(raw json.RawMessage) (map[string]any, int64, int64
 	total := p + c
 	promptDetails := map[string]any{
 		"cached_tokens": cached,
+	}
+	if cacheWrite > 0 {
+		promptDetails["cache_write_tokens"] = cacheWrite
 	}
 	if visual > 0 {
 		promptDetails["video_tokens"] = visual

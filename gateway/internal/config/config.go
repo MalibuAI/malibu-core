@@ -185,9 +185,13 @@ type RouterBackendModelConfig struct {
 	ResponseFormat            bool                          `yaml:"response_format" json:"response_format,omitempty"`
 	CreatedAt                 int64                         `yaml:"created_at,omitempty" json:"created_at,omitempty"`
 	DiscoveryEnrich           *bool                         `yaml:"discovery_enrich,omitempty" json:"discovery_enrich,omitempty"`
-	EHBPEnabled               bool                          `yaml:"ehbp_enabled" json:"ehbp_enabled,omitempty"`
-	EHBPUpstreamURL           string                        `yaml:"ehbp_upstream_url" json:"ehbp_upstream_url,omitempty"`
-	EHBPInboundToken          string                        `yaml:"ehbp_inbound_token" json:"ehbp_inbound_token,omitempty"`
+	// DisableAnthropicNative turns off the Anthropic-native passthrough
+	// (cache_control breakpoints and signed thinking blocks) for this route's
+	// Claude upstreams without disabling /v1/messages.
+	DisableAnthropicNative bool   `yaml:"disable_anthropic_native,omitempty" json:"disable_anthropic_native,omitempty"`
+	EHBPEnabled            bool   `yaml:"ehbp_enabled" json:"ehbp_enabled,omitempty"`
+	EHBPUpstreamURL        string `yaml:"ehbp_upstream_url" json:"ehbp_upstream_url,omitempty"`
+	EHBPInboundToken       string `yaml:"ehbp_inbound_token" json:"ehbp_inbound_token,omitempty"`
 }
 
 // EffectiveDiscoveryEnrich reports whether discovery should overwrite static

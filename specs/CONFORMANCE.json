@@ -15551,7 +15551,7 @@
         "gateway/internal/router/router_backend.go:func (s *Server) isRoutedSpilloverEligible",
         "gateway/internal/router/router_backend.go:func (s *Server) dispatchRoutedChat",
         "gateway/internal/router/router_backend.go:func (s *Server) mergeRouterBackendModels",
-        "gateway/internal/router/router_backend.go:func buildRoutedRequestPayload",
+        "gateway/internal/router/router_backend.go:func buildRoutedRequestPayloadWithHints",
         "gateway/internal/router/settlement_journal_recovery.go:func (s *Server) redriveRoutedDispatchEffect",
         "gateway/internal/router/settlement_journal_recovery.go:func (s *Server) redriveRoutedCloseEffect",
         "gateway/internal/auth/demo.go:func (m DemoManager) IssueWithCookie",

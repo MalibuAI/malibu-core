@@ -648,11 +648,16 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Python SDK (locked deps, pytest)
+      # requirements-dev.txt is exported from uv.lock with hashes:
+      #   uv export --frozen --extra dev --no-emit-project --format requirements-txt -o requirements-dev.txt
+      - name: Python SDK (hash-locked deps, pytest)
         working-directory: sdk/python
+        env:
+          PYTHONPATH: src
+          PYTHONDONTWRITEBYTECODE: "1"
         run: |
-          python3 -m pip install --quiet uv==0.12.5
-          uv run --frozen --extra dev pytest -q
+          python3 -m pip install --quiet --require-hashes --only-binary=:all: -r requirements-dev.txt
+          python3 -m pytest -q -p no:cacheprovider
 
   ci-required:
     name: ci-required

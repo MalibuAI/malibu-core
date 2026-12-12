@@ -624,6 +624,41 @@ jobs:
             ${{ runner.temp }}/tee-images-pins/pins/source-build/*.json
           if-no-files-found: warn
 
+  sdk:
+    name: sdk (TypeScript + Python EHBP SDK tests)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      # The SDK tests also read verify/internal/tee/testdata/dcap (real Intel quotes)
+      # and sdk/test-vectors, so a change there is caught here too.
+      - name: TypeScript SDK (npm ci, build, test)
+        working-directory: sdk/js
+        run: |
+          node --version
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm test
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+
+      # requirements-dev.txt is exported from uv.lock with hashes:
+      #   uv export --frozen --extra dev --no-emit-project --format requirements-txt -o requirements-dev.txt
+      - name: Python SDK (hash-locked deps, pytest)
+        working-directory: sdk/python
+        env:
+          PYTHONPATH: src
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          python3 -m pip install --quiet --require-hashes --only-binary=:all: -r requirements-dev.txt
+          python3 -m pytest -q -p no:cacheprovider
+
   ci-required:
     name: ci-required
     runs-on: ubuntu-latest
@@ -644,6 +679,7 @@ jobs:
       - tee-router-zdr
       - tee-compose-check
       - tee-images
+      - sdk
     if: always()
     steps:
       - name: Require all CI jobs
@@ -664,6 +700,7 @@ jobs:
           TEE_ROUTER_ZDR_RESULT: ${{ needs.tee-router-zdr.result }}
           TEE_COMPOSE_CHECK_RESULT: ${{ needs.tee-compose-check.result }}
           TEE_IMAGES_RESULT: ${{ needs.tee-images.result }}
+          SDK_RESULT: ${{ needs.sdk.result }}
         run: |
           set -euo pipefail
           failed=0
@@ -688,4 +725,5 @@ jobs:
           require_success "tee-router zdr_ramonly" "$TEE_ROUTER_ZDR_RESULT"
           require_success "tee staging compose check" "$TEE_COMPOSE_CHECK_RESULT"
           require_success "tee images (build + gate + determinism)" "$TEE_IMAGES_RESULT"
+          require_success "sdk (TypeScript + Python EHBP SDK tests)" "$SDK_RESULT"
           exit "$failed"

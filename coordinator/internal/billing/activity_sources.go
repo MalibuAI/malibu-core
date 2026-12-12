@@ -113,13 +113,21 @@ func sinceText(t time.Time) string {
 // lowestChargeID is a lower bound on the charge_id of any of accountID's
 // line items whose request started at or after since, read from the
 // (account_id, funding, day) index (charge_id is the rowid, so the read is
-// covering). day is the UTC day of admission or the day before it, so
+// covering; INDEXED BY keeps the planner off the (account_id, charge_id)
+// index, which would walk the account's whole history). day is the UTC day of admission or the day before it, so
 // day >= the UTC day before since covers every such row. It bounds a page's
 // scan to the window instead of the account's whole history.
 func lowestChargeID(ctx context.Context, db ActivityQueryer, table, accountID string, since time.Time) (int64, bool, error) {
+	index, ok := map[string]string{
+		"routed_billing_charges": "idx_routed_charges_account",
+		"media_billing_charges":  "idx_media_charges_account",
+	}[table]
+	if !ok {
+		return 0, false, fmt.Errorf("billing: no activity bound for %s", table)
+	}
 	var low sql.NullInt64
 	day := since.UTC().Add(-24 * time.Hour).Format("2006-01-02")
-	if err := db.QueryRowContext(ctx, `SELECT MIN(charge_id) FROM `+table+`
+	if err := db.QueryRowContext(ctx, `SELECT MIN(charge_id) FROM `+table+` INDEXED BY `+index+`
  WHERE account_id = ? AND funding IN ('prepaid', 'allowance') AND day >= ?`, accountID, day).Scan(&low); err != nil {
 		return 0, false, err
 	}
@@ -329,6 +337,7 @@ func ActivitySourceModels(ctx context.Context, db ActivityQueryer, accountID str
 		return nil, err
 	}
 	var out []string
+	seen := map[string]bool{}
 	for _, src := range []struct{ charges, holds string }{
 		{"routed_billing_charges", "routed_holds"},
 		{"media_billing_charges", "media_holds"},
@@ -357,7 +366,10 @@ SELECT DISTINCT c.model FROM `+src.charges+` c
 				rows.Close()
 				return nil, err
 			}
-			out = append(out, m)
+			if !seen[m] {
+				seen[m] = true
+				out = append(out, m)
+			}
 		}
 		if err := rows.Close(); err != nil {
 			return nil, err
@@ -369,21 +381,23 @@ SELECT DISTINCT c.model FROM `+src.charges+` c
 	return out, nil
 }
 
-// RoutedRequestIDs reports which of ids (gateway request ids) have a routed
-// line item of accountID. A fleet request the coordinator refused before
-// any dispatch (no_provider_available) can spill over to the routed lane
-// under the same request id; the inspector shows that request once, as its
-// routed row.
-func RoutedRequestIDs(ctx context.Context, db ActivityQueryer, accountID string, ids []string) (map[string]bool, error) {
+// SpilledRequestIDs reports which of ids (gateway request ids) are listed
+// in accountID's routed lane of a walk: a routed line item below ceiling
+// (the walk's routed snapshot) whose hold was admitted at or after since. A
+// fleet request the coordinator refused before any dispatch
+// (no_provider_available) can spill over to the routed lane under the same
+// request id; the inspector shows that request once, as its routed row, and
+// only when the walk lists that row.
+func SpilledRequestIDs(ctx context.Context, db ActivityQueryer, accountID string, ids []string, ceiling int64, since time.Time) (map[string]bool, error) {
 	out := map[string]bool{}
-	if len(ids) == 0 {
+	if len(ids) == 0 || ceiling <= 1 {
 		return out, nil
 	}
 	if db == nil || strings.TrimSpace(accountID) == "" || len(ids) > ActivityMaxRequests {
 		return nil, fmt.Errorf("billing: invalid routed request lookup")
 	}
 	tables, err := activityTables(ctx, db)
-	if err != nil || !tables["routed_billing_charges"] {
+	if err != nil || !tables["routed_billing_charges"] || !tables["routed_holds"] {
 		return out, err
 	}
 	args := make([]any, 0, len(ids))
@@ -391,24 +405,54 @@ func RoutedRequestIDs(ctx context.Context, db ActivityQueryer, accountID string,
 		args = append(args, id)
 	}
 	// One point lookup per id on the UNIQUE request_id (an IN list may
-	// plan as a scan); the account is checked on each row found, so another
-	// account's line item never matches.
-	point := `SELECT request_id, account_id FROM routed_billing_charges WHERE request_id = ?`
+	// plan as a scan); account, ceiling and window are checked on each row
+	// found, so another account's line item never matches.
+	point := `SELECT c.request_id, c.account_id, c.charge_id, h.created_at FROM routed_billing_charges c
+  JOIN routed_holds h ON h.hold_id = c.hold_id WHERE c.request_id = ?`
 	rows, err := db.QueryContext(ctx, point+strings.Repeat("\nUNION ALL "+point, len(ids)-1), args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
+	from := sinceText(since)
 	for rows.Next() {
-		var id, account string
-		if err := rows.Scan(&id, &account); err != nil {
+		var id, account, created string
+		var charge int64
+		if err := rows.Scan(&id, &account, &charge, &created); err != nil {
 			return nil, err
 		}
-		if account == accountID {
+		if account == accountID && charge < ceiling && created >= from {
 			out[id] = true
 		}
 	}
 	return out, rows.Err()
+}
+
+// ActivitySourceCeilings are one past the highest routed and media
+// charge_id: a walk's snapshot of the two line-item lanes (1 when a table is
+// empty or absent).
+func ActivitySourceCeilings(ctx context.Context, db ActivityQueryer) (routed, media int64, err error) {
+	tables, err := activityTables(ctx, db)
+	if err != nil {
+		return 0, 0, err
+	}
+	top := func(table string) (int64, error) {
+		if !tables[table] {
+			return 1, nil
+		}
+		var v sql.NullInt64
+		if err := db.QueryRowContext(ctx, `SELECT MAX(charge_id) FROM `+table).Scan(&v); err != nil {
+			return 0, err
+		}
+		return v.Int64 + 1, nil
+	}
+	if routed, err = top("routed_billing_charges"); err != nil {
+		return 0, 0, err
+	}
+	if media, err = top("media_billing_charges"); err != nil {
+		return 0, 0, err
+	}
+	return routed, media, nil
 }
 
 func appendModelFilter(sb *strings.Builder, args []any, col string, models []string) []any {

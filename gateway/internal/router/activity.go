@@ -354,6 +354,12 @@ func validActivityRow(row activityUpstreamRequest, keyID string) bool {
 	}
 	switch row.Kind {
 	case "text", "image", "video":
+	case "":
+		// A coordinator from before kind (malibu-core#169) sends fleet rows
+		// only, each with its HTTP status.
+		if row.HTTPStatus == nil {
+			return false
+		}
 	default:
 		return false
 	}
@@ -414,7 +420,7 @@ func activityRowJSON(row activityUpstreamRequest, prefixes map[string]string) ma
 	return map[string]any{
 		"request_id":               row.RequestID,
 		"created_at":               row.CreatedAt,
-		"kind":                     row.Kind,
+		"kind":                     activityRowKind(row.Kind),
 		"model":                    activityRowModel(row.Model),
 		"key_id":                   keyID,
 		"key_prefix":               keyPrefix,
@@ -448,4 +454,13 @@ func activityPublicModel(model string) string {
 		return pub
 	}
 	return model
+}
+
+// activityRowKind is the row's kind; a row from a coordinator that predates
+// kind is a fleet text request.
+func activityRowKind(kind string) string {
+	if kind == "" {
+		return "text"
+	}
+	return kind
 }

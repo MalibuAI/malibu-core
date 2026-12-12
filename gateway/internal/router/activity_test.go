@@ -296,24 +296,30 @@ func TestValidActivityRow(t *testing.T) {
 		t.Fatal("good row refused")
 	}
 	for name, mut := range map[string]func(*activityUpstreamRequest){
-		"bad request id": func(r *activityUpstreamRequest) { r.RequestID = "a b" },
-		"bad created_at": func(r *activityUpstreamRequest) { r.CreatedAt = "yesterday" },
-		"bad status":     func(r *activityUpstreamRequest) { r.Status = "weird" },
-		"http 999":       func(r *activityUpstreamRequest) { r.HTTPStatus = n(999) },
-		"http 0":         func(r *activityUpstreamRequest) { r.HTTPStatus = n(0) },
-		"no kind":        func(r *activityUpstreamRequest) { r.Kind = "" },
-		"bad kind":       func(r *activityUpstreamRequest) { r.Kind = "audio" },
-		"negative cost":  func(r *activityUpstreamRequest) { r.CostUSDMicros = i(-1) },
-		"negative ttft":  func(r *activityUpstreamRequest) { r.TTFTMs = i(-1) },
-		"negative total": func(r *activityUpstreamRequest) { r.TotalLatencyMs = -1 },
-		"bad rate":       func(r *activityUpstreamRequest) { r.DecodeTokPerS = f(-3) },
-		"other key":      func(r *activityUpstreamRequest) { r.KeyID = k("key-2") },
+		"bad request id":  func(r *activityUpstreamRequest) { r.RequestID = "a b" },
+		"bad created_at":  func(r *activityUpstreamRequest) { r.CreatedAt = "yesterday" },
+		"bad status":      func(r *activityUpstreamRequest) { r.Status = "weird" },
+		"http 999":        func(r *activityUpstreamRequest) { r.HTTPStatus = n(999) },
+		"http 0":          func(r *activityUpstreamRequest) { r.HTTPStatus = n(0) },
+		"no kind or http": func(r *activityUpstreamRequest) { r.Kind, r.HTTPStatus = "", nil },
+		"bad kind":        func(r *activityUpstreamRequest) { r.Kind = "audio" },
+		"negative cost":   func(r *activityUpstreamRequest) { r.CostUSDMicros = i(-1) },
+		"negative ttft":   func(r *activityUpstreamRequest) { r.TTFTMs = i(-1) },
+		"negative total":  func(r *activityUpstreamRequest) { r.TotalLatencyMs = -1 },
+		"bad rate":        func(r *activityUpstreamRequest) { r.DecodeTokPerS = f(-3) },
+		"other key":       func(r *activityUpstreamRequest) { r.KeyID = k("key-2") },
 	} {
 		row := good
 		mut(&row)
 		if validActivityRow(row, "key-1") {
 			t.Errorf("%s accepted", name)
 		}
+	}
+	// A row from a coordinator that predates kind is a fleet text row.
+	legacy := good
+	legacy.Kind = ""
+	if !validActivityRow(legacy, "key-1") || activityRowKind(legacy.Kind) != "text" {
+		t.Error("pre-kind fleet row refused")
 	}
 	// A routed or media row records no HTTP status.
 	for _, kind := range []string{"text", "image", "video"} {

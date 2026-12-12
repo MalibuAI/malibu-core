@@ -162,43 +162,81 @@ func (r *recordingQueryer) QueryRowContext(ctx context.Context, q string, args .
 	return r.ActivityQueryer.QueryRowContext(ctx, q, args...)
 }
 
-// Every lane read is an index read: no scan of a charge or hold table, and
-// no temporary sort.
+// Every lane read is an index read: no scan of a charge or hold table, no
+// temporary sort, and the window bound on the (account_id, funding, day)
+// index, with and without planner statistics (the coordinator never runs
+// ANALYZE).
 func TestActivitySourceReadsUseIndexes(t *testing.T) {
+	for _, analyzed := range []bool{false, true} {
+		db, _ := openActivityChargesDB(t)
+		ctx := context.Background()
+		for i := 0; i < 3; i++ {
+			insertRoutedLine(t, db, "acct", fmt.Sprintf("r%d", i), "prepaid", "completed", sourceTestNow.Add(-time.Duration(i)*time.Minute), 1, 0, 1, 4, 10000)
+		}
+		if analyzed {
+			execActivity(t, db, `ANALYZE`)
+		}
+		rec := &recordingQueryer{ActivityQueryer: db}
+		q := ActivitySourceQuery{Since: sourceTestNow.Add(-time.Hour), Limit: 2, Before: 1 << 40, KeyID: "k", Models: []string{"kimi-k3"}, Status: "ok"}
+		if _, err := ListRoutedActivity(ctx, rec, "acct", q); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ListMediaActivity(ctx, rec, "acct", q); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ActivitySourceModels(ctx, rec, "acct", q.Since, 10); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := SpilledRequestIDs(ctx, rec, "acct", []string{"r0", "r1"}, 1<<40, q.Since); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := ActivitySourceCeilings(ctx, rec); err != nil {
+			t.Fatal(err)
+		}
+		checked, bounds := 0, 0
+		for _, rq := range rec.queries {
+			if strings.Contains(rq.sql, "sqlite_master") {
+				continue
+			}
+			plan := explainQueryPlan(t, db, rq.sql, rq.args...)
+			for _, bad := range []string{"SCAN c ", "SCAN h ", "SCAN routed_billing_charges", "SCAN media_billing_charges", "SCAN prk", "USE TEMP B-TREE FOR ORDER BY"} {
+				if strings.Contains(plan+" ", bad) {
+					t.Errorf("analyzed=%v %s\nplan: %s", analyzed, rq.sql, plan)
+				}
+			}
+			if strings.Contains(rq.sql, "MIN(charge_id)") {
+				bounds++
+				if !strings.Contains(plan, "COVERING INDEX idx_routed_charges_account ") && !strings.Contains(plan, "COVERING INDEX idx_media_charges_account ") {
+					t.Errorf("analyzed=%v window bound off the day index: %s", analyzed, plan)
+				}
+			}
+			checked++
+		}
+		if checked < 8 || bounds < 2 {
+			t.Fatalf("checked %d lane queries, %d window bounds", checked, bounds)
+		}
+	}
+}
+
+// A fleet attempt is hidden as spilled over only when the walk lists its
+// routed row: the account's own line item, below the walk's routed
+// snapshot, admitted in the window.
+func TestSpilledRequestIDsBounds(t *testing.T) {
 	db, _ := openActivityChargesDB(t)
 	ctx := context.Background()
-	for i := 0; i < 3; i++ {
-		insertRoutedLine(t, db, "acct", fmt.Sprintf("r%d", i), "prepaid", "completed", sourceTestNow.Add(-time.Duration(i)*time.Minute), 1, 0, 1, 4, 10000)
+	insertRoutedLine(t, db, "acct", "in", "prepaid", "completed", sourceTestNow.Add(-time.Minute), 1, 0, 1, 4, 10000)
+	insertRoutedLine(t, db, "other", "foreign", "prepaid", "completed", sourceTestNow.Add(-time.Minute), 1, 0, 1, 4, 10000)
+	insertRoutedLine(t, db, "acct", "old", "prepaid", "completed", sourceTestNow.Add(-3*time.Hour), 1, 0, 1, 4, 10000)
+	insertRoutedLine(t, db, "acct", "late", "prepaid", "completed", sourceTestNow.Add(-time.Minute), 1, 0, 1, 4, 10000)
+	routed, _, err := ActivitySourceCeilings(ctx, db)
+	if err != nil || routed != 5 {
+		t.Fatalf("ceiling = %d %v", routed, err)
 	}
-	execActivity(t, db, `ANALYZE`)
-	rec := &recordingQueryer{ActivityQueryer: db}
-	q := ActivitySourceQuery{Since: sourceTestNow.Add(-time.Hour), Limit: 2, Before: 1 << 40, KeyID: "k", Models: []string{"kimi-k3"}, Status: "ok"}
-	if _, err := ListRoutedActivity(ctx, rec, "acct", q); err != nil {
+	got, err := SpilledRequestIDs(ctx, db, "acct", []string{"in", "foreign", "old", "late", "missing"}, 4, sourceTestNow.Add(-time.Hour))
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ListMediaActivity(ctx, rec, "acct", q); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := ActivitySourceModels(ctx, rec, "acct", q.Since, 10); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := RoutedRequestIDs(ctx, rec, "acct", []string{"r0", "r1"}); err != nil {
-		t.Fatal(err)
-	}
-	checked := 0
-	for _, rq := range rec.queries {
-		if strings.Contains(rq.sql, "sqlite_master") {
-			continue
-		}
-		plan := explainQueryPlan(t, db, rq.sql, rq.args...)
-		for _, bad := range []string{"SCAN c ", "SCAN h ", "SCAN routed_billing_charges", "SCAN media_billing_charges", "SCAN prk", "USE TEMP B-TREE FOR ORDER BY"} {
-			if strings.Contains(plan+" ", bad) {
-				t.Errorf("%s\nplan: %s", rq.sql, plan)
-			}
-		}
-		checked++
-	}
-	if checked < 6 {
-		t.Fatalf("checked %d lane queries", checked)
+	if len(got) != 1 || !got["in"] {
+		t.Fatalf("spilled = %v, want only in", got)
 	}
 }

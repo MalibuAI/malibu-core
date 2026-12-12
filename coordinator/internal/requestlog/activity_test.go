@@ -254,7 +254,9 @@ func TestListActivityCarriesMetadataOnly(t *testing.T) {
 	// The row type cannot carry the sensitive request_log columns.
 	allowed := map[string]bool{"ID": true, "TSUtc": true, "RequestID": true, "Model": true, "KeyID": true,
 		"PromptTokens": true, "CachedPromptTokens": true, "CompletionTokens": true, "LatencyMs": true,
-		"TTFTMs": true, "DecodeMs": true, "Status": true, "ErrorCode": true, "Failed": true}
+		"TTFTMs": true, "DecodeMs": true, "Status": true, "ErrorCode": true, "Failed": true,
+		// Whether the attempt reached a provider: a boolean, never which one.
+		"Dispatched": true}
 	typ := reflect.TypeOf(ActivityRow{})
 	for i := 0; i < typ.NumField(); i++ {
 		if !allowed[typ.Field(i).Name] {
@@ -471,5 +473,43 @@ VALUES (?, ?, 'gw-reused', 'acct', '', 404, 1, 0, 0, 'x', NULLIF(?, ''))`, now.A
 	}
 	if len(page.Rows) != 1 || page.Rows[0].RequestID != "gw-reused" || page.Rows[0].Status != 404 || page.Next != nil {
 		t.Fatalf("page = %+v, want the one dispatched attempt", page.Rows)
+	}
+}
+
+// Under a walk's ceiling, an attempt written after the walk began neither
+// shows nor hides the request's older attempt.
+func TestListActivityCeilingKeepsOlderAttempt(t *testing.T) {
+	store, now := activityFixture(t)
+	ctx := context.Background()
+	acct := mustAccount(t, "acct-a")
+	q := ActivityQuery{Since: now.Add(-24 * time.Hour), Limit: 50}
+	before, err := ListActivity(ctx, store.DB(), acct, q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ceiling, err := ActivityCeiling(ctx, store.DB())
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := before.Rows[len(before.Rows)-1]
+	if err := store.Insert(ctx, Row{TSUtc: now.Add(-time.Minute), RequestID: "int-late-retry", ExternalRequestID: target.RequestID,
+		AccountID: "acct-a", Model: target.Model, Status: 200, ProviderAssignedID: "p-late", BuyerIP: "x"}); err != nil {
+		t.Fatal(err)
+	}
+	q.Ceiling = ceiling
+	after, err := ListActivity(ctx, store.DB(), acct, q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(after.Rows) != len(before.Rows) || after.Rows[len(after.Rows)-1].ID != target.ID {
+		t.Fatalf("rows under the ceiling changed: before %d (last %d), after %d", len(before.Rows), target.ID, len(after.Rows))
+	}
+	q.Ceiling = 0
+	open, err := ListActivity(ctx, store.DB(), acct, q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if open.Rows[0].ID == target.ID || open.Rows[0].RequestID != target.RequestID {
+		t.Fatalf("without a ceiling the newer attempt should stand for the request: %+v", open.Rows[0])
 	}
 }

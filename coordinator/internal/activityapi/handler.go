@@ -19,6 +19,7 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
@@ -128,12 +129,16 @@ func cursorAEAD(token string) (cipher.AEAD, error) {
 func cursorAAD(account string) []byte { return []byte("activity-cursor-v2|" + account) }
 
 // cursor is a walk's position: per lane, the exclusive upper bound of the
-// rows still to read (laneDone when the lane has none left), and the walk's
-// window start, so every page of one walk reads the same window as its
-// first page.
+// rows still to read (laneDone when the lane has none left); the walk's
+// snapshot, fixed by its first page (one past the highest fleet row id and
+// routed charge id then), so a row written mid-walk neither joins the walk
+// nor hides a row of it; and the walk's window start, so every page of one
+// walk reads the same window as its first page.
 type cursor struct {
-	pos   [laneCount]int64
-	since time.Time
+	pos          [laneCount]int64
+	fleetCeiling int64
+	routedCeil   int64
+	since        time.Time
 }
 
 // laneDone is the position of a lane with no rows left: every row id is at
@@ -147,9 +152,9 @@ const (
 	laneCount
 )
 
-// cursorPlainLen is a cursor's sealed content: one position per lane and the
-// window start.
-const cursorPlainLen = 8*laneCount + 8
+// cursorPlainLen is a cursor's sealed content: one position per lane, the
+// two snapshot ceilings and the window start.
+const cursorPlainLen = 8*laneCount + 3*8
 
 // cursorMaxAge bounds how old a walk's window start may be: past MaxWindow
 // plus a day, a cursor is stale.
@@ -164,7 +169,9 @@ func (h *Handler) sealCursor(account string, c cursor) (string, error) {
 	for i, p := range c.pos {
 		binary.BigEndian.PutUint64(plain[8*i:], uint64(p))
 	}
-	binary.BigEndian.PutUint64(plain[8*laneCount:], uint64(c.since.UnixNano()))
+	binary.BigEndian.PutUint64(plain[8*laneCount:], uint64(c.fleetCeiling))
+	binary.BigEndian.PutUint64(plain[8*laneCount+8:], uint64(c.routedCeil))
+	binary.BigEndian.PutUint64(plain[8*laneCount+16:], uint64(c.since.UnixNano()))
 	return base64.RawURLEncoding.EncodeToString(h.aead.Seal(nonce, nonce, plain[:], cursorAAD(account))), nil
 }
 
@@ -214,10 +221,15 @@ func (h *Handler) openCursor(account, raw string, now time.Time) (cursor, error)
 		c.pos[i] = int64(p)
 		open = open || p != laneDone
 	}
-	nanos := binary.BigEndian.Uint64(plain[8*laneCount:])
-	if !open || nanos == 0 || nanos > math.MaxInt64 {
+	fleetCeil := binary.BigEndian.Uint64(plain[8*laneCount:])
+	routedCeil := binary.BigEndian.Uint64(plain[8*laneCount+8:])
+	nanos := binary.BigEndian.Uint64(plain[8*laneCount+16:])
+	if !open || nanos == 0 || nanos > math.MaxInt64 ||
+		fleetCeil == 0 || fleetCeil > math.MaxInt64 || routedCeil == 0 || routedCeil > math.MaxInt64 ||
+		uint64(c.pos[laneFleet]) > fleetCeil || uint64(c.pos[laneRouted]) > routedCeil {
 		return cursor{}, errInvalidCursor
 	}
+	c.fleetCeiling, c.routedCeil = int64(fleetCeil), int64(routedCeil)
 	c.since = time.Unix(0, int64(nanos)).UTC()
 	if c.since.After(now) || c.since.Before(now.Add(-cursorMaxAge)) {
 		return cursor{}, errInvalidCursor
@@ -351,6 +363,11 @@ func (h *Handler) parseQuery(w http.ResponseWriter, r *http.Request, account str
 		}
 		// A walk keeps its first page's window: a later page never drops
 		// rows because the window's lower bound moved meanwhile.
+		if cur.since.Before(now.Add(-window - 24*time.Hour)) {
+			// Kept past the retention: a fresh read would not reach it.
+			writeError(w, http.StatusBadRequest, "invalid_cursor", "Invalid cursor")
+			return requestlog.ActivityQuery{}, nil, "", false
+		}
 		walk = &cur
 		q.Since = cur.since
 	}
@@ -378,11 +395,14 @@ func (h *Handler) parseQuery(w http.ResponseWriter, r *http.Request, account str
 
 // laneItem is one row of a lane, in the lane's newest-first order.
 type laneItem struct {
-	id  int64
-	at  time.Time
-	req Request
+	id int64
+	// ended is when the request was recorded (settled), the merge key: each
+	// lane is read in recording order, so merging on it keeps one slow
+	// request from holding back the rest of its lane.
+	ended time.Time
+	req   Request
 	// hidden marks a fleet attempt that spilled over to the routed lane: it
-	// is consumed but never shown (billing.RoutedRequestIDs).
+	// is consumed but never shown (billing.SpilledRequestIDs).
 	hidden bool
 }
 
@@ -392,21 +412,53 @@ type lane struct {
 	next  int // items[:next] are consumed
 }
 
+// fleetFetchRounds bounds the fleet reads a page makes past hidden
+// spillover attempts; each read is twice the size of the last, up to
+// requestlog.ActivityMaxLimit.
+const fleetFetchRounds = 8
+
+// snapshotDB is a handle that can open a read transaction.
+type snapshotDB interface {
+	BeginTx(context.Context, *sql.TxOptions) (*sql.Tx, error)
+}
+
 func (h *Handler) read(ctx context.Context, account requestlog.AuthenticatedAccount, q requestlog.ActivityQuery, walk *cursor, model string) (Page, error) {
-	var pos [laneCount]int64 // 0: the lane's newest row (first page)
+	// One read transaction: every lane, lookup and snapshot of the page
+	// sees the same database state.
+	var db requestlog.ActivityQueryer = h.cfg.DB
+	if sdb, ok := h.cfg.DB.(snapshotDB); ok {
+		tx, err := sdb.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+		if err != nil {
+			return Page{}, err
+		}
+		defer func() { _ = tx.Rollback() }()
+		db = tx
+	}
+	var c cursor
 	if walk != nil {
-		pos = walk.pos
+		c = *walk
+	} else {
+		var err error
+		if c.fleetCeiling, err = requestlog.ActivityCeiling(ctx, db); err != nil {
+			return Page{}, err
+		}
+		var mediaCeil int64
+		if c.routedCeil, mediaCeil, err = billing.ActivitySourceCeilings(ctx, db); err != nil {
+			return Page{}, err
+		}
+		c.pos = [laneCount]int64{c.fleetCeiling, c.routedCeil, mediaCeil}
+		c.since = q.Since
 	}
 	var fleetModels, sourceModels []string
 	if model != "" {
 		var err error
-		if fleetModels, sourceModels, err = matchingModels(ctx, h.cfg.DB, account, q.Since, model); err != nil {
+		if fleetModels, sourceModels, err = matchingModels(ctx, db, account, q.Since, model); err != nil {
 			return Page{}, err
 		}
 	}
 	var lanes [laneCount]lane
 	var err error
-	if lanes[laneFleet], err = h.fleetLane(ctx, account, q, pos[laneFleet], fleetModels, model != ""); err != nil {
+	if lanes[laneFleet], err = h.fleetLane(ctx, db, account, q, c, fleetModels, model != ""); err != nil {
 		return Page{}, err
 	}
 	sq := billing.ActivitySourceQuery{Since: q.Since, Limit: q.Limit, KeyID: q.KeyID, Status: string(q.Status)}
@@ -420,22 +472,23 @@ func (h *Handler) read(ctx context.Context, account requestlog.AuthenticatedAcco
 		{laneRouted, billing.ListRoutedActivity},
 		{laneMedia, billing.ListMediaActivity},
 	} {
-		if pos[l.idx] == laneDone {
+		if c.pos[l.idx] == laneDone {
 			continue
 		}
 		lq := sq
-		lq.Before = pos[l.idx]
-		page, err := l.list(ctx, h.cfg.DB, account.ID(), lq)
+		lq.Before = c.pos[l.idx]
+		page, err := l.list(ctx, db, account.ID(), lq)
 		if err != nil {
 			return Page{}, err
 		}
 		lanes[l.idx].more = page.More
 		for _, row := range page.Rows {
-			lanes[l.idx].items = append(lanes[l.idx].items, laneItem{id: row.ChargeID, at: parseTime(row.CreatedAt), req: h.sourceRequest(row)})
+			lanes[l.idx].items = append(lanes[l.idx].items, laneItem{id: row.ChargeID, ended: parseTime(row.ChargedAt), req: h.sourceRequest(row)})
 		}
 	}
 
 	out := Page{WindowStart: q.Since.UTC().Format(time.RFC3339), Data: make([]Request, 0, q.Limit)}
+merge:
 	for len(out.Data) < q.Limit {
 		pick := -1
 		for i := range lanes {
@@ -444,11 +497,17 @@ func (h *Handler) read(ctx context.Context, account requestlog.AuthenticatedAcco
 				l.next++
 			}
 			if l.next == len(l.items) {
+				if l.more {
+					// The lane's next row is unread: picking from the other
+					// lanes now could put a row ahead of it that a single
+					// larger page would not. The page ends here.
+					break merge
+				}
 				continue
 			}
-			// Newest start first; a tie goes to the lower lane index, so
+			// Latest recorded first; a tie goes to the lower lane index, so
 			// the merge is deterministic for the same rows.
-			if pick < 0 || l.items[l.next].at.After(lanes[pick].items[lanes[pick].next].at) {
+			if pick < 0 || l.items[l.next].ended.After(lanes[pick].items[lanes[pick].next].ended) {
 				pick = i
 			}
 		}
@@ -459,7 +518,7 @@ func (h *Handler) read(ctx context.Context, account requestlog.AuthenticatedAcco
 		lanes[pick].next++
 	}
 
-	next := cursor{since: q.Since}
+	next := c
 	open := false
 	for i := range lanes {
 		l := &lanes[i]
@@ -468,13 +527,6 @@ func (h *Handler) read(ctx context.Context, account requestlog.AuthenticatedAcco
 			next.pos[i] = laneDone
 		case l.next > 0:
 			next.pos[i] = l.items[l.next-1].id
-		case pos[i] != 0:
-			next.pos[i] = pos[i]
-		default:
-			// First page, nothing of this lane shown: pin the lane at its
-			// newest row, so a later page shows it but no row written
-			// after the walk began.
-			next.pos[i] = l.items[0].id + 1
 		}
 		open = open || next.pos[i] != laneDone
 	}
@@ -488,41 +540,59 @@ func (h *Handler) read(ctx context.Context, account requestlog.AuthenticatedAcco
 	return out, nil
 }
 
-// fleetLane reads one page of the fleet lane below pos (0: from the newest).
-func (h *Handler) fleetLane(ctx context.Context, account requestlog.AuthenticatedAccount, q requestlog.ActivityQuery, pos int64, models []string, filtered bool) (lane, error) {
+// fleetLane reads the fleet lane below the cursor's position: rows until it
+// holds a page of visible ones (hidden spillover attempts do not count), the
+// lane ends, or fleetFetchRounds reads were made.
+func (h *Handler) fleetLane(ctx context.Context, db requestlog.ActivityQueryer, account requestlog.AuthenticatedAccount, q requestlog.ActivityQuery, c cursor, models []string, filtered bool) (lane, error) {
+	pos := c.pos[laneFleet]
 	if pos == laneDone {
 		return lane{}, nil
 	}
-	if pos != 0 {
-		q.Cursor = &requestlog.ActivityCursor{ID: pos}
-	}
+	q.Ceiling = c.fleetCeiling
 	if filtered {
 		q.Models = models
 	}
-	rows, err := requestlog.ListActivity(ctx, h.cfg.DB, account, q)
-	if err != nil {
-		return lane{}, err
-	}
-	ids := make([]string, 0, len(rows.Rows))
-	for _, row := range rows.Rows {
-		ids = append(ids, row.RequestID)
-	}
-	charges, err := billing.ActivityCharges(ctx, h.cfg.DB, account.ID(), ids)
-	if err != nil {
-		return lane{}, err
-	}
-	routed, err := billing.RoutedRequestIDs(ctx, h.cfg.DB, account.ID(), ids)
-	if err != nil {
-		return lane{}, err
-	}
-	out := lane{more: rows.Next != nil}
-	for _, row := range rows.Rows {
-		out.items = append(out.items, laneItem{
-			id:     row.ID,
-			at:     parseTime(row.TSUtc),
-			req:    h.request(row, charges[row.RequestID]),
-			hidden: row.Failed && routed[row.RequestID],
-		})
+	var out lane
+	visible, want := 0, q.Limit
+	for round := 0; round < fleetFetchRounds; round++ {
+		q.Cursor = &requestlog.ActivityCursor{ID: pos}
+		if round > 0 {
+			q.Limit = min(2*q.Limit, requestlog.ActivityMaxLimit)
+		}
+		rows, err := requestlog.ListActivity(ctx, db, account, q)
+		if err != nil {
+			return lane{}, err
+		}
+		ids := make([]string, 0, len(rows.Rows))
+		for _, row := range rows.Rows {
+			ids = append(ids, row.RequestID)
+		}
+		charges, err := billing.ActivityCharges(ctx, db, account.ID(), ids)
+		if err != nil {
+			return lane{}, err
+		}
+		spilled, err := billing.SpilledRequestIDs(ctx, db, account.ID(), ids, c.routedCeil, q.Since)
+		if err != nil {
+			return lane{}, err
+		}
+		out.more = rows.Next != nil
+		for _, row := range rows.Rows {
+			hidden := row.Failed && !row.Dispatched && spilled[row.RequestID]
+			if !hidden {
+				visible++
+			}
+			start := parseTime(row.TSUtc)
+			out.items = append(out.items, laneItem{
+				id:     row.ID,
+				ended:  start.Add(time.Duration(nonNegativeMs(row.LatencyMs)) * time.Millisecond),
+				req:    h.request(row, charges[row.RequestID]),
+				hidden: hidden,
+			})
+			pos = row.ID
+		}
+		if !out.more || visible >= want {
+			break
+		}
 	}
 	return out, nil
 }

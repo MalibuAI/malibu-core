@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -75,6 +76,12 @@ type ActivityQuery struct {
 	KeyID  string
 	Models []string
 	Status ActivityStatus
+	// Ceiling, when set, is the walk's snapshot: one past the highest
+	// request_log id when its first page was read. Rows at or above it are
+	// neither listed nor allowed to hide an older attempt, so an attempt
+	// written mid-walk (a retry of a request the walk has not reached yet)
+	// never makes that request vanish from the walk.
+	Ceiling int64
 }
 
 // ActivityRow is one logical request's metadata, from the attempt that
@@ -95,6 +102,8 @@ type ActivityRow struct {
 	Status             int
 	ErrorCode          string
 	Failed             bool
+	// Dispatched reports that the shown attempt reached a provider.
+	Dispatched bool
 }
 
 // ActivityPage is one page and the cursor for the next, nil on the last page.
@@ -122,12 +131,18 @@ type ActivityQueryer interface {
 // end in the rowid) rather than walking every attempt of the request; the
 // legacy probes use (request_id, id), with the account test kept a filter
 // (+) so the planner never walks the account's rows instead.
-var activityShownAttempt = `
+func activityShownAttempt(ceiling int64) string {
+	// The ceiling is a server-side integer, never buyer text.
+	later := "other.id > rl.id"
+	if ceiling > 0 {
+		later += " AND other.id < " + strconv.FormatInt(ceiling, 10)
+	}
+	return `
    AND NOT EXISTS (
        SELECT 1 FROM request_log other
         WHERE other.account_id = rl.account_id
           AND other.external_request_id = rl.external_request_id
-          AND other.id > rl.id
+          AND ` + later + `
           AND ` + activityDispatched("other") + ` >= ` + activityDispatched("rl") + `)
    AND (` + activityDispatched("rl") + ` OR NOT EXISTS (
        SELECT 1 FROM request_log other
@@ -140,7 +155,7 @@ var activityShownAttempt = `
         WHERE other.request_id = rl.request_id
           AND +other.account_id = rl.account_id
           AND other.external_request_id IS NULL
-          AND other.id > rl.id
+          AND ` + later + `
           AND ` + activityDispatched("other") + ` >= ` + activityDispatched("rl") + `))
    AND NOT (rl.external_request_id IS NULL AND NOT ` + activityDispatched("rl") + ` AND EXISTS (
        SELECT 1 FROM request_log other
@@ -149,6 +164,7 @@ var activityShownAttempt = `
           AND other.external_request_id IS NULL
           AND other.id < rl.id
           AND ` + activityDispatched("other") + `))`
+}
 
 // activityDispatched is 1 when the attempt reached a provider.
 func activityDispatched(alias string) string {
@@ -172,7 +188,7 @@ func ListActivity(ctx context.Context, db ActivityQueryer, account Authenticated
 	if q.KeyID != "" && !activityKeyIDPattern.MatchString(q.KeyID) {
 		return ActivityPage{}, fmt.Errorf("requestlog: invalid key id")
 	}
-	if q.Cursor != nil && q.Cursor.ID <= 0 {
+	if (q.Cursor != nil && q.Cursor.ID <= 0) || q.Ceiling < 0 {
 		return ActivityPage{}, fmt.Errorf("requestlog: invalid activity cursor")
 	}
 	if len(q.Models) > ActivityMaxModels {
@@ -198,6 +214,7 @@ SELECT rl.id, rl.ts_utc, COALESCE(rl.external_request_id, rl.request_id), rl.mod
        rl.latency_ms, rl.ttft_ms, rl.decode_ms, rl.status,
        COALESCE(rl.error_code, ''),
        CASE WHEN ` + activityOKPredicate + ` THEN 0 ELSE 1 END,
+       ` + activityDispatched("rl") + `,
        `)
 	if keysJoined {
 		// SPEC-052-R006: billing attributes a request to a key under its
@@ -215,7 +232,12 @@ SELECT rl.id, rl.ts_utc, COALESCE(rl.external_request_id, rl.request_id), rl.mod
    AND rl.ts_utc >= ?
    AND rl.requested_privacy_mode = 'none'`)
 	args = append(args, accountID, sqliteTimeText(q.Since))
-	sb.WriteString(activityShownAttempt)
+	sb.WriteString(activityShownAttempt(q.Ceiling))
+	if q.Ceiling > 0 {
+		sb.WriteString(`
+   AND rl.id < ?`)
+		args = append(args, q.Ceiling)
+	}
 	if q.Cursor != nil {
 		sb.WriteString(`
    AND rl.id < ?`)
@@ -259,9 +281,9 @@ SELECT rl.id, rl.ts_utc, COALESCE(rl.external_request_id, rl.request_id), rl.mod
 		var r ActivityRow
 		var prompt, cached, completion sql.NullInt64
 		var ttft, decode sql.NullFloat64
-		var failed int
+		var failed, dispatched int
 		if err := rows.Scan(&r.ID, &r.TSUtc, &r.RequestID, &r.Model, &prompt, &cached, &completion,
-			&r.LatencyMs, &ttft, &decode, &r.Status, &r.ErrorCode, &failed, &r.KeyID); err != nil {
+			&r.LatencyMs, &ttft, &decode, &r.Status, &r.ErrorCode, &failed, &dispatched, &r.KeyID); err != nil {
 			return ActivityPage{}, err
 		}
 		r.PromptTokens = int64Ptr(prompt)
@@ -270,6 +292,7 @@ SELECT rl.id, rl.ts_utc, COALESCE(rl.external_request_id, rl.request_id), rl.mod
 		r.TTFTMs = float64Ptr(ttft)
 		r.DecodeMs = float64Ptr(decode)
 		r.Failed = failed != 0
+		r.Dispatched = dispatched != 0
 		out.Rows = append(out.Rows, r)
 	}
 	if err := rows.Err(); err != nil {
@@ -347,4 +370,14 @@ func float64Ptr(v sql.NullFloat64) *float64 {
 	}
 	out := v.Float64
 	return &out
+}
+
+// ActivityCeiling is one past the highest request_log id: a walk's fleet
+// snapshot (ActivityQuery.Ceiling).
+func ActivityCeiling(ctx context.Context, db ActivityQueryer) (int64, error) {
+	var top sql.NullInt64
+	if err := db.QueryRowContext(ctx, `SELECT MAX(id) FROM request_log`).Scan(&top); err != nil {
+		return 0, err
+	}
+	return top.Int64 + 1, nil
 }

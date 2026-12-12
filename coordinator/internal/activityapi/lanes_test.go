@@ -6,11 +6,16 @@ import (
 	"math/rand"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/augstar/macprovider-coordinator/internal/billing"
+	"github.com/augstar/macprovider-coordinator/internal/requestlog"
+	"github.com/rs/zerolog"
 )
 
 // Routed (router-backend, TEE) and media lanes (malibu-core#169).
@@ -345,5 +350,200 @@ func TestActivityCursorRejectsSpentWalk(t *testing.T) {
 	q.Set("cursor", sealed)
 	if rec := call(h, "acct-a", q); rec.Code != http.StatusBadRequest {
 		t.Fatalf("cursor with a zero position: %d", rec.Code)
+	}
+}
+
+func emptyHandler(t *testing.T) (*Handler, *sql.DB) {
+	t.Helper()
+	store, err := requestlog.OpenStore(filepath.Join(t.TempDir(), "coordinator.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	if _, err := billing.NewStore(store.DB()); err != nil {
+		t.Fatal(err)
+	}
+	h := New(Config{GatewayServiceToken: testToken, DB: store.DB(),
+		IsBuyerVisibleErrorCode: registeredCodes, Logger: zerolog.Nop(), Now: func() time.Time { return testNow }})
+	return h, store.DB()
+}
+
+func fleet(t *testing.T, db *sql.DB, ext string, at time.Time, status int, code string, providerAssigned string) {
+	t.Helper()
+	exec(t, db, `INSERT INTO request_log (ts_utc, request_id, external_request_id, account_id, model, status, error_code, latency_ms, routing_ms, stream, buyer_ip, provider_assigned_id)
+VALUES (?, ?, ?, 'acct-a', 'kimi-k3', ?, ?, 1, 0, 0, 'x', ?)`, at.UTC().Format(time.RFC3339Nano), fmt.Sprintf("int-%s-%d", ext, rand.Int63()), ext, status, code, providerAssigned)
+}
+
+type walkResult struct {
+	ids        []string
+	emptyPages int
+	pages      int
+}
+
+func walk(t *testing.T, h *Handler, limit int, extra url.Values, between func(page int)) walkResult {
+	t.Helper()
+	q := baseQuery()
+	q.Set("limit", strconv.Itoa(limit))
+	for k, v := range extra {
+		q[k] = v
+	}
+	var out walkResult
+	for p := 0; ; p++ {
+		if p > 500 {
+			t.Fatalf("walk does not end")
+		}
+		page, _ := decodePage(t, call(h, "acct-a", q))
+		out.pages++
+		if len(page.Data) == 0 && page.NextCursor != nil {
+			out.emptyPages++
+		}
+		for _, r := range page.Data {
+			out.ids = append(out.ids, r.RequestID)
+		}
+		if between != nil {
+			between(p)
+		}
+		if page.NextCursor == nil {
+			return out
+		}
+		q.Set("cursor", *page.NextCursor)
+	}
+}
+
+// a routed settle written mid-walk for a spillover request whose
+// failed fleet attempt has not been paged yet hides the fleet row, while
+// the routed row is above the walk's pinned routed position: the request
+// is listed zero times.
+func TestActivitySpilloverSettledMidWalkListedOnce(t *testing.T) {
+	h, db := emptyHandler(t)
+	fleet(t, db, "req-old", testNow.Add(-30*time.Minute), 200, "", "p")
+	fleet(t, db, "req-spill", testNow.Add(-10*time.Minute), 503, "no_provider_available", "")
+	fleet(t, db, "req-new", testNow.Add(-1*time.Minute), 200, "", "p")
+	got := walk(t, h, 1, nil, func(p int) {
+		if p == 0 {
+			// The routed leg of req-spill (admitted before the walk) settles now.
+			addRouted(t, db, routedFixture{account: "acct-a", requestID: "req-spill", model: "kimi-k3",
+				created: testNow.Add(-10*time.Minute + time.Second), charged: testNow, prompt: 1, completion: 1, gross: 4})
+		}
+	})
+	t.Logf("walk ids: %v", got.ids)
+	n := 0
+	for _, id := range got.ids {
+		if id == "req-spill" {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Errorf("req-spill listed %d times (want 1)", n)
+	}
+}
+
+// a fleet retry (new attempt row, same X-Request-ID) written mid-walk
+// hides the request's older attempt; the new row is above the pinned fleet
+// position, so the request vanishes from the walk. (Pre-existing #156
+// behaviour, still reachable.)
+func TestActivityFleetRetryMidWalkListedOnce(t *testing.T) {
+	h, db := emptyHandler(t)
+	fleet(t, db, "req-r", testNow.Add(-20*time.Minute), 502, "provider_error", "p")
+	fleet(t, db, "req-new", testNow.Add(-1*time.Minute), 200, "", "p")
+	got := walk(t, h, 1, nil, func(p int) {
+		if p == 0 {
+			fleet(t, db, "req-r", testNow.Add(-20*time.Minute), 200, "", "p2")
+		}
+	})
+	t.Logf("walk ids: %v", got.ids)
+	if strings.Count(strings.Join(got.ids, ","), "req-r") != 1 {
+		t.Errorf("req-r listed %d times (want 1)", strings.Count(strings.Join(got.ids, ","), "req-r"))
+	}
+}
+
+// an empty page with a next_cursor (the lane's whole fetch is
+// hidden spillover rows) followed by a non-empty page.
+func TestActivityNoEmptyPageWithCursor(t *testing.T) {
+	h, db := emptyHandler(t)
+	fleet(t, db, "req-w", testNow.Add(-60*time.Minute), 200, "", "p")
+	fleet(t, db, "req-a", testNow.Add(-10*time.Minute-time.Second), 503, "no_provider_available", "")
+	fleet(t, db, "req-z", testNow.Add(-10*time.Minute-500*time.Millisecond), 200, "", "p")
+	addRouted(t, db, routedFixture{account: "acct-a", requestID: "req-a", model: "kimi-k3",
+		created: testNow.Add(-10 * time.Minute), prompt: 1, completion: 1, gross: 4})
+	got := walk(t, h, 1, nil, nil)
+	t.Logf("walk ids: %v pages=%d empty-with-cursor=%d", got.ids, got.pages, got.emptyPages)
+	if got.emptyPages > 0 {
+		t.Errorf("%d empty page(s) carried a next_cursor", got.emptyPages)
+	}
+}
+
+// Lanes merge on when requests were recorded: a long request admitted early
+// and settled late is listed by its settlement, and does not hold back the
+// rest of its lane.
+func TestActivityMergesByRecordingTime(t *testing.T) {
+	h, db := emptyHandler(t)
+	addRouted(t, db, routedFixture{account: "acct-a", requestID: "req-short", model: "kimi-k3",
+		created: testNow.Add(-5 * time.Minute), charged: testNow.Add(-5*time.Minute + 2*time.Second), prompt: 1, completion: 1, gross: 4})
+	addRouted(t, db, routedFixture{account: "acct-a", requestID: "req-long", model: "kimi-k3",
+		created: testNow.Add(-20 * time.Minute), charged: testNow, prompt: 1, completion: 1, gross: 4})
+	fleet(t, db, "req-f15", testNow.Add(-15*time.Minute), 200, "", "p")
+	fleet(t, db, "req-f10", testNow.Add(-10*time.Minute), 200, "", "p")
+	page, _ := decodePage(t, call(h, "acct-a", baseQuery()))
+	var ids []string
+	for _, r := range page.Data {
+		ids = append(ids, r.RequestID)
+	}
+	if got := strings.Join(ids, ","); got != "req-long,req-short,req-f10,req-f15" {
+		t.Fatalf("order = %s", got)
+	}
+}
+
+// A walk at any page size lists exactly what one full page lists, with
+// spillovers and settlement order unlike admission order.
+func TestActivityWalksMatchOnePage(t *testing.T) {
+	bad := 0
+	for seed := int64(1); seed <= 150 && bad < 3; seed++ {
+		h, db := emptyHandler(t)
+		rng := rand.New(rand.NewSource(seed))
+		type ev struct {
+			kind int
+			id   string
+			at   time.Time
+		}
+		var evs []ev
+		n := 4 + rng.Intn(10)
+		for i := 0; i < n; i++ {
+			at := testNow.Add(-time.Duration(1+rng.Intn(600)) * time.Second)
+			id := fmt.Sprintf("r%d", i)
+			switch rng.Intn(4) {
+			case 0:
+				evs = append(evs, ev{0, id, at})
+			case 1: // spillover: fleet failure + routed row
+				evs = append(evs, ev{1, id, at})
+			case 2:
+				evs = append(evs, ev{2, id, at})
+			default:
+				evs = append(evs, ev{3, id, at})
+			}
+		}
+		rng.Shuffle(len(evs), func(i, j int) { evs[i], evs[j] = evs[j], evs[i] })
+		for _, e := range evs {
+			switch e.kind {
+			case 0:
+				fleet(t, db, e.id, e.at, 200, "", "p")
+			case 1:
+				fleet(t, db, e.id, e.at, 503, "no_provider_available", "")
+				addRouted(t, db, routedFixture{account: "acct-a", requestID: e.id, model: "kimi-k3", created: e.at.Add(time.Second), prompt: 1, completion: 1, gross: 4})
+			case 2:
+				addRouted(t, db, routedFixture{account: "acct-a", requestID: e.id, model: "kimi-k3", created: e.at, prompt: 1, completion: 1, gross: 4})
+			case 3:
+				addMedia(t, db, mediaFixture{account: "acct-a", requestID: "img_" + e.id, model: "image-model-1", created: e.at})
+			}
+		}
+		full := walk(t, h, 100, nil, nil)
+		for limit := 1; limit <= 4; limit++ {
+			w := walk(t, h, limit, nil, nil)
+			if strings.Join(w.ids, ",") != strings.Join(full.ids, ",") || w.emptyPages > 0 {
+				bad++
+				t.Errorf("seed %d limit %d:\n full %v\n walk %v (empty-with-cursor pages %d)", seed, limit, full.ids, w.ids, w.emptyPages)
+				break
+			}
+		}
 	}
 }

@@ -676,3 +676,97 @@ func TestRoutedLaneStickyPrefixAffinityHitSpilloverAndLRU(t *testing.T) {
 		t.Fatalf("expected breaker spillover to http://leg-a, got %s", ordBrk[0].baseURL)
 	}
 }
+
+// With id-less dedupe enabled, a failed fallback candidate must not leave a
+// dedupe entry behind: the next candidate, and an identical follow-up
+// request, must dispatch normally instead of adopting the failed attempt
+// (which would surface as a replay of the error or a duplicate_request_id
+// 409). The routed lane has no id-less replay of its own, so each successful
+// request is admitted and settled exactly once on its own hold.
+func TestModelsFallbackFailedCandidateLeavesNoDedupeEntry(t *testing.T) {
+	var admits atomic.Int64
+	var upstreamB atomic.Int64
+
+	coordSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			writeJSON(w, http.StatusOK, map[string]any{"object": "list", "data": []any{}})
+		case "/internal/routing":
+			writeJSON(w, http.StatusOK, map[string]any{"sticky": map[string]any{"enabled": false, "ttl_seconds": 1800}})
+		case "/poolz":
+			writeJSON(w, http.StatusOK, map[string]any{"pool": []any{}})
+		case routedBillingAdmitPath:
+			var req routedBillingAdmitRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			n := admits.Add(1)
+			writeJSON(w, http.StatusOK, routedBillingAdmitResponse{
+				HoldID: fmt.Sprintf("hold-%d", n), BoundCredits: 1000, Funding: "prepaid", Day: req.Day,
+			})
+		case routedBillingClosePath:
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer coordSrv.Close()
+
+	failUp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "overloaded"})
+	}))
+	defer failUp.Close()
+	okUp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamB.Add(1)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"id": "up-ok", "object": "chat.completion", "created": 1700000000, "model": "model-b",
+			"choices": []any{map[string]any{"index": 0, "message": map[string]any{"role": "assistant", "content": "from-fallback-b"}, "finish_reason": "stop"}},
+			"usage":   map[string]any{"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+		})
+	}))
+	defer okUp.Close()
+
+	h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(cfg *config.Config) {
+		cfg.Coordinator.BuyerURL = coordSrv.URL
+		cfg.Coordinator.OperatorURL = coordSrv.URL
+		cfg.Quotas.IdlessDedupeWindowSeconds = 60
+		cfg.RouterBackend.Enabled = true
+		cfg.RouterBackend.TimeoutSeconds = 5
+		cfg.RouterBackend.BreakerFailureThreshold = 10
+		cfg.RouterBackend.Models = []config.RouterBackendModelConfig{
+			{ID: "model-a", UpstreamID: "model-a", BaseURL: failUp.URL, MaxOutputTokens: 1024, ContextWindow: 32768},
+			{ID: "model-b", UpstreamID: "model-b", BaseURL: okUp.URL, MaxOutputTokens: 1024, ContextWindow: 32768},
+		}
+	})
+	key := createAccountAndKey(t, store, cfg, "acct-fallback-dedupe")
+	body := `{"models":["model-a","model-b"],"messages":[{"role":"user","content":"dedupe me"}]}`
+
+	send := func() *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+key)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	first := send()
+	if first.Code != http.StatusOK || !strings.Contains(first.Body.String(), "from-fallback-b") {
+		t.Fatalf("first: status=%d body=%s", first.Code, first.Body.String())
+	}
+	if got := admits.Load(); got != 2 {
+		t.Fatalf("first request admits=%d, want 2 (model-a then model-b)", got)
+	}
+
+	second := send()
+	if second.Code != http.StatusOK || !strings.Contains(second.Body.String(), "from-fallback-b") {
+		t.Fatalf("follow-up: status=%d body=%s", second.Code, second.Body.String())
+	}
+	if got := admits.Load(); got != 4 {
+		t.Fatalf("follow-up admits=%d, want 4 (two per request, none adopted)", got)
+	}
+	if got := upstreamB.Load(); got != 2 {
+		t.Fatalf("model-b calls=%d, want 2", got)
+	}
+}

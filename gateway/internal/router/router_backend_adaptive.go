@@ -630,96 +630,102 @@ func (m *routerBackendManager) selectTargetsForAttemptWithOptions(
 
 	margin := m.effectiveHysteresisMargin()
 
-	m.adaptiveMu.Lock()
-	st := m.adaptiveModelStateLocked(modelKey)
+	// Score and reorder under adaptiveMu; the deferred unlock also covers a panic.
+	ordered, scoredOK := func() ([]routedUpstreamTarget, bool) {
+		m.adaptiveMu.Lock()
+		defer m.adaptiveMu.Unlock()
+		st := m.adaptiveModelStateLocked(modelKey)
 
-	scored := make([]scoredCandidate, len(active))
-	equivIndices := make([]int, 0, len(active))
-	for i, t := range active {
-		sc, cnt := scoreEndpointWindow(st.endpoints[t.baseURL], now)
-		eq := areTargetsModelEquivalent(modelCfg, canonicalAnchor, t)
-		scored[i] = scoredCandidate{
-			target:      t,
-			origIdx:     i,
-			score:       sc,
-			sampleCount: cnt,
-			equivalent:  eq,
-		}
-		if eq {
-			equivIndices = append(equivIndices, i)
-		}
-	}
-
-	// Only verified model-equivalent targets may become or remain stickyPrimary so
-	// temporary primary outages never hijack sticky state onto a non-equivalent fallback.
-	if len(equivIndices) == 0 {
-		m.adaptiveMu.Unlock()
-		return active, false, false
-	}
-
-	incumbentIdx := equivIndices[0]
-	stickyPresent := false
-	if st.stickyPrimary != "" {
-		for _, idx := range equivIndices {
-			if active[idx].baseURL == st.stickyPrimary {
-				incumbentIdx = idx
-				stickyPresent = true
-				break
+		scored := make([]scoredCandidate, len(active))
+		equivIndices := make([]int, 0, len(active))
+		for i, t := range active {
+			sc, cnt := scoreEndpointWindow(st.endpoints[t.baseURL], now)
+			eq := areTargetsModelEquivalent(modelCfg, canonicalAnchor, t)
+			scored[i] = scoredCandidate{
+				target:      t,
+				origIdx:     i,
+				score:       sc,
+				sampleCount: cnt,
+				equivalent:  eq,
+			}
+			if eq {
+				equivIndices = append(equivIndices, i)
 			}
 		}
-	}
 
-	winnerIdx := incumbentIdx
-	incScore := scored[incumbentIdx].score
-	incSamples := scored[incumbentIdx].sampleCount
-	bestOtherIdx := -1
-	bestOtherScore := -1.0
-	for _, idx := range equivIndices {
-		if idx == incumbentIdx {
-			continue
+		// Only verified model-equivalent targets may become or remain stickyPrimary so
+		// temporary primary outages never hijack sticky state onto a non-equivalent fallback.
+		if len(equivIndices) == 0 {
+			return nil, false
 		}
-		if scored[idx].score > bestOtherScore+1e-9 {
-			bestOtherScore = scored[idx].score
-			bestOtherIdx = idx
-		}
-	}
-	if bestOtherIdx >= 0 {
-		switchAllowed := (!stickyPresent && st.stickyPrimary != "" && scored[bestOtherIdx].score > incScore) ||
-			(scored[bestOtherIdx].sampleCount >= 1 && incSamples >= 2 && scored[bestOtherIdx].score > incScore+margin)
-		if switchAllowed {
-			winnerIdx = bestOtherIdx
-		}
-	}
-	st.stickyPrimary = scored[winnerIdx].target.baseURL
 
-	winner := scored[winnerIdx]
-	equivRest := make([]scoredCandidate, 0, len(equivIndices))
-	nonEquivRest := make([]scoredCandidate, 0, len(scored))
-	for i, sc := range scored {
-		if i == winnerIdx {
-			continue
+		incumbentIdx := equivIndices[0]
+		stickyPresent := false
+		if st.stickyPrimary != "" {
+			for _, idx := range equivIndices {
+				if active[idx].baseURL == st.stickyPrimary {
+					incumbentIdx = idx
+					stickyPresent = true
+					break
+				}
+			}
 		}
-		if sc.equivalent {
-			equivRest = append(equivRest, sc)
-		} else {
-			nonEquivRest = append(nonEquivRest, sc)
+
+		winnerIdx := incumbentIdx
+		incScore := scored[incumbentIdx].score
+		incSamples := scored[incumbentIdx].sampleCount
+		bestOtherIdx := -1
+		bestOtherScore := -1.0
+		for _, idx := range equivIndices {
+			if idx == incumbentIdx {
+				continue
+			}
+			if scored[idx].score > bestOtherScore+1e-9 {
+				bestOtherScore = scored[idx].score
+				bestOtherIdx = idx
+			}
 		}
-	}
-	sort.SliceStable(equivRest, func(i, j int) bool {
-		if math.Abs(equivRest[i].score-equivRest[j].score) > 1e-9 {
-			return equivRest[i].score > equivRest[j].score
+		if bestOtherIdx >= 0 {
+			switchAllowed := (!stickyPresent && st.stickyPrimary != "" && scored[bestOtherIdx].score > incScore) ||
+				(scored[bestOtherIdx].sampleCount >= 1 && incSamples >= 2 && scored[bestOtherIdx].score > incScore+margin)
+			if switchAllowed {
+				winnerIdx = bestOtherIdx
+			}
 		}
-		return equivRest[i].origIdx < equivRest[j].origIdx
-	})
-	ordered := make([]routedUpstreamTarget, 0, len(scored))
-	ordered = append(ordered, winner.target)
-	for _, sc := range equivRest {
-		ordered = append(ordered, sc.target)
+		st.stickyPrimary = scored[winnerIdx].target.baseURL
+
+		winner := scored[winnerIdx]
+		equivRest := make([]scoredCandidate, 0, len(equivIndices))
+		nonEquivRest := make([]scoredCandidate, 0, len(scored))
+		for i, sc := range scored {
+			if i == winnerIdx {
+				continue
+			}
+			if sc.equivalent {
+				equivRest = append(equivRest, sc)
+			} else {
+				nonEquivRest = append(nonEquivRest, sc)
+			}
+		}
+		sort.SliceStable(equivRest, func(i, j int) bool {
+			if math.Abs(equivRest[i].score-equivRest[j].score) > 1e-9 {
+				return equivRest[i].score > equivRest[j].score
+			}
+			return equivRest[i].origIdx < equivRest[j].origIdx
+		})
+		ordered := make([]routedUpstreamTarget, 0, len(scored))
+		ordered = append(ordered, winner.target)
+		for _, sc := range equivRest {
+			ordered = append(ordered, sc.target)
+		}
+		for _, sc := range nonEquivRest {
+			ordered = append(ordered, sc.target)
+		}
+		return ordered, true
+	}()
+	if !scoredOK {
+		return active, false, false
 	}
-	for _, sc := range nonEquivRest {
-		ordered = append(ordered, sc.target)
-	}
-	m.adaptiveMu.Unlock()
 
 	if hasStickyPrefix {
 		return m.applyStickyPrefixPromotion(modelCfg, canonicalAnchor, ordered, stickyPrefixURL, len(rawTargets)), false, false

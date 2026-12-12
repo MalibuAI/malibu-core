@@ -71,6 +71,9 @@ func (s *Store) CreateInstantSignupAccount(ctx context.Context, account storage.
 		key.KeyID, key.AccountID, key.KeyHash, key.KeyHashPrefix, "active", encodeTime(now)); err != nil {
 		return err
 	}
+	if err := insertNewKeyAllowedModels(ctx, tx, key.KeyID, now); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 

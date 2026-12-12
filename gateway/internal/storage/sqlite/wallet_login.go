@@ -334,6 +334,9 @@ func (s *Store) CompleteWalletAuthLogin(ctx context.Context, req storage.WalletA
 		keyOut.KeyID, keyOut.AccountID, keyOut.KeyHash, keyOut.KeyHashPrefix, keyOut.Status, encodeTime(nowUTC)); err != nil {
 		return storage.WalletAuthLoginResult{}, err
 	}
+	if err := insertNewKeyAllowedModels(ctx, tx, keyOut.KeyID, nowUTC); err != nil {
+		return storage.WalletAuthLoginResult{}, err
+	}
 
 	if err := tx.Commit(); err != nil {
 		return storage.WalletAuthLoginResult{}, err

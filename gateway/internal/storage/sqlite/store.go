@@ -1461,6 +1461,24 @@ func (s *Store) CreateAPIKey(ctx context.Context, key storage.APIKey) error {
 		INSERT INTO api_keys(key_id, account_id, key_hash, key_hash_prefix, status, created_at)
 		VALUES(?, ?, ?, ?, ?, ?)`,
 		key.KeyID, key.AccountID, key.KeyHash, key.KeyHashPrefix, nonEmpty(key.Status, "active"), encodeTime(key.CreatedAt))
+	if err != nil {
+		return err
+	}
+	return insertNewKeyAllowedModels(ctx, s.db, key.KeyID, key.CreatedAt)
+}
+
+// insertNewKeyAllowedModels records a new key's allowlist mirror as synced and
+// empty: a key id that did not exist before has no coordinator policy, so its
+// first request needs no coordinator read.
+func insertNewKeyAllowedModels(ctx context.Context, q interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}, keyID string, now time.Time) error {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	_, err := q.ExecContext(ctx, `
+		INSERT INTO api_key_allowed_models(key_id, allowed_models_json, updated_at)
+		VALUES(?, '[]', ?) ON CONFLICT(key_id) DO NOTHING`, keyID, encodeTime(now))
 	return err
 }
 
@@ -1704,6 +1722,9 @@ func (s *Store) RotateAPIKey(ctx context.Context, oldKeyID, accountID string, ne
 		newKey.KeyID, accountID, newKey.KeyHash, newKey.KeyHashPrefix, nonEmpty(newKey.Status, "active"), encodeTime(newKey.CreatedAt)); err != nil {
 		return err
 	}
+	if err := insertNewKeyAllowedModels(ctx, tx, newKey.KeyID, newKey.CreatedAt); err != nil {
+		return err
+	}
 	res, err := tx.ExecContext(ctx, `UPDATE api_keys SET status = 'revoked', revoked_at = ? WHERE key_id = ? AND account_id = ? AND status = 'active'`, now, oldKeyID, accountID)
 	if err != nil {
 		return err
@@ -1843,6 +1864,9 @@ func (s *Store) ConsumeOAuthHandoff(ctx context.Context, tokenHash []byte, key s
 		INSERT INTO api_keys(key_id, account_id, key_hash, key_hash_prefix, status, created_at)
 		VALUES(?, ?, ?, ?, 'active', ?)`,
 		key.KeyID, handoff.AccountID, key.KeyHash, key.KeyHashPrefix, encodeTime(now.UTC())); err != nil {
+		return storage.OAuthHandoff{}, err
+	}
+	if err := insertNewKeyAllowedModels(ctx, tx, key.KeyID, now.UTC()); err != nil {
 		return storage.OAuthHandoff{}, err
 	}
 	_, err = tx.ExecContext(ctx, `UPDATE oauth_handoffs SET consumed_at = ? WHERE token_hash = ?`, encodeTime(now.UTC()), tokenHash)

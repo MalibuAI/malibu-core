@@ -204,7 +204,9 @@ key-budget route (404) holds no policy, so rotation goes ahead.
   re-read stores only the caller's own key, only while its row is still
   absent, so it never overwrites a newer value. A coordinator without the
   key-budget route is treated as holding no policy for that request and is
-  not stored. The
+  not stored. A newly created key (account creation, sign-in,
+  instant signup, rotation) is stored with an empty synced row in the same
+  write, since a new key id holds no coordinator policy. The
   coordinator check backs this up on prepaid-funded admissions only; an
   unreadable stored allowlist matches no model. Deploy order: coordinator
   first, then gateway; a gateway colour older than this change must not take

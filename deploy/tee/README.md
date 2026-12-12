@@ -481,7 +481,15 @@ All four steps are required; each proves one link of the chain.
    git fetch origin && git checkout --detach origin/main
    python3 -I -B deploy/tee/verify_app_compose.py app_compose.json                 # lists candidate commits
    python3 -I -B deploy/tee/verify_app_compose.py app_compose.json --commit <deployed commit>
+   # prod CVM: check against docker-compose.prod.yaml / phala.prod.toml instead
+   python3 -I -B deploy/tee/verify_app_compose.py app_compose.json --target prod --commit <deployed commit>
    ```
+
+   `--target` (default `staging`) selects the compose file every step reads:
+   its history (the pins-proof commit whose `ci-required` run must be green),
+   its image pins, and the document comparison. With `--target prod` the
+   verifier also requires the prod file's image pins to equal the staging
+   file's at the deployed commit, the pins `build-images.sh` reproduces.
 
    `-I -B`: isolated mode (no script directory, user site or environment on
    the import path) and no bytecode. The verifier also refuses ignored Python

@@ -1,0 +1,4 @@
+# Local build outputs (make build / make build-all).
+/macprovider-verify
+/malibu-verify
+/dist/

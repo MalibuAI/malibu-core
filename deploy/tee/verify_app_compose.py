@@ -21,6 +21,9 @@ It reports a match only if all of these hold, in this order:
    <base-ref> (after `git fetch`), it is clean for the deployment paths and
    has no assume-unchanged / skip-worktree entries there; `origin` is the
    GitHub repository --repo (default MalibuAI/malibu-core).
+   --target (staging, the default, or prod) selects the compose file every
+   step below reads: deploy/tee/docker-compose.staging.yaml or
+   deploy/tee/docker-compose.prod.yaml (with phala.toml / phala.prod.toml).
 2. X is on the FIRST-PARENT chain of <base-ref> (itself a squash/merge result
    on main, not a side-branch, PR-branch or unmerged commit), and (via `gh
    api`) a push-to-main run of .github/workflows/ci.yml has a successful
@@ -32,7 +35,10 @@ It reports a match only if all of these hold, in this order:
    refused) to a temp dir; X's own `scripts/check_tee_compose.py --require-pinned` runs there
    (reviewed code of X; needs PyYAML), and the trusted image_inputs.py checks
    that the pinned image-source-commit is on main's first-parent chain and
-   that its inputs hash to the pinned image-inputs-id.
+   that its inputs hash to the pinned image-inputs-id. For --target prod the
+   trusted code also requires the prod compose file's image pins (source
+   commit, inputs id, gateway and tee-router digests, ZDR proof) to equal the
+   staging compose file's at X, the pins that build-images.sh reproduces.
 4. The whole document matches X's exported files (trusted logic below):
    * strict JSON: UTF-8, no duplicate keys at any level, no raw CR;
    * key set: every key known, the keys this deployment sets present;
@@ -211,9 +217,30 @@ def read_kms_pin(deploy_dir: Path) -> tuple[str | None, str]:
 
 
 def _target_files(target: str) -> tuple[str, str]:
+    """(compose file, phala file) names under deploy/tee/ for a deployment target."""
     if target == "prod":
         return "docker-compose.prod.yaml", "phala.prod.toml"
-    return "docker-compose.staging.yaml", "phala.toml"
+    if target == "staging":
+        return "docker-compose.staging.yaml", "phala.toml"
+    raise ValueError(f"unknown target {target!r} (expected one of staging, prod)")
+
+
+def compose_path(target: str) -> str:
+    """Repo path of the target's compose file."""
+    return f"deploy/tee/{_target_files(target)[0]}"
+
+
+# The image pins a prod compose file must share with the staging compose file
+# of the same commit (image_inputs.read_pins fields).
+PROD_PIN_PARITY_FIELDS = ("state", "image-source-commit", "image-inputs-id", "gateway", "tee-router", "proof")
+
+
+def prod_pin_parity(prod_text: str, staging_text: str) -> list[str]:
+    """Errors unless the prod compose file carries exactly the staging pins (trusted check)."""
+    read_pins = _trusted_image_inputs().read_pins
+    prod, staging = read_pins(prod_text), read_pins(staging_text)
+    return [f"docker-compose.prod.yaml: {field} pins {prod[field]} differ from docker-compose.staging.yaml {staging[field]}"
+            for field in PROD_PIN_PARITY_FIELDS if prod[field] != staging[field]]
 
 
 def verify(raw: bytes, deploy_dir: Path = DEPLOY_DIR, target: str = "staging") -> tuple[list[str], dict[str, Any]]:
@@ -250,7 +277,7 @@ def verify(raw: bytes, deploy_dir: Path = DEPLOY_DIR, target: str = "staging") -
     want_envs = expected_allowed_envs(compose_text)
     stray = optional_env_refs(compose_text) - OPTIONAL_ENVS
     if stray:
-        errors.append(f"docker-compose.staging.yaml: `${{NAME:-}}` is only allowed for {sorted(OPTIONAL_ENVS)}, found {sorted(stray)}")
+        errors.append(f"{compose_name}: `${{NAME:-}}` is only allowed for {sorted(OPTIONAL_ENVS)}, found {sorted(stray)}")
     if (
         type(envs) is not list
         or any(type(e) is not str for e in envs)
@@ -336,6 +363,7 @@ def verify(raw: bytes, deploy_dir: Path = DEPLOY_DIR, target: str = "staging") -
 GhApi = Callable[[str], Any]
 DEFAULT_REPO = "MalibuAI/malibu-core"
 COMPOSE_PATH = "deploy/tee/docker-compose.staging.yaml"
+TARGETS = ("staging", "prod")
 PRELAUNCH_PATH = "deploy/tee/pre-launch.sh"
 
 
@@ -453,9 +481,18 @@ def provenance(
     gh: GhApi | None = None,
     pin_check: Callable[[Path, str, str], str] | None = None,
     expected_repo: str = DEFAULT_REPO,
+    target: str = "staging",
 ) -> tuple[list[str], list[str]]:
-    """(errors, notes). On success X's deployment files are exported to export_dir."""
+    """(errors, notes). On success X's deployment files are exported to export_dir.
+
+    `target` selects the compose file whose history (pins proof), CI and image
+    pins are checked: deploy/tee/docker-compose.staging.yaml or
+    deploy/tee/docker-compose.prod.yaml."""
     notes: list[str] = []
+    try:
+        target_compose = compose_path(target)
+    except ValueError as exc:
+        return [str(exc)], notes
     remote, _, branch = base_ref.partition("/")
     if fetch:
         r = _run(["git", "fetch", "--quiet", remote, branch], repo)
@@ -503,11 +540,21 @@ def provenance(
     subject = _run(["git", "log", "-1", "--format=%cs %s", sha], repo).stdout.strip()
     notes.append(f"deployed commit: {sha} ({subject})")
     notes.append(f"{base_ref} is {behind} commit(s) ahead of it: check this is the intended release, not a rollback")
-    pins_commit = _run(["git", "log", "--first-parent", "-1", "--format=%H", sha, "--", COMPOSE_PATH], repo).stdout.strip()
+    notes.append(f"target: {target} ({target_compose})")
+
+    def last_change(path: str) -> str:
+        return _run(["git", "log", "--first-parent", "-1", "--format=%H", sha, "--", path], repo).stdout.strip()
+
+    proofs = [("deployed commit", sha), ("last compose change (pins proof)", last_change(target_compose))]
+    if target_compose != COMPOSE_PATH:
+        # The prod pins must equal staging's (checked below), so staging's pins proof counts too.
+        proofs.append(("last staging compose change (pins proof)", last_change(COMPOSE_PATH)))
     if ci_check:
-        for label, c in (("deployed commit", sha), ("last compose change (pins proof)", pins_commit)):
-            if not c or (label != "deployed commit" and c == sha):
+        checked: set[str] = set()
+        for label, c in proofs:
+            if not c or c in checked:
                 continue
+            checked.add(c)
             try:
                 if not ci_required_passed(slug, c, branch, gh or _gh_api):
                     errors.append(f"no successful `ci-required` job from a push to {branch} for the {label} {c}")
@@ -527,7 +574,15 @@ def provenance(
     chk = _run(cmd, export_dir)
     if chk.returncode != 0:
         errors.append(f"{sha}: check_tee_compose.py --require-pinned failed: {(chk.stderr or chk.stdout).strip()}")
-    compose_text = (export_dir / COMPOSE_PATH).read_text()
+    try:
+        compose_text = (export_dir / target_compose).read_text()
+    except OSError as exc:
+        return errors + [f"{sha}: {target_compose} is missing or unreadable: {exc.strerror or exc}"], notes
+    if target_compose != COMPOSE_PATH:
+        try:
+            errors += prod_pin_parity(compose_text, (export_dir / COMPOSE_PATH).read_text())
+        except OSError as exc:
+            errors.append(f"{sha}: {COMPOSE_PATH} is missing or unreadable: {exc.strerror or exc}")
     try:
         source = (pin_check or default_pin_check)(repo, compose_text, base_ref)
         ahead = _run(["git", "rev-list", "--count", f"{source}..{base_ref}"], repo).stdout.strip()
@@ -535,6 +590,8 @@ def provenance(
             f"pinned image-source-commit: {source} ({base_ref} is {ahead or '?'} commit(s) ahead of it); "
             f"reproduce the pinned images from this trusted checkout with `DETERMINISM=1 bash "
             f"deploy/tee/build-images.sh pins --base {base_ref} --compose-from {sha}` (README step 3)"
+            + (" (it reads the staging compose file, whose pins the prod file was checked to equal)"
+               if target_compose != COMPOSE_PATH else "")
         )
         notes.append(f"REMINDER: both GHCR packages must be public (the CVM pulls without credentials): "
                      f"`bash deploy/tee/build-images.sh check-public --compose-from {sha}` must pass before deploying")
@@ -564,7 +621,7 @@ def find_commits(repo: Path, base_ref: str, raw: bytes, target: str = "staging")
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("app_compose", type=Path)
-    parser.add_argument("--target", choices=("staging", "prod"), default="staging",
+    parser.add_argument("--target", choices=TARGETS, default="staging",
                         help="deployment target compose/phala pair (default staging)")
     parser.add_argument("--commit", help="the deployed commit (omit to list candidate main commits)")
     parser.add_argument("--base-ref", default="origin/main", help="reviewed branch (default origin/main)")
@@ -588,7 +645,8 @@ def main(argv: list[str] | None = None) -> int:
     with tempfile.TemporaryDirectory() as tmp:
         export = Path(tmp) / "deployed"
         errors, notes = provenance(REPO_ROOT, args.base_ref, args.commit, export, fetch=not args.no_fetch,
-                                   ci_check=not args.skip_ci_check, expected_repo=args.repo or DEFAULT_REPO)
+                                   ci_check=not args.skip_ci_check, expected_repo=args.repo or DEFAULT_REPO,
+                                   target=args.target)
         for note in notes:
             print(note, file=sys.stderr if note.startswith(("WARNING", "REMINDER")) else sys.stdout)
         if args.skip_ci_check:

@@ -1,7 +1,9 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.108 (2026-12-11, Unapplied sampling controls)
+**Version:** 0.9.109 (2026-12-12, `models` fallback, X-Malibu-Sort, routed sticky affinity)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.33, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.109 (2026-12-12, Related: MalibuAI/malibu-core#152):** Add §5.4.6: OpenRouter-compatible `models` fallback (at most 5 distinct candidates with `model`; pre-stream only; a candidate is retried only after an attempt proven uncharged; buyer-supplied request identities are served by the first candidate only), the `X-Malibu-Sort` header (`latency`, `throughput`, `price`, and fail-closed `privacy` pinned to the TEE route's host), and routed-lane sticky prefix affinity. New permanent code: `invalid_sort_header`; the existing `privacy_mode_unsatisfied` also covers an unsatisfiable `privacy` sort.
 
 **Change log v0.9.108 (2026-12-11):** Amend §5.4. `logit_bias`, `top_logprobs` and `min_p` join the probed-capability rule already used for `logprobs: true`: a request with a non-neutral value routes only to a provider whose live `probed_capabilities` report for the model includes that field. When a provider serves the model but none qualifies, the coordinator returns HTTP 400 `unsupported_sampling_parameter` with `param`. A provider whose runtime does not apply a control MUST NOT report it and MUST reject a non-neutral value before generation or billing, including after relay-blind decryption; coordinators surface that as a non-retryable 400. Malformed values are `invalid_request`. New permanent code: `unsupported_sampling_parameter`.
 
@@ -2232,6 +2234,59 @@ NOT establish image qualification.
    disconnect, repetition, replacement, hostile image bounds, exact capability
    selection, receipt binding and unchanged text/tool behavior. CI mocks do not
    substitute for Studio or approved released-provider live acceptance.
+
+#### 5.4.6 OpenRouter `models` fallback array, `X-Malibu-Sort`, and routed-lane sticky prefix affinity (#152)
+
+1. **OpenRouter `models: [...]` fallback array.** `POST /v1/chat/completions`,
+   `POST /v1/messages`, and `POST /v1/responses` accept an optional `models`
+   array of 1 to 5 non-empty model ID strings alongside or in place of `model`.
+   Empty arrays, oversized arrays (`> 5`), `null`, non-array values, or
+   non-string/blank elements MUST fail closed with HTTP 400 `invalid_request`.
+   `model` and `models` together MUST name at most 5 distinct candidates
+   (`model`, when present, is tried first unless `X-Malibu-Sort` reorders the candidates). Each candidate is normalized and
+   deduplicated through `PublicModelIDFor` / `NormalizeModelKey` while
+   enforcing per-model tier, free-SKU, and video-input gates. A request that
+   carries a buyer-supplied identity (a UUID `X-Request-ID` or an
+   `Idempotency-Key`) is served by its first candidate only: that identity
+   deduplicates exactly one dispatch. EHBP-encrypted requests ignore `models`.
+2. **Pre-stream fallback and hold conservation (ADR-003).** Fallback across
+   `models` MUST occur ONLY on pre-stream failures (pre-dispatch admission
+   gates, upstream HTTP 429 or `>= 500`, or connection/pre-token failure BEFORE
+   any response headers/bytes or SSE chunks are written to the buyer). Once
+   streaming or any 2xx response byte has started, fallback MUST NEVER occur.
+   At most one billing hold/quota reservation may be active at any time; any
+   opened hold on a failed candidate MUST be closed/refunded at zero before
+   attempting the next candidate. The gateway falls back only when the failed
+   attempt is proven uncharged: it never reserved coordinator-lane quota, and
+   any routed hold it opened was confirmed closed at zero tokens without
+   `use_bound`. A routed admit that fails without a definite 4xx refusal (a
+   transport error, an unreadable reply, or a coordinator 5xx) may have created
+   a hold and ends the request. A charged, bound, or unconfirmed close, a coordinator-lane
+   attempt, `X-Should-Retry: false`, `settlement_failed`, an expired request
+   deadline, or a buyer disconnect ends the request with that attempt's
+   response. Fallback attempts run under derived request ids
+   (`<request_id>:fb:<n>`).
+3. **`X-Malibu-Sort` header.** Buyers may supply `X-Malibu-Sort` with one of
+   `latency`, `throughput`, `price`, or `privacy`. Duplicate, empty, or unknown
+   values MUST fail closed with HTTP 400 `invalid_sort_header`.
+   - `privacy` MUST restrict candidate models and upstream selection strictly to
+     attested Intel TDX TEE routes (`ehbp_enabled` with configured
+     `ehbp_upstream_url`, with EHBP enabled on the gateway); only upstream legs
+     on the scheme and host of `ehbp_upstream_url` may receive the request,
+     including on failover. The prompt reaches the gateway in plaintext over
+     TLS; use EHBP for end-to-end encryption. It fails closed with HTTP 400
+     `privacy_mode_unsatisfied` if no attested TEE route is eligible; it MUST
+     NEVER fall back to non-TEE or coordinator-pool routes.
+   - `price`, `latency`, and `throughput` order eligible candidates using
+     cached rate-card pricing and observed router latency/tokens-per-second
+     metrics without violating `X-Malibu-Sort` invariants.
+4. **Routed-lane sticky conversation/prefix affinity.** Multi-leg routed-lane
+   models compute an opaque HMAC-SHA256 conversation/prefix key (using the
+   §5.4.1 scaffold/first-user prefix discipline partitioned by `account_id`,
+   `CacheScope`, `model`, `prompt_cache_key`, and `user`, storing zero prompt
+   text) in a bounded-capacity, bounded-TTL LRU map to keep multi-turn coding
+   sessions on the same healthy, unsaturated upstream leg, spilling over
+   cleanly when that leg is unhealthy, saturated, or trips a breaker.
 
 ### 5.4a `POST /v1/messages` experimental facade
 

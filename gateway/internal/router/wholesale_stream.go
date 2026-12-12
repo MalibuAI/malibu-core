@@ -96,6 +96,14 @@ func unwrapStatusWriter(w http.ResponseWriter) (*statusWriter, bool) {
 	if wrap, ok := w.(*wholesaleStreamWriter); ok {
 		w = wrap.w
 	}
+	// Dedupe and billed-reply flags of a `models` attempt belong to the
+	// request's statusWriter. Flags set by an attempt that is then discarded
+	// for fallback are cleared before the next attempt
+	// (statusWriter.resetForFallbackAttempt). Capture bytes reach sw only via
+	// writes, which a buffered attempt never forwards.
+	if attempt, ok := w.(*fallbackAttemptWriter); ok {
+		w = attempt.dst
+	}
 	sw, ok := w.(*statusWriter)
 	return sw, ok
 }

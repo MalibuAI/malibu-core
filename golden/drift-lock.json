@@ -3,7 +3,7 @@
   "paths": {
     "buyer-auth": {
       "spec_file": "golden/specs/buyer-auth.spec.json",
-      "spec_sha256": "e00fd7b555720f42a0501ee4ce965461b4376a59db3f19ff8150dcfcff907bf0",
+      "spec_sha256": "3b5c1e5ac04873b5ce858eac19a131e391dd6010c9d244de32f11a30ed8ad044",
       "broken_config": "golden/specs/buyer-auth.broken.json",
       "broken_sha256": "ef255780de884b7700458cba5be4fe0e70b0db9f7b2d85d03c98223b916e05f8",
       "modeled_files": [
@@ -44,7 +44,7 @@
     },
     "inference-loop": {
       "spec_file": "golden/specs/inference-loop.spec.json",
-      "spec_sha256": "3583ed4007ecab7e07637769cbb59349ac6a26b47f3fd2a160fb6ef5ed69c17c",
+      "spec_sha256": "e28207dd79bb3ef27dc3d1e8ec33f87c7f4b10fdba599ead1fcac7efee7d8955",
       "broken_config": "golden/specs/inference-loop.broken.json",
       "broken_sha256": "8da9771398d2f8423cf12de46a38f1555dc3f7e76ad99d3410c08a2156d0bf75",
       "modeled_files": [
@@ -55,6 +55,7 @@
         "gateway/internal/router/ehbp.go",
         "gateway/internal/router/router_backend.go",
         "gateway/internal/router/router_backend_adaptive.go",
+        "gateway/internal/router/router_fallback_sort.go",
         "gateway/internal/router/router_discovery.go",
         "gateway/internal/router/router_snapshot.go",
         "gateway/internal/router/responses.go",

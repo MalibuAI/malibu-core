@@ -74,7 +74,7 @@ type anthropicMessagesAdapter struct {
 	thinkingOpen      bool
 }
 
-var anthropicKnownTopLevelKeys = []string{"model", "max_tokens", "system", "messages", "tools", "tool_choice", "stream", "stop_sequences", "temperature", "top_p", "top_k", "metadata", "service_tier", "thinking", "output_config", "output_format"}
+var anthropicKnownTopLevelKeys = []string{"model", "models", "max_tokens", "system", "messages", "tools", "tool_choice", "stream", "stop_sequences", "temperature", "top_p", "top_k", "metadata", "service_tier", "thinking", "output_config", "output_format"}
 
 // anthropicThinkingToReasoningEffort maps Messages `thinking` to the chat
 // `reasoning_effort` the provider passes to the chat template (SPEC-018
@@ -445,7 +445,7 @@ func (a *anthropicMessagesAdapter) translateRequest(header http.Header, body []b
 	}
 	for key, value := range raw {
 		switch key {
-		case "model", "max_tokens", "system", "messages", "tools", "tool_choice", "stream", "stop_sequences", "temperature", "top_p", "metadata", "service_tier", "thinking", "output_config", "output_format":
+		case "model", "models", "max_tokens", "system", "messages", "tools", "tool_choice", "stream", "stop_sequences", "temperature", "top_p", "metadata", "service_tier", "thinking", "output_config", "output_format":
 		case "top_k":
 			return nil, &anthropicMessagesTranslationError{typ: "invalid_request_error", code: "unsupported_content_shape", message: "top_k is not supported"}
 		default:
@@ -470,6 +470,7 @@ func (a *anthropicMessagesAdapter) translateRequest(header http.Header, body []b
 	}
 	var req struct {
 		Model         string                  `json:"model"`
+		Models        json.RawMessage         `json:"models"`
 		MaxTokens     *int64                  `json:"max_tokens"`
 		System        json.RawMessage         `json:"system"`
 		Messages      []anthropicInputMessage `json:"messages"`
@@ -484,8 +485,12 @@ func (a *anthropicMessagesAdapter) translateRequest(header http.Header, body []b
 	if err := json.Unmarshal(body, &req); err != nil {
 		return nil, &anthropicMessagesTranslationError{typ: "invalid_request_error", code: "invalid_request_body", message: "Malformed JSON"}
 	}
+	candidates, candErr := extractChatModelCandidates(req.Models, req.Model)
+	if candErr != nil {
+		return nil, &anthropicMessagesTranslationError{typ: "invalid_request_error", code: "invalid_request", message: candErr.Error()}
+	}
 	if strings.TrimSpace(req.Model) == "" {
-		return nil, &anthropicMessagesTranslationError{typ: "invalid_request_error", code: "invalid_request", message: "model is required"}
+		req.Model = candidates[0]
 	}
 	if req.MaxTokens == nil || *req.MaxTokens < 0 {
 		return nil, &anthropicMessagesTranslationError{typ: "invalid_request_error", code: "invalid_request", message: "max_tokens is required"}
@@ -507,6 +512,9 @@ func (a *anthropicMessagesAdapter) translateRequest(header http.Header, body []b
 		"max_tokens": *req.MaxTokens,
 		"messages":   chatMessages,
 		"stream":     req.Stream,
+	}
+	if len(req.Models) > 0 {
+		chat["models"] = req.Models
 	}
 	if req.Temperature != nil {
 		chat["temperature"] = req.Temperature

@@ -2,7 +2,11 @@ package router
 
 import (
 	"bufio"
+	"container/list"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -19,21 +23,24 @@ import (
 )
 
 const (
-	routedScoreWindowCap        = 32
-	routedScoreWindowTTL        = 5 * time.Minute
-	routedScoreHalfLife         = 60 * time.Second
-	defaultAdaptiveHysteresis   = 0.08
-	defaultRateLimitCooldown    = 15 * time.Second
-	maxRateLimitCooldown        = 60 * time.Second
-	maxRateLimitRetryAfter      = 120 * time.Second
-	rateLimitStreakResetWindow  = 60 * time.Second
-	defaultTTFTBucketCount      = 4
-	defaultTTFTBucketCap        = 128
-	defaultTTFTMinLearnSamples  = 5
-	defaultTTFTMinCutoffMs      = 500
-	defaultPreTokenBufferChunks = 16
-	defaultPreTokenBufferBytes  = 128 << 10
-	maxPreTokenKeepaliveBytes   = 64 << 10
+	routedScoreWindowCap          = 32
+	routedScoreWindowTTL          = 5 * time.Minute
+	routedScoreHalfLife           = 60 * time.Second
+	defaultAdaptiveHysteresis     = 0.08
+	defaultRateLimitCooldown      = 15 * time.Second
+	maxRateLimitCooldown          = 60 * time.Second
+	maxRateLimitRetryAfter        = 120 * time.Second
+	rateLimitStreakResetWindow    = 60 * time.Second
+	defaultTTFTBucketCount        = 4
+	defaultTTFTBucketCap          = 128
+	defaultTTFTMinLearnSamples    = 5
+	defaultTTFTMinCutoffMs        = 500
+	defaultPreTokenBufferChunks   = 16
+	defaultPreTokenBufferBytes    = 128 << 10
+	maxPreTokenKeepaliveBytes     = 64 << 10
+	routedPrefixAffinityMaxCap    = 4096
+	routedPrefixAffinityTTL       = 30 * time.Minute
+	defaultRoutedLegSaturationCap = 8
 )
 
 var (
@@ -43,10 +50,11 @@ var (
 )
 
 type routedOutcomeSample struct {
-	at        time.Time
-	ok        bool
-	penalty   float64
-	latencyMs float64
+	at           time.Time
+	ok           bool
+	penalty      float64
+	latencyMs    float64
+	tokensPerSec float64
 }
 
 type routedTTFTBucket struct {
@@ -380,6 +388,19 @@ func (m *routerBackendManager) recordAdaptiveOutcome(modelCfg config.RouterBacke
 	if math.IsNaN(latencyMs) || math.IsInf(latencyMs, 0) || latencyMs < 0 {
 		latencyMs = 0
 	}
+	m.recordAdaptiveOutcomeWithTPS(modelCfg, endpoint, ok, penalty, latencyMs, 0, now)
+}
+
+func (m *routerBackendManager) recordAdaptiveOutcomeWithTPS(modelCfg config.RouterBackendModelConfig, endpoint string, ok bool, penalty, latencyMs, tokensPerSec float64, now time.Time) {
+	if m == nil || endpoint == "" {
+		return
+	}
+	if math.IsNaN(latencyMs) || math.IsInf(latencyMs, 0) || latencyMs < 0 {
+		latencyMs = 0
+	}
+	if math.IsNaN(tokensPerSec) || math.IsInf(tokensPerSec, 0) || tokensPerSec < 0 {
+		tokensPerSec = 0
+	}
 	modelKey := config.NormalizeModelKey(modelCfg.ID)
 	if modelKey == "" {
 		modelKey = strings.ToLower(strings.TrimSpace(modelCfg.ID))
@@ -387,10 +408,11 @@ func (m *routerBackendManager) recordAdaptiveOutcome(modelCfg config.RouterBacke
 	m.adaptiveMu.Lock()
 	win := m.adaptiveEndpointLocked(modelKey, endpoint)
 	win.addOutcome(routedOutcomeSample{
-		at:        now,
-		ok:        ok,
-		penalty:   penalty,
-		latencyMs: latencyMs,
+		at:           now,
+		ok:           ok,
+		penalty:      penalty,
+		latencyMs:    latencyMs,
+		tokensPerSec: tokensPerSec,
 	})
 	m.adaptiveMu.Unlock()
 }
@@ -562,11 +584,21 @@ func (m *routerBackendManager) checkEligibleAvailability(modelCfg config.RouterB
 }
 
 func (m *routerBackendManager) selectTargetsForAttempt(modelCfg config.RouterBackendModelConfig, rawTargets []routedUpstreamTarget, now time.Time) (candidates []routedUpstreamTarget, allBroken bool, allRateLimited bool) {
+	return m.selectTargetsForAttemptWithOptions(modelCfg, rawTargets, now, "", "")
+}
+
+func (m *routerBackendManager) selectTargetsForAttemptWithOptions(
+	modelCfg config.RouterBackendModelConfig,
+	rawTargets []routedUpstreamTarget,
+	now time.Time,
+	sortMode string,
+	prefixKey string,
+) (candidates []routedUpstreamTarget, allBroken bool, allRateLimited bool) {
 	eligible, active, allBroken, allRateLimited := m.checkEligibleAvailability(modelCfg, rawTargets, now)
 	if allBroken || allRateLimited {
 		return nil, allBroken, allRateLimited
 	}
-	if !m.cfg.EffectiveAdaptiveScoring() || len(active) <= 1 {
+	if len(active) <= 1 {
 		return active, false, false
 	}
 
@@ -575,98 +607,563 @@ func (m *routerBackendManager) selectTargetsForAttempt(modelCfg config.RouterBac
 	if modelKey == "" {
 		modelKey = strings.ToLower(strings.TrimSpace(modelCfg.ID))
 	}
-	margin := m.effectiveHysteresisMargin()
 
-	m.adaptiveMu.Lock()
-	defer m.adaptiveMu.Unlock()
-	st := m.adaptiveModelStateLocked(modelKey)
+	if sortMode == sortModeLatency || sortMode == sortModeThroughput {
+		return m.orderTargetsBySortMode(modelCfg, modelKey, canonicalAnchor, active, now, sortMode, prefixKey), false, false
+	}
 
-	scored := make([]scoredCandidate, len(active))
-	equivIndices := make([]int, 0, len(active))
-	for i, t := range active {
-		sc, cnt := scoreEndpointWindow(st.endpoints[t.baseURL], now)
-		eq := areTargetsModelEquivalent(modelCfg, canonicalAnchor, t)
-		scored[i] = scoredCandidate{
-			target:      t,
-			origIdx:     i,
-			score:       sc,
-			sampleCount: cnt,
-			equivalent:  eq,
-		}
-		if eq {
-			equivIndices = append(equivIndices, i)
+	var stickyPrefixURL string
+	var hasStickyPrefix bool
+	if prefixKey != "" {
+		if targetURL, ok := m.prefixAffinityLookup(prefixKey, now); ok {
+			stickyPrefixURL = targetURL
+			hasStickyPrefix = true
 		}
 	}
 
-	// Only verified model-equivalent targets may become or remain stickyPrimary so
-	// temporary primary outages never hijack sticky state onto a non-equivalent fallback.
-	if len(equivIndices) == 0 {
+	if !m.cfg.EffectiveAdaptiveScoring() {
+		if hasStickyPrefix {
+			return m.applyStickyPrefixPromotion(modelCfg, canonicalAnchor, active, stickyPrefixURL, len(rawTargets)), false, false
+		}
 		return active, false, false
 	}
 
-	incumbentIdx := equivIndices[0]
-	stickyPresent := false
-	if st.stickyPrimary != "" {
-		for _, idx := range equivIndices {
-			if active[idx].baseURL == st.stickyPrimary {
-				incumbentIdx = idx
-				stickyPresent = true
-				break
+	margin := m.effectiveHysteresisMargin()
+
+	// Score and reorder under adaptiveMu; the deferred unlock also covers a panic.
+	ordered, scoredOK := func() ([]routedUpstreamTarget, bool) {
+		m.adaptiveMu.Lock()
+		defer m.adaptiveMu.Unlock()
+		st := m.adaptiveModelStateLocked(modelKey)
+
+		scored := make([]scoredCandidate, len(active))
+		equivIndices := make([]int, 0, len(active))
+		for i, t := range active {
+			sc, cnt := scoreEndpointWindow(st.endpoints[t.baseURL], now)
+			eq := areTargetsModelEquivalent(modelCfg, canonicalAnchor, t)
+			scored[i] = scoredCandidate{
+				target:      t,
+				origIdx:     i,
+				score:       sc,
+				sampleCount: cnt,
+				equivalent:  eq,
+			}
+			if eq {
+				equivIndices = append(equivIndices, i)
 			}
 		}
+
+		// Only verified model-equivalent targets may become or remain stickyPrimary so
+		// temporary primary outages never hijack sticky state onto a non-equivalent fallback.
+		if len(equivIndices) == 0 {
+			return nil, false
+		}
+
+		incumbentIdx := equivIndices[0]
+		stickyPresent := false
+		if st.stickyPrimary != "" {
+			for _, idx := range equivIndices {
+				if active[idx].baseURL == st.stickyPrimary {
+					incumbentIdx = idx
+					stickyPresent = true
+					break
+				}
+			}
+		}
+
+		winnerIdx := incumbentIdx
+		incScore := scored[incumbentIdx].score
+		incSamples := scored[incumbentIdx].sampleCount
+		bestOtherIdx := -1
+		bestOtherScore := -1.0
+		for _, idx := range equivIndices {
+			if idx == incumbentIdx {
+				continue
+			}
+			if scored[idx].score > bestOtherScore+1e-9 {
+				bestOtherScore = scored[idx].score
+				bestOtherIdx = idx
+			}
+		}
+		if bestOtherIdx >= 0 {
+			switchAllowed := (!stickyPresent && st.stickyPrimary != "" && scored[bestOtherIdx].score > incScore) ||
+				(scored[bestOtherIdx].sampleCount >= 1 && incSamples >= 2 && scored[bestOtherIdx].score > incScore+margin)
+			if switchAllowed {
+				winnerIdx = bestOtherIdx
+			}
+		}
+		st.stickyPrimary = scored[winnerIdx].target.baseURL
+
+		winner := scored[winnerIdx]
+		equivRest := make([]scoredCandidate, 0, len(equivIndices))
+		nonEquivRest := make([]scoredCandidate, 0, len(scored))
+		for i, sc := range scored {
+			if i == winnerIdx {
+				continue
+			}
+			if sc.equivalent {
+				equivRest = append(equivRest, sc)
+			} else {
+				nonEquivRest = append(nonEquivRest, sc)
+			}
+		}
+		sort.SliceStable(equivRest, func(i, j int) bool {
+			if math.Abs(equivRest[i].score-equivRest[j].score) > 1e-9 {
+				return equivRest[i].score > equivRest[j].score
+			}
+			return equivRest[i].origIdx < equivRest[j].origIdx
+		})
+		ordered := make([]routedUpstreamTarget, 0, len(scored))
+		ordered = append(ordered, winner.target)
+		for _, sc := range equivRest {
+			ordered = append(ordered, sc.target)
+		}
+		for _, sc := range nonEquivRest {
+			ordered = append(ordered, sc.target)
+		}
+		return ordered, true
+	}()
+	if !scoredOK {
+		return active, false, false
 	}
 
-	winnerIdx := incumbentIdx
-	incScore := scored[incumbentIdx].score
-	incSamples := scored[incumbentIdx].sampleCount
-	bestOtherIdx := -1
-	bestOtherScore := -1.0
-	for _, idx := range equivIndices {
-		if idx == incumbentIdx {
-			continue
-		}
-		if scored[idx].score > bestOtherScore+1e-9 {
-			bestOtherScore = scored[idx].score
-			bestOtherIdx = idx
-		}
-	}
-	if bestOtherIdx >= 0 {
-		switchAllowed := (!stickyPresent && st.stickyPrimary != "" && scored[bestOtherIdx].score > incScore) ||
-			(scored[bestOtherIdx].sampleCount >= 1 && incSamples >= 2 && scored[bestOtherIdx].score > incScore+margin)
-		if switchAllowed {
-			winnerIdx = bestOtherIdx
-		}
-	}
-	st.stickyPrimary = scored[winnerIdx].target.baseURL
-
-	winner := scored[winnerIdx]
-	equivRest := make([]scoredCandidate, 0, len(equivIndices))
-	nonEquivRest := make([]scoredCandidate, 0, len(scored))
-	for i, sc := range scored {
-		if i == winnerIdx {
-			continue
-		}
-		if sc.equivalent {
-			equivRest = append(equivRest, sc)
-		} else {
-			nonEquivRest = append(nonEquivRest, sc)
-		}
-	}
-	sort.SliceStable(equivRest, func(i, j int) bool {
-		if math.Abs(equivRest[i].score-equivRest[j].score) > 1e-9 {
-			return equivRest[i].score > equivRest[j].score
-		}
-		return equivRest[i].origIdx < equivRest[j].origIdx
-	})
-	ordered := make([]routedUpstreamTarget, 0, len(scored))
-	ordered = append(ordered, winner.target)
-	for _, sc := range equivRest {
-		ordered = append(ordered, sc.target)
-	}
-	for _, sc := range nonEquivRest {
-		ordered = append(ordered, sc.target)
+	if hasStickyPrefix {
+		return m.applyStickyPrefixPromotion(modelCfg, canonicalAnchor, ordered, stickyPrefixURL, len(rawTargets)), false, false
 	}
 	return ordered, false, false
+}
+
+func endpointMetricsWindow(w *routedEndpointWindow, now time.Time) (avgLatencyMs float64, hasLat bool, avgTPS float64, hasTPS bool) {
+	if w == nil || w.count == 0 {
+		return 0, false, 0, false
+	}
+	var latW, latSum, tpsW, tpsSum float64
+	for i := 0; i < w.count; i++ {
+		s := w.outcomes[i]
+		if s.at.IsZero() {
+			continue
+		}
+		age := now.Sub(s.at)
+		if age > routedScoreWindowTTL {
+			continue
+		}
+		if age < 0 {
+			age = 0
+		}
+		weight := math.Exp(-math.Ln2 * float64(age) / float64(routedScoreHalfLife))
+		if s.ok && s.latencyMs > 0 {
+			latW += weight
+			latSum += weight * s.latencyMs
+		}
+		if s.ok && s.tokensPerSec > 0 {
+			tpsW += weight
+			tpsSum += weight * s.tokensPerSec
+		}
+	}
+	if latW > 0 {
+		avgLatencyMs = latSum / latW
+		hasLat = true
+	}
+	if tpsW > 0 {
+		avgTPS = tpsSum / tpsW
+		hasTPS = true
+	}
+	return avgLatencyMs, hasLat, avgTPS, hasTPS
+}
+
+func (m *routerBackendManager) orderTargetsBySortMode(
+	modelCfg config.RouterBackendModelConfig,
+	modelKey string,
+	canonicalAnchor routedUpstreamTarget,
+	active []routedUpstreamTarget,
+	now time.Time,
+	sortMode string,
+	prefixKey string,
+) []routedUpstreamTarget {
+	type sortEntry struct {
+		target     routedUpstreamTarget
+		origIdx    int
+		equivalent bool
+		hasMetric  bool
+		metric     float64
+		score      float64
+	}
+	var stickyPrefixURL string
+	if prefixKey != "" {
+		if url, ok := m.prefixAffinityLookup(prefixKey, now); ok {
+			stickyPrefixURL = url
+		}
+	}
+	m.adaptiveMu.Lock()
+	st := m.adaptiveModelStateLocked(modelKey)
+	entries := make([]sortEntry, len(active))
+	for i, t := range active {
+		win := st.endpoints[t.baseURL]
+		sc, _ := scoreEndpointWindow(win, now)
+		avgLat, hasLat, avgTPS, hasTPS := endpointMetricsWindow(win, now)
+		entry := sortEntry{
+			target:     t,
+			origIdx:    i,
+			equivalent: areTargetsModelEquivalent(modelCfg, canonicalAnchor, t),
+			score:      sc,
+		}
+		if sortMode == sortModeLatency {
+			entry.hasMetric = hasLat
+			entry.metric = avgLat
+		} else {
+			entry.hasMetric = hasTPS
+			entry.metric = avgTPS
+		}
+		entries[i] = entry
+	}
+	m.adaptiveMu.Unlock()
+
+	sort.SliceStable(entries, func(i, j int) bool {
+		if entries[i].equivalent != entries[j].equivalent {
+			return entries[i].equivalent
+		}
+		if entries[i].hasMetric != entries[j].hasMetric {
+			return entries[i].hasMetric
+		}
+		if entries[i].hasMetric && entries[j].hasMetric {
+			if math.Abs(entries[i].metric-entries[j].metric) > 1e-9 {
+				if sortMode == sortModeLatency {
+					return entries[i].metric < entries[j].metric
+				}
+				return entries[i].metric > entries[j].metric
+			}
+		}
+		if stickyPrefixURL != "" {
+			iSticky := entries[i].target.baseURL == stickyPrefixURL
+			jSticky := entries[j].target.baseURL == stickyPrefixURL
+			if iSticky != jSticky {
+				return iSticky
+			}
+		}
+		if math.Abs(entries[i].score-entries[j].score) > 1e-9 {
+			return entries[i].score > entries[j].score
+		}
+		return entries[i].origIdx < entries[j].origIdx
+	})
+	out := make([]routedUpstreamTarget, len(entries))
+	for i, e := range entries {
+		out[i] = e.target
+	}
+	return out
+}
+
+func (m *routerBackendManager) applyStickyPrefixPromotion(
+	modelCfg config.RouterBackendModelConfig,
+	canonicalAnchor routedUpstreamTarget,
+	ordered []routedUpstreamTarget,
+	stickyURL string,
+	numRawTargets int,
+) []routedUpstreamTarget {
+	if len(ordered) <= 1 || stickyURL == "" {
+		return ordered
+	}
+	stickyIdx := -1
+	hasUnsaturatedOther := false
+	for i, t := range ordered {
+		if !areTargetsModelEquivalent(modelCfg, canonicalAnchor, t) {
+			continue
+		}
+		if t.baseURL == stickyURL {
+			stickyIdx = i
+		} else if !m.isLegSaturated(modelCfg, t.baseURL, numRawTargets) {
+			hasUnsaturatedOther = true
+		}
+	}
+	if stickyIdx < 0 {
+		return ordered
+	}
+	// Keep sticky leg first when unsaturated (or when all other equivalent legs
+	// are also saturated). Spill over when sticky leg is saturated and a healthy
+	// unsaturated equivalent leg is available.
+	if m.isLegSaturated(modelCfg, stickyURL, numRawTargets) && hasUnsaturatedOther {
+		out := make([]routedUpstreamTarget, 0, len(ordered))
+		for i, t := range ordered {
+			if i != stickyIdx && areTargetsModelEquivalent(modelCfg, canonicalAnchor, t) && !m.isLegSaturated(modelCfg, t.baseURL, numRawTargets) {
+				out = append(out, t)
+			}
+		}
+		for i, t := range ordered {
+			if i != stickyIdx && (!areTargetsModelEquivalent(modelCfg, canonicalAnchor, t) || m.isLegSaturated(modelCfg, t.baseURL, numRawTargets)) {
+				out = append(out, t)
+			}
+		}
+		out = append(out, ordered[stickyIdx])
+		return out
+	}
+	if stickyIdx == 0 {
+		return ordered
+	}
+	out := make([]routedUpstreamTarget, 0, len(ordered))
+	out = append(out, ordered[stickyIdx])
+	out = append(out, ordered[:stickyIdx]...)
+	out = append(out, ordered[stickyIdx+1:]...)
+	return out
+}
+
+func (m *routerBackendManager) modelLatencyMs(model string) (float64, bool) {
+	if m == nil {
+		return 0, false
+	}
+	modelCfg, ok := m.matchModel(model)
+	if !ok {
+		return 0, false
+	}
+	now := time.Now().UTC()
+	_, active, allBroken, allCooled := m.checkEligibleAvailability(modelCfg, m.upstreamsFor(modelCfg), now)
+	if allBroken || allCooled || len(active) == 0 {
+		return 0, false
+	}
+	modelKey := config.NormalizeModelKey(modelCfg.ID)
+	if modelKey == "" {
+		modelKey = strings.ToLower(strings.TrimSpace(modelCfg.ID))
+	}
+	m.adaptiveMu.Lock()
+	defer m.adaptiveMu.Unlock()
+	st := m.adaptive[modelKey]
+	if st == nil {
+		return 0, false
+	}
+	best := math.Inf(1)
+	found := false
+	for _, t := range active {
+		if lat, ok, _, _ := endpointMetricsWindow(st.endpoints[t.baseURL], now); ok && lat < best {
+			best = lat
+			found = true
+		}
+	}
+	return best, found
+}
+
+func (m *routerBackendManager) modelThroughputTPS(model string) (float64, bool) {
+	if m == nil {
+		return 0, false
+	}
+	modelCfg, ok := m.matchModel(model)
+	if !ok {
+		return 0, false
+	}
+	now := time.Now().UTC()
+	_, active, allBroken, allCooled := m.checkEligibleAvailability(modelCfg, m.upstreamsFor(modelCfg), now)
+	if allBroken || allCooled || len(active) == 0 {
+		return 0, false
+	}
+	modelKey := config.NormalizeModelKey(modelCfg.ID)
+	if modelKey == "" {
+		modelKey = strings.ToLower(strings.TrimSpace(modelCfg.ID))
+	}
+	m.adaptiveMu.Lock()
+	defer m.adaptiveMu.Unlock()
+	st := m.adaptive[modelKey]
+	if st == nil {
+		return 0, false
+	}
+	best := -1.0
+	found := false
+	for _, t := range active {
+		if _, _, tps, ok := endpointMetricsWindow(st.endpoints[t.baseURL], now); ok && tps > best {
+			best = tps
+			found = true
+		}
+	}
+	return best, found
+}
+
+func (m *routerBackendManager) legSaturationLimit(modelCfg config.RouterBackendModelConfig, numTargets int) int {
+	_ = modelCfg
+	if m != nil && m.cfg.PerModelConcurrency > 0 && numTargets > 1 {
+		if capPerLeg := m.cfg.PerModelConcurrency / numTargets; capPerLeg >= 1 {
+			return capPerLeg
+		}
+		return 1
+	}
+	return defaultRoutedLegSaturationCap
+}
+
+func (m *routerBackendManager) acquireLegInFlight(baseURL string) func() {
+	if m == nil || baseURL == "" {
+		return func() {}
+	}
+	m.legInFlightMu.Lock()
+	if m.legInFlight == nil {
+		m.legInFlight = make(map[string]int)
+	}
+	m.legInFlight[baseURL]++
+	m.legInFlightMu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			m.legInFlightMu.Lock()
+			if cur := m.legInFlight[baseURL]; cur <= 1 {
+				delete(m.legInFlight, baseURL)
+			} else {
+				m.legInFlight[baseURL] = cur - 1
+			}
+			m.legInFlightMu.Unlock()
+		})
+	}
+}
+
+func (m *routerBackendManager) legInFlightCount(baseURL string) int {
+	if m == nil || baseURL == "" {
+		return 0
+	}
+	m.legInFlightMu.Lock()
+	defer m.legInFlightMu.Unlock()
+	return m.legInFlight[baseURL]
+}
+
+func (m *routerBackendManager) isLegSaturated(modelCfg config.RouterBackendModelConfig, baseURL string, numTargets int) bool {
+	return m.legInFlightCount(baseURL) >= m.legSaturationLimit(modelCfg, numTargets)
+}
+
+type routedPrefixAffinityEntry struct {
+	key      string
+	baseURL  string
+	lastUsed time.Time
+}
+
+// routedPrefixAffinityMap is a bounded TTL/capacity LRU map binding opaque
+// conversation/prefix hashes to upstream routed leg URLs. Zero prompt text is
+// ever stored.
+type routedPrefixAffinityMap struct {
+	mu      sync.Mutex
+	maxCap  int
+	ttl     time.Duration
+	entries map[string]*list.Element
+	lru     *list.List
+}
+
+func newRoutedPrefixAffinityMap(maxCap int, ttl time.Duration) *routedPrefixAffinityMap {
+	if maxCap <= 0 {
+		maxCap = routedPrefixAffinityMaxCap
+	}
+	if ttl <= 0 {
+		ttl = routedPrefixAffinityTTL
+	}
+	return &routedPrefixAffinityMap{
+		maxCap:  maxCap,
+		ttl:     ttl,
+		entries: make(map[string]*list.Element, min(maxCap, 256)),
+		lru:     list.New(),
+	}
+}
+
+func (p *routedPrefixAffinityMap) Lookup(key string, now time.Time) (string, bool) {
+	if p == nil || key == "" {
+		return "", false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	elem, ok := p.entries[key]
+	if !ok {
+		return "", false
+	}
+	ent := elem.Value.(*routedPrefixAffinityEntry)
+	if now.Sub(ent.lastUsed) > p.ttl {
+		p.lru.Remove(elem)
+		delete(p.entries, key)
+		return "", false
+	}
+	ent.lastUsed = now
+	p.lru.MoveToFront(elem)
+	return ent.baseURL, true
+}
+
+func (p *routedPrefixAffinityMap) Store(key, baseURL string, now time.Time) {
+	if p == nil || key == "" || baseURL == "" {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if elem, ok := p.entries[key]; ok {
+		ent := elem.Value.(*routedPrefixAffinityEntry)
+		ent.baseURL = baseURL
+		ent.lastUsed = now
+		p.lru.MoveToFront(elem)
+		return
+	}
+	for p.lru.Len() >= p.maxCap {
+		back := p.lru.Back()
+		if back == nil {
+			break
+		}
+		evicted := back.Value.(*routedPrefixAffinityEntry)
+		p.lru.Remove(back)
+		delete(p.entries, evicted.key)
+	}
+	elem := p.lru.PushFront(&routedPrefixAffinityEntry{
+		key:      key,
+		baseURL:  baseURL,
+		lastUsed: now,
+	})
+	p.entries[key] = elem
+}
+
+func (p *routedPrefixAffinityMap) Len() int {
+	if p == nil {
+		return 0
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.lru.Len()
+}
+
+func (m *routerBackendManager) ensurePrefixAffinityMap() *routedPrefixAffinityMap {
+	m.prefixAffinityOnce.Do(func() {
+		if m.prefixAffinity == nil {
+			m.prefixAffinity = newRoutedPrefixAffinityMap(routedPrefixAffinityMaxCap, routedPrefixAffinityTTL)
+		}
+	})
+	return m.prefixAffinity
+}
+
+func (m *routerBackendManager) prefixAffinityLookup(key string, now time.Time) (string, bool) {
+	if m == nil || key == "" {
+		return "", false
+	}
+	return m.ensurePrefixAffinityMap().Lookup(key, now)
+}
+
+func (m *routerBackendManager) storePrefixAffinity(key, baseURL string, now time.Time) {
+	if m == nil || key == "" || baseURL == "" {
+		return
+	}
+	m.ensurePrefixAffinityMap().Store(key, baseURL, now)
+}
+
+func (m *routerBackendManager) prefixAffinityKeyForRequest(subject usageSubject, modelCfg config.RouterBackendModelConfig, r *http.Request, chat chatRequest) string {
+	if m == nil || len(chat.Messages) == 0 {
+		return ""
+	}
+	tag, ok := prefixConversationTag(chat.Messages, chat.Tools)
+	if !ok {
+		return ""
+	}
+	cacheKey := promptCacheKeyString(chat.PromptCacheKey)
+	if r != nil {
+		if adapter := responsesAdapterFromContext(r.Context()); adapter != nil && adapter.promptCacheKey != "" {
+			cacheKey = adapter.promptCacheKey
+		}
+		if adapter := anthropicMessagesAdapterFromContext(r.Context()); adapter != nil && adapter.promptCacheKey != "" {
+			cacheKey = adapter.promptCacheKey
+		}
+	}
+	tag = partitionPrefixConversationTagByEndUser(partitionPrefixConversationTag(tag, cacheKey), promptCacheKeyString(chat.User))
+	modelKey := config.NormalizeModelKey(modelCfg.ID)
+	if modelKey == "" {
+		modelKey = strings.ToLower(strings.TrimSpace(modelCfg.ID))
+	}
+	mac := hmac.New(sha256.New, m.cacheSecret)
+	for _, field := range []string{"routed-prefix-affinity-v1", subject.AccountID, subject.CacheScope, modelKey, tag} {
+		mac.Write([]byte(field))
+		mac.Write([]byte{0})
+	}
+	return hex.EncodeToString(mac.Sum(nil))
 }
 
 type routedPreTokenProbeResult struct {

@@ -204,6 +204,10 @@ class MalibuHTTPXTransport(httpx.BaseTransport):
                     )
                     if not resp.headers.get_list(RESPONSE_NONCE_HEADER):
                         return problem
+                    if _content_encoded(resp.headers):
+                        raise MalibuEHBPError(
+                            EHBPErrorCode.INVALID_INPUT, "encrypted response must not carry a Content-Encoding"
+                        )
                     resp = problem  # an encrypted problem response: authenticate and decrypt it below
 
                 if 300 <= resp.status_code < 400:
@@ -343,6 +347,10 @@ class AsyncMalibuHTTPXTransport(httpx.AsyncBaseTransport):
                     )
                     if not resp.headers.get_list(RESPONSE_NONCE_HEADER):
                         return problem
+                    if _content_encoded(resp.headers):
+                        raise MalibuEHBPError(
+                            EHBPErrorCode.INVALID_INPUT, "encrypted response must not carry a Content-Encoding"
+                        )
                     resp = problem  # an encrypted problem response: authenticate and decrypt it below
 
                 if 300 <= resp.status_code < 400:

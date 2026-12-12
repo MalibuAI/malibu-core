@@ -295,7 +295,7 @@ export async function verifyAttestationBundle(
 
   // Code identity needs every register: MRTD and RTMR0-2 measure the shared CVM image,
   // RTMR3 the application (same rule as the Go verifier).
-  const codeIdentityPinned = quoteSignatureVerified && matchedPinCount === pinChecks.length && reasons.length === 0;
+  const codeIdentityPinned = quoteSignatureVerified && matchedPinCount === pinChecks.length;
   if (policy.requireMeasurementPins && !codeIdentityPinned) {
     reasons.push("requireMeasurementPins is enabled but MRTD and RTMR0-3 are not all pinned and matched");
   }

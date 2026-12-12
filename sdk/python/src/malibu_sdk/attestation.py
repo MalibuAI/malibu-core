@@ -22,6 +22,7 @@ from .dcap import (
 from .errors import MalibuEHBPError
 
 __all__ = [
+    "MALIBU_TEE_IMAGE_PINS",
     "AttestationPolicy",
     "AttestationVerificationResult",
     "INTEL_SGX_ROOT_CA_SHA256",
@@ -290,7 +291,7 @@ def verify_attestation_bundle(
 
     # Code identity needs every register: MRTD and RTMR0-2 measure the shared CVM image,
     # RTMR3 the application (same rule as the Go verifier).
-    code_identity_pinned = quote_signature_verified and matched_pin_count == len(pin_checks) and not reasons
+    code_identity_pinned = quote_signature_verified and matched_pin_count == len(pin_checks)
     if pol.require_measurement_pins and not code_identity_pinned:
         reasons.append("require_measurement_pins is enabled but MRTD and RTMR0-3 are not all pinned and matched")
 

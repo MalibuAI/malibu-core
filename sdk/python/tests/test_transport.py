@@ -290,3 +290,54 @@ def test_encrypted_requests_ask_for_identity_and_refuse_encoded_responses() -> N
             client.post("https://api.malibu.tech/v1/chat/completions", json={"model": "m"})
         assert err.value.code == EHBPErrorCode.INVALID_INPUT
     assert seen == ["identity"]
+
+
+def test_content_encoded_encrypted_problem_response_is_refused() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        keys = _keys_or_none(request)
+        if keys is not None:
+            return keys
+        _, exported, enc = _decrypt_server_request(request.headers[ENCAPSULATED_KEY_HEADER], request.read())
+        nonce_hex, body = _encrypt_server_response(exported, enc, [b'{"title":"x"}'])
+        return httpx.Response(
+            422,
+            content=gzip.compress(body),
+            headers={
+                "content-type": PROBLEM_JSON_MEDIA_TYPE,
+                "content-encoding": "gzip",
+                RESPONSE_NONCE_HEADER: nonce_hex,
+            },
+        )
+
+    with create_httpx_client(
+        base_url="https://api.malibu.tech/v1", verify_attestation=False, transport=httpx.MockTransport(handler)
+    ) as client:
+        with pytest.raises(MalibuEHBPError) as err:
+            client.post("https://api.malibu.tech/v1/chat/completions", json={"model": "m"})
+        assert err.value.code == EHBPErrorCode.INVALID_INPUT
+
+
+@pytest.mark.asyncio
+async def test_async_content_encoded_encrypted_problem_response_is_refused() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        keys = _keys_or_none(request)
+        if keys is not None:
+            return keys
+        _, exported, enc = _decrypt_server_request(request.headers[ENCAPSULATED_KEY_HEADER], request.read())
+        nonce_hex, body = _encrypt_server_response(exported, enc, [b'{"title":"x"}'])
+        return httpx.Response(
+            422,
+            content=gzip.compress(body),
+            headers={
+                "content-type": PROBLEM_JSON_MEDIA_TYPE,
+                "content-encoding": "gzip",
+                RESPONSE_NONCE_HEADER: nonce_hex,
+            },
+        )
+
+    async with create_async_httpx_client(
+        base_url="https://api.malibu.tech/v1", verify_attestation=False, transport=httpx.MockTransport(handler)
+    ) as client:
+        with pytest.raises(MalibuEHBPError) as err:
+            await client.post("https://api.malibu.tech/v1/chat/completions", json={"model": "m"})
+        assert err.value.code == EHBPErrorCode.INVALID_INPUT

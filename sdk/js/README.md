@@ -75,9 +75,9 @@ const anthropic = await createAnthropic({ apiKey: process.env.MALIBU_API_KEY });
 
 By default (`verifyAttestation: true`), the SDK fetches `/.well-known/hpke-keys` and `/v1/ehbp/attestation`, verifies the full Intel DCAP ECDSA-P256 quote signature, Intel TD Quoting Enclave (`TD_QE`) identity, PCK certificate chain to the pinned Intel SGX Root CA, TD policy (non-debug, non-migratable, Intel-signed TDX module), and constant-time `report_data` binding to `SHA256(ohttp-keys)`.
 
-**What the default proves, and what it does not.** With no pins, a passing check proves the key you encrypt to is held by a genuine Intel TDX machine. It does not prove that machine runs Malibu's code: `codeIdentityPinned` is `false`.
+**What the default proves, and what it does not.** With no pins, a passing check proves the key you encrypt to is held by a genuine Intel TDX machine. It does not prove that machine runs Malibu's code: `codeIdentityPinned` is `false`. Intel TCB level and PCK revocation are not checked offline either (`tcbStatus` is `not_evaluated`), so an out-of-date or revoked TDX platform would still pass.
 
-To pin code identity, pin all five measurement registers and set `requireMeasurementPins`. `codeIdentityPinned` is `true` only when MRTD and RTMR0-3 all match, the same rule as the `malibu-verify tee` CLI. MRTD and RTMR0-2 measure the TDX firmware and the dstack OS image, which other CVMs on the same image share. RTMR3 measures the application and changes with every Malibu release. `MALIBU_TEE_IMAGE_PINS` holds Malibu's published MRTD and RTMR0-2 (from https://malibu.tech/verify) as an opt-in starting point. On their own they only reject machines on a different image, and a CVM image upgrade changes them.
+To pin code identity, pin all five measurement registers and set `requireMeasurementPins`. `codeIdentityPinned` is `true` only when MRTD and RTMR0-3 all match, the same rule as the `malibu-verify tee` CLI. Check `valid` as well: `codeIdentityPinned` reports only the five registers, so it can be `true` while another check (such as the confinement hash) fails. MRTD and RTMR0-2 measure the TDX firmware and the dstack OS image, which other CVMs on the same image share. RTMR3 measures the application and changes with every Malibu release. `MALIBU_TEE_IMAGE_PINS` holds Malibu's published MRTD and RTMR0-2 (from https://malibu.tech/verify) as an opt-in starting point. On their own they only reject machines on a different image, and a CVM image upgrade changes them.
 
 ```ts
 import { MALIBU_TEE_IMAGE_PINS, createMalibuFetch } from "@malibu-ai/sdk";
@@ -95,7 +95,7 @@ The current RTMR3 is shown on https://malibu.tech/verify and in `malibu-verify t
 
 An empty string is a malformed pin and fails verification; leave a field unset instead. `expectedConfinementHash` pins are checked against `report_data[32:64]`, which the guest supplies, so they never count toward code identity.
 
-The SDKs accept only these TD attribute bits: SEPT_VE_DISABLE (28), PKS (30), KL (31) and PERFMON (63). That is stricter than the `malibu-verify` CLI, which rejects only DEBUG, the reserved TD-under-debug bits and MIGRATABLE.
+The SDKs accept only these TD attribute bits: SEPT_VE_DISABLE (28), PKS (30), KL (31) and PERFMON (63). That is stricter than the `malibu-verify` CLI, which rejects only DEBUG, the reserved TD-under-debug bits and MIGRATABLE. If Malibu's CVM ever sets another attribute bit, the CLI would still pass while every SDK client fails closed until the SDK allows that bit.
 
 For local unattested development servers on loopback (`http://127.0.0.1:...` or `http://localhost:...`), pass `verifyAttestation: false`.
 

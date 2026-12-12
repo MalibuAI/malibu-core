@@ -14,6 +14,13 @@ SPECs, and golden-path verification suite (`MalibuAI/malibu-core`).
    conformance green, boundary fuzz seeds green, and seeded-DB E2E green.
 4. **Never publish internal information on GitHub** (keys, IPs, private hosts,
    machine names, home paths, supplier/margin/customer/audit details).
+5. **Live user-facing sync after deploy.** Every buyer- or node-operator-facing
+   change (API endpoints, auth/keys, billing/plans, model catalog, routing,
+   TEE/attestation, verifier CLI, or provider behavior) is not complete until
+   verified live after merge and deploy against `https://api.malibu.tech`, AND
+   public web (`malibu.tech`), Console (`malibu.tech/console`), and docs
+   (`malibu.tech/docs`) in `MalibuAI/malibu` (plus `Malibu.app` where
+   node-operator facing) are synced and live-verified.
 
 ## Golden Path Registry
 
@@ -80,6 +87,7 @@ scripts/ops/station-runtime.sh status        # Malibu Station runtime train
 
 ## Operational Discipline
 
-- **Sensitive paths require a 4-lane audit** (code, security, architecture, adversarial verifier; 0 CRITICAL/HIGH/MEDIUM) before merge: `coordinator/internal/{billing,buyer,auth,payout,requestlog}/` and `gateway/internal/{router,auth,settlement}/`. Agents MUST post the 4-lane audit summary directly in the PR body or a PR comment before merging.
+- **Sensitive paths require a 4-lane audit** (code, security, architecture, adversarial verifier; 0 CRITICAL/HIGH/MEDIUM) before merge: `coordinator/internal/{billing,buyer,auth,payout,requestlog}/` and `gateway/internal/{router,auth,settlement}/`. This repo is public: store 4-lane audit write-ups privately (locally or in the private internal repo) and NEVER post audit summaries or security findings in public PR bodies or comments.
+- **Post-Merge Live User-Facing Sync Gate:** Every buyer- and node-operator-facing change must pass live post-deploy verification across `https://api.malibu.tech`, public web (`malibu.tech`), Console (`malibu.tech/console`), and docs (`malibu.tech/docs`) before declaring done or publishing any announcement. Never rely solely on unit tests or PR summaries.
 - **PR merge gate (`ci-required` + `pr-reviewer`)**: `main` branch protection requires BOTH `ci-required` AND `pr-reviewer` (`SUCCESS` / `reviewer: ready` label). Before merging any PR, agents MUST inspect `gh pr view <num> --comments`, resolve all action items flagged by `pr-reviewer`, and wait for both checks to report `SUCCESS`.
 - **No expiry dates on live features** and **proven changes ship enabled by default**.

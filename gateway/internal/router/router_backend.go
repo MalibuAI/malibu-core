@@ -3054,7 +3054,7 @@ func (s *Server) dispatchRoutedChat(
 			writeError(w, http.StatusBadGateway, "api_error", "routed_backend_unavailable", "Routed backend response invalid")
 			return true
 		}
-		cleanBytes, pTok, cachedTok, visualTok, cTok, hasUsage, hasContent, err := normalizeRoutedCompletionJSONDetailed(respBytes, chat.Model, gatewayRespID)
+		cleanBytes, pTok, cachedTok, visualTok, cTok, hasUsage, hasContent, err := normalizeRoutedCompletionJSONDetailed(respBytes, chat.Model, gatewayRespID, anthropicMessagesAdapterFromContext(r.Context()) != nil)
 		if err != nil {
 			recordTargetOutcome(routedUpstreamTarget{baseURL: endpoint}, false, http.StatusBadGateway, 0, time.Since(attemptWallStart), true)
 			if errors.Is(err, errRoutedUpstreamErrorPayload) {
@@ -3201,6 +3201,7 @@ func (s *Server) dispatchRoutedChat(
 			r.Context(), streamWriter, keepalive, preTokenRes.scanner, preTokenRes.lr,
 			chat.Model, gatewayRespID, effectiveMaxTokens,
 			pTok, cachedTok, visualTok, cTok, sawUsage, relayedContent,
+			anthropicSingleChoice,
 		)
 	}
 	pTok, cachedTok, visualTok, cTok, sawUsage, relayedContent, cleanEOF, sseErr := runStreamRelay()
@@ -3367,11 +3368,11 @@ func hasNonNullJSON(src map[string]json.RawMessage, key string) bool {
 }
 
 func normalizeRoutedCompletionJSON(raw []byte, canonicalModel, gatewayRespID string) ([]byte, int64, int64, int64, bool, bool, error) {
-	encoded, pTok, cachedTok, _, cTok, hasUsage, hasContent, err := normalizeRoutedCompletionJSONDetailed(raw, canonicalModel, gatewayRespID)
+	encoded, pTok, cachedTok, _, cTok, hasUsage, hasContent, err := normalizeRoutedCompletionJSONDetailed(raw, canonicalModel, gatewayRespID, false)
 	return encoded, pTok, cachedTok, cTok, hasUsage, hasContent, err
 }
 
-func normalizeRoutedCompletionJSONDetailed(raw []byte, canonicalModel, gatewayRespID string) ([]byte, int64, int64, int64, int64, bool, bool, error) {
+func normalizeRoutedCompletionJSONDetailed(raw []byte, canonicalModel, gatewayRespID string, keepStructuredThinking bool) ([]byte, int64, int64, int64, int64, bool, bool, error) {
 	var src map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &src); err != nil {
 		return nil, 0, 0, 0, 0, false, false, err
@@ -3379,7 +3380,7 @@ func normalizeRoutedCompletionJSONDetailed(raw []byte, canonicalModel, gatewayRe
 	if hasNonNullJSON(src, "error") {
 		return nil, 0, 0, 0, 0, false, false, errRoutedUpstreamErrorPayload
 	}
-	choices, hasContent, err := rebuildAllowlistedChoices(src["choices"], false)
+	choices, hasContent, _, _, err := rebuildAllowlistedChoicesWithMeta(src["choices"], false, keepStructuredThinking)
 	if err != nil {
 		return nil, 0, 0, 0, 0, false, false, err
 	}
@@ -3430,6 +3431,7 @@ func relayRoutedSSEScanner(
 	maxOutputTokens int64,
 	promptTok, cachedPromptTok, visualTok, compTok int64,
 	sawUsage, relayedContent bool,
+	keepStructuredThinking bool,
 ) (outPromptTok, outCachedPromptTok, outVisualTok, outCompTok int64, outSawUsage, outRelayedContent, cleanEOF bool, err error) {
 	if scanner == nil || lr == nil {
 		return promptTok, cachedPromptTok, visualTok, compTok, sawUsage, relayedContent, false, errRoutedPreTokenEOF
@@ -3448,7 +3450,7 @@ func relayRoutedSSEScanner(
 			cleanEOF = true
 			return true, nil
 		}
-		meta, parseErr := normalizeRoutedSSEChunkDetailed([]byte(payload), canonicalModel, gatewayRespID)
+		meta, parseErr := normalizeRoutedSSEChunkDetailed([]byte(payload), canonicalModel, gatewayRespID, keepStructuredThinking)
 		if parseErr != nil {
 			return false, parseErr
 		}
@@ -3543,7 +3545,7 @@ type routedSSEChunkMeta struct {
 	choiceCount      int
 }
 
-func normalizeRoutedSSEChunkDetailed(raw []byte, canonicalModel, gatewayRespID string) (routedSSEChunkMeta, error) {
+func normalizeRoutedSSEChunkDetailed(raw []byte, canonicalModel, gatewayRespID string, keepStructuredThinking bool) (routedSSEChunkMeta, error) {
 	var meta routedSSEChunkMeta
 	var src map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &src); err != nil {
@@ -3553,7 +3555,7 @@ func normalizeRoutedSSEChunkDetailed(raw []byte, canonicalModel, gatewayRespID s
 		meta.errStatus = sseErrorStatusCode(src["error"])
 		return meta, nil
 	}
-	choices, hasContent, finishReason, hasToolCalls, err := rebuildAllowlistedChoicesWithMeta(src["choices"], true)
+	choices, hasContent, finishReason, hasToolCalls, err := rebuildAllowlistedChoicesWithMeta(src["choices"], true, keepStructuredThinking)
 	if err != nil {
 		return meta, err
 	}
@@ -3586,11 +3588,11 @@ func normalizeRoutedSSEChunkDetailed(raw []byte, canonicalModel, gatewayRespID s
 }
 
 func rebuildAllowlistedChoices(raw json.RawMessage, streaming bool) ([]map[string]any, bool, error) {
-	choices, hasContent, _, _, err := rebuildAllowlistedChoicesWithMeta(raw, streaming)
+	choices, hasContent, _, _, err := rebuildAllowlistedChoicesWithMeta(raw, streaming, false)
 	return choices, hasContent, err
 }
 
-func rebuildAllowlistedChoicesWithMeta(raw json.RawMessage, streaming bool) ([]map[string]any, bool, string, bool, error) {
+func rebuildAllowlistedChoicesWithMeta(raw json.RawMessage, streaming, keepStructuredThinking bool) ([]map[string]any, bool, string, bool, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		if !streaming {
@@ -3643,13 +3645,16 @@ func rebuildAllowlistedChoicesWithMeta(raw json.RawMessage, streaming bool) ([]m
 					}
 				}
 			}
-			if rawTB, ok := m["thinking_blocks"]; ok && !bytes.Equal(bytes.TrimSpace(rawTB), []byte("null")) {
+			// Structured thinking (signatures, encrypted reasoning) is kept only
+			// for the /v1/messages adapter, which turns it into Anthropic thinking
+			// blocks; /v1/chat/completions keeps its existing response shape.
+			if rawTB, ok := m["thinking_blocks"]; keepStructuredThinking && ok && !bytes.Equal(bytes.TrimSpace(rawTB), []byte("null")) {
 				if blocks := scrubAllowlistedThinkingBlocks(rawTB); len(blocks) > 0 {
 					cleanMsg["thinking_blocks"] = blocks
 					hasContent = true
 				}
 			}
-			if rawRD, ok := m["reasoning_details"]; ok && !bytes.Equal(bytes.TrimSpace(rawRD), []byte("null")) {
+			if rawRD, ok := m["reasoning_details"]; keepStructuredThinking && ok && !bytes.Equal(bytes.TrimSpace(rawRD), []byte("null")) {
 				if details := scrubAllowlistedReasoningDetails(rawRD); len(details) > 0 {
 					cleanMsg["reasoning_details"] = details
 					hasContent = true

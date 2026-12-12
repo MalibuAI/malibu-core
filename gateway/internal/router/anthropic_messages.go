@@ -3276,7 +3276,9 @@ func estimateAnthropicCountTokens(body []byte) (int64, *anthropicMessagesTransla
 	}
 	for key, value := range raw {
 		switch key {
-		case "model", "max_tokens", "system", "messages", "tools", "tool_choice", "stream", "stop_sequences", "temperature", "top_p", "metadata", "service_tier", "thinking", "output_config", "output_format":
+		// `models` (the #152 fallback list) is accepted as on /v1/messages and
+		// does not change the count: counting uses the request's content.
+		case "model", "models", "max_tokens", "system", "messages", "tools", "tool_choice", "stream", "stop_sequences", "temperature", "top_p", "metadata", "service_tier", "thinking", "output_config", "output_format":
 		case "top_k":
 			return 0, &anthropicMessagesTranslationError{typ: "invalid_request_error", code: "unsupported_content_shape", message: "top_k is not supported"}
 		default:

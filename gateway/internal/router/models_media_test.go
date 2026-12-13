@@ -237,3 +237,38 @@ func TestPublishPublicModelIDsKeepsMediaIDs(t *testing.T) {
 		t.Fatalf("media entry renamed to %v", entry["id"])
 	}
 }
+
+func TestModelsMediaIDEqualToCatalogPublicIDIsSkipped(t *testing.T) {
+	// The coordinator lists qwen/qwen3-8b, which publication renames to its
+	// public id qwen3-8b. A media model configured with that public id (or
+	// an alias of it) must not be listed next to the renamed chat entry.
+	h, key, _, _ := newMediaModelsHarness(t, func(c *config.Config) {
+		c.RouterBackend.ImageModels = append(c.RouterBackend.ImageModels,
+			config.RouterBackendImageModelConfig{ID: "qwen3-8b", UpstreamID: "up-image-5", Sizes: []string{"1024x1024"}, Qualities: []string{"standard"}, MaxImages: 1},
+			config.RouterBackendImageModelConfig{ID: "test/public-alias", UpstreamID: "up-image-6", Aliases: []string{"qwen3-8b", "pub-ok"}, Sizes: []string{"1024x1024"}, Qualities: []string{"standard"}, MaxImages: 1},
+		)
+	})
+	body, raw := getModels(t, h, key)
+	data, _ := body["data"].([]any)
+	count := 0
+	for _, item := range data {
+		m, _ := item.(map[string]any)
+		if m["id"] == "qwen3-8b" {
+			count++
+			if m["modality"] == "image" {
+				t.Fatalf("media entry took the catalog public id: %s", raw)
+			}
+		}
+		for _, a := range extractStringSlice(m["aliases"]) {
+			if a == "qwen3-8b" && m["modality"] == "image" {
+				t.Fatalf("media alias claims the catalog public id: %s", raw)
+			}
+		}
+	}
+	if count != 1 {
+		t.Fatalf("qwen3-8b listed %d times: %s", count, raw)
+	}
+	if pa := modelsByID(body)["test/public-alias"]; pa == nil || !reflect.DeepEqual(pa["aliases"], []any{"pub-ok"}) {
+		t.Fatalf("public-alias entry = %#v", pa)
+	}
+}

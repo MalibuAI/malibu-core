@@ -204,6 +204,7 @@
         "gateway/internal/router/disclosure.go",
         "gateway/internal/router/chat_proxy.go",
         "gateway/internal/router/ehbp.go",
+        "gateway/internal/router/ehbp_anthropic_errors.go",
         "gateway/internal/router/router_backend.go",
         "gateway/internal/router/router_backend_adaptive.go",
         "gateway/internal/router/router_fallback_sort.go",
@@ -217,6 +218,7 @@
         "gateway/internal/router/stream_ordering.go",
         "gateway/internal/router/stream_fsm.go",
         "gateway/cmd/tee-router/main.go",
+        "gateway/cmd/tee-router/enclave_cache.go",
         "gateway/cmd/tee-router/keyfile_disk.go",
         "gateway/cmd/tee-router/keyfile_ramonly.go",
         "coordinator/internal/buyer/catalog_models.go",
@@ -660,6 +662,7 @@
         "ehbp/middleware.go",
         "ehbp/tdx_binding.go",
         "gateway/cmd/tee-router/main.go",
+        "gateway/cmd/tee-router/enclave_cache.go",
         "gateway/cmd/tee-router/keyfile_disk.go",
         "gateway/cmd/tee-router/keyfile_ramonly.go"
       ],

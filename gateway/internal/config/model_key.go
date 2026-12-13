@@ -29,6 +29,13 @@ func PublicModelIDFor(model string) string {
 	return catalogKeyToPublicID[norm]
 }
 
+// CatalogKeyForPublicModelID returns the catalog key a public model ID (#117)
+// names, matched only on its exact spelling (one leading "malibu/" allowed).
+func CatalogKeyForPublicModelID(model string) (string, bool) {
+	key, ok := publicModelIDs[publicModelIDKey(model)]
+	return key, ok
+}
+
 // StripMalibuModelPrefix trims whitespace, lowercases, and strips at most one
 // leading "malibu/" provider prefix from model.
 func StripMalibuModelPrefix(model string) string {

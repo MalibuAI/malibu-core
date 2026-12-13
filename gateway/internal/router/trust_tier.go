@@ -123,9 +123,18 @@ func (s *Server) teeRouteFor(model string) (string, bool) {
 	// The sibling is the canonical id of the buyer's model plus "-tee" and
 	// must match a route of exactly that id: alias normalisation must not
 	// resolve it to (and bill) another entry's TEE route.
+	// A base the router does not serve is canonicalised only through the
+	// exact public-id table and one stripped "malibu/" prefix, never the full
+	// alias normalisation.
 	base := model
 	if baseCfg, ok := s.routerBackend.matchModel(model); ok {
 		base = strings.TrimSpace(baseCfg.ID)
+	} else if config.IsPoolModelID(config.StripMalibuModelPrefix(model)) {
+		return "", false
+	} else if key, ok := config.CatalogKeyForPublicModelID(model); ok {
+		base = key
+	} else {
+		base = strings.TrimPrefix(strings.TrimSpace(model), "malibu/")
 	}
 	sibling := base + teeModelSuffix
 	sibCfg, ok := s.routerBackend.matchModel(sibling)
@@ -230,7 +239,19 @@ func (s *Server) trustTargets(tier string, modelCfg config.RouterBackendModelCon
 		out := privacyTargets(modelCfg, s.trustEquivalentTargets(trustTierTEE, modelCfg, targets))
 		return out, len(out) > 0
 	case trustTierZDR:
-		out := s.zdrTargets(modelCfg, s.trustEquivalentTargets(trustTierZDR, modelCfg, targets))
+		// A zdr-flagged leg may use the router's looser model equivalence; an
+		// unflagged leg qualifies only through the TEE host, and then only
+		// under the strict tee equivalence (same upstream as the primary).
+		strict := make(map[string]bool)
+		for _, t := range s.trustEquivalentTargets(trustTierTEE, modelCfg, targets) {
+			strict[t.baseURL+"\x00"+t.upstreamID] = true
+		}
+		var out []routedUpstreamTarget
+		for _, t := range s.zdrTargets(modelCfg, s.trustEquivalentTargets(trustTierZDR, modelCfg, targets)) {
+			if t.zdr || strict[t.baseURL+"\x00"+t.upstreamID] {
+				out = append(out, t)
+			}
+		}
 		return out, len(out) > 0
 	}
 	return targets, true

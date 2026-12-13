@@ -3,6 +3,8 @@ package router
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -23,16 +25,18 @@ import (
 )
 
 const (
-	ehbpModelHeader        = "X-Malibu-Model"
-	ehbpStreamHeader       = "X-Malibu-Stream"
-	ehbpMaxTokensHeader    = "X-Malibu-Max-Tokens"
-	ehbpKeyIDHeader        = "X-Malibu-EHBP-Key-ID"
-	ehbpFamilyHeader       = "X-Malibu-EHBP-Family"
-	ehbpBoundaryHeader     = "X-Malibu-EHBP-Boundary"
-	ehbpExpectedModelHdr   = "X-Malibu-Expected-Model"
-	ehbpUpstreamModelHdr   = "X-Malibu-Upstream-Model"
-	ehbpUsagePromptHdr     = "X-Malibu-Usage-Prompt-Tokens"
-	ehbpUsageCompletionHdr = "X-Malibu-Usage-Completion-Tokens"
+	ehbpModelHeader          = "X-Malibu-Model"
+	ehbpStreamHeader         = "X-Malibu-Stream"
+	ehbpMaxTokensHeader      = "X-Malibu-Max-Tokens"
+	ehbpKeyIDHeader          = "X-Malibu-EHBP-Key-ID"
+	ehbpFamilyHeader         = "X-Malibu-EHBP-Family"
+	ehbpBoundaryHeader       = "X-Malibu-EHBP-Boundary"
+	ehbpExpectedModelHdr     = "X-Malibu-Expected-Model"
+	ehbpUpstreamModelHdr     = "X-Malibu-Upstream-Model"
+	ehbpUsagePromptHdr       = "X-Malibu-Usage-Prompt-Tokens"
+	ehbpUsageCachedPromptHdr = "X-Malibu-Usage-Cached-Prompt-Tokens"
+	ehbpCacheScopeHeader     = "X-Malibu-Cache-Scope"
+	ehbpUsageCompletionHdr   = "X-Malibu-Usage-Completion-Tokens"
 )
 
 type ehbpEndpointFamilyKey struct{}
@@ -50,6 +54,71 @@ func ehbpEndpointFamily(ctx context.Context, r *http.Request) (string, bool) {
 		return "", false
 	}
 	return routeFamily, true
+}
+
+const (
+	zdrStatefulUnsupported       = "zdr_stateful_unsupported"
+	enclaveCacheRouteUnsupported = "enclave_cache_route_unsupported"
+)
+
+// teeRouterErrorCode returns error.code from a tee-router JSON error body.
+func teeRouterErrorCode(raw []byte) string {
+	var body struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(raw, &body) != nil {
+		return ""
+	}
+	return body.Error.Code
+}
+
+// ehbpRouteFamily is the endpoint family of the buyer route, ignoring any
+// family header, so early refusals can answer in that route's error shape.
+func ehbpRouteFamily(ctx context.Context) string {
+	if v, ok := ctx.Value(ehbpEndpointFamilyKey{}).(string); ok && v != "" {
+		return v
+	}
+	return "chat_completions"
+}
+
+// ehbpErrorWriter returns writeError, or for the /v1/messages route an
+// Anthropic-shaped equivalent with the same status, code and message.
+func ehbpErrorWriter(family string) func(w http.ResponseWriter, status int, typ, code, message string) {
+	if family != "messages" {
+		return writeError
+	}
+	return func(w http.ResponseWriter, status int, typ, code, message string) {
+		writeAnthropicMessagesError(w, status, anthropicErrorTypeFromOpenAI(typ, code), code, message)
+	}
+}
+
+// ehbpCacheScope is the opaque per-credential scope tee-router uses to
+// partition its enclave KV cache (SPEC-054-R009). Like routed prompt caches
+// (usageSubject.CacheScope), two API keys of one account never share it, so
+// one cannot read the other's cache hits. It is an HMAC under the routed
+// cache secret, so tee-router never learns the account or key id.
+// It rotates every UTC day (epoch), so it is not a lasting pseudonym.
+func (m *routerBackendManager) ehbpCacheScope(accountID, credentialScope string, epoch int64) string {
+	if m == nil || len(m.cacheSecret) == 0 || strings.TrimSpace(accountID) == "" || strings.TrimSpace(credentialScope) == "" {
+		return ""
+	}
+	mac := hmac.New(sha256.New, m.cacheSecret)
+	writeLenPrefixed(mac, "malibu-enclave-cache-scope-v2")
+	writeLenPrefixed(mac, accountID)
+	writeLenPrefixed(mac, credentialScope)
+	writeLenPrefixed(mac, strconv.FormatInt(epoch, 10))
+	return "cs_" + hex.EncodeToString(mac.Sum(nil)[:16])
+}
+
+// ehbpCacheScopeFor is the scope sent to tee-router for this request: only
+// for a route that opted into the enclave cache, else none.
+func ehbpCacheScopeFor(s *Server, modelCfg config.RouterBackendModelConfig, subject usageSubject) string {
+	if !modelCfg.EHBPEnclaveCache || s.routerBackend == nil {
+		return ""
+	}
+	return s.routerBackend.ehbpCacheScope(subject.AccountID, subject.CacheScope, s.now().UTC().Unix()/86400)
 }
 
 func (s *Server) ehbpNoRedirectClient() *http.Client {
@@ -344,6 +413,7 @@ func (s *Server) handleEHBPChat(
 	modelOut *string,
 	streamOut *bool,
 ) {
+	writeError := ehbpErrorWriter(ehbpRouteFamily(r.Context()))
 	if !s.cfg.Features.EHBP.Enabled {
 		demand.markGatewayFailure(http.StatusNotFound, "ehbp_disabled")
 		writeError(w, http.StatusNotFound, "not_found", "ehbp_disabled", "EHBP is disabled")
@@ -454,6 +524,7 @@ func (s *Server) handleEHBPTEERequest(
 	encBody []byte,
 	demand *demandTelemetryState,
 ) {
+	writeError := ehbpErrorWriter(family)
 	reqID := requestID(r)
 	if authn.Demo {
 		demand.markGatewayFailure(http.StatusForbidden, "routed_model_demo_unsupported")
@@ -468,6 +539,13 @@ func (s *Server) handleEHBPTEERequest(
 	if s.isWholesaleAccount(subject.AccountID) {
 		demand.markGatewayFailure(http.StatusForbidden, "routed_model_billing_unsupported")
 		writeError(w, http.StatusForbidden, "permission_error", "routed_model_billing_unsupported", "Wholesale accounts are unsupported on routed models in Phase A")
+		return
+	}
+	// A route on tee-router's enclave cache serves only chat completions
+	// (SPEC-054-R009 item 4). Refuse other families here, before any hold,
+	// as a permanent 4xx so they never count against the shared breaker.
+	if modelCfg.EHBPEnclaveCache && family != "chat_completions" {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", enclaveCacheRouteUnsupported, "This endpoint is not available on this TEE route; use /v1/chat/completions")
 		return
 	}
 	effectiveMaxTokens := s.effectiveRouterMaxOutputTokens(modelCfg, false)
@@ -523,13 +601,20 @@ func (s *Server) handleEHBPTEERequest(
 	untrack := s.trackRoutedHold(admitResp.HoldID)
 	defer untrack()
 
+	// closeCachedTok is the tee-router reported cached share of the prompt
+	// for a completed request (0 otherwise), clamped to the billed prompt.
+	var closeCachedTok int64
 	closeHold := func(promptTok, compTok int64, useBound bool, reason string) {
+		// Send the cached share only when the admit priced a cache hit, as the
+		// plaintext close does: an older coordinator rejects the field.
+		cachedTok := routedCloseCachedTokens(min(max(closeCachedTok, 0), promptTok), admitResp.PromptCacheHitRatePerMtok)
 		cReq := routedBillingCloseRequest{
-			HoldID:           admitResp.HoldID,
-			PromptTokens:     promptTok,
-			CompletionTokens: compTok,
-			UseBound:         useBound,
-			SettleReason:     reason,
+			HoldID:             admitResp.HoldID,
+			PromptTokens:       promptTok,
+			CachedPromptTokens: cachedTok,
+			CompletionTokens:   compTok,
+			UseBound:           useBound,
+			SettleReason:       reason,
 		}
 		var cErr *routedBillingHTTPError
 		for attempt, delay := range []time.Duration{0, 150 * time.Millisecond, 400 * time.Millisecond} {
@@ -546,16 +631,15 @@ func (s *Server) handleEHBPTEERequest(
 			}
 		}
 		_ = s.journal.WriteEffect(journal.Record{
-			Version:         journal.RecordVersion,
-			Kind:            journal.KindEffect,
-			AccountID:       subject.AccountID,
-			RequestID:       reqID,
-			Effect:          journal.EffectRoutedClose,
-			WrittenAtUnixMS: s.now().UTC().UnixMilli(),
-			RoutedHoldID:    admitResp.HoldID,
-			// EHBP closes send no cached count; the rate is recorded so the
-			// record has the same shape as other routed closes.
+			Version:                         journal.RecordVersion,
+			Kind:                            journal.KindEffect,
+			AccountID:                       subject.AccountID,
+			RequestID:                       reqID,
+			Effect:                          journal.EffectRoutedClose,
+			WrittenAtUnixMS:                 s.now().UTC().UnixMilli(),
+			RoutedHoldID:                    admitResp.HoldID,
 			RoutedPromptCacheHitRatePerMtok: ptrInt64(admitResp.PromptCacheHitRatePerMtok),
+			RoutedCachedPromptTokens:        cachedTok,
 			PromptTokens:                    promptTok,
 			CompletionTokens:                compTok,
 			RoutedUseBound:                  useBound,
@@ -609,7 +693,7 @@ func (s *Server) handleEHBPTEERequest(
 		writeError(w, status, errType, errCode, msg)
 	}
 	var wroteRequest atomic.Bool
-	resp, err := s.forwardEHBPToTEE(upCtx, r, modelCfg, family, effectiveMaxTokens, encBody, &wroteRequest)
+	resp, err := s.forwardEHBPToTEE(upCtx, r, modelCfg, family, effectiveMaxTokens, encBody, &wroteRequest, ehbpCacheScopeFor(s, modelCfg, subject))
 	if err != nil {
 		if r.Context().Err() != nil {
 			closeHold(0, 0, wroteRequest.Load(), "client_disconnect")
@@ -645,8 +729,19 @@ func (s *Server) handleEHBPTEERequest(
 		return
 	}
 	if resp.StatusCode != http.StatusOK {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+		rawErr, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 		closeHold(0, 0, false, "upstream_rejected")
+		if resp.StatusCode == http.StatusBadRequest {
+			// tee-router's own refusals are relayed rather than scrubbed.
+			switch teeRouterErrorCode(rawErr) {
+			case zdrStatefulUnsupported:
+				writeTEEError(http.StatusBadRequest, "invalid_request_error", zdrStatefulUnsupported, "This request uses stored state or a hosted tool, which zero-data-retention routes do not support")
+				return
+			case enclaveCacheRouteUnsupported:
+				writeTEEError(http.StatusBadRequest, "invalid_request_error", enclaveCacheRouteUnsupported, "This endpoint is not available on this TEE route; use /v1/chat/completions")
+				return
+			}
+		}
 		status, errType, errCode, msg := scrubRoutedUpstreamError(resp.StatusCode)
 		writeTEEError(status, errType, errCode, msg)
 		return
@@ -660,11 +755,12 @@ func (s *Server) handleEHBPTEERequest(
 	w.WriteHeader(http.StatusOK)
 	bytesRelayed, streamErr := streamEHBPBinaryBody(w, resp.Body)
 
-	pTok, cTok, hasUsage := extractEHBPUsage(resp)
+	pTok, cTok, cachedTok, hasUsage := extractEHBPUsage(resp)
 	if hasUsage {
 		if pTok < 0 {
 			pTok = 0
 		}
+		closeCachedTok = cachedTok
 		if promptBound > 0 && pTok > promptBound {
 			pTok = promptBound
 		}
@@ -701,6 +797,7 @@ func (s *Server) forwardEHBPToTEE(
 	effectiveMaxTokens int64,
 	encBody []byte,
 	wroteRequest *atomic.Bool,
+	cacheScope string,
 ) (*http.Response, error) {
 	httpClient := s.routerBackend.client
 	if httpClient == nil {
@@ -734,6 +831,20 @@ func (s *Server) forwardEHBPToTEE(
 	upReq.Header.Set(ehbpMaxTokensHeader, maxTokensStr)
 	if keyID := strings.TrimSpace(inbound.Header.Get(ehbpKeyIDHeader)); keyID != "" {
 		upReq.Header.Set(ehbpKeyIDHeader, keyID)
+	}
+	upReq.Header.Set("X-Request-ID", requestID(inbound))
+	if cacheScope != "" {
+		upReq.Header.Set(ehbpCacheScopeHeader, cacheScope)
+	}
+	if family == "messages" {
+		// The Anthropic surface needs its version upstream. Anthropic-Beta is
+		// not forwarded: a beta flag can enable upstream features that keep
+		// data or reach third parties on a zero-data-retention route.
+		for _, h := range []string{"Anthropic-Version"} {
+			if v := strings.TrimSpace(inbound.Header.Get(h)); v != "" {
+				upReq.Header.Set(h, v)
+			}
+		}
 	}
 	return httpClient.Do(upReq)
 }
@@ -965,7 +1076,7 @@ func (s *Server) handleEHBPCoordinatorRequest(
 	w.WriteHeader(http.StatusOK)
 	bytesRelayed, streamErr := streamEHBPBinaryBody(w, resp.Body)
 
-	pTok, cTok, hasUsage := extractEHBPUsage(resp)
+	pTok, cTok, _, hasUsage := extractEHBPUsage(resp)
 	source := "gateway_estimated"
 	outcome := "ok"
 	if hasUsage {
@@ -1121,7 +1232,23 @@ func streamEHBPBinaryBody(w http.ResponseWriter, body io.Reader) (int64, error) 
 	}
 }
 
-func extractEHBPUsage(resp *http.Response) (int64, int64, bool) {
+func extractEHBPUsage(resp *http.Response) (int64, int64, int64, bool) {
+	p, c, ok := extractEHBPPromptCompletion(resp)
+	if !ok {
+		return 0, 0, 0, false
+	}
+	var cached int64
+	raw := strings.TrimSpace(resp.Trailer.Get(ehbpUsageCachedPromptHdr))
+	if raw == "" {
+		raw = strings.TrimSpace(resp.Header.Get(ehbpUsageCachedPromptHdr))
+	}
+	if n, err := strconv.ParseInt(raw, 10, 64); err == nil && n > 0 {
+		cached = min(n, p)
+	}
+	return p, c, cached, true
+}
+
+func extractEHBPPromptCompletion(resp *http.Response) (int64, int64, bool) {
 	pRaw := strings.TrimSpace(resp.Trailer.Get(ehbpUsagePromptHdr))
 	if pRaw == "" {
 		pRaw = strings.TrimSpace(resp.Header.Get(ehbpUsagePromptHdr))

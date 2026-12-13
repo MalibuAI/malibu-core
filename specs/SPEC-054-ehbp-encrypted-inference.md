@@ -1,12 +1,27 @@
 # SPEC-054 - EHBP Encrypted Inference Transport
 
-**Version:** 0.3.0
+**Version:** 0.4.0
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/Augustas11/macprovider/issues/2696
 
 - **Authority Domain**: `ehbp-encrypted-inference`
 - **Depends On**: `SPEC-001`, `SPEC-002`, `SPEC-005`, `SPEC-006`
+
+**Change log v0.4.0 (2026-12-13, Related: MalibuAI/malibu-core#40):** Adds §7
+(`SPEC-054-R009`): EHBP TEE requests on `/v1/responses` and `/v1/messages`.
+Under strict ZDR, `tee-router` refuses stateful or third-party fields
+(`previous_response_id`, `conversation`, `container`, `mcp_servers`,
+`prompt`, `web_search_options`, `plugins`, `store: true`, `background: true`,
+and any hosted tool) on every path with `400` `zdr_stateful_unsupported`
+instead of dropping them, and `Anthropic-Beta` is no longer forwarded. Cached prompt tokens are reported in the
+trailer `X-Malibu-Usage-Cached-Prompt-Tokens` and billed at the cache-hit
+rate. Buyer cache controls are still removed. An opt-in enclave cache mode
+(`vllm-salt`, plus the route flag `ehbp_enclave_cache`) gives a local
+in-enclave engine a per-credential, per-day, per-boot `cache_salt` on chat
+completions, so the KV prefix cache is never shared across credentials or
+boots; other endpoints on such a route get `400`
+`enclave_cache_route_unsupported`.
 
 **Change log v0.3.0 (2026-12-13, Related: MalibuAI/malibu-core#40):** Adds §6:
 attested confidential-compute provider admission over the provider WebSocket
@@ -308,3 +323,64 @@ Intel SGX Root CA (DER SHA-256
   require them. The SPEC-049 privacy class is never reported as
   `confidential_compute_attested`, and SPEC-049 §7 disclosure limits still
   govern every privacy-class surface.
+
+## 7. EHBP Responses, Messages and Enclave-Scoped Caching (v0.4.0)
+
+- **SPEC-054-R009**: For an EHBP request served by `tee-router`:
+  1. The gateway MUST forward `X-Request-ID`, and on `/v1/messages`
+     `Anthropic-Version`, to `tee-router`. It MUST NOT forward
+     `Anthropic-Beta`, since a beta flag can enable upstream features that
+     keep data or reach third parties. Every error the gateway issues on EHBP
+     `/v1/messages` before forwarding MUST use the Anthropic error shape.
+  2. Under strict ZDR, and for every encrypted request, `tee-router` MUST
+     refuse with `400`
+     `zdr_stateful_unsupported` (permanent, never retried and never failed
+     over) a decrypted body that carries any of: `previous_response_id`,
+     `conversation`, `container`, `mcp_servers`, `prompt`,
+     `web_search_options` or `plugins` with a value other than `null` or
+     `""`; `store: true`; `background: true`; or a `tools` entry that is not
+     client-executed. Client-executed tools are OpenAI `function` and
+     `custom` tools, Anthropic custom tools (no `type`, or `custom`),
+     Anthropic client tools (`bash_*`, `text_editor_*`, `computer_*`) and the
+     Responses client tools `computer_use_preview` and `local_shell`; every
+     hosted tool (MCP, code interpreter, file or web search, server tools)
+     is refused, and a `tools` value that is not an array is refused. The enclave keeps no upstream state and sends no prompt to
+     third parties through these fields or tools, so it MUST NOT silently
+     drop them. It sends `store: false` upstream on every path except
+     `/v1/messages`, and it never forwards `Anthropic-Beta` for an encrypted
+     request.
+  3. Under strict ZDR, `tee-router` MUST remove every buyer-supplied cache
+     control (`prompt_cache_key`, `prompt_cache_retention`, `cache_control`,
+     `cache_salt`, top-level and nested) for every upstream. The only cache
+     input an upstream receives is the enclave-derived `cache_salt` of item 4.
+  4. The enclave cache (`--enclave-cache=vllm-salt`, default `off`) is
+     opt-in at both ends. `tee-router` MUST refuse to start in that mode
+     unless its upstream is on loopback and `--strict-zdr` and
+     `--require-ehbp` are both set. In that mode it MUST serve only
+     `/v1/chat/completions`, because the engine's handling of `cache_salt` is
+     verified only there. For a route with `ehbp_enclave_cache: true` the
+     gateway MUST refuse every other endpoint family before any hold with
+     `400` `enclave_cache_route_unsupported` (permanent), and `tee-router`
+     answers such a path with the same `400`, so these refusals never count
+     as backend failures against the shared breaker. `tee-router` MUST set
+     `cache_salt` on every chat completions request to
+     `HMAC-SHA256(boot_secret, info || key_fingerprint || scope || lower(model))`,
+     using length-prefixed fields. `boot_secret` is 32 random bytes held only
+     in RAM for the life of the process. `scope` is `X-Malibu-Cache-Scope`, 1
+     to 128 characters of `[A-Za-z0-9_-]`. A missing, repeated or invalid
+     scope MUST get a fresh random salt, so it never shares a cache. The
+     gateway MUST send a scope only for a route with `ehbp_enclave_cache:
+     true`. The scope is an opaque HMAC of the account and the sending
+     sending API key that rotates every UTC day, so two
+     credentials never share a cache and the scope is not a lasting
+     pseudonym. The gateway MUST NOT forward a buyer-sent
+     `X-Malibu-Cache-Scope`.
+  5. `tee-router` MUST report cached prompt tokens (OpenAI
+     `prompt_tokens_details.cached_tokens`, Responses
+     `input_tokens_details.cached_tokens`, Anthropic `cache_read_input_tokens`)
+     in the trailer `X-Malibu-Usage-Cached-Prompt-Tokens`. For Anthropic usage,
+     the prompt token count is `input_tokens + cache_read_input_tokens +
+     cache_creation_input_tokens`. The gateway MUST bound the cached count by
+     the prompt count and pass it as `cached_prompt_tokens` on the routed
+     billing close only when the admit priced a cache hit; the journal records
+     the same count as the close.

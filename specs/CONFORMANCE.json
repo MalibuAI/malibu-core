@@ -15667,7 +15667,8 @@
         "gateway/internal/router/trust_tier_test.go:TestMalibuTrustRefusesRelayBlindEnvelope",
         "gateway/internal/router/trust_tier_test.go:TestMalibuTrustTEEWithSortPrivacyResolvesBaseModel",
         "gateway/internal/router/trust_tier_test.go:TestTrustEquivalentTargets",
-        "gateway/internal/router/trust_tier_test.go:TestMalibuTrustZDRRefusesNonEquivalentFlaggedLeg"
+        "gateway/internal/router/trust_tier_test.go:TestMalibuTrustZDRRefusesNonEquivalentFlaggedLeg",
+        "gateway/internal/router/trust_tier_test.go:TestMalibuTrustZDRUnflaggedTEEHostLegNeedsSameUpstream"
       ],
       "journeys": [],
       "evidence": [],
@@ -17377,6 +17378,46 @@
         "owner": "@Augustas11",
         "issue": "https://github.com/Augustas11/macprovider/issues/2696",
         "rationale": "relayblind defines the three tiers and maps the unchanged SPEC-049 wire labels onto them; tier names are not yet surfaced on any buyer API, so it stays pending until a buyer-facing consumer ships."
+      }
+    },
+    {
+      "requirement_id": "SPEC-054-R009",
+      "spec_id": "SPEC-054",
+      "state": "pending",
+      "implementation": [
+        "gateway/cmd/tee-router/main.go:prepareUpstreamPayload",
+        "gateway/cmd/tee-router/enclave_cache.go:enclaveCacheSalt",
+        "gateway/cmd/tee-router/enclave_cache.go:parseEnclaveCacheMode",
+        "gateway/internal/router/ehbp.go:forwardEHBPToTEE",
+        "gateway/internal/router/ehbp.go:ehbpCacheScope",
+        "gateway/internal/router/ehbp.go:ehbpErrorWriter",
+        "gateway/internal/router/ehbp.go:extractEHBPUsage",
+        "gateway/internal/router/ehbp.go:teeRouterErrorCode",
+        "gateway/internal/router/ehbp.go:ehbpCacheScopeFor",
+        "gateway/cmd/tee-router/main.go:firstHostedTool",
+        "gateway/internal/router/ehbp_anthropic_errors.go:finish"
+      ],
+      "tests": [
+        "gateway/cmd/tee-router/main_test.go:TestPrepareUpstreamPayloadRefusesStatefulRequests",
+        "gateway/cmd/tee-router/main_test.go:TestPrepareUpstreamPayloadCacheSalt",
+        "gateway/cmd/tee-router/main_test.go:TestEnclaveCacheSalt",
+        "gateway/cmd/tee-router/main_test.go:TestExtractUsageCachedPromptTokens",
+        "gateway/internal/router/ehbp_test.go:TestEHBPMessagesEarlyErrorsAreAnthropicShaped",
+        "gateway/internal/router/ehbp_test.go:TestEHBPCacheScopeIsOpaqueAndStable",
+        "gateway/internal/router/ehbp_test.go:TestTEERouterErrorCode",
+        "gateway/cmd/tee-router/main_test.go:TestEnclaveCacheServesOnlyChatCompletions",
+        "gateway/internal/router/ehbp_test.go:TestEHBPCacheScopeOnlyForOptedInRoute",
+        "gateway/cmd/tee-router/main_test.go:TestPrepareUpstreamPayloadRefusesHostedTools",
+        "gateway/internal/router/ehbp_test.go:TestEHBPAnthropicErrorWriterRewritesOpenAIErrors",
+        "gateway/internal/router/ehbp_test.go:TestGatewayEHBPCoordinatorAndTEERoutes"
+      ],
+      "journeys": [],
+      "evidence": [],
+      "gap": {
+        "verdict": "DECISION_REQUIRED",
+        "owner": "@Augustas11",
+        "issue": "https://github.com/Augustas11/macprovider/issues/2696",
+        "rationale": "Implemented and unit-tested in tee-router and the gateway EHBP path; stays pending until the vllm-salt enclave cache runs on a deployed CVM with a loopback engine and cached-token billing is checked end to end on that route."
       }
     },
     {

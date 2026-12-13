@@ -355,8 +355,9 @@ in `deposit_rails` and a `stripe_card` descriptor (`enabled`, `currency`,
     conservation (`remainingCryptoEligibleTx`) caps commissionable spend (and
     routed supplier payouts) at `cryptoPaid - max(priorNonPromoPrepaidSpend,
     alreadyCommissioned + alreadySupplierEligible)` where `priorNonPromoPrepaidSpend`
-    sums non-promo spend across fleet (`prepaid_balances.spent_credits`), routed,
-    and media (`gross_credits - promo_credits`) plus active non-promo holds.
+    sums settled non-promo spend across fleet (`prepaid_balances.spent_credits`),
+    routed, and media (`gross_credits - promo_credits`), while admit-time
+    `unspentCryptoHeadroomTx` additionally includes active non-promo holds.
     `charge.refunded` and
     `charge.dispute.created` deduct at most `RawUSDCAvailable()` from
     `paid_credits` so `BalanceConservation` (`spent + held <= paid_credits`) is

@@ -767,4 +767,29 @@ func TestRoutedBillingServiceOldStripeThenFreshCryptoAndCrossNamespaceSelfDealin
 	if clsAnon.SellerEarnedCredits != 0 {
 		t.Fatalf("expected 0 seller payout when both seller_account_id and seller_payout_address are omitted, got %d", clsAnon.SellerEarnedCredits)
 	}
+
+	// H4 account_wallet_links branch: buyer paid from a different deposit wallet,
+	// linked a second EVM wallet via SyncAccountWallet, and used that linked wallet as SellerPayoutAddress.
+	linkedWallet := "0xA11CE00000000000000000000000000000007777"
+	if err := store.SyncAccountWallet(ctx, "acct-old-stripe", "evm", linkedWallet, now); err != nil {
+		t.Fatalf("SyncAccountWallet: %v", err)
+	}
+	recLinked := doReq(t, svc, "svc-token-test", "admit", admitRequest{
+		AccountID: "acct-old-stripe", RequestID: "req-self-linked-wallet", Model: "qwen/qwen-4-35b-a3b-uncensored",
+		Funding: "prepaid", MaxPromptTokensBound: 1_000_000, MaxOutputTokensBound: 1_000_000,
+	})
+	var admLinked admitResponse
+	_ = json.Unmarshal(recLinked.Body.Bytes(), &admLinked)
+	recLinkedClose := doReq(t, svc, "svc-token-test", "close", closeRequest{
+		HoldID: admLinked.HoldID, PromptTokens: 1_000_000, CompletionTokens: 1_000_000,
+		SettleReason: "completed", SupplierOfferID: "off_linked_self",
+		SellerAccountID:     "acct-unrelated-seller-id",
+		SellerPayoutAddress: strings.ToLower(linkedWallet),
+		SellerEarnedCredits: 2_500,
+	})
+	var clsLinked closeResponse
+	_ = json.Unmarshal(recLinkedClose.Body.Bytes(), &clsLinked)
+	if clsLinked.SellerEarnedCredits != 0 {
+		t.Fatalf("expected 0 seller payout when SellerPayoutAddress matches account_wallet_links.wallet_key, got %d", clsLinked.SellerEarnedCredits)
+	}
 }

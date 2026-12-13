@@ -1259,6 +1259,8 @@ func isSelfDealingSupplierTx(ctx context.Context, conn *sql.Conn, buyerAccountID
 SELECT EXISTS(
     SELECT 1 FROM account_wallet_links WHERE account_id = ?1 AND lower(wallet_key) = ?2
     UNION ALL
+    SELECT 1 FROM account_payout_wallets WHERE account_id = ?1 AND lower(wallet_address) = ?2
+    UNION ALL
     SELECT 1 FROM prepaid_payments WHERE account_id = ?1 AND lower(payer) = ?2
     UNION ALL
     SELECT 1 FROM prepaid_deposit_intents WHERE account_id = ?1 AND lower(sender_address) = ?2

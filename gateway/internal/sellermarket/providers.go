@@ -571,11 +571,92 @@ func newIsolatedSellerHTTPClient(opts TransportOptions, allowTestLoopback bool) 
 		tr.Proxy = http.ProxyURL(proxyURL)
 	}
 
+	var rt http.RoundTripper = tr
+	if !allowTestLoopback {
+		rt = &allowlistedSellerTransport{base: tr}
+	}
+
 	return &http.Client{
-		Transport: tr,
+		Transport: rt,
 		Timeout:   clientTimeout,
 		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
 	}, nil
+}
+
+type allowlistedSellerTransport struct {
+	base *http.Transport
+}
+
+func (t *allowlistedSellerTransport) CloseIdleConnections() {
+	if t != nil && t.base != nil {
+		t.base.CloseIdleConnections()
+	}
+}
+
+func (t *allowlistedSellerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req == nil || req.URL == nil {
+		return nil, fmt.Errorf("%w: missing request URL", ErrSSRFBlocked)
+	}
+	if err := validateAllowlistedEndpointURL(req.URL); err != nil {
+		return nil, err
+	}
+	return t.base.RoundTrip(req)
+}
+
+// validateAllowlistedEndpointURL enforces HTTPS, non-private/non-literal host, no userinfo/non-443 port,
+// and membership in a live-routable CuratedProviders() endpoint prefix before any proxy or socket dial.
+func validateAllowlistedEndpointURL(u *url.URL) error {
+	if u == nil || !strings.EqualFold(u.Scheme, "https") {
+		return fmt.Errorf("%w: scheme must be https", ErrSSRFBlocked)
+	}
+	if u.User != nil {
+		return fmt.Errorf("%w: userinfo not permitted", ErrSSRFBlocked)
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "" {
+		return fmt.Errorf("%w: missing host", ErrSSRFBlocked)
+	}
+	if port := u.Port(); port != "" && port != "443" {
+		return fmt.Errorf("%w: non-443 port blocked", ErrSSRFBlocked)
+	}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		if IsPrivateOrBlockedIP(ip) {
+			return fmt.Errorf("%w: ip literal %s blocked", ErrSSRFBlocked, host)
+		}
+		return fmt.Errorf("%w: raw ip literals are not allowlisted", ErrSSRFBlocked)
+	}
+	if host == "localhost" || strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") {
+		return fmt.Errorf("%w: local host blocked", ErrSSRFBlocked)
+	}
+	reqPath := strings.TrimSuffix(u.Path, "/")
+	for _, spec := range CuratedProviders() {
+		if !spec.LiveRoutingSupported {
+			continue
+		}
+		if spec.hostPattern != nil {
+			if spec.hostPattern.MatchString(host) {
+				if spec.ID == "aws_bedrock_mantle" {
+					region := strings.TrimSuffix(strings.TrimPrefix(host, "bedrock-mantle."), ".api.aws")
+					if !slices.Contains(spec.AllowedRegions, region) {
+						continue
+					}
+				}
+				if reqPath == "/v1" || strings.HasPrefix(reqPath, "/v1/") {
+					return nil
+				}
+			}
+			continue
+		}
+		expected, err := url.Parse(spec.BaseURL)
+		if err != nil {
+			continue
+		}
+		expPath := strings.TrimSuffix(expected.Path, "/")
+		if strings.EqualFold(host, expected.Hostname()) && (reqPath == expPath || (expPath != "" && strings.HasPrefix(reqPath, expPath+"/"))) {
+			return nil
+		}
+	}
+	return fmt.Errorf("%w: destination host %q/path not on seller egress allowlist", ErrSSRFBlocked, host)
 }

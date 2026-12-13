@@ -378,3 +378,35 @@ func TestResolvePublicDialIPsBlocksPrivateTargets(t *testing.T) {
 		t.Fatalf("expected NAT64 public IPv4 target allowed, got ips=%v port=%q err=%v", ips, port, err)
 	}
 }
+
+func TestIsolatedSellerHTTPClientEnforcesAllowlistEvenWithProxy(t *testing.T) {
+	proxyHits := 0
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyHits++
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer proxySrv.Close()
+
+	client, err := NewIsolatedSellerHTTPClient(TransportOptions{
+		ProxyURL: proxySrv.URL,
+		Timeout:  2 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewIsolatedSellerHTTPClient: %v", err)
+	}
+	for _, blocked := range []string{
+		"http://169.254.169.254/latest/meta-data",
+		"https://127.0.0.1/v1/chat/completions",
+		"https://evil.example.com/v1/chat/completions",
+		"https://bedrock-mantle.sa-east-1.api.aws/v1/chat/completions",
+		"https://api.openai.com/",
+		"https://api.anthropic.com/v1/messages",
+	} {
+		if _, err := client.Get(blocked); !errors.Is(err, ErrSSRFBlocked) {
+			t.Errorf("expected ErrSSRFBlocked for proxied target %q, got %v", blocked, err)
+		}
+	}
+	if proxyHits != 0 {
+		t.Fatalf("expected 0 requests reaching proxy for non-allowlisted URLs, got %d", proxyHits)
+	}
+}

@@ -1,12 +1,15 @@
 {
   "name": "@malibu-ai/sdk",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Drop-in RFC 9458 EHBP encrypted inference SDK for Malibu AI (Intel TDX attested)",
   "license": "MIT",
   "type": "module",
   "main": "./dist/cjs/index.js",
   "module": "./dist/esm/index.js",
   "types": "./dist/esm/index.d.ts",
+  "bin": {
+    "malibu": "./dist/esm/bin.js"
+  },
   "exports": {
     ".": {
       "import": {
@@ -28,7 +31,7 @@
   },
   "scripts": {
     "clean": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\"",
-    "build:esm": "tsc -p tsconfig.json",
+    "build:esm": "tsc -p tsconfig.json && node -e \"require('node:fs').chmodSync('dist/esm/bin.js', 0o755)\"",
     "build:cjs": "tsc -p tsconfig.cjs.json && node -e \"require('node:fs').writeFileSync('dist/cjs/package.json', JSON.stringify({ type: 'commonjs' }, null, 2) + '\\n')\"",
     "build": "npm run clean && npm run build:esm && npm run build:cjs",
     "test": "npm run build && tsc -p tsconfig.test.json && node --test dist/test/test/*.test.js",

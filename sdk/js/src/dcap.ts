@@ -96,6 +96,7 @@ export interface VerifiedDCAPQuote {
   readonly reportData: Uint8Array;
   readonly measurements: TDXMeasurements;
   readonly rootSha256: string;
+  readonly nonDebugPolicyVerified: boolean;
 }
 
 function fail(msg: string): never {
@@ -558,8 +559,10 @@ export async function verifyDCAPQuote(
     fail("TDX policy violation: non-zero MRSIGNERSEAM");
   }
   const tdAttrs = body.subarray(TD_ATTR_OFFSET, TD_ATTR_OFFSET + 8);
-  if ((tdAttrs[0]! & 0x01) !== 0) fail("TDX policy violation: TD is in debug mode");
-  if ((tdAttrs[3]! & 0x20) !== 0) fail("TDX policy violation: TD is migratable");
+  const nonDebug = (tdAttrs[0]! & 0x01) === 0;
+  if (!nonDebug) fail("TDX policy violation: TD is in debug mode");
+  const nonMigratable = (tdAttrs[3]! & 0x20) === 0;
+  if (!nonMigratable) fail("TDX policy violation: TD is migratable");
   for (let i = 0; i < 8; i++) {
     if ((tdAttrs[i]! & ~ALLOWED_TD_ATTRIBUTES_MASK[i]!) !== 0) {
       fail(`TDX policy violation: disallowed TDATTRIBUTES bit set at byte ${i}`);
@@ -586,5 +589,6 @@ export async function verifyDCAPQuote(
     reportData: body.slice(REPORT_DATA_OFFSET, REPORT_DATA_OFFSET + REPORT_DATA_SIZE),
     measurements,
     rootSha256,
+    nonDebugPolicyVerified: nonDebug && nonMigratable,
   };
 }

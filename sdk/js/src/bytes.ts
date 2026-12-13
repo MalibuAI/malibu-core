@@ -120,6 +120,15 @@ export function readUint32LE(data: Uint8Array, offset: number): number {
   );
 }
 
+export function uint32LE(v: number): Uint8Array {
+  const b = new Uint8Array(4);
+  b[0] = v & 0xff;
+  b[1] = (v >>> 8) & 0xff;
+  b[2] = (v >>> 16) & 0xff;
+  b[3] = (v >>> 24) & 0xff;
+  return b;
+}
+
 export function zeroize(bytes: Uint8Array | null | undefined): void {
   if (bytes) {
     bytes.fill(0);
@@ -128,6 +137,11 @@ export function zeroize(bytes: Uint8Array | null | undefined): void {
 
 export async function sha256(data: Uint8Array): Promise<Uint8Array> {
   const buf = await globalThis.crypto.subtle.digest("SHA-256", toArrayBuffer(data));
+  return new Uint8Array(buf);
+}
+
+export async function sha384(data: Uint8Array): Promise<Uint8Array> {
+  const buf = await globalThis.crypto.subtle.digest("SHA-384", toArrayBuffer(data));
   return new Uint8Array(buf);
 }
 

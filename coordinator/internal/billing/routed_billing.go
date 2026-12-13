@@ -11,6 +11,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/augstar/macprovider-coordinator/internal/eip55"
 )
 
 const routedBillingSchema = `
@@ -867,7 +869,12 @@ INSERT INTO routed_billing_charges (
 		}
 		supplierOfferID := strings.TrimSpace(in.SupplierOfferID)
 		sellerAccountID := strings.TrimSpace(in.SellerAccountID)
-		sellerPayoutAddr := strings.TrimSpace(in.SellerPayoutAddress)
+		sellerPayoutAddr := ""
+		if rawAddr := strings.TrimSpace(in.SellerPayoutAddress); rawAddr != "" {
+			if canonicalAddr, eipErr := eip55.ParseAndCanonicalize(rawAddr); eipErr == nil && !strings.EqualFold(canonicalAddr, zeroEVMAddress) {
+				sellerPayoutAddr = canonicalAddr
+			}
+		}
 		sellerEarnedCredits := in.SellerEarnedCredits
 		if sellerEarnedCredits < 0 {
 			sellerEarnedCredits = 0
@@ -903,8 +910,8 @@ INSERT INTO routed_billing_charges (
 			}
 		}
 		if supplierOfferID != "" && sellerEarnedCredits > 0 {
-			if sellerAccountID == "" && sellerPayoutAddr == "" {
-				// Fail closed: require non-empty seller identity so H4 self-dealing cannot be bypassed.
+			if sellerAccountID == "" || sellerPayoutAddr == "" {
+				// Fail closed: require both seller account ID and non-zero canonical EVM payout address.
 				sellerEarnedCredits = 0
 			} else {
 				selfDealing, sdErr := isSelfDealingSupplierTx(ctx, conn, hold.AccountID, sellerAccountID, sellerPayoutAddr)
@@ -1240,29 +1247,79 @@ SELECT EXISTS(SELECT 1 FROM prepaid_stripe_payments WHERE account_id = ?)`, acco
 	return max(min(remaining, attribCap)-bal.HeldCredits, 0), true, nil
 }
 
-// isSelfDealingSupplierTx prevents cross-namespace buyer/seller self-dealing by
-// matching buyerAccountID against sellerAccountID and checking buyer linked/deposit
-// wallet addresses against sellerPayoutAddress.
+// isSelfDealingSupplierTx prevents cross-namespace buyer/seller self-dealing across
+// matching accounts, shared GitHub identities, shared wallets (including provider
+// payout wallets and deposit intents), and accounts owning sellerPayoutAddress.
 func isSelfDealingSupplierTx(ctx context.Context, conn *sql.Conn, buyerAccountID, sellerAccountID, sellerPayoutAddress string) (bool, error) {
-	if sellerAccountID != "" && strings.EqualFold(strings.TrimSpace(buyerAccountID), strings.TrimSpace(sellerAccountID)) {
+	buyer := strings.TrimSpace(buyerAccountID)
+	seller := strings.TrimSpace(sellerAccountID)
+	addr := strings.ToLower(strings.TrimSpace(sellerPayoutAddress))
+	if seller == "" || addr == "" {
 		return true, nil
 	}
-	addr := strings.ToLower(strings.TrimSpace(sellerPayoutAddress))
-	if addr == "" {
-		return false, nil
+	if strings.EqualFold(buyer, seller) {
+		return true, nil
 	}
-	var matched int
+	if reason, err := checkSelfReferralTx(ctx, conn, seller, buyer); err != nil {
+		return false, err
+	} else if reason != "" {
+		return true, nil
+	}
+	buyerWallets, err := accountWalletsTx(ctx, conn, buyer)
+	if err != nil {
+		return false, err
+	}
+	if buyerWallets[addr] {
+		return true, nil
+	}
+	var directOrAddrMatch int
 	if err := conn.QueryRowContext(ctx, `
 SELECT EXISTS(
-    SELECT 1 FROM account_wallet_links WHERE account_id = ?1 AND lower(wallet_key) = ?2
-    UNION ALL
-    SELECT 1 FROM account_payout_wallets WHERE account_id = ?1 AND lower(wallet_address) = ?2
-    UNION ALL
-    SELECT 1 FROM prepaid_payments WHERE account_id = ?1 AND lower(payer) = ?2
+    SELECT 1 FROM account_wallet_links WHERE account_id = ?1 AND lower(wallet_address) = ?2
     UNION ALL
     SELECT 1 FROM prepaid_deposit_intents WHERE account_id = ?1 AND lower(sender_address) = ?2
-)`, strings.TrimSpace(buyerAccountID), addr).Scan(&matched); err != nil {
+)`, buyer, addr).Scan(&directOrAddrMatch); err != nil {
 		return false, fmt.Errorf("billing: check supplier self-dealing wallet: %w", err)
 	}
-	return matched == 1, nil
+	if directOrAddrMatch == 1 {
+		return true, nil
+	}
+	rows, err := conn.QueryContext(ctx, `
+SELECT DISTINCT account_id FROM account_wallet_links WHERE lower(wallet_key) = ?1 OR lower(wallet_address) = ?1
+UNION
+SELECT DISTINCT account_id FROM account_payout_wallets WHERE lower(wallet_address) = ?1
+UNION
+SELECT DISTINCT account_id FROM prepaid_payments WHERE lower(payer) = ?1
+UNION
+SELECT DISTINCT account_id FROM prepaid_deposit_intents WHERE lower(sender_address) = ?1`, addr)
+	if err != nil {
+		return false, fmt.Errorf("billing: lookup seller address owners: %w", err)
+	}
+	var owners []string
+	for rows.Next() {
+		var acct string
+		if err := rows.Scan(&acct); err != nil {
+			_ = rows.Close()
+			return false, err
+		}
+		if strings.TrimSpace(acct) != "" {
+			owners = append(owners, acct)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return false, err
+	}
+	_ = rows.Close()
+	for _, owner := range owners {
+		if strings.EqualFold(owner, buyer) {
+			return true, nil
+		}
+		if reason, err := checkSelfReferralTx(ctx, conn, owner, buyer); err != nil {
+			return false, err
+		} else if reason != "" {
+			return true, nil
+		}
+	}
+	return false, nil
 }

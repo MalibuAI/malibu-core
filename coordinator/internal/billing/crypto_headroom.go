@@ -20,17 +20,10 @@ func (s *Store) ensureCryptoHeadroomTables(ctx context.Context) error {
 	return nil
 }
 
-// cryptoHeadroomSnapshotTx returns Stripe status, full non-promo prepaid balance,
-// cumulative non-Stripe crypto deposits, and cumulative credited supplier/affiliate spend.
-func cryptoHeadroomSnapshotTx(ctx context.Context, conn *sql.Conn, accountID string) (hasStripe bool, bal PrepaidBalance, cryptoPaid, alreadyAttribs int64, err error) {
-	hasStripe, bal, cryptoPaid, alreadyAttribs, err = cryptoHeadroomQueryTx(ctx, conn, accountID)
-	return hasStripe, bal, cryptoPaid, alreadyAttribs, err
-}
-
 // ensureCryptoHeadroomRowTx loads the account's persisted unspent crypto pool
 // (creating and lazily seeding it from pre-migration balances on first access).
 func ensureCryptoHeadroomRowTx(ctx context.Context, conn *sql.Conn, accountID string, excludedNewCryptoCredits, currentChargeAlreadyInSpent int64) (remaining int64, cryptoPaid int64, hasStripe bool, alreadyAttribs int64, bal PrepaidBalance, err error) {
-	hasStripe, bal, cryptoPaid, alreadyAttribs, err = cryptoHeadroomSnapshotTx(ctx, conn, accountID)
+	hasStripe, bal, cryptoPaid, alreadyAttribs, err = cryptoHeadroomQueryTx(ctx, conn, accountID)
 	if err != nil {
 		return 0, 0, false, 0, PrepaidBalance{}, err
 	}
@@ -81,7 +74,7 @@ func debitCryptoHeadroomTx(ctx context.Context, conn *sql.Conn, accountID string
 	if usdcSpend <= 0 {
 		return 0, nil
 	}
-	remaining, cryptoPaid, hasStripe, alreadyAttribs, _, err := ensureCryptoHeadroomRowTx(ctx, conn, accountID, 0, usdcSpend)
+	remaining, cryptoPaid, _, alreadyAttribs, _, err := ensureCryptoHeadroomRowTx(ctx, conn, accountID, 0, usdcSpend)
 	if err != nil {
 		return 0, err
 	}
@@ -93,9 +86,6 @@ UPDATE prepaid_crypto_headroom
  WHERE account_id = ?`, consumed, accountID); err != nil {
 			return 0, fmt.Errorf("billing: debit crypto headroom: %w", err)
 		}
-	}
-	if !hasStripe {
-		return usdcSpend, nil
 	}
 	attribRemaining := max(cryptoPaid-alreadyAttribs, 0)
 	return min(consumed, attribRemaining), nil

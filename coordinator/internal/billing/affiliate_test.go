@@ -260,7 +260,7 @@ func TestAffiliate_SelfReferralBlockedAndVoided(t *testing.T) {
 		t.Fatalf("clean attribute: %v", err)
 	}
 	if err := store.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		return store.accrueAffiliateCommissionTx(ctx, conn, "acct_b1", "routed", "routed:1:req1", "m", "m", 10_000_000, 10_000_000, 0, now)
+		return store.accrueAffiliateCommissionEligibleTx(ctx, conn, "acct_b1", "routed", "routed:1:req1", "m", "m", 10_000_000, 10_000_000, 0, now)
 	}); err != nil {
 		t.Fatalf("accrue: %v", err)
 	}

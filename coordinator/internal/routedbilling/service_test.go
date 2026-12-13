@@ -237,7 +237,7 @@ func TestRoutedBillingServicePromoBoundAndSellerAttributionClamp(t *testing.T) {
 	if admPromo.PromoBoundCredits <= 0 || admPromo.PromoBoundCredits != admPromo.BoundCredits {
 		t.Fatalf("expected full promo_bound_credits (%d) for promo account, got %+v", admPromo.BoundCredits, admPromo)
 	}
-	clsPromo := mustClose(t, svc, admPromo.HoldID, 500, 500, "off_promo", "acct-seller-promo", "", 100)
+	clsPromo := mustClose(t, svc, admPromo.HoldID, 500, 500, "off_promo", "acct-seller-promo", "0x2222222222222222222222222222222222222222", 100)
 	if clsPromo.USDCChargeCredits != 0 || clsPromo.SellerEarnedCredits != 0 {
 		t.Fatalf("promo charge must not credit seller USDC: got usdc=%d seller=%d", clsPromo.USDCChargeCredits, clsPromo.SellerEarnedCredits)
 	}
@@ -247,7 +247,7 @@ func TestRoutedBillingServicePromoBoundAndSellerAttributionClamp(t *testing.T) {
 	if admPaid.PromoBoundCredits != 0 {
 		t.Fatalf("expected promo_bound_credits == 0 for pure USDC account, got %d", admPaid.PromoBoundCredits)
 	}
-	clsPaid := mustClose(t, svc, admPaid.HoldID, 1000, 1000, "off_paid", "acct-seller-paid", "", 999_999)
+	clsPaid := mustClose(t, svc, admPaid.HoldID, 1000, 1000, "off_paid", "acct-seller-paid", "0x2222222222222222222222222222222222222222", 999_999)
 	wantMaxSeller := (clsPaid.USDCChargeCredits * 9500) / 10_000
 	if clsPaid.USDCChargeCredits <= 0 || clsPaid.SellerEarnedCredits != wantMaxSeller {
 		t.Fatalf("expected seller_earned_credits clamped to 95%% of usdc_charge_credits (%d), got %d", wantMaxSeller, clsPaid.SellerEarnedCredits)
@@ -271,7 +271,7 @@ func TestRoutedBillingServiceStripeFundedExcludesSellerPayout(t *testing.T) {
 	if !adm.StripeFunded {
 		t.Fatalf("expected StripeFunded=true for Stripe-deposited account, got %+v", adm)
 	}
-	cls := mustClose(t, svc, adm.HoldID, 1000, 1000, "off_stripe", "acct-seller-stripe", "", 2500)
+	cls := mustClose(t, svc, adm.HoldID, 1000, 1000, "off_stripe", "acct-seller-stripe", "0x2222222222222222222222222222222222222222", 2500)
 	if cls.GrossCredits <= 0 {
 		t.Fatalf("expected positive gross_credits for buyer charge, got %+v", cls)
 	}
@@ -301,7 +301,7 @@ func TestRoutedBillingServiceStripeAfterCryptoSellerSpendBlocksAffiliateLaunderi
 	mustCreditCrypto(t, store, "acct-mixed", "0xmixedcrypto", "mixed", 3_000, now)
 	// Hold/close consumes the full 3_000 crypto credits on a seller offer (suppressing affiliate commission).
 	adm1 := mustAdmit(t, svc, "acct-mixed", "req-mixed-seller-1", 1000, 1000)
-	_ = mustClose(t, svc, adm1.HoldID, 1000, 1000, "off_mixed", "acct-seller-mixed", "", 2700)
+	_ = mustClose(t, svc, adm1.HoldID, 1000, 1000, "off_mixed", "acct-seller-mixed", "0x2222222222222222222222222222222222222222", 2700)
 
 	// 3. Now buyer deposits reversible Stripe funds and spends on a non-seller routed model.
 	mustCreditStripe(t, store, "acct-mixed", "cus_mixed_1", "mixed_stripe_1", 50_000, now)
@@ -333,7 +333,7 @@ func TestRoutedBillingServiceNonReferredCryptoNonSellerSpendExhaustsStripeSeller
 	// Buyer then deposits via Stripe and hits a seller offer: crypto headroom is 0, so seller payout must be 0.
 	mustCreditStripe(t, store, "acct-nonref", "cus_nonref_1", "nonref_stripe_1", 50_000, now)
 	adm2 := mustAdmit(t, svc, "acct-nonref", "req-nonref-2", 1000, 1000)
-	cls2 := mustClose(t, svc, adm2.HoldID, 1000, 1000, "off_nonref", "acct-seller-nonref", "", 2500)
+	cls2 := mustClose(t, svc, adm2.HoldID, 1000, 1000, "off_nonref", "acct-seller-nonref", "0x2222222222222222222222222222222222222222", 2500)
 	if cls2.USDCChargeCredits != cls2.GrossCredits || cls2.SellerEarnedCredits != 0 {
 		t.Fatalf("expected buyer Stripe USDC (%d) with 0 seller payout when crypto was exhausted before Stripe deposit, got usdc=%d seller=%d",
 			cls2.GrossCredits, cls2.USDCChargeCredits, cls2.SellerEarnedCredits)
@@ -368,7 +368,7 @@ func TestRoutedBillingServicePromoSplitPersistsHoldAndDoesNotConsumeCryptoHeadro
 	if err != nil || !found || persisted.StripeFunded || persisted.PromoBoundCredits != adm.PromoBoundCredits {
 		t.Fatalf("LookupRoutedHold parity mismatch: found=%v err=%v got=%+v", found, err, persisted)
 	}
-	cls := mustClose(t, svc, adm.HoldID, 1_000_000, 1_000_000, "off_split_1", "acct-seller-split-1", "", 1_000_000)
+	cls := mustClose(t, svc, adm.HoldID, 1_000_000, 1_000_000, "off_split_1", "acct-seller-split-1", "0x2222222222222222222222222222222222222222", 1_000_000)
 	wantUSDC := cls.GrossCredits - adm.PromoBoundCredits
 	if cls.USDCChargeCredits != wantUSDC || cls.SellerEarnedCredits != 1_000_000 {
 		t.Fatalf("expected non-promo USDC=%d and seller=1_000_000, got usdc=%d seller=%d", wantUSDC, cls.USDCChargeCredits, cls.SellerEarnedCredits)
@@ -376,7 +376,7 @@ func TestRoutedBillingServicePromoSplitPersistsHoldAndDoesNotConsumeCryptoHeadro
 
 	// Follow-up crypto-headroom check: promo portion did NOT consume crypto headroom.
 	adm2 := mustAdmit(t, svc, "acct-split", "req-split-2", 500_000, 500_000)
-	cls2 := mustClose(t, svc, adm2.HoldID, 500_000, 500_000, "off_split_2", "acct-seller-split-2", "", 100_000)
+	cls2 := mustClose(t, svc, adm2.HoldID, 500_000, 500_000, "off_split_2", "acct-seller-split-2", "0x2222222222222222222222222222222222222222", 100_000)
 	if cls2.SellerEarnedCredits != 100_000 {
 		t.Fatalf("promo portion must not consume crypto headroom for follow-up close, got seller=%d", cls2.SellerEarnedCredits)
 	}
@@ -455,11 +455,38 @@ func TestRoutedBillingServiceOldStripeThenFreshCryptoAndCrossNamespaceSelfDealin
 		t.Fatalf("expected cross-namespace wallet self-dealing seller payout=0, got %d", clsSelf.SellerEarnedCredits)
 	}
 
-	// H4 fail-closed: omitting both seller_account_id and seller_payout_address must also yield 0 seller payout.
+	// H4 fail-closed: partial omission (SellerAccountID only) or zero/invalid payout address must yield 0.
 	admAnon := mustAdmit(t, svc, "acct-old-stripe", "req-anon-seller", 1_000_000, 1_000_000)
-	clsAnon := mustClose(t, svc, admAnon.HoldID, 1_000_000, 1_000_000, "off_missing_identity", "", "", 2_500)
+	clsAnon := mustClose(t, svc, admAnon.HoldID, 1_000_000, 1_000_000, "off_missing_identity", "acct-partial-only", "", 2_500)
 	if clsAnon.SellerEarnedCredits != 0 {
-		t.Fatalf("expected 0 seller payout when both seller_account_id and seller_payout_address are omitted, got %d", clsAnon.SellerEarnedCredits)
+		t.Fatalf("expected 0 seller payout when seller_payout_address is omitted, got %d", clsAnon.SellerEarnedCredits)
+	}
+	admZero := mustAdmit(t, svc, "acct-old-stripe", "req-zero-seller-addr", 1_000_000, 1_000_000)
+	clsZero := mustClose(t, svc, admZero.HoldID, 1_000_000, 1_000_000, "off_zero_addr", "acct-zero-addr", "0x0000000000000000000000000000000000000000", 2_500)
+	if clsZero.SellerEarnedCredits != 0 {
+		t.Fatalf("expected 0 seller payout for zero EVM payout address, got %d", clsZero.SellerEarnedCredits)
+	}
+
+	// H4 shared GitHub identity: two distinct accounts sharing github_user_id with a fresh address must yield 0.
+	if _, err := store.GetAffiliateDashboard(ctx, "acct-old-stripe", 77701, 20, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.GetAffiliateDashboard(ctx, "acct-gh-sibling", 77701, 20, now); err != nil {
+		t.Fatal(err)
+	}
+	// Also test third-party owner account matching sellerPayoutAddr via shared GitHub ID:
+	if err := store.SyncAccountWallet(ctx, "acct-gh-sibling", "evm", "0x4444444444444444444444444444444444444444", now); err != nil {
+		t.Fatal(err)
+	}
+	admGH := mustAdmit(t, svc, "acct-old-stripe", "req-gh-self", 1_000_000, 1_000_000)
+	clsGH := mustClose(t, svc, admGH.HoldID, 1_000_000, 1_000_000, "off_gh_self", "acct-gh-sibling", "0x3333333333333333333333333333333333333333", 2_500)
+	if clsGH.SellerEarnedCredits != 0 {
+		t.Fatalf("expected 0 seller payout when buyer and seller share github_user_id, got %d", clsGH.SellerEarnedCredits)
+	}
+	admOwnerGH := mustAdmit(t, svc, "acct-old-stripe", "req-owner-gh-self", 1_000_000, 1_000_000)
+	clsOwnerGH := mustClose(t, svc, admOwnerGH.HoldID, 1_000_000, 1_000_000, "off_owner_gh", "acct-unrelated-id", "0x4444444444444444444444444444444444444444", 2_500)
+	if clsOwnerGH.SellerEarnedCredits != 0 {
+		t.Fatalf("expected 0 seller payout when payout address owner shares github_user_id with buyer, got %d", clsOwnerGH.SellerEarnedCredits)
 	}
 
 	// H4 account_wallet_links branch: buyer linked a second EVM wallet via SyncAccountWallet.

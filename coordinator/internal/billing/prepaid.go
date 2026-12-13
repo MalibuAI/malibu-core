@@ -672,11 +672,11 @@ UPDATE prepaid_holds SET status = 'charged', charged_credits = charged_credits +
 		}
 		alertEnqueued = enqueued
 		if usdcCharge > 0 {
-			var paidBefore, spentBefore int64
-			if err := conn.QueryRowContext(ctx, `SELECT paid_credits, spent_credits FROM prepaid_balances WHERE account_id = ?`, accountID).Scan(&paidBefore, &spentBefore); err != nil && !errors.Is(err, sql.ErrNoRows) {
-				return fmt.Errorf("prepaid: balance lookup: %w", err)
+			balBefore, bErr := prepaidBalance(ctx, conn, accountID)
+			if bErr != nil {
+				return fmt.Errorf("prepaid: balance lookup: %w", bErr)
 			}
-			paidBackedUSDC := min(usdcCharge, max(paidBefore-spentBefore, 0))
+			paidBackedUSDC := min(usdcCharge, max(balBefore.PaidCredits-balBefore.SpentCredits, 0))
 			if _, err := conn.ExecContext(ctx, `
 INSERT INTO prepaid_balances (account_id, paid_credits, spent_credits) VALUES (?, 0, ?)
 ON CONFLICT(account_id) DO UPDATE SET spent_credits = spent_credits + excluded.spent_credits`, accountID, usdcCharge); err != nil {

@@ -559,3 +559,54 @@ func TestAutoRechargeSingleFlightMonthlyCapAndCircuitBreaker(t *testing.T) {
 		t.Fatalf("expected 0 due while circuit open, got %+v err=%v", due5, err)
 	}
 }
+
+func TestDirectAndTronDepositsPreserveCryptoHeadroom(t *testing.T) {
+	store := newTestStripeBillingStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+
+	// 1. Direct Base USDC deposit: writes 'credited' row to prepaid_payments before crediting headroom.
+	intent, err := store.CreateDepositIntent(ctx, "acct_direct_ch", "0x9999999999999999999999999999999999999999", "wallet", "0x1212121212121212121212121212121212121212", 5_000, 100, now)
+	if err != nil {
+		t.Fatalf("CreateDepositIntent: %v", err)
+	}
+	if _, err := store.CreditDirectDeposit(ctx, "acct_direct_ch", intent.ID, "0x1212121212121212121212121212121212121212", "0x9999999999999999999999999999999999999999", "0xdirecttx1", 5_000, 101, now); err != nil {
+		t.Fatalf("CreditDirectDeposit: %v", err)
+	}
+
+	// 2. Tron TRC-20 deposit: also writes 'credited' row to prepaid_payments before crediting headroom.
+	addr, err := store.GetOrCreateTronDepositAddress(ctx, "acct_tron_ch", func(idx uint32) (string, string, error) {
+		return "TUEZSdKsoDHQMeZwihtdoBiN46zxhGWYdH", "41c8398e3900b695932631b319c30a0a629880f27c", nil
+	}, now)
+	if err != nil {
+		t.Fatalf("GetOrCreateTronDepositAddress: %v", err)
+	}
+	if _, err := store.CreditTronDeposit(ctx, "acct_tron_ch", "TSender111111111111111111111111111", addr.TronAddress, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 5_000, 68_000_200, now); err != nil {
+		t.Fatalf("CreditTronDeposit: %v", err)
+	}
+
+	// Verify both rails yield non-zero persisted headroom and non-zero CloseRoutedHold seller payout.
+	for i, acct := range []string{"acct_direct_ch", "acct_tron_ch"} {
+		var rem int64
+		if err := store.db.QueryRowContext(ctx, `SELECT remaining_credits FROM prepaid_crypto_headroom WHERE account_id = ?`, acct).Scan(&rem); err != nil || rem != 5_000 {
+			t.Fatalf("%s: expected remaining_credits=5000, got %d err=%v", acct, rem, err)
+		}
+		hold, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+			AccountID: acct, RequestID: fmt.Sprintf("req-rail-%d", i), Model: "qwen-4-35b-a3b-uncensored",
+			NormalizedModel: "qwen-4-35b-a3b-uncensored", Funding: RoutedFundingPrepaid,
+			MaxPromptTokens: 1000, MaxOutputTokens: 1000,
+			PromptRatePerMtok: 1_000_000, CompletionRateMtok: 2_000_000, GlobalMultiplierPPM: 1_000_000, Now: now.Add(time.Minute),
+		})
+		if err != nil {
+			t.Fatalf("%s AdmitRoutedHold: %v", acct, err)
+		}
+		cls, err := store.CloseRoutedHold(ctx, RoutedCloseInput{
+			HoldID: hold.HoldID, PromptTokens: 1000, CompletionTokens: 1000, SettleReason: "completed",
+			SupplierOfferID: fmt.Sprintf("off_rail_%d", i), SellerAccountID: "acct-seller-rail",
+			SellerPayoutAddress: "0x2222222222222222222222222222222222222222", SellerEarnedCredits: 2_500, Now: now.Add(2 * time.Minute),
+		})
+		if err != nil || cls.SellerEarnedCredits != 2_500 {
+			t.Fatalf("%s CloseRoutedHold: expected seller payout 2500, got %d err=%v", acct, cls.SellerEarnedCredits, err)
+		}
+	}
+}

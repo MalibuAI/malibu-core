@@ -235,7 +235,7 @@ func (s *Server) checkSignup(ctx context.Context, rail string, caps []storage.Is
 		return &signupRefusal{http.StatusInternalServerError, "server_error", "capacity_tier_load_failed", "Could not check capacity state", err}
 	}
 	if tier.Tier >= 1 {
-		return &signupRefusal{http.StatusServiceUnavailable, "service_unavailable", "capacity_signup_closed", "Signup is closed while capacity catches up. Existing keys continue to work.", storage.ErrQuotaExceeded}
+		return capacityClosedRefusal()
 	}
 	window := now.Add(-24 * time.Hour)
 	if len(caps) == 1 {
@@ -255,6 +255,10 @@ func (s *Server) checkSignup(ctx context.Context, rail string, caps []storage.Is
 	return nil
 }
 
+func capacityClosedRefusal() *signupRefusal {
+	return &signupRefusal{http.StatusServiceUnavailable, "service_unavailable", "capacity_signup_closed", "Signup is closed while capacity catches up. Existing keys continue to work.", storage.ErrQuotaExceeded}
+}
+
 // admitSignup is checkSignup on the shared per-IP bucket (keyless prepaid
 // accounts), writing the refusal.
 func (s *Server) admitSignup(w http.ResponseWriter, ctx context.Context, ip string, now time.Time) error {
@@ -270,6 +274,13 @@ type atomicSignupStore interface {
 	CreateSignupAccount(ctx context.Context, account storage.Account, identity storage.AccountIdentity, event storage.SignupEvent) error
 }
 
+// cappedSignupStore checks the capacity tier and the rail's caps, creates the
+// account and writes the cap rows in one transaction, so a refused or failed
+// signup spends no slot.
+type cappedSignupStore interface {
+	CreateSignupAccountCapped(ctx context.Context, windowStart time.Time, caps []storage.IssuanceCap, account storage.Account, identity storage.AccountIdentity, event storage.SignupEvent) error
+}
+
 // createSignupAccount creates a GitHub account against the GitHub rail's
 // global, per-IP and per-subnet caps. It writes nothing to w; the caller turns a refusal into a
 // redirect back to the console.
@@ -281,7 +292,18 @@ func (s *Server) createSignupAccount(ctx context.Context, r *http.Request, ident
 		{Surface: storage.SignupSurfaceGitHub, Key: signupIPKey(ip), Limit: q.GitHubSignupAccountsPerIPPerDay},
 		{Surface: storage.SignupSurfaceGitHubSubnet, Key: signupSubnetKey(ip), Limit: q.GitHubSignupAccountsPerSubnetPerDay},
 	}
-	if ref := s.checkSignup(ctx, signupRailGitHub, caps, now); ref != nil {
+	capped, isCapped := s.store.(cappedSignupStore)
+	if isCapped {
+		// Fail fast on a closed capacity tier; the store re-reads it inside
+		// the transaction.
+		tier, err := s.store.GetCapacityTier(ctx)
+		if err != nil {
+			return storage.Account{}, &signupRefusal{http.StatusInternalServerError, "server_error", "capacity_tier_load_failed", "Could not check capacity state", err}
+		}
+		if tier.Tier >= 1 {
+			return storage.Account{}, capacityClosedRefusal()
+		}
+	} else if ref := s.checkSignup(ctx, signupRailGitHub, caps, now); ref != nil {
 		return storage.Account{}, ref
 	}
 	accountID := mustID("acct")
@@ -294,6 +316,20 @@ func (s *Server) createSignupAccount(ctx context.Context, r *http.Request, ident
 	}
 	createFailed := func(code, msg string, err error) *signupRefusal {
 		return &signupRefusal{http.StatusInternalServerError, "server_error", code, msg, err}
+	}
+	if isCapped {
+		err := capped.CreateSignupAccountCapped(ctx, now.Add(-24*time.Hour), caps, account, acctIdentity, signupEvent)
+		switch {
+		case err == nil:
+			return account, nil
+		case errors.Is(err, storage.ErrQuotaExceeded):
+			return storage.Account{}, capacityClosedRefusal()
+		case errors.Is(err, storage.ErrRateLimit):
+			s.signupDenials.record(signupRailGitHub, now)
+			return storage.Account{}, &signupRefusal{http.StatusTooManyRequests, "rate_limit_exceeded", "signup_rate_limited", "Signup limit exceeded", err}
+		default:
+			return storage.Account{}, createFailed("account_create_failed", "Could not create account", err)
+		}
 	}
 	if atomicStore, ok := s.store.(atomicSignupStore); ok {
 		if err := atomicStore.CreateSignupAccount(ctx, account, acctIdentity, signupEvent); err != nil {

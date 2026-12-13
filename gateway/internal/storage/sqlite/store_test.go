@@ -2210,3 +2210,75 @@ func TestReserveSignupIssuanceAllOrNothing(t *testing.T) {
 		t.Fatalf("rows=%d want 3: a refusal must not write the global or per-IP row", n)
 	}
 }
+
+func TestCreateSignupAccountCappedSpendsNothingUnlessCreated(t *testing.T) {
+	ctx := context.Background()
+	store := newTestStore(t)
+	now := fixedTime()
+	window := now.Add(-24 * time.Hour)
+	caps := []storage.IssuanceCap{
+		{Surface: storage.SignupSurfaceGitHubGlobal, Key: "all", Limit: 10},
+		{Surface: storage.SignupSurfaceGitHub, Key: "1.2.3.4", Limit: 2},
+		{Surface: storage.SignupSurfaceGitHubSubnet, Key: "v4:1.2.3.0/24", Limit: 10},
+	}
+	rows := func() int {
+		t.Helper()
+		var n int
+		if err := store.db.QueryRow(`SELECT COUNT(*) FROM public_issuance_events`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	mk := func(acct, ghUser string) (storage.Account, storage.AccountIdentity, storage.SignupEvent) {
+		return storage.Account{AccountID: acct, Status: "active", QuotaClass: "default", ConcurrencyClass: "default", CreatedAt: now},
+			storage.AccountIdentity{AccountID: acct, Provider: "github", ProviderUserID: ghUser, CreatedAt: now},
+			storage.SignupEvent{EventID: "ev-" + acct, AccountID: acct, ClientIP: "1.2.3.4", Provider: "github", CreatedAt: now}
+	}
+
+	a, i, e := mk("acct_a", "100")
+	if err := store.CreateSignupAccountCapped(ctx, window, caps, a, i, e); err != nil {
+		t.Fatal(err)
+	}
+	if got := rows(); got != 3 {
+		t.Fatalf("rows=%d want 3 after one created account", got)
+	}
+
+	// A create that fails (the GitHub identity already exists) spends no slot.
+	b, i2, e2 := mk("acct_b", "100")
+	if err := store.CreateSignupAccountCapped(ctx, window, caps, b, i2, e2); err == nil {
+		t.Fatal("duplicate identity was accepted")
+	}
+	if got := rows(); got != 3 {
+		t.Fatalf("rows=%d want 3: a failed create must not write cap rows", got)
+	}
+	var accts int
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM accounts WHERE account_id = 'acct_b'`).Scan(&accts); err != nil || accts != 0 {
+		t.Fatalf("failed create left account acct_b: n=%d err=%v", accts, err)
+	}
+
+	// A closed capacity tier refuses and writes nothing.
+	if err := store.SetCapacityTier(ctx, storage.CapacityTier{Tier: 1, Signals: "test", UpdatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	c, i3, e3 := mk("acct_c", "300")
+	if err := store.CreateSignupAccountCapped(ctx, window, caps, c, i3, e3); !errors.Is(err, storage.ErrQuotaExceeded) {
+		t.Fatalf("err=%v want ErrQuotaExceeded", err)
+	}
+	if err := store.SetCapacityTier(ctx, storage.CapacityTier{Tier: 0, Signals: "", UpdatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+
+	// The per-IP cap (2) admits one more account, then refuses without writing.
+	d, i4, e4 := mk("acct_d", "400")
+	if err := store.CreateSignupAccountCapped(ctx, window, caps, d, i4, e4); err != nil {
+		t.Fatal(err)
+	}
+	f, i5, e5 := mk("acct_f", "500")
+	var capErr *storage.SignupCapError
+	if err := store.CreateSignupAccountCapped(ctx, window, caps, f, i5, e5); !errors.As(err, &capErr) || capErr.Surface != storage.SignupSurfaceGitHub {
+		t.Fatalf("err=%v want per-IP cap", err)
+	}
+	if got := rows(); got != 6 {
+		t.Fatalf("rows=%d want 6", got)
+	}
+}

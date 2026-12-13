@@ -35,8 +35,10 @@ type WalletAuthLoginRequest struct {
 	AccountID     string
 	ClientIP      string
 	SignupLimit   int
-	// SubnetKey/SubnetLimit and GlobalLimit add the wallet rail's per-subnet
-	// and network-wide caps; each applies only when its limit is > 0.
+	// SubnetKey/SubnetLimit and GlobalLimit are the wallet rail's per-subnet
+	// and network-wide caps. When any of SignupLimit, SubnetLimit or
+	// GlobalLimit is > 0, all three caps are enforced and a limit <= 0
+	// refuses every new wallet account (fail closed); set all three.
 	SubnetKey    string
 	SubnetLimit  int
 	GlobalLimit  int

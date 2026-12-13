@@ -9,6 +9,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/augstar/macprovider-gateway/internal/config"
 )
 
 func TestGatewayPlansCORSPreflightAndOriginHeaders(t *testing.T) {
@@ -123,7 +125,12 @@ func TestGatewayPlansSpoofOverwriteIdempotencyAndOversizedBody(t *testing.T) {
 	}
 
 	// Internal identity headers are stripped by isInternalMacProviderHeader.
-	for _, hdr := range []string{"X-MacProvider-Affiliate-Account-ID", "X-MacProvider-GitHub-User-ID"} {
+	for _, hdr := range []string{
+		"X-MacProvider-Affiliate-Account-ID",
+		"X-MacProvider-GitHub-User-ID",
+		"X-MacProvider-Prepaid-Account-ID",
+		"X-MacProvider-Prepaid-Resource-URL",
+	} {
 		if !isInternalMacProviderHeader(hdr) {
 			t.Fatalf("expected %s to be classified as internal header", hdr)
 		}
@@ -185,5 +192,76 @@ func TestGatewayPlansCatalogFiveMinuteCache(t *testing.T) {
 	}
 	if upstreamHits.Load() != 2 {
 		t.Fatalf("expected cache refresh (2 upstream hits), got %d", upstreamHits.Load())
+	}
+}
+
+func TestStripeCheckoutStripsSpoofedPrepaidHeadersAndInjectsGatewayResourceURL(t *testing.T) {
+	var (
+		mu          sync.Mutex
+		gotPath     string
+		gotAcct     string
+		gotResource string
+	)
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.Body != nil {
+			_, _ = io.Copy(io.Discard, r.Body)
+		}
+		if r.URL.Path != "/internal/prepaid/stripe/checkout" {
+			return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"application/json"}}, `{"keys":[]}`), nil
+		}
+		mu.Lock()
+		gotPath = r.URL.Path
+		gotAcct = r.Header.Get(prepaidAccountHeader)
+		gotResource = r.Header.Get(prepaidResourceHeader)
+		mu.Unlock()
+		return responseWithBody(http.StatusCreated, http.Header{"Content-Type": []string{"application/json"}}, `{"checkout_url":"https://checkout.stripe.com/c/pay/cs_test"}`), nil
+	})}
+
+	h, store, _, cfg := newRetryHarness(t, client, func(cfg *config.Config) {
+		cfg.Public.BaseURL = "https://staging.malibu.tech"
+	})
+	key := createAccountAndKey(t, store, cfg, "acct_real_stripe_buyer")
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/balance/stripe/checkout", strings.NewReader(`{"amount_usd":9}`))
+	req.Header.Set("Authorization", "Bearer "+key)
+	req.Header.Set("X-MacProvider-Prepaid-Account-ID", "acct_spoofed")
+	req.Header.Set("X-MacProvider-Prepaid-Resource-URL", "https://evil.example/pwn")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("POST /v1/balance/stripe/checkout status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if gotPath != "/internal/prepaid/stripe/checkout" {
+		t.Fatalf("upstream path=%q, want /internal/prepaid/stripe/checkout", gotPath)
+	}
+	if gotAcct != "acct_real_stripe_buyer" {
+		t.Fatalf("expected spoofed account header stripped and overwritten to acct_real_stripe_buyer, got %q", gotAcct)
+	}
+	if gotResource != "https://staging.malibu.tech/v1/balance/stripe/checkout" {
+		t.Fatalf("expected spoofed resource URL stripped and derived from BaseURL, got %q", gotResource)
+	}
+}
+
+func TestGatewayBalanceProxiesStripeCardPresetAmounts(t *testing.T) {
+	const coordBody = `{"paid":"0.000000","available":"0.000000","deposit_rails":["base_usdc","stripe_card"],"stripe_card":{"enabled":true,"currency":"USD","min_topup_usd":"9.000000","preset_amounts_usd":["9.000000","19.000000","49.000000","149.000000"]}}`
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/internal/prepaid/balance" {
+			return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"application/json"}}, coordBody), nil
+		}
+		return responseWithBody(http.StatusNotFound, nil, `{}`), nil
+	})}
+	h, store, _, cfg := newRetryHarness(t, client, nil)
+	key := createAccountAndKey(t, store, cfg, "acct_balance_presets")
+	req := httptest.NewRequest(http.MethodGet, "/v1/balance", nil)
+	req.Header.Set("Authorization", "Bearer "+key)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /v1/balance status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), `"preset_amounts_usd":["9.000000","19.000000","49.000000","149.000000"]`) {
+		t.Fatalf("GET /v1/balance dropped or rewrote stripe_card.preset_amounts_usd: %s", rec.Body.String())
 	}
 }

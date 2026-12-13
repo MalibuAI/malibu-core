@@ -66,6 +66,10 @@ const (
 	effectiveMaxOutputTokensHeader     = "X-MacProvider-Internal-Max-Output-Tokens"
 	providerMaxOutputTokensHeader      = "X-MacProvider-Max-Output-Tokens"
 	receiptTerminalStateTSHeaderName   = "X-MacProvider-Receipt-Terminal-State-TS-Unix-MS"
+
+	// modelNotFoundResponseMessage is the static, ZDR-safe 404 hint returned on
+	// unknown model requests (never echoing or logging caller-supplied strings).
+	modelNotFoundResponseMessage = "No provider has advertised the requested model. Call GET /v1/models to list currently available models."
 )
 
 // spec018RetryableByCode enumerates the explicit retryability of every
@@ -3057,7 +3061,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		// the request-log row carries a blank model and a constant message.
 		rec.setModel("")
 		rec.logNoDispatchClosure(sourceevidence.TerminalModelNotFound, http.StatusNotFound, "No provider has advertised the requested model")
-		writeError(w, http.StatusNotFound, "model_not_found", "No provider has advertised the requested model")
+		writeError(w, http.StatusNotFound, "model_not_found", modelNotFoundResponseMessage)
 		return
 	}
 	// logAttempt's retried argument is supplied by the caller — M2-1c

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -21,7 +22,19 @@ const (
 	stripeAutoRechargeBatchSize = 10
 	stripeAutoRechargeLeaseTTL  = 2 * time.Minute
 	stripeAutoRechargeTickCap   = 8 * time.Second
+
+	defaultStripeConsoleBaseURL = "https://malibu.tech"
+	stripeConsoleBalancePath    = "/console/balance/"
 )
+
+// defaultStripePresetCredits aligns one-click card top-up presets with Malibu
+// Plans (Starter $9, Builder $19, Pro $49, Max $149).
+var defaultStripePresetCredits = []int64{
+	9_000_000,
+	19_000_000,
+	49_000_000,
+	149_000_000,
+}
 
 // StripeStore is optionally implemented by billing.Store to support Stripe card
 // top-ups, webhooks, refunds/disputes, and auto-recharge (SPEC-052-R008).
@@ -83,23 +96,69 @@ func parseWholeCentUSDToCredits(v float64) (cents int64, credits int64, ok bool)
 	return cents, cents * 10_000, true
 }
 
+func (s *Service) stripePresetAmountsUSD() []string {
+	presets := make([]string, 0, len(defaultStripePresetCredits))
+	for _, credits := range defaultStripePresetCredits {
+		if credits >= s.stripeMinTopUpCredits && credits <= s.stripeMaxTopUpCredits {
+			presets = append(presets, formatUSDC(credits))
+		}
+	}
+	return presets
+}
+
+func isAllowedDerivedStripeHost(hostname string) bool {
+	return hostname == "malibu.tech" || strings.HasSuffix(hostname, ".malibu.tech")
+}
+
+func deriveConsoleOriginFromResourceURL(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.User != nil || u.Host == "" || strings.HasSuffix(u.Host, ":") {
+		return defaultStripeConsoleBaseURL
+	}
+	hostname := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if hostname == "" || strings.Contains(hostname, "%") {
+		return defaultStripeConsoleBaseURL
+	}
+	scheme := strings.ToLower(u.Scheme)
+	isLoopback := hostname == "localhost" || hostname == "127.0.0.1" || hostname == "::1"
+	if scheme != "https" && !(scheme == "http" && isLoopback) {
+		return defaultStripeConsoleBaseURL
+	}
+	if !isLoopback && !isAllowedDerivedStripeHost(hostname) {
+		return defaultStripeConsoleBaseURL
+	}
+	// Gateway sets ResourceURLHeader from its API origin (e.g. https://api.malibu.tech/...);
+	// map api.<domain> to the web console origin <domain> while preserving any port.
+	if strings.HasPrefix(hostname, "api.") {
+		candidate := strings.TrimPrefix(hostname, "api.")
+		if isAllowedDerivedStripeHost(candidate) {
+			hostname = candidate
+		}
+	}
+	host := hostname
+	if port := u.Port(); port != "" {
+		host = net.JoinHostPort(hostname, port)
+	} else if strings.Contains(hostname, ":") {
+		host = "[" + hostname + "]"
+	}
+	return scheme + "://" + host
+}
+
 func (s *Service) deriveCheckoutRedirectURLs(r *http.Request) (successURL, cancelURL string) {
 	successURL = strings.TrimSpace(s.cfg.Stripe.SuccessURL)
 	cancelURL = strings.TrimSpace(s.cfg.Stripe.CancelURL)
 	if successURL != "" && cancelURL != "" {
 		return successURL, cancelURL
 	}
-	base := "https://malibu.ai"
+	base := defaultStripeConsoleBaseURL
 	if raw := strings.TrimSpace(r.Header.Get(ResourceURLHeader)); raw != "" {
-		if u, err := url.Parse(raw); err == nil && u.Scheme != "" && u.Host != "" {
-			base = u.Scheme + "://" + u.Host
-		}
+		base = deriveConsoleOriginFromResourceURL(raw)
 	}
 	if successURL == "" {
-		successURL = base + "/console/billing?stripe=success"
+		successURL = base + stripeConsoleBalancePath + "?stripe=success"
 	}
 	if cancelURL == "" {
-		cancelURL = base + "/console/billing?stripe=cancel"
+		cancelURL = base + stripeConsoleBalancePath + "?stripe=cancel"
 	}
 	return successURL, cancelURL
 }

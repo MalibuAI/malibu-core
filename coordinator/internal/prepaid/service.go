@@ -207,7 +207,7 @@ func New(cfg Config, store Store) *Service {
 		s.stripeLiveMode = strings.HasPrefix(sk, "sk_live_") || strings.HasPrefix(sk, "rk_live_")
 		s.stripeMinTopUpCredits = cfg.Stripe.MinTopUpCredits
 		if s.stripeMinTopUpCredits <= 0 {
-			s.stripeMinTopUpCredits = 10_000_000
+			s.stripeMinTopUpCredits = 9_000_000
 		}
 		s.stripeMaxTopUpCredits = cfg.Stripe.MaxTopUpCredits
 		if s.stripeMaxTopUpCredits <= 0 {
@@ -478,6 +478,7 @@ func (s *Service) writeBalance(w http.ResponseWriter, r *http.Request, accountID
 			"currency":                "USD",
 			"min_topup_usd":           formatUSDC(s.stripeMinTopUpCredits),
 			"max_topup_usd":           formatUSDC(s.stripeMaxTopUpCredits),
+			"preset_amounts_usd":      s.stripePresetAmountsUSD(),
 			"auto_recharge_supported": true,
 		}
 	}

@@ -26,8 +26,9 @@ const (
 
 	// DefaultStripeAPIBaseURL is the canonical Stripe REST API base URL.
 	DefaultStripeAPIBaseURL = "https://api.stripe.com"
-	// DefaultStripeMinTopUpCredits is $10.00 in micro-USD credits (1 USD = 1,000,000 credits).
-	DefaultStripeMinTopUpCredits int64 = 10_000_000
+	// DefaultStripeMinTopUpCredits is $9.00 in micro-USD credits (1 USD = 1,000,000 credits),
+	// aligned with the $9 Starter Plan.
+	DefaultStripeMinTopUpCredits int64 = 9_000_000
 	// DefaultStripeMaxTopUpCredits is $500.00 in micro-USD credits.
 	DefaultStripeMaxTopUpCredits int64 = 500_000_000
 	// DefaultStripeAutoRechargeMaxMonthlyCapCredits is $10,000.00 in micro-USD credits.
@@ -133,7 +134,7 @@ func (s PrepaidStripeConfig) EffectiveAPIBaseURL() string {
 	return DefaultStripeAPIBaseURL
 }
 
-// EffectiveMinTopUpCredits returns the configured minimum card top-up or $10.00.
+// EffectiveMinTopUpCredits returns the configured minimum card top-up or $9.00.
 func (s PrepaidStripeConfig) EffectiveMinTopUpCredits() int64 {
 	if s.MinTopUpCredits > 0 {
 		return s.MinTopUpCredits

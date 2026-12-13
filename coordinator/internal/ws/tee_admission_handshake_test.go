@@ -5,10 +5,12 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"github.com/rs/zerolog"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/augstar/macprovider-coordinator/internal/auth"
 	"github.com/augstar/macprovider-coordinator/internal/config"
 	providerws "github.com/augstar/macprovider-coordinator/internal/ws"
 	"github.com/augstar/macprovider-ehbp"
@@ -147,8 +149,58 @@ func TestProviderTEEEvidenceRefusedOnTokenlessSession(t *testing.T) {
 	if _, ok := h.Registry.Resolve("m4-anon", ""); ok {
 		t.Fatal("tokenless TEE claimant registered")
 	}
-	if *f.calls != 1 {
-		t.Fatalf("verifier calls = %d, want the quote checked once", *f.calls)
+	if *f.calls != 0 {
+		t.Fatalf("verifier calls = %d, want no quote work for an unauthenticated claim", *f.calls)
+	}
+}
+
+// With a real token issuer, a refused tokenless TEE claim must not mint (and
+// strand) a self-serve token: the provider can still onboard afterwards.
+func TestProviderTEEEvidenceRefusedBeforeTokenMint(t *testing.T) {
+	store, err := auth.OpenStore(filepath.Join(t.TempDir(), "coordinator.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer store.Close()
+	f := newTEEHandshakeFixture(t)
+	h := f.harness(t, store, func(c *config.Config) { c.Auth.RequireProviderTokens = false })
+	defer h.HTTP.Close()
+	code, reason := sendHelloExpectClose(t, h.HTTP.URL, f.addTo(validHello("tee-fresh")))
+	if code != providerws.CloseInvalidHello || reason != "tee_attestation_failed" {
+		t.Fatalf("v1 close = (%d, %q)", code, reason)
+	}
+	conn, _, _, err := gobwas.Dial(context.Background(), wsURL(h.HTTP.URL))
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	if err := wsutil.WriteClientText(conn, mustJSON(f.addTo(validAuthInitialWithFreshKey(t, "tee-fresh")))); err != nil {
+		t.Fatalf("write auth initial: %v", err)
+	}
+	frame, err := gobwas.ReadFrame(conn)
+	_ = conn.Close()
+	if err != nil || frame.Header.OpCode != gobwas.OpClose {
+		t.Fatalf("v2: frame=%v err=%v, want close", frame.Header.OpCode, err)
+	}
+	if code, reason := gobwas.ParseCloseFrameData(frame.Payload); code != providerws.CloseInvalidHello || reason != "tee_attestation_failed" {
+		t.Fatalf("v2 close = (%d, %q)", code, reason)
+	}
+	if has, err := store.HasActiveTokenForProvider(context.Background(), "tee-fresh"); err != nil || has {
+		t.Fatalf("token minted for a refused TEE claim: has=%v err=%v", has, err)
+	}
+	if *f.calls != 0 {
+		t.Fatalf("verifier calls = %d", *f.calls)
+	}
+	// The same provider_id still onboards tokenless without evidence.
+	conn, _, _, err = gobwas.Dial(context.Background(), wsURL(h.HTTP.URL))
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.Close()
+	if err := wsutil.WriteClientText(conn, mustJSON(validHello("tee-fresh"))); err != nil {
+		t.Fatalf("write hello: %v", err)
+	}
+	if got := readFrameType(t, conn); got != "hello_ack" {
+		t.Fatalf("plain onboarding after refusal = %q, want hello_ack", got)
 	}
 }
 

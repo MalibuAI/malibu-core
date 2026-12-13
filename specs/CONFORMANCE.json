@@ -17288,7 +17288,8 @@
         "coordinator/internal/pool/tee_attestation.go:SetTEEAttestation",
         "coordinator/internal/pool/ehbp.go:SetEHBPKey",
         "verify/tdxdcap/tdxdcap.go:VerifyQuote",
-        "coordinator/internal/ws/tee_admission.go:teeAttestationEligible"
+        "coordinator/internal/ws/tee_admission.go:teeAttestationEligible",
+        "coordinator/internal/ws/tee_admission.go:teeAttestationAdmissible"
       ],
       "tests": [
         "coordinator/internal/ws/tee_admission_test.go:TestVerifyTEEEvidenceFailsClosed",
@@ -17297,7 +17298,10 @@
         "coordinator/internal/ws/server_test.go:TestProviderHelloTEEEvidenceFailsClosed",
         "coordinator/internal/ws/tee_admission_handshake_test.go:TestProviderHelloTEEEvidenceRecordsAttestation",
         "coordinator/internal/ws/tee_admission_handshake_test.go:TestProviderAuthV2TEEEvidenceRecordsAttestation",
-        "coordinator/internal/ws/tee_admission_handshake_test.go:TestProviderTEEEvidenceRefusedOnTokenlessSession"
+        "coordinator/internal/ws/tee_admission_handshake_test.go:TestProviderTEEEvidenceRefusedOnTokenlessSession",
+        "coordinator/internal/ws/tee_admission_handshake_test.go:TestProviderTEEEvidenceRefusedBeforeTokenMint",
+        "coordinator/internal/ws/tee_admission_handshake_test.go:TestProviderAuthV2TEEEvidenceFailsClosed",
+        "coordinator/internal/pool/tee_attestation_test.go:TestSandboxingClearsTEEAttestation"
       ],
       "journeys": [],
       "evidence": [],

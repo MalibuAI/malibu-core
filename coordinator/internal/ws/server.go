@@ -2942,6 +2942,13 @@ func (s *Server) handleV1Conn(conn net.Conn, connectionAuth providerAuth, payloa
 		s.close(conn, CloseTierUnsupported, "tier_unsupported: tier "+itoa(hello.Tier)+" not supported")
 		return "", ""
 	}
+	// A TEE claim needs a validated provider token: refuse before any quote
+	// work and before tokenless admission could mint a token that the
+	// refusal would then strand (#582).
+	if hello.TEEEvidence != nil && !connectionAuth.validated {
+		s.close(conn, CloseInvalidHello, teeAttestationFailed)
+		return "", ""
+	}
 	helloTEE, teeErr := s.admitTEEEvidence(hello.ProviderID, hello.TEEEvidence, hello.EHBPKeyConfigB64, hello.EHBPKeyID)
 	if teeErr != nil {
 		s.close(conn, CloseInvalidHello, teeAttestationFailed)
@@ -2984,6 +2991,10 @@ func (s *Server) handleV1Conn(conn net.Conn, connectionAuth providerAuth, payloa
 	}()
 	entry, ok := s.prepareProviderAdmission(conn, connectionAuth, hello)
 	if !ok {
+		return "", ""
+	}
+	if helloTEE != nil && !teeAttestationAdmissible(entry) {
+		s.close(conn, CloseInvalidHello, teeAttestationFailed)
 		return "", ""
 	}
 	registered := false
@@ -3156,6 +3167,12 @@ func (s *Server) handleV2Conn(conn net.Conn, connectionAuth providerAuth, payloa
 	if !s.requireCompatibleSet(conn, initial.CompatibilitySetID, initial.BinaryVersion, true) {
 		return "", ""
 	}
+	// See handleV1Conn: refuse an unauthenticated or bootstrap TEE claim
+	// before quote work or any token mint.
+	if initial.TEEEvidence != nil && (!connectionAuth.validated || initial.CredentialBootstrap) {
+		s.close(conn, CloseInvalidHello, teeAttestationFailed)
+		return "", ""
+	}
 	initialTEE, teeErr := s.admitTEEEvidence(initial.ProviderID, initial.TEEEvidence, initial.EHBPKeyConfigB64, initial.EHBPKeyID)
 	if teeErr != nil {
 		s.close(conn, CloseInvalidHello, teeAttestationFailed)
@@ -3184,6 +3201,10 @@ func (s *Server) handleV2Conn(conn net.Conn, connectionAuth providerAuth, payloa
 		entry, ok = s.prepareProviderAdmissionDeferredQuota(conn, connectionAuth, initial.Hello())
 	}
 	if !ok {
+		return "", ""
+	}
+	if initialTEE != nil && !teeAttestationAdmissible(entry) {
+		s.close(conn, CloseInvalidHello, teeAttestationFailed)
 		return "", ""
 	}
 	coordinatorPrivate, coordinatorPublicRaw, err := tier2.NewX25519Keypair()

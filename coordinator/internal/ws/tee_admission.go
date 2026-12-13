@@ -179,10 +179,18 @@ func (s *Server) admitTEEEvidence(providerID string, ev *TEEEvidence, ehbpConfig
 // TEEAttestationRequiresOnlineActiveToken). A TEE claim on any other session
 // is refused, never downgraded.
 func teeAttestationEligible(entry *pool.Provider, bearerValidated bool) bool {
-	if entry == nil || !bearerValidated || entry.AdmissionSandboxed || entry.AdmissionSandboxCredentialBypassed {
+	if !bearerValidated || !teeAttestationAdmissible(entry) || entry.AdmissionSandboxCredentialBypassed {
 		return false
 	}
 	return entry.AuthState == "" || entry.AuthState == pool.AuthBearerValidated
+}
+
+// teeAttestationAdmissible is the part of eligibility known as soon as
+// admission is prepared, before any reservation or token mint: the session is
+// not sandboxed and is not a verified NVIDIA loopback runtime (golden
+// provider-onboarding: loopback_admission == 'none').
+func teeAttestationAdmissible(entry *pool.Provider) bool {
+	return entry != nil && !entry.AdmissionSandboxed && !entry.VerifiedNVIDIALoopback
 }
 
 // recordTEEAttestation stores verified evidence on the registered session. It

@@ -2979,6 +2979,9 @@ func (r *Registry) SetAdmissionSandboxed(providerID, assignedID string, sandboxe
 		return false
 	}
 	p.AdmissionSandboxed = sandboxed
+	if sandboxed {
+		p.TEEAttestation = nil
+	}
 	if !sandboxed {
 		p.AdmissionSandboxCredentialBypassed = false
 	}
@@ -3007,6 +3010,10 @@ func (r *Registry) SetAdmissionGateFlags(providerID, assignedID string, flags Ad
 	p.AdmissionSandboxed = flags.AdmissionSandboxed
 	if !flags.AdmissionSandboxed {
 		p.AdmissionSandboxCredentialBypassed = false
+	}
+	if flags.AdmissionSandboxed {
+		// A sandboxed session never keeps a TEE attestation (malibu-core#40).
+		p.TEEAttestation = nil
 	}
 	return prior, changed, true
 }

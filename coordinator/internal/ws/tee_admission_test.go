@@ -274,6 +274,7 @@ func TestTEEAttestationEligible(t *testing.T) {
 		"sandboxed":          {AuthState: pool.AuthBearerValidated, AdmissionSandboxed: true},
 		"credential bypass":  {AuthState: pool.AuthBearerValidated, AdmissionSandboxCredentialBypassed: true},
 		"bearerless replace": {AuthState: pool.AuthBearerlessDuplicate},
+		"verified loopback":  {AuthState: pool.AuthBearerValidated, VerifiedNVIDIALoopback: true},
 	} {
 		if teeAttestationEligible(p, true) {
 			t.Fatalf("%s: eligible", name)

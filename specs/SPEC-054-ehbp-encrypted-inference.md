@@ -254,8 +254,12 @@ Intel SGX Root CA (DER SHA-256
      `tee_admission.allowed_measurements` (each entry has a unique `name` and
      pins all six values; enabling the gate with no entry is a config error);
   7. the session presented a validated provider bearer token and is not
-     admitted tokenless, self-minted, as a bearerless duplicate, or into any
-     admission sandbox.
+     admitted tokenless, self-minted, as a bearerless duplicate, by credential
+     bootstrap, into any admission sandbox, or as a verified NVIDIA loopback
+     runtime. Without a validated token the claim is refused before any quote
+     verification and before tokenless admission could mint a token; a
+     sandboxed or loopback session is refused before any admission
+     reservation.
 
   `tee_evidence` with any key other than those above is malformed and closes
   the connection. The coordinator records the verified attestation (kind,
@@ -264,8 +268,9 @@ Intel SGX Root CA (DER SHA-256
   the in-memory session, and closes the session with `4001`
   `tee_attestation_failed` if it cannot. The attestation holds only while the
   session's EHBP key config is byte for byte the bound one (the 64-bit key id
-  alone is not enough); the coordinator MUST clear it when the key changes and
-  when the session ends. It is operator state: it is never serialized with
+  alone is not enough); the coordinator MUST clear it when the key changes,
+  when the session is later moved into an admission sandbox, and when the
+  session ends. It is operator state: it is never serialized with
   the provider record or shown to buyers. The allowlist is read at startup;
   removing an entry takes a coordinator restart, which ends every session.
 

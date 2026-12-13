@@ -47,7 +47,7 @@
     },
     "inference-loop": {
       "spec_file": "golden/specs/inference-loop.spec.json",
-      "spec_sha256": "a1bcb57edeb19609fc3d9a5bf9510f09f4708d9a288f0e876a6364a1252ebee2",
+      "spec_sha256": "4dc51a93fe3d9b692cc716057da47e842f320d198c524b80fccf63077b7a0ca9",
       "broken_config": "golden/specs/inference-loop.broken.json",
       "broken_sha256": "8da9771398d2f8423cf12de46a38f1555dc3f7e76ad99d3410c08a2156d0bf75",
       "modeled_files": [
@@ -58,6 +58,9 @@
         "gateway/internal/router/chat_proxy.go",
         "gateway/internal/router/ehbp.go",
         "gateway/internal/router/ehbp_anthropic_errors.go",
+        "gateway/internal/router/model_slots.go",
+        "gateway/internal/router/relay_blind_success.go",
+        "gateway/internal/router/stake_allowance.go",
         "gateway/internal/router/router_backend.go",
         "gateway/internal/router/router_backend_adaptive.go",
         "gateway/internal/router/router_fallback_sort.go",
@@ -98,7 +101,7 @@
     },
     "billing-settlement": {
       "spec_file": "golden/specs/billing-settlement.spec.json",
-      "spec_sha256": "86500b35666f0a1059c54b431a0a3528fbb26a00c1a8ccdc274e1728a6a512ad",
+      "spec_sha256": "d1301e3863a614f3fcd8152ff4174528ec3198254a16dd5541b228f8ac03f925",
       "broken_config": "golden/specs/billing-settlement.broken.json",
       "broken_sha256": "3cdee64440cdbf409e223ef11fde795d5d99d6367b5ae6186a217205886fe893",
       "modeled_files": [
@@ -109,6 +112,7 @@
         "coordinator/internal/billing/key_budget.go",
         "coordinator/internal/billing/balance_alert.go",
         "coordinator/internal/billing/prepaid.go",
+        "coordinator/internal/buyer/allowance_hook.go",
         "coordinator/internal/billing/prepaid_direct.go",
         "coordinator/internal/billing/prepaid_tron.go",
         "coordinator/internal/billing/prepaid_stripe.go",

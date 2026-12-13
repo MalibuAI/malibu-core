@@ -8,10 +8,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/augstar/macprovider-gateway/internal/config"
+	"github.com/augstar/macprovider-gateway/internal/storage"
 )
 
 const (
@@ -431,4 +433,299 @@ func TestModelSlotsUnlimitedWithoutConfig(t *testing.T) {
 	}
 	sh.waitStarted(6)
 	sh.finishOK(running...)
+}
+
+func TestModelSlotsFundedAccountsBypassSharedCap(t *testing.T) {
+	sh := newSlotHarness(t, 1, 20*time.Millisecond)
+	sh.cfg.Auth.WholesaleAccountIDs = []string{"acct_wholesale"}
+	s := New(sh.cfg, sh.store, fakeOAuth{}, WithNow(fixedNow), WithHTTPClient(sh.s.client))
+	s.modelSlotWait, sh.s, sh.h = 20*time.Millisecond, s, s.Handler()
+	ctx := context.Background()
+	hold, err := s.acquireModelSlot(ctx, slotModel, "acct_holder", 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hold()
+	s.noteAccountFunding("acct_funded_github", true)
+	rg, err := s.acquireModelSlot(ctx, slotModel, "acct_funded_github", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.acquireModelSlot(ctx, slotModel, "acct_funded_github", 1); !errors.Is(err, errAccountConcurrency) {
+		rg()
+		t.Fatalf("2nd=%v", err)
+	}
+	rg()
+	if r2, err := s.acquireModelSlot(ctx, slotModel, "acct_funded_github", 1); err != nil {
+		t.Fatal(err)
+	} else {
+		r2()
+	}
+	s.noteAccountFunding("acct_if", true)
+	s.noteAccountFunding("prepaid_f", true)
+	for _, a := range []string{"acct_if", "acct_wholesale", "prepaid_f"} {
+		if r, err := s.acquireModelSlot(ctx, slotModel, a, 8); err != nil {
+			t.Fatal(a, err)
+		} else {
+			r()
+		}
+	}
+	s.notePrepaid(ctx, "prepaid_ou")
+	for _, a := range []string{"prepaid_ou", "prepaid_z", "", "demo:203.0.113.10", "acct_fu"} {
+		if _, err := s.acquireModelSlot(ctx, slotModel, a, 8); !errors.Is(err, errModelAtCapacity) {
+			t.Fatal(a, err)
+		}
+	}
+	s.client = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return responseWithBody(200, http.Header{"Content-Type": []string{"application/json"}}, `{"paid":"5","available":"0","held":"1"}`), nil
+	})}
+	s.noteAccountFunding("prepaid_held", true)
+	if rel, err := s.acquireModelSlot(ctx, slotModel, "prepaid_held", 8); err != nil {
+		t.Fatal(err)
+	} else {
+		rel()
+	}
+	if !s.probePrepaidBalanceAndNote(ctx, "prepaid_held") || !s.allowanceActive(ctx, "prepaid_held", prepaidMarker) || s.isFundedForSharedModelSlot(ctx, "prepaid_held") {
+		t.Fatal("hold")
+	}
+	if _, err := s.acquireModelSlot(ctx, slotModel, "prepaid_held", 8); !errors.Is(err, errModelAtCapacity) {
+		t.Fatalf("rev=%v", err)
+	}
+}
+
+func TestAccountFundingProbeBoundedBySemaphoreAndThrottle(t *testing.T) {
+	var inF, maxF, total atomic.Int64
+	gate := make(chan struct{})
+	client := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		for cur := inF.Add(1); cur > maxF.Load() && !maxF.CompareAndSwap(maxF.Load(), cur); {
+		}
+		total.Add(1)
+		<-gate
+		inF.Add(-1)
+		return responseWithBody(200, http.Header{"Content-Type": []string{"application/json"}}, `{"paid":"0","available":"0"}`), nil
+	})}
+	_, store, _, cfg := newRetryHarness(t, client, nil)
+	s := New(cfg, store, nil, WithHTTPClient(client))
+	for i := range 40 {
+		a := fmt.Sprintf("pf_%02d", i)
+		s.maybeProbeAccountFundingAsync(a)
+		s.maybeProbeAccountFundingAsync(a)
+	}
+	close(gate)
+	for dl := time.Now().Add(2 * time.Second); (len(s.fundingProbeSem) > 0 || inF.Load() > 0) && time.Now().Before(dl); time.Sleep(5 * time.Millisecond) {
+	}
+	if maxF.Load() > int64(cap(s.fundingProbeSem)) || total.Load() > int64(cap(s.fundingProbeSem)) {
+		t.Fatalf("%d %d %d", maxF.Load(), total.Load(), cap(s.fundingProbeSem))
+	}
+}
+
+func TestModelSlotsUnfundedPrepaidSkipsSharedSlotWaitAcrossProbe(t *testing.T) {
+	sh, ctx := newSlotHarness(t, 1, 5*time.Second), t.Context()
+	hold, err := sh.s.acquireModelSlot(ctx, slotModel, "acct_fh", 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hold()
+	var ph, ch atomic.Int64
+	bal, gate := `{"paid":"0","available":"0"}`, make(chan struct{})
+	close(gate)
+	sh.s.client = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path != prepaidUpstreamPrefix+"balance" {
+			return responseWithBody(404, nil, `{}`), nil
+		}
+		if r.Header.Get(prepaidAccountHeader) == "prepaid_c" {
+			ch.Add(1)
+			<-gate
+		} else {
+			ph.Add(1)
+		}
+		return responseWithBody(200, http.Header{"Content-Type": []string{"application/json"}}, bal), nil
+	})}
+	t0, s := time.Now(), sh.s
+	if rec := <-sh.chat(sh.key("prepaid_nw"), slotModel); rec.Code != 429 || !strings.Contains(rec.Body.String(), "quota_exhausted") || time.Since(t0) >= 2*time.Second || ph.Load() != 1 {
+		t.Fatalf("pre: %d %d %s", rec.Code, ph.Load(), rec.Body.String())
+	}
+	s.notePrepaid(ctx, "prepaid_opt")
+	ro, err := s.acquireModelSlotFor(ctx, slotModel, "prepaid_opt", 1, true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.acquireModelSlotFor(ctx, slotModel, "prepaid_opt", 1, true, false); !errors.Is(err, errAccountConcurrency) {
+		t.Fatal(err)
+	}
+	ro()
+	s.noteAccountFunding("acct_wd", true)
+	if _, err := s.acquireModelSlotFor(ctx, slotModel, "acct_wd", 8, false, true); !errors.Is(err, errModelAtCapacity) {
+		t.Fatal(err)
+	}
+	s.noteAllowanceDay("prepaid_st", s.now().UTC().Format("2006-01-02"), true)
+	s.recordPrepaidZeroProbe("prepaid_st", s.now().UTC())
+	stCtx, stCancel := context.WithTimeout(ctx, 20*time.Millisecond)
+	defer stCancel()
+	if _, err := s.acquireModelSlotFor(stCtx, slotModel, "prepaid_st", 1, true, false); !errors.Is(err, errModelAtCapacity) {
+		t.Fatal(err)
+	}
+	s.notePrepaid(ctx, "prepaid_opt")
+	hCtx := withPrepaidProbeHint(ctx)
+	*prepaidProbeHintFromContext(hCtx) = prepaidProbeHint{probed: true, confirmedZero: true}
+	nowUTC := s.now().UTC()
+	if _, _, tried := s.reserveAllowanceOnly(hCtx, &usageSubject{AccountID: "prepaid_opt", PrepaidAccount: true}, storage.ReservationRequest{AccountID: "prepaid_opt", RequestID: "rp-opt", WindowDate: nowUTC.Format("2006-01-02"), RequestedTokens: 100, CreatedAt: nowUTC, ExpiresAt: nowUTC.Add(time.Hour)}); tried {
+		t.Fatal("confirmedZero probe hint should override optimistic prepaidMarker")
+	}
+	bal, gate = `{"paid":"9","available":"9"}`, make(chan struct{})
+	res := make(chan bool, 4)
+	for range 4 {
+		go func() { f, _, _ := s.probePrepaidBalanceStatus(ctx, "prepaid_c"); res <- f }()
+	}
+	for ch.Load() == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	close(gate)
+	for range 4 {
+		if !<-res {
+			t.Fatal("coal")
+		}
+	}
+	if ch.Load() != 1 {
+		t.Fatalf("coal=%d", ch.Load())
+	}
+}
+
+func TestModelSlotsProbeErrorFailsSafeIntoSharedWait(t *testing.T) {
+	sh, ctx := newSlotHarness(t, 1, 20*time.Millisecond), withPrepaidProbeHint(t.Context())
+	hold, err := sh.s.acquireModelSlot(ctx, slotModel, "acct_fh", 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hold()
+	var probeHits atomic.Int64
+	sh.s.client = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == prepaidUpstreamPrefix+"balance" {
+			probeHits.Add(1)
+			return responseWithBody(http.StatusInternalServerError, nil, `{}`), nil
+		}
+		return responseWithBody(http.StatusNotFound, nil, `{}`), nil
+	})}
+	if _, err := sh.s.acquireModelSlotFor(ctx, slotModel, "prepaid_err500", 8, true, false); !errors.Is(err, errModelAtCapacity) {
+		t.Fatalf("expected errModelAtCapacity when probe returns 500, got %v", err)
+	}
+	req := storage.ReservationRequest{AccountID: "prepaid_err500", RequestID: "rp-500", WindowDate: "2026-12-13", RequestedTokens: 1000, DailyQuota: 0, CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().UTC().Add(time.Hour)}
+	if _, _, tried := sh.s.reserveAllowanceOnly(ctx, &usageSubject{AccountID: "prepaid_err500", PrepaidAccount: true}, req); tried {
+		t.Fatal("reserveAllowanceOnly should not retry or mark tried on same-request 500 probe hint")
+	}
+	if probeHits.Load() != 1 {
+		t.Fatalf("expected 1 balance probe, got %d", probeHits.Load())
+	}
+}
+
+func TestPassiveOverflowProbeAndNoteAllowancePart2(t *testing.T) {
+	var probes atomic.Int64
+	probed := make(chan struct{}, 8)
+	bal := `{"paid":"9","available":"9"}`
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path != prepaidUpstreamPrefix+"balance" {
+			return responseWithBody(404, nil, `{}`), nil
+		}
+		probes.Add(1)
+		select {
+		case probed <- struct{}{}:
+		default:
+		}
+		return responseWithBody(200, http.Header{"Content-Type": []string{"application/json"}}, bal), nil
+	})}
+	_, store, _, cfg := newRetryHarness(t, client, nil)
+	srv, ctx, now := New(cfg, store, nil, WithHTTPClient(client)), t.Context(), time.Now().UTC()
+	key := createAccountAndKey(t, store, cfg, "acct_gp")
+	br, _ := http.NewRequest("GET", "/v1/balance", nil)
+	br.Header.Set("Authorization", "Bearer "+key)
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, br)
+	if rec.Code != 200 || !srv.hasSpendableFunding("acct_gp") || !srv.isFundedForSharedModelSlot(ctx, "acct_gp") {
+		t.Fatalf("acct_gp balance status=%d funded=%v slot=%v", rec.Code, srv.hasSpendableFunding("acct_gp"), srv.isFundedForSharedModelSlot(ctx, "acct_gp"))
+	}
+	pb := probes.Load()
+	mkReq := func(a, id string) storage.ReservationRequest {
+		return storage.ReservationRequest{AccountID: a, RequestID: id, WindowDate: "2026-12-13", RequestedTokens: 1000, DailyQuota: 1000, CreatedAt: now, ExpiresAt: now.Add(time.Hour)}
+	}
+	subj := usageSubject{AccountID: "acct_gp"}
+	if dec, err, tried := srv.reserveAllowanceOnly(ctx, &subj, mkReq(subj.AccountID, "rp-1")); err != nil || !tried || !dec.Admitted || !subj.AllowanceRequired || probes.Load() != pb {
+		t.Fatalf("ovf: tried=%v admitted=%v err=%v probes=%d/%d", tried, dec.Admitted, err, probes.Load(), pb)
+	}
+	probes.Store(0)
+	req2 := mkReq("acct_gu", "rp-2")
+	for range 3 {
+		if _, _, tried := srv.reserveAllowanceOnly(ctx, &usageSubject{AccountID: "acct_gu"}, req2); tried {
+			t.Fatal("unfunded acct_gu unexpectedly tried overflow")
+		}
+	}
+	if probes.Load() != 0 {
+		t.Fatalf("expected 0 probes for unfunded acct_gu, got %d", probes.Load())
+	}
+	if _, _, tried := srv.reserveAllowanceOnly(ctx, &usageSubject{AccountID: "demo:203.0.113.5", DemoIdentity: "demo:203.0.113.5"}, req2); tried {
+		t.Fatal("demo account unexpectedly tried overflow")
+	}
+	bal = `{"paid":"5","available":"0"}`
+	for _, tc := range []struct {
+		a string
+		r bool
+	}{{"acct_az", false}, {"prepaid_az", true}} {
+		for len(probed) > 0 {
+			<-probed
+		}
+		srv.noteAccountFunding(tc.a, true)
+		h := make(http.Header)
+		h.Set(allowanceActiveHeader, "0")
+		srv.noteAllowanceResponse(httptest.NewRequest("POST", "/v1/chat/completions", nil), &usageSubject{AccountID: tc.a, ReservationCreatedAt: now, AllowanceRequired: tc.r}, &http.Response{StatusCode: 429, Header: h})
+		select {
+		case <-probed:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for async funding probe for %s", tc.a)
+		}
+		for dl := time.Now().Add(2 * time.Second); srv.hasSpendableFunding(tc.a) && time.Now().Before(dl); time.Sleep(5 * time.Millisecond) {
+		}
+		if srv.hasSpendableFunding(tc.a) {
+			t.Fatalf("expected %s spendable funding cleared", tc.a)
+		}
+	}
+	bal = `{"paid":"9","available":"9"}`
+	for range cap(srv.syncFundingProbeSem) {
+		srv.syncFundingProbeSem <- struct{}{}
+	}
+	_ = createAccountAndKey(t, store, cfg, "prepaid_ss")
+	fs := usageSubject{AccountID: "prepaid_ss", PrepaidAccount: true}
+	ds, es, ts := srv.reserveAllowanceOnly(ctx, &fs, mkReq(fs.AccountID, "rp-s"))
+	for len(srv.syncFundingProbeSem) > 0 {
+		<-srv.syncFundingProbeSem
+	}
+	if es != nil || !ts || !ds.Admitted || !fs.AllowanceRequired {
+		t.Fatalf("prepaid_ss saturation overflow: tried=%v admitted=%v err=%v", ts, ds.Admitted, es)
+	}
+	// Non-overflow request with active=0 and funding=allowance must not spuriously trigger a prepaid probe.
+	_ = createAccountAndKey(t, store, cfg, "acct_nono")
+	hn := make(http.Header)
+	hn.Set(allowanceActiveHeader, "0")
+	hn.Set(allowanceFundingHeader, allowanceFundingAllowance)
+	srv.noteAllowanceResponse(httptest.NewRequest("POST", "/v1/chat/completions", nil), &usageSubject{AccountID: "acct_nono", ReservationCreatedAt: now, AllowanceRequired: false}, &http.Response{StatusCode: 200, Header: hn})
+	if srv.allowanceActive(ctx, "acct_nono", prepaidMarker) {
+		t.Fatal("non-overflow active=0 response unexpectedly marked prepaidMarker")
+	}
+	_ = createAccountAndKey(t, store, cfg, "acct_a0")
+	for len(probed) > 0 {
+		<-probed
+	}
+	hf := make(http.Header)
+	hf.Set(allowanceActiveHeader, "0")
+	hf.Set(allowanceFundingHeader, allowanceFundingAllowance)
+	srv.noteAllowanceResponse(httptest.NewRequest("POST", "/v1/chat/completions", nil), &usageSubject{AccountID: "acct_a0", ReservationCreatedAt: now, AllowanceRequired: true}, &http.Response{StatusCode: 200, Header: hf})
+	if !srv.allowanceActive(ctx, "acct_a0", prepaidMarker) {
+		t.Fatal("expected prepaidMarker set for acct_a0")
+	}
+	select {
+	case <-probed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for acct_a0 probe")
+	}
+	if _, _, tried := srv.reserveAllowanceOnly(ctx, &usageSubject{AccountID: "acct_a0"}, mkReq("acct_a0", "rp-a0")); !tried {
+		t.Fatal("expected acct_a0 to allow overflow after prepaidMarker")
+	}
 }

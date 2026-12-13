@@ -1,7 +1,9 @@
 package router
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -9,8 +11,11 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/augstar/macprovider-gateway/internal/config"
+	"github.com/augstar/macprovider-gateway/internal/storage"
+	"github.com/augstar/macprovider-gateway/internal/storage/sqlite"
 )
 
 type fallbackBillingHarness struct {
@@ -240,5 +245,116 @@ func TestModelsFallbackNeverRunsAfterAnUnconfirmedAdmit(t *testing.T) {
 	admitted, _ := fh.snapshot()
 	if len(admitted) != 1 || aHits.Load() != 0 || bHits.Load() != 0 {
 		t.Fatalf("fell back after an unconfirmed admit: admitted=%v a=%d b=%d", admitted, aHits.Load(), bHits.Load())
+	}
+}
+
+func TestModelsFallbackFreeQuotaExhaustedToPaidCandidate(t *testing.T) {
+	var hits, ins atomic.Int64
+	okPaid := okUpstream(t, "ok-paid", &hits)
+	coord := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case routedBillingAdmitPath:
+			if ins.Load() == 1 {
+				writeError(w, 402, "insufficient_balance", "insufficient_balance", "low")
+				return
+			}
+			var q routedBillingAdmitRequest
+			_ = json.NewDecoder(r.Body).Decode(&q)
+			writeJSON(w, 200, routedBillingAdmitResponse{HoldID: "h-fb", BoundCredits: 1000, Funding: "prepaid", Day: q.Day})
+		case prepaidUpstreamPrefix + "balance":
+			writeJSON(w, 200, map[string]any{"paid": "0", "available": "0"})
+		default:
+			writeJSON(w, 200, map[string]any{"ok": true})
+		}
+	}))
+	t.Cleanup(coord.Close)
+	mk := func(daily int64, fc int, blk string, accts ...string) (http.Handler, []string) {
+		h, st, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(c *config.Config) {
+			c.Coordinator.BuyerURL, c.Coordinator.OperatorURL = coord.URL, coord.URL
+			c.Quotas.AccountDailyTokens, c.Quotas.FreeAccountConcurrency, c.Quotas.AccountConcurrency = daily, fc, 1
+			c.RouterBackend.Enabled, c.RouterBackend.TimeoutSeconds = true, 5
+			c.RouterBackend.Models = []config.RouterBackendModelConfig{{ID: "paid-fb", UpstreamID: "paid-fb", BaseURL: okPaid.URL, MaxOutputTokens: 1024, ContextWindow: 32768}}
+		})
+		ks := make([]string, len(accts))
+		for i, a := range accts {
+			ks[i] = createAccountAndKey(t, st, cfg, a)
+		}
+		if blk != "" {
+			if _, err := st.AcquireConcurrency(t.Context(), storage.ConcurrencyRequest{AccountID: blk, RequestID: "blk", Limit: 1, CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().UTC().Add(time.Hour)}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return h, ks
+	}
+	post := func(h http.Handler, k, b, s string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(b))
+		r.Header.Set("Authorization", "Bearer "+k)
+		r.Header.Set("Content-Type", "application/json")
+		if s != "" {
+			r.Header.Set(malibuSortHeader, s)
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w
+	}
+	h, ks := mk(10, 2, "", "acct_fb", "prepaid_fb")
+	b := `{"models":["glm-5.3-flash-uncensored","paid-fb"],"messages":[{"role":"user","content":"hi"}]}`
+	for _, tc := range []struct {
+		k, s, sub string
+		c         int
+		hits, i   int64
+	}{
+		{ks[1], "", "quota_exhausted", 429, 0, 0},
+		{ks[0], "", "ok-paid", 200, 1, 0},
+		{ks[0], "", "insufficient_balance", 402, 1, 1},
+		{ks[0], "privacy", privacyModeUnsatisfied, 400, 1, 1},
+	} {
+		ins.Store(tc.i)
+		if w := post(h, tc.k, b, tc.s); w.Code != tc.c || !strings.Contains(w.Body.String(), tc.sub) || hits.Load() != tc.hits {
+			t.Fatalf("%v: %d %d %s", tc, w.Code, hits.Load(), w.Body.String())
+		}
+	}
+	h2, k2 := mk(1_000_000, 1, "acct_conc", "acct_conc")
+	if w := post(h2, k2[0], `{"models":["glm-5.3-flash-uncensored","paid-fb"],"max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`, ""); w.Code != 429 || !strings.Contains(w.Body.String(), "account_concurrency_exceeded") || hits.Load() != 1 {
+		t.Fatalf("conc: %d %d", w.Code, hits.Load())
+	}
+}
+
+type reserveErrStore struct {
+	*sqlite.Store
+	decision storage.QuotaDecision
+	err      error
+}
+
+func (s *reserveErrStore) ReserveQuota(context.Context, storage.ReservationRequest) (storage.QuotaDecision, error) {
+	return s.decision, s.err
+}
+
+func TestModelsFallbackDoesNotRetryOnReserveQuotaStoreError(t *testing.T) {
+	var hits atomic.Int64
+	okPaid := okUpstream(t, "ok-paid", &hits)
+	_, st, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(c *config.Config) {
+		c.Coordinator.BuyerURL, c.Coordinator.OperatorURL = okPaid.URL, okPaid.URL
+		c.Quotas.AccountDailyTokens, c.Quotas.FreeAccountConcurrency, c.Quotas.AccountConcurrency = 10, 2, 1
+		c.RouterBackend.Enabled, c.RouterBackend.TimeoutSeconds = true, 5
+		c.RouterBackend.Models = []config.RouterBackendModelConfig{{ID: "paid-fb", UpstreamID: "paid-fb", BaseURL: okPaid.URL, MaxOutputTokens: 1024, ContextWindow: 32768}}
+	})
+	key := createAccountAndKey(t, st, cfg, "acct_store_err")
+	wrapped := &reserveErrStore{
+		Store:    st,
+		decision: storage.QuotaDecision{Admitted: false, RemainingTokens: 0, LimitTokens: 10},
+		err:      errors.New("transient quota store failure"),
+	}
+	srv := New(cfg, wrapped, fakeOAuth{}, WithNow(fixedNow))
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"models":["glm-5.3-flash-uncensored","paid-fb"],"messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Authorization", "Bearer "+key)
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusTooManyRequests || !strings.Contains(w.Body.String(), "quota_exhausted") {
+		t.Fatalf("expected 429 quota_exhausted on ReserveQuota store error, got status=%d body=%s", w.Code, w.Body.String())
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("expected 0 fallback hits on ReserveQuota store error, got %d", hits.Load())
 	}
 }

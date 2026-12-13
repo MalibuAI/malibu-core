@@ -268,6 +268,8 @@ type Server struct {
 	ownershipLookupRefusals        atomic.Int64
 	ownedProviderRefusals          atomic.Int64
 	createdAt                      int64
+	spendablePrepaidHint           sync.Map
+	spendablePrepaidHintWrites     atomic.Uint64
 	preflight                      PreflightFunc
 	preflightThreshold             int
 	preflightTimeout               time.Duration

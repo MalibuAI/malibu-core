@@ -15,6 +15,30 @@ import (
 // modelSlotWait matches the coordinator's default slot-queue deadline.
 const modelSlotWait = 10 * time.Second
 
+type prepaidProbeHintKey struct{}
+
+type prepaidProbeHint struct {
+	probed        bool
+	funded        bool
+	confirmedZero bool
+	semSaturated  bool
+}
+
+func withPrepaidProbeHint(ctx context.Context) context.Context {
+	if prepaidProbeHintFromContext(ctx) != nil {
+		return ctx
+	}
+	return context.WithValue(ctx, prepaidProbeHintKey{}, &prepaidProbeHint{})
+}
+
+func prepaidProbeHintFromContext(ctx context.Context) *prepaidProbeHint {
+	if ctx == nil {
+		return nil
+	}
+	h, _ := ctx.Value(prepaidProbeHintKey{}).(*prepaidProbeHint)
+	return h
+}
+
 // modelSlots is one limits.model_shared_concurrency entry at run time.
 type modelSlots struct {
 	places chan struct{}
@@ -73,13 +97,16 @@ func (s *Server) isModelSharedExempt(model, accountID string) bool {
 	return limited && slices.Contains(slots.exempt, accountID)
 }
 
-// acquireModelSlot takes one of the model's shared places, waiting up to
-// s.modelSlotWait. A hosted swarm seat keeps trying until its request ends,
-// because its siblings may hold every place, but goes to the back of the queue
-// after each wait, so swarms cannot keep other requests out. accountLimit is the account's concurrency
-// limit. The caller must call release when err is nil. Call it before any
-// quota reservation, so a refused request never holds one.
+func (s *Server) isFundedForSharedModelSlot(_ context.Context, accountID string) bool {
+	return s != nil && accountID != "" && !strings.HasPrefix(accountID, "demo:") &&
+		(s.isWholesaleAccount(accountID) || s.hasSpendableFunding(accountID))
+}
+
 func (s *Server) acquireModelSlot(ctx context.Context, model, accountID string, accountLimit int) (release func(), err error) {
+	return s.acquireModelSlotFor(ctx, model, accountID, accountLimit, false, false)
+}
+
+func (s *Server) acquireModelSlotFor(ctx context.Context, model, accountID string, accountLimit int, prepaidOnly, walletSession bool) (release func(), err error) {
 	// The coordinator also matches ids with strings.EqualFold, which accepts
 	// U+017F for "s". ToUpper folds it, so that spelling is limited too.
 	slots, limited := s.modelSlots[config.NormalizeModelKey(strings.ToUpper(model))]
@@ -89,12 +116,35 @@ func (s *Server) acquireModelSlot(ctx context.Context, model, accountID string, 
 	if !slots.enter(accountID, accountLimit) {
 		return nil, errAccountConcurrency
 	}
+	var once sync.Once
+	leaveOnly := func() {
+		once.Do(func() {
+			slots.leave(accountID)
+		})
+	}
+	if !walletSession && s.isFundedForSharedModelSlot(ctx, accountID) {
+		return leaveOnly, nil
+	}
+	if prepaidOnly && !walletSession && accountID != "" && !strings.HasPrefix(accountID, "demo:") {
+		hasBalance, confirmedZero, semSaturated := s.probePrepaidBalanceStatus(ctx, accountID)
+		if hint := prepaidProbeHintFromContext(ctx); hint != nil {
+			*hint = prepaidProbeHint{probed: true, funded: hasBalance, confirmedZero: confirmedZero, semSaturated: semSaturated}
+		}
+		if s.isFundedForSharedModelSlot(ctx, accountID) {
+			return leaveOnly, nil
+		}
+		// Only bypass shared slot queuing when the balance is confirmed zero and no
+		// daily stake allowance is active; coordinator errors and semaphore
+		// saturation fail safe into slots.places.
+		if confirmedZero && !hasBalance && !semSaturated && !s.allowanceActive(ctx, accountID, s.now().UTC().Format("2006-01-02")) {
+			return leaveOnly, nil
+		}
+	}
 	for {
 		timer := time.NewTimer(s.modelSlotWait)
 		select {
 		case slots.places <- struct{}{}:
 			timer.Stop()
-			var once sync.Once
 			return func() {
 				once.Do(func() {
 					<-slots.places

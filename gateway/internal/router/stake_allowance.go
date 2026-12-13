@@ -164,9 +164,29 @@ func setAllowanceRequestHeaders(h http.Header, model, day string, inputUpperBoun
 // allowance funding, so a lost answer, a crash, or a coordinator without
 // SPEC-050 leaves it charged to the paid quota (SPEC-050-R014).
 func (s *Server) reserveAllowanceOnly(ctx context.Context, subject *usageSubject, req storage.ReservationRequest) (storage.QuotaDecision, error, bool) {
-	if !s.allowanceActive(ctx, subject.AccountID, req.WindowDate) && !s.allowanceActive(ctx, subject.AccountID, prepaidMarker) {
-		if !subject.PrepaidAccount || !s.probePrepaidBalanceAndNote(ctx, subject.AccountID) {
+	if subject == nil || subject.AccountID == "" || strings.HasPrefix(subject.AccountID, "demo:") || subject.DemoIdentity != "" || subject.WalletSessionID != "" {
+		return storage.QuotaDecision{}, nil, false
+	}
+	if !s.allowanceActive(ctx, subject.AccountID, req.WindowDate) && !s.hasSpendableFunding(subject.AccountID) {
+		if hint := prepaidProbeHintFromContext(ctx); hint != nil && hint.probed && hint.confirmedZero && !hint.funded && !hint.semSaturated {
 			return storage.QuotaDecision{}, nil, false
+		}
+		if !s.allowanceActive(ctx, subject.AccountID, prepaidMarker) {
+			if !subject.PrepaidAccount {
+				return storage.QuotaDecision{}, nil, false
+			}
+			if hint := prepaidProbeHintFromContext(ctx); hint != nil && hint.probed {
+				if !hint.funded && !hint.semSaturated {
+					return storage.QuotaDecision{}, nil, false
+				}
+			} else {
+				// When syncFundingProbeSem saturates, AllowanceOnly still requires
+				// synchronous coordinator admitAllowance approval (SPEC-050-R007) before dispatch.
+				funded, _, semSaturated := s.probePrepaidBalanceStatus(ctx, subject.AccountID)
+				if !funded && !semSaturated {
+					return storage.QuotaDecision{}, nil, false
+				}
+			}
 		}
 	}
 	req.AllowanceOnly = true
@@ -199,6 +219,12 @@ func (s *Server) noteAllowanceResponse(r *http.Request, subject *usageSubject, r
 	day := subject.ReservationCreatedAt.UTC().Format("2006-01-02")
 	if active == "1" || active == "0" {
 		s.noteAllowanceDay(subject.AccountID, day, active == "1")
+		if active == "0" && funding == allowanceFundingAllowance && subject.AllowanceRequired {
+			s.notePrepaid(r.Context(), subject.AccountID)
+			s.maybeProbeAccountFundingAsync(subject.AccountID)
+		} else if active == "0" && s.hasSpendableFunding(subject.AccountID) {
+			s.maybeProbeAccountFundingAsync(subject.AccountID)
+		}
 	}
 	if subject.AllowanceRequired && funding != allowanceFundingAllowance {
 		s.noteAllowanceDay(subject.AccountID, day, false)

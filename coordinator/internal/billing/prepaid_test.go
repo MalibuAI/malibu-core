@@ -303,3 +303,37 @@ func TestPrepaidPendingPaymentsAreBounded(t *testing.T) {
 		t.Fatalf("%d payments got a turn", len(seen))
 	}
 }
+
+func TestHasSpendablePrepaidBalanceFastPathAndHolds(t *testing.T) {
+	_, store := newRequestAndBillingStores(t)
+	ctx := context.Background()
+	if ok, err := store.HasSpendablePrepaidBalance(ctx, "acct_unfunded_free"); err != nil || ok {
+		t.Fatalf("unfunded = (%v, %v)", ok, err)
+	}
+	prepaidAccount(t, store, "acct_spendable", 1_000)
+	if ok, err := store.HasSpendablePrepaidBalance(ctx, "acct_spendable"); err != nil || !ok {
+		t.Fatalf("funded = (%v, %v)", ok, err)
+	}
+	if d := admitPrepaid(t, store, "acct_spendable", "req-all-held", 1_000, true); !d.Held {
+		t.Fatalf("expected hold, got %+v", d)
+	}
+	if ok, err := store.HasSpendablePrepaidBalance(ctx, "acct_spendable"); err != nil || ok {
+		t.Fatalf("held = (%v, %v)", ok, err)
+	}
+	for _, tc := range []struct {
+		id string
+		f  int
+		c  int64
+	}{{"acct_df", 1, 0}, {"acct_cb", 0, 500}} {
+		prepaidAccount(t, store, tc.id, 1_000)
+		if _, err := store.db.ExecContext(ctx, `INSERT INTO promo_credit_balances (account_id, granted_credits, spent_credits) VALUES (?, 500, 0)`, tc.id); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.db.ExecContext(ctx, `INSERT INTO prepaid_stripe_customers (account_id, stripe_customer_id, dispute_frozen, clawback_owed_credits, created_at_utc, updated_at_utc) VALUES (?, ?, ?, ?, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`, tc.id, "c_"+tc.id, tc.f, tc.c); err != nil {
+			t.Fatal(err)
+		}
+		if ok, err := store.HasSpendablePrepaidBalance(ctx, tc.id); err != nil || ok {
+			t.Fatalf("%s = (%v, %v)", tc.id, ok, err)
+		}
+	}
+}

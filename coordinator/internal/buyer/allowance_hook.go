@@ -30,9 +30,51 @@ const (
 
 	// allowanceHookTimeout bounds the admission and close writes so a slow
 	// billing database never holds a chat request.
-	allowanceHookTimeout = 2 * time.Second
-	maxAllowanceTokens   = 1_000_000_000
+	allowanceHookTimeout       = 2 * time.Second
+	maxAllowanceTokens         = 1_000_000_000
+	spendablePrepaidHintTTL    = 15 * time.Second
+	spendablePrepaidHintNegTTL = 3 * time.Second
+	spendableHintSweepEvery    = 1024
 )
+
+type spendablePrepaidHintEntry struct {
+	spendable bool
+	until     time.Time
+}
+
+func (s *Server) cachedSpendablePrepaidBalance(ctx context.Context, billingStore *billing.Store, accountID, externalRequestID string) bool {
+	if billingStore == nil || accountID == "" {
+		return false
+	}
+	now := s.now()
+	if v, ok := s.spendablePrepaidHint.Load(accountID); ok {
+		if e := v.(spendablePrepaidHintEntry); now.Before(e.until) {
+			return e.spendable
+		}
+	}
+	spendable, balErr := billingStore.HasSpendablePrepaidBalance(ctx, accountID)
+	if balErr != nil {
+		s.log.Warn().Err(balErr).Str("request_id", externalRequestID).Msg("allowance funding check failed")
+		return false
+	}
+	ttl := spendablePrepaidHintNegTTL
+	if spendable {
+		ttl = spendablePrepaidHintTTL
+	}
+	s.spendablePrepaidHint.Store(accountID, spendablePrepaidHintEntry{
+		spendable: spendable,
+		until:     now.Add(ttl),
+	})
+	if s.spendablePrepaidHintWrites.Add(1)%spendableHintSweepEvery == 0 {
+		s.spendablePrepaidHint.Range(func(k, v any) bool {
+			if !now.Before(v.(spendablePrepaidHintEntry).until) {
+				s.spendablePrepaidHint.CompareAndDelete(k, v)
+			}
+			return true
+		})
+	}
+	return spendable
+}
 
 func parseAllowanceTokens(raw string) (int64, bool) {
 	v, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
@@ -133,6 +175,10 @@ func (s *Server) admitAllowance(w http.ResponseWriter, r *http.Request, rec *bil
 	}
 	active := "0"
 	if decision.HasAllowance {
+		active = "1"
+	} else if !required && decision.Funding != billing.AllowanceFundingRefused && s.cachedSpendablePrepaidBalance(ctx, billingStore, accountID, externalRequestID) {
+		// Passively funded accounts (promo or paid credits) signal allowance activity on
+		// ordinary free-tier responses so the gateway enables single-model overage cleanly.
 		active = "1"
 	}
 	w.Header().Set(allowanceActiveHeader, active)

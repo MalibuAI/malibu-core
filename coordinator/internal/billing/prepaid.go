@@ -250,6 +250,31 @@ func (s *Store) PrepaidBalanceFor(ctx context.Context, accountID string) (Prepai
 	return prepaidBalance(ctx, s.db, accountID)
 }
 
+// HasSpendablePrepaidBalance reports whether accountID currently has any
+// spendable paid or promo credit (> 0 Available). A fast primary-key pre-check
+// rejects accounts with zero gross unspent balance before scanning holds,
+// routed charges, or media tables, keeping unfunded free-tier hot paths O(1).
+func (s *Store) HasSpendablePrepaidBalance(ctx context.Context, accountID string) (bool, error) {
+	if accountID == "" {
+		return false, nil
+	}
+	var grossPositive bool
+	if err := s.db.QueryRowContext(ctx, `
+SELECT (COALESCE((SELECT paid_credits - spent_credits FROM prepaid_balances WHERE account_id = ?1), 0) > 0)
+    OR (COALESCE((SELECT granted_credits - spent_credits FROM promo_credit_balances WHERE account_id = ?1), 0) > 0)`,
+		accountID).Scan(&grossPositive); err != nil {
+		return false, fmt.Errorf("prepaid: spendable precheck: %w", err)
+	}
+	if !grossPositive {
+		return false, nil
+	}
+	bal, err := prepaidBalance(ctx, s.db, accountID)
+	if err != nil {
+		return false, err
+	}
+	return !bal.StripeBlocked() && bal.Available() > 0, nil
+}
+
 // BeginPrepaidPayment records a payment authorization before it is settled, so
 // a crash in between never loses it. The same authorization sent again for the
 // same account returns the stored payment.

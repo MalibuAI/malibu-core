@@ -173,6 +173,9 @@ func (s *Server) admitChatStart(w http.ResponseWriter, r *http.Request, accountI
 		"limit_rps", requestRate.Limit,
 		"retry_after_s", requestRate.RetryAfterSeconds,
 	)
+	if d := demandTelemetryFromContext(r.Context()); d != nil {
+		d.markGatewayFailure(http.StatusTooManyRequests, "account_request_rate_exceeded")
+	}
 	setConcurrencyRateLimitHeaders(w, requestRate.Limit, requestRate.Remaining, requestRate.RetryAfterSeconds, s.now())
 	writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "account_request_rate_exceeded", "Account request rate limit exceeded")
 	return false
@@ -224,6 +227,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	// long generations. It is now a single cancel funnel with re-armable
 	// per-phase budgets; the admission phase is armed here and narrowed or
 	// replaced once the request is parsed.
+	r = r.WithContext(withPrepaidProbeHint(r.Context()))
 	deadlines := newRequestDeadlines(r.Context())
 	defer deadlines.Stop()
 	deadlines.armPhaseFromStart(deadlinePhaseAdmission, s.cfg.CoordinatorAdmissionTimeout())
@@ -559,6 +563,9 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 		demand.resetForFallbackAttempt()
 		sw.resetForFallbackAttempt()
+		if hint := prepaidProbeHintFromContext(r.Context()); hint != nil {
+			*hint = prepaidProbeHint{}
+		}
 		// Each candidate decides afresh whether structured thinking may be
 		// surfaced; only a routed Claude leg turns it back on.
 		if adapter := anthropicMessagesAdapterFromContext(r.Context()); adapter != nil {
@@ -866,7 +873,7 @@ func (s *Server) dispatchSingleModelChat(
 		concurrencyErrCode = "demo_concurrency_exceeded"
 		concurrencyErrMsg = "Demo concurrency limit exceeded"
 	}
-	releaseModelSlot, slotErr := s.acquireModelSlot(upCtx, model, subject.AccountID, concurrencyLimit)
+	releaseModelSlot, slotErr := s.acquireModelSlotFor(upCtx, model, subject.AccountID, concurrencyLimit, subject.PrepaidAccount && dailyQuota == 0, authn.WalletSession != nil)
 	if slotErr != nil {
 		// Nothing ran. A swarm row here would block the row of a retry, or of
 		// an in-flight original, with the same request ID. A hosted seat has
@@ -876,7 +883,7 @@ func (s *Server) dispatchSingleModelChat(
 			return
 		}
 		if errors.Is(slotErr, errAccountConcurrency) {
-			if !authn.Demo && !isInstantSignupAccount(subject.AccountID) && s.isFreeAccountBoundedForModel(subject.AccountID, model) {
+			if !authn.Demo && authn.WalletSession == nil && !isInstantSignupAccount(subject.AccountID) && s.isFreeAccountBoundedForModel(subject.AccountID, model) {
 				s.maybeProbeAccountFundingAsync(subject.AccountID)
 			}
 			setConcurrencyRateLimitHeaders(w, concurrencyLimit, 0, concurrencyRetryAfterSeconds, s.now())
@@ -904,7 +911,10 @@ func (s *Server) dispatchSingleModelChat(
 	var decision storage.QuotaDecision
 	var sessionDecision storage.WalletSessionAdmissionDecision
 	var err error
-	markFallbackCoordinatorLane(r)
+	allowanceTried := false
+	if authn.WalletSession != nil || authn.Demo {
+		markFallbackCoordinatorLane(r)
+	}
 	if authn.WalletSession != nil {
 		sessionDecision, err = s.admitWalletSessionInference(r, authn.WalletSession, originalBody, model, reservationTokens, dailyQuota, window, subject.ReservationCreatedAt, s.now().Add(reservationMaxAge))
 		decision = sessionDecision.AccountQuota
@@ -919,11 +929,20 @@ func (s *Server) dispatchSingleModelChat(
 			// SPEC-050-R007: the paid quota is spent, but an account with an
 			// allowance today may still be funded from the allowance alone.
 			if allowanceDecision, allowanceErr, tried := s.reserveAllowanceOnly(r.Context(), &subject, quotaReq); tried {
+				allowanceTried = true
 				decision, err = allowanceDecision, allowanceErr
 			}
 		}
 	}
+	freeQuotaFallbackEligible := !authn.Demo && authn.WalletSession == nil && !subject.PrepaidAccount && dailyQuota > 0 && !subject.AllowanceRequired && !allowanceTried
+	isFreeQuotaRefusal := freeQuotaFallbackEligible && !decision.Admitted && errors.Is(err, storage.ErrQuotaExceeded)
+	if !isFreeQuotaRefusal {
+		markFallbackCoordinatorLane(r)
+	}
 	if errors.Is(err, storage.ErrQuotaExceeded) {
+		if freeQuotaFallbackEligible {
+			markFallbackFreeQuotaExhausted(r)
+		}
 		demand.markGatewayFailure(http.StatusTooManyRequests, "quota_exhausted")
 		writeQuotaExhausted(w, decision)
 		return
@@ -932,7 +951,8 @@ func (s *Server) dispatchSingleModelChat(
 		s.refundWalletAwareReservation(subject, requestID(r))
 	}
 	// Belt-and-suspenders: if the store returned an unexpected error but the
-	// decision already shows quota exceeded, surface 429 rather than 500.
+	// decision already shows quota exceeded, surface 429 rather than 500
+	// without unlocking models fallback (coordinator lane stays marked).
 	if err != nil && !decision.Admitted && decision.RemainingTokens == 0 && decision.LimitTokens > 0 {
 		demand.markGatewayFailure(http.StatusTooManyRequests, "quota_exhausted")
 		writeQuotaExhausted(w, decision)
@@ -999,7 +1019,7 @@ func (s *Server) dispatchSingleModelChat(
 	})
 	if errors.Is(concurrencyErr, storage.ErrQuotaExceeded) {
 		s.refundWalletAwareReservation(subject, requestID(r))
-		if !authn.Demo && !isInstantSignupAccount(subject.AccountID) && s.isFreeAccountBoundedForModel(subject.AccountID, model) {
+		if !authn.Demo && authn.WalletSession == nil && !isInstantSignupAccount(subject.AccountID) && s.isFreeAccountBoundedForModel(subject.AccountID, model) {
 			s.maybeProbeAccountFundingAsync(subject.AccountID)
 		}
 		slog.Warn("chat completion concurrency limited",

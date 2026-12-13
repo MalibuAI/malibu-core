@@ -709,6 +709,19 @@ func (s *Store) requestSettlementFinalityHot(ctx context.Context, accountScope, 
 	return finality, true, nil
 }
 
+// directRequestIDWithinReservationWindowSQL disqualifies idx_request_log_account_id
+// and ts_utc indexes with unary `+`: without sqlite_stat1 stats SQLite prefers
+// idx_request_log_account_id, and under empty/NULL-skewed sqlite_stat1 stats it
+// can flip to idx_request_log_recovery_ts_id instead of idx_request_log_request_id_id.
+func directRequestIDWithinReservationWindowSQL() string {
+	return `
+SELECT COUNT(*)
+  FROM request_log
+ WHERE +account_id = ?
+   AND request_id = ?
+   AND ` + sqliteTimeSince("+ts_utc")
+}
+
 func (s *Store) directRequestIDWithinReservationWindow(ctx context.Context, accountID, requestID string, notBeforeUnixMS int64) (bool, error) {
 	if notBeforeUnixMS <= 0 {
 		return true, nil
@@ -720,12 +733,7 @@ func (s *Store) directRequestIDWithinReservationWindow(ctx context.Context, acco
 	ctx, cancel := context.WithTimeout(ctx, settlementFinalityReadTimeout)
 	defer cancel()
 	var n int
-	err := s.reader().QueryRowContext(ctx, `
-SELECT COUNT(*)
-  FROM request_log
- WHERE account_id = ?
-   AND request_id = ?
-   AND `+sqliteTimeSince("ts_utc"),
+	err := s.reader().QueryRowContext(ctx, directRequestIDWithinReservationWindowSQL(),
 		accountID,
 		requestID,
 		sqliteTimeText(time.UnixMilli(notBeforeUnixMS)),

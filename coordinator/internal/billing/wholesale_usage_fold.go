@@ -35,6 +35,27 @@ const (
 	// (identity) or did not resolve (timestamp: the statement fails closed
 	// with ErrWholesaleNoGeneration, as it did on the row).
 	wholesaleNoSnapshot = int64(-1)
+
+	// Disqualify idx_request_log_account_id with unary `+`: in the keyset scan
+	// skewed sqlite_stat1 stats can push SQLite onto that partial index with
+	// a TEMP B-TREE sort; in foldWholesaleGroups, without sqlite_stat1 SQLite
+	// prefers that partial index over idx_request_log_request_id_id, turning
+	// per-request queries inside BEGIN IMMEDIATE into full-account scans.
+	wholesaleFoldScanChunkSQL = `
+SELECT rowid, ts_utc, account_id, request_id FROM request_log
+ WHERE ts_utc >= ? AND ts_utc < ?
+   AND NOT (ts_utc = ? AND rowid <= ?)
+   AND +account_id IS NOT NULL
+ ORDER BY ts_utc, rowid
+ LIMIT ?`
+
+	wholesaleFoldYoungCheckSQL = `
+SELECT COUNT(*) FROM request_log
+ WHERE +account_id = ? AND request_id = ? AND julianday(ts_utc) >= julianday(?)`
+
+	wholesaleFoldGroupWhereSQL = `+rl.account_id = ? AND rl.request_id = ?`
+
+	wholesaleFoldDeleteGroupSQL = `DELETE FROM request_log WHERE +account_id = ? AND request_id = ?`
 )
 
 func (s *Store) ensureWholesaleUsageDailyTable(ctx context.Context) error {
@@ -118,13 +139,7 @@ func (s *Store) FoldWholesaleRequestLog(ctx context.Context, cutoff time.Time) (
 		if err := ctx.Err(); err != nil {
 			return deleted, err
 		}
-		rows, err := s.db.QueryContext(ctx, `
-SELECT rowid, ts_utc, account_id, request_id FROM request_log
- WHERE ts_utc >= ? AND ts_utc < ?
-   AND NOT (ts_utc = ? AND rowid <= ?)
-   AND account_id IS NOT NULL
- ORDER BY ts_utc, rowid
- LIMIT ?`, lastTS, cutoffText, lastTS, lastRow, wholesaleFoldScanChunk)
+		rows, err := s.db.QueryContext(ctx, wholesaleFoldScanChunkSQL, lastTS, cutoffText, lastTS, lastRow, wholesaleFoldScanChunk)
 		if err != nil {
 			return deleted, err
 		}
@@ -213,9 +228,7 @@ func (s *Store) foldWholesaleGroups(ctx context.Context, cutoffText string, grou
 		}
 		done++
 		var young int
-		if err := conn.QueryRowContext(ctx, `
-SELECT COUNT(*) FROM request_log
- WHERE account_id = ? AND request_id = ? AND julianday(ts_utc) >= julianday(?)`, g.account, g.request, cutoffText).Scan(&young); err != nil {
+		if err := conn.QueryRowContext(ctx, wholesaleFoldYoungCheckSQL, g.account, g.request, cutoffText).Scan(&young); err != nil {
 			return 0, 0, err
 		}
 		if young > 0 {
@@ -223,7 +236,7 @@ SELECT COUNT(*) FROM request_log
 			// request stays until it leaves together.
 			continue
 		}
-		rows, err := conn.QueryContext(ctx, wholesaleRowsSQL(`rl.account_id = ? AND rl.request_id = ?`), g.account, g.request)
+		rows, err := conn.QueryContext(ctx, wholesaleRowsSQL(wholesaleFoldGroupWhereSQL), g.account, g.request)
 		if err != nil {
 			return 0, 0, err
 		}
@@ -275,7 +288,7 @@ ON CONFLICT(account_id, day_utc, model, exact_snapshot_id, derived_snapshot_id, 
 				return 0, 0, fmt.Errorf("fold wholesale usage: %w", err)
 			}
 		}
-		res, err := conn.ExecContext(ctx, `DELETE FROM request_log WHERE account_id = ? AND request_id = ?`, g.account, g.request)
+		res, err := conn.ExecContext(ctx, wholesaleFoldDeleteGroupSQL, g.account, g.request)
 		if err != nil {
 			return 0, 0, err
 		}

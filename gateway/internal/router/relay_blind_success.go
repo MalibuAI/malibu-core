@@ -242,6 +242,12 @@ func (s *Server) reserveRelayBlindRoute(w http.ResponseWriter, r *http.Request, 
 // settlement owners, without passing ciphertext through the plaintext parser,
 // prompt estimator, id-less dedupe, model rewriter, or retry loop.
 func (s *Server) dispatchRelayBlindChat(w http.ResponseWriter, r *http.Request, raw []byte, account, keyID string, sessionAuth *walletSessionAuth) {
+	// Backstop for every relay-blind dispatch, including the facade-disabled
+	// /v1/responses and /v1/messages mounts: a relay-blind envelope goes to
+	// the provider fleet, which tee and zdr never reach (SPEC-006 §5.4.7).
+	if !refuseTrustTierForFleet(w, r) {
+		return
+	}
 	// SPEC-006-R028: relay-blind and privacy-class requests write no demand
 	// row, whatever order the chat handler sets the row's fields in.
 	if demand := demandTelemetryFromContext(r.Context()); demand != nil {

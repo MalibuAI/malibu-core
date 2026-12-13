@@ -15635,6 +15635,50 @@
       }
     },
     {
+      "requirement_id": "SPEC-006-R035",
+      "spec_id": "SPEC-006",
+      "state": "pending",
+      "implementation": [
+        "gateway/internal/router/trust_tier.go:parseMalibuTrustHeader",
+        "gateway/internal/router/trust_tier.go:filterTrustCandidates",
+        "gateway/internal/router/trust_tier.go:trustTargets",
+        "gateway/internal/router/router_backend.go:willDispatchRouted",
+        "gateway/internal/router/ehbp.go:handleEHBPChat",
+        "gateway/internal/router/trust_tier.go:reconcileTrustWithPrivacyMode",
+        "gateway/internal/router/trust_tier.go:trustEquivalentTargets",
+        "gateway/internal/router/trust_tier.go:refuseMediaTrustTier",
+        "gateway/internal/router/trust_tier.go:refuseTrustTierForFleet",
+        "gateway/internal/router/swarm_completions.go:validateSwarmPolicyHeaders"
+      ],
+      "tests": [
+        "gateway/internal/router/trust_tier_test.go:TestMalibuTrustTEEResolvesBaseModelToTEERouteOnly",
+        "gateway/internal/router/trust_tier_test.go:TestMalibuTrustTEENeverFailsOverToNonTEELeg",
+        "gateway/internal/router/trust_tier_test.go:TestMalibuTrustZDRUsesOnlyFlaggedLegs",
+        "gateway/internal/router/trust_tier_test.go:TestMalibuTrustAcrossEndpoints",
+        "gateway/internal/router/ehbp_test.go:TestGatewayEHBPCoordinatorAndTEERoutes",
+        "gateway/internal/router/trust_tier_test.go:TestParseMalibuTrustHeader",
+        "gateway/internal/router/trust_tier_test.go:TestReconcileTrustWithPrivacyMode",
+        "gateway/internal/router/trust_tier_test.go:TestMalibuTrustTEEFailsClosedWithoutAttestedRoute",
+        "gateway/internal/router/trust_tier_test.go:TestMalibuTrustZDRAcceptsTEERoute",
+        "gateway/internal/router/trust_tier_test.go:TestMalibuTrustRelayBlindRefusesPlaintext",
+        "gateway/internal/router/trust_tier_test.go:TestRefuseMediaTrustTier",
+        "gateway/internal/router/trust_tier_test.go:TestValidateSwarmPolicyHeadersTrustTier",
+        "gateway/internal/router/trust_tier_test.go:TestRefuseTrustTierForFleet",
+        "gateway/internal/router/trust_tier_test.go:TestMalibuTrustRefusesRelayBlindEnvelope",
+        "gateway/internal/router/trust_tier_test.go:TestMalibuTrustTEEWithSortPrivacyResolvesBaseModel",
+        "gateway/internal/router/trust_tier_test.go:TestTrustEquivalentTargets",
+        "gateway/internal/router/trust_tier_test.go:TestMalibuTrustZDRRefusesNonEquivalentFlaggedLeg"
+      ],
+      "journeys": [],
+      "evidence": [],
+      "gap": {
+        "verdict": "UNKNOWN",
+        "owner": "@Augustas11",
+        "issue": "https://github.com/Augustas11/macprovider/issues/1023",
+        "rationale": "Gateway parses X-Malibu-Trust fail-closed, resolves tee/zdr candidates to TEE or operator-flagged zdr legs only, never dispatches tee/zdr to the fleet or coordinator, maps relay-blind onto relay_blind_required, and refuses non-standard tiers on media routes; pending until deployed and verified live."
+      }
+    },
+    {
       "requirement_id": "SPEC-051-R001",
       "spec_id": "SPEC-051",
       "state": "pending",

@@ -420,6 +420,13 @@ func (s *Server) handleEHBPChat(
 		s.handleEHBPTEERequest(w, r, authn, subject, maxAllowed, teeModel, family, streamHint, encBody, demand)
 		return
 	}
+	// The coordinator path serves provider-boundary keys: neither a TEE nor a
+	// zero-data-retention route, so X-Malibu-Trust tee and zdr stop here.
+	if tier := trustTierFromContext(r.Context()); trustTierRequiresRoutedTier(tier) {
+		demand.markGatewayFailure(http.StatusBadRequest, privacyModeUnsatisfied)
+		writeError(w, http.StatusBadRequest, "invalid_request_error", privacyModeUnsatisfied, trustTierUnsatisfiedMessage(tier))
+		return
+	}
 
 	s.handleEHBPCoordinatorRequest(w, r, upCtx, deadlines, authn, subject, dailyQuota, maxAllowed, requestedModel, "", family, streamHint, encBody, timing, demand)
 }
@@ -647,6 +654,9 @@ func (s *Server) handleEHBPTEERequest(
 
 	s.routerBackend.recordSuccess(endpoint)
 	copyEHBPBuyerResponseHeaders(w.Header(), resp.Header, "proxy", streamHint)
+	if tier := trustTierFromContext(r.Context()); trustTierRequiresRoutedTier(tier) {
+		w.Header().Set(malibuTrustHeader, tier)
+	}
 	w.WriteHeader(http.StatusOK)
 	bytesRelayed, streamErr := streamEHBPBinaryBody(w, resp.Body)
 

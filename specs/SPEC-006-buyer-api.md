@@ -1,7 +1,9 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.113 (2026-12-13, Media model discovery in GET /v1/models)
+**Version:** 0.9.114 (2026-12-13, X-Malibu-Trust trust tiers)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.33, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.114 (2026-12-13, Related: MalibuAI/malibu-core#40):** Add `SPEC-006-R035` and §5.4.7: the request header `X-Malibu-Trust` (`standard`, `zdr`, `relay-blind`, `tee`) selects a trust tier independently of the model id on `/v1/chat/completions`, `/v1/responses` and `/v1/messages`, plaintext and EHBP. `tee` serves only the model's attested TEE route (a base model id resolves to its `-tee` route, which is what is billed); `zdr` serves only routed legs an operator flagged `zdr: true` or the attested TEE route; `relay-blind` is `X-MacProvider-Privacy-Mode: relay_blind_required`. Every tier except `standard` fails closed with `400` `privacy_mode_unsatisfied` and never reaches the provider fleet or another leg. New permanent code `invalid_trust_header` (bad value, or a contradicting privacy mode or sort). `tee`/`zdr` also refuse relay-blind envelopes, the privacy class and relay-blind-required accounts, and only use legs equivalent to the billed model. The tier is echoed in the `X-Malibu-Trust` response header on routed and EHBP TEE responses. Media and swarm routes refuse any tier other than `standard`. An explicit `-tee` model id without the header is unchanged and keeps its configured failover.
 
 **Change log v0.9.113 (2026-12-13, Related: MalibuAI/malibu-core#62, MalibuAI/malibu#225):** `GET /v1/models` lists the configured `router_backend.image_models` and `video_models` (`SPEC-006-R032` item 9, `SPEC-006-R033` item 12) with `modality`, `output_modalities` and request-token `capabilities`, so clients can discover media models. Upstream ids, base URLs and keys are never listed, and a media entry never shadows a listed chat model. The chat-only `capabilities.tool_choice: []` default is no longer added to media entries. Clients that treat every listed model as a chat model must filter on `modality` (Malibu Console does so); deploy the client filter before enabling media models.
 
@@ -690,6 +692,9 @@ changing them:
   (§5.5.2, v0.9.110, `Related: MalibuAI/malibu-core#156`); fleet, routed
   (including TEE) and media requests (v0.9.112,
   `Related: MalibuAI/malibu-core#169`).
+- `SPEC-006-R035` — Orthogonal trust tiers: `X-Malibu-Trust` closed
+  vocabulary, fail-closed tier routing and media refusal (§5.4.7, v0.9.114,
+  `Related: MalibuAI/malibu-core#40`).
 
 `requirement_id_migration` is `complete`. R004–R022 are not promoted from
 this close. Signed journey-result evidence is still required before any of
@@ -2300,6 +2305,77 @@ NOT establish image qualification.
    text) in a bounded-capacity, bounded-TTL LRU map to keep multi-turn coding
    sessions on the same healthy, unsaturated upstream leg, spilling over
    cleanly when that leg is unhealthy, saturated, or trips a breaker.
+
+#### 5.4.7 `X-Malibu-Trust` trust tiers (`SPEC-006-R035`, malibu-core#40)
+
+A buyer MAY send `X-Malibu-Trust` on `POST /v1/chat/completions`,
+`/v1/responses` and `/v1/messages`, plaintext or EHBP. Absent means
+`standard`. The value is ASCII-trimmed and case-insensitive; a repeated,
+empty or unknown value is `400` `invalid_trust_header`.
+
+1. `standard`: today's routing, unchanged.
+2. `tee`: each candidate model resolves to its attested TEE route (§5.4.6
+   item 3): the model itself when it is TEE-routed with EHBP enabled on the
+   gateway, else the route whose id is exactly the model's canonical id with
+   `-tee` appended, when that is a TEE route.
+   The resolved route is dispatched and billed. Only upstream legs on the
+   scheme and host of its `ehbp_upstream_url` that serve the billed model may
+   receive the request, including on failover (item 10). A key's
+   `allowed_models` is checked against the resolved route. An EHBP request is served only through the TEE
+   route of its `X-Malibu-Model` (the client encrypted to that route's key, so
+   no `-tee` resolution applies).
+3. `zdr`: each candidate resolves to the model itself when at least one of its
+   routed legs carries the operator flag `zdr: true` (on
+   `router_backend.models[].upstreams[]`, or on the model for its own
+   `base_url` leg; a model-level flag with `upstreams` or without its own
+   `base_url` is a config error), else to its attested TEE route as in item 2.
+   Only flagged legs and attested TEE route legs that serve the billed model
+   (item 10) may receive the request. No leg is flagged by default. The flag asserts the operator's retention agreement with that
+   upstream; it is not attested.
+4. `relay-blind`: the request takes `X-MacProvider-Privacy-Mode:
+   relay_blind_required` (§5.4.4); a plaintext body is refused with `400`
+   `privacy_mode_unsatisfied`. An EHBP request is refused as an explicit
+   privacy mode (`403` `privacy_mode_ehbp_unsupported`, SPEC-054).
+5. `tee` and `zdr` are served only by gateway routed legs. They never reach
+   the provider fleet, the coordinator, fleet-to-routed or routed-to-fleet
+   spillover, relay-blind or privacy-class dispatch, or a leg outside the
+   tier. A `tee` or `zdr` request carrying a relay-blind envelope (well-formed
+   or malformed) or `X-MacProvider-Privacy-Class`, or from an account whose
+   policy requires relay-blind, is refused. When no candidate or leg
+   qualifies the gateway answers `400` `privacy_mode_unsatisfied` before any
+   billing hold. Candidates in a `models` array that do not resolve (including
+   a TEE route with no servable leg) are dropped.
+6. A contradicting `X-MacProvider-Privacy-Mode` (anything but absent or
+   `pool` with `tee`/`zdr`; anything but absent, `pool` or
+   `relay_blind_required` with `relay-blind`) or `relay-blind` with
+   `X-Malibu-Sort: privacy` is `400` `invalid_trust_header`. `tee` with
+   `X-Malibu-Sort: privacy` is served as `tee` (a base model id still
+   resolves to its `-tee` route).
+7. A routed or EHBP TEE response under `tee` or `zdr` carries `X-Malibu-Trust`
+   with the tier (CORS-exposed). A refusal issued after the tier's legs are
+   selected (busy, slot limit, duplicate request id, admission) may also
+   carry it. `/v1/messages` refusals use the Anthropic error shape.
+8. `/v1/images/*`, `/v1/videos`, `/v1/swarm/completions` and
+   `/v1/swarm/batch/completions` refuse any tier other than `standard` with
+   `400` `privacy_mode_unsatisfied` (none of them has a route in any tier),
+   and an invalid header with `invalid_trust_header`.
+9. Backward compatibility: an explicit `-tee` model id without the header is
+   routed exactly as before, including any configured failover legs, which
+   need not be on the TEE host. Only a request with `X-Malibu-Trust: tee` is
+   guaranteed to stay on TEE route legs that serve the billed model.
+10. A leg serves the billed model when, judged against the model's first
+   configured leg before any tier filter, it passes the routed equivalence
+   gate (`verified_equivalent`, `equivalent_group`, strict gating) and is the
+   first leg itself or has the first leg's `upstream_id`. Under `zdr`, a leg
+   the router's own model equivalence accepts (a shared `equivalent_group`,
+   `verified_equivalent: true` on both legs, or normalised-equal
+   `upstream_id`s) also qualifies; under `tee` it does not, since
+   equivalence says nothing about where a leg runs. A tier never promotes a
+   non-equivalent leg to primary.
+
+The prompt still reaches the gateway in plaintext over TLS unless the client
+uses EHBP; `tee` limits where the gateway sends it, and does not by itself
+hide it from the gateway.
 
 ### 5.4a `POST /v1/messages` experimental facade
 

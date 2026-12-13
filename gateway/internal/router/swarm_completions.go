@@ -247,6 +247,13 @@ func compileSwarmFlow(flow string, validNames map[string]struct{}) ([][]string, 
 }
 
 func validateSwarmPolicyHeaders(r *http.Request) (string, string) {
+	// Swarm seats run on the provider fleet: only the standard trust tier is
+	// available (SPEC-006 §5.4.7).
+	if tier, code, msg := parseMalibuTrustHeader(r); code != "" {
+		return code, msg
+	} else if tier != trustTierStandard {
+		return privacyModeUnsatisfied, "X-Malibu-Trust: " + tier + " is not available for swarm orchestration"
+	}
 	if len(r.Header.Values("X-MacProvider-Privacy-Class")) > 0 {
 		return "invalid_swarm_spec", "X-MacProvider-Privacy-Class is not supported on plaintext swarm orchestration endpoints"
 	}

@@ -320,6 +320,15 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", sortErrCode, sortErrMsg)
 		return
 	}
+	trustTier, trustErrCode, trustErrMsg := parseMalibuTrustHeader(r)
+	if trustErrCode == "" {
+		r, trustErrCode, trustErrMsg = reconcileTrustWithPrivacyMode(r, trustTier, sortMode)
+	}
+	if trustErrCode != "" {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", trustErrCode, trustErrMsg)
+		return
+	}
+	r = r.WithContext(withTrustTier(r.Context(), trustTier))
 	if !authn.Demo {
 		var knownQuotaClass string
 		if authn.Bearer != nil {
@@ -383,6 +392,17 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 		s.handleEHBPChat(w, r, upCtx, start, deadlines, authn, subject, accountPrivacyRequired, dailyQuota, maxAllowed, originalBody, timing, demand, &model, &streamMode)
 		return
+	}
+	if trustTierRequiresRoutedTier(trustTier) {
+		// tee/zdr are served only by gateway routed legs; a relay-blind or
+		// privacy-class request (or an account that forces relay-blind) would
+		// go to the provider fleet.
+		_, envelope, malformed := parseRelayBlindEnvelopeProbe(body)
+		if accountPrivacyRequired || envelope || malformed || len(r.Header.Values(privacyClassHeader)) > 0 {
+			demand.markGatewayFailure(http.StatusBadRequest, privacyModeUnsatisfied)
+			writeError(w, http.StatusBadRequest, "invalid_request_error", privacyModeUnsatisfied, trustTierUnsatisfiedMessage(trustTier))
+			return
+		}
 	}
 	requestedPrivacy, privacyOK := gatePrivacyModeBeforeRelayBlindWithPolicy(w, r, body, accountPrivacyRequired, s.privacyClassEnabled())
 	if !privacyOK {
@@ -448,12 +468,24 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	if len(candidates) == 0 && strings.TrimSpace(chat.Model) != "" {
 		candidates = []string{strings.TrimSpace(chat.Model)}
 	}
-	if sortMode == sortModePrivacy {
+	// Under X-Malibu-Trust: tee the trust resolution below is the stricter
+	// TEE-only filter and also maps a base model to its -tee route, so the
+	// redundant sort privacy filter must not refuse the base id first.
+	if sortMode == sortModePrivacy && trustTier != trustTierTEE {
 		candidates = s.filterPrivacyCandidates(candidates)
 		if len(candidates) == 0 {
 			model = chat.Model
 			demand.markGatewayFailure(http.StatusBadRequest, privacyModeUnsatisfied)
 			writeError(w, http.StatusBadRequest, "invalid_request_error", privacyModeUnsatisfied, "X-Malibu-Sort: privacy requires an attested TEE route")
+			return
+		}
+	}
+	if trustTierRequiresRoutedTier(trustTier) {
+		candidates = s.filterTrustCandidates(candidates, trustTier)
+		if len(candidates) == 0 {
+			model = chat.Model
+			demand.markGatewayFailure(http.StatusBadRequest, privacyModeUnsatisfied)
+			writeError(w, http.StatusBadRequest, "invalid_request_error", privacyModeUnsatisfied, trustTierUnsatisfiedMessage(trustTier))
 			return
 		}
 	}
@@ -598,6 +630,12 @@ func (s *Server) dispatchSingleModelChat(
 			_ = modelCfg
 			return
 		}
+	}
+	// X-Malibu-Trust tee and zdr never reach the fleet or the coordinator.
+	if tier := trustTierFromContext(r.Context()); trustTierRequiresRoutedTier(tier) {
+		demand.markGatewayFailure(http.StatusBadRequest, privacyModeUnsatisfied)
+		writeError(w, http.StatusBadRequest, "invalid_request_error", privacyModeUnsatisfied, trustTierUnsatisfiedMessage(tier))
+		return
 	}
 	// SPEC-042-R002: authorize any Trusted Pool selection BEFORE quota
 	// reservation or dispatch. Resolves to "" (global, byte-identical) when the

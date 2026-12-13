@@ -7879,6 +7879,7 @@ var gatewayEmittedErrorCodes = []string{
 	"video_not_ready", "video_already_completed", "video_expired", "video_request_rejected",
 	"video_input_unpriced", "invalid_video_input", "video_input_requires_paid_account",
 	"context_length_exceeded",
+	"invalid_trust_header", "invalid_sort_header",
 	"account_blocked", "account_inactive", "account_concurrency_exceeded", "account_create_failed",
 	"account_lookup_failed", "account_request_rate_exceeded", "admin_state_write_failed",
 	"api_key_issuance_failed", "api_key_lookup_failed", "api_key_not_found",

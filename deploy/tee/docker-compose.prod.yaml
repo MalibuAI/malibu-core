@@ -96,7 +96,7 @@ x-malibu-templates:
     limits:
       model_shared_concurrency:
         zai-org/glm-5.3-flash-uncensored:
-          max_in_flight: 4
+          max_in_flight: 7
           exempt_account_ids:
     @@CONCURRENCY_EXEMPT_IDS_YAML@@
       model_max_output_tokens:

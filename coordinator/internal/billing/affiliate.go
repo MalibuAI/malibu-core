@@ -955,6 +955,14 @@ SELECT referrer_account_id, referred_account_id
 }
 
 func (s *Store) accrueAffiliateCommissionTx(ctx context.Context, conn *sql.Conn, accountID, sourceType, sourceRefID, model, normalizedModel string, usdcSpendCredits, totalGrossCredits, providerCredits int64, now time.Time) error {
+	eligibleUSDC, err := debitCryptoHeadroomTx(ctx, conn, accountID, usdcSpendCredits)
+	if err != nil {
+		return err
+	}
+	return s.accrueAffiliateCommissionEligibleTx(ctx, conn, accountID, sourceType, sourceRefID, model, normalizedModel, min(usdcSpendCredits, eligibleUSDC), totalGrossCredits, providerCredits, now)
+}
+
+func (s *Store) accrueAffiliateCommissionEligibleTx(ctx context.Context, conn *sql.Conn, accountID, sourceType, sourceRefID, model, normalizedModel string, usdcSpendCredits, totalGrossCredits, providerCredits int64, now time.Time) error {
 	cfg := s.AffiliateConfig()
 	if !cfg.Enabled || usdcSpendCredits <= 0 {
 		return nil
@@ -977,18 +985,6 @@ SELECT referrer_account_id, blocked_reason
 		return err
 	} else if reason != "" {
 		return blockAttributionTx(ctx, conn, accountID, reason)
-	}
-
-	// SPEC-052-R008: Stripe card deposits are excluded from withdrawable crypto
-	// affiliate commissions in v1 (reversible via chargeback). If the account has
-	// any Stripe deposits, cap commissionable spend strictly to non-Stripe
-	// (crypto) deposits minus prior non-promo prepaid spend across all paths.
-	usdcSpendCredits, err = remainingCryptoEligibleTx(ctx, conn, accountID, usdcSpendCredits)
-	if err != nil {
-		return err
-	}
-	if usdcSpendCredits <= 0 {
-		return nil
 	}
 
 	payingCount, err := activePayingReferralsTx(ctx, conn, cfg, referrerID)

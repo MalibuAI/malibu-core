@@ -884,21 +884,20 @@ INSERT INTO routed_billing_charges (
 				return err
 			}
 			alertEnqueued = alertEnqueued || enqueued
-			// Never pay affiliate commission on top of seller-served payouts so total
-			// treasury outflow stays bounded below 100% of collected USDC.
-			if usdcCharge > 0 && !hold.WholesaleApplied && supplierOfferID == "" {
-				refID := fmt.Sprintf("routed:%d:%s", chargeID, hold.RequestID)
-				if err := s.accrueAffiliateCommissionTx(ctx, conn, hold.AccountID, "routed", refID, hold.Model, hold.NormalizedModel, usdcCharge, grossCredits, 0, in.Now); err != nil {
+			// Consume up to usdcCharge from the persisted unspent crypto headroom pool
+			// once per settled USDC charge so Stripe spend before a later crypto deposit
+			// never drains the future crypto pool.
+			if usdcCharge > 0 {
+				eligibleUSDC, err = debitCryptoHeadroomTx(ctx, conn, hold.AccountID, usdcCharge)
+				if err != nil {
 					return err
 				}
 			}
-			eligibleUSDC = usdcCharge
-			// Exclude reversible Stripe card deposits from minting irreversible
-			// Base USDC payouts (both affiliate commissions and seller payouts)
-			// by deducting all prior non-promo prepaid spend across fleet, routed, and media.
-			if usdcCharge > 0 && supplierOfferID != "" {
-				eligibleUSDC, err = remainingCryptoEligibleTx(ctx, conn, hold.AccountID, usdcCharge)
-				if err != nil {
+			// Never pay affiliate commission on top of seller-served payouts so total
+			// treasury outflow stays bounded below 100% of collected USDC.
+			if eligibleUSDC > 0 && !hold.WholesaleApplied && supplierOfferID == "" {
+				refID := fmt.Sprintf("routed:%d:%s", chargeID, hold.RequestID)
+				if err := s.accrueAffiliateCommissionEligibleTx(ctx, conn, hold.AccountID, "routed", refID, hold.Model, hold.NormalizedModel, eligibleUSDC, grossCredits, 0, in.Now); err != nil {
 					return err
 				}
 			}
@@ -1198,12 +1197,9 @@ SELECT EXISTS(SELECT 1 FROM prepaid_stripe_payments WHERE account_id = ?)`, acco
 		return false, PrepaidBalance{}, 0, 0, fmt.Errorf("billing: lookup stripe deposits: %w", err)
 	}
 	hasStripe = hasStripeInt == 1
-	if !hasStripe {
-		return false, PrepaidBalance{}, 0, 0, nil
-	}
 	bal, err = prepaidBalance(ctx, conn, accountID)
 	if err != nil {
-		return true, PrepaidBalance{}, 0, 0, fmt.Errorf("billing: lookup prepaid balance for crypto headroom: %w", err)
+		return hasStripe, PrepaidBalance{}, 0, 0, fmt.Errorf("billing: lookup prepaid balance for crypto headroom: %w", err)
 	}
 	var alreadyCommissioned, alreadySupplierSpend int64
 	if err = conn.QueryRowContext(ctx, `
@@ -1211,46 +1207,37 @@ SELECT COALESCE((SELECT SUM(amount_credits) FROM prepaid_payments WHERE account_
        COALESCE((SELECT SUM(paid_spend_credits) FROM affiliate_ledger WHERE referred_account_id = ?1 AND status <> 'void'), 0),
        COALESCE((SELECT SUM(rcs.eligible_usdc_credits) FROM routed_charge_suppliers rcs JOIN routed_billing_charges rc ON rc.charge_id = rcs.charge_id WHERE rc.account_id = ?1), 0)`,
 		accountID).Scan(&cryptoPaid, &alreadyCommissioned, &alreadySupplierSpend); err != nil {
-		return true, PrepaidBalance{}, 0, 0, fmt.Errorf("billing: lookup crypto eligible spend: %w", err)
+		return hasStripe, PrepaidBalance{}, 0, 0, fmt.Errorf("billing: lookup crypto eligible spend: %w", err)
 	}
-	return true, bal, cryptoPaid, alreadyCommissioned + alreadySupplierSpend, nil
+	return hasStripe, bal, cryptoPaid, alreadyCommissioned + alreadySupplierSpend, nil
 }
 
 // unspentCryptoHeadroomTx computes remaining unspent crypto USDC deposit headroom
-// at admit time so accounts with older Stripe deposits can still route on fresh crypto.
+// at admit time so accounts with older Stripe deposits (even after spending Stripe
+// before a fresh crypto deposit) can still route on fresh crypto.
 func unspentCryptoHeadroomTx(ctx context.Context, conn *sql.Conn, accountID string) (int64, bool, error) {
+	var hasStripeInt int
+	if err := conn.QueryRowContext(ctx, `
+SELECT EXISTS(SELECT 1 FROM prepaid_stripe_payments WHERE account_id = ?)`, accountID).Scan(&hasStripeInt); err != nil {
+		return 0, false, fmt.Errorf("billing: lookup stripe deposits: %w", err)
+	}
+	if hasStripeInt == 0 {
+		return 0, false, nil
+	}
 	hasStripe, bal, cryptoPaid, alreadyAttribs, err := cryptoHeadroomQueryTx(ctx, conn, accountID)
 	if err != nil || !hasStripe {
 		return 0, hasStripe, err
 	}
-	priorConsumed := max(bal.SpentCredits+bal.HeldCredits, alreadyAttribs)
-	return max(cryptoPaid-priorConsumed, 0), true, nil
-}
-
-// remainingCryptoEligibleTx enforces SPEC-052-R008 symmetrically across both seller
-// payouts and affiliate commissions: when an account has any Stripe card deposit,
-// only irreversible non-Stripe (crypto) deposits minus prior non-promo prepaid spend
-// across fleet, routed, media, supplier payouts, and commissions remain eligible.
-// prepaidBalance.SpentCredits strictly excludes promo credits (subtracting
-// promo_credit_charges.promo_credits for routed/media charges while chargePrepaidHold
-// only increments prepaid_balances.spent_credits by non-promo usdcCharge).
-// Both CloseRoutedHold and chargePrepaidHold persist the current charge row before
-// calling this helper, so bal.SpentCredits already includes currentUSDCSpend.
-func remainingCryptoEligibleTx(ctx context.Context, conn *sql.Conn, accountID string, currentUSDCSpend int64) (int64, error) {
-	if currentUSDCSpend <= 0 {
-		return 0, nil
+	var remaining int64
+	err = conn.QueryRowContext(ctx, `SELECT remaining_credits FROM prepaid_crypto_headroom WHERE account_id = ?`, accountID).Scan(&remaining)
+	if errors.Is(err, sql.ErrNoRows) {
+		priorConsumed := max(bal.SpentCredits, alreadyAttribs)
+		remaining = max(cryptoPaid-priorConsumed, 0)
+	} else if err != nil {
+		return 0, true, fmt.Errorf("billing: lookup persisted crypto headroom: %w", err)
 	}
-	hasStripe, bal, cryptoPaid, alreadyAttribs, err := cryptoHeadroomQueryTx(ctx, conn, accountID)
-	if err != nil {
-		return 0, err
-	}
-	if !hasStripe {
-		return currentUSDCSpend, nil
-	}
-	priorPrepaidSpend := max(bal.SpentCredits-currentUSDCSpend, 0)
-	priorConsumed := max(priorPrepaidSpend, alreadyAttribs)
-	remainingCryptoEligible := max(cryptoPaid-priorConsumed, 0)
-	return min(currentUSDCSpend, remainingCryptoEligible), nil
+	attribCap := max(cryptoPaid-alreadyAttribs, 0)
+	return max(min(remaining, attribCap)-bal.HeldCredits, 0), true, nil
 }
 
 // isSelfDealingSupplierTx prevents cross-namespace buyer/seller self-dealing by

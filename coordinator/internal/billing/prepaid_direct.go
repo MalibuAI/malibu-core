@@ -476,6 +476,9 @@ ON CONFLICT(account_id) DO UPDATE SET paid_credits = paid_credits + excluded.pai
 			accountID, amountCredits); err != nil {
 			return fmt.Errorf("prepaid: direct balance credit: %w", err)
 		}
+		if err := creditCryptoHeadroomTx(ctx, conn, accountID, amountCredits); err != nil {
+			return err
+		}
 		bonus, err := maybeGrantReferralFirstDepositBonusTx(ctx, conn, s.AffiliateConfig(), accountID, payerLower, amountCredits, now)
 		if err != nil {
 			return err

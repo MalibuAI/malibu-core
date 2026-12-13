@@ -185,6 +185,9 @@ func (s *Store) ensurePrepaidTables(ctx context.Context) error {
 	if _, err := s.db.ExecContext(ctx, prepaidSchema); err != nil {
 		return fmt.Errorf("prepaid schema: %w", err)
 	}
+	if err := s.ensureCryptoHeadroomTables(ctx); err != nil {
+		return err
+	}
 	return s.ensurePrepaidStripeTables(ctx)
 }
 
@@ -343,6 +346,9 @@ INSERT INTO prepaid_balances (account_id, paid_credits) VALUES (?, ?)
 ON CONFLICT(account_id) DO UPDATE SET paid_credits = paid_credits + excluded.paid_credits`, accountID, amountCredits)
 		if err != nil {
 			return fmt.Errorf("prepaid: balance credit: %w", err)
+		}
+		if err := creditCryptoHeadroomTx(ctx, conn, accountID, amountCredits); err != nil {
+			return err
 		}
 		if _, err := maybeGrantReferralFirstDepositBonusTx(ctx, conn, s.AffiliateConfig(), accountID, payer, amountCredits, now); err != nil {
 			return err
@@ -676,8 +682,13 @@ INSERT INTO prepaid_balances (account_id, paid_credits, spent_credits) VALUES (?
 ON CONFLICT(account_id) DO UPDATE SET spent_credits = spent_credits + excluded.spent_credits`, accountID, usdcCharge); err != nil {
 				return fmt.Errorf("prepaid: charge balance: %w", err)
 			}
-			if paidBackedUSDC > 0 {
-				if err := s.accrueAffiliateCommissionTx(ctx, conn, accountID, "fleet", "fleet:"+accountID+":"+requestID, model, model, paidBackedUSDC, credits, providerCredits, now); err != nil {
+			eligibleUSDC, err := debitCryptoHeadroomTx(ctx, conn, accountID, usdcCharge)
+			if err != nil {
+				return err
+			}
+			eligiblePaidUSDC := min(paidBackedUSDC, eligibleUSDC)
+			if eligiblePaidUSDC > 0 {
+				if err := s.accrueAffiliateCommissionEligibleTx(ctx, conn, accountID, "fleet", "fleet:"+accountID+":"+requestID, model, model, eligiblePaidUSDC, credits, providerCredits, now); err != nil {
 					return err
 				}
 			}

@@ -160,6 +160,7 @@ type Server struct {
 	prepaidZeroProbeMu     sync.Mutex
 	prepaidZeroProbe       map[string]time.Time
 	prepaidWalletSyncProbe map[string]time.Time
+	prepaidProbeInFlight   map[string]struct{}
 	rateCardDerivedMu      sync.Mutex
 	rateCardDerived        *publicRateCardDerivedCache
 

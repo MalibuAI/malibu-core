@@ -301,15 +301,25 @@ shared-`PayTo` `wallet`-mode intents (`POST /v1/balance/deposit-intent` with
   - `CreditBaseHDDeposit` persists idempotently in `prepaid_payments` keyed by
     `("base_hd", tx_hash_lower, pay_to_lower)` so exchange batch withdrawal
     transactions paying multiple users credit each recipient cleanly while
-    preventing double-credits, and applies promo/referral bonuses without
-    treating shared exchange hot-wallet `Transfer.from` addresses as user
-    wallets in `accountWalletsTx` / supplier self-dealing checks.
+    preventing double-credits, and applies promo/referral bonuses with
+    asymmetric self-referral / self-dealing wallet matching
+    (`accountVerifiedWalletsTx` vs `accountBaseHDPayersTx`, and
+    `loadWalletsForAccountSplit` in FLOP): `tx:base_hd:%` payers of one
+    account are intentionally NOT intersected directly against `tx:base_hd:%`
+    payers of another account so shared centralized-exchange omnibus hot wallets
+    never penalize unrelated buyers, while any verified account wallet
+    (`account_payout_wallets`, `account_wallet_links`, `provider_payout_addresses`,
+    or non-`base_hd` deposits excluding Stripe) is still matched against `tx:base_hd:%`
+    payers alongside GitHub identity checks and capped non-withdrawable
+    first-deposit promo bonuses.
   - Bounded background reconciliation (`reconcileBaseHDDeposits`, 24h watch
-    window, 15 addresses/tick, 2s per-address timeout) verifies `chain_id == 8453`,
-    polls all configured Base RPCs with adaptive block-range halving
-    (`discoverBaseHDTxHashesAdaptive`), rotates failing/flooded accounts via
-    `TouchBaseHDWatchCheck` so one noisy address cannot starve others, keeps a
+    window, 15 addresses/tick, 500-block max log slice per tick, 2s per-address timeout) verifies `chain_id == 8453`,
+    polls all configured Base RPCs with adaptive block-range halving scoped to
+    range/limit RPC errors (`discoverBaseHDTxHashesAdaptive`), rotates failing/flooded
+    accounts via `TouchBaseHDWatchCheck` so one noisy address cannot starve others, keeps a
     3-block scan overlap behind `confirmedTip` alongside an unconditional
-    non-skipping watermark on interruptions, and re-evaluates
+    non-skipping watermark on live interruptions (without letting historical
+    re-evaluated dust rows freeze forward progress), and re-evaluates
     `below_min_deposit` rows in `prepaid_base_hd_rejected_txs` when
-    `min_deposit_credits` is lowered (`ReevaluableBaseHDRejectedTxHashes`).
+    `min_deposit_credits` is lowered (`ReevaluableBaseHDRejectedTxHashes`), pruning
+    settled rows inside `CreditBaseHDDeposit`.

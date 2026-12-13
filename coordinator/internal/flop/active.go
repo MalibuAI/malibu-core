@@ -790,8 +790,8 @@ func loadWalletsForAccountSplit(ctx context.Context, db *sql.DB, tables map[stri
 		sql     string
 		target  map[string]bool
 	}{
-		{tables["prepaid_payments"], `SELECT DISTINCT lower(payer) FROM prepaid_payments WHERE account_id = ? AND COALESCE(payer, '') != '' AND nonce NOT LIKE 'tx:base_hd:%'`, verifiedOut},
-		{tables["prepaid_payments"], `SELECT DISTINCT lower(payer) FROM prepaid_payments WHERE account_id = ? AND COALESCE(payer, '') != '' AND nonce LIKE 'tx:base_hd:%'`, baseHDOut},
+		{tables["prepaid_payments"], `SELECT DISTINCT lower(payer) FROM prepaid_payments WHERE account_id = ? AND COALESCE(payer, '') != '' AND lower(payer) <> 'stripe' AND COALESCE(nonce, '') NOT LIKE 'tx:base_hd:%' AND COALESCE(nonce, '') NOT LIKE 'stripe:%'`, verifiedOut},
+		{tables["prepaid_payments"], `SELECT DISTINCT lower(payer) FROM prepaid_payments WHERE account_id = ? AND COALESCE(payer, '') != '' AND COALESCE(nonce, '') LIKE 'tx:base_hd:%'`, baseHDOut},
 		{tables["account_payout_wallets"], `SELECT DISTINCT lower(wallet_address) FROM account_payout_wallets WHERE account_id = ? AND COALESCE(wallet_address, '') != ''`, verifiedOut},
 		{tables["account_wallet_links"], `SELECT DISTINCT lower(wallet_address) FROM account_wallet_links WHERE account_id = ? AND COALESCE(wallet_address, '') != ''`, verifiedOut},
 	}

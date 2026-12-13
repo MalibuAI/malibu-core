@@ -32,6 +32,7 @@ type fakeBaseHDChain struct {
 	failRangeAbove uint64
 	omitLogHashes  map[string]bool
 	receiptCalls   map[string]int
+	logCalls       int
 }
 
 func (c *fakeBaseHDChain) ChainID(context.Context) (uint64, error) {
@@ -77,6 +78,7 @@ func (c *fakeBaseHDChain) TransactionReceipt(_ context.Context, hash string) (*p
 func (c *fakeBaseHDChain) LogTransactions(_ context.Context, _ string, topics []string, from, to uint64) ([]string, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.logCalls++
 	if c.logErr != nil {
 		return nil, c.logErr
 	}
@@ -660,5 +662,59 @@ func TestServiceBaseHD_ReevaluateSixDustTxsWithoutStarvation(t *testing.T) {
 	rem, err := bs.ReevaluableBaseHDRejectedTxHashes(context.Background(), "acct_dust6", 250_000, 10)
 	if err != nil || len(rem) != 0 {
 		t.Fatalf("expected all rejected dust rows pruned after crediting, got %+v err=%v", rem, err)
+	}
+}
+
+func TestServiceBaseHD_PrunedReevalDoesNotFreezeWatermarkAndNonRangeFailsFast(t *testing.T) {
+	svc, store, c1, c2 := newTestBaseHDService(t, false)
+	var bs BaseHDDepositStore = store
+
+	rec := doPrepaidReq(svc, http.MethodPost, Prefix+"deposit-intent", "acct_pruned", map[string]any{"mode": "address"})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("assign failed: %d", rec.Code)
+	}
+	var b map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &b)
+	addr := strings.ToLower(b["deposit_address"].(string))
+
+	// Record a dust tx at block 1002 and advance LastCheckedBlock to 1005.
+	c1.head, c2.head = 1010, 1010
+	const dustPruned = "0x5555555555555555555555555555555555555555555555555555555555555555"
+	rcptDust := makeERC20USDCTransferReceipt(1002, struct {
+		from, to string
+		amount   int64
+	}{"0x8888888888888888888888888888888888888888", addr, 400_000})
+	c1.receipts[dustPruned], c2.receipts[dustPruned] = rcptDust, rcptDust
+	svc.reconcileBaseHDDeposits(context.Background(), bs)
+
+	// Lower min deposit and simulate RPC pruning old receipt for block 1002 while adding live deposit at 1010.
+	svc.baseHDMinDepositCredits = 250_000
+	delete(c1.receipts, dustPruned)
+	delete(c2.receipts, dustPruned)
+	c1.head, c2.head = 1014, 1014
+	const liveTx = "0x6666666666666666666666666666666666666666666666666666666666666666"
+	rcptLive := makeERC20USDCTransferReceipt(1010, struct {
+		from, to string
+		amount   int64
+	}{"0x8888888888888888888888888888888888888888", addr, 5_000_000})
+	c1.receipts[liveTx], c2.receipts[liveTx] = rcptLive, rcptLive
+
+	svc.reconcileBaseHDDeposits(context.Background(), bs)
+	bal, _ := store.PrepaidBalanceFor(context.Background(), "acct_pruned")
+	if bal.PaidCredits != 5_000_000 {
+		t.Fatalf("expected liveTx credited despite pruned historical dust retryable: got %d", bal.PaidCredits)
+	}
+	info, _ := bs.GetBaseDepositAddress(context.Background(), "acct_pruned")
+	if info.LastCheckedBlock != 1009 {
+		t.Fatalf("watermark frozen by historical pruned re-eval: got %d, want 1009", info.LastCheckedBlock)
+	}
+
+	// Non-range RPC errors (like 429 rate limit exceeded) fail fast in a single call instead of bisecting.
+	c1.head, c2.head = 1100, 1100
+	c1.logErr = errors.New("429 rate limit exceeded")
+	callsBefore := c1.logCalls
+	svc.reconcileBaseHDDeposits(context.Background(), bs)
+	if c1.logCalls-callsBefore != 1 {
+		t.Fatalf("expected non-range 429 error to fail fast in 1 LogTransactions call, got %d", c1.logCalls-callsBefore)
 	}
 }

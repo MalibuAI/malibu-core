@@ -464,7 +464,12 @@ func tableExistsTx(ctx context.Context, q allowanceDB, name string) (bool, error
 func accountVerifiedWalletsTx(ctx context.Context, q allowanceDB, accountID string) (map[string]bool, error) {
 	wallets := map[string]bool{}
 	rows, err := q.QueryContext(ctx, `
-SELECT DISTINCT lower(payer) FROM prepaid_payments WHERE account_id = ? AND nonce NOT LIKE 'tx:base_hd:%'
+SELECT DISTINCT lower(payer) FROM prepaid_payments
+ WHERE account_id = ?
+   AND COALESCE(payer, '') != ''
+   AND lower(payer) <> 'stripe'
+   AND COALESCE(nonce, '') NOT LIKE 'tx:base_hd:%'
+   AND COALESCE(nonce, '') NOT LIKE 'stripe:%'
 UNION
 SELECT DISTINCT lower(wallet_address) FROM account_payout_wallets WHERE account_id = ?
 UNION
@@ -533,7 +538,7 @@ func accountBaseHDPayersTx(ctx context.Context, q allowanceDB, accountID string)
 	payers := map[string]bool{}
 	rows, err := q.QueryContext(ctx, `
 SELECT DISTINCT lower(payer) FROM prepaid_payments
- WHERE account_id = ? AND nonce LIKE 'tx:base_hd:%' AND COALESCE(payer, '') != ''`, accountID)
+ WHERE account_id = ? AND COALESCE(nonce, '') LIKE 'tx:base_hd:%' AND COALESCE(payer, '') != ''`, accountID)
 	if err != nil {
 		return nil, fmt.Errorf("affiliate: query base hd payers: %w", err)
 	}

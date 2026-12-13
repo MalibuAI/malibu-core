@@ -701,11 +701,12 @@ func (s *Service) reconcileBaseHDDeposits(ctx context.Context, bs BaseHDDepositS
 		startFrom := max(addr.FromBlock, addr.LastCheckedBlock)
 		from := startFrom + 1
 		var (
-			effectiveTo uint64
-			candidates  []string
+			effectiveTo   uint64
+			candidates    []string
+			discoveredSet map[string]bool
 		)
 		if from <= confirmedTip {
-			to := min(confirmedTip, from+2_000-1)
+			to := min(confirmedTip, from+500-1)
 			discovered, effTo, discErr := s.discoverBaseHDTxHashesAdaptive(addrCtx, addr.DepositAddressLow, from, to)
 			if discErr != nil {
 				addrCancel()
@@ -717,6 +718,10 @@ func (s *Service) reconcileBaseHDDeposits(ctx context.Context, bs BaseHDDepositS
 			}
 			effectiveTo = effTo
 			candidates = discovered
+			discoveredSet = make(map[string]bool, len(discovered))
+			for _, h := range discovered {
+				discoveredSet[h] = true
+			}
 		} else {
 			effectiveTo = startFrom
 		}
@@ -771,11 +776,15 @@ func (s *Service) reconcileBaseHDDeposits(ctx context.Context, bs BaseHDDepositS
 				verifiedForAddr++
 				v := verifyBaseHDTransferTx(addrCtx, s.rpcs, txHash, addr.DepositAddressLow, s.baseHDMinConfirmations, s.baseHDMinDepositCredits)
 				if v.retryable || !v.final {
-					hadInterrupt = true
-					if v.blockNumber > startFrom {
-						safeWatermark = min(safeWatermark, v.blockNumber-1)
-					} else {
-						safeWatermark = startFrom
+					// Never let a historical re-evaluated dust rejection (<= startFrom, not in this
+					// tick's live log scan) freeze the forward block watermark when an RPC prunes old logs/receipts.
+					if discoveredSet[txHash] && (v.blockNumber == 0 || v.blockNumber > startFrom) {
+						hadInterrupt = true
+						if v.blockNumber > startFrom {
+							safeWatermark = min(safeWatermark, v.blockNumber-1)
+						} else {
+							safeWatermark = startFrom
+						}
 					}
 					continue
 				}
@@ -838,7 +847,18 @@ func isBaseLogRangeLimitError(err error) bool {
 		return false
 	}
 	msg := strings.ToLower(err.Error())
-	for _, needle := range []string{"range", "limit", "exceed", "too many", "10000", "block", "size", "more than"} {
+	for _, needle := range []string{
+		"block range",
+		"log response size",
+		"query returned more than",
+		"more than 10000",
+		"exceeds max block",
+		"too many results",
+		"range too large",
+		"eth_getlogs range",
+		"-32005",
+		"-32602",
+	} {
 		if strings.Contains(msg, needle) {
 			return true
 		}
@@ -894,11 +914,14 @@ func (s *Service) discoverBaseHDTxHashes(ctx context.Context, payToLower string,
 	return out, nil
 }
 
-func (s *Service) createBaseHDDepositIntent(w http.ResponseWriter, r *http.Request, accountID string) {
+func (s *Service) createBaseHDDepositIntent(w http.ResponseWriter, r *http.Request, accountID string) bool {
 	bs, ok := s.store.(BaseHDDepositStore)
 	if !ok || !s.baseHDOpen() {
+		if s.directOpen() {
+			return false
+		}
 		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "direct_deposits_unavailable", "Base HD USDC deposits are not enabled")
-		return
+		return true
 	}
 	addr, err := bs.GetBaseDepositAddress(r.Context(), accountID)
 	if err == nil {
@@ -908,20 +931,20 @@ func (s *Service) createBaseHDDepositIntent(w http.ResponseWriter, r *http.Reque
 	} else if !errors.Is(err, billing.ErrBaseDepositAddressNotFound) {
 		s.cfg.Logger.Warn().Err(err).Str("account_id", accountID).Msg("lookup base hd deposit address failed")
 		writeError(w, http.StatusServiceUnavailable, "server_error", "deposit_lookup_failed", "Could not look up Base deposit address; retry shortly")
-		return
+		return true
 	} else {
 		minHead, bErr := paymentStartBlockMin(r.Context(), s.rpcs)
 		if bErr != nil {
 			s.cfg.Logger.Warn().Err(bErr).Msg("base hd deposit intent RPC unavailable")
 			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "prepaid_unavailable", "Base RPC unavailable; retry shortly")
-			return
+			return true
 		}
 		anchorBlock := minHead - min(minHead, 10)
 		addr, err = bs.GetOrCreateBaseDepositAddress(r.Context(), accountID, s.deriveDistinctBaseHDAddress, anchorBlock, s.now().UTC())
 		if err != nil {
 			s.cfg.Logger.Warn().Err(err).Str("account_id", accountID).Msg("assign base hd deposit address failed")
 			writeError(w, http.StatusServiceUnavailable, "server_error", "deposit_intent_failed", "Could not assign Base deposit address")
-			return
+			return true
 		}
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{
@@ -939,6 +962,7 @@ func (s *Service) createBaseHDDepositIntent(w http.ResponseWriter, r *http.Reque
 		"min_deposit_units": fmt.Sprintf("%d", s.baseHDMinDepositCredits),
 		"status":            "open",
 	})
+	return true
 }
 
 // submitBaseHDDepositTx handles an explicit Base tx_hash claim against the
@@ -1253,8 +1277,9 @@ func (s *Service) createDepositIntent(w http.ResponseWriter, r *http.Request, ac
 		}
 	}
 	if mode == "address" && strings.TrimSpace(req.SenderAddress) == "" && s.baseHDOpen() {
-		s.createBaseHDDepositIntent(w, r, accountID)
-		return
+		if s.createBaseHDDepositIntent(w, r, accountID) {
+			return
+		}
 	}
 	ds, ok := s.store.(DirectDepositStore)
 	if !ok {

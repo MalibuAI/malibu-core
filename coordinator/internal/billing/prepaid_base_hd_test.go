@@ -287,4 +287,26 @@ VALUES ('acct_ref_exch', ?, 'base-mainnet', 'n1', '0xsig', '0xdigest', ?)`, refV
 	if selfBonus != 0 {
 		t.Fatalf("expected 0 bonus when referrer's verified payout wallet funded Base HD deposit, got %d", selfBonus)
 	}
+
+	// Unrelated Stripe-funded accounts share literal payer='stripe' and must NOT falsely collide as shared_wallet.
+	for _, stmt := range []struct {
+		acct, nonce string
+	}{
+		{"acct_stripe_ref", "stripe:pi_ref_1"},
+		{"acct_stripe_buyer", "stripe:pi_buyer_1"},
+	} {
+		if _, err := store.db.ExecContext(ctx, `
+INSERT INTO prepaid_payments (payer, nonce, account_id, pay_to, amount_credits, from_block, valid_before, status, tx_hash, created_at_utc, checked_at_utc, closed_at_utc)
+VALUES ('stripe', ?, ?, 'stripe', 9000000, 0, ?, 'credited', ?, ?, ?, ?)`,
+			stmt.nonce, stmt.acct, now.Unix(), stmt.nonce, now.UTC().Format(time.RFC3339Nano), now.UTC().Format(time.RFC3339Nano), now.UTC().Format(time.RFC3339Nano)); err != nil {
+			t.Fatalf("insert stripe payment %s: %v", stmt.acct, err)
+		}
+	}
+	wStripeRef, err := accountVerifiedWalletsTx(ctx, store.db, "acct_stripe_ref")
+	if err != nil {
+		t.Fatalf("accountVerifiedWalletsTx: %v", err)
+	}
+	if wStripeRef["stripe"] {
+		t.Fatalf("expected literal 'stripe' payer excluded from verified wallets, got %+v", wStripeRef)
+	}
 }

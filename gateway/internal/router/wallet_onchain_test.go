@@ -311,8 +311,9 @@ func TestWalletDepositUnlockOptionBAndStripeRevocation(t *testing.T) {
 	}
 
 	var balBody, topBody, depTxBody, hookBody atomic.Value
-	var depTxStatus atomic.Int32
+	var depTxStatus, balStatus atomic.Int32
 	depTxStatus.Store(http.StatusOK)
+	balStatus.Store(http.StatusOK)
 	var balCalls atomic.Int32
 	balBody.Store(`{"paid":"0.000000","available":"5.000000","credit_balance":"5.000000"}`)
 	topBody.Store(`{"paid":"1.500000","payment":"credited"}`)
@@ -333,7 +334,11 @@ func TestWalletDepositUnlockOptionBAndStripeRevocation(t *testing.T) {
 		switch r.URL.Path {
 		case "/internal/prepaid/balance":
 			balCalls.Add(1)
-			return responseWithBody(http.StatusOK, hdr, balBody.Load().(string)), nil
+			bs := int(balStatus.Load())
+			if bs == 0 {
+				bs = http.StatusOK
+			}
+			return responseWithBody(bs, hdr, balBody.Load().(string)), nil
 		case "/internal/prepaid/topup":
 			if r.Header.Get("PAYMENT-SIGNATURE") == "" {
 				hdr.Set("PAYMENT-REQUIRED", "terms")
@@ -527,4 +532,47 @@ func TestWalletDepositUnlockOptionBAndStripeRevocation(t *testing.T) {
 	nowNano.Add(int64(time.Second))
 	srv.maybeSyncPrepaidWalletFreeTier(ctx, wSyncBypass.AccountID)
 	assertQuota(t, store, wSyncBypass.AccountID, "default", "sync_bypasses_zero_probe")
+
+	// pruneCooldownMap deletes expired entries first and, if still at/above maxEntries, evicts oldest to 3/4 capacity.
+	baseT := fixedNow()
+	m := map[string]time.Time{
+		"expired": baseT.Add(-time.Minute),
+		"old1":    baseT.Add(-5 * time.Second),
+		"old2":    baseT.Add(-4 * time.Second),
+		"old3":    baseT.Add(-3 * time.Second),
+		"keep1":   baseT.Add(-2 * time.Second),
+		"keep2":   baseT.Add(-1 * time.Second),
+		"keep3":   baseT,
+		"keep4":   baseT.Add(time.Second),
+	}
+	pruneCooldownMap(m, baseT.Add(2*time.Second), 30*time.Second, 8)
+	if _, ok := m["expired"]; ok || len(m) != 7 {
+		t.Fatalf("expected expired entry deleted cleanly leaving len=7, got len=%d (%+v)", len(m), m)
+	}
+	m["keep5"] = baseT.Add(2 * time.Second) // reaches maxEntries=8 with all entries live
+	pruneCooldownMap(m, baseT.Add(3*time.Second), 30*time.Second, 8)
+	if len(m) != 6 { // max(8*3/4, 1) == 6 -> evicts oldest ("old1", "old2")
+		t.Fatalf("expected amortized prune to 6 entries, got len=%d (%+v)", len(m), m)
+	}
+	if _, ok := m["old1"]; ok {
+		t.Fatalf("expected oldest entry evicted, got %+v", m)
+	}
+	if _, ok := m["keep5"]; !ok {
+		t.Fatalf("expected freshest entry retained, got %+v", m)
+	}
+
+	// probePrepaidBalanceAndNote backs off for 5s on coordinator HTTP error to avoid error storms.
+	_, _, wErr := loginNewEVM(t, h)
+	balStatus.Store(http.StatusInternalServerError)
+	errCallsBefore := balCalls.Load()
+	if srv.probePrepaidBalanceAndNote(ctx, wErr.AccountID) {
+		t.Fatal("expected false on 500 balance error")
+	}
+	if srv.probePrepaidBalanceAndNote(ctx, wErr.AccountID) {
+		t.Fatal("expected false during 5s error backoff")
+	}
+	if balCalls.Load() != errCallsBefore+1 {
+		t.Fatalf("expected 5s error backoff to suppress immediate retry, got %d HTTP calls", balCalls.Load()-errCallsBefore)
+	}
+	balStatus.Store(http.StatusOK)
 }

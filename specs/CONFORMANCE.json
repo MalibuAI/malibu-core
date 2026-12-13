@@ -17219,7 +17219,8 @@
         "coordinator/internal/prepaid/service_base_hd_test.go:TestServiceBaseHD_ReconcileBatchWatermarkAndRejectedCache",
         "coordinator/internal/prepaid/service_base_hd_test.go:TestServiceBaseHD_FailClosedReceiptsChainIDConfirmationsAndCache",
         "coordinator/internal/prepaid/service_base_hd_test.go:TestServiceBaseHD_AdaptiveBlockRangeAndErrorRotation",
-        "coordinator/internal/prepaid/service_base_hd_test.go:TestServiceBaseHD_ReevaluateSixDustTxsWithoutStarvation"
+        "coordinator/internal/prepaid/service_base_hd_test.go:TestServiceBaseHD_ReevaluateSixDustTxsWithoutStarvation",
+        "coordinator/internal/prepaid/service_base_hd_test.go:TestServiceBaseHD_PrunedReevalDoesNotFreezeWatermarkAndNonRangeFailsFast"
       ],
       "journeys": [],
       "evidence": [],

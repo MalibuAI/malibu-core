@@ -9,6 +9,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -241,19 +242,28 @@ func pruneCooldownMap(m map[string]time.Time, now time.Time, ttl time.Duration, 
 	if len(m) < maxEntries {
 		return
 	}
-	var oldestKey string
-	var oldestTS time.Time
 	for k, ts := range m {
 		if now.Sub(ts) >= ttl {
 			delete(m, k)
-			continue
-		}
-		if oldestKey == "" || ts.Before(oldestTS) {
-			oldestKey, oldestTS = k, ts
 		}
 	}
-	if len(m) >= maxEntries && oldestKey != "" {
-		delete(m, oldestKey)
+	if len(m) < maxEntries {
+		return
+	}
+	target := max((maxEntries*3)/4, 1)
+	type entry struct {
+		key string
+		ts  time.Time
+	}
+	entries := make([]entry, 0, len(m))
+	for k, ts := range m {
+		entries = append(entries, entry{key: k, ts: ts})
+	}
+	slices.SortFunc(entries, func(a, b entry) int {
+		return a.ts.Compare(b.ts)
+	})
+	for i := 0; i < len(entries) && len(m) > target; i++ {
+		delete(m, entries[i].key)
 	}
 }
 
@@ -349,17 +359,33 @@ func (s *Server) probePrepaidBalance(ctx context.Context, accountID string, igno
 		return false
 	}
 	now := s.now().UTC()
+	s.prepaidZeroProbeMu.Lock()
 	if !ignoreZeroCooldown {
-		s.prepaidZeroProbeMu.Lock()
 		if lastZero, ok := s.prepaidZeroProbe[accountID]; ok && now.Sub(lastZero) < prepaidZeroProbeCooldown {
 			s.prepaidZeroProbeMu.Unlock()
 			return false
 		}
-		s.prepaidZeroProbeMu.Unlock()
 	}
+	if _, inFlight := s.prepaidProbeInFlight[accountID]; inFlight {
+		s.prepaidZeroProbeMu.Unlock()
+		return false
+	}
+	if s.prepaidProbeInFlight == nil {
+		s.prepaidProbeInFlight = make(map[string]struct{})
+	}
+	s.prepaidProbeInFlight[accountID] = struct{}{}
+	s.prepaidZeroProbeMu.Unlock()
+	defer func() {
+		s.prepaidZeroProbeMu.Lock()
+		delete(s.prepaidProbeInFlight, accountID)
+		s.prepaidZeroProbeMu.Unlock()
+	}()
 
 	payload, err := s.fetchInternalPrepaidBalance(ctx, accountID)
 	if err != nil {
+		// Record a short backoff on upstream errors too so transient coordinator outages
+		// do not storm /internal/prepaid/balance on every inference request.
+		s.recordPrepaidZeroProbe(accountID, now)
 		return false
 	}
 	_ = s.syncWalletFreeTierFromBalance(ctx, accountID, "", payload, false)

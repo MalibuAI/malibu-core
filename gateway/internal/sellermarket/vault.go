@@ -14,7 +14,6 @@ import (
 	"io"
 	"os"
 	"strings"
-	"testing"
 )
 
 const (
@@ -91,21 +90,6 @@ func NewVaultFromEnvName(envName string) (*Vault, error) {
 		return nil, err
 	}
 	return NewVault(kek)
-}
-
-// NewTestVault generates an in-memory 32-byte KEK exclusively for unit tests.
-// Production callers MUST use NewVaultFromEnvName / NewVault so a missing KEK fails closed.
-func NewTestVault(t testing.TB) *Vault {
-	t.Helper()
-	kek := make([]byte, 32)
-	if _, err := io.ReadFull(rand.Reader, kek); err != nil {
-		t.Fatalf("generate test KEK: %v", err)
-	}
-	v, err := NewVault(kek)
-	if err != nil {
-		t.Fatalf("NewVault: %v", err)
-	}
-	return v
 }
 
 func decodeKEK(raw string) ([]byte, error) {

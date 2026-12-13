@@ -154,6 +154,13 @@ func TestCuratedProvidersAndSSRFGuard(t *testing.T) {
 	if err := ValidateAllowlistedURL(openaiSpec, "https://api.openai.com"); !errors.Is(err, ErrInvalidBaseURL) {
 		t.Fatalf("expected ValidateAllowlistedURL to reject bare host URL missing /v1 path, got %v", err)
 	}
+	// Crafted/deserialized ProviderSpec without unexported hostPattern must still validate against canonical curated rules.
+	if err := ValidateAllowlistedURL(ProviderSpec{ID: "openai", BaseURL: "https://evil.example.com/v1"}, "https://evil.example.com/v1"); !errors.Is(err, ErrSSRFBlocked) {
+		t.Fatalf("expected forged openai spec to be rejected by canonical allowlist, got %v", err)
+	}
+	if err := ValidateAllowlistedURL(ProviderSpec{ID: "aws_bedrock_mantle", BaseURL: "https://bedrock-mantle.sa-east-1.api.aws/v1"}, "https://bedrock-mantle.sa-east-1.api.aws/v1"); !errors.Is(err, ErrInvalidBaseURL) {
+		t.Fatalf("expected forged bedrock spec with nil hostPattern to reject unlisted region, got %v", err)
+	}
 }
 
 func TestProberLiveCheckAndRedirectBlock(t *testing.T) {
@@ -263,8 +270,8 @@ func TestDynamicCatalogProviderMappingAndProtocolGuard(t *testing.T) {
 	if got := findUp(byID["deepseek"], "deepseek/deepseek-v4"); got != "deepseek-v4" {
 		t.Fatalf("expected Pass 2 direct lab deepseek to strip vendor prefix, got %q", got)
 	}
-	if got := findUp(byID["openrouter"], "acme/custom-model"); got != "acme/custom-model" {
-		t.Fatalf("expected unrecognized catalog model fallback to openrouter with canonical ID, got %q", got)
+	if got := findUp(byID["openrouter"], "acme/custom-model"); got != "" {
+		t.Fatalf("expected unrecognized catalog model NOT fail-open mapped to openrouter, got %q", got)
 	}
 	if got := findUp(byID["zai"], "acme/zai-paas-only"); got != "zai-paas-v1" {
 		t.Fatalf("expected same-host zai hint matched to zai only, got %q", got)

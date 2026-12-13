@@ -12,7 +12,6 @@ import (
 	"regexp"
 	"slices"
 	"strings"
-	"testing"
 	"time"
 )
 
@@ -277,7 +276,6 @@ func BuildCatalogProviders(catalog []CatalogModelHint) []ProviderSpec {
 		byProvider[providerID] = append(byProvider[providerID], pm)
 	}
 
-	matchedByHint := make([]bool, len(catalog))
 	normalized := make([]ProviderModel, len(catalog))
 
 	// Pass 1: Explicit base_url host matches take precedence across all catalog hints
@@ -302,7 +300,6 @@ func BuildCatalogProviders(catalog []CatalogModelHint) []ProviderSpec {
 			if p.hostPattern != nil {
 				if u, err := url.Parse(lowerBase); err == nil && p.hostPattern.MatchString(u.Hostname()) {
 					addModel(p.ID, pm, true)
-					matchedByHint[i] = true
 				}
 			} else if pu, err := url.Parse(strings.ToLower(p.BaseURL)); err == nil {
 				if hu, err2 := url.Parse(lowerBase); err2 == nil && hu.Hostname() != "" && strings.EqualFold(hu.Hostname(), pu.Hostname()) {
@@ -310,7 +307,6 @@ func BuildCatalogProviders(catalog []CatalogModelHint) []ProviderSpec {
 					puPath := strings.TrimSuffix(pu.Path, "/")
 					if huPath == puPath || (puPath != "" && strings.HasPrefix(huPath, puPath+"/")) {
 						addModel(p.ID, pm, true)
-						matchedByHint[i] = true
 					}
 				}
 			}
@@ -326,7 +322,6 @@ func BuildCatalogProviders(catalog []CatalogModelHint) []ProviderSpec {
 		}
 		lowerModel := strings.ToLower(modelID)
 		pm := normalized[i]
-		matchedByURL := matchedByHint[i]
 		switch {
 		case strings.HasPrefix(lowerModel, "anthropic/") || strings.Contains(lowerModel, "claude"):
 			addModel("openrouter", pm, false)
@@ -359,10 +354,6 @@ func BuildCatalogProviders(catalog []CatalogModelHint) []ProviderSpec {
 			addModel("venice", pm, false)
 			addModel("together", pm, false)
 			addModel("openrouter", pm, false)
-		default:
-			if !matchedByURL {
-				addModel("openrouter", pm, false)
-			}
 		}
 	}
 
@@ -414,8 +405,13 @@ func ResolveProviderBaseURL(providerID, region, project string) (ProviderSpec, s
 }
 
 // ValidateAllowlistedURL enforces HTTPS, non-private host, no userinfo/query/fragment,
-// and strict membership in the provider's curated host allowlist.
+// and strict membership in the provider's curated host allowlist resolved by spec.ID.
 func ValidateAllowlistedURL(spec ProviderSpec, rawURL string) error {
+	canonical, ok := LookupProvider(spec.ID)
+	if !ok {
+		return fmt.Errorf("%w: %s", ErrProviderNotSupported, spec.ID)
+	}
+	spec = canonical
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidBaseURL, err)
@@ -547,17 +543,6 @@ func ResolvePublicDialIPs(ctx context.Context, addr string) ([]netip.Addr, strin
 //   - dial-time SSRF guard blocking private/loopback/metadata IPs (when no external proxy is set)
 func NewIsolatedSellerHTTPClient(opts TransportOptions) (*http.Client, error) {
 	return newIsolatedSellerHTTPClient(opts, false)
-}
-
-// NewTestHTTPClient builds a seller HTTP client permitting loopback httptest.Server
-// targets exclusively in unit tests.
-func NewTestHTTPClient(t testing.TB, timeout time.Duration) *http.Client {
-	t.Helper()
-	c, err := newIsolatedSellerHTTPClient(TransportOptions{Timeout: timeout}, true)
-	if err != nil {
-		t.Fatalf("NewTestHTTPClient: %v", err)
-	}
-	return c
 }
 
 func newIsolatedSellerHTTPClient(opts TransportOptions, allowTestLoopback bool) (*http.Client, error) {

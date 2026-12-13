@@ -92,6 +92,8 @@ const (
 	RoutedFundingAuto      = "auto"
 	RoutedFundingPrepaid   = "prepaid"
 	RoutedFundingAllowance = "allowance"
+
+	maxSellerShareBps int64 = 9500
 )
 
 type RoutedHoldAdmission struct {
@@ -882,36 +884,30 @@ INSERT INTO routed_billing_charges (
 				}
 			}
 			// Exclude reversible Stripe card deposits from minting irreversible
-			// Base USDC seller payouts (mirrors SPEC-052-R008 in affiliate.go).
+			// Base USDC payouts (both affiliate commissions and seller payouts)
+			// by deducting all prior non-promo prepaid spend across fleet, routed, and media.
 			if usdcCharge > 0 && supplierOfferID != "" {
-				var hasStripe int
-				if err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM prepaid_stripe_payments WHERE account_id = ?)`, hold.AccountID).Scan(&hasStripe); err != nil {
-					return fmt.Errorf("routed billing: lookup stripe deposits: %w", err)
+				eligibleUSDC, err := remainingCryptoEligibleTx(ctx, conn, hold.AccountID, usdcCharge)
+				if err != nil {
+					return err
 				}
-				if hasStripe == 1 {
-					var cryptoPaid, alreadySupplierSpend, alreadyCommissioned int64
-					if err := conn.QueryRowContext(ctx, `
-SELECT COALESCE((SELECT SUM(amount_credits) FROM prepaid_payments WHERE account_id = ?1 AND status = 'credited' AND payer <> 'stripe'), 0),
-       COALESCE((SELECT SUM(rcs.usdc_charge_credits) FROM routed_charge_suppliers rcs JOIN routed_billing_charges rc ON rc.charge_id = rcs.charge_id WHERE rc.account_id = ?1), 0),
-       COALESCE((SELECT SUM(paid_spend_credits) FROM affiliate_ledger WHERE referred_account_id = ?1 AND status <> 'void'), 0)`,
-						hold.AccountID).Scan(&cryptoPaid, &alreadySupplierSpend, &alreadyCommissioned); err != nil {
-						return fmt.Errorf("routed billing: lookup crypto eligible spend: %w", err)
-					}
-					remainingCryptoEligible := max(cryptoPaid-alreadySupplierSpend-alreadyCommissioned, 0)
-					usdcCharge = min(usdcCharge, remainingCryptoEligible)
-				}
+				usdcCharge = eligibleUSDC
 			}
 		}
 		// Authoritative payout invariant: seller payout only from settled USDC
-		// charges (never promo credits or allowance) and never above buyer USDC paid.
+		// charges (never promo credits or allowance) and strictly capped at <= 95%
+		// (maxSellerShareBps) of buyer USDC paid.
 		if hold.Funding != RoutedFundingPrepaid || usdcCharge <= 0 {
 			sellerEarnedCredits = 0
-		} else if sellerEarnedCredits > usdcCharge {
-			sellerEarnedCredits = usdcCharge
+		} else {
+			maxSellerCredits := mulDivInt64(usdcCharge, maxSellerShareBps, 10_000)
+			if sellerEarnedCredits > maxSellerCredits {
+				sellerEarnedCredits = maxSellerCredits
+			}
 		}
 		if supplierOfferID != "" {
 			if _, err := conn.ExecContext(ctx, `
-INSERT OR IGNORE INTO routed_charge_suppliers (
+INSERT INTO routed_charge_suppliers (
 	charge_id, hold_id, request_id, supplier_offer_id, seller_earned_credits, usdc_charge_credits, created_at
 ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
 				chargeID, hold.HoldID, hold.RequestID, supplierOfferID, sellerEarnedCredits, usdcCharge, chargedAt); err != nil {
@@ -1143,4 +1139,40 @@ SELECT c.charge_id, c.hold_id, c.request_id, c.account_id, c.model, c.normalized
 	}
 	c.WholesaleApplied = wholesaleAppliedInt == 1
 	return c, true, nil
+}
+
+// remainingCryptoEligibleTx enforces SPEC-052-R008 symmetrically across both seller
+// payouts and affiliate commissions: when an account has any Stripe card deposit,
+// only irreversible non-Stripe (crypto) deposits minus prior non-promo prepaid spend
+// across fleet, routed, media, supplier payouts, and commissions remain eligible.
+// Both CloseRoutedHold and SettlePrepaidHold persist the current charge row before
+// calling this helper, so bal.SpentCredits already includes currentUSDCSpend.
+func remainingCryptoEligibleTx(ctx context.Context, conn *sql.Conn, accountID string, currentUSDCSpend int64) (int64, error) {
+	if currentUSDCSpend <= 0 {
+		return 0, nil
+	}
+	var hasStripe int
+	if err := conn.QueryRowContext(ctx, `
+SELECT EXISTS(SELECT 1 FROM prepaid_stripe_payments WHERE account_id = ?)`, accountID).Scan(&hasStripe); err != nil {
+		return 0, fmt.Errorf("billing: lookup stripe deposits: %w", err)
+	}
+	if hasStripe != 1 {
+		return currentUSDCSpend, nil
+	}
+	bal, err := prepaidBalance(ctx, conn, accountID)
+	if err != nil {
+		return 0, fmt.Errorf("billing: lookup prepaid balance for crypto headroom: %w", err)
+	}
+	var cryptoPaid, alreadyCommissioned, alreadySupplierSpend int64
+	if err := conn.QueryRowContext(ctx, `
+SELECT COALESCE((SELECT SUM(amount_credits) FROM prepaid_payments WHERE account_id = ?1 AND status = 'credited' AND payer <> 'stripe'), 0),
+       COALESCE((SELECT SUM(paid_spend_credits) FROM affiliate_ledger WHERE referred_account_id = ?1 AND status <> 'void'), 0),
+       COALESCE((SELECT SUM(rcs.usdc_charge_credits) FROM routed_charge_suppliers rcs JOIN routed_billing_charges rc ON rc.charge_id = rcs.charge_id WHERE rc.account_id = ?1), 0)`,
+		accountID).Scan(&cryptoPaid, &alreadyCommissioned, &alreadySupplierSpend); err != nil {
+		return 0, fmt.Errorf("billing: lookup crypto eligible spend: %w", err)
+	}
+	priorPrepaidSpend := max(bal.SpentCredits-currentUSDCSpend, 0)
+	priorConsumed := max(priorPrepaidSpend, alreadyCommissioned+alreadySupplierSpend)
+	remainingCryptoEligible := max(cryptoPaid-priorConsumed, 0)
+	return min(currentUSDCSpend, remainingCryptoEligible), nil
 }

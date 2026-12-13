@@ -289,8 +289,9 @@ func TestRoutedBillingServicePromoBoundAndSellerAttributionClamp(t *testing.T) {
 	}
 	var clsPaid closeResponse
 	_ = json.Unmarshal(recPaidClose.Body.Bytes(), &clsPaid)
-	if clsPaid.USDCChargeCredits <= 0 || clsPaid.SellerEarnedCredits != clsPaid.USDCChargeCredits {
-		t.Fatalf("expected seller_earned_credits clamped to usdc_charge_credits (%d), got %d", clsPaid.USDCChargeCredits, clsPaid.SellerEarnedCredits)
+	wantMaxSeller := (clsPaid.USDCChargeCredits * 9500) / 10_000
+	if clsPaid.USDCChargeCredits <= 0 || clsPaid.SellerEarnedCredits != wantMaxSeller {
+		t.Fatalf("expected seller_earned_credits clamped to 95%% of usdc_charge_credits (%d), got %d", wantMaxSeller, clsPaid.SellerEarnedCredits)
 	}
 
 	// Idempotent close retry returns attributed supplier_offer_id and seller_earned_credits.
@@ -442,5 +443,77 @@ func TestRoutedBillingServiceStripeAfterCryptoSellerSpendBlocksAffiliateLaunderi
 	if affDash.PendingCredits != 0 || affDash.AvailableCredits != 0 || affDash.WithdrawnCredits != 0 || affDash.LifetimeEarnedCredits != 0 {
 		t.Fatalf("expected 0 affiliate commission on Stripe spend after crypto exhausted by seller payout, got pending=%d avail=%d withdrawn=%d lifetime=%d",
 			affDash.PendingCredits, affDash.AvailableCredits, affDash.WithdrawnCredits, affDash.LifetimeEarnedCredits)
+	}
+}
+
+func TestRoutedBillingServiceNonReferredCryptoNonSellerSpendExhaustsStripeSellerHeadroom(t *testing.T) {
+	svc, store := newTestService(t, map[string]config.RateCardEntry{
+		"qwen-4-35b-a3b-uncensored": {PromptCreditsPerMtok: 1_000, CompletionCreditsPerMtok: 2_000},
+	})
+	ctx := context.Background()
+	now := time.Date(2026, 12, 6, 15, 0, 0, 0, time.UTC)
+
+	// Non-referred buyer deposits crypto and spends 100% of it on Malibu's own non-seller routed path.
+	if _, err := store.BeginPrepaidPayment(ctx, billing.PrepaidPayment{
+		Payer: "0xnonref", Nonce: "0xnonce-nonref", AccountID: "acct-nonref",
+		PayTo: "0xpayto", AmountCredits: 3_000, FromBlock: 2, ValidBefore: now.Add(time.Hour).Unix(),
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreditPrepaidPayment(ctx, "0xnonref", "0xnonce-nonref", "0xhashnonref", now); err != nil {
+		t.Fatal(err)
+	}
+	rec1 := doReq(t, svc, "svc-token-test", "admit", admitRequest{
+		AccountID: "acct-nonref", RequestID: "req-nonref-1", Model: "qwen/qwen-4-35b-a3b-uncensored",
+		Funding: "prepaid", MaxPromptTokensBound: 1_000_000, MaxOutputTokensBound: 1_000_000,
+	})
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("admit #1: %d %s", rec1.Code, rec1.Body.String())
+	}
+	var adm1 admitResponse
+	_ = json.Unmarshal(rec1.Body.Bytes(), &adm1)
+	if recClose1 := doReq(t, svc, "svc-token-test", "close", closeRequest{
+		HoldID: adm1.HoldID, PromptTokens: 1_000_000, CompletionTokens: 1_000_000, SettleReason: "completed",
+	}); recClose1.Code != http.StatusOK {
+		t.Fatalf("close #1: %d %s", recClose1.Code, recClose1.Body.String())
+	}
+
+	// Buyer then deposits via Stripe and hits a seller offer: crypto headroom is 0, so seller payout must be 0.
+	if _, err := store.BindStripeCustomer(ctx, "acct-nonref", "cus_nonref_1", now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CreditStripeDeposit(ctx, billing.StripeDepositInput{
+		EventID:           "evt_nonref_stripe_1",
+		EventType:         "checkout.session.completed",
+		PaymentIntentID:   "pi_nonref_1",
+		AccountID:         "acct-nonref",
+		StripeCustomerID:  "cus_nonref_1",
+		CheckoutSessionID: "cs_nonref_1",
+		Source:            "checkout",
+		AmountCredits:     50_000,
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	rec2 := doReq(t, svc, "svc-token-test", "admit", admitRequest{
+		AccountID: "acct-nonref", RequestID: "req-nonref-2", Model: "qwen/qwen-4-35b-a3b-uncensored",
+		Funding: "prepaid", MaxPromptTokensBound: 1000, MaxOutputTokensBound: 1000,
+	})
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("admit #2: %d %s", rec2.Code, rec2.Body.String())
+	}
+	var adm2 admitResponse
+	_ = json.Unmarshal(rec2.Body.Bytes(), &adm2)
+	recClose2 := doReq(t, svc, "svc-token-test", "close", closeRequest{
+		HoldID: adm2.HoldID, PromptTokens: 1000, CompletionTokens: 1000,
+		SettleReason: "completed", SupplierOfferID: "off_nonref", SellerEarnedCredits: 2500,
+	})
+	if recClose2.Code != http.StatusOK {
+		t.Fatalf("close #2: %d %s", recClose2.Code, recClose2.Body.String())
+	}
+	var cls2 closeResponse
+	_ = json.Unmarshal(recClose2.Body.Bytes(), &cls2)
+	if cls2.USDCChargeCredits != 0 || cls2.SellerEarnedCredits != 0 {
+		t.Fatalf("expected 0 USDC/seller payout when crypto was exhausted by non-seller spend before Stripe deposit, got usdc=%d seller=%d",
+			cls2.USDCChargeCredits, cls2.SellerEarnedCredits)
 	}
 }

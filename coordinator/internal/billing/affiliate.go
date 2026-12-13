@@ -982,26 +982,13 @@ SELECT referrer_account_id, blocked_reason
 	// SPEC-052-R008: Stripe card deposits are excluded from withdrawable crypto
 	// affiliate commissions in v1 (reversible via chargeback). If the account has
 	// any Stripe deposits, cap commissionable spend strictly to non-Stripe
-	// (crypto) credited prepaid_payments minus spend already commissioned.
-	var hasStripe int
-	if err := conn.QueryRowContext(ctx, `
-SELECT EXISTS(SELECT 1 FROM prepaid_stripe_payments WHERE account_id = ?)`, accountID).Scan(&hasStripe); err != nil {
-		return fmt.Errorf("affiliate: lookup stripe deposits: %w", err)
+	// (crypto) deposits minus prior non-promo prepaid spend across all paths.
+	usdcSpendCredits, err = remainingCryptoEligibleTx(ctx, conn, accountID, usdcSpendCredits)
+	if err != nil {
+		return err
 	}
-	if hasStripe == 1 {
-		var cryptoPaid, alreadyCommissioned, alreadySupplierSpend int64
-		if err := conn.QueryRowContext(ctx, `
-SELECT COALESCE((SELECT SUM(amount_credits) FROM prepaid_payments WHERE account_id = ?1 AND status = 'credited' AND payer <> 'stripe'), 0),
-       COALESCE((SELECT SUM(paid_spend_credits) FROM affiliate_ledger WHERE referred_account_id = ?1 AND status <> 'void'), 0),
-       COALESCE((SELECT SUM(rcs.usdc_charge_credits) FROM routed_charge_suppliers rcs JOIN routed_billing_charges rc ON rc.charge_id = rcs.charge_id WHERE rc.account_id = ?1), 0)`,
-			accountID).Scan(&cryptoPaid, &alreadyCommissioned, &alreadySupplierSpend); err != nil {
-			return fmt.Errorf("affiliate: lookup crypto eligible spend: %w", err)
-		}
-		remainingCryptoEligible := max(cryptoPaid-alreadyCommissioned-alreadySupplierSpend, 0)
-		usdcSpendCredits = min(usdcSpendCredits, remainingCryptoEligible)
-		if usdcSpendCredits <= 0 {
-			return nil
-		}
+	if usdcSpendCredits <= 0 {
+		return nil
 	}
 
 	payingCount, err := activePayingReferralsTx(ctx, conn, cfg, referrerID)

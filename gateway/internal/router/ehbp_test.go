@@ -253,6 +253,30 @@ func TestGatewayEHBPCoordinatorAndTEERoutes(t *testing.T) {
 		t.Fatal("coordinator /v1/chat/completions was not invoked")
 	}
 
+	// 2b. X-Malibu-Trust: tee and zdr never take the provider-boundary
+	// coordinator path (malibu-core#40).
+	for _, tier := range []string{"tee", "zdr"} {
+		coordSawChat.Store(false)
+		tReq, _ := http.NewRequest(http.MethodPost, gwSrv.URL+"/v1/chat/completions", strings.NewReader(`{"model":"qwen/qwen3-8b","messages":[{"role":"user","content":"`+coordPrompt+`"}]}`))
+		tReq.Header.Set("Authorization", "Bearer "+apiKey)
+		tReq.Header.Set("Content-Type", "application/json")
+		tReq.Header.Set(ehbpModelHeader, "qwen/qwen3-8b")
+		tReq.Header.Set(ehbpKeyIDHeader, coordFP)
+		tReq.Header.Set(malibuTrustHeader, tier)
+		tResp, tErr := coordClient.Do(tReq)
+		if tErr != nil {
+			t.Fatalf("EHBP %s request: %v", tier, tErr)
+		}
+		tBody, _ := io.ReadAll(tResp.Body)
+		_ = tResp.Body.Close()
+		if tResp.StatusCode != http.StatusBadRequest || !bytes.Contains(tBody, []byte(privacyModeUnsatisfied)) {
+			t.Fatalf("EHBP %s on provider-boundary model: status=%d body=%s", tier, tResp.StatusCode, tBody)
+		}
+		if coordSawChat.Load() {
+			t.Fatalf("EHBP %s request reached the coordinator", tier)
+		}
+	}
+
 	// 3. TEE Enclave EHBP end-to-end roundtrip + routed billing close with numeric trailers
 	teeTransport, err := ehbp.NewTransport(gwSrv.URL, ehbp.WithKeysQuery("model=deepseek-v4.1-flash-uncensored-tee"))
 	if err != nil {
@@ -264,6 +288,7 @@ func TestGatewayEHBPCoordinatorAndTEERoutes(t *testing.T) {
 	tReq.Header.Set("Content-Type", "application/json")
 	tReq.Header.Set(ehbpModelHeader, "deepseek-v4.1-flash-uncensored-tee")
 	tReq.Header.Set(ehbpMaxTokensHeader, strconv.FormatInt(512, 10))
+	tReq.Header.Set(malibuTrustHeader, "tee")
 	tResp, err := teeClient.Do(tReq)
 	if err != nil {
 		t.Fatalf("tee EHBP post: %v", err)
@@ -272,6 +297,9 @@ func TestGatewayEHBPCoordinatorAndTEERoutes(t *testing.T) {
 	_ = tResp.Body.Close()
 	if tResp.StatusCode != http.StatusOK || !bytes.Contains(tPlain, []byte(teeReply)) {
 		t.Fatalf("tee EHBP status=%d body=%s", tResp.StatusCode, tPlain)
+	}
+	if tResp.Header.Get(malibuTrustHeader) != "tee" {
+		t.Fatalf("EHBP tee response missing %s, got %q", malibuTrustHeader, tResp.Header.Get(malibuTrustHeader))
 	}
 	if tResp.Header.Get(ehbpBoundaryHeader) != "proxy" {
 		t.Fatalf("expected boundary=proxy, got %q", tResp.Header.Get(ehbpBoundaryHeader))

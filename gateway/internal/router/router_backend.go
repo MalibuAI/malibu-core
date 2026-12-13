@@ -147,6 +147,9 @@ type routedUpstreamTarget struct {
 	headerTimeout   time.Duration
 	equivalentGroup string
 	verifiedEquiv   *bool
+	// zdr is the operator's zero-data-retention flag for this leg
+	// (X-Malibu-Trust: zdr). Never inferred.
+	zdr bool
 }
 
 type routerBreakerState struct {
@@ -404,6 +407,7 @@ func (m *routerBackendManager) upstreamsFor(modelCfg config.RouterBackendModelCo
 				headerTimeout:   resolveRoutedHeaderTimeout(u.HeaderTimeoutSeconds, modelCfg.HeaderTimeoutSeconds, m.cfg.HeaderTimeoutSeconds, defaultRoutedUpstreamHeaderTimer),
 				equivalentGroup: strings.TrimSpace(u.EquivalentGroup),
 				verifiedEquiv:   u.VerifiedEquivalent,
+				zdr:             u.ZDR,
 			})
 		}
 		if len(targets) > 0 {
@@ -416,6 +420,9 @@ func (m *routerBackendManager) upstreamsFor(modelCfg config.RouterBackendModelCo
 		apiKey:        apiKey,
 		upstreamID:    strings.TrimSpace(modelCfg.UpstreamID),
 		headerTimeout: resolveRoutedHeaderTimeout(0, modelCfg.HeaderTimeoutSeconds, m.cfg.HeaderTimeoutSeconds, 0),
+		// A model-level zdr flag covers only the model's own base_url, never
+		// the shared global router base_url.
+		zdr: modelCfg.ZDR && strings.TrimSpace(modelCfg.BaseURL) != "",
 	}}
 }
 
@@ -1349,6 +1356,11 @@ func (s *Server) willDispatchRouted(ctx context.Context, r *http.Request, model 
 	// A TEE-routed model is served only by its configured TEE route: provider
 	// pool nodes advertising the same id never take its traffic.
 	if isTEERoutedModel(modelCfg) {
+		return modelCfg, true, nil
+	}
+	// X-Malibu-Trust tee and zdr are served only by routed legs; the fleet
+	// is never in either tier.
+	if r != nil && trustTierRequiresRoutedTier(trustTierFromContext(r.Context())) {
 		return modelCfg, true, nil
 	}
 	if modelCfg.AllowSpillover && r != nil && hasNonEmptyHeaderValue(r.Header, poolSelectHeader) {
@@ -2318,6 +2330,20 @@ func (s *Server) dispatchRoutedChat(
 	}
 	now := s.now().UTC()
 	rawTargets := s.routerBackend.upstreamsFor(modelCfg)
+	if tier := trustTierFromContext(r.Context()); tier != trustTierStandard {
+		var ok bool
+		if rawTargets, ok = s.trustTargets(tier, modelCfg, rawTargets); !ok {
+			if spillover {
+				return false
+			}
+			demand.markGatewayFailure(http.StatusBadRequest, privacyModeUnsatisfied)
+			writeError(w, http.StatusBadRequest, "invalid_request_error", privacyModeUnsatisfied, trustTierUnsatisfiedMessage(tier))
+			return true
+		}
+		if trustTierRequiresRoutedTier(tier) {
+			w.Header().Set(malibuTrustHeader, tier)
+		}
+	}
 	sortMode := malibuSortModeFromContext(r.Context())
 	if sortMode == sortModePrivacy {
 		rawTargets = privacyTargets(modelCfg, rawTargets)

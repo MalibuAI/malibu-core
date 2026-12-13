@@ -119,6 +119,9 @@ type RouterBackendUpstreamConfig struct {
 	HeaderTimeoutSeconds int    `yaml:"header_timeout_s,omitempty" json:"header_timeout_s,omitempty"`
 	EquivalentGroup      string `yaml:"equivalent_group,omitempty" json:"equivalent_group,omitempty"`
 	VerifiedEquivalent   *bool  `yaml:"verified_equivalent,omitempty" json:"verified_equivalent,omitempty"`
+	// ZDR marks this leg as zero-data-retention for X-Malibu-Trust: zdr. Set
+	// only for an upstream contractually bound to retain nothing.
+	ZDR bool `yaml:"zdr,omitempty" json:"zdr,omitempty"`
 }
 
 // EffectiveAdaptiveScoring reports whether sliding-window upstream scoring with
@@ -192,6 +195,9 @@ type RouterBackendModelConfig struct {
 	EHBPEnabled            bool   `yaml:"ehbp_enabled" json:"ehbp_enabled,omitempty"`
 	EHBPUpstreamURL        string `yaml:"ehbp_upstream_url" json:"ehbp_upstream_url,omitempty"`
 	EHBPInboundToken       string `yaml:"ehbp_inbound_token" json:"ehbp_inbound_token,omitempty"`
+	// ZDR marks the model's own base_url leg (used when Upstreams is empty)
+	// as zero-data-retention for X-Malibu-Trust: zdr.
+	ZDR bool `yaml:"zdr,omitempty" json:"zdr,omitempty"`
 }
 
 // EffectiveDiscoveryEnrich reports whether discovery should overwrite static
@@ -1591,6 +1597,9 @@ func ValidateRouterBackendModels(rb RouterBackendConfig, models []RouterBackendM
 		}
 		if IsPoolModelID(id) {
 			return fmt.Errorf("router_backend.models[%d].id cannot use pool/ namespace", i)
+		}
+		if m.ZDR && (len(m.Upstreams) > 0 || strings.TrimSpace(m.BaseURL) == "") {
+			return fmt.Errorf("router_backend.models[%d].zdr applies only to a model's own base_url; set zdr on each upstream instead", i)
 		}
 		if strings.ContainsAny(id, " \t\r\n") {
 			return fmt.Errorf("router_backend.models[%d].id contains invalid whitespace", i)

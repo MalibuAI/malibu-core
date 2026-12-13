@@ -3,7 +3,7 @@
   "paths": {
     "buyer-auth": {
       "spec_file": "golden/specs/buyer-auth.spec.json",
-      "spec_sha256": "bbce8b6477e21caf920167d0d25d254ee5fcfe17ccb9c8477dcc54b3378a56d6",
+      "spec_sha256": "6e73c2cc341149937725e1e9e849b0626268a7ff7dd0785c7419960fc44a6af1",
       "broken_config": "golden/specs/buyer-auth.broken.json",
       "broken_sha256": "ef255780de884b7700458cba5be4fe0e70b0db9f7b2d85d03c98223b916e05f8",
       "modeled_files": [
@@ -47,7 +47,7 @@
     },
     "inference-loop": {
       "spec_file": "golden/specs/inference-loop.spec.json",
-      "spec_sha256": "da6477e334111e4e549cc252d918de73a352ff9edc61451488a19ca040d60b03",
+      "spec_sha256": "330b7322385ed1a93912f1562c8c3b57f9113d73f902d5e80313e310fcf0a28d",
       "broken_config": "golden/specs/inference-loop.broken.json",
       "broken_sha256": "8da9771398d2f8423cf12de46a38f1555dc3f7e76ad99d3410c08a2156d0bf75",
       "modeled_files": [
@@ -88,12 +88,13 @@
         "ehbp/derive.go",
         "ehbp/protocol.go",
         "ehbp/middleware.go",
-        "ehbp/tdx_binding.go"
+        "ehbp/tdx_binding.go",
+        "gateway/internal/router/trust_tier.go"
       ]
     },
     "billing-settlement": {
       "spec_file": "golden/specs/billing-settlement.spec.json",
-      "spec_sha256": "fed2f2575fed71667823cbd4a7b3119b4417c6c36b8712251b637221968e022f",
+      "spec_sha256": "9b537d8d51e094e7f79cf4f5784a6f78d47c4ce18599a8176874cfdf661c85af",
       "broken_config": "golden/specs/billing-settlement.broken.json",
       "broken_sha256": "3cdee64440cdbf409e223ef11fde795d5d99d6367b5ae6186a217205886fe893",
       "modeled_files": [

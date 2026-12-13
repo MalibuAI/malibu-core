@@ -93,6 +93,55 @@ type DemoSessionEvent struct {
 	CreatedAt time.Time
 }
 
+// Signup issuance surfaces. Each sign-up rail counts against its own per-IP
+// bucket in public_issuance_events, so one rail's traffic (for example bots
+// hammering POST /v1/signup/instant from a shared VPN or iCloud Private Relay
+// egress) can never spend another rail's slots. SignupSurfaceShared is the
+// pre-split bucket, still used by keyless prepaid-account creation.
+const (
+	SignupSurfaceShared  = "signup"
+	SignupSurfaceGitHub  = "signup_github"
+	SignupSurfaceWallet  = "signup_wallet"
+	SignupSurfaceInstant = "signup_instant"
+	// SignupSurfaceInstantProbe counts instant-signup attempts refused because
+	// the email already has an account, per client IP. It keeps existence
+	// answers bounded without spending creation slots.
+	SignupSurfaceInstantProbe  = "instant_signup_probe"
+	SignupSurfaceInstantGlobal = "instant_signup_global"
+	SignupSurfaceInstantSubnet = "instant_signup_subnet"
+	SignupSurfaceInstantEmail  = "instant_signup_email"
+)
+
+// InstantSignupReservation carries every cap POST /v1/signup/instant checks.
+// CreateInstantSignupAccountReserved checks all of them, and the email's
+// existence, in one transaction and writes reservations only when an account
+// is created (or, for an existing email, only the per-email and probe rows).
+type InstantSignupReservation struct {
+	WindowStart time.Time
+	GlobalLimit int
+	IPKey       string
+	IPLimit     int
+	SubnetKey   string
+	SubnetLimit int
+	EmailKey    string
+	EmailLimit  int
+	ProbeLimit  int
+}
+
+// InstantSignupCapError names which cap refused an instant signup.
+type InstantSignupCapError struct{ Surface string }
+
+func (e *InstantSignupCapError) Error() string { return "instant signup cap reached: " + e.Surface }
+func (e *InstantSignupCapError) Unwrap() error { return ErrRateLimit }
+
+// SignupMetrics is the aggregate-only snapshot behind GET
+// /admin/signup-metrics. It never carries an IP, email or account id.
+type SignupMetrics struct {
+	CreatedByProvider1h  map[string]int
+	CreatedByProvider24h map[string]int
+	ActiveBySurface      map[string]int
+}
+
 type PublicIssuanceReservation struct {
 	Surface     string
 	ClientIP    string

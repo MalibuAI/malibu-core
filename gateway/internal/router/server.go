@@ -36,6 +36,10 @@ var (
 
 type Server struct {
 	cfg config.Config
+	// signupDenials counts signup_rate_limited refusals per rail for
+	// GET /admin/signup-metrics; startedAt marks when those counts began.
+	signupDenials signupDenialCounter
+	startedAt     time.Time
 	// buyerHold is the in-memory rollout buyer hold (SPEC-006-R027).
 	buyerHold buyerHoldState
 	// instantFunding caches, per account, the last spendable-credit funding
@@ -290,6 +294,7 @@ func New(cfg config.Config, store Store, oauth auth.OAuthProvider, opts ...Optio
 		client:                   http.DefaultClient,
 		trustedProxyNets:         trustedProxyNets,
 		version:                  "dev",
+		startedAt:                time.Now().UTC(),
 		retry503Metrics:          newRetry503Metrics(),
 		adminMetrics:             newAdminStateWriteMetrics(),
 		privacyRejectMetrics:     newPrivacyRejectMetrics(),
@@ -441,6 +446,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/admin/kill-switch", s.handleKillSwitch)
 	mux.HandleFunc("/admin/buyer-hold", s.handleBuyerHold)
 	mux.HandleFunc("/admin/capacity-signal", s.handleCapacitySignal)
+	mux.HandleFunc("/admin/signup-metrics", s.handleSignupMetrics)
 	mux.HandleFunc("/admin/capacity-tier/evaluate", s.handleCapacityEvaluate)
 	mux.HandleFunc("/admin/settlement/reconcile", s.handleSettlementReconcile)
 	mux.HandleFunc("/admin/settlement/release-holds", s.handleSettlementReleaseHolds)
@@ -2735,6 +2741,9 @@ var gatewayPermanentCodes = map[string]bool{
 	// it. Retrying the identical signup within the 24h window cannot
 	// succeed, so zero-backoff SDK auto-retry is pure DoS amplification.
 	"signup_rate_limited": true,
+	// GET /admin/signup-metrics: operator read, nothing to auto-retry.
+	"signup_metrics_failed":      true,
+	"signup_metrics_unavailable": true,
 	// Internal-fault codes: absent Retry-After/reset header and no
 	// "retry later" wording, so the sweep's rule doesn't require true —
 	// these are ambiguous store/settlement faults, not availability

@@ -1967,9 +1967,18 @@ func (s *Store) legacyPublicIssuanceCountTx(ctx context.Context, tx *immediateTx
 		legacyUpperBound = firstReservation.String
 	}
 	var query string
+	// Accounts created before a rail's first reservation on this IP count
+	// toward that rail only, so the move off the shared "signup" bucket
+	// neither forgets recent signups nor counts one rail's against another.
 	switch surface {
-	case "signup":
-		query = `SELECT COUNT(*) FROM signup_events WHERE client_ip = ? AND created_at >= ?`
+	case storage.SignupSurfaceShared:
+		query = `SELECT COUNT(*) FROM signup_events WHERE provider NOT IN ('github', 'evm', 'solana', 'instant_email') AND client_ip = ? AND created_at >= ?`
+	case storage.SignupSurfaceGitHub:
+		query = `SELECT COUNT(*) FROM signup_events WHERE provider = 'github' AND client_ip = ? AND created_at >= ?`
+	case storage.SignupSurfaceWallet:
+		query = `SELECT COUNT(*) FROM signup_events WHERE provider IN ('evm', 'solana') AND client_ip = ? AND created_at >= ?`
+	case storage.SignupSurfaceInstant:
+		query = `SELECT COUNT(*) FROM signup_events WHERE provider = 'instant_email' AND client_ip = ? AND created_at >= ?`
 	case "demo_session":
 		query = `SELECT COUNT(*) FROM demo_session_events WHERE client_ip = ? AND created_at >= ?`
 	default:

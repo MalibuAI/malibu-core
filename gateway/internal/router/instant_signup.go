@@ -24,10 +24,15 @@ import (
 //
 // The email is not verified, so it carries no authority: it is never linked
 // to another sign-in method, and an email any account already carries never
-// gets a key from this endpoint (409 email_sign_in_required). Every attempt
-// that passes input validation spends the per-IP, per-subnet and per-email
-// slots before the existence check runs, so probing which emails have
-// accounts costs the same quota as creating them.
+// gets a key from this endpoint (409 email_sign_in_required).
+//
+// Caps are checked global first, then per IP, per subnet and per email, in
+// the transaction that creates the account, and slots are written only when
+// an account is created: a refused attempt cannot spend the slots of other
+// people behind the same shared address. An attempt for an email that already
+// has an account spends that email's slot and one per-IP probe slot, so a
+// client learns at most signup_accounts_per_ip_per_day existence answers a
+// day without spending a creation slot.
 
 const (
 	instantSignupProvider     = "instant_email"
@@ -46,7 +51,7 @@ var instantSignupAgents = map[string]bool{
 }
 
 type instantSignupStore interface {
-	CreateInstantSignupAccount(ctx context.Context, account storage.Account, identity storage.AccountIdentity, event storage.SignupEvent, key storage.APIKey) error
+	CreateInstantSignupAccountReserved(ctx context.Context, res *storage.InstantSignupReservation, account storage.Account, identity storage.AccountIdentity, event storage.SignupEvent, key storage.APIKey) error
 }
 
 func (s *Server) handleInstantSignup(w http.ResponseWriter, r *http.Request) {
@@ -104,22 +109,19 @@ func (s *Server) handleInstantSignup(w http.ResponseWriter, r *http.Request) {
 
 	ctx := r.Context()
 	ip, now := s.clientIP(r), s.now()
-	window := now.Add(-24 * time.Hour)
-	// Narrowest cap first, so one client cannot spend its whole subnet's slots.
-	// Capacity stop plus the shared per-IP daily cap every new account counts
-	// toward; IPv6 clients are keyed by their /64.
-	if err := s.admitSignup(w, ctx, ip, now); err != nil {
+	// The capacity stop only reads; every cap below is checked and reserved
+	// in the same transaction as the account, so a refused attempt spends no
+	// per-IP, per-subnet or global slot (an existing email spends its own
+	// slot and one per-IP probe slot). The per-IP bucket is this rail's own
+	// (signup_instant): GitHub and wallet sign-up from the same address keep
+	// theirs. IPv6 clients are keyed by their /64.
+	tier, err := s.store.GetCapacityTier(ctx)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "server_error", "capacity_tier_load_failed", "Could not check capacity state")
 		return
 	}
-	if !s.reserveInstantSignup(w, ctx, "instant_signup_subnet", signupSubnetKey(ip), s.cfg.Quotas.InstantSignupPerSubnetPerDay, window, now) {
-		return
-	}
-	if !s.reserveInstantSignup(w, ctx, "instant_signup_email", s.signupEmailKey(canonical), s.cfg.Quotas.InstantSignupPerEmailPerDay, window, now) {
-		return
-	}
-	// Network-wide ceiling: bounds how many free accounts any number of
-	// addresses can create per day.
-	if !s.reserveInstantSignup(w, ctx, "instant_signup_global", "all", s.cfg.Quotas.InstantSignupGlobalPerDay, window, now) {
+	if tier.Tier >= 1 {
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "capacity_signup_closed", "Signup is closed while capacity catches up. Existing keys continue to work.")
 		return
 	}
 
@@ -132,7 +134,18 @@ func (s *Server) handleInstantSignup(w http.ResponseWriter, r *http.Request) {
 	key.AccountID = accountID
 	key.Status = "active"
 	key.CreatedAt = now
-	err = store.CreateInstantSignupAccount(ctx,
+	err = store.CreateInstantSignupAccountReserved(ctx,
+		&storage.InstantSignupReservation{
+			WindowStart: now.Add(-24 * time.Hour),
+			GlobalLimit: s.cfg.Quotas.InstantSignupGlobalPerDay,
+			IPKey:       signupIPKey(ip),
+			IPLimit:     s.cfg.Quotas.SignupAccountsPerIPPerDay,
+			SubnetKey:   signupSubnetKey(ip),
+			SubnetLimit: s.cfg.Quotas.InstantSignupPerSubnetPerDay,
+			EmailKey:    s.signupEmailKey(canonical),
+			EmailLimit:  s.cfg.Quotas.InstantSignupPerEmailPerDay,
+			ProbeLimit:  s.cfg.Quotas.SignupAccountsPerIPPerDay,
+		},
 		storage.Account{AccountID: accountID, Status: "active", QuotaClass: "default", ConcurrencyClass: instantSignupConcurrency, CreatedAt: now},
 		storage.AccountIdentity{AccountID: accountID, Provider: instantSignupProvider, ProviderUserID: canonical, Email: email, CreatedAt: now},
 		storage.SignupEvent{EventID: mustID("signup"), AccountID: accountID, ClientIP: ip, Provider: instantSignupProvider, CreatedAt: now},
@@ -141,6 +154,11 @@ func (s *Server) handleInstantSignup(w http.ResponseWriter, r *http.Request) {
 	if errors.Is(err, storage.ErrEmailAccountExists) {
 		writeError(w, http.StatusConflict, "invalid_request_error", "email_sign_in_required",
 			"Instant signup is not available for this email. Sign in at "+s.instantSignupConsoleURL()+"/keys to create a key.")
+		return
+	}
+	if errors.Is(err, storage.ErrRateLimit) {
+		s.signupDenials.record(signupRailInstant, now)
+		writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "signup_rate_limited", "Signup limit exceeded")
 		return
 	}
 	if err != nil {
@@ -175,21 +193,6 @@ func (s *Server) handleInstantSignup(w http.ResponseWriter, r *http.Request) {
 		resp["default_model"] = model
 	}
 	writeJSON(w, http.StatusCreated, resp)
-}
-
-func (s *Server) reserveInstantSignup(w http.ResponseWriter, ctx context.Context, surface, subject string, limit int, windowStart, now time.Time) bool {
-	err := s.store.ReservePublicIssuance(ctx, storage.PublicIssuanceReservation{
-		Surface: surface, ClientIP: subject, WindowStart: windowStart, Limit: limit, CreatedAt: now,
-	})
-	if err == nil {
-		return true
-	}
-	if errors.Is(err, storage.ErrRateLimit) {
-		writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "signup_rate_limited", "Signup limit exceeded")
-		return false
-	}
-	writeError(w, http.StatusInternalServerError, "server_error", "signup_limit_check_failed", "Could not check signup limit")
-	return false
 }
 
 func (s *Server) instantSignupConsoleURL() string {

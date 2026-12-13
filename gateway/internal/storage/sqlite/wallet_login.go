@@ -247,17 +247,17 @@ func (s *Store) CompleteWalletAuthLogin(ctx context.Context, req storage.WalletA
 			clientBucket := nonEmpty(strings.TrimSpace(req.ClientIP), "unknown")
 			if _, err := tx.ExecContext(ctx, `
 				DELETE FROM public_issuance_events
-				WHERE surface = 'signup' AND created_at < ?`, windowStart); err != nil {
+				WHERE surface = ? AND created_at < ?`, storage.SignupSurfaceWallet, windowStart); err != nil {
 				return storage.WalletAuthLoginResult{}, err
 			}
 			var count int
 			if err := tx.QueryRowContext(ctx, `
 				SELECT COUNT(*) FROM public_issuance_events
-				WHERE surface = 'signup' AND client_ip = ? AND created_at >= ?`,
-				clientBucket, windowStart).Scan(&count); err != nil {
+				WHERE surface = ? AND client_ip = ? AND created_at >= ?`,
+				storage.SignupSurfaceWallet, clientBucket, windowStart).Scan(&count); err != nil {
 				return storage.WalletAuthLoginResult{}, err
 			}
-			legacyCount, err := s.legacyPublicIssuanceCountTx(ctx, tx, "signup", clientBucket, windowStart)
+			legacyCount, err := s.legacyPublicIssuanceCountTx(ctx, tx, storage.SignupSurfaceWallet, clientBucket, windowStart)
 			if err != nil {
 				return storage.WalletAuthLoginResult{}, err
 			}
@@ -266,7 +266,7 @@ func (s *Store) CompleteWalletAuthLogin(ctx context.Context, req storage.WalletA
 			}
 			if _, err := tx.ExecContext(ctx, `
 				INSERT INTO public_issuance_events(surface, client_ip, created_at)
-				VALUES('signup', ?, ?)`, clientBucket, encodeTime(nowUTC)); err != nil {
+				VALUES(?, ?, ?)`, storage.SignupSurfaceWallet, clientBucket, encodeTime(nowUTC)); err != nil {
 				return storage.WalletAuthLoginResult{}, err
 			}
 		}

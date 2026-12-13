@@ -149,10 +149,7 @@ func TestOAuthScopeMinimization(t *testing.T) {
 	req.AddCookie(cookie)
 	resp = httptest.NewRecorder()
 	h.ServeHTTP(resp, req)
-	if resp.Code != http.StatusForbidden {
-		t.Fatalf("elevated scope status=%d body=%s", resp.Code, resp.Body.String())
-	}
-	assertErrorCode(t, resp.Body.String(), "oauth_scope_forbidden")
+	assertOAuthReturnError(t, resp, "oauth_scope_forbidden")
 	if countAuditEvents(t, dbPath, "oauth_scope_rejected") != 1 {
 		t.Fatalf("oauth_scope_rejected audit count mismatch")
 	}
@@ -163,9 +160,7 @@ func TestOAuthScopeMinimization(t *testing.T) {
 	req.AddCookie(cookie)
 	resp = httptest.NewRecorder()
 	h.ServeHTTP(resp, req)
-	if resp.Code != http.StatusForbidden {
-		t.Fatalf("provider forbidden scope status=%d body=%s", resp.Code, resp.Body.String())
-	}
+	assertOAuthReturnError(t, resp, "oauth_scope_forbidden")
 }
 
 func TestKeyRevocationLatency(t *testing.T) {
@@ -7831,7 +7826,7 @@ func TestGatewayRetryableByCodeClassification(t *testing.T) {
 		// header and no account-level rate clamp on these paths — retryable:true
 		// would invite SDK auto-retry hot-looping (DoS amplifier).
 		"feedback_rate_limited", "oauth_state_rate_limited", "demo_session_rate_limited",
-		"signup_rate_limited",
+		"signup_rate_limited", "signup_metrics_failed", "signup_metrics_unavailable",
 		"relay_blind_disabled", "relay_blind_envelope_invalid", "relay_blind_replay",
 		"relay_blind_route_reservation_invalid", "relay_blind_required_unavailable",
 		"relay_blind_downgrade_rejected", "relay_blind_endpoint_unsupported",
@@ -7925,7 +7920,7 @@ var gatewayEmittedErrorCodes = []string{
 	"quota_reservation_failed", "receipt_forbidden", "request_content_encoding_unsupported", "request_too_large",
 	"session_generation_failed", "session_id_untyped", "settlement_failed",
 	"settlement_hold_not_found", "settlement_reconcile_load_failed", "settlement_release_holds_load_failed", "signup_event_failed", "signup_limit_check_failed",
-	"signup_rate_limited", "state_generation_failed", "stream_malformed",
+	"signup_rate_limited", "signup_metrics_failed", "signup_metrics_unavailable", "state_generation_failed", "stream_malformed",
 	"stream_output_exceeded", "stream_truncated", "tier2_metadata_unavailable",
 	"token_limit_overflow", "upstream_provider_error", "usage_load_failed",
 	"invalid_swarm_id", "invalid_seat_id", "invalid_swarm_spec", "invalid_swarm_flow", "swarm_not_found", "swarm_usage_load_failed",

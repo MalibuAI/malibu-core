@@ -400,16 +400,30 @@ type QuotasConfig struct {
 	WholesaleAccountConcurrency int   `yaml:"wholesale_account_concurrency"`
 	AccountRequestRatePerSecond int   `yaml:"account_request_rate_per_second"`
 	DemoConcurrency             int   `yaml:"demo_concurrency"`
-	SignupAccountsPerIPPerDay   int   `yaml:"signup_accounts_per_ip_per_day"`
+	// SignupAccountsPerIPPerDay caps new accounts per client IP (IPv6 /64)
+	// over 24h on POST /v1/signup/instant (surface signup_instant) and on
+	// keyless prepaid-account creation (surface signup). GitHub and wallet
+	// sign-up each have their own bucket below, so traffic on one rail never
+	// spends another rail's slots.
+	SignupAccountsPerIPPerDay int `yaml:"signup_accounts_per_ip_per_day"`
+	// GitHubSignupAccountsPerIPPerDay caps new GitHub OAuth accounts per
+	// client IP over 24h (surface signup_github). Each one needs its own
+	// GitHub account; the higher default lets many people share one egress
+	// address (iCloud Private Relay, VPNs, office NAT).
+	GitHubSignupAccountsPerIPPerDay int `yaml:"github_signup_accounts_per_ip_per_day"`
+	// WalletSignupAccountsPerIPPerDay caps new wallet sign-in accounts per
+	// client IP over 24h (surface signup_wallet). Each one needs a fresh
+	// EVM/Solana signature.
+	WalletSignupAccountsPerIPPerDay int `yaml:"wallet_signup_accounts_per_ip_per_day"`
 	// InstantSignupPerSubnetPerDay caps POST /v1/signup/instant accounts per
-	// IPv4 /24 or IPv6 /48 over 24h (SPEC-006-R031). The per-IP cap is the
-	// shared SignupAccountsPerIPPerDay every new account counts toward.
+	// IPv4 /24 or IPv6 /48 over 24h (SPEC-006-R031).
 	InstantSignupPerSubnetPerDay int `yaml:"instant_signup_per_subnet_per_day"`
-	// InstantSignupPerEmailPerDay caps instant-signup attempts per normalized
-	// email over 24h, whatever the outcome.
+	// InstantSignupPerEmailPerDay caps instant-signup accounts per normalized
+	// email over 24h; an attempt refused because the email already has an
+	// account also spends a slot.
 	InstantSignupPerEmailPerDay int `yaml:"instant_signup_per_email_per_day"`
-	// InstantSignupGlobalPerDay caps instant-signup attempts across all
-	// clients over 24h.
+	// InstantSignupGlobalPerDay caps instant-signup accounts across all
+	// clients over 24h. Refused attempts spend no slot.
 	InstantSignupGlobalPerDay int `yaml:"instant_signup_global_per_day"`
 	// InstantSignupConcurrency and InstantSignupRequestRatePerSecond bound an
 	// instant-signup account (acct_inst_ id) until the coordinator reports a
@@ -799,6 +813,8 @@ func Default() Config {
 			AccountRequestRatePerSecond:       30,
 			DemoConcurrency:                   2,
 			SignupAccountsPerIPPerDay:         3,
+			GitHubSignupAccountsPerIPPerDay:   20,
+			WalletSignupAccountsPerIPPerDay:   25,
 			InstantSignupPerSubnetPerDay:      10,
 			InstantSignupPerEmailPerDay:       3,
 			InstantSignupGlobalPerDay:         1000,
@@ -1205,6 +1221,9 @@ func (c Config) Validate() error {
 	}
 	if c.Quotas.DemoSessionsPerIPPerHour <= 0 || c.Quotas.AccountConcurrency <= 0 || c.Quotas.SignupAccountsPerIPPerDay <= 0 {
 		return fmt.Errorf("quota counters must be positive")
+	}
+	if c.Quotas.GitHubSignupAccountsPerIPPerDay <= 0 || c.Quotas.WalletSignupAccountsPerIPPerDay <= 0 {
+		return fmt.Errorf("quotas.github_signup_accounts_per_ip_per_day and quotas.wallet_signup_accounts_per_ip_per_day must be positive")
 	}
 	if c.Quotas.AccountRequestRatePerSecond <= 0 {
 		return fmt.Errorf("quotas.account_request_rate_per_second must be positive")

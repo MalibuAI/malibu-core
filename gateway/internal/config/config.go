@@ -1082,6 +1082,26 @@ func (c *Config) resolveEnv() error {
 			c.RouterBackend.Models[i].Upstreams[j].APIKey = resolved
 		}
 	}
+	for i := range c.RouterBackend.ImageModels {
+		if strings.TrimSpace(c.RouterBackend.ImageModels[i].APIKey) == "" {
+			continue
+		}
+		resolved, err := resolveEnvValue(fmt.Sprintf("router_backend.image_models[%d].api_key", i), c.RouterBackend.ImageModels[i].APIKey)
+		if err != nil {
+			return err
+		}
+		c.RouterBackend.ImageModels[i].APIKey = resolved
+	}
+	for i := range c.RouterBackend.VideoModels {
+		if strings.TrimSpace(c.RouterBackend.VideoModels[i].APIKey) == "" {
+			continue
+		}
+		resolved, err := resolveEnvValue(fmt.Sprintf("router_backend.video_models[%d].api_key", i), c.RouterBackend.VideoModels[i].APIKey)
+		if err != nil {
+			return err
+		}
+		c.RouterBackend.VideoModels[i].APIKey = resolved
+	}
 	for i := range c.RouterBackend.Discovery.Sources {
 		if strings.TrimSpace(c.RouterBackend.Discovery.Sources[i].APIKey) == "" {
 			continue

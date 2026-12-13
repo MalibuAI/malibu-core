@@ -26,7 +26,7 @@ func makeERC20TransferReceiptFrom(from, to string, amount int64, blockNum, statu
 	if extraTopic0 != "" {
 		logs = append(logs, ReceiptLog{Address: strings.ToLower(USDCContractAddressBase), Topics: []string{extraTopic0}})
 	}
-	return &Receipt{Status: status, BlockNumber: blockNum, Logs: logs}
+	return &Receipt{TxHash: "0x" + strings.Repeat("1", 64), Status: status, BlockNumber: blockNum, Logs: logs}
 }
 
 func makeERC20TransferReceipt(to string, amount int64, status uint64, extraTopic0 string) *Receipt {
@@ -50,17 +50,28 @@ func TestBaseTransferVerifier(t *testing.T) {
 		return r
 	}
 
-	t.Run("CurrentBlockNumber and valid Base 8453 transfer", func(t *testing.T) {
-		v := NewBaseTransferVerifier(rpcRec(8453, 102, makeERC20TransferReceiptFrom(sender, recipient, 5_000_000, 100, 1, "")))
-		if head, err := v.CurrentBlockNumber(ctx); err != nil || head != 102 {
-			t.Fatalf("expected CurrentBlockNumber=102, got head=%d err=%v", head, err)
+	t.Run("CurrentBlockNumber and valid Base 8453 transfer with >=2 RPCs", func(t *testing.T) {
+		okRec := makeERC20TransferReceiptFrom(sender, recipient, 5_000_000, 100, 1, "")
+		vSingle := NewBaseTransferVerifier(rpcRec(8453, 102, okRec))
+		if _, err := vSingle.CurrentBlockNumber(ctx); err == nil {
+			t.Fatal("expected single-RPC CurrentBlockNumber to fail closed")
 		}
-		if ok, err := v.VerifyBaseUSDCTransfer(ctx, txHash, sender, recipient, 5_000_000, 100); err != nil || !ok {
-			t.Fatalf("expected verified=true, got ok=%v err=%v", ok, err)
+		if ok, err := vSingle.VerifyBaseUSDCTransfer(ctx, txHash, sender, recipient, 5_000_000, 100); err == nil || ok {
+			t.Fatalf("expected single-RPC VerifyBaseUSDCTransfer to fail closed, got ok=%v err=%v", ok, err)
+		}
+
+		v := NewBaseTransferVerifier(rpcRec(8453, 102, okRec), rpcRec(8453, 103, okRec))
+		if head, err := v.CurrentBlockNumber(ctx); err != nil || head != 102 {
+			t.Fatalf("expected min CurrentBlockNumber=102, got head=%d err=%v", head, err)
+		}
+		if ok, err := v.VerifyBaseUSDCTransfer(ctx, txHash, sender, strings.ToLower(recipient), 5_000_000, 100); err != nil || !ok {
+			t.Fatalf("expected lowercase expectedTo verification to pass, got ok=%v err=%v", ok, err)
 		}
 	})
 
-	t.Run("rejects invalid chain block sender recipient amount status auth", func(t *testing.T) {
+	t.Run("rejects invalid chain block sender recipient amount status txHash auth", func(t *testing.T) {
+		badTxHashRec := makeERC20TransferReceiptFrom(sender, recipient, 5_000_000, 100, 1, "")
+		badTxHashRec.TxHash = "0x" + strings.Repeat("2", 64)
 		cases := []struct {
 			name        string
 			chain, head uint64
@@ -71,6 +82,8 @@ func TestBaseTransferVerifier(t *testing.T) {
 			wantErr     bool
 		}{
 			{"empty sender", 8453, 102, makeERC20TransferReceipt(recipient, 5_000_000, 1, ""), "", recipient, 5_000_000, 100, true},
+			{"empty recipient", 8453, 102, makeERC20TransferReceipt(recipient, 5_000_000, 1, ""), sender, "", 5_000_000, 100, true},
+			{"wrong receipt txHash", 8453, 102, badTxHashRec, sender, recipient, 5_000_000, 100, true},
 			{"wrong chain", 1, 102, makeERC20TransferReceipt(recipient, 5_000_000, 1, ""), sender, recipient, 5_000_000, 100, true},
 			{"<2 confs", 8453, 100, makeERC20TransferReceiptFrom(sender, recipient, 5_000_000, 100, 1, ""), sender, recipient, 5_000_000, 100, true},
 			{"stale block", 8453, 102, makeERC20TransferReceiptFrom(sender, recipient, 5_000_000, 99, 1, ""), sender, recipient, 5_000_000, 100, false},
@@ -82,7 +95,8 @@ func TestBaseTransferVerifier(t *testing.T) {
 			{"eip3009 auth", 8453, 102, makeERC20TransferReceipt(recipient, 5_000_000, 1, AuthorizationUsedEventTopic), sender, recipient, 5_000_000, 100, false},
 		}
 		for _, tc := range cases {
-			ok, err := NewBaseTransferVerifier(rpcRec(tc.chain, tc.head, tc.receipt)).VerifyBaseUSDCTransfer(ctx, txHash, tc.from, tc.to, tc.amt, tc.minBlock)
+			c := rpcRec(tc.chain, tc.head, tc.receipt)
+			ok, err := NewBaseTransferVerifier(c, rpcRec(tc.chain, tc.head, tc.receipt)).VerifyBaseUSDCTransfer(ctx, txHash, tc.from, tc.to, tc.amt, tc.minBlock)
 			if ok || (tc.wantErr && err == nil) || (!tc.wantErr && err != nil) {
 				t.Fatalf("%s: ok=%v err=%v wantErr=%v", tc.name, ok, err, tc.wantErr)
 			}

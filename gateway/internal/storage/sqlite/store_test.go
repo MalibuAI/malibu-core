@@ -901,7 +901,7 @@ func TestCreateInstantSignupAccountReservedRefusalWritesNothing(t *testing.T) {
 			storage.SignupEvent{EventID: "se_" + id, AccountID: id, ClientIP: "9.9.9.9", Provider: "instant_email", CreatedAt: now},
 			storage.APIKey{KeyID: "key_" + id, AccountID: id, KeyHash: kh[:], KeyHashPrefix: "mp_" + id[:4]})
 	}
-	var capErr *storage.InstantSignupCapError
+	var capErr *storage.SignupCapError
 	if err := create("acct_inst_zero", res(0)); !errors.As(err, &capErr) || capErr.Surface != storage.SignupSurfaceInstantGlobal || !errors.Is(err, storage.ErrRateLimit) {
 		t.Fatalf("global cap 0: err=%v", err)
 	}
@@ -2120,5 +2120,93 @@ func TestValidDemandModelIDKnowsNemotron35BoltIdentities(t *testing.T) {
 		if validDemandModelID(model) {
 			t.Errorf("%q must not be a known demand model id", model)
 		}
+	}
+}
+
+func TestCreateInstantSignupAccountReservedProbeBudgets(t *testing.T) {
+	ctx := context.Background()
+	store := newTestStore(t)
+	now := fixedTime()
+	createAccount(t, store, "acct_owner")
+	if err := store.AddAccountIdentity(ctx, storage.AccountIdentity{AccountID: "acct_owner", Provider: "github", ProviderUserID: "1", Email: "taken@mail-box.io", CreatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	probe := func(i int, ipKey string) error {
+		id := fmt.Sprintf("acct_probe_%d", i)
+		kh := sha256.Sum256([]byte(id))
+		return store.CreateInstantSignupAccountReserved(ctx, &storage.InstantSignupReservation{
+			WindowStart: now.Add(-24 * time.Hour), GlobalLimit: 100,
+			IPKey: ipKey, IPLimit: 3, SubnetKey: "v6:2001:db8::/48", SubnetLimit: 2,
+			EmailKey: fmt.Sprintf("email:%d", i), EmailLimit: 3, ProbeLimit: 3,
+		},
+			storage.Account{AccountID: id, CreatedAt: now},
+			storage.AccountIdentity{AccountID: id, Provider: "instant_email", ProviderUserID: "taken@mail-box.io", Email: "taken@mail-box.io", CreatedAt: now},
+			storage.SignupEvent{EventID: "se_" + id, AccountID: id, ClientIP: ipKey, Provider: "instant_email", CreatedAt: now},
+			storage.APIKey{KeyID: "key_" + id, AccountID: id, KeyHash: kh[:], KeyHashPrefix: "mp_" + id})
+	}
+	// Rotating /64s inside one /48 is still bounded by the subnet probe cap.
+	for i := 0; i < 2; i++ {
+		if err := probe(i, fmt.Sprintf("2001:db8:0:%x::/64", i)); !errors.Is(err, storage.ErrEmailAccountExists) {
+			t.Fatalf("probe %d err=%v want ErrEmailAccountExists", i, err)
+		}
+	}
+	var capErr *storage.SignupCapError
+	if err := probe(2, "2001:db8:0:ff::/64"); !errors.As(err, &capErr) || capErr.Surface != storage.SignupSurfaceInstantProbeSubnet {
+		t.Fatalf("3rd probe in /48 err=%v want subnet probe cap", err)
+	}
+	counts := map[string]int{}
+	rows, err := store.db.Query(`SELECT surface, COUNT(*) FROM public_issuance_events GROUP BY surface`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var s string
+		var n int
+		if err := rows.Scan(&s, &n); err != nil {
+			t.Fatal(err)
+		}
+		counts[s] = n
+	}
+	want := map[string]int{
+		storage.SignupSurfaceInstantProbe: 2, storage.SignupSurfaceInstantProbeSubnet: 2,
+		storage.SignupSurfaceInstantProbeGlobal: 2, storage.SignupSurfaceInstantEmail: 2,
+	}
+	for s, n := range want {
+		if counts[s] != n {
+			t.Fatalf("surface %s rows=%d want %d (all=%v)", s, counts[s], n, counts)
+		}
+	}
+	for _, s := range []string{storage.SignupSurfaceInstant, storage.SignupSurfaceInstantSubnet, storage.SignupSurfaceInstantGlobal} {
+		if counts[s] != 0 {
+			t.Fatalf("probes spent creation surface %s: %v", s, counts)
+		}
+	}
+}
+
+func TestReserveSignupIssuanceAllOrNothing(t *testing.T) {
+	ctx := context.Background()
+	store := newTestStore(t)
+	now := fixedTime()
+	caps := func(subnetLimit int) []storage.IssuanceCap {
+		return []storage.IssuanceCap{
+			{Surface: storage.SignupSurfaceGitHubGlobal, Key: "all", Limit: 10},
+			{Surface: storage.SignupSurfaceGitHub, Key: "1.2.3.4", Limit: 10},
+			{Surface: storage.SignupSurfaceGitHubSubnet, Key: "v4:1.2.3.0/24", Limit: subnetLimit},
+		}
+	}
+	if err := store.ReserveSignupIssuance(ctx, now.Add(-24*time.Hour), now, caps(1)); err != nil {
+		t.Fatal(err)
+	}
+	var capErr *storage.SignupCapError
+	if err := store.ReserveSignupIssuance(ctx, now.Add(-24*time.Hour), now, caps(1)); !errors.As(err, &capErr) || capErr.Surface != storage.SignupSurfaceGitHubSubnet {
+		t.Fatalf("err=%v want subnet cap", err)
+	}
+	var n int
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM public_issuance_events`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 3 {
+		t.Fatalf("rows=%d want 3: a refusal must not write the global or per-IP row", n)
 	}
 }

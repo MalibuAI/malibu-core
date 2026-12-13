@@ -35,10 +35,15 @@ type WalletAuthLoginRequest struct {
 	AccountID     string
 	ClientIP      string
 	SignupLimit   int
-	SignupWindow  time.Duration
-	APIKey        APIKey
-	SignupEvent   SignupEvent
-	Now           time.Time
+	// SubnetKey/SubnetLimit and GlobalLimit add the wallet rail's per-subnet
+	// and network-wide caps; each applies only when its limit is > 0.
+	SubnetKey    string
+	SubnetLimit  int
+	GlobalLimit  int
+	SignupWindow time.Duration
+	APIKey       APIKey
+	SignupEvent  SignupEvent
+	Now          time.Time
 }
 
 // WalletAuthLoginResult describes the completed wallet sign-in account and key issuance outcome.

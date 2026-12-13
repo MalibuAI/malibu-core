@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/augstar/macprovider-gateway/internal/auth"
 	"github.com/augstar/macprovider-gateway/internal/config"
@@ -312,5 +313,100 @@ func TestAdminSignupMetrics(t *testing.T) {
 	}
 	if out.CapacityTier != 0 {
 		t.Fatalf("capacity_tier=%d", out.CapacityTier)
+	}
+}
+
+func TestGitHubSignupSubnetAndGlobalCaps(t *testing.T) {
+	t.Run("subnet", func(t *testing.T) {
+		h, _, dbPath, _ := newTestHarnessConfig(t, &countingOAuth{}, func(c *config.Config) {
+			c.Quotas.GitHubSignupAccountsPerSubnetPerDay = 2
+		})
+		githubSignupOK(t, githubSignupFrom(t, h, "203.0.113.1"))
+		githubSignupOK(t, githubSignupFrom(t, h, "203.0.113.2"))
+		assertOAuthReturnError(t, githubSignupFrom(t, h, "203.0.113.3"), "signup_rate_limited")
+		// The refusal spent no per-IP or global slot.
+		if n := issuanceRows(t, dbPath, storage.SignupSurfaceGitHub, "203.0.113.3"); n != 0 {
+			t.Fatalf("refused signup wrote %d per-IP rows", n)
+		}
+		if n := issuanceRows(t, dbPath, storage.SignupSurfaceGitHubGlobal, "all"); n != 2 {
+			t.Fatalf("global rows=%d want 2", n)
+		}
+		githubSignupOK(t, githubSignupFrom(t, h, "192.0.2.7"))
+	})
+	t.Run("global", func(t *testing.T) {
+		h, _, _, _ := newTestHarnessConfig(t, &countingOAuth{}, func(c *config.Config) {
+			c.Quotas.GitHubSignupGlobalPerDay = 1
+		})
+		githubSignupOK(t, githubSignupFrom(t, h, "203.0.113.1"))
+		assertOAuthReturnError(t, githubSignupFrom(t, h, "192.0.2.7"), "signup_rate_limited")
+	})
+}
+
+func TestWalletSignupSubnetAndGlobalCaps(t *testing.T) {
+	t.Run("subnet", func(t *testing.T) {
+		h, _, _, _ := newTestHarnessConfig(t, nil, func(c *config.Config) {
+			c.Quotas.WalletSignupAccountsPerSubnetPerDay = 1
+		})
+		if rec := walletSignup(t, h); rec.Code != http.StatusOK {
+			t.Fatalf("1st wallet status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		if rec := walletSignup(t, h); rec.Code != http.StatusTooManyRequests {
+			t.Fatalf("2nd wallet in /24 status=%d body=%s", rec.Code, rec.Body.String())
+		}
+	})
+	t.Run("global", func(t *testing.T) {
+		h, _, _, _ := newTestHarnessConfig(t, nil, func(c *config.Config) {
+			c.Quotas.WalletSignupGlobalPerDay = 1
+		})
+		if rec := walletSignup(t, h); rec.Code != http.StatusOK {
+			t.Fatalf("1st wallet status=%d", rec.Code)
+		}
+		if rec := walletSignup(t, h); rec.Code != http.StatusTooManyRequests {
+			t.Fatalf("2nd wallet status=%d body=%s", rec.Code, rec.Body.String())
+		}
+	})
+	t.Run("default per-IP is 10", func(t *testing.T) {
+		if got := config.Default().Quotas.WalletSignupAccountsPerIPPerDay; got != 10 {
+			t.Fatalf("default wallet per-IP=%d want 10", got)
+		}
+	})
+}
+
+func TestSignupIPKeyFoldsMappedIPv4(t *testing.T) {
+	if signupIPKey("::ffff:1.2.3.4") != signupIPKey("1.2.3.4") {
+		t.Fatalf("mapped %q vs plain %q", signupIPKey("::ffff:1.2.3.4"), signupIPKey("1.2.3.4"))
+	}
+	if signupIPKey("") != "unknown" {
+		t.Fatalf("empty ip key=%q", signupIPKey(""))
+	}
+	if got := signupIPKey("2001:db8:1:2:3:4:5:6"); got != "2001:db8:1:2::/64" {
+		t.Fatalf("v6 key=%q", got)
+	}
+}
+
+func TestSignupDenialCounterWindows(t *testing.T) {
+	var c signupDenialCounter
+	base := time.Date(2026, 12, 13, 0, 0, 30, 0, time.UTC)
+	c.record("github", base)
+	c.record("github", base.Add(14*time.Minute))
+	c.record("github", base.Add(50*time.Minute))
+	at := base.Add(50 * time.Minute)
+	if got := c.counts("github", at, 15*time.Minute); got != 1 {
+		t.Fatalf("15m=%d want 1", got)
+	}
+	if got := c.counts("github", at, time.Hour); got != 3 {
+		t.Fatalf("1h=%d want 3", got)
+	}
+	// The bucket base used is reused exactly a day later and starts from zero.
+	next := base.Add(24 * time.Hour)
+	c.record("github", next)
+	if got := c.counts("github", next, time.Minute); got != 1 {
+		t.Fatalf("reused bucket=%d want 1", got)
+	}
+	if got := c.counts("github", next, 24*time.Hour); got != 3 {
+		t.Fatalf("24h after wrap=%d want 3 (14m, 50m, now)", got)
+	}
+	if got := c.counts("wallet", next, 24*time.Hour); got != 0 {
+		t.Fatalf("other rail=%d", got)
 	}
 }

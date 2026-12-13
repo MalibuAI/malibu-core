@@ -20,19 +20,6 @@ const (
 
 var signupRails = []string{signupRailGitHub, signupRailWallet, signupRailInstant, signupRailPrepaid}
 
-func signupRailForSurface(surface string) string {
-	switch surface {
-	case storage.SignupSurfaceGitHub:
-		return signupRailGitHub
-	case storage.SignupSurfaceWallet:
-		return signupRailWallet
-	case storage.SignupSurfaceInstant:
-		return signupRailInstant
-	default:
-		return signupRailPrepaid
-	}
-}
-
 // signupDenialCounter counts signup_rate_limited refusals per rail in
 // one-minute buckets over the last 24h. It is in memory only: the gateway runs
 // RAM-only in the enclave, and a restart resets the counts. The zero value is
@@ -130,27 +117,33 @@ func (s *Server) handleSignupMetrics(w http.ResponseWriter, r *http.Request) {
 		return out
 	}
 	q := s.cfg.Quotas
-	limits := map[string]int{
-		storage.SignupSurfaceGitHub:        q.GitHubSignupAccountsPerIPPerDay,
-		storage.SignupSurfaceWallet:        q.WalletSignupAccountsPerIPPerDay,
-		storage.SignupSurfaceInstant:       q.SignupAccountsPerIPPerDay,
-		storage.SignupSurfaceShared:        q.SignupAccountsPerIPPerDay,
-		storage.SignupSurfaceInstantGlobal: q.InstantSignupGlobalPerDay,
+	perKey := map[string]int{
+		storage.SignupSurfaceShared:             q.SignupAccountsPerIPPerDay,
+		storage.SignupSurfaceGitHub:             q.GitHubSignupAccountsPerIPPerDay,
+		storage.SignupSurfaceGitHubSubnet:       q.GitHubSignupAccountsPerSubnetPerDay,
+		storage.SignupSurfaceWallet:             q.WalletSignupAccountsPerIPPerDay,
+		storage.SignupSurfaceWalletSubnet:       q.WalletSignupAccountsPerSubnetPerDay,
+		storage.SignupSurfaceInstant:            q.SignupAccountsPerIPPerDay,
+		storage.SignupSurfaceInstantSubnet:      q.InstantSignupPerSubnetPerDay,
+		storage.SignupSurfaceInstantEmail:       q.InstantSignupPerEmailPerDay,
+		storage.SignupSurfaceInstantProbe:       q.SignupAccountsPerIPPerDay,
+		storage.SignupSurfaceInstantProbeSubnet: q.InstantSignupPerSubnetPerDay,
+	}
+	global := map[string]int{
+		storage.SignupSurfaceGitHubGlobal:       q.GitHubSignupGlobalPerDay,
+		storage.SignupSurfaceWalletGlobal:       q.WalletSignupGlobalPerDay,
+		storage.SignupSurfaceInstantGlobal:      q.InstantSignupGlobalPerDay,
+		storage.SignupSurfaceInstantProbeGlobal: q.InstantSignupGlobalPerDay,
 	}
 	surfaces := map[string]any{}
-	for _, surface := range []string{
-		storage.SignupSurfaceGitHub, storage.SignupSurfaceWallet, storage.SignupSurfaceInstant,
-		storage.SignupSurfaceShared, storage.SignupSurfaceInstantProbe, storage.SignupSurfaceInstantSubnet,
-		storage.SignupSurfaceInstantEmail, storage.SignupSurfaceInstantGlobal,
-	} {
-		entry := map[string]any{"active_24h": m.ActiveBySurface[surface]}
-		if limit, ok := limits[surface]; ok {
-			if surface == storage.SignupSurfaceInstantGlobal {
-				entry["limit"] = limit
-				entry["saturation_pct"] = saturationPct(m.ActiveBySurface[surface], limit)
-			} else {
-				entry["limit_per_ip"] = limit
-			}
+	for _, surface := range storage.SignupMetricSurfaces {
+		n := m.ActiveBySurface[surface]
+		entry := map[string]any{"active_24h": n}
+		if limit, ok := global[surface]; ok {
+			entry["limit"] = limit
+			entry["saturation_pct"] = saturationPct(n, limit)
+		} else if limit, ok := perKey[surface]; ok {
+			entry["limit_per_key"] = limit
 		}
 		surfaces[surface] = entry
 	}

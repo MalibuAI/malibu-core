@@ -69,12 +69,16 @@ quotas:
   wholesale_account_concurrency: 0
   account_request_rate_per_second: 30
   demo_concurrency: 2
-  # Per-IP signup caps over 24h, one bucket per rail: instant email and
-  # keyless prepaid accounts share signup_accounts_per_ip_per_day; GitHub
-  # OAuth and wallet sign-in each have their own.
+  # Signup caps over 24h, one set per rail: instant email and keyless
+  # prepaid accounts use signup_accounts_per_ip_per_day; GitHub OAuth and
+  # wallet sign-in each have per-IP, per-subnet (/24, /48) and global caps.
   signup_accounts_per_ip_per_day: 3
   github_signup_accounts_per_ip_per_day: 20
-  wallet_signup_accounts_per_ip_per_day: 25
+  github_signup_accounts_per_subnet_per_day: 40
+  github_signup_global_per_day: 2000
+  wallet_signup_accounts_per_ip_per_day: 10
+  wallet_signup_accounts_per_subnet_per_day: 40
+  wallet_signup_global_per_day: 1000
   reaper_interval_hours: 1
   reservation_max_age_hours: 24
   # SPEC-022 settlement holds in operator review for

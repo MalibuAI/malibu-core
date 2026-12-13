@@ -9,12 +9,6 @@ import (
 	"github.com/augstar/macprovider-gateway/internal/storage"
 )
 
-// CreateInstantSignupAccount is the SPEC-006-R031 write without caps; see
-// CreateInstantSignupAccountReserved.
-func (s *Store) CreateInstantSignupAccount(ctx context.Context, account storage.Account, identity storage.AccountIdentity, event storage.SignupEvent, key storage.APIKey) error {
-	return s.CreateInstantSignupAccountReserved(ctx, nil, account, identity, event, key)
-}
-
 // CreateInstantSignupAccountReserved is the SPEC-006-R031 write. In one BEGIN
 // IMMEDIATE transaction it checks the caps in res (global first, then per-IP,
 // per-subnet, per-email), then refuses with storage.ErrEmailAccountExists when
@@ -26,9 +20,10 @@ func (s *Store) CreateInstantSignupAccount(ctx context.Context, account storage.
 // A refused attempt writes no per-IP, per-subnet or global row, so floods that
 // hit a cap never spend the slots of real users behind the same address. The
 // one exception is an existing email: it spends that email's slot and one
-// per-IP probe slot (instant_signup_probe), so existence answers stay bounded
-// per client without touching creation slots. Past res.ProbeLimit the answer
-// is a cap error instead of ErrEmailAccountExists.
+// slot each in the per-IP, per-subnet and global probe buckets
+// (instant_signup_probe*), so existence answers stay bounded without touching
+// creation slots. Past a probe cap the answer is a cap error instead of
+// ErrEmailAccountExists.
 //
 // Serializing the checks with the inserts means two concurrent requests for
 // one email cannot both get a key, two requests cannot both take the last
@@ -47,31 +42,21 @@ func (s *Store) CreateInstantSignupAccountReserved(ctx context.Context, res *sto
 	}
 	defer tx.Rollback()
 
-	type capCheck struct {
-		surface, key string
-		limit        int
+	if res == nil {
+		return errors.New("instant signup: reservation is required")
 	}
-	var caps []capCheck
+	var caps []storage.IssuanceCap
 	windowStart := ""
-	if res != nil {
+	{
 		windowStart = encodeTime(res.WindowStart.UTC())
-		caps = []capCheck{
-			{storage.SignupSurfaceInstantGlobal, "all", res.GlobalLimit},
-			{storage.SignupSurfaceInstant, res.IPKey, res.IPLimit},
-			{storage.SignupSurfaceInstantSubnet, res.SubnetKey, res.SubnetLimit},
-			{storage.SignupSurfaceInstantEmail, res.EmailKey, res.EmailLimit},
+		caps = []storage.IssuanceCap{
+			{Surface: storage.SignupSurfaceInstantGlobal, Key: "all", Limit: res.GlobalLimit},
+			{Surface: storage.SignupSurfaceInstant, Key: res.IPKey, Limit: res.IPLimit},
+			{Surface: storage.SignupSurfaceInstantSubnet, Key: res.SubnetKey, Limit: res.SubnetLimit},
+			{Surface: storage.SignupSurfaceInstantEmail, Key: res.EmailKey, Limit: res.EmailLimit},
 		}
-		for _, c := range caps {
-			if c.key == "" {
-				return errors.New("instant signup: reservation key is empty")
-			}
-			n, err := s.issuanceCountTx(ctx, tx, c.surface, c.key, windowStart)
-			if err != nil {
-				return err
-			}
-			if c.limit <= 0 || n >= c.limit {
-				return &storage.InstantSignupCapError{Surface: c.surface}
-			}
+		if err := s.checkIssuanceCapsTx(ctx, tx, windowStart, caps); err != nil {
+			return err
 		}
 	}
 
@@ -80,24 +65,21 @@ func (s *Store) CreateInstantSignupAccountReserved(ctx context.Context, res *sto
 		return err
 	}
 	if exists {
-		if res == nil {
-			return storage.ErrEmailAccountExists
+		probes := []storage.IssuanceCap{
+			{Surface: storage.SignupSurfaceInstantProbeGlobal, Key: "all", Limit: res.GlobalLimit},
+			{Surface: storage.SignupSurfaceInstantProbe, Key: res.IPKey, Limit: res.ProbeLimit},
+			{Surface: storage.SignupSurfaceInstantProbeSubnet, Key: res.SubnetKey, Limit: res.SubnetLimit},
 		}
-		n, err := s.issuanceCountTx(ctx, tx, storage.SignupSurfaceInstantProbe, res.IPKey, windowStart)
-		if err != nil {
+		if err := s.checkIssuanceCapsTx(ctx, tx, windowStart, probes); err != nil {
 			return err
-		}
-		if res.ProbeLimit <= 0 || n >= res.ProbeLimit {
-			return &storage.InstantSignupCapError{Surface: storage.SignupSurfaceInstantProbe}
 		}
 		probeAt := account.CreatedAt
 		if probeAt.IsZero() {
 			probeAt = time.Now().UTC()
 		}
-		for _, c := range []capCheck{{storage.SignupSurfaceInstantEmail, res.EmailKey, 0}, {storage.SignupSurfaceInstantProbe, res.IPKey, 0}} {
-			if err := insertIssuanceTx(ctx, tx, c.surface, c.key, probeAt); err != nil {
-				return err
-			}
+		probes = append(probes, storage.IssuanceCap{Surface: storage.SignupSurfaceInstantEmail, Key: res.EmailKey})
+		if err := insertIssuanceCapsTx(ctx, tx, probes, probeAt); err != nil {
+			return err
 		}
 		if err := tx.Commit(); err != nil {
 			return err
@@ -141,12 +123,58 @@ func (s *Store) CreateInstantSignupAccountReserved(ctx context.Context, res *sto
 	if err := insertNewKeyAllowedModels(ctx, tx, key.KeyID, now); err != nil {
 		return err
 	}
+	if err := insertIssuanceCapsTx(ctx, tx, caps, now); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// ReserveSignupIssuance checks every cap and, only if all fit, writes one row
+// per cap, in one BEGIN IMMEDIATE transaction. A refusal writes nothing and
+// returns a *storage.SignupCapError naming the first full cap.
+func (s *Store) ReserveSignupIssuance(ctx context.Context, windowStart, createdAt time.Time, caps []storage.IssuanceCap) error {
+	if createdAt.IsZero() {
+		createdAt = time.Now().UTC()
+	}
+	tx, err := s.beginImmediate(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := s.checkIssuanceCapsTx(ctx, tx, encodeTime(windowStart.UTC()), caps); err != nil {
+		return err
+	}
+	if err := insertIssuanceCapsTx(ctx, tx, caps, createdAt); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// checkIssuanceCapsTx returns a *storage.SignupCapError for the first cap in
+// caps that is full (or has a limit <= 0). It writes nothing but prunes.
+func (s *Store) checkIssuanceCapsTx(ctx context.Context, tx *immediateTx, windowStart string, caps []storage.IssuanceCap) error {
 	for _, c := range caps {
-		if err := insertIssuanceTx(ctx, tx, c.surface, c.key, now); err != nil {
+		if c.Key == "" {
+			return errors.New("signup issuance: reservation key is empty")
+		}
+		n, err := s.issuanceCountTx(ctx, tx, c.Surface, c.Key, windowStart)
+		if err != nil {
+			return err
+		}
+		if c.Limit <= 0 || n >= c.Limit {
+			return &storage.SignupCapError{Surface: c.Surface}
+		}
+	}
+	return nil
+}
+
+func insertIssuanceCapsTx(ctx context.Context, tx *immediateTx, caps []storage.IssuanceCap, at time.Time) error {
+	for _, c := range caps {
+		if err := insertIssuanceTx(ctx, tx, c.Surface, c.Key, at); err != nil {
 			return err
 		}
 	}
-	return tx.Commit()
+	return nil
 }
 
 // issuanceCountTx prunes the surface's rows older than windowStart and returns
@@ -240,37 +268,38 @@ func (s *Store) SignupMetrics(ctx context.Context, now time.Time) (storage.Signu
 		CreatedByProvider24h: map[string]int{},
 		ActiveBySurface:      map[string]int{},
 	}
-	byProvider := func(since time.Time, dst map[string]int) error {
-		rows, err := s.db.QueryContext(ctx, `
-			SELECT provider, COUNT(*) FROM signup_events
-			WHERE created_at >= ? GROUP BY provider`, encodeTime(since.UTC()))
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var provider string
-			var n int
-			if err := rows.Scan(&provider, &n); err != nil {
-				return err
-			}
-			dst[provider] = n
-		}
-		return rows.Err()
-	}
-	if err := byProvider(now.Add(-time.Hour), out.CreatedByProvider1h); err != nil {
+	hourAgo := encodeTime(now.Add(-time.Hour).UTC())
+	prov, err := s.db.QueryContext(ctx, `
+		SELECT provider, COUNT(*), SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END)
+		FROM signup_events WHERE created_at >= ? GROUP BY provider`,
+		hourAgo, encodeTime(now.Add(-24*time.Hour).UTC()))
+	if err != nil {
 		return storage.SignupMetrics{}, err
 	}
-	if err := byProvider(now.Add(-24*time.Hour), out.CreatedByProvider24h); err != nil {
+	for prov.Next() {
+		var provider string
+		var day, hour int
+		if err := prov.Scan(&provider, &day, &hour); err != nil {
+			prov.Close()
+			return storage.SignupMetrics{}, err
+		}
+		out.CreatedByProvider24h[provider] = day
+		out.CreatedByProvider1h[provider] = hour
+	}
+	if err := prov.Err(); err != nil {
+		prov.Close()
 		return storage.SignupMetrics{}, err
+	}
+	prov.Close()
+	surfaces := storage.SignupMetricSurfaces
+	args := []any{encodeTime(now.Add(-24 * time.Hour).UTC())}
+	for _, surface := range surfaces {
+		args = append(args, surface)
 	}
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT surface, COUNT(*) FROM public_issuance_events
-		WHERE created_at >= ? AND surface IN (?, ?, ?, ?, ?, ?, ?, ?)
-		GROUP BY surface`, encodeTime(now.Add(-24*time.Hour).UTC()),
-		storage.SignupSurfaceShared, storage.SignupSurfaceGitHub, storage.SignupSurfaceWallet,
-		storage.SignupSurfaceInstant, storage.SignupSurfaceInstantProbe, storage.SignupSurfaceInstantGlobal,
-		storage.SignupSurfaceInstantSubnet, storage.SignupSurfaceInstantEmail)
+		WHERE created_at >= ? AND surface IN (`+strings.TrimSuffix(strings.Repeat("?, ", len(surfaces)), ", ")+`)
+		GROUP BY surface`, args...)
 	if err != nil {
 		return storage.SignupMetrics{}, err
 	}

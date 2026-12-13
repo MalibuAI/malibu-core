@@ -189,6 +189,9 @@ func (s *Server) handleWalletAuthVerify(w http.ResponseWriter, r *http.Request) 
 		AccountID:     accountID,
 		ClientIP:      ipBucket,
 		SignupLimit:   s.cfg.Quotas.WalletSignupAccountsPerIPPerDay,
+		SubnetKey:     signupSubnetKey(clientIP),
+		SubnetLimit:   s.cfg.Quotas.WalletSignupAccountsPerSubnetPerDay,
+		GlobalLimit:   s.cfg.Quotas.WalletSignupGlobalPerDay,
 		SignupWindow:  24 * time.Hour,
 		APIKey:        keySummary,
 		SignupEvent: storage.SignupEvent{

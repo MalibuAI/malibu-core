@@ -89,13 +89,18 @@ x-malibu-templates:
       demo_sessions_per_ip_per_hour: 10
       account_concurrency: 1000
       wholesale_account_concurrency: 1000
-      # Per-IP, per-day signup buckets, one per rail: instant email and
-      # keyless prepaid accounts, GitHub OAuth, wallet sign-in. Separate
-      # buckets keep one rail's traffic from locking out another on shared
-      # addresses (iCloud Private Relay, VPNs, office NAT).
+      # Daily signup buckets, one set per rail: instant email and keyless
+      # prepaid accounts, GitHub OAuth, wallet sign-in. Separate buckets
+      # keep one rail's traffic from locking out another on shared
+      # addresses (iCloud Private Relay, VPNs, office NAT); subnet and
+      # global caps bound free-allowance farming.
       signup_accounts_per_ip_per_day: 3
       github_signup_accounts_per_ip_per_day: 20
-      wallet_signup_accounts_per_ip_per_day: 25
+      github_signup_accounts_per_subnet_per_day: 40
+      github_signup_global_per_day: 2000
+      wallet_signup_accounts_per_ip_per_day: 10
+      wallet_signup_accounts_per_subnet_per_day: 40
+      wallet_signup_global_per_day: 1000
       reaper_interval_hours: 1
       reservation_max_age_hours: 24
 

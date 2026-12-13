@@ -226,9 +226,10 @@ func (r *signupRefusal) write(w http.ResponseWriter) {
 	writeError(w, r.status, r.errType, r.code, r.message)
 }
 
-// checkSignup applies the capacity stop and the per-IP daily limit of one
-// sign-up rail (storage.SignupSurface*), reserving a slot when it admits.
-func (s *Server) checkSignup(ctx context.Context, surface string, limit int, ip string, now time.Time) *signupRefusal {
+// checkSignup applies the capacity stop, then reserves one slot in every cap
+// of a sign-up rail, all or nothing: a refusal spends no slot. rail names the
+// rail for the signup_rate_limited counts.
+func (s *Server) checkSignup(ctx context.Context, rail string, caps []storage.IssuanceCap, now time.Time) *signupRefusal {
 	tier, err := s.store.GetCapacityTier(ctx)
 	if err != nil {
 		return &signupRefusal{http.StatusInternalServerError, "server_error", "capacity_tier_load_failed", "Could not check capacity state", err}
@@ -236,11 +237,17 @@ func (s *Server) checkSignup(ctx context.Context, surface string, limit int, ip 
 	if tier.Tier >= 1 {
 		return &signupRefusal{http.StatusServiceUnavailable, "service_unavailable", "capacity_signup_closed", "Signup is closed while capacity catches up. Existing keys continue to work.", storage.ErrQuotaExceeded}
 	}
-	if err := s.store.ReservePublicIssuance(ctx, storage.PublicIssuanceReservation{
-		Surface: surface, ClientIP: signupIPKey(ip), WindowStart: now.Add(-24 * time.Hour), Limit: limit, CreatedAt: now,
-	}); err != nil {
+	window := now.Add(-24 * time.Hour)
+	if len(caps) == 1 {
+		err = s.store.ReservePublicIssuance(ctx, storage.PublicIssuanceReservation{
+			Surface: caps[0].Surface, ClientIP: caps[0].Key, WindowStart: window, Limit: caps[0].Limit, CreatedAt: now,
+		})
+	} else {
+		err = s.store.ReserveSignupIssuance(ctx, window, now, caps)
+	}
+	if err != nil {
 		if errors.Is(err, storage.ErrRateLimit) {
-			s.signupDenials.record(signupRailForSurface(surface), now)
+			s.signupDenials.record(rail, now)
 			return &signupRefusal{http.StatusTooManyRequests, "rate_limit_exceeded", "signup_rate_limited", "Signup limit exceeded", err}
 		}
 		return &signupRefusal{http.StatusInternalServerError, "server_error", "signup_limit_check_failed", "Could not check signup limit", err}
@@ -248,10 +255,11 @@ func (s *Server) checkSignup(ctx context.Context, surface string, limit int, ip 
 	return nil
 }
 
-// admitSignup is checkSignup on the shared bucket (keyless prepaid accounts),
-// writing the refusal.
+// admitSignup is checkSignup on the shared per-IP bucket (keyless prepaid
+// accounts), writing the refusal.
 func (s *Server) admitSignup(w http.ResponseWriter, ctx context.Context, ip string, now time.Time) error {
-	if ref := s.checkSignup(ctx, storage.SignupSurfaceShared, s.cfg.Quotas.SignupAccountsPerIPPerDay, ip, now); ref != nil {
+	caps := []storage.IssuanceCap{{Surface: storage.SignupSurfaceShared, Key: signupIPKey(ip), Limit: s.cfg.Quotas.SignupAccountsPerIPPerDay}}
+	if ref := s.checkSignup(ctx, signupRailPrepaid, caps, now); ref != nil {
 		ref.write(w)
 		return ref.err
 	}
@@ -263,11 +271,17 @@ type atomicSignupStore interface {
 }
 
 // createSignupAccount creates a GitHub account against the GitHub rail's
-// per-IP bucket. It writes nothing to w; the caller turns a refusal into a
+// global, per-IP and per-subnet caps. It writes nothing to w; the caller turns a refusal into a
 // redirect back to the console.
 func (s *Server) createSignupAccount(ctx context.Context, r *http.Request, identity auth.OAuthIdentity) (storage.Account, *signupRefusal) {
 	ip, now := s.clientIP(r), s.now()
-	if ref := s.checkSignup(ctx, storage.SignupSurfaceGitHub, s.cfg.Quotas.GitHubSignupAccountsPerIPPerDay, ip, now); ref != nil {
+	q := s.cfg.Quotas
+	caps := []storage.IssuanceCap{
+		{Surface: storage.SignupSurfaceGitHubGlobal, Key: "all", Limit: q.GitHubSignupGlobalPerDay},
+		{Surface: storage.SignupSurfaceGitHub, Key: signupIPKey(ip), Limit: q.GitHubSignupAccountsPerIPPerDay},
+		{Surface: storage.SignupSurfaceGitHubSubnet, Key: signupSubnetKey(ip), Limit: q.GitHubSignupAccountsPerSubnetPerDay},
+	}
+	if ref := s.checkSignup(ctx, signupRailGitHub, caps, now); ref != nil {
 		return storage.Account{}, ref
 	}
 	accountID := mustID("acct")

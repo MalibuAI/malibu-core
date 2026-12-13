@@ -168,8 +168,9 @@ func (s *Store) LookupWalletAuthChallenge(ctx context.Context, nonceHash []byte)
 	return out, nil
 }
 
-// CompleteWalletAuthLogin atomically consumes the challenge, checks capacity tier and per-IP signup limits
-// strictly once for new accounts inside the same IMMEDIATE transaction, creates or loads the wallet account
+// CompleteWalletAuthLogin atomically consumes the challenge, checks capacity tier and the wallet rail's
+// network-wide, per-IP and per-subnet signup caps strictly once for new accounts inside the same IMMEDIATE
+// transaction (a refusal writes no reservation), creates or loads the wallet account
 // (all signed-in accounts start in quota_class = 'default' with daily free quota), and issues an API key.
 func (s *Store) CompleteWalletAuthLogin(ctx context.Context, req storage.WalletAuthLoginRequest) (storage.WalletAuthLoginResult, error) {
 	if len(req.NonceHash) == 0 || req.Chain == "" || req.WalletAddress == "" || req.AccountID == "" || req.APIKey.KeyID == "" || len(req.APIKey.KeyHash) == 0 || req.APIKey.KeyHashPrefix == "" {
@@ -238,35 +239,24 @@ func (s *Store) CompleteWalletAuthLogin(ctx context.Context, req storage.WalletA
 		if tier >= 1 {
 			return storage.WalletAuthLoginResult{}, storage.ErrWalletCapacityClosed
 		}
-		if req.SignupLimit > 0 {
-			window := req.SignupWindow
-			if window <= 0 {
-				window = 24 * time.Hour
+		window := req.SignupWindow
+		if window <= 0 {
+			window = 24 * time.Hour
+		}
+		// All three caps are always checked; a limit <= 0 refuses (fails
+		// closed), the same as on the GitHub rail. SignupLimit <= 0 alone
+		// keeps the old "no per-IP signup limit" meaning for callers that set
+		// none of the caps.
+		if req.SignupLimit > 0 || req.SubnetLimit > 0 || req.GlobalLimit > 0 {
+			caps := []storage.IssuanceCap{
+				{Surface: storage.SignupSurfaceWalletGlobal, Key: "all", Limit: req.GlobalLimit},
+				{Surface: storage.SignupSurfaceWallet, Key: nonEmpty(strings.TrimSpace(req.ClientIP), "unknown"), Limit: req.SignupLimit},
+				{Surface: storage.SignupSurfaceWalletSubnet, Key: nonEmpty(strings.TrimSpace(req.SubnetKey), "unknown"), Limit: req.SubnetLimit},
 			}
-			windowStart := encodeTime(nowUTC.Add(-window))
-			clientBucket := nonEmpty(strings.TrimSpace(req.ClientIP), "unknown")
-			if _, err := tx.ExecContext(ctx, `
-				DELETE FROM public_issuance_events
-				WHERE surface = ? AND created_at < ?`, storage.SignupSurfaceWallet, windowStart); err != nil {
+			if err := s.checkIssuanceCapsTx(ctx, tx, encodeTime(nowUTC.Add(-window)), caps); err != nil {
 				return storage.WalletAuthLoginResult{}, err
 			}
-			var count int
-			if err := tx.QueryRowContext(ctx, `
-				SELECT COUNT(*) FROM public_issuance_events
-				WHERE surface = ? AND client_ip = ? AND created_at >= ?`,
-				storage.SignupSurfaceWallet, clientBucket, windowStart).Scan(&count); err != nil {
-				return storage.WalletAuthLoginResult{}, err
-			}
-			legacyCount, err := s.legacyPublicIssuanceCountTx(ctx, tx, storage.SignupSurfaceWallet, clientBucket, windowStart)
-			if err != nil {
-				return storage.WalletAuthLoginResult{}, err
-			}
-			if count+legacyCount >= req.SignupLimit {
-				return storage.WalletAuthLoginResult{}, storage.ErrRateLimit
-			}
-			if _, err := tx.ExecContext(ctx, `
-				INSERT INTO public_issuance_events(surface, client_ip, created_at)
-				VALUES(?, ?, ?)`, storage.SignupSurfaceWallet, clientBucket, encodeTime(nowUTC)); err != nil {
+			if err := insertIssuanceCapsTx(ctx, tx, caps, nowUTC); err != nil {
 				return storage.WalletAuthLoginResult{}, err
 			}
 		}

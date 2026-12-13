@@ -23,7 +23,7 @@ type goldenTraceStep struct {
 // snapshotInstantSignupDB adds the SPEC-006-R031 email variables for one
 // email: whether any provider's identity holds its canonical form, and how
 // many instant-signup identities exist for it.
-func snapshotInstantSignupDB(t *testing.T, store *Store, accountID, email string) map[string]any {
+func snapshotInstantSignupDB(t *testing.T, store *Store, accountID, email, ipKey string) map[string]any {
 	t.Helper()
 	snap := snapshotBuyerAuthDB(t, store, accountID, nil, nil)
 	want := storage.CanonicalEmail(email)
@@ -47,6 +47,11 @@ func snapshotInstantSignupDB(t *testing.T, store *Store, accountID, email string
 	}
 	snap["email_claim"] = claim
 	snap["instant_mints"] = mints
+	var slots int
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM public_issuance_events WHERE surface = ? AND client_ip = ?`, storage.SignupSurfaceInstant, ipKey).Scan(&slots); err != nil {
+		t.Fatalf("count instant slots: %v", err)
+	}
+	snap["instant_slots"] = slots
 	return snap
 }
 
@@ -92,6 +97,7 @@ func snapshotBuyerAuthDB(t *testing.T, store *Store, accountID string, handoffHa
 		"account_status":                acctStatus,
 		"email_claim":                   "none",
 		"instant_mints":                 0,
+		"instant_slots":                 0,
 		"handoff_status":                handoffStatus,
 		"active_keys":                   activeKeys,
 		"revoked_keys":                  revokedKeys,
@@ -226,18 +232,18 @@ func TestGoldenDBTrace_BuyerAuth(t *testing.T) {
 	// same email (no key minted) -> revoke.
 	instantAcctID := "acct_inst_golden_trace"
 	var instantTrace []goldenTraceStep
-	iBefore := snapshotInstantSignupDB(t, store, instantAcctID, "golden@mail-box.io")
+	iBefore := snapshotInstantSignupDB(t, store, instantAcctID, "golden@mail-box.io", goldenInstantIP)
 	ik := oauthHandoffTestKey("golden_instant1")
 	ik.AccountID = instantAcctID
-	if err := store.CreateInstantSignupAccount(ctx,
+	if err := store.CreateInstantSignupAccountReserved(ctx, goldenInstantReservation(now, goldenInstantIP, "golden", 1000),
 		storage.Account{AccountID: instantAcctID, Status: "active", QuotaClass: "default", ConcurrencyClass: "instant_signup", CreatedAt: now},
 		storage.AccountIdentity{AccountID: instantAcctID, Provider: "instant_email", ProviderUserID: "golden@mail-box.io", Email: "golden@mail-box.io", CreatedAt: now},
-		storage.SignupEvent{EventID: "signup_golden_instant", AccountID: instantAcctID, ClientIP: "198.51.100.2", Provider: "instant_email", CreatedAt: now},
+		storage.SignupEvent{EventID: "signup_golden_instant", AccountID: instantAcctID, ClientIP: goldenInstantIP, Provider: "instant_email", CreatedAt: now},
 		ik,
 	); err != nil {
-		t.Fatalf("CreateInstantSignupAccount: %v", err)
+		t.Fatalf("CreateInstantSignupAccountReserved: %v", err)
 	}
-	iAfter := snapshotInstantSignupDB(t, store, instantAcctID, "golden@mail-box.io")
+	iAfter := snapshotInstantSignupDB(t, store, instantAcctID, "golden@mail-box.io", goldenInstantIP)
 	instantTrace = append(instantTrace, goldenTraceStep{Action: "InstantSignupCreateAccount", Before: iBefore, After: iAfter})
 
 	// A second signup for a canonical variant of the claimed email is refused:
@@ -245,10 +251,10 @@ func TestGoldenDBTrace_BuyerAuth(t *testing.T) {
 	iBefore = iAfter
 	dup := oauthHandoffTestKey("golden_instant_dup")
 	dup.AccountID = "acct_inst_golden_dup"
-	if err := store.CreateInstantSignupAccount(ctx,
+	if err := store.CreateInstantSignupAccountReserved(ctx, goldenInstantReservation(now, goldenInstantIP, "golden-dup", 1000),
 		storage.Account{AccountID: dup.AccountID, Status: "active", QuotaClass: "default", ConcurrencyClass: "instant_signup", CreatedAt: now},
 		storage.AccountIdentity{AccountID: dup.AccountID, Provider: "instant_email", ProviderUserID: "golden+2@mail-box.io", Email: "golden+2@mail-box.io", CreatedAt: now},
-		storage.SignupEvent{EventID: "signup_golden_instant_dup", AccountID: dup.AccountID, ClientIP: "198.51.100.3", Provider: "instant_email", CreatedAt: now},
+		storage.SignupEvent{EventID: "signup_golden_instant_dup", AccountID: dup.AccountID, ClientIP: goldenInstantIP, Provider: "instant_email", CreatedAt: now},
 		dup,
 	); !errors.Is(err, storage.ErrEmailAccountExists) {
 		t.Fatalf("second instant signup for one email: err=%v, want ErrEmailAccountExists", err)
@@ -256,13 +262,29 @@ func TestGoldenDBTrace_BuyerAuth(t *testing.T) {
 	if _, err := store.LookupAccount(ctx, dup.AccountID); err == nil {
 		t.Fatalf("refused instant signup left an account behind")
 	}
-	iAfter = snapshotInstantSignupDB(t, store, instantAcctID, "golden@mail-box.io")
+	iAfter = snapshotInstantSignupDB(t, store, instantAcctID, "golden@mail-box.io", goldenInstantIP)
 	instantTrace = append(instantTrace, goldenTraceStep{Action: "InstantSignupRefuseClaimedEmail", Before: iBefore, After: iAfter})
+	// A new email from the same address refused at a full global cap spends
+	// no per-IP slot.
+	iBefore = iAfter
+	capped := oauthHandoffTestKey("golden_instant_cap")
+	capped.AccountID = "acct_inst_golden_cap"
+	var capErr *storage.SignupCapError
+	if err := store.CreateInstantSignupAccountReserved(ctx, goldenInstantReservation(now, goldenInstantIP, "golden-cap", 1),
+		storage.Account{AccountID: capped.AccountID, Status: "active", QuotaClass: "default", ConcurrencyClass: "instant_signup", CreatedAt: now},
+		storage.AccountIdentity{AccountID: capped.AccountID, Provider: "instant_email", ProviderUserID: "other@mail-box.io", Email: "other@mail-box.io", CreatedAt: now},
+		storage.SignupEvent{EventID: "signup_golden_instant_cap", AccountID: capped.AccountID, ClientIP: goldenInstantIP, Provider: "instant_email", CreatedAt: now},
+		capped,
+	); !errors.As(err, &capErr) || capErr.Surface != storage.SignupSurfaceInstantGlobal {
+		t.Fatalf("instant signup at full global cap: err=%v, want global cap", err)
+	}
+	iAfter = snapshotInstantSignupDB(t, store, instantAcctID, "golden@mail-box.io", goldenInstantIP)
+	instantTrace = append(instantTrace, goldenTraceStep{Action: "InstantSignupRefuseAtCap", Before: iBefore, After: iAfter})
 	iBefore = iAfter
 	if err := store.RevokeAPIKeyForAccount(ctx, instantAcctID, ik.KeyID, "golden-instant-test", "req-i-revoke-1"); err != nil {
 		t.Fatalf("RevokeAPIKeyForAccount instant: %v", err)
 	}
-	iAfter = snapshotInstantSignupDB(t, store, instantAcctID, "golden@mail-box.io")
+	iAfter = snapshotInstantSignupDB(t, store, instantAcctID, "golden@mail-box.io", goldenInstantIP)
 	instantTrace = append(instantTrace, goldenTraceStep{Action: "RevokeAPIKey", Before: iBefore, After: iAfter})
 	verifyGoldenTrace(t, "buyer-auth.spec.json", instantTrace)
 
@@ -271,7 +293,7 @@ func TestGoldenDBTrace_BuyerAuth(t *testing.T) {
 	// passes the raw address rather than its canonical form.
 	claimAcctID := "acct_inst_golden_claim"
 	var claimTrace []goldenTraceStep
-	cBefore := snapshotInstantSignupDB(t, store, claimAcctID, "Claim.Me@gmail.com")
+	cBefore := snapshotInstantSignupDB(t, store, claimAcctID, "Claim.Me@gmail.com", goldenClaimIP)
 	if err := store.CreateSignupAccount(ctx,
 		storage.Account{AccountID: "acct_golden_gh_claim", Status: "active", QuotaClass: "default", CreatedAt: now},
 		storage.AccountIdentity{AccountID: "acct_golden_gh_claim", Provider: "github", ProviderUserID: "gh-golden-claim", Email: "Claim.Me@gmail.com", CreatedAt: now},
@@ -279,22 +301,35 @@ func TestGoldenDBTrace_BuyerAuth(t *testing.T) {
 	); err != nil {
 		t.Fatalf("CreateSignupAccount github: %v", err)
 	}
-	cAfter := snapshotInstantSignupDB(t, store, claimAcctID, "Claim.Me@gmail.com")
+	cAfter := snapshotInstantSignupDB(t, store, claimAcctID, "Claim.Me@gmail.com", goldenClaimIP)
 	claimTrace = append(claimTrace, goldenTraceStep{Action: "OtherProviderClaimsEmail", Before: cBefore, After: cAfter})
 	cBefore = cAfter
 	ck := oauthHandoffTestKey("golden_instant_claim")
 	ck.AccountID = claimAcctID
-	if err := store.CreateInstantSignupAccount(ctx,
+	if err := store.CreateInstantSignupAccountReserved(ctx, goldenInstantReservation(now, goldenClaimIP, "claim", 1000),
 		storage.Account{AccountID: claimAcctID, Status: "active", QuotaClass: "default", ConcurrencyClass: "instant_signup", CreatedAt: now},
 		storage.AccountIdentity{AccountID: claimAcctID, Provider: "instant_email", ProviderUserID: "claim.me+x@googlemail.com", Email: "claim.me+x@googlemail.com", CreatedAt: now},
-		storage.SignupEvent{EventID: "signup_golden_instant_claim", AccountID: claimAcctID, ClientIP: "198.51.100.5", Provider: "instant_email", CreatedAt: now},
+		storage.SignupEvent{EventID: "signup_golden_instant_claim", AccountID: claimAcctID, ClientIP: goldenClaimIP, Provider: "instant_email", CreatedAt: now},
 		ck,
 	); !errors.Is(err, storage.ErrEmailAccountExists) {
 		t.Fatalf("instant signup over a GitHub-held email: err=%v, want ErrEmailAccountExists", err)
 	}
-	cAfter = snapshotInstantSignupDB(t, store, claimAcctID, "Claim.Me@gmail.com")
+	cAfter = snapshotInstantSignupDB(t, store, claimAcctID, "Claim.Me@gmail.com", goldenClaimIP)
 	claimTrace = append(claimTrace, goldenTraceStep{Action: "InstantSignupRefuseClaimedEmail", Before: cBefore, After: cAfter})
 	verifyGoldenTrace(t, "buyer-auth.spec.json", claimTrace)
+}
+
+const (
+	goldenInstantIP = "198.51.100.2"
+	goldenClaimIP   = "198.51.100.5"
+)
+
+func goldenInstantReservation(now time.Time, ip, emailKey string, global int) *storage.InstantSignupReservation {
+	return &storage.InstantSignupReservation{
+		WindowStart: now.Add(-24 * time.Hour), GlobalLimit: global,
+		IPKey: ip, IPLimit: 3, SubnetKey: "v4:198.51.100.0/24", SubnetLimit: 10,
+		EmailKey: "email:" + emailKey, EmailLimit: 3, ProbeLimit: 3,
+	}
 }
 
 func verifyGoldenTrace(t *testing.T, specName string, trace []goldenTraceStep) {

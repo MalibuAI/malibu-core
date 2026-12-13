@@ -214,9 +214,16 @@ func (s *Server) signupEmailKey(canonical string) string {
 // signupIPKey is the per-IP cap key: the IPv4 address, or the IPv6 /64 a
 // single host usually controls.
 func signupIPKey(ip string) string {
+	if strings.TrimSpace(ip) == "" {
+		return "unknown"
+	}
 	parsed := net.ParseIP(strings.TrimSpace(ip))
-	if parsed == nil || parsed.To4() != nil {
+	if parsed == nil {
 		return ip
+	}
+	if v4 := parsed.To4(); v4 != nil {
+		// One key for 1.2.3.4 and ::ffff:1.2.3.4.
+		return v4.String()
 	}
 	return parsed.Mask(net.CIDRMask(64, 128)).String() + "/64"
 }

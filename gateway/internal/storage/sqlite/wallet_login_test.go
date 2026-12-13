@@ -84,6 +84,8 @@ func TestWalletAuthChallengeCapAndAtomicConsume(t *testing.T) {
 		AccountID:     "acct_wallet_1",
 		ClientIP:      "1.2.3.4",
 		SignupLimit:   3,
+		SubnetLimit:   100,
+		GlobalLimit:   100,
 		APIKey: storage.APIKey{
 			KeyID:         "key_w1",
 			KeyHash:       keyHash[:],
@@ -218,6 +220,8 @@ func TestWalletAuthChallengeConcurrentSingleConsume(t *testing.T) {
 				AccountID:     fmt.Sprintf("acct_conc_%d", idx),
 				ClientIP:      "9.9.9.9",
 				SignupLimit:   1,
+				SubnetLimit:   100,
+				GlobalLimit:   100,
 				APIKey: storage.APIKey{
 					KeyID:         fmt.Sprintf("key_conc_%d", idx),
 					KeyHash:       kh[:],

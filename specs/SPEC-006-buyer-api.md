@@ -3,7 +3,7 @@
 **Version:** 0.9.116 (2026-12-13, Per-rail signup caps and atomic instant-signup reservation)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.33, SPEC-003 v0.7, SPEC-004 v0.3.2
 
-**Change log v0.9.116 (2026-12-13):** Split the per-IP daily signup cap by rail. GitHub OAuth signups count against `quotas.github_signup_accounts_per_ip_per_day` (default 20, surface `signup_github`), wallet sign-in against `quotas.wallet_signup_accounts_per_ip_per_day` (default 25, surface `signup_wallet`), and `POST /v1/signup/instant` against `quotas.signup_accounts_per_ip_per_day` (default 3, surface `signup_instant`); keyless prepaid accounts keep that value on the shared `signup` surface. Signup events recorded before a rail's first reservation on an address count toward that rail only. Amend `SPEC-006-R031` caps: they are checked global first, then per IP, per subnet and per email, in the transaction that creates the account, and slots are written only when an account is created; an attempt for an existing email spends that email's slot and one per-IP probe slot (`instant_signup_probe`, limit `quotas.signup_accounts_per_ip_per_day`), and past that budget answers `429` instead of `409`. `GET /auth/github/callback` failures after `return_to` is validated (`signup_rate_limited`, `capacity_signup_closed`, `oauth_exchange_failed`, `oauth_scope_forbidden`, `account_create_failed` and other account errors) redirect `302` to `return_to?error=<code>` instead of answering JSON; an invalid state or a `return_to`/callback outside the allowlist stays `400`. Add operator-bearer `GET /admin/signup-metrics`: accounts created per provider over 1h/24h, live 24h rows per signup surface with limits and `instant_signup_global` saturation, in-memory `signup_rate_limited` counts per rail (15m/1h/24h, reset on restart) and the capacity tier; no IP, email or account id. New permanent codes: `signup_metrics_failed`, `signup_metrics_unavailable`.
+**Change log v0.9.116 (2026-12-13):** Split the daily signup caps by rail. GitHub OAuth signups count against `quotas.github_signup_accounts_per_ip_per_day` (default 20, surface `signup_github`), `quotas.github_signup_accounts_per_subnet_per_day` (default 40 per IPv4 /24 or IPv6 /48) and `quotas.github_signup_global_per_day` (default 2000); wallet sign-in against `quotas.wallet_signup_accounts_per_ip_per_day` (default 10, surface `signup_wallet`), `quotas.wallet_signup_accounts_per_subnet_per_day` (default 40) and `quotas.wallet_signup_global_per_day` (default 1000); `POST /v1/signup/instant` against `quotas.signup_accounts_per_ip_per_day` (default 3, surface `signup_instant`) plus its existing subnet, email and global caps. Keyless prepaid accounts keep that per-IP value on the shared `signup` surface. Each rail checks all its caps in one transaction and writes a slot in each only when the account is created; a refusal spends nothing. Signup events recorded before a rail's first reservation on an address count toward that rail only. Amend `SPEC-006-R031` caps: checked global first, then per IP, per subnet and per email, in the transaction that creates the account; an attempt for an existing email spends that email's slot and one slot in each probe bucket (`instant_signup_probe` per IP, limit `signup_accounts_per_ip_per_day`; `instant_signup_probe_subnet`, limit `instant_signup_per_subnet_per_day`; `instant_signup_probe_global`, limit `instant_signup_global_per_day`) and past a probe cap answers `429` instead of `409`. `GET /auth/github/callback` failures after `return_to` is validated (`signup_rate_limited`, `capacity_signup_closed`, `oauth_exchange_failed`, `oauth_scope_forbidden`, `account_create_failed` and other account errors) redirect `302` to `return_to?error=<code>` instead of answering JSON; an invalid state or a `return_to`/callback outside the allowlist stays `400`. Add operator-bearer `GET /admin/signup-metrics`: accounts created per provider over 1h/24h, live 24h rows per signup surface with limits and saturation of the global caps, in-memory `signup_rate_limited` counts per rail (15m/1h/24h, per gateway process, reset on restart) and the capacity tier; no IP, email or account id. New permanent codes: `signup_metrics_failed`, `signup_metrics_unavailable`. Transition: for 24h after the deploy (and during a blue/green drain, where the old process counts only the shared `signup` surface), an address can get a few more signups than the new caps allow; IPv6 signups recorded before the deploy are keyed by full address in `signup_events` and are not matched against the new /64 buckets. Both effects end when the 24h window rolls over.
 
 **Change log v0.9.115 (2026-12-13, Related: MalibuAI/malibu-core#40):** New permanent buyer error code `zdr_stateful_unsupported` (`400`, `invalid_request_error`): an EHBP request to a strict ZDR TEE route carried stored state or a third-party feature the enclave cannot honour (`previous_response_id`, `conversation`, `container`, `mcp_servers`, `prompt`, `web_search_options`, `plugins`, `store: true`, `background: true`, or a hosted tool; SPEC-054-R009). New permanent code `enclave_cache_route_unsupported` (`400`): an endpoint other than `/v1/chat/completions` on a TEE route that uses the enclave cache. Neither is retried or failed over.
 
@@ -4755,7 +4755,11 @@ quotas:
   account_request_rate_per_second: 30
   signup_accounts_per_ip_per_day: 3
   github_signup_accounts_per_ip_per_day: 20
-  wallet_signup_accounts_per_ip_per_day: 25
+  github_signup_accounts_per_subnet_per_day: 40
+  github_signup_global_per_day: 2000
+  wallet_signup_accounts_per_ip_per_day: 10
+  wallet_signup_accounts_per_subnet_per_day: 40
+  wallet_signup_global_per_day: 1000
 
 limits:
   max_tokens_per_request: 32768
@@ -6422,7 +6426,12 @@ attempt for an email that already has an account spends that email's slot and
 one per-IP probe slot (`instant_signup_probe`, limit
 `quotas.signup_accounts_per_ip_per_day`); past the probe budget it answers
 `429` instead of `409`, so a client learns at most that many existence answers
-a day without spending creation slots. A third party can use up an address's
+a day without spending creation slots. The same probes also count against
+per-subnet (`instant_signup_probe_subnet`, limit
+`quotas.instant_signup_per_subnet_per_day`) and network-wide
+(`instant_signup_probe_global`, limit `quotas.instant_signup_global_per_day`)
+probe buckets, so rotating addresses inside one subnet does not raise the
+bound. A third party can use up an address's
 per-email slots for 24 hours; that address can still sign in by GitHub or
 wallet.
 

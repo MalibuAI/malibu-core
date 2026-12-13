@@ -543,6 +543,8 @@ services:
       MALIBU_ROUTER_CACHE_SECRET: ${MALIBU_ROUTER_CACHE_SECRET:?required}
       MALIBU_RELAY_API_KEY: ${MALIBU_RELAY_API_KEY:?required}
       MALIBU_TEE_API_KEY: ${MALIBU_TEE_API_KEY:?required}
+      MALIBU_MEDIA_IMAGE_API_KEY: ${MALIBU_MEDIA_IMAGE_API_KEY:?required}
+      MALIBU_MEDIA_VIDEO_API_KEY: ${MALIBU_MEDIA_VIDEO_API_KEY:?required}
       TEE_ROUTER_INBOUND_TOKEN: ${TEE_ROUTER_INBOUND_TOKEN:?required}
     volumes:
       - prod-config:/etc/malibu:ro

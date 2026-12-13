@@ -289,7 +289,11 @@ func TestWalletAuthMigratesWalletOnlyToPrepaidAndPreservesGitHubLinked(t *testin
 		}
 	}
 
-	// Startup migration moves wallet-only accounts to prepaid while preserving dual-identity GitHub and keyless prepaid_*.
+	// Simulate a pre-migration DB by clearing the one-shot marker, then verify Migrate
+	// backfills wallet-only accounts to prepaid while preserving dual-identity and keyless prepaid_*.
+	if _, err := store.db.ExecContext(ctx, `DELETE FROM runtime_config WHERE key = ?`, walletOnlyPrepaidMigrationKey); err != nil {
+		t.Fatalf("clear migration marker: %v", err)
+	}
 	if err := store.Migrate(ctx); err != nil {
 		t.Fatalf("Migrate: %v", err)
 	}
@@ -303,10 +307,19 @@ func TestWalletAuthMigratesWalletOnlyToPrepaidAndPreservesGitHubLinked(t *testin
 			t.Fatalf("LookupAccount(%s) = (%+v, %v), want quota_class=%s", id, acct, err, want)
 		}
 	}
+	var markerVal string
+	if err := store.db.QueryRowContext(ctx, `SELECT value FROM runtime_config WHERE key = ?`, walletOnlyPrepaidMigrationKey).Scan(&markerVal); err != nil || markerVal != "done" {
+		t.Fatalf("migration marker = (%q, %v), want done", markerVal, err)
+	}
 
-	// Returning CompleteWalletAuthLogin also moves a wallet-only account whose quota_class was still 'default' to 'prepaid'.
-	if _, err := store.db.ExecContext(ctx, `UPDATE accounts SET quota_class = 'default' WHERE account_id = 'acct_legacy_wallet'`); err != nil {
-		t.Fatalf("reset wallet quota_class: %v", err)
+	// Deliberate post-migration overrides must survive subsequent Migrate restarts and returning logins.
+	for id, qc := range map[string]string{"acct_legacy_wallet": "default", "acct_wallet_plus_github": "prepaid"} {
+		if _, err := store.db.ExecContext(ctx, `UPDATE accounts SET quota_class = ? WHERE account_id = ?`, qc, id); err != nil {
+			t.Fatalf("override %s: %v", id, err)
+		}
+	}
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatalf("second Migrate: %v", err)
 	}
 	loginWallet := func(chain, addr, tag string, at time.Duration) storage.WalletAuthLoginResult {
 		t.Helper()
@@ -328,33 +341,12 @@ func TestWalletAuthMigratesWalletOnlyToPrepaidAndPreservesGitHubLinked(t *testin
 		}
 		return res
 	}
-	res := loginWallet("solana", "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin", "legacy_upgrade", time.Second)
-	if res.Created || res.Account.AccountID != "acct_legacy_wallet" || res.Account.QuotaClass != "prepaid" {
-		t.Fatalf("returning login did not update wallet-only quota_class to prepaid: %+v", res)
+	res := loginWallet("solana", "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin", "override_wallet", time.Second)
+	if res.Created || res.Account.AccountID != "acct_legacy_wallet" || res.Account.QuotaClass != "default" {
+		t.Fatalf("wallet override did not survive restart + returning login: %+v", res)
 	}
-
-	// Returning wallet login on a wallet+github account keeps quota_class='default'.
-	resDual := loginWallet("evm", "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed", "dual_wallet", 2*time.Second)
-	if resDual.Created || resDual.Account.AccountID != "acct_wallet_plus_github" || resDual.Account.QuotaClass != "default" {
-		t.Fatalf("returning login dropped default quota on wallet+github account: %+v", resDual)
-	}
-
-	// Linking a non-wallet identity onto an existing wallet-only prepaid account restores default via login and startup migration.
-	if _, err := store.db.ExecContext(ctx, `INSERT INTO account_identities(account_id, provider, provider_user_id, created_at) VALUES ('acct_legacy_wallet', 'github', 'gh_linked_99', ?)`, encodeTime(now)); err != nil {
-		t.Fatalf("link github identity: %v", err)
-	}
-	resRestore := loginWallet("solana", "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin", "restore_default", 3*time.Second)
-	if resRestore.Account.QuotaClass != "default" {
-		t.Fatalf("CompleteWalletAuthLogin restore = %+v, want quota_class=default", resRestore)
-	}
-	if _, err := store.db.ExecContext(ctx, `UPDATE accounts SET quota_class = 'prepaid' WHERE account_id = 'acct_legacy_wallet'`); err != nil {
-		t.Fatalf("reset to prepaid before migrate check: %v", err)
-	}
-	if err := store.Migrate(ctx); err != nil {
-		t.Fatalf("Migrate restore: %v", err)
-	}
-	restoredAcct, err := store.LookupAccount(ctx, "acct_legacy_wallet")
-	if err != nil || restoredAcct.QuotaClass != "default" {
-		t.Fatalf("Migrate restore = (%+v, %v), want quota_class=default", restoredAcct, err)
+	resDual := loginWallet("evm", "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed", "override_dual", 2*time.Second)
+	if resDual.Created || resDual.Account.AccountID != "acct_wallet_plus_github" || resDual.Account.QuotaClass != "prepaid" {
+		t.Fatalf("dual-identity override did not survive restart + returning login: %+v", resDual)
 	}
 }

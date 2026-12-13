@@ -17,6 +17,8 @@ var _ storage.WalletAuthStore = (*Store)(nil)
 
 const walletAuthPruneGrace = 15 * time.Minute
 
+const walletOnlyPrepaidMigrationKey = "migration.wallet_only_prepaid_quota.v1"
+
 const walletAuthChallengesDDL = `
 CREATE TABLE IF NOT EXISTS wallet_auth_challenges (
 	nonce_hash     BLOB PRIMARY KEY,
@@ -37,36 +39,32 @@ func (s *Store) ensureWalletAuthChallengesTable(ctx context.Context) error {
 	if _, err := s.db.ExecContext(ctx, walletAuthChallengesDDL); err != nil {
 		return err
 	}
-	// Wallet-only accounts start in quota_class='prepaid' (0 daily free tokens;
-	// funded balances or non-wallet identities such as GitHub retain default).
-	if _, err := s.db.ExecContext(ctx, `
-		UPDATE accounts
-		SET quota_class = 'prepaid'
-		WHERE quota_class = 'default'
-		  AND account_id NOT LIKE 'prepaid_%'
-		  AND EXISTS (
-			  SELECT 1 FROM account_identities i
-			  WHERE i.account_id = accounts.account_id
-			    AND i.provider IN ('evm', 'solana')
-		  )
-		  AND NOT EXISTS (
-			  SELECT 1 FROM account_identities j
-			  WHERE j.account_id = accounts.account_id
-			    AND j.provider NOT IN ('evm', 'solana')
-		  )`); err != nil {
+	// One-shot backfill for pre-migration wallet-only default rows; preserves subsequent overrides.
+	tx, err := s.beginImmediate(ctx)
+	if err != nil {
 		return err
 	}
-	_, err := s.db.ExecContext(ctx, `
+	defer tx.Rollback()
+	var applied string
+	err = tx.QueryRowContext(ctx, `SELECT value FROM runtime_config WHERE key = ?`, walletOnlyPrepaidMigrationKey).Scan(&applied)
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `
 		UPDATE accounts
-		SET quota_class = 'default'
-		WHERE quota_class = 'prepaid'
-		  AND account_id NOT LIKE 'prepaid_%'
-		  AND EXISTS (
-			  SELECT 1 FROM account_identities ai
-			  WHERE ai.account_id = accounts.account_id
-			    AND ai.provider NOT IN ('evm', 'solana')
-		  )`)
-	return err
+		SET quota_class = 'prepaid'
+		WHERE quota_class = 'default' AND account_id NOT LIKE 'prepaid_%'
+		  AND EXISTS (SELECT 1 FROM account_identities i WHERE i.account_id = accounts.account_id AND i.provider IN ('evm', 'solana'))
+		  AND NOT EXISTS (SELECT 1 FROM account_identities j WHERE j.account_id = accounts.account_id AND j.provider NOT IN ('evm', 'solana'))`); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO runtime_config(key, value, updated_at) VALUES(?, 'done', ?)`, walletOnlyPrepaidMigrationKey, encodeTime(time.Now().UTC())); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // StoreWalletAuthChallengeWithCap persists a short-lived wallet sign-in challenge while
@@ -187,8 +185,9 @@ func (s *Store) LookupWalletAuthChallenge(ctx context.Context, nonceHash []byte)
 // CompleteWalletAuthLogin atomically consumes the challenge, checks capacity tier and the wallet rail's
 // network-wide, per-IP and per-subnet signup caps strictly once for new accounts inside the same IMMEDIATE
 // transaction (a refusal writes no reservation), creates or loads the wallet account
-// (wallet-only accounts start in quota_class = 'prepaid' with zero daily free quota, while accounts
-// linked to a non-wallet identity preserve 'default'), and issues an API key.
+// (new wallet-only accounts start in quota_class = 'prepaid' with zero daily free quota; existing accounts
+// preserve their persisted quota_class after the one-shot legacy backfill so dual-identity accounts and
+// deliberate overrides are never rewritten, while GitHub OAuth provisions its own default account), and issues an API key.
 func (s *Store) CompleteWalletAuthLogin(ctx context.Context, req storage.WalletAuthLoginRequest) (storage.WalletAuthLoginResult, error) {
 	if len(req.NonceHash) == 0 || req.Chain == "" || req.WalletAddress == "" || req.AccountID == "" || req.APIKey.KeyID == "" || len(req.APIKey.KeyHash) == 0 || req.APIKey.KeyHashPrefix == "" {
 		return storage.WalletAuthLoginResult{}, errors.New("incomplete wallet auth login request")
@@ -241,28 +240,6 @@ func (s *Store) CompleteWalletAuthLogin(ctx context.Context, req storage.WalletA
 		acct.CreatedAt = decodeTime(createdStr)
 		if acct.Status == "blocked" {
 			return storage.WalletAuthLoginResult{}, storage.ErrAccountBlocked
-		}
-		if strings.EqualFold(acct.QuotaClass, "default") || (!strings.HasPrefix(acct.AccountID, "prepaid_") && strings.EqualFold(acct.QuotaClass, "prepaid")) {
-			var hasNonWalletIdentity int
-			if err := tx.QueryRowContext(ctx, `
-				SELECT EXISTS(
-					SELECT 1 FROM account_identities
-					WHERE account_id = ? AND provider NOT IN ('evm', 'solana')
-				)`, acct.AccountID).Scan(&hasNonWalletIdentity); err != nil {
-				return storage.WalletAuthLoginResult{}, err
-			}
-			switch {
-			case hasNonWalletIdentity == 0 && strings.EqualFold(acct.QuotaClass, "default"):
-				if _, err := tx.ExecContext(ctx, `UPDATE accounts SET quota_class = 'prepaid' WHERE account_id = ?`, acct.AccountID); err != nil {
-					return storage.WalletAuthLoginResult{}, err
-				}
-				acct.QuotaClass = "prepaid"
-			case hasNonWalletIdentity == 1 && !strings.HasPrefix(acct.AccountID, "prepaid_") && strings.EqualFold(acct.QuotaClass, "prepaid"):
-				if _, err := tx.ExecContext(ctx, `UPDATE accounts SET quota_class = 'default' WHERE account_id = ?`, acct.AccountID); err != nil {
-					return storage.WalletAuthLoginResult{}, err
-				}
-				acct.QuotaClass = "default"
-			}
 		}
 	case errors.Is(err, sql.ErrNoRows):
 		tier, capErr := readCapacityTierTx(ctx, tx)

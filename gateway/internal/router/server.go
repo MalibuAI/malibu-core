@@ -3266,7 +3266,7 @@ func writeQuotaExhausted(w http.ResponseWriter, decision storage.QuotaDecision) 
 	// stays quota_exhausted.
 	msg := "Daily free quota reached. " + malibuPlansOffer + " with zero daily caps."
 	if decision.LimitTokens == 0 {
-		msg = "Prepaid balance required: wallet and keyless accounts do not include daily free tokens. Sign in with GitHub for 1M free tokens/day, or fund your balance. " + malibuPlansOffer + " with zero daily caps."
+		msg = "Prepaid balance required: this account has no daily free token quota. Fund your balance, or sign in with GitHub for the free daily tier. " + malibuPlansOffer + " with zero daily caps."
 	}
 	writeError(w, http.StatusTooManyRequests, quotaRefusedErrorType, "quota_exhausted", msg)
 }

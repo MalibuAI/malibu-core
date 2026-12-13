@@ -188,12 +188,6 @@ func (s *Store) ensurePrepaidTables(ctx context.Context) error {
 	return s.ensurePrepaidStripeTables(ctx)
 }
 
-// prepaidBalance returns the account's current USDC and promo totals inside
-// the active transaction: SpentCredits strictly tracks non-promo spend across
-// fleet (prepaid_balances.spent_credits, updated only by non-promo usdcCharge),
-// routed (routed_billing_charges minus promo_credit_charges), and media
-// (media_billing_charges minus promo_credit_charges), while HeldCredits
-// subtracts promo holds from routed/media bounds so promo is never double-held.
 func prepaidBalance(ctx context.Context, q allowanceDB, accountID string) (PrepaidBalance, error) {
 	var b PrepaidBalance
 	var disputeFrozen int
@@ -682,9 +676,6 @@ INSERT INTO prepaid_balances (account_id, paid_credits, spent_credits) VALUES (?
 ON CONFLICT(account_id) DO UPDATE SET spent_credits = spent_credits + excluded.spent_credits`, accountID, usdcCharge); err != nil {
 				return fmt.Errorf("prepaid: charge balance: %w", err)
 			}
-			// prepaid_balances.spent_credits is updated with non-promo usdcCharge above
-			// before calling accrueAffiliateCommissionTx so remainingCryptoEligibleTx
-			// sees bal.SpentCredits already including paidBackedUSDC.
 			if paidBackedUSDC > 0 {
 				if err := s.accrueAffiliateCommissionTx(ctx, conn, accountID, "fleet", "fleet:"+accountID+":"+requestID, model, model, paidBackedUSDC, credits, providerCredits, now); err != nil {
 					return err

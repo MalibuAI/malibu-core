@@ -259,9 +259,11 @@ func (s *Store) ensureRoutedBillingTables(ctx context.Context) error {
 			return fmt.Errorf("routed billing: migrate %s.%s: %w", item.table, item.column, err)
 		}
 	}
-	// Lightweight audit attribution table linking routed charges to supplier_offer_id
-	// using integer micro-USD credits matching routed_billing_charges.gross_credits.
-	// The authoritative seller earnings ledger lives in gateway/internal/sellermarket.
+	// Authoritative coordinator attribution table linking routed charges to
+	// supplier_offer_id using integer micro-USD credits matching
+	// routed_billing_charges.gross_credits. Follow-up Coordinator seller-ledger
+	// wiring consumes this clamped seller_earned_credits value directly (never
+	// pre-clamp caller input); gateway holds no seller earnings ledger.
 	if _, err := s.db.ExecContext(ctx, `
 CREATE TABLE IF NOT EXISTS routed_charge_suppliers (
 	charge_id INTEGER PRIMARY KEY,
@@ -904,14 +906,15 @@ INSERT INTO routed_billing_charges (
 				sellerEarnedCredits = 0
 			}
 		}
-		// Intentional service trust boundary: the gateway owns the sellermarket offer
-		// catalog/pricing and supplies SellerEarnedCredits over the GatewayServiceToken
-		// S2S interface (matching how it supplies token counts and rate-card terms on
-		// Open/Close). Coordinator cannot inspect offer pricing locally and instead
-		// enforces ledger-level conservation invariants: seller payouts require settled
-		// non-Stripe crypto USDC charges (never promo/allowance/Stripe), block
-		// cross-namespace self-dealing across linked buyer wallets, and are
-		// strictly clamped to <= 95% (maxSellerShareBps) of crypto-eligible buyer USDC.
+		// Authoritative Coordinator settlement boundary: the caller supplies only its
+		// provisional per-offer quote SellerEarnedCredits over the GatewayServiceToken
+		// S2S interface. Coordinator treats that input strictly as an upper hint and
+		// enforces ledger-level conservation invariants inside this transaction: seller
+		// payouts require settled non-Stripe crypto USDC charges (never
+		// promo/allowance/Stripe), block cross-namespace self-dealing across linked
+		// buyer wallets, and are strictly clamped to <= 95% (maxSellerShareBps) of
+		// crypto-eligible buyer USDC. Downstream Coordinator seller-ledger accrual and
+		// callers MUST consume only the clamped SellerEarnedCredits returned here.
 		if supplierOfferID == "" || hold.Funding != RoutedFundingPrepaid || eligibleUSDC <= 0 {
 			sellerEarnedCredits = 0
 		} else {

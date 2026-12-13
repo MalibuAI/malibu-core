@@ -87,7 +87,7 @@ func (s *Server) mergeRouterMediaModels(body map[string]any, poolID string) {
 	}
 	keep := make([]bool, len(pending))
 	for i, p := range pending {
-		if !isPublicModelID(p.id) || taken(p.id) {
+		if !isPublicModelID(p.id) || config.IsPoolModelID(p.id) || taken(p.id) {
 			continue
 		}
 		reserve(p.id)

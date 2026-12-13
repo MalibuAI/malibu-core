@@ -272,3 +272,15 @@ func TestModelsMediaIDEqualToCatalogPublicIDIsSkipped(t *testing.T) {
 		t.Fatalf("public-alias entry = %#v", pa)
 	}
 }
+
+func TestModelsMediaPoolIDIsNeverListed(t *testing.T) {
+	h, key, _, _ := newMediaModelsHarness(t, func(c *config.Config) {
+		c.RouterBackend.ImageModels = append(c.RouterBackend.ImageModels,
+			config.RouterBackendImageModelConfig{ID: "pool/media-test", UpstreamID: "up-image-7", Sizes: []string{"1024x1024"}, Qualities: []string{"standard"}, MaxImages: 1},
+		)
+	})
+	body, raw := getModels(t, h, key)
+	if modelsByID(body)["pool/media-test"] != nil {
+		t.Fatalf("pool id listed as a media model: %s", raw)
+	}
+}

@@ -163,9 +163,12 @@ func setAllowanceRequestHeaders(h http.Header, model, day string, inputUpperBoun
 // reservation stays on the paid quota until the coordinator confirms the
 // allowance funding, so a lost answer, a crash, or a coordinator without
 // SPEC-050 leaves it charged to the paid quota (SPEC-050-R014).
-func (s *Server) reserveAllowanceOnly(ctx context.Context, subject *usageSubject, req storage.ReservationRequest) (storage.QuotaDecision, error, bool) {
+func (s *Server) reserveAllowanceOnly(ctx context.Context, subject *usageSubject, model string, req storage.ReservationRequest) (storage.QuotaDecision, error, bool) {
+	if isDeclaredFreeVideoSKU(model) {
+		return storage.QuotaDecision{}, nil, false
+	}
 	if !s.allowanceActive(ctx, subject.AccountID, req.WindowDate) && !s.allowanceActive(ctx, subject.AccountID, prepaidMarker) {
-		if !subject.PrepaidAccount || !s.probePrepaidBalanceAndNote(ctx, subject.AccountID) {
+		if subject.DemoIdentity != "" || strings.HasPrefix(subject.AccountID, "demo:") || subject.WalletSessionID != "" || !s.probePrepaidBalanceAndNote(ctx, subject.AccountID) {
 			return storage.QuotaDecision{}, nil, false
 		}
 	}
@@ -199,6 +202,9 @@ func (s *Server) noteAllowanceResponse(r *http.Request, subject *usageSubject, r
 	day := subject.ReservationCreatedAt.UTC().Format("2006-01-02")
 	if active == "1" || active == "0" {
 		s.noteAllowanceDay(subject.AccountID, day, active == "1")
+		if active == "0" {
+			s.recordPrepaidZeroProbe(subject.AccountID, s.now().UTC())
+		}
 	}
 	if subject.AllowanceRequired && funding != allowanceFundingAllowance {
 		s.noteAllowanceDay(subject.AccountID, day, false)
@@ -206,6 +212,7 @@ func (s *Server) noteAllowanceResponse(r *http.Request, subject *usageSubject, r
 			// Served unfunded: this coordinator knows no SPEC-052 balance.
 			s.noteAllowanceDay(subject.AccountID, prepaidMarker, false)
 			s.noteAccountFunding(subject.AccountID, false)
+			s.recordPrepaidZeroProbe(subject.AccountID, s.now().UTC())
 		} else if resp.StatusCode == http.StatusPaymentRequired && subject.AccountID != "" {
 			// A 402 can mean "too little for this request" with credit left,
 			// so let a balance read decide whether the account is still funded.

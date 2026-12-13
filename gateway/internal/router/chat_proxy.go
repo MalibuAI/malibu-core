@@ -904,7 +904,6 @@ func (s *Server) dispatchSingleModelChat(
 	var decision storage.QuotaDecision
 	var sessionDecision storage.WalletSessionAdmissionDecision
 	var err error
-	markFallbackCoordinatorLane(r)
 	if authn.WalletSession != nil {
 		sessionDecision, err = s.admitWalletSessionInference(r, authn.WalletSession, originalBody, model, reservationTokens, dailyQuota, window, subject.ReservationCreatedAt, s.now().Add(reservationMaxAge))
 		decision = sessionDecision.AccountQuota
@@ -916,14 +915,18 @@ func (s *Server) dispatchSingleModelChat(
 		}
 		decision, err = s.store.ReserveQuota(r.Context(), quotaReq)
 		if errors.Is(err, storage.ErrQuotaExceeded) && !authn.Demo {
-			// SPEC-050-R007: the paid quota is spent, but an account with an
-			// allowance today may still be funded from the allowance alone.
-			if allowanceDecision, allowanceErr, tried := s.reserveAllowanceOnly(r.Context(), &subject, quotaReq); tried {
+			// SPEC-050-R007: the free daily quota is spent, but an account with
+			// an allowance or prepaid balance may still be funded from allowance.
+			// Declared -free SKUs never silently overflow onto paid balance.
+			if allowanceDecision, allowanceErr, tried := s.reserveAllowanceOnly(r.Context(), &subject, model, quotaReq); tried {
 				decision, err = allowanceDecision, allowanceErr
 			}
 		}
 	}
 	if errors.Is(err, storage.ErrQuotaExceeded) {
+		if !authn.Demo && authn.WalletSession == nil && !subject.PrepaidAccount && !subject.AllowanceRequired {
+			markFallbackFreeQuotaExhausted(r)
+		}
 		demand.markGatewayFailure(http.StatusTooManyRequests, "quota_exhausted")
 		writeQuotaExhausted(w, decision)
 		return
@@ -934,6 +937,9 @@ func (s *Server) dispatchSingleModelChat(
 	// Belt-and-suspenders: if the store returned an unexpected error but the
 	// decision already shows quota exceeded, surface 429 rather than 500.
 	if err != nil && !decision.Admitted && decision.RemainingTokens == 0 && decision.LimitTokens > 0 {
+		if !authn.Demo && authn.WalletSession == nil && !subject.PrepaidAccount && !subject.AllowanceRequired {
+			markFallbackFreeQuotaExhausted(r)
+		}
 		demand.markGatewayFailure(http.StatusTooManyRequests, "quota_exhausted")
 		writeQuotaExhausted(w, decision)
 		return
@@ -979,6 +985,9 @@ func (s *Server) dispatchSingleModelChat(
 		writeError(w, http.StatusInternalServerError, "server_error", "quota_reservation_failed", "Could not reserve quota")
 		return
 	}
+	// Quota admission succeeded and a reservation row now exists on the
+	// coordinator lane; later failures must never fall back to another model.
+	markFallbackCoordinatorLane(r)
 	setRateLimitHeaders(w, decision.LimitTokens, decision.RemainingTokens, decision.ResetUnix)
 	// M1-8 / PERF-6: demo subjects must also acquire concurrency. Pre-fix,
 	// only paying accounts went through AcquireConcurrency. 3+ parallel demo

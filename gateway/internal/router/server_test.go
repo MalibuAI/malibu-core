@@ -2659,6 +2659,9 @@ func TestGatewayAuthFailureDoesNotExposeReceiptHeader(t *testing.T) {
 func TestQuotaExhaustedDoesNotExposeReceiptHeader(t *testing.T) {
 	upstreamCalled := false
 	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == prepaidUpstreamPrefix+"balance" {
+			return responseWithBody(http.StatusNotFound, nil, `{}`), nil
+		}
 		upstreamCalled = true
 		return responseWithBody(http.StatusOK, http.Header{
 			"Content-Type":          []string{"application/json"},
@@ -5478,6 +5481,9 @@ func TestQuotaAdmissionUsesPromptCapExposure(t *testing.T) {
 	body := `{"model":"llama","max_tokens":20,"messages":[{"role":"user","content":"hi"}]}`
 	var called bool
 	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == prepaidUpstreamPrefix+"balance" {
+			return responseWithBody(http.StatusNotFound, nil, `{}`), nil
+		}
 		called = true
 		return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"application/json"}}, `{"id":"chatcmpl","object":"chat.completion","usage":{"prompt_tokens":3,"completion_tokens":4,"total_tokens":7},"choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`), nil
 	})}

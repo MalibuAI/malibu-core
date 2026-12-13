@@ -219,12 +219,27 @@ func (s *Server) notePrepaid(ctx context.Context, accountID string) {
 	}
 }
 
+type prepaidProbeFlight struct {
+	done   chan struct{}
+	funded bool
+}
+
 // probePrepaidBalanceAndNote checks coordinator /internal/prepaid/balance when
-// a prepaid account has no cached prepaid marker yet (e.g. after background
-// direct deposit confirmation or gateway restart), caching negative results
-// briefly so unpaid bursts stay local 429s.
+// an account has no cached prepaid marker yet (e.g. after passive Stripe/USDC
+// deposit confirmation or gateway restart). It coalesces concurrent probes per
+// account, bounds global probe concurrency via fundingProbeSem, and caches
+// negative and error outcomes for prepaidZeroProbeCooldown so unpaid bursts
+// and coordinator degradation stay local 429s.
 func (s *Server) probePrepaidBalanceAndNote(ctx context.Context, accountID string) bool {
-	if accountID == "" || strings.TrimSpace(s.coordinatorBuyerURL()) == "" || strings.TrimSpace(s.cfg.Coordinator.UpstreamCoordinatorBearer()) == "" {
+	return s.probePrepaidBalance(ctx, accountID, true)
+}
+
+func (s *Server) probePrepaidBalanceWithHeldSem(ctx context.Context, accountID string) bool {
+	return s.probePrepaidBalance(ctx, accountID, false)
+}
+
+func (s *Server) probePrepaidBalance(ctx context.Context, accountID string, acquireSem bool) bool {
+	if s == nil || s.client == nil || accountID == "" || strings.TrimSpace(s.coordinatorBuyerURL()) == "" || strings.TrimSpace(s.cfg.Coordinator.UpstreamCoordinatorBearer()) == "" {
 		return false
 	}
 	now := s.now().UTC()
@@ -233,33 +248,72 @@ func (s *Server) probePrepaidBalanceAndNote(ctx context.Context, accountID strin
 		s.prepaidZeroProbeMu.Unlock()
 		return false
 	}
+	if flight, ok := s.prepaidProbeInFlight[accountID]; ok {
+		s.prepaidZeroProbeMu.Unlock()
+		select {
+		case <-flight.done:
+			return flight.funded
+		case <-ctx.Done():
+			return false
+		}
+	}
+	if acquireSem && s.fundingProbeSem != nil {
+		select {
+		case s.fundingProbeSem <- struct{}{}:
+		default:
+			s.prepaidZeroProbeMu.Unlock()
+			return false
+		}
+	}
+	flight := &prepaidProbeFlight{done: make(chan struct{})}
+	if s.prepaidProbeInFlight == nil {
+		s.prepaidProbeInFlight = make(map[string]*prepaidProbeFlight)
+	}
+	s.prepaidProbeInFlight[accountID] = flight
 	s.prepaidZeroProbeMu.Unlock()
+
+	funded := false
+	defer func() {
+		if acquireSem && s.fundingProbeSem != nil {
+			<-s.fundingProbeSem
+		}
+		flight.funded = funded
+		s.prepaidZeroProbeMu.Lock()
+		delete(s.prepaidProbeInFlight, accountID)
+		s.prepaidZeroProbeMu.Unlock()
+		close(flight.done)
+	}()
 
 	cctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	target := strings.TrimRight(s.coordinatorBuyerURL(), "/") + prepaidUpstreamPrefix + "balance"
 	upReq, err := newInternalUpstreamRequest(cctx, http.MethodGet, target, prepaidUpstreamPrefix, nil)
 	if err != nil {
+		s.recordPrepaidZeroProbe(accountID, now)
 		return false
 	}
 	upReq.Header.Set("Authorization", "Bearer "+s.cfg.Coordinator.UpstreamCoordinatorBearer())
 	upReq.Header.Set(prepaidAccountHeader, accountID)
 	resp, err := s.client.Do(upReq)
 	if err != nil {
+		s.recordPrepaidZeroProbe(accountID, now)
 		return false
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+		s.recordPrepaidZeroProbe(accountID, now)
 		return false
 	}
 	payload, err := io.ReadAll(io.LimitReader(resp.Body, stakeProxyMaxResult+1))
 	if err != nil || len(payload) > stakeProxyMaxResult {
+		s.recordPrepaidZeroProbe(accountID, now)
 		return false
 	}
 	s.noteAccountFunding(accountID, hasSpendablePrepaidBalance(payload))
 	if hasPositivePrepaidBalance(payload) {
 		s.notePrepaid(ctx, accountID)
+		funded = true
 		return true
 	}
 	s.recordPrepaidZeroProbe(accountID, now)
@@ -274,7 +328,22 @@ func (s *Server) recordPrepaidZeroProbe(accountID string, now time.Time) {
 	if s.prepaidZeroProbe == nil {
 		s.prepaidZeroProbe = make(map[string]time.Time)
 	} else if len(s.prepaidZeroProbe) >= 4096 {
-		clear(s.prepaidZeroProbe)
+		// Evict expired entries first; only if still full, evict the single
+		// oldest entry so active negative cooldowns are never bulk-reset.
+		var oldestKey string
+		var oldestTime time.Time
+		for k, ts := range s.prepaidZeroProbe {
+			if now.Sub(ts) >= prepaidZeroProbeCooldown {
+				delete(s.prepaidZeroProbe, k)
+				continue
+			}
+			if oldestKey == "" || ts.Before(oldestTime) {
+				oldestKey, oldestTime = k, ts
+			}
+		}
+		if len(s.prepaidZeroProbe) >= 4096 && oldestKey != "" {
+			delete(s.prepaidZeroProbe, oldestKey)
+		}
 	}
 	s.prepaidZeroProbe[accountID] = now
 	s.prepaidZeroProbeMu.Unlock()

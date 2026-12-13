@@ -1,7 +1,9 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.115 (2026-12-13, EHBP zdr_stateful_unsupported, enclave_cache_route_unsupported)
+**Version:** 0.9.116 (2026-12-13, Free-to-paid models fallback, passive funding overflow, paid priority slots)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.33, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.116 (2026-12-13, Related: MalibuAI/malibu-core#171, #188):** Amend §5.4.6 so daily free-tier `quota_exhausted` (`429`) recorded before any quota reservation or coordinator dispatch (proven uncharged) falls back cleanly to the next paid candidate in `models: [...]`; paid balance/allowance exhaustion (`insufficient_balance`, `key_budget_exceeded`, `allowance_exhausted`, and prepaid-only `quota_exhausted`) still never falls back. Declared `-free` SKUs never silently overflow onto paid allowance across plaintext, EHBP, and relay-blind lanes. Passively funded accounts probe coordinator prepaid balance (singleflight-coalesced, semaphore-bounded, error/zero-cooldown protected) on daily free quota exhaustion (`free_quota -> paid` overflow without a prior `/v1/balance` call), and accounts with coordinator-confirmed spendable funding (`hasSpendableFunding`) plus wholesale accounts auto-bypass shared free-tier `model_shared_concurrency` queues.
 
 **Change log v0.9.115 (2026-12-13, Related: MalibuAI/malibu-core#40):** New permanent buyer error code `zdr_stateful_unsupported` (`400`, `invalid_request_error`): an EHBP request to a strict ZDR TEE route carried stored state or a third-party feature the enclave cannot honour (`previous_response_id`, `conversation`, `container`, `mcp_servers`, `prompt`, `web_search_options`, `plugins`, `store: true`, `background: true`, or a hosted tool; SPEC-054-R009). New permanent code `enclave_cache_route_unsupported` (`400`): an endpoint other than `/v1/chat/completions` on a TEE route that uses the enclave cache. Neither is retried or failed over.
 
@@ -2279,13 +2281,19 @@ NOT establish image qualification.
    attempting the next candidate. The gateway falls back only when the failed
    attempt is proven uncharged: it never reserved coordinator-lane quota, and
    any routed hold it opened was confirmed closed at zero tokens without
-   `use_bound`. A routed admit that fails without a definite 4xx refusal (a
+   `use_bound`. A coordinator-lane daily free-quota refusal (`429 quota_exhausted`
+   for a non-demo, non-wallet-session, non-prepaid-only account before any quota
+   reservation or coordinator dispatch) is proven uncharged and falls back to
+   the next candidate in `models: [...]`; paid balance/allowance exhaustion
+   (`402 insufficient_balance`, `402 key_budget_exceeded`,
+   `429 allowance_exhausted`, or prepaid-only `quota_exhausted`) MUST NOT fall
+   back. A routed admit that fails without a definite 4xx refusal (a
    transport error, an unreadable reply, or a coordinator 5xx) may have created
-   a hold and ends the request. A charged, bound, or unconfirmed close, a coordinator-lane
-   attempt, `X-Should-Retry: false`, `settlement_failed`, an expired request
-   deadline, or a buyer disconnect ends the request with that attempt's
-   response. Fallback attempts run under derived request ids
-   (`<request_id>:fb:<n>`).
+   a hold and ends the request. A charged, bound, or unconfirmed close, a
+   reserved coordinator-lane attempt, `X-Should-Retry: false`,
+   `settlement_failed`, an expired request deadline, or a buyer disconnect ends
+   the request with that attempt's response. Fallback attempts run under derived
+   request ids (`<request_id>:fb:<n>`).
 3. **`X-Malibu-Sort` header.** Buyers may supply `X-Malibu-Sort` with one of
    `latency`, `throughput`, `price`, or `privacy`. Duplicate, empty, or unknown
    values MUST fail closed with HTTP 400 `invalid_sort_header`.

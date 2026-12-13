@@ -372,7 +372,7 @@ func (s *Server) dispatchRelayBlindChat(w http.ResponseWriter, r *http.Request, 
 		if errors.Is(err, storage.ErrQuotaExceeded) {
 			// SPEC-050-R007: relay-blind and privacy-class requests are
 			// funded from the allowance alone once the paid quota is spent.
-			if allowanceDecision, allowanceErr, tried := s.reserveAllowanceOnly(r.Context(), &subject, quotaReq); tried {
+			if allowanceDecision, allowanceErr, tried := s.reserveAllowanceOnly(r.Context(), &subject, env.Model, quotaReq); tried {
 				decision, err = allowanceDecision, allowanceErr
 			}
 		}

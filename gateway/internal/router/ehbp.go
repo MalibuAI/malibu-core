@@ -931,7 +931,7 @@ func (s *Server) handleEHBPCoordinatorRequest(
 		}
 		decision, err = s.store.ReserveQuota(r.Context(), quotaReq)
 		if errors.Is(err, storage.ErrQuotaExceeded) && !authn.Demo {
-			if allowanceDecision, allowanceErr, tried := s.reserveAllowanceOnly(r.Context(), &subject, quotaReq); tried {
+			if allowanceDecision, allowanceErr, tried := s.reserveAllowanceOnly(r.Context(), &subject, model, quotaReq); tried {
 				decision, err = allowanceDecision, allowanceErr
 			}
 		}

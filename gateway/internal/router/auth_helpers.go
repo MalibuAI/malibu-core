@@ -328,7 +328,7 @@ func (s *Server) hasSpendableFunding(accountID string) bool {
 const fundingProbeMinInterval = 15 * time.Second
 
 func (s *Server) maybeProbeAccountFundingAsync(accountID string) {
-	if accountID == "" || strings.HasPrefix(accountID, "demo:") || s.isWholesaleAccount(accountID) || isPrepaidAccount(accountID) {
+	if accountID == "" || strings.HasPrefix(accountID, "demo:") || s.isWholesaleAccount(accountID) {
 		return
 	}
 	if s.client == nil || s.fundingProbeSem == nil || strings.TrimSpace(s.coordinatorBuyerURL()) == "" || strings.TrimSpace(s.cfg.Coordinator.UpstreamCoordinatorBearer()) == "" {
@@ -380,7 +380,7 @@ func (s *Server) maybeProbeAccountFundingAsync(accountID string) {
 		}()
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		s.probePrepaidBalanceAndNote(ctx, accountID)
+		s.probePrepaidBalanceWithHeldSem(ctx, accountID)
 	}()
 }
 
@@ -434,11 +434,13 @@ func (s *Server) cacheInstantFunding(accountID string, funded bool, now time.Tim
 }
 
 // noteAccountFunding records a coordinator balance answer for an account.
-// Demo, wholesale, and prepaid-only accounts bypass free-tier funding rows and
-// never persist rows. Redundant writes matching a fresh cached state are
-// skipped to avoid unnecessary writes on the MaxOpenConns=1 primary.
+// Demo and wholesale accounts bypass free-tier funding rows and never persist
+// rows. Prepaid-only accounts record spendable funding too so acquireModelSlot
+// exempts only coordinator-confirmed funded accounts (never unpaid intents).
+// Redundant writes matching a fresh cached state are skipped to avoid
+// unnecessary writes on the MaxOpenConns=1 primary.
 func (s *Server) noteAccountFunding(accountID string, positive bool) {
-	if accountID == "" || strings.HasPrefix(accountID, "demo:") || s.isWholesaleAccount(accountID) || isPrepaidAccount(accountID) {
+	if accountID == "" || strings.HasPrefix(accountID, "demo:") || s.isWholesaleAccount(accountID) {
 		return
 	}
 	now := s.now()

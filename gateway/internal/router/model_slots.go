@@ -73,6 +73,18 @@ func (s *Server) isModelSharedExempt(model, accountID string) bool {
 	return limited && slices.Contains(slots.exempt, accountID)
 }
 
+// isFundedPrioritySlotAccount reports whether accountID is a paying/funded
+// account that bypasses the shared free-tier model_shared_concurrency queue.
+// Only wholesale accounts and accounts with coordinator-confirmed spendable
+// credit (hasSpendableFunding) qualify; demo callers, unfunded accounts, and
+// unpaid deposit-intent / checkout accounts remain bounded by shared places.
+func (s *Server) isFundedPrioritySlotAccount(accountID string) bool {
+	if s == nil || accountID == "" || strings.HasPrefix(accountID, "demo:") {
+		return false
+	}
+	return s.isWholesaleAccount(accountID) || s.hasSpendableFunding(accountID)
+}
+
 // acquireModelSlot takes one of the model's shared places, waiting up to
 // s.modelSlotWait. A hosted swarm seat keeps trying until its request ends,
 // because its siblings may hold every place, but goes to the back of the queue
@@ -83,7 +95,7 @@ func (s *Server) acquireModelSlot(ctx context.Context, model, accountID string, 
 	// The coordinator also matches ids with strings.EqualFold, which accepts
 	// U+017F for "s". ToUpper folds it, so that spelling is limited too.
 	slots, limited := s.modelSlots[config.NormalizeModelKey(strings.ToUpper(model))]
-	if !limited || slices.Contains(slots.exempt, accountID) {
+	if !limited || slices.Contains(slots.exempt, accountID) || s.isFundedPrioritySlotAccount(accountID) {
 		return func() {}, nil
 	}
 	if !slots.enter(accountID, accountLimit) {

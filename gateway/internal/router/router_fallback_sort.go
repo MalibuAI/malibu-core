@@ -331,9 +331,10 @@ func (s *Server) candidateModelThroughputRank(model string) float64 {
 // finality the gateway cannot unwind), and any routed hold it opened was
 // closed at zero tokens without use_bound.
 type fallbackAttemptLedger struct {
-	mu              sync.Mutex
-	coordinatorLane bool
-	billed          bool
+	mu                 sync.Mutex
+	coordinatorLane    bool
+	billed             bool
+	freeQuotaExhausted bool
 }
 
 type fallbackAttemptLedgerKey struct{}
@@ -370,6 +371,17 @@ func markFallbackBilled(r *http.Request) {
 	}
 }
 
+// markFallbackFreeQuotaExhausted records that a free-tier daily quota refusal
+// happened before any quota reservation or coordinator dispatch (proven
+// uncharged), permitting fallback to a subsequent paid candidate in models.
+func markFallbackFreeQuotaExhausted(r *http.Request) {
+	if l := fallbackAttemptLedgerFrom(r); l != nil {
+		l.mu.Lock()
+		l.freeQuotaExhausted = true
+		l.mu.Unlock()
+	}
+}
+
 func (l *fallbackAttemptLedger) provenUncharged() bool {
 	if l == nil {
 		return false
@@ -377,6 +389,15 @@ func (l *fallbackAttemptLedger) provenUncharged() bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return !l.coordinatorLane && !l.billed
+}
+
+func (l *fallbackAttemptLedger) canFallbackOnFreeQuotaExhausted() bool {
+	if l == nil {
+		return false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return !l.coordinatorLane && !l.billed && l.freeQuotaExhausted
 }
 
 // fallbackBufferedBodyCap bounds the buffered body of a non-final attempt.
@@ -513,8 +534,12 @@ func (w *fallbackAttemptWriter) shouldRetryPreStreamFallback(ctx, upCtx context.
 		return true
 	}
 	code := w.errorCode()
+	if code == "quota_exhausted" {
+		return ledger.canFallbackOnFreeQuotaExhausted()
+	}
 	switch code {
-	case "quota_exhausted", "duplicate_request_id", "wallet_session_storage_conflict",
+	case "allowance_exhausted", "duplicate_request_id", "wallet_session_storage_conflict",
+		"wallet_session_admission_failed", "wallet_session_rate_limited",
 		"invalid_request", "invalid_request_body", "invalid_sort_header", "invalid_trust_header", "zdr_stateful_unsupported", "enclave_cache_route_unsupported",
 		"n_must_be_1", "unsupported_sampling_parameter", "invalid_conversation_tag",
 		"settlement_failed", "privacy_mode_unsatisfied", "tool_calls_dropped", "routed_billing_unavailable",

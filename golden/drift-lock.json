@@ -27,7 +27,7 @@
     },
     "provider-onboarding": {
       "spec_file": "golden/specs/provider-onboarding.spec.json",
-      "spec_sha256": "60b61a15e522c40666f96f54fba5e93e22d15a49f217ce794cb4f54f2be42f36",
+      "spec_sha256": "3798b406d88685fbf485a2be93806ab2fa5e6e565e2c5f457a60b2ff2ad7bde4",
       "broken_config": "golden/specs/provider-onboarding.broken.json",
       "broken_sha256": "f23e81bbe31f4caef3ced148893031b6dd5a243e76212ed107998626552f12dd",
       "modeled_files": [
@@ -39,12 +39,15 @@
         "coordinator/internal/auth/apptrack_referral_mints.go",
         "coordinator/internal/auth/onboarding_funnel.go",
         "coordinator/internal/providerid/providerid.go",
-        "coordinator/internal/pool/provider.go"
+        "coordinator/internal/pool/provider.go",
+        "coordinator/internal/pool/tee_attestation.go",
+        "coordinator/internal/pool/ehbp.go",
+        "coordinator/internal/ws/tee_admission.go"
       ]
     },
     "inference-loop": {
       "spec_file": "golden/specs/inference-loop.spec.json",
-      "spec_sha256": "97939c45bf6dd58c48693b1afbcecde4d1b3ad3c9a91ed3c277769311c4d56c1",
+      "spec_sha256": "da6477e334111e4e549cc252d918de73a352ff9edc61451488a19ca040d60b03",
       "broken_config": "golden/specs/inference-loop.broken.json",
       "broken_sha256": "8da9771398d2f8423cf12de46a38f1555dc3f7e76ad99d3410c08a2156d0bf75",
       "modeled_files": [

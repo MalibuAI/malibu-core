@@ -529,9 +529,14 @@ type Provider struct {
 	// rejected (keepWarmModelsLocked).
 	warmModelsRejected int
 
-	EHBPKeyConfig []byte        `json:"-"`
-	EHBPKeyID     string        `json:"ehbp_key_id,omitempty"`
-	Tier2Session  *Tier2Session `json:"-"`
+	EHBPKeyConfig []byte `json:"-"`
+	EHBPKeyID     string `json:"ehbp_key_id,omitempty"`
+	// TEEAttestation is the verified confidential-compute evidence bound to
+	// EHBPKeyID (malibu-core#40); nil unless admission verified it. It is
+	// replaced, never mutated, and cleared when the EHBP key changes.
+	// It is operator state, never serialized (SPEC-049-R002).
+	TEEAttestation *TEEAttestation `json:"-"`
+	Tier2Session   *Tier2Session   `json:"-"`
 
 	conn net.Conn
 }
@@ -2974,6 +2979,9 @@ func (r *Registry) SetAdmissionSandboxed(providerID, assignedID string, sandboxe
 		return false
 	}
 	p.AdmissionSandboxed = sandboxed
+	if sandboxed {
+		p.TEEAttestation = nil
+	}
 	if !sandboxed {
 		p.AdmissionSandboxCredentialBypassed = false
 	}
@@ -3002,6 +3010,10 @@ func (r *Registry) SetAdmissionGateFlags(providerID, assignedID string, flags Ad
 	p.AdmissionSandboxed = flags.AdmissionSandboxed
 	if !flags.AdmissionSandboxed {
 		p.AdmissionSandboxCredentialBypassed = false
+	}
+	if flags.AdmissionSandboxed {
+		// A sandboxed session never keeps a TEE attestation (malibu-core#40).
+		p.TEEAttestation = nil
 	}
 	return prior, changed, true
 }

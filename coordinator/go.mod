@@ -6,6 +6,7 @@ require (
 	github.com/augstar/macprovider-ehbp v0.0.0
 	github.com/augstar/macprovider-relayblind v0.0.0
 	github.com/augstar/macprovider-ss58 v0.0.0
+	github.com/augstar/macprovider/verify v0.0.0
 	github.com/decred/dcrd/dcrec/secp256k1/v4 v4.4.1
 	github.com/go-chi/chi/v5 v5.3.2
 	github.com/gobwas/ws v1.5.0
@@ -94,4 +95,5 @@ replace (
 	github.com/augstar/macprovider-ehbp => ../ehbp
 	github.com/augstar/macprovider-relayblind => ../relayblind
 	github.com/augstar/macprovider-ss58 => ../ss58
+	github.com/augstar/macprovider/verify => ../verify
 )

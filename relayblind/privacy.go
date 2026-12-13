@@ -36,12 +36,14 @@ const (
 	PrivacyResponseNoncePrefixLabel = "macprovider/spec049/response/nonce-prefix/v1"
 	PrivacyFrameObject              = "macprovider.privacy_frame"
 	PrivacyResponseObject           = "macprovider.privacy_response"
-	PrivacyRuntimeSource            = "native_mlx"
-	PrivacySEBackendFile            = "file"
-	PrivacySEBackendKeychain        = "keychain"
-	PrivacyFinalStatusComplete      = "complete"
-	PrivacyFinalStatusError         = "error"
-	PrivacyFinalStatusCancelled     = "cancelled"
+	// PrivacyRuntimeSource is the Apple-tier posture runtime source
+	// (TierAppleCodeBoundAttested). It is not a requirement of any other tier.
+	PrivacyRuntimeSource        = "native_mlx"
+	PrivacySEBackendFile        = "file"
+	PrivacySEBackendKeychain    = "keychain"
+	PrivacyFinalStatusComplete  = "complete"
+	PrivacyFinalStatusError     = "error"
+	PrivacyFinalStatusCancelled = "cancelled"
 
 	// MaxPrivacyKeyLifetimeSeconds is the SPEC-049-R008 privacy key window.
 	MaxPrivacyKeyLifetimeSeconds int64 = 3600
@@ -749,6 +751,10 @@ func ParsePostureStatement(raw []byte) (PostureStatement, error) {
 	return value, nil
 }
 
+// validate checks the Apple code-bound posture (TierAppleCodeBoundAttested).
+// Its macOS fields (cdhash, team ID, Secure Enclave key backend, native_mlx
+// runtime source) are Apple-tier evidence only; other tiers carry their own
+// evidence and never reach this check (see assurance_tier.go).
 func (s PostureStatement) validate() error {
 	if s.Version != PrivacyPostureVersion || s.PrivacyClass != PrivacyClassV1 || s.RuntimeSource != PrivacyRuntimeSource {
 		return fmt.Errorf("%w: posture identity", ErrInvalidPrivacy)

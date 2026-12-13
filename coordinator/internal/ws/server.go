@@ -88,6 +88,9 @@ type Server struct {
 	// gate it; a later write races the publisher under -race (#1996).
 	afterPublishHook func()
 	cfg              config.Config
+	// teeVerifier verifies TDX quotes for tee_evidence admission; nil means
+	// tdxdcap.VerifyQuote (pinned Intel root). Tests inject a stub.
+	teeVerifier teeQuoteVerifier
 	// recommendedBinaryVersion is the live latest_binary_version. A SIGHUP
 	// stores a new value only after every fallible reload step has succeeded,
 	// so a rejected reload keeps advertising the previous release.
@@ -2939,6 +2942,18 @@ func (s *Server) handleV1Conn(conn net.Conn, connectionAuth providerAuth, payloa
 		s.close(conn, CloseTierUnsupported, "tier_unsupported: tier "+itoa(hello.Tier)+" not supported")
 		return "", ""
 	}
+	// A TEE claim needs a validated provider token: refuse before any quote
+	// work and before tokenless admission could mint a token that the
+	// refusal would then strand (#582).
+	if hello.TEEEvidence != nil && !teeClaimAuthenticated(connectionAuth, hello.ProviderID) {
+		s.close(conn, CloseInvalidHello, teeAttestationFailed)
+		return "", ""
+	}
+	helloTEE, teeErr := s.admitTEEEvidence(hello.ProviderID, hello.TEEEvidence, hello.EHBPKeyConfigB64, hello.EHBPKeyID)
+	if teeErr != nil {
+		s.close(conn, CloseInvalidHello, teeAttestationFailed)
+		return "", ""
+	}
 	if !s.requireCompatibleSet(conn, hello.CompatibilitySetID, hello.BinaryVersion, false) {
 		return "", ""
 	}
@@ -2976,6 +2991,10 @@ func (s *Server) handleV1Conn(conn net.Conn, connectionAuth providerAuth, payloa
 	}()
 	entry, ok := s.prepareProviderAdmission(conn, connectionAuth, hello)
 	if !ok {
+		return "", ""
+	}
+	if helloTEE != nil && !teeAttestationAdmissible(entry) {
+		s.close(conn, CloseInvalidHello, teeAttestationFailed)
 		return "", ""
 	}
 	registered := false
@@ -3031,6 +3050,11 @@ func (s *Server) handleV1Conn(conn net.Conn, connectionAuth providerAuth, payloa
 		entry.Tier = s.commitProviderAdmission(hello, entry.Tier)
 	}
 	entry.AuthState = authState
+	if helloTEE != nil && !teeAttestationEligible(entry, connectionAuth.validated) {
+		s.log.Warn().Str("provider_id", entry.ProviderID).Msg("tee admission refused: session is not token-backed and unsandboxed")
+		s.close(conn, CloseInvalidHello, teeAttestationFailed)
+		return "", ""
+	}
 	entry.AdmittedTokenHash = admittedTokenHash(connectionAuth, assignedProviderToken)
 	// Unroutable until hello_ack is enqueued (cleared below).
 	entry.HandshakeAckPending = true
@@ -3050,6 +3074,12 @@ func (s *Server) handleV1Conn(conn net.Conn, connectionAuth providerAuth, payloa
 	releaseUnauth()
 	s.proofOfWeightsAdmissionMu.RUnlock()
 	admissionLockHeld = false
+	if !s.recordTEEAttestation(entry.ProviderID, entry.AssignedID, helloTEE) {
+		s.closeSession(session, CloseInvalidHello, teeAttestationFailed)
+		// The session is already registered: return its ids so the caller's
+		// deferred handleDisconnect unregisters it ("" would leak the entry).
+		return entry.ProviderID, entry.AssignedID
+	}
 
 	ack := HelloAck{
 		Type:                      "hello_ack",
@@ -3139,6 +3169,17 @@ func (s *Server) handleV2Conn(conn net.Conn, connectionAuth providerAuth, payloa
 	if !s.requireCompatibleSet(conn, initial.CompatibilitySetID, initial.BinaryVersion, true) {
 		return "", ""
 	}
+	// See handleV1Conn: refuse an unauthenticated or bootstrap TEE claim
+	// before quote work or any token mint.
+	if initial.TEEEvidence != nil && (!teeClaimAuthenticated(connectionAuth, initial.ProviderID) || initial.CredentialBootstrap) {
+		s.close(conn, CloseInvalidHello, teeAttestationFailed)
+		return "", ""
+	}
+	initialTEE, teeErr := s.admitTEEEvidence(initial.ProviderID, initial.TEEEvidence, initial.EHBPKeyConfigB64, initial.EHBPKeyID)
+	if teeErr != nil {
+		s.close(conn, CloseInvalidHello, teeAttestationFailed)
+		return "", ""
+	}
 	initialTranscriptHash, err := initialAuthTranscriptHash(payload)
 	if err != nil {
 		s.close(conn, CloseInvalidHello, "invalid_auth_request: transcript")
@@ -3162,6 +3203,10 @@ func (s *Server) handleV2Conn(conn net.Conn, connectionAuth providerAuth, payloa
 		entry, ok = s.prepareProviderAdmissionDeferredQuota(conn, connectionAuth, initial.Hello())
 	}
 	if !ok {
+		return "", ""
+	}
+	if initialTEE != nil && !teeAttestationAdmissible(entry) {
+		s.close(conn, CloseInvalidHello, teeAttestationFailed)
 		return "", ""
 	}
 	coordinatorPrivate, coordinatorPublicRaw, err := tier2.NewX25519Keypair()
@@ -3515,6 +3560,13 @@ func (s *Server) handleV2Conn(conn net.Conn, connectionAuth providerAuth, payloa
 		}
 		applyHelloGateObservation(entry, admissionObservation)
 		entry.AdmissionCeilingExcluded = s.admissionCeilingRouteVerdict(*entry).excluded
+		// The gate re-run can sandbox the session or mark it a verified
+		// loopback runtime: refuse the TEE claim again before any
+		// reservation, token confirmation or identity write.
+		if initialTEE != nil && !teeAttestationAdmissible(entry) {
+			s.close(conn, CloseInvalidHello, teeAttestationFailed)
+			return "", ""
+		}
 	}
 	entry.DurableAdmissionIdentityVerified = identityProof.DurableAdmissionIdentityVerified
 	entry.Tier = s.routingAdmissionTierWithCustody(
@@ -3642,6 +3694,11 @@ func (s *Server) handleV2Conn(conn net.Conn, connectionAuth providerAuth, payloa
 		entry.Tier = s.commitProviderAdmission(initial.Hello(), entry.Tier)
 	}
 	entry.AuthState = authState
+	if initialTEE != nil && !teeAttestationEligible(entry, connectionAuth.validated) {
+		s.log.Warn().Str("provider_id", entry.ProviderID).Msg("tee admission refused: session is not token-backed and unsandboxed")
+		s.close(conn, CloseInvalidHello, teeAttestationFailed)
+		return "", ""
+	}
 	entry.AdmittedTokenHash = admittedTokenHash(connectionAuth, assignedProviderToken)
 	// Issue #582 FIX A: no post-mint hardware-trust re-check. Trust was authorized
 	// at the hello gate (checkAutotuneHelloGate) BEFORE resolveProvisionalToken
@@ -3744,6 +3801,12 @@ func (s *Server) handleV2Conn(conn net.Conn, connectionAuth providerAuth, payloa
 	// See handleV1Conn: the posture challenge must follow auth_response v2.
 	s.acceptPrivacyKeyRecords(entry.ProviderID, entry.AssignedID, initial.PrivacyKeyRecords, initial.PrivacyEnrollment)
 	s.acceptEHBPKey(entry.ProviderID, entry.AssignedID, initial.EHBPKeyConfigB64, initial.EHBPKeyID)
+	if !s.recordTEEAttestation(entry.ProviderID, entry.AssignedID, initialTEE) {
+		s.closeSession(session, CloseInvalidHello, teeAttestationFailed)
+		// The session is already registered: return its ids so the caller's
+		// deferred handleDisconnect unregisters it ("" would leak the entry).
+		return entry.ProviderID, entry.AssignedID
+	}
 	if s.cfg.Pool.WarmupGateEnabled {
 		s.startWarmupGate(*entry)
 	}

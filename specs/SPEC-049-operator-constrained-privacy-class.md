@@ -1,6 +1,6 @@
 # SPEC-049 - Operator-Constrained Privacy Class
 
-**Version:** 0.10.0
+**Version:** 0.10.1
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/Augustas11/macprovider/issues/1749
@@ -10,7 +10,7 @@ Audit history: v0.1.0 is the initial default-off Beta contract. v0.2.0 replaces 
 {
   "spec_id": "SPEC-049",
   "title": "Operator-Constrained Privacy Class",
-  "version": "0.10.0",
+  "version": "0.10.1",
   "path": "specs/SPEC-049-operator-constrained-privacy-class.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -1146,3 +1146,4 @@ remains open; R023 promotion is not required for operation.
 - 0.9.1 - Related: #2552. R016 item 3 and R028: a buyer may approve a build from the signed release metadata of SPEC-049-R027 instead of a separate list. `malibu-privacy-proxy` does so, and now checks the App Attest bundle and the transparency log. No wire change.
 - 0.9.2 - Related: #2552. R033 item 8: a posture earns `code_bound_attested` only when the coordinator holds the attestation of the asserting App Attest key, since a buyer cannot verify the label without it. R028: directory log append and read cost stays bounded as the log grows. No change to hashes, proofs, or wire format.
 - 0.10.0 - Related: #2552. Adds the `privacy-code-bound-v2` statement and its attestor channel (§4.13). Coordinator and buyer clients accept v1 and v2 during the transition, providers send both, and R033 fixes the order in which v1 is retired. No conformance promotion.
+- 0.10.1 - Related: MalibuAI/malibu-core#40. Clarification only: SPEC-054-R008 names hardware-independent privacy assurance tiers. `code_bound_attested` maps to `apple_code_bound_attested` and the retired `device_bound_self_attested_beta` to `relay_blind_unattested`; the posture statement and its macOS checks are Apple-tier evidence only. Wire labels, R020 strings and the §7 disclosure limits are unchanged, and the privacy class is never reported as `confidential_compute_attested`. No conformance promotion.

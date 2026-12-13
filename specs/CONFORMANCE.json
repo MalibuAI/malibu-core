@@ -1675,7 +1675,7 @@
         "verdict": "DECISION_REQUIRED",
         "owner": "@Augustas11",
         "issue": "https://github.com/Augustas11/macprovider/issues/2696",
-        "rationale": "SPEC-054 v0.2.0 specifies HPKE HTTP body encryption (EHBP) over TLS-discovered keys across provider and tee-router paths with RAM-only HPKE keygen and TDX report_data binding, plus offline client Intel DCAP quote verification (SPEC-054-R006); live enclave evidence is pending."
+        "rationale": "SPEC-054 v0.2.0 specifies HPKE HTTP body encryption (EHBP) over TLS-discovered keys across provider and tee-router paths with RAM-only HPKE keygen and TDX report_data binding, plus offline client Intel DCAP quote verification (SPEC-054-R006), and v0.3.0 attested TDX provider admission and privacy assurance tiers (SPEC-054-R007, R008); live enclave evidence is pending."
       }
     },
     {
@@ -17277,6 +17277,62 @@
         "owner": "@Augustas11",
         "issue": "https://github.com/Augustas11/macprovider/issues/2696",
         "rationale": "Offline Intel DCAP verification (strict Intel PCK certificate profile to the pinned root, TD QE identity, attestation-key binding, quote signature, TD policy) and PARTIAL/VALID verdicts are implemented in the Go verifier and, with the same shared vector manifest and a Go/JS differential corpus checked by MalibuAI/malibu CI, in the MalibuAI/malibu web verifier (src/tdx-dcap-core.mjs). Stays pending until a quote from the deployed tee-router enclave verifies in both verifiers before DNS cutover (MalibuAI/malibu-core#43 cutover runbook) and Intel PCS TCB/CRL collateral evaluation ships."
+      }
+    },
+    {
+      "requirement_id": "SPEC-054-R007",
+      "spec_id": "SPEC-054",
+      "state": "pending",
+      "implementation": [
+        "coordinator/internal/ws/tee_admission.go:verifyTEEEvidence",
+        "coordinator/internal/pool/tee_attestation.go:SetTEEAttestation",
+        "coordinator/internal/pool/ehbp.go:SetEHBPKey",
+        "verify/tdxdcap/tdxdcap.go:VerifyQuote",
+        "coordinator/internal/ws/tee_admission.go:teeAttestationEligible",
+        "coordinator/internal/ws/tee_admission.go:teeAttestationAdmissible"
+      ],
+      "tests": [
+        "coordinator/internal/ws/tee_admission_test.go:TestVerifyTEEEvidenceFailsClosed",
+        "coordinator/internal/ws/tee_admission_test.go:TestVerifyTEEEvidenceRealIntelQuoteUnboundKeyRefused",
+        "coordinator/internal/ws/tee_admission_test.go:TestTEEAttestationRecordedAndClearedOnKeyRotation",
+        "coordinator/internal/ws/server_test.go:TestProviderHelloTEEEvidenceFailsClosed",
+        "coordinator/internal/ws/tee_admission_handshake_test.go:TestProviderHelloTEEEvidenceRecordsAttestation",
+        "coordinator/internal/ws/tee_admission_handshake_test.go:TestProviderAuthV2TEEEvidenceRecordsAttestation",
+        "coordinator/internal/ws/tee_admission_handshake_test.go:TestProviderTEEEvidenceRefusedOnTokenlessSession",
+        "coordinator/internal/ws/tee_admission_handshake_test.go:TestProviderTEEEvidenceRefusedBeforeTokenMint",
+        "coordinator/internal/ws/tee_admission_handshake_test.go:TestProviderAuthV2TEEEvidenceFailsClosed",
+        "coordinator/internal/pool/tee_attestation_test.go:TestSandboxingClearsTEEAttestation",
+        "coordinator/internal/pool/tee_attestation_test.go:TestSetTEEAttestationRefusesIneligibleSession",
+        "coordinator/internal/ws/tee_admission_test.go:TestTEEClaimAuthenticated"
+      ],
+      "journeys": [],
+      "evidence": [],
+      "gap": {
+        "verdict": "DECISION_REQUIRED",
+        "owner": "@Augustas11",
+        "issue": "https://github.com/Augustas11/macprovider/issues/2696",
+        "rationale": "Coordinator verifies tee_evidence (DCAP to the pinned Intel root, EHBP key and confinement report_data binding, allowlisted MRTD/RTMR0-3) and closes on any failure; tee_admission defaults off and no live TDX provider has connected yet, so it stays pending until live evidence."
+      }
+    },
+    {
+      "requirement_id": "SPEC-054-R008",
+      "spec_id": "SPEC-054",
+      "state": "pending",
+      "implementation": [
+        "relayblind/assurance_tier.go:PrivacyAssuranceTierForLabel",
+        "relayblind/assurance_tier.go:UsesApplePosture",
+        "coordinator/internal/pool/tee_attestation.go:PrivacyAssuranceTier"
+      ],
+      "tests": [
+        "relayblind/assurance_tier_test.go:TestPrivacyAssuranceTiers"
+      ],
+      "journeys": [],
+      "evidence": [],
+      "gap": {
+        "verdict": "DECISION_REQUIRED",
+        "owner": "@Augustas11",
+        "issue": "https://github.com/Augustas11/macprovider/issues/2696",
+        "rationale": "relayblind defines the three tiers and maps the unchanged SPEC-049 wire labels onto them; tier names are not yet surfaced on any buyer API, so it stays pending until a buyer-facing consumer ships."
       }
     },
     {

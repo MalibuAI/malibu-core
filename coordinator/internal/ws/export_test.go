@@ -1,6 +1,11 @@
 package ws
 
-import "net/http"
+import (
+	"net/http"
+	"time"
+
+	"github.com/augstar/macprovider/verify/tdxdcap"
+)
 
 // RemoteIPForUnauthSemaphoreExport exposes remoteIPForUnauthSemaphore for
 // external _test packages. M1-4 follow-up regression coverage.
@@ -24,4 +29,10 @@ func WithPrivacyPostureChallengeSentForTest(fn func()) Option {
 // without waiting for the ticker.
 func (s *Server) RunProviderTokenCustodySweepForTest() {
 	s.runProviderTokenCustodySweep()
+}
+
+// WithTEEQuoteVerifierForTest replaces the DCAP quote verifier used by TEE
+// admission (malibu-core#40) so handshake tests can drive a bound quote.
+func WithTEEQuoteVerifierForTest(fn func(raw []byte, now time.Time) (*tdxdcap.Result, error)) Option {
+	return func(s *Server) { s.teeVerifier = fn }
 }

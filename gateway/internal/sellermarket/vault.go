@@ -17,11 +17,16 @@ import (
 )
 
 const (
-	// EnvVaultKEK is the base64- or hex-encoded 32-byte external Key Encryption Key.
+	// EnvVaultKEK is the base64- or hex-encoded 32-byte external Key Encryption Key
+	// (or comma-separated kid:key entries with the first entry as primary for rotation).
 	// It is loaded from the environment or an external KMS and NEVER persisted in the DB.
 	EnvVaultKEK = "MALIBU_SELLER_VAULT_KEK"
 
+	// EnvVaultFingerprintKEK optionally pins the 32-byte HMAC fingerprint key across KEK rotations.
+	EnvVaultFingerprintKEK = "MALIBU_SELLER_VAULT_FINGERPRINT_KEK"
+
 	envelopeVersion = 1
+	defaultKeyID    = "k1"
 )
 
 var (
@@ -35,47 +40,77 @@ var (
 // KEK-wrapped 32-byte Data Encryption Key (DEK).
 type EnvelopeCiphertext struct {
 	Version    int    `json:"v"`
+	KeyID      string `json:"kid,omitempty"`
 	WrappedDEK string `json:"wdek"`
 	DEKNonce   string `json:"dnonce"`
 	Ciphertext string `json:"ct"`
 	DataNonce  string `json:"nonce"`
 }
 
-// Vault provides AES-256-GCM envelope encryption and keyed HMAC credential
-// fingerprinting for seller API keys.
+// Vault provides AES-256-GCM envelope encryption (with kid keyring rotation) and
+// keyed HMAC credential fingerprinting for seller API keys.
 type Vault struct {
-	kek            []byte
+	primaryKID     string
+	keys           map[string][]byte
 	fingerprintKey []byte
 }
 
-// NewVault creates a Vault from a 32-byte external KEK.
-// A separate fingerprint subkey is derived via HMAC domain separation so the
-// raw KEK is never reused across encryption and fingerprinting.
+// NewVault creates a single-key Vault from a 32-byte external KEK (kid "k1").
 func NewVault(kek []byte) (*Vault, error) {
-	if len(kek) != 32 {
+	return NewVaultKeyring(defaultKeyID, map[string][]byte{defaultKeyID: kek})
+}
+
+// NewVaultKeyring creates a Vault with a primary encryption KEK and zero or more
+// additional KEKs keyed by kid for zero-downtime key rotation.
+func NewVaultKeyring(primaryKID string, keys map[string][]byte) (*Vault, error) {
+	return newVaultKeyringWithFP(primaryKID, keys, nil)
+}
+
+func newVaultKeyringWithFP(primaryKID string, keys map[string][]byte, fpSourceKEK []byte) (*Vault, error) {
+	primaryKID = strings.TrimSpace(primaryKID)
+	if primaryKID == "" {
 		return nil, ErrVaultKEKInvalid
 	}
-	kekCopy := make([]byte, 32)
-	copy(kekCopy, kek)
-
-	mac := hmac.New(sha256.New, kekCopy)
+	primaryRaw, ok := keys[primaryKID]
+	if !ok || len(primaryRaw) != 32 {
+		return nil, ErrVaultKEKInvalid
+	}
+	copied := make(map[string][]byte, len(keys))
+	for kid, raw := range keys {
+		cleanKID := strings.TrimSpace(kid)
+		if cleanKID == "" || len(raw) != 32 {
+			return nil, ErrVaultKEKInvalid
+		}
+		buf := make([]byte, 32)
+		copy(buf, raw)
+		copied[cleanKID] = buf
+	}
+	fpBase := copied[primaryKID]
+	if len(fpSourceKEK) > 0 {
+		if len(fpSourceKEK) != 32 {
+			return nil, ErrVaultKEKInvalid
+		}
+		fpBase = fpSourceKEK
+	}
+	mac := hmac.New(sha256.New, fpBase)
 	_, _ = mac.Write([]byte("malibu.sellermarket.key_fingerprint.v1"))
 	fpKey := mac.Sum(nil)
 
 	return &Vault{
-		kek:            kekCopy,
+		primaryKID:     primaryKID,
+		keys:           copied,
 		fingerprintKey: fpKey,
 	}, nil
 }
 
-// NewVaultFromEnv loads the 32-byte KEK from MALIBU_SELLER_VAULT_KEK
-// (accepting standard base64, raw base64, or 64-char hex).
+// NewVaultFromEnv loads the KEK keyring from MALIBU_SELLER_VAULT_KEK
+// (plus optional MALIBU_SELLER_VAULT_KEK_PREVIOUS and MALIBU_SELLER_VAULT_FINGERPRINT_KEK).
 func NewVaultFromEnv() (*Vault, error) {
 	return NewVaultFromEnvName(EnvVaultKEK)
 }
 
-// NewVaultFromEnvName loads the 32-byte KEK from the named environment variable
-// (defaulting to MALIBU_SELLER_VAULT_KEK when envName is empty).
+// NewVaultFromEnvName loads KEK(s) from the named environment variable
+// (accepting a single raw key as "k1" or comma-separated "kid:key" pairs, first = primary).
 func NewVaultFromEnvName(envName string) (*Vault, error) {
 	name := strings.TrimSpace(envName)
 	if name == "" {
@@ -85,11 +120,68 @@ func NewVaultFromEnvName(envName string) (*Vault, error) {
 	if raw == "" {
 		return nil, ErrVaultKEKMissing
 	}
-	kek, err := decodeKEK(raw)
+	primaryKID, keys, err := parseKEKEntries(raw)
 	if err != nil {
 		return nil, err
 	}
-	return NewVault(kek)
+	if prevRaw := strings.TrimSpace(os.Getenv(name + "_PREVIOUS")); prevRaw != "" {
+		_, prevKeys, err := parseKEKEntries(prevRaw)
+		if err != nil {
+			return nil, err
+		}
+		for k, v := range prevKeys {
+			if _, exists := keys[k]; !exists {
+				keys[k] = v
+			}
+		}
+	}
+	var fpSource []byte
+	if fpRaw := strings.TrimSpace(os.Getenv(EnvVaultFingerprintKEK)); fpRaw != "" {
+		fpSource, err = decodeKEK(fpRaw)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return newVaultKeyringWithFP(primaryKID, keys, fpSource)
+}
+
+func parseKEKEntries(raw string) (string, map[string][]byte, error) {
+	parts := strings.Split(raw, ",")
+	keys := make(map[string][]byte, len(parts))
+	var primaryKID string
+	for idx, entry := range parts {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			return "", nil, ErrVaultKEKInvalid
+		}
+		kid := defaultKeyID
+		keyStr := entry
+		if idx > 0 && !strings.Contains(entry, ":") {
+			kid = fmt.Sprintf("k%d", idx+1)
+		}
+		if colon := strings.IndexByte(entry, ':'); colon > 0 {
+			kid = strings.TrimSpace(entry[:colon])
+			keyStr = strings.TrimSpace(entry[colon+1:])
+		}
+		if kid == "" {
+			return "", nil, ErrVaultKEKInvalid
+		}
+		kek, err := decodeKEK(keyStr)
+		if err != nil {
+			return "", nil, err
+		}
+		if _, dup := keys[kid]; dup {
+			return "", nil, ErrVaultKEKInvalid
+		}
+		keys[kid] = kek
+		if idx == 0 {
+			primaryKID = kid
+		}
+	}
+	if primaryKID == "" {
+		return "", nil, ErrVaultKEKMissing
+	}
+	return primaryKID, keys, nil
 }
 
 func decodeKEK(raw string) ([]byte, error) {
@@ -106,22 +198,23 @@ func decodeKEK(raw string) ([]byte, error) {
 	return nil, ErrVaultKEKInvalid
 }
 
-// OfferAAD builds the canonical authenticated additional data binding an encrypted
-// seller key strictly to its owning account, offer ID, provider, and normalized base URL.
+// OfferAAD builds the unambiguous length-prefixed authenticated additional data
+// binding an encrypted seller key strictly to its owning account, offer ID, provider, and normalized base URL.
 func OfferAAD(sellerAccountID, offerID, providerID, baseURL string) string {
-	return fmt.Sprintf("v1|%s|%s|%s|%s",
-		strings.TrimSpace(sellerAccountID),
-		strings.TrimSpace(offerID),
-		strings.TrimSpace(providerID),
-		strings.TrimRight(strings.TrimSpace(baseURL), "/"),
+	a := strings.TrimSpace(sellerAccountID)
+	o := strings.TrimSpace(offerID)
+	p := strings.TrimSpace(providerID)
+	u := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	return fmt.Sprintf("v1|%d:%s|%d:%s|%d:%s|%d:%s",
+		len(a), a, len(o), o, len(p), p, len(u), u,
 	)
 }
 
 // Encrypt seals plaintextKey under a fresh random 32-byte DEK (AES-256-GCM) and
-// wraps that DEK with the external KEK (AES-256-GCM), binding aad (via OfferAAD)
+// wraps that DEK with the vault's primary KEK (AES-256-GCM), binding aad (via OfferAAD)
 // to both the wrapped DEK and encrypted payload.
 func (v *Vault) Encrypt(plaintextKey string, aad string) (string, error) {
-	if v == nil || len(v.kek) != 32 {
+	if v == nil || len(v.keys[v.primaryKID]) != 32 {
 		return "", ErrVaultKEKMissing
 	}
 	key := strings.TrimSpace(plaintextKey)
@@ -149,7 +242,7 @@ func (v *Vault) Encrypt(plaintextKey string, aad string) (string, error) {
 	}
 	ct := dataGCM.Seal(nil, dataNonce, []byte(key), []byte(aad))
 
-	kekBlock, err := aes.NewCipher(v.kek)
+	kekBlock, err := aes.NewCipher(v.keys[v.primaryKID])
 	if err != nil {
 		return "", err
 	}
@@ -165,6 +258,7 @@ func (v *Vault) Encrypt(plaintextKey string, aad string) (string, error) {
 
 	env := EnvelopeCiphertext{
 		Version:    envelopeVersion,
+		KeyID:      v.primaryKID,
 		WrappedDEK: base64.StdEncoding.EncodeToString(wrappedDEK),
 		DEKNonce:   base64.StdEncoding.EncodeToString(dekNonce),
 		Ciphertext: base64.StdEncoding.EncodeToString(ct),
@@ -177,9 +271,9 @@ func (v *Vault) Encrypt(plaintextKey string, aad string) (string, error) {
 	return string(blob), nil
 }
 
-// Decrypt unwraps the per-key DEK with the KEK and decrypts the seller API key.
+// Decrypt unwraps the per-key DEK with the KEK matching env.KeyID and decrypts the seller API key.
 func (v *Vault) Decrypt(envelopeJSON string, aad string) (string, error) {
-	if v == nil || len(v.kek) != 32 {
+	if v == nil || len(v.keys) == 0 {
 		return "", ErrVaultKEKMissing
 	}
 	var env EnvelopeCiphertext
@@ -187,6 +281,17 @@ func (v *Vault) Decrypt(envelopeJSON string, aad string) (string, error) {
 		return "", ErrVaultDecrypt
 	}
 	if env.Version != envelopeVersion {
+		return "", ErrVaultDecrypt
+	}
+	kid := strings.TrimSpace(env.KeyID)
+	if kid == "" {
+		kid = defaultKeyID
+	}
+	kek := v.keys[kid]
+	if len(kek) != 32 && env.KeyID == "" {
+		kek = v.keys[v.primaryKID]
+	}
+	if len(kek) != 32 {
 		return "", ErrVaultDecrypt
 	}
 	wrappedDEK, err := base64.StdEncoding.DecodeString(env.WrappedDEK)
@@ -206,7 +311,7 @@ func (v *Vault) Decrypt(envelopeJSON string, aad string) (string, error) {
 		return "", ErrVaultDecrypt
 	}
 
-	kekBlock, err := aes.NewCipher(v.kek)
+	kekBlock, err := aes.NewCipher(kek)
 	if err != nil {
 		return "", ErrVaultDecrypt
 	}

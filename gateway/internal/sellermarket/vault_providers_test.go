@@ -46,6 +46,9 @@ func TestVaultEnvelopeEncryptionAndCanaryRedaction(t *testing.T) {
 	if _, err := v.Decrypt(ct1, OfferAAD("acct_2", "off_1", "anthropic", "https://api.anthropic.com/v1")); !errors.Is(err, ErrVaultDecrypt) {
 		t.Fatalf("expected ErrVaultDecrypt on mismatched AAD, got %v", err)
 	}
+	if OfferAAD("acct|off_1", "x", "openai", "https://api.openai.com/v1") == OfferAAD("acct", "off_1|x", "openai", "https://api.openai.com/v1") {
+		t.Fatal("expected OfferAAD length prefixing to prevent delimiter collisions")
+	}
 
 	if got := KeyLast4(canary); got != "leak" {
 		t.Fatalf("expected KeyLast4 = leak, got %q", got)
@@ -78,7 +81,7 @@ func TestCuratedProvidersAndSSRFGuard(t *testing.T) {
 	providers := CuratedProviders()
 	required := []string{
 		"anthropic", "openai", "google_ai_studio", "moonshot", "zai",
-		"aws_bedrock_mantle", "gcp_vertex", "zai_coding_plan", "venice",
+		"aws_bedrock_mantle", "venice",
 		"openrouter", "together", "fireworks", "deepseek",
 	}
 	byID := make(map[string]ProviderSpec, len(providers))
@@ -96,7 +99,7 @@ func TestCuratedProvidersAndSSRFGuard(t *testing.T) {
 		}
 	}
 
-	// AWS Bedrock Mantle & GCP Vertex region/project validation.
+	// AWS Bedrock Mantle region validation; removed gcp_vertex and zai_coding_plan must fail closed.
 	spec, u, err := ResolveProviderBaseURL("aws_bedrock_mantle", "us-west-2", "")
 	if err != nil || u != "https://bedrock-mantle.us-west-2.api.aws/v1" || spec.ID != "aws_bedrock_mantle" {
 		t.Fatalf("ResolveProviderBaseURL(bedrock): url=%q err=%v", u, err)
@@ -104,16 +107,13 @@ func TestCuratedProvidersAndSSRFGuard(t *testing.T) {
 	if _, _, err := ResolveProviderBaseURL("aws_bedrock_mantle", "sa-east-1", ""); !errors.Is(err, ErrInvalidBaseURL) {
 		t.Fatalf("expected unlisted aws region rejected, got %v", err)
 	}
-	if _, _, err := ResolveProviderBaseURL("gcp_vertex", "me-central1", "my-project-123"); !errors.Is(err, ErrInvalidBaseURL) {
-		t.Fatalf("expected unlisted gcp region rejected, got %v", err)
-	}
-	for _, badProject := range []string{"abcde", "my-project-", "123-project", "bad_proj"} {
-		if _, _, err := ResolveProviderBaseURL("gcp_vertex", "us-central1", badProject); !errors.Is(err, ErrInvalidBaseURL) {
-			t.Fatalf("expected invalid gcp project %q rejected, got %v", badProject, err)
+	for _, removed := range []string{"gcp_vertex", "zai_coding_plan"} {
+		if _, ok := LookupProvider(removed); ok {
+			t.Fatalf("expected removed provider %q absent from LookupProvider", removed)
 		}
-	}
-	if _, gotURL, err := ResolveProviderBaseURL("gcp_vertex", "us-central1", "my-proj-1"); err != nil || !strings.Contains(gotURL, "/projects/my-proj-1/") {
-		t.Fatalf("expected valid 9-char gcp project accepted, got url=%q err=%v", gotURL, err)
+		if _, _, err := ResolveProviderBaseURL(removed, "us-central1", "my-project-123"); !errors.Is(err, ErrProviderNotSupported) {
+			t.Fatalf("expected removed provider %q rejected, got %v", removed, err)
+		}
 	}
 
 	// SSRF blocked cases.
@@ -146,13 +146,6 @@ func TestCuratedProvidersAndSSRFGuard(t *testing.T) {
 	bedrockSpec := byID["aws_bedrock_mantle"]
 	if err := ValidateAllowlistedURL(bedrockSpec, "https://bedrock-mantle.sa-east-1.api.aws/v1"); !errors.Is(err, ErrInvalidBaseURL) {
 		t.Fatalf("expected ValidateAllowlistedURL to reject unlisted bedrock region, got %v", err)
-	}
-	vertexSpec := byID["gcp_vertex"]
-	if err := ValidateAllowlistedURL(vertexSpec, "https://us-central1-aiplatform.googleapis.com/v1beta1/projects/bad_proj/locations/us-central1/endpoints/openapi"); !errors.Is(err, ErrInvalidBaseURL) {
-		t.Fatalf("expected ValidateAllowlistedURL to reject malformed gcp vertex path/project, got %v", err)
-	}
-	if err := ValidateAllowlistedURL(vertexSpec, "https://me-central1-aiplatform.googleapis.com/v1beta1/projects/my-proj-1/locations/me-central1/endpoints/openapi"); !errors.Is(err, ErrInvalidBaseURL) {
-		t.Fatalf("expected ValidateAllowlistedURL to reject unlisted gcp vertex region, got %v", err)
 	}
 	if err := ValidateAllowlistedURL(openaiSpec, "https://api.openai.com"); !errors.Is(err, ErrInvalidBaseURL) {
 		t.Fatalf("expected ValidateAllowlistedURL to reject bare host URL missing /v1 path, got %v", err)
@@ -259,8 +252,8 @@ func TestDynamicCatalogProviderMappingAndProtocolGuard(t *testing.T) {
 	if got := findUp(byID["aws_bedrock_mantle"], "anthropic/claude-opus-5.5"); got == "" {
 		t.Fatalf("expected aws_bedrock_mantle to map live catalog model anthropic/claude-opus-5.5")
 	}
-	if got := findUp(byID["zai_coding_plan"], "z-ai/glm-5.3"); got != "glm-5.3" {
-		t.Fatalf("expected zai_coding_plan stripped ID, got %q", got)
+	if got := findUp(byID["zai"], "z-ai/glm-5.3"); got != "glm-5.3" {
+		t.Fatalf("expected zai stripped ID, got %q", got)
 	}
 	if got := findUp(byID["aws_bedrock_mantle"], "anthropic/claude-sonnet-4.6"); got != "anthropic.claude-sonnet-4-6-v1" {
 		t.Fatalf("expected Pass 1 Bedrock upstream model preserved, got %q", got)
@@ -281,10 +274,7 @@ func TestDynamicCatalogProviderMappingAndProtocolGuard(t *testing.T) {
 		t.Fatalf("expected unrecognized catalog model NOT fail-open mapped to openrouter, got %q", got)
 	}
 	if got := findUp(byID["zai"], "acme/zai-paas-only"); got != "zai-paas-v1" {
-		t.Fatalf("expected same-host zai hint matched to zai only, got %q", got)
-	}
-	if got := findUp(byID["zai_coding_plan"], "acme/zai-paas-only"); got != "" {
-		t.Fatalf("expected zai_coding_plan not matched by zai /api/paas/v4 hint, got %q", got)
+		t.Fatalf("expected zai explicit base URL hint matched, got %q", got)
 	}
 }
 
@@ -330,6 +320,31 @@ func TestDecodeKEKAndNewVaultFromEnv(t *testing.T) {
 	t.Setenv("TEST_SELLER_KEK", "too-short")
 	if _, err := NewVaultFromEnvName("TEST_SELLER_KEK"); err == nil {
 		t.Fatal("expected error for wrong-length KEK")
+	}
+
+	// KEK keyring rotation: decrypt ciphertexts from previous k1 after promoting k2.
+	k1 := bytes.Repeat([]byte{0x11}, 32)
+	k2 := bytes.Repeat([]byte{0x22}, 32)
+	v1, err := NewVaultKeyring("k1", map[string][]byte{"k1": k1})
+	if err != nil {
+		t.Fatalf("NewVaultKeyring k1: %v", err)
+	}
+	aad := OfferAAD("acct_1", "off_rot", "openai", "https://api.openai.com/v1")
+	ctK1, err := v1.Encrypt("sk-rotate-old", aad)
+	if err != nil {
+		t.Fatalf("Encrypt v1: %v", err)
+	}
+	t.Setenv("TEST_SELLER_KEK", "k2:"+base64.StdEncoding.EncodeToString(k2)+",k1:"+base64.StdEncoding.EncodeToString(k1))
+	t.Setenv(EnvVaultFingerprintKEK, base64.StdEncoding.EncodeToString(k1))
+	v2, err := NewVaultFromEnvName("TEST_SELLER_KEK")
+	if err != nil {
+		t.Fatalf("NewVaultFromEnvName rotated: %v", err)
+	}
+	if got, err := v2.Decrypt(ctK1, aad); err != nil || got != "sk-rotate-old" {
+		t.Fatalf("rotated vault failed to decrypt k1 ciphertext: got=%q err=%v", got, err)
+	}
+	if v2.KeyFingerprint("sk-same") != v1.KeyFingerprint("sk-same") {
+		t.Fatal("expected pinned EnvVaultFingerprintKEK to preserve stable key fingerprints across rotation")
 	}
 }
 

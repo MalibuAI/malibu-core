@@ -64,10 +64,7 @@ type ProviderSpec struct {
 
 var (
 	awsRegionRe        = regexp.MustCompile(`^[a-z]{2}-[a-z]+-[0-9]+$`)
-	gcpRegionRe        = regexp.MustCompile(`^[a-z]+-[a-z]+[0-9]+$`)
-	gcpProjectRe       = regexp.MustCompile(`^[a-z][a-z0-9-]{4,28}[a-z0-9]$`)
 	bedrockHostRe      = regexp.MustCompile(`^bedrock-mantle\.[a-z]{2}-[a-z]+-[0-9]+\.api\.aws$`)
-	vertexHostRe       = regexp.MustCompile(`^[a-z]+-[a-z]+[0-9]+-aiplatform\.googleapis\.com$`)
 	cgnatPrefix        = netip.MustParsePrefix("100.64.0.0/10")
 	thisNetPrefix      = netip.MustParsePrefix("0.0.0.0/8")
 	benchmarkPrefix    = netip.MustParsePrefix("198.18.0.0/15")
@@ -127,7 +124,7 @@ func CuratedProviders() []ProviderSpec {
 			LiveRoutingSupported: true,
 		},
 
-		// Regional cloud & aggregator endpoints
+		// Cloud & aggregator endpoints
 		{
 			ID:                   "aws_bedrock_mantle",
 			Name:                 "AWS Bedrock Mantle",
@@ -138,26 +135,6 @@ func CuratedProviders() []ProviderSpec {
 			RequiresRegion:       true,
 			AllowedRegions:       []string{"us-east-1", "us-west-2", "eu-west-1", "eu-central-1", "ap-northeast-1"},
 			hostPattern:          bedrockHostRe,
-		},
-		{
-			ID:                   "gcp_vertex",
-			Name:                 "GCP Vertex",
-			Category:             ProviderCategoryCloudAggregator,
-			BaseURL:              "https://us-central1-aiplatform.googleapis.com/v1beta1/projects/{project}/locations/us-central1/endpoints/openapi",
-			RouteKind:            RouteKindOpenAI,
-			LiveRoutingSupported: true,
-			RequiresRegion:       true,
-			RequiresProject:      true,
-			AllowedRegions:       []string{"us-central1", "us-east4", "europe-west4", "asia-northeast1"},
-			hostPattern:          vertexHostRe,
-		},
-		{
-			ID:                   "zai_coding_plan",
-			Name:                 "Z.ai Coding Plan",
-			Category:             ProviderCategoryCloudAggregator,
-			BaseURL:              "https://api.z.ai/api/coding/paas/v4",
-			RouteKind:            RouteKindOpenAI,
-			LiveRoutingSupported: true,
 		},
 		{
 			ID:                   "venice",
@@ -264,7 +241,7 @@ func BuildCatalogProviders(catalog []CatalogModelHint) []ProviderSpec {
 				pm.UpstreamModelID = pm.ModelID
 				if pSpec, ok := providerSpecs[providerID]; ok && pSpec.RouteKind == RouteKindOpenAI {
 					switch providerID {
-					case "openai", "google_ai_studio", "moonshot", "deepseek", "zai", "zai_coding_plan":
+					case "openai", "google_ai_studio", "moonshot", "deepseek", "zai":
 						if idx := strings.Index(pm.ModelID, "/"); idx >= 0 && idx+1 < len(pm.ModelID) {
 							pm.UpstreamModelID = pm.ModelID[idx+1:]
 						}
@@ -323,34 +300,31 @@ func BuildCatalogProviders(catalog []CatalogModelHint) []ProviderSpec {
 		lowerModel := strings.ToLower(modelID)
 		pm := normalized[i]
 		switch {
-		case strings.HasPrefix(lowerModel, "anthropic/") || strings.Contains(lowerModel, "claude"):
+		case strings.HasPrefix(lowerModel, "anthropic/") || strings.HasPrefix(lowerModel, "claude-"):
 			addModel("openrouter", pm, false)
 			addModel("aws_bedrock_mantle", pm, false)
-			addModel("gcp_vertex", pm, false)
 			addModel("anthropic", pm, false)
 		case strings.HasPrefix(lowerModel, "openai/") || strings.HasPrefix(lowerModel, "gpt-") || strings.HasPrefix(lowerModel, "o3") || strings.HasPrefix(lowerModel, "o4"):
 			addModel("openai", pm, false)
 			addModel("openrouter", pm, false)
-		case strings.HasPrefix(lowerModel, "google/") || strings.Contains(lowerModel, "gemini"):
+		case strings.HasPrefix(lowerModel, "google/") || strings.HasPrefix(lowerModel, "gemini-"):
 			addModel("google_ai_studio", pm, false)
-			addModel("gcp_vertex", pm, false)
 			addModel("openrouter", pm, false)
-		case strings.HasPrefix(lowerModel, "moonshot") || strings.Contains(lowerModel, "kimi"):
+		case strings.HasPrefix(lowerModel, "moonshot") || strings.HasPrefix(lowerModel, "kimi-"):
 			addModel("moonshot", pm, false)
 			addModel("fireworks", pm, false)
 			addModel("openrouter", pm, false)
-		case strings.HasPrefix(lowerModel, "z-ai/") || strings.Contains(lowerModel, "glm"):
+		case strings.HasPrefix(lowerModel, "z-ai/") || strings.HasPrefix(lowerModel, "zai/") || strings.HasPrefix(lowerModel, "glm-"):
 			addModel("zai", pm, false)
-			addModel("zai_coding_plan", pm, false)
 			addModel("openrouter", pm, false)
-		case strings.HasPrefix(lowerModel, "deepseek/") || strings.Contains(lowerModel, "deepseek"):
+		case strings.HasPrefix(lowerModel, "deepseek/") || strings.HasPrefix(lowerModel, "deepseek-"):
 			addModel("deepseek", pm, false)
 			addModel("together", pm, false)
 			addModel("fireworks", pm, false)
 			addModel("venice", pm, false)
 			addModel("aws_bedrock_mantle", pm, false)
 			addModel("openrouter", pm, false)
-		case strings.HasPrefix(lowerModel, "qwen/") || strings.Contains(lowerModel, "qwen"):
+		case strings.HasPrefix(lowerModel, "qwen/") || strings.HasPrefix(lowerModel, "qwen-"):
 			addModel("venice", pm, false)
 			addModel("together", pm, false)
 			addModel("openrouter", pm, false)
@@ -387,19 +361,6 @@ func ResolveProviderBaseURL(providerID, region, project string) (ProviderSpec, s
 			return ProviderSpec{}, "", fmt.Errorf("%w: unsupported aws region %q", ErrInvalidBaseURL, region)
 		}
 		baseURL = fmt.Sprintf("https://bedrock-mantle.%s.api.aws/v1", r)
-	case "gcp_vertex":
-		r := strings.ToLower(strings.TrimSpace(region))
-		if r == "" {
-			r = "us-central1"
-		}
-		if !gcpRegionRe.MatchString(r) || (len(spec.AllowedRegions) > 0 && !slices.Contains(spec.AllowedRegions, r)) {
-			return ProviderSpec{}, "", fmt.Errorf("%w: unsupported gcp region %q", ErrInvalidBaseURL, region)
-		}
-		p := strings.TrimSpace(project)
-		if !gcpProjectRe.MatchString(p) {
-			return ProviderSpec{}, "", fmt.Errorf("%w: valid gcp project id required", ErrInvalidBaseURL)
-		}
-		baseURL = fmt.Sprintf("https://%s-aiplatform.googleapis.com/v1beta1/projects/%s/locations/%s/endpoints/openapi", r, p, r)
 	}
 	if err := ValidateAllowlistedURL(spec, baseURL); err != nil {
 		return ProviderSpec{}, "", err
@@ -456,15 +417,6 @@ func ValidateAllowlistedURL(spec ProviderSpec, rawURL string) error {
 			}
 			if cleanPath != "/v1" {
 				return fmt.Errorf("%w: invalid bedrock path %q", ErrInvalidBaseURL, u.Path)
-			}
-		case "gcp_vertex":
-			region := strings.TrimSuffix(host, "-aiplatform.googleapis.com")
-			if len(spec.AllowedRegions) > 0 && !slices.Contains(spec.AllowedRegions, region) {
-				return fmt.Errorf("%w: region %q not allowlisted for %q", ErrInvalidBaseURL, region, spec.ID)
-			}
-			parts := strings.Split(strings.Trim(cleanPath, "/"), "/")
-			if len(parts) != 7 || parts[0] != "v1beta1" || parts[1] != "projects" || !gcpProjectRe.MatchString(parts[2]) || parts[3] != "locations" || parts[4] != region || parts[5] != "endpoints" || parts[6] != "openapi" {
-				return fmt.Errorf("%w: invalid gcp vertex endpoint path %q", ErrInvalidBaseURL, u.Path)
 			}
 		}
 		return nil

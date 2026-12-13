@@ -144,10 +144,10 @@ func TestRequestLogPruneLeavesAccountRowsToTheFold(t *testing.T) {
 	}
 }
 
-// SPEC-005 §2.1b: even when idx_request_log_account_id exists without ANALYZE /
-// sqlite_stat1 stats, foldWholesaleGroups's per-request queries MUST resolve
-// via idx_request_log_request_id_id rather than scanning all rows for an account
-// while holding BEGIN IMMEDIATE.
+// Even when idx_request_log_account_id exists (with or without ANALYZE /
+// sqlite_stat1 stats), fold and direct request_id finality queries MUST resolve
+// via idx_request_log_request_id_id (or idx_request_log_ts_utc / recovery_ts_id
+// for the keyset scan) rather than scanning all rows for an account or sorting.
 func TestWholesaleFoldQueriesUseRequestIDIndex(t *testing.T) {
 	ctx := context.Background()
 	reqStore, store := newRequestAndBillingStores(t)
@@ -160,7 +160,7 @@ func TestWholesaleFoldQueriesUseRequestIDIndex(t *testing.T) {
 		}
 	}
 
-	explain := func(sqlText string, args ...any) string {
+	explain := func(sqlText string, args ...any) (string, []string) {
 		t.Helper()
 		rows, err := store.db.QueryContext(ctx, `EXPLAIN QUERY PLAN `+sqlText, args...)
 		if err != nil {
@@ -168,56 +168,145 @@ func TestWholesaleFoldQueriesUseRequestIDIndex(t *testing.T) {
 		}
 		defer rows.Close()
 		var plan strings.Builder
+		var lines []string
 		for rows.Next() {
 			var id, parent, notused int
 			var detail string
 			if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
 				t.Fatal(err)
 			}
+			lines = append(lines, detail)
 			plan.WriteString(detail)
 			plan.WriteByte('\n')
 		}
 		if err := rows.Err(); err != nil {
 			t.Fatal(err)
 		}
-		return plan.String()
+		return plan.String(), lines
 	}
 
-	checks := []struct {
-		name string
-		sql  string
-		args []any
-	}{
-		{
-			name: "young_check",
-			sql: `SELECT COUNT(*) FROM request_log
- WHERE +account_id = ? AND request_id = ? AND julianday(ts_utc) >= julianday(?)`,
-			args: []any{"acct_partner", "req-1", "2026-09-20T00:00:00Z"},
-		},
-		{
-			name: "wholesale_rows",
-			sql:  wholesaleRowsSQL(`+rl.account_id = ? AND rl.request_id = ?`),
-			args: []any{"acct_partner", "req-1"},
-		},
-		{
-			name: "delete_group",
-			sql:  `DELETE FROM request_log WHERE +account_id = ? AND request_id = ?`,
-			args: []any{"acct_partner", "req-1"},
-		},
+	hasLine := func(lines []string, substrA, substrB string) bool {
+		for _, line := range lines {
+			if strings.Contains(line, substrA) && (substrB == "" || strings.Contains(line, substrB)) {
+				return true
+			}
+		}
+		return false
 	}
 
-	for _, c := range checks {
-		t.Run(c.name, func(t *testing.T) {
-			plan := explain(c.sql, c.args...)
-			if !strings.Contains(plan, "idx_request_log_request_id_id") {
-				t.Fatalf("%s did not use idx_request_log_request_id_id:\n%s", c.name, plan)
-			}
-			if strings.Contains(plan, "idx_request_log_account_id") {
-				t.Fatalf("%s regressed onto idx_request_log_account_id:\n%s", c.name, plan)
-			}
-			if strings.Contains(plan, "SCAN request_log") || strings.Contains(plan, "SCAN rl") {
-				t.Fatalf("%s performed a table scan:\n%s", c.name, plan)
-			}
-		})
+	runChecks := func(t *testing.T) {
+		t.Helper()
+		checks := []struct {
+			name   string
+			sql    string
+			args   []any
+			verify func(t *testing.T, plan string, lines []string)
+		}{
+			{
+				name: "scan_chunk",
+				sql:  wholesaleFoldScanChunkSQL,
+				args: []any{"", "2026-09-20T00:00:00Z", "", int64(0), wholesaleFoldScanChunk},
+				verify: func(t *testing.T, plan string, lines []string) {
+					if !hasLine(lines, "idx_request_log_ts_utc", "") && !hasLine(lines, "idx_request_log_recovery_ts_id", "") {
+						t.Fatalf("scan_chunk did not use ts_utc index:\n%s", plan)
+					}
+				},
+			},
+			{
+				name: "young_check",
+				sql:  wholesaleFoldYoungCheckSQL,
+				args: []any{"acct_partner", "req-1", "2026-09-20T00:00:00Z"},
+				verify: func(t *testing.T, plan string, lines []string) {
+					if !hasLine(lines, "SEARCH request_log USING INDEX idx_request_log_request_id_id", "") {
+						t.Fatalf("young_check did not SEARCH request_log via idx_request_log_request_id_id:\n%s", plan)
+					}
+				},
+			},
+			{
+				name: "wholesale_rows",
+				sql:  wholesaleRowsSQL(wholesaleFoldGroupWhereSQL),
+				args: []any{"acct_partner", "req-1"},
+				verify: func(t *testing.T, plan string, lines []string) {
+					if !hasLine(lines, "SEARCH rl USING INDEX idx_request_log_request_id_id", "") {
+						t.Fatalf("wholesale_rows did not SEARCH rl via idx_request_log_request_id_id:\n%s", plan)
+					}
+					if !hasLine(lines, "SEARCH prior USING INDEX idx_request_log_request_id_id", "") {
+						t.Fatalf("wholesale_rows did not SEARCH prior via idx_request_log_request_id_id:\n%s", plan)
+					}
+				},
+			},
+			{
+				name: "delete_group",
+				sql:  wholesaleFoldDeleteGroupSQL,
+				args: []any{"acct_partner", "req-1"},
+				verify: func(t *testing.T, plan string, lines []string) {
+					if !hasLine(lines, "SEARCH request_log USING INDEX idx_request_log_request_id_id", "") {
+						t.Fatalf("delete_group did not SEARCH request_log via idx_request_log_request_id_id:\n%s", plan)
+					}
+				},
+			},
+			{
+				name: "direct_request_id_within_reservation_window",
+				sql:  directRequestIDWithinReservationWindowSQL(),
+				args: []any{"acct_partner", "req-1", "2026-09-20T00:00:00Z"},
+				verify: func(t *testing.T, plan string, lines []string) {
+					if !hasLine(lines, "SEARCH request_log USING INDEX idx_request_log_request_id_id", "") {
+						t.Fatalf("direct_request_id_within_reservation_window did not SEARCH request_log via idx_request_log_request_id_id:\n%s", plan)
+					}
+				},
+			},
+		}
+
+		for _, c := range checks {
+			t.Run(c.name, func(t *testing.T) {
+				plan, lines := explain(c.sql, c.args...)
+				if strings.Contains(plan, "idx_request_log_account_id") {
+					t.Fatalf("%s regressed onto idx_request_log_account_id:\n%s", c.name, plan)
+				}
+				if strings.Contains(plan, "USE TEMP B-TREE") {
+					t.Fatalf("%s introduced a temp B-tree:\n%s", c.name, plan)
+				}
+				for _, forbidden := range []string{"SCAN request_log", "SCAN rl", "SCAN prior", "SCAN ar", "SCAN lpis"} {
+					if strings.Contains(plan, forbidden) {
+						t.Fatalf("%s performed forbidden table scan (%s):\n%s", c.name, forbidden, plan)
+					}
+				}
+				c.verify(t, plan, lines)
+			})
+		}
 	}
+
+	t.Run("without_analyze", runChecks)
+
+	// Populate skewed data (many anonymous NULL account rows, few account rows)
+	// and run ANALYZE to mirror skewed sqlite_stat1 statistics as well.
+	baseTS := time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC)
+	for i := 0; i < 200; i++ {
+		if err := reqStore.Insert(ctx, requestlog.Row{
+			TSUtc:     baseTS.Add(time.Duration(i) * time.Second),
+			RequestID: fmt.Sprintf("anon-%d", i),
+			Model:     "m",
+			Status:    200,
+			BuyerIP:   "127.0.0.1",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 0; i < 5; i++ {
+		if err := reqStore.Insert(ctx, requestlog.Row{
+			TSUtc:     baseTS.Add(time.Duration(i) * time.Minute),
+			RequestID: fmt.Sprintf("acct-%d", i),
+			AccountID: "acct_partner",
+			Model:     "m",
+			Status:    200,
+			BuyerIP:   "127.0.0.1",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.db.ExecContext(ctx, `ANALYZE`); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("with_skewed_analyze", runChecks)
 }

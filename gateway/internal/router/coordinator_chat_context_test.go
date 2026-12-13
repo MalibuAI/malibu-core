@@ -92,6 +92,7 @@ func TestEveryCoordinatorChatBuilderNegotiatesSignedFinality(t *testing.T) {
 		"server.go:handleStickyDelete":                                    true, // DELETE operator /internal/sticky
 		"server.go:statusFromPoolz":                                       true, // GET operator /poolz
 		"settlement_reconcile.go:fetchCoordinatorSettlementFinalityQuery": true, // GET /internal/settlement/finality
+		"wallet_onchain.go:callOnChainJSONRPC":                            true, // POST configured read-only blockchain RPC
 	}
 	seenAllowlisted := map[string]bool{}
 	callsHelper := func(body ast.Node) bool {

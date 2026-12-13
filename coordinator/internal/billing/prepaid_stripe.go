@@ -1083,3 +1083,23 @@ UPDATE prepaid_stripe_auto_recharge
 		return err
 	})
 }
+
+// LookupStripePaymentAccount returns the account_id recorded for paymentIntentID.
+func (s *Store) LookupStripePaymentAccount(ctx context.Context, paymentIntentID string) (string, error) {
+	paymentIntentID = strings.TrimSpace(paymentIntentID)
+	if paymentIntentID == "" {
+		return "", ErrStripePaymentNotFound
+	}
+	var accountID string
+	err := s.db.QueryRowContext(ctx, `
+SELECT account_id
+  FROM prepaid_stripe_payments
+ WHERE payment_intent_id = ?`, paymentIntentID).Scan(&accountID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrStripePaymentNotFound
+	}
+	if err != nil {
+		return "", fmt.Errorf("prepaid stripe: lookup payment account: %w", err)
+	}
+	return accountID, nil
+}

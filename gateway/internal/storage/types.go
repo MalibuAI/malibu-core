@@ -110,6 +110,10 @@ const (
 	SignupSurfaceWalletSubnet = "signup_wallet_subnet"
 	SignupSurfaceWalletGlobal = "signup_wallet_global"
 
+	SignupSurfaceWalletFreeGrant       = "wallet_free_grant"
+	SignupSurfaceWalletFreeGrantSubnet = "wallet_free_grant_subnet"
+	SignupSurfaceWalletFreeGrantGlobal = "wallet_free_grant_global"
+
 	SignupSurfaceInstant       = "signup_instant"
 	SignupSurfaceInstantGlobal = "instant_signup_global"
 	SignupSurfaceInstantSubnet = "instant_signup_subnet"

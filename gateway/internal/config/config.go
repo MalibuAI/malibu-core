@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/big"
 	"net"
 	"net/url"
 	"os"
@@ -458,6 +459,28 @@ type QuotasConfig struct {
 	// (issue #762). 0 DISABLES id-less dedupe entirely — the operator kill
 	// switch that restores the pre-#762 bill-every-attempt behavior.
 	IdlessDedupeWindowSeconds uint `yaml:"idless_dedupe_window_seconds"`
+	// WalletFreeTier controls automatic promotion of wallet-only prepaid
+	// accounts to quota_class='default' via on-chain real-wallet checks at
+	// sign-in (Option A) and cumulative paid deposits (Option B).
+	WalletFreeTier WalletFreeTierConfig `yaml:"wallet_free_tier"`
+}
+
+// WalletFreeTierConfig configures Sybil-resistant eligibility for granting the
+// daily free token tier to wallet-only (evm/solana) accounts.
+type WalletFreeTierConfig struct {
+	MinDepositUSD                float64 `yaml:"min_deposit_usd"`
+	EthMainnetRPCURL             string  `yaml:"eth_mainnet_rpc_url"`
+	BaseRPCURL                   string  `yaml:"base_rpc_url"`
+	SolanaRPCURL                 string  `yaml:"solana_rpc_url"`
+	MinEthMainnetNonce           uint64  `yaml:"min_eth_mainnet_nonce"`
+	MinEthBalanceWei             string  `yaml:"min_eth_balance_wei"`
+	MinUSDCBalanceMicros         uint64  `yaml:"min_usdc_balance_micros"`
+	MinSolLamports               uint64  `yaml:"min_sol_lamports"`
+	BaseLookbackBlocks           uint64  `yaml:"base_lookback_blocks"`
+	OnChainTimeoutMS             int     `yaml:"onchain_timeout_ms"`
+	OnChainGrantsPerIPPerDay     int     `yaml:"onchain_grants_per_ip_per_day"`
+	OnChainGrantsPerSubnetPerDay int     `yaml:"onchain_grants_per_subnet_per_day"`
+	OnChainGrantsGlobalPerDay    int     `yaml:"onchain_grants_global_per_day"`
 }
 
 type LimitsConfig struct {
@@ -840,6 +863,18 @@ func Default() Config {
 			// general response cache. Longer windows widen the only real
 			// false-positive: a deliberate re-roll at temperature > 0.
 			IdlessDedupeWindowSeconds: 60,
+			WalletFreeTier: WalletFreeTierConfig{
+				MinDepositUSD:                1.0,
+				MinEthMainnetNonce:           1,
+				MinEthBalanceWei:             "2000000000000000",
+				MinUSDCBalanceMicros:         5_000_000,
+				MinSolLamports:               50_000_000,
+				BaseLookbackBlocks:           43200,
+				OnChainTimeoutMS:             2500,
+				OnChainGrantsPerIPPerDay:     2,
+				OnChainGrantsPerSubnetPerDay: 5,
+				OnChainGrantsGlobalPerDay:    200,
+			},
 		},
 		Limits: LimitsConfig{
 			MaxTokensPerRequest:          32768,
@@ -1292,6 +1327,48 @@ func (c Config) Validate() error {
 	// bounded retry-dedupe index into a long-lived response cache.
 	if c.Quotas.IdlessDedupeWindowSeconds > 3600 {
 		return fmt.Errorf("quotas.idless_dedupe_window_seconds must be <= 3600")
+	}
+	wft := c.Quotas.WalletFreeTier
+	maxDepositUSD := float64(math.MaxInt64 / 1_000_000)
+	if math.IsNaN(wft.MinDepositUSD) || math.IsInf(wft.MinDepositUSD, 0) || wft.MinDepositUSD < 0 || wft.MinDepositUSD > maxDepositUSD {
+		return fmt.Errorf("quotas.wallet_free_tier.min_deposit_usd must be a finite number between 0 and %d", math.MaxInt64/1_000_000)
+	}
+	isLoopbackHost := func(host string) bool {
+		if strings.EqualFold(host, "localhost") {
+			return true
+		}
+		ip := net.ParseIP(host)
+		return ip != nil && ip.IsLoopback()
+	}
+	for _, rpc := range []struct {
+		name, raw string
+	}{
+		{"eth_mainnet_rpc_url", wft.EthMainnetRPCURL},
+		{"base_rpc_url", wft.BaseRPCURL},
+		{"solana_rpc_url", wft.SolanaRPCURL},
+	} {
+		trimmed := strings.TrimSpace(rpc.raw)
+		if trimmed != "" {
+			if err := requireURL("quotas.wallet_free_tier."+rpc.name, trimmed); err != nil {
+				return err
+			}
+			u, _ := url.Parse(trimmed)
+			if u.Scheme != "https" && !(u.Scheme == "http" && isLoopbackHost(u.Hostname())) {
+				return fmt.Errorf("quotas.wallet_free_tier.%s must use https scheme", rpc.name)
+			}
+		}
+	}
+	if wei := strings.TrimSpace(wft.MinEthBalanceWei); wei != "" {
+		parsed, ok := new(big.Int).SetString(wei, 10)
+		if !ok || parsed.Sign() < 0 {
+			return fmt.Errorf("quotas.wallet_free_tier.min_eth_balance_wei must be a non-negative integer")
+		}
+	}
+	if wft.OnChainTimeoutMS < 0 || wft.OnChainTimeoutMS > 10000 {
+		return fmt.Errorf("quotas.wallet_free_tier.onchain_timeout_ms must be in 0..10000")
+	}
+	if wft.OnChainGrantsPerIPPerDay < 0 || wft.OnChainGrantsPerSubnetPerDay < 0 || wft.OnChainGrantsGlobalPerDay < 0 {
+		return fmt.Errorf("quotas.wallet_free_tier.onchain_grants_* must be >= 0")
 	}
 	if c.Limits.MaxTokensPerRequest <= 0 || c.Limits.DemoMaxTokensPerRequest <= 0 || c.Limits.RequestBodyBytes <= 0 {
 		return fmt.Errorf("limits must be positive")

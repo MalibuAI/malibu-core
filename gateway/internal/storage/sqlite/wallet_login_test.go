@@ -350,3 +350,102 @@ func TestWalletAuthMigratesWalletOnlyToPrepaidAndPreservesGitHubLinked(t *testin
 		t.Fatalf("dual-identity override did not survive restart + returning login: %+v", resDual)
 	}
 }
+
+func TestWalletUpgradePrepaidToDefaultAndCaps(t *testing.T) {
+	ctx, store, now := context.Background(), newTestStore(t), fixedTime()
+	for _, a := range []storage.Account{
+		{AccountID: "acct_w1", Status: "active", QuotaClass: "prepaid", ConcurrencyClass: "default", CreatedAt: now},
+		{AccountID: "acct_w2", Status: "active", QuotaClass: "prepaid", ConcurrencyClass: "default", CreatedAt: now},
+		{AccountID: "acct_wd", Status: "active", QuotaClass: "default", ConcurrencyClass: "default", CreatedAt: now},
+		{AccountID: "acct_ghd", Status: "active", QuotaClass: "prepaid", ConcurrencyClass: "default", CreatedAt: now},
+		{AccountID: "acct_duald", Status: "active", QuotaClass: "prepaid", ConcurrencyClass: "default", CreatedAt: now},
+		{AccountID: "prepaid_k1", Status: "active", QuotaClass: "prepaid", ConcurrencyClass: "default", CreatedAt: now},
+	} {
+		if err := store.CreateAccount(ctx, a); err != nil {
+			t.Fatalf("CreateAccount %s: %v", a.AccountID, err)
+		}
+	}
+	for _, id := range [][3]string{
+		{"acct_w1", "evm", "0x1111111111111111111111111111111111111111"},
+		{"acct_w2", "solana", "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin"},
+		{"acct_wd", "evm", "0x2222222222222222222222222222222222222222"},
+		{"acct_ghd", "github", "gh_100"},
+		{"acct_duald", "evm", "0x3333333333333333333333333333333333333333"},
+		{"acct_duald", "github", "gh_101"},
+	} {
+		_, _ = store.db.ExecContext(ctx, `INSERT INTO account_identities(account_id, provider, provider_user_id, email, created_at) VALUES(?, ?, ?, '', ?)`, id[0], id[1], id[2], encodeTime(now))
+	}
+	for _, blocked := range []string{"prepaid_k1", "acct_ghd", "acct_duald"} {
+		if ok, err := store.UpgradeWalletPrepaidToDefault(ctx, blocked, storage.AuditEvent{}); err != nil || ok {
+			t.Fatalf("blocked %s = (%v,%v)", blocked, ok, err)
+		}
+	}
+	caps := []storage.IssuanceCap{{Surface: storage.SignupSurfaceWalletFreeGrant, Key: "1.2.3.4", Limit: 1}}
+	if ok, err := store.UpgradeWalletPrepaidToDefaultWithCaps(ctx, "acct_wd", now.Add(-24*time.Hour), now, caps, storage.AuditEvent{}); err != nil || ok {
+		t.Fatalf("already default = (%v,%v)", ok, err)
+	}
+	if can, err := store.CanGrantWalletFreeTierWithCaps(ctx, "acct_w1", now.Add(-24*time.Hour), caps); err != nil || !can {
+		t.Fatalf("CanGrant before cap = (%v,%v)", can, err)
+	}
+	if ok, err := store.UpgradeWalletPrepaidToDefaultWithCaps(ctx, "acct_w1", now.Add(-24*time.Hour), now, caps, storage.AuditEvent{
+		EventID: "aud_1", AccountID: "acct_w1", Actor: "acct_w1", Type: "wallet_free_tier_unlocked", Payload: `{"reason":"eth_mainnet_nonce","chain":"evm"}`, CreatedAt: now,
+	}); err != nil || !ok {
+		t.Fatalf("w1 upgrade = (%v,%v)", ok, err)
+	}
+	if a, _ := store.LookupAccount(ctx, "acct_w1"); a.QuotaClass != "default" {
+		t.Fatalf("w1=%q", a.QuotaClass)
+	}
+	if can, err := store.CanGrantWalletFreeTierWithCaps(ctx, "acct_w2", now.Add(-24*time.Hour), caps); err != nil || can {
+		t.Fatalf("CanGrant after cap = (%v,%v)", can, err)
+	}
+	if ok, err := store.UpgradeWalletPrepaidToDefaultWithCaps(ctx, "acct_w2", now.Add(-24*time.Hour), now, caps, storage.AuditEvent{}); !errors.Is(err, storage.ErrRateLimit) || ok {
+		t.Fatalf("w2 capped = (%v,%v)", ok, err)
+	}
+	if ok, err := store.UpgradeWalletPrepaidToDefault(ctx, "acct_w2", storage.AuditEvent{
+		EventID: "aud_2", AccountID: "acct_w2", Actor: "acct_w2", Type: "wallet_free_tier_unlocked", Payload: `{"reason":"paid_deposit"}`, CreatedAt: now,
+	}); err != nil || !ok {
+		t.Fatalf("w2 deposit upgrade = (%v,%v)", ok, err)
+	}
+	if ok, err := store.DowngradeWalletDefaultToPrepaid(ctx, "acct_w1", true, storage.AuditEvent{}); err != nil || ok {
+		t.Fatalf("refund must preserve Option A: (%v,%v)", ok, err)
+	}
+	if ok, err := store.DowngradeWalletDefaultToPrepaid(ctx, "acct_w2", true, storage.AuditEvent{
+		EventID: "aud_rev_2", AccountID: "acct_w2", Actor: "acct_w2", Type: "wallet_free_tier_revoked", Payload: `{"reason":"deposit_below_threshold"}`, CreatedAt: now,
+	}); err != nil || !ok {
+		t.Fatalf("refund must demote deposit unlock: (%v,%v)", ok, err)
+	}
+	if ok, err := store.DowngradeWalletDefaultToPrepaid(ctx, "acct_w1", false, storage.AuditEvent{
+		EventID: "aud_disp_1", AccountID: "acct_w1", Actor: "acct_w1", Type: "wallet_free_tier_revoked", Payload: `{"reason":"stripe_dispute"}`, CreatedAt: now,
+	}); err != nil || !ok {
+		t.Fatalf("dispute must demote Option A: (%v,%v)", ok, err)
+	}
+	if ok, _ := store.UpgradeWalletPrepaidToDefault(ctx, "acct_w1", storage.AuditEvent{}); ok {
+		t.Fatal("dispute-revoked wallet must stay blocked from Option B")
+	}
+	if ok, _ := store.CanGrantWalletFreeTierWithCaps(ctx, "acct_w1", now.Add(-24*time.Hour), []storage.IssuanceCap{{Surface: storage.SignupSurfaceWalletFreeGrant, Key: "9.9.9.9", Limit: 5}}); ok {
+		t.Fatal("dispute-revoked wallet must stay blocked from Option A")
+	}
+
+	// Stripe dispute while wallet-only account is still prepaid records block once and blocks Option A/B.
+	_ = store.CreateAccount(ctx, storage.Account{AccountID: "acct_disp_p", Status: "active", QuotaClass: "prepaid", ConcurrencyClass: "default", CreatedAt: now})
+	_, _ = store.db.ExecContext(ctx, `INSERT INTO account_identities(account_id, provider, provider_user_id, email, created_at) VALUES('acct_disp_p', 'evm', '0x4444444444444444444444444444444444444444', '', ?)`, encodeTime(now))
+	da := storage.AuditEvent{EventID: "aud_dp1", AccountID: "acct_disp_p", Actor: "acct_disp_p", Type: "wallet_free_tier_revoked", Payload: `{"reason":"stripe_dispute_or_clawback"}`, CreatedAt: now}
+	if ok, err := store.DowngradeWalletDefaultToPrepaid(ctx, "acct_disp_p", false, da); err != nil || !ok {
+		t.Fatalf("prepaid dispute = (%v,%v)", ok, err)
+	}
+	da.EventID = "aud_dp2"
+	if ok, err := store.DowngradeWalletDefaultToPrepaid(ctx, "acct_disp_p", false, da); err != nil || ok {
+		t.Fatalf("dup prepaid dispute = (%v,%v)", ok, err)
+	}
+	var rc int
+	if _ = store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM audit_events WHERE actor='acct_disp_p' AND event_type='wallet_free_tier_revoked'`).Scan(&rc); rc != 1 {
+		t.Fatalf("revCount=%d", rc)
+	}
+	dc := []storage.IssuanceCap{{Surface: storage.SignupSurfaceWalletFreeGrant, Key: "9.9.9.9", Limit: 5}}
+	if ok, _ := store.CanGrantWalletFreeTierWithCaps(ctx, "acct_disp_p", now.Add(-24*time.Hour), dc); ok {
+		t.Fatal("dispute-locked prepaid passed CanGrant")
+	}
+	if ok, _ := store.UpgradeWalletPrepaidToDefaultWithCaps(ctx, "acct_disp_p", now.Add(-24*time.Hour), now, dc, storage.AuditEvent{}); ok {
+		t.Fatal("dispute-locked prepaid passed Upgrade")
+	}
+}

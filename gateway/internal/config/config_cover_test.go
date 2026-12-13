@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"io/fs"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -117,5 +118,44 @@ func TestAddressAndCoordinatorTimeouts(t *testing.T) {
 	}
 	if got := cfg.CoordinatorAdmissionTimeout(); got != 31*time.Second {
 		t.Errorf("admission=%v", got)
+	}
+}
+
+func TestWalletFreeTierConfigDefaultsAndValidation(t *testing.T) {
+	def := Default().Quotas.WalletFreeTier
+	if def.MinDepositUSD != 1.0 || def.MinEthMainnetNonce != 1 || def.MinEthBalanceWei != "2000000000000000" || def.MinUSDCBalanceMicros != 5_000_000 || def.MinSolLamports != 50_000_000 || def.BaseLookbackBlocks != 43200 || def.OnChainTimeoutMS != 2500 || def.OnChainGrantsPerIPPerDay != 2 || def.OnChainGrantsPerSubnetPerDay != 5 || def.OnChainGrantsGlobalPerDay != 200 {
+		t.Fatalf("unexpected defaults: %+v", def)
+	}
+	okCfg := validTestConfig()
+	okCfg.Quotas.WalletFreeTier.EthMainnetRPCURL = "https://rpc.example.com/eth"
+	okCfg.Quotas.WalletFreeTier.BaseRPCURL = "https://rpc.example.com/base"
+	okCfg.Quotas.WalletFreeTier.SolanaRPCURL = "http://127.0.0.1:8545"
+	if err := okCfg.Validate(); err != nil {
+		t.Fatalf("valid config rejected: %v", err)
+	}
+	for _, tc := range []struct {
+		name string
+		fn   func(*Config)
+	}{
+		{"neg_dep", func(c *Config) { c.Quotas.WalletFreeTier.MinDepositUSD = -0.5 }},
+		{"nan_dep", func(c *Config) { c.Quotas.WalletFreeTier.MinDepositUSD = math.NaN() }},
+		{"max_dep", func(c *Config) { c.Quotas.WalletFreeTier.MinDepositUSD = 1e14 }},
+		{"bad_eth", func(c *Config) { c.Quotas.WalletFreeTier.EthMainnetRPCURL = "http://rpc.example.com/eth" }},
+		{"bad_base", func(c *Config) { c.Quotas.WalletFreeTier.BaseRPCURL = "not-a-url" }},
+		{"bad_sol", func(c *Config) { c.Quotas.WalletFreeTier.SolanaRPCURL = "http://" }},
+		{"bad_wei", func(c *Config) { c.Quotas.WalletFreeTier.MinEthBalanceWei = "not-wei" }},
+		{"neg_wei", func(c *Config) { c.Quotas.WalletFreeTier.MinEthBalanceWei = "-1" }},
+		{"neg_to", func(c *Config) { c.Quotas.WalletFreeTier.OnChainTimeoutMS = -1 }},
+		{"neg_ip", func(c *Config) { c.Quotas.WalletFreeTier.OnChainGrantsPerIPPerDay = -1 }},
+		{"neg_sub", func(c *Config) { c.Quotas.WalletFreeTier.OnChainGrantsPerSubnetPerDay = -1 }},
+		{"neg_glob", func(c *Config) { c.Quotas.WalletFreeTier.OnChainGrantsGlobalPerDay = -1 }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := validTestConfig()
+			tc.fn(&cfg)
+			if err := cfg.Validate(); err == nil {
+				t.Fatalf("expected error for %s", tc.name)
+			}
+		})
 	}
 }

@@ -51,6 +51,10 @@ type StripeStore interface {
 	CompleteAutoRechargeAttempt(ctx context.Context, accountID, attemptID string, succeeded, hardDecline, advanceSeq bool, errCode string, rechargedCredits int64, now time.Time) error
 }
 
+type stripePaymentAccountLookup interface {
+	LookupStripePaymentAccount(ctx context.Context, paymentIntentID string) (string, error)
+}
+
 // StripeConfig wires optional Stripe card top-up and auto-recharge.
 type StripeConfig struct {
 	SecretKey                        string
@@ -424,7 +428,14 @@ func (s *Service) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.cfg.Logger.Info().Str("event_id", event.ID).Str("payment_intent_id", obj.PaymentIntent).Int64("amount_refunded_cents", obj.AmountRefunded).Msg("stripe refund processed")
-		writeJSON(w, http.StatusOK, map[string]any{"received": true})
+		resp := map[string]any{"received": true}
+		if lookup, ok := ss.(stripePaymentAccountLookup); ok {
+			if acctID, lErr := lookup.LookupStripePaymentAccount(r.Context(), obj.PaymentIntent); lErr == nil && acctID != "" {
+				resp["account_id"] = acctID
+				resp["recheck_free_tier"] = true
+			}
+		}
+		writeJSON(w, http.StatusOK, resp)
 
 	case "charge.dispute.created":
 		var obj struct {
@@ -452,7 +463,14 @@ func (s *Service) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.cfg.Logger.Warn().Str("event_id", event.ID).Str("dispute_id", obj.ID).Str("payment_intent_id", obj.PaymentIntent).Msg("stripe dispute created; account frozen")
-		writeJSON(w, http.StatusOK, map[string]any{"received": true})
+		resp := map[string]any{"received": true}
+		if lookup, ok := ss.(stripePaymentAccountLookup); ok {
+			if acctID, lErr := lookup.LookupStripePaymentAccount(r.Context(), obj.PaymentIntent); lErr == nil && acctID != "" {
+				resp["account_id"] = acctID
+				resp["revoke_free_tier"] = true
+			}
+		}
+		writeJSON(w, http.StatusOK, resp)
 
 	case "charge.dispute.closed":
 		var obj struct {

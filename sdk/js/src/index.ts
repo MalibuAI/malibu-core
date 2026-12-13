@@ -83,3 +83,19 @@ export {
   type MalibuFetchOptions,
   type MalibuOpenAIHelperOptions,
 } from "./transport.js";
+
+export {
+  type EventLogEntry,
+  type EventLogVerification,
+  type MalibuProofReport,
+  MAX_ACCOUNT_RESPONSE_BYTES,
+  MAX_EVENT_LOG_ENTRIES,
+  type ProofAccountSummary,
+  type ProofBalanceSummary,
+  type ProofLatestRequestSummary,
+  renderProofCard,
+  type RenderProofCardOptions,
+  verifyEventLog,
+  verifyMalibuProof,
+  type VerifyMalibuProofOptions,
+} from "./proof.js";

@@ -1,0 +1,191 @@
+import { type AttestationPolicy } from "./attestation.js";
+import { DEFAULT_DISCOVERY_TIMEOUT_MS, DEFAULT_MALIBU_ORIGIN } from "./key-manager.js";
+import {
+  renderProofCard,
+  verifyMalibuProof,
+  type VerifyMalibuProofOptions,
+} from "./proof.js";
+
+export interface CliRunIO {
+  readonly stdout: (text: string) => void;
+  readonly stderr: (text: string) => void;
+  readonly isTTY?: boolean;
+  readonly env?: Record<string, string | undefined>;
+  readonly fetch?: typeof globalThis.fetch;
+  readonly nowMs?: number;
+}
+
+const USAGE = `Usage:
+  malibu verify [options]
+
+Verifies live Intel TDX DCAP attestation, RTMR0-3 event-log replay,
+dstack v3 compose_hash, RAM-only EHBP key binding, and (when MALIBU_API_KEY
+is set in the environment) remaining balance + latest ZDR-safe request summary.
+
+Options:
+  --url, --base-url <url>            Gateway origin (default: MALIBU_BASE_URL or ${DEFAULT_MALIBU_ORIGIN})
+  --json                             Emit structured JSON report instead of terminal card
+  --no-color                         Disable ANSI colors (also respects NO_COLOR)
+  --no-account                       Skip /v1/balance and /v1/activity even if MALIBU_API_KEY is set
+  --timeout-ms <ms>                  Per-request timeout in ms (default: ${DEFAULT_DISCOVERY_TIMEOUT_MS})
+  --expected-compose-hash <hex64>    Fail unless RTMR3 compose_hash equals this 64-hex digest
+  --expected-mrtd <hex96>            Fail unless quote MRTD equals this 96-hex digest
+  --expected-rtmr3 <hex96>           Fail unless quote RTMR3 equals this 96-hex digest
+  --expected-mrconfigid <hex96>      Fail unless quote MRCONFIGID equals this 96-hex digest
+  -h, --help                         Show this help message
+`;
+
+interface ParsedVerifyArgs {
+  readonly help: boolean;
+  readonly json: boolean;
+  readonly noColor: boolean;
+  readonly noAccount: boolean;
+  readonly baseURL?: string;
+  readonly timeoutMs?: number;
+  readonly expectedComposeHash?: string;
+  readonly expectedMrtd?: string;
+  readonly expectedRtmr3?: string;
+  readonly expectedMrConfigId?: string;
+}
+
+function parseVerifyArgs(args: readonly string[]): ParsedVerifyArgs {
+  let help = false;
+  let json = false;
+  let noColor = false;
+  let noAccount = false;
+  let baseURL: string | undefined;
+  let timeoutMs: number | undefined;
+  let expectedComposeHash: string | undefined;
+  let expectedMrtd: string | undefined;
+  let expectedRtmr3: string | undefined;
+  let expectedMrConfigId: string | undefined;
+
+  const takeValue = (flag: string, idx: number): string => {
+    const next = args[idx + 1];
+    if (next === undefined || next.startsWith("-")) {
+      throw new Error(`missing value for ${flag}`);
+    }
+    return next;
+  };
+
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === "-h" || arg === "--help") {
+      help = true;
+    } else if (arg === "--json") {
+      json = true;
+    } else if (arg === "--no-color") {
+      noColor = true;
+    } else if (arg === "--no-account") {
+      noAccount = true;
+    } else if (arg === "--url" || arg === "--base-url") {
+      baseURL = takeValue(arg, i);
+      i++;
+    } else if (arg === "--timeout-ms") {
+      const raw = takeValue(arg, i);
+      const parsed = Number(raw);
+      if (!Number.isInteger(parsed) || parsed < 100 || parsed > 120_000) {
+        throw new Error("--timeout-ms must be an integer in [100, 120000]");
+      }
+      timeoutMs = parsed;
+      i++;
+    } else if (arg === "--expected-compose-hash") {
+      expectedComposeHash = takeValue(arg, i);
+      i++;
+    } else if (arg === "--expected-mrtd") {
+      expectedMrtd = takeValue(arg, i);
+      i++;
+    } else if (arg === "--expected-rtmr3") {
+      expectedRtmr3 = takeValue(arg, i);
+      i++;
+    } else if (arg === "--expected-mrconfigid") {
+      expectedMrConfigId = takeValue(arg, i);
+      i++;
+    } else {
+      throw new Error(`unknown option: ${arg}`);
+    }
+  }
+
+  return {
+    help,
+    json,
+    noColor,
+    noAccount,
+    baseURL,
+    timeoutMs,
+    expectedComposeHash,
+    expectedMrtd,
+    expectedRtmr3,
+    expectedMrConfigId,
+  };
+}
+
+export async function runMalibuCli(
+  argv: readonly string[],
+  io: CliRunIO = {
+    stdout: (s) => process.stdout.write(s),
+    stderr: (s) => process.stderr.write(s),
+    isTTY: Boolean(process.stdout.isTTY),
+    env: process.env,
+  },
+): Promise<number> {
+  const env = io.env ?? {};
+  const cmd = argv[0];
+
+  if (!cmd || cmd === "-h" || cmd === "--help") {
+    io.stdout(USAGE);
+    return 0;
+  }
+
+  if (cmd !== "verify") {
+    io.stderr(`Unknown command: ${cmd}\n\n${USAGE}`);
+    return 2;
+  }
+
+  let parsed: ParsedVerifyArgs;
+  try {
+    parsed = parseVerifyArgs(argv.slice(1));
+  } catch (err) {
+    io.stderr(`Error: ${err instanceof Error ? err.message : String(err)}\n\n${USAGE}`);
+    return 2;
+  }
+
+  if (parsed.help) {
+    io.stdout(USAGE);
+    return 0;
+  }
+
+  const attestationPolicy: AttestationPolicy = {};
+  if (parsed.expectedMrtd !== undefined) attestationPolicy.expectedMrtd = parsed.expectedMrtd;
+  if (parsed.expectedRtmr3 !== undefined) attestationPolicy.expectedRtmr3 = parsed.expectedRtmr3;
+
+  const verifyOptions: VerifyMalibuProofOptions = {
+    baseURL: parsed.baseURL ?? env.MALIBU_BASE_URL ?? DEFAULT_MALIBU_ORIGIN,
+    attestationPolicy,
+    expectedComposeHash: parsed.expectedComposeHash,
+    expectedMrConfigId: parsed.expectedMrConfigId,
+    timeoutMs: parsed.timeoutMs,
+    apiKey: parsed.noAccount ? undefined : env.MALIBU_API_KEY,
+    fetch: io.fetch,
+    nowMs: io.nowMs,
+  };
+
+  try {
+    const report = await verifyMalibuProof(verifyOptions);
+    if (parsed.json) {
+      io.stdout(JSON.stringify(report, null, 2) + "\n");
+    } else {
+      const color = !parsed.noColor && !env.NO_COLOR && Boolean(io.isTTY);
+      io.stdout(renderProofCard(report, { color }) + "\n");
+    }
+    return report.valid ? 0 : 1;
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    if (parsed.json) {
+      io.stdout(JSON.stringify({ valid: false, reasons: [message] }, null, 2) + "\n");
+    } else {
+      io.stderr(`Verification failed: ${message}\n`);
+    }
+    return 1;
+  }
+}

@@ -71,6 +71,42 @@ const openai = await createOpenAI({ apiKey: process.env.MALIBU_API_KEY });
 const anthropic = await createAnthropic({ apiKey: process.env.MALIBU_API_KEY });
 ```
 
+## Terminal Proof Card (`malibu verify`)
+
+Run a live cryptographic verification card directly from your terminal (works standalone via `npx` or installed globally/locally):
+
+```bash
+npx @malibu-ai/sdk verify
+# or, if @malibu-ai/sdk is installed:
+malibu verify
+
+# Machine-readable JSON output (exits 0 if valid, 1 if failed):
+malibu verify --json
+
+# Pin a reviewed compose_hash or RTMR3 release:
+malibu verify --expected-compose-hash <64-hex> --expected-rtmr3 <96-hex>
+
+# Include read-only balance + latest ZDR-safe request summary (key read from env only):
+MALIBU_API_KEY="mlbu_..." malibu verify
+```
+
+What `malibu verify` checks locally:
+- Intel TDX DCAP ECDSA-P256 quote signature, `TD_QE` identity, PCK certificate chain to the pinned Intel SGX Root CA, non-debug/non-migratable TD policy, `report_data` binding to `SHA256(ohttp-keys)`, and `ram_only_key: true`.
+- Full SHA-384 `event_log` replay into all four quote registers (`RTMR0`–`RTMR3`) and cryptographic verification of the dstack v3 `compose-hash` event digest (`SHA384(uint32LE(event_type) || ":" || event || ":" || payload)`).
+- Optional balance + latest ZDR-safe activity metadata when `MALIBU_API_KEY` is set (only queried after TEE verification passes; the key is never printed).
+
+Programmatic API (also reusable by plugins such as `@malibu-ai/pi-provider`'s `/malibu-proof`):
+
+```ts
+import { verifyMalibuProof, renderProofCard } from "@malibu-ai/sdk";
+
+const report = await verifyMalibuProof({
+  apiKey: process.env.MALIBU_API_KEY,
+});
+console.log(renderProofCard(report, { color: process.stdout.isTTY }));
+if (!report.valid) process.exit(1);
+```
+
 ## Intel TDX DCAP Attestation & Pinning
 
 By default (`verifyAttestation: true`), the SDK fetches `/.well-known/hpke-keys` and `/v1/ehbp/attestation`, verifies the full Intel DCAP ECDSA-P256 quote signature, Intel TD Quoting Enclave (`TD_QE`) identity, PCK certificate chain to the pinned Intel SGX Root CA, TD policy (non-debug, non-migratable, Intel-signed TDX module), and constant-time `report_data` binding to `SHA256(ohttp-keys)`.

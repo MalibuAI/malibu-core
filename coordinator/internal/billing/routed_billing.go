@@ -131,6 +131,7 @@ type RoutedHold struct {
 	MaxPromptTokens             int64  `json:"max_prompt_tokens"`
 	MaxOutputTokens             int64  `json:"max_output_tokens"`
 	BoundCredits                int64  `json:"bound_credits"`
+	PromoBoundCredits           int64  `json:"promo_bound_credits,omitempty"`
 	PromptRatePerMtok           int64  `json:"prompt_rate_per_mtok"`
 	PromptCacheHitRatePerMtok   int64  `json:"prompt_cache_hit_rate_per_mtok"`
 	CompletionRateMtok          int64  `json:"completion_rate_per_mtok"`
@@ -148,48 +149,49 @@ type RoutedHold struct {
 }
 
 type RoutedCloseInput struct {
-	HoldID             string
-	PromptTokens       int64
-	CachedPromptTokens int64
-	CompletionTokens   int64
-	VideoInput         *VideoInputUsage
-	UseBound           bool
-	SettleReason       string
-	SupplierOfferID    string
-	SellerEarnedUSD    float64
-	Now                time.Time
+	HoldID              string
+	PromptTokens        int64
+	CachedPromptTokens  int64
+	CompletionTokens    int64
+	VideoInput          *VideoInputUsage
+	UseBound            bool
+	SettleReason        string
+	SupplierOfferID     string
+	SellerEarnedCredits int64
+	Now                 time.Time
 }
 
 type RoutedCharge struct {
-	ChargeID                  int64   `json:"charge_id"`
-	HoldID                    string  `json:"hold_id"`
-	RequestID                 string  `json:"request_id"`
-	AccountID                 string  `json:"account_id"`
-	Model                     string  `json:"model"`
-	NormalizedModel           string  `json:"normalized_model"`
-	Funding                   string  `json:"funding"`
-	Day                       string  `json:"day"`
-	PromptTokens              int64   `json:"prompt_tokens"`
-	CompletionTokens          int64   `json:"completion_tokens"`
-	CachedPromptTokens        int64   `json:"cached_prompt_tokens"`
-	PromptRatePerMtok         int64   `json:"prompt_rate_per_mtok"`
-	PromptCacheHitRatePerMtok int64   `json:"prompt_cache_hit_rate_per_mtok"`
-	CompletionRateMtok        int64   `json:"completion_rate_per_mtok"`
-	GlobalMultiplierPPM       int64   `json:"global_multiplier_ppm"`
-	WholesaleApplied          bool    `json:"wholesale_applied,omitempty"`
-	VideoPricingMode          string  `json:"video_pricing_mode,omitempty"`
-	VideoBilledUnits          int64   `json:"video_billed_units,omitempty"`
-	VideoUnitRate             int64   `json:"video_unit_rate,omitempty"`
-	VideoCredits              int64   `json:"video_credits,omitempty"`
-	VideoVisualTokensDeducted int64   `json:"video_visual_tokens_deducted,omitempty"`
-	ProviderShareBps          int64   `json:"provider_share_bps"`
-	GrossCredits              int64   `json:"gross_credits"`
-	ProviderCredits           int64   `json:"provider_credits"`
-	OperatorCredits           int64   `json:"operator_credits"`
-	SupplierOfferID           string  `json:"supplier_offer_id,omitempty"`
-	SellerEarnedUSD           float64 `json:"seller_earned_usd,omitempty"`
-	SettleReason              string  `json:"settle_reason"`
-	ChargedAt                 string  `json:"charged_at"`
+	ChargeID                  int64  `json:"charge_id"`
+	HoldID                    string `json:"hold_id"`
+	RequestID                 string `json:"request_id"`
+	AccountID                 string `json:"account_id"`
+	Model                     string `json:"model"`
+	NormalizedModel           string `json:"normalized_model"`
+	Funding                   string `json:"funding"`
+	Day                       string `json:"day"`
+	PromptTokens              int64  `json:"prompt_tokens"`
+	CompletionTokens          int64  `json:"completion_tokens"`
+	CachedPromptTokens        int64  `json:"cached_prompt_tokens"`
+	PromptRatePerMtok         int64  `json:"prompt_rate_per_mtok"`
+	PromptCacheHitRatePerMtok int64  `json:"prompt_cache_hit_rate_per_mtok"`
+	CompletionRateMtok        int64  `json:"completion_rate_per_mtok"`
+	GlobalMultiplierPPM       int64  `json:"global_multiplier_ppm"`
+	WholesaleApplied          bool   `json:"wholesale_applied,omitempty"`
+	VideoPricingMode          string `json:"video_pricing_mode,omitempty"`
+	VideoBilledUnits          int64  `json:"video_billed_units,omitempty"`
+	VideoUnitRate             int64  `json:"video_unit_rate,omitempty"`
+	VideoCredits              int64  `json:"video_credits,omitempty"`
+	VideoVisualTokensDeducted int64  `json:"video_visual_tokens_deducted,omitempty"`
+	ProviderShareBps          int64  `json:"provider_share_bps"`
+	GrossCredits              int64  `json:"gross_credits"`
+	USDCChargeCredits         int64  `json:"usdc_charge_credits,omitempty"`
+	ProviderCredits           int64  `json:"provider_credits"`
+	OperatorCredits           int64  `json:"operator_credits"`
+	SupplierOfferID           string `json:"supplier_offer_id,omitempty"`
+	SellerEarnedCredits       int64  `json:"seller_earned_credits,omitempty"`
+	SettleReason              string `json:"settle_reason"`
+	ChargedAt                 string `json:"charged_at"`
 }
 
 func (s *Store) ensureRoutedBillingTables(ctx context.Context) error {
@@ -247,7 +249,8 @@ func (s *Store) ensureRoutedBillingTables(ctx context.Context) error {
 			return fmt.Errorf("routed billing: migrate %s.%s: %w", item.table, item.column, err)
 		}
 	}
-	// Lightweight audit attribution table linking routed charges to supplier_offer_id.
+	// Lightweight audit attribution table linking routed charges to supplier_offer_id
+	// using integer micro-USD credits matching routed_billing_charges.gross_credits.
 	// The authoritative seller earnings ledger lives in gateway/internal/sellermarket.
 	if _, err := s.db.ExecContext(ctx, `
 CREATE TABLE IF NOT EXISTS routed_charge_suppliers (
@@ -255,12 +258,30 @@ CREATE TABLE IF NOT EXISTS routed_charge_suppliers (
 	hold_id TEXT NOT NULL UNIQUE,
 	request_id TEXT NOT NULL UNIQUE,
 	supplier_offer_id TEXT NOT NULL,
-	seller_earned_usd REAL NOT NULL DEFAULT 0,
+	seller_earned_credits INTEGER NOT NULL DEFAULT 0 CHECK(seller_earned_credits >= 0),
+	usdc_charge_credits INTEGER NOT NULL DEFAULT 0 CHECK(usdc_charge_credits >= 0),
 	created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_routed_charge_suppliers_offer ON routed_charge_suppliers(supplier_offer_id, created_at DESC);
 `); err != nil {
 		return fmt.Errorf("routed billing: ensure routed_charge_suppliers: %w", err)
+	}
+	for _, item := range []struct {
+		column string
+		sql    string
+	}{
+		{"seller_earned_credits", `ALTER TABLE routed_charge_suppliers ADD COLUMN seller_earned_credits INTEGER NOT NULL DEFAULT 0`},
+		{"usdc_charge_credits", `ALTER TABLE routed_charge_suppliers ADD COLUMN usdc_charge_credits INTEGER NOT NULL DEFAULT 0`},
+	} {
+		exists, err := s.columnExists(ctx, "routed_charge_suppliers", item.column)
+		if err != nil {
+			return fmt.Errorf("routed billing: check routed_charge_suppliers.%s: %w", item.column, err)
+		}
+		if !exists {
+			if _, err := s.db.ExecContext(ctx, item.sql); err != nil {
+				return fmt.Errorf("routed billing: migrate routed_charge_suppliers.%s: %w", item.column, err)
+			}
+		}
 	}
 	return nil
 }
@@ -568,6 +589,7 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 			}
 		}
 
+		var promoBound int64
 		switch chosenFunding {
 		case RoutedFundingPrepaid:
 			prepaidKnown, err := prepaidKnownTx(ctx, conn, in.AccountID)
@@ -588,7 +610,7 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 			if err != nil {
 				return err
 			}
-			promoBound := min(effectiveBound, bal.PromoAvailable())
+			promoBound = min(effectiveBound, bal.PromoAvailable())
 			if err := upsertPromoHoldTx(ctx, conn, in.AccountID, in.RequestID, "routed", promoBound, false, in.Now); err != nil {
 				return err
 			}
@@ -647,6 +669,7 @@ INSERT INTO routed_holds (
 			MaxPromptTokens:             in.MaxPromptTokens,
 			MaxOutputTokens:             in.MaxOutputTokens,
 			BoundCredits:                effectiveBound,
+			PromoBoundCredits:           promoBound,
 			PromptRatePerMtok:           effectivePromptRate,
 			PromptCacheHitRatePerMtok:   effectiveCacheRate,
 			CompletionRateMtok:          effectiveCompletionRate,
@@ -827,21 +850,13 @@ INSERT INTO routed_billing_charges (
 			return fmt.Errorf("routed billing: close hold: %w", err)
 		}
 		supplierOfferID := strings.TrimSpace(in.SupplierOfferID)
-		sellerEarnedUSD := in.SellerEarnedUSD
-		if sellerEarnedUSD < 0 {
-			sellerEarnedUSD = 0
+		sellerEarnedCredits := in.SellerEarnedCredits
+		if sellerEarnedCredits < 0 {
+			sellerEarnedCredits = 0
 		}
-		if supplierOfferID != "" {
-			if _, err := conn.ExecContext(ctx, `
-INSERT OR IGNORE INTO routed_charge_suppliers (
-	charge_id, hold_id, request_id, supplier_offer_id, seller_earned_usd, created_at
-) VALUES (?, ?, ?, ?, ?, ?)`,
-				chargeID, hold.HoldID, hold.RequestID, supplierOfferID, sellerEarnedUSD, chargedAt); err != nil {
-				return fmt.Errorf("routed billing: insert charge supplier attribution: %w", err)
-			}
-		}
+		var usdcCharge int64
 		if hold.Funding == RoutedFundingPrepaid {
-			_, usdcCharge, err := settlePromoHoldTx(ctx, conn, hold.AccountID, hold.RequestID, "routed", grossCredits, in.Now)
+			_, usdcCharge, err = settlePromoHoldTx(ctx, conn, hold.AccountID, hold.RequestID, "routed", grossCredits, in.Now)
 			if err != nil {
 				return err
 			}
@@ -850,11 +865,29 @@ INSERT OR IGNORE INTO routed_charge_suppliers (
 				return err
 			}
 			alertEnqueued = alertEnqueued || enqueued
-			if usdcCharge > 0 && !hold.WholesaleApplied {
+			// Never pay affiliate commission on top of seller-served payouts so total
+			// treasury outflow stays bounded below 100% of collected USDC.
+			if usdcCharge > 0 && !hold.WholesaleApplied && supplierOfferID == "" {
 				refID := fmt.Sprintf("routed:%d:%s", chargeID, hold.RequestID)
 				if err := s.accrueAffiliateCommissionTx(ctx, conn, hold.AccountID, "routed", refID, hold.Model, hold.NormalizedModel, usdcCharge, grossCredits, 0, in.Now); err != nil {
 					return err
 				}
+			}
+		}
+		// Authoritative payout invariant: seller payout only from settled USDC
+		// charges (never promo credits or allowance) and never above buyer USDC paid.
+		if hold.Funding != RoutedFundingPrepaid || usdcCharge <= 0 {
+			sellerEarnedCredits = 0
+		} else if sellerEarnedCredits > usdcCharge {
+			sellerEarnedCredits = usdcCharge
+		}
+		if supplierOfferID != "" {
+			if _, err := conn.ExecContext(ctx, `
+INSERT OR IGNORE INTO routed_charge_suppliers (
+	charge_id, hold_id, request_id, supplier_offer_id, seller_earned_credits, usdc_charge_credits, created_at
+) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+				chargeID, hold.HoldID, hold.RequestID, supplierOfferID, sellerEarnedCredits, usdcCharge, chargedAt); err != nil {
+				return fmt.Errorf("routed billing: insert charge supplier attribution: %w", err)
 			}
 		}
 		out = RoutedCharge{
@@ -881,10 +914,11 @@ INSERT OR IGNORE INTO routed_charge_suppliers (
 			VideoVisualTokensDeducted: visualDeducted,
 			ProviderShareBps:          0,
 			GrossCredits:              grossCredits,
+			USDCChargeCredits:         usdcCharge,
 			ProviderCredits:           0,
 			OperatorCredits:           grossCredits,
 			SupplierOfferID:           supplierOfferID,
-			SellerEarnedUSD:           sellerEarnedUSD,
+			SellerEarnedCredits:       sellerEarnedCredits,
 			SettleReason:              in.SettleReason,
 			ChargedAt:                 chargedAt,
 		}
@@ -1042,32 +1076,35 @@ SELECT hold_id, account_id, request_id, model, normalized_model, funding, day,
 }
 
 func scanRoutedChargeByHoldID(ctx context.Context, q allowanceDB, holdID string) (RoutedCharge, bool, error) {
-	return scanRoutedChargeWhere(ctx, q, `hold_id = ?`, holdID)
+	return scanRoutedChargeWhere(ctx, q, `c.hold_id = ?`, holdID)
 }
 
 func scanRoutedChargeByRequestID(ctx context.Context, q allowanceDB, requestID string) (RoutedCharge, bool, error) {
-	return scanRoutedChargeWhere(ctx, q, `request_id = ?`, requestID)
+	return scanRoutedChargeWhere(ctx, q, `c.request_id = ?`, requestID)
 }
 
 func scanRoutedChargeWhere(ctx context.Context, q allowanceDB, clause, arg string) (RoutedCharge, bool, error) {
 	var c RoutedCharge
 	var wholesaleAppliedInt int
 	err := q.QueryRowContext(ctx, `
-SELECT charge_id, hold_id, request_id, account_id, model, normalized_model, funding, day,
-       prompt_tokens, completion_tokens, cached_prompt_tokens,
-       prompt_rate_per_mtok, prompt_cache_hit_rate_per_mtok, completion_rate_per_mtok, global_multiplier_ppm,
-       wholesale_applied,
-       video_pricing_mode, video_billed_units, video_unit_rate, video_credits, video_visual_tokens_deducted,
-       provider_share_bps, gross_credits, provider_credits, operator_credits,
-       settle_reason, charged_at
-  FROM routed_billing_charges
+SELECT c.charge_id, c.hold_id, c.request_id, c.account_id, c.model, c.normalized_model, c.funding, c.day,
+       c.prompt_tokens, c.completion_tokens, c.cached_prompt_tokens,
+       c.prompt_rate_per_mtok, c.prompt_cache_hit_rate_per_mtok, c.completion_rate_per_mtok, c.global_multiplier_ppm,
+       c.wholesale_applied,
+       c.video_pricing_mode, c.video_billed_units, c.video_unit_rate, c.video_credits, c.video_visual_tokens_deducted,
+       c.provider_share_bps, c.gross_credits, COALESCE(s.usdc_charge_credits, 0), c.provider_credits, c.operator_credits,
+       COALESCE(s.supplier_offer_id, ''), COALESCE(s.seller_earned_credits, 0),
+       c.settle_reason, c.charged_at
+  FROM routed_billing_charges c
+  LEFT JOIN routed_charge_suppliers s ON s.charge_id = c.charge_id
  WHERE `+clause, arg).Scan(
 		&c.ChargeID, &c.HoldID, &c.RequestID, &c.AccountID, &c.Model, &c.NormalizedModel, &c.Funding, &c.Day,
 		&c.PromptTokens, &c.CompletionTokens, &c.CachedPromptTokens,
 		&c.PromptRatePerMtok, &c.PromptCacheHitRatePerMtok, &c.CompletionRateMtok, &c.GlobalMultiplierPPM,
 		&wholesaleAppliedInt,
 		&c.VideoPricingMode, &c.VideoBilledUnits, &c.VideoUnitRate, &c.VideoCredits, &c.VideoVisualTokensDeducted,
-		&c.ProviderShareBps, &c.GrossCredits, &c.ProviderCredits, &c.OperatorCredits,
+		&c.ProviderShareBps, &c.GrossCredits, &c.USDCChargeCredits, &c.ProviderCredits, &c.OperatorCredits,
+		&c.SupplierOfferID, &c.SellerEarnedCredits,
 		&c.SettleReason, &c.ChargedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {

@@ -74,6 +74,7 @@ type admitResponse struct {
 	Funding                     string `json:"funding"`
 	Day                         string `json:"day"`
 	BoundCredits                int64  `json:"bound_credits"`
+	PromoBoundCredits           int64  `json:"promo_bound_credits,omitempty"`
 	PromptRatePerMtok           int64  `json:"prompt_rate_per_mtok"`
 	PromptCacheHitRatePerMtok   int64  `json:"prompt_cache_hit_rate_per_mtok"`
 	CompletionRateMtok          int64  `json:"completion_rate_per_mtok"`
@@ -88,35 +89,36 @@ type admitResponse struct {
 }
 
 type closeRequest struct {
-	HoldID             string                   `json:"hold_id"`
-	PromptTokens       int64                    `json:"prompt_tokens"`
-	CachedPromptTokens int64                    `json:"cached_prompt_tokens"`
-	CompletionTokens   int64                    `json:"completion_tokens"`
-	VideoInput         *billing.VideoInputUsage `json:"video_input,omitempty"`
-	UseBound           bool                     `json:"use_bound"`
-	SettleReason       string                   `json:"settle_reason"`
-	SupplierOfferID    string                   `json:"supplier_offer_id,omitempty"`
-	SellerEarnedUSD    float64                  `json:"seller_earned_usd,omitempty"`
+	HoldID              string                   `json:"hold_id"`
+	PromptTokens        int64                    `json:"prompt_tokens"`
+	CachedPromptTokens  int64                    `json:"cached_prompt_tokens"`
+	CompletionTokens    int64                    `json:"completion_tokens"`
+	VideoInput          *billing.VideoInputUsage `json:"video_input,omitempty"`
+	UseBound            bool                     `json:"use_bound"`
+	SettleReason        string                   `json:"settle_reason"`
+	SupplierOfferID     string                   `json:"supplier_offer_id,omitempty"`
+	SellerEarnedCredits int64                    `json:"seller_earned_credits,omitempty"`
 }
 
 type closeResponse struct {
-	ChargeID                  int64   `json:"charge_id"`
-	HoldID                    string  `json:"hold_id"`
-	RequestID                 string  `json:"request_id"`
-	Funding                   string  `json:"funding"`
-	PromptTokens              int64   `json:"prompt_tokens"`
-	CachedPromptTokens        int64   `json:"cached_prompt_tokens"`
-	CompletionTokens          int64   `json:"completion_tokens"`
-	VideoPricingMode          string  `json:"video_pricing_mode,omitempty"`
-	VideoBilledUnits          int64   `json:"video_billed_units,omitempty"`
-	VideoCredits              int64   `json:"video_credits,omitempty"`
-	VideoVisualTokensDeducted int64   `json:"video_visual_tokens_deducted,omitempty"`
-	GrossCredits              int64   `json:"gross_credits"`
-	ProviderCredits           int64   `json:"provider_credits"`
-	OperatorCredits           int64   `json:"operator_credits"`
-	SupplierOfferID           string  `json:"supplier_offer_id,omitempty"`
-	SellerEarnedUSD           float64 `json:"seller_earned_usd,omitempty"`
-	SettleReason              string  `json:"settle_reason"`
+	ChargeID                  int64  `json:"charge_id"`
+	HoldID                    string `json:"hold_id"`
+	RequestID                 string `json:"request_id"`
+	Funding                   string `json:"funding"`
+	PromptTokens              int64  `json:"prompt_tokens"`
+	CachedPromptTokens        int64  `json:"cached_prompt_tokens"`
+	CompletionTokens          int64  `json:"completion_tokens"`
+	VideoPricingMode          string `json:"video_pricing_mode,omitempty"`
+	VideoBilledUnits          int64  `json:"video_billed_units,omitempty"`
+	VideoCredits              int64  `json:"video_credits,omitempty"`
+	VideoVisualTokensDeducted int64  `json:"video_visual_tokens_deducted,omitempty"`
+	GrossCredits              int64  `json:"gross_credits"`
+	USDCChargeCredits         int64  `json:"usdc_charge_credits,omitempty"`
+	ProviderCredits           int64  `json:"provider_credits"`
+	OperatorCredits           int64  `json:"operator_credits"`
+	SupplierOfferID           string `json:"supplier_offer_id,omitempty"`
+	SellerEarnedCredits       int64  `json:"seller_earned_credits,omitempty"`
+	SettleReason              string `json:"settle_reason"`
 }
 
 func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -241,6 +243,7 @@ func (s *Service) handleAdmit(w http.ResponseWriter, r *http.Request) {
 		Funding:                     hold.Funding,
 		Day:                         hold.Day,
 		BoundCredits:                hold.BoundCredits,
+		PromoBoundCredits:           hold.PromoBoundCredits,
 		PromptRatePerMtok:           hold.PromptRatePerMtok,
 		PromptCacheHitRatePerMtok:   hold.PromptCacheHitRatePerMtok,
 		CompletionRateMtok:          hold.CompletionRateMtok,
@@ -262,16 +265,16 @@ func (s *Service) handleClose(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	charge, err := s.store.CloseRoutedHold(r.Context(), billing.RoutedCloseInput{
-		HoldID:             req.HoldID,
-		PromptTokens:       req.PromptTokens,
-		CachedPromptTokens: req.CachedPromptTokens,
-		CompletionTokens:   req.CompletionTokens,
-		VideoInput:         req.VideoInput,
-		UseBound:           req.UseBound,
-		SettleReason:       req.SettleReason,
-		SupplierOfferID:    req.SupplierOfferID,
-		SellerEarnedUSD:    req.SellerEarnedUSD,
-		Now:                s.now(),
+		HoldID:              req.HoldID,
+		PromptTokens:        req.PromptTokens,
+		CachedPromptTokens:  req.CachedPromptTokens,
+		CompletionTokens:    req.CompletionTokens,
+		VideoInput:          req.VideoInput,
+		UseBound:            req.UseBound,
+		SettleReason:        req.SettleReason,
+		SupplierOfferID:     req.SupplierOfferID,
+		SellerEarnedCredits: req.SellerEarnedCredits,
+		Now:                 s.now(),
 	})
 	if err != nil {
 		switch {
@@ -300,10 +303,11 @@ func (s *Service) handleClose(w http.ResponseWriter, r *http.Request) {
 		VideoCredits:              charge.VideoCredits,
 		VideoVisualTokensDeducted: charge.VideoVisualTokensDeducted,
 		GrossCredits:              charge.GrossCredits,
+		USDCChargeCredits:         charge.USDCChargeCredits,
 		ProviderCredits:           charge.ProviderCredits,
 		OperatorCredits:           charge.OperatorCredits,
 		SupplierOfferID:           charge.SupplierOfferID,
-		SellerEarnedUSD:           charge.SellerEarnedUSD,
+		SellerEarnedCredits:       charge.SellerEarnedCredits,
 		SettleReason:              charge.SettleReason,
 	})
 }

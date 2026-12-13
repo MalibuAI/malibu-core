@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"time"
 
+	"github.com/augstar/macprovider-gateway/internal/sellermarket"
 	"github.com/augstar/macprovider-gateway/internal/settlement/journal"
 	"github.com/augstar/macprovider-gateway/internal/storage"
 )
@@ -494,13 +496,15 @@ func (s *Server) redriveRoutedCloseEffect(ctx context.Context, j SettlementJourn
 		}
 	}
 	return s.redriveRoutedCloseWithRequest(ctx, j, rec, routedBillingCloseRequest{
-		HoldID:             rec.RoutedHoldID,
-		PromptTokens:       rec.PromptTokens,
-		CachedPromptTokens: routedRedriveCachedTokens(rec.RoutedCachedPromptTokens, rec.RoutedPromptCacheHitRatePerMtok),
-		CompletionTokens:   rec.CompletionTokens,
-		VideoInput:         videoInput,
-		UseBound:           rec.RoutedUseBound,
-		SettleReason:       reason,
+		HoldID:              rec.RoutedHoldID,
+		PromptTokens:        rec.PromptTokens,
+		CachedPromptTokens:  routedRedriveCachedTokens(rec.RoutedCachedPromptTokens, rec.RoutedPromptCacheHitRatePerMtok),
+		CompletionTokens:    rec.CompletionTokens,
+		VideoInput:          videoInput,
+		UseBound:            rec.RoutedUseBound,
+		SettleReason:        reason,
+		SupplierOfferID:     rec.RoutedSupplierOfferID,
+		SellerEarnedCredits: rec.RoutedSellerEarnedCredits,
 	}, true)
 }
 
@@ -519,7 +523,7 @@ func (s *Server) redriveRoutedCloseWithRequest(ctx context.Context, j Settlement
 			}, journal.SealSettled)
 		}
 	}
-	cErr := s.closeRoutedBilling(ctx, req)
+	closeResp, cErr := s.closeRoutedBillingWithResponse(ctx, req)
 	if cErr != nil {
 		if cErr.Status == 404 || cErr.Status == 409 {
 			sealBoth()
@@ -542,6 +546,33 @@ func (s *Server) redriveRoutedCloseWithRequest(ctx context.Context, j Settlement
 			return journal.RecoveredRetry, nil
 		}
 		return "", cErr
+	}
+	if rec.RoutedSupplierOfferID != "" && closeResp.USDCChargeCredits > 0 && rec.RoutedSellerFactorPPM > 0 && s.routerBackend != nil {
+		if _, _, accrual := s.routerBackend.sellerMarketplace(); accrual != nil {
+			maxAllowed := int64(math.Floor(float64(closeResp.USDCChargeCredits) * float64(rec.RoutedSellerFactorPPM) / 1_000_000.0))
+			settledCredits := rec.RoutedSellerEarnedCredits
+			if maxAllowed < settledCredits {
+				settledCredits = maxAllowed
+			}
+			if closeResp.USDCChargeCredits < settledCredits {
+				settledCredits = closeResp.USDCChargeCredits
+			}
+			if settledCredits > 0 {
+				accrual.Enqueue(sellermarket.AccrualInput{
+					OfferID:            rec.RoutedSupplierOfferID,
+					SellerAccountID:    rec.RoutedSellerAccountID,
+					RequestID:          rec.RequestID,
+					Model:              rec.RoutedModel,
+					PromptTokens:       closeResp.PromptTokens,
+					CachedPromptTokens: closeResp.CachedPromptTokens,
+					CompletionTokens:   closeResp.CompletionTokens,
+					LatencyMS:          rec.RoutedSellerLatencyMS,
+					SellerEarnedUSD:    float64(settledCredits) / 1_000_000.0,
+					PayoutAddress:      rec.RoutedSellerPayoutAddress,
+					CreatedAt:          s.now().UTC(),
+				})
+			}
+		}
 	}
 	sealBoth()
 	s.journalAttempts.clear(key)

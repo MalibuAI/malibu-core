@@ -441,7 +441,7 @@ func TestDynamicCatalogProviderMappingAndProtocolGuard(t *testing.T) {
 func seedSellerTestOffer(t *testing.T, st *Store, v *Vault, offerID, accountID, keySuffix string) {
 	t.Helper()
 	rawKey := "sk-queue-" + keySuffix
-	ct, err := v.Encrypt(rawKey, "openai")
+	ct, err := v.Encrypt(rawKey, OfferAAD(accountID, offerID, "openai", "https://api.openai.com/v1"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -593,29 +593,54 @@ func TestPayoutMinCapsAndConcurrency(t *testing.T) {
 		t.Fatalf("expected ErrMinPayoutNotMet, got %v", err)
 	}
 
-	// Above MaxPayoutPerTxUSD ($5.00) -> ErrPayoutCapExceeded.
+	// Partial batching above MaxPayoutPerTxUSD ($5.00): two separate $3.00 rows batch sequentially without deadlocking!
+	seedSellerTestOffer(t, st, v, "off_part", "acct_part", "2223")
 	_, _ = st.RecordEarning(ctx, EarningRecord{
-		OfferID: "off_cap", SellerAccountID: "acct_cap", RequestID: "req_big",
-		Model: "openai/gpt-5.4", SellerEarnedUSD: 5.50, PayoutAddress: addr, CreatedAt: now,
+		OfferID: "off_part", SellerAccountID: "acct_part", RequestID: "req_p1",
+		Model: "openai/gpt-5.4", SellerEarnedUSD: 3.00, PayoutAddress: addr, CreatedAt: now,
 	})
-	if _, err := WithdrawPayout(ctx, st, "acct_cap", addr, "sponsored", cfg, now); !errors.Is(err, ErrPayoutCapExceeded) {
-		t.Fatalf("expected ErrPayoutCapExceeded for per-tx limit, got %v", err)
+	_, _ = st.RecordEarning(ctx, EarningRecord{
+		OfferID: "off_part", SellerAccountID: "acct_part", RequestID: "req_p2",
+		Model: "openai/gpt-5.4", SellerEarnedUSD: 3.00, PayoutAddress: addr, CreatedAt: now.Add(time.Second),
+	})
+	partialPayout, err := WithdrawPayout(ctx, st, "acct_part", addr, "sponsored", cfg, now)
+	if err != nil || partialPayout.AmountUSDC != 3.00 {
+		t.Fatalf("expected partial batch of $3.00 within $5 cap, got %+v err=%v", partialPayout, err)
+	}
+	partialPayout2, err := WithdrawPayout(ctx, st, "acct_part", addr, "sponsored", PayoutSignerConfig{
+		OperatorQueueEnabled: true,
+		MaxPayoutPerTxUSD:    5.00,
+		MaxPayoutPerDayUSD:   10.00,
+	}, now.Add(2*time.Second))
+	if err != nil || partialPayout2.AmountUSDC != 3.00 {
+		t.Fatalf("expected second partial batch of $3.00, got %+v err=%v", partialPayout2, err)
 	}
 
-	// Daily rolling 24h cap ($6.00) test on a clean account.
-	seedSellerTestOffer(t, st, v, "off_day", "acct_day", "3333")
+	// Oversized single row (> $5.00) still enforces ErrPayoutCapExceeded.
+	seedSellerTestOffer(t, st, v, "off_bigrow", "acct_bigrow", "2224")
 	_, _ = st.RecordEarning(ctx, EarningRecord{
+		OfferID: "off_bigrow", SellerAccountID: "acct_bigrow", RequestID: "req_big_single",
+		Model: "openai/gpt-5.4", SellerEarnedUSD: 5.50, PayoutAddress: addr, CreatedAt: now,
+	})
+	if _, err := WithdrawPayout(ctx, st, "acct_bigrow", addr, "sponsored", cfg, now); !errors.Is(err, ErrPayoutCapExceeded) {
+		t.Fatalf("expected ErrPayoutCapExceeded for single row above per-tx limit, got %v", err)
+	}
+
+	// Daily rolling 24h cap ($6.00) test on a clean store & account.
+	stDay := testStore(t)
+	seedSellerTestOffer(t, stDay, v, "off_day", "acct_day", "3333")
+	_, _ = stDay.RecordEarning(ctx, EarningRecord{
 		OfferID: "off_day", SellerAccountID: "acct_day", RequestID: "req_d1",
 		Model: "openai/gpt-5.4", SellerEarnedUSD: 4.00, PayoutAddress: addr, CreatedAt: now,
 	})
-	if _, err := WithdrawPayout(ctx, st, "acct_day", addr, "sponsored", cfg, now); err != nil {
+	if _, err := WithdrawPayout(ctx, stDay, "acct_day", addr, "sponsored", cfg, now); err != nil {
 		t.Fatalf("first withdraw within day cap failed: %v", err)
 	}
-	_, _ = st.RecordEarning(ctx, EarningRecord{
+	_, _ = stDay.RecordEarning(ctx, EarningRecord{
 		OfferID: "off_day", SellerAccountID: "acct_day", RequestID: "req_d2",
 		Model: "openai/gpt-5.4", SellerEarnedUSD: 2.50, PayoutAddress: addr, CreatedAt: now.Add(time.Minute),
 	})
-	if _, err := WithdrawPayout(ctx, st, "acct_day", addr, "sponsored", cfg, now.Add(time.Minute)); !errors.Is(err, ErrPayoutCapExceeded) {
+	if _, err := WithdrawPayout(ctx, stDay, "acct_day", addr, "sponsored", cfg, now.Add(time.Minute)); !errors.Is(err, ErrPayoutCapExceeded) {
 		t.Fatalf("expected ErrPayoutCapExceeded for daily rolling limit, got %v", err)
 	}
 
@@ -662,12 +687,155 @@ func TestResolvePublicDialIPsBlocksPrivateTargets(t *testing.T) {
 		"169.254.169.254:443",
 		"10.0.0.1:443",
 		"100.64.0.1:443",
+		"0.1.2.3:443",
+		"198.18.0.1:443",
+		"240.0.0.1:443",
 		"[::1]:443",
+		"[64:ff9b::169.254.169.254]:443",
 	} {
 		if _, _, err := ResolvePublicDialIPs(ctx, addr); err == nil {
 			t.Fatalf("expected ResolvePublicDialIPs to reject private address %s", addr)
 		} else if _, err := netip.ParseAddrPort(addr); err != nil {
 			t.Fatalf("invalid test addr %s: %v", addr, err)
 		}
+	}
+}
+
+func TestAuditHardeningInvariants(t *testing.T) {
+	ctx := context.Background()
+	st := testStore(t)
+	v := testVault(t)
+
+	// 1. Canonical OfferAAD rejects cross-offer/cross-account tampering.
+	aad1 := OfferAAD("acct_1", "off_1", "openai", "https://api.openai.com/v1")
+	aad2 := OfferAAD("acct_2", "off_1", "openai", "https://api.openai.com/v1")
+	ct, err := v.Encrypt("sk-aad-secret-1234", aad1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.Decrypt(ct, aad2); !errors.Is(err, ErrVaultDecrypt) {
+		t.Fatalf("expected ErrVaultDecrypt on cross-account AAD transplant, got %v", err)
+	}
+
+	// 2. BuildCatalogProviders preserves curated provider-specific UpstreamModelIDs (never clobbered by primary hint).
+	cat := BuildCatalogProviders([]CatalogModelHint{
+		{ModelID: "anthropic/claude-sonnet-4.6", UpstreamID: "accounts/fireworks/models/claude-override"},
+		{ModelID: "deepseek/deepseek-v3.2", UpstreamID: "accounts/fireworks/models/deepseek-v3p2"},
+	})
+	byID := make(map[string]ProviderSpec, len(cat))
+	for _, p := range cat {
+		byID[p.ID] = p
+	}
+	findUp := func(p ProviderSpec, mID string) string {
+		for _, m := range p.SupportedModels {
+			if m.ModelID == mID {
+				return m.UpstreamModelID
+			}
+		}
+		return ""
+	}
+	if got := findUp(byID["aws_bedrock_mantle"], "anthropic/claude-sonnet-4.6"); got != "anthropic.claude-sonnet-4-6-v1" {
+		t.Fatalf("expected curated Bedrock upstream model preserved, got %q", got)
+	}
+	if got := findUp(byID["deepseek"], "deepseek/deepseek-v3.2"); got != "deepseek-chat" {
+		t.Fatalf("expected curated DeepSeek upstream model preserved, got %q", got)
+	}
+
+	// 3. probeModelMatches rejects weaker variant suffixes while allowing dated snapshots.
+	exp := ProviderModel{ModelID: "openai/gpt-5.4", UpstreamModelID: "gpt-5.4"}
+	if probeModelMatches(exp, "gpt-5.4-mini") || probeModelMatches(exp, "gpt-5.4-nano") || probeModelMatches(exp, "g") {
+		t.Fatal("probeModelMatches must reject weaker variants or truncated prefixes")
+	}
+	if !probeModelMatches(exp, "gpt-5.4-2026-08-01") || !probeModelMatches(exp, "gpt-5.4-20260801") {
+		t.Fatal("probeModelMatches must accept strict dated snapshot suffixes")
+	}
+
+	// 4. ResolveProviderBaseURL rejects unlisted AWS Bedrock / GCP regions.
+	if _, _, err := ResolveProviderBaseURL("aws_bedrock_mantle", "sa-east-1", ""); !errors.Is(err, ErrInvalidBaseURL) {
+		t.Fatalf("expected unlisted aws region rejected, got %v", err)
+	}
+	if _, _, err := ResolveProviderBaseURL("gcp_vertex", "me-central1", "my-project-123"); !errors.Is(err, ErrInvalidBaseURL) {
+		t.Fatalf("expected unlisted gcp region rejected, got %v", err)
+	}
+
+	// 5. Atomic health preservation for paused/deleted offers, Fail-closed AcquireSlot, and chronic-failure PATCH block.
+	now := time.Now().UTC()
+	seedSellerTestOffer(t, st, v, "off_pause", "acct_health", "5555")
+	inactive := OfferStatusInactive
+	if _, err := st.UpdateOffer(ctx, "acct_health", "off_pause", OfferPatch{Status: &inactive}); err != nil {
+		t.Fatal(err)
+	}
+	book := NewOrderBook(st, v, 20*time.Second)
+	_ = book.Reload(ctx)
+	if _, ok := book.AcquireSlot("off_pause", now); ok {
+		t.Fatal("expected AcquireSlot to fail closed on inactive/unlisted offer")
+	}
+	updatedFail, err := st.RecordOfferFailureTx(ctx, "off_pause", 429, "rate_limited", now)
+	if err != nil || updatedFail.Status != OfferStatusInactive {
+		t.Fatalf("expected inactive status preserved on RecordOfferFailureTx, got %s err=%v", updatedFail.Status, err)
+	}
+	if _, err := book.RecordFailure(ctx, "off_nonexistent", 500, "err", now); !errors.Is(err, ErrOfferNotFound) {
+		t.Fatalf("expected ErrOfferNotFound on deleted offer, got %v", err)
+	}
+
+	// Chronic-failure offer cannot be reactivated via PATCH UpdateOffer.
+	seedSellerTestOffer(t, st, v, "off_ret", "acct_health", "6666")
+	for i := 0; i < ChronicFailureCount-1; i++ {
+		_, _ = st.RecordOfferFailureTx(ctx, "off_ret", 401, "bad_key", now.Add(time.Duration(i)*time.Hour))
+	}
+	ret, err := st.RecordOfferFailureTx(ctx, "off_ret", 401, "bad_key", now.Add(8*24*time.Hour))
+	if err != nil || ret.Status != OfferStatusChronicFailure {
+		t.Fatalf("expected retired status, got %+v err=%v", ret, err)
+	}
+	active := OfferStatusActive
+	if _, err := st.UpdateOffer(ctx, "acct_health", "off_ret", OfferPatch{Status: &active}); !errors.Is(err, ErrInvalidOffer) {
+		t.Fatalf("expected ErrInvalidOffer when PATCH tries to reactivate chronic_failure, got %v", err)
+	}
+
+	// 6. Midnight UTC out-of-order RecordEarning must not wipe new day's daily_spent_usd.
+	seedSellerTestOffer(t, st, v, "off_midday", "acct_day2", "7777")
+	d2 := time.Date(2026, 12, 13, 0, 1, 0, 0, time.UTC)
+	d1 := time.Date(2026, 12, 12, 23, 59, 59, 0, time.UTC)
+	_, _ = st.RecordEarning(ctx, EarningRecord{OfferID: "off_midday", SellerAccountID: "acct_day2", RequestID: "req_newday", Model: "openai/gpt-5.4", SellerEarnedUSD: 2.00, CreatedAt: d2})
+	_, _ = st.RecordEarning(ctx, EarningRecord{OfferID: "off_midday", SellerAccountID: "acct_day2", RequestID: "req_prevday", Model: "openai/gpt-5.4", SellerEarnedUSD: 1.00, CreatedAt: d1})
+	afterMid, _ := st.GetOffer(ctx, "off_midday")
+	if afterMid.DailySpentDay != "2026-12-13" || afterMid.DailySpentUSD != 2.00 {
+		t.Fatalf("out-of-order prior-day earning corrupted daily_spent: day=%s usd=%.2f", afterMid.DailySpentDay, afterMid.DailySpentUSD)
+	}
+
+	// 7. self_submit stays fail-closed even when HotWalletConfigured == true; duplicate tx_hash rejected.
+	if _, err := WithdrawPayout(ctx, st, "acct_day2", "0x7a3e00000000000000000000000000000000c91f", PayoutModeSelfSubmit, PayoutSignerConfig{HotWalletConfigured: true}, now); !errors.Is(err, ErrPayoutsNotConfigured) {
+		t.Fatalf("expected ErrPayoutsNotConfigured for self_submit without dev stub signer, got %v", err)
+	}
+	po1, err := WithdrawPayout(ctx, st, "acct_day2", "0x7a3e00000000000000000000000000000000c91f", PayoutModeSponsored, PayoutSignerConfig{OperatorQueueEnabled: true}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dupHash := "0x" + strings.Repeat("ee", 32)
+	if _, err := st.MarkPayoutPaid(ctx, po1.ID, dupHash, now); err != nil {
+		t.Fatal(err)
+	}
+	seedSellerTestOffer(t, st, v, "off_mid2", "acct_day3", "8888")
+	_, _ = st.RecordEarning(ctx, EarningRecord{OfferID: "off_mid2", SellerAccountID: "acct_day3", RequestID: "req_dup_tx", Model: "openai/gpt-5.4", SellerEarnedUSD: 1.00, CreatedAt: now})
+	po2, err := WithdrawPayout(ctx, st, "acct_day3", "0x7a3e00000000000000000000000000000000c91f", PayoutModeSponsored, PayoutSignerConfig{OperatorQueueEnabled: true}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.MarkPayoutPaid(ctx, po2.ID, dupHash, now); !errors.Is(err, ErrDuplicateTxHash) {
+		t.Fatalf("expected ErrDuplicateTxHash reusing tx_hash, got %v", err)
+	}
+
+	// 8. SIWE challenge IP cap (20) & pruning.
+	for i := 0; i < DefaultMaxChallengeIP; i++ {
+		if _, err := CreateSIWEChallengeWithCap(ctx, st, "0x7a3e00000000000000000000000000000000c91f", "203.0.113.10", DefaultMaxChallengeIP, now); err != nil {
+			t.Fatalf("challenge %d failed: %v", i, err)
+		}
+	}
+	if _, err := CreateSIWEChallengeWithCap(ctx, st, "0x7a3e00000000000000000000000000000000c91f", "203.0.113.10", DefaultMaxChallengeIP, now); !errors.Is(err, ErrChallengeRateLimited) {
+		t.Fatalf("expected ErrChallengeRateLimited on 21st challenge, got %v", err)
+	}
+	// After TTL expiry, saving prunes expired rows so the IP succeeds again.
+	if _, err := CreateSIWEChallengeWithCap(ctx, st, "0x7a3e00000000000000000000000000000000c91f", "203.0.113.10", DefaultMaxChallengeIP, now.Add(time.Hour)); err != nil {
+		t.Fatalf("expected expired challenges pruned cleanly, got %v", err)
 	}
 }

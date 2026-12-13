@@ -21,21 +21,21 @@ import (
 )
 
 type Config struct {
-	Listen        ListenConfig        `yaml:"listen"`
-	Proxy         ProxyConfig         `yaml:"proxy"`
-	Public        PublicConfig        `yaml:"public"`
-	Coordinator   CoordinatorConfig   `yaml:"coordinator"`
-	Storage       StorageConfig       `yaml:"storage"`
-	Auth          AuthConfig          `yaml:"auth"`
-	Quotas        QuotasConfig        `yaml:"quotas"`
-	Limits        LimitsConfig        `yaml:"limits"`
-	KillSwitch    KillSwitchConfig    `yaml:"kill_switch"`
-	Capacity      CapacityConfig      `yaml:"capacity"`
-	Timeouts      TimeoutsConfig      `yaml:"timeouts"`
-	Settlement    SettlementConfig    `yaml:"settlement"`
-	CORS          CORSConfig          `yaml:"cors"`
-	Routing       RoutingConfig       `yaml:"routing"`
-	Retry503      Retry503Config      `yaml:"retry_503"`
+	Listen            ListenConfig            `yaml:"listen"`
+	Proxy             ProxyConfig             `yaml:"proxy"`
+	Public            PublicConfig            `yaml:"public"`
+	Coordinator       CoordinatorConfig       `yaml:"coordinator"`
+	Storage           StorageConfig           `yaml:"storage"`
+	Auth              AuthConfig              `yaml:"auth"`
+	Quotas            QuotasConfig            `yaml:"quotas"`
+	Limits            LimitsConfig            `yaml:"limits"`
+	KillSwitch        KillSwitchConfig        `yaml:"kill_switch"`
+	Capacity          CapacityConfig          `yaml:"capacity"`
+	Timeouts          TimeoutsConfig          `yaml:"timeouts"`
+	Settlement        SettlementConfig        `yaml:"settlement"`
+	CORS              CORSConfig              `yaml:"cors"`
+	Routing           RoutingConfig           `yaml:"routing"`
+	Retry503          Retry503Config          `yaml:"retry_503"`
 	Explorer          ExplorerConfig          `yaml:"explorer"`
 	Features          FeaturesConfig          `yaml:"features"`
 	RouterBackend     RouterBackendConfig     `yaml:"router_backend"`

@@ -180,8 +180,8 @@ func TestSellerMarketRouteIsolationAndTargetPrepend(t *testing.T) {
 	vault, _ := sellermarket.NewEphemeralPrototypeVault()
 	book := sellermarket.NewOrderBook(smStore, vault, 20*time.Second)
 
-	ct1, _ := vault.Encrypt("sk-undercut-1111", "openai")
-	ct2, _ := vault.Encrypt("sk-buyback-2222", "openai")
+	ct1, _ := vault.Encrypt("sk-undercut-1111", sellermarket.OfferAAD("acct_a", "off_undercut", "openai", "https://api.openai.com/v1"))
+	ct2, _ := vault.Encrypt("sk-buyback-2222", sellermarket.OfferAAD("acct_b", "off_buyback", "openai", "https://api.openai.com/v1"))
 	_, _ = smStore.CreateOffer(ctx, sellermarket.Offer{
 		ID:              "off_buyback",
 		SellerAccountID: "acct_b",
@@ -220,7 +220,7 @@ func TestSellerMarketRouteIsolationAndTargetPrepend(t *testing.T) {
 	mgr.setSellerMarketplace(book, nil, nil)
 	modelCfg := config.RouterBackendModelConfig{ID: "openai/gpt-5.4"}
 
-	targets := mgr.sellerTargetsForModel(modelCfg, time.Now().UTC())
+	targets := mgr.sellerTargetsForModel(modelCfg, "acct_buyer", 2, time.Now().UTC())
 	if len(targets) != 2 {
 		t.Fatalf("expected 2 seller targets, got %d", len(targets))
 	}
@@ -231,38 +231,75 @@ func TestSellerMarketRouteIsolationAndTargetPrepend(t *testing.T) {
 		t.Fatalf("expected decrypted key on target")
 	}
 
-	// Real Malibu route isolation checks: privacy-required, TEE-routed,
-	// wholesale-SLA, and non-prepaid funding must all exclude seller offers.
-	paidAdmit := routedBillingAdmitResponse{Funding: "prepaid", WholesaleApplied: false}
-	if !isSellerRouteEligible(privacyModePool, modelCfg, paidAdmit) {
-		t.Fatal("expected normal paid pool route to be seller-eligible")
+	// Self-dealing exclusion: buyer acct_a cannot hit their own offer off_undercut.
+	selfTargets := mgr.sellerTargetsForModel(modelCfg, "acct_a", 2, time.Now().UTC())
+	if len(selfTargets) != 1 || selfTargets[0].sellerOffer.ID != "off_buyback" {
+		t.Fatalf("expected self-dealing offer skipped for acct_a, got %+v", selfTargets)
 	}
-	if isSellerRouteEligible("operator_constrained_beta_v1", modelCfg, paidAdmit) {
+
+	// Live seller dispatch URL MUST use baseURL + /chat/completions (not /v1/chat/completions).
+	liveReq, err := newRoutedChatRequest(ctx, targets[0], []byte(`{}`), false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if liveReq.URL.String() != "https://api.openai.com/v1/chat/completions" {
+		t.Fatalf("unexpected seller upstream URL %q, want https://api.openai.com/v1/chat/completions", liveReq.URL.String())
+	}
+
+	// Real Malibu route isolation checks: privacy-required, malformed privacy,
+	// privacy-class, sort=privacy, wholesale, video, Anthropic native hints,
+	// TEE-routed, promo-funded, and non-prepaid funding must all exclude seller offers.
+	paidAdmit := routedBillingAdmitResponse{Funding: "prepaid", WholesaleApplied: false, PromoBoundCredits: 0}
+	if !isSellerRouteEligible(privacyModePool, true, false, "", false, false, false, modelCfg, paidAdmit) {
+		t.Fatal("expected normal pure-USDC paid pool route to be seller-eligible")
+	}
+	if isSellerRouteEligible("", false, false, "", false, false, false, modelCfg, paidAdmit) {
+		t.Fatal("expected malformed privacy header (!privacyOK) to fail closed")
+	}
+	if isSellerRouteEligible("operator_constrained_beta_v1", true, false, "", false, false, false, modelCfg, paidAdmit) {
 		t.Fatal("expected non-pool requestedPrivacy to exclude seller offers")
+	}
+	if isSellerRouteEligible(privacyModePool, true, true, "", false, false, false, modelCfg, paidAdmit) {
+		t.Fatal("expected privacy-class header to exclude seller offers")
+	}
+	if isSellerRouteEligible(privacyModePool, true, false, sortModePrivacy, false, false, false, modelCfg, paidAdmit) {
+		t.Fatal("expected X-Malibu-Sort: privacy to exclude seller offers")
+	}
+	if isSellerRouteEligible(privacyModePool, true, false, "", true, false, false, modelCfg, paidAdmit) {
+		t.Fatal("expected wholesale account to exclude seller offers")
+	}
+	if isSellerRouteEligible(privacyModePool, true, false, "", false, true, false, modelCfg, paidAdmit) {
+		t.Fatal("expected video-input requests to exclude seller offers")
+	}
+	if isSellerRouteEligible(privacyModePool, true, false, "", false, false, true, modelCfg, paidAdmit) {
+		t.Fatal("expected Anthropic native hints to exclude seller offers")
 	}
 	teeModel := config.RouterBackendModelConfig{
 		ID:              "openai/gpt-5.4",
 		EHBPEnabled:     true,
 		EHBPUpstreamURL: "https://tee-node.internal:8443",
 	}
-	if isSellerRouteEligible(privacyModePool, teeModel, paidAdmit) {
+	if isSellerRouteEligible(privacyModePool, true, false, "", false, false, false, teeModel, paidAdmit) {
 		t.Fatal("expected real TEE-routed model (EHBPEnabled + EHBPUpstreamURL) to exclude seller offers")
 	}
-	if isSellerRouteEligible(privacyModePool, modelCfg, routedBillingAdmitResponse{Funding: "prepaid", WholesaleApplied: true}) {
+	if isSellerRouteEligible(privacyModePool, true, false, "", false, false, false, modelCfg, routedBillingAdmitResponse{Funding: "prepaid", WholesaleApplied: true}) {
 		t.Fatal("expected WholesaleApplied=true to exclude seller offers")
 	}
-	if isSellerRouteEligible(privacyModePool, modelCfg, routedBillingAdmitResponse{Funding: "allowance", WholesaleApplied: false}) {
+	if isSellerRouteEligible(privacyModePool, true, false, "", false, false, false, modelCfg, routedBillingAdmitResponse{Funding: "prepaid", PromoBoundCredits: 50}) {
+		t.Fatal("expected promo-credit hold (PromoBoundCredits > 0) to exclude seller offers")
+	}
+	if isSellerRouteEligible(privacyModePool, true, false, "", false, false, false, modelCfg, routedBillingAdmitResponse{Funding: "allowance", WholesaleApplied: false}) {
 		t.Fatal("expected non-prepaid (allowance) funding to exclude seller offers")
 	}
 
-	// Verify routedBillingCloseRequest JSON includes supplier_offer_id only when present.
-	withSeller, _ := json.Marshal(routedBillingCloseRequest{HoldID: "h1", SupplierOfferID: "off_undercut", SellerEarnedUSD: 0.12})
-	if !strings.Contains(string(withSeller), `"supplier_offer_id":"off_undercut"`) {
-		t.Fatalf("expected supplier_offer_id in close request: %s", string(withSeller))
+	// Verify routedBillingCloseRequest JSON includes supplier_offer_id and integer seller_earned_credits only when present.
+	withSeller, _ := json.Marshal(routedBillingCloseRequest{HoldID: "h1", SupplierOfferID: "off_undercut", SellerEarnedCredits: 120000})
+	if !strings.Contains(string(withSeller), `"supplier_offer_id":"off_undercut"`) || !strings.Contains(string(withSeller), `"seller_earned_credits":120000`) {
+		t.Fatalf("expected supplier_offer_id & seller_earned_credits in close request: %s", string(withSeller))
 	}
 	withoutSeller, _ := json.Marshal(routedBillingCloseRequest{HoldID: "h1"})
-	if strings.Contains(string(withoutSeller), "supplier_offer_id") {
-		t.Fatalf("expected supplier_offer_id omitted when empty: %s", string(withoutSeller))
+	if strings.Contains(string(withoutSeller), "supplier_offer_id") || strings.Contains(string(withoutSeller), "seller_earned_credits") {
+		t.Fatalf("expected supplier fields omitted when empty: %s", string(withoutSeller))
 	}
 }
 
@@ -380,5 +417,40 @@ func TestSellerMarketAdminPayoutQueue(t *testing.T) {
 	sum, err := sellermarket.GetPayoutSummary(ctx, rt.Store, "seller_wallet_test", time.Now().UTC())
 	if err != nil || sum.AvailableUSDC != 1.50 {
 		t.Fatalf("expected available_usdc=1.50 after fail-release, got %+v err=%v", sum, err)
+	}
+
+	// Chunked withdrawal & fail bodies (ContentLength == -1) must still decode JSON!
+	req = httptest.NewRequest(http.MethodPost, "/v1/seller/payouts/withdraw", bytes.NewBufferString(`{"payout_address":"`+addr+`","mode":"sponsored"}`))
+	req.ContentLength = -1
+	req.Header.Set("Authorization", "Bearer "+sellerKey)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"status":"queued"`) {
+		t.Fatalf("chunked withdraw failed: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var w3 sellermarket.PayoutRecord
+	_ = json.Unmarshal(rec.Body.Bytes(), &w3)
+	req = httptest.NewRequest(http.MethodPost, "/admin/seller-payouts/"+w3.ID+"/fail", bytes.NewBufferString(`{"reason":"chunked_fail_reason"}`))
+	req.ContentLength = -1
+	req.Header.Set("Authorization", "Bearer op-secret-test")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "chunked_fail_reason") {
+		t.Fatalf("chunked admin fail failed: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// GET /v1/seller/auth/challenge -> 405; POST /v1/seller/auth/challenge -> 200.
+	req = httptest.NewRequest(http.MethodGet, "/v1/seller/auth/challenge?address="+addr, nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 on GET /v1/seller/auth/challenge, got %d", rec.Code)
+	}
+	req = httptest.NewRequest(http.MethodPost, "/v1/seller/auth/challenge", bytes.NewBufferString(`{"address":"`+addr+`"}`))
+	req.RemoteAddr = "198.51.100.7:1234"
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "https://malibu.tech/seller/auth") {
+		t.Fatalf("expected seller-scoped SIWE message on POST challenge, got status=%d body=%s", rec.Code, rec.Body.String())
 	}
 }

@@ -190,15 +190,25 @@ func main() {
 				slog.Warn("close seller marketplace storage failed", "error", err)
 			}
 		}()
-		sellerHTTPClient, err := sellermarket.NewIsolatedSellerHTTPClient(sellermarket.TransportOptions{
-			ProxyURL: cfg.SellerMarketplace.EgressProxyURL,
-			Timeout:  sellermarket.DefaultProbeTimeout,
+		sellerProbeClient, err := sellermarket.NewIsolatedSellerHTTPClient(sellermarket.TransportOptions{
+			ProxyURL:              cfg.SellerMarketplace.EgressProxyURL,
+			Timeout:               sellermarket.DefaultProbeTimeout,
+			ResponseHeaderTimeout: sellermarket.DefaultProbeTimeout,
 		})
 		if err != nil {
-			slog.Error("seller marketplace HTTP transport initialization failed", "error", err)
+			slog.Error("seller marketplace probe HTTP transport initialization failed", "error", err)
 			os.Exit(1)
 		}
-		sellerProber, err := sellermarket.NewProber(sellerHTTPClient)
+		sellerRouteClient, err := sellermarket.NewIsolatedSellerHTTPClient(sellermarket.TransportOptions{
+			ProxyURL:              cfg.SellerMarketplace.EgressProxyURL,
+			ResponseHeaderTimeout: 60 * time.Second,
+			DisableTotalTimeout:   true,
+		})
+		if err != nil {
+			slog.Error("seller marketplace inference HTTP transport initialization failed", "error", err)
+			os.Exit(1)
+		}
+		sellerProber, err := sellermarket.NewProber(sellerProbeClient)
 		if err != nil {
 			slog.Error("seller marketplace prober initialization failed", "error", err)
 			os.Exit(1)
@@ -215,7 +225,7 @@ func main() {
 			OrderBook:                sellerBook,
 			Prober:                   sellerProber,
 			Accrual:                  sellerAccrual,
-			HTTPClient:               sellerHTTPClient,
+			HTTPClient:               sellerRouteClient,
 			OperatorQueueEnabled:     cfg.SellerMarketplace.OperatorPayoutQueueEnabled,
 			AllowDevStubPayoutSigner: false,
 			MaxPayoutPerTxUSD:        cfg.SellerMarketplace.MaxPayoutPerTxUSD,

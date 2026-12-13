@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"strings"
 	"sync"
@@ -60,13 +61,16 @@ type AccrualInput struct {
 
 // AccrualWorker drains seller earnings off the buyer request hot path.
 type AccrualWorker struct {
-	store     *Store
-	book      *OrderBook
-	ch        chan AccrualInput
-	stopCh    chan struct{}
-	wg        sync.WaitGroup
-	startOnce sync.Once
-	stopOnce  sync.Once
+	store       *Store
+	book        *OrderBook
+	ch          chan AccrualInput
+	overflowSem chan struct{}
+	stopCh      chan struct{}
+	wg          sync.WaitGroup
+	mu          sync.Mutex
+	stopped     bool
+	startOnce   sync.Once
+	stopOnce    sync.Once
 }
 
 // NewAccrualWorker creates a buffered async accrual worker.
@@ -75,10 +79,11 @@ func NewAccrualWorker(store *Store, book *OrderBook, bufferSize int) *AccrualWor
 		bufferSize = 512
 	}
 	return &AccrualWorker{
-		store:  store,
-		book:   book,
-		ch:     make(chan AccrualInput, bufferSize),
-		stopCh: make(chan struct{}),
+		store:       store,
+		book:        book,
+		ch:          make(chan AccrualInput, bufferSize),
+		overflowSem: make(chan struct{}, 8),
+		stopCh:      make(chan struct{}),
 	}
 }
 
@@ -107,10 +112,13 @@ func (w *AccrualWorker) Start() {
 	})
 }
 
-// Stop flushes pending accruals and stops the worker.
+// Stop flushes pending accruals (including bounded overflow writes) and stops the worker.
 func (w *AccrualWorker) Stop() {
 	w.stopOnce.Do(func() {
+		w.mu.Lock()
+		w.stopped = true
 		close(w.stopCh)
+		w.mu.Unlock()
 	})
 	w.wg.Wait()
 }
@@ -123,13 +131,26 @@ func (w *AccrualWorker) Enqueue(in AccrualInput) bool {
 	if in.CreatedAt.IsZero() {
 		in.CreatedAt = time.Now().UTC()
 	}
+	w.mu.Lock()
+	if w.stopped {
+		w.mu.Unlock()
+		return false
+	}
 	select {
 	case w.ch <- in:
+		w.mu.Unlock()
 		return true
 	default:
-		// If channel is momentarily full, persist asynchronously in a bounded goroutine
-		// so we still never block the buyer response.
-		go w.persist(context.Background(), in)
+		// If channel is momentarily full, run a bounded WaitGroup-tracked overflow write
+		// so Stop() always drains every write before SQLite closes.
+		w.wg.Add(1)
+		w.mu.Unlock()
+		go func() {
+			defer w.wg.Done()
+			w.overflowSem <- struct{}{}
+			defer func() { <-w.overflowSem }()
+			w.persist(context.Background(), in)
+		}()
 		return true
 	}
 }
@@ -138,7 +159,7 @@ func (w *AccrualWorker) persist(ctx context.Context, in AccrualInput) {
 	if w.store == nil || in.OfferID == "" || in.RequestID == "" {
 		return
 	}
-	inserted, err := w.store.RecordEarning(ctx, EarningRecord{
+	rec := EarningRecord{
 		OfferID:            in.OfferID,
 		SellerAccountID:    in.SellerAccountID,
 		RequestID:          in.RequestID,
@@ -150,9 +171,26 @@ func (w *AccrualWorker) persist(ctx context.Context, in AccrualInput) {
 		SellerEarnedUSD:    roundUSD(in.SellerEarnedUSD),
 		PayoutAddress:      in.PayoutAddress,
 		CreatedAt:          in.CreatedAt,
-	})
-	if err == nil && inserted && w.book != nil {
-		_ = w.book.Reload(ctx)
+	}
+	var (
+		inserted bool
+		err      error
+	)
+	for attempt, delay := range []time.Duration{0, 50 * time.Millisecond, 150 * time.Millisecond} {
+		if attempt > 0 {
+			time.Sleep(delay)
+		}
+		inserted, err = w.store.RecordEarning(ctx, rec)
+		if err == nil {
+			break
+		}
+	}
+	if err != nil {
+		slog.Error("sellermarket accrual persistence failed", "offer_id", in.OfferID, "request_id", in.RequestID, "error", err)
+		return
+	}
+	if inserted && w.book != nil {
+		w.book.IncrementDailySpent(in.OfferID, in.CreatedAt.UTC().Format("2006-01-02"), rec.SellerEarnedUSD)
 	}
 }
 
@@ -216,8 +254,14 @@ func GetPayoutSummary(ctx context.Context, store *Store, sellerAccountID string,
 	if err != nil {
 		return PayoutSummary{}, err
 	}
-	addr, _, _, _ := store.GetPayoutWallet(ctx, sellerAccountID)
-	oldest, hasUnpaid, _ := store.OldestUnpaidEarningTime(ctx, sellerAccountID)
+	addr, _, _, err := store.GetPayoutWallet(ctx, sellerAccountID)
+	if err != nil {
+		return PayoutSummary{}, err
+	}
+	oldest, hasUnpaid, err := store.OldestUnpaidEarningTime(ctx, sellerAccountID)
+	if err != nil {
+		return PayoutSummary{}, err
+	}
 
 	nextTrigger := "$5.00 threshold or 72h age"
 	if earnings.AvailableUSDC >= AutoPayoutThresholdUSD {
@@ -274,7 +318,9 @@ func WithdrawPayout(ctx context.Context, store *Store, sellerAccountID, payoutAd
 	if mode != PayoutModeSponsored && mode != PayoutModeSelfSubmit {
 		return PayoutRecord{}, errors.New("mode must be sponsored or self_submit")
 	}
-	if mode == PayoutModeSelfSubmit && !signerCfg.HotWalletConfigured && !signerCfg.AllowDevStubSigner {
+	// Fail closed on self_submit until a real EIP-3009 signer is integrated
+	// (only explicit dev-stub testing may issue self_submit authorizations).
+	if mode == PayoutModeSelfSubmit && !signerCfg.AllowDevStubSigner {
 		return PayoutRecord{}, ErrPayoutsNotConfigured
 	}
 	if mode == PayoutModeSponsored && !signerCfg.HotWalletConfigured && !signerCfg.OperatorQueueEnabled && !signerCfg.AllowDevStubSigner {
@@ -338,6 +384,7 @@ func WithdrawPayout(ctx context.Context, store *Store, sellerAccountID, payoutAd
 		}
 		if b, err := json.Marshal(authPayload); err == nil {
 			created.EIP3009Auth = string(b)
+			_ = store.SetPayoutEIP3009Auth(ctx, created.ID, created.EIP3009Auth)
 		}
 	}
 

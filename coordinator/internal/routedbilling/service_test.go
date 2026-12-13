@@ -214,3 +214,90 @@ func TestRoutedBillingServiceKeyBudget(t *testing.T) {
 		t.Fatalf("another key: %d %s", rec.Code, rec.Body.String())
 	}
 }
+
+func TestRoutedBillingServicePromoBoundAndSellerAttributionClamp(t *testing.T) {
+	svc, store := newTestService(t, map[string]config.RateCardEntry{
+		"qwen-4-35b-a3b-uncensored": {PromptCreditsPerMtok: 1_000, CompletionCreditsPerMtok: 2_000},
+	})
+	ctx := context.Background()
+
+	// 1. Account with first-deposit promo bonus: admit returns promo_bound_credits == bound_credits,
+	// close consumes promo only (usdc_charge_credits == 0) and forces seller_earned_credits == 0.
+	now := time.Date(2026, 12, 6, 15, 0, 0, 0, time.UTC)
+	dash, err := store.GetAffiliateDashboard(ctx, "acct-ref-1", 101, 20, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.AttributeReferral(ctx, "acct-promo", 202, dash.Code, now.Add(-time.Minute), "link", now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.BeginPrepaidPayment(ctx, billing.PrepaidPayment{
+		Payer: "0xpayerpromo", Nonce: "0xnonce-promo", AccountID: "acct-promo",
+		PayTo: "0xpayto", AmountCredits: 100_000, FromBlock: 2, ValidBefore: now.Add(time.Hour).Unix(),
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreditPrepaidPayment(ctx, "0xpayerpromo", "0xnonce-promo", "0xhashpromo", now); err != nil {
+		t.Fatal(err)
+	}
+	rec := doReq(t, svc, "svc-token-test", "admit", admitRequest{
+		AccountID: "acct-promo", RequestID: "req-promo-seller", Model: "qwen/qwen-4-35b-a3b-uncensored",
+		Funding: "prepaid", MaxPromptTokensBound: 1000, MaxOutputTokensBound: 1000,
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("promo admit: %d %s", rec.Code, rec.Body.String())
+	}
+	var admPromo admitResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &admPromo); err != nil {
+		t.Fatal(err)
+	}
+	if admPromo.PromoBoundCredits <= 0 || admPromo.PromoBoundCredits != admPromo.BoundCredits {
+		t.Fatalf("expected full promo_bound_credits (%d) for promo account, got %+v", admPromo.BoundCredits, admPromo)
+	}
+	recClose := doReq(t, svc, "svc-token-test", "close", closeRequest{
+		HoldID: admPromo.HoldID, PromptTokens: 500, CompletionTokens: 500,
+		SettleReason: "completed", SupplierOfferID: "off_promo", SellerEarnedCredits: 100,
+	})
+	if recClose.Code != http.StatusOK {
+		t.Fatalf("promo close: %d %s", recClose.Code, recClose.Body.String())
+	}
+	var clsPromo closeResponse
+	_ = json.Unmarshal(recClose.Body.Bytes(), &clsPromo)
+	if clsPromo.USDCChargeCredits != 0 || clsPromo.SellerEarnedCredits != 0 {
+		t.Fatalf("promo charge must not credit seller USDC: got usdc=%d seller=%d", clsPromo.USDCChargeCredits, clsPromo.SellerEarnedCredits)
+	}
+
+	// 2. Paid USDC account: close clamps seller_earned_credits <= usdc_charge_credits and preserves attribution on idempotent retry.
+	recPaid := doReq(t, svc, "svc-token-test", "admit", admitRequest{
+		AccountID: "acct-1", RequestID: "req-paid-seller", Model: "qwen/qwen-4-35b-a3b-uncensored",
+		Funding: "prepaid", MaxPromptTokensBound: 1000, MaxOutputTokensBound: 1000,
+	})
+	if recPaid.Code != http.StatusOK {
+		t.Fatalf("paid admit: %d %s", recPaid.Code, recPaid.Body.String())
+	}
+	var admPaid admitResponse
+	_ = json.Unmarshal(recPaid.Body.Bytes(), &admPaid)
+	if admPaid.PromoBoundCredits != 0 {
+		t.Fatalf("expected promo_bound_credits == 0 for pure USDC account, got %d", admPaid.PromoBoundCredits)
+	}
+	recPaidClose := doReq(t, svc, "svc-token-test", "close", closeRequest{
+		HoldID: admPaid.HoldID, PromptTokens: 1000, CompletionTokens: 1000,
+		SettleReason: "completed", SupplierOfferID: "off_paid", SellerEarnedCredits: 999_999,
+	})
+	if recPaidClose.Code != http.StatusOK {
+		t.Fatalf("paid close: %d %s", recPaidClose.Code, recPaidClose.Body.String())
+	}
+	var clsPaid closeResponse
+	_ = json.Unmarshal(recPaidClose.Body.Bytes(), &clsPaid)
+	if clsPaid.USDCChargeCredits <= 0 || clsPaid.SellerEarnedCredits != clsPaid.USDCChargeCredits {
+		t.Fatalf("expected seller_earned_credits clamped to usdc_charge_credits (%d), got %d", clsPaid.USDCChargeCredits, clsPaid.SellerEarnedCredits)
+	}
+
+	// Idempotent close retry returns attributed supplier_offer_id and seller_earned_credits.
+	recDupClose := doReq(t, svc, "svc-token-test", "close", closeRequest{HoldID: admPaid.HoldID, SettleReason: "completed"})
+	var clsDup closeResponse
+	_ = json.Unmarshal(recDupClose.Body.Bytes(), &clsDup)
+	if clsDup.SupplierOfferID != "off_paid" || clsDup.SellerEarnedCredits != clsPaid.SellerEarnedCredits || clsDup.USDCChargeCredits != clsPaid.USDCChargeCredits {
+		t.Fatalf("idempotent close lost attribution: %+v", clsDup)
+	}
+}

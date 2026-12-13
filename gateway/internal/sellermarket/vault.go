@@ -116,8 +116,20 @@ func decodeKEK(raw string) ([]byte, error) {
 	return nil, ErrVaultKEKInvalid
 }
 
+// OfferAAD builds the canonical authenticated additional data binding an encrypted
+// seller key strictly to its owning account, offer ID, provider, and normalized base URL.
+func OfferAAD(sellerAccountID, offerID, providerID, baseURL string) string {
+	return fmt.Sprintf("v1|%s|%s|%s|%s",
+		strings.TrimSpace(sellerAccountID),
+		strings.TrimSpace(offerID),
+		strings.TrimSpace(providerID),
+		strings.TrimRight(strings.TrimSpace(baseURL), "/"),
+	)
+}
+
 // Encrypt seals plaintextKey under a fresh random 32-byte DEK (AES-256-GCM) and
-// wraps that DEK with the external KEK (AES-256-GCM), binding aad (e.g. provider_id).
+// wraps that DEK with the external KEK (AES-256-GCM), binding aad (via OfferAAD)
+// to both the wrapped DEK and encrypted payload.
 func (v *Vault) Encrypt(plaintextKey string, aad string) (string, error) {
 	if v == nil || len(v.kek) != 32 {
 		return "", ErrVaultKEKMissing
@@ -159,7 +171,7 @@ func (v *Vault) Encrypt(plaintextKey string, aad string) (string, error) {
 	if _, err := io.ReadFull(rand.Reader, dekNonce); err != nil {
 		return "", fmt.Errorf("generate DEK nonce: %w", err)
 	}
-	wrappedDEK := kekGCM.Seal(nil, dekNonce, dek, []byte("malibu.sellermarket.dek.v1"))
+	wrappedDEK := kekGCM.Seal(nil, dekNonce, dek, []byte("malibu.sellermarket.dek.v1|"+aad))
 
 	env := EnvelopeCiphertext{
 		Version:    envelopeVersion,
@@ -215,7 +227,7 @@ func (v *Vault) Decrypt(envelopeJSON string, aad string) (string, error) {
 	if len(dekNonce) != kekGCM.NonceSize() {
 		return "", ErrVaultDecrypt
 	}
-	dek, err := kekGCM.Open(nil, dekNonce, wrappedDEK, []byte("malibu.sellermarket.dek.v1"))
+	dek, err := kekGCM.Open(nil, dekNonce, wrappedDEK, []byte("malibu.sellermarket.dek.v1|"+aad))
 	if err != nil {
 		return "", ErrVaultDecrypt
 	}
@@ -242,6 +254,9 @@ func (v *Vault) Decrypt(envelopeJSON string, aad string) (string, error) {
 // KeyFingerprint returns a deterministic keyed HMAC-SHA256 hex digest of the
 // trimmed API key for global uniqueness enforcement on (key_fingerprint, base_url, model).
 func (v *Vault) KeyFingerprint(plaintextKey string) string {
+	if v == nil || len(v.fingerprintKey) == 0 {
+		return ""
+	}
 	mac := hmac.New(sha256.New, v.fingerprintKey)
 	_, _ = mac.Write([]byte(strings.TrimSpace(plaintextKey)))
 	return hex.EncodeToString(mac.Sum(nil))

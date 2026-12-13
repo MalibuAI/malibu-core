@@ -9,9 +9,10 @@ import (
 )
 
 const (
-	DefaultReloadInterval = 20 * time.Second
-	ChronicFailureCount   = 100
-	ChronicFailureWindow  = 7 * 24 * time.Hour
+	DefaultReloadInterval      = 20 * time.Second
+	ChronicFailureCount        = 100
+	ChronicFailureWindow       = 7 * 24 * time.Hour
+	defaultCapDailyConcurrency = 4
 )
 
 // OrderBook holds an in-memory, price-sorted view of active healthy seller offers
@@ -22,15 +23,16 @@ type OrderBook struct {
 	reloadInterval time.Duration
 	now            func() time.Time
 
-	mu          sync.RWMutex
-	byModel     map[string][]Offer
-	byID        map[string]Offer
-	inFlight    map[string]int
-	rpmWindow   map[string][]time.Time
-	lastReload  time.Time
-	stopCh      chan struct{}
-	startOnce   sync.Once
-	stopOnce    sync.Once
+	mu         sync.RWMutex
+	byModel    map[string][]Offer
+	byID       map[string]Offer
+	inFlight   map[string]int
+	rpmWindow  map[string][]time.Time
+	lastReload time.Time
+	stopCh     chan struct{}
+	wg         sync.WaitGroup
+	startOnce  sync.Once
+	stopOnce   sync.Once
 }
 
 // NewOrderBook creates an in-memory order book backed by store and vault.
@@ -60,11 +62,29 @@ func (b *OrderBook) SetClock(fn func() time.Time) {
 	}
 }
 
-// Start begins the background 15-30s periodic reload loop.
+func (b *OrderBook) currentTime(override time.Time) time.Time {
+	if !override.IsZero() {
+		return override
+	}
+	b.mu.RLock()
+	fn := b.now
+	b.mu.RUnlock()
+	if fn != nil {
+		return fn()
+	}
+	return time.Now().UTC()
+}
+
+// Start begins the background 15-30s periodic reload and challenge-pruning loop.
 func (b *OrderBook) Start(ctx context.Context) {
 	b.startOnce.Do(func() {
 		_ = b.Reload(ctx)
+		if b.store != nil {
+			_ = b.store.PruneExpiredSIWEChallenges(ctx, b.currentTime(time.Time{}))
+		}
+		b.wg.Add(1)
 		go func() {
+			defer b.wg.Done()
 			ticker := time.NewTicker(b.reloadInterval)
 			defer ticker.Stop()
 			for {
@@ -75,17 +95,21 @@ func (b *OrderBook) Start(ctx context.Context) {
 					return
 				case <-ticker.C:
 					_ = b.Reload(context.Background())
+					if b.store != nil {
+						_ = b.store.PruneExpiredSIWEChallenges(context.Background(), b.currentTime(time.Time{}))
+					}
 				}
 			}
 		}()
 	})
 }
 
-// Stop terminates the background reload loop.
+// Stop terminates the background reload loop and waits for in-flight ticks to exit.
 func (b *OrderBook) Stop() {
 	b.stopOnce.Do(func() {
 		close(b.stopCh)
 	})
+	b.wg.Wait()
 }
 
 // Reload loads all active offers from storage and sorts them per model
@@ -112,7 +136,21 @@ func (b *OrderBook) Reload(ctx context.Context) error {
 	b.mu.Lock()
 	b.byModel = byModel
 	b.byID = byID
-	b.lastReload = b.now()
+	for id, count := range b.inFlight {
+		if _, ok := byID[id]; !ok && count <= 0 {
+			delete(b.inFlight, id)
+		}
+	}
+	for id := range b.rpmWindow {
+		if _, ok := byID[id]; !ok {
+			delete(b.rpmWindow, id)
+		}
+	}
+	if b.now != nil {
+		b.lastReload = b.now()
+	} else {
+		b.lastReload = time.Now().UTC()
+	}
 	b.mu.Unlock()
 	return nil
 }
@@ -142,15 +180,23 @@ func (b *OrderBook) SelectOffers(model string, now time.Time) []Offer {
 	return b.SelectOffersForKeys([]string{model}, now)
 }
 
+func effectiveOfferConcurrencyCap(o Offer) int {
+	if o.ConcurrencyCap > 0 {
+		return o.ConcurrencyCap
+	}
+	if o.CapDailyUSD > 0 {
+		return defaultCapDailyConcurrency
+	}
+	return 0
+}
+
 // SelectOffersForKeys returns active, eligible offers matching any of the
 // provided canonical model IDs / aliases, deduplicated and sorted cheapest first.
 func (b *OrderBook) SelectOffersForKeys(models []string, now time.Time) []Offer {
 	if b == nil || len(models) == 0 {
 		return nil
 	}
-	if now.IsZero() {
-		now = b.now()
-	}
+	now = b.currentTime(now)
 	day := now.UTC().Format("2006-01-02")
 
 	b.mu.RLock()
@@ -181,8 +227,8 @@ func (b *OrderBook) SelectOffersForKeys(models []string, now time.Time) []Offer 
 			if o.CapDailyUSD > 0 && o.RemainingDailyCapUSD(day) <= 0 {
 				continue
 			}
-			// Optional concurrency cap check.
-			if o.ConcurrencyCap > 0 && b.inFlight[o.ID] >= o.ConcurrencyCap {
+			// Concurrency cap check (bounded by defaultCapDailyConcurrency when CapDailyUSD > 0).
+			if concCap := effectiveOfferConcurrencyCap(o); concCap > 0 && b.inFlight[o.ID] >= concCap {
 				continue
 			}
 			// Optional RPM cap check.
@@ -201,21 +247,19 @@ func (b *OrderBook) SelectOffersForKeys(models []string, now time.Time) []Offer 
 }
 
 // AcquireSlot reserves concurrency and RPM capacity for an offer attempt.
-// Returns a release function that must be called when the attempt finishes.
+// Fails closed if the offer has been paused, deleted, or retired since selection.
 func (b *OrderBook) AcquireSlot(offerID string, now time.Time) (func(), bool) {
 	if b == nil {
 		return func() {}, true
 	}
-	if now.IsZero() {
-		now = b.now()
-	}
+	now = b.currentTime(now)
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	o, ok := b.byID[offerID]
-	if !ok {
-		return func() {}, true
+	if !ok || o.Status != OfferStatusActive {
+		return nil, false
 	}
-	if o.ConcurrencyCap > 0 && b.inFlight[offerID] >= o.ConcurrencyCap {
+	if concCap := effectiveOfferConcurrencyCap(o); concCap > 0 && b.inFlight[offerID] >= concCap {
 		return nil, false
 	}
 	if o.RPMCap > 0 {
@@ -246,7 +290,7 @@ func (b *OrderBook) DecryptOfferKey(o Offer) (string, error) {
 	if b == nil || b.vault == nil {
 		return "", ErrVaultKEKMissing
 	}
-	return b.vault.Decrypt(o.EncryptedKey, o.ProviderID)
+	return b.vault.Decrypt(o.EncryptedKey, OfferAAD(o.SellerAccountID, o.ID, o.ProviderID, o.BaseURL))
 }
 
 // ComputeBackoff computes category-specific passive backoff durations:
@@ -274,23 +318,27 @@ func ComputeBackoff(statusCode int, consecutiveFailures int) time.Duration {
 	}
 }
 
-// RecordFailure applies passive backoff on a live request failure and retires
+// RecordFailure applies atomic passive backoff on a live request failure and retires
 // the offer as system:chronic_failure after 100 consecutive failures over 7 days.
 func (b *OrderBook) RecordFailure(ctx context.Context, offerID string, statusCode int, reason string, now time.Time) (Offer, error) {
-	if now.IsZero() {
-		now = b.now()
+	now = b.currentTime(now)
+	if b.store != nil {
+		updated, err := b.store.RecordOfferFailureTx(ctx, offerID, statusCode, reason, now)
+		if err != nil {
+			if err == ErrOfferNotFound {
+				b.removeCachedOffer(offerID)
+			}
+			return Offer{}, err
+		}
+		b.updateCachedOffer(updated)
+		return updated, nil
 	}
 	b.mu.Lock()
 	o, ok := b.byID[offerID]
 	b.mu.Unlock()
-	if !ok && b.store != nil {
-		var err error
-		o, err = b.store.GetOffer(ctx, offerID)
-		if err != nil {
-			return Offer{}, err
-		}
+	if !ok {
+		return Offer{}, ErrOfferNotFound
 	}
-
 	o.Healthy = false
 	o.ConsecutiveFailures++
 	if o.FirstFailureAt.IsZero() {
@@ -299,72 +347,80 @@ func (b *OrderBook) RecordFailure(ctx context.Context, offerID string, statusCod
 	o.LastErrorStatus = statusCode
 	o.LastErrorCode = classifyErrorCode(statusCode)
 	o.LastErrorMessage = reason
-
-	backoff := ComputeBackoff(statusCode, o.ConsecutiveFailures)
-	o.BackoffUntil = now.Add(backoff)
-	eventType := "backoff"
-
-	// Retire after >= 100 consecutive failures spanning >= 7 days.
-	if o.ConsecutiveFailures >= ChronicFailureCount && now.Sub(o.FirstFailureAt) >= ChronicFailureWindow {
+	o.BackoffUntil = now.Add(ComputeBackoff(statusCode, o.ConsecutiveFailures))
+	if o.Status == OfferStatusActive && o.ConsecutiveFailures >= ChronicFailureCount && now.Sub(o.FirstFailureAt) >= ChronicFailureWindow {
 		o.Status = OfferStatusChronicFailure
-		eventType = "retired"
-	}
-
-	ev := &HealthLogEvent{
-		OfferID:        o.ID,
-		SellerAccount:  o.SellerAccountID,
-		EventType:      eventType,
-		StatusCode:     statusCode,
-		Reason:         reason,
-		BackoffSeconds: int64(backoff.Seconds()),
-		CreatedAt:      now,
-	}
-	if b.store != nil {
-		if err := b.store.UpdateOfferHealth(ctx, o, ev); err != nil {
-			return o, err
-		}
 	}
 	b.updateCachedOffer(o)
 	return o, nil
 }
 
-// RecordSuccess marks an offer healthy and resets failure streaks (logging recovery if previously unhealthy).
+// RecordSuccess atomically marks an offer healthy and resets failure streaks
+// while preserving inactive status and removing deleted offers from cache.
 func (b *OrderBook) RecordSuccess(ctx context.Context, offerID string, now time.Time) error {
-	if now.IsZero() {
-		now = b.now()
-	}
-	b.mu.RLock()
-	o, ok := b.byID[offerID]
-	b.mu.RUnlock()
-	if !ok {
-		return nil
-	}
-	if o.Healthy && o.ConsecutiveFailures == 0 && o.BackoffUntil.IsZero() {
-		return nil
-	}
-	o.Healthy = true
-	o.ConsecutiveFailures = 0
-	o.FirstFailureAt = time.Time{}
-	o.BackoffUntil = time.Time{}
-	o.LastErrorCode = ""
-	o.LastErrorStatus = 0
-	o.LastErrorMessage = ""
-
-	ev := &HealthLogEvent{
-		OfferID:       o.ID,
-		SellerAccount: o.SellerAccountID,
-		EventType:     "recovery",
-		StatusCode:    200,
-		Reason:        "live_request_succeeded",
-		CreatedAt:     now,
-	}
+	now = b.currentTime(now)
 	if b.store != nil {
-		if err := b.store.UpdateOfferHealth(ctx, o, ev); err != nil {
+		updated, recovered, err := b.store.RecordOfferSuccessTx(ctx, offerID, now)
+		if err != nil {
+			if err == ErrOfferNotFound {
+				b.removeCachedOffer(offerID)
+			}
 			return err
 		}
+		if recovered || updated.Status != OfferStatusActive {
+			b.updateCachedOffer(updated)
+		}
+		return nil
 	}
-	b.updateCachedOffer(o)
 	return nil
+}
+
+// IncrementDailySpent updates an offer's cached daily_spent_usd counter without
+// scanning all rows from SQLite on every request.
+func (b *OrderBook) IncrementDailySpent(offerID, day string, deltaUSD float64) {
+	if b == nil || offerID == "" || day == "" || deltaUSD <= 0 {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	o, ok := b.byID[offerID]
+	if !ok {
+		return
+	}
+	if o.DailySpentDay < day {
+		o.DailySpentDay = day
+		o.DailySpentUSD = roundUSD(deltaUSD)
+	} else if o.DailySpentDay == day {
+		o.DailySpentUSD = roundUSD(o.DailySpentUSD + deltaUSD)
+	}
+	b.byID[offerID] = o
+	key := strings.ToLower(strings.TrimSpace(o.Model))
+	list := b.byModel[key]
+	for i := range list {
+		if list[i].ID == offerID {
+			list[i] = o
+			break
+		}
+	}
+}
+
+func (b *OrderBook) removeCachedOffer(offerID string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	o, ok := b.byID[offerID]
+	if !ok {
+		return
+	}
+	delete(b.byID, offerID)
+	key := strings.ToLower(strings.TrimSpace(o.Model))
+	list := b.byModel[key]
+	filtered := list[:0]
+	for _, item := range list {
+		if item.ID != offerID {
+			filtered = append(filtered, item)
+		}
+	}
+	b.byModel[key] = filtered
 }
 
 func (b *OrderBook) updateCachedOffer(o Offer) {

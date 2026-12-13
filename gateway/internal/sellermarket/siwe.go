@@ -18,7 +18,11 @@ const (
 	// Keys with this prefix MUST NEVER be accepted on buyer inference/billing routes.
 	SellerKeyPrefix = "ml_seller_"
 
-	siweChallengeTTL = 10 * time.Minute
+	siweChallengeTTL      = 10 * time.Minute
+	sellerSIWEDomain      = auth.WalletAuthDomain
+	sellerSIWEURI         = "https://malibu.tech/seller/auth"
+	sellerSIWEStatement   = "Authorize a Malibu Seller Marketplace API key (ml_seller_) to manage API-key offers and Base USDC payouts on Malibu Network."
+	DefaultMaxChallengeIP = 20
 )
 
 // IsSellerAPIKey returns true if token carries the scoped seller key prefix.
@@ -34,6 +38,12 @@ func HashSellerAPIKey(token string) string {
 
 // CreateSIWEChallenge issues a single-use SIWE challenge for wallet-based seller onboarding.
 func CreateSIWEChallenge(ctx context.Context, store *Store, rawAddress string, now time.Time) (SIWEChallenge, error) {
+	return CreateSIWEChallengeWithCap(ctx, store, rawAddress, "", 0, now)
+}
+
+// CreateSIWEChallengeWithCap issues a single-use seller-scoped SIWE challenge
+// bounded per client IP when maxPerIP > 0.
+func CreateSIWEChallengeWithCap(ctx context.Context, store *Store, rawAddress, clientIP string, maxPerIP int, now time.Time) (SIWEChallenge, error) {
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
@@ -46,25 +56,25 @@ func CreateSIWEChallenge(ctx context.Context, store *Store, rawAddress string, n
 		return SIWEChallenge{}, err
 	}
 	expiresAt := now.Add(siweChallengeTTL)
-	msg, err := auth.FormatWalletAuthMessage(
-		auth.WalletAuthChainEVM,
+	msg := fmt.Sprintf(
+		"%s wants you to sign in with your Ethereum account:\n%s\n\n%s\n\nURI: %s\nVersion: 1\nChain ID: %d\nNonce: %s\nIssued At: %s\nExpiration Time: %s",
+		sellerSIWEDomain,
 		canonicalAddr,
-		auth.WalletAuthDomain,
-		auth.WalletAuthURI,
+		sellerSIWEStatement,
+		sellerSIWEURI,
+		auth.WalletAuthChainID,
 		nonce,
-		now,
-		expiresAt,
+		now.UTC().Format(time.RFC3339),
+		expiresAt.UTC().Format(time.RFC3339),
 	)
-	if err != nil {
-		return SIWEChallenge{}, err
-	}
 	ch := SIWEChallenge{
 		Nonce:         nonce,
 		WalletAddress: canonicalAddr,
 		Message:       msg,
+		ClientIP:      strings.TrimSpace(clientIP),
 		ExpiresAt:     expiresAt,
 	}
-	if err := store.SaveSIWEChallenge(ctx, ch); err != nil {
+	if err := store.SaveSIWEChallengeWithCap(ctx, ch, maxPerIP, now); err != nil {
 		return SIWEChallenge{}, err
 	}
 	return ch, nil

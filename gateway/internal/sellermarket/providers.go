@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 )
@@ -62,13 +63,17 @@ type ProviderSpec struct {
 }
 
 var (
-	awsRegionRe    = regexp.MustCompile(`^[a-z]{2}-[a-z]+-[0-9]+$`)
-	gcpRegionRe    = regexp.MustCompile(`^[a-z]+-[a-z]+[0-9]+$`)
-	gcpProjectRe   = regexp.MustCompile(`^[a-z][a-z0-9-]{4,29}$`)
-	bedrockHostRe  = regexp.MustCompile(`^bedrock-mantle\.[a-z]{2}-[a-z]+-[0-9]+\.api\.aws$`)
-	vertexHostRe   = regexp.MustCompile(`^[a-z]+-[a-z]+[0-9]+-aiplatform\.googleapis\.com$`)
-	cgnatPrefix    = netip.MustParsePrefix("100.64.0.0/10")
-	ipv6NAT64Local = netip.MustParsePrefix("64:ff9b:1::/48")
+	awsRegionRe        = regexp.MustCompile(`^[a-z]{2}-[a-z]+-[0-9]+$`)
+	gcpRegionRe        = regexp.MustCompile(`^[a-z]+-[a-z]+[0-9]+$`)
+	gcpProjectRe       = regexp.MustCompile(`^[a-z][a-z0-9-]{4,29}$`)
+	bedrockHostRe      = regexp.MustCompile(`^bedrock-mantle\.[a-z]{2}-[a-z]+-[0-9]+\.api\.aws$`)
+	vertexHostRe       = regexp.MustCompile(`^[a-z]+-[a-z]+[0-9]+-aiplatform\.googleapis\.com$`)
+	cgnatPrefix        = netip.MustParsePrefix("100.64.0.0/10")
+	thisNetPrefix      = netip.MustParsePrefix("0.0.0.0/8")
+	benchmarkPrefix    = netip.MustParsePrefix("198.18.0.0/15")
+	futureReservedV4   = netip.MustParsePrefix("240.0.0.0/4")
+	ipv6NAT64Local     = netip.MustParsePrefix("64:ff9b:1::/48")
+	ipv6NAT64WellKnown = netip.MustParsePrefix("64:ff9b::/96")
 )
 
 // CuratedProviders returns the static curated allowlist of direct labs and
@@ -274,15 +279,47 @@ func BuildCatalogProviders(catalog []CatalogModelHint) []ProviderSpec {
 	if len(catalog) == 0 {
 		return providers
 	}
+	// Preserve curated per-provider UpstreamModelID & DisplayName overrides so
+	// catalog fan-out never clobbers provider-specific IDs (e.g. Bedrock, DeepSeek, Fireworks).
+	curatedModels := make(map[string]map[string]ProviderModel, len(providers))
+	providerSpecs := make(map[string]ProviderSpec, len(providers))
+	for _, p := range providers {
+		providerSpecs[p.ID] = p
+		m := make(map[string]ProviderModel, len(p.SupportedModels))
+		for _, sm := range p.SupportedModels {
+			m[strings.ToLower(strings.TrimSpace(sm.ModelID))] = sm
+		}
+		curatedModels[p.ID] = m
+	}
+
 	byProvider := make(map[string][]ProviderModel, len(providers))
 	seen := make(map[string]map[string]struct{}, len(providers))
-	addModel := func(providerID string, pm ProviderModel) {
+	addModel := func(providerID string, pm ProviderModel, directURLMatch bool) {
 		if seen[providerID] == nil {
 			seen[providerID] = make(map[string]struct{})
 		}
 		key := strings.ToLower(pm.ModelID)
 		if _, exists := seen[providerID][key]; exists {
 			return
+		}
+		if !directURLMatch {
+			if curated, ok := curatedModels[providerID][key]; ok {
+				if strings.TrimSpace(curated.UpstreamModelID) != "" {
+					pm.UpstreamModelID = curated.UpstreamModelID
+				}
+				if strings.TrimSpace(curated.DisplayName) != "" {
+					pm.DisplayName = curated.DisplayName
+				}
+			} else if pSpec, ok := providerSpecs[providerID]; ok && pSpec.RouteKind == RouteKindOpenAI {
+				// Use sensible provider-native IDs when not explicitly curated: direct labs
+				// strip the vendor prefix (e.g. openai/gpt-5.4 -> gpt-5.4), while aggregators keep canonical IDs.
+				switch providerID {
+				case "openai", "google_ai_studio", "moonshot", "deepseek":
+					if idx := strings.Index(pm.ModelID, "/"); idx >= 0 && idx+1 < len(pm.ModelID) {
+						pm.UpstreamModelID = pm.ModelID[idx+1:]
+					}
+				}
+			}
 		}
 		seen[providerID][key] = struct{}{}
 		byProvider[providerID] = append(byProvider[providerID], pm)
@@ -310,12 +347,12 @@ func BuildCatalogProviders(catalog []CatalogModelHint) []ProviderSpec {
 		for _, p := range providers {
 			if p.hostPattern != nil {
 				if u, err := url.Parse(lowerBase); err == nil && p.hostPattern.MatchString(u.Hostname()) {
-					addModel(p.ID, pm)
+					addModel(p.ID, pm, true)
 					matchedByURL = true
 				}
 			} else if pu, err := url.Parse(strings.ToLower(p.BaseURL)); err == nil {
 				if hu, err2 := url.Parse(lowerBase); err2 == nil && hu.Hostname() != "" && strings.EqualFold(hu.Hostname(), pu.Hostname()) {
-					addModel(p.ID, pm)
+					addModel(p.ID, pm, true)
 					matchedByURL = true
 				}
 			}
@@ -325,39 +362,39 @@ func BuildCatalogProviders(catalog []CatalogModelHint) []ProviderSpec {
 		//    with cloud credits / aggregators can serve live Malibu catalog models.
 		switch {
 		case strings.HasPrefix(lowerModel, "anthropic/") || strings.Contains(lowerModel, "claude"):
-			addModel("openrouter", pm)
-			addModel("aws_bedrock_mantle", pm)
-			addModel("gcp_vertex", pm)
-			addModel("anthropic", pm)
+			addModel("openrouter", pm, false)
+			addModel("aws_bedrock_mantle", pm, false)
+			addModel("gcp_vertex", pm, false)
+			addModel("anthropic", pm, false)
 		case strings.HasPrefix(lowerModel, "openai/") || strings.HasPrefix(lowerModel, "gpt-") || strings.HasPrefix(lowerModel, "o3") || strings.HasPrefix(lowerModel, "o4"):
-			addModel("openai", pm)
-			addModel("openrouter", pm)
+			addModel("openai", pm, false)
+			addModel("openrouter", pm, false)
 		case strings.HasPrefix(lowerModel, "google/") || strings.Contains(lowerModel, "gemini"):
-			addModel("google_ai_studio", pm)
-			addModel("gcp_vertex", pm)
-			addModel("openrouter", pm)
+			addModel("google_ai_studio", pm, false)
+			addModel("gcp_vertex", pm, false)
+			addModel("openrouter", pm, false)
 		case strings.HasPrefix(lowerModel, "moonshot") || strings.Contains(lowerModel, "kimi"):
-			addModel("moonshot", pm)
-			addModel("fireworks", pm)
-			addModel("openrouter", pm)
+			addModel("moonshot", pm, false)
+			addModel("fireworks", pm, false)
+			addModel("openrouter", pm, false)
 		case strings.HasPrefix(lowerModel, "z-ai/") || strings.Contains(lowerModel, "glm"):
-			addModel("zai", pm)
-			addModel("zai_coding_plan", pm)
-			addModel("openrouter", pm)
+			addModel("zai", pm, false)
+			addModel("zai_coding_plan", pm, false)
+			addModel("openrouter", pm, false)
 		case strings.HasPrefix(lowerModel, "deepseek/") || strings.Contains(lowerModel, "deepseek"):
-			addModel("deepseek", pm)
-			addModel("together", pm)
-			addModel("fireworks", pm)
-			addModel("venice", pm)
-			addModel("aws_bedrock_mantle", pm)
-			addModel("openrouter", pm)
+			addModel("deepseek", pm, false)
+			addModel("together", pm, false)
+			addModel("fireworks", pm, false)
+			addModel("venice", pm, false)
+			addModel("aws_bedrock_mantle", pm, false)
+			addModel("openrouter", pm, false)
 		case strings.HasPrefix(lowerModel, "qwen/") || strings.Contains(lowerModel, "qwen"):
-			addModel("venice", pm)
-			addModel("together", pm)
-			addModel("openrouter", pm)
+			addModel("venice", pm, false)
+			addModel("together", pm, false)
+			addModel("openrouter", pm, false)
 		default:
 			if !matchedByURL {
-				addModel("openrouter", pm)
+				addModel("openrouter", pm, false)
 			}
 		}
 	}
@@ -385,8 +422,8 @@ func ResolveProviderBaseURL(providerID, region, project string) (ProviderSpec, s
 		if r == "" {
 			r = "us-east-1"
 		}
-		if !awsRegionRe.MatchString(r) {
-			return ProviderSpec{}, "", fmt.Errorf("%w: invalid aws region %q", ErrInvalidBaseURL, region)
+		if !awsRegionRe.MatchString(r) || (len(spec.AllowedRegions) > 0 && !slices.Contains(spec.AllowedRegions, r)) {
+			return ProviderSpec{}, "", fmt.Errorf("%w: unsupported aws region %q", ErrInvalidBaseURL, region)
 		}
 		baseURL = fmt.Sprintf("https://bedrock-mantle.%s.api.aws/v1", r)
 	case "gcp_vertex":
@@ -394,8 +431,8 @@ func ResolveProviderBaseURL(providerID, region, project string) (ProviderSpec, s
 		if r == "" {
 			r = "us-central1"
 		}
-		if !gcpRegionRe.MatchString(r) {
-			return ProviderSpec{}, "", fmt.Errorf("%w: invalid gcp region %q", ErrInvalidBaseURL, region)
+		if !gcpRegionRe.MatchString(r) || (len(spec.AllowedRegions) > 0 && !slices.Contains(spec.AllowedRegions, r)) {
+			return ProviderSpec{}, "", fmt.Errorf("%w: unsupported gcp region %q", ErrInvalidBaseURL, region)
 		}
 		p := strings.TrimSpace(project)
 		if !gcpProjectRe.MatchString(p) {
@@ -465,10 +502,10 @@ func IsPrivateOrBlockedIP(ip netip.Addr) bool {
 	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
 		return true
 	}
-	if ip.Is4() && cgnatPrefix.Contains(ip) {
+	if ip.Is4() && (cgnatPrefix.Contains(ip) || thisNetPrefix.Contains(ip) || benchmarkPrefix.Contains(ip) || futureReservedV4.Contains(ip)) {
 		return true
 	}
-	if ip.Is6() && ipv6NAT64Local.Contains(ip) {
+	if ip.Is6() && (ipv6NAT64Local.Contains(ip) || ipv6NAT64WellKnown.Contains(ip)) {
 		return true
 	}
 	return false
@@ -476,10 +513,12 @@ func IsPrivateOrBlockedIP(ip netip.Addr) bool {
 
 // TransportOptions configures the isolated HTTP transport for seller-key traffic.
 type TransportOptions struct {
-	LocalEgressIP     string
-	ProxyURL          string
-	Timeout           time.Duration
-	AllowTestLoopback bool // For unit tests with httptest.Server only.
+	LocalEgressIP         string
+	ProxyURL              string
+	Timeout               time.Duration
+	ResponseHeaderTimeout time.Duration
+	DisableTotalTimeout   bool
+	AllowTestLoopback     bool // For unit tests with httptest.Server only.
 }
 
 // ResolvePublicDialIPs resolves addr's host and rejects the destination if any
@@ -517,9 +556,21 @@ func ResolvePublicDialIPs(ctx context.Context, addr string) ([]netip.Addr, strin
 //   - redirects disabled (http.ErrUseLastResponse)
 //   - dial-time SSRF guard blocking private/loopback/metadata IPs (when no external proxy is set)
 func NewIsolatedSellerHTTPClient(opts TransportOptions) (*http.Client, error) {
-	timeout := opts.Timeout
-	if timeout <= 0 {
-		timeout = 10 * time.Second
+	headerTimeout := opts.ResponseHeaderTimeout
+	if headerTimeout <= 0 {
+		if opts.Timeout > 0 {
+			headerTimeout = opts.Timeout
+		} else if opts.DisableTotalTimeout {
+			headerTimeout = 60 * time.Second
+		} else {
+			headerTimeout = 10 * time.Second
+		}
+	}
+	clientTimeout := opts.Timeout
+	if opts.DisableTotalTimeout {
+		clientTimeout = 0
+	} else if clientTimeout <= 0 {
+		clientTimeout = headerTimeout
 	}
 	dialer := &net.Dialer{
 		Timeout:   5 * time.Second,
@@ -538,7 +589,7 @@ func NewIsolatedSellerHTTPClient(opts TransportOptions) (*http.Client, error) {
 	if proxyStr != "" {
 		pu, err := url.Parse(proxyStr)
 		if err != nil || pu.Host == "" || (pu.Scheme != "http" && pu.Scheme != "https" && pu.Scheme != "socks5") {
-			return nil, fmt.Errorf("invalid seller proxy URL: %q", proxyStr)
+			return nil, errors.New("invalid seller proxy URL (must be http, https, or socks5 with valid host)")
 		}
 		proxyURL = pu
 	}
@@ -552,7 +603,7 @@ func NewIsolatedSellerHTTPClient(opts TransportOptions) (*http.Client, error) {
 		MaxIdleConns:          100,
 		IdleConnTimeout:       60 * time.Second,
 		TLSHandshakeTimeout:   5 * time.Second,
-		ResponseHeaderTimeout: timeout,
+		ResponseHeaderTimeout: headerTimeout,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			if opts.AllowTestLoopback || proxyURL != nil {
 				return dialer.DialContext(ctx, network, addr)
@@ -579,7 +630,7 @@ func NewIsolatedSellerHTTPClient(opts TransportOptions) (*http.Client, error) {
 
 	return &http.Client{
 		Transport: tr,
-		Timeout:   timeout,
+		Timeout:   clientTimeout,
 		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
 			return http.ErrUseLastResponse
 		},

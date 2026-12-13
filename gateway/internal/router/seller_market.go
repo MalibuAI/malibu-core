@@ -1,6 +1,7 @@
 package router
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -11,13 +12,18 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/augstar/macprovider-gateway/internal/auth"
 	"github.com/augstar/macprovider-gateway/internal/sellermarket"
 )
 
 const (
-	sellerMaxBodyBytes = 64 << 10
+	sellerMaxBodyBytes        = 64 << 10
+	sellerMaxModelsPerRequest = 25
+	sellerMaxOffersPerAccount = 50
+	sellerMaxProbesPerMinute  = 20
 )
 
 // SellerMarketRuntime bundles the seller-marketplace components attached to Server.
@@ -33,6 +39,50 @@ type SellerMarketRuntime struct {
 	AllowDevStubPayoutSigner bool // MUST be false in production (fail closed).
 	MaxPayoutPerTxUSD        float64
 	MaxPayoutPerDayUSD       float64
+
+	probeRateMu sync.Mutex
+	probeHits   map[string][]time.Time
+}
+
+func (rt *SellerMarketRuntime) allowProbe(key string, cost int, now time.Time) bool {
+	if rt == nil || cost <= 0 {
+		return true
+	}
+	if cost > sellerMaxProbesPerMinute {
+		return false
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	cutoff := now.Add(-time.Minute)
+	rt.probeRateMu.Lock()
+	defer rt.probeRateMu.Unlock()
+	if rt.probeHits == nil {
+		rt.probeHits = make(map[string][]time.Time)
+	}
+	if len(rt.probeHits) > 4096 {
+		for k, ts := range rt.probeHits {
+			if len(ts) == 0 || !ts[len(ts)-1].After(cutoff) {
+				delete(rt.probeHits, k)
+			}
+		}
+	}
+	existing := rt.probeHits[key]
+	pruned := existing[:0]
+	for _, t := range existing {
+		if t.After(cutoff) {
+			pruned = append(pruned, t)
+		}
+	}
+	if len(pruned)+cost > sellerMaxProbesPerMinute {
+		rt.probeHits[key] = pruned
+		return false
+	}
+	for i := 0; i < cost; i++ {
+		pruned = append(pruned, now)
+	}
+	rt.probeHits[key] = pruned
+	return true
 }
 
 // SetSellerMarket installs the seller marketplace runtime on the gateway Server
@@ -141,14 +191,18 @@ func (s *Server) sellerProviders() []sellermarket.ProviderSpec {
 			continue
 		}
 		baseURL := ""
+		upstreamID := strings.TrimSpace(m.UpstreamID)
 		if len(m.Upstreams) > 0 {
 			baseURL = m.Upstreams[0].BaseURL
+			if upstreamID == "" {
+				upstreamID = strings.TrimSpace(m.Upstreams[0].UpstreamID)
+			}
 		} else {
 			baseURL = m.BaseURL
 		}
 		hints = append(hints, sellermarket.CatalogModelHint{
 			ModelID:         m.ID,
-			UpstreamID:      m.UpstreamID,
+			UpstreamID:      upstreamID,
 			UpstreamBaseURL: baseURL,
 			Aliases:         m.Aliases,
 		})
@@ -181,6 +235,55 @@ func decodeSellerJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
 	return true
 }
 
+// decodeOptionalSellerJSON handles chunked / HTTP/2 requests cleanly by reading
+// bounded body bytes and allowing empty bodies while validating non-empty JSON strictly.
+func decodeOptionalSellerJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
+	if r.Body == nil {
+		return true
+	}
+	raw, err := io.ReadAll(io.LimitReader(r.Body, sellerMaxBodyBytes+1))
+	if err != nil || len(raw) > sellerMaxBodyBytes {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Invalid or oversized JSON request body")
+		return false
+	}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return true
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Invalid JSON request body")
+		return false
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Unexpected trailing JSON")
+		return false
+	}
+	return true
+}
+
+func uniqueNonEmptyStrings(items []string) []string {
+	if len(items) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(items))
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		trimmed := strings.TrimSpace(item)
+		if trimmed == "" {
+			continue
+		}
+		key := strings.ToLower(trimmed)
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, trimmed)
+	}
+	return out
+}
+
 // GET /v1/seller/providers
 func (s *Server) handleSellerProviders(w http.ResponseWriter, r *http.Request) {
 	setNoStoreHeaders(w.Header())
@@ -200,11 +303,11 @@ func (s *Server) handleSellerProviders(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// GET /v1/seller/auth/challenge?address=0x...
+// POST /v1/seller/auth/challenge
 func (s *Server) handleSellerAuthChallenge(w http.ResponseWriter, r *http.Request) {
 	setNoStoreHeaders(w.Header())
-	if r.Method != http.MethodGet {
-		w.Header().Set("Allow", http.MethodGet)
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
 		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
 		return
 	}
@@ -213,10 +316,21 @@ func (s *Server) handleSellerAuthChallenge(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "seller_marketplace_unavailable", "Seller marketplace is not enabled")
 		return
 	}
-	address := strings.TrimSpace(r.URL.Query().Get("address"))
-	ch, err := sellermarket.CreateSIWEChallenge(r.Context(), rt.Store, address, s.now().UTC())
+	var req struct {
+		Address string `json:"address"`
+	}
+	if !decodeSellerJSON(w, r, &req) {
+		return
+	}
+	ipBucket := auth.NormalizeIPBucket(s.clientIP(r))
+	ch, err := sellermarket.CreateSIWEChallengeWithCap(r.Context(), rt.Store, req.Address, ipBucket, sellermarket.DefaultMaxChallengeIP, s.now().UTC())
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_wallet_address", err.Error())
+		if errors.Is(err, sellermarket.ErrChallengeRateLimited) {
+			w.Header().Set("Retry-After", "60")
+			writeError(w, http.StatusTooManyRequests, "rate_limit_error", "seller_challenge_rate_limited", "Too many active seller authentication challenges from this IP; wait a minute and retry.")
+			return
+		}
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_wallet_address", "Valid EVM Base address required.")
 		return
 	}
 	setNoStoreHeaders(w.Header())
@@ -253,7 +367,7 @@ func (s *Server) handleSellerAuthKeys(w http.ResponseWriter, r *http.Request) {
 	}
 	key, meta, err := sellermarket.VerifySIWEAndMintKey(r.Context(), rt.Store, req.Address, req.Nonce, req.Signature, req.Label, s.now().UTC())
 	if err != nil {
-		writeError(w, http.StatusUnauthorized, "authentication_error", "siwe_verification_failed", err.Error())
+		writeError(w, http.StatusUnauthorized, "authentication_error", "siwe_verification_failed", "Wallet signature verification failed.")
 		return
 	}
 	setNoStoreHeaders(w.Header())
@@ -276,10 +390,15 @@ func (s *Server) handleSellerDiscover(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
 		return
 	}
-	if _, ok := s.authenticateSeller(w, r); !ok {
+	seller, ok := s.authenticateSeller(w, r)
+	if !ok {
 		return
 	}
 	rt := s.getSellerMarket()
+	if rt == nil || rt.Prober == nil {
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "seller_marketplace_unavailable", "Seller marketplace is not enabled")
+		return
+	}
 
 	var req struct {
 		ProviderID string   `json:"provider_id"`
@@ -301,7 +420,7 @@ func (s *Server) handleSellerDiscover(w http.ResponseWriter, r *http.Request) {
 		msg := "That provider isn't on the allowlist."
 		if !errors.Is(err, sellermarket.ErrProviderNotSupported) {
 			code = "invalid_base_url"
-			msg = err.Error()
+			msg = "Unsupported region, project, or provider base URL."
 		}
 		writeError(w, http.StatusBadRequest, "invalid_request_error", code, msg)
 		return
@@ -314,7 +433,21 @@ func (s *Server) handleSellerDiscover(w http.ResponseWriter, r *http.Request) {
 		spec.SupportedModels = liveSpec.SupportedModels
 	}
 
-	candidates := filterCandidateModels(spec.SupportedModels, req.Models)
+	reqModels := uniqueNonEmptyStrings(req.Models)
+	if len(reqModels) > sellerMaxModelsPerRequest {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", fmt.Sprintf("At most %d models per request.", sellerMaxModelsPerRequest))
+		return
+	}
+	candidates := filterCandidateModels(spec.SupportedModels, reqModels)
+	if len(candidates) > sellerMaxModelsPerRequest {
+		candidates = candidates[:sellerMaxModelsPerRequest]
+	}
+	if !rt.allowProbe(seller.SellerAccountID, max(len(candidates), 1), s.now().UTC()) {
+		w.Header().Set("Retry-After", "60")
+		writeError(w, http.StatusTooManyRequests, "rate_limit_error", "seller_probe_rate_limited", "Too many provider key probes; wait a minute before retrying.")
+		return
+	}
+
 	results := make([]map[string]any, 0, len(candidates))
 	passed := 0
 	var firstErrCode, firstErrMsg string
@@ -406,13 +539,24 @@ func (s *Server) handleSellerOffers(w http.ResponseWriter, r *http.Request) {
 		if !decodeSellerJSON(w, r, &req) {
 			return
 		}
-		if len(req.Models) == 0 {
+		uniqueModels := uniqueNonEmptyStrings(req.Models)
+		if len(uniqueModels) == 0 {
 			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", "models must be non-empty")
 			return
 		}
-		created := make([]sellermarket.Offer, 0, len(req.Models))
+		if len(uniqueModels) > sellerMaxModelsPerRequest {
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", fmt.Sprintf("At most %d models per bulk request.", sellerMaxModelsPerRequest))
+			return
+		}
+		if !rt.allowProbe(seller.SellerAccountID, len(uniqueModels), s.now().UTC()) {
+			w.Header().Set("Retry-After", "60")
+			writeError(w, http.StatusTooManyRequests, "rate_limit_error", "seller_probe_rate_limited", "Too many provider key probes; wait a minute before retrying.")
+			return
+		}
+		day := s.now().UTC().Format("2006-01-02")
+		created := make([]map[string]any, 0, len(uniqueModels))
 		failures := make([]map[string]any, 0)
-		for _, modelID := range req.Models {
+		for _, modelID := range uniqueModels {
 			o, code, msg, status := s.createSingleOffer(r.Context(), rt, seller, createOfferReq{
 				ProviderID:     req.ProviderID,
 				APIKey:         req.APIKey,
@@ -435,7 +579,7 @@ func (s *Server) handleSellerOffers(w http.ResponseWriter, r *http.Request) {
 				})
 				continue
 			}
-			created = append(created, o)
+			created = append(created, offerResponseMap(o, day))
 		}
 		if len(created) > 0 && rt.OrderBook != nil {
 			_ = rt.OrderBook.Reload(r.Context())
@@ -481,6 +625,11 @@ func (s *Server) handleSellerOffers(w http.ResponseWriter, r *http.Request) {
 		if !decodeSellerJSON(w, r, &req) {
 			return
 		}
+		if !rt.allowProbe(seller.SellerAccountID, 1, s.now().UTC()) {
+			w.Header().Set("Retry-After", "60")
+			writeError(w, http.StatusTooManyRequests, "rate_limit_error", "seller_probe_rate_limited", "Too many provider key probes; wait a minute before retrying.")
+			return
+		}
 		offer, code, msg, status := s.createSingleOffer(r.Context(), rt, seller, req)
 		if status != http.StatusCreated {
 			writeError(w, status, "invalid_request_error", code, msg)
@@ -498,12 +647,18 @@ func (s *Server) handleSellerOffers(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) createSingleOffer(ctx context.Context, rt *SellerMarketRuntime, seller sellerAuthContext, req createOfferReq) (sellermarket.Offer, string, string, int) {
+	if rt == nil || rt.Store == nil || rt.Vault == nil || rt.Prober == nil {
+		return sellermarket.Offer{}, "seller_marketplace_unavailable", "Seller marketplace is not enabled.", http.StatusServiceUnavailable
+	}
 	if err := sellermarket.ValidateKeyFormat(req.APIKey); err != nil {
 		return sellermarket.Offer{}, "invalid_key", "The provider rejected this key.", http.StatusBadRequest
 	}
 	spec, baseURL, err := sellermarket.ResolveProviderBaseURL(req.ProviderID, req.Region, req.Project)
 	if err != nil {
-		return sellermarket.Offer{}, "vendor_not_supported", "That provider isn't on the allowlist.", http.StatusBadRequest
+		if errors.Is(err, sellermarket.ErrProviderNotSupported) {
+			return sellermarket.Offer{}, "vendor_not_supported", "That provider isn't on the allowlist.", http.StatusBadRequest
+		}
+		return sellermarket.Offer{}, "invalid_base_url", "Unsupported region, project, or provider base URL.", http.StatusBadRequest
 	}
 	if !spec.LiveRoutingSupported || spec.RouteKind != sellermarket.RouteKindOpenAI {
 		return sellermarket.Offer{}, "provider_protocol_unsupported", "Direct Anthropic /v1/messages live routing is not yet enabled; use AWS Bedrock Mantle, GCP Vertex, or OpenRouter for Anthropic models.", http.StatusBadRequest
@@ -535,8 +690,10 @@ func (s *Server) createSingleOffer(ctx context.Context, rt *SellerMarketRuntime,
 	if payoutAddr == "" {
 		payoutAddr = seller.WalletAddress
 	}
-	if payoutAddr == "" {
-		if storedAddr, _, ok, _ := rt.Store.GetPayoutWallet(ctx, seller.SellerAccountID); ok {
+	hasBoundWallet := false
+	if storedAddr, _, ok, err := rt.Store.GetPayoutWallet(ctx, seller.SellerAccountID); err == nil && ok {
+		hasBoundWallet = true
+		if payoutAddr == "" {
 			payoutAddr = storedAddr
 		}
 	}
@@ -545,7 +702,18 @@ func (s *Server) createSingleOffer(ctx context.Context, rt *SellerMarketRuntime,
 	}
 	canonicalAddr, err := sellermarket.ValidateBaseAddress(payoutAddr)
 	if err != nil {
-		return sellermarket.Offer{}, "invalid_payout_address", err.Error(), http.StatusBadRequest
+		return sellermarket.Offer{}, "invalid_payout_address", "Valid EVM Base payout address required.", http.StatusBadRequest
+	}
+
+	if activeCount, err := rt.Store.CountOffersByAccount(ctx, seller.SellerAccountID); err != nil {
+		return sellermarket.Offer{}, "offer_create_failed", "Could not verify seller offer quota.", http.StatusInternalServerError
+	} else if activeCount >= sellerMaxOffersPerAccount {
+		return sellermarket.Offer{}, "too_many_offers", fmt.Sprintf("Maximum %d active offers per account.", sellerMaxOffersPerAccount), http.StatusBadRequest
+	}
+
+	fingerprint := rt.Vault.KeyFingerprint(req.APIKey)
+	if exists, err := rt.Store.OfferExistsByCredential(ctx, fingerprint, baseURL, modelSpec.ModelID); err == nil && exists {
+		return sellermarket.Offer{}, "duplicate_offer_for_credential", "This key already has an active offer for that model.", http.StatusConflict
 	}
 
 	// 1-request live probe before listing in the order book.
@@ -558,16 +726,17 @@ func (s *Server) createSingleOffer(ctx context.Context, rt *SellerMarketRuntime,
 		return sellermarket.Offer{}, pr.ErrorCode, pr.ErrorMessage, status
 	}
 
-	encKey, err := rt.Vault.Encrypt(req.APIKey, spec.ID)
+	idBytes := make([]byte, 8)
+	_, _ = rand.Read(idBytes)
+	offerID := "off_" + hex.EncodeToString(idBytes)
+	encKey, err := rt.Vault.Encrypt(req.APIKey, sellermarket.OfferAAD(seller.SellerAccountID, offerID, spec.ID, baseURL))
 	if err != nil {
 		return sellermarket.Offer{}, "vault_error", "Could not encrypt API key.", http.StatusInternalServerError
 	}
 
-	idBytes := make([]byte, 8)
-	_, _ = rand.Read(idBytes)
 	now := s.now().UTC()
 	offer := sellermarket.Offer{
-		ID:              "off_" + hex.EncodeToString(idBytes),
+		ID:              offerID,
 		SellerAccountID: seller.SellerAccountID,
 		ProviderID:      spec.ID,
 		BaseURL:         baseURL,
@@ -575,7 +744,7 @@ func (s *Server) createSingleOffer(ctx context.Context, rt *SellerMarketRuntime,
 		Model:           modelSpec.ModelID,
 		UpstreamModel:   modelSpec.UpstreamModelID,
 		EncryptedKey:    encKey,
-		KeyFingerprint:  rt.Vault.KeyFingerprint(req.APIKey),
+		KeyFingerprint:  fingerprint,
 		KeyLast4:        sellermarket.KeyLast4(req.APIKey),
 		PricingMode:     mode,
 		CostMultiplier:  mult,
@@ -596,7 +765,9 @@ func (s *Server) createSingleOffer(ctx context.Context, rt *SellerMarketRuntime,
 		}
 		return sellermarket.Offer{}, "offer_create_failed", "Could not create seller offer.", http.StatusInternalServerError
 	}
-	_ = rt.Store.SetPayoutWallet(ctx, seller.SellerAccountID, canonicalAddr, "manual")
+	if !hasBoundWallet {
+		_ = rt.Store.SetPayoutWallet(ctx, seller.SellerAccountID, canonicalAddr, "manual")
+	}
 	return created, "", "", http.StatusCreated
 }
 
@@ -706,7 +877,16 @@ func (s *Server) handleSellerOfferCheckAgain(w http.ResponseWriter, r *http.Requ
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "vendor_not_supported", "Provider is no longer allowlisted.")
 		return
 	}
-	apiKey, err := rt.Vault.Decrypt(offer.EncryptedKey, offer.ProviderID)
+	if rt == nil || rt.Store == nil || rt.Vault == nil || rt.Prober == nil {
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "seller_marketplace_unavailable", "Seller marketplace is not enabled")
+		return
+	}
+	if !rt.allowProbe(seller.SellerAccountID, 1, s.now().UTC()) {
+		w.Header().Set("Retry-After", "60")
+		writeError(w, http.StatusTooManyRequests, "rate_limit_error", "seller_probe_rate_limited", "Too many provider key probes; wait a minute before retrying.")
+		return
+	}
+	apiKey, err := rt.Vault.Decrypt(offer.EncryptedKey, sellermarket.OfferAAD(offer.SellerAccountID, offer.ID, offer.ProviderID, offer.BaseURL))
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "server_error", "vault_decrypt_failed", "Could not access stored key.")
 		return
@@ -836,10 +1016,8 @@ func (s *Server) handleSellerPayoutWithdraw(w http.ResponseWriter, r *http.Reque
 		Mode          string `json:"mode,omitempty"`
 		PayoutAddress string `json:"payout_address,omitempty"`
 	}
-	if r.ContentLength > 0 {
-		if !decodeSellerJSON(w, r, &req) {
-			return
-		}
+	if !decodeOptionalSellerJSON(w, r, &req) {
+		return
 	}
 	addr := strings.TrimSpace(req.PayoutAddress)
 	if addr == "" {
@@ -923,7 +1101,7 @@ func (s *Server) handleAdminSellerPayouts(w http.ResponseWriter, r *http.Request
 	}
 	items, err := rt.Store.ListAdminPayouts(r.Context(), statusFilter, limit)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_query", err.Error())
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_query", "Invalid payout query filter.")
 		return
 	}
 	out := make([]map[string]any, 0, len(items))
@@ -969,6 +1147,8 @@ func (s *Server) handleAdminSellerPayoutAction(w http.ResponseWriter, r *http.Re
 			switch {
 			case errors.Is(err, sellermarket.ErrInvalidTxHash):
 				writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_tx_hash", "tx_hash must be a 0x-prefixed 32-byte hex hash")
+			case errors.Is(err, sellermarket.ErrDuplicateTxHash):
+				writeError(w, http.StatusConflict, "invalid_request_error", "duplicate_tx_hash", "tx_hash is already recorded on another payout")
 			case errors.Is(err, sellermarket.ErrPayoutNotFound):
 				writeError(w, http.StatusNotFound, "invalid_request_error", "payout_not_found", "Payout not found")
 			case errors.Is(err, sellermarket.ErrInvalidPayoutTransition):
@@ -989,10 +1169,8 @@ func (s *Server) handleAdminSellerPayoutAction(w http.ResponseWriter, r *http.Re
 		var req struct {
 			Reason string `json:"reason,omitempty"`
 		}
-		if r.ContentLength > 0 {
-			if !decodeSellerJSON(w, r, &req) {
-				return
-			}
+		if !decodeOptionalSellerJSON(w, r, &req) {
+			return
 		}
 		updated, err := rt.Store.FailPayoutAndRelease(r.Context(), payoutID, req.Reason, s.now().UTC())
 		if err != nil {

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -205,25 +206,31 @@ func buildProbeRequest(routeKind, baseURL, upstreamModel, apiKey string) (string
 	}, err
 }
 
+var probeSnapshotSuffixRe = regexp.MustCompile(`^(\d{8}|\d{4}-\d{2}-\d{2}|v\d+(:\d+)?|latest)$`)
+
 func probeModelMatches(expected ProviderModel, reported string) bool {
 	rep := normalizeModelMatchToken(reported)
 	if rep == "" {
 		return false
 	}
-	expUp := normalizeModelMatchToken(expected.UpstreamModelID)
-	expCan := normalizeModelMatchToken(expected.ModelID)
-	if rep == expUp || rep == expCan {
-		return true
+	candidates := []string{normalizeModelMatchToken(expected.UpstreamModelID), normalizeModelMatchToken(expected.ModelID)}
+	if idx := strings.LastIndex(expected.ModelID, "/"); idx >= 0 {
+		candidates = append(candidates, normalizeModelMatchToken(expected.ModelID[idx+1:]))
 	}
-	// Providers often append dated snapshot suffixes (e.g. claude-sonnet-4-6-20260514 or gpt-5.4-2026-03-01).
-	if strings.HasPrefix(rep, expUp) || strings.HasPrefix(expUp, rep) {
-		return true
-	}
-	// Match after provider prefix stripping (e.g. "anthropic/claude-sonnet-4.6" vs "claude-sonnet-4-6").
-	if idx := strings.LastIndex(expCan, "/"); idx >= 0 {
-		shortCan := normalizeModelMatchToken(expCan[idx+1:])
-		if shortCan != "" && (rep == shortCan || strings.HasPrefix(rep, shortCan)) {
+	for _, base := range candidates {
+		if base == "" {
+			continue
+		}
+		if rep == base {
 			return true
+		}
+		// Accept only strict dated/versioned snapshots (e.g. gpt-5-4-2026-08-01 or claude-opus-4-6-20260514),
+		// rejecting weaker-variant suffixes like -mini, -nano, -lite, or -flash.
+		if strings.HasPrefix(rep, base+"-") {
+			suffix := strings.TrimPrefix(rep, base+"-")
+			if probeSnapshotSuffixRe.MatchString(suffix) {
+				return true
+			}
 		}
 	}
 	return false

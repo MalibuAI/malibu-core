@@ -405,14 +405,19 @@ func (m *routerBackendManager) sellerMarketplace() (*sellermarket.OrderBook, *ht
 	return book, client, accrual
 }
 
-// sellerTargetsForModel returns active, healthy, OpenAI-compatible seller offers
-// matching modelCfg.ID (or any configured alias), sorted cheapest effective cost
-// first (cost_multiplier undercuts -> buyback), ready to prepend ahead of Malibu's
-// own router_backend upstreams.
-func (m *routerBackendManager) sellerTargetsForModel(modelCfg config.RouterBackendModelConfig, now time.Time) []routedUpstreamTarget {
+const maxSellerAttemptsPerRequest = 2
+
+// sellerTargetsForModel returns up to maxAttempts active, healthy, OpenAI-compatible
+// seller offers matching modelCfg.ID (or any configured alias), excluding self-dealing
+// offers (buyerAccountID == sellerAccountID), re-validating provider allowlist URLs,
+// and decrypting keys lazily only for the capped attempt set.
+func (m *routerBackendManager) sellerTargetsForModel(modelCfg config.RouterBackendModelConfig, buyerAccountID string, maxAttempts int, now time.Time) []routedUpstreamTarget {
 	book, _, _ := m.sellerMarketplace()
 	if book == nil {
 		return nil
+	}
+	if maxAttempts <= 0 {
+		maxAttempts = maxSellerAttemptsPerRequest
 	}
 	keys := make([]string, 0, 1+len(modelCfg.Aliases))
 	keys = append(keys, modelCfg.ID)
@@ -421,10 +426,20 @@ func (m *routerBackendManager) sellerTargetsForModel(modelCfg config.RouterBacke
 	if len(offers) == 0 {
 		return nil
 	}
-	out := make([]routedUpstreamTarget, 0, len(offers))
+	out := make([]routedUpstreamTarget, 0, min(maxAttempts, len(offers)))
 	for i := range offers {
 		o := offers[i]
 		if o.RouteKind != sellermarket.RouteKindOpenAI {
+			continue
+		}
+		if buyerAccountID != "" && o.SellerAccountID == buyerAccountID {
+			continue
+		}
+		spec, ok := sellermarket.LookupProvider(o.ProviderID)
+		if !ok || !spec.LiveRoutingSupported {
+			continue
+		}
+		if err := sellermarket.ValidateAllowlistedURL(spec, o.BaseURL); err != nil {
 			continue
 		}
 		apiKey, err := book.DecryptOfferKey(o)
@@ -439,27 +454,40 @@ func (m *routerBackendManager) sellerTargetsForModel(modelCfg config.RouterBacke
 			headerTimeout: resolveRoutedHeaderTimeout(0, modelCfg.HeaderTimeoutSeconds, m.cfg.HeaderTimeoutSeconds, defaultRoutedUpstreamHeaderTimer),
 			sellerOffer:   &offerCopy,
 		})
+		if len(out) >= maxAttempts {
+			break
+		}
 	}
 	return out
 }
 
-// isSellerRouteEligible enforces route isolation using real Malibu privacy,
-// TEE, wholesale, and funding signals:
-//   - Exclude any non-pool privacy request (operator_constrained_beta_v1, etc.)
-//   - Exclude TEE-routed models (EHBPEnabled && EHBPUpstreamURL != "")
-//   - Exclude wholesale-SLA requests (admitResp.WholesaleApplied)
-//   - Restrict to paid traffic only (admitResp.Funding == "prepaid")
-func isSellerRouteEligible(requestedPrivacy string, modelCfg config.RouterBackendModelConfig, admitResp routedBillingAdmitResponse) bool {
-	if requestedPrivacy != "" && requestedPrivacy != privacyModePool {
+// isSellerRouteEligible enforces strict fail-closed route isolation across privacy,
+// TEE, wholesale, video, Anthropic-native hints, funding, and promo credits:
+//   - Requires valid pool privacy mode (never empty/malformed/non-pool)
+//   - Excludes X-MacProvider-Privacy-Class, X-Malibu-Sort: privacy, and wholesale accounts
+//   - Excludes TEE-routed models, wholesale-SLA admits, video-input, and Anthropic-native hints
+//   - Restricts strictly to non-promo USDC prepaid traffic (PromoBoundCredits == 0)
+func isSellerRouteEligible(
+	requestedPrivacy string,
+	privacyOK bool,
+	hasPrivacyClass bool,
+	sortMode string,
+	isWholesale bool,
+	hasVideo bool,
+	hasAnthropicNativeHints bool,
+	modelCfg config.RouterBackendModelConfig,
+	admitResp routedBillingAdmitResponse,
+) bool {
+	if !privacyOK || requestedPrivacy != privacyModePool {
 		return false
 	}
-	if isTEERoutedModel(modelCfg) {
+	if hasPrivacyClass || sortMode == sortModePrivacy || isWholesale || hasVideo || hasAnthropicNativeHints {
 		return false
 	}
-	if admitResp.WholesaleApplied {
+	if isTEERoutedModel(modelCfg) || admitResp.WholesaleApplied {
 		return false
 	}
-	if admitResp.Funding != "prepaid" {
+	if admitResp.Funding != "prepaid" || admitResp.PromoBoundCredits > 0 {
 		return false
 	}
 	return true
@@ -1029,6 +1057,7 @@ type routedBillingAdmitResponse struct {
 	Funding                     string `json:"funding"`
 	Day                         string `json:"day"`
 	BoundCredits                int64  `json:"bound_credits"`
+	PromoBoundCredits           int64  `json:"promo_bound_credits,omitempty"`
 	PromptRatePerMtok           int64  `json:"prompt_rate_per_mtok"`
 	PromptCacheHitRatePerMtok   int64  `json:"prompt_cache_hit_rate_per_mtok"`
 	CompletionRateMtok          int64  `json:"completion_rate_per_mtok"`
@@ -1077,15 +1106,15 @@ func routedCloseCachedTokens(cached, hitRatePerMtok int64) int64 {
 // strictly and does not know the field; the current coordinator reads a
 // missing value as 0. The other fields are the pre-#102 set.
 type routedBillingCloseRequest struct {
-	HoldID             string                   `json:"hold_id"`
-	PromptTokens       int64                    `json:"prompt_tokens"`
-	CachedPromptTokens int64                    `json:"cached_prompt_tokens,omitempty"`
-	CompletionTokens   int64                    `json:"completion_tokens"`
-	VideoInput         *routedVideoInputPayload `json:"video_input,omitempty"`
-	UseBound           bool                     `json:"use_bound"`
-	SettleReason       string                   `json:"settle_reason"`
-	SupplierOfferID    string                   `json:"supplier_offer_id,omitempty"`
-	SellerEarnedUSD    float64                  `json:"seller_earned_usd,omitempty"`
+	HoldID              string                   `json:"hold_id"`
+	PromptTokens        int64                    `json:"prompt_tokens"`
+	CachedPromptTokens  int64                    `json:"cached_prompt_tokens,omitempty"`
+	CompletionTokens    int64                    `json:"completion_tokens"`
+	VideoInput          *routedVideoInputPayload `json:"video_input,omitempty"`
+	UseBound            bool                     `json:"use_bound"`
+	SettleReason        string                   `json:"settle_reason"`
+	SupplierOfferID     string                   `json:"supplier_offer_id,omitempty"`
+	SellerEarnedCredits int64                    `json:"seller_earned_credits,omitempty"`
 }
 
 type routedBillingCloseResponse struct {
@@ -1101,8 +1130,11 @@ type routedBillingCloseResponse struct {
 	VideoCredits              int64  `json:"video_credits,omitempty"`
 	VideoVisualTokensDeducted int64  `json:"video_visual_tokens_deducted,omitempty"`
 	GrossCredits              int64  `json:"gross_credits"`
+	USDCChargeCredits         int64  `json:"usdc_charge_credits,omitempty"`
 	ProviderCredits           int64  `json:"provider_credits"`
 	OperatorCredits           int64  `json:"operator_credits"`
+	SupplierOfferID           string `json:"supplier_offer_id,omitempty"`
+	SellerEarnedCredits       int64  `json:"seller_earned_credits,omitempty"`
 	SettleReason              string `json:"settle_reason"`
 }
 
@@ -2345,6 +2377,10 @@ func newRoutedChatRequest(ctx context.Context, target routedUpstreamTarget, body
 		reqCtx = httptrace.WithClientTrace(ctx, trace)
 	}
 	upURL := target.baseURL + "/v1/chat/completions"
+	if target.sellerOffer != nil {
+		// Curated seller BaseURLs already include their API version prefix (/v1, /v4, /openai, /openapi).
+		upURL = strings.TrimRight(target.baseURL, "/") + "/chat/completions"
+	}
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, upURL, bytes.NewReader(bodyBytes))
 	if err != nil {
 		return nil, err
@@ -2642,11 +2678,13 @@ func (s *Server) dispatchRoutedChat(
 	defer untrack()
 
 	// Prepend eligible seller offers ONLY after admitRoutedBilling returns the
-	// authoritative Funding and WholesaleApplied flags, and after checking real
-	// Malibu privacy and TEE route guards.
-	reqPrivacy, _ := requestedPrivacyMode(r)
-	if isSellerRouteEligible(reqPrivacy, modelCfg, admitResp) {
-		if sellerTargets := s.routerBackend.sellerTargetsForModel(modelCfg, now); len(sellerTargets) > 0 {
+	// authoritative Funding, PromoBoundCredits, and WholesaleApplied flags, and after
+	// enforcing fail-closed Malibu privacy, TEE, wholesale, video, and native-hint guards.
+	reqPrivacy, reqPrivacyOK := requestedPrivacyMode(r)
+	hasPrivacyClass := len(r.Header.Values(privacyClassHeader)) > 0
+	hasVideo := hasVideoParts || videoMeter != nil || admitResp.VideoPricingMode != ""
+	if isSellerRouteEligible(reqPrivacy, reqPrivacyOK, hasPrivacyClass, sortMode, s.isWholesaleAccount(subject.AccountID), hasVideo, nativeHints != nil, modelCfg, admitResp) {
+		if sellerTargets := s.routerBackend.sellerTargetsForModel(modelCfg, subject.AccountID, maxSellerAttemptsPerRequest, now); len(sellerTargets) > 0 {
 			targets = append(sellerTargets, targets...)
 		}
 	}
@@ -2680,29 +2718,58 @@ func (s *Server) dispatchRoutedChat(
 			UseBound:           useBound,
 			SettleReason:       reason,
 		}
-		var pendingAccrual *sellermarket.AccrualInput
-		if servedSellerOffer != nil && reason == "completed" && admitResp.Funding == "prepaid" {
+		var (
+			pendingAccrual *sellermarket.AccrualInput
+			sellerFactor   float64
+			earnedCredits  int64
+		)
+		sellerBillableReason := reason == "completed" || reason == "client_disconnect_with_usage" || reason == "completed_without_usage"
+		if servedSellerOffer != nil && sellerBillableReason && admitResp.Funding == "prepaid" && admitResp.PromoBoundCredits == 0 {
+			clampedPrompt := promptTok
+			if promptBound > 0 && clampedPrompt > promptBound {
+				clampedPrompt = promptBound
+			}
+			clampedComp := compTok
+			if effectiveMaxTokens > 0 && clampedComp > effectiveMaxTokens {
+				clampedComp = effectiveMaxTokens
+			}
+			clampedCached := cachedTok
+			if clampedCached > clampedPrompt {
+				clampedCached = clampedPrompt
+			}
+			globalMult := 1.0
+			if admitResp.GlobalMultiplierPPM > 0 {
+				globalMult = float64(admitResp.GlobalMultiplierPPM) / 1_000_000.0
+			}
+			sellerFactor = servedSellerOffer.EffectiveCostFactor()
 			earnedUSD := sellermarket.ComputeSellerEarnedUSD(
-				promptTok,
-				cachedTok,
-				compTok,
-				float64(admitResp.PromptRatePerMtok)/1_000_000.0,
-				float64(admitResp.PromptCacheHitRatePerMtok)/1_000_000.0,
-				float64(admitResp.CompletionRateMtok)/1_000_000.0,
+				clampedPrompt,
+				clampedCached,
+				clampedComp,
+				(float64(admitResp.PromptRatePerMtok)/1_000_000.0)*globalMult,
+				(float64(admitResp.PromptCacheHitRatePerMtok)/1_000_000.0)*globalMult,
+				(float64(admitResp.CompletionRateMtok)/1_000_000.0)*globalMult,
 				*servedSellerOffer,
 			)
+			earnedCredits = int64(math.Round(earnedUSD * 1_000_000.0))
+			if admitResp.BoundCredits > 0 {
+				boundSellerCap := int64(math.Floor(float64(admitResp.BoundCredits) * sellerFactor))
+				if earnedCredits > boundSellerCap {
+					earnedCredits = boundSellerCap
+				}
+			}
 			reqBody.SupplierOfferID = servedSellerOffer.ID
-			reqBody.SellerEarnedUSD = earnedUSD
+			reqBody.SellerEarnedCredits = earnedCredits
 			pendingAccrual = &sellermarket.AccrualInput{
 				OfferID:            servedSellerOffer.ID,
 				SellerAccountID:    servedSellerOffer.SellerAccountID,
 				RequestID:          reqID,
 				Model:              modelCfg.ID,
-				PromptTokens:       promptTok,
-				CachedPromptTokens: cachedTok,
-				CompletionTokens:   compTok,
+				PromptTokens:       clampedPrompt,
+				CachedPromptTokens: clampedCached,
+				CompletionTokens:   clampedComp,
 				LatencyMS:          servedLatencyMS,
-				SellerEarnedUSD:    earnedUSD,
+				SellerEarnedUSD:    float64(earnedCredits) / 1_000_000.0,
 				PayoutAddress:      servedSellerOffer.PayoutAddress,
 				CreatedAt:          s.now().UTC(),
 			}
@@ -2718,10 +2785,25 @@ func (s *Server) dispatchRoutedChat(
 				lastCloseResp = closeResp
 			}
 			if cErr == nil || cErr.Status == http.StatusNotFound || cErr.Status == http.StatusConflict {
-				// Enqueue seller accrual ONLY after CloseRoutedHold succeeds (cErr == nil).
-				if cErr == nil && pendingAccrual != nil {
-					if _, _, accrual := s.routerBackend.sellerMarketplace(); accrual != nil {
-						accrual.Enqueue(*pendingAccrual)
+				// Enqueue seller accrual ONLY after CloseRoutedHold succeeds AND only from
+				// settled USDC charges (never promo credits or clamped-below-requested credits).
+				if cErr == nil && pendingAccrual != nil && closeResp.USDCChargeCredits > 0 {
+					settledCap := int64(math.Floor(float64(closeResp.USDCChargeCredits) * sellerFactor))
+					if closeResp.USDCChargeCredits < settledCap {
+						settledCap = closeResp.USDCChargeCredits
+					}
+					finalCredits := earnedCredits
+					if settledCap < finalCredits {
+						finalCredits = settledCap
+					}
+					if finalCredits > 0 {
+						pendingAccrual.PromptTokens = closeResp.PromptTokens
+						pendingAccrual.CachedPromptTokens = closeResp.CachedPromptTokens
+						pendingAccrual.CompletionTokens = closeResp.CompletionTokens
+						pendingAccrual.SellerEarnedUSD = float64(finalCredits) / 1_000_000.0
+						if _, _, accrual := s.routerBackend.sellerMarketplace(); accrual != nil {
+							accrual.Enqueue(*pendingAccrual)
+						}
 					}
 				}
 				s.sealSettlementEffect(journal.Key{
@@ -2756,6 +2838,14 @@ func (s *Server) dispatchRoutedChat(
 			RoutedModel:                     modelCfg.ID,
 			RoutedFunding:                   admitResp.Funding,
 			RoutedDay:                       admitResp.Day,
+		}
+		if pendingAccrual != nil && earnedCredits > 0 {
+			closeRec.RoutedSupplierOfferID = pendingAccrual.OfferID
+			closeRec.RoutedSellerAccountID = pendingAccrual.SellerAccountID
+			closeRec.RoutedSellerPayoutAddress = pendingAccrual.PayoutAddress
+			closeRec.RoutedSellerEarnedCredits = earnedCredits
+			closeRec.RoutedSellerFactorPPM = int64(math.Round(sellerFactor * 1_000_000.0))
+			closeRec.RoutedSellerLatencyMS = pendingAccrual.LatencyMS
 		}
 		if videoClose != nil {
 			closeRec.RoutedVideoDurationSeconds = videoClose.DurationSeconds
@@ -3036,6 +3126,13 @@ func (s *Server) dispatchRoutedChat(
 		defer cancelWin()
 	}
 
+	var activeSellerRelease func()
+	defer func() {
+		if activeSellerRelease != nil {
+			activeSellerRelease()
+		}
+	}()
+
 	for i := startIdx; resp == nil && i < len(targets); i++ {
 		target := targets[i]
 		if r.Context().Err() != nil {
@@ -3062,22 +3159,37 @@ func (s *Server) dispatchRoutedChat(
 		}
 
 		sellerBook, isolatedSellerClient, _ := s.routerBackend.sellerMarketplace()
+		if target.sellerOffer != nil && isolatedSellerClient == nil {
+			// Fail closed: never route seller credentials/prompts over Malibu's un-isolated httpClient.
+			continue
+		}
 		var releaseSellerSlot func()
 		if target.sellerOffer != nil && sellerBook != nil {
 			rel, okSlot := sellerBook.AcquireSlot(target.sellerOffer.ID, s.now().UTC())
 			if !okSlot {
 				continue
 			}
-			releaseSellerSlot = rel
+			var relOnce sync.Once
+			releaseSellerSlot = func() { relOnce.Do(rel) }
+			activeSellerRelease = releaseSellerSlot
 		}
 
 		attemptBody := upstreamBody
-		if target.upstreamID != primaryUpstreamID {
+		if target.upstreamID != primaryUpstreamID || target.sellerOffer != nil {
 			attemptCacheKey := s.routerBackend.cacheKeyFor(subject.CacheScope, target.upstreamID, now)
-			rebuilt, buildErr := buildRoutedRequestPayloadWithHints(rawBody, chat, modelCfg, target.upstreamID, effectiveMaxTokens, attemptCacheKey, nativeHints, anthropicCacheSaltFor(subject.CacheScope, attemptCacheKey))
+			attemptSalt := anthropicCacheSaltFor(subject.CacheScope, attemptCacheKey)
+			attemptHints := nativeHints
+			if target.sellerOffer != nil {
+				// Never leak buyer cache scopes or Anthropic proxy fields to third-party seller keys.
+				attemptCacheKey = ""
+				attemptSalt = ""
+				attemptHints = nil
+			}
+			rebuilt, buildErr := buildRoutedRequestPayloadWithHints(rawBody, chat, modelCfg, target.upstreamID, effectiveMaxTokens, attemptCacheKey, attemptHints, attemptSalt)
 			if buildErr != nil {
 				if releaseSellerSlot != nil {
 					releaseSellerSlot()
+					activeSellerRelease = nil
 				}
 				lastCloseReason = "request_build_failed"
 				lastHTTPStatus = http.StatusServiceUnavailable
@@ -3090,7 +3202,7 @@ func (s *Server) dispatchRoutedChat(
 		}
 
 		attemptClient := httpClient
-		if target.sellerOffer != nil && isolatedSellerClient != nil {
+		if target.sellerOffer != nil {
 			attemptClient = isolatedSellerClient
 		} else if target.headerTimeout > 0 {
 			attemptClient = s.routerBackend.clientForAttempt(target.headerTimeout, chat.Stream)
@@ -3101,6 +3213,7 @@ func (s *Server) dispatchRoutedChat(
 		if reqErr != nil {
 			if releaseSellerSlot != nil {
 				releaseSellerSlot()
+				activeSellerRelease = nil
 			}
 			lastCloseReason = "request_build_failed"
 			lastHTTPStatus = http.StatusServiceUnavailable
@@ -3117,6 +3230,7 @@ func (s *Server) dispatchRoutedChat(
 			releaseLeg()
 			if releaseSellerSlot != nil {
 				releaseSellerSlot()
+				activeSellerRelease = nil
 			}
 			reqSent := wroteRequest.Load()
 			if r.Context().Err() != nil {
@@ -3133,9 +3247,17 @@ func (s *Server) dispatchRoutedChat(
 			if target.sellerOffer != nil && sellerBook != nil {
 				status := http.StatusBadGateway
 				reason := "upstream_transport_error"
+				lastCloseReason = "upstream_transport_error"
+				lastHTTPStatus = http.StatusBadGateway
+				lastErrType = "api_error"
+				lastErrCode = "routed_backend_unavailable"
+				lastErrMsg = "Routed backend request failed"
 				if errors.Is(upCtx.Err(), context.DeadlineExceeded) || isTimeoutError(doErr) {
 					status = http.StatusGatewayTimeout
 					reason = "upstream_timeout"
+					lastCloseReason = "upstream_header_timeout"
+					lastHTTPStatus = http.StatusGatewayTimeout
+					lastErrMsg = "Routed backend request timed out"
 				}
 				_, _ = sellerBook.RecordFailure(context.Background(), target.sellerOffer.ID, status, reason, s.now().UTC())
 				if upCtx.Err() != nil {
@@ -3179,15 +3301,9 @@ func (s *Server) dispatchRoutedChat(
 
 		if attemptResp.StatusCode == http.StatusOK {
 			if !chat.Stream {
-				if releaseSellerSlot != nil {
-					defer releaseSellerSlot()
-				}
 				if target.sellerOffer != nil {
 					servedSellerOffer = target.sellerOffer
 					servedLatencyMS = time.Since(attemptStart).Milliseconds()
-					if sellerBook != nil {
-						_ = sellerBook.RecordSuccess(context.Background(), target.sellerOffer.ID, s.now().UTC())
-					}
 				}
 				resp = attemptResp
 				endpoint = target.baseURL
@@ -3213,17 +3329,12 @@ func (s *Server) dispatchRoutedChat(
 				keepThinkingFor(target.upstreamID),
 			)
 			if probeErr == nil {
-				if releaseSellerSlot != nil {
-					defer releaseSellerSlot()
-				}
 				if target.sellerOffer != nil {
 					servedSellerOffer = target.sellerOffer
 					servedLatencyMS = probe.ttft.Milliseconds()
-					if sellerBook != nil {
-						_ = sellerBook.RecordSuccess(context.Background(), target.sellerOffer.ID, s.now().UTC())
-					}
+				} else {
+					s.routerBackend.recordTTFT(modelCfg, target.baseURL, promptBound, probe.ttft, s.now().UTC())
 				}
-				s.routerBackend.recordTTFT(modelCfg, target.baseURL, promptBound, probe.ttft, s.now().UTC())
 				resp = attemptResp
 				endpoint = target.baseURL
 				servedUpstreamID = target.upstreamID
@@ -3235,18 +3346,9 @@ func (s *Server) dispatchRoutedChat(
 			releaseLeg()
 			if releaseSellerSlot != nil {
 				releaseSellerSlot()
+				activeSellerRelease = nil
 			}
 			_ = attemptResp.Body.Close()
-			if target.sellerOffer != nil && sellerBook != nil {
-				status := http.StatusBadGateway
-				if probe.isRateLimitError {
-					status = http.StatusTooManyRequests
-				} else if probe.isTTFTTimeout {
-					status = http.StatusGatewayTimeout
-				}
-				_, _ = sellerBook.RecordFailure(context.Background(), target.sellerOffer.ID, status, "pre_token_stream_error", s.now().UTC())
-				continue
-			}
 			if r.Context().Err() != nil {
 				closeHold(0, 0, 0, true, "client_disconnect_after_dispatch")
 				demand.markTerminalOutcome(0, 0, "client_disconnect", true)
@@ -3260,12 +3362,28 @@ func (s *Server) dispatchRoutedChat(
 				lastErrMsg = "Routed backend request timed out"
 				break
 			}
+			if target.sellerOffer != nil && sellerBook != nil {
+				status := http.StatusBadGateway
+				if probe.isRateLimitError {
+					status = http.StatusTooManyRequests
+				} else if probe.isTTFTTimeout {
+					status = http.StatusGatewayTimeout
+				}
+				_, _ = sellerBook.RecordFailure(context.Background(), target.sellerOffer.ID, status, "pre_token_stream_error", s.now().UTC())
+				lastCloseReason = "upstream_sse_error"
+				lastHTTPStatus = status
+				lastErrType = "api_error"
+				lastErrCode = "routed_backend_unavailable"
+				lastErrMsg = "Routed backend temporarily unavailable"
+				continue
+			}
 			recordProbeFailure(target, probe, time.Since(attemptStart))
 			continue
 		}
 
 		if releaseSellerSlot != nil {
 			releaseSellerSlot()
+			activeSellerRelease = nil
 		}
 		retryAfter := parseRetryAfterDuration(attemptResp.Header.Get("Retry-After"), s.now().UTC())
 		_, _ = io.Copy(io.Discard, io.LimitReader(attemptResp.Body, 64<<10))
@@ -3273,23 +3391,21 @@ func (s *Server) dispatchRoutedChat(
 		releaseLeg()
 		elapsed := time.Since(attemptStart)
 
-		// Zero buyer-visible errors from seller keys: any pre-first-byte
-		// 401/402/403/429/5xx immediately backs off the seller offer and falls
-		// through to the next seller offer or Malibu's own router_backend upstreams.
+		// Zero buyer-visible errors from seller keys: any non-200 status (including 3xx,
+		// 400, 401, 402, 403, 404, 413, 422, 429, 5xx) immediately falls through to the next
+		// seller offer or Malibu's own upstreams without touching Malibu's primary circuit breakers.
 		if target.sellerOffer != nil {
 			sc := attemptResp.StatusCode
-			if sc == http.StatusUnauthorized || sc == http.StatusPaymentRequired || sc == http.StatusForbidden || sc == http.StatusTooManyRequests || sc >= 500 {
-				hadAnyAttempt = true
-				if sellerBook != nil {
-					_, _ = sellerBook.RecordFailure(context.Background(), target.sellerOffer.ID, sc, fmt.Sprintf("http_%d", sc), s.now().UTC())
-				}
-				lastCloseReason = "upstream_error"
-				lastHTTPStatus = http.StatusBadGateway
-				lastErrType = "api_error"
-				lastErrCode = "routed_backend_unavailable"
-				lastErrMsg = "Routed backend temporarily unavailable"
-				continue
+			hadAnyAttempt = true
+			if sellerBook != nil && ((sc >= 300 && sc < 400) || sc == http.StatusUnauthorized || sc == http.StatusPaymentRequired || sc == http.StatusForbidden || sc == http.StatusNotFound || sc == http.StatusTooManyRequests || sc >= 500) {
+				_, _ = sellerBook.RecordFailure(context.Background(), target.sellerOffer.ID, sc, fmt.Sprintf("http_%d", sc), s.now().UTC())
 			}
+			lastCloseReason = "upstream_error"
+			lastHTTPStatus = http.StatusBadGateway
+			lastErrType = "api_error"
+			lastErrCode = "routed_backend_unavailable"
+			lastErrMsg = "Routed backend temporarily unavailable"
+			continue
 		}
 
 		if isRoutedFailoverStatus(attemptResp.StatusCode, multiUpstream) {
@@ -3328,6 +3444,34 @@ func (s *Server) dispatchRoutedChat(
 
 	flopProof := strings.TrimSpace(resp.Header.Get(flopProofHeader))
 
+	sellerBook, _, _ := s.routerBackend.sellerMarketplace()
+	recordPostResponseFailure := func(reason string) {
+		if servedSellerOffer != nil {
+			if sellerBook != nil {
+				_, _ = sellerBook.RecordFailure(context.Background(), servedSellerOffer.ID, http.StatusBadGateway, reason, s.now().UTC())
+			}
+			return
+		}
+		recordTargetOutcome(routedUpstreamTarget{baseURL: endpoint}, false, http.StatusBadGateway, 0, time.Since(attemptWallStart), true)
+	}
+	recordPostResponseSuccess := func(tps float64, elapsed time.Duration, metricDur time.Duration) {
+		if servedSellerOffer != nil {
+			if sellerBook != nil {
+				_ = sellerBook.RecordSuccess(context.Background(), servedSellerOffer.ID, s.now().UTC())
+			}
+			return
+		}
+		if metricDur > 0 {
+			recordTargetOutcome(routedUpstreamTarget{baseURL: endpoint}, true, http.StatusOK, 0, metricDur, false)
+			return
+		}
+		s.routerBackend.recordSuccess(endpoint)
+		s.routerBackend.recordAdaptiveOutcomeWithTPS(modelCfg, endpoint, true, 0, float64(elapsed)/float64(time.Millisecond), tps, s.now().UTC())
+		if servedSellerOffer == nil {
+			s.routerBackend.storePrefixAffinity(prefixKey, endpoint, s.now().UTC())
+		}
+	}
+
 	if !chat.Stream {
 		respBytes, err := io.ReadAll(io.LimitReader(resp.Body, routedMaxResponseBytes+1))
 		if err != nil || int64(len(respBytes)) > routedMaxResponseBytes {
@@ -3336,7 +3480,7 @@ func (s *Server) dispatchRoutedChat(
 				demand.markTerminalOutcome(0, 0, "client_disconnect", true)
 				return true
 			}
-			recordTargetOutcome(routedUpstreamTarget{baseURL: endpoint}, false, http.StatusBadGateway, 0, time.Since(attemptWallStart), true)
+			recordPostResponseFailure("upstream_read_failed")
 			closeHold(0, 0, 0, true, "upstream_read_failed")
 			demand.markGatewayFailure(http.StatusBadGateway, "routed_backend_unavailable")
 			stripFlopHeaders(w.Header())
@@ -3350,7 +3494,7 @@ func (s *Server) dispatchRoutedChat(
 			}
 		}
 		if err != nil {
-			recordTargetOutcome(routedUpstreamTarget{baseURL: endpoint}, false, http.StatusBadGateway, 0, time.Since(attemptWallStart), true)
+			recordPostResponseFailure("upstream_parse_failed")
 			if errors.Is(err, errRoutedUpstreamErrorPayload) {
 				closeHold(0, 0, 0, false, "upstream_error_payload")
 			} else {
@@ -3363,7 +3507,7 @@ func (s *Server) dispatchRoutedChat(
 		}
 		if adapter := responsesAdapterFromContext(r.Context()); adapter != nil && !adapter.stream {
 			if err := adapter.prepareNonStreamingResponse(cleanBytes); err != nil {
-				recordTargetOutcome(routedUpstreamTarget{baseURL: endpoint}, false, http.StatusBadGateway, 0, time.Since(attemptWallStart), true)
+				recordPostResponseFailure("upstream_parse_failed")
 				closeHold(0, 0, 0, true, "upstream_parse_failed")
 				demand.markGatewayFailure(http.StatusBadGateway, "routed_backend_unavailable")
 				stripFlopHeaders(w.Header())
@@ -3373,7 +3517,7 @@ func (s *Server) dispatchRoutedChat(
 		}
 		if adapter := anthropicMessagesAdapterFromContext(r.Context()); adapter != nil && !adapter.stream {
 			if err := adapter.prepareNonStreamingResponse(cleanBytes); err != nil {
-				recordTargetOutcome(routedUpstreamTarget{baseURL: endpoint}, false, http.StatusBadGateway, 0, time.Since(attemptWallStart), true)
+				recordPostResponseFailure("upstream_parse_failed")
 				closeHold(0, 0, 0, true, "upstream_parse_failed")
 				demand.markGatewayFailure(http.StatusBadGateway, "routed_backend_unavailable")
 				stripFlopHeaders(w.Header())
@@ -3386,9 +3530,7 @@ func (s *Server) dispatchRoutedChat(
 		if cTok > 0 && elapsed > 0 {
 			tps = float64(cTok) / elapsed.Seconds()
 		}
-		s.routerBackend.recordSuccess(endpoint)
-		s.routerBackend.recordAdaptiveOutcomeWithTPS(modelCfg, endpoint, true, 0, float64(elapsed)/float64(time.Millisecond), tps, s.now().UTC())
-		s.routerBackend.storePrefixAffinity(prefixKey, endpoint, s.now().UTC())
+		recordPostResponseSuccess(tps, elapsed, 0)
 		if hasUsage && !(pTok == 0 && cTok == 0 && hasContent) {
 			if pTok > promptBound {
 				slog.Warn("routed upstream prompt tokens exceeded reserved bound",
@@ -3448,7 +3590,9 @@ func (s *Server) dispatchRoutedChat(
 	if adapter := anthropicMessagesAdapterFromContext(r.Context()); adapter != nil {
 		adapter.structuredThinkingAllowed = keepThinkingFor(servedUpstreamID)
 	}
-	s.routerBackend.storePrefixAffinity(prefixKey, endpoint, s.now().UTC())
+	if servedSellerOffer == nil {
+		s.routerBackend.storePrefixAffinity(prefixKey, endpoint, s.now().UTC())
+	}
 	if admitResp.VideoPricingMode != "" {
 		w.Header().Set(videoPricingModeHeader, admitResp.VideoPricingMode)
 	}
@@ -3518,7 +3662,7 @@ func (s *Server) dispatchRoutedChat(
 			return true
 		}
 		if errors.Is(sseErr, errRoutedStreamAdapterInvalid) {
-			recordTargetOutcome(routedUpstreamTarget{baseURL: endpoint}, false, http.StatusBadGateway, 0, time.Since(attemptWallStart), true)
+			recordPostResponseFailure("invalid_provider_response")
 			if sawUsage {
 				closeHold(pTok, cachedTok, cTok, false, "invalid_provider_response")
 			} else if emptyZeroTokens {
@@ -3533,7 +3677,7 @@ func (s *Server) dispatchRoutedChat(
 			return true
 		}
 		if !errors.Is(sseErr, errRoutedStreamByteCap) {
-			recordTargetOutcome(routedUpstreamTarget{baseURL: endpoint}, false, http.StatusBadGateway, 0, time.Since(attemptWallStart), true)
+			recordPostResponseFailure("stream_error")
 		}
 		if sawUsage {
 			closeHold(pTok, cachedTok, cTok, false, "stream_error_with_usage")
@@ -3552,7 +3696,7 @@ func (s *Server) dispatchRoutedChat(
 		return true
 	}
 	if !cleanEOF {
-		recordTargetOutcome(routedUpstreamTarget{baseURL: endpoint}, false, http.StatusBadGateway, 0, time.Since(attemptWallStart), true)
+		recordPostResponseFailure("stream_truncated")
 		if sawUsage {
 			closeHold(pTok, cachedTok, cTok, false, "stream_truncated_with_usage")
 		} else if emptyZeroTokens {
@@ -3593,7 +3737,7 @@ func (s *Server) dispatchRoutedChat(
 		}
 	}
 	if streamFailed {
-		recordTargetOutcome(routedUpstreamTarget{baseURL: endpoint}, false, http.StatusBadGateway, 0, time.Since(attemptWallStart), true)
+		recordPostResponseFailure(streamOutcome)
 		if sawUsage {
 			closeHold(pTok, cachedTok, cTok, false, streamOutcome)
 			demand.markRoutedStreamError(pTok, cTok, streamOutcome)
@@ -3609,12 +3753,12 @@ func (s *Server) dispatchRoutedChat(
 	if emptyZeroTokens {
 		// Upstream terminated cleanly with zero tokens and zero delivered content
 		// blocks before first content delivery: refund hold cleanly (#155).
-		recordTargetOutcome(routedUpstreamTarget{baseURL: endpoint}, false, http.StatusBadGateway, 0, time.Since(attemptWallStart), true)
+		recordPostResponseFailure("empty_stream_no_content")
 		closeHold(0, 0, 0, false, "empty_stream_no_content")
 		demand.markRoutedStreamError(0, 0, "empty_stream_no_content")
 		return true
 	}
-	recordTargetOutcome(routedUpstreamTarget{baseURL: endpoint}, true, http.StatusOK, 0, preTokenRes.ttft, false)
+	recordPostResponseSuccess(0, 0, preTokenRes.ttft)
 	decodeDur := time.Since(firstTokenWall)
 	if sawUsage {
 		if pTok > promptBound {

@@ -3,9 +3,13 @@ package router
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -222,4 +226,132 @@ func TestHasSpendablePrepaidBalance(t *testing.T) {
 			t.Errorf("hasSpendablePrepaidBalance(%s) = %v, want %v", body, got, want)
 		}
 	}
+}
+
+func TestPrepaidProbeHardeningPart1(t *testing.T) {
+	chk := func(ok bool, args ...any) {
+		t.Helper()
+		if !ok {
+			t.Fatal(args...)
+		}
+	}
+	for _, b := range []string{`{"paid":"9","held":"9","available":"0"}`, `{"paid":9,"credit_held":1}`} {
+		chk(!hasSpendablePrepaidBalance([]byte(b)) && hasPositivePrepaidBalance([]byte(b)), b)
+	}
+	spPromo, posPromo, okPromo := parsePrepaidBalance([]byte(`{"available":"5.000000","usdc_available":"0.000000","credit_balance":"5.000000","held":"0.000000","credit_held":"0.000000"}`))
+	chk(spPromo && posPromo && okPromo, "promo funded")
+	for _, b := range []string{`{"paid":"9","available":"0"}`, `{"status":"credited","available":"0.000000","credit_balance":"5"}`, `{"available":9,"stripe_dispute_frozen":1}`, `{"credit_balance":"5","stripe_dispute_frozen":"true"}`, `{"credit_balance":"5","stripe_clawback_owed_usd":"1"}`, `{"credit_balance":"5","stripe_clawback_owed_usd":"NaN"}`} {
+		chk(!hasSpendablePrepaidBalance([]byte(b)) && !hasPositivePrepaidBalance([]byte(b)), b)
+	}
+	bal, okJSON := `{"paid":"9","available":"9"}`, func(s string) *http.Response {
+		return responseWithBody(200, http.Header{"Content-Type": []string{"application/json"}}, s)
+	}
+	lSt, lPr := make(chan struct{}), make(chan struct{})
+	var lOnce sync.Once
+	var lHits atomic.Int32
+	c := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path != prepaidUpstreamPrefix+"balance" {
+			return responseWithBody(404, nil, `{}`), nil
+		}
+		if r.Header.Get(prepaidAccountHeader) == "prepaid_l" {
+			lHits.Add(1)
+			lOnce.Do(func() { close(lSt) })
+			<-lPr
+		}
+		return okJSON(bal), nil
+	})}
+	_, store, _, cfg := newRetryHarness(t, c, nil)
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	srv, ctx := New(cfg, store, nil, WithHTTPClient(c), WithNow(func() time.Time { return now })), t.Context()
+	key := createAccountAndKey(t, store, cfg, "acct_gp")
+	br, _ := http.NewRequest("GET", "/v1/balance", nil)
+	br.Header.Set("Authorization", "Bearer "+key)
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, br)
+	chk(rec.Code == 200 && srv.hasSpendableFunding("acct_gp"), "gp")
+	srv.instantFunding.Store("acct_gp", instantFundingEntry{isErr: true, until: now.Add(instantFundedErrorTTL)})
+	now = now.Add(instantFundedErrorTTL + time.Second)
+	chk(srv.hasSpendableFunding("acct_gp"), "err recovery")
+	srv.noteAccountFunding("acct_gp", false)
+	srv.instantFunding.Store("acct_gp", instantFundingEntry{isErr: true, until: now.Add(instantFundedErrorTTL)})
+	srv.noteAccountFunding("acct_gp", true)
+	chk(srv.hasSpendableFunding("acct_gp"), "err override")
+	bal, rec = `{"paid":"9","held":"9","available":"0"}`, httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, br)
+	chk(rec.Code == 200 && srv.allowanceActive(ctx, "acct_gp", prepaidMarker) && !srv.hasSpendableFunding("acct_gp"), "held")
+	srv.noteAccountFunding("acct_gp", true)
+	for _, bad := range []string{`{"available":"NaN"}`, `{bad`} {
+		chk(!srv.applyBalanceOutcomeWithWalletSync(ctx, "acct_gp", "", []byte(bad), 0, 0, false, true, true) && srv.hasSpendableFunding("acct_gp"), bad)
+		cz, _ := srv.prepaidZeroCooldownActive("acct_gp", now)
+		chk(!cz, bad)
+	}
+	bal = `{"paid":"5","available":"0"}`
+	srv.noteAccountFunding("acct_gs", false)
+	for _, a := range []string{"acct_gs", "prepaid_sd"} {
+		srv.notePrepaid(ctx, a)
+		chk(!srv.probePrepaidBalanceAndNote(ctx, a) && srv.allowanceActive(ctx, a, prepaidMarker) == (a == "prepaid_sd"), a)
+	}
+	for range cap(srv.syncFundingProbeSem) {
+		srv.syncFundingProbeSem <- struct{}{}
+	}
+	srv.recordPrepaidZeroProbe("prepaid_cz", now)
+	f, cz, ss := srv.probePrepaidBalanceStatus(ctx, "prepaid_cz")
+	chk(!f && cz && !ss, f, cz, ss)
+	for _, tc := range [][2]string{{"prepaid_ms", "prepaid"}, {"acct_inst_m", "default"}} {
+		u, err := srv.isUnfundedMediaAccount(ctx, tc[0], tc[1])
+		chk(!u && errors.Is(err, errFundingProbeBusy), tc[0], u, err)
+	}
+	bal = `{"paid":"9","available":"9"}`
+	for len(srv.syncFundingProbeSem) > 0 {
+		<-srv.syncFundingProbeSem
+	}
+	c1, cancel1 := context.WithCancel(ctx)
+	c2, cancel2 := context.WithCancel(ctx)
+	wRes, wCancelErr, lDone := make(chan bool, 1), make(chan error, 1), make(chan struct{})
+	go func() { _, _, _ = srv.probePrepaidBalanceStatus(c1, "prepaid_l"); close(lDone) }()
+	<-lSt
+	go func() { f, cz, ss := srv.probePrepaidBalanceStatus(ctx, "prepaid_l"); wRes <- f && !cz && !ss }()
+	go func() { _, err := srv.isUnfundedMediaAccount(c2, "prepaid_l", "prepaid"); wCancelErr <- err }()
+	for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(100 * time.Microsecond) {
+		srv.prepaidZeroProbeMu.Lock()
+		fl := srv.syncProbeFlights["prepaid_l"]
+		joined := fl != nil && fl.joinedWaiters >= 2
+		srv.prepaidZeroProbeMu.Unlock()
+		if joined || time.Now().After(deadline) {
+			break
+		}
+	}
+	cancel2()
+	chk(errors.Is(<-wCancelErr, context.Canceled), "waiter cancel")
+	cancel1()
+	close(lPr)
+	<-lDone
+	chk(<-wRes && lHits.Load() == 1, "waiter")
+	ec := 500
+	s5 := New(cfg, store, nil, WithHTTPClient(&http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return responseWithBody(ec, http.Header{"Content-Type": []string{"application/json"}}, `{"available":"9.00","paid":"9.00"}`), nil
+	})}))
+	f5, cz5, ss5 := s5.probePrepaidBalanceStatus(ctx, "prepaid_err")
+	chk(!f5 && !cz5 && !ss5, f5, cz5, ss5)
+	ek := createAccountAndKey(t, store, cfg, "acct_err")
+	for _, code := range []int{500, 402} {
+		ec = code
+		rq, _ := http.NewRequest("GET", "/v1/balance", nil)
+		rq.Header.Set("Authorization", "Bearer "+ek)
+		s5.Handler().ServeHTTP(httptest.NewRecorder(), rq)
+		chk(!s5.hasSpendableFunding("acct_err") && !s5.allowanceActive(ctx, "acct_err", prepaidMarker), code)
+	}
+	srv.prepaidZeroProbeMu.Lock()
+	srv.prepaidZeroProbe = make(map[string]time.Time, 4096)
+	for i := range 4096 {
+		srv.prepaidZeroProbe[fmt.Sprintf("a%04d", i)] = now.Add([]time.Duration{-time.Second, -10 * time.Second}[i%2])
+	}
+	srv.prepaidZeroSweep = time.Time{}
+	srv.prepaidZeroProbeMu.Unlock()
+	srv.recordPrepaidZeroProbe("anew", now)
+	srv.prepaidZeroProbeMu.Lock()
+	_, act := srv.prepaidZeroProbe["a0001"]
+	sz := len(srv.prepaidZeroProbe)
+	srv.prepaidZeroProbeMu.Unlock()
+	chk(!act && sz == 2049, act, sz)
 }

@@ -53,6 +53,7 @@ type Server struct {
 	prepaidOnlyQuotaWrites atomic.Uint64
 	fundingProbeInFlight   sync.Map
 	fundingProbeSem        chan struct{}
+	syncFundingProbeSem    chan struct{}
 	fundingProbeCooldownMu sync.Mutex
 	fundingProbeCooldown   map[string]time.Time
 	cfgPath                string
@@ -158,8 +159,15 @@ type Server struct {
 	videoDownloads     imageJobLimiter
 	imageJobs          imageJobLimiter
 	imageDrain         imageDrainState
+	fundingStateMu     [64]sync.Mutex
+	fundingCacheMu     [64]sync.Mutex
+	fundingGen         [64]atomic.Uint64
 	prepaidZeroProbeMu sync.Mutex
 	prepaidZeroProbe   map[string]time.Time
+	prepaidZeroSweep   time.Time
+	prepaidNoteSeq     uint64
+	prepaidObs         map[string]*prepaidObservation
+	syncProbeFlights   map[string]*syncProbeFlight
 	rateCardDerivedMu  sync.Mutex
 	rateCardDerived    *publicRateCardDerivedCache
 
@@ -169,6 +177,23 @@ type Server struct {
 	publicModelsRouterSt   *routerBackendState
 	publicModelsEHBPEnable bool
 	publicModelsFlight     *publicModelsFlight
+}
+
+type prepaidObservation struct {
+	count                 int
+	lastNotedSeq          uint64
+	lastConfirmedSeq      uint64
+	lastPaidDepositSeq    uint64
+	lastRevokedSeq        uint64
+	lastDisputeRevokedSeq uint64
+}
+
+type syncProbeFlight struct {
+	done          chan struct{}
+	joinedWaiters int
+	funded        bool
+	confirmedZero bool
+	semSaturated  bool
 }
 
 type publicModelsFlight struct {
@@ -318,6 +343,7 @@ func New(cfg config.Config, store Store, oauth auth.OAuthProvider, opts ...Optio
 		modelSlots:               newModelSlots(cfg.Limits.ModelSharedConcurrency),
 		modelSlotWait:            modelSlotWait,
 		fundingProbeSem:          make(chan struct{}, 8),
+		syncFundingProbeSem:      make(chan struct{}, 8),
 		routerBackend:            newRouterBackendManager(cfg.RouterBackend, cfg.Auth.KeyHashSecret, cfg.NonStreamRequestTimeout()),
 		routedInFlight:           make(map[string]struct{}),
 	}

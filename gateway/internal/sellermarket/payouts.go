@@ -155,9 +155,17 @@ func (w *AccrualWorker) Enqueue(in AccrualInput) bool {
 	}
 }
 
-func (w *AccrualWorker) persist(ctx context.Context, in AccrualInput) {
-	if w.store == nil || in.OfferID == "" || in.RequestID == "" {
-		return
+// Persist synchronously records a seller accrual event (with bounded retries) and
+// updates in-memory daily spent only on fresh insertion. Safe for idempotent replay.
+func (w *AccrualWorker) Persist(ctx context.Context, in AccrualInput) error {
+	if w == nil || w.store == nil || in.OfferID == "" || in.RequestID == "" {
+		return nil
+	}
+	if in.CreatedAt.IsZero() {
+		in.CreatedAt = time.Now().UTC()
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	rec := EarningRecord{
 		OfferID:            in.OfferID,
@@ -186,11 +194,17 @@ func (w *AccrualWorker) persist(ctx context.Context, in AccrualInput) {
 		}
 	}
 	if err != nil {
-		slog.Error("sellermarket accrual persistence failed", "offer_id", in.OfferID, "request_id", in.RequestID, "error", err)
-		return
+		return err
 	}
 	if inserted && w.book != nil {
 		w.book.IncrementDailySpent(in.OfferID, in.CreatedAt.UTC().Format("2006-01-02"), rec.SellerEarnedUSD)
+	}
+	return nil
+}
+
+func (w *AccrualWorker) persist(ctx context.Context, in AccrualInput) {
+	if err := w.Persist(ctx, in); err != nil {
+		slog.Error("sellermarket accrual persistence failed", "offer_id", in.OfferID, "request_id", in.RequestID, "error", err)
 	}
 }
 

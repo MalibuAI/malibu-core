@@ -1706,6 +1706,35 @@
         "issue": "https://github.com/Augustas11/macprovider/issues/614",
         "rationale": "SPEC-055 v0.1.0 covers Stage 1 of the isolated FLOP Pioneer Leaderboard, canonical ss58/sr25519 module, anti-wash clustering and hard gates, claim/opt-out protocol, and zero-DB-read public projection. Stage 2 routed-execution attribution and live production rollout remain pending."
       }
+    },
+    {
+      "spec_id": "SPEC-056",
+      "title": "Seller API-Key & Quota Marketplace",
+      "path": "specs/SPEC-056-seller-marketplace.md",
+      "status": "draft",
+      "owner": "@Augustas11",
+      "authority_domains": [
+        "seller-marketplace"
+      ],
+      "supersedes": [],
+      "depends_on": [
+        "SPEC-002",
+        "SPEC-005",
+        "SPEC-006",
+        "SPEC-052"
+      ],
+      "implementation_status": "partial",
+      "production_status": "not-deployed",
+      "last_reconciled_commit": null,
+      "last_reconciled_at": null,
+      "evidence": [],
+      "requirement_id_migration": "complete",
+      "gap": {
+        "verdict": "DECISION_REQUIRED",
+        "owner": "@Augustas11",
+        "issue": "https://github.com/Augustas11/macprovider/issues/2710",
+        "rationale": "SPEC-056 v0.1.0 covers Phase 1 of the seller API-key and quota marketplace with envelope vault, SSRF-guarded probing, /v1/seller/* API, routing exclusion invariants, coordinator conservation clamping, and operator Base USDC payout queue; live rollout and Stage 2 hot-wallet EIP-3009 automation remain pending."
+      }
     }
   ],
   "requirements": [
@@ -17386,6 +17415,92 @@
         "owner": "@Augustas11",
         "issue": "https://github.com/Augustas11/macprovider/issues/614",
         "rationale": "Zero-DB-read public projection and internal routing weights verified by unit tests; pending live production rollout."
+      }
+    },
+    {
+      "requirement_id": "SPEC-056-R001",
+      "spec_id": "SPEC-056",
+      "state": "pending",
+      "implementation": [
+        "gateway/internal/sellermarket/vault.go:OfferAAD",
+        "gateway/internal/sellermarket/providers.go:NewIsolatedSellerHTTPClient"
+      ],
+      "tests": [
+        "gateway/internal/sellermarket/sellermarket_test.go:TestVaultEnvelopeEncryptionAndCanaryRedaction",
+        "gateway/internal/sellermarket/sellermarket_test.go:TestResolvePublicDialIPsBlocksPrivateTargets"
+      ],
+      "journeys": [],
+      "evidence": [],
+      "gap": {
+        "verdict": "DECISION_REQUIRED",
+        "owner": "@Augustas11",
+        "issue": "https://github.com/Augustas11/macprovider/issues/2710",
+        "rationale": "Vault AAD wrapping and dial-time SSRF protection verified by unit tests; pending live deployment."
+      }
+    },
+    {
+      "requirement_id": "SPEC-056-R002",
+      "spec_id": "SPEC-056",
+      "state": "pending",
+      "implementation": [
+        "gateway/internal/sellermarket/siwe.go:VerifySIWEAndMintKey",
+        "gateway/internal/router/seller_market.go:handleSellerOffers"
+      ],
+      "tests": [
+        "gateway/internal/router/seller_market_test.go:TestSellerMarketProvidersAndKeyIsolation",
+        "gateway/internal/sellermarket/sellermarket_test.go:TestRound2HardeningInvariants"
+      ],
+      "journeys": [],
+      "evidence": [],
+      "gap": {
+        "verdict": "DECISION_REQUIRED",
+        "owner": "@Augustas11",
+        "issue": "https://github.com/Augustas11/macprovider/issues/2710",
+        "rationale": "SIWE key scoping, shared IP/account rate limiting, and chronic-failure PATCH blocks verified by unit tests; pending live deployment."
+      }
+    },
+    {
+      "requirement_id": "SPEC-056-R003",
+      "spec_id": "SPEC-056",
+      "state": "pending",
+      "implementation": [
+        "gateway/internal/router/router_backend.go:isSellerRouteEligible",
+        "gateway/internal/sellermarket/orderbook.go:SelectOffersForKeys"
+      ],
+      "tests": [
+        "gateway/internal/router/seller_market_test.go:TestSellerMarketRouteIsolationAndTargetPrepend",
+        "gateway/internal/router/seller_market_test.go:TestSellerMarketRound2Hardening"
+      ],
+      "journeys": [],
+      "evidence": [],
+      "gap": {
+        "verdict": "DECISION_REQUIRED",
+        "owner": "@Augustas11",
+        "issue": "https://github.com/Augustas11/macprovider/issues/2710",
+        "rationale": "Privacy/TEE/wholesale/promo/Stripe exclusion and self-dealing guards verified by unit tests; pending live deployment."
+      }
+    },
+    {
+      "requirement_id": "SPEC-056-R004",
+      "spec_id": "SPEC-056",
+      "state": "pending",
+      "implementation": [
+        "coordinator/internal/billing/routed_billing.go:CloseRoutedHold",
+        "gateway/internal/sellermarket/payouts.go:WithdrawPayout"
+      ],
+      "tests": [
+        "coordinator/internal/routedbilling/service_test.go:TestRoutedBillingServicePromoBoundAndSellerAttributionClamp",
+        "coordinator/internal/routedbilling/service_test.go:TestRoutedBillingServiceStripeFundedExcludesSellerPayout",
+        "gateway/internal/router/seller_market_test.go:TestSellerMarketAdminPayoutQueue",
+        "gateway/internal/router/seller_market_test.go:TestRedriveRoutedCloseSellerAccrualIdempotentAfterInline"
+      ],
+      "journeys": [],
+      "evidence": [],
+      "gap": {
+        "verdict": "DECISION_REQUIRED",
+        "owner": "@Augustas11",
+        "issue": "https://github.com/Augustas11/macprovider/issues/2710",
+        "rationale": "Coordinator USDC clamping, sync journal accrual, and operator payout queue verified by unit tests; automated hot-wallet signer remains for Stage 2."
       }
     }
   ]

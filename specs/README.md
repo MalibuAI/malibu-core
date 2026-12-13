@@ -64,6 +64,7 @@ it can no longer drift. Do not hand-edit the table; edit each spec's
 | SPEC-053 | Base USDC Direct Deposits, Promo Credits, Affiliate Revshare, and Payout Account Surface | draft | complete | pending: 6 | [SPEC-053-base-usdc-deposits-affiliate-and-withdrawals.md](SPEC-053-base-usdc-deposits-affiliate-and-withdrawals.md) |
 | SPEC-054 | EHBP Encrypted Inference Transport | draft | complete | pending: 6 | [SPEC-054-ehbp-encrypted-inference.md](SPEC-054-ehbp-encrypted-inference.md) |
 | SPEC-055 | FLOP Pioneer Leaderboard and Isolated Partner Campaign | draft | complete | pending: 5 | [SPEC-055-flop-pioneer-leaderboard.md](SPEC-055-flop-pioneer-leaderboard.md) |
+| SPEC-056 | Seller API-Key & Quota Marketplace | draft | complete | pending: 4 | [SPEC-056-seller-marketplace.md](SPEC-056-seller-marketplace.md) |
 <!-- AUTOGEN:spec-index END -->
 
 **Version of record is each spec's own `**Version:**` header, not this table.**

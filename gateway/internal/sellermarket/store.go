@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"net/url"
 	"regexp"
 	"strings"
@@ -24,6 +25,7 @@ const (
 	DefaultBuybackFactor = 0.90
 	MinCostMultiplier    = 0.50
 	MaxCostMultiplier    = 0.95
+	MaxCapDailyUSD       = 1_000_000.0
 )
 
 var (
@@ -275,7 +277,7 @@ CREATE TABLE IF NOT EXISTS seller_siwe_challenges (
 	used INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_seller_siwe_expires ON seller_siwe_challenges(expires_at);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_seller_payouts_tx_hash ON seller_payouts(tx_hash) WHERE tx_hash != '';
+CREATE UNIQUE INDEX IF NOT EXISTS idx_seller_payouts_tx_hash ON seller_payouts(tx_hash COLLATE NOCASE) WHERE tx_hash != '';
 CREATE INDEX IF NOT EXISTS idx_seller_payouts_status_created ON seller_payouts(status, created_at);
 
 CREATE TABLE IF NOT EXISTS seller_payout_wallets (
@@ -322,7 +324,7 @@ func OpenStore(ctx context.Context, path string) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("migrate seller_siwe_challenges.client_ip: %w", err)
 	}
-	if _, err := db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_seller_siwe_ip_used ON seller_siwe_challenges(client_ip, used, expires_at)`); err != nil {
+	if _, err := db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_seller_siwe_ip_expires ON seller_siwe_challenges(client_ip, expires_at)`); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("create seller_siwe_challenges ip index: %w", err)
 	}
@@ -380,6 +382,9 @@ func (s *Store) CreateOffer(ctx context.Context, o Offer) (Offer, error) {
 	}
 	if o.PricingMode == PricingModeBuyback {
 		o.CostMultiplier = DefaultBuybackFactor
+	}
+	if math.IsNaN(o.CapDailyUSD) || math.IsInf(o.CapDailyUSD, 0) || o.CapDailyUSD < 0 || o.CapDailyUSD > MaxCapDailyUSD {
+		return Offer{}, fmt.Errorf("%w: cap_daily_usd must be between 0 and %.0f", ErrInvalidOffer, MaxCapDailyUSD)
 	}
 	if o.DailySpentDay == "" {
 		o.DailySpentDay = now.Format("2006-01-02")
@@ -515,10 +520,11 @@ func (s *Store) UpdateOffer(ctx context.Context, sellerAccountID, offerID string
 			}
 		}
 		if patch.CapDailyUSD != nil {
-			if *patch.CapDailyUSD < 0 {
-				return fmt.Errorf("%w: cap_daily_usd must be >= 0", ErrInvalidOffer)
+			capVal := *patch.CapDailyUSD
+			if math.IsNaN(capVal) || math.IsInf(capVal, 0) || capVal < 0 || capVal > MaxCapDailyUSD {
+				return fmt.Errorf("%w: cap_daily_usd must be between 0 and %.0f", ErrInvalidOffer, MaxCapDailyUSD)
 			}
-			o.CapDailyUSD = *patch.CapDailyUSD
+			o.CapDailyUSD = capVal
 		}
 		if patch.RPMCap != nil {
 			o.RPMCap = max(*patch.RPMCap, 0)
@@ -530,12 +536,12 @@ func (s *Store) UpdateOffer(ctx context.Context, sellerAccountID, offerID string
 			o.PayoutAddress = strings.TrimSpace(*patch.PayoutAddress)
 		}
 		if patch.Status != nil {
+			if o.Status == OfferStatusChronicFailure {
+				return fmt.Errorf("%w: retired chronic-failure offers must pass /check-again before reactivation", ErrInvalidOffer)
+			}
 			st := strings.TrimSpace(*patch.Status)
 			if st != OfferStatusActive && st != OfferStatusInactive {
 				return fmt.Errorf("%w: status must be active or inactive", ErrInvalidOffer)
-			}
-			if st == OfferStatusActive && o.Status == OfferStatusChronicFailure {
-				return fmt.Errorf("%w: retired chronic-failure offers must pass /check-again before reactivation", ErrInvalidOffer)
 			}
 			o.Status = st
 		}
@@ -1168,7 +1174,7 @@ LIMIT ?`, limit)
 // MarkPayoutPaid marks a queued or in_flight payout batch as settled on-chain.
 func (s *Store) MarkPayoutPaid(ctx context.Context, payoutID, txHash string, settledAt time.Time) (PayoutRecord, error) {
 	payoutID = strings.TrimSpace(payoutID)
-	txHash = strings.TrimSpace(txHash)
+	txHash = strings.ToLower(strings.TrimSpace(txHash))
 	if !txHashRe.MatchString(txHash) {
 		return PayoutRecord{}, ErrInvalidTxHash
 	}
@@ -1317,13 +1323,15 @@ func (s *Store) SaveSIWEChallengeWithCap(ctx context.Context, c SIWEChallenge, m
 	}
 	ip := strings.TrimSpace(c.ClientIP)
 	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		nowStr := formatTime(now)
-		if _, err := conn.ExecContext(ctx, `DELETE FROM seller_siwe_challenges WHERE used = 1 OR expires_at <= ?`, nowStr); err != nil {
+		nowStr := formatFixedTime(now)
+		// Keep consumed (used = 1) rows until expiry so Sybil challenge->mint loops
+		// cannot reset the per-IP issuance window before TTL elapses.
+		if _, err := conn.ExecContext(ctx, `DELETE FROM seller_siwe_challenges WHERE expires_at <= ?`, nowStr); err != nil {
 			return err
 		}
 		if maxPerIP > 0 && ip != "" {
 			var count int
-			if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM seller_siwe_challenges WHERE client_ip = ? AND used = 0 AND expires_at > ?`, ip, nowStr).Scan(&count); err != nil {
+			if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM seller_siwe_challenges WHERE client_ip = ? AND expires_at > ?`, ip, nowStr).Scan(&count); err != nil {
 				return err
 			}
 			if count >= maxPerIP {
@@ -1332,17 +1340,17 @@ func (s *Store) SaveSIWEChallengeWithCap(ctx context.Context, c SIWEChallenge, m
 		}
 		_, err := conn.ExecContext(ctx, `
 INSERT INTO seller_siwe_challenges (nonce, wallet_address, message, client_ip, expires_at, used)
-VALUES (?, ?, ?, ?, ?, 0)`, c.Nonce, c.WalletAddress, c.Message, ip, formatTime(c.ExpiresAt))
+VALUES (?, ?, ?, ?, ?, 0)`, c.Nonce, c.WalletAddress, c.Message, ip, formatFixedTime(c.ExpiresAt))
 		return err
 	})
 }
 
-// PruneExpiredSIWEChallenges deletes used or expired SIWE challenge rows.
+// PruneExpiredSIWEChallenges deletes expired SIWE challenge rows (retaining consumed rows until expiry).
 func (s *Store) PruneExpiredSIWEChallenges(ctx context.Context, now time.Time) error {
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	_, err := s.db.ExecContext(ctx, `DELETE FROM seller_siwe_challenges WHERE used = 1 OR expires_at <= ?`, formatTime(now))
+	_, err := s.db.ExecContext(ctx, `DELETE FROM seller_siwe_challenges WHERE expires_at <= ?`, formatFixedTime(now))
 	return err
 }
 
@@ -1466,6 +1474,15 @@ func formatTime(t time.Time) string {
 		return ""
 	}
 	return t.UTC().Format(time.RFC3339Nano)
+}
+
+// formatFixedTime emits a fixed-width UTC timestamp so SQLite lexicographical
+// comparisons (<, <=, >) match chronological order without '.' vs 'Z' skew.
+func formatFixedTime(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.UTC().Format("2006-01-02T15:04:05.000000000Z")
 }
 
 func parseTime(s string) time.Time {

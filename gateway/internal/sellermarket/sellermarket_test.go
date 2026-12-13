@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -837,5 +838,131 @@ func TestAuditHardeningInvariants(t *testing.T) {
 	// After TTL expiry, saving prunes expired rows so the IP succeeds again.
 	if _, err := CreateSIWEChallengeWithCap(ctx, st, "0x7a3e00000000000000000000000000000000c91f", "203.0.113.10", DefaultMaxChallengeIP, now.Add(time.Hour)); err != nil {
 		t.Fatalf("expected expired challenges pruned cleanly, got %v", err)
+	}
+}
+
+func TestRound2HardeningInvariants(t *testing.T) {
+	ctx := context.Background()
+	st := testStore(t)
+	v := testVault(t)
+	now := time.Date(2026, 12, 13, 1, 0, 0, 0, time.UTC)
+
+	// 1. Consumed SIWE challenges stay counted against maxPerIP until TTL expiry (Sybil prevention).
+	for i := 0; i < DefaultMaxChallengeIP; i++ {
+		ch, err := CreateSIWEChallengeWithCap(ctx, st, "0x7a3e00000000000000000000000000000000c91f", "198.51.100.77", DefaultMaxChallengeIP, now)
+		if err != nil {
+			t.Fatalf("challenge %d: %v", i, err)
+		}
+		if _, err := st.ConsumeSIWEChallenge(ctx, ch.Nonce, now); err != nil {
+			t.Fatalf("ConsumeSIWEChallenge %d: %v", i, err)
+		}
+	}
+	if _, err := CreateSIWEChallengeWithCap(ctx, st, "0x7a3e00000000000000000000000000000000c91f", "198.51.100.77", DefaultMaxChallengeIP, now.Add(time.Minute)); !errors.Is(err, ErrChallengeRateLimited) {
+		t.Fatalf("expected consumed challenges to keep counting until expiry, got %v", err)
+	}
+	if _, err := CreateSIWEChallengeWithCap(ctx, st, "0x7a3e00000000000000000000000000000000c91f", "198.51.100.77", DefaultMaxChallengeIP, now.Add(siweChallengeTTL+time.Second)); err != nil {
+		t.Fatalf("expected consumed challenges pruned after expiry, got %v", err)
+	}
+
+	// 2. Two-step PATCH out of system:chronic_failure (chronic -> inactive -> active) rejected.
+	seedSellerTestOffer(t, st, v, "off_r2_ret", "acct_r2", "1111")
+	for i := 0; i < ChronicFailureCount-1; i++ {
+		_, _ = st.RecordOfferFailureTx(ctx, "off_r2_ret", 401, "bad_key", now.Add(time.Duration(i)*time.Hour))
+	}
+	ret, err := st.RecordOfferFailureTx(ctx, "off_r2_ret", 401, "bad_key", now.Add(8*24*time.Hour))
+	if err != nil || ret.Status != OfferStatusChronicFailure {
+		t.Fatalf("expected retired status, got %+v err=%v", ret, err)
+	}
+	inactive := OfferStatusInactive
+	if _, err := st.UpdateOffer(ctx, "acct_r2", "off_r2_ret", OfferPatch{Status: &inactive}); !errors.Is(err, ErrInvalidOffer) {
+		t.Fatalf("expected ErrInvalidOffer when PATCH tries chronic_failure -> inactive, got %v", err)
+	}
+
+	// 3. Case-insensitive duplicate tx_hash rejected.
+	seedSellerTestOffer(t, st, v, "off_tx1", "acct_tx1", "2222")
+	_, _ = st.RecordEarning(ctx, EarningRecord{OfferID: "off_tx1", SellerAccountID: "acct_tx1", RequestID: "req_tx1", Model: "openai/gpt-5.4", SellerEarnedUSD: 1.00, CreatedAt: now})
+	po1, err := WithdrawPayout(ctx, st, "acct_tx1", "0x7a3e00000000000000000000000000000000c91f", PayoutModeSponsored, PayoutSignerConfig{OperatorQueueEnabled: true}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lowerHash := "0x" + strings.Repeat("ab", 32)
+	if _, err := st.MarkPayoutPaid(ctx, po1.ID, lowerHash, now); err != nil {
+		t.Fatal(err)
+	}
+	seedSellerTestOffer(t, st, v, "off_tx2", "acct_tx2", "3333")
+	_, _ = st.RecordEarning(ctx, EarningRecord{OfferID: "off_tx2", SellerAccountID: "acct_tx2", RequestID: "req_tx2", Model: "openai/gpt-5.4", SellerEarnedUSD: 1.00, CreatedAt: now})
+	po2, err := WithdrawPayout(ctx, st, "acct_tx2", "0x7a3e00000000000000000000000000000000c91f", PayoutModeSponsored, PayoutSignerConfig{OperatorQueueEnabled: true}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	upperHash := "0x" + strings.Repeat("AB", 32)
+	if _, err := st.MarkPayoutPaid(ctx, po2.ID, upperHash, now); !errors.Is(err, ErrDuplicateTxHash) {
+		t.Fatalf("expected ErrDuplicateTxHash on uppercase duplicate tx_hash, got %v", err)
+	}
+
+	// 4. cap_daily_usd bounds & NaN/Inf rejected on CreateOffer and UpdateOffer.
+	for _, badCap := range []float64{-1, MaxCapDailyUSD + 1, math.NaN(), math.Inf(1)} {
+		c := badCap
+		if _, err := st.UpdateOffer(ctx, "acct_tx1", "off_tx1", OfferPatch{CapDailyUSD: &c}); !errors.Is(err, ErrInvalidOffer) {
+			t.Fatalf("expected ErrInvalidOffer on UpdateOffer cap_daily_usd=%v, got %v", badCap, err)
+		}
+		enc, _ := v.Encrypt("sk-test-cap-validation-1234", OfferAAD("acct_tx1", "off_badcap", "openai", "https://api.openai.com/v1"))
+		if _, err := st.CreateOffer(ctx, Offer{
+			ID: "off_badcap", SellerAccountID: "acct_tx1", ProviderID: "openai", BaseURL: "https://api.openai.com/v1",
+			RouteKind: RouteKindOpenAI, Model: "openai/gpt-5.4", UpstreamModel: "gpt-5.4",
+			EncryptedKey: enc, KeyFingerprint: "fp_badcap_" + fmtCapName(badCap), KeyLast4: "1234",
+			PricingMode: PricingModeBuyback, CapDailyUSD: badCap,
+		}); !errors.Is(err, ErrInvalidOffer) {
+			t.Fatalf("expected ErrInvalidOffer on CreateOffer cap_daily_usd=%v, got %v", badCap, err)
+		}
+	}
+
+	// 5. AcquireSlot rejects offers in backoff or exhausted daily cap, and AccrualWorker.Persist is idempotent.
+	seedSellerTestOffer(t, st, v, "off_cap_slot", "acct_slot", "4444")
+	capOne := 1.00
+	if _, err := st.UpdateOffer(ctx, "acct_slot", "off_cap_slot", OfferPatch{CapDailyUSD: &capOne}); err != nil {
+		t.Fatal(err)
+	}
+	book := NewOrderBook(st, v, 20*time.Second)
+	if err := book.Reload(ctx); err != nil {
+		t.Fatal(err)
+	}
+	w := NewAccrualWorker(st, book, 16)
+	in := AccrualInput{
+		OfferID: "off_cap_slot", SellerAccountID: "acct_slot", RequestID: "req_persist_idem",
+		Model: "openai/gpt-5.4", SellerEarnedUSD: 1.00, CreatedAt: now,
+	}
+	if err := w.Persist(ctx, in); err != nil {
+		t.Fatalf("first Persist: %v", err)
+	}
+	if err := w.Persist(ctx, in); err != nil {
+		t.Fatalf("replay Persist: %v", err)
+	}
+	sum, _ := st.GetEarningsSummary(ctx, "acct_slot", 10)
+	if sum.EarnedUSD != 1.00 {
+		t.Fatalf("expected idempotent Persist total 1.00, got %.6f", sum.EarnedUSD)
+	}
+	if _, ok := book.AcquireSlot("off_cap_slot", now); ok {
+		t.Fatal("expected AcquireSlot to reject offer with exhausted daily cap")
+	}
+
+	seedSellerTestOffer(t, st, v, "off_backoff_slot", "acct_slot", "5555")
+	_ = book.Reload(ctx)
+	if _, err := book.RecordFailure(ctx, "off_backoff_slot", 429, "rate_limited", now); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := book.AcquireSlot("off_backoff_slot", now.Add(time.Second)); ok {
+		t.Fatal("expected AcquireSlot to reject offer in active backoff")
+	}
+}
+
+func fmtCapName(v float64) string {
+	switch {
+	case math.IsNaN(v):
+		return "nan"
+	case math.IsInf(v, 1):
+		return "inf"
+	default:
+		return strings.ReplaceAll(strings.TrimSpace(time.Now().Format("150405.000")), ".", "")
 	}
 }

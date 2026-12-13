@@ -7971,7 +7971,7 @@ var gatewayEmittedErrorCodes = []string{
 	"invalid_tx_hash", "mark_paid_failed", "min_payout_not_met", "model_mismatch",
 	"model_not_supported", "no_available_earnings", "no_servable_models", "offer_create_failed",
 	"offer_delete_failed", "offer_not_found", "offer_restore_failed", "offers_list_failed",
-	"payout_address_required", "payout_cap_exceeded", "payout_not_found", "payouts_load_failed",
+	"payout_address_mismatch", "payout_address_required", "payout_cap_exceeded", "payout_not_found", "payouts_load_failed",
 	"payouts_not_configured", "provider_probe_failed", "provider_protocol_unsupported", "seller_auth_failed",
 	"seller_auth_unavailable", "seller_challenge_rate_limited", "seller_console_auth_required",
 	"seller_key_not_allowed_on_buyer_route", "seller_management_key_forbidden",

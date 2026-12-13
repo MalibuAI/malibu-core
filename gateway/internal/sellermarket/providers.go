@@ -314,7 +314,7 @@ func BuildCatalogProviders(catalog []CatalogModelHint) []ProviderSpec {
 				// Use sensible provider-native IDs when not explicitly curated: direct labs
 				// strip the vendor prefix (e.g. openai/gpt-5.4 -> gpt-5.4), while aggregators keep canonical IDs.
 				switch providerID {
-				case "openai", "google_ai_studio", "moonshot", "deepseek":
+				case "openai", "google_ai_studio", "moonshot", "deepseek", "zai", "zai_coding_plan":
 					if idx := strings.Index(pm.ModelID, "/"); idx >= 0 && idx+1 < len(pm.ModelID) {
 						pm.UpstreamModelID = pm.ModelID[idx+1:]
 					}
@@ -325,7 +325,12 @@ func BuildCatalogProviders(catalog []CatalogModelHint) []ProviderSpec {
 		byProvider[providerID] = append(byProvider[providerID], pm)
 	}
 
-	for _, hint := range catalog {
+	matchedByHint := make([]bool, len(catalog))
+	normalized := make([]ProviderModel, len(catalog))
+
+	// Pass 1: Explicit base_url host matches take precedence across all catalog hints
+	// so per-upstream overrides (e.g. u[1]) are never masked by earlier family fallbacks.
+	for i, hint := range catalog {
 		modelID := strings.TrimSpace(hint.ModelID)
 		if modelID == "" {
 			continue
@@ -334,32 +339,38 @@ func BuildCatalogProviders(catalog []CatalogModelHint) []ProviderSpec {
 		if upstreamID == "" {
 			upstreamID = modelID
 		}
-		lowerModel := strings.ToLower(modelID)
 		lowerBase := strings.ToLower(strings.TrimSpace(hint.UpstreamBaseURL))
 		pm := ProviderModel{
 			ModelID:         modelID,
 			UpstreamModelID: upstreamID,
 			DisplayName:     modelID,
 		}
-
-		// 1. Direct base_url host match against curated allowlist.
-		matchedByURL := false
+		normalized[i] = pm
 		for _, p := range providers {
 			if p.hostPattern != nil {
 				if u, err := url.Parse(lowerBase); err == nil && p.hostPattern.MatchString(u.Hostname()) {
 					addModel(p.ID, pm, true)
-					matchedByURL = true
+					matchedByHint[i] = true
 				}
 			} else if pu, err := url.Parse(strings.ToLower(p.BaseURL)); err == nil {
 				if hu, err2 := url.Parse(lowerBase); err2 == nil && hu.Hostname() != "" && strings.EqualFold(hu.Hostname(), pu.Hostname()) {
 					addModel(p.ID, pm, true)
-					matchedByURL = true
+					matchedByHint[i] = true
 				}
 			}
 		}
+	}
 
-		// 2. Family-based mapping onto OpenAI-compatible curated providers so sellers
-		//    with cloud credits / aggregators can serve live Malibu catalog models.
+	// Pass 2: Family-based fallback mapping onto OpenAI-compatible curated providers
+	// so sellers with cloud credits / aggregators can serve live Malibu catalog models.
+	for i, hint := range catalog {
+		modelID := strings.TrimSpace(hint.ModelID)
+		if modelID == "" {
+			continue
+		}
+		lowerModel := strings.ToLower(modelID)
+		pm := normalized[i]
+		matchedByURL := matchedByHint[i]
 		switch {
 		case strings.HasPrefix(lowerModel, "anthropic/") || strings.Contains(lowerModel, "claude"):
 			addModel("openrouter", pm, false)

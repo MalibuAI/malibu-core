@@ -2880,6 +2880,7 @@ var gatewayPermanentCodes = map[string]bool{
 	"offer_not_found":                       true,
 	"offer_restore_failed":                  true,
 	"offers_list_failed":                    true,
+	"payout_address_mismatch":               true,
 	"payout_address_required":               true,
 	"payout_cap_exceeded":                   true,
 	"payout_not_found":                      true,

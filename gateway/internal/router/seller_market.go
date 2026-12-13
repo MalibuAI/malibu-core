@@ -21,9 +21,10 @@ import (
 
 const (
 	sellerMaxBodyBytes        = 64 << 10
-	sellerMaxModelsPerRequest = 25
+	sellerMaxModelsPerRequest = 20
 	sellerMaxOffersPerAccount = 50
 	sellerMaxProbesPerMinute  = 20
+	sellerMaxProbeRateEntries = 4096
 )
 
 // SellerMarketRuntime bundles the seller-marketplace components attached to Server.
@@ -44,7 +45,17 @@ type SellerMarketRuntime struct {
 	probeHits   map[string][]time.Time
 }
 
-func (rt *SellerMarketRuntime) allowProbe(key string, cost int, now time.Time) bool {
+func pruneProbeWindow(ts []time.Time, cutoff time.Time) []time.Time {
+	pruned := ts[:0]
+	for _, t := range ts {
+		if t.After(cutoff) {
+			pruned = append(pruned, t)
+		}
+	}
+	return pruned
+}
+
+func (rt *SellerMarketRuntime) allowProbe(accountKey, ipBucket string, cost int, now time.Time) bool {
 	if rt == nil || cost <= 0 {
 		return true
 	}
@@ -60,28 +71,49 @@ func (rt *SellerMarketRuntime) allowProbe(key string, cost int, now time.Time) b
 	if rt.probeHits == nil {
 		rt.probeHits = make(map[string][]time.Time)
 	}
-	if len(rt.probeHits) > 4096 {
+	if len(rt.probeHits) >= sellerMaxProbeRateEntries {
 		for k, ts := range rt.probeHits {
 			if len(ts) == 0 || !ts[len(ts)-1].After(cutoff) {
 				delete(rt.probeHits, k)
 			}
 		}
-	}
-	existing := rt.probeHits[key]
-	pruned := existing[:0]
-	for _, t := range existing {
-		if t.After(cutoff) {
-			pruned = append(pruned, t)
+		for len(rt.probeHits) >= sellerMaxProbeRateEntries {
+			var oldestKey string
+			var oldestTime time.Time
+			for k, ts := range rt.probeHits {
+				t := ts[len(ts)-1]
+				if oldestKey == "" || t.Before(oldestTime) {
+					oldestKey = k
+					oldestTime = t
+				}
+			}
+			if oldestKey == "" {
+				break
+			}
+			delete(rt.probeHits, oldestKey)
 		}
 	}
-	if len(pruned)+cost > sellerMaxProbesPerMinute {
-		rt.probeHits[key] = pruned
-		return false
+
+	keys := []string{accountKey}
+	if ipBucket != "" {
+		keys = append(keys, "ip:"+ipBucket)
 	}
-	for i := 0; i < cost; i++ {
-		pruned = append(pruned, now)
+	prunedByKey := make([][]time.Time, len(keys))
+	for i, k := range keys {
+		pruned := pruneProbeWindow(rt.probeHits[k], cutoff)
+		if len(pruned)+cost > sellerMaxProbesPerMinute {
+			rt.probeHits[k] = pruned
+			return false
+		}
+		prunedByKey[i] = pruned
 	}
-	rt.probeHits[key] = pruned
+	for i, k := range keys {
+		pruned := prunedByKey[i]
+		for j := 0; j < cost; j++ {
+			pruned = append(pruned, now)
+		}
+		rt.probeHits[k] = pruned
+	}
 	return true
 }
 
@@ -190,20 +222,25 @@ func (s *Server) sellerProviders() []sellermarket.ProviderSpec {
 		if isTEERoutedModel(m) {
 			continue
 		}
-		baseURL := ""
-		upstreamID := strings.TrimSpace(m.UpstreamID)
 		if len(m.Upstreams) > 0 {
-			baseURL = m.Upstreams[0].BaseURL
-			if upstreamID == "" {
-				upstreamID = strings.TrimSpace(m.Upstreams[0].UpstreamID)
+			for _, u := range m.Upstreams {
+				upstreamID := strings.TrimSpace(u.UpstreamID)
+				if upstreamID == "" {
+					upstreamID = strings.TrimSpace(m.UpstreamID)
+				}
+				hints = append(hints, sellermarket.CatalogModelHint{
+					ModelID:         m.ID,
+					UpstreamID:      upstreamID,
+					UpstreamBaseURL: u.BaseURL,
+					Aliases:         m.Aliases,
+				})
 			}
-		} else {
-			baseURL = m.BaseURL
+			continue
 		}
 		hints = append(hints, sellermarket.CatalogModelHint{
 			ModelID:         m.ID,
-			UpstreamID:      upstreamID,
-			UpstreamBaseURL: baseURL,
+			UpstreamID:      strings.TrimSpace(m.UpstreamID),
+			UpstreamBaseURL: m.BaseURL,
 			Aliases:         m.Aliases,
 		})
 	}
@@ -442,7 +479,7 @@ func (s *Server) handleSellerDiscover(w http.ResponseWriter, r *http.Request) {
 	if len(candidates) > sellerMaxModelsPerRequest {
 		candidates = candidates[:sellerMaxModelsPerRequest]
 	}
-	if !rt.allowProbe(seller.SellerAccountID, max(len(candidates), 1), s.now().UTC()) {
+	if !rt.allowProbe(seller.SellerAccountID, auth.NormalizeIPBucket(s.clientIP(r)), max(len(candidates), 1), s.now().UTC()) {
 		w.Header().Set("Retry-After", "60")
 		writeError(w, http.StatusTooManyRequests, "rate_limit_error", "seller_probe_rate_limited", "Too many provider key probes; wait a minute before retrying.")
 		return
@@ -466,6 +503,9 @@ func (s *Server) handleSellerDiscover(w http.ResponseWriter, r *http.Request) {
 			"display_name":      m.DisplayName,
 			"check":             pr,
 		})
+		if !pr.OK && pr.ErrorCode == "invalid_key" {
+			break
+		}
 	}
 
 	if passed == 0 {
@@ -548,7 +588,7 @@ func (s *Server) handleSellerOffers(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", fmt.Sprintf("At most %d models per bulk request.", sellerMaxModelsPerRequest))
 			return
 		}
-		if !rt.allowProbe(seller.SellerAccountID, len(uniqueModels), s.now().UTC()) {
+		if !rt.allowProbe(seller.SellerAccountID, auth.NormalizeIPBucket(s.clientIP(r)), len(uniqueModels), s.now().UTC()) {
 			w.Header().Set("Retry-After", "60")
 			writeError(w, http.StatusTooManyRequests, "rate_limit_error", "seller_probe_rate_limited", "Too many provider key probes; wait a minute before retrying.")
 			return
@@ -625,7 +665,7 @@ func (s *Server) handleSellerOffers(w http.ResponseWriter, r *http.Request) {
 		if !decodeSellerJSON(w, r, &req) {
 			return
 		}
-		if !rt.allowProbe(seller.SellerAccountID, 1, s.now().UTC()) {
+		if !rt.allowProbe(seller.SellerAccountID, auth.NormalizeIPBucket(s.clientIP(r)), 1, s.now().UTC()) {
 			w.Header().Set("Retry-After", "60")
 			writeError(w, http.StatusTooManyRequests, "rate_limit_error", "seller_probe_rate_limited", "Too many provider key probes; wait a minute before retrying.")
 			return
@@ -881,7 +921,7 @@ func (s *Server) handleSellerOfferCheckAgain(w http.ResponseWriter, r *http.Requ
 		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "seller_marketplace_unavailable", "Seller marketplace is not enabled")
 		return
 	}
-	if !rt.allowProbe(seller.SellerAccountID, 1, s.now().UTC()) {
+	if !rt.allowProbe(seller.SellerAccountID, auth.NormalizeIPBucket(s.clientIP(r)), 1, s.now().UTC()) {
 		w.Header().Set("Retry-After", "60")
 		writeError(w, http.StatusTooManyRequests, "rate_limit_error", "seller_probe_rate_limited", "Too many provider key probes; wait a minute before retrying.")
 		return
@@ -1019,18 +1059,35 @@ func (s *Server) handleSellerPayoutWithdraw(w http.ResponseWriter, r *http.Reque
 	if !decodeOptionalSellerJSON(w, r, &req) {
 		return
 	}
-	addr := strings.TrimSpace(req.PayoutAddress)
-	if addr == "" {
-		addr = seller.WalletAddress
-	}
-	if addr == "" {
-		if stored, _, ok, _ := rt.Store.GetPayoutWallet(r.Context(), seller.SellerAccountID); ok {
-			addr = stored
+	bound := strings.TrimSpace(seller.WalletAddress)
+	if bound == "" {
+		if stored, _, ok, err := rt.Store.GetPayoutWallet(r.Context(), seller.SellerAccountID); err == nil && ok {
+			bound = strings.TrimSpace(stored)
 		}
 	}
-	if addr == "" {
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "payout_address_required", "Set a Base payout address before withdrawing.")
-		return
+	requestedAddr := strings.TrimSpace(req.PayoutAddress)
+	var addr string
+	if bound != "" {
+		if requestedAddr != "" && !strings.EqualFold(requestedAddr, bound) {
+			writeError(w, http.StatusForbidden, "permission_error", "payout_address_mismatch", "Withdrawals must go to your bound Base payout wallet.")
+			return
+		}
+		addr = bound
+	} else {
+		if requestedAddr == "" {
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "payout_address_required", "Set a Base payout address before withdrawing.")
+			return
+		}
+		canonicalAddr, err := sellermarket.ValidateBaseAddress(requestedAddr)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_payout_address", "Valid EVM Base payout address required.")
+			return
+		}
+		if err := rt.Store.SetPayoutWallet(r.Context(), seller.SellerAccountID, canonicalAddr, "paste"); err != nil {
+			writeError(w, http.StatusInternalServerError, "server_error", "withdraw_failed", "Could not bind Base payout address.")
+			return
+		}
+		addr = canonicalAddr
 	}
 	payout, err := sellermarket.WithdrawPayout(r.Context(), rt.Store, seller.SellerAccountID, addr, req.Mode, sellermarket.PayoutSignerConfig{
 		HotWalletConfigured:  rt.HotWalletConfigured,

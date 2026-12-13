@@ -13,6 +13,7 @@ import (
 
 	"github.com/augstar/macprovider-gateway/internal/config"
 	"github.com/augstar/macprovider-gateway/internal/sellermarket"
+	"github.com/augstar/macprovider-gateway/internal/settlement/journal"
 	"github.com/augstar/macprovider-gateway/internal/storage"
 	"github.com/augstar/macprovider-gateway/internal/storage/sqlite"
 )
@@ -452,5 +453,192 @@ func TestSellerMarketAdminPayoutQueue(t *testing.T) {
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "https://malibu.tech/seller/auth") {
 		t.Fatalf("expected seller-scoped SIWE message on POST challenge, got status=%d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestSellerMarketRound2Hardening(t *testing.T) {
+	srv, rt, sellerKey := setupSellerMarketTestServer(t)
+	rt.OperatorQueueEnabled = true
+	h := srv.Handler()
+	ctx := context.Background()
+
+	// 1. Per-IP probe rate limiting blocks Sybil wallet rotation from the same IP.
+	sybilKey := sellermarket.SellerKeyPrefix + "sybil222222222222222222222222222"
+	if err := rt.Store.SaveSellerAPIKey(ctx, sellermarket.SellerAPIKey{
+		ID:            "skey_sybil_2",
+		SellerAccount: "seller_wallet_sybil2",
+		WalletAddress: "0x1111000000000000000000000000000000002222",
+		KeyPrefix:     sybilKey[:18],
+		KeyHash:       sellermarket.HashSellerAPIKey(sybilKey),
+		Status:        "active",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 13, 2, 0, 0, 0, time.UTC)
+	if !rt.allowProbe("seller_wallet_test", "198.51.100.88", 15, now) {
+		t.Fatal("expected initial 15 probes on account 1 to pass")
+	}
+	if rt.allowProbe("seller_wallet_sybil2", "198.51.100.88", 6, now.Add(5*time.Second)) {
+		t.Fatal("expected second account from same IP exceeding 20/min combined probes to be rejected")
+	}
+	// Verify account 1's bulk offer POST from the same IP hits the shared IP 20/min cap and returns 429.
+	srv.now = func() time.Time { return now }
+	req := httptest.NewRequest(http.MethodPost, "/v1/seller/offers/bulk", bytes.NewBufferString(`{"provider_id":"openrouter","api_key":"sk-test-probe-ip-limit","models":["a","b","c","d","e","f"],"pricing_mode":"buyback","payout_address":"0x7a3e00000000000000000000000000000000c91f"}`))
+	req.RemoteAddr = "198.51.100.88:9000"
+	req.Header.Set("Authorization", "Bearer "+sellerKey)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusTooManyRequests || !strings.Contains(rec.Body.String(), "seller_probe_rate_limited") {
+		t.Fatalf("expected 429 seller_probe_rate_limited on Sybil shared IP, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 2. Withdraw rejects mismatched payout_address with 403 payout_address_mismatch when wallet is bound.
+	_, _ = rt.Store.RecordEarning(ctx, sellermarket.EarningRecord{
+		OfferID: "off_bind", SellerAccountID: "seller_wallet_test", RequestID: "req_bind_1",
+		Model: "openai/gpt-5.4", SellerEarnedUSD: 2.00, PayoutAddress: "0x7a3e00000000000000000000000000000000c91f", CreatedAt: now,
+	})
+	req = httptest.NewRequest(http.MethodPost, "/v1/seller/payouts/withdraw", bytes.NewBufferString(`{"payout_address":"0x9999000000000000000000000000000000009999"}`))
+	req.Header.Set("Authorization", "Bearer "+sellerKey)
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "payout_address_mismatch") {
+		t.Fatalf("expected 403 payout_address_mismatch, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 3. isSellerRouteEligible rejects StripeFunded=true.
+	if isSellerRouteEligible(
+		privacyModePool, true, false, "", false, false, false,
+		config.RouterBackendModelConfig{ID: "openai/gpt-5.4"},
+		routedBillingAdmitResponse{Funding: "prepaid", PromoBoundCredits: 0, StripeFunded: true},
+	) {
+		t.Fatal("expected StripeFunded=true to be excluded from seller routing")
+	}
+
+	// 4. buildRoutedRequestPayloadWithHints omits prompt_cache_key when cacheKey is empty.
+	payloadBytes, err := buildRoutedRequestPayloadWithHints(
+		[]byte(`{"model":"openai/gpt-5.4","messages":[{"role":"user","content":"hi"}]}`),
+		chatRequest{Model: "openai/gpt-5.4", Stream: false},
+		config.RouterBackendModelConfig{ID: "openai/gpt-5.4", UpstreamID: "gpt-5.4"},
+		"gpt-5.4",
+		512,
+		"",
+		nil,
+		"",
+	)
+	if err != nil {
+		t.Fatalf("buildRoutedRequestPayloadWithHints: %v", err)
+	}
+	if strings.Contains(string(payloadBytes), "prompt_cache_key") {
+		t.Fatalf("expected prompt_cache_key omitted when empty, got %s", string(payloadBytes))
+	}
+
+	// 5. sellerProviders prefers u.UpstreamID over m.UpstreamID across multiple upstreams.
+	cfgMulti := config.Default()
+	cfgMulti.RouterBackend.Enabled = true
+	cfgMulti.RouterBackend.Models = []config.RouterBackendModelConfig{
+		{
+			ID:         "anthropic/claude-sonnet-4.6",
+			UpstreamID: "anthropic/claude-sonnet-4.6",
+			Upstreams: []config.RouterBackendUpstreamConfig{
+				{BaseURL: "https://openrouter.ai/api/v1", UpstreamID: "anthropic/claude-sonnet-4.6"},
+				{BaseURL: "https://bedrock-mantle.us-east-1.api.aws/v1", UpstreamID: "custom.bedrock.sonnet-v2"},
+			},
+		},
+	}
+	srvMulti := New(cfgMulti, srv.store, nil)
+	provs := srvMulti.sellerProviders()
+	var bedrockUpstream string
+	for _, p := range provs {
+		if p.ID == "aws_bedrock_mantle" {
+			for _, m := range p.SupportedModels {
+				if m.ModelID == "anthropic/claude-sonnet-4.6" {
+					bedrockUpstream = m.UpstreamModelID
+				}
+			}
+		}
+	}
+	if bedrockUpstream != "custom.bedrock.sonnet-v2" {
+		t.Fatalf("expected u.UpstreamID to override m.UpstreamID on multi-upstream model, got %q", bedrockUpstream)
+	}
+}
+
+func TestRedriveRoutedCloseSellerAccrualIdempotentAfterInline(t *testing.T) {
+	coord := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == routedBillingClosePath {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"charge_id":9,"hold_id":"rh_idem_1","request_id":"req_idem_1","funding":"prepaid","prompt_tokens":1000,"completion_tokens":500,"gross_credits":300000,"usdc_charge_credits":300000,"supplier_offer_id":"off_idem","seller_earned_credits":270000}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer coord.Close()
+
+	srv := newCoordinatorTLSServer(t, func(cfg *config.Config) {
+		cfg.Coordinator.BuyerURL = coord.URL
+		cfg.RouterBackend.Enabled = true
+	})
+	ctx := context.Background()
+	smStore, err := sellermarket.OpenStore(ctx, filepath.Join(t.TempDir(), "seller-idem.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = smStore.Close() })
+	vault, _ := sellermarket.NewEphemeralPrototypeVault()
+	ct, _ := vault.Encrypt("sk-idem-1234", sellermarket.OfferAAD("seller_idem", "off_idem", "openai", "https://api.openai.com/v1"))
+	_, err = smStore.CreateOffer(ctx, sellermarket.Offer{
+		ID: "off_idem", SellerAccountID: "seller_idem", ProviderID: "openai",
+		BaseURL: "https://api.openai.com/v1", RouteKind: sellermarket.RouteKindOpenAI,
+		Model: "openai/gpt-5.4", UpstreamModel: "gpt-5.4", EncryptedKey: ct,
+		KeyFingerprint: vault.KeyFingerprint("sk-idem-1234"), KeyLast4: "1234",
+		PricingMode: sellermarket.PricingModeBuyback, CostMultiplier: 0.90,
+		Status: sellermarket.OfferStatusActive, Healthy: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	book := sellermarket.NewOrderBook(smStore, vault, 20*time.Second)
+	_ = book.Reload(ctx)
+	accrual := sellermarket.NewAccrualWorker(smStore, book, 16)
+	srv.SetSellerMarket(&SellerMarketRuntime{Store: smStore, Vault: vault, OrderBook: book, Accrual: accrual})
+
+	// Simulate an inline Persist before crash/seal followed by journal redrive replay.
+	in := sellermarket.AccrualInput{
+		OfferID: "off_idem", SellerAccountID: "seller_idem", RequestID: "req_idem_1",
+		Model: "openai/gpt-5.4", SellerEarnedUSD: 0.27, PayoutAddress: "0x7a3e00000000000000000000000000000000c91f",
+	}
+	if err := accrual.Persist(ctx, in); err != nil {
+		t.Fatalf("inline Persist: %v", err)
+	}
+
+	rec := journal.Record{
+		Version:                   journal.RecordVersion,
+		Kind:                      journal.KindEffect,
+		AccountID:                 "acct_buyer_idem",
+		RequestID:                 "req_idem_1",
+		Effect:                    journal.EffectRoutedClose,
+		RoutedHoldID:              "rh_idem_1",
+		PromptTokens:              1000,
+		CompletionTokens:          500,
+		RoutedSettleReason:        "completed",
+		RoutedModel:               "openai/gpt-5.4",
+		RoutedSupplierOfferID:     "off_idem",
+		RoutedSellerAccountID:     "seller_idem",
+		RoutedSellerPayoutAddress: "0x7a3e00000000000000000000000000000000c91f",
+		RoutedSellerEarnedCredits: 270000,
+		RoutedSellerFactorPPM:     900000,
+		RoutedSellerLatencyMS:     120,
+	}
+	outcome, err := srv.redriveRoutedCloseEffect(ctx, srv.journal, rec)
+	if err != nil || outcome != journal.RecoveredSettled {
+		t.Fatalf("redriveRoutedCloseEffect = (%q, %v)", outcome, err)
+	}
+	sum, err := smStore.GetEarningsSummary(ctx, "seller_idem", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum.Requests != 1 || sum.EarnedUSD != 0.27 {
+		t.Fatalf("expected exactly 1 earning row and $0.27 total after inline+redrive replay, got requests=%d usd=%.6f", sum.Requests, sum.EarnedUSD)
 	}
 }

@@ -487,7 +487,7 @@ func isSellerRouteEligible(
 	if isTEERoutedModel(modelCfg) || admitResp.WholesaleApplied {
 		return false
 	}
-	if admitResp.Funding != "prepaid" || admitResp.PromoBoundCredits > 0 {
+	if admitResp.Funding != "prepaid" || admitResp.PromoBoundCredits > 0 || admitResp.StripeFunded {
 		return false
 	}
 	return true
@@ -1058,6 +1058,7 @@ type routedBillingAdmitResponse struct {
 	Day                         string `json:"day"`
 	BoundCredits                int64  `json:"bound_credits"`
 	PromoBoundCredits           int64  `json:"promo_bound_credits,omitempty"`
+	StripeFunded                bool   `json:"stripe_funded,omitempty"`
 	PromptRatePerMtok           int64  `json:"prompt_rate_per_mtok"`
 	PromptCacheHitRatePerMtok   int64  `json:"prompt_cache_hit_rate_per_mtok"`
 	CompletionRateMtok          int64  `json:"completion_rate_per_mtok"`
@@ -1358,7 +1359,9 @@ func buildRoutedRequestPayloadWithHints(
 		"messages":              msgs,
 		"max_completion_tokens": maxCompletionTokens,
 		"store":                 false,
-		"prompt_cache_key":      cacheKey,
+	}
+	if cacheKey != "" {
+		out["prompt_cache_key"] = cacheKey
 	}
 	if chat.Stream {
 		out["stream"] = true
@@ -2785,8 +2788,9 @@ func (s *Server) dispatchRoutedChat(
 				lastCloseResp = closeResp
 			}
 			if cErr == nil || cErr.Status == http.StatusNotFound || cErr.Status == http.StatusConflict {
-				// Enqueue seller accrual ONLY after CloseRoutedHold succeeds AND only from
-				// settled USDC charges (never promo credits or clamped-below-requested credits).
+				// Persist seller accrual synchronously ONLY after CloseRoutedHold succeeds AND
+				// only from settled USDC charges. If local persistence fails, defer to
+				// EffectRoutedClose journal recovery instead of sealing prematurely.
 				if cErr == nil && pendingAccrual != nil && closeResp.USDCChargeCredits > 0 {
 					settledCap := int64(math.Floor(float64(closeResp.USDCChargeCredits) * sellerFactor))
 					if closeResp.USDCChargeCredits < settledCap {
@@ -2802,7 +2806,11 @@ func (s *Server) dispatchRoutedChat(
 						pendingAccrual.CompletionTokens = closeResp.CompletionTokens
 						pendingAccrual.SellerEarnedUSD = float64(finalCredits) / 1_000_000.0
 						if _, _, accrual := s.routerBackend.sellerMarketplace(); accrual != nil {
-							accrual.Enqueue(*pendingAccrual)
+							if pErr := accrual.Persist(context.Background(), *pendingAccrual); pErr != nil {
+								slog.Warn("routed hold inline seller accrual persist failed; writing EffectRoutedClose for recovery",
+									"account_id", subject.AccountID, "request_id", reqID, "offer_id", pendingAccrual.OfferID, "error", pErr)
+								break
+							}
 						}
 					}
 				}

@@ -986,10 +986,6 @@ func (c *Config) applySellerMarketplaceEnvOverrides() {
 	}
 	if c.SellerMarketplace.ReloadIntervalSeconds == 0 {
 		c.SellerMarketplace.ReloadIntervalSeconds = 20
-	} else if c.SellerMarketplace.ReloadIntervalSeconds < 15 {
-		c.SellerMarketplace.ReloadIntervalSeconds = 15
-	} else if c.SellerMarketplace.ReloadIntervalSeconds > 30 {
-		c.SellerMarketplace.ReloadIntervalSeconds = 30
 	}
 }
 

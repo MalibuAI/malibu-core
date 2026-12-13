@@ -259,6 +259,12 @@ func (b *OrderBook) AcquireSlot(offerID string, now time.Time) (func(), bool) {
 	if !ok || o.Status != OfferStatusActive {
 		return nil, false
 	}
+	if !o.Healthy && !o.BackoffUntil.IsZero() && now.Before(o.BackoffUntil) {
+		return nil, false
+	}
+	if o.CapDailyUSD > 0 && o.RemainingDailyCapUSD(now.UTC().Format("2006-01-02")) <= 0 {
+		return nil, false
+	}
 	if concCap := effectiveOfferConcurrencyCap(o); concCap > 0 && b.inFlight[offerID] >= concCap {
 		return nil, false
 	}

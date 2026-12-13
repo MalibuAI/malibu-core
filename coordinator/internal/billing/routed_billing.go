@@ -132,6 +132,7 @@ type RoutedHold struct {
 	MaxOutputTokens             int64  `json:"max_output_tokens"`
 	BoundCredits                int64  `json:"bound_credits"`
 	PromoBoundCredits           int64  `json:"promo_bound_credits,omitempty"`
+	StripeFunded                bool   `json:"stripe_funded,omitempty"`
 	PromptRatePerMtok           int64  `json:"prompt_rate_per_mtok"`
 	PromptCacheHitRatePerMtok   int64  `json:"prompt_cache_hit_rate_per_mtok"`
 	CompletionRateMtok          int64  `json:"completion_rate_per_mtok"`
@@ -590,6 +591,7 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 		}
 
 		var promoBound int64
+		var stripeFunded bool
 		switch chosenFunding {
 		case RoutedFundingPrepaid:
 			prepaidKnown, err := prepaidKnownTx(ctx, conn, in.AccountID)
@@ -606,6 +608,11 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 			if bal.Available() <= 0 || effectiveBound > bal.Available() {
 				return ErrRoutedInsufficientPrepaid
 			}
+			var hasStripe int
+			if err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM prepaid_stripe_payments WHERE account_id = ?)`, in.AccountID).Scan(&hasStripe); err != nil {
+				return fmt.Errorf("routed billing: lookup stripe deposits: %w", err)
+			}
+			stripeFunded = hasStripe == 1
 			ka, err = prepareKeyAdmissionTx(ctx, conn, in.AccountID, in.RequestID, in.KeyID, in.Model, in.Now)
 			if err != nil {
 				return err
@@ -670,6 +677,7 @@ INSERT INTO routed_holds (
 			MaxOutputTokens:             in.MaxOutputTokens,
 			BoundCredits:                effectiveBound,
 			PromoBoundCredits:           promoBound,
+			StripeFunded:                stripeFunded,
 			PromptRatePerMtok:           effectivePromptRate,
 			PromptCacheHitRatePerMtok:   effectiveCacheRate,
 			CompletionRateMtok:          effectiveCompletionRate,
@@ -871,6 +879,26 @@ INSERT INTO routed_billing_charges (
 				refID := fmt.Sprintf("routed:%d:%s", chargeID, hold.RequestID)
 				if err := s.accrueAffiliateCommissionTx(ctx, conn, hold.AccountID, "routed", refID, hold.Model, hold.NormalizedModel, usdcCharge, grossCredits, 0, in.Now); err != nil {
 					return err
+				}
+			}
+			// Exclude reversible Stripe card deposits from minting irreversible
+			// Base USDC seller payouts (mirrors SPEC-052-R008 in affiliate.go).
+			if usdcCharge > 0 && supplierOfferID != "" {
+				var hasStripe int
+				if err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM prepaid_stripe_payments WHERE account_id = ?)`, hold.AccountID).Scan(&hasStripe); err != nil {
+					return fmt.Errorf("routed billing: lookup stripe deposits: %w", err)
+				}
+				if hasStripe == 1 {
+					var cryptoPaid, alreadySupplierSpend, alreadyCommissioned int64
+					if err := conn.QueryRowContext(ctx, `
+SELECT COALESCE((SELECT SUM(amount_credits) FROM prepaid_payments WHERE account_id = ?1 AND status = 'credited' AND payer <> 'stripe'), 0),
+       COALESCE((SELECT SUM(rcs.usdc_charge_credits) FROM routed_charge_suppliers rcs JOIN routed_billing_charges rc ON rc.charge_id = rcs.charge_id WHERE rc.account_id = ?1), 0),
+       COALESCE((SELECT SUM(paid_spend_credits) FROM affiliate_ledger WHERE referred_account_id = ?1 AND status <> 'void'), 0)`,
+						hold.AccountID).Scan(&cryptoPaid, &alreadySupplierSpend, &alreadyCommissioned); err != nil {
+						return fmt.Errorf("routed billing: lookup crypto eligible spend: %w", err)
+					}
+					remainingCryptoEligible := max(cryptoPaid-alreadySupplierSpend-alreadyCommissioned, 0)
+					usdcCharge = min(usdcCharge, remainingCryptoEligible)
 				}
 			}
 		}

@@ -558,7 +558,7 @@ func (s *Server) redriveRoutedCloseWithRequest(ctx context.Context, j Settlement
 				settledCredits = closeResp.USDCChargeCredits
 			}
 			if settledCredits > 0 {
-				accrual.Enqueue(sellermarket.AccrualInput{
+				if pErr := accrual.Persist(ctx, sellermarket.AccrualInput{
 					OfferID:            rec.RoutedSupplierOfferID,
 					SellerAccountID:    rec.RoutedSellerAccountID,
 					RequestID:          rec.RequestID,
@@ -570,7 +570,9 @@ func (s *Server) redriveRoutedCloseWithRequest(ctx context.Context, j Settlement
 					SellerEarnedUSD:    float64(settledCredits) / 1_000_000.0,
 					PayoutAddress:      rec.RoutedSellerPayoutAddress,
 					CreatedAt:          s.now().UTC(),
-				})
+				}); pErr != nil {
+					return "", pErr
+				}
 			}
 		}
 	}

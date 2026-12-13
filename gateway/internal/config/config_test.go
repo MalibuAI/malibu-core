@@ -1353,7 +1353,7 @@ storage:
 	raw := base + `
 seller_marketplace:
   enabled: false
-  reload_interval_s: 5
+  reload_interval_s: 20
   max_payout_per_tx_usd: 100
   max_payout_per_day_usd: 500
 `
@@ -1367,11 +1367,20 @@ seller_marketplace:
 	if cfg.SellerMarketplace.EgressProxyURL != "https://egress.example.com:8443" {
 		t.Fatalf("unexpected egress_proxy_url: %q", cfg.SellerMarketplace.EgressProxyURL)
 	}
-	if cfg.SellerMarketplace.ReloadIntervalSeconds != 15 {
-		t.Fatalf("expected reload_interval_s clamped to 15, got %d", cfg.SellerMarketplace.ReloadIntervalSeconds)
+	if cfg.SellerMarketplace.ReloadIntervalSeconds != 20 {
+		t.Fatalf("expected reload_interval_s 20, got %d", cfg.SellerMarketplace.ReloadIntervalSeconds)
 	}
 	if got := cfg.SellerMarketplaceDBPath(); got != "/var/lib/malibu/seller_market.sqlite" {
 		t.Fatalf("SellerMarketplaceDBPath = %q, want /var/lib/malibu/seller_market.sqlite", got)
+	}
+
+	badReload := base + `
+seller_marketplace:
+  enabled: true
+  reload_interval_s: 5
+`
+	if _, err := Load(writeTempConfig(t, badReload)); err == nil || !strings.Contains(err.Error(), "reload_interval_s") {
+		t.Fatalf("expected out-of-range reload_interval_s validation error, got %v", err)
 	}
 
 	// Custom DBPath override.

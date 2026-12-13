@@ -301,3 +301,59 @@ func TestRoutedBillingServicePromoBoundAndSellerAttributionClamp(t *testing.T) {
 		t.Fatalf("idempotent close lost attribution: %+v", clsDup)
 	}
 }
+
+func TestRoutedBillingServiceStripeFundedExcludesSellerPayout(t *testing.T) {
+	svc, store := newTestService(t, map[string]config.RateCardEntry{
+		"qwen-4-35b-a3b-uncensored": {PromptCreditsPerMtok: 1_000, CompletionCreditsPerMtok: 2_000},
+	})
+	ctx := context.Background()
+	now := time.Date(2026, 12, 6, 15, 0, 0, 0, time.UTC)
+	if _, err := store.BindStripeCustomer(ctx, "acct-stripe", "cus_stripe_1", now); err != nil {
+		t.Fatalf("BindStripeCustomer: %v", err)
+	}
+	if _, err := store.CreditStripeDeposit(ctx, billing.StripeDepositInput{
+		EventID:           "evt_stripe_1",
+		EventType:         "checkout.session.completed",
+		PaymentIntentID:   "pi_stripe_1",
+		AccountID:         "acct-stripe",
+		StripeCustomerID:  "cus_stripe_1",
+		CheckoutSessionID: "cs_stripe_1",
+		Source:            "checkout",
+		AmountCredits:     50_000,
+	}, now); err != nil {
+		t.Fatalf("CreditStripeDeposit: %v", err)
+	}
+
+	rec := doReq(t, svc, "svc-token-test", "admit", admitRequest{
+		AccountID: "acct-stripe", RequestID: "req-stripe-1", Model: "qwen/qwen-4-35b-a3b-uncensored",
+		Funding: "prepaid", MaxPromptTokensBound: 1000, MaxOutputTokensBound: 1000,
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("stripe admit: %d %s", rec.Code, rec.Body.String())
+	}
+	var adm admitResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &adm); err != nil {
+		t.Fatal(err)
+	}
+	if !adm.StripeFunded {
+		t.Fatalf("expected StripeFunded=true for Stripe-deposited account, got %+v", adm)
+	}
+
+	recClose := doReq(t, svc, "svc-token-test", "close", closeRequest{
+		HoldID: adm.HoldID, PromptTokens: 1000, CompletionTokens: 1000,
+		SettleReason: "completed", SupplierOfferID: "off_stripe", SellerEarnedCredits: 2500,
+	})
+	if recClose.Code != http.StatusOK {
+		t.Fatalf("stripe close: %d %s", recClose.Code, recClose.Body.String())
+	}
+	var cls closeResponse
+	if err := json.Unmarshal(recClose.Body.Bytes(), &cls); err != nil {
+		t.Fatal(err)
+	}
+	if cls.GrossCredits <= 0 {
+		t.Fatalf("expected positive gross_credits for buyer charge, got %+v", cls)
+	}
+	if cls.USDCChargeCredits != 0 || cls.SellerEarnedCredits != 0 {
+		t.Fatalf("Stripe-funded spend must not mint Base USDC seller payouts: got usdc=%d seller=%d", cls.USDCChargeCredits, cls.SellerEarnedCredits)
+	}
+}

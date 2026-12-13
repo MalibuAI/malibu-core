@@ -75,6 +75,7 @@ type admitResponse struct {
 	Day                         string `json:"day"`
 	BoundCredits                int64  `json:"bound_credits"`
 	PromoBoundCredits           int64  `json:"promo_bound_credits,omitempty"`
+	StripeFunded                bool   `json:"stripe_funded,omitempty"`
 	PromptRatePerMtok           int64  `json:"prompt_rate_per_mtok"`
 	PromptCacheHitRatePerMtok   int64  `json:"prompt_cache_hit_rate_per_mtok"`
 	CompletionRateMtok          int64  `json:"completion_rate_per_mtok"`
@@ -244,6 +245,7 @@ func (s *Service) handleAdmit(w http.ResponseWriter, r *http.Request) {
 		Day:                         hold.Day,
 		BoundCredits:                hold.BoundCredits,
 		PromoBoundCredits:           hold.PromoBoundCredits,
+		StripeFunded:                hold.StripeFunded,
 		PromptRatePerMtok:           hold.PromptRatePerMtok,
 		PromptCacheHitRatePerMtok:   hold.PromptCacheHitRatePerMtok,
 		CompletionRateMtok:          hold.CompletionRateMtok,

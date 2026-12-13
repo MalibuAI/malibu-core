@@ -172,6 +172,10 @@ func main() {
 		"shutdown_drain", opts.ShutdownDrain.String())
 	slog.Info("gateway oauth", "github_oauth", cfg.Auth.GitHubOAuthEnabled)
 
+	if *checkOnly {
+		return
+	}
+
 	var sellerRuntime *router.SellerMarketRuntime
 	if cfg.SellerMarketplace.Enabled {
 		sellerVault, err := sellermarket.NewVaultFromEnvName(cfg.SellerMarketplace.VaultKEKEnv)
@@ -199,9 +203,14 @@ func main() {
 			slog.Error("seller marketplace probe HTTP transport initialization failed", "error", err)
 			os.Exit(1)
 		}
+		sellerHeaderTimeout := cfg.NonStreamRequestTimeout()
+		if rbTimeout := time.Duration(max(cfg.RouterBackend.TimeoutSeconds, 1)) * time.Second; rbTimeout > sellerHeaderTimeout {
+			sellerHeaderTimeout = rbTimeout
+		}
+		sellerHeaderTimeout += 30 * time.Second
 		sellerRouteClient, err := sellermarket.NewIsolatedSellerHTTPClient(sellermarket.TransportOptions{
 			ProxyURL:              cfg.SellerMarketplace.EgressProxyURL,
-			ResponseHeaderTimeout: 60 * time.Second,
+			ResponseHeaderTimeout: sellerHeaderTimeout,
 			DisableTotalTimeout:   true,
 		})
 		if err != nil {
@@ -235,10 +244,6 @@ func main() {
 			"db_path", sellerDBPath,
 			"reload_interval_s", cfg.SellerMarketplace.ReloadIntervalSeconds,
 			"operator_payout_queue", cfg.SellerMarketplace.OperatorPayoutQueueEnabled)
-	}
-
-	if *checkOnly {
-		return
 	}
 
 	go runReservationReaper(ctx, store, time.Duration(cfg.Quotas.ReaperIntervalHours)*time.Hour)

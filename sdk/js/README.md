@@ -83,8 +83,8 @@ malibu verify
 # Machine-readable JSON output (exits 0 if valid, 1 if failed):
 malibu verify --json
 
-# Pin a reviewed compose_hash or RTMR3 release:
-malibu verify --expected-compose-hash <64-hex> --expected-rtmr3 <96-hex>
+# Pin a reviewed compose_hash, RTMR3 release, or Malibu's published CVM image pins:
+malibu verify --require-image-pins --expected-compose-hash <64-hex> --expected-rtmr3 <96-hex>
 
 # Include read-only balance + latest ZDR-safe request summary (key read from env only):
 MALIBU_API_KEY="mlbu_..." malibu verify
@@ -93,6 +93,7 @@ MALIBU_API_KEY="mlbu_..." malibu verify
 What `malibu verify` checks locally:
 - Intel TDX DCAP ECDSA-P256 quote signature, `TD_QE` identity, PCK certificate chain to the pinned Intel SGX Root CA, non-debug/non-migratable TD policy, `report_data` binding to `SHA256(ohttp-keys)`, and `ram_only_key: true`.
 - Full SHA-384 `event_log` replay into all four quote registers (`RTMR0`–`RTMR3`) and cryptographic verification of the dstack v3 `compose-hash` event digest (`SHA384(uint32LE(event_type) || ":" || event || ":" || payload)`).
+- By default, `imagePinsMatched` reports whether MRTD and RTMR0–2 match `MALIBU_TEE_IMAGE_PINS` without failing on mismatch (so CVM OS image upgrades do not break older CLI installations). Pass `--require-image-pins` (or `requireImagePins: true`) to fail closed on image pin mismatch, and add `--expected-compose-hash` / `--expected-rtmr3` to pin a specific application release.
 - Optional balance + latest ZDR-safe activity metadata when `MALIBU_API_KEY` is set (only queried after TEE verification passes; the key is never printed).
 
 Programmatic API (also reusable by plugins such as `@malibu-ai/pi-provider`'s `/malibu-proof`):

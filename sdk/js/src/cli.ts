@@ -32,6 +32,7 @@ Options:
   --expected-mrtd <hex96>            Fail unless quote MRTD equals this 96-hex digest
   --expected-rtmr3 <hex96>           Fail unless quote RTMR3 equals this 96-hex digest
   --expected-mrconfigid <hex96>      Fail unless quote MRCONFIGID equals this 96-hex digest
+  --require-image-pins               Fail unless MRTD and RTMR0-2 match MALIBU_TEE_IMAGE_PINS
   -h, --help                         Show this help message
 `;
 
@@ -46,6 +47,7 @@ interface ParsedVerifyArgs {
   readonly expectedMrtd?: string;
   readonly expectedRtmr3?: string;
   readonly expectedMrConfigId?: string;
+  readonly requireImagePins: boolean;
 }
 
 function parseVerifyArgs(args: readonly string[]): ParsedVerifyArgs {
@@ -53,6 +55,7 @@ function parseVerifyArgs(args: readonly string[]): ParsedVerifyArgs {
   let json = false;
   let noColor = false;
   let noAccount = false;
+  let requireImagePins = false;
   let baseURL: string | undefined;
   let timeoutMs: number | undefined;
   let expectedComposeHash: string | undefined;
@@ -101,6 +104,8 @@ function parseVerifyArgs(args: readonly string[]): ParsedVerifyArgs {
     } else if (arg === "--expected-mrconfigid") {
       expectedMrConfigId = takeValue(arg, i);
       i++;
+    } else if (arg === "--require-image-pins") {
+      requireImagePins = true;
     } else {
       throw new Error(`unknown option: ${arg}`);
     }
@@ -111,6 +116,7 @@ function parseVerifyArgs(args: readonly string[]): ParsedVerifyArgs {
     json,
     noColor,
     noAccount,
+    requireImagePins,
     baseURL,
     timeoutMs,
     expectedComposeHash,
@@ -164,6 +170,7 @@ export async function runMalibuCli(
     attestationPolicy,
     expectedComposeHash: parsed.expectedComposeHash,
     expectedMrConfigId: parsed.expectedMrConfigId,
+    requireImagePins: parsed.requireImagePins,
     timeoutMs: parsed.timeoutMs,
     apiKey: parsed.noAccount ? undefined : env.MALIBU_API_KEY,
     fetch: io.fetch,
@@ -175,7 +182,9 @@ export async function runMalibuCli(
     if (parsed.json) {
       io.stdout(JSON.stringify(report, null, 2) + "\n");
     } else {
-      const color = !parsed.noColor && !env.NO_COLOR && Boolean(io.isTTY);
+      const hasNoColorEnv =
+        Object.prototype.hasOwnProperty.call(env, "NO_COLOR") && env.NO_COLOR !== undefined;
+      const color = !parsed.noColor && !hasNoColorEnv && Boolean(io.isTTY);
       io.stdout(renderProofCard(report, { color }) + "\n");
     }
     return report.valid ? 0 : 1;

@@ -311,7 +311,37 @@ describe("verifyMalibuProof", () => {
       nowMs: FIXTURE_NOW_MS,
     });
     assert.equal(nonRam.valid, false);
+    assert.equal(nonRam.ramOnlyKey, false);
     assert.ok(nonRam.reasons.some((r) => r.includes("ram_only_key")));
+    const nonRamCard = renderProofCard(nonRam, { color: false });
+    assert.ok(nonRamCard.includes("Hardware    : FAIL"));
+    assert.ok(nonRamCard.includes("ram_only_key FAIL"));
+    assert.ok(!nonRamCard.includes("Hardware    : PASS"));
+    assert.ok(!nonRamCard.includes("RAM-only key"));
+  });
+
+  it("enforces MALIBU_TEE_IMAGE_PINS when requireImagePins is enabled", async () => {
+    const matched = await verifyMalibuProof({
+      fetch: makeMockFetch(),
+      requireImagePins: true,
+      nowMs: FIXTURE_NOW_MS,
+    });
+    assert.equal(matched.valid, true, matched.reasons.join("; "));
+    assert.equal(matched.imagePinsMatched, true);
+
+    const unpinnedCard = renderProofCard({ ...matched, imagePinsMatched: false }, { color: false });
+    assert.ok(unpinnedCard.includes("image UNPINNED (not enforced)"));
+
+    const failedPinCard = renderProofCard(
+      {
+        ...matched,
+        valid: false,
+        imagePinsMatched: false,
+        reasons: ["quote MRTD/RTMR0-2 measurements do not match MALIBU_TEE_IMAGE_PINS"],
+      },
+      { color: false },
+    );
+    assert.ok(failedPinCard.includes("dstack image pin MISMATCH"));
   });
 
   it("fetches read-only balance and latest activity when apiKey is set without ever leaking apiKey", async () => {
@@ -405,14 +435,23 @@ describe("renderProofCard", () => {
     assert.ok(!safeCard.includes("\u0007"), "rendered plain card must not contain BEL");
     assert.ok(safeCard.includes("[FAILED]"));
     assert.ok(safeCard.includes("evil-model"));
+
+    // Hardware line must report FAIL when nonDebugPolicyVerified is false even if quoteSignatureVerified is true
+    const badPolicyCard = renderProofCard(
+      { ...base, valid: false, nonDebugPolicyVerified: false },
+      { color: false },
+    );
+    assert.ok(badPolicyCard.includes("Hardware    : FAIL"));
+    assert.ok(badPolicyCard.includes("TD policy FAIL"));
+    assert.ok(!badPolicyCard.includes("Non-debug"));
   });
 });
 
 describe("runMalibuCli", () => {
-  it("handles help, unknown commands, invalid flags, verify card, --json, and --no-account", async () => {
+  it("handles help, unknown commands, invalid flags, verify card, --json, --require-image-pins, NO_COLOR=, and --no-account", async () => {
     const run = async (
       argv: string[],
-      extra: { env?: Record<string, string | undefined>; fetch?: typeof globalThis.fetch } = {},
+      extra: { env?: Record<string, string | undefined>; fetch?: typeof globalThis.fetch; isTTY?: boolean } = {},
     ) => {
       let stdout = "";
       let stderr = "";
@@ -423,7 +462,7 @@ describe("runMalibuCli", () => {
         stderr: (s) => {
           stderr += s;
         },
-        isTTY: false,
+        isTTY: extra.isTTY ?? false,
         env: extra.env ?? {},
         fetch: extra.fetch ?? makeMockFetch(),
         nowMs: FIXTURE_NOW_MS,
@@ -452,6 +491,19 @@ describe("runMalibuCli", () => {
     const badPin = await run(["verify", "--expected-compose-hash", "00".repeat(32)]);
     assert.equal(badPin.code, 1);
     assert.ok(badPin.stdout.includes("[FAILED]"));
+
+    const reqImgPins = await run(["verify", "--require-image-pins"]);
+    assert.equal(reqImgPins.code, 0);
+    assert.ok(reqImgPins.stdout.includes("[VERIFIED]"));
+
+    // NO_COLOR="" (present but empty) must still disable ANSI escape sequences on a TTY
+    const ttyWithEmptyNoColor = await run(["verify"], { isTTY: true, env: { NO_COLOR: "" } });
+    assert.equal(ttyWithEmptyNoColor.code, 0);
+    assert.ok(!ttyWithEmptyNoColor.stdout.includes("\u001b["));
+
+    const ttyWithColor = await run(["verify"], { isTTY: true, env: {} });
+    assert.equal(ttyWithColor.code, 0);
+    assert.ok(ttyWithColor.stdout.includes("\u001b[32m"));
 
     let hitAccount = false;
     const noAcct = await run(["verify", "--no-account"], {

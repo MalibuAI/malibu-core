@@ -104,6 +104,12 @@ export interface VerifyMalibuProofOptions {
   /** Optional expected 64-hex binary_zdr_proof_sha256 to pin. */
   expectedBinaryZdrProofSha256?: string;
   /**
+   * When true, fail closed unless quote MRTD and RTMR0-2 match all published
+   * MALIBU_TEE_IMAGE_PINS constants. Defaults to false (opt-in, matching
+   * verifyAttestationBundle so CVM image upgrades do not break older CLI releases).
+   */
+  requireImagePins?: boolean;
+  /**
    * Optional Malibu API key (e.g. from process.env.MALIBU_API_KEY) for read-only
    * balance + latest ZDR-safe activity metadata lookup. Never logged or included in output.
    */
@@ -134,6 +140,12 @@ export interface MalibuProofReport {
   readonly binaryZdrProofSha256: string;
   readonly pckRootSha256: string;
   readonly measurements: TDXMeasurements | null;
+  /**
+   * True only when all four published MALIBU_TEE_IMAGE_PINS constants (MRTD,
+   * RTMR0-2) are defined and match the verified quote. Informational by default
+   * (returns false if any pin constant is unset or mismatched) unless
+   * `requireImagePins: true` is passed.
+   */
   readonly imagePinsMatched: boolean;
   readonly codeIdentityPinned: boolean;
   readonly eventLog: EventLogVerification | null;
@@ -144,7 +156,7 @@ export interface MalibuProofReport {
 export interface RenderProofCardOptions {
   /** Emit ANSI color sequences (defaults to false). */
   color?: boolean;
-  /** Inner card width in characters (defaults to 74, minimum 60). */
+  /** Inner card width in characters (defaults to 76 for an 80-column card, minimum 60). */
   width?: number;
 }
 
@@ -672,10 +684,21 @@ export async function verifyMalibuProof(
       ? asciiLower(trimASCII(bundleRaw.binary_zdr_proof_sha256))
       : "";
 
+  const imagePinsMatched = matchesMalibuImagePins(attResult?.measurements ?? null);
+  if (options.requireImagePins && !imagePinsMatched) {
+    reasons.push("quote MRTD/RTMR0-2 measurements do not match MALIBU_TEE_IMAGE_PINS");
+  }
+
   const quoteSignatureVerified = attResult?.quoteSignatureVerified === true;
+  const nonDebugPolicyVerified = attResult?.nonDebugPolicyVerified === true;
   const eventLogVerified = eventLog?.verified === true;
   const ramOnlyKey = attResult?.ramOnlyKey === true;
-  const valid = reasons.length === 0 && quoteSignatureVerified && eventLogVerified && ramOnlyKey;
+  const valid =
+    reasons.length === 0 &&
+    quoteSignatureVerified &&
+    nonDebugPolicyVerified &&
+    eventLogVerified &&
+    ramOnlyKey;
 
   // Never send a Bearer API key to an endpoint that failed TEE attestation.
   const cleanApiKey = typeof options.apiKey === "string" ? trimASCII(options.apiKey) : "";
@@ -690,7 +713,7 @@ export async function verifyMalibuProof(
     verifiedAt,
     quoteSignatureVerified,
     quoteVersion: attResult?.quoteVersion ?? null,
-    nonDebugPolicyVerified: quoteSignatureVerified,
+    nonDebugPolicyVerified,
     ramOnlyKey,
     boundary: attResult?.boundary ?? "",
     tcbStatus: attResult?.tcbStatus ?? "",
@@ -702,7 +725,7 @@ export async function verifyMalibuProof(
     binaryZdrProofSha256,
     pckRootSha256: attResult?.pckRootSha256 ?? "",
     measurements: attResult?.measurements ?? null,
-    imagePinsMatched: matchesMalibuImagePins(attResult?.measurements ?? null),
+    imagePinsMatched,
     codeIdentityPinned: attResult?.codeIdentityPinned === true,
     eventLog,
     account,
@@ -755,9 +778,16 @@ export function renderProofCard(
     : `${c.bold}${c.red}FAILED${c.reset}`;
   const header = `${c.bold}${c.cyan}MALIBU AI${c.reset} · Live Intel TDX Cryptographic Proof  [${badge}]`;
 
-  const dcapLine = report.quoteSignatureVerified
-    ? `${c.green}PASS${c.reset} TDX v${report.quoteVersion ?? "?"} DCAP · Intel Root CA · Non-debug · RAM-only key`
-    : `${c.red}FAIL${c.reset} Intel TDX DCAP verification did not pass`;
+  let dcapLine: string;
+  if (!report.quoteSignatureVerified) {
+    dcapLine = `${c.red}FAIL${c.reset} Intel TDX DCAP verification did not pass`;
+  } else if (report.nonDebugPolicyVerified && report.ramOnlyKey) {
+    dcapLine = `${c.green}PASS${c.reset} TDX v${report.quoteVersion ?? "?"} DCAP · Intel Root CA · Non-debug · RAM-only key`;
+  } else {
+    const policyTag = report.nonDebugPolicyVerified ? "Non-debug" : `${c.red}TD policy FAIL${c.reset}`;
+    const ramTag = report.ramOnlyKey ? "RAM-only key" : `${c.red}ram_only_key FAIL${c.reset}`;
+    dcapLine = `${c.red}FAIL${c.reset} TDX v${report.quoteVersion ?? "?"} DCAP · ${policyTag} · ${ramTag}`;
+  }
 
   const rtmrMatchedCount = report.eventLog
     ? report.eventLog.rtmrMatched.filter(Boolean).length
@@ -767,7 +797,9 @@ export function renderProofCard(
     : `${c.red}${rtmrMatchedCount}/4 RTMR replay${c.reset}`;
   const imgTag = report.imagePinsMatched
     ? `${c.green}dstack image pin MATCH${c.reset}`
-    : `${c.yellow}custom/unpinned image${c.reset}`;
+    : report.reasons.some((r) => r.includes("MALIBU_TEE_IMAGE_PINS"))
+      ? `${c.red}dstack image pin MISMATCH${c.reset}`
+      : `${c.yellow}image UNPINNED (not enforced)${c.reset}`;
 
   const composeStr = report.eventLog?.composeHash
     ? `${shortHex(report.eventLog.composeHash, 20, 12)} (${report.eventLog.composeHashDigestVerified ? `${c.green}SHA-384 OK${c.reset}` : `${c.red}BAD DIGEST${c.reset}`})`

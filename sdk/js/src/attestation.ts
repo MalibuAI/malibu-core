@@ -89,6 +89,7 @@ export const MALIBU_TEE_IMAGE_PINS: Readonly<AttestationPolicy> = Object.freeze(
 export interface AttestationVerificationResult {
   readonly valid: boolean;
   readonly quoteSignatureVerified: boolean;
+  readonly nonDebugPolicyVerified: boolean;
   readonly codeIdentityPinned: boolean;
   readonly keyId: string;
   readonly ohttpKeysSha256: string;
@@ -162,6 +163,7 @@ export async function verifyAttestationBundle(
     return {
       valid: false,
       quoteSignatureVerified: false,
+      nonDebugPolicyVerified: false,
       codeIdentityPinned: false,
       keyId: "",
       ohttpKeysSha256: "",
@@ -189,6 +191,7 @@ export async function verifyAttestationBundle(
   let reportDataHex = "";
   let quoteVersion: 4 | 5 | null = null;
   let quoteSignatureVerified = false;
+  let nonDebugPolicyVerified = false;
   let pckRootSha256 = "";
   let measurements: TDXMeasurements | null = null;
   let matchedPinCount = 0;
@@ -250,6 +253,7 @@ export async function verifyAttestationBundle(
               reasons.push("TDX quote embedded report_data does not match report_data_hex");
             } else if (reasons.length === 0) {
               quoteSignatureVerified = true;
+              nonDebugPolicyVerified = dcap.nonDebugPolicyVerified;
               pckRootSha256 = dcap.rootSha256;
               measurements = dcap.measurements;
             }
@@ -303,6 +307,7 @@ export async function verifyAttestationBundle(
   return {
     valid: reasons.length === 0 && quoteSignatureVerified,
     quoteSignatureVerified,
+    nonDebugPolicyVerified,
     codeIdentityPinned,
     keyId,
     ohttpKeysSha256: computedKeysHex,

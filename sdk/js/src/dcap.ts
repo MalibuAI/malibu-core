@@ -96,6 +96,7 @@ export interface VerifiedDCAPQuote {
   readonly reportData: Uint8Array;
   readonly measurements: TDXMeasurements;
   readonly rootSha256: string;
+  readonly nonDebugPolicyVerified: boolean;
 }
 
 function fail(msg: string): never {
@@ -586,5 +587,6 @@ export async function verifyDCAPQuote(
     reportData: body.slice(REPORT_DATA_OFFSET, REPORT_DATA_OFFSET + REPORT_DATA_SIZE),
     measurements,
     rootSha256,
+    nonDebugPolicyVerified: true,
   };
 }

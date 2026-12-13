@@ -11,6 +11,11 @@ func TestValidateRouterBackendVideoModels(t *testing.T) {
 	if err := ValidateRouterBackendVideoModels(rb); err != nil {
 		t.Fatalf("good config: %v", err)
 	}
+	withTTL := good
+	withTTL.ContentTTLSeconds = 23 * 3600
+	if err := ValidateRouterBackendVideoModels(RouterBackendConfig{VideoModels: []RouterBackendVideoModelConfig{withTTL}}); err != nil {
+		t.Fatalf("content_ttl_s 23h rejected: %v", err)
+	}
 	if good.Timeout() != 1800 || rb.VideoActivePerAccount() != DefaultVideoActivePerAccount || rb.VideoActiveJobs() != DefaultVideoActiveJobs {
 		t.Fatalf("defaults: timeout %d, per account %d, total %d", good.Timeout(), rb.VideoActivePerAccount(), rb.VideoActiveJobs())
 	}
@@ -26,6 +31,9 @@ func TestValidateRouterBackendVideoModels(t *testing.T) {
 		"timeout too long": func(m *RouterBackendVideoModelConfig) { m.TimeoutSeconds = MaxVideoModelTimeoutSeconds + 1 },
 		"http base":        func(m *RouterBackendVideoModelConfig) { m.BaseURL = "http://example.com"; m.APIKey = "k" },
 		"base without key": func(m *RouterBackendVideoModelConfig) { m.BaseURL = "https://example.com" },
+		"ttl too short":    func(m *RouterBackendVideoModelConfig) { m.ContentTTLSeconds = MinVideoContentTTLSeconds - 1 },
+		"ttl too long":     func(m *RouterBackendVideoModelConfig) { m.ContentTTLSeconds = MaxVideoContentTTLSeconds + 1 },
+		"negative ttl":     func(m *RouterBackendVideoModelConfig) { m.ContentTTLSeconds = -1 },
 	}
 	for name, mut := range cases {
 		m := good

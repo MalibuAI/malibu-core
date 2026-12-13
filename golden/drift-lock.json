@@ -96,7 +96,7 @@
     },
     "billing-settlement": {
       "spec_file": "golden/specs/billing-settlement.spec.json",
-      "spec_sha256": "ef53a81a89d9bca014e3549f1c235809637d52434ba38c1caec014d2f80ff650",
+      "spec_sha256": "cb7cb2b0c19620a665b6011d379fbb86deb2aecc7ae0ffe770411b12778331b9",
       "broken_config": "golden/specs/billing-settlement.broken.json",
       "broken_sha256": "3cdee64440cdbf409e223ef11fde795d5d99d6367b5ae6186a217205886fe893",
       "modeled_files": [
@@ -134,6 +134,7 @@
         "gateway/internal/router/media_images.go",
         "gateway/internal/router/media_journal.go",
         "gateway/internal/router/media_videos.go",
+        "gateway/internal/router/media_videos_content.go",
         "gateway/internal/storage/sqlite/video_jobs.go",
         "gateway/internal/router/affiliate.go",
         "gateway/internal/router/prepaid.go",

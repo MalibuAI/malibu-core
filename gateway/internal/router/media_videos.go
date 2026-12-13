@@ -736,6 +736,8 @@ type upstreamVideo struct {
 	status    string
 	progress  int
 	expiresAt time.Time
+	// completedAt is the upstream's completion time, if it reports one.
+	completedAt time.Time
 }
 
 type upstreamVideoBody struct {
@@ -743,6 +745,8 @@ type upstreamVideoBody struct {
 	Status    string `json:"status"`
 	Progress  *int   `json:"progress"`
 	ExpiresAt *int64 `json:"expires_at"`
+	// CompletedAt anchors content_ttl_s when the upstream reports it.
+	CompletedAt *int64 `json:"completed_at"`
 }
 
 func (u upstreamVideoBody) parse() (upstreamVideo, bool) {
@@ -755,6 +759,9 @@ func (u upstreamVideoBody) parse() (upstreamVideo, bool) {
 	}
 	if u.ExpiresAt != nil && *u.ExpiresAt > 0 {
 		out.expiresAt = time.Unix(*u.ExpiresAt, 0).UTC()
+	}
+	if u.CompletedAt != nil && *u.CompletedAt > 0 {
+		out.completedAt = time.Unix(*u.CompletedAt, 0).UTC()
 	}
 	return out, true
 }
@@ -1139,7 +1146,7 @@ func (s *Server) serveVideoContent(w http.ResponseWriter, r *http.Request, job s
 	// The overall bound also covers an upstream that stalls mid-body.
 	dlCtx, cancelDl := context.WithTimeout(r.Context(), videoContentMaxDuration+time.Minute)
 	defer cancelDl()
-	hreq, err := http.NewRequestWithContext(dlCtx, http.MethodGet, target, nil)
+	hreq, err := http.NewRequestWithContext(withVideoTrustedHost(dlCtx, target), http.MethodGet, target, nil)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, "server_error", "video_upstream_error", "The video could not be fetched; retry shortly")
 		return
@@ -1148,7 +1155,7 @@ func (s *Server) serveVideoContent(w http.ResponseWriter, r *http.Request, job s
 	if rng != "" {
 		hreq.Header.Set("Range", rng)
 	}
-	resp, err := videoUpstreamClient().Do(hreq)
+	resp, err := videoContentClient().Do(hreq)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, "server_error", "video_upstream_error", "The video could not be fetched; retry shortly")
 		return
@@ -1393,6 +1400,20 @@ func (s *Server) advanceVideoJob(ctx context.Context, vs videoJobStore, j *stora
 		next.NextPollAt = now.Add(videoPollSlow)
 		write(next)
 	case v.status == "completed":
+		if v.expiresAt.IsZero() {
+			// No upstream expiry: the model's content_ttl_s stands in for it,
+			// counted from the upstream's completed_at when it reports one
+			// (a fixed anchor, so a re-poll yields the same expiry) and
+			// from when completion was observed otherwise. A completed_at in
+			// the future is not trusted.
+			if m, ok := s.matchVideoModel(j.Model); ok && m.ContentTTLSeconds > 0 {
+				anchor := now
+				if !v.completedAt.IsZero() && !v.completedAt.After(now) {
+					anchor = v.completedAt
+				}
+				v.expiresAt = anchor.Add(time.Duration(m.ContentTTLSeconds) * time.Second).UTC()
+			}
+		}
 		next := *j
 		next.ExpiresAt, next.UpstreamMisses = v.expiresAt, 0
 		*j = next

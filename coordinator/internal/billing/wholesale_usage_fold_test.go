@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -140,5 +141,83 @@ func TestRequestLogPruneLeavesAccountRowsToTheFold(t *testing.T) {
 	}
 	if got := scalar(t, store.db, `SELECT COUNT(*) FROM request_log WHERE account_id IS NULL OR account_id = ''`); got != 0 {
 		t.Fatalf("anonymous row kept: %d", got)
+	}
+}
+
+// SPEC-005 §2.1b: even when idx_request_log_account_id exists without ANALYZE /
+// sqlite_stat1 stats, foldWholesaleGroups's per-request queries MUST resolve
+// via idx_request_log_request_id_id rather than scanning all rows for an account
+// while holding BEGIN IMMEDIATE.
+func TestWholesaleFoldQueriesUseRequestIDIndex(t *testing.T) {
+	ctx := context.Background()
+	reqStore, store := newRequestAndBillingStores(t)
+	if err := reqStore.MigrateIndexes(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, idx := range []string{"idx_request_log_account_id", "idx_request_log_request_id_id"} {
+		if got := scalar(t, store.db, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND tbl_name = 'request_log' AND name = ?`, idx); got != 1 {
+			t.Fatalf("expected index %s to exist on request_log, count=%d", idx, got)
+		}
+	}
+
+	explain := func(sqlText string, args ...any) string {
+		t.Helper()
+		rows, err := store.db.QueryContext(ctx, `EXPLAIN QUERY PLAN `+sqlText, args...)
+		if err != nil {
+			t.Fatalf("EXPLAIN QUERY PLAN failed for %s: %v", sqlText, err)
+		}
+		defer rows.Close()
+		var plan strings.Builder
+		for rows.Next() {
+			var id, parent, notused int
+			var detail string
+			if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+				t.Fatal(err)
+			}
+			plan.WriteString(detail)
+			plan.WriteByte('\n')
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		return plan.String()
+	}
+
+	checks := []struct {
+		name string
+		sql  string
+		args []any
+	}{
+		{
+			name: "young_check",
+			sql: `SELECT COUNT(*) FROM request_log
+ WHERE +account_id = ? AND request_id = ? AND julianday(ts_utc) >= julianday(?)`,
+			args: []any{"acct_partner", "req-1", "2026-09-20T00:00:00Z"},
+		},
+		{
+			name: "wholesale_rows",
+			sql:  wholesaleRowsSQL(`+rl.account_id = ? AND rl.request_id = ?`),
+			args: []any{"acct_partner", "req-1"},
+		},
+		{
+			name: "delete_group",
+			sql:  `DELETE FROM request_log WHERE +account_id = ? AND request_id = ?`,
+			args: []any{"acct_partner", "req-1"},
+		},
+	}
+
+	for _, c := range checks {
+		t.Run(c.name, func(t *testing.T) {
+			plan := explain(c.sql, c.args...)
+			if !strings.Contains(plan, "idx_request_log_request_id_id") {
+				t.Fatalf("%s did not use idx_request_log_request_id_id:\n%s", c.name, plan)
+			}
+			if strings.Contains(plan, "idx_request_log_account_id") {
+				t.Fatalf("%s regressed onto idx_request_log_account_id:\n%s", c.name, plan)
+			}
+			if strings.Contains(plan, "SCAN request_log") || strings.Contains(plan, "SCAN rl") {
+				t.Fatalf("%s performed a table scan:\n%s", c.name, plan)
+			}
+		})
 	}
 }

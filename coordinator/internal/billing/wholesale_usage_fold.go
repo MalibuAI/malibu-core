@@ -212,10 +212,14 @@ func (s *Store) foldWholesaleGroups(ctx context.Context, cutoffText string, grou
 			break
 		}
 		done++
+		// Disqualify idx_request_log_account_id with unary `+`: without
+		// sqlite_stat1 stats SQLite prefers that partial index over
+		// idx_request_log_request_id_id, turning each per-request lookup/delete
+		// inside this BEGIN IMMEDIATE tx into a full-account scan.
 		var young int
 		if err := conn.QueryRowContext(ctx, `
 SELECT COUNT(*) FROM request_log
- WHERE account_id = ? AND request_id = ? AND julianday(ts_utc) >= julianday(?)`, g.account, g.request, cutoffText).Scan(&young); err != nil {
+ WHERE +account_id = ? AND request_id = ? AND julianday(ts_utc) >= julianday(?)`, g.account, g.request, cutoffText).Scan(&young); err != nil {
 			return 0, 0, err
 		}
 		if young > 0 {
@@ -223,7 +227,7 @@ SELECT COUNT(*) FROM request_log
 			// request stays until it leaves together.
 			continue
 		}
-		rows, err := conn.QueryContext(ctx, wholesaleRowsSQL(`rl.account_id = ? AND rl.request_id = ?`), g.account, g.request)
+		rows, err := conn.QueryContext(ctx, wholesaleRowsSQL(`+rl.account_id = ? AND rl.request_id = ?`), g.account, g.request)
 		if err != nil {
 			return 0, 0, err
 		}
@@ -275,7 +279,7 @@ ON CONFLICT(account_id, day_utc, model, exact_snapshot_id, derived_snapshot_id, 
 				return 0, 0, fmt.Errorf("fold wholesale usage: %w", err)
 			}
 		}
-		res, err := conn.ExecContext(ctx, `DELETE FROM request_log WHERE account_id = ? AND request_id = ?`, g.account, g.request)
+		res, err := conn.ExecContext(ctx, `DELETE FROM request_log WHERE +account_id = ? AND request_id = ?`, g.account, g.request)
 		if err != nil {
 			return 0, 0, err
 		}

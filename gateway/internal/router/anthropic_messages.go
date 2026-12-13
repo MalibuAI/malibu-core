@@ -219,7 +219,9 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 		}
 	}
 	if len(r.Header.Values(ehbp.EncapsulatedKeyHeader)) > 0 {
-		s.handleChatCompletions(w, r.WithContext(withEHBPEndpointFamily(r.Context(), "messages")))
+		ew := newEHBPAnthropicErrorWriter(w)
+		s.handleChatCompletions(ew, r.WithContext(withEHBPEndpointFamily(r.Context(), "messages")))
+		ew.finish()
 		return
 	}
 	adapter := newAnthropicMessagesAdapter(w, requestID(r), s.now)

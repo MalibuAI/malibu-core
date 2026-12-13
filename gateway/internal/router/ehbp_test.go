@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/augstar/macprovider-ehbp"
 	"github.com/augstar/macprovider-gateway/internal/config"
@@ -69,8 +70,15 @@ func TestGatewayEHBPCoordinatorAndTEERoutes(t *testing.T) {
 			if gotExp := r.Header.Get(ehbpExpectedModelHdr); gotExp != "deepseek-v4.1-flash-uncensored-tee" {
 				t.Fatalf("unexpected %s=%q", ehbpExpectedModelHdr, gotExp)
 			}
+			if scope := r.Header.Get(ehbpCacheScopeHeader); !strings.HasPrefix(scope, "cs_") || strings.Contains(scope, "acct-ehbp") {
+				t.Fatalf("tee cache scope = %q, want opaque cs_ token", scope)
+			}
+			if r.Header.Get("X-Request-ID") == "" {
+				t.Fatal("tee request missing X-Request-ID")
+			}
 			w.Header().Add("Trailer", ehbpUsagePromptHdr)
 			w.Header().Add("Trailer", ehbpUsageCompletionHdr)
+			w.Header().Add("Trailer", ehbpUsageCachedPromptHdr)
 			encWriter, err := teeIdentity.SetupDerivedResponseEncryption(w, respCtx)
 			if err != nil {
 				t.Fatalf("SetupDerivedResponseEncryption tee: %v", err)
@@ -81,6 +89,7 @@ func TestGatewayEHBPCoordinatorAndTEERoutes(t *testing.T) {
 			_, _ = encWriter.Write([]byte("data: [DONE]\n\n"))
 			_ = encWriter.Finish()
 			w.Header().Set(ehbpUsagePromptHdr, "11")
+			w.Header().Set(ehbpUsageCachedPromptHdr, "4")
 			w.Header().Set(ehbpUsageCompletionHdr, "7")
 			return
 		default:
@@ -120,6 +129,7 @@ func TestGatewayEHBPCoordinatorAndTEERoutes(t *testing.T) {
 				HoldID: "rh_ehbp_1", AccountID: "acct-ehbp", RequestID: "r1",
 				Model: "deepseek-v4.1-flash-uncensored-tee", NormalizedModel: "deepseek-v4.1-flash-uncensored-tee",
 				Funding: "prepaid", Day: "2026-12-07", BoundCredits: 500,
+				PromptCacheHitRatePerMtok: 100,
 			})
 		case "/internal/routed-billing/close":
 			routedCloseCalls.Add(1)
@@ -175,12 +185,13 @@ func TestGatewayEHBPCoordinatorAndTEERoutes(t *testing.T) {
 			PerModelConcurrency: 2,
 			Models: []config.RouterBackendModelConfig{
 				{
-					ID:              "deepseek-v4.1-flash-uncensored-tee",
-					UpstreamID:      "deepseek-v4.1",
-					MaxOutputTokens: 1024,
-					ContextWindow:   65536,
-					EHBPEnabled:     true,
-					EHBPUpstreamURL: teeSrv.URL,
+					ID:               "deepseek-v4.1-flash-uncensored-tee",
+					UpstreamID:       "deepseek-v4.1",
+					MaxOutputTokens:  1024,
+					ContextWindow:    65536,
+					EHBPEnabled:      true,
+					EHBPUpstreamURL:  teeSrv.URL,
+					EHBPEnclaveCache: true,
 				},
 			},
 		}
@@ -307,7 +318,7 @@ func TestGatewayEHBPCoordinatorAndTEERoutes(t *testing.T) {
 	if routedAdmitCalls.Load() != 1 || routedCloseCalls.Load() != 1 {
 		t.Fatalf("expected routed billing admit=1 close=1, got %d/%d", routedAdmitCalls.Load(), routedCloseCalls.Load())
 	}
-	if closedReq.PromptTokens != 11 || closedReq.CompletionTokens != 7 || closedReq.UseBound || closedReq.SettleReason != "completed" {
+	if closedReq.PromptTokens != 11 || closedReq.CachedPromptTokens != 4 || closedReq.CompletionTokens != 7 || closedReq.UseBound || closedReq.SettleReason != "completed" {
 		t.Fatalf("unexpected routed billing close payload: %+v", closedReq)
 	}
 
@@ -323,5 +334,170 @@ func TestGatewayEHBPCoordinatorAndTEERoutes(t *testing.T) {
 	}
 	if routedCloseCalls.Load() != 2 || closedReq.SettleReason != "ehbp_key_mismatch" {
 		t.Fatalf("expected second routed close reason=ehbp_key_mismatch, got calls=%d reason=%q", routedCloseCalls.Load(), closedReq.SettleReason)
+	}
+
+	// 5. On an enclave-cache route, a non-chat family is refused before any
+	// hold with a permanent 400, and repeated refusals never trip the
+	// shared breaker: chat keeps working.
+	teeForce422.Store(false)
+	admitsBefore := routedAdmitCalls.Load()
+	for i := 0; i < 6; i++ {
+		rReq, _ := http.NewRequest(http.MethodPost, gwSrv.URL+"/v1/responses", strings.NewReader(`{"model":"deepseek-v4.1-flash-uncensored-tee","input":"x"}`))
+		rReq.Header.Set("Authorization", "Bearer "+apiKey)
+		rReq.Header.Set("Content-Type", "application/json")
+		rReq.Header.Set(ehbpModelHeader, "deepseek-v4.1-flash-uncensored-tee")
+		rResp, rErr := teeClient.Do(rReq)
+		if rErr != nil {
+			t.Fatalf("responses on enclave-cache route: %v", rErr)
+		}
+		rBody, _ := io.ReadAll(rResp.Body)
+		_ = rResp.Body.Close()
+		if rResp.StatusCode != http.StatusBadRequest || !bytes.Contains(rBody, []byte(enclaveCacheRouteUnsupported)) {
+			t.Fatalf("responses on enclave-cache route: status=%d body=%s", rResp.StatusCode, rBody)
+		}
+	}
+	if routedAdmitCalls.Load() != admitsBefore {
+		t.Fatalf("refused families placed holds: admits %d -> %d", admitsBefore, routedAdmitCalls.Load())
+	}
+	chatReq, _ := http.NewRequest(http.MethodPost, gwSrv.URL+"/v1/chat/completions", strings.NewReader(`{"model":"deepseek-v4.1-flash-uncensored-tee","messages":[{"role":"user","content":"`+teePrompt+`"}]}`))
+	chatReq.Header.Set("Authorization", "Bearer "+apiKey)
+	chatReq.Header.Set("Content-Type", "application/json")
+	chatReq.Header.Set(ehbpModelHeader, "deepseek-v4.1-flash-uncensored-tee")
+	chatResp, chatErr := teeClient.Do(chatReq)
+	if chatErr != nil {
+		t.Fatalf("chat after refusals: %v", chatErr)
+	}
+	_, _ = io.ReadAll(chatResp.Body)
+	_ = chatResp.Body.Close()
+	if chatResp.StatusCode != http.StatusOK {
+		t.Fatalf("chat after refused families: status=%d (breaker tripped?)", chatResp.StatusCode)
+	}
+}
+
+func TestEHBPMessagesEarlyErrorsAreAnthropicShaped(t *testing.T) {
+	h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(c *config.Config) {
+		c.Features.AnthropicMessagesEnabled = true
+		c.Features.EHBP = config.EHBPConfig{Enabled: true, MaxRequestBytes: 1 << 20}
+	})
+	if err := store.CreateAccount(context.Background(), storage.Account{
+		AccountID: "acct-ehbp-msg", Status: "active", QuotaClass: "default", ConcurrencyClass: "default", CreatedAt: fixedNow(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	apiKey, _ := issueKey(t, store, cfg, "acct-ehbp-msg")
+	for path, anthropic := range map[string]bool{"/v1/messages": true, "/v1/chat/completions": false} {
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader("ciphertext"))
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+		req.Header.Set("Content-Type", "application/octet-stream")
+		req.Header.Set(ehbp.EncapsulatedKeyHeader, "not-a-key")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		body := rec.Body.String()
+		if rec.Code != http.StatusBadRequest || !strings.Contains(body, "invalid_ehbp_encapsulated_key") {
+			t.Fatalf("%s: status=%d body=%s", path, rec.Code, body)
+		}
+		if got := strings.Contains(body, `"type":"error"`); got != anthropic {
+			t.Fatalf("%s: anthropic shape=%v body=%s", path, got, body)
+		}
+	}
+	// An auth refusal from a shared helper is Anthropic-shaped as well.
+	{
+		req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader("ciphertext"))
+		req.Header.Set("Authorization", "Bearer mpk_not_a_real_key")
+		req.Header.Set("Content-Type", "application/octet-stream")
+		req.Header.Set(ehbp.EncapsulatedKeyHeader, "not-a-key")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized || !strings.Contains(rec.Body.String(), `"type":"error"`) {
+			t.Fatalf("auth refusal: status=%d body=%s", rec.Code, rec.Body.String())
+		}
+	}
+	// A refusal from handleChatCompletions itself (before the EHBP handler)
+	// is Anthropic-shaped on /v1/messages too.
+	for path, anthropic := range map[string]bool{"/v1/messages": true, "/v1/chat/completions": false} {
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader("ciphertext"))
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+		req.Header.Set("Content-Type", "application/octet-stream")
+		req.Header.Set(ehbp.EncapsulatedKeyHeader, "not-a-key")
+		req.Header.Set(malibuTrustHeader, "bogus")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		body := rec.Body.String()
+		if rec.Code != http.StatusBadRequest || !strings.Contains(body, invalidTrustHeader) {
+			t.Fatalf("%s trust: status=%d body=%s", path, rec.Code, body)
+		}
+		if got := strings.Contains(body, `"type":"error"`); got != anthropic {
+			t.Fatalf("%s trust: anthropic shape=%v body=%s", path, got, body)
+		}
+	}
+}
+
+func TestEHBPCacheScopeIsOpaqueAndStable(t *testing.T) {
+	m := &routerBackendManager{cacheSecret: []byte("secret-a")}
+	a := m.ehbpCacheScope("acct-1", "key:k1", 1)
+	if a == "" || a != m.ehbpCacheScope("acct-1", "key:k1", 1) || a == m.ehbpCacheScope("acct-2", "key:k1", 1) || strings.Contains(a, "acct") {
+		t.Fatalf("scope = %q", a)
+	}
+	if a == m.ehbpCacheScope("acct-1", "key:k2", 1) {
+		t.Fatal("two keys of one account must not share a cache scope")
+	}
+	if a == m.ehbpCacheScope("acct-1", "key:k1", 2) {
+		t.Fatal("scope must rotate with the epoch")
+	}
+	if (&routerBackendManager{cacheSecret: []byte("secret-b")}).ehbpCacheScope("acct-1", "key:k1", 1) == a {
+		t.Fatal("scope must depend on the gateway secret")
+	}
+	if m.ehbpCacheScope("", "key:k1", 1) != "" || m.ehbpCacheScope("acct-1", "", 1) != "" || (*routerBackendManager)(nil).ehbpCacheScope("acct-1", "key:k1", 1) != "" {
+		t.Fatal("empty account, credential or manager must give no scope")
+	}
+}
+
+func TestTEERouterErrorCode(t *testing.T) {
+	if got := teeRouterErrorCode([]byte(`{"error":{"type":"invalid_request_error","code":"zdr_stateful_unsupported","message":"x"}}`)); got != zdrStatefulUnsupported {
+		t.Fatalf("code = %q", got)
+	}
+	for _, raw := range []string{``, `not json`, `{"error":"x"}`, `{"code":"zdr_stateful_unsupported"}`} {
+		if got := teeRouterErrorCode([]byte(raw)); got != "" {
+			t.Fatalf("%q: code = %q", raw, got)
+		}
+	}
+}
+
+func TestEHBPCacheScopeOnlyForOptedInRoute(t *testing.T) {
+	s := &Server{routerBackend: &routerBackendManager{cacheSecret: []byte("secret")}, now: func() time.Time { return time.Unix(86400*3, 0) }}
+	subject := usageSubject{AccountID: "acct", CacheScope: "key:k1"}
+	if got := ehbpCacheScopeFor(s, config.RouterBackendModelConfig{EHBPEnabled: true}, subject); got != "" {
+		t.Fatalf("scope sent for a route without ehbp_enclave_cache: %q", got)
+	}
+	if got := ehbpCacheScopeFor(s, config.RouterBackendModelConfig{EHBPEnabled: true, EHBPEnclaveCache: true}, subject); !strings.HasPrefix(got, "cs_") {
+		t.Fatalf("opted-in scope = %q", got)
+	}
+}
+
+func TestEHBPAnthropicErrorWriterRewritesOpenAIErrors(t *testing.T) {
+	rec := httptest.NewRecorder()
+	ew := newEHBPAnthropicErrorWriter(rec)
+	writeError(ew, http.StatusUnauthorized, "invalid_request_error", "invalid_api_key", "Invalid API key")
+	ew.finish()
+	body := rec.Body.String()
+	if rec.Code != http.StatusUnauthorized || !strings.Contains(body, `"type":"error"`) || !strings.Contains(body, "invalid_api_key") {
+		t.Fatalf("rewrite: status=%d body=%s", rec.Code, body)
+	}
+	// Anthropic-shaped errors and non-JSON bodies pass through unchanged.
+	rec = httptest.NewRecorder()
+	ew = newEHBPAnthropicErrorWriter(rec)
+	writeAnthropicMessagesError(ew, http.StatusBadRequest, "invalid_request_error", "x", "m")
+	ew.finish()
+	if !strings.Contains(rec.Body.String(), `"type":"error"`) || strings.Count(rec.Body.String(), `"type":"error"`) != 1 {
+		t.Fatalf("anthropic passthrough: %s", rec.Body.String())
+	}
+	rec = httptest.NewRecorder()
+	ew = newEHBPAnthropicErrorWriter(rec)
+	ew.Header().Set("Content-Type", "message/ohttp-res")
+	ew.WriteHeader(http.StatusBadRequest)
+	_, _ = ew.Write([]byte("ciphertext"))
+	ew.finish()
+	if rec.Code != http.StatusBadRequest || rec.Body.String() != "ciphertext" {
+		t.Fatalf("encrypted passthrough: status=%d body=%q", rec.Code, rec.Body.String())
 	}
 }

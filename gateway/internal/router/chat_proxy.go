@@ -279,6 +279,12 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
+	// EHBP /v1/messages enters here without the Anthropic adapter: answer
+	// its refusals in the Anthropic error shape (SPEC-054-R009 item 1).
+	writeError := writeError
+	if family, _ := r.Context().Value(ehbpEndpointFamilyKey{}).(string); family == "messages" {
+		writeError = ehbpErrorWriter("messages")
+	}
 	if r.Method != http.MethodPost {
 		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
 		return

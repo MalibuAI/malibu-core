@@ -36,6 +36,7 @@ const (
 	headerMalibuMaxTokens      = "X-Malibu-Max-Tokens"
 	headerUsagePromptTokens    = "X-Malibu-Usage-Prompt-Tokens"
 	headerUsageCompletionTok   = "X-Malibu-Usage-Completion-Tokens"
+	headerUsageCachedPrompt    = "X-Malibu-Usage-Cached-Prompt-Tokens"
 	headerEHBPKeyID            = "X-Malibu-EHBP-Key-ID"
 	headerEHBPBoundary         = "X-Malibu-EHBP-Boundary"
 	headerRequestID            = "X-Request-ID"
@@ -69,12 +70,15 @@ type config struct {
 	RouteSnapshotPath           string
 	RouteSnapshotSigPath        string
 	RouteSnapshotPublicKeysJSON string
+	EnclaveCache                string
 }
 
 type usageCounts struct {
 	Prompt     int64
 	Completion int64
-	SawUsage   bool
+	// CachedPrompt is the part of Prompt served from a prompt/KV cache.
+	CachedPrompt int64
+	SawUsage     bool
 }
 
 type teeRouter struct {
@@ -101,6 +105,8 @@ type teeRouter struct {
 	snapshotKeyring      map[string]ed25519.PublicKey
 	snapshotReloadMu     sync.Mutex
 	routeState           atomic.Pointer[teeRouteState]
+	enclaveCache         string
+	enclaveCacheSecret   [32]byte
 	client               *http.Client
 	logger               *slog.Logger
 }
@@ -201,7 +207,26 @@ func newTEERouter(id *ehbp.Identity, cfg config, logger *slog.Logger) (*teeRoute
 		return nil, errors.New("route-snapshot-public-keys is required when --route-snapshot is set")
 	}
 
+	enclaveCache, err := parseEnclaveCacheMode(cfg.EnclaveCache)
+	if err != nil {
+		return nil, err
+	}
+	if enclaveCache != enclaveCacheOff && !isLoopbackHost(u.Host) {
+		return nil, errors.New("enclave-cache requires a loopback upstream inside the enclave")
+	}
+	// Salting lives in the strict-ZDR path; a prefix-caching engine behind a
+	// non-strict or plaintext-accepting router would serve unsalted requests.
+	if enclaveCache != enclaveCacheOff && (!cfg.StrictZDR || !cfg.RequireEHBP) {
+		return nil, errors.New("enclave-cache requires --strict-zdr and --require-ehbp")
+	}
+	cacheSecret, err := newEnclaveCacheSecret()
+	if err != nil {
+		return nil, fmt.Errorf("enclave cache secret: %w", err)
+	}
+
 	tr := &teeRouter{
+		enclaveCache:         enclaveCache,
+		enclaveCacheSecret:   cacheSecret,
 		identity:             id,
 		upstreamBase:         u,
 		upstreamKey:          strings.TrimSpace(cfg.UpstreamAPIKey),
@@ -538,9 +563,29 @@ func (tr *teeRouter) handleInference(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	loopbackUpstream := isLoopbackHost(activeUpstreamBase.Hostname())
+	saltModel := upstreamModel
+	if saltModel == "" {
+		saltModel = bodyModel
+	}
+	// The engine's honouring of cache_salt is verified only on chat
+	// completions; other paths would share one unsalted prefix cache, so
+	// they are refused (fail closed) while the enclave cache is on.
+	if tr.enclaveCache != enclaveCacheOff && r.URL.Path != "/v1/chat/completions" {
+		clear(plainBody)
+		writeJSONError(w, http.StatusBadRequest, "invalid_request_error", "enclave_cache_route_unsupported", "This endpoint is not available while the enclave cache is enabled")
+		return
+	}
+	keyFP, _ := id.KeyFingerprint()
+	cacheSalt, saltErr := tr.enclaveCacheSalt(r, keyFP, saltModel, loopbackUpstream)
+	if saltErr != nil {
+		clear(plainBody)
+		writeJSONError(w, http.StatusInternalServerError, "server_error", "enclave_cache_unavailable", "Enclave cache salt unavailable")
+		return
+	}
 	preparedBody, isStream, status, errCode, errMsg := prepareUpstreamPayload(
 		r.URL.Path, plainBody, expectedModel, upstreamModel, maxOutputCap, tr.strictZDR || isEncrypted,
-		isLoopbackHost(activeUpstreamBase.Hostname()),
+		loopbackUpstream, cacheSalt,
 	)
 	clear(plainBody)
 	defer clear(preparedBody)
@@ -575,7 +620,9 @@ func (tr *teeRouter) handleInference(w http.ResponseWriter, r *http.Request) {
 	if anthropicVer := strings.TrimSpace(r.Header.Get("Anthropic-Version")); anthropicVer != "" {
 		upReq.Header.Set("Anthropic-Version", anthropicVer)
 	}
-	if anthropicBeta := strings.TrimSpace(r.Header.Get("Anthropic-Beta")); anthropicBeta != "" {
+	// Anthropic-Beta can enable upstream features that keep data or reach
+	// third parties; never pass it under strict ZDR or for encrypted requests.
+	if anthropicBeta := strings.TrimSpace(r.Header.Get("Anthropic-Beta")); anthropicBeta != "" && !tr.strictZDR && !isEncrypted {
 		upReq.Header.Set("Anthropic-Beta", anthropicBeta)
 	}
 
@@ -625,6 +672,7 @@ func (tr *teeRouter) handleInference(w http.ResponseWriter, r *http.Request) {
 	if isSSEResp {
 		w.Header().Add("Trailer", headerUsagePromptTokens)
 		w.Header().Add("Trailer", headerUsageCompletionTok)
+		w.Header().Add("Trailer", headerUsageCachedPrompt)
 		w.Header().Set("Cache-Control", "no-store")
 		ew, err := id.SetupDerivedResponseEncryption(w, respCtx)
 		if err != nil {
@@ -638,6 +686,7 @@ func (tr *teeRouter) handleInference(w http.ResponseWriter, r *http.Request) {
 			if usage.SawUsage {
 				w.Header().Set(headerUsagePromptTokens, strconv.FormatInt(usage.Prompt, 10))
 				w.Header().Set(headerUsageCompletionTok, strconv.FormatInt(usage.Completion, 10))
+				w.Header().Set(headerUsageCachedPrompt, strconv.FormatInt(min(usage.CachedPrompt, usage.Prompt), 10))
 			}
 		} else {
 			tr.logger.Warn("tee-router upstream SSE stream failed; omitting EOF sentinel", "err", streamErr)
@@ -658,6 +707,7 @@ func (tr *teeRouter) handleInference(w http.ResponseWriter, r *http.Request) {
 	if usage := extractUsageFromJSON(respBody); usage.SawUsage {
 		w.Header().Set(headerUsagePromptTokens, strconv.FormatInt(usage.Prompt, 10))
 		w.Header().Set(headerUsageCompletionTok, strconv.FormatInt(usage.Completion, 10))
+		w.Header().Set(headerUsageCachedPrompt, strconv.FormatInt(usage.CachedPrompt, 10))
 	}
 	scrubbedResp := scrubResponseModel(respBody, expectedModel)
 	defer clear(scrubbedResp)
@@ -730,6 +780,9 @@ func streamEncryptedSSE(body io.Reader, ew *ehbp.DerivedResponseWriter, expected
 					}
 					if u.Completion > usage.Completion {
 						usage.Completion = u.Completion
+					}
+					if u.CachedPrompt > usage.CachedPrompt {
+						usage.CachedPrompt = u.CachedPrompt
 					}
 					usage.SawUsage = true
 				}
@@ -826,6 +879,7 @@ func prepareUpstreamPayload(
 	maxOutputCap int64,
 	strictZDR bool,
 	localRuntimeUpstream bool,
+	cacheSalt string,
 ) (out []byte, isStream bool, status int, errCode, errMsg string) {
 	var obj map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &obj); err != nil || obj == nil {
@@ -897,10 +951,47 @@ func prepareUpstreamPayload(
 	}
 
 	if strictZDR {
-		// Confined ZDR (#13): isolate KV/prefix caches and prohibit upstream persistence.
+		// Confined ZDR (#13): no upstream conversation state. A request that
+		// asks for stored state is refused rather than silently answered
+		// without it (malibu-core#40).
+		if rawPrev, ok := obj["previous_response_id"]; ok && !jsonNullOrEmptyString(rawPrev) {
+			return nil, false, http.StatusBadRequest, "zdr_stateful_unsupported", "previous_response_id is not supported on zero-data-retention routes"
+		}
+		if rawStore, ok := obj["store"]; ok && bytes.Equal(bytes.TrimSpace(rawStore), []byte("true")) {
+			return nil, false, http.StatusBadRequest, "zdr_stateful_unsupported", "store=true is not supported on zero-data-retention routes"
+		}
+		// Responses conversations and background jobs, Anthropic containers,
+		// and MCP servers keep state upstream or send prompts to third
+		// parties, even with store=false.
+		for _, field := range []string{"conversation", "container", "mcp_servers"} {
+			if raw, ok := obj[field]; ok && !jsonNullOrEmptyString(raw) {
+				return nil, false, http.StatusBadRequest, "zdr_stateful_unsupported", field + " is not supported on zero-data-retention routes"
+			}
+		}
+		if rawBG, ok := obj["background"]; ok && bytes.Equal(bytes.TrimSpace(rawBG), []byte("true")) {
+			return nil, false, http.StatusBadRequest, "zdr_stateful_unsupported", "background=true is not supported on zero-data-retention routes"
+		}
+		// Stored prompts and hosted search reach stored objects or third
+		// parties upstream.
+		for _, field := range []string{"prompt", "web_search_options", "plugins"} {
+			if raw, ok := obj[field]; ok && !jsonNullOrEmptyString(raw) {
+				return nil, false, http.StatusBadRequest, "zdr_stateful_unsupported", field + " is not supported on zero-data-retention routes"
+			}
+		}
+		// Only client-executed tools: a hosted tool (MCP, code interpreter,
+		// file or web search, server tools) keeps state or sends the prompt
+		// to a third party upstream.
+		if rawTools, ok := obj["tools"]; ok && !jsonNullOrEmptyString(rawTools) {
+			if t, bad := firstHostedTool(rawTools); bad {
+				return nil, false, http.StatusBadRequest, "zdr_stateful_unsupported", "tool type " + strconv.Quote(t) + " is not supported on zero-data-retention routes"
+			}
+		}
+		// Isolate KV/prefix caches: buyer cache controls never reach the
+		// upstream; only an enclave-derived cache_salt may (enclave_cache.go).
 		delete(obj, "prompt_cache_key")
 		delete(obj, "prompt_cache_retention")
 		delete(obj, "cache_control")
+		delete(obj, "cache_salt")
 		delete(obj, "previous_response_id")
 		delete(obj, "store")
 		for k, rawNested := range obj {
@@ -922,11 +1013,16 @@ func prepareUpstreamPayload(
 		// cache_prompt is a local-runtime (llama.cpp) field: disable it on every
 		// path for a loopback runtime, and never send it to a remote https
 		// upstream whose strict schema would reject it with HTTP 400. A vLLM
-		// runtime's server-wide prefix cache must be disabled in deploy config.
+		// runtime's prefix cache must stay disabled in deploy config unless
+		// --enclave-cache=vllm-salt scopes it per credential (enclave_cache.go).
 		if localRuntimeUpstream {
 			obj["cache_prompt"] = json.RawMessage("false")
 		} else {
 			delete(obj, "cache_prompt")
+		}
+		if cacheSalt != "" && localRuntimeUpstream {
+			encodedSalt, _ := json.Marshal(cacheSalt)
+			obj["cache_salt"] = encodedSalt
 		}
 	}
 
@@ -941,7 +1037,7 @@ func stripNestedCacheFields(v any) bool {
 	changed := false
 	switch node := v.(type) {
 	case map[string]any:
-		for _, banned := range []string{"cache_control", "prompt_cache_key", "prompt_cache_retention"} {
+		for _, banned := range []string{"cache_control", "prompt_cache_key", "prompt_cache_retention", "cache_salt"} {
 			if _, ok := node[banned]; ok {
 				delete(node, banned)
 				changed = true
@@ -1043,9 +1139,24 @@ func parseUsageObject(raw json.RawMessage) usageCounts {
 	if p, ok := numberField(m, "prompt_tokens"); ok {
 		out.Prompt = p
 		out.SawUsage = true
+		out.CachedPrompt = nestedNumberField(m, "prompt_tokens_details", "cached_tokens")
 	} else if p, ok := numberField(m, "input_tokens"); ok {
 		out.Prompt = p
 		out.SawUsage = true
+		if cached := nestedNumberField(m, "input_tokens_details", "cached_tokens"); cached > 0 {
+			// OpenAI Responses: input_tokens already includes cached tokens.
+			out.CachedPrompt = cached
+		} else {
+			// Anthropic Messages: input_tokens excludes cache reads and
+			// cache writes, which are billed as prompt tokens too.
+			read, _ := numberField(m, "cache_read_input_tokens")
+			created, _ := numberField(m, "cache_creation_input_tokens")
+			out.Prompt += read + created
+			out.CachedPrompt = read
+		}
+	}
+	if out.CachedPrompt < 0 || out.CachedPrompt > out.Prompt {
+		out.CachedPrompt = 0
 	}
 	if c, ok := numberField(m, "completion_tokens"); ok {
 		out.Completion = c
@@ -1055,6 +1166,20 @@ func parseUsageObject(raw json.RawMessage) usageCounts {
 		out.SawUsage = true
 	}
 	return out
+}
+
+func nestedNumberField(m map[string]any, outer, inner string) int64 {
+	nested, ok := m[outer].(map[string]any)
+	if !ok {
+		return 0
+	}
+	v, _ := numberField(nested, inner)
+	return v
+}
+
+func jsonNullOrEmptyString(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) || bytes.Equal(trimmed, []byte(`""`))
 }
 
 func numberField(m map[string]any, key string) (int64, bool) {
@@ -1121,6 +1246,7 @@ func main() {
 	flag.StringVar(&cfg.ConfinementProfileHash, "confinement-profile-hash", strings.TrimSpace(os.Getenv("TEE_ROUTER_CONFINEMENT_HASH")), "Optional 64-hex SHA-256 hash of the active seccomp/Landlock confinement profile")
 	flag.StringVar(&cfg.ModelWeightRootHash, "model-weight-root-hash", strings.TrimSpace(os.Getenv("TEE_ROUTER_MODEL_WEIGHT_ROOT_HASH")), "Optional 64-hex dm-verity root hash of verified model weights (#18)")
 	flag.StringVar(&cfg.BinaryZDRProofSHA256, "binary-zdr-proof-sha256", strings.TrimSpace(os.Getenv("TEE_ROUTER_BINARY_ZDR_PROOF_SHA256")), "Optional 64-hex SHA-256 digest of the Tier 3 binary ZDR proof (#15)")
+	flag.StringVar(&cfg.EnclaveCache, "enclave-cache", envOrDefault("TEE_ROUTER_ENCLAVE_CACHE", enclaveCacheOff), "Enclave KV cache mode: off (default) or vllm-salt (loopback vLLM-compatible engine only; per-buyer cache_salt from a RAM-only boot secret)")
 	flag.Int64Var(&cfg.MaxRequestBytes, "max-request-bytes", defaultMaxRequestBytes, "Maximum decrypted request size in bytes")
 	flag.DurationVar(&cfg.HeaderTimeout, "header-timeout", defaultUpstreamHeaderWait, "Upstream response header timeout")
 	flag.StringVar(&cfg.RouteSnapshotPath, "route-snapshot", strings.TrimSpace(os.Getenv("TEE_ROUTER_ROUTE_SNAPSHOT")), "Optional path to signed versioned route snapshot JSON for zero-downtime hot-reload")
@@ -1199,4 +1325,32 @@ func main() {
 		logger.Error("tee-router stopped", "err", serveErr)
 		os.Exit(1)
 	}
+}
+
+// firstHostedTool reports the first tool in a tools array that is not
+// executed by the client. Client-executed tools are OpenAI function and
+// custom tools, Anthropic custom tools (no type, or "custom"), Anthropic
+// client tools (bash_*, text_editor_*, computer_*), and the Responses
+// client tools computer_use_preview and local_shell. A tools value that is
+// not an array of objects is refused.
+func firstHostedTool(raw json.RawMessage) (string, bool) {
+	var tools []map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &tools); err != nil {
+		return "invalid", true
+	}
+	for _, tool := range tools {
+		var typ string
+		if rawType, ok := tool["type"]; ok {
+			if err := json.Unmarshal(rawType, &typ); err != nil {
+				return "invalid", true
+			}
+		}
+		switch {
+		case typ == "", typ == "function", typ == "custom", typ == "computer_use_preview", typ == "local_shell":
+		case strings.HasPrefix(typ, "bash_"), strings.HasPrefix(typ, "text_editor_"), strings.HasPrefix(typ, "computer_"):
+		default:
+			return typ, true
+		}
+	}
+	return "", false
 }

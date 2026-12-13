@@ -398,3 +398,21 @@ func TestTrustEquivalentTargetsZDRAcceptsSameGroupLeg(t *testing.T) {
 		t.Fatalf("zdr equivalent legs = %v", hosts)
 	}
 }
+
+func TestMalibuTrustZDRUnflaggedTEEHostLegNeedsSameUpstream(t *testing.T) {
+	s := &Server{}
+	s.cfg.Features.EHBP.Enabled = true
+	cfg := config.RouterBackendModelConfig{ID: "m-tee", UpstreamID: "m-up", EHBPEnabled: true, EHBPUpstreamURL: "https://tee.example/v1"}
+	got, ok := s.trustTargets(trustTierZDR, cfg, []routedUpstreamTarget{
+		{baseURL: "https://tee.example/v1", upstreamID: "m-up", equivalentGroup: "g"},
+		{baseURL: "https://tee.example/v1", upstreamID: "renamed", equivalentGroup: "g"},
+		{baseURL: "https://zdr.example/v1", upstreamID: "vendor/m", equivalentGroup: "g", zdr: true},
+	})
+	var ids []string
+	for _, tg := range got {
+		ids = append(ids, tg.upstreamID)
+	}
+	if !ok || strings.Join(ids, ",") != "m-up,vendor/m" {
+		t.Fatalf("zdr legs = %v ok=%v", ids, ok)
+	}
+}

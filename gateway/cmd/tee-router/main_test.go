@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/augstar/macprovider-ehbp"
@@ -46,7 +47,7 @@ func TestTEERouterEHBPNonStreamingAndStreaming(t *testing.T) {
 			flusher, _ := w.(http.Flusher)
 			_, _ = io.WriteString(w, "data: {\"id\":\"1\",\"choices\":[{\"delta\":{\"content\":\"hello \"}}]}\n\n")
 			flusher.Flush()
-			_, _ = io.WriteString(w, "data: {\"id\":\"1\",\"choices\":[{\"delta\":{\"content\":\"tee\"}}],\"usage\":{\"prompt_tokens\":14,\"completion_tokens\":2}}\n\n")
+			_, _ = io.WriteString(w, "data: {\"id\":\"1\",\"choices\":[{\"delta\":{\"content\":\"tee\"}}],\"usage\":{\"prompt_tokens\":14,\"completion_tokens\":2,\"prompt_tokens_details\":{\"cached_tokens\":9}}}\n\n")
 			flusher.Flush()
 			_, _ = io.WriteString(w, "data: [DONE]\n\n")
 			flusher.Flush()
@@ -59,7 +60,7 @@ func TestTEERouterEHBPNonStreamingAndStreaming(t *testing.T) {
 			"object":  "chat.completion",
 			"model":   seenModel,
 			"choices": []any{map[string]any{"index": 0, "message": map[string]any{"role": "assistant", "content": "ok"}}},
-			"usage":   map[string]any{"prompt_tokens": 11, "completion_tokens": 7},
+			"usage":   map[string]any{"prompt_tokens": 11, "completion_tokens": 7, "prompt_tokens_details": map[string]any{"cached_tokens": 3}},
 		})
 	}))
 	defer upstream.Close()
@@ -142,7 +143,7 @@ func TestTEERouterEHBPNonStreamingAndStreaming(t *testing.T) {
 	if seenModel != "upstream-enclave-model" || seenMaxTokens != 2048 {
 		t.Fatalf("model/cap rewrite failed: model=%q max_tokens=%d", seenModel, seenMaxTokens)
 	}
-	if resp.Header.Get(headerUsagePromptTokens) != "11" || resp.Header.Get(headerUsageCompletionTok) != "7" {
+	if resp.Header.Get(headerUsagePromptTokens) != "11" || resp.Header.Get(headerUsageCompletionTok) != "7" || resp.Header.Get(headerUsageCachedPrompt) != "3" {
 		t.Fatalf("unexpected non-stream usage headers: %v", resp.Header)
 	}
 
@@ -180,7 +181,7 @@ func TestTEERouterEHBPNonStreamingAndStreaming(t *testing.T) {
 	if len(lines) != 3 || lines[2] != "data: [DONE]" {
 		t.Fatalf("unexpected SSE lines: %#v", lines)
 	}
-	if sResp.Trailer.Get(headerUsagePromptTokens) != "14" || sResp.Trailer.Get(headerUsageCompletionTok) != "2" {
+	if sResp.Trailer.Get(headerUsagePromptTokens) != "14" || sResp.Trailer.Get(headerUsageCompletionTok) != "2" || sResp.Trailer.Get(headerUsageCachedPrompt) != "9" {
 		t.Fatalf("unexpected SSE usage trailers: %v", sResp.Trailer)
 	}
 
@@ -236,10 +237,10 @@ func TestTEERouterHardening(t *testing.T) {
 		t.Fatal("expected error on non-loopback http upstream")
 	}
 	// n != 1 rejected, best_of dropped, omitted max_tokens injected.
-	if _, _, status, code, _ := prepareUpstreamPayload("/v1/chat/completions", []byte(`{"model":"m","n":8,"messages":[]}`), "m", "up-m", 256, true, true); status != http.StatusBadRequest || code != "invalid_n" {
+	if _, _, status, code, _ := prepareUpstreamPayload("/v1/chat/completions", []byte(`{"model":"m","n":8,"messages":[]}`), "m", "up-m", 256, true, true, ""); status != http.StatusBadRequest || code != "invalid_n" {
 		t.Fatalf("expected 400 invalid_n for n=8, got status=%d code=%q", status, code)
 	}
-	out, _, status, _, _ := prepareUpstreamPayload("/v1/chat/completions", []byte(`{"model":"m","best_of":4,"prompt_cache_key":"shared-leak","prompt_cache_retention":"24h","cache_control":{"type":"ephemeral"},"store":true,"cache_prompt":true,"messages":[]}`), "m", "up-m", 256, true, true)
+	out, _, status, _, _ := prepareUpstreamPayload("/v1/chat/completions", []byte(`{"model":"m","best_of":4,"prompt_cache_key":"shared-leak","prompt_cache_retention":"24h","cache_control":{"type":"ephemeral"},"cache_salt":"buyer-chosen","store":false,"cache_prompt":true,"messages":[]}`), "m", "up-m", 256, true, true, "")
 	if status != 0 {
 		t.Fatalf("unexpected status=%d", status)
 	}
@@ -251,7 +252,7 @@ func TestTEERouterHardening(t *testing.T) {
 	if parsed["max_tokens"] != float64(256) {
 		t.Fatalf("expected max_tokens=256 injected when omitted, got %v", parsed["max_tokens"])
 	}
-	for _, banned := range []string{"prompt_cache_key", "prompt_cache_retention", "cache_control"} {
+	for _, banned := range []string{"prompt_cache_key", "prompt_cache_retention", "cache_control", "cache_salt"} {
 		if _, present := parsed[banned]; present {
 			t.Fatalf("strict-ZDR must strip %s, got %s", banned, string(out))
 		}
@@ -265,7 +266,7 @@ func TestTEERouterHardening(t *testing.T) {
 		path  string
 		local bool
 	}{{"/v1/chat/completions", false}, {"/v1/responses", false}, {"/v1/messages", false}, {"/v1/messages", true}, {"/v1/responses", true}} {
-		got, _, st, _, _ := prepareUpstreamPayload(tc.path, []byte(`{"model":"m","cache_prompt":true,"messages":[],"input":"x"}`), "m", "up-m", 256, true, tc.local)
+		got, _, st, _, _ := prepareUpstreamPayload(tc.path, []byte(`{"model":"m","cache_prompt":true,"messages":[],"input":"x"}`), "m", "up-m", 256, true, tc.local, "")
 		if st != 0 {
 			t.Fatalf("%s local=%v status=%d", tc.path, tc.local, st)
 		}
@@ -410,5 +411,226 @@ func TestTEERouterConfinedZDRTier1(t *testing.T) {
 	}
 	if rd != stub.lastReportData {
 		t.Fatalf("quote provider received different report_data than returned in bundle")
+	}
+}
+
+func TestPrepareUpstreamPayloadRefusesStatefulRequests(t *testing.T) {
+	for _, body := range []string{
+		`{"model":"m","input":"x","previous_response_id":"resp_1"}`,
+		`{"model":"m","input":"x","store":true}`,
+		`{"model":"m","input":"x","conversation":"conv_1"}`,
+		`{"model":"m","input":"x","conversation":{"id":"conv_1"}}`,
+		`{"model":"m","input":"x","background":true}`,
+		`{"model":"m","input":"x","container":"ctr_1"}`,
+		`{"model":"m","input":"x","mcp_servers":[{"url":"https://mcp.example"}]}`,
+	} {
+		_, _, status, code, _ := prepareUpstreamPayload("/v1/responses", []byte(body), "m", "", 0, true, false, "")
+		if status != http.StatusBadRequest || code != "zdr_stateful_unsupported" {
+			t.Fatalf("%s: status=%d code=%q", body, status, code)
+		}
+	}
+	for _, body := range []string{
+		`{"model":"m","input":"x","previous_response_id":null,"store":false}`,
+		`{"model":"m","input":"x","previous_response_id":""}`,
+		`{"model":"m","input":"x","conversation":null,"background":false}`,
+	} {
+		if _, _, status, code, _ := prepareUpstreamPayload("/v1/responses", []byte(body), "m", "", 0, true, false, ""); status != 0 {
+			t.Fatalf("%s: status=%d code=%q", body, status, code)
+		}
+	}
+	// Outside strict ZDR the fields pass through untouched.
+	out, _, status, _, _ := prepareUpstreamPayload("/v1/responses", []byte(`{"model":"m","input":"x","store":true}`), "m", "", 0, false, false, "")
+	if status != 0 || !strings.Contains(string(out), `"store":true`) {
+		t.Fatalf("non-strict: status=%d body=%s", status, out)
+	}
+}
+
+func TestPrepareUpstreamPayloadCacheSalt(t *testing.T) {
+	body := []byte(`{"model":"m","cache_salt":"buyer","prompt_cache_key":"k","messages":[{"role":"user","content":[{"type":"text","text":"x","cache_salt":"nested"}]}]}`)
+	out, _, status, _, _ := prepareUpstreamPayload("/v1/chat/completions", body, "m", "", 0, true, true, "enclave-salt")
+	if status != 0 {
+		t.Fatalf("status=%d", status)
+	}
+	var m map[string]any
+	_ = json.Unmarshal(out, &m)
+	if m["cache_salt"] != "enclave-salt" || strings.Contains(string(out), "buyer") || strings.Contains(string(out), "nested") || m["prompt_cache_key"] != nil {
+		t.Fatalf("salted payload = %s", out)
+	}
+	// A remote upstream never receives a salt even if one is supplied.
+	out, _, _, _, _ = prepareUpstreamPayload("/v1/chat/completions", body, "m", "", 0, true, false, "enclave-salt")
+	if strings.Contains(string(out), "cache_salt") {
+		t.Fatalf("remote payload carries cache_salt: %s", out)
+	}
+}
+
+func TestEnclaveCacheSalt(t *testing.T) {
+	id, err := ehbp.NewIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	if _, err := newTEERouter(id, config{UpstreamBaseURL: "https://upstream.invalid", InboundAuthToken: "tok", EnclaveCache: "vllm-salt"}, logger); err == nil {
+		t.Fatal("vllm-salt accepted with a remote upstream")
+	}
+	if _, err := newTEERouter(id, config{UpstreamBaseURL: "http://127.0.0.1:8000", InboundAuthToken: "tok", EnclaveCache: "on"}, logger); err == nil {
+		t.Fatal("unknown enclave-cache mode accepted")
+	}
+	if _, err := newTEERouter(id, config{UpstreamBaseURL: "http://127.0.0.1:8000", InboundAuthToken: "tok", EnclaveCache: "vllm-salt"}, logger); err == nil {
+		t.Fatal("vllm-salt accepted without --strict-zdr and --require-ehbp")
+	}
+	if _, err := newTEERouter(id, config{UpstreamBaseURL: "http://127.0.0.1:8000", InboundAuthToken: "tok", EnclaveCache: "vllm-salt", StrictZDR: true}, logger); err == nil {
+		t.Fatal("vllm-salt accepted without --require-ehbp")
+	}
+	tr, err := newTEERouter(id, config{UpstreamBaseURL: "http://127.0.0.1:8000", InboundAuthToken: "tok", EnclaveCache: "vllm-salt", StrictZDR: true, RequireEHBP: true}, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := newTEERouter(id, config{UpstreamBaseURL: "http://127.0.0.1:8000", InboundAuthToken: "tok", EnclaveCache: "vllm-salt", StrictZDR: true, RequireEHBP: true}, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := func(scope ...string) *http.Request {
+		r := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		for _, s := range scope {
+			r.Header.Add(headerCacheScope, s)
+		}
+		return r
+	}
+	salt := func(tr *teeRouter, r *http.Request, fp, model string, loopback bool) string {
+		t.Helper()
+		s, err := tr.enclaveCacheSalt(r, fp, model, loopback)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	a := salt(tr, req("acct_a"), "fp1", "m", true)
+	if a == "" || a != salt(tr, req("acct_a"), "fp1", "M", true) {
+		t.Fatal("same scope, key and model must share a salt")
+	}
+	for name, got := range map[string]string{
+		"other scope":     salt(tr, req("acct_b"), "fp1", "m", true),
+		"other model":     salt(tr, req("acct_a"), "fp1", "m2", true),
+		"rotated key":     salt(tr, req("acct_a"), "fp2", "m", true),
+		"other boot":      salt(other, req("acct_a"), "fp1", "m", true),
+		"no scope":        salt(tr, req(), "fp1", "m", true),
+		"invalid scope":   salt(tr, req("acct a"), "fp1", "m", true),
+		"duplicate scope": salt(tr, req("acct_a", "acct_a"), "fp1", "m", true),
+	} {
+		if got == "" || got == a {
+			t.Fatalf("%s: salt %q must differ from %q", name, got, a)
+		}
+	}
+	if salt(tr, req(), "fp1", "m", true) == salt(tr, req(), "fp1", "m", true) {
+		t.Fatal("unscoped requests must not share a salt")
+	}
+	if salt(tr, req("acct_a"), "fp1", "m", false) != "" {
+		t.Fatal("remote upstream got a salt")
+	}
+	off, _ := newTEERouter(id, config{UpstreamBaseURL: "http://127.0.0.1:8000", InboundAuthToken: "tok"}, logger)
+	if salt(off, req("acct_a"), "fp1", "m", true) != "" {
+		t.Fatal("mode off produced a salt")
+	}
+}
+
+func TestExtractUsageCachedPromptTokens(t *testing.T) {
+	for _, tc := range []struct {
+		raw                       string
+		prompt, completion, cache int64
+	}{
+		{`{"usage":{"prompt_tokens":100,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":60}}}`, 100, 5, 60},
+		{`{"response":{"usage":{"input_tokens":80,"output_tokens":4,"input_tokens_details":{"cached_tokens":50}}}}`, 80, 4, 50},
+		{`{"type":"message_start","message":{"usage":{"input_tokens":10,"cache_read_input_tokens":70,"cache_creation_input_tokens":20,"output_tokens":1}}}`, 100, 1, 70},
+		{`{"usage":{"prompt_tokens":10,"completion_tokens":1,"prompt_tokens_details":{"cached_tokens":99}}}`, 10, 1, 0},
+	} {
+		u := extractUsageFromJSON([]byte(tc.raw))
+		if !u.SawUsage || u.Prompt != tc.prompt || u.Completion != tc.completion || u.CachedPrompt != tc.cache {
+			t.Fatalf("%s: got %+v", tc.raw, u)
+		}
+	}
+}
+
+func TestEnclaveCacheServesOnlyChatCompletions(t *testing.T) {
+	var hits atomic.Int64
+	var seenSalt atomic.Value
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if s, ok := body["cache_salt"].(string); ok {
+			seenSalt.Store(s)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []any{map[string]any{"index": 0, "message": map[string]any{"role": "assistant", "content": "ok"}}},
+			"usage":   map[string]any{"prompt_tokens": 3, "completion_tokens": 1},
+		})
+	}))
+	defer upstream.Close()
+	id, err := ehbp.NewIdentity()
+	if err != nil {
+		t.Fatalf("NewIdentity: %v", err)
+	}
+	router, err := newTEERouter(id, config{
+		UpstreamBaseURL: upstream.URL, AllowUnauthenticatedInbound: true,
+		RequireEHBP: true, StrictZDR: true, EnclaveCache: "vllm-salt",
+	}, slog.New(slog.NewJSONHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatalf("newTEERouter: %v", err)
+	}
+	srv := httptest.NewServer(router.handler())
+	defer srv.Close()
+	tr, err := ehbp.NewTransport(srv.URL)
+	if err != nil {
+		t.Fatalf("NewTransport: %v", err)
+	}
+	client := &http.Client{Transport: tr}
+	post := func(path, body string) *http.Response {
+		req, _ := http.NewRequest(http.MethodPost, srv.URL+path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(headerCacheScope, "cs_abc")
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("%s: %v", path, err)
+		}
+		_, _ = io.ReadAll(resp.Body)
+		resp.Body.Close()
+		return resp
+	}
+	if resp := post("/v1/responses", `{"model":"m","input":"x"}`); resp.StatusCode != http.StatusBadRequest || hits.Load() != 0 {
+		t.Fatalf("responses under enclave cache: status=%d upstream hits=%d", resp.StatusCode, hits.Load())
+	}
+	if resp := post("/v1/chat/completions", `{"model":"m","messages":[{"role":"user","content":"x"}]}`); resp.StatusCode != http.StatusOK || hits.Load() != 1 {
+		t.Fatalf("chat under enclave cache: status=%d upstream hits=%d", resp.StatusCode, hits.Load())
+	}
+	if s, _ := seenSalt.Load().(string); s == "" {
+		t.Fatal("chat request reached the engine without an enclave cache_salt")
+	}
+}
+
+func TestPrepareUpstreamPayloadRefusesHostedTools(t *testing.T) {
+	for _, body := range []string{
+		`{"model":"m","input":"x","tools":[{"type":"mcp","server_url":"https://mcp.example"}]}`,
+		`{"model":"m","input":"x","tools":[{"type":"code_interpreter","container":{"type":"auto"}}]}`,
+		`{"model":"m","input":"x","tools":[{"type":"file_search","vector_store_ids":["vs_1"]}]}`,
+		`{"model":"m","input":"x","tools":[{"type":"web_search_preview"}]}`,
+		`{"model":"m","messages":[],"tools":[{"type":"web_search_20250305","name":"web_search"}]}`,
+		`{"model":"m","input":"x","prompt":{"id":"pmpt_1"}}`,
+		`{"model":"m","messages":[],"web_search_options":{}}`,
+		`{"model":"m","messages":[],"tools":"bad"}`,
+	} {
+		if _, _, status, code, _ := prepareUpstreamPayload("/v1/responses", []byte(body), "m", "", 0, true, false, ""); status != http.StatusBadRequest || code != "zdr_stateful_unsupported" {
+			t.Fatalf("%s: status=%d code=%q", body, status, code)
+		}
+	}
+	for _, body := range []string{
+		`{"model":"m","messages":[],"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"container":{"type":"string"}}}}}]}`,
+		`{"model":"m","messages":[],"tools":[{"name":"get_weather","input_schema":{"type":"object"}}]}`,
+		`{"model":"m","messages":[],"tools":[{"type":"bash_20250124","name":"bash"},{"type":"custom","name":"c"}]}`,
+		`{"model":"m","messages":[],"tools":[]}`,
+	} {
+		if _, _, status, code, _ := prepareUpstreamPayload("/v1/chat/completions", []byte(body), "m", "", 0, true, false, ""); status != 0 {
+			t.Fatalf("%s: status=%d code=%q", body, status, code)
+		}
 	}
 }

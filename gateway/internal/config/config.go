@@ -195,6 +195,10 @@ type RouterBackendModelConfig struct {
 	EHBPEnabled            bool   `yaml:"ehbp_enabled" json:"ehbp_enabled,omitempty"`
 	EHBPUpstreamURL        string `yaml:"ehbp_upstream_url" json:"ehbp_upstream_url,omitempty"`
 	EHBPInboundToken       string `yaml:"ehbp_inbound_token" json:"ehbp_inbound_token,omitempty"`
+	// EHBPEnclaveCache opts this TEE route into tee-router's enclave KV cache
+	// (--enclave-cache=vllm-salt): only then does the gateway send the
+	// per-credential X-Malibu-Cache-Scope (SPEC-054-R009). Default off.
+	EHBPEnclaveCache bool `yaml:"ehbp_enclave_cache,omitempty" json:"ehbp_enclave_cache,omitempty"`
 	// ZDR marks the model's own base_url leg (used when Upstreams is empty)
 	// as zero-data-retention for X-Malibu-Trust: zdr.
 	ZDR bool `yaml:"zdr,omitempty" json:"zdr,omitempty"`

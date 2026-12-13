@@ -269,10 +269,11 @@ func (v *Vault) KeyFingerprint(plaintextKey string) string {
 }
 
 // KeyLast4 returns only the trailing 4 characters of an API key (safe for UI/API).
+// Keys of 4 characters or fewer return empty string so short inputs are never exposed verbatim.
 func KeyLast4(plaintextKey string) string {
 	k := strings.TrimSpace(plaintextKey)
 	if len(k) <= 4 {
-		return k
+		return ""
 	}
 	return k[len(k)-4:]
 }

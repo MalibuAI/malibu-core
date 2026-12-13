@@ -76,8 +76,8 @@ func (p *Prober) ProbeModel(ctx context.Context, spec ProviderSpec, baseURL stri
 		UpstreamModelID: model.UpstreamModelID,
 	}
 	if err := ValidateKeyFormat(apiKey); err != nil {
-		res.ErrorCode = "invalid_key"
-		res.ErrorMessage = "The provider rejected this key."
+		res.ErrorCode = "invalid_key_format"
+		res.ErrorMessage = err.Error()
 		return res
 	}
 	if !p.allowTestOverride {

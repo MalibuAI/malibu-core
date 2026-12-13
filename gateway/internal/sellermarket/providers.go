@@ -20,8 +20,8 @@ const (
 	RouteKindOpenAI    = "openai"
 	RouteKindAnthropic = "anthropic"
 
-	ProviderCategoryDirectLab    = "direct_lab"
-	ProviderCategorySurplusQuota = "surplus_quota"
+	ProviderCategoryDirectLab       = "direct_lab"
+	ProviderCategoryCloudAggregator = "cloud_aggregator"
 )
 
 var (
@@ -128,11 +128,11 @@ func CuratedProviders() []ProviderSpec {
 			LiveRoutingSupported: true,
 		},
 
-		// Surplus quota & cloud-credit sources
+		// Regional cloud & aggregator endpoints
 		{
 			ID:                   "aws_bedrock_mantle",
 			Name:                 "AWS Bedrock Mantle",
-			Category:             ProviderCategorySurplusQuota,
+			Category:             ProviderCategoryCloudAggregator,
 			BaseURL:              "https://bedrock-mantle.us-east-1.api.aws/v1",
 			RouteKind:            RouteKindOpenAI,
 			LiveRoutingSupported: true,
@@ -143,7 +143,7 @@ func CuratedProviders() []ProviderSpec {
 		{
 			ID:                   "gcp_vertex",
 			Name:                 "GCP Vertex",
-			Category:             ProviderCategorySurplusQuota,
+			Category:             ProviderCategoryCloudAggregator,
 			BaseURL:              "https://us-central1-aiplatform.googleapis.com/v1beta1/projects/{project}/locations/us-central1/endpoints/openapi",
 			RouteKind:            RouteKindOpenAI,
 			LiveRoutingSupported: true,
@@ -155,7 +155,7 @@ func CuratedProviders() []ProviderSpec {
 		{
 			ID:                   "zai_coding_plan",
 			Name:                 "Z.ai Coding Plan",
-			Category:             ProviderCategorySurplusQuota,
+			Category:             ProviderCategoryCloudAggregator,
 			BaseURL:              "https://api.z.ai/api/coding/paas/v4",
 			RouteKind:            RouteKindOpenAI,
 			LiveRoutingSupported: true,
@@ -163,7 +163,7 @@ func CuratedProviders() []ProviderSpec {
 		{
 			ID:                   "venice",
 			Name:                 "Venice AI",
-			Category:             ProviderCategorySurplusQuota,
+			Category:             ProviderCategoryCloudAggregator,
 			BaseURL:              "https://api.venice.ai/api/v1",
 			RouteKind:            RouteKindOpenAI,
 			LiveRoutingSupported: true,
@@ -171,7 +171,7 @@ func CuratedProviders() []ProviderSpec {
 		{
 			ID:                   "openrouter",
 			Name:                 "OpenRouter",
-			Category:             ProviderCategorySurplusQuota,
+			Category:             ProviderCategoryCloudAggregator,
 			BaseURL:              "https://openrouter.ai/api/v1",
 			RouteKind:            RouteKindOpenAI,
 			LiveRoutingSupported: true,
@@ -180,7 +180,7 @@ func CuratedProviders() []ProviderSpec {
 		{
 			ID:                   "together",
 			Name:                 "Together",
-			Category:             ProviderCategorySurplusQuota,
+			Category:             ProviderCategoryCloudAggregator,
 			BaseURL:              "https://api.together.xyz/v1",
 			RouteKind:            RouteKindOpenAI,
 			LiveRoutingSupported: true,
@@ -188,7 +188,7 @@ func CuratedProviders() []ProviderSpec {
 		{
 			ID:                   "fireworks",
 			Name:                 "Fireworks",
-			Category:             ProviderCategorySurplusQuota,
+			Category:             ProviderCategoryCloudAggregator,
 			BaseURL:              "https://api.fireworks.ai/inference/v1",
 			RouteKind:            RouteKindOpenAI,
 			LiveRoutingSupported: true,
@@ -196,7 +196,7 @@ func CuratedProviders() []ProviderSpec {
 		{
 			ID:                   "deepseek",
 			Name:                 "DeepSeek",
-			Category:             ProviderCategorySurplusQuota,
+			Category:             ProviderCategoryCloudAggregator,
 			BaseURL:              "https://api.deepseek.com/v1",
 			RouteKind:            RouteKindOpenAI,
 			LiveRoutingSupported: true,
@@ -240,6 +240,9 @@ func BuildCatalogProviders(catalog []CatalogModelHint) []ProviderSpec {
 	byProvider := make(map[string][]ProviderModel, len(providers))
 	seen := make(map[string]map[string]struct{}, len(providers))
 	addModel := func(providerID string, pm ProviderModel, directURLMatch bool) {
+		if pSpec, ok := providerSpecs[providerID]; !ok || !pSpec.LiveRoutingSupported {
+			return
+		}
 		if seen[providerID] == nil {
 			seen[providerID] = make(map[string]struct{})
 		}
@@ -440,6 +443,27 @@ func ValidateAllowlistedURL(spec ProviderSpec, rawURL string) error {
 		if !spec.hostPattern.MatchString(host) {
 			return fmt.Errorf("%w: host %q does not match provider %q allowlist", ErrSSRFBlocked, host, spec.ID)
 		}
+		cleanPath := strings.TrimSuffix(u.Path, "/")
+		switch spec.ID {
+		case "aws_bedrock_mantle":
+			region := strings.TrimPrefix(host, "bedrock-mantle.")
+			region = strings.TrimSuffix(region, ".api.aws")
+			if len(spec.AllowedRegions) > 0 && !slices.Contains(spec.AllowedRegions, region) {
+				return fmt.Errorf("%w: region %q not allowlisted for %q", ErrInvalidBaseURL, region, spec.ID)
+			}
+			if cleanPath != "/v1" {
+				return fmt.Errorf("%w: invalid bedrock path %q", ErrInvalidBaseURL, u.Path)
+			}
+		case "gcp_vertex":
+			region := strings.TrimSuffix(host, "-aiplatform.googleapis.com")
+			if len(spec.AllowedRegions) > 0 && !slices.Contains(spec.AllowedRegions, region) {
+				return fmt.Errorf("%w: region %q not allowlisted for %q", ErrInvalidBaseURL, region, spec.ID)
+			}
+			parts := strings.Split(strings.Trim(cleanPath, "/"), "/")
+			if len(parts) != 7 || parts[0] != "v1beta1" || parts[1] != "projects" || !gcpProjectRe.MatchString(parts[2]) || parts[3] != "locations" || parts[4] != region || parts[5] != "endpoints" || parts[6] != "openapi" {
+				return fmt.Errorf("%w: invalid gcp vertex endpoint path %q", ErrInvalidBaseURL, u.Path)
+			}
+		}
 		return nil
 	}
 	expected, err := url.Parse(spec.BaseURL)
@@ -448,6 +472,9 @@ func ValidateAllowlistedURL(spec ProviderSpec, rawURL string) error {
 	}
 	if !strings.EqualFold(host, expected.Hostname()) {
 		return fmt.Errorf("%w: host %q not allowlisted for provider %q", ErrSSRFBlocked, host, spec.ID)
+	}
+	if reqPath := strings.TrimSuffix(u.Path, "/"); reqPath != "" && reqPath != strings.TrimSuffix(expected.Path, "/") {
+		return fmt.Errorf("%w: path %q not allowlisted for provider %q", ErrInvalidBaseURL, u.Path, spec.ID)
 	}
 	return nil
 }

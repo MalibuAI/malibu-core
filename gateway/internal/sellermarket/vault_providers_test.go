@@ -47,6 +47,9 @@ func TestVaultEnvelopeEncryptionAndCanaryRedaction(t *testing.T) {
 	if got := KeyLast4(canary); got != "leak" {
 		t.Fatalf("expected KeyLast4 = leak, got %q", got)
 	}
+	if got := KeyLast4("abcd"); got != "" {
+		t.Fatalf("expected short KeyLast4 redacted to empty, got %q", got)
+	}
 	redacted := RedactKey("upstream rejected key "+canary+" with 401", canary)
 	if strings.Contains(redacted, canary) || strings.Contains(redacted, "sk-canary") {
 		t.Fatalf("RedactKey failed to scrub canary: %s", redacted)
@@ -132,6 +135,19 @@ func TestCuratedProvidersAndSSRFGuard(t *testing.T) {
 	if _, _, err := ResolveProviderBaseURL("unknown_provider", "", ""); !errors.Is(err, ErrProviderNotSupported) {
 		t.Fatalf("expected ErrProviderNotSupported, got %v", err)
 	}
+
+	// ValidateAllowlistedURL directly enforces region/project/path rules even outside ResolveProviderBaseURL.
+	bedrockSpec := byID["aws_bedrock_mantle"]
+	if err := ValidateAllowlistedURL(bedrockSpec, "https://bedrock-mantle.sa-east-1.api.aws/v1"); !errors.Is(err, ErrInvalidBaseURL) {
+		t.Fatalf("expected ValidateAllowlistedURL to reject unlisted bedrock region, got %v", err)
+	}
+	vertexSpec := byID["gcp_vertex"]
+	if err := ValidateAllowlistedURL(vertexSpec, "https://us-central1-aiplatform.googleapis.com/v1beta1/projects/bad_proj/locations/us-central1/endpoints/openapi"); !errors.Is(err, ErrInvalidBaseURL) {
+		t.Fatalf("expected ValidateAllowlistedURL to reject malformed gcp vertex path/project, got %v", err)
+	}
+	if err := ValidateAllowlistedURL(vertexSpec, "https://me-central1-aiplatform.googleapis.com/v1beta1/projects/my-proj-1/locations/me-central1/endpoints/openapi"); !errors.Is(err, ErrInvalidBaseURL) {
+		t.Fatalf("expected ValidateAllowlistedURL to reject unlisted gcp vertex region, got %v", err)
+	}
 }
 
 func TestProberLiveCheckAndRedirectBlock(t *testing.T) {
@@ -160,6 +176,9 @@ func TestProberLiveCheckAndRedirectBlock(t *testing.T) {
 
 	if res := prober.ProbeModel(context.Background(), spec, srv.URL, model, "sk-good-1234"); !res.OK {
 		t.Fatalf("expected probe OK, got %+v", res)
+	}
+	if res := prober.ProbeModel(context.Background(), spec, srv.URL, model, "short"); res.OK || res.ErrorCode != "invalid_key_format" {
+		t.Fatalf("expected invalid_key_format on short key, got %+v", res)
 	}
 	if res := prober.ProbeModel(context.Background(), spec, srv.URL, model, "sk-bad-0000"); res.OK || res.ErrorCode != "invalid_key" {
 		t.Fatalf("expected invalid_key, got %+v", res)
@@ -192,14 +211,15 @@ func TestDynamicCatalogProviderMappingAndProtocolGuard(t *testing.T) {
 		{ModelID: "deepseek/deepseek-v3.2", UpstreamID: "deepseek-chat", UpstreamBaseURL: "https://api.deepseek.com/v1"},
 		{ModelID: "z-ai/glm-5.3", UpstreamID: "glm-5.3"},
 		{ModelID: "deepseek/deepseek-v4", UpstreamID: "accounts/fireworks/models/deepseek-v4", UpstreamBaseURL: "https://api.fireworks.ai/inference/v1"},
+		{ModelID: "acme/custom-model", UpstreamID: "acme-custom-v1"},
 	}
 	providers := BuildCatalogProviders(catalog)
 	byID := make(map[string]ProviderSpec, len(providers))
 	for _, p := range providers {
 		byID[p.ID] = p
 	}
-	if byID["anthropic"].LiveRoutingSupported {
-		t.Fatal("expected direct anthropic LiveRoutingSupported=false until /v1/messages adapter is wired")
+	if byID["anthropic"].LiveRoutingSupported || len(byID["anthropic"].SupportedModels) != 0 {
+		t.Fatalf("expected direct anthropic non-routable with 0 SupportedModels, got live=%v models=%d", byID["anthropic"].LiveRoutingSupported, len(byID["anthropic"].SupportedModels))
 	}
 	if !byID["aws_bedrock_mantle"].LiveRoutingSupported {
 		t.Fatal("expected aws_bedrock_mantle LiveRoutingSupported=true")
@@ -235,6 +255,9 @@ func TestDynamicCatalogProviderMappingAndProtocolGuard(t *testing.T) {
 	}
 	if got := findUp(byID["deepseek"], "deepseek/deepseek-v4"); got != "deepseek-v4" {
 		t.Fatalf("expected Pass 2 direct lab deepseek to strip vendor prefix, got %q", got)
+	}
+	if got := findUp(byID["openrouter"], "acme/custom-model"); got != "acme/custom-model" {
+		t.Fatalf("expected unrecognized catalog model fallback to openrouter with canonical ID, got %q", got)
 	}
 }
 

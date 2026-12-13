@@ -75,7 +75,7 @@ func TestWalletAuthChallengeCapAndAtomicConsume(t *testing.T) {
 		t.Fatalf("StoreWalletAuthChallengeWithCap after expiry: %v", err)
 	}
 
-	// First login succeeds and creates a default free-quota account.
+	// First login succeeds and creates a prepaid-only account (0 daily free tokens).
 	keyHash := sha256.Sum256([]byte("mp_wallet_key_1"))
 	res, err := store.CompleteWalletAuthLogin(ctx, storage.WalletAuthLoginRequest{
 		NonceHash:     activeHash,
@@ -101,7 +101,7 @@ func TestWalletAuthChallengeCapAndAtomicConsume(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CompleteWalletAuthLogin: %v", err)
 	}
-	if !res.Created || res.Account.AccountID != "acct_wallet_1" || res.Account.QuotaClass != "default" {
+	if !res.Created || res.Account.AccountID != "acct_wallet_1" || res.Account.QuotaClass != "prepaid" {
 		t.Fatalf("unexpected login result: %+v", res)
 	}
 
@@ -265,90 +265,88 @@ func TestWalletAuthChallengeConcurrentSingleConsume(t *testing.T) {
 	}
 }
 
-func TestWalletAuthUpgradesLegacyPrepaidWalletAccountsButKeepsKeylessPrepaid(t *testing.T) {
+func TestWalletAuthMigratesWalletOnlyToPrepaidAndPreservesGitHubLinked(t *testing.T) {
 	ctx := context.Background()
 	store := newTestStore(t)
 	now := fixedTime()
 
-	// Seed a legacy wallet sign-in account created with quota_class='prepaid' and a keyless prepaid_* account.
-	if err := store.CreateAccount(ctx, storage.Account{
-		AccountID:        "acct_legacy_wallet",
-		Status:           "active",
-		QuotaClass:       "prepaid",
-		ConcurrencyClass: "default",
-		CreatedAt:        now,
-	}); err != nil {
-		t.Fatalf("CreateAccount legacy wallet: %v", err)
+	for _, acct := range []storage.Account{
+		{AccountID: "acct_legacy_wallet", Status: "active", QuotaClass: "default", ConcurrencyClass: "default", CreatedAt: now},
+		{AccountID: "acct_wallet_plus_github", Status: "active", QuotaClass: "default", ConcurrencyClass: "default", CreatedAt: now},
+		{AccountID: "prepaid_keyless_1", Status: "active", QuotaClass: "prepaid", ConcurrencyClass: "default", CreatedAt: now},
+	} {
+		if err := store.CreateAccount(ctx, acct); err != nil {
+			t.Fatalf("CreateAccount %s: %v", acct.AccountID, err)
+		}
 	}
-	if _, err := store.db.ExecContext(ctx, `
-		INSERT INTO account_identities(account_id, provider, provider_user_id, email, created_at)
-		VALUES('acct_legacy_wallet', 'solana', '9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin', '', ?)`,
-		encodeTime(now)); err != nil {
-		t.Fatalf("insert wallet identity: %v", err)
-	}
-	if err := store.CreateAccount(ctx, storage.Account{
-		AccountID:        "prepaid_keyless_1",
-		Status:           "active",
-		QuotaClass:       "prepaid",
-		ConcurrencyClass: "default",
-		CreatedAt:        now,
-	}); err != nil {
-		t.Fatalf("CreateAccount keyless prepaid: %v", err)
+	for _, q := range [][3]string{
+		{"acct_legacy_wallet", "solana", "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin"},
+		{"acct_wallet_plus_github", "evm", "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed"},
+		{"acct_wallet_plus_github", "github", "424242"},
+	} {
+		if _, err := store.db.ExecContext(ctx, `INSERT INTO account_identities(account_id, provider, provider_user_id, email, created_at) VALUES(?, ?, ?, '', ?)`, q[0], q[1], q[2], encodeTime(now)); err != nil {
+			t.Fatalf("insert identity %v: %v", q, err)
+		}
 	}
 
-	// Startup migration upgrades legacy wallet sign-in accounts to default, leaving prepaid_* untouched.
+	// Simulate a pre-migration DB by clearing the one-shot marker, then verify Migrate
+	// backfills wallet-only accounts to prepaid while preserving dual-identity and keyless prepaid_*.
+	if _, err := store.db.ExecContext(ctx, `DELETE FROM runtime_config WHERE key = ?`, walletOnlyPrepaidMigrationKey); err != nil {
+		t.Fatalf("clear migration marker: %v", err)
+	}
 	if err := store.Migrate(ctx); err != nil {
 		t.Fatalf("Migrate: %v", err)
 	}
-	walletAcct, err := store.LookupAccount(ctx, "acct_legacy_wallet")
-	if err != nil {
-		t.Fatalf("LookupAccount legacy wallet: %v", err)
+	for id, want := range map[string]string{
+		"acct_legacy_wallet":      "prepaid",
+		"acct_wallet_plus_github": "default",
+		"prepaid_keyless_1":       "prepaid",
+	} {
+		acct, err := store.LookupAccount(ctx, id)
+		if err != nil || acct.QuotaClass != want {
+			t.Fatalf("LookupAccount(%s) = (%+v, %v), want quota_class=%s", id, acct, err, want)
+		}
 	}
-	if walletAcct.QuotaClass != "default" {
-		t.Fatalf("legacy wallet quota_class = %q, want default", walletAcct.QuotaClass)
-	}
-	keylessAcct, err := store.LookupAccount(ctx, "prepaid_keyless_1")
-	if err != nil {
-		t.Fatalf("LookupAccount keyless prepaid: %v", err)
-	}
-	if keylessAcct.QuotaClass != "prepaid" {
-		t.Fatalf("keyless prepaid quota_class = %q, want prepaid", keylessAcct.QuotaClass)
+	var markerVal string
+	if err := store.db.QueryRowContext(ctx, `SELECT value FROM runtime_config WHERE key = ?`, walletOnlyPrepaidMigrationKey).Scan(&markerVal); err != nil || markerVal != "done" {
+		t.Fatalf("migration marker = (%q, %v), want done", markerVal, err)
 	}
 
-	// Returning CompleteWalletAuthLogin also upgrades an account whose quota_class was still 'prepaid'.
-	if _, err := store.db.ExecContext(ctx, `UPDATE accounts SET quota_class = 'prepaid' WHERE account_id = 'acct_legacy_wallet'`); err != nil {
-		t.Fatalf("reset legacy quota_class: %v", err)
+	// Deliberate post-migration overrides must survive subsequent Migrate restarts and returning logins.
+	for id, qc := range map[string]string{"acct_legacy_wallet": "default", "acct_wallet_plus_github": "prepaid"} {
+		if _, err := store.db.ExecContext(ctx, `UPDATE accounts SET quota_class = ? WHERE account_id = ?`, qc, id); err != nil {
+			t.Fatalf("override %s: %v", id, err)
+		}
 	}
-	nh := walletNonceHash("legacy-upgrade")
-	if err := store.StoreWalletAuthChallengeWithCap(ctx, storage.WalletAuthChallenge{
-		NonceHash:     nh,
-		Chain:         "solana",
-		WalletAddress: "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin",
-		Domain:        "malibu.tech",
-		Message:       "siws",
-		ClientIP:      "1.2.3.4",
-		CreatedAt:     now,
-		ExpiresAt:     now.Add(5 * time.Minute),
-	}, 5, now); err != nil {
-		t.Fatalf("StoreWalletAuthChallengeWithCap: %v", err)
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatalf("second Migrate: %v", err)
 	}
-	kh := sha256.Sum256([]byte("mp_legacy_upgrade"))
-	res, err := store.CompleteWalletAuthLogin(ctx, storage.WalletAuthLoginRequest{
-		NonceHash:     nh,
-		Chain:         "solana",
-		WalletAddress: "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin",
-		AccountID:     "acct_unused",
-		APIKey: storage.APIKey{
-			KeyID:         "key_legacy_upgrade",
-			KeyHash:       kh[:],
-			KeyHashPrefix: "mp_legacy",
-		},
-		Now: now.Add(time.Second),
-	})
-	if err != nil {
-		t.Fatalf("CompleteWalletAuthLogin returning: %v", err)
+	loginWallet := func(chain, addr, tag string, at time.Duration) storage.WalletAuthLoginResult {
+		t.Helper()
+		nh := walletNonceHash(tag)
+		if err := store.StoreWalletAuthChallengeWithCap(ctx, storage.WalletAuthChallenge{
+			NonceHash: nh, Chain: chain, WalletAddress: addr, Domain: "malibu.tech",
+			Message: "sign", ClientIP: "1.2.3.4", CreatedAt: now, ExpiresAt: now.Add(5 * time.Minute),
+		}, 5, now); err != nil {
+			t.Fatalf("StoreWalletAuthChallengeWithCap(%s): %v", tag, err)
+		}
+		kh := sha256.Sum256([]byte("mp_" + tag))
+		res, err := store.CompleteWalletAuthLogin(ctx, storage.WalletAuthLoginRequest{
+			NonceHash: nh, Chain: chain, WalletAddress: addr, AccountID: "acct_unused_" + tag,
+			APIKey: storage.APIKey{KeyID: "key_" + tag, KeyHash: kh[:], KeyHashPrefix: "mp_test"},
+			Now:    now.Add(at),
+		})
+		if err != nil {
+			t.Fatalf("CompleteWalletAuthLogin(%s): %v", tag, err)
+		}
+		return res
 	}
+	res := loginWallet("solana", "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin", "override_wallet", time.Second)
 	if res.Created || res.Account.AccountID != "acct_legacy_wallet" || res.Account.QuotaClass != "default" {
-		t.Fatalf("returning login did not upgrade quota_class to default: %+v", res)
+		t.Fatalf("wallet override did not survive restart + returning login: %+v", res)
+	}
+	resDual := loginWallet("evm", "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed", "override_dual", 2*time.Second)
+	if resDual.Created || resDual.Account.AccountID != "acct_wallet_plus_github" || resDual.Account.QuotaClass != "prepaid" {
+		t.Fatalf("dual-identity override did not survive restart + returning login: %+v", resDual)
 	}
 }

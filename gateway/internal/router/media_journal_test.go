@@ -13,6 +13,7 @@ import (
 
 	"github.com/augstar/macprovider-gateway/internal/config"
 	"github.com/augstar/macprovider-gateway/internal/settlement/journal"
+	"github.com/augstar/macprovider-gateway/internal/storage"
 )
 
 // mediaJournalRig is an image test rig whose server has a real journal and
@@ -562,5 +563,36 @@ func TestImageGenerationsIgnoreOptimisticPrepaidMarker(t *testing.T) {
 	mr.srv.Handler().ServeHTTP(rec, req)
 	if rec.Code != http.StatusPaymentRequired || len(mr.admits) != 0 {
 		t.Fatalf("marked but unfunded prepaid account: %d, admits %d", rec.Code, len(mr.admits))
+	}
+}
+
+// A wallet-only account (acct_* with quota_class='prepaid') without funding
+// is also refused cleanly before holding a job slot or writing to the journal.
+func TestImageGenerationsRefuseUnfundedWalletPrepaidAccount(t *testing.T) {
+	mr := newMediaJournalRig(t)
+	if err := mr.store.CreateAccount(context.Background(), storage.Account{
+		AccountID:        "acct_wallet_unfunded",
+		Status:           "active",
+		QuotaClass:       "prepaid",
+		ConcurrencyClass: "default",
+		CreatedAt:        fixedNow(),
+	}); err != nil {
+		t.Fatalf("CreateAccount: %v", err)
+	}
+	raw, _ := issueKey(t, mr.store, mr.cfg, "acct_wallet_unfunded")
+	req := httptest.NewRequest(http.MethodPost, "/v1/images/generations", strings.NewReader(imageBody))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+raw)
+	rec := httptest.NewRecorder()
+	mr.srv.Handler().ServeHTTP(rec, req)
+	scan, scanErr := mr.jnl.Scan()
+	if scanErr != nil {
+		t.Fatalf("jnl.Scan: %v", scanErr)
+	}
+	if rec.Code != http.StatusPaymentRequired || len(mr.admits) != 0 || scan.Effects != 0 {
+		t.Fatalf("unfunded wallet prepaid account: %d, admits %d, effects %d", rec.Code, len(mr.admits), scan.Effects)
+	}
+	if !strings.Contains(rec.Body.String(), "insufficient_balance") {
+		t.Fatalf("expected insufficient_balance error code, got %s", rec.Body.String())
 	}
 }

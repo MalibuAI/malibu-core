@@ -44,8 +44,13 @@ type Server struct {
 	buyerHold buyerHoldState
 	// instantFunding caches, per account, the last spendable-credit funding
 	// answer (instantFundingEntry) until it expires.
-	instantFunding         sync.Map
-	instantFundingWrites   atomic.Uint64
+	instantFunding       sync.Map
+	instantFundingWrites atomic.Uint64
+	// prepaidOnlyQuota caches, per account, whether accounts.quota_class is
+	// "prepaid" (prepaidOnlyEntry) until it expires, keeping free-tier
+	// admission checks in memory without per-request SQLite reads.
+	prepaidOnlyQuota       sync.Map
+	prepaidOnlyQuotaWrites atomic.Uint64
 	fundingProbeInFlight   sync.Map
 	fundingProbeSem        chan struct{}
 	fundingProbeCooldownMu sync.Mutex
@@ -3259,7 +3264,11 @@ func writeQuotaExhausted(w http.ResponseWriter, decision storage.QuotaDecision) 
 	// The previous type, rate_limit_exceeded, with no Retry-After ended the turn
 	// as "exceeded retry limit, last status: 429 Too Many Requests". The code
 	// stays quota_exhausted.
-	writeError(w, http.StatusTooManyRequests, quotaRefusedErrorType, "quota_exhausted", "Daily free quota reached. "+malibuPlansOffer+" with zero daily caps.")
+	msg := "Daily free quota reached. " + malibuPlansOffer + " with zero daily caps."
+	if decision.LimitTokens == 0 {
+		msg = "Prepaid balance required: this account has no daily free token quota. Fund your balance, or sign in with GitHub for the free daily tier. " + malibuPlansOffer + " with zero daily caps."
+	}
+	writeError(w, http.StatusTooManyRequests, quotaRefusedErrorType, "quota_exhausted", msg)
 }
 
 // Issue #190: per-account concurrency rate-limit headers, distinct

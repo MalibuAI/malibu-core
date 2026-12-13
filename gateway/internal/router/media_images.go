@@ -232,21 +232,25 @@ func (s *Server) handleImageEdits(w http.ResponseWriter, r *http.Request) {
 // trusted for a prepaid account's image jobs.
 const mediaFundedTTL = 60 * time.Second
 
-// isUnfundedMediaAccount reports a key-only account (instant signup, or a
-// prepaid account created without sign-in) with no evidence of money. Such
-// an account can only pay through its prepaid balance, so it could never
-// pass the media admit; refusing it before the job slot and the journal
-// keeps free accounts from holding either. Evidence of money is only a
-// coordinator balance answer, never the optimistic prepaid marker a payment
-// attempt sets. The probe caches its own negative answers.
-func (s *Server) isUnfundedMediaAccount(ctx context.Context, accountID string) bool {
-	switch {
-	case isInstantSignupAccount(accountID):
-		return s.isInstantSignupBounded(accountID) && !s.probePrepaidBalanceAndNote(ctx, accountID)
-	case isPrepaidAccount(accountID):
-		now := time.Now()
+// isUnfundedMediaAccount reports an instant-signup or prepaid-only account
+// (keyless prepaid_* or wallet-only quota_class="prepaid") with no evidence
+// of money. Such an account can only pay through its prepaid balance, so it
+// could never pass the media admit; refusing it before the job slot and the
+// journal keeps free/unfunded accounts from holding either. Evidence of money
+// is only a coordinator balance answer, never the optimistic prepaid marker a
+// payment attempt sets. The probe caches its own negative answers.
+func (s *Server) isUnfundedMediaAccount(ctx context.Context, accountID, knownQuotaClass string) (bool, error) {
+	if isInstantSignupAccount(accountID) {
+		return s.isInstantSignupBounded(accountID) && !s.probePrepaidBalanceAndNote(ctx, accountID), nil
+	}
+	prepaid, err := s.isPrepaidOnlyQuota(ctx, accountID, knownQuotaClass)
+	if err != nil {
+		return false, err
+	}
+	if prepaid {
+		now := s.now()
 		if v, ok := s.mediaFunded.Load(accountID); ok && now.Before(v.(time.Time)) {
-			return false
+			return false, nil
 		}
 		if s.probePrepaidBalanceAndNote(ctx, accountID) {
 			s.mediaFunded.Store(accountID, now.Add(mediaFundedTTL))
@@ -258,8 +262,24 @@ func (s *Server) isUnfundedMediaAccount(ctx context.Context, accountID string) b
 					return true
 				})
 			}
-			return false
+			return false, nil
 		}
+		return true, nil
+	}
+	return false, nil
+}
+
+// rejectUnfundedMediaAccount refuses unfunded instant-signup or prepaid-only
+// accounts before they hold job slots or write media journal records, failing
+// closed on storage lookup errors.
+func (s *Server) rejectUnfundedMediaAccount(w http.ResponseWriter, r *http.Request, accountID, knownQuotaClass string) bool {
+	unfunded, err := s.isUnfundedMediaAccount(r.Context(), accountID, knownQuotaClass)
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "server_error", "storage_unavailable", "Could not load account quota class")
+		return true
+	}
+	if unfunded {
+		writeError(w, http.StatusPaymentRequired, "insufficient_balance", "insufficient_balance", "Insufficient balance. "+malibuPlansOffer+".")
 		return true
 	}
 	return false
@@ -312,8 +332,7 @@ func (s *Server) handleImages(w http.ResponseWriter, r *http.Request, edit bool)
 	}
 	// A funded instant account whose marker is stale is re-probed once (the
 	// probe has its own per-account cooldown).
-	if s.isUnfundedMediaAccount(r.Context(), validation.AccountID) {
-		writeError(w, http.StatusPaymentRequired, "insufficient_balance", "insufficient_balance", "Insufficient balance. "+malibuPlansOffer+".")
+	if s.rejectUnfundedMediaAccount(w, r, validation.AccountID, validation.QuotaClass) {
 		return
 	}
 	if !s.imageJobs.acquire(validation.AccountID, s.routerBackend.cfg.ImageJobConcurrency()) {

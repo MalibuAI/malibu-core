@@ -131,10 +131,12 @@ type routerBackendManager struct {
 	flopProofOnce sync.Once
 	flopProofCh   chan flopProofSubmission
 
-	sellerMu      sync.RWMutex
-	sellerBook    *sellermarket.OrderBook
-	sellerClient  *http.Client
-	sellerAccrual *sellermarket.AccrualWorker
+	sellerMu              sync.RWMutex
+	sellerBook            *sellermarket.OrderBook
+	sellerClient          *http.Client
+	sellerAccrual         *sellermarket.AccrualWorker
+	sellerHeaderClientsMu sync.Mutex
+	sellerHeaderClients   map[time.Duration]*http.Client
 }
 
 type flopProofSubmission struct {
@@ -393,6 +395,54 @@ func (m *routerBackendManager) setSellerMarketplace(book *sellermarket.OrderBook
 	m.sellerClient = client
 	m.sellerAccrual = accrual
 	m.sellerMu.Unlock()
+	m.sellerHeaderClientsMu.Lock()
+	m.sellerHeaderClients = nil
+	m.sellerHeaderClientsMu.Unlock()
+}
+
+func (m *routerBackendManager) sellerClientForAttempt(base *http.Client, headerTimeout, upBudget time.Duration, streaming bool) *http.Client {
+	if m == nil || base == nil {
+		return base
+	}
+	tr, ok := base.Transport.(*http.Transport)
+	if !ok || tr == nil {
+		return base
+	}
+	var effectiveTimeout time.Duration
+	if streaming {
+		effectiveTimeout = headerTimeout
+		if effectiveTimeout <= 0 {
+			effectiveTimeout = defaultRoutedUpstreamHeaderTimer
+		}
+	} else {
+		effectiveTimeout = (upBudget / 2).Truncate(time.Second)
+		if effectiveTimeout < defaultRoutedUpstreamHeaderTimer {
+			effectiveTimeout = defaultRoutedUpstreamHeaderTimer
+		}
+		if effectiveTimeout > 120*time.Second {
+			effectiveTimeout = 120 * time.Second
+		}
+		if m.nonStreamHeaderTimeout > 0 && effectiveTimeout > m.nonStreamHeaderTimeout {
+			effectiveTimeout = m.nonStreamHeaderTimeout
+		}
+	}
+	m.sellerHeaderClientsMu.Lock()
+	defer m.sellerHeaderClientsMu.Unlock()
+	if m.sellerHeaderClients == nil {
+		m.sellerHeaderClients = make(map[time.Duration]*http.Client)
+	}
+	if cached, exists := m.sellerHeaderClients[effectiveTimeout]; exists {
+		return cached
+	}
+	cloned := tr.Clone()
+	cloned.ResponseHeaderTimeout = effectiveTimeout
+	c := &http.Client{
+		Transport:     cloned,
+		Timeout:       base.Timeout,
+		CheckRedirect: base.CheckRedirect,
+	}
+	m.sellerHeaderClients[effectiveTimeout] = c
+	return c
 }
 
 func (m *routerBackendManager) sellerMarketplace() (*sellermarket.OrderBook, *http.Client, *sellermarket.AccrualWorker) {
@@ -2777,7 +2827,10 @@ func (s *Server) dispatchRoutedChat(
 				CreatedAt:          s.now().UTC(),
 			}
 		}
-		var cErr *routedBillingHTTPError
+		var (
+			cErr             *routedBillingHTTPError
+			sellerPersistErr error
+		)
 		for attempt, delay := range []time.Duration{0, 150 * time.Millisecond, 400 * time.Millisecond} {
 			if attempt > 0 {
 				time.Sleep(delay)
@@ -2807,6 +2860,7 @@ func (s *Server) dispatchRoutedChat(
 						pendingAccrual.SellerEarnedUSD = float64(finalCredits) / 1_000_000.0
 						if _, _, accrual := s.routerBackend.sellerMarketplace(); accrual != nil {
 							if pErr := accrual.Persist(context.Background(), *pendingAccrual); pErr != nil {
+								sellerPersistErr = pErr
 								slog.Warn("routed hold inline seller accrual persist failed; writing EffectRoutedClose for recovery",
 									"account_id", subject.AccountID, "request_id", reqID, "offer_id", pendingAccrual.OfferID, "error", pErr)
 								break
@@ -2867,8 +2921,13 @@ func (s *Server) dispatchRoutedChat(
 				RequestID: reqID,
 				Effect:    journal.EffectRoutedDispatch,
 			}, journal.SealSettled)
-			slog.Warn("routed hold inline close failed; persisted measured EffectRoutedClose for recovery",
-				"account_id", subject.AccountID, "request_id", reqID, "hold_id", admitResp.HoldID, "error", cErr)
+			if cErr == nil && sellerPersistErr != nil {
+				slog.Warn("routed hold closed but inline seller accrual failed; persisted measured EffectRoutedClose for recovery",
+					"account_id", subject.AccountID, "request_id", reqID, "hold_id", admitResp.HoldID, "persist_error", sellerPersistErr)
+			} else {
+				slog.Warn("routed hold inline close failed; persisted measured EffectRoutedClose for recovery",
+					"account_id", subject.AccountID, "request_id", reqID, "hold_id", admitResp.HoldID, "error", cErr)
+			}
 		} else {
 			slog.Warn("routed hold close and EffectRoutedClose journal write failed; journal recovery will close at bound",
 				"account_id", subject.AccountID, "request_id", reqID, "hold_id", admitResp.HoldID, "error", cErr, "journal_error", wErr)
@@ -3211,7 +3270,7 @@ func (s *Server) dispatchRoutedChat(
 
 		attemptClient := httpClient
 		if target.sellerOffer != nil {
-			attemptClient = isolatedSellerClient
+			attemptClient = s.routerBackend.sellerClientForAttempt(isolatedSellerClient, target.headerTimeout, upBudget, chat.Stream)
 		} else if target.headerTimeout > 0 {
 			attemptClient = s.routerBackend.clientForAttempt(target.headerTimeout, chat.Stream)
 		}

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -101,8 +102,8 @@ func (rt *SellerMarketRuntime) allowProbe(accountKey, ipBucket string, cost int,
 	prunedByKey := make([][]time.Time, len(keys))
 	for i, k := range keys {
 		pruned := pruneProbeWindow(rt.probeHits[k], cutoff)
+		rt.probeHits[k] = pruned
 		if len(pruned)+cost > sellerMaxProbesPerMinute {
-			rt.probeHits[k] = pruned
 			return false
 		}
 		prunedByKey[i] = pruned
@@ -359,6 +360,10 @@ func (s *Server) handleSellerAuthChallenge(w http.ResponseWriter, r *http.Reques
 	if !decodeSellerJSON(w, r, &req) {
 		return
 	}
+	if _, err := sellermarket.ValidateBaseAddress(req.Address); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_wallet_address", "Valid EVM Base address required.")
+		return
+	}
 	ipBucket := auth.NormalizeIPBucket(s.clientIP(r))
 	ch, err := sellermarket.CreateSIWEChallengeWithCap(r.Context(), rt.Store, req.Address, ipBucket, sellermarket.DefaultMaxChallengeIP, s.now().UTC())
 	if err != nil {
@@ -367,7 +372,7 @@ func (s *Server) handleSellerAuthChallenge(w http.ResponseWriter, r *http.Reques
 			writeError(w, http.StatusTooManyRequests, "rate_limit_error", "seller_challenge_rate_limited", "Too many active seller authentication challenges from this IP; wait a minute and retry.")
 			return
 		}
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_wallet_address", "Valid EVM Base address required.")
+		writeError(w, http.StatusInternalServerError, "server_error", "challenge_store_failed", "Could not create seller authentication challenge.")
 		return
 	}
 	setNoStoreHeaders(w.Header())
@@ -672,7 +677,13 @@ func (s *Server) handleSellerOffers(w http.ResponseWriter, r *http.Request) {
 		}
 		offer, code, msg, status := s.createSingleOffer(r.Context(), rt, seller, req)
 		if status != http.StatusCreated {
-			writeError(w, status, "invalid_request_error", code, msg)
+			errType := "invalid_request_error"
+			if status == http.StatusForbidden {
+				errType = "permission_error"
+			} else if status >= 500 {
+				errType = "server_error"
+			}
+			writeError(w, status, errType, code, msg)
 			return
 		}
 		if rt.OrderBook != nil {
@@ -726,16 +737,26 @@ func (s *Server) createSingleOffer(ctx context.Context, rt *SellerMarketRuntime,
 		return sellermarket.Offer{}, "invalid_pricing", "pricing_mode must be buyback or cost_multiplier", http.StatusBadRequest
 	}
 
-	payoutAddr := strings.TrimSpace(req.PayoutAddress)
-	if payoutAddr == "" {
-		payoutAddr = seller.WalletAddress
+	if math.IsNaN(req.CapDailyUSD) || math.IsInf(req.CapDailyUSD, 0) || req.CapDailyUSD < 0 || req.CapDailyUSD > sellermarket.MaxCapDailyUSD {
+		return sellermarket.Offer{}, "invalid_offer", fmt.Sprintf("cap_daily_usd must be between 0 and %.0f", sellermarket.MaxCapDailyUSD), http.StatusBadRequest
 	}
-	hasBoundWallet := false
-	if storedAddr, _, ok, err := rt.Store.GetPayoutWallet(ctx, seller.SellerAccountID); err == nil && ok {
+
+	boundWallet := strings.TrimSpace(seller.WalletAddress)
+	hasBoundWallet := boundWallet != ""
+	if storedAddr, _, ok, err := rt.Store.GetPayoutWallet(ctx, seller.SellerAccountID); err != nil {
+		return sellermarket.Offer{}, "offer_create_failed", "Could not verify seller payout wallet.", http.StatusInternalServerError
+	} else if ok && strings.TrimSpace(storedAddr) != "" {
 		hasBoundWallet = true
-		if payoutAddr == "" {
-			payoutAddr = storedAddr
+		if boundWallet == "" {
+			boundWallet = strings.TrimSpace(storedAddr)
 		}
+	}
+	payoutAddr := strings.TrimSpace(req.PayoutAddress)
+	if hasBoundWallet {
+		if payoutAddr != "" && !strings.EqualFold(payoutAddr, boundWallet) {
+			return sellermarket.Offer{}, "payout_address_mismatch", "Offer payout_address must match your bound Base payout wallet.", http.StatusForbidden
+		}
+		payoutAddr = boundWallet
 	}
 	if payoutAddr == "" {
 		return sellermarket.Offer{}, "payout_address_required", "A Base payout address is required.", http.StatusBadRequest
@@ -788,7 +809,7 @@ func (s *Server) createSingleOffer(ctx context.Context, rt *SellerMarketRuntime,
 		KeyLast4:        sellermarket.KeyLast4(req.APIKey),
 		PricingMode:     mode,
 		CostMultiplier:  mult,
-		CapDailyUSD:     max(req.CapDailyUSD, 0),
+		CapDailyUSD:     req.CapDailyUSD,
 		DailySpentDay:   now.Format("2006-01-02"),
 		RPMCap:          max(req.RPMCap, 0),
 		ConcurrencyCap:  max(req.ConcurrencyCap, 0),
@@ -803,10 +824,15 @@ func (s *Server) createSingleOffer(ctx context.Context, rt *SellerMarketRuntime,
 		if errors.Is(err, sellermarket.ErrDuplicateOffer) {
 			return sellermarket.Offer{}, "duplicate_offer_for_credential", "This key already has an active offer for that model.", http.StatusConflict
 		}
+		if errors.Is(err, sellermarket.ErrInvalidOffer) {
+			return sellermarket.Offer{}, "invalid_offer", err.Error(), http.StatusBadRequest
+		}
 		return sellermarket.Offer{}, "offer_create_failed", "Could not create seller offer.", http.StatusInternalServerError
 	}
 	if !hasBoundWallet {
-		_ = rt.Store.SetPayoutWallet(ctx, seller.SellerAccountID, canonicalAddr, "manual")
+		if boundAddr, _, bErr := rt.Store.BindPayoutWalletIfUnset(ctx, seller.SellerAccountID, canonicalAddr, "manual"); bErr == nil && !strings.EqualFold(boundAddr, canonicalAddr) {
+			return created, "", "", http.StatusCreated
+		}
 	}
 	return created, "", "", http.StatusCreated
 }
@@ -862,6 +888,21 @@ func (s *Server) handleSellerOfferItem(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_payout_address", err.Error())
 				return
 			}
+			boundWallet := strings.TrimSpace(seller.WalletAddress)
+			if boundWallet == "" {
+				storedAddr, _, ok, wErr := rt.Store.GetPayoutWallet(r.Context(), seller.SellerAccountID)
+				if wErr != nil {
+					writeError(w, http.StatusInternalServerError, "server_error", "offer_create_failed", "Could not verify seller payout wallet.")
+					return
+				}
+				if ok {
+					boundWallet = strings.TrimSpace(storedAddr)
+				}
+			}
+			if boundWallet != "" && !strings.EqualFold(canonical, boundWallet) {
+				writeError(w, http.StatusForbidden, "permission_error", "payout_address_mismatch", "Offer payout_address must match your bound Base payout wallet.")
+				return
+			}
 			req.PayoutAddress = &canonical
 		}
 		updated, err := rt.Store.UpdateOffer(r.Context(), seller.SellerAccountID, offerID, sellermarket.OfferPatch{
@@ -907,6 +948,10 @@ func (s *Server) handleSellerOfferItem(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSellerOfferCheckAgain(w http.ResponseWriter, r *http.Request, rt *SellerMarketRuntime, seller sellerAuthContext, offerID string) {
+	if rt == nil || rt.Store == nil || rt.Vault == nil || rt.Prober == nil {
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "seller_marketplace_unavailable", "Seller marketplace is not enabled")
+		return
+	}
 	offer, err := rt.Store.GetOffer(r.Context(), offerID)
 	if err != nil || offer.SellerAccountID != seller.SellerAccountID {
 		writeError(w, http.StatusNotFound, "invalid_request_error", "offer_not_found", "Offer not found")
@@ -915,10 +960,6 @@ func (s *Server) handleSellerOfferCheckAgain(w http.ResponseWriter, r *http.Requ
 	spec, ok := sellermarket.LookupProvider(offer.ProviderID)
 	if !ok {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "vendor_not_supported", "Provider is no longer allowlisted.")
-		return
-	}
-	if rt == nil || rt.Store == nil || rt.Vault == nil || rt.Prober == nil {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "seller_marketplace_unavailable", "Seller marketplace is not enabled")
 		return
 	}
 	if !rt.allowProbe(seller.SellerAccountID, auth.NormalizeIPBucket(s.clientIP(r)), 1, s.now().UTC()) {
@@ -1061,7 +1102,12 @@ func (s *Server) handleSellerPayoutWithdraw(w http.ResponseWriter, r *http.Reque
 	}
 	bound := strings.TrimSpace(seller.WalletAddress)
 	if bound == "" {
-		if stored, _, ok, err := rt.Store.GetPayoutWallet(r.Context(), seller.SellerAccountID); err == nil && ok {
+		stored, _, ok, err := rt.Store.GetPayoutWallet(r.Context(), seller.SellerAccountID)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "server_error", "withdraw_failed", "Could not verify bound Base payout wallet.")
+			return
+		}
+		if ok {
 			bound = strings.TrimSpace(stored)
 		}
 	}
@@ -1083,11 +1129,16 @@ func (s *Server) handleSellerPayoutWithdraw(w http.ResponseWriter, r *http.Reque
 			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_payout_address", "Valid EVM Base payout address required.")
 			return
 		}
-		if err := rt.Store.SetPayoutWallet(r.Context(), seller.SellerAccountID, canonicalAddr, "paste"); err != nil {
+		boundAddr, _, err := rt.Store.BindPayoutWalletIfUnset(r.Context(), seller.SellerAccountID, canonicalAddr, "paste")
+		if err != nil {
 			writeError(w, http.StatusInternalServerError, "server_error", "withdraw_failed", "Could not bind Base payout address.")
 			return
 		}
-		addr = canonicalAddr
+		if !strings.EqualFold(boundAddr, canonicalAddr) {
+			writeError(w, http.StatusForbidden, "permission_error", "payout_address_mismatch", "Withdrawals must go to your bound Base payout wallet.")
+			return
+		}
+		addr = boundAddr
 	}
 	payout, err := sellermarket.WithdrawPayout(r.Context(), rt.Store, seller.SellerAccountID, addr, req.Mode, sellermarket.PayoutSignerConfig{
 		HotWalletConfigured:  rt.HotWalletConfigured,

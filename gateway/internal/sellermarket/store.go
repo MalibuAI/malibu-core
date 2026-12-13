@@ -1298,6 +1298,24 @@ ON CONFLICT(seller_account_id) DO UPDATE SET
 	return err
 }
 
+// BindPayoutWalletIfUnset atomically binds sellerAccountID's initial payout address
+// under BEGIN IMMEDIATE without ever overwriting an already-bound wallet.
+func (s *Store) BindPayoutWalletIfUnset(ctx context.Context, sellerAccountID, address, method string) (boundAddr string, created bool, err error) {
+	err = s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		res, execErr := conn.ExecContext(ctx, `
+INSERT OR IGNORE INTO seller_payout_wallets (seller_account_id, payout_address, method, updated_at)
+VALUES (?, ?, ?, ?)`,
+			sellerAccountID, address, method, formatTime(time.Now().UTC()))
+		if execErr != nil {
+			return execErr
+		}
+		n, _ := res.RowsAffected()
+		created = n > 0
+		return conn.QueryRowContext(ctx, `SELECT payout_address FROM seller_payout_wallets WHERE seller_account_id = ?`, sellerAccountID).Scan(&boundAddr)
+	})
+	return boundAddr, created, err
+}
+
 // GetPayoutWallet returns the bound Base payout address for a seller account, if any.
 func (s *Store) GetPayoutWallet(ctx context.Context, sellerAccountID string) (address, method string, ok bool, err error) {
 	err = s.db.QueryRowContext(ctx, `SELECT payout_address, method FROM seller_payout_wallets WHERE seller_account_id = ?`, sellerAccountID).Scan(&address, &method)

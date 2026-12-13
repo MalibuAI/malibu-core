@@ -357,3 +357,90 @@ func TestRoutedBillingServiceStripeFundedExcludesSellerPayout(t *testing.T) {
 		t.Fatalf("Stripe-funded spend must not mint Base USDC seller payouts: got usdc=%d seller=%d", cls.USDCChargeCredits, cls.SellerEarnedCredits)
 	}
 }
+
+func TestRoutedBillingServiceStripeAfterCryptoSellerSpendBlocksAffiliateLaundering(t *testing.T) {
+	svc, store := newTestService(t, map[string]config.RateCardEntry{
+		"qwen-4-35b-a3b-uncensored": {PromptCreditsPerMtok: 1_000, CompletionCreditsPerMtok: 2_000},
+	})
+	ctx := context.Background()
+	now := time.Date(2026, 12, 6, 15, 0, 0, 0, time.UTC)
+
+	// 1. Bind referred buyer "acct-mixed" to referrer "acct-aff".
+	dash, err := store.GetAffiliateDashboard(ctx, "acct-aff", 301, 20, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.AttributeReferral(ctx, "acct-mixed", 302, dash.Code, now.Add(-time.Minute), "link", now); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Deposit $10 (10_000_000 credits) crypto USDC and spend ALL of it on a seller-served offer.
+	if _, err := store.BeginPrepaidPayment(ctx, billing.PrepaidPayment{
+		Payer: "0xmixedcrypto", Nonce: "0xnonce-mixed", AccountID: "acct-mixed",
+		PayTo: "0xpayto", AmountCredits: 3_000, FromBlock: 2, ValidBefore: now.Add(time.Hour).Unix(),
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreditPrepaidPayment(ctx, "0xmixedcrypto", "0xnonce-mixed", "0xhashmixed", now); err != nil {
+		t.Fatal(err)
+	}
+	// Hold/close consumes the full 3_000 crypto credits on a seller offer (suppressing affiliate commission).
+	rec1 := doReq(t, svc, "svc-token-test", "admit", admitRequest{
+		AccountID: "acct-mixed", RequestID: "req-mixed-seller-1", Model: "qwen/qwen-4-35b-a3b-uncensored",
+		Funding: "prepaid", MaxPromptTokensBound: 1000, MaxOutputTokensBound: 1000,
+	})
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("admit #1: %d %s", rec1.Code, rec1.Body.String())
+	}
+	var adm1 admitResponse
+	_ = json.Unmarshal(rec1.Body.Bytes(), &adm1)
+	recClose1 := doReq(t, svc, "svc-token-test", "close", closeRequest{
+		HoldID: adm1.HoldID, PromptTokens: 1000, CompletionTokens: 1000,
+		SettleReason: "completed", SupplierOfferID: "off_mixed", SellerEarnedCredits: 2700,
+	})
+	if recClose1.Code != http.StatusOK {
+		t.Fatalf("close #1: %d %s", recClose1.Code, recClose1.Body.String())
+	}
+
+	// 3. Now buyer deposits reversible Stripe funds and spends on a non-seller routed model.
+	if _, err := store.BindStripeCustomer(ctx, "acct-mixed", "cus_mixed_1", now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CreditStripeDeposit(ctx, billing.StripeDepositInput{
+		EventID:           "evt_mixed_stripe_1",
+		EventType:         "checkout.session.completed",
+		PaymentIntentID:   "pi_mixed_1",
+		AccountID:         "acct-mixed",
+		StripeCustomerID:  "cus_mixed_1",
+		CheckoutSessionID: "cs_mixed_1",
+		Source:            "checkout",
+		AmountCredits:     50_000,
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	rec2 := doReq(t, svc, "svc-token-test", "admit", admitRequest{
+		AccountID: "acct-mixed", RequestID: "req-mixed-nonseller-2", Model: "qwen/qwen-4-35b-a3b-uncensored",
+		Funding: "prepaid", MaxPromptTokensBound: 1000, MaxOutputTokensBound: 1000,
+	})
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("admit #2: %d %s", rec2.Code, rec2.Body.String())
+	}
+	var adm2 admitResponse
+	_ = json.Unmarshal(rec2.Body.Bytes(), &adm2)
+	recClose2 := doReq(t, svc, "svc-token-test", "close", closeRequest{
+		HoldID: adm2.HoldID, PromptTokens: 1000, CompletionTokens: 1000, SettleReason: "completed",
+	})
+	if recClose2.Code != http.StatusOK {
+		t.Fatalf("close #2: %d %s", recClose2.Code, recClose2.Body.String())
+	}
+
+	// Affiliate MUST earn 0 credits because the entire crypto deposit was already attributed to seller payouts.
+	affDash, err := store.GetAffiliateDashboard(ctx, "acct-aff", 301, 20, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if affDash.PendingCredits != 0 || affDash.AvailableCredits != 0 || affDash.WithdrawnCredits != 0 || affDash.LifetimeEarnedCredits != 0 {
+		t.Fatalf("expected 0 affiliate commission on Stripe spend after crypto exhausted by seller payout, got pending=%d avail=%d withdrawn=%d lifetime=%d",
+			affDash.PendingCredits, affDash.AvailableCredits, affDash.WithdrawnCredits, affDash.LifetimeEarnedCredits)
+	}
+}

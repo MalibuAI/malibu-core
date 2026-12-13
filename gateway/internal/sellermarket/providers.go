@@ -310,13 +310,17 @@ func BuildCatalogProviders(catalog []CatalogModelHint) []ProviderSpec {
 				if strings.TrimSpace(curated.DisplayName) != "" {
 					pm.DisplayName = curated.DisplayName
 				}
-			} else if pSpec, ok := providerSpecs[providerID]; ok && pSpec.RouteKind == RouteKindOpenAI {
-				// Use sensible provider-native IDs when not explicitly curated: direct labs
-				// strip the vendor prefix (e.g. openai/gpt-5.4 -> gpt-5.4), while aggregators keep canonical IDs.
-				switch providerID {
-				case "openai", "google_ai_studio", "moonshot", "deepseek", "zai", "zai_coding_plan":
-					if idx := strings.Index(pm.ModelID, "/"); idx >= 0 && idx+1 < len(pm.ModelID) {
-						pm.UpstreamModelID = pm.ModelID[idx+1:]
+			} else {
+				// Non-curated fallback models must use canonical ModelID on aggregators
+				// (never leak an unrelated upstream's vendor-specific UpstreamID) while
+				// direct labs strip the leading vendor prefix.
+				pm.UpstreamModelID = pm.ModelID
+				if pSpec, ok := providerSpecs[providerID]; ok && pSpec.RouteKind == RouteKindOpenAI {
+					switch providerID {
+					case "openai", "google_ai_studio", "moonshot", "deepseek", "zai", "zai_coding_plan":
+						if idx := strings.Index(pm.ModelID, "/"); idx >= 0 && idx+1 < len(pm.ModelID) {
+							pm.UpstreamModelID = pm.ModelID[idx+1:]
+						}
 					}
 				}
 			}

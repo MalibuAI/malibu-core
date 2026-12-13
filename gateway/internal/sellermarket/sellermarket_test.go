@@ -954,6 +954,49 @@ func TestRound2HardeningInvariants(t *testing.T) {
 	if _, ok := book.AcquireSlot("off_backoff_slot", now.Add(time.Second)); ok {
 		t.Fatal("expected AcquireSlot to reject offer in active backoff")
 	}
+
+	// 6. BindPayoutWalletIfUnset never overwrites an existing bound wallet.
+	addrA := "0x7a3e00000000000000000000000000000000c91f"
+	addrB := "0x8888000000000000000000000000000000008888"
+	gotAddr, created, err := st.BindPayoutWalletIfUnset(ctx, "acct_bind_atomic", addrA, "paste")
+	if err != nil || !created || gotAddr != addrA {
+		t.Fatalf("first BindPayoutWalletIfUnset = (%q, %v, %v)", gotAddr, created, err)
+	}
+	gotAddr2, created2, err := st.BindPayoutWalletIfUnset(ctx, "acct_bind_atomic", addrB, "paste")
+	if err != nil || created2 || gotAddr2 != addrA {
+		t.Fatalf("second BindPayoutWalletIfUnset should preserve %q without overwrite, got (%q, %v, %v)", addrA, gotAddr2, created2, err)
+	}
+
+	// 7. BuildCatalogProviders Pass 2 resets aggregator UpstreamModelID to canonical ModelID
+	//    instead of leaking a foreign upstream's vendor-specific UpstreamID.
+	r3Provs := BuildCatalogProviders([]CatalogModelHint{
+		{
+			ModelID:         "deepseek/deepseek-v4",
+			UpstreamID:      "accounts/fireworks/models/deepseek-v4",
+			UpstreamBaseURL: "https://api.fireworks.ai/inference/v1",
+		},
+	})
+	r3ByID := make(map[string]ProviderSpec, len(r3Provs))
+	for _, p := range r3Provs {
+		r3ByID[p.ID] = p
+	}
+	findUp := func(p ProviderSpec, mID string) string {
+		for _, m := range p.SupportedModels {
+			if m.ModelID == mID {
+				return m.UpstreamModelID
+			}
+		}
+		return ""
+	}
+	if got := findUp(r3ByID["fireworks"], "deepseek/deepseek-v4"); got != "accounts/fireworks/models/deepseek-v4" {
+		t.Fatalf("expected Pass 1 direct match on fireworks to keep exact UpstreamID, got %q", got)
+	}
+	if got := findUp(r3ByID["openrouter"], "deepseek/deepseek-v4"); got != "deepseek/deepseek-v4" {
+		t.Fatalf("expected Pass 2 aggregator openrouter to use canonical ModelID, got %q", got)
+	}
+	if got := findUp(r3ByID["deepseek"], "deepseek/deepseek-v4"); got != "deepseek-v4" {
+		t.Fatalf("expected Pass 2 direct lab deepseek to strip vendor prefix, got %q", got)
+	}
 }
 
 func fmtCapName(v float64) string {

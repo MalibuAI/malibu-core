@@ -989,14 +989,15 @@ SELECT EXISTS(SELECT 1 FROM prepaid_stripe_payments WHERE account_id = ?)`, acco
 		return fmt.Errorf("affiliate: lookup stripe deposits: %w", err)
 	}
 	if hasStripe == 1 {
-		var cryptoPaid, alreadyCommissioned int64
+		var cryptoPaid, alreadyCommissioned, alreadySupplierSpend int64
 		if err := conn.QueryRowContext(ctx, `
 SELECT COALESCE((SELECT SUM(amount_credits) FROM prepaid_payments WHERE account_id = ?1 AND status = 'credited' AND payer <> 'stripe'), 0),
-       COALESCE((SELECT SUM(paid_spend_credits) FROM affiliate_ledger WHERE referred_account_id = ?1 AND status <> 'void'), 0)`,
-			accountID).Scan(&cryptoPaid, &alreadyCommissioned); err != nil {
+       COALESCE((SELECT SUM(paid_spend_credits) FROM affiliate_ledger WHERE referred_account_id = ?1 AND status <> 'void'), 0),
+       COALESCE((SELECT SUM(rcs.usdc_charge_credits) FROM routed_charge_suppliers rcs JOIN routed_billing_charges rc ON rc.charge_id = rcs.charge_id WHERE rc.account_id = ?1), 0)`,
+			accountID).Scan(&cryptoPaid, &alreadyCommissioned, &alreadySupplierSpend); err != nil {
 			return fmt.Errorf("affiliate: lookup crypto eligible spend: %w", err)
 		}
-		remainingCryptoEligible := max(cryptoPaid-alreadyCommissioned, 0)
+		remainingCryptoEligible := max(cryptoPaid-alreadyCommissioned-alreadySupplierSpend, 0)
 		usdcSpendCredits = min(usdcSpendCredits, remainingCryptoEligible)
 		if usdcSpendCredits <= 0 {
 			return nil

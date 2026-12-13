@@ -642,3 +642,66 @@ func TestRedriveRoutedCloseSellerAccrualIdempotentAfterInline(t *testing.T) {
 		t.Fatalf("expected exactly 1 earning row and $0.27 total after inline+redrive replay, got requests=%d usd=%.6f", sum.Requests, sum.EarnedUSD)
 	}
 }
+
+func TestSellerMarketRound3Hardening(t *testing.T) {
+	srv, rt, sellerKey := setupSellerMarketTestServer(t)
+	h := srv.Handler()
+	now := time.Date(2026, 12, 13, 3, 0, 0, 0, time.UTC)
+
+	// 1. allowProbe slice-aliasing regression: expired + live hits must NOT inflate when IP bucket rejects.
+	rt.allowProbe("acct_alias_test", "", 10, now.Add(-2*time.Minute)) // 10 expired
+	rt.allowProbe("acct_alias_test", "", 10, now)                     // 10 live (total len=20)
+	rt.allowProbe("other_acct", "198.51.100.99", 20, now)             // fill IP bucket
+	if rt.allowProbe("acct_alias_test", "198.51.100.99", 5, now.Add(time.Second)) {
+		t.Fatal("expected IP bucket rejection")
+	}
+	// Switching to another IP (capacity 5 left <= 10+5=15) MUST still succeed because acct_alias_test has only 10 live hits.
+	if !rt.allowProbe("acct_alias_test", "198.51.100.100", 5, now.Add(2*time.Second)) {
+		t.Fatal("allowProbe slice aliasing corrupted account live hit count after IP rejection")
+	}
+
+	// 2. createSingleOffer rejects negative & >MaxCapDailyUSD cap_daily_usd with 400 invalid_offer BEFORE probing,
+	//    and rejects mismatched payout_address with 403 payout_address_mismatch.
+	for _, body := range []string{
+		`{"provider_id":"openai","api_key":"sk-cap-neg-12345678","model":"openai/gpt-5.4","pricing_mode":"buyback","cap_daily_usd":-5,"payout_address":"0x7a3e00000000000000000000000000000000c91f"}`,
+		`{"provider_id":"openai","api_key":"sk-cap-huge-12345678","model":"openai/gpt-5.4","pricing_mode":"buyback","cap_daily_usd":2000000,"payout_address":"0x7a3e00000000000000000000000000000000c91f"}`,
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/v1/seller/offers", bytes.NewBufferString(body))
+		req.Header.Set("Authorization", "Bearer "+sellerKey)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "invalid_offer") {
+			t.Fatalf("expected 400 invalid_offer for %s, got %d body=%s", body, rec.Code, rec.Body.String())
+		}
+	}
+	reqMis := httptest.NewRequest(http.MethodPost, "/v1/seller/offers", bytes.NewBufferString(`{"provider_id":"openai","api_key":"sk-mis-1234567890","model":"openai/gpt-5.4","pricing_mode":"buyback","payout_address":"0x9999000000000000000000000000000000009999"}`))
+	reqMis.Header.Set("Authorization", "Bearer "+sellerKey)
+	reqMis.Header.Set("Content-Type", "application/json")
+	recMis := httptest.NewRecorder()
+	h.ServeHTTP(recMis, reqMis)
+	if recMis.Code != http.StatusForbidden || !strings.Contains(recMis.Body.String(), "payout_address_mismatch") {
+		t.Fatalf("expected 403 payout_address_mismatch on mismatched create payout_address, got %d body=%s", recMis.Code, recMis.Body.String())
+	}
+
+	// 3. sellerClientForAttempt enforces 15s header timeout for streams and <= upBudget/2 for non-streams
+	//    while preserving SSRF DialContext and disabled redirects.
+	isoClient, err := sellermarket.NewIsolatedSellerHTTPClient(sellermarket.TransportOptions{
+		ResponseHeaderTimeout: 330 * time.Second,
+		DisableTotalTimeout:   true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgRB := config.Default()
+	cfgRB.RouterBackend.Enabled = true
+	srvRB := New(cfgRB, srv.store, nil)
+	streamClient := srvRB.routerBackend.sellerClientForAttempt(isoClient, 15*time.Second, 120*time.Second, true)
+	if tr, ok := streamClient.Transport.(*http.Transport); !ok || tr.ResponseHeaderTimeout != 15*time.Second {
+		t.Fatalf("expected streaming seller ResponseHeaderTimeout=15s, got %+v", streamClient.Transport)
+	}
+	nonStreamClient := srvRB.routerBackend.sellerClientForAttempt(isoClient, 15*time.Second, 90*time.Second, false)
+	if tr, ok := nonStreamClient.Transport.(*http.Transport); !ok || tr.ResponseHeaderTimeout != 45*time.Second || tr.DialContext == nil || nonStreamClient.CheckRedirect == nil {
+		t.Fatalf("expected non-stream seller ResponseHeaderTimeout=45s preserving DialContext/CheckRedirect, got %+v", nonStreamClient.Transport)
+	}
+}

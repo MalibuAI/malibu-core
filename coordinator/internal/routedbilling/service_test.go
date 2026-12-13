@@ -256,7 +256,7 @@ func TestRoutedBillingServicePromoBoundAndSellerAttributionClamp(t *testing.T) {
 	}
 	recClose := doReq(t, svc, "svc-token-test", "close", closeRequest{
 		HoldID: admPromo.HoldID, PromptTokens: 500, CompletionTokens: 500,
-		SettleReason: "completed", SupplierOfferID: "off_promo", SellerEarnedCredits: 100,
+		SettleReason: "completed", SupplierOfferID: "off_promo", SellerAccountID: "acct-seller-promo", SellerEarnedCredits: 100,
 	})
 	if recClose.Code != http.StatusOK {
 		t.Fatalf("promo close: %d %s", recClose.Code, recClose.Body.String())
@@ -282,7 +282,7 @@ func TestRoutedBillingServicePromoBoundAndSellerAttributionClamp(t *testing.T) {
 	}
 	recPaidClose := doReq(t, svc, "svc-token-test", "close", closeRequest{
 		HoldID: admPaid.HoldID, PromptTokens: 1000, CompletionTokens: 1000,
-		SettleReason: "completed", SupplierOfferID: "off_paid", SellerEarnedCredits: 999_999,
+		SettleReason: "completed", SupplierOfferID: "off_paid", SellerAccountID: "acct-seller-paid", SellerEarnedCredits: 999_999,
 	})
 	if recPaidClose.Code != http.StatusOK {
 		t.Fatalf("paid close: %d %s", recPaidClose.Code, recPaidClose.Body.String())
@@ -342,7 +342,7 @@ func TestRoutedBillingServiceStripeFundedExcludesSellerPayout(t *testing.T) {
 
 	recClose := doReq(t, svc, "svc-token-test", "close", closeRequest{
 		HoldID: adm.HoldID, PromptTokens: 1000, CompletionTokens: 1000,
-		SettleReason: "completed", SupplierOfferID: "off_stripe", SellerEarnedCredits: 2500,
+		SettleReason: "completed", SupplierOfferID: "off_stripe", SellerAccountID: "acct-seller-stripe", SellerEarnedCredits: 2500,
 	})
 	if recClose.Code != http.StatusOK {
 		t.Fatalf("stripe close: %d %s", recClose.Code, recClose.Body.String())
@@ -398,7 +398,7 @@ func TestRoutedBillingServiceStripeAfterCryptoSellerSpendBlocksAffiliateLaunderi
 	_ = json.Unmarshal(rec1.Body.Bytes(), &adm1)
 	recClose1 := doReq(t, svc, "svc-token-test", "close", closeRequest{
 		HoldID: adm1.HoldID, PromptTokens: 1000, CompletionTokens: 1000,
-		SettleReason: "completed", SupplierOfferID: "off_mixed", SellerEarnedCredits: 2700,
+		SettleReason: "completed", SupplierOfferID: "off_mixed", SellerAccountID: "acct-seller-mixed", SellerEarnedCredits: 2700,
 	})
 	if recClose1.Code != http.StatusOK {
 		t.Fatalf("close #1: %d %s", recClose1.Code, recClose1.Body.String())
@@ -506,7 +506,7 @@ func TestRoutedBillingServiceNonReferredCryptoNonSellerSpendExhaustsStripeSeller
 	_ = json.Unmarshal(rec2.Body.Bytes(), &adm2)
 	recClose2 := doReq(t, svc, "svc-token-test", "close", closeRequest{
 		HoldID: adm2.HoldID, PromptTokens: 1000, CompletionTokens: 1000,
-		SettleReason: "completed", SupplierOfferID: "off_nonref", SellerEarnedCredits: 2500,
+		SettleReason: "completed", SupplierOfferID: "off_nonref", SellerAccountID: "acct-seller-nonref", SellerEarnedCredits: 2500,
 	})
 	if recClose2.Code != http.StatusOK {
 		t.Fatalf("close #2: %d %s", recClose2.Code, recClose2.Body.String())
@@ -586,7 +586,7 @@ func TestRoutedBillingServicePromoSplitPersistsHoldAndDoesNotConsumeCryptoHeadro
 	// Close with gross > promo_bound_credits so promo absorbs its share and crypto USDC pays the rest.
 	recClose := doReq(t, svc, "svc-token-test", "close", closeRequest{
 		HoldID: adm.HoldID, PromptTokens: 1_000_000, CompletionTokens: 1_000_000,
-		SettleReason: "completed", SupplierOfferID: "off_split_1", SellerEarnedCredits: 1_000_000,
+		SettleReason: "completed", SupplierOfferID: "off_split_1", SellerAccountID: "acct-seller-split-1", SellerEarnedCredits: 1_000_000,
 	})
 	if recClose.Code != http.StatusOK {
 		t.Fatalf("split close: %d %s", recClose.Code, recClose.Body.String())
@@ -611,7 +611,7 @@ func TestRoutedBillingServicePromoSplitPersistsHoldAndDoesNotConsumeCryptoHeadro
 	_ = json.Unmarshal(recAdmit2.Body.Bytes(), &adm2)
 	recClose2 := doReq(t, svc, "svc-token-test", "close", closeRequest{
 		HoldID: adm2.HoldID, PromptTokens: 500_000, CompletionTokens: 500_000,
-		SettleReason: "completed", SupplierOfferID: "off_split_2", SellerEarnedCredits: 100_000,
+		SettleReason: "completed", SupplierOfferID: "off_split_2", SellerAccountID: "acct-seller-split-2", SellerEarnedCredits: 100_000,
 	})
 	if recClose2.Code != http.StatusOK {
 		t.Fatalf("split close #2: %d %s", recClose2.Code, recClose2.Body.String())
@@ -748,5 +748,23 @@ func TestRoutedBillingServiceOldStripeThenFreshCryptoAndCrossNamespaceSelfDealin
 	_ = json.Unmarshal(recSelfClose.Body.Bytes(), &clsSelf)
 	if clsSelf.SellerEarnedCredits != 0 {
 		t.Fatalf("expected cross-namespace wallet self-dealing seller payout=0, got %d", clsSelf.SellerEarnedCredits)
+	}
+
+	// H4 fail-closed: omitting both seller_account_id and seller_payout_address must also yield 0 seller payout.
+	recAnon := doReq(t, svc, "svc-token-test", "admit", admitRequest{
+		AccountID: "acct-old-stripe", RequestID: "req-anon-seller", Model: "qwen/qwen-4-35b-a3b-uncensored",
+		Funding: "prepaid", MaxPromptTokensBound: 1_000_000, MaxOutputTokensBound: 1_000_000,
+	})
+	var admAnon admitResponse
+	_ = json.Unmarshal(recAnon.Body.Bytes(), &admAnon)
+	recAnonClose := doReq(t, svc, "svc-token-test", "close", closeRequest{
+		HoldID: admAnon.HoldID, PromptTokens: 1_000_000, CompletionTokens: 1_000_000,
+		SettleReason: "completed", SupplierOfferID: "off_missing_identity",
+		SellerEarnedCredits: 2_500,
+	})
+	var clsAnon closeResponse
+	_ = json.Unmarshal(recAnonClose.Body.Bytes(), &clsAnon)
+	if clsAnon.SellerEarnedCredits != 0 {
+		t.Fatalf("expected 0 seller payout when both seller_account_id and seller_payout_address are omitted, got %d", clsAnon.SellerEarnedCredits)
 	}
 }

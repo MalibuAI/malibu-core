@@ -427,7 +427,7 @@ func TestNonReferredFleetSpendExhaustsStripeSellerHeadroom(t *testing.T) {
 	}
 	cls, err := store.CloseRoutedHold(ctx, RoutedCloseInput{
 		HoldID: hold.HoldID, PromptTokens: 1000, CompletionTokens: 1000, SettleReason: "completed",
-		SupplierOfferID: "off_nr_fleet", SellerEarnedCredits: 2_500, Now: now.Add(4 * time.Minute),
+		SupplierOfferID: "off_nr_fleet", SellerAccountID: "acct-seller-nr-fleet", SellerEarnedCredits: 2_500, Now: now.Add(4 * time.Minute),
 	})
 	if err != nil {
 		t.Fatalf("CloseRoutedHold: %v", err)

@@ -898,12 +898,17 @@ INSERT INTO routed_billing_charges (
 			}
 		}
 		if supplierOfferID != "" && sellerEarnedCredits > 0 {
-			selfDealing, sdErr := isSelfDealingSupplierTx(ctx, conn, hold.AccountID, sellerAccountID, sellerPayoutAddr)
-			if sdErr != nil {
-				return sdErr
-			}
-			if selfDealing {
+			if sellerAccountID == "" && sellerPayoutAddr == "" {
+				// Fail closed: require non-empty seller identity so H4 self-dealing cannot be bypassed.
 				sellerEarnedCredits = 0
+			} else {
+				selfDealing, sdErr := isSelfDealingSupplierTx(ctx, conn, hold.AccountID, sellerAccountID, sellerPayoutAddr)
+				if sdErr != nil {
+					return sdErr
+				}
+				if selfDealing {
+					sellerEarnedCredits = 0
+				}
 			}
 		}
 		// Authoritative Coordinator settlement boundary: the caller supplies only its

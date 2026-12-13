@@ -351,7 +351,13 @@ in `deposit_rails` and a `stripe_card` descriptor (`enabled`, `currency`,
     `BEGIN IMMEDIATE` transaction.
   - **Chargeback & affiliate safety (v1):** Stripe deposits do not grant crypto
     referral bonuses and are excluded from withdrawable crypto affiliate
-    commissions and Partner-tier qualification. `charge.refunded` and
+    commissions and Partner-tier qualification. Symmetric crypto-eligibility
+    conservation (`remainingCryptoEligibleTx`) caps commissionable spend (and
+    routed supplier payouts) at `cryptoPaid - max(priorNonPromoPrepaidSpend,
+    alreadyCommissioned + alreadySupplierEligible)` where `priorNonPromoPrepaidSpend`
+    sums non-promo spend across fleet (`prepaid_balances.spent_credits`), routed,
+    and media (`gross_credits - promo_credits`) plus active non-promo holds.
+    `charge.refunded` and
     `charge.dispute.created` deduct at most `RawUSDCAvailable()` from
     `paid_credits` so `BalanceConservation` (`spent + held <= paid_credits`) is
     never violated; any shortfall is recorded in `clawback_owed_credits` (offset
@@ -383,6 +389,7 @@ one wallet top-up followed by one paid request through the Malibu gateway.
 
 ## 5. Changelog
 
+- 0.7.1 - Clarify symmetric SPEC-052-R008 crypto-eligibility conservation (`remainingCryptoEligibleTx`) counting prior non-promo prepaid spend across fleet, routed, media, supplier payouts, and affiliate commissions.
 - 0.7.0 - Extend SPEC-052-R006 with per-key `allowed_models` allowlists (`403 model_not_allowed_for_key`), rolling UTC `budget_interval` (`none`|`daily`|`weekly`|`monthly`) atomic rollover, SSRF-safe HMAC-signed `spend_alert_webhook_url` + `spend_alert_thresholds_pct` with once-per-period deduplication, and extended `current_key_locked` enforcement across all new fields.
 - 0.6.0 - Add SPEC-052-R008 opt-in Stripe card top-up (`POST /v1/balance/stripe/checkout`), signed webhooks (`POST /v1/webhooks/stripe`), conservation-safe refund/dispute freeze + clawback offset, v1 affiliate exclusion, and auto-recharge (`GET`/`PATCH /v1/balance/auto-recharge`).
 - 0.5.0 - Add SPEC-052-R007 low-balance alerts: `GET`/`PUT /v1/balance/alerts`, `POST /v1/balance/alerts/test`, signed `balance.low` webhooks once per crossing with cooldown and retries, and SSRF-safe delivery.

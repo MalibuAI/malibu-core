@@ -138,6 +138,9 @@ func TestCuratedProvidersAndSSRFGuard(t *testing.T) {
 	if _, _, err := ResolveProviderBaseURL("unknown_provider", "", ""); !errors.Is(err, ErrProviderNotSupported) {
 		t.Fatalf("expected ErrProviderNotSupported, got %v", err)
 	}
+	if _, _, err := ResolveProviderBaseURL("anthropic", "", ""); !errors.Is(err, ErrProviderProtocol) {
+		t.Fatalf("expected non-routable anthropic rejected with ErrProviderProtocol, got %v", err)
+	}
 
 	// ValidateAllowlistedURL directly enforces region/project/path rules even outside ResolveProviderBaseURL.
 	bedrockSpec := byID["aws_bedrock_mantle"]
@@ -204,6 +207,10 @@ func TestProberLiveCheckAndRedirectBlock(t *testing.T) {
 	}
 	if res := prober.ProbeModel(context.Background(), spec, srv.URL, model, "sk-redirect"); res.OK || res.ErrorCode != "provider_probe_failed" {
 		t.Fatalf("expected redirect blocked, got %+v", res)
+	}
+	anthropicSpec, _ := LookupProvider("anthropic")
+	if res := prober.ProbeModel(context.Background(), anthropicSpec, srv.URL, ProviderModel{ModelID: "anthropic/claude-opus-4", UpstreamModelID: "claude-opus-4"}, "sk-ant-123456"); res.OK || res.ErrorCode != "provider_protocol_unsupported" {
+		t.Fatalf("expected non-routable anthropic probe rejected with provider_protocol_unsupported, got %+v", res)
 	}
 
 	// probeModelMatches rejects weaker variants while accepting strict dated snapshots.

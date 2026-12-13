@@ -373,6 +373,9 @@ func ResolveProviderBaseURL(providerID, region, project string) (ProviderSpec, s
 	if !ok {
 		return ProviderSpec{}, "", fmt.Errorf("%w: %q", ErrProviderNotSupported, providerID)
 	}
+	if !spec.LiveRoutingSupported {
+		return ProviderSpec{}, "", fmt.Errorf("%w: %q", ErrProviderProtocol, spec.ID)
+	}
 	baseURL := spec.BaseURL
 	switch spec.ID {
 	case "aws_bedrock_mantle":

@@ -73,6 +73,17 @@ func (p *Prober) ProbeModel(ctx context.Context, spec ProviderSpec, baseURL stri
 		res.ErrorMessage = err.Error()
 		return res
 	}
+	canonical, ok := LookupProvider(spec.ID)
+	if !ok || !canonical.LiveRoutingSupported {
+		if !ok {
+			res.ErrorCode = "vendor_not_supported"
+			res.ErrorMessage = "That provider isn't on the allowlist."
+		} else {
+			res.ErrorCode = "provider_protocol_unsupported"
+			res.ErrorMessage = "This provider protocol is not supported for live routing yet."
+		}
+		return res
+	}
 	if !p.allowTestOverride {
 		if err := ValidateAllowlistedURL(spec, baseURL); err != nil {
 			res.ErrorCode = "vendor_not_supported"

@@ -629,6 +629,7 @@ export async function verifyMalibuProof(
 
   if (keysBytes && bundleRaw) {
     const policy: AttestationPolicy = {
+      ...(options.requireImagePins ? MALIBU_TEE_IMAGE_PINS : {}),
       ...(options.attestationPolicy ?? {}),
       nowMs: options.attestationPolicy?.nowMs ?? nowMs,
     };
@@ -685,7 +686,11 @@ export async function verifyMalibuProof(
       : "";
 
   const imagePinsMatched = matchesMalibuImagePins(attResult?.measurements ?? null);
-  if (options.requireImagePins && !imagePinsMatched) {
+  if (
+    options.requireImagePins &&
+    !imagePinsMatched &&
+    !reasons.some((r) => r.includes("does not match DCAP-verified TDX quote measurement"))
+  ) {
     reasons.push("quote MRTD/RTMR0-2 measurements do not match MALIBU_TEE_IMAGE_PINS");
   }
 
@@ -767,15 +772,18 @@ export function renderProofCard(
     if (visible <= innerWidth) {
       return `│ ${content}${" ".repeat(innerWidth - visible)} │`;
     }
+    // Strip all SGR sequences before slicing and append reset (empty in plain mode).
     const plain = stripAnsi(content).slice(0, innerWidth - 1) + "…";
-    return `│ ${plain} │`;
+    return `│ ${plain}${c.reset} │`;
   };
   const hr = (left: string, fill: string, right: string): string =>
     `${left}${fill.repeat(innerWidth + 2)}${right}`;
 
-  const badge = report.valid
-    ? `${c.bold}${c.green}VERIFIED${c.reset}`
-    : `${c.bold}${c.red}FAILED${c.reset}`;
+  const badge = !report.valid
+    ? `${c.bold}${c.red}FAILED${c.reset}`
+    : report.codeIdentityPinned
+      ? `${c.bold}${c.green}VERIFIED${c.reset}`
+      : `${c.bold}${c.green}HW VERIFIED${c.reset}`;
   const header = `${c.bold}${c.cyan}MALIBU AI${c.reset} · Live Intel TDX Cryptographic Proof  [${badge}]`;
 
   let dcapLine: string;
@@ -805,6 +813,10 @@ export function renderProofCard(
     ? `${shortHex(report.eventLog.composeHash, 20, 12)} (${report.eventLog.composeHashDigestVerified ? `${c.green}SHA-384 OK${c.reset}` : `${c.red}BAD DIGEST${c.reset}`})`
     : "(missing)";
 
+  const identityLine = report.codeIdentityPinned
+    ? `${c.green}code ID PINNED${c.reset} (MRTD + RTMR0-3 matched)`
+    : `${c.yellow}hardware-only${c.reset} ${c.dim}(pin with --require-image-pins --expected-rtmr3)${c.reset}`;
+
   const rows: string[] = [
     hr("┌", "─", "┐"),
     padLine(header),
@@ -812,6 +824,7 @@ export function renderProofCard(
     padLine(`Endpoint    : ${sanitizeTerminalText(report.origin)}  ${c.dim}(${report.verifiedAt.slice(0, 19)}Z)${c.reset}`),
     padLine(`Hardware    : ${dcapLine}`),
     padLine(`Event Log   : ${replayTag} · ${imgTag}`),
+    padLine(`Identity    : ${identityLine}`),
     padLine(`EHBP Key    : ${sanitizeTerminalText(report.keyId) || "(none)"}  ${c.dim}(ohttp=${report.ohttpKeyId ?? "?"} · sha256 ${shortHex(report.ohttpKeysSha256, 10, 6)})${c.reset}`),
     padLine(`MRTD        : ${shortHex(report.measurements?.mrtd ?? "", 24, 12)}`),
     padLine(`RTMR3       : ${shortHex(report.measurements?.rtmr3 ?? "", 24, 12)}`),

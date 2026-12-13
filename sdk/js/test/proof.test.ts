@@ -328,9 +328,25 @@ describe("verifyMalibuProof", () => {
     });
     assert.equal(matched.valid, true, matched.reasons.join("; "));
     assert.equal(matched.imagePinsMatched, true);
+    assert.equal(matched.codeIdentityPinned, false);
+
+    // Combining requireImagePins with expectedRtmr3 pins all 5 registers (full code identity)
+    const fullPinned = await verifyMalibuProof({
+      fetch: makeMockFetch(),
+      requireImagePins: true,
+      attestationPolicy: { expectedRtmr3: matched.measurements!.rtmr3 },
+      nowMs: FIXTURE_NOW_MS,
+    });
+    assert.equal(fullPinned.valid, true, fullPinned.reasons.join("; "));
+    assert.equal(fullPinned.codeIdentityPinned, true);
+    const fullPinnedCard = renderProofCard(fullPinned, { color: false });
+    assert.ok(fullPinnedCard.includes("[VERIFIED]"));
+    assert.ok(fullPinnedCard.includes("code ID PINNED"));
 
     const unpinnedCard = renderProofCard({ ...matched, imagePinsMatched: false }, { color: false });
+    assert.ok(unpinnedCard.includes("[HW VERIFIED]"));
     assert.ok(unpinnedCard.includes("image UNPINNED (not enforced)"));
+    assert.ok(unpinnedCard.includes("Identity    : hardware-only"));
 
     const failedPinCard = renderProofCard(
       {
@@ -406,11 +422,12 @@ describe("renderProofCard", () => {
 
     const plainCard = renderProofCard(base, { color: false });
     const lines = plainCard.split("\n");
-    assert.ok(lines.length >= 13 && lines.length <= 20, `unexpected line count: ${lines.length}`);
+    assert.ok(lines.length >= 14 && lines.length <= 21, `unexpected line count: ${lines.length}`);
     for (const line of lines) {
       assert.equal(line.length, 80, `line width mismatch (${line.length}): ${line}`);
     }
-    assert.ok(plainCard.includes("[VERIFIED]"));
+    assert.ok(plainCard.includes("[HW VERIFIED]"));
+    assert.ok(plainCard.includes("Identity    : hardware-only"));
     assert.ok(plainCard.includes("4/4 RTMR replay OK"));
 
     const colorCard = renderProofCard(base, { color: true });
@@ -480,7 +497,7 @@ describe("runMalibuCli", () => {
 
     const okCard = await run(["verify"]);
     assert.equal(okCard.code, 0);
-    assert.ok(okCard.stdout.includes("[VERIFIED]"));
+    assert.ok(okCard.stdout.includes("[HW VERIFIED]"));
 
     const okJson = await run(["verify", "--json"]);
     assert.equal(okJson.code, 0);
@@ -492,9 +509,15 @@ describe("runMalibuCli", () => {
     assert.equal(badPin.code, 1);
     assert.ok(badPin.stdout.includes("[FAILED]"));
 
-    const reqImgPins = await run(["verify", "--require-image-pins"]);
+    const reqImgPins = await run([
+      "verify",
+      "--require-image-pins",
+      "--expected-rtmr3",
+      parsed.measurements!.rtmr3,
+    ]);
     assert.equal(reqImgPins.code, 0);
     assert.ok(reqImgPins.stdout.includes("[VERIFIED]"));
+    assert.ok(reqImgPins.stdout.includes("code ID PINNED"));
 
     // NO_COLOR="" (present but empty) must still disable ANSI escape sequences on a TTY
     const ttyWithEmptyNoColor = await run(["verify"], { isTTY: true, env: { NO_COLOR: "" } });

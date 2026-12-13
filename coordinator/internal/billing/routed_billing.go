@@ -274,10 +274,11 @@ CREATE TABLE IF NOT EXISTS routed_charge_suppliers (
 	usdc_charge_credits INTEGER NOT NULL DEFAULT 0 CHECK(usdc_charge_credits >= 0),
 	eligible_usdc_credits INTEGER NOT NULL DEFAULT 0 CHECK(eligible_usdc_credits >= 0),
 	created_at TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_routed_charge_suppliers_offer ON routed_charge_suppliers(supplier_offer_id, created_at DESC);
-`); err != nil {
+)`); err != nil {
 		return fmt.Errorf("routed billing: ensure routed_charge_suppliers: %w", err)
+	}
+	if _, err := s.db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_routed_charge_suppliers_offer ON routed_charge_suppliers(supplier_offer_id, created_at DESC)`); err != nil {
+		return fmt.Errorf("routed billing: ensure idx_routed_charge_suppliers_offer: %w", err)
 	}
 	return nil
 }
@@ -1212,7 +1213,10 @@ func unspentCryptoHeadroomTx(ctx context.Context, conn *sql.Conn, accountID stri
 // payouts and affiliate commissions: when an account has any Stripe card deposit,
 // only irreversible non-Stripe (crypto) deposits minus prior non-promo prepaid spend
 // across fleet, routed, media, supplier payouts, and commissions remain eligible.
-// Both CloseRoutedHold and SettlePrepaidHold persist the current charge row before
+// prepaidBalance.SpentCredits strictly excludes promo credits (subtracting
+// promo_credit_charges.promo_credits for routed/media charges while chargePrepaidHold
+// only increments prepaid_balances.spent_credits by non-promo usdcCharge).
+// Both CloseRoutedHold and chargePrepaidHold persist the current charge row before
 // calling this helper, so bal.SpentCredits already includes currentUSDCSpend.
 func remainingCryptoEligibleTx(ctx context.Context, conn *sql.Conn, accountID string, currentUSDCSpend int64) (int64, error) {
 	if currentUSDCSpend <= 0 {

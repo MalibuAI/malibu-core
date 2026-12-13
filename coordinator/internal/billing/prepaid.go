@@ -676,6 +676,9 @@ INSERT INTO prepaid_balances (account_id, paid_credits, spent_credits) VALUES (?
 ON CONFLICT(account_id) DO UPDATE SET spent_credits = spent_credits + excluded.spent_credits`, accountID, usdcCharge); err != nil {
 				return fmt.Errorf("prepaid: charge balance: %w", err)
 			}
+			// prepaid_balances.spent_credits is updated with non-promo usdcCharge above
+			// before calling accrueAffiliateCommissionTx so remainingCryptoEligibleTx
+			// sees bal.SpentCredits already including paidBackedUSDC.
 			if paidBackedUSDC > 0 {
 				if err := s.accrueAffiliateCommissionTx(ctx, conn, accountID, "fleet", "fleet:"+accountID+":"+requestID, model, model, paidBackedUSDC, credits, providerCredits, now); err != nil {
 					return err

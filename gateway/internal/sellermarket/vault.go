@@ -14,6 +14,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"testing"
 )
 
 const (
@@ -92,14 +93,19 @@ func NewVaultFromEnvName(envName string) (*Vault, error) {
 	return NewVault(kek)
 }
 
-// NewEphemeralPrototypeVault generates a random in-memory 32-byte KEK for local
-// prototype runs when MALIBU_SELLER_VAULT_KEK is not set.
-func NewEphemeralPrototypeVault() (*Vault, error) {
+// NewTestVault generates an in-memory 32-byte KEK exclusively for unit tests.
+// Production callers MUST use NewVaultFromEnvName / NewVault so a missing KEK fails closed.
+func NewTestVault(t testing.TB) *Vault {
+	t.Helper()
 	kek := make([]byte, 32)
 	if _, err := io.ReadFull(rand.Reader, kek); err != nil {
-		return nil, fmt.Errorf("generate prototype KEK: %w", err)
+		t.Fatalf("generate test KEK: %v", err)
 	}
-	return NewVault(kek)
+	v, err := NewVault(kek)
+	if err != nil {
+		t.Fatalf("NewVault: %v", err)
+	}
+	return v
 }
 
 func decodeKEK(raw string) ([]byte, error) {
@@ -255,7 +261,7 @@ func (v *Vault) Decrypt(envelopeJSON string, aad string) (string, error) {
 // trimmed API key for global uniqueness enforcement on (key_fingerprint, base_url, model).
 func (v *Vault) KeyFingerprint(plaintextKey string) string {
 	if v == nil || len(v.fingerprintKey) == 0 {
-		return ""
+		panic("sellermarket: KeyFingerprint called on uninitialized Vault")
 	}
 	mac := hmac.New(sha256.New, v.fingerprintKey)
 	_, _ = mac.Write([]byte(strings.TrimSpace(plaintextKey)))

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+	"testing"
 	"time"
 )
 
@@ -49,8 +50,9 @@ func NewProber(client *http.Client) (*Prober, error) {
 	return &Prober{client: client}, nil
 }
 
-// NewTestProber creates a Prober permitting httptest.Server URLs in unit tests.
-func NewTestProber(client *http.Client) *Prober {
+// NewTestProber creates a Prober permitting httptest.Server URLs in unit tests only.
+func NewTestProber(t testing.TB, client *http.Client) *Prober {
+	t.Helper()
 	return &Prober{client: client, allowTestOverride: true}
 }
 

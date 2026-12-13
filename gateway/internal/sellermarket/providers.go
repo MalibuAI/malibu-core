@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"testing"
 	"time"
 )
 
@@ -65,7 +66,7 @@ type ProviderSpec struct {
 var (
 	awsRegionRe        = regexp.MustCompile(`^[a-z]{2}-[a-z]+-[0-9]+$`)
 	gcpRegionRe        = regexp.MustCompile(`^[a-z]+-[a-z]+[0-9]+$`)
-	gcpProjectRe       = regexp.MustCompile(`^[a-z][a-z0-9-]{4,29}$`)
+	gcpProjectRe       = regexp.MustCompile(`^[a-z][a-z0-9-]{4,28}[a-z0-9]$`)
 	bedrockHostRe      = regexp.MustCompile(`^bedrock-mantle\.[a-z]{2}-[a-z]+-[0-9]+\.api\.aws$`)
 	vertexHostRe       = regexp.MustCompile(`^[a-z]+-[a-z]+[0-9]+-aiplatform\.googleapis\.com$`)
 	cgnatPrefix        = netip.MustParsePrefix("100.64.0.0/10")
@@ -76,8 +77,9 @@ var (
 	ipv6NAT64WellKnown = netip.MustParsePrefix("64:ff9b::/96")
 )
 
-// CuratedProviders returns the static curated allowlist of direct labs and
-// surplus-quota / cloud-credit sources from SPEC-api-key-quota-marketplace.md.
+// CuratedProviders returns the curated allowlist of direct labs and surplus-quota
+// endpoints without duplicating model IDs/display names (which are owned by catalog/models/**
+// per ADR-002 and populated dynamically via BuildCatalogProviders).
 func CuratedProviders() []ProviderSpec {
 	return []ProviderSpec{
 		// Direct labs
@@ -89,11 +91,6 @@ func CuratedProviders() []ProviderSpec {
 			RouteKind:            RouteKindAnthropic,
 			LiveRoutingSupported: false, // Direct /v1/messages upstream adapter not yet wired; use Bedrock Mantle, Vertex, or OpenRouter.
 			KeyPrefixHint:        "sk-ant-",
-			SupportedModels: []ProviderModel{
-				{ModelID: "anthropic/claude-opus-4.6", UpstreamModelID: "claude-opus-4-6", DisplayName: "Claude Opus 4.6"},
-				{ModelID: "anthropic/claude-sonnet-4.6", UpstreamModelID: "claude-sonnet-4-6", DisplayName: "Claude Sonnet 4.6"},
-				{ModelID: "anthropic/claude-haiku-4.5", UpstreamModelID: "claude-haiku-4-5", DisplayName: "Claude Haiku 4.5"},
-			},
 		},
 		{
 			ID:                   "openai",
@@ -103,11 +100,6 @@ func CuratedProviders() []ProviderSpec {
 			RouteKind:            RouteKindOpenAI,
 			LiveRoutingSupported: true,
 			KeyPrefixHint:        "sk-",
-			SupportedModels: []ProviderModel{
-				{ModelID: "openai/gpt-5.4", UpstreamModelID: "gpt-5.4", DisplayName: "GPT-5.4"},
-				{ModelID: "openai/gpt-5.4-mini", UpstreamModelID: "gpt-5.4-mini", DisplayName: "GPT-5.4 Mini"},
-				{ModelID: "openai/o4-mini", UpstreamModelID: "o4-mini", DisplayName: "o4-mini"},
-			},
 		},
 		{
 			ID:                   "google_ai_studio",
@@ -117,10 +109,6 @@ func CuratedProviders() []ProviderSpec {
 			RouteKind:            RouteKindOpenAI,
 			LiveRoutingSupported: true,
 			KeyPrefixHint:        "AIza",
-			SupportedModels: []ProviderModel{
-				{ModelID: "google/gemini-2.5-pro", UpstreamModelID: "gemini-2.5-pro", DisplayName: "Gemini 2.5 Pro"},
-				{ModelID: "google/gemini-2.5-flash", UpstreamModelID: "gemini-2.5-flash", DisplayName: "Gemini 2.5 Flash"},
-			},
 		},
 		{
 			ID:                   "moonshot",
@@ -130,9 +118,6 @@ func CuratedProviders() []ProviderSpec {
 			RouteKind:            RouteKindOpenAI,
 			LiveRoutingSupported: true,
 			KeyPrefixHint:        "sk-",
-			SupportedModels: []ProviderModel{
-				{ModelID: "moonshotai/kimi-k2.5", UpstreamModelID: "kimi-k2.5", DisplayName: "Kimi K2.5"},
-			},
 		},
 		{
 			ID:                   "zai",
@@ -141,11 +126,6 @@ func CuratedProviders() []ProviderSpec {
 			BaseURL:              "https://api.z.ai/api/paas/v4",
 			RouteKind:            RouteKindOpenAI,
 			LiveRoutingSupported: true,
-			KeyPrefixHint:        "",
-			SupportedModels: []ProviderModel{
-				{ModelID: "z-ai/glm-5", UpstreamModelID: "glm-5", DisplayName: "GLM-5"},
-				{ModelID: "z-ai/glm-4.7", UpstreamModelID: "glm-4.7", DisplayName: "GLM-4.7"},
-			},
 		},
 
 		// Surplus quota & cloud-credit sources
@@ -158,12 +138,7 @@ func CuratedProviders() []ProviderSpec {
 			LiveRoutingSupported: true,
 			RequiresRegion:       true,
 			AllowedRegions:       []string{"us-east-1", "us-west-2", "eu-west-1", "eu-central-1", "ap-northeast-1"},
-			SupportedModels: []ProviderModel{
-				{ModelID: "anthropic/claude-opus-4.6", UpstreamModelID: "anthropic.claude-opus-4-6-v1", DisplayName: "Claude Opus 4.6 (Bedrock)"},
-				{ModelID: "anthropic/claude-sonnet-4.6", UpstreamModelID: "anthropic.claude-sonnet-4-6-v1", DisplayName: "Claude Sonnet 4.6 (Bedrock)"},
-				{ModelID: "deepseek/deepseek-v3.2", UpstreamModelID: "deepseek.v3-v1", DisplayName: "DeepSeek V3.2 (Bedrock)"},
-			},
-			hostPattern: bedrockHostRe,
+			hostPattern:          bedrockHostRe,
 		},
 		{
 			ID:                   "gcp_vertex",
@@ -175,12 +150,7 @@ func CuratedProviders() []ProviderSpec {
 			RequiresRegion:       true,
 			RequiresProject:      true,
 			AllowedRegions:       []string{"us-central1", "us-east4", "europe-west4", "asia-northeast1"},
-			SupportedModels: []ProviderModel{
-				{ModelID: "google/gemini-2.5-pro", UpstreamModelID: "google/gemini-2.5-pro", DisplayName: "Gemini 2.5 Pro (Vertex)"},
-				{ModelID: "google/gemini-2.5-flash", UpstreamModelID: "google/gemini-2.5-flash", DisplayName: "Gemini 2.5 Flash (Vertex)"},
-				{ModelID: "anthropic/claude-sonnet-4.6", UpstreamModelID: "anthropic/claude-sonnet-4-6", DisplayName: "Claude Sonnet 4.6 (Vertex)"},
-			},
-			hostPattern: vertexHostRe,
+			hostPattern:          vertexHostRe,
 		},
 		{
 			ID:                   "zai_coding_plan",
@@ -189,10 +159,6 @@ func CuratedProviders() []ProviderSpec {
 			BaseURL:              "https://api.z.ai/api/coding/paas/v4",
 			RouteKind:            RouteKindOpenAI,
 			LiveRoutingSupported: true,
-			SupportedModels: []ProviderModel{
-				{ModelID: "z-ai/glm-5", UpstreamModelID: "glm-5", DisplayName: "GLM-5 (Coding Plan)"},
-				{ModelID: "z-ai/glm-4.7", UpstreamModelID: "glm-4.7", DisplayName: "GLM-4.7 (Coding Plan)"},
-			},
 		},
 		{
 			ID:                   "venice",
@@ -201,10 +167,6 @@ func CuratedProviders() []ProviderSpec {
 			BaseURL:              "https://api.venice.ai/api/v1",
 			RouteKind:            RouteKindOpenAI,
 			LiveRoutingSupported: true,
-			SupportedModels: []ProviderModel{
-				{ModelID: "deepseek/deepseek-v3.2", UpstreamModelID: "deepseek-v3.2", DisplayName: "DeepSeek V3.2"},
-				{ModelID: "qwen/qwen3-235b-a22b", UpstreamModelID: "qwen3-235b", DisplayName: "Qwen3 235B"},
-			},
 		},
 		{
 			ID:                   "openrouter",
@@ -214,11 +176,6 @@ func CuratedProviders() []ProviderSpec {
 			RouteKind:            RouteKindOpenAI,
 			LiveRoutingSupported: true,
 			KeyPrefixHint:        "sk-or-",
-			SupportedModels: []ProviderModel{
-				{ModelID: "anthropic/claude-sonnet-4.6", UpstreamModelID: "anthropic/claude-sonnet-4.6", DisplayName: "Claude Sonnet 4.6"},
-				{ModelID: "openai/gpt-5.4", UpstreamModelID: "openai/gpt-5.4", DisplayName: "GPT-5.4"},
-				{ModelID: "deepseek/deepseek-v3.2", UpstreamModelID: "deepseek/deepseek-v3.2", DisplayName: "DeepSeek V3.2"},
-			},
 		},
 		{
 			ID:                   "together",
@@ -227,10 +184,6 @@ func CuratedProviders() []ProviderSpec {
 			BaseURL:              "https://api.together.xyz/v1",
 			RouteKind:            RouteKindOpenAI,
 			LiveRoutingSupported: true,
-			SupportedModels: []ProviderModel{
-				{ModelID: "deepseek/deepseek-v3.2", UpstreamModelID: "deepseek-ai/DeepSeek-V3.2", DisplayName: "DeepSeek V3.2"},
-				{ModelID: "qwen/qwen3-235b-a22b", UpstreamModelID: "Qwen/Qwen3-235B-A22B-Instruct", DisplayName: "Qwen3 235B"},
-			},
 		},
 		{
 			ID:                   "fireworks",
@@ -239,10 +192,6 @@ func CuratedProviders() []ProviderSpec {
 			BaseURL:              "https://api.fireworks.ai/inference/v1",
 			RouteKind:            RouteKindOpenAI,
 			LiveRoutingSupported: true,
-			SupportedModels: []ProviderModel{
-				{ModelID: "deepseek/deepseek-v3.2", UpstreamModelID: "accounts/fireworks/models/deepseek-v3p2", DisplayName: "DeepSeek V3.2"},
-				{ModelID: "moonshotai/kimi-k2.5", UpstreamModelID: "accounts/fireworks/models/kimi-k2p5", DisplayName: "Kimi K2.5"},
-			},
 		},
 		{
 			ID:                   "deepseek",
@@ -252,10 +201,6 @@ func CuratedProviders() []ProviderSpec {
 			RouteKind:            RouteKindOpenAI,
 			LiveRoutingSupported: true,
 			KeyPrefixHint:        "sk-",
-			SupportedModels: []ProviderModel{
-				{ModelID: "deepseek/deepseek-v3.2", UpstreamModelID: "deepseek-chat", DisplayName: "DeepSeek V3.2"},
-				{ModelID: "deepseek/deepseek-r1", UpstreamModelID: "deepseek-reasoner", DisplayName: "DeepSeek R1"},
-			},
 		},
 	}
 }
@@ -533,7 +478,6 @@ type TransportOptions struct {
 	Timeout               time.Duration
 	ResponseHeaderTimeout time.Duration
 	DisableTotalTimeout   bool
-	AllowTestLoopback     bool // For unit tests with httptest.Server only.
 }
 
 // ResolvePublicDialIPs resolves addr's host and rejects the destination if any
@@ -571,6 +515,21 @@ func ResolvePublicDialIPs(ctx context.Context, addr string) ([]netip.Addr, strin
 //   - redirects disabled (http.ErrUseLastResponse)
 //   - dial-time SSRF guard blocking private/loopback/metadata IPs (when no external proxy is set)
 func NewIsolatedSellerHTTPClient(opts TransportOptions) (*http.Client, error) {
+	return newIsolatedSellerHTTPClient(opts, false)
+}
+
+// NewTestHTTPClient builds a seller HTTP client permitting loopback httptest.Server
+// targets exclusively in unit tests.
+func NewTestHTTPClient(t testing.TB, timeout time.Duration) *http.Client {
+	t.Helper()
+	c, err := newIsolatedSellerHTTPClient(TransportOptions{Timeout: timeout}, true)
+	if err != nil {
+		t.Fatalf("NewTestHTTPClient: %v", err)
+	}
+	return c
+}
+
+func newIsolatedSellerHTTPClient(opts TransportOptions, allowTestLoopback bool) (*http.Client, error) {
 	headerTimeout := opts.ResponseHeaderTimeout
 	if headerTimeout <= 0 {
 		if opts.Timeout > 0 {
@@ -620,7 +579,7 @@ func NewIsolatedSellerHTTPClient(opts TransportOptions) (*http.Client, error) {
 		TLSHandshakeTimeout:   5 * time.Second,
 		ResponseHeaderTimeout: headerTimeout,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			if opts.AllowTestLoopback || proxyURL != nil {
+			if allowTestLoopback || proxyURL != nil {
 				return dialer.DialContext(ctx, network, addr)
 			}
 			ips, port, err := ResolvePublicDialIPs(ctx, addr)

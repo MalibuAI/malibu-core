@@ -13,11 +13,7 @@ import (
 
 func testVault(t *testing.T) *Vault {
 	t.Helper()
-	v, err := NewEphemeralPrototypeVault()
-	if err != nil {
-		t.Fatalf("NewEphemeralPrototypeVault: %v", err)
-	}
-	return v
+	return NewTestVault(t)
 }
 
 func TestVaultEnvelopeEncryptionAndCanaryRedaction(t *testing.T) {
@@ -55,6 +51,21 @@ func TestVaultEnvelopeEncryptionAndCanaryRedaction(t *testing.T) {
 	if strings.Contains(redacted, canary) || strings.Contains(redacted, "sk-canary") {
 		t.Fatalf("RedactKey failed to scrub canary: %s", redacted)
 	}
+
+	// Uninitialized vault KeyFingerprint must panic instead of returning "".
+	didPanic := false
+	func() {
+		defer func() {
+			if recover() != nil {
+				didPanic = true
+			}
+		}()
+		var nilVault *Vault
+		_ = nilVault.KeyFingerprint("sk-test")
+	}()
+	if !didPanic {
+		t.Fatal("expected nil Vault.KeyFingerprint to panic loudly")
+	}
 }
 
 func TestCuratedProvidersAndSSRFGuard(t *testing.T) {
@@ -69,12 +80,17 @@ func TestCuratedProvidersAndSSRFGuard(t *testing.T) {
 		byID[p.ID] = p
 	}
 	for _, id := range required {
-		if _, ok := byID[id]; !ok {
+		p, ok := byID[id]
+		if !ok {
 			t.Errorf("missing required curated provider %q", id)
+			continue
+		}
+		if len(p.SupportedModels) != 0 {
+			t.Errorf("provider %q must not duplicate hardcoded catalog models (ADR-002), got %d", id, len(p.SupportedModels))
 		}
 	}
 
-	// AWS Bedrock Mantle region resolution + unlisted region rejection.
+	// AWS Bedrock Mantle & GCP Vertex region/project validation.
 	spec, u, err := ResolveProviderBaseURL("aws_bedrock_mantle", "us-west-2", "")
 	if err != nil || u != "https://bedrock-mantle.us-west-2.api.aws/v1" || spec.ID != "aws_bedrock_mantle" {
 		t.Fatalf("ResolveProviderBaseURL(bedrock): url=%q err=%v", u, err)
@@ -84,6 +100,14 @@ func TestCuratedProvidersAndSSRFGuard(t *testing.T) {
 	}
 	if _, _, err := ResolveProviderBaseURL("gcp_vertex", "me-central1", "my-project-123"); !errors.Is(err, ErrInvalidBaseURL) {
 		t.Fatalf("expected unlisted gcp region rejected, got %v", err)
+	}
+	for _, badProject := range []string{"abcde", "my-project-", "123-project", "bad_proj"} {
+		if _, _, err := ResolveProviderBaseURL("gcp_vertex", "us-central1", badProject); !errors.Is(err, ErrInvalidBaseURL) {
+			t.Fatalf("expected invalid gcp project %q rejected, got %v", badProject, err)
+		}
+	}
+	if _, gotURL, err := ResolveProviderBaseURL("gcp_vertex", "us-central1", "my-proj-1"); err != nil || !strings.Contains(gotURL, "/projects/my-proj-1/") {
+		t.Fatalf("expected valid 9-char gcp project accepted, got url=%q err=%v", gotURL, err)
 	}
 
 	// SSRF blocked cases.
@@ -129,11 +153,8 @@ func TestProberLiveCheckAndRedirectBlock(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client, err := NewIsolatedSellerHTTPClient(TransportOptions{Timeout: 5 * time.Second, AllowTestLoopback: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	prober := NewTestProber(client)
+	client := NewTestHTTPClient(t, 5*time.Second)
+	prober := NewTestProber(t, client)
 	spec, _ := LookupProvider("openai")
 	model := ProviderModel{ModelID: "openai/gpt-5.4", UpstreamModelID: "gpt-5.4"}
 
@@ -167,8 +188,8 @@ func TestDynamicCatalogProviderMappingAndProtocolGuard(t *testing.T) {
 	catalog := []CatalogModelHint{
 		{ModelID: "openai/gpt-6.2-astra", UpstreamID: "gpt-6.2-astra"},
 		{ModelID: "anthropic/claude-opus-5.5", UpstreamID: "claude-opus-5-5"},
-		{ModelID: "anthropic/claude-sonnet-4.6", UpstreamID: "accounts/fireworks/models/claude-override"},
-		{ModelID: "deepseek/deepseek-v3.2", UpstreamID: "accounts/fireworks/models/deepseek-v3p2"},
+		{ModelID: "anthropic/claude-sonnet-4.6", UpstreamID: "anthropic.claude-sonnet-4-6-v1", UpstreamBaseURL: "https://bedrock-mantle.us-east-1.api.aws/v1"},
+		{ModelID: "deepseek/deepseek-v3.2", UpstreamID: "deepseek-chat", UpstreamBaseURL: "https://api.deepseek.com/v1"},
 		{ModelID: "z-ai/glm-5.3", UpstreamID: "glm-5.3"},
 		{ModelID: "deepseek/deepseek-v4", UpstreamID: "accounts/fireworks/models/deepseek-v4", UpstreamBaseURL: "https://api.fireworks.ai/inference/v1"},
 	}
@@ -201,10 +222,10 @@ func TestDynamicCatalogProviderMappingAndProtocolGuard(t *testing.T) {
 		t.Fatalf("expected zai_coding_plan stripped ID, got %q", got)
 	}
 	if got := findUp(byID["aws_bedrock_mantle"], "anthropic/claude-sonnet-4.6"); got != "anthropic.claude-sonnet-4-6-v1" {
-		t.Fatalf("expected curated Bedrock upstream model preserved, got %q", got)
+		t.Fatalf("expected Pass 1 Bedrock upstream model preserved, got %q", got)
 	}
 	if got := findUp(byID["deepseek"], "deepseek/deepseek-v3.2"); got != "deepseek-chat" {
-		t.Fatalf("expected curated DeepSeek upstream model preserved, got %q", got)
+		t.Fatalf("expected Pass 1 DeepSeek upstream model preserved, got %q", got)
 	}
 	if got := findUp(byID["fireworks"], "deepseek/deepseek-v4"); got != "accounts/fireworks/models/deepseek-v4" {
 		t.Fatalf("expected Pass 1 direct match on fireworks to keep exact UpstreamID, got %q", got)

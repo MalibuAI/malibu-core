@@ -32,9 +32,12 @@ type videoInputRateCardReader interface {
 }
 
 type Config struct {
-	GatewayServiceToken string
-	RewardsConfig       func() config.RewardsConfig
-	Logger              zerolog.Logger
+	GatewayServiceToken    string
+	RewardsConfig          func() config.RewardsConfig
+	SellerTransferVerifier billing.BaseTransferVerifier
+	SellerTreasuryAddress  string
+	SellerPayoutLimits     billing.SellerPayoutLimits
+	Logger                 zerolog.Logger
 }
 
 type Service struct {
@@ -135,6 +138,10 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.Method != http.MethodPost {
 		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
+		return
+	}
+	if strings.HasPrefix(r.URL.Path, SellerLedgerPrefix) {
+		s.serveSellerLedger(w, r)
 		return
 	}
 	switch strings.TrimPrefix(r.URL.Path, Prefix) {

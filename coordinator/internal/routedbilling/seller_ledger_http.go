@@ -1,0 +1,182 @@
+package routedbilling
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/augstar/macprovider-coordinator/internal/billing"
+)
+
+// SellerLedgerPrefix is the internal Coordinator prefix for seller ledger S2S routes.
+const SellerLedgerPrefix = "/internal/seller-ledger/"
+
+// SellerLedgerStore is implemented by *billing.Store (Gateway-authenticated internal S2S only).
+type SellerLedgerStore interface {
+	BindSellerPayoutWallet(ctx context.Context, sellerAccountID, rawPayoutAddress string, now time.Time) (billing.SellerPayoutWallet, error)
+	GetSellerEarningsSummary(ctx context.Context, sellerAccountID string, limit int, now time.Time) (billing.SellerEarningsSummary, error)
+	GetSellerPayout(ctx context.Context, sellerAccountID, payoutID string) (billing.SellerPayout, error)
+	ListSellerPayouts(ctx context.Context, sellerAccountID string, limit int) ([]billing.SellerPayout, error)
+	RequestSellerPayout(ctx context.Context, in billing.SellerPayoutRequest) (billing.SellerPayout, error)
+	MarkSellerPayoutSubmitted(ctx context.Context, payoutID, txHash string, txNonce int64, now time.Time) (billing.SellerPayout, error)
+	FailSellerPayoutAndRelease(ctx context.Context, payoutID, reason string, now time.Time) (billing.SellerPayout, error)
+	MarkSellerPayoutPaid(ctx context.Context, payoutID, expectedFrom, txHash string, now time.Time, verifier billing.BaseTransferVerifier) (billing.SellerPayout, error)
+}
+
+type sellerWalletBindRequest struct {
+	SellerAccountID string `json:"seller_account_id"`
+	PayoutAddress   string `json:"payout_address"`
+}
+
+type sellerSummaryRequest struct {
+	SellerAccountID string `json:"seller_account_id"`
+	Limit           int    `json:"limit,omitempty"`
+}
+
+type sellerWithdrawRequest struct {
+	SellerAccountID       string `json:"seller_account_id"`
+	ExpectedPayoutAddress string `json:"expected_payout_address,omitempty"`
+	AmountCredits         int64  `json:"amount_credits,omitempty"`
+	Mode                  string `json:"mode,omitempty"`
+}
+
+type sellerPayoutTxRequest struct {
+	SellerAccountID string `json:"seller_account_id"`
+	PayoutID        string `json:"payout_id"`
+	TxHash          string `json:"tx_hash"`
+	TxNonce         *int64 `json:"tx_nonce"`
+}
+
+type sellerPayoutFailRequest struct {
+	SellerAccountID string `json:"seller_account_id"`
+	PayoutID        string `json:"payout_id"`
+	Reason          string `json:"reason,omitempty"`
+}
+
+func serveSellerJSON[T any](s *Service, w http.ResponseWriter, r *http.Request, fn func(T) (any, error)) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "POST required")
+		return
+	}
+	var req T
+	if err := decodeStrictJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Invalid JSON request body")
+		return
+	}
+	v, err := fn(req)
+	if err != nil {
+		s.writeSellerLedgerError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, v)
+}
+
+func (s *Service) utcNow() time.Time {
+	if s != nil && s.now != nil {
+		return s.now()
+	}
+	return time.Now().UTC()
+}
+
+func (s *Service) serveSellerLedger(w http.ResponseWriter, r *http.Request) {
+	sl, ok := s.store.(SellerLedgerStore)
+	if !ok {
+		writeError(w, http.StatusServiceUnavailable, "server_error", "seller_ledger_unavailable", "Seller ledger unavailable")
+		return
+	}
+	now := s.utcNow()
+	requireOwned := func(sa, pid string) error {
+		_, err := sl.GetSellerPayout(r.Context(), sa, pid)
+		return err
+	}
+	switch strings.TrimPrefix(r.URL.Path, SellerLedgerPrefix) {
+	case "wallet":
+		serveSellerJSON(s, w, r, func(q sellerWalletBindRequest) (any, error) {
+			return sl.BindSellerPayoutWallet(r.Context(), q.SellerAccountID, q.PayoutAddress, now)
+		})
+	case "summary":
+		serveSellerJSON(s, w, r, func(q sellerSummaryRequest) (any, error) {
+			return sl.GetSellerEarningsSummary(r.Context(), q.SellerAccountID, q.Limit, now)
+		})
+	case "payouts":
+		serveSellerJSON(s, w, r, func(q sellerSummaryRequest) (any, error) {
+			payouts, err := sl.ListSellerPayouts(r.Context(), q.SellerAccountID, q.Limit)
+			return map[string]any{"payouts": payouts}, err
+		})
+	case "payouts/withdraw":
+		serveSellerJSON(s, w, r, func(q sellerWithdrawRequest) (any, error) {
+			return sl.RequestSellerPayout(r.Context(), billing.SellerPayoutRequest{
+				SellerAccountID: q.SellerAccountID, ExpectedPayoutAddress: q.ExpectedPayoutAddress,
+				TreasuryAddress: s.cfg.SellerTreasuryAddress, AmountCredits: q.AmountCredits,
+				Mode: q.Mode, Verifier: s.cfg.SellerTransferVerifier, Limits: s.cfg.SellerPayoutLimits, Now: now,
+			})
+		})
+	case "payouts/submit":
+		serveSellerJSON(s, w, r, func(q sellerPayoutTxRequest) (any, error) {
+			if q.TxNonce == nil || *q.TxNonce < 0 {
+				return nil, billing.ErrSellerLedgerInvalid
+			}
+			if err := requireOwned(q.SellerAccountID, q.PayoutID); err != nil {
+				return nil, err
+			}
+			return sl.MarkSellerPayoutSubmitted(r.Context(), q.PayoutID, q.TxHash, *q.TxNonce, now)
+		})
+	case "payouts/fail":
+		serveSellerJSON(s, w, r, func(q sellerPayoutFailRequest) (any, error) {
+			if err := requireOwned(q.SellerAccountID, q.PayoutID); err != nil {
+				return nil, err
+			}
+			return sl.FailSellerPayoutAndRelease(r.Context(), q.PayoutID, q.Reason, now)
+		})
+	case "payouts/confirm":
+		serveSellerJSON(s, w, r, func(q sellerPayoutTxRequest) (any, error) {
+			if err := requireOwned(q.SellerAccountID, q.PayoutID); err != nil {
+				return nil, err
+			}
+			return sl.MarkSellerPayoutPaid(r.Context(), q.PayoutID, s.cfg.SellerTreasuryAddress, q.TxHash, now, s.cfg.SellerTransferVerifier)
+		})
+	default:
+		writeError(w, http.StatusNotFound, "invalid_request_error", "not_found", "Not found")
+	}
+}
+
+const sellerErrInvalid, sellerErrRate, sellerErrSrv = "invalid_request_error", "rate_limit_error", "server_error"
+
+var sellerLedgerErrs = []struct {
+	target         error
+	st             int
+	typ, code, msg string
+}{
+	{billing.ErrSellerLedgerInvalid, 400, sellerErrInvalid, "seller_ledger_invalid", ""},
+	{billing.ErrSellerPayoutWalletRequired, 412, sellerErrInvalid, "seller_payout_wallet_required", "Bind wallet"},
+	{billing.ErrSellerPayoutWalletMismatch, 409, sellerErrInvalid, "seller_payout_wallet_mismatch", "Wallet mismatch"},
+	{billing.ErrSellerPayoutSelfDealing, 409, sellerErrInvalid, "seller_payout_self_dealing", "Self-dealing wallet"},
+	{billing.ErrSellerPayoutMinimumNotMet, 400, sellerErrInvalid, "seller_payout_minimum_not_met", "Min payout $1.00"},
+	{billing.ErrSellerPayoutInsufficientAvailable, 409, sellerErrInvalid, "seller_payout_insufficient_available", "Insufficient balance"},
+	{billing.ErrSellerPayoutAlreadyInFlight, 409, sellerErrInvalid, "seller_payout_already_in_flight", "Payout in flight"},
+	{billing.ErrSellerPayoutVelocityExceeded, 429, sellerErrRate, "seller_payout_velocity_exceeded", "Velocity limit"},
+	{billing.ErrSellerPayoutNotFound, 404, sellerErrInvalid, "seller_payout_not_found", "Payout not found"},
+	{billing.ErrSellerPayoutStateInvalid, 409, sellerErrInvalid, "seller_payout_state_invalid", "Invalid state"},
+	{billing.ErrSellerPayoutDuplicateTxHash, 409, sellerErrInvalid, "seller_payout_duplicate_tx_hash", "Duplicate tx"},
+	{billing.ErrSellerPayoutDuplicateNonce, 409, sellerErrInvalid, "seller_payout_duplicate_nonce", "Duplicate nonce"},
+	{billing.ErrSellerLedgerInvariant, 500, sellerErrSrv, "seller_ledger_invariant", "Invariant violation"},
+	{billing.ErrSellerTransferVerifierUnavailable, 503, sellerErrSrv, "seller_transfer_verifier_unavailable", "Verifier unavailable"},
+	{billing.ErrSellerTransferVerificationFailed, 422, sellerErrInvalid, "seller_transfer_verification_failed", "Verification failed"},
+}
+
+func (s *Service) writeSellerLedgerError(w http.ResponseWriter, err error) {
+	for _, m := range sellerLedgerErrs {
+		if errors.Is(err, m.target) {
+			msg := m.msg
+			if msg == "" {
+				msg = err.Error()
+			}
+			writeError(w, m.st, m.typ, m.code, msg)
+			return
+		}
+	}
+	s.cfg.Logger.Error().Err(err).Msg("seller ledger internal error")
+	writeError(w, 503, sellerErrSrv, "seller_ledger_unavailable", "Seller ledger unavailable")
+}

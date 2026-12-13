@@ -4920,3 +4920,18 @@ AC-NO-ONCHAIN and related scope checks MUST grep the machine-checkable prohibite
 | Buyer-visible donation buttons, tip jars, or payment-adjacent SPEC-006 UI | `donation_button`, `tip_jar`, `payment_cta`, `buyer_donate_url` |
 
 Expected result: any implementation hit on a prohibited pattern is rejected or moved to SPEC-007/SPEC-008/later unless a future operator-approved spec explicitly changes this boundary.
+
+## Appendix H. Seller Ledger (`seller-ledger`)
+
+Internal Coordinator S2S routes follow `routed-billing` / `media-billing` (SPEC-005 only, no `schemas/`; `AUTHORITY.json` / `CONFORMANCE.json` unchanged): `Authorization: Bearer <GatewayServiceToken>`, `POST` + strict JSON (no unknown fields), Gateway-derived `seller_account_id`. `payout.security.seller_treasury_address` (disjoint from `hot_wallet_address`) and `BaseTransferVerifier` (`>=2` HTTPS SPKI Base RPCs) are startup-owned. `seller_earnings` (`SellerEarningMaturityWindow=0`) is append-only on confirmed `debitCryptoHeadroomTx` crypto spend only; `seller_payout_wallets` + `seller_payout_wallet_history` never write `account_wallet_links` (`golden/specs/seller-ledger.spec.json`).
+
+Routes & contracts:
+- `POST /internal/seller-ledger/wallet` `{seller_account_id, payout_address}` -> `SellerPayoutWallet` (EIP-55 + deny-list; `409` if in-flight).
+- `POST /internal/seller-ledger/summary` `{seller_account_id, limit?}` (`[1,200]`, def `50`) -> `SellerEarningsSummary` (`min_payout_credits=1000000`, `hold_window_hours=0`, `recent_earnings[]`).
+- `POST /internal/seller-ledger/payouts` `{seller_account_id, limit?}` -> `{payouts: []SellerPayout}`.
+- `POST /internal/seller-ledger/payouts/withdraw` `{seller_account_id, expected_payout_address?, amount_credits?, mode?}` -> `SellerPayout` (`queued`; `amount_credits==0` -> `min(available, MaxPerTxCredits)`, `$1.00` min, 24h caps, anchors `min_block_number`, `503` if verifier/treasury unset, C4 lock).
+- `POST /internal/seller-ledger/payouts/submit` `{seller_account_id, payout_id, tx_hash, tx_nonce}` (`tx_nonce>=0` req) -> `SellerPayout` (`submitted`; idempotent on exact hash+nonce; checks ownership, invariant, self-dealing, `payout_attempts`+`seller_payouts` nonce/hash dedup).
+- `POST /internal/seller-ledger/payouts/fail` `{seller_account_id, payout_id, reason?}` -> `SellerPayout` (`failed`; `queued` only; idempotent on reason).
+- `POST /internal/seller-ledger/payouts/confirm` `{seller_account_id, payout_id, tx_hash}` -> `SellerPayout` (`paid`; `>=2`-RPC `VerifyBaseUSDCTransfer`; idempotent from `paid`).
+
+Errors: `400` (`seller_ledger_invalid`, `seller_payout_minimum_not_met`), `401` (`unauthorized`), `404` (`seller_payout_not_found`, `not_found`), `405` (`method_not_allowed`), `409` (`seller_payout_wallet_mismatch`, `seller_payout_self_dealing`, `seller_payout_insufficient_available`, `seller_payout_already_in_flight`, `seller_payout_state_invalid`, `seller_payout_duplicate_tx_hash`, `seller_payout_duplicate_nonce`), `412` (`seller_payout_wallet_required`), `422` (`seller_transfer_verification_failed`), `429` (`seller_payout_velocity_exceeded`), `500` (`seller_ledger_invariant`), `503` (`seller_transfer_verifier_unavailable`, `seller_ledger_unavailable`). Runbook (store-only): stuck `submitted` -> `OperatorReleaseDroppedSubmittedPayout` (`VerifyBaseTxInvalidated`; cancel tx `sponsored` only); post-broadcast self-dealing -> `OperatorReconcileSettledSelfDealingPaid`.

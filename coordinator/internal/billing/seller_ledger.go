@@ -1,0 +1,980 @@
+// Package billing: instant-maturity crypto-headroom seller earnings and Base USDC payout ledger store.
+package billing
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/augstar/macprovider-coordinator/internal/eip55"
+)
+
+const (
+	// SellerEarningMaturityWindow is 0: only irreversible debitCryptoHeadroomTx spend accrues seller_earnings.
+	SellerEarningMaturityWindow                     = 0 * time.Hour
+	MinSellerPayoutCredits                    int64 = 1_000_000 // $1.00 in micro-USD
+	DefaultMaxSellerPayoutPerTxCredits        int64 = 250_000_000
+	DefaultMaxSellerPayoutPerSeller24hCredits int64 = 500_000_000
+	DefaultMaxSellerPayoutGlobal24hCredits    int64 = 5_000_000_000
+
+	SellerPayoutStatusQueued    = "queued"
+	SellerPayoutStatusSubmitted = "submitted"
+	SellerPayoutStatusPaid      = "paid"
+	SellerPayoutStatusFailed    = "failed"
+
+	sellerLedgerTimeFormat = "2006-01-02T15:04:05.000000000Z"
+)
+
+func formatSellerLedgerTime(t time.Time) string {
+	if t.IsZero() {
+		t = time.Now().UTC()
+	}
+	return t.UTC().Format(sellerLedgerTimeFormat)
+}
+
+func slErr(op string, err error) error {
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("seller ledger: %s: %w", op, err)
+}
+
+func sellerLedgerSteps(fns ...func() error) error {
+	for _, fn := range fns {
+		if err := fn(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+var (
+	ErrSellerLedgerInvalid               = errors.New("seller ledger: invalid")
+	ErrSellerPayoutWalletRequired        = errors.New("seller ledger: wallet required")
+	ErrSellerPayoutWalletMismatch        = errors.New("seller ledger: wallet mismatch")
+	ErrSellerPayoutMinimumNotMet         = errors.New("seller ledger: below $1.00 minimum")
+	ErrSellerPayoutInsufficientAvailable = errors.New("seller ledger: insufficient balance")
+	ErrSellerPayoutAlreadyInFlight       = errors.New("seller ledger: payout in flight")
+	ErrSellerPayoutVelocityExceeded      = errors.New("seller ledger: velocity exceeded")
+	ErrSellerPayoutNotFound              = errors.New("seller ledger: payout not found")
+	ErrSellerPayoutStateInvalid          = errors.New("seller ledger: invalid state")
+	ErrSellerTransferVerifierUnavailable = errors.New("seller ledger: verifier unavailable")
+	ErrSellerTransferVerificationFailed  = errors.New("seller ledger: verification failed")
+	ErrSellerPayoutDuplicateTxHash       = errors.New("seller ledger: duplicate tx_hash")
+	ErrSellerPayoutDuplicateNonce        = errors.New("seller ledger: duplicate tx_nonce")
+	ErrSellerPayoutSelfDealing           = errors.New("seller ledger: self-dealing wallet")
+	ErrSellerLedgerInvariant             = errors.New("seller ledger: invariant violation")
+)
+
+// BaseTransferVerifier queries confirmed Base mainnet block height and verifies
+// USDC Transfer / tx-invalidation proofs (expectedCredits in 6-decimal micro-USD).
+type BaseTransferVerifier interface {
+	CurrentBlockNumber(ctx context.Context) (uint64, error)
+	VerifyBaseUSDCTransfer(ctx context.Context, txHash, expectedFrom, expectedTo string, expectedCredits int64, minBlock uint64) (bool, error)
+	VerifyBaseTxInvalidated(ctx context.Context, txHash, expectedFrom string, expectedNonce int64, cancelTxHash string, minBlock uint64) (bool, error)
+}
+
+type SellerPayoutLimits struct {
+	MaxPerTxCredits        int64
+	MaxPerSeller24hCredits int64
+	MaxGlobal24hCredits    int64
+}
+
+func normalizeSellerPayoutLimits(lim SellerPayoutLimits) SellerPayoutLimits {
+	if lim.MaxPerTxCredits <= 0 {
+		lim.MaxPerTxCredits = DefaultMaxSellerPayoutPerTxCredits
+	}
+	if lim.MaxPerSeller24hCredits <= 0 {
+		lim.MaxPerSeller24hCredits = DefaultMaxSellerPayoutPerSeller24hCredits
+	}
+	if lim.MaxGlobal24hCredits <= 0 {
+		lim.MaxGlobal24hCredits = DefaultMaxSellerPayoutGlobal24hCredits
+	}
+	return lim
+}
+
+type SellerPayoutWallet struct {
+	SellerAccountID string `json:"seller_account_id"`
+	PayoutAddress   string `json:"payout_address"`
+	UpdatedAtUTC    string `json:"updated_at_utc"`
+}
+
+type SellerEarning struct {
+	EarningID       int64  `json:"earning_id"`
+	ChargeID        int64  `json:"-"`
+	HoldID          string `json:"-"`
+	OfferID         string `json:"offer_id"`
+	RequestID       string `json:"-"`
+	SellerAccountID string `json:"seller_account_id"`
+	AmountCredits   int64  `json:"amount_credits"`
+	Matured         bool   `json:"matured"`
+	CreatedAtUTC    string `json:"created_at_utc"`
+	MatureAtUTC     string `json:"mature_at_utc"`
+}
+
+type SellerPayout struct {
+	PayoutID        string `json:"payout_id"`
+	SellerAccountID string `json:"seller_account_id"`
+	PayoutAddress   string `json:"payout_address"`
+	TreasuryAddress string `json:"-"`
+	AmountCredits   int64  `json:"amount_credits"`
+	MinBlockNumber  uint64 `json:"min_block_number,omitempty"`
+	Status          string `json:"status"`
+	Mode            string `json:"mode"`
+	TxHash          string `json:"tx_hash,omitempty"`
+	TxNonce         int64  `json:"-"`
+	FailureReason   string `json:"-"`
+	RequestedAtUTC  string `json:"requested_at_utc"`
+	UpdatedAtUTC    string `json:"updated_at_utc"`
+	PaidAtUTC       string `json:"paid_at_utc,omitempty"`
+}
+
+type SellerEarningsSummary struct {
+	SellerAccountID  string              `json:"seller_account_id"`
+	Wallet           *SellerPayoutWallet `json:"wallet,omitempty"`
+	PendingCredits   int64               `json:"pending_credits"`
+	AvailableCredits int64               `json:"available_credits"`
+	TotalEarned      int64               `json:"total_earned_credits"`
+	InFlightCredits  int64               `json:"in_flight_credits"`
+	PaidCredits      int64               `json:"paid_credits"`
+	MinPayoutCredits int64               `json:"min_payout_credits"`
+	HoldWindowHours  int                 `json:"hold_window_hours"`
+	RecentEarnings   []SellerEarning     `json:"recent_earnings"`
+}
+
+// SellerPayoutRequest specifies payout inputs (TreasuryAddress, MinBlockNumber=0 anchor, Now MUST be server-derived).
+type SellerPayoutRequest struct {
+	SellerAccountID, ExpectedPayoutAddress, TreasuryAddress, Mode string
+	AmountCredits                                                 int64
+	MinBlockNumber                                                uint64
+	Verifier                                                      BaseTransferVerifier
+	Limits                                                        SellerPayoutLimits
+	Now                                                           time.Time
+}
+
+func (s *Store) ensureSellerLedgerTables(ctx context.Context) error {
+	const q, idx, uidx, tr = `CREATE TABLE IF NOT EXISTS `, `CREATE INDEX IF NOT EXISTS `, `CREATE UNIQUE INDEX IF NOT EXISTS `, `CREATE TRIGGER IF NOT EXISTS `
+	for _, stmt := range []string{
+		q + `seller_payout_wallets (seller_account_id TEXT PRIMARY KEY,payout_address TEXT NOT NULL UNIQUE,updated_at_utc TEXT NOT NULL)`,
+		uidx + `idx_seller_payout_wallets_addr_lower ON seller_payout_wallets(lower(payout_address))`,
+		q + `seller_payout_wallet_history (seller_account_id TEXT NOT NULL,payout_address_lower TEXT NOT NULL,recorded_at_utc TEXT NOT NULL,PRIMARY KEY(seller_account_id,payout_address_lower))`,
+		idx + `idx_seller_payout_wallet_history_addr ON seller_payout_wallet_history(payout_address_lower)`,
+		q + `seller_earnings (earning_id INTEGER PRIMARY KEY AUTOINCREMENT,charge_id INTEGER NOT NULL UNIQUE,hold_id TEXT NOT NULL UNIQUE,offer_id TEXT NOT NULL,request_id TEXT NOT NULL,seller_account_id TEXT NOT NULL,amount_credits INTEGER NOT NULL CHECK(amount_credits>0),created_at_utc TEXT NOT NULL,mature_at_utc TEXT NOT NULL)`,
+		idx + `idx_seller_earnings_account_mature ON seller_earnings(seller_account_id,mature_at_utc,earning_id DESC)`,
+		tr + `seller_earnings_no_update BEFORE UPDATE ON seller_earnings BEGIN SELECT RAISE(ABORT,'seller_earnings append-only'); END`,
+		tr + `seller_earnings_no_delete BEFORE DELETE ON seller_earnings BEGIN SELECT RAISE(ABORT,'seller_earnings append-only'); END`,
+		q + `seller_payouts (payout_id TEXT PRIMARY KEY,seller_account_id TEXT NOT NULL,payout_address TEXT NOT NULL,treasury_address TEXT NOT NULL DEFAULT '',amount_credits INTEGER NOT NULL CHECK(amount_credits>0),min_block_number INTEGER NOT NULL DEFAULT 0,status TEXT NOT NULL CHECK(status IN ('queued','submitted','paid','failed')),mode TEXT NOT NULL DEFAULT 'sponsored' CHECK(mode IN ('sponsored','self_submit')),tx_hash TEXT NOT NULL DEFAULT '',tx_nonce INTEGER NOT NULL DEFAULT -1,failure_reason TEXT NOT NULL DEFAULT '',requested_at_utc TEXT NOT NULL,updated_at_utc TEXT NOT NULL,paid_at_utc TEXT NOT NULL DEFAULT '')`,
+		idx + `idx_seller_payouts_account ON seller_payouts(seller_account_id,requested_at_utc DESC)`,
+		idx + `idx_seller_payouts_global ON seller_payouts(status,requested_at_utc DESC)`,
+		uidx + `idx_seller_payouts_tx_hash ON seller_payouts(lower(tx_hash)) WHERE tx_hash<>''`,
+		uidx + `idx_seller_payouts_treasury_nonce ON seller_payouts(lower(treasury_address),tx_nonce) WHERE tx_nonce>=0 AND treasury_address<>''`,
+		uidx + `idx_seller_payouts_inflight ON seller_payouts(seller_account_id) WHERE status IN ('queued','submitted')`,
+		q + `seller_payout_tx_attempts (payout_id TEXT NOT NULL,tx_hash TEXT NOT NULL,recorded_at_utc TEXT NOT NULL,PRIMARY KEY(payout_id,tx_hash))`,
+		uidx + `idx_seller_payout_tx_attempts_hash ON seller_payout_tx_attempts(lower(tx_hash))`,
+	} {
+		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
+			return slErr("schema", err)
+		}
+	}
+	return nil
+}
+
+// validateNonZeroEVMAddress rejects invalid, zero, burn, and Base USDC contract addresses.
+var deniedBaseEVMAddresses = map[string]bool{
+	zeroEVMAddress: true,
+	"0x833589fcd6edb6e08f4c7c32d4f71b54bda02913": true,
+	"0x000000000000000000000000000000000000dead": true,
+	"0xdead000000000000000000000000000000000000": true,
+}
+
+func validateNonZeroEVMAddress(raw string) (string, error) {
+	canonical, err := eip55.ParseAndCanonicalize(strings.TrimSpace(raw))
+	if err != nil {
+		return "", ErrSellerLedgerInvalid
+	}
+	if deniedBaseEVMAddresses[strings.ToLower(canonical)] {
+		return "", ErrSellerLedgerInvalid
+	}
+	return canonical, nil
+}
+
+func ensureSellerPayoutWalletSafeTx(ctx context.Context, conn *sql.Conn, sa, addrIn string) error {
+	addr := strings.ToLower(strings.TrimSpace(addrIn))
+	const q, bSQL = `SELECT EXISTS(SELECT 1 FROM `, `SELECT DISTINCT rbc.account_id FROM seller_earnings se JOIN routed_charge_suppliers rcs ON rcs.charge_id=se.charge_id JOIN routed_billing_charges rbc ON rbc.charge_id=rcs.charge_id WHERE se.seller_account_id=?`
+	const bIn = `account_id IN (` + bSQL + `)`
+	const rbc, rcs, spw, spwh, awl, apw, pp, pdi, agl = "routed_billing_charges", "routed_charge_suppliers", "seller_payout_wallets", "seller_payout_wallet_history", "account_wallet_links", "account_payout_wallets", "prepaid_payments", "prepaid_deposit_intents", "account_github_links"
+	hasAll := func(ts []string) (bool, error) {
+		n := 0
+		for _, t := range ts {
+			if ok, err := tableExistsTx(ctx, conn, t); err != nil {
+				return false, err
+			} else if ok {
+				n++
+			}
+		}
+		if n > 0 && n < len(ts) {
+			return false, fmt.Errorf("seller ledger: incomplete schema (%d/%d)", n, len(ts))
+		}
+		return n == len(ts), nil
+	}
+	check := func(ts []string, body string, args ...any) error {
+		if ok, err := hasAll(ts); err != nil || !ok {
+			return err
+		}
+		if hit, err := txExists(ctx, conn, q+body+`)`, args...); err != nil {
+			return slErr("self-dealing", err)
+		} else if hit {
+			return ErrSellerPayoutSelfDealing
+		}
+		return nil
+	}
+	one := func(tbl, w string, a ...any) error {
+		return check([]string{tbl}, tbl+` WHERE `+w, a...)
+	}
+	for _, x := range []struct {
+		t, w string
+		a    []any
+	}{
+		{spw, `lower(payout_address)=? AND seller_account_id<>?`, []any{addr, sa}},
+		{spwh, `payout_address_lower=? AND seller_account_id<>?`, []any{addr, sa}},
+		{awl, `(lower(wallet_key)=? OR lower(wallet_address)=?) AND account_id<>?`, []any{addr, addr, sa}},
+		{apw, `lower(wallet_address)=? AND account_id<>?`, []any{addr, sa}},
+		{pp, `lower(payer)=? AND account_id<>?`, []any{addr, sa}},
+		{pdi, `lower(sender_address)=? AND account_id<>?`, []any{addr, sa}},
+	} {
+		if err := one(x.t, x.w, x.a...); err != nil {
+			return err
+		}
+	}
+	for _, c := range []struct {
+		t []string
+		b string
+	}{
+		{[]string{rbc, rcs}, `(` + bSQL + `) b WHERE lower(b.account_id)=lower(?)`},
+		{[]string{agl, rbc, rcs}, agl + ` sgl JOIN ` + agl + ` bgl ON bgl.github_user_id=sgl.github_user_id WHERE sgl.account_id=? AND sgl.github_user_id>0 AND bgl.` + bIn},
+	} {
+		if err := check(c.t, c.b, sa, sa); err != nil {
+			return err
+		}
+	}
+	sw, err := sellerAccountWalletsTx(ctx, conn, sa)
+	if err != nil {
+		return err
+	}
+	sw[addr] = true
+	args, phs := []any{sa}, []string(nil)
+	for w := range sw {
+		if w != "" {
+			phs, args = append(phs, "?"), append(args, w)
+		}
+	}
+	if len(phs) == 0 {
+		return nil
+	}
+	ph, awlArgs := strings.Join(phs, ","), append(append([]any(nil), args...), args[1:]...)
+	for _, x := range []struct {
+		t, w string
+		a    []any
+	}{
+		{pp, bIn + ` AND lower(payer) IN (` + ph + `)`, args},
+		{apw, bIn + ` AND lower(wallet_address) IN (` + ph + `)`, args},
+		{spw, `seller_account_id IN (` + bSQL + `) AND lower(payout_address) IN (` + ph + `)`, args},
+		{spwh, `seller_account_id IN (` + bSQL + `) AND payout_address_lower IN (` + ph + `)`, args},
+		{awl, bIn + ` AND (lower(wallet_key) IN (` + ph + `) OR lower(wallet_address) IN (` + ph + `))`, awlArgs},
+		{pdi, bIn + ` AND lower(sender_address) IN (` + ph + `)`, args},
+	} {
+		if err := check([]string{x.t, rbc, rcs}, x.t+` WHERE `+x.w, x.a...); err != nil {
+			return err
+		}
+	}
+	if ok, err := hasAll([]string{"provider_ownership", "provider_payout_addresses"}); err != nil || !ok {
+		return err
+	}
+	return check([]string{agl, rbc, rcs}, agl+` agl JOIN provider_ownership po ON po.github_user_id=agl.github_user_id JOIN provider_payout_addresses ppa ON ppa.provider_id=po.provider_id WHERE agl.`+bIn+` AND lower(ppa.address) IN (`+ph+`)`, args...)
+}
+
+func sellerAccountWalletsTx(ctx context.Context, c *sql.Conn, acct string) (map[string]bool, error) {
+	ws, err := accountVerifiedWalletsTx(ctx, c, acct)
+	if err != nil {
+		return nil, err
+	}
+	if ws == nil {
+		ws = make(map[string]bool)
+	}
+	addQ := func(query string) error {
+		rows, err := c.QueryContext(ctx, query, acct)
+		if err != nil {
+			return slErr("seller wallets", err)
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var w string
+			if err := rows.Scan(&w); err != nil {
+				return slErr("scan wallet", err)
+			}
+			if w != "" {
+				ws[w] = true
+			}
+		}
+		return slErr("iter wallets", rows.Err())
+	}
+	for _, tq := range []struct{ t, q string }{
+		{"", `SELECT DISTINCT lower(payout_address) FROM seller_payout_wallets WHERE seller_account_id=?`},
+		{"seller_payout_wallet_history", `SELECT DISTINCT payout_address_lower FROM seller_payout_wallet_history WHERE seller_account_id=?`},
+		{"prepaid_deposit_intents", `SELECT DISTINCT lower(sender_address) FROM prepaid_deposit_intents WHERE account_id=? AND sender_address<>''`},
+	} {
+		if tq.t != "" {
+			if has, err := tableExistsTx(ctx, c, tq.t); err != nil || !has {
+				if err != nil {
+					return nil, err
+				}
+				continue
+			}
+		}
+		if err := addQ(tq.q); err != nil {
+			return nil, err
+		}
+	}
+	return ws, nil
+}
+
+func validateTxHashHex(raw string) (string, error) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if !strings.HasPrefix(s, "0x") || len(s) != 66 {
+		return "", ErrSellerLedgerInvalid
+	}
+	if _, err := hex.DecodeString(s[2:]); err != nil {
+		return "", ErrSellerLedgerInvalid
+	}
+	return s, nil
+}
+
+func newSellerPayoutID() (string, error) {
+	var raw [12]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", slErr("id", err)
+	}
+	return "sp_" + hex.EncodeToString(raw[:]), nil
+}
+
+func accrueSellerEarningTx(ctx context.Context, c *sql.Conn, chargeID int64, holdID, offerID, requestID, sa string, amt int64, ts time.Time) error {
+	sa, offerID, requestID, holdID = strings.TrimSpace(sa), strings.TrimSpace(offerID), strings.TrimSpace(requestID), strings.TrimSpace(holdID)
+	if amt <= 0 {
+		return nil
+	}
+	if chargeID <= 0 || holdID == "" || offerID == "" || requestID == "" || sa == "" {
+		return fmt.Errorf("%w: attribution", ErrSellerLedgerInvalid)
+	}
+	if ts.IsZero() {
+		ts = time.Now().UTC()
+	}
+	cr, mat := formatSellerLedgerTime(ts), formatSellerLedgerTime(ts.Add(SellerEarningMaturityWindow))
+	if _, err := c.ExecContext(ctx, `INSERT INTO seller_earnings (charge_id,hold_id,offer_id,request_id,seller_account_id,amount_credits,created_at_utc,mature_at_utc) VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(hold_id) DO NOTHING`,
+		chargeID, holdID, offerID, requestID, sa, amt, cr, mat); err != nil {
+		return slErr("insert earning", err)
+	}
+	return nil
+}
+
+func checkSellerNoInFlightTx(ctx context.Context, c *sql.Conn, sa string) error {
+	if hit, err := txExists(ctx, c, `SELECT EXISTS(SELECT 1 FROM seller_payouts WHERE seller_account_id=? AND status IN ('queued','submitted'))`, sa); err != nil {
+		return slErr("in-flight", err)
+	} else if hit {
+		return ErrSellerPayoutAlreadyInFlight
+	}
+	return nil
+}
+
+// BindSellerPayoutWallet validates and saves the Coordinator-authoritative Base payout wallet.
+func (s *Store) BindSellerPayoutWallet(ctx context.Context, sellerAccountID, rawPayoutAddress string, now time.Time) (SellerPayoutWallet, error) {
+	sa := strings.TrimSpace(sellerAccountID)
+	if sa == "" {
+		return SellerPayoutWallet{}, ErrSellerLedgerInvalid
+	}
+	canon, err := validateNonZeroEVMAddress(rawPayoutAddress)
+	if err != nil {
+		return SellerPayoutWallet{}, err
+	}
+	stamp := formatSellerLedgerTime(now)
+	var out SellerPayoutWallet
+	err = s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		if err := checkSellerNoInFlightTx(ctx, conn, sa); err != nil {
+			return err
+		}
+		if err := ensureSellerPayoutWalletSafeTx(ctx, conn, sa, canon); err != nil {
+			return err
+		}
+		if _, err := conn.ExecContext(ctx, `INSERT INTO seller_payout_wallets (seller_account_id,payout_address,updated_at_utc) VALUES (?,?,?) ON CONFLICT(seller_account_id) DO UPDATE SET payout_address=excluded.payout_address,updated_at_utc=excluded.updated_at_utc`,
+			sa, canon, stamp); err != nil {
+			if msg := err.Error(); strings.Contains(msg, "seller_payout_wallets.payout_address") || strings.Contains(msg, "idx_seller_payout_wallets_addr_lower") {
+				return ErrSellerPayoutSelfDealing
+			}
+			return slErr("upsert wallet", err)
+		}
+		if _, err := conn.ExecContext(ctx, `INSERT OR IGNORE INTO seller_payout_wallet_history (seller_account_id,payout_address_lower,recorded_at_utc) VALUES (?,?,?)`,
+			sa, strings.ToLower(canon), stamp); err != nil {
+			return slErr("wallet history", err)
+		}
+		out = SellerPayoutWallet{SellerAccountID: sa, PayoutAddress: canon, UpdatedAtUTC: stamp}
+		return nil
+	})
+	return out, err
+}
+
+func getSellerPayoutWalletTx(ctx context.Context, q allowanceDB, sa string) (*SellerPayoutWallet, error) {
+	var w SellerPayoutWallet
+	err := q.QueryRowContext(ctx, `SELECT seller_account_id,payout_address,updated_at_utc FROM seller_payout_wallets WHERE seller_account_id=?`, sa).Scan(&w.SellerAccountID, &w.PayoutAddress, &w.UpdatedAtUTC)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, slErr("wallet", err)
+	}
+	return &w, nil
+}
+
+func sellerBalancesTx(ctx context.Context, q allowanceDB, sa string, now time.Time) (pend, avail, tot, inFl, paid int64, err error) {
+	var mat int64
+	if err = q.QueryRowContext(ctx, `SELECT COALESCE(SUM(CASE WHEN mature_at_utc>?2 THEN amount_credits ELSE 0 END),0),COALESCE(SUM(CASE WHEN mature_at_utc<=?2 THEN amount_credits ELSE 0 END),0),COALESCE(SUM(amount_credits),0) FROM seller_earnings WHERE seller_account_id=?1`, sa, formatSellerLedgerTime(now)).Scan(&pend, &mat, &tot); err != nil {
+		return 0, 0, 0, 0, 0, slErr("earnings", err)
+	}
+	if err = q.QueryRowContext(ctx, `SELECT COALESCE(SUM(CASE WHEN status IN ('queued','submitted') THEN amount_credits ELSE 0 END),0),COALESCE(SUM(CASE WHEN status='paid' THEN amount_credits ELSE 0 END),0) FROM seller_payouts WHERE seller_account_id=?1`, sa).Scan(&inFl, &paid); err != nil {
+		return 0, 0, 0, 0, 0, slErr("payouts", err)
+	}
+	if inFl+paid > mat {
+		return 0, 0, 0, 0, 0, fmt.Errorf("%w: %s mat=%d < in_flight=%d + paid=%d", ErrSellerLedgerInvariant, sa, mat, inFl, paid)
+	}
+	return pend, mat - inFl - paid, tot, inFl, paid, nil
+}
+
+func clampSellerListLimit(limit int) int {
+	if limit <= 0 || limit > 200 {
+		return 50
+	}
+	return limit
+}
+
+func scanSellerEarning(scan func(...any) error) (SellerEarning, error) {
+	var e SellerEarning
+	var m int
+	err := scan(&e.EarningID, &e.ChargeID, &e.HoldID, &e.OfferID, &e.RequestID, &e.SellerAccountID, &e.AmountCredits, &m, &e.CreatedAtUTC, &e.MatureAtUTC)
+	e.Matured = m == 1
+	return e, err
+}
+
+// GetSellerEarningsSummary returns seller balances and recent immutable earnings.
+func (s *Store) GetSellerEarningsSummary(ctx context.Context, sa string, limit int, now time.Time) (SellerEarningsSummary, error) {
+	if sa = strings.TrimSpace(sa); sa == "" {
+		return SellerEarningsSummary{}, ErrSellerLedgerInvalid
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	limit = clampSellerListLimit(limit)
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return SellerEarningsSummary{}, slErr("read tx", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	var w *SellerPayoutWallet
+	var pend, avail, tot, inFl, paid int64
+	if err := sellerLedgerSteps(
+		func() error { w, err = getSellerPayoutWalletTx(ctx, tx, sa); return err },
+		func() error { pend, avail, tot, inFl, paid, err = sellerBalancesTx(ctx, tx, sa, now); return err },
+	); err != nil {
+		return SellerEarningsSummary{}, err
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT earning_id,charge_id,hold_id,offer_id,request_id,seller_account_id,amount_credits,CASE WHEN mature_at_utc<=?2 THEN 1 ELSE 0 END,created_at_utc,mature_at_utc FROM seller_earnings WHERE seller_account_id=?1 ORDER BY earning_id DESC LIMIT ?3`, sa, formatSellerLedgerTime(now), limit)
+	if err != nil {
+		return SellerEarningsSummary{}, slErr("earnings", err)
+	}
+	defer rows.Close()
+	es := []SellerEarning{}
+	for rows.Next() {
+		e, err := scanSellerEarning(rows.Scan)
+		if err != nil {
+			return SellerEarningsSummary{}, slErr("scan earning", err)
+		}
+		es = append(es, e)
+	}
+	if err := sellerLedgerSteps(
+		func() error { return slErr("iter earnings", rows.Err()) },
+		func() error { _ = rows.Close(); return slErr("commit", tx.Commit()) },
+	); err != nil {
+		return SellerEarningsSummary{}, err
+	}
+	return SellerEarningsSummary{SellerAccountID: sa, Wallet: w, PendingCredits: pend, AvailableCredits: avail, TotalEarned: tot, InFlightCredits: inFl, PaidCredits: paid, MinPayoutCredits: MinSellerPayoutCredits, HoldWindowHours: int(SellerEarningMaturityWindow / time.Hour), RecentEarnings: es}, nil
+}
+
+const sellerPayoutCols = `payout_id,seller_account_id,payout_address,treasury_address,amount_credits,min_block_number,status,mode,tx_hash,tx_nonce,failure_reason,requested_at_utc,updated_at_utc,paid_at_utc`
+
+func scanSellerPayoutRow(scan func(...any) error) (SellerPayout, error) {
+	var p SellerPayout
+	return p, scan(&p.PayoutID, &p.SellerAccountID, &p.PayoutAddress, &p.TreasuryAddress, &p.AmountCredits, &p.MinBlockNumber, &p.Status, &p.Mode, &p.TxHash, &p.TxNonce, &p.FailureReason, &p.RequestedAtUTC, &p.UpdatedAtUTC, &p.PaidAtUTC)
+}
+
+func (s *Store) GetSellerPayout(ctx context.Context, sa, pid string) (SellerPayout, error) {
+	if sa, pid = strings.TrimSpace(sa), strings.TrimSpace(pid); sa == "" || pid == "" {
+		return SellerPayout{}, ErrSellerLedgerInvalid
+	}
+	p, err := scanSellerPayoutRow(s.db.QueryRowContext(ctx, `SELECT `+sellerPayoutCols+` FROM seller_payouts WHERE payout_id=? AND seller_account_id=?`, pid, sa).Scan)
+	if errors.Is(err, sql.ErrNoRows) {
+		return SellerPayout{}, ErrSellerPayoutNotFound
+	}
+	if err != nil {
+		return SellerPayout{}, slErr("payout", err)
+	}
+	return p, nil
+}
+
+func (s *Store) ListSellerPayouts(ctx context.Context, sa string, limit int) ([]SellerPayout, error) {
+	if sa = strings.TrimSpace(sa); sa == "" {
+		return nil, ErrSellerLedgerInvalid
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT `+sellerPayoutCols+` FROM seller_payouts WHERE seller_account_id=? ORDER BY requested_at_utc DESC,payout_id DESC LIMIT ?`, sa, clampSellerListLimit(limit))
+	if err != nil {
+		return nil, slErr("payouts", err)
+	}
+	defer rows.Close()
+	out := make([]SellerPayout, 0)
+	for rows.Next() {
+		p, err := scanSellerPayoutRow(rows.Scan)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+// RequestSellerPayout reserves matured earnings into a 'queued' Base payout anchored at curBlk.
+func (s *Store) RequestSellerPayout(ctx context.Context, in SellerPayoutRequest) (SellerPayout, error) {
+	sa, mode := strings.TrimSpace(in.SellerAccountID), strings.TrimSpace(in.Mode)
+	if mode == "" {
+		mode = "sponsored"
+	}
+	if sa == "" || (mode != "sponsored" && mode != "self_submit") {
+		return SellerPayout{}, ErrSellerLedgerInvalid
+	}
+	if in.Now.IsZero() {
+		in.Now = time.Now().UTC()
+	}
+	lim, nowStamp, cutoff24h := normalizeSellerPayoutLimits(in.Limits), formatSellerLedgerTime(in.Now), formatSellerLedgerTime(in.Now.Add(-24*time.Hour))
+	if strings.TrimSpace(in.TreasuryAddress) == "" || in.Verifier == nil {
+		return SellerPayout{}, ErrSellerTransferVerifierUnavailable
+	}
+	trAddr, err := validateNonZeroEVMAddress(in.TreasuryAddress)
+	if err != nil {
+		return SellerPayout{}, ErrSellerLedgerInvalid
+	}
+	var expAddr string
+	if strings.TrimSpace(in.ExpectedPayoutAddress) != "" {
+		if expAddr, err = validateNonZeroEVMAddress(in.ExpectedPayoutAddress); err != nil {
+			return SellerPayout{}, err
+		}
+	}
+	curBlk, err := in.Verifier.CurrentBlockNumber(ctx)
+	if err != nil || curBlk == 0 {
+		return SellerPayout{}, ErrSellerTransferVerifierUnavailable
+	}
+	minBlk := in.MinBlockNumber
+	if minBlk == 0 {
+		minBlk = curBlk
+	} else if minBlk != curBlk {
+		return SellerPayout{}, ErrSellerLedgerInvalid
+	}
+	var out SellerPayout
+	return out, s.withImmediateTx(ctx, func(c *sql.Conn) error {
+		w, err := getSellerPayoutWalletTx(ctx, c, sa)
+		if err != nil {
+			return err
+		}
+		if w == nil || w.PayoutAddress == "" {
+			return ErrSellerPayoutWalletRequired
+		}
+		if expAddr != "" && !strings.EqualFold(w.PayoutAddress, expAddr) {
+			return ErrSellerPayoutWalletMismatch
+		}
+		if strings.EqualFold(trAddr, w.PayoutAddress) {
+			return ErrSellerLedgerInvalid
+		}
+		var s24, g24, avail int64
+		if err := sellerLedgerSteps(
+			func() error { return ensureSellerPayoutWalletSafeTx(ctx, c, sa, w.PayoutAddress) },
+			func() error { return checkSellerNoInFlightTx(ctx, c, sa) },
+			func() error {
+				_, avail, _, _, _, err = sellerBalancesTx(ctx, c, sa, in.Now)
+				return err
+			},
+		); err != nil {
+			return err
+		}
+		amt := in.AmountCredits
+		if amt == 0 {
+			amt = min(avail, lim.MaxPerTxCredits)
+		}
+		if amt < 0 {
+			return ErrSellerLedgerInvalid
+		}
+		if avail < MinSellerPayoutCredits || amt < MinSellerPayoutCredits {
+			return ErrSellerPayoutMinimumNotMet
+		}
+		if amt > avail {
+			return ErrSellerPayoutInsufficientAvailable
+		}
+		if amt > lim.MaxPerTxCredits {
+			return ErrSellerPayoutVelocityExceeded
+		}
+		if err := c.QueryRowContext(ctx, `SELECT COALESCE((SELECT SUM(amount_credits) FROM seller_payouts WHERE seller_account_id=?1 AND status IN ('queued','submitted','paid') AND requested_at_utc>=?2),0),COALESCE((SELECT SUM(amount_credits) FROM seller_payouts WHERE status IN ('queued','submitted','paid') AND requested_at_utc>=?2),0)`, sa, cutoff24h).Scan(&s24, &g24); err != nil {
+			return slErr("24h", err)
+		}
+		if amt > lim.MaxPerSeller24hCredits-s24 || amt > lim.MaxGlobal24hCredits-g24 {
+			return ErrSellerPayoutVelocityExceeded
+		}
+		pid, err := newSellerPayoutID()
+		if err != nil {
+			return err
+		}
+		if _, err := c.ExecContext(ctx, `INSERT INTO seller_payouts (`+sellerPayoutCols+`) VALUES (?,?,?,?,?,?,'queued',?,'',-1,'',?,?,'')`,
+			pid, sa, w.PayoutAddress, trAddr, amt, int64(minBlk), mode, nowStamp, nowStamp); err != nil {
+			return slErr("insert payout", err)
+		}
+		out = SellerPayout{PayoutID: pid, SellerAccountID: sa, PayoutAddress: w.PayoutAddress, TreasuryAddress: trAddr, AmountCredits: amt, MinBlockNumber: minBlk, Status: SellerPayoutStatusQueued, Mode: mode, TxNonce: -1, RequestedAtUTC: nowStamp, UpdatedAtUTC: nowStamp}
+		return nil
+	})
+}
+
+func scanSellerPayoutTx(ctx context.Context, q allowanceDB, payoutID string) (SellerPayout, error) {
+	p, err := scanSellerPayoutRow(q.QueryRowContext(ctx, `SELECT `+sellerPayoutCols+` FROM seller_payouts WHERE payout_id = ?`, payoutID).Scan)
+	if errors.Is(err, sql.ErrNoRows) {
+		return SellerPayout{}, ErrSellerPayoutNotFound
+	}
+	if err != nil {
+		return SellerPayout{}, slErr("lookup payout", err)
+	}
+	return p, nil
+}
+
+func txExists(ctx context.Context, q allowanceDB, query string, args ...any) (bool, error) {
+	var hit int
+	if err := q.QueryRowContext(ctx, query, args...).Scan(&hit); err != nil {
+		return false, err
+	}
+	return hit == 1, nil
+}
+
+func checkSellerPayoutTxHashUnusedTx(ctx context.Context, c *sql.Conn, excl, ntx string) error {
+	run := func(q string, args ...any) error {
+		if hit, err := txExists(ctx, c, q, args...); err != nil {
+			return slErr("tx hash", err)
+		} else if hit {
+			return ErrSellerPayoutDuplicateTxHash
+		}
+		return nil
+	}
+	for _, q := range []struct {
+		s string
+		a []any
+	}{
+		{`SELECT EXISTS(SELECT 1 FROM prepaid_payments WHERE lower(tx_hash)=?1 OR lower(tx_hash) LIKE ('base_hd:'||?1||':%'))`, []any{ntx}},
+		{`SELECT EXISTS(SELECT 1 FROM seller_payout_tx_attempts WHERE lower(tx_hash)=? AND payout_id<>?)`, []any{ntx, excl}},
+		{`SELECT EXISTS(SELECT 1 FROM seller_payouts WHERE lower(tx_hash)=? AND payout_id<>?)`, []any{ntx, excl}},
+	} {
+		if err := run(q.s, q.a...); err != nil {
+			return err
+		}
+	}
+	if has, err := tableExistsTx(ctx, c, "payout_attempts"); err != nil {
+		return err
+	} else if has {
+		return run(`SELECT EXISTS(SELECT 1 FROM payout_attempts WHERE tx_hash IS NOT NULL AND lower(tx_hash)=?)`, ntx)
+	}
+	return nil
+}
+
+func (s *Store) withPayoutTx(ctx context.Context, pid string, fn func(*sql.Conn, SellerPayout) (bool, error)) (SellerPayout, error) {
+	var out SellerPayout
+	return out, s.withImmediateTx(ctx, func(c *sql.Conn) error {
+		cur, err := scanSellerPayoutTx(ctx, c, pid)
+		if err != nil {
+			return err
+		}
+		done, err := fn(c, cur)
+		if err != nil || done {
+			if done {
+				out = cur
+			}
+			return err
+		}
+		out, err = scanSellerPayoutTx(ctx, c, pid)
+		return err
+	})
+}
+
+func execSellerPayoutUpdate(ctx context.Context, c *sql.Conn, q string, args ...any) error {
+	res, err := c.ExecContext(ctx, q, args...)
+	if err != nil {
+		msg := err.Error()
+		if strings.Contains(msg, "idx_seller_payouts_treasury_nonce") {
+			return ErrSellerPayoutDuplicateNonce
+		}
+		if strings.Contains(msg, "seller_payouts.tx_hash") || strings.Contains(msg, "idx_seller_payouts_tx_hash") {
+			return ErrSellerPayoutDuplicateTxHash
+		}
+		return slErr("update payout", err)
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return ErrSellerPayoutStateInvalid
+	}
+	return nil
+}
+
+func (s *Store) MarkSellerPayoutSubmitted(ctx context.Context, pid, txHash string, nonce int64, now time.Time) (SellerPayout, error) {
+	pid = strings.TrimSpace(pid)
+	ntx, err := validateTxHashHex(txHash)
+	if err != nil || pid == "" || nonce < 0 {
+		return SellerPayout{}, ErrSellerLedgerInvalid
+	}
+	st := formatSellerLedgerTime(now)
+	return s.withPayoutTx(ctx, pid, func(c *sql.Conn, cur SellerPayout) (bool, error) {
+		if cur.Status == SellerPayoutStatusSubmitted && strings.EqualFold(cur.TxHash, ntx) && cur.TxNonce == nonce {
+			return true, nil
+		}
+		if cur.Status != SellerPayoutStatusQueued {
+			return false, ErrSellerPayoutStateInvalid
+		}
+		if cur.TreasuryAddress == "" {
+			return false, ErrSellerTransferVerifierUnavailable
+		}
+		if err := sellerLedgerSteps(
+			func() error { _, _, _, _, _, err := sellerBalancesTx(ctx, c, cur.SellerAccountID, now); return err },
+			func() error { return ensureSellerPayoutWalletSafeTx(ctx, c, cur.SellerAccountID, cur.PayoutAddress) },
+			func() error { return checkTreasuryNonceUnusedTx(ctx, c, cur.TreasuryAddress, nonce) },
+			func() error { return recordSellerPayoutAttemptTx(ctx, c, pid, ntx, st) },
+		); err != nil {
+			return false, err
+		}
+		return false, execSellerPayoutUpdate(ctx, c, `UPDATE seller_payouts SET status='submitted',tx_hash=?,tx_nonce=?,updated_at_utc=? WHERE payout_id=? AND status='queued'`, ntx, nonce, st, pid)
+	})
+}
+
+func checkTreasuryNonceUnusedTx(ctx context.Context, c *sql.Conn, tr string, nonce int64) error {
+	var cols int
+	if err := c.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('payout_attempts') WHERE name IN ('from_address','nonce')`).Scan(&cols); err != nil {
+		return slErr("pa cols", err)
+	}
+	if cols < 2 {
+		return nil
+	}
+	if hit, err := txExists(ctx, c, `SELECT EXISTS(SELECT 1 FROM payout_attempts WHERE lower(from_address)=? AND nonce=?)`, strings.ToLower(tr), nonce); err != nil {
+		return slErr("pa nonce", err)
+	} else if hit {
+		return ErrSellerPayoutDuplicateNonce
+	}
+	return nil
+}
+
+func recordSellerPayoutAttemptTx(ctx context.Context, c *sql.Conn, pid, ntx, st string) error {
+	if err := checkSellerPayoutTxHashUnusedTx(ctx, c, "", ntx); err != nil {
+		return err
+	}
+	if _, err := c.ExecContext(ctx, `INSERT INTO seller_payout_tx_attempts (payout_id,tx_hash,recorded_at_utc) VALUES (?,?,?)`, pid, ntx, st); err != nil {
+		if strings.Contains(err.Error(), "UNIQUE constraint") {
+			return ErrSellerPayoutDuplicateTxHash
+		}
+		return slErr("tx attempt", err)
+	}
+	return nil
+}
+
+func (s *Store) FailSellerPayoutAndRelease(ctx context.Context, pid, rsn string, now time.Time) (SellerPayout, error) {
+	pid, rsn = strings.TrimSpace(pid), strings.TrimSpace(rsn)
+	if pid == "" {
+		return SellerPayout{}, ErrSellerLedgerInvalid
+	}
+	st := formatSellerLedgerTime(now)
+	return s.withPayoutTx(ctx, pid, func(c *sql.Conn, cur SellerPayout) (bool, error) {
+		if cur.Status == SellerPayoutStatusFailed && cur.TxHash == "" && cur.FailureReason == rsn {
+			return true, nil
+		}
+		if cur.Status != SellerPayoutStatusQueued {
+			return false, ErrSellerPayoutStateInvalid
+		}
+		return false, execSellerPayoutUpdate(ctx, c, `UPDATE seller_payouts SET status='failed',failure_reason=?,updated_at_utc=? WHERE payout_id=? AND status='queued'`, rsn, st, pid)
+	})
+}
+
+func (s *Store) MarkSellerPayoutPaid(ctx context.Context, payoutID, expectedFrom, txHash string, now time.Time, verifier BaseTransferVerifier) (SellerPayout, error) {
+	return s.finalizeSellerPayoutPaid(ctx, payoutID, expectedFrom, txHash, "", now, verifier, false)
+}
+
+func (s *Store) OperatorReconcileSettledSelfDealingPaid(ctx context.Context, payoutID, expectedFrom, txHash, operatorReason string, now time.Time, verifier BaseTransferVerifier) (SellerPayout, error) {
+	rsn := strings.TrimSpace(operatorReason)
+	if rsn == "" {
+		return SellerPayout{}, ErrSellerLedgerInvalid
+	}
+	return s.finalizeSellerPayoutPaid(ctx, payoutID, expectedFrom, txHash, "operator_reconciled:"+rsn, now, verifier, true)
+}
+
+func checkTreasuryMatch(cur SellerPayout, expectedFrom string) (string, error) {
+	if cur.TreasuryAddress == "" {
+		return "", ErrSellerTransferVerifierUnavailable
+	}
+	if exp := strings.TrimSpace(expectedFrom); exp != "" && !strings.EqualFold(cur.TreasuryAddress, exp) {
+		return "", ErrSellerPayoutStateInvalid
+	}
+	return cur.TreasuryAddress, nil
+}
+
+func submittedPayoutFrom(cur SellerPayout, expectedFrom string) (string, error) {
+	if cur.Status != SellerPayoutStatusSubmitted || cur.TxHash == "" {
+		return "", ErrSellerPayoutStateInvalid
+	}
+	tr, err := checkTreasuryMatch(cur, expectedFrom)
+	if err != nil {
+		return "", err
+	}
+	if cur.MinBlockNumber == 0 {
+		return "", ErrSellerTransferVerificationFailed
+	}
+	return tr, nil
+}
+
+func (s *Store) OperatorReleaseDroppedSubmittedPayout(ctx context.Context, payoutID, expectedFrom, cancelTxHash, operatorReason string, now time.Time, verifier BaseTransferVerifier) (SellerPayout, error) {
+	pid, opRsn := strings.TrimSpace(payoutID), strings.TrimSpace(operatorReason)
+	if pid == "" || opRsn == "" {
+		return SellerPayout{}, ErrSellerLedgerInvalid
+	}
+	var nc string
+	if strings.TrimSpace(cancelTxHash) != "" {
+		var err error
+		if nc, err = validateTxHashHex(cancelTxHash); err != nil {
+			return SellerPayout{}, ErrSellerLedgerInvalid
+		}
+	}
+	if verifier == nil {
+		return SellerPayout{}, ErrSellerTransferVerifierUnavailable
+	}
+	cur, err := scanSellerPayoutTx(ctx, s.db, pid)
+	if err != nil {
+		return SellerPayout{}, err
+	}
+	wf, err := submittedPayoutFrom(cur, expectedFrom)
+	if err != nil {
+		return SellerPayout{}, err
+	}
+	if nc != "" && (cur.Mode != "sponsored" || cur.TxNonce < 0 || strings.EqualFold(cur.TxHash, nc)) {
+		return SellerPayout{}, ErrSellerPayoutStateInvalid
+	}
+	att, err := listSellerPayoutAttemptHashesTx(ctx, s.db, pid, cur.TxHash)
+	if err != nil {
+		return SellerPayout{}, err
+	}
+	if len(att) != 1 {
+		return SellerPayout{}, ErrSellerPayoutStateInvalid
+	}
+	if ok, vErr := verifier.VerifyBaseTxInvalidated(ctx, att[0], wf, cur.TxNonce, nc, cur.MinBlockNumber); vErr != nil {
+		return SellerPayout{}, fmt.Errorf("%w: %v", ErrSellerTransferVerifierUnavailable, vErr)
+	} else if !ok {
+		return SellerPayout{}, ErrSellerTransferVerificationFailed
+	}
+	st, rsn := formatSellerLedgerTime(now), "operator_dropped_released:"+opRsn
+	return s.withPayoutTx(ctx, pid, func(c *sql.Conn, l SellerPayout) (bool, error) {
+		if l.Status != SellerPayoutStatusSubmitted || !strings.EqualFold(l.TxHash, cur.TxHash) || l.TxNonce != cur.TxNonce {
+			return false, ErrSellerPayoutStateInvalid
+		}
+		if la, err := listSellerPayoutAttemptHashesTx(ctx, c, pid, l.TxHash); err != nil {
+			return false, err
+		} else if len(la) != 1 || la[0] != att[0] {
+			return false, ErrSellerPayoutStateInvalid
+		}
+		if nc != "" {
+			if err := recordSellerPayoutAttemptTx(ctx, c, pid, nc, st); err != nil {
+				return false, err
+			}
+		}
+		return false, execSellerPayoutUpdate(ctx, c, `UPDATE seller_payouts SET status='failed',failure_reason=?,updated_at_utc=? WHERE payout_id=? AND status='submitted'`, rsn, st, pid)
+	})
+}
+
+func listSellerPayoutAttemptHashesTx(ctx context.Context, q allowanceDB, pid, primary string) ([]string, error) {
+	seen, out := make(map[string]struct{}), []string(nil)
+	if h := strings.ToLower(strings.TrimSpace(primary)); h != "" {
+		seen[h], out = struct{}{}, append(out, h)
+	}
+	rows, err := q.QueryContext(ctx, `SELECT lower(tx_hash) FROM seller_payout_tx_attempts WHERE payout_id=? ORDER BY recorded_at_utc ASC,lower(tx_hash) ASC`, pid)
+	if err != nil {
+		return nil, slErr("attempts", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var h string
+		if err := rows.Scan(&h); err != nil {
+			return nil, slErr("scan attempt", err)
+		}
+		if _, ok := seen[h]; h != "" && !ok {
+			seen[h], out = struct{}{}, append(out, h)
+		}
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) finalizeSellerPayoutPaid(ctx context.Context, pid, expectedFrom, txHash, rsn string, now time.Time, v BaseTransferVerifier, skipSD bool) (SellerPayout, error) {
+	pid = strings.TrimSpace(pid)
+	ntx, err := validateTxHashHex(txHash)
+	if err != nil || pid == "" {
+		return SellerPayout{}, ErrSellerLedgerInvalid
+	}
+	if v == nil {
+		return SellerPayout{}, ErrSellerTransferVerifierUnavailable
+	}
+	cur, err := scanSellerPayoutTx(ctx, s.db, pid)
+	if err != nil {
+		return SellerPayout{}, err
+	}
+	if cur.Status == SellerPayoutStatusPaid && strings.EqualFold(cur.TxHash, ntx) && cur.FailureReason == rsn {
+		_, err = checkTreasuryMatch(cur, expectedFrom)
+		return cur, err
+	}
+	wf, err := submittedPayoutFrom(cur, expectedFrom)
+	if err != nil {
+		return SellerPayout{}, err
+	}
+	if !strings.EqualFold(cur.TxHash, ntx) {
+		return SellerPayout{}, ErrSellerPayoutStateInvalid
+	}
+	ok, err := v.VerifyBaseUSDCTransfer(ctx, ntx, wf, cur.PayoutAddress, cur.AmountCredits, cur.MinBlockNumber)
+	if err != nil {
+		return SellerPayout{}, fmt.Errorf("%w: %v", ErrSellerTransferVerifierUnavailable, err)
+	}
+	if !ok {
+		return SellerPayout{}, ErrSellerTransferVerificationFailed
+	}
+	st := formatSellerLedgerTime(now)
+	return s.withPayoutTx(ctx, pid, func(c *sql.Conn, l SellerPayout) (bool, error) {
+		if l.Status == SellerPayoutStatusPaid && strings.EqualFold(l.TxHash, ntx) && l.FailureReason == rsn {
+			return true, nil
+		}
+		if l.Status != SellerPayoutStatusSubmitted || l.TxHash == "" || !strings.EqualFold(l.TxHash, ntx) {
+			return false, ErrSellerPayoutStateInvalid
+		}
+		if err := sellerLedgerSteps(
+			func() error { _, _, _, _, _, err := sellerBalancesTx(ctx, c, l.SellerAccountID, now); return err },
+			func() error {
+				if skipSD {
+					return nil
+				}
+				return ensureSellerPayoutWalletSafeTx(ctx, c, l.SellerAccountID, l.PayoutAddress)
+			},
+			func() error { return checkSellerPayoutTxHashUnusedTx(ctx, c, pid, ntx) },
+		); err != nil {
+			return false, err
+		}
+		return false, execSellerPayoutUpdate(ctx, c, `UPDATE seller_payouts SET status='paid',failure_reason=?,updated_at_utc=?,paid_at_utc=? WHERE payout_id=? AND status='submitted' AND lower(tx_hash)=?`, rsn, st, st, pid, ntx)
+	})
+}

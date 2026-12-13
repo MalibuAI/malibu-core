@@ -36,6 +36,7 @@ Drift lock: [`golden/drift-lock.json`](golden/drift-lock.json)
 | `provider-payouts` | EIP-712 wallet, payout attempts, ledger claim, rewards | `golden/specs/provider-payouts.{spec,broken}.json` | `TestGoldenPath_ProviderPayouts_SeededDB` |
 | `receipt-verification` | `verify` CLI, JCS/Ed25519, settlement verdicts | `golden/specs/receipt-verification.{spec,broken}.json` | `TestGoldenPath_ReceiptVerification_SeededDB` |
 | `trust-pools` | Trust pool lifecycle, creator proxy, relay-blind privacy | `golden/specs/trust-pools.{spec,broken}.json` | `TestGoldenPath_TrustPools_SeededDB` |
+| `seller-ledger` | Seller earnings, bound Base wallet, USDC payouts | `golden/specs/seller-ledger.{spec,broken}.json` | `TestGoldenPath_SellerLedger_SeededDB` |
 
 ## Core Laws (ADRs)
 

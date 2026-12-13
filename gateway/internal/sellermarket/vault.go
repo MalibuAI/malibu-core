@@ -125,7 +125,9 @@ func NewVaultFromEnv() (*Vault, error) {
 }
 
 // NewVaultFromEnvName loads KEK(s) from the named environment variable
-// (accepting a single raw key as "k1" or comma-separated "kid:key" pairs, first = primary).
+// (accepting a single raw key as "k1" or comma-separated "kid:key" pairs, first = primary),
+// optional `<envName>_PREVIOUS` entries (fails closed on duplicate kid), and
+// requires `MALIBU_SELLER_VAULT_FINGERPRINT_KEK` so fingerprints never change across rotations.
 func NewVaultFromEnvName(envName string) (*Vault, error) {
 	name := strings.TrimSpace(envName)
 	if name == "" {
@@ -145,17 +147,19 @@ func NewVaultFromEnvName(envName string) (*Vault, error) {
 			return nil, err
 		}
 		for k, v := range prevKeys {
-			if _, exists := keys[k]; !exists {
-				keys[k] = v
+			if _, exists := keys[k]; exists {
+				return nil, fmt.Errorf("%w: duplicate key id %q across primary and _PREVIOUS (prefix new primary as e.g. k2:<key>)", ErrVaultKEKInvalid, k)
 			}
+			keys[k] = v
 		}
 	}
-	var fpSource []byte
-	if fpRaw := strings.TrimSpace(os.Getenv(EnvVaultFingerprintKEK)); fpRaw != "" {
-		fpSource, err = decodeKEK(fpRaw)
-		if err != nil {
-			return nil, err
-		}
+	fpRaw := strings.TrimSpace(os.Getenv(EnvVaultFingerprintKEK))
+	if fpRaw == "" {
+		return nil, ErrVaultFingerprintMissing
+	}
+	fpSource, err := decodeKEK(fpRaw)
+	if err != nil {
+		return nil, err
 	}
 	return newVaultKeyringWithFP(primaryKID, keys, fpSource)
 }

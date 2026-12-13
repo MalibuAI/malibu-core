@@ -230,8 +230,8 @@ func probeModelMatches(expected ProviderModel, reported string) bool {
 		if rep == base {
 			return true
 		}
-		// Accept only strict dated/versioned snapshots (e.g. gpt-5-4-2026-08-01 or claude-opus-4-6-20260514),
-		// rejecting weaker-variant suffixes like -mini, -nano, -lite, or -flash.
+		// Accept only strict dated/versioned snapshot suffixes, rejecting weaker-variant
+		// suffixes like -mini, -nano, -lite, or -flash.
 		if strings.HasPrefix(rep, base+"-") {
 			suffix := strings.TrimPrefix(rep, base+"-")
 			if probeSnapshotSuffixRe.MatchString(suffix) {

@@ -298,6 +298,7 @@ func TestDecodeKEKAndNewVaultFromEnv(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("TEST_SELLER_KEK", tc.val)
+			t.Setenv(EnvVaultFingerprintKEK, stdB64)
 			v, err := NewVaultFromEnvName("TEST_SELLER_KEK")
 			if err != nil {
 				t.Fatalf("NewVaultFromEnvName(%s): %v", tc.name, err)
@@ -322,16 +323,28 @@ func TestDecodeKEKAndNewVaultFromEnv(t *testing.T) {
 		t.Fatal("expected error for wrong-length KEK")
 	}
 
-	// Unpinned multi-key rotation MUST fail closed so KeyFingerprint never shifts silently.
+	// Unpinned single-key and multi-key env vaults MUST fail closed without EnvVaultFingerprintKEK.
 	k1 := bytes.Repeat([]byte{0x11}, 32)
 	k2 := bytes.Repeat([]byte{0x22}, 32)
-	t.Setenv("TEST_SELLER_KEK", "k2:"+base64.StdEncoding.EncodeToString(k2)+",k1:"+base64.StdEncoding.EncodeToString(k1))
+	t.Setenv("TEST_SELLER_KEK", base64.StdEncoding.EncodeToString(k1))
 	t.Setenv(EnvVaultFingerprintKEK, "")
+	if _, err := NewVaultFromEnvName("TEST_SELLER_KEK"); !errors.Is(err, ErrVaultFingerprintMissing) {
+		t.Fatalf("expected ErrVaultFingerprintMissing for single-key env without pinned fingerprint secret, got %v", err)
+	}
+	t.Setenv("TEST_SELLER_KEK", "k2:"+base64.StdEncoding.EncodeToString(k2)+",k1:"+base64.StdEncoding.EncodeToString(k1))
 	if _, err := NewVaultFromEnvName("TEST_SELLER_KEK"); !errors.Is(err, ErrVaultFingerprintMissing) {
 		t.Fatalf("expected ErrVaultFingerprintMissing when rotating KEK without pinned fingerprint secret, got %v", err)
 	}
 
-	// KEK keyring rotation with pinned fingerprint secret: decrypt ciphertexts from previous k1 after promoting k2.
+	// Raw primary + raw _PREVIOUS collide on default kid "k1" and must fail closed instead of dropping old key.
+	t.Setenv(EnvVaultFingerprintKEK, base64.StdEncoding.EncodeToString(k1))
+	t.Setenv("TEST_SELLER_KEK", base64.StdEncoding.EncodeToString(k2))
+	t.Setenv("TEST_SELLER_KEK_PREVIOUS", base64.StdEncoding.EncodeToString(k1))
+	if _, err := NewVaultFromEnvName("TEST_SELLER_KEK"); !errors.Is(err, ErrVaultKEKInvalid) {
+		t.Fatalf("expected ErrVaultKEKInvalid on duplicate kid across primary and _PREVIOUS, got %v", err)
+	}
+
+	// Rotation via k2:<new> + _PREVIOUS=<old_raw> (or inline k2:...,k1:...) decrypts k1 ciphertexts cleanly.
 	v1, err := NewVaultKeyring("k1", map[string][]byte{"k1": k1})
 	if err != nil {
 		t.Fatalf("NewVaultKeyring k1: %v", err)
@@ -341,13 +354,14 @@ func TestDecodeKEKAndNewVaultFromEnv(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Encrypt v1: %v", err)
 	}
-	t.Setenv(EnvVaultFingerprintKEK, base64.StdEncoding.EncodeToString(k1))
+	t.Setenv("TEST_SELLER_KEK", "k2:"+base64.StdEncoding.EncodeToString(k2))
+	t.Setenv("TEST_SELLER_KEK_PREVIOUS", base64.StdEncoding.EncodeToString(k1))
 	v2, err := NewVaultFromEnvName("TEST_SELLER_KEK")
 	if err != nil {
-		t.Fatalf("NewVaultFromEnvName rotated: %v", err)
+		t.Fatalf("NewVaultFromEnvName rotated with _PREVIOUS: %v", err)
 	}
 	if got, err := v2.Decrypt(ctK1, aad); err != nil || got != "sk-rotate-old" {
-		t.Fatalf("rotated vault failed to decrypt k1 ciphertext: got=%q err=%v", got, err)
+		t.Fatalf("rotated vault failed to decrypt k1 ciphertext via _PREVIOUS: got=%q err=%v", got, err)
 	}
 	if v2.KeyFingerprint("sk-same") != v1.KeyFingerprint("sk-same") {
 		t.Fatal("expected pinned EnvVaultFingerprintKEK to preserve stable key fingerprints across rotation")

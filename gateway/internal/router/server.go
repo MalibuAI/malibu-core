@@ -150,17 +150,18 @@ type Server struct {
 	mediaFundedStores atomic.Int64
 	// Video jobs (media_videos.go): this process's lease owner id, the
 	// last prune, and the content download limiter.
-	videoOwnerOnce     sync.Once
-	videoOwnerID       string
-	videoPrunedAt      time.Time
-	videoPruneMu       sync.Mutex
-	videoDownloads     imageJobLimiter
-	imageJobs          imageJobLimiter
-	imageDrain         imageDrainState
-	prepaidZeroProbeMu sync.Mutex
-	prepaidZeroProbe   map[string]time.Time
-	rateCardDerivedMu  sync.Mutex
-	rateCardDerived    *publicRateCardDerivedCache
+	videoOwnerOnce         sync.Once
+	videoOwnerID           string
+	videoPrunedAt          time.Time
+	videoPruneMu           sync.Mutex
+	videoDownloads         imageJobLimiter
+	imageJobs              imageJobLimiter
+	imageDrain             imageDrainState
+	prepaidZeroProbeMu     sync.Mutex
+	prepaidZeroProbe       map[string]time.Time
+	prepaidWalletSyncProbe map[string]time.Time
+	rateCardDerivedMu      sync.Mutex
+	rateCardDerived        *publicRateCardDerivedCache
 
 	publicModelsMu         sync.Mutex
 	publicModelsPayload    []byte

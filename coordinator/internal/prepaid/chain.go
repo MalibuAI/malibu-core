@@ -94,21 +94,21 @@ func findPaymentOn(ctx context.Context, rpc chain, p billing.PrepaidPayment) (tx
 	return "", len(hashes) > 0 || to == p.FromBlock+paymentBlocks, nil
 }
 
-// paymentStartBlock is the newest block any endpoint knows: the payment must be
-// mined after it.
-func paymentStartBlock(ctx context.Context, rpcs []chain) (uint64, error) {
-	var lowest, highest uint64
+func checkBaseRPCHeads(ctx context.Context, rpcs []chain) (lowest, highest uint64, err error) {
+	if len(rpcs) == 0 {
+		return 0, 0, errors.New("no Base RPC endpoint configured")
+	}
 	for i, rpc := range rpcs {
 		id, err := rpc.ChainID(ctx)
 		if err != nil {
-			return 0, err
+			return 0, 0, err
 		}
 		if id != 8453 {
-			return 0, fmt.Errorf("RPC endpoint is chain %d, not Base", id)
+			return 0, 0, fmt.Errorf("RPC endpoint is chain %d, not Base", id)
 		}
 		head, err := rpc.BlockNumber(ctx)
 		if err != nil {
-			return 0, err
+			return 0, 0, err
 		}
 		if i == 0 || head < lowest {
 			lowest = head
@@ -116,9 +116,26 @@ func paymentStartBlock(ctx context.Context, rpcs []chain) (uint64, error) {
 		highest = max(highest, head)
 	}
 	if highest-lowest > maxHeadGap {
-		return 0, fmt.Errorf("Base RPC endpoints are %d blocks apart", highest-lowest)
+		return 0, 0, fmt.Errorf("Base RPC endpoints are %d blocks apart", highest-lowest)
 	}
-	return highest, nil
+	return lowest, highest, nil
+}
+
+// paymentStartBlock is the newest block any endpoint knows: the payment must be
+// mined after it.
+func paymentStartBlock(ctx context.Context, rpcs []chain) (uint64, error) {
+	_, highest, err := checkBaseRPCHeads(ctx, rpcs)
+	return highest, err
+}
+
+// paymentStartBlockMin returns the lowest verified Base head block across all RPCs,
+// ensuring dedicated HD deposit addresses never skip immediate transfers due to RPC skew.
+func paymentStartBlockMin(ctx context.Context, rpcs []chain) (uint64, error) {
+	if len(rpcs) < 2 {
+		return 0, errors.New("at least two Base RPC endpoints are required")
+	}
+	lowest, _, err := checkBaseRPCHeads(ctx, rpcs)
+	return lowest, err
 }
 
 // paidBy reports whether the transaction used the payment's authorization to
@@ -244,14 +261,22 @@ func verifyBaseHDTransferTx(
 		minConfirmations = confirmations
 	}
 	var (
-		firstOK       bool
-		fromLower     string
-		amountCredits int64
-		blockNumber   uint64
-		minConfs      uint64
-		hintBlock     uint64
+		firstOK        bool
+		fromLower      string
+		amountCredits  int64
+		blockNumber    uint64
+		firstBlockHash string
+		minConfs       uint64
+		hintBlock      uint64
 	)
 	for i, rpc := range rpcs {
+		chainID, cErr := rpc.ChainID(ctx)
+		if cErr != nil {
+			return directTransferVerification{blockNumber: hintBlock, retryable: true, err: cErr}
+		}
+		if chainID != 8453 {
+			return directTransferVerification{blockNumber: hintBlock, retryable: true, err: fmt.Errorf("RPC endpoint is chain %d, not Base", chainID)}
+		}
 		head, err := rpc.BlockNumber(ctx)
 		if err != nil {
 			return directTransferVerification{blockNumber: hintBlock, retryable: true, err: err}
@@ -266,6 +291,12 @@ func verifyBaseHDTransferTx(
 		if receipt == nil || receipt.BlockNumber == 0 {
 			return directTransferVerification{blockNumber: hintBlock, final: false, retryable: true}
 		}
+		if receipt.TxHash != "" && !strings.EqualFold(receipt.TxHash, txHash) {
+			return directTransferVerification{blockNumber: hintBlock, retryable: true, err: errors.New("Base RPC returned mismatched receipt tx hash")}
+		}
+		if strings.TrimSpace(receipt.BlockHash) == "" {
+			return directTransferVerification{blockNumber: hintBlock, retryable: true, err: errors.New("Base RPC receipt missing block hash")}
+		}
 		var confs uint64
 		if head >= receipt.BlockNumber {
 			confs = head - receipt.BlockNumber
@@ -275,10 +306,10 @@ func verifyBaseHDTransferTx(
 		}
 		sender, amt, ok := payout.ParseUSDCTransferReceipt(receipt, payToLower)
 		if i == 0 {
-			firstOK, fromLower, amountCredits, blockNumber = ok, sender, amt, receipt.BlockNumber
+			firstOK, fromLower, amountCredits, blockNumber, firstBlockHash = ok, sender, amt, receipt.BlockNumber, receipt.BlockHash
 			continue
 		}
-		if ok != firstOK || receipt.BlockNumber != blockNumber || (ok && (sender != fromLower || amt != amountCredits)) {
+		if ok != firstOK || receipt.BlockNumber != blockNumber || !strings.EqualFold(receipt.BlockHash, firstBlockHash) || (ok && (sender != fromLower || amt != amountCredits)) {
 			blk := hintBlock
 			if blockNumber > 0 && (blk == 0 || blockNumber < blk) {
 				blk = blockNumber
@@ -292,21 +323,29 @@ func verifyBaseHDTransferTx(
 			}
 		}
 	}
-	if minConfs < uint64(minConfirmations) {
-		return directTransferVerification{
-			blockNumber:   blockNumber,
-			confirmations: minConfs,
-			final:         false,
-			retryable:     true,
-		}
-	}
 	if !firstOK {
+		if minConfs < confirmations {
+			return directTransferVerification{
+				blockNumber:   blockNumber,
+				confirmations: minConfs,
+				final:         false,
+				retryable:     true,
+			}
+		}
 		return directTransferVerification{
 			blockNumber:   blockNumber,
 			confirmations: minConfs,
 			final:         true,
 			retryable:     false,
 			err:           errDirectTransferNotCreditable,
+		}
+	}
+	if minConfs < uint64(minConfirmations) {
+		return directTransferVerification{
+			blockNumber:   blockNumber,
+			confirmations: minConfs,
+			final:         false,
+			retryable:     true,
 		}
 	}
 	if minDepositCredits > 0 && amountCredits < minDepositCredits {

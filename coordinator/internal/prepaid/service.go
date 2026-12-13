@@ -42,11 +42,14 @@ const (
 	chargeInterval     = 20 * time.Second
 	// pendingPerTick bounds the RPC calls of one background check.
 	pendingPerTick              = 20
-	baseHDWatchPerTick          = 10
-	baseHDWatchWindow           = 2 * time.Hour
+	baseHDWatchPerTick          = 15
+	baseHDWatchWindow           = 24 * time.Hour
+	baseHDWatchRefreshInterval  = 5 * time.Minute
 	baseHDVerifyPerTick         = 10
 	baseHDVerifyPerAddressTick  = 4
 	baseHDReconcileTickBudget   = 8 * time.Second
+	baseHDPerAddressTimeout     = 2 * time.Second
+	baseHDScanOverlapBlocks     = 3
 	tronWatchPerTick            = 20
 	tronWatchWindow             = 2 * time.Hour
 	tronVerifyPerTick           = 10
@@ -103,12 +106,15 @@ type TronDepositStore interface {
 type BaseHDDepositStore interface {
 	GetOrCreateBaseDepositAddress(ctx context.Context, accountID string, derive func(index uint32) (string, string, error), fromBlock uint64, now time.Time) (billing.BaseDepositAddress, error)
 	GetBaseDepositAddress(ctx context.Context, accountID string) (billing.BaseDepositAddress, error)
+	HasBaseDepositAddress(ctx context.Context, addrLower string) (bool, error)
+	RefreshBaseHDWatchViewedIfStale(ctx context.Context, accountID string, minAge time.Duration, now time.Time) error
 	RecentlyViewedBaseDepositAddresses(ctx context.Context, since time.Time, limit int) ([]billing.BaseDepositAddress, error)
 	TouchBaseHDWatchCheck(ctx context.Context, accountID string, scannedToBlock uint64, now time.Time) error
 	IsBaseHDDepositCreditedToAccount(ctx context.Context, accountID, payToLower, txHashLower string) (bool, error)
 	CreditedBaseHDDepositTxHashes(ctx context.Context, payToLower string, txHashes []string) (map[string]bool, error)
 	RejectedBaseHDDepositTxHashes(ctx context.Context, accountID string, txHashes []string, currentMinDepositCredits int64) (map[string]bool, error)
-	RecordRejectedBaseHDDepositTx(ctx context.Context, accountID, txHashLower, reason string, minDepositCredits int64, now time.Time) error
+	ReevaluableBaseHDRejectedTxHashes(ctx context.Context, accountID string, currentMinDepositCredits int64, limit int) ([]string, error)
+	RecordRejectedBaseHDDepositTx(ctx context.Context, accountID, txHashLower, reason string, minDepositCredits int64, blockNumber uint64, now time.Time) error
 	CreditBaseHDDeposit(ctx context.Context, accountID, payerLower, payToLower, txHashLower string, amountCredits int64, blockNumber uint64, now time.Time) (int64, error)
 }
 
@@ -185,16 +191,36 @@ func New(cfg Config, store Store) *Service {
 		s.rpcs = append(s.rpcs, payout.NewHTTPRPCClient(url, fmt.Sprintf("prepaid-%d", i), func() string { return "" }, 10*time.Second))
 	}
 	if xpub := strings.TrimSpace(cfg.BaseHD.XPub); xpub != "" {
-		if tronXPub := strings.TrimSpace(cfg.Tron.XPub); tronXPub != "" && xpub == tronXPub {
-			s.cfg.Logger.Error().Msg("prepaid base_hd xpub must differ from tron xpub; Base HD deposits disabled")
-		} else if hd, err := ParseBaseXPub(xpub); err != nil {
+		if hd, err := ParseBaseXPub(xpub); err != nil {
 			s.cfg.Logger.Error().Err(err).Msg("prepaid base_hd xpub invalid; Base HD deposits disabled")
 		} else {
-			s.baseHD = hd
-			s.baseHDMinConfirmations = max(cfg.BaseHD.MinConfirmations, confirmations)
-			s.baseHDMinDepositCredits = cfg.BaseHD.MinDepositCredits
-			if s.baseHDMinDepositCredits <= 0 {
-				s.baseHDMinDepositCredits = 1_000_000
+			if tronXPub := strings.TrimSpace(cfg.Tron.XPub); tronXPub != "" {
+				if tronParsed, tErr := ParseTronXPub(tronXPub); (tErr == nil && hd.SameKeyMaterial(tronParsed)) || xpub == tronXPub {
+					s.cfg.Logger.Error().Msg("prepaid base_hd xpub must differ from tron xpub; Base HD deposits disabled")
+					hd = nil
+				}
+			}
+			if hd != nil && s.cfg.PayTo != "" {
+				if bs, ok := store.(BaseHDDepositStore); ok {
+					cctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+					collides, cErr := bs.HasBaseDepositAddress(cctx, s.cfg.PayTo)
+					cancel()
+					if cErr != nil {
+						s.cfg.Logger.Error().Err(cErr).Msg("prepaid base_hd pay_to collision check failed; Base HD deposits disabled")
+						hd = nil
+					} else if collides {
+						s.cfg.Logger.Error().Msg("prepaid pay_to collides with existing Base HD deposit address; Base HD deposits disabled")
+						hd = nil
+					}
+				}
+			}
+			if hd != nil {
+				s.baseHD = hd
+				s.baseHDMinConfirmations = max(cfg.BaseHD.MinConfirmations, confirmations)
+				s.baseHDMinDepositCredits = cfg.BaseHD.MinDepositCredits
+				if s.baseHDMinDepositCredits <= 0 {
+					s.baseHDMinDepositCredits = 1_000_000
+				}
 			}
 		}
 	}
@@ -524,6 +550,7 @@ func (s *Service) writeBalance(w http.ResponseWriter, r *http.Request, accountID
 		if bs, ok := s.store.(BaseHDDepositStore); ok {
 			if addr, aErr := bs.GetBaseDepositAddress(r.Context(), accountID); aErr == nil {
 				baseHDMeta["deposit_address"] = addr.DepositAddress
+				_ = bs.RefreshBaseHDWatchViewedIfStale(r.Context(), accountID, baseHDWatchRefreshInterval, s.now().UTC())
 			}
 		}
 		body["base_hd"] = baseHDMeta
@@ -611,7 +638,7 @@ func (s *Service) deriveDistinctBaseHDAddress(index uint32) (string, string, err
 		return "", "", err
 	}
 	if s.cfg.PayTo != "" && strings.EqualFold(lowerAddr, s.cfg.PayTo) {
-		return "", "", errors.New("derived Base HD address collided with shared PayTo address")
+		return "", "", billing.ErrBaseAddressCollidesPayTo
 	}
 	return eip55Addr, lowerAddr, nil
 }
@@ -638,6 +665,17 @@ func (s *Service) reconcileBaseHDDeposits(ctx context.Context, bs BaseHDDepositS
 	effConfs := uint64(max(s.baseHDMinConfirmations, confirmations))
 	var minHead uint64
 	for i, rpc := range s.rpcs {
+		chainID, cErr := rpc.ChainID(baseCtx)
+		if cErr != nil {
+			if ctx.Err() == nil {
+				s.cfg.Logger.Warn().Err(cErr).Msg("base hd watcher chain_id lookup failed")
+			}
+			return
+		}
+		if chainID != 8453 {
+			s.cfg.Logger.Warn().Uint64("chain_id", chainID).Msg("base hd watcher skipping non-Base RPC")
+			return
+		}
 		h, hErr := rpc.BlockNumber(baseCtx)
 		if hErr != nil {
 			if ctx.Err() == nil {
@@ -659,34 +697,63 @@ func (s *Service) reconcileBaseHDDeposits(ctx context.Context, bs BaseHDDepositS
 		if baseCtx.Err() != nil || verifiedThisTick >= baseHDVerifyPerTick {
 			return
 		}
+		addrCtx, addrCancel := context.WithTimeout(baseCtx, baseHDPerAddressTimeout)
 		startFrom := max(addr.FromBlock, addr.LastCheckedBlock)
 		from := startFrom + 1
-		if from > confirmedTip {
-			_ = bs.TouchBaseHDWatchCheck(ctx, addr.AccountID, addr.LastCheckedBlock, s.now().UTC())
-			continue
-		}
-		to := min(confirmedTip, from+2_000-1)
-		candidates, discErr := s.discoverBaseHDTxHashes(baseCtx, addr.DepositAddressLow, from, to)
-		if discErr != nil {
-			if ctx.Err() == nil {
-				s.cfg.Logger.Warn().Err(discErr).Str("account_id", addr.AccountID).Msg("base hd log discovery failed")
+		var (
+			effectiveTo uint64
+			candidates  []string
+		)
+		if from <= confirmedTip {
+			to := min(confirmedTip, from+2_000-1)
+			discovered, effTo, discErr := s.discoverBaseHDTxHashesAdaptive(addrCtx, addr.DepositAddressLow, from, to)
+			if discErr != nil {
+				addrCancel()
+				if ctx.Err() == nil {
+					s.cfg.Logger.Warn().Err(discErr).Str("account_id", addr.AccountID).Msg("base hd log discovery failed")
+				}
+				_ = bs.TouchBaseHDWatchCheck(ctx, addr.AccountID, addr.LastCheckedBlock, s.now().UTC())
+				continue
 			}
-			continue
+			effectiveTo = effTo
+			candidates = discovered
+		} else {
+			effectiveTo = startFrom
 		}
-		safeWatermark := to
+
+		// Include prior below_min_deposit rejections eligible under a lowered min_deposit_credits.
+		if reeval, rErr := bs.ReevaluableBaseHDRejectedTxHashes(addrCtx, addr.AccountID, s.baseHDMinDepositCredits, baseHDVerifyPerAddressTick); rErr == nil && len(reeval) > 0 {
+			seen := make(map[string]struct{}, len(candidates)+len(reeval))
+			for _, h := range candidates {
+				seen[h] = struct{}{}
+			}
+			for _, h := range reeval {
+				if _, dup := seen[h]; !dup {
+					seen[h] = struct{}{}
+					candidates = append(candidates, h)
+				}
+			}
+		}
+
+		safeWatermark := effectiveTo
+		hadInterrupt := false
 		if len(candidates) > 0 {
-			alreadyCredited, cErr := bs.CreditedBaseHDDepositTxHashes(baseCtx, addr.DepositAddressLow, candidates)
+			alreadyCredited, cErr := bs.CreditedBaseHDDepositTxHashes(addrCtx, addr.DepositAddressLow, candidates)
 			if cErr != nil {
+				addrCancel()
 				if ctx.Err() == nil {
 					s.cfg.Logger.Warn().Err(cErr).Str("account_id", addr.AccountID).Msg("base hd credited hash check failed")
 				}
+				_ = bs.TouchBaseHDWatchCheck(ctx, addr.AccountID, addr.LastCheckedBlock, s.now().UTC())
 				continue
 			}
-			alreadyRejected, rErr := bs.RejectedBaseHDDepositTxHashes(baseCtx, addr.AccountID, candidates, s.baseHDMinDepositCredits)
+			alreadyRejected, rErr := bs.RejectedBaseHDDepositTxHashes(addrCtx, addr.AccountID, candidates, s.baseHDMinDepositCredits)
 			if rErr != nil {
+				addrCancel()
 				if ctx.Err() == nil {
 					s.cfg.Logger.Warn().Err(rErr).Str("account_id", addr.AccountID).Msg("base hd rejected hash check failed")
 				}
+				_ = bs.TouchBaseHDWatchCheck(ctx, addr.AccountID, addr.LastCheckedBlock, s.now().UTC())
 				continue
 			}
 			verifiedForAddr := 0
@@ -694,15 +761,17 @@ func (s *Service) reconcileBaseHDDeposits(ctx context.Context, bs BaseHDDepositS
 				if alreadyCredited[txHash] || alreadyRejected[txHash] {
 					continue
 				}
-				if baseCtx.Err() != nil || verifiedThisTick >= baseHDVerifyPerTick || verifiedForAddr >= baseHDVerifyPerAddressTick {
-					// Keep watermark pinned before any unverified candidates so none can be skipped.
+				if addrCtx.Err() != nil || verifiedThisTick >= baseHDVerifyPerTick || verifiedForAddr >= baseHDVerifyPerAddressTick {
+					// Pin watermark before any unverified candidates so none can be skipped.
 					safeWatermark = startFrom
+					hadInterrupt = true
 					break
 				}
 				verifiedThisTick++
 				verifiedForAddr++
-				v := verifyBaseHDTransferTx(baseCtx, s.rpcs, txHash, addr.DepositAddressLow, s.baseHDMinConfirmations, s.baseHDMinDepositCredits)
+				v := verifyBaseHDTransferTx(addrCtx, s.rpcs, txHash, addr.DepositAddressLow, s.baseHDMinConfirmations, s.baseHDMinDepositCredits)
 				if v.retryable || !v.final {
+					hadInterrupt = true
 					if v.blockNumber > startFrom {
 						safeWatermark = min(safeWatermark, v.blockNumber-1)
 					} else {
@@ -716,24 +785,30 @@ func (s *Service) reconcileBaseHDDeposits(ctx context.Context, bs BaseHDDepositS
 					if reason == "below_min_deposit" {
 						rejectThreshold = s.baseHDMinDepositCredits
 					}
-					if recErr := bs.RecordRejectedBaseHDDepositTx(baseCtx, addr.AccountID, txHash, reason, rejectThreshold, s.now().UTC()); recErr != nil && ctx.Err() == nil {
-						s.cfg.Logger.Warn().Err(recErr).Str("account_id", addr.AccountID).Str("tx", txHash).Msg("base hd rejected tx persist failed")
+					if recErr := bs.RecordRejectedBaseHDDepositTx(addrCtx, addr.AccountID, txHash, reason, rejectThreshold, v.blockNumber, s.now().UTC()); recErr != nil {
+						hadInterrupt = true
 						if v.blockNumber > startFrom {
 							safeWatermark = min(safeWatermark, v.blockNumber-1)
 						} else {
 							safeWatermark = startFrom
 						}
+						if ctx.Err() == nil {
+							s.cfg.Logger.Warn().Err(recErr).Str("account_id", addr.AccountID).Str("tx", txHash).Msg("base hd rejected tx persist failed")
+						}
 					}
 					continue
 				}
-				bonus, crErr := bs.CreditBaseHDDeposit(baseCtx, addr.AccountID, v.fromLower, addr.DepositAddressLow, txHash, v.amountCredits, v.blockNumber, s.now().UTC())
+				bonus, crErr := bs.CreditBaseHDDeposit(addrCtx, addr.AccountID, v.fromLower, addr.DepositAddressLow, txHash, v.amountCredits, v.blockNumber, s.now().UTC())
 				if crErr != nil {
-					if !errors.Is(crErr, billing.ErrDepositTxAlreadyUsed) && ctx.Err() == nil {
-						s.cfg.Logger.Warn().Err(crErr).Str("account_id", addr.AccountID).Str("tx", txHash).Msg("base hd deposit auto-credit failed; retrying")
+					if !errors.Is(crErr, billing.ErrDepositTxAlreadyUsed) {
+						hadInterrupt = true
 						if v.blockNumber > startFrom {
 							safeWatermark = min(safeWatermark, v.blockNumber-1)
 						} else {
 							safeWatermark = startFrom
+						}
+						if ctx.Err() == nil {
+							s.cfg.Logger.Warn().Err(crErr).Str("account_id", addr.AccountID).Str("tx", txHash).Msg("base hd deposit auto-credit failed; retrying")
 						}
 					}
 					continue
@@ -741,7 +816,37 @@ func (s *Service) reconcileBaseHDDeposits(ctx context.Context, bs BaseHDDepositS
 				s.cfg.Logger.Info().Str("account_id", addr.AccountID).Int64("credits", v.amountCredits).Int64("bonus", bonus).Str("tx", txHash).Msg("Base HD USDC deposit credited")
 			}
 		}
-		_ = bs.TouchBaseHDWatchCheck(ctx, addr.AccountID, safeWatermark, s.now().UTC())
+		addrCancel()
+
+		advanceTo := addr.LastCheckedBlock
+		if safeWatermark > advanceTo {
+			if !hadInterrupt && safeWatermark == confirmedTip && confirmedTip > baseHDScanOverlapBlocks {
+				overlapTip := max(startFrom, confirmedTip-baseHDScanOverlapBlocks)
+				if overlapTip > advanceTo {
+					advanceTo = overlapTip
+				}
+			} else {
+				advanceTo = safeWatermark
+			}
+		}
+		_ = bs.TouchBaseHDWatchCheck(ctx, addr.AccountID, advanceTo, s.now().UTC())
+	}
+}
+
+// discoverBaseHDTxHashesAdaptive runs discoverBaseHDTxHashes across all RPCs
+// and halves the block range down to 1 block if an RPC returns a range-size or
+// result-limit error, returning the scanned upper block alongside sorted hashes.
+func (s *Service) discoverBaseHDTxHashesAdaptive(ctx context.Context, payToLower string, fromBlock, toBlock uint64) ([]string, uint64, error) {
+	curTo := toBlock
+	for {
+		hashes, err := s.discoverBaseHDTxHashes(ctx, payToLower, fromBlock, curTo)
+		if err == nil {
+			return hashes, curTo, nil
+		}
+		if curTo <= fromBlock || ctx.Err() != nil {
+			return nil, fromBlock, err
+		}
+		curTo = fromBlock + (curTo-fromBlock)/2
 	}
 }
 
@@ -782,17 +887,29 @@ func (s *Service) createBaseHDDepositIntent(w http.ResponseWriter, r *http.Reque
 		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "direct_deposits_unavailable", "Base HD USDC deposits are not enabled")
 		return
 	}
-	fromBlock, bErr := paymentStartBlock(r.Context(), s.rpcs)
-	if bErr != nil {
-		s.cfg.Logger.Warn().Err(bErr).Msg("base hd deposit intent RPC unavailable")
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "prepaid_unavailable", "Base RPC unavailable; retry shortly")
+	addr, err := bs.GetBaseDepositAddress(r.Context(), accountID)
+	if err == nil {
+		if rErr := bs.RefreshBaseHDWatchViewedIfStale(r.Context(), accountID, 0, s.now().UTC()); rErr != nil {
+			s.cfg.Logger.Warn().Err(rErr).Str("account_id", accountID).Msg("refresh base hd watch failed")
+		}
+	} else if !errors.Is(err, billing.ErrBaseDepositAddressNotFound) {
+		s.cfg.Logger.Warn().Err(err).Str("account_id", accountID).Msg("lookup base hd deposit address failed")
+		writeError(w, http.StatusServiceUnavailable, "server_error", "deposit_lookup_failed", "Could not look up Base deposit address; retry shortly")
 		return
-	}
-	addr, err := bs.GetOrCreateBaseDepositAddress(r.Context(), accountID, s.deriveDistinctBaseHDAddress, fromBlock, s.now().UTC())
-	if err != nil {
-		s.cfg.Logger.Warn().Err(err).Str("account_id", accountID).Msg("assign base hd deposit address failed")
-		writeError(w, http.StatusServiceUnavailable, "server_error", "deposit_intent_failed", "Could not assign Base deposit address")
-		return
+	} else {
+		minHead, bErr := paymentStartBlockMin(r.Context(), s.rpcs)
+		if bErr != nil {
+			s.cfg.Logger.Warn().Err(bErr).Msg("base hd deposit intent RPC unavailable")
+			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "prepaid_unavailable", "Base RPC unavailable; retry shortly")
+			return
+		}
+		anchorBlock := minHead - min(minHead, 10)
+		addr, err = bs.GetOrCreateBaseDepositAddress(r.Context(), accountID, s.deriveDistinctBaseHDAddress, anchorBlock, s.now().UTC())
+		if err != nil {
+			s.cfg.Logger.Warn().Err(err).Str("account_id", accountID).Msg("assign base hd deposit address failed")
+			writeError(w, http.StatusServiceUnavailable, "server_error", "deposit_intent_failed", "Could not assign Base deposit address")
+			return
+		}
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"rail":              billing.BaseUSDCDepositRail,
@@ -822,6 +939,10 @@ func (s *Service) submitBaseHDDepositTx(w http.ResponseWriter, r *http.Request, 
 	}
 	addr, err := bs.GetBaseDepositAddress(r.Context(), accountID)
 	if errors.Is(err, billing.ErrBaseDepositAddressNotFound) {
+		if !s.directOpen() {
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "base_address_not_assigned", "Request a Base deposit address first before submitting a transaction")
+			return true
+		}
 		return false
 	}
 	if err != nil {
@@ -1119,12 +1240,6 @@ func (s *Service) createDepositIntent(w http.ResponseWriter, r *http.Request, ac
 		}
 	}
 	if mode == "address" && strings.TrimSpace(req.SenderAddress) == "" && s.baseHDOpen() {
-		if amtRaw := strings.TrimSpace(req.Amount); amtRaw != "" {
-			if _, err := parseUSDC(amtRaw); err != nil {
-				writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_amount", err.Error())
-				return
-			}
-		}
 		s.createBaseHDDepositIntent(w, r, accountID)
 		return
 	}

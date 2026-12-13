@@ -1,6 +1,8 @@
 package config
 
 import (
+	"crypto/sha256"
+	"math/big"
 	"strings"
 	"testing"
 
@@ -302,6 +304,43 @@ func TestValidatePrepaidBaseHD(t *testing.T) {
 			ok:      false,
 			wantErr: "min_deposit_credits",
 		},
+		"rejects min_confirmations == 1": {
+			cfg: PrepaidConfig{
+				RPCURLs: twoRPCs,
+				BaseHD:  PrepaidBaseHDConfig{XPub: testBIP32XPub, MinConfirmations: 1},
+			},
+			ok:      false,
+			wantErr: "min_confirmations",
+		},
+		"accepts min_confirmations == 0 (default)": {
+			cfg: PrepaidConfig{
+				RPCURLs: twoRPCs,
+				BaseHD:  PrepaidBaseHDConfig{XPub: testBIP32XPub, MinConfirmations: 0},
+			},
+			ok: true,
+		},
+		"accepts min_confirmations == 2": {
+			cfg: PrepaidConfig{
+				RPCURLs: twoRPCs,
+				BaseHD:  PrepaidBaseHDConfig{XPub: testBIP32XPub, MinConfirmations: 2},
+			},
+			ok: true,
+		},
+		"rejects spoofed-header xpub sharing tron key material": {
+			cfg: PrepaidConfig{
+				RPCURLs: twoRPCs,
+				BaseHD:  PrepaidBaseHDConfig{XPub: spoofXPubHeader(t, testBIP32XPub)},
+				Tron: PrepaidTronConfig{
+					XPub: testBIP32XPub,
+					RPCURLs: []TronRPCEndpoint{
+						{URL: "https://tron-a.example"},
+						{URL: "https://tron-b.example"},
+					},
+				},
+			},
+			ok:      false,
+			wantErr: "distinct",
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			err := (Config{Prepaid: tc.cfg}).validatePrepaid()
@@ -313,6 +352,42 @@ func TestValidatePrepaidBaseHD(t *testing.T) {
 			}
 		})
 	}
+}
+
+// spoofXPubHeader flips depth in a valid BIP-32 xpub while preserving chain_code and pubkey.
+func spoofXPubHeader(t *testing.T, xpub string) string {
+	t.Helper()
+	const alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+	num := big.NewInt(0)
+	base := big.NewInt(58)
+	for _, r := range xpub {
+		idx := strings.IndexRune(alphabet, r)
+		if idx < 0 {
+			t.Fatalf("invalid base58 rune %q", r)
+		}
+		num.Mul(num, base)
+		num.Add(num, big.NewInt(int64(idx)))
+	}
+	raw := num.Bytes()
+	if len(raw) != 82 {
+		t.Fatalf("decoded len = %d, want 82", len(raw))
+	}
+	payload := append([]byte(nil), raw[:78]...)
+	payload[4] ^= 0x01 // change depth byte only; bytes [13:78] stay identical
+	h1 := sha256.Sum256(payload)
+	h2 := sha256.Sum256(h1[:])
+	full := append(payload, h2[:4]...)
+	v := new(big.Int).SetBytes(full)
+	rem := new(big.Int)
+	var out []byte
+	for v.Sign() > 0 {
+		v.DivMod(v, base, rem)
+		out = append(out, alphabet[rem.Int64()])
+	}
+	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+		out[i], out[j] = out[j], out[i]
+	}
+	return string(out)
 }
 
 func TestPrepaidBaseHDYAMLAndEnvResolve(t *testing.T) {

@@ -78,3 +78,27 @@ func TestBaseHD_RejectsXPrvAndHardened(t *testing.T) {
 		t.Fatalf("DeriveChild(hardened) = %v, want ErrBaseHardenedChild", err)
 	}
 }
+
+func TestBaseHD_SameKeyMaterialVsTron(t *testing.T) {
+	base, err := ParseBaseXPub(bip32Vec1M0hXPub)
+	if err != nil {
+		t.Fatalf("ParseBaseXPub: %v", err)
+	}
+	tronSame, err := ParseTronXPub(bip32Vec1M0hXPub)
+	if err != nil {
+		t.Fatalf("ParseTronXPub(same): %v", err)
+	}
+	if !base.SameKeyMaterial(tronSame) {
+		t.Fatal("expected SameKeyMaterial == true for identical xpub")
+	}
+	tronOther, err := ParseTronXPub(bip32Vec1M0h1XPub)
+	if err != nil {
+		t.Fatalf("ParseTronXPub(other): %v", err)
+	}
+	if base.SameKeyMaterial(tronOther) {
+		t.Fatal("expected SameKeyMaterial == false for distinct xpub")
+	}
+	if base.SameKeyMaterial(nil) {
+		t.Fatal("expected SameKeyMaterial(nil) == false")
+	}
+}

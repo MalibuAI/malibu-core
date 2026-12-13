@@ -158,6 +158,9 @@ func (s *Server) handleBalance(w http.ResponseWriter, r *http.Request) {
 		if route == "deposit-tx" && resp.StatusCode == http.StatusOK && !isPrepaidAccount(validation.AccountID) && hasCreditedDepositStatus(payload) && s.isPrepaidOnlyAccountBestEffort(validation.AccountID) {
 			s.probePrepaidBalanceAndNote(r.Context(), validation.AccountID)
 		}
+	} else if route == "deposit-tx" && resp.StatusCode == http.StatusConflict && !isPrepaidAccount(validation.AccountID) && isAlreadyCreditedConflict(payload) && s.isPrepaidOnlyAccountBestEffort(validation.AccountID) {
+		s.notePrepaid(r.Context(), validation.AccountID)
+		s.probePrepaidBalanceAndNote(r.Context(), validation.AccountID)
 	} else if hasPositivePrepaidBalance(payload) {
 		s.notePrepaid(r.Context(), validation.AccountID)
 	} else if route == "balance" && resp.StatusCode == http.StatusOK {
@@ -179,6 +182,15 @@ func hasCreditedDepositStatus(payload []byte) bool {
 		Status string `json:"status"`
 	}
 	return json.Unmarshal(payload, &res) == nil && res.Status == "credited"
+}
+
+func isAlreadyCreditedConflict(payload []byte) bool {
+	var res struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	return json.Unmarshal(payload, &res) == nil && res.Error.Code == "tx_already_credited"
 }
 
 func hasPositivePrepaidBalance(payload []byte) bool {
@@ -220,7 +232,35 @@ func positiveDecimal(v string) bool {
 	return err == nil && f > 0 && !math.IsInf(f, 0)
 }
 
-const prepaidZeroProbeCooldown = 5 * time.Second
+const (
+	prepaidZeroProbeCooldown       = 5 * time.Second
+	prepaidWalletFreeTierSyncDelay = 30 * time.Second
+)
+
+// maybeSyncPrepaidWalletFreeTier periodically re-reads coordinator balance for
+// wallet accounts that are still marked prepaid-only even though they have a
+// prepaidMarker cached, so background-reconciled deposits unlock quota_class='default'
+// automatically on subsequent inference calls without polling every request.
+func (s *Server) maybeSyncPrepaidWalletFreeTier(ctx context.Context, accountID string) {
+	if accountID == "" || strings.HasPrefix(accountID, "demo:") || isPrepaidAccount(accountID) || isInstantSignupAccount(accountID) {
+		return
+	}
+	now := s.now().UTC()
+	s.prepaidZeroProbeMu.Lock()
+	if lastSync, ok := s.prepaidWalletSyncProbe[accountID]; ok && now.Sub(lastSync) < prepaidWalletFreeTierSyncDelay {
+		s.prepaidZeroProbeMu.Unlock()
+		return
+	}
+	if s.prepaidWalletSyncProbe == nil {
+		s.prepaidWalletSyncProbe = make(map[string]time.Time)
+	} else if len(s.prepaidWalletSyncProbe) >= 4096 {
+		clear(s.prepaidWalletSyncProbe)
+	}
+	s.prepaidWalletSyncProbe[accountID] = now
+	s.prepaidZeroProbeMu.Unlock()
+
+	s.probePrepaidBalanceAndNote(ctx, accountID)
+}
 
 // notePrepaid lets the account's requests reach the coordinator once its free
 // quota is spent; the coordinator still decides whether the balance covers

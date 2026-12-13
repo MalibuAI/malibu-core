@@ -17,6 +17,8 @@ var (
 	ErrBaseDepositAddressNotFound = errors.New("prepaid: base deposit address not found")
 	// ErrBaseAddressMismatch indicates a deposit target does not match the account's assigned Base HD address.
 	ErrBaseAddressMismatch = errors.New("prepaid: base deposit address does not belong to account")
+	// ErrBaseAddressCollidesPayTo indicates a derived HD index equals configured shared pay_to and should be skipped.
+	ErrBaseAddressCollidesPayTo = errors.New("prepaid: derived base deposit address collides with shared pay_to")
 )
 
 // BaseDepositAddress is an immutable, watch-only BIP-44 HD Base USDC deposit
@@ -69,6 +71,9 @@ SELECT account_id, derivation_index, deposit_address, deposit_address_lower, cre
 			&out.AccountID, &idx, &out.DepositAddress, &out.DepositAddressLow, &out.CreatedAtUTC,
 		)
 		if err == nil {
+			if idx < 0 || idx > math.MaxInt32 {
+				return errors.New("prepaid: stored base derivation index out of range")
+			}
 			out.DerivationIndex = uint32(idx)
 			// Refresh viewed_at_utc without moving from_block or last_checked_block backward.
 			if _, wErr := conn.ExecContext(ctx, `
@@ -80,10 +85,11 @@ ON CONFLICT(account_id) DO UPDATE SET viewed_at_utc = excluded.viewed_at_utc`,
 			}
 			var fb, lcb int64
 			if qErr := conn.QueryRowContext(ctx, `
-SELECT from_block, last_checked_block FROM prepaid_base_hd_watch WHERE account_id = ?`, accountID).Scan(&fb, &lcb); qErr == nil {
-				out.FromBlock = uint64(max(fb, 0))
-				out.LastCheckedBlock = uint64(max(lcb, 0))
+SELECT from_block, last_checked_block FROM prepaid_base_hd_watch WHERE account_id = ?`, accountID).Scan(&fb, &lcb); qErr != nil {
+				return fmt.Errorf("prepaid: read base watch: %w", qErr)
 			}
+			out.FromBlock = uint64(max(fb, 0))
+			out.LastCheckedBlock = uint64(max(lcb, 0))
 			return nil
 		}
 		if !errors.Is(err, sql.ErrNoRows) {
@@ -95,12 +101,30 @@ SELECT from_block, last_checked_block FROM prepaid_base_hd_watch WHERE account_i
 SELECT COALESCE(MAX(derivation_index) + 1, 0) FROM prepaid_base_deposit_addresses`).Scan(&nextIdx); err != nil {
 			return fmt.Errorf("prepaid: next base derivation index: %w", err)
 		}
-		if nextIdx < 0 || nextIdx > math.MaxInt32 {
-			return errors.New("prepaid: base derivation index exhausted")
+		const maxCollisionSkips = 16
+		var assignedIdx int64
+		var eip55Addr, lowerAddr string
+		derived := false
+		for skip := int64(0); skip < maxCollisionSkips; skip++ {
+			candIdx := nextIdx + skip
+			if candIdx < 0 || candIdx > math.MaxInt32 {
+				return errors.New("prepaid: base derivation index exhausted")
+			}
+			cEIP55, cLower, dErr := derive(uint32(candIdx))
+			if errors.Is(dErr, ErrBaseAddressCollidesPayTo) {
+				continue
+			}
+			if dErr != nil {
+				return fmt.Errorf("prepaid: derive base address: %w", dErr)
+			}
+			assignedIdx = candIdx
+			eip55Addr = cEIP55
+			lowerAddr = cLower
+			derived = true
+			break
 		}
-		eip55Addr, lowerAddr, dErr := derive(uint32(nextIdx))
-		if dErr != nil {
-			return fmt.Errorf("prepaid: derive base address: %w", dErr)
+		if !derived {
+			return errors.New("prepaid: base derivation collided repeatedly with shared pay_to")
 		}
 		eip55Addr = strings.TrimSpace(eip55Addr)
 		lowerAddr = strings.ToLower(strings.TrimSpace(lowerAddr))
@@ -111,7 +135,7 @@ SELECT COALESCE(MAX(derivation_index) + 1, 0) FROM prepaid_base_deposit_addresse
 INSERT INTO prepaid_base_deposit_addresses (
     account_id, derivation_index, deposit_address, deposit_address_lower, created_at_utc
 ) VALUES (?, ?, ?, ?, ?)`,
-			accountID, nextIdx, eip55Addr, lowerAddr, nowStamp); err != nil {
+			accountID, assignedIdx, eip55Addr, lowerAddr, nowStamp); err != nil {
 			return fmt.Errorf("prepaid: insert base deposit address: %w", err)
 		}
 		if _, err := conn.ExecContext(ctx, `
@@ -123,7 +147,7 @@ ON CONFLICT(account_id) DO UPDATE SET viewed_at_utc = excluded.viewed_at_utc`,
 		}
 		out = BaseDepositAddress{
 			AccountID:         accountID,
-			DerivationIndex:   uint32(nextIdx),
+			DerivationIndex:   uint32(assignedIdx),
 			DepositAddress:    eip55Addr,
 			DepositAddressLow: lowerAddr,
 			FromBlock:         fromBlock,
@@ -138,7 +162,7 @@ ON CONFLICT(account_id) DO UPDATE SET viewed_at_utc = excluded.viewed_at_utc`,
 // GetBaseDepositAddress returns the account's assigned Base HD deposit address if one exists.
 func (s *Store) GetBaseDepositAddress(ctx context.Context, accountID string) (BaseDepositAddress, error) {
 	var out BaseDepositAddress
-	var idx int64
+	var idx, fb, lcb int64
 	err := s.db.QueryRowContext(ctx, `
 SELECT a.account_id, a.derivation_index, a.deposit_address, a.deposit_address_lower,
        COALESCE(w.from_block, 0), COALESCE(w.last_checked_block, 0), a.created_at_utc
@@ -146,7 +170,7 @@ SELECT a.account_id, a.derivation_index, a.deposit_address, a.deposit_address_lo
   LEFT JOIN prepaid_base_hd_watch w ON w.account_id = a.account_id
  WHERE a.account_id = ?`, strings.TrimSpace(accountID)).Scan(
 		&out.AccountID, &idx, &out.DepositAddress, &out.DepositAddressLow,
-		&out.FromBlock, &out.LastCheckedBlock, &out.CreatedAtUTC,
+		&fb, &lcb, &out.CreatedAtUTC,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return BaseDepositAddress{}, ErrBaseDepositAddressNotFound
@@ -154,8 +178,49 @@ SELECT a.account_id, a.derivation_index, a.deposit_address, a.deposit_address_lo
 	if err != nil {
 		return BaseDepositAddress{}, fmt.Errorf("prepaid: get base deposit address: %w", err)
 	}
+	if idx < 0 || idx > math.MaxInt32 {
+		return BaseDepositAddress{}, errors.New("prepaid: stored base derivation index out of range")
+	}
 	out.DerivationIndex = uint32(idx)
+	out.FromBlock = uint64(max(fb, 0))
+	out.LastCheckedBlock = uint64(max(lcb, 0))
 	return out, nil
+}
+
+// HasBaseDepositAddress reports whether addrLower matches any assigned per-account
+// Base HD deposit address, guarding against post-assignment PayTo collisions.
+func (s *Store) HasBaseDepositAddress(ctx context.Context, addrLower string) (bool, error) {
+	norm := strings.ToLower(strings.TrimSpace(addrLower))
+	if norm == "" {
+		return false, nil
+	}
+	var exists int
+	if err := s.db.QueryRowContext(ctx, `
+SELECT EXISTS(SELECT 1 FROM prepaid_base_deposit_addresses WHERE deposit_address_lower = ?)`, norm).Scan(&exists); err != nil {
+		return false, fmt.Errorf("prepaid: check base deposit address collision: %w", err)
+	}
+	return exists == 1, nil
+}
+
+// RefreshBaseHDWatchViewedIfStale extends viewed_at_utc when the account's watch
+// timestamp is older than minAge so active returning buyers stay in the background
+// polling window on GET /v1/balance without thrashing writes on every request.
+func (s *Store) RefreshBaseHDWatchViewedIfStale(ctx context.Context, accountID string, minAge time.Duration, now time.Time) error {
+	accountID = strings.TrimSpace(accountID)
+	if accountID == "" {
+		return nil
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	nowStamp := now.UTC().Format(time.RFC3339Nano)
+	cutoffStamp := now.UTC().Add(-minAge).Format(time.RFC3339Nano)
+	_, err := s.db.ExecContext(ctx, `
+UPDATE prepaid_base_hd_watch
+   SET viewed_at_utc = ?
+ WHERE account_id = ? AND viewed_at_utc < ?`,
+		nowStamp, accountID, cutoffStamp)
+	return err
 }
 
 // RecentlyViewedBaseDepositAddresses returns up to limit recently viewed Base HD
@@ -309,7 +374,7 @@ SELECT tx_hash FROM prepaid_base_hd_rejected_txs
 // RecordRejectedBaseHDDepositTx idempotently persists a finally rejected Base HD
 // candidate txHash for accountID so subsequent background ticks skip re-verifying
 // it unless minDepositCredits is lowered.
-func (s *Store) RecordRejectedBaseHDDepositTx(ctx context.Context, accountID, txHashLower, reason string, minDepositCredits int64, now time.Time) error {
+func (s *Store) RecordRejectedBaseHDDepositTx(ctx context.Context, accountID, txHashLower, reason string, minDepositCredits int64, blockNumber uint64, now time.Time) error {
 	accountID = strings.TrimSpace(accountID)
 	txHashLower = strings.ToLower(strings.TrimSpace(txHashLower))
 	reason = strings.TrimSpace(reason)
@@ -323,17 +388,50 @@ func (s *Store) RecordRejectedBaseHDDepositTx(ctx context.Context, accountID, tx
 		now = time.Now().UTC()
 	}
 	_, err := s.db.ExecContext(ctx, `
-INSERT INTO prepaid_base_hd_rejected_txs (account_id, tx_hash, reason, min_deposit_credits, rejected_at_utc)
-VALUES (?, ?, ?, ?, ?)
+INSERT INTO prepaid_base_hd_rejected_txs (account_id, tx_hash, reason, min_deposit_credits, block_number, rejected_at_utc)
+VALUES (?, ?, ?, ?, ?, ?)
 ON CONFLICT(account_id, tx_hash) DO UPDATE SET
     reason = excluded.reason,
     min_deposit_credits = excluded.min_deposit_credits,
+    block_number = excluded.block_number,
     rejected_at_utc = excluded.rejected_at_utc`,
-		accountID, txHashLower, reason, minDepositCredits, now.UTC().Format(time.RFC3339Nano))
+		accountID, txHashLower, reason, minDepositCredits, int64(blockNumber), now.UTC().Format(time.RFC3339Nano))
 	if err != nil {
 		return fmt.Errorf("prepaid: record rejected base tx hash: %w", err)
 	}
 	return nil
+}
+
+// ReevaluableBaseHDRejectedTxHashes returns up to limit previously rejected
+// below_min_deposit tx hashes for accountID that now qualify because
+// min_deposit_credits was lowered below the stored threshold.
+func (s *Store) ReevaluableBaseHDRejectedTxHashes(ctx context.Context, accountID string, currentMinDepositCredits int64, limit int) ([]string, error) {
+	accountID = strings.TrimSpace(accountID)
+	if accountID == "" || limit <= 0 {
+		return nil, nil
+	}
+	rows, err := s.db.QueryContext(ctx, `
+SELECT tx_hash FROM prepaid_base_hd_rejected_txs
+ WHERE account_id = ?
+   AND reason = 'below_min_deposit'
+   AND min_deposit_credits > ?
+ ORDER BY block_number ASC, tx_hash ASC
+ LIMIT ?`, accountID, currentMinDepositCredits, limit)
+	if err != nil {
+		return nil, fmt.Errorf("prepaid: list re-evaluable rejected base tx hashes: %w", err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var h string
+		if err := rows.Scan(&h); err != nil {
+			return nil, err
+		}
+		if h != "" {
+			out = append(out, h)
+		}
+	}
+	return out, rows.Err()
 }
 
 // CreditBaseHDDeposit atomically credits prepaid_balances idempotently keyed by
@@ -412,7 +510,11 @@ ON CONFLICT(account_id) DO UPDATE SET paid_credits = paid_credits + excluded.pai
 			return err
 		}
 
-		bonus, err := maybeGrantReferralFirstDepositBonusTx(ctx, conn, s.AffiliateConfig(), accountID, payerLower, amountCredits, now)
+		// Pass empty payer to maybeGrantReferralFirstDepositBonusTx because dedicated
+		// Base HD deposits come from exchange/custodial omnibus hot wallets whose
+		// Transfer.from address is shared across unrelated users (non-base_hd
+		// accountWalletsTx links still enforce self-referral checks).
+		bonus, err := maybeGrantReferralFirstDepositBonusTx(ctx, conn, s.AffiliateConfig(), accountID, "", amountCredits, now)
 		if err != nil {
 			return err
 		}

@@ -128,6 +128,7 @@ CREATE TABLE IF NOT EXISTS prepaid_base_hd_rejected_txs (
     tx_hash TEXT NOT NULL,
     reason TEXT NOT NULL,
     min_deposit_credits INTEGER NOT NULL DEFAULT 0,
+    block_number INTEGER NOT NULL DEFAULT 0,
     rejected_at_utc TEXT NOT NULL,
     PRIMARY KEY(account_id, tx_hash)
 );

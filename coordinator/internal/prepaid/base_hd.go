@@ -1,6 +1,7 @@
 package prepaid
 
 import (
+	"bytes"
 	"encoding/hex"
 	"errors"
 	"strings"
@@ -73,4 +74,14 @@ func (k *BaseHDKey) DeriveAddress(index uint32) (eip55Address, lowerAddress stri
 		return "", "", err
 	}
 	return child.EVMAddress()
+}
+
+// SameKeyMaterial reports whether k and tronKey derive from the same secp256k1
+// public key and BIP-32 chain code regardless of header metadata differences.
+func (k *BaseHDKey) SameKeyMaterial(tronKey *TronHDKey) bool {
+	if k == nil || k.hd == nil || k.hd.pubKey == nil || tronKey == nil || tronKey.pubKey == nil {
+		return false
+	}
+	return k.hd.chainCode == tronKey.chainCode &&
+		bytes.Equal(k.hd.pubKey.SerializeCompressed(), tronKey.pubKey.SerializeCompressed())
 }

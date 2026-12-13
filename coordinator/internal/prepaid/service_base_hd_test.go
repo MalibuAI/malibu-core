@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -21,17 +22,26 @@ import (
 )
 
 type fakeBaseHDChain struct {
-	mu            sync.Mutex
-	head          uint64
-	headErr       error
-	receipts      map[string]*payout.Receipt
-	receiptErr    error
-	logErr        error
-	omitLogHashes map[string]bool
-	receiptCalls  map[string]int
+	mu             sync.Mutex
+	chainID        uint64
+	head           uint64
+	headErr        error
+	receipts       map[string]*payout.Receipt
+	receiptErr     error
+	logErr         error
+	failRangeAbove uint64
+	omitLogHashes  map[string]bool
+	receiptCalls   map[string]int
 }
 
-func (c *fakeBaseHDChain) ChainID(context.Context) (uint64, error) { return 8453, nil }
+func (c *fakeBaseHDChain) ChainID(context.Context) (uint64, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.chainID != 0 {
+		return c.chainID, nil
+	}
+	return 8453, nil
+}
 
 func (c *fakeBaseHDChain) BlockNumber(context.Context) (uint64, error) {
 	c.mu.Lock()
@@ -53,7 +63,15 @@ func (c *fakeBaseHDChain) TransactionReceipt(_ context.Context, hash string) (*p
 	if c.receiptErr != nil {
 		return nil, c.receiptErr
 	}
-	return c.receipts[hl], nil
+	r := c.receipts[hl]
+	if r == nil {
+		return nil, nil
+	}
+	cp := *r
+	if cp.TxHash == "" {
+		cp.TxHash = hl
+	}
+	return &cp, nil
 }
 
 func (c *fakeBaseHDChain) LogTransactions(_ context.Context, _ string, topics []string, from, to uint64) ([]string, error) {
@@ -61,6 +79,9 @@ func (c *fakeBaseHDChain) LogTransactions(_ context.Context, _ string, topics []
 	defer c.mu.Unlock()
 	if c.logErr != nil {
 		return nil, c.logErr
+	}
+	if c.failRangeAbove > 0 && to >= from && (to-from+1) > c.failRangeAbove {
+		return nil, errors.New("eth_getLogs range too large")
 	}
 	wantTo := ""
 	if len(topics) >= 3 {
@@ -98,7 +119,7 @@ func makeERC20USDCTransferReceipt(block uint64, transfers ...struct {
 			Data:    big.NewInt(tr.amount).FillBytes(make([]byte, 32)),
 		})
 	}
-	return &payout.Receipt{Status: 1, BlockNumber: block, Logs: logs}
+	return &payout.Receipt{Status: 1, BlockNumber: block, BlockHash: fmt.Sprintf("0x%064x", block), Logs: logs}
 }
 
 func newTestBaseHDService(t *testing.T, withPayTo bool) (*Service, *billing.Store, *fakeBaseHDChain, *fakeBaseHDChain) {
@@ -283,6 +304,7 @@ func TestServiceBaseHD_IntentSubmitAndWalletFallback(t *testing.T) {
 	rcptX402 := &payout.Receipt{
 		Status:      1,
 		BlockNumber: 1002,
+		BlockHash:   fmt.Sprintf("0x%064x", 1002),
 		Logs: []payout.ReceiptLog{
 			{Address: usdcAddr, Topics: []string{authorizationUsedTopic, addressTopic(exchangeHotWallet), testNonce}},
 			{Address: usdcAddr, Topics: []string{transferTopic, addressTopic(exchangeHotWallet), addressTopic(addr1)}, Data: big.NewInt(5_000_000).FillBytes(make([]byte, 32))},
@@ -363,12 +385,12 @@ func TestServiceBaseHD_ReconcileBatchWatermarkAndRejectedCache(t *testing.T) {
 	c1.receipts[dustTx] = rcptDust
 	c2.receipts[dustTx] = rcptDust
 
-	// If one RPC fails LogTransactions, fail closed so watermark does not advance past a blind spot.
+	// If one RPC fails LogTransactions, fail closed so watermark does not advance past initial anchor (1000 - 10 = 990).
 	c2.logErr = errors.New("log RPC down")
 	svc.reconcileBaseHDDeposits(context.Background(), bs)
 	info0, _ := bs.GetBaseDepositAddress(context.Background(), "acct_b1")
-	if info0.LastCheckedBlock != 1000 {
-		t.Fatalf("watermark advanced during LogTransactions failure: got %d, want 1000", info0.LastCheckedBlock)
+	if info0.LastCheckedBlock != 990 {
+		t.Fatalf("watermark advanced during LogTransactions failure: got %d, want 990", info0.LastCheckedBlock)
 	}
 	c2.logErr = nil
 
@@ -385,7 +407,7 @@ func TestServiceBaseHD_ReconcileBatchWatermarkAndRejectedCache(t *testing.T) {
 		t.Fatalf("watermark = %d, want 1004 (strictly before block 1005 retryable tx)", info1.LastCheckedBlock)
 	}
 
-	// Recover c2 -> batch tx credits BOTH accounts, dust stays cached as rejected, watermark advances to 1008 (confirmedTip).
+	// Recover c2 -> batch tx credits BOTH accounts, dust stays cached as rejected, watermark advances to 1005 (confirmedTip 1008 minus 3-block overlap).
 	c2.receiptErr = nil
 	svc.reconcileBaseHDDeposits(context.Background(), bs)
 
@@ -395,8 +417,8 @@ func TestServiceBaseHD_ReconcileBatchWatermarkAndRejectedCache(t *testing.T) {
 		t.Fatalf("unexpected balances after reconcile: b1=%d b2=%d", bal1.PaidCredits, bal2.PaidCredits)
 	}
 	info1, _ = bs.GetBaseDepositAddress(context.Background(), "acct_b1")
-	if info1.LastCheckedBlock != 1008 {
-		t.Fatalf("watermark = %d, want 1008", info1.LastCheckedBlock)
+	if info1.LastCheckedBlock != 1005 {
+		t.Fatalf("watermark = %d, want 1005 (1008 - 3 overlap)", info1.LastCheckedBlock)
 	}
 
 	// Rejected dust tx is NOT re-verified on another scan over block 1006 when viewed again at lower min deposit?
@@ -427,5 +449,171 @@ func TestServiceBaseHD_ReconcileBatchWatermarkAndRejectedCache(t *testing.T) {
 	rejLowered, err := bs.RejectedBaseHDDepositTxHashes(context.Background(), "acct_b1", []string{dustTx}, 250_000)
 	if err != nil || rejLowered[dustTx] {
 		t.Fatalf("expected dustTx re-evaluated after floor lowered: %+v, %v", rejLowered, err)
+	}
+
+	// Lowering min deposit floor lets reconcileBaseHDDeposits re-evaluate and credit dustTx automatically!
+	svc.baseHDMinDepositCredits = 250_000
+	svc.reconcileBaseHDDeposits(context.Background(), bs)
+	bal1Reeval, _ := store.PrepaidBalanceFor(context.Background(), "acct_b1")
+	if bal1Reeval.PaidCredits != 13_523_456 {
+		t.Fatalf("expected 13523456 after min_deposit floor lowered to credit dustTx, got %d", bal1Reeval.PaidCredits)
+	}
+}
+
+func TestServiceBaseHD_FailClosedReceiptsChainIDConfirmationsAndCache(t *testing.T) {
+	// Case 1: BlockHash mismatch, TxHash mismatch, wrong ChainID, cached address offline & ignores amount.
+	svc, _, c1, c2 := newTestBaseHDService(t, false)
+	// Before an address is assigned and without shared PayTo, deposit-tx fails closed with base_address_not_assigned.
+	noAddrRec := doPrepaidReq(svc, http.MethodPost, Prefix+"deposit-tx", "acct_no_addr", map[string]any{
+		"tx_hash": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+	})
+	if noAddrRec.Code != http.StatusBadRequest || !strings.Contains(noAddrRec.Body.String(), "base_address_not_assigned") {
+		t.Fatalf("expected 400 base_address_not_assigned, got %d body=%s", noAddrRec.Code, noAddrRec.Body.String())
+	}
+
+	// Assign address while ignoring oversized "amount": "2500".
+	assignRec := doPrepaidReq(svc, http.MethodPost, Prefix+"deposit-intent", "acct_sec", map[string]any{
+		"mode":   "address",
+		"amount": "2500",
+	})
+	if assignRec.Code != http.StatusCreated {
+		t.Fatalf("assign failed: %d body=%s", assignRec.Code, assignRec.Body.String())
+	}
+	var assignBody map[string]any
+	_ = json.Unmarshal(assignRec.Body.Bytes(), &assignBody)
+	addr := strings.ToLower(assignBody["deposit_address"].(string))
+
+	// Cached address is returned even if Base RPC heads fail.
+	c1.headErr = errors.New("rpc1 down")
+	c2.headErr = errors.New("rpc2 down")
+	cachedRec := doPrepaidReq(svc, http.MethodPost, Prefix+"deposit-intent", "acct_sec", map[string]any{
+		"mode": "address",
+	})
+	if cachedRec.Code != http.StatusCreated {
+		t.Fatalf("cached assign failed during RPC outage: %d body=%s", cachedRec.Code, cachedRec.Body.String())
+	}
+	var cachedBody map[string]any
+	_ = json.Unmarshal(cachedRec.Body.Bytes(), &cachedBody)
+	if !strings.EqualFold(cachedBody["deposit_address"].(string), addr) {
+		t.Fatalf("cached address changed: got %v want %s", cachedBody["deposit_address"], addr)
+	}
+	c1.headErr, c2.headErr = nil, nil
+
+	// Cross-RPC BlockHash mismatch -> 503.
+	c1.head, c2.head = 1010, 1010
+	const txHash = "0x1111111111111111111111111111111111111111111111111111111111111111"
+	r1 := makeERC20USDCTransferReceipt(1005, struct {
+		from, to string
+		amount   int64
+	}{"0x8888888888888888888888888888888888888888", addr, 2_000_000})
+	r2 := makeERC20USDCTransferReceipt(1005, struct {
+		from, to string
+		amount   int64
+	}{"0x8888888888888888888888888888888888888888", addr, 2_000_000})
+	r2.BlockHash = "0x" + strings.Repeat("99", 32)
+	c1.receipts[txHash], c2.receipts[txHash] = r1, r2
+	bhRec := doPrepaidReq(svc, http.MethodPost, Prefix+"deposit-tx", "acct_sec", map[string]any{"tx_hash": txHash})
+	if bhRec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("BlockHash mismatch status = %d, want 503 body=%s", bhRec.Code, bhRec.Body.String())
+	}
+	r2.BlockHash = r1.BlockHash
+
+	// Receipt TxHash mismatch -> 503.
+	r1.TxHash = "0x" + strings.Repeat("22", 32)
+	thRec := doPrepaidReq(svc, http.MethodPost, Prefix+"deposit-tx", "acct_sec", map[string]any{"tx_hash": txHash})
+	if thRec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("TxHash mismatch status = %d, want 503 body=%s", thRec.Code, thRec.Body.String())
+	}
+	r1.TxHash = txHash
+
+	// Wrong ChainID (Base Sepolia 84532 instead of Base mainnet 8453) -> 503 & watcher skips cleanly.
+	c2.chainID = 84532
+	cidRec := doPrepaidReq(svc, http.MethodPost, Prefix+"deposit-tx", "acct_sec", map[string]any{"tx_hash": txHash})
+	if cidRec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("wrong ChainID status = %d, want 503 body=%s", cidRec.Code, cidRec.Body.String())
+	}
+	c2.chainID = 8453
+
+	// Case 2: MinConfirmations=6 keeps HD deposit pending at 2 confs, so shared PayTo intent still works at 2 confs!
+	svc6, _, k1, k2 := newTestBaseHDService(t, true)
+	svc6.baseHDMinConfirmations = 6
+	assign6 := doPrepaidReq(svc6, http.MethodPost, Prefix+"deposit-intent", "acct_fb", map[string]any{"mode": "address"})
+	if assign6.Code != http.StatusCreated {
+		t.Fatalf("assign6 failed: %d", assign6.Code)
+	}
+	payerKey, payerAddr := testWalletKeypair(t)
+	vc, _ := payout.ParseAndCanonicalizeEIP55(testPayTo)
+	ts := uint64(svc6.now().Unix())
+	sig := signWalletDepositIntentTest(t, payerKey, "acct_fb", payerAddr, testPayTo, vc, 3_000_000, ts)
+	wi := doPrepaidReq(svc6, http.MethodPost, Prefix+"deposit-intent", "acct_fb", map[string]any{
+		"mode":             "wallet",
+		"sender_address":   payerAddr,
+		"sender_signature": sig,
+		"ts_utc":           ts,
+		"amount":           "3.00",
+	})
+	if wi.Code != http.StatusCreated {
+		t.Fatalf("wallet intent failed: %d body=%s", wi.Code, wi.Body.String())
+	}
+	k1.head, k2.head = 1009, 1009 // block 1007 has 2 confs (< 6 for BaseHD, >= 2 for PayTo)
+	const txPayTo = "0x3333333333333333333333333333333333333333333333333333333333333333"
+	rcptPayTo := makeERC20USDCTransferReceipt(1007, struct {
+		from, to string
+		amount   int64
+	}{strings.ToLower(payerAddr), testPayTo, 3_000_000})
+	k1.receipts[txPayTo], k2.receipts[txPayTo] = rcptPayTo, rcptPayTo
+	fbSub := doPrepaidReq(svc6, http.MethodPost, Prefix+"deposit-tx", "acct_fb", map[string]any{"tx_hash": txPayTo})
+	if fbSub.Code != http.StatusOK || !strings.Contains(fbSub.Body.String(), `"3.000000"`) {
+		t.Fatalf("PayTo fallback at 2 confs with baseHD minConfirmations=6 failed: %d body=%s", fbSub.Code, fbSub.Body.String())
+	}
+}
+
+func TestServiceBaseHD_AdaptiveBlockRangeAndErrorRotation(t *testing.T) {
+	svc, store, c1, c2 := newTestBaseHDService(t, false)
+	var bs BaseHDDepositStore = store
+
+	rec1 := doPrepaidReq(svc, http.MethodPost, Prefix+"deposit-intent", "acct_rot1", map[string]any{"mode": "address"})
+	rec2 := doPrepaidReq(svc, http.MethodPost, Prefix+"deposit-intent", "acct_rot2", map[string]any{"mode": "address"})
+	if rec1.Code != http.StatusCreated || rec2.Code != http.StatusCreated {
+		t.Fatalf("assign failed: %d %d", rec1.Code, rec2.Code)
+	}
+	var b1, b2 map[string]any
+	_ = json.Unmarshal(rec1.Body.Bytes(), &b1)
+	_ = json.Unmarshal(rec2.Body.Bytes(), &b2)
+	addr2 := strings.ToLower(b2["deposit_address"].(string))
+
+	// Block range spans 991..1000 (10 blocks); failRangeAbove=5 forces adaptive halving to 991..995 (5 blocks).
+	c1.head, c2.head = 1002, 1002
+	c1.failRangeAbove = 5
+	const txSplit = "0x4444444444444444444444444444444444444444444444444444444444444444"
+	rcpt := makeERC20USDCTransferReceipt(994, struct {
+		from, to string
+		amount   int64
+	}{"0x8888888888888888888888888888888888888888", addr2, 4_000_000})
+	c1.receipts[txSplit], c2.receipts[txSplit] = rcpt, rcpt
+
+	svc.reconcileBaseHDDeposits(context.Background(), bs)
+	bal2, _ := store.PrepaidBalanceFor(context.Background(), "acct_rot2")
+	info2, _ := bs.GetBaseDepositAddress(context.Background(), "acct_rot2")
+	if bal2.PaidCredits != 4_000_000 {
+		t.Fatalf("adaptive range halving failed to credit acct_rot2: got %d, watch=%+v", bal2.PaidCredits, info2)
+	}
+
+	// Simulate an RPC failure that prevents watermark from advancing, and confirm checked_at_utc STILL updates
+	// so the failing account rotates behind freshly added unchecked accounts in RecentlyViewedBaseDepositAddresses.
+	c1.failRangeAbove = 0
+	c1.logErr = errors.New("persistent log outage")
+	svc.reconcileBaseHDDeposits(context.Background(), bs)
+
+	rec3 := doPrepaidReq(svc, http.MethodPost, Prefix+"deposit-intent", "acct_rot3", map[string]any{"mode": "address"})
+	if rec3.Code != http.StatusCreated {
+		t.Fatalf("assign3 failed: %d", rec3.Code)
+	}
+	due, err := bs.RecentlyViewedBaseDepositAddresses(context.Background(), svc.now().Add(-time.Hour), 10)
+	if err != nil || len(due) != 3 {
+		t.Fatalf("RecentlyViewedBaseDepositAddresses = (%+v, %v)", due, err)
+	}
+	if due[0].AccountID != "acct_rot3" {
+		t.Fatalf("expected unchecked acct_rot3 first ahead of rotated failing accounts, got %q", due[0].AccountID)
 	}
 }

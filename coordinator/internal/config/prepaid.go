@@ -248,6 +248,19 @@ func (c Config) validatePrepaid() error {
 	return c.validatePrepaidStripe()
 }
 
+func sameXPubKeyMaterial(a, b string) bool {
+	if a == b {
+		return true
+	}
+	rawA, errA := decodeBase58Check(strings.TrimSpace(a))
+	rawB, errB := decodeBase58Check(strings.TrimSpace(b))
+	if errA != nil || errB != nil || len(rawA) != 78 || len(rawB) != 78 {
+		return false
+	}
+	// Compare chainCode (raw[13:45]) and compressed secp256k1 pubKey (raw[45:78]).
+	return bytes.Equal(rawA[13:78], rawB[13:78])
+}
+
 func (c Config) validatePrepaidBaseHD() error {
 	b := c.Prepaid.BaseHD
 	xpub := strings.TrimSpace(b.XPub)
@@ -257,11 +270,11 @@ func (c Config) validatePrepaidBaseHD() error {
 	if err := validateWatchOnlyXPub(xpub); err != nil {
 		return fmt.Errorf("prepaid.base_hd.xpub: %w", err)
 	}
-	if tronXPub := strings.TrimSpace(c.Prepaid.Tron.XPub); tronXPub != "" && xpub == tronXPub {
+	if tronXPub := strings.TrimSpace(c.Prepaid.Tron.XPub); tronXPub != "" && sameXPubKeyMaterial(xpub, tronXPub) {
 		return fmt.Errorf("prepaid.base_hd.xpub must be distinct from prepaid.tron.xpub")
 	}
-	if b.MinConfirmations < 0 {
-		return fmt.Errorf("prepaid.base_hd.min_confirmations must be >= 0")
+	if b.MinConfirmations < 0 || b.MinConfirmations == 1 {
+		return fmt.Errorf("prepaid.base_hd.min_confirmations must be 0 (default 2) or >= 2")
 	}
 	if b.MinDepositCredits < 0 {
 		return fmt.Errorf("prepaid.base_hd.min_deposit_credits must be >= 0")

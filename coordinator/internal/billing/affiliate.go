@@ -460,7 +460,7 @@ func tableExistsTx(ctx context.Context, q allowanceDB, name string) (bool, error
 func accountWalletsTx(ctx context.Context, q allowanceDB, accountID string) (map[string]bool, error) {
 	wallets := map[string]bool{}
 	rows, err := q.QueryContext(ctx, `
-SELECT DISTINCT lower(payer) FROM prepaid_payments WHERE account_id = ?
+SELECT DISTINCT lower(payer) FROM prepaid_payments WHERE account_id = ? AND nonce NOT LIKE 'tx:base_hd:%'
 UNION
 SELECT DISTINCT lower(wallet_address) FROM account_payout_wallets WHERE account_id = ?
 UNION

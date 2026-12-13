@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -162,7 +163,7 @@ func TestCreditBaseHDDeposit_AffiliateBonusSelfReferralAndRejectedThreshold(t *t
 
 	// Rejected tx threshold re-evaluation: 500k dust rejected at $1.00 floor, re-checked when lowered to $0.25.
 	const dustTx = "0x4444444444444444444444444444444444444444444444444444444444444444"
-	if err := store.RecordRejectedBaseHDDepositTx(ctx, "acct_buyer", dustTx, "below_min_deposit", 1_000_000, now); err != nil {
+	if err := store.RecordRejectedBaseHDDepositTx(ctx, "acct_buyer", dustTx, "below_min_deposit", 1_000_000, 3006, now); err != nil {
 		t.Fatalf("RecordRejectedBaseHDDepositTx: %v", err)
 	}
 	rejAt1Usd, err := store.RejectedBaseHDDepositTxHashes(ctx, "acct_buyer", []string{dustTx}, 1_000_000)
@@ -172,5 +173,95 @@ func TestCreditBaseHDDeposit_AffiliateBonusSelfReferralAndRejectedThreshold(t *t
 	rejAtQuarter, err := store.RejectedBaseHDDepositTxHashes(ctx, "acct_buyer", []string{dustTx}, 250_000)
 	if err != nil || rejAtQuarter[dustTx] {
 		t.Fatalf("expected dust tx re-evaluated at 250k floor: %+v, %v", rejAtQuarter, err)
+	}
+	reeval1Usd, err := store.ReevaluableBaseHDRejectedTxHashes(ctx, "acct_buyer", 1_000_000, 10)
+	if err != nil || len(reeval1Usd) != 0 {
+		t.Fatalf("expected no reevaluables at 1M floor: %+v, %v", reeval1Usd, err)
+	}
+	reevalQuarter, err := store.ReevaluableBaseHDRejectedTxHashes(ctx, "acct_buyer", 250_000, 10)
+	if err != nil || len(reevalQuarter) != 1 || reevalQuarter[0] != dustTx {
+		t.Fatalf("expected dust tx in reevaluables at 250k floor: %+v, %v", reevalQuarter, err)
+	}
+}
+
+func TestBaseHDCollisionSkipWatchRefreshAndSharedExchangeReferral(t *testing.T) {
+	_, store := newRequestAndBillingStores(t)
+	store.SetAffiliateConfig(config.AffiliateConfig{
+		Enabled:              true,
+		FirstDepositBonusBps: 1000,
+		FirstDepositBonusCap: 5_000_000,
+	})
+	ctx := context.Background()
+	now := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
+
+	// Index 0 collides with configured shared pay_to; GetOrCreateBaseDepositAddress must skip to index 1.
+	const sharedPayTo = "0x0000000000000000000000000000000000000001"
+	deriveWithCollision := func(idx uint32) (string, string, error) {
+		addr := fmt.Sprintf("0x%040x", idx+1)
+		if strings.EqualFold(addr, sharedPayTo) {
+			return "", "", ErrBaseAddressCollidesPayTo
+		}
+		return addr, addr, nil
+	}
+	refAddr, err := store.GetOrCreateBaseDepositAddress(ctx, "acct_ref_exch", deriveWithCollision, 5000, now)
+	if err != nil {
+		t.Fatalf("GetOrCreateBaseDepositAddress(ref): %v", err)
+	}
+	if refAddr.DerivationIndex != 1 {
+		t.Fatalf("DerivationIndex = %d, want 1 after skipping collision at 0", refAddr.DerivationIndex)
+	}
+	buyerAddr, err := store.GetOrCreateBaseDepositAddress(ctx, "acct_buyer_exch", deriveWithCollision, 5000, now)
+	if err != nil {
+		t.Fatalf("GetOrCreateBaseDepositAddress(buyer): %v", err)
+	}
+	if buyerAddr.DerivationIndex != 2 {
+		t.Fatalf("DerivationIndex(buyer) = %d, want 2", buyerAddr.DerivationIndex)
+	}
+
+	if has, err := store.HasBaseDepositAddress(ctx, sharedPayTo); err != nil || has {
+		t.Fatalf("HasBaseDepositAddress(sharedPayTo) = (%v, %v), want false", has, err)
+	}
+	if has, err := store.HasBaseDepositAddress(ctx, strings.ToUpper(refAddr.DepositAddress)); err != nil || !has {
+		t.Fatalf("HasBaseDepositAddress(refAddr) = (%v, %v), want true", has, err)
+	}
+
+	// RefreshBaseHDWatchViewedIfStale only updates viewed_at_utc once minAge has elapsed.
+	if err := store.RefreshBaseHDWatchViewedIfStale(ctx, "acct_ref_exch", 5*time.Minute, now.Add(time.Minute)); err != nil {
+		t.Fatalf("RefreshBaseHDWatchViewedIfStale(fresh): %v", err)
+	}
+	var viewedBefore string
+	_ = store.db.QueryRowContext(ctx, `SELECT viewed_at_utc FROM prepaid_base_hd_watch WHERE account_id = 'acct_ref_exch'`).Scan(&viewedBefore)
+	if viewedBefore != now.UTC().Format(time.RFC3339Nano) {
+		t.Fatalf("viewed_at_utc changed too early: got %q", viewedBefore)
+	}
+	later := now.Add(6 * time.Minute)
+	if err := store.RefreshBaseHDWatchViewedIfStale(ctx, "acct_ref_exch", 5*time.Minute, later); err != nil {
+		t.Fatalf("RefreshBaseHDWatchViewedIfStale(stale): %v", err)
+	}
+	var viewedAfter string
+	_ = store.db.QueryRowContext(ctx, `SELECT viewed_at_utc FROM prepaid_base_hd_watch WHERE account_id = 'acct_ref_exch'`).Scan(&viewedAfter)
+	if viewedAfter != later.UTC().Format(time.RFC3339Nano) {
+		t.Fatalf("viewed_at_utc did not refresh after minAge: got %q", viewedAfter)
+	}
+
+	// Unrelated referrer and referred accounts withdrawing from the same exchange hot wallet
+	// must NOT block the referral first-deposit bonus via prepaid_payments.payer.
+	const exchangeHotWallet = "0x8888888888888888888888888888888888888888"
+	if _, err := store.CreditBaseHDDeposit(ctx, "acct_ref_exch", exchangeHotWallet, refAddr.DepositAddressLow, "0x5555555555555555555555555555555555555555555555555555555555555555", 5_000_000, 5001, now); err != nil {
+		t.Fatalf("CreditBaseHDDeposit(ref): %v", err)
+	}
+	dash, err := store.GetAffiliateDashboard(ctx, "acct_ref_exch", 101, 20, now)
+	if err != nil {
+		t.Fatalf("GetAffiliateDashboard: %v", err)
+	}
+	if _, created, err := store.AttributeReferral(ctx, "acct_buyer_exch", 204, dash.Code, now.Add(-time.Hour), "link", now); err != nil || !created {
+		t.Fatalf("AttributeReferral: created=%v err=%v", created, err)
+	}
+	bonus, err := store.CreditBaseHDDeposit(ctx, "acct_buyer_exch", exchangeHotWallet, buyerAddr.DepositAddressLow, "0x6666666666666666666666666666666666666666666666666666666666666666", 10_000_000, 5002, now)
+	if err != nil {
+		t.Fatalf("CreditBaseHDDeposit(buyer): %v", err)
+	}
+	if bonus != 1_000_000 {
+		t.Fatalf("expected 10%% bonus despite shared exchange hot wallet, got %d", bonus)
 	}
 }

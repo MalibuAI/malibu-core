@@ -1295,7 +1295,7 @@ SELECT DISTINCT account_id FROM account_wallet_links WHERE lower(wallet_key) = ?
 UNION
 SELECT DISTINCT account_id FROM account_payout_wallets WHERE lower(wallet_address) = ?1
 UNION
-SELECT DISTINCT account_id FROM prepaid_payments WHERE lower(payer) = ?1
+SELECT DISTINCT account_id FROM prepaid_payments WHERE lower(payer) = ?1 AND nonce NOT LIKE 'tx:base_hd:%'
 UNION
 SELECT DISTINCT account_id FROM prepaid_deposit_intents WHERE lower(sender_address) = ?1`, addr)
 	if err != nil {

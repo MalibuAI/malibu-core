@@ -254,6 +254,25 @@ func (s *Server) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 	setNoStoreHeaders(w.Header())
 	switch code := coordinatorErrorCode(payload); {
 	case status == http.StatusOK:
+		var hook struct {
+			AccountID       string `json:"account_id"`
+			RevokeFreeTier  bool   `json:"revoke_free_tier"`
+			RecheckFreeTier bool   `json:"recheck_free_tier"`
+		}
+		if json.Unmarshal(payload, &hook) == nil {
+			acctID := strings.TrimSpace(hook.AccountID)
+			if acctID != "" && hook.RevokeFreeTier {
+				if err := s.revokeWalletFreeTier(r.Context(), acctID, requestID(r), "stripe_dispute", false); err != nil {
+					writeStripeUnavailable(w)
+					return
+				}
+			} else if acctID != "" && hook.RecheckFreeTier {
+				if err := s.recheckWalletFreeTierFromBalance(r.Context(), acctID, requestID(r)); err != nil {
+					writeStripeUnavailable(w)
+					return
+				}
+			}
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"received": true})
 	case status == http.StatusBadRequest && code == "invalid_signature":
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_signature", "Invalid Stripe-Signature")

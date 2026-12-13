@@ -1,7 +1,9 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.119 (2026-12-13, Image prompt and edit input caps)
+**Version:** 0.9.120 (2026-12-13, Real-wallet and deposit free-tier unlock)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.33, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.120 (2026-12-13):** Wallet-only accounts (`acct_*`, `evm`/`solana` only) unlock `quota_class: "default"` (`1M` daily free tokens) via: (1) `POST /v1/auth/wallet/verify` configured HTTPS RPC checks (or HTTP loopback; proxy-free) after read-only checks of active wallet eligibility, no prior Stripe dispute revocation, `wallet_free_grant*` caps, and per-IP/account probe throttling (`eth_getTransactionCount >= 1`, ETH >= `0.002`, USDC >= `$5`, Base ETH/USDC requiring `latest` + `base_lookback_blocks` default `43200`, SOL >= `0.05` / Solana USDC >= `$5`), failing closed on errors/timeouts; (2) net real `paid >= min_deposit_usd` (`$1.00`, excluding promo credits and disputes/clawbacks) on `/v1/balance*`, `probePrepaidBalanceAndNote`, and `/v1/webhooks/stripe` (excluding `prepaid_*` and downgraded non-wallet accounts). Unlock/revocation `audit_events` commit atomically; Stripe disputes/clawbacks permanently block Option A/B re-promotion, and refunds below `min_deposit_usd` revoke deposit-only unlocks while keeping on-chain unlocks.
 
 **Change log v0.9.119 (2026-12-13, Related: MalibuAI/malibu-core#67):** Image prompts on `POST /v1/images/generations` and `POST /v1/images/edits` are at most 4000 bytes of UTF-8 text (was 32000 characters), and an edit takes at most 4 input images, the optional `mask` included (was 16 plus a mask). Images are priced per output image while an upstream may also bill the prompt and input images, so both are bounded (`SPEC-006-R032` item 2). Over either bound the request answers `400` `invalid_request` before billing or the upstream. Video prompts keep their 32000 limit. `router_backend.image_models[].api_key` and `video_models[].api_key` accept `env:` references like the other router-backend keys; an unset or empty variable fails startup.
 

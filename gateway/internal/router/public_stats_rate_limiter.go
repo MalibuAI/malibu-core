@@ -31,8 +31,15 @@ func newPublicStatsRateLimiter() *publicStatsRateLimiter {
 }
 
 func (l *publicStatsRateLimiter) allow(key string, now time.Time) publicStatsRateDecision {
+	return l.allowWithLimit(key, now, publicStatsRPM)
+}
+
+func (l *publicStatsRateLimiter) allowWithLimit(key string, now time.Time, limit int) publicStatsRateDecision {
 	if l == nil || key == "" {
 		return publicStatsRateDecision{Admitted: true}
+	}
+	if limit <= 0 {
+		return publicStatsRateDecision{Admitted: false, RetryAfterSeconds: 60}
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -48,7 +55,7 @@ func (l *publicStatsRateLimiter) allow(key string, now time.Time) publicStatsRat
 		bucket = publicStatsRateBucket{windowStart: now}
 	}
 	bucket.lastSeen = now
-	if bucket.count < publicStatsRPM {
+	if bucket.count < limit {
 		bucket.count++
 		l.buckets[key] = bucket
 		return publicStatsRateDecision{Admitted: true}

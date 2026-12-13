@@ -249,6 +249,28 @@ func TestStripeCheckoutWebhookAndAutoRechargeFlow(t *testing.T) {
 	if piCalls.Load() != beforeCalls {
 		t.Fatalf("declined card looped: piCalls went from %d to %d", beforeCalls, piCalls.Load())
 	}
+
+	// 9. Refund and dispute webhooks emit internal free-tier sync hints with account_id.
+	postHook := func(payload string) []byte {
+		r := httptest.NewRequest(http.MethodPost, Prefix+"stripe/webhook", bytes.NewBufferString(payload))
+		r.Header.Set("Authorization", "Bearer gw-secret")
+		r.Header.Set("Stripe-Signature", signStripePayload(t, []byte(payload), "whsec_test_secret_123", *now))
+		rr := httptest.NewRecorder()
+		svc.ServeHTTP(rr, r)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("webhook %s status=%d body=%s", payload, rr.Code, rr.Body.String())
+		}
+		return rr.Body.Bytes()
+	}
+	if body := postHook(`{"id":"evt_ref_sync","type":"charge.refunded","livemode":false,"data":{"object":{"payment_intent":"pi_1","currency":"usd","amount_refunded":500}}}`); !bytes.Contains(body, []byte(`"account_id":"acct_1"`)) || !bytes.Contains(body, []byte(`"recheck_free_tier":true`)) {
+		t.Fatalf("refund webhook missing free-tier recheck hint: %s", body)
+	}
+	if body := postHook(`{"id":"evt_disp_sync","type":"charge.dispute.created","livemode":false,"data":{"object":{"id":"dp_sync","payment_intent":"pi_1","currency":"usd","amount":500}}}`); !bytes.Contains(body, []byte(`"account_id":"acct_1"`)) || !bytes.Contains(body, []byte(`"revoke_free_tier":true`)) {
+		t.Fatalf("dispute webhook missing free-tier revoke hint: %s", body)
+	}
+	if body := postHook(`{"id":"evt_disp_sync","type":"charge.dispute.created","livemode":false,"data":{"object":{"id":"dp_sync","payment_intent":"pi_1","currency":"usd","amount":500}}}`); !bytes.Contains(body, []byte(`"account_id":"acct_1"`)) || !bytes.Contains(body, []byte(`"revoke_free_tier":true`)) {
+		t.Fatalf("replayed dispute webhook missing free-tier revoke hint: %s", body)
+	}
 }
 
 func TestStripeDeriveCheckoutRedirectURLsAndPresetBounds(t *testing.T) {

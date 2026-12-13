@@ -241,6 +241,14 @@ func (s *Server) handleWalletAuthVerify(w http.ResponseWriter, r *http.Request) 
 	}
 	referralCode, shareURL := s.provisionAffiliateProfileBestEffort(r.Context(), res.Account.AccountID, chain, canonicalAddress)
 
+	if strings.EqualFold(res.Account.QuotaClass, "prepaid") && !isPrepaidAccount(res.Account.AccountID) {
+		if s.maybeUnlockWalletFreeTierOnChain(r.Context(), r, res.Account.AccountID, chain, canonicalAddress, clientIP, now) {
+			res.Account.QuotaClass = "default"
+		} else if refreshed, lErr := s.store.LookupAccount(r.Context(), res.Account.AccountID); lErr == nil && strings.TrimSpace(refreshed.QuotaClass) != "" {
+			res.Account.QuotaClass = refreshed.QuotaClass
+		}
+	}
+
 	quotaClass := strings.TrimSpace(res.Account.QuotaClass)
 	dailyLimit, billingClass, err := s.resolveQuotaAndBillingClass(r.Context(), res.Account.AccountID, quotaClass)
 	if err != nil {

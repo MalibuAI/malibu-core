@@ -428,3 +428,222 @@ func readCapacityTierTx(ctx context.Context, tx *immediateTx) (int, error) {
 	}
 	return 0, fmt.Errorf("decode capacity_tier: invalid json %q", value)
 }
+
+const walletOnlyAccountPredicate = `
+		  AND account_id NOT LIKE 'prepaid_%'
+		  AND EXISTS (
+			  SELECT 1 FROM account_identities i
+			  WHERE i.account_id = accounts.account_id
+			    AND i.provider IN ('evm', 'solana')
+		  )
+		  AND NOT EXISTS (
+			  SELECT 1 FROM account_identities j
+			  WHERE j.account_id = accounts.account_id
+			    AND j.provider NOT IN ('evm', 'solana')
+		  )`
+
+const walletStripeDisputeRevokedExists = `EXISTS (
+			  SELECT 1 FROM audit_events r
+			  WHERE r.actor = accounts.account_id
+			    AND r.event_type = 'wallet_free_tier_revoked'
+			    AND r.payload_json LIKE '%"stripe_dispute%'
+		  )`
+
+const walletFreeTierUpgradePredicate = walletOnlyAccountPredicate + `
+		  AND NOT ` + walletStripeDisputeRevokedExists
+
+func insertAuditEventTx(ctx context.Context, tx *immediateTx, event storage.AuditEvent) error {
+	if event.EventID == "" {
+		return nil
+	}
+	if event.CreatedAt.IsZero() {
+		event.CreatedAt = time.Now().UTC()
+	}
+	_, err := tx.ExecContext(ctx, `
+		INSERT INTO audit_events(event_id, request_id, account_id, actor, event_type, payload_json, created_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?)`,
+		event.EventID, event.RequestID, event.AccountID, event.Actor, event.Type, event.Payload, encodeTime(event.CreatedAt))
+	return err
+}
+
+// CanGrantWalletFreeTierWithCaps performs a read-only check of wallet-only
+// eligibility, absence of prior Stripe dispute revocation, and cap headroom.
+func (s *Store) CanGrantWalletFreeTierWithCaps(ctx context.Context, accountID string, windowStart time.Time, caps []storage.IssuanceCap) (bool, error) {
+	if accountID == "" || strings.HasPrefix(accountID, "prepaid_") {
+		return false, nil
+	}
+	var eligible int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT 1 FROM accounts
+		WHERE account_id = ?
+		  AND status = 'active'
+		  AND quota_class = 'prepaid'`+walletFreeTierUpgradePredicate, accountID).Scan(&eligible)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		return false, err
+	}
+	ws := encodeTime(windowStart.UTC())
+	for _, c := range caps {
+		if c.Key == "" || c.Limit <= 0 {
+			return false, nil
+		}
+		var count int
+		if err := s.db.QueryRowContext(ctx, `
+			SELECT COUNT(*) FROM public_issuance_events
+			WHERE surface = ? AND client_ip = ? AND created_at >= ?`,
+			c.Surface, c.Key, ws).Scan(&count); err != nil {
+			return false, err
+		}
+		if count >= c.Limit {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// UpgradeWalletPrepaidToDefault promotes a wallet-only acct_* account from
+// quota_class='prepaid' to 'default' and atomically records audit if set.
+func (s *Store) UpgradeWalletPrepaidToDefault(ctx context.Context, accountID string, audit storage.AuditEvent) (bool, error) {
+	return s.UpgradeWalletPrepaidToDefaultWithCaps(ctx, accountID, time.Time{}, time.Time{}, nil, audit)
+}
+
+// UpgradeWalletPrepaidToDefaultWithCaps promotes a wallet-only acct_* account
+// from quota_class='prepaid' to 'default' inside one IMMEDIATE transaction
+// while enforcing caps, dispute revocation locks, and atomic audit logging.
+func (s *Store) UpgradeWalletPrepaidToDefaultWithCaps(ctx context.Context, accountID string, windowStart, now time.Time, caps []storage.IssuanceCap, audit storage.AuditEvent) (bool, error) {
+	if accountID == "" || strings.HasPrefix(accountID, "prepaid_") {
+		return false, nil
+	}
+	tx, err := s.beginImmediate(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+
+	var eligible int
+	err = tx.QueryRowContext(ctx, `
+		SELECT 1 FROM accounts
+		WHERE account_id = ?
+		  AND status = 'active'
+		  AND quota_class = 'prepaid'`+walletFreeTierUpgradePredicate, accountID).Scan(&eligible)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		return false, err
+	}
+
+	if len(caps) > 0 {
+		nowUTC := now.UTC()
+		if nowUTC.IsZero() {
+			nowUTC = time.Now().UTC()
+		}
+		if err := s.checkIssuanceCapsTx(ctx, tx, encodeTime(windowStart.UTC()), caps); err != nil {
+			return false, err
+		}
+		if err := insertIssuanceCapsTx(ctx, tx, caps, nowUTC); err != nil {
+			return false, err
+		}
+	}
+
+	res, err := tx.ExecContext(ctx, `
+		UPDATE accounts
+		SET quota_class = 'default'
+		WHERE account_id = ? AND quota_class = 'prepaid'`, accountID)
+	if err != nil {
+		return false, err
+	}
+	rows, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	if rows > 0 {
+		if err := insertAuditEventTx(ctx, tx, audit); err != nil {
+			return false, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return rows > 0, nil
+}
+
+// DowngradeWalletDefaultToPrepaid demotes a wallet-only acct_* account from
+// quota_class='default' back to 'prepaid' and atomically records audit. When
+// onlyIfDepositUnlocked is false (Stripe dispute/clawback revocation), it also
+// records the permanent block audit once for already-prepaid wallet accounts.
+func (s *Store) DowngradeWalletDefaultToPrepaid(ctx context.Context, accountID string, onlyIfDepositUnlocked bool, audit storage.AuditEvent) (bool, error) {
+	if accountID == "" || strings.HasPrefix(accountID, "prepaid_") {
+		return false, nil
+	}
+	query := `
+		SELECT quota_class FROM accounts
+		WHERE account_id = ?` + walletOnlyAccountPredicate
+	if onlyIfDepositUnlocked {
+		query += `
+		  AND quota_class = 'default'
+		  AND EXISTS (
+			  SELECT 1 FROM audit_events e
+			  WHERE e.actor = accounts.account_id
+			    AND e.event_type = 'wallet_free_tier_unlocked'
+			    AND e.payload_json LIKE '%"paid_deposit"%'
+		  )
+		  AND NOT EXISTS (
+			  SELECT 1 FROM audit_events e
+			  WHERE e.actor = accounts.account_id
+			    AND e.event_type = 'wallet_free_tier_unlocked'
+			    AND e.payload_json NOT LIKE '%"paid_deposit"%'
+		  )`
+	} else {
+		query += `
+		  AND (quota_class = 'default' OR NOT ` + walletStripeDisputeRevokedExists + `)`
+	}
+
+	var quotaClass string
+	if err := s.db.QueryRowContext(ctx, query, accountID).Scan(&quotaClass); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		return false, err
+	}
+
+	tx, err := s.beginImmediate(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+
+	if err := tx.QueryRowContext(ctx, query, accountID).Scan(&quotaClass); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		return false, err
+	}
+
+	var rows int64
+	if quotaClass == "default" {
+		res, err := tx.ExecContext(ctx, `
+			UPDATE accounts
+			SET quota_class = 'prepaid'
+			WHERE account_id = ? AND quota_class = 'default'`, accountID)
+		if err != nil {
+			return false, err
+		}
+		rows, err = res.RowsAffected()
+		if err != nil {
+			return false, err
+		}
+	}
+	recordAudit := rows > 0 || (!onlyIfDepositUnlocked && audit.EventID != "")
+	if recordAudit {
+		if err := insertAuditEventTx(ctx, tx, audit); err != nil {
+			return false, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return recordAudit, nil
+}

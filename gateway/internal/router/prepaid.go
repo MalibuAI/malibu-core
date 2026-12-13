@@ -3,6 +3,8 @@ package router
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"math"
 	"net/http"
@@ -143,6 +145,9 @@ func (s *Server) handleBalance(w http.ResponseWriter, r *http.Request) {
 		unreachable()
 		return
 	}
+	if resp.StatusCode == http.StatusOK && (route == "balance" || route == "topup") {
+		_ = s.syncWalletFreeTierFromBalance(r.Context(), validation.AccountID, requestID(r), payload, false)
+	}
 	if resp.StatusCode == http.StatusOK && hasSpendablePrepaidBalance(payload) {
 		s.noteAccountFunding(validation.AccountID, true)
 	} else if route == "balance" && resp.StatusCode == http.StatusOK {
@@ -150,6 +155,9 @@ func (s *Server) handleBalance(w http.ResponseWriter, r *http.Request) {
 	}
 	if (route == "deposit-intent" || route == "deposit-tx") && resp.StatusCode/100 == 2 {
 		s.notePrepaid(r.Context(), validation.AccountID)
+		if route == "deposit-tx" && resp.StatusCode == http.StatusOK && !isPrepaidAccount(validation.AccountID) && hasCreditedDepositStatus(payload) && s.isPrepaidOnlyAccountBestEffort(validation.AccountID) {
+			s.probePrepaidBalanceAndNote(r.Context(), validation.AccountID)
+		}
 	} else if hasPositivePrepaidBalance(payload) {
 		s.notePrepaid(r.Context(), validation.AccountID)
 	} else if route == "balance" && resp.StatusCode == http.StatusOK {
@@ -164,6 +172,13 @@ func (s *Server) handleBalance(w http.ResponseWriter, r *http.Request) {
 	setNoStoreHeaders(w.Header())
 	w.WriteHeader(resp.StatusCode)
 	_, _ = w.Write(payload)
+}
+
+func hasCreditedDepositStatus(payload []byte) bool {
+	var res struct {
+		Status string `json:"status"`
+	}
+	return json.Unmarshal(payload, &res) == nil && res.Status == "credited"
 }
 
 func hasPositivePrepaidBalance(payload []byte) bool {
@@ -219,12 +234,54 @@ func (s *Server) notePrepaid(ctx context.Context, accountID string) {
 	}
 }
 
+func (s *Server) fetchInternalPrepaidBalance(ctx context.Context, accountID string) ([]byte, error) {
+	if s.client == nil || accountID == "" || strings.TrimSpace(s.coordinatorBuyerURL()) == "" || strings.TrimSpace(s.cfg.Coordinator.UpstreamCoordinatorBearer()) == "" {
+		return nil, errors.New("coordinator prepaid balance unavailable")
+	}
+	cctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	target := strings.TrimRight(s.coordinatorBuyerURL(), "/") + prepaidUpstreamPrefix + "balance"
+	upReq, err := newInternalUpstreamRequest(cctx, http.MethodGet, target, prepaidUpstreamPrefix, nil)
+	if err != nil {
+		return nil, err
+	}
+	upReq.Header.Set("Authorization", "Bearer "+s.cfg.Coordinator.UpstreamCoordinatorBearer())
+	upReq.Header.Set(prepaidAccountHeader, accountID)
+	resp, err := s.client.Do(upReq)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+		return nil, fmt.Errorf("coordinator prepaid balance status %d", resp.StatusCode)
+	}
+	payload, err := io.ReadAll(io.LimitReader(resp.Body, stakeProxyMaxResult+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(payload) > stakeProxyMaxResult {
+		return nil, errors.New("coordinator prepaid balance response too large")
+	}
+	return payload, nil
+}
+
+// recheckWalletFreeTierFromBalance re-reads coordinator balance and syncs
+// Option B free-tier eligibility (returning errors so Stripe webhooks retry).
+func (s *Server) recheckWalletFreeTierFromBalance(ctx context.Context, accountID, reqID string) error {
+	payload, err := s.fetchInternalPrepaidBalance(ctx, accountID)
+	if err != nil {
+		return err
+	}
+	return s.syncWalletFreeTierFromBalance(ctx, accountID, reqID, payload, true)
+}
+
 // probePrepaidBalanceAndNote checks coordinator /internal/prepaid/balance when
 // a prepaid account has no cached prepaid marker yet (e.g. after background
 // direct deposit confirmation or gateway restart), caching negative results
 // briefly so unpaid bursts stay local 429s.
 func (s *Server) probePrepaidBalanceAndNote(ctx context.Context, accountID string) bool {
-	if accountID == "" || strings.TrimSpace(s.coordinatorBuyerURL()) == "" || strings.TrimSpace(s.cfg.Coordinator.UpstreamCoordinatorBearer()) == "" {
+	if s.client == nil || accountID == "" || strings.TrimSpace(s.coordinatorBuyerURL()) == "" || strings.TrimSpace(s.cfg.Coordinator.UpstreamCoordinatorBearer()) == "" {
 		return false
 	}
 	now := s.now().UTC()
@@ -235,28 +292,11 @@ func (s *Server) probePrepaidBalanceAndNote(ctx context.Context, accountID strin
 	}
 	s.prepaidZeroProbeMu.Unlock()
 
-	cctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	target := strings.TrimRight(s.coordinatorBuyerURL(), "/") + prepaidUpstreamPrefix + "balance"
-	upReq, err := newInternalUpstreamRequest(cctx, http.MethodGet, target, prepaidUpstreamPrefix, nil)
+	payload, err := s.fetchInternalPrepaidBalance(ctx, accountID)
 	if err != nil {
 		return false
 	}
-	upReq.Header.Set("Authorization", "Bearer "+s.cfg.Coordinator.UpstreamCoordinatorBearer())
-	upReq.Header.Set(prepaidAccountHeader, accountID)
-	resp, err := s.client.Do(upReq)
-	if err != nil {
-		return false
-	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
-		return false
-	}
-	payload, err := io.ReadAll(io.LimitReader(resp.Body, stakeProxyMaxResult+1))
-	if err != nil || len(payload) > stakeProxyMaxResult {
-		return false
-	}
+	_ = s.syncWalletFreeTierFromBalance(ctx, accountID, "", payload, false)
 	s.noteAccountFunding(accountID, hasSpendablePrepaidBalance(payload))
 	if hasPositivePrepaidBalance(payload) {
 		s.notePrepaid(ctx, accountID)

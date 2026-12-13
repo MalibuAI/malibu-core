@@ -193,6 +193,13 @@ describe("verifyEventLog", () => {
     assert.equal(res.composeHashDigestVerified, false);
     assert.deepEqual(res.rtmrMatched, [true, true, true, true]);
     assert.ok(res.reasons.some((r) => r.includes("SHA-384")));
+
+    // Tampered app-id payload must not be exposed when its SHA-384 digest does not match
+    const badAppIdEntries = JSON.parse(eventLogJson) as Array<Record<string, unknown>>;
+    badAppIdEntries[3]!.event_payload = "deadbeef".repeat(5);
+    const badAppIdRes = await verifyEventLog(JSON.stringify(badAppIdEntries), measurements);
+    assert.equal(badAppIdRes.verified, true);
+    assert.equal(badAppIdRes.appId, "");
   });
 
   it("rejects RTMR mismatch, missing compose-hash, duplicate compose-hash, and malformed logs", async () => {
@@ -433,11 +440,13 @@ describe("renderProofCard", () => {
     const colorCard = renderProofCard(base, { color: true });
     assert.ok(colorCard.includes("\u001b[32m"));
 
-    // Test ANSI/OSC escape injection sanitization
+    // Test ANSI/OSC/newline escape injection sanitization across all fields including bundle hex fields
     const tainted: MalibuProofReport = {
       ...base,
       valid: false,
       keyId: "2e71\u001b[31mINJECT\u001b]0;pwned\u0007",
+      binaryZdrProofSha256: "e0f8\u001b]52;c;evil\u0007\nINJECT",
+      confinementHash: "c01a\u001b[31m\r\nBAD",
       reasons: ["bad\u001b[2Jreason\r\n"],
       account: {
         balance: { availableUsd: "10.00\u001b[31m", creditBalanceUsd: "10.00", paidUsd: "0.00" },
@@ -450,8 +459,30 @@ describe("renderProofCard", () => {
     const safeCard = renderProofCard(tainted, { color: false });
     assert.ok(!safeCard.includes("\u001b"), "rendered plain card must not contain ESC sequences");
     assert.ok(!safeCard.includes("\u0007"), "rendered plain card must not contain BEL");
+    assert.ok(!safeCard.includes("\r"), "rendered plain card must not contain CR");
+    for (const line of safeCard.split("\n")) {
+      assert.equal(line.length, 80, `sanitized line width mismatch (${line.length}): ${line}`);
+    }
     assert.ok(safeCard.includes("[FAILED]"));
     assert.ok(safeCard.includes("evil-model"));
+
+    // Malicious gateway returning escape sequences in binary_zdr_proof_sha256 / confinement_hash
+    const malicious = await verifyMalibuProof({
+      fetch: makeMockFetch({
+        bundle: {
+          ...liveFixture.bundle,
+          binary_zdr_proof_sha256: "abc\u001b]0;pwn\u0007\n",
+          confinement_hash: "def\u001b[31m\n",
+        },
+      }),
+      nowMs: FIXTURE_NOW_MS,
+    });
+    assert.equal(malicious.valid, false);
+    assert.equal(malicious.binaryZdrProofSha256, "");
+    assert.equal(malicious.confinementHash, "");
+    const maliciousCard = renderProofCard(malicious, { color: false });
+    assert.ok(!maliciousCard.includes("\u001b"));
+    assert.ok(!maliciousCard.includes("\u0007"));
 
     // Hardware line must report FAIL when nonDebugPolicyVerified is false even if quoteSignatureVerified is true
     const badPolicyCard = renderProofCard(

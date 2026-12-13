@@ -177,9 +177,10 @@ function sanitizeTerminalText(input: string): string {
 }
 
 function shortHex(hex: string, head = 16, tail = 8): string {
-  if (!hex) return "(none)";
-  if (hex.length <= head + tail + 3) return hex;
-  return `${hex.slice(0, head)}...${hex.slice(-tail)}`;
+  const clean = sanitizeTerminalText(hex);
+  if (!clean) return "(none)";
+  if (clean.length <= head + tail + 3) return clean;
+  return `${clean.slice(0, head)}...${clean.slice(-tail)}`;
 }
 
 async function computeDstackEventDigest(
@@ -360,12 +361,18 @@ export async function verifyEventLog(
           reasons.push("RTMR3 compose-hash event_type must be a number");
         }
       }
-    } else if (imr === 3 && eventName === "app-id" && /^[0-9a-f]+$/.test(eventPayload)) {
-      appId = eventPayload;
-    } else if (imr === 3 && eventName === "instance-id" && /^[0-9a-f]+$/.test(eventPayload)) {
-      instanceId = eventPayload;
-    } else if (imr === 3 && eventName === "os-image-hash" && isValidHexOfLength(eventPayload, 64)) {
-      osImageHash = eventPayload;
+    } else if (
+      imr === 3 &&
+      typeof eventType === "number" &&
+      (eventName === "app-id" || eventName === "instance-id" || eventName === "os-image-hash") &&
+      (eventName === "os-image-hash" ? isValidHexOfLength(eventPayload, 64) : /^[0-9a-f]+$/.test(eventPayload))
+    ) {
+      const expectedDigest = await computeDstackEventDigest(eventType, eventName, eventPayload);
+      if (expectedDigest && constantTimeEqual(expectedDigest, digestBytes)) {
+        if (eventName === "app-id") appId = eventPayload;
+        else if (eventName === "instance-id") instanceId = eventPayload;
+        else osImageHash = eventPayload;
+      }
     }
   }
 
@@ -680,10 +687,14 @@ export async function verifyMalibuProof(
     }
   }
 
-  const binaryZdrProofSha256 =
+  const rawBinaryZdr =
     bundleRaw && typeof bundleRaw.binary_zdr_proof_sha256 === "string"
       ? asciiLower(trimASCII(bundleRaw.binary_zdr_proof_sha256))
       : "";
+  const binaryZdrProofSha256 = isValidHexOfLength(rawBinaryZdr, 64) ? rawBinaryZdr : "";
+
+  const rawConfinementHash = attResult?.confinementHash ?? "";
+  const confinementHash = isValidHexOfLength(rawConfinementHash, 64) ? rawConfinementHash : "";
 
   const imagePinsMatched = matchesMalibuImagePins(attResult?.measurements ?? null);
   if (
@@ -726,7 +737,7 @@ export async function verifyMalibuProof(
     keyId: sanitizeTerminalText(attResult?.keyId ?? ""),
     ohttpKeyId,
     ohttpKeysSha256: attResult?.ohttpKeysSha256 ?? "",
-    confinementHash: attResult?.confinementHash ?? "",
+    confinementHash,
     binaryZdrProofSha256,
     pckRootSha256: attResult?.pckRootSha256 ?? "",
     measurements: attResult?.measurements ?? null,

@@ -209,3 +209,41 @@ func TestAllowanceOnlyRequestFailsClosed(t *testing.T) {
 		t.Fatalf("plain request status %d headers %v", rec.Code, rec.Header())
 	}
 }
+
+func TestAllowanceHookSetsAllowanceActiveAndCachesHintTTL(t *testing.T) {
+	h := newAllowanceHarness(t)
+	now := time.Now().UTC()
+	h.server.SetNowForTest(func() time.Time { return now })
+	credit := func(a, n string) {
+		p := billing.PrepaidPayment{Payer: "0xp", Nonce: n, AccountID: a, PayTo: "0xpayto", AmountCredits: 1_000_000}
+		if _, err := h.store.BeginPrepaidPayment(context.Background(), p, now); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.store.CreditPrepaidPayment(context.Background(), p.Payer, p.Nonce, "0xt"+n, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	credit("acct_pa", "n2")
+	for _, tc := range []struct {
+		a, ext, w string
+		req       bool
+	}{
+		{"acct_pa", "e1", "1", false},
+		{"acct_pa", "e2", "0", true},
+		{"acct_ua", "e3", "0", false},
+		{"acct_ht", "e4", "0", false},
+	} {
+		if r := allowanceChat(h, tc.a, tc.ext, allowanceHeaders("50", tc.req)); r.Code != 200 || r.Header().Get(allowanceActiveHeader) != tc.w {
+			t.Fatalf("%s req=%v active=%q %d", tc.a, tc.req, r.Header().Get(allowanceActiveHeader), r.Code)
+		}
+	}
+	credit("acct_ht", "nh")
+	now = now.Add(2 * time.Second)
+	if r := allowanceChat(h, "acct_ht", "e5", allowanceHeaders("50", false)); r.Code != 200 || r.Header().Get(allowanceActiveHeader) != "0" {
+		t.Fatalf("neg TTL active=%q", r.Header().Get(allowanceActiveHeader))
+	}
+	now = now.Add(2 * time.Second)
+	if r := allowanceChat(h, "acct_ht", "e6", allowanceHeaders("50", false)); r.Code != 200 || r.Header().Get(allowanceActiveHeader) != "1" {
+		t.Fatalf("expired TTL active=%q", r.Header().Get(allowanceActiveHeader))
+	}
+}

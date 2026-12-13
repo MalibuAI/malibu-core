@@ -1,7 +1,9 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.121 (2026-12-13, Related: MalibuAI/malibu-core#171)
+**Version:** 0.9.122 (2026-12-13, Related: MalibuAI/malibu-core#171)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.33, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.122 (2026-12-13, Related: MalibuAI/malibu-core#171):** Add funded buyer shared-slot priority (`isFundedForSharedModelSlot`, skipping `slots.places` for spendable prepaid/wholesale accounts while keeping `slots.enter` per-account concurrency bounds and bypassing `slots.places` for unfunded prepaid-only accounts only on `confirmedZero`, failing safe into `slots.places` on coordinator errors or probe saturation), passive allowance/prepaid overflow (`reserveAllowanceOnly` plus coordinator `HasSpendablePrepaidBalance` emitting `Allowance-Active: 1`), and pre-stream `models: [...]` free-quota exhaustion fallback restricted strictly to explicit `ErrQuotaExceeded`.
 
 **Change log v0.9.121 (2026-12-13, Related: MalibuAI/malibu-core#171):** Harden `parsePrepaidBalance`, serialize under `fundingStateMu[64]` (`fundingGen`/`fundingWriteAcct`), gate `handleBalance` on 200 + `prepaidObs`, coalesce probes, 503 media gate.
 

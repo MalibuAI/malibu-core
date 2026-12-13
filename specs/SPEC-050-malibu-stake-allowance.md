@@ -1,6 +1,6 @@
 # SPEC-050 - MALIBU Stake Allowance
 
-**Version:** 0.1.5
+**Version:** 0.1.6
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/Augustas11/macprovider/issues/1062
@@ -9,7 +9,7 @@ Issue: https://github.com/Augustas11/macprovider/issues/1062
 {
   "spec_id": "SPEC-050",
   "title": "MALIBU Stake Allowance",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "path": "specs/SPEC-050-malibu-stake-allowance.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -30,6 +30,8 @@ Issue: https://github.com/Augustas11/macprovider/issues/1062
   }
 }
 ```
+
+**Change log v0.1.6 (2026-12-13, Related: MalibuAI/malibu-core#171):** `X-MacProvider-Internal-Allowance-Active: 1` covers spendable SPEC-052 balance on free-tier responses; `reserveAllowanceOnly` checks `instant_funded`, keeping unmarked free accounts zero-hop `429`.
 
 **Change log v0.1.5 (2026-12-05):** SPEC-050-R011 no longer names the gateway account page, which is removed.
 
@@ -244,13 +246,16 @@ allowance. When it does not fit, the request is funded from the paid quota if
 the account's overage setting is on, and refused with `429
 insufficient_quota / allowance_exhausted` and `X-RateLimit-Reset` at the next
 00:00 UTC if it is off. Overage defaults to on. The coordinator MUST tell the
-gateway the funding and whether the account has an allowance today; the
+gateway the funding and whether the account has an allowance today or spendable
+SPEC-052 balance (`X-MacProvider-Internal-Allowance-Active: 1`); the
 gateway MUST then keep an allowance-funded request off the paid daily quota,
 both its hold and its usage. When the paid quota cannot take a request, the
-gateway MAY forward it only for an account the coordinator reported an
-allowance for that UTC day, marked so that only the allowance may fund it; the
-coordinator MUST refuse it with `429 insufficient_quota / quota_exhausted` when the allowance
-cannot cover it. A refusal happens before dispatch and the gateway refunds its
+gateway MAY forward it only for an account with an active day allowance,
+a `prepaid` marker (unless confirmed zero by an inline probe, and forwarding on
+probe-semaphore saturation only when synchronous coordinator approval runs), or confirmed `instant_funded` credit, marked so only
+allowance or prepaid may fund it; unmarked free accounts keep zero-hop `429`
+refusals, and the coordinator MUST refuse with `429 quota_exhausted` (or
+`402 insufficient_balance` on prepaid paths) when unfunded. A refusal happens before dispatch and the gateway refunds its
 reservation. A request is funded by one source; allowance and paid quota are
 not combined inside one request. A gateway retry of an admitted request keeps
 its first funding, and a closed allowance hold is held again with a fresh

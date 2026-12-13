@@ -596,6 +596,9 @@ func (s *Server) handleEHBPTEERequest(
 	})
 	admitCancel()
 	if admitErr != nil {
+		if admitErr.Status == http.StatusPaymentRequired && subject.AccountID != "" {
+			s.maybeProbeAccountFundingAsync(subject.AccountID)
+		}
 		demand.markGatewayFailure(admitErr.Status, admitErr.Code)
 		writeError(w, admitErr.Status, admitErr.Type, admitErr.Code, admitErr.Message)
 		return
@@ -898,7 +901,7 @@ func (s *Server) handleEHBPCoordinatorRequest(
 	if authn.Demo {
 		concurrencyLimit = s.cfg.Quotas.DemoConcurrency
 	}
-	releaseModelSlot, slotErr := s.acquireModelSlot(upCtx, model, subject.AccountID, concurrencyLimit)
+	releaseModelSlot, slotErr := s.acquireModelSlotFor(upCtx, model, subject.AccountID, concurrencyLimit, subject.PrepaidAccount && dailyQuota == 0, authn.WalletSession != nil)
 	if slotErr != nil {
 		if r.Context().Err() != nil {
 			return

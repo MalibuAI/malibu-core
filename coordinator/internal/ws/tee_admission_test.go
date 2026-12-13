@@ -183,7 +183,7 @@ func TestTEEAttestationRecordedAndClearedOnKeyRotation(t *testing.T) {
 		ProviderID: "provider-tee-1", AssignedID: "session-tee-1", Hostname: "host.local",
 		ModelID: "model-a", ModelParamsB: 7, RAMGB: 16, MaxContextTokens: 4096, MaxConcurrency: 1,
 		SlotsFree: 1, SlotsTotal: 1, Tier: pool.TierPinned, State: pool.StateReady,
-		InferencePath: pool.InferencePathWSTunneled,
+		InferencePath: pool.InferencePathWSTunneled, AuthState: pool.AuthBearerValidated,
 	}
 	reg.RegisterAt(&p, serverConn, teeTestNow)
 	s := &Server{pool: reg, log: zerolog.Nop(), now: func() time.Time { return teeTestNow }}
@@ -259,7 +259,6 @@ func TestParseHelloTEEEvidence(t *testing.T) {
 func TestTEEAttestationEligible(t *testing.T) {
 	for name, p := range map[string]*pool.Provider{
 		"bearer validated": {AuthState: pool.AuthBearerValidated},
-		"strict no issuer": {},
 	} {
 		if !teeAttestationEligible(p, true) {
 			t.Fatalf("%s: refused", name)
@@ -271,6 +270,7 @@ func TestTEEAttestationEligible(t *testing.T) {
 	for name, p := range map[string]*pool.Provider{
 		"nil":                nil,
 		"self minted":        {AuthState: pool.AuthSelfMinted},
+		"no issuer":          {},
 		"sandboxed":          {AuthState: pool.AuthBearerValidated, AdmissionSandboxed: true},
 		"credential bypass":  {AuthState: pool.AuthBearerValidated, AdmissionSandboxCredentialBypassed: true},
 		"bearerless replace": {AuthState: pool.AuthBearerlessDuplicate},

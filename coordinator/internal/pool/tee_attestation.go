@@ -89,7 +89,7 @@ func (r *Registry) SetTEEAttestation(providerID, assignedID string, att TEEAttes
 	// sandboxed between admission and recording (golden provider-onboarding
 	// TEEAttestationRequiresOnlineActiveToken).
 	if p.AdmissionSandboxed || p.VerifiedNVIDIALoopback || p.AdmissionSandboxCredentialBypassed ||
-		(p.AuthState != "" && p.AuthState != AuthBearerValidated) {
+		p.AuthState != AuthBearerValidated {
 		return false
 	}
 	copied := att

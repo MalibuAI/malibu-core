@@ -136,6 +136,7 @@
         "coordinator/internal/providerid/providerid.go",
         "coordinator/internal/pool/provider.go",
         "coordinator/internal/pool/tee_attestation.go",
+        "coordinator/internal/pool/ehbp.go",
         "coordinator/internal/ws/tee_admission.go"
       ],
       "formal_spec": "golden/specs/provider-onboarding.spec.json",

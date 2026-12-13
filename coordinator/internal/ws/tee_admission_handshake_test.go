@@ -71,6 +71,22 @@ func newTEEHandshakeFixture(t *testing.T) teeHandshakeFixture {
 	}
 }
 
+// teeIssuedToken opens a real auth store (also the harness token issuer, so a
+// validated bearer gets AuthBearerValidated) and issues a token for providerID.
+func teeIssuedToken(t *testing.T, providerID string) (*auth.Store, string) {
+	t.Helper()
+	store, err := auth.OpenStore(filepath.Join(t.TempDir(), "coordinator.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	_, bearer, err := store.IssueToken(context.Background(), providerID, "tee host")
+	if err != nil {
+		t.Fatalf("issue token: %v", err)
+	}
+	return store, bearer
+}
+
 func (f teeHandshakeFixture) addTo(msg map[string]any) map[string]any {
 	msg["ehbp_key_config"] = f.keyB64
 	msg["ehbp_key_id"] = f.keyID
@@ -86,9 +102,10 @@ func (f teeHandshakeFixture) harness(t *testing.T, tokens providerws.TokenValida
 
 func TestProviderHelloTEEEvidenceRecordsAttestation(t *testing.T) {
 	f := newTEEHandshakeFixture(t)
-	h := f.harness(t, fakeComputeIntegrityTokens{"tee-token": "m4-anon"})
+	store, bearer := teeIssuedToken(t, "m4-anon")
+	h := f.harness(t, store)
 	defer h.HTTP.Close()
-	dialer := bearerDialer("tee-token")
+	dialer := bearerDialer(bearer)
 	conn, _, _, err := dialer.Dial(context.Background(), wsURL(h.HTTP.URL))
 	if err != nil {
 		t.Fatalf("dial: %v", err)
@@ -111,11 +128,12 @@ func TestProviderHelloTEEEvidenceRecordsAttestation(t *testing.T) {
 
 func TestProviderAuthV2TEEEvidenceRecordsAttestation(t *testing.T) {
 	f := newTEEHandshakeFixture(t)
-	h := f.harness(t, fakeComputeIntegrityTokens{"tee-token": "m4-anon"}, func(c *config.Config) {
+	store, bearer := teeIssuedToken(t, "m4-anon")
+	h := f.harness(t, store, func(c *config.Config) {
 		c.Providers[0].EndpointURL = ""
 	})
 	defer h.HTTP.Close()
-	dialer := bearerDialer("tee-token")
+	dialer := bearerDialer(bearer)
 	conn, _, _, err := dialer.Dial(context.Background(), wsURL(h.HTTP.URL))
 	if err != nil {
 		t.Fatalf("dial: %v", err)
@@ -207,11 +225,12 @@ func TestProviderTEEEvidenceRefusedBeforeTokenMint(t *testing.T) {
 func TestProviderAuthV2TEEEvidenceFailsClosed(t *testing.T) {
 	f := newTEEHandshakeFixture(t)
 	f.evidence["confinement_sha256"] = strings.Repeat("99", 32)
-	h := f.harness(t, fakeComputeIntegrityTokens{"tee-token": "m4-anon"}, func(c *config.Config) {
+	store, bearer := teeIssuedToken(t, "m4-anon")
+	h := f.harness(t, store, func(c *config.Config) {
 		c.Providers[0].EndpointURL = ""
 	})
 	defer h.HTTP.Close()
-	dialer := bearerDialer("tee-token")
+	dialer := bearerDialer(bearer)
 	conn, br, _, err := dialer.Dial(context.Background(), wsURL(h.HTTP.URL))
 	if err != nil {
 		t.Fatalf("dial: %v", err)

@@ -254,7 +254,8 @@ Intel SGX Root CA (DER SHA-256
      `tee_admission.allowed_measurements` (each entry has a unique `name` and
      pins all six values; enabling the gate with no entry is a config error);
   7. the session presented a validated provider bearer token issued to the
-     claiming `provider_id` and is not
+     claiming `provider_id` by the coordinator's token issuer (a coordinator
+     without one admits no TEE claim) and is not
      admitted tokenless, self-minted, as a bearerless duplicate, by credential
      bootstrap, into any admission sandbox, or as a verified NVIDIA loopback
      runtime. Without a validated token the claim is refused before any quote

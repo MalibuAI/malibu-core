@@ -182,7 +182,7 @@ func teeAttestationEligible(entry *pool.Provider, bearerValidated bool) bool {
 	if !bearerValidated || !teeAttestationAdmissible(entry) || entry.AdmissionSandboxCredentialBypassed {
 		return false
 	}
-	return entry.AuthState == "" || entry.AuthState == pool.AuthBearerValidated
+	return entry.AuthState == pool.AuthBearerValidated
 }
 
 // teeClaimAuthenticated reports whether the connection's validated bearer

@@ -20,7 +20,7 @@ func TestSandboxingClearsTEEAttestation(t *testing.T) {
 			defer a.Close()
 			defer b.Close()
 			cfg := []byte("cfg")
-			p := Provider{ProviderID: "p1", AssignedID: "s1", ModelID: "m", State: StateReady, Tier: TierPinned, MaxConcurrency: 1, SlotsTotal: 1, SlotsFree: 1}
+			p := Provider{ProviderID: "p1", AssignedID: "s1", ModelID: "m", AuthState: AuthBearerValidated, State: StateReady, Tier: TierPinned, MaxConcurrency: 1, SlotsTotal: 1, SlotsFree: 1}
 			reg.RegisterAt(&p, a, time.Now())
 			reg.mu.Lock()
 			reg.providers["p1"].EHBPKeyID = "k1"
@@ -44,6 +44,7 @@ func TestSetTEEAttestationRefusesIneligibleSession(t *testing.T) {
 		"verified loopback": func(p *Provider) { p.VerifiedNVIDIALoopback = true },
 		"credential bypass": func(p *Provider) { p.AdmissionSandboxCredentialBypassed = true },
 		"self minted":       func(p *Provider) { p.AuthState = AuthSelfMinted },
+		"no auth state":     func(p *Provider) { p.AuthState = "" },
 	} {
 		t.Run(name, func(t *testing.T) {
 			reg := NewRegistry(nil)
@@ -51,7 +52,7 @@ func TestSetTEEAttestationRefusesIneligibleSession(t *testing.T) {
 			defer a.Close()
 			defer b.Close()
 			cfg := []byte("cfg")
-			p := Provider{ProviderID: "p1", AssignedID: "s1", ModelID: "m", State: StateReady, Tier: TierPinned, MaxConcurrency: 1, SlotsTotal: 1, SlotsFree: 1}
+			p := Provider{ProviderID: "p1", AssignedID: "s1", ModelID: "m", AuthState: AuthBearerValidated, State: StateReady, Tier: TierPinned, MaxConcurrency: 1, SlotsTotal: 1, SlotsFree: 1}
 			reg.RegisterAt(&p, a, time.Now())
 			reg.mu.Lock()
 			e := reg.providers["p1"]

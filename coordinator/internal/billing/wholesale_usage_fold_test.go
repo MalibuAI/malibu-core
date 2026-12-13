@@ -185,13 +185,23 @@ func TestWholesaleFoldQueriesUseRequestIDIndex(t *testing.T) {
 		return plan.String(), lines
 	}
 
-	hasLine := func(lines []string, substrA, substrB string) bool {
+	hasLine := func(lines []string, substr string) bool {
 		for _, line := range lines {
-			if strings.Contains(line, substrA) && (substrB == "" || strings.Contains(line, substrB)) {
+			if strings.Contains(line, substr) {
 				return true
 			}
 		}
 		return false
+	}
+
+	countLines := func(lines []string, substr string) int {
+		n := 0
+		for _, line := range lines {
+			if strings.Contains(line, substr) {
+				n++
+			}
+		}
+		return n
 	}
 
 	runChecks := func(t *testing.T) {
@@ -207,8 +217,9 @@ func TestWholesaleFoldQueriesUseRequestIDIndex(t *testing.T) {
 				sql:  wholesaleFoldScanChunkSQL,
 				args: []any{"", "2026-09-20T00:00:00Z", "", int64(0), wholesaleFoldScanChunk},
 				verify: func(t *testing.T, plan string, lines []string) {
-					if !hasLine(lines, "idx_request_log_ts_utc", "") && !hasLine(lines, "idx_request_log_recovery_ts_id", "") {
-						t.Fatalf("scan_chunk did not use ts_utc index:\n%s", plan)
+					if !hasLine(lines, "SEARCH request_log USING INDEX idx_request_log_ts_utc") &&
+						!hasLine(lines, "SEARCH request_log USING INDEX idx_request_log_recovery_ts_id") {
+						t.Fatalf("scan_chunk did not SEARCH request_log via ts_utc index:\n%s", plan)
 					}
 				},
 			},
@@ -217,7 +228,7 @@ func TestWholesaleFoldQueriesUseRequestIDIndex(t *testing.T) {
 				sql:  wholesaleFoldYoungCheckSQL,
 				args: []any{"acct_partner", "req-1", "2026-09-20T00:00:00Z"},
 				verify: func(t *testing.T, plan string, lines []string) {
-					if !hasLine(lines, "SEARCH request_log USING INDEX idx_request_log_request_id_id", "") {
+					if !hasLine(lines, "SEARCH request_log USING INDEX idx_request_log_request_id_id") {
 						t.Fatalf("young_check did not SEARCH request_log via idx_request_log_request_id_id:\n%s", plan)
 					}
 				},
@@ -227,11 +238,13 @@ func TestWholesaleFoldQueriesUseRequestIDIndex(t *testing.T) {
 				sql:  wholesaleRowsSQL(wholesaleFoldGroupWhereSQL),
 				args: []any{"acct_partner", "req-1"},
 				verify: func(t *testing.T, plan string, lines []string) {
-					if !hasLine(lines, "SEARCH rl USING INDEX idx_request_log_request_id_id", "") {
+					if !hasLine(lines, "SEARCH rl USING INDEX idx_request_log_request_id_id") {
 						t.Fatalf("wholesale_rows did not SEARCH rl via idx_request_log_request_id_id:\n%s", plan)
 					}
-					if !hasLine(lines, "SEARCH prior USING INDEX idx_request_log_request_id_id", "") {
-						t.Fatalf("wholesale_rows did not SEARCH prior via idx_request_log_request_id_id:\n%s", plan)
+					priorTotal := countLines(lines, "SEARCH prior ")
+					priorIdx := countLines(lines, "SEARCH prior USING INDEX idx_request_log_request_id_id")
+					if priorIdx < 2 || priorIdx != priorTotal {
+						t.Fatalf("wholesale_rows prior idx_request_log_request_id_id SEARCH=%d/%d:\n%s", priorIdx, priorTotal, plan)
 					}
 				},
 			},
@@ -240,7 +253,7 @@ func TestWholesaleFoldQueriesUseRequestIDIndex(t *testing.T) {
 				sql:  wholesaleFoldDeleteGroupSQL,
 				args: []any{"acct_partner", "req-1"},
 				verify: func(t *testing.T, plan string, lines []string) {
-					if !hasLine(lines, "SEARCH request_log USING INDEX idx_request_log_request_id_id", "") {
+					if !hasLine(lines, "SEARCH request_log USING INDEX idx_request_log_request_id_id") {
 						t.Fatalf("delete_group did not SEARCH request_log via idx_request_log_request_id_id:\n%s", plan)
 					}
 				},
@@ -250,7 +263,7 @@ func TestWholesaleFoldQueriesUseRequestIDIndex(t *testing.T) {
 				sql:  directRequestIDWithinReservationWindowSQL(),
 				args: []any{"acct_partner", "req-1", "2026-09-20T00:00:00Z"},
 				verify: func(t *testing.T, plan string, lines []string) {
-					if !hasLine(lines, "SEARCH request_log USING INDEX idx_request_log_request_id_id", "") {
+					if !hasLine(lines, "SEARCH request_log USING INDEX idx_request_log_request_id_id") {
 						t.Fatalf("direct_request_id_within_reservation_window did not SEARCH request_log via idx_request_log_request_id_id:\n%s", plan)
 					}
 				},
@@ -278,8 +291,14 @@ func TestWholesaleFoldQueriesUseRequestIDIndex(t *testing.T) {
 
 	t.Run("without_analyze", runChecks)
 
-	// Populate skewed data (many anonymous NULL account rows, few account rows)
-	// and run ANALYZE to mirror skewed sqlite_stat1 statistics as well.
+	// Empty-table ANALYZE (triggers ts_utc index regression without +ts_utc).
+	if _, err := store.db.ExecContext(ctx, `ANALYZE`); err != nil {
+		t.Fatal(err)
+	}
+	t.Run("empty_with_analyze", runChecks)
+
+	// Extreme NULL-heavy skew (200 anonymous NULL account rows + 1 account row)
+	// with ANALYZE: catches partial-index stat <= 3 threshold.
 	baseTS := time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC)
 	for i := 0; i < 200; i++ {
 		if err := reqStore.Insert(ctx, requestlog.Row{
@@ -292,7 +311,23 @@ func TestWholesaleFoldQueriesUseRequestIDIndex(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for i := 0; i < 5; i++ {
+	if err := reqStore.Insert(ctx, requestlog.Row{
+		TSUtc:     baseTS,
+		RequestID: "acct-0",
+		AccountID: "acct_partner",
+		Model:     "m",
+		Status:    200,
+		BuyerIP:   "127.0.0.1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(ctx, `ANALYZE`); err != nil {
+		t.Fatal(err)
+	}
+	t.Run("null_heavy_1_account_row_with_analyze", runChecks)
+
+	// Heavy single-account skew (many rows on one account) with ANALYZE.
+	for i := 1; i < 50; i++ {
 		if err := reqStore.Insert(ctx, requestlog.Row{
 			TSUtc:     baseTS.Add(time.Duration(i) * time.Minute),
 			RequestID: fmt.Sprintf("acct-%d", i),
@@ -307,6 +342,5 @@ func TestWholesaleFoldQueriesUseRequestIDIndex(t *testing.T) {
 	if _, err := store.db.ExecContext(ctx, `ANALYZE`); err != nil {
 		t.Fatal(err)
 	}
-
 	t.Run("with_skewed_analyze", runChecks)
 }

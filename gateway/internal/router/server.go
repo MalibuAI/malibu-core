@@ -789,6 +789,7 @@ func (s *Server) buildModelsPayload(ctx context.Context, reqID string, r *http.R
 	annotateModelOutputLimits(body, s.cfg.Limits, authn.Demo)
 	if !authn.Demo && authn.WalletSession == nil && (authn.Bearer == nil || !s.isWholesaleAccount(authn.Bearer.AccountID)) {
 		s.mergeRouterBackendModels(body, poolID, false)
+		s.mergeRouterMediaModels(body, poolID)
 	}
 	// Strip/omit capabilities.ehbp after merging routed models: disabled gateways
 	// answer EHBP requests 404 ehbp_disabled, and routes without EHBP support
@@ -842,6 +843,11 @@ func publishPublicModelIDs(body map[string]any, disclosure *tier1Disclosure) {
 		}
 		pubID := config.PublicModelIDFor(oldID)
 		if pubID != "" && !isPublicModelID(pubID) {
+			pubID = ""
+		}
+		// Routed media entries keep their configured id: the image and video
+		// handlers match configured ids and aliases only.
+		if mod, _ := entry["modality"].(string); mod == "image" || mod == "video" {
 			pubID = ""
 		}
 		proposed := oldID
@@ -1013,8 +1019,11 @@ func normalizeModelsResponse(body map[string]any) {
 					caps["max_output_tokens"] = maxOut
 				}
 			}
-			if tc, exists := caps["tool_choice"]; !exists || tc == nil {
-				caps["tool_choice"] = []any{}
+			// Chat-only default: image and video entries take no tools.
+			if mod, _ := entry["modality"].(string); mod != "image" && mod != "video" {
+				if tc, exists := caps["tool_choice"]; !exists || tc == nil {
+					caps["tool_choice"] = []any{}
+				}
 			}
 		}
 	}

@@ -48,3 +48,27 @@ func TestValidateRouterBackendImageModels(t *testing.T) {
 		t.Fatalf("alias colliding with another id: %v", err)
 	}
 }
+
+func TestMediaModelsRejectReservedKeys(t *testing.T) {
+	base := RouterBackendConfig{Enabled: true, BaseURL: "https://router.example", APIKey: "k"}
+	for _, tc := range []struct {
+		name string
+		id   string
+		al   []string
+	}{
+		{"malibu prefix id", "malibu/img", nil},
+		{"malibu prefix alias", "img", []string{"malibu/img2"}},
+		{"default alias", "img", []string{"default"}},
+	} {
+		rb := base
+		rb.ImageModels = []RouterBackendImageModelConfig{{ID: tc.id, UpstreamID: "u", Aliases: tc.al, Sizes: []string{"1024x1024"}, Qualities: []string{"low"}, MaxImages: 1}}
+		if err := ValidateRouterBackendImageModels(rb); err == nil {
+			t.Fatalf("%s: image model accepted", tc.name)
+		}
+		rb = base
+		rb.VideoModels = []RouterBackendVideoModelConfig{{ID: tc.id, UpstreamID: "u", Aliases: tc.al, Sizes: []string{"720x1280"}, Seconds: []int{4}}}
+		if err := ValidateRouterBackendVideoModels(rb); err == nil {
+			t.Fatalf("%s: video model accepted", tc.name)
+		}
+	}
+}

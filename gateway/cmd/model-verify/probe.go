@@ -139,6 +139,7 @@ type liveCaps struct {
 
 type liveModel struct {
 	ID              string   `json:"id"`
+	Modality        string   `json:"modality"`
 	Available       *bool    `json:"available"`
 	ContextLength   int      `json:"context_length"`
 	MaxOutputTokens int64    `json:"max_output_tokens"`
@@ -255,6 +256,11 @@ func (p *prober) fetchLiveModels(ctx context.Context) (map[string]liveModel, err
 	}
 	out := make(map[string]liveModel, len(doc.Data))
 	for _, m := range doc.Data {
+		// Routed image and video models (SPEC-006-R032/R033) are listed
+		// alongside chat models but are not chat registry entries.
+		if mod := strings.ToLower(strings.TrimSpace(m.Modality)); mod == "image" || mod == "video" {
+			continue
+		}
 		out[m.ID] = m
 	}
 	return out, nil

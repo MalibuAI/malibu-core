@@ -385,6 +385,16 @@ func TestProbeMatchesPublicIDOnLiveModels(t *testing.T) {
 				"reasoning_field": caps.ReasoningField, "response_format": caps.ResponseFormat,
 				"supported_reasoning_efforts": caps.SupportedReasoningEfforts,
 			},
+		}, map[string]any{
+			// Routed media entries are not chat registry models and must
+			// not be reported as unregistered.
+			"id": "acme/image-model", "available": true, "routed": true, "modality": "image",
+			"output_modalities": []string{"image"},
+			"capabilities":      map[string]any{"image_generation": true, "sizes": []string{"1024x1024"}, "max_images": 1},
+		}, map[string]any{
+			"id": "acme/video-model", "available": true, "routed": true, "modality": "video",
+			"output_modalities": []string{"video"},
+			"capabilities":      map[string]any{"video_generation": true, "seconds": []int{4}, "input_reference": false},
 		}}})
 	})
 	mux.Handle("/v1/chat/completions", inner)

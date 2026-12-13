@@ -98,6 +98,8 @@ type closeRequest struct {
 	UseBound            bool                     `json:"use_bound"`
 	SettleReason        string                   `json:"settle_reason"`
 	SupplierOfferID     string                   `json:"supplier_offer_id,omitempty"`
+	SellerAccountID     string                   `json:"seller_account_id,omitempty"`
+	SellerPayoutAddress string                   `json:"seller_payout_address,omitempty"`
 	SellerEarnedCredits int64                    `json:"seller_earned_credits,omitempty"`
 }
 
@@ -275,6 +277,8 @@ func (s *Service) handleClose(w http.ResponseWriter, r *http.Request) {
 		UseBound:            req.UseBound,
 		SettleReason:        req.SettleReason,
 		SupplierOfferID:     req.SupplierOfferID,
+		SellerAccountID:     req.SellerAccountID,
+		SellerPayoutAddress: req.SellerPayoutAddress,
 		SellerEarnedCredits: req.SellerEarnedCredits,
 		Now:                 s.now(),
 	})

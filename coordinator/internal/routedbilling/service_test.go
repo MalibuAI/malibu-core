@@ -570,8 +570,8 @@ func TestRoutedBillingServicePromoSplitPersistsHoldAndDoesNotConsumeCryptoHeadro
 	}
 	var adm admitResponse
 	_ = json.Unmarshal(recAdmit.Body.Bytes(), &adm)
-	if !adm.StripeFunded || adm.PromoBoundCredits <= 0 || adm.PromoBoundCredits >= adm.BoundCredits {
-		t.Fatalf("expected StripeFunded=true and partial PromoBoundCredits (0 < promo < bound=%d), got %+v", adm.BoundCredits, adm)
+	if adm.StripeFunded || adm.PromoBoundCredits <= 0 || adm.PromoBoundCredits >= adm.BoundCredits {
+		t.Fatalf("expected StripeFunded=false (crypto headroom >= bound=%d) and partial PromoBoundCredits, got %+v", adm.BoundCredits, adm)
 	}
 
 	// Verify persisted hold fields via store reload.
@@ -579,8 +579,8 @@ func TestRoutedBillingServicePromoSplitPersistsHoldAndDoesNotConsumeCryptoHeadro
 	if err != nil || !found {
 		t.Fatalf("LookupRoutedHold: found=%v err=%v", found, err)
 	}
-	if !persisted.StripeFunded || persisted.PromoBoundCredits != adm.PromoBoundCredits {
-		t.Fatalf("persisted hold lost StripeFunded/PromoBoundCredits: got %+v want stripe=true promo=%d", persisted, adm.PromoBoundCredits)
+	if persisted.StripeFunded || persisted.PromoBoundCredits != adm.PromoBoundCredits {
+		t.Fatalf("persisted hold lost PromoBoundCredits/StripeFunded parity: got %+v want stripe=false promo=%d", persisted, adm.PromoBoundCredits)
 	}
 
 	// Close with gross > promo_bound_credits so promo absorbs its share and crypto USDC pays the rest.
@@ -620,5 +620,133 @@ func TestRoutedBillingServicePromoSplitPersistsHoldAndDoesNotConsumeCryptoHeadro
 	_ = json.Unmarshal(recClose2.Body.Bytes(), &cls2)
 	if cls2.SellerEarnedCredits != 100_000 {
 		t.Fatalf("promo portion must not consume crypto headroom for follow-up close, got seller=%d", cls2.SellerEarnedCredits)
+	}
+}
+
+func TestRoutedBillingServiceNonSupplierChargeReadbackParity(t *testing.T) {
+	svc, store := newTestService(t, map[string]config.RateCardEntry{
+		"qwen-4-35b-a3b-uncensored": {PromptCreditsPerMtok: 1_000, CompletionCreditsPerMtok: 2_000},
+	})
+	ctx := context.Background()
+	now := time.Date(2026, 12, 6, 15, 0, 0, 0, time.UTC)
+
+	if _, err := store.BeginPrepaidPayment(ctx, billing.PrepaidPayment{
+		Payer: "0xreadback", Nonce: "0xnonce-rb", AccountID: "acct-rb",
+		PayTo: "0xpayto", AmountCredits: 50_000, FromBlock: 2, ValidBefore: now.Add(time.Hour).Unix(),
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreditPrepaidPayment(ctx, "0xreadback", "0xnonce-rb", "0xhashrb", now); err != nil {
+		t.Fatal(err)
+	}
+	rec := doReq(t, svc, "svc-token-test", "admit", admitRequest{
+		AccountID: "acct-rb", RequestID: "req-rb-1", Model: "qwen/qwen-4-35b-a3b-uncensored",
+		Funding: "prepaid", MaxPromptTokensBound: 1_000_000, MaxOutputTokensBound: 1_000_000,
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("admit: %d %s", rec.Code, rec.Body.String())
+	}
+	var adm admitResponse
+	_ = json.Unmarshal(rec.Body.Bytes(), &adm)
+	recClose := doReq(t, svc, "svc-token-test", "close", closeRequest{
+		HoldID: adm.HoldID, PromptTokens: 1_000_000, CompletionTokens: 1_000_000, SettleReason: "completed",
+	})
+	if recClose.Code != http.StatusOK {
+		t.Fatalf("close: %d %s", recClose.Code, recClose.Body.String())
+	}
+	var cls closeResponse
+	_ = json.Unmarshal(recClose.Body.Bytes(), &cls)
+	if cls.USDCChargeCredits != 3_000 {
+		t.Fatalf("expected non-supplier close USDCChargeCredits=3000, got %d", cls.USDCChargeCredits)
+	}
+	readback, found, err := store.LookupRoutedBillingCharge(ctx, "req-rb-1")
+	if err != nil || !found {
+		t.Fatalf("LookupRoutedBillingCharge: found=%v err=%v", found, err)
+	}
+	if readback.USDCChargeCredits != cls.USDCChargeCredits {
+		t.Fatalf("readback USDCChargeCredits=%d must match close response=%d", readback.USDCChargeCredits, cls.USDCChargeCredits)
+	}
+}
+
+func TestRoutedBillingServiceOldStripeThenFreshCryptoAndCrossNamespaceSelfDealing(t *testing.T) {
+	svc, store := newTestService(t, map[string]config.RateCardEntry{
+		"qwen-4-35b-a3b-uncensored": {PromptCreditsPerMtok: 1_000, CompletionCreditsPerMtok: 2_000},
+	})
+	ctx := context.Background()
+	now := time.Date(2026, 12, 6, 15, 0, 0, 0, time.UTC)
+
+	// Old Stripe deposit fully spent on non-seller routed request.
+	if _, err := store.BindStripeCustomer(ctx, "acct-old-stripe", "cus_old_1", now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CreditStripeDeposit(ctx, billing.StripeDepositInput{
+		EventID: "evt_old_1", EventType: "checkout.session.completed", PaymentIntentID: "pi_old_1",
+		AccountID: "acct-old-stripe", StripeCustomerID: "cus_old_1", CheckoutSessionID: "cs_old_1",
+		Source: "checkout", AmountCredits: 3_000,
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	recSpend := doReq(t, svc, "svc-token-test", "admit", admitRequest{
+		AccountID: "acct-old-stripe", RequestID: "req-old-stripe", Model: "qwen/qwen-4-35b-a3b-uncensored",
+		Funding: "prepaid", MaxPromptTokensBound: 1_000_000, MaxOutputTokensBound: 1_000_000,
+	})
+	var admSpend admitResponse
+	_ = json.Unmarshal(recSpend.Body.Bytes(), &admSpend)
+	if !admSpend.StripeFunded {
+		t.Fatalf("expected StripeFunded=true before crypto deposit, got %+v", admSpend)
+	}
+	doReq(t, svc, "svc-token-test", "close", closeRequest{
+		HoldID: admSpend.HoldID, PromptTokens: 1_000_000, CompletionTokens: 1_000_000, SettleReason: "completed",
+	})
+
+	// Later fresh crypto USDC deposit ($100k credits) clears StripeFunded for smaller hold and pays seller.
+	const buyerWallet = "0xAbC123000000000000000000000000000000dEf9"
+	if _, err := store.BeginPrepaidPayment(ctx, billing.PrepaidPayment{
+		Payer: buyerWallet, Nonce: "0xnonce-fresh", AccountID: "acct-old-stripe",
+		PayTo: "0xpayto", AmountCredits: 100_000, FromBlock: 3, ValidBefore: now.Add(time.Hour).Unix(),
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreditPrepaidPayment(ctx, buyerWallet, "0xnonce-fresh", "0xhashfresh", now); err != nil {
+		t.Fatal(err)
+	}
+	recFresh := doReq(t, svc, "svc-token-test", "admit", admitRequest{
+		AccountID: "acct-old-stripe", RequestID: "req-fresh-crypto", Model: "qwen/qwen-4-35b-a3b-uncensored",
+		Funding: "prepaid", MaxPromptTokensBound: 1_000_000, MaxOutputTokensBound: 1_000_000,
+	})
+	var admFresh admitResponse
+	_ = json.Unmarshal(recFresh.Body.Bytes(), &admFresh)
+	if admFresh.StripeFunded {
+		t.Fatalf("fresh crypto headroom > bound must clear StripeFunded on admit, got %+v", admFresh)
+	}
+	recFreshClose := doReq(t, svc, "svc-token-test", "close", closeRequest{
+		HoldID: admFresh.HoldID, PromptTokens: 1_000_000, CompletionTokens: 1_000_000,
+		SettleReason: "completed", SupplierOfferID: "off_third_party", SellerAccountID: "acct-seller-other",
+		SellerPayoutAddress: "0x1111111111111111111111111111111111111111", SellerEarnedCredits: 2_500,
+	})
+	var clsFresh closeResponse
+	_ = json.Unmarshal(recFreshClose.Body.Bytes(), &clsFresh)
+	if clsFresh.SellerEarnedCredits != 2_500 {
+		t.Fatalf("expected honest third-party seller payout 2500 on fresh crypto after old Stripe, got %d", clsFresh.SellerEarnedCredits)
+	}
+
+	// H4: Cross-namespace self-dealing via buyer's own prepaid deposit wallet must earn 0 even via SIWE seller namespace.
+	recSelf := doReq(t, svc, "svc-token-test", "admit", admitRequest{
+		AccountID: "acct-old-stripe", RequestID: "req-self-deal", Model: "qwen/qwen-4-35b-a3b-uncensored",
+		Funding: "prepaid", MaxPromptTokensBound: 1_000_000, MaxOutputTokensBound: 1_000_000,
+	})
+	var admSelf admitResponse
+	_ = json.Unmarshal(recSelf.Body.Bytes(), &admSelf)
+	recSelfClose := doReq(t, svc, "svc-token-test", "close", closeRequest{
+		HoldID: admSelf.HoldID, PromptTokens: 1_000_000, CompletionTokens: 1_000_000,
+		SettleReason: "completed", SupplierOfferID: "off_self",
+		SellerAccountID:     "seller_wallet_" + strings.ToLower(buyerWallet),
+		SellerPayoutAddress: strings.ToUpper(buyerWallet[:2]) + strings.ToLower(buyerWallet[2:]),
+		SellerEarnedCredits: 2_500,
+	})
+	var clsSelf closeResponse
+	_ = json.Unmarshal(recSelfClose.Body.Bytes(), &clsSelf)
+	if clsSelf.SellerEarnedCredits != 0 {
+		t.Fatalf("expected cross-namespace wallet self-dealing seller payout=0, got %d", clsSelf.SellerEarnedCredits)
 	}
 }

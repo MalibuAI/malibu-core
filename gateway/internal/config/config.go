@@ -416,9 +416,9 @@ type QuotasConfig struct {
 	GitHubSignupAccountsPerSubnetPerDay int `yaml:"github_signup_accounts_per_subnet_per_day"`
 	GitHubSignupGlobalPerDay            int `yaml:"github_signup_global_per_day"`
 	// WalletSignupAccountsPerIPPerDay caps new wallet sign-in accounts per
-	// client IP (IPv6 /64) over 24h (surface signup_wallet). Wallet-only
-	// accounts start in prepaid (no daily free token quota), while these
-	// per-IP, per-subnet, and global caps bound automated account creation.
+	// client IP (IPv6 /64) over 24h (surface signup_wallet). A wallet keypair
+	// costs nothing to make and each new account gets the free daily
+	// allowance, so the per-subnet and global caps below bound farming.
 	WalletSignupAccountsPerIPPerDay     int `yaml:"wallet_signup_accounts_per_ip_per_day"`
 	WalletSignupAccountsPerSubnetPerDay int `yaml:"wallet_signup_accounts_per_subnet_per_day"`
 	WalletSignupGlobalPerDay            int `yaml:"wallet_signup_global_per_day"`
@@ -439,7 +439,7 @@ type QuotasConfig struct {
 	InstantSignupRequestRatePerSecond int `yaml:"instant_signup_request_rate_per_second"`
 	// FreeAccountConcurrency caps concurrent in-flight requests per account
 	// serving on free daily allowance without spendable paid/promo credit
-	// (covering regular OAuth and dual-identity free accounts as well as acct_inst_*).
+	// (covering regular GitHub/wallet free accounts as well as acct_inst_*).
 	// Paid/funded, wholesale, and model-exempt accounts keep normal limits.
 	// 0 disables the free-tier concurrency cap.
 	FreeAccountConcurrency int  `yaml:"free_account_concurrency"`

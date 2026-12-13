@@ -39,7 +39,7 @@ func (s *Store) ensureWalletAuthChallengesTable(ctx context.Context) error {
 	}
 	// Wallet-only accounts start in quota_class='prepaid' (0 daily free tokens;
 	// funded balances or non-wallet identities such as GitHub retain default).
-	_, err := s.db.ExecContext(ctx, `
+	if _, err := s.db.ExecContext(ctx, `
 		UPDATE accounts
 		SET quota_class = 'prepaid'
 		WHERE quota_class = 'default'
@@ -53,6 +53,18 @@ func (s *Store) ensureWalletAuthChallengesTable(ctx context.Context) error {
 			  SELECT 1 FROM account_identities j
 			  WHERE j.account_id = accounts.account_id
 			    AND j.provider NOT IN ('evm', 'solana')
+		  )`); err != nil {
+		return err
+	}
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE accounts
+		SET quota_class = 'default'
+		WHERE quota_class = 'prepaid'
+		  AND account_id NOT LIKE 'prepaid_%'
+		  AND EXISTS (
+			  SELECT 1 FROM account_identities ai
+			  WHERE ai.account_id = accounts.account_id
+			    AND ai.provider NOT IN ('evm', 'solana')
 		  )`)
 	return err
 }
@@ -230,7 +242,7 @@ func (s *Store) CompleteWalletAuthLogin(ctx context.Context, req storage.WalletA
 		if acct.Status == "blocked" {
 			return storage.WalletAuthLoginResult{}, storage.ErrAccountBlocked
 		}
-		if strings.EqualFold(acct.QuotaClass, "default") && !strings.HasPrefix(acct.AccountID, "prepaid_") {
+		if strings.EqualFold(acct.QuotaClass, "default") || (!strings.HasPrefix(acct.AccountID, "prepaid_") && strings.EqualFold(acct.QuotaClass, "prepaid")) {
 			var hasNonWalletIdentity int
 			if err := tx.QueryRowContext(ctx, `
 				SELECT EXISTS(
@@ -239,11 +251,17 @@ func (s *Store) CompleteWalletAuthLogin(ctx context.Context, req storage.WalletA
 				)`, acct.AccountID).Scan(&hasNonWalletIdentity); err != nil {
 				return storage.WalletAuthLoginResult{}, err
 			}
-			if hasNonWalletIdentity == 0 {
+			switch {
+			case hasNonWalletIdentity == 0 && strings.EqualFold(acct.QuotaClass, "default"):
 				if _, err := tx.ExecContext(ctx, `UPDATE accounts SET quota_class = 'prepaid' WHERE account_id = ?`, acct.AccountID); err != nil {
 					return storage.WalletAuthLoginResult{}, err
 				}
 				acct.QuotaClass = "prepaid"
+			case hasNonWalletIdentity == 1 && !strings.HasPrefix(acct.AccountID, "prepaid_") && strings.EqualFold(acct.QuotaClass, "prepaid"):
+				if _, err := tx.ExecContext(ctx, `UPDATE accounts SET quota_class = 'default' WHERE account_id = ?`, acct.AccountID); err != nil {
+					return storage.WalletAuthLoginResult{}, err
+				}
+				acct.QuotaClass = "default"
 			}
 		}
 	case errors.Is(err, sql.ErrNoRows):

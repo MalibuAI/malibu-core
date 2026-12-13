@@ -327,6 +327,11 @@ func (s *Server) cachePrepaidOnlyQuota(accountID string, prepaid bool, now time.
 	if accountID == "" {
 		return
 	}
+	if v, ok := s.prepaidOnlyQuota.Load(accountID); ok {
+		if e := v.(prepaidOnlyEntry); now.Before(e.until) && e.prepaid == prepaid {
+			return
+		}
+	}
 	ttl := prepaidOnlyNegativeTTL
 	if prepaid {
 		ttl = prepaidOnlyPositiveTTL

@@ -8,6 +8,11 @@ import (
 	"testing"
 )
 
+var _ interface {
+	CurrentBlockNumber(context.Context) (uint64, error)
+	VerifyBaseUSDCTransfer(context.Context, string, string, string, int64, uint64) (bool, error)
+} = (*BaseTransferVerifier)(nil)
+
 func makeERC20TransferReceiptFrom(from, to string, amount int64, blockNum, status uint64, extraTopic0 string) *Receipt {
 	fromBytes, _ := AddressBytes(from)
 	toBytes, _ := AddressBytes(to)
@@ -50,17 +55,32 @@ func TestBaseTransferVerifier(t *testing.T) {
 		return r
 	}
 
+	t.Run("constructor validation and zero-value fail closed", func(t *testing.T) {
+		okRec := makeERC20TransferReceiptFrom(sender, recipient, 5_000_000, 100, 1, "")
+		if _, err := NewBaseTransferVerifier(); err == nil {
+			t.Fatal("expected 0-RPC constructor to return error")
+		}
+		if _, err := NewBaseTransferVerifier(rpcRec(8453, 102, okRec)); err == nil {
+			t.Fatal("expected 1-RPC constructor to return error")
+		}
+		if _, err := NewBaseTransferVerifier(rpcRec(8453, 102, okRec), nil); err == nil {
+			t.Fatal("expected nil-client constructor to return error")
+		}
+		var zero BaseTransferVerifier
+		if _, err := zero.CurrentBlockNumber(ctx); err == nil {
+			t.Fatal("expected zero-value CurrentBlockNumber to fail closed")
+		}
+		if ok, err := zero.VerifyBaseUSDCTransfer(ctx, txHash, sender, recipient, 5_000_000, 100); err == nil || ok {
+			t.Fatalf("expected zero-value VerifyBaseUSDCTransfer to fail closed, got ok=%v err=%v", ok, err)
+		}
+	})
+
 	t.Run("CurrentBlockNumber and valid Base 8453 transfer with >=2 RPCs", func(t *testing.T) {
 		okRec := makeERC20TransferReceiptFrom(sender, recipient, 5_000_000, 100, 1, "")
-		vSingle := NewBaseTransferVerifier(rpcRec(8453, 102, okRec))
-		if _, err := vSingle.CurrentBlockNumber(ctx); err == nil {
-			t.Fatal("expected single-RPC CurrentBlockNumber to fail closed")
+		v, err := NewBaseTransferVerifier(rpcRec(8453, 102, okRec), rpcRec(8453, 103, okRec))
+		if err != nil {
+			t.Fatalf("NewBaseTransferVerifier: %v", err)
 		}
-		if ok, err := vSingle.VerifyBaseUSDCTransfer(ctx, txHash, sender, recipient, 5_000_000, 100); err == nil || ok {
-			t.Fatalf("expected single-RPC VerifyBaseUSDCTransfer to fail closed, got ok=%v err=%v", ok, err)
-		}
-
-		v := NewBaseTransferVerifier(rpcRec(8453, 102, okRec), rpcRec(8453, 103, okRec))
 		if head, err := v.CurrentBlockNumber(ctx); err != nil || head != 102 {
 			t.Fatalf("expected min CurrentBlockNumber=102, got head=%d err=%v", head, err)
 		}
@@ -96,7 +116,11 @@ func TestBaseTransferVerifier(t *testing.T) {
 		}
 		for _, tc := range cases {
 			c := rpcRec(tc.chain, tc.head, tc.receipt)
-			ok, err := NewBaseTransferVerifier(c, rpcRec(tc.chain, tc.head, tc.receipt)).VerifyBaseUSDCTransfer(ctx, txHash, tc.from, tc.to, tc.amt, tc.minBlock)
+			v, err := NewBaseTransferVerifier(c, rpcRec(tc.chain, tc.head, tc.receipt))
+			if err != nil {
+				t.Fatalf("%s: NewBaseTransferVerifier: %v", tc.name, err)
+			}
+			ok, err := v.VerifyBaseUSDCTransfer(ctx, txHash, tc.from, tc.to, tc.amt, tc.minBlock)
 			if ok || (tc.wantErr && err == nil) || (!tc.wantErr && err != nil) {
 				t.Fatalf("%s: ok=%v err=%v wantErr=%v", tc.name, ok, err, tc.wantErr)
 			}
@@ -118,7 +142,11 @@ func TestBaseTransferVerifier(t *testing.T) {
 			{"consensus pass", okRec, okRec, true, false},
 		}
 		for _, tc := range cases {
-			ok, err := NewBaseTransferVerifier(rpcRec(8453, 102, tc.r1), rpcRec(8453, 102, tc.r2)).VerifyBaseUSDCTransfer(ctx, txHash, sender, recipient, 6_000_000, 100)
+			v, err := NewBaseTransferVerifier(rpcRec(8453, 102, tc.r1), rpcRec(8453, 102, tc.r2))
+			if err != nil {
+				t.Fatalf("%s: NewBaseTransferVerifier: %v", tc.name, err)
+			}
+			ok, err := v.VerifyBaseUSDCTransfer(ctx, txHash, sender, recipient, 6_000_000, 100)
 			if ok != tc.wantOK || (err != nil) != tc.wantErr {
 				t.Fatalf("%s: got ok=%v err=%v, wantOK=%v wantErr=%v", tc.name, ok, err, tc.wantOK, tc.wantErr)
 			}

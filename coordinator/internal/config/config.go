@@ -133,6 +133,7 @@ type Config struct {
 	PrivacyClass                 PrivacyClassConfig           `yaml:"privacy_class"`
 	Admission                    AdmissionConfig              `yaml:"admission"`
 	Tier2                        Tier2Config                  `yaml:"tier2"`
+	TEEAdmission                 TEEAdmissionConfig           `yaml:"tee_admission"`
 	CoordinatorAdvertisedVersion CoordinatorAdvertisedVersion `yaml:"coordinator_advertised_version"`
 	Auth                         AuthConfig                   `yaml:"auth"`
 	Referrals                    ReferralConfig               `yaml:"referrals"`
@@ -1364,6 +1365,60 @@ type AdmissionConfig struct {
 	TrustedQuotaPerHour             int     `yaml:"trusted_quota_per_hour"`
 	ProvisionalTierWeight           float64 `yaml:"provisional_tier_weight"`
 	ProvisionalRetentionDays        int     `yaml:"provisional_retention_days"`
+}
+
+// TEEAdmissionConfig gates attested confidential-compute provider admission
+// (malibu-core#40). A provider whose hello carries tee_evidence is admitted
+// only when Enabled, its Intel TDX quote is DCAP-verified to the pinned Intel
+// root, the quote's report_data binds its EHBP key and declared confinement
+// profile, and its TD measurements match one AllowedMeasurements entry. Any
+// failure, a disabled gate, or GPU evidence (not yet verifiable) closes the
+// connection: a TEE claim is never downgraded to an unattested session.
+type TEEAdmissionConfig struct {
+	Enabled             bool                `yaml:"enabled"`
+	AllowedMeasurements []TEEMeasurementPin `yaml:"allowed_measurements"`
+}
+
+// TEEMeasurementPin is one approved TD image: MRTD and RTMR0-3 must all be set
+// (96 lowercase or uppercase hex characters each) and all must match.
+type TEEMeasurementPin struct {
+	Name  string `yaml:"name"`
+	MRTD  string `yaml:"mrtd"`
+	RTMR0 string `yaml:"rtmr0"`
+	RTMR1 string `yaml:"rtmr1"`
+	RTMR2 string `yaml:"rtmr2"`
+	RTMR3 string `yaml:"rtmr3"`
+}
+
+func validTEEMeasurementHex(v string) bool {
+	if len(v) != 96 {
+		return false
+	}
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
+			return false
+		}
+	}
+	return true
+}
+
+func (c TEEAdmissionConfig) validate() error {
+	if !c.Enabled {
+		return nil
+	}
+	if len(c.AllowedMeasurements) == 0 {
+		return fmt.Errorf("tee_admission.enabled requires at least one allowed_measurements entry")
+	}
+	for i, pin := range c.AllowedMeasurements {
+		fields := [...]struct{ name, value string }{{"mrtd", pin.MRTD}, {"rtmr0", pin.RTMR0}, {"rtmr1", pin.RTMR1}, {"rtmr2", pin.RTMR2}, {"rtmr3", pin.RTMR3}}
+		for _, f := range fields {
+			if !validTEEMeasurementHex(f.value) {
+				return fmt.Errorf("tee_admission.allowed_measurements[%d].%s must be 96 hex characters", i, f.name)
+			}
+		}
+	}
+	return nil
 }
 
 type Tier2Config struct {
@@ -3505,6 +3560,9 @@ func (c Config) Validate() error {
 	}
 	if c.Tier2.EncryptedLegRekeyAfterSeconds <= 0 {
 		return fmt.Errorf("tier2.encrypted_leg_rekey_after_seconds must be > 0")
+	}
+	if err := c.TEEAdmission.validate(); err != nil {
+		return err
 	}
 	if c.Tier2.RequireAttestation && len(c.Tier2.AttestationRoots) == 0 {
 		return fmt.Errorf("tier2.require_attestation requires at least one attestation root")

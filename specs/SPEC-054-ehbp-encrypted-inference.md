@@ -1,12 +1,24 @@
 # SPEC-054 - EHBP Encrypted Inference Transport
 
-**Version:** 0.2.1
+**Version:** 0.3.0
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/Augustas11/macprovider/issues/2696
 
 - **Authority Domain**: `ehbp-encrypted-inference`
 - **Depends On**: `SPEC-001`, `SPEC-002`, `SPEC-005`, `SPEC-006`
+
+**Change log v0.3.0 (2026-12-13, Related: MalibuAI/malibu-core#40):** Adds §6:
+attested confidential-compute provider admission over the provider WebSocket
+(`SPEC-054-R007`) and the hardware-independent privacy assurance tiers
+(`SPEC-054-R008`). A provider `hello` or `auth_request` initial message MAY
+carry `tee_evidence`; when present, the coordinator admits the session only
+with a DCAP-verified Intel TDX quote bound to the session's EHBP key and
+confinement profile and allowlisted TD measurements, and otherwise closes the
+connection with `4001` reason `tee_attestation_failed`. GPU
+confidential-computing evidence is refused until a GPU verifier ships. The
+recorded attestation is not yet a routing input; buyer-facing routing to
+attested WebSocket providers is a later revision.
 
 ## 1. Scope and Trust Model
 
@@ -210,3 +222,58 @@ Intel SGX Root CA (DER SHA-256
   generates the vectors and the Go/JS differential corpus at that commit, runs
   the JavaScript verifier on them, and compares the sums with this
   repository's default branch daily.
+
+## 6. Attested Confidential-Compute Provider Admission (v0.3.0)
+
+- **SPEC-054-R007**: A provider `hello` or `auth_request` (stage `initial`)
+  MAY carry `tee_evidence`:
+
+  ```json
+  {"kind": "intel_tdx", "quote": "<hex TDX v4/v5 quote>",
+   "confinement_sha256": "<64 hex>", "gpu": <optional object>}
+  ```
+
+  A message without `tee_evidence` is admitted exactly as before. When
+  `tee_evidence` is present the coordinator MUST, before registering the
+  session, require all of the following and otherwise close the connection
+  with close code `4001` and reason `tee_attestation_failed`, never admitting
+  the session as unattested:
+  1. `tee_admission.enabled` is true in the coordinator config;
+  2. `gpu` is absent or `null` and `kind` is `intel_tdx` (no GPU
+     confidential-computing verifier is wired yet, so any GPU claim fails
+     closed);
+  3. the message carries a valid canonical `ehbp_key_config` and matching
+     `ehbp_key_id` (§3);
+  4. the quote (at most 64 KiB) passes the §5 DCAP checks against the pinned
+     Intel SGX Root CA;
+  5. the quote's `report_data` equals `SHA256(ehbp_key_config) ||
+     confinement_sha256`, compared in constant time;
+  6. the quote's MRTD and RTMR0-3 all equal one entry of
+     `tee_admission.allowed_measurements` (each entry pins all five; enabling
+     the gate with no entry is a config error).
+
+  The coordinator records the verified attestation (kind, EHBP key id,
+  confinement hash, matched allowlist entry, MRTD, quote version, time) on the
+  in-memory session. It MUST clear it when the session's EHBP key changes
+  (the quote binds only the key it was issued for) and when the session ends.
+  TCB status is not evaluated (§5). A quote binds a key, not a connection:
+  replaying another enclave's quote gains nothing without that enclave's HPKE
+  private key. The recorded attestation is not a buyer-visible claim and is
+  not a routing input in v0.3.0: `-tee` model ids still never match a
+  WebSocket provider (§1, TEE route pinning).
+
+- **SPEC-054-R008**: Privacy assurance is expressed in three
+  hardware-independent tiers, each named by the evidence that backs it:
+  `apple_code_bound_attested` (the SPEC-049 code-bound posture: Apple App
+  Attest, Secure Enclave key, signed `cdhash` allowlist),
+  `confidential_compute_attested` (a session admitted under `SPEC-054-R007`),
+  and `relay_blind_unattested` (relay-blind envelopes to a provider whose
+  runtime is not attested). The SPEC-049 wire labels are unchanged:
+  `code_bound_attested` maps to `apple_code_bound_attested` and the retired
+  `device_bound_self_attested_beta` maps to `relay_blind_unattested`. The
+  SPEC-049 posture statement and its macOS checks (`cdhash`, team ID, SIP,
+  hardened runtime, `native_mlx` runtime source, Secure Enclave key backend)
+  apply only to `apple_code_bound_attested`; no other tier MAY accept or
+  require them. The SPEC-049 privacy class is never reported as
+  `confidential_compute_attested`, and SPEC-049 §7 disclosure limits still
+  govern every privacy-class surface.

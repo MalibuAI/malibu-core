@@ -1876,9 +1876,10 @@ gather() {
     else
       # Tests, fixtures, docs and dist/ deploy tooling do not change the shipped binaries.
       # relayblind is the protocol both binaries link, so a non-test edit there
-      # is a shipped change. A tag that predates the directory still diffs cleanly.
+      # is a shipped change. The coordinator also links ss58 and verify (TDX
+      # DCAP). A tag that predates the directory still diffs cleanly.
       local diff_rc=0
-      git -C "$REPO_ROOT" diff --quiet "$live" "$ref" -- coordinator gateway relayblind ehbp \
+      git -C "$REPO_ROOT" diff --quiet "$live" "$ref" -- coordinator gateway relayblind ehbp ss58 verify \
         ':(exclude)*_test.go' ':(exclude)*/testdata/*' ':(exclude)*.md' \
         ':(exclude)coordinator/dist/*' ':(exclude)gateway/dist/*' 2>/dev/null || diff_rc=$?
       case "$diff_rc" in

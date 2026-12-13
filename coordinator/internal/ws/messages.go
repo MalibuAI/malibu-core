@@ -60,6 +60,9 @@ type Hello struct {
 	PrivacyEnrollment      *relayblind.PrivacyEnrollmentClaim `json:"privacy_enrollment,omitempty"`
 	EHBPKeyConfigB64       string                             `json:"ehbp_key_config,omitempty"`
 	EHBPKeyID              string                             `json:"ehbp_key_id,omitempty"`
+	// TEEEvidence is an optional confidential-compute claim (malibu-core#40);
+	// present means admission must verify it or close the connection.
+	TEEEvidence *TEEEvidence `json:"tee_evidence,omitempty"`
 	// WarmModels is the SPEC-001-R016 warm set, primary first; nil for a
 	// provider without one (SPEC-002-R011).
 	WarmModels []pool.WarmModel `json:"warm_models,omitempty"`
@@ -173,6 +176,8 @@ type AuthRequest struct {
 	PrivacyEnrollment              *relayblind.PrivacyEnrollmentClaim `json:"privacy_enrollment,omitempty"`
 	EHBPKeyConfigB64               string                             `json:"ehbp_key_config,omitempty"`
 	EHBPKeyID                      string                             `json:"ehbp_key_id,omitempty"`
+	// TEEEvidence: see Hello.TEEEvidence. Initial stage only.
+	TEEEvidence *TEEEvidence `json:"tee_evidence,omitempty"`
 	// WarmModels: see Hello.WarmModels. Initial stage only.
 	WarmModels []pool.WarmModel `json:"warm_models,omitempty"`
 	// WarmModelsErr: see Hello.WarmModelsErr.
@@ -1045,6 +1050,9 @@ func ParseHello(payload []byte) (Hello, string, error) {
 		return Hello{}, field, err
 	}
 	parseEHBPKeyFields(raw, &h.EHBPKeyConfigB64, &h.EHBPKeyID)
+	if field, err := parseTEEEvidence(raw, &h.TEEEvidence); err != nil {
+		return Hello{}, field, err
+	}
 	warmModels, err := parseWarmModels(raw, warmModelsTopLevel{ramGB: h.RAMGB})
 	if err == nil {
 		// A hello carries no supported_models: its warm set is its model.
@@ -1352,6 +1360,9 @@ func parseAuthInitial(raw map[string]json.RawMessage, req AuthRequest) (AuthRequ
 		return AuthRequest{}, presence, field, err
 	}
 	parseEHBPKeyFields(raw, &req.EHBPKeyConfigB64, &req.EHBPKeyID)
+	if field, err := parseTEEEvidence(raw, &req.TEEEvidence); err != nil {
+		return AuthRequest{}, presence, field, err
+	}
 	warmModels, err := parseWarmModels(raw, warmModelsTopLevel{ramGB: req.RAMGB})
 	if err == nil {
 		err = validateWarmModelsSupported(warmModels, req.SupportedModels, req.ModelID)
@@ -1489,6 +1500,7 @@ func (r AuthRequest) Hello() Hello {
 		PrivacyEnrollment:      r.PrivacyEnrollment,
 		EHBPKeyConfigB64:       r.EHBPKeyConfigB64,
 		EHBPKeyID:              r.EHBPKeyID,
+		TEEEvidence:            r.TEEEvidence,
 		WarmModels:             append([]pool.WarmModel(nil), r.WarmModels...),
 	}
 }

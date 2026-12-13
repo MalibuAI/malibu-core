@@ -31,6 +31,7 @@ jobs:
           cache-dependency-path: |
             coordinator/go.sum
             relayblind/go.sum
+            verify/go.sum
 
       - name: make vet-coordinator
         run: make vet-coordinator

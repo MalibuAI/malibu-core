@@ -115,9 +115,10 @@ else
     exit 1
   }
   trap 'rm -rf "${RELEASE_BUILD_INPUT_DIR:-}"' EXIT HUP INT TERM
-  # The module replaces are ../relayblind and ../ehbp. Keep both siblings
-  # so the exact-tag build resolves all local protocol modules.
-  git -C "$REPO_ROOT" archive --format=tar "$COORDINATOR_RELEASE_COMMIT" -- coordinator relayblind ehbp | tar -xf - -C "$RELEASE_BUILD_INPUT_DIR"
+  # The module replaces are ../relayblind, ../ehbp, ../ss58 and ../verify
+  # (TDX DCAP for TEE admission). Keep every sibling so the exact-tag build
+  # resolves all local protocol modules.
+  git -C "$REPO_ROOT" archive --format=tar "$COORDINATOR_RELEASE_COMMIT" -- coordinator relayblind ehbp ss58 verify | tar -xf - -C "$RELEASE_BUILD_INPUT_DIR"
   BUILD_WORK_DIR="$RELEASE_BUILD_INPUT_DIR/coordinator"
 fi
 # `git describe --dirty` only marks modifications to tracked files. If

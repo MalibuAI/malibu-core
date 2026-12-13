@@ -1,6 +1,6 @@
 # SPEC-049 - Operator-Constrained Privacy Class
 
-**Version:** 0.10.0
+**Version:** 0.10.1
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/Augustas11/macprovider/issues/1749
@@ -10,7 +10,7 @@ Audit history: v0.1.0 is the initial default-off Beta contract. v0.2.0 replaces 
 {
   "spec_id": "SPEC-049",
   "title": "Operator-Constrained Privacy Class",
-  "version": "0.10.0",
+  "version": "0.10.1",
   "path": "specs/SPEC-049-operator-constrained-privacy-class.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -1145,4 +1145,5 @@ remains open; R023 promotion is not required for operation.
 - 0.9.0 - Related: #2552. Privacy activation roadmap contract: defaults privacy class on with fail-soft startup in gateway and coordinator so missing directory/attestation config boots cleanly and returns `privacy_class_unavailable` (R001); retires `device_bound_self_attested_beta` so privacy work routes only to `code_bound_attested` postures (C1, §1.1, R034); retires plain SPEC-041 as a buyer-selectable mode once privacy class is on (M1/M3); pads request payloads to power-of-two buckets and response frames to 256-byte buckets flushed on a 100 ms time tick with TTFT added delay capped at 100 ms (H1, R014); adds the cross-platform Go streaming sidecar (`malibu-privacy-proxy`) and extends privacy support to images and all `tool_choice` values (§1.3); anchors buyer trust in buyer-verified Apple App Attest chains + an offline-signed list of approved reproducible `cdhash` values + an online-signed directory appended to a public append-only transparency log with no config-pin override for privacy records (C2, H2, R004, R016, R028); hardens provider memory/logging (`mlock`, crash-report opt-out, no request ID on stderr, release Hardened Runtime check) and aligns with SPEC-015 v0.4.20 / SPEC-022 v0.4.17 / SPEC-040 v0.1.11 to replace or drop unsalted SHA-256 content hashes in storage and receipts (R011). Explicitly states the Apple Silicon unified-RAM hard limit. No conformance promotion.
 - 0.9.1 - Related: #2552. R016 item 3 and R028: a buyer may approve a build from the signed release metadata of SPEC-049-R027 instead of a separate list. `malibu-privacy-proxy` does so, and now checks the App Attest bundle and the transparency log. No wire change.
 - 0.9.2 - Related: #2552. R033 item 8: a posture earns `code_bound_attested` only when the coordinator holds the attestation of the asserting App Attest key, since a buyer cannot verify the label without it. R028: directory log append and read cost stays bounded as the log grows. No change to hashes, proofs, or wire format.
+- 0.10.1 - Related: MalibuAI/malibu-core#40. Clarification only: SPEC-054-R008 names hardware-independent privacy assurance tiers. `code_bound_attested` maps to `apple_code_bound_attested` and the retired `device_bound_self_attested_beta` to `relay_blind_unattested`; the posture statement and its macOS checks are Apple-tier evidence only. Wire labels, R020 strings and the §7 disclosure limits are unchanged, and the privacy class is never reported as `confidential_compute_attested`. No conformance promotion.
 - 0.10.0 - Related: #2552. Adds the `privacy-code-bound-v2` statement and its attestor channel (§4.13). Coordinator and buyer clients accept v1 and v2 during the transition, providers send both, and R033 fixes the order in which v1 is retired. No conformance promotion.

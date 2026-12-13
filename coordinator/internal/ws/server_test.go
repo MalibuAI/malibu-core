@@ -5297,3 +5297,32 @@ func TestPreflightServedModelID(t *testing.T) {
 		}
 	}
 }
+
+// malibu-core#40: a hello that claims a TEE boundary is never admitted as an
+// unattested session, whether the gate is off or the quote is unverifiable.
+func TestProviderHelloTEEEvidenceFailsClosed(t *testing.T) {
+	evidence := map[string]any{"kind": "intel_tdx", "quote": "0400", "confinement_sha256": strings.Repeat("ab", 32)}
+	t.Run("gate disabled", func(t *testing.T) {
+		ts := newProviderServer(t)
+		defer ts.Close()
+		h := validHello("m4-tee-disabled")
+		h["tee_evidence"] = evidence
+		code, reason := sendHelloExpectClose(t, ts.URL, h)
+		if code != providerws.CloseInvalidHello || reason != "tee_attestation_failed" {
+			t.Fatalf("close = (%d, %q)", code, reason)
+		}
+	})
+	t.Run("unverifiable quote", func(t *testing.T) {
+		ts := newProviderServer(t, func(c *config.Config) {
+			pin := strings.Repeat("11", 48)
+			c.TEEAdmission = config.TEEAdmissionConfig{Enabled: true, AllowedMeasurements: []config.TEEMeasurementPin{{MRTD: pin, RTMR0: pin, RTMR1: pin, RTMR2: pin, RTMR3: pin}}}
+		})
+		defer ts.Close()
+		h := validHello("m4-tee-garbage")
+		h["tee_evidence"] = evidence
+		code, reason := sendHelloExpectClose(t, ts.URL, h)
+		if code != providerws.CloseInvalidHello || reason != "tee_attestation_failed" {
+			t.Fatalf("close = (%d, %q)", code, reason)
+		}
+	})
+}

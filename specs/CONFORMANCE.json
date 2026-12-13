@@ -16879,7 +16879,9 @@
       "implementation": [
         "gateway/internal/router/prepaid.go:handleBalance",
         "gateway/internal/router/prepaid.go:handlePrepaidAccount",
-        "coordinator/internal/prepaid/service.go:ServeHTTP"
+        "gateway/internal/router/prepaid.go:maybeSyncPrepaidWalletFreeTier",
+        "coordinator/internal/prepaid/service.go:ServeHTTP",
+        "coordinator/internal/prepaid/service.go:writeBalance"
       ],
       "tests": [
         "gateway/internal/router/prepaid_test.go:TestPrepaidAccountPaysFromItsBalance",
@@ -17047,7 +17049,8 @@
       ],
       "tests": [
         "coordinator/internal/prepaid/service_direct_test.go:TestDirectBaseUSDCDepositIntentAndTx",
-        "coordinator/internal/prepaid/service_direct_test.go:TestDirectReconcilerWatermarkAndWalletPriority"
+        "coordinator/internal/prepaid/service_direct_test.go:TestDirectReconcilerWatermarkAndWalletPriority",
+        "coordinator/internal/prepaid/service_base_hd_test.go:TestServiceBaseHD_IntentSubmitAndWalletFallback"
       ],
       "journeys": [],
       "evidence": [],
@@ -17184,6 +17187,48 @@
         "owner": "@Augustas11",
         "issue": "https://github.com/Augustas11/macprovider/issues/2710",
         "rationale": "SPEC-053-R006 watch-only BIP-44 Tron TRC-20 USDT deposit rail stays pending until verified with a live Tron mainnet deposit journey."
+      }
+    },
+    {
+      "requirement_id": "SPEC-053-R007",
+      "spec_id": "SPEC-053",
+      "state": "pending",
+      "implementation": [
+        "coordinator/internal/billing/prepaid_base_hd.go:GetOrCreateBaseDepositAddress",
+        "coordinator/internal/billing/prepaid_base_hd.go:CreditBaseHDDeposit",
+        "coordinator/internal/billing/prepaid_base_hd.go:RejectedBaseHDDepositTxHashes",
+        "coordinator/internal/billing/prepaid_base_hd.go:ReevaluableBaseHDRejectedTxHashes",
+        "coordinator/internal/billing/prepaid_base_hd.go:RecordRejectedBaseHDDepositTx",
+        "coordinator/internal/config/prepaid.go:validatePrepaidBaseHD",
+        "coordinator/internal/prepaid/base_hd.go:ParseBaseXPub",
+        "coordinator/internal/prepaid/chain.go:verifyBaseHDTransferTx",
+        "coordinator/internal/prepaid/service.go:createBaseHDDepositIntent",
+        "coordinator/internal/prepaid/service.go:submitBaseHDDepositTx",
+        "coordinator/internal/prepaid/service.go:reconcileBaseHDDeposits"
+      ],
+      "tests": [
+        "coordinator/internal/billing/prepaid_base_hd_test.go:TestBaseDepositAddress_MonotonicImmutableAndPreservesWatermark",
+        "coordinator/internal/billing/prepaid_base_hd_test.go:TestCreditBaseHDDeposit_IdempotentConcurrentAndBatchSafe",
+        "coordinator/internal/billing/prepaid_base_hd_test.go:TestCreditBaseHDDeposit_AffiliateBonusSelfReferralAndRejectedThreshold",
+        "coordinator/internal/billing/prepaid_base_hd_test.go:TestBaseHDCollisionSkipWatchRefreshAndSharedExchangeReferral",
+        "coordinator/internal/billing/golden_db_trace_test.go:TestGoldenDBTrace_BillingSettlement",
+        "coordinator/internal/config/prepaid_test.go:TestValidatePrepaidBaseHD",
+        "coordinator/internal/prepaid/base_hd_test.go:TestBaseHD_BIP32Vector1ChildAndEVMAddress",
+        "coordinator/internal/prepaid/base_hd_test.go:TestBaseHD_RejectsXPrvAndHardened",
+        "coordinator/internal/prepaid/service_base_hd_test.go:TestServiceBaseHD_IntentSubmitAndWalletFallback",
+        "coordinator/internal/prepaid/service_base_hd_test.go:TestServiceBaseHD_ReconcileBatchWatermarkAndRejectedCache",
+        "coordinator/internal/prepaid/service_base_hd_test.go:TestServiceBaseHD_FailClosedReceiptsChainIDConfirmationsAndCache",
+        "coordinator/internal/prepaid/service_base_hd_test.go:TestServiceBaseHD_AdaptiveBlockRangeAndErrorRotation",
+        "coordinator/internal/prepaid/service_base_hd_test.go:TestServiceBaseHD_ReevaluateSixDustTxsWithoutStarvation",
+        "coordinator/internal/prepaid/service_base_hd_test.go:TestServiceBaseHD_PrunedReevalDoesNotFreezeWatermarkAndNonRangeFailsFast"
+      ],
+      "journeys": [],
+      "evidence": [],
+      "gap": {
+        "verdict": "DECISION_REQUIRED",
+        "owner": "@Augustas11",
+        "issue": "https://github.com/Augustas11/macprovider/issues/2709",
+        "rationale": "MalibuAI/malibu-core#170 / SPEC-053-R007 watch-only BIP-44 Base USDC per-account HD deposit rail stays pending until verified on live Base mainnet."
       }
     },
     {

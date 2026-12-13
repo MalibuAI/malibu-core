@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -311,6 +312,10 @@ func TestWalletDepositUnlockOptionBAndStripeRevocation(t *testing.T) {
 	}
 
 	var balBody, topBody, depTxBody, hookBody atomic.Value
+	var depTxStatus, balStatus atomic.Int32
+	depTxStatus.Store(http.StatusOK)
+	balStatus.Store(http.StatusOK)
+	var balCalls atomic.Int32
 	balBody.Store(`{"paid":"0.000000","available":"5.000000","credit_balance":"5.000000"}`)
 	topBody.Store(`{"paid":"1.500000","payment":"credited"}`)
 	depTxBody.Store(`{"status":"pending"}`)
@@ -329,7 +334,12 @@ func TestWalletDepositUnlockOptionBAndStripeRevocation(t *testing.T) {
 		hdr := http.Header{"Content-Type": []string{"application/json"}}
 		switch r.URL.Path {
 		case "/internal/prepaid/balance":
-			return responseWithBody(http.StatusOK, hdr, balBody.Load().(string)), nil
+			balCalls.Add(1)
+			bs := int(balStatus.Load())
+			if bs == 0 {
+				bs = http.StatusOK
+			}
+			return responseWithBody(bs, hdr, balBody.Load().(string)), nil
 		case "/internal/prepaid/topup":
 			if r.Header.Get("PAYMENT-SIGNATURE") == "" {
 				hdr.Set("PAYMENT-REQUIRED", "terms")
@@ -337,12 +347,18 @@ func TestWalletDepositUnlockOptionBAndStripeRevocation(t *testing.T) {
 			}
 			return responseWithBody(http.StatusOK, hdr, topBody.Load().(string)), nil
 		case "/internal/prepaid/deposit-tx":
-			return responseWithBody(http.StatusOK, hdr, depTxBody.Load().(string)), nil
+			st := int(depTxStatus.Load())
+			if st == 0 {
+				st = http.StatusOK
+			}
+			return responseWithBody(st, hdr, depTxBody.Load().(string)), nil
 		case "/internal/prepaid/stripe/webhook":
 			return responseWithBody(http.StatusOK, hdr, hookBody.Load().(string)), nil
 		case "/v1/chat/completions":
 			if r.Header.Get(allowanceRequiredHeader) == "" {
 				sawFreeChat.Store(true)
+			} else {
+				hdr.Set(allowanceFundingHeader, allowanceFundingAllowance)
 			}
 			return responseWithBody(http.StatusOK, hdr, `{"id":"c1","object":"chat.completion","created":1,"model":"test-model","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}`), nil
 		default:
@@ -454,5 +470,156 @@ func TestWalletDepositUnlockOptionBAndStripeRevocation(t *testing.T) {
 	assertQuota(t, storeR, wChain.AccountID, "prepaid", "dispute_blocks_option_b")
 	if re := loginEVM(t, hRPC, privC, addrC); re.QuotaClass != "prepaid" {
 		t.Fatalf("dispute_blocks_option_a: %+v", re)
+	}
+
+	// 409 tx_already_credited for another account's tx while caller has $0 balance must NOT set prepaidMarker or unlock free tier;
+	// non-credited 409 conflict does NOT probe or unlock even when funded; real owner's 409 tx_already_credited unlocks.
+	_, _, wConflict := loginNewEVM(t, h)
+	depTxStatus.Store(http.StatusConflict)
+	balBody.Store(`{"paid":"0.000000","available":"0.000000"}`)
+	depTxBody.Store(`{"error":{"type":"invalid_request_error","code":"tx_already_credited"}}`)
+	if rec := doWalletJSON(t, h, http.MethodPost, "/v1/balance/deposit-tx", wConflict.APIKey, `{"tx_hash":"0x`+strings.Repeat("ed", 32)+`"}`); rec.Code != http.StatusConflict {
+		t.Fatalf("deposit-tx zero-balance conflict = %d", rec.Code)
+	}
+	assertQuota(t, store, wConflict.AccountID, "prepaid", "conflict_zero_balance")
+	if New(cfg, store, nil).allowanceActive(ctx, wConflict.AccountID, prepaidMarker) {
+		t.Fatal("409 tx_already_credited at $0 balance must not set prepaidMarker")
+	}
+
+	balBody.Store(`{"paid":"2.000000","available":"2.000000"}`)
+	depTxBody.Store(`{"error":{"type":"invalid_request_error","code":"tx_already_used"}}`)
+	if rec := doWalletJSON(t, h, http.MethodPost, "/v1/balance/deposit-tx", wConflict.APIKey, `{"tx_hash":"0x`+strings.Repeat("ee", 32)+`"}`); rec.Code != http.StatusConflict {
+		t.Fatalf("deposit-tx non-credited conflict = %d", rec.Code)
+	}
+	assertQuota(t, store, wConflict.AccountID, "prepaid", "conflict_non_credited")
+
+	depTxBody.Store(`{"error":{"type":"invalid_request_error","code":"tx_already_credited"}}`)
+	if rec := doWalletJSON(t, h, http.MethodPost, "/v1/balance/deposit-tx", wConflict.APIKey, `{"tx_hash":"0x`+strings.Repeat("ef", 32)+`"}`); rec.Code != http.StatusConflict {
+		t.Fatalf("deposit-tx already_credited conflict = %d", rec.Code)
+	}
+	assertQuota(t, store, wConflict.AccountID, "default", "conflict_already_credited")
+	depTxStatus.Store(http.StatusOK)
+
+	// reserveAllowanceOnly syncs background-reconciled HD deposits for wallet accounts
+	// with an active prepaidMarker under a 30s per-account cooldown.
+	_, _, wSync := loginNewEVM(t, h)
+	balBody.Store(`{"paid":"0.000000","available":"0.000000"}`)
+	if rec := doWalletJSON(t, h, http.MethodPost, "/v1/balance/deposit-intent", wSync.APIKey, `{"mode":"address"}`); rec.Code != http.StatusOK {
+		t.Fatalf("deposit-intent=%d", rec.Code)
+	}
+	callsBefore := balCalls.Load()
+	sawFreeChat.Store(false)
+	_ = postChat(t, h, wSync.APIKey, `{"model":"test-model","max_tokens":20,"messages":[{"role":"user","content":"hi"}]}`, map[string]string{"X-Request-ID": "00000000-0000-4000-8000-000000000702"})
+	assertQuota(t, store, wSync.AccountID, "prepaid", "sync_unfunded")
+	if balCalls.Load() != callsBefore+1 || sawFreeChat.Load() {
+		t.Fatalf("expected 1 allowance-sync balance probe while prepaid: calls=%d want=%d free=%v", balCalls.Load(), callsBefore+1, sawFreeChat.Load())
+	}
+
+	// Simulate background HD deposit arriving; within 30s cooldown no second probe occurs.
+	balBody.Store(`{"paid":"2.000000","available":"2.000000"}`)
+	nowNano.Add(int64(10 * time.Second))
+	_ = postChat(t, h, wSync.APIKey, `{"model":"test-model","max_tokens":20,"messages":[{"role":"user","content":"hi"}]}`, map[string]string{"X-Request-ID": "00000000-0000-4000-8000-000000000703"})
+	assertQuota(t, store, wSync.AccountID, "prepaid", "sync_cooldown_active")
+	if balCalls.Load() != callsBefore+1 || sawFreeChat.Load() {
+		t.Fatalf("expected 30s cooldown to suppress probe at +10s: calls=%d want=%d free=%v", balCalls.Load(), callsBefore+1, sawFreeChat.Load())
+	}
+
+	// After 30s cooldown elapses, next chat request syncs prepaid balance and unlocks default free tier.
+	nowNano.Add(int64(25 * time.Second))
+	_ = postChat(t, h, wSync.APIKey, `{"model":"test-model","max_tokens":20,"messages":[{"role":"user","content":"hi"}]}`, map[string]string{"X-Request-ID": "00000000-0000-4000-8000-000000000704"})
+	assertQuota(t, store, wSync.AccountID, "default", "sync_unlocked")
+	if balCalls.Load() != callsBefore+2 {
+		t.Fatalf("expected sync probe after 30s cooldown: calls=%d want=%d", balCalls.Load(), callsBefore+2)
+	}
+	if rec := postChat(t, h, wSync.APIKey, `{"model":"test-model","max_tokens":20,"messages":[{"role":"user","content":"hi"}]}`, map[string]string{"X-Request-ID": "00000000-0000-4000-8000-000000000705"}); rec.Code != http.StatusOK || !sawFreeChat.Load() {
+		t.Fatalf("expected free-tier chat after unlock: code=%d free=%v", rec.Code, sawFreeChat.Load())
+	}
+
+	// maybeSyncPrepaidWalletFreeTier must NOT be suppressed by a 5s prepaidZeroProbe recorded 1s earlier.
+	_, _, wSyncBypass := loginNewEVM(t, h)
+	balBody.Store(`{"paid":"2.000000","available":"2.000000"}`)
+	srv := New(cfg, store, nil, WithHTTPClient(client), WithNow(func() time.Time { return time.Unix(0, nowNano.Load()).UTC() }))
+	srv.recordPrepaidZeroProbe(wSyncBypass.AccountID, time.Unix(0, nowNano.Load()).UTC())
+	nowNano.Add(int64(time.Second))
+	srv.maybeSyncPrepaidWalletFreeTier(ctx, wSyncBypass.AccountID)
+	assertQuota(t, store, wSyncBypass.AccountID, "default", "sync_bypasses_zero_probe")
+
+	// pruneCooldownMap deletes expired entries first and, if still at/above maxEntries, evicts oldest to 3/4 capacity.
+	baseT := fixedNow()
+	m := map[string]time.Time{
+		"expired": baseT.Add(-time.Minute),
+		"old1":    baseT.Add(-5 * time.Second),
+		"old2":    baseT.Add(-4 * time.Second),
+		"old3":    baseT.Add(-3 * time.Second),
+		"keep1":   baseT.Add(-2 * time.Second),
+		"keep2":   baseT.Add(-1 * time.Second),
+		"keep3":   baseT,
+		"keep4":   baseT.Add(time.Second),
+	}
+	pruneCooldownMap(m, baseT.Add(2*time.Second), 30*time.Second, 8)
+	if _, ok := m["expired"]; ok || len(m) != 7 {
+		t.Fatalf("expected expired entry deleted cleanly leaving len=7, got len=%d (%+v)", len(m), m)
+	}
+	m["keep5"] = baseT.Add(2 * time.Second) // reaches maxEntries=8 with all entries live
+	pruneCooldownMap(m, baseT.Add(3*time.Second), 30*time.Second, 8)
+	if len(m) != 6 { // max(8*3/4, 1) == 6 -> evicts oldest ("old1", "old2")
+		t.Fatalf("expected amortized prune to 6 entries, got len=%d (%+v)", len(m), m)
+	}
+	if _, ok := m["old1"]; ok {
+		t.Fatalf("expected oldest entry evicted, got %+v", m)
+	}
+	if _, ok := m["keep5"]; !ok {
+		t.Fatalf("expected freshest entry retained, got %+v", m)
+	}
+
+	// probePrepaidBalanceAndNote backs off for 5s on coordinator HTTP error to avoid error storms.
+	_, _, wErr := loginNewEVM(t, h)
+	balStatus.Store(http.StatusInternalServerError)
+	errCallsBefore := balCalls.Load()
+	if srv.probePrepaidBalanceAndNote(ctx, wErr.AccountID) {
+		t.Fatal("expected false on 500 balance error")
+	}
+	if srv.probePrepaidBalanceAndNote(ctx, wErr.AccountID) {
+		t.Fatal("expected false during 5s error backoff")
+	}
+	if balCalls.Load() != errCallsBefore+1 {
+		t.Fatalf("expected 5s error backoff to suppress immediate retry, got %d HTTP calls", balCalls.Load()-errCallsBefore)
+	}
+	balStatus.Store(http.StatusOK)
+
+	// 5 concurrent probePrepaidBalanceAndNote calls coalesce to 1 upstream request and all return true.
+	_, _, wCoalesce := loginNewEVM(t, h)
+	balBody.Store(`{"paid":"2.000000","available":"2.000000"}`)
+	gate := make(chan struct{})
+	entered := make(chan struct{}, 1)
+	slowClient := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/internal/prepaid/balance" {
+			select {
+			case entered <- struct{}{}:
+			default:
+			}
+			<-gate
+		}
+		return client.Transport.RoundTrip(r)
+	})}
+	slowSrv := New(cfg, store, nil, WithHTTPClient(slowClient), WithNow(func() time.Time { return time.Unix(0, nowNano.Load()).UTC() }))
+	cBefore := balCalls.Load()
+	var wg sync.WaitGroup
+	var trueCount atomic.Int32
+	for i := 0; i < 5; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if slowSrv.probePrepaidBalanceAndNote(ctx, wCoalesce.AccountID) {
+				trueCount.Add(1)
+			}
+		}()
+	}
+	<-entered
+	time.Sleep(5 * time.Millisecond)
+	close(gate)
+	wg.Wait()
+	if trueCount.Load() != 5 || balCalls.Load()-cBefore != 1 {
+		t.Fatalf("expected 5 true results from 1 coalesced HTTP probe, got trues=%d calls=%d", trueCount.Load(), balCalls.Load()-cBefore)
 	}
 }

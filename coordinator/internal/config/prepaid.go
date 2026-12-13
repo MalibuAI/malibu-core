@@ -15,6 +15,11 @@ import (
 )
 
 const (
+	// DefaultBaseHDMinConfirmations is the Base L2 confirmation floor for per-account HD deposits.
+	DefaultBaseHDMinConfirmations = 2
+	// DefaultBaseHDMinDepositCredits is $1.00 in micro-USD credits (1 USDC = 1,000,000 credits).
+	DefaultBaseHDMinDepositCredits int64 = 1_000_000
+
 	// DefaultTronUSDTContract is the canonical Tron mainnet TRC-20 USDT contract.
 	DefaultTronUSDTContract = "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t"
 	// DefaultTronMinConfirmations is the Tron solidification finality floor.
@@ -101,6 +106,30 @@ func (t PrepaidTronConfig) EffectiveMinDepositCredits() int64 {
 	return DefaultTronMinDepositCredits
 }
 
+// PrepaidBaseHDConfig configures watch-only BIP-44 HD Base USDC deposit
+// addresses (m/44'/60'/0'/0/{index}). Disabled cleanly when XPub is omitted.
+type PrepaidBaseHDConfig struct {
+	XPub              string `yaml:"xpub"`
+	MinConfirmations  int    `yaml:"min_confirmations"`
+	MinDepositCredits int64  `yaml:"min_deposit_credits"`
+}
+
+// EffectiveMinConfirmations returns the configured Base HD confirmation floor or the default (2).
+func (b PrepaidBaseHDConfig) EffectiveMinConfirmations() int {
+	if b.MinConfirmations >= DefaultBaseHDMinConfirmations {
+		return b.MinConfirmations
+	}
+	return DefaultBaseHDMinConfirmations
+}
+
+// EffectiveMinDepositCredits returns the configured minimum Base HD deposit in micro-USD credits or $1.00.
+func (b PrepaidBaseHDConfig) EffectiveMinDepositCredits() int64 {
+	if b.MinDepositCredits > 0 {
+		return b.MinDepositCredits
+	}
+	return DefaultBaseHDMinDepositCredits
+}
+
 // PrepaidStripeConfig configures optional Stripe card top-ups and off-session
 // auto-recharge (SPEC-052-R008). Disabled cleanly when SecretKey is omitted.
 type PrepaidStripeConfig struct {
@@ -174,11 +203,27 @@ type PrepaidConfig struct {
 	PayTo          string              `yaml:"pay_to"`
 	FacilitatorURL string              `yaml:"facilitator_url"`
 	RPCURLs        []string            `yaml:"rpc_urls"`
+	BaseHD         PrepaidBaseHDConfig `yaml:"base_hd"`
 	Tron           PrepaidTronConfig   `yaml:"tron"`
 	Stripe         PrepaidStripeConfig `yaml:"stripe"`
 }
 
 var evmAddressPattern = regexp.MustCompile(`^0x[0-9a-fA-F]{40}$`)
+
+func validateDistinctHTTPSRPCURLs(rpcs []string, fieldName string) error {
+	hosts := map[string]bool{}
+	for _, raw := range rpcs {
+		if u, err := url.Parse(raw); err != nil || u.Scheme != "https" || u.Host == "" {
+			return fmt.Errorf("%s must contain https URLs", fieldName)
+		} else {
+			hosts[strings.ToLower(u.Hostname())] = true
+		}
+	}
+	if len(hosts) < 2 || len(hosts) != len(rpcs) {
+		return fmt.Errorf("%s needs at least two endpoints, each on its own host", fieldName)
+	}
+	return nil
+}
 
 func (c Config) validatePrepaid() error {
 	p := c.Prepaid
@@ -186,23 +231,58 @@ func (c Config) validatePrepaid() error {
 		if !evmAddressPattern.MatchString(p.PayTo) {
 			return fmt.Errorf("prepaid.pay_to must be a 0x address")
 		}
-		hosts := map[string]bool{}
-		for i, raw := range append([]string{p.FacilitatorURL}, p.RPCURLs...) {
-			if u, err := url.Parse(raw); err != nil || u.Scheme != "https" || u.Host == "" {
-				return fmt.Errorf("prepaid.facilitator_url and prepaid.rpc_urls must be https URLs")
-			} else if i > 0 {
-				hosts[strings.ToLower(u.Hostname())] = true
-			}
+		if u, err := url.Parse(p.FacilitatorURL); err != nil || u.Scheme != "https" || u.Host == "" {
+			return fmt.Errorf("prepaid.facilitator_url and prepaid.rpc_urls must be https URLs")
 		}
 		// One endpoint alone could invent a payment.
-		if len(hosts) < 2 || len(hosts) != len(p.RPCURLs) {
-			return fmt.Errorf("prepaid.rpc_urls needs at least two endpoints, each on its own host")
+		if err := validateDistinctHTTPSRPCURLs(p.RPCURLs, "prepaid.rpc_urls"); err != nil {
+			return err
 		}
+	}
+	if err := c.validatePrepaidBaseHD(); err != nil {
+		return err
 	}
 	if err := c.validatePrepaidTron(); err != nil {
 		return err
 	}
 	return c.validatePrepaidStripe()
+}
+
+func sameXPubKeyMaterial(a, b string) bool {
+	if a == b {
+		return true
+	}
+	rawA, errA := decodeBase58Check(strings.TrimSpace(a))
+	rawB, errB := decodeBase58Check(strings.TrimSpace(b))
+	if errA != nil || errB != nil || len(rawA) != 78 || len(rawB) != 78 {
+		return false
+	}
+	// Compare chainCode (raw[13:45]) and compressed secp256k1 pubKey (raw[45:78]).
+	return bytes.Equal(rawA[13:78], rawB[13:78])
+}
+
+func (c Config) validatePrepaidBaseHD() error {
+	b := c.Prepaid.BaseHD
+	xpub := strings.TrimSpace(b.XPub)
+	if xpub == "" {
+		return nil
+	}
+	if err := validateWatchOnlyXPub(xpub); err != nil {
+		return fmt.Errorf("prepaid.base_hd.xpub: %w", err)
+	}
+	if tronXPub := strings.TrimSpace(c.Prepaid.Tron.XPub); tronXPub != "" && sameXPubKeyMaterial(xpub, tronXPub) {
+		return fmt.Errorf("prepaid.base_hd.xpub must be distinct from prepaid.tron.xpub")
+	}
+	if b.MinConfirmations < 0 || b.MinConfirmations == 1 {
+		return fmt.Errorf("prepaid.base_hd.min_confirmations must be 0 (default 2) or >= 2")
+	}
+	if b.MinDepositCredits < 0 {
+		return fmt.Errorf("prepaid.base_hd.min_deposit_credits must be >= 0")
+	}
+	if err := validateDistinctHTTPSRPCURLs(c.Prepaid.RPCURLs, "prepaid.rpc_urls"); err != nil {
+		return err
+	}
+	return nil
 }
 
 func (c Config) validatePrepaidStripe() error {
@@ -276,7 +356,7 @@ func (c Config) validatePrepaidTron() error {
 	if xpub == "" {
 		return nil
 	}
-	if err := validateTronXPub(xpub); err != nil {
+	if err := validateWatchOnlyXPub(xpub); err != nil {
 		return fmt.Errorf("prepaid.tron.xpub: %w", err)
 	}
 	contract := t.EffectiveUSDTContract()
@@ -314,7 +394,7 @@ const (
 	bip32TPrvVersion uint32 = 0x04358394 // tprv
 )
 
-func validateTronXPub(xpub string) error {
+func validateWatchOnlyXPub(xpub string) error {
 	lower := strings.ToLower(xpub)
 	if strings.HasPrefix(lower, "xprv") || strings.HasPrefix(lower, "yprv") ||
 		strings.HasPrefix(lower, "zprv") || strings.HasPrefix(lower, "tprv") {

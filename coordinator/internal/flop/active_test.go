@@ -492,3 +492,71 @@ func TestActiveSelfDealingAndConcentrationCap(t *testing.T) {
 		t.Fatalf("expected uncapped 5,000 pts with >=3 distinct buyers, got %+v", respC1c)
 	}
 }
+
+func TestActiveSelfDealingBaseHDOmnibusVsVerifiedWallet(t *testing.T) {
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	dayStr := "2026-12-09"
+	billingDB := setupActiveTestBillingDB(t)
+
+	m1Addr, m1Pub, m1Sk := testMinerKey(t, "base-hd-omnibus-1")
+	m1Hex := ss58.CanonicalPubkeyHex(m1Pub)
+	store := NewMemoryStore()
+	svc := NewService(Config{
+		Store:             store,
+		BridgeProofSecret: testBridgeSecret,
+		BillingReadDB:     billingDB,
+		Now:               func() time.Time { return now },
+	})
+	if err := store.PersistRefresh(context.Background(), []MinerUpsert{
+		{PubkeyHex: m1Hex, SS58Address: m1Addr, OrgClusterID: "cluster-hd", WashStatus: WashClean},
+	}, nil, nil, nil, now); err != nil {
+		t.Fatal(err)
+	}
+	ch, _ := svc.IssueChallenge(context.Background(), ChallengeRequest{SS58Address: m1Addr, Action: ActionClaim}, "acct_claim_hd", 901)
+	if _, err := svc.ClaimMiner(context.Background(), ClaimRequest{
+		SS58Address: m1Addr, Nonce: ch.Nonce, Signature: signTestMessage(t, m1Sk, m1Pub, []byte(ch.Message), false),
+	}, "acct_claim_hd", 901); err != nil {
+		t.Fatal(err)
+	}
+
+	const exchangeHotWallet = "0x1111111111111111111111111111111111111111"
+	const claimantVerifiedWallet = "0x2222222222222222222222222222222222222222"
+	for _, q := range []string{
+		// Both claimant and acct_buyer_ok deposited via Base HD from the same exchange hot wallet -> NOT self-dealing.
+		`INSERT INTO prepaid_payments (payer, nonce, account_id) VALUES ('` + exchangeHotWallet + `', 'tx:base_hd:0x11:0xaa', 'acct_claim_hd')`,
+		`INSERT INTO prepaid_payments (payer, nonce, account_id) VALUES ('` + exchangeHotWallet + `', 'tx:base_hd:0x22:0xbb', 'acct_buyer_ok')`,
+		// Claimant has a verified payout wallet, and acct_buyer_self deposited via Base HD from that verified wallet -> SELF-DEALING.
+		`INSERT INTO account_payout_wallets (account_id, wallet_address) VALUES ('acct_claim_hd', '` + claimantVerifiedWallet + `')`,
+		`INSERT INTO prepaid_payments (payer, nonce, account_id) VALUES ('` + claimantVerifiedWallet + `', 'tx:base_hd:0x33:0xcc', 'acct_buyer_self')`,
+	} {
+		if _, err := billingDB.Exec(q); err != nil {
+			t.Fatalf("exec %s: %v", q, err)
+		}
+	}
+
+	insertTestRoutedCharge(t, billingDB, "hold_hd_ok", "req_hd_ok", "acct_buyer_ok", "Qwen/Qwen3-14B", "qwen/qwen3-14b", "prepaid", dayStr, 1_000_000, 0, "completed")
+	respOK, err := svc.RecordRoutedExecution(context.Background(), RoutedExecutionRequest{
+		RequestID: "req_hd_ok",
+		HoldID:    "hold_hd_ok",
+		Proof: signTestBridgeProof(t, testBridgeSecret, BridgeProofPayload{
+			PubkeyHex: m1Hex, MinerSS58: m1Addr, ChannelID: "0xhd_ok", SettleTx: "0xtx_hd_ok", TS: now.Unix(),
+		}),
+		Model: "Qwen/Qwen3-14B",
+	})
+	if err != nil || respOK.AwardedPointsMicro == 0 || respOK.ZeroReason == "self_dealing" {
+		t.Fatalf("expected shared Base HD exchange omnibus hot wallet NOT to trigger self-dealing, got resp=%+v err=%v", respOK, err)
+	}
+
+	insertTestRoutedCharge(t, billingDB, "hold_hd_self", "req_hd_self", "acct_buyer_self", "Qwen/Qwen3-14B", "qwen/qwen3-14b", "prepaid", dayStr, 1_000_000, 0, "completed")
+	respSelf, err := svc.RecordRoutedExecution(context.Background(), RoutedExecutionRequest{
+		RequestID: "req_hd_self",
+		HoldID:    "hold_hd_self",
+		Proof: signTestBridgeProof(t, testBridgeSecret, BridgeProofPayload{
+			PubkeyHex: m1Hex, MinerSS58: m1Addr, ChannelID: "0xhd_self", SettleTx: "0xtx_hd_self", TS: now.Unix(),
+		}),
+		Model: "Qwen/Qwen3-14B",
+	})
+	if err != nil || respSelf.AwardedPointsMicro != 0 || respSelf.ZeroReason != "self_dealing" {
+		t.Fatalf("expected Base HD deposit from claimant's verified payout wallet to trigger self_dealing, got resp=%+v err=%v", respSelf, err)
+	}
+}

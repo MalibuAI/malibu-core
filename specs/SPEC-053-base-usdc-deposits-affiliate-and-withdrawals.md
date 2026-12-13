@@ -1,6 +1,6 @@
 # SPEC-053 - Base USDC Direct Deposits, Promo Credits, Affiliate Revshare, and Payout Account Surface
 
-**Version:** 0.2.0
+**Version:** 0.3.0
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/Augustas11/macprovider/issues/2710
@@ -9,7 +9,7 @@ Issue: https://github.com/Augustas11/macprovider/issues/2710
 {
   "spec_id": "SPEC-053",
   "title": "Base USDC Direct Deposits, Promo Credits, Affiliate Revshare, and Payout Account Surface",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "path": "specs/SPEC-053-base-usdc-deposits-affiliate-and-withdrawals.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -51,6 +51,9 @@ promo credit, affiliate, and payout capabilities:
    monotonic per-account address derivation from an `xpub`, dual-RPC consensus,
    configurable confirmation floor (`min_confirmations`), and minimum deposit
    floor (`min_deposit_credits`).
+6. Opt-in watch-only BIP-44 Base USDC per-account HD deposits (`prepaid.base_hd`)
+   eliminating 6-decimal unique-amount tags for `mode: "address"` (exchange and
+   manual deposits) while keeping shared-`PayTo` `wallet` intents and x402 intact.
 
 Out of scope: card/fiat rails (see **SPEC-052-R008** for opt-in Stripe card
 top-ups and auto-recharge; Stripe card deposits are excluded from withdrawable
@@ -245,3 +248,78 @@ USDT on Tron (6 decimals; `1 USDT base unit = 1 credit = $0.000001`):
     remain skipped. Reconciliation enforces per-address, per-tick, and
     wall-clock verification budgets so Tron polling cannot stall
     `ChargePrepaidHolds`, x402 reconciliation, or Base deposit scanning.
+
+### SPEC-053-R007 - Watch-only Base USDC per-account HD deposits (`prepaid.base_hd`)
+
+When `prepaid.base_hd.xpub` is configured alongside at least 2 distinct HTTPS
+Base RPC endpoints (`prepaid.rpc_urls`), the `base_usdc` rail assigns each
+account an immutable per-account watch-only EVM deposit address
+(`m/44'/60'/0'/0/{index}`) for `mode: "address"` deposits without changing
+shared-`PayTo` `wallet`-mode intents (`POST /v1/balance/deposit-intent` with
+`mode: "wallet"`) or EIP-3009 x402 flows:
+
+- **Watch-only `xpub` constraint and immutable address assignment:**
+  - `prepaid.base_hd.xpub` MUST accept only a BIP-32 watch-only `xpub` (and MUST
+    reject private keys such as `xprv`, `yprv`, `zprv`, `tprv`), MUST use distinct
+    BIP-32 `(pubKey, chainCode)` material from `prepaid.tron.xpub`, and
+    `min_confirmations` MUST be `0` (default `2`) or `>= 2`.
+  - Each account receives at most one immutable, monotonically indexed EIP-55 /
+    lowercase `0x` Base address in `prepaid_base_deposit_addresses` (protected
+    by no-update and no-delete SQLite triggers). If a derived index collides
+    with configured `prepaid.pay_to`, assignment skips ahead cleanly rather than
+    stalling `MAX(derivation_index) + 1`, and startup fails closed if
+    `prepaid.pay_to` already exists in `prepaid_base_deposit_addresses`.
+- **Account discovery and intent response:**
+  - `GET /v1/balance` returns `base_hd` (`enabled`, `chain: "base"`,
+    `chain_id: 8453`, `asset: "USDC"`, `usdc_contract`, `min_confirmations`,
+    `min_deposit_usdc`, `min_deposit_units`, plus `deposit_address` once assigned)
+    and rate-limited refreshes of `viewed_at_utc` while keeping top-level
+    `deposit_address` (`prepaid.pay_to`) intact for connected-wallet EIP-3009 /
+    wallet intents.
+  - `POST /v1/balance/deposit-intent` with `rail` empty or `"base_usdc"` and
+    `mode: "address"` (and empty `sender_address`) returns an existing assigned
+    address without requiring live RPCs, or anchors a new address behind the
+    lowest verified RPC head (`paymentStartBlockMin`), returning `201` with
+    `dedicated_address: true`, `deposit_address`, `pay_to`, `min_confirmations`,
+    `min_deposit_usdc`, `min_deposit_units`, and `status: "open"` without
+    requiring an `amount`, imposing x402 `$1-$1000` amount bounds, or
+    allocating a 6-decimal `unique_usdc` tag.
+- **Dual-RPC consensus, confirmation floor, and batch-tx-safe idempotent crediting:**
+  - All configured Base RPCs (`>= 2`) must verify `chain_id == 8453`, agree on
+    `receipt.TxHash`, non-empty `receipt.BlockHash`, `block_number`,
+    `head - block_number >= min_confirmations` (default `2`, minimum `2`),
+    single-sender confirmed Base USDC `Transfer` logs to the account's dedicated
+    address (`ParseUSDCTransferReceipt`, rejecting `AuthorizationUsed` x402
+    receipts), and `amount_credits >= min_deposit_credits` (default `1_000_000`
+    = `$1.00`). Transfers below `min_deposit_credits` return `400 below_min_deposit`.
+  - `POST /v1/balance/deposit-tx` without `intent_id` verifies against the
+    account's assigned Base HD address first (returning `400 base_address_not_assigned`
+    if no address is assigned and shared `PayTo` is disabled); if directed to
+    shared `PayTo` while shared `PayTo` direct deposits are open, it falls
+    through at `>= 2` confirmations to the legacy shared-`PayTo` path so wallet
+    connect flows still work even when `base_hd.min_confirmations > 2`.
+  - `CreditBaseHDDeposit` persists idempotently in `prepaid_payments` keyed by
+    `("base_hd", tx_hash_lower, pay_to_lower)` so exchange batch withdrawal
+    transactions paying multiple users credit each recipient cleanly while
+    preventing double-credits, and applies promo/referral bonuses with
+    asymmetric self-referral / self-dealing wallet matching
+    (`accountVerifiedWalletsTx` vs `accountBaseHDPayersTx`, and
+    `loadWalletsForAccountSplit` in FLOP): `tx:base_hd:%` payers of one
+    account are intentionally NOT intersected directly against `tx:base_hd:%`
+    payers of another account so shared centralized-exchange omnibus hot wallets
+    never penalize unrelated buyers, while any verified account wallet
+    (`account_payout_wallets`, `account_wallet_links`, `provider_payout_addresses`,
+    or non-`base_hd` deposits excluding Stripe) is still matched against `tx:base_hd:%`
+    payers alongside GitHub identity checks and capped non-withdrawable
+    first-deposit promo bonuses.
+  - Bounded background reconciliation (`reconcileBaseHDDeposits`, 24h watch
+    window, 15 addresses/tick, 500-block max log slice per tick, 2s per-address timeout) verifies `chain_id == 8453`,
+    polls all configured Base RPCs with adaptive block-range halving scoped to
+    range/limit RPC errors (`discoverBaseHDTxHashesAdaptive`), rotates failing/flooded
+    accounts via `TouchBaseHDWatchCheck` so one noisy address cannot starve others, keeps a
+    3-block scan overlap behind `confirmedTip` alongside an unconditional
+    non-skipping watermark on live interruptions (without letting historical
+    re-evaluated dust rows freeze forward progress), and re-evaluates
+    `below_min_deposit` rows in `prepaid_base_hd_rejected_txs` when
+    `min_deposit_credits` is lowered (`ReevaluableBaseHDRejectedTxHashes`), pruning
+    settled rows inside `CreditBaseHDDeposit`.

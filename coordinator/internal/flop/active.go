@@ -511,13 +511,15 @@ func isActiveBuyerSelfDealing(ctx context.Context, billingReadDB *sql.DB, buyerA
 		}
 	}
 
-	buyerWallets := make(map[string]bool)
-	if err := loadWalletsForAccount(ctx, billingReadDB, tables, buyerAccountID, buyerWallets); err != nil {
+	buyerVerified := make(map[string]bool)
+	buyerBaseHD := make(map[string]bool)
+	if err := loadWalletsForAccountSplit(ctx, billingReadDB, tables, buyerAccountID, buyerVerified, buyerBaseHD); err != nil {
 		return true, nil
 	}
-	claimantWallets := make(map[string]bool)
+	claimantVerified := make(map[string]bool)
+	claimantBaseHD := make(map[string]bool)
 	for acct := range claimantAccounts {
-		if err := loadWalletsForAccount(ctx, billingReadDB, tables, acct, claimantWallets); err != nil {
+		if err := loadWalletsForAccountSplit(ctx, billingReadDB, tables, acct, claimantVerified, claimantBaseHD); err != nil {
 			return true, nil
 		}
 	}
@@ -529,31 +531,33 @@ func isActiveBuyerSelfDealing(ctx context.Context, billingReadDB *sql.DB, buyerA
 		if buyerGHIDs[gid] {
 			buyerProviders[pid] = true
 			for w := range providerWallets[pid] {
-				buyerWallets[w] = true
+				buyerVerified[w] = true
 			}
 		}
 		if claimantGHIDs[gid] {
 			claimantProviders[pid] = true
 			for w := range providerWallets[pid] {
-				claimantWallets[w] = true
+				claimantVerified[w] = true
 			}
 		}
 	}
 	for pid, wallets := range providerWallets {
 		for w := range wallets {
-			if buyerWallets[w] {
+			if buyerVerified[w] || buyerBaseHD[w] {
 				buyerProviders[pid] = true
 			}
-			if claimantWallets[w] {
+			if claimantVerified[w] || claimantBaseHD[w] {
 				claimantProviders[pid] = true
 			}
 		}
 	}
 
-	for w := range buyerWallets {
-		if claimantWallets[w] {
-			return true, nil
-		}
+	// Asymmetric wallet intersection: never intersect tx:base_hd:% payers of buyer vs claimant directly
+	// (shared exchange omnibus hot wallets), while still matching any verified wallet against base_hd payers.
+	if flopWalletsOverlap(buyerVerified, claimantVerified) ||
+		flopWalletsOverlap(buyerVerified, claimantBaseHD) ||
+		flopWalletsOverlap(buyerBaseHD, claimantVerified) {
+		return true, nil
 	}
 	for pid := range buyerProviders {
 		if claimantProviders[pid] {
@@ -768,27 +772,31 @@ func loadGitHubIDsForAccount(ctx context.Context, db *sql.DB, tables map[string]
 	return nil
 }
 
-func loadWalletsForAccount(ctx context.Context, db *sql.DB, tables map[string]bool, accountID string, out map[string]bool) error {
-	queries := make([]struct {
+func flopWalletsOverlap(a, b map[string]bool) bool {
+	if len(a) == 0 || len(b) == 0 {
+		return false
+	}
+	for w := range a {
+		if b[w] {
+			return true
+		}
+	}
+	return false
+}
+
+func loadWalletsForAccountSplit(ctx context.Context, db *sql.DB, tables map[string]bool, accountID string, verifiedOut, baseHDOut map[string]bool) error {
+	queries := []struct {
 		enabled bool
 		sql     string
-	}, 0, 3)
-	queries = append(queries,
-		struct {
-			enabled bool
-			sql     string
-		}{tables["prepaid_payments"], `SELECT DISTINCT lower(payer) FROM prepaid_payments WHERE account_id = ? AND COALESCE(payer, '') != ''`},
-		struct {
-			enabled bool
-			sql     string
-		}{tables["account_payout_wallets"], `SELECT DISTINCT lower(wallet_address) FROM account_payout_wallets WHERE account_id = ? AND COALESCE(wallet_address, '') != ''`},
-		struct {
-			enabled bool
-			sql     string
-		}{tables["account_wallet_links"], `SELECT DISTINCT lower(wallet_address) FROM account_wallet_links WHERE account_id = ? AND COALESCE(wallet_address, '') != ''`},
-	)
+		target  map[string]bool
+	}{
+		{tables["prepaid_payments"], `SELECT DISTINCT lower(payer) FROM prepaid_payments WHERE account_id = ? AND COALESCE(payer, '') != '' AND lower(payer) <> 'stripe' AND COALESCE(nonce, '') NOT LIKE 'tx:base_hd:%' AND COALESCE(nonce, '') NOT LIKE 'stripe:%' AND COALESCE(nonce, '') NOT LIKE 'tx:stripe:%'`, verifiedOut},
+		{tables["prepaid_payments"], `SELECT DISTINCT lower(payer) FROM prepaid_payments WHERE account_id = ? AND COALESCE(payer, '') != '' AND COALESCE(nonce, '') LIKE 'tx:base_hd:%'`, baseHDOut},
+		{tables["account_payout_wallets"], `SELECT DISTINCT lower(wallet_address) FROM account_payout_wallets WHERE account_id = ? AND COALESCE(wallet_address, '') != ''`, verifiedOut},
+		{tables["account_wallet_links"], `SELECT DISTINCT lower(wallet_address) FROM account_wallet_links WHERE account_id = ? AND COALESCE(wallet_address, '') != ''`, verifiedOut},
+	}
 	for _, q := range queries {
-		if !q.enabled {
+		if !q.enabled || q.target == nil {
 			continue
 		}
 		rows, err := db.QueryContext(ctx, q.sql, accountID)
@@ -802,7 +810,7 @@ func loadWalletsForAccount(ctx context.Context, db *sql.DB, tables map[string]bo
 				return err
 			}
 			if addr = strings.TrimSpace(addr); addr != "" {
-				out[addr] = true
+				q.target[addr] = true
 			}
 		}
 		if err := rows.Err(); err != nil {

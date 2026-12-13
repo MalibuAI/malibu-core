@@ -104,6 +104,35 @@ CREATE TABLE IF NOT EXISTS prepaid_tron_rejected_txs (
     PRIMARY KEY(account_id, txid)
 );
 CREATE INDEX IF NOT EXISTS idx_prepaid_tron_rejected_txs_at ON prepaid_tron_rejected_txs(rejected_at_utc);
+CREATE TABLE IF NOT EXISTS prepaid_base_deposit_addresses (
+    account_id TEXT PRIMARY KEY,
+    derivation_index INTEGER NOT NULL UNIQUE,
+    deposit_address TEXT NOT NULL UNIQUE,
+    deposit_address_lower TEXT NOT NULL UNIQUE,
+    created_at_utc TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS prepaid_base_deposit_addresses_no_update
+BEFORE UPDATE ON prepaid_base_deposit_addresses BEGIN SELECT RAISE(ABORT, 'prepaid_base_deposit_addresses is immutable'); END;
+CREATE TRIGGER IF NOT EXISTS prepaid_base_deposit_addresses_no_delete
+BEFORE DELETE ON prepaid_base_deposit_addresses BEGIN SELECT RAISE(ABORT, 'prepaid_base_deposit_addresses is immutable'); END;
+CREATE TABLE IF NOT EXISTS prepaid_base_hd_watch (
+    account_id TEXT PRIMARY KEY,
+    from_block INTEGER NOT NULL DEFAULT 0,
+    last_checked_block INTEGER NOT NULL DEFAULT 0,
+    viewed_at_utc TEXT NOT NULL,
+    checked_at_utc TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_prepaid_base_hd_watch_recent ON prepaid_base_hd_watch(viewed_at_utc, checked_at_utc);
+CREATE TABLE IF NOT EXISTS prepaid_base_hd_rejected_txs (
+    account_id TEXT NOT NULL,
+    tx_hash TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    min_deposit_credits INTEGER NOT NULL DEFAULT 0,
+    block_number INTEGER NOT NULL DEFAULT 0,
+    rejected_at_utc TEXT NOT NULL,
+    PRIMARY KEY(account_id, tx_hash)
+);
+CREATE INDEX IF NOT EXISTS idx_prepaid_base_hd_rejected_txs_at ON prepaid_base_hd_rejected_txs(rejected_at_utc);
 `
 
 const (

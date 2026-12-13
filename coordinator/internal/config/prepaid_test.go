@@ -1,6 +1,8 @@
 package config
 
 import (
+	"crypto/sha256"
+	"math/big"
 	"strings"
 	"testing"
 
@@ -231,6 +233,188 @@ prepaid:
 	}
 	if cfg.Prepaid.Stripe.EffectiveMaxTopUpCredits() != DefaultStripeMaxTopUpCredits {
 		t.Fatalf("default max_topup_credits = %d, want %d", cfg.Prepaid.Stripe.EffectiveMaxTopUpCredits(), DefaultStripeMaxTopUpCredits)
+	}
+	if err := cfg.validatePrepaid(); err != nil {
+		t.Fatalf("validatePrepaid: %v", err)
+	}
+}
+
+func TestValidatePrepaidBaseHD(t *testing.T) {
+	twoRPCs := []string{"https://base-a.example", "https://base-b.example"}
+	for name, tc := range map[string]struct {
+		cfg     PrepaidConfig
+		ok      bool
+		wantErr string
+	}{
+		"disabled when empty": {
+			cfg: PrepaidConfig{},
+			ok:  true,
+		},
+		"valid watch-only xpub with two RPCs and no PayTo": {
+			cfg: PrepaidConfig{
+				RPCURLs: twoRPCs,
+				BaseHD:  PrepaidBaseHDConfig{XPub: testBIP32XPub},
+			},
+			ok: true,
+		},
+		"rejects xprv loudly": {
+			cfg: PrepaidConfig{
+				RPCURLs: twoRPCs,
+				BaseHD:  PrepaidBaseHDConfig{XPub: testBIP32XPrv},
+			},
+			ok:      false,
+			wantErr: "xprv",
+		},
+		"rejects single rpc_url": {
+			cfg: PrepaidConfig{
+				RPCURLs: []string{"https://base-a.example"},
+				BaseHD:  PrepaidBaseHDConfig{XPub: testBIP32XPub},
+			},
+			ok:      false,
+			wantErr: "at least two",
+		},
+		"rejects duplicate rpc_url host": {
+			cfg: PrepaidConfig{
+				RPCURLs: []string{"https://base-a.example/1", "https://BASE-A.example/2"},
+				BaseHD:  PrepaidBaseHDConfig{XPub: testBIP32XPub},
+			},
+			ok:      false,
+			wantErr: "at least two",
+		},
+		"rejects same xpub as tron": {
+			cfg: PrepaidConfig{
+				RPCURLs: twoRPCs,
+				BaseHD:  PrepaidBaseHDConfig{XPub: testBIP32XPub},
+				Tron: PrepaidTronConfig{
+					XPub: testBIP32XPub,
+					RPCURLs: []TronRPCEndpoint{
+						{URL: "https://tron-a.example"},
+						{URL: "https://tron-b.example"},
+					},
+				},
+			},
+			ok:      false,
+			wantErr: "distinct",
+		},
+		"rejects negative min_deposit_credits": {
+			cfg: PrepaidConfig{
+				RPCURLs: twoRPCs,
+				BaseHD:  PrepaidBaseHDConfig{XPub: testBIP32XPub, MinDepositCredits: -1},
+			},
+			ok:      false,
+			wantErr: "min_deposit_credits",
+		},
+		"rejects min_confirmations == 1": {
+			cfg: PrepaidConfig{
+				RPCURLs: twoRPCs,
+				BaseHD:  PrepaidBaseHDConfig{XPub: testBIP32XPub, MinConfirmations: 1},
+			},
+			ok:      false,
+			wantErr: "min_confirmations",
+		},
+		"accepts min_confirmations == 0 (default)": {
+			cfg: PrepaidConfig{
+				RPCURLs: twoRPCs,
+				BaseHD:  PrepaidBaseHDConfig{XPub: testBIP32XPub, MinConfirmations: 0},
+			},
+			ok: true,
+		},
+		"accepts min_confirmations == 2": {
+			cfg: PrepaidConfig{
+				RPCURLs: twoRPCs,
+				BaseHD:  PrepaidBaseHDConfig{XPub: testBIP32XPub, MinConfirmations: 2},
+			},
+			ok: true,
+		},
+		"rejects spoofed-header xpub sharing tron key material": {
+			cfg: PrepaidConfig{
+				RPCURLs: twoRPCs,
+				BaseHD:  PrepaidBaseHDConfig{XPub: spoofXPubHeader(t, testBIP32XPub)},
+				Tron: PrepaidTronConfig{
+					XPub: testBIP32XPub,
+					RPCURLs: []TronRPCEndpoint{
+						{URL: "https://tron-a.example"},
+						{URL: "https://tron-b.example"},
+					},
+				},
+			},
+			ok:      false,
+			wantErr: "distinct",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := (Config{Prepaid: tc.cfg}).validatePrepaid()
+			if (err == nil) != tc.ok {
+				t.Fatalf("got err=%v, want ok=%v", err, tc.ok)
+			}
+			if tc.wantErr != "" && (err == nil || !strings.Contains(strings.ToLower(err.Error()), strings.ToLower(tc.wantErr))) {
+				t.Fatalf("err=%v, want substring %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+// spoofXPubHeader flips depth in a valid BIP-32 xpub while preserving chain_code and pubkey.
+func spoofXPubHeader(t *testing.T, xpub string) string {
+	t.Helper()
+	const alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+	num := big.NewInt(0)
+	base := big.NewInt(58)
+	for _, r := range xpub {
+		idx := strings.IndexRune(alphabet, r)
+		if idx < 0 {
+			t.Fatalf("invalid base58 rune %q", r)
+		}
+		num.Mul(num, base)
+		num.Add(num, big.NewInt(int64(idx)))
+	}
+	raw := num.Bytes()
+	if len(raw) != 82 {
+		t.Fatalf("decoded len = %d, want 82", len(raw))
+	}
+	payload := append([]byte(nil), raw[:78]...)
+	payload[4] ^= 0x01 // change depth byte only; bytes [13:78] stay identical
+	h1 := sha256.Sum256(payload)
+	h2 := sha256.Sum256(h1[:])
+	full := append(payload, h2[:4]...)
+	v := new(big.Int).SetBytes(full)
+	rem := new(big.Int)
+	var out []byte
+	for v.Sign() > 0 {
+		v.DivMod(v, base, rem)
+		out = append(out, alphabet[rem.Int64()])
+	}
+	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+		out[i], out[j] = out[j], out[i]
+	}
+	return string(out)
+}
+
+func TestPrepaidBaseHDYAMLAndEnvResolve(t *testing.T) {
+	t.Setenv("TEST_BASE_XPUB", testBIP32XPub)
+	raw := `
+prepaid:
+  rpc_urls:
+    - "https://base-a.example"
+    - "https://base-b.example"
+  base_hd:
+    xpub: "env:TEST_BASE_XPUB"
+`
+	var cfg Config
+	if err := yaml.Unmarshal([]byte(raw), &cfg); err != nil {
+		t.Fatalf("yaml.Unmarshal: %v", err)
+	}
+	if err := cfg.resolveEnv(); err != nil {
+		t.Fatalf("resolveEnv: %v", err)
+	}
+	if cfg.Prepaid.BaseHD.XPub != testBIP32XPub {
+		t.Fatalf("base_hd xpub not resolved")
+	}
+	if cfg.Prepaid.BaseHD.EffectiveMinConfirmations() != DefaultBaseHDMinConfirmations {
+		t.Fatalf("default min_confirmations = %d", cfg.Prepaid.BaseHD.EffectiveMinConfirmations())
+	}
+	if cfg.Prepaid.BaseHD.EffectiveMinDepositCredits() != DefaultBaseHDMinDepositCredits {
+		t.Fatalf("default min_deposit_credits = %d", cfg.Prepaid.BaseHD.EffectiveMinDepositCredits())
 	}
 	if err := cfg.validatePrepaid(); err != nil {
 		t.Fatalf("validatePrepaid: %v", err)

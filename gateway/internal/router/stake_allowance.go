@@ -168,6 +168,8 @@ func (s *Server) reserveAllowanceOnly(ctx context.Context, subject *usageSubject
 		if !subject.PrepaidAccount || !s.probePrepaidBalanceAndNote(ctx, subject.AccountID) {
 			return storage.QuotaDecision{}, nil, false
 		}
+	} else if !isPrepaidAccount(subject.AccountID) && (subject.PrepaidAccount || s.isPrepaidOnlyAccountBestEffort(subject.AccountID)) {
+		s.maybeSyncPrepaidWalletFreeTier(ctx, subject.AccountID)
 	}
 	req.AllowanceOnly = true
 	decision, err := s.store.ReserveQuota(ctx, req)

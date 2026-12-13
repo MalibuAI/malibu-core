@@ -2982,6 +2982,13 @@ func (c *Config) resolveEnv() error {
 			c.Payout.Security.EncryptedWalletPath = v
 		}
 	}
+	if strings.TrimSpace(c.Prepaid.BaseHD.XPub) != "" {
+		if v, err := resolveEnvValue("prepaid.base_hd.xpub", c.Prepaid.BaseHD.XPub); err != nil {
+			return err
+		} else {
+			c.Prepaid.BaseHD.XPub = strings.TrimSpace(v)
+		}
+	}
 	if strings.TrimSpace(c.Prepaid.Tron.XPub) != "" {
 		if v, err := resolveEnvValue("prepaid.tron.xpub", c.Prepaid.Tron.XPub); err != nil {
 			return err

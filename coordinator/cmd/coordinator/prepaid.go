@@ -31,6 +31,11 @@ func withPrepaid(ctx context.Context, base http.Handler, cfg *config.Config, sto
 		VerifyingContract:   cfg.Payout.Security.HotWalletAddress,
 		FacilitatorURL:      cfg.Prepaid.FacilitatorURL,
 		RPCURLs:             cfg.Prepaid.RPCURLs,
+		BaseHD: prepaid.BaseHDConfig{
+			XPub:              cfg.Prepaid.BaseHD.XPub,
+			MinConfirmations:  cfg.Prepaid.BaseHD.EffectiveMinConfirmations(),
+			MinDepositCredits: cfg.Prepaid.BaseHD.EffectiveMinDepositCredits(),
+		},
 		Tron: prepaid.TronConfig{
 			XPub:              cfg.Prepaid.Tron.XPub,
 			USDTContract:      cfg.Prepaid.Tron.EffectiveUSDTContract(),

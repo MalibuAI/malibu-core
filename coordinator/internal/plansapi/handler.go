@@ -160,7 +160,7 @@ func (h *Handler) handleSubscribe(w http.ResponseWriter, r *http.Request, accoun
 		case errors.Is(err, billing.ErrPlanInvalidTier), errors.Is(err, billing.ErrPlanInvalidInput):
 			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_plan_tier", err.Error())
 		case errors.Is(err, billing.ErrPlanInsufficientDeposit):
-			writeError(w, http.StatusPaymentRequired, "insufficient_balance", "insufficient_deposit", "Insufficient uncommitted USDC deposit to activate this plan")
+			writeError(w, http.StatusPaymentRequired, "insufficient_balance", "insufficient_deposit", "Insufficient available prepaid balance to activate this plan: top up via Stripe card, Base USDC, or Tron USDT at https://malibu.tech/console/balance/")
 		case errors.Is(err, billing.ErrPlanAlreadyActive):
 			writeError(w, http.StatusConflict, "invalid_request_error", "plan_already_active", "This plan tier is already active")
 		case errors.Is(err, billing.ErrPlanDowngradeNotAllowed):

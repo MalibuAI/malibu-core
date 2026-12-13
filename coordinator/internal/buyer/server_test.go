@@ -7219,6 +7219,9 @@ func TestChatCompletionsSplitsUnknownModelAndUnavailableProvider(t *testing.T) {
 	if !bytes.Contains(unknown.Body.Bytes(), []byte(`"code":"model_not_found"`)) {
 		t.Fatalf("unknown body = %s", unknown.Body.String())
 	}
+	if !bytes.Contains(unknown.Body.Bytes(), []byte("GET /v1/models")) {
+		t.Fatalf("expected 404 model_not_found hint to reference GET /v1/models, body = %s", unknown.Body.String())
+	}
 
 	// The only provider is busy, not absent: a capacity shed (#1906).
 	unavailable := postChat(t, server, []byte(`{"model":"model-a","messages":[{"role":"user","content":"hello"}]}`), withCapacityShed429(nil))

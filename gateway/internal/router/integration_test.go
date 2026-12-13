@@ -140,7 +140,7 @@ func TestQuotaExhaustionReturns429(t *testing.T) {
 		t.Fatalf("second status=%d body=%s", second.Code, second.Body.String())
 	}
 	assertErrorCode(t, second.Body.String(), "quota_exhausted")
-	assertPlansErrorMessage(t, second.Body.String(), "Daily free quota reached. Get DeepSeek V4.1 Flash at $0.014/$0.105 per 1M (95% off DeepSeek's $0.30/$1.20 official API) on Malibu Plans at https://malibu.tech/plans - deposit $9 or $19 in Base USDC and keep 100% as non-expiring credits with zero daily caps.")
+	assertPlansErrorMessage(t, second.Body.String(), "Daily free quota reached. Get DeepSeek V4.1 Flash from $0.014/$0.105 per 1M (95% off DeepSeek's $0.30/$1.20 official API) on Malibu Plans (Starter $9, Builder $19, Pro $49, Max $149) at https://malibu.tech/plans - top up via card, Base USDC, or Tron USDT and keep 100% as non-expiring credits with zero daily caps.")
 	if second.Header().Get("X-RateLimit-Reset") == "" {
 		t.Fatalf("X-RateLimit-Reset missing")
 	}

@@ -111,6 +111,9 @@ func TestPlansHandlerLifecycle(t *testing.T) {
 	if subRec.Code != http.StatusPaymentRequired {
 		t.Fatalf("expected 402 insufficient deposit, got %d body=%s", subRec.Code, subRec.Body.String())
 	}
+	if !bytes.Contains(subRec.Body.Bytes(), []byte("Stripe card")) {
+		t.Fatalf("expected 402 body to mention Stripe card top-up rail, got %s", subRec.Body.String())
+	}
 
 	// Deposit $19 and subscribe builder -> 200.
 	seedDeposit(t, store, "acct_plans_1", "nonce_1", 19_000_000, now)
@@ -303,5 +306,49 @@ func TestPlansHandlerIdempotencyConflict(t *testing.T) {
 	}
 	if !sum.Active || sum.Subscription == nil || sum.Subscription.Tier != "starter" || sum.Subscription.AutoRenew || sum.CommittedCredits != 9_000_000 {
 		t.Fatalf("unexpected summary after idempotency conflicts: %+v", sum)
+	}
+}
+
+func TestPlansHandlerStripeDepositActivatesStarterPlan(t *testing.T) {
+	store := openTestBillingStore(t)
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	h := NewHandler(Deps{
+		GatewayServiceToken: "gw-secret-token",
+		Store:               store,
+		Logger:              zerolog.Nop(),
+		Now:                 func() time.Time { return now },
+	})
+
+	if _, err := store.BindStripeCustomer(context.Background(), "acct_stripe_plan", "cus_test_starter", now); err != nil {
+		t.Fatalf("bind stripe customer: %v", err)
+	}
+	res, err := store.CreditStripeDeposit(context.Background(), billing.StripeDepositInput{
+		EventID:           "evt_starter_9",
+		EventType:         "checkout.session.completed",
+		PaymentIntentID:   "pi_starter_9",
+		AccountID:         "acct_stripe_plan",
+		StripeCustomerID:  "cus_test_starter",
+		CheckoutSessionID: "cs_starter_9",
+		Source:            "checkout",
+		AmountCredits:     9_000_000,
+	}, now)
+	if err != nil || res.NetPaidCredits != 9_000_000 {
+		t.Fatalf("credit stripe deposit: res=%+v err=%v", res, err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, PlansPrefix+"subscribe", bytes.NewBufferString(`{"tier":"starter"}`))
+	req.Header.Set("Authorization", "Bearer gw-secret-token")
+	req.Header.Set(AccountIDHeader, "acct_stripe_plan")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 subscribing starter plan from $9 Stripe deposit, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	var sum billing.PlanAccountSummary
+	if err := json.Unmarshal(rec.Body.Bytes(), &sum); err != nil {
+		t.Fatalf("unmarshal summary: %v", err)
+	}
+	if !sum.Active || sum.Subscription == nil || sum.Subscription.Tier != "starter" || sum.CommittedCredits != 9_000_000 {
+		t.Fatalf("unexpected summary after Stripe plan activation: %+v", sum)
 	}
 }

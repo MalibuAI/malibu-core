@@ -1,6 +1,6 @@
 # SPEC-052 - Prepaid Wallet Balance
 
-**Version:** 0.7.1
+**Version:** 0.8.0
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/Augustas11/macprovider/issues/2644
@@ -9,7 +9,7 @@ Issue: https://github.com/Augustas11/macprovider/issues/2644
 {
   "spec_id": "SPEC-052",
   "title": "Prepaid Wallet Balance",
-  "version": "0.7.1",
+  "version": "0.8.0",
   "path": "specs/SPEC-052-prepaid-wallet-balance.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -325,18 +325,25 @@ secrets are stored in the billing database, which is handled as secret.
 When `prepaid.stripe` is configured on the coordinator (disabled cleanly by
 default when `secret_key` is omitted), `GET /v1/balance` includes `"stripe_card"`
 in `deposit_rails` and a `stripe_card` descriptor (`enabled`, `currency`,
-`min_topup_usd`, `max_topup_usd`, `auto_recharge_supported: true`).
+`min_topup_usd`, `max_topup_usd`, `preset_amounts_usd`, `auto_recharge_supported: true`).
 
 - **One-time card top-up (`POST /v1/balance/stripe/checkout`):**
   - Requires a non-ephemeral API key that is not key-budget locked (`403
     key_budget_locked`). Fails closed with `503 stripe_unavailable` when
     disabled and `403 stripe_account_frozen` while a dispute is open.
   - Accepts `{"amount_usd": number, "save_payment_method": bool}` in whole
-    cents within `[min_topup_credits, max_topup_credits]` (defaults `$10.00` to
-    `$500.00`, 100% credit-net: `$1.00` = `1,000,000` credits).
+    cents within `[min_topup_credits, max_topup_credits]` (defaults `$9.00` to
+    `$500.00`, aligned with the `$9` Starter Plan; `preset_amounts_usd`
+    advertises Malibu Plans presets `$9/$19/$49/$149` filtered to configured
+    bounds; 100% credit-net: `$1.00` = `1,000,000` credits).
   - Lazily binds one Stripe Customer per account in `prepaid_stripe_customers`
     and creates a Checkout Session (`mode=payment`, `currency=usd`, optional
-    `setup_future_usage=off_session` when `save_payment_method=true`).
+    `setup_future_usage=off_session` when `save_payment_method=true`). When
+    `success_url` / `cancel_url` are omitted from config, fallback redirect URLs
+    target `/console/balance/?stripe=success|cancel` on the web console origin
+    (allowlisted to `malibu.tech` / `*.malibu.tech` and dev loopback, mapping
+    `api.<domain>` from `X-MacProvider-Prepaid-Resource-URL` to `<domain>`,
+    defaulting to `https://malibu.tech`).
 - **Signed webhooks (`POST /v1/webhooks/stripe`):**
   - Public gateway route, per-IP rate limited, 64 KiB body cap, requiring
     `Stripe-Signature` and proxying exact raw bytes to coordinator
@@ -391,6 +398,7 @@ one wallet top-up followed by one paid request through the Malibu gateway.
 
 ## 5. Changelog
 
+- 0.8.0 - Align SPEC-052-R008 Stripe default minimum top-up to `$9.00` (matching the `$9` Starter Plan), expose bounded Malibu Plans `preset_amounts_usd` (`$9/$19/$49/$149`) on `GET /v1/balance`, and fix fallback Checkout redirect URLs to `/console/balance/?stripe=success|cancel` on allowlisted `malibu.tech` origins.
 - 0.7.1 - Track monotonic unspent crypto headroom (`prepaid_crypto_headroom`) across crypto deposit credits and fleet/routed/media USDC charges for symmetric SPEC-052-R008 affiliate/seller eligibility (`debitCryptoHeadroomTx` / `creditCryptoHeadroomTx`).
 - 0.7.0 - Extend SPEC-052-R006 with per-key `allowed_models` allowlists (`403 model_not_allowed_for_key`), rolling UTC `budget_interval` (`none`|`daily`|`weekly`|`monthly`) atomic rollover, SSRF-safe HMAC-signed `spend_alert_webhook_url` + `spend_alert_thresholds_pct` with once-per-period deduplication, and extended `current_key_locked` enforcement across all new fields.
 - 0.6.0 - Add SPEC-052-R008 opt-in Stripe card top-up (`POST /v1/balance/stripe/checkout`), signed webhooks (`POST /v1/webhooks/stripe`), conservation-safe refund/dispute freeze + clawback offset, v1 affiliate exclusion, and auto-recharge (`GET`/`PATCH /v1/balance/auto-recharge`).

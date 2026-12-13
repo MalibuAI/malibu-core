@@ -3233,6 +3233,7 @@ func isInternalMacProviderHeader(key string) bool {
 	// and is never a source of usage or account metadata.
 	return lower == "x-macprovider-internal-conv" ||
 		strings.HasPrefix(lower, "x-macprovider-internal-") ||
+		strings.HasPrefix(lower, "x-macprovider-prepaid-") ||
 		lower == "x-macprovider-privacy-posture-verified-at" ||
 		lower == "x-macprovider-affiliate-account-id" ||
 		lower == "x-macprovider-github-user-id"
@@ -3255,7 +3256,7 @@ const quotaRefusedErrorType = "insufficient_quota"
 
 // malibuPlansOffer carries the verified DeepSeek Official API market price
 // anchor and strictly uses "Malibu Plans" across quota/balance conversion copy.
-const malibuPlansOffer = "Get DeepSeek V4.1 Flash at $0.014/$0.105 per 1M (95% off DeepSeek's $0.30/$1.20 official API) on Malibu Plans at https://malibu.tech/plans - deposit $9 or $19 in Base USDC and keep 100% as non-expiring credits"
+const malibuPlansOffer = "Get DeepSeek V4.1 Flash from $0.014/$0.105 per 1M (95% off DeepSeek's $0.30/$1.20 official API) on Malibu Plans (Starter $9, Builder $19, Pro $49, Max $149) at https://malibu.tech/plans - top up via card, Base USDC, or Tron USDT and keep 100% as non-expiring credits"
 
 func writeQuotaExhausted(w http.ResponseWriter, decision storage.QuotaDecision) {
 	setRateLimitHeaders(w, decision.LimitTokens, decision.RemainingTokens, decision.ResetUnix)

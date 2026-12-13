@@ -67,9 +67,9 @@ func newTestStripeService(t *testing.T, stripeAPIURL string) (*Service, *billing
 			SecretKey:                        "sk_test_123456",
 			WebhookSecret:                    "whsec_test_secret_123",
 			APIBaseURL:                       stripeAPIURL,
-			SuccessURL:                       "https://malibu.ai/console?stripe=success",
-			CancelURL:                        "https://malibu.ai/console?stripe=cancel",
-			MinTopUpCredits:                  10_000_000,
+			SuccessURL:                       "https://malibu.tech/console/balance/?stripe=success",
+			CancelURL:                        "https://malibu.tech/console/balance/?stripe=cancel",
+			MinTopUpCredits:                  9_000_000,
 			MaxTopUpCredits:                  500_000_000,
 			AutoRechargeMaxMonthlyCapCredits: 10_000_000_000,
 			WebhookTolerance:                 300 * time.Second,
@@ -114,7 +114,7 @@ func TestStripeCheckoutWebhookAndAutoRechargeFlow(t *testing.T) {
 
 	svc, store, now := newTestStripeService(t, mockStripe.URL)
 
-	// 1. Balance advertises stripe_card rail.
+	// 1. Balance advertises stripe_card rail with $9 min and Malibu Plans presets.
 	req := httptest.NewRequest(http.MethodGet, Prefix+"balance", nil)
 	req.Header.Set("Authorization", "Bearer gw-secret")
 	req.Header.Set(AccountIDHeader, "acct_1")
@@ -125,18 +125,41 @@ func TestStripeCheckoutWebhookAndAutoRechargeFlow(t *testing.T) {
 	}
 	var balResp map[string]any
 	_ = json.Unmarshal(rec.Body.Bytes(), &balResp)
-	if balResp["stripe_card"] == nil {
+	stripeDesc, _ := balResp["stripe_card"].(map[string]any)
+	if stripeDesc == nil {
 		t.Fatalf("expected stripe_card descriptor in balance response")
 	}
+	if stripeDesc["min_topup_usd"] != "9.000000" {
+		t.Fatalf("stripe_card.min_topup_usd = %v, want 9.000000", stripeDesc["min_topup_usd"])
+	}
+	presetsRaw, _ := stripeDesc["preset_amounts_usd"].([]any)
+	wantPresets := []string{"9.000000", "19.000000", "49.000000", "149.000000"}
+	if len(presetsRaw) != len(wantPresets) {
+		t.Fatalf("preset_amounts_usd = %v, want %v", presetsRaw, wantPresets)
+	}
+	for i, w := range wantPresets {
+		if presetsRaw[i] != w {
+			t.Fatalf("preset_amounts_usd[%d] = %v, want %s", i, presetsRaw[i], w)
+		}
+	}
 
-	// 2. Below $10 minimum rejected with 400.
-	req = httptest.NewRequest(http.MethodPost, Prefix+"stripe/checkout", bytes.NewBufferString(`{"amount_usd":5}`))
+	// 2. Below $9 minimum rejected with 400; $9 Starter Plan top-up accepted with 201.
+	req = httptest.NewRequest(http.MethodPost, Prefix+"stripe/checkout", bytes.NewBufferString(`{"amount_usd":8.99}`))
 	req.Header.Set("Authorization", "Bearer gw-secret")
 	req.Header.Set(AccountIDHeader, "acct_1")
 	rec = httptest.NewRecorder()
 	svc.ServeHTTP(rec, req)
 	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400 for $5 below $10 min, got %d", rec.Code)
+		t.Fatalf("expected 400 for $8.99 below $9 min, got %d", rec.Code)
+	}
+
+	req = httptest.NewRequest(http.MethodPost, Prefix+"stripe/checkout", bytes.NewBufferString(`{"amount_usd":9}`))
+	req.Header.Set("Authorization", "Bearer gw-secret")
+	req.Header.Set(AccountIDHeader, "acct_1")
+	rec = httptest.NewRecorder()
+	svc.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 for $9 Starter Plan top-up, got %d: %s", rec.Code, rec.Body.String())
 	}
 
 	// 3. Valid $25 checkout with save_payment_method=true returns 201.
@@ -225,5 +248,180 @@ func TestStripeCheckoutWebhookAndAutoRechargeFlow(t *testing.T) {
 	svc.reconcileAutoRecharges(context.Background(), store)
 	if piCalls.Load() != beforeCalls {
 		t.Fatalf("declined card looped: piCalls went from %d to %d", beforeCalls, piCalls.Load())
+	}
+}
+
+func TestStripeDeriveCheckoutRedirectURLsAndPresetBounds(t *testing.T) {
+	store := openTestBillingStore(t)
+
+	// 1. Default service (no explicit SuccessURL/CancelURL, zero MinTopUpCredits -> $9 floor).
+	svc := New(Config{
+		GatewayServiceToken: "gw-secret",
+		Stripe: StripeConfig{
+			SecretKey:     "sk_test_123456",
+			WebhookSecret: "whsec_test_secret_123",
+		},
+		Logger: zerolog.Nop(),
+	}, store)
+
+	if svc.stripeMinTopUpCredits != 9_000_000 {
+		t.Fatalf("default stripeMinTopUpCredits = %d, want 9000000", svc.stripeMinTopUpCredits)
+	}
+
+	cases := []struct {
+		name        string
+		resourceURL string
+		wantSuccess string
+		wantCancel  string
+	}{
+		{
+			name:        "empty_header_defaults_to_malibu_tech_balance",
+			resourceURL: "",
+			wantSuccess: "https://malibu.tech/console/balance/?stripe=success",
+			wantCancel:  "https://malibu.tech/console/balance/?stripe=cancel",
+		},
+		{
+			name:        "api_origin_maps_to_web_console_origin",
+			resourceURL: "https://api.malibu.tech/v1/balance/stripe/checkout",
+			wantSuccess: "https://malibu.tech/console/balance/?stripe=success",
+			wantCancel:  "https://malibu.tech/console/balance/?stripe=cancel",
+		},
+		{
+			name:        "staging_api_origin_maps_to_staging_web_console",
+			resourceURL: "https://api.staging.malibu.tech/v1/balance/stripe/checkout",
+			wantSuccess: "https://staging.malibu.tech/console/balance/?stripe=success",
+			wantCancel:  "https://staging.malibu.tech/console/balance/?stripe=cancel",
+		},
+		{
+			name:        "web_origin_preserved",
+			resourceURL: "https://malibu.tech/v1/balance/stripe/checkout",
+			wantSuccess: "https://malibu.tech/console/balance/?stripe=success",
+			wantCancel:  "https://malibu.tech/console/balance/?stripe=cancel",
+		},
+		{
+			name:        "non_https_non_loopback_falls_back_safely",
+			resourceURL: "http://evil.example/v1/balance/stripe/checkout",
+			wantSuccess: "https://malibu.tech/console/balance/?stripe=success",
+			wantCancel:  "https://malibu.tech/console/balance/?stripe=cancel",
+		},
+		{
+			name:        "userinfo_url_falls_back_safely",
+			resourceURL: "https://user:pass@evil.example/v1/balance/stripe/checkout",
+			wantSuccess: "https://malibu.tech/console/balance/?stripe=success",
+			wantCancel:  "https://malibu.tech/console/balance/?stripe=cancel",
+		},
+		{
+			name:        "arbitrary_https_domain_rejected_to_prevent_open_redirect",
+			resourceURL: "https://evil.example/v1/balance/stripe/checkout",
+			wantSuccess: "https://malibu.tech/console/balance/?stripe=success",
+			wantCancel:  "https://malibu.tech/console/balance/?stripe=cancel",
+		},
+		{
+			name:        "arbitrary_api_subdomain_rejected",
+			resourceURL: "https://api.evil.example/v1/balance/stripe/checkout",
+			wantSuccess: "https://malibu.tech/console/balance/?stripe=success",
+			wantCancel:  "https://malibu.tech/console/balance/?stripe=cancel",
+		},
+		{
+			name:        "empty_hostname_with_port_falls_back_safely",
+			resourceURL: "https://:8080/v1/balance/stripe/checkout",
+			wantSuccess: "https://malibu.tech/console/balance/?stripe=success",
+			wantCancel:  "https://malibu.tech/console/balance/?stripe=cancel",
+		},
+		{
+			name:        "degenerate_api_dot_falls_back_safely",
+			resourceURL: "https://api../v1/balance/stripe/checkout",
+			wantSuccess: "https://malibu.tech/console/balance/?stripe=success",
+			wantCancel:  "https://malibu.tech/console/balance/?stripe=cancel",
+		},
+		{
+			name:        "trailing_empty_port_colon_falls_back_safely",
+			resourceURL: "https://api.malibu.tech:/v1/balance/stripe/checkout",
+			wantSuccess: "https://malibu.tech/console/balance/?stripe=success",
+			wantCancel:  "https://malibu.tech/console/balance/?stripe=cancel",
+		},
+		{
+			name:        "ipv6_zone_id_falls_back_safely",
+			resourceURL: "https://[fe80::1%25eth0]/v1/balance/stripe/checkout",
+			wantSuccess: "https://malibu.tech/console/balance/?stripe=success",
+			wantCancel:  "https://malibu.tech/console/balance/?stripe=cancel",
+		},
+		{
+			name:        "loopback_http_allowed_for_dev",
+			resourceURL: "http://127.0.0.1:8080/v1/balance/stripe/checkout",
+			wantSuccess: "http://127.0.0.1:8080/console/balance/?stripe=success",
+			wantCancel:  "http://127.0.0.1:8080/console/balance/?stripe=cancel",
+		},
+		{
+			name:        "loopback_ipv6_allowed_for_dev",
+			resourceURL: "http://[::1]:8080/v1/balance/stripe/checkout",
+			wantSuccess: "http://[::1]:8080/console/balance/?stripe=success",
+			wantCancel:  "http://[::1]:8080/console/balance/?stripe=cancel",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, Prefix+"stripe/checkout", nil)
+			if tc.resourceURL != "" {
+				req.Header.Set(ResourceURLHeader, tc.resourceURL)
+			}
+			gotSuccess, gotCancel := svc.deriveCheckoutRedirectURLs(req)
+			if gotSuccess != tc.wantSuccess || gotCancel != tc.wantCancel {
+				t.Fatalf("got (%q, %q), want (%q, %q)", gotSuccess, gotCancel, tc.wantSuccess, tc.wantCancel)
+			}
+		})
+	}
+
+	// 2. Explicit configured SuccessURL/CancelURL override header derivation.
+	explicitSvc := New(Config{
+		GatewayServiceToken: "gw-secret",
+		Stripe: StripeConfig{
+			SecretKey:       "sk_test_123456",
+			WebhookSecret:   "whsec_test_secret_123",
+			SuccessURL:      "https://malibu.tech/custom/ok",
+			CancelURL:       "https://malibu.tech/custom/cancel",
+			MinTopUpCredits: 15_000_000,
+			MaxTopUpCredits: 60_000_000,
+		},
+		Logger: zerolog.Nop(),
+	}, store)
+	req := httptest.NewRequest(http.MethodPost, Prefix+"stripe/checkout", nil)
+	req.Header.Set(ResourceURLHeader, "https://api.malibu.tech/v1/balance/stripe/checkout")
+	if sURL, cURL := explicitSvc.deriveCheckoutRedirectURLs(req); sURL != "https://malibu.tech/custom/ok" || cURL != "https://malibu.tech/custom/cancel" {
+		t.Fatalf("explicit override got (%q, %q)", sURL, cURL)
+	}
+	// Presets must filter strictly to [min, max] ($15..$60 -> $19, $49).
+	gotPresets := explicitSvc.stripePresetAmountsUSD()
+	if len(gotPresets) != 2 || gotPresets[0] != "19.000000" || gotPresets[1] != "49.000000" {
+		t.Fatalf("filtered presets = %v, want [19.000000 49.000000]", gotPresets)
+	}
+	// When bounds exclude every plan price, preset_amounts_usd must serialize as [] (never null).
+	emptySvc := New(Config{
+		GatewayServiceToken: "gw-secret",
+		Stripe: StripeConfig{
+			SecretKey:       "sk_test_123456",
+			WebhookSecret:   "whsec_test_secret_123",
+			MinTopUpCredits: 200_000_000,
+			MaxTopUpCredits: 500_000_000,
+		},
+		Logger: zerolog.Nop(),
+	}, store)
+	emptyPresets := emptySvc.stripePresetAmountsUSD()
+	rawPresets, err := json.Marshal(emptyPresets)
+	if err != nil || string(rawPresets) != "[]" {
+		t.Fatalf("empty preset_amounts_usd json = %s (err=%v), want []", rawPresets, err)
+	}
+}
+
+func TestDefaultStripePresetCreditsMatchPlanCatalog(t *testing.T) {
+	catalog := billing.PlanCatalog()
+	if len(defaultStripePresetCredits) != len(catalog) {
+		t.Fatalf("len(defaultStripePresetCredits) = %d, len(PlanCatalog) = %d", len(defaultStripePresetCredits), len(catalog))
+	}
+	for i, plan := range catalog {
+		if defaultStripePresetCredits[i] != plan.PriceCredits {
+			t.Fatalf("defaultStripePresetCredits[%d] = %d, want %d (%s)", i, defaultStripePresetCredits[i], plan.PriceCredits, plan.Tier)
+		}
 	}
 }

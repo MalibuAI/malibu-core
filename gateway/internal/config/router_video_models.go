@@ -158,6 +158,11 @@ func ValidateRouterBackendVideoModels(rb RouterBackendConfig) error {
 			if k == "" {
 				return fmt.Errorf("%s.aliases must not be empty", field)
 			}
+			// Requests have one leading "malibu/" stripped before matching, so
+			// such a key could be listed in GET /v1/models but never matched.
+			if strings.HasPrefix(k, "malibu/") || k == "default" {
+				return fmt.Errorf("%s: model id or alias %q is reserved", field, k)
+			}
 			if seen[k] {
 				return fmt.Errorf("%s: model id or alias %q is used twice", field, k)
 			}

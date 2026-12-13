@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -275,6 +276,175 @@ func TestStripeDepositsExcludedFromCryptoAffiliateCommissions(t *testing.T) {
 	}
 }
 
+func TestPriorCryptoSpendExhaustionBlocksStripeFleetAffiliate(t *testing.T) {
+	probeReqStore, probeStore := newRequestAndBillingStores(t)
+	unit := writeAllowanceAttempt(t, probeReqStore, probeStore, "acct_probe_f", "req_probe_f", "coord_probe_f", 0, "provider-a")
+	if unit <= 0 {
+		t.Fatalf("expected positive unit gross credits, got %d", unit)
+	}
+
+	reqStore, store := newRequestAndBillingStores(t)
+	cfg := config.DefaultAffiliateConfig()
+	cfg.Enabled = true
+	store.SetAffiliateConfig(cfg)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+
+	dash, err := store.GetAffiliateDashboard(ctx, "acct_ref2", 1002, 10, now)
+	if err != nil {
+		t.Fatalf("GetAffiliateDashboard: %v", err)
+	}
+	if _, _, err := store.AttributeReferral(ctx, "acct_buyer2", 2003, dash.Code, time.Time{}, "signup", now); err != nil {
+		t.Fatalf("AttributeReferral: %v", err)
+	}
+
+	// Deposit 10*unit crypto USDC (referral grants 10% = 1*unit promo -> 11*unit total)
+	// and consume 100% of both promo and crypto via one real fleet hold + settlement.
+	if _, err := store.BeginPrepaidPayment(ctx, PrepaidPayment{
+		Payer: "0xcryptobuyer2", Nonce: "0xnonce-crypto2", AccountID: "acct_buyer2",
+		PayTo: "0xpayto", AmountCredits: 10 * unit, FromBlock: 1, ValidBefore: now.Add(time.Hour).Unix(),
+	}, now); err != nil {
+		t.Fatalf("BeginPrepaidPayment: %v", err)
+	}
+	if err := store.CreditPrepaidPayment(ctx, "0xcryptobuyer2", "0xnonce-crypto2", "0xhashcrypto2", now); err != nil {
+		t.Fatalf("CreditPrepaidPayment: %v", err)
+	}
+	dec1, err := store.AdmitPrepaid(ctx, "acct_buyer2", "req_fleet_1", "model-a", 11*unit, true, now)
+	if err != nil || !dec1.Held {
+		t.Fatalf("AdmitPrepaid #1: dec=%+v err=%v", dec1, err)
+	}
+	if err := store.ClosePrepaidHold(ctx, "acct_buyer2", "req_fleet_1", now.Add(time.Second)); err != nil {
+		t.Fatalf("ClosePrepaidHold #1: %v", err)
+	}
+	for i := range 11 {
+		writeAllowanceAttempt(t, reqStore, store, "acct_buyer2", "req_fleet_1", fmt.Sprintf("coord_fleet_1_%d", i), 0, "provider-a")
+	}
+	if _, err := store.ChargePrepaidHolds(ctx, now.Add(2*time.Minute), time.Hour); err != nil {
+		t.Fatalf("ChargePrepaidHolds #1: %v", err)
+	}
+	balAfterCrypto, err := store.PrepaidBalanceFor(ctx, "acct_buyer2")
+	if err != nil {
+		t.Fatalf("PrepaidBalanceFor: %v", err)
+	}
+	if balAfterCrypto.USDCAvailable() != 0 || balAfterCrypto.PromoAvailable() != 0 {
+		t.Fatalf("expected crypto + promo completely exhausted before Stripe deposit, got %+v", balAfterCrypto)
+	}
+
+	// Now deposit 5*unit via reversible Stripe card and settle a second real fleet request req_fleet_2.
+	if _, err := store.BindStripeCustomer(ctx, "acct_buyer2", "cus_buyer2", now); err != nil {
+		t.Fatalf("BindStripeCustomer: %v", err)
+	}
+	if _, err := store.CreditStripeDeposit(ctx, StripeDepositInput{
+		EventID:          "evt_aff_2",
+		EventType:        "payment_intent.succeeded",
+		PaymentIntentID:  "pi_aff_2",
+		AccountID:        "acct_buyer2",
+		StripeCustomerID: "cus_buyer2",
+		AmountCredits:    5 * unit,
+	}, now); err != nil {
+		t.Fatalf("CreditStripeDeposit: %v", err)
+	}
+	dec2, err := store.AdmitPrepaid(ctx, "acct_buyer2", "req_fleet_2", "model-a", unit, true, now.Add(3*time.Minute))
+	if err != nil || !dec2.Held {
+		t.Fatalf("AdmitPrepaid #2: dec=%+v err=%v", dec2, err)
+	}
+	if err := store.ClosePrepaidHold(ctx, "acct_buyer2", "req_fleet_2", now.Add(3*time.Minute+time.Second)); err != nil {
+		t.Fatalf("ClosePrepaidHold #2: %v", err)
+	}
+	writeAllowanceAttempt(t, reqStore, store, "acct_buyer2", "req_fleet_2", "coord_fleet_2", 0, "provider-a")
+	if _, err := store.ChargePrepaidHolds(ctx, now.Add(5*time.Minute), time.Hour); err != nil {
+		t.Fatalf("ChargePrepaidHolds #2: %v", err)
+	}
+
+	// req_fleet_1 (crypto) accrued 1 row; req_fleet_2 (Stripe after crypto exhausted) MUST accrue 0 rows.
+	var totalRows, stripeReqRows int
+	if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM affiliate_ledger WHERE referred_account_id = 'acct_buyer2'`).Scan(&totalRows); err != nil {
+		t.Fatalf("count affiliate_ledger: %v", err)
+	}
+	if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM affiliate_ledger WHERE referred_account_id = 'acct_buyer2' AND source_ref_id = 'fleet:acct_buyer2:req_fleet_2'`).Scan(&stripeReqRows); err != nil {
+		t.Fatalf("count req_fleet_2 affiliate_ledger: %v", err)
+	}
+	if totalRows != 1 || stripeReqRows != 0 {
+		balDbg, _ := store.PrepaidBalanceFor(ctx, "acct_buyer2")
+		t.Fatalf("unit=%d bal=%+v expected exactly 1 affiliate row (from req_fleet_1 crypto) and 0 for Stripe req_fleet_2, got total=%d stripeReq=%d", unit, balDbg, totalRows, stripeReqRows)
+	}
+}
+
+func TestNonReferredFleetSpendExhaustsStripeSellerHeadroom(t *testing.T) {
+	probeReqStore, probeStore := newRequestAndBillingStores(t)
+	unit := writeAllowanceAttempt(t, probeReqStore, probeStore, "acct_probe_nr", "req_probe_nr", "coord_probe_nr", 0, "provider-a")
+	if unit <= 0 {
+		t.Fatalf("expected positive unit gross credits, got %d", unit)
+	}
+
+	reqStore, store := newRequestAndBillingStores(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+
+	// Non-referred buyer deposits crypto USDC and spends 100% of it on fleet.
+	if _, err := store.BeginPrepaidPayment(ctx, PrepaidPayment{
+		Payer: "0xnonref_fleet", Nonce: "0xnonce-nr-fleet", AccountID: "acct_nr_fleet",
+		PayTo: "0xpayto", AmountCredits: unit, FromBlock: 1, ValidBefore: now.Add(time.Hour).Unix(),
+	}, now); err != nil {
+		t.Fatalf("BeginPrepaidPayment: %v", err)
+	}
+	if err := store.CreditPrepaidPayment(ctx, "0xnonref_fleet", "0xnonce-nr-fleet", "0xhashnrfleet", now); err != nil {
+		t.Fatalf("CreditPrepaidPayment: %v", err)
+	}
+	dec1, err := store.AdmitPrepaid(ctx, "acct_nr_fleet", "req_nr_fleet_1", "model-a", unit, true, now)
+	if err != nil || !dec1.Held {
+		t.Fatalf("AdmitPrepaid: dec=%+v err=%v", dec1, err)
+	}
+	if err := store.ClosePrepaidHold(ctx, "acct_nr_fleet", "req_nr_fleet_1", now.Add(time.Second)); err != nil {
+		t.Fatalf("ClosePrepaidHold: %v", err)
+	}
+	writeAllowanceAttempt(t, reqStore, store, "acct_nr_fleet", "req_nr_fleet_1", "coord_nr_fleet_1", 0, "provider-a")
+	if _, err := store.ChargePrepaidHolds(ctx, now.Add(2*time.Minute), time.Hour); err != nil {
+		t.Fatalf("ChargePrepaidHolds: %v", err)
+	}
+
+	// Buyer then deposits Stripe and routes to a supplier offer: crypto headroom is 0 -> SellerEarnedCredits == 0.
+	if _, err := store.BindStripeCustomer(ctx, "acct_nr_fleet", "cus_nr_fleet", now); err != nil {
+		t.Fatalf("BindStripeCustomer: %v", err)
+	}
+	if _, err := store.CreditStripeDeposit(ctx, StripeDepositInput{
+		EventID: "evt_nr_fleet", EventType: "payment_intent.succeeded", PaymentIntentID: "pi_nr_fleet",
+		AccountID: "acct_nr_fleet", StripeCustomerID: "cus_nr_fleet", AmountCredits: 50_000,
+	}, now); err != nil {
+		t.Fatalf("CreditStripeDeposit: %v", err)
+	}
+	hold, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+		AccountID: "acct_nr_fleet", RequestID: "req_nr_routed_2", Model: "qwen/qwen-4-35b-a3b-uncensored",
+		NormalizedModel: "qwen-4-35b-a3b-uncensored", Funding: RoutedFundingPrepaid,
+		MaxPromptTokens: 1000, MaxOutputTokens: 1000, PromptRatePerMtok: 1_000, CompletionRateMtok: 2_000,
+		GlobalMultiplierPPM: 1_000_000, Now: now.Add(3 * time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("AdmitRoutedHold: %v", err)
+	}
+	if !hold.StripeFunded {
+		t.Fatalf("expected StripeFunded=true after crypto exhausted on fleet, got %+v", hold)
+	}
+	cls, err := store.CloseRoutedHold(ctx, RoutedCloseInput{
+		HoldID: hold.HoldID, PromptTokens: 1000, CompletionTokens: 1000, SettleReason: "completed",
+		SupplierOfferID: "off_nr_fleet", SellerAccountID: "acct-seller-nr-fleet",
+		SellerPayoutAddress: "0x2222222222222222222222222222222222222222", SellerEarnedCredits: 2_500, Now: now.Add(4 * time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("CloseRoutedHold: %v", err)
+	}
+	if cls.SellerEarnedCredits != 0 {
+		t.Fatalf("expected 0 SellerEarnedCredits on Stripe spend after non-referred fleet exhausted crypto, got %d", cls.SellerEarnedCredits)
+	}
+	// Verify routed_charge_suppliers is append-only (no silent UPDATE/DELETE of settled attribution).
+	if _, err := store.db.ExecContext(ctx, `UPDATE routed_charge_suppliers SET seller_earned_credits = 999 WHERE supplier_offer_id = 'off_nr_fleet'`); err == nil {
+		t.Fatalf("expected UPDATE on routed_charge_suppliers to abort via append-only trigger")
+	}
+	if _, err := store.db.ExecContext(ctx, `DELETE FROM routed_charge_suppliers WHERE supplier_offer_id = 'off_nr_fleet'`); err == nil {
+		t.Fatalf("expected DELETE on routed_charge_suppliers to abort via append-only trigger")
+	}
+}
+
 func TestAutoRechargeSingleFlightMonthlyCapAndCircuitBreaker(t *testing.T) {
 	store := newTestStripeBillingStore(t)
 	ctx := context.Background()
@@ -387,5 +557,56 @@ func TestAutoRechargeSingleFlightMonthlyCapAndCircuitBreaker(t *testing.T) {
 	due5, err := store.ClaimDueAutoRecharges(ctx, nextMonth.Add(24*time.Hour), 10, 2*time.Minute)
 	if err != nil || len(due5) != 0 {
 		t.Fatalf("expected 0 due while circuit open, got %+v err=%v", due5, err)
+	}
+}
+
+func TestDirectAndTronDepositsPreserveCryptoHeadroom(t *testing.T) {
+	store := newTestStripeBillingStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+
+	// 1. Direct Base USDC deposit: writes 'credited' row to prepaid_payments before crediting headroom.
+	intent, err := store.CreateDepositIntent(ctx, "acct_direct_ch", "0x9999999999999999999999999999999999999999", "wallet", "0x1212121212121212121212121212121212121212", 5_000, 100, now)
+	if err != nil {
+		t.Fatalf("CreateDepositIntent: %v", err)
+	}
+	if _, err := store.CreditDirectDeposit(ctx, "acct_direct_ch", intent.ID, "0x1212121212121212121212121212121212121212", "0x9999999999999999999999999999999999999999", "0xdirecttx1", 5_000, 101, now); err != nil {
+		t.Fatalf("CreditDirectDeposit: %v", err)
+	}
+
+	// 2. Tron TRC-20 deposit: also writes 'credited' row to prepaid_payments before crediting headroom.
+	addr, err := store.GetOrCreateTronDepositAddress(ctx, "acct_tron_ch", func(idx uint32) (string, string, error) {
+		return "TUEZSdKsoDHQMeZwihtdoBiN46zxhGWYdH", "41c8398e3900b695932631b319c30a0a629880f27c", nil
+	}, now)
+	if err != nil {
+		t.Fatalf("GetOrCreateTronDepositAddress: %v", err)
+	}
+	if _, err := store.CreditTronDeposit(ctx, "acct_tron_ch", "TSender111111111111111111111111111", addr.TronAddress, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 5_000, 68_000_200, now); err != nil {
+		t.Fatalf("CreditTronDeposit: %v", err)
+	}
+
+	// Verify both rails yield non-zero persisted headroom and non-zero CloseRoutedHold seller payout.
+	for i, acct := range []string{"acct_direct_ch", "acct_tron_ch"} {
+		var rem int64
+		if err := store.db.QueryRowContext(ctx, `SELECT remaining_credits FROM prepaid_crypto_headroom WHERE account_id = ?`, acct).Scan(&rem); err != nil || rem != 5_000 {
+			t.Fatalf("%s: expected remaining_credits=5000, got %d err=%v", acct, rem, err)
+		}
+		hold, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+			AccountID: acct, RequestID: fmt.Sprintf("req-rail-%d", i), Model: "qwen-4-35b-a3b-uncensored",
+			NormalizedModel: "qwen-4-35b-a3b-uncensored", Funding: RoutedFundingPrepaid,
+			MaxPromptTokens: 1000, MaxOutputTokens: 1000,
+			PromptRatePerMtok: 1_000_000, CompletionRateMtok: 2_000_000, GlobalMultiplierPPM: 1_000_000, Now: now.Add(time.Minute),
+		})
+		if err != nil {
+			t.Fatalf("%s AdmitRoutedHold: %v", acct, err)
+		}
+		cls, err := store.CloseRoutedHold(ctx, RoutedCloseInput{
+			HoldID: hold.HoldID, PromptTokens: 1000, CompletionTokens: 1000, SettleReason: "completed",
+			SupplierOfferID: fmt.Sprintf("off_rail_%d", i), SellerAccountID: "acct-seller-rail",
+			SellerPayoutAddress: "0x2222222222222222222222222222222222222222", SellerEarnedCredits: 2_500, Now: now.Add(2 * time.Minute),
+		})
+		if err != nil || cls.SellerEarnedCredits != 2_500 {
+			t.Fatalf("%s CloseRoutedHold: expected seller payout 2500, got %d err=%v", acct, cls.SellerEarnedCredits, err)
+		}
 	}
 }

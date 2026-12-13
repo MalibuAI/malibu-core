@@ -1,6 +1,6 @@
 # SPEC-052 - Prepaid Wallet Balance
 
-**Version:** 0.7.0
+**Version:** 0.7.1
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/Augustas11/macprovider/issues/2644
@@ -9,7 +9,7 @@ Issue: https://github.com/Augustas11/macprovider/issues/2644
 {
   "spec_id": "SPEC-052",
   "title": "Prepaid Wallet Balance",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "path": "specs/SPEC-052-prepaid-wallet-balance.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -351,7 +351,15 @@ in `deposit_rails` and a `stripe_card` descriptor (`enabled`, `currency`,
     `BEGIN IMMEDIATE` transaction.
   - **Chargeback & affiliate safety (v1):** Stripe deposits do not grant crypto
     referral bonuses and are excluded from withdrawable crypto affiliate
-    commissions and Partner-tier qualification. `charge.refunded` and
+    commissions and Partner-tier qualification. Monotonic unspent-crypto
+    headroom (`prepaid_crypto_headroom.remaining_credits`) increments on
+    confirmed non-Stripe crypto deposits (`creditCryptoHeadroomTx`) and decrements
+    once per settled non-promo USDC charge across fleet, routed, and media
+    (`debitCryptoHeadroomTx`, bounded below `cryptoPaid - alreadyAttribs`), while
+    admit-time `unspentCryptoHeadroomTx` additionally subtracts active non-promo
+    holds. Consequently, prior Stripe-funded spend before a fresh crypto deposit
+    never exhausts the later crypto headroom for either affiliate commissions or
+    routed supplier payouts. `charge.refunded` and
     `charge.dispute.created` deduct at most `RawUSDCAvailable()` from
     `paid_credits` so `BalanceConservation` (`spent + held <= paid_credits`) is
     never violated; any shortfall is recorded in `clawback_owed_credits` (offset
@@ -383,6 +391,7 @@ one wallet top-up followed by one paid request through the Malibu gateway.
 
 ## 5. Changelog
 
+- 0.7.1 - Track monotonic unspent crypto headroom (`prepaid_crypto_headroom`) across crypto deposit credits and fleet/routed/media USDC charges for symmetric SPEC-052-R008 affiliate/seller eligibility (`debitCryptoHeadroomTx` / `creditCryptoHeadroomTx`).
 - 0.7.0 - Extend SPEC-052-R006 with per-key `allowed_models` allowlists (`403 model_not_allowed_for_key`), rolling UTC `budget_interval` (`none`|`daily`|`weekly`|`monthly`) atomic rollover, SSRF-safe HMAC-signed `spend_alert_webhook_url` + `spend_alert_thresholds_pct` with once-per-period deduplication, and extended `current_key_locked` enforcement across all new fields.
 - 0.6.0 - Add SPEC-052-R008 opt-in Stripe card top-up (`POST /v1/balance/stripe/checkout`), signed webhooks (`POST /v1/webhooks/stripe`), conservation-safe refund/dispute freeze + clawback offset, v1 affiliate exclusion, and auto-recharge (`GET`/`PATCH /v1/balance/auto-recharge`).
 - 0.5.0 - Add SPEC-052-R007 low-balance alerts: `GET`/`PUT /v1/balance/alerts`, `POST /v1/balance/alerts/test`, signed `balance.low` webhooks once per crossing with cooldown and retries, and SSRF-safe delivery.

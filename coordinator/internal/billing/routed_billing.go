@@ -11,6 +11,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/augstar/macprovider-coordinator/internal/eip55"
 )
 
 const routedBillingSchema = `
@@ -92,6 +94,8 @@ const (
 	RoutedFundingAuto      = "auto"
 	RoutedFundingPrepaid   = "prepaid"
 	RoutedFundingAllowance = "allowance"
+
+	maxSellerShareBps int64 = 9500
 )
 
 type RoutedHoldAdmission struct {
@@ -121,16 +125,21 @@ type RoutedHoldAdmission struct {
 }
 
 type RoutedHold struct {
-	HoldID                      string `json:"hold_id"`
-	AccountID                   string `json:"account_id"`
-	RequestID                   string `json:"request_id"`
-	Model                       string `json:"model"`
-	NormalizedModel             string `json:"normalized_model"`
-	Funding                     string `json:"funding"`
-	Day                         string `json:"day"`
-	MaxPromptTokens             int64  `json:"max_prompt_tokens"`
-	MaxOutputTokens             int64  `json:"max_output_tokens"`
-	BoundCredits                int64  `json:"bound_credits"`
+	HoldID            string `json:"hold_id"`
+	AccountID         string `json:"account_id"`
+	RequestID         string `json:"request_id"`
+	Model             string `json:"model"`
+	NormalizedModel   string `json:"normalized_model"`
+	Funding           string `json:"funding"`
+	Day               string `json:"day"`
+	MaxPromptTokens   int64  `json:"max_prompt_tokens"`
+	MaxOutputTokens   int64  `json:"max_output_tokens"`
+	BoundCredits      int64  `json:"bound_credits"`
+	PromoBoundCredits int64  `json:"promo_bound_credits,omitempty"`
+	// StripeFunded records whether the account had any Stripe card deposit at admit
+	// for observability/diagnostics; seller & affiliate crypto eligibility at close
+	// is enforced cumulatively against non-Stripe crypto headroom.
+	StripeFunded                bool   `json:"stripe_funded,omitempty"`
 	PromptRatePerMtok           int64  `json:"prompt_rate_per_mtok"`
 	PromptCacheHitRatePerMtok   int64  `json:"prompt_cache_hit_rate_per_mtok"`
 	CompletionRateMtok          int64  `json:"completion_rate_per_mtok"`
@@ -148,14 +157,18 @@ type RoutedHold struct {
 }
 
 type RoutedCloseInput struct {
-	HoldID             string
-	PromptTokens       int64
-	CachedPromptTokens int64
-	CompletionTokens   int64
-	VideoInput         *VideoInputUsage
-	UseBound           bool
-	SettleReason       string
-	Now                time.Time
+	HoldID              string
+	PromptTokens        int64
+	CachedPromptTokens  int64
+	CompletionTokens    int64
+	VideoInput          *VideoInputUsage
+	UseBound            bool
+	SettleReason        string
+	SupplierOfferID     string
+	SellerAccountID     string
+	SellerPayoutAddress string
+	SellerEarnedCredits int64
+	Now                 time.Time
 }
 
 type RoutedCharge struct {
@@ -182,8 +195,11 @@ type RoutedCharge struct {
 	VideoVisualTokensDeducted int64  `json:"video_visual_tokens_deducted,omitempty"`
 	ProviderShareBps          int64  `json:"provider_share_bps"`
 	GrossCredits              int64  `json:"gross_credits"`
+	USDCChargeCredits         int64  `json:"usdc_charge_credits,omitempty"`
 	ProviderCredits           int64  `json:"provider_credits"`
 	OperatorCredits           int64  `json:"operator_credits"`
+	SupplierOfferID           string `json:"supplier_offer_id,omitempty"`
+	SellerEarnedCredits       int64  `json:"seller_earned_credits,omitempty"`
 	SettleReason              string `json:"settle_reason"`
 	ChargedAt                 string `json:"charged_at"`
 }
@@ -199,6 +215,8 @@ func (s *Store) ensureRoutedBillingTables(ctx context.Context) error {
 	}{
 		{"routed_holds", "wholesale_applied", `ALTER TABLE routed_holds ADD COLUMN wholesale_applied INTEGER NOT NULL DEFAULT 0 CHECK(wholesale_applied IN (0,1))`},
 		{"routed_holds", "prompt_cache_hit_rate_per_mtok", `ALTER TABLE routed_holds ADD COLUMN prompt_cache_hit_rate_per_mtok INTEGER NOT NULL DEFAULT 0 CHECK(prompt_cache_hit_rate_per_mtok >= 0)`},
+		{"routed_holds", "promo_bound_credits", `ALTER TABLE routed_holds ADD COLUMN promo_bound_credits INTEGER NOT NULL DEFAULT 0 CHECK(promo_bound_credits >= 0)`},
+		{"routed_holds", "stripe_funded", `ALTER TABLE routed_holds ADD COLUMN stripe_funded INTEGER NOT NULL DEFAULT 0 CHECK(stripe_funded IN (0,1))`},
 		{"routed_billing_charges", "wholesale_applied", `ALTER TABLE routed_billing_charges ADD COLUMN wholesale_applied INTEGER NOT NULL DEFAULT 0 CHECK(wholesale_applied IN (0,1))`},
 	} {
 		exists, err := s.columnExists(ctx, item.table, item.column)
@@ -242,6 +260,38 @@ func (s *Store) ensureRoutedBillingTables(ctx context.Context) error {
 		if _, err := s.db.ExecContext(ctx, item.sql); err != nil {
 			return fmt.Errorf("routed billing: migrate %s.%s: %w", item.table, item.column, err)
 		}
+	}
+	// Authoritative coordinator attribution table linking routed charges to
+	// supplier_offer_id using integer micro-USD credits matching
+	// routed_billing_charges.gross_credits. Follow-up Coordinator seller-ledger
+	// wiring consumes this clamped seller_earned_credits value directly (never
+	// pre-clamp caller input) and pays strictly to seller_account_id's
+	// Coordinator-bound payout wallet; payout_address here is persisted solely
+	// as a self-dealing detection and audit snapshot. Gateway holds no seller
+	// earnings ledger.
+	if _, err := s.db.ExecContext(ctx, `
+CREATE TABLE IF NOT EXISTS routed_charge_suppliers (
+	charge_id INTEGER PRIMARY KEY,
+	hold_id TEXT NOT NULL UNIQUE,
+	request_id TEXT NOT NULL UNIQUE,
+	supplier_offer_id TEXT NOT NULL,
+	seller_account_id TEXT NOT NULL DEFAULT '',
+	payout_address TEXT NOT NULL DEFAULT '',
+	seller_earned_credits INTEGER NOT NULL DEFAULT 0 CHECK(seller_earned_credits >= 0),
+	usdc_charge_credits INTEGER NOT NULL DEFAULT 0 CHECK(usdc_charge_credits >= 0),
+	eligible_usdc_credits INTEGER NOT NULL DEFAULT 0 CHECK(eligible_usdc_credits >= 0),
+	created_at TEXT NOT NULL
+)`); err != nil {
+		return fmt.Errorf("routed billing: ensure routed_charge_suppliers: %w", err)
+	}
+	if _, err := s.db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_routed_charge_suppliers_offer ON routed_charge_suppliers(supplier_offer_id, created_at DESC)`); err != nil {
+		return fmt.Errorf("routed billing: ensure idx_routed_charge_suppliers_offer: %w", err)
+	}
+	if _, err := s.db.ExecContext(ctx, `CREATE TRIGGER IF NOT EXISTS routed_charge_suppliers_no_update BEFORE UPDATE ON routed_charge_suppliers BEGIN SELECT RAISE(ABORT, 'routed_charge_suppliers is append-only'); END`); err != nil {
+		return fmt.Errorf("routed billing: ensure routed_charge_suppliers_no_update: %w", err)
+	}
+	if _, err := s.db.ExecContext(ctx, `CREATE TRIGGER IF NOT EXISTS routed_charge_suppliers_no_delete BEFORE DELETE ON routed_charge_suppliers BEGIN SELECT RAISE(ABORT, 'routed_charge_suppliers is append-only'); END`); err != nil {
+		return fmt.Errorf("routed billing: ensure routed_charge_suppliers_no_delete: %w", err)
 	}
 	return nil
 }
@@ -549,6 +599,8 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 			}
 		}
 
+		var promoBound int64
+		var stripeFunded bool
 		switch chosenFunding {
 		case RoutedFundingPrepaid:
 			prepaidKnown, err := prepaidKnownTx(ctx, conn, in.AccountID)
@@ -565,11 +617,16 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 			if bal.Available() <= 0 || effectiveBound > bal.Available() {
 				return ErrRoutedInsufficientPrepaid
 			}
+			cryptoHeadroom, hasStripe, err := unspentCryptoHeadroomTx(ctx, conn, in.AccountID)
+			if err != nil {
+				return err
+			}
+			stripeFunded = hasStripe && cryptoHeadroom < effectiveBound
 			ka, err = prepareKeyAdmissionTx(ctx, conn, in.AccountID, in.RequestID, in.KeyID, in.Model, in.Now)
 			if err != nil {
 				return err
 			}
-			promoBound := min(effectiveBound, bal.PromoAvailable())
+			promoBound = min(effectiveBound, bal.PromoAvailable())
 			if err := upsertPromoHoldTx(ctx, conn, in.AccountID, in.RequestID, "routed", promoBound, false, in.Now); err != nil {
 				return err
 			}
@@ -595,17 +652,21 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 		if in.VideoPricingMode != "" && !in.VideoVisualIncludedInPrompt {
 			videoVisualIncludedInt = 0
 		}
+		stripeFundedInt := 0
+		if stripeFunded {
+			stripeFundedInt = 1
+		}
 		if _, err := conn.ExecContext(ctx, `
 INSERT INTO routed_holds (
     hold_id, account_id, request_id, model, normalized_model, funding, day,
-    max_prompt_tokens, max_output_tokens, bound_credits,
+    max_prompt_tokens, max_output_tokens, bound_credits, promo_bound_credits, stripe_funded,
     prompt_rate_per_mtok, prompt_cache_hit_rate_per_mtok, completion_rate_per_mtok, global_multiplier_ppm,
     wholesale_applied,
     video_pricing_mode, video_max_units, video_unit_rate, video_bound_credits, video_rate_card_sha256, video_visual_included_in_prompt,
     status, created_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)`,
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)`,
 			holdID, in.AccountID, in.RequestID, in.Model, in.NormalizedModel, chosenFunding, day,
-			in.MaxPromptTokens, in.MaxOutputTokens, effectiveBound,
+			in.MaxPromptTokens, in.MaxOutputTokens, effectiveBound, promoBound, stripeFundedInt,
 			effectivePromptRate, effectiveCacheRate, effectiveCompletionRate, effectiveMultiplierPPM,
 			wholesaleAppliedInt,
 			in.VideoPricingMode, in.VideoMaxUnits, in.VideoUnitRate, videoBoundCredits, in.VideoRateCardSHA256, videoVisualIncludedInt,
@@ -628,6 +689,8 @@ INSERT INTO routed_holds (
 			MaxPromptTokens:             in.MaxPromptTokens,
 			MaxOutputTokens:             in.MaxOutputTokens,
 			BoundCredits:                effectiveBound,
+			PromoBoundCredits:           promoBound,
+			StripeFunded:                stripeFunded,
 			PromptRatePerMtok:           effectivePromptRate,
 			PromptCacheHitRatePerMtok:   effectiveCacheRate,
 			CompletionRateMtok:          effectiveCompletionRate,
@@ -807,8 +870,22 @@ INSERT INTO routed_billing_charges (
 		if _, err := conn.ExecContext(ctx, `UPDATE routed_holds SET status = 'closed', closed_at = ? WHERE hold_id = ?`, chargedAt, hold.HoldID); err != nil {
 			return fmt.Errorf("routed billing: close hold: %w", err)
 		}
+		supplierOfferID := strings.TrimSpace(in.SupplierOfferID)
+		sellerAccountID := strings.TrimSpace(in.SellerAccountID)
+		sellerPayoutAddr := ""
+		if rawAddr := strings.TrimSpace(in.SellerPayoutAddress); rawAddr != "" {
+			if canonicalAddr, eipErr := eip55.ParseAndCanonicalize(rawAddr); eipErr == nil && !strings.EqualFold(canonicalAddr, zeroEVMAddress) {
+				sellerPayoutAddr = canonicalAddr
+			}
+		}
+		sellerEarnedCredits := in.SellerEarnedCredits
+		if sellerEarnedCredits < 0 {
+			sellerEarnedCredits = 0
+		}
+		var usdcCharge int64
+		var eligibleUSDC int64
 		if hold.Funding == RoutedFundingPrepaid {
-			_, usdcCharge, err := settlePromoHoldTx(ctx, conn, hold.AccountID, hold.RequestID, "routed", grossCredits, in.Now)
+			_, usdcCharge, err = settlePromoHoldTx(ctx, conn, hold.AccountID, hold.RequestID, "routed", grossCredits, in.Now)
 			if err != nil {
 				return err
 			}
@@ -817,11 +894,65 @@ INSERT INTO routed_billing_charges (
 				return err
 			}
 			alertEnqueued = alertEnqueued || enqueued
-			if usdcCharge > 0 && !hold.WholesaleApplied {
-				refID := fmt.Sprintf("routed:%d:%s", chargeID, hold.RequestID)
-				if err := s.accrueAffiliateCommissionTx(ctx, conn, hold.AccountID, "routed", refID, hold.Model, hold.NormalizedModel, usdcCharge, grossCredits, 0, in.Now); err != nil {
+			// Consume up to usdcCharge from the persisted unspent crypto headroom pool
+			// once per settled USDC charge so Stripe spend before a later crypto deposit
+			// never drains the future crypto pool.
+			if usdcCharge > 0 {
+				eligibleUSDC, err = debitCryptoHeadroomTx(ctx, conn, hold.AccountID, usdcCharge)
+				if err != nil {
 					return err
 				}
+			}
+			// Never pay affiliate commission on top of seller-served payouts so total
+			// treasury outflow stays bounded below 100% of collected USDC.
+			if eligibleUSDC > 0 && !hold.WholesaleApplied && supplierOfferID == "" {
+				refID := fmt.Sprintf("routed:%d:%s", chargeID, hold.RequestID)
+				if err := s.accrueAffiliateCommissionEligibleTx(ctx, conn, hold.AccountID, "routed", refID, hold.Model, hold.NormalizedModel, eligibleUSDC, grossCredits, 0, in.Now); err != nil {
+					return err
+				}
+			}
+		}
+		if supplierOfferID != "" && sellerEarnedCredits > 0 {
+			if sellerAccountID == "" || sellerPayoutAddr == "" {
+				// Fail closed: require both seller account ID and non-zero canonical EVM payout address.
+				sellerEarnedCredits = 0
+			} else {
+				selfDealing, sdErr := isSelfDealingSupplierTx(ctx, conn, hold.AccountID, sellerAccountID, sellerPayoutAddr)
+				if sdErr != nil {
+					return sdErr
+				}
+				if selfDealing {
+					sellerEarnedCredits = 0
+				}
+			}
+		}
+		// Authoritative Coordinator settlement boundary: the caller supplies only its
+		// provisional per-offer quote SellerEarnedCredits over the GatewayServiceToken
+		// S2S interface. Coordinator treats that input strictly as an upper hint and
+		// enforces ledger-level conservation invariants inside this transaction: seller
+		// payouts require settled non-Stripe crypto USDC charges (never
+		// promo/allowance/Stripe), block cross-namespace self-dealing across linked
+		// buyer wallets, and are strictly clamped to <= 95% (maxSellerShareBps) of
+		// crypto-eligible buyer USDC. payout_address is used here solely for
+		// H4 self-dealing detection and audit logging; downstream Coordinator
+		// seller payouts key off seller_account_id's Coordinator-bound wallet.
+		// Downstream Coordinator seller-ledger accrual and
+		// callers MUST consume only the clamped SellerEarnedCredits returned here.
+		if supplierOfferID == "" || hold.Funding != RoutedFundingPrepaid || eligibleUSDC <= 0 {
+			sellerEarnedCredits = 0
+		} else {
+			maxSellerCredits := mulDivInt64(eligibleUSDC, maxSellerShareBps, 10_000)
+			if sellerEarnedCredits > maxSellerCredits {
+				sellerEarnedCredits = maxSellerCredits
+			}
+		}
+		if supplierOfferID != "" {
+			if _, err := conn.ExecContext(ctx, `
+INSERT INTO routed_charge_suppliers (
+	charge_id, hold_id, request_id, supplier_offer_id, seller_account_id, payout_address, seller_earned_credits, usdc_charge_credits, eligible_usdc_credits, created_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				chargeID, hold.HoldID, hold.RequestID, supplierOfferID, sellerAccountID, sellerPayoutAddr, sellerEarnedCredits, usdcCharge, eligibleUSDC, chargedAt); err != nil {
+				return fmt.Errorf("routed billing: insert charge supplier attribution: %w", err)
 			}
 		}
 		out = RoutedCharge{
@@ -848,8 +979,11 @@ INSERT INTO routed_billing_charges (
 			VideoVisualTokensDeducted: visualDeducted,
 			ProviderShareBps:          0,
 			GrossCredits:              grossCredits,
+			USDCChargeCredits:         usdcCharge,
 			ProviderCredits:           0,
 			OperatorCredits:           grossCredits,
+			SupplierOfferID:           supplierOfferID,
+			SellerEarnedCredits:       sellerEarnedCredits,
 			SettleReason:              in.SettleReason,
 			ChargedAt:                 chargedAt,
 		}
@@ -925,6 +1059,15 @@ func (s *Store) ReapStaleRoutedHolds(ctx context.Context, olderThan time.Duratio
 	return closed, nil
 }
 
+// LookupRoutedHold fetches a routed hold snapshot by hold_id.
+func (s *Store) LookupRoutedHold(ctx context.Context, holdID string) (RoutedHold, bool, error) {
+	holdID = strings.TrimSpace(holdID)
+	if holdID == "" {
+		return RoutedHold{}, false, nil
+	}
+	return scanRoutedHoldByID(ctx, s.db, holdID)
+}
+
 // LookupRoutedBillingCharge fetches a closed routed charge by buyer request_id.
 func (s *Store) LookupRoutedBillingCharge(ctx context.Context, requestID string) (RoutedCharge, bool, error) {
 	requestID = strings.TrimSpace(requestID)
@@ -975,12 +1118,13 @@ func scanRoutedHoldByRequestID(ctx context.Context, q allowanceDB, requestID str
 
 func scanRoutedHoldWhere(ctx context.Context, q allowanceDB, clause, arg string) (RoutedHold, bool, error) {
 	var h RoutedHold
+	var stripeFundedInt int
 	var wholesaleAppliedInt int
 	var videoVisualIncludedInt int
 	var closed sql.NullString
 	err := q.QueryRowContext(ctx, `
 SELECT hold_id, account_id, request_id, model, normalized_model, funding, day,
-       max_prompt_tokens, max_output_tokens, bound_credits,
+       max_prompt_tokens, max_output_tokens, bound_credits, promo_bound_credits, stripe_funded,
        prompt_rate_per_mtok, prompt_cache_hit_rate_per_mtok, completion_rate_per_mtok, global_multiplier_ppm,
        wholesale_applied,
        video_pricing_mode, video_max_units, video_unit_rate, video_bound_credits, video_rate_card_sha256, video_visual_included_in_prompt,
@@ -988,7 +1132,7 @@ SELECT hold_id, account_id, request_id, model, normalized_model, funding, day,
   FROM routed_holds
  WHERE `+clause, arg).Scan(
 		&h.HoldID, &h.AccountID, &h.RequestID, &h.Model, &h.NormalizedModel, &h.Funding, &h.Day,
-		&h.MaxPromptTokens, &h.MaxOutputTokens, &h.BoundCredits,
+		&h.MaxPromptTokens, &h.MaxOutputTokens, &h.BoundCredits, &h.PromoBoundCredits, &stripeFundedInt,
 		&h.PromptRatePerMtok, &h.PromptCacheHitRatePerMtok, &h.CompletionRateMtok, &h.GlobalMultiplierPPM,
 		&wholesaleAppliedInt,
 		&h.VideoPricingMode, &h.VideoMaxUnits, &h.VideoUnitRate, &h.VideoBoundCredits, &h.VideoRateCardSHA256, &videoVisualIncludedInt,
@@ -1000,6 +1144,7 @@ SELECT hold_id, account_id, request_id, model, normalized_model, funding, day,
 	if err != nil {
 		return RoutedHold{}, false, fmt.Errorf("routed billing: scan hold: %w", err)
 	}
+	h.StripeFunded = stripeFundedInt == 1
 	h.WholesaleApplied = wholesaleAppliedInt == 1
 	h.VideoVisualIncludedInPrompt = h.VideoPricingMode != "" && videoVisualIncludedInt == 1
 	h.ClosedAt = closed.String
@@ -1007,32 +1152,45 @@ SELECT hold_id, account_id, request_id, model, normalized_model, funding, day,
 }
 
 func scanRoutedChargeByHoldID(ctx context.Context, q allowanceDB, holdID string) (RoutedCharge, bool, error) {
-	return scanRoutedChargeWhere(ctx, q, `hold_id = ?`, holdID)
+	return scanRoutedChargeWhere(ctx, q, `c.hold_id = ?`, holdID)
 }
 
 func scanRoutedChargeByRequestID(ctx context.Context, q allowanceDB, requestID string) (RoutedCharge, bool, error) {
-	return scanRoutedChargeWhere(ctx, q, `request_id = ?`, requestID)
+	return scanRoutedChargeWhere(ctx, q, `c.request_id = ?`, requestID)
 }
 
 func scanRoutedChargeWhere(ctx context.Context, q allowanceDB, clause, arg string) (RoutedCharge, bool, error) {
 	var c RoutedCharge
 	var wholesaleAppliedInt int
 	err := q.QueryRowContext(ctx, `
-SELECT charge_id, hold_id, request_id, account_id, model, normalized_model, funding, day,
-       prompt_tokens, completion_tokens, cached_prompt_tokens,
-       prompt_rate_per_mtok, prompt_cache_hit_rate_per_mtok, completion_rate_per_mtok, global_multiplier_ppm,
-       wholesale_applied,
-       video_pricing_mode, video_billed_units, video_unit_rate, video_credits, video_visual_tokens_deducted,
-       provider_share_bps, gross_credits, provider_credits, operator_credits,
-       settle_reason, charged_at
-  FROM routed_billing_charges
+SELECT c.charge_id, c.hold_id, c.request_id, c.account_id, c.model, c.normalized_model, c.funding, c.day,
+       c.prompt_tokens, c.completion_tokens, c.cached_prompt_tokens,
+       c.prompt_rate_per_mtok, c.prompt_cache_hit_rate_per_mtok, c.completion_rate_per_mtok, c.global_multiplier_ppm,
+       c.wholesale_applied,
+       c.video_pricing_mode, c.video_billed_units, c.video_unit_rate, c.video_credits, c.video_visual_tokens_deducted,
+       c.provider_share_bps, c.gross_credits,
+       CASE WHEN c.funding = 'prepaid' THEN COALESCE(
+           s.usdc_charge_credits,
+           (SELECT SUM(pcc.usdc_credits)
+              FROM promo_credit_charges pcc
+             WHERE pcc.account_id = c.account_id
+               AND pcc.request_id = c.request_id
+               AND pcc.source_type = 'routed'),
+           c.gross_credits
+       ) ELSE 0 END,
+       c.provider_credits, c.operator_credits,
+       COALESCE(s.supplier_offer_id, ''), COALESCE(s.seller_earned_credits, 0),
+       c.settle_reason, c.charged_at
+  FROM routed_billing_charges c
+  LEFT JOIN routed_charge_suppliers s ON s.charge_id = c.charge_id
  WHERE `+clause, arg).Scan(
 		&c.ChargeID, &c.HoldID, &c.RequestID, &c.AccountID, &c.Model, &c.NormalizedModel, &c.Funding, &c.Day,
 		&c.PromptTokens, &c.CompletionTokens, &c.CachedPromptTokens,
 		&c.PromptRatePerMtok, &c.PromptCacheHitRatePerMtok, &c.CompletionRateMtok, &c.GlobalMultiplierPPM,
 		&wholesaleAppliedInt,
 		&c.VideoPricingMode, &c.VideoBilledUnits, &c.VideoUnitRate, &c.VideoCredits, &c.VideoVisualTokensDeducted,
-		&c.ProviderShareBps, &c.GrossCredits, &c.ProviderCredits, &c.OperatorCredits,
+		&c.ProviderShareBps, &c.GrossCredits, &c.USDCChargeCredits, &c.ProviderCredits, &c.OperatorCredits,
+		&c.SupplierOfferID, &c.SellerEarnedCredits,
 		&c.SettleReason, &c.ChargedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -1043,4 +1201,131 @@ SELECT charge_id, hold_id, request_id, account_id, model, normalized_model, fund
 	}
 	c.WholesaleApplied = wholesaleAppliedInt == 1
 	return c, true, nil
+}
+
+func cryptoHeadroomQueryTx(ctx context.Context, conn *sql.Conn, accountID string) (hasStripe bool, bal PrepaidBalance, cryptoPaid int64, alreadyConsumed int64, err error) {
+	var hasStripeInt int
+	if err = conn.QueryRowContext(ctx, `
+SELECT EXISTS(SELECT 1 FROM prepaid_stripe_payments WHERE account_id = ?)`, accountID).Scan(&hasStripeInt); err != nil {
+		return false, PrepaidBalance{}, 0, 0, fmt.Errorf("billing: lookup stripe deposits: %w", err)
+	}
+	hasStripe = hasStripeInt == 1
+	bal, err = prepaidBalance(ctx, conn, accountID)
+	if err != nil {
+		return hasStripe, PrepaidBalance{}, 0, 0, fmt.Errorf("billing: lookup prepaid balance for crypto headroom: %w", err)
+	}
+	var alreadyCommissioned, alreadySupplierSpend int64
+	if err = conn.QueryRowContext(ctx, `
+SELECT COALESCE((SELECT SUM(amount_credits) FROM prepaid_payments WHERE account_id = ?1 AND status = 'credited' AND payer <> 'stripe'), 0),
+       COALESCE((SELECT SUM(paid_spend_credits) FROM affiliate_ledger WHERE referred_account_id = ?1 AND status <> 'void'), 0),
+       COALESCE((SELECT SUM(rcs.eligible_usdc_credits) FROM routed_charge_suppliers rcs JOIN routed_billing_charges rc ON rc.charge_id = rcs.charge_id WHERE rc.account_id = ?1), 0)`,
+		accountID).Scan(&cryptoPaid, &alreadyCommissioned, &alreadySupplierSpend); err != nil {
+		return hasStripe, PrepaidBalance{}, 0, 0, fmt.Errorf("billing: lookup crypto eligible spend: %w", err)
+	}
+	return hasStripe, bal, cryptoPaid, alreadyCommissioned + alreadySupplierSpend, nil
+}
+
+// unspentCryptoHeadroomTx computes remaining unspent crypto USDC deposit headroom
+// at admit time so accounts with older Stripe deposits (even after spending Stripe
+// before a fresh crypto deposit) can still route on fresh crypto.
+func unspentCryptoHeadroomTx(ctx context.Context, conn *sql.Conn, accountID string) (int64, bool, error) {
+	var hasStripeInt int
+	if err := conn.QueryRowContext(ctx, `
+SELECT EXISTS(SELECT 1 FROM prepaid_stripe_payments WHERE account_id = ?)`, accountID).Scan(&hasStripeInt); err != nil {
+		return 0, false, fmt.Errorf("billing: lookup stripe deposits: %w", err)
+	}
+	if hasStripeInt == 0 {
+		return 0, false, nil
+	}
+	hasStripe, bal, cryptoPaid, alreadyAttribs, err := cryptoHeadroomQueryTx(ctx, conn, accountID)
+	if err != nil || !hasStripe {
+		return 0, hasStripe, err
+	}
+	var remaining int64
+	err = conn.QueryRowContext(ctx, `SELECT remaining_credits FROM prepaid_crypto_headroom WHERE account_id = ?`, accountID).Scan(&remaining)
+	if errors.Is(err, sql.ErrNoRows) {
+		priorConsumed := max(bal.SpentCredits, alreadyAttribs)
+		remaining = max(cryptoPaid-priorConsumed, 0)
+	} else if err != nil {
+		return 0, true, fmt.Errorf("billing: lookup persisted crypto headroom: %w", err)
+	}
+	attribCap := max(cryptoPaid-alreadyAttribs, 0)
+	return max(min(remaining, attribCap)-bal.HeldCredits, 0), true, nil
+}
+
+// isSelfDealingSupplierTx prevents cross-namespace buyer/seller self-dealing across
+// matching accounts, shared GitHub identities, shared wallets (including provider
+// payout wallets and deposit intents), and accounts owning sellerPayoutAddress.
+func isSelfDealingSupplierTx(ctx context.Context, conn *sql.Conn, buyerAccountID, sellerAccountID, sellerPayoutAddress string) (bool, error) {
+	buyer := strings.TrimSpace(buyerAccountID)
+	seller := strings.TrimSpace(sellerAccountID)
+	addr := strings.ToLower(strings.TrimSpace(sellerPayoutAddress))
+	if seller == "" || addr == "" {
+		return true, nil
+	}
+	if strings.EqualFold(buyer, seller) {
+		return true, nil
+	}
+	if reason, err := checkSelfReferralTx(ctx, conn, seller, buyer); err != nil {
+		return false, err
+	} else if reason != "" {
+		return true, nil
+	}
+	buyerWallets, err := accountWalletsTx(ctx, conn, buyer)
+	if err != nil {
+		return false, err
+	}
+	if buyerWallets[addr] {
+		return true, nil
+	}
+	var directOrAddrMatch int
+	if err := conn.QueryRowContext(ctx, `
+SELECT EXISTS(
+    SELECT 1 FROM account_wallet_links WHERE account_id = ?1 AND lower(wallet_address) = ?2
+    UNION ALL
+    SELECT 1 FROM prepaid_deposit_intents WHERE account_id = ?1 AND lower(sender_address) = ?2
+)`, buyer, addr).Scan(&directOrAddrMatch); err != nil {
+		return false, fmt.Errorf("billing: check supplier self-dealing wallet: %w", err)
+	}
+	if directOrAddrMatch == 1 {
+		return true, nil
+	}
+	rows, err := conn.QueryContext(ctx, `
+SELECT DISTINCT account_id FROM account_wallet_links WHERE lower(wallet_key) = ?1 OR lower(wallet_address) = ?1
+UNION
+SELECT DISTINCT account_id FROM account_payout_wallets WHERE lower(wallet_address) = ?1
+UNION
+SELECT DISTINCT account_id FROM prepaid_payments WHERE lower(payer) = ?1
+UNION
+SELECT DISTINCT account_id FROM prepaid_deposit_intents WHERE lower(sender_address) = ?1`, addr)
+	if err != nil {
+		return false, fmt.Errorf("billing: lookup seller address owners: %w", err)
+	}
+	var owners []string
+	for rows.Next() {
+		var acct string
+		if err := rows.Scan(&acct); err != nil {
+			_ = rows.Close()
+			return false, err
+		}
+		if strings.TrimSpace(acct) != "" {
+			owners = append(owners, acct)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return false, err
+	}
+	_ = rows.Close()
+	for _, owner := range owners {
+		if strings.EqualFold(owner, buyer) {
+			return true, nil
+		}
+		if reason, err := checkSelfReferralTx(ctx, conn, owner, buyer); err != nil {
+			return false, err
+		} else if reason != "" {
+			return true, nil
+		}
+	}
+	return false, nil
 }

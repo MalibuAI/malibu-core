@@ -570,8 +570,14 @@ INSERT INTO media_billing_charges (
 		}
 		if hold.Funding == RoutedFundingPrepaid {
 			// Promo is spent before USDC; a zero charge releases both.
-			if _, _, err := settlePromoHoldTx(ctx, conn, hold.AccountID, hold.RequestID, "media", gross, in.Now); err != nil {
+			_, usdcCharge, err := settlePromoHoldTx(ctx, conn, hold.AccountID, hold.RequestID, "media", gross, in.Now)
+			if err != nil {
 				return err
+			}
+			if usdcCharge > 0 {
+				if _, err := debitCryptoHeadroomTx(ctx, conn, hold.AccountID, usdcCharge); err != nil {
+					return err
+				}
 			}
 			_, enqueued, err := syncRequestKeyTx(ctx, conn, hold.AccountID, hold.RequestID, in.Now)
 			if err != nil {

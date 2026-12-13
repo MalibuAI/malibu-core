@@ -41,6 +41,7 @@ func snapshotProviderOnboardingDB(t *testing.T, db *sql.DB, reg *pool.Registry, 
 	loopbackAdmission := "none"
 	evidenceStale := false
 	sandboxCredentialBypassed := false
+	teeAttestation := "none"
 	for _, snap := range reg.EntrySnapshot() {
 		if snap.ProviderID == providerID {
 			switch snap.State {
@@ -58,6 +59,9 @@ func snapshotProviderOnboardingDB(t *testing.T, db *sql.DB, reg *pool.Registry, 
 				trustTier = "trusted"
 			case pool.TierRejected:
 				trustTier = "rejected"
+			}
+			if snap.ConfidentialComputeAttested() && poolState != "offline" {
+				teeAttestation = "tdx_attested"
 			}
 			if snap.RuntimeSource == "llamacpp_loopback" && poolState != "offline" {
 				if snap.VerifiedNVIDIALoopback && !snap.AdmissionSandboxed {
@@ -78,6 +82,7 @@ func snapshotProviderOnboardingDB(t *testing.T, db *sql.DB, reg *pool.Registry, 
 		"loopback_admission":          loopbackAdmission,
 		"evidence_stale":              evidenceStale,
 		"sandbox_credential_bypassed": sandboxCredentialBypassed,
+		"tee_attestation":             teeAttestation,
 	}, trustTier
 }
 

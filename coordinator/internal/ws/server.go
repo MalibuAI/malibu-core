@@ -3076,6 +3076,8 @@ func (s *Server) handleV1Conn(conn net.Conn, connectionAuth providerAuth, payloa
 	admissionLockHeld = false
 	if !s.recordTEEAttestation(entry.ProviderID, entry.AssignedID, helloTEE) {
 		s.closeSession(session, CloseInvalidHello, teeAttestationFailed)
+		// The session is already registered: return its ids so the caller's
+		// deferred handleDisconnect unregisters it ("" would leak the entry).
 		return entry.ProviderID, entry.AssignedID
 	}
 
@@ -3801,6 +3803,8 @@ func (s *Server) handleV2Conn(conn net.Conn, connectionAuth providerAuth, payloa
 	s.acceptEHBPKey(entry.ProviderID, entry.AssignedID, initial.EHBPKeyConfigB64, initial.EHBPKeyID)
 	if !s.recordTEEAttestation(entry.ProviderID, entry.AssignedID, initialTEE) {
 		s.closeSession(session, CloseInvalidHello, teeAttestationFailed)
+		// The session is already registered: return its ids so the caller's
+		// deferred handleDisconnect unregisters it ("" would leak the entry).
 		return entry.ProviderID, entry.AssignedID
 	}
 	if s.cfg.Pool.WarmupGateEnabled {

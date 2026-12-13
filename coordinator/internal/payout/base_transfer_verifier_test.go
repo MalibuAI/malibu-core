@@ -96,6 +96,11 @@ func TestBaseTransferVerifier(t *testing.T) {
 		if _, err := NewBaseTransferVerifier(h1, h2); err == nil {
 			t.Fatal("expected duplicate HTTPRPCClient endpoint constructor to return error")
 		}
+		h3 := NewHTTPRPCClient("https://Base-RPC.example/v1/?k=v1", "p1", nil, time.Second)
+		h4 := NewHTTPRPCClient("https://user:pass@base-rpc.example/v1?k=v2#frag", "p2", nil, time.Second)
+		if _, err := NewBaseTransferVerifier(h3, h4); err == nil {
+			t.Fatal("expected query/userinfo duplicate HTTPRPCClient endpoint constructor to return error")
+		}
 		if _, err := NewBaseTransferVerifierWithConfirmations(1, rpcRec(8453, 102, okRec), rpcRec(8453, 102, okRec)); err == nil {
 			t.Fatal("expected minConfirmations < 2 to be rejected")
 		}
@@ -147,7 +152,7 @@ func TestBaseTransferVerifier(t *testing.T) {
 			{"wrong chain", 1, 102, makeERC20TransferReceipt(recipient, 5_000_000, 1, ""), sender, recipient, 5_000_000, 100, true},
 			{"<2 confs", 8453, 100, makeERC20TransferReceiptFrom(sender, recipient, 5_000_000, 100, 1, ""), sender, recipient, 5_000_000, 100, true},
 			{"stale block", 8453, 102, makeERC20TransferReceiptFrom(sender, recipient, 5_000_000, 99, 1, ""), sender, recipient, 5_000_000, 100, false},
-			{"zero minBlock", 8453, 102, makeERC20TransferReceiptFrom(sender, recipient, 5_000_000, 100, 1, ""), sender, recipient, 5_000_000, 0, false},
+			{"zero minBlock", 8453, 102, makeERC20TransferReceiptFrom(sender, recipient, 5_000_000, 100, 1, ""), sender, recipient, 5_000_000, 0, true},
 			{"failed status", 8453, 102, makeERC20TransferReceipt(recipient, 5_000_000, 0, ""), sender, recipient, 5_000_000, 100, false},
 			{"wrong sender", 8453, 102, makeERC20TransferReceiptFrom("0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", recipient, 5_000_000, 100, 1, ""), sender, recipient, 5_000_000, 100, false},
 			{"wrong recipient", 8453, 102, makeERC20TransferReceipt("0x1111111111111111111111111111111111111111", 5_000_000, 1, ""), sender, recipient, 5_000_000, 100, false},

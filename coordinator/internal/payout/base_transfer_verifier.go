@@ -35,7 +35,10 @@ func NewBaseTransferVerifier(clients ...RPCClient) (*BaseTransferVerifier, error
 
 // NewBaseTransferVerifierWithConfirmations constructs a verifier enforcing at least
 // minConfirmations Base mainnet blocks (>= defaultSellerTransferMinConfirmations) across
-// >= 2 distinct, non-nil independent RPC clients.
+// >= 2 distinct, non-nil independent RPC clients. It rejects duplicate pointer instances,
+// duplicate non-empty labels, and duplicate canonical *HTTPRPCClient scheme+host+path endpoints;
+// non-*HTTPRPCClient implementations cannot be endpoint-deduped, so callers must ensure
+// distinct RPCClient labels map to independent RPC providers.
 func NewBaseTransferVerifierWithConfirmations(minConfirmations uint64, clients ...RPCClient) (*BaseTransferVerifier, error) {
 	if minConfirmations < defaultSellerTransferMinConfirmations {
 		return nil, fmt.Errorf("payout: minConfirmations %d below minimum floor %d", minConfirmations, defaultSellerTransferMinConfirmations)
@@ -94,6 +97,10 @@ func canonicalRPCEndpoint(rawURL string) string {
 	if err != nil {
 		return strings.TrimRight(strings.ToLower(trimmed), "/")
 	}
+	u.User = nil
+	u.RawQuery = ""
+	u.ForceQuery = false
+	u.Fragment = ""
 	u.Scheme = strings.ToLower(u.Scheme)
 	u.Host = strings.ToLower(u.Host)
 	u.Path = strings.TrimRight(u.Path, "/")
@@ -134,24 +141,24 @@ func (v *BaseTransferVerifier) CurrentBlockNumber(ctx context.Context) (uint64, 
 }
 
 // VerifyBaseUSDCTransfer confirms on Base mainnet (chain 8453) across >= 2 configured
-// RPC clients that txHash matches the returned receipt TxHash, has reached minimum
-// confirmation depth, was mined at or after minBlock, succeeded, and delivered an exact
-// Base USDC ERC-20 Transfer of expectedAmountUSDCBaseUnits (in integer 6-decimal Base USDC
-// base units / micro-USD, where 1_000_000 == $1.00 USDC, matching billing/usdc.go)
-// from expectedFrom (mandatory) to normalized expectedTo (via ParseUSDCTransferReceipt,
-// enforcing receipt.Status == 1, USDCContractAddressBase, single sender, and no EIP-3009
-// AuthorizationUsed events). Any single-RPC error, missing receipt, receipt txHash mismatch,
-// or cross-RPC consensus divergence returns (false, err) (retryable 503); unanimous stale
-// (BlockNumber < minBlock) or invalid/mismatched transfers return (false, nil) (non-retryable 422).
+// RPC clients that txHash matches the returned receipt TxHash, has a non-empty BlockHash,
+// has reached minimum confirmation depth, was mined at or after positive minBlock (> 0),
+// succeeded, and delivered an exact Base USDC ERC-20 Transfer of expectedAmountUSDCBaseUnits
+// (in integer 6-decimal Base USDC base units / micro-USD, where 1_000_000 == $1.00 USDC,
+// matching billing/usdc.go) from expectedFrom (mandatory) to normalized expectedTo (via
+// ParseUSDCTransferReceipt, enforcing receipt.Status == 1, USDCContractAddressBase, single
+// sender, and no EIP-3009 AuthorizationUsed events). Invalid arguments (including minBlock == 0),
+// any single-RPC error, missing receipt, blank receipt.BlockHash, receipt txHash mismatch,
+// or cross-RPC consensus divergence return (false, err) (retryable 503; bounded retry
+// scheduling is managed by the caller so a single glitchy RPC cannot terminally reject
+// a valid transfer); unanimous stale (BlockNumber < minBlock) or invalid/mismatched
+// transfers return (false, nil) (non-retryable 422).
 func (v *BaseTransferVerifier) VerifyBaseUSDCTransfer(ctx context.Context, txHash, expectedFrom, expectedTo string, expectedAmountUSDCBaseUnits int64, minBlock uint64) (bool, error) {
 	wantTx := strings.ToLower(strings.TrimSpace(txHash))
 	wantFrom := strings.ToLower(strings.TrimSpace(expectedFrom))
 	wantTo := strings.ToLower(strings.TrimSpace(expectedTo))
-	if v == nil || len(v.clients) < 2 || wantTx == "" || expectedAmountUSDCBaseUnits <= 0 || wantFrom == "" || wantTo == "" {
-		return false, errors.New("payout: base transfer verifier requires >=2 rpc clients and non-empty transfer args")
-	}
-	if minBlock == 0 {
-		return false, nil
+	if v == nil || len(v.clients) < 2 || wantTx == "" || expectedAmountUSDCBaseUnits <= 0 || wantFrom == "" || wantTo == "" || minBlock == 0 {
+		return false, errors.New("payout: base transfer verifier requires >=2 rpc clients and positive transfer args")
 	}
 	minConf := v.minConfirmations
 	if minConf == 0 {

@@ -155,37 +155,41 @@ type RoutedCloseInput struct {
 	VideoInput         *VideoInputUsage
 	UseBound           bool
 	SettleReason       string
+	SupplierOfferID    string
+	SellerEarnedUSD    float64
 	Now                time.Time
 }
 
 type RoutedCharge struct {
-	ChargeID                  int64  `json:"charge_id"`
-	HoldID                    string `json:"hold_id"`
-	RequestID                 string `json:"request_id"`
-	AccountID                 string `json:"account_id"`
-	Model                     string `json:"model"`
-	NormalizedModel           string `json:"normalized_model"`
-	Funding                   string `json:"funding"`
-	Day                       string `json:"day"`
-	PromptTokens              int64  `json:"prompt_tokens"`
-	CompletionTokens          int64  `json:"completion_tokens"`
-	CachedPromptTokens        int64  `json:"cached_prompt_tokens"`
-	PromptRatePerMtok         int64  `json:"prompt_rate_per_mtok"`
-	PromptCacheHitRatePerMtok int64  `json:"prompt_cache_hit_rate_per_mtok"`
-	CompletionRateMtok        int64  `json:"completion_rate_per_mtok"`
-	GlobalMultiplierPPM       int64  `json:"global_multiplier_ppm"`
-	WholesaleApplied          bool   `json:"wholesale_applied,omitempty"`
-	VideoPricingMode          string `json:"video_pricing_mode,omitempty"`
-	VideoBilledUnits          int64  `json:"video_billed_units,omitempty"`
-	VideoUnitRate             int64  `json:"video_unit_rate,omitempty"`
-	VideoCredits              int64  `json:"video_credits,omitempty"`
-	VideoVisualTokensDeducted int64  `json:"video_visual_tokens_deducted,omitempty"`
-	ProviderShareBps          int64  `json:"provider_share_bps"`
-	GrossCredits              int64  `json:"gross_credits"`
-	ProviderCredits           int64  `json:"provider_credits"`
-	OperatorCredits           int64  `json:"operator_credits"`
-	SettleReason              string `json:"settle_reason"`
-	ChargedAt                 string `json:"charged_at"`
+	ChargeID                  int64   `json:"charge_id"`
+	HoldID                    string  `json:"hold_id"`
+	RequestID                 string  `json:"request_id"`
+	AccountID                 string  `json:"account_id"`
+	Model                     string  `json:"model"`
+	NormalizedModel           string  `json:"normalized_model"`
+	Funding                   string  `json:"funding"`
+	Day                       string  `json:"day"`
+	PromptTokens              int64   `json:"prompt_tokens"`
+	CompletionTokens          int64   `json:"completion_tokens"`
+	CachedPromptTokens        int64   `json:"cached_prompt_tokens"`
+	PromptRatePerMtok         int64   `json:"prompt_rate_per_mtok"`
+	PromptCacheHitRatePerMtok int64   `json:"prompt_cache_hit_rate_per_mtok"`
+	CompletionRateMtok        int64   `json:"completion_rate_per_mtok"`
+	GlobalMultiplierPPM       int64   `json:"global_multiplier_ppm"`
+	WholesaleApplied          bool    `json:"wholesale_applied,omitempty"`
+	VideoPricingMode          string  `json:"video_pricing_mode,omitempty"`
+	VideoBilledUnits          int64   `json:"video_billed_units,omitempty"`
+	VideoUnitRate             int64   `json:"video_unit_rate,omitempty"`
+	VideoCredits              int64   `json:"video_credits,omitempty"`
+	VideoVisualTokensDeducted int64   `json:"video_visual_tokens_deducted,omitempty"`
+	ProviderShareBps          int64   `json:"provider_share_bps"`
+	GrossCredits              int64   `json:"gross_credits"`
+	ProviderCredits           int64   `json:"provider_credits"`
+	OperatorCredits           int64   `json:"operator_credits"`
+	SupplierOfferID           string  `json:"supplier_offer_id,omitempty"`
+	SellerEarnedUSD           float64 `json:"seller_earned_usd,omitempty"`
+	SettleReason              string  `json:"settle_reason"`
+	ChargedAt                 string  `json:"charged_at"`
 }
 
 func (s *Store) ensureRoutedBillingTables(ctx context.Context) error {
@@ -242,6 +246,21 @@ func (s *Store) ensureRoutedBillingTables(ctx context.Context) error {
 		if _, err := s.db.ExecContext(ctx, item.sql); err != nil {
 			return fmt.Errorf("routed billing: migrate %s.%s: %w", item.table, item.column, err)
 		}
+	}
+	// Lightweight audit attribution table linking routed charges to supplier_offer_id.
+	// The authoritative seller earnings ledger lives in gateway/internal/sellermarket.
+	if _, err := s.db.ExecContext(ctx, `
+CREATE TABLE IF NOT EXISTS routed_charge_suppliers (
+	charge_id INTEGER PRIMARY KEY,
+	hold_id TEXT NOT NULL UNIQUE,
+	request_id TEXT NOT NULL UNIQUE,
+	supplier_offer_id TEXT NOT NULL,
+	seller_earned_usd REAL NOT NULL DEFAULT 0,
+	created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_routed_charge_suppliers_offer ON routed_charge_suppliers(supplier_offer_id, created_at DESC);
+`); err != nil {
+		return fmt.Errorf("routed billing: ensure routed_charge_suppliers: %w", err)
 	}
 	return nil
 }
@@ -807,6 +826,20 @@ INSERT INTO routed_billing_charges (
 		if _, err := conn.ExecContext(ctx, `UPDATE routed_holds SET status = 'closed', closed_at = ? WHERE hold_id = ?`, chargedAt, hold.HoldID); err != nil {
 			return fmt.Errorf("routed billing: close hold: %w", err)
 		}
+		supplierOfferID := strings.TrimSpace(in.SupplierOfferID)
+		sellerEarnedUSD := in.SellerEarnedUSD
+		if sellerEarnedUSD < 0 {
+			sellerEarnedUSD = 0
+		}
+		if supplierOfferID != "" {
+			if _, err := conn.ExecContext(ctx, `
+INSERT OR IGNORE INTO routed_charge_suppliers (
+	charge_id, hold_id, request_id, supplier_offer_id, seller_earned_usd, created_at
+) VALUES (?, ?, ?, ?, ?, ?)`,
+				chargeID, hold.HoldID, hold.RequestID, supplierOfferID, sellerEarnedUSD, chargedAt); err != nil {
+				return fmt.Errorf("routed billing: insert charge supplier attribution: %w", err)
+			}
+		}
 		if hold.Funding == RoutedFundingPrepaid {
 			_, usdcCharge, err := settlePromoHoldTx(ctx, conn, hold.AccountID, hold.RequestID, "routed", grossCredits, in.Now)
 			if err != nil {
@@ -850,6 +883,8 @@ INSERT INTO routed_billing_charges (
 			GrossCredits:              grossCredits,
 			ProviderCredits:           0,
 			OperatorCredits:           grossCredits,
+			SupplierOfferID:           supplierOfferID,
+			SellerEarnedUSD:           sellerEarnedUSD,
 			SettleReason:              in.SettleReason,
 			ChargedAt:                 chargedAt,
 		}

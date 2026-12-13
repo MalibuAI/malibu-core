@@ -7964,6 +7964,16 @@ var gatewayEmittedErrorCodes = []string{
 	"invalid_ehbp_family", "routed_model_demo_unsupported",
 	// SPEC-006-R031 instant signup.
 	"invalid_email", "invalid_agent", "email_not_accepted", "email_sign_in_required", "instant_signup_disabled",
+	// Seller marketplace & admin payout queue.
+	"earnings_load_failed", "fail_payout_failed", "health_log_failed", "invalid_key",
+	"invalid_offer", "invalid_payout_address", "invalid_payout_transition", "invalid_query",
+	"invalid_seller_key", "invalid_tx_hash", "mark_paid_failed", "min_payout_not_met",
+	"no_available_earnings", "offer_delete_failed", "offer_not_found", "offer_restore_failed",
+	"offers_list_failed", "payout_address_required", "payout_cap_exceeded", "payout_not_found",
+	"payouts_load_failed", "payouts_not_configured", "provider_protocol_unsupported", "seller_auth_failed",
+	"seller_auth_unavailable", "seller_console_auth_required", "seller_key_not_allowed_on_buyer_route",
+	"seller_management_key_forbidden", "seller_marketplace_unavailable", "siwe_verification_failed",
+	"vault_decrypt_failed", "vendor_not_supported", "withdraw_failed",
 }
 
 // TestGatewayErrorCodeCompleteness closes L-R2-2 (round-2 3-lane re-audit):

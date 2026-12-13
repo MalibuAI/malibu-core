@@ -78,6 +78,7 @@ type admitResponse struct {
 	PromptCacheHitRatePerMtok   int64  `json:"prompt_cache_hit_rate_per_mtok"`
 	CompletionRateMtok          int64  `json:"completion_rate_per_mtok"`
 	GlobalMultiplierPPM         int64  `json:"global_multiplier_ppm"`
+	WholesaleApplied            bool   `json:"wholesale_applied,omitempty"`
 	VideoPricingMode            string `json:"video_pricing_mode,omitempty"`
 	VideoMaxUnits               int64  `json:"video_max_units,omitempty"`
 	VideoUnitRate               int64  `json:"video_unit_rate,omitempty"`
@@ -94,24 +95,28 @@ type closeRequest struct {
 	VideoInput         *billing.VideoInputUsage `json:"video_input,omitempty"`
 	UseBound           bool                     `json:"use_bound"`
 	SettleReason       string                   `json:"settle_reason"`
+	SupplierOfferID    string                   `json:"supplier_offer_id,omitempty"`
+	SellerEarnedUSD    float64                  `json:"seller_earned_usd,omitempty"`
 }
 
 type closeResponse struct {
-	ChargeID                  int64  `json:"charge_id"`
-	HoldID                    string `json:"hold_id"`
-	RequestID                 string `json:"request_id"`
-	Funding                   string `json:"funding"`
-	PromptTokens              int64  `json:"prompt_tokens"`
-	CachedPromptTokens        int64  `json:"cached_prompt_tokens"`
-	CompletionTokens          int64  `json:"completion_tokens"`
-	VideoPricingMode          string `json:"video_pricing_mode,omitempty"`
-	VideoBilledUnits          int64  `json:"video_billed_units,omitempty"`
-	VideoCredits              int64  `json:"video_credits,omitempty"`
-	VideoVisualTokensDeducted int64  `json:"video_visual_tokens_deducted,omitempty"`
-	GrossCredits              int64  `json:"gross_credits"`
-	ProviderCredits           int64  `json:"provider_credits"`
-	OperatorCredits           int64  `json:"operator_credits"`
-	SettleReason              string `json:"settle_reason"`
+	ChargeID                  int64   `json:"charge_id"`
+	HoldID                    string  `json:"hold_id"`
+	RequestID                 string  `json:"request_id"`
+	Funding                   string  `json:"funding"`
+	PromptTokens              int64   `json:"prompt_tokens"`
+	CachedPromptTokens        int64   `json:"cached_prompt_tokens"`
+	CompletionTokens          int64   `json:"completion_tokens"`
+	VideoPricingMode          string  `json:"video_pricing_mode,omitempty"`
+	VideoBilledUnits          int64   `json:"video_billed_units,omitempty"`
+	VideoCredits              int64   `json:"video_credits,omitempty"`
+	VideoVisualTokensDeducted int64   `json:"video_visual_tokens_deducted,omitempty"`
+	GrossCredits              int64   `json:"gross_credits"`
+	ProviderCredits           int64   `json:"provider_credits"`
+	OperatorCredits           int64   `json:"operator_credits"`
+	SupplierOfferID           string  `json:"supplier_offer_id,omitempty"`
+	SellerEarnedUSD           float64 `json:"seller_earned_usd,omitempty"`
+	SettleReason              string  `json:"settle_reason"`
 }
 
 func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -240,6 +245,7 @@ func (s *Service) handleAdmit(w http.ResponseWriter, r *http.Request) {
 		PromptCacheHitRatePerMtok:   hold.PromptCacheHitRatePerMtok,
 		CompletionRateMtok:          hold.CompletionRateMtok,
 		GlobalMultiplierPPM:         hold.GlobalMultiplierPPM,
+		WholesaleApplied:            hold.WholesaleApplied,
 		VideoPricingMode:            hold.VideoPricingMode,
 		VideoMaxUnits:               hold.VideoMaxUnits,
 		VideoUnitRate:               hold.VideoUnitRate,
@@ -263,6 +269,8 @@ func (s *Service) handleClose(w http.ResponseWriter, r *http.Request) {
 		VideoInput:         req.VideoInput,
 		UseBound:           req.UseBound,
 		SettleReason:       req.SettleReason,
+		SupplierOfferID:    req.SupplierOfferID,
+		SellerEarnedUSD:    req.SellerEarnedUSD,
 		Now:                s.now(),
 	})
 	if err != nil {
@@ -294,6 +302,8 @@ func (s *Service) handleClose(w http.ResponseWriter, r *http.Request) {
 		GrossCredits:              charge.GrossCredits,
 		ProviderCredits:           charge.ProviderCredits,
 		OperatorCredits:           charge.OperatorCredits,
+		SupplierOfferID:           charge.SupplierOfferID,
+		SellerEarnedUSD:           charge.SellerEarnedUSD,
 		SettleReason:              charge.SettleReason,
 	})
 }

@@ -1329,3 +1329,79 @@ auth:
 		t.Fatal("missing file accepted")
 	}
 }
+
+func TestSellerMarketplaceConfigLoad(t *testing.T) {
+	base := `
+auth:
+  key_hash: sha256
+  demo:
+    signing_secret: "fedcba9876543210fedcba9876543210"
+  oauth:
+    github:
+      client_id: "id"
+      client_secret: "secret"
+coordinator:
+  operator_key: "operator-key-0123456789abcdef"
+  service_token: "service-token-0123456789abcdef"
+storage:
+  driver: sqlite
+  db_path: "/var/lib/malibu/gateway.db"
+`
+	t.Setenv("MACPROVIDER_GATEWAY_SELLER_MARKETPLACE_ENABLED", "true")
+	t.Setenv("MACPROVIDER_GATEWAY_SELLER_MARKETPLACE_EGRESS_PROXY_URL", "https://egress.example.com:8443")
+
+	raw := base + `
+seller_marketplace:
+  enabled: false
+  reload_interval_s: 5
+  max_payout_per_tx_usd: 100
+  max_payout_per_day_usd: 500
+`
+	cfg, err := Load(writeTempConfig(t, raw))
+	if err != nil {
+		t.Fatalf("Load seller_marketplace config: %v", err)
+	}
+	if !cfg.SellerMarketplace.Enabled {
+		t.Fatalf("expected env override to enable seller_marketplace")
+	}
+	if cfg.SellerMarketplace.EgressProxyURL != "https://egress.example.com:8443" {
+		t.Fatalf("unexpected egress_proxy_url: %q", cfg.SellerMarketplace.EgressProxyURL)
+	}
+	if cfg.SellerMarketplace.ReloadIntervalSeconds != 15 {
+		t.Fatalf("expected reload_interval_s clamped to 15, got %d", cfg.SellerMarketplace.ReloadIntervalSeconds)
+	}
+	if got := cfg.SellerMarketplaceDBPath(); got != "/var/lib/malibu/seller_market.sqlite" {
+		t.Fatalf("SellerMarketplaceDBPath = %q, want /var/lib/malibu/seller_market.sqlite", got)
+	}
+
+	// Custom DBPath override.
+	t.Setenv("MACPROVIDER_GATEWAY_SELLER_MARKETPLACE_DB_PATH", "/data/custom_seller.db")
+	cfgCustom, err := Load(writeTempConfig(t, raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfgCustom.SellerMarketplaceDBPath() != "/data/custom_seller.db" {
+		t.Fatalf("expected env db_path override, got %q", cfgCustom.SellerMarketplaceDBPath())
+	}
+
+	// Validation errors when enabled.
+	t.Setenv("MACPROVIDER_GATEWAY_SELLER_MARKETPLACE_EGRESS_PROXY_URL", "")
+	badDayCap := base + `
+seller_marketplace:
+  enabled: true
+  max_payout_per_tx_usd: 500
+  max_payout_per_day_usd: 100
+`
+	if _, err := Load(writeTempConfig(t, badDayCap)); err == nil || !strings.Contains(err.Error(), "max_payout_per_day_usd") {
+		t.Fatalf("expected max_payout_per_day_usd validation error, got %v", err)
+	}
+
+	badProxy := base + `
+seller_marketplace:
+  enabled: true
+  egress_proxy_url: "ftp://bad.example.com"
+`
+	if _, err := Load(writeTempConfig(t, badProxy)); err == nil || !strings.Contains(err.Error(), "egress_proxy_url") {
+		t.Fatalf("expected egress_proxy_url validation error, got %v", err)
+	}
+}

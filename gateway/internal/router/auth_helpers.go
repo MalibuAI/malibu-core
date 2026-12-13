@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/augstar/macprovider-gateway/internal/auth"
+	"github.com/augstar/macprovider-gateway/internal/sellermarket"
 	"github.com/augstar/macprovider-gateway/internal/storage"
 )
 
@@ -549,6 +550,10 @@ func (s *Server) requireBearer(w http.ResponseWriter, r *http.Request) (storage.
 	token, ok := extractBearerToken(header)
 	if !ok || token == "" {
 		writeError(w, http.StatusUnauthorized, "authentication_error", "missing_bearer_token", "Missing bearer token")
+		return storage.KeyValidation{}, false
+	}
+	if sellermarket.IsSellerAPIKey(token) {
+		writeError(w, http.StatusForbidden, "permission_error", "seller_key_not_allowed_on_buyer_route", "Seller API keys cannot access buyer inference or billing routes")
 		return storage.KeyValidation{}, false
 	}
 	validation, err := s.keyMgr.Validate(r.Context(), s.store, token)

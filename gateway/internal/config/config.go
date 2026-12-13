@@ -36,9 +36,21 @@ type Config struct {
 	CORS          CORSConfig          `yaml:"cors"`
 	Routing       RoutingConfig       `yaml:"routing"`
 	Retry503      Retry503Config      `yaml:"retry_503"`
-	Explorer      ExplorerConfig      `yaml:"explorer"`
-	Features      FeaturesConfig      `yaml:"features"`
-	RouterBackend RouterBackendConfig `yaml:"router_backend"`
+	Explorer          ExplorerConfig          `yaml:"explorer"`
+	Features          FeaturesConfig          `yaml:"features"`
+	RouterBackend     RouterBackendConfig     `yaml:"router_backend"`
+	SellerMarketplace SellerMarketplaceConfig `yaml:"seller_marketplace"`
+}
+
+type SellerMarketplaceConfig struct {
+	Enabled                    bool    `yaml:"enabled" json:"enabled,omitempty"`
+	DBPath                     string  `yaml:"db_path" json:"db_path,omitempty"`
+	VaultKEKEnv                string  `yaml:"vault_kek_env" json:"vault_kek_env,omitempty"`
+	EgressProxyURL             string  `yaml:"egress_proxy_url" json:"egress_proxy_url,omitempty"`
+	ReloadIntervalSeconds      int     `yaml:"reload_interval_s" json:"reload_interval_s,omitempty"`
+	OperatorPayoutQueueEnabled bool    `yaml:"operator_payout_queue_enabled" json:"operator_payout_queue_enabled,omitempty"`
+	MaxPayoutPerTxUSD          float64 `yaml:"max_payout_per_tx_usd" json:"max_payout_per_tx_usd,omitempty"`
+	MaxPayoutPerDayUSD         float64 `yaml:"max_payout_per_day_usd" json:"max_payout_per_day_usd,omitempty"`
 }
 
 type RouterBackendConfig struct {
@@ -889,6 +901,14 @@ func Default() Config {
 			BreakerFailureThreshold: 5,
 			BreakerCooldownSeconds:  30,
 		},
+		SellerMarketplace: SellerMarketplaceConfig{
+			Enabled:                    false,
+			VaultKEKEnv:                "MALIBU_SELLER_VAULT_KEK",
+			ReloadIntervalSeconds:      20,
+			OperatorPayoutQueueEnabled: true,
+			MaxPayoutPerTxUSD:          500.0,
+			MaxPayoutPerDayUSD:         2500.0,
+		},
 	}
 }
 
@@ -939,6 +959,7 @@ func Load(path string) (Config, error) {
 			cfg.Features.RelayBlindRequests.MaxEncryptedRequestBytes = cfg.Limits.RequestBodyBytes
 		}
 	}
+	cfg.applySellerMarketplaceEnvOverrides()
 	if err := cfg.resolveEnv(); err != nil {
 		return Config{}, err
 	}
@@ -946,6 +967,42 @@ func Load(path string) (Config, error) {
 		return Config{}, err
 	}
 	return cfg, nil
+}
+
+func (c *Config) applySellerMarketplaceEnvOverrides() {
+	if raw := strings.TrimSpace(os.Getenv("MACPROVIDER_GATEWAY_SELLER_MARKETPLACE_ENABLED")); raw != "" {
+		switch strings.ToLower(raw) {
+		case "1", "true", "yes", "on":
+			c.SellerMarketplace.Enabled = true
+		case "0", "false", "no", "off":
+			c.SellerMarketplace.Enabled = false
+		}
+	}
+	if raw := strings.TrimSpace(os.Getenv("MACPROVIDER_GATEWAY_SELLER_MARKETPLACE_DB_PATH")); raw != "" {
+		c.SellerMarketplace.DBPath = raw
+	}
+	if raw := strings.TrimSpace(os.Getenv("MACPROVIDER_GATEWAY_SELLER_MARKETPLACE_EGRESS_PROXY_URL")); raw != "" {
+		c.SellerMarketplace.EgressProxyURL = raw
+	}
+	if c.SellerMarketplace.ReloadIntervalSeconds == 0 {
+		c.SellerMarketplace.ReloadIntervalSeconds = 20
+	} else if c.SellerMarketplace.ReloadIntervalSeconds < 15 {
+		c.SellerMarketplace.ReloadIntervalSeconds = 15
+	} else if c.SellerMarketplace.ReloadIntervalSeconds > 30 {
+		c.SellerMarketplace.ReloadIntervalSeconds = 30
+	}
+}
+
+// SellerMarketplaceDBPath returns the configured SQLite path for the seller
+// marketplace store, defaulting next to storage.db_path when unset.
+func (c Config) SellerMarketplaceDBPath() string {
+	if p := strings.TrimSpace(c.SellerMarketplace.DBPath); p != "" {
+		return p
+	}
+	if strings.TrimSpace(c.Storage.DBPath) != "" {
+		return filepath.Join(filepath.Dir(c.Storage.DBPath), "seller_market.sqlite")
+	}
+	return "seller_market.sqlite"
 }
 
 // LoadStoragePath reads only what -import-db needs from the config at path:
@@ -1362,6 +1419,23 @@ func (c Config) Validate() error {
 		if int64(longestRoutedSeconds)+60 > routedHoldReaperSeconds {
 			return fmt.Errorf("router_backend longest request bound (%ds, max of router_backend.timeout_s, timeouts.stream_ceiling_max_seconds, and effective non_stream_request_seconds) + 60s must not exceed coordinator routed hold reaper age (%ds)",
 				longestRoutedSeconds, routedHoldReaperSeconds)
+		}
+	}
+	if c.SellerMarketplace.Enabled {
+		if c.SellerMarketplace.MaxPayoutPerTxUSD <= 0 {
+			return fmt.Errorf("seller_marketplace.max_payout_per_tx_usd must be positive")
+		}
+		if c.SellerMarketplace.MaxPayoutPerDayUSD < c.SellerMarketplace.MaxPayoutPerTxUSD {
+			return fmt.Errorf("seller_marketplace.max_payout_per_day_usd must be >= seller_marketplace.max_payout_per_tx_usd")
+		}
+		if c.SellerMarketplace.ReloadIntervalSeconds < 15 || c.SellerMarketplace.ReloadIntervalSeconds > 30 {
+			return fmt.Errorf("seller_marketplace.reload_interval_s must be between 15 and 30")
+		}
+		if proxy := strings.TrimSpace(c.SellerMarketplace.EgressProxyURL); proxy != "" {
+			pu, err := url.Parse(proxy)
+			if err != nil || pu.Host == "" || (pu.Scheme != "http" && pu.Scheme != "https" && pu.Scheme != "socks5") {
+				return fmt.Errorf("seller_marketplace.egress_proxy_url must be a valid http, https, or socks5 URL")
+			}
 		}
 	}
 	if c.Timeouts.NonStreamRequestSeconds > 0 && c.Timeouts.NonStreamRequestSeconds < c.Timeouts.CoordinatorConnectSeconds {

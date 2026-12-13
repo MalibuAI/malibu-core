@@ -18,6 +18,7 @@ import (
 	"github.com/augstar/macprovider-gateway/internal/dbimport"
 	"github.com/augstar/macprovider-gateway/internal/instance"
 	"github.com/augstar/macprovider-gateway/internal/router"
+	"github.com/augstar/macprovider-gateway/internal/sellermarket"
 	"github.com/augstar/macprovider-gateway/internal/settlement/journal"
 	"github.com/augstar/macprovider-gateway/internal/storage"
 	"github.com/augstar/macprovider-gateway/internal/storage/sqlite"
@@ -170,6 +171,62 @@ func main() {
 		"settlement_journal_dir", journalDir,
 		"shutdown_drain", opts.ShutdownDrain.String())
 	slog.Info("gateway oauth", "github_oauth", cfg.Auth.GitHubOAuthEnabled)
+
+	var sellerRuntime *router.SellerMarketRuntime
+	if cfg.SellerMarketplace.Enabled {
+		sellerVault, err := sellermarket.NewVaultFromEnvName(cfg.SellerMarketplace.VaultKEKEnv)
+		if err != nil {
+			slog.Error("seller marketplace vault KEK initialization failed", "env", cfg.SellerMarketplace.VaultKEKEnv, "error", err)
+			os.Exit(1)
+		}
+		sellerDBPath := cfg.SellerMarketplaceDBPath()
+		sellerStore, err := sellermarket.OpenStore(ctx, sellerDBPath)
+		if err != nil {
+			slog.Error("open seller marketplace storage failed", "path", sellerDBPath, "error", err)
+			os.Exit(1)
+		}
+		defer func() {
+			if err := sellerStore.Close(); err != nil {
+				slog.Warn("close seller marketplace storage failed", "error", err)
+			}
+		}()
+		sellerHTTPClient, err := sellermarket.NewIsolatedSellerHTTPClient(sellermarket.TransportOptions{
+			ProxyURL: cfg.SellerMarketplace.EgressProxyURL,
+			Timeout:  sellermarket.DefaultProbeTimeout,
+		})
+		if err != nil {
+			slog.Error("seller marketplace HTTP transport initialization failed", "error", err)
+			os.Exit(1)
+		}
+		sellerProber, err := sellermarket.NewProber(sellerHTTPClient)
+		if err != nil {
+			slog.Error("seller marketplace prober initialization failed", "error", err)
+			os.Exit(1)
+		}
+		sellerBook := sellermarket.NewOrderBook(
+			sellerStore,
+			sellerVault,
+			time.Duration(cfg.SellerMarketplace.ReloadIntervalSeconds)*time.Second,
+		)
+		sellerAccrual := sellermarket.NewAccrualWorker(sellerStore, sellerBook, 512)
+		sellerRuntime = &router.SellerMarketRuntime{
+			Store:                    sellerStore,
+			Vault:                    sellerVault,
+			OrderBook:                sellerBook,
+			Prober:                   sellerProber,
+			Accrual:                  sellerAccrual,
+			HTTPClient:               sellerHTTPClient,
+			OperatorQueueEnabled:     cfg.SellerMarketplace.OperatorPayoutQueueEnabled,
+			AllowDevStubPayoutSigner: false,
+			MaxPayoutPerTxUSD:        cfg.SellerMarketplace.MaxPayoutPerTxUSD,
+			MaxPayoutPerDayUSD:       cfg.SellerMarketplace.MaxPayoutPerDayUSD,
+		}
+		slog.Info("seller marketplace initialized",
+			"db_path", sellerDBPath,
+			"reload_interval_s", cfg.SellerMarketplace.ReloadIntervalSeconds,
+			"operator_payout_queue", cfg.SellerMarketplace.OperatorPayoutQueueEnabled)
+	}
+
 	if *checkOnly {
 		return
 	}
@@ -188,6 +245,11 @@ func main() {
 	oauthClient := &http.Client{Timeout: 30 * time.Second}
 	oauth := auth.NewGitHubProvider(cfg.Auth.OAuth.GitHub, oauthClient)
 	gatewayRouter := newGatewayRouter(cfg, store, readStore, oauth, coordinatorClient, settlementJournal, router.WithCoordinatorTLSConfig(coordinatorTLS))
+	if sellerRuntime != nil {
+		gatewayRouter.SetSellerMarket(sellerRuntime)
+		sellerRuntime.OrderBook.Start(ctx)
+		sellerRuntime.Accrual.Start()
+	}
 	// #763: drain whatever the previous process left unsealed BEFORE
 	// listening, then keep draining on a ticker. Startup alone is not
 	// enough — the H7 failure is a logical double-failure inside a running
@@ -300,6 +362,10 @@ func main() {
 	// Background loops have already stopped (they all watch ctx); only the
 	// HTTP drain remains, so live streams finish and settle.
 	drainHTTPServer(httpServer, opts.ShutdownDrain)
+	if sellerRuntime != nil {
+		sellerRuntime.OrderBook.Stop()
+		sellerRuntime.Accrual.Stop()
+	}
 	slog.Info("gateway shutdown complete")
 }
 

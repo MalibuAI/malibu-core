@@ -124,6 +124,7 @@ type Server struct {
 	modelSlots     map[string]*modelSlots
 	modelSlotWait  time.Duration
 	routerBackend  *routerBackendManager
+	sellerMarket   *SellerMarketRuntime
 	createdAt      int64
 	routedMu       sync.Mutex
 	routedInFlight map[string]struct{}
@@ -432,6 +433,17 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("/v1/stats/genesis-leaderboard", s.withCORS(http.MethodGet, http.HandlerFunc(s.handlePublicStatsGenesisLeaderboard)))
 	mux.Handle("/v1/stats/flop-leaderboard", s.withCORS(http.MethodGet, http.HandlerFunc(s.handlePublicStatsFlopLeaderboard)))
 	mux.Handle("/v1/flop/", s.withCORSMethods([]string{http.MethodGet, http.MethodPost}, http.HandlerFunc(s.handleFlopProxy)))
+	mux.Handle("/v1/seller/providers", s.withCORS(http.MethodGet, http.HandlerFunc(s.handleSellerProviders)))
+	mux.Handle("/v1/seller/auth/challenge", s.withCORS(http.MethodGet, http.HandlerFunc(s.handleSellerAuthChallenge)))
+	mux.Handle("/v1/seller/auth/keys", s.withCORS(http.MethodPost, http.HandlerFunc(s.handleSellerAuthKeys)))
+	mux.Handle("/v1/seller/discover", s.withCORSMethods([]string{http.MethodPost}, http.HandlerFunc(s.handleSellerDiscover)))
+	mux.Handle("/v1/seller/offers", s.withCORSMethods([]string{http.MethodGet, http.MethodPost}, http.HandlerFunc(s.handleSellerOffers)))
+	mux.Handle("/v1/seller/offers/bulk", s.withCORSMethods([]string{http.MethodPost}, http.HandlerFunc(s.handleSellerOffers)))
+	mux.Handle("/v1/seller/offers/", s.withCORSMethods([]string{http.MethodPost, http.MethodPatch, http.MethodDelete}, http.HandlerFunc(s.handleSellerOfferItem)))
+	mux.Handle("/v1/seller/earnings", s.withCORS(http.MethodGet, http.HandlerFunc(s.handleSellerEarnings)))
+	mux.Handle("/v1/seller/health-log", s.withCORS(http.MethodGet, http.HandlerFunc(s.handleSellerHealthLog)))
+	mux.Handle("/v1/seller/payouts", s.withCORS(http.MethodGet, http.HandlerFunc(s.handleSellerPayouts)))
+	mux.Handle("/v1/seller/payouts/withdraw", s.withCORS(http.MethodPost, http.HandlerFunc(s.handleSellerPayoutWithdraw)))
 	mux.Handle("/v1/network-stats", s.withCORS(http.MethodGet, http.HandlerFunc(s.handlePublicStatsOverview)))
 	mux.Handle("/v1/feedback", s.withCORSWithCredentials(http.MethodPost, http.HandlerFunc(s.handleFeedback)))
 	mux.HandleFunc("/healthz", s.handleHealthz)
@@ -446,6 +458,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/admin/settlement/release-holds", s.handleSettlementReleaseHolds)
 	mux.HandleFunc("/admin/router-backend/status", s.handleRouterBackendStatus)
 	mux.HandleFunc("/admin/router-backend/reload", s.handleRouterBackendReload)
+	mux.HandleFunc("/admin/seller-payouts", s.handleAdminSellerPayouts)
+	mux.HandleFunc("/admin/seller-payouts/", s.handleAdminSellerPayoutAction)
 	if s.cfg.Explorer.Enabled {
 		mux.HandleFunc("/admin/explorer/buyers", s.handleExplorerBuyers)
 		mux.HandleFunc("/admin/explorer/buyers/", s.handleExplorerBuyerDetail)
@@ -2600,6 +2614,8 @@ var gatewayRetryableByCode = map[string]bool{
 	// Same class as ehbp_keys_unavailable: the TEE attestation route is
 	// unconfigured or its upstream is unusable for now.
 	"ehbp_attestation_unavailable": true,
+	// Seller marketplace coordinator lookup temporarily unavailable.
+	"seller_auth_unavailable": true,
 }
 
 // gatewayPermanentCodes is the explicit "yes, false is correct" allow-list
@@ -2838,6 +2854,39 @@ var gatewayPermanentCodes = map[string]bool{
 	"api_key_generation_failed":     true,
 	"wallet_login_failed":           true,
 	"invalid_json":                  true,
+	// Seller marketplace & admin payout queue permanent errors.
+	"earnings_load_failed":                  true,
+	"fail_payout_failed":                    true,
+	"health_log_failed":                     true,
+	"invalid_key":                           true,
+	"invalid_offer":                         true,
+	"invalid_payout_address":                true,
+	"invalid_payout_transition":             true,
+	"invalid_query":                         true,
+	"invalid_seller_key":                    true,
+	"invalid_tx_hash":                       true,
+	"mark_paid_failed":                      true,
+	"min_payout_not_met":                    true,
+	"no_available_earnings":                 true,
+	"offer_delete_failed":                   true,
+	"offer_not_found":                       true,
+	"offer_restore_failed":                  true,
+	"offers_list_failed":                    true,
+	"payout_address_required":               true,
+	"payout_cap_exceeded":                   true,
+	"payout_not_found":                      true,
+	"payouts_load_failed":                   true,
+	"payouts_not_configured":                true,
+	"provider_protocol_unsupported":         true,
+	"seller_auth_failed":                    true,
+	"seller_console_auth_required":          true,
+	"seller_key_not_allowed_on_buyer_route": true,
+	"seller_management_key_forbidden":       true,
+	"seller_marketplace_unavailable":        true,
+	"siwe_verification_failed":              true,
+	"vault_decrypt_failed":                  true,
+	"vendor_not_supported":                  true,
+	"withdraw_failed":                       true,
 }
 
 func gatewayRetryable(code string) bool {

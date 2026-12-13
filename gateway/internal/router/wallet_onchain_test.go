@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -575,4 +576,40 @@ func TestWalletDepositUnlockOptionBAndStripeRevocation(t *testing.T) {
 		t.Fatalf("expected 5s error backoff to suppress immediate retry, got %d HTTP calls", balCalls.Load()-errCallsBefore)
 	}
 	balStatus.Store(http.StatusOK)
+
+	// 5 concurrent probePrepaidBalanceAndNote calls coalesce to 1 upstream request and all return true.
+	_, _, wCoalesce := loginNewEVM(t, h)
+	balBody.Store(`{"paid":"2.000000","available":"2.000000"}`)
+	gate := make(chan struct{})
+	entered := make(chan struct{}, 1)
+	slowClient := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/internal/prepaid/balance" {
+			select {
+			case entered <- struct{}{}:
+			default:
+			}
+			<-gate
+		}
+		return client.Transport.RoundTrip(r)
+	})}
+	slowSrv := New(cfg, store, nil, WithHTTPClient(slowClient), WithNow(func() time.Time { return time.Unix(0, nowNano.Load()).UTC() }))
+	cBefore := balCalls.Load()
+	var wg sync.WaitGroup
+	var trueCount atomic.Int32
+	for i := 0; i < 5; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if slowSrv.probePrepaidBalanceAndNote(ctx, wCoalesce.AccountID) {
+				trueCount.Add(1)
+			}
+		}()
+	}
+	<-entered
+	time.Sleep(5 * time.Millisecond)
+	close(gate)
+	wg.Wait()
+	if trueCount.Load() != 5 || balCalls.Load()-cBefore != 1 {
+		t.Fatalf("expected 5 true results from 1 coalesced HTTP probe, got trues=%d calls=%d", trueCount.Load(), balCalls.Load()-cBefore)
+	}
 }

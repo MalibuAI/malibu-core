@@ -50,6 +50,7 @@ const (
 	baseHDReconcileTickBudget   = 8 * time.Second
 	baseHDPerAddressTimeout     = 2 * time.Second
 	baseHDScanOverlapBlocks     = 3
+	baseHDMaxScanBlocksPerTick  = 500
 	tronWatchPerTick            = 20
 	tronWatchWindow             = 2 * time.Hour
 	tronVerifyPerTick           = 10
@@ -706,7 +707,7 @@ func (s *Service) reconcileBaseHDDeposits(ctx context.Context, bs BaseHDDepositS
 			discoveredSet map[string]bool
 		)
 		if from <= confirmedTip {
-			to := min(confirmedTip, from+500-1)
+			to := min(confirmedTip, from+baseHDMaxScanBlocksPerTick-1)
 			discovered, effTo, discErr := s.discoverBaseHDTxHashesAdaptive(addrCtx, addr.DepositAddressLow, from, to)
 			if discErr != nil {
 				addrCancel()
@@ -727,7 +728,11 @@ func (s *Service) reconcileBaseHDDeposits(ctx context.Context, bs BaseHDDepositS
 		}
 
 		// Include prior below_min_deposit rejections eligible under a lowered min_deposit_credits.
-		if reeval, rErr := bs.ReevaluableBaseHDRejectedTxHashes(addrCtx, addr.AccountID, s.baseHDMinDepositCredits, baseHDVerifyPerAddressTick); rErr == nil && len(reeval) > 0 {
+		if reeval, rErr := bs.ReevaluableBaseHDRejectedTxHashes(addrCtx, addr.AccountID, s.baseHDMinDepositCredits, baseHDVerifyPerAddressTick); rErr != nil {
+			if ctx.Err() == nil {
+				s.cfg.Logger.Warn().Err(rErr).Str("account_id", addr.AccountID).Msg("base hd re-evaluable rejected hash lookup failed")
+			}
+		} else if len(reeval) > 0 {
 			seen := make(map[string]struct{}, len(candidates)+len(reeval))
 			for _, h := range candidates {
 				seen[h] = struct{}{}
@@ -914,6 +919,9 @@ func (s *Service) discoverBaseHDTxHashes(ctx context.Context, payToLower string,
 	return out, nil
 }
 
+// createBaseHDDepositIntent handles address-mode Base USDC deposit intent creation
+// via the dedicated Base HD rail. It returns handled=true when it writes a response,
+// or handled=false when the store lacks BaseHDDepositStore so the caller can fall through.
 func (s *Service) createBaseHDDepositIntent(w http.ResponseWriter, r *http.Request, accountID string) bool {
 	bs, ok := s.store.(BaseHDDepositStore)
 	if !ok || !s.baseHDOpen() {

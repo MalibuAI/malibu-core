@@ -159,8 +159,9 @@ type Server struct {
 	imageDrain             imageDrainState
 	prepaidZeroProbeMu     sync.Mutex
 	prepaidZeroProbe       map[string]time.Time
+	prepaidZeroProbeEpoch  map[string]uint64
 	prepaidWalletSyncProbe map[string]time.Time
-	prepaidProbeInFlight   map[string]struct{}
+	prepaidProbeInFlight   map[string]*prepaidProbeCall
 	rateCardDerivedMu      sync.Mutex
 	rateCardDerived        *publicRateCardDerivedCache
 

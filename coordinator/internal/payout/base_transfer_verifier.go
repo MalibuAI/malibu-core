@@ -174,35 +174,12 @@ func (v *BaseTransferVerifier) VerifyBaseUSDCTransfer(ctx context.Context, txHas
 	)
 
 	for i, c := range v.clients {
-		chainID, err := c.ChainID(ctx)
+		receipt, err := confirmedBaseReceipt(ctx, c, wantTx, minConf)
 		if err != nil {
-			return false, fmt.Errorf("payout: chainId(%s): %w", c.Label(), err)
-		}
-		if chainID != 8453 {
-			return false, fmt.Errorf("payout: unexpected chain id %d on %s (want 8453)", chainID, c.Label())
-		}
-		receipt, err := c.TransactionReceipt(ctx, wantTx)
-		if err != nil {
-			return false, fmt.Errorf("payout: receipt(%s): %w", c.Label(), err)
-		}
-		if receipt == nil {
-			return false, fmt.Errorf("payout: receipt not indexed yet on %s", c.Label())
-		}
-		if gotTx := strings.ToLower(strings.TrimSpace(receipt.TxHash)); gotTx != wantTx {
-			return false, fmt.Errorf("payout: receipt txHash mismatch on %s", c.Label())
-		}
-		head, err := c.BlockNumber(ctx)
-		if err != nil {
-			return false, fmt.Errorf("payout: blockNumber(%s): %w", c.Label(), err)
-		}
-		if head < receipt.BlockNumber || (head-receipt.BlockNumber+1) < minConf {
-			return false, fmt.Errorf("payout: insufficient confirmations on %s (block=%d head=%d want=%d)", c.Label(), receipt.BlockNumber, head, minConf)
+			return false, err
 		}
 		fromLower, amt, ok := ParseUSDCTransferReceipt(receipt, wantTo)
 		bh := strings.ToLower(strings.TrimSpace(receipt.BlockHash))
-		if bh == "" {
-			return false, fmt.Errorf("payout: empty receipt blockHash on %s", c.Label())
-		}
 		if i == 0 {
 			refFrom = fromLower
 			refBlockHash = bh
@@ -218,4 +195,162 @@ func (v *BaseTransferVerifier) VerifyBaseUSDCTransfer(ctx context.Context, txHas
 		return false, nil
 	}
 	return true, nil
+}
+
+// VerifyBaseTxInvalidated proves across >= 2 independent Base mainnet RPCs that txHash from
+// expectedFrom can no longer deliver value: either (1) txHash itself reverted unanimously on-chain
+// (Status == 0, BlockNumber >= minBlock, cancelTxHash == ""), or (2) txHash is unanimously absent
+// from receipts and mempool across all RPCs AND cancelTxHash is a unanimously confirmed 0-data/0-log
+// self-transfer at expectedNonce (BlockNumber >= minBlock, Status == 1, From == To == expectedFrom).
+//
+// Security precondition: when cancelTxHash != "", txHash must be absent across RPCs so it cannot
+// independently attest its own sender or nonce on-chain. Callers MUST derive expectedFrom and
+// expectedNonce exclusively from the persisted submission record (never from untrusted input).
+func (v *BaseTransferVerifier) VerifyBaseTxInvalidated(ctx context.Context, txHash, expectedFrom string, expectedNonce int64, cancelTxHash string, minBlock uint64) (bool, error) {
+	wantTx := strings.ToLower(strings.TrimSpace(txHash))
+	wantFrom := strings.ToLower(strings.TrimSpace(expectedFrom))
+	wantCancel := strings.ToLower(strings.TrimSpace(cancelTxHash))
+	if v == nil || len(v.clients) < 2 || wantTx == "" || wantFrom == "" || minBlock == 0 || (wantCancel != "" && expectedNonce < 0) {
+		return false, errors.New("payout: base transfer verifier requires >=2 rpc clients and valid invalidation args")
+	}
+	if wantCancel != "" && wantCancel == wantTx {
+		return false, nil
+	}
+	minConf := v.minConfirmations
+	if minConf == 0 {
+		minConf = defaultSellerTransferMinConfirmations
+	}
+	if wantCancel == "" {
+		var refBlockNum, refStatus uint64
+		var refBlockHash, refFrom string
+		for i, c := range v.clients {
+			rec, tx, err := confirmedBaseTxAndReceipt(ctx, c, wantTx, minConf, "reverted")
+			if err != nil {
+				return false, err
+			}
+			bh := strings.ToLower(strings.TrimSpace(rec.BlockHash))
+			fromLower := strings.ToLower(strings.TrimSpace(tx.From))
+			if i == 0 {
+				refBlockNum, refBlockHash, refStatus, refFrom = rec.BlockNumber, bh, rec.Status, fromLower
+			} else if rec.BlockNumber != refBlockNum || bh != refBlockHash || rec.Status != refStatus || fromLower != refFrom {
+				return false, fmt.Errorf("payout: rpc consensus disagreement on %s", wantTx)
+			}
+		}
+		return refStatus == 0 && refBlockNum >= minBlock && refFrom == wantFrom, nil
+	}
+
+	var refBlockNum, refStatus, refNonce uint64
+	var refBlockHash, refFrom, refTo string
+	var refInputLen, refLogsLen int
+	for i, c := range v.clients {
+		if err := requireBaseChainID(ctx, c); err != nil {
+			return false, err
+		}
+		if rec, err := c.TransactionReceipt(ctx, wantTx); err != nil {
+			if !isTxNotFoundRPCError(err) {
+				return false, fmt.Errorf("payout: receipt(%s): %w", c.Label(), err)
+			}
+		} else if rec != nil {
+			return false, nil
+		}
+		if tx, err := c.TransactionByHash(ctx, wantTx); err != nil {
+			if !isTxNotFoundRPCError(err) {
+				return false, fmt.Errorf("payout: txByHash(%s): %w", c.Label(), err)
+			}
+		} else if tx != nil {
+			return false, fmt.Errorf("payout: original tx still in mempool on %s", c.Label())
+		}
+		cRec, cTx, err := confirmedBaseTxAndReceipt(ctx, c, wantCancel, minConf, "cancel")
+		if err != nil {
+			return false, err
+		}
+		bh := strings.ToLower(strings.TrimSpace(cRec.BlockHash))
+		fromLower := strings.ToLower(strings.TrimSpace(cTx.From))
+		toLower := strings.ToLower(strings.TrimSpace(cTx.To))
+		if i == 0 {
+			refBlockNum, refBlockHash, refStatus = cRec.BlockNumber, bh, cRec.Status
+			refFrom, refTo, refNonce = fromLower, toLower, cTx.Nonce
+			refInputLen, refLogsLen = len(cTx.Input), len(cRec.Logs)
+		} else if cRec.BlockNumber != refBlockNum || bh != refBlockHash || cRec.Status != refStatus ||
+			fromLower != refFrom || toLower != refTo || cTx.Nonce != refNonce ||
+			len(cTx.Input) != refInputLen || len(cRec.Logs) != refLogsLen {
+			return false, fmt.Errorf("payout: rpc consensus disagreement on cancel tx %s", wantCancel)
+		}
+	}
+	return refStatus == 1 && refBlockNum >= minBlock && refFrom == wantFrom && refTo == wantFrom &&
+		refNonce == uint64(expectedNonce) && refInputLen == 0 && refLogsLen == 0, nil
+}
+
+func isTxNotFoundRPCError(err error) bool {
+	var rpcErr *RPCError
+	if !errors.As(err, &rpcErr) {
+		return false
+	}
+	msg := strings.ToLower(rpcErr.Message)
+	return strings.Contains(msg, "transaction not found") || strings.Contains(msg, "tx not found") || strings.Contains(msg, "unknown transaction")
+}
+
+func confirmedBaseTxAndReceipt(ctx context.Context, c RPCClient, wantTx string, minConf uint64, label string) (*Receipt, *Transaction, error) {
+	rec, err := confirmedBaseReceipt(ctx, c, wantTx, minConf)
+	if err != nil {
+		return nil, nil, err
+	}
+	tx, err := c.TransactionByHash(ctx, wantTx)
+	if err != nil {
+		return nil, nil, fmt.Errorf("payout: %s txByHash(%s): %w", label, c.Label(), err)
+	}
+	if tx == nil || !strings.EqualFold(strings.TrimSpace(tx.Hash), wantTx) {
+		return nil, nil, fmt.Errorf("payout: %s tx missing or hash mismatch on %s", label, c.Label())
+	}
+	if tx.ChainID != 0 && tx.ChainID != 8453 {
+		return nil, nil, fmt.Errorf("payout: %s tx chain id %d on %s (want 8453)", label, tx.ChainID, c.Label())
+	}
+	if rec.From != "" && !strings.EqualFold(strings.TrimSpace(rec.From), strings.TrimSpace(tx.From)) {
+		return nil, nil, fmt.Errorf("payout: %s receipt/tx sender mismatch on %s", label, c.Label())
+	}
+	if rec.To != "" && !strings.EqualFold(strings.TrimSpace(rec.To), strings.TrimSpace(tx.To)) {
+		return nil, nil, fmt.Errorf("payout: %s receipt/tx recipient mismatch on %s", label, c.Label())
+	}
+	return rec, tx, nil
+}
+
+func requireBaseChainID(ctx context.Context, c RPCClient) error {
+	if c == nil {
+		return errors.New("payout: nil rpc client")
+	}
+	chainID, err := c.ChainID(ctx)
+	if err != nil {
+		return fmt.Errorf("payout: chainId(%s): %w", c.Label(), err)
+	}
+	if chainID != 8453 {
+		return fmt.Errorf("payout: unexpected chain id %d on %s (want 8453)", chainID, c.Label())
+	}
+	return nil
+}
+
+func confirmedBaseReceipt(ctx context.Context, c RPCClient, wantTx string, minConf uint64) (*Receipt, error) {
+	if err := requireBaseChainID(ctx, c); err != nil {
+		return nil, err
+	}
+	receipt, err := c.TransactionReceipt(ctx, wantTx)
+	if err != nil {
+		return nil, fmt.Errorf("payout: receipt(%s): %w", c.Label(), err)
+	}
+	if receipt == nil {
+		return nil, fmt.Errorf("payout: receipt not indexed yet on %s", c.Label())
+	}
+	if !strings.EqualFold(strings.TrimSpace(receipt.TxHash), wantTx) {
+		return nil, fmt.Errorf("payout: receipt txHash mismatch on %s", c.Label())
+	}
+	head, err := c.BlockNumber(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("payout: blockNumber(%s): %w", c.Label(), err)
+	}
+	if head < receipt.BlockNumber || (head-receipt.BlockNumber+1) < minConf {
+		return nil, fmt.Errorf("payout: insufficient confirmations on %s (block=%d head=%d want=%d)", c.Label(), receipt.BlockNumber, head, minConf)
+	}
+	if strings.TrimSpace(receipt.BlockHash) == "" {
+		return nil, fmt.Errorf("payout: empty receipt blockHash on %s", c.Label())
+	}
+	return receipt, nil
 }

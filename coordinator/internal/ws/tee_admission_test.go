@@ -296,3 +296,12 @@ func TestTEEClaimAuthenticated(t *testing.T) {
 		}
 	}
 }
+
+// The largest accepted tee_evidence must fit in the handshake read limit with
+// room for the rest of the hello (keys, identity, attestation fields).
+func TestTEEEvidenceFitsHandshakeLimit(t *testing.T) {
+	const headroom = 64 << 10
+	if int64(maxTEEEvidenceBytes)+headroom > maxHandshakeMessageBytes {
+		t.Fatalf("tee_evidence max %d + %d headroom exceeds handshake limit %d", maxTEEEvidenceBytes, headroom, maxHandshakeMessageBytes)
+	}
+}

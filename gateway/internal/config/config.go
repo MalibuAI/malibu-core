@@ -439,7 +439,7 @@ type QuotasConfig struct {
 	InstantSignupRequestRatePerSecond int `yaml:"instant_signup_request_rate_per_second"`
 	// FreeAccountConcurrency caps concurrent in-flight requests per account
 	// serving on free daily allowance without spendable paid/promo credit
-	// (covering regular GitHub/wallet free accounts as well as acct_inst_*).
+	// (covering regular OAuth and dual-identity free accounts as well as acct_inst_*).
 	// Paid/funded, wholesale, and model-exempt accounts keep normal limits.
 	// 0 disables the free-tier concurrency cap.
 	FreeAccountConcurrency int  `yaml:"free_account_concurrency"`

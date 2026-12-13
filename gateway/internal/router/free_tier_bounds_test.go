@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/augstar/macprovider-gateway/internal/config"
+	"github.com/augstar/macprovider-gateway/internal/storage"
 )
 
 // TestFreeTierAccountConcurrencyCapAndFundedLift verifies that a regular
@@ -420,5 +421,59 @@ func TestFreeTierTopUpAndDepositTxLiftWithoutBalanceCall(t *testing.T) {
 	}
 	if got := srv.concurrencyLimitForAccount("acct_regular_deposit_tx"); got != 10 {
 		t.Fatalf("deposit-tx account concurrency=%d want 10", got)
+	}
+}
+
+func TestWalletPrepaidOnlyQuotaCacheAndBoundsExemption(t *testing.T) {
+	_, store, _, cfg := newRetryHarness(t, nil, func(c *config.Config) {
+		c.Quotas.AccountConcurrency = 10
+		c.Quotas.FreeAccountConcurrency = 2
+		c.Timeouts.FreeStreamMaxSeconds = 180
+	})
+
+	ctx := context.Background()
+	if err := store.CreateAccount(ctx, storage.Account{
+		AccountID:        "acct_wallet_prepaid_bounds",
+		Status:           "active",
+		QuotaClass:       "prepaid",
+		ConcurrencyClass: "default",
+		CreatedAt:        time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("CreateAccount: %v", err)
+	}
+
+	srv := New(cfg, store, nil)
+	fullCeiling := srv.effectiveStreamCeiling(32768, 0, false)
+	if fullCeiling <= 180*time.Second {
+		t.Fatalf("precondition: fullCeiling=%s want > 180s", fullCeiling)
+	}
+
+	if srv.isFreeAccountBounded("acct_wallet_prepaid_bounds") {
+		t.Fatal("wallet prepaid account should be exempt from free-tier bounds")
+	}
+	if got := srv.concurrencyLimitForAccount("acct_wallet_prepaid_bounds"); got != 10 {
+		t.Fatalf("wallet prepaid concurrency=%d want 10", got)
+	}
+	if got := srv.effectiveStreamCeilingForAccount("acct_wallet_prepaid_bounds", "llama", 32768, 0, false); got != fullCeiling {
+		t.Fatalf("wallet prepaid stream ceiling=%s want %s", got, fullCeiling)
+	}
+
+	// Verify the cached entry serves subsequent checks without re-reading the DB.
+	v, ok := srv.prepaidOnlyQuota.Load("acct_wallet_prepaid_bounds")
+	if !ok {
+		t.Fatal("expected prepaidOnlyQuota cache entry to be populated")
+	}
+	if entry := v.(prepaidOnlyEntry); !entry.prepaid {
+		t.Fatalf("expected cached prepaid=true, got %+v", entry)
+	}
+
+	// Simulate an account whose identity link flips knownQuotaClass to "default":
+	// observing the fresh knownQuotaClass updates the cache immediately.
+	prepaid, err := srv.isPrepaidOnlyQuota(ctx, "acct_wallet_prepaid_bounds", "default")
+	if err != nil || prepaid {
+		t.Fatalf("isPrepaidOnlyQuota(..., default) = (%v, %v), want (false, nil)", prepaid, err)
+	}
+	if !srv.isFreeAccountBounded("acct_wallet_prepaid_bounds") {
+		t.Fatal("expected default quota class with no funding to enter free-tier bounds immediately after knownQuotaClass refresh")
 	}
 }

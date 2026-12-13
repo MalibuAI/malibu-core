@@ -96,7 +96,7 @@
     },
     "billing-settlement": {
       "spec_file": "golden/specs/billing-settlement.spec.json",
-      "spec_sha256": "c515a82d43a2a7f7ceb75ef6aaed6b42f3133f6abc0687a3102db85a4b0f5a3d",
+      "spec_sha256": "f5f7e5dc9cdb44f226fd7001aaac27fb39afc834b3668298c1de8f2211af0d03",
       "broken_config": "golden/specs/billing-settlement.broken.json",
       "broken_sha256": "3cdee64440cdbf409e223ef11fde795d5d99d6367b5ae6186a217205886fe893",
       "modeled_files": [
@@ -108,6 +108,7 @@
         "coordinator/internal/billing/balance_alert.go",
         "coordinator/internal/billing/prepaid.go",
         "coordinator/internal/billing/prepaid_direct.go",
+        "coordinator/internal/billing/prepaid_base_hd.go",
         "coordinator/internal/billing/prepaid_tron.go",
         "coordinator/internal/billing/prepaid_stripe.go",
         "coordinator/internal/billing/promo_credits.go",
@@ -121,6 +122,7 @@
         "coordinator/internal/payout/account_eip712.go",
         "coordinator/internal/payout/transfer_receipt.go",
         "coordinator/internal/prepaid/chain.go",
+        "coordinator/internal/prepaid/base_hd.go",
         "coordinator/internal/prepaid/key_budgets.go",
         "coordinator/internal/prepaid/balance_alerts.go",
         "coordinator/internal/webhook/webhook.go",

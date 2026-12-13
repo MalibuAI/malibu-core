@@ -1,6 +1,6 @@
 # SPEC-052 - Prepaid Wallet Balance
 
-**Version:** 0.8.0
+**Version:** 0.9.0
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/Augustas11/macprovider/issues/2644
@@ -9,7 +9,7 @@ Issue: https://github.com/Augustas11/macprovider/issues/2644
 {
   "spec_id": "SPEC-052",
   "title": "Prepaid Wallet Balance",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "path": "specs/SPEC-052-prepaid-wallet-balance.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -103,10 +103,12 @@ credit.
 ### SPEC-052-R005 - Account surface
 
 `GET /v1/balance` returns paid, spent, held and available balance, along with
-`deposit_rails` (listing enabled rails among `base_usdc` and `tron_trc20`) and,
-when the Tron TRC-20 USDT rail is enabled, the `tron_trc20` rail descriptor
-(`enabled`, `chain`, `asset`, `usdt_contract`, `min_confirmations`,
-`min_deposit_usdt`, `min_deposit_units`) as specified in **SPEC-053-R006**.
+`deposit_rails` (listing enabled rails among `base_usdc` and `tron_trc20`),
+optional `base_hd` watch-only BIP-44 Base USDC address metadata
+(`SPEC-053-R007`), and when the Tron TRC-20 USDT rail is enabled, the
+`tron_trc20` rail descriptor (`enabled`, `chain`, `asset`, `usdt_contract`,
+`min_confirmations`, `min_deposit_usdt`, `min_deposit_units`) as specified in
+**SPEC-053-R006**.
 `POST /v1/balance/account` issues an API key without a sign-in. It counts toward
 the SPEC-006 signup limit and closes with signup. Such an account has no free quota, and its key is the only way to
 its balance. The key is issued before any payment and never in exchange for a
@@ -398,6 +400,7 @@ one wallet top-up followed by one paid request through the Malibu gateway.
 
 ## 5. Changelog
 
+- 0.9.0 - Document optional `base_hd` per-account watch-only BIP-44 Base USDC deposit descriptor on `GET /v1/balance` (cross-referenced to SPEC-053-R007).
 - 0.8.0 - Align SPEC-052-R008 Stripe default minimum top-up to `$9.00` (matching the `$9` Starter Plan), expose bounded Malibu Plans `preset_amounts_usd` (`$9/$19/$49/$149`) on `GET /v1/balance`, and fix fallback Checkout redirect URLs to `/console/balance/?stripe=success|cancel` on allowlisted `malibu.tech` origins.
 - 0.7.1 - Track monotonic unspent crypto headroom (`prepaid_crypto_headroom`) across crypto deposit credits and fleet/routed/media USDC charges for symmetric SPEC-052-R008 affiliate/seller eligibility (`debitCryptoHeadroomTx` / `creditCryptoHeadroomTx`).
 - 0.7.0 - Extend SPEC-052-R006 with per-key `allowed_models` allowlists (`403 model_not_allowed_for_key`), rolling UTC `budget_interval` (`none`|`daily`|`weekly`|`monthly`) atomic rollover, SSRF-safe HMAC-signed `spend_alert_webhook_url` + `spend_alert_thresholds_pct` with once-per-period deduplication, and extended `current_key_locked` enforcement across all new fields.

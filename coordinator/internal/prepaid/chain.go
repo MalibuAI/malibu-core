@@ -154,12 +154,16 @@ func topicsEqual(got []string, want ...string) bool {
 	return true
 }
 
-var errDirectTransferNotCreditable = errors.New("transaction does not contain a confirmed Base USDC transfer to deposit address")
+var (
+	errDirectTransferNotCreditable = errors.New("transaction does not contain a confirmed Base USDC transfer to deposit address")
+	errBaseHDBelowMinDeposit       = errors.New("transaction Base USDC transfer amount is below minimum deposit")
+)
 
 type directTransferVerification struct {
 	fromLower     string
 	amountCredits int64
 	blockNumber   uint64
+	confirmations uint64
 	final         bool
 	retryable     bool
 	err           error
@@ -218,6 +222,109 @@ func verifyDirectTransferTx(ctx context.Context, rpcs []chain, txHash, payTo str
 		fromLower:     fromLower,
 		amountCredits: amountCredits,
 		blockNumber:   blockNumber,
+		final:         true,
+		retryable:     false,
+	}
+}
+
+// verifyBaseHDTransferTx checks ALL configured Base RPC endpoints (>= 2)
+// to verify txHash transfers at least minDepositCredits of Base USDC to
+// payToLower with at least minConfirmations (>= 2) and full multi-RPC consensus.
+func verifyBaseHDTransferTx(
+	ctx context.Context,
+	rpcs []chain,
+	txHash, payToLower string,
+	minConfirmations int,
+	minDepositCredits int64,
+) directTransferVerification {
+	if len(rpcs) < 2 {
+		return directTransferVerification{retryable: true, err: errors.New("at least two Base RPC endpoints are required")}
+	}
+	if minConfirmations < confirmations {
+		minConfirmations = confirmations
+	}
+	var (
+		firstOK       bool
+		fromLower     string
+		amountCredits int64
+		blockNumber   uint64
+		minConfs      uint64
+		hintBlock     uint64
+	)
+	for i, rpc := range rpcs {
+		head, err := rpc.BlockNumber(ctx)
+		if err != nil {
+			return directTransferVerification{blockNumber: hintBlock, retryable: true, err: err}
+		}
+		receipt, err := rpc.TransactionReceipt(ctx, txHash)
+		if err != nil {
+			return directTransferVerification{blockNumber: hintBlock, retryable: true, err: err}
+		}
+		if receipt != nil && (hintBlock == 0 || receipt.BlockNumber < hintBlock) {
+			hintBlock = receipt.BlockNumber
+		}
+		if receipt == nil || receipt.BlockNumber == 0 {
+			return directTransferVerification{blockNumber: hintBlock, final: false, retryable: true}
+		}
+		var confs uint64
+		if head >= receipt.BlockNumber {
+			confs = head - receipt.BlockNumber
+		}
+		if i == 0 || confs < minConfs {
+			minConfs = confs
+		}
+		sender, amt, ok := payout.ParseUSDCTransferReceipt(receipt, payToLower)
+		if i == 0 {
+			firstOK, fromLower, amountCredits, blockNumber = ok, sender, amt, receipt.BlockNumber
+			continue
+		}
+		if ok != firstOK || receipt.BlockNumber != blockNumber || (ok && (sender != fromLower || amt != amountCredits)) {
+			blk := hintBlock
+			if blockNumber > 0 && (blk == 0 || blockNumber < blk) {
+				blk = blockNumber
+			}
+			return directTransferVerification{
+				blockNumber:   blk,
+				confirmations: minConfs,
+				final:         false,
+				retryable:     true,
+				err:           errors.New("Base RPC endpoints disagree about transfer transaction"),
+			}
+		}
+	}
+	if minConfs < uint64(minConfirmations) {
+		return directTransferVerification{
+			blockNumber:   blockNumber,
+			confirmations: minConfs,
+			final:         false,
+			retryable:     true,
+		}
+	}
+	if !firstOK {
+		return directTransferVerification{
+			blockNumber:   blockNumber,
+			confirmations: minConfs,
+			final:         true,
+			retryable:     false,
+			err:           errDirectTransferNotCreditable,
+		}
+	}
+	if minDepositCredits > 0 && amountCredits < minDepositCredits {
+		return directTransferVerification{
+			fromLower:     fromLower,
+			amountCredits: amountCredits,
+			blockNumber:   blockNumber,
+			confirmations: minConfs,
+			final:         true,
+			retryable:     false,
+			err:           errBaseHDBelowMinDeposit,
+		}
+	}
+	return directTransferVerification{
+		fromLower:     fromLower,
+		amountCredits: amountCredits,
+		blockNumber:   blockNumber,
+		confirmations: minConfs,
 		final:         true,
 		retryable:     false,
 	}

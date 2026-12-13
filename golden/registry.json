@@ -134,7 +134,9 @@
         "coordinator/internal/auth/apptrack_referral_mints.go",
         "coordinator/internal/auth/onboarding_funnel.go",
         "coordinator/internal/providerid/providerid.go",
-        "coordinator/internal/pool/provider.go"
+        "coordinator/internal/pool/provider.go",
+        "coordinator/internal/pool/tee_attestation.go",
+        "coordinator/internal/ws/tee_admission.go"
       ],
       "formal_spec": "golden/specs/provider-onboarding.spec.json",
       "broken_config": "golden/specs/provider-onboarding.broken.json",

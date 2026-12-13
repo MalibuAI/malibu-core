@@ -141,9 +141,18 @@ class ComponentReuseTests(unittest.TestCase):
         decisions = self.decide()
         self.assertEqual(decisions["COORDINATOR_EMBEDDED_VERSION"], "v1.8.41")
 
+    def test_components_cover_every_local_replace(self):
+        import re
+
+        for name, (_asset, dirs) in reuse.COMPONENTS.items():
+            gomod = (REPO / name / "go.mod").read_text()
+            local = set(re.findall(r"=>\s*\.\./([A-Za-z0-9_.-]+)", gomod))
+            self.assertTrue(local <= set(dirs), f"{name}: {sorted(local - set(dirs))} missing from COMPONENTS")
+
     def test_source_digest_binds_toolchain_and_every_local_module(self):
         dirs = reuse.COMPONENTS["coordinator"][1]
         self.assertIn("ehbp", dirs)
+        self.assertIn("verify", dirs)
         other = reuse.source_digest(REPO, self.commit, "go version go1.26 linux/amd64", dirs)
         self.assertNotEqual(other, self.digests["coordinator"])
         self.assertNotEqual(self.digests["coordinator"], self.digests["gateway"])

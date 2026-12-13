@@ -27,7 +27,7 @@
     },
     "provider-onboarding": {
       "spec_file": "golden/specs/provider-onboarding.spec.json",
-      "spec_sha256": "59cfaa59aa3c28a69ebcf88959aee62bf6898285985a5dade015207f91d5023a",
+      "spec_sha256": "a6563922fbff19042d0446e620f24670a5f0d58633aaea05f9dc54f9aad0a59a",
       "broken_config": "golden/specs/provider-onboarding.broken.json",
       "broken_sha256": "f23e81bbe31f4caef3ced148893031b6dd5a243e76212ed107998626552f12dd",
       "modeled_files": [
@@ -39,7 +39,9 @@
         "coordinator/internal/auth/apptrack_referral_mints.go",
         "coordinator/internal/auth/onboarding_funnel.go",
         "coordinator/internal/providerid/providerid.go",
-        "coordinator/internal/pool/provider.go"
+        "coordinator/internal/pool/provider.go",
+        "coordinator/internal/pool/tee_attestation.go",
+        "coordinator/internal/ws/tee_admission.go"
       ]
     },
     "inference-loop": {

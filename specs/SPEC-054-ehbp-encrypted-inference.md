@@ -14,8 +14,9 @@ attested confidential-compute provider admission over the provider WebSocket
 (`SPEC-054-R008`). A provider `hello` or `auth_request` initial message MAY
 carry `tee_evidence`; when present, the coordinator admits the session only
 with a DCAP-verified Intel TDX quote bound to the session's EHBP key and
-confinement profile and allowlisted TD measurements, and otherwise closes the
-connection with `4001` reason `tee_attestation_failed`. GPU
+allowlisted TD measurements and confinement profile, on a session with a
+validated provider token outside every admission sandbox, and otherwise closes
+the connection with `4001` reason `tee_attestation_failed`. GPU
 confidential-computing evidence is refused until a GPU verifier ships. The
 recorded attestation is not yet a routing input; buyer-facing routing to
 attested WebSocket providers is a later revision.
@@ -242,31 +243,52 @@ Intel SGX Root CA (DER SHA-256
   2. `gpu` is absent or `null` and `kind` is `intel_tdx` (no GPU
      confidential-computing verifier is wired yet, so any GPU claim fails
      closed);
-  3. the message carries a valid canonical `ehbp_key_config` and matching
-     `ehbp_key_id` (§3);
+  3. the message carries a valid canonical `ehbp_key_config` and a matching,
+     non-empty `ehbp_key_id` (§3);
   4. the quote (at most 64 KiB) passes the §5 DCAP checks against the pinned
      Intel SGX Root CA;
   5. the quote's `report_data` equals `SHA256(ehbp_key_config) ||
      confinement_sha256`, compared in constant time;
-  6. the quote's MRTD and RTMR0-3 all equal one entry of
-     `tee_admission.allowed_measurements` (each entry pins all five; enabling
-     the gate with no entry is a config error).
+  6. `confinement_sha256` is not all zero, and the quote's MRTD and RTMR0-3
+     and `confinement_sha256` all equal one entry of
+     `tee_admission.allowed_measurements` (each entry has a unique `name` and
+     pins all six values; enabling the gate with no entry is a config error);
+  7. the session presented a validated provider bearer token and is not
+     admitted tokenless, self-minted, as a bearerless duplicate, or into any
+     admission sandbox.
 
-  The coordinator records the verified attestation (kind, EHBP key id,
-  confinement hash, matched allowlist entry, MRTD, quote version, time) on the
-  in-memory session. It MUST clear it when the session's EHBP key changes
-  (the quote binds only the key it was issued for) and when the session ends.
-  TCB status is not evaluated (§5). A quote binds a key, not a connection:
-  replaying another enclave's quote gains nothing without that enclave's HPKE
-  private key. The recorded attestation is not a buyer-visible claim and is
-  not a routing input in v0.3.0: `-tee` model ids still never match a
-  WebSocket provider (§1, TEE route pinning).
+  `tee_evidence` with any key other than those above is malformed and closes
+  the connection. The coordinator records the verified attestation (kind,
+  EHBP key id, SHA-256 of the full EHBP key config, confinement hash, matched
+  allowlist entry, MRTD, quote version, TCB status `not_evaluated`, time) on
+  the in-memory session, and closes the session with `4001`
+  `tee_attestation_failed` if it cannot. The attestation holds only while the
+  session's EHBP key config is byte for byte the bound one (the 64-bit key id
+  alone is not enough); the coordinator MUST clear it when the key changes and
+  when the session ends. It is operator state: it is never serialized with
+  the provider record or shown to buyers. The allowlist is read at startup;
+  removing an entry takes a coordinator restart, which ends every session.
+
+  Limits, normative for any future consumer: TCB level, QE identity and PCK
+  revocation are not evaluated (§5), and the quote is bound to a key, not to
+  the WebSocket connection, a coordinator nonce or a provider identity.
+  Replaying another enclave's quote and key config therefore gains nothing
+  for EHBP bodies encrypted to that key, but would let the replayer receive
+  any other traffic sent to the session. The attestation MUST NOT be a
+  routing, pricing, reward or buyer-visible input until (a) TCB status, QE
+  identity and PCK revocation are checked against fresh Intel collateral,
+  (b) the session proves possession of the bound key or the quote binds a
+  coordinator nonce, and (c) attested routing sends only EHBP bodies
+  encrypted to the bound key. In v0.3.0 it is none of these: `-tee` model ids
+  still never match a WebSocket provider (§1, TEE route pinning).
 
 - **SPEC-054-R008**: Privacy assurance is expressed in three
   hardware-independent tiers, each named by the evidence that backs it:
   `apple_code_bound_attested` (the SPEC-049 code-bound posture: Apple App
   Attest, Secure Enclave key, signed `cdhash` allowlist),
-  `confidential_compute_attested` (a session admitted under `SPEC-054-R007`),
+  `confidential_compute_attested` (a session admitted under `SPEC-054-R007`
+  whose current EHBP key config is the bound one; the assurance covers only
+  EHBP bodies encrypted to that key),
   and `relay_blind_unattested` (relay-blind envelopes to a provider whose
   runtime is not attested). The SPEC-049 wire labels are unchanged:
   `code_bound_attested` maps to `apple_code_bound_attested` and the retired

@@ -17287,13 +17287,17 @@
         "coordinator/internal/ws/tee_admission.go:verifyTEEEvidence",
         "coordinator/internal/pool/tee_attestation.go:SetTEEAttestation",
         "coordinator/internal/pool/ehbp.go:SetEHBPKey",
-        "verify/tdxdcap/tdxdcap.go:VerifyQuote"
+        "verify/tdxdcap/tdxdcap.go:VerifyQuote",
+        "coordinator/internal/ws/tee_admission.go:teeAttestationEligible"
       ],
       "tests": [
         "coordinator/internal/ws/tee_admission_test.go:TestVerifyTEEEvidenceFailsClosed",
         "coordinator/internal/ws/tee_admission_test.go:TestVerifyTEEEvidenceRealIntelQuoteUnboundKeyRefused",
         "coordinator/internal/ws/tee_admission_test.go:TestTEEAttestationRecordedAndClearedOnKeyRotation",
-        "coordinator/internal/ws/server_test.go:TestProviderHelloTEEEvidenceFailsClosed"
+        "coordinator/internal/ws/server_test.go:TestProviderHelloTEEEvidenceFailsClosed",
+        "coordinator/internal/ws/tee_admission_handshake_test.go:TestProviderHelloTEEEvidenceRecordsAttestation",
+        "coordinator/internal/ws/tee_admission_handshake_test.go:TestProviderAuthV2TEEEvidenceRecordsAttestation",
+        "coordinator/internal/ws/tee_admission_handshake_test.go:TestProviderTEEEvidenceRefusedOnTokenlessSession"
       ],
       "journeys": [],
       "evidence": [],
@@ -17310,7 +17314,8 @@
       "state": "pending",
       "implementation": [
         "relayblind/assurance_tier.go:PrivacyAssuranceTierForLabel",
-        "relayblind/privacy.go:validate"
+        "relayblind/assurance_tier.go:UsesApplePosture",
+        "coordinator/internal/pool/tee_attestation.go:PrivacyAssuranceTier"
       ],
       "tests": [
         "relayblind/assurance_tier_test.go:TestPrivacyAssuranceTiers"

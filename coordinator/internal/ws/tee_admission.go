@@ -1,6 +1,8 @@
 package ws
 
 import (
+	"bytes"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
@@ -47,9 +49,16 @@ func parseTEEEvidence(raw map[string]json.RawMessage, out **TEEEvidence) (string
 	if len(v) > maxTEEEvidenceBytes {
 		return "tee_evidence", fmt.Errorf("tee_evidence exceeds %d bytes", maxTEEEvidenceBytes)
 	}
+	// Unknown keys are refused, so evidence (GPU or otherwise) can never be
+	// sent under a name admission does not check and be silently dropped.
 	var ev TEEEvidence
-	if err := json.Unmarshal(v, &ev); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(v))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&ev); err != nil {
 		return "tee_evidence", err
+	}
+	if dec.More() {
+		return "tee_evidence", errors.New("trailing data after tee_evidence")
 	}
 	*out = &ev
 	return "", nil
@@ -75,16 +84,16 @@ func verifyTEEEvidence(cfg config.TEEAdmissionConfig, verify teeQuoteVerifier, e
 	if ev.Kind != teeEvidenceKindIntelTDX {
 		return nil, teeAdmissionErr("unsupported tee evidence kind")
 	}
-	if ehbpConfigB64 == "" {
-		return nil, teeAdmissionErr("tee evidence requires an ehbp_key_config to bind")
+	if ehbpConfigB64 == "" || strings.TrimSpace(ehbpKeyID) == "" {
+		return nil, teeAdmissionErr("tee evidence requires an ehbp_key_config and matching ehbp_key_id to bind")
 	}
 	keyID, keyConfig, err := pool.ParseAndValidateEHBPKey(ehbpConfigB64, ehbpKeyID)
 	if err != nil || len(keyConfig) == 0 {
 		return nil, teeAdmissionErr("invalid ehbp key")
 	}
 	confinement, err := hex.DecodeString(strings.TrimSpace(ev.ConfinementSHA256))
-	if err != nil || len(confinement) != 32 {
-		return nil, teeAdmissionErr("confinement_sha256 must be 64 hex characters")
+	if err != nil || len(confinement) != 32 || bytes.Equal(confinement, make([]byte, 32)) {
+		return nil, teeAdmissionErr("confinement_sha256 must be 64 hex characters and not all zero")
 	}
 	quote, err := hex.DecodeString(strings.TrimSpace(ev.QuoteHex))
 	if err != nil || len(quote) == 0 || len(quote) > tdxdcap.MaxQuoteBytes {
@@ -106,13 +115,15 @@ func verifyTEEEvidence(cfg config.TEEAdmissionConfig, verify teeQuoteVerifier, e
 	if err := ehbp.VerifyReportDataWithConfinement(keyConfig, confinementHash, res.ReportData); err != nil {
 		return nil, teeAdmissionErr("quote report_data does not bind the ehbp key and confinement profile")
 	}
-	pin, ok := matchTEEMeasurementPin(cfg.AllowedMeasurements, res.Measurements)
+	pin, ok := matchTEEMeasurementPin(cfg.AllowedMeasurements, res.Measurements, confinement)
 	if !ok {
-		return nil, teeAdmissionErr("td measurements are not on the allowlist")
+		return nil, teeAdmissionErr("td measurements and confinement profile are not on the allowlist")
 	}
 	return &pool.TEEAttestation{
 		Kind:              teeEvidenceKindIntelTDX,
 		KeyID:             keyID,
+		KeyConfigSHA256:   sha256.Sum256(keyConfig),
+		TCBStatus:         pool.TEETCBStatusNotEvaluated,
 		ConfinementSHA256: hex.EncodeToString(confinement),
 		MeasurementPin:    pin,
 		MRTD:              strings.ToLower(res.Measurements.MRTD),
@@ -128,10 +139,13 @@ func teeMeasurementEqual(want, got string) bool {
 }
 
 // matchTEEMeasurementPin returns the name of the first allowlist entry whose
-// MRTD and RTMR0-3 all equal the quote's.
-func matchTEEMeasurementPin(pins []config.TEEMeasurementPin, m tdxdcap.Measurements) (string, bool) {
+// MRTD and RTMR0-3 all equal the quote's and whose confinement hash equals
+// the report_data-bound one.
+func matchTEEMeasurementPin(pins []config.TEEMeasurementPin, m tdxdcap.Measurements, confinement []byte) (string, bool) {
 	for i, pin := range pins {
-		if teeMeasurementEqual(pin.MRTD, m.MRTD) &&
+		wantConfinement, err := hex.DecodeString(strings.TrimSpace(pin.ConfinementSHA256))
+		if err == nil && len(wantConfinement) == 32 && subtle.ConstantTimeCompare(wantConfinement, confinement) == 1 &&
+			teeMeasurementEqual(pin.MRTD, m.MRTD) &&
 			teeMeasurementEqual(pin.RTMR0, m.RTMR0) &&
 			teeMeasurementEqual(pin.RTMR1, m.RTMR1) &&
 			teeMeasurementEqual(pin.RTMR2, m.RTMR2) &&
@@ -157,13 +171,33 @@ func (s *Server) admitTEEEvidence(providerID string, ev *TEEEvidence, ehbpConfig
 	return att, err
 }
 
-func (s *Server) recordTEEAttestation(providerID, assignedID string, att *pool.TEEAttestation) {
-	if s == nil || s.pool == nil || att == nil {
-		return
+// teeAttestationEligible reports whether a session being registered may carry
+// a confidential-compute attestation: only a session whose connection
+// presented a validated bearer token (bearerValidated), that was not admitted
+// tokenless, self-minted or as a bearerless duplicate, and that is outside
+// every admission sandbox (golden provider-onboarding
+// TEEAttestationRequiresOnlineActiveToken). A TEE claim on any other session
+// is refused, never downgraded.
+func teeAttestationEligible(entry *pool.Provider, bearerValidated bool) bool {
+	if entry == nil || !bearerValidated || entry.AdmissionSandboxed || entry.AdmissionSandboxCredentialBypassed {
+		return false
 	}
-	if !s.pool.SetTEEAttestation(providerID, assignedID, *att) {
-		s.log.Warn().Str("provider_id", providerID).Msg("tee attestation not recorded: session key changed")
-		return
+	return entry.AuthState == "" || entry.AuthState == pool.AuthBearerValidated
+}
+
+// recordTEEAttestation stores verified evidence on the registered session. It
+// returns false when evidence was verified but could not be recorded; the
+// caller then closes the session (fail closed). No evidence returns true.
+func (s *Server) recordTEEAttestation(providerID, assignedID string, att *pool.TEEAttestation) bool {
+	if att == nil {
+		return true
 	}
-	s.log.Info().Str("provider_id", providerID).Str("measurement_pin", att.MeasurementPin).Msg("tee attestation verified")
+	if s == nil || s.pool == nil || !s.pool.SetTEEAttestation(providerID, assignedID, *att) {
+		if s != nil {
+			s.log.Warn().Str("provider_id", providerID).Msg("tee attestation not recorded: session key changed; closing")
+		}
+		return false
+	}
+	s.log.Info().Str("provider_id", providerID).Str("measurement_pin", att.MeasurementPin).Str("tcb_status", att.TCBStatus).Msg("tee attestation verified")
+	return true
 }

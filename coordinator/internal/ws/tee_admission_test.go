@@ -1,6 +1,7 @@
 package ws
 
 import (
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -21,6 +22,9 @@ import (
 
 var teeTestNow = time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
 
+// teeTestConfinement is the confinement hash teeTestConfig allowlists.
+var teeTestConfinement = [32]byte{1, 2, 3}
+
 func teeHex(b byte) string { return strings.Repeat(hex.EncodeToString([]byte{b}), 48) }
 
 func teeTestMeasurements() tdxdcap.Measurements {
@@ -31,6 +35,7 @@ func teeTestConfig() config.TEEAdmissionConfig {
 	m := teeTestMeasurements()
 	return config.TEEAdmissionConfig{Enabled: true, AllowedMeasurements: []config.TEEMeasurementPin{{
 		Name: "malibu-tee-v1", MRTD: strings.ToUpper(m.MRTD), RTMR0: m.RTMR0, RTMR1: m.RTMR1, RTMR2: m.RTMR2, RTMR3: m.RTMR3,
+		ConfinementSHA256: hex.EncodeToString(teeTestConfinement[:]),
 	}}}
 }
 
@@ -70,12 +75,13 @@ func teeTestEvidence(confinement [32]byte) *TEEEvidence {
 
 func TestVerifyTEEEvidenceAdmitsBoundAllowlistedQuote(t *testing.T) {
 	key := newTEETestKey(t)
-	conf := [32]byte{1, 2, 3}
+	conf := teeTestConfinement
 	att, err := verifyTEEEvidence(teeTestConfig(), stubVerifier(key, conf, teeTestMeasurements()), teeTestEvidence(conf), key.b64, key.keyID, teeTestNow)
 	if err != nil {
 		t.Fatalf("verifyTEEEvidence: %v", err)
 	}
-	if att.Kind != pool.TEEAttestationKindIntelTDX || att.KeyID != key.keyID || att.MeasurementPin != "malibu-tee-v1" || att.MRTD != teeHex(0x11) || !att.VerifiedAt.Equal(teeTestNow) {
+	if att.Kind != pool.TEEAttestationKindIntelTDX || att.KeyID != key.keyID || att.KeyConfigSHA256 != sha256.Sum256(key.raw) ||
+		att.TCBStatus != pool.TEETCBStatusNotEvaluated || att.MeasurementPin != "malibu-tee-v1" || att.MRTD != teeHex(0x11) || !att.VerifiedAt.Equal(teeTestNow) {
 		t.Fatalf("attestation = %#v", att)
 	}
 }
@@ -90,7 +96,7 @@ func TestVerifyTEEEvidenceNoClaimIsNoop(t *testing.T) {
 func TestVerifyTEEEvidenceFailsClosed(t *testing.T) {
 	key := newTEETestKey(t)
 	other := newTEETestKey(t)
-	conf := [32]byte{9}
+	conf := teeTestConfinement
 	good := stubVerifier(key, conf, teeTestMeasurements())
 	wrongPins := teeTestMeasurements()
 	wrongPins.RTMR3 = teeHex(0x99)
@@ -124,6 +130,9 @@ func TestVerifyTEEEvidenceFailsClosed(t *testing.T) {
 		{"report_data binds another key", teeTestConfig(), stubVerifier(other, conf, teeTestMeasurements()), teeTestEvidence(conf), key.b64, key.keyID},
 		{"report_data binds another confinement", teeTestConfig(), stubVerifier(key, [32]byte{8}, teeTestMeasurements()), teeTestEvidence(conf), key.b64, key.keyID},
 		{"measurements not allowlisted", teeTestConfig(), stubVerifier(key, conf, wrongPins), teeTestEvidence(conf), key.b64, key.keyID},
+		{"confinement not allowlisted", teeTestConfig(), stubVerifier(key, [32]byte{8}, teeTestMeasurements()), teeTestEvidence([32]byte{8}), key.b64, key.keyID},
+		{"zero confinement", teeTestConfig(), stubVerifier(key, [32]byte{}, teeTestMeasurements()), teeTestEvidence([32]byte{}), key.b64, key.keyID},
+		{"missing key id", teeTestConfig(), good, teeTestEvidence(conf), key.b64, ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -152,6 +161,7 @@ func TestVerifyTEEEvidenceRealIntelQuoteUnboundKeyRefused(t *testing.T) {
 		t.Fatalf("real vector must pass DCAP: %v", err)
 	}
 	cfg := config.TEEAdmissionConfig{Enabled: true, AllowedMeasurements: []config.TEEMeasurementPin{{
+		Name: "intel-vector", ConfinementSHA256: hex.EncodeToString(res.ReportData[32:]),
 		MRTD: res.Measurements.MRTD, RTMR0: res.Measurements.RTMR0, RTMR1: res.Measurements.RTMR1, RTMR2: res.Measurements.RTMR2, RTMR3: res.Measurements.RTMR3,
 	}}}
 	key := newTEETestKey(t)
@@ -178,15 +188,29 @@ func TestTEEAttestationRecordedAndClearedOnKeyRotation(t *testing.T) {
 	reg.RegisterAt(&p, serverConn, teeTestNow)
 	s := &Server{pool: reg, log: zerolog.Nop(), now: func() time.Time { return teeTestNow }}
 
-	att := &pool.TEEAttestation{Kind: pool.TEEAttestationKindIntelTDX, KeyID: key.keyID}
+	att := &pool.TEEAttestation{Kind: pool.TEEAttestationKindIntelTDX, KeyID: key.keyID, KeyConfigSHA256: sha256.Sum256(key.raw)}
 	if reg.SetTEEAttestation(p.ProviderID, p.AssignedID, *att) {
 		t.Fatal("attestation recorded before the session advertised its EHBP key")
 	}
 	s.acceptEHBPKey(p.ProviderID, p.AssignedID, key.b64, key.keyID)
-	s.recordTEEAttestation(p.ProviderID, p.AssignedID, att)
+	// Same truncated key id, different config bytes: never recorded.
+	collide := *att
+	collide.KeyConfigSHA256 = sha256.Sum256(rotated.raw)
+	if reg.SetTEEAttestation(p.ProviderID, p.AssignedID, collide) || s.recordTEEAttestation(p.ProviderID, p.AssignedID, &collide) {
+		t.Fatal("attestation recorded for a config whose digest differs")
+	}
+	if got, _ := reg.Resolve(p.ProviderID, p.AssignedID); got.PrivacyAssuranceTier("") != "relay_blind_unattested" {
+		t.Fatalf("unattested tier = %q", got.PrivacyAssuranceTier(""))
+	}
+	if !s.recordTEEAttestation(p.ProviderID, p.AssignedID, att) {
+		t.Fatal("recordTEEAttestation refused a bound attestation")
+	}
 	got, ok := reg.Resolve(p.ProviderID, p.AssignedID)
-	if !ok || !got.ConfidentialComputeAttested() {
+	if !ok || !got.ConfidentialComputeAttested() || got.PrivacyAssuranceTier("code_bound_attested") != "confidential_compute_attested" {
 		t.Fatalf("provider not attested after record: %#v", got.TEEAttestation)
+	}
+	if raw, _ := json.Marshal(got); strings.Contains(string(raw), "measurement_pin") || strings.Contains(string(raw), "tee_attestation") {
+		t.Fatalf("attestation serialized with provider: %s", raw)
 	}
 	if reg.SetTEEAttestation(p.ProviderID, "other-session", *att) {
 		t.Fatal("attestation recorded for another session")
@@ -215,9 +239,44 @@ func TestParseHelloTEEEvidence(t *testing.T) {
 	if err != nil || h.TEEEvidence == nil || h.TEEEvidence.Kind != "intel_tdx" {
 		t.Fatalf("evidence: (%#v, %v)", h.TEEEvidence, err)
 	}
+	for _, bad := range []map[string]any{
+		{"kind": "intel_tdx", "quote": "04", "confinement_sha256": strings.Repeat("ab", 32), "nvidia": map[string]any{}},
+		{"kind": "intel_tdx", "quote": "04", "confinement_sha256": strings.Repeat("ab", 32), "GPUEvidence": "x"},
+	} {
+		base["tee_evidence"] = bad
+		payload, _ = json.Marshal(base)
+		if _, field, err := ParseHello(payload); err == nil || field != "tee_evidence" {
+			t.Fatalf("unknown evidence key accepted: %v field=%q err=%v", bad, field, err)
+		}
+	}
 	base["tee_evidence"] = "not-an-object"
 	payload, _ = json.Marshal(base)
 	if _, field, err := ParseHello(payload); err == nil || field != "tee_evidence" {
 		t.Fatalf("malformed evidence: field=%q err=%v", field, err)
+	}
+}
+
+func TestTEEAttestationEligible(t *testing.T) {
+	for name, p := range map[string]*pool.Provider{
+		"bearer validated": {AuthState: pool.AuthBearerValidated},
+		"strict no issuer": {},
+	} {
+		if !teeAttestationEligible(p, true) {
+			t.Fatalf("%s: refused", name)
+		}
+	}
+	if teeAttestationEligible(&pool.Provider{AuthState: pool.AuthBearerValidated}, false) {
+		t.Fatal("eligible without a validated bearer")
+	}
+	for name, p := range map[string]*pool.Provider{
+		"nil":                nil,
+		"self minted":        {AuthState: pool.AuthSelfMinted},
+		"sandboxed":          {AuthState: pool.AuthBearerValidated, AdmissionSandboxed: true},
+		"credential bypass":  {AuthState: pool.AuthBearerValidated, AdmissionSandboxCredentialBypassed: true},
+		"bearerless replace": {AuthState: pool.AuthBearerlessDuplicate},
+	} {
+		if teeAttestationEligible(p, true) {
+			t.Fatalf("%s: eligible", name)
+		}
 	}
 }

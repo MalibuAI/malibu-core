@@ -31,6 +31,7 @@ import (
 	statsmetrics "github.com/augstar/macprovider-coordinator/internal/stats/metrics"
 	"github.com/augstar/macprovider-coordinator/internal/tier2"
 	providerws "github.com/augstar/macprovider-coordinator/internal/ws"
+	"github.com/augstar/macprovider-ehbp"
 	gobwas "github.com/gobwas/ws"
 	"github.com/gobwas/ws/wsutil"
 	"github.com/prometheus/client_golang/prometheus"
@@ -5315,10 +5316,24 @@ func TestProviderHelloTEEEvidenceFailsClosed(t *testing.T) {
 	t.Run("unverifiable quote", func(t *testing.T) {
 		ts := newProviderServer(t, func(c *config.Config) {
 			pin := strings.Repeat("11", 48)
-			c.TEEAdmission = config.TEEAdmissionConfig{Enabled: true, AllowedMeasurements: []config.TEEMeasurementPin{{MRTD: pin, RTMR0: pin, RTMR1: pin, RTMR2: pin, RTMR3: pin}}}
+			c.TEEAdmission = config.TEEAdmissionConfig{Enabled: true, AllowedMeasurements: []config.TEEMeasurementPin{{
+				Name: "v1", MRTD: pin, RTMR0: pin, RTMR1: pin, RTMR2: pin, RTMR3: pin, ConfinementSHA256: strings.Repeat("ab", 32),
+			}}}
 		})
 		defer ts.Close()
+		// A valid EHBP key, so the refusal comes from DCAP on the garbage
+		// quote rather than from the missing key.
+		id, err := ehbp.NewIdentity()
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := id.MarshalConfig()
+		if err != nil {
+			t.Fatal(err)
+		}
 		h := validHello("m4-tee-garbage")
+		h["ehbp_key_config"] = base64.StdEncoding.EncodeToString(raw)
+		h["ehbp_key_id"] = ehbp.ConfigFingerprint(raw)
 		h["tee_evidence"] = evidence
 		code, reason := sendHelloExpectClose(t, ts.URL, h)
 		if code != providerws.CloseInvalidHello || reason != "tee_attestation_failed" {

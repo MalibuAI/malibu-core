@@ -3039,6 +3039,11 @@ func (s *Server) handleV1Conn(conn net.Conn, connectionAuth providerAuth, payloa
 		entry.Tier = s.commitProviderAdmission(hello, entry.Tier)
 	}
 	entry.AuthState = authState
+	if helloTEE != nil && !teeAttestationEligible(entry, connectionAuth.validated) {
+		s.log.Warn().Str("provider_id", entry.ProviderID).Msg("tee admission refused: session is not token-backed and unsandboxed")
+		s.close(conn, CloseInvalidHello, teeAttestationFailed)
+		return "", ""
+	}
 	entry.AdmittedTokenHash = admittedTokenHash(connectionAuth, assignedProviderToken)
 	// Unroutable until hello_ack is enqueued (cleared below).
 	entry.HandshakeAckPending = true
@@ -3052,13 +3057,16 @@ func (s *Server) handleV1Conn(conn net.Conn, connectionAuth providerAuth, payloa
 	registered = true
 	s.acceptRelayBlindKeyRecords(entry.ProviderID, entry.AssignedID, hello.RelayBlindKeyRecords)
 	s.acceptEHBPKey(entry.ProviderID, entry.AssignedID, hello.EHBPKeyConfigB64, hello.EHBPKeyID)
-	s.recordTEEAttestation(entry.ProviderID, entry.AssignedID, helloTEE)
 	if reservedAdmission && entry.Tier == pool.TierProvisional {
 		s.admission.ReleasePendingProvisional()
 	}
 	releaseUnauth()
 	s.proofOfWeightsAdmissionMu.RUnlock()
 	admissionLockHeld = false
+	if !s.recordTEEAttestation(entry.ProviderID, entry.AssignedID, helloTEE) {
+		s.closeSession(session, CloseInvalidHello, teeAttestationFailed)
+		return entry.ProviderID, entry.AssignedID
+	}
 
 	ack := HelloAck{
 		Type:                      "hello_ack",
@@ -3656,6 +3664,11 @@ func (s *Server) handleV2Conn(conn net.Conn, connectionAuth providerAuth, payloa
 		entry.Tier = s.commitProviderAdmission(initial.Hello(), entry.Tier)
 	}
 	entry.AuthState = authState
+	if initialTEE != nil && !teeAttestationEligible(entry, connectionAuth.validated) {
+		s.log.Warn().Str("provider_id", entry.ProviderID).Msg("tee admission refused: session is not token-backed and unsandboxed")
+		s.close(conn, CloseInvalidHello, teeAttestationFailed)
+		return "", ""
+	}
 	entry.AdmittedTokenHash = admittedTokenHash(connectionAuth, assignedProviderToken)
 	// Issue #582 FIX A: no post-mint hardware-trust re-check. Trust was authorized
 	// at the hello gate (checkAutotuneHelloGate) BEFORE resolveProvisionalToken
@@ -3758,7 +3771,10 @@ func (s *Server) handleV2Conn(conn net.Conn, connectionAuth providerAuth, payloa
 	// See handleV1Conn: the posture challenge must follow auth_response v2.
 	s.acceptPrivacyKeyRecords(entry.ProviderID, entry.AssignedID, initial.PrivacyKeyRecords, initial.PrivacyEnrollment)
 	s.acceptEHBPKey(entry.ProviderID, entry.AssignedID, initial.EHBPKeyConfigB64, initial.EHBPKeyID)
-	s.recordTEEAttestation(entry.ProviderID, entry.AssignedID, initialTEE)
+	if !s.recordTEEAttestation(entry.ProviderID, entry.AssignedID, initialTEE) {
+		s.closeSession(session, CloseInvalidHello, teeAttestationFailed)
+		return entry.ProviderID, entry.AssignedID
+	}
 	if s.cfg.Pool.WarmupGateEnabled {
 		s.startWarmupGate(*entry)
 	}

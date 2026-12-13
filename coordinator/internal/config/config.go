@@ -1379,19 +1379,26 @@ type TEEAdmissionConfig struct {
 	AllowedMeasurements []TEEMeasurementPin `yaml:"allowed_measurements"`
 }
 
-// TEEMeasurementPin is one approved TD image: MRTD and RTMR0-3 must all be set
-// (96 lowercase or uppercase hex characters each) and all must match.
+// TEEMeasurementPin is one approved TD image and confinement profile: a
+// unique Name, MRTD and RTMR0-3 (96 hex characters each) and
+// ConfinementSHA256 (64 hex characters, not all zero) must all be set, and
+// all must match the quote and the report_data-bound confinement hash.
 type TEEMeasurementPin struct {
-	Name  string `yaml:"name"`
-	MRTD  string `yaml:"mrtd"`
-	RTMR0 string `yaml:"rtmr0"`
-	RTMR1 string `yaml:"rtmr1"`
-	RTMR2 string `yaml:"rtmr2"`
-	RTMR3 string `yaml:"rtmr3"`
+	Name              string `yaml:"name"`
+	MRTD              string `yaml:"mrtd"`
+	RTMR0             string `yaml:"rtmr0"`
+	RTMR1             string `yaml:"rtmr1"`
+	RTMR2             string `yaml:"rtmr2"`
+	RTMR3             string `yaml:"rtmr3"`
+	ConfinementSHA256 string `yaml:"confinement_sha256"`
 }
 
 func validTEEMeasurementHex(v string) bool {
-	if len(v) != 96 {
+	return validFixedHex(v, 96)
+}
+
+func validFixedHex(v string, n int) bool {
+	if len(v) != n {
 		return false
 	}
 	for i := 0; i < len(v); i++ {
@@ -1410,12 +1417,21 @@ func (c TEEAdmissionConfig) validate() error {
 	if len(c.AllowedMeasurements) == 0 {
 		return fmt.Errorf("tee_admission.enabled requires at least one allowed_measurements entry")
 	}
+	names := make(map[string]bool, len(c.AllowedMeasurements))
 	for i, pin := range c.AllowedMeasurements {
+		name := strings.TrimSpace(pin.Name)
+		if name == "" || names[name] {
+			return fmt.Errorf("tee_admission.allowed_measurements[%d].name must be set and unique", i)
+		}
+		names[name] = true
 		fields := [...]struct{ name, value string }{{"mrtd", pin.MRTD}, {"rtmr0", pin.RTMR0}, {"rtmr1", pin.RTMR1}, {"rtmr2", pin.RTMR2}, {"rtmr3", pin.RTMR3}}
 		for _, f := range fields {
 			if !validTEEMeasurementHex(f.value) {
 				return fmt.Errorf("tee_admission.allowed_measurements[%d].%s must be 96 hex characters", i, f.name)
 			}
+		}
+		if !validFixedHex(pin.ConfinementSHA256, 64) || strings.Trim(pin.ConfinementSHA256, "0") == "" {
+			return fmt.Errorf("tee_admission.allowed_measurements[%d].confinement_sha256 must be 64 hex characters and not all zero", i)
 		}
 	}
 	return nil

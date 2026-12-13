@@ -36,7 +36,7 @@ import tempfile
 from pathlib import Path
 
 COMPONENTS = {
-    "coordinator": ("coordinator-linux-amd64", ("coordinator", "ehbp", "relayblind", "ss58")),
+    "coordinator": ("coordinator-linux-amd64", ("coordinator", "ehbp", "relayblind", "ss58", "verify")),
     "gateway": ("gateway-linux-amd64", ("gateway", "ehbp", "relayblind", "ss58")),
 }
 # Bump when the workflow's go build recipe changes; a digest from another

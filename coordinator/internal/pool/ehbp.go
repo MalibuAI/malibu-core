@@ -56,7 +56,7 @@ func (r *Registry) SetEHBPKey(providerID, assignedID, configB64, claimedKeyID st
 	if p == nil || p.AssignedID != assignedID {
 		return false, nil
 	}
-	if p.TEEAttestation != nil && !strings.EqualFold(p.TEEAttestation.KeyID, keyID) {
+	if p.TEEAttestation != nil && !ehbpConfigDigestMatches(p.TEEAttestation, keyID, raw) {
 		// The quote binds the previous key only; a rotated key is unattested
 		// until the provider reconnects with evidence for it.
 		p.TEEAttestation = nil

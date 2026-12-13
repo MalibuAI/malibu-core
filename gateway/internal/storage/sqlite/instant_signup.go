@@ -45,6 +45,15 @@ func (s *Store) CreateInstantSignupAccountReserved(ctx context.Context, res *sto
 	if res == nil {
 		return errors.New("instant signup: reservation is required")
 	}
+	// Re-read the capacity stop under the write lock: the handler's earlier
+	// read is only a fast path.
+	tier, err := readCapacityTierTx(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if tier >= 1 {
+		return storage.ErrQuotaExceeded
+	}
 	var caps []storage.IssuanceCap
 	windowStart := ""
 	{

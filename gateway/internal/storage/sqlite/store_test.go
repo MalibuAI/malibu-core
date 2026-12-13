@@ -2282,3 +2282,27 @@ func TestCreateSignupAccountCappedSpendsNothingUnlessCreated(t *testing.T) {
 		t.Fatalf("rows=%d want 6", got)
 	}
 }
+
+func TestInstantSignupReservedRereadsCapacityTier(t *testing.T) {
+	ctx := context.Background()
+	store := newTestStore(t)
+	now := fixedTime()
+	if err := store.SetCapacityTier(ctx, storage.CapacityTier{Tier: 1, Signals: "test", UpdatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	acct := "acct_tier"
+	err := store.CreateInstantSignupAccountReserved(ctx,
+		&storage.InstantSignupReservation{WindowStart: now.Add(-24 * time.Hour), GlobalLimit: 10, IPKey: "1.2.3.4", IPLimit: 3, SubnetKey: "v4:1.2.3.0/24", SubnetLimit: 10, EmailKey: "e", EmailLimit: 3, ProbeLimit: 3},
+		storage.Account{AccountID: acct, Status: "active", QuotaClass: "default", ConcurrencyClass: "default", CreatedAt: now},
+		storage.AccountIdentity{AccountID: acct, Provider: "instant_email", ProviderUserID: "a@example.com", Email: "a@example.com", CreatedAt: now},
+		storage.SignupEvent{EventID: "ev-tier", AccountID: acct, ClientIP: "1.2.3.4", Provider: "instant_email", CreatedAt: now},
+		storage.APIKey{KeyID: "key_tier", AccountID: acct, KeyHash: []byte("h"), KeyHashPrefix: "p", Status: "active", CreatedAt: now},
+	)
+	if !errors.Is(err, storage.ErrQuotaExceeded) {
+		t.Fatalf("err=%v want ErrQuotaExceeded", err)
+	}
+	var n int
+	if err := store.db.QueryRow(`SELECT (SELECT COUNT(*) FROM accounts WHERE account_id = 'acct_tier') + (SELECT COUNT(*) FROM public_issuance_events)`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("closed tier wrote rows: n=%d err=%v", n, err)
+	}
+}

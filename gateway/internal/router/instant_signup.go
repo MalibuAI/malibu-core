@@ -109,10 +109,11 @@ func (s *Server) handleInstantSignup(w http.ResponseWriter, r *http.Request) {
 
 	ctx := r.Context()
 	ip, now := s.clientIP(r), s.now()
-	// The capacity stop only reads; every cap below is checked and reserved
-	// in the same transaction as the account, so a refused attempt spends no
-	// per-IP, per-subnet or global slot (an existing email spends its own
-	// slot and one per-IP probe slot). The per-IP bucket is this rail's own
+	// This capacity read is a fast path; the store re-reads it, and checks
+	// and reserves every cap, in the same transaction as the account, so a
+	// refused attempt spends no per-IP, per-subnet or global slot. An
+	// existing email is only revealed once the creation caps pass; it then
+	// spends its own slot and one slot in each probe bucket. The per-IP bucket is this rail's own
 	// (signup_instant): GitHub and wallet sign-up from the same address keep
 	// theirs. IPv6 clients are keyed by their /64.
 	tier, err := s.store.GetCapacityTier(ctx)
@@ -151,6 +152,10 @@ func (s *Server) handleInstantSignup(w http.ResponseWriter, r *http.Request) {
 		storage.SignupEvent{EventID: mustID("signup"), AccountID: accountID, ClientIP: ip, Provider: instantSignupProvider, CreatedAt: now},
 		key,
 	)
+	if errors.Is(err, storage.ErrQuotaExceeded) {
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "capacity_signup_closed", "Signup is closed while capacity catches up. Existing keys continue to work.")
+		return
+	}
 	if errors.Is(err, storage.ErrEmailAccountExists) {
 		writeError(w, http.StatusConflict, "invalid_request_error", "email_sign_in_required",
 			"Instant signup is not available for this email. Sign in at "+s.instantSignupConsoleURL()+"/keys to create a key.")

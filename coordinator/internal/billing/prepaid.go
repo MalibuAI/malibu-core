@@ -188,6 +188,12 @@ func (s *Store) ensurePrepaidTables(ctx context.Context) error {
 	return s.ensurePrepaidStripeTables(ctx)
 }
 
+// prepaidBalance returns the account's current USDC and promo totals inside
+// the active transaction: SpentCredits strictly tracks non-promo spend across
+// fleet (prepaid_balances.spent_credits, updated only by non-promo usdcCharge),
+// routed (routed_billing_charges minus promo_credit_charges), and media
+// (media_billing_charges minus promo_credit_charges), while HeldCredits
+// subtracts promo holds from routed/media bounds so promo is never double-held.
 func prepaidBalance(ctx context.Context, q allowanceDB, accountID string) (PrepaidBalance, error) {
 	var b PrepaidBalance
 	var disputeFrozen int

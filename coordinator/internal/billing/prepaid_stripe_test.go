@@ -370,6 +370,73 @@ func TestPriorCryptoSpendExhaustionBlocksStripeFleetAffiliate(t *testing.T) {
 	}
 }
 
+func TestNonReferredFleetSpendExhaustsStripeSellerHeadroom(t *testing.T) {
+	probeReqStore, probeStore := newRequestAndBillingStores(t)
+	unit := writeAllowanceAttempt(t, probeReqStore, probeStore, "acct_probe_nr", "req_probe_nr", "coord_probe_nr", 0, "provider-a")
+	if unit <= 0 {
+		t.Fatalf("expected positive unit gross credits, got %d", unit)
+	}
+
+	reqStore, store := newRequestAndBillingStores(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+
+	// Non-referred buyer deposits crypto USDC and spends 100% of it on fleet.
+	if _, err := store.BeginPrepaidPayment(ctx, PrepaidPayment{
+		Payer: "0xnonref_fleet", Nonce: "0xnonce-nr-fleet", AccountID: "acct_nr_fleet",
+		PayTo: "0xpayto", AmountCredits: unit, FromBlock: 1, ValidBefore: now.Add(time.Hour).Unix(),
+	}, now); err != nil {
+		t.Fatalf("BeginPrepaidPayment: %v", err)
+	}
+	if err := store.CreditPrepaidPayment(ctx, "0xnonref_fleet", "0xnonce-nr-fleet", "0xhashnrfleet", now); err != nil {
+		t.Fatalf("CreditPrepaidPayment: %v", err)
+	}
+	dec1, err := store.AdmitPrepaid(ctx, "acct_nr_fleet", "req_nr_fleet_1", "model-a", unit, true, now)
+	if err != nil || !dec1.Held {
+		t.Fatalf("AdmitPrepaid: dec=%+v err=%v", dec1, err)
+	}
+	if err := store.ClosePrepaidHold(ctx, "acct_nr_fleet", "req_nr_fleet_1", now.Add(time.Second)); err != nil {
+		t.Fatalf("ClosePrepaidHold: %v", err)
+	}
+	writeAllowanceAttempt(t, reqStore, store, "acct_nr_fleet", "req_nr_fleet_1", "coord_nr_fleet_1", 0, "provider-a")
+	if _, err := store.ChargePrepaidHolds(ctx, now.Add(2*time.Minute), time.Hour); err != nil {
+		t.Fatalf("ChargePrepaidHolds: %v", err)
+	}
+
+	// Buyer then deposits Stripe and routes to a supplier offer: crypto headroom is 0 -> SellerEarnedCredits == 0.
+	if _, err := store.BindStripeCustomer(ctx, "acct_nr_fleet", "cus_nr_fleet", now); err != nil {
+		t.Fatalf("BindStripeCustomer: %v", err)
+	}
+	if _, err := store.CreditStripeDeposit(ctx, StripeDepositInput{
+		EventID: "evt_nr_fleet", EventType: "payment_intent.succeeded", PaymentIntentID: "pi_nr_fleet",
+		AccountID: "acct_nr_fleet", StripeCustomerID: "cus_nr_fleet", AmountCredits: 50_000,
+	}, now); err != nil {
+		t.Fatalf("CreditStripeDeposit: %v", err)
+	}
+	hold, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+		AccountID: "acct_nr_fleet", RequestID: "req_nr_routed_2", Model: "qwen/qwen-4-35b-a3b-uncensored",
+		NormalizedModel: "qwen-4-35b-a3b-uncensored", Funding: RoutedFundingPrepaid,
+		MaxPromptTokens: 1000, MaxOutputTokens: 1000, PromptRatePerMtok: 1_000, CompletionRateMtok: 2_000,
+		GlobalMultiplierPPM: 1_000_000, Now: now.Add(3 * time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("AdmitRoutedHold: %v", err)
+	}
+	if !hold.StripeFunded {
+		t.Fatalf("expected StripeFunded=true after crypto exhausted on fleet, got %+v", hold)
+	}
+	cls, err := store.CloseRoutedHold(ctx, RoutedCloseInput{
+		HoldID: hold.HoldID, PromptTokens: 1000, CompletionTokens: 1000, SettleReason: "completed",
+		SupplierOfferID: "off_nr_fleet", SellerEarnedCredits: 2_500, Now: now.Add(4 * time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("CloseRoutedHold: %v", err)
+	}
+	if cls.SellerEarnedCredits != 0 {
+		t.Fatalf("expected 0 SellerEarnedCredits on Stripe spend after non-referred fleet exhausted crypto, got %d", cls.SellerEarnedCredits)
+	}
+}
+
 func TestAutoRechargeSingleFlightMonthlyCapAndCircuitBreaker(t *testing.T) {
 	store := newTestStripeBillingStore(t)
 	ctx := context.Background()

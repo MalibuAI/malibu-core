@@ -354,8 +354,9 @@ func TestRoutedBillingServiceStripeFundedExcludesSellerPayout(t *testing.T) {
 	if cls.GrossCredits <= 0 {
 		t.Fatalf("expected positive gross_credits for buyer charge, got %+v", cls)
 	}
-	if cls.USDCChargeCredits != 0 || cls.SellerEarnedCredits != 0 {
-		t.Fatalf("Stripe-funded spend must not mint Base USDC seller payouts: got usdc=%d seller=%d", cls.USDCChargeCredits, cls.SellerEarnedCredits)
+	if cls.USDCChargeCredits != cls.GrossCredits || cls.SellerEarnedCredits != 0 {
+		t.Fatalf("Stripe-funded spend must record settled buyer USDC (%d) with 0 seller payout: got usdc=%d seller=%d",
+			cls.GrossCredits, cls.USDCChargeCredits, cls.SellerEarnedCredits)
 	}
 }
 
@@ -512,8 +513,112 @@ func TestRoutedBillingServiceNonReferredCryptoNonSellerSpendExhaustsStripeSeller
 	}
 	var cls2 closeResponse
 	_ = json.Unmarshal(recClose2.Body.Bytes(), &cls2)
-	if cls2.USDCChargeCredits != 0 || cls2.SellerEarnedCredits != 0 {
-		t.Fatalf("expected 0 USDC/seller payout when crypto was exhausted by non-seller spend before Stripe deposit, got usdc=%d seller=%d",
-			cls2.USDCChargeCredits, cls2.SellerEarnedCredits)
+	if cls2.USDCChargeCredits != cls2.GrossCredits || cls2.SellerEarnedCredits != 0 {
+		t.Fatalf("expected buyer Stripe USDC (%d) with 0 seller payout when crypto was exhausted before Stripe deposit, got usdc=%d seller=%d",
+			cls2.GrossCredits, cls2.USDCChargeCredits, cls2.SellerEarnedCredits)
+	}
+}
+
+func TestRoutedBillingServicePromoSplitPersistsHoldAndDoesNotConsumeCryptoHeadroom(t *testing.T) {
+	svc, store := newTestService(t, map[string]config.RateCardEntry{
+		"qwen-4-35b-a3b-uncensored": {PromptCreditsPerMtok: 1_000_000, CompletionCreditsPerMtok: 2_000_000},
+	})
+	ctx := context.Background()
+	now := time.Date(2026, 12, 6, 15, 0, 0, 0, time.UTC)
+
+	// Referrer earns promo credits + crypto USDC deposit on acct-split.
+	dash, err := store.GetAffiliateDashboard(ctx, "acct-split-ref", 401, 20, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.AttributeReferral(ctx, "acct-split", 402, dash.Code, time.Time{}, "signup", now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.BeginPrepaidPayment(ctx, billing.PrepaidPayment{
+		Payer: "0xsplit", Nonce: "0xnonce-split", AccountID: "acct-split",
+		PayTo: "0xpayto", AmountCredits: 3_000_000, FromBlock: 2, ValidBefore: now.Add(time.Hour).Unix(),
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreditPrepaidPayment(ctx, "0xsplit", "0xnonce-split", "0xhashsplit", now); err != nil {
+		t.Fatal(err)
+	}
+	// Deposit Stripe too so remainingCryptoEligibleTx runs the prior-spend math on the follow-up close.
+	if _, err := store.BindStripeCustomer(ctx, "acct-split", "cus_split_1", now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CreditStripeDeposit(ctx, billing.StripeDepositInput{
+		EventID:           "evt_split_stripe",
+		EventType:         "checkout.session.completed",
+		PaymentIntentID:   "pi_split_1",
+		AccountID:         "acct-split",
+		StripeCustomerID:  "cus_split_1",
+		CheckoutSessionID: "cs_split_1",
+		Source:            "checkout",
+		AmountCredits:     5_000_000,
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+
+	// Admit request with bound larger than promo credits: mixes promo + non-promo USDC and persists hold metadata.
+	recAdmit := doReq(t, svc, "svc-token-test", "admit", admitRequest{
+		AccountID: "acct-split", RequestID: "req-split-1", Model: "qwen/qwen-4-35b-a3b-uncensored",
+		Funding: "prepaid", MaxPromptTokensBound: 1_000_000, MaxOutputTokensBound: 1_000_000,
+	})
+	if recAdmit.Code != http.StatusOK {
+		t.Fatalf("split admit: %d %s", recAdmit.Code, recAdmit.Body.String())
+	}
+	var adm admitResponse
+	_ = json.Unmarshal(recAdmit.Body.Bytes(), &adm)
+	if !adm.StripeFunded || adm.PromoBoundCredits <= 0 || adm.PromoBoundCredits >= adm.BoundCredits {
+		t.Fatalf("expected StripeFunded=true and partial PromoBoundCredits (0 < promo < bound=%d), got %+v", adm.BoundCredits, adm)
+	}
+
+	// Verify persisted hold fields via store reload.
+	persisted, found, err := store.LookupRoutedHold(ctx, adm.HoldID)
+	if err != nil || !found {
+		t.Fatalf("LookupRoutedHold: found=%v err=%v", found, err)
+	}
+	if !persisted.StripeFunded || persisted.PromoBoundCredits != adm.PromoBoundCredits {
+		t.Fatalf("persisted hold lost StripeFunded/PromoBoundCredits: got %+v want stripe=true promo=%d", persisted, adm.PromoBoundCredits)
+	}
+
+	// Close with gross > promo_bound_credits so promo absorbs its share and crypto USDC pays the rest.
+	recClose := doReq(t, svc, "svc-token-test", "close", closeRequest{
+		HoldID: adm.HoldID, PromptTokens: 1_000_000, CompletionTokens: 1_000_000,
+		SettleReason: "completed", SupplierOfferID: "off_split_1", SellerEarnedCredits: 1_000_000,
+	})
+	if recClose.Code != http.StatusOK {
+		t.Fatalf("split close: %d %s", recClose.Code, recClose.Body.String())
+	}
+	var cls closeResponse
+	_ = json.Unmarshal(recClose.Body.Bytes(), &cls)
+	wantUSDC := cls.GrossCredits - adm.PromoBoundCredits
+	if cls.USDCChargeCredits != wantUSDC || cls.SellerEarnedCredits != 1_000_000 {
+		t.Fatalf("expected non-promo USDC=%d and seller=1_000_000, got usdc=%d seller=%d (gross=%d promo=%d)",
+			wantUSDC, cls.USDCChargeCredits, cls.SellerEarnedCredits, cls.GrossCredits, adm.PromoBoundCredits)
+	}
+
+	// Follow-up crypto-headroom check: promo portion did NOT count as spent_credits, so full cryptoPaid - nonPromoSpend remains.
+	recAdmit2 := doReq(t, svc, "svc-token-test", "admit", admitRequest{
+		AccountID: "acct-split", RequestID: "req-split-2", Model: "qwen/qwen-4-35b-a3b-uncensored",
+		Funding: "prepaid", MaxPromptTokensBound: 500_000, MaxOutputTokensBound: 500_000,
+	})
+	if recAdmit2.Code != http.StatusOK {
+		t.Fatalf("split admit #2: %d %s", recAdmit2.Code, recAdmit2.Body.String())
+	}
+	var adm2 admitResponse
+	_ = json.Unmarshal(recAdmit2.Body.Bytes(), &adm2)
+	recClose2 := doReq(t, svc, "svc-token-test", "close", closeRequest{
+		HoldID: adm2.HoldID, PromptTokens: 500_000, CompletionTokens: 500_000,
+		SettleReason: "completed", SupplierOfferID: "off_split_2", SellerEarnedCredits: 100_000,
+	})
+	if recClose2.Code != http.StatusOK {
+		t.Fatalf("split close #2: %d %s", recClose2.Code, recClose2.Body.String())
+	}
+	var cls2 closeResponse
+	_ = json.Unmarshal(recClose2.Body.Bytes(), &cls2)
+	if cls2.SellerEarnedCredits != 100_000 {
+		t.Fatalf("promo portion must not consume crypto headroom for follow-up close, got seller=%d", cls2.SellerEarnedCredits)
 	}
 }

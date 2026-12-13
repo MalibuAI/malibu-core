@@ -208,6 +208,8 @@ func (s *Store) ensureRoutedBillingTables(ctx context.Context) error {
 	}{
 		{"routed_holds", "wholesale_applied", `ALTER TABLE routed_holds ADD COLUMN wholesale_applied INTEGER NOT NULL DEFAULT 0 CHECK(wholesale_applied IN (0,1))`},
 		{"routed_holds", "prompt_cache_hit_rate_per_mtok", `ALTER TABLE routed_holds ADD COLUMN prompt_cache_hit_rate_per_mtok INTEGER NOT NULL DEFAULT 0 CHECK(prompt_cache_hit_rate_per_mtok >= 0)`},
+		{"routed_holds", "promo_bound_credits", `ALTER TABLE routed_holds ADD COLUMN promo_bound_credits INTEGER NOT NULL DEFAULT 0 CHECK(promo_bound_credits >= 0)`},
+		{"routed_holds", "stripe_funded", `ALTER TABLE routed_holds ADD COLUMN stripe_funded INTEGER NOT NULL DEFAULT 0 CHECK(stripe_funded IN (0,1))`},
 		{"routed_billing_charges", "wholesale_applied", `ALTER TABLE routed_billing_charges ADD COLUMN wholesale_applied INTEGER NOT NULL DEFAULT 0 CHECK(wholesale_applied IN (0,1))`},
 	} {
 		exists, err := s.columnExists(ctx, item.table, item.column)
@@ -263,6 +265,7 @@ CREATE TABLE IF NOT EXISTS routed_charge_suppliers (
 	supplier_offer_id TEXT NOT NULL,
 	seller_earned_credits INTEGER NOT NULL DEFAULT 0 CHECK(seller_earned_credits >= 0),
 	usdc_charge_credits INTEGER NOT NULL DEFAULT 0 CHECK(usdc_charge_credits >= 0),
+	eligible_usdc_credits INTEGER NOT NULL DEFAULT 0 CHECK(eligible_usdc_credits >= 0),
 	created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_routed_charge_suppliers_offer ON routed_charge_suppliers(supplier_offer_id, created_at DESC);
@@ -628,17 +631,21 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 		if in.VideoPricingMode != "" && !in.VideoVisualIncludedInPrompt {
 			videoVisualIncludedInt = 0
 		}
+		stripeFundedInt := 0
+		if stripeFunded {
+			stripeFundedInt = 1
+		}
 		if _, err := conn.ExecContext(ctx, `
 INSERT INTO routed_holds (
     hold_id, account_id, request_id, model, normalized_model, funding, day,
-    max_prompt_tokens, max_output_tokens, bound_credits,
+    max_prompt_tokens, max_output_tokens, bound_credits, promo_bound_credits, stripe_funded,
     prompt_rate_per_mtok, prompt_cache_hit_rate_per_mtok, completion_rate_per_mtok, global_multiplier_ppm,
     wholesale_applied,
     video_pricing_mode, video_max_units, video_unit_rate, video_bound_credits, video_rate_card_sha256, video_visual_included_in_prompt,
     status, created_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)`,
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)`,
 			holdID, in.AccountID, in.RequestID, in.Model, in.NormalizedModel, chosenFunding, day,
-			in.MaxPromptTokens, in.MaxOutputTokens, effectiveBound,
+			in.MaxPromptTokens, in.MaxOutputTokens, effectiveBound, promoBound, stripeFundedInt,
 			effectivePromptRate, effectiveCacheRate, effectiveCompletionRate, effectiveMultiplierPPM,
 			wholesaleAppliedInt,
 			in.VideoPricingMode, in.VideoMaxUnits, in.VideoUnitRate, videoBoundCredits, in.VideoRateCardSHA256, videoVisualIncludedInt,
@@ -848,6 +855,7 @@ INSERT INTO routed_billing_charges (
 			sellerEarnedCredits = 0
 		}
 		var usdcCharge int64
+		var eligibleUSDC int64
 		if hold.Funding == RoutedFundingPrepaid {
 			_, usdcCharge, err = settlePromoHoldTx(ctx, conn, hold.AccountID, hold.RequestID, "routed", grossCredits, in.Now)
 			if err != nil {
@@ -866,15 +874,15 @@ INSERT INTO routed_billing_charges (
 					return err
 				}
 			}
+			eligibleUSDC = usdcCharge
 			// Exclude reversible Stripe card deposits from minting irreversible
 			// Base USDC payouts (both affiliate commissions and seller payouts)
 			// by deducting all prior non-promo prepaid spend across fleet, routed, and media.
 			if usdcCharge > 0 && supplierOfferID != "" {
-				eligibleUSDC, err := remainingCryptoEligibleTx(ctx, conn, hold.AccountID, usdcCharge)
+				eligibleUSDC, err = remainingCryptoEligibleTx(ctx, conn, hold.AccountID, usdcCharge)
 				if err != nil {
 					return err
 				}
-				usdcCharge = eligibleUSDC
 			}
 		}
 		// Intentional service trust boundary: the gateway owns the sellermarket offer
@@ -883,11 +891,11 @@ INSERT INTO routed_billing_charges (
 		// Open/Close). Coordinator cannot inspect offer pricing locally and instead
 		// enforces ledger-level conservation invariants: seller payouts require settled
 		// non-Stripe crypto USDC charges (never promo/allowance/Stripe) and are
-		// strictly clamped to <= 95% (maxSellerShareBps) of buyer USDC collected.
-		if hold.Funding != RoutedFundingPrepaid || usdcCharge <= 0 {
+		// strictly clamped to <= 95% (maxSellerShareBps) of crypto-eligible buyer USDC.
+		if hold.Funding != RoutedFundingPrepaid || eligibleUSDC <= 0 {
 			sellerEarnedCredits = 0
 		} else {
-			maxSellerCredits := mulDivInt64(usdcCharge, maxSellerShareBps, 10_000)
+			maxSellerCredits := mulDivInt64(eligibleUSDC, maxSellerShareBps, 10_000)
 			if sellerEarnedCredits > maxSellerCredits {
 				sellerEarnedCredits = maxSellerCredits
 			}
@@ -895,9 +903,9 @@ INSERT INTO routed_billing_charges (
 		if supplierOfferID != "" {
 			if _, err := conn.ExecContext(ctx, `
 INSERT INTO routed_charge_suppliers (
-	charge_id, hold_id, request_id, supplier_offer_id, seller_earned_credits, usdc_charge_credits, created_at
-) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-				chargeID, hold.HoldID, hold.RequestID, supplierOfferID, sellerEarnedCredits, usdcCharge, chargedAt); err != nil {
+	charge_id, hold_id, request_id, supplier_offer_id, seller_earned_credits, usdc_charge_credits, eligible_usdc_credits, created_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+				chargeID, hold.HoldID, hold.RequestID, supplierOfferID, sellerEarnedCredits, usdcCharge, eligibleUSDC, chargedAt); err != nil {
 				return fmt.Errorf("routed billing: insert charge supplier attribution: %w", err)
 			}
 		}
@@ -1006,6 +1014,15 @@ func (s *Store) ReapStaleRoutedHolds(ctx context.Context, olderThan time.Duratio
 }
 
 // LookupRoutedBillingCharge fetches a closed routed charge by buyer request_id.
+// LookupRoutedHold fetches a routed hold snapshot by hold_id.
+func (s *Store) LookupRoutedHold(ctx context.Context, holdID string) (RoutedHold, bool, error) {
+	holdID = strings.TrimSpace(holdID)
+	if holdID == "" {
+		return RoutedHold{}, false, nil
+	}
+	return scanRoutedHoldByID(ctx, s.db, holdID)
+}
+
 func (s *Store) LookupRoutedBillingCharge(ctx context.Context, requestID string) (RoutedCharge, bool, error) {
 	requestID = strings.TrimSpace(requestID)
 	if requestID == "" {
@@ -1055,12 +1072,13 @@ func scanRoutedHoldByRequestID(ctx context.Context, q allowanceDB, requestID str
 
 func scanRoutedHoldWhere(ctx context.Context, q allowanceDB, clause, arg string) (RoutedHold, bool, error) {
 	var h RoutedHold
+	var stripeFundedInt int
 	var wholesaleAppliedInt int
 	var videoVisualIncludedInt int
 	var closed sql.NullString
 	err := q.QueryRowContext(ctx, `
 SELECT hold_id, account_id, request_id, model, normalized_model, funding, day,
-       max_prompt_tokens, max_output_tokens, bound_credits,
+       max_prompt_tokens, max_output_tokens, bound_credits, promo_bound_credits, stripe_funded,
        prompt_rate_per_mtok, prompt_cache_hit_rate_per_mtok, completion_rate_per_mtok, global_multiplier_ppm,
        wholesale_applied,
        video_pricing_mode, video_max_units, video_unit_rate, video_bound_credits, video_rate_card_sha256, video_visual_included_in_prompt,
@@ -1068,7 +1086,7 @@ SELECT hold_id, account_id, request_id, model, normalized_model, funding, day,
   FROM routed_holds
  WHERE `+clause, arg).Scan(
 		&h.HoldID, &h.AccountID, &h.RequestID, &h.Model, &h.NormalizedModel, &h.Funding, &h.Day,
-		&h.MaxPromptTokens, &h.MaxOutputTokens, &h.BoundCredits,
+		&h.MaxPromptTokens, &h.MaxOutputTokens, &h.BoundCredits, &h.PromoBoundCredits, &stripeFundedInt,
 		&h.PromptRatePerMtok, &h.PromptCacheHitRatePerMtok, &h.CompletionRateMtok, &h.GlobalMultiplierPPM,
 		&wholesaleAppliedInt,
 		&h.VideoPricingMode, &h.VideoMaxUnits, &h.VideoUnitRate, &h.VideoBoundCredits, &h.VideoRateCardSHA256, &videoVisualIncludedInt,
@@ -1080,6 +1098,7 @@ SELECT hold_id, account_id, request_id, model, normalized_model, funding, day,
 	if err != nil {
 		return RoutedHold{}, false, fmt.Errorf("routed billing: scan hold: %w", err)
 	}
+	h.StripeFunded = stripeFundedInt == 1
 	h.WholesaleApplied = wholesaleAppliedInt == 1
 	h.VideoVisualIncludedInPrompt = h.VideoPricingMode != "" && videoVisualIncludedInt == 1
 	h.ClosedAt = closed.String
@@ -1154,7 +1173,7 @@ SELECT EXISTS(SELECT 1 FROM prepaid_stripe_payments WHERE account_id = ?)`, acco
 	if err := conn.QueryRowContext(ctx, `
 SELECT COALESCE((SELECT SUM(amount_credits) FROM prepaid_payments WHERE account_id = ?1 AND status = 'credited' AND payer <> 'stripe'), 0),
        COALESCE((SELECT SUM(paid_spend_credits) FROM affiliate_ledger WHERE referred_account_id = ?1 AND status <> 'void'), 0),
-       COALESCE((SELECT SUM(rcs.usdc_charge_credits) FROM routed_charge_suppliers rcs JOIN routed_billing_charges rc ON rc.charge_id = rcs.charge_id WHERE rc.account_id = ?1), 0)`,
+       COALESCE((SELECT SUM(rcs.eligible_usdc_credits) FROM routed_charge_suppliers rcs JOIN routed_billing_charges rc ON rc.charge_id = rcs.charge_id WHERE rc.account_id = ?1), 0)`,
 		accountID).Scan(&cryptoPaid, &alreadyCommissioned, &alreadySupplierSpend); err != nil {
 		return 0, fmt.Errorf("billing: lookup crypto eligible spend: %w", err)
 	}

@@ -3,9 +3,11 @@ package payout
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"math/big"
 	"strings"
 	"testing"
+	"time"
 )
 
 var _ interface {
@@ -31,7 +33,13 @@ func makeERC20TransferReceiptFrom(from, to string, amount int64, blockNum, statu
 	if extraTopic0 != "" {
 		logs = append(logs, ReceiptLog{Address: strings.ToLower(USDCContractAddressBase), Topics: []string{extraTopic0}})
 	}
-	return &Receipt{TxHash: "0x" + strings.Repeat("1", 64), Status: status, BlockNumber: blockNum, Logs: logs}
+	return &Receipt{
+		TxHash:      "0x" + strings.Repeat("1", 64),
+		BlockHash:   "0x" + strings.Repeat("a", 64),
+		Status:      status,
+		BlockNumber: blockNum,
+		Logs:        logs,
+	}
 }
 
 func makeERC20TransferReceipt(to string, amount int64, status uint64, extraTopic0 string) *Receipt {
@@ -51,7 +59,11 @@ func TestBaseTransferVerifier(t *testing.T) {
 		}
 	}
 	withBlockHash := func(r *Receipt, ch string) *Receipt {
-		r.BlockHash = "0x" + strings.Repeat(ch, 64)
+		if ch == "" {
+			r.BlockHash = ""
+		} else {
+			r.BlockHash = "0x" + strings.Repeat(ch, 64)
+		}
 		return r
 	}
 
@@ -65,6 +77,34 @@ func TestBaseTransferVerifier(t *testing.T) {
 		}
 		if _, err := NewBaseTransferVerifier(rpcRec(8453, 102, okRec), nil); err == nil {
 			t.Fatal("expected nil-client constructor to return error")
+		}
+		var typedNil *HTTPRPCClient
+		if _, err := NewBaseTransferVerifier(rpcRec(8453, 102, okRec), typedNil); err == nil {
+			t.Fatal("expected typed-nil client constructor to return error")
+		}
+		sameClient := rpcRec(8453, 102, okRec)
+		if _, err := NewBaseTransferVerifier(sameClient, sameClient); err == nil {
+			t.Fatal("expected duplicate client pointer constructor to return error")
+		}
+		c1 := &mockRPCClient{label: "Primary", chain: 8453}
+		c2 := &mockRPCClient{label: "primary", chain: 8453}
+		if _, err := NewBaseTransferVerifier(c1, c2); err == nil {
+			t.Fatal("expected duplicate client label constructor to return error")
+		}
+		h1 := NewHTTPRPCClient("https://Base-RPC.example/v1/", "p1", nil, time.Second)
+		h2 := NewHTTPRPCClient("https://base-rpc.example/v1", "p2", nil, time.Second)
+		if _, err := NewBaseTransferVerifier(h1, h2); err == nil {
+			t.Fatal("expected duplicate HTTPRPCClient endpoint constructor to return error")
+		}
+		if _, err := NewBaseTransferVerifierWithConfirmations(1, rpcRec(8453, 102, okRec), rpcRec(8453, 102, okRec)); err == nil {
+			t.Fatal("expected minConfirmations < 2 to be rejected")
+		}
+		vHighConf, err := NewBaseTransferVerifierWithConfirmations(5, rpcRec(8453, 102, okRec), rpcRec(8453, 102, okRec))
+		if err != nil {
+			t.Fatalf("NewBaseTransferVerifierWithConfirmations(5): %v", err)
+		}
+		if ok, err := vHighConf.VerifyBaseUSDCTransfer(ctx, txHash, sender, recipient, 5_000_000, 100); err == nil || ok {
+			t.Fatalf("expected 3 confs with minConfirmations=5 to fail closed, got ok=%v err=%v", ok, err)
 		}
 		var zero BaseTransferVerifier
 		if _, err := zero.CurrentBlockNumber(ctx); err == nil {
@@ -136,6 +176,7 @@ func TestBaseTransferVerifier(t *testing.T) {
 			wantOK, wantErr bool
 		}{
 			{"missing receipt", nil, okRec, false, true},
+			{"empty blockHash", withBlockHash(makeERC20TransferReceiptFrom(sender, recipient, 6_000_000, 100, 1, ""), ""), withBlockHash(makeERC20TransferReceiptFrom(sender, recipient, 6_000_000, 100, 1, ""), ""), false, true},
 			{"amt disagree", okRec, makeERC20TransferReceiptFrom(sender, recipient, 5_999_999, 100, 1, ""), false, true},
 			{"reorg blockHash", withBlockHash(makeERC20TransferReceiptFrom(sender, recipient, 6_000_000, 100, 1, ""), "a"), withBlockHash(makeERC20TransferReceiptFrom(sender, recipient, 6_000_000, 100, 1, ""), "b"), false, true},
 			{"unanimous stale", staleRec, staleRec, false, false},
@@ -150,6 +191,62 @@ func TestBaseTransferVerifier(t *testing.T) {
 			if ok != tc.wantOK || (err != nil) != tc.wantErr {
 				t.Fatalf("%s: got ok=%v err=%v, wantOK=%v wantErr=%v", tc.name, ok, err, tc.wantOK, tc.wantErr)
 			}
+		}
+	})
+
+	t.Run("fail closed on RPC errors and zero block number", func(t *testing.T) {
+		okRec := makeERC20TransferReceiptFrom(sender, recipient, 5_000_000, 100, 1, "")
+		healthy := rpcRec(8453, 102, okRec)
+
+		blockErrClient := &mockRPCClient{
+			chain:      8453,
+			blockNumFn: func(context.Context) (uint64, error) { return 0, errors.New("rpc timeout") },
+			receiptFn:  func(context.Context, string) (*Receipt, error) { return okRec, nil },
+		}
+		vBlockErr, err := NewBaseTransferVerifier(healthy, blockErrClient)
+		if err != nil {
+			t.Fatalf("NewBaseTransferVerifier: %v", err)
+		}
+		if _, err := vBlockErr.CurrentBlockNumber(ctx); err == nil {
+			t.Fatal("expected BlockNumber error in CurrentBlockNumber to fail closed")
+		}
+		if ok, err := vBlockErr.VerifyBaseUSDCTransfer(ctx, txHash, sender, recipient, 5_000_000, 100); err == nil || ok {
+			t.Fatalf("expected BlockNumber error in VerifyBaseUSDCTransfer to return (false, err), got ok=%v err=%v", ok, err)
+		}
+
+		zeroHeadClient := rpcRec(8453, 0, okRec)
+		vZeroHead, err := NewBaseTransferVerifier(healthy, zeroHeadClient)
+		if err != nil {
+			t.Fatalf("NewBaseTransferVerifier: %v", err)
+		}
+		if _, err := vZeroHead.CurrentBlockNumber(ctx); err == nil {
+			t.Fatal("expected zero head block in CurrentBlockNumber to fail closed")
+		}
+
+		receiptErrClient := &mockRPCClient{
+			chain:      8453,
+			blockNumFn: func(context.Context) (uint64, error) { return 102, nil },
+			receiptFn:  func(context.Context, string) (*Receipt, error) { return nil, errors.New("502 bad gateway") },
+		}
+		vReceiptErr, err := NewBaseTransferVerifier(healthy, receiptErrClient)
+		if err != nil {
+			t.Fatalf("NewBaseTransferVerifier: %v", err)
+		}
+		if ok, err := vReceiptErr.VerifyBaseUSDCTransfer(ctx, txHash, sender, recipient, 5_000_000, 100); err == nil || ok {
+			t.Fatalf("expected TransactionReceipt error to return (false, err), got ok=%v err=%v", ok, err)
+		}
+
+		chainErrClient := &mockRPCClient{
+			chain:      999, // mockRPCClient treats chain == 0 as 8453; test wrong chain in CurrentBlockNumber too
+			blockNumFn: func(context.Context) (uint64, error) { return 102, nil },
+			receiptFn:  func(context.Context, string) (*Receipt, error) { return okRec, nil },
+		}
+		vChainErr, err := NewBaseTransferVerifier(healthy, chainErrClient)
+		if err != nil {
+			t.Fatalf("NewBaseTransferVerifier: %v", err)
+		}
+		if _, err := vChainErr.CurrentBlockNumber(ctx); err == nil {
+			t.Fatal("expected wrong chain in CurrentBlockNumber to fail closed")
 		}
 	})
 }

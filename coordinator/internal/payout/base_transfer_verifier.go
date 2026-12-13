@@ -4,9 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
+	"reflect"
 	"strings"
 )
 
+// defaultSellerTransferMinConfirmations enforces a minimum floor of 2 Base mainnet blocks
+// (~4s on Base's 2s block cadence) before crediting or confirming a seller USDC transfer.
 const defaultSellerTransferMinConfirmations uint64 = 2
 
 // BaseTransferVerifier verifies Base mainnet (chain_id = 8453) USDC ERC-20
@@ -22,23 +26,78 @@ type BaseTransferVerifier struct {
 	minConfirmations uint64
 }
 
-// NewBaseTransferVerifier constructs a verifier across configured Base mainnet RPC clients.
-// Callers must supply at least 2 non-nil independent RPC clients for unanimous multi-RPC consensus.
+// NewBaseTransferVerifier constructs a verifier across configured Base mainnet RPC clients
+// with the default confirmation floor (defaultSellerTransferMinConfirmations = 2 blocks).
+// Callers must supply at least 2 distinct, non-nil independent RPC clients.
 func NewBaseTransferVerifier(clients ...RPCClient) (*BaseTransferVerifier, error) {
+	return NewBaseTransferVerifierWithConfirmations(defaultSellerTransferMinConfirmations, clients...)
+}
+
+// NewBaseTransferVerifierWithConfirmations constructs a verifier enforcing at least
+// minConfirmations Base mainnet blocks (>= defaultSellerTransferMinConfirmations) across
+// >= 2 distinct, non-nil independent RPC clients.
+func NewBaseTransferVerifierWithConfirmations(minConfirmations uint64, clients ...RPCClient) (*BaseTransferVerifier, error) {
+	if minConfirmations < defaultSellerTransferMinConfirmations {
+		return nil, fmt.Errorf("payout: minConfirmations %d below minimum floor %d", minConfirmations, defaultSellerTransferMinConfirmations)
+	}
 	if len(clients) < 2 {
 		return nil, errors.New("payout: base transfer verifier requires >=2 rpc clients")
 	}
 	cloned := make([]RPCClient, len(clients))
+	seenPtrs := make(map[uintptr]struct{}, len(clients))
+	seenLabels := make(map[string]struct{}, len(clients))
+	seenURLs := make(map[string]struct{}, len(clients))
 	for i, c := range clients {
 		if c == nil {
 			return nil, fmt.Errorf("payout: base transfer verifier rpc client %d is nil", i)
+		}
+		rv := reflect.ValueOf(c)
+		if rv.Kind() == reflect.Ptr {
+			if rv.IsNil() {
+				return nil, fmt.Errorf("payout: base transfer verifier rpc client %d is nil", i)
+			}
+			ptr := rv.Pointer()
+			if _, dup := seenPtrs[ptr]; dup {
+				return nil, fmt.Errorf("payout: duplicate rpc client instance at index %d", i)
+			}
+			seenPtrs[ptr] = struct{}{}
+		}
+		if label := strings.ToLower(strings.TrimSpace(c.Label())); label != "" {
+			if _, dup := seenLabels[label]; dup {
+				return nil, fmt.Errorf("payout: duplicate rpc client label %q at index %d", c.Label(), i)
+			}
+			seenLabels[label] = struct{}{}
+		}
+		if hc, ok := c.(*HTTPRPCClient); ok {
+			endpoint := canonicalRPCEndpoint(hc.URL)
+			if endpoint != "" {
+				if _, dup := seenURLs[endpoint]; dup {
+					return nil, fmt.Errorf("payout: duplicate rpc endpoint at index %d (%s)", i, c.Label())
+				}
+				seenURLs[endpoint] = struct{}{}
+			}
 		}
 		cloned[i] = c
 	}
 	return &BaseTransferVerifier{
 		clients:          cloned,
-		minConfirmations: defaultSellerTransferMinConfirmations,
+		minConfirmations: minConfirmations,
 	}, nil
+}
+
+func canonicalRPCEndpoint(rawURL string) string {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return strings.TrimRight(strings.ToLower(trimmed), "/")
+	}
+	u.Scheme = strings.ToLower(u.Scheme)
+	u.Host = strings.ToLower(u.Host)
+	u.Path = strings.TrimRight(u.Path, "/")
+	return u.String()
 }
 
 // CurrentBlockNumber queries the confirmed Base mainnet (chain 8453) block height
@@ -134,6 +193,9 @@ func (v *BaseTransferVerifier) VerifyBaseUSDCTransfer(ctx context.Context, txHas
 		}
 		fromLower, amt, ok := ParseUSDCTransferReceipt(receipt, wantTo)
 		bh := strings.ToLower(strings.TrimSpace(receipt.BlockHash))
+		if bh == "" {
+			return false, fmt.Errorf("payout: empty receipt blockHash on %s", c.Label())
+		}
 		if i == 0 {
 			refFrom = fromLower
 			refBlockHash = bh

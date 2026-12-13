@@ -536,3 +536,26 @@ func TestRouteSelectionMetrics(t *testing.T) {
 	var nilMetrics *Metrics
 	nilMetrics.IncRouteSelection("interactive", "measured")
 }
+
+func TestBuyerFunnelRejectionMetrics(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	m := New(reg)
+	m.IncBuyerFunnelRejection("404", "model_not_found", "unmatched_catalog")
+	m.IncBuyerFunnelRejection("404", "model_not_found", "unadvertised_known")
+	m.IncBuyerFunnelRejection("402", "insufficient_balance", "attacker-model-name")
+	m.IncBuyerFunnelRejection("429", "attacker_code", "other")
+	m.IncBuyerFunnelRejection("500", "other", "other") // Ignored status.
+	families, err := reg.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertMetricValue(t, families, "coordinator_buyer_funnel_rejections_total", map[string]string{"status": "404", "code": "model_not_found", "model_category": "unmatched_catalog"}, 1)
+	assertMetricValue(t, families, "coordinator_buyer_funnel_rejections_total", map[string]string{"status": "404", "code": "model_not_found", "model_category": "unadvertised_known"}, 1)
+	assertMetricValue(t, families, "coordinator_buyer_funnel_rejections_total", map[string]string{"status": "402", "code": "insufficient_balance", "model_category": "other"}, 1)
+	assertMetricValue(t, families, "coordinator_buyer_funnel_rejections_total", map[string]string{"status": "429", "code": "other", "model_category": "other"}, 1)
+	if metricExists(families, "coordinator_buyer_funnel_rejections_total", map[string]string{"status": "402", "code": "insufficient_balance", "model_category": "attacker-model-name"}) {
+		t.Fatal("raw model name leaked into coordinator_buyer_funnel_rejections_total")
+	}
+	var nilMetrics *Metrics
+	nilMetrics.IncBuyerFunnelRejection("404", "model_not_found", "unmatched_catalog")
+}

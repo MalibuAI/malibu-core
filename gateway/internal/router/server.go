@@ -91,6 +91,7 @@ type Server struct {
 	retry503Metrics          *retry503Metrics
 	adminMetrics             *adminStateWriteMetrics
 	privacyRejectMetrics     *privacyRejectMetrics
+	funnelMetrics            *funnelRejectMetrics
 	chatStartLimits          *requestRateLimiter
 	relayBlindMetadataLimits *requestRateLimiter
 	usageReadLimits          *requestRateLimiter
@@ -306,6 +307,7 @@ func New(cfg config.Config, store Store, oauth auth.OAuthProvider, opts ...Optio
 		retry503Metrics:          newRetry503Metrics(),
 		adminMetrics:             newAdminStateWriteMetrics(),
 		privacyRejectMetrics:     newPrivacyRejectMetrics(),
+		funnelMetrics:            newFunnelRejectMetrics(),
 		chatStartLimits:          newRequestRateLimiter(),
 		relayBlindMetadataLimits: newRequestRateLimiter(),
 		usageReadLimits:          newRequestRateLimiter(),
@@ -482,6 +484,7 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write([]byte(s.adminMetrics.prometheus()))
 	if s.privacyMetricsAllowed(r) {
 		_, _ = w.Write([]byte(s.privacyRejectMetrics.prometheus()))
+		_, _ = w.Write([]byte(s.funnelMetrics.prometheus()))
 	}
 	_, _ = w.Write([]byte(s.idlessDedupe.prometheus()))
 	_, _ = w.Write([]byte(s.journal.MetricsSnapshot().Prometheus()))

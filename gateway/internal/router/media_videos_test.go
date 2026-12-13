@@ -20,17 +20,19 @@ import (
 
 // videoUpstream is a fake OpenAI-style videos API.
 type videoUpstream struct {
-	mu          sync.Mutex
-	creates     []map[string]string
-	auth        []string
-	deletes     []string
-	onCreate    func()
-	fixedID     string
-	cutContent  bool
-	contentHits int
-	createCode  int
-	jobs        map[string]map[string]any
-	nextID      int
+	mu         sync.Mutex
+	creates    []map[string]string
+	auth       []string
+	deletes    []string
+	onCreate   func()
+	fixedID    string
+	cutContent bool
+	// contentRedirect, when set, answers /content with a 307 to it.
+	contentRedirect string
+	contentHits     int
+	createCode      int
+	jobs            map[string]map[string]any
+	nextID          int
 }
 
 func (u *videoUpstream) set(id string, fields map[string]any) {
@@ -82,6 +84,11 @@ func (u *videoUpstream) handler(t *testing.T) http.HandlerFunc {
 				return
 			}
 			u.contentHits++
+			if u.contentRedirect != "" {
+				w.Header().Set("Location", u.contentRedirect)
+				w.WriteHeader(http.StatusTemporaryRedirect)
+				return
+			}
 			w.Header().Set("Content-Type", "video/mp4")
 			w.Header().Set("Accept-Ranges", "bytes")
 			w.Header().Set("X-Upstream-Secret", "leak")

@@ -27,6 +27,10 @@ type RouterBackendVideoModelConfig struct {
 	// TimeoutSeconds bounds one job from admission to its upstream result
 	// (default 1800, max 14400, far below the 6 h media hold reap age).
 	TimeoutSeconds int `yaml:"timeout_s,omitempty" json:"timeout_s,omitempty"`
+	// ContentTTLSeconds, when set, is how long a completed job's content
+	// stays downloadable if the upstream reports no expires_at; set it below
+	// the upstream's real retention. 0 trusts the upstream's expires_at only.
+	ContentTTLSeconds int `yaml:"content_ttl_s,omitempty" json:"content_ttl_s,omitempty"`
 }
 
 // MaxVideoModelSeconds mirrors the coordinator's MaxMediaVideoSeconds.
@@ -35,6 +39,15 @@ const MaxVideoModelSeconds = 3600
 // MaxVideoModelTimeoutSeconds keeps every video job, and the closes that
 // follow it, well inside the media hold reap age (6 h).
 const MaxVideoModelTimeoutSeconds = 4 * 3600
+
+// Bounds for content_ttl_s: at least 8 hours, which outlasts the
+// coordinator's 6-hour media hold reap plus the gateway's 15-minute expiry
+// margin, so content cannot expire before the latest moment a decided job
+// can still be charged; at most the 30-day job retention.
+const (
+	MinVideoContentTTLSeconds = 8 * 3600
+	MaxVideoContentTTLSeconds = 30 * 24 * 3600
+)
 
 const defaultVideoModelTimeoutSeconds = 1800
 
@@ -194,6 +207,9 @@ func ValidateRouterBackendVideoModels(rb RouterBackendConfig) error {
 		}
 		if m.TimeoutSeconds < 0 || m.TimeoutSeconds > MaxVideoModelTimeoutSeconds {
 			return fmt.Errorf("%s.timeout_s must be in [0, %d]", field, MaxVideoModelTimeoutSeconds)
+		}
+		if m.ContentTTLSeconds != 0 && (m.ContentTTLSeconds < MinVideoContentTTLSeconds || m.ContentTTLSeconds > MaxVideoContentTTLSeconds) {
+			return fmt.Errorf("%s.content_ttl_s must be 0 or in [%d, %d]", field, MinVideoContentTTLSeconds, MaxVideoContentTTLSeconds)
 		}
 	}
 	return nil

@@ -160,7 +160,6 @@ func (s *Server) handleBalance(w http.ResponseWriter, r *http.Request) {
 			s.probePrepaidBalance(r.Context(), validation.AccountID, true, true)
 		}
 	} else if route == "deposit-tx" && resp.StatusCode == http.StatusConflict && !isPrepaidAccount(validation.AccountID) && isAlreadyCreditedConflict(payload) && s.isPrepaidOnlyAccountBestEffort(validation.AccountID) {
-		s.notePrepaid(r.Context(), validation.AccountID)
 		s.probePrepaidBalance(r.Context(), validation.AccountID, true, true)
 	} else if hasPositivePrepaidBalance(payload) {
 		s.notePrepaid(r.Context(), validation.AccountID)

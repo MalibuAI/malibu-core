@@ -472,11 +472,21 @@ func TestWalletDepositUnlockOptionBAndStripeRevocation(t *testing.T) {
 		t.Fatalf("dispute_blocks_option_a: %+v", re)
 	}
 
-	// 409 tx_already_credited on /v1/balance/deposit-tx probes prepaid balance and unlocks free tier;
-	// non-credited 409 conflict does NOT probe or unlock.
+	// 409 tx_already_credited for another account's tx while caller has $0 balance must NOT set prepaidMarker or unlock free tier;
+	// non-credited 409 conflict does NOT probe or unlock even when funded; real owner's 409 tx_already_credited unlocks.
 	_, _, wConflict := loginNewEVM(t, h)
-	balBody.Store(`{"paid":"2.000000","available":"2.000000"}`)
 	depTxStatus.Store(http.StatusConflict)
+	balBody.Store(`{"paid":"0.000000","available":"0.000000"}`)
+	depTxBody.Store(`{"error":{"type":"invalid_request_error","code":"tx_already_credited"}}`)
+	if rec := doWalletJSON(t, h, http.MethodPost, "/v1/balance/deposit-tx", wConflict.APIKey, `{"tx_hash":"0x`+strings.Repeat("ed", 32)+`"}`); rec.Code != http.StatusConflict {
+		t.Fatalf("deposit-tx zero-balance conflict = %d", rec.Code)
+	}
+	assertQuota(t, store, wConflict.AccountID, "prepaid", "conflict_zero_balance")
+	if New(cfg, store, nil).allowanceActive(ctx, wConflict.AccountID, prepaidMarker) {
+		t.Fatal("409 tx_already_credited at $0 balance must not set prepaidMarker")
+	}
+
+	balBody.Store(`{"paid":"2.000000","available":"2.000000"}`)
 	depTxBody.Store(`{"error":{"type":"invalid_request_error","code":"tx_already_used"}}`)
 	if rec := doWalletJSON(t, h, http.MethodPost, "/v1/balance/deposit-tx", wConflict.APIKey, `{"tx_hash":"0x`+strings.Repeat("ee", 32)+`"}`); rec.Code != http.StatusConflict {
 		t.Fatalf("deposit-tx non-credited conflict = %d", rec.Code)

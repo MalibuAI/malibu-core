@@ -2945,7 +2945,7 @@ func (s *Server) handleV1Conn(conn net.Conn, connectionAuth providerAuth, payloa
 	// A TEE claim needs a validated provider token: refuse before any quote
 	// work and before tokenless admission could mint a token that the
 	// refusal would then strand (#582).
-	if hello.TEEEvidence != nil && !connectionAuth.validated {
+	if hello.TEEEvidence != nil && !teeClaimAuthenticated(connectionAuth, hello.ProviderID) {
 		s.close(conn, CloseInvalidHello, teeAttestationFailed)
 		return "", ""
 	}
@@ -3169,7 +3169,7 @@ func (s *Server) handleV2Conn(conn net.Conn, connectionAuth providerAuth, payloa
 	}
 	// See handleV1Conn: refuse an unauthenticated or bootstrap TEE claim
 	// before quote work or any token mint.
-	if initial.TEEEvidence != nil && (!connectionAuth.validated || initial.CredentialBootstrap) {
+	if initial.TEEEvidence != nil && (!teeClaimAuthenticated(connectionAuth, initial.ProviderID) || initial.CredentialBootstrap) {
 		s.close(conn, CloseInvalidHello, teeAttestationFailed)
 		return "", ""
 	}
@@ -3558,6 +3558,13 @@ func (s *Server) handleV2Conn(conn net.Conn, connectionAuth providerAuth, payloa
 		}
 		applyHelloGateObservation(entry, admissionObservation)
 		entry.AdmissionCeilingExcluded = s.admissionCeilingRouteVerdict(*entry).excluded
+		// The gate re-run can sandbox the session or mark it a verified
+		// loopback runtime: refuse the TEE claim again before any
+		// reservation, token confirmation or identity write.
+		if initialTEE != nil && !teeAttestationAdmissible(entry) {
+			s.close(conn, CloseInvalidHello, teeAttestationFailed)
+			return "", ""
+		}
 	}
 	entry.DurableAdmissionIdentityVerified = identityProof.DurableAdmissionIdentityVerified
 	entry.Tier = s.routingAdmissionTierWithCustody(

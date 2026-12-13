@@ -37,3 +37,30 @@ func TestSandboxingClearsTEEAttestation(t *testing.T) {
 		})
 	}
 }
+
+func TestSetTEEAttestationRefusesIneligibleSession(t *testing.T) {
+	for name, mutate := range map[string]func(p *Provider){
+		"sandboxed":         func(p *Provider) { p.AdmissionSandboxed = true },
+		"verified loopback": func(p *Provider) { p.VerifiedNVIDIALoopback = true },
+		"credential bypass": func(p *Provider) { p.AdmissionSandboxCredentialBypassed = true },
+		"self minted":       func(p *Provider) { p.AuthState = AuthSelfMinted },
+	} {
+		t.Run(name, func(t *testing.T) {
+			reg := NewRegistry(nil)
+			a, b := net.Pipe()
+			defer a.Close()
+			defer b.Close()
+			cfg := []byte("cfg")
+			p := Provider{ProviderID: "p1", AssignedID: "s1", ModelID: "m", State: StateReady, Tier: TierPinned, MaxConcurrency: 1, SlotsTotal: 1, SlotsFree: 1}
+			reg.RegisterAt(&p, a, time.Now())
+			reg.mu.Lock()
+			e := reg.providers["p1"]
+			e.EHBPKeyID, e.EHBPKeyConfig = "k1", cfg
+			mutate(e)
+			reg.mu.Unlock()
+			if reg.SetTEEAttestation("p1", "s1", TEEAttestation{KeyID: "k1", KeyConfigSHA256: sha256.Sum256(cfg)}) {
+				t.Fatal("attestation recorded on an ineligible session")
+			}
+		})
+	}
+}

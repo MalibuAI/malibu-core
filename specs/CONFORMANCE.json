@@ -17301,7 +17301,9 @@
         "coordinator/internal/ws/tee_admission_handshake_test.go:TestProviderTEEEvidenceRefusedOnTokenlessSession",
         "coordinator/internal/ws/tee_admission_handshake_test.go:TestProviderTEEEvidenceRefusedBeforeTokenMint",
         "coordinator/internal/ws/tee_admission_handshake_test.go:TestProviderAuthV2TEEEvidenceFailsClosed",
-        "coordinator/internal/pool/tee_attestation_test.go:TestSandboxingClearsTEEAttestation"
+        "coordinator/internal/pool/tee_attestation_test.go:TestSandboxingClearsTEEAttestation",
+        "coordinator/internal/pool/tee_attestation_test.go:TestSetTEEAttestationRefusesIneligibleSession",
+        "coordinator/internal/ws/tee_admission_test.go:TestTEEClaimAuthenticated"
       ],
       "journeys": [],
       "evidence": [],

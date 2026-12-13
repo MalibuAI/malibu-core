@@ -185,6 +185,12 @@ func teeAttestationEligible(entry *pool.Provider, bearerValidated bool) bool {
 	return entry.AuthState == "" || entry.AuthState == pool.AuthBearerValidated
 }
 
+// teeClaimAuthenticated reports whether the connection's validated bearer
+// token belongs to the provider_id making the TEE claim.
+func teeClaimAuthenticated(auth providerAuth, providerID string) bool {
+	return auth.validated && auth.providerID != "" && auth.providerID == providerID
+}
+
 // teeAttestationAdmissible is the part of eligibility known as soon as
 // admission is prepared, before any reservation or token mint: the session is
 // not sandboxed and is not a verified NVIDIA loopback runtime (golden

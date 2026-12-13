@@ -253,13 +253,16 @@ Intel SGX Root CA (DER SHA-256
      and `confinement_sha256` all equal one entry of
      `tee_admission.allowed_measurements` (each entry has a unique `name` and
      pins all six values; enabling the gate with no entry is a config error);
-  7. the session presented a validated provider bearer token and is not
+  7. the session presented a validated provider bearer token issued to the
+     claiming `provider_id` and is not
      admitted tokenless, self-minted, as a bearerless duplicate, by credential
      bootstrap, into any admission sandbox, or as a verified NVIDIA loopback
      runtime. Without a validated token the claim is refused before any quote
      verification and before tokenless admission could mint a token; a
-     sandboxed or loopback session is refused before any admission
-     reservation.
+     sandboxed or loopback session (including after the `auth_request`
+     admission gate is re-run following the identity challenge) is refused
+     before any admission reservation, and recording re-checks eligibility
+     atomically.
 
   `tee_evidence` with any key other than those above is malformed and closes
   the connection. The coordinator records the verified attestation (kind,

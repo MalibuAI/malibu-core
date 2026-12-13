@@ -75,13 +75,21 @@ func (p Provider) PrivacyAssuranceTier(applePostureLabel string) relayblind.Priv
 }
 
 // SetTEEAttestation records verified TEE evidence for the session. It refuses
-// (returns false) when the session is gone or its EHBP key config is not the
-// config the evidence binds.
+// (returns false) when the session is gone, its EHBP key config is not the
+// config the evidence binds, or it is no longer eligible (sandboxed, verified
+// loopback, credential-bypassed, or not bearer-validated).
 func (r *Registry) SetTEEAttestation(providerID, assignedID string, att TEEAttestation) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	p := r.providers[providerID]
 	if p == nil || p.AssignedID != assignedID || !ehbpConfigDigestMatches(&att, p.EHBPKeyID, p.EHBPKeyConfig) {
+		return false
+	}
+	// Re-check eligibility under the registry lock: the session may have been
+	// sandboxed between admission and recording (golden provider-onboarding
+	// TEEAttestationRequiresOnlineActiveToken).
+	if p.AdmissionSandboxed || p.VerifiedNVIDIALoopback || p.AdmissionSandboxCredentialBypassed ||
+		(p.AuthState != "" && p.AuthState != AuthBearerValidated) {
 		return false
 	}
 	copied := att

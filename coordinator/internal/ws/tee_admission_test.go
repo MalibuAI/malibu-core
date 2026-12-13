@@ -281,3 +281,18 @@ func TestTEEAttestationEligible(t *testing.T) {
 		}
 	}
 }
+
+func TestTEEClaimAuthenticated(t *testing.T) {
+	if !teeClaimAuthenticated(providerAuth{validated: true, providerID: "p"}, "p") {
+		t.Fatal("matching token refused")
+	}
+	for name, a := range map[string]providerAuth{
+		"unvalidated":    {providerID: "p"},
+		"other provider": {validated: true, providerID: "q"},
+		"no provider id": {validated: true},
+	} {
+		if teeClaimAuthenticated(a, "p") {
+			t.Fatalf("%s: accepted", name)
+		}
+	}
+}

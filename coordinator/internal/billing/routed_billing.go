@@ -123,17 +123,20 @@ type RoutedHoldAdmission struct {
 }
 
 type RoutedHold struct {
-	HoldID                      string `json:"hold_id"`
-	AccountID                   string `json:"account_id"`
-	RequestID                   string `json:"request_id"`
-	Model                       string `json:"model"`
-	NormalizedModel             string `json:"normalized_model"`
-	Funding                     string `json:"funding"`
-	Day                         string `json:"day"`
-	MaxPromptTokens             int64  `json:"max_prompt_tokens"`
-	MaxOutputTokens             int64  `json:"max_output_tokens"`
-	BoundCredits                int64  `json:"bound_credits"`
-	PromoBoundCredits           int64  `json:"promo_bound_credits,omitempty"`
+	HoldID            string `json:"hold_id"`
+	AccountID         string `json:"account_id"`
+	RequestID         string `json:"request_id"`
+	Model             string `json:"model"`
+	NormalizedModel   string `json:"normalized_model"`
+	Funding           string `json:"funding"`
+	Day               string `json:"day"`
+	MaxPromptTokens   int64  `json:"max_prompt_tokens"`
+	MaxOutputTokens   int64  `json:"max_output_tokens"`
+	BoundCredits      int64  `json:"bound_credits"`
+	PromoBoundCredits int64  `json:"promo_bound_credits,omitempty"`
+	// StripeFunded records whether the account had any Stripe card deposit at admit
+	// for observability/diagnostics; seller & affiliate crypto eligibility at close
+	// is enforced cumulatively against non-Stripe crypto headroom.
 	StripeFunded                bool   `json:"stripe_funded,omitempty"`
 	PromptRatePerMtok           int64  `json:"prompt_rate_per_mtok"`
 	PromptCacheHitRatePerMtok   int64  `json:"prompt_cache_hit_rate_per_mtok"`
@@ -892,7 +895,7 @@ INSERT INTO routed_billing_charges (
 		// enforces ledger-level conservation invariants: seller payouts require settled
 		// non-Stripe crypto USDC charges (never promo/allowance/Stripe) and are
 		// strictly clamped to <= 95% (maxSellerShareBps) of crypto-eligible buyer USDC.
-		if hold.Funding != RoutedFundingPrepaid || eligibleUSDC <= 0 {
+		if supplierOfferID == "" || hold.Funding != RoutedFundingPrepaid || eligibleUSDC <= 0 {
 			sellerEarnedCredits = 0
 		} else {
 			maxSellerCredits := mulDivInt64(eligibleUSDC, maxSellerShareBps, 10_000)
@@ -1013,7 +1016,6 @@ func (s *Store) ReapStaleRoutedHolds(ctx context.Context, olderThan time.Duratio
 	return closed, nil
 }
 
-// LookupRoutedBillingCharge fetches a closed routed charge by buyer request_id.
 // LookupRoutedHold fetches a routed hold snapshot by hold_id.
 func (s *Store) LookupRoutedHold(ctx context.Context, holdID string) (RoutedHold, bool, error) {
 	holdID = strings.TrimSpace(holdID)
@@ -1023,6 +1025,7 @@ func (s *Store) LookupRoutedHold(ctx context.Context, holdID string) (RoutedHold
 	return scanRoutedHoldByID(ctx, s.db, holdID)
 }
 
+// LookupRoutedBillingCharge fetches a closed routed charge by buyer request_id.
 func (s *Store) LookupRoutedBillingCharge(ctx context.Context, requestID string) (RoutedCharge, bool, error) {
 	requestID = strings.TrimSpace(requestID)
 	if requestID == "" {

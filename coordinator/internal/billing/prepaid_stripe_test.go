@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -276,7 +277,13 @@ func TestStripeDepositsExcludedFromCryptoAffiliateCommissions(t *testing.T) {
 }
 
 func TestPriorCryptoSpendExhaustionBlocksStripeFleetAffiliate(t *testing.T) {
-	store := newTestStripeBillingStore(t)
+	probeReqStore, probeStore := newRequestAndBillingStores(t)
+	unit := writeAllowanceAttempt(t, probeReqStore, probeStore, "acct_probe_f", "req_probe_f", "coord_probe_f", 0, "provider-a")
+	if unit <= 0 {
+		t.Fatalf("expected positive unit gross credits, got %d", unit)
+	}
+
+	reqStore, store := newRequestAndBillingStores(t)
 	cfg := config.DefaultAffiliateConfig()
 	cfg.Enabled = true
 	store.SetAffiliateConfig(cfg)
@@ -291,45 +298,75 @@ func TestPriorCryptoSpendExhaustionBlocksStripeFleetAffiliate(t *testing.T) {
 		t.Fatalf("AttributeReferral: %v", err)
 	}
 
-	// Deposit $20 crypto USDC and consume all of it via prior non-seller spend.
+	// Deposit 10*unit crypto USDC (referral grants 10% = 1*unit promo -> 11*unit total)
+	// and consume 100% of both promo and crypto via one real fleet hold + settlement.
 	if _, err := store.BeginPrepaidPayment(ctx, PrepaidPayment{
 		Payer: "0xcryptobuyer2", Nonce: "0xnonce-crypto2", AccountID: "acct_buyer2",
-		PayTo: "0xpayto", AmountCredits: 20_000_000, FromBlock: 1, ValidBefore: now.Add(time.Hour).Unix(),
+		PayTo: "0xpayto", AmountCredits: 10 * unit, FromBlock: 1, ValidBefore: now.Add(time.Hour).Unix(),
 	}, now); err != nil {
 		t.Fatalf("BeginPrepaidPayment: %v", err)
 	}
 	if err := store.CreditPrepaidPayment(ctx, "0xcryptobuyer2", "0xnonce-crypto2", "0xhashcrypto2", now); err != nil {
 		t.Fatalf("CreditPrepaidPayment: %v", err)
 	}
-	// Deposit $50 Stripe card credits and record $20 prior non-seller spend plus a $10 current fleet spend
-	// (matching chargePrepaidHold persistence ordering where spent_credits includes currentUSDCSpend).
+	dec1, err := store.AdmitPrepaid(ctx, "acct_buyer2", "req_fleet_1", "model-a", 11*unit, true, now)
+	if err != nil || !dec1.Held {
+		t.Fatalf("AdmitPrepaid #1: dec=%+v err=%v", dec1, err)
+	}
+	if err := store.ClosePrepaidHold(ctx, "acct_buyer2", "req_fleet_1", now.Add(time.Second)); err != nil {
+		t.Fatalf("ClosePrepaidHold #1: %v", err)
+	}
+	for i := range 11 {
+		writeAllowanceAttempt(t, reqStore, store, "acct_buyer2", "req_fleet_1", fmt.Sprintf("coord_fleet_1_%d", i), 0, "provider-a")
+	}
+	if _, err := store.ChargePrepaidHolds(ctx, now.Add(2*time.Minute), time.Hour); err != nil {
+		t.Fatalf("ChargePrepaidHolds #1: %v", err)
+	}
+	balAfterCrypto, err := store.PrepaidBalanceFor(ctx, "acct_buyer2")
+	if err != nil {
+		t.Fatalf("PrepaidBalanceFor: %v", err)
+	}
+	if balAfterCrypto.USDCAvailable() != 0 || balAfterCrypto.PromoAvailable() != 0 {
+		t.Fatalf("expected crypto + promo completely exhausted before Stripe deposit, got %+v", balAfterCrypto)
+	}
+
+	// Now deposit 5*unit via reversible Stripe card and settle a second real fleet request req_fleet_2.
+	if _, err := store.BindStripeCustomer(ctx, "acct_buyer2", "cus_buyer2", now); err != nil {
+		t.Fatalf("BindStripeCustomer: %v", err)
+	}
 	if _, err := store.CreditStripeDeposit(ctx, StripeDepositInput{
 		EventID:          "evt_aff_2",
 		EventType:        "payment_intent.succeeded",
 		PaymentIntentID:  "pi_aff_2",
 		AccountID:        "acct_buyer2",
 		StripeCustomerID: "cus_buyer2",
-		AmountCredits:    50_000_000,
+		AmountCredits:    5 * unit,
 	}, now); err != nil {
 		t.Fatalf("CreditStripeDeposit: %v", err)
 	}
-	err = store.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		if _, err := conn.ExecContext(ctx, `
-INSERT INTO prepaid_balances (account_id, paid_credits, spent_credits) VALUES ('acct_buyer2', 0, 30000000)
-ON CONFLICT(account_id) DO UPDATE SET spent_credits = spent_credits + 30000000`); err != nil {
-			return err
-		}
-		return store.accrueAffiliateCommissionTx(ctx, conn, "acct_buyer2", "fleet", "fleet:acct_buyer2:req_stripe_1", "llama-70b", "llama-70b", 10_000_000, 10_000_000, 0, now)
-	})
-	if err != nil {
-		t.Fatalf("accrueAffiliateCommissionTx: %v", err)
+	dec2, err := store.AdmitPrepaid(ctx, "acct_buyer2", "req_fleet_2", "model-a", unit, true, now.Add(3*time.Minute))
+	if err != nil || !dec2.Held {
+		t.Fatalf("AdmitPrepaid #2: dec=%+v err=%v", dec2, err)
 	}
-	var ledgerRows int
-	if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM affiliate_ledger WHERE referred_account_id = 'acct_buyer2'`).Scan(&ledgerRows); err != nil {
+	if err := store.ClosePrepaidHold(ctx, "acct_buyer2", "req_fleet_2", now.Add(3*time.Minute+time.Second)); err != nil {
+		t.Fatalf("ClosePrepaidHold #2: %v", err)
+	}
+	writeAllowanceAttempt(t, reqStore, store, "acct_buyer2", "req_fleet_2", "coord_fleet_2", 0, "provider-a")
+	if _, err := store.ChargePrepaidHolds(ctx, now.Add(5*time.Minute), time.Hour); err != nil {
+		t.Fatalf("ChargePrepaidHolds #2: %v", err)
+	}
+
+	// req_fleet_1 (crypto) accrued 1 row; req_fleet_2 (Stripe after crypto exhausted) MUST accrue 0 rows.
+	var totalRows, stripeReqRows int
+	if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM affiliate_ledger WHERE referred_account_id = 'acct_buyer2'`).Scan(&totalRows); err != nil {
 		t.Fatalf("count affiliate_ledger: %v", err)
 	}
-	if ledgerRows != 0 {
-		t.Fatalf("expected 0 affiliate_ledger rows after prior crypto exhaustion, got %d", ledgerRows)
+	if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM affiliate_ledger WHERE referred_account_id = 'acct_buyer2' AND source_ref_id = 'fleet:acct_buyer2:req_fleet_2'`).Scan(&stripeReqRows); err != nil {
+		t.Fatalf("count req_fleet_2 affiliate_ledger: %v", err)
+	}
+	if totalRows != 1 || stripeReqRows != 0 {
+		balDbg, _ := store.PrepaidBalanceFor(ctx, "acct_buyer2")
+		t.Fatalf("unit=%d bal=%+v expected exactly 1 affiliate row (from req_fleet_1 crypto) and 0 for Stripe req_fleet_2, got total=%d stripeReq=%d", unit, balDbg, totalRows, stripeReqRows)
 	}
 }
 

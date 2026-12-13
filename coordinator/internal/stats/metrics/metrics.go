@@ -158,6 +158,9 @@ type Metrics struct {
 	// RouteSelectionsTotal counts SPEC-002-R007 plaintext selections by
 	// request phase and selection basis.
 	RouteSelectionsTotal *prometheus.CounterVec
+	// BuyerFunnelRejectionsTotal counts buyer-facing 402/404/429 funnel outcomes
+	// using closed status, code, and bounded model_category labels.
+	BuyerFunnelRejectionsTotal *prometheus.CounterVec
 	// PrivacyReleaseIdentityLoaded is 1 per binary version approved from
 	// signed release metadata (SPEC-049-R027) in the last load.
 	PrivacyReleaseIdentityLoaded *prometheus.GaugeVec
@@ -270,6 +273,13 @@ func New(reg prometheus.Registerer) *Metrics {
 				Help: "Count of plaintext provider selections, by SPEC-002-R006 request phase and selection basis.",
 			},
 			[]string{"phase", "basis"},
+		),
+		BuyerFunnelRejectionsTotal: f.NewCounterVec(
+			prometheus.CounterOpts{
+				Name: "coordinator_buyer_funnel_rejections_total",
+				Help: "Coordinator-side 402/404/429 buyer funnel rejections by closed status, code, and coordinator model_category (request count subset already included in gateway_buyer_funnel_rejections_total, do not sum counts across services; model_category vocabularies are service-specific).",
+			},
+			[]string{"status", "code", "model_category"},
 		),
 		PrivacyRouteRejectionsTotal: f.NewCounterVec(
 			prometheus.CounterOpts{
@@ -605,6 +615,46 @@ func (m *Metrics) IncRouteSelection(phase, basis string) {
 		basis = "other"
 	}
 	m.RouteSelectionsTotal.WithLabelValues(phase, basis).Inc()
+}
+
+// IncBuyerFunnelRejection records one coordinator buyer 402/404/429 funnel
+// rejection using strictly closed status, code, and model_category labels.
+func (m *Metrics) IncBuyerFunnelRejection(status, code, modelCategory string) {
+	if m == nil || m.BuyerFunnelRejectionsTotal == nil {
+		return
+	}
+	switch status {
+	case "402", "404", "429":
+	default:
+		return
+	}
+	switch code {
+	case "insufficient_balance",
+		"key_budget_exceeded",
+		"model_not_found",
+		"image_model_not_found",
+		"video_model_not_found",
+		"video_not_found",
+		"quota_exhausted",
+		"allowance_exhausted",
+		"provisional_quota_exceeded",
+		"no_provider_available",
+		"capacity_shed",
+		"routed_backend_busy",
+		"account_concurrency_exceeded",
+		"account_request_rate_exceeded",
+		"demo_concurrency_exceeded",
+		"rate_limit_exceeded",
+		"rate_limited":
+	default:
+		code = "other"
+	}
+	switch modelCategory {
+	case "unmatched_catalog", "unadvertised_known":
+	default:
+		modelCategory = "other"
+	}
+	m.BuyerFunnelRejectionsTotal.WithLabelValues(status, code, modelCategory).Inc()
 }
 
 // SetPrivacyReleaseIdentityVersions replaces the loaded release-identity

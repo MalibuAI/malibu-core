@@ -279,6 +279,9 @@ func writeVideoStoreUnavailable(w http.ResponseWriter) {
 
 // handleVideos serves POST /v1/videos (create) and GET /v1/videos (list).
 func (s *Server) handleVideos(w http.ResponseWriter, r *http.Request) {
+	cw := newFunnelCaptureWriter(w)
+	w = cw
+	defer func() { s.recordHTTPFunnelRejection(cw, "") }()
 	if r.Method != http.MethodPost && r.Method != http.MethodGet {
 		w.Header().Set("Allow", "GET, POST")
 		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
@@ -306,6 +309,9 @@ func (s *Server) handleVideos(w http.ResponseWriter, r *http.Request) {
 // handleVideoByID serves GET /v1/videos/{id}, GET /v1/videos/{id}/content,
 // POST /v1/videos/{id}/cancel and DELETE /v1/videos/{id}.
 func (s *Server) handleVideoByID(w http.ResponseWriter, r *http.Request) {
+	cw := newFunnelCaptureWriter(w)
+	w = cw
+	defer func() { s.recordHTTPFunnelRejection(cw, "") }()
 	rest := strings.TrimPrefix(r.URL.Path, "/v1/videos/")
 	id, action, _ := strings.Cut(rest, "/")
 	var allowed string

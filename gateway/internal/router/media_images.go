@@ -290,6 +290,9 @@ func (s *Server) rejectUnfundedMediaAccount(w http.ResponseWriter, r *http.Reque
 }
 
 func (s *Server) handleImages(w http.ResponseWriter, r *http.Request, edit bool) {
+	cw := newFunnelCaptureWriter(w)
+	w = cw
+	defer func() { s.recordHTTPFunnelRejection(cw, "") }()
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
 		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")

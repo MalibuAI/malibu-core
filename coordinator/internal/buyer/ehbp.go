@@ -223,6 +223,7 @@ func (s *Server) handleEHBPChat(w http.ResponseWriter, r *http.Request, state *f
 	if !found {
 		if modelID != "" && !s.pool.ModelKnown(modelID) {
 			rec.logNoDispatchClosure(sourceevidence.TerminalModelNotFound, http.StatusNotFound, "No provider has advertised the requested model")
+			s.recordBuyerFunnelRejection(r.Context(), http.StatusNotFound, "model_not_found", modelID)
 			writeError(w, http.StatusNotFound, "model_not_found", "No provider has advertised the requested model")
 			return
 		}

@@ -52,6 +52,10 @@ type demandTelemetryState struct {
 	totalTokens              int64
 	terminalResult           string
 	failureReason            string
+	lastFailureCode          string
+	funnelFailureCode        string
+	funnelRequestedModel     string
+	funnelRecorded           bool
 	eligibleProviderExists   bool
 	substituted              bool
 	queueLatencyMs           int64
@@ -109,6 +113,15 @@ func (d *demandTelemetryState) suppress() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.suppressed = true
+}
+
+func (d *demandTelemetryState) setFunnelRequestedModel(rawModel string) {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.funnelRequestedModel = demandRequestedModelID(rawModel)
 }
 
 func (d *demandTelemetryState) setRequest(chat chatRequest, poolID, engineClass string, maxOutputTokens int64) {
@@ -258,6 +271,7 @@ func (d *demandTelemetryState) markProviderFailure(prompt, completion int64, sta
 		d.terminalResult = "failure"
 	}
 	d.failureReason = normalizeProviderFailureReason(status, code)
+	d.lastFailureCode = strings.TrimSpace(code)
 	d.eligibleProviderExists = true
 }
 
@@ -276,6 +290,7 @@ func (d *demandTelemetryState) markNoProvider(status int, code string) {
 	defer d.mu.Unlock()
 	d.terminalResult = "failure"
 	d.failureReason = normalizeDemandFailureReason(status, code)
+	d.lastFailureCode = strings.TrimSpace(code)
 	d.eligibleProviderExists = demandEligibleProviderExists(d.failureReason)
 }
 
@@ -284,6 +299,7 @@ func (d *demandTelemetryState) markGatewayFailure(status int, code string) {
 	defer d.mu.Unlock()
 	d.terminalResult = "failure"
 	d.failureReason = normalizeDemandFailureReason(status, code)
+	d.lastFailureCode = strings.TrimSpace(code)
 	d.eligibleProviderExists = demandEligibleProviderExists(d.failureReason)
 }
 
@@ -324,6 +340,10 @@ func (d *demandTelemetryState) resetForRoutedSpillover() {
 	d.eligibleProviderExists = false
 	d.terminalResult = ""
 	d.failureReason = ""
+	d.lastFailureCode = ""
+	d.funnelFailureCode = ""
+	d.funnelRequestedModel = ""
+	// funnelRecorded is request-scoped (set only on terminal 402/404/429 flushDemandTelemetry); spillover never resets it.
 	d.providerTiming = providerTimingLabels{}
 	d.queueLatencyMs = 0
 	d.timeToFirstTokenMs = 0
@@ -418,9 +438,48 @@ func (d *demandTelemetryState) snapshot(now time.Time, status int) (storage.Dema
 	}, true
 }
 
+func (d *demandTelemetryState) setFunnelFailureCode(code string) {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.funnelFailureCode = strings.TrimSpace(code)
+}
+
+func (d *demandTelemetryState) failureCodeAndModel() (string, string) {
+	if d == nil {
+		return "", ""
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	code := nonEmptyString(d.funnelFailureCode, d.lastFailureCode)
+	if d.suppressed {
+		return code, ""
+	}
+	return code, nonEmptyString(d.requestedModel, d.funnelRequestedModel)
+}
+
+func (d *demandTelemetryState) markFunnelRecorded() bool {
+	if d == nil {
+		return false
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.suppressed || d.funnelRecorded {
+		return false
+	}
+	d.funnelRecorded = true
+	return true
+}
+
 func (s *Server) flushDemandTelemetry(r *http.Request, state *demandTelemetryState, status int) {
 	if state == nil {
 		return
+	}
+	if s != nil && s.funnelMetrics != nil && normalizeFunnelStatus(status) != "" && state.markFunnelRecorded() {
+		code, model := state.failureCodeAndModel()
+		s.funnelMetrics.record(status, code, model)
 	}
 	state.setRequestID(requestID(r))
 	event, ok := state.snapshot(s.now(), status)

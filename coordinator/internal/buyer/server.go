@@ -294,8 +294,9 @@ type Server struct {
 	tiebreakEpsilon   float64
 	// perf is the SPEC-002-R005 measured-performance store; routeMetrics
 	// counts SPEC-002-R007 selections (nil = not wired).
-	perf         *routing.PerfStore
-	routeMetrics RouteSelectionMetrics
+	perf          *routing.PerfStore
+	routeMetrics  RouteSelectionMetrics
+	funnelMetrics BuyerFunnelMetrics
 	// routingMu guards defaultObjective, modelClasses, visionQualifications,
 	// and minProviderThroughput, which are hot-swapped on SIGHUP when routing
 	// config changes (issue #266 T1 + min_provider_throughput_tps).
@@ -1081,6 +1082,7 @@ func NewServer(registry *pool.Registry, logger zerolog.Logger, startedAt time.Ti
 
 func (s *Server) Handler() http.Handler {
 	r := chi.NewRouter()
+	r.Use(withBuyerFunnelGuard)
 	r.Get("/healthz", s.handleHealthz)
 	// HEAD returns the same status/headers as GET with no body (Go's server
 	// discards the body for HEAD), so probes using curl -I / k8s / UptimeRobot
@@ -3039,6 +3041,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		if _, ok := requestedPoolModelEntry(req.Model, req.poolID, req.poolSnapshot); !ok || !req.poolSnapshotSet {
 			rec.setModel("")
 			rec.logNoDispatchClosure(sourceevidence.TerminalModelNotFound, http.StatusNotFound, "No provider has advertised the requested model")
+			s.recordBuyerFunnelRejection(r.Context(), http.StatusNotFound, "model_not_found", req.Model)
 			writeError(w, http.StatusNotFound, "model_not_found", "No provider has advertised the requested model")
 			return
 		}
@@ -3061,6 +3064,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		// the request-log row carries a blank model and a constant message.
 		rec.setModel("")
 		rec.logNoDispatchClosure(sourceevidence.TerminalModelNotFound, http.StatusNotFound, "No provider has advertised the requested model")
+		s.recordBuyerFunnelRejection(r.Context(), http.StatusNotFound, "model_not_found", req.Model)
 		writeError(w, http.StatusNotFound, "model_not_found", modelNotFoundResponseMessage)
 		return
 	}
@@ -3158,6 +3162,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 		routeErr = buyerRouteError(routeErr, state)
 		rec.logRow("", routeErr.status, nil, nil, routeErr.message, "", 0)
+		s.recordBuyerFunnelRejection(r.Context(), routeErr.status, routeErr.code, req.Model)
 		writeRouteError(w, routeErr)
 		return
 	}
@@ -3410,7 +3415,10 @@ func (s *Server) forwardStreamSequence(
 				setInternalSettlementOutcomeHeaders(w.Header(), rec, receiptState)
 			}
 			if state.capacityRefused && (dispatched.nativeResult == wsForwardQueueFull || dispatched.nativeResult == wsForwardUnavailable) {
-				writeRouteError(w, buyerRouteError(capacityShedRouteErrorWithLegacy(state.requestedModel, "Selected provider is not reachable"), state))
+				re := buyerRouteError(capacityShedRouteErrorWithLegacy(state.requestedModel, "Selected provider is not reachable"), state)
+				// stream=true only; forwardWS returns before recording on stream=true, so capacity_shed records once per request.
+				s.recordBuyerFunnelRejection(r.Context(), re.status, re.code, state.requestedModel)
+				writeRouteError(w, re)
 				return
 			}
 			if dispatched.tr.attempt.ErrorCode == "tool_selection_validation_failed" {
@@ -4252,6 +4260,7 @@ func (s *Server) advanceToNextProvider(
 		state.phaseTiming.markCoordRoutingDone(state.routingDone)
 		routeErr = buyerRouteError(routeErr, state)
 		rec.logRow("", routeErr.status, nil, nil, routeErr.message, "", state.explicitRetries)
+		s.recordBuyerFunnelRejection(r.Context(), routeErr.status, routeErr.code, req.Model)
 		writeRouteError(w, routeErr)
 		return "", false
 	}
@@ -4281,6 +4290,9 @@ func (s *Server) forwardWS(w http.ResponseWriter, r *http.Request, requestID str
 	if s.admission != nil {
 		if !s.admission.TryReserveRequest(provider) {
 			if !stream {
+				// Streaming renders wsForwardFailed as 502 via writeStreamForwardError;
+				// only non-streaming requests emit HTTP 429 provisional_quota_exceeded here.
+				s.recordBuyerFunnelRejection(r.Context(), http.StatusTooManyRequests, "provisional_quota_exceeded", "")
 				writeError(w, http.StatusTooManyRequests, "provisional_quota_exceeded", "Selected provider is over request quota")
 			}
 			return wsForwardFailed, requestLogAttempt{Status: http.StatusTooManyRequests, Error: "Selected provider is over request quota"}
@@ -4402,7 +4414,9 @@ func (s *Server) forwardWS(w http.ResponseWriter, r *http.Request, requestID str
 			if state != nil && state.requestedModel != "" {
 				model = state.requestedModel
 			}
-			writeRouteError(w, buyerRouteError(capacityShedRouteErrorWithLegacy(model, "Selected provider is not reachable"), state))
+			re := buyerRouteError(capacityShedRouteErrorWithLegacy(model, "Selected provider is not reachable"), state)
+			s.recordBuyerFunnelRejection(r.Context(), re.status, re.code, model)
+			writeRouteError(w, re)
 			return wsForwardUnavailable, requestLogAttempt{Status: http.StatusServiceUnavailable, Error: "Selected provider is at capacity"}
 		}
 		if errors.Is(err, providerws.ErrRelayNAKFallback) {

@@ -1215,6 +1215,7 @@ func runCoordinator() (exitCode int) {
 		buyer.WithFailoverConfig(cfg.Routing.FailoverEnabled, time.Duration(cfg.Routing.FailoverTimeoutS)*time.Second),
 		buyer.WithRoutingConfig(cfg.Routing),
 		buyer.WithRouteSelectionMetrics(metricsHandle),
+		buyer.WithBuyerFunnelMetrics(metricsHandle),
 		buyer.WithTier2Config(cfg.Tier2),
 		buyer.WithModelVersionFloors(cfg.CoordinatorAdvertisedVersion.PerModelRequiredBinaryVersion),
 		buyer.WithLimitsConfig(cfg.Limits),

@@ -107,11 +107,13 @@ func (s *Server) admitAllowance(w http.ResponseWriter, r *http.Request, rec *bil
 		case d.KeyBudgetShort:
 			msg := "This API key has reached its spending budget; raise or reset it in the console"
 			rec.logBuyerFailure(http.StatusPaymentRequired, msg)
+			s.recordBuyerFunnelRejection(ctx, http.StatusPaymentRequired, "key_budget_exceeded", model)
 			writeErrorTyped(w, http.StatusPaymentRequired, "insufficient_quota", "key_budget_exceeded", msg)
 			return true, false
 		case d.Short:
 			msg := "Prepaid balance is too low for this request; add funds at /v1/balance/topup or lower max_tokens"
 			rec.logBuyerFailure(http.StatusPaymentRequired, msg)
+			s.recordBuyerFunnelRejection(ctx, http.StatusPaymentRequired, "insufficient_balance", model)
 			writeErrorTyped(w, http.StatusPaymentRequired, "insufficient_quota", "insufficient_balance", msg)
 			return true, false
 		}
@@ -146,6 +148,7 @@ func (s *Server) admitAllowance(w http.ResponseWriter, r *http.Request, rec *bil
 		}
 		w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(decision.ResetAt.Unix(), 10))
 		rec.logBuyerFailure(http.StatusTooManyRequests, msg)
+		s.recordBuyerFunnelRejection(ctx, http.StatusTooManyRequests, code, model)
 		// insufficient_quota, not the default 429 type: both codes refill only
 		// at X-RateLimit-Reset, and Codex reports a 429 of this type as its
 		// quota error rather than as a generic retry-limit failure.

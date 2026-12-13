@@ -476,6 +476,7 @@ func (s *Server) handleEHBPChat(
 		strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/event-stream")
 	*streamOut = streamHint
 	*modelOut = requestedModel
+	demand.setFunnelRequestedModel(requestedModel)
 	if ok, status, code := s.enforceKeyAllowedModelFor(w, r, authn.Bearer, requestedModel); !ok {
 		demand.markGatewayFailure(status, code)
 		return
@@ -487,6 +488,7 @@ func (s *Server) handleEHBPChat(
 		return
 	} else if isTEE {
 		*modelOut = teeModel.ID
+		demand.setFunnelRequestedModel(teeModel.ID)
 		s.handleEHBPTEERequest(w, r, authn, subject, maxAllowed, teeModel, family, streamHint, encBody, demand)
 		return
 	}
@@ -957,6 +959,7 @@ func (s *Server) handleEHBPCoordinatorRequest(
 	if concurrencyErr != nil {
 		_ = s.refundWalletAwareReservation(subject, requestID(r))
 		if errors.Is(concurrencyErr, storage.ErrQuotaExceeded) {
+			demand.setFunnelFailureCode("account_concurrency_exceeded")
 			setConcurrencyRateLimitHeaders(w, concurrencyLimit, 0, concurrencyRetryAfterSeconds, s.now())
 			writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "account_concurrency_exceeded", "Account concurrency limit exceeded")
 			return

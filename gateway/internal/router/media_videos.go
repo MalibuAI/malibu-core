@@ -700,8 +700,8 @@ func (s *Server) parseVideoCreate(w http.ResponseWriter, r *http.Request) (video
 		return videoRequest{}, &imageRequestError{status: http.StatusNotFound, typ: "invalid_request_error", code: "video_model_not_found", msg: "Unknown video model"}
 	}
 	prompt = strings.TrimSpace(prompt)
-	if prompt == "" || len(prompt) > imagePromptMaxChars {
-		return videoRequest{}, badImageRequest(fmt.Sprintf("prompt is required and at most %d characters", imagePromptMaxChars))
+	if prompt == "" || len(prompt) > videoPromptMaxBytes {
+		return videoRequest{}, badImageRequest(fmt.Sprintf("prompt is required and at most %d bytes of UTF-8 text", videoPromptMaxBytes))
 	}
 	out := videoRequest{model: m, prompt: prompt, seconds: m.Seconds[0], size: m.Sizes[0]}
 	if seconds != "" {
@@ -1471,3 +1471,7 @@ gateway_video_jobs_oldest_close_pending_seconds %d
 gateway_video_jobs_overdue_seconds %d
 `, st.Open, st.PendingClose, int64(st.OldestPendingClose.Seconds()), int64(st.Overdue.Seconds()))
 }
+
+// videoPromptMaxBytes bounds a video prompt. Videos are priced per second of
+// output, so the prompt length does not move the cost.
+const videoPromptMaxBytes = 32000

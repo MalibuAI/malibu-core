@@ -39,10 +39,14 @@ const (
 	imageGenerationsMaxBody = 256 << 10
 	// imageEditsMaxBody bounds a multipart edits request (images + mask).
 	imageEditsMaxBody = 32 << 20
-	// imageEditsMaxFiles bounds the input images of one edit.
-	imageEditsMaxFiles = 16
-	// imagePromptMaxChars bounds a prompt.
-	imagePromptMaxChars = 32000
+	// imageEditsMaxFiles bounds the input images of one edit, the mask
+	// included. Images are priced per output image while an upstream may
+	// also bill the inputs and the prompt, so both are kept small.
+	imageEditsMaxFiles = 4
+	// imagePromptMaxBytes bounds a prompt's UTF-8 length, for generations
+	// and edits alike: a byte bound keeps multi-byte text from carrying
+	// more tokens than plain text of the same length.
+	imagePromptMaxBytes = 4000
 	// imageUpstreamMaxBody bounds an upstream answer (16 inline images).
 	// Worst-case memory is about image_max_concurrency x (edit input +
 	// this + its re-encode).
@@ -462,8 +466,8 @@ func (s *Server) buildImageJob(f imageFields, edit bool) (imageJob, *imageReques
 	if prompt == "" {
 		return imageJob{}, badImageRequest("prompt is required")
 	}
-	if len([]rune(prompt)) > imagePromptMaxChars {
-		return imageJob{}, badImageRequest(fmt.Sprintf("prompt must be at most %d characters", imagePromptMaxChars))
+	if len(prompt) > imagePromptMaxBytes {
+		return imageJob{}, badImageRequest(fmt.Sprintf("prompt must be at most %d bytes of UTF-8 text", imagePromptMaxBytes))
 	}
 	job := imageJob{model: model, edit: edit, prompt: prompt, n: 1, size: model.Sizes[0], quality: model.Qualities[0]}
 	if f.n != nil {
@@ -543,8 +547,8 @@ func (s *Server) parseImageEdit(w http.ResponseWriter, r *http.Request) (imageJo
 		}
 		switch name {
 		case "image", "image[]":
-			if len(images) >= imageEditsMaxFiles {
-				return imageJob{}, badImageRequest(fmt.Sprintf("at most %d input images are allowed", imageEditsMaxFiles))
+			if len(images)+maskCount(mask) >= imageEditsMaxFiles {
+				return imageJob{}, badImageRequest(fmt.Sprintf("at most %d input images, the mask included, are allowed", imageEditsMaxFiles))
 			}
 			up, reqErr := imageUploadFromPart(data)
 			if reqErr != nil {
@@ -554,6 +558,9 @@ func (s *Server) parseImageEdit(w http.ResponseWriter, r *http.Request) (imageJo
 		case "mask":
 			if mask != nil {
 				return imageJob{}, badImageRequest("only one mask is allowed")
+			}
+			if len(images) >= imageEditsMaxFiles {
+				return imageJob{}, badImageRequest(fmt.Sprintf("at most %d input images, the mask included, are allowed", imageEditsMaxFiles))
 			}
 			up, reqErr := imageUploadFromPart(data)
 			if reqErr != nil {
@@ -1168,4 +1175,11 @@ type buyerMediaCharge struct {
 	RefundedCredits int64  `json:"refunded_credits"`
 	Outcome         string `json:"outcome"`
 	ChargedAt       string `json:"charged_at"`
+}
+
+func maskCount(mask *imageUpload) int {
+	if mask == nil {
+		return 0
+	}
+	return 1
 }

@@ -144,3 +144,43 @@ func TestValidateRejectsWhitespaceOnlyCoordinatorServiceToken(t *testing.T) {
 		t.Fatalf("Validate err=%v want whitespace-only token rejection", err)
 	}
 }
+
+func TestResolveEnvMediaModelKeys(t *testing.T) {
+	t.Setenv("MEDIA_TEST_IMAGE_KEY", "img-secret")
+	t.Setenv("MEDIA_TEST_VIDEO_KEY", "vid-secret")
+	c := &Config{}
+	c.RouterBackend.ImageModels = []RouterBackendImageModelConfig{{ID: "a", APIKey: "env:MEDIA_TEST_IMAGE_KEY"}, {ID: "b", APIKey: "literal"}, {ID: "c"}}
+	c.RouterBackend.VideoModels = []RouterBackendVideoModelConfig{{ID: "v", APIKey: "env:MEDIA_TEST_VIDEO_KEY"}}
+	if err := c.resolveEnv(); err != nil {
+		t.Fatalf("resolveEnv: %v", err)
+	}
+	if c.RouterBackend.ImageModels[0].APIKey != "img-secret" || c.RouterBackend.ImageModels[1].APIKey != "literal" || c.RouterBackend.ImageModels[2].APIKey != "" || c.RouterBackend.VideoModels[0].APIKey != "vid-secret" {
+		t.Fatal("media model keys did not resolve as expected")
+	}
+	c.RouterBackend.VideoModels[0].APIKey = "env:MEDIA_TEST_UNSET_KEY"
+	if err := c.resolveEnv(); err == nil {
+		t.Fatal("unset env ref accepted")
+	}
+	t.Setenv("MEDIA_TEST_EMPTY_KEY", "")
+	c.RouterBackend.VideoModels[0].APIKey = "env:MEDIA_TEST_EMPTY_KEY"
+	if err := c.resolveEnv(); err == nil {
+		t.Fatal("empty env ref accepted")
+	}
+}
+
+// An env: key and a literal equal to its value at the same video base are one
+// key once resolved, so validation (which runs after resolution) accepts them.
+func TestResolvedMediaKeysValidateTogether(t *testing.T) {
+	t.Setenv("MEDIA_TEST_SHARED_KEY", "shared-secret")
+	c := &Config{}
+	c.RouterBackend.VideoModels = []RouterBackendVideoModelConfig{
+		{ID: "org/a", UpstreamID: "a", BaseURL: "https://video.example", APIKey: "env:MEDIA_TEST_SHARED_KEY", Sizes: []string{"1280x720"}, Seconds: []int{5}},
+		{ID: "org/b", UpstreamID: "b", BaseURL: "https://video.example", APIKey: "shared-secret", Sizes: []string{"1280x720"}, Seconds: []int{5}},
+	}
+	if err := c.resolveEnv(); err != nil {
+		t.Fatalf("resolveEnv: %v", err)
+	}
+	if err := ValidateRouterBackendVideoModels(c.RouterBackend); err != nil {
+		t.Fatalf("same resolved key at one base rejected: %v", err)
+	}
+}

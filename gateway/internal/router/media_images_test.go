@@ -815,3 +815,65 @@ func TestImageGenerationsRefuseUnfundedInstantAccount(t *testing.T) {
 		t.Fatal("unfunded instant account reached billing")
 	}
 }
+
+func TestImageEditsInputAndPromptCaps(t *testing.T) {
+	rig := newImageTestRig(t)
+	raw, _ := base64.StdEncoding.DecodeString(testPNG)
+	send := func(images int, mask bool, prompt string) *httptest.ResponseRecorder {
+		var buf bytes.Buffer
+		mw := multipart.NewWriter(&buf)
+		_ = mw.WriteField("model", "test/image-model")
+		_ = mw.WriteField("prompt", prompt)
+		if mask {
+			fw, _ := mw.CreateFormFile("mask", "mask.png")
+			_, _ = fw.Write(raw)
+		}
+		for i := 0; i < images; i++ {
+			// Alternate the two accepted field names: they share one count.
+			field := "image[]"
+			if i%2 == 1 {
+				field = "image"
+			}
+			fw, _ := mw.CreateFormFile(field, "in.png")
+			_, _ = fw.Write(raw)
+		}
+		_ = mw.Close()
+		req := httptest.NewRequest(http.MethodPost, "/v1/images/edits", &buf)
+		req.Header.Set("Content-Type", mw.FormDataContentType())
+		req.Header.Set("Authorization", "Bearer "+rig.key)
+		rec := httptest.NewRecorder()
+		rig.h.ServeHTTP(rec, req)
+		return rec
+	}
+	if rec := send(4, false, strings.Repeat("a", 4000)); rec.Code != http.StatusOK {
+		t.Fatalf("4 images, 4000 bytes: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := send(3, true, "x"); rec.Code != http.StatusOK {
+		t.Fatalf("3 images and a mask: %d %s", rec.Code, rec.Body.String())
+	}
+	// Counted after trimming.
+	if rec := send(1, false, "  "+strings.Repeat("a", 4000)+"\n\n"); rec.Code != http.StatusOK {
+		t.Fatalf("4000 bytes with surrounding whitespace: %d %s", rec.Code, rec.Body.String())
+	}
+	upstreamCalls, admits := len(rig.upBodies), len(rig.admits)
+	for name, rec := range map[string]*httptest.ResponseRecorder{
+		"5 images":            send(5, false, "x"),
+		"4 images and a mask": send(4, true, "x"),
+		"4001 bytes":          send(1, false, strings.Repeat("a", 4001)),
+		"2001 two-byte chars": send(1, false, strings.Repeat("\u00e9", 2001)),
+	} {
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("%s: %d %s", name, rec.Code, rec.Body.String())
+		}
+	}
+	if len(rig.upBodies) != upstreamCalls || len(rig.admits) != admits {
+		t.Fatal("a capped edit reached billing or the upstream")
+	}
+	// Generations have the same prompt bound.
+	if rec := rig.postJSON("/v1/images/generations", `{"model":"test/image-model","prompt":"`+strings.Repeat("a", 4000)+`"}`); rec.Code != http.StatusOK {
+		t.Fatalf("4000-byte generation prompt: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := rig.postJSON("/v1/images/generations", `{"model":"test/image-model","prompt":"`+strings.Repeat("a", 4001)+`"}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("4001-byte generation prompt: %d %s", rec.Code, rec.Body.String())
+	}
+}

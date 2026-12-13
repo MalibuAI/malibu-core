@@ -248,6 +248,9 @@ SELECT a.account_id, a.derivation_index, a.deposit_address, a.deposit_address_lo
 		if err := rows.Scan(&a.AccountID, &idx, &a.DepositAddress, &a.DepositAddressLow, &fb, &lcb, &a.CreatedAtUTC); err != nil {
 			return nil, err
 		}
+		if idx < 0 || idx > math.MaxInt32 {
+			return nil, errors.New("prepaid: stored base derivation index out of range")
+		}
 		a.DerivationIndex = uint32(idx)
 		a.FromBlock = uint64(max(fb, 0))
 		a.LastCheckedBlock = uint64(max(lcb, 0))
@@ -411,11 +414,18 @@ func (s *Store) ReevaluableBaseHDRejectedTxHashes(ctx context.Context, accountID
 		return nil, nil
 	}
 	rows, err := s.db.QueryContext(ctx, `
-SELECT tx_hash FROM prepaid_base_hd_rejected_txs
- WHERE account_id = ?
-   AND reason = 'below_min_deposit'
-   AND min_deposit_credits > ?
- ORDER BY block_number ASC, tx_hash ASC
+SELECT r.tx_hash
+  FROM prepaid_base_hd_rejected_txs r
+  JOIN prepaid_base_deposit_addresses a ON a.account_id = r.account_id
+ WHERE r.account_id = ?
+   AND r.reason = 'below_min_deposit'
+   AND r.min_deposit_credits > ?
+   AND NOT EXISTS (
+       SELECT 1 FROM prepaid_payments p
+        WHERE p.account_id = r.account_id
+          AND p.tx_hash = 'base_hd:' || r.tx_hash || ':' || a.deposit_address_lower
+   )
+ ORDER BY r.block_number ASC, r.tx_hash ASC
  LIMIT ?`, accountID, currentMinDepositCredits, limit)
 	if err != nil {
 		return nil, fmt.Errorf("prepaid: list re-evaluable rejected base tx hashes: %w", err)
@@ -509,12 +519,16 @@ ON CONFLICT(account_id) DO UPDATE SET paid_credits = paid_credits + excluded.pai
 		if err := creditCryptoHeadroomTx(ctx, conn, accountID, amountCredits); err != nil {
 			return err
 		}
+		if _, err := conn.ExecContext(ctx, `
+DELETE FROM prepaid_base_hd_rejected_txs WHERE account_id = ? AND tx_hash = ?`,
+			accountID, txHashLower); err != nil {
+			return fmt.Errorf("prepaid: clear rejected base hd row: %w", err)
+		}
 
-		// Pass empty payer to maybeGrantReferralFirstDepositBonusTx because dedicated
-		// Base HD deposits come from exchange/custodial omnibus hot wallets whose
-		// Transfer.from address is shared across unrelated users (non-base_hd
-		// accountWalletsTx links still enforce self-referral checks).
-		bonus, err := maybeGrantReferralFirstDepositBonusTx(ctx, conn, s.AffiliateConfig(), accountID, "", amountCredits, now)
+		// Pass payerLower: maybeGrantReferralFirstDepositBonusTx and reconcileAccountSelfReferralsTx
+		// match Base HD payers asymmetrically against verified wallets so shared exchange omnibus
+		// wallets do not penalize unrelated buyers while referrer-funded Base HD wallets still block.
+		bonus, err := maybeGrantReferralFirstDepositBonusTx(ctx, conn, s.AffiliateConfig(), accountID, payerLower, amountCredits, now)
 		if err != nil {
 			return err
 		}

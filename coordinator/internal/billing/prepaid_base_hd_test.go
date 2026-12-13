@@ -264,4 +264,27 @@ func TestBaseHDCollisionSkipWatchRefreshAndSharedExchangeReferral(t *testing.T) 
 	if bonus != 1_000_000 {
 		t.Fatalf("expected 10%% bonus despite shared exchange hot wallet, got %d", bonus)
 	}
+
+	// Contrast: if a referrer's verified wallet (e.g. account_payout_wallets) funds the referee's
+	// dedicated Base HD address directly, the asymmetric wallet guard MUST block the self-referral bonus!
+	const refVerifiedWallet = "0x7777777777777777777777777777777777777777"
+	if _, err := store.db.ExecContext(ctx, `
+INSERT INTO account_payout_wallets (account_id, wallet_address, chain, nonce, sig_hex, digest_hex, bound_at_utc)
+VALUES ('acct_ref_exch', ?, 'base-mainnet', 'n1', '0xsig', '0xdigest', ?)`, refVerifiedWallet, now.UTC().Format(time.RFC3339Nano)); err != nil {
+		t.Fatalf("insert ref payout wallet: %v", err)
+	}
+	selfBuyerAddr, err := store.GetOrCreateBaseDepositAddress(ctx, "acct_self_hd", deriveWithCollision, 5000, now)
+	if err != nil {
+		t.Fatalf("GetOrCreateBaseDepositAddress(self_hd): %v", err)
+	}
+	if _, created, err := store.AttributeReferral(ctx, "acct_self_hd", 205, dash.Code, now.Add(-time.Hour), "link", now); err != nil || !created {
+		t.Fatalf("AttributeReferral(self_hd): created=%v err=%v", created, err)
+	}
+	selfBonus, err := store.CreditBaseHDDeposit(ctx, "acct_self_hd", refVerifiedWallet, selfBuyerAddr.DepositAddressLow, "0x7777777777777777777777777777777777777777777777777777777777777777", 10_000_000, 5003, now)
+	if err != nil {
+		t.Fatalf("CreditBaseHDDeposit(self_hd): %v", err)
+	}
+	if selfBonus != 0 {
+		t.Fatalf("expected 0 bonus when referrer's verified payout wallet funded Base HD deposit, got %d", selfBonus)
+	}
 }

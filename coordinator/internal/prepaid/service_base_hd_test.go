@@ -617,3 +617,48 @@ func TestServiceBaseHD_AdaptiveBlockRangeAndErrorRotation(t *testing.T) {
 		t.Fatalf("expected unchecked acct_rot3 first ahead of rotated failing accounts, got %q", due[0].AccountID)
 	}
 }
+
+func TestServiceBaseHD_ReevaluateSixDustTxsWithoutStarvation(t *testing.T) {
+	svc, store, c1, c2 := newTestBaseHDService(t, false)
+	var bs BaseHDDepositStore = store
+
+	rec := doPrepaidReq(svc, http.MethodPost, Prefix+"deposit-intent", "acct_dust6", map[string]any{"mode": "address"})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("assign failed: %d", rec.Code)
+	}
+	var b map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &b)
+	addr := strings.ToLower(b["deposit_address"].(string))
+
+	c1.head, c2.head = 1020, 1020
+	for i := 1; i <= 6; i++ {
+		tx := fmt.Sprintf("0x%064d", i+50)
+		rcpt := makeERC20USDCTransferReceipt(uint64(1000+i), struct {
+			from, to string
+			amount   int64
+		}{"0x8888888888888888888888888888888888888888", addr, 400_000})
+		c1.receipts[tx], c2.receipts[tx] = rcpt, rcpt
+	}
+
+	// First pass at $1.00 floor records all 6 txs as below_min_deposit across two ticks (4 verified per address tick).
+	svc.reconcileBaseHDDeposits(context.Background(), bs)
+	svc.reconcileBaseHDDeposits(context.Background(), bs)
+	bal0, _ := store.PrepaidBalanceFor(context.Background(), "acct_dust6")
+	if bal0.PaidCredits != 0 {
+		t.Fatalf("expected 0 credits at $1.00 floor, got %d", bal0.PaidCredits)
+	}
+
+	// Lower floor to $0.25 -> first tick credits 4 (pruning rejected rows), second tick credits remaining 2 (no LIMIT 4 starvation).
+	svc.baseHDMinDepositCredits = 250_000
+	svc.reconcileBaseHDDeposits(context.Background(), bs)
+	svc.reconcileBaseHDDeposits(context.Background(), bs)
+
+	balAfter, _ := store.PrepaidBalanceFor(context.Background(), "acct_dust6")
+	if balAfter.PaidCredits != 2_400_000 {
+		t.Fatalf("expected all 6 dust txs (2400000) credited without LIMIT 4 starvation, got %d", balAfter.PaidCredits)
+	}
+	rem, err := bs.ReevaluableBaseHDRejectedTxHashes(context.Background(), "acct_dust6", 250_000, 10)
+	if err != nil || len(rem) != 0 {
+		t.Fatalf("expected all rejected dust rows pruned after crediting, got %+v err=%v", rem, err)
+	}
+}

@@ -237,6 +237,26 @@ const (
 	prepaidWalletFreeTierSyncDelay = 30 * time.Second
 )
 
+func pruneCooldownMap(m map[string]time.Time, now time.Time, ttl time.Duration, maxEntries int) {
+	if len(m) < maxEntries {
+		return
+	}
+	var oldestKey string
+	var oldestTS time.Time
+	for k, ts := range m {
+		if now.Sub(ts) >= ttl {
+			delete(m, k)
+			continue
+		}
+		if oldestKey == "" || ts.Before(oldestTS) {
+			oldestKey, oldestTS = k, ts
+		}
+	}
+	if len(m) >= maxEntries && oldestKey != "" {
+		delete(m, oldestKey)
+	}
+}
+
 // maybeSyncPrepaidWalletFreeTier periodically re-reads coordinator balance for
 // wallet accounts that are still marked prepaid-only even though they have a
 // prepaidMarker cached, so background-reconciled deposits unlock quota_class='default'
@@ -253,13 +273,13 @@ func (s *Server) maybeSyncPrepaidWalletFreeTier(ctx context.Context, accountID s
 	}
 	if s.prepaidWalletSyncProbe == nil {
 		s.prepaidWalletSyncProbe = make(map[string]time.Time)
-	} else if len(s.prepaidWalletSyncProbe) >= 4096 {
-		clear(s.prepaidWalletSyncProbe)
+	} else {
+		pruneCooldownMap(s.prepaidWalletSyncProbe, now, prepaidWalletFreeTierSyncDelay, 4096)
 	}
 	s.prepaidWalletSyncProbe[accountID] = now
 	s.prepaidZeroProbeMu.Unlock()
 
-	s.probePrepaidBalanceAndNote(ctx, accountID)
+	s.probePrepaidBalance(ctx, accountID, true)
 }
 
 // notePrepaid lets the account's requests reach the coordinator once its free
@@ -321,16 +341,22 @@ func (s *Server) recheckWalletFreeTierFromBalance(ctx context.Context, accountID
 // direct deposit confirmation or gateway restart), caching negative results
 // briefly so unpaid bursts stay local 429s.
 func (s *Server) probePrepaidBalanceAndNote(ctx context.Context, accountID string) bool {
+	return s.probePrepaidBalance(ctx, accountID, false)
+}
+
+func (s *Server) probePrepaidBalance(ctx context.Context, accountID string, ignoreZeroCooldown bool) bool {
 	if s.client == nil || accountID == "" || strings.TrimSpace(s.coordinatorBuyerURL()) == "" || strings.TrimSpace(s.cfg.Coordinator.UpstreamCoordinatorBearer()) == "" {
 		return false
 	}
 	now := s.now().UTC()
-	s.prepaidZeroProbeMu.Lock()
-	if lastZero, ok := s.prepaidZeroProbe[accountID]; ok && now.Sub(lastZero) < prepaidZeroProbeCooldown {
+	if !ignoreZeroCooldown {
+		s.prepaidZeroProbeMu.Lock()
+		if lastZero, ok := s.prepaidZeroProbe[accountID]; ok && now.Sub(lastZero) < prepaidZeroProbeCooldown {
+			s.prepaidZeroProbeMu.Unlock()
+			return false
+		}
 		s.prepaidZeroProbeMu.Unlock()
-		return false
 	}
-	s.prepaidZeroProbeMu.Unlock()
 
 	payload, err := s.fetchInternalPrepaidBalance(ctx, accountID)
 	if err != nil {
@@ -353,8 +379,8 @@ func (s *Server) recordPrepaidZeroProbe(accountID string, now time.Time) {
 	s.prepaidZeroProbeMu.Lock()
 	if s.prepaidZeroProbe == nil {
 		s.prepaidZeroProbe = make(map[string]time.Time)
-	} else if len(s.prepaidZeroProbe) >= 4096 {
-		clear(s.prepaidZeroProbe)
+	} else {
+		pruneCooldownMap(s.prepaidZeroProbe, now, prepaidZeroProbeCooldown, 4096)
 	}
 	s.prepaidZeroProbe[accountID] = now
 	s.prepaidZeroProbeMu.Unlock()

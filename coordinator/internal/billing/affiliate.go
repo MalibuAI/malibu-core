@@ -457,7 +457,11 @@ func tableExistsTx(ctx context.Context, q allowanceDB, name string) (bool, error
 	return n > 0, nil
 }
 
-func accountWalletsTx(ctx context.Context, q allowanceDB, accountID string) (map[string]bool, error) {
+// accountVerifiedWalletsTx collects wallet addresses verified as controlled by accountID
+// (explicit links, payout wallets, provider payout wallets, and non-Base-HD deposit payers).
+// Dedicated Base HD payers (`tx:base_hd:%`) are intentionally kept separate so shared
+// exchange omnibus hot wallets do not falsely link unrelated buyers.
+func accountVerifiedWalletsTx(ctx context.Context, q allowanceDB, accountID string) (map[string]bool, error) {
 	wallets := map[string]bool{}
 	rows, err := q.QueryContext(ctx, `
 SELECT DISTINCT lower(payer) FROM prepaid_payments WHERE account_id = ? AND nonce NOT LIKE 'tx:base_hd:%'
@@ -523,6 +527,41 @@ SELECT DISTINCT lower(ppa.address)
 	return wallets, nil
 }
 
+// accountBaseHDPayersTx returns sender addresses from dedicated Base HD deposits (`tx:base_hd:%`),
+// which may represent either a user's personal wallet or a shared exchange omnibus wallet.
+func accountBaseHDPayersTx(ctx context.Context, q allowanceDB, accountID string) (map[string]bool, error) {
+	payers := map[string]bool{}
+	rows, err := q.QueryContext(ctx, `
+SELECT DISTINCT lower(payer) FROM prepaid_payments
+ WHERE account_id = ? AND nonce LIKE 'tx:base_hd:%' AND COALESCE(payer, '') != ''`, accountID)
+	if err != nil {
+		return nil, fmt.Errorf("affiliate: query base hd payers: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var w string
+		if err := rows.Scan(&w); err != nil {
+			return nil, err
+		}
+		if w != "" {
+			payers[w] = true
+		}
+	}
+	return payers, rows.Err()
+}
+
+func walletsOverlap(a, b map[string]bool) bool {
+	if len(a) == 0 || len(b) == 0 {
+		return false
+	}
+	for w := range a {
+		if b[w] {
+			return true
+		}
+	}
+	return false
+}
+
 func checkSelfReferralTx(ctx context.Context, q allowanceDB, referrerAccountID, referredAccountID string) (string, error) {
 	if referrerAccountID == referredAccountID {
 		return "same_account", nil
@@ -538,21 +577,29 @@ func checkSelfReferralTx(ctx context.Context, q allowanceDB, referrerAccountID, 
 		return "shared_github_identity", nil
 	}
 
-	refWallets, err := accountWalletsTx(ctx, q, referrerAccountID)
+	refVerified, err := accountVerifiedWalletsTx(ctx, q, referrerAccountID)
 	if err != nil {
 		return "", err
 	}
-	if len(refWallets) == 0 {
+	refBaseHD, err := accountBaseHDPayersTx(ctx, q, referrerAccountID)
+	if err != nil {
+		return "", err
+	}
+	if len(refVerified) == 0 && len(refBaseHD) == 0 {
 		return "", nil
 	}
-	buyerWallets, err := accountWalletsTx(ctx, q, referredAccountID)
+	buyerVerified, err := accountVerifiedWalletsTx(ctx, q, referredAccountID)
 	if err != nil {
 		return "", err
 	}
-	for w := range buyerWallets {
-		if refWallets[w] {
-			return "shared_wallet", nil
-		}
+	buyerBaseHD, err := accountBaseHDPayersTx(ctx, q, referredAccountID)
+	if err != nil {
+		return "", err
+	}
+	// Never intersect Base HD payers with other Base HD payers directly (shared exchange hot wallets),
+	// while still catching any match between a verified account wallet and a Base HD payer.
+	if walletsOverlap(refVerified, buyerVerified) || walletsOverlap(refVerified, buyerBaseHD) || walletsOverlap(refBaseHD, buyerVerified) {
+		return "shared_wallet", nil
 	}
 	return "", nil
 }
@@ -820,7 +867,7 @@ SELECT referrer_account_id, referral_code, blocked_reason, first_deposit_bonus_g
 		return 0, err
 	}
 	if reason == "" && payer != "" {
-		refWallets, err := accountWalletsTx(ctx, conn, referrerID)
+		refWallets, err := accountVerifiedWalletsTx(ctx, conn, referrerID)
 		if err != nil {
 			return 0, err
 		}

@@ -291,7 +291,7 @@ func verifyBaseHDTransferTx(
 		if receipt == nil || receipt.BlockNumber == 0 {
 			return directTransferVerification{blockNumber: hintBlock, final: false, retryable: true}
 		}
-		if receipt.TxHash != "" && !strings.EqualFold(receipt.TxHash, txHash) {
+		if !strings.EqualFold(strings.TrimSpace(receipt.TxHash), txHash) {
 			return directTransferVerification{blockNumber: hintBlock, retryable: true, err: errors.New("Base RPC returned mismatched receipt tx hash")}
 		}
 		if strings.TrimSpace(receipt.BlockHash) == "" {

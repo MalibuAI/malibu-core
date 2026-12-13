@@ -833,8 +833,21 @@ func (s *Service) reconcileBaseHDDeposits(ctx context.Context, bs BaseHDDepositS
 	}
 }
 
+func isBaseLogRangeLimitError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	for _, needle := range []string{"range", "limit", "exceed", "too many", "10000", "block", "size", "more than"} {
+		if strings.Contains(msg, needle) {
+			return true
+		}
+	}
+	return false
+}
+
 // discoverBaseHDTxHashesAdaptive runs discoverBaseHDTxHashes across all RPCs
-// and halves the block range down to 1 block if an RPC returns a range-size or
+// and halves the block range down to 1 block when an RPC returns a range-size or
 // result-limit error, returning the scanned upper block alongside sorted hashes.
 func (s *Service) discoverBaseHDTxHashesAdaptive(ctx context.Context, payToLower string, fromBlock, toBlock uint64) ([]string, uint64, error) {
 	curTo := toBlock
@@ -843,7 +856,7 @@ func (s *Service) discoverBaseHDTxHashesAdaptive(ctx context.Context, payToLower
 		if err == nil {
 			return hashes, curTo, nil
 		}
-		if curTo <= fromBlock || ctx.Err() != nil {
+		if curTo <= fromBlock || ctx.Err() != nil || !isBaseLogRangeLimitError(err) {
 			return nil, fromBlock, err
 		}
 		curTo = fromBlock + (curTo-fromBlock)/2

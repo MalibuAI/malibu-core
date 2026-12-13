@@ -518,4 +518,13 @@ func TestWalletDepositUnlockOptionBAndStripeRevocation(t *testing.T) {
 	if rec := postChat(t, h, wSync.APIKey, `{"model":"test-model","max_tokens":20,"messages":[{"role":"user","content":"hi"}]}`, map[string]string{"X-Request-ID": "00000000-0000-4000-8000-000000000705"}); rec.Code != http.StatusOK || !sawFreeChat.Load() {
 		t.Fatalf("expected free-tier chat after unlock: code=%d free=%v", rec.Code, sawFreeChat.Load())
 	}
+
+	// maybeSyncPrepaidWalletFreeTier must NOT be suppressed by a 5s prepaidZeroProbe recorded 1s earlier.
+	_, _, wSyncBypass := loginNewEVM(t, h)
+	balBody.Store(`{"paid":"2.000000","available":"2.000000"}`)
+	srv := New(cfg, store, nil, WithHTTPClient(client), WithNow(func() time.Time { return time.Unix(0, nowNano.Load()).UTC() }))
+	srv.recordPrepaidZeroProbe(wSyncBypass.AccountID, time.Unix(0, nowNano.Load()).UTC())
+	nowNano.Add(int64(time.Second))
+	srv.maybeSyncPrepaidWalletFreeTier(ctx, wSyncBypass.AccountID)
+	assertQuota(t, store, wSyncBypass.AccountID, "default", "sync_bypasses_zero_probe")
 }

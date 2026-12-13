@@ -1271,11 +1271,15 @@ func isSelfDealingSupplierTx(ctx context.Context, conn *sql.Conn, buyerAccountID
 	} else if reason != "" {
 		return true, nil
 	}
-	buyerWallets, err := accountWalletsTx(ctx, conn, buyer)
+	buyerVerified, err := accountVerifiedWalletsTx(ctx, conn, buyer)
 	if err != nil {
 		return false, err
 	}
-	if buyerWallets[addr] {
+	buyerBaseHD, err := accountBaseHDPayersTx(ctx, conn, buyer)
+	if err != nil {
+		return false, err
+	}
+	if buyerVerified[addr] || buyerBaseHD[addr] {
 		return true, nil
 	}
 	var directOrAddrMatch int
@@ -1295,7 +1299,7 @@ SELECT DISTINCT account_id FROM account_wallet_links WHERE lower(wallet_key) = ?
 UNION
 SELECT DISTINCT account_id FROM account_payout_wallets WHERE lower(wallet_address) = ?1
 UNION
-SELECT DISTINCT account_id FROM prepaid_payments WHERE lower(payer) = ?1 AND nonce NOT LIKE 'tx:base_hd:%'
+SELECT DISTINCT account_id FROM prepaid_payments WHERE lower(payer) = ?1
 UNION
 SELECT DISTINCT account_id FROM prepaid_deposit_intents WHERE lower(sender_address) = ?1`, addr)
 	if err != nil {

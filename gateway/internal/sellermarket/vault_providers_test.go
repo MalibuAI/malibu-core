@@ -1,8 +1,11 @@
 package sellermarket
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -148,6 +151,9 @@ func TestCuratedProvidersAndSSRFGuard(t *testing.T) {
 	if err := ValidateAllowlistedURL(vertexSpec, "https://me-central1-aiplatform.googleapis.com/v1beta1/projects/my-proj-1/locations/me-central1/endpoints/openapi"); !errors.Is(err, ErrInvalidBaseURL) {
 		t.Fatalf("expected ValidateAllowlistedURL to reject unlisted gcp vertex region, got %v", err)
 	}
+	if err := ValidateAllowlistedURL(openaiSpec, "https://api.openai.com"); !errors.Is(err, ErrInvalidBaseURL) {
+		t.Fatalf("expected ValidateAllowlistedURL to reject bare host URL missing /v1 path, got %v", err)
+	}
 }
 
 func TestProberLiveCheckAndRedirectBlock(t *testing.T) {
@@ -211,6 +217,7 @@ func TestDynamicCatalogProviderMappingAndProtocolGuard(t *testing.T) {
 		{ModelID: "deepseek/deepseek-v3.2", UpstreamID: "deepseek-chat", UpstreamBaseURL: "https://api.deepseek.com/v1"},
 		{ModelID: "z-ai/glm-5.3", UpstreamID: "glm-5.3"},
 		{ModelID: "deepseek/deepseek-v4", UpstreamID: "accounts/fireworks/models/deepseek-v4", UpstreamBaseURL: "https://api.fireworks.ai/inference/v1"},
+		{ModelID: "acme/zai-paas-only", UpstreamID: "zai-paas-v1", UpstreamBaseURL: "https://api.z.ai/api/paas/v4"},
 		{ModelID: "acme/custom-model", UpstreamID: "acme-custom-v1"},
 	}
 	providers := BuildCatalogProviders(catalog)
@@ -258,6 +265,57 @@ func TestDynamicCatalogProviderMappingAndProtocolGuard(t *testing.T) {
 	}
 	if got := findUp(byID["openrouter"], "acme/custom-model"); got != "acme/custom-model" {
 		t.Fatalf("expected unrecognized catalog model fallback to openrouter with canonical ID, got %q", got)
+	}
+	if got := findUp(byID["zai"], "acme/zai-paas-only"); got != "zai-paas-v1" {
+		t.Fatalf("expected same-host zai hint matched to zai only, got %q", got)
+	}
+	if got := findUp(byID["zai_coding_plan"], "acme/zai-paas-only"); got != "" {
+		t.Fatalf("expected zai_coding_plan not matched by zai /api/paas/v4 hint, got %q", got)
+	}
+}
+
+func TestDecodeKEKAndNewVaultFromEnv(t *testing.T) {
+	raw := bytes.Repeat([]byte{0x5a}, 32)
+	hexKEK := fmt.Sprintf("%x", raw)
+	stdB64 := base64.StdEncoding.EncodeToString(raw)
+	rawStdB64 := base64.RawStdEncoding.EncodeToString(raw)
+	urlB64 := base64.URLEncoding.EncodeToString(raw)
+	rawURLB64 := base64.RawURLEncoding.EncodeToString(raw)
+
+	for _, tc := range []struct {
+		name string
+		val  string
+	}{
+		{"hex", hexKEK},
+		{"std_b64", stdB64},
+		{"raw_std_b64", rawStdB64},
+		{"url_b64", urlB64},
+		{"raw_url_b64", rawURLB64},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("TEST_SELLER_KEK", tc.val)
+			v, err := NewVaultFromEnvName("TEST_SELLER_KEK")
+			if err != nil {
+				t.Fatalf("NewVaultFromEnvName(%s): %v", tc.name, err)
+			}
+			enc, err := v.Encrypt("sk-env-123456", OfferAAD("acct_1", "off_env", "openai", "https://api.openai.com/v1"))
+			if err != nil {
+				t.Fatalf("Encrypt: %v", err)
+			}
+			plain, err := v.Decrypt(enc, OfferAAD("acct_1", "off_env", "openai", "https://api.openai.com/v1"))
+			if err != nil || plain != "sk-env-123456" {
+				t.Fatalf("Decrypt mismatch: plain=%q err=%v", plain, err)
+			}
+		})
+	}
+
+	t.Setenv("TEST_SELLER_KEK", "")
+	if _, err := NewVaultFromEnvName("TEST_SELLER_KEK"); err == nil {
+		t.Fatal("expected error for missing env var")
+	}
+	t.Setenv("TEST_SELLER_KEK", "too-short")
+	if _, err := NewVaultFromEnvName("TEST_SELLER_KEK"); err == nil {
+		t.Fatal("expected error for wrong-length KEK")
 	}
 }
 

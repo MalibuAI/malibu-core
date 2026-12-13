@@ -306,8 +306,12 @@ func BuildCatalogProviders(catalog []CatalogModelHint) []ProviderSpec {
 				}
 			} else if pu, err := url.Parse(strings.ToLower(p.BaseURL)); err == nil {
 				if hu, err2 := url.Parse(lowerBase); err2 == nil && hu.Hostname() != "" && strings.EqualFold(hu.Hostname(), pu.Hostname()) {
-					addModel(p.ID, pm, true)
-					matchedByHint[i] = true
+					huPath := strings.TrimSuffix(hu.Path, "/")
+					puPath := strings.TrimSuffix(pu.Path, "/")
+					if huPath == puPath || (puPath != "" && strings.HasPrefix(huPath, puPath+"/")) {
+						addModel(p.ID, pm, true)
+						matchedByHint[i] = true
+					}
 				}
 			}
 		}
@@ -473,7 +477,7 @@ func ValidateAllowlistedURL(spec ProviderSpec, rawURL string) error {
 	if !strings.EqualFold(host, expected.Hostname()) {
 		return fmt.Errorf("%w: host %q not allowlisted for provider %q", ErrSSRFBlocked, host, spec.ID)
 	}
-	if reqPath := strings.TrimSuffix(u.Path, "/"); reqPath != "" && reqPath != strings.TrimSuffix(expected.Path, "/") {
+	if reqPath := strings.TrimSuffix(u.Path, "/"); reqPath != strings.TrimSuffix(expected.Path, "/") {
 		return fmt.Errorf("%w: path %q not allowlisted for provider %q", ErrInvalidBaseURL, u.Path, spec.ID)
 	}
 	return nil

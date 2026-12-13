@@ -1605,6 +1605,50 @@ func (s *Store) CreateSignupAccount(ctx context.Context, account storage.Account
 		return err
 	}
 	defer rollback(tx)
+	if err := insertSignupAccountTx(ctx, tx, account, identity, event); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// CreateSignupAccountCapped creates a signup account in one BEGIN IMMEDIATE
+// transaction that also re-reads the capacity tier, checks every cap and
+// writes one issuance row per cap. A refusal or a failed insert writes
+// nothing. Refusals: storage.ErrQuotaExceeded (capacity tier >= 1) or a
+// *storage.SignupCapError (a full cap).
+func (s *Store) CreateSignupAccountCapped(ctx context.Context, windowStart time.Time, caps []storage.IssuanceCap, account storage.Account, identity storage.AccountIdentity, event storage.SignupEvent) error {
+	if len(caps) == 0 {
+		return errors.New("signup caps are required")
+	}
+	tx, err := s.beginImmediate(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	tier, err := readCapacityTierTx(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if tier >= 1 {
+		return storage.ErrQuotaExceeded
+	}
+	if err := s.checkIssuanceCapsTx(ctx, tx, encodeTime(windowStart.UTC()), caps); err != nil {
+		return err
+	}
+	if err := insertSignupAccountTx(ctx, tx, account, identity, event); err != nil {
+		return err
+	}
+	if err := insertIssuanceCapsTx(ctx, tx, caps, account.CreatedAt); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+type signupExecer interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
+func insertSignupAccountTx(ctx context.Context, tx signupExecer, account storage.Account, identity storage.AccountIdentity, event storage.SignupEvent) error {
 	created := encodeTime(account.CreatedAt)
 	privacyRequired := 0
 	if account.PrivacyRequired {
@@ -1628,7 +1672,7 @@ func (s *Store) CreateSignupAccount(ctx context.Context, account storage.Account
 		event.EventID, event.AccountID, event.ClientIP, event.Provider, encodeTime(event.CreatedAt)); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return nil
 }
 
 func (s *Store) RevokeAPIKey(ctx context.Context, keyID, actor, requestID string) error {
@@ -1967,9 +2011,18 @@ func (s *Store) legacyPublicIssuanceCountTx(ctx context.Context, tx *immediateTx
 		legacyUpperBound = firstReservation.String
 	}
 	var query string
+	// Accounts created before a rail's first reservation on this IP count
+	// toward that rail only, so the move off the shared "signup" bucket
+	// neither forgets recent signups nor counts one rail's against another.
 	switch surface {
-	case "signup":
-		query = `SELECT COUNT(*) FROM signup_events WHERE client_ip = ? AND created_at >= ?`
+	case storage.SignupSurfaceShared:
+		query = `SELECT COUNT(*) FROM signup_events WHERE provider NOT IN ('github', 'evm', 'solana', 'instant_email') AND client_ip = ? AND created_at >= ?`
+	case storage.SignupSurfaceGitHub:
+		query = `SELECT COUNT(*) FROM signup_events WHERE provider = 'github' AND client_ip = ? AND created_at >= ?`
+	case storage.SignupSurfaceWallet:
+		query = `SELECT COUNT(*) FROM signup_events WHERE provider IN ('evm', 'solana') AND client_ip = ? AND created_at >= ?`
+	case storage.SignupSurfaceInstant:
+		query = `SELECT COUNT(*) FROM signup_events WHERE provider = 'instant_email' AND client_ip = ? AND created_at >= ?`
 	case "demo_session":
 		query = `SELECT COUNT(*) FROM demo_session_events WHERE client_ip = ? AND created_at >= ?`
 	default:

@@ -517,10 +517,7 @@ func TestCapacityTierOneClosesSignupButExistingKeyWorks(t *testing.T) {
 	req.AddCookie(cookie)
 	resp := httptest.NewRecorder()
 	h.ServeHTTP(resp, req)
-	if resp.Code != http.StatusServiceUnavailable {
-		t.Fatalf("signup status=%d body=%s", resp.Code, resp.Body.String())
-	}
-	assertErrorCode(t, resp.Body.String(), "capacity_signup_closed")
+	assertOAuthReturnError(t, resp, "capacity_signup_closed")
 
 	chatResp := postChat(t, h, fullKey, `{"model":"llama","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}`, nil)
 	if chatResp.Code != http.StatusOK {

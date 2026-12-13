@@ -25,6 +25,8 @@ type AuthStore interface {
 	PruneExpiredOAuthHandoffs(ctx context.Context, now time.Time) (int64, error)
 	PruneExpiredOAuthState(ctx context.Context, now time.Time) (int64, error)
 	ReservePublicIssuance(ctx context.Context, reservation PublicIssuanceReservation) error
+	// ReserveSignupIssuance reserves one slot in every cap, all or nothing.
+	ReserveSignupIssuance(ctx context.Context, windowStart, createdAt time.Time, caps []IssuanceCap) error
 	RecordSignupEvent(ctx context.Context, event SignupEvent) error
 	CountSignupEventsSince(ctx context.Context, clientIP string, since time.Time) (int, error)
 	RecordDemoSessionEvent(ctx context.Context, event DemoSessionEvent) error

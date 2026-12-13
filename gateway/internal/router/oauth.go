@@ -122,25 +122,30 @@ func (s *Server) handleGitHubCallback(w http.ResponseWriter, r *http.Request) {
 			EventID: mustID("audit"), RequestID: requestID(r), Actor: "github_oauth", Type: "oauth_scope_rejected",
 			Payload: fmt.Sprintf(`{"scopes":%q}`, strings.Join(identity.Scopes, " ")), CreatedAt: s.now(),
 		})
-		writeError(w, http.StatusForbidden, "permission_error", "oauth_scope_forbidden", "OAuth scope is not allowed")
+		s.redirectOAuthReturn(w, r, returnTo, "oauth_scope_forbidden")
 		return
 	}
 	if err != nil {
-		writeError(w, http.StatusBadGateway, "upstream_error", "oauth_exchange_failed", "OAuth exchange failed")
+		s.redirectOAuthReturn(w, r, returnTo, "oauth_exchange_failed")
 		return
 	}
 
+	// From here on return_to is allowlisted, so every failure sends the
+	// browser back to the console with ?error=<code> rather than stranding
+	// it on a JSON error page on the API host.
 	issueKey := false
 	keyAction := ""
 	account, err := s.store.LookupAccountByIdentity(r.Context(), "github", identity.ProviderUserID)
 	if errors.Is(err, storage.ErrNotFound) {
-		account, err = s.createSignupAccount(w, r.Context(), r, identity)
-		if err != nil {
+		var ref *signupRefusal
+		account, ref = s.createSignupAccount(r.Context(), r, identity)
+		if ref != nil {
+			s.redirectOAuthReturn(w, r, returnTo, ref.code)
 			return
 		}
 		issueKey = true
 	} else if err != nil {
-		writeError(w, http.StatusInternalServerError, "server_error", "account_lookup_failed", "Could not load account")
+		s.redirectOAuthReturn(w, r, returnTo, "account_lookup_failed")
 		return
 	} else if action == "mint" {
 		issueKey = true
@@ -207,27 +212,60 @@ func (s *Server) recordOAuthKeyMint(r *http.Request, accountID string, key stora
 	})
 }
 
-// admitSignup applies the capacity stop and the per-IP daily limit every new
-// account counts toward. It writes the refusal.
-func (s *Server) admitSignup(w http.ResponseWriter, ctx context.Context, ip string, now time.Time) error {
+// signupRefusal is a sign-up refusal not yet written, so the GitHub callback
+// can send the browser back to the console with the code instead of leaving it
+// on a JSON error page.
+type signupRefusal struct {
+	status        int
+	errType, code string
+	message       string
+	err           error
+}
+
+func (r *signupRefusal) write(w http.ResponseWriter) {
+	writeError(w, r.status, r.errType, r.code, r.message)
+}
+
+// checkSignup applies the capacity stop, then reserves one slot in every cap
+// of a sign-up rail, all or nothing: a refusal spends no slot. rail names the
+// rail for the signup_rate_limited counts.
+func (s *Server) checkSignup(ctx context.Context, rail string, caps []storage.IssuanceCap, now time.Time) *signupRefusal {
 	tier, err := s.store.GetCapacityTier(ctx)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "server_error", "capacity_tier_load_failed", "Could not check capacity state")
-		return err
+		return &signupRefusal{http.StatusInternalServerError, "server_error", "capacity_tier_load_failed", "Could not check capacity state", err}
 	}
 	if tier.Tier >= 1 {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "capacity_signup_closed", "Signup is closed while capacity catches up. Existing keys continue to work.")
-		return storage.ErrQuotaExceeded
+		return capacityClosedRefusal()
 	}
-	if err := s.store.ReservePublicIssuance(ctx, storage.PublicIssuanceReservation{
-		Surface: "signup", ClientIP: signupIPKey(ip), WindowStart: now.Add(-24 * time.Hour), Limit: s.cfg.Quotas.SignupAccountsPerIPPerDay, CreatedAt: now,
-	}); err != nil {
+	window := now.Add(-24 * time.Hour)
+	if len(caps) == 1 {
+		err = s.store.ReservePublicIssuance(ctx, storage.PublicIssuanceReservation{
+			Surface: caps[0].Surface, ClientIP: caps[0].Key, WindowStart: window, Limit: caps[0].Limit, CreatedAt: now,
+		})
+	} else {
+		err = s.store.ReserveSignupIssuance(ctx, window, now, caps)
+	}
+	if err != nil {
 		if errors.Is(err, storage.ErrRateLimit) {
-			writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "signup_rate_limited", "Signup limit exceeded")
-			return err
+			s.signupDenials.record(rail, now)
+			return &signupRefusal{http.StatusTooManyRequests, "rate_limit_exceeded", "signup_rate_limited", "Signup limit exceeded", err}
 		}
-		writeError(w, http.StatusInternalServerError, "server_error", "signup_limit_check_failed", "Could not check signup limit")
-		return err
+		return &signupRefusal{http.StatusInternalServerError, "server_error", "signup_limit_check_failed", "Could not check signup limit", err}
+	}
+	return nil
+}
+
+func capacityClosedRefusal() *signupRefusal {
+	return &signupRefusal{http.StatusServiceUnavailable, "service_unavailable", "capacity_signup_closed", "Signup is closed while capacity catches up. Existing keys continue to work.", storage.ErrQuotaExceeded}
+}
+
+// admitSignup is checkSignup on the shared per-IP bucket (keyless prepaid
+// accounts), writing the refusal.
+func (s *Server) admitSignup(w http.ResponseWriter, ctx context.Context, ip string, now time.Time) error {
+	caps := []storage.IssuanceCap{{Surface: storage.SignupSurfaceShared, Key: signupIPKey(ip), Limit: s.cfg.Quotas.SignupAccountsPerIPPerDay}}
+	if ref := s.checkSignup(ctx, signupRailPrepaid, caps, now); ref != nil {
+		ref.write(w)
+		return ref.err
 	}
 	return nil
 }
@@ -236,10 +274,37 @@ type atomicSignupStore interface {
 	CreateSignupAccount(ctx context.Context, account storage.Account, identity storage.AccountIdentity, event storage.SignupEvent) error
 }
 
-func (s *Server) createSignupAccount(w http.ResponseWriter, ctx context.Context, r *http.Request, identity auth.OAuthIdentity) (storage.Account, error) {
+// cappedSignupStore checks the capacity tier and the rail's caps, creates the
+// account and writes the cap rows in one transaction, so a refused or failed
+// signup spends no slot.
+type cappedSignupStore interface {
+	CreateSignupAccountCapped(ctx context.Context, windowStart time.Time, caps []storage.IssuanceCap, account storage.Account, identity storage.AccountIdentity, event storage.SignupEvent) error
+}
+
+// createSignupAccount creates a GitHub account against the GitHub rail's
+// global, per-IP and per-subnet caps. It writes nothing to w; the caller turns a refusal into a
+// redirect back to the console.
+func (s *Server) createSignupAccount(ctx context.Context, r *http.Request, identity auth.OAuthIdentity) (storage.Account, *signupRefusal) {
 	ip, now := s.clientIP(r), s.now()
-	if err := s.admitSignup(w, ctx, ip, now); err != nil {
-		return storage.Account{}, err
+	q := s.cfg.Quotas
+	caps := []storage.IssuanceCap{
+		{Surface: storage.SignupSurfaceGitHubGlobal, Key: "all", Limit: q.GitHubSignupGlobalPerDay},
+		{Surface: storage.SignupSurfaceGitHub, Key: signupIPKey(ip), Limit: q.GitHubSignupAccountsPerIPPerDay},
+		{Surface: storage.SignupSurfaceGitHubSubnet, Key: signupSubnetKey(ip), Limit: q.GitHubSignupAccountsPerSubnetPerDay},
+	}
+	capped, isCapped := s.store.(cappedSignupStore)
+	if isCapped {
+		// Fail fast on a closed capacity tier; the store re-reads it inside
+		// the transaction.
+		tier, err := s.store.GetCapacityTier(ctx)
+		if err != nil {
+			return storage.Account{}, &signupRefusal{http.StatusInternalServerError, "server_error", "capacity_tier_load_failed", "Could not check capacity state", err}
+		}
+		if tier.Tier >= 1 {
+			return storage.Account{}, capacityClosedRefusal()
+		}
+	} else if ref := s.checkSignup(ctx, signupRailGitHub, caps, now); ref != nil {
+		return storage.Account{}, ref
 	}
 	accountID := mustID("acct")
 	account := storage.Account{AccountID: accountID, Status: "active", QuotaClass: "default", ConcurrencyClass: "default", CreatedAt: now}
@@ -249,24 +314,37 @@ func (s *Server) createSignupAccount(w http.ResponseWriter, ctx context.Context,
 	signupEvent := storage.SignupEvent{
 		EventID: mustID("signup"), AccountID: accountID, ClientIP: ip, Provider: "github", CreatedAt: now,
 	}
+	createFailed := func(code, msg string, err error) *signupRefusal {
+		return &signupRefusal{http.StatusInternalServerError, "server_error", code, msg, err}
+	}
+	if isCapped {
+		err := capped.CreateSignupAccountCapped(ctx, now.Add(-24*time.Hour), caps, account, acctIdentity, signupEvent)
+		switch {
+		case err == nil:
+			return account, nil
+		case errors.Is(err, storage.ErrQuotaExceeded):
+			return storage.Account{}, capacityClosedRefusal()
+		case errors.Is(err, storage.ErrRateLimit):
+			s.signupDenials.record(signupRailGitHub, now)
+			return storage.Account{}, &signupRefusal{http.StatusTooManyRequests, "rate_limit_exceeded", "signup_rate_limited", "Signup limit exceeded", err}
+		default:
+			return storage.Account{}, createFailed("account_create_failed", "Could not create account", err)
+		}
+	}
 	if atomicStore, ok := s.store.(atomicSignupStore); ok {
 		if err := atomicStore.CreateSignupAccount(ctx, account, acctIdentity, signupEvent); err != nil {
-			writeError(w, http.StatusInternalServerError, "server_error", "account_create_failed", "Could not create account")
-			return storage.Account{}, err
+			return storage.Account{}, createFailed("account_create_failed", "Could not create account", err)
 		}
 		return account, nil
 	}
 	if err := s.store.CreateAccount(ctx, account); err != nil {
-		writeError(w, http.StatusInternalServerError, "server_error", "account_create_failed", "Could not create account")
-		return storage.Account{}, err
+		return storage.Account{}, createFailed("account_create_failed", "Could not create account", err)
 	}
 	if err := s.store.AddAccountIdentity(ctx, acctIdentity); err != nil {
-		writeError(w, http.StatusInternalServerError, "server_error", "identity_create_failed", "Could not create identity")
-		return storage.Account{}, err
+		return storage.Account{}, createFailed("identity_create_failed", "Could not create identity", err)
 	}
 	if err := s.store.RecordSignupEvent(ctx, signupEvent); err != nil {
-		writeError(w, http.StatusInternalServerError, "server_error", "signup_event_failed", "Could not record signup")
-		return storage.Account{}, err
+		return storage.Account{}, createFailed("signup_event_failed", "Could not record signup", err)
 	}
 	return account, nil
 }

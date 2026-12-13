@@ -93,6 +93,86 @@ type DemoSessionEvent struct {
 	CreatedAt time.Time
 }
 
+// Signup issuance surfaces. Each sign-up rail counts against its own per-IP,
+// per-subnet and global buckets in public_issuance_events, so one rail's
+// traffic (for example bots hammering POST /v1/signup/instant from a shared
+// VPN or iCloud Private Relay egress) can never spend another rail's slots.
+// SignupSurfaceShared is the pre-split bucket, still used by keyless
+// prepaid-account creation.
+const (
+	SignupSurfaceShared = "signup"
+
+	SignupSurfaceGitHub       = "signup_github"
+	SignupSurfaceGitHubSubnet = "signup_github_subnet"
+	SignupSurfaceGitHubGlobal = "signup_github_global"
+
+	SignupSurfaceWallet       = "signup_wallet"
+	SignupSurfaceWalletSubnet = "signup_wallet_subnet"
+	SignupSurfaceWalletGlobal = "signup_wallet_global"
+
+	SignupSurfaceInstant       = "signup_instant"
+	SignupSurfaceInstantGlobal = "instant_signup_global"
+	SignupSurfaceInstantSubnet = "instant_signup_subnet"
+	SignupSurfaceInstantEmail  = "instant_signup_email"
+	// Instant-signup attempts refused because the email already has an
+	// account, per client IP, per subnet and network-wide. They keep
+	// existence answers bounded without spending creation slots.
+	SignupSurfaceInstantProbe       = "instant_signup_probe"
+	SignupSurfaceInstantProbeSubnet = "instant_signup_probe_subnet"
+	SignupSurfaceInstantProbeGlobal = "instant_signup_probe_global"
+)
+
+// SignupMetricSurfaces are the issuance surfaces GET /admin/signup-metrics
+// reports.
+var SignupMetricSurfaces = []string{
+	SignupSurfaceShared,
+	SignupSurfaceGitHub, SignupSurfaceGitHubSubnet, SignupSurfaceGitHubGlobal,
+	SignupSurfaceWallet, SignupSurfaceWalletSubnet, SignupSurfaceWalletGlobal,
+	SignupSurfaceInstant, SignupSurfaceInstantSubnet, SignupSurfaceInstantEmail, SignupSurfaceInstantGlobal,
+	SignupSurfaceInstantProbe, SignupSurfaceInstantProbeSubnet, SignupSurfaceInstantProbeGlobal,
+}
+
+// IssuanceCap is one bucket a sign-up must fit: Key's rows on Surface inside
+// the window must stay below Limit. A Limit <= 0 refuses.
+type IssuanceCap struct {
+	Surface string
+	Key     string
+	Limit   int
+}
+
+// InstantSignupReservation carries every cap POST /v1/signup/instant checks.
+// CreateInstantSignupAccountReserved checks all of them, and the email's
+// existence, in one transaction and writes reservations only when an account
+// is created (or, for an existing email, only the per-email and probe rows).
+type InstantSignupReservation struct {
+	WindowStart time.Time
+	GlobalLimit int
+	IPKey       string
+	IPLimit     int
+	SubnetKey   string
+	SubnetLimit int
+	EmailKey    string
+	EmailLimit  int
+	// ProbeLimit bounds existing-email answers per IP; the subnet and
+	// global probe buckets reuse SubnetLimit and GlobalLimit.
+	ProbeLimit int
+}
+
+// SignupCapError names which cap refused a sign-up. It unwraps to
+// ErrRateLimit.
+type SignupCapError struct{ Surface string }
+
+func (e *SignupCapError) Error() string { return "signup cap reached: " + e.Surface }
+func (e *SignupCapError) Unwrap() error { return ErrRateLimit }
+
+// SignupMetrics is the aggregate-only snapshot behind GET
+// /admin/signup-metrics. It never carries an IP, email or account id.
+type SignupMetrics struct {
+	CreatedByProvider1h  map[string]int
+	CreatedByProvider24h map[string]int
+	ActiveBySurface      map[string]int
+}
+
 type PublicIssuanceReservation struct {
 	Surface     string
 	ClientIP    string

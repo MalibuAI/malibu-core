@@ -404,7 +404,7 @@ func TestWalletAuthConcurrentVerifySingleConsumptionAndIPLimit(t *testing.T) {
 	})}
 
 	h, _, _, _ := newTestHarnessConfig(t, nil, func(cfg *config.Config) {
-		cfg.Quotas.SignupAccountsPerIPPerDay = 2
+		cfg.Quotas.WalletSignupAccountsPerIPPerDay = 2
 	}, WithHTTPClient(client), WithNow(fixedNow))
 
 	issueAndSign := func() (addr, nonce, sig string) {

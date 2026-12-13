@@ -84,6 +84,8 @@ func TestWalletAuthChallengeCapAndAtomicConsume(t *testing.T) {
 		AccountID:     "acct_wallet_1",
 		ClientIP:      "1.2.3.4",
 		SignupLimit:   3,
+		SubnetLimit:   100,
+		GlobalLimit:   100,
 		APIKey: storage.APIKey{
 			KeyID:         "key_w1",
 			KeyHash:       keyHash[:],
@@ -218,6 +220,8 @@ func TestWalletAuthChallengeConcurrentSingleConsume(t *testing.T) {
 				AccountID:     fmt.Sprintf("acct_conc_%d", idx),
 				ClientIP:      "9.9.9.9",
 				SignupLimit:   1,
+				SubnetLimit:   100,
+				GlobalLimit:   100,
 				APIKey: storage.APIKey{
 					KeyID:         fmt.Sprintf("key_conc_%d", idx),
 					KeyHash:       kh[:],
@@ -248,7 +252,7 @@ func TestWalletAuthChallengeConcurrentSingleConsume(t *testing.T) {
 
 	// Only 1 signup slot in public_issuance_events should have been consumed across the 6 concurrent calls.
 	var signupCount int
-	if err := store.db.QueryRow(`SELECT COUNT(*) FROM public_issuance_events WHERE surface = 'signup' AND client_ip = '9.9.9.9'`).Scan(&signupCount); err != nil {
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM public_issuance_events WHERE surface = 'signup_wallet' AND client_ip = '9.9.9.9'`).Scan(&signupCount); err != nil {
 		t.Fatalf("count public_issuance_events: %v", err)
 	}
 	if signupCount != 1 {

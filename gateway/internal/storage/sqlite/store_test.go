@@ -833,7 +833,7 @@ func TestReservePublicIssuanceCountsLegacyWindowWithoutDoubleCountingNewEvents(t
 		t.Fatalf("RecordSignupEvent legacy 2: %v", err)
 	}
 	if err := store.ReservePublicIssuance(ctx, storage.PublicIssuanceReservation{
-		Surface: "signup", ClientIP: "1.2.3.4", WindowStart: now.Add(-24 * time.Hour), Limit: 3, CreatedAt: now,
+		Surface: storage.SignupSurfaceGitHub, ClientIP: "1.2.3.4", WindowStart: now.Add(-24 * time.Hour), Limit: 3, CreatedAt: now,
 	}); err != nil {
 		t.Fatalf("ReservePublicIssuance with legacy room: %v", err)
 	}
@@ -843,10 +843,83 @@ func TestReservePublicIssuanceCountsLegacyWindowWithoutDoubleCountingNewEvents(t
 		t.Fatalf("RecordSignupEvent new: %v", err)
 	}
 	err := store.ReservePublicIssuance(ctx, storage.PublicIssuanceReservation{
-		Surface: "signup", ClientIP: "1.2.3.4", WindowStart: now.Add(-24 * time.Hour), Limit: 3, CreatedAt: now.Add(time.Minute),
+		Surface: storage.SignupSurfaceGitHub, ClientIP: "1.2.3.4", WindowStart: now.Add(-24 * time.Hour), Limit: 3, CreatedAt: now.Add(time.Minute),
 	})
 	if !errors.Is(err, storage.ErrRateLimit) {
 		t.Fatalf("second reservation err=%v want ErrRateLimit", err)
+	}
+}
+
+func TestReservePublicIssuanceLegacyCountStaysOnItsRail(t *testing.T) {
+	ctx := context.Background()
+	store := newTestStore(t)
+	now := fixedTime()
+	// Two GitHub accounts and one wallet account from one address, recorded
+	// before any per-rail reservation existed.
+	for i, provider := range []string{"github", "github", "evm"} {
+		if err := store.RecordSignupEvent(ctx, storage.SignupEvent{
+			EventID: fmt.Sprintf("se_rail_%d", i), AccountID: fmt.Sprintf("acct_rail_%d", i), ClientIP: "1.2.3.4", Provider: provider, CreatedAt: now.Add(-time.Hour),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reserve := func(surface string, limit int) error {
+		return store.ReservePublicIssuance(ctx, storage.PublicIssuanceReservation{
+			Surface: surface, ClientIP: "1.2.3.4", WindowStart: now.Add(-24 * time.Hour), Limit: limit, CreatedAt: now,
+		})
+	}
+	if err := reserve(storage.SignupSurfaceGitHub, 2); !errors.Is(err, storage.ErrRateLimit) {
+		t.Fatalf("github with 2 legacy github signups: err=%v want ErrRateLimit", err)
+	}
+	if err := reserve(storage.SignupSurfaceWallet, 2); err != nil {
+		t.Fatalf("wallet with 1 legacy wallet signup: %v", err)
+	}
+	if err := reserve(storage.SignupSurfaceInstant, 1); err != nil {
+		t.Fatalf("instant counted another rail's signups: %v", err)
+	}
+	if err := reserve(storage.SignupSurfaceShared, 1); err != nil {
+		t.Fatalf("shared bucket counted per-rail signups: %v", err)
+	}
+}
+
+func TestCreateInstantSignupAccountReservedRefusalWritesNothing(t *testing.T) {
+	ctx := context.Background()
+	store := newTestStore(t)
+	now := fixedTime()
+	res := func(global int) *storage.InstantSignupReservation {
+		return &storage.InstantSignupReservation{
+			WindowStart: now.Add(-24 * time.Hour), GlobalLimit: global,
+			IPKey: "9.9.9.9", IPLimit: 3, SubnetKey: "v4:9.9.9.0/24", SubnetLimit: 10,
+			EmailKey: "email:x", EmailLimit: 3, ProbeLimit: 3,
+		}
+	}
+	create := func(id string, r *storage.InstantSignupReservation) error {
+		kh := sha256.Sum256([]byte(id))
+		return store.CreateInstantSignupAccountReserved(ctx, r,
+			storage.Account{AccountID: id, CreatedAt: now},
+			storage.AccountIdentity{AccountID: id, Provider: "instant_email", ProviderUserID: id + "@mail-box.io", Email: id + "@mail-box.io", CreatedAt: now},
+			storage.SignupEvent{EventID: "se_" + id, AccountID: id, ClientIP: "9.9.9.9", Provider: "instant_email", CreatedAt: now},
+			storage.APIKey{KeyID: "key_" + id, AccountID: id, KeyHash: kh[:], KeyHashPrefix: "mp_" + id[:4]})
+	}
+	var capErr *storage.SignupCapError
+	if err := create("acct_inst_zero", res(0)); !errors.As(err, &capErr) || capErr.Surface != storage.SignupSurfaceInstantGlobal || !errors.Is(err, storage.ErrRateLimit) {
+		t.Fatalf("global cap 0: err=%v", err)
+	}
+	var rows int
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM public_issuance_events`).Scan(&rows); err != nil {
+		t.Fatal(err)
+	}
+	if rows != 0 {
+		t.Fatalf("refused attempt wrote %d issuance rows", rows)
+	}
+	if err := create("acct_inst_ok", res(5)); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM public_issuance_events`).Scan(&rows); err != nil {
+		t.Fatal(err)
+	}
+	if rows != 4 {
+		t.Fatalf("created account wrote %d issuance rows, want 4 (global, ip, subnet, email)", rows)
 	}
 }
 
@@ -2047,5 +2120,189 @@ func TestValidDemandModelIDKnowsNemotron35BoltIdentities(t *testing.T) {
 		if validDemandModelID(model) {
 			t.Errorf("%q must not be a known demand model id", model)
 		}
+	}
+}
+
+func TestCreateInstantSignupAccountReservedProbeBudgets(t *testing.T) {
+	ctx := context.Background()
+	store := newTestStore(t)
+	now := fixedTime()
+	createAccount(t, store, "acct_owner")
+	if err := store.AddAccountIdentity(ctx, storage.AccountIdentity{AccountID: "acct_owner", Provider: "github", ProviderUserID: "1", Email: "taken@mail-box.io", CreatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	probe := func(i int, ipKey string) error {
+		id := fmt.Sprintf("acct_probe_%d", i)
+		kh := sha256.Sum256([]byte(id))
+		return store.CreateInstantSignupAccountReserved(ctx, &storage.InstantSignupReservation{
+			WindowStart: now.Add(-24 * time.Hour), GlobalLimit: 100,
+			IPKey: ipKey, IPLimit: 3, SubnetKey: "v6:2001:db8::/48", SubnetLimit: 2,
+			EmailKey: fmt.Sprintf("email:%d", i), EmailLimit: 3, ProbeLimit: 3,
+		},
+			storage.Account{AccountID: id, CreatedAt: now},
+			storage.AccountIdentity{AccountID: id, Provider: "instant_email", ProviderUserID: "taken@mail-box.io", Email: "taken@mail-box.io", CreatedAt: now},
+			storage.SignupEvent{EventID: "se_" + id, AccountID: id, ClientIP: ipKey, Provider: "instant_email", CreatedAt: now},
+			storage.APIKey{KeyID: "key_" + id, AccountID: id, KeyHash: kh[:], KeyHashPrefix: "mp_" + id})
+	}
+	// Rotating /64s inside one /48 is still bounded by the subnet probe cap.
+	for i := 0; i < 2; i++ {
+		if err := probe(i, fmt.Sprintf("2001:db8:0:%x::/64", i)); !errors.Is(err, storage.ErrEmailAccountExists) {
+			t.Fatalf("probe %d err=%v want ErrEmailAccountExists", i, err)
+		}
+	}
+	var capErr *storage.SignupCapError
+	if err := probe(2, "2001:db8:0:ff::/64"); !errors.As(err, &capErr) || capErr.Surface != storage.SignupSurfaceInstantProbeSubnet {
+		t.Fatalf("3rd probe in /48 err=%v want subnet probe cap", err)
+	}
+	counts := map[string]int{}
+	rows, err := store.db.Query(`SELECT surface, COUNT(*) FROM public_issuance_events GROUP BY surface`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var s string
+		var n int
+		if err := rows.Scan(&s, &n); err != nil {
+			t.Fatal(err)
+		}
+		counts[s] = n
+	}
+	want := map[string]int{
+		storage.SignupSurfaceInstantProbe: 2, storage.SignupSurfaceInstantProbeSubnet: 2,
+		storage.SignupSurfaceInstantProbeGlobal: 2, storage.SignupSurfaceInstantEmail: 2,
+	}
+	for s, n := range want {
+		if counts[s] != n {
+			t.Fatalf("surface %s rows=%d want %d (all=%v)", s, counts[s], n, counts)
+		}
+	}
+	for _, s := range []string{storage.SignupSurfaceInstant, storage.SignupSurfaceInstantSubnet, storage.SignupSurfaceInstantGlobal} {
+		if counts[s] != 0 {
+			t.Fatalf("probes spent creation surface %s: %v", s, counts)
+		}
+	}
+}
+
+func TestReserveSignupIssuanceAllOrNothing(t *testing.T) {
+	ctx := context.Background()
+	store := newTestStore(t)
+	now := fixedTime()
+	caps := func(subnetLimit int) []storage.IssuanceCap {
+		return []storage.IssuanceCap{
+			{Surface: storage.SignupSurfaceGitHubGlobal, Key: "all", Limit: 10},
+			{Surface: storage.SignupSurfaceGitHub, Key: "1.2.3.4", Limit: 10},
+			{Surface: storage.SignupSurfaceGitHubSubnet, Key: "v4:1.2.3.0/24", Limit: subnetLimit},
+		}
+	}
+	if err := store.ReserveSignupIssuance(ctx, now.Add(-24*time.Hour), now, caps(1)); err != nil {
+		t.Fatal(err)
+	}
+	var capErr *storage.SignupCapError
+	if err := store.ReserveSignupIssuance(ctx, now.Add(-24*time.Hour), now, caps(1)); !errors.As(err, &capErr) || capErr.Surface != storage.SignupSurfaceGitHubSubnet {
+		t.Fatalf("err=%v want subnet cap", err)
+	}
+	var n int
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM public_issuance_events`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 3 {
+		t.Fatalf("rows=%d want 3: a refusal must not write the global or per-IP row", n)
+	}
+}
+
+func TestCreateSignupAccountCappedSpendsNothingUnlessCreated(t *testing.T) {
+	ctx := context.Background()
+	store := newTestStore(t)
+	now := fixedTime()
+	window := now.Add(-24 * time.Hour)
+	caps := []storage.IssuanceCap{
+		{Surface: storage.SignupSurfaceGitHubGlobal, Key: "all", Limit: 10},
+		{Surface: storage.SignupSurfaceGitHub, Key: "1.2.3.4", Limit: 2},
+		{Surface: storage.SignupSurfaceGitHubSubnet, Key: "v4:1.2.3.0/24", Limit: 10},
+	}
+	rows := func() int {
+		t.Helper()
+		var n int
+		if err := store.db.QueryRow(`SELECT COUNT(*) FROM public_issuance_events`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	mk := func(acct, ghUser string) (storage.Account, storage.AccountIdentity, storage.SignupEvent) {
+		return storage.Account{AccountID: acct, Status: "active", QuotaClass: "default", ConcurrencyClass: "default", CreatedAt: now},
+			storage.AccountIdentity{AccountID: acct, Provider: "github", ProviderUserID: ghUser, CreatedAt: now},
+			storage.SignupEvent{EventID: "ev-" + acct, AccountID: acct, ClientIP: "1.2.3.4", Provider: "github", CreatedAt: now}
+	}
+
+	a, i, e := mk("acct_a", "100")
+	if err := store.CreateSignupAccountCapped(ctx, window, caps, a, i, e); err != nil {
+		t.Fatal(err)
+	}
+	if got := rows(); got != 3 {
+		t.Fatalf("rows=%d want 3 after one created account", got)
+	}
+
+	// A create that fails (the GitHub identity already exists) spends no slot.
+	b, i2, e2 := mk("acct_b", "100")
+	if err := store.CreateSignupAccountCapped(ctx, window, caps, b, i2, e2); err == nil {
+		t.Fatal("duplicate identity was accepted")
+	}
+	if got := rows(); got != 3 {
+		t.Fatalf("rows=%d want 3: a failed create must not write cap rows", got)
+	}
+	var accts int
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM accounts WHERE account_id = 'acct_b'`).Scan(&accts); err != nil || accts != 0 {
+		t.Fatalf("failed create left account acct_b: n=%d err=%v", accts, err)
+	}
+
+	// A closed capacity tier refuses and writes nothing.
+	if err := store.SetCapacityTier(ctx, storage.CapacityTier{Tier: 1, Signals: "test", UpdatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	c, i3, e3 := mk("acct_c", "300")
+	if err := store.CreateSignupAccountCapped(ctx, window, caps, c, i3, e3); !errors.Is(err, storage.ErrQuotaExceeded) {
+		t.Fatalf("err=%v want ErrQuotaExceeded", err)
+	}
+	if err := store.SetCapacityTier(ctx, storage.CapacityTier{Tier: 0, Signals: "", UpdatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+
+	// The per-IP cap (2) admits one more account, then refuses without writing.
+	d, i4, e4 := mk("acct_d", "400")
+	if err := store.CreateSignupAccountCapped(ctx, window, caps, d, i4, e4); err != nil {
+		t.Fatal(err)
+	}
+	f, i5, e5 := mk("acct_f", "500")
+	var capErr *storage.SignupCapError
+	if err := store.CreateSignupAccountCapped(ctx, window, caps, f, i5, e5); !errors.As(err, &capErr) || capErr.Surface != storage.SignupSurfaceGitHub {
+		t.Fatalf("err=%v want per-IP cap", err)
+	}
+	if got := rows(); got != 6 {
+		t.Fatalf("rows=%d want 6", got)
+	}
+}
+
+func TestInstantSignupReservedRereadsCapacityTier(t *testing.T) {
+	ctx := context.Background()
+	store := newTestStore(t)
+	now := fixedTime()
+	if err := store.SetCapacityTier(ctx, storage.CapacityTier{Tier: 1, Signals: "test", UpdatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	acct := "acct_tier"
+	err := store.CreateInstantSignupAccountReserved(ctx,
+		&storage.InstantSignupReservation{WindowStart: now.Add(-24 * time.Hour), GlobalLimit: 10, IPKey: "1.2.3.4", IPLimit: 3, SubnetKey: "v4:1.2.3.0/24", SubnetLimit: 10, EmailKey: "e", EmailLimit: 3, ProbeLimit: 3},
+		storage.Account{AccountID: acct, Status: "active", QuotaClass: "default", ConcurrencyClass: "default", CreatedAt: now},
+		storage.AccountIdentity{AccountID: acct, Provider: "instant_email", ProviderUserID: "a@example.com", Email: "a@example.com", CreatedAt: now},
+		storage.SignupEvent{EventID: "ev-tier", AccountID: acct, ClientIP: "1.2.3.4", Provider: "instant_email", CreatedAt: now},
+		storage.APIKey{KeyID: "key_tier", AccountID: acct, KeyHash: []byte("h"), KeyHashPrefix: "p", Status: "active", CreatedAt: now},
+	)
+	if !errors.Is(err, storage.ErrQuotaExceeded) {
+		t.Fatalf("err=%v want ErrQuotaExceeded", err)
+	}
+	var n int
+	if err := store.db.QueryRow(`SELECT (SELECT COUNT(*) FROM accounts WHERE account_id = 'acct_tier') + (SELECT COUNT(*) FROM public_issuance_events)`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("closed tier wrote rows: n=%d err=%v", n, err)
 	}
 }

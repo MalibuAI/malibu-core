@@ -400,16 +400,37 @@ type QuotasConfig struct {
 	WholesaleAccountConcurrency int   `yaml:"wholesale_account_concurrency"`
 	AccountRequestRatePerSecond int   `yaml:"account_request_rate_per_second"`
 	DemoConcurrency             int   `yaml:"demo_concurrency"`
-	SignupAccountsPerIPPerDay   int   `yaml:"signup_accounts_per_ip_per_day"`
+	// SignupAccountsPerIPPerDay caps new accounts per client IP (IPv6 /64)
+	// over 24h on POST /v1/signup/instant (surface signup_instant) and on
+	// keyless prepaid-account creation (surface signup). GitHub and wallet
+	// sign-up each have their own bucket below, so traffic on one rail never
+	// spends another rail's slots.
+	SignupAccountsPerIPPerDay int `yaml:"signup_accounts_per_ip_per_day"`
+	// GitHubSignupAccountsPerIPPerDay caps new GitHub OAuth accounts per
+	// client IP (IPv6 /64) over 24h (surface signup_github). Each one needs
+	// its own GitHub account; the higher default lets many people share one
+	// egress address (iCloud Private Relay, VPNs, office NAT).
+	GitHubSignupAccountsPerIPPerDay int `yaml:"github_signup_accounts_per_ip_per_day"`
+	// GitHubSignupAccountsPerSubnetPerDay caps them per IPv4 /24 or IPv6 /48,
+	// and GitHubSignupGlobalPerDay network-wide, over 24h.
+	GitHubSignupAccountsPerSubnetPerDay int `yaml:"github_signup_accounts_per_subnet_per_day"`
+	GitHubSignupGlobalPerDay            int `yaml:"github_signup_global_per_day"`
+	// WalletSignupAccountsPerIPPerDay caps new wallet sign-in accounts per
+	// client IP (IPv6 /64) over 24h (surface signup_wallet). A wallet keypair
+	// costs nothing to make and each new account gets the free daily
+	// allowance, so the per-subnet and global caps below bound farming.
+	WalletSignupAccountsPerIPPerDay     int `yaml:"wallet_signup_accounts_per_ip_per_day"`
+	WalletSignupAccountsPerSubnetPerDay int `yaml:"wallet_signup_accounts_per_subnet_per_day"`
+	WalletSignupGlobalPerDay            int `yaml:"wallet_signup_global_per_day"`
 	// InstantSignupPerSubnetPerDay caps POST /v1/signup/instant accounts per
-	// IPv4 /24 or IPv6 /48 over 24h (SPEC-006-R031). The per-IP cap is the
-	// shared SignupAccountsPerIPPerDay every new account counts toward.
+	// IPv4 /24 or IPv6 /48 over 24h (SPEC-006-R031).
 	InstantSignupPerSubnetPerDay int `yaml:"instant_signup_per_subnet_per_day"`
-	// InstantSignupPerEmailPerDay caps instant-signup attempts per normalized
-	// email over 24h, whatever the outcome.
+	// InstantSignupPerEmailPerDay caps instant-signup accounts per normalized
+	// email over 24h; an attempt refused because the email already has an
+	// account also spends a slot.
 	InstantSignupPerEmailPerDay int `yaml:"instant_signup_per_email_per_day"`
-	// InstantSignupGlobalPerDay caps instant-signup attempts across all
-	// clients over 24h.
+	// InstantSignupGlobalPerDay caps instant-signup accounts across all
+	// clients over 24h. Refused attempts spend no slot.
 	InstantSignupGlobalPerDay int `yaml:"instant_signup_global_per_day"`
 	// InstantSignupConcurrency and InstantSignupRequestRatePerSecond bound an
 	// instant-signup account (acct_inst_ id) until the coordinator reports a
@@ -794,20 +815,26 @@ func Default() Config {
 			// account_concurrency, wholesale_account_concurrency,
 			// account_request_rate_per_second, or demo_concurrency
 			// in gateway.yaml.
-			AccountConcurrency:                4,
-			WholesaleAccountConcurrency:       0,
-			AccountRequestRatePerSecond:       30,
-			DemoConcurrency:                   2,
-			SignupAccountsPerIPPerDay:         3,
-			InstantSignupPerSubnetPerDay:      10,
-			InstantSignupPerEmailPerDay:       3,
-			InstantSignupGlobalPerDay:         1000,
-			InstantSignupConcurrency:          2,
-			InstantSignupRequestRatePerSecond: 2,
-			FreeAccountConcurrency:            2,
-			ReaperIntervalHours:               1,
-			ReservationMaxAgeHours:            24,
-			StaleSettlementHoldGraceHours:     24,
+			AccountConcurrency:                  4,
+			WholesaleAccountConcurrency:         0,
+			AccountRequestRatePerSecond:         30,
+			DemoConcurrency:                     2,
+			SignupAccountsPerIPPerDay:           3,
+			GitHubSignupAccountsPerIPPerDay:     20,
+			GitHubSignupAccountsPerSubnetPerDay: 40,
+			GitHubSignupGlobalPerDay:            2000,
+			WalletSignupAccountsPerIPPerDay:     10,
+			WalletSignupAccountsPerSubnetPerDay: 40,
+			WalletSignupGlobalPerDay:            1000,
+			InstantSignupPerSubnetPerDay:        10,
+			InstantSignupPerEmailPerDay:         3,
+			InstantSignupGlobalPerDay:           1000,
+			InstantSignupConcurrency:            2,
+			InstantSignupRequestRatePerSecond:   2,
+			FreeAccountConcurrency:              2,
+			ReaperIntervalHours:                 1,
+			ReservationMaxAgeHours:              24,
+			StaleSettlementHoldGraceHours:       24,
 			// #762: 60s covers the SDK/OpenRouter retry ladder (which
 			// re-sends within seconds) without turning the gateway into a
 			// general response cache. Longer windows widen the only real
@@ -1205,6 +1232,10 @@ func (c Config) Validate() error {
 	}
 	if c.Quotas.DemoSessionsPerIPPerHour <= 0 || c.Quotas.AccountConcurrency <= 0 || c.Quotas.SignupAccountsPerIPPerDay <= 0 {
 		return fmt.Errorf("quota counters must be positive")
+	}
+	if c.Quotas.GitHubSignupAccountsPerIPPerDay <= 0 || c.Quotas.GitHubSignupAccountsPerSubnetPerDay <= 0 || c.Quotas.GitHubSignupGlobalPerDay <= 0 ||
+		c.Quotas.WalletSignupAccountsPerIPPerDay <= 0 || c.Quotas.WalletSignupAccountsPerSubnetPerDay <= 0 || c.Quotas.WalletSignupGlobalPerDay <= 0 {
+		return fmt.Errorf("quotas.github_signup_* and quotas.wallet_signup_* must be positive")
 	}
 	if c.Quotas.AccountRequestRatePerSecond <= 0 {
 		return fmt.Errorf("quotas.account_request_rate_per_second must be positive")

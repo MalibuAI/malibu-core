@@ -188,7 +188,10 @@ func (s *Server) handleWalletAuthVerify(w http.ResponseWriter, r *http.Request) 
 		WalletAddress: canonicalAddress,
 		AccountID:     accountID,
 		ClientIP:      ipBucket,
-		SignupLimit:   s.cfg.Quotas.SignupAccountsPerIPPerDay,
+		SignupLimit:   s.cfg.Quotas.WalletSignupAccountsPerIPPerDay,
+		SubnetKey:     signupSubnetKey(clientIP),
+		SubnetLimit:   s.cfg.Quotas.WalletSignupAccountsPerSubnetPerDay,
+		GlobalLimit:   s.cfg.Quotas.WalletSignupGlobalPerDay,
 		SignupWindow:  24 * time.Hour,
 		APIKey:        keySummary,
 		SignupEvent: storage.SignupEvent{
@@ -214,6 +217,7 @@ func (s *Server) handleWalletAuthVerify(w http.ResponseWriter, r *http.Request) 
 		case errors.Is(err, storage.ErrWalletCapacityClosed):
 			writeError(w, http.StatusServiceUnavailable, "rate_limit_error", "capacity_signup_closed", "New account signups are temporarily paused at capacity")
 		case errors.Is(err, storage.ErrRateLimit):
+			s.signupDenials.record(signupRailWallet, now)
 			writeError(w, http.StatusTooManyRequests, "rate_limit_error", "signup_rate_limited", "Daily account signup limit reached for this network")
 		default:
 			writeError(w, http.StatusInternalServerError, "server_error", "wallet_login_failed", "Could not complete wallet sign-in")

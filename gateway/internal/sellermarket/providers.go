@@ -55,7 +55,6 @@ type ProviderSpec struct {
 	LiveRoutingSupported bool            `json:"live_routing_supported"`
 	KeyPrefixHint        string          `json:"key_prefix_hint,omitempty"`
 	RequiresRegion       bool            `json:"requires_region,omitempty"`
-	RequiresProject      bool            `json:"requires_project,omitempty"`
 	AllowedRegions       []string        `json:"allowed_regions,omitempty"`
 	SupportedModels      []ProviderModel `json:"supported_models"`
 
@@ -270,7 +269,6 @@ func BuildCatalogProviders(catalog []CatalogModelHint) []ProviderSpec {
 		pm := ProviderModel{
 			ModelID:         modelID,
 			UpstreamModelID: upstreamID,
-			DisplayName:     modelID,
 		}
 		normalized[i] = pm
 		for _, p := range providers {
@@ -340,9 +338,8 @@ func BuildCatalogProviders(catalog []CatalogModelHint) []ProviderSpec {
 }
 
 // ResolveProviderBaseURL resolves and validates a provider's base URL,
-// supporting region/project parameters for AWS Bedrock Mantle and GCP Vertex,
-// and enforcing the static curated allowlist + SSRF guard.
-func ResolveProviderBaseURL(providerID, region, project string) (ProviderSpec, string, error) {
+// supporting region selection for AWS Bedrock Mantle and enforcing the static curated allowlist + SSRF guard.
+func ResolveProviderBaseURL(providerID, region string) (ProviderSpec, string, error) {
 	spec, ok := LookupProvider(providerID)
 	if !ok {
 		return ProviderSpec{}, "", fmt.Errorf("%w: %q", ErrProviderNotSupported, providerID)

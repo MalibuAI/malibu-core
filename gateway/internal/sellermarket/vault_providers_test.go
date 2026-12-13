@@ -100,18 +100,18 @@ func TestCuratedProvidersAndSSRFGuard(t *testing.T) {
 	}
 
 	// AWS Bedrock Mantle region validation; removed gcp_vertex and zai_coding_plan must fail closed.
-	spec, u, err := ResolveProviderBaseURL("aws_bedrock_mantle", "us-west-2", "")
+	spec, u, err := ResolveProviderBaseURL("aws_bedrock_mantle", "us-west-2")
 	if err != nil || u != "https://bedrock-mantle.us-west-2.api.aws/v1" || spec.ID != "aws_bedrock_mantle" {
 		t.Fatalf("ResolveProviderBaseURL(bedrock): url=%q err=%v", u, err)
 	}
-	if _, _, err := ResolveProviderBaseURL("aws_bedrock_mantle", "sa-east-1", ""); !errors.Is(err, ErrInvalidBaseURL) {
+	if _, _, err := ResolveProviderBaseURL("aws_bedrock_mantle", "sa-east-1"); !errors.Is(err, ErrInvalidBaseURL) {
 		t.Fatalf("expected unlisted aws region rejected, got %v", err)
 	}
 	for _, removed := range []string{"gcp_vertex", "zai_coding_plan"} {
 		if _, ok := LookupProvider(removed); ok {
 			t.Fatalf("expected removed provider %q absent from LookupProvider", removed)
 		}
-		if _, _, err := ResolveProviderBaseURL(removed, "us-central1", "my-project-123"); !errors.Is(err, ErrProviderNotSupported) {
+		if _, _, err := ResolveProviderBaseURL(removed, "us-central1"); !errors.Is(err, ErrProviderNotSupported) {
 			t.Fatalf("expected removed provider %q rejected, got %v", removed, err)
 		}
 	}
@@ -135,10 +135,10 @@ func TestCuratedProvidersAndSSRFGuard(t *testing.T) {
 		}
 	}
 
-	if _, _, err := ResolveProviderBaseURL("unknown_provider", "", ""); !errors.Is(err, ErrProviderNotSupported) {
+	if _, _, err := ResolveProviderBaseURL("unknown_provider", ""); !errors.Is(err, ErrProviderNotSupported) {
 		t.Fatalf("expected ErrProviderNotSupported, got %v", err)
 	}
-	if _, _, err := ResolveProviderBaseURL("anthropic", "", ""); !errors.Is(err, ErrProviderProtocol) {
+	if _, _, err := ResolveProviderBaseURL("anthropic", ""); !errors.Is(err, ErrProviderProtocol) {
 		t.Fatalf("expected non-routable anthropic rejected with ErrProviderProtocol, got %v", err)
 	}
 

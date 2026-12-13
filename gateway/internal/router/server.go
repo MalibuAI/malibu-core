@@ -3259,7 +3259,11 @@ func writeQuotaExhausted(w http.ResponseWriter, decision storage.QuotaDecision) 
 	// The previous type, rate_limit_exceeded, with no Retry-After ended the turn
 	// as "exceeded retry limit, last status: 429 Too Many Requests". The code
 	// stays quota_exhausted.
-	writeError(w, http.StatusTooManyRequests, quotaRefusedErrorType, "quota_exhausted", "Daily free quota reached. "+malibuPlansOffer+" with zero daily caps.")
+	msg := "Daily free quota reached. " + malibuPlansOffer + " with zero daily caps."
+	if decision.LimitTokens == 0 {
+		msg = "Prepaid balance required: wallet and keyless accounts do not include daily free tokens. Sign in with GitHub for 1M free tokens/day, or fund your balance. " + malibuPlansOffer + " with zero daily caps."
+	}
+	writeError(w, http.StatusTooManyRequests, quotaRefusedErrorType, "quota_exhausted", msg)
 }
 
 // Issue #190: per-account concurrency rate-limit headers, distinct

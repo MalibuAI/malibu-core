@@ -225,30 +225,41 @@ func (s *Server) isWholesaleAccount(accountID string) bool {
 	return false
 }
 
-func (s *Server) resolveQuotaAndBillingClass(ctx context.Context, accountID, knownQuotaClass string) (int64, string, error) {
-	if s.isWholesaleAccount(accountID) {
-		return wholesaleAccountDailyQuota, "wholesale_postpaid", nil
-	}
+// isPrepaidOnlyQuota reports whether accountID (or knownQuotaClass) is a
+// prepaid-only account (either a keyless prepaid_* account or an account with
+// quota_class="prepaid", such as a wallet-only sign-in account).
+func (s *Server) isPrepaidOnlyQuota(ctx context.Context, accountID, knownQuotaClass string) (bool, error) {
 	if isPrepaidAccount(accountID) || strings.EqualFold(knownQuotaClass, "prepaid") {
-		return 0, "prepaid", nil
+		return true, nil
 	}
 	if knownQuotaClass != "" {
-		return s.effectiveAccountDailyQuota(ctx), "donation", nil
+		return false, nil
 	}
 	if s.readOnlyStore != nil || s.store != nil {
 		acct, err := s.readStore().LookupAccount(ctx, accountID)
 		switch {
 		case err == nil:
-			if strings.EqualFold(acct.QuotaClass, "prepaid") {
-				return 0, "prepaid", nil
-			}
-			return s.effectiveAccountDailyQuota(ctx), "donation", nil
+			return strings.EqualFold(acct.QuotaClass, "prepaid"), nil
 		case errors.Is(err, storage.ErrNotFound):
-			return s.effectiveAccountDailyQuota(ctx), "donation", nil
+			return false, nil
 		default:
-			// Fail closed on storage read failures so prepaid accounts never inherit free quota.
-			return 0, "", err
+			return false, err
 		}
+	}
+	return false, nil
+}
+
+func (s *Server) resolveQuotaAndBillingClass(ctx context.Context, accountID, knownQuotaClass string) (int64, string, error) {
+	if s.isWholesaleAccount(accountID) {
+		return wholesaleAccountDailyQuota, "wholesale_postpaid", nil
+	}
+	prepaid, err := s.isPrepaidOnlyQuota(ctx, accountID, knownQuotaClass)
+	if err != nil {
+		// Fail closed on storage read failures so prepaid accounts never inherit free quota.
+		return 0, "", err
+	}
+	if prepaid {
+		return 0, "prepaid", nil
 	}
 	return s.effectiveAccountDailyQuota(ctx), "donation", nil
 }
@@ -331,6 +342,9 @@ func (s *Server) maybeProbeAccountFundingAsync(accountID string) {
 	if accountID == "" || strings.HasPrefix(accountID, "demo:") || s.isWholesaleAccount(accountID) || isPrepaidAccount(accountID) {
 		return
 	}
+	if s.isPrepaidOnlyAccountBestEffort(accountID) {
+		return
+	}
 	if s.client == nil || s.fundingProbeSem == nil || strings.TrimSpace(s.coordinatorBuyerURL()) == "" || strings.TrimSpace(s.cfg.Coordinator.UpstreamCoordinatorBearer()) == "" {
 		return
 	}
@@ -393,15 +407,31 @@ func (s *Server) isInstantSignupBounded(accountID string) bool {
 	return !s.hasSpendableFunding(accountID)
 }
 
+// isPrepaidOnlyAccountBestEffort reports whether accountID has quota_class="prepaid"
+// within a bounded read. Lookup errors return false (fail closed into free-tier bounds).
+func (s *Server) isPrepaidOnlyAccountBestEffort(accountID string) bool {
+	if isPrepaidAccount(accountID) {
+		return true
+	}
+	if accountID == "" || strings.HasPrefix(accountID, "demo:") || s.isWholesaleAccount(accountID) || (s.readOnlyStore == nil && s.store == nil) {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+	defer cancel()
+	prepaid, err := s.isPrepaidOnlyQuota(ctx, accountID, "")
+	return err == nil && prepaid
+}
+
 // isFreeAccountBounded reports whether accountID is serving on free daily
 // allowance without confirmed spendable paid/promo credit. Demo subjects
 // ("demo:<ip>" or empty) are intentionally treated as free-tier without a DB
-// lookup. Wholesale and prepaid-only accounts are never free-tier bounded.
+// lookup. Wholesale and prepaid-only accounts (both keyless prepaid_* and
+// wallet-only quota_class="prepaid") are never free-tier bounded.
 func (s *Server) isFreeAccountBounded(accountID string) bool {
 	if accountID == "" || strings.HasPrefix(accountID, "demo:") {
 		return true
 	}
-	if s.isWholesaleAccount(accountID) || isPrepaidAccount(accountID) {
+	if s.isWholesaleAccount(accountID) || s.isPrepaidOnlyAccountBestEffort(accountID) {
 		return false
 	}
 	return !s.hasSpendableFunding(accountID)
@@ -439,6 +469,9 @@ func (s *Server) cacheInstantFunding(accountID string, funded bool, now time.Tim
 // skipped to avoid unnecessary writes on the MaxOpenConns=1 primary.
 func (s *Server) noteAccountFunding(accountID string, positive bool) {
 	if accountID == "" || strings.HasPrefix(accountID, "demo:") || s.isWholesaleAccount(accountID) || isPrepaidAccount(accountID) {
+		return
+	}
+	if s.isPrepaidOnlyAccountBestEffort(accountID) {
 		return
 	}
 	now := s.now()

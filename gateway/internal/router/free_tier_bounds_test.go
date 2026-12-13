@@ -16,7 +16,7 @@ import (
 )
 
 // TestFreeTierAccountConcurrencyCapAndFundedLift verifies that a regular
-// GitHub/wallet free account is capped at quotas.free_account_concurrency (2)
+// GitHub free account is capped at quotas.free_account_concurrency (2)
 // concurrent slots (3rd gets 429 account_concurrency_exceeded), while a funded
 // account (with spendable balance > 0) exceeds 2 cleanly and still retains its
 // full 1M free daily quota.

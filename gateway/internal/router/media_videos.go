@@ -449,8 +449,7 @@ func (s *Server) createVideo(w http.ResponseWriter, r *http.Request, vs videoJob
 		writeError(w, http.StatusServiceUnavailable, "server_error", "routed_backend_busy", "The gateway is restarting; retry shortly")
 		return
 	}
-	if s.isUnfundedMediaAccount(r.Context(), validation.AccountID) {
-		writeError(w, http.StatusPaymentRequired, "insufficient_balance", "insufficient_balance", "Insufficient balance. "+malibuPlansOffer+".")
+	if s.rejectUnfundedMediaAccount(w, r, validation.AccountID, validation.QuotaClass) {
 		return
 	}
 	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(videoCreateReadTimeout))

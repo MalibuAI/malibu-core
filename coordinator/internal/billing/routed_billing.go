@@ -269,23 +269,6 @@ CREATE INDEX IF NOT EXISTS idx_routed_charge_suppliers_offer ON routed_charge_su
 `); err != nil {
 		return fmt.Errorf("routed billing: ensure routed_charge_suppliers: %w", err)
 	}
-	for _, item := range []struct {
-		column string
-		sql    string
-	}{
-		{"seller_earned_credits", `ALTER TABLE routed_charge_suppliers ADD COLUMN seller_earned_credits INTEGER NOT NULL DEFAULT 0`},
-		{"usdc_charge_credits", `ALTER TABLE routed_charge_suppliers ADD COLUMN usdc_charge_credits INTEGER NOT NULL DEFAULT 0`},
-	} {
-		exists, err := s.columnExists(ctx, "routed_charge_suppliers", item.column)
-		if err != nil {
-			return fmt.Errorf("routed billing: check routed_charge_suppliers.%s: %w", item.column, err)
-		}
-		if !exists {
-			if _, err := s.db.ExecContext(ctx, item.sql); err != nil {
-				return fmt.Errorf("routed billing: migrate routed_charge_suppliers.%s: %w", item.column, err)
-			}
-		}
-	}
 	return nil
 }
 
@@ -894,9 +877,13 @@ INSERT INTO routed_billing_charges (
 				usdcCharge = eligibleUSDC
 			}
 		}
-		// Authoritative payout invariant: seller payout only from settled USDC
-		// charges (never promo credits or allowance) and strictly capped at <= 95%
-		// (maxSellerShareBps) of buyer USDC paid.
+		// Intentional service trust boundary: the gateway owns the sellermarket offer
+		// catalog/pricing and supplies SellerEarnedCredits over the GatewayServiceToken
+		// S2S interface (matching how it supplies token counts and rate-card terms on
+		// Open/Close). Coordinator cannot inspect offer pricing locally and instead
+		// enforces ledger-level conservation invariants: seller payouts require settled
+		// non-Stripe crypto USDC charges (never promo/allowance/Stripe) and are
+		// strictly clamped to <= 95% (maxSellerShareBps) of buyer USDC collected.
 		if hold.Funding != RoutedFundingPrepaid || usdcCharge <= 0 {
 			sellerEarnedCredits = 0
 		} else {

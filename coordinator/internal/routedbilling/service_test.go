@@ -375,7 +375,7 @@ func TestRoutedBillingServiceStripeAfterCryptoSellerSpendBlocksAffiliateLaunderi
 		t.Fatal(err)
 	}
 
-	// 2. Deposit $10 (10_000_000 credits) crypto USDC and spend ALL of it on a seller-served offer.
+	// 2. Deposit 3_000 credits crypto USDC and spend ALL of it on a seller-served offer.
 	if _, err := store.BeginPrepaidPayment(ctx, billing.PrepaidPayment{
 		Payer: "0xmixedcrypto", Nonce: "0xnonce-mixed", AccountID: "acct-mixed",
 		PayTo: "0xpayto", AmountCredits: 3_000, FromBlock: 2, ValidBefore: now.Add(time.Hour).Unix(),

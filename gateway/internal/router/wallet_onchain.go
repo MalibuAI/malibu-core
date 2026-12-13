@@ -141,6 +141,25 @@ func qualifiesForDepositFreeTierUnlock(payload []byte, minPaidMicros int64) bool
 	return ok && paidMicros >= minPaidMicros
 }
 
+func depositTxQualifiesPaid(payload []byte, minPaidMicros int64) bool {
+	if minPaidMicros <= 0 || hasStripeDisputeOrClawback(payload) {
+		return false
+	}
+	var b struct {
+		CreditedUSDC  string `json:"credited_usdc"`
+		USDCAvailable string `json:"usdc_available"`
+	}
+	if json.Unmarshal(payload, &b) != nil {
+		return false
+	}
+	for _, raw := range []string{b.CreditedUSDC, b.USDCAvailable} {
+		if m, ok := parseUSDCMicros(raw); ok && m >= minPaidMicros {
+			return true
+		}
+	}
+	return false
+}
+
 func hasParseablePaidAmount(payload []byte) bool {
 	var b struct {
 		Paid string `json:"paid"`
@@ -152,10 +171,32 @@ func hasParseablePaidAmount(payload []byte) bool {
 	return ok
 }
 
+func (s *Server) clearDisputeFundingLocked(ctx context.Context, accountID string) uint64 {
+	seq := s.noteWalletRevoke(accountID, 0, true)
+	s.noteAccountFundingLocked(accountID, false)
+	s.notePrepaidMarker(ctx, accountID, false)
+	return seq
+}
+
 func (s *Server) revokeWalletFreeTier(ctx context.Context, accountID, reqID, reason string, onlyIfDepositUnlocked bool) error {
-	if accountID == "" || strings.HasPrefix(accountID, "demo:") || isPrepaidAccount(accountID) || isInstantSignupAccount(accountID) || s.isWholesaleAccount(accountID) {
+	if accountID == "" || strings.HasPrefix(accountID, "demo:") || s.isWholesaleAccount(accountID) {
 		return nil
 	}
+	mu := s.fundingStateLock(accountID)
+	mu.Lock()
+	defer mu.Unlock()
+	if isPrepaidAccount(accountID) || isInstantSignupAccount(accountID) {
+		if !onlyIfDepositUnlocked {
+			s.clearDisputeFundingLocked(ctx, accountID)
+		}
+		return nil
+	}
+	return s.revokeWalletFreeTierLocked(ctx, accountID, reqID, reason, onlyIfDepositUnlocked, 0, nil)
+}
+
+func (s *Server) revokeWalletFreeTierLocked(ctx context.Context, accountID, reqID, reason string, onlyIfDepositUnlocked bool, startSeq uint64, revSeq *uint64) error {
+	ctx, cancel := withFundingStoreTimeout(ctx)
+	defer cancel()
 	upgrader, ok := s.store.(walletFreeTierUpgrader)
 	if !ok {
 		return nil
@@ -171,8 +212,19 @@ func (s *Server) revokeWalletFreeTier(ctx context.Context, accountID, reqID, rea
 		CreatedAt: now,
 	}
 	downgraded, err := upgrader.DowngradeWalletDefaultToPrepaid(ctx, accountID, onlyIfDepositUnlocked, audit)
-	if err != nil || !downgraded {
+	if err != nil {
 		return err
+	}
+	if !onlyIfDepositUnlocked {
+		s.clearDisputeFundingLocked(ctx, accountID)
+	} else {
+		seq := s.noteWalletRevoke(accountID, startSeq, false)
+		if revSeq != nil {
+			*revSeq = seq
+		}
+	}
+	if !downgraded {
+		return nil
 	}
 	s.cachePrepaidOnlyQuota(accountID, true, now)
 	return nil
@@ -183,27 +235,68 @@ func (s *Server) revokeWalletFreeTier(ctx context.Context, accountID, reqID, rea
 // take write locks unless active dispute/clawback revocation applies; refund
 // webhook rechecks pass revokeBelowThreshold=true to revoke deposit-only unlocks.
 func (s *Server) syncWalletFreeTierFromBalance(ctx context.Context, accountID, reqID string, payload []byte, revokeBelowThreshold bool) error {
+	startSeq := s.beginObs(accountID)
+	defer s.endObs(accountID)
+	return s.syncWalletFree(ctx, accountID, reqID, payload, revokeBelowThreshold, startSeq)
+}
+
+func (s *Server) syncWalletFree(ctx context.Context, accountID, reqID string, payload []byte, revokeBelowThreshold bool, startSeq uint64) error {
 	if accountID == "" || strings.HasPrefix(accountID, "demo:") || isPrepaidAccount(accountID) || isInstantSignupAccount(accountID) || s.isWholesaleAccount(accountID) {
 		return nil
 	}
-	if hasStripeDisputeOrClawback(payload) {
-		return s.revokeWalletFreeTier(ctx, accountID, reqID, "stripe_dispute_or_clawback", false)
+	mu := s.fundingStateLock(accountID)
+	mu.Lock()
+	defer mu.Unlock()
+	return s.syncWalletFreeLocked(ctx, accountID, reqID, payload, revokeBelowThreshold, startSeq, nil)
+}
+
+func (s *Server) walletMinDepositMicros() (int64, bool) {
+	if s == nil {
+		return 0, false
 	}
 	minDepositUSD := s.cfg.Quotas.WalletFreeTier.MinDepositUSD
 	maxDepositUSD := float64(math.MaxInt64 / 1_000_000)
 	if math.IsNaN(minDepositUSD) || math.IsInf(minDepositUSD, 0) || minDepositUSD <= 0 || minDepositUSD > maxDepositUSD {
-		return nil
+		return 0, false
 	}
 	minPaidMicros := int64(math.Round(minDepositUSD * 1_000_000))
 	if minPaidMicros <= 0 {
+		return 0, false
+	}
+	return minPaidMicros, true
+}
+
+func (s *Server) syncWalletFreeLocked(ctx context.Context, accountID, reqID string, payload []byte, revokeBelowThreshold bool, startSeq uint64, revSeq *uint64) error {
+	ctx, cancel := withFundingStoreTimeout(ctx)
+	defer cancel()
+	if hasStripeDisputeOrClawback(payload) {
+		return s.revokeWalletFreeTierLocked(ctx, accountID, reqID, "stripe_dispute_or_clawback", false, 0, nil)
+	}
+	minPaidMicros, ok := s.walletMinDepositMicros()
+	if !ok {
 		return nil
 	}
 	if !qualifiesForDepositFreeTierUnlock(payload, minPaidMicros) {
-		if revokeBelowThreshold && hasParseablePaidAmount(payload) && !s.isPrepaidOnlyAccountBestEffort(accountID) {
-			return s.revokeWalletFreeTier(ctx, accountID, reqID, "deposit_below_threshold", true)
+		if revokeBelowThreshold && hasParseablePaidAmount(payload) {
+			if s.wasPaidDepositSuperseded(accountID, startSeq) {
+				return nil
+			}
+			if po, err := s.isPrepaidOnlyQuota(ctx, accountID, ""); err != nil || !po {
+				return s.revokeWalletFreeTierLocked(ctx, accountID, reqID, "deposit_below_threshold", true, startSeq, revSeq)
+			} else {
+				// fence stale pre-refund reads
+				seq := s.noteWalletRevoke(accountID, startSeq, false)
+				if revSeq != nil {
+					*revSeq = seq
+				}
+			}
 		}
 		return nil
 	}
+	if s.wasWalletRevokeSuperseded(accountID, startSeq) {
+		return nil
+	}
+	s.notePaidDepositSeq(accountID, startSeq)
 	if !s.isPrepaidOnlyAccountBestEffort(accountID) {
 		return nil
 	}

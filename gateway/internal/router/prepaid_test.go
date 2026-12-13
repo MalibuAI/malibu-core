@@ -6,9 +6,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/augstar/macprovider-gateway/internal/config"
+	"github.com/augstar/macprovider-gateway/internal/storage"
 )
 
 // SPEC-052: a key issued without a sign-in has no free quota, reaches the
@@ -17,11 +19,14 @@ func TestPrepaidAccountPaysFromItsBalance(t *testing.T) {
 	var paths []string
 	chatStatus, funding := http.StatusOK, "allowance"
 	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		jsonHeader := http.Header{"Content-Type": []string{"application/json"}}
+		if r.URL.Path == "/internal/prepaid/balance" {
+			return responseWithBody(http.StatusOK, jsonHeader, `{"paid":"0.000000"}`), nil
+		}
 		paths = append(paths, r.URL.Path)
 		if r.Body != nil {
 			_, _ = io.Copy(io.Discard, r.Body)
 		}
-		jsonHeader := http.Header{"Content-Type": []string{"application/json"}}
 		switch r.URL.Path {
 		case "/internal/prepaid/topup":
 			if !isPrepaidAccount(r.Header.Get(prepaidAccountHeader)) || r.URL.Query().Get("amount") != "5" ||
@@ -33,8 +38,6 @@ func TestPrepaidAccountPaysFromItsBalance(t *testing.T) {
 				return responseWithBody(http.StatusPaymentRequired, jsonHeader, `{"x402Version":2}`), nil
 			}
 			return responseWithBody(http.StatusOK, jsonHeader, `{"paid":"5.000000","payment":"credited"}`), nil
-		case "/internal/prepaid/balance":
-			return responseWithBody(http.StatusOK, jsonHeader, `{"paid":"0.000000"}`), nil
 		}
 		if r.Header.Get(allowanceRequiredHeader) != "1" {
 			t.Error("a prepaid account was sent on free quota")
@@ -151,5 +154,183 @@ func TestPrepaidTronRailForwarding(t *testing.T) {
 	h.ServeHTTP(txRec, txReq)
 	if txRec.Code != http.StatusOK || !strings.Contains(gotTxBody, `"rail":"tron_trc20"`) || !strings.Contains(gotTxBody, `"tx_hash"`) {
 		t.Fatalf("deposit-tx status=%d forwarded=%q body=%s", txRec.Code, gotTxBody, txRec.Body)
+	}
+}
+
+func TestPrepaidZeroProbeAndWalletRevokeRaces(t *testing.T) {
+	type pair struct {
+		s1, r1, s2, r2 chan struct{}
+		n              atomic.Int32
+		res            []string
+	}
+	mc := func() chan struct{} { return make(chan struct{}) }
+	np := func(r ...string) *pair { return &pair{s1: mc(), r1: mc(), s2: mc(), r2: mc(), res: r} }
+	b0, b5, b9, bx := `{"paid":"0","available":"0"}`, `{"paid":"0","available":"5"}`, `{"paid":"9","available":"9"}`, `{"status":"credited","credited_usdc":"9","usdc_available":"9","available":"9"}`
+	gs := map[string]*pair{
+		"1": np(b9, b0), "2": np(b9, b0), "3": np(b9, b0), "4": np(b0, b9),
+		"6": np(b5, b5), "7": np(b0, b9), "8": np(b0, bx), "9": np(bx, b0, b9),
+		"a": np(bx, b0), "d": np(bx), "n": np(bx, b9),
+	}
+	st, pr, o1, o2 := mc(), mc(), mc(), mc()
+	var inf atomic.Int32
+	okJ := func(b string) *http.Response { return responseWithBody(200, nil, b) }
+	c := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		a := r.Header.Get(prepaidAccountHeader)
+		if a == "p1" || a == "a1" {
+			if inf.Add(1) == 2 {
+				close(st)
+			}
+			<-pr
+		} else if a == "p2" {
+			close(o1)
+			<-o2
+		} else if g := gs[a]; g != nil {
+			k := int(g.n.Add(1))
+			if k == 1 {
+				close(g.s1)
+				<-g.r1
+			} else if k == 2 && len(g.res) > 1 && a != "1" && a != "2" && a != "n" {
+				close(g.s2)
+				<-g.r2
+			}
+			if k-1 < len(g.res) {
+				return okJ(g.res[k-1]), nil
+			}
+		}
+		return okJ(b0), nil
+	})}
+	_, store, _, cfg := newRetryHarness(t, c, nil)
+	cfg.Quotas.WalletFreeTier.MinDepositUSD = 1
+	s, ctx := New(cfg, store, nil, WithHTTPClient(c)), t.Context()
+	hd, po, fu := s.Handler(), s.isPrepaidOnlyAccountBestEffort, s.hasSpendableFunding
+	npd, naf, pb, rc, rv := s.notePrepaid, s.noteAccountFunding, s.probePrepaidBalanceAndNote, s.recheckWalletFreeTierFromBalance, s.revokeWalletFreeTier
+	al := func(a string) bool { return s.allowanceActive(ctx, a, prepaidMarker) }
+	goC := func(f func()) chan struct{} {
+		d := mc()
+		go func() { f(); close(d) }()
+		return d
+	}
+	npd(ctx, "a1")
+	naf("a1", true)
+	dA := goC(func() { pb(ctx, "p1") })
+	dB := goC(func() { pb(ctx, "a1") })
+	<-st
+	npd(ctx, "p1")
+	naf("p1", true)
+	npd(ctx, "cx")
+	close(pr)
+	<-dA
+	<-dB
+	if !al("p1") || !fu("p1") || fu("a1") {
+		t.Fatal("probe")
+	}
+	naf("p2", true)
+	of := true
+	oD := goC(func() { of = pb(ctx, "p2") })
+	<-o1
+	npd(ctx, "p2")
+	close(o2)
+	<-oD
+	if of || fu("p2") || !al("p2") {
+		t.Fatal("opt")
+	}
+	for _, a := range []string{"prepaid_0", "acct_inst_0"} {
+		npd(ctx, a)
+		naf(a, true)
+		_ = rv(ctx, a, "w", "sd", false)
+		if fu(a) || al(a) {
+			t.Fatal("rev", a)
+		}
+		npd(ctx, a)
+		naf(a, true)
+		_ = rc(ctx, a, "w")
+		if fu(a) || (!isPrepaidAccount(a) && al(a)) {
+			t.Fatal("rec", a)
+		}
+	}
+	now, tb, bp, tp := s.now().UTC(), `{"tx_hash":"0x1"}`, "/v1/balance", "/v1/balance/deposit-tx"
+	mkW := func(id string, upg bool) string {
+		_ = store.CreateAccount(ctx, storage.Account{AccountID: id, Status: "active", QuotaClass: "prepaid", ConcurrencyClass: "default", CreatedAt: now})
+		_ = store.AddAccountIdentity(ctx, storage.AccountIdentity{AccountID: id, Provider: "evm", ProviderUserID: id, CreatedAt: now})
+		k, _ := issueKey(t, store, cfg, id)
+		if upg {
+			_, _ = store.UpgradeWalletPrepaidToDefault(ctx, id, storage.AuditEvent{EventID: id, RequestID: "r", AccountID: id, Actor: id, Type: "wallet_free_tier_unlocked", Payload: `{"reason":"paid_deposit"}`, CreatedAt: now})
+		}
+		return k
+	}
+	nr, rq := httptest.NewRecorder, httptest.NewRequest
+	doReq := func(k, p, b string) chan struct{} {
+		return goC(func() {
+			q := rq("GET", p, nil)
+			if b != "" {
+				q = rq("POST", p, strings.NewReader(b))
+				q.Header.Set("Content-Type", "application/json")
+			}
+			q.Header.Set("Authorization", "Bearer "+k)
+			hd.ServeHTTP(nr(), q)
+		})
+	}
+	fin := func(c, d chan struct{}) { close(c); <-d }
+	chkW := func(id string, wPO, wF bool) {
+		if po(id) != wPO || fu(id) != wF {
+			t.Fatal(id)
+		}
+	}
+	mkW("5", true)
+	s.noteConfirmedFundingSeq("5", s.beginObs("5"))
+	defer s.endObs("5")
+	if s.syncWalletFreeTierFromBalance(ctx, "5", "w", []byte(b5), true) != nil {
+		t.Fatal("5")
+	}
+	chkW("5", true, false)
+	for _, id := range []string{"1", "2"} {
+		d := doReq(mkW(id, id == "1"), bp, "")
+		<-gs[id].s1
+		_ = rc(ctx, id, "w")
+		fin(gs[id].r1, d)
+		chkW(id, true, false)
+	}
+	for _, tc := range []struct {
+		id, p, b       string
+		u, c, f, po, w bool
+	}{
+		{"3", bp, "", false, false, true, true, false}, {"4", bp, "", false, true, false, false, true},
+		{"6", bp, "", true, true, false, true, true}, {"7", bp, "", false, true, true, false, true},
+		{"8", tp, tb, true, true, false, false, true}, {"9", tp, tb, true, false, false, false, true},
+		{"a", tp, tb, true, false, true, false, true},
+	} {
+		k, g := mkW(tc.id, tc.u), gs[tc.id]
+		pk := func(r bool) chan struct{} {
+			if r {
+				return goC(func() { _ = rc(ctx, tc.id, "w") })
+			}
+			return doReq(k, tc.p, tc.b)
+		}
+		d1 := pk(tc.c)
+		<-g.s1
+		d2 := pk(!tc.c)
+		<-g.s2
+		if !tc.f {
+			fin(g.r2, d2)
+			fin(g.r1, d1)
+		} else {
+			fin(g.r1, d1)
+			fin(g.r2, d2)
+		}
+		chkW(tc.id, tc.po, tc.w)
+	}
+	for _, tc := range []struct {
+		id, rs         string
+		u, od, wPO, wF bool
+	}{
+		{"d", "d", false, false, true, false}, {"n", "r", true, true, false, true},
+	} {
+		g, d := gs[tc.id], doReq(mkW(tc.id, tc.u), tp, tb)
+		<-g.s1
+		if rv(ctx, tc.id, "rv", tc.rs, tc.od) != nil {
+			t.Fatal(tc.id)
+		}
+		fin(g.r1, d)
+		chkW(tc.id, tc.wPO, tc.wF)
 	}
 }

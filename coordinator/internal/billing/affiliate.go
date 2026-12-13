@@ -954,7 +954,14 @@ SELECT referrer_account_id, referred_account_id
 	return nil
 }
 
+// accrueAffiliateCommissionTx is kept for isolated affiliate unit tests;
+// production callers (chargePrepaidHold, CloseRoutedHold) call
+// debitCryptoHeadroomTx once per settled charge followed by
+// accrueAffiliateCommissionEligibleTx directly so headroom is never double-debited.
 func (s *Store) accrueAffiliateCommissionTx(ctx context.Context, conn *sql.Conn, accountID, sourceType, sourceRefID, model, normalizedModel string, usdcSpendCredits, totalGrossCredits, providerCredits int64, now time.Time) error {
+	if !s.AffiliateConfig().Enabled || usdcSpendCredits <= 0 {
+		return nil
+	}
 	eligibleUSDC, err := debitCryptoHeadroomTx(ctx, conn, accountID, usdcSpendCredits)
 	if err != nil {
 		return err

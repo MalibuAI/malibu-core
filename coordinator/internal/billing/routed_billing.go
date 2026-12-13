@@ -282,6 +282,12 @@ CREATE TABLE IF NOT EXISTS routed_charge_suppliers (
 	if _, err := s.db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_routed_charge_suppliers_offer ON routed_charge_suppliers(supplier_offer_id, created_at DESC)`); err != nil {
 		return fmt.Errorf("routed billing: ensure idx_routed_charge_suppliers_offer: %w", err)
 	}
+	if _, err := s.db.ExecContext(ctx, `CREATE TRIGGER IF NOT EXISTS routed_charge_suppliers_no_update BEFORE UPDATE ON routed_charge_suppliers BEGIN SELECT RAISE(ABORT, 'routed_charge_suppliers is append-only'); END`); err != nil {
+		return fmt.Errorf("routed billing: ensure routed_charge_suppliers_no_update: %w", err)
+	}
+	if _, err := s.db.ExecContext(ctx, `CREATE TRIGGER IF NOT EXISTS routed_charge_suppliers_no_delete BEFORE DELETE ON routed_charge_suppliers BEGIN SELECT RAISE(ABORT, 'routed_charge_suppliers is append-only'); END`); err != nil {
+		return fmt.Errorf("routed billing: ensure routed_charge_suppliers_no_delete: %w", err)
+	}
 	return nil
 }
 
@@ -1151,16 +1157,20 @@ SELECT c.charge_id, c.hold_id, c.request_id, c.account_id, c.model, c.normalized
        c.wholesale_applied,
        c.video_pricing_mode, c.video_billed_units, c.video_unit_rate, c.video_credits, c.video_visual_tokens_deducted,
        c.provider_share_bps, c.gross_credits,
-       CASE WHEN c.funding = 'prepaid' THEN COALESCE(s.usdc_charge_credits, pcc.usdc_credits, c.gross_credits) ELSE 0 END,
+       CASE WHEN c.funding = 'prepaid' THEN COALESCE(
+           s.usdc_charge_credits,
+           (SELECT SUM(pcc.usdc_credits)
+              FROM promo_credit_charges pcc
+             WHERE pcc.account_id = c.account_id
+               AND pcc.request_id = c.request_id
+               AND pcc.source_type = 'routed'),
+           c.gross_credits
+       ) ELSE 0 END,
        c.provider_credits, c.operator_credits,
        COALESCE(s.supplier_offer_id, ''), COALESCE(s.seller_earned_credits, 0),
        c.settle_reason, c.charged_at
   FROM routed_billing_charges c
   LEFT JOIN routed_charge_suppliers s ON s.charge_id = c.charge_id
-  LEFT JOIN promo_credit_charges pcc
-    ON pcc.account_id = c.account_id
-   AND pcc.request_id = c.request_id
-   AND pcc.source_type = 'routed'
  WHERE `+clause, arg).Scan(
 		&c.ChargeID, &c.HoldID, &c.RequestID, &c.AccountID, &c.Model, &c.NormalizedModel, &c.Funding, &c.Day,
 		&c.PromptTokens, &c.CompletionTokens, &c.CachedPromptTokens,

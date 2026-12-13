@@ -435,6 +435,13 @@ func TestNonReferredFleetSpendExhaustsStripeSellerHeadroom(t *testing.T) {
 	if cls.SellerEarnedCredits != 0 {
 		t.Fatalf("expected 0 SellerEarnedCredits on Stripe spend after non-referred fleet exhausted crypto, got %d", cls.SellerEarnedCredits)
 	}
+	// Verify routed_charge_suppliers is append-only (no silent UPDATE/DELETE of settled attribution).
+	if _, err := store.db.ExecContext(ctx, `UPDATE routed_charge_suppliers SET seller_earned_credits = 999 WHERE supplier_offer_id = 'off_nr_fleet'`); err == nil {
+		t.Fatalf("expected UPDATE on routed_charge_suppliers to abort via append-only trigger")
+	}
+	if _, err := store.db.ExecContext(ctx, `DELETE FROM routed_charge_suppliers WHERE supplier_offer_id = 'off_nr_fleet'`); err == nil {
+		t.Fatalf("expected DELETE on routed_charge_suppliers to abort via append-only trigger")
+	}
 }
 
 func TestAutoRechargeSingleFlightMonthlyCapAndCircuitBreaker(t *testing.T) {

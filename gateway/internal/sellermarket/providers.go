@@ -445,7 +445,8 @@ func IsPrivateOrBlockedIP(ip netip.Addr) bool {
 		return true
 	}
 	if ip.Is6() && (ipv6NAT64Local.Contains(ip) || ipv6NAT64WellKnown.Contains(ip)) {
-		return true
+		b := ip.As16()
+		return IsPrivateOrBlockedIP(netip.AddrFrom4([4]byte(b[12:16])))
 	}
 	return false
 }

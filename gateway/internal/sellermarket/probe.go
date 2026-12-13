@@ -95,7 +95,7 @@ func (p *Prober) ProbeModel(ctx context.Context, spec ProviderSpec, baseURL stri
 	probeCtx, cancel := context.WithTimeout(ctx, DefaultProbeTimeout)
 	defer cancel()
 
-	endpoint, bodyBytes, headers, err := buildProbeRequest(spec.RouteKind, baseURL, model.UpstreamModelID, apiKey)
+	endpoint, bodyBytes, headers, err := buildProbeRequest(canonical.RouteKind, baseURL, model.UpstreamModelID, apiKey)
 	if err != nil {
 		res.ErrorCode = "provider_probe_failed"
 		res.ErrorMessage = "Failed to build upstream probe request."

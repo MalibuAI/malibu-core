@@ -322,9 +322,16 @@ func TestDecodeKEKAndNewVaultFromEnv(t *testing.T) {
 		t.Fatal("expected error for wrong-length KEK")
 	}
 
-	// KEK keyring rotation: decrypt ciphertexts from previous k1 after promoting k2.
+	// Unpinned multi-key rotation MUST fail closed so KeyFingerprint never shifts silently.
 	k1 := bytes.Repeat([]byte{0x11}, 32)
 	k2 := bytes.Repeat([]byte{0x22}, 32)
+	t.Setenv("TEST_SELLER_KEK", "k2:"+base64.StdEncoding.EncodeToString(k2)+",k1:"+base64.StdEncoding.EncodeToString(k1))
+	t.Setenv(EnvVaultFingerprintKEK, "")
+	if _, err := NewVaultFromEnvName("TEST_SELLER_KEK"); !errors.Is(err, ErrVaultFingerprintMissing) {
+		t.Fatalf("expected ErrVaultFingerprintMissing when rotating KEK without pinned fingerprint secret, got %v", err)
+	}
+
+	// KEK keyring rotation with pinned fingerprint secret: decrypt ciphertexts from previous k1 after promoting k2.
 	v1, err := NewVaultKeyring("k1", map[string][]byte{"k1": k1})
 	if err != nil {
 		t.Fatalf("NewVaultKeyring k1: %v", err)
@@ -334,7 +341,6 @@ func TestDecodeKEKAndNewVaultFromEnv(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Encrypt v1: %v", err)
 	}
-	t.Setenv("TEST_SELLER_KEK", "k2:"+base64.StdEncoding.EncodeToString(k2)+",k1:"+base64.StdEncoding.EncodeToString(k1))
 	t.Setenv(EnvVaultFingerprintKEK, base64.StdEncoding.EncodeToString(k1))
 	v2, err := NewVaultFromEnvName("TEST_SELLER_KEK")
 	if err != nil {
@@ -360,11 +366,15 @@ func TestResolvePublicDialIPsBlocksPrivateTargets(t *testing.T) {
 		"240.0.0.1:443",
 		"[::1]:443",
 		"[64:ff9b::169.254.169.254]:443",
+		"[64:ff9b:1::10.0.0.1]:443",
 	} {
 		if _, _, err := ResolvePublicDialIPs(ctx, addr); err == nil {
 			t.Fatalf("expected ResolvePublicDialIPs to reject private address %s", addr)
 		} else if _, err := netip.ParseAddrPort(addr); err != nil {
 			t.Fatalf("invalid test addr %s: %v", addr, err)
 		}
+	}
+	if ips, port, err := ResolvePublicDialIPs(ctx, "[64:ff9b::1.1.1.1]:443"); err != nil || port != "443" || len(ips) != 1 {
+		t.Fatalf("expected NAT64 public IPv4 target allowed, got ips=%v port=%q err=%v", ips, port, err)
 	}
 }

@@ -30,10 +30,11 @@ const (
 )
 
 var (
-	ErrVaultKEKMissing = errors.New("seller vault KEK not configured")
-	ErrVaultKEKInvalid = errors.New("seller vault KEK must decode to 32 bytes")
-	ErrVaultDecrypt    = errors.New("seller vault decryption failed")
-	ErrEmptyAPIKey     = errors.New("api_key is required")
+	ErrVaultKEKMissing         = errors.New("seller vault KEK not configured")
+	ErrVaultKEKInvalid         = errors.New("seller vault KEK must decode to 32 bytes")
+	ErrVaultFingerprintMissing = errors.New("MALIBU_SELLER_VAULT_FINGERPRINT_KEK is required when multiple KEKs are configured")
+	ErrVaultDecrypt            = errors.New("seller vault decryption failed")
+	ErrEmptyAPIKey             = errors.New("api_key is required")
 )
 
 // EnvelopeCiphertext holds a per-key AES-256-GCM encrypted secret and its
@@ -60,10 +61,20 @@ func NewVault(kek []byte) (*Vault, error) {
 	return NewVaultKeyring(defaultKeyID, map[string][]byte{defaultKeyID: kek})
 }
 
-// NewVaultKeyring creates a Vault with a primary encryption KEK and zero or more
-// additional KEKs keyed by kid for zero-downtime key rotation.
+// NewVaultKeyring creates a Vault with a single key or explicit multi-key keyring
+// when paired with NewVaultKeyringWithFingerprint; multi-key rotation without a
+// dedicated fingerprint key fails closed so KeyFingerprint never shifts silently.
 func NewVaultKeyring(primaryKID string, keys map[string][]byte) (*Vault, error) {
 	return newVaultKeyringWithFP(primaryKID, keys, nil)
+}
+
+// NewVaultKeyringWithFingerprint creates a rotated Vault with an explicit, stable
+// 32-byte fingerprint secret independent of the active primary encryption KEK.
+func NewVaultKeyringWithFingerprint(primaryKID string, keys map[string][]byte, fingerprintKEK []byte) (*Vault, error) {
+	if len(fingerprintKEK) != 32 {
+		return nil, ErrVaultKEKInvalid
+	}
+	return newVaultKeyringWithFP(primaryKID, keys, fingerprintKEK)
 }
 
 func newVaultKeyringWithFP(primaryKID string, keys map[string][]byte, fpSourceKEK []byte) (*Vault, error) {
@@ -85,12 +96,16 @@ func newVaultKeyringWithFP(primaryKID string, keys map[string][]byte, fpSourceKE
 		copy(buf, raw)
 		copied[cleanKID] = buf
 	}
-	fpBase := copied[primaryKID]
+	var fpBase []byte
 	if len(fpSourceKEK) > 0 {
 		if len(fpSourceKEK) != 32 {
 			return nil, ErrVaultKEKInvalid
 		}
 		fpBase = fpSourceKEK
+	} else if len(copied) > 1 {
+		return nil, ErrVaultFingerprintMissing
+	} else {
+		fpBase = copied[primaryKID]
 	}
 	mac := hmac.New(sha256.New, fpBase)
 	_, _ = mac.Write([]byte("malibu.sellermarket.key_fingerprint.v1"))

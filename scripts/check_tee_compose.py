@@ -237,7 +237,9 @@ TEE_ROUTER_LITERAL_ENV = {
 TEE_ROUTER_REF_ENV = {"TEE_ROUTER_UPSTREAM_URL", "TEE_ROUTER_UPSTREAM_API_KEY", "TEE_ROUTER_INBOUND_TOKEN"}
 TEE_ROUTER_HASH_ENV = {"TEE_ROUTER_CONFINEMENT_HASH", "TEE_ROUTER_BINARY_ZDR_PROOF_SHA256"}
 TEE_ROUTER_ENV = set(TEE_ROUTER_LITERAL_ENV) | TEE_ROUTER_REF_ENV | TEE_ROUTER_HASH_ENV
+GATEWAY_LITERAL_ENV = {"GOMEMLIMIT": "1024MiB"}
 GATEWAY_ENV = {
+    "GOMEMLIMIT",
     "COORDINATOR_OPERATOR_KEY",
     "COORDINATOR_SERVICE_TOKEN",
     "COORDINATOR_CLIENT_CERT_PEM",
@@ -703,6 +705,9 @@ def check(
     gw_env = _env(services["gateway"])
     if set(gw_env) != GATEWAY_ENV:
         errors.append(f"gateway: environment must be exactly {sorted(GATEWAY_ENV)}")
+    for key, want in GATEWAY_LITERAL_ENV.items():
+        if gw_env.get(key) != want:
+            errors.append(f"gateway: {key} must be {want!r}")
 
     # --- db-import ----------------------------------------------------------------
     di_env = _env(services["db-import"])
@@ -1363,6 +1368,7 @@ services:
         condition: service_started
     network_mode: service:netns
     environment:
+      GOMEMLIMIT: "1024MiB"
       COORDINATOR_OPERATOR_KEY: ${COORDINATOR_OPERATOR_KEY:?required}
       COORDINATOR_SERVICE_TOKEN: ${COORDINATOR_SERVICE_TOKEN:?required}
       COORDINATOR_CLIENT_CERT_PEM: ${COORDINATOR_CLIENT_CERT_PEM:?required}
@@ -1642,6 +1648,10 @@ def check_prod(
         errors.append("docker-compose.prod.yaml: caddy: ports must be ['443:443', '8080:8080']")
     if services["gateway"].get("network_mode") != "service:netns":
         errors.append("docker-compose.prod.yaml: gateway: network_mode must be 'service:netns'")
+    prod_gw_env = _env(services["gateway"])
+    for key, want in GATEWAY_LITERAL_ENV.items():
+        if prod_gw_env.get(key) != want:
+            errors.append(f"docker-compose.prod.yaml: gateway: {key} must be {want!r}")
     if services["tee-router"].get("network_mode") != "service:netns":
         errors.append("docker-compose.prod.yaml: tee-router: network_mode must be 'service:netns'")
     if services["config-init"].get("network_mode") != "none":

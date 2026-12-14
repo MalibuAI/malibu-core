@@ -540,9 +540,9 @@ services:
       driver: none
 
   gateway:
-    # image-source-commit: 3d546eb7bbdd1f98f761c02b33c28ee7e37afbff
-    # image-inputs-id: a23b7cf96b79ddf6ef0161785d048b4ab67e0854bdb5048aed33b4ae222a0d7e
-    image: &gateway_image ghcr.io/malibuai/malibu-core-gateway@sha256:6253879d44042b99110317925b47cf8ad9ad38e8d7ac7e90dd0c621163e51a68
+    # image-source-commit: 8854c46018e8edd4d217dae21a140ece6f919b56
+    # image-inputs-id: a2fc38c3014ed98079d0b25e1dddd1ff00a16bba751d8e74ba8ee997e4324060
+    image: &gateway_image ghcr.io/malibuai/malibu-core-gateway@sha256:7d04593be8d32cdaee7710095d72e0113aeba4cb9c47244577ce0c8dd9d81e1d
     command: ["-config", "/etc/malibu/gateway.yaml"]
     depends_on:
       config-init:
@@ -554,6 +554,7 @@ services:
         condition: service_started
     network_mode: service:netns
     environment:
+      GOMEMLIMIT: "1024MiB"
       COORDINATOR_OPERATOR_KEY: ${COORDINATOR_OPERATOR_KEY:?required}
       COORDINATOR_SERVICE_TOKEN: ${COORDINATOR_SERVICE_TOKEN:?required}
       COORDINATOR_CLIENT_CERT_PEM: ${COORDINATOR_CLIENT_CERT_PEM:?required}
@@ -625,8 +626,8 @@ services:
       driver: none
 
   tee-router:
-    # image-source-commit: 3d546eb7bbdd1f98f761c02b33c28ee7e37afbff
-    # image-inputs-id: a23b7cf96b79ddf6ef0161785d048b4ab67e0854bdb5048aed33b4ae222a0d7e
+    # image-source-commit: 8854c46018e8edd4d217dae21a140ece6f919b56
+    # image-inputs-id: a2fc38c3014ed98079d0b25e1dddd1ff00a16bba751d8e74ba8ee997e4324060
     image: ghcr.io/malibuai/malibu-core-tee-router@sha256:ad3750c4414f64ea0b2179413e7a2b7f9cdd06c9f37704a42f6e0edae33f35b3
     depends_on:
       netns:

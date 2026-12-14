@@ -1010,11 +1010,11 @@ func (s *Store) ListSponsoredSellerPayoutsForTreasury(ctx context.Context, statu
 // MaxSellerTreasuryNonce returns the highest sponsored tx_nonce persisted for treasury, or -1.
 func (s *Store) MaxSellerTreasuryNonce(ctx context.Context, treasury string) (int64, error) {
 	if treasury = strings.ToLower(strings.TrimSpace(treasury)); treasury == "" {
-		return 0, ErrSellerLedgerInvalid
+		return -1, ErrSellerLedgerInvalid
 	}
 	var n int64
 	if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(tx_nonce),-1) FROM seller_payouts WHERE lower(treasury_address)=? AND mode='sponsored' AND status IN ('submitted','paid','failed') AND tx_nonce>=0 AND treasury_address<>''`, treasury).Scan(&n); err != nil {
-		return 0, slErr("treasury nonce", err)
+		return -1, slErr("treasury nonce", err)
 	}
 	return n, nil
 }

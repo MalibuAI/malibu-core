@@ -223,7 +223,7 @@
     },
     "seller-ledger": {
       "spec_file": "golden/specs/seller-ledger.spec.json",
-      "spec_sha256": "e5f0b6bfb69b2f0698c3b90e7401d6c47f8f8beb7b5521f6068e0626247c9ce4",
+      "spec_sha256": "a33dc08275f3faf0cc46cd0f5df85f38bdc00a2483e8a340551707897f197bb7",
       "broken_config": "golden/specs/seller-ledger.broken.json",
       "broken_sha256": "42f0069d07e611d4c4266ff2ec68bfaa4493566e4d002047f9eae6ecd8a90c78",
       "modeled_files": [

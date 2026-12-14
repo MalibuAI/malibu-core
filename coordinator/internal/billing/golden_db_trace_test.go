@@ -1108,7 +1108,7 @@ func TestGoldenDBTrace_SellerLedger(t *testing.T) {
 		t.Helper()
 		nf(t, err)
 		switch act {
-		case "QueueSellerPayout":
+		case "QueueSellerPayout", "ReleaseDroppedSubmittedPayout":
 			bc = false
 		case "BroadcastSellerPayoutTx":
 			bc = true
@@ -1137,6 +1137,7 @@ func TestGoldenDBTrace_SellerLedger(t *testing.T) {
 	step("FailQueuedPayout", err)
 	q2 := qPay(tm(2), 101)
 	sub(q2, tX("b"), 1, tm(3))
+	step("BroadcastSellerPayoutTx", nil)
 	_, err = st.OperatorReleaseDroppedSubmittedPayout(ctx, q2.PayoutID, tr, "", "rev", tm(4), &stubSTV{invalidated: true})
 	step("ReleaseDroppedSubmittedPayout", err)
 	q3, h3 := qPay(tm(5), 102), tX("a")

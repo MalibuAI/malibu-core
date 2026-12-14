@@ -418,3 +418,27 @@ func TestSellerLedgerReleaseDropped(t *testing.T) {
 		t.Fatalf("sd=%d", cs.SellerEarnedCredits)
 	}
 }
+
+func TestSellerLedgerSelfDealingMixedCaseOtherWallet(t *testing.T) {
+	st, ctx, t0 := openSL(t, true), context.Background(), allowanceTestNow
+	wPayout := tA("5")
+	fundBC(t, st, tA("b")[:41]+"c", "0xnc", "b-sol", tX("c"), t0)
+	settleSH(t, st, "b-sol", "r-sol-1", "o-sol-1", "s-sol", wPayout, 5_000_000, t0)
+	mb(t, st, "s-sol", wPayout, t0)
+
+	solAddr := "So11111111111111111111111111111111111111112"
+	nf(t, st.SyncAccountWallet(ctx, "b-sol", "solana", solAddr, t0))
+	nf(t, st.SyncAccountWallet(ctx, "s-sol", "solana", solAddr, t0))
+
+	_, err := st.RequestSellerPayout(ctx, SellerPayoutRequest{
+		SellerAccountID: "s-sol",
+		TreasuryAddress: testTr,
+		AmountCredits:   1_000_000,
+		Verifier:        &stubSTV{block: 100},
+		Now:             t0,
+	})
+	we(t, err, ErrSellerPayoutSelfDealing)
+
+	_, err = st.BindSellerPayoutWallet(ctx, "s-sol", tA("6"), t0)
+	we(t, err, ErrSellerPayoutSelfDealing)
+}

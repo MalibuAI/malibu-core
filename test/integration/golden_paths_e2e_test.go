@@ -574,6 +574,7 @@ func TestGoldenPath_SellerLedger_SeededDB(t *testing.T) {
 	var res struct {
 		HoldID              string `json:"hold_id"`
 		SellerEarnedCredits int64  `json:"seller_earned_credits"`
+		TotalEarnedCredits  int64  `json:"total_earned_credits"`
 		AvailableCredits    int64  `json:"available_credits"`
 		PendingCredits      int64  `json:"pending_credits"`
 	}
@@ -582,7 +583,7 @@ func TestGoldenPath_SellerLedger_SeededDB(t *testing.T) {
 	wAddr, insP := "0xAb5801a7D398351b8bE11C439e05C5B3259aeC9B", `INSERT INTO seller_payouts (payout_id,seller_account_id,payout_address,treasury_address,amount_credits,min_block_number,status,mode,tx_hash,tx_nonce,requested_at_utc,updated_at_utc) VALUES `
 	callC("/internal/seller-ledger/wallet", fmt.Sprintf(`{"seller_account_id":%q,"payout_address":%q}`, sa, wAddr), http.StatusOK)
 	_ = json.Unmarshal(callC("/internal/seller-ledger/summary", fmt.Sprintf(`{"seller_account_id":%q,"limit":10}`, sa), http.StatusOK), &res)
-	if res.SellerEarnedCredits <= 0 || res.AvailableCredits != res.SellerEarnedCredits || res.PendingCredits != 0 {
+	if res.SellerEarnedCredits <= 0 || res.TotalEarnedCredits != res.SellerEarnedCredits || res.AvailableCredits != res.SellerEarnedCredits || res.PendingCredits != 0 {
 		t.Fatalf("sum %+v", res)
 	}
 	callC("/internal/seller-ledger/payouts/withdraw", fmt.Sprintf(`{"seller_account_id":%q,"amount_credits":1000000}`, sa), http.StatusServiceUnavailable)

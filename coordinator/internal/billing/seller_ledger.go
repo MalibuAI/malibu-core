@@ -299,12 +299,18 @@ func ensureSellerPayoutWalletSafeTx(ctx context.Context, conn *sql.Conn, sa, add
 }
 
 func sellerAccountWalletsTx(ctx context.Context, c *sql.Conn, acct string) (map[string]bool, error) {
-	ws, err := accountVerifiedWalletsTx(ctx, c, acct)
+	raw, err := accountVerifiedWalletsTx(ctx, c, acct)
 	if err != nil {
 		return nil, err
 	}
-	if ws == nil {
-		ws = make(map[string]bool)
+	ws := make(map[string]bool, len(raw))
+	add := func(w string) {
+		if n := strings.ToLower(strings.TrimSpace(w)); n != "" {
+			ws[n] = true
+		}
+	}
+	for w := range raw {
+		add(w)
 	}
 	addQ := func(query string) error {
 		rows, err := c.QueryContext(ctx, query, acct)
@@ -317,9 +323,7 @@ func sellerAccountWalletsTx(ctx context.Context, c *sql.Conn, acct string) (map[
 			if err := rows.Scan(&w); err != nil {
 				return slErr("scan wallet", err)
 			}
-			if w != "" {
-				ws[w] = true
-			}
+			add(w)
 		}
 		return slErr("iter wallets", rows.Err())
 	}

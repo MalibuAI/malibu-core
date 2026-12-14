@@ -1232,9 +1232,13 @@ Window contract:
   `spend_truncated=true` and `partial=true`. `hourly_spend` also includes
   prepaid `routed_billing_charges` (indexed by `charged_at`) and succeeded
   prepaid `media_billing_charges`, each net of `promo_credit_charges`.
-- `balances.spent_credits` sums `prepaid_balances.spent_credits`, net-of-promo
-  prepaid `routed_billing_charges`, net-of-promo prepaid `media_billing_charges`,
-  and `plan_fee_charges`.
+- `balances.spent_credits` drives from `prepaid_balances` using the per-account
+  indexes (`idx_routed_charges_account`, `idx_media_charges_account`,
+  `idx_pcc_account`, `idx_plan_fee_charges_account_end`) to sum
+  `prepaid_balances.spent_credits`, net-of-promo prepaid `routed_billing_charges`,
+  net-of-promo prepaid `media_billing_charges`, and `plan_fee_charges`, bounded
+  by `explorer.query_timeout_ms`. At very large per-account request history, a
+  persisted per-account rollup in `billing` would replace the per-account sum.
 - `plans` reports active `plan_subscriptions` grouped by tier.
 - Refunds are cumulative per payment intent and are dated to the latest refund
   (`window.refunds_dated_by = "latest_refund"`).

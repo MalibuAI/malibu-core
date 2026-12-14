@@ -120,9 +120,13 @@ func withArgs(head []any, tail ...any) []any {
 	return append(append([]any{}, head...), tail...)
 }
 
-// Sales returns the direct-sales aggregates. Every query is a bounded SELECT.
+// Sales returns the direct-sales aggregates. prepaid_holds is row-bounded;
+// routed_billing_charges, media_billing_charges, promo_credit_charges, and
+// plan_fee_charges use their per-account and charged_at indexes; every query is
+// bounded by explorer.query_timeout_ms.
 func (Store) Sales(ctx context.Context, q ReadDB, p salesParams) (map[string]any, error) {
 	ex, exArgs := p.exclusion()
+	exPB, _ := p.exclusionCol("pb.account_id")
 	exR, _ := p.exclusionCol("r.account_id")
 	exM, _ := p.exclusionCol("m.account_id")
 	sinceDay := p.now.AddDate(0, 0, -p.days).Format("2006-01-02")
@@ -133,54 +137,28 @@ func (Store) Sales(ctx context.Context, q ReadDB, p salesParams) (map[string]any
 	// query timeout bounds them. Revisit with an index if deposits grow large.
 	credited := ` FROM prepaid_payments WHERE status = 'credited'` + ex
 
-	var balArgs []any
-	balArgs = append(balArgs, exArgs...)
-	balArgs = append(balArgs, exArgs...)
-	balArgs = append(balArgs, exArgs...)
-	balArgs = append(balArgs, exArgs...)
-	// spent_credits matches billing.prepaidBalance: base prepaid_balances.spent_credits
-	// plus routed and media prepaid charges net of promo credits, plus plan fees.
+	// Drive from prepaid_balances so every per-account subquery uses its index
+	// (idx_routed_charges_account, idx_media_charges_account, idx_pcc_account,
+	// idx_plan_fee_charges_account_end) instead of scanning charge tables.
 	balances, err := queryMaps(ctx, q, `
-		SELECT accounts,
-		       paying_accounts,
-		       paid_credits,
-		       base_spent
-		       + COALESCE((
-		           SELECT SUM(MAX(gross - promo, 0)) FROM (
-		               SELECT r.account_id,
-		                      SUM(r.gross_credits) AS gross,
-		                      COALESCE((
-		                          SELECT SUM(p.promo_credits) FROM promo_credit_charges p
-		                          WHERE p.account_id = r.account_id AND p.source_type = 'routed'
-		                      ), 0) AS promo
-		               FROM routed_billing_charges r
-		               WHERE r.funding = 'prepaid'`+exR+`
-		               GROUP BY r.account_id
+		SELECT COUNT(*) AS accounts,
+		       COALESCE(SUM(CASE WHEN pb.paid_credits > 0 THEN 1 ELSE 0 END), 0) AS paying_accounts,
+		       COALESCE(SUM(pb.paid_credits), 0) AS paid_credits,
+		       COALESCE(SUM(
+		           pb.spent_credits
+		         + MAX(
+		             COALESCE((SELECT SUM(gross_credits) FROM routed_billing_charges WHERE account_id = pb.account_id AND funding = 'prepaid'), 0)
+		           - COALESCE((SELECT SUM(promo_credits) FROM promo_credit_charges WHERE account_id = pb.account_id AND source_type = 'routed'), 0),
+		             0
 		           )
-		       ), 0)
-		       + COALESCE((
-		           SELECT SUM(MAX(gross - promo, 0)) FROM (
-		               SELECT m.account_id,
-		                      SUM(m.gross_credits) AS gross,
-		                      COALESCE((
-		                          SELECT SUM(p.promo_credits) FROM promo_credit_charges p
-		                          WHERE p.account_id = m.account_id AND p.source_type = 'media'
-		                      ), 0) AS promo
-		               FROM media_billing_charges m
-		               WHERE m.funding = 'prepaid'`+exM+`
-		               GROUP BY m.account_id
+		         + MAX(
+		             COALESCE((SELECT SUM(gross_credits) FROM media_billing_charges WHERE account_id = pb.account_id AND funding = 'prepaid'), 0)
+		           - COALESCE((SELECT SUM(promo_credits) FROM promo_credit_charges WHERE account_id = pb.account_id AND source_type = 'media'), 0),
+		             0
 		           )
-		       ), 0)
-		       + COALESCE((
-		           SELECT SUM(price_credits) FROM plan_fee_charges WHERE 1 = 1`+ex+`
+		         + COALESCE((SELECT SUM(price_credits) FROM plan_fee_charges WHERE account_id = pb.account_id), 0)
 		       ), 0) AS spent_credits
-		FROM (
-			SELECT COUNT(*) AS accounts,
-			       COALESCE(SUM(CASE WHEN paid_credits > 0 THEN 1 ELSE 0 END), 0) AS paying_accounts,
-			       COALESCE(SUM(paid_credits), 0) AS paid_credits,
-			       COALESCE(SUM(spent_credits), 0) AS base_spent
-			FROM prepaid_balances WHERE 1 = 1`+ex+`
-		)`, balArgs...)
+		FROM prepaid_balances pb WHERE 1 = 1`+exPB, exArgs...)
 	if err != nil {
 		return nil, err
 	}

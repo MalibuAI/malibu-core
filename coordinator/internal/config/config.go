@@ -182,7 +182,9 @@ type PayoutConfig struct {
 }
 
 // SellerPayoutWorkerConfig configures the sponsored seller payout executor.
-// Disabled by default; zero values take the worker's built-in defaults.
+// Disabled by default; zero values take the worker's built-in defaults. It is
+// independent of payout.enabled (community provider payouts): enabling it
+// alone turns on the seller transfer verifier, seller-ledger routes and worker.
 type SellerPayoutWorkerConfig struct {
 	Enabled           bool          `yaml:"enabled"`
 	PollInterval      time.Duration `yaml:"poll_interval"`
@@ -191,6 +193,28 @@ type SellerPayoutWorkerConfig struct {
 	MaxFeeWei         int64         `yaml:"max_fee_wei"`
 	// InitialNonce is the treasury's on-chain nonce before its first worker payout.
 	InitialNonce int64 `yaml:"initial_nonce"`
+	// MinConfirmations is the Base block depth (receipt block counted as 1)
+	// every RPC must report before a seller transfer is verified and a payout
+	// marked paid. Zero takes DefaultSellerMinConfirmations.
+	MinConfirmations uint64 `yaml:"min_confirmations"`
+}
+
+// DefaultSellerMinConfirmations is the seller transfer confirmation depth
+// when payout.seller_worker.min_confirmations is unset.
+const DefaultSellerMinConfirmations uint64 = 3
+
+// SellerPayoutsActive reports whether the seller transfer verifier and
+// seller-ledger payout routes run: with provider payouts or the seller worker.
+func (p PayoutConfig) SellerPayoutsActive() bool {
+	return p.Enabled || p.SellerWorker.Enabled
+}
+
+// SellerMinConfirmations returns the configured depth or the default.
+func (w SellerPayoutWorkerConfig) SellerMinConfirmations() uint64 {
+	if w.MinConfirmations == 0 {
+		return DefaultSellerMinConfirmations
+	}
+	return w.MinConfirmations
 }
 
 // PayoutSecurityConfig holds SPEC-016 §6.5 `payout.security.*` keys
@@ -3002,7 +3026,7 @@ func (c *Config) resolveEnv() error {
 			c.Payout.Security.SellerTreasuryWalletPath = strings.TrimSpace(v)
 		}
 	}
-	if c.Payout.Enabled {
+	if c.Payout.SellerPayoutsActive() {
 		if v, err := resolveEnvValue("payout.security.rpc_url_primary", c.Payout.Security.RPCURLPrimary); err != nil {
 			return err
 		} else {
@@ -3013,6 +3037,10 @@ func (c *Config) resolveEnv() error {
 		} else {
 			c.Payout.Security.RPCURLSecondary = v
 		}
+	}
+	// The seller signer compares its wallet file with the provider one, so the
+	// provider path must be resolved whenever the seller worker runs too.
+	if c.Payout.Enabled || (c.Payout.SellerWorker.Enabled && strings.TrimSpace(c.Payout.Security.EncryptedWalletPath) != "") {
 		if v, err := resolveEnvValue("payout.security.encrypted_wallet_path", c.Payout.Security.EncryptedWalletPath); err != nil {
 			return err
 		} else {
@@ -3905,14 +3933,45 @@ func (c Config) Validate() error {
 
 func validateSellerPayoutWorker(p PayoutConfig) error {
 	w := p.SellerWorker
+	if w.MinConfirmations != 0 && (w.MinConfirmations < 2 || w.MinConfirmations > 64) {
+		return fmt.Errorf("payout.seller_worker.min_confirmations must be 0 (default %d) or in [2, 64]", DefaultSellerMinConfirmations)
+	}
 	if !w.Enabled {
 		return nil
 	}
-	if !p.Enabled {
-		return fmt.Errorf("payout.seller_worker.enabled requires payout.enabled=true")
-	}
 	if strings.TrimSpace(p.Security.SellerTreasuryWalletPath) == "" || strings.TrimSpace(p.Security.SellerTreasuryAddress) == "" {
 		return fmt.Errorf("payout.seller_worker.enabled requires payout.security.seller_treasury_address and seller_treasury_wallet_path")
+	}
+	tr := strings.TrimSpace(p.Security.SellerTreasuryAddress)
+	if err := validatePayoutHotWalletAddress(tr); err != nil {
+		return fmt.Errorf("payout.security.seller_treasury_address: %w", err)
+	}
+	if strings.EqualFold(tr, strings.TrimSpace(p.Security.HotWalletAddress)) {
+		return fmt.Errorf("payout.security.seller_treasury_address must differ from hot_wallet_address")
+	}
+	// Seller payouts need two SPKI-pinned HTTPS Base RPCs on distinct hosts
+	// whether or not provider payouts (payout.enabled) are on.
+	pri, err := validatePayoutRPCURL("payout.security.rpc_url_primary", p.Security.RPCURLPrimary)
+	if err != nil {
+		return fmt.Errorf("payout.seller_worker.enabled: %w", err)
+	}
+	sec, err := validatePayoutRPCURL("payout.security.rpc_url_secondary", p.Security.RPCURLSecondary)
+	if err != nil {
+		return fmt.Errorf("payout.seller_worker.enabled: %w", err)
+	}
+	if strings.EqualFold(strings.TrimSuffix(pri.Hostname(), "."), strings.TrimSuffix(sec.Hostname(), ".")) {
+		return fmt.Errorf("payout.seller_worker.enabled requires rpc_url_primary and rpc_url_secondary on distinct hostnames")
+	}
+	if strings.EqualFold(strings.TrimSpace(p.Tuning.RPCURLPrimaryPinSPKI), strings.TrimSpace(p.Tuning.RPCURLSecondaryPinSPKI)) {
+		return fmt.Errorf("payout.seller_worker.enabled requires distinct rpc SPKI pins (one TLS key means one provider)")
+	}
+	for name, pin := range map[string]string{"payout.tuning.rpc_url_primary_pin_spki": p.Tuning.RPCURLPrimaryPinSPKI, "payout.tuning.rpc_url_secondary_pin_spki": p.Tuning.RPCURLSecondaryPinSPKI} {
+		if strings.TrimSpace(pin) == "" {
+			return fmt.Errorf("payout.seller_worker.enabled requires %s", name)
+		}
+		if err := validateSPKIPin(pin, name); err != nil {
+			return err
+		}
 	}
 	if w.PollInterval != 0 && (w.PollInterval < 5*time.Second || w.PollInterval > time.Hour) {
 		return fmt.Errorf("payout.seller_worker.poll_interval must be in [5s, 1h]")

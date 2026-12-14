@@ -41,7 +41,13 @@ func loadSellerTreasurySigner(p config.PayoutConfig) (payout.Signer, error) {
 		return nil, err
 	}
 	defer zeroBytes(kek)
-	if prov, perr := resolvePayoutKEK(); perr == nil {
+	// With provider payouts on (production signer) the provider KEK must be
+	// readable so the disjointness check can never be skipped.
+	prov, perr := resolvePayoutKEK()
+	if perr != nil && p.Enabled && !p.Security.DevMode {
+		return nil, fmt.Errorf("seller treasury: provider payout KEK unreadable, cannot prove the KEKs differ: %w", perr)
+	}
+	if perr == nil {
 		same := subtle.ConstantTimeCompare(prov, kek) == 1
 		zeroBytes(prov)
 		if same {
@@ -91,12 +97,13 @@ func zeroBytes(b []byte) {
 }
 
 // startSellerPayoutWorker runs the sponsored seller payout executor when
-// payout.seller_worker.enabled is set and the runtime resolved a matching
-// signer. Anything else leaves it off (fail-closed) and clears rt.verifier so
-// the seller routes 503 instead of serving with submissions locked out. Call it
-// before building the routed-billing handler.
+// payout.seller_worker.enabled is set (independent of payout.enabled) and the
+// runtime resolved a matching signer. Anything else leaves it off
+// (fail-closed) and clears rt.verifier so the seller routes 503 instead of
+// serving with submissions locked out. Call it before building the
+// routed-billing handler.
 func startSellerPayoutWorker(ctx context.Context, cfg *config.Config, store *billing.Store, rt *sellerPayoutRuntime, logger zerolog.Logger) <-chan struct{} {
-	if cfg == nil || rt == nil || !cfg.Payout.Enabled || !cfg.Payout.SellerWorker.Enabled {
+	if cfg == nil || rt == nil || !cfg.Payout.SellerWorker.Enabled {
 		return nil
 	}
 	sub := logger.With().Str("subsystem", "seller_payout_worker").Logger()
@@ -106,6 +113,25 @@ func startSellerPayoutWorker(ctx context.Context, cfg *config.Config, store *bil
 		return nil
 	}
 	wc := cfg.Payout.SellerWorker
+	// A self_submit row holding a treasury nonce the worker will use would
+	// wedge it on payout_seller_nonce_mismatch: refuse to start instead.
+	next, err := sellerWorkerNextNonce(ctx, store, rt.treasury, wc.InitialNonce)
+	var n int64
+	if err == nil {
+		n, err = store.SelfSubmitTreasuryNoncesFrom(ctx, rt.treasury, next)
+	}
+	if err != nil {
+		rt.verifier = nil
+		sub.Error().Err(err).Msg("seller payout worker disabled: startup nonce check failed (fail-closed)")
+		return nil
+	}
+	if n > 0 {
+		rt.verifier = nil
+		sub.Error().Int64("self_submit_rows", n).Int64("next_nonce", next).Str("treasury", rt.treasury).
+			Str("event", "payout_seller_nonce_mismatch").Str("severity", "PAGE").Str("runbook", "dist/payout-runbook.md#seller-treasury-worker").
+			Msg("seller payout worker disabled: self_submit rows hold treasury nonces at or above the worker's next nonce (fail-closed)")
+		return nil
+	}
 	w, err := payout.NewSellerWorker(payout.SellerWorkerConfig{
 		Ledger:            store,
 		Signer:            rt.signer,
@@ -118,6 +144,7 @@ func startSellerPayoutWorker(ctx context.Context, cfg *config.Config, store *bil
 		MaxPriorityFeeWei: wc.MaxPriorityFeeWei,
 		MaxFeeWei:         wc.MaxFeeWei,
 		InitialNonce:      uint64(wc.InitialNonce),
+		MinConfirmations:  wc.SellerMinConfirmations(),
 		Logger:            sub,
 	})
 	if err != nil {
@@ -132,6 +159,20 @@ func startSellerPayoutWorker(ctx context.Context, cfg *config.Config, store *bil
 		w.Run(ctx)
 	}()
 	return done
+}
+
+// sellerWorkerNextNonce is the first nonce the worker would sign: after the
+// ledger's highest sponsored nonce, else initial_nonce.
+func sellerWorkerNextNonce(ctx context.Context, store *billing.Store, treasury string, initial int64) (int64, error) {
+	next := initial
+	dbMax, err := store.MaxSellerTreasuryNonce(ctx, treasury)
+	if err != nil {
+		return 0, err
+	}
+	if dbMax >= 0 {
+		next = dbMax + 1
+	}
+	return next, nil
 }
 
 // waitSellerPayoutWorker waits for an in-flight tick (persist + broadcast) to finish.

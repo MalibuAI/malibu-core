@@ -69,6 +69,7 @@ var (
 	ErrSellerPayoutDuplicateNonce        = errors.New("seller ledger: duplicate tx_nonce")
 	ErrSellerPayoutSelfDealing           = errors.New("seller ledger: self-dealing wallet")
 	ErrSellerLedgerInvariant             = errors.New("seller ledger: invariant violation")
+	ErrSellerWorkerLeaseLost             = errors.New("seller ledger: seller worker lease not held")
 )
 
 // BaseTransferVerifier queries confirmed Base mainnet block height and verifies
@@ -176,6 +177,7 @@ func (s *Store) ensureSellerLedgerTables(ctx context.Context) error {
 		uidx + `idx_seller_payouts_inflight ON seller_payouts(seller_account_id) WHERE status IN ('queued','submitted')`,
 		q + `seller_payout_tx_attempts (payout_id TEXT NOT NULL,tx_hash TEXT NOT NULL,recorded_at_utc TEXT NOT NULL,PRIMARY KEY(payout_id,tx_hash))`,
 		uidx + `idx_seller_payout_tx_attempts_hash ON seller_payout_tx_attempts(lower(tx_hash))`,
+		q + `seller_worker_leases (treasury TEXT PRIMARY KEY CHECK(treasury=lower(treasury)),holder_token TEXT NOT NULL,holder_host TEXT NOT NULL,holder_pid INTEGER NOT NULL,heartbeat_at_utc TEXT NOT NULL,acquired_at_utc TEXT NOT NULL,takeover_count INTEGER NOT NULL DEFAULT 0)`,
 	} {
 		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
 			return slErr("schema", err)
@@ -741,6 +743,21 @@ func execSellerPayoutUpdate(ctx context.Context, c *sql.Conn, q string, args ...
 }
 
 func (s *Store) MarkSellerPayoutSubmitted(ctx context.Context, pid, txHash string, nonce int64, now time.Time) (SellerPayout, error) {
+	return s.markSellerPayoutSubmitted(ctx, pid, txHash, nonce, now, "")
+}
+
+// MarkSellerPayoutSubmittedLeased is MarkSellerPayoutSubmitted for the
+// sponsored worker: inside the same write transaction it requires leaseToken
+// to hold the row's treasury lease, so a worker that lost the lease can never
+// persist (and therefore never broadcast) a treasury nonce.
+func (s *Store) MarkSellerPayoutSubmittedLeased(ctx context.Context, pid, txHash string, nonce int64, now time.Time, leaseToken string) (SellerPayout, error) {
+	if strings.TrimSpace(leaseToken) == "" {
+		return SellerPayout{}, ErrSellerWorkerLeaseLost
+	}
+	return s.markSellerPayoutSubmitted(ctx, pid, txHash, nonce, now, leaseToken)
+}
+
+func (s *Store) markSellerPayoutSubmitted(ctx context.Context, pid, txHash string, nonce int64, now time.Time, leaseToken string) (SellerPayout, error) {
 	pid = strings.TrimSpace(pid)
 	ntx, err := validateTxHashHex(txHash)
 	if err != nil || pid == "" || nonce < 0 {
@@ -758,6 +775,12 @@ func (s *Store) MarkSellerPayoutSubmitted(ctx context.Context, pid, txHash strin
 			return false, ErrSellerTransferVerifierUnavailable
 		}
 		if err := sellerLedgerSteps(
+			func() error {
+				if leaseToken == "" {
+					return nil
+				}
+				return checkSellerWorkerLeaseTx(ctx, c, cur.TreasuryAddress, leaseToken)
+			},
 			func() error { _, _, _, _, _, err := sellerBalancesTx(ctx, c, cur.SellerAccountID, now); return err },
 			func() error { return ensureSellerPayoutWalletSafeTx(ctx, c, cur.SellerAccountID, cur.PayoutAddress) },
 			func() error { return checkTreasuryNonceUnusedTx(ctx, c, cur.TreasuryAddress, nonce) },
@@ -987,11 +1010,21 @@ func (s *Store) finalizeSellerPayoutPaid(ctx context.Context, pid, expectedFrom,
 
 // ListSponsoredSellerPayoutsForTreasury returns sponsored payouts in status signed by treasury, oldest first.
 func (s *Store) ListSponsoredSellerPayoutsForTreasury(ctx context.Context, status, treasury string, limit int) ([]SellerPayout, error) {
+	return s.ListSponsoredSellerPayoutsForTreasuryAfter(ctx, status, treasury, SellerPayoutCursor{}, limit)
+}
+
+// SellerPayoutCursor is a keyset position (requested_at_utc, payout_id); the
+// zero value starts at the oldest row.
+type SellerPayoutCursor struct{ RequestedAtUTC, PayoutID string }
+
+// ListSponsoredSellerPayoutsForTreasuryAfter pages ListSponsoredSellerPayoutsForTreasury
+// strictly after cursor, so rows the worker cannot finalize never hide newer ones.
+func (s *Store) ListSponsoredSellerPayoutsForTreasuryAfter(ctx context.Context, status, treasury string, after SellerPayoutCursor, limit int) ([]SellerPayout, error) {
 	status, treasury = strings.TrimSpace(status), strings.ToLower(strings.TrimSpace(treasury))
 	if treasury == "" || (status != SellerPayoutStatusQueued && status != SellerPayoutStatusSubmitted) {
 		return nil, ErrSellerLedgerInvalid
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT `+sellerPayoutCols+` FROM seller_payouts WHERE status=? AND mode='sponsored' AND lower(treasury_address)=? ORDER BY requested_at_utc ASC,payout_id ASC LIMIT ?`, status, treasury, clampSellerListLimit(limit))
+	rows, err := s.db.QueryContext(ctx, `SELECT `+sellerPayoutCols+` FROM seller_payouts WHERE status=? AND mode='sponsored' AND lower(treasury_address)=? AND (requested_at_utc>? OR (requested_at_utc=? AND payout_id>?)) ORDER BY requested_at_utc ASC,payout_id ASC LIMIT ?`, status, treasury, after.RequestedAtUTC, after.RequestedAtUTC, after.PayoutID, clampSellerListLimit(limit))
 	if err != nil {
 		return nil, slErr("treasury payouts", err)
 	}
@@ -1017,4 +1050,89 @@ func (s *Store) MaxSellerTreasuryNonce(ctx context.Context, treasury string) (in
 		return -1, slErr("treasury nonce", err)
 	}
 	return n, nil
+}
+
+// SelfSubmitTreasuryNoncesFrom counts self_submit rows that hold a nonce of
+// treasury at or above fromNonce: the sponsored worker would collide with them.
+func (s *Store) SelfSubmitTreasuryNoncesFrom(ctx context.Context, treasury string, fromNonce int64) (int64, error) {
+	if treasury = strings.ToLower(strings.TrimSpace(treasury)); treasury == "" || fromNonce < 0 {
+		return 0, ErrSellerLedgerInvalid
+	}
+	var n int64
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM seller_payouts WHERE lower(treasury_address)=? AND mode='self_submit' AND tx_nonce>=?`, treasury, fromNonce).Scan(&n); err != nil {
+		return 0, slErr("self_submit nonces", err)
+	}
+	return n, nil
+}
+
+// SellerWorkerLease identifies one seller payout worker process.
+type SellerWorkerLease struct {
+	Treasury, Token, Host string
+	PID                   int
+}
+
+// SellerWorkerLeaseResult reports the outcome of AcquireSellerWorkerLease and,
+// when the lease is not held, the current holder.
+type SellerWorkerLeaseResult struct {
+	Held, TakenOver bool
+	HolderHost      string
+	HolderPID       int64
+	HeartbeatAtUTC  string
+}
+
+// AcquireSellerWorkerLease takes or renews the single-writer lease for a
+// treasury. A row held by another token is taken over only when its heartbeat
+// is older than staleAfter; otherwise Held is false and nothing changes.
+func (s *Store) AcquireSellerWorkerLease(ctx context.Context, l SellerWorkerLease, staleAfter time.Duration, now time.Time) (SellerWorkerLeaseResult, error) {
+	tr, tok := strings.ToLower(strings.TrimSpace(l.Treasury)), strings.TrimSpace(l.Token)
+	if tr == "" || tok == "" || staleAfter <= 0 {
+		return SellerWorkerLeaseResult{}, ErrSellerLedgerInvalid
+	}
+	st := formatSellerLedgerTime(now)
+	var res SellerWorkerLeaseResult
+	err := s.withImmediateTx(ctx, func(c *sql.Conn) error {
+		var holder string
+		err := c.QueryRowContext(ctx, `SELECT holder_token,holder_host,holder_pid,heartbeat_at_utc FROM seller_worker_leases WHERE treasury=?`, tr).Scan(&holder, &res.HolderHost, &res.HolderPID, &res.HeartbeatAtUTC)
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			_, err = c.ExecContext(ctx, `INSERT INTO seller_worker_leases (treasury,holder_token,holder_host,holder_pid,heartbeat_at_utc,acquired_at_utc) VALUES (?,?,?,?,?,?)`, tr, tok, l.Host, l.PID, st, st)
+		case err != nil:
+		case holder == tok:
+			_, err = c.ExecContext(ctx, `UPDATE seller_worker_leases SET heartbeat_at_utc=? WHERE treasury=? AND holder_token=?`, st, tr, tok)
+		default:
+			hb, perr := time.Parse(time.RFC3339Nano, res.HeartbeatAtUTC)
+			if perr == nil && now.Sub(hb) < staleAfter {
+				return nil
+			}
+			res.TakenOver = true
+			_, err = c.ExecContext(ctx, `UPDATE seller_worker_leases SET holder_token=?,holder_host=?,holder_pid=?,heartbeat_at_utc=?,acquired_at_utc=?,takeover_count=takeover_count+1 WHERE treasury=? AND holder_token=?`, tok, l.Host, l.PID, st, st, tr, holder)
+		}
+		if err != nil {
+			return slErr("seller worker lease", err)
+		}
+		res.Held = true
+		return nil
+	})
+	if err != nil {
+		return SellerWorkerLeaseResult{}, err
+	}
+	return res, nil
+}
+
+// ReleaseSellerWorkerLease drops the lease if token still holds it, so the
+// next colour can take over without waiting for the stale window.
+func (s *Store) ReleaseSellerWorkerLease(ctx context.Context, treasury, token string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM seller_worker_leases WHERE treasury=? AND holder_token=?`, strings.ToLower(strings.TrimSpace(treasury)), strings.TrimSpace(token))
+	return slErr("release seller worker lease", err)
+}
+
+// checkSellerWorkerLeaseTx fences a worker submit: the token must hold the
+// treasury lease, read inside the submit transaction.
+func checkSellerWorkerLeaseTx(ctx context.Context, c *sql.Conn, treasury, token string) error {
+	var holder string
+	err := c.QueryRowContext(ctx, `SELECT holder_token FROM seller_worker_leases WHERE treasury=?`, strings.ToLower(strings.TrimSpace(treasury))).Scan(&holder)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && holder != token) {
+		return ErrSellerWorkerLeaseLost
+	}
+	return slErr("seller worker lease check", err)
 }

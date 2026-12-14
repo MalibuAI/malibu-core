@@ -23,7 +23,7 @@ func newSellerTransferVerifier(cfg *config.Config) (billing.BaseTransferVerifier
 	if cfg == nil {
 		return nil, nil, "nil_config"
 	}
-	if !cfg.Payout.Enabled {
+	if !cfg.Payout.SellerPayoutsActive() {
 		return nil, nil, "disabled_by_config"
 	}
 	s, t := cfg.Payout.Security, cfg.Payout.Tuning
@@ -52,7 +52,7 @@ func newSellerTransferVerifier(cfg *config.Config) (billing.BaseTransferVerifier
 	if len(cs) < 2 {
 		return nil, nil, "fewer_than_two_rpcs"
 	}
-	v, err := payout.NewBaseTransferVerifier(cs...)
+	v, err := payout.NewBaseTransferVerifierWithConfirmations(cfg.Payout.SellerWorker.SellerMinConfirmations(), cs...)
 	if err != nil {
 		return nil, nil, "verifier_init_error"
 	}
@@ -105,7 +105,7 @@ func resolveSellerPayoutRuntime(cfg *config.Config, sub zerolog.Logger, load sel
 		rsn = "treasury_matches_provider_wallet"
 	}
 	var signer payout.Signer
-	if cfg.Payout.Enabled {
+	if cfg.Payout.SellerPayoutsActive() {
 		if tr == "" {
 			v = nil
 			if rsn == "" {
@@ -165,7 +165,7 @@ func newRoutedBillingHandler(cfg *config.Config, store *billing.Store, buyerServ
 // self_submit withdrawals are refused so no caller-supplied nonce or hash can
 // gate or wedge the treasury.
 func sellerLedgerForRoutes(cfg *config.Config, store *billing.Store) routedbilling.Store {
-	if cfg.Payout.Enabled && cfg.Payout.SellerWorker.Enabled {
+	if cfg.Payout.SellerWorker.Enabled {
 		return workerOwnedSellerLedger{store}
 	}
 	return store

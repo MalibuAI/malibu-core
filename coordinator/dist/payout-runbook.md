@@ -470,7 +470,13 @@ WARN-class go to a slower channel.
 `payout.seller_worker.enabled` signs Base USDC seller payouts from the
 dedicated treasury (`payout.security.seller_treasury_address`) and is then
 the only writer of treasury nonces (S2S submit/fail and `self_submit`
-withdrawals are refused). Encrypt its key as in §1.1 + 1.2 into
+withdrawals are refused). It does not need `payout.enabled` (community
+provider payouts); on its own it requires two SPKI-pinned HTTPS RPCs on
+distinct hosts and refuses to start without them. A payout is marked paid
+once every RPC reports `seller_worker.min_confirmations` blocks (default 3;
+this also applies with only `payout.enabled`, which previously used 2). With
+the worker on, an `env:` `encrypted_wallet_path` must resolve or the
+coordinator refuses to start; remove the key on hosts without that wallet. Encrypt its key as in §1.1 + 1.2 into
 `seller_treasury_wallet_path` under a KEK that differs from the provider KEK
 (`LoadCredential=seller-treasury-wallet-kek` or
 `MACPROVIDER_SELLER_TREASURY_WALLET_KEK`). Set `seller_worker.initial_nonce`
@@ -480,7 +486,18 @@ a `tx_nonce` at or above the treasury's chain nonce, and make sure every
 coordinator colour already runs the build whose seller-ledger routes refuse
 sponsored submits. Never send treasury
 transactions outside the worker or run it on a copy of the production
-database.
+database. The worker refuses to start, paging `payout_seller_nonce_mismatch`,
+while any `self_submit` row holds a treasury nonce at or above the one it
+would sign next.
+
+Rollout: deploy this build to every colour with the worker off, then turn it
+on. Older builds ignore the lease and reject `seller_worker.enabled` without
+`payout.enabled`, so do not roll a colour back while the worker is on. Every
+colour on this build may run with the worker enabled: each tick renews a
+per-treasury lease in `seller_worker_leases`, and only the holder persists
+or broadcasts (the submit write re-checks it). A clean shutdown releases the
+lease; a crashed holder is taken over after `3 x poll_interval` (at least 3
+minutes).
 
 - `payout_seller_stuck`: unconfirmed past `stuck_threshold`. If dropped, send
   a 0-value self-transfer at the same nonce, then
@@ -491,7 +508,9 @@ database.
 - `payout_seller_confirm_blocked` (landed, finalization refused):
   `OperatorReconcileSettledSelfDealingPaid` after review.
 - `payout_seller_nonce_mismatch`: key used outside the worker, stale
-  database, or another (`self_submit`) row already holds the next treasury
-  nonce. Stop the worker and reconcile the ledger before re-enabling.
+  database, a mined transaction reorged out, or another (`self_submit`) row
+  already holds the next treasury nonce. Stop the worker and reconcile the
+  ledger before re-enabling.
 - `payout_seller_underfunded`: top up USDC or ETH.
-- `payout_seller_backlog`: resolve parked rows.
+- `payout_seller_backlog`: more than 1000 submitted rows; resolve parked
+  rows. Parked (mined but unfinalizable) rows no longer hold new payouts.

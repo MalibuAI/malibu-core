@@ -29,6 +29,7 @@ func TestNewSellerTransferVerifierFailClosedSPKIAndHTTPS(t *testing.T) {
 	}{
 		{func(c *config.Config) { c.Payout.Security.RPCURLSecondary = "http://rpc2.example.invalid" }, "invalid_rpc_url_or_pin"},
 		{func(c *config.Config) { c.Payout.Enabled = false }, "disabled_by_config"},
+		{func(c *config.Config) { c.Payout.SellerWorker.MinConfirmations = 1 }, "verifier_init_error"},
 		{func(c *config.Config) { c.Payout.Tuning.RPCURLSecondaryPinSPKI = "" }, "invalid_rpc_url_or_pin"},
 		{func(c *config.Config) {
 			c.Payout.Security.RPCURLSecondary, c.Payout.Tuning.RPCURLSecondaryPinSPKI = "", ""
@@ -43,6 +44,9 @@ func TestNewSellerTransferVerifierFailClosedSPKIAndHTTPS(t *testing.T) {
 	}
 	if v, ls, r := newSellerTransferVerifier(mk(nil)); v == nil || len(ls) != 2 || r != "" {
 		t.Fatal(v, ls, r)
+	}
+	if v, _, r := newSellerTransferVerifier(mk(func(c *config.Config) { c.Payout.Enabled, c.Payout.SellerWorker.Enabled = false, true })); v == nil || r != "" {
+		t.Fatalf("seller worker alone must build the verifier: %s", r)
 	}
 }
 

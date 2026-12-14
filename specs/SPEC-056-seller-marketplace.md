@@ -231,21 +231,24 @@ Before enabling the marketplace in an environment, the operator MUST confirm:
    `MALIBU_SELLER_VAULT_KEK_PREVIOUS` and keep the fingerprint key unchanged.
 3. **Seller treasury.** `payout.security.seller_treasury_address` is a dedicated
    Base wallet, EIP-55 valid, not on the deny-list, and different from
-   `payout.security.hot_wallet_address`. With `payout.enabled` true, the
-   Coordinator logs `seller verifier disabled (503 fail-closed)` at startup if
-   not; with it false, withdraw returns `503` and nothing is logged.
-4. **Verifier RPCs.** `payout.enabled` is true, and
-   `payout.security.rpc_url_primary` and `payout.security.rpc_url_secondary`
-   are distinct HTTPS endpoints, each with an SPKI pin
-   (`payout.tuning.rpc_url_*_pin_spki`). **Side effect:** `payout.enabled` also
-   turns on the SPEC-016 provider payout pipeline and its own config
-   requirements (provider hot wallet and related settings). Do not flip it for
-   the seller marketplace alone without that pipeline being ready.
+   `payout.security.hot_wallet_address`. With `payout.enabled` or
+   `payout.seller_worker.enabled` true, the Coordinator logs
+   `seller verifier disabled (503 fail-closed)` at startup if not; with both
+   false, withdraw returns `503` and nothing is logged.
+4. **Verifier RPCs.** `payout.seller_worker.enabled` is true (it does not need
+   `payout.enabled`, which would also turn on the SPEC-016 provider payout
+   pipeline), and `payout.security.rpc_url_primary` and
+   `payout.security.rpc_url_secondary` are HTTPS endpoints on distinct hosts,
+   each with an SPKI pin (`payout.tuning.rpc_url_*_pin_spki`); config
+   validation refuses to start otherwise. Transfers are verified at
+   `payout.seller_worker.min_confirmations` Base blocks (default 3).
 5. **Isolated egress.** Seller-key traffic leaves through a dedicated egress
    proxy or IP, separate from the egress used for Malibu's own upstream
    accounts, so a seller key that gets flagged cannot affect Malibu's accounts.
-6. **Payout broadcaster (not yet implemented).** Until a broadcaster signs from
-   the seller treasury, queued payouts wait for an operator.
+6. **Payout broadcaster.** The in-process seller treasury worker signs queued
+   `sponsored` payouts. Of several Coordinator processes sharing a database,
+   only the holder of the treasury's database lease persists or broadcasts a
+   nonce.
 
 **Runbook (store-only actions, SPEC-005 Appendix H):**
 

@@ -186,6 +186,8 @@ type imageRequestError struct {
 	typ    string
 	code   string
 	msg    string
+	// written means the response was already written.
+	written bool
 }
 
 func (e *imageRequestError) write(w http.ResponseWriter) {

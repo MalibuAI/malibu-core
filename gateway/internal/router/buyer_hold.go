@@ -56,6 +56,11 @@ func (s *Server) buyerHeld(r *http.Request) bool {
 	if strings.HasPrefix(path, "/admin/") || path == "/v1/status" || path == "/healthz" || path == "/metrics" || path == notifications.UnsubscribePath {
 		return false
 	}
+	// The upstream fetching a start frame finishes a job that was already
+	// admitted; a hold drains work, it does not fail it.
+	if isInputRefPath(path) {
+		return false
+	}
 	s.buyerHold.mu.RLock()
 	active, admit, hasAdmit := s.buyerHold.active, s.buyerHold.admit, s.buyerHold.hasAdmit
 	s.buyerHold.mu.RUnlock()

@@ -51,12 +51,17 @@ func (u *videoUpstream) handler(t *testing.T) http.HandlerFunc {
 		rest := strings.TrimPrefix(r.URL.Path, "/v1/videos")
 		switch {
 		case r.Method == http.MethodPost && rest == "":
-			if err := r.ParseMultipartForm(1 << 20); err != nil {
-				t.Errorf("upstream create not multipart: %v", err)
-			}
 			fields := map[string]string{}
-			for k, v := range r.MultipartForm.Value {
-				fields[k] = v[0]
+			if strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
+				raw, _ := io.ReadAll(r.Body)
+				fields["_json"] = string(raw)
+			} else {
+				if err := r.ParseMultipartForm(1 << 20); err != nil {
+					t.Errorf("upstream create not multipart: %v", err)
+				}
+				for k, v := range r.MultipartForm.Value {
+					fields[k] = v[0]
+				}
 			}
 			u.creates = append(u.creates, fields)
 			if u.onCreate != nil {

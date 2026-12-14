@@ -107,11 +107,21 @@ func (s *Server) allowanceActive(ctx context.Context, account, day string) bool 
 // cached in memory only after the shared table holds it, so a failed write is
 // retried on the next answer instead of living in one process only.
 func (s *Server) noteAllowanceDay(account, day string, active bool) {
+	s.noteAllowanceDayCtx(context.Background(), account, day, active)
+}
+
+func (s *Server) notePrepaidMarker(ctx context.Context, accountID string, active bool) {
+	bctx, cancel := withFundingStoreTimeout(ctx)
+	defer cancel()
+	s.noteAllowanceDayCtx(bctx, accountID, prepaidMarker, active)
+}
+
+func (s *Server) noteAllowanceDayCtx(ctx context.Context, account, day string, active bool) {
 	if active && s.allowance.has(account, day) {
 		return
 	}
 	if store, ok := s.store.(allowanceStore); ok {
-		if err := store.NoteAllowanceDay(context.Background(), account, day, active, s.now()); err != nil {
+		if err := store.NoteAllowanceDay(ctx, account, day, active, s.now()); err != nil {
 			slog.Warn("allowance day record failed", "account_id", account, "error", err)
 			if active {
 				return

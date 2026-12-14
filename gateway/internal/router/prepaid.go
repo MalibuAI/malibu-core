@@ -1,6 +1,7 @@
 package router
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -135,6 +136,9 @@ func (s *Server) handleBalance(w http.ResponseWriter, r *http.Request) {
 		// Before the answer, which the buyer or this gateway may lose.
 		s.notePrepaid(r.Context(), validation.AccountID)
 	}
+	startSeq := s.beginObs(validation.AccountID)
+	acct := validation.AccountID
+	defer s.endObs(acct)
 	resp, err := s.client.Do(upReq)
 	if err != nil {
 		unreachable()
@@ -146,25 +150,40 @@ func (s *Server) handleBalance(w http.ResponseWriter, r *http.Request) {
 		unreachable()
 		return
 	}
-	if resp.StatusCode == http.StatusOK && (route == "balance" || route == "topup") {
-		_ = s.syncWalletFreeTierFromBalance(r.Context(), validation.AccountID, requestID(r), payload, false)
-	}
-	if resp.StatusCode == http.StatusOK && hasSpendablePrepaidBalance(payload) {
-		s.noteAccountFunding(validation.AccountID, true)
-	} else if route == "balance" && resp.StatusCode == http.StatusOK {
-		s.noteAccountFunding(validation.AccountID, false)
-	}
 	if (route == "deposit-intent" || route == "deposit-tx") && resp.StatusCode/100 == 2 {
-		s.notePrepaid(r.Context(), validation.AccountID)
-		if route == "deposit-tx" && resp.StatusCode == http.StatusOK && !isPrepaidAccount(validation.AccountID) && hasCreditedDepositStatus(payload) && s.isPrepaidOnlyAccountBestEffort(validation.AccountID) {
-			s.probePrepaidBalance(r.Context(), validation.AccountID, true, true)
+		if route == "deposit-tx" && resp.StatusCode == http.StatusOK && hasCreditedDepositStatus(payload) {
+			writeSeq := s.nextObsSeq()
+			mu := s.fundingStateLock(acct)
+			mu.Lock()
+			if !s.wasDisputeRevokeSuperseded(acct, startSeq) {
+				s.notePrepaidLocked(r.Context(), acct, writeSeq)
+				if hasSpendablePrepaidBalance(payload) {
+					s.noteConfirmedFundingSeq(acct, writeSeq)
+					s.noteAccountFundingLocked(acct, true)
+					if minMicros, ok := s.walletMinDepositMicros(); ok && depositTxQualifiesPaid(payload, minMicros) {
+						s.notePaidDepositSeq(acct, writeSeq)
+					}
+				}
+			}
+			mu.Unlock()
+			if !isPrepaidAccount(acct) && s.isPrepaidOnlyAccountBestEffort(acct) {
+				_ = s.probePrepaidBalance(r.Context(), acct, true, true)
+			}
+		} else {
+			mu := s.fundingStateLock(acct)
+			mu.Lock()
+			if !s.wasWalletRevokeSuperseded(acct, startSeq) {
+				s.notePrepaidLocked(r.Context(), acct, startSeq)
+			}
+			mu.Unlock()
 		}
-	} else if route == "deposit-tx" && resp.StatusCode == http.StatusConflict && !isPrepaidAccount(validation.AccountID) && isAlreadyCreditedConflict(payload) && s.isPrepaidOnlyAccountBestEffort(validation.AccountID) {
-		s.probePrepaidBalance(r.Context(), validation.AccountID, true, true)
-	} else if hasPositivePrepaidBalance(payload) {
-		s.notePrepaid(r.Context(), validation.AccountID)
-	} else if route == "balance" && resp.StatusCode == http.StatusOK {
-		s.recordPrepaidZeroProbe(validation.AccountID, s.now().UTC())
+	} else if route == "deposit-tx" && resp.StatusCode == http.StatusConflict && !isPrepaidAccount(acct) && isAlreadyCreditedConflict(payload) && s.isPrepaidOnlyAccountBestEffort(acct) {
+		_ = s.probePrepaidBalance(r.Context(), acct, true, true)
+	} else if route == "topup" && resp.StatusCode == http.StatusOK {
+		s.applyBalanceOutcomeWithWalletSync(r.Context(), acct, requestID(r), payload, s.nextObsSeq(), startSeq, true, false, false)
+	} else if resp.StatusCode == http.StatusOK {
+		syncWallet := route == "balance"
+		s.applyBalanceOutcomeWithWalletSync(r.Context(), acct, requestID(r), payload, startSeq, 0, syncWallet, syncWallet, false)
 	}
 	for _, name := range []string{"PAYMENT-REQUIRED", "PAYMENT-RESPONSE"} {
 		if v := resp.Header.Get(name); v != "" {
@@ -193,36 +212,88 @@ func isAlreadyCreditedConflict(payload []byte) bool {
 	return json.Unmarshal(payload, &res) == nil && res.Error.Code == "tx_already_credited"
 }
 
-func hasPositivePrepaidBalance(payload []byte) bool {
-	var balance struct {
-		Paid          string `json:"paid"`
-		Available     string `json:"available"`
-		CreditBalance string `json:"credit_balance"`
-		Status        string `json:"status"`
+func rawDecimal(b json.RawMessage) (string, bool) {
+	if b = bytes.TrimSpace(b); len(b) == 0 || bytes.Equal(b, []byte("null")) {
+		return "", true
 	}
-	if json.Unmarshal(payload, &balance) != nil {
-		return false
+	s := string(b)
+	if b[0] == '"' {
+		if json.Unmarshal(b, &s) != nil {
+			return "", false
+		}
+		if s = strings.TrimSpace(s); s == "" {
+			return "", true
+		}
 	}
-	return strings.Trim(balance.Paid, "0.") != "" ||
-		strings.Trim(balance.Available, "0.") != "" ||
-		strings.Trim(balance.CreditBalance, "0.") != "" ||
-		balance.Status == "credited"
+	f, err := strconv.ParseFloat(s, 64)
+	return s, err == nil && !math.IsInf(f, 0) && !math.IsNaN(f)
 }
 
-// hasSpendablePrepaidBalance reports a coordinator answer showing credit the
-// account can still spend now (available or promo credit, or a deposit just
-// credited). Cumulative paid credits alone do not count.
+func rawBool(b json.RawMessage) (bool, bool) {
+	if b = bytes.TrimSpace(b); len(b) == 0 || bytes.Equal(b, []byte("null")) || bytes.Equal(b, []byte("false")) || bytes.Equal(b, []byte("0")) {
+		return false, true
+	}
+	if bytes.Equal(b, []byte("true")) || bytes.Equal(b, []byte("1")) {
+		return true, true
+	}
+	var s string
+	if b[0] != '"' || json.Unmarshal(b, &s) != nil {
+		return false, false
+	}
+	switch strings.TrimSpace(strings.ToLower(s)) {
+	case "true", "1":
+		return true, true
+	case "false", "0", "":
+		return false, true
+	}
+	return false, false
+}
+
+func parsePrepaidBalance(payload []byte) (spendable, positive, ok bool) {
+	var r struct {
+		Available          json.RawMessage `json:"available"`
+		CreditBalance      json.RawMessage `json:"credit_balance"`
+		Held               json.RawMessage `json:"held"`
+		CreditHeld         json.RawMessage `json:"credit_held"`
+		Status             string          `json:"status"`
+		StripeFrozen       json.RawMessage `json:"stripe_dispute_frozen"`
+		StripeClawbackOwed json.RawMessage `json:"stripe_clawback_owed_usd"`
+	}
+	if json.Unmarshal(payload, &r) != nil {
+		return false, false, false
+	}
+	fr, okF := rawBool(r.StripeFrozen)
+	if !okF {
+		return false, false, false
+	}
+	vals := [5]json.RawMessage{r.StripeClawbackOwed, r.Available, r.CreditBalance, r.Held, r.CreditHeld}
+	var dec [5]string
+	for i, raw := range vals {
+		var okDec bool
+		if dec[i], okDec = rawDecimal(raw); !okDec {
+			return false, false, false
+		}
+	}
+	if fr || positiveDecimal(dec[0]) {
+		return false, false, true
+	}
+	if dec[1] != "" {
+		spendable = positiveDecimal(dec[1])
+	} else {
+		spendable = positiveDecimal(dec[2]) || r.Status == "credited"
+	}
+	positive = spendable || positiveDecimal(dec[3]) || positiveDecimal(dec[4])
+	return spendable, positive, true
+}
+
+func hasPositivePrepaidBalance(payload []byte) bool {
+	_, p, ok := parsePrepaidBalance(payload)
+	return ok && p
+}
+
 func hasSpendablePrepaidBalance(payload []byte) bool {
-	var balance struct {
-		Available     string `json:"available"`
-		CreditBalance string `json:"credit_balance"`
-		Status        string `json:"status"`
-	}
-	if json.Unmarshal(payload, &balance) != nil {
-		return false
-	}
-	return positiveDecimal(balance.Available) || positiveDecimal(balance.CreditBalance) ||
-		balance.Status == "credited"
+	s, _, ok := parsePrepaidBalance(payload)
+	return ok && s
 }
 
 // positiveDecimal reports a finite decimal string above zero; empty,
@@ -296,21 +367,157 @@ func (s *Server) maybeSyncPrepaidWalletFreeTier(ctx context.Context, accountID s
 	s.probePrepaidBalance(ctx, accountID, true, false)
 }
 
-// notePrepaid lets the account's requests reach the coordinator once its free
-// quota is spent; the coordinator still decides whether the balance covers
-// them.
+func (s *Server) beginObs(accountID string) uint64 {
+	s.prepaidZeroProbeMu.Lock()
+	defer s.prepaidZeroProbeMu.Unlock()
+	s.prepaidNoteSeq++
+	if accountID != "" {
+		if s.prepaidObs == nil {
+			s.prepaidObs = make(map[string]*prepaidObservation)
+		}
+		obs := s.prepaidObs[accountID]
+		if obs == nil {
+			obs = &prepaidObservation{}
+			s.prepaidObs[accountID] = obs
+		}
+		obs.count++
+	}
+	return s.prepaidNoteSeq
+}
+
+func (s *Server) endObs(accountID string) {
+	if accountID == "" {
+		return
+	}
+	s.prepaidZeroProbeMu.Lock()
+	if obs := s.prepaidObs[accountID]; obs != nil {
+		if obs.count--; obs.count <= 0 {
+			delete(s.prepaidObs, accountID)
+		}
+	}
+	s.prepaidZeroProbeMu.Unlock()
+}
+
+func (s *Server) isPrepaidProbeSupersededLocked(accountID string, startSeq uint64) bool {
+	obs := s.prepaidObs[accountID]
+	return obs != nil && obs.lastNotedSeq > startSeq
+}
+
+func (s *Server) nextObsSeqLocked() uint64 {
+	s.prepaidNoteSeq++
+	return s.prepaidNoteSeq
+}
+
+func (s *Server) nextObsSeq() uint64 {
+	s.prepaidZeroProbeMu.Lock()
+	seq := s.nextObsSeqLocked()
+	s.prepaidZeroProbeMu.Unlock()
+	return seq
+}
+
+func (s *Server) obsSuperseded(accountID string, startSeq uint64, fn func(*prepaidObservation) bool) bool {
+	if startSeq == 0 {
+		return false
+	}
+	s.prepaidZeroProbeMu.Lock()
+	defer s.prepaidZeroProbeMu.Unlock()
+	obs := s.prepaidObs[accountID]
+	return obs != nil && fn(obs)
+}
+
+func (s *Server) wasWalletRevokeSuperseded(accountID string, startSeq uint64) bool {
+	return s.obsSuperseded(accountID, startSeq, func(o *prepaidObservation) bool { return o.lastRevokedSeq > startSeq })
+}
+
+func (s *Server) wasDisputeRevokeSuperseded(accountID string, startSeq uint64) bool {
+	return s.obsSuperseded(accountID, startSeq, func(o *prepaidObservation) bool { return o.lastDisputeRevokedSeq > startSeq })
+}
+
+func (s *Server) noteWalletRevoke(accountID string, obsSeq uint64, dispute bool) uint64 {
+	s.prepaidZeroProbeMu.Lock()
+	seq := obsSeq
+	if seq == 0 {
+		seq = s.nextObsSeqLocked()
+	}
+	if obs := s.prepaidObs[accountID]; obs != nil {
+		obs.lastRevokedSeq = max(obs.lastRevokedSeq, seq)
+		if dispute {
+			obs.lastDisputeRevokedSeq = max(obs.lastDisputeRevokedSeq, seq)
+		}
+	}
+	s.prepaidZeroProbeMu.Unlock()
+	return seq
+}
+
+func (s *Server) noteConfirmedFundingSeq(accountID string, obsSeq uint64) {
+	if accountID == "" {
+		return
+	}
+	s.prepaidZeroProbeMu.Lock()
+	if obsSeq == 0 {
+		obsSeq = s.nextObsSeqLocked()
+	}
+	if obs := s.prepaidObs[accountID]; obs != nil {
+		obs.lastConfirmedSeq = max(obs.lastConfirmedSeq, obsSeq)
+	}
+	s.prepaidZeroProbeMu.Unlock()
+}
+
+func (s *Server) wasConfirmedFundingSuperseded(accountID string, startSeq uint64) bool {
+	return s.obsSuperseded(accountID, startSeq, func(o *prepaidObservation) bool {
+		return o.lastConfirmedSeq > startSeq && o.lastConfirmedSeq > o.lastRevokedSeq
+	})
+}
+
+func (s *Server) notePaidDepositSeq(accountID string, obsSeq uint64) {
+	if accountID == "" || obsSeq == 0 {
+		return
+	}
+	s.prepaidZeroProbeMu.Lock()
+	if obs := s.prepaidObs[accountID]; obs != nil {
+		obs.lastPaidDepositSeq = max(obs.lastPaidDepositSeq, obsSeq)
+	}
+	s.prepaidZeroProbeMu.Unlock()
+}
+
+func (s *Server) wasPaidDepositSuperseded(accountID string, startSeq uint64) bool {
+	return s.obsSuperseded(accountID, startSeq, func(o *prepaidObservation) bool {
+		return o.lastPaidDepositSeq > startSeq && o.lastPaidDepositSeq > o.lastRevokedSeq
+	})
+}
+
+func (s *Server) prepaidZeroCooldownActive(accountID string, now time.Time) (bool, uint64) {
+	s.prepaidZeroProbeMu.Lock()
+	defer s.prepaidZeroProbeMu.Unlock()
+	ts, ok := s.prepaidZeroProbe[accountID]
+	return ok && now.Sub(ts) < prepaidZeroProbeCooldown, s.prepaidNoteSeq
+}
+
 func (s *Server) notePrepaid(ctx context.Context, accountID string) {
+	if s == nil || accountID == "" {
+		return
+	}
+	mu := s.fundingStateLock(accountID)
+	mu.Lock()
+	defer mu.Unlock()
+	s.notePrepaidLocked(ctx, accountID, 0)
+}
+
+func (s *Server) notePrepaidLocked(ctx context.Context, accountID string, obsSeq uint64) {
 	s.prepaidZeroProbeMu.Lock()
 	delete(s.prepaidZeroProbe, accountID)
-	if s.prepaidZeroProbeEpoch == nil {
-		s.prepaidZeroProbeEpoch = make(map[string]uint64)
-	} else if len(s.prepaidZeroProbeEpoch) >= 4096 {
-		clear(s.prepaidZeroProbeEpoch)
+	delete(s.prepaidErrProbe, accountID)
+	if obsSeq == 0 {
+		obsSeq = s.nextObsSeqLocked()
 	}
-	s.prepaidZeroProbeEpoch[accountID]++
+	if obs := s.prepaidObs[accountID]; obs != nil && obs.lastNotedSeq < obsSeq {
+		obs.lastNotedSeq = obsSeq
+	}
 	s.prepaidZeroProbeMu.Unlock()
-	if !s.allowanceActive(ctx, accountID, prepaidMarker) {
-		s.noteAllowanceDay(accountID, prepaidMarker, true)
+	bctx, cancel := withFundingStoreTimeout(ctx)
+	defer cancel()
+	if !s.allowanceActive(bctx, accountID, prepaidMarker) {
+		s.noteAllowanceDayCtx(bctx, accountID, prepaidMarker, true)
 	}
 }
 
@@ -346,14 +553,95 @@ func (s *Server) fetchInternalPrepaidBalance(ctx context.Context, accountID stri
 	return payload, nil
 }
 
-// recheckWalletFreeTierFromBalance re-reads coordinator balance and syncs
-// Option B free-tier eligibility (returning errors so Stripe webhooks retry).
 func (s *Server) recheckWalletFreeTierFromBalance(ctx context.Context, accountID, reqID string) error {
+	if accountID == "" || strings.HasPrefix(accountID, "demo:") || s.isWholesaleAccount(accountID) {
+		return nil
+	}
+	startSeq := s.beginObs(accountID)
+	defer s.endObs(accountID)
 	payload, err := s.fetchInternalPrepaidBalance(ctx, accountID)
 	if err != nil {
 		return err
 	}
-	return s.syncWalletFreeTierFromBalance(ctx, accountID, reqID, payload, true)
+	mu := s.fundingStateLock(accountID)
+	mu.Lock()
+	defer mu.Unlock()
+	var revSeq uint64
+	if !isPrepaidAccount(accountID) && !isInstantSignupAccount(accountID) {
+		if err := s.syncWalletFreeLocked(ctx, accountID, reqID, payload, true, startSeq, &revSeq); err != nil {
+			return err
+		}
+	} else if hasStripeDisputeOrClawback(payload) {
+		revSeq = s.clearDisputeFundingLocked(ctx, accountID)
+	}
+	if sp, _, ok := parsePrepaidBalance(payload); ok && !sp && revSeq == 0 && !s.wasConfirmedFundingSuperseded(accountID, startSeq) {
+		revSeq = s.noteWalletRevoke(accountID, startSeq, false)
+	}
+	s.applyPrepaidOutcomeLocked(ctx, accountID, payload, startSeq, max(startSeq, revSeq), true, true)
+	return nil
+}
+
+func (s *Server) applyBalanceOutcomeWithWalletSync(ctx context.Context, accountID, reqID string, payload []byte, startSeq, disputeFloor uint64, syncWallet, clearOnZero, clearPrepaid bool) bool {
+	if s == nil || accountID == "" {
+		return false
+	}
+	mu := s.fundingStateLock(accountID)
+	mu.Lock()
+	defer mu.Unlock()
+	if disputeFloor > 0 && s.wasDisputeRevokeSuperseded(accountID, disputeFloor) {
+		return false
+	}
+	if syncWallet && !strings.HasPrefix(accountID, "demo:") && !isPrepaidAccount(accountID) && !isInstantSignupAccount(accountID) && !s.isWholesaleAccount(accountID) {
+		_ = s.syncWalletFreeLocked(ctx, accountID, reqID, payload, false, startSeq, nil)
+	} else if syncWallet && (isPrepaidAccount(accountID) || isInstantSignupAccount(accountID)) && hasStripeDisputeOrClawback(payload) {
+		s.clearDisputeFundingLocked(ctx, accountID)
+	}
+	return s.applyPrepaidOutcomeLocked(ctx, accountID, payload, startSeq, startSeq, clearOnZero, clearPrepaid)
+}
+
+func (s *Server) applyPrepaidOutcomeLocked(ctx context.Context, accountID string, payload []byte, startSeq, revFloor uint64, clearOnZero, clearPrepaid bool) bool {
+	spendable, positive, ok := parsePrepaidBalance(payload)
+	if !ok {
+		return false
+	}
+	if spendable {
+		if s.wasWalletRevokeSuperseded(accountID, revFloor) {
+			return false
+		}
+		s.noteConfirmedFundingSeq(accountID, startSeq)
+		s.notePrepaidLocked(ctx, accountID, startSeq)
+		s.noteAccountFundingLocked(accountID, true)
+		return true
+	}
+	if positive {
+		if s.wasWalletRevokeSuperseded(accountID, revFloor) {
+			return false
+		}
+		s.prepaidZeroProbeMu.Lock()
+		sup := s.isPrepaidProbeSupersededLocked(accountID, startSeq)
+		s.prepaidZeroProbeMu.Unlock()
+		if !sup {
+			s.notePrepaidLocked(ctx, accountID, startSeq)
+		}
+		if !s.wasConfirmedFundingSuperseded(accountID, startSeq) {
+			s.noteAccountFundingLocked(accountID, false)
+		}
+		return true
+	}
+	if !clearOnZero {
+		return false
+	}
+	if s.wasConfirmedFundingSuperseded(accountID, startSeq) {
+		return true
+	}
+	s.noteAccountFundingLocked(accountID, false)
+	if !s.recordPrepaidZeroProbeIfUnchanged(accountID, s.now().UTC(), startSeq) {
+		return false
+	}
+	if clearPrepaid && !s.isPrepaidOnlyAccountBestEffort(accountID) {
+		s.notePrepaidMarker(ctx, accountID, false)
+	}
+	return false
 }
 
 // probePrepaidBalanceAndNote checks coordinator /internal/prepaid/balance when
@@ -365,105 +653,146 @@ func (s *Server) probePrepaidBalanceAndNote(ctx context.Context, accountID strin
 }
 
 func (s *Server) probePrepaidBalance(ctx context.Context, accountID string, ignoreZeroCooldown, forceFresh bool) bool {
-	if s.client == nil || accountID == "" || strings.TrimSpace(s.coordinatorBuyerURL()) == "" || strings.TrimSpace(s.cfg.Coordinator.UpstreamCoordinatorBearer()) == "" {
-		return false
+	funded, _, _ := s.probePrepaidBalanceStatusOpts(ctx, accountID, ignoreZeroCooldown, forceFresh)
+	return funded
+}
+
+// probePrepaidBalanceStatus returns (funded, confirmedZero, semSaturated).
+func (s *Server) probePrepaidBalanceStatus(ctx context.Context, accountID string) (funded, confirmedZero, semSaturated bool) {
+	return s.probePrepaidBalanceStatusOpts(ctx, accountID, false, false)
+}
+
+func (s *Server) canProbePrepaid(accountID string) bool {
+	return s != nil && s.client != nil && accountID != "" && strings.TrimSpace(s.coordinatorBuyerURL()) != "" && strings.TrimSpace(s.cfg.Coordinator.UpstreamCoordinatorBearer()) != ""
+}
+
+func (s *Server) probePrepaidBalanceStatusOpts(ctx context.Context, accountID string, ignoreZeroCooldown, forceFresh bool) (funded, confirmedZero, semSaturated bool) {
+	if !s.canProbePrepaid(accountID) || ctx.Err() != nil {
+		return false, false, false
 	}
-	now := s.now().UTC()
-	var call *prepaidProbeCall
-	var startEpoch uint64
+	var fl *syncProbeFlight
 	for {
+		now := s.now().UTC()
 		s.prepaidZeroProbeMu.Lock()
 		if !ignoreZeroCooldown && !forceFresh {
 			if lastZero, ok := s.prepaidZeroProbe[accountID]; ok && now.Sub(lastZero) < prepaidZeroProbeCooldown {
 				s.prepaidZeroProbeMu.Unlock()
-				return false
+				return false, true, false
+			}
+			if lastErr, ok := s.prepaidErrProbe[accountID]; ok && now.Sub(lastErr) < prepaidZeroProbeCooldown {
+				s.prepaidZeroProbeMu.Unlock()
+				return false, false, false
 			}
 		}
-		if inflight := s.prepaidProbeInFlight[accountID]; inflight != nil {
+		if existing, ok := s.syncProbeFlights[accountID]; ok {
+			existing.joinedWaiters++
 			s.prepaidZeroProbeMu.Unlock()
 			select {
-			case <-inflight.done:
+			case <-existing.done:
 			case <-ctx.Done():
-				return false
+				return false, false, false
 			}
 			if !forceFresh {
-				return inflight.ok
+				return existing.funded, existing.confirmedZero, existing.semSaturated
 			}
 			continue
 		}
-		if s.prepaidProbeInFlight == nil {
-			s.prepaidProbeInFlight = make(map[string]*prepaidProbeCall)
+		if s.syncProbeFlights == nil {
+			s.syncProbeFlights = make(map[string]*syncProbeFlight)
 		}
-		call = &prepaidProbeCall{done: make(chan struct{})}
-		startEpoch = s.prepaidZeroProbeEpoch[accountID]
-		s.prepaidProbeInFlight[accountID] = call
+		fl = &syncProbeFlight{done: make(chan struct{})}
+		s.syncProbeFlights[accountID] = fl
 		s.prepaidZeroProbeMu.Unlock()
 		break
 	}
 	defer func() {
 		s.prepaidZeroProbeMu.Lock()
-		if s.prepaidProbeInFlight[accountID] == call {
-			delete(s.prepaidProbeInFlight, accountID)
+		if s.syncProbeFlights[accountID] == fl {
+			delete(s.syncProbeFlights, accountID)
 		}
 		s.prepaidZeroProbeMu.Unlock()
-		close(call.done)
+		close(fl.done)
 	}()
 
-	// Detach the coalesced upstream balance read from individual caller cancellation
-	// so one aborted client cannot fail sibling waiters or trigger account-wide backoff.
+	if s.syncFundingProbeSem != nil {
+		waitTimer := time.NewTimer(150 * time.Millisecond)
+		defer waitTimer.Stop()
+		select {
+		case s.syncFundingProbeSem <- struct{}{}:
+			defer func() { <-s.syncFundingProbeSem }()
+		case <-waitTimer.C:
+			fl.semSaturated = true
+			return false, false, true
+		}
+	}
 	probeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	payload, err := s.fetchInternalPrepaidBalance(probeCtx, accountID)
+	funded, confirmedZero = s.probePrepaidHTTP(probeCtx, accountID, ignoreZeroCooldown || forceFresh)
+	fl.funded, fl.confirmedZero = funded, confirmedZero
+	return funded, confirmedZero, false
+}
+
+func (s *Server) probePrepaidHTTP(ctx context.Context, accountID string, ignoreZeroCooldown bool) (funded, confirmedZero bool) {
+	if !s.canProbePrepaid(accountID) {
+		return false, false
+	}
+	if !ignoreZeroCooldown {
+		if active, _ := s.prepaidZeroCooldownActive(accountID, s.now().UTC()); active {
+			return false, true
+		}
+	}
+	startSeq := s.beginObs(accountID)
+	defer s.endObs(accountID)
+	payload, err := s.fetchInternalPrepaidBalance(ctx, accountID)
 	if err != nil {
-		// Record a short backoff on upstream errors too so transient coordinator outages
-		// do not storm /internal/prepaid/balance on every inference request.
-		s.recordPrepaidZeroProbeIfEpoch(accountID, now, startEpoch)
-		return false
+		// Short error backoff avoids /internal/prepaid/balance storms on outage; confirmedZero stays false.
+		s.recordPrepaidErrProbeIfUnchanged(accountID, s.now().UTC(), startSeq)
+		return false, false
 	}
-	_ = s.syncWalletFreeTierFromBalance(probeCtx, accountID, "", payload, false)
-	positive := hasPositivePrepaidBalance(payload)
-	if positive {
-		s.noteAccountFunding(accountID, hasSpendablePrepaidBalance(payload))
-		s.notePrepaid(probeCtx, accountID)
-		call.ok = true
-		return true
+	if s.applyBalanceOutcomeWithWalletSync(ctx, accountID, "", payload, startSeq, 0, true, true, true) {
+		return true, false
 	}
-	s.prepaidZeroProbeMu.Lock()
-	epochUnchanged := s.prepaidZeroProbeEpoch[accountID] == startEpoch
-	s.prepaidZeroProbeMu.Unlock()
-	if epochUnchanged {
-		s.noteAccountFunding(accountID, hasSpendablePrepaidBalance(payload))
-		s.recordPrepaidZeroProbeIfEpoch(accountID, now, startEpoch)
+	cz, _ := s.prepaidZeroCooldownActive(accountID, s.now().UTC())
+	return false, cz
+}
+
+func recordCooldownLocked(m *map[string]time.Time, accountID string, now time.Time) {
+	if *m == nil {
+		*m = make(map[string]time.Time)
+	} else {
+		pruneCooldownMap(*m, now, prepaidZeroProbeCooldown, 4096)
 	}
-	return false
+	(*m)[accountID] = now
 }
 
 func (s *Server) recordPrepaidZeroProbe(accountID string, now time.Time) {
-	if accountID == "" {
-		return
+	if accountID != "" {
+		s.prepaidZeroProbeMu.Lock()
+		recordCooldownLocked(&s.prepaidZeroProbe, accountID, now)
+		s.prepaidZeroProbeMu.Unlock()
 	}
-	s.prepaidZeroProbeMu.Lock()
-	if s.prepaidZeroProbe == nil {
-		s.prepaidZeroProbe = make(map[string]time.Time)
-	} else {
-		pruneCooldownMap(s.prepaidZeroProbe, now, prepaidZeroProbeCooldown, 4096)
-	}
-	s.prepaidZeroProbe[accountID] = now
-	s.prepaidZeroProbeMu.Unlock()
 }
 
-func (s *Server) recordPrepaidZeroProbeIfEpoch(accountID string, now time.Time, expectedEpoch uint64) {
+func (s *Server) recordPrepaidZeroProbeIfUnchanged(accountID string, now time.Time, startSeq uint64) bool {
+	if accountID == "" {
+		return false
+	}
+	s.prepaidZeroProbeMu.Lock()
+	defer s.prepaidZeroProbeMu.Unlock()
+	if s.isPrepaidProbeSupersededLocked(accountID, startSeq) {
+		return false
+	}
+	recordCooldownLocked(&s.prepaidZeroProbe, accountID, now)
+	return true
+}
+
+func (s *Server) recordPrepaidErrProbeIfUnchanged(accountID string, now time.Time, startSeq uint64) {
 	if accountID == "" {
 		return
 	}
 	s.prepaidZeroProbeMu.Lock()
-	if s.prepaidZeroProbeEpoch[accountID] == expectedEpoch {
-		if s.prepaidZeroProbe == nil {
-			s.prepaidZeroProbe = make(map[string]time.Time)
-		} else {
-			pruneCooldownMap(s.prepaidZeroProbe, now, prepaidZeroProbeCooldown, 4096)
-		}
-		s.prepaidZeroProbe[accountID] = now
+	if !s.isPrepaidProbeSupersededLocked(accountID, startSeq) {
+		recordCooldownLocked(&s.prepaidErrProbe, accountID, now)
 	}
 	s.prepaidZeroProbeMu.Unlock()
 }

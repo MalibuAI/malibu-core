@@ -5,11 +5,13 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"errors"
+	"hash/fnv"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/augstar/macprovider-gateway/internal/auth"
@@ -308,7 +310,18 @@ const (
 
 type instantFundingEntry struct {
 	funded bool
+	isErr  bool
 	until  time.Time
+}
+
+func (s *Server) fundingStateShard(accountID string) uint32 {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(accountID))
+	return h.Sum32() % uint32(len(s.fundingStateMu))
+}
+
+func (s *Server) fundingStateLock(accountID string) *sync.Mutex {
+	return &s.fundingStateMu[s.fundingStateShard(accountID)]
 }
 
 const (
@@ -365,23 +378,48 @@ func (s *Server) hasSpendableFunding(accountID string) bool {
 	if !ok {
 		return false
 	}
+	shard := s.fundingStateShard(accountID)
+	gen := s.fundingGen[shard].Load()
 	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
 	defer cancel()
 	funded, err := store.AllowanceDayActive(ctx, accountID, instantFundedMarker)
+	cmu := &s.fundingCacheMu[shard]
+	cmu.Lock()
+	defer cmu.Unlock()
+	now = s.now()
+	inFlight := s.fundingWriteAcct[shard] == accountID || s.fundingGen[shard].Load() != gen
+	if inFlight {
+		if v, ok := s.instantFunding.Load(accountID); ok {
+			if e := v.(instantFundingEntry); !e.isErr && now.Before(e.until) {
+				return e.funded
+			}
+		}
+	}
 	if err != nil {
-		// Bounded, and briefly, so an outage does not add a lookup to every
-		// admission.
-		s.instantFunding.Store(accountID, instantFundingEntry{until: now.Add(instantFundedErrorTTL)})
+		s.instantFunding.Store(accountID, instantFundingEntry{isErr: true, until: now.Add(instantFundedErrorTTL)})
 		return false
+	}
+	if inFlight {
+		return funded
 	}
 	s.cacheInstantFunding(accountID, funded, now)
 	return funded
 }
 
-const fundingProbeMinInterval = 15 * time.Second
+const (
+	fundingProbeMinInterval  = 15 * time.Second
+	fundingStoreWriteTimeout = 2 * time.Second
+)
+
+func withFundingStoreTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithTimeout(ctx, fundingStoreWriteTimeout)
+}
 
 func (s *Server) maybeProbeAccountFundingAsync(accountID string) {
-	if accountID == "" || strings.HasPrefix(accountID, "demo:") || s.isWholesaleAccount(accountID) || s.isPrepaidOnlyAccountBestEffort(accountID) {
+	if accountID == "" || strings.HasPrefix(accountID, "demo:") || s.isWholesaleAccount(accountID) {
 		return
 	}
 	if s.client == nil || s.fundingProbeSem == nil || strings.TrimSpace(s.coordinatorBuyerURL()) == "" || strings.TrimSpace(s.cfg.Coordinator.UpstreamCoordinatorBearer()) == "" {
@@ -433,7 +471,7 @@ func (s *Server) maybeProbeAccountFundingAsync(accountID string) {
 		}()
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		s.probePrepaidBalanceAndNote(ctx, accountID)
+		_, _ = s.probePrepaidHTTP(ctx, accountID, false)
 	}()
 }
 
@@ -502,6 +540,7 @@ func (s *Server) isFreeAccountBoundedForModel(accountID, model string) bool {
 	return s.isFreeAccountBounded(accountID)
 }
 
+// cacheInstantFunding requires fundingCacheMu[shard]; non-backfill writers use noteAccountFundingLocked (bumping fundingGen).
 func (s *Server) cacheInstantFunding(accountID string, funded bool, now time.Time) {
 	ttl := instantFundedNegativeTTL
 	if funded {
@@ -511,7 +550,7 @@ func (s *Server) cacheInstantFunding(accountID string, funded bool, now time.Tim
 	if s.instantFundingWrites.Add(1)%instantFundingSweepEvery == 0 {
 		s.instantFunding.Range(func(k, v any) bool {
 			if !now.Before(v.(instantFundingEntry).until) {
-				s.instantFunding.Delete(k)
+				s.instantFunding.CompareAndDelete(k, v)
 			}
 			return true
 		})
@@ -519,28 +558,55 @@ func (s *Server) cacheInstantFunding(accountID string, funded bool, now time.Tim
 }
 
 // noteAccountFunding records a coordinator balance answer for an account.
-// Demo, wholesale, and prepaid-only accounts bypass free-tier funding rows and
-// never persist rows. Redundant writes matching a fresh cached state are
-// skipped to avoid unnecessary writes on the MaxOpenConns=1 primary.
+// Redundant writes matching a fresh cached state are skipped.
 func (s *Server) noteAccountFunding(accountID string, positive bool) {
-	if accountID == "" || strings.HasPrefix(accountID, "demo:") || s.isWholesaleAccount(accountID) || s.isPrepaidOnlyAccountBestEffort(accountID) {
+	if s == nil || accountID == "" || strings.HasPrefix(accountID, "demo:") || s.isWholesaleAccount(accountID) {
 		return
+	}
+	mu := s.fundingStateLock(accountID)
+	mu.Lock()
+	defer mu.Unlock()
+	if positive {
+		s.noteConfirmedFundingSeq(accountID, 0)
+	}
+	s.noteAccountFundingLocked(accountID, positive)
+}
+
+func (s *Server) noteAccountFundingLocked(accountID string, positive bool) {
+	if accountID == "" || strings.HasPrefix(accountID, "demo:") || s.isWholesaleAccount(accountID) {
+		return
+	}
+	if !positive {
+		s.mediaFunded.Delete(accountID)
 	}
 	now := s.now()
 	if v, ok := s.instantFunding.Load(accountID); ok {
-		if e := v.(instantFundingEntry); now.Before(e.until) && e.funded == positive {
+		if e := v.(instantFundingEntry); !e.isErr && now.Before(e.until) && e.funded == positive {
 			return
 		}
 	}
-	// Written straight to the store: the shared one-slot allowance cache could
-	// otherwise skip the write on a replica that saw this marker earlier.
+	shard := s.fundingStateShard(accountID)
+	cmu := &s.fundingCacheMu[shard]
+	cmu.Lock()
+	s.fundingGen[shard].Add(1)
+	s.fundingWriteAcct[shard] = accountID
+	s.instantFunding.Delete(accountID)
+	cmu.Unlock()
+	var writeErr error
 	if store, ok := s.store.(allowanceStore); ok {
-		if err := store.NoteAllowanceDay(context.Background(), accountID, instantFundedMarker, positive, now); err != nil {
-			slog.Warn("account funding record failed", "account_id", accountID, "error", err)
-			return
+		ctx, cancel := withFundingStoreTimeout(nil)
+		defer cancel()
+		if writeErr = store.NoteAllowanceDay(ctx, accountID, instantFundedMarker, positive, now); writeErr != nil {
+			slog.Warn("account funding record failed", "account_id", accountID, "error", writeErr)
 		}
 	}
-	s.cacheInstantFunding(accountID, positive, now)
+	cmu.Lock()
+	s.fundingWriteAcct[shard] = ""
+	s.fundingGen[shard].Add(1)
+	if writeErr == nil {
+		s.cacheInstantFunding(accountID, positive, now)
+	}
+	cmu.Unlock()
 }
 
 // noteInstantFunding records a coordinator balance answer (retained alias for

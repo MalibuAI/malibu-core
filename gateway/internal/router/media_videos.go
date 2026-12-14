@@ -522,6 +522,9 @@ func (s *Server) createVideo(w http.ResponseWriter, r *http.Request, vs videoJob
 	}
 	var hold mediaBillingHold
 	if berr := s.callMediaBillingRetrying(r.Context(), mediaBillingAdmitPath, admitReq, &hold, mediaBillingRetryWaits); berr != nil {
+		if berr.status == http.StatusPaymentRequired && validation.AccountID != "" {
+			s.maybeProbeAccountFundingAsync(validation.AccountID)
+		}
 		if mediaAdmitRefusalIsFinal(berr.coordinatorCode) {
 			s.sealMediaAdmit(validation.AccountID, requestID)
 			s.rememberMediaRefusal(admitReq, berr)

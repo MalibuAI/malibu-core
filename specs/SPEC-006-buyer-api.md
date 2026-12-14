@@ -1,7 +1,9 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.126 (2026-12-14, Unlimited Plan gateway rules)
+**Version:** 0.9.127 (2026-12-14, seller marketplace kill switch)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.33, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.127 (2026-12-14, Related: MalibuAI/malibu-core#212):** §2.7 lists all four stored kill switches, adding `instant_signup_off` (SPEC-006-R031) and `seller_marketplace_off` (SPEC-056-R006).
 
 **Change log v0.9.126 (2026-12-14, Related: MalibuAI/malibu-core#224, MalibuAI/malibu-core#231):** Unlimited Plan on routed models (SPEC-005 Appendix I). When the coordinator admits a routed request with `unlimited_applied`, the gateway releases its general routed concurrency lease and moves the request into the account's 2 Unlimited slots, counted apart from `quotas.account_concurrency`, so Unlimited agents never block the same key's other routed calls. If both slots are busy, up to 2 waiters queue for up to 10 s unless `X-Wait-For-Slot: false` asks to fail fast; excess or timed-out requests answer `429` `plan_slots_busy` (retryable, `Retry-After: 1`, `X-RateLimit-*`) and close the zero-bound hold at zero tokens (coordinator-originated `plan_slots_busy` maps to the same `429` response). The upstream request carries `X-Malibu-Traffic-Class: unlimited`, set only by the gateway (routed upstream requests forward no client headers, so a client copy never reaches the relay routing layer). Multi-upstream routed models restrict `unlimited_applied` traffic to `unlimited_eligible` or `/_relay/` targets in configured order (failing closed to `503` `unlimited_capacity_unavailable` if none qualify). When the relay routing layer refuses Unlimited traffic with `503` `unlimited_capacity_unavailable`, the gateway surfaces `503` `unlimited_capacity_unavailable` (`Retry-After: 5`, retryable) without failing over or penalizing the upstream circuit breaker for standard traffic. Unlimited requests are never routed to seller offers, never use hedged racing, and fail closed (`503` `unlimited_capacity_unavailable` after closing the zero-bound hold) on EHBP routes. For up to 5 minutes after an Unlimited admit acquires a slot, and until a normal admit or `402` balance refusal on that model, the account is not bounded by `quotas.free_account_concurrency`, `limits.model_shared_concurrency`, or instant-signup concurrency caps on that covered model, because the fee leaves subscribers with a $0 balance; up to 2 bounded pre-admit probes per account prevent cold or expired entitlement caches from locking out Unlimited calls behind general or free concurrency caps.
 
@@ -1092,12 +1094,14 @@ This section is read-only design input and MUST NOT be treated as a place to pro
 
 ### 2.7 Kill switches
 
-Two operator-controlled flags, both stored in `gateway.yaml` (or runtime via a `/admin/kill-switch` endpoint requiring operator key):
+Four operator-controlled flags, all stored in `gateway.yaml` (or runtime via a `/admin/kill-switch` endpoint requiring operator key):
 
 - `kill_switch.demo_only` -- when true, unauthenticated demo traffic returns 503 immediately; authenticated API traffic continues.
 - `kill_switch.all_public_api` -- when true, ALL public API requests return 503 with a friendly "beta paused" message. Used for capacity-burst Tier 3 and incident response.
+- `kill_switch.instant_signup_off` -- closes `POST /v1/signup/instant` (SPEC-006-R031).
+- `kill_switch.seller_marketplace_off` -- stops the seller API and seller routing (SPEC-056-R006).
 
-Both flags MUST be togglable without restarting the gateway.
+All four flags MUST be togglable without restarting the gateway.
 
 A third, runtime-only switch, the rollout buyer hold, is specified in SPEC-006-R027. It is never stored in `gateway.yaml`.
 

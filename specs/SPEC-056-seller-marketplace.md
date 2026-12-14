@@ -1,6 +1,6 @@
 # SPEC-056 - Seller API-Key & Quota Marketplace
 
-**Version:** 0.3.0
+**Version:** 0.3.1
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/MalibuAI/malibu-core/issues/212
@@ -9,7 +9,7 @@ Issue: https://github.com/MalibuAI/malibu-core/issues/212
 {
   "spec_id": "SPEC-056",
   "title": "Seller API-Key & Quota Marketplace",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "path": "specs/SPEC-056-seller-marketplace.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -296,7 +296,8 @@ Before enabling the marketplace in an environment, the operator MUST confirm:
    the prod block to `enabled: false` until then).
 1a. **Kill switch.** `kill_switch.seller_marketplace_off`, set at runtime
    through `POST /admin/kill-switch` and stored with the other switches,
-   stops the seller API and seller routing without a restart; Coordinator payouts are paused separately. It applies at once on
+   stops the seller API and seller routing (between offers too) without a
+   restart; Coordinator payouts are paused separately. It applies at once on
    the instance that received the call and on other colours at their next
    restart, so set it on each live colour and check the gauge per colour.
    `true` in YAML cannot be cleared at runtime across restarts, a capacity
@@ -367,6 +368,10 @@ None yet.
 - Payout amounts use integer micro-USD credits (`1000000` = `$1.00`).
 
 ## 8. Changelog and history
+
+- 0.3.1 (2026-12-14): The kill switch also cuts in between seller offers; a
+  runtime swap stops and drains the old seller write worker (later writes run
+  inline); seller routing counters on `/metrics`.
 
 - 0.3.0 (2026-12-14): Gateway startup wiring behind `seller_marketplace`
   (off by default, fail-closed startup checks, isolated egress required),

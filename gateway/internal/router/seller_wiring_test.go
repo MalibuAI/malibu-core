@@ -86,6 +86,34 @@ func TestCapacityPauseKeepsSellerMarketplaceOff(t *testing.T) {
 	}
 }
 
+func TestSellerRoutingSwapStopsOldWorker(t *testing.T) {
+	e := newSellerAPIEnv(t, true)
+	m := e.srv.routerBackend
+	old := m.sellerMarketplace()
+	ran := make(chan struct{}, 1)
+	old.enqueue(func() { ran <- struct{}{} })
+	<-ran
+	m.SetSellerMarketplace(e.sm.Book, e.sm.Client)
+	if m.sellerMarketplace() == old {
+		t.Fatal("swap kept the old runtime")
+	}
+	old.mu.Lock()
+	stopped := old.stopped
+	old.mu.Unlock()
+	if !stopped {
+		t.Fatal("swap must stop the old write worker")
+	}
+	late := false
+	old.enqueue(func() { late = true })
+	if !late {
+		t.Fatal("a write from a request that began before the swap must still run")
+	}
+	m.SetSellerMarketplace(nil, nil)
+	if m.sellerMarketplace() != nil {
+		t.Fatal("nil must turn seller routing off")
+	}
+}
+
 func TestCapacityPauseKeepsSellerSwitchSetByAnotherColour(t *testing.T) {
 	_, store, _, _ := newTestHarnessConfig(t, nil, nil)
 	colourA := New(config.Default(), store, nil)

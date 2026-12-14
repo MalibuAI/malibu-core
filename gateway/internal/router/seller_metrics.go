@@ -3,16 +3,14 @@ package router
 import (
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
-// activeSellerRouting is seller routing unless it is off or the runtime
-// kill switch (kill_switch.seller_marketplace_off) is set.
-func (s *Server) activeSellerRouting() *sellerRouting {
-	if s.sellerMarketplacePaused() {
-		return nil
-	}
-	return s.routerBackend.sellerMarketplace()
+// sellerMetrics counts SPEC-056 seller routing outcomes for /metrics. The
+// counters are process-wide, so they survive a runtime swap.
+var sellerMetrics struct {
+	served, fellThrough, queueDropped atomic.Int64
 }
 
 // sellerMarketplacePaused reports the runtime kill switch.
@@ -36,6 +34,9 @@ func (s *Server) sellerMetricsPrometheus() string {
 		on = 1
 	}
 	gauge("gateway_seller_marketplace_enabled", "1 when the seller API and seller routing are serving.", on)
+	counter("gateway_seller_routed_served_total", "Routed requests served by a seller offer.", sellerMetrics.served.Load())
+	counter("gateway_seller_routed_fallthrough_total", "Seller offer attempts that fell through to Malibu.", sellerMetrics.fellThrough.Load())
+	counter("gateway_seller_book_writes_dropped_total", "Seller health/spend writes dropped because the queue was full.", sellerMetrics.queueDropped.Load())
 	if sm == nil || sm.Book == nil {
 		return b.String()
 	}

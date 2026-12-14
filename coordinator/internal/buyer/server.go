@@ -121,8 +121,9 @@ var spec018RetryableByCode = map[string]bool{
 	"pool_encrypted_leg_unsatisfied":       false, // 503, pool members exist but none satisfy the encrypted provider-leg requirement
 	"pool_settlement_mode_unsatisfied":     false, // 503, pool members exist but none satisfy enforce-mode settlement prerequisites
 	// SPEC-006-R016 / SPEC-042-R014 buyer engine selection.
-	"engine_unavailable":       false, // 503, the selected engine cannot serve this route; never served by another engine
-	"invalid_engine_selection": false, // 400, internal engine header outside the closed runtime classes
+	"engine_unavailable":          false, // 503, the selected engine cannot serve this route; never served by another engine
+	"invalid_engine_selection":    false, // 400, internal engine header outside the closed runtime classes
+	"media_rate_card_unavailable": true,  // 503, GET /v1/media-rate-card has no billing store or credit rate yet
 	// Permanent/client errors — retrying will not help (SPEC-006 §5.2).
 	"model_not_found":                                         false,
 	"request_canceled":                                        false,
@@ -1097,6 +1098,9 @@ func (s *Server) Handler() http.Handler {
 	r.Get("/v1/rate-card", s.handleRateCard)
 	r.Head("/v1/rate-card", s.handleRateCard)
 	r.Get("/v1/rate-card.sig", s.handleRateCardSig)
+	// Media prices live outside the signed rate card (closed schema).
+	r.Get("/v1/media-rate-card", s.handleMediaRateCard)
+	r.Head("/v1/media-rate-card", s.handleMediaRateCard)
 	r.Get("/v1/demand-rank", s.handleDemandRank)
 	r.Get("/v1/demand-rank.sig", s.handleDemandRankSig)
 	r.Get("/v1/autotune-candidates", s.handleAutotuneCandidates)

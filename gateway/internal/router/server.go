@@ -120,8 +120,11 @@ type Server struct {
 	// real one — so the money path can call it unguarded.
 	journal SettlementJournal
 	// journalAttempts bounds conflicted re-drives before quarantine.
-	journalAttempts                       *settlementJournalAttempts
-	publicFeedCache                       map[string]publicFeedCacheEntry
+	journalAttempts *settlementJournalAttempts
+	publicFeedCache map[string]publicFeedCacheEntry
+	// mediaPricing caches the parsed coordinator media rate card that
+	// GET /v1/models folds into routed media entries (media_pricing.go).
+	mediaPricing                          mediaPricingState
 	settlementReconcileNudgeMu            sync.Mutex
 	settlementReconcileNudgePending       []settlementReconcileNudge
 	settlementReconcileNudgeKeys          map[string]struct{}
@@ -471,6 +474,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("/v1/sticky", s.withCORSMethods([]string{http.MethodGet, http.MethodDelete}, http.HandlerFunc(s.handleStickyDelete)))
 	mux.Handle("/v1/status", s.withCORS(http.MethodGet, http.HandlerFunc(s.handleStatus)))
 	mux.Handle("/v1/rate-card", s.withCORS(http.MethodGet, http.HandlerFunc(s.handlePublicRateCard)))
+	mux.Handle(publicMediaRateCardPath, s.withCORS(http.MethodGet, http.HandlerFunc(s.handlePublicMediaRateCard)))
 	mux.Handle("/v1/rate-card.sig", s.withCORS(http.MethodGet, http.HandlerFunc(s.handlePublicRateCardSig)))
 	mux.Handle("/v1/stats/overview", s.withCORS(http.MethodGet, http.HandlerFunc(s.handlePublicStatsOverview)))
 	mux.Handle("/v1/stats/routability", s.withCORS(http.MethodGet, http.HandlerFunc(s.handlePublicStatsRoutability)))
@@ -838,7 +842,7 @@ func (s *Server) buildModelsPayload(ctx context.Context, reqID string, r *http.R
 	annotateModelOutputLimits(body, s.cfg.Limits, authn.Demo)
 	if !authn.Demo && authn.WalletSession == nil && (authn.Bearer == nil || !s.isWholesaleAccount(authn.Bearer.AccountID)) {
 		s.mergeRouterBackendModels(body, poolID, false)
-		s.mergeRouterMediaModels(body, poolID)
+		s.mergeRouterMediaModels(body, poolID, func() *mediaPricing { return s.currentMediaPricing(reqCtx, r) })
 	}
 	// Strip/omit capabilities.ehbp after merging routed models: disabled gateways
 	// answer EHBP requests 404 ehbp_disabled, and routes without EHBP support

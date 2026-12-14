@@ -442,3 +442,37 @@ func TestSellerLedgerSelfDealingMixedCaseOtherWallet(t *testing.T) {
 	_, err = st.BindSellerPayoutWallet(ctx, "s-sol", tA("6"), t0)
 	we(t, err, ErrSellerPayoutSelfDealing)
 }
+
+func TestSellerTreasuryWorkerQueries(t *testing.T) {
+	st, ctx := openSL(t, false), context.Background()
+	ins := func(id, acct, tr, status, mode string, nonce int64, at string) {
+		mx(t, st, `INSERT INTO seller_payouts (`+sellerPayoutCols+`) VALUES (?,?,?,?,1000000,10,?,?,'',?,'',?,?,'')`, id, acct, tA("2"), tr, status, mode, nonce, at, at)
+	}
+	ins("q2", "s2", testTr, "queued", "sponsored", -1, "2026-12-14T00:00:02.000000000Z")
+	ins("q1", "s1", strings.ToUpper(testTr[:2])+testTr[2:], "queued", "sponsored", -1, "2026-12-14T00:00:01.000000000Z")
+	ins("q3", "s3", testTr, "queued", "self_submit", -1, "2026-12-14T00:00:00.000000000Z")
+	ins("q4", "s4", tA("8"), "queued", "sponsored", -1, "2026-12-14T00:00:00.000000000Z")
+	ins("f1", "s5", testTr, "failed", "sponsored", 4, "2026-12-14T00:00:00.000000000Z")
+	ins("x1", "s6", testTr, "submitted", "self_submit", 1<<40, "2026-12-14T00:00:00.000000000Z")
+	ins("x2", "s7", testTr, "paid", "self_submit", 99, "2026-12-14T00:00:00.000000000Z")
+	got, err := st.ListSponsoredSellerPayoutsForTreasury(ctx, SellerPayoutStatusQueued, strings.ToUpper(testTr), 10)
+	nf(t, err)
+	if len(got) != 2 || got[0].PayoutID != "q1" || got[1].PayoutID != "q2" {
+		t.Fatalf("queued = %+v", got)
+	}
+	if got, err := st.ListSponsoredSellerPayoutsForTreasury(ctx, SellerPayoutStatusQueued, testTr, 1); err != nil || len(got) != 1 {
+		t.Fatal(got, err)
+	}
+	for _, bad := range [][2]string{{SellerPayoutStatusPaid, testTr}, {SellerPayoutStatusQueued, " "}} {
+		_, err := st.ListSponsoredSellerPayoutsForTreasury(ctx, bad[0], bad[1], 1)
+		we(t, err, ErrSellerLedgerInvalid)
+	}
+	if n, err := st.MaxSellerTreasuryNonce(ctx, testTr); err != nil || n != 4 {
+		t.Fatal(n, err)
+	}
+	if n, err := st.MaxSellerTreasuryNonce(ctx, tA("8")); err != nil || n != -1 {
+		t.Fatal(n, err)
+	}
+	_, err = st.MaxSellerTreasuryNonce(ctx, "")
+	we(t, err, ErrSellerLedgerInvalid)
+}

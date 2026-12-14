@@ -1081,7 +1081,8 @@ func TestGoldenRoutedPromptCacheDiscountInvariant(t *testing.T) {
 	}
 }
 
-func snapshotSellerLedgerDB(t *testing.T, st *Store, sAcct string, now time.Time) map[string]any {
+// bc is the sponsored worker's RPC broadcast (not DB state); the trace sets it only after a persisted submission.
+func snapshotSellerLedgerDB(t *testing.T, st *Store, sAcct string, now time.Time, bc bool) map[string]any {
 	t.Helper()
 	ctx := context.Background()
 	var b, e, m, i, p, mb int
@@ -1092,7 +1093,7 @@ func snapshotSellerLedgerDB(t *testing.T, st *Store, sAcct string, now time.Time
 	if w != "" {
 		sd = st.withImmediateTx(ctx, func(c *sql.Conn) error { return ensureSellerPayoutWalletSafeTx(ctx, c, sAcct, w) }) == ErrSellerPayoutSelfDealing
 	}
-	return map[string]any{"wallet_bound": b == 1, "earned_units": e, "matured_units": m, "in_flight_units": i, "paid_units": p, "payout_status": ps, "min_block_bound": mb == 1, "self_dealing": sd}
+	return map[string]any{"wallet_bound": b == 1, "earned_units": e, "matured_units": m, "in_flight_units": i, "paid_units": p, "payout_status": ps, "min_block_bound": mb == 1, "self_dealing": sd, "tx_broadcast": bc}
 }
 
 func TestGoldenDBTrace_SellerLedger(t *testing.T) {
@@ -1101,11 +1102,18 @@ func TestGoldenDBTrace_SellerLedger(t *testing.T) {
 	tm := func(m int) time.Time { return now.Add(time.Duration(m) * time.Minute) }
 	fundBC(t, st, tA("b")[:41]+"9", "0xn-g", b, "0xhg", now)
 	var trace []goldenBillingTraceStep
-	cur := snapshotSellerLedgerDB(t, st, s, now)
+	bc := false
+	cur := snapshotSellerLedgerDB(t, st, s, now, bc)
 	step := func(act string, err error) {
 		t.Helper()
 		nf(t, err)
-		after := snapshotSellerLedgerDB(t, st, s, now)
+		switch act {
+		case "QueueSellerPayout":
+			bc = false
+		case "BroadcastSellerPayoutTx":
+			bc = true
+		}
+		after := snapshotSellerLedgerDB(t, st, s, now, bc)
 		trace = append(trace, goldenBillingTraceStep{Action: act, Before: cur, After: after})
 		cur = after
 	}
@@ -1133,6 +1141,7 @@ func TestGoldenDBTrace_SellerLedger(t *testing.T) {
 	step("ReleaseDroppedSubmittedPayout", err)
 	q3, h3 := qPay(tm(5), 102), tX("a")
 	sub(q3, h3, 2, tm(6))
+	step("BroadcastSellerPayoutTx", nil)
 	_, err = st.MarkSellerPayoutPaid(ctx, q3.PayoutID, tr, h3, tm(7), &stubSTV{verified: true})
 	step("ConfirmSellerPayoutPaid", err)
 	q4, h4 := qPay(tm(8), 103), tX("c")

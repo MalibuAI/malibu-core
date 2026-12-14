@@ -95,7 +95,7 @@ func TestSellerLedgerHTTPRoutesAndLifecycle(t *testing.T) {
 	for i := 0; i < 2; i++ {
 		sp(pf, "s1", m{"payout_id": p1.PayoutID, "reason": "pre"}, 200, nil)
 	}
-	sp(pw, "s1", m{"amount_credits": 9_500_000}, 200, &p2)
+	sp(pw, "s1", m{"amount_credits": 9_500_000, "mode": "self_submit"}, 200, &p2)
 	for _, b := range []m{{"payout_id": p2.PayoutID, "tx_hash": tx1, "tx_nonce": 1}, {"seller_account_id": "s1", "payout_id": p2.PayoutID, "tx_hash": tx1}, {"seller_account_id": "s1", "payout_id": p2.PayoutID, "tx_hash": tx1, "tx_nonce": -1}} {
 		if r := doSLReq(t, svc, http.MethodPost, "svc-token-test", ps, b); r.Code != 400 {
 			t.Fatal(r.Code)
@@ -117,6 +117,9 @@ func TestSellerLedgerHTTPRoutesAndLifecycle(t *testing.T) {
 	}
 	sp("wallet", "s2", m{"payout_address": a("4")}, 200, nil)
 	sp(pw, "s2", m{"amount_credits": 5_000_000}, 200, &p3)
+	sp(ps, "s2", m{"payout_id": p3.PayoutID, "tx_hash": tx3, "tx_nonce": 2}, 409, nil) // sponsored: worker only
+	sp(pf, "s2", m{"payout_id": p3.PayoutID, "reason": "s"}, 200, nil)
+	sp(pw, "s2", m{"amount_credits": 5_000_000, "mode": "self_submit"}, 200, &p3)
 	sp(ps, "s2", m{"payout_id": p3.PayoutID, "tx_hash": tx3, "tx_nonce": 2}, 200, nil)
 	for _, tc := range []struct {
 		v billing.BaseTransferVerifier

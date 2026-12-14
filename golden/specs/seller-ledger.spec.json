@@ -1,18 +1,19 @@
 {
   "id": "seller-ledger",
   "name": "Coordinator Instant Seller Ledger & Base USDC Payouts",
-  "spec_version": "1.0.0",
+  "spec_version": "1.1.0",
   "description": "Instant crypto-headroom seller earnings, bound wallet, C4 release, verified Base USDC payouts.",
   "db_state_mapping": {"wallet_bound": "wallet row", "earned_units": "earnings count", "matured_units": "matured count", "in_flight_units": "queued|submitted count", "paid_units": "paid count", "payout_status": "latest status", "min_block_bound": "min_block_number>0", "self_dealing": "self-dealing detected"},
-  "variables": {"wallet_bound": [false, true], "earned_units": [0, 1, 2], "matured_units": [0, 1, 2], "in_flight_units": [0, 1], "paid_units": [0, 1, 2], "payout_status": ["none", "queued", "submitted", "paid", "failed"], "min_block_bound": [false, true], "self_dealing": [false, true]},
-  "initial": {"wallet_bound": false, "earned_units": 0, "matured_units": 0, "in_flight_units": 0, "paid_units": 0, "payout_status": "none", "min_block_bound": false, "self_dealing": false},
+  "variables": {"wallet_bound": [false, true], "earned_units": [0, 1, 2], "matured_units": [0, 1, 2], "in_flight_units": [0, 1], "paid_units": [0, 1, 2], "payout_status": ["none", "queued", "submitted", "paid", "failed"], "min_block_bound": [false, true], "self_dealing": [false, true], "tx_broadcast": [false, true]},
+  "initial": {"wallet_bound": false, "earned_units": 0, "matured_units": 0, "in_flight_units": 0, "paid_units": 0, "payout_status": "none", "min_block_bound": false, "self_dealing": false, "tx_broadcast": false},
   "actions": [
     {"name": "AccrueSellerEarning", "guard": "earned_units < 2", "updates": {"earned_units": "earned_units + 1", "matured_units": "matured_units + 1"}},
     {"name": "DetectSelfDealing", "guard": "not self_dealing", "updates": {"self_dealing": "True"}},
     {"name": "BindSellerWallet", "guard": "in_flight_units == 0 and not self_dealing", "updates": {"wallet_bound": "True"}},
-    {"name": "QueueSellerPayout", "guard": "wallet_bound and not self_dealing and in_flight_units == 0 and (matured_units - paid_units) >= 1", "updates": {"payout_status": "'queued'", "in_flight_units": "1", "min_block_bound": "True"}},
+    {"name": "QueueSellerPayout", "guard": "wallet_bound and not self_dealing and in_flight_units == 0 and (matured_units - paid_units) >= 1", "updates": {"payout_status": "'queued'", "in_flight_units": "1", "min_block_bound": "True", "tx_broadcast": "False"}},
     {"name": "FailQueuedPayout", "guard": "payout_status == 'queued' and in_flight_units == 1", "updates": {"payout_status": "'failed'", "in_flight_units": "0", "min_block_bound": "False"}},
     {"name": "SubmitSellerPayout", "guard": "payout_status == 'queued' and in_flight_units == 1 and not self_dealing", "updates": {"payout_status": "'submitted'"}},
+    {"name": "BroadcastSellerPayoutTx", "guard": "payout_status == 'submitted' and in_flight_units == 1 and not tx_broadcast", "updates": {"tx_broadcast": "True"}},
     {"name": "ReleaseDroppedSubmittedPayout", "guard": "payout_status == 'submitted' and in_flight_units == 1", "updates": {"payout_status": "'failed'", "in_flight_units": "0", "min_block_bound": "False"}},
     {"name": "ConfirmSellerPayoutPaid", "guard": "payout_status == 'submitted' and wallet_bound and not self_dealing and min_block_bound and in_flight_units == 1 and paid_units + 1 <= matured_units", "updates": {"payout_status": "'paid'", "in_flight_units": "0", "paid_units": "paid_units + 1"}},
     {"name": "OperatorReconcileSettledSelfDealingPaid", "guard": "payout_status == 'submitted' and wallet_bound and self_dealing and min_block_bound and in_flight_units == 1 and paid_units + 1 <= matured_units", "updates": {"payout_status": "'paid'", "in_flight_units": "0", "paid_units": "paid_units + 1"}}
@@ -20,7 +21,8 @@
   "invariants": [
     {"name": "SellerPaidAndInFlightWithinMatured", "expr": "paid_units + in_flight_units <= matured_units and matured_units <= earned_units", "description": "Paid + in-flight <= matured <= earned."},
     {"name": "InFlightMatchesActiveStatus", "expr": "(in_flight_units == 1) == (payout_status in ['queued', 'submitted'])", "description": "Single in-flight iff queued or submitted (C4)."},
-    {"name": "PaidRequiresBoundWalletAndMinBlock", "expr": "payout_status != 'paid' or (wallet_bound and min_block_bound and paid_units >= 1)", "description": "Paid requires bound wallet, min_block, paid >= 1."}
+    {"name": "PaidRequiresBoundWalletAndMinBlock", "expr": "payout_status != 'paid' or (wallet_bound and min_block_bound and paid_units >= 1)", "description": "Paid requires bound wallet, min_block, paid >= 1."},
+    {"name": "BroadcastOnlyAfterPersistedSubmission", "expr": "not tx_broadcast or payout_status in ['submitted', 'paid', 'failed']", "description": "Worker broadcasts only after tx_hash/nonce are persisted; a queued (releasable) payout is never broadcast (C4)."}
   ],
   "terminal_states": [
     "in_flight_units == 0 and paid_units == matured_units",

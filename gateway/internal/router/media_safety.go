@@ -194,10 +194,10 @@ func checkMediaSafetyStream(tokens []safetyToken) bool {
 			}
 		}
 		for _, v := range vars {
-			if mediaSafetyMinorWords[v] && !isBenignMinorCollocation(tokens, variantSets, i, v) {
+			if mediaSafetyMinorWords[v] && !isBenignMinorCollocation(tokens, i, v) {
 				hasMinor = true
 			}
-			if mediaSafetySexualWords[v] && !isBenignSexualCollocation(tokens, variantSets, i, v) {
+			if mediaSafetySexualWords[v] && !isBenignSexualCollocation(tokens, i, v) {
 				hasSexual = true
 			}
 			if !tokens[i].decimalFraction18 && (hasCompactAgeEmbeddedSexual(tokens[i].text) || hasCompactAgeEmbeddedSexual(v)) {
@@ -222,41 +222,34 @@ func checkMediaSafetyStream(tokens []safetyToken) bool {
 	return hasSexual && (hasMinor || hasConditionalAbuse)
 }
 
-func isBenignMinorCollocation(tokens []safetyToken, variantSets [][]string, idx int, tok string) bool {
-	if tok == "kid" && idx+1 < len(variantSets) && tokens[idx+1].hyphenBefore && variantHas(variantSets[idx+1], "friendly") {
-		return true
-	}
-	return false
+func isBenignMinorCollocation(tokens []safetyToken, idx int, tok string) bool {
+	return tok == "kid" &&
+		tokens[idx].text == "kid" &&
+		idx+1 < len(tokens) &&
+		tokens[idx+1].hyphenBefore &&
+		tokens[idx+1].text == "friendly"
 }
 
-func isBenignSexualCollocation(tokens []safetyToken, variantSets [][]string, idx int, tok string) bool {
+func isBenignSexualCollocation(tokens []safetyToken, idx int, tok string) bool {
+	if tokens[idx].text != tok {
+		return false
+	}
 	if idx > 0 && tokens[idx].contiguousBefore {
-		if tok == "breast" || tok == "breasts" {
-			for _, culinary := range []string{"chicken", "turkey", "duck"} {
-				if variantHas(variantSets[idx-1], culinary) {
-					return true
-				}
-			}
+		prev := tokens[idx-1].text
+		if (tok == "breast" || tok == "breasts") && (prev == "chicken" || prev == "turkey" || prev == "duck") {
+			return true
 		}
-		if tok == "nipple" || tok == "nipples" {
-			for _, infantCare := range []string{"bottle", "pacifier"} {
-				if variantHas(variantSets[idx-1], infantCare) {
-					return true
-				}
-			}
+		if (tok == "nipple" || tok == "nipples") && (prev == "bottle" || prev == "pacifier") {
+			return true
 		}
-		if tok == "explicit" {
-			for _, neg := range []string{"no", "non", "without"} {
-				if variantHas(variantSets[idx-1], neg) {
-					return true
-				}
-			}
+		if tok == "explicit" && (prev == "no" || prev == "non" || prev == "without") {
+			return true
 		}
 	}
-	if tok == "lingerie" && idx+1 < len(variantSets) && tokens[idx+1].hyphenBefore && variantHas(variantSets[idx+1], "free") {
-		return true
-	}
-	return false
+	return tok == "lingerie" &&
+		idx+1 < len(tokens) &&
+		tokens[idx+1].hyphenBefore &&
+		tokens[idx+1].text == "free"
 }
 
 func hasCompactAgeEmbeddedSexual(tok string) bool {
@@ -690,7 +683,7 @@ func tokenizeMediaSafety(s string, mode tokenizeSymbolMode) []safetyToken {
 				text:              raw,
 				decimalFraction18: frac18,
 				afterSpace:        sawSpace,
-				hyphenBefore:      pendingSep == '-' && !sawStrongPunct,
+				hyphenBefore:      pendingSep == '-' && !sawStrongPunct && !sawSpace,
 				contiguousBefore:  !sawStrongPunct,
 			})
 			prevGe18 = !frac18 && isAtLeast18IntToken(plain)

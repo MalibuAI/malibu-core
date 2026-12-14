@@ -100,6 +100,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.proxyGateway(w, r, "/admin/explorer/buyers/"+url.PathEscape(strings.TrimPrefix(path, "/buyers/")))
 	case path == "/ledger":
 		h.handleLedger(ctx, w, r)
+	case path == "/sales":
+		h.handleSales(ctx, w, r)
 	case path == "/settlements":
 		h.handleSettlements(ctx, w, r)
 	case strings.HasPrefix(path, "/settlements/"):

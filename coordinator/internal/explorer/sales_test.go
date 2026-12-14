@@ -1,0 +1,347 @@
+package explorer
+
+import (
+	"context"
+	"database/sql"
+	"io"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/augstar/macprovider-coordinator/internal/billing"
+	"github.com/augstar/macprovider-coordinator/internal/config"
+)
+
+const usd = int64(1_000_000)
+
+func seedSales(t *testing.T, db *sql.DB, now time.Time) {
+	t.Helper()
+	ctx := context.Background()
+	stamp := func(d time.Duration) string { return now.Add(-d).UTC().Format(time.RFC3339Nano) }
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := db.ExecContext(ctx, q, args...); err != nil {
+			t.Fatalf("seed: %v\n%s", err, q)
+		}
+	}
+	pay := `INSERT INTO prepaid_payments (payer, nonce, account_id, pay_to, amount_credits, from_block, valid_before,
+		status, tx_hash, created_at_utc, checked_at_utc, closed_at_utc) VALUES (?, ?, ?, 'pay_to', ?, 0, 0, ?, ?, ?, ?, ?)`
+	for _, p := range []struct {
+		payer, nonce, account string
+		amount                int64
+		status                string
+		ago                   time.Duration
+	}{
+		{"stripe", "stripe:pi_1", "acct_a", 20 * usd, "credited", 5 * time.Minute},
+		{"0xabc", "tx:0xdead", "acct_b", 50 * usd, "credited", 48 * time.Hour},
+		{"0xabc", "0x1234", "acct_a", 10 * usd, "credited", 10 * 24 * time.Hour},
+		{"tpayer", "tx:tron1", "acct_c", 5 * usd, "credited", 40 * 24 * time.Hour},
+		{"mystery", "m1", "acct_d", 2 * usd, "credited", time.Hour},
+		{"stripe", "stripe:pi_2", "acct_internal", 999 * usd, "credited", time.Minute},
+		{"0xabc", "0x9999", "acct_b", 7 * usd, "pending", time.Minute},
+	} {
+		closed := any(nil)
+		if p.status == "credited" {
+			closed = stamp(p.ago)
+		}
+		exec(pay, p.payer, p.nonce, p.account, p.amount, p.status, "tx_"+p.nonce, stamp(p.ago), stamp(p.ago), closed)
+	}
+	exec(`INSERT INTO prepaid_stripe_payments (payment_intent_id, account_id, source, credited_credits,
+		refunded_credits, created_at_utc, updated_at_utc) VALUES ('pi_1', 'acct_a', 'checkout', ?, ?, ?, ?)`,
+		20*usd, 4*usd, stamp(5*time.Minute), stamp(time.Minute))
+	exec(`INSERT INTO prepaid_stripe_disputes (dispute_id, payment_intent_id, account_id, amount_credits,
+		shortfall_credits, status, created_at_utc, updated_at_utc) VALUES ('dp_1', 'pi_1', 'acct_a', ?, ?, 'open', ?, ?)`,
+		3*usd, 1*usd, stamp(0), stamp(0))
+	for _, b := range []struct {
+		account     string
+		paid, spent int64
+	}{{"acct_a", 30 * usd, 12 * usd}, {"acct_b", 50 * usd, 5 * usd}, {"acct_c", 5 * usd, 5 * usd}, {"acct_internal", 999 * usd, usd}, {"acct_free", 0, 0}} {
+		exec(`INSERT INTO prepaid_balances (account_id, paid_credits, spent_credits) VALUES (?, ?, ?)
+			ON CONFLICT(account_id) DO UPDATE SET paid_credits = excluded.paid_credits, spent_credits = excluded.spent_credits`,
+			b.account, b.paid, b.spent)
+	}
+	hold := `INSERT INTO prepaid_holds (account_id, request_id, model, bound_credits, after_credit_id, status,
+		charged_credits, created_at_utc, process_epoch) VALUES (?, ?, ?, 0, 0, ?, ?, ?, 'e')`
+	exec(hold, "acct_a", "r1", "qwen3-coder", "charged", 2*usd, stamp(30*time.Minute))
+	exec(hold, "acct_b", "r2", "qwen3-coder", "charged", usd, stamp(3*time.Hour))
+	exec(hold, "acct_b", "r3", "gemma-4", "charged", usd/2, stamp(5*time.Hour))
+	exec(hold, "acct_a", "r4", "gemma-4", "active", 0, stamp(time.Minute))
+	exec(hold, "acct_internal", "r5", "gemma-4", "charged", 7*usd, stamp(time.Minute))
+	exec(hold, "acct_a", "r6", "old", "charged", 9*usd, stamp(72*time.Hour))
+
+	routed := `INSERT INTO routed_billing_charges (hold_id, request_id, account_id, model, normalized_model, funding, day,
+		prompt_tokens, completion_tokens, cached_prompt_tokens, prompt_rate_per_mtok, prompt_cache_hit_rate_per_mtok,
+		completion_rate_per_mtok, global_multiplier_ppm, gross_credits, operator_credits, settle_reason, charged_at)
+		VALUES (?, ?, ?, ?, ?, 'prepaid', ?, 1000, 500, 0, 1000000, 0, 2000000, 1000000, ?, ?, 'ok', ?)`
+	exec(routed, "rh_1", "rr_1", "acct_a", "deepseek-v4.1-flash", "deepseek/deepseek-v4.1-flash",
+		now.UTC().Format("2006-01-02"), 4*usd, 4*usd, stamp(2*time.Hour))
+	exec(`INSERT INTO promo_credit_charges (account_id, request_id, source_type, gross_credits, promo_credits, usdc_credits, created_at_utc)
+		VALUES ('acct_a', 'rr_1', 'routed', ?, ?, ?, ?)`, 4*usd, usd, 3*usd, stamp(2*time.Hour))
+	exec(routed, "rh_2", "rr_2", "acct_internal", "deepseek-v4.1-flash", "deepseek/deepseek-v4.1-flash",
+		now.UTC().Format("2006-01-02"), 11*usd, 11*usd, stamp(time.Hour))
+
+	media := `INSERT INTO media_billing_charges (hold_id, request_id, account_id, model, kind, size, quality, funding, day,
+		held_units, billed_units, unit_credits, bound_credits, gross_credits, refunded_credits,
+		provider_share_bps, provider_credits, operator_credits, outcome, charged_at)
+		VALUES (?, ?, ?, 'gpt-image-2', 'image', '1024x1024', 'standard', 'prepaid', ?, 1, 1, ?, ?, ?, 0, 0, 0, ?, 'succeeded', ?)`
+	exec(media, "mh_1", "mr_1", "acct_b", now.UTC().Format("2006-01-02"), 2*usd, 2*usd, 2*usd, 2*usd, stamp(4*time.Hour))
+	exec(`INSERT INTO promo_credit_charges (account_id, request_id, source_type, gross_credits, promo_credits, usdc_credits, created_at_utc)
+		VALUES ('acct_b', 'mr_1', 'media', ?, ?, ?, ?)`, 2*usd, usd/2, usd+usd/2, stamp(4*time.Hour))
+
+	// Must not change prepaid spend: an allowance-funded routed charge, and a
+	// failed prepaid media attempt (the schema forces its gross to 0). Billing
+	// writes routed/media promo rows only for prepaid charges, so none here.
+	exec(`INSERT INTO routed_billing_charges (hold_id, request_id, account_id, model, normalized_model, funding, day,
+		prompt_tokens, completion_tokens, cached_prompt_tokens, prompt_rate_per_mtok, prompt_cache_hit_rate_per_mtok,
+		completion_rate_per_mtok, global_multiplier_ppm, gross_credits, operator_credits, settle_reason, charged_at)
+		VALUES ('rh_3', 'rr_3', 'acct_a', 'm', 'm', 'allowance', ?, 1000, 500, 0, 1000000, 0, 2000000, 1000000, ?, ?, 'ok', ?)`,
+		now.UTC().Format("2006-01-02"), 3*usd, 3*usd, stamp(time.Hour))
+	exec(`INSERT INTO media_billing_charges (hold_id, request_id, account_id, model, kind, size, quality, funding, day,
+		held_units, billed_units, unit_credits, bound_credits, gross_credits, refunded_credits,
+		provider_share_bps, provider_credits, operator_credits, outcome, charged_at)
+		VALUES ('mh_2', 'mr_2', 'acct_b', 'gpt-image-2', 'image', '1024x1024', 'standard', 'prepaid', ?, 1, 0, ?, ?, 0, ?, 0, 0, 0, 'failed', ?)`,
+		now.UTC().Format("2006-01-02"), 2*usd, 2*usd, 2*usd, stamp(time.Hour))
+
+	plan := `INSERT INTO plan_subscriptions (account_id, tier, price_credits, wholesale_tier, daily_bonus_tokens,
+		started_at_utc, expires_at_utc, auto_renew, status, updated_at_utc)
+		VALUES (?, ?, ?, 't1', 0, ?, ?, 0, 'active', ?)`
+	exec(plan, "acct_a", "builder", 19*usd, stamp(24*time.Hour), stamp(-29*24*time.Hour), stamp(24*time.Hour))
+	exec(plan, "acct_internal", "pro", 49*usd, stamp(24*time.Hour), stamp(-29*24*time.Hour), stamp(24*time.Hour))
+}
+
+func sumField(t *testing.T, rows []any, field string, match func(map[string]any) bool) float64 {
+	t.Helper()
+	total := 0.0
+	for _, r := range rows {
+		m := r.(map[string]any)
+		if match == nil || match(m) {
+			total += m[field].(float64)
+		}
+	}
+	return total
+}
+
+func TestSalesSummaryAggregatesPrepaidRails(t *testing.T) {
+	h, db := newTestExplorer(t, nil)
+	seedSales(t, db, time.Now())
+	resp := requestExplorer(t, h, http.MethodGet, "/admin/explorer/sales?days=30&spend_hours=24&exclude_account=acct_internal", "operator-key")
+	if resp.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", resp.Code, resp.Body.String())
+	}
+	body := decodeObject(t, resp)
+	if strings.Contains(resp.Body.String(), "acct_internal") || strings.Contains(resp.Body.String(), "tx_") {
+		t.Fatalf("excluded account or tx hash leaked: %s", resp.Body.String())
+	}
+	daily := body["daily_payments"].([]any)
+	byRail := map[string]float64{}
+	for _, r := range daily {
+		m := r.(map[string]any)
+		byRail[m["rail"].(string)] += m["credits"].(float64)
+	}
+	want := map[string]float64{"card": float64(20 * usd), "usdc_direct": float64(50 * usd), "x402": float64(10 * usd), "other": float64(2 * usd)}
+	if len(byRail) != len(want) {
+		t.Fatalf("rails=%v want %v", byRail, want)
+	}
+	for k, v := range want {
+		if byRail[k] != v {
+			t.Fatalf("rail %s=%v want %v (all %v)", k, byRail[k], v, byRail)
+		}
+	}
+	if got := sumField(t, body["daily_refunds"].([]any), "refunded_credits", nil); got != float64(4*usd) {
+		t.Fatalf("refunds=%v", got)
+	}
+	// acct_a first paid 10d ago, acct_b 2d ago, acct_d 1h ago; acct_c (40d) is outside the window.
+	if got := sumField(t, body["new_payers"].([]any), "new_payers", nil); got != 3 {
+		t.Fatalf("new payers=%v", got)
+	}
+	balances := body["balances"].(map[string]any)
+	// Base spent_credits (12 + 5 + 5 = 22 USD) + net routed (4 - 1 = 3 USD) + net media (2 - 0.5 = 1.5 USD) = 26.5 USD
+	if balances["accounts"] != float64(4) || balances["paying_accounts"] != float64(3) ||
+		balances["paid_credits"] != float64(85*usd) || balances["spent_credits"] != float64(26*usd+usd/2) {
+		t.Fatalf("balances=%v", balances)
+	}
+	spend := body["hourly_spend"].([]any)
+	// Fleet holds (3.5 USD) + net routed (3 USD) + net media (1.5 USD) = 8 USD
+	if got := sumField(t, spend, "credits", nil); got != float64(8*usd) {
+		t.Fatalf("spend=%v rows=%v", got, spend)
+	}
+	if got := sumField(t, spend, "credits", func(m map[string]any) bool { return m["model"] == "qwen3-coder" }); got != float64(3*usd) {
+		t.Fatalf("qwen spend=%v", got)
+	}
+	if got := sumField(t, spend, "credits", func(m map[string]any) bool { return m["model"] == "deepseek/deepseek-v4.1-flash" }); got != float64(3*usd) {
+		t.Fatalf("routed spend=%v", got)
+	}
+	if got := sumField(t, spend, "credits", func(m map[string]any) bool { return m["model"] == "gpt-image-2" }); got != float64(usd+usd/2) {
+		t.Fatalf("media spend=%v", got)
+	}
+	plans := body["plans"].([]any)
+	if len(plans) != 1 || plans[0].(map[string]any)["tier"] != "builder" || plans[0].(map[string]any)["active"] != float64(1) || plans[0].(map[string]any)["price_credits"] != float64(19*usd) {
+		t.Fatalf("plans=%v", plans)
+	}
+	recent := body["recent_payments"].([]any)
+	if len(recent) != 5 || recent[0].(map[string]any)["rail"] != "card" {
+		t.Fatalf("recent=%v", recent)
+	}
+	top := body["top_accounts"].([]any)
+	if len(top) != 3 || top[0].(map[string]any)["account_id"] != "acct_b" {
+		t.Fatalf("top=%v", top)
+	}
+	disputes := body["disputes"].([]any)
+	if len(disputes) != 1 || disputes[0].(map[string]any)["shortfall_credits"] != float64(usd) {
+		t.Fatalf("disputes=%v", disputes)
+	}
+	if body["excluded_accounts"] != float64(1) || body["partial"] != false {
+		t.Fatalf("meta: excluded=%v partial=%v", body["excluded_accounts"], body["partial"])
+	}
+
+	// Verify Store.Sales balances.spent_credits matches billing.Store.PrepaidBalanceFor
+	// summed across all non-excluded accounts (proving zero double-counting).
+	bStore, err := billing.NewStore(db)
+	if err != nil {
+		t.Fatalf("billing.NewStore: %v", err)
+	}
+	var wantSpent int64
+	for _, acct := range []string{"acct_a", "acct_b", "acct_c", "acct_free"} {
+		bal, err := bStore.PrepaidBalanceFor(context.Background(), acct)
+		if err != nil {
+			t.Fatalf("PrepaidBalanceFor(%s): %v", acct, err)
+		}
+		wantSpent += bal.SpentCredits
+	}
+	if balances["spent_credits"] != float64(wantSpent) {
+		t.Fatalf("balances.spent_credits=%v want sum(PrepaidBalanceFor)=%v", balances["spent_credits"], wantSpent)
+	}
+}
+
+func TestSalesWithoutExclusionCountsEveryAccount(t *testing.T) {
+	h, db := newTestExplorer(t, nil)
+	seedSales(t, db, time.Now())
+	resp := requestExplorer(t, h, http.MethodGet, "/admin/explorer/sales", "operator-key")
+	if resp.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", resp.Code, resp.Body.String())
+	}
+	body := decodeObject(t, resp)
+	if got := sumField(t, body["daily_payments"].([]any), "credits", nil); got != float64(1081*usd) {
+		t.Fatalf("gross=%v", got)
+	}
+	// The 40-day-old Tron deposit is classified as tron, not other.
+	wide := decodeObject(t, requestExplorer(t, h, http.MethodGet, "/admin/explorer/sales?days=60", "operator-key"))
+	if got := sumField(t, wide["daily_payments"].([]any), "credits", func(m map[string]any) bool { return m["rail"] == "tron" }); got != float64(5*usd) {
+		t.Fatalf("tron=%v rows=%v", got, wide["daily_payments"])
+	}
+	if body["window"].(map[string]any)["days"] != float64(salesDefaultDays) {
+		t.Fatalf("window=%v", body["window"])
+	}
+}
+
+func TestSalesRequiresBearerAndRejectsBadParams(t *testing.T) {
+	h, _ := newTestExplorer(t, nil)
+	if resp := requestExplorer(t, h, http.MethodGet, "/admin/explorer/sales", ""); resp.Code != http.StatusUnauthorized {
+		t.Fatalf("no bearer status=%d", resp.Code)
+	}
+	if resp := requestExplorer(t, h, http.MethodPost, "/admin/explorer/sales", "operator-key"); resp.Code != http.StatusNotFound {
+		t.Fatalf("POST status=%d want 404", resp.Code)
+	}
+	for _, q := range []string{
+		"include_gateway=maybe",
+		"days=0", "days=91", "days=x", "spend_hours=169", "spend_hours=-1",
+		"exclude_account=" + "x%27)%20OR%201%3D1%20--",
+		"exclude_account=" + strings.Repeat("a", 129),
+		"exclude_account=" + manyAccounts(51),
+	} {
+		resp := requestExplorer(t, h, http.MethodGet, "/admin/explorer/sales?"+q, "operator-key")
+		if resp.Code != http.StatusBadRequest {
+			t.Fatalf("%s status=%d body=%s", q, resp.Code, resp.Body.String())
+		}
+	}
+}
+
+func manyAccounts(n int) string {
+	ids := make([]string, n)
+	for i := range ids {
+		ids[i] = "acct_" + string(rune('a'+i%26)) + string(rune('a'+i/26))
+	}
+	return strings.Join(ids, ",")
+}
+
+func TestSalesEmptyDatabase(t *testing.T) {
+	h, _ := newTestExplorer(t, nil)
+	resp := requestExplorer(t, h, http.MethodGet, "/admin/explorer/sales", "operator-key")
+	if resp.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", resp.Code, resp.Body.String())
+	}
+	body := decodeObject(t, resp)
+	for _, k := range []string{"daily_payments", "daily_refunds", "new_payers", "recent_payments", "top_accounts", "disputes", "plans", "hourly_spend"} {
+		if rows, ok := body[k].([]any); !ok || len(rows) != 0 {
+			t.Fatalf("%s=%v", k, body[k])
+		}
+	}
+}
+
+func TestSalesIncludesGatewayBuyersAndMarksPartial(t *testing.T) {
+	h, _ := newTestExplorer(t, func(cfg *config.Config) { cfg.Explorer.GatewayBaseURL = "http://gateway.test" })
+	h.client = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"gateway_health":"ok","active_accounts_window":7,"new_accounts_window":3,"active_api_keys":11}`)),
+		}, nil
+	})}
+	body := decodeObject(t, requestExplorer(t, h, http.MethodGet, "/admin/explorer/sales", "operator-key"))
+	buyers := body["buyers"].(map[string]any)
+	if buyers["new_accounts_window"] != float64(3) || body["partial"] != false {
+		t.Fatalf("buyers=%v partial=%v", buyers, body["partial"])
+	}
+
+	h.client = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusBadGateway, Body: io.NopCloser(strings.NewReader(`{}`))}, nil
+	})}
+	resp := requestExplorer(t, h, http.MethodGet, "/admin/explorer/sales", "operator-key")
+	if resp.Code != http.StatusOK || decodeObject(t, resp)["partial"] != true {
+		t.Fatalf("gateway failure should be partial: %d %s", resp.Code, resp.Body.String())
+	}
+	// include_gateway=0 parses as false: no gateway call, so no partial.
+	resp = requestExplorer(t, h, http.MethodGet, "/admin/explorer/sales?include_gateway=0", "operator-key")
+	if body := decodeObject(t, resp); body["partial"] != false || len(body["buyers"].(map[string]any)) != 0 {
+		t.Fatalf("include_gateway=0 still called the gateway: %s", resp.Body.String())
+	}
+}
+
+func TestSalesFlagsTruncatedSpendScan(t *testing.T) {
+	h, db := newTestExplorer(t, nil)
+	seedSales(t, db, time.Now())
+	body := decodeObject(t, requestExplorer(t, h, http.MethodGet, "/admin/explorer/sales?spend_hours=24", "operator-key"))
+	if body["spend_truncated"] != false || body["partial"] != false {
+		t.Fatalf("full scan flagged truncated: truncated=%v partial=%v", body["spend_truncated"], body["partial"])
+	}
+	window := body["window"].(map[string]any)
+	if window["refunds_dated_by"] != "latest_refund" {
+		t.Fatalf("window=%v", window)
+	}
+	if window["top_accounts_days"] != float64(salesTopAccountsDays) || window["recent_payments_limit"] != float64(salesRecentLimit) {
+		t.Fatalf("window=%v", window)
+	}
+
+	// Seeded holds in rowid order: r1 30m, r2 3h, r3 5h, r4 1m, r5 1m, r6 72h ago.
+	// A 2-row window reads r5, r6; the boundary row r4 (1m ago) is inside 24h.
+	old := salesHoldsRowWindow
+	salesHoldsRowWindow = 2
+	t.Cleanup(func() { salesHoldsRowWindow = old })
+	body = decodeObject(t, requestExplorer(t, h, http.MethodGet, "/admin/explorer/sales?spend_hours=24", "operator-key"))
+	if body["spend_truncated"] != true || body["partial"] != true {
+		t.Fatalf("truncated scan not flagged: truncated=%v partial=%v", body["spend_truncated"], body["partial"])
+	}
+
+	// A boundary row older than the spend window means nothing in-window was skipped.
+	salesHoldsRowWindow = 1
+	if _, err := db.Exec(`UPDATE prepaid_holds SET created_at_utc = ? WHERE request_id = 'r5'`,
+		time.Now().Add(-100*time.Hour).UTC().Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
+	}
+	// Window of 1 reads r6 only; boundary r5 is now 100h old, outside 24h.
+	body = decodeObject(t, requestExplorer(t, h, http.MethodGet, "/admin/explorer/sales?spend_hours=24", "operator-key"))
+	if body["spend_truncated"] != false {
+		t.Fatalf("boundary outside window flagged truncated")
+	}
+}

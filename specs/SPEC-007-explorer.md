@@ -1,6 +1,6 @@
 # SPEC-007 — Internal Operator Protocol Explorer
 
-**Version:** 0.5.3
+**Version:** 0.5.4
 **Status:** Implemented & shipped — the coordinator `internal/explorer` package enforces this spec's read-only + typed-path MUSTs (served at `/admin/explorer/*`). Restored to the canonical `specs/` root on 2026-07-10 (corpus-hygiene pass) from `specs/design/spec-007/`, where the supporting design, operator-decision, and audit records remain.
 
 Dependency lines: depends on `specs/SPEC-002-coordinator.md`, `specs/SPEC-005-billing.md`, `specs/SPEC-006-buyer-api.md`, `specs/design/spec-007/SPEC-007-explorer-design.md`, and `specs/design/spec-007/SPEC-007-operator-decisions.md`.
@@ -12,6 +12,7 @@ settlement mutator. It is not a parallel analytics store.
 ## 1. Change log
 | Version | Date | Author | Summary |
 |---|---|---|---|
+| v0.5.4 | 2026-12-14 | docs+impl (#240) | Adds §5.15 `GET /admin/explorer/sales`: an operator-only, read-only direct-sales summary over the coordinator prepaid tables (credited top-ups by rail and UTC day, card refunds, new paying accounts, latest payments, top accounts, dispute totals, prepaid balance totals, charged usage by hour and model) with best-effort gateway buyer counts. The charged-usage scan is row-bounded and reports `spend_truncated`. No change to existing endpoints. |
 | v0.5.3 | 2026-11-16 | docs+impl (Related: #2338) | Multi-model providers (SPEC-002-R011): `pool.models_available` lists every warm-set entry's model, as the `/poolz` summary does, while the provider counts and slot totals stay per provider session. Each provider row in `/admin/explorer/providers` and the provider detail adds `warm_models`, one object per entry (primary first) with `model_id`, `primary`, `state`, `slots_total` and `slots_free`, empty when the provider reports no warm set. The new fields sit behind the same operator bearer as every explorer data route and carry the privacy tags of the neighbouring `model_id` and slot fields. |
 | v0.5.2 | 2026-10-13 | docs (#1793) | §12.3: lookups by `request_id` on `ledger_request_credits` use the unique `(request_id, attempt_n, provider_id)` key. SPEC-005 v0.6.20 dropped the redundant `idx_lrc_request` (SPEC-022 R-15.10). No explorer behavior changes. |
 | v0.5.1 | 2026-07-29 | docs+impl (B1) | Consumer note for SPEC-002 v1.5.6 `request_log.ttft_ms` / `request_log.decode_ms`: these nullable coordinator-observed provider timing columns are internal observability data. SPEC-007 MAY surface them in future operator-only views, but v0.5.1 does not require a response-schema expansion. |
@@ -1196,6 +1197,116 @@ Timeout:
 Error behavior:
 - Gateway failure MUST return 200 with `partial=true` when local events are available.
 - Local timeout MUST return 408.
+### 5.15 `GET /admin/explorer/sales`
+Method and path:
+- `GET /admin/explorer/sales`.
+Purpose:
+- Return direct-sales aggregates from the coordinator prepaid tables for the
+  operator sales dashboard: credited top-ups by payment rail, refunds,
+  disputes, new paying accounts, prepaid balances and charged usage.
+Headers:
+- `Authorization: Bearer <coordinator operator bearer>` is required.
+Query parameters:
+- `days`: optional integer, default 35, min 1, max 90. Window for
+  `daily_payments`, `daily_refunds` and `new_payers`.
+- `spend_hours`: optional integer, default 49, min 1, max 168. Window for
+  `hourly_spend`.
+- `exclude_account`: optional, repeatable or comma-separated account ids,
+  max 50, each matching `^[A-Za-z0-9_:.@-]{1,128}$`. Excluded accounts are left
+  out of every aggregate. Values MUST be bound as SQL parameters.
+- `include_gateway`: optional boolean, default `true`, parsed as a Go
+  `strconv.ParseBool` value (`1`, `t`, `true`, `0`, `f`, `false`, any case).
+  Any other value MUST return 400.
+Window contract:
+- Days and hours are UTC and compared as RFC3339 string prefixes.
+- `top_accounts` always covers the last 30 days. `recent_payments` is the
+  latest 50 credited payments regardless of `days`. Both are reported in
+  `window`.
+- The `prepaid_payments` queries filter and sort on
+  `COALESCE(NULLIF(closed_at_utc, ''), created_at_utc)`, which no index covers,
+  so they scan the deposits table (one row per deposit). The explorer query
+  timeout bounds them; a large deposit table would need an index.
+- `prepaid_holds` has no time index. The `hourly_spend` scan MUST read at most
+  the newest `holds_row_window` rowids before filtering on time. When the
+  newest skipped row is still inside the spend window, the response MUST set
+  `spend_truncated=true` and `partial=true`. `hourly_spend` also includes
+  prepaid `routed_billing_charges` (indexed by `charged_at`) and succeeded
+  prepaid `media_billing_charges`, each net of `promo_credit_charges`.
+- `balances.spent_credits` drives from `prepaid_balances` using the per-account
+  indexes (`idx_routed_charges_account`, `idx_media_charges_account`,
+  `idx_plan_fee_charges_account_end`) and the `promo_credit_charges`
+  `UNIQUE(account_id, request_id, source_type)` key to sum
+  `prepaid_balances.spent_credits`, prepaid `routed_billing_charges`, succeeded
+  prepaid `media_billing_charges`, and `plan_fee_charges`. Routed and media
+  charges MUST be netted per charge against the promo row for the same request
+  and source type (floored at 0 per charge), as in `hourly_spend`; promo on
+  allowance-funded charges MUST NOT reduce prepaid spend. Bounded
+  by `explorer.query_timeout_ms`. At very large per-account request history, a
+  persisted per-account rollup in `billing` would replace the per-account sum.
+- `plans` reports active `plan_subscriptions` grouped by tier.
+- Refunds are cumulative per payment intent and are dated to the latest refund
+  (`window.refunds_dated_by = "latest_refund"`).
+Rail classification (credited `prepaid_payments` rows):
+- `card`: `payer = 'stripe'`.
+- `usdc_direct`: `0x` payer with a `tx:` nonce (direct and Base HD deposits).
+- `x402`: any other `0x` payer.
+- `tron`: lowercased base58 payer (`t...`) with a `tx:` nonce and a non-`0x` `pay_to`.
+- `other`: anything else. A new deposit source MUST NOT be counted as an
+  existing rail.
+Response schema:
+```json
+{
+  "checked_at_utc": "string",
+  "window": {
+    "days": 35,
+    "since_day_utc": "string",
+    "spend_hours": 49,
+    "since_hour_utc": "string",
+    "holds_row_window": 300000,
+    "top_accounts_days": 30,
+    "recent_payments_limit": 50,
+    "refunds_dated_by": "latest_refund"
+  },
+  "excluded_accounts": 0,
+  "balances": {"accounts": 0, "paying_accounts": 0, "paid_credits": 0, "spent_credits": 0},
+  "daily_payments": [{"day": "string", "rail": "card|x402|usdc_direct|tron|other", "payments": 0, "credits": 0, "payers": 0}],
+  "daily_refunds": [{"day": "string", "refunded_credits": 0}],
+  "new_payers": [{"day": "string", "new_payers": 0}],
+  "recent_payments": [{"ts": "string", "rail": "card|x402|usdc_direct|tron|other", "credits": 0, "account_id": "string"}],
+  "top_accounts": [{"account_id": "string", "paid_credits": 0, "payments": 0, "last_paid": "string"}],
+  "disputes": [{"status": "open|won|lost", "n": 0, "credits": 0, "shortfall_credits": 0}],
+  "plans": [{"tier": "starter|builder|pro|max", "active": 0, "price_credits": 0}],
+  "hourly_spend": [{"hour": "string", "model": "string", "requests": 0, "credits": 0, "accounts": 0}],
+  "spend_truncated": false,
+  "buyers": {"active_accounts_window": 0, "new_accounts_window": 0, "active_api_keys": 0, "error": null},
+  "partial": false
+}
+```
+`buyers` carries the gateway's buyer counts when the gateway answered; its
+`error` field passes through the gateway health payload's own `error` value.
+`buyers` is an empty object `{}` when the gateway is not configured, when
+`include_gateway` is false, or when the gateway call fails.
+Credits are micro-USD. The response MUST NOT include payment intent ids,
+transaction hashes, payer or pay-to addresses, or buyer IPs.
+Underlying coordinator sources:
+- `prepaid_balances`.
+- `prepaid_payments`.
+- `prepaid_stripe_payments`.
+- `prepaid_stripe_disputes`.
+- `prepaid_holds`.
+- `routed_billing_charges`.
+- `media_billing_charges`.
+- `promo_credit_charges`.
+- `plan_subscriptions`.
+- `plan_fee_charges`.
+Underlying gateway endpoint:
+- `GET /admin/explorer/health` (buyer counts only, as for §5.4).
+Timeout:
+- The explorer query timeout (`explorer.query_timeout_ms`).
+Error behavior:
+- Invalid `days`, `spend_hours`, `exclude_account` or `include_gateway` MUST return 400.
+- Gateway failure MUST return 200 with `partial=true` and empty `buyers`.
+- Methods other than GET MUST NOT be served (404, as for other explorer read paths).
 ## 6. Read-only endpoint surface (gateway)
 ### 6.1 Common gateway endpoint contract
 Gateway explorer endpoints live under `/admin/explorer/*` on the gateway. Gateway explorer endpoints are explorer-facing only. Gateway explorer endpoints are not part of the public buyer-facing surface in SPEC-006.

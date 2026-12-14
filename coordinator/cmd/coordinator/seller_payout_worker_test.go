@@ -131,8 +131,14 @@ func TestLoadSellerTreasurySigner(t *testing.T) {
 	if _, err := loadSellerTreasurySigner(p); err == nil {
 		t.Fatal("empty path must be refused")
 	}
-	if done := startSellerPayoutWorker(context.Background(), &config.Config{}, nil, sellerPayoutRuntime{}, zerolog.Nop()); done != nil {
+	if done := startSellerPayoutWorker(context.Background(), &config.Config{}, nil, &sellerPayoutRuntime{}, zerolog.Nop()); done != nil {
 		t.Fatal("disabled worker must not start")
+	}
+	on := &config.Config{}
+	on.Payout.Enabled, on.Payout.SellerWorker.Enabled = true, true
+	rt := &sellerPayoutRuntime{verifier: &payout.BaseTransferVerifier{}}
+	if done := startSellerPayoutWorker(context.Background(), on, nil, rt, zerolog.Nop()); done != nil || rt.verifier != nil {
+		t.Fatal("enabled worker that cannot start must clear the verifier (routes 503)")
 	}
 	waitSellerPayoutWorker(nil, time.Millisecond)
 }

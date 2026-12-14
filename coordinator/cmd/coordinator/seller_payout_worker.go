@@ -92,13 +92,16 @@ func zeroBytes(b []byte) {
 
 // startSellerPayoutWorker runs the sponsored seller payout executor when
 // payout.seller_worker.enabled is set and the runtime resolved a matching
-// signer. Anything else leaves it off (fail-closed).
-func startSellerPayoutWorker(ctx context.Context, cfg *config.Config, store *billing.Store, rt sellerPayoutRuntime, logger zerolog.Logger) <-chan struct{} {
-	if cfg == nil || !cfg.Payout.Enabled || !cfg.Payout.SellerWorker.Enabled {
+// signer. Anything else leaves it off (fail-closed) and clears rt.verifier so
+// the seller routes 503 instead of serving with submissions locked out. Call it
+// before building the routed-billing handler.
+func startSellerPayoutWorker(ctx context.Context, cfg *config.Config, store *billing.Store, rt *sellerPayoutRuntime, logger zerolog.Logger) <-chan struct{} {
+	if cfg == nil || rt == nil || !cfg.Payout.Enabled || !cfg.Payout.SellerWorker.Enabled {
 		return nil
 	}
 	sub := logger.With().Str("subsystem", "seller_payout_worker").Logger()
 	if store == nil || rt.signer == nil || rt.verifier == nil || len(rt.rpcs) < 2 {
+		rt.verifier = nil
 		sub.Error().Msg("seller payout worker disabled: signer, verifier or rpcs unavailable (fail-closed)")
 		return nil
 	}
@@ -118,6 +121,7 @@ func startSellerPayoutWorker(ctx context.Context, cfg *config.Config, store *bil
 		Logger:            sub,
 	})
 	if err != nil {
+		rt.verifier = nil
 		sub.Error().Err(err).Msg("seller payout worker disabled (fail-closed)")
 		return nil
 	}

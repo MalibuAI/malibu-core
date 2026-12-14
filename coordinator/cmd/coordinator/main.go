@@ -1361,8 +1361,8 @@ func runCoordinator() (exitCode int) {
 	// session fail-closes before the SPEC-047-R003 hold is visible.
 	providerMux.Handle("/v1/pool/check", buyerServer.Handler())
 	sellerRuntime := resolveSellerPayoutRuntime(&cfg, logger.With().Str("subsystem", "routed_billing").Logger(), loadSellerTreasurySigner)
+	sellerWorkerDone := startSellerPayoutWorker(shutdownCtx, &cfg, billingStore, &sellerRuntime, logger)
 	routedBillingHandler := newRoutedBillingHandler(&cfg, billingStore, buyerServer, sellerRuntime, logger)
-	sellerWorkerDone := startSellerPayoutWorker(shutdownCtx, &cfg, billingStore, sellerRuntime, logger)
 	if routedBillingHandler != nil {
 		providerMux.Handle(routedbilling.Prefix, withMoneySQLiteActivity(routedBillingHandler, moneySQLiteActivity))
 		providerMux.Handle(routedbilling.SellerLedgerPrefix, withMoneySQLiteActivity(routedBillingHandler, moneySQLiteActivity))

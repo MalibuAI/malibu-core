@@ -1706,6 +1706,34 @@
         "issue": "https://github.com/Augustas11/macprovider/issues/614",
         "rationale": "SPEC-055 v0.1.0 covers Stage 1 of the isolated FLOP Pioneer Leaderboard, canonical ss58/sr25519 module, anti-wash clustering and hard gates, claim/opt-out protocol, and zero-DB-read public projection. Stage 2 routed-execution attribution and live production rollout remain pending."
       }
+    },
+    {
+      "spec_id": "SPEC-056",
+      "title": "Seller API-Key & Quota Marketplace",
+      "path": "specs/SPEC-056-seller-marketplace.md",
+      "status": "draft",
+      "owner": "@Augustas11",
+      "authority_domains": [
+        "seller-marketplace"
+      ],
+      "supersedes": [],
+      "depends_on": [
+        "SPEC-005",
+        "SPEC-006",
+        "SPEC-052"
+      ],
+      "implementation_status": "partial",
+      "production_status": "not-deployed",
+      "last_reconciled_commit": null,
+      "last_reconciled_at": null,
+      "evidence": [],
+      "requirement_id_migration": "complete",
+      "gap": {
+        "verdict": "DECISION_REQUIRED",
+        "owner": "@Augustas11",
+        "issue": "https://github.com/Augustas11/macprovider/issues/2804",
+        "rationale": "SPEC-056 v0.1.0 documents the seller marketplace contract. The key vault, provider allowlist, prober and the Coordinator seller ledger (SPEC-005 Appendix H) are on main; the intake path, the public /v1/seller/* Gateway routes, order book, passive health machine, seller_marketplace.enabled switch and payout broadcaster are not yet implemented, and nothing is deployed."
+      }
     }
   ],
   "requirements": [
@@ -17572,6 +17600,130 @@
         "owner": "@Augustas11",
         "issue": "https://github.com/Augustas11/macprovider/issues/614",
         "rationale": "Zero-DB-read public projection and internal routing weights verified by unit tests; pending live production rollout."
+      }
+    },
+    {
+      "requirement_id": "SPEC-056-R001",
+      "spec_id": "SPEC-056",
+      "state": "pending",
+      "implementation": [
+        "gateway/internal/sellermarket/vault.go:NewVaultFromEnv",
+        "gateway/internal/sellermarket/providers.go:NewIsolatedSellerHTTPClient"
+      ],
+      "tests": [
+        "gateway/internal/sellermarket/vault_providers_test.go:TestVaultEnvelopeEncryptionAndCanaryRedaction",
+        "gateway/internal/sellermarket/vault_providers_test.go:TestDecodeKEKAndNewVaultFromEnv",
+        "gateway/internal/sellermarket/vault_providers_test.go:TestResolvePublicDialIPsBlocksPrivateTargets",
+        "gateway/internal/sellermarket/vault_providers_test.go:TestIsolatedSellerHTTPClientEnforcesAllowlistEvenWithProxy"
+      ],
+      "journeys": [],
+      "evidence": [],
+      "gap": {
+        "verdict": "DECISION_REQUIRED",
+        "owner": "@Augustas11",
+        "issue": "https://github.com/Augustas11/macprovider/issues/2804",
+        "rationale": "Envelope vault, keyed fingerprint and isolated seller HTTP client are on main with unit tests; not deployed."
+      }
+    },
+    {
+      "requirement_id": "SPEC-056-R002",
+      "spec_id": "SPEC-056",
+      "state": "pending",
+      "implementation": [
+        "gateway/internal/sellermarket/providers.go:CuratedProviders",
+        "gateway/internal/sellermarket/probe.go:ProbeModel"
+      ],
+      "tests": [
+        "gateway/internal/sellermarket/vault_providers_test.go:TestCuratedProvidersAndSSRFGuard",
+        "gateway/internal/sellermarket/vault_providers_test.go:TestProberLiveCheckAndRedirectBlock",
+        "gateway/internal/sellermarket/vault_providers_test.go:TestDynamicCatalogProviderMappingAndProtocolGuard"
+      ],
+      "journeys": [],
+      "evidence": [],
+      "gap": {
+        "verdict": "DECISION_REQUIRED",
+        "owner": "@Augustas11",
+        "issue": "https://github.com/Augustas11/macprovider/issues/2804",
+        "rationale": "Allowlist (direct Anthropic gated) and 1-request prober are on main with unit tests; no public discover route serves them yet."
+      }
+    },
+    {
+      "requirement_id": "SPEC-056-R003",
+      "spec_id": "SPEC-056",
+      "state": "pending",
+      "implementation": [],
+      "tests": [],
+      "journeys": [],
+      "evidence": [],
+      "gap": {
+        "verdict": "DECISION_REQUIRED",
+        "owner": "@Augustas11",
+        "issue": "https://github.com/Augustas11/macprovider/issues/2804",
+        "rationale": "Public /v1/seller/* routes, SIWE ml_seller_ keys and Console seller auth are not implemented on main."
+      }
+    },
+    {
+      "requirement_id": "SPEC-056-R004",
+      "spec_id": "SPEC-056",
+      "state": "pending",
+      "implementation": [],
+      "tests": [],
+      "journeys": [],
+      "evidence": [],
+      "gap": {
+        "verdict": "DECISION_REQUIRED",
+        "owner": "@Augustas11",
+        "issue": "https://github.com/Augustas11/macprovider/issues/2804",
+        "rationale": "Dual pricing, in-memory order book, route eligibility and passive health/backoff are not implemented on main."
+      }
+    },
+    {
+      "requirement_id": "SPEC-056-R005",
+      "spec_id": "SPEC-056",
+      "state": "pending",
+      "implementation": [
+        "coordinator/internal/billing/seller_ledger.go:RequestSellerPayout",
+        "coordinator/internal/routedbilling/seller_ledger_http.go:serveSellerLedger",
+        "coordinator/internal/payout/base_transfer_verifier.go:VerifyBaseUSDCTransfer"
+      ],
+      "tests": [
+        "coordinator/internal/billing/seller_ledger_test.go:TestSellerLedgerInstantAccrual",
+        "coordinator/internal/billing/seller_ledger_test.go:TestSellerLedgerWithdrawCapsAndProof",
+        "coordinator/internal/billing/seller_ledger_test.go:TestSellerLedgerSelfDealingMixedCaseOtherWallet",
+        "coordinator/internal/routedbilling/seller_ledger_http_test.go:TestSellerLedgerHTTPRoutesAndLifecycle",
+        "coordinator/internal/payout/base_transfer_verifier_test.go:TestBaseTransferVerifier"
+      ],
+      "journeys": [],
+      "evidence": [],
+      "gap": {
+        "verdict": "DECISION_REQUIRED",
+        "owner": "@Augustas11",
+        "issue": "https://github.com/Augustas11/macprovider/issues/2804",
+        "rationale": "Coordinator seller ledger (SPEC-005 Appendix H) and multi-RPC verifier are on main with unit and golden tests; not deployed."
+      }
+    },
+    {
+      "requirement_id": "SPEC-056-R006",
+      "spec_id": "SPEC-056",
+      "state": "pending",
+      "implementation": [
+        "coordinator/cmd/coordinator/routed_billing.go:resolveSellerVerifierAndTreasury",
+        "coordinator/internal/billing/seller_ledger.go:OperatorReleaseDroppedSubmittedPayout",
+        "coordinator/internal/payout/base_transfer_verifier.go:VerifyBaseTxInvalidated"
+      ],
+      "tests": [
+        "coordinator/cmd/coordinator/routed_billing_test.go:TestValidSellerTreasuryAddress",
+        "coordinator/cmd/coordinator/routed_billing_test.go:TestNewSellerTransferVerifierFailClosedSPKIAndHTTPS",
+        "coordinator/internal/billing/seller_ledger_test.go:TestSellerLedgerReleaseDropped",
+        "coordinator/internal/payout/base_transfer_verifier_test.go:TestBaseTransferVerifier_VerifyBaseTxInvalidated"
+      ],
+      "journeys": [],
+      "evidence": [],
+      "gap": {
+        "verdict": "DECISION_REQUIRED",
+        "owner": "@Augustas11",
+        "issue": "https://github.com/Augustas11/macprovider/issues/2804",
+        "rationale": "Treasury/verifier fail-closed startup checks and the dropped-payout runbook are on main; seller_marketplace.enabled and the payout broadcaster are not implemented."
       }
     }
   ]

@@ -1214,7 +1214,9 @@ Query parameters:
 - `exclude_account`: optional, repeatable or comma-separated account ids,
   max 50, each matching `^[A-Za-z0-9_:.@-]{1,128}$`. Excluded accounts are left
   out of every aggregate. Values MUST be bound as SQL parameters.
-- `include_gateway`: optional boolean, default `true`.
+- `include_gateway`: optional boolean, default `true`, parsed as a Go
+  `strconv.ParseBool` value (`1`, `t`, `true`, `0`, `f`, `false`, any case).
+  Any other value MUST return 400.
 Window contract:
 - Days and hours are UTC and compared as RFC3339 string prefixes.
 - `top_accounts` always covers the last 30 days. `recent_payments` is the
@@ -1259,6 +1261,10 @@ Response schema:
   "partial": false
 }
 ```
+`buyers` carries the gateway's buyer counts when the gateway answered; its
+`error` field passes through the gateway health payload's own `error` value.
+`buyers` is an empty object `{}` when the gateway is not configured, when
+`include_gateway` is false, or when the gateway call fails.
 Credits are micro-USD. The response MUST NOT include payment intent ids,
 transaction hashes, payer or pay-to addresses, or buyer IPs.
 Underlying coordinator sources:
@@ -1272,7 +1278,7 @@ Underlying gateway endpoint:
 Timeout:
 - The explorer query timeout (`explorer.query_timeout_ms`).
 Error behavior:
-- Invalid `days`, `spend_hours` or `exclude_account` MUST return 400.
+- Invalid `days`, `spend_hours`, `exclude_account` or `include_gateway` MUST return 400.
 - Gateway failure MUST return 200 with `partial=true` and empty `buyers`.
 - Methods other than GET MUST NOT be served.
 ## 6. Read-only endpoint surface (gateway)

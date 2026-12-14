@@ -45,15 +45,23 @@ const salesRailSQL = `CASE
 const salesPaidAtSQL = `COALESCE(NULLIF(closed_at_utc, ''), created_at_utc)`
 
 type salesParams struct {
-	days       int
-	spendHours int
-	exclude    []string
-	now        time.Time
+	days           int
+	spendHours     int
+	exclude        []string
+	includeGateway bool
+	now            time.Time
 }
 
 func parseSalesParams(r *http.Request, now time.Time) (salesParams, error) {
 	q := r.URL.Query()
-	p := salesParams{days: salesDefaultDays, spendHours: salesDefaultSpendHours, now: now.UTC()}
+	p := salesParams{days: salesDefaultDays, spendHours: salesDefaultSpendHours, includeGateway: true, now: now.UTC()}
+	if raw := q.Get("include_gateway"); raw != "" {
+		b, err := strconv.ParseBool(raw)
+		if err != nil {
+			return p, errors.New("invalid include_gateway")
+		}
+		p.includeGateway = b
+	}
 	if raw := q.Get("days"); raw != "" {
 		n, err := strconv.Atoi(raw)
 		if err != nil || n <= 0 || n > salesMaxDays {
@@ -234,7 +242,7 @@ func (h *Handler) handleSales(ctx context.Context, w http.ResponseWriter, r *htt
 	// Signups and active buyers live in the gateway; best effort, like /overview.
 	partial := false
 	buyers := map[string]any{}
-	if h.cfg.Explorer.GatewayBaseURL != "" && r.URL.Query().Get("include_gateway") != "false" {
+	if h.cfg.Explorer.GatewayBaseURL != "" && params.includeGateway {
 		status, httpStatus, err := h.fetchGatewayJSONStatus(r, "/admin/explorer/health")
 		if err != nil || httpStatus < 200 || httpStatus >= 300 {
 			partial = true

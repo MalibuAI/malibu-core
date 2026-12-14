@@ -168,6 +168,7 @@ func TestSalesRequiresBearerAndRejectsBadParams(t *testing.T) {
 		t.Fatalf("POST accepted")
 	}
 	for _, q := range []string{
+		"include_gateway=maybe",
 		"days=0", "days=91", "days=x", "spend_hours=169", "spend_hours=-1",
 		"exclude_account=" + "x%27)%20OR%201%3D1%20--",
 		"exclude_account=" + strings.Repeat("a", 129),
@@ -223,6 +224,11 @@ func TestSalesIncludesGatewayBuyersAndMarksPartial(t *testing.T) {
 	resp := requestExplorer(t, h, http.MethodGet, "/admin/explorer/sales", "operator-key")
 	if resp.Code != http.StatusOK || decodeObject(t, resp)["partial"] != true {
 		t.Fatalf("gateway failure should be partial: %d %s", resp.Code, resp.Body.String())
+	}
+	// include_gateway=0 parses as false: no gateway call, so no partial.
+	resp = requestExplorer(t, h, http.MethodGet, "/admin/explorer/sales?include_gateway=0", "operator-key")
+	if body := decodeObject(t, resp); body["partial"] != false || len(body["buyers"].(map[string]any)) != 0 {
+		t.Fatalf("include_gateway=0 still called the gateway: %s", resp.Body.String())
 	}
 }
 

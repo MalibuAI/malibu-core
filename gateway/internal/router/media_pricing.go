@@ -40,11 +40,11 @@ const (
 	// mediaPricingMaxAge bounds how long a table that could not be
 	// refreshed (transport error, other upstream failure) is still used.
 	mediaPricingMaxAge = 300 * time.Second
-	// mediaPricingFetchTimeout bounds one background fetch of the
-	// coordinator table; mediaPricingColdFetchTimeout bounds the fetch a
-	// listing waits for when the gateway has no usable copy at all.
-	mediaPricingFetchTimeout     = 3 * time.Second
-	mediaPricingColdFetchTimeout = time.Second
+	// mediaPricingFetchTimeout bounds one (background) fetch of the
+	// coordinator table; mediaPricingColdWait bounds how long a listing
+	// waits for it when the gateway has no usable copy at all.
+	mediaPricingFetchTimeout = 3 * time.Second
+	mediaPricingColdWait     = time.Second
 	// mediaRateCardMaxBytes bounds the coordinator document.
 	mediaRateCardMaxBytes = 1 << 20
 	// mediaPricingRetryBackoff spaces fetches after a failure so a
@@ -139,6 +139,7 @@ type mediaPricingState struct {
 	readAt   time.Time // last successful read of parsed
 	retryAt  time.Time // no fetch before this after a failure
 	fetching bool
+	done     chan struct{} // closed when the refresh in flight ends
 	// async runs a background refresh; nil means a new goroutine. Tests
 	// set it to run inline.
 	async func(func())
@@ -158,12 +159,22 @@ func parseMediaRateCard(body []byte) (*mediaPricing, bool) {
 		return nil, false
 	}
 	out := &mediaPricing{usdPerM: doc.USDPerMillionCredits, digest: doc.Digest, models: make(map[string]mediaRateCardModel, len(doc.Models))}
+	var dropped []string
 	for id, m := range doc.Models {
 		// A model entry that does not validate is left out (that model is
 		// listed without pricing); the rest of the table still applies.
 		if validMediaRateCardEntry(id, m) {
 			out.models[id] = m
+		} else {
+			dropped = append(dropped, id)
 		}
+	}
+	if len(dropped) > 0 {
+		sort.Strings(dropped)
+		if len(dropped) > 20 {
+			dropped = dropped[:20]
+		}
+		slog.Warn("media rate card entries failed validation; those models are listed without prices", "models", dropped)
 	}
 	return out, true
 }
@@ -232,25 +243,43 @@ func (s *Server) currentMediaPricing() *mediaPricing {
 		return p
 	}
 	usable := st.usableLocked(now)
-	if st.fetching || (now.Before(st.retryAt) && st.retryAt.Sub(now) <= mediaPricingRetryBackoff) {
-		st.mu.Unlock()
-		return usable
-	}
-	st.fetching = true
-	async := st.async
-	st.mu.Unlock()
-
-	if usable != nil {
-		// Stale but within the hard age bound: answer with it and refresh
-		// off the request path.
+	if !st.fetching && !(now.Before(st.retryAt) && st.retryAt.Sub(now) <= mediaPricingRetryBackoff) {
+		// One refresh at a time, always off the request path and bounded
+		// by mediaPricingFetchTimeout.
+		st.fetching = true
+		st.done = make(chan struct{})
+		async := st.async
 		if async == nil {
 			async = func(f func()) { go f() }
 		}
-		async(func() { s.refreshMediaPricing(mediaPricingFetchTimeout) })
+		done := st.done
+		st.mu.Unlock()
+		async(func() {
+			defer close(done)
+			s.refreshMediaPricing(mediaPricingFetchTimeout)
+		})
+		st.mu.Lock()
+	}
+	if usable != nil {
+		st.mu.Unlock()
 		return usable
 	}
-	// No usable copy: wait briefly for one rather than list no prices.
-	s.refreshMediaPricing(mediaPricingColdFetchTimeout)
+	if !st.fetching {
+		p := st.usableLocked(mediaPricingNow(s))
+		st.mu.Unlock()
+		return p
+	}
+	done := st.done
+	st.mu.Unlock()
+	// No usable copy: wait briefly for the refresh in flight rather than
+	// list no prices. Every cold caller waits on the same refresh.
+	t := time.NewTimer(mediaPricingColdWait)
+	defer t.Stop()
+	select {
+	case <-done:
+	case <-t.C:
+		return nil
+	}
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	return st.usableLocked(mediaPricingNow(s))

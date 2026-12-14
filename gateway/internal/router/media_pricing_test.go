@@ -331,3 +331,48 @@ func TestParseMediaRateCardRejectsUnusableDocuments(t *testing.T) {
 		t.Fatalf("rounded pricing = %#v", got)
 	}
 }
+
+func TestMediaPricingBackgroundRefreshAndSlowColdFetch(t *testing.T) {
+	var delay atomic.Int64
+	var credits atomic.Int64
+	credits.Store(80000)
+	s, now := mediaPricingClockServer(t, func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(time.Duration(delay.Load()))
+		_, _ = fmt.Fprintf(w, mediaPricingTinyCard, credits.Load())
+	})
+	s.mediaPricing.async = nil // the production goroutine path
+
+	// A coordinator slower than the cold wait: the first listing gives up
+	// after mediaPricingColdWait, but the refresh still lands.
+	delay.Store(int64(mediaPricingColdWait + 500*time.Millisecond))
+	start := time.Now()
+	if got := s.currentMediaPricing(); got != nil {
+		t.Fatalf("slow cold fetch answered early: %d", mediaPricingRate(got))
+	}
+	if waited := time.Since(start); waited < mediaPricingColdWait-100*time.Millisecond || waited > mediaPricingFetchTimeout {
+		t.Fatalf("cold wait = %v", waited)
+	}
+	waitForMediaRate(t, s, 80000)
+
+	// A stale copy answers at once while a goroutine refreshes it.
+	delay.Store(int64(200 * time.Millisecond))
+	credits.Store(90000)
+	*now = now.Add(mediaPricingTTL + time.Second)
+	start = time.Now()
+	if got := mediaPricingRate(s.currentMediaPricing()); got != 80000 || time.Since(start) > 100*time.Millisecond {
+		t.Fatalf("stale answer = %d after %v", got, time.Since(start))
+	}
+	waitForMediaRate(t, s, 90000)
+}
+
+func waitForMediaRate(t *testing.T, s *Server, want int64) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if got := mediaPricingRate(s.currentMediaPricing()); got == want {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("price never reached %d", want)
+}

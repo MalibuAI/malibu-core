@@ -599,6 +599,9 @@ func (s *Server) handleEHBPTEERequest(
 		if admitErr.Status == http.StatusPaymentRequired && subject.AccountID != "" {
 			s.maybeProbeAccountFundingAsync(subject.AccountID)
 		}
+		if admitErr.Code == "plan_slots_busy" {
+			setConcurrencyRateLimitHeaders(w, unlimitedSlotsPerAccount, 0, concurrencyRetryAfterSeconds, s.now())
+		}
 		demand.markGatewayFailure(admitErr.Status, admitErr.Code)
 		writeError(w, admitErr.Status, admitErr.Type, admitErr.Code, admitErr.Message)
 		return
@@ -655,6 +658,13 @@ func (s *Server) handleEHBPTEERequest(
 		})
 		s.sealSettlementEffect(journal.Key{AccountID: subject.AccountID, RequestID: reqID, Effect: journal.EffectRoutedDispatch}, journal.SealSettled)
 		_ = cErr
+	}
+
+	if admitResp.UnlimitedApplied {
+		closeHold(0, 0, false, "unlimited_unsupported_on_ehbp")
+		demand.markGatewayFailure(http.StatusServiceUnavailable, "unlimited_capacity_unavailable")
+		writeError(w, http.StatusServiceUnavailable, "server_error", "unlimited_capacity_unavailable", "Unlimited plan is not available on this route")
+		return
 	}
 
 	if err := s.journal.WriteEffect(journal.Record{

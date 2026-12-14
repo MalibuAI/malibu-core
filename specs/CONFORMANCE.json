@@ -1732,7 +1732,7 @@
         "verdict": "DECISION_REQUIRED",
         "owner": "@Augustas11",
         "issue": "https://github.com/Augustas11/macprovider/issues/2804",
-        "rationale": "SPEC-056 v0.2.0: the key vault, provider allowlist, prober, order book, seller routing and the public /v1/seller/* Gateway routes are on main, with the Coordinator seller ledger (SPEC-005 Appendix H). The Gateway startup wiring (seller_marketplace.enabled) and the ml_seller_ guard on buyer routes are not yet on main; the seller payout worker is on main but off, and nothing is deployed."
+        "rationale": "SPEC-056 v0.2.2: the key vault, provider allowlist, prober, order book, seller routing and the public /v1/seller/* Gateway routes are on main, with the Coordinator seller ledger (SPEC-005 Appendix H), which locks a bound payout wallet. The Gateway startup wiring (seller_marketplace.enabled) is not yet on main; the seller payout worker is on main but off, and nothing is deployed."
       }
     }
   ],
@@ -17659,7 +17659,11 @@
         "gateway/internal/router/seller_api_probe.go:handleSellerCheckAgain",
         "gateway/internal/router/seller_api_ledger.go:handleSellerEarnings",
         "gateway/internal/router/seller_api_ledger.go:handleSellerWithdraw",
-        "gateway/internal/sellermarket/siwe.go:VerifySIWEAndMintKey"
+        "gateway/internal/sellermarket/siwe.go:VerifySIWEAndMintKey",
+        "gateway/internal/router/seller_bind.go:issueSellerBindTicket",
+        "gateway/internal/router/seller_bind.go:sellerWalletBound",
+        "gateway/internal/sellermarket/bind_ticket.go:ConsumeBindTicket",
+        "gateway/internal/router/auth_helpers.go:requireBearer"
       ],
       "tests": [
         "gateway/internal/router/seller_api_test.go:TestSellerAPIConsoleOfferLifecycle",
@@ -17668,7 +17672,10 @@
         "gateway/internal/router/seller_api_test.go:TestSellerAPIConsoleWalletBindNeedsSignature",
         "gateway/internal/router/seller_api_test.go:TestSellerAPILedgerDownFailsClosed",
         "gateway/internal/router/seller_api_test.go:TestSellerWithdrawIsRateLimited",
-        "gateway/internal/router/seller_api_test.go:TestSellerSIWEErrorsSplitClientFromStore"
+        "gateway/internal/router/seller_api_test.go:TestSellerSIWEErrorsSplitClientFromStore",
+        "gateway/internal/router/seller_api_test.go:TestSellerBindOAuthIssuesFreshSignInTicket",
+        "gateway/internal/router/seller_api_test.go:TestSellerAPIWalletKeyMintBindsOwnWallet",
+        "gateway/internal/sellermarket/store_siwe_ledger_test.go:TestSellerBindTicketIsAccountBoundSingleUseAndShortLived"
       ],
       "journeys": [],
       "evidence": [],
@@ -17676,7 +17683,7 @@
         "verdict": "DECISION_REQUIRED",
         "owner": "@Augustas11",
         "issue": "https://github.com/Augustas11/macprovider/issues/2804",
-        "rationale": "The /v1/seller/* routes, SIWE ml_seller_ keys, signed and locked payout-wallet binding and the ledger proxies are on main with unit tests. They stay unreachable until the Gateway wiring turns the marketplace on; the ml_seller_ rejection on buyer routes ships with that wiring. Not deployed."
+        "rationale": "The /v1/seller/* routes, SIWE ml_seller_ keys, signed and locked payout-wallet binding (a Console first bind also needs a fresh GitHub sign-in), the ml_seller_ refusal on buyer routes and the ledger proxies are on main with unit tests. They stay unreachable until the Gateway wiring turns the marketplace on. Not deployed."
       }
     },
     {

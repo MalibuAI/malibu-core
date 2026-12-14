@@ -16,6 +16,7 @@ import (
 
 	"github.com/augstar/macprovider-gateway/internal/auth"
 	"github.com/augstar/macprovider-gateway/internal/notifications"
+	"github.com/augstar/macprovider-gateway/internal/sellermarket"
 	"github.com/augstar/macprovider-gateway/internal/storage"
 )
 
@@ -538,6 +539,11 @@ func (s *Server) isFreeAccountBoundedForModel(accountID, model string) bool {
 	if s.isModelSharedExempt(model, accountID) {
 		return false
 	}
+	// An Unlimited subscriber's fee leaves a $0 balance; on the covered model
+	// it is a paying customer, not a free account.
+	if s.unlimitedEntitledFor(accountID, model) {
+		return false
+	}
 	return s.isFreeAccountBounded(accountID)
 }
 
@@ -638,7 +644,7 @@ func (s *Server) concurrencyLimitForModel(accountID, model string) int {
 		return s.cfg.Quotas.WholesaleAccountConcurrency
 	}
 	limit := s.cfg.Quotas.AccountConcurrency
-	if s.isInstantSignupBounded(accountID) {
+	if s.isInstantSignupBounded(accountID) && !s.unlimitedEntitledFor(accountID, model) {
 		limit = min(limit, s.cfg.Quotas.InstantSignupConcurrency)
 	}
 	if s.cfg.Quotas.FreeAccountConcurrency > 0 && s.isFreeAccountBoundedForModel(accountID, model) {
@@ -701,6 +707,10 @@ func (s *Server) requireBearer(w http.ResponseWriter, r *http.Request) (storage.
 	token, ok := extractBearerToken(header)
 	if !ok || token == "" {
 		writeError(w, http.StatusUnauthorized, "authentication_error", "missing_bearer_token", "Missing bearer token")
+		return storage.KeyValidation{}, false
+	}
+	if sellermarket.IsSellerAPIKey(token) { // SPEC-056: seller keys only manage offers and payouts
+		writeError(w, http.StatusForbidden, "permission_error", "seller_key_not_for_inference", "Seller keys (ml_seller_) can only use /v1/seller/* routes; use an account API key here")
 		return storage.KeyValidation{}, false
 	}
 	validation, err := s.keyMgr.Validate(r.Context(), s.store, token)

@@ -611,9 +611,9 @@ func demandTerminalFromOutcome(outcome string) (string, string) {
 		return "failure", "unsupported_context"
 	case "unsupported_tools":
 		return "failure", "unsupported_tools"
-	case "no_provider_available":
+	case "no_provider_available", "unlimited_capacity_unavailable":
 		return "failure", "all_providers_busy"
-	case "quota_exhausted", "account_request_rate_exceeded", "account_concurrency_exceeded", "demo_concurrency_exceeded":
+	case "quota_exhausted", "account_request_rate_exceeded", "account_concurrency_exceeded", "plan_slots_busy", "demo_concurrency_exceeded":
 		return "failure", normalizeDemandFailureReason(0, outcome)
 	default:
 		return "failure", "upstream_provider_failure"
@@ -644,7 +644,7 @@ func normalizeDemandFailureReason(status int, code string) string {
 		return "no_provider"
 	case "no_provider_available":
 		return "all_providers_busy"
-	case "routed_backend_busy":
+	case "routed_backend_busy", "unlimited_capacity_unavailable":
 		return "all_providers_busy"
 	case "quota_exhausted", "allowance_exhausted", "insufficient_balance", "key_budget_exceeded":
 		// allowance_exhausted is the coordinator's SPEC-050-R007 refusal once
@@ -656,7 +656,7 @@ func normalizeDemandFailureReason(status int, code string) string {
 		"routed_model_unpriced", "routed_backend_error", "duplicate_request_id",
 		"unsupported_media":
 		return "gateway_rejection"
-	case "account_request_rate_exceeded", "account_concurrency_exceeded", "demo_concurrency_exceeded":
+	case "account_request_rate_exceeded", "account_concurrency_exceeded", "plan_slots_busy", "demo_concurrency_exceeded":
 		return "tenant_concurrency_limited"
 	case "context_exceeds_capacity", "context_length_exceeded", "max_tokens_exceeded":
 		return "unsupported_context"
@@ -692,12 +692,12 @@ func normalizeProviderFailureReason(status int, code string) string {
 
 func knownDemandFailureCode(code string) bool {
 	switch code {
-	case "", "model_not_found", "no_provider_available", "routed_backend_busy", "quota_exhausted", "allowance_exhausted", "insufficient_balance", "key_budget_exceeded", "model_not_allowed_for_key",
+	case "", "model_not_found", "no_provider_available", "routed_backend_busy", "unlimited_capacity_unavailable", "quota_exhausted", "allowance_exhausted", "insufficient_balance", "key_budget_exceeded", "model_not_allowed_for_key",
 		"n_must_be_1", "invalid_request", "invalid_engine_selection",
 		"routed_model_demo_forbidden", "routed_model_wallet_session_forbidden",
 		"routed_model_endpoint_unsupported", "routed_model_billing_unsupported",
 		"routed_model_unpriced", "routed_backend_error", "duplicate_request_id", "unsupported_media",
-		"account_request_rate_exceeded", "account_concurrency_exceeded", "demo_concurrency_exceeded",
+		"account_request_rate_exceeded", "account_concurrency_exceeded", "plan_slots_busy", "demo_concurrency_exceeded",
 		"context_exceeds_capacity", "context_length_exceeded", "max_tokens_exceeded", "error_context_exceeded",
 		"unsupported_tools", "tool_calling_unsupported", "structured_output_unsupported",
 		"trust_rejected", "trust_pool_rejected", "pool_not_authorized", "pool_unavailable",

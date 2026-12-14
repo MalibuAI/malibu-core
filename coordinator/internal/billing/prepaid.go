@@ -217,6 +217,11 @@ func (s *Store) ensurePrepaidTables(ctx context.Context) error {
 	if err := s.ensureCryptoHeadroomTables(ctx); err != nil {
 		return err
 	}
+	// prepaidBalance counts Unlimited Plan fees as spent, so their ledger
+	// must exist with the prepaid tables.
+	if err := s.ensureUnlimitedPlanTables(ctx); err != nil {
+		return err
+	}
 	return s.ensurePrepaidStripeTables(ctx)
 }
 
@@ -235,7 +240,8 @@ SELECT COALESCE((SELECT paid_credits FROM prepaid_balances WHERE account_id = ?1
            COALESCE((SELECT SUM(gross_credits) FROM media_billing_charges WHERE account_id = ?1 AND funding = 'prepaid'), 0)
          - COALESCE((SELECT SUM(promo_credits) FROM promo_credit_charges WHERE account_id = ?1 AND source_type = 'media'), 0),
            0
-       ),
+       )
+     + COALESCE((SELECT SUM(price_credits) FROM plan_fee_charges WHERE account_id = ?1), 0),
        COALESCE((SELECT SUM(bound_credits) FROM prepaid_holds WHERE account_id = ?1 AND status <> 'charged'), 0)
      + COALESCE((
            SELECT SUM(MAX(rh.bound_credits - COALESCE(pch.bound_credits, 0), 0))

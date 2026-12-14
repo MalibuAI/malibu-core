@@ -594,3 +594,134 @@ func TestGoldenPath_SellerLedger_SeededDB(t *testing.T) {
 	runQ(false, insP+`('sp2',?,?,?,1000000,10,'queued','sponsored','',-1,?,?)`, sa, wAddr, a("9"), ts, ts)
 	runQ(false, insP+`('sp3','s2',?,?,1000000,10,'submitted','sponsored',?,5,?,?)`, a("7"), a("9"), "0x"+strings.Repeat("2", 64), ts, ts)
 }
+
+// TestGoldenPath_UnlimitedPlan_SeededDB verifies the Unlimited Plan against a
+// seeded Coordinator DB: the $25 fee is consumed from crypto USDC into the
+// append-only plan_fee_charges ledger, a $0-balance subscriber is admitted
+// for the covered model at zero cost, a seller-served Unlimited close pays
+// no seller, other variants still need a balance, and usage is reported.
+func TestGoldenPath_UnlimitedPlan_SeededDB(t *testing.T) {
+	s := newScenario(t, scenarioOpts{
+		seedAccount: true, settlementReceiptProvider: true, settlementEnforceMode: true,
+		coordinatorConfig: func(_ *scenario, m map[string]any) {
+			m["unlimited_plan"] = map[string]any{"sales_enabled": true}
+		},
+	})
+	defer s.shutdown()
+	coord := s.openCoordDB()
+	defer coord.Close()
+	st, _, body := s.jsonRequest(http.MethodPost, "/v1/balance/account", nil, "")
+	var buyer struct {
+		AccountID string `json:"account_id"`
+	}
+	if st != http.StatusCreated || json.Unmarshal(body, &buyer) != nil {
+		t.Fatalf("buyer %d %s", st, body)
+	}
+	ts := "2026-12-01T00:00:00Z"
+	mustExec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := coord.Exec(q, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustExec(`INSERT INTO prepaid_balances (account_id, paid_credits) VALUES (?, 25000000)`, buyer.AccountID)
+	mustExec(`INSERT INTO prepaid_payments (payer, nonce, account_id, pay_to, amount_credits, from_block, valid_before, status, tx_hash, created_at_utc, checked_at_utc) VALUES (?, '0xnu', ?, ?, 25000000, 1, 9999999999, 'credited', ?, ?, ?)`,
+		"0x"+strings.Repeat("b", 40), buyer.AccountID, "0x"+strings.Repeat("9", 40), "0x"+strings.Repeat("d", 64), ts, ts)
+
+	call := func(base, method, path, payload string, headers map[string]string, want int) []byte {
+		t.Helper()
+		req, _ := http.NewRequest(method, base+path, strings.NewReader(payload))
+		req.Header.Set("Authorization", "Bearer "+s.serviceToken)
+		req.Header.Set("Content-Type", "application/json")
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != want {
+			t.Fatalf("%s %s: %d != %d %s", method, path, resp.StatusCode, want, raw)
+		}
+		return raw
+	}
+	acct := map[string]string{"X-MacProvider-Affiliate-Account-ID": buyer.AccountID, "Idempotency-Key": "e2e-unl-1"}
+
+	var catalog struct {
+		Unlimited struct {
+			BillingMode  string `json:"billing_mode"`
+			PriceCredits int64  `json:"price_credits"`
+			SalesEnabled bool   `json:"sales_enabled"`
+		} `json:"unlimited"`
+	}
+	_ = json.Unmarshal(call(s.coordBuyerURL, http.MethodGet, "/internal/plans/catalog", "", nil, http.StatusOK), &catalog)
+	if catalog.Unlimited.BillingMode != "subscription_fee" || catalog.Unlimited.PriceCredits != 25_000_000 || !catalog.Unlimited.SalesEnabled {
+		t.Fatalf("catalog %+v", catalog)
+	}
+	call(s.coordBuyerURL, http.MethodPost, "/internal/plans/subscribe", `{"tier":"unlimited","auto_renew":true}`, acct, http.StatusBadRequest)
+	type unl struct {
+		Unlimited struct {
+			Active   bool  `json:"active"`
+			Requests int64 `json:"requests"`
+		} `json:"unlimited"`
+	}
+	var me unl
+	_ = json.Unmarshal(call(s.coordBuyerURL, http.MethodPost, "/internal/plans/subscribe", `{"tier":"unlimited"}`, acct, http.StatusOK), &me)
+	if !me.Unlimited.Active {
+		t.Fatalf("subscribe %+v", me)
+	}
+	// An idempotent retry charges nothing more.
+	call(s.coordBuyerURL, http.MethodPost, "/internal/plans/subscribe", `{"tier":"unlimited"}`, acct, http.StatusOK)
+	var fees int
+	if err := coord.QueryRow(`SELECT COUNT(*) FROM plan_fee_charges WHERE account_id = ?`, buyer.AccountID).Scan(&fees); err != nil || fees != 1 {
+		t.Fatalf("plan_fee_charges rows=%d err=%v", fees, err)
+	}
+	if _, err := coord.Exec(`UPDATE plan_fee_charges SET price_credits = 1 WHERE account_id = ?`, buyer.AccountID); err == nil {
+		t.Fatal("plan_fee_charges must be append-only")
+	}
+
+	admit := func(reqID, model string, want int) []byte {
+		t.Helper()
+		return call(s.coordProvURL, http.MethodPost, "/internal/routed-billing/admit",
+			fmt.Sprintf(`{"account_id":%q,"request_id":%q,"model":%q,"funding":"auto","max_prompt_tokens_bound":200000,"max_output_tokens_bound":50000}`, buyer.AccountID, reqID, model), nil, want)
+	}
+	// The fee left a $0 balance, so other variants are refused.
+	admit("00000000-0000-4000-8000-000000009201", "deepseek/deepseek-v4.1-flash-uncensored", http.StatusPaymentRequired)
+	var hold struct {
+		HoldID           string `json:"hold_id"`
+		BoundCredits     int64  `json:"bound_credits"`
+		UnlimitedApplied bool   `json:"unlimited_applied"`
+	}
+	_ = json.Unmarshal(admit("00000000-0000-4000-8000-000000009202", "deepseek/deepseek-v4.1-flash", http.StatusOK), &hold)
+	if !hold.UnlimitedApplied || hold.BoundCredits != 0 {
+		t.Fatalf("unlimited admit %+v", hold)
+	}
+	var charge struct {
+		GrossCredits        int64 `json:"gross_credits"`
+		SellerEarnedCredits int64 `json:"seller_earned_credits"`
+	}
+	_ = json.Unmarshal(call(s.coordProvURL, http.MethodPost, "/internal/routed-billing/close",
+		fmt.Sprintf(`{"hold_id":%q,"prompt_tokens":100000,"cached_prompt_tokens":60000,"completion_tokens":4000,"settle_reason":"completed","supplier_offer_id":"off_e2e_unl","seller_account_id":"acct-e2e-unl-s","seller_payout_address":%q,"seller_earned_credits":1000000}`, hold.HoldID, "0x"+strings.Repeat("7", 40)),
+		nil, http.StatusOK), &charge)
+	if charge.GrossCredits != 0 || charge.SellerEarnedCredits != 0 {
+		t.Fatalf("unlimited close %+v", charge)
+	}
+	var chargeUnlimited, chargeGross int64
+	if err := coord.QueryRow(`SELECT unlimited_applied, gross_credits FROM routed_billing_charges WHERE hold_id = ?`, hold.HoldID).Scan(&chargeUnlimited, &chargeGross); err != nil || chargeUnlimited != 1 || chargeGross != 0 {
+		t.Fatalf("routed_billing_charges unlimited_applied=%d gross=%d err=%v", chargeUnlimited, chargeGross, err)
+	}
+	var sellerRows int
+	if err := coord.QueryRow(`SELECT COUNT(*) FROM seller_earnings WHERE offer_id = 'off_e2e_unl'`).Scan(&sellerRows); err != nil || sellerRows != 0 {
+		t.Fatalf("seller_earnings rows=%d err=%v", sellerRows, err)
+	}
+	var usageUnits int64
+	if err := coord.QueryRow(`SELECT fair_use_units FROM unlimited_usage WHERE account_id = ?`, buyer.AccountID).Scan(&usageUnits); err != nil || usageUnits != 10_500 {
+		t.Fatalf("unlimited_usage units=%d err=%v", usageUnits, err)
+	}
+	_ = json.Unmarshal(call(s.coordBuyerURL, http.MethodGet, "/internal/plans/me", "", acct, http.StatusOK), &me)
+	if !me.Unlimited.Active || me.Unlimited.Requests != 1 {
+		t.Fatalf("plans/me %+v", me)
+	}
+}

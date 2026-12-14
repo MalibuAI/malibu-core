@@ -143,15 +143,46 @@ type flopProofSubmission struct {
 }
 
 type routedUpstreamTarget struct {
-	baseURL         string
-	apiKey          string
-	upstreamID      string
-	headerTimeout   time.Duration
-	equivalentGroup string
-	verifiedEquiv   *bool
+	baseURL           string
+	apiKey            string
+	upstreamID        string
+	headerTimeout     time.Duration
+	equivalentGroup   string
+	verifiedEquiv     *bool
+	unlimitedEligible bool
 	// zdr is the operator's zero-data-retention flag for this leg
 	// (X-Malibu-Trust: zdr). Never inferred.
 	zdr bool
+}
+
+func isRelayBaseURL(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return false
+	}
+	return strings.Contains(u.Path, "/_relay/")
+}
+
+// unlimitedTargetsFor restricts Unlimited Plan traffic strictly to relay or
+// explicitly marked unlimited_eligible upstreams (checked against the full
+// configured upstream count totalConfigured so trust/privacy filtering cannot
+// narrow a multi-upstream model down to a single non-relay target). Single-target
+// models without multi-upstream alternatives rely on coordinator admission only
+// covering relay-backed Unlimited models.
+func unlimitedTargetsFor(rawTargets []routedUpstreamTarget, totalConfigured int) []routedUpstreamTarget {
+	out := make([]routedUpstreamTarget, 0, len(rawTargets))
+	for _, t := range rawTargets {
+		if t.unlimitedEligible || isRelayBaseURL(t.baseURL) {
+			out = append(out, t)
+		}
+	}
+	if len(out) > 0 {
+		return out
+	}
+	if totalConfigured == 1 && len(rawTargets) == 1 {
+		return rawTargets
+	}
+	return nil
 }
 
 type routerBreakerState struct {
@@ -403,13 +434,14 @@ func (m *routerBackendManager) upstreamsFor(modelCfg config.RouterBackendModelCo
 				upstreamID = strings.TrimSpace(modelCfg.UpstreamID)
 			}
 			targets = append(targets, routedUpstreamTarget{
-				baseURL:         baseURL,
-				apiKey:          apiKey,
-				upstreamID:      upstreamID,
-				headerTimeout:   resolveRoutedHeaderTimeout(u.HeaderTimeoutSeconds, modelCfg.HeaderTimeoutSeconds, m.cfg.HeaderTimeoutSeconds, defaultRoutedUpstreamHeaderTimer),
-				equivalentGroup: strings.TrimSpace(u.EquivalentGroup),
-				verifiedEquiv:   u.VerifiedEquivalent,
-				zdr:             u.ZDR,
+				baseURL:           baseURL,
+				apiKey:            apiKey,
+				upstreamID:        upstreamID,
+				headerTimeout:     resolveRoutedHeaderTimeout(u.HeaderTimeoutSeconds, modelCfg.HeaderTimeoutSeconds, m.cfg.HeaderTimeoutSeconds, defaultRoutedUpstreamHeaderTimer),
+				equivalentGroup:   strings.TrimSpace(u.EquivalentGroup),
+				verifiedEquiv:     u.VerifiedEquivalent,
+				unlimitedEligible: u.UnlimitedEligible,
+				zdr:               u.ZDR,
 			})
 		}
 		if len(targets) > 0 {
@@ -544,17 +576,20 @@ func (m *routerBackendManager) acquireSlots(modelID, accountID string, accountLi
 		m.acctInFlight[accountID]++
 		m.acctMu.Unlock()
 	}
+	var acctOnce sync.Once
 	releaseAcct := func() {
-		if accountID == "" || accountLimit <= 0 {
-			return
-		}
-		m.acctMu.Lock()
-		if cur := m.acctInFlight[accountID]; cur <= 1 {
-			delete(m.acctInFlight, accountID)
-		} else {
-			m.acctInFlight[accountID] = cur - 1
-		}
-		m.acctMu.Unlock()
+		acctOnce.Do(func() {
+			if accountID == "" || accountLimit <= 0 {
+				return
+			}
+			m.acctMu.Lock()
+			if cur := m.acctInFlight[accountID]; cur <= 1 {
+				delete(m.acctInFlight, accountID)
+			} else {
+				m.acctInFlight[accountID] = cur - 1
+			}
+			m.acctMu.Unlock()
+		})
 	}
 
 	select {
@@ -591,6 +626,13 @@ func (m *routerBackendManager) acquireSlots(modelID, accountID string, accountLi
 		releaseAcct()
 		return nil, "routed_backend_busy", false
 	}
+}
+
+// acquireGlobalAndModelSlots acquires global and per-model routed slots without
+// claiming a per-account general routed concurrency slot (used after an
+// Unlimited Plan request releases its general lease and wins an Unlimited slot).
+func (m *routerBackendManager) acquireGlobalAndModelSlots(modelID string) (func(), string, bool) {
+	return m.acquireSlots(modelID, "", 0)
 }
 
 func (m *routerBackendManager) cacheKeyFor(cacheScope, upstreamModel string, now time.Time) string {
@@ -942,17 +984,20 @@ type routedBillingAdmitRequest struct {
 }
 
 type routedBillingAdmitResponse struct {
-	HoldID                      string `json:"hold_id"`
-	AccountID                   string `json:"account_id"`
-	RequestID                   string `json:"request_id"`
-	Model                       string `json:"model"`
-	NormalizedModel             string `json:"normalized_model"`
-	Funding                     string `json:"funding"`
-	Day                         string `json:"day"`
-	BoundCredits                int64  `json:"bound_credits"`
-	PromoBoundCredits           int64  `json:"promo_bound_credits,omitempty"`
-	StripeFunded                bool   `json:"stripe_funded,omitempty"`
-	WholesaleApplied            bool   `json:"wholesale_applied,omitempty"`
+	HoldID            string `json:"hold_id"`
+	AccountID         string `json:"account_id"`
+	RequestID         string `json:"request_id"`
+	Model             string `json:"model"`
+	NormalizedModel   string `json:"normalized_model"`
+	Funding           string `json:"funding"`
+	Day               string `json:"day"`
+	BoundCredits      int64  `json:"bound_credits"`
+	PromoBoundCredits int64  `json:"promo_bound_credits,omitempty"`
+	StripeFunded      bool   `json:"stripe_funded,omitempty"`
+	WholesaleApplied  bool   `json:"wholesale_applied,omitempty"`
+	// UnlimitedApplied marks a zero-bound Unlimited Plan hold (SPEC-005
+	// Appendix I); unlimited_plan.go applies its gateway rules.
+	UnlimitedApplied            bool   `json:"unlimited_applied,omitempty"`
 	PromptRatePerMtok           int64  `json:"prompt_rate_per_mtok"`
 	PromptCacheHitRatePerMtok   int64  `json:"prompt_cache_hit_rate_per_mtok"`
 	CompletionRateMtok          int64  `json:"completion_rate_per_mtok"`
@@ -1185,6 +1230,8 @@ func (s *Server) callRoutedBillingJSON(ctx context.Context, path string, payload
 		return &routedBillingHTTPError{Status: http.StatusForbidden, Type: "permission_error", Code: "model_not_allowed_for_key", Message: keyModelNotAllowedMessage}
 	case "routed_model_billing_unsupported":
 		return &routedBillingHTTPError{Status: http.StatusForbidden, Type: "permission_error", Code: "routed_model_billing_unsupported", Message: "Account billing mode is unsupported on routed models"}
+	case "plan_slots_busy":
+		return &routedBillingHTTPError{Status: http.StatusTooManyRequests, Type: "rate_limit_exceeded", Code: "plan_slots_busy", Message: "Both Unlimited plan agent slots are busy; retry when one finishes"}
 	case "routed_hold_conflict":
 		return &routedBillingHTTPError{Status: http.StatusConflict, Type: "invalid_request_error", Code: "duplicate_request_id", Message: "Request ID has already been used"}
 	case "routed_hold_not_found":
@@ -2282,9 +2329,13 @@ func newRoutedChatRequest(ctx context.Context, target routedUpstreamTarget, body
 	if err != nil {
 		return nil, err
 	}
-	// Only send Authorization, Content-Type, Accept upstream.
+	// Only send Authorization, Content-Type, Accept upstream, plus the
+	// gateway-owned traffic class of an Unlimited Plan request.
 	req.Header.Set("Authorization", "Bearer "+target.apiKey)
 	req.Header.Set("Content-Type", "application/json")
+	if isUnlimitedTrafficClass(ctx) {
+		req.Header.Set(trafficClassHeader, trafficClassUnlimited)
+	}
 	if stream {
 		req.Header.Set("Accept", "text/event-stream")
 	} else {
@@ -2342,6 +2393,7 @@ func (s *Server) dispatchRoutedChat(
 	}
 	now := s.now().UTC()
 	rawTargets := s.routerBackend.upstreamsFor(modelCfg)
+	totalConfiguredTargets := len(rawTargets)
 	if tier := trustTierFromContext(r.Context()); tier != trustTierStandard {
 		var ok bool
 		if rawTargets, ok = s.trustTargets(tier, modelCfg, rawTargets); !ok {
@@ -2394,7 +2446,28 @@ func (s *Server) dispatchRoutedChat(
 	if strings.HasPrefix(subject.AccountID, "demo:") {
 		accountConc = s.cfg.Quotas.DemoConcurrency
 	}
-	release, slotCode, acquired := s.routerBackend.acquireSlots(modelCfg.ID, subject.AccountID, accountConc)
+	var probedPastAcctCap bool
+	releaseSlot, slotCode, acquired := s.routerBackend.acquireSlots(modelCfg.ID, subject.AccountID, accountConc)
+	if !acquired && !spillover && slotCode == "account_concurrency_exceeded" &&
+		subject.AccountID != "" && !strings.HasPrefix(subject.AccountID, "demo:") &&
+		!s.unlimitedNegativeCached(subject.AccountID, modelCfg.ID) {
+		if releaseProbe, probeOK := s.unlimitedSlots.tryAcquirePreAdmitProbe(subject.AccountID); probeOK {
+			if releaseGlobal, gmCode, gmOK := s.routerBackend.acquireGlobalAndModelSlots(modelCfg.ID); gmOK {
+				probedPastAcctCap = true
+				acquired = true
+				var wrapOnce sync.Once
+				releaseSlot = func() {
+					wrapOnce.Do(func() {
+						releaseGlobal()
+						releaseProbe()
+					})
+				}
+			} else {
+				releaseProbe()
+				slotCode = gmCode
+			}
+		}
+	}
 	if !acquired {
 		if spillover {
 			return false
@@ -2407,7 +2480,7 @@ func (s *Server) dispatchRoutedChat(
 		writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", slotCode, msg)
 		return true
 	}
-	defer release()
+	defer releaseSlot()
 
 	hasVideoParts, videoCheckErr := requestHasVideoInputParts(rawBody)
 	if videoCheckErr != nil {
@@ -2568,7 +2641,11 @@ func (s *Server) dispatchRoutedChat(
 			return false
 		}
 		if admitErr.Status == http.StatusPaymentRequired && subject.AccountID != "" {
+			s.noteUnlimitedAdmit(subject.AccountID, modelCfg.ID, false)
 			s.maybeProbeAccountFundingAsync(subject.AccountID)
+		}
+		if admitErr.Code == "plan_slots_busy" {
+			setConcurrencyRateLimitHeaders(w, unlimitedSlotsPerAccount, 0, concurrencyRetryAfterSeconds, s.now())
 		}
 		demand.markGatewayFailure(admitErr.Status, admitErr.Code)
 		writeError(w, admitErr.Status, admitErr.Type, admitErr.Code, admitErr.Message)
@@ -2708,6 +2785,55 @@ func (s *Server) dispatchRoutedChat(
 	}
 	closeHold := func(promptTok, cachedTok, compTok int64, useBound bool, reason string) {
 		closeHoldWithVisual(promptTok, cachedTok, compTok, 0, useBound, reason)
+	}
+
+	// Unlimited Plan: release the general routed concurrency lease BEFORE
+	// waiting for an Unlimited slot so waiting never pins globalSem/modelSem
+	// or acctInFlight (releaseSlot is sync.Once-guarded across all held
+	// leases), then restrict multi-upstream targets strictly to relay /
+	// unlimited-eligible legs and re-acquire global/model slots.
+	if admitResp.UnlimitedApplied {
+		releaseSlot()
+		targets = unlimitedTargetsFor(rawTargets, totalConfiguredTargets)
+		if len(targets) == 0 {
+			closeHold(0, 0, 0, false, "unlimited_capacity_unavailable")
+			demand.markGatewayFailure(http.StatusServiceUnavailable, "unlimited_capacity_unavailable")
+			writeError(w, http.StatusServiceUnavailable, "server_error", "unlimited_capacity_unavailable", "Unlimited plan capacity is temporarily unavailable")
+			return true
+		}
+		releaseUnlimited, ok := s.unlimitedSlots.acquire(r.Context(), subject.AccountID, waitForUnlimitedSlot(r), s.modelSlotWait)
+		if !ok {
+			closeHold(0, 0, 0, false, "unlimited_slots_busy")
+			if r.Context().Err() != nil {
+				demand.markTerminalOutcome(0, 0, "client_disconnect", true)
+				return true
+			}
+			setConcurrencyRateLimitHeaders(w, unlimitedSlotsPerAccount, 0, concurrencyRetryAfterSeconds, s.now())
+			demand.markGatewayFailure(http.StatusTooManyRequests, "plan_slots_busy")
+			writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "plan_slots_busy", "Both Unlimited plan agent slots are busy; retry when one finishes")
+			return true
+		}
+		defer releaseUnlimited()
+		s.noteUnlimitedAdmit(subject.AccountID, modelCfg.ID, true)
+		releaseGlobalModel, gmCode, gmOK := s.routerBackend.acquireGlobalAndModelSlots(modelCfg.ID)
+		if !gmOK {
+			closeHold(0, 0, 0, false, gmCode)
+			demand.markGatewayFailure(http.StatusTooManyRequests, gmCode)
+			writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", gmCode, "Routed backend capacity temporarily busy")
+			return true
+		}
+		defer releaseGlobalModel()
+		r = r.WithContext(withUnlimitedTrafficClass(r.Context()))
+	} else {
+		s.noteUnlimitedAdmit(subject.AccountID, modelCfg.ID, false)
+		if probedPastAcctCap {
+			releaseSlot()
+			closeHold(0, 0, 0, false, "account_concurrency_exceeded")
+			setConcurrencyRateLimitHeaders(w, accountConc, 0, concurrencyRetryAfterSeconds, s.now())
+			demand.markGatewayFailure(http.StatusTooManyRequests, "account_concurrency_exceeded")
+			writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "account_concurrency_exceeded", "Account concurrency limit exceeded")
+			return true
+		}
 	}
 
 	if r.Context().Err() != nil {
@@ -2894,8 +3020,9 @@ func (s *Server) dispatchRoutedChat(
 		}
 	}
 
-	// Optional equivalence-gated pre-token hedged racing when explicitly configured.
-	if resp == nil && chat.Stream && s.routerBackend.cfg.HedgedRacingDelayMs > 0 && len(targets) > 1 && areTargetsModelEquivalent(modelCfg, targets[0], targets[1]) {
+	// Optional equivalence-gated pre-token hedged racing when explicitly configured
+	// (skipped for Unlimited traffic so it never races/fails over across targets).
+	if resp == nil && !admitResp.UnlimitedApplied && chat.Stream && s.routerBackend.cfg.HedgedRacingDelayMs > 0 && len(targets) > 1 && areTargetsModelEquivalent(modelCfg, targets[0], targets[1]) {
 		ttft0 := s.routerBackend.effectiveTTFTCutoff(modelCfg, targets[0], true, promptBound)
 		ttft1 := s.routerBackend.effectiveTTFTCutoff(modelCfg, targets[1], hasRemainingEquiv(1, targets[1]), promptBound)
 		var ranHedge bool
@@ -3164,10 +3291,27 @@ func (s *Server) dispatchRoutedChat(
 		}
 
 		retryAfter := parseRetryAfterDuration(attemptResp.Header.Get("Retry-After"), s.now().UTC())
-		_, _ = io.Copy(io.Discard, io.LimitReader(attemptResp.Body, 64<<10))
+		var errBody []byte
+		if attemptResp.StatusCode == http.StatusServiceUnavailable && isUnlimitedTrafficClass(r.Context()) {
+			errBody, _ = io.ReadAll(io.LimitReader(attemptResp.Body, 64<<10))
+		} else {
+			_, _ = io.Copy(io.Discard, io.LimitReader(attemptResp.Body, 64<<10))
+		}
 		_ = attemptResp.Body.Close()
 		releaseLeg()
 		elapsed := time.Since(attemptStart)
+
+		if len(errBody) > 0 && openAIErrorCode(errBody) == "unlimited_capacity_unavailable" {
+			// Relay refused under the Unlimited cost ceiling: surface 503 directly
+			// without failing over or penalizing the circuit breaker for standard traffic.
+			hadAnyAttempt = true
+			lastCloseReason = "unlimited_capacity_unavailable"
+			lastHTTPStatus = http.StatusServiceUnavailable
+			lastErrType = "server_error"
+			lastErrCode = "unlimited_capacity_unavailable"
+			lastErrMsg = "Unlimited plan capacity is temporarily unavailable"
+			break
+		}
 
 		if isRoutedFailoverStatus(attemptResp.StatusCode, multiUpstream) {
 			hadAnyAttempt = true
@@ -3186,7 +3330,13 @@ func (s *Server) dispatchRoutedChat(
 	}
 
 	if resp == nil {
-		if !hadAnyAttempt && skippedCooled {
+		if !hadAnyAttempt && isUnlimitedTrafficClass(r.Context()) {
+			lastCloseReason = "unlimited_capacity_unavailable"
+			lastHTTPStatus = http.StatusServiceUnavailable
+			lastErrType = "server_error"
+			lastErrCode = "unlimited_capacity_unavailable"
+			lastErrMsg = "Unlimited plan capacity is temporarily unavailable"
+		} else if !hadAnyAttempt && skippedCooled {
 			lastHTTPStatus = http.StatusTooManyRequests
 			lastErrType = "rate_limit_error"
 			lastErrCode = "routed_backend_busy"

@@ -2,6 +2,8 @@ package billing
 
 import (
 	"errors"
+	"math"
+	"strings"
 	"testing"
 
 	"github.com/augstar/macprovider-coordinator/internal/config"
@@ -116,6 +118,34 @@ func FuzzGoldenSellerLedgerValidation(f *testing.F) {
 		}
 		if tx, err := validateTxHashHex(txHash); err == nil && len(tx) != 66 {
 			t.Fatalf("bad tx %q", tx)
+		}
+	})
+}
+
+// FuzzGoldenUnlimitedPlanCoverageAndFairUse checks the two pure rules behind
+// zero-bound Unlimited admission: only the exact covered model (never an
+// -uncensored or :fast variant) is covered, and fair-use units are
+// non-negative, saturate instead of overflowing, and never shrink when a
+// request uses more tokens.
+func FuzzGoldenUnlimitedPlanCoverageAndFairUse(f *testing.F) {
+	f.Add("deepseek/deepseek-v4.1-flash", "deepseek/deepseek-v4.1-flash", int64(100_000), int64(60_000), int64(4_000))
+	f.Add("deepseek-v4.1-flash-uncensored", "deepseek/deepseek-v4.1-flash", int64(1), int64(2), int64(3))
+	f.Add("deepseek/deepseek-v4.1-flash:fast", "deepseek/deepseek-v4.1-flash", int64(-5), int64(0), int64(-1))
+	f.Add("DeepSeek/DeepSeek-V4.1-Flash", "deepseek-v4.1-flash", int64(math.MaxInt64), int64(math.MaxInt64), int64(math.MaxInt64))
+	cfg := config.DefaultUnlimitedPlanConfig()
+	f.Fuzz(func(t *testing.T, model, normalized string, prompt, cached, completion int64) {
+		lower := strings.ToLower(model + " " + normalized)
+		if IsUnlimitedCoveredModel(model, normalized) && (strings.Contains(lower, "uncensored") || strings.Contains(lower, ":fast") || strings.Contains(lower, "flash-fast")) {
+			t.Fatalf("variant %q / %q must not be covered", model, normalized)
+		}
+		u := unlimitedFairUseUnits(cfg, prompt, cached, completion)
+		if u < 0 {
+			t.Fatalf("negative fair-use units %d", u)
+		}
+		if completion < math.MaxInt64 {
+			if more := unlimitedFairUseUnits(cfg, prompt, cached, completion+1); more < u {
+				t.Fatalf("fair-use units shrank: %d -> %d", u, more)
+			}
 		}
 	})
 }

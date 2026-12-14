@@ -7881,6 +7881,8 @@ var gatewayEmittedErrorCodes = []string{
 	"provider_protocol_unsupported", "invalid_base_url", "seller_payout_minimum_not_met", "seller_payout_not_found",
 	"seller_payout_wallet_mismatch", "seller_payout_self_dealing", "seller_payout_insufficient_available",
 	"seller_payout_already_in_flight", "seller_payout_state_invalid", "seller_payout_wallet_required",
+	"plan_slots_busy", "unlimited_capacity_unavailable",
+	"seller_withdraw_rate_limited", "seller_key_not_for_inference", "seller_fresh_signin_required",
 	"media_billing_unavailable", "image_upstream_error", "image_upstream_timeout", "image_model_not_found",
 	"image_edits_unsupported", "image_url_delivery_unsupported", "image_request_rejected", "media_model_unpriced",
 	"media_billing_unsupported", "media_charge_unconfirmed",
@@ -8061,6 +8063,8 @@ func TestWriteErrorSetsRetryAfterOnlyForRetryableAvailability(t *testing.T) {
 		{"503_capacity_pause_gets_30s_not_1s", http.StatusServiceUnavailable, "public_api_paused", "30"},
 		{"503_demo_pause_gets_30s_not_1s", http.StatusServiceUnavailable, "demo_paused", "30"},
 		{"503_signup_closed_gets_30s_not_1s", http.StatusServiceUnavailable, "capacity_signup_closed", "30"},
+		{"503_unlimited_capacity_gets_5s", http.StatusServiceUnavailable, "unlimited_capacity_unavailable", "5"},
+		{"429_plan_slots_busy_gets_1s", http.StatusTooManyRequests, "plan_slots_busy", "1"},
 		{"429_provisional_quota_gets_3600s_not_suppressed", http.StatusTooManyRequests, "provisional_quota_exceeded", "3600"},
 	}
 	for _, tc := range cases {

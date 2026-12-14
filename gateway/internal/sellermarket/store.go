@@ -257,6 +257,16 @@ CREATE TABLE seller_siwe_challenges (
 CREATE INDEX idx_seller_siwe_expires ON seller_siwe_challenges(expires_at);
 CREATE INDEX idx_seller_siwe_ip_expires ON seller_siwe_challenges(client_ip, expires_at);
 `,
+	`
+CREATE TABLE seller_bind_tickets (
+	ticket_hash TEXT PRIMARY KEY,
+	seller_account_id TEXT NOT NULL,
+	expires_at TEXT NOT NULL,
+	used INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX idx_seller_bind_tickets_account ON seller_bind_tickets(seller_account_id);
+CREATE INDEX idx_seller_bind_tickets_expires ON seller_bind_tickets(expires_at);
+`,
 }
 
 func sellerSQLiteDSN(path string) string {

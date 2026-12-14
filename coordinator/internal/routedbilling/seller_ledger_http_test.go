@@ -116,6 +116,10 @@ func TestSellerLedgerHTTPRoutesAndLifecycle(t *testing.T) {
 		t.Fatal(body)
 	}
 	sp("wallet", "s2", m{"payout_address": a("4")}, 200, nil)
+	if body := sp("wallet", "s2", m{"payout_address": a("5")}, 409, nil); !strings.Contains(body, "seller_payout_wallet_locked") {
+		t.Fatal(body)
+	}
+	sp("wallet", "s2", m{"payout_address": a("4")}, 200, nil)
 	sp(pw, "s2", m{"amount_credits": 5_000_000}, 200, &p3)
 	sp(ps, "s2", m{"payout_id": p3.PayoutID, "tx_hash": tx3, "tx_nonce": 2}, 409, nil) // sponsored: worker only
 	sp(pf, "s2", m{"payout_id": p3.PayoutID, "reason": "s"}, 200, nil)

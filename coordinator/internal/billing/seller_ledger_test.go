@@ -21,9 +21,11 @@ type stubSTV struct {
 	block, lastMinBlock     uint64
 	lastNonce, lastAmt      int64
 	lastFrom, lastTo, lastC string
+	blockCalls              int
 }
 
 func (s *stubSTV) CurrentBlockNumber(context.Context) (uint64, error) {
+	s.blockCalls++
 	if s.err != nil {
 		return 0, s.err
 	}
@@ -227,7 +229,7 @@ func TestSellerLedgerWithdrawCapsAndProof(t *testing.T) {
 	if q1.Status != SellerPayoutStatusQueued || q1.PayoutAddress != testBW || q1.MinBlockNumber != 100 {
 		t.Fatalf("q1: %+v", q1)
 	}
-	we(t, bind(s, tA("7")), ErrSellerPayoutAlreadyInFlight)
+	we(t, bind(s, tA("7")), ErrSellerPayoutWalletLocked)
 	we(t, reqP(5_000_000, 100, 0, 0, t0), ErrSellerPayoutAlreadyInFlight)
 	for i := 0; i < 2; i++ {
 		nf(t, failP(q1.PayoutID, "pre_err", tm(1)))
@@ -272,7 +274,8 @@ func TestSellerLedgerWithdrawCapsAndProof(t *testing.T) {
 	we(t, reqP(5_000_000, 121, 12_000_000, 50_000_000, tm(7)), ErrSellerPayoutVelocityExceeded)
 	we(t, reqP(5_000_001, 121, 50_000_000, 15_000_000, tm(7)), ErrSellerPayoutVelocityExceeded)
 	mb(t, st, "b2", tA("8"), t0)
-	we(t, bind(s, tA("8")), ErrSellerPayoutSelfDealing)
+	we(t, bind(s, tA("8")), ErrSellerPayoutWalletLocked)
+	we(t, bind("s-w2", tA("8")), ErrSellerPayoutSelfDealing)
 	mx(t, st, `DELETE FROM seller_payout_wallets WHERE seller_account_id='b2'`)
 	q3 := mp(t, st, s, 1_000_000, 121, "", nil, nl, tm(7))
 	nf(t, st.SyncAccountWallet(ctx, "b2", "evm", testBW, t0))
@@ -407,6 +410,9 @@ func TestSellerLedgerReleaseDropped(t *testing.T) {
 	we(t, err, ErrSellerPayoutStateInvalid)
 	wSD, wNew := tA("f"), "0x"+strings.Repeat("d", 39)+"1"
 	mb(t, st, "s-iso", wSD, tm(4))
+	_, err = st.BindSellerPayoutWallet(ctx, "s-iso", wNew, tm(4))
+	we(t, err, ErrSellerPayoutWalletLocked)
+	mx(t, st, `DELETE FROM seller_payout_wallets WHERE seller_account_id='s-iso'`) // operator wallet change
 	mb(t, st, "s-iso", wNew, tm(4))
 	var cnt int
 	nf(t, st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM account_wallet_links WHERE lower(wallet_key)=?`, wSD).Scan(&cnt))
@@ -441,7 +447,53 @@ func TestSellerLedgerSelfDealingMixedCaseOtherWallet(t *testing.T) {
 	we(t, err, ErrSellerPayoutSelfDealing)
 
 	_, err = st.BindSellerPayoutWallet(ctx, "s-sol", tA("6"), t0)
-	we(t, err, ErrSellerPayoutSelfDealing)
+	we(t, err, ErrSellerPayoutWalletLocked)
+}
+
+func TestSellerPayoutWalletBindsOnce(t *testing.T) {
+	st, ctx, t0 := openSL(t, true), context.Background(), allowanceTestNow
+	w1, w2 := tA("3"), tA("4")
+	first, err := st.BindSellerPayoutWallet(ctx, "s-once", w1, t0)
+	nf(t, err)
+	again, err := st.BindSellerPayoutWallet(ctx, "s-once", strings.ToLower(w1), t0.Add(time.Hour))
+	nf(t, err)
+	if again != first {
+		t.Fatalf("same-address bind changed the row: %+v vs %+v", again, first)
+	}
+	_, err = st.BindSellerPayoutWallet(ctx, "s-once", w2, t0.Add(time.Hour))
+	we(t, err, ErrSellerPayoutWalletLocked)
+	sum, err := st.GetSellerEarningsSummary(ctx, "s-once", 1, t0.Add(time.Hour))
+	nf(t, err)
+	if sum.Wallet == nil || sum.Wallet.PayoutAddress != first.PayoutAddress {
+		t.Fatalf("wallet after refused rebind: %+v", sum.Wallet)
+	}
+	var hist int
+	nf(t, st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM seller_payout_wallet_history WHERE seller_account_id='s-once'`).Scan(&hist))
+	if hist != 1 {
+		t.Fatalf("history rows=%d", hist)
+	}
+	mx(t, st, `UPDATE seller_payout_wallets SET payout_address='' WHERE seller_account_id='s-once'`)
+	if w, err := st.BindSellerPayoutWallet(ctx, "s-once", w2, t0.Add(2*time.Hour)); err != nil || w.PayoutAddress != w2 {
+		t.Fatalf("an empty stored address must count as unbound: %+v %v", w, err)
+	}
+}
+
+func TestSellerPayoutPrecheckSkipsRPC(t *testing.T) {
+	st, ctx, t0 := openSL(t, true), context.Background(), allowanceTestNow
+	v := &stubSTV{block: 100}
+	req := func(sa, exp string, amt int64) error {
+		_, err := st.RequestSellerPayout(ctx, SellerPayoutRequest{SellerAccountID: sa, ExpectedPayoutAddress: exp, TreasuryAddress: testTr, AmountCredits: amt, Verifier: v, Now: t0})
+		return err
+	}
+	we(t, req("s-pre", "", 0), ErrSellerPayoutWalletRequired)
+	mb(t, st, "s-pre", tA("3"), t0)
+	we(t, req("s-pre", tA("4"), 0), ErrSellerPayoutWalletMismatch)
+	we(t, req("s-pre", "", 0), ErrSellerPayoutMinimumNotMet)
+	we(t, req("s-pre", "", 500_000), ErrSellerPayoutMinimumNotMet)
+	we(t, req("s-pre", "", -1), ErrSellerLedgerInvalid)
+	if v.blockCalls != 0 {
+		t.Fatalf("block RPC called %d times on refused requests", v.blockCalls)
+	}
 }
 
 func TestSellerTreasuryWorkerQueries(t *testing.T) {

@@ -138,13 +138,18 @@ type Server struct {
 	demandRetentionStop                   chan struct{}
 	// modelSlots holds the limits.model_shared_concurrency places, keyed by
 	// normalized model id. Read-only after New.
-	modelSlots     map[string]*modelSlots
-	modelSlotWait  time.Duration
-	routerBackend  *routerBackendManager
-	sellerMarket   atomic.Pointer[SellerMarket] // SPEC-056 /v1/seller/* API; nil = off
-	createdAt      int64
-	routedMu       sync.Mutex
-	routedInFlight map[string]struct{}
+	modelSlots    map[string]*modelSlots
+	modelSlotWait time.Duration
+	routerBackend *routerBackendManager
+	sellerMarket  atomic.Pointer[SellerMarket] // SPEC-056 /v1/seller/* API; nil = off
+	// unlimitedSlots and unlimitedEntitled serve the Unlimited Plan
+	// (unlimited_plan.go).
+	unlimitedSlots      unlimitedSlots
+	unlimitedEntitledMu sync.Mutex
+	unlimitedEntitled   map[unlimitedEntitledKey]unlimitedEntitlementEntry
+	createdAt           int64
+	routedMu            sync.Mutex
+	routedInFlight      map[string]struct{}
 	// mediaMu guards mediaInFlight: media request ids of jobs running in
 	// this process, which journal recovery must not re-drive.
 	mediaMu       sync.Mutex
@@ -2603,7 +2608,7 @@ var gatewayRetryableByCode = map[string]bool{
 	// SPEC-056 seller API: store, vault or identity briefly unavailable, and
 	// the per-minute probe and SIWE challenge budgets.
 	"seller_auth_unavailable": true, "seller_auth_failed": true, "seller_probe_rate_limited": true,
-	"seller_challenge_rate_limited": true, "offers_list_failed": true,
+	"seller_challenge_rate_limited": true, "seller_withdraw_rate_limited": true, "offers_list_failed": true,
 	"offer_create_failed": true, "offer_delete_failed": true, "offer_restore_failed": true,
 	"health_log_failed": true, "vault_error": true, "offer_update_failed": true, "provider_probe_failed": true,
 	"seller_ledger_unavailable": true, "seller_transfer_verifier_unavailable": true, "seller_payout_velocity_exceeded": true,
@@ -2649,6 +2654,7 @@ var gatewayRetryableByCode = map[string]bool{
 	// three siblings — see gatewayPermanentCodes.)
 	"account_request_rate_exceeded":     true,
 	"account_concurrency_exceeded":      true,
+	"plan_slots_busy":                   true,
 	"demo_concurrency_exceeded":         true,
 	"wallet_session_rate_limited":       true,
 	"wallet_session_storage_conflict":   true,
@@ -2662,11 +2668,12 @@ var gatewayRetryableByCode = map[string]bool{
 	// Operator-controlled capacity pauses (M-R2-3 + sweep): the wording on
 	// all three ("paused"/"closed ... while capacity catches up") already
 	// promises the buyer this resolves with time; the code must agree.
-	"public_api_paused":          true,
-	"demo_paused":                true,
-	"capacity_signup_closed":     true,
-	"routed_billing_unavailable": true,
-	"routed_backend_unavailable": true,
+	"public_api_paused":              true,
+	"demo_paused":                    true,
+	"capacity_signup_closed":         true,
+	"routed_billing_unavailable":     true,
+	"routed_backend_unavailable":     true,
+	"unlimited_capacity_unavailable": true,
 	// SPEC-006 §5.12 image generation: billing or the image provider was
 	// briefly unavailable; the job was refunded and may be retried.
 	"media_billing_unavailable": true,
@@ -2705,6 +2712,7 @@ var gatewayPermanentCodes = map[string]bool{
 	"seller_payout_minimum_not_met": true, "seller_payout_not_found": true, "seller_payout_wallet_mismatch": true,
 	"seller_payout_self_dealing": true, "seller_payout_insufficient_available": true,
 	"seller_payout_already_in_flight": true, "seller_payout_state_invalid": true, "seller_payout_wallet_required": true,
+	"seller_key_not_for_inference": true, "seller_fresh_signin_required": true,
 	// SPEC-006 §5.12 image generation refusals that a retry cannot change.
 	"image_model_not_found": true, "image_edits_unsupported": true, "image_url_delivery_unsupported": true,
 	"image_request_rejected": true, "media_model_unpriced": true, "media_billing_unsupported": true,
@@ -2962,11 +2970,13 @@ func gatewayRetryable(code string) bool {
 var gatewayRetryAfterByCode = map[string]string{
 	"provisional_quota_exceeded": "3600",
 	// The gateway refetches media prices at most once a minute after a failure.
-	"media_rate_card_unavailable": "60",
-	"public_api_paused":           "30",
-	"demo_paused":                 "30",
-	"capacity_signup_closed":      "30",
-	"no_provider_available":       "1",
+	"media_rate_card_unavailable":    "60",
+	"public_api_paused":              "30",
+	"demo_paused":                    "30",
+	"capacity_signup_closed":         "30",
+	"unlimited_capacity_unavailable": "5",
+	"plan_slots_busy":                "1",
+	"no_provider_available":          "1",
 }
 
 // gatewayTransientRetryAfterSeconds is a modest, bounded backoff hint the

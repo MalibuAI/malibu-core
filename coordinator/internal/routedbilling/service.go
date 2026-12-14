@@ -69,21 +69,24 @@ type admitRequest struct {
 }
 
 type admitResponse struct {
-	HoldID                      string `json:"hold_id"`
-	AccountID                   string `json:"account_id"`
-	RequestID                   string `json:"request_id"`
-	Model                       string `json:"model"`
-	NormalizedModel             string `json:"normalized_model"`
-	Funding                     string `json:"funding"`
-	Day                         string `json:"day"`
-	BoundCredits                int64  `json:"bound_credits"`
-	PromoBoundCredits           int64  `json:"promo_bound_credits,omitempty"`
-	StripeFunded                bool   `json:"stripe_funded,omitempty"`
-	PromptRatePerMtok           int64  `json:"prompt_rate_per_mtok"`
-	PromptCacheHitRatePerMtok   int64  `json:"prompt_cache_hit_rate_per_mtok"`
-	CompletionRateMtok          int64  `json:"completion_rate_per_mtok"`
-	GlobalMultiplierPPM         int64  `json:"global_multiplier_ppm"`
-	WholesaleApplied            bool   `json:"wholesale_applied,omitempty"`
+	HoldID                    string `json:"hold_id"`
+	AccountID                 string `json:"account_id"`
+	RequestID                 string `json:"request_id"`
+	Model                     string `json:"model"`
+	NormalizedModel           string `json:"normalized_model"`
+	Funding                   string `json:"funding"`
+	Day                       string `json:"day"`
+	BoundCredits              int64  `json:"bound_credits"`
+	PromoBoundCredits         int64  `json:"promo_bound_credits,omitempty"`
+	StripeFunded              bool   `json:"stripe_funded,omitempty"`
+	PromptRatePerMtok         int64  `json:"prompt_rate_per_mtok"`
+	PromptCacheHitRatePerMtok int64  `json:"prompt_cache_hit_rate_per_mtok"`
+	CompletionRateMtok        int64  `json:"completion_rate_per_mtok"`
+	GlobalMultiplierPPM       int64  `json:"global_multiplier_ppm"`
+	WholesaleApplied          bool   `json:"wholesale_applied,omitempty"`
+	// UnlimitedApplied tells the gateway the request is billed under the
+	// Unlimited Plan, for its slot limit and traffic-class header.
+	UnlimitedApplied            bool   `json:"unlimited_applied,omitempty"`
 	VideoPricingMode            string `json:"video_pricing_mode,omitempty"`
 	VideoMaxUnits               int64  `json:"video_max_units,omitempty"`
 	VideoUnitRate               int64  `json:"video_unit_rate,omitempty"`
@@ -230,6 +233,9 @@ func (s *Service) handleAdmit(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusForbidden, "permission_error", "model_not_allowed_for_key", billing.KeyModelNotAllowedMessage)
 		case errors.Is(err, billing.ErrKeyBudgetExceeded):
 			writeError(w, http.StatusPaymentRequired, "insufficient_quota", "key_budget_exceeded", billing.KeyBudgetExceededMessage)
+		case errors.Is(err, billing.ErrUnlimitedSlotsBusy):
+			w.Header().Set("Retry-After", "1")
+			writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "plan_slots_busy", "Unlimited plan concurrent slot limit reached")
 		case errors.Is(err, billing.ErrRoutedAllowanceExhausted):
 			writeError(w, http.StatusTooManyRequests, "insufficient_quota", "allowance_exhausted", "Daily stake allowance exhausted")
 		case errors.Is(err, billing.ErrRoutedBillingUnsupported):
@@ -260,6 +266,7 @@ func (s *Service) handleAdmit(w http.ResponseWriter, r *http.Request) {
 		CompletionRateMtok:          hold.CompletionRateMtok,
 		GlobalMultiplierPPM:         hold.GlobalMultiplierPPM,
 		WholesaleApplied:            hold.WholesaleApplied,
+		UnlimitedApplied:            hold.UnlimitedApplied,
 		VideoPricingMode:            hold.VideoPricingMode,
 		VideoMaxUnits:               hold.VideoMaxUnits,
 		VideoUnitRate:               hold.VideoUnitRate,

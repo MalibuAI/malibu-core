@@ -127,6 +127,9 @@ type RouterBackendUpstreamConfig struct {
 	// ZDR marks this leg as zero-data-retention for X-Malibu-Trust: zdr. Set
 	// only for an upstream contractually bound to retain nothing.
 	ZDR bool `yaml:"zdr,omitempty" json:"zdr,omitempty"`
+	// UnlimitedEligible marks this upstream leg as enforcing the Unlimited Plan
+	// cost ceiling (e.g. a relay leg). Used when a model has multiple upstreams.
+	UnlimitedEligible bool `yaml:"unlimited_eligible,omitempty" json:"unlimited_eligible,omitempty"`
 }
 
 // EffectiveAdaptiveScoring reports whether sliding-window upstream scoring with

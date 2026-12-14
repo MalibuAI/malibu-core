@@ -294,6 +294,7 @@ CASES = [
     Case("caddy runs as root", delkey("caddy", "user"), "caddy: user must be 65532:65532"),
     Case("caddy env changed", setenv("caddy", "XDG_DATA_HOME", "/data"), "caddy: environment must be exactly"),
     Case("gateway extra env", setenv("gateway", "GATEWAY_DEBUG", "1"), "gateway: environment must be exactly"),
+    Case("gateway wrong gomemlimit", setenv("gateway", "GOMEMLIMIT", "512MiB"), "gateway: GOMEMLIMIT must be '1024MiB'"),
     Case("tee-router key file", setenv("tee-router", "TEE_ROUTER_KEY_FILE", "/tmp/k.json"), "tee-router: environment must be exactly"),
     Case("tee-router boundary proxy", setenv("tee-router", "TEE_ROUTER_BOUNDARY", "proxy"), "TEE_ROUTER_BOUNDARY must be 'tee'"),
     Case("tee-router ehbp off", setenv("tee-router", "TEE_ROUTER_REQUIRE_EHBP", "false"), "TEE_ROUTER_REQUIRE_EHBP must be"),
@@ -670,6 +671,12 @@ class ProdComposeTest(unittest.TestCase):
         prod_doc["services"]["gateway"]["image"] = "ghcr.io/malibuai/malibu-core-gateway@sha256:" + "0" * 64
         errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
         self.assertTrue(any("gateway.image must match docker-compose.staging.yaml" in e for e in errs), errs)
+
+    def test_prod_rejects_missing_or_wrong_gomemlimit(self) -> None:
+        prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()
+        prod_doc["services"]["gateway"]["environment"]["GOMEMLIMIT"] = "512MiB"
+        errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
+        self.assertTrue(any("gateway: GOMEMLIMIT must be '1024MiB'" in e for e in errs), errs)
 
     def test_prod_rejects_missing_tls_alpn_or_origin_routes(self) -> None:
         prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()

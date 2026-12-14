@@ -112,6 +112,33 @@ class InstallSealedLinuxOpenSSLTest(unittest.TestCase):
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("/var/lib/macprovider-openssl-*/openssl", proc.stderr)
 
+    def test_verify_toolchain_openssl_banner_check(self) -> None:
+        script_text = TOOLCHAIN_SCRIPT.read_text(encoding="utf-8")
+        match = re.search(
+            r'(if \[\[ [^\n]+\]\]; then\n\s+die "unexpected sealed OpenSSL version: \$openssl_ver"\nfi)',
+            script_text,
+        )
+        self.assertIsNotNone(match, msg="could not locate OpenSSL version check in verify-linux-runtime-toolchain.sh")
+        check_block = match.group(1)
+        harness = f"set -euo pipefail\ndie() {{ printf '%s\\n' \"$*\" >&2; exit 1; }}\nopenssl_ver=\"$1\"\n{check_block}\n"
+
+        for good in (
+            "OpenSSL 3.0.13 30 Jan 2024",
+            "OpenSSL 3.0.13 30 Jan 2024 (Library: OpenSSL 3.0.13 30 Jan 2024)",
+        ):
+            proc = subprocess.run(["bash", "-c", harness, "--", good], capture_output=True, text=True, check=False)
+            self.assertEqual(proc.returncode, 0, msg=f"{good!r}: {proc.stderr}")
+
+        for bad in (
+            "OpenSSL 1.1.1f 31 Mar 2020",
+            "OpenSSL 3.0.13",
+            "OpenSSL 3.0.13 ",
+            "OpenSSL 3.0.13 30 Jan 2024\nextra",
+            "OpenSSL 3.0.13 30 Jan 2024\rextra",
+        ):
+            proc = subprocess.run(["bash", "-c", harness, "--", bad], capture_output=True, text=True, check=False)
+            self.assertNotEqual(proc.returncode, 0, msg=f"unexpectedly accepted {bad!r}")
+
     def _run_provenance(self, toolchain_doc: object, extra_flags: list[str] | None = None) -> subprocess.CompletedProcess[str]:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = pathlib.Path(tmp)

@@ -48,7 +48,7 @@ if [ "$actual_go_output" != "$expected_go_banner" ]; then
 fi
 
 openssl_ver="$("$sealed_openssl" version)"
-if [[ ! "$openssl_ver" =~ ^OpenSSL\ 3\.[0-9]+\.[0-9]+\ [^\r\n]+$ ]]; then
+if [[ "$openssl_ver" == *$'\n'* || "$openssl_ver" == *$'\r'* || ! "$openssl_ver" =~ ^OpenSSL\ 3\.[0-9]+\.[0-9]+\ .+ ]]; then
   die "unexpected sealed OpenSSL version: $openssl_ver"
 fi
 

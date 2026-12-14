@@ -1707,6 +1707,13 @@ def check_prod(
     ):
         if required_gw not in gw_tmpl:
             errors.append(f"docker-compose.prod.yaml: gateway_yaml template missing {required_gw!r}")
+    # SPEC-056: the seller marketplace stays off until the PR that also
+    # passes both seller vault KEKs through as required env changes this rule.
+    gw_lines = [ln.strip() for ln in gw_tmpl.splitlines()]
+    if "seller_marketplace:" in gw_lines:
+        i = gw_lines.index("seller_marketplace:")
+        if gw_lines[i + 1 : i + 2] != ["enabled: false"]:
+            errors.append("docker-compose.prod.yaml: seller_marketplace must stay enabled: false")
     return errors
 
 

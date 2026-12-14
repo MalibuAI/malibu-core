@@ -386,6 +386,9 @@ func (s *Server) loadRuntimeKillSwitch(ctx context.Context) {
 		s.cfg.KillSwitch.DemoOnly = state.DemoOnly
 		s.cfg.KillSwitch.AllPublicAPI = state.AllPublicAPI
 		s.cfg.KillSwitch.InstantSignupOff = state.InstantSignupOff
+		// Config can only add the seller switch: rows written before it
+		// existed read as false.
+		s.cfg.KillSwitch.SellerMarketplaceOff = s.cfg.KillSwitch.SellerMarketplaceOff || state.SellerMarketplaceOff
 		return
 	}
 	imported, lookupErr := s.store.HasImportRecord(ctx)
@@ -393,6 +396,7 @@ func (s *Server) loadRuntimeKillSwitch(ctx context.Context) {
 		s.cfg.KillSwitch.DemoOnly = true
 		s.cfg.KillSwitch.AllPublicAPI = true
 		s.cfg.KillSwitch.InstantSignupOff = true
+		s.cfg.KillSwitch.SellerMarketplaceOff = true
 		slog.Error("runtime kill switch unusable; failing closed with every kill switch set",
 			"error", err, "stored_state", err == nil, "import_record", imported, "import_record_error", lookupErr)
 		return
@@ -538,6 +542,9 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write([]byte(s.idlessDedupe.prometheus()))
 	_, _ = w.Write([]byte(s.journal.MetricsSnapshot().Prometheus()))
 	_, _ = w.Write([]byte(s.videoMetricsPrometheus(r.Context())))
+	if s.privacyMetricsAllowed(r) { // marketplace size is internal
+		_, _ = w.Write([]byte(s.sellerMetricsPrometheus()))
+	}
 }
 
 func (s *Server) middleware(next http.Handler) http.Handler {

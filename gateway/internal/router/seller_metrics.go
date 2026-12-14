@@ -1,0 +1,53 @@
+package router
+
+import (
+	"fmt"
+	"strings"
+	"time"
+)
+
+// activeSellerRouting is seller routing unless it is off or the runtime
+// kill switch (kill_switch.seller_marketplace_off) is set.
+func (s *Server) activeSellerRouting() *sellerRouting {
+	if s.sellerMarketplacePaused() {
+		return nil
+	}
+	return s.routerBackend.sellerMarketplace()
+}
+
+// sellerMarketplacePaused reports the runtime kill switch.
+func (s *Server) sellerMarketplacePaused() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.cfg.KillSwitch.SellerMarketplaceOff
+}
+
+func (s *Server) sellerMetricsPrometheus() string {
+	var b strings.Builder
+	gauge := func(name, help string, v any) {
+		fmt.Fprintf(&b, "# HELP %s %s\n# TYPE %s gauge\n%s %v\n", name, help, name, name, v)
+	}
+	counter := func(name, help string, v int64) {
+		fmt.Fprintf(&b, "# HELP %s %s\n# TYPE %s counter\n%s %d\n", name, help, name, name, v)
+	}
+	sm := s.sellerMarket.Load()
+	on := 0
+	if sm != nil && !s.sellerMarketplacePaused() {
+		on = 1
+	}
+	gauge("gateway_seller_marketplace_enabled", "1 when the seller API and seller routing are serving.", on)
+	if sm == nil || sm.Book == nil {
+		return b.String()
+	}
+	st := sm.Book.Stats()
+	gauge("gateway_seller_book_active_offers", "Active seller offers in the order book.", st.ActiveOffers)
+	gauge("gateway_seller_book_offers_without_wallet", "Active offers whose seller has no bound payout wallet.", st.OffersWithoutWallet)
+	counter("gateway_seller_book_reload_errors_total", "Order book reload failures.", int64(st.ReloadErrors))
+	counter("gateway_seller_book_wallet_fetch_errors_total", "Payout wallet lookups that failed.", int64(st.WalletFetchErrors))
+	age := -1.0
+	if !st.LastReloadOK.IsZero() {
+		age = time.Since(st.LastReloadOK).Seconds()
+	}
+	gauge("gateway_seller_book_last_reload_age_seconds", "Seconds since the last good order book reload (-1: never).", fmt.Sprintf("%.0f", age))
+	return b.String()
+}

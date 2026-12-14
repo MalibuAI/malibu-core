@@ -55,7 +55,7 @@ func TestImportLockdownOverridesOpenConfig(t *testing.T) {
 	srv.mu.Lock()
 	got := srv.cfg.KillSwitch
 	srv.mu.Unlock()
-	if !got.AllPublicAPI || !got.DemoOnly || !got.InstantSignupOff {
+	if !got.AllPublicAPI || !got.DemoOnly || !got.InstantSignupOff || !got.SellerMarketplaceOff {
 		t.Fatalf("imported lockdown not applied: %+v", got)
 	}
 
@@ -123,7 +123,7 @@ func loadedKillSwitch(t *testing.T, store Store, cfgKS config.KillSwitchConfig) 
 func TestLoadRuntimeKillSwitchFailClosedOnImportedDB(t *testing.T) {
 	readErr := errors.New("kill switch unreadable")
 	open := config.KillSwitchConfig{}
-	locked := config.KillSwitchConfig{DemoOnly: true, AllPublicAPI: true, InstantSignupOff: true}
+	locked := config.KillSwitchConfig{DemoOnly: true, AllPublicAPI: true, InstantSignupOff: true, SellerMarketplaceOff: true}
 	stored := storage.KillSwitchState{DemoOnly: true, InstantSignupOff: false, AllPublicAPI: false, UpdatedAt: time.Now()}
 	cases := []struct {
 		name         string
@@ -135,7 +135,7 @@ func TestLoadRuntimeKillSwitchFailClosedOnImportedDB(t *testing.T) {
 		{"read error with import record locks", killSwitchLoadStore{ksErr: readErr, imported: true}, open, locked, 1},
 		{"read error and record lookup error locks", killSwitchLoadStore{ksErr: readErr, recErr: errors.New("lookup failed")}, open, locked, 1},
 		{"read error without record keeps config", killSwitchLoadStore{ksErr: readErr}, config.KillSwitchConfig{InstantSignupOff: true}, config.KillSwitchConfig{InstantSignupOff: true}, 1},
-		{"no error applies stored state", killSwitchLoadStore{state: stored, imported: true}, locked, config.KillSwitchConfig{DemoOnly: true}, 0},
+		{"no error applies stored state", killSwitchLoadStore{state: stored, imported: true}, locked, config.KillSwitchConfig{DemoOnly: true, SellerMarketplaceOff: true}, 0},
 		{"no stored state without record keeps config", killSwitchLoadStore{}, config.KillSwitchConfig{AllPublicAPI: true}, config.KillSwitchConfig{AllPublicAPI: true}, 1},
 		{"no stored state with import record locks", killSwitchLoadStore{imported: true}, open, locked, 1},
 		{"no stored state and record lookup error locks", killSwitchLoadStore{recErr: errors.New("lookup failed")}, open, locked, 1},
@@ -145,7 +145,7 @@ func TestLoadRuntimeKillSwitchFailClosedOnImportedDB(t *testing.T) {
 			store := tc.store
 			store.Store = openKillSwitchTestStore(t)
 			got := loadedKillSwitch(t, &store, tc.cfg)
-			if got.DemoOnly != tc.want.DemoOnly || got.AllPublicAPI != tc.want.AllPublicAPI || got.InstantSignupOff != tc.want.InstantSignupOff {
+			if got != tc.want {
 				t.Fatalf("kill switch = %+v, want %+v", got, tc.want)
 			}
 			if store.recCalls != tc.wantRecCalls {
@@ -207,7 +207,7 @@ func TestLoadRuntimeKillSwitchCorruptImportedDBFailsClosed(t *testing.T) {
 			}
 			got := loadedKillSwitch(t, store, config.KillSwitchConfig{})
 			_ = store.Close()
-			if got.DemoOnly != imported || got.AllPublicAPI != imported || got.InstantSignupOff != imported {
+			if got.DemoOnly != imported || got.AllPublicAPI != imported || got.InstantSignupOff != imported || got.SellerMarketplaceOff != imported {
 				t.Fatalf("%s, imported=%v: kill switch = %+v", name, imported, got)
 			}
 		}

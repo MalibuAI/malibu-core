@@ -2669,7 +2669,7 @@ func (s *Server) dispatchRoutedChat(
 	defer untrack()
 
 	var (
-		sellerRoute   = s.routerBackend.sellerMarketplace()
+		sellerRoute   = s.activeSellerRouting()
 		servedSeller  *sellerServed
 		sellerOutcome sellerOutcomeState
 	)

@@ -144,10 +144,11 @@ func (s *Server) handleKillSwitch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		DemoOnly         *bool  `json:"demo_only"`
-		AllPublicAPI     *bool  `json:"all_public_api"`
-		InstantSignupOff *bool  `json:"instant_signup_off"`
-		Version          *int64 `json:"version"`
+		DemoOnly             *bool  `json:"demo_only"`
+		AllPublicAPI         *bool  `json:"all_public_api"`
+		InstantSignupOff     *bool  `json:"instant_signup_off"`
+		SellerMarketplaceOff *bool  `json:"seller_marketplace_off"`
+		Version              *int64 `json:"version"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_kill_switch", "Invalid kill switch request")
@@ -169,6 +170,7 @@ func (s *Server) handleKillSwitch(w http.ResponseWriter, r *http.Request) {
 		current.DemoOnly = s.cfg.KillSwitch.DemoOnly
 		current.AllPublicAPI = s.cfg.KillSwitch.AllPublicAPI
 		current.InstantSignupOff = s.cfg.KillSwitch.InstantSignupOff
+		current.SellerMarketplaceOff = s.cfg.KillSwitch.SellerMarketplaceOff
 		s.mu.RUnlock()
 	}
 	next := current
@@ -180,6 +182,9 @@ func (s *Server) handleKillSwitch(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.InstantSignupOff != nil {
 		next.InstantSignupOff = *req.InstantSignupOff
+	}
+	if req.SellerMarketplaceOff != nil {
+		next.SellerMarketplaceOff = *req.SellerMarketplaceOff
 	}
 	next.UpdatedAt = s.now()
 	applied, err := s.store.CompareAndSwapKillSwitch(r.Context(), *req.Version, next)
@@ -209,10 +214,11 @@ func (s *Server) handleKillSwitch(w http.ResponseWriter, r *http.Request) {
 	s.cfg.KillSwitch.DemoOnly = next.DemoOnly
 	s.cfg.KillSwitch.AllPublicAPI = next.AllPublicAPI
 	s.cfg.KillSwitch.InstantSignupOff = next.InstantSignupOff
+	s.cfg.KillSwitch.SellerMarketplaceOff = next.SellerMarketplaceOff
 	s.mu.Unlock()
 	_ = s.store.InsertAuditEvent(r.Context(), storage.AuditEvent{
 		EventID: mustID("audit"), RequestID: requestID(r), Actor: "operator", Type: "kill_switch_toggled",
-		Payload:   fmt.Sprintf(`{"old_demo_only":%t,"new_demo_only":%t,"old_all_public_api":%t,"new_all_public_api":%t,"old_instant_signup_off":%t,"new_instant_signup_off":%t,"old_version":%d,"new_version":%d}`, current.DemoOnly, next.DemoOnly, current.AllPublicAPI, next.AllPublicAPI, current.InstantSignupOff, next.InstantSignupOff, current.Version, next.Version),
+		Payload:   fmt.Sprintf(`{"old_demo_only":%t,"new_demo_only":%t,"old_all_public_api":%t,"new_all_public_api":%t,"old_instant_signup_off":%t,"new_instant_signup_off":%t,"old_seller_marketplace_off":%t,"new_seller_marketplace_off":%t,"old_version":%d,"new_version":%d}`, current.DemoOnly, next.DemoOnly, current.AllPublicAPI, next.AllPublicAPI, current.InstantSignupOff, next.InstantSignupOff, current.SellerMarketplaceOff, next.SellerMarketplaceOff, current.Version, next.Version),
 		CreatedAt: s.now(),
 	})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "kill_switch": next})
@@ -343,12 +349,19 @@ func (s *Server) setAllPublicPaused(ctx context.Context, paused bool, reason str
 	}
 	s.mu.RLock()
 	instantOff := s.cfg.KillSwitch.InstantSignupOff
+	sellerOff := s.cfg.KillSwitch.SellerMarketplaceOff
 	s.mu.RUnlock()
+	// Another colour may have set the seller switch since this one loaded
+	// it: keep a stored true rather than overwrite it from memory.
+	if stored, err := s.store.GetKillSwitch(ctx); err == nil && stored.SellerMarketplaceOff {
+		sellerOff = true
+	}
 	if err := s.store.SetKillSwitch(ctx, storage.KillSwitchState{
-		DemoOnly:         s.demoPaused(),
-		AllPublicAPI:     paused,
-		InstantSignupOff: instantOff,
-		UpdatedAt:        s.now(),
+		DemoOnly:             s.demoPaused(),
+		AllPublicAPI:         paused,
+		InstantSignupOff:     instantOff,
+		SellerMarketplaceOff: sellerOff,
+		UpdatedAt:            s.now(),
 	}); err != nil {
 		slog.Error("kill switch persistence failed", "error", err, "reason", reason)
 		s.mu.Lock()

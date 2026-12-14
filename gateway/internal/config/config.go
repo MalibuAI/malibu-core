@@ -41,6 +41,8 @@ type Config struct {
 	Features      FeaturesConfig      `yaml:"features"`
 	RouterBackend RouterBackendConfig `yaml:"router_backend"`
 	Notifications NotificationsConfig `yaml:"notifications"`
+	// SellerMarketplace is the SPEC-056 seller marketplace (off by default).
+	SellerMarketplace SellerMarketplaceConfig `yaml:"seller_marketplace"`
 }
 
 type RouterBackendConfig struct {
@@ -552,6 +554,9 @@ type KillSwitchConfig struct {
 	AllPublicAPI bool `yaml:"all_public_api"`
 	// InstantSignupOff closes SPEC-006-R031 POST /v1/signup/instant at runtime.
 	InstantSignupOff bool `yaml:"instant_signup_off"`
+	// SellerMarketplaceOff stops the SPEC-056 /v1/seller/* API and seller
+	// routing at runtime; payouts are paused separately in the Coordinator.
+	SellerMarketplaceOff bool `yaml:"seller_marketplace_off"`
 }
 
 type CapacityConfig struct {
@@ -1100,6 +1105,9 @@ func (c *Config) resolveEnv() error {
 	if err := c.Notifications.resolveEnv(); err != nil {
 		return err
 	}
+	if err := c.SellerMarketplace.resolveEnv(); err != nil {
+		return err
+	}
 	for keyID, value := range c.Auth.WalletSessions.BearerHashKeys {
 		resolved, err := resolveEnvValue("auth.wallet_sessions.bearer_hash_keys."+keyID, value)
 		if err != nil {
@@ -1180,6 +1188,9 @@ func resolveEnvValue(field, v string) (string, error) {
 
 func (c Config) Validate() error {
 	if err := c.Notifications.validate(); err != nil {
+		return err
+	}
+	if err := c.SellerMarketplace.validate(); err != nil {
 		return err
 	}
 	if c.Listen.BindAddress == "" {

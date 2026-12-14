@@ -161,6 +161,114 @@ exit 99
         self.assertIn("unexpectedly gained an unreviewed", proc.stderr)
         self.assertEqual(len(calls), 1)
 
+    def _run_with_mock_install(
+        self,
+        formula_doc: dict,
+        *,
+        expected_sha256: str,
+        has_openssl11: bool,
+        has_openssl3: bool = True,
+    ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = pathlib.Path(tmp)
+            bin_dir = tmp_path / "bin"
+            bin_dir.mkdir()
+            formula_path = tmp_path / "formula.json"
+            formula_path.write_text(json.dumps(formula_doc), encoding="utf-8")
+            artifact_path = tmp_path / "openssl-artifact.tgz"
+            artifact_path.write_bytes(b"mock-artifact")
+            log_path = tmp_path / "brew.log"
+
+            _make_exec(bin_dir / "uname", "#!/bin/bash\necho x86_64\n")
+            _make_exec(bin_dir / "sw_vers", "#!/bin/bash\necho 15.7.1\n")
+            _make_exec(bin_dir / "shasum", f"#!/bin/bash\necho '{expected_sha256}  {artifact_path}'\n")
+            has_11_flag = "0" if has_openssl11 else "1"
+            has_3_flag = "0" if has_openssl3 else "1"
+            _make_exec(
+                bin_dir / "brew",
+                f"""#!/bin/bash
+printf '%s\\n' "$*" >> "{log_path}"
+case "$1" in
+  info)
+    cat "{formula_path}"
+    exit 0
+    ;;
+  fetch)
+    exit 0
+    ;;
+  --cache)
+    echo "{artifact_path}"
+    exit 0
+    ;;
+  list)
+    if [ "${{@: -1}}" = "openssl@1.1" ]; then
+      exit {has_11_flag}
+    fi
+    if [ "${{@: -1}}" = "openssl@3" ]; then
+      exit {has_3_flag}
+    fi
+    ;;
+  unlink)
+    exit 0
+    ;;
+  reinstall|install)
+    exit 43
+    ;;
+esac
+exit 99
+""",
+            )
+
+            env = os.environ.copy()
+            env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+            env["RUNNER_TEMP"] = str(tmp_path)
+            proc = subprocess.run(
+                ["bash", str(SCRIPT), "/private/var/macprovider-openssl-test"],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            calls = (
+                log_path.read_text(encoding="utf-8").splitlines()
+                if log_path.exists()
+                else []
+            )
+            return proc, calls
+
+    def test_bottle_profile_unlinks_openssl11_before_reinstall(self) -> None:
+        bottle_sha = BOTTLE_363_FORMULA["formulae"][0]["bottle"]["stable"]["files"]["sequoia"]["sha256"]
+        proc, calls = self._run_with_mock_install(
+            BOTTLE_363_FORMULA,
+            expected_sha256=bottle_sha,
+            has_openssl11=True,
+            has_openssl3=True,
+        )
+        self.assertEqual(proc.returncode, 43, msg=proc.stderr)
+        self.assertIn("unlink --formula openssl@1.1", calls)
+        self.assertIn("reinstall --force-bottle openssl@3", calls)
+        self.assertLess(
+            calls.index("unlink --formula openssl@1.1"),
+            calls.index("reinstall --force-bottle openssl@3"),
+        )
+
+    def test_bottle_profile_skips_unlink_when_openssl11_absent(self) -> None:
+        bottle_sha = BOTTLE_363_FORMULA["formulae"][0]["bottle"]["stable"]["files"]["sequoia"]["sha256"]
+        proc, calls = self._run_with_mock_install(
+            BOTTLE_363_FORMULA,
+            expected_sha256=bottle_sha,
+            has_openssl11=False,
+            has_openssl3=True,
+        )
+        self.assertEqual(proc.returncode, 43, msg=proc.stderr)
+        self.assertNotIn("unlink --formula openssl@1.1", calls)
+        self.assertIn("reinstall --force-bottle openssl@3", calls)
+
+    def test_source_profile_uses_shared_install_helper(self) -> None:
+        script_text = SCRIPT.read_text(encoding="utf-8")
+        self.assertIn("install_or_reinstall_openssl3 --force-bottle", script_text)
+        self.assertIn("install_or_reinstall_openssl3 --build-from-source", script_text)
+
     def test_rejects_unknown_version(self) -> None:
         bad = json.loads(json.dumps(SOURCE_3510_FORMULA))
         bad["formulae"][0]["versions"]["stable"] = "3.5.99"

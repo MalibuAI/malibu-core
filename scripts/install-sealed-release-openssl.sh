@@ -145,22 +145,16 @@ PY
   IFS= read -r expected_artifact_sha256
 } <"$profile_out"
 
-unlink_conflicting_openssl11() {
-  # GitHub's macos-15-intel runner prelinks openssl@1.1 into /usr/local/bin/openssl,
-  # causing Homebrew's install/reinstall of openssl@3 to fail on brew link after
-  # building into /usr/local/Cellar.
-  if env "${brew_env[@]}" brew list --versions openssl@1.1 >/dev/null 2>&1; then
-    env "${brew_env[@]}" brew unlink --formula openssl@1.1 >&2
-  fi
-}
-
 install_or_reinstall_openssl3() {
   local mode_flag="$1"
-  unlink_conflicting_openssl11
   if env "${brew_env[@]}" brew list --versions openssl@3 >/dev/null 2>&1; then
+    # Unlink openssl@3 before reinstalling so Homebrew sees keg.linked? == false
+    # and runs optlink only (skipping /usr/local prefix linking, which collides
+    # with prelinked openssl@1.1 on macos-15-intel runners).
+    env "${brew_env[@]}" brew unlink --formula openssl@3 >&2
     env "${brew_env[@]}" brew reinstall "$mode_flag" openssl@3 >&2
   else
-    env "${brew_env[@]}" brew install "$mode_flag" openssl@3 >&2
+    env "${brew_env[@]}" brew install --skip-link "$mode_flag" openssl@3 >&2
   fi
 }
 

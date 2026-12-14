@@ -166,7 +166,6 @@ exit 99
         formula_doc: dict,
         *,
         expected_sha256: str,
-        has_openssl11: bool,
         has_openssl3: bool = True,
     ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
         with tempfile.TemporaryDirectory() as tmp:
@@ -182,7 +181,6 @@ exit 99
             _make_exec(bin_dir / "uname", "#!/bin/bash\necho x86_64\n")
             _make_exec(bin_dir / "sw_vers", "#!/bin/bash\necho 15.7.1\n")
             _make_exec(bin_dir / "shasum", f"#!/bin/bash\necho '{expected_sha256}  {artifact_path}'\n")
-            has_11_flag = "0" if has_openssl11 else "1"
             has_3_flag = "0" if has_openssl3 else "1"
             _make_exec(
                 bin_dir / "brew",
@@ -201,9 +199,6 @@ case "$1" in
     exit 0
     ;;
   list)
-    if [ "${{@: -1}}" = "openssl@1.1" ]; then
-      exit {has_11_flag}
-    fi
     if [ "${{@: -1}}" = "openssl@3" ]; then
       exit {has_3_flag}
     fi
@@ -236,33 +231,31 @@ exit 99
             )
             return proc, calls
 
-    def test_bottle_profile_unlinks_openssl11_before_reinstall(self) -> None:
+    def test_bottle_profile_unlinks_openssl3_before_reinstall(self) -> None:
         bottle_sha = BOTTLE_363_FORMULA["formulae"][0]["bottle"]["stable"]["files"]["sequoia"]["sha256"]
         proc, calls = self._run_with_mock_install(
             BOTTLE_363_FORMULA,
             expected_sha256=bottle_sha,
-            has_openssl11=True,
             has_openssl3=True,
         )
         self.assertEqual(proc.returncode, 43, msg=proc.stderr)
-        self.assertIn("unlink --formula openssl@1.1", calls)
+        self.assertIn("unlink --formula openssl@3", calls)
         self.assertIn("reinstall --force-bottle openssl@3", calls)
         self.assertLess(
-            calls.index("unlink --formula openssl@1.1"),
+            calls.index("unlink --formula openssl@3"),
             calls.index("reinstall --force-bottle openssl@3"),
         )
 
-    def test_bottle_profile_skips_unlink_when_openssl11_absent(self) -> None:
+    def test_bottle_profile_uses_skip_link_on_fresh_install(self) -> None:
         bottle_sha = BOTTLE_363_FORMULA["formulae"][0]["bottle"]["stable"]["files"]["sequoia"]["sha256"]
         proc, calls = self._run_with_mock_install(
             BOTTLE_363_FORMULA,
             expected_sha256=bottle_sha,
-            has_openssl11=False,
-            has_openssl3=True,
+            has_openssl3=False,
         )
         self.assertEqual(proc.returncode, 43, msg=proc.stderr)
-        self.assertNotIn("unlink --formula openssl@1.1", calls)
-        self.assertIn("reinstall --force-bottle openssl@3", calls)
+        self.assertNotIn("unlink --formula openssl@3", calls)
+        self.assertIn("install --skip-link --force-bottle openssl@3", calls)
 
     def test_source_profile_uses_shared_install_helper(self) -> None:
         script_text = SCRIPT.read_text(encoding="utf-8")

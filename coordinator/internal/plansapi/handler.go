@@ -118,9 +118,19 @@ func parseAccountIDHeader(w http.ResponseWriter, r *http.Request) (string, bool)
 	return accts[0], true
 }
 
-func (h *Handler) handleCatalog(w http.ResponseWriter, _ *http.Request) {
+func (h *Handler) handleCatalog(w http.ResponseWriter, r *http.Request) {
+	unlimited, err := h.deps.Store.UnlimitedPlanCatalogEntry(r.Context(), h.deps.Now())
+	if err != nil {
+		// The deposit plans are static, so a failed subscriber count must not
+		// take them down. Report the Unlimited Plan as sold out until the count
+		// can be read again; subscribe re-checks the cap authoritatively.
+		h.deps.Logger.Warn().Err(err).Msg("unlimited plan catalog lookup failed; reporting sold out")
+		unlimited = billing.UnlimitedPlanStaticEntry()
+		unlimited.SoldOut = true
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"plans": billing.PlanCatalog(),
+		"plans":     billing.PlanCatalog(),
+		"unlimited": unlimited,
 	})
 }
 
@@ -155,6 +165,10 @@ func (h *Handler) handleSubscribe(w http.ResponseWriter, r *http.Request, accoun
 	}
 	idempotencyKey := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
 	now := h.deps.Now()
+	if strings.EqualFold(strings.TrimSpace(req.Tier), billing.UnlimitedTier) {
+		h.handleSubscribeUnlimited(w, r, accountID, autoRenew, idempotencyKey, now)
+		return
+	}
 	if _, err := h.deps.Store.SubscribePlanWithIdempotency(r.Context(), accountID, req.Tier, autoRenew, idempotencyKey, now); err != nil {
 		switch {
 		case errors.Is(err, billing.ErrPlanInvalidTier), errors.Is(err, billing.ErrPlanInvalidInput):
@@ -169,6 +183,42 @@ func (h *Handler) handleSubscribe(w http.ResponseWriter, r *http.Request, accoun
 			writeError(w, http.StatusConflict, "invalid_request_error", "plan_idempotency_conflict", "Idempotency-Key was already used with different plan parameters")
 		default:
 			h.deps.Logger.Warn().Err(err).Str("account_id", accountID).Str("tier", req.Tier).Msg("plans subscribe failed")
+			writeError(w, http.StatusServiceUnavailable, "server_error", "plans_subscribe_failed", "Could not activate plan")
+		}
+		return
+	}
+	summary, err := h.deps.Store.GetPlanAccountSummary(r.Context(), accountID, now)
+	if err != nil {
+		h.deps.Logger.Warn().Err(err).Str("account_id", accountID).Msg("plans summary after subscribe failed")
+		writeError(w, http.StatusServiceUnavailable, "server_error", "plans_unavailable", "Could not load plan summary")
+		return
+	}
+	writeJSON(w, http.StatusOK, summary)
+}
+
+// handleSubscribeUnlimited charges one Unlimited Plan period. V1 has
+// no automatic renewal, so auto_renew: true is refused.
+func (h *Handler) handleSubscribeUnlimited(w http.ResponseWriter, r *http.Request, accountID string, autoRenew bool, idempotencyKey string, now time.Time) {
+	if autoRenew {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "auto_renew_unsupported", "The Unlimited plan does not renew automatically; renew it within 7 days of the end of the period")
+		return
+	}
+	if _, err := h.deps.Store.SubscribeUnlimited(r.Context(), accountID, idempotencyKey, now); err != nil {
+		switch {
+		case errors.Is(err, billing.ErrPlanInvalidInput):
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_plan_tier", err.Error())
+		case errors.Is(err, billing.ErrPlanInsufficientDeposit):
+			writeError(w, http.StatusPaymentRequired, "insufficient_balance", "insufficient_deposit", "Insufficient available prepaid balance to activate the Unlimited plan: top up via Stripe card, Base USDC, or Tron USDT at https://malibu.tech/console/balance/")
+		case errors.Is(err, billing.ErrPlanIdempotencyConflict):
+			writeError(w, http.StatusConflict, "invalid_request_error", "plan_idempotency_conflict", "Idempotency-Key was already used with different plan parameters")
+		case errors.Is(err, billing.ErrUnlimitedNotRenewableYet):
+			writeError(w, http.StatusConflict, "invalid_request_error", "plan_already_active", "The Unlimited plan is already active; it can be renewed within 7 days of the end of the period")
+		case errors.Is(err, billing.ErrUnlimitedSalesClosed):
+			writeError(w, http.StatusServiceUnavailable, "server_error", "plan_sales_closed", "Unlimited plan sales are paused")
+		case errors.Is(err, billing.ErrUnlimitedSoldOut):
+			writeError(w, http.StatusConflict, "invalid_request_error", "plan_sold_out", "The Unlimited plan is at capacity; try again later")
+		default:
+			h.deps.Logger.Warn().Err(err).Str("account_id", accountID).Msg("unlimited plan subscribe failed")
 			writeError(w, http.StatusServiceUnavailable, "server_error", "plans_subscribe_failed", "Could not activate plan")
 		}
 		return

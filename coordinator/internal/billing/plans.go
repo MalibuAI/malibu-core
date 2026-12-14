@@ -101,6 +101,7 @@ type WholesaleModelRate struct {
 // PlanSpec defines one Malibu Wholesale Pass v3 tier.
 type PlanSpec struct {
 	Tier             string               `json:"tier"`
+	BillingMode      string               `json:"billing_mode"`
 	PriceCredits     int64                `json:"price_credits"`
 	WholesaleTier    string               `json:"wholesale_tier"`
 	DailyBonusTokens int64                `json:"daily_bonus_tokens,omitempty"`
@@ -137,6 +138,9 @@ type PlanAccountSummary struct {
 	CommittedCredits          int64                `json:"committed_credits"`
 	UncommittedDepositCredits int64                `json:"uncommitted_deposit_credits"`
 	DailyBonusTokens          int64                `json:"daily_bonus_tokens,omitempty"`
+	// Unlimited is the account's Unlimited Plan state, held apart
+	// from the deposit plan above.
+	Unlimited *UnlimitedStatus `json:"unlimited,omitempty"`
 }
 
 var wholesaleRatesT1 = []WholesaleModelRate{
@@ -196,7 +200,7 @@ func WholesaleRatesForTier(wholesaleTier string) []WholesaleModelRate {
 // PlanCatalog returns the ordered catalog of Malibu Wholesale Pass v3 tiers.
 // Only live-enforced entitlements are advertised (unwired flags remain zero/false).
 func PlanCatalog() []PlanSpec {
-	return []PlanSpec{
+	specs := []PlanSpec{
 		{
 			Tier:           "starter",
 			PriceCredits:   9_000_000,
@@ -226,6 +230,10 @@ func PlanCatalog() []PlanSpec {
 			WholesaleRates: cloneWholesaleRates(wholesaleRatesT2),
 		},
 	}
+	for i := range specs {
+		specs[i].BillingMode = DepositBillingMode
+	}
+	return specs
 }
 
 // PlanSpecByTier looks up a Wholesale Pass tier specification by tier ID.
@@ -378,6 +386,29 @@ func (s *Store) WholesaleRateOverride(ctx context.Context, accountID, normalized
 	return prompt, completion, cacheHit, ok
 }
 
+func eligiblePlanBalanceTx(ctx context.Context, q allowanceDB, accountID string) (PrepaidBalance, int64, int64, error) {
+	bal, err := prepaidBalance(ctx, q, accountID)
+	if err != nil {
+		return PrepaidBalance{}, 0, 0, fmt.Errorf("plans: account balance lookup: %w", err)
+	}
+	var committedCredits, feeSpent int64
+	if err := q.QueryRowContext(ctx, `
+SELECT COALESCE((SELECT committed_credits FROM plan_committed_balances WHERE account_id = ?1), 0),
+       COALESCE((SELECT SUM(price_credits) FROM plan_fee_charges WHERE account_id = ?1), 0)`,
+		accountID).Scan(&committedCredits, &feeSpent); err != nil {
+		return PrepaidBalance{}, 0, 0, fmt.Errorf("plans: committed balance lookup: %w", err)
+	}
+	// FIFO lifetime-deposit commitment + consumed fee rule:
+	// - (paid_credits - committed_credits - fee_spent) ensures each deposited
+	//   dollar can back at most one deposit-plan commitment or one consumed
+	//   Unlimited fee (no double-counting one deposit across Builder + Unlimited).
+	// - min(..., USDCAvailable()) ensures the account also holds unspent, unheld
+	//   funds (closing spend-first-subscribe-free) and passes Stripe blocks.
+	uncommitted := max(bal.PaidCredits-committedCredits-feeSpent, 0)
+	eligible := min(uncommitted, bal.USDCAvailable())
+	return bal, committedCredits, eligible, nil
+}
+
 // GetPlanAccountSummary returns the account's active pass status, wholesale rate
 // table (when active), and uncommitted USDC deposit headroom.
 func (s *Store) GetPlanAccountSummary(ctx context.Context, accountID string, now time.Time) (PlanAccountSummary, error) {
@@ -394,24 +425,10 @@ func (s *Store) GetPlanAccountSummary(ctx context.Context, accountID string, now
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	bal, err := prepaidBalance(ctx, tx, accountID)
+	bal, committedCredits, eligible, err := eligiblePlanBalanceTx(ctx, tx, accountID)
 	if err != nil {
-		return PlanAccountSummary{}, fmt.Errorf("plans: account balance lookup: %w", err)
+		return PlanAccountSummary{}, err
 	}
-	var committedCredits int64
-	if err := tx.QueryRowContext(ctx, `
-SELECT COALESCE((SELECT committed_credits FROM plan_committed_balances WHERE account_id = ?), 0)`,
-		accountID).Scan(&committedCredits); err != nil {
-		return PlanAccountSummary{}, fmt.Errorf("plans: committed balance lookup: %w", err)
-	}
-	// FIFO lifetime-deposit commitment rule:
-	// - (paid_credits - committed_credits) ensures each deposited USDC dollar can be
-	//   committed to at most one 30-day pass (and allows Month 2 renewal after spending
-	//   Month 1 credits and depositing fresh USDC).
-	// - min(..., USDCAvailable()) ensures the account also holds at least the tier price
-	//   in currently unspent, unheld USDC (closing spend-first-subscribe-free).
-	uncommitted := max(bal.PaidCredits-committedCredits, 0)
-	eligible := min(uncommitted, bal.USDCAvailable())
 	summary := PlanAccountSummary{
 		AccountID:                 accountID,
 		PaidCredits:               bal.PaidCredits,
@@ -429,6 +446,11 @@ SELECT COALESCE((SELECT committed_credits FROM plan_committed_balances WHERE acc
 		summary.WholesaleRates = WholesaleRatesForTier(sub.WholesaleTier)
 		summary.DailyBonusTokens = sub.DailyBonusTokens
 	}
+	unlimited, err := unlimitedStatusTx(ctx, tx, s.unlimitedPlanConfig(), accountID, now)
+	if err != nil {
+		return PlanAccountSummary{}, err
+	}
+	summary.Unlimited = &unlimited
 	return summary, nil
 }
 
@@ -489,6 +511,15 @@ SELECT tier, auto_renew FROM plan_idempotency_keys WHERE account_id = ? AND idem
 			if !errors.Is(err, sql.ErrNoRows) {
 				return fmt.Errorf("plans: idempotency lookup: %w", err)
 			}
+			var unlimitedSeen int
+			if err := conn.QueryRowContext(ctx, `
+SELECT EXISTS(SELECT 1 FROM plan_fee_charges WHERE account_id = ? AND idempotency_key = ?)`,
+				accountID, idempotencyKey).Scan(&unlimitedSeen); err != nil {
+				return fmt.Errorf("plans: cross-tier idempotency lookup: %w", err)
+			}
+			if unlimitedSeen == 1 {
+				return ErrPlanIdempotencyConflict
+			}
 		}
 
 		eventType := "subscribe"
@@ -522,18 +553,10 @@ SELECT tier, auto_renew FROM plan_idempotency_keys WHERE account_id = ? AND idem
 			}
 		}
 
-		bal, err := prepaidBalance(ctx, conn, accountID)
+		_, _, eligible, err := eligiblePlanBalanceTx(ctx, conn, accountID)
 		if err != nil {
-			return fmt.Errorf("plans: deposit check: %w", err)
+			return err
 		}
-		var committedCredits int64
-		if err := conn.QueryRowContext(ctx, `
-SELECT COALESCE((SELECT committed_credits FROM plan_committed_balances WHERE account_id = ?), 0)`,
-			accountID).Scan(&committedCredits); err != nil {
-			return fmt.Errorf("plans: committed balance check: %w", err)
-		}
-		uncommitted := max(bal.PaidCredits-committedCredits, 0)
-		eligible := min(uncommitted, bal.USDCAvailable())
 		if eligible < spec.PriceCredits {
 			return ErrPlanInsufficientDeposit
 		}

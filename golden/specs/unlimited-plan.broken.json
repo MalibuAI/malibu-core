@@ -1,0 +1,8 @@
+{
+  "base_spec": "golden/specs/unlimited-plan.spec.json",
+  "bug_description": "Planted defect: an Unlimited close served by a seller offer accrues a seller earning even though it charged the buyer nothing, so providers are paid out of the plan fee.",
+  "expected_violation": "SellerEarningOnlyFromPaidUsage",
+  "override_actions": [
+    {"name": "CloseRoutedUnlimitedHoldSellerServed", "guard": "routed_hold == 'unlimited_active'", "updates": {"routed_hold": "'charged'", "seller_earned_units": "1"}}
+  ]
+}

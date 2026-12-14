@@ -7887,7 +7887,7 @@ var gatewayEmittedErrorCodes = []string{
 	"activity_unavailable", "activity_rate_limited", "ambiguous_key_id",
 	"capacity_signal_load_failed", "capacity_signal_store_failed", "capacity_signup_closed",
 	"capacity_tier_load_failed", "comment_too_long", "concurrency_reservation_failed",
-	"coordinator_models_error", "coordinator_rate_card_error", "coordinator_receipt_error", "coordinator_sticky_error", "coordinator_unavailable",
+	"coordinator_models_error", "coordinator_rate_card_error", "media_rate_card_unavailable", "coordinator_receipt_error", "coordinator_sticky_error", "coordinator_unavailable",
 	"creator_identity_lookup_failed", "creator_upstream_error", "demo_creator_forbidden", "wallet_session_creator_forbidden",
 	"stake_identity_lookup_failed", "stake_upstream_error", "balance_upstream_error", "demo_stake_forbidden", "wallet_session_stake_forbidden",
 	"demo_concurrency_exceeded", "demo_paused", "demo_receipt_forbidden", "demo_session_check_failed",

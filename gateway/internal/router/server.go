@@ -120,8 +120,11 @@ type Server struct {
 	// real one — so the money path can call it unguarded.
 	journal SettlementJournal
 	// journalAttempts bounds conflicted re-drives before quarantine.
-	journalAttempts                       *settlementJournalAttempts
-	publicFeedCache                       map[string]publicFeedCacheEntry
+	journalAttempts *settlementJournalAttempts
+	publicFeedCache map[string]publicFeedCacheEntry
+	// mediaPricing caches the parsed coordinator media rate card that
+	// GET /v1/models folds into routed media entries (media_pricing.go).
+	mediaPricing                          mediaPricingState
 	settlementReconcileNudgeMu            sync.Mutex
 	settlementReconcileNudgePending       []settlementReconcileNudge
 	settlementReconcileNudgeKeys          map[string]struct{}
@@ -471,6 +474,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("/v1/sticky", s.withCORSMethods([]string{http.MethodGet, http.MethodDelete}, http.HandlerFunc(s.handleStickyDelete)))
 	mux.Handle("/v1/status", s.withCORS(http.MethodGet, http.HandlerFunc(s.handleStatus)))
 	mux.Handle("/v1/rate-card", s.withCORS(http.MethodGet, http.HandlerFunc(s.handlePublicRateCard)))
+	mux.Handle(publicMediaRateCardPath, s.withCORS(http.MethodGet, http.HandlerFunc(s.handlePublicMediaRateCard)))
 	mux.Handle("/v1/rate-card.sig", s.withCORS(http.MethodGet, http.HandlerFunc(s.handlePublicRateCardSig)))
 	mux.Handle("/v1/stats/overview", s.withCORS(http.MethodGet, http.HandlerFunc(s.handlePublicStatsOverview)))
 	mux.Handle("/v1/stats/routability", s.withCORS(http.MethodGet, http.HandlerFunc(s.handlePublicStatsRoutability)))
@@ -838,7 +842,7 @@ func (s *Server) buildModelsPayload(ctx context.Context, reqID string, r *http.R
 	annotateModelOutputLimits(body, s.cfg.Limits, authn.Demo)
 	if !authn.Demo && authn.WalletSession == nil && (authn.Bearer == nil || !s.isWholesaleAccount(authn.Bearer.AccountID)) {
 		s.mergeRouterBackendModels(body, poolID, false)
-		s.mergeRouterMediaModels(body, poolID)
+		s.mergeRouterMediaModels(body, poolID, s.currentMediaPricing)
 	}
 	// Strip/omit capabilities.ehbp after merging routed models: disabled gateways
 	// answer EHBP requests 404 ehbp_disabled, and routes without EHBP support
@@ -2589,6 +2593,9 @@ func writeJSON(w http.ResponseWriter, status int, body any) {
 // false just because it took the fallback path.
 var gatewayRetryableByCode = map[string]bool{
 	// Transient availability/timeout — the buyer should retry (SPEC-006 §5.2).
+	// The buyer host's media price copy returns after a cold start or a
+	// coordinator blip, unlike the coordinator's config-state 503.
+	"media_rate_card_unavailable": true,
 	// SPEC-052-R006 key list and budget calls whose store or coordinator is
 	// briefly unavailable.
 	"key_budgets_unavailable": true,
@@ -2927,10 +2934,12 @@ func gatewayRetryable(code string) bool {
 //     an operator-toggled pause that won't resolve for many seconds.
 var gatewayRetryAfterByCode = map[string]string{
 	"provisional_quota_exceeded": "3600",
-	"public_api_paused":          "30",
-	"demo_paused":                "30",
-	"capacity_signup_closed":     "30",
-	"no_provider_available":      "1",
+	// The gateway refetches media prices at most once a minute after a failure.
+	"media_rate_card_unavailable": "60",
+	"public_api_paused":           "30",
+	"demo_paused":                 "30",
+	"capacity_signup_closed":      "30",
+	"no_provider_available":       "1",
 }
 
 // gatewayTransientRetryAfterSeconds is a modest, bounded backoff hint the

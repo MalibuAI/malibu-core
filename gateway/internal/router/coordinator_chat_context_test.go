@@ -79,6 +79,7 @@ func TestEveryCoordinatorChatBuilderNegotiatesSignedFinality(t *testing.T) {
 		"ehbp_attestation.go:fetchEHBPUpstreamAttestation":                true, // GET TEE /v1/ehbp/attestation
 		"ehbp.go:forwardEHBPToTEE":                                        true, // POST TEE enclave /v1/{chat/completions,responses,messages}
 		"public_feeds.go:fetchPublicFeed":                                 true, // GET public stats and rate-card feeds
+		"media_pricing.go:fetchMediaRateCard":                             true, // GET the coordinator media rate card (unsigned, display prices)
 		"receipts.go:fetchCoordinatorBuyerReceipt":                        true, // GET /internal/settlement/receipts
 		"router_backend.go:newRoutedChatRequest":                          true, // POST configured outbound router backend
 		"router_backend.go:doCoordinatorBillingJSON":                      true, // POST/GET coordinator /internal/{routed,media}-billing/*

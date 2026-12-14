@@ -124,6 +124,7 @@ var spec018RetryableByCode = map[string]bool{
 	"engine_unavailable":       false, // 503, the selected engine cannot serve this route; never served by another engine
 	"invalid_engine_selection": false, // 400, internal engine header outside the closed runtime classes
 	// Permanent/client errors — retrying will not help (SPEC-006 §5.2).
+	"media_rate_card_unavailable":                             false, // 503, GET /v1/media-rate-card has no billing store or usable credit rate (config state)
 	"model_not_found":                                         false,
 	"request_canceled":                                        false,
 	"context_exceeds_capacity":                                false,
@@ -1097,6 +1098,9 @@ func (s *Server) Handler() http.Handler {
 	r.Get("/v1/rate-card", s.handleRateCard)
 	r.Head("/v1/rate-card", s.handleRateCard)
 	r.Get("/v1/rate-card.sig", s.handleRateCardSig)
+	// Media prices live outside the signed rate card (closed schema).
+	r.Get("/v1/media-rate-card", s.handleMediaRateCard)
+	r.Head("/v1/media-rate-card", s.handleMediaRateCard)
 	r.Get("/v1/demand-rank", s.handleDemandRank)
 	r.Get("/v1/demand-rank.sig", s.handleDemandRankSig)
 	r.Get("/v1/autotune-candidates", s.handleAutotuneCandidates)

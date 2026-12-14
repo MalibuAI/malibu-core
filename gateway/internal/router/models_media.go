@@ -15,7 +15,10 @@ import (
 // A media entry whose id or alias is already listed (a chat model, a
 // coordinator catalog entry or another media model) is skipped rather than
 // shadowing it, and colliding aliases are dropped.
-func (s *Server) mergeRouterMediaModels(body map[string]any, poolID string) {
+//
+// pricing, when non-nil, is called once and only when there is a media
+// model to list; its table adds `pricing` to the entries it prices.
+func (s *Server) mergeRouterMediaModels(body map[string]any, poolID string, pricing func() *mediaPricing) {
 	if s.routerBackend == nil || !s.cfg.RouterBackend.Enabled || poolID != "" || body == nil {
 		return
 	}
@@ -23,6 +26,10 @@ func (s *Server) mergeRouterMediaModels(body map[string]any, poolID string) {
 	videos := s.videoModels()
 	if len(images) == 0 && len(videos) == 0 {
 		return
+	}
+	var prices *mediaPricing
+	if pricing != nil {
+		prices = pricing()
 	}
 	data, ok := body["data"].([]any)
 	if !ok {
@@ -76,13 +83,21 @@ func (s *Server) mergeRouterMediaModels(body map[string]any, poolID string) {
 	for _, m := range images {
 		m := m
 		pending = append(pending, mediaEntry{id: m.ID, aliases: m.Aliases, build: func(aliases []string) map[string]any {
-			return imageModelEntry(m, created, aliases)
+			entry := imageModelEntry(m, created, aliases)
+			if p := prices.imagePricing(m); p != nil {
+				entry["pricing"] = p
+			}
+			return entry
 		}})
 	}
 	for _, m := range videos {
 		m := m
 		pending = append(pending, mediaEntry{id: m.ID, aliases: m.Aliases, build: func(aliases []string) map[string]any {
-			return videoModelEntry(m, created, aliases)
+			entry := videoModelEntry(m, created, aliases)
+			if p := prices.videoPricing(m); p != nil {
+				entry["pricing"] = p
+			}
+			return entry
 		}})
 	}
 	keep := make([]bool, len(pending))

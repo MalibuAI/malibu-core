@@ -3,6 +3,7 @@ import json
 import os
 import pathlib
 import shutil
+import sqlite3
 import subprocess
 import tempfile
 import unittest
@@ -700,6 +701,413 @@ exit 1
         self.assertIn("restore_held_sidecar_units", body)
         self.assertIn('fields == ["0", "-1", "-1"]', body)
         self.assertIn('"${db_path}-journal"', body)
+
+
+def _extract_remote_rollout_body(script_text: str) -> str:
+    marker = "ssh \"$host\" 'sudo bash -s --'"
+    idx = script_text.index(marker)
+    heredoc_start = script_text.index("<<'EOF'\n", idx) + len("<<'EOF'\n")
+    heredoc_end = script_text.rindex("\nEOF")
+    return script_text[heredoc_start:heredoc_end] + "\n"
+
+
+class RemoteRolloutExecutionTest(unittest.TestCase):
+    """Execute the remote sudo bash rollout/rollback body against disposable DBs/paths."""
+
+    def _prepare_harness(
+        self,
+        tmp_path: pathlib.Path,
+        *,
+        db_journal_mode: str = "WAL",
+        healthz_fail: bool = False,
+        hold_stats_sidecar: bool = True,
+    ) -> dict[str, object]:
+        root = tmp_path / "root"
+        opt_mp = root / "opt_macprovider"
+        opt_stats = root / "opt_macprovider_stats"
+        var_db = root / "var_lib_macprovider"
+        var_updater = root / "var_lib_updater"
+        etc_mp = root / "etc_macprovider"
+        run_lock = root / "run_lock"
+        stage = tmp_path / "stage"
+        fake_bin = tmp_path / "bin"
+        for d in (opt_mp, opt_stats, var_db, var_updater, etc_mp, run_lock, stage, fake_bin):
+            d.mkdir(parents=True, exist_ok=True)
+
+        real_sqlite = shutil.which("sqlite3")
+        if real_sqlite is None:
+            shim_sqlite = fake_bin / "sqlite3"
+            shim_sqlite.write_text(
+                "#!/usr/bin/env python3\n"
+                "import sqlite3, sys\n"
+                "args = sys.argv[1:]\n"
+                "while args and args[0].startswith('-'):\n"
+                "    f = args.pop(0)\n"
+                "    if f == '-cmd':\n"
+                "        args.pop(0)\n"
+                "target, sql = args[0], args[1]\n"
+                "conn = sqlite3.connect(target, uri=target.startswith('file:'))\n"
+                "rows = conn.execute(sql).fetchall()\n"
+                "conn.close()\n"
+                "for r in rows:\n"
+                "    print('|'.join(str(x) for x in r))\n",
+                encoding="utf-8",
+            )
+            shim_sqlite.chmod(0o755)
+            sqlite_target = str(shim_sqlite)
+        else:
+            sqlite_target = real_sqlite
+
+        # Seed real SQLite DB in either WAL or DELETE mode.
+        db_path = var_db / "coordinator.db"
+        conn = sqlite3.connect(str(db_path))
+        conn.execute(f"PRAGMA journal_mode={db_journal_mode};")
+        conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT);")
+        conn.execute("INSERT INTO items (id, val) VALUES (1, 'before');")
+        conn.commit()
+        conn.close()
+
+        # Config files pointing at sandbox DB path.
+        (opt_mp / "coordinator.yaml").write_text(
+            f"storage:\n  db_path: {db_path}\n", encoding="utf-8"
+        )
+        (etc_mp / "coordinator.pearl-overlays.yaml").write_text("", encoding="utf-8")
+
+        # Initial old binaries (shell scripts returning v1.0.0) & new binaries (v1.0.1).
+        old_coord = opt_mp / "coordinator"
+        old_cli = opt_mp / "coordinator-cli"
+        old_coord.write_text("#!/bin/sh\necho 'v1.0.0'\n", encoding="utf-8")
+        old_cli.write_text("#!/bin/sh\necho 'v1.0.0'\n", encoding="utf-8")
+        old_coord.chmod(0o750)
+        old_cli.chmod(0o750)
+
+        new_coord = stage / "coordinator-linux-amd64"
+        new_cli = stage / "coordinator-cli-linux-amd64"
+        new_coord.write_text("#!/bin/sh\necho 'v1.0.1'\n", encoding="utf-8")
+        new_cli.write_text("#!/bin/sh\necho 'v1.0.1'\n", encoding="utf-8")
+        new_coord.chmod(0o750)
+        new_cli.chmod(0o750)
+
+        old_sidecar = opt_stats / "stats-billing-mirror"
+        old_sidecar.write_text("#!/bin/sh\necho 'sidecar-old'\n", encoding="utf-8")
+        old_sidecar.chmod(0o750)
+        new_sidecar = stage / "stats-billing-mirror-linux-amd64"
+        new_sidecar.write_text("#!/bin/sh\necho 'sidecar-new'\n", encoding="utf-8")
+        new_sidecar.chmod(0o750)
+
+        coord_sha = hashlib.sha256(new_coord.read_bytes()).hexdigest()
+        cli_sha = hashlib.sha256(new_cli.read_bytes()).hexdigest()
+        sidecar_sha = hashlib.sha256(new_sidecar.read_bytes()).hexdigest()
+        sidecar_spec = (
+            f"stats-billing-mirror-linux-amd64:stats-billing-mirror:{sidecar_sha}"
+            if hold_stats_sidecar
+            else ""
+        )
+
+        # Fake systemctl + state tracking.
+        state_file = tmp_path / "systemd_state.json"
+        log_file = tmp_path / "systemd.log"
+        units_init = {
+            "macprovider-coordinator.service": {"active": "active", "enabled": "enabled"},
+            "stats-billing-mirror.timer": {"active": "active", "enabled": "enabled"},
+            "stats-billing-mirror.service": {"active": "inactive", "enabled": "disabled"},
+            "macprovider-archive-rotate.timer": {"active": "active", "enabled": "enabled"},
+            "macprovider-archive-rotate.service": {"active": "inactive", "enabled": "disabled"},
+        }
+        state_file.write_text(json.dumps(units_init), encoding="utf-8")
+
+        (fake_bin / "systemctl").write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, pathlib, sqlite3, sys\n"
+            "state_path = pathlib.Path(os.environ['FAKE_SYSTEMD_STATE'])\n"
+            "log_path = pathlib.Path(os.environ['FAKE_SYSTEMD_LOG'])\n"
+            "state = json.loads(state_path.read_text(encoding='utf-8'))\n"
+            "cmd, unit = sys.argv[1], sys.argv[2]\n"
+            "with log_path.open('a', encoding='utf-8') as f:\n"
+            "    f.write(f'{cmd} {unit}\\n')\n"
+            "info = state.setdefault(unit, {'active': 'inactive', 'enabled': 'disabled'})\n"
+            "if cmd == 'is-active':\n"
+            "    print(info['active'])\n"
+            "    sys.exit(0 if info['active'] == 'active' else 3)\n"
+            "if cmd == 'is-enabled':\n"
+            "    print(info['enabled'])\n"
+            "    sys.exit(0 if info['enabled'] == 'enabled' else 1)\n"
+            "if cmd == 'stop':\n"
+            "    info['active'] = 'inactive'\n"
+            "elif cmd in ('start', 'restart'):\n"
+            "    info['active'] = 'active'\n"
+            "    if cmd == 'restart' and unit == 'macprovider-coordinator.service':\n"
+            "        mutate_db = os.environ.get('FAKE_MUTATE_DB_ON_RESTART')\n"
+            "        coord_bin = pathlib.Path(os.environ['FAKE_OPT_MP']) / 'coordinator'\n"
+            "        if mutate_db and 'v1.0.1' in coord_bin.read_text(encoding='utf-8'):\n"
+            "            conn = sqlite3.connect(mutate_db)\n"
+            "            conn.execute(\"UPDATE items SET val='mutated_by_bad_release' WHERE id=1\")\n"
+            "            conn.commit()\n"
+            "            conn.close()\n"
+            "            corrupt_bak = os.environ.get('FAKE_CORRUPT_BAK_GLOB')\n"
+            "            if corrupt_bak:\n"
+            "                for p in pathlib.Path(corrupt_bak).parent.glob(pathlib.Path(corrupt_bak).name):\n"
+            "                    p.write_bytes(b'not-a-sqlite-db')\n"
+            "elif cmd == 'disable':\n"
+            "    info['enabled'] = 'disabled'\n"
+            "elif cmd == 'enable':\n"
+            "    info['enabled'] = 'enabled'\n"
+            "state_path.write_text(json.dumps(state), encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        (fake_bin / "journalctl").write_text("#!/bin/sh\necho 'fake journal'\n", encoding="utf-8")
+        (fake_bin / "chown").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        (fake_bin / "systemd-run").write_text(
+            "#!/usr/bin/env python3\n"
+            "import subprocess, sys\n"
+            "args = sys.argv[1:]\n"
+            "while args and args[0].startswith('-'):\n"
+            "    flag = args.pop(0)\n"
+            "    if flag == '-p' and args:\n"
+            "        args.pop(0)\n"
+            "sys.exit(subprocess.run(args, check=False).returncode)\n",
+            encoding="utf-8",
+        )
+        (fake_bin / "install").write_text(
+            "#!/usr/bin/env python3\n"
+            "import shutil, sys\n"
+            "args, mode = sys.argv[1:], None\n"
+            "pos = []\n"
+            "i = 0\n"
+            "while i < len(args):\n"
+            "    if args[i] in ('-o', '-g'):\n"
+            "        i += 2\n"
+            "    elif args[i] == '-m':\n"
+            "        mode = int(args[i + 1], 8)\n"
+            "        i += 2\n"
+            "    else:\n"
+            "        pos.append(args[i])\n"
+            "        i += 1\n"
+            "shutil.copyfile(pos[0], pos[1])\n"
+            "if mode is not None:\n"
+            "    import os; os.chmod(pos[1], mode)\n",
+            encoding="utf-8",
+        )
+        (fake_bin / "stat").write_text(
+            "#!/usr/bin/env python3\n"
+            "import os, stat, sys\n"
+            "assert sys.argv[1] == '-c'\n"
+            "fmt, target = sys.argv[2], sys.argv[3]\n"
+            "st = os.stat(target)\n"
+            "if fmt == '%u:%g':\n"
+            "    print(f'{st.st_uid}:{st.st_gid}')\n"
+            "elif fmt == '%a':\n"
+            "    print(f'{stat.S_IMODE(st.st_mode):o}')\n"
+            "else:\n"
+            "    raise SystemExit(2)\n",
+            encoding="utf-8",
+        )
+        (fake_bin / "curl").write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "if os.environ.get('FAKE_HEALTHZ_FAIL') == '1':\n"
+            "    sys.exit(22)\n"
+            "ver = os.environ.get('FAKE_HEALTHZ_VERSION', 'v1.0.1')\n"
+            "print(json.dumps({'status': 'ok', 'version': ver}))\n",
+            encoding="utf-8",
+        )
+        if shutil.which("flock") is None:
+            (fake_bin / "flock").write_text(
+                "#!/usr/bin/env python3\n"
+                "import fcntl, sys\n"
+                "args = sys.argv[1:]\n"
+                "nb = '-n' in args\n"
+                "fd = int(args[-1])\n"
+                "try:\n"
+                "    fcntl.flock(fd, fcntl.LOCK_EX | (fcntl.LOCK_NB if nb else 0))\n"
+                "except BlockingIOError:\n"
+                "    sys.exit(1)\n",
+                encoding="utf-8",
+            )
+        for p in fake_bin.iterdir():
+            p.chmod(0o755)
+
+        raw_remote = _extract_remote_rollout_body(DEPLOY_SCRIPT.read_text(encoding="utf-8"))
+        # Replace longest prefixes first so sandboxed test never touches system directories.
+        uid, gid = os.getuid(), os.getgid()
+        rewritten = (
+            raw_remote.replace("/opt/macprovider-tools/sqlite-3.53.2/bin/sqlite3", sqlite_target)
+            .replace("/opt/macprovider-stats", str(opt_stats))
+            .replace("/opt/macprovider", str(opt_mp))
+            .replace("/var/lib/macprovider", str(var_db))
+            .replace("/var/lib/malibu-station-updater", str(var_updater))
+            .replace("/etc/macprovider", str(etc_mp))
+            .replace("/run/lock", str(run_lock))
+            .replace("meta.st_uid != 0", f"meta.st_uid != {uid}")
+            .replace("meta.st_gid != 0", f"meta.st_gid != {gid}")
+        )
+        remote_script = tmp_path / "remote_rollout.sh"
+        remote_script.write_text(rewritten, encoding="utf-8")
+        remote_script.chmod(0o755)
+
+        env = os.environ.copy()
+        env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+        env["FAKE_SYSTEMD_STATE"] = str(state_file)
+        env["FAKE_SYSTEMD_LOG"] = str(log_file)
+        env["FAKE_OPT_MP"] = str(opt_mp)
+        env["FAKE_HEALTHZ_FAIL"] = "1" if healthz_fail else "0"
+
+        return {
+            "root": root,
+            "opt_mp": opt_mp,
+            "opt_stats": opt_stats,
+            "var_db": var_db,
+            "var_updater": var_updater,
+            "run_lock": run_lock,
+            "stage": stage,
+            "db_path": db_path,
+            "state_file": state_file,
+            "log_file": log_file,
+            "remote_script": remote_script,
+            "coord_sha": coord_sha,
+            "cli_sha": cli_sha,
+            "sidecar_spec": sidecar_spec,
+            "env": env,
+        }
+
+    def _run_remote(
+        self,
+        h: dict[str, object],
+        *,
+        db_action: str = "offline-copy",
+        health_timeout: str = "1",
+        extra_env: dict[str, str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        env = dict(h["env"])  # type: ignore[arg-type]
+        if extra_env:
+            env.update(extra_env)
+        return subprocess.run(
+            [
+                "bash",
+                str(h["remote_script"]),
+                str(h["stage"]),
+                "v1.0.1",
+                "a" * 40,
+                str(h["coord_sha"]),
+                str(h["cli_sha"]),
+                db_action,
+                health_timeout,
+                "v1.0.1",
+                "non_additive",
+                str(h["sidecar_spec"]),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def test_offline_copy_healthz_failure_rolls_back_db_binaries_and_units(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            h = self._prepare_harness(pathlib.Path(tmp), db_journal_mode="WAL", healthz_fail=True)
+            db_path = h["db_path"]
+            assert isinstance(db_path, pathlib.Path)
+            # Plant stale -journal too to confirm rollback clears -wal/-shm/-journal.
+            db_path.with_name(db_path.name + "-journal").write_bytes(b"")
+
+            proc = self._run_remote(
+                h,
+                extra_env={"FAKE_MUTATE_DB_ON_RESTART": str(db_path)},
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("failed health check", proc.stderr)
+
+            # Database value was restored from the pre-swap snapshot, and binaries rolled back.
+            conn = sqlite3.connect(str(db_path))
+            val = conn.execute("SELECT val FROM items WHERE id=1").fetchone()[0]
+            conn.close()
+            self.assertEqual(val, "before")
+            self.assertFalse(db_path.with_name(db_path.name + "-journal").exists())
+
+            opt_mp = h["opt_mp"]
+            opt_stats = h["opt_stats"]
+            assert isinstance(opt_mp, pathlib.Path) and isinstance(opt_stats, pathlib.Path)
+            self.assertIn("v1.0.0", (opt_mp / "coordinator").read_text(encoding="utf-8"))
+            self.assertIn("v1.0.0", (opt_mp / "coordinator-cli").read_text(encoding="utf-8"))
+            self.assertIn("sidecar-old", (opt_stats / "stats-billing-mirror").read_text(encoding="utf-8"))
+
+            state = json.loads(pathlib.Path(str(h["state_file"])).read_text(encoding="utf-8"))
+            self.assertEqual(state["stats-billing-mirror.timer"]["enabled"], "enabled")
+            self.assertEqual(state["stats-billing-mirror.timer"]["active"], "active")
+            self.assertEqual(state["macprovider-archive-rotate.timer"]["active"], "active")
+            self.assertEqual(state["macprovider-coordinator.service"]["active"], "active")
+
+    def test_offline_copy_delete_journal_mode_succeeds_and_records_release(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            h = self._prepare_harness(
+                pathlib.Path(tmp),
+                db_journal_mode="DELETE",
+                healthz_fail=False,
+                hold_stats_sidecar=False,
+            )
+            proc = self._run_remote(h)
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+
+            opt_mp = h["opt_mp"]
+            var_updater = h["var_updater"]
+            assert isinstance(opt_mp, pathlib.Path) and isinstance(var_updater, pathlib.Path)
+            self.assertIn("v1.0.1", (opt_mp / "coordinator").read_text(encoding="utf-8"))
+            rec = json.loads((var_updater / "coordinator-only-release.json").read_text(encoding="utf-8"))
+            self.assertEqual(rec["tag"], "v1.0.1")
+            self.assertEqual(rec["db_action"], "offline-copy")
+
+    def test_pricing_txn_markers_refuse_with_exit_75_under_lock(self) -> None:
+        for marker_name in (".pricing-txn", ".pricing-txn.conflict-held.1"):
+            with tempfile.TemporaryDirectory() as tmp:
+                h = self._prepare_harness(pathlib.Path(tmp))
+                opt_mp = h["opt_mp"]
+                assert isinstance(opt_mp, pathlib.Path)
+                (opt_mp / marker_name).write_text("active\n", encoding="utf-8")
+                proc = self._run_remote(h, db_action="skip")
+                self.assertEqual(proc.returncode, 75, msg=proc.stderr)
+                self.assertIn("--recover-pricing-txn", proc.stderr)
+                self.assertEqual(pathlib.Path(str(h["log_file"])).exists(), False)
+                self.assertIn("v1.0.0", (opt_mp / "coordinator").read_text(encoding="utf-8"))
+
+    def test_lock_contender_does_not_delete_staged_new_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            h = self._prepare_harness(pathlib.Path(tmp))
+            opt_mp = h["opt_mp"]
+            run_lock = h["run_lock"]
+            assert isinstance(opt_mp, pathlib.Path) and isinstance(run_lock, pathlib.Path)
+            staged_new = opt_mp / "coordinator.new"
+            staged_new.write_text("in-flight", encoding="utf-8")
+
+            lock_file = run_lock / "malibu-station-updater.lock"
+            fd = os.open(lock_file, os.O_RDWR | os.O_CREAT, 0o600)
+            try:
+                import fcntl
+
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                proc = self._run_remote(h, db_action="skip")
+            finally:
+                os.close(fd)
+
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("could not lock", proc.stderr)
+            self.assertTrue(staged_new.exists())
+
+    def test_corrupt_backup_quick_check_aborts_db_restore_and_keeps_coordinator_stopped(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            h = self._prepare_harness(pathlib.Path(tmp), db_journal_mode="WAL", healthz_fail=True)
+            db_path = h["db_path"]
+            assert isinstance(db_path, pathlib.Path)
+            proc = self._run_remote(
+                h,
+                extra_env={
+                    "FAKE_MUTATE_DB_ON_RESTART": str(db_path),
+                    "FAKE_CORRUPT_BAK_GLOB": f"{db_path}.bak-pre-*",
+                },
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("CRITICAL: DB rollback aborted", proc.stderr)
+            state = json.loads(pathlib.Path(str(h["state_file"])).read_text(encoding="utf-8"))
+            self.assertEqual(state["macprovider-coordinator.service"]["active"], "inactive")
 
 
 if __name__ == "__main__":

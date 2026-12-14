@@ -341,10 +341,36 @@ set -euo pipefail
 target_tag="$1"
 target_bare="${target_tag#v}"
 
-if sudo test -e /var/lib/malibu-station-updater/active-transaction.json; then
-  echo "active-transaction.json exists on host; reconcile or finish pending updater transaction first" >&2
-  exit 1
-fi
+for marker in \
+  /var/lib/malibu-station-updater/active-transaction.json \
+  /var/lib/malibu-station-updater/tier2-enforcement-transaction.json \
+  /opt/macprovider/.coordinator-deploy-rollback; do
+  if sudo test -e "$marker" || sudo test -L "$marker"; then
+    printf 'refusing: pending transaction/rollback marker present at %s; reconcile before coordinator-only rollout\n' "$marker" >&2
+    exit 1
+  fi
+done
+
+sudo python3 - <<'PY'
+import os
+import sys
+
+root = "/opt/macprovider"
+txn = os.path.join(root, ".pricing-txn")
+if os.path.lexists(txn):
+    print(f"refusing: pricing transaction journal present at {txn}; run scripts/catalog-content-release.sh --recover-pricing-txn", file=sys.stderr)
+    raise SystemExit(75)
+try:
+    names = sorted(os.listdir(root))
+except OSError as exc:
+    print(f"refusing: unable to inspect {root} for pricing journals: {exc}", file=sys.stderr)
+    raise SystemExit(1)
+for name in names:
+    if name.startswith(".pricing-txn.conflict-held."):
+        path = os.path.join(root, name)
+        print(f"refusing: pricing transaction journal present at {path}; run scripts/catalog-content-release.sh --recover-pricing-txn", file=sys.stderr)
+        raise SystemExit(75)
+PY
 
 active_updaters="$(systemctl list-units --state=active,activating,reloading,deactivating --no-legend --plain 'mp-update-*' 'malibu-station-updater*.service' 2>/dev/null || true)"
 if [ -n "${active_updaters// }" ]; then
@@ -387,6 +413,8 @@ PY
   fi
 done
 
+# Coordinator itself binds both provider_port (:8444) and buyer_port (:8443)
+# on coordinator-only hosts; neither listener is macprovider-gateway.
 h8444="$(curl -sSf --connect-timeout 2 --max-time 5 http://127.0.0.1:8444/healthz)"
 h8443="$(curl -sSf --connect-timeout 2 --max-time 5 http://127.0.0.1:8443/healthz)"
 sudo python3 - "$h8444" "$h8443" <<'PY'
@@ -566,6 +594,7 @@ schema_cls="$9"
 sidecar_specs="${10:-}"
 
 deploy_ok=0
+locks_acquired=0
 stopped_service=0
 swapped_binaries=0
 incomplete_db_bak=""
@@ -576,6 +605,7 @@ declare -a held_sidecar_units=()
 declare -a changed_sidecars=()
 
 probe_healthz() {
+  # Coordinator itself binds both provider_port (:8444) and buyer_port (:8443).
   local h4 h3
   h4="$(curl -sSf --connect-timeout 2 --max-time 5 http://127.0.0.1:8444/healthz 2>/dev/null || true)"
   h3="$(curl -sSf --connect-timeout 2 --max-time 5 http://127.0.0.1:8443/healthz 2>/dev/null || true)"
@@ -687,8 +717,10 @@ on_exit() {
       restore_quiesced_units
     fi
   fi
-  rm -f /opt/macprovider/coordinator.new /opt/macprovider/coordinator-cli.new
-  rm -f /opt/macprovider-stats/*.new 2>/dev/null || true
+  if [ "$locks_acquired" -eq 1 ]; then
+    rm -f /opt/macprovider/coordinator.new /opt/macprovider/coordinator-cli.new
+    rm -f /opt/macprovider-stats/*.new 2>/dev/null || true
+  fi
   rm -rf -- "$stage_dir"
 }
 trap on_exit EXIT
@@ -698,14 +730,22 @@ python3 - <<'PY'
 import os
 import stat
 
+nofollow = getattr(os, "O_NOFOLLOW", 0)
 for lock_path in ("/run/lock/malibu-station-updater.lock", "/opt/macprovider/.coordinator-deploy.lock"):
-    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(lock_path, flags, 0o600)
+    try:
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_EXCL | nofollow, 0o600)
+    except FileExistsError:
+        fd = os.open(lock_path, os.O_RDWR | nofollow)
     try:
         meta = os.fstat(fd)
-        if not stat.S_ISREG(meta.st_mode) or meta.st_uid != 0 or meta.st_nlink != 1:
+        if (
+            not stat.S_ISREG(meta.st_mode)
+            or meta.st_uid != 0
+            or meta.st_gid != 0
+            or stat.S_IMODE(meta.st_mode) != 0o600
+            or meta.st_nlink != 1
+        ):
             raise SystemExit(f"unsafe lock file {lock_path}")
-        os.fchmod(fd, 0o600)
     finally:
         os.close(fd)
 PY
@@ -713,11 +753,38 @@ exec 8</run/lock/malibu-station-updater.lock
 flock -n 8 || { echo "could not lock /run/lock/malibu-station-updater.lock" >&2; exit 1; }
 exec 9</opt/macprovider/.coordinator-deploy.lock
 flock -n 9 || { echo "could not lock /opt/macprovider/.coordinator-deploy.lock" >&2; exit 1; }
+locks_acquired=1
 
-if [ -e /var/lib/malibu-station-updater/active-transaction.json ]; then
-  echo "active-transaction.json appeared while acquiring lock" >&2
-  exit 1
-fi
+for marker in \
+  /var/lib/malibu-station-updater/active-transaction.json \
+  /var/lib/malibu-station-updater/tier2-enforcement-transaction.json \
+  /opt/macprovider/.coordinator-deploy-rollback; do
+  if [ -e "$marker" ] || [ -L "$marker" ]; then
+    printf 'refusing: pending transaction/rollback marker %s appeared while acquiring lock\n' "$marker" >&2
+    exit 1
+  fi
+done
+
+python3 - <<'PY'
+import os
+import sys
+
+root = "/opt/macprovider"
+txn = os.path.join(root, ".pricing-txn")
+if os.path.lexists(txn):
+    print(f"refusing: pricing transaction journal present at {txn}; run scripts/catalog-content-release.sh --recover-pricing-txn", file=sys.stderr)
+    raise SystemExit(75)
+try:
+    names = sorted(os.listdir(root))
+except OSError as exc:
+    print(f"refusing: unable to inspect {root} for pricing journals: {exc}", file=sys.stderr)
+    raise SystemExit(1)
+for name in names:
+    if name.startswith(".pricing-txn.conflict-held."):
+        path = os.path.join(root, name)
+        print(f"refusing: pricing transaction journal present at {path}; run scripts/catalog-content-release.sh --recover-pricing-txn", file=sys.stderr)
+        raise SystemExit(75)
+PY
 
 printf '%s  %s/coordinator-linux-amd64\n' "$coord_sha" "$stage_dir" | sha256sum -c -
 printf '%s  %s/coordinator-cli-linux-amd64\n' "$cli_sha" "$stage_dir" | sha256sum -c -

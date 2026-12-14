@@ -6,10 +6,11 @@ usage() {
 usage: scripts/ops/deploy-pearl-coordinator.sh --tag vX.Y.Z --expected-commit SHA [options]
 
 Deploy a verified signed Pearl runtime coordinator release (`coordinator`,
-`coordinator-cli`, and bound `stats-*` sidecars) to a coordinator-only host
-(where buyer gateway runs externally on Phala TEE), skipping slow SQLite
-backups for unchanged/additive schemas and using offline WAL-checkpointed copies
-when needed (never live online sqlite3 .backup).
+`coordinator-cli`, and changed `stats-*` sidecars) to a coordinator-only host
+(where buyer gateway runs externally on Phala TEE). When `--db-backup auto` is
+used, database backup is skipped for unchanged/additive schemas and fails closed
+requiring explicit `--db-backup offline-copy` (WAL-checkpointed `cp`, never
+live online `sqlite3 .backup`) for non-additive or unknown schemas.
 
 Options:
   --tag TAG                       Release tag, vX.Y.Z (required)
@@ -362,6 +363,10 @@ for unit in macprovider-gateway.service macprovider-gateway@blue.service macprov
 done
 
 for rev_file in /etc/macprovider/pearl-updater.revoked /etc/macprovider/station-updater.revoked; do
+  if sudo test -L "$rev_file"; then
+    printf 'refusing symlink revocation file: %s\n' "$rev_file" >&2
+    exit 1
+  fi
   if sudo test -f "$rev_file"; then
     if sudo python3 - "$rev_file" "$target_tag" "$target_bare" <<'PY'
 import pathlib
@@ -382,10 +387,11 @@ PY
   fi
 done
 
-h8444="$(curl -sSf http://127.0.0.1:8444/healthz)"
-h8443="$(curl -sSf http://127.0.0.1:8443/healthz)"
-python3 - "$h8444" "$h8443" <<'PY'
+h8444="$(curl -sSf --connect-timeout 2 --max-time 5 http://127.0.0.1:8444/healthz)"
+h8443="$(curl -sSf --connect-timeout 2 --max-time 5 http://127.0.0.1:8443/healthz)"
+sudo python3 - "$h8444" "$h8443" <<'PY'
 import json
+import pathlib
 import sys
 
 p4 = json.loads(sys.argv[1])
@@ -397,7 +403,23 @@ for port, payload in ((8444, p4), (8443, p3)):
         raise SystemExit(f"port {port} /healthz missing version")
 if p4.get("version") != p3.get("version"):
     raise SystemExit(f"/healthz version mismatch between 8444 ({p4.get('version')!r}) and 8443 ({p3.get('version')!r})")
-print(sys.argv[1])
+
+durable_tags = []
+for state_file in (
+    pathlib.Path("/var/lib/malibu-station-updater/coordinator-only-release.json"),
+    pathlib.Path("/var/lib/malibu-station-updater/current-release.json"),
+):
+    if state_file.is_file() and not state_file.is_symlink():
+        try:
+            doc = json.loads(state_file.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        t = doc.get("tag")
+        if isinstance(t, str) and t:
+            durable_tags.append(t)
+if durable_tags:
+    p4["durable_tags"] = durable_tags
+print(json.dumps(p4))
 PY
 EOF
 
@@ -413,14 +435,19 @@ ver = payload.get("version", "")
 if not isinstance(ver, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]*", ver):
     raise SystemExit(f"invalid coordinator /healthz version: {ver!r}")
 
-semver_re = re.compile(r"^v([0-9]+)\.([0-9]+)\.([0-9]+)$")
-m_live = semver_re.fullmatch(ver)
-m_target = semver_re.fullmatch(target_tag)
-if m_live and m_target:
-    live_t = tuple(int(x) for x in m_live.groups())
-    target_t = tuple(int(x) for x in m_target.groups())
-    if target_t < live_t:
-        raise SystemExit(f"refusing downgrade from live {ver} to {target_tag}")
+semver_prefix_re = re.compile(r"^v([0-9]+)\.([0-9]+)\.([0-9]+)(?:$|[-+])")
+target_m = semver_prefix_re.match(target_tag)
+if target_m:
+    target_t = tuple(int(x) for x in target_m.groups())
+    candidates = [ver, *payload.get("durable_tags", [])]
+    for candidate in candidates:
+        if not isinstance(candidate, str):
+            continue
+        m = semver_prefix_re.match(candidate)
+        if m:
+            floor_t = tuple(int(x) for x in m.groups())
+            if target_t < floor_t:
+                raise SystemExit(f"refusing downgrade from recorded {candidate} to {target_tag}")
 print(ver)
 PY
 )"
@@ -498,6 +525,8 @@ printf '[deploy-pearl-coordinator] Staging binaries on %s (db_action=%s, schema=
   "$host" "$db_action" "$schema_cls" >&2
 
 remote_stage="$(ssh "$host" 'd=$(mktemp -d /tmp/malibu-coord-stage.XXXXXX) && chmod 700 "$d" && printf "%s\n" "$d"')"
+[[ "$remote_stage" =~ ^/tmp/malibu-coord-stage\.[A-Za-z0-9]+$ ]] ||
+  die "unexpected remote stage path: $remote_stage"
 
 scp_files=("$rel_dir/coordinator-linux-amd64" "$rel_dir/coordinator-cli-linux-amd64")
 sidecar_specs=""
@@ -542,11 +571,14 @@ swapped_binaries=0
 incomplete_db_bak=""
 declare -a db_pairs=()
 declare -a bin_pairs=()
+declare -a quiesced_units=()
+declare -a held_sidecar_units=()
+declare -a changed_sidecars=()
 
 probe_healthz() {
   local h4 h3
-  h4="$(curl -sSf http://127.0.0.1:8444/healthz 2>/dev/null || true)"
-  h3="$(curl -sSf http://127.0.0.1:8443/healthz 2>/dev/null || true)"
+  h4="$(curl -sSf --connect-timeout 2 --max-time 5 http://127.0.0.1:8444/healthz 2>/dev/null || true)"
+  h3="$(curl -sSf --connect-timeout 2 --max-time 5 http://127.0.0.1:8443/healthz 2>/dev/null || true)"
   if [ -z "$h4" ] || [ -z "$h3" ]; then
     return 1
   fi
@@ -567,8 +599,17 @@ if p4.get("version") != p3.get("version"):
 PY
 }
 
+restore_quiesced_units() {
+  local unit
+  for unit in "${quiesced_units[@]:-}"; do
+    [ -z "$unit" ] && continue
+    systemctl start "$unit" || true
+  done
+}
+
 on_exit() {
   local rc=$?
+  set +e
   if [ "$deploy_ok" -ne 1 ]; then
     echo "[deploy-pearl-coordinator] Failure detected (rc=$rc); cleaning up / rolling back..." >&2
     if [ -n "$incomplete_db_bak" ] && [ -e "$incomplete_db_bak" ]; then
@@ -576,32 +617,65 @@ on_exit() {
     fi
     if [ "$swapped_binaries" -eq 1 ]; then
       journalctl -u macprovider-coordinator.service -n 30 --no-pager >&2 || true
+      all_qc_ok=1
       if [ "$db_action" = "offline-copy" ] && [ "${#db_pairs[@]}" -gt 0 ]; then
         systemctl stop macprovider-coordinator.service || true
+        for u in stats-billing-mirror.timer stats-billing-mirror.service macprovider-archive-rotate.timer macprovider-archive-rotate.service; do
+          systemctl stop "$u" 2>/dev/null || true
+        done
         for entry in "${db_pairs[@]}"; do
-          db_path="${entry%|*}"
-          db_bak="${entry#*|}"
-          qc="$(/opt/macprovider-tools/sqlite-3.53.2/bin/sqlite3 -readonly "$db_bak" 'PRAGMA quick_check;' 2>/dev/null || true)"
-          if [ "$qc" = "ok" ]; then
-            rm -f -- "${db_path}-wal" "${db_path}-shm"
-            cp -p "$db_bak" "$db_path"
-            chown macprovider:macprovider "$db_path"
-            chmod 0644 "$db_path"
-          else
-            echo "WARNING: quick_check failed for $db_bak (qc=$qc); leaving $db_bak intact for manual restore" >&2
+          IFS='|' read -r _db_path db_bak _db_owner _db_mode <<<"$entry"
+          bak_uri="$(python3 -c 'import pathlib, sys, urllib.parse; print("file:" + urllib.parse.quote(str(pathlib.Path(sys.argv[1])), safe="/") + "?mode=ro&immutable=1")' "$db_bak")"
+          qc="$(/opt/macprovider-tools/sqlite-3.53.2/bin/sqlite3 -bail "$bak_uri" 'PRAGMA quick_check;' 2>/dev/null || true)"
+          if [ "$qc" != "ok" ]; then
+            echo "ERROR: quick_check failed for $db_bak (qc=$qc); refusing partial DB restore and leaving backups intact" >&2
+            all_qc_ok=0
+            break
           fi
         done
-      fi
-      for bpair in "${bin_pairs[@]}"; do
-        live_bin="${bpair%|*}"
-        bak_bin="${bpair#*|}"
-        if [ -f "$bak_bin" ]; then
-          mv -f "$bak_bin" "$live_bin" || true
+        if [ "$all_qc_ok" -eq 1 ]; then
+          for entry in "${db_pairs[@]}"; do
+            IFS='|' read -r db_path db_bak db_owner db_mode <<<"$entry"
+            cp -p "$db_bak" "${db_path}.restore.tmp" &&
+              chown "$db_owner" "${db_path}.restore.tmp" &&
+              chmod "$db_mode" "${db_path}.restore.tmp" &&
+              rm -f -- "${db_path}-wal" "${db_path}-shm" &&
+              mv -f "${db_path}.restore.tmp" "$db_path" || {
+              echo "ERROR: failed restoring $db_path from $db_bak" >&2
+              rm -f -- "${db_path}.restore.tmp" 2>/dev/null || true
+              all_qc_ok=0
+              break
+            }
+          done
         fi
-      done
-      systemctl restart macprovider-coordinator.service || true
+      fi
+      if [ "$all_qc_ok" -eq 1 ]; then
+        for bpair in "${bin_pairs[@]:-}"; do
+          [ -z "$bpair" ] && continue
+          live_bin="${bpair%|*}"
+          bak_bin="${bpair#*|}"
+          if [ -f "$bak_bin" ]; then
+            mv -f "$bak_bin" "$live_bin" || true
+          fi
+        done
+        for hspec in "${held_sidecar_units[@]:-}"; do
+          [ -z "$hspec" ] && continue
+          IFS='|' read -r h_unit h_enabled h_active <<<"$hspec"
+          if [ "$h_enabled" = "enabled" ]; then
+            systemctl enable "$h_unit" 2>/dev/null || true
+          fi
+          if [ "$h_active" = "active" ]; then
+            systemctl start "$h_unit" 2>/dev/null || true
+          fi
+        done
+        systemctl restart macprovider-coordinator.service || true
+        restore_quiesced_units
+      else
+        echo "CRITICAL: DB rollback aborted; leaving macprovider-coordinator.service stopped to prevent split/mutated DB state" >&2
+      fi
     elif [ "$stopped_service" -eq 1 ]; then
       systemctl start macprovider-coordinator.service || true
+      restore_quiesced_units
     fi
   fi
   rm -f /opt/macprovider/coordinator.new /opt/macprovider/coordinator-cli.new
@@ -611,9 +685,24 @@ on_exit() {
 trap on_exit EXIT
 
 mkdir -p /run/lock
-exec 8>/run/lock/malibu-station-updater.lock
+python3 - <<'PY'
+import os
+import stat
+
+for lock_path in ("/run/lock/malibu-station-updater.lock", "/opt/macprovider/.coordinator-deploy.lock"):
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(lock_path, flags, 0o600)
+    try:
+        meta = os.fstat(fd)
+        if not stat.S_ISREG(meta.st_mode) or meta.st_uid != 0 or meta.st_nlink != 1:
+            raise SystemExit(f"unsafe lock file {lock_path}")
+        os.fchmod(fd, 0o600)
+    finally:
+        os.close(fd)
+PY
+exec 8</run/lock/malibu-station-updater.lock
 flock -n 8 || { echo "could not lock /run/lock/malibu-station-updater.lock" >&2; exit 1; }
-exec 9>/opt/macprovider/.coordinator-deploy.lock
+exec 9</opt/macprovider/.coordinator-deploy.lock
 flock -n 9 || { echo "could not lock /opt/macprovider/.coordinator-deploy.lock" >&2; exit 1; }
 
 if [ -e /var/lib/malibu-station-updater/active-transaction.json ]; then
@@ -636,7 +725,15 @@ if [ -n "$sidecar_specs" ]; then
     s_sha="${rest#*:}"
     printf '%s  %s/%s\n' "$s_sha" "$stage_dir" "$s_asset" | sha256sum -c -
     if [ -d /opt/macprovider-stats ]; then
-      install -o root -g macprovider-stats -m 0750 "$stage_dir/$s_asset" "/opt/macprovider-stats/${s_name}.new"
+      s_live="/opt/macprovider-stats/${s_name}"
+      cur_sha=""
+      if [ -f "$s_live" ]; then
+        cur_sha="$(sha256sum "$s_live" | awk '{print $1}')"
+      fi
+      if [ "$cur_sha" != "$s_sha" ]; then
+        install -o root -g macprovider-stats -m 0750 "$stage_dir/$s_asset" "${s_live}.new"
+        changed_sidecars+=("$s_name")
+      fi
     fi
   done
 fi
@@ -656,19 +753,25 @@ cp -p /opt/macprovider/coordinator-cli "$cli_bak"
 bin_pairs+=("/opt/macprovider/coordinator|$coord_bak")
 bin_pairs+=("/opt/macprovider/coordinator-cli|$cli_bak")
 
-if [ -n "$sidecar_specs" ] && [ -d /opt/macprovider-stats ]; then
-  IFS=',' read -ra _specs <<<"$sidecar_specs"
-  for spec in "${_specs[@]}"; do
-    rest="${spec#*:}"
-    s_name="${rest%%:*}"
-    s_live="/opt/macprovider-stats/${s_name}"
-    if [ -f "$s_live" ]; then
-      s_bak="${s_live}.bak-pre-${tag}-${stamp}"
-      cp -p "$s_live" "$s_bak"
-      bin_pairs+=("${s_live}|${s_bak}")
-    fi
-  done
-fi
+for s_name in "${changed_sidecars[@]:-}"; do
+  [ -z "$s_name" ] && continue
+  s_timer="${s_name}.timer"
+  s_service="${s_name}.service"
+  t_enabled="$(systemctl is-enabled "$s_timer" 2>/dev/null || true)"
+  t_active="$(systemctl is-active "$s_timer" 2>/dev/null || true)"
+  if [ "$t_enabled" = "enabled" ] || [ "$t_active" = "active" ]; then
+    held_sidecar_units+=("${s_timer}|${t_enabled}|${t_active}")
+    systemctl stop "$s_timer" 2>/dev/null || true
+    systemctl disable "$s_timer" 2>/dev/null || true
+  fi
+  systemctl stop "$s_service" 2>/dev/null || true
+  s_live="/opt/macprovider-stats/${s_name}"
+  if [ -f "$s_live" ]; then
+    s_bak="${s_live}.bak-pre-${tag}-${stamp}"
+    cp -p "$s_live" "$s_bak"
+    bin_pairs+=("${s_live}|${s_bak}")
+  fi
+done
 
 if [ "$db_action" = "offline-copy" ]; then
   db_list="$(python3 - <<'PY'
@@ -677,26 +780,37 @@ import pathlib
 base = pathlib.Path("/opt/macprovider/coordinator.yaml")
 overlay = pathlib.Path("/etc/macprovider/coordinator.pearl-overlays.yaml")
 
-def extract_paths(path: pathlib.Path) -> list[str]:
-    found = []
+def parse_sections(path: pathlib.Path, state: dict[tuple[str, str], str]) -> None:
     if not path.is_file():
-        return found
+        return
+    section = ""
     for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
-        s = raw.split("#", 1)[0].strip()
-        for key in ("db_path:", "sqlite_payout_db_path:", "sqlite_path:"):
-            if s.startswith(key):
-                val = s.split(":", 1)[1].strip().strip("'\"")
-                if val.startswith("/"):
-                    found.append(val)
-    return found
+        no_comment = raw.split("#", 1)[0].rstrip()
+        if not no_comment.strip():
+            continue
+        indent = len(no_comment) - len(no_comment.lstrip(" "))
+        stripped = no_comment.strip()
+        if indent == 0 and stripped.endswith(":"):
+            section = stripped[:-1].strip()
+            continue
+        if ":" in stripped:
+            k, v = stripped.split(":", 1)
+            k = k.strip()
+            v = v.strip().strip("'\"")
+            if k in ("db_path", "sqlite_payout_db_path", "sqlite_path") and v.startswith("/"):
+                state[(section, k)] = v
 
-candidates = []
-for p in extract_paths(base) + extract_paths(overlay):
-    if p not in candidates:
-        candidates.append(p)
-main_db = pathlib.Path(candidates[0]) if candidates else pathlib.Path("/var/lib/macprovider/coordinator.db")
-if str(main_db) not in candidates:
-    candidates.insert(0, str(main_db))
+effective: dict[tuple[str, str], str] = {}
+parse_sections(base, effective)
+parse_sections(overlay, effective)
+
+main_db_str = effective.get(("storage", "db_path")) or "/var/lib/macprovider/coordinator.db"
+main_db = pathlib.Path(main_db_str)
+candidates = [str(main_db)]
+for path_str in effective.values():
+    if path_str not in candidates:
+        candidates.append(path_str)
+
 db_dir = main_db.parent
 for extra in (
     str(main_db) + ".route-snapshots",
@@ -716,6 +830,25 @@ PY
     echo "no coordinator SQLite database files found for offline-copy" >&2
     exit 1
   fi
+
+  for q_unit in stats-billing-mirror.timer stats-billing-mirror.service macprovider-archive-rotate.timer macprovider-archive-rotate.service; do
+    q_state="$(systemctl is-active "$q_unit" 2>/dev/null || true)"
+    if [ "$q_state" = "active" ] || [ "$q_state" = "activating" ]; then
+      # If already held due to sidecar binary swap, do not auto-restart it on success.
+      skip_restore=0
+      for hspec in "${held_sidecar_units[@]:-}"; do
+        [ -z "$hspec" ] && continue
+        if [ "${hspec%%|*}" = "$q_unit" ]; then
+          skip_restore=1
+          break
+        fi
+      done
+      systemctl stop "$q_unit" 2>/dev/null || true
+      if [ "$skip_restore" -eq 0 ]; then
+        quiesced_units+=("$q_unit")
+      fi
+    fi
+  done
 
   stopped_service=1
   systemctl stop macprovider-coordinator.service
@@ -751,6 +884,8 @@ PY
       exit 1
     fi
 
+    db_owner="$(stat -c '%u:%g' "$db_path")"
+    db_mode="$(stat -c '%a' "$db_path")"
     db_bak="${db_path}.bak-pre-${tag}-${stamp}"
     before_stat="$(python3 - "$db_path" <<'PY'
 import pathlib, sys
@@ -779,23 +914,19 @@ PY
       exit 1
     fi
     incomplete_db_bak=""
-    db_pairs+=("${db_path}|${db_bak}")
+    db_pairs+=("${db_path}|${db_bak}|${db_owner}|${db_mode}")
   done <<<"$db_list"
 fi
 
 swapped_binaries=1
 mv -f /opt/macprovider/coordinator.new /opt/macprovider/coordinator
 mv -f /opt/macprovider/coordinator-cli.new /opt/macprovider/coordinator-cli
-if [ -n "$sidecar_specs" ] && [ -d /opt/macprovider-stats ]; then
-  IFS=',' read -ra _specs <<<"$sidecar_specs"
-  for spec in "${_specs[@]}"; do
-    rest="${spec#*:}"
-    s_name="${rest%%:*}"
-    if [ -f "/opt/macprovider-stats/${s_name}.new" ]; then
-      mv -f "/opt/macprovider-stats/${s_name}.new" "/opt/macprovider-stats/${s_name}"
-    fi
-  done
-fi
+for s_name in "${changed_sidecars[@]:-}"; do
+  [ -z "$s_name" ] && continue
+  if [ -f "/opt/macprovider-stats/${s_name}.new" ]; then
+    mv -f "/opt/macprovider-stats/${s_name}.new" "/opt/macprovider-stats/${s_name}"
+  fi
+done
 
 restart_rc=0
 systemctl restart macprovider-coordinator.service || restart_rc=$?
@@ -814,6 +945,12 @@ fi
 if [ "$healthy" -ne 1 ]; then
   echo "coordinator failed health check on :8444/:8443 within ${health_timeout}s" >&2
   exit 1
+fi
+
+restore_quiesced_units
+if [ "${#held_sidecar_units[@]}" -gt 0 ]; then
+  echo "[deploy-pearl-coordinator] NOTE: held changed stats sidecar timer(s) until stats-migrate completes:" >&2
+  printf '  %s\n' "${held_sidecar_units[@]}" >&2
 fi
 
 if [ -d /var/lib/malibu-station-updater ]; then
@@ -847,6 +984,6 @@ fi
 
 deploy_ok=1
 systemctl is-active macprovider-coordinator.service
-curl -sSf http://127.0.0.1:8444/healthz
+curl -sSf --connect-timeout 2 --max-time 5 http://127.0.0.1:8444/healthz
 echo ""
 EOF

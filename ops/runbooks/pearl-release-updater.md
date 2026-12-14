@@ -1007,18 +1007,22 @@ scripts/ops/deploy-pearl-coordinator.sh \
 
 The script checks that `/var/lib/malibu-station-updater/active-transaction.json`
 is absent and no `malibu-station-updater*` or local `macprovider-gateway*` units
-are active, downloads all signed runtime bundle assets (including bound
-`stats-*` sidecars), verifies `pearl-release.json.sig` and `checksums.txt.sig`
-against `ops/station-updater/release-signing-public.pem`, checks the target tag
-is not in `pearl-updater.revoked`/`station-updater.revoked` and is not a
-downgrade, classifies `coordinator/` DDL/DML/gate changes between the live
-version and target commit via `scripts/ops/coordinator_schema_check.py`, skips
-database backup only when `unchanged` or strictly `additive` (using an offline
-WAL-checkpointed `cp` across live coordinator SQLite databases under
-`--db-backup offline-copy` when non-additive/unknown, never live
-`sqlite3 .backup`), acquires updater/coordinator deploy locks (`flock -n`),
+are active, downloads all signed prerelease runtime bundle assets (including
+bound `stats-*` sidecars), verifies `pearl-release.json.sig` and
+`checksums.txt.sig` against `ops/station-updater/release-signing-public.pem`,
+checks the target tag is not in `pearl-updater.revoked`/`station-updater.revoked`
+and is not a downgrade, classifies `coordinator/` DDL/DML/gate changes between
+the live version and target commit via `scripts/ops/coordinator_schema_check.py`
+(skipping DB backup under `--db-backup auto` only for `unchanged` or strictly
+`additive` schemas, assuming live DBs match the running coordinator schema, and
+failing closed requiring explicit `--db-backup offline-copy` for
+`non_additive`/`unknown` changes), stops DB readers and copies all live
+coordinator SQLite databases safely when `--db-backup offline-copy` is used
+(never live `sqlite3 .backup`), holds changed `stats-*` sidecar timers until
+`stats-migrate`, acquires updater/coordinator deploy locks (`flock -n`),
 validates the merged coordinator config as `macprovider` via `systemd-run`,
-rolls binaries (and offline-copied DBs on `offline-copy`) back automatically if
+rolls binaries (and all-or-none immutable-checked offline DB copies preserving
+original mode/owner on `offline-copy`) back automatically if
 `http://127.0.0.1:8444/healthz` or `http://127.0.0.1:8443/healthz` fails to
 report the expected embedded version, and records the rollout in
 `/var/lib/malibu-station-updater/coordinator-only-release.json` without

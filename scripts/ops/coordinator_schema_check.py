@@ -252,7 +252,7 @@ def classify_schema_diff(repo: Path, from_ref: str, to_ref: str) -> dict[str, ob
         if not all(COMPAT.placeholder_source_unchanged(path, off, frm, to) for off in to.ddl_offsets[(path, norm)]):
             reasons.append(f"dynamic ADD COLUMN chain changed in {path}: {norm}")
 
-    # 4. Any dynamic DDL (placeholder or printf) in a new or changed statement site.
+    # 4. Any dynamic DDL, schema_write, moved DDL, or destructive DDL in a new/changed site.
     for stmt, ddl in to.ddl_list:
         if COMPAT.is_old(stmt, frm, to):
             continue
@@ -260,10 +260,29 @@ def classify_schema_diff(repo: Path, from_ref: str, to_ref: str) -> dict[str, ob
             reasons.append(f"changed site writes schema table in {stmt.path}: {stmt.norm}")
         elif COMPAT.PLACEHOLDER in stmt.tokens or COMPAT.PRINTF_RE.search(stmt.raw):
             reasons.append(f"changed site contains dynamic DDL in {stmt.path}: {stmt.norm}")
+        elif ddl.op in (
+            "drop_table",
+            "drop_index",
+            "drop_view",
+            "drop_trigger",
+            "rename_table",
+            "rename_column",
+            "drop_column",
+            "create_unique_index",
+            "create_trigger",
+            "create_view",
+        ):
+            reasons.append(f"changed site contains non-additive DDL ({ddl.op}) in {stmt.path}: {stmt.norm}")
+        elif stmt.norm in from_norms and ddl.op != "create_index":
+            reasons.append(f"existing DDL ({ddl.op}) moved or altered caller site in {stmt.path}: {stmt.norm}")
 
     # 5. New or changed row-rewriting DML on existing tables or dynamic targets.
     for dm in COMPAT.classify_data_migrations(frm, to):
         reasons.extend(dm.get("detail", [dm.get("statement", "data migration")]))
+
+    # 5b. Unchanged DDL/DML helpers whose callers changed (e.g. removed guard).
+    for hit in COMPAT.classify_changed_callers(frm, to):
+        reasons.extend(hit.get("detail", [hit.get("statement", "changed caller")]))
 
     # 6. Coordinator version gates (e.g. billingCompatContract*).
     reasons.extend(_gate_reasons(frm, to, from_files, to_files))

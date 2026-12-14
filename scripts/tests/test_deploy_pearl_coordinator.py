@@ -212,6 +212,47 @@ func MigrateV2(db any) {
             self.assertEqual(ec, 1, msg=out)
             self.assertEqual(out["classification"], "non_additive", msg=out)
 
+    def test_changed_caller_and_activated_destructive_ddl_rejected(self) -> None:
+        # Modified function removing guard around existing destructive DDL -> non_additive.
+        guarded_go = self.BASE_GO + '''
+func Risky(run bool) {
+	if false && run {
+		_ = "DROP TABLE accounts"
+	}
+}
+'''
+        unguarded_go = guarded_go.replace("if false && run {", "if run {")
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, base = _init_repo_with_commit(
+                pathlib.Path(tmp),
+                {"coordinator/internal/store/store.go": guarded_go},
+            )
+            nxt = _commit_files(repo, {"coordinator/internal/store/store.go": unguarded_go})
+            ec, out = self._run_check(repo, base, nxt)
+            self.assertEqual(ec, 1, msg=out)
+            self.assertEqual(out["classification"], "non_additive", msg=out)
+
+        # Unchanged helper containing DELETE whose caller changes -> non_additive.
+        helper_go = self.BASE_GO + '''
+func WipeRows() {
+	_ = "DELETE FROM accounts"
+}
+'''
+        caller_v1 = 'package svc\nimport "store"\nfunc Run(ok bool) { if ok { store.WipeRows() } }\n'
+        caller_v2 = 'package svc\nimport "store"\nfunc Run(ok bool) { store.WipeRows() }\n'
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, base = _init_repo_with_commit(
+                pathlib.Path(tmp),
+                {
+                    "coordinator/internal/store/store.go": helper_go,
+                    "coordinator/internal/svc/run.go": caller_v1,
+                },
+            )
+            nxt = _commit_files(repo, {"coordinator/internal/svc/run.go": caller_v2})
+            ec, out = self._run_check(repo, base, nxt)
+            self.assertEqual(ec, 1, msg=out)
+            self.assertEqual(out["classification"], "non_additive", msg=out)
+
         with tempfile.TemporaryDirectory() as tmp:
             repo, base = _init_repo_with_commit(
                 pathlib.Path(tmp),
@@ -221,6 +262,47 @@ func MigrateV2(db any) {
                 repo,
                 {"coordinator/internal/store/mig.sql": "PRAGMA WRITABLE_SCHEMA = ON;\n"},
             )
+            ec, out = self._run_check(repo, base, nxt)
+            self.assertEqual(ec, 1, msg=out)
+            self.assertEqual(out["classification"], "non_additive", msg=out)
+
+    def test_changed_caller_and_activated_destructive_ddl_rejected(self) -> None:
+        # Modified function removing guard around existing destructive DDL -> non_additive.
+        guarded_go = self.BASE_GO + '''
+func Risky(run bool) {
+	if false && run {
+		_ = "DROP TABLE accounts"
+	}
+}
+'''
+        unguarded_go = guarded_go.replace("if false && run {", "if run {")
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, base = _init_repo_with_commit(
+                pathlib.Path(tmp),
+                {"coordinator/internal/store/store.go": guarded_go},
+            )
+            nxt = _commit_files(repo, {"coordinator/internal/store/store.go": unguarded_go})
+            ec, out = self._run_check(repo, base, nxt)
+            self.assertEqual(ec, 1, msg=out)
+            self.assertEqual(out["classification"], "non_additive", msg=out)
+
+        # Unchanged helper containing DELETE whose caller changes -> non_additive.
+        helper_go = self.BASE_GO + '''
+func WipeRows() {
+	_ = "DELETE FROM accounts"
+}
+'''
+        caller_v1 = 'package svc\nimport "store"\nfunc Run(ok bool) { if ok { store.WipeRows() } }\n'
+        caller_v2 = 'package svc\nimport "store"\nfunc Run(ok bool) { store.WipeRows() }\n'
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, base = _init_repo_with_commit(
+                pathlib.Path(tmp),
+                {
+                    "coordinator/internal/store/store.go": helper_go,
+                    "coordinator/internal/svc/run.go": caller_v1,
+                },
+            )
+            nxt = _commit_files(repo, {"coordinator/internal/svc/run.go": caller_v2})
             ec, out = self._run_check(repo, base, nxt)
             self.assertEqual(ec, 1, msg=out)
             self.assertEqual(out["classification"], "non_additive", msg=out)
@@ -251,7 +333,7 @@ class DeployPearlCoordinatorScriptTest(unittest.TestCase):
         exec_lines = [
             line
             for line in body.splitlines()
-            if not line.lstrip().startswith("#") and "live online sqlite3 .backup" not in line
+            if not line.lstrip().startswith("#") and "sqlite3 .backup" not in line
         ]
         self.assertNotIn(".backup", "\n".join(exec_lines))
 
@@ -601,6 +683,42 @@ exit 1
             )
             self.assertNotEqual(proc_sym.returncode, 0)
             self.assertIn("refusing symlink in --release-dir", proc_sym.stderr)
+
+    def test_wal_backup_immutable_quick_check_and_hardening_guards(self) -> None:
+        sqlite_bin = shutil.which("sqlite3")
+        if sqlite_bin is not None:
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = pathlib.Path(tmp)
+                live_db = tmp_path / "coord.db"
+                bak_db = tmp_path / "coord #1.db.bak"
+                subprocess.run(
+                    [
+                        sqlite_bin,
+                        "-bail",
+                        str(live_db),
+                        "PRAGMA journal_mode=WAL; CREATE TABLE t(x INT); INSERT INTO t VALUES (1); PRAGMA wal_checkpoint(TRUNCATE);",
+                    ],
+                    check=True,
+                    capture_output=True,
+                )
+                shutil.copy2(live_db, bak_db)
+                import urllib.parse
+
+                bak_uri = f"file:{urllib.parse.quote(str(bak_db), safe='/')}?mode=ro&immutable=1"
+                qc = subprocess.run(
+                    [sqlite_bin, "-bail", bak_uri, "PRAGMA quick_check;"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(qc.returncode, 0, msg=qc.stderr)
+                self.assertEqual(qc.stdout.strip(), "ok")
+
+        body = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+        self.assertIn("?mode=ro&immutable=1", body)
+        self.assertIn("set +e", body)
+        self.assertIn("O_NOFOLLOW", body)
+        self.assertIn("--max-time 5", body)
 
 
 if __name__ == "__main__":

@@ -103,7 +103,7 @@ func (s *Server) handleBalance(w http.ResponseWriter, r *http.Request) {
 		}
 		reqBody = raw
 	}
-	timeout := s.cfg.CoordinatorTimeout()
+	timeout := s.policy().CoordinatorTimeout()
 	target := strings.TrimRight(s.coordinatorBuyerURL(), "/") + prepaidUpstreamPrefix + route
 	resourceURL := strings.TrimRight(s.cfg.Public.BaseURL, "/") + "/v1/balance/topup"
 	if route == "topup" {

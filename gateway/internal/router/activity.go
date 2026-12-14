@@ -271,7 +271,7 @@ func (s *Server) fetchActivity(ctx context.Context, accountID, reqID string, sin
 	if base == "" {
 		return activityUpstreamPage{}, errActivityUnavailable
 	}
-	timeout := s.cfg.CoordinatorTimeout()
+	timeout := s.policy().CoordinatorTimeout()
 	if timeout <= 0 || timeout > activityCallTimeout {
 		timeout = activityCallTimeout
 	}

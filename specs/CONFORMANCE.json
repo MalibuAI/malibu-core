@@ -9679,7 +9679,7 @@
         "coordinator/internal/buyer/server.go:forwardStreaming",
         "coordinator/internal/buyer/server.go:forwardWSStreaming",
         "gateway/internal/router/chat_proxy.go:coordinatorValidationError",
-        "gateway/internal/router/chat_proxy.go:func (s *Server) passThroughNoProviderCoordinatorError",
+        "gateway/internal/router/chat_proxy.go:func (s *Server) passThroughNoProviderCoordinatorErrorWithPolicy",
         "coordinator/internal/config/config.go:type TrustedPoolsProductionActivationConfig",
         "coordinator/internal/config/config.go:func validateTrustedPoolsProductionActivation",
         "coordinator/internal/trustpool/durable_store.go:type ProductionActivationGate",
@@ -11986,7 +11986,7 @@
         "coordinator/internal/routing/filter.go:EligibleCandidates",
         "coordinator/internal/buyer/model_admission.go:func (s *Server) byomDefaultPaidRoutingEligible",
         "coordinator/internal/buyer/server.go:func (c *eligibilityCtx) ProviderBYOMSettlementEligible",
-        "gateway/internal/router/chat_proxy.go:func (s *Server) passThroughNoProviderCoordinatorError"
+        "gateway/internal/router/chat_proxy.go:func (s *Server) passThroughNoProviderCoordinatorErrorWithPolicy"
       ],
       "tests": [
         "coordinator/internal/routing/filter_test.go:TestEligibleCandidates_BYOMNonSettlementExcluded",
@@ -15574,10 +15574,10 @@
       "spec_id": "SPEC-006",
       "state": "pending",
       "implementation": [
-        "gateway/internal/router/router_backend.go:func (s *Server) handleRoutedChat",
-        "gateway/internal/router/router_backend.go:func (s *Server) tryRoutedSpilloverChat",
-        "gateway/internal/router/router_backend.go:func (s *Server) isRoutedSpilloverEligible",
-        "gateway/internal/router/router_backend.go:func (s *Server) dispatchRoutedChat",
+        "gateway/internal/router/router_backend.go:func (s *Server) handleRoutedChatWithPolicy",
+        "gateway/internal/router/router_backend.go:func (s *Server) tryRoutedSpilloverChatWithPolicy",
+        "gateway/internal/router/router_backend.go:func (s *Server) isRoutedSpilloverEligibleWithPolicy",
+        "gateway/internal/router/router_backend.go:func (s *Server) dispatchRoutedChatWithPolicy",
         "gateway/internal/router/router_backend.go:func (s *Server) mergeRouterBackendModels",
         "gateway/internal/router/router_backend.go:func buildRoutedRequestPayloadWithHints",
         "gateway/internal/router/settlement_journal_recovery.go:func (s *Server) redriveRoutedDispatchEffect",
@@ -15625,13 +15625,13 @@
         "gateway/internal/router/instant_signup_blocklist.go:func blockedSignupEmailDomain",
         "gateway/internal/router/auth_helpers.go:func isInstantSignupAccount",
         "gateway/internal/router/auth_helpers.go:func (s *Server) isInstantSignupBounded",
-        "gateway/internal/router/auth_helpers.go:func (s *Server) chatStartRateForAccount",
+        "gateway/internal/router/auth_helpers.go:func (s *Server) chatStartRateForAccountWithPolicy",
         "gateway/internal/router/auth_helpers.go:func (s *Server) noteInstantFunding",
         "gateway/internal/router/prepaid.go:func (s *Server) handleBalance",
         "gateway/internal/router/prepaid.go:func hasSpendablePrepaidBalance",
         "gateway/internal/storage/email.go:func DomainsForCanonicalEmail",
         "gateway/internal/router/auth_helpers.go:func (s *Server) concurrencyLimitForAccount",
-        "gateway/internal/router/chat_proxy.go:func (s *Server) admitChatStart",
+        "gateway/internal/router/chat_proxy.go:func (s *Server) admitChatStartWithPolicy",
         "gateway/internal/router/admin.go:func (s *Server) handleKillSwitch",
         "gateway/internal/storage/email.go:func CanonicalEmail",
         "gateway/internal/storage/sqlite/instant_signup.go:func (s *Store) CreateInstantSignupAccount"

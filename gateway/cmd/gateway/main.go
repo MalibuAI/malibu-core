@@ -298,6 +298,9 @@ func main() {
 		}
 		go runRouterDiscoveryPoller(ctx, gatewayRouter, poll)
 	}
+	if cfg.RuntimePolicy.Enabled {
+		go gatewayRouter.RunRuntimePolicyPoller(ctx)
+	}
 	httpServer := newHTTPServer(opts.listenAddress(cfg), gatewayRouter.Handler())
 	go func() {
 		slog.Info("gateway listening", "address", opts.listenAddress(cfg), "instance", instance.Label(opts.Instance))

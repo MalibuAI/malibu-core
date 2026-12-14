@@ -84,12 +84,13 @@ func (s *Server) handleRelayBlindRouteReservations(w http.ResponseWriter, r *htt
 	if !ok {
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, s.cfg.Limits.RequestBodyBytes+1))
+	maxBodyBytes := s.policy().Limits.RequestBodyBytes
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxBodyBytes+1))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Could not read request body")
 		return
 	}
-	if int64(len(body)) > s.cfg.Limits.RequestBodyBytes {
+	if int64(len(body)) > maxBodyBytes {
 		drainOversizeRequestBody(w, r.Body, int64(len(body)))
 		writeError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large", "Request body too large")
 		return
@@ -332,7 +333,7 @@ func (s *Server) handleRelayBlindMessagesDisabled(w http.ResponseWriter, r *http
 		s.handleNotFound(w, r)
 		return
 	}
-	body, nonRelayTooLarge, err := readRelayBlindDisabledProbeBody(w, r, s.cfg.Limits.RequestBodyBytes)
+	body, nonRelayTooLarge, err := readRelayBlindDisabledProbeBody(w, r, s.policy().Limits.RequestBodyBytes)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Could not read request body")
 		return
@@ -369,7 +370,7 @@ func (s *Server) handleRelayBlindEndpointDisabled(w http.ResponseWriter, r *http
 		s.handleNotFound(w, r)
 		return
 	}
-	body, nonRelayTooLarge, err := readRelayBlindDisabledProbeBody(w, r, s.cfg.Limits.RequestBodyBytes)
+	body, nonRelayTooLarge, err := readRelayBlindDisabledProbeBody(w, r, s.policy().Limits.RequestBodyBytes)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Could not read request body")
 		return
@@ -402,7 +403,7 @@ func (s *Server) handleRelayBlindEndpointDisabledBody(w http.ResponseWriter, r *
 		s.handleNotFound(w, r)
 		return
 	}
-	if int64(len(body)) > s.cfg.Limits.RequestBodyBytes {
+	if int64(len(body)) > s.policy().Limits.RequestBodyBytes {
 		writeError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large", "Request body too large")
 		return
 	}
@@ -977,16 +978,16 @@ func relayBlindTokenBoundsInvalid(inputTokenUpperBound, maxOutputTokens, reserva
 
 func relayBlindMaxOutputTokensForAuth(s *Server, authn authResult) int64 {
 	if authn.Demo {
-		return s.cfg.Limits.DemoMaxTokensPerRequest
+		return s.policy().Limits.DemoMaxTokensPerRequest
 	}
-	return s.cfg.Limits.MaxTokensPerRequest
+	return s.policy().Limits.MaxTokensPerRequest
 }
 
 func relayBlindMaxOutputTokensForRequest(s *Server, r *http.Request) int64 {
 	if strings.TrimSpace(r.Header.Get("X-Demo-Token")) != "" {
-		return s.cfg.Limits.DemoMaxTokensPerRequest
+		return s.policy().Limits.DemoMaxTokensPerRequest
 	}
-	return s.cfg.Limits.MaxTokensPerRequest
+	return s.policy().Limits.MaxTokensPerRequest
 }
 
 func (s *Server) relayBlindMetadataRequestsPerMinute() int {

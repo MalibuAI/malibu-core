@@ -259,6 +259,19 @@ func runCoordinator() (exitCode int) {
 		fmt.Fprintf(os.Stderr, "artifact identity sets: %v\n", setErrs)
 		os.Exit(1)
 	}
+	var bootGatewayPolicy *buyer.GatewayPolicySnapshot
+	if strings.TrimSpace(cfg.GatewayPolicy.Path) != "" {
+		keyring, kerr := cfg.GatewayPolicy.Keyring()
+		if kerr != nil {
+			fmt.Fprintf(os.Stderr, "gateway_policy keyring: %v\n", kerr)
+			os.Exit(1)
+		}
+		bootGatewayPolicy, err = buyer.LoadAndVerifyGatewayPolicy(cfg.GatewayPolicy.Path, cfg.GatewayPolicy.SignaturePath, keyring, nil, time.Now().UTC())
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "gateway_policy: %v\n", err)
+			os.Exit(1)
+		}
+	}
 	providerhttp.Init(cfg.ProviderHTTP.TimeoutS)
 
 	logger := zerolog.New(os.Stdout).With().Timestamp().Logger()
@@ -1351,6 +1364,9 @@ func runCoordinator() (exitCode int) {
 	startProviderEarningsRollupRefresher(shutdownCtx, billingStore, moneySQLiteActivity, logger)
 	if privacyAuthority != nil {
 		buyerOpts = append(buyerOpts, buyer.WithPrivacyAuthority(privacyAuthority))
+	}
+	if bootGatewayPolicy != nil {
+		buyerOpts = append(buyerOpts, buyer.WithGatewayPolicy(bootGatewayPolicy))
 	}
 	buyerServer := buyer.NewServer(registry, logger, startedAt, buyerOpts...)
 	wsServer.SetCatalogMaterialRoutingGate(buyerServer.CatalogMaterialMissingUnderEnforce)
@@ -5166,6 +5182,7 @@ func reloadCoordinatorConfig(configPath, configOverlay string, startupTier2 conf
 			Str("event", "buyer_ux_conformance_reload").
 			Msg("routing.buyer_ux_conformance_path reload: conformance records changed")
 	}
+	reloadGatewayPolicyOnBuyerServer(cfg.GatewayPolicy, buyerServer, logger)
 	if buyerChanged, wsChanged := buyerServer.SetMinProviderThroughputTPS(cfg.Routing.MinProviderThroughputTPS), wsServer.SetMinProviderThroughputTPS(cfg.Routing.MinProviderThroughputTPS); buyerChanged || wsChanged {
 		logger.Info().
 			Float64("min_provider_throughput_tps", cfg.Routing.MinProviderThroughputTPS).
@@ -5493,4 +5510,41 @@ func intakeObserverFor(a *intake.Aggregator) buyer.IntakeObserver {
 		return nil
 	}
 	return a
+}
+
+func reloadGatewayPolicyOnBuyerServer(cfg config.GatewayPolicyConfig, buyerServer *buyer.Server, logger zerolog.Logger) {
+	if buyerServer == nil {
+		return
+	}
+	prev := buyerServer.CurrentGatewayPolicy()
+	if strings.TrimSpace(cfg.Path) == "" {
+		if prev != nil {
+			logger.Warn().Msg("gateway_policy.path cleared on reload; keeping live snapshot")
+		}
+		return
+	}
+	keyring, err := cfg.Keyring()
+	if err != nil {
+		logger.Error().Err(err).Msg("gateway_policy config reload rejected; keeping prior policy")
+		return
+	}
+	next, err := buyer.LoadAndVerifyGatewayPolicy(cfg.Path, cfg.SignaturePath, keyring, prev, time.Now().UTC())
+	if err != nil {
+		logger.Error().Err(err).Msg("gateway_policy config reload rejected; keeping prior policy")
+		return
+	}
+	if prev != nil &&
+		next.Version == prev.Version &&
+		next.SHA256 == prev.SHA256 &&
+		next.KeyID == prev.KeyID &&
+		next.SignatureBase64 == prev.SignatureBase64 {
+		return
+	}
+	buyerServer.SetGatewayPolicy(next)
+	logger.Info().
+		Int64("gateway_policy_version", next.Version).
+		Str("gateway_policy_sha256", next.SHA256).
+		Str("gateway_policy_key_id", next.KeyID).
+		Str("event", "gateway_policy_sighup_reload").
+		Msg("gateway_policy signed runtime policy reloaded without restart")
 }

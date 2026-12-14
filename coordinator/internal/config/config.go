@@ -154,6 +154,7 @@ type Config struct {
 	Affiliate                    AffiliateConfig              `yaml:"affiliate"`
 	UnlimitedPlan                UnlimitedPlanConfig          `yaml:"unlimited_plan"`
 	AutotuneFeeds                AutotuneFeedsConfig          `yaml:"autotune"`
+	GatewayPolicy                GatewayPolicyConfig          `yaml:"gateway_policy"`
 	ProofOfWeights               ProofOfWeightsConfig         `yaml:"proof_of_weights"`
 	AdmissionCanaryHarness       AdmissionCanaryHarnessConfig `yaml:"admission_canary_harness"`
 	Proxy                        ProxyConfig                  `yaml:"proxy"`
@@ -3781,6 +3782,9 @@ func (c Config) Validate() error {
 		return err
 	}
 	if err := c.validateAutotuneFeeds(); err != nil {
+		return err
+	}
+	if err := c.GatewayPolicy.Validate(); err != nil {
 		return err
 	}
 	if err := c.validateProofOfWeights(); err != nil {

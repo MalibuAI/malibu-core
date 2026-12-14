@@ -106,6 +106,8 @@ type routerBackendManager struct {
 	client                 *http.Client
 	nonStreamClient        *http.Client
 	nonStreamHeaderTimeout time.Duration
+	dynamicNonStreamHeader time.Duration
+	dynamicNonStreamClient *http.Client
 	billingClient          *http.Client
 	globalSem              chan struct{}
 	acctMu                 sync.Mutex
@@ -460,10 +462,38 @@ func (m *routerBackendManager) upstreamsFor(modelCfg config.RouterBackendModelCo
 	}}
 }
 
+func (m *routerBackendManager) clientForNonStreamHeader(headerTimeout time.Duration) *http.Client {
+	if headerTimeout <= m.nonStreamHeaderTimeout {
+		return m.nonStreamClient
+	}
+	m.headerClientsMu.Lock()
+	defer m.headerClientsMu.Unlock()
+	if m.dynamicNonStreamClient != nil && headerTimeout <= m.dynamicNonStreamHeader {
+		return m.dynamicNonStreamClient
+	}
+	if old := m.dynamicNonStreamClient; old != nil {
+		old.CloseIdleConnections()
+	}
+	noRedirect := func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	c := &http.Client{
+		Transport:     cloneTransportWithHeaderTimeout(headerTimeout),
+		CheckRedirect: noRedirect,
+	}
+	m.dynamicNonStreamClient = c
+	m.dynamicNonStreamHeader = headerTimeout
+	return c
+}
+
 func (m *routerBackendManager) clientForAttempt(connectTimeout time.Duration, streaming bool) *http.Client {
+	return m.clientForAttemptWithNonStreamHeader(connectTimeout, m.nonStreamHeaderTimeout, streaming)
+}
+
+func (m *routerBackendManager) clientForAttemptWithNonStreamHeader(connectTimeout, nonStreamHeaderTimeout time.Duration, streaming bool) *http.Client {
 	headerTimeout := connectTimeout
 	if !streaming {
-		headerTimeout = m.nonStreamHeaderTimeout
+		headerTimeout = nonStreamHeaderTimeout
 		if headerTimeout < connectTimeout {
 			headerTimeout = connectTimeout
 		}
@@ -922,8 +952,16 @@ func routedModelAliases(m config.RouterBackendModelConfig, seenExactLower map[st
 }
 
 func (s *Server) effectiveRouterMaxOutputTokens(m config.RouterBackendModelConfig, isDemo bool) int64 {
+	return s.effectiveRouterMaxOutputTokensWithPolicy(m, isDemo, s.policy())
+}
+
+func (s *Server) effectiveRouterMaxOutputTokensWithPolicy(m config.RouterBackendModelConfig, isDemo bool, p *RuntimePolicy) int64 {
+	if p == nil {
+		p = s.policy()
+	}
+	limits := p.Limits
 	var limit int64
-	if explicit, ok := s.cfg.Limits.ExplicitModelMaxOutputTokens(m.ID); ok && explicit > 0 {
+	if explicit, ok := limits.ExplicitModelMaxOutputTokens(m.ID); ok && explicit > 0 {
 		limit = explicit
 		if m.MaxOutputTokens > 0 && m.MaxOutputTokens < limit {
 			limit = m.MaxOutputTokens
@@ -937,10 +975,10 @@ func (s *Server) effectiveRouterMaxOutputTokens(m config.RouterBackendModelConfi
 			limit = defaultDiscoveryMaxOutputTokens
 		}
 	} else {
-		limit = s.cfg.Limits.MaxOutputTokensForModel(m.ID)
+		limit = limits.MaxOutputTokensForModel(m.ID)
 	}
-	if isDemo && s.cfg.Limits.DemoMaxTokensPerRequest > 0 && s.cfg.Limits.DemoMaxTokensPerRequest < limit {
-		limit = s.cfg.Limits.DemoMaxTokensPerRequest
+	if isDemo && limits.DemoMaxTokensPerRequest > 0 && limits.DemoMaxTokensPerRequest < limit {
+		limit = limits.DemoMaxTokensPerRequest
 	}
 	return limit
 }
@@ -2036,6 +2074,19 @@ func (s *Server) isRoutedSpilloverEligible(
 	promptEstimate int64,
 	rawBody []byte,
 ) (config.RouterBackendModelConfig, bool) {
+	return s.isRoutedSpilloverEligibleWithPolicy(r, authn, subject, requestedPrivacy, poolID, engineClass, chat, promptEstimate, rawBody, s.policy())
+}
+
+func (s *Server) isRoutedSpilloverEligibleWithPolicy(
+	r *http.Request,
+	authn authResult,
+	subject usageSubject,
+	requestedPrivacy, poolID, engineClass string,
+	chat chatRequest,
+	promptEstimate int64,
+	rawBody []byte,
+	p *RuntimePolicy,
+) (config.RouterBackendModelConfig, bool) {
 	if s.routerBackend == nil || r.Context().Err() != nil {
 		return config.RouterBackendModelConfig{}, false
 	}
@@ -2052,7 +2103,7 @@ func (s *Server) isRoutedSpilloverEligible(
 	if allBroken, allCooled := s.routerBackend.allBreakersOrRateLimited(modelCfg, s.now().UTC()); allBroken || allCooled {
 		return config.RouterBackendModelConfig{}, false
 	}
-	if authn.Demo || authn.WalletSession != nil || s.isWholesaleAccount(subject.AccountID) {
+	if authn.Demo || authn.WalletSession != nil || s.isWholesaleAccountWithPolicy(subject.AccountID, p) {
 		return config.RouterBackendModelConfig{}, false
 	}
 	if requestedPrivacy != privacyModePool || poolID != "" || engineClass != "" {
@@ -2229,10 +2280,25 @@ func (s *Server) tryRoutedSpilloverChat(
 	claimLocalReservation bool,
 	onCommit func(),
 ) bool {
+	return s.tryRoutedSpilloverChatWithPolicy(w, r, modelCfg, subject, rawBody, chat, demand, claimLocalReservation, onCommit, s.policy())
+}
+
+func (s *Server) tryRoutedSpilloverChatWithPolicy(
+	w http.ResponseWriter,
+	r *http.Request,
+	modelCfg config.RouterBackendModelConfig,
+	subject usageSubject,
+	rawBody []byte,
+	chat chatRequest,
+	demand *demandTelemetryState,
+	claimLocalReservation bool,
+	onCommit func(),
+	p *RuntimePolicy,
+) bool {
 	if !modelCfg.AllowSpillover {
 		return false
 	}
-	return s.dispatchRoutedChat(w, r, modelCfg, subject, rawBody, chat, demand, true, claimLocalReservation, onCommit)
+	return s.dispatchRoutedChatWithPolicy(w, r, modelCfg, subject, rawBody, chat, demand, true, claimLocalReservation, onCommit, p)
 }
 
 // routedLaneRefusal is a SPEC-006-R030 fail-closed refusal for a request
@@ -2249,6 +2315,10 @@ type routedLaneRefusal struct {
 // privacy_required policy and the privacy-class header for lanes that have
 // not already resolved them (chat resolves both before it gets here).
 func (s *Server) routedLaneRefusalFor(r *http.Request, accountID, requestedPrivacy string, privacyRequired bool) *routedLaneRefusal {
+	return s.routedLaneRefusalForWithPolicy(r, accountID, requestedPrivacy, privacyRequired, s.policy())
+}
+
+func (s *Server) routedLaneRefusalForWithPolicy(r *http.Request, accountID, requestedPrivacy string, privacyRequired bool, p *RuntimePolicy) *routedLaneRefusal {
 	if requestedPrivacy != privacyModePool || privacyRequired {
 		return &routedLaneRefusal{http.StatusBadRequest, "invalid_request_error", privacyModeUnsatisfied, "Routed models do not support privacy-class mode"}
 	}
@@ -2261,7 +2331,7 @@ func (s *Server) routedLaneRefusalFor(r *http.Request, accountID, requestedPriva
 		hasNonEmptyHeaderValue(r.Header, "X-MacProvider-Engine") {
 		return &routedLaneRefusal{http.StatusForbidden, "permission_error", "routed_model_billing_unsupported", "Trusted pool and engine selectors are unsupported on routed models"}
 	}
-	if s.isWholesaleAccount(accountID) {
+	if s.isWholesaleAccountWithPolicy(accountID, p) {
 		return &routedLaneRefusal{http.StatusForbidden, "permission_error", "routed_model_billing_unsupported", "Wholesale accounts are unsupported on routed models in Phase A"}
 	}
 	return nil
@@ -2277,6 +2347,23 @@ func (s *Server) handleRoutedChat(
 	chat chatRequest,
 	demand *demandTelemetryState,
 ) {
+	s.handleRoutedChatWithPolicy(w, r, authn, subject, requestedPrivacy, rawBody, chat, demand, s.policy())
+}
+
+func (s *Server) handleRoutedChatWithPolicy(
+	w http.ResponseWriter,
+	r *http.Request,
+	authn authResult,
+	subject usageSubject,
+	requestedPrivacy string,
+	rawBody []byte,
+	chat chatRequest,
+	demand *demandTelemetryState,
+	p *RuntimePolicy,
+) {
+	if p == nil {
+		p = s.policy()
+	}
 	modelCfg, _ := s.routerBackend.matchModel(chat.Model)
 	demand.setRoutedPath("routed")
 
@@ -2291,7 +2378,7 @@ func (s *Server) handleRoutedChat(
 		writeError(w, http.StatusForbidden, "permission_error", "routed_model_wallet_session_forbidden", "Wallet sessions cannot access routed models")
 		return
 	}
-	if ref := s.routedLaneRefusalFor(r, subject.AccountID, requestedPrivacy, false); ref != nil {
+	if ref := s.routedLaneRefusalForWithPolicy(r, subject.AccountID, requestedPrivacy, false, p); ref != nil {
 		demand.markGatewayFailure(ref.status, ref.code)
 		writeError(w, ref.status, ref.typ, ref.code, ref.msg)
 		return
@@ -2307,7 +2394,7 @@ func (s *Server) handleRoutedChat(
 		r = r.WithContext(context.WithValue(r.Context(), requestIDKey{}, routedReqID))
 	}
 
-	s.dispatchRoutedChat(w, r, modelCfg, subject, rawBody, chat, demand, false, true, nil)
+	s.dispatchRoutedChatWithPolicy(w, r, modelCfg, subject, rawBody, chat, demand, false, true, nil, p)
 }
 
 // newRoutedChatRequest builds an upstream chat completion request carrying only
@@ -2356,8 +2443,27 @@ func (s *Server) dispatchRoutedChat(
 	claimLocalReservation bool,
 	onCommit func(),
 ) bool {
+	return s.dispatchRoutedChatWithPolicy(w, r, modelCfg, subject, rawBody, chat, demand, spillover, claimLocalReservation, onCommit, s.policy())
+}
+
+func (s *Server) dispatchRoutedChatWithPolicy(
+	w http.ResponseWriter,
+	r *http.Request,
+	modelCfg config.RouterBackendModelConfig,
+	subject usageSubject,
+	rawBody []byte,
+	chat chatRequest,
+	demand *demandTelemetryState,
+	spillover bool,
+	claimLocalReservation bool,
+	onCommit func(),
+	p *RuntimePolicy,
+) bool {
 	reqID := requestID(r)
 	gatewayRespID := "chatcmpl-" + reqID
+	if p == nil {
+		p = s.policy()
+	}
 
 	if chat.MaxTokens != nil && *chat.MaxTokens <= 0 {
 		if spillover {
@@ -2367,7 +2473,7 @@ func (s *Server) dispatchRoutedChat(
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "max_tokens_exceeded", "max_tokens must be at least 1")
 		return true
 	}
-	effectiveMaxTokens := s.effectiveRouterMaxOutputTokens(modelCfg, false)
+	effectiveMaxTokens := s.effectiveRouterMaxOutputTokensWithPolicy(modelCfg, false, p)
 	if chat.MaxTokens != nil && *chat.MaxTokens < effectiveMaxTokens {
 		effectiveMaxTokens = *chat.MaxTokens
 	}
@@ -2442,9 +2548,9 @@ func (s *Server) dispatchRoutedChat(
 		return true
 	}
 
-	accountConc := s.concurrencyLimitForModel(subject.AccountID, modelCfg.ID)
+	accountConc := s.concurrencyLimitForModelWithPolicy(subject.AccountID, modelCfg.ID, p)
 	if strings.HasPrefix(subject.AccountID, "demo:") {
-		accountConc = s.cfg.Quotas.DemoConcurrency
+		accountConc = p.Quotas.DemoConcurrency
 	}
 	var probedPastAcctCap bool
 	releaseSlot, slotCode, acquired := s.routerBackend.acquireSlots(modelCfg.ID, subject.AccountID, accountConc)
@@ -2577,7 +2683,7 @@ func (s *Server) dispatchRoutedChat(
 	}
 	if claimLocalReservation {
 		claimAt = now
-		maxAge := time.Duration(max(s.cfg.Quotas.ReservationMaxAgeHours, 1)) * time.Hour
+		maxAge := time.Duration(max(p.Quotas.ReservationMaxAgeHours, 1)) * time.Hour
 		_, claimErr := s.store.ReserveQuota(r.Context(), storage.ReservationRequest{
 			AccountID:       subject.AccountID,
 			RequestID:       reqID,
@@ -2873,14 +2979,24 @@ func (s *Server) dispatchRoutedChat(
 		return true
 	}
 
+	if p == nil {
+		p = s.policy()
+	}
 	timeout := time.Duration(max(s.routerBackend.cfg.TimeoutSeconds, 1)) * time.Second
 	upBudget := timeout
 	httpClient := s.routerBackend.nonStreamClient
+	nonStreamHeaderTimeout := s.routerBackend.nonStreamHeaderTimeout
 	if chat.Stream {
 		httpClient = s.routerBackend.client
-		upBudget = s.effectiveRoutedStreamBudget(subject.AccountID, modelCfg.ID, upBudget, effectiveMaxTokens, promptBound, chat.hasStructuredOutput())
-	} else if nonStream := s.cfg.NonStreamRequestTimeout(); nonStream > upBudget {
-		upBudget = nonStream
+		upBudget = s.effectiveRoutedStreamBudgetWithPolicy(subject.AccountID, modelCfg.ID, upBudget, effectiveMaxTokens, promptBound, chat.hasStructuredOutput(), p)
+	} else {
+		if nonStream := p.NonStreamRequestTimeout(); nonStream > upBudget {
+			upBudget = nonStream
+		}
+		if neededHeader := upBudget + 30*time.Second; neededHeader > nonStreamHeaderTimeout {
+			nonStreamHeaderTimeout = neededHeader
+			httpClient = s.routerBackend.clientForNonStreamHeader(neededHeader)
+		}
 	}
 	if httpClient == nil {
 		httpClient = s.routerBackend.client
@@ -2989,7 +3105,7 @@ func (s *Server) dispatchRoutedChat(
 	}
 
 	// Seller offers go first (never hedged); failures fall through below.
-	if sellerRoute != nil && sellerRouteEligible(r, modelCfg, admitResp, sortMode, s.isWholesaleAccount(subject.AccountID), hasVideoParts || videoMeter != nil, nativeHints != nil) {
+	if sellerRoute != nil && sellerRouteEligible(r, modelCfg, admitResp, sortMode, s.isWholesaleAccountWithPolicy(subject.AccountID, p), hasVideoParts || videoMeter != nil, nativeHints != nil) {
 		sv, sentThenGone := s.trySellerOffers(r.Context(), upCtx, sellerRoute, sellerAttemptParams{
 			rawBody: rawBody, chat: chat, modelCfg: modelCfg,
 			maxTokens: effectiveMaxTokens, maxStreamBytes: maxStreamBytes,
@@ -3171,7 +3287,7 @@ func (s *Server) dispatchRoutedChat(
 
 		attemptClient := httpClient
 		if target.headerTimeout > 0 {
-			attemptClient = s.routerBackend.clientForAttempt(target.headerTimeout, chat.Stream)
+			attemptClient = s.routerBackend.clientForAttemptWithNonStreamHeader(target.headerTimeout, nonStreamHeaderTimeout, chat.Stream)
 		}
 
 		var wroteRequest atomic.Bool

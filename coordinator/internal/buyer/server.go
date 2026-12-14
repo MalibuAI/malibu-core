@@ -125,6 +125,7 @@ var spec018RetryableByCode = map[string]bool{
 	"invalid_engine_selection": false, // 400, internal engine header outside the closed runtime classes
 	// Permanent/client errors — retrying will not help (SPEC-006 §5.2).
 	"media_rate_card_unavailable":                             false, // 503, GET /v1/media-rate-card has no billing store or usable credit rate (config state)
+	"gateway_policy_not_configured":                           false, // 404, GET /internal/gateway-policy has no signed policy snapshot configured
 	"model_not_found":                                         false,
 	"request_canceled":                                        false,
 	"context_exceeds_capacity":                                false,
@@ -417,6 +418,7 @@ type Server struct {
 	// settlementPoolLabelRetries counts background label retries in flight.
 	settlementPoolLabelRecord  settlementPoolLabelRecordFunc
 	settlementPoolLabelRetries atomic.Int32
+	gatewayPolicy              atomic.Pointer[GatewayPolicySnapshot]
 }
 
 type receiptKeysBucket struct {
@@ -1430,6 +1432,7 @@ func (s *Server) InternalHandler() http.Handler {
 	r.Get("/internal/sticky", s.handleInternalStickyStatus)
 	r.Delete("/internal/sticky", s.handleInternalStickyDelete)
 	r.Get("/internal/routing", s.handleInternalRouting)
+	r.Get("/internal/gateway-policy", s.handleInternalGatewayPolicy)
 	r.Get("/internal/ehbp/keys", s.handleInternalEHBPKeys)
 	r.Get("/internal/settlement/finality", s.handleInternalSettlementFinality)
 	r.Get("/internal/settlement/receipts", s.handleInternalSettlementReceipts)

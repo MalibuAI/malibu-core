@@ -3339,7 +3339,7 @@ func (s *Server) handleAnthropicCountTokens(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	limit := s.cfg.Limits.RequestBodyBytes
+	limit := s.policy().Limits.RequestBodyBytes
 	if limit <= 0 {
 		limit = 2 << 20
 	}

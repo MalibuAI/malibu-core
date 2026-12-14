@@ -75,7 +75,7 @@ func (s *Server) proxyInternalPlansRoute(w http.ResponseWriter, r *http.Request,
 		}
 		body = raw
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), s.cfg.CoordinatorTimeout())
+	ctx, cancel := context.WithTimeout(r.Context(), s.policy().CoordinatorTimeout())
 	defer cancel()
 	target := strings.TrimRight(s.coordinatorBuyerURL(), "/") + plansUpstreamPrefix + route
 	upReq, err := newInternalUpstreamRequest(ctx, method, target, plansUpstreamPrefix, body)
@@ -148,7 +148,7 @@ func (s *Server) handlePublicPlansCatalog(w http.ResponseWriter, r *http.Request
 	}
 	s.plansCatalogMu.RUnlock()
 
-	ctx, cancel := context.WithTimeout(r.Context(), s.cfg.CoordinatorTimeout())
+	ctx, cancel := context.WithTimeout(r.Context(), s.policy().CoordinatorTimeout())
 	defer cancel()
 	target := strings.TrimRight(s.coordinatorBuyerURL(), "/") + plansUpstreamPrefix + "catalog"
 	upReq, err := newInternalUpstreamRequest(ctx, http.MethodGet, target, plansUpstreamPrefix, nil)

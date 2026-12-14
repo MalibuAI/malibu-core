@@ -115,7 +115,7 @@ func (s *Server) handlePublicAffiliateClick(w http.ResponseWriter, r *http.Reque
 		writeError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large", "Request body too large")
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), s.cfg.CoordinatorTimeout())
+	ctx, cancel := context.WithTimeout(r.Context(), s.policy().CoordinatorTimeout())
 	defer cancel()
 	target := strings.TrimRight(s.coordinatorBuyerURL(), "/") + affiliateUpstreamPrefix + "click"
 	upReq, err := newInternalUpstreamRequest(ctx, http.MethodPost, target, affiliateUpstreamPrefix, raw)
@@ -182,7 +182,7 @@ func (s *Server) proxyInternalAccountRoute(w http.ResponseWriter, r *http.Reques
 		}
 		body = raw
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), s.cfg.CoordinatorTimeout())
+	ctx, cancel := context.WithTimeout(r.Context(), s.policy().CoordinatorTimeout())
 	defer cancel()
 	upReq, err := s.buildCoordinatorAccountRequest(ctx, method, upstreamPrefix, route, body, accountID, "", "")
 	if err != nil {
@@ -268,7 +268,7 @@ func (s *Server) attributeReferralBestEffort(ctx context.Context, accountID, ref
 	if err != nil {
 		return false
 	}
-	cctx, cancel := context.WithTimeout(ctx, s.cfg.CoordinatorTimeout())
+	cctx, cancel := context.WithTimeout(ctx, s.policy().CoordinatorTimeout())
 	defer cancel()
 	upReq, err := s.buildCoordinatorAccountRequest(cctx, http.MethodPost, affiliateUpstreamPrefix, "attribute", payload, accountID, "", "")
 	if err != nil {
@@ -307,7 +307,7 @@ func (s *Server) provisionAffiliateProfileBestEffort(ctx context.Context, accoun
 	if accountID == "" || strings.TrimSpace(s.coordinatorBuyerURL()) == "" || strings.TrimSpace(s.cfg.Coordinator.UpstreamCoordinatorBearer()) == "" {
 		return "", ""
 	}
-	cctx, cancel := context.WithTimeout(ctx, s.cfg.CoordinatorTimeout())
+	cctx, cancel := context.WithTimeout(ctx, s.policy().CoordinatorTimeout())
 	defer cancel()
 	upReq, err := s.buildCoordinatorAccountRequest(cctx, http.MethodGet, affiliateUpstreamPrefix, "me", nil, accountID, walletChain, walletAddress)
 	if err != nil {

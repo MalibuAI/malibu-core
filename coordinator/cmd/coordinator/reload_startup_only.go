@@ -41,6 +41,7 @@ func withoutReloadedConfig(c config.Config) config.Config {
 	c.AutotuneFeeds = config.AutotuneFeedsConfig{}
 	c.ProofOfWeights = config.ProofOfWeightsConfig{}
 	c.Rewards = config.RewardsConfig{}
+	c.GatewayPolicy = config.GatewayPolicyConfig{}
 	c.Settlement = config.SettlementConfig{}
 	c.ShardGroups = config.ShardGroupsConfig{}
 	c.Routing.BuyerUXConformancePath = ""

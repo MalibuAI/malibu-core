@@ -136,11 +136,17 @@ type Server struct {
 	settlementReconcileCatchupRunning     bool
 	demandRetentionMu                     sync.Mutex
 	demandRetentionStop                   chan struct{}
-	// modelSlots holds the limits.model_shared_concurrency places, keyed by
-	// normalized model id. Read-only after New.
-	modelSlots    map[string]*modelSlots
-	modelSlotWait time.Duration
-	routerBackend *routerBackendManager
+	// modelSlots holds the limits.model_shared_concurrency slots, keyed by
+	// normalized model id.
+	modelSlotsMu      sync.Mutex
+	modelSlots        map[string]*modelSlots
+	modelSlotWait     time.Duration
+	routerBackend     *routerBackendManager
+	runtimePolicy     atomic.Pointer[RuntimePolicy]
+	runtimePolicyBase *RuntimePolicy
+	policyPollMu      sync.Mutex // serializes PollRuntimePolicyOnce runs
+	policyStateMu     sync.Mutex // guards policyState in-memory telemetry only (never held across I/O)
+	policyState       runtimePolicyPollState
 	sellerMarket  atomic.Pointer[SellerMarket] // SPEC-056 /v1/seller/* API; nil = off
 	// unlimitedSlots and unlimitedEntitled serve the Unlimited Plan
 	// (unlimited_plan.go).
@@ -368,6 +374,8 @@ func New(cfg config.Config, store Store, oauth auth.OAuthProvider, opts ...Optio
 	for _, opt := range opts {
 		opt(s)
 	}
+	s.runtimePolicyBase = runtimePolicyFromConfig(cfg)
+	s.runtimePolicy.Store(s.runtimePolicyBase)
 	s.applyCoordinatorClientCert()
 	s.createdAt = s.now().Unix()
 	s.pruneDemandTelemetryRetention(context.Background())
@@ -519,6 +527,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/admin/settlement/release-holds", s.handleSettlementReleaseHolds)
 	mux.HandleFunc("/admin/router-backend/status", s.handleRouterBackendStatus)
 	mux.HandleFunc("/admin/router-backend/reload", s.handleRouterBackendReload)
+	mux.HandleFunc("/admin/policy", s.handleAdminPolicyStatus)
+	mux.HandleFunc("/admin/policy/reload", s.handleAdminPolicyReload)
 	if s.cfg.Explorer.Enabled {
 		mux.HandleFunc("/admin/explorer/buyers", s.handleExplorerBuyers)
 		mux.HandleFunc("/admin/explorer/buyers/", s.handleExplorerBuyerDetail)
@@ -549,6 +559,7 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	if s.privacyMetricsAllowed(r) { // marketplace size is internal
 		_, _ = w.Write([]byte(s.sellerMetricsPrometheus()))
 	}
+	_, _ = w.Write([]byte(s.runtimePolicyPrometheus()))
 }
 
 func (s *Server) middleware(next http.Handler) http.Handler {
@@ -656,7 +667,7 @@ const (
 )
 
 func (s *Server) coordinatorModelsTimeout() time.Duration {
-	if t := s.cfg.CoordinatorTimeout(); t > 0 && t < publicUpstreamTimeout {
+	if t := s.policy().CoordinatorTimeout(); t > 0 && t < publicUpstreamTimeout {
 		return t
 	}
 	return publicUpstreamTimeout
@@ -941,7 +952,7 @@ func (s *Server) buildModelsPayload(ctx context.Context, reqID string, r *http.R
 		return nil, http.StatusBadGateway, "api_error", "coordinator_models_error", "Coordinator models error"
 	}
 	sanitizeModelsResponse(body, poolID)
-	annotateModelOutputLimits(body, s.cfg.Limits, authn.Demo)
+	annotateModelOutputLimits(body, s.policy().Limits, authn.Demo)
 	if !authn.Demo && authn.WalletSession == nil && (authn.Bearer == nil || !s.isWholesaleAccount(authn.Bearer.AccountID)) {
 		viewerAccountID := ""
 		if authn.Bearer != nil {
@@ -1782,6 +1793,12 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	if rp := s.policy(); rp != nil && (rp.Version > 0 || s.cfg.RuntimePolicy.Enabled) {
+		resp["policy_version"] = rp.Version
+		if rp.SHA256 != "" {
+			resp["policy_sha256"] = rp.SHA256
+		}
+	}
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -2053,14 +2070,15 @@ func (s *Server) handleFeedback(w http.ResponseWriter, r *http.Request) {
 	}
 	ip := s.clientIP(r)
 	now := s.now()
+	limits := s.policy().Limits
 	var req struct {
 		Rating    int    `json:"rating"`
 		Comment   string `json:"comment"`
 		RequestID string `json:"request_id"`
 		Scope     string `json:"scope"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, s.cfg.Limits.MaxFeedbackBodyBytes)).Decode(&req); err != nil {
-		drainIfMaxBytesExceeded(w, r, err, s.cfg.Limits.MaxFeedbackBodyBytes+1)
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, limits.MaxFeedbackBodyBytes)).Decode(&req); err != nil {
+		drainIfMaxBytesExceeded(w, r, err, limits.MaxFeedbackBodyBytes+1)
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_feedback", "Invalid feedback")
 		return
 	}
@@ -2068,7 +2086,7 @@ func (s *Server) handleFeedback(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_rating", "rating must be 1 through 4")
 		return
 	}
-	if len([]byte(req.Comment)) > s.cfg.Limits.MaxFeedbackCommentBytes {
+	if len([]byte(req.Comment)) > limits.MaxFeedbackCommentBytes {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "comment_too_long", "comment too long")
 		return
 	}
@@ -2110,7 +2128,7 @@ func (s *Server) handleFeedback(w http.ResponseWriter, r *http.Request) {
 		accountID = validation.AccountID
 	}
 	if err := s.store.ReservePublicIssuance(r.Context(), storage.PublicIssuanceReservation{
-		Surface: "feedback", ClientIP: ip, WindowStart: now.Add(-time.Hour), Limit: s.cfg.Limits.FeedbackRequestsPerIPPerHour, CreatedAt: now,
+		Surface: "feedback", ClientIP: ip, WindowStart: now.Add(-time.Hour), Limit: limits.FeedbackRequestsPerIPPerHour, CreatedAt: now,
 	}); err != nil {
 		if errors.Is(err, storage.ErrRateLimit) {
 			writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "feedback_rate_limited", "Feedback rate limit exceeded")
@@ -2282,7 +2300,7 @@ func (s *Server) statusFromPoolz(ctx context.Context) (statusResponse, error) {
 		s.flushStatusCache()
 		return statusResponse{}, err
 	}
-	out := aggregateStatus(poolz, s.cfg.Capacity.ReadyProviderDegradedThreshold, s.now())
+	out := aggregateStatus(poolz, s.policy().Capacity.ReadyProviderDegradedThreshold, s.now())
 	s.mu.Lock()
 	s.poolz = statusCache{checkedAt: s.now(), body: out}
 	s.mu.Unlock()

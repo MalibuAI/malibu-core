@@ -246,7 +246,7 @@ func (s *Server) handleOpenRouterModels(w http.ResponseWriter, r *http.Request) 
 			pool = append(pool, openRouterPoolSnapshot{ID: id, MaxContextTokens: contextTokens, Aliases: entry.Aliases, Capabilities: entry.Capabilities})
 		}
 	}
-	doc, err := projectOpenRouterModels(pool, rateCard, s.cfg.Limits.MaxTokensPerRequest, s.now())
+	doc, err := projectOpenRouterModels(pool, rateCard, s.policy().Limits.MaxTokensPerRequest, s.now())
 	if err != nil {
 		writeError(w, http.StatusBadGateway, "api_error", "coordinator_rate_card_error", "Coordinator rate-card error")
 		return

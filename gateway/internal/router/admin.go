@@ -253,7 +253,7 @@ func (s *Server) handleCapacitySignal(w http.ResponseWriter, r *http.Request) {
 			s.adminStateWriteFailed(w, adminStateWriteHandlerCapacity, err)
 			return
 		}
-		if req.Signal == "monthly_cost" && req.Value >= float64(s.cfg.Capacity.MonthlyBudgetUSD) {
+		if req.Signal == "monthly_cost" && req.Value >= float64(s.policy().Capacity.MonthlyBudgetUSD) {
 			if err := s.setCapacityTier(r.Context(), 3, req.Signal, "capacity_tier_escalated"); err != nil {
 				s.adminStateWriteFailed(w, adminStateWriteHandlerCapacity, err)
 				return
@@ -312,7 +312,7 @@ func (s *Server) handleCapacityEvaluate(w http.ResponseWriter, r *http.Request) 
 			s.adminStateWriteFailed(w, adminStateWriteHandlerCapacity, err)
 			return
 		}
-	} else if previous > 0 && below && s.now().Sub(tier.UpdatedAt) >= time.Duration(s.cfg.Capacity.TierCooldownSeconds)*time.Second {
+	} else if previous > 0 && below && s.now().Sub(tier.UpdatedAt) >= time.Duration(s.policy().Capacity.TierCooldownSeconds)*time.Second {
 		next = previous - 1
 		if err := s.setCapacityTier(r.Context(), next, "signals_below_threshold", "capacity_tier_deescalated"); err != nil {
 			s.adminStateWriteFailed(w, adminStateWriteHandlerCapacity, err)

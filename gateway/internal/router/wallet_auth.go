@@ -182,16 +182,17 @@ func (s *Server) handleWalletAuthVerify(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	q := s.policy().Quotas
 	res, err := s.store.CompleteWalletAuthLogin(r.Context(), storage.WalletAuthLoginRequest{
 		NonceHash:     nonceHash,
 		Chain:         chain,
 		WalletAddress: canonicalAddress,
 		AccountID:     accountID,
 		ClientIP:      ipBucket,
-		SignupLimit:   s.cfg.Quotas.WalletSignupAccountsPerIPPerDay,
+		SignupLimit:   q.WalletSignupAccountsPerIPPerDay,
 		SubnetKey:     signupSubnetKey(clientIP),
-		SubnetLimit:   s.cfg.Quotas.WalletSignupAccountsPerSubnetPerDay,
-		GlobalLimit:   s.cfg.Quotas.WalletSignupGlobalPerDay,
+		SubnetLimit:   q.WalletSignupAccountsPerSubnetPerDay,
+		GlobalLimit:   q.WalletSignupGlobalPerDay,
 		SignupWindow:  24 * time.Hour,
 		APIKey:        keySummary,
 		SignupEvent: storage.SignupEvent{

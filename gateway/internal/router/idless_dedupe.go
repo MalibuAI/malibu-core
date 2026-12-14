@@ -434,7 +434,14 @@ func (x *idlessDedupeIndex) evictBodiesLocked() {
 // the whole feature: 0 disables id-less dedupe entirely and restores the
 // pre-#762 behavior (every id-less retry bills again).
 func (s *Server) idlessDedupeWindow() time.Duration {
-	return time.Duration(s.cfg.Quotas.IdlessDedupeWindowSeconds) * time.Second
+	return s.idlessDedupeWindowWithPolicy(s.policy())
+}
+
+func (s *Server) idlessDedupeWindowWithPolicy(p *RuntimePolicy) time.Duration {
+	if p == nil {
+		p = s.policy()
+	}
+	return time.Duration(p.Quotas.IdlessDedupeWindowSeconds) * time.Second
 }
 
 // replayIdlessDuplicate serves an adopted retry from attempt 1's cached

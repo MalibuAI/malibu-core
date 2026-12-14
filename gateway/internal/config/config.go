@@ -40,6 +40,7 @@ type Config struct {
 	Explorer      ExplorerConfig      `yaml:"explorer"`
 	Features      FeaturesConfig      `yaml:"features"`
 	RouterBackend RouterBackendConfig `yaml:"router_backend"`
+	RuntimePolicy RuntimePolicyConfig `yaml:"runtime_policy"`
 	Notifications NotificationsConfig `yaml:"notifications"`
 	// SellerMarketplace is the SPEC-056 seller marketplace (off by default).
 	SellerMarketplace SellerMarketplaceConfig `yaml:"seller_marketplace"`
@@ -979,6 +980,10 @@ func Default() Config {
 			BreakerFailureThreshold: 5,
 			BreakerCooldownSeconds:  30,
 		},
+		RuntimePolicy: RuntimePolicyConfig{
+			Enabled:             false,
+			PollIntervalSeconds: DefaultRuntimePolicyPollSeconds,
+		},
 	}
 }
 
@@ -1268,6 +1273,9 @@ func (c Config) Validate() error {
 		return fmt.Errorf("auth.demo.signing_secret must be set")
 	}
 	if err := validateWholesaleAccountIDs(c.Auth.WholesaleAccountIDs); err != nil {
+		return err
+	}
+	if err := c.RuntimePolicy.Validate(); err != nil {
 		return err
 	}
 	if err := validateWalletSessionsConfig(c); err != nil {
@@ -1923,6 +1931,12 @@ func ValidateRouterBackendModels(rb RouterBackendConfig, models []RouterBackendM
 		}
 	}
 	return nil
+}
+
+// ValidateWholesaleAccountIDs checks wholesale account ID slices in both static
+// gateway config and signed runtime policy documents.
+func ValidateWholesaleAccountIDs(ids []string) error {
+	return validateWholesaleAccountIDs(ids)
 }
 
 func validateWholesaleAccountIDs(ids []string) error {

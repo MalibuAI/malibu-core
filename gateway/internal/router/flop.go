@@ -127,7 +127,7 @@ func (s *Server) proxyPublicFlopPost(w http.ResponseWriter, r *http.Request, rou
 }
 
 func (s *Server) forwardFlopUpstream(w http.ResponseWriter, r *http.Request, method, route string, body []byte, accountID, ghID string) {
-	ctx, cancel := context.WithTimeout(r.Context(), s.cfg.CoordinatorTimeout())
+	ctx, cancel := context.WithTimeout(r.Context(), s.policy().CoordinatorTimeout())
 	defer cancel()
 
 	target := strings.TrimRight(s.coordinatorBuyerURL(), "/") + flopUpstreamPrefix + route

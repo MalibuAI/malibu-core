@@ -1,7 +1,8 @@
 {
   "id": "trust-pools",
   "name": "Trust Pool Lifecycle & Emergency Root-Compromise Freeze",
-  "spec_version": "1.0.2",
+  "spec_version": "1.0.3",
+  "spec_note": "Dynamic gateway runtime policy (SPEC-006-R036, #186): gateway creator_proxy reads CoordinatorTimeout() from s.policy() instead of static s.cfg; pool lifecycle and emergency freeze invariants remain unchanged.",
   "description": "Models trust pool lifecycle transitions (created -> active -> paused/draining -> retired), emergency root-compromise freeze, and terminal retirement irreversibility. Relay-blind pre-generation sampling rejection (unsupported_sampling_parameter) leaves pool lifecycle and freeze invariants unchanged.",
   "db_state_mapping": {
     "lifecycle": "trustpool.sqlite:trustpool_events reconstructed lifecycle (none | created | active | paused | draining | retired)",

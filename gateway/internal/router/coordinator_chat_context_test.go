@@ -77,7 +77,7 @@ func TestEveryCoordinatorChatBuilderNegotiatesSignedFinality(t *testing.T) {
 		"disclosure.go:coordinatorRoutingMetadataFresh":                   true, // GET operator /internal/routing
 		"ehbp.go:fetchEHBPUpstreamKeys":                                   true, // GET TEE /.well-known/hpke-keys
 		"ehbp_attestation.go:fetchEHBPUpstreamAttestation":                true, // GET TEE /v1/ehbp/attestation
-		"ehbp.go:forwardEHBPToTEE":                                        true, // POST TEE enclave /v1/{chat/completions,responses,messages}
+		"ehbp.go:forwardEHBPToTEEWithClient":                              true, // POST TEE enclave /v1/{chat/completions,responses,messages}
 		"public_feeds.go:fetchPublicFeed":                                 true, // GET public stats and rate-card feeds
 		"media_pricing.go:fetchMediaRateCard":                             true, // GET the coordinator media rate card (unsigned, display prices)
 		"receipts.go:fetchCoordinatorBuyerReceipt":                        true, // GET /internal/settlement/receipts
@@ -93,6 +93,7 @@ func TestEveryCoordinatorChatBuilderNegotiatesSignedFinality(t *testing.T) {
 		"router_seller.go:newSellerChatRequest":                           true, // POST allowlisted seller base URL /chat/completions
 		"server.go:handleStickyDelete":                                    true, // DELETE operator /internal/sticky
 		"server.go:statusFromPoolz":                                       true, // GET operator /poolz
+		"runtime_policy.go:fetchCoordinatorGatewayPolicy":                 true, // GET operator /internal/gateway-policy
 		"settlement_reconcile.go:fetchCoordinatorSettlementFinalityQuery": true, // GET /internal/settlement/finality
 		"wallet_onchain.go:callOnChainJSONRPC":                            true, // POST configured read-only blockchain RPC
 	}

@@ -163,7 +163,11 @@ const (
 var errStreamingIdleTimeout = errors.New("streaming upstream idle timeout")
 
 func (s *Server) admitChatStart(w http.ResponseWriter, r *http.Request, accountID string) bool {
-	requestRate := s.chatStartLimits.allow(accountID, s.chatStartRateForAccount(accountID), s.now())
+	return s.admitChatStartWithPolicy(w, r, accountID, s.policy())
+}
+
+func (s *Server) admitChatStartWithPolicy(w http.ResponseWriter, r *http.Request, accountID string, p *RuntimePolicy) bool {
+	requestRate := s.chatStartLimits.allow(accountID, s.chatStartRateForAccountWithPolicy(accountID, p), s.now())
 	if requestRate.Admitted {
 		return true
 	}
@@ -230,7 +234,8 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	r = r.WithContext(withPrepaidProbeHint(r.Context()))
 	deadlines := newRequestDeadlines(r.Context())
 	defer deadlines.Stop()
-	deadlines.armPhaseFromStart(deadlinePhaseAdmission, s.cfg.CoordinatorAdmissionTimeout())
+	p := s.policy()
+	deadlines.armPhaseFromStart(deadlinePhaseAdmission, p.CoordinatorAdmissionTimeout())
 	upCtx := deadlines.Context()
 	sw := &statusWriter{ResponseWriter: w, statusCode: 0}
 	w = sw
@@ -298,16 +303,16 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	subject := usageSubject{}
-	dailyQuota := s.effectiveAccountDailyQuota(r.Context())
-	maxAllowed := s.cfg.Limits.MaxTokensPerRequest
+	dailyQuota := s.effectiveAccountDailyQuotaWithPolicy(r.Context(), p)
+	maxAllowed := p.Limits.MaxTokensPerRequest
 	if authn.Demo {
 		subject = usageSubject{
 			AccountID:     "demo:" + authn.DemoPayload.IP,
 			DemoIdentity:  authn.DemoPayload.IP,
 			DemoTokenHash: demoTokenHash(authn.DemoToken),
 		}
-		dailyQuota = s.cfg.Quotas.DemoDailyTokensPerIP
-		maxAllowed = s.cfg.Limits.DemoMaxTokensPerRequest
+		dailyQuota = p.Quotas.DemoDailyTokensPerIP
+		maxAllowed = p.Limits.DemoMaxTokensPerRequest
 	} else if authn.WalletSession != nil {
 		subject = usageSubject{
 			AccountID:       authn.WalletSession.Session.AccountID,
@@ -344,7 +349,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		if authn.Bearer != nil {
 			knownQuotaClass = authn.Bearer.QuotaClass
 		}
-		resolvedQuota, resolvedClass, qErr := s.resolveQuotaAndBillingClass(r.Context(), subject.AccountID, knownQuotaClass)
+		resolvedQuota, resolvedClass, qErr := s.resolveQuotaAndBillingClassWithPolicy(r.Context(), subject.AccountID, knownQuotaClass, p)
 		if qErr != nil {
 			writeError(w, http.StatusServiceUnavailable, "server_error", "storage_unavailable", "Could not load account quota class")
 			return
@@ -355,9 +360,9 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	isEHBPRequest := len(r.Header.Values(ehbp.EncapsulatedKeyHeader)) > 0
 	// The encoded envelope needs base64 expansion and bounded clear metadata.
 	// Plaintext retains its original body limit below.
-	readLimit := max(s.cfg.Limits.RequestBodyBytes, int64(relayBlindCiphertextMaxBytes+(16<<10)))
+	readLimit := max(p.Limits.RequestBodyBytes, int64(relayBlindCiphertextMaxBytes+(16<<10)))
 	if isEHBPRequest && s.cfg.Features.EHBP.Enabled {
-		ehbpLimit := s.ehbpMaxEncryptedBodyBytes()
+		ehbpLimit := s.ehbpMaxEncryptedBodyBytesWithPolicy(p)
 		if ehbpLimit > readLimit {
 			readLimit = ehbpLimit
 		}
@@ -367,7 +372,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Could not read request body")
 		return
 	}
-	if int64(len(body)) > readLimit || (!isEHBPRequest && int64(len(body)) > s.cfg.Limits.RequestBodyBytes && !relayBlindDisabledProbeBodyRelayShaped(body)) {
+	if int64(len(body)) > readLimit || (!isEHBPRequest && int64(len(body)) > p.Limits.RequestBodyBytes && !relayBlindDisabledProbeBodyRelayShaped(body)) {
 		if int64(len(body)) > readLimit {
 			drainOversizeRequestBody(w, r.Body, int64(len(body)))
 		}
@@ -397,10 +402,10 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if isEHBPRequest {
-		if !s.admitChatStart(w, r, subject.AccountID) {
+		if !s.admitChatStartWithPolicy(w, r, subject.AccountID, p) {
 			return
 		}
-		s.handleEHBPChat(w, r, upCtx, start, deadlines, authn, subject, accountPrivacyRequired, dailyQuota, maxAllowed, originalBody, timing, demand, &model, &streamMode)
+		s.handleEHBPChat(w, r, upCtx, start, deadlines, p, authn, subject, accountPrivacyRequired, dailyQuota, maxAllowed, originalBody, timing, demand, &model, &streamMode)
 		return
 	}
 	if trustTierRequiresRoutedTier(trustTier) {
@@ -429,11 +434,11 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	if s.rejectRelayBlindEnvelopeIfRequired(w, r, body, subject.AccountID, subject.KeyID, keyAllowedModels, authn.WalletSession) {
 		return
 	}
-	if int64(len(body)) > s.cfg.Limits.RequestBodyBytes {
+	if int64(len(body)) > p.Limits.RequestBodyBytes {
 		writeError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large", "Request body too large")
 		return
 	}
-	if !s.admitChatStart(w, r, subject.AccountID) {
+	if !s.admitChatStartWithPolicy(w, r, subject.AccountID, p) {
 		return
 	}
 	dedupeEntrypoint := idlessDedupeEntrypointChat
@@ -546,7 +551,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			candReq = candReq.WithContext(ledgerCtx)
 		}
 		s.dispatchSingleModelChat(
-			targetW, candReq, upCtx, start, deadlines, timing, sw,
+			targetW, candReq, upCtx, start, deadlines, p, timing, sw,
 			authn, subject, requestedPrivacy, dailyQuota, maxAllowed,
 			originalBody, candBody, dedupeEntrypoint, dedupeBody,
 			candChat, demand, swarmID, seatID, &swarmRecordEligible,
@@ -580,6 +585,7 @@ func (s *Server) dispatchSingleModelChat(
 	upCtx context.Context,
 	start time.Time,
 	deadlines *requestDeadlines,
+	p *RuntimePolicy,
 	timing *gatewayPhaseTiming,
 	sw *statusWriter,
 	authn authResult,
@@ -597,12 +603,15 @@ func (s *Server) dispatchSingleModelChat(
 	seatID string,
 	swarmRecordEligible *bool,
 ) {
+	if p == nil {
+		p = s.policy()
+	}
 	model := chat.Model
 	// SPEC-006 §5.4: a per-model output limit replaces the gateway-wide cap
 	// for that model. An omitted max_tokens keeps the gateway-wide default
 	// (or the model limit when lower) so the quota reservation and stream
 	// ceiling stay bounded; the demo cap is never raised.
-	modelMaxOutput := s.cfg.Limits.MaxOutputTokensForModel(chat.Model)
+	modelMaxOutput := p.Limits.MaxOutputTokensForModel(chat.Model)
 	maxTokens := min(maxAllowed, modelMaxOutput)
 	if authn.Demo {
 		maxAllowed = maxTokens
@@ -639,7 +648,7 @@ func (s *Server) dispatchSingleModelChat(
 			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "coordinator_unavailable", "Coordinator status unavailable")
 			return
 		} else if isRouted {
-			s.handleRoutedChat(w, r, authn, subject, requestedPrivacy, body, chat, demand)
+			s.handleRoutedChatWithPolicy(w, r, authn, subject, requestedPrivacy, body, chat, demand, p)
 			_ = modelCfg
 			return
 		}
@@ -693,9 +702,9 @@ func (s *Server) dispatchSingleModelChat(
 	// The prompt estimate also sizes the stream ceiling (SPEC-006 §17.5.1), so
 	// it is taken here, after the last rewrite of body above.
 	promptEstimate := estimatePromptTokens(body)
-	requestBound := s.cfg.NonStreamRequestTimeout()
+	requestBound := p.NonStreamRequestTimeout()
 	if chat.Stream {
-		requestBound = s.effectiveStreamCeilingForAccount(subject.AccountID, model, maxTokens, promptEstimate, structuredStreaming)
+		requestBound = s.effectiveStreamCeilingForAccountWithPolicy(subject.AccountID, model, maxTokens, promptEstimate, structuredStreaming, p)
 		deadlines.armCeiling(requestBound)
 	} else {
 		deadlines.armPhaseFromStart(deadlinePhaseNonStreamWall, requestBound)
@@ -717,7 +726,7 @@ func (s *Server) dispatchSingleModelChat(
 	// the money invariant: on any miss the retry adopts attempt 1's id and
 	// falls through to the durable duplicate_request_id 409 below.
 	var dedupeFingerprint string
-	if dedupeWindow := s.idlessDedupeWindow(); dedupeWindow > 0 &&
+	if dedupeWindow := s.idlessDedupeWindowWithPolicy(p); dedupeWindow > 0 &&
 		authn.WalletSession == nil &&
 		requestIDClass(r) == retry503RequestIDClassGatewayGenerated &&
 		strings.TrimSpace(r.Header.Get("Idempotency-Key")) == "" {
@@ -865,15 +874,15 @@ func (s *Server) dispatchSingleModelChat(
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "token_limit_overflow", "Requested token reservation overflows")
 		return
 	}
-	concurrencyLimit := s.concurrencyLimitForModel(subject.AccountID, model)
+	concurrencyLimit := s.concurrencyLimitForModelWithPolicy(subject.AccountID, model, p)
 	concurrencyErrCode := "account_concurrency_exceeded"
 	concurrencyErrMsg := "Account concurrency limit exceeded"
 	if authn.Demo {
-		concurrencyLimit = s.cfg.Quotas.DemoConcurrency
+		concurrencyLimit = p.Quotas.DemoConcurrency
 		concurrencyErrCode = "demo_concurrency_exceeded"
 		concurrencyErrMsg = "Demo concurrency limit exceeded"
 	}
-	releaseModelSlot, slotErr := s.acquireModelSlotFor(upCtx, model, subject.AccountID, concurrencyLimit, subject.PrepaidAccount && dailyQuota == 0, authn.WalletSession != nil)
+	releaseModelSlot, slotErr := s.acquireModelSlotForWithPolicy(upCtx, model, subject.AccountID, concurrencyLimit, subject.PrepaidAccount && dailyQuota == 0, authn.WalletSession != nil, p)
 	if slotErr != nil {
 		// Nothing ran. A swarm row here would block the row of a retry, or of
 		// an in-flight original, with the same request ID. A hosted seat has
@@ -883,7 +892,7 @@ func (s *Server) dispatchSingleModelChat(
 			return
 		}
 		if errors.Is(slotErr, errAccountConcurrency) {
-			if !authn.Demo && authn.WalletSession == nil && !isInstantSignupAccount(subject.AccountID) && s.isFreeAccountBoundedForModel(subject.AccountID, model) {
+			if !authn.Demo && authn.WalletSession == nil && !isInstantSignupAccount(subject.AccountID) && s.isFreeAccountBoundedForModelWithPolicy(subject.AccountID, model, p) {
 				s.maybeProbeAccountFundingAsync(subject.AccountID)
 			}
 			setConcurrencyRateLimitHeaders(w, concurrencyLimit, 0, concurrencyRetryAfterSeconds, s.now())
@@ -892,10 +901,10 @@ func (s *Server) dispatchSingleModelChat(
 			return
 		}
 		if r.Context().Err() == nil {
-			if modelCfg, eligible := s.isRoutedSpilloverEligible(r, authn, subject, requestedPrivacy, poolID, engineClass, chat, promptEstimate, body); eligible {
-				if s.tryRoutedSpilloverChat(w, r, modelCfg, subject, body, chat, demand, true, func() {
+			if modelCfg, eligible := s.isRoutedSpilloverEligibleWithPolicy(r, authn, subject, requestedPrivacy, poolID, engineClass, chat, promptEstimate, body, p); eligible {
+				if s.tryRoutedSpilloverChatWithPolicy(w, r, modelCfg, subject, body, chat, demand, true, func() {
 					clearSpilloverHeaders(w.Header())
-				}) {
+				}, p) {
 					return
 				}
 			}
@@ -907,7 +916,7 @@ func (s *Server) dispatchSingleModelChat(
 	defer releaseModelSlot()
 	subject.ReservationCreatedAt = s.now().UTC()
 	window := subject.ReservationCreatedAt.Format("2006-01-02")
-	reservationMaxAge := time.Duration(s.cfg.Quotas.ReservationMaxAgeHours) * time.Hour
+	reservationMaxAge := time.Duration(p.Quotas.ReservationMaxAgeHours) * time.Hour
 	var decision storage.QuotaDecision
 	var sessionDecision storage.WalletSessionAdmissionDecision
 	var err error
@@ -1025,7 +1034,7 @@ func (s *Server) dispatchSingleModelChat(
 	})
 	if errors.Is(concurrencyErr, storage.ErrQuotaExceeded) {
 		s.refundWalletAwareReservation(subject, requestID(r))
-		if !authn.Demo && authn.WalletSession == nil && !isInstantSignupAccount(subject.AccountID) && s.isFreeAccountBoundedForModel(subject.AccountID, model) {
+		if !authn.Demo && authn.WalletSession == nil && !isInstantSignupAccount(subject.AccountID) && s.isFreeAccountBoundedForModelWithPolicy(subject.AccountID, model, p) {
 			s.maybeProbeAccountFundingAsync(subject.AccountID)
 		}
 		slog.Warn("chat completion concurrency limited",
@@ -1072,7 +1081,7 @@ func (s *Server) dispatchSingleModelChat(
 		if adapter := anthropicMessagesAdapterFromContext(r.Context()); adapter != nil && adapter.promptCacheKey != "" {
 			cacheKey = adapter.promptCacheKey
 		}
-		internalConversation, convIsAutoPrefix, invalidConvTag = s.chatConversationKey(upCtx, r, subject, authn.Demo, chat.Messages, chat.Tools, cacheKey, promptCacheKeyString(chat.User))
+		internalConversation, convIsAutoPrefix, invalidConvTag = s.chatConversationKeyWithPolicy(upCtx, r, subject, authn.Demo, chat.Messages, chat.Tools, cacheKey, promptCacheKeyString(chat.User), p)
 	}
 	if invalidConvTag {
 		s.refundWalletAwareReservation(subject, requestID(r))
@@ -1143,7 +1152,7 @@ func (s *Server) dispatchSingleModelChat(
 			// budget as authenticated dispatch metadata instead, so an omitted
 			// max_tokens cannot make the provider compute beyond the quota hold.
 			upReq.Header.Set(effectiveMaxOutputTokensHeader, strconv.FormatInt(maxTokens, 10))
-			if s.isWholesaleAccount(subject.AccountID) {
+			if s.isWholesaleAccountWithPolicy(subject.AccountID, p) {
 				upReq.Header.Set(wholesaleInternalHeader, "1")
 			}
 			// SPEC-042-R002 emit: the pool authority header is set ONLY for an
@@ -1205,7 +1214,7 @@ func (s *Server) dispatchSingleModelChat(
 		}
 	}
 	timing.markCoordinatorStart(s.now())
-	resp, retryExhausted, priorProviderDispatch, err := s.doCoordinatorChatWithRetry(upCtx, r, subject.AccountID, buildUpReq)
+	resp, retryExhausted, priorProviderDispatch, err := s.doCoordinatorChatWithRetryWithPolicy(upCtx, r, subject.AccountID, buildUpReq, p)
 	demand.markCoordinatorResponse(resp)
 	if authn.WalletSession != nil && err == nil && resp != nil {
 		if markErr := s.store.MarkWalletSessionDispatched(context.Background(), authn.WalletSession.Session.SessionID, requestID(r), s.now().UTC()); markErr != nil {
@@ -1266,12 +1275,12 @@ func (s *Server) dispatchSingleModelChat(
 	if (resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusTooManyRequests) &&
 		!priorProviderDispatch &&
 		strings.TrimSpace(resp.Header.Get(settlementNoPriorDispatchHeader)) == "1" {
-		if modelCfg, eligible := s.isRoutedSpilloverEligible(r, authn, subject, requestedPrivacy, poolID, engineClass, chat, promptEstimate, body); eligible {
+		if modelCfg, eligible := s.isRoutedSpilloverEligibleWithPolicy(r, authn, subject, requestedPrivacy, poolID, engineClass, chat, promptEstimate, body, p); eligible {
 			peekBody, peekErr := readLimitedBody(resp.Body, maxUpstreamResponseBodyBytes)
 			if peekErr == nil {
 				code := openAIErrorCode(peekBody)
 				if code == "no_provider_available" || code == "rate_limited" {
-					if s.tryRoutedSpilloverChat(w, r, modelCfg, subject, body, chat, demand, false, func() {
+					if s.tryRoutedSpilloverChatWithPolicy(w, r, modelCfg, subject, body, chat, demand, false, func() {
 						_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 						_ = resp.Body.Close()
 						refundErr := s.refundWalletAwareReservation(subject, requestID(r))
@@ -1285,7 +1294,7 @@ func (s *Server) dispatchSingleModelChat(
 						releaseModelSlot()
 						_ = s.store.ReleaseConcurrency(context.Background(), subject.AccountID, requestID(r), s.now())
 						clearSpilloverHeaders(w.Header())
-					}) {
+					}, p) {
 						return
 					}
 				}
@@ -1314,16 +1323,24 @@ func (s *Server) dispatchSingleModelChat(
 		// 17.7 fallback usage_events insert in settleAfterCommit
 		// uses the SAME window_date as the original reservation
 		// (avoids drift for streams that cross UTC midnight).
-		s.forwardStreamingChat(w, r, resp, subject, promptEstimate, maxUsageTokens, maxTokens, model, poolID, retryExhausted, priorProviderDispatch, deadlines, structuredStreaming, window, timing)
+		s.forwardStreamingChatWithPolicy(w, r, resp, subject, promptEstimate, maxUsageTokens, maxTokens, model, poolID, retryExhausted, priorProviderDispatch, deadlines, structuredStreaming, window, timing, p)
 		return
 	}
-	s.forwardNonStreamingChat(w, r, resp, subject, promptEstimate, maxUsageTokens, maxTokens, model, poolID, retryExhausted, priorProviderDispatch, window)
+	s.forwardNonStreamingChatWithPolicy(w, r, resp, subject, promptEstimate, maxUsageTokens, maxTokens, model, poolID, retryExhausted, priorProviderDispatch, window, p)
 }
 
 func (s *Server) doCoordinatorChatWithRetry(upCtx context.Context, r *http.Request, accountID string, buildUpReq func() (*http.Request, error)) (*http.Response, bool, bool, error) {
+	return s.doCoordinatorChatWithRetryWithPolicy(upCtx, r, accountID, buildUpReq, s.policy())
+}
+
+func (s *Server) doCoordinatorChatWithRetryWithPolicy(upCtx context.Context, r *http.Request, accountID string, buildUpReq func() (*http.Request, error), p *RuntimePolicy) (*http.Response, bool, bool, error) {
+	if p == nil {
+		p = s.policy()
+	}
+	retryCfg := p.Retry503
 	maxAttempts := 1
-	if s.cfg.Retry503.Enabled {
-		maxAttempts = s.cfg.Retry503.MaxAttempts
+	if retryCfg.Enabled {
+		maxAttempts = retryCfg.MaxAttempts
 	}
 	if maxAttempts < 1 {
 		maxAttempts = 1
@@ -1360,7 +1377,7 @@ func (s *Server) doCoordinatorChatWithRetry(upCtx context.Context, r *http.Reque
 		if err != nil {
 			return nil, false, priorProviderDispatch, err
 		}
-		if !s.cfg.Retry503.Enabled || maxAttempts == 1 {
+		if !retryCfg.Enabled || maxAttempts == 1 {
 			return resp, false, priorProviderDispatch, nil
 		}
 		if resp.StatusCode != http.StatusServiceUnavailable && resp.StatusCode != http.StatusBadGateway && resp.StatusCode != http.StatusTooManyRequests {
@@ -1388,7 +1405,7 @@ func (s *Server) doCoordinatorChatWithRetry(upCtx context.Context, r *http.Reque
 			resp.Body = io.NopCloser(bytes.NewReader(body))
 		}
 		resp.ContentLength = int64(len(body))
-		if readErr != nil || !isCoordinatorChatRetryEligible(resp.StatusCode, body, resp.Header, s.cfg.Retry503) {
+		if readErr != nil || !isCoordinatorChatRetryEligible(resp.StatusCode, body, resp.Header, retryCfg) {
 			return resp, false, priorProviderDispatch, nil
 		}
 		if attempt == maxAttempts {
@@ -1419,14 +1436,14 @@ func (s *Server) doCoordinatorChatWithRetry(upCtx context.Context, r *http.Reque
 		if err := upCtx.Err(); err != nil {
 			return resp, false, priorProviderDispatch, nil
 		}
-		backoff := coord503RetryBackoff(attempt, s.cfg.Retry503)
+		backoff := coord503RetryBackoff(attempt, retryCfg)
 		select {
 		case <-time.After(backoff):
 			totalBackoffMS += backoff.Milliseconds()
 			if err := upCtx.Err(); err != nil {
 				return resp, false, priorProviderDispatch, nil
 			}
-			retryRate := s.chatStartLimits.allow(accountID, s.chatStartRateForAccount(accountID), s.now())
+			retryRate := s.chatStartLimits.allow(accountID, s.chatStartRateForAccountWithPolicy(accountID, p), s.now())
 			if !retryRate.Admitted {
 				slog.Warn("gateway coord retry request rate limited",
 					"request_id", requestID(r),
@@ -1513,6 +1530,13 @@ func (b *coord503PrefixErrBody) Read(p []byte) (int, error) {
 func (b *coord503PrefixErrBody) Close() error { return nil }
 
 func (s *Server) forwardNonStreamingChat(w http.ResponseWriter, r *http.Request, resp *http.Response, subject usageSubject, promptEstimate, maxUsageTokens, maxTokens int64, model, poolID string, retryExhausted, priorProviderDispatch bool, window string) {
+	s.forwardNonStreamingChatWithPolicy(w, r, resp, subject, promptEstimate, maxUsageTokens, maxTokens, model, poolID, retryExhausted, priorProviderDispatch, window, s.policy())
+}
+
+func (s *Server) forwardNonStreamingChatWithPolicy(w http.ResponseWriter, r *http.Request, resp *http.Response, subject usageSubject, promptEstimate, maxUsageTokens, maxTokens int64, model, poolID string, retryExhausted, priorProviderDispatch bool, window string, p *RuntimePolicy) {
+	if p == nil {
+		p = s.policy()
+	}
 	body, err := readLimitedBody(resp.Body, maxUpstreamResponseBodyBytes)
 	if err != nil {
 		// A coordinator that declared finality trailers records a 200 after
@@ -1540,7 +1564,7 @@ func (s *Server) forwardNonStreamingChat(w http.ResponseWriter, r *http.Request,
 				demand.markNoProvider(resp.StatusCode, openAIErrorCode(body))
 			}
 		}
-		s.passThroughNoProviderCoordinatorError(w, r, resp, subject, body, promptEstimate, maxUsageTokens, retryExhausted, window)
+		s.passThroughNoProviderCoordinatorErrorWithPolicy(w, r, resp, subject, body, promptEstimate, maxUsageTokens, retryExhausted, window, p)
 	}
 	if resp.StatusCode == http.StatusServiceUnavailable {
 		if isNullUsageProviderError(body) {
@@ -1708,6 +1732,13 @@ func (s *Server) forwardNonStreamingChat(w http.ResponseWriter, r *http.Request,
 }
 
 func (s *Server) forwardStreamingChat(w http.ResponseWriter, r *http.Request, resp *http.Response, subject usageSubject, promptEstimate, maxUsageTokens, maxTokens int64, model, poolID string, retryExhausted, priorProviderDispatch bool, deadlines *requestDeadlines, structuredStreaming bool, reservationWindow string, timing *gatewayPhaseTiming) {
+	s.forwardStreamingChatWithPolicy(w, r, resp, subject, promptEstimate, maxUsageTokens, maxTokens, model, poolID, retryExhausted, priorProviderDispatch, deadlines, structuredStreaming, reservationWindow, timing, s.policy())
+}
+
+func (s *Server) forwardStreamingChatWithPolicy(w http.ResponseWriter, r *http.Request, resp *http.Response, subject usageSubject, promptEstimate, maxUsageTokens, maxTokens int64, model, poolID string, retryExhausted, priorProviderDispatch bool, deadlines *requestDeadlines, structuredStreaming bool, reservationWindow string, timing *gatewayPhaseTiming, p *RuntimePolicy) {
+	if p == nil {
+		p = s.policy()
+	}
 	upstreamCtx := deadlines.Context()
 	cancelUpstream := deadlines.Cancel
 	passNoProvider := func(body []byte) {
@@ -1718,7 +1749,7 @@ func (s *Server) forwardStreamingChat(w http.ResponseWriter, r *http.Request, re
 				demand.markNoProvider(resp.StatusCode, openAIErrorCode(body))
 			}
 		}
-		s.passThroughNoProviderCoordinatorError(w, r, resp, subject, body, promptEstimate, maxUsageTokens, retryExhausted, reservationWindow)
+		s.passThroughNoProviderCoordinatorErrorWithPolicy(w, r, resp, subject, body, promptEstimate, maxUsageTokens, retryExhausted, reservationWindow, p)
 	}
 	if resp.StatusCode == http.StatusServiceUnavailable {
 		body, _ := readLimitedBody(resp.Body, maxUpstreamResponseBodyBytes)
@@ -1797,7 +1828,7 @@ func (s *Server) forwardStreamingChat(w http.ResponseWriter, r *http.Request, re
 	maybeSetPrivacySuccessHeaders(w, r)
 	w.WriteHeader(http.StatusOK)
 	flusher, _ := w.(http.Flusher)
-	wholesale := s.isWholesaleAccount(subject.AccountID)
+	wholesale := s.isWholesaleAccountWithPolicy(subject.AccountID, p)
 	// SPEC-006-R026: every streaming buyer gets `: keepalive` comments, so a
 	// long prefill does not trip an intermediary's idle timeout. Wholesale
 	// accounts also get one immediately (their partner contract).
@@ -1811,7 +1842,7 @@ func (s *Server) forwardStreamingChat(w http.ResponseWriter, r *http.Request, re
 	// admission budget is done; from here the first content-bearing delta is
 	// on its own clock, disarmed below the moment one arrives.
 	// SPEC-006-R026: the prefill budget grows with the prompt.
-	deadlines.armPhase(deadlinePhaseFirstToken, s.cfg.FirstTokenTimeoutForPrompt(promptEstimate))
+	deadlines.armPhase(deadlinePhaseFirstToken, p.FirstTokenTimeoutForPrompt(promptEstimate))
 	reader := bufio.NewReaderSize(resp.Body, maxStreamingLineBytes)
 	var cancelOnce sync.Once
 	cancelCoordinator := func() {
@@ -1848,7 +1879,7 @@ func (s *Server) forwardStreamingChat(w http.ResponseWriter, r *http.Request, re
 	if contextTokens > 0 {
 		contextTokens = max(contextTokens, promptEstimate)
 	}
-	idleTimeout := adaptiveDecodeIdleTimeout(model, s.cfg, contextTokens)
+	idleTimeout := adaptiveDecodeIdleTimeout(model, config.Config{Timeouts: p.Timeouts}, contextTokens)
 	var progressDeadline time.Time
 	var emitted int64
 	var serializedEmitted int64
@@ -2873,6 +2904,13 @@ func readStreamingLineWithIdleTimeout(ctx context.Context, reader *bufio.Reader,
 }
 
 func (s *Server) passThroughNoProviderCoordinatorError(w http.ResponseWriter, r *http.Request, resp *http.Response, subject usageSubject, body []byte, promptEstimate, maxUsageTokens int64, retryExhausted bool, window string) {
+	s.passThroughNoProviderCoordinatorErrorWithPolicy(w, r, resp, subject, body, promptEstimate, maxUsageTokens, retryExhausted, window, s.policy())
+}
+
+func (s *Server) passThroughNoProviderCoordinatorErrorWithPolicy(w http.ResponseWriter, r *http.Request, resp *http.Response, subject usageSubject, body []byte, promptEstimate, maxUsageTokens int64, retryExhausted bool, window string, p *RuntimePolicy) {
+	if p == nil {
+		p = s.policy()
+	}
 	if coordinatorPoolStateStaleError(resp.StatusCode, body) &&
 		(strings.TrimSpace(resp.Header.Get(gatewayPriorProviderDispatchHeader)) != "" || strings.TrimSpace(resp.Header.Get(settlementNoPriorDispatchHeader)) == "") {
 		if !s.settleBeforeResponseWithCoordinatorFinality(w, r, subject, promptEstimate, 0, maxUsageTokens, "gateway_estimated", "upstream_error", resp.Header) {
@@ -2902,7 +2940,7 @@ func (s *Server) passThroughNoProviderCoordinatorError(w http.ResponseWriter, r 
 		writeError(w, http.StatusInternalServerError, "server_error", "settlement_failed", "Could not settle usage")
 		return
 	}
-	if s.isWholesaleAccount(subject.AccountID) && isCoordNoProviderAvailable503(resp.StatusCode, body) {
+	if s.isWholesaleAccountWithPolicy(subject.AccountID, p) && isCoordNoProviderAvailable503(resp.StatusCode, body) {
 		writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "no_provider_available", "No provider available")
 		return
 	}
@@ -2917,7 +2955,7 @@ func (s *Server) passThroughNoProviderCoordinatorError(w http.ResponseWriter, r 
 	clientStatus, clientBody := sanitizeUpstreamErrorResponse(resp.StatusCode, body, true, false)
 	if clientStatus == http.StatusNotFound && openAIErrorCode(clientBody) == "model_not_found" &&
 		subject.DemoIdentity == "" && subject.WalletSessionID == "" &&
-		!s.isWholesaleAccount(subject.AccountID) &&
+		!s.isWholesaleAccountWithPolicy(subject.AccountID, p) &&
 		strings.TrimSpace(r.Header.Get(poolSelectHeader)) == "" &&
 		strings.TrimSpace(r.Header.Get("X-MacProvider-Pool")) == "" &&
 		strings.TrimSpace(r.Header.Get("X-Malibu-Pool")) == "" {
@@ -4458,13 +4496,21 @@ func normalizeAutoPrefixTools(tools json.RawMessage) json.RawMessage {
 // partitions the auto-prefix tag as well. Every key is also scoped to the
 // sending credential (subject.CacheScope) by deriveConversationKey.
 func (s *Server) chatConversationKey(ctx context.Context, r *http.Request, subject usageSubject, demo bool, messages []json.RawMessage, tools json.RawMessage, promptCacheKey, endUser string) (key string, isAutoPrefix bool, invalidTag bool) {
-	if s.cfg.Routing.StickyEnabled && !demo {
+	return s.chatConversationKeyWithPolicy(ctx, r, subject, demo, messages, tools, promptCacheKey, endUser, s.policy())
+}
+
+func (s *Server) chatConversationKeyWithPolicy(ctx context.Context, r *http.Request, subject usageSubject, demo bool, messages []json.RawMessage, tools json.RawMessage, promptCacheKey, endUser string, p *RuntimePolicy) (key string, isAutoPrefix bool, invalidTag bool) {
+	if p == nil {
+		p = s.policy()
+	}
+	rt := p.Routing
+	if rt.StickyEnabled && !demo {
 		if raw := r.Header.Get("X-MacProvider-Conversation"); raw != "" {
 			tag := strings.TrimSpace(raw)
 			if !validConversationTag(tag) {
 				return "", false, true
 			}
-			if metadata, ok := s.coordinatorRoutingMetadata(ctx); ok && metadata.Sticky.Enabled && metadata.Sticky.TTLSeconds == s.cfg.Routing.StickyTTLS {
+			if metadata, ok := s.coordinatorRoutingMetadata(ctx); ok && metadata.Sticky.Enabled && metadata.Sticky.TTLSeconds == rt.StickyTTLS {
 				return s.deriveConversationKey(subject.AccountID, subject.CacheScope, tag), false, false
 			}
 		}

@@ -203,7 +203,14 @@ func (s *Server) secureCookies() bool {
 }
 
 func (s *Server) effectiveAccountDailyQuota(ctx context.Context) int64 {
-	limit := s.cfg.Quotas.AccountDailyTokens
+	return s.effectiveAccountDailyQuotaWithPolicy(ctx, s.policy())
+}
+
+func (s *Server) effectiveAccountDailyQuotaWithPolicy(ctx context.Context, p *RuntimePolicy) int64 {
+	if p == nil {
+		p = s.policy()
+	}
+	limit := p.Quotas.AccountDailyTokens
 	tier, err := s.store.GetCapacityTier(ctx)
 	if err == nil && tier.Tier >= 2 {
 		limit = limit / 2
@@ -217,16 +224,14 @@ func (s *Server) effectiveAccountDailyQuota(ctx context.Context) int64 {
 const wholesaleAccountDailyQuota int64 = 1 << 62
 
 func (s *Server) isWholesaleAccount(accountID string) bool {
-	accountID = strings.TrimSpace(accountID)
-	if accountID == "" {
-		return false
+	return s.isWholesaleAccountWithPolicy(accountID, s.policy())
+}
+
+func (s *Server) isWholesaleAccountWithPolicy(accountID string, p *RuntimePolicy) bool {
+	if p == nil {
+		p = s.policy()
 	}
-	for _, id := range s.cfg.Auth.WholesaleAccountIDs {
-		if strings.TrimSpace(id) == accountID {
-			return true
-		}
-	}
-	return false
+	return p.IsWholesaleAccount(accountID)
 }
 
 // isPrepaidOnlyQuota reports whether accountID (or knownQuotaClass) is a
@@ -260,7 +265,14 @@ func (s *Server) isPrepaidOnlyQuota(ctx context.Context, accountID, knownQuotaCl
 }
 
 func (s *Server) resolveQuotaAndBillingClass(ctx context.Context, accountID, knownQuotaClass string) (int64, string, error) {
-	if s.isWholesaleAccount(accountID) {
+	return s.resolveQuotaAndBillingClassWithPolicy(ctx, accountID, knownQuotaClass, s.policy())
+}
+
+func (s *Server) resolveQuotaAndBillingClassWithPolicy(ctx context.Context, accountID, knownQuotaClass string, p *RuntimePolicy) (int64, string, error) {
+	if p == nil {
+		p = s.policy()
+	}
+	if s.isWholesaleAccountWithPolicy(accountID, p) {
 		return wholesaleAccountDailyQuota, "wholesale_postpaid", nil
 	}
 	prepaid, err := s.isPrepaidOnlyQuota(ctx, accountID, knownQuotaClass)
@@ -271,7 +283,7 @@ func (s *Server) resolveQuotaAndBillingClass(ctx context.Context, accountID, kno
 	if prepaid {
 		return 0, "prepaid", nil
 	}
-	return s.effectiveAccountDailyQuota(ctx), "donation", nil
+	return s.effectiveAccountDailyQuotaWithPolicy(ctx, p), "donation", nil
 }
 
 func (s *Server) dailyQuotaForAccount(ctx context.Context, accountID string) int64 {
@@ -523,10 +535,14 @@ func (s *Server) isPrepaidOnlyAccountBestEffort(accountID string) bool {
 // lookup. Wholesale and prepaid-only accounts (both keyless prepaid_* and
 // wallet-only quota_class="prepaid") are never free-tier bounded.
 func (s *Server) isFreeAccountBounded(accountID string) bool {
+	return s.isFreeAccountBoundedWithPolicy(accountID, s.policy())
+}
+
+func (s *Server) isFreeAccountBoundedWithPolicy(accountID string, p *RuntimePolicy) bool {
 	if accountID == "" || strings.HasPrefix(accountID, "demo:") {
 		return true
 	}
-	if s.isWholesaleAccount(accountID) || s.isPrepaidOnlyAccountBestEffort(accountID) {
+	if s.isWholesaleAccountWithPolicy(accountID, p) || s.isPrepaidOnlyAccountBestEffort(accountID) {
 		return false
 	}
 	return !s.hasSpendableFunding(accountID)
@@ -536,7 +552,14 @@ func (s *Server) isFreeAccountBounded(accountID string) bool {
 // free-tier bounds on model, exempting accounts listed in
 // limits.model_shared_concurrency[model].exempt_account_ids.
 func (s *Server) isFreeAccountBoundedForModel(accountID, model string) bool {
-	if s.isModelSharedExempt(model, accountID) {
+	return s.isFreeAccountBoundedForModelWithPolicy(accountID, model, s.policy())
+}
+
+func (s *Server) isFreeAccountBoundedForModelWithPolicy(accountID, model string, p *RuntimePolicy) bool {
+	if p == nil {
+		p = s.policy()
+	}
+	if s.isModelSharedExemptWithPolicy(model, accountID, p) {
 		return false
 	}
 	// An Unlimited subscriber's fee leaves a $0 balance; on the covered model
@@ -544,7 +567,7 @@ func (s *Server) isFreeAccountBoundedForModel(accountID, model string) bool {
 	if s.unlimitedEntitledFor(accountID, model) {
 		return false
 	}
-	return s.isFreeAccountBounded(accountID)
+	return s.isFreeAccountBoundedWithPolicy(accountID, p)
 }
 
 // cacheInstantFunding requires fundingCacheMu[shard]; non-backfill writers use noteAccountFundingLocked (bumping fundingGen).
@@ -626,10 +649,18 @@ func (s *Server) noteInstantFunding(accountID string, positive bool) {
 
 // chatStartRateForAccount is the per-account request-rate limit.
 func (s *Server) chatStartRateForAccount(accountID string) int {
-	if s.isInstantSignupBounded(accountID) {
-		return min(s.cfg.Quotas.InstantSignupRequestRatePerSecond, s.cfg.Quotas.AccountRequestRatePerSecond)
+	return s.chatStartRateForAccountWithPolicy(accountID, s.policy())
+}
+
+func (s *Server) chatStartRateForAccountWithPolicy(accountID string, p *RuntimePolicy) int {
+	if p == nil {
+		p = s.policy()
 	}
-	return s.cfg.Quotas.AccountRequestRatePerSecond
+	q := p.Quotas
+	if s.isInstantSignupBounded(accountID) {
+		return min(q.InstantSignupRequestRatePerSecond, q.AccountRequestRatePerSecond)
+	}
+	return q.AccountRequestRatePerSecond
 }
 
 // concurrencyLimitForAccount returns the model-agnostic concurrency limit for
@@ -642,15 +673,23 @@ func (s *Server) concurrencyLimitForAccount(accountID string) int {
 }
 
 func (s *Server) concurrencyLimitForModel(accountID, model string) int {
-	if s.isWholesaleAccount(accountID) && s.cfg.Quotas.WholesaleAccountConcurrency > 0 {
-		return s.cfg.Quotas.WholesaleAccountConcurrency
+	return s.concurrencyLimitForModelWithPolicy(accountID, model, s.policy())
+}
+
+func (s *Server) concurrencyLimitForModelWithPolicy(accountID, model string, p *RuntimePolicy) int {
+	if p == nil {
+		p = s.policy()
 	}
-	limit := s.cfg.Quotas.AccountConcurrency
+	q := p.Quotas
+	if s.isWholesaleAccountWithPolicy(accountID, p) && q.WholesaleAccountConcurrency > 0 {
+		return q.WholesaleAccountConcurrency
+	}
+	limit := q.AccountConcurrency
 	if s.isInstantSignupBounded(accountID) && !s.unlimitedEntitledFor(accountID, model) {
-		limit = min(limit, s.cfg.Quotas.InstantSignupConcurrency)
+		limit = min(limit, q.InstantSignupConcurrency)
 	}
-	if s.cfg.Quotas.FreeAccountConcurrency > 0 && s.isFreeAccountBoundedForModel(accountID, model) {
-		limit = min(limit, s.cfg.Quotas.FreeAccountConcurrency)
+	if q.FreeAccountConcurrency > 0 && s.isFreeAccountBoundedForModelWithPolicy(accountID, model, p) {
+		limit = min(limit, q.FreeAccountConcurrency)
 	}
 	return limit
 }

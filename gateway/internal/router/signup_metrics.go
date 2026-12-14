@@ -116,7 +116,7 @@ func (s *Server) handleSignupMetrics(w http.ResponseWriter, r *http.Request) {
 		}
 		return out
 	}
-	q := s.cfg.Quotas
+	q := s.policy().Quotas
 	perKey := map[string]int{
 		storage.SignupSurfaceShared:             q.SignupAccountsPerIPPerDay,
 		storage.SignupSurfaceGitHub:             q.GitHubSignupAccountsPerIPPerDay,

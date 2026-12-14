@@ -290,7 +290,7 @@ func capacityClosedRefusal() *signupRefusal {
 // admitSignup is checkSignup on the shared per-IP bucket (keyless prepaid
 // accounts), writing the refusal.
 func (s *Server) admitSignup(w http.ResponseWriter, ctx context.Context, ip string, now time.Time) error {
-	caps := []storage.IssuanceCap{{Surface: storage.SignupSurfaceShared, Key: signupIPKey(ip), Limit: s.cfg.Quotas.SignupAccountsPerIPPerDay}}
+	caps := []storage.IssuanceCap{{Surface: storage.SignupSurfaceShared, Key: signupIPKey(ip), Limit: s.policy().Quotas.SignupAccountsPerIPPerDay}}
 	if ref := s.checkSignup(ctx, signupRailPrepaid, caps, now); ref != nil {
 		ref.write(w)
 		return ref.err
@@ -314,7 +314,7 @@ type cappedSignupStore interface {
 // redirect back to the console.
 func (s *Server) createSignupAccount(ctx context.Context, r *http.Request, identity auth.OAuthIdentity) (storage.Account, *signupRefusal) {
 	ip, now := s.clientIP(r), s.now()
-	q := s.cfg.Quotas
+	q := s.policy().Quotas
 	caps := []storage.IssuanceCap{
 		{Surface: storage.SignupSurfaceGitHubGlobal, Key: "all", Limit: q.GitHubSignupGlobalPerDay},
 		{Surface: storage.SignupSurfaceGitHub, Key: signupIPKey(ip), Limit: q.GitHubSignupAccountsPerIPPerDay},
@@ -389,7 +389,7 @@ func (s *Server) handleDemoSession(w http.ResponseWriter, r *http.Request) {
 	ip := s.clientIP(r)
 	now := s.now()
 	if err := s.store.ReservePublicIssuance(r.Context(), storage.PublicIssuanceReservation{
-		Surface: "demo_session", ClientIP: ip, WindowStart: now.Add(-time.Hour), Limit: s.cfg.Quotas.DemoSessionsPerIPPerHour, CreatedAt: now,
+		Surface: "demo_session", ClientIP: ip, WindowStart: now.Add(-time.Hour), Limit: s.policy().Quotas.DemoSessionsPerIPPerHour, CreatedAt: now,
 	}); err != nil {
 		if errors.Is(err, storage.ErrRateLimit) {
 			writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "demo_session_rate_limited", "Demo session limit exceeded")

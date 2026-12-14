@@ -501,9 +501,10 @@ func (s *Server) executeSwarmSeat(
 		"messages": messages,
 		"stream":   false,
 	}
+	p := s.policy()
 	effectiveMaxTokens := agent.MaxTokens
 	if effectiveMaxTokens == 0 && (remainingBudget <= 0 || usd.max > 0) {
-		effectiveMaxTokens = int(minInt64(defaultSwarmSeatMaxTokens, s.cfg.Limits.MaxTokensPerRequest))
+		effectiveMaxTokens = int(minInt64(defaultSwarmSeatMaxTokens, p.Limits.MaxTokensPerRequest))
 	}
 	if remainingBudget > 0 {
 		budgetCap := int(minInt64(remainingBudget, math.MaxInt32))
@@ -534,7 +535,7 @@ func (s *Server) executeSwarmSeat(
 			res.LatencyMS = s.now().Sub(start).Milliseconds()
 			return res, false
 		}
-		maxOutput := minInt64(int64(effectiveMaxTokens), s.cfg.Limits.MaxOutputTokensForModel(agent.ModelName))
+		maxOutput := minInt64(int64(effectiveMaxTokens), p.Limits.MaxOutputTokensForModel(agent.ModelName))
 		if price.upperBoundUSDMicro(promptCapTokens(rawBody), maxOutput) > usd.max-usd.consumed.Load() {
 			return res, true
 		}

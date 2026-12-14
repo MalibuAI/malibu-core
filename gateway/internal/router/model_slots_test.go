@@ -149,10 +149,10 @@ func (sh *slotHarness) finishOK(responses ...<-chan *httptest.ResponseRecorder) 
 // waitFree waits until every place is released.
 func (sh *slotHarness) waitFree() {
 	sh.t.Helper()
-	places := sh.s.modelSlots[config.NormalizeModelKey(slotModel)].places
-	for deadline := time.Now().Add(20 * time.Second); len(places) != 0; time.Sleep(time.Millisecond) {
+	slots := sh.s.modelSlots[config.NormalizeModelKey(slotModel)]
+	for deadline := time.Now().Add(20 * time.Second); slots.activeCount() != 0; time.Sleep(time.Millisecond) {
 		if time.Now().After(deadline) {
-			sh.t.Fatalf("%d places leaked", len(places))
+			sh.t.Fatalf("%d places leaked", slots.activeCount())
 		}
 	}
 }

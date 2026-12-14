@@ -395,7 +395,7 @@ func (s *Server) handleStakeProxy(w http.ResponseWriter, r *http.Request) {
 		}
 		body = raw
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), s.cfg.CoordinatorTimeout())
+	ctx, cancel := context.WithTimeout(r.Context(), s.policy().CoordinatorTimeout())
 	defer cancel()
 	upReq, err := newInternalUpstreamRequest(ctx, method, s.stakeUpstreamTarget(route), stakeUpstreamPrefix, body)
 	if err != nil {

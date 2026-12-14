@@ -1195,7 +1195,7 @@ func (s *Server) handleMediaCharges(w http.ResponseWriter, r *http.Request) {
 		}
 		params = append(params, "before_charge_id="+strconv.FormatInt(n, 10))
 	}
-	call := s.doCoordinatorBillingJSON(r.Context(), http.MethodGet, mediaBillingChargesPath+"?"+strings.Join(params, "&"), nil, s.cfg.CoordinatorTimeout(), mediaChargesMaxBody+1)
+	call := s.doCoordinatorBillingJSON(r.Context(), http.MethodGet, mediaBillingChargesPath+"?"+strings.Join(params, "&"), nil, s.policy().CoordinatorTimeout(), mediaChargesMaxBody+1)
 	var list struct {
 		Data               []buyerMediaCharge `json:"data"`
 		HasMore            bool               `json:"has_more"`

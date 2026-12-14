@@ -42,7 +42,7 @@ func (s *Server) callStripeInternal(ctx context.Context, method, route, accountI
 	if base == "" || token == "" {
 		return 0, nil, errors.New("coordinator unconfigured")
 	}
-	cctx, cancel := context.WithTimeout(ctx, s.cfg.CoordinatorTimeout())
+	cctx, cancel := context.WithTimeout(ctx, s.policy().CoordinatorTimeout())
 	defer cancel()
 	target := base + prepaidUpstreamPrefix + route
 	upReq, err := newInternalUpstreamRequest(cctx, method, target, prepaidUpstreamPrefix, body)

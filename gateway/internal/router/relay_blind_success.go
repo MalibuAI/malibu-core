@@ -310,13 +310,14 @@ func (s *Server) dispatchRelayBlindChat(w http.ResponseWriter, r *http.Request, 
 		session = sessionAuth.Session.SessionID
 	}
 	w.Header().Set("X-MacProvider-Relay-Blind-Retry-Action", "new_reservation_and_envelope")
-	accountLimit := s.concurrencyLimitForModel(account, env.Model)
+	p := s.policy()
+	accountLimit := s.concurrencyLimitForModelWithPolicy(account, env.Model, p)
 	if strings.HasPrefix(account, "demo:") {
-		accountLimit = s.cfg.Quotas.DemoConcurrency
+		accountLimit = p.Quotas.DemoConcurrency
 	}
 	prepaidOnly := sessionAuth == nil && !strings.HasPrefix(account, "demo:") && s.isPrepaidOnlyAccountBestEffort(account)
 	r = r.WithContext(withPrepaidProbeHint(r.Context()))
-	releaseModelSlot, slotErr := s.acquireModelSlotFor(r.Context(), env.Model, account, accountLimit, prepaidOnly, sessionAuth != nil)
+	releaseModelSlot, slotErr := s.acquireModelSlotForWithPolicy(r.Context(), env.Model, account, accountLimit, prepaidOnly, sessionAuth != nil, p)
 	if slotErr != nil {
 		if errors.Is(slotErr, errAccountConcurrency) {
 			setConcurrencyRateLimitHeaders(w, accountLimit, 0, concurrencyRetryAfterSeconds, s.now())
@@ -351,13 +352,13 @@ func (s *Server) dispatchRelayBlindChat(w http.ResponseWriter, r *http.Request, 
 	bindingDigest := sha256.Sum256([]byte(env.ProviderBinding))
 	execution := &relayBlindExecution{Metadata: storage.RelayBlindMetadata{RequestedPrivacyMode: "relay_blind_required", EffectivePrivacyOutcome: "relay_blind_unavailable", EnvelopeDigest: digestText, KeyRecordDigest: env.KeyRecordDigest, KID: env.KID, ProviderBindingDigest: base64.RawURLEncoding.EncodeToString(bindingDigest[:]), InputTokenUpperBound: env.InputTokenUpperBound, MaxOutputTokens: env.MaxOutputTokens}}
 	r = r.WithContext(context.WithValue(r.Context(), relayBlindContextKey{}, execution))
-	if !s.admitChatStart(w, r, account) {
+	if !s.admitChatStartWithPolicy(w, r, account, p) {
 		return
 	}
 	now := s.now().UTC()
 	window := now.Format("2006-01-02")
 	subject := usageSubject{AccountID: account, WalletSessionID: session, KeyID: keyID, ReservationCreatedAt: now}
-	daily, resolvedClass, qErr := s.resolveQuotaAndBillingClass(r.Context(), subject.AccountID, "")
+	daily, resolvedClass, qErr := s.resolveQuotaAndBillingClassWithPolicy(r.Context(), subject.AccountID, "", p)
 	if qErr != nil {
 		writeError(w, http.StatusServiceUnavailable, "server_error", "storage_unavailable", "Could not load account quota class")
 		return
@@ -366,10 +367,10 @@ func (s *Server) dispatchRelayBlindChat(w http.ResponseWriter, r *http.Request, 
 	var decision storage.QuotaDecision
 	var walletDecision storage.WalletSessionAdmissionDecision
 	if sessionAuth != nil {
-		walletDecision, err = s.admitWalletSessionInference(r, sessionAuth, raw, env.Model, env.ReservationTokenCap, daily, window, now, now.Add(time.Duration(s.cfg.Quotas.ReservationMaxAgeHours)*time.Hour))
+		walletDecision, err = s.admitWalletSessionInference(r, sessionAuth, raw, env.Model, env.ReservationTokenCap, daily, window, now, now.Add(time.Duration(p.Quotas.ReservationMaxAgeHours)*time.Hour))
 		decision = walletDecision.AccountQuota
 	} else {
-		quotaReq := storage.ReservationRequest{AccountID: account, RequestID: requestID(r), WindowDate: window, RequestedTokens: env.ReservationTokenCap, DailyQuota: daily, CreatedAt: now, ExpiresAt: now.Add(time.Duration(s.cfg.Quotas.ReservationMaxAgeHours) * time.Hour), RelayBlind: relayBlindMetadataFor(r)}
+		quotaReq := storage.ReservationRequest{AccountID: account, RequestID: requestID(r), WindowDate: window, RequestedTokens: env.ReservationTokenCap, DailyQuota: daily, CreatedAt: now, ExpiresAt: now.Add(time.Duration(p.Quotas.ReservationMaxAgeHours) * time.Hour), RelayBlind: relayBlindMetadataFor(r)}
 		decision, err = s.store.ReserveQuota(r.Context(), quotaReq)
 		if errors.Is(err, storage.ErrQuotaExceeded) {
 			// SPEC-050-R007: relay-blind and privacy-class requests are
@@ -395,9 +396,9 @@ func (s *Server) dispatchRelayBlindChat(w http.ResponseWriter, r *http.Request, 
 	setRateLimitHeaders(w, decision.LimitTokens, decision.RemainingTokens, decision.ResetUnix)
 	deadlines := newRequestDeadlines(r.Context())
 	defer deadlines.Stop()
-	bound := s.cfg.NonStreamRequestTimeout()
+	bound := p.NonStreamRequestTimeout()
 	if env.Stream {
-		bound = s.relayBlindStreamCeilingForAccount(account, env)
+		bound = s.relayBlindStreamCeilingForAccountWithPolicy(account, env, p)
 		deadlines.armCeiling(bound)
 	} else {
 		deadlines.armPhaseFromStart(deadlinePhaseNonStreamWall, bound)
@@ -556,9 +557,9 @@ func (s *Server) dispatchRelayBlindChat(w http.ResponseWriter, r *http.Request, 
 	// A relay-blind response never carries a served-path label (SPEC-006-R028).
 	timing.suppressServedPath()
 	if env.Stream {
-		s.forwardStreamingChat(w, r, resp, subject, validatedInput, env.ReservationTokenCap, env.MaxOutputTokens, env.Model, "", false, true, deadlines, false, window, timing)
+		s.forwardStreamingChatWithPolicy(w, r, resp, subject, validatedInput, env.ReservationTokenCap, env.MaxOutputTokens, env.Model, "", false, true, deadlines, false, window, timing, p)
 	} else {
-		s.forwardNonStreamingChat(w, r, resp, subject, validatedInput, env.ReservationTokenCap, env.MaxOutputTokens, env.Model, "", false, true, window)
+		s.forwardNonStreamingChatWithPolicy(w, r, resp, subject, validatedInput, env.ReservationTokenCap, env.MaxOutputTokens, env.Model, "", false, true, window, p)
 	}
 }
 
@@ -929,5 +930,9 @@ func (s *Server) relayBlindStreamCeiling(env relayblind.Envelope) time.Duration 
 }
 
 func (s *Server) relayBlindStreamCeilingForAccount(account string, env relayblind.Envelope) time.Duration {
-	return s.effectiveStreamCeilingForAccount(account, env.Model, env.MaxOutputTokens, env.InputTokenUpperBound, false)
+	return s.relayBlindStreamCeilingForAccountWithPolicy(account, env, s.policy())
+}
+
+func (s *Server) relayBlindStreamCeilingForAccountWithPolicy(account string, env relayblind.Envelope, p *RuntimePolicy) time.Duration {
+	return s.effectiveStreamCeilingForAccountWithPolicy(account, env.Model, env.MaxOutputTokens, env.InputTokenUpperBound, false, p)
 }

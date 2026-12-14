@@ -287,7 +287,14 @@ func phaseDeadlineExceeded(ctx context.Context) (string, bool) {
 // still binds structured-output streams. See spec019StructuredStreamingCeiling
 // for why the pinned 300s is not raised in this change.
 func (s *Server) effectiveStreamCeiling(maxTokens, promptTokens int64, structuredStreaming bool) time.Duration {
-	ceiling := streamCeiling(maxTokens, promptTokens, s.cfg)
+	return s.effectiveStreamCeilingWithPolicy(maxTokens, promptTokens, structuredStreaming, s.policy())
+}
+
+func (s *Server) effectiveStreamCeilingWithPolicy(maxTokens, promptTokens int64, structuredStreaming bool, p *RuntimePolicy) time.Duration {
+	if p == nil {
+		p = s.policy()
+	}
+	ceiling := streamCeiling(maxTokens, promptTokens, config.Config{Timeouts: p.Timeouts})
 	if structuredStreaming && ceiling > spec019StructuredStreamingCeiling {
 		return spec019StructuredStreamingCeiling
 	}
@@ -298,9 +305,16 @@ func (s *Server) effectiveStreamCeiling(maxTokens, promptTokens int64, structure
 // (timeouts.free_stream_max_seconds) when accountID is serving on free daily
 // allowance without spendable paid/promo credit and is not exempt on model.
 func (s *Server) effectiveStreamCeilingForAccount(accountID, model string, maxTokens, promptTokens int64, structuredStreaming bool) time.Duration {
-	ceiling := s.effectiveStreamCeiling(maxTokens, promptTokens, structuredStreaming)
-	if s.cfg.Timeouts.FreeStreamMaxSeconds > 0 && s.isFreeAccountBoundedForModel(accountID, model) {
-		freeMax := time.Duration(s.cfg.Timeouts.FreeStreamMaxSeconds) * time.Second
+	return s.effectiveStreamCeilingForAccountWithPolicy(accountID, model, maxTokens, promptTokens, structuredStreaming, s.policy())
+}
+
+func (s *Server) effectiveStreamCeilingForAccountWithPolicy(accountID, model string, maxTokens, promptTokens int64, structuredStreaming bool, p *RuntimePolicy) time.Duration {
+	if p == nil {
+		p = s.policy()
+	}
+	ceiling := s.effectiveStreamCeilingWithPolicy(maxTokens, promptTokens, structuredStreaming, p)
+	if freeMaxSec := p.Timeouts.FreeStreamMaxSeconds; freeMaxSec > 0 && s.isFreeAccountBoundedForModelWithPolicy(accountID, model, p) {
+		freeMax := time.Duration(freeMaxSec) * time.Second
 		if ceiling > freeMax {
 			ceiling = freeMax
 		}
@@ -313,12 +327,19 @@ func (s *Server) effectiveStreamCeilingForAccount(accountID, model string, maxTo
 // stream ceiling when larger, then clamps free-tier accounts to
 // timeouts.free_stream_max_seconds so runaway free streams terminate cleanly.
 func (s *Server) effectiveRoutedStreamBudget(accountID, model string, baseBudget time.Duration, maxTokens, promptTokens int64, structuredStreaming bool) time.Duration {
+	return s.effectiveRoutedStreamBudgetWithPolicy(accountID, model, baseBudget, maxTokens, promptTokens, structuredStreaming, s.policy())
+}
+
+func (s *Server) effectiveRoutedStreamBudgetWithPolicy(accountID, model string, baseBudget time.Duration, maxTokens, promptTokens int64, structuredStreaming bool, p *RuntimePolicy) time.Duration {
+	if p == nil {
+		p = s.policy()
+	}
 	budget := baseBudget
-	if ceiling := s.effectiveStreamCeiling(maxTokens, promptTokens, structuredStreaming); ceiling > budget {
+	if ceiling := s.effectiveStreamCeilingWithPolicy(maxTokens, promptTokens, structuredStreaming, p); ceiling > budget {
 		budget = ceiling
 	}
-	if s.cfg.Timeouts.FreeStreamMaxSeconds > 0 && s.isFreeAccountBoundedForModel(accountID, model) {
-		freeMax := time.Duration(s.cfg.Timeouts.FreeStreamMaxSeconds) * time.Second
+	if freeMaxSec := p.Timeouts.FreeStreamMaxSeconds; freeMaxSec > 0 && s.isFreeAccountBoundedForModelWithPolicy(accountID, model, p) {
+		freeMax := time.Duration(freeMaxSec) * time.Second
 		if budget > freeMax {
 			budget = freeMax
 		}

@@ -125,7 +125,7 @@ func (s *Server) callKeyBudgets(ctx context.Context, method, route, accountID, r
 	if base == "" {
 		return 0, nil, errKeyBudgetsUnconfigured
 	}
-	timeout := s.cfg.CoordinatorTimeout()
+	timeout := s.policy().CoordinatorTimeout()
 	if timeout <= 0 || timeout > keyBudgetCallTimeout {
 		timeout = keyBudgetCallTimeout
 	}

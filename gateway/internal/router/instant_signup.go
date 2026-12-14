@@ -135,17 +135,18 @@ func (s *Server) handleInstantSignup(w http.ResponseWriter, r *http.Request) {
 	key.AccountID = accountID
 	key.Status = "active"
 	key.CreatedAt = now
+	q := s.policy().Quotas
 	err = store.CreateInstantSignupAccountReserved(ctx,
 		&storage.InstantSignupReservation{
 			WindowStart: now.Add(-24 * time.Hour),
-			GlobalLimit: s.cfg.Quotas.InstantSignupGlobalPerDay,
+			GlobalLimit: q.InstantSignupGlobalPerDay,
 			IPKey:       signupIPKey(ip),
-			IPLimit:     s.cfg.Quotas.SignupAccountsPerIPPerDay,
+			IPLimit:     q.SignupAccountsPerIPPerDay,
 			SubnetKey:   signupSubnetKey(ip),
-			SubnetLimit: s.cfg.Quotas.InstantSignupPerSubnetPerDay,
+			SubnetLimit: q.InstantSignupPerSubnetPerDay,
 			EmailKey:    s.signupEmailKey(canonical),
-			EmailLimit:  s.cfg.Quotas.InstantSignupPerEmailPerDay,
-			ProbeLimit:  s.cfg.Quotas.SignupAccountsPerIPPerDay,
+			EmailLimit:  q.InstantSignupPerEmailPerDay,
+			ProbeLimit:  q.SignupAccountsPerIPPerDay,
 		},
 		storage.Account{AccountID: accountID, Status: "active", QuotaClass: "default", ConcurrencyClass: instantSignupConcurrency, CreatedAt: now},
 		storage.AccountIdentity{AccountID: accountID, Provider: instantSignupProvider, ProviderUserID: canonical, Email: email, CreatedAt: now},

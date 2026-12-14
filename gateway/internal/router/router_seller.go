@@ -26,13 +26,13 @@ const (
 	sellerStreamFirstByteTimeout = 15 * time.Second
 	sellerMaxNonStreamWindow     = 10 * time.Minute
 	sellerBookOpTimeout          = 2 * time.Second
-	// Prompt slack for gateway estimate error; the Coordinator clamps counts
-	// to the hold bounds, so looser plausibility never raises a charge.
-	sellerPromptSlack = 256
-	// A non-stream timeout may be a long legitimate generation, so only this
-	// many consecutive ones back an offer off.
+	sellerPromptSlack            = 256
+	// Consecutive non-stream timeouts (maybe long generations) before backoff.
 	sellerNonStreamTimeoutStrikes = 3
 )
+
+// routedReasonDisconnectNoUsage: buyer left before usage (seller policy key).
+const routedReasonDisconnectNoUsage = "client_disconnect_without_usage"
 
 // sellerSupplierHeader marks a seller-served buyer response.
 const sellerSupplierHeader = "X-Malibu-Supplier"
@@ -95,7 +95,10 @@ func (m *routerBackendManager) SetSellerMarketplace(book *sellermarket.OrderBook
 		m.seller.Store(nil)
 		return
 	}
-	m.seller.Store(&sellerRouting{book: book, client: client})
+	// No redirects: the seller key reaches only the allowlisted base URL.
+	c := *client
+	c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	m.seller.Store(&sellerRouting{book: book, client: &c})
 }
 
 func (m *routerBackendManager) sellerMarketplace() *sellerRouting {
@@ -105,9 +108,8 @@ func (m *routerBackendManager) sellerMarketplace() *sellerRouting {
 	return m.seller.Load()
 }
 
-// sellerRouteEligible runs after admit and fails closed: pool privacy only, no
-// TEE, wholesale, video or Anthropic-native features, and crypto-prepaid
-// funding without promo or Stripe (sellers are paid only from crypto USDC).
+// sellerRouteEligible fails closed: pool privacy, no TEE/wholesale/video/native
+// features, crypto-prepaid funding only (sellers are paid from crypto USDC).
 func sellerRouteEligible(r *http.Request, modelCfg config.RouterBackendModelConfig, admit routedBillingAdmitResponse, sortMode string, wholesale, hasVideo, nativeHints bool) bool {
 	if mode, ok := requestedPrivacyMode(r); !ok || mode != privacyModePool {
 		return false
@@ -268,8 +270,7 @@ func (s *Server) sellerAttempt(buyerCtx, upCtx context.Context, sr *sellerRoutin
 		slog.Warn("seller offer key unavailable", "offer_id", o.ID, "error", err)
 		return nil, sellerAttemptFailed
 	}
-	// No prompt_cache_key: it is derived from the buyer credential and is not
-	// shared with third-party seller accounts.
+	// No prompt_cache_key: it derives from the buyer credential.
 	body, err := buildRoutedRequestPayloadWithHints(p.rawBody, p.chat, p.modelCfg, o.UpstreamModel, p.maxTokens, "", nil, "")
 	if err != nil {
 		return nil, sellerAttemptFailed
@@ -359,7 +360,8 @@ func newSellerChatRequest(ctx context.Context, baseURL, apiKey string, body []by
 			}
 		},
 	})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(baseURL, "/")+"/chat/completions", bytes.NewReader(body))
+	upURL := strings.TrimRight(baseURL, "/") + "/chat/completions" // allowlisted seller host, not the coordinator
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, upURL, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
@@ -392,13 +394,11 @@ func (s *Server) writeSellerOutcome(sr *sellerRouting, offerID string, ok bool, 
 	}
 }
 
-// sellerSettlement is the seller close policy: plausible measured usage is
-// charged and attributed, with completion capped by the delivered text; a
-// buyer disconnect before usage keeps the bound (as on the Malibu path) but
-// pays the seller nothing, so stalling never earns; any other unmetered close
-// settles at zero for both. implausible flags a seller fault to penalize.
+// sellerSettlement: plausible measured usage is charged and attributed
+// (completion capped by delivered text); a buyer disconnect before usage keeps
+// the bound but pays the seller nothing; other unmetered closes are zero.
 func sellerSettlement(promptTok, cachedTok, compTok, visualTok int64, useBound bool, reason string, promptBound, maxTokens, text int64) (p, c, comp, v int64, bound, attribute, implausible bool) {
-	if useBound && reason == "client_disconnect_without_usage" {
+	if useBound && reason == routedReasonDisconnectNoUsage {
 		return promptTok, cachedTok, compTok, visualTok, true, false, false
 	}
 	if useBound || (promptTok == 0 && compTok == 0) {

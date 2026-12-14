@@ -1007,8 +1007,7 @@ type routedBillingCloseRequest struct {
 	VideoInput         *routedVideoInputPayload `json:"video_input,omitempty"`
 	UseBound           bool                     `json:"use_bound"`
 	SettleReason       string                   `json:"settle_reason"`
-	// Seller marketplace attribution (SPEC-005 routed close); set only when a
-	// seller offer served the request, so the body is unchanged otherwise.
+	// Seller attribution (SPEC-005), set only for seller-served closes.
 	SupplierOfferID     string `json:"supplier_offer_id,omitempty"`
 	SellerAccountID     string `json:"seller_account_id,omitempty"`
 	SellerPayoutAddress string `json:"seller_payout_address,omitempty"`
@@ -2595,11 +2594,10 @@ func (s *Server) dispatchRoutedChat(
 	var (
 		sellerRoute   = s.routerBackend.sellerMarketplace()
 		servedSeller  *sellerServed
-		sellerOutcome sellerOutcomeState // recorded once when a seller-served request ends
+		sellerOutcome sellerOutcomeState
 	)
 	var lastCloseResp routedBillingCloseResponse
 	closeHoldWithVisual := func(promptTok, cachedTok, compTok, visualTok int64, useBound bool, reason string) {
-		// Seller-served closes follow the marketplace policy (sellerSettlement).
 		sellerAttributed := false
 		if servedSeller != nil {
 			var implausible bool
@@ -2800,8 +2798,7 @@ func (s *Server) dispatchRoutedChat(
 
 	recordTargetOutcome := func(target routedUpstreamTarget, ok bool, status int, retryAfter time.Duration, elapsed time.Duration, countBreaker bool) {
 		if servedSeller != nil {
-			// After a seller served, every outcome concerns that offer; buyer
-			// disconnects and the shared deadline are not the seller's fault.
+			// Buyer disconnects and the shared deadline are not seller faults.
 			if !sellerOutcome.sticky && (ok || (upCtx.Err() == nil && r.Context().Err() == nil)) {
 				sellerOutcome = sellerOutcomeState{set: true, ok: ok, status: status}
 			}
@@ -2865,8 +2862,7 @@ func (s *Server) dispatchRoutedChat(
 		return false
 	}
 
-	// Seller offers go first for eligible requests (never hedged); any failure
-	// before the first byte falls through to the Malibu upstreams below.
+	// Seller offers go first (never hedged); failures fall through below.
 	if sellerRoute != nil && sellerRouteEligible(r, modelCfg, admitResp, sortMode, s.isWholesaleAccount(subject.AccountID), hasVideoParts || videoMeter != nil, nativeHints != nil) {
 		sv, sentThenGone := s.trySellerOffers(r.Context(), upCtx, sellerRoute, sellerAttemptParams{
 			rawBody: rawBody, chat: chat, modelCfg: modelCfg,

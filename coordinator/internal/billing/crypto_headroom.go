@@ -67,9 +67,28 @@ UPDATE prepaid_crypto_headroom
 	return nil
 }
 
-// debitCryptoHeadroomTx atomically consumes up to usdcSpend from unspent crypto headroom
-// once per settled non-promo USDC charge inside the caller's write transaction, so
-// prior Stripe-funded spend before a later crypto deposit never exhausts the new crypto pool.
+// reservedCryptoOnlyMediaHoldsTx returns total active prepaid media holds
+// marked crypto_only = 1 for accountID so non-crypto settlements never drain
+// prepaid_crypto_headroom needed to settle those in-flight holds.
+func reservedCryptoOnlyMediaHoldsTx(ctx context.Context, q allowanceDB, accountID string) (int64, error) {
+	var reserved int64
+	if err := q.QueryRowContext(ctx, `
+SELECT COALESCE(SUM(bound_credits), 0)
+  FROM media_holds
+ WHERE account_id = ?
+   AND funding = 'prepaid'
+   AND status = 'active'
+   AND crypto_only = 1`, accountID).Scan(&reserved); err != nil {
+		return 0, fmt.Errorf("billing: reserved crypto media holds: %w", err)
+	}
+	return reserved, nil
+}
+
+// debitCryptoHeadroomTx atomically consumes up to usdcSpend from unspent,
+// unreserved crypto headroom once per settled non-promo USDC charge inside the
+// caller's write transaction, so prior Stripe-funded spend before a later
+// crypto deposit never exhausts the new crypto pool and active crypto_only
+// holds cannot be drained by concurrent non-crypto settlements.
 func debitCryptoHeadroomTx(ctx context.Context, conn *sql.Conn, accountID string, usdcSpend int64) (int64, error) {
 	if usdcSpend <= 0 {
 		return 0, nil
@@ -78,7 +97,12 @@ func debitCryptoHeadroomTx(ctx context.Context, conn *sql.Conn, accountID string
 	if err != nil {
 		return 0, err
 	}
-	consumed := min(remaining, usdcSpend)
+	reserved, err := reservedCryptoOnlyMediaHoldsTx(ctx, conn, accountID)
+	if err != nil {
+		return 0, err
+	}
+	unreservedRemaining := max(remaining-reserved, 0)
+	consumed := min(unreservedRemaining, usdcSpend)
 	if consumed > 0 {
 		if _, err := conn.ExecContext(ctx, `
 UPDATE prepaid_crypto_headroom
@@ -87,6 +111,6 @@ UPDATE prepaid_crypto_headroom
 			return 0, fmt.Errorf("billing: debit crypto headroom: %w", err)
 		}
 	}
-	attribRemaining := max(cryptoPaid-alreadyAttribs, 0)
+	attribRemaining := max(cryptoPaid-alreadyAttribs-reserved, 0)
 	return min(consumed, attribRemaining), nil
 }

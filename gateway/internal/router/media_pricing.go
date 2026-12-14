@@ -348,6 +348,9 @@ func (s *Server) fetchMediaRateCard(ctx context.Context) (p *mediaPricing, defin
 		return nil, false
 	}
 	req.Header.Set("Accept", "application/json")
+	if bearer := strings.TrimSpace(s.cfg.Coordinator.UpstreamCoordinatorBearer()); bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+bearer)
+	}
 	resp, err := s.doPublicUpstream(req)
 	if err != nil {
 		return nil, false
@@ -544,12 +547,18 @@ func (s *Server) handlePublicMediaRateCard(w http.ResponseWriter, r *http.Reques
 	models := map[string]publicMediaModel{}
 	if s.routerBackend != nil && s.cfg.RouterBackend.Enabled {
 		for _, m := range s.imageModels() {
+			if m.IsRestricted() {
+				continue
+			}
 			id := strings.ToLower(strings.TrimSpace(m.ID))
 			if e, ok := p.models[id]; ok && e.Kind == "image" {
 				models[id] = p.publicModel(e)
 			}
 		}
 		for _, m := range s.videoModels() {
+			if m.IsRestricted() {
+				continue
+			}
 			id := strings.ToLower(strings.TrimSpace(m.ID))
 			if e, ok := p.models[id]; ok && e.Kind == "video" {
 				models[id] = p.publicModel(e)

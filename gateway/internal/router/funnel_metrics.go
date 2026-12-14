@@ -46,7 +46,9 @@ func normalizeFunnelStatus(status int) string {
 func normalizeFunnelCode(code string) string {
 	switch strings.TrimSpace(code) {
 	case "insufficient_balance",
+		"crypto_funding_required",
 		"key_budget_exceeded",
+		"content_policy_violation",
 		"model_not_found",
 		"image_model_not_found",
 		"video_model_not_found",

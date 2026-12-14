@@ -376,3 +376,59 @@ func waitForMediaRate(t *testing.T, s *Server, want int64) {
 	}
 	t.Fatalf("price never reached %d", want)
 }
+
+func TestPublicMediaRateCardHidesRestrictedModels(t *testing.T) {
+	cardJSON := `{"object":"media_rate_card","currency":"usd","usd_per_million_credits":1,"digest":"d-priv","models":{"test/image-model":{"kind":"image","images":[{"size":"1024x1024","quality":"low","credits_per_image":10000}]},"partner/img":{"kind":"image","crypto_only":true,"images":[{"size":"1024x1024","quality":"standard","credits_per_image":15000}]},"partner/vid":{"kind":"video","crypto_only":true,"videos":[{"resolution":"1280x720","max_duration_seconds":5,"credits_per_second":50000}]}}}`
+	coord := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			writeJSON(w, http.StatusOK, map[string]any{"object": "list", "data": []any{}})
+		case "/internal/routing":
+			writeJSON(w, http.StatusOK, map[string]any{"sticky": map[string]any{"enabled": false, "ttl_seconds": 1800}})
+		case "/poolz":
+			writeJSON(w, http.StatusOK, map[string]any{"pool": []any{}})
+		case "/v1/media-rate-card":
+			_, _ = w.Write([]byte(cardJSON))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(coord.Close)
+	h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(c *config.Config) {
+		testRouterBackendConfig(coord.URL, "http://127.0.0.1:1")(c)
+		c.RouterBackend.ImageModels = []config.RouterBackendImageModelConfig{
+			{ID: "test/image-model", UpstreamID: "up-pub", Sizes: []string{"1024x1024"}, Qualities: []string{"low"}, MaxImages: 1},
+			{ID: "partner/img", UpstreamID: "up-p-img", Sizes: []string{"1024x1024"}, Qualities: []string{"standard"}, MaxImages: 1, AllowedAccounts: []string{"acct-partner"}},
+		}
+		c.RouterBackend.VideoModels = []config.RouterBackendVideoModelConfig{
+			{ID: "partner/vid", UpstreamID: "up-p-vid", Sizes: []string{"1280x720"}, Seconds: []int{5}, AllowedAccounts: []string{"acct-partner"}},
+		}
+	})
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/media-rate-card", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("public media-rate-card = %d %s", rec.Code, rec.Body.String())
+	}
+	var doc publicMediaRateCardDoc
+	if err := json.Unmarshal(rec.Body.Bytes(), &doc); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := doc.Models["test/image-model"]; !ok {
+		t.Fatalf("expected public model in rate card, got %+v", doc.Models)
+	}
+	if _, ok := doc.Models["partner/img"]; ok {
+		t.Fatalf("public media-rate-card leaked restricted image model")
+	}
+	if _, ok := doc.Models["partner/vid"]; ok {
+		t.Fatalf("public media-rate-card leaked restricted video model")
+	}
+
+	// Allowlisted account still receives pricing in GET /v1/models.
+	partnerKey := createAccountAndKey(t, store, cfg, "acct-partner")
+	body, _ := getModels(t, h, partnerKey)
+	byID := modelsByID(body)
+	if byID["partner/img"] == nil || byID["partner/img"]["pricing"] == nil {
+		t.Fatalf("allowlisted partner model missing pricing: %#v", byID["partner/img"])
+	}
+}

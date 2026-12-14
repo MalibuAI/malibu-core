@@ -54,9 +54,11 @@ type MediaVideoRate struct {
 
 // MediaRateCardEntry prices one media model. Kind decides which rows apply.
 type MediaRateCardEntry struct {
-	Kind   string           `yaml:"kind" json:"kind"`
-	Images []MediaImageRate `yaml:"images,omitempty" json:"images,omitempty"`
-	Videos []MediaVideoRate `yaml:"videos,omitempty" json:"videos,omitempty"`
+	Kind       string           `yaml:"kind" json:"kind"`
+	CryptoOnly bool             `yaml:"crypto_only,omitempty" json:"crypto_only,omitempty"`
+	Restricted bool             `yaml:"restricted,omitempty" json:"restricted,omitempty"`
+	Images     []MediaImageRate `yaml:"images,omitempty" json:"images,omitempty"`
+	Videos     []MediaVideoRate `yaml:"videos,omitempty" json:"videos,omitempty"`
 }
 
 // MediaRateCard maps a lowercase model id to its media prices.
@@ -66,6 +68,7 @@ type MediaRateCard map[string]MediaRateCardEntry
 type MediaPrice struct {
 	Model       string
 	Kind        string
+	CryptoOnly  bool
 	Size        string // image size or video resolution
 	Quality     string // image only
 	MaxDuration int64  // video tier bound (seconds); 0 for images
@@ -148,7 +151,7 @@ func (c MediaRateCard) ImagePrice(model, size, quality string) (MediaPrice, bool
 	}
 	for _, r := range e.Images {
 		if r.Size == size && r.Quality == quality && r.CreditsPerImage > 0 {
-			return MediaPrice{Model: model, Kind: MediaKindImage, Size: size, Quality: quality, UnitCredits: r.CreditsPerImage}, true
+			return MediaPrice{Model: model, Kind: MediaKindImage, CryptoOnly: e.CryptoOnly, Size: size, Quality: quality, UnitCredits: r.CreditsPerImage}, true
 		}
 	}
 	return MediaPrice{}, false
@@ -176,7 +179,7 @@ func (c MediaRateCard) VideoPrice(model, resolution string, durationSeconds int6
 	if best == nil {
 		return MediaPrice{}, false
 	}
-	return MediaPrice{Model: model, Kind: MediaKindVideo, Size: resolution, MaxDuration: best.MaxDurationSeconds, UnitCredits: best.CreditsPerSecond}, true
+	return MediaPrice{Model: model, Kind: MediaKindVideo, CryptoOnly: e.CryptoOnly, Size: resolution, MaxDuration: best.MaxDurationSeconds, UnitCredits: best.CreditsPerSecond}, true
 }
 
 // Digest is the sha256 of the table's canonical JSON (map keys sorted, rows

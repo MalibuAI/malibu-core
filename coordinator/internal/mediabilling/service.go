@@ -126,6 +126,8 @@ func (s *Service) handleAdmit(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "invalid_request_error", "media_model_unpriced", "No media rate-card row prices this model, size, quality, and duration")
 		case errors.Is(err, billing.ErrMediaInsufficientPrepaid):
 			writeError(w, http.StatusPaymentRequired, "insufficient_balance", "insufficient_balance", "Insufficient prepaid balance")
+		case errors.Is(err, billing.ErrMediaCryptoFundingRequired):
+			writeError(w, http.StatusPaymentRequired, "insufficient_balance", "crypto_funding_required", "This model requires a crypto-funded prepaid balance; card-funded and promo credits cannot be used")
 		case errors.Is(err, billing.ErrKeyModelNotAllowed):
 			writeError(w, http.StatusForbidden, "permission_error", "model_not_allowed_for_key", billing.KeyModelNotAllowedMessage)
 		case errors.Is(err, billing.ErrKeyBudgetExceeded):

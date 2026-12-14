@@ -18,13 +18,28 @@ import (
 //
 // pricing, when non-nil, is called once and only when there is a media
 // model to list; its table adds `pricing` to the entries it prices.
-func (s *Server) mergeRouterMediaModels(body map[string]any, poolID string, pricing func() *mediaPricing) {
+func (s *Server) mergeRouterMediaModels(body map[string]any, poolID, viewerAccountID string, pricing func() *mediaPricing) {
 	if s.routerBackend == nil || !s.cfg.RouterBackend.Enabled || poolID != "" || body == nil {
 		return
 	}
 	images := s.imageModels()
 	videos := s.videoModels()
 	if len(images) == 0 && len(videos) == 0 {
+		return
+	}
+	visibleImages := make([]config.RouterBackendImageModelConfig, 0, len(images))
+	for _, m := range images {
+		if m.AllowsAccount(viewerAccountID) {
+			visibleImages = append(visibleImages, m)
+		}
+	}
+	visibleVideos := make([]config.RouterBackendVideoModelConfig, 0, len(videos))
+	for _, m := range videos {
+		if m.AllowsAccount(viewerAccountID) {
+			visibleVideos = append(visibleVideos, m)
+		}
+	}
+	if len(visibleImages) == 0 && len(visibleVideos) == 0 {
 		return
 	}
 	var prices *mediaPricing
@@ -79,8 +94,8 @@ func (s *Server) mergeRouterMediaModels(body map[string]any, poolID string, pric
 		aliases []string
 		build   func(aliases []string) map[string]any
 	}
-	pending := make([]mediaEntry, 0, len(images)+len(videos))
-	for _, m := range images {
+	pending := make([]mediaEntry, 0, len(visibleImages)+len(visibleVideos))
+	for _, m := range visibleImages {
 		m := m
 		pending = append(pending, mediaEntry{id: m.ID, aliases: m.Aliases, build: func(aliases []string) map[string]any {
 			entry := imageModelEntry(m, created, aliases)
@@ -90,7 +105,7 @@ func (s *Server) mergeRouterMediaModels(body map[string]any, poolID string, pric
 			return entry
 		}})
 	}
-	for _, m := range videos {
+	for _, m := range visibleVideos {
 		m := m
 		pending = append(pending, mediaEntry{id: m.ID, aliases: m.Aliases, build: func(aliases []string) map[string]any {
 			entry := videoModelEntry(m, created, aliases, s.videoInputReferenceEnabled(m))

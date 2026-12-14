@@ -60,4 +60,20 @@ func TestMediaRateCardValidateAndLookup(t *testing.T) {
 	if good.Digest() != good.Digest() || len(good.Digest()) != 64 || good.Digest() == (MediaRateCard{}).Digest() {
 		t.Fatal("digest is not stable or does not depend on the table")
 	}
+	cryptoCard := MediaRateCard{
+		"img": {Kind: MediaKindImage, CryptoOnly: true, Images: good["img"].Images},
+		"vid": good["vid"],
+	}
+	if err := cryptoCard.Validate(); err != nil {
+		t.Fatalf("Validate crypto card: %v", err)
+	}
+	if cryptoCard.Digest() == good.Digest() {
+		t.Fatal("crypto_only did not change rate card digest")
+	}
+	if p, ok := cryptoCard.ImagePrice("img", "1024x1024", "hd"); !ok || !p.CryptoOnly {
+		t.Fatalf("ImagePrice CryptoOnly = %+v, %v", p, ok)
+	}
+	if p, ok := cryptoCard.VideoPrice("vid", "720p", 5); !ok || p.CryptoOnly {
+		t.Fatalf("VideoPrice CryptoOnly = %+v, %v", p, ok)
+	}
 }

@@ -129,3 +129,52 @@ func TestMediaRateCardUnavailableWithoutBillingOrRate(t *testing.T) {
 		}
 	}
 }
+
+func TestMediaRateCardHidesRestrictedEntriesWithoutGatewayToken(t *testing.T) {
+	card := config.MediaRateCard{
+		"img-public": {Kind: config.MediaKindImage, Images: []config.MediaImageRate{{Size: "1024x1024", Quality: "low", CreditsPerImage: 10000}}},
+		"img-partner": {
+			Kind: config.MediaKindImage, CryptoOnly: true, Restricted: true,
+			Images: []config.MediaImageRate{{Size: "1024x1024", Quality: "standard", CreditsPerImage: 20000}},
+		},
+	}
+	store := mediaRateCardTestStore(t, card)
+	s := NewServer(nil, zerolog.Nop(), time.Unix(1716768000, 0),
+		WithBilling(store, config.RewardsConfig{}),
+		WithRateCardUSDPerMillionCredits(1.0),
+		WithGatewayServiceToken("gw-rate-secret"),
+	)
+
+	// Unauthenticated request hides Restricted entry and crypto_only field.
+	pubRec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(pubRec, httptest.NewRequest(http.MethodGet, "/v1/media-rate-card", nil))
+	if pubRec.Code != http.StatusOK || pubRec.Header().Get("Cache-Control") != "public, max-age=60" {
+		t.Fatalf("pub = %d headers=%v", pubRec.Code, pubRec.Header())
+	}
+	var pubDoc mediaRateCardResponse
+	if err := json.Unmarshal(pubRec.Body.Bytes(), &pubDoc); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := pubDoc.Models["img-partner"]; ok {
+		t.Fatalf("unauthenticated /v1/media-rate-card leaked restricted model")
+	}
+	if _, ok := pubDoc.Models["img-public"]; !ok {
+		t.Fatalf("missing public model")
+	}
+
+	// Authenticated gateway request receives restricted entry with no-store.
+	authReq := httptest.NewRequest(http.MethodGet, "/v1/media-rate-card", nil)
+	authReq.Header.Set("Authorization", "Bearer gw-rate-secret")
+	authRec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(authRec, authReq)
+	if authRec.Code != http.StatusOK || authRec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("auth = %d headers=%v", authRec.Code, authRec.Header())
+	}
+	var authDoc mediaRateCardResponse
+	if err := json.Unmarshal(authRec.Body.Bytes(), &authDoc); err != nil {
+		t.Fatal(err)
+	}
+	if e, ok := authDoc.Models["img-partner"]; !ok || !e.CryptoOnly {
+		t.Fatalf("authenticated gateway missing restricted model or crypto_only: %+v", authDoc.Models)
+	}
+}

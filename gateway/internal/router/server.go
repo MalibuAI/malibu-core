@@ -943,8 +943,12 @@ func (s *Server) buildModelsPayload(ctx context.Context, reqID string, r *http.R
 	sanitizeModelsResponse(body, poolID)
 	annotateModelOutputLimits(body, s.cfg.Limits, authn.Demo)
 	if !authn.Demo && authn.WalletSession == nil && (authn.Bearer == nil || !s.isWholesaleAccount(authn.Bearer.AccountID)) {
+		viewerAccountID := ""
+		if authn.Bearer != nil {
+			viewerAccountID = authn.Bearer.AccountID
+		}
 		s.mergeRouterBackendModels(body, poolID, false)
-		s.mergeRouterMediaModels(body, poolID, s.currentMediaPricing)
+		s.mergeRouterMediaModels(body, poolID, viewerAccountID, s.currentMediaPricing)
 	}
 	// Strip/omit capabilities.ehbp after merging routed models: disabled gateways
 	// answer EHBP requests 404 ehbp_disabled, and routes without EHBP support
@@ -961,7 +965,7 @@ func (s *Server) buildModelsPayload(ctx context.Context, reqID string, r *http.R
 	if poolID == "" && s.cfg.Features.PublishPublicModelIDs() {
 		publishPublicModelIDs(body, &disclosure)
 	}
-	if poolID == "" && !authn.Demo && authn.WalletSession == nil && (authn.Bearer == nil || !s.isWholesaleAccount(authn.Bearer.AccountID)) {
+	if poolID == "" && !authn.Demo && authn.WalletSession == nil && authn.Bearer == nil {
 		s.recordNotFoundHintModelID(extractNotFoundHintModelID(body), s.routerBackend.currentState(), s.cfg.Features.EHBP.Enabled)
 	}
 	body["tier1_disclosure"] = disclosure
@@ -2808,6 +2812,7 @@ var gatewayPermanentCodes = map[string]bool{
 	// SPEC-006 §5.12 image generation refusals that a retry cannot change.
 	"image_model_not_found": true, "image_edits_unsupported": true, "image_url_delivery_unsupported": true,
 	"image_request_rejected": true, "media_model_unpriced": true, "media_billing_unsupported": true,
+	"crypto_funding_required": true, "content_policy_violation": true,
 	// The charge state of a completed image job is unknown: retrying could
 	// pay twice, so the caller must check /v1/media/charges first.
 	"media_charge_unconfirmed": true,

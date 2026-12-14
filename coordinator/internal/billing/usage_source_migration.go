@@ -71,7 +71,14 @@ func (s *Store) ensureSettlementAttemptOutputUsageSourceVocabulary(ctx context.C
 // prepaid, promo, stake-allowance, and key-budget availability checks, which a
 // contract-8 binary would not subtract. Recorded in the transaction that
 // inserts the first media hold, so rollback stays possible until one exists.
-const billingCompatContract = billingCompatContractMediaBilling
+// 10 = SPEC-005 v0.6.35 (D1d): crypto_only media holds reserve
+// prepaid_crypto_headroom against concurrent non-crypto settlement, which a
+// contract-9 binary would drain on Stripe/mixed accounts. Recorded in the
+// transaction that inserts the first crypto_only media hold.
+const billingCompatContract = billingCompatContractCryptoOnlyMedia
+
+// billingCompatContractCryptoOnlyMedia is contract 10 (SPEC-005 §2.1e).
+const billingCompatContractCryptoOnlyMedia = 10
 
 // billingCompatContractMediaBilling is contract 9 (SPEC-005 §2.1e, v0.6.34).
 const billingCompatContractMediaBilling = 9

@@ -41,6 +41,19 @@ type RouterBackendVideoModelConfig struct {
 	// multipart field input_reference=<url>) or "metadata_content" (JSON
 	// body with metadata.content [{type: image_url, role: first_frame}]).
 	InputReferenceMode string `yaml:"input_reference_mode,omitempty" json:"input_reference_mode,omitempty"`
+	// AllowedAccounts, when non-empty, restricts discovery and invocation of
+	// this model strictly to the listed account IDs. Empty allows any account.
+	AllowedAccounts []string `yaml:"allowed_accounts,omitempty" json:"allowed_accounts,omitempty"`
+}
+
+// IsRestricted reports whether the model is restricted to specific accounts.
+func (m RouterBackendVideoModelConfig) IsRestricted() bool {
+	return len(m.AllowedAccounts) > 0
+}
+
+// AllowsAccount reports whether accountID is permitted to discover and call this model.
+func (m RouterBackendVideoModelConfig) AllowsAccount(accountID string) bool {
+	return allowsMediaAccount(m.AllowedAccounts, accountID)
 }
 
 // Start-frame (input_reference) memory guardrails. Uploads live only in
@@ -204,8 +217,8 @@ func ValidateRouterBackendVideoModels(rb RouterBackendConfig) error {
 		}
 		keyByBase[base] = key
 		id := strings.TrimSpace(m.ID)
-		if id == "" || id != strings.ToLower(id) || strings.EqualFold(id, "default") || IsPoolModelID(id) {
-			return fmt.Errorf("%s.id must be a lowercase model id", field)
+		if id == "" || id != m.ID || id != strings.ToLower(id) || strings.EqualFold(id, "default") || IsPoolModelID(id) {
+			return fmt.Errorf("%s.id must be a lowercase trimmed model id", field)
 		}
 		if strings.TrimSpace(m.UpstreamID) == "" {
 			return fmt.Errorf("%s.upstream_id must be set", field)
@@ -259,6 +272,9 @@ func ValidateRouterBackendVideoModels(rb RouterBackendConfig) error {
 		}
 		if m.ContentTTLSeconds != 0 && (m.ContentTTLSeconds < MinVideoContentTTLSeconds || m.ContentTTLSeconds > MaxVideoContentTTLSeconds) {
 			return fmt.Errorf("%s.content_ttl_s must be 0 or in [%d, %d]", field, MinVideoContentTTLSeconds, MaxVideoContentTTLSeconds)
+		}
+		if err := validateMediaAllowedAccounts(m.AllowedAccounts, field+".allowed_accounts"); err != nil {
+			return err
 		}
 	}
 	return nil

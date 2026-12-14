@@ -318,8 +318,17 @@ func (s *Server) handleVideoInputReference(w http.ResponseWriter, r *http.Reques
 // takes start frames on this gateway. Without one, creates keep the plain
 // 64 KiB body limit and refuse a frame part before reading it.
 func (s *Server) anyVideoInputReferenceEnabled() bool {
-	for _, m := range s.routerBackend.cfg.VideoModels {
+	for _, m := range s.videoModels() {
 		if s.videoInputReferenceEnabled(m) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) anyVideoInputReferenceEnabledForAccount(accountID string) bool {
+	for _, m := range s.videoModels() {
+		if m.AllowsAccount(accountID) && s.videoInputReferenceEnabled(m) {
 			return true
 		}
 	}

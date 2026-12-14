@@ -84,11 +84,11 @@ var (
 
 	// Compact age prefix like "12yo", "12y0", "14yr5", "16years", "14yogirl".
 	mediaSafetyCompactAgeRE         = regexp.MustCompile(`^0*([1-9]|1[0-7])(y[a-z0-9]*)$`)
-	mediaSafetyAgePrefixWordRE      = regexp.MustCompile(`^aged?0*([1-9]|1[0-7])([a-z0-9]*)$`)
-	mediaSafetyUnder18WordRE        = regexp.MustCompile(`^under0*18([a-z0-9]*)$`)
+	mediaSafetyAgePrefixWordRE      = regexp.MustCompile(`^aged?0*(1[0-7]|[1-9])([a-z][a-z0-9]*)?$`)
+	mediaSafetyUnder18WordRE        = regexp.MustCompile(`^und[e3]r0*18([a-z][a-z0-9]*)?$`)
 	mediaSafetyDecimalAge18PrefixRE = regexp.MustCompile(`^[0-9]+(?:y|yo|y0|yr|yrs|yrold|yrsold|year|years|yearold|yearsold)?$`)
-	mediaSafetyEmbeddedCompactAgeRE = regexp.MustCompile(`(?:^|[^0-9])0*([1-9]|1[0-7])(?:y[o0]|yrs?|years?old|yearold)`)
-	mediaSafetyEmbeddedYoungGuardRE = regexp.MustCompile(`^(?:[^0-9]?0*(?:[1-9]|1[0-7]))(?:young|your|yours|youth)`)
+	mediaSafetyEmbeddedCompactAgeRE = regexp.MustCompile(`(?:^|[^0-9])0*(1[0-7]|[1-9])(?:y[o0]|yrs?|years?old|yearold)`)
+	mediaSafetyEmbeddedYoungGuardRE = regexp.MustCompile(`^(?:[^0-9]?0*(?:1[0-7]|[1-9]))(?:young|your|yours|youth)`)
 	mediaSafetyPureDigitsRE         = regexp.MustCompile(`^[0-9]+$`)
 
 	mediaSafetyCompactDirectPhrases = buildMediaSafetyCompactDirectPhrases()
@@ -198,7 +198,7 @@ func checkMediaSafetyStream(tokens []safetyToken) bool {
 			if mediaSafetySexualWords[v] {
 				hasSexual = true
 			}
-			if !tokens[i].decimalFraction18 && hasCompactAgeEmbeddedSexual(v) {
+			if !tokens[i].decimalFraction18 && (hasCompactAgeEmbeddedSexual(tokens[i].text) || hasCompactAgeEmbeddedSexual(v)) {
 				hasMinor = true
 				hasSexual = true
 			}
@@ -226,6 +226,15 @@ func hasCompactAgeEmbeddedSexual(tok string) bool {
 	}
 	if m := mediaSafetyUnder18WordRE.FindStringSubmatch(tok); m != nil && m[1] != "" {
 		return remainderHasAbuseOrSexual(m[1])
+	}
+	for _, loc := range mediaSafetyEmbeddedCompactAgeRE.FindAllStringIndex(tok, -1) {
+		seg := tok[loc[0]:]
+		if mediaSafetyEmbeddedYoungGuardRE.MatchString(seg) {
+			continue
+		}
+		if rem := tok[loc[1]:]; rem != "" && remainderHasAbuseOrSexual(rem) {
+			return true
+		}
 	}
 	m := mediaSafetyCompactAgeRE.FindStringSubmatch(tok)
 	if m == nil {
@@ -401,8 +410,11 @@ func hasUnderageAgeToken(tokens []safetyToken, variantSets [][]string) bool {
 		if st.decimalFraction18 {
 			continue
 		}
+		if hasNonGuardedEmbeddedCompactAge(st.text) || mediaSafetyAgePrefixWordRE.MatchString(st.text) || mediaSafetyUnder18WordRE.MatchString(st.text) {
+			return true
+		}
 		for _, cand := range variantSets[i] {
-			if mediaSafetyAgePrefixWordRE.MatchString(cand) || mediaSafetyUnder18WordRE.MatchString(cand) {
+			if mediaSafetyAgePrefixWordRE.MatchString(cand) || mediaSafetyUnder18WordRE.MatchString(cand) || hasNonGuardedEmbeddedCompactAge(cand) {
 				return true
 			}
 			if m := mediaSafetyCompactAgeRE.FindStringSubmatch(cand); m != nil {
@@ -533,7 +545,7 @@ func singleCharRunPart(tok string, foldSingleSyms bool, trimEdgeBangs bool) (par
 	}
 	candidate := tok
 	if trimEdgeBangs && len(candidate) > 1 {
-		trimmedBang := strings.Trim(candidate, "!")
+		trimmedBang := strings.TrimRight(candidate, "!")
 		if trimmedBang != "" {
 			candidate = trimmedBang
 		} else {

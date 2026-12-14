@@ -411,6 +411,7 @@ func (s *Server) handleSellerMintKey(w http.ResponseWriter, r *http.Request, sm 
 		if _, err := sm.Ledger.BindWallet(r.Context(), key.SellerAccount, key.WalletAddress); err == nil {
 			bound = true
 			sm.Book.RefreshWallet(r.Context(), key.SellerAccount)
+			s.sellerWalletBound(r, key.SellerAccount, key.WalletAddress, "seller_key_mint")
 		} else {
 			slog.Warn("seller wallet bind after key mint failed", "request_id", requestID(r), "error", err)
 		}
@@ -580,6 +581,7 @@ func (s *Server) handleSellerCreateOffers(w http.ResponseWriter, r *http.Request
 			return
 		}
 		sm.Book.RefreshWallet(r.Context(), a.AccountID)
+		s.sellerWalletBound(r, a.AccountID, addr, "seller_key_offer")
 		bound = addr
 	}
 	day := s.now().UTC().Format(time.DateOnly)

@@ -63,7 +63,7 @@ type OAuthState struct {
 	// /auth/github/start query string to the /auth/github/callback handler.
 	// Binding it to the state row (rather than a sibling cookie) eliminates
 	// stale-cookie pollution, parallel-flow races, and uncleared cookies on
-	// early callback errors. Currently the only non-empty value is "mint".
+	// early callback errors. Non-empty values: "mint" and "seller_bind".
 	Action     string
 	CreatedAt  time.Time
 	ExpiresAt  time.Time

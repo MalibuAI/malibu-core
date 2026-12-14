@@ -2608,7 +2608,7 @@ var gatewayRetryableByCode = map[string]bool{
 	// SPEC-056 seller API: store, vault or identity briefly unavailable, and
 	// the per-minute probe and SIWE challenge budgets.
 	"seller_auth_unavailable": true, "seller_auth_failed": true, "seller_probe_rate_limited": true,
-	"seller_challenge_rate_limited": true, "offers_list_failed": true,
+	"seller_challenge_rate_limited": true, "seller_withdraw_rate_limited": true, "offers_list_failed": true,
 	"offer_create_failed": true, "offer_delete_failed": true, "offer_restore_failed": true,
 	"health_log_failed": true, "vault_error": true, "offer_update_failed": true, "provider_probe_failed": true,
 	"seller_ledger_unavailable": true, "seller_transfer_verifier_unavailable": true, "seller_payout_velocity_exceeded": true,
@@ -2712,6 +2712,7 @@ var gatewayPermanentCodes = map[string]bool{
 	"seller_payout_minimum_not_met": true, "seller_payout_not_found": true, "seller_payout_wallet_mismatch": true,
 	"seller_payout_self_dealing": true, "seller_payout_insufficient_available": true,
 	"seller_payout_already_in_flight": true, "seller_payout_state_invalid": true, "seller_payout_wallet_required": true,
+	"seller_key_not_for_inference": true, "seller_fresh_signin_required": true,
 	// SPEC-006 §5.12 image generation refusals that a retry cannot change.
 	"image_model_not_found": true, "image_edits_unsupported": true, "image_url_delivery_unsupported": true,
 	"image_request_rejected": true, "media_model_unpriced": true, "media_billing_unsupported": true,

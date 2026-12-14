@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/augstar/macprovider-gateway/internal/auth"
 	"github.com/augstar/macprovider-gateway/internal/sellermarket"
 	"github.com/augstar/macprovider-gateway/internal/storage"
 	"github.com/decred/dcrd/dcrec/secp256k1/v4"
@@ -41,6 +42,13 @@ type sellerAPIEnv struct {
 }
 
 func newSellerAPIEnv(t *testing.T, enabled bool) *sellerAPIEnv {
+	t.Helper()
+	return newSellerAPIEnvGitHub(t, enabled, "777")
+}
+
+// newSellerAPIEnvGitHub signs GitHub OAuth flows in as githubID ("777" is
+// the console account's identity).
+func newSellerAPIEnvGitHub(t *testing.T, enabled bool, githubID string) *sellerAPIEnv {
 	t.Helper()
 	e := &sellerAPIEnv{}
 	prov := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -111,7 +119,7 @@ func newSellerAPIEnv(t *testing.T, enabled bool) *sellerAPIEnv {
 			Book: sellermarket.NewOrderBook(store, vault, ledger, 0)}
 		opts = append(opts, WithSellerMarket(e.sm))
 	}
-	h, gw, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, testRouterBackendConfig(coord.URL, prov.URL), opts...)
+	h, gw, _, cfg := newTestHarnessConfig(t, fakeOAuth{identity: auth.OAuthIdentity{ProviderUserID: githubID, Scopes: []string{"read:user"}}}, testRouterBackendConfig(coord.URL, prov.URL), opts...)
 	e.h = h
 	e.console = createAccountAndKey(t, gw, cfg, "acct_seller_console")
 	if err := gw.AddAccountIdentity(context.Background(), storage.AccountIdentity{AccountID: "acct_seller_console", Provider: "github", ProviderUserID: "777", CreatedAt: fixedNow()}); err != nil {
@@ -123,6 +131,11 @@ func newSellerAPIEnv(t *testing.T, enabled bool) *sellerAPIEnv {
 
 func (e *sellerAPIEnv) do(t *testing.T, method, path, key string, body any) (int, map[string]any) {
 	t.Helper()
+	return e.doWith(t, method, path, key, nil, body)
+}
+
+func (e *sellerAPIEnv) doWith(t *testing.T, method, path, key string, hdr map[string]string, body any) (int, map[string]any) {
+	t.Helper()
 	var rd io.Reader
 	if body != nil {
 		raw, _ := json.Marshal(body)
@@ -131,6 +144,9 @@ func (e *sellerAPIEnv) do(t *testing.T, method, path, key string, body any) (int
 	req := httptest.NewRequest(method, path, rd)
 	if key != "" {
 		req.Header.Set("Authorization", "Bearer "+key)
+	}
+	for k, v := range hdr {
+		req.Header.Set(k, v)
 	}
 	rec := httptest.NewRecorder()
 	e.h.ServeHTTP(rec, req)
@@ -165,10 +181,20 @@ func (e *sellerAPIEnv) bindConsoleWallet(t *testing.T) string {
 	t.Helper()
 	priv, _ := secp256k1.GeneratePrivateKey()
 	addr, nonce, sig := e.signedChallenge(t, priv)
-	if status, out := e.do(t, http.MethodPost, "/v1/seller/payout-wallet", e.console, map[string]any{"payout_address": addr, "nonce": nonce, "signature": sig}); status != http.StatusOK || out["payout_address"] != addr {
+	if status, out := e.doWith(t, http.MethodPost, "/v1/seller/payout-wallet", e.console, e.bindTicket(t), map[string]any{"payout_address": addr, "nonce": nonce, "signature": sig}); status != http.StatusOK || out["payout_address"] != addr {
 		t.Fatalf("signed wallet bind: %d %v", status, out)
 	}
 	return addr
+}
+
+// bindTicket is the fresh GitHub sign-in proof the seller_bind OAuth callback returns.
+func (e *sellerAPIEnv) bindTicket(t *testing.T) map[string]string {
+	t.Helper()
+	ticket, err := e.sm.Store.IssueBindTicket(context.Background(), "acct_seller_console", time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return map[string]string{SellerBindTicketHeader: ticket}
 }
 
 func (e *sellerAPIEnv) boundWallet() string {
@@ -334,18 +360,34 @@ func TestSellerAPIPayoutAddressIsPinned(t *testing.T) {
 
 func TestSellerAPIConsoleWalletBindNeedsSignature(t *testing.T) {
 	e := newSellerAPIEnv(t, true)
-	if status, out := e.do(t, http.MethodPost, "/v1/seller/payout-wallet", e.console, map[string]any{"payout_address": sellerAPIWallet}); status != http.StatusBadRequest || errCode(out) != "payout_wallet_signature_required" {
+	priv, _ := secp256k1.GeneratePrivateKey()
+	own, ownNonce, ownSig := e.signedChallenge(t, priv)
+	signed := map[string]any{"payout_address": own, "nonce": ownNonce, "signature": ownSig}
+	for _, hdr := range []map[string]string{nil, {SellerBindTicketHeader: "msbt_bogus"}} {
+		if status, out := e.doWith(t, http.MethodPost, "/v1/seller/payout-wallet", e.console, hdr, signed); status != http.StatusUnauthorized || errCode(out) != "seller_fresh_signin_required" {
+			t.Fatalf("bind without a fresh GitHub sign-in: %d %v", status, out)
+		}
+	}
+	ticket := e.bindTicket(t)
+	if status, out := e.doWith(t, http.MethodPost, "/v1/seller/payout-wallet", e.console, ticket, map[string]any{"payout_address": sellerAPIWallet}); status != http.StatusBadRequest || errCode(out) != "payout_wallet_signature_required" {
 		t.Fatalf("unsigned bind: %d %v", status, out)
 	}
-	priv, _ := secp256k1.GeneratePrivateKey()
-	_, nonce, sig := e.signedChallenge(t, priv)
-	if status, out := e.do(t, http.MethodPost, "/v1/seller/payout-wallet", e.console, map[string]any{"payout_address": sellerAPIWallet, "nonce": nonce, "signature": sig}); status != http.StatusUnauthorized {
+	other, _ := secp256k1.GeneratePrivateKey()
+	_, nonce, sig := e.signedChallenge(t, other)
+	if status, out := e.doWith(t, http.MethodPost, "/v1/seller/payout-wallet", e.console, ticket, map[string]any{"payout_address": sellerAPIWallet, "nonce": nonce, "signature": sig}); status != http.StatusUnauthorized {
 		t.Fatalf("another wallet's signature bound an address: %d %v", status, out)
 	}
 	if e.boundWallet() != "" {
 		t.Fatal("no wallet may be bound without its signature")
 	}
-	addr := e.bindConsoleWallet(t)
+	// Failed checks keep the ticket; a successful bind spends it.
+	if status, out := e.doWith(t, http.MethodPost, "/v1/seller/payout-wallet", e.console, ticket, signed); status != http.StatusOK || out["payout_address"] != own {
+		t.Fatalf("signed bind with a fresh sign-in: %d %v", status, out)
+	}
+	if err := e.sm.Store.CheckBindTicket(context.Background(), ticket[SellerBindTicketHeader], "acct_seller_console", time.Now().UTC()); err == nil {
+		t.Fatal("a bind ticket must be single use")
+	}
+	addr := own
 	if status, _ := e.do(t, http.MethodPost, "/v1/seller/payout-wallet", e.console, map[string]any{"payout_address": addr}); status != http.StatusOK {
 		t.Fatalf("re-sending the bound wallet must be idempotent: %d", status)
 	}
@@ -367,7 +409,7 @@ func TestSellerAPIWalletKeyMintBindsOwnWallet(t *testing.T) {
 	if status, out = e.do(t, http.MethodPost, "/v1/seller/offers", key, map[string]any{"provider_id": e.provider, "api_key": sellerAPIKey, "model": e.model}); status != http.StatusCreated || out["payout_address"] != addr {
 		t.Fatalf("wallet key offer: %d %v", status, out)
 	}
-	if status, out = e.do(t, http.MethodPost, "/v1/chat/completions", key, map[string]any{"model": e.model}); status != http.StatusUnauthorized {
+	if status, out = e.do(t, http.MethodPost, "/v1/chat/completions", key, map[string]any{"model": e.model}); status != http.StatusForbidden || errCode(out) != "seller_key_not_for_inference" {
 		t.Fatalf("seller key on a buyer route: %d %v", status, out)
 	}
 }
@@ -439,7 +481,118 @@ func TestSellerWithdrawIsRateLimited(t *testing.T) {
 			t.Fatalf("withdraw %d: %d %v", i, status, out)
 		}
 	}
-	if status, out := e.do(t, http.MethodPost, "/v1/seller/payouts/withdraw", e.console, body); status != http.StatusTooManyRequests {
+	if status, out := e.do(t, http.MethodPost, "/v1/seller/payouts/withdraw", e.console, body); status != http.StatusTooManyRequests || errCode(out) != "seller_withdraw_rate_limited" {
 		t.Fatalf("withdraw past the per-minute limit: %d %v", status, out)
+	}
+}
+
+// sellerBindOAuth runs /auth/github/start?action=seller_bind and its callback
+// and returns the callback redirect.
+func sellerBindOAuth(t *testing.T, h http.Handler) *url.URL {
+	t.Helper()
+	return sellerBindOAuthTo(t, h, testReturnTo)
+}
+
+func sellerBindOAuthTo(t *testing.T, h http.Handler, returnTo string) *url.URL {
+	t.Helper()
+	start := httptest.NewRecorder()
+	h.ServeHTTP(start, httptest.NewRequest(http.MethodGet, "/auth/github/start?action=seller_bind&return_to="+url.QueryEscape(returnTo)+
+		"&redirect_uri="+url.QueryEscape("https://api.malibu.tech/auth/github/callback"), nil))
+	loc, err := url.Parse(start.Header().Get("Location"))
+	if start.Code != http.StatusFound || err != nil {
+		t.Fatalf("seller_bind start: %d %s", start.Code, start.Body.String())
+	}
+	cbReq := httptest.NewRequest(http.MethodGet, "/auth/github/callback?code=ok&state="+url.QueryEscape(loc.Query().Get("state")), nil)
+	for _, c := range start.Result().Cookies() {
+		cbReq.AddCookie(c)
+	}
+	cb := httptest.NewRecorder()
+	h.ServeHTTP(cb, cbReq)
+	out, err := url.Parse(cb.Header().Get("Location"))
+	if cb.Code != http.StatusFound || err != nil {
+		t.Fatalf("seller_bind callback: %d %s", cb.Code, cb.Body.String())
+	}
+	if out.Query().Get("error") == "" && (cb.Header().Get("Referrer-Policy") != "no-referrer" || !strings.Contains(cb.Header().Get("Cache-Control"), "no-store")) {
+		t.Fatalf("secret-bearing redirect headers: %v", cb.Header())
+	}
+	return out
+}
+
+func fragmentTicket(u *url.URL) string {
+	v, _ := url.ParseQuery(u.Fragment)
+	return v.Get("seller_bind")
+}
+
+func TestSellerBindOAuthIssuesFreshSignInTicket(t *testing.T) {
+	e := newSellerAPIEnv(t, true)
+	back := sellerBindOAuth(t, e.h)
+	ticket := fragmentTicket(back)
+	if !strings.HasPrefix(ticket, sellermarket.SellerBindTicketPrefix) || back.RawQuery != "" {
+		t.Fatalf("seller_bind callback for an existing account must return only a ticket: %s", back)
+	}
+	priv, _ := secp256k1.GeneratePrivateKey()
+	addr, nonce, sig := e.signedChallenge(t, priv)
+	body := map[string]any{"payout_address": addr, "nonce": nonce, "signature": sig}
+	if status, out := e.doWith(t, http.MethodPost, "/v1/seller/payout-wallet", e.console, map[string]string{SellerBindTicketHeader: ticket}, body); status != http.StatusOK || out["payout_address"] != addr {
+		t.Fatalf("bind with the OAuth ticket: %d %v", status, out)
+	}
+	if second := fragmentTicket(sellerBindOAuth(t, e.h)); second == "" || second == ticket {
+		t.Fatalf("each seller_bind sign-in must mint a new ticket: %q", second)
+	}
+}
+
+func TestSellerBindTicketHeaderIsCORSAllowed(t *testing.T) {
+	if !strings.Contains(corsAllowedHeaders, SellerBindTicketHeader) {
+		t.Fatal("a browser client may send the bind ticket cross-origin")
+	}
+}
+
+func TestSellerBindOAuthNeedsMarketplace(t *testing.T) {
+	e := newSellerAPIEnv(t, false)
+	if back := sellerBindOAuth(t, e.h); back.Query().Get("error") != "seller_marketplace_unavailable" || fragmentTicket(back) != "" {
+		t.Fatalf("seller_bind with the marketplace off: %s", back)
+	}
+	// A brand-new GitHub user still gets the first key.
+	n := newSellerAPIEnvGitHub(t, false, "999")
+	if back := sellerBindOAuth(t, n.h); back.Query().Get("handoff") == "" || back.Query().Get("seller_bind_error") != "seller_marketplace_unavailable" || back.Query().Get("error") != "" {
+		t.Fatalf("new account with the marketplace off: %s", back)
+	}
+}
+
+func TestSellerBindOAuthNewAccountGetsKeyAndTicket(t *testing.T) {
+	e := newSellerAPIEnvGitHub(t, true, "888")
+	back := sellerBindOAuth(t, e.h)
+	ticket := fragmentTicket(back)
+	if back.Query().Get("handoff") == "" || !strings.HasPrefix(ticket, sellermarket.SellerBindTicketPrefix) || back.Query().Get("seller_bind") != "" {
+		t.Fatalf("new account seller_bind callback: %s", back)
+	}
+}
+
+func TestSellerBindOAuthDropsPresetReturnParams(t *testing.T) {
+	e := newSellerAPIEnv(t, true)
+	back := sellerBindOAuthTo(t, e.h, testReturnTo+"?keep=1&handoff=evil&seller_bind=evil&error=evil#seller_bind=evil")
+	if back.Query().Get("keep") != "1" || back.Query().Get("handoff") != "" || back.Query().Get("seller_bind") != "" || back.Query().Get("error") != "" ||
+		fragmentTicket(back) == "evil" || !strings.HasPrefix(fragmentTicket(back), sellermarket.SellerBindTicketPrefix) {
+		t.Fatalf("preset return_to params survived: %s", back)
+	}
+}
+
+func TestSellerWalletBoundMessageEscapes(t *testing.T) {
+	m := sellerWalletBoundMessage("a@example.com", "0xAbC<b>", time.Date(2026, 12, 14, 9, 30, 0, 0, time.UTC))
+	if strings.Contains(m.HTML, "<b>") || !strings.Contains(m.Text, "0xAbC<b>") || !strings.Contains(m.Text, "2026-12-14 09:30 UTC") || m.To != "a@example.com" {
+		t.Fatalf("notice: %+v", m)
+	}
+}
+
+func TestOAuthReturnTargetFragments(t *testing.T) {
+	for in, want := range map[string]string{
+		"https://x.test/cb#/auth/callback?a=%2F": "https://x.test/cb#/auth/callback?a=%2F",
+		"https://x.test/cb#seller_bind=evil":     "https://x.test/cb",
+		"https://x.test/cb#a=1&handoff=evil":     "https://x.test/cb",
+	} {
+		u, _, err := returnTarget(in)
+		if err != nil || u.String() != want {
+			t.Fatalf("returnTarget(%q) = %v, %v; want %q", in, u, err, want)
+		}
 	}
 }

@@ -68,8 +68,9 @@ func checkPayoutAddress(ctx context.Context, sm *SellerMarket, a sellerAuth, raw
 }
 
 // handleSellerPayoutWallet binds the seller's payout wallet once. A console
-// seller proves control of the wallet with a signed seller SIWE challenge
-// (POST /auth/challenge for that address); a wallet-signed ml_seller_ key
+// seller proves a fresh GitHub sign-in (X-Malibu-Seller-Bind-Ticket) and
+// control of the wallet with a signed seller SIWE challenge (POST
+// /auth/challenge for that address); a wallet-signed ml_seller_ key
 // already proved its own wallet. A bound wallet is locked: an API key alone
 // can never move earnings to another wallet.
 func (s *Server) handleSellerPayoutWallet(w http.ResponseWriter, r *http.Request, sm *SellerMarket, a sellerAuth) {
@@ -103,13 +104,26 @@ func (s *Server) handleSellerPayoutWallet(w http.ResponseWriter, r *http.Request
 		writeError(w, status, sellerErrType(status), code, msg)
 		return
 	}
+	via := "seller_key"
 	if a.Wallet == "" {
+		// A console seller's first bind needs a fresh GitHub sign-in (the
+		// seller_bind ticket) and a signature from the wallet itself.
+		via = "console"
+		ticket := r.Header.Get(SellerBindTicketHeader)
+		if err := sm.Store.CheckBindTicket(r.Context(), ticket, a.AccountID, s.now().UTC()); err != nil {
+			writeBindTicketError(w, err)
+			return
+		}
 		if strings.TrimSpace(req.Nonce) == "" || strings.TrimSpace(req.Signature) == "" {
 			writeError(w, http.StatusBadRequest, "invalid_request_error", "payout_wallet_signature_required", "Sign a seller challenge with this wallet to bind it")
 			return
 		}
 		if _, err := sellermarket.VerifySIWEChallenge(r.Context(), sm.Store, addr, req.Nonce, req.Signature, s.now().UTC()); err != nil {
 			writeSIWEError(w, err)
+			return
+		}
+		if err := sm.Store.ConsumeBindTicket(r.Context(), ticket, a.AccountID, s.now().UTC()); err != nil {
+			writeBindTicketError(w, err)
 			return
 		}
 	}
@@ -119,6 +133,7 @@ func (s *Server) handleSellerPayoutWallet(w http.ResponseWriter, r *http.Request
 		return
 	}
 	sm.Book.RefreshWallet(r.Context(), a.AccountID)
+	s.sellerWalletBound(r, a.AccountID, wallet.PayoutAddress, via)
 	writeJSON(w, http.StatusOK, map[string]any{"payout_address": wallet.PayoutAddress, "updated_at": wallet.UpdatedAtUTC})
 }
 
@@ -228,7 +243,7 @@ func (s *Server) handleSellerWithdraw(w http.ResponseWriter, r *http.Request, sm
 	}
 	if !sm.allowBudget(&sm.withdraws, a.AccountID, auth.NormalizeIPBucket(s.clientIP(r)), sellerMaxWithdrawsPerMinute, 1, s.now().UTC()) {
 		w.Header().Set("Retry-After", "60")
-		writeError(w, http.StatusTooManyRequests, "rate_limit_error", "seller_payout_velocity_exceeded", "Too many withdrawal requests; wait a minute before retrying")
+		writeError(w, http.StatusTooManyRequests, "rate_limit_error", "seller_withdraw_rate_limited", "Too many withdrawal requests; wait a minute before retrying")
 		return
 	}
 	var amount int64

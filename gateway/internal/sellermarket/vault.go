@@ -22,7 +22,7 @@ const (
 	// It is loaded from the environment or an external KMS and NEVER persisted in the DB.
 	EnvVaultKEK = "MALIBU_SELLER_VAULT_KEK"
 
-	// EnvVaultFingerprintKEK optionally pins the 32-byte HMAC fingerprint key across KEK rotations.
+	// EnvVaultFingerprintKEK is the 32-byte HMAC fingerprint key; required at boot so fingerprints survive KEK rotations.
 	EnvVaultFingerprintKEK = "MALIBU_SELLER_VAULT_FINGERPRINT_KEK"
 
 	envelopeVersion = 1
@@ -119,7 +119,7 @@ func newVaultKeyringWithFP(primaryKID string, keys map[string][]byte, fpSourceKE
 }
 
 // NewVaultFromEnv loads the KEK keyring from MALIBU_SELLER_VAULT_KEK
-// (plus optional MALIBU_SELLER_VAULT_KEK_PREVIOUS and MALIBU_SELLER_VAULT_FINGERPRINT_KEK).
+// and the required MALIBU_SELLER_VAULT_FINGERPRINT_KEK (plus optional MALIBU_SELLER_VAULT_KEK_PREVIOUS).
 func NewVaultFromEnv() (*Vault, error) {
 	return NewVaultFromEnvName(EnvVaultKEK)
 }

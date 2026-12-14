@@ -1,0 +1,850 @@
+package router
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"math"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/augstar/macprovider-gateway/internal/auth"
+	"github.com/augstar/macprovider-gateway/internal/sellermarket"
+)
+
+// SPEC-056 seller marketplace API (/v1/seller/*). Balances, wallets and
+// payouts live only in the Coordinator seller ledger (SPEC-005 Appendix H);
+// the Gateway keeps offers, encrypted keys, health and ml_seller_ keys.
+
+const (
+	sellerMaxBodyBytes        = 64 << 10
+	sellerMaxModelsPerRequest = 20
+	sellerMaxOffersPerAccount = 50
+	sellerMaxProbesPerMinute  = 20
+	sellerMaxProbeRateEntries = 4096
+)
+
+// SellerMarket is the one seller marketplace runtime: the /v1/seller/* API
+// and seller routing share its order book and egress client. Every field is
+// required: without the Coordinator ledger no wallet is bound and nothing pays.
+type SellerMarket struct {
+	Store  *sellermarket.Store
+	Vault  *sellermarket.Vault
+	Book   *sellermarket.OrderBook
+	Prober *sellermarket.Prober
+	Ledger *sellermarket.LedgerClient
+	Client *http.Client // isolated seller egress for routed requests
+
+	probeMu   sync.Mutex
+	probeHits map[string][]time.Time
+}
+
+// WithSellerMarket enables the seller marketplace (see SetSellerMarket).
+func WithSellerMarket(sm *SellerMarket) Option {
+	return func(s *Server) { s.SetSellerMarket(sm) }
+}
+
+// SetSellerMarket installs the seller API and seller routing from one runtime,
+// so offer changes made through the API reach the routing order book. nil
+// (or an incomplete runtime) turns both off.
+func (s *Server) SetSellerMarket(sm *SellerMarket) {
+	if sm != nil && (sm.Store == nil || sm.Vault == nil || sm.Book == nil || sm.Prober == nil || sm.Client == nil || sm.Ledger == nil) {
+		slog.Warn("seller marketplace runtime incomplete; seller API and routing stay off")
+		sm = nil
+	}
+	if sm == nil { // routing off first, then the API
+		s.routerBackend.SetSellerMarketplace(nil, nil)
+		s.sellerMarket.Store(nil)
+		return
+	}
+	s.sellerMarket.Store(sm)
+	s.routerBackend.SetSellerMarketplace(sm.Book, sm.Client)
+}
+
+// allowProbe is a per-seller and per-IP sliding-minute budget for live
+// provider probes, which spend the seller's key and our egress. When the
+// table is full of live entries it refuses instead of forgetting budgets.
+func (sm *SellerMarket) allowProbe(account, ipBucket string, cost int, now time.Time) bool {
+	if cost <= 0 {
+		return true
+	}
+	if cost > sellerMaxProbesPerMinute {
+		return false
+	}
+	cutoff := now.Add(-time.Minute)
+	sm.probeMu.Lock()
+	defer sm.probeMu.Unlock()
+	if sm.probeHits == nil {
+		sm.probeHits = make(map[string][]time.Time)
+	}
+	prune := func(k string) int {
+		kept := sm.probeHits[k][:0]
+		for _, t := range sm.probeHits[k] {
+			if t.After(cutoff) {
+				kept = append(kept, t)
+			}
+		}
+		if len(kept) == 0 {
+			delete(sm.probeHits, k)
+		} else {
+			sm.probeHits[k] = kept
+		}
+		return len(kept)
+	}
+	keys := []string{"acct:" + account, "ip:" + ipBucket}
+	for _, k := range keys {
+		if prune(k)+cost > sellerMaxProbesPerMinute {
+			return false
+		}
+	}
+	if len(sm.probeHits)+len(keys) > sellerMaxProbeRateEntries {
+		for k := range sm.probeHits {
+			prune(k)
+		}
+		if len(sm.probeHits)+len(keys) > sellerMaxProbeRateEntries {
+			return false
+		}
+	}
+	for _, k := range keys {
+		for i := 0; i < cost; i++ {
+			sm.probeHits[k] = append(sm.probeHits[k], now)
+		}
+	}
+	return true
+}
+
+func (s *Server) mountSellerRoutes(mux *http.ServeMux) {
+	route := func(path string, methods ...string) {
+		mux.Handle(path, s.withCORSMethods(methods, s.sellerRoute(methods)))
+	}
+	route("/v1/seller/providers", http.MethodGet)
+	route("/v1/seller/auth/challenge", http.MethodPost)
+	route("/v1/seller/auth/keys", http.MethodPost)
+	route("/v1/seller/offers", http.MethodGet, http.MethodPost)
+	route("/v1/seller/offers/bulk", http.MethodPost)
+	route("/v1/seller/offers/", http.MethodPatch, http.MethodDelete)
+	route("/v1/seller/payout-wallet", http.MethodPost)
+	route("/v1/seller/health-log", http.MethodGet)
+}
+
+// sellerAuth is an authenticated seller: a GitHub console account or the
+// wallet account of a SIWE-minted ml_seller_ key (Wallet set).
+type sellerAuth struct {
+	AccountID string
+	Wallet    string
+}
+
+func (s *Server) sellerRoute(methods []string) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		setNoStoreHeaders(w.Header())
+		allowed := false
+		for _, m := range methods {
+			allowed = allowed || r.Method == m
+		}
+		if !allowed {
+			w.Header().Set("Allow", strings.Join(methods, ", "))
+			writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
+			return
+		}
+		sm := s.sellerMarket.Load()
+		if sm == nil {
+			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "seller_marketplace_unavailable", "Seller marketplace is not enabled")
+			return
+		}
+		path := strings.TrimPrefix(r.URL.Path, "/v1/seller/")
+		switch path {
+		case "providers":
+			writeJSON(w, http.StatusOK, map[string]any{
+				"providers": publicSellerProviders(s.sellerProviders()), "buyback_factor": bpsFactor(sellermarket.DefaultBuybackBps),
+				"min_multiplier": bpsFactor(sellermarket.MinCostMultiplierBps), "max_multiplier": bpsFactor(sellermarket.MaxCostMultiplierBps),
+				"payout_chain_id": 8453, "payout_token": "USDC",
+			})
+			return
+		case "auth/challenge":
+			s.handleSellerChallenge(w, r, sm)
+			return
+		case "auth/keys":
+			s.handleSellerMintKey(w, r, sm)
+			return
+		}
+		a, ok := s.authenticateSeller(w, r, sm)
+		if !ok {
+			return
+		}
+		switch {
+		case path == "offers" && r.Method == http.MethodGet:
+			s.handleSellerListOffers(w, r, sm, a)
+		case path == "offers" || path == "offers/bulk":
+			s.handleSellerCreateOffers(w, r, sm, a, path == "offers/bulk")
+		case strings.HasPrefix(path, "offers/"):
+			s.handleSellerOfferItem(w, r, sm, a, strings.TrimPrefix(path, "offers/"))
+		case path == "payout-wallet":
+			s.handleSellerPayoutWallet(w, r, sm, a)
+		case path == "health-log":
+			events, err := sm.Store.ListHealthLog(r.Context(), a.AccountID, 50)
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, "server_error", "health_log_failed", "Could not load health log")
+				return
+			}
+			if events == nil {
+				events = []sellermarket.HealthLogEvent{}
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"events": events})
+		default:
+			writeError(w, http.StatusNotFound, "invalid_request_error", "not_found", "Not found")
+		}
+	})
+}
+
+// authenticateSeller accepts only a SIWE-minted ml_seller_ key or a GitHub
+// console account key; demo tokens, wallet sessions, budgeted inference
+// sub-keys and accounts without a GitHub identity can never manage offers or
+// withdraw.
+func (s *Server) authenticateSeller(w http.ResponseWriter, r *http.Request, sm *SellerMarket) (sellerAuth, bool) {
+	if token, _ := extractBearerToken(r.Header.Get("Authorization")); sellermarket.IsSellerAPIKey(token) {
+		key, found, err := sellermarket.ValidateSellerAPIKey(r.Context(), sm.Store, token)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "server_error", "seller_auth_failed", "Could not validate seller API key")
+			return sellerAuth{}, false
+		}
+		if !found {
+			writeError(w, http.StatusUnauthorized, "authentication_error", "invalid_seller_key", "Invalid or revoked seller API key")
+			return sellerAuth{}, false
+		}
+		return sellerAuth{AccountID: key.SellerAccount, Wallet: key.WalletAddress}, true
+	}
+	v, ok := s.rejectEphemeralTokensForBilling(w, r)
+	if !ok {
+		return sellerAuth{}, false
+	}
+	ghID, err := s.lookupGitHubUserIDHeader(r.Context(), v.AccountID)
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "seller_auth_unavailable", "Could not verify console identity")
+		return sellerAuth{}, false
+	}
+	if ghID == "" {
+		writeError(w, http.StatusForbidden, "permission_error", "seller_console_auth_required", "Sign in to the console with GitHub, or use a scoped ml_seller_ key")
+		return sellerAuth{}, false
+	}
+	if blocked, err := s.keyRotationBlocked(r.Context(), v.AccountID, v.KeyID, requestID(r)); err != nil {
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "seller_auth_unavailable", "Could not verify key management scope")
+		return sellerAuth{}, false
+	} else if blocked {
+		writeError(w, http.StatusForbidden, "permission_error", "seller_management_key_forbidden", "Budgeted inference keys cannot manage seller offers or payouts")
+		return sellerAuth{}, false
+	}
+	return sellerAuth{AccountID: v.AccountID}, true
+}
+
+// sellerProviders maps the curated allowlist onto Malibu's live, non-TEE
+// catalog by model ID only. Malibu's own upstream URLs and model IDs are never
+// passed in, so neither this list nor offer validation can reveal which
+// vendor serves Malibu a model; upstream IDs come from the curated list.
+func (s *Server) sellerProviders() []sellermarket.ProviderSpec {
+	var hints []sellermarket.CatalogModelHint
+	if s.routerBackend != nil {
+		for _, m := range s.routerBackend.orderedModels() {
+			if !isTEERoutedModel(m) {
+				hints = append(hints, sellermarket.CatalogModelHint{ModelID: m.ID, Aliases: m.Aliases})
+			}
+		}
+	}
+	return sellermarket.BuildCatalogProviders(hints)
+}
+
+// publicSellerProviders is the unauthenticated providers view: model IDs and
+// names only, never the upstream model IDs Malibu routes to.
+func publicSellerProviders(specs []sellermarket.ProviderSpec) []map[string]any {
+	out := make([]map[string]any, 0, len(specs))
+	for _, p := range specs {
+		models := make([]map[string]string, 0, len(p.SupportedModels))
+		for _, m := range p.SupportedModels {
+			models = append(models, map[string]string{"model_id": m.ModelID, "display_name": m.DisplayName})
+		}
+		out = append(out, map[string]any{
+			"id": p.ID, "name": p.Name, "category": p.Category, "base_url": p.BaseURL,
+			"live_routing_supported": p.LiveRoutingSupported, "key_prefix_hint": p.KeyPrefixHint,
+			"requires_region": p.RequiresRegion, "allowed_regions": p.AllowedRegions, "supported_models": models,
+		})
+	}
+	return out
+}
+
+func cmpOr(a, b string) string {
+	if strings.TrimSpace(a) != "" {
+		return strings.TrimSpace(a)
+	}
+	return strings.TrimSpace(b)
+}
+
+// resolveSellerProvider returns the provider with its live catalog models
+// and the validated base URL for region.
+func (s *Server) resolveSellerProvider(providerID, region string) (sellermarket.ProviderSpec, string, string, string) {
+	spec, baseURL, err := sellermarket.ResolveProviderBaseURL(providerID, region)
+	switch {
+	case errors.Is(err, sellermarket.ErrProviderNotSupported):
+		return spec, "", "vendor_not_supported", "That provider isn't on the allowlist."
+	case errors.Is(err, sellermarket.ErrProviderProtocol):
+		return spec, "", "provider_protocol_unsupported", "That provider is not open for live routing yet."
+	case err != nil:
+		return spec, "", "invalid_base_url", "Unsupported region or provider base URL."
+	}
+	spec.SupportedModels = nil
+	for _, p := range s.sellerProviders() {
+		if p.ID == spec.ID {
+			spec.SupportedModels = p.SupportedModels
+		}
+	}
+	return spec, baseURL, "", ""
+}
+
+func decodeSellerJSON(w http.ResponseWriter, r *http.Request, dst any, optional bool) bool {
+	raw, err := io.ReadAll(io.LimitReader(r.Body, sellerMaxBodyBytes+1))
+	if err == nil && len(raw) <= sellerMaxBodyBytes {
+		if optional && len(bytes.TrimSpace(raw)) == 0 {
+			return true
+		}
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.DisallowUnknownFields()
+		if dec.Decode(dst) == nil && dec.Decode(&struct{}{}) == io.EOF {
+			return true
+		}
+	}
+	writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Invalid or oversized JSON request body")
+	return false
+}
+
+func writeSellerLedgerError(w http.ResponseWriter, err error) {
+	var le *sellermarket.LedgerError
+	if !errors.As(err, &le) {
+		le = sellermarket.ErrLedgerUnavailable.(*sellermarket.LedgerError)
+	}
+	writeError(w, le.Status, le.Type, le.Code, le.Message)
+}
+
+func (s *Server) handleSellerChallenge(w http.ResponseWriter, r *http.Request, sm *SellerMarket) {
+	var req struct {
+		Address string `json:"address"`
+	}
+	if !decodeSellerJSON(w, r, &req, false) {
+		return
+	}
+	if _, err := sellermarket.ValidateBaseAddress(req.Address); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_wallet_address", "A valid Base address is required")
+		return
+	}
+	ch, err := sellermarket.CreateSIWEChallenge(r.Context(), sm.Store, req.Address, s.clientIP(r), sellermarket.DefaultMaxChallengesPerIP, s.now().UTC())
+	if errors.Is(err, sellermarket.ErrChallengeRateLimited) {
+		w.Header().Set("Retry-After", "60")
+		writeError(w, http.StatusTooManyRequests, "rate_limit_error", "seller_challenge_rate_limited", "Too many open seller challenges from this IP; retry in a minute")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "server_error", "challenge_store_failed", "Could not create a seller challenge")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"address": ch.WalletAddress, "nonce": ch.Nonce, "message": ch.Message,
+		"chain_id": 8453, "expires_at": ch.ExpiresAt.UTC().Format(time.RFC3339),
+	})
+}
+
+// handleSellerMintKey verifies the SIWE signature, mints a scoped ml_seller_
+// key and binds the verified wallet as the seller's payout wallet.
+func (s *Server) handleSellerMintKey(w http.ResponseWriter, r *http.Request, sm *SellerMarket) {
+	var req struct {
+		Address   string `json:"address"`
+		Nonce     string `json:"nonce"`
+		Signature string `json:"signature"`
+		Label     string `json:"label,omitempty"`
+	}
+	if !decodeSellerJSON(w, r, &req, false) {
+		return
+	}
+	token, key, err := sellermarket.VerifySIWEAndMintKey(r.Context(), sm.Store, req.Address, req.Nonce, req.Signature, req.Label, s.now().UTC())
+	if errors.Is(err, sellermarket.ErrTooManySellerKeys) {
+		writeError(w, http.StatusConflict, "invalid_request_error", "too_many_seller_keys", "Too many active seller keys for this wallet")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusUnauthorized, "authentication_error", "siwe_verification_failed", "Wallet signature verification failed")
+		return
+	}
+	bound := false
+	if current, ok := boundWallet(r.Context(), sm, key.SellerAccount); ok && strings.EqualFold(current, key.WalletAddress) {
+		bound = true // already bound; a rebind could fail while a payout is in flight
+	} else if ok && current == "" {
+		if _, err := sm.Ledger.BindWallet(r.Context(), key.SellerAccount, key.WalletAddress); err == nil {
+			bound = true
+			sm.Book.RefreshWallet(r.Context(), key.SellerAccount)
+		} else {
+			slog.Warn("seller wallet bind after key mint failed", "request_id", requestID(r), "error", err)
+		}
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"api_key": token, "key_id": key.ID, "key_prefix": key.KeyPrefix, "seller_account_id": key.SellerAccount,
+		"wallet_address": key.WalletAddress, "payout_wallet_bound": bound, "scope": "seller_only",
+		"created_at": key.CreatedAt.UTC().Format(time.RFC3339),
+	})
+}
+
+func writeProbeRateLimited(w http.ResponseWriter) {
+	w.Header().Set("Retry-After", "60")
+	writeError(w, http.StatusTooManyRequests, "rate_limit_error", "seller_probe_rate_limited", "Too many provider key probes; wait a minute before retrying")
+}
+
+func bpsFactor(bps int) float64 { return float64(bps) / sellermarket.BpsDenominator }
+
+func creditsUSD(c int64) float64 { return float64(c) / sellermarket.CreditsPerUSD }
+
+// sellerOfferView is the seller-facing offer: the stored offer plus the USD
+// and factor forms the Console uses. Keys are never serialized.
+type sellerOfferView struct {
+	sellermarket.Offer
+	CostMultiplier float64 `json:"cost_multiplier"`
+	CapDailyUSD    float64 `json:"cap_daily_usd"`
+	TodaySpentUSD  float64 `json:"today_spent_usd"`
+	PayoutAddress  string  `json:"payout_address,omitempty"`
+}
+
+func offerView(o sellermarket.Offer, day, payout string) sellerOfferView {
+	spent := o.DailySpentCredits
+	if o.DailySpentDay != day {
+		spent = 0
+	}
+	return sellerOfferView{Offer: o, CostMultiplier: bpsFactor(o.EffectiveCostBps()), CapDailyUSD: creditsUSD(o.CapDailyCredits), TodaySpentUSD: creditsUSD(spent), PayoutAddress: payout}
+}
+
+// boundWallet returns the seller's Coordinator-bound payout wallet ("" when
+// unbound). ok is false when the ledger cannot answer.
+func boundWallet(ctx context.Context, sm *SellerMarket, account string) (string, bool) {
+	if sm.Ledger == nil {
+		return "", false
+	}
+	sum, err := sm.Ledger.Summary(ctx, account, 1)
+	if err != nil {
+		return "", false
+	}
+	if sum.Wallet == nil {
+		return "", true
+	}
+	return sum.Wallet.PayoutAddress, true
+}
+
+func (s *Server) handleSellerListOffers(w http.ResponseWriter, r *http.Request, sm *SellerMarket, a sellerAuth) {
+	offers, err := sm.Store.ListOffersByAccount(r.Context(), a.AccountID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "server_error", "offers_list_failed", "Could not list seller offers")
+		return
+	}
+	payout, _ := boundWallet(r.Context(), sm, a.AccountID)
+	day := s.now().UTC().Format(time.DateOnly)
+	views := make([]sellerOfferView, 0, len(offers))
+	for _, o := range offers {
+		views = append(views, offerView(o, day, payout))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"offers": views, "payout_address": payout})
+}
+
+// checkPayoutAddress validates a payout address for the seller: a SIWE
+// seller may use only its verified wallet, and nobody may claim the wallet
+// of another SIWE seller account.
+func checkPayoutAddress(ctx context.Context, sm *SellerMarket, a sellerAuth, raw string) (string, int, string, string) {
+	addr, err := sellermarket.ValidateBaseAddress(raw)
+	if err != nil {
+		return "", http.StatusBadRequest, "invalid_payout_address", "A valid Base payout address is required"
+	}
+	if a.Wallet != "" && !strings.EqualFold(addr, a.Wallet) {
+		return "", http.StatusForbidden, "payout_address_mismatch", "A wallet-signed seller key pays out only to its own wallet"
+	}
+	if owner := sellermarket.SellerAccountIDForWallet(addr); owner != a.AccountID {
+		keys, err := sm.Store.ListSellerAPIKeys(ctx, owner)
+		if err != nil {
+			return "", http.StatusInternalServerError, "seller_auth_failed", "Could not verify the payout wallet"
+		}
+		if len(keys) > 0 {
+			return "", http.StatusForbidden, "payout_address_mismatch", "That wallet belongs to another seller account"
+		}
+	}
+	return addr, 0, "", ""
+}
+
+// handleSellerPayoutWallet binds the seller's payout wallet once. A console
+// seller proves control of the wallet with a signed seller SIWE challenge
+// (POST /auth/challenge for that address); a wallet-signed ml_seller_ key
+// already proved its own wallet. A bound wallet is locked: an API key alone
+// can never move earnings to another wallet.
+func (s *Server) handleSellerPayoutWallet(w http.ResponseWriter, r *http.Request, sm *SellerMarket, a sellerAuth) {
+	var req struct {
+		PayoutAddress string `json:"payout_address"`
+		Nonce         string `json:"nonce,omitempty"`
+		Signature     string `json:"signature,omitempty"`
+	}
+	if !decodeSellerJSON(w, r, &req, false) {
+		return
+	}
+	if _, err := sellermarket.ValidateBaseAddress(req.PayoutAddress); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_payout_address", "A valid Base payout address is required")
+		return
+	}
+	bound, ok := boundWallet(r.Context(), sm, a.AccountID)
+	if !ok {
+		writeSellerLedgerError(w, nil)
+		return
+	}
+	if bound != "" {
+		if !strings.EqualFold(bound, strings.TrimSpace(req.PayoutAddress)) {
+			writeError(w, http.StatusConflict, "invalid_request_error", "payout_wallet_locked", "Your payout wallet is already bound and cannot be changed")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"payout_address": bound})
+		return
+	}
+	addr, status, code, msg := checkPayoutAddress(r.Context(), sm, a, req.PayoutAddress)
+	if status != 0 {
+		writeError(w, status, sellerErrType(status), code, msg)
+		return
+	}
+	if a.Wallet == "" {
+		if strings.TrimSpace(req.Nonce) == "" || strings.TrimSpace(req.Signature) == "" {
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "payout_wallet_signature_required", "Sign a seller challenge with this wallet to bind it")
+			return
+		}
+		if _, err := sellermarket.VerifySIWEChallenge(r.Context(), sm.Store, addr, req.Nonce, req.Signature, s.now().UTC()); err != nil {
+			writeError(w, http.StatusUnauthorized, "authentication_error", "siwe_verification_failed", "Wallet signature verification failed")
+			return
+		}
+	}
+	wallet, err := sm.Ledger.BindWallet(r.Context(), a.AccountID, addr)
+	if err != nil {
+		writeSellerLedgerError(w, err)
+		return
+	}
+	sm.Book.RefreshWallet(r.Context(), a.AccountID)
+	writeJSON(w, http.StatusOK, map[string]any{"payout_address": wallet.PayoutAddress, "updated_at": wallet.UpdatedAtUTC})
+}
+
+func sellerErrType(status int) string {
+	switch {
+	case status == http.StatusForbidden:
+		return "permission_error"
+	case status == http.StatusTooManyRequests:
+		return "rate_limit_error"
+	case status >= 500:
+		return "server_error"
+	}
+	return "invalid_request_error"
+}
+
+type createOfferReq struct {
+	ProviderID     string   `json:"provider_id"`
+	APIKey         string   `json:"api_key"`
+	Region         string   `json:"region,omitempty"`
+	Project        string   `json:"project,omitempty"`
+	Model          string   `json:"model,omitempty"`
+	Models         []string `json:"models,omitempty"`
+	PricingMode    string   `json:"pricing_mode,omitempty"`
+	CostMultiplier float64  `json:"cost_multiplier,omitempty"`
+	CapDailyUSD    float64  `json:"cap_daily_usd,omitempty"`
+	RPMCap         int      `json:"rpm_cap,omitempty"`
+	ConcurrencyCap int      `json:"concurrency_cap,omitempty"`
+	PayoutAddress  string   `json:"payout_address,omitempty"`
+}
+
+type sellerFailure struct {
+	Model   string `json:"model,omitempty"`
+	Status  int    `json:"status"`
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
+// handleSellerCreateOffers lists one (POST /offers) or several (POST
+// /offers/bulk) offers for one provider key. Each model is live-probed with
+// the key before it enters the order book; the payout wallet is bound in the
+// Coordinator with the first offer and is fixed afterwards.
+func (s *Server) handleSellerCreateOffers(w http.ResponseWriter, r *http.Request, sm *SellerMarket, a sellerAuth, bulk bool) {
+	var req createOfferReq
+	if !decodeSellerJSON(w, r, &req, false) {
+		return
+	}
+	models := []string{req.Model}
+	if bulk {
+		models = nil
+		seen := map[string]bool{}
+		for _, m := range req.Models {
+			if k := strings.ToLower(strings.TrimSpace(m)); k != "" && !seen[k] {
+				seen[k] = true
+				models = append(models, strings.TrimSpace(m))
+			}
+		}
+	}
+	fail := func(f sellerFailure) { writeError(w, f.Status, sellerErrType(f.Status), f.Code, f.Message) }
+	if len(models) == 0 || strings.TrimSpace(models[0]) == "" || len(models) > sellerMaxModelsPerRequest {
+		fail(sellerFailure{Status: http.StatusBadRequest, Code: "invalid_request", Message: fmt.Sprintf("Give 1 to %d models", sellerMaxModelsPerRequest)})
+		return
+	}
+	tmpl, f := s.offerTemplate(a, req)
+	if f != nil {
+		fail(*f)
+		return
+	}
+	bound, ok := boundWallet(r.Context(), sm, a.AccountID)
+	if !ok {
+		writeSellerLedgerError(w, nil)
+		return
+	}
+	// No wallet, no listing: an unpaid offer would serve for free. Only a
+	// wallet-signed key may bind here (its own, already proven wallet).
+	switch {
+	case bound != "" && req.PayoutAddress != "" && !strings.EqualFold(strings.TrimSpace(req.PayoutAddress), bound):
+		fail(sellerFailure{Status: http.StatusForbidden, Code: "payout_address_mismatch", Message: "Offers pay out to your bound Base wallet"})
+		return
+	case bound == "" && a.Wallet == "":
+		fail(sellerFailure{Status: http.StatusPreconditionFailed, Code: "seller_payout_wallet_required", Message: "Bind your Base payout wallet with a wallet signature first"})
+		return
+	}
+	existing, err := sm.Store.ListOffersByAccount(r.Context(), a.AccountID)
+	if err != nil {
+		fail(sellerFailure{Status: http.StatusInternalServerError, Code: "offer_create_failed", Message: "Could not check your offer count"})
+		return
+	}
+	if len(existing)+len(models) > sellerMaxOffersPerAccount {
+		fail(sellerFailure{Status: http.StatusBadRequest, Code: "too_many_offers", Message: fmt.Sprintf("At most %d offers per seller", sellerMaxOffersPerAccount)})
+		return
+	}
+	if !sm.allowProbe(a.AccountID, auth.NormalizeIPBucket(s.clientIP(r)), len(models), s.now().UTC()) {
+		writeProbeRateLimited(w)
+		return
+	}
+	if bound == "" {
+		addr, status, code, msg := checkPayoutAddress(r.Context(), sm, a, cmpOr(req.PayoutAddress, a.Wallet))
+		if status != 0 {
+			fail(sellerFailure{Status: status, Code: code, Message: msg})
+			return
+		}
+		if _, err := sm.Ledger.BindWallet(r.Context(), a.AccountID, addr); err != nil {
+			writeSellerLedgerError(w, err)
+			return
+		}
+		sm.Book.RefreshWallet(r.Context(), a.AccountID)
+		bound = addr
+	}
+	day := s.now().UTC().Format(time.DateOnly)
+	created, failures := []sellerOfferView{}, []sellerFailure{}
+	for _, model := range models {
+		o, f := s.createSellerOffer(r.Context(), sm, tmpl, model, req.APIKey)
+		if f != nil {
+			f.Model = model
+			failures = append(failures, *f)
+			continue
+		}
+		refreshSellerOffer(r, sm, o.ID)
+		created = append(created, offerView(o, day, bound))
+	}
+	if !bulk {
+		if len(failures) > 0 {
+			fail(failures[0])
+			return
+		}
+		writeJSON(w, http.StatusCreated, created[0])
+		return
+	}
+	status := http.StatusCreated
+	if len(created) == 0 {
+		status = failures[0].Status
+	}
+	writeJSON(w, status, map[string]any{"offers": created, "failures": failures})
+}
+
+type offerTmpl struct {
+	sellermarket.Offer
+	spec sellermarket.ProviderSpec
+}
+
+func (s *Server) offerTemplate(a sellerAuth, req createOfferReq) (offerTmpl, *sellerFailure) {
+	bad := func(code, msg string) (offerTmpl, *sellerFailure) {
+		return offerTmpl{}, &sellerFailure{Status: http.StatusBadRequest, Code: code, Message: msg}
+	}
+	if sellermarket.ValidateKeyFormat(req.APIKey) != nil {
+		return bad("invalid_key_format", "The API key format is invalid")
+	}
+	spec, baseURL, code, msg := s.resolveSellerProvider(req.ProviderID, req.Region)
+	if code != "" {
+		return bad(code, msg)
+	}
+	mode := cmpOr(req.PricingMode, sellermarket.PricingModeBuyback)
+	bps := sellermarket.DefaultBuybackBps
+	switch mode {
+	case sellermarket.PricingModeBuyback:
+	case sellermarket.PricingModeCostMultiplier:
+		bps = int(math.Round(req.CostMultiplier * sellermarket.BpsDenominator))
+		if math.IsNaN(req.CostMultiplier) || bps < sellermarket.MinCostMultiplierBps || bps > sellermarket.MaxCostMultiplierBps {
+			return bad("invalid_pricing", fmt.Sprintf("cost_multiplier must be between %.2f and %.2f", bpsFactor(sellermarket.MinCostMultiplierBps), bpsFactor(sellermarket.MaxCostMultiplierBps)))
+		}
+	default:
+		return bad("invalid_pricing", "pricing_mode must be buyback or cost_multiplier")
+	}
+	capCredits, ok := capDailyCredits(req.CapDailyUSD)
+	if !ok {
+		return bad("invalid_offer", "cap_daily_usd is out of range")
+	}
+	if req.RPMCap < 0 || req.ConcurrencyCap < 0 {
+		return bad("invalid_offer", "rpm_cap and concurrency_cap must not be negative")
+	}
+	return offerTmpl{spec: spec, Offer: sellermarket.Offer{
+		SellerAccountID: a.AccountID, ProviderID: spec.ID, BaseURL: baseURL, RouteKind: spec.RouteKind,
+		PricingMode: mode, CostMultiplierBps: bps, CapDailyCredits: capCredits,
+		RPMCap: req.RPMCap, ConcurrencyCap: req.ConcurrencyCap, Status: sellermarket.OfferStatusActive,
+	}}, nil
+}
+
+// capDailyCredits converts a daily cap in USD; 0 means uncapped, so a
+// positive cap too small to be a whole credit is refused, not dropped.
+func capDailyCredits(usd float64) (int64, bool) {
+	if math.IsNaN(usd) || math.IsInf(usd, 0) || usd < 0 || usd*sellermarket.CreditsPerUSD > float64(sellermarket.MaxCapDailyCredits) {
+		return 0, false
+	}
+	c := int64(math.Round(usd * sellermarket.CreditsPerUSD))
+	return c, usd == 0 || c > 0
+}
+
+// probeFailure maps a failed live check to the seller-facing error.
+func probeFailure(pr sellermarket.ProbeResult) *sellerFailure {
+	code, status := cmpOr(pr.ErrorCode, "provider_probe_failed"), http.StatusBadRequest
+	switch code {
+	case "rate_limited":
+		status = http.StatusTooManyRequests
+	case "provider_probe_failed":
+		status = http.StatusBadGateway
+	}
+	return &sellerFailure{Status: status, Code: code, Message: "The live check with this key failed"}
+}
+
+// refreshSellerOffer pushes a changed offer into the routing order book.
+func refreshSellerOffer(r *http.Request, sm *SellerMarket, id string) {
+	if err := sm.Book.Refresh(r.Context(), id); err != nil {
+		slog.Warn("seller order book refresh failed", "request_id", requestID(r), "offer_id", id, "error", err)
+	}
+}
+
+// createSellerOffer probes model with the key and stores the offer. The
+// upstream model ID always comes from Malibu's catalog, never the seller.
+func (s *Server) createSellerOffer(ctx context.Context, sm *SellerMarket, t offerTmpl, model, apiKey string) (sellermarket.Offer, *sellerFailure) {
+	var pm sellermarket.ProviderModel
+	for _, m := range t.spec.SupportedModels {
+		if strings.EqualFold(m.ModelID, model) {
+			pm = m
+		}
+	}
+	if pm.ModelID == "" || strings.TrimSpace(pm.UpstreamModelID) == "" {
+		return sellermarket.Offer{}, &sellerFailure{Status: http.StatusBadRequest, Code: "model_not_supported", Message: "That model is not sold through this provider"}
+	}
+	if pr := sm.Prober.ProbeModel(ctx, t.spec, t.BaseURL, pm, apiKey); !pr.OK {
+		return sellermarket.Offer{}, probeFailure(pr)
+	}
+	id := make([]byte, 8)
+	_, _ = rand.Read(id)
+	o := t.Offer
+	o.ID, o.Model, o.UpstreamModel = "off_"+hex.EncodeToString(id), pm.ModelID, pm.UpstreamModelID
+	enc, err := sm.Vault.Encrypt(apiKey, sellermarket.OfferAAD(o.SellerAccountID, o.ID, o.ProviderID, o.BaseURL))
+	if err != nil {
+		return sellermarket.Offer{}, &sellerFailure{Status: http.StatusInternalServerError, Code: "vault_error", Message: "Could not encrypt the key"}
+	}
+	o.EncryptedKey, o.KeyFingerprint, o.KeyLast4 = enc, sm.Vault.KeyFingerprint(apiKey), sellermarket.KeyLast4(apiKey)
+	created, err := sm.Store.CreateOffer(ctx, o)
+	switch {
+	case errors.Is(err, sellermarket.ErrDuplicateOffer):
+		return sellermarket.Offer{}, &sellerFailure{Status: http.StatusConflict, Code: "duplicate_offer_for_credential", Message: "This key already has an offer for that model"}
+	case errors.Is(err, sellermarket.ErrInvalidOffer):
+		return sellermarket.Offer{}, &sellerFailure{Status: http.StatusBadRequest, Code: "invalid_offer", Message: "Invalid offer"}
+	case err != nil:
+		return sellermarket.Offer{}, &sellerFailure{Status: http.StatusInternalServerError, Code: "offer_create_failed", Message: "Could not create the offer"}
+	}
+	return created, nil
+}
+
+// handleSellerOfferItem: PATCH/DELETE /offers/{id}.
+func (s *Server) handleSellerOfferItem(w http.ResponseWriter, r *http.Request, sm *SellerMarket, a sellerAuth, rest string) {
+	id, action, _ := strings.Cut(rest, "/")
+	notFound := func() {
+		writeError(w, http.StatusNotFound, "invalid_request_error", "offer_not_found", "Offer not found")
+	}
+	day := s.now().UTC().Format(time.DateOnly)
+	switch {
+	case id == "" || action != "":
+		notFound()
+	case action == "" && r.Method == http.MethodPatch:
+		var req struct {
+			PricingMode    *string  `json:"pricing_mode"`
+			CostMultiplier *float64 `json:"cost_multiplier"`
+			CapDailyUSD    *float64 `json:"cap_daily_usd"`
+			RPMCap         *int     `json:"rpm_cap"`
+			ConcurrencyCap *int     `json:"concurrency_cap"`
+			Status         *string  `json:"status"`
+		}
+		if !decodeSellerJSON(w, r, &req, false) {
+			return
+		}
+		invalid := func(msg string) { writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_offer", msg) }
+		if (req.RPMCap != nil && *req.RPMCap < 0) || (req.ConcurrencyCap != nil && *req.ConcurrencyCap < 0) {
+			invalid("rpm_cap and concurrency_cap must not be negative")
+			return
+		}
+		patch := sellermarket.OfferPatch{PricingMode: req.PricingMode, RPMCap: req.RPMCap, ConcurrencyCap: req.ConcurrencyCap, Status: req.Status}
+		if m := req.CostMultiplier; m != nil {
+			bps := int(math.Round(*m * sellermarket.BpsDenominator))
+			if math.IsNaN(*m) || math.IsInf(*m, 0) || bps < sellermarket.MinCostMultiplierBps || bps > sellermarket.MaxCostMultiplierBps {
+				invalid("cost_multiplier is out of range")
+				return
+			}
+			patch.CostMultiplierBps = &bps
+		}
+		if c := req.CapDailyUSD; c != nil {
+			credits, ok := capDailyCredits(*c)
+			if !ok {
+				invalid("cap_daily_usd is out of range")
+				return
+			}
+			patch.CapDailyCredits = &credits
+		}
+		o, err := sm.Store.UpdateOffer(r.Context(), a.AccountID, id, patch)
+		switch {
+		case errors.Is(err, sellermarket.ErrOfferNotFound):
+			notFound()
+			return
+		case errors.Is(err, sellermarket.ErrInvalidOffer):
+			invalid("Invalid offer update")
+			return
+		case err != nil:
+			writeError(w, http.StatusInternalServerError, "server_error", "offer_update_failed", "Could not update the offer")
+			return
+		}
+		sm.Book.Invalidate(id)
+		refreshSellerOffer(r, sm, id)
+		payout, _ := boundWallet(r.Context(), sm, a.AccountID)
+		writeJSON(w, http.StatusOK, offerView(o, day, payout))
+	case action == "" && r.Method == http.MethodDelete:
+		err := sm.Store.DeleteOffer(r.Context(), a.AccountID, id)
+		if errors.Is(err, sellermarket.ErrOfferNotFound) {
+			notFound()
+			return
+		}
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "server_error", "offer_delete_failed", "Could not delete the offer")
+			return
+		}
+		sm.Book.Invalidate(id)
+		writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "id": id})
+	default:
+		w.Header().Set("Allow", "PATCH, DELETE")
+		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
+	}
+}

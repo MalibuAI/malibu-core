@@ -7867,6 +7867,20 @@ func TestBYOMNonSettlementUnavailableIsPermanent(t *testing.T) {
 // the CURRENT known set has no silent gaps, and giving the next audit
 // round a single, greppable checklist to diff a fresh sweep against.
 var gatewayEmittedErrorCodes = []string{
+	// SPEC-056 seller marketplace API.
+	"seller_marketplace_unavailable", "invalid_seller_key", "seller_auth_failed", "seller_auth_unavailable",
+	"seller_console_auth_required", "seller_management_key_forbidden", "siwe_verification_failed", "too_many_seller_keys",
+	"seller_challenge_rate_limited", "seller_probe_rate_limited", "invalid_key", "vendor_not_supported",
+	"no_servable_models", "too_many_models", "invalid_offer", "offer_not_found", "invalid_payout_address",
+	"seller_ledger_invalid", "offers_list_failed", "offer_delete_failed", "offer_restore_failed", "health_log_failed", "vault_error",
+	// Seller codes that reach writeError through probe results, ledger errors and helpers.
+	"offer_create_failed", "offer_update_failed", "provider_probe_failed", "seller_ledger_unavailable",
+	"seller_transfer_verifier_unavailable", "seller_payout_velocity_exceeded", "seller_auth_required",
+	"payout_address_mismatch", "payout_wallet_locked", "payout_wallet_signature_required", "too_many_offers",
+	"invalid_pricing", "model_not_supported", "duplicate_offer_for_credential", "model_mismatch", "invalid_key_format",
+	"provider_protocol_unsupported", "invalid_base_url", "seller_payout_minimum_not_met", "seller_payout_not_found",
+	"seller_payout_wallet_mismatch", "seller_payout_self_dealing", "seller_payout_insufficient_available",
+	"seller_payout_already_in_flight", "seller_payout_state_invalid", "seller_payout_wallet_required",
 	"media_billing_unavailable", "image_upstream_error", "image_upstream_timeout", "image_model_not_found",
 	"image_edits_unsupported", "image_url_delivery_unsupported", "image_request_rejected", "media_model_unpriced",
 	"media_billing_unsupported", "media_charge_unconfirmed",

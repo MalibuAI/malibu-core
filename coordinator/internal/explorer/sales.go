@@ -33,14 +33,17 @@ var salesHoldsRowWindow = 300_000
 
 var salesAccountIDPattern = regexp.MustCompile(`^[A-Za-z0-9_:.@-]{1,128}$`)
 
-// salesRailSQL classifies a credited prepaid_payments row. Card top-ups use
-// payer 'stripe'; EVM payers are 0x addresses (direct transfers carry a
-// 'tx:<hash>' nonce, x402 authorizations a hex nonce); other payers are Tron.
+// salesRailSQL classifies a credited prepaid_payments row by the five billing
+// writers: Stripe top-ups use payer 'stripe'; x402 authorizations a 0x payer
+// and hex nonce; direct and Base HD USDC deposits a 0x payer and 'tx:' nonce;
+// Tron deposits a lowercased base58 payer ('t...') with a non-0x pay_to.
+// Anything else is 'other', so a new source is never counted as an existing rail.
 const salesRailSQL = `CASE
 	WHEN payer = 'stripe' THEN 'card'
-	WHEN payer NOT LIKE '0x%' THEN 'tron'
-	WHEN nonce LIKE 'tx:%' THEN 'usdc_direct'
-	ELSE 'x402' END`
+	WHEN payer LIKE '0x%' AND nonce LIKE 'tx:%' THEN 'usdc_direct'
+	WHEN payer LIKE '0x%' THEN 'x402'
+	WHEN payer LIKE 't%' AND nonce LIKE 'tx:%' AND pay_to NOT LIKE '0x%' THEN 'tron'
+	ELSE 'other' END`
 
 const salesPaidAtSQL = `COALESCE(NULLIF(closed_at_utc, ''), created_at_utc)`
 
@@ -118,6 +121,9 @@ func (Store) Sales(ctx context.Context, q ReadDB, p salesParams) (map[string]any
 	sinceDay := p.now.AddDate(0, 0, -p.days).Format("2006-01-02")
 	topSince := p.now.AddDate(0, 0, -salesTopAccountsDays).Format("2006-01-02")
 	sinceHour := p.now.Add(-time.Duration(p.spendHours) * time.Hour).Format("2006-01-02T15")
+	// prepaid_payments holds one row per deposit (a small table). The paid-at
+	// expression cannot use an index, so these queries scan it; the explorer
+	// query timeout bounds them. Revisit with an index if deposits grow large.
 	credited := ` FROM prepaid_payments WHERE status = 'credited'` + ex
 
 	balances, err := queryMaps(ctx, q, `

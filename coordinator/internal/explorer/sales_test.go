@@ -35,7 +35,8 @@ func seedSales(t *testing.T, db *sql.DB, now time.Time) {
 		{"stripe", "stripe:pi_1", "acct_a", 20 * usd, "credited", 5 * time.Minute},
 		{"0xabc", "tx:0xdead", "acct_b", 50 * usd, "credited", 48 * time.Hour},
 		{"0xabc", "0x1234", "acct_a", 10 * usd, "credited", 10 * 24 * time.Hour},
-		{"tpayer", "tron:1", "acct_c", 5 * usd, "credited", 40 * 24 * time.Hour},
+		{"tpayer", "tx:tron1", "acct_c", 5 * usd, "credited", 40 * 24 * time.Hour},
+		{"mystery", "m1", "acct_d", 2 * usd, "credited", time.Hour},
 		{"stripe", "stripe:pi_2", "acct_internal", 999 * usd, "credited", time.Minute},
 		{"0xabc", "0x9999", "acct_b", 7 * usd, "pending", time.Minute},
 	} {
@@ -98,7 +99,7 @@ func TestSalesSummaryAggregatesPrepaidRails(t *testing.T) {
 		m := r.(map[string]any)
 		byRail[m["rail"].(string)] += m["credits"].(float64)
 	}
-	want := map[string]float64{"card": float64(20 * usd), "usdc_direct": float64(50 * usd), "x402": float64(10 * usd)}
+	want := map[string]float64{"card": float64(20 * usd), "usdc_direct": float64(50 * usd), "x402": float64(10 * usd), "other": float64(2 * usd)}
 	if len(byRail) != len(want) {
 		t.Fatalf("rails=%v want %v", byRail, want)
 	}
@@ -110,8 +111,8 @@ func TestSalesSummaryAggregatesPrepaidRails(t *testing.T) {
 	if got := sumField(t, body["daily_refunds"].([]any), "refunded_credits", nil); got != float64(4*usd) {
 		t.Fatalf("refunds=%v", got)
 	}
-	// acct_a first paid 10d ago, acct_b 2d ago; acct_c (40d) is outside the window.
-	if got := sumField(t, body["new_payers"].([]any), "new_payers", nil); got != 2 {
+	// acct_a first paid 10d ago, acct_b 2d ago, acct_d 1h ago; acct_c (40d) is outside the window.
+	if got := sumField(t, body["new_payers"].([]any), "new_payers", nil); got != 3 {
 		t.Fatalf("new payers=%v", got)
 	}
 	balances := body["balances"].(map[string]any)
@@ -127,11 +128,11 @@ func TestSalesSummaryAggregatesPrepaidRails(t *testing.T) {
 		t.Fatalf("qwen spend=%v", got)
 	}
 	recent := body["recent_payments"].([]any)
-	if len(recent) != 4 || recent[0].(map[string]any)["rail"] != "card" {
+	if len(recent) != 5 || recent[0].(map[string]any)["rail"] != "card" {
 		t.Fatalf("recent=%v", recent)
 	}
 	top := body["top_accounts"].([]any)
-	if len(top) != 2 || top[0].(map[string]any)["account_id"] != "acct_b" {
+	if len(top) != 3 || top[0].(map[string]any)["account_id"] != "acct_b" {
 		t.Fatalf("top=%v", top)
 	}
 	disputes := body["disputes"].([]any)
@@ -151,8 +152,13 @@ func TestSalesWithoutExclusionCountsEveryAccount(t *testing.T) {
 		t.Fatalf("status=%d body=%s", resp.Code, resp.Body.String())
 	}
 	body := decodeObject(t, resp)
-	if got := sumField(t, body["daily_payments"].([]any), "credits", nil); got != float64(1079*usd) {
+	if got := sumField(t, body["daily_payments"].([]any), "credits", nil); got != float64(1081*usd) {
 		t.Fatalf("gross=%v", got)
+	}
+	// The 40-day-old Tron deposit is classified as tron, not other.
+	wide := decodeObject(t, requestExplorer(t, h, http.MethodGet, "/admin/explorer/sales?days=60", "operator-key"))
+	if got := sumField(t, wide["daily_payments"].([]any), "credits", func(m map[string]any) bool { return m["rail"] == "tron" }); got != float64(5*usd) {
+		t.Fatalf("tron=%v rows=%v", got, wide["daily_payments"])
 	}
 	if body["window"].(map[string]any)["days"] != float64(salesDefaultDays) {
 		t.Fatalf("window=%v", body["window"])

@@ -1222,6 +1222,10 @@ Window contract:
 - `top_accounts` always covers the last 30 days. `recent_payments` is the
   latest 50 credited payments regardless of `days`. Both are reported in
   `window`.
+- The `prepaid_payments` queries filter and sort on
+  `COALESCE(NULLIF(closed_at_utc, ''), created_at_utc)`, which no index covers,
+  so they scan the deposits table (one row per deposit). The explorer query
+  timeout bounds them; a large deposit table would need an index.
 - `prepaid_holds` has no time index. The `hourly_spend` scan MUST read at most
   the newest `holds_row_window` rowids before filtering on time. When the
   newest skipped row is still inside the spend window, the response MUST set
@@ -1230,9 +1234,11 @@ Window contract:
   (`window.refunds_dated_by = "latest_refund"`).
 Rail classification (credited `prepaid_payments` rows):
 - `card`: `payer = 'stripe'`.
-- `tron`: payer is not a `0x` address.
-- `usdc_direct`: `0x` payer with a `tx:` nonce.
+- `usdc_direct`: `0x` payer with a `tx:` nonce (direct and Base HD deposits).
 - `x402`: any other `0x` payer.
+- `tron`: lowercased base58 payer (`t...`) with a `tx:` nonce and a non-`0x` `pay_to`.
+- `other`: anything else. A new deposit source MUST NOT be counted as an
+  existing rail.
 Response schema:
 ```json
 {
@@ -1249,10 +1255,10 @@ Response schema:
   },
   "excluded_accounts": 0,
   "balances": {"accounts": 0, "paying_accounts": 0, "paid_credits": 0, "spent_credits": 0},
-  "daily_payments": [{"day": "string", "rail": "card|x402|usdc_direct|tron", "payments": 0, "credits": 0, "payers": 0}],
+  "daily_payments": [{"day": "string", "rail": "card|x402|usdc_direct|tron|other", "payments": 0, "credits": 0, "payers": 0}],
   "daily_refunds": [{"day": "string", "refunded_credits": 0}],
   "new_payers": [{"day": "string", "new_payers": 0}],
-  "recent_payments": [{"ts": "string", "rail": "card|x402|usdc_direct|tron", "credits": 0, "account_id": "string"}],
+  "recent_payments": [{"ts": "string", "rail": "card|x402|usdc_direct|tron|other", "credits": 0, "account_id": "string"}],
   "top_accounts": [{"account_id": "string", "paid_credits": 0, "payments": 0, "last_paid": "string"}],
   "disputes": [{"status": "open|won|lost", "n": 0, "credits": 0, "shortfall_credits": 0}],
   "hourly_spend": [{"hour": "string", "model": "string", "requests": 0, "credits": 0, "accounts": 0}],

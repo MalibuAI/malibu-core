@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -31,6 +32,12 @@ import (
 // every earlier submission is mined on all RPCs; a mined row that cannot be
 // finalized (revert, self-dealing) is parked for the operator and does not
 // block other sellers.
+//
+// Single writer across processes: every tick first renews a DB lease row per
+// treasury (seller_worker_leases), and the submit write re-checks that lease
+// inside its transaction, so of two coordinator colours with the worker
+// enabled only the lease holder can persist, and therefore broadcast, a
+// nonce.
 
 const (
 	defaultSellerWorkerPollInterval   = 30 * time.Second
@@ -39,16 +46,20 @@ const (
 	defaultSellerMaxFeeWei            = 1_000_000_000 // 1 gwei
 	sellerTransferGasLimit            = 80_000
 	sellerWorkerListLimit             = 50
+	sellerWorkerMaxSubmittedPages     = 20
 	sellerWorkerCriticalTimeout       = 30 * time.Second
+	sellerWorkerMinLeaseStale         = 3 * time.Minute
 )
 
 // SellerPayoutLedger is the narrow billing surface the worker drives.
 // *billing.Store satisfies it.
 type SellerPayoutLedger interface {
-	ListSponsoredSellerPayoutsForTreasury(ctx context.Context, status, treasury string, limit int) ([]billing.SellerPayout, error)
+	ListSponsoredSellerPayoutsForTreasuryAfter(ctx context.Context, status, treasury string, after billing.SellerPayoutCursor, limit int) ([]billing.SellerPayout, error)
 	MaxSellerTreasuryNonce(ctx context.Context, treasury string) (int64, error)
 	GetSellerPayout(ctx context.Context, sellerAccountID, payoutID string) (billing.SellerPayout, error)
-	MarkSellerPayoutSubmitted(ctx context.Context, payoutID, txHash string, nonce int64, now time.Time) (billing.SellerPayout, error)
+	MarkSellerPayoutSubmittedLeased(ctx context.Context, payoutID, txHash string, nonce int64, now time.Time, leaseToken string) (billing.SellerPayout, error)
+	AcquireSellerWorkerLease(ctx context.Context, l billing.SellerWorkerLease, staleAfter time.Duration, now time.Time) (billing.SellerWorkerLeaseResult, error)
+	ReleaseSellerWorkerLease(ctx context.Context, treasury, token string) error
 	FailSellerPayoutAndRelease(ctx context.Context, payoutID, reason string, now time.Time) (billing.SellerPayout, error)
 	MarkSellerPayoutPaid(ctx context.Context, payoutID, expectedFrom, txHash string, now time.Time, verifier billing.BaseTransferVerifier) (billing.SellerPayout, error)
 }
@@ -69,6 +80,7 @@ type SellerWorkerConfig struct {
 	MaxFeeWei         int64
 	MaxPerTxCredits   int64
 	InitialNonce      uint64 // expected chain nonce before the ledger has any treasury nonce
+	MinConfirmations  uint64 // block depth (receipt block = 1) before a submission counts as mined
 	Now               func() time.Time
 	Logger            zerolog.Logger
 }
@@ -83,7 +95,11 @@ type SellerWorker struct {
 	cfg       SellerWorkerConfig
 	treasury  string
 	deny      *DenyList
+	lease     billing.SellerWorkerLease
+	stale     time.Duration
+	held      bool
 	signed    map[string]sellerSignedTx // payout_id -> last signed tx (process lifetime only)
+	parked    map[string]time.Time      // payout_id -> when a mined row was last found unfinalizable
 	lastAlert map[sellerAlertKey]time.Time
 }
 
@@ -153,16 +169,33 @@ func NewSellerWorker(cfg SellerWorkerConfig) (*SellerWorker, error) {
 	if cfg.MaxPerTxCredits <= 0 {
 		cfg.MaxPerTxCredits = billing.DefaultMaxSellerPayoutPerTxCredits
 	}
+	if cfg.MinConfirmations < defaultSellerTransferMinConfirmations {
+		cfg.MinConfirmations = defaultSellerTransferMinConfirmations
+	}
 	if cfg.Now == nil {
 		cfg.Now = func() time.Time { return time.Now().UTC() }
 	}
-	return &SellerWorker{cfg: cfg, treasury: tr, deny: deny, signed: map[string]sellerSignedTx{}, lastAlert: map[sellerAlertKey]time.Time{}}, nil
+	token, err := freshLeaseToken()
+	if err != nil {
+		return nil, sellerCfgErr("lease token")
+	}
+	host, _ := os.Hostname()
+	stale := 3 * cfg.PollInterval
+	if stale < sellerWorkerMinLeaseStale {
+		stale = sellerWorkerMinLeaseStale
+	}
+	return &SellerWorker{
+		cfg: cfg, treasury: tr, deny: deny, stale: stale,
+		lease:  billing.SellerWorkerLease{Treasury: tr, Token: token, Host: host, PID: os.Getpid()},
+		signed: map[string]sellerSignedTx{}, parked: map[string]time.Time{}, lastAlert: map[sellerAlertKey]time.Time{},
+	}, nil
 }
 
-// Run polls until ctx is cancelled.
+// Run polls until ctx is cancelled, then releases the lease.
 func (w *SellerWorker) Run(ctx context.Context) {
 	t := time.NewTicker(w.cfg.PollInterval)
 	defer t.Stop()
+	defer w.Release(context.WithoutCancel(ctx))
 	for {
 		if err := w.RunOnce(ctx); err != nil && ctx.Err() == nil {
 			w.cfg.Logger.Warn().Err(err).Str("event", "payout_seller_tick_error").Str("severity", "WARN").Msg("seller payout worker tick failed")
@@ -175,13 +208,29 @@ func (w *SellerWorker) Run(ctx context.Context) {
 	}
 }
 
-// RunOnce confirms submitted payouts, then signs at most one queued payout
-// once every earlier submission has been mined.
+// Release drops this worker's lease (clean shutdown or blue/green handover).
+func (w *SellerWorker) Release(ctx context.Context) {
+	if !w.held {
+		return
+	}
+	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := w.cfg.Ledger.ReleaseSellerWorkerLease(cctx, w.treasury, w.lease.Token); err != nil {
+		w.cfg.Logger.Warn().Err(err).Msg("seller payout worker lease release failed")
+	}
+	w.held = false
+}
+
+// RunOnce renews the cross-process lease, confirms submitted payouts, then
+// signs at most one queued payout once every earlier submission has been mined.
 func (w *SellerWorker) RunOnce(ctx context.Context) error {
 	mu := sellerTreasuryLock(w.treasury)
 	mu.Lock()
 	defer mu.Unlock()
-	sub, err := w.cfg.Ledger.ListSponsoredSellerPayoutsForTreasury(ctx, billing.SellerPayoutStatusSubmitted, w.treasury, sellerWorkerListLimit)
+	if ok, err := w.renewLease(ctx); err != nil || !ok {
+		return err
+	}
+	sub, complete, err := w.listSubmitted(ctx)
 	if err != nil {
 		return err
 	}
@@ -194,29 +243,94 @@ func (w *SellerWorker) RunOnce(ctx context.Context) error {
 			delete(w.signed, pid)
 		}
 	}
+	for pid := range w.parked {
+		if !live[pid] {
+			delete(w.parked, pid)
+		}
+	}
 	for k := range w.lastAlert {
 		if k.pid != "" && !live[k.pid] {
 			delete(w.lastAlert, k)
 		}
 	}
 	now := w.cfg.Now()
-	hold := len(sub) >= sellerWorkerListLimit
+	hold := !complete
 	if hold {
-		w.alertOnce("", "", -1, "payout_seller_backlog", errors.New("submitted backlog at list limit"), now)
+		w.alertOnce("", "", -1, "payout_seller_backlog", errors.New("submitted backlog exceeds the worker scan limit"), now)
 	}
 	for _, p := range sub {
-		if !w.confirm(ctx, p) && !w.mined(ctx, p.TxHash) {
+		if at, ok := w.parked[p.PayoutID]; ok && now.Sub(at) < w.cfg.StuckThreshold {
+			continue // mined but unfinalizable: re-checked once per StuckThreshold
+		}
+		paid, terminal := w.confirm(ctx, p)
+		switch {
+		case paid:
+		case w.mined(ctx, p.TxHash):
+			if terminal { // park only rows finalization refuses; transient errors retry next tick
+				w.parked[p.PayoutID] = now
+			}
+		default:
+			delete(w.parked, p.PayoutID)
 			hold = true
 		}
 	}
 	if hold {
 		return nil
 	}
-	q, err := w.cfg.Ledger.ListSponsoredSellerPayoutsForTreasury(ctx, billing.SellerPayoutStatusQueued, w.treasury, 1)
+	q, err := w.cfg.Ledger.ListSponsoredSellerPayoutsForTreasuryAfter(ctx, billing.SellerPayoutStatusQueued, w.treasury, billing.SellerPayoutCursor{}, 1)
 	if err != nil || len(q) == 0 {
 		return err
 	}
+	// Re-assert the lease right before signing so a long confirm pass cannot
+	// outlive it; the submit write re-checks the lease regardless.
+	if ok, err := w.renewLease(ctx); err != nil || !ok {
+		return err
+	}
 	return w.send(ctx, q[0])
+}
+
+// renewLease takes or renews the treasury lease; false means another process
+// holds it and this tick must not touch the treasury.
+func (w *SellerWorker) renewLease(ctx context.Context) (bool, error) {
+	res, err := w.cfg.Ledger.AcquireSellerWorkerLease(ctx, w.lease, w.stale, w.cfg.Now())
+	if err != nil { // keep w.held: the row may still carry our token and Release must clear it
+		return false, err
+	}
+	if !res.Held {
+		if w.held {
+			w.cfg.Logger.Warn().Str("holder_host", res.HolderHost).Int64("holder_pid", res.HolderPID).Msg("seller payout worker lease lost; standing by")
+		}
+		w.held = false
+		return false, nil
+	}
+	if !w.held {
+		w.cfg.Logger.Info().Bool("taken_over", res.TakenOver).Str("prior_holder_host", res.HolderHost).Int64("prior_holder_pid", res.HolderPID).Msg("seller payout worker lease acquired")
+	}
+	w.held = true
+	return true, nil
+}
+
+// listSubmitted pages through every submitted row (bounded); complete is false
+// when the bound was hit and the worker must hold new sends.
+func (w *SellerWorker) listSubmitted(ctx context.Context) (rows []billing.SellerPayout, complete bool, err error) {
+	var cur billing.SellerPayoutCursor
+	for page := 0; page < sellerWorkerMaxSubmittedPages; page++ {
+		got, err := w.cfg.Ledger.ListSponsoredSellerPayoutsForTreasuryAfter(ctx, billing.SellerPayoutStatusSubmitted, w.treasury, cur, sellerWorkerListLimit)
+		if err != nil {
+			return nil, false, err
+		}
+		rows = append(rows, got...)
+		if len(got) < sellerWorkerListLimit {
+			return rows, true, nil
+		}
+		last := got[len(got)-1]
+		cur = billing.SellerPayoutCursor{RequestedAtUTC: last.RequestedAtUTC, PayoutID: last.PayoutID}
+	}
+	more, err := w.cfg.Ledger.ListSponsoredSellerPayoutsForTreasuryAfter(ctx, billing.SellerPayoutStatusSubmitted, w.treasury, cur, 1)
+	if err != nil {
+		return nil, false, err
+	}
+	return rows, len(more) == 0, nil
 }
 
 // alertOnce pages at most once per StuckThreshold per (payout, event); pid ""
@@ -233,21 +347,22 @@ func (w *SellerWorker) alertOnce(pid, txHash string, nonce int64, event string, 
 		Msg("seller treasury payout needs operator action")
 }
 
-// confirm finalizes a submitted payout; it reports whether the row is now paid.
-func (w *SellerWorker) confirm(ctx context.Context, p billing.SellerPayout) bool {
+// confirm finalizes a submitted payout. paid reports the row is now paid;
+// terminal reports finalization was refused for a reason a retry won't fix.
+func (w *SellerWorker) confirm(ctx context.Context, p billing.SellerPayout) (paid, terminal bool) {
 	now := w.cfg.Now()
 	_, err := w.cfg.Ledger.MarkSellerPayoutPaid(ctx, p.PayoutID, w.treasury, p.TxHash, now, w.cfg.Verifier)
 	switch {
 	case err == nil:
 		delete(w.signed, p.PayoutID)
 		w.cfg.Logger.Info().Str("event", "payout_seller_paid").Str("severity", "INFO").Str("payout_id", p.PayoutID).Str("tx_hash", p.TxHash).Msg("seller payout confirmed on-chain")
-		return true
+		return true, false
 	case errors.Is(err, billing.ErrSellerTransferVerificationFailed):
 		w.alertOnce(p.PayoutID, p.TxHash, p.TxNonce, "payout_seller_tx_verification_failed", err, now)
-		return false
+		return false, true
 	case !errors.Is(err, billing.ErrSellerTransferVerifierUnavailable):
 		w.alertOnce(p.PayoutID, p.TxHash, p.TxNonce, "payout_seller_confirm_blocked", err, now)
-		return false
+		return false, sellerTerminalMarkErr(err) || errors.Is(err, billing.ErrSellerPayoutStateInvalid)
 	}
 	if !w.mined(ctx, p.TxHash) {
 		if raw := w.signedFor(ctx, p); raw != nil {
@@ -257,14 +372,19 @@ func (w *SellerWorker) confirm(ctx context.Context, p billing.SellerPayout) bool
 	if ts, perr := time.Parse(time.RFC3339Nano, p.UpdatedAtUTC); perr != nil || now.Sub(ts) >= w.cfg.StuckThreshold {
 		w.alertOnce(p.PayoutID, p.TxHash, p.TxNonce, "payout_seller_stuck", err, now)
 	}
-	return false
+	return false, false
 }
 
-// mined reports whether every RPC returns a receipt for txHash (the nonce is consumed).
+// mined reports whether every RPC returns a receipt for txHash at least
+// MinConfirmations deep (the nonce is durably consumed).
 func (w *SellerWorker) mined(ctx context.Context, txHash string) bool {
 	for _, c := range w.cfg.RPCs {
 		r, err := c.TransactionReceipt(ctx, txHash)
 		if err != nil || r == nil || r.BlockNumber == 0 || !strings.EqualFold(r.TxHash, txHash) {
+			return false
+		}
+		head, err := c.BlockNumber(ctx)
+		if err != nil || head < r.BlockNumber || head-r.BlockNumber+1 < w.cfg.MinConfirmations {
 			return false
 		}
 	}
@@ -394,11 +514,14 @@ func (w *SellerWorker) send(ctx context.Context, p billing.SellerPayout) error {
 	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sellerWorkerCriticalTimeout)
 	defer cancel()
 	w.signed[p.PayoutID] = sellerSignedTx{hash: hash, raw: raw}
-	if _, err := w.cfg.Ledger.MarkSellerPayoutSubmitted(cctx, p.PayoutID, hash, int64(nonce), w.cfg.Now()); err != nil {
+	if _, err := w.cfg.Ledger.MarkSellerPayoutSubmittedLeased(cctx, p.PayoutID, hash, int64(nonce), w.cfg.Now(), w.lease.Token); err != nil {
 		cur, gErr := w.cfg.Ledger.GetSellerPayout(cctx, p.SellerAccountID, p.PayoutID)
 		if gErr != nil || cur.Status != billing.SellerPayoutStatusSubmitted || !strings.EqualFold(cur.TxHash, hash) || cur.TxNonce != int64(nonce) {
 			if gErr == nil && cur.Status == billing.SellerPayoutStatusQueued && sellerTerminalMarkErr(err) {
 				return w.fail(cctx, p, "seller_worker_wallet_rejected")
+			}
+			if errors.Is(err, billing.ErrSellerWorkerLeaseLost) {
+				w.held = false
 			}
 			if errors.Is(err, billing.ErrSellerPayoutDuplicateNonce) { // another row holds this treasury nonce
 				w.alertOnce("", "", int64(nonce), "payout_seller_nonce_mismatch", err, w.cfg.Now())
@@ -466,9 +589,9 @@ func (w *SellerWorker) nextNonce(ctx context.Context) (uint64, error) {
 		want = uint64(dbMax) + 1
 	}
 	if chain != want {
-		if chain > want {
-			w.alertOnce("", "", dbMax, "payout_seller_nonce_mismatch", fmt.Errorf("chain pending nonce %d, ledger expects %d", chain, want), w.cfg.Now())
-		}
+		// Either direction stalls payouts: above = key used elsewhere; below =
+		// a mined tx reorged out.
+		w.alertOnce("", "", dbMax, "payout_seller_nonce_mismatch", fmt.Errorf("chain pending nonce %d, ledger expects %d", chain, want), w.cfg.Now())
 		return 0, fmt.Errorf("seller worker: chain pending nonce %d, ledger expects %d", chain, want)
 	}
 	return chain, nil

@@ -14,6 +14,7 @@ import (
 	"github.com/augstar/macprovider-coordinator/internal/billing"
 	"github.com/augstar/macprovider-coordinator/internal/config"
 	"github.com/augstar/macprovider-coordinator/internal/payout"
+	"github.com/augstar/macprovider-coordinator/internal/requestlog"
 	"github.com/augstar/macprovider-coordinator/internal/routedbilling"
 	"github.com/rs/zerolog"
 )
@@ -74,6 +75,52 @@ func TestSellerPayoutRuntimeSignerGate(t *testing.T) {
 	if rt.verifier == nil || rt.signer != nil {
 		t.Fatalf("worker disabled: %+v", rt)
 	}
+	// Seller worker alone, provider payouts off: verifier, signer and routes all run.
+	c = sellerWorkerTestCfg(t, addr)
+	c.Payout.Enabled = false
+	rt = resolveSellerPayoutRuntime(c, zerolog.Nop(), ok)
+	if rt.verifier == nil || rt.signer == nil || len(rt.rpcs) != 2 {
+		t.Fatalf("seller worker must not depend on payout.enabled: %+v", rt)
+	}
+	if _, wrapped := sellerLedgerForRoutes(c, &billing.Store{}).(workerOwnedSellerLedger); !wrapped {
+		t.Fatal("worker-owned routes must not depend on payout.enabled")
+	}
+	// Both off: nothing seller-side runs.
+	c.Payout.SellerWorker.Enabled = false
+	if rt = resolveSellerPayoutRuntime(c, zerolog.Nop(), ok); rt.verifier != nil {
+		t.Fatalf("seller payouts off must stay off: %+v", rt)
+	}
+}
+
+func TestStartSellerPayoutWorkerRefusesSelfSubmitNonceCollision(t *testing.T) {
+	req, err := requestlog.OpenStore(filepath.Join(t.TempDir(), "coordinator.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer req.Close()
+	store, err := billing.NewStore(req.DB())
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := bytes.Repeat([]byte{0x11}, 32)
+	addr, _ := payout.WalletAddressForKey(key)
+	signer, _ := payout.NewLocalFileSignerFromKey(key)
+	c := sellerWorkerTestCfg(t, addr)
+	c.Payout.Enabled, c.Payout.SellerWorker.InitialNonce = false, 5
+	if _, err := req.DB().Exec(`INSERT INTO seller_payouts (payout_id,seller_account_id,payout_address,treasury_address,amount_credits,min_block_number,status,mode,tx_hash,tx_nonce,requested_at_utc,updated_at_utc) VALUES ('x','s','0xAb5801a7D398351b8bE11C439e05C5B3259aeC9B',?,1000000,10,'submitted','self_submit',?,5,'t','t')`, strings.ToLower(addr), "0x"+strings.Repeat("e", 64)); err != nil {
+		t.Fatal(err)
+	}
+	var logs bytes.Buffer
+	rt := resolveSellerPayoutRuntime(c, zerolog.Nop(), func(config.PayoutConfig) (payout.Signer, error) { return signer, nil })
+	if rt.verifier == nil {
+		t.Fatal("runtime must resolve before the collision check")
+	}
+	if done := startSellerPayoutWorker(context.Background(), c, store, &rt, zerolog.New(&logs)); done != nil || rt.verifier != nil {
+		t.Fatal("self_submit nonce collision must keep the worker off and the routes 503")
+	}
+	if !strings.Contains(logs.String(), `"payout_seller_nonce_mismatch"`) || !strings.Contains(logs.String(), `"PAGE"`) {
+		t.Fatalf("collision must page: %s", logs.String())
+	}
 }
 
 func TestLoadSellerTreasurySigner(t *testing.T) {
@@ -127,7 +174,24 @@ func TestLoadSellerTreasurySigner(t *testing.T) {
 			t.Fatalf("provider wallet file reuse must be refused (%s)", prov)
 		}
 	}
-	p.Security.EncryptedWalletPath, p.Security.SellerTreasuryWalletPath = "", ""
+	p.Security.EncryptedWalletPath = ""
+	t.Setenv("CREDENTIALS_DIRECTORY", "")
+	t.Setenv("MACPROVIDER_PAYOUT_WALLET_KEK", "")
+	t.Setenv(sellerTreasuryKEKEnv, hex.EncodeToString(kek))
+	if _, err := loadSellerTreasurySigner(p); err != nil {
+		t.Fatalf("provider payouts off: no provider KEK is fine: %v", err)
+	}
+	p.Enabled = true
+	t.Setenv(sellerTreasuryKEKEnv, hex.EncodeToString(kek))
+	if _, err := loadSellerTreasurySigner(p); err == nil || !strings.Contains(err.Error(), "provider payout KEK unreadable") {
+		t.Fatalf("provider payouts on with unreadable provider KEK must fail closed: %v", err)
+	}
+	p.Security.DevMode = true
+	t.Setenv(sellerTreasuryKEKEnv, hex.EncodeToString(kek))
+	if _, err := loadSellerTreasurySigner(p); err != nil {
+		t.Fatalf("dev-mode provider signer has no KEK to compare: %v", err)
+	}
+	p.Security.SellerTreasuryWalletPath = ""
 	if _, err := loadSellerTreasurySigner(p); err == nil {
 		t.Fatal("empty path must be refused")
 	}
@@ -135,7 +199,7 @@ func TestLoadSellerTreasurySigner(t *testing.T) {
 		t.Fatal("disabled worker must not start")
 	}
 	on := &config.Config{}
-	on.Payout.Enabled, on.Payout.SellerWorker.Enabled = true, true
+	on.Payout.SellerWorker.Enabled = true
 	rt := &sellerPayoutRuntime{verifier: &payout.BaseTransferVerifier{}}
 	if done := startSellerPayoutWorker(context.Background(), on, nil, rt, zerolog.Nop()); done != nil || rt.verifier != nil {
 		t.Fatal("enabled worker that cannot start must clear the verifier (routes 503)")

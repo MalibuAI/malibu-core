@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -474,5 +475,94 @@ func TestSellerTreasuryWorkerQueries(t *testing.T) {
 		t.Fatal(n, err)
 	}
 	_, err = st.MaxSellerTreasuryNonce(ctx, "")
+	we(t, err, ErrSellerLedgerInvalid)
+}
+
+func TestSellerWorkerLease(t *testing.T) {
+	st, ctx := openSL(t, false), context.Background()
+	t0 := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
+	blue := SellerWorkerLease{Treasury: strings.ToUpper(testTr), Token: "blue", Host: "h", PID: 1}
+	green := SellerWorkerLease{Treasury: testTr, Token: "green", Host: "h", PID: 2}
+	acq := func(l SellerWorkerLease, at time.Time) SellerWorkerLeaseResult {
+		t.Helper()
+		r, err := st.AcquireSellerWorkerLease(ctx, l, time.Minute, at)
+		nf(t, err)
+		return r
+	}
+	if r := acq(blue, t0); !r.Held || r.TakenOver {
+		t.Fatalf("fresh acquire = %+v", r)
+	}
+	if r := acq(green, t0.Add(30*time.Second)); r.Held || r.HolderPID != 1 {
+		t.Fatalf("fresh holder must block: %+v", r)
+	}
+	if r := acq(blue, t0.Add(50*time.Second)); !r.Held {
+		t.Fatal("renew failed")
+	}
+	if r := acq(green, t0.Add(100*time.Second)); r.Held {
+		t.Fatal("renewed heartbeat must still block")
+	}
+	ins := func(id, acct, status, mode string, nonce int64, at string) {
+		mx(t, st, `INSERT INTO seller_payouts (`+sellerPayoutCols+`) VALUES (?,?,?,?,1000000,10,?,?,'',?,'',?,?,'')`, id, acct, tA("2"), testTr, status, mode, nonce, at, at)
+	}
+	ins("q1", "s1", "queued", "sponsored", -1, "2026-12-14T00:00:01.000000000Z")
+	_, err := st.MarkSellerPayoutSubmittedLeased(ctx, "q1", tX("a"), 0, t0, "green")
+	we(t, err, ErrSellerWorkerLeaseLost)
+	_, err = st.MarkSellerPayoutSubmittedLeased(ctx, "q1", tX("a"), 0, t0, "")
+	we(t, err, ErrSellerWorkerLeaseLost)
+	if r := acq(green, t0.Add(200*time.Second)); !r.Held || !r.TakenOver {
+		t.Fatalf("stale holder must be taken over: %+v", r)
+	}
+	_, err = st.MarkSellerPayoutSubmittedLeased(ctx, "q1", tX("a"), 0, t0, "blue")
+	we(t, err, ErrSellerWorkerLeaseLost)
+	nf(t, st.ReleaseSellerWorkerLease(ctx, testTr, "blue")) // not the holder: no-op
+	if r := acq(blue, t0.Add(201*time.Second)); r.Held {
+		t.Fatal("release by a non-holder must not drop the lease")
+	}
+	nf(t, st.ReleaseSellerWorkerLease(ctx, testTr, "green"))
+	if r := acq(blue, t0.Add(202*time.Second)); !r.Held || r.TakenOver {
+		t.Fatalf("released lease must be free: %+v", r)
+	}
+	_, err = st.AcquireSellerWorkerLease(ctx, SellerWorkerLease{Treasury: testTr}, time.Minute, t0)
+	we(t, err, ErrSellerLedgerInvalid)
+
+	if _, err := st.db.ExecContext(ctx, `INSERT INTO seller_worker_leases (treasury,holder_token,holder_host,holder_pid,heartbeat_at_utc,acquired_at_utc) VALUES (?,'x','h',1,'t','t')`, "0xAb5801a7D398351b8bE11C439e05C5B3259aeC9B"); err == nil {
+		t.Fatal("mixed-case treasury lease row must be refused")
+	}
+	_, err = st.MarkSellerPayoutSubmittedLeased(ctx, "q1", tX("a"), 0, t0, "blue")
+	we(t, err, ErrSellerLedgerInvariant) // past the fence: unfunded fixture row is refused by the balance check
+}
+
+func TestSellerTreasuryPagingAndSelfSubmitNonces(t *testing.T) {
+	st, ctx := openSL(t, false), context.Background()
+	for i := 0; i < 120; i++ {
+		at := time.Date(2026, 12, 14, 0, 0, i/2, 0, time.UTC).Format(sellerLedgerTimeFormat) // pairs share a timestamp
+		mx(t, st, `INSERT INTO seller_payouts (`+sellerPayoutCols+`) VALUES (?,?,?,?,1000000,10,'submitted','sponsored',?,?,'',?,?,'')`, fmt.Sprintf("p%03d", i), fmt.Sprintf("s%03d", i), tA("2"), testTr, fmt.Sprintf("0x%064x", i+1), i, at, at)
+	}
+	var cur SellerPayoutCursor
+	seen := map[string]bool{}
+	for page := 0; ; page++ {
+		got, err := st.ListSponsoredSellerPayoutsForTreasuryAfter(ctx, SellerPayoutStatusSubmitted, testTr, cur, 50)
+		nf(t, err)
+		for _, p := range got {
+			if seen[p.PayoutID] {
+				t.Fatalf("page %d repeats %s", page, p.PayoutID)
+			}
+			seen[p.PayoutID] = true
+		}
+		if len(got) < 50 {
+			break
+		}
+		cur = SellerPayoutCursor{RequestedAtUTC: got[len(got)-1].RequestedAtUTC, PayoutID: got[len(got)-1].PayoutID}
+	}
+	if len(seen) != 120 {
+		t.Fatalf("paging saw %d of 120 rows", len(seen))
+	}
+	mx(t, st, `INSERT INTO seller_payouts (`+sellerPayoutCols+`) VALUES ('x1','sx',?,?,1000000,10,'paid','self_submit',?,500,'','2026-12-14T00:00:00.000000000Z','2026-12-14T00:00:00.000000000Z','')`, tA("2"), strings.ToUpper(testTr), tX("e"))
+	for _, c := range []struct{ from, want int64 }{{500, 1}, {501, 0}, {0, 1}} {
+		if n, err := st.SelfSubmitTreasuryNoncesFrom(ctx, testTr, c.from); err != nil || n != c.want {
+			t.Fatalf("from %d: %d, %v", c.from, n, err)
+		}
+	}
+	_, err := st.SelfSubmitTreasuryNoncesFrom(ctx, testTr, -1)
 	we(t, err, ErrSellerLedgerInvalid)
 }

@@ -1082,10 +1082,10 @@ func TestGoldenRoutedPromptCacheDiscountInvariant(t *testing.T) {
 }
 
 // bc is the sponsored worker's RPC broadcast (not DB state); the trace sets it only after a persisted submission.
-func snapshotSellerLedgerDB(t *testing.T, st *Store, sAcct string, now time.Time, bc bool) map[string]any {
+func snapshotSellerLedgerDB(t *testing.T, st *Store, sAcct string, now time.Time, bc, fenced bool) map[string]any {
 	t.Helper()
 	ctx := context.Background()
-	var b, e, m, i, p, mb int
+	var b, e, m, i, p, mb, lh int
 	var w, ps string
 	nf(t, st.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM seller_payout_wallets WHERE seller_account_id=?1),COALESCE((SELECT payout_address FROM seller_payout_wallets WHERE seller_account_id=?1),''),(SELECT COUNT(*) FROM seller_earnings WHERE seller_account_id=?1),(SELECT COUNT(*) FROM seller_earnings WHERE seller_account_id=?1 AND mature_at_utc<=?2),(SELECT COUNT(*) FROM seller_payouts WHERE seller_account_id=?1 AND status IN ('queued','submitted')),(SELECT COUNT(*) FROM seller_payouts WHERE seller_account_id=?1 AND status='paid'),COALESCE((SELECT status FROM seller_payouts WHERE seller_account_id=?1 ORDER BY rowid DESC LIMIT 1),'none'),COALESCE((SELECT min_block_number>0 AND status IN ('queued','submitted','paid') FROM seller_payouts WHERE seller_account_id=?1 ORDER BY rowid DESC LIMIT 1),0)`,
 		sAcct, formatSellerLedgerTime(now)).Scan(&b, &w, &e, &m, &i, &p, &ps, &mb))
@@ -1093,7 +1093,9 @@ func snapshotSellerLedgerDB(t *testing.T, st *Store, sAcct string, now time.Time
 	if w != "" {
 		sd = st.withImmediateTx(ctx, func(c *sql.Conn) error { return ensureSellerPayoutWalletSafeTx(ctx, c, sAcct, w) }) == ErrSellerPayoutSelfDealing
 	}
-	return map[string]any{"wallet_bound": b == 1, "earned_units": e, "matured_units": m, "in_flight_units": i, "paid_units": p, "payout_status": ps, "min_block_bound": mb == 1, "self_dealing": sd, "tx_broadcast": bc}
+	nf(t, st.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM seller_worker_leases WHERE treasury=? AND holder_token='g')`, testTr).Scan(&lh))
+	return map[string]any{"wallet_bound": b == 1, "earned_units": e, "matured_units": m, "in_flight_units": i, "paid_units": p, "payout_status": ps, "min_block_bound": mb == 1, "self_dealing": sd, "tx_broadcast": bc,
+		"lease_held": lh == 1, "submit_fenced": fenced}
 }
 
 func TestGoldenDBTrace_SellerLedger(t *testing.T) {
@@ -1102,18 +1104,22 @@ func TestGoldenDBTrace_SellerLedger(t *testing.T) {
 	tm := func(m int) time.Time { return now.Add(time.Duration(m) * time.Minute) }
 	fundBC(t, st, tA("b")[:41]+"9", "0xn-g", b, "0xhg", now)
 	var trace []goldenBillingTraceStep
-	bc := false
-	cur := snapshotSellerLedgerDB(t, st, s, now, bc)
+	bc, fenced := false, false
+	cur := snapshotSellerLedgerDB(t, st, s, now, bc, fenced)
 	step := func(act string, err error) {
 		t.Helper()
 		nf(t, err)
 		switch act {
-		case "QueueSellerPayout", "ReleaseDroppedSubmittedPayout":
+		case "QueueSellerPayout":
+			bc, fenced = false, false
+		case "ReleaseDroppedSubmittedPayout":
 			bc = false
 		case "BroadcastSellerPayoutTx":
 			bc = true
+		case "SubmitSellerPayout": // fenced iff the DB showed this worker holding the lease when it persisted
+			fenced = cur["lease_held"] == true
 		}
-		after := snapshotSellerLedgerDB(t, st, s, now, bc)
+		after := snapshotSellerLedgerDB(t, st, s, now, bc, fenced)
 		trace = append(trace, goldenBillingTraceStep{Action: act, Before: cur, After: after})
 		cur = after
 	}
@@ -1129,10 +1135,20 @@ func TestGoldenDBTrace_SellerLedger(t *testing.T) {
 		return p
 	}
 	sub := func(p SellerPayout, h string, n int64, ts time.Time) {
-		_, err := st.MarkSellerPayoutSubmitted(ctx, p.PayoutID, h, n, ts)
+		_, err := st.MarkSellerPayoutSubmittedLeased(ctx, p.PayoutID, h, n, ts, "g")
 		step("SubmitSellerPayout", err)
 	}
+	_, err = st.AcquireSellerWorkerLease(ctx, SellerWorkerLease{Treasury: tr, Token: "g", Host: "h", PID: 1}, time.Hour, now)
+	step("AcquireSellerWorkerLease", err)
+	refused := func(p SellerPayout, tok string, want error) { // a refused submit changes no modeled state
+		_, err := st.MarkSellerPayoutSubmittedLeased(ctx, p.PayoutID, tX("f"), 9, now, tok)
+		we(t, err, want)
+		if got := snapshotSellerLedgerDB(t, st, s, now, bc, fenced); got["payout_status"] != "queued" {
+			t.Fatalf("refused submit persisted: %v", got)
+		}
+	}
 	q1 := qPay(now, 100)
+	refused(q1, "other-colour", ErrSellerWorkerLeaseLost)
 	_, err = st.FailSellerPayoutAndRelease(ctx, q1.PayoutID, "pre", tm(1))
 	step("FailQueuedPayout", err)
 	q2 := qPay(tm(2), 101)

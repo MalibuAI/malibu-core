@@ -4,12 +4,17 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"math/big"
+	"path/filepath"
+	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/augstar/macprovider-coordinator/internal/billing"
+	"github.com/augstar/macprovider-coordinator/internal/requestlog"
 	"github.com/rs/zerolog"
 )
 
@@ -29,16 +34,42 @@ type swLedger struct {
 	failed   map[string]string
 	maxNonce int64
 	onMark   func()
+	holder   string // lease token
+	lists    int
 }
 
-func (l *swLedger) ListSponsoredSellerPayoutsForTreasury(_ context.Context, status, tr string, limit int) ([]billing.SellerPayout, error) {
+func (l *swLedger) ListSponsoredSellerPayoutsForTreasuryAfter(_ context.Context, status, tr string, after billing.SellerPayoutCursor, limit int) ([]billing.SellerPayout, error) {
+	l.lists++
 	var out []billing.SellerPayout
-	for _, id := range []string{"p1", "p2", "p3"} {
-		if r, ok := l.rows[id]; ok && r.Status == status && r.Mode == "sponsored" && strings.EqualFold(r.TreasuryAddress, tr) && len(out) < limit {
+	for _, r := range l.rows {
+		if r.Status == status && r.Mode == "sponsored" && strings.EqualFold(r.TreasuryAddress, tr) &&
+			(r.RequestedAtUTC > after.RequestedAtUTC || (r.RequestedAtUTC == after.RequestedAtUTC && r.PayoutID > after.PayoutID)) {
 			out = append(out, *r)
 		}
 	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].RequestedAtUTC != out[j].RequestedAtUTC {
+			return out[i].RequestedAtUTC < out[j].RequestedAtUTC
+		}
+		return out[i].PayoutID < out[j].PayoutID
+	})
+	if len(out) > limit {
+		out = out[:limit]
+	}
 	return out, nil
+}
+func (l *swLedger) AcquireSellerWorkerLease(_ context.Context, ls billing.SellerWorkerLease, _ time.Duration, _ time.Time) (billing.SellerWorkerLeaseResult, error) {
+	if l.holder != "" && l.holder != ls.Token {
+		return billing.SellerWorkerLeaseResult{}, nil
+	}
+	l.holder = ls.Token
+	return billing.SellerWorkerLeaseResult{Held: true}, nil
+}
+func (l *swLedger) ReleaseSellerWorkerLease(_ context.Context, _, tok string) error {
+	if l.holder == tok {
+		l.holder = ""
+	}
+	return nil
 }
 func (l *swLedger) MaxSellerTreasuryNonce(context.Context, string) (int64, error) {
 	return l.maxNonce, nil
@@ -49,10 +80,13 @@ func (l *swLedger) GetSellerPayout(_ context.Context, _, pid string) (billing.Se
 	}
 	return billing.SellerPayout{}, billing.ErrSellerPayoutNotFound
 }
-func (l *swLedger) MarkSellerPayoutSubmitted(_ context.Context, pid, h string, n int64, now time.Time) (billing.SellerPayout, error) {
+func (l *swLedger) MarkSellerPayoutSubmittedLeased(_ context.Context, pid, h string, n int64, now time.Time, tok string) (billing.SellerPayout, error) {
 	*l.ops = append(*l.ops, "mark:"+pid)
 	if l.onMark != nil {
 		l.onMark()
+	}
+	if tok == "" || tok != l.holder {
+		return billing.SellerPayout{}, billing.ErrSellerWorkerLeaseLost
 	}
 	r := l.rows[pid]
 	if l.markErr != nil && !l.markCmt {
@@ -410,6 +444,7 @@ func TestSellerWorkerRestartRebuildsIdenticalTx(t *testing.T) {
 	h.l.paidErr = billing.ErrSellerTransferVerifierUnavailable
 	h.run(t)
 	raw := h.a.sent[0]
+	h.w.Release(context.Background()) // clean shutdown hands the lease over
 	fresh, err := NewSellerWorker(h.w.cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -477,5 +512,165 @@ func TestSellerWorkerDuplicateNoncePages(t *testing.T) {
 	h.run(t)
 	if n := strings.Count(h.logs.String(), `"payout_seller_nonce_mismatch"`); n != 1 || len(h.a.sent) != 0 || h.l.rows["p1"].Status != billing.SellerPayoutStatusQueued {
 		t.Fatalf("alerts=%d sent=%d row=%+v", n, len(h.a.sent), h.l.rows["p1"])
+	}
+}
+
+func TestSellerWorkerShallowReceiptHoldsNextNonce(t *testing.T) {
+	h := newSWHarness(t, swQueued("p1", 5_000_000))
+	s := swQueued("p2", 1_000_000)
+	s.Status, s.TreasuryAddress, s.TxHash, s.TxNonce = billing.SellerPayoutStatusSubmitted, h.signer.FromAddress(), "0x"+strings.Repeat("d", 64), 6
+	h.l.rows["p2"], h.l.maxNonce, h.mined[s.TxHash] = &s, 6, true
+	h.l.paidErr = billing.ErrSellerPayoutSelfDealing
+	h.w.cfg.MinConfirmations = 3 // receipt at 99, head 100: depth 2
+	h.run(t)
+	if h.l.rows["p1"].Status != billing.SellerPayoutStatusQueued || len(h.a.sent) != 0 {
+		t.Fatal("a receipt shallower than MinConfirmations must hold the next nonce")
+	}
+	h.w.cfg.MinConfirmations = 2
+	h.run(t)
+	if h.l.rows["p1"].TxNonce != 7 {
+		t.Fatal("depth 2 meets MinConfirmations 2")
+	}
+}
+
+func TestSellerWorkerTransientConfirmErrorDoesNotPark(t *testing.T) {
+	h := newSWHarness(t)
+	s := swQueued("p2", 1_000_000)
+	s.Status, s.TreasuryAddress, s.TxHash, s.TxNonce = billing.SellerPayoutStatusSubmitted, h.signer.FromAddress(), "0x"+strings.Repeat("d", 64), 6
+	h.l.rows["p2"], h.l.maxNonce, h.mined[s.TxHash] = &s, 6, true
+	h.l.paidErr = errors.New("database is locked")
+	h.run(t)
+	if _, parked := h.w.parked["p2"]; parked {
+		t.Fatal("a transient finalization error must be retried next tick, not parked")
+	}
+	h.l.paidErr = billing.ErrSellerPayoutSelfDealing
+	h.run(t)
+	if _, parked := h.w.parked["p2"]; !parked {
+		t.Fatal("a terminal refusal parks the mined row")
+	}
+}
+
+func TestSellerWorkerStandsByWithoutLease(t *testing.T) {
+	h := newSWHarness(t, swQueued("p1", 5_000_000))
+	h.l.holder = "other-colour"
+	h.run(t)
+	if len(h.ops) != 0 || h.l.lists != 0 {
+		t.Fatalf("non-holder must not list or broadcast: %v", h.ops)
+	}
+}
+
+func TestSellerWorkerLostLeaseNeverBroadcasts(t *testing.T) {
+	h := newSWHarness(t, swQueued("p1", 5_000_000))
+	h.l.onMark = func() { h.l.holder = "taken-over" }
+	h.run(t)
+	if got := strings.Join(h.ops, ","); got != "mark:p1" || h.l.rows["p1"].Status != billing.SellerPayoutStatusQueued || h.w.held {
+		t.Fatalf("fenced persist must not broadcast: %s", got)
+	}
+}
+
+func TestSellerWorkerParkedRowsDoNotStarveQueued(t *testing.T) {
+	h := newSWHarness(t)
+	const parked = 3*sellerWorkerListLimit/2 + 1
+	for i := 0; i < parked; i++ {
+		s := swQueued(fmt.Sprintf("s%03d", i), 1_000_000)
+		s.Status, s.TreasuryAddress, s.TxNonce = billing.SellerPayoutStatusSubmitted, h.signer.FromAddress(), int64(i)
+		s.TxHash, s.RequestedAtUTC = fmt.Sprintf("0x%064x", i+1), swT0.Add(time.Duration(i)*time.Second).Format(time.RFC3339Nano)
+		h.l.rows[s.PayoutID], h.mined[s.TxHash] = &s, true
+	}
+	q := swQueued("q", 2_000_000)
+	q.TreasuryAddress, q.RequestedAtUTC = h.signer.FromAddress(), swT0.Add(time.Hour).Format(time.RFC3339Nano)
+	h.l.rows["q"] = &q
+	h.l.maxNonce, h.a.nonce, h.b.nonce = parked-1, parked, parked
+	h.l.paidErr = billing.ErrSellerPayoutSelfDealing
+	h.run(t)
+	if h.l.rows["q"].Status != billing.SellerPayoutStatusSubmitted || h.l.rows["q"].TxNonce != parked || len(h.a.sent) != 1 {
+		t.Fatalf("queued payout behind %d parked rows must be sent: %+v", parked, h.l.rows["q"])
+	}
+	if strings.Contains(h.logs.String(), `"payout_seller_backlog"`) {
+		t.Fatal("parked rows within the scan bound must not page backlog")
+	}
+	h.ops = nil
+	h.now = h.now.Add(time.Minute)
+	h.run(t)
+	if n := strings.Count(strings.Join(h.ops, ","), "paid?:s"); n != 0 {
+		t.Fatalf("parked rows re-verified %d times inside StuckThreshold", n)
+	}
+}
+
+func TestSellerWorkersShareOneLeaseOnRealStore(t *testing.T) {
+	ctx := context.Background()
+	rl, err := requestlog.OpenStore(filepath.Join(t.TempDir(), "billing.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rl.Close() })
+	db := rl.DB()
+	store, err := billing.NewStore(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := NewLocalFileSignerFromKey(bytes.Repeat([]byte{0x42}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := swT0.Format("2006-01-02T15:04:05.000000000Z")
+	for _, q := range []string{
+		`INSERT INTO seller_earnings (charge_id,hold_id,offer_id,request_id,seller_account_id,amount_credits,created_at_utc,mature_at_utc) VALUES (1,'h1','o1','r1','s1',9000000,'` + st + `','` + st + `')`,
+		`INSERT INTO seller_payouts (payout_id,seller_account_id,payout_address,treasury_address,amount_credits,min_block_number,status,mode,requested_at_utc,updated_at_utc) VALUES ('p1','s1','` + swBuyer + `','` + signer.FromAddress() + `',5000000,90,'queued','sponsored','` + st + `','` + st + `')`,
+	} {
+		if _, err := db.ExecContext(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	type colour struct {
+		w    *SellerWorker
+		a, b *swRPC
+		ops  []string
+	}
+	mk := func(name string) *colour {
+		c := &colour{}
+		rpc := func(l string) *swRPC {
+			return &swRPC{label: name + l, nonce: 7, chainID: BaseMainnetChainID, native: 1e15, usdc: 1e9, ops: &c.ops, mined: map[string]bool{}}
+		}
+		c.a, c.b = rpc("a"), rpc("b")
+		c.w, err = NewSellerWorker(SellerWorkerConfig{Ledger: store, Signer: signer, TreasuryAddress: signer.FromAddress(), ProviderHotWallet: swHot,
+			RPCs: []RPCClient{c.a, c.b}, Verifier: swVerifier{}, Now: func() time.Time { return swT0 }, InitialNonce: 7, Logger: zerolog.Nop()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	blue, green := mk("blue"), mk("green")
+	_ = blue.w.RunOnce(ctx)
+	var wg sync.WaitGroup
+	for _, c := range []*colour{blue, green} {
+		wg.Add(1)
+		go func(c *colour) {
+			defer wg.Done()
+			for i := 0; i < 5; i++ {
+				_ = c.w.RunOnce(ctx)
+			}
+		}(c)
+	}
+	wg.Wait()
+	if len(green.ops) != 0 || len(blue.a.sent) == 0 {
+		t.Fatalf("only the lease holder may broadcast: blue=%d green=%v", len(blue.a.sent), green.ops)
+	}
+	p, err := store.GetSellerPayout(ctx, "s1", "p1")
+	if err != nil || p.TxNonce != 7 || p.Status != billing.SellerPayoutStatusSubmitted {
+		t.Fatalf("p1 = %+v, %v", p, err)
+	}
+	for _, raw := range blue.a.sent {
+		if !strings.EqualFold(TxHash(raw), p.TxHash) {
+			t.Fatal("holder broadcast a tx other than the persisted one")
+		}
+	}
+	blue.w.Release(ctx)
+	_ = green.w.RunOnce(ctx)
+	if len(green.a.sent) != 1 || !strings.EqualFold(TxHash(green.a.sent[0]), p.TxHash) {
+		t.Fatal("after handover the new holder must only rebroadcast the persisted tx")
+	}
+	if _, err := store.MarkSellerPayoutSubmittedLeased(ctx, "p1", p.TxHash, 7, swT0, blue.w.lease.Token); err != nil {
+		t.Fatalf("idempotent re-mark of the same submission: %v", err)
 	}
 }

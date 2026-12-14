@@ -59,6 +59,13 @@
       "retired": false
     },
     {
+      "public_id": "deepseek-v4.1-flash-1214",
+      "catalog_key": "deepseek/deepseek-v4.1-flash-1214",
+      "registry_id": "deepseek/deepseek-v4.1-flash-1214",
+      "resolves_without_table": false,
+      "retired": false
+    },
+    {
       "public_id": "deepseek-v4.1-flash-uncensored",
       "catalog_key": "deepseek/deepseek-v4.1-flash-uncensored",
       "registry_id": "deepseek/deepseek-v4.1-flash-uncensored",

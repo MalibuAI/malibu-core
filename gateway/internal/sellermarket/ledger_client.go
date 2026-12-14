@@ -125,6 +125,7 @@ var ledgerPassthrough = map[string]LedgerError{
 	"seller_payout_insufficient_available": {http.StatusConflict, "invalid_request_error", "seller_payout_insufficient_available", "Insufficient available balance"},
 	"seller_payout_already_in_flight":      {http.StatusConflict, "invalid_request_error", "seller_payout_already_in_flight", "A payout is already in flight"},
 	"seller_payout_state_invalid":          {http.StatusConflict, "invalid_request_error", "seller_payout_state_invalid", "Payout is not in a valid state for this action"},
+	"seller_payout_wallet_locked":          {http.StatusConflict, "invalid_request_error", "payout_wallet_locked", "Your payout wallet is already bound and cannot be changed"},
 	"seller_payout_wallet_required":        {http.StatusPreconditionFailed, "invalid_request_error", "seller_payout_wallet_required", "Bind a Base payout wallet first"},
 	"seller_payout_velocity_exceeded":      {http.StatusTooManyRequests, "rate_limit_error", "seller_payout_velocity_exceeded", "Payout limit reached, try again later"},
 	"seller_transfer_verifier_unavailable": {http.StatusServiceUnavailable, "server_error", "seller_transfer_verifier_unavailable", "Payouts are temporarily unavailable"},
@@ -170,7 +171,8 @@ func isLoopbackHost(host string) bool {
 	return err == nil && addr.Unmap().IsLoopback()
 }
 
-// BindWallet binds (or rebinds) the seller's Base payout wallet.
+// BindWallet binds the seller's Base payout wallet once; the Coordinator
+// refuses a different address with payout_wallet_locked.
 func (c *LedgerClient) BindWallet(ctx context.Context, sellerAccountID, payoutAddress string) (LedgerWallet, error) {
 	addr, err := ValidateBaseAddress(payoutAddress)
 	if err != nil {

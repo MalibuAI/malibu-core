@@ -1732,7 +1732,7 @@
         "verdict": "DECISION_REQUIRED",
         "owner": "@Augustas11",
         "issue": "https://github.com/Augustas11/macprovider/issues/2804",
-        "rationale": "SPEC-056 v0.2.0: the key vault, provider allowlist, prober, order book, seller routing and the public /v1/seller/* Gateway routes are on main, with the Coordinator seller ledger (SPEC-005 Appendix H). The Gateway startup wiring (seller_marketplace.enabled) and the ml_seller_ guard on buyer routes are not yet on main; the seller payout worker is on main but off, and nothing is deployed."
+        "rationale": "SPEC-056 v0.2.1: the key vault, provider allowlist, prober, order book, seller routing and the public /v1/seller/* Gateway routes are on main, with the Coordinator seller ledger (SPEC-005 Appendix H), which locks a bound payout wallet. The Gateway startup wiring (seller_marketplace.enabled) and the ml_seller_ guard on buyer routes are not yet on main; the seller payout worker is on main but off, and nothing is deployed."
       }
     }
   ],

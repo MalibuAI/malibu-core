@@ -473,6 +473,7 @@ func TestLedgerClientErrorMappingFailsClosed(t *testing.T) {
 		pass(429, "seller_payout_velocity_exceeded"),
 		pass(503, "seller_transfer_verifier_unavailable"),
 		pass(503, unavail),
+		{409, coordErr("seller_payout_wallet_locked"), 409, "payout_wallet_locked"},
 		{500, coordErr("seller_ledger_invariant"), 503, unavail},
 		{401, coordErr("unauthorized"), 503, unavail},
 		{404, coordErr("not_found"), 503, unavail},

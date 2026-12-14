@@ -26,25 +26,25 @@
       "prompt_rate_per_mtok": 13500
     }
   },
-  "generated_at": "2026-12-11T12:04:06Z",
+  "generated_at": "2026-12-14T07:47:06Z",
   "global_multiplier_ppm": 1000000,
   "policy_version": "autotune-policy-v1",
   "provider_share_bps": 9000,
   "rows": {
     "anthropic/claude-fable-5.2": {
-      "completion_rate_per_mtok": 21250000,
-      "prompt_cache_hit_rate_per_mtok": 110000,
-      "prompt_rate_per_mtok": 4250000
+      "completion_rate_per_mtok": 30950000,
+      "prompt_cache_hit_rate_per_mtok": 160000,
+      "prompt_rate_per_mtok": 6190000
     },
     "anthropic/claude-opus-5.5": {
-      "completion_rate_per_mtok": 10500000,
-      "prompt_cache_hit_rate_per_mtok": 100000,
-      "prompt_rate_per_mtok": 2100000
+      "completion_rate_per_mtok": 13200000,
+      "prompt_cache_hit_rate_per_mtok": 140000,
+      "prompt_rate_per_mtok": 2640000
     },
     "anthropic/claude-sonnet-5.5": {
-      "completion_rate_per_mtok": 6000000,
-      "prompt_cache_hit_rate_per_mtok": 70000,
-      "prompt_rate_per_mtok": 1200000
+      "completion_rate_per_mtok": 7950000,
+      "prompt_cache_hit_rate_per_mtok": 80000,
+      "prompt_rate_per_mtok": 1590000
     },
     "cognitivecomputations/dolphin-mistral-24b-venice-edition": {
       "completion_rate_per_mtok": 720000,
@@ -62,9 +62,9 @@
       "prompt_rate_per_mtok": 120000
     },
     "deepseek/deepseek-v4-pro-0813": {
-      "completion_rate_per_mtok": 850000,
-      "prompt_cache_hit_rate_per_mtok": 10000,
-      "prompt_rate_per_mtok": 290000
+      "completion_rate_per_mtok": 2590000,
+      "prompt_cache_hit_rate_per_mtok": 100000,
+      "prompt_rate_per_mtok": 1290000
     },
     "deepseek/deepseek-v4.1-flash": {
       "completion_rate_per_mtok": 175000,
@@ -72,14 +72,14 @@
       "prompt_rate_per_mtok": 42000
     },
     "deepseek/deepseek-v4.1-flash-uncensored": {
-      "completion_rate_per_mtok": 480000,
+      "completion_rate_per_mtok": 550000,
       "prompt_cache_hit_rate_per_mtok": 30000,
-      "prompt_rate_per_mtok": 120000
+      "prompt_rate_per_mtok": 150000
     },
     "deepseek/deepseek-v4.1-flash-uncensored-tee": {
-      "completion_rate_per_mtok": 1190000,
-      "prompt_cache_hit_rate_per_mtok": 29000,
-      "prompt_rate_per_mtok": 290000
+      "completion_rate_per_mtok": 1790000,
+      "prompt_cache_hit_rate_per_mtok": 60000,
+      "prompt_rate_per_mtok": 450000
     },
     "default": {
       "completion_rate_per_mtok": 27000,
@@ -127,9 +127,9 @@
       "prompt_rate_per_mtok": 100000
     },
     "moonshotai/kimi-k3": {
-      "completion_rate_per_mtok": 11990000,
-      "prompt_cache_hit_rate_per_mtok": 180000,
-      "prompt_rate_per_mtok": 550000
+      "completion_rate_per_mtok": 9950000,
+      "prompt_cache_hit_rate_per_mtok": 250000,
+      "prompt_rate_per_mtok": 1990000
     },
     "moonshotai/kimi-k3.1-pro": {
       "completion_rate_per_mtok": 2950000,
@@ -137,9 +137,9 @@
       "prompt_rate_per_mtok": 450000
     },
     "moonshotai/kimi-k3.1-pro-uncensored": {
-      "completion_rate_per_mtok": 1600000,
-      "prompt_cache_hit_rate_per_mtok": 100000,
-      "prompt_rate_per_mtok": 400000
+      "completion_rate_per_mtok": 3390000,
+      "prompt_cache_hit_rate_per_mtok": 190000,
+      "prompt_rate_per_mtok": 1690000
     },
     "nemotron-3-nano-30b-a3b": {
       "completion_rate_per_mtok": 160000,
@@ -247,9 +247,9 @@
       "prompt_rate_per_mtok": 112000
     },
     "z-ai/glm-5.2": {
-      "completion_rate_per_mtok": 1090000,
-      "prompt_cache_hit_rate_per_mtok": 60000,
-      "prompt_rate_per_mtok": 390000
+      "completion_rate_per_mtok": 2390000,
+      "prompt_cache_hit_rate_per_mtok": 140000,
+      "prompt_rate_per_mtok": 750000
     },
     "z-ai/glm-5.3": {
       "completion_rate_per_mtok": 2250000,

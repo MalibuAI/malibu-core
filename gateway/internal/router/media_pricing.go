@@ -40,8 +40,13 @@ const (
 	// mediaPricingMaxAge bounds how long a table that could not be
 	// refreshed (transport error, other upstream failure) is still used.
 	mediaPricingMaxAge = 300 * time.Second
-	// mediaPricingFetchTimeout bounds one fetch of the coordinator table.
-	mediaPricingFetchTimeout = 3 * time.Second
+	// mediaPricingFetchTimeout bounds one background fetch of the
+	// coordinator table; mediaPricingColdFetchTimeout bounds the fetch a
+	// listing waits for when the gateway has no usable copy at all.
+	mediaPricingFetchTimeout     = 3 * time.Second
+	mediaPricingColdFetchTimeout = time.Second
+	// mediaRateCardMaxBytes bounds the coordinator document.
+	mediaRateCardMaxBytes = 1 << 20
 	// mediaPricingRetryBackoff spaces fetches after a failure so a
 	// coordinator without the endpoint costs one call per minute.
 	mediaPricingRetryBackoff = time.Minute
@@ -134,6 +139,9 @@ type mediaPricingState struct {
 	readAt   time.Time // last successful read of parsed
 	retryAt  time.Time // no fetch before this after a failure
 	fetching bool
+	// async runs a background refresh; nil means a new goroutine. Tests
+	// set it to run inline.
+	async func(func())
 }
 
 func validMediaCredits(c int64) bool { return c > 0 && c <= mediaPricingMaxUnitCredits }
@@ -151,39 +159,47 @@ func parseMediaRateCard(body []byte) (*mediaPricing, bool) {
 	}
 	out := &mediaPricing{usdPerM: doc.USDPerMillionCredits, digest: doc.Digest, models: make(map[string]mediaRateCardModel, len(doc.Models))}
 	for id, m := range doc.Models {
-		if id == "" || id != strings.ToLower(strings.TrimSpace(id)) {
-			return nil, false
+		// A model entry that does not validate is left out (that model is
+		// listed without pricing); the rest of the table still applies.
+		if validMediaRateCardEntry(id, m) {
+			out.models[id] = m
 		}
-		seen := map[string]bool{}
-		switch m.Kind {
-		case "image":
-			if len(m.Images) == 0 || len(m.Videos) != 0 {
-				return nil, false
-			}
-			for _, r := range m.Images {
-				k := config.NormalizeImageToken(r.Size) + "|" + config.NormalizeImageToken(r.Quality)
-				if !validMediaCredits(r.CreditsPerImage) || seen[k] {
-					return nil, false
-				}
-				seen[k] = true
-			}
-		case "video":
-			if len(m.Videos) == 0 || len(m.Images) != 0 {
-				return nil, false
-			}
-			for _, r := range m.Videos {
-				k := config.NormalizeImageToken(r.Resolution) + "|" + strconv.FormatInt(r.MaxDurationSeconds, 10)
-				if !validMediaCredits(r.CreditsPerSecond) || r.MaxDurationSeconds <= 0 || r.MaxDurationSeconds > mediaPricingMaxSeconds || seen[k] {
-					return nil, false
-				}
-				seen[k] = true
-			}
-		default:
-			return nil, false
-		}
-		out.models[id] = m
 	}
 	return out, true
+}
+
+func validMediaRateCardEntry(id string, m mediaRateCardModel) bool {
+	if id == "" || id != strings.ToLower(strings.TrimSpace(id)) {
+		return false
+	}
+	seen := map[string]bool{}
+	switch m.Kind {
+	case "image":
+		if len(m.Images) == 0 || len(m.Videos) != 0 {
+			return false
+		}
+		for _, r := range m.Images {
+			k := config.NormalizeImageToken(r.Size) + "|" + config.NormalizeImageToken(r.Quality)
+			if !validMediaCredits(r.CreditsPerImage) || seen[k] {
+				return false
+			}
+			seen[k] = true
+		}
+	case "video":
+		if len(m.Videos) == 0 || len(m.Images) != 0 {
+			return false
+		}
+		for _, r := range m.Videos {
+			k := config.NormalizeImageToken(r.Resolution) + "|" + strconv.FormatInt(r.MaxDurationSeconds, 10)
+			if !validMediaCredits(r.CreditsPerSecond) || r.MaxDurationSeconds <= 0 || r.MaxDurationSeconds > mediaPricingMaxSeconds || seen[k] {
+				return false
+			}
+			seen[k] = true
+		}
+	default:
+		return false
+	}
+	return true
 }
 
 // mediaUSD converts credits to USD rounded to whole micro-USD.
@@ -215,14 +231,35 @@ func (s *Server) currentMediaPricing() *mediaPricing {
 		st.mu.Unlock()
 		return p
 	}
+	usable := st.usableLocked(now)
 	if st.fetching || (now.Before(st.retryAt) && st.retryAt.Sub(now) <= mediaPricingRetryBackoff) {
-		p := st.usableLocked(now)
 		st.mu.Unlock()
-		return p
+		return usable
 	}
 	st.fetching = true
+	async := st.async
 	st.mu.Unlock()
 
+	if usable != nil {
+		// Stale but within the hard age bound: answer with it and refresh
+		// off the request path.
+		if async == nil {
+			async = func(f func()) { go f() }
+		}
+		async(func() { s.refreshMediaPricing(mediaPricingFetchTimeout) })
+		return usable
+	}
+	// No usable copy: wait briefly for one rather than list no prices.
+	s.refreshMediaPricing(mediaPricingColdFetchTimeout)
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.usableLocked(mediaPricingNow(s))
+}
+
+// refreshMediaPricing runs one fetch and records its outcome. The caller
+// has set st.fetching.
+func (s *Server) refreshMediaPricing(timeout time.Duration) {
+	st := &s.mediaPricing
 	var parsed *mediaPricing
 	var definitive bool
 	func() {
@@ -234,12 +271,12 @@ func (s *Server) currentMediaPricing() *mediaPricing {
 				parsed, definitive = nil, false
 			}
 		}()
-		ctx, cancel := context.WithTimeout(context.Background(), mediaPricingFetchTimeout)
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
 		parsed, definitive = s.fetchMediaRateCard(ctx)
 	}()
 
-	now = mediaPricingNow(s)
+	now := mediaPricingNow(s)
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	st.fetching = false
@@ -251,7 +288,6 @@ func (s *Server) currentMediaPricing() *mediaPricing {
 	default:
 		st.retryAt = now.Add(mediaPricingRetryBackoff)
 	}
-	return st.usableLocked(now)
 }
 
 // usableLocked returns the cached table while it is within the hard age
@@ -289,7 +325,7 @@ func (s *Server) fetchMediaRateCard(ctx context.Context) (p *mediaPricing, defin
 	default:
 		return nil, false
 	}
-	body, err := readMediaRateCardBody(resp, publicStatsMaxBytes)
+	body, err := readMediaRateCardBody(resp, mediaRateCardMaxBytes)
 	if err != nil {
 		return nil, false
 	}

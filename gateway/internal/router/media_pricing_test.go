@@ -184,6 +184,8 @@ func mediaPricingClockServer(t *testing.T, serve http.HandlerFunc) (*Server, *ti
 	now := time.Unix(1_800_000_000, 0).UTC()
 	s := &Server{client: coord.Client(), now: func() time.Time { return now }}
 	s.cfg.Coordinator.BuyerURL = coord.URL
+	// Background refreshes run inline so the test sees their outcome.
+	s.mediaPricing.async = func(f func()) { f() }
 	return s, &now
 }
 
@@ -222,10 +224,14 @@ func TestMediaPricingRefreshAndStalenessBounds(t *testing.T) {
 	if got := mediaPricingRate(s.currentMediaPricing()); got != 80000 || hits.Load() != 1 {
 		t.Fatalf("within TTL = %d after %d fetches", got, hits.Load())
 	}
-	// After the TTL a price change is picked up.
+	// After the TTL the stale table answers while a background refresh
+	// picks up the change; the next listing has the new price.
 	*now = now.Add(2 * time.Second)
+	if got := mediaPricingRate(s.currentMediaPricing()); got != 80000 {
+		t.Fatalf("stale-while-revalidate answer = %d", got)
+	}
 	if got := mediaPricingRate(s.currentMediaPricing()); got != 90000 {
-		t.Fatalf("after TTL = %d, want the new price", got)
+		t.Fatalf("after refresh = %d, want the new price", got)
 	}
 	// A transport-level failure keeps the last good table, but only until
 	// it is mediaPricingMaxAge old.
@@ -253,11 +259,13 @@ func TestMediaPricingRefreshAndStalenessBounds(t *testing.T) {
 	for _, m := range []string{"404", "invalid"} {
 		mode.Store("ok:70000")
 		*now = now.Add(2 * time.Minute)
+		s.currentMediaPricing() // may answer stale while it refreshes
 		if got := mediaPricingRate(s.currentMediaPricing()); got != 70000 {
 			t.Fatalf("%s: recovery read = %d", m, got)
 		}
 		mode.Store(m)
 		*now = now.Add(61 * time.Second)
+		s.currentMediaPricing() // stale answer; the refresh learns the answer
 		if got := s.currentMediaPricing(); got != nil {
 			t.Fatalf("%s: table kept after a definitive answer", m)
 		}
@@ -280,11 +288,6 @@ func TestMediaPricingFetchIgnoresCallerContext(t *testing.T) {
 func TestParseMediaRateCardRejectsUnusableDocuments(t *testing.T) {
 	for name, body := range map[string]string{
 		"huge rate":     `{"object":"media_rate_card","currency":"usd","usd_per_million_credits":1e305,"models":{}}`,
-		"upper key":     `{"object":"media_rate_card","currency":"usd","usd_per_million_credits":1,"models":{"Img":{"kind":"image","images":[{"size":"s","quality":"q","credits_per_image":1}]}}}`,
-		"dup image row": `{"object":"media_rate_card","currency":"usd","usd_per_million_credits":1,"models":{"i":{"kind":"image","images":[{"size":"s","quality":"q","credits_per_image":1},{"size":"S","quality":"q","credits_per_image":2}]}}}`,
-		"dup video row": `{"object":"media_rate_card","currency":"usd","usd_per_million_credits":1,"models":{"v":{"kind":"video","videos":[{"resolution":"r","max_duration_seconds":5,"credits_per_second":1},{"resolution":"r","max_duration_seconds":5,"credits_per_second":2}]}}}`,
-		"neg credits":   `{"object":"media_rate_card","currency":"usd","usd_per_million_credits":1,"models":{"v":{"kind":"video","videos":[{"resolution":"r","max_duration_seconds":5,"credits_per_second":-1}]}}}`,
-		"bad kind":      `{"object":"media_rate_card","currency":"usd","usd_per_million_credits":1,"models":{"v":{"kind":"audio"}}}`,
 		"not json":      `{`,
 		"wrong object":  `{"object":"rate_card","currency":"usd","usd_per_million_credits":1,"models":{}}`,
 		"wrong cur":     `{"object":"media_rate_card","currency":"eur","usd_per_million_credits":1,"models":{}}`,
@@ -293,6 +296,20 @@ func TestParseMediaRateCardRejectsUnusableDocuments(t *testing.T) {
 	} {
 		if _, ok := parseMediaRateCard([]byte(body)); ok {
 			t.Errorf("%s: parsed", name)
+		}
+	}
+	// A bad model entry is left out; the rest of the table still applies.
+	for _, entry := range []string{
+		`"Img":{"kind":"image","images":[{"size":"s","quality":"q","credits_per_image":1}]}`,
+		`"i":{"kind":"image","images":[{"size":"s","quality":"q","credits_per_image":1},{"size":"S","quality":"q","credits_per_image":2}]}`,
+		`"i":{"kind":"video","videos":[{"resolution":"r","max_duration_seconds":5,"credits_per_second":1},{"resolution":"r","max_duration_seconds":5,"credits_per_second":2}]}`,
+		`"i":{"kind":"video","videos":[{"resolution":"r","max_duration_seconds":5,"credits_per_second":-1}]}`,
+		`"i":{"kind":"audio"}`,
+		`"i":{"kind":"image","images":[]}`,
+	} {
+		p, ok := parseMediaRateCard([]byte(`{"object":"media_rate_card","currency":"usd","usd_per_million_credits":1,"models":{` + entry + `,"good":{"kind":"image","images":[{"size":"s","quality":"q","credits_per_image":5}]}}}`))
+		if !ok || len(p.models) != 1 || p.models["good"].Kind != "image" {
+			t.Fatalf("entry %s: ok=%v models=%v", entry, ok, p)
 		}
 	}
 	// A duration above every tier, or an unpriced size, is left out.

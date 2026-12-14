@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/augstar/macprovider-gateway/internal/auth"
+	"github.com/augstar/macprovider-gateway/internal/notifications"
 	"github.com/augstar/macprovider-gateway/internal/storage"
 )
 
@@ -179,7 +180,7 @@ func operatorBearerAuthorized(headers http.Header, expected string) bool {
 }
 
 func (s *Server) publicPaused(path string) bool {
-	if strings.HasPrefix(path, "/admin/") || path == "/v1/status" || path == "/healthz" || path == "/metrics" {
+	if strings.HasPrefix(path, "/admin/") || path == "/v1/status" || path == "/healthz" || path == "/metrics" || path == notifications.UnsubscribePath {
 		return false
 	}
 	s.mu.RLock()

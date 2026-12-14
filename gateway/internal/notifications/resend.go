@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -92,8 +93,10 @@ func (c ResendClient) BuildResendRequest(msg Message) ([]byte, http.Header, erro
 	return body, h, nil
 }
 
-// Send posts msg to Resend. Errors carry only the HTTP status, never the
-// response body or the recipient.
+// Send posts msg to Resend. A 429 or 5xx answer is retried (at most
+// resendMaxAttempts in all, honoring a short Retry-After); the
+// Idempotency-Key makes a retry of an accepted send a no-op. Errors carry
+// only the HTTP status, never the response body or the recipient.
 func (c ResendClient) Send(ctx context.Context, msg Message) (string, error) {
 	body, headers, err := c.BuildResendRequest(msg)
 	if err != nil {
@@ -106,30 +109,77 @@ func (c ResendClient) Send(ctx context.Context, msg Message) (string, error) {
 	if client == nil {
 		client = &http.Client{Timeout: resendTimeout}
 	}
+	var lastErr error
+	for attempt := 0; attempt < resendMaxAttempts; attempt++ {
+		id, retryAfter, err := c.post(ctx, client, body, headers)
+		if err == nil {
+			return id, nil
+		}
+		lastErr = err
+		if retryAfter < 0 || attempt == resendMaxAttempts-1 {
+			break
+		}
+		t := time.NewTimer(retryAfter)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return "", ctx.Err()
+		case <-t.C:
+		}
+	}
+	return "", lastErr
+}
+
+// post makes one attempt. retryAfter is the wait before a retry, or -1 when
+// the failure is not worth retrying.
+func (c ResendClient) post(ctx context.Context, client *http.Client, body []byte, headers http.Header) (string, time.Duration, error) {
 	ctx, cancel := context.WithTimeout(ctx, resendTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.APIURL, bytes.NewReader(body))
 	if err != nil {
-		return "", err
+		return "", -1, err
 	}
-	req.Header = headers
+	req.Header = headers.Clone()
 	resp, err := client.Do(req)
 	if err != nil {
-		return "", errors.New("resend request failed")
+		return "", resendDefaultBackoff, errors.New("resend request failed")
 	}
 	defer resp.Body.Close()
 	payload, _ := io.ReadAll(io.LimitReader(resp.Body, resendResponseLimit))
+	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
+		return "", retryAfterDelay(resp.Header.Get("Retry-After")), fmt.Errorf("resend status %d", resp.StatusCode)
+	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return "", fmt.Errorf("resend status %d", resp.StatusCode)
+		return "", -1, fmt.Errorf("resend status %d", resp.StatusCode)
 	}
 	var out struct {
 		ID string `json:"id"`
 	}
 	if err := json.Unmarshal(payload, &out); err != nil || out.ID == "" {
-		return "", errors.New("resend response missing id")
+		return "", -1, errors.New("resend response missing id")
 	}
 	if len(out.ID) > 128 {
 		out.ID = out.ID[:128]
 	}
-	return out.ID, nil
+	return out.ID, 0, nil
+}
+
+const (
+	resendMaxAttempts    = 3
+	resendDefaultBackoff = time.Second
+	resendMaxBackoff     = 10 * time.Second
+)
+
+// retryAfterDelay reads a Retry-After seconds value, bounded to
+// resendMaxBackoff; anything else waits resendDefaultBackoff.
+func retryAfterDelay(v string) time.Duration {
+	n, err := strconv.Atoi(strings.TrimSpace(v))
+	if err != nil || n < 0 {
+		return resendDefaultBackoff
+	}
+	d := time.Duration(n) * time.Second
+	if d > resendMaxBackoff {
+		d = resendMaxBackoff
+	}
+	return d
 }

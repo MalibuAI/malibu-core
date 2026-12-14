@@ -154,18 +154,10 @@ func TestQuotaRefillCandidatesEligibilityRules(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Unengaged three times in a row with no usage since the last send.
-	seedRefillAccount(t, s, refillAccount{id: "acct_unengaged", email: "un@example.com"})
-	seedUsage(t, s, "acct_unengaged", refillYesterday, 900_000)
-	if _, err := s.db.Exec(`INSERT INTO email_notification_prefs(account_id, consecutive_unengaged, updated_at) VALUES('acct_unengaged', 3, ?)`, encodeTime(refillNow)); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.db.Exec(`INSERT INTO email_notification_log(account_id, template, day_utc, status, created_at) VALUES('acct_unengaged', 'quota_refill', '2026-12-20', 'sent', ?)`, encodeTime(refillNow)); err != nil {
-		t.Fatal(err)
-	}
-
 	// Count of 3, but the account used the API on or after its last send
-	// day: the count resets and it is eligible.
+	// day (yesterday, a realistic previous send): the count resets and it is
+	// eligible. With the usage rule this always holds, so the unengaged cap
+	// only binds if that rule is relaxed (documented on the query).
 	seedRefillAccount(t, s, refillAccount{id: "acct_reengaged", email: "re@example.com"})
 	seedUsage(t, s, "acct_reengaged", refillYesterday, 900_000)
 	if _, err := s.db.Exec(`INSERT INTO email_notification_prefs(account_id, consecutive_unengaged, updated_at) VALUES('acct_reengaged', 3, ?)`, encodeTime(refillNow)); err != nil {
@@ -311,6 +303,10 @@ func TestUpdateIdentityEmailIfEmpty(t *testing.T) {
 	s := newTestStore(t)
 	seedRefillAccount(t, s, refillAccount{id: "acct_e", email: ""})
 	seedRefillAccount(t, s, refillAccount{id: "acct_f", email: "keep@example.com"})
+	seedRefillAccount(t, s, refillAccount{id: "acct_n", email: "9+me@Users.NoReply.GitHub.com"})
+	if changed, err := s.UpdateIdentityEmailIfEmpty(ctx, "github", "uid-acct_n", "real@example.com"); err != nil || !changed {
+		t.Fatalf("noreply replace changed=%v err=%v", changed, err)
+	}
 	if changed, err := s.UpdateIdentityEmailIfEmpty(ctx, "github", "uid-acct_e", "new@example.com"); err != nil || !changed {
 		t.Fatalf("fill changed=%v err=%v", changed, err)
 	}
@@ -320,7 +316,7 @@ func TestUpdateIdentityEmailIfEmpty(t *testing.T) {
 	if changed, _ := s.UpdateIdentityEmailIfEmpty(ctx, "github", "uid-acct_e", ""); changed {
 		t.Fatal("empty email written")
 	}
-	for id, want := range map[string]string{"acct_e": "new@example.com", "acct_f": "keep@example.com"} {
+	for id, want := range map[string]string{"acct_e": "new@example.com", "acct_f": "keep@example.com", "acct_n": "real@example.com"} {
 		identity, err := s.LookupAccountIdentityByProvider(ctx, id, "github")
 		if err != nil || identity.Email != want {
 			t.Fatalf("%s email=%q err=%v", id, identity.Email, err)
@@ -338,5 +334,22 @@ func TestPruneEmailNotificationLog(t *testing.T) {
 	}
 	if n, err := s.PruneEmailNotificationLog(ctx, "2026-08-01"); err != nil || n != 1 {
 		t.Fatalf("pruned=%d err=%v", n, err)
+	}
+}
+
+func TestQuotaRefillStillEligible(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	seedRefillAccount(t, s, refillAccount{id: "acct_live", email: "l@example.com"})
+	seedRefillAccount(t, s, refillAccount{id: "acct_blk", email: "b@example.com", status: "blocked"})
+	seedRefillAccount(t, s, refillAccount{id: "acct_off", email: "o@example.com"})
+	if err := s.SetQuotaRefillEnabled(ctx, "acct_off", false, refillNow); err != nil {
+		t.Fatal(err)
+	}
+	for id, want := range map[string]bool{"acct_live": true, "acct_blk": false, "acct_off": false, "acct_missing": false} {
+		got, err := s.QuotaRefillStillEligible(ctx, id)
+		if err != nil || got != want {
+			t.Errorf("%s eligible=%v err=%v want %v", id, got, err, want)
+		}
 	}
 }

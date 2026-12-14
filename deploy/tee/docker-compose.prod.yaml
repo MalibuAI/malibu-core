@@ -196,7 +196,7 @@ x-malibu-templates:
       send_minute_utc: 5
       min_tokens_used_yesterday: 500000
       max_consecutive_unengaged: 3
-      rate_limit_per_sec: 5
+      rate_limit_per_sec: 2
       dry_run: false
 
     retry_503:

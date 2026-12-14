@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+
+	"github.com/augstar/macprovider-gateway/internal/notifications"
 )
 
 // BuyerHoldStartEnv, when "1" in the process environment, starts the gateway
@@ -47,10 +49,11 @@ func (s *Server) buyerHoldActive() bool {
 
 // buyerHeld reports whether the hold refuses this request. Operator, health,
 // status and metrics routes are never held, exactly as for the all-public kill
-// switch.
+// switch; neither is the email unsubscribe link (malibu-core#208), which must
+// keep working while buyers are held.
 func (s *Server) buyerHeld(r *http.Request) bool {
 	path := r.URL.Path
-	if strings.HasPrefix(path, "/admin/") || path == "/v1/status" || path == "/healthz" || path == "/metrics" {
+	if strings.HasPrefix(path, "/admin/") || path == "/v1/status" || path == "/healthz" || path == "/metrics" || path == notifications.UnsubscribePath {
 		return false
 	}
 	s.buyerHold.mu.RLock()

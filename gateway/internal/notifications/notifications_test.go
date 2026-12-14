@@ -225,20 +225,13 @@ func newSchedulerHarness(t *testing.T, paid PaidChecker) (*Scheduler, *sqlite.St
 
 func TestSchedulerRunDaySendsOncePerDay(t *testing.T) {
 	paid := func(_ context.Context, id string) (bool, error) {
-		switch id {
-		case "acct_paid":
-			return true, nil
-		case "acct_unknown":
-			return false, errors.New("coordinator down")
-		}
-		return false, nil
+		return id == "acct_paid", nil
 	}
 	sched, store, sender := newSchedulerHarness(t, paid)
 	seedEligible(t, store, "acct_a", "a@example.com", 600_000)
 	seedEligible(t, store, "acct_b", "b@example.com", 700_000)
 	seedEligible(t, store, "acct_low", "low@example.com", 100_000)
 	seedEligible(t, store, "acct_paid", "paid@example.com", 900_000)
-	seedEligible(t, store, "acct_unknown", "unknown@example.com", 900_000)
 	seedEligible(t, store, "acct_fail", "fail@example.com", 900_000)
 	sender.fail["fail@example.com"] = true
 
@@ -247,7 +240,7 @@ func TestSchedulerRunDaySendsOncePerDay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.Candidates != 5 || res.Sent != 2 || res.SkippedPaid != 2 || res.Failed != 1 {
+	if res.Candidates != 4 || res.Sent != 2 || res.SkippedPaid != 1 || res.Failed != 1 {
 		t.Fatalf("result = %+v", res)
 	}
 	if len(sender.msgs) != 2 {
@@ -268,13 +261,113 @@ func TestSchedulerRunDaySendsOncePerDay(t *testing.T) {
 		t.Fatal("bodies missing unsubscribe link")
 	}
 
-	// A second run the same day (restart, retry, other color) sends nothing.
+	// A second run the same day (restart, retry, other color) sends nothing:
+	// sent and failed accounts are claimed; the paid one is checked again.
 	res, err = sched.RunDay(context.Background(), now.Add(2*time.Hour))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if res.Sent != 0 || len(sender.msgs) != 2 {
 		t.Fatalf("second run result=%+v msgs=%d", res, len(sender.msgs))
+	}
+}
+
+func TestSchedulerCoordinatorErrorStopsUnclaimedThenRetries(t *testing.T) {
+	down := true
+	paid := func(_ context.Context, id string) (bool, error) {
+		if down && id == "acct_b" {
+			return false, errors.New("coordinator down")
+		}
+		return false, nil
+	}
+	sched, store, sender := newSchedulerHarness(t, paid)
+	seedEligible(t, store, "acct_a", "a@example.com", 600_000)
+	seedEligible(t, store, "acct_b", "b@example.com", 600_000)
+	seedEligible(t, store, "acct_c", "c@example.com", 600_000)
+	now := time.Date(2026, 12, 14, 0, 5, 0, 0, time.UTC)
+	if _, err := sched.RunDay(context.Background(), now); err == nil {
+		t.Fatal("coordinator error did not stop the run")
+	}
+	if len(sender.msgs) != 1 || sender.msgs[0].To != "a@example.com" {
+		t.Fatalf("msgs = %d", len(sender.msgs))
+	}
+	down = false
+	res, err := sched.RunDay(context.Background(), now.Add(time.Minute))
+	if err != nil || res.Sent != 2 || len(sender.msgs) != 3 {
+		t.Fatalf("retry res=%+v err=%v msgs=%d", res, err, len(sender.msgs))
+	}
+}
+
+func TestSchedulerDryRunTakesNoLock(t *testing.T) {
+	sched, store, sender := newSchedulerHarness(t, nil)
+	seedEligible(t, store, "acct_a", "a@example.com", 600_000)
+	sched.cfg.DryRun = true
+	now := time.Date(2026, 12, 14, 0, 5, 0, 0, time.UTC)
+	res, err := sched.RunDay(context.Background(), now)
+	if err != nil || res.DryRun != 1 || res.Sent != 0 || len(sender.msgs) != 0 {
+		t.Fatalf("dry res=%+v err=%v msgs=%d", res, err, len(sender.msgs))
+	}
+	sched.cfg.DryRun = false
+	res, err = sched.RunDay(context.Background(), now.Add(time.Minute))
+	if err != nil || res.Sent != 1 {
+		t.Fatalf("live after dry res=%+v err=%v", res, err)
+	}
+}
+
+type unsubscribeAfterList struct {
+	*sqlite.Store
+	accountID string
+}
+
+func (u unsubscribeAfterList) QuotaRefillCandidates(ctx context.Context, q storage.QuotaRefillQuery) ([]storage.QuotaRefillCandidate, error) {
+	out, err := u.Store.QuotaRefillCandidates(ctx, q)
+	if err == nil {
+		err = u.Store.SetQuotaRefillEnabled(ctx, u.accountID, false, time.Now())
+	}
+	return out, err
+}
+
+func TestSchedulerRechecksAfterClaim(t *testing.T) {
+	sched, store, sender := newSchedulerHarness(t, nil)
+	seedEligible(t, store, "acct_a", "a@example.com", 600_000)
+	seedEligible(t, store, "acct_b", "b@example.com", 600_000)
+	sched.SetCandidateStore(unsubscribeAfterList{Store: store, accountID: "acct_a"})
+	res, err := sched.RunDay(context.Background(), time.Date(2026, 12, 14, 0, 5, 0, 0, time.UTC))
+	if err != nil || res.NoLongerEligible != 1 || res.Sent != 1 || len(sender.msgs) != 1 || sender.msgs[0].To != "b@example.com" {
+		t.Fatalf("res=%+v err=%v msgs=%d", res, err, len(sender.msgs))
+	}
+}
+
+func TestResendClientRetriesThrottle(t *testing.T) {
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if calls == 1 {
+			w.Header().Set("Retry-After", "0")
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		_, _ = w.Write([]byte(`{"id":"msg_ok"}`))
+	}))
+	defer srv.Close()
+	c := ResendClient{APIURL: srv.URL, APIKey: "k", From: "a@example.com", Client: srv.Client()}
+	id, err := c.Send(context.Background(), testMessage())
+	if err != nil || id != "msg_ok" || calls != 2 {
+		t.Fatalf("id=%q err=%v calls=%d", id, err, calls)
+	}
+	// A 4xx other than 429 is not retried.
+	calls = 0
+	bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	defer bad.Close()
+	c.APIURL, c.Client = bad.URL, bad.Client()
+	if _, err := c.Send(context.Background(), testMessage()); err == nil || calls != 1 {
+		t.Fatalf("400 err=%v calls=%d", err, calls)
+	}
+	if d := retryAfterDelay("999"); d != resendMaxBackoff {
+		t.Fatalf("retry-after cap = %v", d)
 	}
 }
 

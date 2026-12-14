@@ -3,7 +3,7 @@
   "paths": {
     "buyer-auth": {
       "spec_file": "golden/specs/buyer-auth.spec.json",
-      "spec_sha256": "a0144d4f5968d97700925f6fb990b1f243743f0bffc7c3830168b62a450b7d27",
+      "spec_sha256": "4c02d773b1829c8bc05555e3a81f328519e27716953158d1a4aa5cdf6d3e9142",
       "broken_config": "golden/specs/buyer-auth.broken.json",
       "broken_sha256": "ef255780de884b7700458cba5be4fe0e70b0db9f7b2d85d03c98223b916e05f8",
       "modeled_files": [
@@ -47,7 +47,7 @@
     },
     "inference-loop": {
       "spec_file": "golden/specs/inference-loop.spec.json",
-      "spec_sha256": "3ae9f667f7892e9829b16bb936da671ae90c8cb76604b99953e6d0baa3d5b45a",
+      "spec_sha256": "b2e92a671bdacb35640b92f4f6e83d084c28abe1c16cd59edfcbb95f79bcc4ce",
       "broken_config": "golden/specs/inference-loop.broken.json",
       "broken_sha256": "8da9771398d2f8423cf12de46a38f1555dc3f7e76ad99d3410c08a2156d0bf75",
       "modeled_files": [
@@ -58,12 +58,9 @@
         "gateway/internal/router/chat_proxy.go",
         "gateway/internal/router/ehbp.go",
         "gateway/internal/router/ehbp_anthropic_errors.go",
-        "gateway/internal/router/model_slots.go",
-        "gateway/internal/router/relay_blind_success.go",
         "gateway/internal/router/router_backend.go",
         "gateway/internal/router/router_backend_adaptive.go",
         "gateway/internal/router/router_fallback_sort.go",
-        "gateway/internal/router/stake_allowance.go",
         "gateway/internal/router/router_discovery.go",
         "gateway/internal/router/router_snapshot.go",
         "gateway/internal/router/responses.go",
@@ -101,7 +98,7 @@
     },
     "billing-settlement": {
       "spec_file": "golden/specs/billing-settlement.spec.json",
-      "spec_sha256": "a3c6ca45b918d293e08dad66317082c628256b3c5b2080a51152e9aa58a75684",
+      "spec_sha256": "08bde554c48d0fdae3cd19c5d321833b583d824678d4d5552f7462cbef5ec03c",
       "broken_config": "golden/specs/billing-settlement.broken.json",
       "broken_sha256": "3cdee64440cdbf409e223ef11fde795d5d99d6367b5ae6186a217205886fe893",
       "modeled_files": [
@@ -120,7 +117,6 @@
         "coordinator/internal/billing/routed_billing.go",
         "coordinator/internal/billing/media_billing.go",
         "coordinator/internal/billing/hold_funding.go",
-        "coordinator/internal/buyer/allowance_hook.go",
         "coordinator/internal/billing/settlement.go",
         "coordinator/internal/billing/settlement_finality.go",
         "coordinator/internal/billing/usdc.go",
@@ -219,22 +215,6 @@
         "gateway/cmd/tee-router/enclave_cache.go",
         "gateway/cmd/tee-router/keyfile_disk.go",
         "gateway/cmd/tee-router/keyfile_ramonly.go"
-      ]
-    },
-    "seller-ledger": {
-      "spec_file": "golden/specs/seller-ledger.spec.json",
-      "spec_sha256": "c7afed157fc4cc57a2a8fd3e22974854671944fd305c935a7b2e2b812a337318",
-      "broken_config": "golden/specs/seller-ledger.broken.json",
-      "broken_sha256": "42f0069d07e611d4c4266ff2ec68bfaa4493566e4d002047f9eae6ecd8a90c78",
-      "modeled_files": [
-        "coordinator/cmd/coordinator/routed_billing.go",
-        "coordinator/internal/billing/crypto_headroom.go",
-        "coordinator/internal/billing/seller_ledger.go",
-        "coordinator/internal/billing/routed_billing.go",
-        "coordinator/internal/eip55/eip55.go",
-        "coordinator/internal/payout/base_transfer_verifier.go",
-        "coordinator/internal/routedbilling/seller_ledger_http.go",
-        "coordinator/internal/routedbilling/service.go"
       ]
     }
   }

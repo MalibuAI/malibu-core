@@ -28,7 +28,9 @@ type NotificationsConfig struct {
 	MinTokensUsedYesterday  int64  `yaml:"min_tokens_used_yesterday"`
 	MaxConsecutiveUnengaged int    `yaml:"max_consecutive_unengaged"`
 	RateLimitPerSec         int    `yaml:"rate_limit_per_sec"`
-	// DryRun renders and logs each email but never calls the provider.
+	// DryRun renders each email and logs one line per would-be send
+	// (account id only), but never calls the provider and takes no daily
+	// send lock, so a later live run the same day still sends.
 	DryRun bool `yaml:"dry_run"`
 }
 
@@ -47,7 +49,7 @@ func DefaultNotificationsConfig() NotificationsConfig {
 		SendMinuteUTC:           5,
 		MinTokensUsedYesterday:  500_000,
 		MaxConsecutiveUnengaged: 3,
-		RateLimitPerSec:         5,
+		RateLimitPerSec:         2,
 	}
 }
 

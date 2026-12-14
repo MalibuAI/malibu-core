@@ -231,3 +231,34 @@ func TestAccountHasPaidFundingFailsClosed(t *testing.T) {
 		}
 	}
 }
+
+func TestNotificationsUnsubscribeWorksDuringPause(t *testing.T) {
+	ctx := context.Background()
+	cases := map[string]struct {
+		mutate func(*config.Config)
+		opts   []Option
+	}{
+		"kill switch": {mutate: func(c *config.Config) { withUnsubscribeSecret(c); c.KillSwitch.AllPublicAPI = true }},
+		"buyer hold":  {mutate: withUnsubscribeSecret, opts: []Option{WithBuyerHoldAtStart(true)}},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			h, store, _, _ := newTestHarnessConfig(t, fakeOAuth{}, tc.mutate, tc.opts...)
+			token := unsubscribeToken(t, "acct_paused", fixedNow())
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/notifications/unsubscribe?token="+token, strings.NewReader("List-Unsubscribe=One-Click")))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+			}
+			if prefs, _ := store.GetEmailNotificationPrefs(ctx, "acct_paused"); prefs.QuotaRefillEnabled {
+				t.Fatal("not unsubscribed")
+			}
+			// Other buyer routes stay paused.
+			other := httptest.NewRecorder()
+			h.ServeHTTP(other, httptest.NewRequest(http.MethodGet, "/v1/account/notifications", nil))
+			if other.Code != http.StatusServiceUnavailable {
+				t.Fatalf("settings route during pause status=%d", other.Code)
+			}
+		})
+	}
+}

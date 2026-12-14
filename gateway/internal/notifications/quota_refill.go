@@ -13,16 +13,24 @@ import (
 	"github.com/augstar/macprovider-gateway/internal/storage"
 )
 
-// Store is the storage the quota-refill scheduler needs.
-type Store interface {
+// CandidateStore lists eligible accounts. It may be the read-only handle:
+// the aggregate stays off the single-connection writer the money path uses.
+type CandidateStore interface {
 	QuotaRefillCandidates(ctx context.Context, q storage.QuotaRefillQuery) ([]storage.QuotaRefillCandidate, error)
+}
+
+// Store is the primary-handle storage the quota-refill scheduler needs.
+type Store interface {
+	CandidateStore
+	QuotaRefillStillEligible(ctx context.Context, accountID string) (bool, error)
 	ClaimEmailNotification(ctx context.Context, accountID, template, dayUTC string, now time.Time) (bool, error)
 	FinishEmailNotification(ctx context.Context, accountID, template, dayUTC, status, providerMessageID string, now time.Time) error
 	PruneEmailNotificationLog(ctx context.Context, beforeDayUTC string) (int64, error)
 }
 
 // PaidChecker reports whether an account has paid funding (a balance or a
-// Malibu Plan). An error is treated as paid: the account is skipped.
+// Malibu Plan). On an error the run stops before claiming that account, so
+// a later tick inside the send window retries it.
 type PaidChecker func(ctx context.Context, accountID string) (bool, error)
 
 // PausedFunc reports whether the service is closed to buyers (kill switch
@@ -34,11 +42,14 @@ const (
 	UnsubscribePath = "/v1/notifications/unsubscribe"
 
 	// sendWindow is how long after the configured send time a day's run may
-	// still start (for a gateway that was down at 00:05). Later than that
-	// the day is skipped: a refill email in the evening reads as noise.
-	sendWindow = 6 * time.Hour
+	// still start or resume (a gateway down at 00:05, a coordinator blip).
+	// Later than that the day is skipped: a refill email hours after the
+	// reset reads as noise, and at night in the Americas.
+	sendWindow = 3 * time.Hour
 	// paidLookbackDays excludes accounts with an allowance-funded request
-	// in this many days before yesterday.
+	// still on record in this many days before yesterday (terminal
+	// reservations are kept about a week, so in practice that week; the
+	// coordinator balance read is the backstop).
 	paidLookbackDays = 30
 	// logRetentionDays bounds email_notification_log.
 	logRetentionDays = 120
@@ -49,19 +60,21 @@ const (
 
 // Scheduler sends the daily quota-refill email.
 type Scheduler struct {
-	cfg    config.NotificationsConfig
-	store  Store
-	sender Sender
-	signer *TokenSigner
-	paid   PaidChecker
-	paused PausedFunc
-	now    func() time.Time
-	sleep  func(ctx context.Context, d time.Duration) error
+	cfg        config.NotificationsConfig
+	store      Store
+	candidates CandidateStore
+	sender     Sender
+	signer     *TokenSigner
+	paid       PaidChecker
+	paused     PausedFunc
+	now        func() time.Time
+	sleep      func(ctx context.Context, d time.Duration) error
 
 	lastRunDay string
 }
 
 // NewScheduler wires a scheduler. paid must not be nil; paused may be.
+// Candidates are read through store unless SetCandidateStore names another.
 func NewScheduler(cfg config.NotificationsConfig, store Store, sender Sender, signer *TokenSigner, paid PaidChecker, paused PausedFunc) (*Scheduler, error) {
 	if store == nil || sender == nil || signer == nil || paid == nil {
 		return nil, errors.New("notifications scheduler: missing dependency")
@@ -70,10 +83,17 @@ func NewScheduler(cfg config.NotificationsConfig, store Store, sender Sender, si
 		return nil, errors.New("notifications scheduler: rate_limit_per_sec must be positive")
 	}
 	return &Scheduler{
-		cfg: cfg, store: store, sender: sender, signer: signer, paid: paid, paused: paused,
+		cfg: cfg, store: store, candidates: store, sender: sender, signer: signer, paid: paid, paused: paused,
 		now:   func() time.Time { return time.Now().UTC() },
 		sleep: sleepCtx,
 	}, nil
+}
+
+// SetCandidateStore reads candidates through c (the read-only handle).
+func (s *Scheduler) SetCandidateStore(c CandidateStore) {
+	if c != nil {
+		s.candidates = c
+	}
 }
 
 // SetClock replaces the clock and sleeper (tests).
@@ -133,12 +153,15 @@ func (s *Scheduler) tick(ctx context.Context) {
 	}
 	s.lastRunDay = day
 	slog.Info("quota refill email run finished", "day_utc", day, "candidates", res.Candidates,
-		"sent", res.Sent, "failed", res.Failed, "skipped_paid", res.SkippedPaid, "already_claimed", res.AlreadyClaimed)
+		"sent", res.Sent, "failed", res.Failed, "skipped_paid", res.SkippedPaid, "already_claimed", res.AlreadyClaimed,
+		"no_longer_eligible", res.NoLongerEligible, "dry_run", res.DryRun, "capped", res.Capped)
 }
 
 // RunResult counts one day's outcomes.
 type RunResult struct {
-	Candidates, Sent, Failed, SkippedPaid, AlreadyClaimed int
+	Candidates, Sent, Failed, SkippedPaid, AlreadyClaimed, NoLongerEligible, DryRun int
+	// Capped reports that the candidate list hit maxCandidatesPerRun.
+	Capped bool
 }
 
 // RunDay sends the quota-refill email for now's UTC day to every eligible
@@ -153,7 +176,7 @@ func (s *Scheduler) RunDay(ctx context.Context, now time.Time) (RunResult, error
 	if _, err := s.store.PruneEmailNotificationLog(ctx, today.AddDate(0, 0, -logRetentionDays).Format("2006-01-02")); err != nil {
 		slog.Warn("quota refill email log prune failed", "error", err)
 	}
-	candidates, err := s.store.QuotaRefillCandidates(ctx, storage.QuotaRefillQuery{
+	candidates, err := s.candidates.QuotaRefillCandidates(ctx, storage.QuotaRefillQuery{
 		DayUTC:                  day,
 		YesterdayUTC:            yesterday.Format("2006-01-02"),
 		PaidLookbackUTC:         yesterday.AddDate(0, 0, -paidLookbackDays).Format("2006-01-02"),
@@ -165,6 +188,10 @@ func (s *Scheduler) RunDay(ctx context.Context, now time.Time) (RunResult, error
 		return res, err
 	}
 	res.Candidates = len(candidates)
+	res.Capped = len(candidates) >= maxCandidatesPerRun
+	if res.Capped {
+		slog.Warn("quota refill email candidates capped", "day_utc", day, "cap", maxCandidatesPerRun)
+	}
 	interval := time.Second / time.Duration(s.cfg.RateLimitPerSec)
 	attempted := false
 	for _, c := range candidates {
@@ -177,6 +204,22 @@ func (s *Scheduler) RunDay(ctx context.Context, now time.Time) (RunResult, error
 		if !auth.DeliverableEmail(c.Email) {
 			continue
 		}
+		// Funding first, before the daily lock: a coordinator error stops
+		// the run unclaimed, so the next tick retries instead of losing
+		// the day.
+		paid, err := s.paid(ctx, c.AccountID)
+		if err != nil {
+			return res, errors.New("coordinator funding check failed")
+		}
+		if paid {
+			res.SkippedPaid++
+			continue
+		}
+		if s.cfg.DryRun {
+			res.DryRun++
+			slog.Info("quota refill email dry run", "account_id", c.AccountID, "day_utc", day)
+			continue
+		}
 		claimed, err := s.store.ClaimEmailNotification(ctx, c.AccountID, storage.EmailTemplateQuotaRefill, day, s.now())
 		if err != nil {
 			return res, err
@@ -185,11 +228,15 @@ func (s *Scheduler) RunDay(ctx context.Context, now time.Time) (RunResult, error
 			res.AlreadyClaimed++
 			continue
 		}
-		paid, err := s.paid(ctx, c.AccountID)
-		if err != nil || paid {
-			// Unknown funding is treated as paid: never nag a paying user.
-			res.SkippedPaid++
+		// The candidate list may be minutes old: re-read the rules that
+		// can change meanwhile (unsubscribe, block) on the primary.
+		still, err := s.store.QuotaRefillStillEligible(ctx, c.AccountID)
+		if err != nil || !still {
+			res.NoLongerEligible++
 			s.finish(ctx, c.AccountID, day, storage.EmailStatusSkipped, "")
+			if err != nil {
+				return res, err
+			}
 			continue
 		}
 		if attempted {

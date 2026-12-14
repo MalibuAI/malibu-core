@@ -15,15 +15,17 @@ import (
 // content.
 
 // UpdateIdentityEmailIfEmpty stores email on the identity when its stored
-// email is empty. It never overwrites an address already on file, so a
-// returning sign-in can only fill a gap. It reports whether a row changed.
+// email is empty or a GitHub noreply alias (which never reaches a person). It
+// never overwrites a deliverable address already on file, so a returning
+// sign-in can only fill a gap. It reports whether a row changed.
 func (s *Store) UpdateIdentityEmailIfEmpty(ctx context.Context, provider, providerUserID, email string) (bool, error) {
 	if email == "" {
 		return false, nil
 	}
 	res, err := s.db.ExecContext(ctx, `
 		UPDATE account_identities SET email = ?
-		WHERE provider = ? AND provider_user_id = ? AND email = ''`, email, provider, providerUserID)
+		WHERE provider = ? AND provider_user_id = ?
+		  AND (email = '' OR lower(email) LIKE '%@users.noreply.github.com')`, email, provider, providerUserID)
 	if err != nil {
 		return false, err
 	}
@@ -47,7 +49,10 @@ func (s *Store) UpdateIdentityEmailIfEmpty(ctx context.Context, provider, provid
 //     allowance marker, and no allowance-funded reservation since
 //     q.PaidLookbackUTC (the caller also asks the coordinator);
 //   - its unengaged-send count is below q.MaxConsecutiveUnengaged, where the
-//     count resets once the account used the API on or after its last send day;
+//     count resets once the account used the API on or after its last send day.
+//     With the usage rule above this is defense in depth: an account that used
+//     min tokens yesterday has always used the API since any earlier send, so
+//     the count only binds if that rule is relaxed;
 //   - it has no log row for the template on q.DayUTC.
 func (s *Store) QuotaRefillCandidates(ctx context.Context, q storage.QuotaRefillQuery) ([]storage.QuotaRefillCandidate, error) {
 	if q.DayUTC == "" || q.YesterdayUTC == "" || q.PaidLookbackUTC == "" || q.MinTokensUsedYesterday <= 0 || q.MaxConsecutiveUnengaged <= 0 {
@@ -267,4 +272,20 @@ func (s *Store) SetQuotaRefillEnabled(ctx context.Context, accountID string, ena
 			updated_at = excluded.updated_at`,
 		accountID, ts, ts)
 	return err
+}
+
+// QuotaRefillStillEligible re-reads, on the primary, the fast-changing rules
+// for one claimed account right before its send: the account is still active
+// and quota-refill mail is still on.
+func (s *Store) QuotaRefillStillEligible(ctx context.Context, accountID string) (bool, error) {
+	var ok int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT 1 FROM accounts a
+		LEFT JOIN email_notification_prefs p ON p.account_id = a.account_id
+		WHERE a.account_id = ? AND a.status = 'active' AND a.quota_class = 'default'
+		  AND COALESCE(p.quota_refill_enabled, 1) = 1`, accountID).Scan(&ok)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
 }

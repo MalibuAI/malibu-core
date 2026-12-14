@@ -35,7 +35,7 @@ const unsubscribeTokenDomain = "malibu-email-unsubscribe-v1:"
 
 var ErrInvalidToken = errors.New("invalid unsubscribe token")
 
-var b64 = base64.RawURLEncoding
+var b64 = base64.RawURLEncoding.Strict()
 
 // TokenSigner signs and verifies unsubscribe tokens.
 type TokenSigner struct {

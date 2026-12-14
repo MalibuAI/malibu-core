@@ -125,6 +125,11 @@ func (s *Server) RunQuotaRefillNotifier(ctx context.Context) {
 		slog.Error("quota refill email disabled", "error", err)
 		return
 	}
+	// The candidate aggregate runs on the read-only handle when there is
+	// one, off the single-connection writer the money path uses.
+	if rs, ok := s.readStore().(notifications.CandidateStore); ok {
+		sched.SetCandidateStore(rs)
+	}
 	slog.Info("quota refill email scheduler started", "dry_run", cfg.DryRun,
 		"send_hour_utc", cfg.SendHourUTC, "send_minute_utc", cfg.SendMinuteUTC)
 	sched.Run(ctx)

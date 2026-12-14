@@ -151,6 +151,8 @@ func (p GitHubProvider) verifiedEmail(ctx context.Context, accessToken string) s
 	if strings.TrimSpace(p.cfg.EmailsURL) == "" || accessToken == "" {
 		return ""
 	}
+	ctx, cancel := context.WithTimeout(ctx, githubEmailsTimeout)
+	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.cfg.EmailsURL, nil)
 	if err != nil {
 		return ""
@@ -191,6 +193,10 @@ func (p GitHubProvider) verifiedEmail(ctx context.Context, accessToken string) s
 
 // githubEmailsBodyLimit bounds the /user/emails response read.
 const githubEmailsBodyLimit = 64 << 10
+
+// githubEmailsTimeout bounds the /user/emails call so a slow answer only
+// delays a sign-in briefly; on timeout the email is left empty.
+const githubEmailsTimeout = 5 * time.Second
 
 func ScopesAllowed(scopes []string) bool {
 	if len(scopes) == 0 {

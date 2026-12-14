@@ -47,7 +47,7 @@
     },
     "inference-loop": {
       "spec_file": "golden/specs/inference-loop.spec.json",
-      "spec_sha256": "1dbe3741d6f7e89b095d27c20917e3791cc3e0f02a7ad69fc20f74083042d789",
+      "spec_sha256": "20d5043aa32befa740fffb0c604f80726acd85245945786296923a19951c6b6c",
       "broken_config": "golden/specs/inference-loop.broken.json",
       "broken_sha256": "8da9771398d2f8423cf12de46a38f1555dc3f7e76ad99d3410c08a2156d0bf75",
       "modeled_files": [

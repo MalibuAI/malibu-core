@@ -2915,6 +2915,14 @@ func (s *Server) passThroughNoProviderCoordinatorError(w http.ResponseWriter, r 
 	// H1/M4/M-R2-2: normalize into Malibu's canonical error envelope while
 	// preserving vetted coordinator fields/verdicts and gateway Retry-After.
 	clientStatus, clientBody := sanitizeUpstreamErrorResponse(resp.StatusCode, body, true, false)
+	if clientStatus == http.StatusNotFound && openAIErrorCode(clientBody) == "model_not_found" &&
+		subject.DemoIdentity == "" && subject.WalletSessionID == "" &&
+		!s.isWholesaleAccount(subject.AccountID) &&
+		strings.TrimSpace(r.Header.Get(poolSelectHeader)) == "" &&
+		strings.TrimSpace(r.Header.Get("X-MacProvider-Pool")) == "" &&
+		strings.TrimSpace(r.Header.Get("X-Malibu-Pool")) == "" {
+		clientBody = s.enrichModelNotFoundBody(clientBody)
+	}
 	setGatewayRetryAfter(w, clientStatus, openAIErrorCode(clientBody), coordinatorErrorRetryable(clientStatus, clientBody))
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(clientStatus)

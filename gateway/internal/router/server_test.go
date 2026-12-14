@@ -5712,7 +5712,7 @@ func TestQuotaExhaustedReturns429Not500(t *testing.T) {
 	if !strings.Contains(resp.Body.String(), `"type":"insufficient_quota"`) {
 		t.Fatalf("quota_exhausted 429 type is not insufficient_quota: %s", resp.Body.String())
 	}
-	wantQuotaMsg := "Daily free quota reached. Get DeepSeek V4.1 Flash from $0.014/$0.105 per 1M (95% off DeepSeek's $0.30/$1.20 official API) on Malibu Plans (Starter $9, Builder $19, Pro $49, Max $149) at https://malibu.tech/plans - top up via card, Base USDC, or Tron USDT and keep 100% as non-expiring credits with zero daily caps."
+	wantQuotaMsg := "Daily free quota reached. Unlock uncensored and frontier models (GLM 5.3 Flash Uncensored, DeepSeek V4.1 Flash, and more) on Malibu Plans (Starter Plan $9, Builder Plan $19, Pro Plan $49, Max Plan $149) at https://malibu.tech/plans. Top up via card, Base USDC, or Tron USDT and keep 100% as non-expiring credits with zero daily caps."
 	assertPlansErrorMessage(t, resp.Body.String(), wantQuotaMsg)
 	// #2362: the daily quota refills only at the reset, so the code is
 	// retryable=false (as at the coordinator). X-RateLimit-Reset names the

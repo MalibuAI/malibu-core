@@ -236,7 +236,7 @@ func TestRouterBackendRefusalsAndFailClosedBilling(t *testing.T) {
 	if !strings.Contains(rec402.Body.String(), `"type":"insufficient_balance"`) {
 		t.Fatalf("admit 402 type is not insufficient_balance: %s", rec402.Body.String())
 	}
-	wantBalanceMsg := "Insufficient balance. Get DeepSeek V4.1 Flash from $0.014/$0.105 per 1M (95% off DeepSeek's $0.30/$1.20 official API) on Malibu Plans (Starter $9, Builder $19, Pro $49, Max $149) at https://malibu.tech/plans - top up via card, Base USDC, or Tron USDT and keep 100% as non-expiring credits."
+	wantBalanceMsg := "Insufficient balance. Unlock uncensored and frontier models (GLM 5.3 Flash Uncensored, DeepSeek V4.1 Flash, and more) on Malibu Plans (Starter Plan $9, Builder Plan $19, Pro Plan $49, Max Plan $149) at https://malibu.tech/plans. Top up via card, Base USDC, or Tron USDT and keep 100% as non-expiring credits."
 	assertPlansErrorMessage(t, rec402.Body.String(), wantBalanceMsg)
 	assertBodyRetryable(t, rec402.Body.String(), false)
 	// SPEC-052-R006: admit carries the calling key, and the key's budget

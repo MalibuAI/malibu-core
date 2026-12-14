@@ -46,6 +46,12 @@ func TestGatewayPolicySIGHUPReload(t *testing.T) {
 	keyID := "policy-ops-1"
 	pubB64 := base64.StdEncoding.EncodeToString(pub)
 
+	seed2 := bytes.Repeat([]byte{10}, ed25519.SeedSize)
+	priv2 := ed25519.NewKeyFromSeed(seed2)
+	pub2 := priv2.Public().(ed25519.PublicKey)
+	keyID2 := "ops-key-2"
+	pubB64_2 := base64.StdEncoding.EncodeToString(pub2)
+
 	dir := t.TempDir()
 	nowRFC := time.Now().UTC().Format(time.RFC3339)
 	v1Raw := []byte(fmt.Sprintf(`{"schema_version":"macprovider.gateway-policy.v1","version":1,"generated_at":%q,"limits":{"max_tokens_per_request":16384}}`, nowRFC))
@@ -58,9 +64,12 @@ func TestGatewayPolicySIGHUPReload(t *testing.T) {
 
 	h := newPricingReloadHarness(t, hRewardsDefault())
 	h.startup.GatewayPolicy = config.GatewayPolicyConfig{
-		Path:              pPath,
-		SignaturePath:     sPath,
-		SigningPublicKeys: map[string]string{keyID: pubB64},
+		Path:          pPath,
+		SignaturePath: sPath,
+		SigningPublicKeys: map[string]string{
+			keyID:  pubB64,
+			keyID2: pubB64_2,
+		},
 	}
 	h.buyer.SetGatewayPolicy(bootSnap)
 	baseline, err := sighupReloadBaseline(writeReloadConfig(t, h.startup), "", mustConfigDigests(t, writeReloadConfig(t, h.startup)))
@@ -78,6 +87,16 @@ func TestGatewayPolicySIGHUPReload(t *testing.T) {
 	cur := h.buyer.CurrentGatewayPolicy()
 	if cur == nil || cur.Version != 2 {
 		t.Fatalf("after SIGHUP version = %+v, want 2 (logs: %s)", cur, logs.String())
+	}
+
+	// 1b. Same-version policy re-signed with a rotated key updates KeyID and SignatureBase64 on SIGHUP.
+	prevSig := cur.SignatureBase64
+	writeSignedPolicyFixture(t, dir, v2Raw, keyID2, priv2)
+	logs.Reset()
+	reloadCoordinatorConfig(writeReloadConfig(t, h.startup), "", h.startup.Tier2, zerolog.New(&logs), h.ws, h.buyer, nil, nil, nil, h.store)
+	curResigned := h.buyer.CurrentGatewayPolicy()
+	if curResigned == nil || curResigned.Version != 2 || curResigned.KeyID != keyID2 || curResigned.SignatureBase64 == prevSig {
+		t.Fatalf("expected same-version re-sign update to %s, got %+v (logs: %s)", keyID2, curResigned, logs.String())
 	}
 
 	// 2. Rollback to version 1 is rejected and retains version 2.

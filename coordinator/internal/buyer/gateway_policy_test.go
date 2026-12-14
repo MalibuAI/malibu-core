@@ -141,6 +141,13 @@ func TestLoadAndVerifyGatewayPolicy(t *testing.T) {
 	if _, err := LoadAndVerifyGatewayPolicy(psr, ssr, keyring, snap2, now); err == nil || !strings.Contains(err.Error(), "reservation_max_age_hours") {
 		t.Fatalf("expected reservation_max_age_hours error, got %v", err)
 	}
+
+	// Reject untrimmed auth.wholesale_account_ids.
+	paddedWholesale := []byte(`{"schema_version":"macprovider.gateway-policy.v1","version":3,"generated_at":"2026-12-15T00:00:00Z","auth":{"wholesale_account_ids":[" acct_partner_1"]}}`)
+	ppw, spw := writeSignedGatewayPolicyFiles(t, t.TempDir(), paddedWholesale, keyID, priv)
+	if _, err := LoadAndVerifyGatewayPolicy(ppw, spw, keyring, snap2, now); err == nil || !strings.Contains(err.Error(), "wholesale_account_ids") {
+		t.Fatalf("expected wholesale_account_ids trim error, got %v", err)
+	}
 }
 
 func TestInternalGatewayPolicyHandler(t *testing.T) {

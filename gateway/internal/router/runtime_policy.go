@@ -883,8 +883,11 @@ func applyPolicyAuth(a *gatewayPolicyAuthSection, next *RuntimePolicy) error {
 		return err
 	}
 	copied := make([]string, 0, len(*a.WholesaleAccountIDs))
-	for _, id := range *a.WholesaleAccountIDs {
-		copied = append(copied, strings.TrimSpace(id))
+	for i, id := range *a.WholesaleAccountIDs {
+		if strings.TrimSpace(id) != id {
+			return fmt.Errorf("auth.wholesale_account_ids[%d] must not have leading or trailing whitespace", i)
+		}
+		copied = append(copied, id)
 	}
 	next.WholesaleAccountIDs = copied
 	return nil
@@ -1049,7 +1052,10 @@ func (s *Server) PollRuntimePolicyOnce(ctx context.Context) (RuntimePolicyStatus
 		return out, verifyErr
 	}
 
-	unchanged := active != nil && active.Version == resolved.Version && active.SHA256 == resolved.SHA256
+	unchanged := active != nil &&
+		active.Version == resolved.Version &&
+		active.SHA256 == resolved.SHA256 &&
+		active.KeyID == resolved.KeyID
 	if !unchanged {
 		s.runtimePolicy.Store(resolved)
 		s.policyStateMu.Lock()

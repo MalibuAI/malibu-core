@@ -244,6 +244,20 @@ func TestVerifyAndResolveRuntimePolicySecurityClampsAndAntiRollback(t *testing.T
 		t.Fatal("expected failure for sticky_enabled=true without key_hash_secret")
 	}
 
+	// Untrimmed auth.wholesale_account_ids rejected cleanly.
+	paddedDoc := map[string]any{
+		"schema_version": GatewayPolicySchemaV1,
+		"version":        11,
+		"generated_at":   now.Format(time.RFC3339),
+		"auth": map[string]any{
+			"wholesale_account_ids": []string{" acct_partner_1"},
+		},
+	}
+	rawPadded, _ := json.Marshal(paddedDoc)
+	if _, err := VerifyAndResolveRuntimePolicy(signGatewayPolicyEnvelope(t, "k1", priv, rawPadded), keyring, base, resolved, now); err == nil {
+		t.Fatal("expected failure for whitespace-padded wholesale_account_ids")
+	}
+
 	// Monotonic anti-rollback & same-version hash conflict.
 	rollbackDoc := map[string]any{
 		"schema_version": GatewayPolicySchemaV1,
@@ -296,8 +310,8 @@ func TestVerifyAndResolveRuntimePolicySecurityClampsAndAntiRollback(t *testing.T
 		"version":        11,
 		"generated_at":   now.Format(time.RFC3339),
 		"limits": map[string]any{
-			"request_body_bytes":        int64(512 << 20),
-			"max_feedback_body_bytes":   1000,
+			"request_body_bytes":         int64(512 << 20),
+			"max_feedback_body_bytes":    1000,
 			"max_feedback_comment_bytes": 5000,
 			"model_max_output_tokens": map[string]int64{
 				"Qwen/Qwen3-235B": config.ModelMaxOutputTokensCeiling + 50000,
@@ -402,7 +416,7 @@ func TestRuntimePolicyPollerColdStartEndpointsAndHotReload(t *testing.T) {
 		"version":        1,
 		"generated_at":   now.Format(time.RFC3339),
 		"limits": map[string]any{
-			"request_body_bytes": int64(2048),
+			"request_body_bytes":     int64(2048),
 			"max_tokens_per_request": int64(24576),
 			"model_max_output_tokens": map[string]int64{
 				"qwen/qwen3-235b": 12288,

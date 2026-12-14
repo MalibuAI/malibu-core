@@ -501,7 +501,7 @@ func validateGatewayPolicyDocumentFields(doc *gatewayPolicyDocument) error {
 		seen := make(map[string]struct{}, len(*a.WholesaleAccountIDs))
 		for idx, rawID := range *a.WholesaleAccountIDs {
 			id := strings.TrimSpace(rawID)
-			if id == "" || strings.HasPrefix(id, "demo:") {
+			if id == "" || id != rawID || strings.HasPrefix(id, "demo:") {
 				return fmt.Errorf("auth.wholesale_account_ids[%d] invalid account ID", idx)
 			}
 			if _, dup := seen[id]; dup {

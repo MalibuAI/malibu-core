@@ -5533,7 +5533,11 @@ func reloadGatewayPolicyOnBuyerServer(cfg config.GatewayPolicyConfig, buyerServe
 		logger.Error().Err(err).Msg("gateway_policy config reload rejected; keeping prior policy")
 		return
 	}
-	if prev != nil && next.Version == prev.Version && next.SHA256 == prev.SHA256 {
+	if prev != nil &&
+		next.Version == prev.Version &&
+		next.SHA256 == prev.SHA256 &&
+		next.KeyID == prev.KeyID &&
+		next.SignatureBase64 == prev.SignatureBase64 {
 		return
 	}
 	buyerServer.SetGatewayPolicy(next)

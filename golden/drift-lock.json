@@ -98,7 +98,7 @@
     },
     "billing-settlement": {
       "spec_file": "golden/specs/billing-settlement.spec.json",
-      "spec_sha256": "08bde554c48d0fdae3cd19c5d321833b583d824678d4d5552f7462cbef5ec03c",
+      "spec_sha256": "f41c4496d9f33eabba6c7e77a9fe9b2ea7cd410cccc7dbf213df676e07e3c2ba",
       "broken_config": "golden/specs/billing-settlement.broken.json",
       "broken_sha256": "3cdee64440cdbf409e223ef11fde795d5d99d6367b5ae6186a217205886fe893",
       "modeled_files": [
@@ -215,6 +215,22 @@
         "gateway/cmd/tee-router/enclave_cache.go",
         "gateway/cmd/tee-router/keyfile_disk.go",
         "gateway/cmd/tee-router/keyfile_ramonly.go"
+      ]
+    },
+    "seller-ledger": {
+      "spec_file": "golden/specs/seller-ledger.spec.json",
+      "spec_sha256": "c7afed157fc4cc57a2a8fd3e22974854671944fd305c935a7b2e2b812a337318",
+      "broken_config": "golden/specs/seller-ledger.broken.json",
+      "broken_sha256": "42f0069d07e611d4c4266ff2ec68bfaa4493566e4d002047f9eae6ecd8a90c78",
+      "modeled_files": [
+        "coordinator/cmd/coordinator/routed_billing.go",
+        "coordinator/internal/billing/crypto_headroom.go",
+        "coordinator/internal/billing/seller_ledger.go",
+        "coordinator/internal/billing/routed_billing.go",
+        "coordinator/internal/eip55/eip55.go",
+        "coordinator/internal/payout/base_transfer_verifier.go",
+        "coordinator/internal/routedbilling/seller_ledger_http.go",
+        "coordinator/internal/routedbilling/service.go"
       ]
     }
   }

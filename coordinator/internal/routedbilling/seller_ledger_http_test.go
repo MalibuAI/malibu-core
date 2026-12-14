@@ -1,0 +1,149 @@
+package routedbilling
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/augstar/macprovider-coordinator/internal/billing"
+	"github.com/augstar/macprovider-coordinator/internal/config"
+	"github.com/augstar/macprovider-coordinator/internal/requestlog"
+)
+
+type stubHTTPSTV struct {
+	v   bool
+	err error
+}
+
+func (s stubHTTPSTV) CurrentBlockNumber(context.Context) (uint64, error) {
+	return 100, s.err
+}
+func (s stubHTTPSTV) VerifyBaseUSDCTransfer(context.Context, string, string, string, int64, uint64) (bool, error) {
+	return s.v, s.err
+}
+func (s stubHTTPSTV) VerifyBaseTxInvalidated(context.Context, string, string, int64, string, uint64) (bool, error) {
+	return s.v, s.err
+}
+
+func doSLReq(t *testing.T, svc *Service, m, tok, p string, body any) *httptest.ResponseRecorder {
+	t.Helper()
+	raw, _ := json.Marshal(body)
+	req := httptest.NewRequest(m, SellerLedgerPrefix+p, bytes.NewReader(raw))
+	if tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
+	rec := httptest.NewRecorder()
+	svc.ServeHTTP(rec, req)
+	return rec
+}
+
+func TestSellerLedgerHTTPRoutesAndLifecycle(t *testing.T) {
+	rs, err := requestlog.OpenStore(filepath.Join(t.TempDir(), "sl.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rs.Close() })
+	store, err := billing.NewStore(rs.DB())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rc := config.RewardsConfig{RateCard: map[string]config.RateCardEntry{"qwen-4-35b-a3b-uncensored": {PromptCreditsPerMtok: 4_000_000, CompletionCreditsPerMtok: 6_000_000}}, GlobalMultiplier: 1, ProviderShare: 0.9}
+	a, txh, t0 := func(c string) string { return "0x" + strings.Repeat(c, 40) }, func(c string) string { return "0x" + strings.Repeat(c, 64) }, time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	svc := New(Config{GatewayServiceToken: "svc-token-test", RewardsConfig: func() config.RewardsConfig { return rc }, SellerTransferVerifier: stubHTTPSTV{v: true}, SellerTreasuryAddress: a("9")}, store)
+	svc.now = func() time.Time { return t0 }
+	type m = map[string]any
+	sp := func(p, sa string, ex m, want int, out any) string {
+		t.Helper()
+		b := m{"seller_account_id": sa}
+		for k, v := range ex {
+			b[k] = v
+		}
+		rec := doSLReq(t, svc, http.MethodPost, "svc-token-test", p, b)
+		if rec.Code != want {
+			t.Fatalf("%s: %d!=%d %s", p, rec.Code, want, rec.Body.String())
+		}
+		if out != nil {
+			_ = json.Unmarshal(rec.Body.Bytes(), out)
+		}
+		return rec.Body.String()
+	}
+	for _, tc := range []struct {
+		m, tk string
+		w     int
+	}{{http.MethodPost, "", 401}, {http.MethodGet, "svc-token-test", 405}} {
+		if r := doSLReq(t, svc, tc.m, tc.tk, "summary", m{"seller_account_id": "s1"}); r.Code != tc.w {
+			t.Fatalf("%d!=%d", r.Code, tc.w)
+		}
+	}
+	bW := a("b")
+	mustCreditCrypto(t, store, "b1", bW, "hs", 25_000_000, t0)
+	if cls := mustClose(t, svc, mustAdmit(t, svc, "b1", "rh1", 1_000_000, 1_000_000).HoldID, 1_000_000, 1_000_000, "o1", "s1", a("2"), 12_000_000); cls.SellerEarnedCredits != 9_500_000 {
+		t.Fatal(cls.SellerEarnedCredits)
+	}
+	const pw, ps, pf, pc = "payouts/withdraw", "payouts/submit", "payouts/fail", "payouts/confirm"
+	tx1, tx3 := txh("d"), txh("e")
+	sp("wallet", "s1", m{"payout_address": "0xAb5801a7D398351b8bE11C439e05C5B3259aeC9B"}, 200, nil)
+	var p1, p2, p3 billing.SellerPayout
+	sp(pw, "s1", m{"amount_credits": 6_000_000}, 200, &p1)
+	for i := 0; i < 2; i++ {
+		sp(pf, "s1", m{"payout_id": p1.PayoutID, "reason": "pre"}, 200, nil)
+	}
+	sp(pw, "s1", m{"amount_credits": 9_500_000}, 200, &p2)
+	for _, b := range []m{{"payout_id": p2.PayoutID, "tx_hash": tx1, "tx_nonce": 1}, {"seller_account_id": "s1", "payout_id": p2.PayoutID, "tx_hash": tx1}, {"seller_account_id": "s1", "payout_id": p2.PayoutID, "tx_hash": tx1, "tx_nonce": -1}} {
+		if r := doSLReq(t, svc, http.MethodPost, "svc-token-test", ps, b); r.Code != 400 {
+			t.Fatal(r.Code)
+		}
+	}
+	sp(ps, "s1", m{"payout_id": p2.PayoutID, "tx_hash": tx1, "tx_nonce": 1}, 200, nil)
+	sp(pf, "s1", m{"payout_id": p2.PayoutID, "reason": "x"}, 409, nil)
+	for i := 0; i < 2; i++ {
+		sp(pc, "s1", m{"payout_id": p2.PayoutID, "tx_hash": tx1}, 200, nil)
+	}
+	var sum billing.SellerEarningsSummary
+	sp("summary", "s1", nil, 200, &sum)
+	if sum.PaidCredits != 9_500_000 || sum.AvailableCredits != 0 || sum.InFlightCredits != 0 {
+		t.Fatalf("sum: %+v", sum)
+	}
+	_ = mustClose(t, svc, mustAdmit(t, svc, "b1", "rh2", 1_000_000, 1_000_000).HoldID, 1_000_000, 1_000_000, "o2", "s2", a("3"), 9_500_000)
+	if body := sp("wallet", "s2", m{"payout_address": bW}, 409, nil); !strings.Contains(body, "seller_payout_self_dealing") {
+		t.Fatal(body)
+	}
+	sp("wallet", "s2", m{"payout_address": a("4")}, 200, nil)
+	sp(pw, "s2", m{"amount_credits": 5_000_000}, 200, &p3)
+	sp(ps, "s2", m{"payout_id": p3.PayoutID, "tx_hash": tx3, "tx_nonce": 2}, 200, nil)
+	for _, tc := range []struct {
+		v billing.BaseTransferVerifier
+		w int
+	}{{stubHTTPSTV{err: errors.New("rpc")}, 503}, {stubHTTPSTV{v: false}, 422}} {
+		svc.cfg.SellerTransferVerifier = tc.v
+		sp(pc, "s2", m{"payout_id": p3.PayoutID, "tx_hash": tx3}, tc.w, nil)
+	}
+	sp(pf, "s2", m{"payout_id": p3.PayoutID, "reason": "u"}, 409, nil)
+	sp(ps, "s2", m{"payout_id": p2.PayoutID, "tx_hash": tx1, "tx_nonce": 1}, 404, nil)
+	sp(pf, "s1", m{"payout_id": p3.PayoutID, "reason": "s"}, 404, nil)
+	sp(pc, "s2", m{"payout_id": p2.PayoutID, "tx_hash": tx1}, 404, nil)
+	sp("nope", "s1", nil, 404, nil)
+	var lr struct {
+		Payouts []billing.SellerPayout `json:"payouts"`
+	}
+	sp("payouts", "s1", m{"limit": 10}, 200, &lr)
+	if len(lr.Payouts) != 2 {
+		t.Fatal(len(lr.Payouts))
+	}
+	sum = billing.SellerEarningsSummary{}
+	sp("summary", "s-o", nil, 200, &sum)
+	if sum.TotalEarned != 0 || sum.AvailableCredits != 0 {
+		t.Fatalf("other: %+v", sum)
+	}
+	svc.cfg.SellerTransferVerifier = nil
+	sp(pw, "s2", m{"amount_credits": 4_500_000}, 503, nil)
+	svc.cfg.SellerTransferVerifier = stubHTTPSTV{v: true}
+	sp(pc, "s2", m{"payout_id": p3.PayoutID, "tx_hash": tx3}, 200, nil)
+}

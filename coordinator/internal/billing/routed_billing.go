@@ -293,7 +293,7 @@ CREATE TABLE IF NOT EXISTS routed_charge_suppliers (
 	if _, err := s.db.ExecContext(ctx, `CREATE TRIGGER IF NOT EXISTS routed_charge_suppliers_no_delete BEFORE DELETE ON routed_charge_suppliers BEGIN SELECT RAISE(ABORT, 'routed_charge_suppliers is append-only'); END`); err != nil {
 		return fmt.Errorf("routed billing: ensure routed_charge_suppliers_no_delete: %w", err)
 	}
-	return nil
+	return s.ensureSellerLedgerTables(ctx)
 }
 
 func (s *Store) migrateRoutedBillingChargesCacheSchema(ctx context.Context) error {
@@ -954,6 +954,12 @@ INSERT INTO routed_charge_suppliers (
 				chargeID, hold.HoldID, hold.RequestID, supplierOfferID, sellerAccountID, sellerPayoutAddr, sellerEarnedCredits, usdcCharge, eligibleUSDC, chargedAt); err != nil {
 				return fmt.Errorf("routed billing: insert charge supplier attribution: %w", err)
 			}
+			// Preconditions above enforce RoutedFundingPrepaid + irreversible crypto headroom + non-self-dealing.
+			if sellerAccountID != "" && sellerEarnedCredits > 0 {
+				if err := accrueSellerEarningTx(ctx, conn, chargeID, hold.HoldID, supplierOfferID, hold.RequestID, sellerAccountID, sellerEarnedCredits, in.Now); err != nil {
+					return err
+				}
+			}
 		}
 		out = RoutedCharge{
 			ChargeID:                  chargeID,
@@ -1284,11 +1290,19 @@ func isSelfDealingSupplierTx(ctx context.Context, conn *sql.Conn, buyerAccountID
 	}
 	var directOrAddrMatch int
 	if err := conn.QueryRowContext(ctx, `
+WITH sw(a) AS (
+    SELECT ?2
+    UNION SELECT lower(payout_address) FROM seller_payout_wallets WHERE seller_account_id = ?3
+    UNION SELECT payout_address_lower FROM seller_payout_wallet_history WHERE seller_account_id = ?3
+)
 SELECT EXISTS(
-    SELECT 1 FROM account_wallet_links WHERE account_id = ?1 AND lower(wallet_address) = ?2
-    UNION ALL
-    SELECT 1 FROM prepaid_deposit_intents WHERE account_id = ?1 AND lower(sender_address) = ?2
-)`, buyer, addr).Scan(&directOrAddrMatch); err != nil {
+    SELECT 1 FROM account_wallet_links WHERE account_id = ?1 AND (lower(wallet_key) IN sw OR lower(wallet_address) IN sw)
+    UNION ALL SELECT 1 FROM account_payout_wallets WHERE account_id = ?1 AND lower(wallet_address) IN sw
+    UNION ALL SELECT 1 FROM seller_payout_wallets WHERE seller_account_id = ?1 AND lower(payout_address) IN sw
+    UNION ALL SELECT 1 FROM seller_payout_wallet_history WHERE seller_account_id = ?1 AND payout_address_lower IN sw
+    UNION ALL SELECT 1 FROM prepaid_payments WHERE account_id = ?1 AND lower(payer) IN sw
+    UNION ALL SELECT 1 FROM prepaid_deposit_intents WHERE account_id = ?1 AND lower(sender_address) IN sw
+)`, buyer, addr, seller).Scan(&directOrAddrMatch); err != nil {
 		return false, fmt.Errorf("billing: check supplier self-dealing wallet: %w", err)
 	}
 	if directOrAddrMatch == 1 {
@@ -1298,6 +1312,10 @@ SELECT EXISTS(
 SELECT DISTINCT account_id FROM account_wallet_links WHERE lower(wallet_key) = ?1 OR lower(wallet_address) = ?1
 UNION
 SELECT DISTINCT account_id FROM account_payout_wallets WHERE lower(wallet_address) = ?1
+UNION
+SELECT DISTINCT seller_account_id AS account_id FROM seller_payout_wallets WHERE lower(payout_address) = ?1
+UNION
+SELECT DISTINCT seller_account_id AS account_id FROM seller_payout_wallet_history WHERE payout_address_lower = ?1
 UNION
 SELECT DISTINCT account_id FROM prepaid_payments WHERE lower(payer) = ?1
 UNION

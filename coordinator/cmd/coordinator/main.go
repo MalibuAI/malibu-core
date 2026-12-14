@@ -1363,6 +1363,7 @@ func runCoordinator() (exitCode int) {
 	routedBillingHandler := newRoutedBillingHandler(&cfg, billingStore, buyerServer, logger)
 	if routedBillingHandler != nil {
 		providerMux.Handle(routedbilling.Prefix, withMoneySQLiteActivity(routedBillingHandler, moneySQLiteActivity))
+		providerMux.Handle(routedbilling.SellerLedgerPrefix, withMoneySQLiteActivity(routedBillingHandler, moneySQLiteActivity))
 	}
 	mediaBillingHandler := newMediaBillingHandler(&cfg, billingStore, logger)
 	if mediaBillingHandler != nil {

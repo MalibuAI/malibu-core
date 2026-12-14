@@ -1,0 +1,8 @@
+{
+  "base_spec": "golden/specs/seller-ledger.spec.json",
+  "bug_description": "QueueSellerPayout skips available balance check, allowing over-withdrawal.",
+  "expected_violation": "SellerPaidAndInFlightWithinMatured",
+  "override_actions": [
+    {"name": "QueueSellerPayout", "guard": "wallet_bound and in_flight_units == 0", "updates": {"payout_status": "'queued'", "in_flight_units": "1", "min_block_bound": "True"}}
+  ]
+}

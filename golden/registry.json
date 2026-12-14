@@ -703,6 +703,21 @@
         "ehbp/tdx_binding_test.go"
       ],
       "adrs": ["ADR-001", "ADR-002", "ADR-003", "ADR-004"]
+    },
+    {
+      "id": "seller-ledger",
+      "name": "Coordinator Instant Seller Ledger & Base USDC Payouts",
+      "description": "Append-only crypto-headroom seller earnings, bound wallets, queued-only release (C4), queued->submitted->paid, min_block anchor, conservation.",
+      "entry_points": ["POST /internal/routed-billing/close", "POST /internal/seller-ledger/wallet", "POST /internal/seller-ledger/summary", "POST /internal/seller-ledger/payouts", "POST /internal/seller-ledger/payouts/withdraw", "POST /internal/seller-ledger/payouts/submit", "POST /internal/seller-ledger/payouts/fail", "POST /internal/seller-ledger/payouts/confirm", "OperatorReconcileSettledSelfDealingPaid", "OperatorReleaseDroppedSubmittedPayout"],
+      "state_mutated": ["billing.sqlite:seller_payout_wallets", "billing.sqlite:seller_payout_wallet_history", "billing.sqlite:seller_earnings", "billing.sqlite:seller_payouts", "billing.sqlite:seller_payout_tx_attempts"],
+      "owner_files": ["coordinator/cmd/coordinator/routed_billing.go", "coordinator/internal/billing/crypto_headroom.go", "coordinator/internal/billing/seller_ledger.go", "coordinator/internal/billing/routed_billing.go", "coordinator/internal/eip55/eip55.go", "coordinator/internal/payout/base_transfer_verifier.go", "coordinator/internal/routedbilling/seller_ledger_http.go", "coordinator/internal/routedbilling/service.go"],
+      "formal_spec": "golden/specs/seller-ledger.spec.json",
+      "broken_config": "golden/specs/seller-ledger.broken.json",
+      "e2e_test": {"dir": "test/integration", "pkg": ".", "run": "^TestGoldenPath_SellerLedger_SeededDB$"},
+      "db_trace_test": {"dir": "coordinator", "pkg": "./internal/billing", "run": "^TestGoldenDBTrace_SellerLedger$"},
+      "fuzz_tests": [{"dir": "coordinator", "pkg": "./internal/billing", "run": "^FuzzGoldenSellerLedgerValidation"}],
+      "test_files": ["coordinator/cmd/coordinator/routed_billing_test.go", "coordinator/internal/billing/seller_ledger_test.go", "coordinator/internal/billing/golden_db_trace_test.go", "coordinator/internal/billing/golden_fuzz_test.go", "coordinator/internal/routedbilling/seller_ledger_http_test.go", "coordinator/internal/routedbilling/service_test.go", "test/integration/golden_paths_e2e_test.go"],
+      "adrs": ["ADR-001", "ADR-002", "ADR-003", "ADR-004"]
     }
   ]
 }

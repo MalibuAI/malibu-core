@@ -527,3 +527,70 @@ func TestGoldenPath_TrustPools_SeededDB(t *testing.T) {
 		t.Fatalf("traversal creator path status=%d, want 404", status)
 	}
 }
+
+// TestGoldenPath_SellerLedger_SeededDB verifies instant seller accrual and S2S
+// /internal/seller-ledger/* routes/DB invariants against a seeded Coordinator DB.
+func TestGoldenPath_SellerLedger_SeededDB(t *testing.T) {
+	s := newScenario(t, scenarioOpts{seedAccount: true, settlementReceiptProvider: true, settlementEnforceMode: true})
+	defer s.shutdown()
+	coord := s.openCoordDB()
+	defer coord.Close()
+	st, _, body := s.jsonRequest(http.MethodPost, "/v1/balance/account", nil, "")
+	var buyer struct {
+		AccountID string `json:"account_id"`
+	}
+	if st != http.StatusCreated || json.Unmarshal(body, &buyer) != nil {
+		t.Fatalf("buyer %d %s", st, body)
+	}
+	a, ts, sa := func(c string) string { return "0x" + strings.Repeat(c, 40) }, "2026-12-01T00:00:00Z", "acct-e2e-s"
+	runQ := func(ok bool, q string, args ...any) {
+		t.Helper()
+		_, err := coord.Exec(q, args...)
+		if ok && err != nil {
+			t.Fatal(err)
+		}
+		if !ok && err == nil {
+			t.Fatalf("expected err: %s", q)
+		}
+	}
+	runQ(true, `INSERT INTO prepaid_balances (account_id, paid_credits) VALUES (?, 15000000)`, buyer.AccountID)
+	runQ(true, `INSERT INTO prepaid_payments (payer, nonce, account_id, pay_to, amount_credits, from_block, valid_before, status, tx_hash, created_at_utc, checked_at_utc) VALUES (?, '0xne', ?, ?, 15000000, 1, 9999999999, 'credited', ?, ?, ?)`, a("b"), buyer.AccountID, a("9"), "0x"+strings.Repeat("e", 64), ts, ts)
+	callC := func(p, pl string, w int) []byte {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodPost, s.coordProvURL+p, strings.NewReader(pl))
+		req.Header.Set("Authorization", "Bearer "+s.serviceToken)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != w {
+			t.Fatalf("%s: %d!=%d %s", p, resp.StatusCode, w, raw)
+		}
+		return raw
+	}
+	var res struct {
+		HoldID              string `json:"hold_id"`
+		SellerEarnedCredits int64  `json:"seller_earned_credits"`
+		TotalEarnedCredits  int64  `json:"total_earned_credits"`
+		AvailableCredits    int64  `json:"available_credits"`
+		PendingCredits      int64  `json:"pending_credits"`
+	}
+	_ = json.Unmarshal(callC("/internal/routed-billing/admit", fmt.Sprintf(`{"account_id":%q,"request_id":"00000000-0000-4000-8000-000000009099","model":%q,"funding":"prepaid","max_prompt_tokens_bound":1000000,"max_output_tokens_bound":1000000}`, buyer.AccountID, settlementFixtureModelID), http.StatusOK), &res)
+	_ = json.Unmarshal(callC("/internal/routed-billing/close", fmt.Sprintf(`{"hold_id":%q,"prompt_tokens":1000000,"completion_tokens":1000000,"settle_reason":"completed","supplier_offer_id":"off_e2e_1","seller_account_id":%q,"seller_payout_address":%q,"seller_earned_credits":5500000}`, res.HoldID, sa, a("7")), http.StatusOK), &res)
+	wAddr, insP := "0xAb5801a7D398351b8bE11C439e05C5B3259aeC9B", `INSERT INTO seller_payouts (payout_id,seller_account_id,payout_address,treasury_address,amount_credits,min_block_number,status,mode,tx_hash,tx_nonce,requested_at_utc,updated_at_utc) VALUES `
+	callC("/internal/seller-ledger/wallet", fmt.Sprintf(`{"seller_account_id":%q,"payout_address":%q}`, sa, wAddr), http.StatusOK)
+	_ = json.Unmarshal(callC("/internal/seller-ledger/summary", fmt.Sprintf(`{"seller_account_id":%q,"limit":10}`, sa), http.StatusOK), &res)
+	if res.SellerEarnedCredits <= 0 || res.TotalEarnedCredits != res.SellerEarnedCredits || res.AvailableCredits != res.SellerEarnedCredits || res.PendingCredits != 0 {
+		t.Fatalf("sum %+v", res)
+	}
+	callC("/internal/seller-ledger/payouts/withdraw", fmt.Sprintf(`{"seller_account_id":%q,"amount_credits":1000000}`, sa), http.StatusServiceUnavailable)
+	runQ(true, insP+`(?,?,?,?,1000000,10,'submitted','sponsored',?,5,?,?)`, "sp1", sa, wAddr, a("9"), "0x"+strings.Repeat("1", 64), ts, ts)
+	runQ(false, `INSERT INTO seller_payout_wallets (seller_account_id,payout_address,updated_at_utc) VALUES ('s2',?,?)`, strings.ToLower(wAddr), ts)
+	runQ(false, `UPDATE seller_earnings SET amount_credits=1 WHERE offer_id='off_e2e_1'`)
+	runQ(false, `DELETE FROM seller_earnings WHERE offer_id='off_e2e_1'`)
+	runQ(false, insP+`('sp2',?,?,?,1000000,10,'queued','sponsored','',-1,?,?)`, sa, wAddr, a("9"), ts, ts)
+	runQ(false, insP+`('sp3','s2',?,?,1000000,10,'submitted','sponsored',?,5,?,?)`, a("7"), a("9"), "0x"+strings.Repeat("2", 64), ts, ts)
+}

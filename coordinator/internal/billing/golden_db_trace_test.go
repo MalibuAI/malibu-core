@@ -1080,3 +1080,65 @@ func TestGoldenRoutedPromptCacheDiscountInvariant(t *testing.T) {
 		t.Fatalf("unexpected balance conservation after cache discount: %+v", bal)
 	}
 }
+
+func snapshotSellerLedgerDB(t *testing.T, st *Store, sAcct string, now time.Time) map[string]any {
+	t.Helper()
+	ctx := context.Background()
+	var b, e, m, i, p, mb int
+	var w, ps string
+	nf(t, st.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM seller_payout_wallets WHERE seller_account_id=?1),COALESCE((SELECT payout_address FROM seller_payout_wallets WHERE seller_account_id=?1),''),(SELECT COUNT(*) FROM seller_earnings WHERE seller_account_id=?1),(SELECT COUNT(*) FROM seller_earnings WHERE seller_account_id=?1 AND mature_at_utc<=?2),(SELECT COUNT(*) FROM seller_payouts WHERE seller_account_id=?1 AND status IN ('queued','submitted')),(SELECT COUNT(*) FROM seller_payouts WHERE seller_account_id=?1 AND status='paid'),COALESCE((SELECT status FROM seller_payouts WHERE seller_account_id=?1 ORDER BY rowid DESC LIMIT 1),'none'),COALESCE((SELECT min_block_number>0 AND status IN ('queued','submitted','paid') FROM seller_payouts WHERE seller_account_id=?1 ORDER BY rowid DESC LIMIT 1),0)`,
+		sAcct, formatSellerLedgerTime(now)).Scan(&b, &w, &e, &m, &i, &p, &ps, &mb))
+	sd := false
+	if w != "" {
+		sd = st.withImmediateTx(ctx, func(c *sql.Conn) error { return ensureSellerPayoutWalletSafeTx(ctx, c, sAcct, w) }) == ErrSellerPayoutSelfDealing
+	}
+	return map[string]any{"wallet_bound": b == 1, "earned_units": e, "matured_units": m, "in_flight_units": i, "paid_units": p, "payout_status": ps, "min_block_bound": mb == 1, "self_dealing": sd}
+}
+
+func TestGoldenDBTrace_SellerLedger(t *testing.T) {
+	_, st := newRequestAndBillingStores(t)
+	ctx, now, tr, b, s := context.Background(), allowanceTestNow, tA("9"), "b_sl_g", "s_sl_g"
+	tm := func(m int) time.Time { return now.Add(time.Duration(m) * time.Minute) }
+	fundBC(t, st, tA("b")[:41]+"9", "0xn-g", b, "0xhg", now)
+	var trace []goldenBillingTraceStep
+	cur := snapshotSellerLedgerDB(t, st, s, now)
+	step := func(act string, err error) {
+		t.Helper()
+		nf(t, err)
+		after := snapshotSellerLedgerDB(t, st, s, now)
+		trace = append(trace, goldenBillingTraceStep{Action: act, Before: cur, After: after})
+		cur = after
+	}
+	for _, r := range [][2]string{{"rq_g1", "of_g1"}, {"rq_g2", "of_g2"}} {
+		settleSH(t, st, b, r[0], r[1], s, tA("2"), 9_500_000, now)
+		step("AccrueSellerEarning", nil)
+	}
+	_, err := st.BindSellerPayoutWallet(ctx, s, testBW, now)
+	step("BindSellerWallet", err)
+	qPay := func(ts time.Time, blk uint64) SellerPayout {
+		p := mp0(t, st, s, 6_000_000, blk, "", nil, ts)
+		step("QueueSellerPayout", nil)
+		return p
+	}
+	sub := func(p SellerPayout, h string, n int64, ts time.Time) {
+		_, err := st.MarkSellerPayoutSubmitted(ctx, p.PayoutID, h, n, ts)
+		step("SubmitSellerPayout", err)
+	}
+	q1 := qPay(now, 100)
+	_, err = st.FailSellerPayoutAndRelease(ctx, q1.PayoutID, "pre", tm(1))
+	step("FailQueuedPayout", err)
+	q2 := qPay(tm(2), 101)
+	sub(q2, tX("b"), 1, tm(3))
+	_, err = st.OperatorReleaseDroppedSubmittedPayout(ctx, q2.PayoutID, tr, "", "rev", tm(4), &stubSTV{invalidated: true})
+	step("ReleaseDroppedSubmittedPayout", err)
+	q3, h3 := qPay(tm(5), 102), tX("a")
+	sub(q3, h3, 2, tm(6))
+	_, err = st.MarkSellerPayoutPaid(ctx, q3.PayoutID, tr, h3, tm(7), &stubSTV{verified: true})
+	step("ConfirmSellerPayoutPaid", err)
+	q4, h4 := qPay(tm(8), 103), tX("c")
+	sub(q4, h4, 3, tm(9))
+	step("DetectSelfDealing", st.SyncAccountWallet(ctx, b, "evm", testBW, tm(9)))
+	_, err = st.OperatorReconcileSettledSelfDealingPaid(ctx, q4.PayoutID, tr, h4, "ops-42", tm(10), &stubSTV{verified: true})
+	step("OperatorReconcileSettledSelfDealingPaid", err)
+	verifyBillingGoldenTrace(t, "seller-ledger.spec.json", trace)
+}

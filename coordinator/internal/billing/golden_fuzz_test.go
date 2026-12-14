@@ -100,3 +100,22 @@ func FuzzGoldenBillingSettlementMediaPricing(f *testing.F) {
 		}
 	})
 }
+
+// FuzzGoldenSellerLedgerValidation fuzzes address and tx_hash validation.
+func FuzzGoldenSellerLedgerValidation(f *testing.F) {
+	f.Add("0xAb5801a7D398351b8bE11C439e05C5B3259aeC9B", "0x1111111111111111111111111111111111111111111111111111111111111111")
+	f.Add("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", "0xbad")
+	f.Add(zeroEVMAddress, "")
+	f.Add("0x000000000000000000000000000000000000dEaD", "0xzzzz")
+	if _, err := validateNonZeroEVMAddress("0xAb5801a7D398351b8bE11C439e05C5B3259aeC9B"); err != nil {
+		f.Fatal(err)
+	}
+	f.Fuzz(func(t *testing.T, addr, txHash string) {
+		if c, err := validateNonZeroEVMAddress(addr); err == nil && (c == "" || c == zeroEVMAddress) {
+			t.Fatalf("bad addr %q", c)
+		}
+		if tx, err := validateTxHashHex(txHash); err == nil && len(tx) != 66 {
+			t.Fatalf("bad tx %q", tx)
+		}
+	})
+}

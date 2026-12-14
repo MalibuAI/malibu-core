@@ -192,6 +192,10 @@ type PayoutSecurityConfig struct {
 	// on every successful INSERT/UPDATE.
 	HotWalletAddress string `yaml:"hot_wallet_address"`
 
+	// SellerTreasuryAddress is the dedicated Base mainnet hot wallet for seller payouts,
+	// isolated from HotWalletAddress so provider and seller nonces never collide.
+	SellerTreasuryAddress string `yaml:"seller_treasury_address"`
+
 	// RPCURLPrimary / RPCURLSecondary are the two Base mainnet
 	// JSON-RPC endpoints. SPEC §4.4 REQUIRES two; single-RPC is
 	// REJECTED at v0.1.x. The two MUST be loaded from SEPARATE
@@ -2963,6 +2967,13 @@ func (c *Config) resolveEnv() error {
 			return err
 		} else {
 			c.Payout.Security.HotWalletAddress = strings.TrimSpace(v)
+		}
+	}
+	if strings.TrimSpace(c.Payout.Security.SellerTreasuryAddress) != "" {
+		if v, err := resolveEnvValue("payout.security.seller_treasury_address", c.Payout.Security.SellerTreasuryAddress); err != nil {
+			return err
+		} else {
+			c.Payout.Security.SellerTreasuryAddress = strings.TrimSpace(v)
 		}
 	}
 	if c.Payout.Enabled {

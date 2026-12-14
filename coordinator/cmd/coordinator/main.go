@@ -1360,7 +1360,9 @@ func runCoordinator() (exitCode int) {
 	// Split-port rigs must serve that path on the provider listener or the
 	// session fail-closes before the SPEC-047-R003 hold is visible.
 	providerMux.Handle("/v1/pool/check", buyerServer.Handler())
-	routedBillingHandler := newRoutedBillingHandler(&cfg, billingStore, buyerServer, logger)
+	sellerRuntime := resolveSellerPayoutRuntime(&cfg, logger.With().Str("subsystem", "routed_billing").Logger(), loadSellerTreasurySigner)
+	sellerWorkerDone := startSellerPayoutWorker(shutdownCtx, &cfg, billingStore, &sellerRuntime, logger)
+	routedBillingHandler := newRoutedBillingHandler(&cfg, billingStore, buyerServer, sellerRuntime, logger)
 	if routedBillingHandler != nil {
 		providerMux.Handle(routedbilling.Prefix, withMoneySQLiteActivity(routedBillingHandler, moneySQLiteActivity))
 		providerMux.Handle(routedbilling.SellerLedgerPrefix, withMoneySQLiteActivity(routedBillingHandler, moneySQLiteActivity))
@@ -1895,6 +1897,7 @@ func runCoordinator() (exitCode int) {
 			}
 			logger.Info().Str("signal", sig.String()).Dur("timeout", timeout).Msg("coordinator shutdown requested")
 			stopBackground()
+			waitSellerPayoutWorker(sellerWorkerDone, timeout)
 			// Stop the payout runner BEFORE WS drain so any
 			// in-flight §4.3 cycle finishes cleanly and the lease
 			// is released (next process can re-acquire without

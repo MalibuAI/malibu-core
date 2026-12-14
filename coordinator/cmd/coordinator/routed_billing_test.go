@@ -56,8 +56,8 @@ func TestValidSellerTreasuryAddress(t *testing.T) {
 			t.Fatal(bad, g)
 		}
 	}
-	if v, tr := resolveSellerVerifierAndTreasury(nil, zerolog.Nop()); v != nil || tr != "" {
-		t.Fatal(v, tr)
+	if rt := resolveSellerPayoutRuntime(nil, zerolog.Nop(), nil); rt.verifier != nil || rt.treasury != "" {
+		t.Fatal(rt)
 	}
 	c := &config.Config{}
 	c.Payout.Enabled = true
@@ -66,12 +66,12 @@ func TestValidSellerTreasuryAddress(t *testing.T) {
 	c.Payout.Security.HotWalletAddress = hot
 	for _, bad := range []string{"", "bad", hot} {
 		c.Payout.Security.SellerTreasuryAddress = bad
-		if v, tr := resolveSellerVerifierAndTreasury(c, zerolog.Nop()); v != nil || tr != "" {
-			t.Fatal(bad, v, tr)
+		if rt := resolveSellerPayoutRuntime(c, zerolog.Nop(), nil); rt.verifier != nil || rt.treasury != "" {
+			t.Fatal(bad, rt)
 		}
 	}
 	c.Payout.Security.SellerTreasuryAddress = ok
-	if v, tr := resolveSellerVerifierAndTreasury(c, zerolog.Nop()); v == nil || tr != ok {
-		t.Fatal(v, tr)
+	if rt := resolveSellerPayoutRuntime(c, zerolog.Nop(), nil); rt.verifier == nil || rt.treasury != ok || rt.signer != nil || len(rt.rpcs) != 2 {
+		t.Fatal(rt)
 	}
 }

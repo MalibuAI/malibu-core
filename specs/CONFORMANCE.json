@@ -17707,7 +17707,7 @@
       "spec_id": "SPEC-056",
       "state": "pending",
       "implementation": [
-        "coordinator/cmd/coordinator/routed_billing.go:resolveSellerVerifierAndTreasury",
+        "coordinator/cmd/coordinator/routed_billing.go:resolveSellerPayoutRuntime",
         "coordinator/internal/billing/seller_ledger.go:OperatorReleaseDroppedSubmittedPayout",
         "coordinator/internal/payout/base_transfer_verifier.go:VerifyBaseTxInvalidated"
       ],

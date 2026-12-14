@@ -956,4 +956,52 @@ func TestImageRestrictedModelAndSafetyAndCryptoOnly(t *testing.T) {
 		t.Fatalf("crypto_funding_required status = %d (%s)", cRec.Code, cRec.Body.String())
 	}
 	assertErrorCode(t, cRec.Body.String(), "crypto_funding_required")
+
+	// Invalid UTF-8 multipart prompt is rejected with 400 invalid_request before safety or billing.
+	var badUTF8 bytes.Buffer
+	bmw := multipart.NewWriter(&badUTF8)
+	_ = bmw.WriteField("model", "partner/uncensored-img")
+	_ = bmw.WriteField("prompt", string([]byte{0xff, 0xfe, 'a'}))
+	raw, _ := base64.StdEncoding.DecodeString(testPNG)
+	bfw, _ := bmw.CreateFormFile("image", "in.png")
+	_, _ = bfw.Write(raw)
+	_ = bmw.Close()
+	badReq := httptest.NewRequest(http.MethodPost, "/v1/images/edits", &badUTF8)
+	badReq.Header.Set("Content-Type", bmw.FormDataContentType())
+	badReq.Header.Set("Authorization", "Bearer "+partnerKey)
+	badRec := httptest.NewRecorder()
+	rig.h.ServeHTTP(badRec, badReq)
+	if badRec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid UTF-8 status = %d (%s)", badRec.Code, badRec.Body.String())
+	}
+	assertErrorCode(t, badRec.Body.String(), "invalid_request")
+}
+
+func TestMediaRefusalKeyIsolationAndVideoUnits(t *testing.T) {
+	req10 := mediaBillingAdmitRequest{AccountID: "acct-1", Model: "vid", Kind: "video", Size: "1280x720", Units: 10}
+	req5 := mediaBillingAdmitRequest{AccountID: "acct-1", Model: "vid", Kind: "video", Size: "1280x720", Units: 5}
+	kBal := mediaRefusalKey("insufficient_balance", req10)
+	kCry := mediaRefusalKey("crypto_funding_required", req10)
+	if kBal == kCry {
+		t.Fatalf("distinct refusal codes collided on key %q", kBal)
+	}
+	if mediaRefusalKey("media_model_unpriced", req10) == mediaRefusalKey("media_model_unpriced", req5) {
+		t.Fatal("video media_model_unpriced key ignored units")
+	}
+	s := &Server{}
+	s.rememberMediaRefusal(req10, &mediaBillingError{status: 400, code: "media_model_unpriced", coordinatorCode: "media_model_unpriced"})
+	if s.cachedMediaRefusal(req10) == nil {
+		t.Fatal("expected 10s unpriced refusal to hit cache")
+	}
+	if s.cachedMediaRefusal(req5) != nil {
+		t.Fatal("10s unpriced refusal poisoned valid 5s video request")
+	}
+	s.rememberMediaRefusal(req10, &mediaBillingError{status: 402, code: "crypto_funding_required", coordinatorCode: "crypto_funding_required"})
+	if got := s.cachedMediaRefusal(req10); got == nil || got.code != "crypto_funding_required" {
+		t.Fatalf("expected crypto_funding_required from cache, got %+v", got)
+	}
+	s.clearMediaRefusals("acct-1")
+	if s.cachedMediaRefusal(req10) != nil && s.cachedMediaRefusal(req10).code == "crypto_funding_required" {
+		t.Fatal("clearMediaRefusals did not evict crypto_funding_required")
+	}
 }

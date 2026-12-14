@@ -21,6 +21,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/augstar/macprovider-gateway/internal/config"
 )
@@ -297,6 +298,7 @@ func (s *Server) isUnfundedMediaAccount(ctx context.Context, accountID, knownQuo
 			return false, err
 		}
 		if funded {
+			s.clearMediaRefusals(accountID)
 			s.mediaFunded.Store(accountID, now.Add(mediaFundedTTL))
 			if s.mediaFundedStores.Add(1)%256 == 0 {
 				s.mediaFunded.Range(func(k, v any) bool {
@@ -508,6 +510,9 @@ func (s *Server) buildImageJob(f imageFields, edit bool, accountID string) (imag
 	}
 	if edit && !model.Edits {
 		return imageJob{}, &imageRequestError{status: http.StatusBadRequest, typ: "invalid_request_error", code: "image_edits_unsupported", msg: "This model does not support image edits"}
+	}
+	if !utf8.ValidString(f.prompt) {
+		return imageJob{}, badImageRequest("prompt must be valid UTF-8 text")
 	}
 	prompt := strings.TrimSpace(f.prompt)
 	if prompt == "" {
@@ -778,7 +783,7 @@ func (s *Server) callMediaBilling(ctx context.Context, path string, payload any,
 	case "insufficient_balance", "key_budget_exceeded", "allowance_exhausted":
 		e.status, e.typ, e.code, e.msg = buyerBalanceRefusal(env.Error.Code, "image generation")
 	case "crypto_funding_required":
-		e.status, e.typ, e.code, e.msg = http.StatusPaymentRequired, "insufficient_balance", "crypto_funding_required", "This model requires a crypto-funded prepaid balance; card-funded credits cannot be used"
+		e.status, e.typ, e.code, e.msg = http.StatusPaymentRequired, "insufficient_balance", "crypto_funding_required", "This model requires a crypto-funded prepaid balance; card-funded and promo credits cannot be used"
 	case "model_not_allowed_for_key":
 		e.status, e.typ, e.code, e.msg = http.StatusForbidden, "permission_error", "model_not_allowed_for_key", keyModelNotAllowedMessage
 	case "media_billing_unsupported":

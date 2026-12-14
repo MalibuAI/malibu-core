@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/augstar/macprovider-gateway/internal/config"
 	"github.com/augstar/macprovider-gateway/internal/storage"
@@ -888,6 +889,9 @@ func (s *Server) parseVideoCreate(w http.ResponseWriter, r *http.Request, accoun
 	m, ok := s.matchVideoModelForAccount(model, accountID)
 	if !ok {
 		return videoRequest{}, &imageRequestError{status: http.StatusNotFound, typ: "invalid_request_error", code: "video_model_not_found", msg: "Unknown video model"}
+	}
+	if !utf8.ValidString(prompt) {
+		return videoRequest{}, badImageRequest("prompt must be valid UTF-8 text")
 	}
 	prompt = strings.TrimSpace(prompt)
 	if prompt == "" || len(prompt) > videoPromptMaxBytes {

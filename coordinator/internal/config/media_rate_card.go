@@ -56,6 +56,7 @@ type MediaVideoRate struct {
 type MediaRateCardEntry struct {
 	Kind       string           `yaml:"kind" json:"kind"`
 	CryptoOnly bool             `yaml:"crypto_only,omitempty" json:"crypto_only,omitempty"`
+	Restricted bool             `yaml:"restricted,omitempty" json:"restricted,omitempty"`
 	Images     []MediaImageRate `yaml:"images,omitempty" json:"images,omitempty"`
 	Videos     []MediaVideoRate `yaml:"videos,omitempty" json:"videos,omitempty"`
 }

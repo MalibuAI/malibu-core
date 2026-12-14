@@ -16,6 +16,7 @@ func TestValidateRouterBackendImageModels(t *testing.T) {
 	}
 	cases := map[string]func(*RouterBackendImageModelConfig){
 		"uppercase id":     func(m *RouterBackendImageModelConfig) { m.ID = "Org/Img" },
+		"untrimmed id":     func(m *RouterBackendImageModelConfig) { m.ID = " org/img " },
 		"default id":       func(m *RouterBackendImageModelConfig) { m.ID = "default" },
 		"no upstream":      func(m *RouterBackendImageModelConfig) { m.UpstreamID = " " },
 		"no sizes":         func(m *RouterBackendImageModelConfig) { m.Sizes = nil },

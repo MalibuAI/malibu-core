@@ -751,4 +751,108 @@ func TestMediaBillingCryptoOnlyEnforcementAndHeadroom(t *testing.T) {
 	if b := mustBalance(t, store, "acct-mixed"); b.PromoAvailable() != 500 || b.PromoSpent != 0 {
 		t.Fatalf("promo balance modified by crypto_only: %+v", b)
 	}
+
+	// Compat floor raised to 10 on crypto_only hold.
+	var floor int64
+	if err := store.db.QueryRowContext(ctx, `SELECT contract FROM billing_compat_floor WHERE id = 1`).Scan(&floor); err != nil || floor != billingCompatContractCryptoOnlyMedia {
+		t.Fatalf("compat floor after crypto_only hold = %d, %v; want %d", floor, err, billingCompatContractCryptoOnlyMedia)
+	}
+}
+
+func TestMediaBillingCryptoOnlyHeadroomPreservedUnderConcurrentNonCryptoSettle(t *testing.T) {
+	store := openMediaTestStore(t)
+	ctx := context.Background()
+	card := testMediaRateCard()
+	card["img-crypto"] = config.MediaRateCardEntry{
+		Kind:       config.MediaKindImage,
+		CryptoOnly: true,
+		Restricted: true,
+		Images:     []config.MediaImageRate{{Size: "1024x1024", Quality: "standard", CreditsPerImage: 100}},
+	}
+	store.SetMediaRateCard(card)
+
+	// Account has $100 crypto + $150 Stripe = $250 total USDC.
+	seedPrepaidAccount(t, store, "acct-race", 100)
+	if _, err := store.BindStripeCustomer(ctx, "acct-race", "cus_race", mediaTestNow); err != nil {
+		t.Fatalf("BindStripeCustomer: %v", err)
+	}
+	if _, err := store.CreditStripeDeposit(ctx, StripeDepositInput{
+		EventID: "evt_race", EventType: "checkout.session.completed", PaymentIntentID: "pi_race",
+		AccountID: "acct-race", StripeCustomerID: "cus_race", AmountCredits: 150,
+	}, mediaTestNow); err != nil {
+		t.Fatalf("CreditStripeDeposit: %v", err)
+	}
+
+	// 1. Open a Stripe-backed normal routed hold ($100) first; it must NOT block admitting a $100 crypto_only hold.
+	rh, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+		AccountID: "acct-race", RequestID: "routed-first", Model: "m", NormalizedModel: "m", Funding: RoutedFundingPrepaid,
+		MaxPromptTokens: 100_000, PromptRatePerMtok: 1000, CompletionRateMtok: 1000, GlobalMultiplierPPM: 1_000_000, Now: mediaTestNow,
+	})
+	if err != nil {
+		t.Fatalf("AdmitRoutedHold: %v", err)
+	}
+	mh, err := store.AdmitMediaHold(ctx, MediaHoldAdmission{
+		AccountID: "acct-race", RequestID: "crypto-img-1", Model: "img-crypto", Kind: "image",
+		Size: "1024x1024", Quality: "standard", Units: 1, Funding: RoutedFundingAuto, Now: mediaTestNow,
+	})
+	if err != nil {
+		t.Fatalf("crypto_only admit while Stripe-backed hold open: %v", err)
+	}
+
+	// 2. Settle the non-crypto routed hold BEFORE the crypto_only hold closes; crypto headroom must remain reserved ($100).
+	rc, err := store.CloseRoutedHold(ctx, RoutedCloseInput{
+		HoldID: rh.HoldID, PromptTokens: 100_000, SettleReason: "ok", Now: mediaTestNow,
+	})
+	if err != nil || rc.GrossCredits != 100 {
+		t.Fatalf("CloseRoutedHold = %+v, %v", rc, err)
+	}
+	var headroomAfterRouted int64
+	if err := store.db.QueryRowContext(ctx, `SELECT remaining_credits FROM prepaid_crypto_headroom WHERE account_id = 'acct-race'`).Scan(&headroomAfterRouted); err != nil {
+		t.Fatalf("read headroom: %v", err)
+	}
+	if headroomAfterRouted != 100 {
+		t.Fatalf("non-crypto settle drained active crypto_only headroom: remaining=%d, want 100", headroomAfterRouted)
+	}
+
+	// 3. Now close crypto_only hold succeeded: it consumes the $100 crypto headroom cleanly.
+	mc, err := store.CloseMediaHold(ctx, MediaCloseInput{HoldID: mh.HoldID, Outcome: MediaOutcomeSucceeded, DeliveredUnits: 1, Now: mediaTestNow})
+	if err != nil || mc.GrossCredits != 100 {
+		t.Fatalf("CloseMediaHold = %+v, %v", mc, err)
+	}
+	var headroomFinal int64
+	if err := store.db.QueryRowContext(ctx, `SELECT remaining_credits FROM prepaid_crypto_headroom WHERE account_id = 'acct-race'`).Scan(&headroomFinal); err != nil {
+		t.Fatalf("read final headroom: %v", err)
+	}
+	if headroomFinal != 0 {
+		t.Fatalf("final headroom = %d, want 0", headroomFinal)
+	}
+
+	// 4. Historical Stripe account with $50 Stripe spent + $10 remaining crypto asking for $100 gets ErrMediaInsufficientPrepaid (not crypto_funding_required).
+	seedPrepaidAccount(t, store, "acct-hist", 10)
+	if _, err := store.BindStripeCustomer(ctx, "acct-hist", "cus_hist", mediaTestNow); err != nil {
+		t.Fatalf("BindStripeCustomer hist: %v", err)
+	}
+	if _, err := store.CreditStripeDeposit(ctx, StripeDepositInput{
+		EventID: "evt_hist", EventType: "checkout.session.completed", PaymentIntentID: "pi_hist",
+		AccountID: "acct-hist", StripeCustomerID: "cus_hist", AmountCredits: 50,
+	}, mediaTestNow); err != nil {
+		t.Fatalf("CreditStripeDeposit hist: %v", err)
+	}
+	// Spend the $50 Stripe via non-crypto media hold (which leaves remaining_credits=10, USDCAvailable=10).
+	normHold, err := store.AdmitMediaHold(ctx, MediaHoldAdmission{
+		AccountID: "acct-hist", RequestID: "hist-spend", Model: "img-model", Kind: "image",
+		Size: "1024x1024", Quality: "standard", Units: 1, Funding: RoutedFundingPrepaid, Now: mediaTestNow, // 40 credits
+	})
+	if err != nil {
+		t.Fatalf("hist normal admit: %v", err)
+	}
+	if _, err := store.CloseMediaHold(ctx, MediaCloseInput{HoldID: normHold.HoldID, Outcome: MediaOutcomeSucceeded, DeliveredUnits: 1, Now: mediaTestNow}); err != nil {
+		t.Fatalf("hist normal close: %v", err)
+	}
+	if _, err := store.AdmitMediaHold(ctx, MediaHoldAdmission{
+		AccountID: "acct-hist", RequestID: "hist-crypto", Model: "img-crypto", Kind: "image",
+		Size: "1024x1024", Quality: "standard", Units: 1, Funding: RoutedFundingPrepaid, Now: mediaTestNow,
+	}); !errors.Is(err, ErrMediaInsufficientPrepaid) {
+		t.Fatalf("low balance on historical stripe account = %v, want ErrMediaInsufficientPrepaid", err)
+	}
 }

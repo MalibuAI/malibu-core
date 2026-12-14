@@ -247,7 +247,7 @@ func (s *Store) ensureMediaBillingTables(ctx context.Context) error {
 func (s *Store) SetMediaRateCard(card config.MediaRateCard) {
 	cp := make(config.MediaRateCard, len(card))
 	for k, v := range card {
-		e := config.MediaRateCardEntry{Kind: v.Kind, CryptoOnly: v.CryptoOnly}
+		e := config.MediaRateCardEntry{Kind: v.Kind, CryptoOnly: v.CryptoOnly, Restricted: v.Restricted}
 		e.Images = append([]config.MediaImageRate(nil), v.Images...)
 		e.Videos = append([]config.MediaVideoRate(nil), v.Videos...)
 		cp[k] = e
@@ -454,17 +454,25 @@ func (s *Store) AdmitMediaHold(ctx context.Context, in MediaHoldAdmission) (Medi
 				if bal.StripeBlocked() {
 					return ErrMediaInsufficientPrepaid
 				}
-				remaining, cryptoPaid, hasStripe, _, _, err := ensureCryptoHeadroomRowTx(ctx, conn, in.AccountID, 0, 0)
+				remaining, cryptoPaid, _, alreadyAttribs, _, err := ensureCryptoHeadroomRowTx(ctx, conn, in.AccountID, 0, 0)
 				if err != nil {
 					return err
 				}
-				if remaining-bal.HeldCredits < bound {
-					if cryptoPaid == 0 || hasStripe || bal.Available() >= bound {
+				reservedCryptoOnly, err := reservedCryptoOnlyMediaHoldsTx(ctx, conn, in.AccountID)
+				if err != nil {
+					return err
+				}
+				cryptoRemaining := max(min(remaining, max(cryptoPaid-alreadyAttribs, 0))-reservedCryptoOnly, 0)
+				if cryptoRemaining < bound {
+					if cryptoPaid == 0 || bal.Available() >= bound {
 						return ErrMediaCryptoFundingRequired
 					}
 					return ErrMediaInsufficientPrepaid
 				}
 				if bal.USDCAvailable() < bound {
+					if bal.Available() >= bound {
+						return ErrMediaCryptoFundingRequired
+					}
 					return ErrMediaInsufficientPrepaid
 				}
 				if ka, err = prepareKeyAdmissionTx(ctx, conn, in.AccountID, in.RequestID, in.KeyID, price.Model, in.Now); err != nil {
@@ -491,7 +499,11 @@ func (s *Store) AdmitMediaHold(ctx context.Context, in MediaHoldAdmission) (Medi
 			}
 		}
 
-		if err := recordBillingCompatFloorExec(ctx, conn, billingCompatContractMediaBilling); err != nil {
+		compatContract := int64(billingCompatContractMediaBilling)
+		if price.CryptoOnly {
+			compatContract = billingCompatContractCryptoOnlyMedia
+		}
+		if err := recordBillingCompatFloorExec(ctx, conn, compatContract); err != nil {
 			return fmt.Errorf("media billing: compat floor: %w", err)
 		}
 		cryptoOnlyInt := 0

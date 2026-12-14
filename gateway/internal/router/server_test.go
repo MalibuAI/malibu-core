@@ -7885,7 +7885,7 @@ var gatewayEmittedErrorCodes = []string{
 	"seller_withdraw_rate_limited", "seller_key_not_for_inference", "seller_fresh_signin_required",
 	"media_billing_unavailable", "image_upstream_error", "image_upstream_timeout", "image_model_not_found",
 	"image_edits_unsupported", "image_url_delivery_unsupported", "image_request_rejected", "media_model_unpriced",
-	"media_billing_unsupported", "media_charge_unconfirmed",
+	"media_billing_unsupported", "media_charge_unconfirmed", "crypto_funding_required", "content_policy_violation",
 	"video_store_unavailable", "video_upstream_error", "video_model_not_found", "video_not_found",
 	"video_not_ready", "video_already_completed", "video_expired", "video_request_rejected",
 	"video_input_unpriced", "invalid_video_input", "video_input_requires_paid_account",

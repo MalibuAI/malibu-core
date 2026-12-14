@@ -113,8 +113,8 @@ func ValidateRouterBackendImageModels(rb RouterBackendConfig) error {
 	for i, m := range rb.ImageModels {
 		field := fmt.Sprintf("router_backend.image_models[%d]", i)
 		id := strings.TrimSpace(m.ID)
-		if id == "" || id != strings.ToLower(id) || strings.EqualFold(id, "default") || IsPoolModelID(id) {
-			return fmt.Errorf("%s.id must be a lowercase model id", field)
+		if id == "" || id != m.ID || id != strings.ToLower(id) || strings.EqualFold(id, "default") || IsPoolModelID(id) {
+			return fmt.Errorf("%s.id must be a lowercase trimmed model id", field)
 		}
 		if strings.TrimSpace(m.UpstreamID) == "" {
 			return fmt.Errorf("%s.upstream_id must be set", field)

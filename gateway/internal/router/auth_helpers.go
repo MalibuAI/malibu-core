@@ -585,6 +585,8 @@ func (s *Server) noteAccountFundingLocked(accountID string, positive bool) {
 	}
 	if !positive {
 		s.mediaFunded.Delete(accountID)
+	} else {
+		s.clearMediaRefusals(accountID)
 	}
 	now := s.now()
 	if v, ok := s.instantFunding.Load(accountID); ok {

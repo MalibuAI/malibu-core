@@ -5,7 +5,9 @@ import (
 	"math"
 	"net/http"
 	"sort"
+	"strings"
 
+	"github.com/augstar/macprovider-coordinator/internal/auth"
 	"github.com/augstar/macprovider-coordinator/internal/config"
 )
 
@@ -63,7 +65,7 @@ func mediaCreditsUSD(credits int64, usdPerMillionCredits float64) float64 {
 	return math.Round(float64(credits)*usdPerMillionCredits) / 1e6
 }
 
-func buildMediaRateCardResponse(card config.MediaRateCard, usdPerMillionCredits float64) mediaRateCardResponse {
+func buildMediaRateCardResponse(card config.MediaRateCard, usdPerMillionCredits float64, includeRestricted bool) mediaRateCardResponse {
 	out := mediaRateCardResponse{
 		Object:               mediaRateCardObject,
 		Currency:             "usd",
@@ -72,7 +74,13 @@ func buildMediaRateCardResponse(card config.MediaRateCard, usdPerMillionCredits 
 		Models:               make(map[string]mediaRateCardModel, len(card)),
 	}
 	for model, e := range card {
-		m := mediaRateCardModel{Kind: e.Kind, CryptoOnly: e.CryptoOnly}
+		if e.Restricted && !includeRestricted {
+			continue
+		}
+		m := mediaRateCardModel{Kind: e.Kind}
+		if includeRestricted {
+			m.CryptoOnly = e.CryptoOnly
+		}
 		switch e.Kind {
 		case config.MediaKindImage:
 			m.Images = make([]mediaRateCardImageRow, 0, len(e.Images))
@@ -125,14 +133,21 @@ func (s *Server) handleMediaRateCard(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "media_rate_card_unavailable", "Media prices are unavailable")
 		return
 	}
-	body, err := json.Marshal(buildMediaRateCardResponse(card, usdPerM))
+	includeRestricted := strings.TrimSpace(s.gatewayServiceToken) != "" &&
+		auth.GatewayInternalBearerMatches(r.Header, s.gatewayServiceToken) != auth.BearerKindNone
+	body, err := json.Marshal(buildMediaRateCardResponse(card, usdPerM, includeRestricted))
 	if err != nil {
 		w.Header().Set("Cache-Control", "no-store")
 		writeError(w, http.StatusServiceUnavailable, "media_rate_card_unavailable", "Media prices are unavailable")
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "public, max-age=60")
+	w.Header().Add("Vary", "Authorization")
+	if includeRestricted {
+		w.Header().Set("Cache-Control", "no-store")
+	} else {
+		w.Header().Set("Cache-Control", "public, max-age=60")
+	}
 	w.WriteHeader(http.StatusOK)
 	if r.Method == http.MethodHead {
 		return

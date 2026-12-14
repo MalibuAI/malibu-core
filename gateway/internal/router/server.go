@@ -2812,6 +2812,7 @@ var gatewayPermanentCodes = map[string]bool{
 	// SPEC-006 §5.12 image generation refusals that a retry cannot change.
 	"image_model_not_found": true, "image_edits_unsupported": true, "image_url_delivery_unsupported": true,
 	"image_request_rejected": true, "media_model_unpriced": true, "media_billing_unsupported": true,
+	"crypto_funding_required": true, "content_policy_violation": true,
 	// The charge state of a completed image job is unknown: retrying could
 	// pay twice, so the caller must check /v1/media/charges first.
 	"media_charge_unconfirmed": true,

@@ -217,8 +217,8 @@ func ValidateRouterBackendVideoModels(rb RouterBackendConfig) error {
 		}
 		keyByBase[base] = key
 		id := strings.TrimSpace(m.ID)
-		if id == "" || id != strings.ToLower(id) || strings.EqualFold(id, "default") || IsPoolModelID(id) {
-			return fmt.Errorf("%s.id must be a lowercase model id", field)
+		if id == "" || id != m.ID || id != strings.ToLower(id) || strings.EqualFold(id, "default") || IsPoolModelID(id) {
+			return fmt.Errorf("%s.id must be a lowercase trimmed model id", field)
 		}
 		if strings.TrimSpace(m.UpstreamID) == "" {
 			return fmt.Errorf("%s.upstream_id must be set", field)

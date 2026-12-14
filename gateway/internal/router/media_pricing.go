@@ -348,6 +348,9 @@ func (s *Server) fetchMediaRateCard(ctx context.Context) (p *mediaPricing, defin
 		return nil, false
 	}
 	req.Header.Set("Accept", "application/json")
+	if bearer := strings.TrimSpace(s.cfg.Coordinator.UpstreamCoordinatorBearer()); bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+bearer)
+	}
 	resp, err := s.doPublicUpstream(req)
 	if err != nil {
 		return nil, false

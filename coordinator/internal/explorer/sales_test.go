@@ -89,15 +89,14 @@ func seedSales(t *testing.T, db *sql.DB, now time.Time) {
 	exec(`INSERT INTO promo_credit_charges (account_id, request_id, source_type, gross_credits, promo_credits, usdc_credits, created_at_utc)
 		VALUES ('acct_b', 'mr_1', 'media', ?, ?, ?, ?)`, 2*usd, usd/2, usd+usd/2, stamp(4*time.Hour))
 
-	// Must not change prepaid spend: promo on an allowance-funded routed charge,
-	// and a failed prepaid media attempt (the schema forces its gross to 0).
+	// Must not change prepaid spend: an allowance-funded routed charge, and a
+	// failed prepaid media attempt (the schema forces its gross to 0). Billing
+	// writes routed/media promo rows only for prepaid charges, so none here.
 	exec(`INSERT INTO routed_billing_charges (hold_id, request_id, account_id, model, normalized_model, funding, day,
 		prompt_tokens, completion_tokens, cached_prompt_tokens, prompt_rate_per_mtok, prompt_cache_hit_rate_per_mtok,
 		completion_rate_per_mtok, global_multiplier_ppm, gross_credits, operator_credits, settle_reason, charged_at)
 		VALUES ('rh_3', 'rr_3', 'acct_a', 'm', 'm', 'allowance', ?, 1000, 500, 0, 1000000, 0, 2000000, 1000000, ?, ?, 'ok', ?)`,
 		now.UTC().Format("2006-01-02"), 3*usd, 3*usd, stamp(time.Hour))
-	exec(`INSERT INTO promo_credit_charges (account_id, request_id, source_type, gross_credits, promo_credits, usdc_credits, created_at_utc)
-		VALUES ('acct_a', 'rr_3', 'routed', ?, ?, 0, ?)`, 3*usd, 3*usd, stamp(time.Hour))
 	exec(`INSERT INTO media_billing_charges (hold_id, request_id, account_id, model, kind, size, quality, funding, day,
 		held_units, billed_units, unit_credits, bound_credits, gross_credits, refunded_credits,
 		provider_share_bps, provider_credits, operator_credits, outcome, charged_at)

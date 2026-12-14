@@ -1306,7 +1306,7 @@ Timeout:
 Error behavior:
 - Invalid `days`, `spend_hours`, `exclude_account` or `include_gateway` MUST return 400.
 - Gateway failure MUST return 200 with `partial=true` and empty `buyers`.
-- Methods other than GET MUST NOT be served.
+- Methods other than GET MUST NOT be served (404, as for other explorer read paths).
 ## 6. Read-only endpoint surface (gateway)
 ### 6.1 Common gateway endpoint contract
 Gateway explorer endpoints live under `/admin/explorer/*` on the gateway. Gateway explorer endpoints are explorer-facing only. Gateway explorer endpoints are not part of the public buyer-facing surface in SPEC-006.

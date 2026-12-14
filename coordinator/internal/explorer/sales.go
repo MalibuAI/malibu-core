@@ -146,9 +146,12 @@ func (Store) Sales(ctx context.Context, q ReadDB, p salesParams) (map[string]any
 		       COALESCE(SUM(pb.paid_credits), 0) AS paid_credits,
 		       COALESCE(SUM(
 		           pb.spent_credits
-		         -- Net of promo per charge, joined on the request like hourly_spend,
-		         -- so promo on allowance-funded charges never reduces prepaid spend.
-		         -- promo_credit_charges is UNIQUE(account_id, request_id, source_type).
+		         -- Same total as billing's prepaidBalance: prepaid_balances.spent_credits
+		         -- is incremented only by the fleet charge path, and routed, media and
+		         -- plan charges are added from their own ledgers, so nothing is counted
+		         -- twice. Promo is netted per charge (UNIQUE(account_id, request_id,
+		         -- source_type)), like hourly_spend; billing writes routed/media promo
+		         -- rows only for prepaid charges, so this equals its per-account netting.
 		         + COALESCE((SELECT SUM(MAX(r.gross_credits - COALESCE(p.promo_credits, 0), 0))
 		             FROM routed_billing_charges r
 		             LEFT JOIN promo_credit_charges p
@@ -231,6 +234,9 @@ func (Store) Sales(ctx context.Context, q ReadDB, p salesParams) (map[string]any
 	spendArgs = append(spendArgs, exArgs...)
 	spendArgs = append(spendArgs, sinceHour)
 	spendArgs = append(spendArgs, exArgs...)
+	// The three sources are disjoint billing paths: prepaid_holds is the fleet
+	// path; routed and media charges have their own routed_holds / media_holds
+	// (their hold_id refers to those), so no request appears in two branches.
 	spend, err := queryMaps(ctx, q, `
 		SELECT hour, model, COUNT(*) AS requests, SUM(credits) AS credits, COUNT(DISTINCT account_id) AS accounts
 		FROM (

@@ -47,7 +47,7 @@
     },
     "inference-loop": {
       "spec_file": "golden/specs/inference-loop.spec.json",
-      "spec_sha256": "00ce98a03b04f0f19b6123c345c8e1df5b0f817e6d2daf897ec005ebbc7f05c6",
+      "spec_sha256": "3ae9f667f7892e9829b16bb936da671ae90c8cb76604b99953e6d0baa3d5b45a",
       "broken_config": "golden/specs/inference-loop.broken.json",
       "broken_sha256": "8da9771398d2f8423cf12de46a38f1555dc3f7e76ad99d3410c08a2156d0bf75",
       "modeled_files": [
@@ -58,9 +58,12 @@
         "gateway/internal/router/chat_proxy.go",
         "gateway/internal/router/ehbp.go",
         "gateway/internal/router/ehbp_anthropic_errors.go",
+        "gateway/internal/router/model_slots.go",
+        "gateway/internal/router/relay_blind_success.go",
         "gateway/internal/router/router_backend.go",
         "gateway/internal/router/router_backend_adaptive.go",
         "gateway/internal/router/router_fallback_sort.go",
+        "gateway/internal/router/stake_allowance.go",
         "gateway/internal/router/router_discovery.go",
         "gateway/internal/router/router_snapshot.go",
         "gateway/internal/router/responses.go",
@@ -98,7 +101,7 @@
     },
     "billing-settlement": {
       "spec_file": "golden/specs/billing-settlement.spec.json",
-      "spec_sha256": "f41c4496d9f33eabba6c7e77a9fe9b2ea7cd410cccc7dbf213df676e07e3c2ba",
+      "spec_sha256": "a3c6ca45b918d293e08dad66317082c628256b3c5b2080a51152e9aa58a75684",
       "broken_config": "golden/specs/billing-settlement.broken.json",
       "broken_sha256": "3cdee64440cdbf409e223ef11fde795d5d99d6367b5ae6186a217205886fe893",
       "modeled_files": [
@@ -117,6 +120,7 @@
         "coordinator/internal/billing/routed_billing.go",
         "coordinator/internal/billing/media_billing.go",
         "coordinator/internal/billing/hold_funding.go",
+        "coordinator/internal/buyer/allowance_hook.go",
         "coordinator/internal/billing/settlement.go",
         "coordinator/internal/billing/settlement_finality.go",
         "coordinator/internal/billing/usdc.go",

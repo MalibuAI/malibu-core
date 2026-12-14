@@ -2555,6 +2555,9 @@ func (s *Server) dispatchRoutedChat(
 		if spillover {
 			return false
 		}
+		if admitErr.Status == http.StatusPaymentRequired && subject.AccountID != "" {
+			s.maybeProbeAccountFundingAsync(subject.AccountID)
+		}
 		demand.markGatewayFailure(admitErr.Status, admitErr.Code)
 		writeError(w, admitErr.Status, admitErr.Type, admitErr.Code, admitErr.Message)
 		return true

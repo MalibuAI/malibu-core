@@ -331,9 +331,10 @@ func (s *Server) candidateModelThroughputRank(model string) float64 {
 // finality the gateway cannot unwind), and any routed hold it opened was
 // closed at zero tokens without use_bound.
 type fallbackAttemptLedger struct {
-	mu              sync.Mutex
-	coordinatorLane bool
-	billed          bool
+	mu                 sync.Mutex
+	coordinatorLane    bool
+	billed             bool
+	freeQuotaExhausted bool
 }
 
 type fallbackAttemptLedgerKey struct{}
@@ -377,6 +378,25 @@ func (l *fallbackAttemptLedger) provenUncharged() bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return !l.coordinatorLane && !l.billed
+}
+
+// markFallbackFreeQuotaExhausted records that a local free-tier daily quota
+// reservation was exhausted without touching the coordinator or any paid hold.
+func markFallbackFreeQuotaExhausted(r *http.Request) {
+	if l := fallbackAttemptLedgerFrom(r); l != nil {
+		l.mu.Lock()
+		l.freeQuotaExhausted = true
+		l.mu.Unlock()
+	}
+}
+
+func (l *fallbackAttemptLedger) isFreeQuotaExhausted() bool {
+	if l == nil {
+		return false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.freeQuotaExhausted
 }
 
 // fallbackBufferedBodyCap bounds the buffered body of a non-final attempt.
@@ -514,7 +534,10 @@ func (w *fallbackAttemptWriter) shouldRetryPreStreamFallback(ctx, upCtx context.
 	}
 	code := w.errorCode()
 	switch code {
-	case "quota_exhausted", "duplicate_request_id", "wallet_session_storage_conflict",
+	case "quota_exhausted":
+		// Fall back pre-stream only for uncharged local free-SKU daily quota exhaustion.
+		return ledger.isFreeQuotaExhausted()
+	case "duplicate_request_id", "wallet_session_storage_conflict",
 		"invalid_request", "invalid_request_body", "invalid_sort_header", "invalid_trust_header", "zdr_stateful_unsupported", "enclave_cache_route_unsupported",
 		"n_must_be_1", "unsupported_sampling_parameter", "invalid_conversation_tag",
 		"settlement_failed", "privacy_mode_unsatisfied", "tool_calls_dropped", "routed_billing_unavailable",

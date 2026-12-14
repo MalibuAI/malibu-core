@@ -314,7 +314,9 @@ func (s *Server) dispatchRelayBlindChat(w http.ResponseWriter, r *http.Request, 
 	if strings.HasPrefix(account, "demo:") {
 		accountLimit = s.cfg.Quotas.DemoConcurrency
 	}
-	releaseModelSlot, slotErr := s.acquireModelSlot(r.Context(), env.Model, account, accountLimit)
+	prepaidOnly := sessionAuth == nil && !strings.HasPrefix(account, "demo:") && s.isPrepaidOnlyAccountBestEffort(account)
+	r = r.WithContext(withPrepaidProbeHint(r.Context()))
+	releaseModelSlot, slotErr := s.acquireModelSlotFor(r.Context(), env.Model, account, accountLimit, prepaidOnly, sessionAuth != nil)
 	if slotErr != nil {
 		if errors.Is(slotErr, errAccountConcurrency) {
 			setConcurrencyRateLimitHeaders(w, accountLimit, 0, concurrencyRetryAfterSeconds, s.now())

@@ -265,7 +265,10 @@ jobs:
       - name: Pearl station updater and release component reuse tests
         run: |
           PYTHONDONTWRITEBYTECODE=1 python3 ops/station-updater/test_station_updater.py
-          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest -v scripts.tests.test_station_component_reuse
+          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest -v \
+            scripts.tests.test_station_component_reuse \
+            scripts.tests.test_install_sealed_linux_openssl \
+            scripts.tests.test_deploy_pearl_coordinator
 
       # The catalog-content release lane runs on the station updater's lock
       # set, guard and canary proof, so its hermetic tests ride this job.

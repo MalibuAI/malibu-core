@@ -990,3 +990,27 @@ Disable immediately with:
 ```bash
 sudo systemctl disable --now malibu-station-updater.timer
 ```
+
+## Coordinator-only rollout (when buyer gateway runs externally on Phala TEE)
+
+When local `macprovider-gateway@blue`/`@green` units on the coordinator host are
+permanently stopped and buyer gateway traffic runs on Phala TEE, the full
+blue/green gateway transaction updater intentionally aborts in
+`verify_gateway_layout()`. Use the signed coordinator-only rollout script instead:
+
+```bash
+scripts/ops/deploy-pearl-coordinator.sh \
+  --tag vX.Y.Z \
+  --expected-commit <40-hex-commit> \
+  --host <ssh-host>
+```
+
+The script verifies `pearl-release.json.sig` and `checksums.txt.sig` against
+`ops/station-updater/release-signing-public.pem`, confirms local gateway units are
+inactive, classifies `coordinator/` DDL between the live version and target commit
+via `scripts/ops/coordinator_schema_check.py`, skips database backup when
+`unchanged` or strictly `additive` (using an offline WAL checkpoint + `cp` when
+`--db-backup offline-copy` is required, never live `sqlite3 .backup`), validates
+the merged coordinator config before swapping binaries, and rolls binaries back
+automatically if `http://127.0.0.1:8443/healthz` fails to report the expected
+embedded version.

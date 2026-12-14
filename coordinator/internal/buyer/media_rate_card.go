@@ -21,6 +21,10 @@ import (
 
 const mediaRateCardObject = "media_rate_card"
 
+// maxMediaUSDPerMillionCredits bounds the published conversion rate so no
+// derived USD figure can overflow to an infinity a client cannot encode.
+const maxMediaUSDPerMillionCredits = 1e6
+
 type mediaRateCardImageRow struct {
 	Size            string  `json:"size"`
 	Quality         string  `json:"quality"`
@@ -42,10 +46,14 @@ type mediaRateCardModel struct {
 }
 
 type mediaRateCardResponse struct {
-	Object               string                        `json:"object"`
-	Currency             string                        `json:"currency"`
-	USDPerMillionCredits float64                       `json:"usd_per_million_credits"`
-	Models               map[string]mediaRateCardModel `json:"models"`
+	Object               string  `json:"object"`
+	Currency             string  `json:"currency"`
+	USDPerMillionCredits float64 `json:"usd_per_million_credits"`
+	// Digest identifies the table in force; every media hold records the
+	// same value (billing.media_rate_card digest), so a client can tell
+	// which table an estimate came from.
+	Digest string                        `json:"digest"`
+	Models map[string]mediaRateCardModel `json:"models"`
 }
 
 // mediaCreditsUSD converts list credits to USD, rounded to whole micro-USD
@@ -59,6 +67,7 @@ func buildMediaRateCardResponse(card config.MediaRateCard, usdPerMillionCredits 
 		Object:               mediaRateCardObject,
 		Currency:             "usd",
 		USDPerMillionCredits: usdPerMillionCredits,
+		Digest:               card.Digest(),
 		Models:               make(map[string]mediaRateCardModel, len(card)),
 	}
 	for model, e := range card {
@@ -110,7 +119,7 @@ func (s *Server) handleMediaRateCard(w http.ResponseWriter, r *http.Request) {
 	// usd_per_million_credits must be a usable positive rate; without one
 	// no USD figure can be stated, so the endpoint reports itself
 	// unavailable instead of publishing zeros.
-	if store == nil || usdPerM <= 0 || math.IsNaN(usdPerM) || math.IsInf(usdPerM, 0) {
+	if store == nil || !(usdPerM > 0) || usdPerM > maxMediaUSDPerMillionCredits {
 		w.Header().Set("Cache-Control", "no-store")
 		writeError(w, http.StatusServiceUnavailable, "media_rate_card_unavailable", "Media prices are unavailable")
 		return

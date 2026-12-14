@@ -59,7 +59,7 @@ func TestMediaRateCardServesBillingTable(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &doc); err != nil {
 		t.Fatal(err)
 	}
-	if doc.Object != "media_rate_card" || doc.Currency != "usd" || doc.USDPerMillionCredits != 1.0 || len(doc.Models) != 2 {
+	if doc.Object != "media_rate_card" || doc.Currency != "usd" || doc.USDPerMillionCredits != 1.0 || len(doc.Models) != 2 || doc.Digest != card.Digest() {
 		t.Fatalf("doc header = %+v", doc)
 	}
 	img := doc.Models["img-a"]
@@ -115,6 +115,7 @@ func TestMediaRateCardUnavailableWithoutBillingOrRate(t *testing.T) {
 	cases := map[string][]Option{
 		"no billing store": {WithRateCardUSDPerMillionCredits(1.0)},
 		"zero credit rate": {WithBilling(store, config.RewardsConfig{}), WithRateCardUSDPerMillionCredits(0)},
+		"huge credit rate": {WithBilling(store, config.RewardsConfig{}), WithRateCardUSDPerMillionCredits(1e300)},
 	}
 	for name, opts := range cases {
 		s := NewServer(nil, zerolog.Nop(), time.Unix(1716768000, 0), opts...)

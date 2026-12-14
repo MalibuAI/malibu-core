@@ -1,16 +1,21 @@
 package router
 
 import (
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/augstar/macprovider-gateway/internal/config"
 )
 
-const mediaPricingTestCard = `{"object":"media_rate_card","currency":"usd","usd_per_million_credits":1,"models":{
+const mediaPricingTestCard = `{"object":"media_rate_card","currency":"usd","usd_per_million_credits":1,"digest":"d1","models":{
  "test/image-model":{"kind":"image","images":[
   {"size":"1024x1024","quality":"low","credits_per_image":20000},
   {"size":"1024x1024","quality":"high","credits_per_image":190000},
@@ -116,11 +121,21 @@ func TestModelsMediaPricingFromCoordinatorMediaRateCard(t *testing.T) {
 		t.Fatalf("media-rate-card fetched %d times, want 1", n)
 	}
 
-	// The buyer host serves the coordinator document unchanged.
+	// The buyer host serves the rows of the models it routes only.
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/media-rate-card", nil))
-	if rec.Code != http.StatusOK || rec.Body.String() != mediaPricingTestCard {
+	if rec.Code != http.StatusOK || rec.Header().Get("Cache-Control") != "public, max-age=60" {
 		t.Fatalf("public media-rate-card = %d %q", rec.Code, rec.Body.String())
+	}
+	var doc mediaRateCardDoc
+	if err := json.Unmarshal(rec.Body.Bytes(), &doc); err != nil {
+		t.Fatal(err)
+	}
+	if doc.Object != "media_rate_card" || doc.Digest != "d1" || len(doc.Models) != 3 {
+		t.Fatalf("public doc = %+v", doc)
+	}
+	if _, ok := doc.Models["unlisted/model"]; ok {
+		t.Fatal("public media-rate-card published a model the gateway does not route")
 	}
 }
 
@@ -142,10 +157,117 @@ func TestModelsMediaPricingAbsentWhenCoordinatorHasNoCard(t *testing.T) {
 	if n := hits.Load(); n != 1 {
 		t.Fatalf("media-rate-card fetched %d times, want 1", n)
 	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/media-rate-card", nil))
+	if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Cache-Control") != "no-store" || !strings.Contains(rec.Body.String(), "media_rate_card_unavailable") {
+		t.Fatalf("public media-rate-card without a card = %d %q", rec.Code, rec.Body.String())
+	}
+	if n := hits.Load(); n != 1 {
+		t.Fatalf("public route bypassed the backoff: %d fetches", n)
+	}
+}
+
+const mediaPricingTinyCard = `{"object":"media_rate_card","currency":"usd","usd_per_million_credits":1,"digest":"d","models":{"v":{"kind":"video","videos":[{"resolution":"1280x720","max_duration_seconds":10,"credits_per_second":%d}]}}}`
+
+// mediaPricingClockServer is a bare Server whose coordinator answers from
+// serve and whose clock the test moves.
+func mediaPricingClockServer(t *testing.T, serve http.HandlerFunc) (*Server, *time.Time) {
+	t.Helper()
+	coord := httptest.NewServer(serve)
+	t.Cleanup(coord.Close)
+	now := time.Unix(1_800_000_000, 0).UTC()
+	s := &Server{client: coord.Client(), now: func() time.Time { return now }}
+	s.cfg.Coordinator.BuyerURL = coord.URL
+	return s, &now
+}
+
+func mediaPricingRate(p *mediaPricing) int64 {
+	if p == nil {
+		return 0
+	}
+	return p.models["v"].Videos[0].CreditsPerSecond
+}
+
+func TestMediaPricingRefreshAndStalenessBounds(t *testing.T) {
+	var mode atomic.Value // "ok:<credits>", "down", "404", "invalid"
+	mode.Store("ok:80000")
+	var hits atomic.Int64
+	s, now := mediaPricingClockServer(t, func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		m := mode.Load().(string)
+		switch {
+		case strings.HasPrefix(m, "ok:"):
+			c, _ := strconv.Atoi(strings.TrimPrefix(m, "ok:"))
+			_, _ = fmt.Fprintf(w, mediaPricingTinyCard, c)
+		case m == "404":
+			http.NotFound(w, r)
+		case m == "invalid":
+			_, _ = w.Write([]byte(`{"object":"media_rate_card"}`))
+		default:
+			w.WriteHeader(http.StatusBadGateway)
+		}
+	})
+	if got := mediaPricingRate(s.currentMediaPricing()); got != 80000 {
+		t.Fatalf("first read = %d", got)
+	}
+	// Within the TTL the table is served from memory.
+	mode.Store("ok:90000")
+	*now = now.Add(59 * time.Second)
+	if got := mediaPricingRate(s.currentMediaPricing()); got != 80000 || hits.Load() != 1 {
+		t.Fatalf("within TTL = %d after %d fetches", got, hits.Load())
+	}
+	// After the TTL a price change is picked up.
+	*now = now.Add(2 * time.Second)
+	if got := mediaPricingRate(s.currentMediaPricing()); got != 90000 {
+		t.Fatalf("after TTL = %d, want the new price", got)
+	}
+	// A transport-level failure keeps the last good table, but only until
+	// it is mediaPricingMaxAge old.
+	mode.Store("down")
+	*now = now.Add(2 * time.Minute)
+	if got := mediaPricingRate(s.currentMediaPricing()); got != 90000 {
+		t.Fatalf("upstream blip dropped the table: %d", got)
+	}
+	*now = now.Add(3*time.Minute + time.Second)
+	if got := s.currentMediaPricing(); got != nil {
+		t.Fatalf("table older than the max age still served: %d", mediaPricingRate(got))
+	}
+	// A definitive answer (404, or an invalid document) drops it at once.
+	for _, m := range []string{"404", "invalid"} {
+		mode.Store("ok:70000")
+		*now = now.Add(2 * time.Minute)
+		if got := mediaPricingRate(s.currentMediaPricing()); got != 70000 {
+			t.Fatalf("%s: recovery read = %d", m, got)
+		}
+		mode.Store(m)
+		*now = now.Add(61 * time.Second)
+		if got := s.currentMediaPricing(); got != nil {
+			t.Fatalf("%s: table kept after a definitive answer", m)
+		}
+	}
+}
+
+func TestMediaPricingFetchIgnoresCallerContext(t *testing.T) {
+	// currentMediaPricing takes no request context: the shared table cannot
+	// be withdrawn by one caller disconnecting. A slow coordinator within the
+	// fetch bound still yields the table.
+	s, _ := mediaPricingClockServer(t, func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(50 * time.Millisecond)
+		_, _ = fmt.Fprintf(w, mediaPricingTinyCard, 80000)
+	})
+	if got := mediaPricingRate(s.currentMediaPricing()); got != 80000 {
+		t.Fatalf("slow fetch = %d", got)
+	}
 }
 
 func TestParseMediaRateCardRejectsUnusableDocuments(t *testing.T) {
 	for name, body := range map[string]string{
+		"huge rate":     `{"object":"media_rate_card","currency":"usd","usd_per_million_credits":1e305,"models":{}}`,
+		"upper key":     `{"object":"media_rate_card","currency":"usd","usd_per_million_credits":1,"models":{"Img":{"kind":"image","images":[{"size":"s","quality":"q","credits_per_image":1}]}}}`,
+		"dup image row": `{"object":"media_rate_card","currency":"usd","usd_per_million_credits":1,"models":{"i":{"kind":"image","images":[{"size":"s","quality":"q","credits_per_image":1},{"size":"S","quality":"q","credits_per_image":2}]}}}`,
+		"dup video row": `{"object":"media_rate_card","currency":"usd","usd_per_million_credits":1,"models":{"v":{"kind":"video","videos":[{"resolution":"r","max_duration_seconds":5,"credits_per_second":1},{"resolution":"r","max_duration_seconds":5,"credits_per_second":2}]}}}`,
+		"neg credits":   `{"object":"media_rate_card","currency":"usd","usd_per_million_credits":1,"models":{"v":{"kind":"video","videos":[{"resolution":"r","max_duration_seconds":5,"credits_per_second":-1}]}}}`,
+		"bad kind":      `{"object":"media_rate_card","currency":"usd","usd_per_million_credits":1,"models":{"v":{"kind":"audio"}}}`,
 		"not json":      `{`,
 		"wrong object":  `{"object":"rate_card","currency":"usd","usd_per_million_credits":1,"models":{}}`,
 		"wrong cur":     `{"object":"media_rate_card","currency":"eur","usd_per_million_credits":1,"models":{}}`,
@@ -156,11 +278,22 @@ func TestParseMediaRateCardRejectsUnusableDocuments(t *testing.T) {
 			t.Errorf("%s: parsed", name)
 		}
 	}
-	p, ok := parseMediaRateCard([]byte(`{"object":"media_rate_card","currency":"usd","usd_per_million_credits":1,"models":{"v":{"kind":"video","videos":[{"resolution":"1280x720","max_duration_seconds":10,"credits_per_second":-5}]}}}`))
+	// A duration above every tier, or an unpriced size, is left out.
+	p, ok := parseMediaRateCard([]byte(fmt.Sprintf(mediaPricingTinyCard, 80000)))
 	if !ok {
 		t.Fatal("valid document rejected")
 	}
-	if got := p.videoPricing(config.RouterBackendVideoModelConfig{ID: "v", Sizes: []string{"1280x720"}, Seconds: []int{5}}); got != nil {
-		t.Fatalf("negative credits priced: %#v", got)
+	got := p.videoPricing(config.RouterBackendVideoModelConfig{ID: "v", Sizes: []string{"1280x720", "720x1280"}, Seconds: []int{5, 15}})
+	want := map[string]any{
+		"currency": "usd", "unit": "second", "per_second_usd": 0.08,
+		"usd_by_resolution_seconds": map[string]any{"1280x720": map[string]any{"5": 0.4}},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("partial video pricing = %#v", got)
+	}
+	// Rounding with a rate other than 1 stays at whole micro-dollars.
+	p2, _ := parseMediaRateCard([]byte(`{"object":"media_rate_card","currency":"usd","usd_per_million_credits":1.1,"models":{"v":{"kind":"video","videos":[{"resolution":"1280x720","max_duration_seconds":10,"credits_per_second":3}]}}}`))
+	if got := p2.videoPricing(config.RouterBackendVideoModelConfig{ID: "v", Sizes: []string{"1280x720"}, Seconds: []int{10}}); got["per_second_usd"] != 0.000003 || got["usd_by_resolution_seconds"].(map[string]any)["1280x720"].(map[string]any)["10"] != 0.000033 {
+		t.Fatalf("rounded pricing = %#v", got)
 	}
 }

@@ -842,7 +842,7 @@ func (s *Server) buildModelsPayload(ctx context.Context, reqID string, r *http.R
 	annotateModelOutputLimits(body, s.cfg.Limits, authn.Demo)
 	if !authn.Demo && authn.WalletSession == nil && (authn.Bearer == nil || !s.isWholesaleAccount(authn.Bearer.AccountID)) {
 		s.mergeRouterBackendModels(body, poolID, false)
-		s.mergeRouterMediaModels(body, poolID, func() *mediaPricing { return s.currentMediaPricing(reqCtx, r) })
+		s.mergeRouterMediaModels(body, poolID, s.currentMediaPricing)
 	}
 	// Strip/omit capabilities.ehbp after merging routed models: disabled gateways
 	// answer EHBP requests 404 ehbp_disabled, and routes without EHBP support
@@ -2808,7 +2808,7 @@ var gatewayPermanentCodes = map[string]bool{
 	"demo_session_check_failed": true, "demo_token_issuance_failed": true,
 	"demo_session_record_failed": true, "api_key_rotation_failed": true,
 	"api_key_revoke_failed": true, "internal_error": true,
-	"coordinator_models_error": true, "coordinator_rate_card_error": true,
+	"coordinator_models_error": true, "coordinator_rate_card_error": true, "media_rate_card_unavailable": true,
 	"coordinator_receipt_error": true, "coordinator_stats_error": true,
 	"tier2_metadata_unavailable": true, "demo_receipt_forbidden": true,
 	"wallet_session_receipt_forbidden": true,

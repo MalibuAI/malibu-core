@@ -942,6 +942,7 @@ func TestRetryableByCodeClassification(t *testing.T) {
 // write-site sweep (autotune_feeds.go, route_snapshot.go, and every code
 // path in server.go), matching spec018RetryableByCode key-for-key.
 var coordinatorEmittedErrorCodes = []string{
+	"media_rate_card_unavailable",
 	"allowance_exhausted", "allowance_unavailable", "insufficient_balance", "quota_exhausted", "key_budget_exceeded", "model_not_allowed_for_key",
 	"autotune_feed_not_found", "byte_cap_exceeded", "catalog_not_found",
 	"context_length_exceeded", "context_exceeds_capacity", "duplicate_tool_call_id", "idempotency_key_body_mismatch",

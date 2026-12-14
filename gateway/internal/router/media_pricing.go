@@ -2,8 +2,9 @@ package router
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
+	"errors"
+	"io"
 	"math"
 	"net/http"
 	"sort"
@@ -15,30 +16,40 @@ import (
 	"github.com/augstar/macprovider-gateway/internal/config"
 )
 
-// Media prices in GET /v1/models (SPEC-006 §media discovery).
+// Media prices in GET /v1/models (SPEC-006-R032 item 9).
 //
 // The coordinator owns buyer media prices (billing.media_rate_card) and
 // publishes them, unsigned, at GET /v1/media-rate-card; the media hold path
-// prices from the same table. The gateway proxies that document on the
-// buyer host and folds the rows into each routed media model's `pricing`
-// so a client can show an exact estimate before it submits a job. Prices
-// never go into the signed /v1/rate-card (its schema is closed).
+// prices from the same table. The gateway keeps one parsed copy, folds its
+// rows into each routed media model's `pricing` so a client can show an
+// exact estimate before it submits a job, and serves the rows of the models
+// it routes at its own GET /v1/media-rate-card. Prices never go into the
+// signed /v1/rate-card (its schema is closed).
 //
-// Pricing is best effort: when the coordinator has no media rate card (an
-// older coordinator answers 404) the media entries are listed without
-// `pricing`, and the last good table keeps being used across a blip.
+// Staleness is bounded: a table is re-read after mediaPricingTTL, and a
+// table that could not be refreshed is dropped mediaPricingMaxAge after its
+// last successful read. A definitive coordinator answer that it has no
+// table (404, 503, or a document that does not validate) drops it at once.
+// Without a table, media entries are listed without `pricing`.
 
 const (
 	publicMediaRateCardPath = "/v1/media-rate-card"
-	// mediaPricingFetchTimeout bounds the synchronous fetch a /v1/models
-	// request makes when no fresh table is cached.
+	// mediaPricingTTL matches the coordinator's Cache-Control max-age.
+	mediaPricingTTL = 60 * time.Second
+	// mediaPricingMaxAge bounds how long a table that could not be
+	// refreshed (transport error, other upstream failure) is still used.
+	mediaPricingMaxAge = 300 * time.Second
+	// mediaPricingFetchTimeout bounds one fetch of the coordinator table.
 	mediaPricingFetchTimeout = 3 * time.Second
 	// mediaPricingRetryBackoff spaces fetches after a failure so a
-	// coordinator without the endpoint costs one call per minute, not one
-	// per /v1/models request.
+	// coordinator without the endpoint costs one call per minute.
 	mediaPricingRetryBackoff = time.Minute
 	// mediaPricingMaxUnitCredits mirrors the coordinator's per-unit bound.
 	mediaPricingMaxUnitCredits = int64(1) << 40
+	// mediaPricingMaxUSDPerMillionCredits mirrors the coordinator bound.
+	mediaPricingMaxUSDPerMillionCredits = 1e6
+	// mediaPricingMaxSeconds mirrors the coordinator's per-job bound.
+	mediaPricingMaxSeconds = 3600
 )
 
 type mediaRateCardImageRow struct {
@@ -55,43 +66,80 @@ type mediaRateCardVideoRow struct {
 
 type mediaRateCardModel struct {
 	Kind   string                  `json:"kind"`
-	Images []mediaRateCardImageRow `json:"images"`
-	Videos []mediaRateCardVideoRow `json:"videos"`
+	Images []mediaRateCardImageRow `json:"images,omitempty"`
+	Videos []mediaRateCardVideoRow `json:"videos,omitempty"`
 }
 
 type mediaRateCardDoc struct {
 	Object               string                        `json:"object"`
 	Currency             string                        `json:"currency"`
 	USDPerMillionCredits float64                       `json:"usd_per_million_credits"`
+	Digest               string                        `json:"digest"`
 	Models               map[string]mediaRateCardModel `json:"models"`
 }
 
-// mediaPricing is a parsed, validated media rate card.
+// mediaPricing is a parsed, validated media rate card. It is never
+// mutated after parseMediaRateCard returns it.
 type mediaPricing struct {
 	usdPerM float64
+	digest  string
 	models  map[string]mediaRateCardModel
 }
 
 type mediaPricingState struct {
 	mu       sync.Mutex
-	hash     [32]byte
 	parsed   *mediaPricing
-	retryAt  time.Time
+	readAt   time.Time // last successful read of parsed
+	retryAt  time.Time // no fetch before this after a failure
 	fetching bool
 }
 
+func validMediaCredits(c int64) bool { return c > 0 && c <= mediaPricingMaxUnitCredits }
+
+// parseMediaRateCard validates a coordinator document as strictly as the
+// coordinator validates the table it came from; any doubt rejects it.
 func parseMediaRateCard(body []byte) (*mediaPricing, bool) {
 	var doc mediaRateCardDoc
 	if err := json.Unmarshal(body, &doc); err != nil {
 		return nil, false
 	}
 	if doc.Object != "media_rate_card" || doc.Currency != "usd" || doc.Models == nil ||
-		!(doc.USDPerMillionCredits > 0) || math.IsInf(doc.USDPerMillionCredits, 0) {
+		!(doc.USDPerMillionCredits > 0) || doc.USDPerMillionCredits > mediaPricingMaxUSDPerMillionCredits {
 		return nil, false
 	}
-	out := &mediaPricing{usdPerM: doc.USDPerMillionCredits, models: make(map[string]mediaRateCardModel, len(doc.Models))}
+	out := &mediaPricing{usdPerM: doc.USDPerMillionCredits, digest: doc.Digest, models: make(map[string]mediaRateCardModel, len(doc.Models))}
 	for id, m := range doc.Models {
-		out.models[strings.ToLower(strings.TrimSpace(id))] = m
+		if id == "" || id != strings.ToLower(strings.TrimSpace(id)) {
+			return nil, false
+		}
+		seen := map[string]bool{}
+		switch m.Kind {
+		case "image":
+			if len(m.Images) == 0 || len(m.Videos) != 0 {
+				return nil, false
+			}
+			for _, r := range m.Images {
+				k := config.NormalizeImageToken(r.Size) + "|" + config.NormalizeImageToken(r.Quality)
+				if !validMediaCredits(r.CreditsPerImage) || seen[k] {
+					return nil, false
+				}
+				seen[k] = true
+			}
+		case "video":
+			if len(m.Videos) == 0 || len(m.Images) != 0 {
+				return nil, false
+			}
+			for _, r := range m.Videos {
+				k := config.NormalizeImageToken(r.Resolution) + "|" + strconv.FormatInt(r.MaxDurationSeconds, 10)
+				if !validMediaCredits(r.CreditsPerSecond) || r.MaxDurationSeconds <= 0 || r.MaxDurationSeconds > mediaPricingMaxSeconds || seen[k] {
+					return nil, false
+				}
+				seen[k] = true
+			}
+		default:
+			return nil, false
+		}
+		out.models[id] = m
 	}
 	return out, true
 }
@@ -101,68 +149,114 @@ func (p *mediaPricing) mediaUSD(credits int64) float64 {
 	return math.Round(float64(credits)*p.usdPerM) / 1e6
 }
 
-// currentMediaPricing returns the media price table, fetching it when no
-// fresh copy is cached. nil means no prices can be stated right now.
-func (s *Server) currentMediaPricing(ctx context.Context, r *http.Request) *mediaPricing {
+func mediaPricingNow(s *Server) time.Time {
+	if s.now != nil {
+		return s.now()
+	}
+	return time.Now().UTC()
+}
+
+// currentMediaPricing returns the media price table in force, refreshing
+// it when it is older than mediaPricingTTL. nil means no prices can be
+// stated right now. Only one fetch runs at a time, and it does not depend
+// on any caller's request context, so a client that disconnects cannot
+// withdraw prices for everyone.
+func (s *Server) currentMediaPricing() *mediaPricing {
 	if s == nil {
 		return nil
 	}
 	st := &s.mediaPricing
-	if cached, ok := s.lookupPublicFeed(publicMediaRateCardPath); ok && cached.status == http.StatusOK {
-		return st.parse(cached.body)
-	}
-	now := time.Now().UTC()
-	if s.now != nil {
-		now = s.now()
-	}
+	now := mediaPricingNow(s)
 	st.mu.Lock()
-	if st.fetching || now.Before(st.retryAt) {
-		last := st.parsed
+	if st.parsed != nil && now.Sub(st.readAt) < mediaPricingTTL {
+		p := st.parsed
 		st.mu.Unlock()
-		return last
+		return p
+	}
+	if st.fetching || now.Before(st.retryAt) {
+		p := st.usableLocked(now)
+		st.mu.Unlock()
+		return p
 	}
 	st.fetching = true
 	st.mu.Unlock()
 
-	fctx, cancel := context.WithTimeout(ctx, mediaPricingFetchTimeout)
-	fetched := s.fetchPublicFeed(fctx, r, s.coordinatorBuyerURL(), publicMediaRateCardPath, false)
+	ctx, cancel := context.WithTimeout(context.Background(), mediaPricingFetchTimeout)
+	parsed, definitive := s.fetchMediaRateCard(ctx)
 	cancel()
 
-	ok := fetched.status == http.StatusOK && !fetched.transportErr && !fetched.gatewayErr
-	var parsed *mediaPricing
-	if ok {
-		if parsed = st.parse(fetched.body); parsed != nil {
-			s.storePublicFeed(publicMediaRateCardPath, fetched.status, fetched.header, fetched.body)
-		}
-	}
-	st.mu.Lock()
-	st.fetching = false
-	if parsed == nil {
-		st.retryAt = now.Add(mediaPricingRetryBackoff)
-		parsed = st.parsed
-	}
-	st.mu.Unlock()
-	return parsed
-}
-
-// parse returns the parsed table for body, reusing the last parse when the
-// bytes are unchanged and keeping the last good table if body is invalid.
-func (st *mediaPricingState) parse(body []byte) *mediaPricing {
-	sum := sha256.Sum256(body)
+	now = mediaPricingNow(s)
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	if st.parsed != nil && st.hash == sum {
-		return st.parsed
+	st.fetching = false
+	switch {
+	case parsed != nil:
+		st.parsed, st.readAt, st.retryAt = parsed, now, time.Time{}
+	case definitive:
+		st.parsed, st.retryAt = nil, now.Add(mediaPricingRetryBackoff)
+	default:
+		st.retryAt = now.Add(mediaPricingRetryBackoff)
 	}
-	p, ok := parseMediaRateCard(body)
-	if !ok {
-		return st.parsed
-	}
-	st.hash, st.parsed = sum, p
-	return p
+	return st.usableLocked(now)
 }
 
-func validMediaCredits(c int64) bool { return c > 0 && c <= mediaPricingMaxUnitCredits }
+// usableLocked returns the cached table while it is within the hard age
+// bound. Requires st.mu.
+func (st *mediaPricingState) usableLocked(now time.Time) *mediaPricing {
+	if st.parsed == nil || now.Sub(st.readAt) > mediaPricingMaxAge {
+		return nil
+	}
+	return st.parsed
+}
+
+// fetchMediaRateCard reads the coordinator table. definitive reports that
+// the coordinator answered and has no usable table (as opposed to a
+// transport failure, which keeps the last good table within its age bound).
+func (s *Server) fetchMediaRateCard(ctx context.Context) (p *mediaPricing, definitive bool) {
+	target, err := publicUpstreamURL(s.coordinatorBuyerURL(), publicMediaRateCardPath)
+	if err != nil {
+		return nil, false
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	if err != nil {
+		return nil, false
+	}
+	req.Header.Set("Accept", "application/json")
+	resp, err := s.doPublicUpstream(req)
+	if err != nil {
+		return nil, false
+	}
+	defer resp.Body.Close()
+	switch resp.StatusCode {
+	case http.StatusOK:
+	case http.StatusNotFound, http.StatusServiceUnavailable:
+		return nil, true
+	default:
+		return nil, false
+	}
+	body, err := readMediaRateCardBody(resp, publicStatsMaxBytes)
+	if err != nil {
+		return nil, false
+	}
+	parsed, ok := parseMediaRateCard(body)
+	if !ok {
+		return nil, true
+	}
+	return parsed, false
+}
+
+func readMediaRateCardBody(resp *http.Response, limit int64) ([]byte, error) {
+	body, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(body)) > limit {
+		return nil, errMediaPricingTooLarge
+	}
+	return body, nil
+}
+
+var errMediaPricingTooLarge = errors.New("media rate card too large")
 
 // imagePricing builds the `pricing` object of an image model from the rows
 // for the sizes and qualities the model advertises. nil when none is priced.
@@ -176,20 +270,18 @@ func (p *mediaPricing) imagePricing(m config.RouterBackendImageModelConfig) map[
 	}
 	credits := make(map[string]int64, len(e.Images))
 	for _, r := range e.Images {
-		if validMediaCredits(r.CreditsPerImage) {
-			credits[config.NormalizeImageToken(r.Size)+"|"+config.NormalizeImageToken(r.Quality)] = r.CreditsPerImage
-		}
+		credits[config.NormalizeImageToken(r.Size)+"|"+config.NormalizeImageToken(r.Quality)] = r.CreditsPerImage
 	}
 	bySize := map[string]any{}
 	byQuality := map[string]int64{}
-	uniform := true
+	complete := true
 	minCredits := int64(0)
 	for _, size := range m.Sizes {
 		row := map[string]any{}
 		for _, q := range m.Qualities {
 			c, ok := credits[config.NormalizeImageToken(size)+"|"+config.NormalizeImageToken(q)]
 			if !ok {
-				uniform = false
+				complete = false
 				continue
 			}
 			row[q] = p.mediaUSD(c)
@@ -197,7 +289,7 @@ func (p *mediaPricing) imagePricing(m config.RouterBackendImageModelConfig) map[
 				minCredits = c
 			}
 			if prev, seen := byQuality[q]; seen && prev != c {
-				uniform = false
+				complete = false
 			}
 			byQuality[q] = c
 		}
@@ -214,9 +306,9 @@ func (p *mediaPricing) imagePricing(m config.RouterBackendImageModelConfig) map[
 		"per_image_usd":         p.mediaUSD(minCredits),
 		"per_image_usd_by_size": bySize,
 	}
-	// A per-quality table is exact only when every advertised size has the
-	// same price for that quality.
-	if uniform && len(byQuality) == len(m.Qualities) {
+	// A per-quality table is exact only when every advertised size and
+	// quality is priced and each quality costs the same at every size.
+	if complete && len(byQuality) == len(m.Qualities) {
 		qt := make(map[string]any, len(byQuality))
 		for q, c := range byQuality {
 			qt[q] = p.mediaUSD(c)
@@ -227,16 +319,14 @@ func (p *mediaPricing) imagePricing(m config.RouterBackendImageModelConfig) map[
 }
 
 // videoTierCredits resolves the per-second credits for one duration the
-// way the coordinator does: the tier with the smallest max_duration_seconds
-// that still covers the duration applies to the whole job.
+// way the coordinator does (config.VideoPrice): the tier with the smallest
+// max_duration_seconds that still covers the duration applies to the whole
+// job.
 func videoTierCredits(rows []mediaRateCardVideoRow, resolution string, seconds int) (int64, bool) {
 	best := int64(0)
 	bestMax := int64(0)
 	for _, r := range rows {
-		if config.NormalizeImageToken(r.Resolution) != resolution || !validMediaCredits(r.CreditsPerSecond) {
-			continue
-		}
-		if r.MaxDurationSeconds < int64(seconds) {
+		if config.NormalizeImageToken(r.Resolution) != resolution || r.MaxDurationSeconds < int64(seconds) {
 			continue
 		}
 		if bestMax == 0 || r.MaxDurationSeconds < bestMax {
@@ -267,6 +357,10 @@ func (p *mediaPricing) videoPricing(m config.RouterBackendVideoModelConfig) map[
 		rate := int64(0)
 		uniform := true
 		for _, sec := range seconds {
+			if sec <= 0 || sec > mediaPricingMaxSeconds {
+				uniform = false
+				continue
+			}
 			c, ok := videoTierCredits(e.Videos, res, sec)
 			if !ok {
 				uniform = false
@@ -304,6 +398,51 @@ func (p *mediaPricing) videoPricing(m config.RouterBackendVideoModelConfig) map[
 	return out
 }
 
+// handlePublicMediaRateCard serves GET /v1/media-rate-card on the buyer
+// host: the coordinator rows of the media models this gateway routes, so a
+// row for a model that is not listed in /v1/models is never published.
 func (s *Server) handlePublicMediaRateCard(w http.ResponseWriter, r *http.Request) {
-	s.proxyPublicUpstream(w, r, s.coordinatorBuyerURL(), publicMediaRateCardPath, "coordinator_media_rate_card_error", "Coordinator media rate-card error")
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
+		return
+	}
+	if !s.admitPublicStatsFeed(w, r, publicMediaRateCardPath) {
+		return
+	}
+	p := s.currentMediaPricing()
+	if p == nil {
+		w.Header().Set("Cache-Control", "no-store")
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "media_rate_card_unavailable", "Media prices are unavailable")
+		return
+	}
+	models := map[string]mediaRateCardModel{}
+	if s.routerBackend != nil && s.cfg.RouterBackend.Enabled {
+		for _, m := range s.imageModels() {
+			id := strings.ToLower(strings.TrimSpace(m.ID))
+			if e, ok := p.models[id]; ok && e.Kind == "image" {
+				models[id] = e
+			}
+		}
+		for _, m := range s.videoModels() {
+			id := strings.ToLower(strings.TrimSpace(m.ID))
+			if e, ok := p.models[id]; ok && e.Kind == "video" {
+				models[id] = e
+			}
+		}
+	}
+	body, err := json.Marshal(mediaRateCardDoc{
+		Object: "media_rate_card", Currency: "usd", USDPerMillionCredits: p.usdPerM, Digest: p.digest, Models: models,
+	})
+	if err != nil {
+		w.Header().Set("Cache-Control", "no-store")
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "media_rate_card_unavailable", "Media prices are unavailable")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "public, max-age=60")
+	w.WriteHeader(http.StatusOK)
+	if r.Method == http.MethodHead {
+		return
+	}
+	_, _ = w.Write(body)
 }

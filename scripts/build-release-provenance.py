@@ -11,15 +11,24 @@ def fail(message: str) -> None:
 
 
 args = sys.argv[1:]
-# --signer-toolchain: a Go-only release (Pearl runtime) signed on the protected
-# macos-15-intel runner records the reviewed signer toolchain, not the Swift
-# 6.3 build toolchain, because it compiles no Swift.
-toolchain_profile = "build"
-if args[:1] == ["--signer-toolchain"]:
-    toolchain_profile = "signer"
-    args = args[1:]
+# --signer-toolchain: legacy Go-only release (Pearl runtime) signed on the
+# protected macos-15-intel runner records the reviewed signer toolchain, not
+# the Swift 6.3 build toolchain, because it compiles no Swift.
+# --linux-runtime-toolchain: Go-only Pearl runtime release built and signed on
+# the reviewed ubuntu-24.04 x86_64 runner.
+toolchain_profile: str | None = None
+while args and args[0] in ("--signer-toolchain", "--linux-runtime-toolchain"):
+    flag = args.pop(0)
+    if toolchain_profile is not None:
+        fail("cannot combine multiple toolchain profile flags")
+    toolchain_profile = "signer" if flag == "--signer-toolchain" else "linux_runtime"
+if toolchain_profile is None:
+    toolchain_profile = "build"
 if len(args) < 7:
-    fail("usage: [--signer-toolchain] TAG COMMIT OWNER/REPO PRERELEASE TOOLCHAIN_JSON OUTPUT ASSET...")
+    fail(
+        "usage: [--signer-toolchain | --linux-runtime-toolchain] "
+        "TAG COMMIT OWNER/REPO PRERELEASE TOOLCHAIN_JSON OUTPUT ASSET..."
+    )
 
 tag, commit, repository, prerelease_raw, toolchain_name, output, *asset_names = args
 if not re.fullmatch(r"v\d+\.\d+\.\d+", tag):
@@ -69,9 +78,54 @@ reviewed_toolchains = {
         },
     },
 }
-expected_toolchain = reviewed_toolchains[toolchain_profile]
-if toolchain != expected_toolchain:
-    fail("toolchain record differs from the reviewed release toolchain")
+def validate_linux_runtime_toolchain(toolchain: object) -> None:
+    """Validate the Ubuntu 24.04 Go + OpenSSL 3 toolchain record."""
+    if not isinstance(toolchain, dict):
+        fail("toolchain record differs from the reviewed release toolchain")
+    if set(toolchain.keys()) != {"arch", "go", "openssl", "os", "runner"}:
+        fail("toolchain record differs from the reviewed release toolchain")
+    if (
+        toolchain.get("runner") != "ubuntu-24.04"
+        or toolchain.get("os") != "ubuntu-24.04"
+        or toolchain.get("arch") != "x86_64"
+    ):
+        fail("toolchain record differs from the reviewed release toolchain")
+
+    go_mod = pathlib.Path(__file__).resolve().parents[1] / "coordinator" / "go.mod"
+    go_match = re.search(
+        r"(?m)^go ([0-9]+\.[0-9]+(?:\.[0-9]+)?)$",
+        go_mod.read_text(encoding="utf-8"),
+    )
+    if go_match is None:
+        fail("coordinator/go.mod lacks a valid Go directive")
+    expected_go = f"go{go_match.group(1)}"
+
+    go_info = toolchain.get("go")
+    if (
+        not isinstance(go_info, dict)
+        or set(go_info.keys()) != {"platform", "version"}
+        or go_info.get("platform") != "linux/amd64"
+        or go_info.get("version") != expected_go
+    ):
+        fail("toolchain record differs from the reviewed release toolchain")
+
+    openssl_info = toolchain.get("openssl")
+    openssl_ver = openssl_info.get("version") if isinstance(openssl_info, dict) else None
+    if (
+        not isinstance(openssl_info, dict)
+        or set(openssl_info.keys()) != {"version"}
+        or not isinstance(openssl_ver, str)
+        or not re.fullmatch(r"OpenSSL 3\.[0-9]+\.[0-9]+ [^\r\n]+", openssl_ver)
+    ):
+        fail("toolchain record differs from the reviewed release toolchain")
+
+
+if toolchain_profile == "linux_runtime":
+    validate_linux_runtime_toolchain(toolchain)
+else:
+    expected_toolchain = reviewed_toolchains[toolchain_profile]
+    if toolchain != expected_toolchain:
+        fail("toolchain record differs from the reviewed release toolchain")
 
 assets: dict[str, str] = {}
 for value in asset_names:

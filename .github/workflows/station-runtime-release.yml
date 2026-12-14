@@ -37,7 +37,7 @@ concurrency:
 jobs:
   sign_publish_runtime:
     name: Sign and publish Pearl runtime release
-    runs-on: macos-15-intel
+    runs-on: ubuntu-24.04
     environment: production-release
     env:
       POSTURE_PROFILE: unattended
@@ -95,34 +95,30 @@ jobs:
             coordinator/go.sum
             gateway/go.sum
 
-      - name: Select and verify reviewed signer toolchain
-        id: release_toolchain
-        shell: bash
-        # Go-only runtime release: no Swift is compiled here, and the sealed
-        # OpenSSL installer pins this job to macos-15-intel, so it records the
-        # reviewed signer toolchain (Xcode 16.4), not the Swift 6.3 build one.
-        run: |
-          set -euo pipefail
-          sudo xcode-select -s /Applications/Xcode_16.4.app/Contents/Developer
-          toolchain_json="$RUNNER_TEMP/release-toolchain.json"
-          bash scripts/verify-release-toolchain.sh --signer "$toolchain_json"
-          printf 'json=%s\n' "$toolchain_json" >> "$GITHUB_OUTPUT"
-
       - name: Seal OpenSSL 3 for protected runtime signing
         id: protected_openssl
         shell: bash
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: "1"
-          HOMEBREW_NO_INSTALL_UPGRADE: "1"
-          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
         run: |
           set -euo pipefail
           sealed_bin="$(
-            bash scripts/install-sealed-release-openssl.sh \
-              /private/var/macprovider-openssl-pearl-runtime
+            bash scripts/install-sealed-linux-openssl.sh \
+              /var/lib/macprovider-openssl-pearl-runtime
           )"
           "$sealed_bin" version | grep -E '^OpenSSL 3\.'
           printf 'bin=%s\n' "$sealed_bin" >> "$GITHUB_OUTPUT"
+
+      - name: Verify reviewed Linux runtime toolchain
+        id: release_toolchain
+        shell: bash
+        # Go-only runtime release: no Swift is compiled here; record the
+        # reviewed ubuntu-24.04 x86_64 Go and sealed OpenSSL 3 toolchain.
+        run: |
+          set -euo pipefail
+          toolchain_json="$RUNNER_TEMP/release-toolchain.json"
+          bash scripts/verify-linux-runtime-toolchain.sh \
+            "${{ steps.protected_openssl.outputs.bin }}" \
+            "$toolchain_json"
+          printf 'json=%s\n' "$toolchain_json" >> "$GITHUB_OUTPUT"
 
       - name: Verify protected GitHub release posture before runtime signing
         shell: bash
@@ -283,12 +279,12 @@ jobs:
           printf "%s\n" "$MALIBU_RELEASE_SIGNING_KEY_PEM" > "$release_signing_key"
           chmod 600 "$release_signing_key"
           install -m 0644 "${{ steps.release_toolchain.outputs.json }}" release-toolchain.json
-          coordinator_sha="$(shasum -a 256 coordinator-linux-amd64 | awk '{print $1}')"
-          coordinator_cli_sha="$(shasum -a 256 coordinator-cli-linux-amd64 | awk '{print $1}')"
-          gateway_sha="$(shasum -a 256 gateway-linux-amd64 | awk '{print $1}')"
-          stats_inventory_sync_sha="$(shasum -a 256 stats-inventory-sync-linux-amd64 | awk '{print $1}')"
-          stats_billing_mirror_sha="$(shasum -a 256 stats-billing-mirror-linux-amd64 | awk '{print $1}')"
-          stats_hardware_verifier_sha="$(shasum -a 256 stats-hardware-verifier-linux-amd64 | awk '{print $1}')"
+          coordinator_sha="$(sha256sum coordinator-linux-amd64 | awk '{print $1}')"
+          coordinator_cli_sha="$(sha256sum coordinator-cli-linux-amd64 | awk '{print $1}')"
+          gateway_sha="$(sha256sum gateway-linux-amd64 | awk '{print $1}')"
+          stats_inventory_sync_sha="$(sha256sum stats-inventory-sync-linux-amd64 | awk '{print $1}')"
+          stats_billing_mirror_sha="$(sha256sum stats-billing-mirror-linux-amd64 | awk '{print $1}')"
+          stats_hardware_verifier_sha="$(sha256sum stats-hardware-verifier-linux-amd64 | awk '{print $1}')"
           # Lets the Pearl updater skip its DB snapshot when the schema-bearing
           # source is unchanged (ops/runbooks/pearl-release-updater.md).
           database_schema_fingerprint="$(python3 scripts/station-database-schema-fingerprint.py --commit "$commit")"
@@ -425,14 +421,14 @@ jobs:
             pearl-release.json
             pearl-release.json.sig
           )
-          python3 scripts/build-release-provenance.py --signer-toolchain \
+          python3 scripts/build-release-provenance.py --linux-runtime-toolchain \
             "$tag" "$commit" "$GITHUB_REPOSITORY" \
             "${{ steps.release_source.outputs.prerelease }}" release-toolchain.json \
             release-provenance.json "${release_assets[@]}"
           release_assets+=(release-provenance.json)
           : > checksums.txt
           for release_asset in "${release_assets[@]}"; do
-            shasum -a 256 "$release_asset" >> checksums.txt
+            sha256sum "$release_asset" >> checksums.txt
           done
           "$OPENSSL_BIN" dgst -sha256 -sign "$release_signing_key" \
             -out checksums.txt.sig checksums.txt

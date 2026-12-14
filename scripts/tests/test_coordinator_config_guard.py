@@ -140,6 +140,7 @@ NOT_WRITERS = {
     "coordinator/dist/monitor/macprovider-monitor.py": "comment only; reads coordinator endpoints",
     "scripts/catalog-release.py": "repo coordinator.yaml; the splice writes --output, never the live path",
     "scripts/catalog-pricing-preflight.py": "reads committed coordinator.yaml via git show into a temp dir; writes nothing",
+    "scripts/ops/deploy-pearl-coordinator.sh": "reads coordinator.yaml and pearl overlay only for --validate-config and DB discovery under lock",
 }
 
 

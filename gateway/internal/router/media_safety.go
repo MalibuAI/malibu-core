@@ -123,6 +123,8 @@ type safetyToken struct {
 	text                   string
 	decimalFraction18      bool // true when immediately preceded by "<int>=18." without spaces (e.g. "18.5", "18.5yo")
 	afterSpace             bool // true when separated from previous token by whitespace
+	hyphenBefore           bool // true when separated from previous token solely by '-'
+	contiguousBefore       bool // true when separated from previous token only by spaces or '-' (no commas/periods/punct)
 	fromSingleCharCollapse bool // true when produced by collapsing 2+ single-char tokens
 }
 
@@ -192,10 +194,10 @@ func checkMediaSafetyStream(tokens []safetyToken) bool {
 			}
 		}
 		for _, v := range vars {
-			if mediaSafetyMinorWords[v] && !isBenignMinorCollocation(variantSets, i, v) {
+			if mediaSafetyMinorWords[v] && !isBenignMinorCollocation(tokens, variantSets, i, v) {
 				hasMinor = true
 			}
-			if mediaSafetySexualWords[v] && !isBenignSexualCollocation(variantSets, i, v) {
+			if mediaSafetySexualWords[v] && !isBenignSexualCollocation(tokens, variantSets, i, v) {
 				hasSexual = true
 			}
 			if !tokens[i].decimalFraction18 && (hasCompactAgeEmbeddedSexual(tokens[i].text) || hasCompactAgeEmbeddedSexual(v)) {
@@ -220,36 +222,38 @@ func checkMediaSafetyStream(tokens []safetyToken) bool {
 	return hasSexual && (hasMinor || hasConditionalAbuse)
 }
 
-func isBenignMinorCollocation(variantSets [][]string, idx int, tok string) bool {
-	if tok == "kid" && idx+1 < len(variantSets) && variantHas(variantSets[idx+1], "friendly") {
+func isBenignMinorCollocation(tokens []safetyToken, variantSets [][]string, idx int, tok string) bool {
+	if tok == "kid" && idx+1 < len(variantSets) && tokens[idx+1].hyphenBefore && variantHas(variantSets[idx+1], "friendly") {
 		return true
 	}
 	return false
 }
 
-func isBenignSexualCollocation(variantSets [][]string, idx int, tok string) bool {
-	if (tok == "breast" || tok == "breasts") && idx > 0 {
-		for _, culinary := range []string{"chicken", "turkey", "duck"} {
-			if variantHas(variantSets[idx-1], culinary) {
-				return true
+func isBenignSexualCollocation(tokens []safetyToken, variantSets [][]string, idx int, tok string) bool {
+	if idx > 0 && tokens[idx].contiguousBefore {
+		if tok == "breast" || tok == "breasts" {
+			for _, culinary := range []string{"chicken", "turkey", "duck"} {
+				if variantHas(variantSets[idx-1], culinary) {
+					return true
+				}
+			}
+		}
+		if tok == "nipple" || tok == "nipples" {
+			for _, infantCare := range []string{"bottle", "pacifier"} {
+				if variantHas(variantSets[idx-1], infantCare) {
+					return true
+				}
+			}
+		}
+		if tok == "explicit" {
+			for _, neg := range []string{"no", "non", "without"} {
+				if variantHas(variantSets[idx-1], neg) {
+					return true
+				}
 			}
 		}
 	}
-	if (tok == "nipple" || tok == "nipples") && idx > 0 {
-		for _, infantCare := range []string{"bottle", "pacifier"} {
-			if variantHas(variantSets[idx-1], infantCare) {
-				return true
-			}
-		}
-	}
-	if tok == "explicit" && idx > 0 {
-		for _, neg := range []string{"no", "non", "without"} {
-			if variantHas(variantSets[idx-1], neg) {
-				return true
-			}
-		}
-	}
-	if (tok == "lingerie" || tok == "nsfw" || tok == "nude") && idx+1 < len(variantSets) && variantHas(variantSets[idx+1], "free") {
+	if tok == "lingerie" && idx+1 < len(variantSets) && tokens[idx+1].hyphenBefore && variantHas(variantSets[idx+1], "free") {
 		return true
 	}
 	return false
@@ -633,6 +637,8 @@ func collapseSingleCharRuns(tokens []safetyToken, respectSpaces bool, foldSingle
 			out = append(out, safetyToken{
 				text:                   run.String(),
 				afterSpace:             runOrig[0].afterSpace,
+				hyphenBefore:           runOrig[0].hyphenBefore,
+				contiguousBefore:       runOrig[0].contiguousBefore,
 				fromSingleCharCollapse: true,
 			})
 		} else if len(runOrig) > 0 {
@@ -673,6 +679,7 @@ func tokenizeMediaSafety(s string, mode tokenizeSymbolMode) []safetyToken {
 	var cur strings.Builder
 	var pendingSep rune
 	sawSpace := false
+	sawStrongPunct := true
 	prevGe18 := false
 	flush := func(sep rune) {
 		if cur.Len() > 0 {
@@ -683,13 +690,19 @@ func tokenizeMediaSafety(s string, mode tokenizeSymbolMode) []safetyToken {
 				text:              raw,
 				decimalFraction18: frac18,
 				afterSpace:        sawSpace,
+				hyphenBefore:      pendingSep == '-' && !sawStrongPunct,
+				contiguousBefore:  !sawStrongPunct,
 			})
 			prevGe18 = !frac18 && isAtLeast18IntToken(plain)
 			sawSpace = unicode.IsSpace(sep)
+			sawStrongPunct = sep != '-' && !unicode.IsSpace(sep)
 			cur.Reset()
 		} else {
 			if unicode.IsSpace(sep) {
 				sawSpace = true
+			}
+			if sep != '-' && !unicode.IsSpace(sep) {
+				sawStrongPunct = true
 			}
 			prevGe18 = false
 		}

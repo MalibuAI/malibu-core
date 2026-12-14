@@ -152,6 +152,7 @@ type Config struct {
 	StakeAllowance               StakeAllowanceConfig         `yaml:"stake_allowance"`
 	Prepaid                      PrepaidConfig                `yaml:"prepaid"`
 	Affiliate                    AffiliateConfig              `yaml:"affiliate"`
+	UnlimitedPlan                UnlimitedPlanConfig          `yaml:"unlimited_plan"`
 	AutotuneFeeds                AutotuneFeedsConfig          `yaml:"autotune"`
 	ProofOfWeights               ProofOfWeightsConfig         `yaml:"proof_of_weights"`
 	AdmissionCanaryHarness       AdmissionCanaryHarnessConfig `yaml:"admission_canary_harness"`
@@ -2381,6 +2382,7 @@ func Default() Config {
 		},
 		StakeAllowance: DefaultStakeAllowanceConfig(),
 		Affiliate:      DefaultAffiliateConfig(),
+		UnlimitedPlan:  DefaultUnlimitedPlanConfig(),
 		Billing: BillingConfig{
 			Retention: BillingRetentionConfig{
 				Enabled:                     true,
@@ -3764,6 +3766,9 @@ func (c Config) Validate() error {
 		return err
 	}
 	if err := c.validateAffiliate(); err != nil {
+		return err
+	}
+	if err := c.validateUnlimitedPlan(); err != nil {
 		return err
 	}
 	if err := c.validateStats(); err != nil {

@@ -1184,3 +1184,164 @@ func TestGoldenDBTrace_SellerLedger(t *testing.T) {
 	step("OperatorReconcileSettledSelfDealingPaid", err)
 	verifyBillingGoldenTrace(t, "seller-ledger.spec.json", trace)
 }
+
+// snapshotUnlimitedPlanDB maps one account's Unlimited Plan rows onto the
+// golden/specs/unlimited-plan.spec.json variables, with one unit equal to the
+// plan price. routed_hold follows the account's latest routed hold.
+func snapshotUnlimitedPlanDB(t *testing.T, store *Store, account string, now time.Time) map[string]any {
+	t.Helper()
+	ctx := context.Background()
+	bal, err := store.PrepaidBalanceFor(ctx, account)
+	if err != nil {
+		t.Fatalf("PrepaidBalanceFor: %v", err)
+	}
+	var feeRows, feeCredits int64
+	if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(price_credits), 0) FROM plan_fee_charges WHERE account_id = ?`, account).Scan(&feeRows, &feeCredits); err != nil {
+		t.Fatalf("query plan_fee_charges: %v", err)
+	}
+	spentUnits := feeRows
+	if bal.SpentCredits-feeCredits > 0 {
+		spentUnits++
+	}
+	period := "none"
+	if feeRows > 0 {
+		st, err := store.GetUnlimitedStatus(ctx, account, now)
+		if err != nil {
+			t.Fatalf("GetUnlimitedStatus: %v", err)
+		}
+		switch {
+		case !st.Active:
+			period = "expired"
+		case st.FairUseExceeded:
+			period = "fair_use_exhausted"
+		default:
+			period = "active"
+		}
+	}
+	routedHold, usdcHeld := "none", 0
+	var status string
+	var unlimitedApplied int
+	var bound int64
+	err = store.db.QueryRowContext(ctx, `SELECT status, unlimited_applied, bound_credits FROM routed_holds WHERE account_id = ? ORDER BY rowid DESC LIMIT 1`, account).Scan(&status, &unlimitedApplied, &bound)
+	switch {
+	case err == sql.ErrNoRows:
+	case err != nil:
+		t.Fatalf("query routed_holds: %v", err)
+	case status == "active" && unlimitedApplied == 1:
+		routedHold = "unlimited_active"
+	case status == "active":
+		routedHold = "paid_active"
+		if bound > 0 {
+			usdcHeld = 1
+		}
+	default:
+		routedHold = "charged"
+	}
+	var sellerRows int
+	if err := store.db.QueryRowContext(ctx, `
+SELECT COUNT(*) FROM seller_earnings se JOIN routed_billing_charges c ON c.charge_id = se.charge_id
+ WHERE c.account_id = ? AND se.amount_credits > 0`, account).Scan(&sellerRows); err != nil {
+		t.Fatalf("query seller_earnings: %v", err)
+	}
+	sellerEarned := 0
+	if sellerRows > 0 {
+		sellerEarned = 1
+	}
+	return map[string]any{
+		"crypto_paid_units":   int(bal.PaidCredits / UnlimitedPriceCredits),
+		"fee_units":           int(feeRows),
+		"spent_units":         int(spentUnits),
+		"period":              period,
+		"routed_hold":         routedHold,
+		"routed_usdc_held":    usdcHeld,
+		"seller_earned_units": sellerEarned,
+	}
+}
+
+// TestGoldenDBTrace_UnlimitedPlan records real SQLite Unlimited Plan writes
+// (crypto deposits, fee, zero-bound admit and close, a seller-served
+// Unlimited close, fair-use exhaustion, normal billing and a seller-served
+// paid close, then expiry) against golden/specs/unlimited-plan.spec.json.
+func TestGoldenDBTrace_UnlimitedPlan(t *testing.T) {
+	_, store := newRequestAndBillingStores(t)
+	ctx := context.Background()
+	cfg := config.DefaultUnlimitedPlanConfig()
+	cfg.SalesEnabled = true
+	cfg.FairUseUnitsPerPeriod = 5_000
+	store.SetUnlimitedPlanConfig(cfg)
+	account, seller := "acct_golden_unl", "acct_golden_unl_seller"
+	now := allowanceTestNow
+	var trace []goldenBillingTraceStep
+	cur := snapshotUnlimitedPlanDB(t, store, account, now)
+	step := func(act string, at time.Time, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatalf("%s: %v", act, err)
+		}
+		after := snapshotUnlimitedPlanDB(t, store, account, at)
+		trace = append(trace, goldenBillingTraceStep{Action: act, Before: cur, After: after})
+		cur = after
+	}
+	admit := func(req string, at time.Time) RoutedHold {
+		t.Helper()
+		h, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+			AccountID: account, RequestID: req, Model: UnlimitedModel, NormalizedModel: UnlimitedModel,
+			Funding: RoutedFundingAuto, MaxPromptTokens: 200_000, MaxOutputTokens: 50_000,
+			PromptRatePerMtok: 50_000, CompletionRateMtok: 250_000, GlobalMultiplierPPM: 1_000_000, Now: at,
+		})
+		if err != nil {
+			t.Fatalf("admit %s: %v", req, err)
+		}
+		return h
+	}
+	closeHold := func(h RoutedHold, prompt, completion int64, sellerServed bool, at time.Time) RoutedCharge {
+		t.Helper()
+		in := RoutedCloseInput{HoldID: h.HoldID, PromptTokens: prompt, CompletionTokens: completion, SettleReason: "completed", Now: at}
+		if sellerServed {
+			in.SupplierOfferID, in.SellerAccountID, in.SellerPayoutAddress, in.SellerEarnedCredits = "off_"+h.RequestID, seller, tA("7"), 1_000_000
+		}
+		c, err := store.CloseRoutedHold(ctx, in)
+		if err != nil {
+			t.Fatalf("close %s: %v", h.RequestID, err)
+		}
+		return c
+	}
+
+	seedAdditionalPrepaidDeposit(t, store, account, "unl-n1", UnlimitedPriceCredits, now)
+	step("CreditCryptoDeposit", now, nil)
+	seedAdditionalPrepaidDeposit(t, store, account, "unl-n2", UnlimitedPriceCredits, now)
+	step("CreditCryptoDeposit", now, nil)
+	_, err := store.SubscribeUnlimited(ctx, account, "golden-unl-1", now)
+	step("SubscribeUnlimited", now, err)
+
+	t1 := now.Add(time.Minute)
+	h1 := admit("req_golden_unl_1", t1)
+	if !h1.UnlimitedApplied || h1.BoundCredits != 0 {
+		t.Fatalf("expected zero-bound unlimited hold, got %+v", h1)
+	}
+	step("AdmitRoutedUnlimitedHold", t1, nil)
+	if c := closeHold(h1, 100, 10, true, t1); c.GrossCredits != 0 || c.SellerEarnedCredits != 0 {
+		t.Fatalf("seller-served unlimited close must charge and pay nothing: %+v", c)
+	}
+	step("CloseRoutedUnlimitedHoldSellerServed", t1, nil)
+
+	t2 := now.Add(2 * time.Minute)
+	h2 := admit("req_golden_unl_2", t2)
+	step("AdmitRoutedUnlimitedHold", t2, nil)
+	closeHold(h2, 100_000, 10_000, false, t2)
+	step("CloseRoutedUnlimitedHoldExhaustingFairUse", t2, nil)
+
+	t3 := now.Add(3 * time.Minute)
+	h3 := admit("req_golden_unl_3", t3)
+	if h3.UnlimitedApplied || h3.BoundCredits <= 0 {
+		t.Fatalf("after fair use the covered model must bill normally, got %+v", h3)
+	}
+	step("AdmitRoutedPaidHold", t3, nil)
+	if c := closeHold(h3, 1_000, 1_000, true, t3); c.GrossCredits <= 0 || c.SellerEarnedCredits <= 0 {
+		t.Fatalf("paid seller-served close must charge and pay the seller: %+v", c)
+	}
+	step("CloseRoutedPaidHoldSellerServed", t3, nil)
+
+	step("ExpireUnlimitedPeriod", now.Add(PlanDuration+time.Hour), nil)
+	verifyBillingGoldenTrace(t, "unlimited-plan.spec.json", trace)
+}

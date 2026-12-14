@@ -1,0 +1,60 @@
+{
+  "id": "unlimited-plan",
+  "name": "Unlimited Plan Consumed Fee, Zero-Bound Admission, Fair Use & Seller Isolation",
+  "spec_version": "1.0.1",
+  "spec_note": "#68 Unlimited Plan V1. Split from billing-settlement, whose exhaustive state space is already at the verifier budget; this spec shares its BalanceConservation rule over paid balance (Stripe card, Base USDC, or Tron USDT; crypto headroom is debited on fee spend when present).",
+  "description": "One account and one unit = the Unlimited Plan price (UnlimitedPriceCredits, $25). The fee is paid from available paid balance (Stripe card top-ups, Base USDC, or Tron USDT deposits; promo credits excluded, and Stripe dispute/clawback blocks apply) and is written as one append-only plan_fee_charges row per 30-day period that prepaidBalance counts as spent; paid_credits is never decremented. CreditCryptoDeposit models the crypto-funded case that also accrues crypto headroom for normal paid usage. A new subscription needs no current period; a renewal is allowed while a period is current (within 7 days of paid-through) and starts when the last period ends, so it never re-grants fair use inside the current period. While a period covers now and unlimited_usage.fair_use_units plus active reserved open-hold units is below unlimited_plan.fair_use_units_per_period, a covered deepseek/deepseek-v4.1-flash text request is admitted on the prepaid lane with bound_credits = 0 and unlimited_applied = 1: it needs no available balance (Stripe dispute/clawback blocks still apply), writes no promo hold, and closes at gross_credits = 0 while adding non-zero weighted token usage to unlimited_usage, which may exhaust fair use. Once fair use is exhausted or the period ends, covered requests are admitted and charged like any prepaid routed request. Provider and seller credits on an unlimited close are 0: the covered model is served by operator-paid upstream legs paid for out of the fee. The gateway must not route an unlimited_applied hold to a seller offer; if one arrives anyway the close has no eligible crypto USDC, so the seller ledger accrues nothing. Seller earnings therefore come only from paid usage charges, never from plan fees or unlimited closes.",
+  "db_state_mapping": {
+    "crypto_paid_units": "billing.sqlite:prepaid_balances.paid_credits / UnlimitedPriceCredits (crypto-funded Base USDC or Tron TRC-20 USDT deposits)",
+    "fee_units": "billing.sqlite:plan_fee_charges row count for the account (tier = 'unlimited')",
+    "spent_units": "fee_units + 1 if any non-fee paid credit was charged (prepaid_balances.spent_credits less SUM(plan_fee_charges.price_credits) > 0)",
+    "period": "none: no plan_fee_charges row; active: a period covers now and unlimited_usage.fair_use_units < fair_use_units_per_period; fair_use_exhausted: a period covers now and fair use is used up; expired: rows exist but none covers now",
+    "routed_hold": "billing.sqlite:routed_holds.status for the traced request: none | unlimited_active (active, unlimited_applied = 1) | paid_active (active, unlimited_applied = 0) | charged (closed)",
+    "routed_usdc_held": "1 if the traced active routed hold has bound_credits > 0, else 0",
+    "seller_earned_units": "1 if billing.sqlite:seller_earnings has any row with amount_credits > 0 for a charge of the account, else 0"
+  },
+  "variables": {
+    "crypto_paid_units": [0, 1, 2],
+    "fee_units": [0, 1, 2],
+    "spent_units": [0, 1, 2],
+    "period": ["none", "active", "fair_use_exhausted", "expired"],
+    "routed_hold": ["none", "unlimited_active", "paid_active", "charged"],
+    "routed_usdc_held": [0, 1],
+    "seller_earned_units": [0, 1]
+  },
+  "initial": {
+    "crypto_paid_units": 0,
+    "fee_units": 0,
+    "spent_units": 0,
+    "period": "none",
+    "routed_hold": "none",
+    "routed_usdc_held": 0,
+    "seller_earned_units": 0
+  },
+  "actions": [
+    {"name": "CreditCryptoDeposit", "guard": "crypto_paid_units < 2", "updates": {"crypto_paid_units": "crypto_paid_units + 1"}},
+    {"name": "SubscribeUnlimited", "guard": "period in ['none', 'expired'] and fee_units < 2 and (crypto_paid_units - spent_units - routed_usdc_held) >= 1", "updates": {"fee_units": "fee_units + 1", "spent_units": "spent_units + 1", "period": "'active'"}},
+    {"name": "RenewUnlimited", "guard": "period in ['active', 'fair_use_exhausted'] and fee_units < 2 and (crypto_paid_units - spent_units - routed_usdc_held) >= 1", "updates": {"fee_units": "fee_units + 1", "spent_units": "spent_units + 1"}},
+    {"name": "AdmitRoutedUnlimitedHold", "guard": "routed_hold in ['none', 'charged'] and period == 'active'", "updates": {"routed_hold": "'unlimited_active'"}},
+    {"name": "CloseRoutedUnlimitedHold", "guard": "routed_hold == 'unlimited_active'", "updates": {"routed_hold": "'charged'"}},
+    {"name": "CloseRoutedUnlimitedHoldExhaustingFairUse", "guard": "routed_hold == 'unlimited_active' and period == 'active'", "updates": {"routed_hold": "'charged'", "period": "'fair_use_exhausted'"}},
+    {"name": "CloseRoutedUnlimitedHoldSellerServed", "guard": "routed_hold == 'unlimited_active'", "updates": {"routed_hold": "'charged'"}},
+    {"name": "ExpireUnlimitedPeriod", "guard": "period in ['active', 'fair_use_exhausted']", "updates": {"period": "'expired'"}},
+    {"name": "AdmitRoutedPaidHold", "guard": "routed_hold in ['none', 'charged'] and period != 'active' and (crypto_paid_units - spent_units - routed_usdc_held) >= 1", "updates": {"routed_hold": "'paid_active'", "routed_usdc_held": "1"}},
+    {"name": "CloseRoutedPaidHold", "guard": "routed_hold == 'paid_active' and routed_usdc_held == 1", "updates": {"routed_hold": "'charged'", "routed_usdc_held": "0", "spent_units": "spent_units + 1"}},
+    {"name": "CloseRoutedPaidHoldSellerServed", "guard": "routed_hold == 'paid_active' and routed_usdc_held == 1", "updates": {"routed_hold": "'charged'", "routed_usdc_held": "0", "spent_units": "spent_units + 1", "seller_earned_units": "1"}}
+  ],
+  "invariants": [
+    {"name": "BalanceConservation", "expr": "spent_units + routed_usdc_held <= crypto_paid_units", "description": "Plan fees, paid charges and active paid holds never exceed crypto-funded paid credits; the fee is consumed, not retained."},
+    {"name": "FeeCountedAsSpent", "expr": "fee_units <= spent_units", "description": "Every plan_fee_charges row is counted in spent credits, so the fee can never also pay for other models."},
+    {"name": "EntitlementRequiresConsumedFee", "expr": "period == 'none' or fee_units >= 1", "description": "No Unlimited period, and so no zero-bound admission, exists without a consumed fee."},
+    {"name": "UnlimitedHoldHoldsNothing", "expr": "routed_hold != 'unlimited_active' or (routed_usdc_held == 0 and fee_units >= 1)", "description": "An unlimited_applied hold is zero-bound and exists only for an account that paid a fee."},
+    {"name": "NoRoutedHoldLeak", "expr": "(routed_usdc_held == 1) == (routed_hold == 'paid_active')", "description": "Paid credit is held exactly while a paid routed hold is active."},
+    {"name": "SellerEarningOnlyFromPaidUsage", "expr": "seller_earned_units <= spent_units - fee_units", "description": "Seller earnings come only from paid usage charges, never from a plan fee or an unlimited close."}
+  ],
+  "terminal_states": [
+    "routed_hold in ['none', 'charged'] and period in ['none', 'expired'] and crypto_paid_units == 2 and (crypto_paid_units - spent_units) == 0",
+    "routed_hold in ['none', 'charged'] and period == 'expired' and fee_units == 2 and crypto_paid_units == 2"
+  ],
+  "related_specs": ["billing-settlement", "seller-ledger"]
+}

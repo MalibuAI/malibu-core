@@ -131,6 +131,7 @@ var knownDemandModelSpellings = []string{
 	"anthropic/claude-sonnet-5.5",
 	"deepseek/deepseek-v4-pro-0813",
 	"deepseek/deepseek-v4.1-flash",
+	"deepseek/deepseek-v4.1-flash-1214",
 	"deepseek/deepseek-v4.1-flash-uncensored-tee",
 	"google/gemini-4-neon",
 	"gemini-4-neon",

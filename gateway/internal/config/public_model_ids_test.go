@@ -52,6 +52,7 @@ func TestPublicModelIDsResolveToCatalogKeys(t *testing.T) {
 	cases := map[string]string{
 		"glm-5.3-flash":                  "zai-org/glm-5.3-flash",
 		"glm-5.3-uncensored":             "zai-org/glm-5.3-uncensored",
+		"deepseek-v4.1-flash-1214":       "deepseek/deepseek-v4.1-flash-1214",
 		"deepseek-v4.1-flash-uncensored": "deepseek/deepseek-v4.1-flash-uncensored",
 		"kimi-k3.1-pro-uncensored":       "moonshotai/kimi-k3.1-pro-uncensored",
 		"claude-sonnet-5.5":              "anthropic/claude-sonnet-5.5",

@@ -215,6 +215,7 @@ PRE_ACTIVATION_NON_CANDIDATE_RATE_ROWS = {
     "anthropic/claude-sonnet-5.5",
     "deepseek/deepseek-v4-pro-0813",
     "deepseek/deepseek-v4.1-flash",
+    "deepseek/deepseek-v4.1-flash-1214",
     "deepseek/deepseek-v4.1-flash-uncensored-tee",
     "gemini-4-neon",
     "gpt-6.2-astra",

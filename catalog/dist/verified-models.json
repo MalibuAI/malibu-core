@@ -295,6 +295,36 @@
       }
     },
     {
+      "id": "deepseek/deepseek-v4.1-flash-1214",
+      "public_id": "deepseek-v4.1-flash-1214",
+      "display_name": "DeepSeek V4.1 Flash 1214",
+      "owned_by": "deepseek",
+      "created": 1797250980,
+      "aliases": [],
+      "status": "active",
+      "trust_tier": "routed",
+      "uncensored": false,
+      "context_window": 1048576,
+      "max_output_tokens": 131072,
+      "capabilities": {
+        "vision": false,
+        "tools": true,
+        "custom_tools": false,
+        "reasoning": true,
+        "supported_reasoning_efforts": [
+          "low",
+          "medium",
+          "high"
+        ],
+        "reasoning_effort_map": {},
+        "reasoning_field": "reasoning_content",
+        "response_format": true
+      },
+      "verification": {
+        "status": "unverified"
+      }
+    },
+    {
       "id": "deepseek/deepseek-v4.1-flash-uncensored",
       "public_id": "deepseek-v4.1-flash-uncensored",
       "display_name": "DeepSeek V4.1 Flash Uncensored",

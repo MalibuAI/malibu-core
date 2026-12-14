@@ -547,6 +547,12 @@ func TestSellerWorkerLeaseAndControls(t *testing.T) {
 	}
 	_, err = st.RaiseSellerTreasuryNonceFloor(ctx, testTr, 20, "ops", "running", t0)
 	we(t, err, ErrSellerPayoutStateInvalid) // the paused check is part of the floor write
+	const freshTr = "0x00000000000000000000000000000000000000f1"
+	_, err = st.RaiseSellerTreasuryNonceFloor(ctx, freshTr, 5, "ops", "wrong db", t0)
+	we(t, err, ErrSellerPayoutStateInvalid)
+	if used, err := st.SellerTreasuryWorkerHistory(ctx, freshTr); err != nil || used {
+		t.Fatal("a refused raise must roll back its control row, else it unlocks the CLI's wrong-database guard:", used, err)
+	}
 	if c, err = st.GetSellerWorkerControl(ctx, testTr); err != nil || c.NonceFloor != 12 || c.Reason != "resolved" {
 		t.Fatal("a refused raise must change nothing:", c, err)
 	}

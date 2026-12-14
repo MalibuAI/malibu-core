@@ -1209,9 +1209,7 @@ func OpenSellerOperatorStore(ctx context.Context, db *sql.DB) (*Store, error) {
 			return nil, fmt.Errorf("%w: table %s is missing (not the live coordinator database, or an older build)", ErrSellerLedgerInvalid, t)
 		}
 	}
-	s := &Store{db: db, now: time.Now}
-	s.forceCreditHoldSeconds.Store(defaultForceCreditSettlementHoldSeconds)
-	return s, nil
+	return newUnmigratedStore(db), nil
 }
 
 // SellerWorkerLeaseHolder is the current lease row for a treasury.

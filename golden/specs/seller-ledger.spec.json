@@ -1,7 +1,7 @@
 {
   "id": "seller-ledger",
   "name": "Coordinator Instant Seller Ledger & Base USDC Payouts",
-  "spec_version": "1.3.0",
+  "spec_version": "1.4.0",
   "description": "Instant crypto-headroom seller earnings, bound wallet, C4 release, verified Base USDC payouts. Sponsored Submit/Broadcast/Confirm are executed by the in-process treasury worker (seller_worker.go), which persists a submission only while it holds the treasury DB lease and the operator kill switch is off.",
   "db_state_mapping": {"wallet_bound": "wallet row", "earned_units": "earnings count", "matured_units": "matured count", "in_flight_units": "queued|submitted count", "paid_units": "paid count", "payout_status": "latest status", "min_block_bound": "min_block_number>0", "self_dealing": "self-dealing detected", "tx_broadcast": "worker RPC state (not persisted): signed tx sent and not proven dead", "lease_held": "seller_worker_leases.holder_token == this worker", "worker_paused": "seller_worker_controls.paused", "submit_fenced": "submission persisted inside the lease-checked write"},
   "variables": {"wallet_bound": [false, true], "earned_units": [0, 1, 2], "matured_units": [0, 1, 2], "in_flight_units": [0, 1], "paid_units": [0, 1, 2], "payout_status": ["none", "queued", "submitted", "paid", "failed"], "min_block_bound": [false, true], "self_dealing": [false, true], "tx_broadcast": [false, true], "lease_held": [false, true], "worker_paused": [false, true], "submit_fenced": [false, true]},

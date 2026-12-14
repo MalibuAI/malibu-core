@@ -1,0 +1,315 @@
+package router
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"html"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/augstar/macprovider-gateway/internal/auth"
+	"github.com/augstar/macprovider-gateway/internal/notifications"
+	"github.com/augstar/macprovider-gateway/internal/storage"
+)
+
+// Quota-refill email (malibu-core#208), gateway side: the one-click
+// unsubscribe endpoint, the account's notification settings, and the wiring
+// of the daily scheduler.
+
+// identityEmailStore backfills a returning GitHub sign-in's verified email.
+type identityEmailStore interface {
+	UpdateIdentityEmailIfEmpty(ctx context.Context, provider, providerUserID, email string) (bool, error)
+}
+
+// notificationPrefsStore reads and changes an account's mail settings.
+type notificationPrefsStore interface {
+	GetEmailNotificationPrefs(ctx context.Context, accountID string) (storage.EmailNotificationPrefs, error)
+	SetQuotaRefillEnabled(ctx context.Context, accountID string, enabled bool, now time.Time) error
+}
+
+// identityByProviderStore finds an account's linked identity.
+type identityByProviderStore interface {
+	LookupAccountIdentityByProvider(ctx context.Context, accountID, provider string) (storage.AccountIdentity, error)
+}
+
+// backfillIdentityEmail stores a returning GitHub user's verified email when
+// none is on file. Best effort: a failure never affects the sign-in.
+func (s *Server) backfillIdentityEmail(ctx context.Context, identity auth.OAuthIdentity) {
+	if !auth.DeliverableEmail(identity.Email) {
+		return
+	}
+	store, ok := s.store.(identityEmailStore)
+	if !ok {
+		return
+	}
+	if _, err := store.UpdateIdentityEmailIfEmpty(ctx, "github", identity.ProviderUserID, identity.Email); err != nil {
+		slog.Warn("github identity email backfill failed", "error", err)
+	}
+}
+
+// notificationsPaused reports whether buyers are shut out (all-public kill
+// switch or buyer hold), when no refill email should go out.
+func (s *Server) notificationsPaused() bool {
+	s.mu.RLock()
+	allPublic := s.cfg.KillSwitch.AllPublicAPI
+	s.mu.RUnlock()
+	return allPublic || s.buyerHoldActive()
+}
+
+// accountHasPaidFunding asks the coordinator whether the account ever paid
+// in or holds credit (a Malibu Plan is a paid deposit). Wholesale accounts
+// count as paid. Any coordinator error is returned, and the scheduler then
+// skips the account.
+func (s *Server) accountHasPaidFunding(ctx context.Context, accountID string) (bool, error) {
+	if s.isWholesaleAccount(accountID) || isPrepaidAccount(accountID) || isInstantSignupAccount(accountID) {
+		return true, nil
+	}
+	payload, err := s.fetchInternalPrepaidBalance(ctx, accountID)
+	if err != nil {
+		return false, err
+	}
+	return balanceShowsPaidFunding(payload)
+}
+
+// balanceShowsPaidFunding reads a coordinator balance answer for the
+// refill email: an account that ever paid in (cumulative paid), holds or
+// has held credit, or is in a payment dispute counts as paid. A body it
+// cannot read is an error, so the account is skipped.
+func balanceShowsPaidFunding(payload []byte) (bool, error) {
+	_, positive, ok := parsePrepaidBalance(payload)
+	if !ok {
+		return false, errors.New("coordinator balance unreadable")
+	}
+	var r struct {
+		Paid               json.RawMessage `json:"paid"`
+		StripeFrozen       json.RawMessage `json:"stripe_dispute_frozen"`
+		StripeClawbackOwed json.RawMessage `json:"stripe_clawback_owed_usd"`
+	}
+	if err := json.Unmarshal(payload, &r); err != nil {
+		return false, errors.New("coordinator balance unreadable")
+	}
+	paid, okPaid := rawDecimal(r.Paid)
+	frozen, okFrozen := rawBool(r.StripeFrozen)
+	owed, okOwed := rawDecimal(r.StripeClawbackOwed)
+	if !okPaid || !okFrozen || !okOwed {
+		return false, errors.New("coordinator balance unreadable")
+	}
+	return positive || positiveDecimal(paid) || frozen || positiveDecimal(owed), nil
+}
+
+// RunQuotaRefillNotifier runs the daily quota-refill email scheduler until
+// ctx ends. It returns at once when notifications are disabled.
+func (s *Server) RunQuotaRefillNotifier(ctx context.Context) {
+	cfg := s.cfg.Notifications
+	if !cfg.Enabled {
+		return
+	}
+	store, ok := s.store.(notifications.Store)
+	if !ok {
+		slog.Error("quota refill email disabled: store does not support notifications")
+		return
+	}
+	signer, err := notifications.NewTokenSigner(cfg.UnsubscribeHMACSecret)
+	if err != nil {
+		slog.Error("quota refill email disabled", "error", err)
+		return
+	}
+	sender := notifications.ResendClient{
+		APIURL: cfg.APIURL, APIKey: cfg.APIKey, From: cfg.From, ReplyTo: cfg.ReplyTo, DryRun: cfg.DryRun,
+	}
+	sched, err := notifications.NewScheduler(cfg, store, sender, signer, s.accountHasPaidFunding, s.notificationsPaused)
+	if err != nil {
+		slog.Error("quota refill email disabled", "error", err)
+		return
+	}
+	// The candidate aggregate runs on the read-only handle when there is
+	// one, off the single-connection writer the money path uses.
+	if rs, ok := s.readStore().(notifications.CandidateStore); ok {
+		sched.SetCandidateStore(rs)
+	}
+	slog.Info("quota refill email scheduler started", "dry_run", cfg.DryRun,
+		"send_hour_utc", cfg.SendHourUTC, "send_minute_utc", cfg.SendMinuteUTC)
+	sched.Run(ctx)
+}
+
+// unsubscribeBodyLimit bounds the RFC 8058 POST body
+// ("List-Unsubscribe=One-Click").
+const unsubscribeBodyLimit = 1 << 10
+
+// handleNotificationsUnsubscribe serves GET and POST
+// /v1/notifications/unsubscribe?token=...
+//
+// POST unsubscribes: it is the RFC 8058 one-click request a mail client
+// sends from the List-Unsubscribe header, and the button on the GET page.
+// GET (the footer link) changes nothing: mail-security scanners and link
+// prefetchers open every link in a message, so it only shows a page whose
+// button POSTs. POST is idempotent. A bad, tampered or expired token gets one
+// generic 400 that says nothing about the account.
+func (s *Server) handleNotificationsUnsubscribe(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodPost {
+		w.Header().Set("Allow", "GET, POST")
+		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
+		return
+	}
+	if r.Method == http.MethodPost && r.Body != nil {
+		_, _ = io.Copy(io.Discard, io.LimitReader(r.Body, unsubscribeBodyLimit))
+	}
+	setNoStoreHeaders(w.Header())
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	token := r.URL.Query().Get("token")
+	signer, err := notifications.NewTokenSigner(s.cfg.Notifications.UnsubscribeHMACSecret)
+	if err != nil {
+		s.writeUnsubscribeResult(w, r, http.StatusBadRequest, "")
+		return
+	}
+	accountID, err := signer.Verify(token, s.now())
+	if err != nil {
+		s.writeUnsubscribeResult(w, r, http.StatusBadRequest, "")
+		return
+	}
+	if r.Method == http.MethodGet {
+		s.writeUnsubscribeResult(w, r, http.StatusOK, token)
+		return
+	}
+	store, ok := s.store.(notificationPrefsStore)
+	if !ok {
+		s.writeUnsubscribeResult(w, r, http.StatusServiceUnavailable, "")
+		return
+	}
+	if err := store.SetQuotaRefillEnabled(r.Context(), accountID, false, s.now()); err != nil {
+		slog.Warn("email unsubscribe failed", "error", err)
+		s.writeUnsubscribeResult(w, r, http.StatusServiceUnavailable, "")
+		return
+	}
+	s.writeUnsubscribeResult(w, r, http.StatusOK, "")
+}
+
+// writeUnsubscribeResult answers a mail client's one-click POST in plain
+// text and a browser (GET, or the page's form POST, which accepts HTML) with
+// the branded page. confirmToken, set only for a valid GET, renders the
+// confirm button instead of a result.
+func (s *Server) writeUnsubscribeResult(w http.ResponseWriter, r *http.Request, status int, confirmToken string) {
+	h := w.Header()
+	if r.Method == http.MethodPost && !strings.Contains(r.Header.Get("Accept"), "text/html") {
+		h.Set("Content-Type", "text/plain; charset=utf-8")
+		w.WriteHeader(status)
+		switch status {
+		case http.StatusOK:
+			_, _ = io.WriteString(w, "unsubscribed\n")
+		case http.StatusBadRequest:
+			_, _ = io.WriteString(w, "invalid or expired link\n")
+		default:
+			_, _ = io.WriteString(w, "try again later\n")
+		}
+		return
+	}
+	h.Set("Content-Type", "text/html; charset=utf-8")
+	h.Set("Content-Security-Policy", "default-src 'none'; img-src https://malibu.tech; style-src 'unsafe-inline'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("X-Frame-Options", "DENY")
+	w.WriteHeader(status)
+	title, body, form := "You're unsubscribed", "You will no longer get daily free-quota emails from Malibu. Your account and API keys are unchanged.", ""
+	switch {
+	case status == http.StatusOK && confirmToken != "":
+		title, body = "Stop daily free-quota emails?", "You will no longer get the email that tells you your daily free tokens are back. Your account and API keys are unchanged."
+		form = `<form method="post" action="` + html.EscapeString(notifications.UnsubscribePath+"?token="+url.QueryEscape(confirmToken)) + `" style="margin:24px 0 0 0;">` +
+			`<button type="submit" style="background-color:#F76B57;color:#FAFBFF;border:0;border-radius:10px;padding:13px 22px;font-size:14px;font-weight:700;font-family:inherit;cursor:pointer;">Unsubscribe</button></form>`
+	case status == http.StatusOK:
+	case status == http.StatusBadRequest:
+		title, body = "This link is invalid or expired", "Unsubscribe links work for 90 days. Use the link in a recent email."
+	default:
+		title, body = "Something went wrong", "We could not update your email settings. Please try the link again in a few minutes."
+	}
+	_, _ = io.WriteString(w, strings.NewReplacer("{{Title}}", title, "{{Body}}", body, "{{Form}}", form).Replace(unsubscribePageHTML))
+}
+
+// unsubscribePageHTML is the unsubscribe page: an Ocean Night card on the
+// email canvas color. {{Title}} and {{Body}} are fixed server strings;
+// {{Form}} is empty or the confirm button with the escaped token.
+const unsubscribePageHTML = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex">
+<title>{{Title}} - Malibu</title>
+</head>
+<body style="margin:0;padding:0;background-color:#F3F6F8;font-family:'Hanken Grotesk',-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;-webkit-font-smoothing:antialiased;">
+<div style="max-width:480px;margin:64px auto;padding:0 16px;">
+<div style="background-color:#143A45;border-radius:16px;padding:32px;">
+<div style="display:flex;align-items:center;margin-bottom:24px;">
+<img src="https://malibu.tech/logo-mark-white.png" width="26" height="26" alt="Malibu" style="display:block;border:0;width:26px;height:26px;margin-right:10px;">
+<span style="font-size:20px;font-weight:700;letter-spacing:-0.02em;color:#FAFBFF;line-height:1;">Malibu<span style="display:inline-block;width:5px;height:5px;background-color:#F76B57;margin-left:2px;vertical-align:baseline;"></span></span>
+</div>
+<h1 style="margin:0 0 10px 0;font-size:24px;line-height:1.25;font-weight:700;color:#FAFBFF;letter-spacing:-0.02em;">{{Title}}</h1>
+<p style="margin:0;font-size:15px;line-height:1.55;color:#B8D0D8;">{{Body}}</p>
+{{Form}}
+</div>
+</div>
+</body>
+</html>
+`
+
+// notificationSettingsBodyLimit bounds PATCH /v1/account/notifications.
+const notificationSettingsBodyLimit = 4 << 10
+
+// handleAccountNotifications serves GET and PATCH /v1/account/notifications
+// for the bearer key's account. The response says whether an address is on
+// file but never returns the address itself.
+func (s *Server) handleAccountNotifications(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodPatch {
+		w.Header().Set("Allow", "GET, PATCH")
+		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
+		return
+	}
+	validation, ok := s.requireBearer(w, r)
+	if !ok {
+		return
+	}
+	store, ok := s.store.(notificationPrefsStore)
+	if !ok {
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "notification_settings_unavailable", "Notification settings are unavailable")
+		return
+	}
+	if r.Method == http.MethodPatch {
+		var req struct {
+			QuotaRefillEnabled *bool `json:"quota_refill_enabled"`
+		}
+		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, notificationSettingsBodyLimit))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&req); err != nil || req.QuotaRefillEnabled == nil {
+			drainIfMaxBytesExceeded(w, r, err, notificationSettingsBodyLimit+1)
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_notification_settings", "Body must be {\"quota_refill_enabled\": true|false}")
+			return
+		}
+		if err := store.SetQuotaRefillEnabled(r.Context(), validation.AccountID, *req.QuotaRefillEnabled, s.now()); err != nil {
+			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "notification_settings_unavailable", "Notification settings are unavailable")
+			return
+		}
+	}
+	prefs, err := store.GetEmailNotificationPrefs(r.Context(), validation.AccountID)
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "notification_settings_unavailable", "Notification settings are unavailable")
+		return
+	}
+	emailOnFile := false
+	if idStore, ok := s.store.(identityByProviderStore); ok {
+		identity, err := idStore.LookupAccountIdentityByProvider(r.Context(), validation.AccountID, "github")
+		if err == nil {
+			emailOnFile = auth.DeliverableEmail(identity.Email)
+		} else if !errors.Is(err, storage.ErrNotFound) {
+			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "notification_settings_unavailable", "Notification settings are unavailable")
+			return
+		}
+	}
+	setNoStoreHeaders(w.Header())
+	writeJSON(w, http.StatusOK, map[string]any{
+		"quota_refill_enabled": prefs.QuotaRefillEnabled,
+		"email_on_file":        emailOnFile,
+	})
+}

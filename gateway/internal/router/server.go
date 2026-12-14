@@ -441,6 +441,13 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("/v1/balance", s.withCORSMethods([]string{http.MethodGet, http.MethodPost}, http.HandlerFunc(s.handleBalance)))
 	mux.Handle("/v1/balance/", s.withCORSMethods([]string{http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch}, http.HandlerFunc(s.handleBalance)))
 	mux.HandleFunc("/v1/webhooks/stripe", s.handleStripeWebhook)
+	// Quota-refill email (malibu-core#208): one-click unsubscribe (served
+	// whenever its signing secret is set, so links in sent mail outlive the
+	// sender) and the account's notification settings.
+	if s.cfg.Notifications.UnsubscribeEnabled() {
+		mux.HandleFunc("/v1/notifications/unsubscribe", s.handleNotificationsUnsubscribe)
+	}
+	mux.Handle("/v1/account/notifications", s.withCORSMethods([]string{http.MethodGet, http.MethodPatch}, http.HandlerFunc(s.handleAccountNotifications)))
 	// Base USDC Affiliate Program (#2710) & Node/Affiliate USDC Withdrawals (#2709).
 	mux.Handle("/v1/affiliate/", s.withCORSMethods([]string{http.MethodGet, http.MethodPost}, http.HandlerFunc(s.handleAffiliateProxy)))
 	mux.Handle("/v1/payout/", s.withCORSMethods([]string{http.MethodGet, http.MethodPost}, http.HandlerFunc(s.handlePayoutAccountProxy)))
@@ -2591,18 +2598,20 @@ var gatewayRetryableByCode = map[string]bool{
 	// SPEC-052-R007 balance alerts: coordinator briefly unavailable, or
 	// the once-a-minute test send.
 	"balance_alerts_unavailable": true,
-	"stripe_unavailable":         true,
-	"stripe_upstream_error":      true,
-	"alert_test_rate_limited":    true,
-	"no_provider_available":      true,
-	"provider_error":             true,
-	"provider_timeout":           true,
-	"provider_disconnected":      true,
-	"provider_failed":            true,
-	"provisional_quota_exceeded": true,
-	"preflight_rejected":         true,
-	"idempotency_unavailable":    true,
-	"rate_limited":               true,
+	// Quota-refill email settings store unavailable (malibu-core#208).
+	"notification_settings_unavailable": true,
+	"stripe_unavailable":                true,
+	"stripe_upstream_error":             true,
+	"alert_test_rate_limited":           true,
+	"no_provider_available":             true,
+	"provider_error":                    true,
+	"provider_timeout":                  true,
+	"provider_disconnected":             true,
+	"provider_failed":                   true,
+	"provisional_quota_exceeded":        true,
+	"preflight_rejected":                true,
+	"idempotency_unavailable":           true,
+	"rate_limited":                      true,
 	// Gateway-generated transient/availability codes (no coordinator-body
 	// equivalent — the gateway itself constructs these envelopes).
 	"coordinator_unavailable":   true,
@@ -2858,6 +2867,7 @@ var gatewayPermanentCodes = map[string]bool{
 	"key_budget_locked":                     true,
 	"invalid_webhook_url":                   true,
 	"invalid_threshold":                     true,
+	"invalid_notification_settings":         true,
 	"webhook_not_configured":                true,
 	"invalid_amount":                        true,
 	"invalid_auto_recharge":                 true,

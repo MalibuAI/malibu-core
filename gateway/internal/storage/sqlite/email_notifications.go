@@ -1,0 +1,293 @@
+package sqlite
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/augstar/macprovider-gateway/internal/storage"
+)
+
+// Quota-refill email storage (malibu-core#208). Every query here reads
+// account metadata and aggregate token counts only; none touches request
+// content.
+
+// UpdateIdentityEmailIfEmpty stores email on the identity when its stored
+// email is empty or a GitHub noreply alias (which never reaches a person). It
+// never overwrites a deliverable address already on file, so a returning
+// sign-in can only fill a gap. It reports whether a row changed.
+func (s *Store) UpdateIdentityEmailIfEmpty(ctx context.Context, provider, providerUserID, email string) (bool, error) {
+	if email == "" {
+		return false, nil
+	}
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE account_identities SET email = ?
+		WHERE provider = ? AND provider_user_id = ?
+		  AND (email = '' OR lower(email) LIKE '%@users.noreply.github.com')`, email, provider, providerUserID)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
+// QuotaRefillCandidates returns the accounts eligible for the quota-refill
+// email on q.DayUTC. An account qualifies only if all of these hold:
+//
+//   - it has a GitHub identity with a non-empty, non-noreply email (instant
+//     email, wallet and keyless prepaid accounts have no GitHub identity and
+//     are excluded by the id prefixes too);
+//   - accounts.status is active and quota_class is default (prepaid-only,
+//     wholesale and other special classes are skipped);
+//   - quota-refill mail is not turned off;
+//   - its free-quota usage on q.YesterdayUTC (usage_events not funded by an
+//     allowance, the same sum as the daily quota) is at least
+//     q.MinTokensUsedYesterday;
+//   - it shows no paid funding: no prepaid, instant_funded or recent
+//     allowance marker, and no allowance-funded reservation since
+//     q.PaidLookbackUTC (the caller also asks the coordinator);
+//   - its unengaged-send count is below q.MaxConsecutiveUnengaged, where the
+//     count resets once the account used the API on or after its last send day.
+//     With the usage rule above this is defense in depth: an account that used
+//     min tokens yesterday has always used the API since any earlier send, so
+//     the count only binds if that rule is relaxed;
+//   - it has no log row for the template on q.DayUTC.
+func (s *Store) QuotaRefillCandidates(ctx context.Context, q storage.QuotaRefillQuery) ([]storage.QuotaRefillCandidate, error) {
+	if q.DayUTC == "" || q.YesterdayUTC == "" || q.PaidLookbackUTC == "" || q.MinTokensUsedYesterday <= 0 || q.MaxConsecutiveUnengaged <= 0 {
+		return nil, fmt.Errorf("quota refill query incomplete")
+	}
+	limit := q.Limit
+	if limit <= 0 || limit > 10000 {
+		limit = 10000
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT account_id, email, used, effective_unengaged FROM (
+			SELECT gh.account_id AS account_id, gh.email AS email,
+				(SELECT COALESCE(SUM(u.total_tokens), 0)
+				   FROM usage_events u
+				  WHERE u.account_id = gh.account_id AND u.window_date = ?
+				    AND NOT EXISTS (
+				        SELECT 1 FROM quota_reservations qr
+				         WHERE qr.account_id = u.account_id
+				           AND qr.request_id = u.request_id
+				           AND qr.funding_source = 'allowance')) AS used,
+				CASE
+					WHEN COALESCE(p.consecutive_unengaged, 0) = 0 THEN 0
+					WHEN EXISTS (
+						SELECT 1 FROM usage_events u2
+						 WHERE u2.account_id = gh.account_id
+						   AND u2.window_date >= (
+						       SELECT MAX(l2.day_utc) FROM email_notification_log l2
+						        WHERE l2.account_id = gh.account_id AND l2.template = ? AND l2.status = 'sent'))
+					THEN 0
+					ELSE p.consecutive_unengaged
+				END AS effective_unengaged
+			FROM (
+				SELECT i.account_id AS account_id, MIN(i.email) AS email
+				  FROM account_identities i
+				 WHERE i.provider = 'github'
+				   AND i.email <> ''
+				   AND lower(i.email) NOT LIKE '%@users.noreply.github.com'
+				 GROUP BY i.account_id
+			) gh
+			JOIN accounts a ON a.account_id = gh.account_id
+			LEFT JOIN email_notification_prefs p ON p.account_id = gh.account_id
+			WHERE gh.account_id > ?
+			  AND a.status = 'active'
+			  AND a.quota_class = 'default'
+			  AND substr(gh.account_id, 1, 10) <> 'acct_inst_'
+			  AND substr(gh.account_id, 1, 8) <> 'prepaid_'
+			  AND COALESCE(p.quota_refill_enabled, 1) = 1
+			  AND NOT EXISTS (
+			      SELECT 1 FROM allowance_active_days d
+			       WHERE d.account_id = gh.account_id
+			         AND (d.day IN ('prepaid', 'instant_funded') OR d.day >= ?))
+			  AND NOT EXISTS (
+			      SELECT 1 FROM quota_reservations qa
+			       WHERE qa.account_id = gh.account_id
+			         AND qa.funding_source = 'allowance'
+			         AND qa.window_date >= ?)
+			  AND NOT EXISTS (
+			      SELECT 1 FROM email_notification_log l
+			       WHERE l.account_id = gh.account_id AND l.template = ? AND l.day_utc = ?)
+		)
+		WHERE used >= ? AND effective_unengaged < ?
+		ORDER BY account_id
+		LIMIT ?`,
+		q.YesterdayUTC,
+		storage.EmailTemplateQuotaRefill,
+		q.AfterAccountID,
+		q.YesterdayUTC,
+		q.PaidLookbackUTC,
+		storage.EmailTemplateQuotaRefill, q.DayUTC,
+		q.MinTokensUsedYesterday, q.MaxConsecutiveUnengaged,
+		limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []storage.QuotaRefillCandidate
+	for rows.Next() {
+		var c storage.QuotaRefillCandidate
+		if err := rows.Scan(&c.AccountID, &c.Email, &c.TokensUsedYesterday, &c.ConsecutiveUnengaged); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+// ClaimEmailNotification takes the daily send lock for (account, template,
+// day) by inserting its log row with status failed; FinishEmailNotification
+// later records the outcome. It reports false, and sends must not happen,
+// when the row already exists: a restart, retry or second gateway color
+// already claimed that day.
+func (s *Store) ClaimEmailNotification(ctx context.Context, accountID, template, dayUTC string, now time.Time) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `
+		INSERT INTO email_notification_log(account_id, template, day_utc, status, created_at)
+		VALUES(?, ?, ?, 'failed', ?)
+		ON CONFLICT(account_id, template, day_utc) DO NOTHING`,
+		accountID, template, dayUTC, encodeTime(now.UTC()))
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
+// FinishEmailNotification records the outcome of a claimed send. A sent
+// quota-refill email also advances the account's unengaged-send count (reset
+// first if the account used the API on or after its previous send day) in
+// the same transaction.
+func (s *Store) FinishEmailNotification(ctx context.Context, accountID, template, dayUTC, status, providerMessageID string, now time.Time) error {
+	switch status {
+	case storage.EmailStatusSent, storage.EmailStatusFailed, storage.EmailStatusSkipped:
+	default:
+		return fmt.Errorf("unknown email notification status %q", status)
+	}
+	tx, err := s.beginImmediate(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if status == storage.EmailStatusSent && template == storage.EmailTemplateQuotaRefill {
+		var prevDay sql.NullString
+		if err := tx.QueryRowContext(ctx, `
+			SELECT MAX(day_utc) FROM email_notification_log
+			 WHERE account_id = ? AND template = ? AND status = 'sent' AND day_utc < ?`,
+			accountID, template, dayUTC).Scan(&prevDay); err != nil {
+			return err
+		}
+		engaged := false
+		if prevDay.Valid && prevDay.String != "" {
+			var one int
+			err := tx.QueryRowContext(ctx, `
+				SELECT 1 FROM usage_events WHERE account_id = ? AND window_date >= ? LIMIT 1`,
+				accountID, prevDay.String).Scan(&one)
+			switch {
+			case err == nil:
+				engaged = true
+			case !errors.Is(err, sql.ErrNoRows):
+				return err
+			}
+		}
+		ts := encodeTime(now.UTC())
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO email_notification_prefs(account_id, quota_refill_enabled, consecutive_unengaged, updated_at)
+			VALUES(?, 1, 1, ?)
+			ON CONFLICT(account_id) DO UPDATE SET
+				consecutive_unengaged = CASE WHEN ? THEN 1 ELSE email_notification_prefs.consecutive_unengaged + 1 END,
+				updated_at = excluded.updated_at`,
+			accountID, ts, engaged); err != nil {
+			return err
+		}
+	}
+	res, err := tx.ExecContext(ctx, `
+		UPDATE email_notification_log SET status = ?, provider_message_id = ?
+		 WHERE account_id = ? AND template = ? AND day_utc = ?`,
+		status, providerMessageID, accountID, template, dayUTC)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return storage.ErrNotFound
+	}
+	return tx.Commit()
+}
+
+// PruneEmailNotificationLog deletes log rows for days before beforeDayUTC.
+func (s *Store) PruneEmailNotificationLog(ctx context.Context, beforeDayUTC string) (int64, error) {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM email_notification_log WHERE day_utc < ?`, beforeDayUTC)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// GetEmailNotificationPrefs returns the account's mail settings, or the
+// defaults (enabled) when none are stored.
+func (s *Store) GetEmailNotificationPrefs(ctx context.Context, accountID string) (storage.EmailNotificationPrefs, error) {
+	prefs := storage.EmailNotificationPrefs{AccountID: accountID, QuotaRefillEnabled: true}
+	var enabled int
+	var unsubscribedAt, updatedAt string
+	err := s.db.QueryRowContext(ctx, `
+		SELECT quota_refill_enabled, unsubscribed_at, consecutive_unengaged, updated_at
+		  FROM email_notification_prefs WHERE account_id = ?`, accountID).
+		Scan(&enabled, &unsubscribedAt, &prefs.ConsecutiveUnengaged, &updatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return prefs, nil
+	}
+	if err != nil {
+		return storage.EmailNotificationPrefs{}, err
+	}
+	prefs.QuotaRefillEnabled = enabled != 0
+	if unsubscribedAt != "" {
+		prefs.UnsubscribedAt = decodeTime(unsubscribedAt)
+	}
+	prefs.UpdatedAt = decodeTime(updatedAt)
+	return prefs, nil
+}
+
+// SetQuotaRefillEnabled turns quota-refill mail on or off for the account.
+// Turning it off stamps unsubscribed_at (kept on repeat calls, so the first
+// unsubscribe time survives); turning it on clears the stamp and the
+// unengaged-send count.
+func (s *Store) SetQuotaRefillEnabled(ctx context.Context, accountID string, enabled bool, now time.Time) error {
+	ts := encodeTime(now.UTC())
+	if enabled {
+		_, err := s.db.ExecContext(ctx, `
+			INSERT INTO email_notification_prefs(account_id, quota_refill_enabled, unsubscribed_at, consecutive_unengaged, updated_at)
+			VALUES(?, 1, '', 0, ?)
+			ON CONFLICT(account_id) DO UPDATE SET
+				quota_refill_enabled = 1, unsubscribed_at = '', consecutive_unengaged = 0, updated_at = excluded.updated_at`,
+			accountID, ts)
+		return err
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO email_notification_prefs(account_id, quota_refill_enabled, unsubscribed_at, updated_at)
+		VALUES(?, 0, ?, ?)
+		ON CONFLICT(account_id) DO UPDATE SET
+			quota_refill_enabled = 0,
+			unsubscribed_at = CASE WHEN email_notification_prefs.unsubscribed_at = '' THEN excluded.unsubscribed_at ELSE email_notification_prefs.unsubscribed_at END,
+			updated_at = excluded.updated_at`,
+		accountID, ts, ts)
+	return err
+}
+
+// QuotaRefillStillEligible re-reads, on the primary, the fast-changing rules
+// for one claimed account right before its send: the account is still active
+// and quota-refill mail is still on.
+func (s *Store) QuotaRefillStillEligible(ctx context.Context, accountID string) (bool, error) {
+	var ok int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT 1 FROM accounts a
+		LEFT JOIN email_notification_prefs p ON p.account_id = a.account_id
+		WHERE a.account_id = ? AND a.status = 'active' AND a.quota_class = 'default'
+		  AND COALESCE(p.quota_refill_enabled, 1) = 1`, accountID).Scan(&ok)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
+}

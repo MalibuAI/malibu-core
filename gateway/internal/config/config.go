@@ -40,6 +40,7 @@ type Config struct {
 	Explorer      ExplorerConfig      `yaml:"explorer"`
 	Features      FeaturesConfig      `yaml:"features"`
 	RouterBackend RouterBackendConfig `yaml:"router_backend"`
+	Notifications NotificationsConfig `yaml:"notifications"`
 }
 
 type RouterBackendConfig struct {
@@ -387,6 +388,10 @@ type GitHubOAuthConfig struct {
 	AuthorizeURL string `yaml:"authorize_url"`
 	TokenURL     string `yaml:"token_url"`
 	UserURL      string `yaml:"user_url"`
+	// EmailsURL is GitHub's GET /user/emails (scope user:email). It is read
+	// only when /user returns no public email, and a failure never fails the
+	// sign-in.
+	EmailsURL string `yaml:"emails_url"`
 }
 
 type DemoConfig struct {
@@ -798,6 +803,7 @@ func Default() Config {
 				AuthorizeURL: "https://github.com/login/oauth/authorize",
 				TokenURL:     "https://github.com/login/oauth/access_token",
 				UserURL:      "https://api.github.com/user",
+				EmailsURL:    "https://api.github.com/user/emails",
 			}},
 			WalletSessions: WalletSessionsConfig{
 				Enabled:                          false,
@@ -953,6 +959,7 @@ func Default() Config {
 			Enabled:    true,
 			ConsoleURL: "https://malibu.tech/console",
 		}},
+		Notifications: DefaultNotificationsConfig(),
 		RouterBackend: RouterBackendConfig{
 			Enabled:                 false,
 			TimeoutSeconds:          120,
@@ -1084,6 +1091,9 @@ func (c *Config) resolveEnv() error {
 		}
 		*f.dst = v
 	}
+	if err := c.Notifications.resolveEnv(); err != nil {
+		return err
+	}
 	for keyID, value := range c.Auth.WalletSessions.BearerHashKeys {
 		resolved, err := resolveEnvValue("auth.wallet_sessions.bearer_hash_keys."+keyID, value)
 		if err != nil {
@@ -1163,6 +1173,9 @@ func resolveEnvValue(field, v string) (string, error) {
 }
 
 func (c Config) Validate() error {
+	if err := c.Notifications.validate(); err != nil {
+		return err
+	}
 	if c.Listen.BindAddress == "" {
 		return fmt.Errorf("listen.bind_address must be set")
 	}
@@ -1276,6 +1289,9 @@ func (c Config) Validate() error {
 			return err
 		}
 		if err := requireURL("auth.oauth.github.user_url", c.Auth.OAuth.GitHub.UserURL); err != nil {
+			return err
+		}
+		if err := requireHTTPSURL("auth.oauth.github.emails_url", c.Auth.OAuth.GitHub.EmailsURL); err != nil {
 			return err
 		}
 	}

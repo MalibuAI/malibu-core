@@ -421,6 +421,40 @@ CREATE TABLE IF NOT EXISTS oauth_handoffs (
 CREATE INDEX IF NOT EXISTS idx_oauth_handoffs_expires ON oauth_handoffs(expires_at);
 `
 
+// emailNotificationsDDL holds the quota-refill email tables
+// (malibu-core#208). Additive and unversioned, like video_jobs: an older
+// binary sharing or rolling back onto this database ignores them, and only
+// a gateway with notifications enabled ever writes them.
+//
+// email_notification_prefs has one row per account that has received mail
+// or changed a setting; no row means the defaults (enabled, never sent).
+// email_notification_log is the send lock: UNIQUE(account_id, template,
+// day_utc) lets at most one row, and so at most one send attempt, exist per
+// account, template and UTC day across restarts, retries and blue/green
+// colors. Neither table holds prompts, completions or any request content.
+const emailNotificationsDDL = `
+CREATE TABLE IF NOT EXISTS email_notification_prefs (
+	account_id TEXT PRIMARY KEY,
+	quota_refill_enabled INTEGER NOT NULL DEFAULT 1 CHECK (quota_refill_enabled IN (0, 1)),
+	unsubscribed_at TEXT NOT NULL DEFAULT '',
+	consecutive_unengaged INTEGER NOT NULL DEFAULT 0 CHECK (consecutive_unengaged >= 0),
+	updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS email_notification_log (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	account_id TEXT NOT NULL,
+	template TEXT NOT NULL,
+	day_utc TEXT NOT NULL,
+	provider_message_id TEXT NOT NULL DEFAULT '',
+	status TEXT NOT NULL CHECK(status IN ('sent','failed','skipped')),
+	created_at TEXT NOT NULL,
+	UNIQUE(account_id, template, day_utc)
+);
+
+CREATE INDEX IF NOT EXISTS idx_email_notification_log_day ON email_notification_log(day_utc);
+`
+
 const schemaSQL = `
 PRAGMA foreign_keys = ON;
 

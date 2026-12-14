@@ -160,6 +160,9 @@ func (s *Store) Ping(ctx context.Context) error {
 //     ignores it; holds of jobs no newer gateway closes are refunded by the
 //     coordinator's stale-hold reaper. Rows are inserted with
 //     synchronous=FULL because they stand in for sealed journal records.
+//   - email_notification_prefs / email_notification_log (tables,
+//     migrate.go emailNotificationsDDL; malibu-core#208). An older gateway
+//     ignores them and sends no mail.
 //
 // At Open time the store reads the current applied version; if it
 // exceeds this constant the binary is older than the DB and refuses
@@ -287,6 +290,9 @@ func (s *Store) Migrate(ctx context.Context) error {
 		return err
 	}
 	if err := s.ensureVideoJobsTable(ctx); err != nil {
+		return err
+	}
+	if _, err := s.db.ExecContext(ctx, emailNotificationsDDL); err != nil {
 		return err
 	}
 	// Stamp the schema version. We always insert v1 (preserves

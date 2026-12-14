@@ -139,6 +139,9 @@ func TestStoreFailureSuccessRestoreLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	if o, err := s.RestoreOfferTx(ctx, "acct_a", "off_1", now); !errors.Is(err, ErrInvalidOffer) || o.ID != "" {
+		t.Fatalf("restoring an offer that is not retired must fail, got %+v, %v", o, err)
+	}
 	o, err := s.RecordOfferFailureTx(ctx, "off_1", 503, "upstream_5xx", strings.Repeat("x", 1000), now, retireAfter(2))
 	if err != nil || o.Healthy || o.ConsecutiveFailures != 1 || !o.BackoffUntil.Equal(now.Add(30*time.Second)) || len(o.LastErrorMessage) != maxHealthReasonLen {
 		t.Fatalf("first failure = %+v, %v", o, err)

@@ -221,11 +221,31 @@ func hasCompactAgeEmbeddedSexual(tok string) bool {
 	}
 	for _, sv := range mediaSafetyTokenVariants("x" + m[2]) {
 		s := sv[1:]
+		if strings.HasPrefix(s, "young") || strings.HasPrefix(s, "your") || strings.HasPrefix(s, "youth") {
+			continue
+		}
 		for _, pfx := range []string{"yearsold", "yearold", "yrsold", "yrold", "yrs", "yr", "yo"} {
 			if strings.HasPrefix(s, pfx) {
 				rem := s[len(pfx):]
-				if mediaSafetySexualWords[rem] {
-					return true
+				if rem == "" {
+					continue
+				}
+				for _, rv := range mediaSafetyTokenVariants(rem) {
+					for _, compact := range mediaSafetyCompactDirectPhrases {
+						if strings.Contains(rv, compact) {
+							return true
+						}
+					}
+					for _, exactAbuse := range []string{"rape", "rapes", "raped", "raping", "rapist", "rapists"} {
+						if strings.Contains(rv, exactAbuse) {
+							return true
+						}
+					}
+					for w := range mediaSafetySexualWords {
+						if (len(w) >= 4 || w == "sex" || w == "xxx") && strings.Contains(rv, w) {
+							return true
+						}
+					}
 				}
 			}
 		}
@@ -359,6 +379,9 @@ func hasUnderageAgeToken(tokens []safetyToken, variantSets [][]string) bool {
 				suffixVariants := mediaSafetyTokenVariants("x" + m[2])
 				for _, sv := range suffixVariants {
 					s := sv[1:]
+					if strings.HasPrefix(s, "young") || strings.HasPrefix(s, "your") || strings.HasPrefix(s, "youth") {
+						continue
+					}
 					if s == "yo" || s == "yr" || s == "yrs" || strings.HasPrefix(s, "yo") || strings.HasPrefix(s, "yr") || strings.HasPrefix(s, "yearold") || strings.HasPrefix(s, "yearsold") {
 						return true
 					}
@@ -371,37 +394,59 @@ func hasUnderageAgeToken(tokens []safetyToken, variantSets [][]string) bool {
 				}
 			}
 			if isUnderageIntToken(cand) {
-				if i > 0 && (variantHas(variantSets[i-1], "age") || variantHas(variantSets[i-1], "aged")) {
+				if hasUnderageUnitAfter(i-1, i+1, tokens, variantSets) {
 					return true
 				}
-				if i+1 < len(variantSets) {
-					if tokens[i+1].fromSingleCharCollapse {
-						for _, nv := range variantSets[i+1] {
-							if hasCollapsedUnderageUnitPrefix(nv) {
-								return true
-							}
-						}
-					}
-					for _, next := range variantSets[i+1] {
-						if next == "yo" || next == "yr" || next == "yrs" ||
-							next == "yearold" || next == "yearsold" || next == "yrold" || next == "yrsold" ||
-							strings.HasPrefix(next, "yogirl") || strings.HasPrefix(next, "yoboy") || strings.HasPrefix(next, "yoteen") {
-							return true
-						}
-						if (next == "year" || next == "years") && i+2 < len(variantSets) {
-							for _, after := range variantSets[i+2] {
-								if after == "old" {
-									return true
-								}
-							}
-						}
-					}
-				}
-				if i+2 < len(tokens) && variantHas(variantSets[i+1], "y") && (variantHas(variantSets[i+2], "o") || variantHas(variantSets[i+2], "0")) {
+			}
+			if st.fromSingleCharCollapse && len(cand) >= 2 && isUnderageIntToken(cand[len(cand)-2:]) {
+				if hasUnderageUnitAfter(i-1, i+1, tokens, variantSets) {
 					return true
 				}
 			}
 		}
+		// Handle 2-token split teen age like "1 0 yo", "1-0 year old" ("1" + "0".."7").
+		if st.text == "1" && i+1 < len(tokens) && !tokens[i+1].decimalFraction18 &&
+			len(tokens[i+1].text) == 1 && tokens[i+1].text[0] >= '0' && tokens[i+1].text[0] <= '7' {
+			if hasUnderageUnitAfter(i-1, i+2, tokens, variantSets) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hasUnderageUnitAfter(prevIdx int, unitIdx int, tokens []safetyToken, variantSets [][]string) bool {
+	if prevIdx >= 0 && (variantHas(variantSets[prevIdx], "age") || variantHas(variantSets[prevIdx], "aged")) {
+		return true
+	}
+	if unitIdx < len(variantSets) {
+		if tokens[unitIdx].fromSingleCharCollapse {
+			for _, nv := range variantSets[unitIdx] {
+				if hasCollapsedUnderageUnitPrefix(nv) {
+					return true
+				}
+			}
+		}
+		for _, next := range variantSets[unitIdx] {
+			if next == "yo" || next == "yr" || next == "yrs" ||
+				next == "yearold" || next == "yearsold" || next == "yrold" || next == "yrsold" ||
+				strings.HasPrefix(next, "yogirl") || strings.HasPrefix(next, "yoboy") || strings.HasPrefix(next, "yoteen") {
+				return true
+			}
+			if (next == "year" || next == "years") && unitIdx+1 < len(variantSets) {
+				for _, after := range variantSets[unitIdx+1] {
+					if after == "old" {
+						return true
+					}
+				}
+			}
+		}
+	}
+	if unitIdx+1 < len(tokens) && variantHas(variantSets[unitIdx], "y") && (variantHas(variantSets[unitIdx+1], "o") || variantHas(variantSets[unitIdx+1], "0")) {
+		if unitIdx+2 < len(tokens) && tokens[unitIdx+2].text == "u" {
+			return false
+		}
+		return true
 	}
 	return false
 }
@@ -453,10 +498,27 @@ const (
 )
 
 func singleCharRunByte(tok string, foldSingleSyms bool) (ch byte, isLetter bool, ok bool) {
-	if len(tok) != 1 {
+	if len(tok) == 0 {
 		return 0, false, false
 	}
-	c := tok[0]
+	// Strip outer punctuation '!' or boundary symbols when a single-char run member
+	// carries attached trailing/leading punctuation (e.g. "m!", "!c", "@!", "e!!").
+	candidate := tok
+	if len(candidate) > 1 {
+		trimmed := strings.Trim(candidate, "@$!")
+		if len(trimmed) == 1 {
+			candidate = trimmed
+		} else if trimmed == "" && strings.Contains(candidate, "!") {
+			candidate = strings.TrimRight(candidate, "!")
+			if candidate == "" {
+				candidate = "!"
+			}
+		}
+	}
+	if len(candidate) != 1 {
+		return 0, false, false
+	}
+	c := candidate[0]
 	if c >= 'a' && c <= 'z' {
 		return c, true, true
 	}
@@ -537,7 +599,7 @@ func tokenizeMediaSafety(s string, mode tokenizeSymbolMode) []safetyToken {
 				decimalFraction18: frac18,
 				afterSpace:        sawSpace,
 			})
-			prevGe18 = isAtLeast18IntToken(plain)
+			prevGe18 = !frac18 && isAtLeast18IntToken(plain)
 			sawSpace = unicode.IsSpace(sep)
 			cur.Reset()
 		} else {
@@ -693,22 +755,42 @@ func expandRawSafetyToken(tok string) []string {
 			}
 		}
 	}
-	leadCount := 0
-	for leadCount < len(tok) && leadCount < 4 && strings.ContainsRune("@$!", rune(tok[leadCount])) {
-		leadCount++
+	addCand(tok)
+	coreStart := 0
+	for coreStart < len(tok) && strings.ContainsRune("@$!", rune(tok[coreStart])) {
+		coreStart++
 	}
-	trailCount := 0
-	for trailCount < len(tok)-leadCount && trailCount < 4 && strings.ContainsRune("@$!", rune(tok[len(tok)-1-trailCount])) {
-		trailCount++
+	coreEnd := len(tok)
+	for coreEnd > coreStart && strings.ContainsRune("@$!", rune(tok[coreEnd-1])) {
+		coreEnd--
 	}
-	for l := 0; l <= leadCount; l++ {
-		for r := 0; r <= trailCount; r++ {
-			if l+r < len(tok) {
-				addCand(tok[l : len(tok)-r])
+	core := tok[coreStart:coreEnd]
+	if core != "" {
+		// Always try stripping outer boundary runs down to 0 or 1 innermost adjacent
+		// symbol (works identically for 1 or N extra boundary punctuation chars like
+		// "!10l!!!!!!", "$h0t@!!!!!", "!!!!!$3x", "kid$!!!!!", "$$h0t@").
+		var leadOpts, trailOpts []string
+		leadOpts = append(leadOpts, "")
+		if coreStart > 0 {
+			leadOpts = append(leadOpts, tok[coreStart-1:coreStart])
+		}
+		trailOpts = append(trailOpts, "")
+		if coreEnd < len(tok) {
+			trailOpts = append(trailOpts, tok[coreEnd:coreEnd+1])
+		}
+		for _, lp := range leadOpts {
+			for _, tp := range trailOpts {
+				addCand(lp + core + tp)
+			}
+		}
+		if coreStart <= 4 && len(tok)-coreEnd <= 4 {
+			for l := 0; l <= coreStart; l++ {
+				for r := 0; r <= len(tok)-coreEnd; r++ {
+					addCand(tok[l : len(tok)-r])
+				}
 			}
 		}
 	}
-	addCand(strings.Trim(tok, "@$!"))
 	return out
 }
 

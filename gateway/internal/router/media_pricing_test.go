@@ -127,12 +127,18 @@ func TestModelsMediaPricingFromCoordinatorMediaRateCard(t *testing.T) {
 	if rec.Code != http.StatusOK || rec.Header().Get("Cache-Control") != "public, max-age=60" {
 		t.Fatalf("public media-rate-card = %d %q", rec.Code, rec.Body.String())
 	}
-	var doc mediaRateCardDoc
+	var doc publicMediaRateCardDoc
 	if err := json.Unmarshal(rec.Body.Bytes(), &doc); err != nil {
 		t.Fatal(err)
 	}
 	if doc.Object != "media_rate_card" || doc.Digest != "d1" || len(doc.Models) != 3 {
 		t.Fatalf("public doc = %+v", doc)
+	}
+	if r := doc.Models["test/image-model"].Images[1]; r.Quality != "high" || r.USDPerImage != 0.19 || r.CreditsPerImage != 190000 {
+		t.Fatalf("public image row = %+v", r)
+	}
+	if r := doc.Models["test/video-model"].Videos[0]; r.USDPerSecond != 0.09 || r.MaxDurationSeconds != 8 {
+		t.Fatalf("public video row = %+v", r)
 	}
 	if _, ok := doc.Models["unlisted/model"]; ok {
 		t.Fatal("public media-rate-card published a model the gateway does not route")
@@ -231,6 +237,17 @@ func TestMediaPricingRefreshAndStalenessBounds(t *testing.T) {
 	*now = now.Add(3*time.Minute + time.Second)
 	if got := s.currentMediaPricing(); got != nil {
 		t.Fatalf("table older than the max age still served: %d", mediaPricingRate(got))
+	}
+	// A wall clock that steps back does not extend the table's life.
+	mode.Store("ok:60000")
+	*now = now.Add(2 * time.Minute)
+	if got := mediaPricingRate(s.currentMediaPricing()); got != 60000 {
+		t.Fatalf("pre-step read = %d", got)
+	}
+	mode.Store("ok:65000")
+	*now = now.Add(-10 * time.Minute)
+	if got := mediaPricingRate(s.currentMediaPricing()); got != 65000 {
+		t.Fatalf("after a backward clock step = %d, want a refetch", got)
 	}
 	// A definitive answer (404, or an invalid document) drops it at once.
 	for _, m := range []string{"404", "invalid"} {

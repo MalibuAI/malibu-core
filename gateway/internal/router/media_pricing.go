@@ -70,6 +70,47 @@ type mediaRateCardModel struct {
 	Videos []mediaRateCardVideoRow `json:"videos,omitempty"`
 }
 
+// The buyer-host document repeats the coordinator's USD figures, computed
+// from the same credits and rate.
+type publicMediaImageRow struct {
+	Size            string  `json:"size"`
+	Quality         string  `json:"quality"`
+	CreditsPerImage int64   `json:"credits_per_image"`
+	USDPerImage     float64 `json:"usd_per_image"`
+}
+
+type publicMediaVideoRow struct {
+	Resolution         string  `json:"resolution"`
+	MaxDurationSeconds int64   `json:"max_duration_seconds"`
+	CreditsPerSecond   int64   `json:"credits_per_second"`
+	USDPerSecond       float64 `json:"usd_per_second"`
+}
+
+type publicMediaModel struct {
+	Kind   string                `json:"kind"`
+	Images []publicMediaImageRow `json:"images,omitempty"`
+	Videos []publicMediaVideoRow `json:"videos,omitempty"`
+}
+
+type publicMediaRateCardDoc struct {
+	Object               string                      `json:"object"`
+	Currency             string                      `json:"currency"`
+	USDPerMillionCredits float64                     `json:"usd_per_million_credits"`
+	Digest               string                      `json:"digest"`
+	Models               map[string]publicMediaModel `json:"models"`
+}
+
+func (p *mediaPricing) publicModel(e mediaRateCardModel) publicMediaModel {
+	out := publicMediaModel{Kind: e.Kind}
+	for _, r := range e.Images {
+		out.Images = append(out.Images, publicMediaImageRow{Size: r.Size, Quality: r.Quality, CreditsPerImage: r.CreditsPerImage, USDPerImage: p.mediaUSD(r.CreditsPerImage)})
+	}
+	for _, r := range e.Videos {
+		out.Videos = append(out.Videos, publicMediaVideoRow{Resolution: r.Resolution, MaxDurationSeconds: r.MaxDurationSeconds, CreditsPerSecond: r.CreditsPerSecond, USDPerSecond: p.mediaUSD(r.CreditsPerSecond)})
+	}
+	return out
+}
+
 type mediaRateCardDoc struct {
 	Object               string                        `json:"object"`
 	Currency             string                        `json:"currency"`
@@ -168,12 +209,12 @@ func (s *Server) currentMediaPricing() *mediaPricing {
 	st := &s.mediaPricing
 	now := mediaPricingNow(s)
 	st.mu.Lock()
-	if st.parsed != nil && now.Sub(st.readAt) < mediaPricingTTL {
+	if age := now.Sub(st.readAt); st.parsed != nil && age >= 0 && age < mediaPricingTTL {
 		p := st.parsed
 		st.mu.Unlock()
 		return p
 	}
-	if st.fetching || now.Before(st.retryAt) {
+	if st.fetching || (now.Before(st.retryAt) && st.retryAt.Sub(now) <= mediaPricingRetryBackoff) {
 		p := st.usableLocked(now)
 		st.mu.Unlock()
 		return p
@@ -181,9 +222,20 @@ func (s *Server) currentMediaPricing() *mediaPricing {
 	st.fetching = true
 	st.mu.Unlock()
 
-	ctx, cancel := context.WithTimeout(context.Background(), mediaPricingFetchTimeout)
-	parsed, definitive := s.fetchMediaRateCard(ctx)
-	cancel()
+	var parsed *mediaPricing
+	var definitive bool
+	func() {
+		// A panic in the fetch must not leave fetching set, which would
+		// stop every later refresh.
+		defer func() {
+			if recover() != nil {
+				parsed, definitive = nil, false
+			}
+		}()
+		ctx, cancel := context.WithTimeout(context.Background(), mediaPricingFetchTimeout)
+		defer cancel()
+		parsed, definitive = s.fetchMediaRateCard(ctx)
+	}()
 
 	now = mediaPricingNow(s)
 	st.mu.Lock()
@@ -203,7 +255,8 @@ func (s *Server) currentMediaPricing() *mediaPricing {
 // usableLocked returns the cached table while it is within the hard age
 // bound. Requires st.mu.
 func (st *mediaPricingState) usableLocked(now time.Time) *mediaPricing {
-	if st.parsed == nil || now.Sub(st.readAt) > mediaPricingMaxAge {
+	// A negative age (the wall clock stepped back) counts as expired.
+	if age := now.Sub(st.readAt); st.parsed == nil || age < 0 || age > mediaPricingMaxAge {
 		return nil
 	}
 	return st.parsed
@@ -415,22 +468,22 @@ func (s *Server) handlePublicMediaRateCard(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "media_rate_card_unavailable", "Media prices are unavailable")
 		return
 	}
-	models := map[string]mediaRateCardModel{}
+	models := map[string]publicMediaModel{}
 	if s.routerBackend != nil && s.cfg.RouterBackend.Enabled {
 		for _, m := range s.imageModels() {
 			id := strings.ToLower(strings.TrimSpace(m.ID))
 			if e, ok := p.models[id]; ok && e.Kind == "image" {
-				models[id] = e
+				models[id] = p.publicModel(e)
 			}
 		}
 		for _, m := range s.videoModels() {
 			id := strings.ToLower(strings.TrimSpace(m.ID))
 			if e, ok := p.models[id]; ok && e.Kind == "video" {
-				models[id] = e
+				models[id] = p.publicModel(e)
 			}
 		}
 	}
-	body, err := json.Marshal(mediaRateCardDoc{
+	body, err := json.Marshal(publicMediaRateCardDoc{
 		Object: "media_rate_card", Currency: "usd", USDPerMillionCredits: p.usdPerM, Digest: p.digest, Models: models,
 	})
 	if err != nil {

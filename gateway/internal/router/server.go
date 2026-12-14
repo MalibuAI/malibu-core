@@ -2593,6 +2593,9 @@ func writeJSON(w http.ResponseWriter, status int, body any) {
 // false just because it took the fallback path.
 var gatewayRetryableByCode = map[string]bool{
 	// Transient availability/timeout — the buyer should retry (SPEC-006 §5.2).
+	// The buyer host's media price copy returns after a cold start or a
+	// coordinator blip, unlike the coordinator's config-state 503.
+	"media_rate_card_unavailable": true,
 	// SPEC-052-R006 key list and budget calls whose store or coordinator is
 	// briefly unavailable.
 	"key_budgets_unavailable": true,
@@ -2808,7 +2811,7 @@ var gatewayPermanentCodes = map[string]bool{
 	"demo_session_check_failed": true, "demo_token_issuance_failed": true,
 	"demo_session_record_failed": true, "api_key_rotation_failed": true,
 	"api_key_revoke_failed": true, "internal_error": true,
-	"coordinator_models_error": true, "coordinator_rate_card_error": true, "media_rate_card_unavailable": true,
+	"coordinator_models_error": true, "coordinator_rate_card_error": true,
 	"coordinator_receipt_error": true, "coordinator_stats_error": true,
 	"tier2_metadata_unavailable": true, "demo_receipt_forbidden": true,
 	"wallet_session_receipt_forbidden": true,

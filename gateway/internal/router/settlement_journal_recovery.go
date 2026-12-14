@@ -501,6 +501,11 @@ func (s *Server) redriveRoutedCloseEffect(ctx context.Context, j SettlementJourn
 		VideoInput:         videoInput,
 		UseBound:           rec.RoutedUseBound,
 		SettleReason:       reason,
+
+		SupplierOfferID:     rec.RoutedSupplierOfferID,
+		SellerAccountID:     rec.RoutedSellerAccountID,
+		SellerPayoutAddress: rec.RoutedSellerPayoutAddress,
+		SellerEarnedCredits: rec.RoutedSellerEarnedCredits,
 	}, true)
 }
 

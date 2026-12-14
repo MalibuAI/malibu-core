@@ -47,7 +47,7 @@
     },
     "inference-loop": {
       "spec_file": "golden/specs/inference-loop.spec.json",
-      "spec_sha256": "d2e06284c749b768e1676c09fd0115c53b06fb7527f3e6f20d2885bb05314a9a",
+      "spec_sha256": "1dbe3741d6f7e89b095d27c20917e3791cc3e0f02a7ad69fc20f74083042d789",
       "broken_config": "golden/specs/inference-loop.broken.json",
       "broken_sha256": "8da9771398d2f8423cf12de46a38f1555dc3f7e76ad99d3410c08a2156d0bf75",
       "modeled_files": [
@@ -62,6 +62,7 @@
         "gateway/internal/router/relay_blind_success.go",
         "gateway/internal/router/router_backend.go",
         "gateway/internal/router/router_backend_adaptive.go",
+        "gateway/internal/router/router_seller.go",
         "gateway/internal/router/router_fallback_sort.go",
         "gateway/internal/router/stake_allowance.go",
         "gateway/internal/router/router_discovery.go",
@@ -101,7 +102,7 @@
     },
     "billing-settlement": {
       "spec_file": "golden/specs/billing-settlement.spec.json",
-      "spec_sha256": "a3c6ca45b918d293e08dad66317082c628256b3c5b2080a51152e9aa58a75684",
+      "spec_sha256": "231af274ab258472907ed0c8b8eac497d0340cd62107dd7024c2f3f814ee5321",
       "broken_config": "golden/specs/billing-settlement.broken.json",
       "broken_sha256": "3cdee64440cdbf409e223ef11fde795d5d99d6367b5ae6186a217205886fe893",
       "modeled_files": [
@@ -141,6 +142,8 @@
         "coordinator/internal/mediabilling/service.go",
         "gateway/internal/router/media_images.go",
         "gateway/internal/router/media_journal.go",
+        "gateway/internal/router/router_seller.go",
+        "gateway/internal/router/settlement_journal_recovery.go",
         "gateway/internal/router/media_videos.go",
         "gateway/internal/router/media_videos_content.go",
         "gateway/internal/storage/sqlite/video_jobs.go",

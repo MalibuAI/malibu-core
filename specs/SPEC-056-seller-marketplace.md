@@ -1,6 +1,6 @@
 # SPEC-056 - Seller API-Key & Quota Marketplace
 
-**Version:** 0.2.2
+**Version:** 0.3.0
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/MalibuAI/malibu-core/issues/212
@@ -9,7 +9,7 @@ Issue: https://github.com/MalibuAI/malibu-core/issues/212
 {
   "spec_id": "SPEC-056",
   "title": "Seller API-Key & Quota Marketplace",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "path": "specs/SPEC-056-seller-marketplace.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -26,7 +26,7 @@ Issue: https://github.com/MalibuAI/malibu-core/issues/212
     "verdict": "DECISION_REQUIRED",
     "owner": "@Augustas11",
     "issue": "https://github.com/Augustas11/macprovider/issues/2804",
-    "rationale": "SPEC-056 v0.2.2: the key vault, provider allowlist, prober, order book, seller routing and the public /v1/seller/* Gateway routes are on main, with the Coordinator seller ledger (SPEC-005 Appendix H), which locks a bound payout wallet. The Gateway startup wiring (seller_marketplace.enabled) is not yet on main; the seller payout worker is on main but off, and nothing is deployed."
+    "rationale": "SPEC-056 v0.3.0: the key vault, provider allowlist, prober, order book, seller routing, the public /v1/seller/* Gateway routes and the Gateway startup wiring (seller_marketplace.enabled, off by default, with the seller_marketplace_off runtime kill switch) are on main, with the Coordinator seller ledger (SPEC-005 Appendix H), which locks a bound payout wallet. The seller payout worker is on main but off; no environment enables the marketplace and nothing is deployed."
   }
 }
 ```
@@ -45,7 +45,7 @@ needed.
 Out of scope: Mac provider onboarding (SPEC-003), hosted connectors, and any
 change to buyer pricing.
 
-### 1.1 Implementation status (v0.2.0)
+### 1.1 Implementation status (v0.3.0)
 
 | Area | Status | Where |
 |---|---|---|
@@ -54,10 +54,10 @@ change to buyer pricing.
 | 1-request live probe, called by discover, create and check-again | on `main` | `gateway/internal/sellermarket/probe.go` |
 | Seller earnings and payout ledger, S2S routes | on `main` | SPEC-005 Appendix H; `coordinator/internal/billing/seller_ledger.go` |
 | Multi-RPC Base USDC transfer verifier | on `main` | `coordinator/internal/payout/base_transfer_verifier.go` |
-| Public `/v1/seller/*` routes, `ml_seller_` keys | on `main`, unreachable until wired | R003; `gateway/internal/router/seller_api*.go` |
-| Order book, dual pricing, passive health, seller routing | on `main`, off until wired | R004; `gateway/internal/sellermarket/orderbook.go`, `gateway/internal/router/router_seller.go` |
-| `ml_seller_` rejection on buyer routes | not implemented | R003 |
-| `seller_marketplace.enabled` wiring | not implemented | R006 |
+| Public `/v1/seller/*` routes, `ml_seller_` keys | on `main`, off until `seller_marketplace.enabled` | R003; `gateway/internal/router/seller_api*.go` |
+| Order book, dual pricing, passive health, seller routing | on `main`, off until `seller_marketplace.enabled` | R004; `gateway/internal/sellermarket/orderbook.go`, `gateway/internal/router/router_seller.go` |
+| `ml_seller_` rejection on buyer routes | on `main` | R003; `gateway/internal/router/auth_helpers.go` |
+| `seller_marketplace.enabled` wiring, `seller_marketplace_off` kill switch | on `main`, off by default; no environment enables it | R006; `gateway/cmd/gateway/seller_market.go`, `gateway/internal/config/seller_marketplace.go` |
 | Seller payout worker (broadcaster) | on `main`, off by default | R006; `coordinator/internal/payout/seller_worker.go` |
 
 ## 2. Dependencies and authority
@@ -279,9 +279,34 @@ closed with `503` when the treasury or verifier is missing. Payout modes are
 
 Before enabling the marketplace in an environment, the operator MUST confirm:
 
-1. **Feature switch (not yet implemented).** The Gateway
-   `seller_marketplace.enabled` switch defaults to off. With it off, no
-   `/v1/seller/*` route is served and no seller offer is routed.
+1. **Feature switch.** The Gateway `seller_marketplace` block defaults to
+   off. With it off, `/v1/seller/*` returns `503 seller_marketplace_unavailable`
+   and no seller offer is routed. Its keys are `enabled`, `db_path`,
+   `proxy_url` (http, https or socks5, may be `env:NAME`; credentials never
+   over http), `local_egress_ip`, `allow_shared_egress` (dev and staging
+   only) and `reload_interval_seconds`. `db_path` MUST be one file shared by
+   every Gateway colour. At startup the Gateway checks that both vault keys
+   are set, that the Coordinator seller ledger answers through
+   `coordinator.buyer_url` with `coordinator.service_token`, and that the
+   order book loads. If any check fails, the Gateway still serves, the
+   marketplace stays off, a CRITICAL line is logged and
+   `gateway_seller_marketplace_enabled` reads 0; it retries only on restart.
+   On the TEE, enabling it is its own PR that also passes both vault keys
+   through as required encrypted env (`scripts/check_tee_compose.py` pins
+   the prod block to `enabled: false` until then).
+1a. **Kill switch.** `kill_switch.seller_marketplace_off`, set at runtime
+   through `POST /admin/kill-switch` and stored with the other switches,
+   stops the seller API and seller routing without a restart; Coordinator payouts are paused separately. It applies at once on
+   the instance that received the call and on other colours at their next
+   restart, so set it on each live colour and check the gauge per colour.
+   `true` in YAML cannot be cleared at runtime across restarts, a capacity
+   pause never clears a stored `true`, and an imported database starts with
+   it set. Seller metrics (`gateway_seller_*` on `/metrics`) need the
+   operator key or loopback.
+1b. **Migrations and rollback.** Seller store migrations are additive and
+   readable by the previous release, because colours overlap. A rollback
+   binary that finds a newer seller database refuses it, so the marketplace
+   stays off on that colour while the Gateway keeps serving.
 2. **Vault keys.** `MALIBU_SELLER_VAULT_KEK` and
    `MALIBU_SELLER_VAULT_FINGERPRINT_KEK` are both set from a secret store from
    first boot (32 bytes each, never committed); the vault will not start
@@ -326,7 +351,8 @@ Mappings live in `specs/CONFORMANCE.json`. Every requirement maps to code on
 ## 5. Open gaps
 
 - R004: where the `buyback` factor is published is undecided.
-- R006: the Gateway `seller_marketplace.enabled` wiring is not implemented.
+- R006: the prod TEE vault-key passthroughs land with the PR that enables
+  the marketplace there.
 - No environment runs the marketplace. Every requirement stays `pending` until
   deployed evidence exists.
 
@@ -341,6 +367,11 @@ None yet.
 - Payout amounts use integer micro-USD credits (`1000000` = `$1.00`).
 
 ## 8. Changelog and history
+
+- 0.3.0 (2026-12-14): Gateway startup wiring behind `seller_marketplace`
+  (off by default, fail-closed startup checks, isolated egress required),
+  the `seller_marketplace_off` runtime kill switch, seller metrics, and the
+  migration and rollback rules.
 
 - 0.2.2 (2026-12-14): A Console seller's first wallet bind needs a fresh
   GitHub sign-in (seller bind ticket); new bindings send a notice; `ml_seller_`

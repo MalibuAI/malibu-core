@@ -17743,9 +17743,16 @@
       "implementation": [
         "coordinator/cmd/coordinator/routed_billing.go:resolveSellerPayoutRuntime",
         "coordinator/internal/billing/seller_ledger.go:OperatorReleaseDroppedSubmittedPayout",
-        "coordinator/internal/payout/base_transfer_verifier.go:VerifyBaseTxInvalidated"
+        "coordinator/internal/payout/base_transfer_verifier.go:VerifyBaseTxInvalidated",
+        "gateway/cmd/gateway/seller_market.go:openSellerMarket",
+        "gateway/internal/config/seller_marketplace.go:validate",
+        "gateway/internal/router/seller_metrics.go:sellerMarketplacePaused"
       ],
       "tests": [
+        "gateway/cmd/gateway/seller_market_test.go:TestOpenSellerMarketFailsClosed",
+        "gateway/internal/config/seller_marketplace_test.go:TestSellerMarketplaceConfigValidate",
+        "gateway/internal/router/seller_wiring_test.go:TestSellerMarketplaceRuntimeKillSwitch",
+        "gateway/internal/router/seller_wiring_test.go:TestCapacityPauseKeepsSellerSwitchSetByAnotherColour",
         "coordinator/cmd/coordinator/routed_billing_test.go:TestValidSellerTreasuryAddress",
         "coordinator/cmd/coordinator/routed_billing_test.go:TestNewSellerTransferVerifierFailClosedSPKIAndHTTPS",
         "coordinator/internal/billing/seller_ledger_test.go:TestSellerLedgerReleaseDropped",
@@ -17757,7 +17764,7 @@
         "verdict": "DECISION_REQUIRED",
         "owner": "@Augustas11",
         "issue": "https://github.com/Augustas11/macprovider/issues/2804",
-        "rationale": "Treasury/verifier fail-closed startup checks, the seller payout worker and the dropped-payout runbook are on main; the Gateway seller_marketplace.enabled wiring is not implemented."
+        "rationale": "Treasury/verifier fail-closed startup checks, the seller payout worker, the dropped-payout runbook and the Gateway seller_marketplace wiring with its runtime kill switch are on main; no environment enables the marketplace, and the prod TEE vault-key passthroughs land with the enabling PR."
       }
     }
   ]

@@ -188,6 +188,22 @@ func main() {
 	oauthClient := &http.Client{Timeout: 30 * time.Second}
 	oauth := auth.NewGitHubProvider(cfg.Auth.OAuth.GitHub, oauthClient)
 	gatewayRouter := newGatewayRouter(cfg, store, readStore, oauth, coordinatorClient, settlementJournal, router.WithCoordinatorTLSConfig(coordinatorTLS))
+	// SPEC-056: the seller marketplace starts only when enabled and its
+	// startup checks pass; a failed check leaves it off (fail closed) and
+	// the rest of the gateway serves.
+	if cfg.SellerMarketplace.Enabled {
+		sm, stopSeller, err := openSellerMarket(ctx, cfg, coordinatorClient)
+		if err != nil {
+			slog.Error("CRITICAL seller marketplace startup check failed; seller API and routing stay off", "error", err)
+		} else {
+			gatewayRouter.SetSellerMarket(sm)
+			defer func() {
+				gatewayRouter.SetSellerMarket(nil) // stop routing writes first
+				stopSeller()
+			}()
+			slog.Info("seller marketplace enabled", "db_path", cfg.SellerMarketplace.DBPath, "egress_proxy", cfg.SellerMarketplace.ProxyURL != "")
+		}
+	}
 	// #763: drain whatever the previous process left unsealed BEFORE
 	// listening, then keep draining on a ticker. Startup alone is not
 	// enough — the H7 failure is a logical double-failure inside a running

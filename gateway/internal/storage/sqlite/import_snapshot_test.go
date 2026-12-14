@@ -153,7 +153,7 @@ func TestLockdownImportedDB(t *testing.T) {
 	}
 	defer store.Close()
 	ks, err := store.GetKillSwitch(ctx)
-	if err != nil || !ks.AllPublicAPI || !ks.DemoOnly || !ks.InstantSignupOff || ks.UpdatedAt.IsZero() {
+	if err != nil || !ks.AllPublicAPI || !ks.DemoOnly || !ks.InstantSignupOff || !ks.SellerMarketplaceOff || ks.UpdatedAt.IsZero() {
 		t.Fatalf("kill switch = %+v err=%v", ks, err)
 	}
 

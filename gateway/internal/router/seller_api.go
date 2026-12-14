@@ -168,7 +168,7 @@ func (s *Server) sellerRoute(methods []string) http.Handler {
 			return
 		}
 		sm := s.sellerMarket.Load()
-		if sm == nil {
+		if sm == nil || s.sellerMarketplacePaused() {
 			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "seller_marketplace_unavailable", "Seller marketplace is not enabled")
 			return
 		}

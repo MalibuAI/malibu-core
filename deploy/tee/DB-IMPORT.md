@@ -279,7 +279,7 @@ the gateway starts. So the lockdown pass writes, through the store's own
 `SetKillSwitch` and `SetCapacityTier`:
 
 - `all_public_api` blocked, `demo_only` on, `instant_signup_off` on,
-  `updated_at` = the import time;
+  `seller_marketplace_off` on, `updated_at` = the import time;
 - capacity tier = min(production tier, 2), with `updated_at` = the import
   time.
 
@@ -302,14 +302,15 @@ de-escalate it or to keep it.
 After that, exactly these authenticated admin actions (operator bearer key)
 can lift any part of the lockdown:
 
-1. `POST /admin/kill-switch`: sets any of the three values. This is the
+1. `POST /admin/kill-switch`: sets any of the four values. This is the
    intended cutover step.
 2. `POST /admin/capacity-signal` that escalates to tier 3 (a firing
    `monthly_cost` at or above the monthly budget, or a firing
    `provider_drop` of 2 or more), followed later by
    `POST /admin/capacity-tier/evaluate` once no signal fires and the tier
    cooldown has passed. That de-escalation from tier 3 clears
-   `all_public_api` only; `demo_only` and `instant_signup_off` stay on.
+   `all_public_api` only; `demo_only`, `instant_signup_off` and
+   `seller_marketplace_off` stay on.
    Capping the tier at 2 removes the case where production's own tier 3
    would let a single evaluate call lift it, but the two-step sequence
    above stays possible. Do not send capacity signals to the staging
@@ -328,7 +329,8 @@ when it cannot use it:
 - Otherwise (a read error, a missing `kill_switch` row, or an `updated_at`
   that does not parse), the gateway checks for the `db_import` record. If
   the database carries it, or the record lookup itself fails, the gateway
-  sets `all_public_api`, `demo_only` and `instant_signup_off` and logs at
+  sets `all_public_api`, `demo_only`, `instant_signup_off` and
+  `seller_marketplace_off` and logs at
   error level.
 - If the database cleanly has no `db_import` record (a normal, non-imported
   database), the gateway keeps the config (and logs a warning on a read

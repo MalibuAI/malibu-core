@@ -180,6 +180,14 @@ x-malibu-templates:
       reconcile_batch_limit: 100
       reconcile_request_timeout_s: 10
 
+    # SPEC-056 seller marketplace: off. Turning it on is its own PR: it
+    # passes MALIBU_SELLER_VAULT_KEK and MALIBU_SELLER_VAULT_FINGERPRINT_KEK
+    # through as required encrypted env on the gateway service and sets
+    # enabled: true. The seller DB sits next to gateway.db on gateway-data.
+    seller_marketplace:
+      enabled: false
+      db_path: /var/lib/malibu-gateway/seller-market.db
+
     # Daily quota-refill email (malibu-core#208). The Resend key and the
     # unsubscribe HMAC secret come from the encrypted env (required on the
     # gateway service below; the gateway refuses to start without them).

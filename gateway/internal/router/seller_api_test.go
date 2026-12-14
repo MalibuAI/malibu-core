@@ -30,6 +30,7 @@ const (
 
 type sellerAPIEnv struct {
 	h        http.Handler
+	srv      *Server
 	console  string // GitHub-linked console key
 	plain    string // account key without a GitHub identity
 	sm       *SellerMarket
@@ -91,7 +92,7 @@ func newSellerAPIEnvGitHub(t *testing.T, enabled bool, githubID string) *sellerA
 	}))
 	t.Cleanup(coord.Close)
 
-	var opts []Option
+	opts := []Option{func(s *Server) { e.srv = s }}
 	if enabled {
 		ctx := context.Background()
 		store, err := sellermarket.OpenStore(ctx, filepath.Join(t.TempDir(), "seller.db"))

@@ -19,7 +19,8 @@ import (
 const (
 	// EnvVaultKEK is the base64- or hex-encoded 32-byte external Key Encryption Key
 	// (or comma-separated kid:key entries with the first entry as primary for rotation).
-	// It is loaded from the environment or an external KMS and NEVER persisted in the DB.
+	// It is read only from the process environment (on TEE, an encrypted
+	// secret the compose file passes through) and NEVER persisted in the DB.
 	EnvVaultKEK = "MALIBU_SELLER_VAULT_KEK"
 
 	// EnvVaultFingerprintKEK is the 32-byte HMAC fingerprint key; required at boot so fingerprints survive KEK rotations.
@@ -32,7 +33,7 @@ const (
 var (
 	ErrVaultKEKMissing         = errors.New("seller vault KEK not configured")
 	ErrVaultKEKInvalid         = errors.New("seller vault KEK must decode to 32 bytes")
-	ErrVaultFingerprintMissing = errors.New("MALIBU_SELLER_VAULT_FINGERPRINT_KEK is required when multiple KEKs are configured")
+	ErrVaultFingerprintMissing = errors.New("MALIBU_SELLER_VAULT_FINGERPRINT_KEK is required")
 	ErrVaultDecrypt            = errors.New("seller vault decryption failed")
 	ErrEmptyAPIKey             = errors.New("api_key is required")
 )

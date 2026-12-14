@@ -187,6 +187,9 @@ type Store struct {
 
 // storeMigrations are append-only, counted by PRAGMA user_version. Enums are
 // validated in Go (no CHECK lists) so new values never need a table rebuild.
+// Blue/green colours overlap and a rollback binary refuses a newer
+// user_version, so migrations MUST stay additive and readable by the
+// previous release.
 var storeMigrations = []string{
 	`
 CREATE TABLE seller_offers (

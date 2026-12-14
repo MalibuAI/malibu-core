@@ -458,7 +458,7 @@ func importInto(ctx context.Context, opts *Options, dir, dbPath string, cfg vali
 	if err := syncFile(tmpPath); err != nil {
 		return err
 	}
-	opts.logf("locked: all_public_api, demo_only, instant_signup_off; capacity tier %d (production %d)", record.CapacityTier, record.OriginalCapacityTier)
+	opts.logf("locked: all_public_api, demo_only, instant_signup_off, seller_marketplace_off; capacity tier %d (production %d)", record.CapacityTier, record.OriginalCapacityTier)
 
 	markerWritten = true
 	if err := writeMarker(markerPath, Marker(record)); err != nil {

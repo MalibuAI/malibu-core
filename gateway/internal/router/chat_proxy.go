@@ -1283,6 +1283,7 @@ func (s *Server) dispatchSingleModelChat(
 								"account_id", subject.AccountID, "request_id", requestID(r), "error", refundErr)
 						}
 						releaseModelSlot()
+						_ = s.store.ReleaseConcurrency(context.Background(), subject.AccountID, requestID(r), s.now())
 						clearSpilloverHeaders(w.Header())
 					}) {
 						return

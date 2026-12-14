@@ -538,6 +538,11 @@ func (s *Server) isFreeAccountBoundedForModel(accountID, model string) bool {
 	if s.isModelSharedExempt(model, accountID) {
 		return false
 	}
+	// An Unlimited subscriber's fee leaves a $0 balance; on the covered model
+	// it is a paying customer, not a free account.
+	if s.unlimitedEntitledFor(accountID, model) {
+		return false
+	}
 	return s.isFreeAccountBounded(accountID)
 }
 
@@ -638,7 +643,7 @@ func (s *Server) concurrencyLimitForModel(accountID, model string) int {
 		return s.cfg.Quotas.WholesaleAccountConcurrency
 	}
 	limit := s.cfg.Quotas.AccountConcurrency
-	if s.isInstantSignupBounded(accountID) {
+	if s.isInstantSignupBounded(accountID) && !s.unlimitedEntitledFor(accountID, model) {
 		limit = min(limit, s.cfg.Quotas.InstantSignupConcurrency)
 	}
 	if s.cfg.Quotas.FreeAccountConcurrency > 0 && s.isFreeAccountBoundedForModel(accountID, model) {

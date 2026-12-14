@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"net/mail"
 	"net/url"
 	"sort"
 	"strings"
@@ -43,7 +45,7 @@ func (p GitHubProvider) AuthURL(redirectURI, state string) string {
 	values.Set("client_id", p.cfg.ClientID)
 	values.Set("redirect_uri", redirectURI)
 	values.Set("state", state)
-	values.Set("scope", "read:user")
+	values.Set("scope", "read:user user:email")
 	return p.cfg.AuthorizeURL + "?" + values.Encode()
 }
 
@@ -102,8 +104,93 @@ func (p GitHubProvider) Exchange(ctx context.Context, code, redirectURI string) 
 	if user.ID == 0 {
 		return OAuthIdentity{}, errors.New("github user id missing")
 	}
-	return OAuthIdentity{ProviderUserID: fmt.Sprintf("%d", user.ID), Email: user.Email, Scopes: scopes}, nil
+	email := user.Email
+	if !DeliverableEmail(email) {
+		// The public profile email is empty or a noreply alias: ask
+		// /user/emails. Any failure there leaves the email empty and the
+		// sign-in goes on.
+		email = p.verifiedEmail(ctx, tokenResp.AccessToken)
+	}
+	return OAuthIdentity{ProviderUserID: fmt.Sprintf("%d", user.ID), Email: email, Scopes: scopes}, nil
 }
+
+// githubNoreplySuffix ends GitHub's private commit-email aliases, which never
+// reach a person.
+const githubNoreplySuffix = "@users.noreply.github.com"
+
+// maxEmailLength bounds a stored address (RFC 5321 path limit).
+const maxEmailLength = 254
+
+// DeliverableEmail reports an address worth storing for mail: non-empty,
+// one plain addr-spec without spaces or control characters, within the RFC
+// 5321 length, and not a GitHub noreply alias.
+func DeliverableEmail(email string) bool {
+	if email == "" || len(email) > maxEmailLength || email != strings.TrimSpace(email) {
+		return false
+	}
+	if strings.HasSuffix(strings.ToLower(email), githubNoreplySuffix) {
+		return false
+	}
+	for _, r := range email {
+		if r <= ' ' || r == 0x7f || r == '<' || r == '>' || r == ',' || r == '"' {
+			return false
+		}
+	}
+	at := strings.LastIndexByte(email, '@')
+	if at <= 0 || at == len(email)-1 || strings.Count(email, "@") != 1 {
+		return false
+	}
+	addr, err := mail.ParseAddress(email)
+	return err == nil && addr.Address == email
+}
+
+// verifiedEmail reads GitHub's /user/emails and returns the primary verified
+// deliverable address, else any verified deliverable address, else "". It
+// never returns an error: email capture must not fail a sign-in.
+func (p GitHubProvider) verifiedEmail(ctx context.Context, accessToken string) string {
+	if strings.TrimSpace(p.cfg.EmailsURL) == "" || accessToken == "" {
+		return ""
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.cfg.EmailsURL, nil)
+	if err != nil {
+		return ""
+	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Authorization", "Bearer "+accessToken)
+	resp, err := p.client.Do(req)
+	if err != nil {
+		return ""
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+		return ""
+	}
+	var emails []struct {
+		Email    string `json:"email"`
+		Primary  bool   `json:"primary"`
+		Verified bool   `json:"verified"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, githubEmailsBodyLimit)).Decode(&emails); err != nil {
+		return ""
+	}
+	fallback := ""
+	for _, e := range emails {
+		if !e.Verified || !DeliverableEmail(e.Email) {
+			continue
+		}
+		if e.Primary {
+			return e.Email
+		}
+		if fallback == "" {
+			fallback = e.Email
+		}
+	}
+	return fallback
+}
+
+// githubEmailsBodyLimit bounds the /user/emails response read.
+const githubEmailsBodyLimit = 64 << 10
 
 func ScopesAllowed(scopes []string) bool {
 	if len(scopes) == 0 {

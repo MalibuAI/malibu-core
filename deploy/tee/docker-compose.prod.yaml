@@ -78,6 +78,7 @@ x-malibu-templates:
           authorize_url: https://github.com/login/oauth/authorize
           token_url: https://github.com/login/oauth/access_token
           user_url: https://api.github.com/user
+          emails_url: https://api.github.com/user/emails
       demo:
         signing_secret: env:MACPROVIDER_DEMO_SIGNING_SECRET
       wholesale_account_ids:
@@ -178,6 +179,25 @@ x-malibu-templates:
       reconcile_interval_s: 30
       reconcile_batch_limit: 100
       reconcile_request_timeout_s: 10
+
+    # Daily quota-refill email (malibu-core#208). Off. To turn it on, in one
+    # reviewed change: set api_key: env:RESEND_API_KEY and
+    # unsubscribe_hmac_secret: env:MALIBU_EMAIL_UNSUBSCRIBE_SECRET here, add
+    # both as required variables to the gateway service environment, and set
+    # enabled: true (the gateway refuses to start if either is then unset).
+    notifications:
+      enabled: false
+      provider: resend
+      api_url: https://api.resend.com/emails
+      from: "Malibu <hello@mail.malibu.tech>"
+      reply_to: hello@malibu.tech
+      public_api_base_url: https://api.malibu.tech
+      send_hour_utc: 0
+      send_minute_utc: 5
+      min_tokens_used_yesterday: 500000
+      max_consecutive_unengaged: 3
+      rate_limit_per_sec: 5
+      dry_run: false
 
     retry_503:
       enabled: true

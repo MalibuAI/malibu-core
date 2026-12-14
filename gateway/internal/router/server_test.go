@@ -7879,6 +7879,7 @@ var gatewayEmittedErrorCodes = []string{
 	"account_lookup_failed", "account_request_rate_exceeded", "admin_state_write_failed",
 	"api_key_issuance_failed", "api_key_lookup_failed", "api_key_not_found",
 	"api_key_revoke_failed", "api_key_revoked", "api_key_rotation_failed",
+	"notification_settings_unavailable", "invalid_notification_settings",
 	"balance_alerts_unavailable", "alert_test_rate_limited", "invalid_webhook_url", "invalid_threshold", "webhook_not_configured",
 	"stripe_unavailable", "stripe_upstream_error", "invalid_amount", "invalid_auto_recharge", "invalid_livemode", "customer_mismatch", "no_payment_method", "stripe_account_frozen",
 	"api_keys_unavailable", "invalid_budget", "invalid_allowed_models", "invalid_budget_interval", "invalid_spend_alert",

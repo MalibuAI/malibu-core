@@ -247,6 +247,9 @@ func main() {
 	// SPEC-006-R033: advance open video jobs (this gateway's and, once their
 	// lease lapses, a stopped peer's) until shutdown.
 	go gatewayRouter.RunVideoPoller(ctx)
+	// Daily quota-refill email (malibu-core#208); returns at once unless
+	// notifications.enabled is true.
+	go gatewayRouter.RunQuotaRefillNotifier(ctx)
 	// SPEC-022 R-8.7: the stale-hold age-out starts only after startup
 	// journal recovery and the dead-peer sweep, so a journaled settlement
 	// lands before its hold can be aged out.

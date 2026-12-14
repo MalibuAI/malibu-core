@@ -1,7 +1,9 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.122 (2026-12-13, Related: MalibuAI/malibu-core#171)
+**Version:** 0.9.123 (2026-12-14, Quota-refill email for GitHub accounts)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.33, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.123 (2026-12-14, Related: MalibuAI/malibu-core#208):** GitHub OAuth requests `read:user user:email` (was `read:user`). When `/user` returns no public email or a `@users.noreply.github.com` alias, the gateway reads `auth.oauth.github.emails_url` (default `https://api.github.com/user/emails`) with the same callback-local token and stores the first primary verified non-noreply address, else any verified non-noreply address, else none; a failure of that call never fails the sign-in, and the token is still not persisted. A returning GitHub sign-in fills an empty stored email and never overwrites one. New optional daily quota-refill email (`notifications.*`, off by default; Resend over HTTPS): at `send_hour_utc:send_minute_utc` (default 00:05 UTC, no later than 6 hours after), one email per account per UTC day (send lock `UNIQUE(account_id, template, day_utc)` in `email_notification_log`), only to active `quota_class: "default"` accounts with a GitHub identity and a verified non-noreply email, at least `min_tokens_used_yesterday` (default 500000) free-quota tokens on the previous UTC day (aggregate `usage_events` totals only, no request content), no paid funding (no prepaid, instant-funded or allowance marker, no allowance-funded request in 30 days, and a coordinator balance read showing nothing ever paid; a failed read skips the account), quota-refill mail not turned off, and fewer than `max_consecutive_unengaged` (default 3) sends in a row without API use since the previous send. Never instant-email, wallet or keyless prepaid accounts. Not sent while the all-public kill switch or buyer hold is on. Every email carries RFC 8058 `List-Unsubscribe` and `List-Unsubscribe-Post: List-Unsubscribe=One-Click`. New public `GET` and `POST /v1/notifications/unsubscribe?token=...` (served whenever `notifications.unsubscribe_hmac_secret` is set): a stateless HMAC-SHA256 token valid 90 days turns the mail off idempotently; `GET` answers a small HTML page, `POST` plain text; a bad, tampered or expired token answers one generic `400`. New authenticated `GET` and `PATCH /v1/account/notifications` (`{"quota_refill_enabled": bool}`, plus read-only `email_on_file`; the address itself is never returned). New codes: `notification_settings_unavailable` (retryable, `503`), `invalid_notification_settings` (permanent, `400`).
 
 **Change log v0.9.122 (2026-12-13, Related: MalibuAI/malibu-core#171):** Add funded buyer shared-slot priority (`isFundedForSharedModelSlot`, skipping `slots.places` for spendable prepaid/wholesale accounts while keeping `slots.enter` per-account concurrency bounds and bypassing `slots.places` for unfunded prepaid-only accounts only on `confirmedZero`, failing safe into `slots.places` on coordinator errors or probe saturation), passive allowance/prepaid overflow (`reserveAllowanceOnly` plus coordinator `HasSpendablePrepaidBalance` emitting `Allowance-Active: 1`), and pre-stream `models: [...]` free-quota exhaustion fallback restricted strictly to explicit `ErrQuotaExceeded`.
 
@@ -3617,9 +3619,7 @@ The account identity key MUST be stable across username changes.
 
 The account record SHOULD store a provider-specific immutable ID, not only username.
 
-The gateway MUST request only the `read:user` GitHub OAuth scope.
-
-The `user:email` scope MAY be requested if email magic link is deferred and verified email is needed from GitHub.
+The gateway MUST request only the `read:user` and `user:email` GitHub OAuth scopes (v0.9.123; `user:email` lets the gateway read a verified address for the optional quota-refill email). A failure to read `/user/emails` MUST NOT fail the sign-in.
 
 Scopes for repository, organization, gist, or write access MUST NOT be requested.
 

@@ -147,9 +147,13 @@ func (s *Server) handleGitHubCallback(w http.ResponseWriter, r *http.Request) {
 	} else if err != nil {
 		s.redirectOAuthReturn(w, r, returnTo, "account_lookup_failed")
 		return
-	} else if action == "mint" {
-		issueKey = true
-		keyAction = "mint"
+	} else {
+		// Returning GitHub user: fill a missing verified email (#208).
+		s.backfillIdentityEmail(r.Context(), identity)
+		if action == "mint" {
+			issueKey = true
+			keyAction = "mint"
+		}
 	}
 	if !issueKey {
 		s.redirectOAuthReturn(w, r, returnTo, "no_key")

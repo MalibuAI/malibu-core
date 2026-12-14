@@ -1,0 +1,44 @@
+package storage
+
+import "time"
+
+// Email notification templates and log statuses (malibu-core#208).
+const (
+	EmailTemplateQuotaRefill = "quota_refill"
+
+	EmailStatusSent    = "sent"
+	EmailStatusFailed  = "failed"
+	EmailStatusSkipped = "skipped"
+)
+
+// QuotaRefillQuery selects accounts for the daily quota-refill email.
+type QuotaRefillQuery struct {
+	// DayUTC is the send day (YYYY-MM-DD); YesterdayUTC is the usage day.
+	DayUTC       string
+	YesterdayUTC string
+	// PaidLookbackUTC is the first day (YYYY-MM-DD) on which an
+	// allowance-funded (paid) reservation excludes the account.
+	PaidLookbackUTC         string
+	MinTokensUsedYesterday  int64
+	MaxConsecutiveUnengaged int
+	Limit                   int
+}
+
+// QuotaRefillCandidate is one account that passed every stored eligibility
+// rule. Email is a verified GitHub address; it is never logged.
+type QuotaRefillCandidate struct {
+	AccountID            string
+	Email                string
+	TokensUsedYesterday  int64
+	ConsecutiveUnengaged int
+}
+
+// EmailNotificationPrefs is an account's mail settings. An account without a
+// stored row gets the defaults: quota-refill mail enabled.
+type EmailNotificationPrefs struct {
+	AccountID            string
+	QuotaRefillEnabled   bool
+	UnsubscribedAt       time.Time
+	ConsecutiveUnengaged int
+	UpdatedAt            time.Time
+}

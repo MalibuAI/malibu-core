@@ -198,6 +198,12 @@ type Record struct {
 	RoutedVideoFrames          int64 `json:"routed_video_frames,omitempty"`
 	RoutedVideoVisualTokens    int64 `json:"routed_video_visual_tokens,omitempty"`
 	RoutedVideoVisualIncluded  *bool `json:"routed_video_visual_included,omitempty"`
+	// Seller marketplace attribution for EffectRoutedClose redrive; empty
+	// when no seller offer served the request.
+	RoutedSupplierOfferID     string `json:"routed_supplier_offer_id,omitempty"`
+	RoutedSellerAccountID     string `json:"routed_seller_account_id,omitempty"`
+	RoutedSellerPayoutAddress string `json:"routed_seller_payout_address,omitempty"`
+	RoutedSellerEarnedCredits int64  `json:"routed_seller_earned_credits,omitempty"`
 
 	// Media job metadata (SPEC-005 §2.1e, SPEC-006-R032). A media_admit
 	// record carries the admit request; a media_close record carries the

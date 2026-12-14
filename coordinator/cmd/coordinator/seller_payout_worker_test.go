@@ -121,6 +121,25 @@ func TestStartSellerPayoutWorkerRefusesSelfSubmitNonceCollision(t *testing.T) {
 	if !strings.Contains(logs.String(), `"payout_seller_nonce_mismatch"`) || !strings.Contains(logs.String(), `"PAGE"`) {
 		t.Fatalf("collision must page: %s", logs.String())
 	}
+	// The startup check never compares with the chain and never stops the
+	// daemon: a floor above every nonce (even above the chain's, the "floor
+	// too high" state) only raises next, so the worker starts while paused.
+	ctx := context.Background()
+	if _, err := store.SetSellerWorkerPaused(ctx, addr, true, "ops", "sweep", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RaiseSellerTreasuryNonceFloor(ctx, addr, 1_000, "ops", "sweep", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	rt = resolveSellerPayoutRuntime(c, zerolog.Nop(), func(config.PayoutConfig) (payout.Signer, error) { return signer, nil })
+	run, cancel := context.WithCancel(ctx)
+	var logs2 bytes.Buffer
+	done := startSellerPayoutWorker(run, c, store, &rt, zerolog.New(&logs2))
+	cancel() // paused, no sponsored rows: the first tick makes no RPC call
+	if done == nil || rt.verifier == nil {
+		t.Fatalf("a raised floor must clear the self_submit collision and start the worker: %s", logs2.String())
+	}
+	<-done
 }
 
 func TestLoadSellerTreasurySigner(t *testing.T) {
@@ -227,5 +246,38 @@ func TestSellerLedgerForRoutesWorkerOwnsSubmissions(t *testing.T) {
 	}
 	if _, err := l.RequestSellerPayout(ctx, billing.SellerPayoutRequest{Mode: "self_submit"}); !errors.Is(err, billing.ErrSellerLedgerInvalid) {
 		t.Fatal(err)
+	}
+}
+
+func TestResolvePayoutKEKFormats(t *testing.T) {
+	kek := bytes.Repeat([]byte{0x5a}, 32)
+	dir := t.TempDir()
+	cred := filepath.Join(dir, "payout-wallet-kek")
+	for name, tc := range map[string]struct {
+		file, env string
+		ok        bool
+	}{
+		"raw_credential":        {file: string(kek), ok: true},
+		"hex_credential":        {file: hex.EncodeToString(kek) + "\n", ok: true},
+		"bad_credential_no_env": {file: "short", env: hex.EncodeToString(kek)},
+		"no_credential_env_hex": {env: hex.EncodeToString(kek), ok: true},
+		"env_wrong_length":      {env: "abcd"},
+		"env_not_hex":           {env: "zz"},
+		"nothing":               {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_ = os.Remove(cred)
+			if tc.file != "" {
+				if err := os.WriteFile(cred, []byte(tc.file), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			t.Setenv("CREDENTIALS_DIRECTORY", dir)
+			t.Setenv("MACPROVIDER_PAYOUT_WALLET_KEK", tc.env)
+			got, err := resolvePayoutKEK()
+			if tc.ok != (err == nil) || (tc.ok && !bytes.Equal(got, kek)) {
+				t.Fatalf("resolvePayoutKEK = %x, %v (want ok=%v)", got, err, tc.ok)
+			}
+		})
 	}
 }

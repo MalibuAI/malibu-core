@@ -478,7 +478,7 @@ func TestSellerTreasuryWorkerQueries(t *testing.T) {
 	we(t, err, ErrSellerLedgerInvalid)
 }
 
-func TestSellerWorkerLease(t *testing.T) {
+func TestSellerWorkerLeaseAndControls(t *testing.T) {
 	st, ctx := openSL(t, false), context.Background()
 	t0 := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
 	blue := SellerWorkerLease{Treasury: strings.ToUpper(testTr), Token: "blue", Host: "h", PID: 1}
@@ -525,8 +525,41 @@ func TestSellerWorkerLease(t *testing.T) {
 	_, err = st.AcquireSellerWorkerLease(ctx, SellerWorkerLease{Treasury: testTr}, time.Minute, t0)
 	we(t, err, ErrSellerLedgerInvalid)
 
-	if _, err := st.db.ExecContext(ctx, `INSERT INTO seller_worker_leases (treasury,holder_token,holder_host,holder_pid,heartbeat_at_utc,acquired_at_utc) VALUES (?,'x','h',1,'t','t')`, "0xAb5801a7D398351b8bE11C439e05C5B3259aeC9B"); err == nil {
-		t.Fatal("mixed-case treasury lease row must be refused")
+	c, err := st.GetSellerWorkerControl(ctx, testTr)
+	if err != nil || c.Paused || c.NonceFloor != -1 {
+		t.Fatal(c, err)
+	}
+	_, err = st.SetSellerWorkerPaused(ctx, testTr, true, "", "x", t0)
+	we(t, err, ErrSellerLedgerInvalid)
+	if c, err = st.SetSellerWorkerPaused(ctx, strings.ToUpper(testTr), true, "ops", "incident", t0); err != nil || !c.Paused || c.Reason != "incident" {
+		t.Fatal(c, err)
+	}
+	if c, err = st.RaiseSellerTreasuryNonceFloor(ctx, testTr, 12, "ops", "sweep", t0); err != nil || c.NonceFloor != 12 || !c.Paused {
+		t.Fatal(c, err)
+	}
+	_, err = st.RaiseSellerTreasuryNonceFloor(ctx, testTr, 12, "ops", "again", t0)
+	we(t, err, ErrSellerPayoutStateInvalid)
+	acq(blue, t0.Add(300*time.Second))
+	_, err = st.MarkSellerPayoutSubmittedLeased(ctx, "q1", tX("a"), 0, t0, "blue")
+	we(t, err, ErrSellerWorkerPaused) // the kill switch is re-read inside the submit write
+	if c, err = st.SetSellerWorkerPaused(ctx, testTr, false, "ops", "resolved", t0); err != nil || c.Paused || c.NonceFloor != 12 {
+		t.Fatal(c, err)
+	}
+	_, err = st.RaiseSellerTreasuryNonceFloor(ctx, testTr, 20, "ops", "running", t0)
+	we(t, err, ErrSellerPayoutStateInvalid) // the paused check is part of the floor write
+	const freshTr = "0x00000000000000000000000000000000000000f1"
+	_, err = st.RaiseSellerTreasuryNonceFloor(ctx, freshTr, 5, "ops", "wrong db", t0)
+	we(t, err, ErrSellerPayoutStateInvalid)
+	if used, err := st.SellerTreasuryWorkerHistory(ctx, freshTr); err != nil || used {
+		t.Fatal("a refused raise must roll back its control row, else it unlocks the CLI's wrong-database guard:", used, err)
+	}
+	if c, err = st.GetSellerWorkerControl(ctx, testTr); err != nil || c.NonceFloor != 12 || c.Reason != "resolved" {
+		t.Fatal("a refused raise must change nothing:", c, err)
+	}
+	for _, tbl := range []string{"seller_worker_controls (treasury,paused,updated_at_utc) VALUES (?,1,'t')", "seller_worker_leases (treasury,holder_token,holder_host,holder_pid,heartbeat_at_utc,acquired_at_utc) VALUES (?,'x','h',1,'t','t')"} {
+		if _, err := st.db.ExecContext(ctx, `INSERT INTO `+tbl, "0xAb5801a7D398351b8bE11C439e05C5B3259aeC9B"); err == nil {
+			t.Fatalf("mixed-case treasury must be refused, else a hand-written pause never matches: %s", tbl)
+		}
 	}
 	_, err = st.MarkSellerPayoutSubmittedLeased(ctx, "q1", tX("a"), 0, t0, "blue")
 	we(t, err, ErrSellerLedgerInvariant) // past the fence: unfunded fixture row is refused by the balance check

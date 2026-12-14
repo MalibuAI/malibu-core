@@ -248,7 +248,7 @@ Before enabling the marketplace in an environment, the operator MUST confirm:
 6. **Payout broadcaster.** The in-process seller treasury worker signs queued
    `sponsored` payouts. Of several Coordinator processes sharing a database,
    only the holder of the treasury's database lease persists or broadcasts a
-   nonce.
+   nonce, and an operator can pause it at runtime without a restart.
 
 **Runbook (store-only actions, SPEC-005 Appendix H):**
 

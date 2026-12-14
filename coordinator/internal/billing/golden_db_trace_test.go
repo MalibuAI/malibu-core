@@ -1094,12 +1094,19 @@ func snapshotSellerLedgerDB(t *testing.T, st *Store, sAcct string, now time.Time
 		sd = st.withImmediateTx(ctx, func(c *sql.Conn) error { return ensureSellerPayoutWalletSafeTx(ctx, c, sAcct, w) }) == ErrSellerPayoutSelfDealing
 	}
 	nf(t, st.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM seller_worker_leases WHERE treasury=? AND holder_token='g')`, testTr).Scan(&lh))
+	ctl, err := st.GetSellerWorkerControl(ctx, testTr)
+	nf(t, err)
 	return map[string]any{"wallet_bound": b == 1, "earned_units": e, "matured_units": m, "in_flight_units": i, "paid_units": p, "payout_status": ps, "min_block_bound": mb == 1, "self_dealing": sd, "tx_broadcast": bc,
-		"lease_held": lh == 1, "submit_fenced": fenced}
+		"lease_held": lh == 1, "worker_paused": ctl.Paused, "submit_fenced": fenced}
 }
 
 func TestGoldenDBTrace_SellerLedger(t *testing.T) {
-	_, st := newRequestAndBillingStores(t)
+	rl, st := newRequestAndBillingStores(t)
+	// The operator CLI's store: no migrate, same one-connection pool.
+	op, err := OpenSellerOperatorStore(context.Background(), rl.DB())
+	if err != nil {
+		t.Fatal(err)
+	}
 	ctx, now, tr, b, s := context.Background(), allowanceTestNow, tA("9"), "b_sl_g", "s_sl_g"
 	tm := func(m int) time.Time { return now.Add(time.Duration(m) * time.Minute) }
 	fundBC(t, st, tA("b")[:41]+"9", "0xn-g", b, "0xhg", now)
@@ -1116,8 +1123,8 @@ func TestGoldenDBTrace_SellerLedger(t *testing.T) {
 			bc = false
 		case "BroadcastSellerPayoutTx":
 			bc = true
-		case "SubmitSellerPayout": // fenced iff the DB showed this worker holding the lease when it persisted
-			fenced = cur["lease_held"] == true
+		case "SubmitSellerPayout": // fenced iff the DB showed lease held and unpaused when it persisted
+			fenced = cur["lease_held"] == true && cur["worker_paused"] == false
 		}
 		after := snapshotSellerLedgerDB(t, st, s, now, bc, fenced)
 		trace = append(trace, goldenBillingTraceStep{Action: act, Before: cur, After: after})
@@ -1127,7 +1134,7 @@ func TestGoldenDBTrace_SellerLedger(t *testing.T) {
 		settleSH(t, st, b, r[0], r[1], s, tA("2"), 9_500_000, now)
 		step("AccrueSellerEarning", nil)
 	}
-	_, err := st.BindSellerPayoutWallet(ctx, s, testBW, now)
+	_, err = st.BindSellerPayoutWallet(ctx, s, testBW, now)
 	step("BindSellerWallet", err)
 	qPay := func(ts time.Time, blk uint64) SellerPayout {
 		p := mp0(t, st, s, 6_000_000, blk, "", nil, ts)
@@ -1140,6 +1147,10 @@ func TestGoldenDBTrace_SellerLedger(t *testing.T) {
 	}
 	_, err = st.AcquireSellerWorkerLease(ctx, SellerWorkerLease{Treasury: tr, Token: "g", Host: "h", PID: 1}, time.Hour, now)
 	step("AcquireSellerWorkerLease", err)
+	_, err = st.SetSellerWorkerPaused(ctx, tr, true, "ops", "drill", now)
+	step("PauseSellerWorker", err)
+	_, err = st.SetSellerWorkerPaused(ctx, tr, false, "ops", "drill", now)
+	step("ResumeSellerWorker", err)
 	refused := func(p SellerPayout, tok string, want error) { // a refused submit changes no modeled state
 		_, err := st.MarkSellerPayoutSubmittedLeased(ctx, p.PayoutID, tX("f"), 9, now, tok)
 		we(t, err, want)
@@ -1149,12 +1160,17 @@ func TestGoldenDBTrace_SellerLedger(t *testing.T) {
 	}
 	q1 := qPay(now, 100)
 	refused(q1, "other-colour", ErrSellerWorkerLeaseLost)
+	_, err = st.SetSellerWorkerPaused(ctx, tr, true, "ops", "drill", now)
+	step("PauseSellerWorker", err)
+	refused(q1, "g", ErrSellerWorkerPaused)
+	_, err = st.SetSellerWorkerPaused(ctx, tr, false, "ops", "drill", now)
+	step("ResumeSellerWorker", err)
 	_, err = st.FailSellerPayoutAndRelease(ctx, q1.PayoutID, "pre", tm(1))
 	step("FailQueuedPayout", err)
 	q2 := qPay(tm(2), 101)
 	sub(q2, tX("b"), 1, tm(3))
 	step("BroadcastSellerPayoutTx", nil)
-	_, err = st.OperatorReleaseDroppedSubmittedPayout(ctx, q2.PayoutID, tr, "", "rev", tm(4), &stubSTV{invalidated: true})
+	_, err = op.OperatorReleaseDroppedSubmittedPayout(ctx, q2.PayoutID, tr, "", "rev", tm(4), &stubSTV{invalidated: true})
 	step("ReleaseDroppedSubmittedPayout", err)
 	q3, h3 := qPay(tm(5), 102), tX("a")
 	sub(q3, h3, 2, tm(6))
@@ -1164,7 +1180,7 @@ func TestGoldenDBTrace_SellerLedger(t *testing.T) {
 	q4, h4 := qPay(tm(8), 103), tX("c")
 	sub(q4, h4, 3, tm(9))
 	step("DetectSelfDealing", st.SyncAccountWallet(ctx, b, "evm", testBW, tm(9)))
-	_, err = st.OperatorReconcileSettledSelfDealingPaid(ctx, q4.PayoutID, tr, h4, "ops-42", tm(10), &stubSTV{verified: true})
+	_, err = op.OperatorReconcileSettledSelfDealingPaid(ctx, q4.PayoutID, tr, h4, "ops-42", tm(10), &stubSTV{verified: true})
 	step("OperatorReconcileSettledSelfDealingPaid", err)
 	verifyBillingGoldenTrace(t, "seller-ledger.spec.json", trace)
 }

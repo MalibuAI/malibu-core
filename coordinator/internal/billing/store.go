@@ -151,12 +151,19 @@ func NewStore(db *sql.DB) (*Store, error) {
 	if db == nil {
 		return nil, fmt.Errorf("db is required")
 	}
-	s := &Store{db: db, now: time.Now}
-	s.forceCreditHoldSeconds.Store(defaultForceCreditSettlementHoldSeconds)
+	s := newUnmigratedStore(db)
 	if err := s.migrate(context.Background()); err != nil {
 		return nil, err
 	}
 	return s, nil
+}
+
+// newUnmigratedStore is the whole runtime construction of a Store; NewStore
+// adds migrate and OpenSellerOperatorStore adds a schema check instead.
+func newUnmigratedStore(db *sql.DB) *Store {
+	s := &Store{db: db, now: time.Now}
+	s.forceCreditHoldSeconds.Store(defaultForceCreditSettlementHoldSeconds)
+	return s
 }
 
 // SetPayoutsEnabled records whether the payout runner is enabled.

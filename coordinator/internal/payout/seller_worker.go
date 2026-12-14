@@ -37,7 +37,7 @@ import (
 // treasury (seller_worker_leases), and the submit write re-checks that lease
 // inside its transaction, so of two coordinator colours with the worker
 // enabled only the lease holder can persist, and therefore broadcast, a
-// nonce.
+// nonce. Operators halt the worker at runtime via seller_worker_controls.
 
 const (
 	defaultSellerWorkerPollInterval   = 30 * time.Second
@@ -62,6 +62,7 @@ type SellerPayoutLedger interface {
 	MarkSellerPayoutSubmittedLeased(ctx context.Context, payoutID, txHash string, nonce int64, now time.Time, leaseToken string) (billing.SellerPayout, error)
 	AcquireSellerWorkerLease(ctx context.Context, l billing.SellerWorkerLease, staleAfter time.Duration, now time.Time) (billing.SellerWorkerLeaseResult, error)
 	ReleaseSellerWorkerLease(ctx context.Context, treasury, token string) error
+	GetSellerWorkerControl(ctx context.Context, treasury string) (billing.SellerWorkerControl, error)
 	FailSellerPayoutAndRelease(ctx context.Context, payoutID, reason string, now time.Time) (billing.SellerPayout, error)
 	MarkSellerPayoutPaid(ctx context.Context, payoutID, expectedFrom, txHash string, now time.Time, verifier billing.BaseTransferVerifier) (billing.SellerPayout, error)
 }
@@ -226,8 +227,10 @@ func (w *SellerWorker) Release(ctx context.Context) {
 	w.held = false
 }
 
-// RunOnce renews the cross-process lease, confirms submitted payouts, then
-// signs at most one queued payout once every earlier submission has been mined.
+// RunOnce renews the cross-process lease, confirms submitted payouts (and
+// raises their alerts) even while paused, then, unless the operator kill
+// switch is on, signs at most one queued payout once every earlier
+// submission has been mined.
 func (w *SellerWorker) RunOnce(ctx context.Context) error {
 	mu := sellerTreasuryLock(w.treasury)
 	mu.Lock()
@@ -282,16 +285,27 @@ func (w *SellerWorker) RunOnce(ctx context.Context) error {
 	if hold {
 		return nil
 	}
+	// Read the kill switch and floor after the confirm pass so a pause or a
+	// floor raised during it applies to this send; the submit write re-checks
+	// the pause inside its transaction regardless.
+	ctl, err := w.cfg.Ledger.GetSellerWorkerControl(ctx, w.treasury)
+	if err != nil {
+		return err
+	}
+	if ctl.Paused {
+		w.cfg.Logger.Warn().Str("reason", ctl.Reason).Str("actor", ctl.Actor).Str("since", ctl.UpdatedAtUTC).Msg("seller payout worker paused by operator; not signing")
+		return nil
+	}
 	q, err := w.cfg.Ledger.ListSponsoredSellerPayoutsForTreasuryAfter(ctx, billing.SellerPayoutStatusQueued, w.treasury, billing.SellerPayoutCursor{}, 1)
 	if err != nil || len(q) == 0 {
 		return err
 	}
 	// Re-assert the lease right before signing so a long confirm pass cannot
-	// outlive it; the submit write re-checks the lease regardless.
+	// outlive it; the submit write re-checks the lease and the pause regardless.
 	if ok, err := w.renewLease(ctx); err != nil || !ok {
 		return err
 	}
-	return w.send(ctx, q[0])
+	return w.send(ctx, q[0], ctl.NonceFloor)
 }
 
 // renewLease takes or renews the treasury lease; false means another process
@@ -487,14 +501,14 @@ func (w *SellerWorker) sign(ctx context.Context, tx EIP1559Tx) ([]byte, string, 
 
 var errSellerSignedMismatch = errors.New("seller worker: signed envelope does not match the built transfer")
 
-func (w *SellerWorker) send(ctx context.Context, p billing.SellerPayout) error {
+func (w *SellerWorker) send(ctx context.Context, p billing.SellerPayout, nonceFloor int64) error {
 	if p.Status != billing.SellerPayoutStatusQueued || p.Mode != "sponsored" || !strings.EqualFold(p.TreasuryAddress, w.treasury) {
 		return nil
 	}
 	if r := w.rowRejectReason(p); r != "" {
 		return w.fail(ctx, p, r)
 	}
-	nonce, err := w.nextNonce(ctx)
+	nonce, err := w.nextNonce(ctx, nonceFloor)
 	if err != nil {
 		return err
 	}
@@ -564,8 +578,9 @@ func (w *SellerWorker) signedMatches(raw []byte, hash string, want EIP1559Tx) bo
 
 // nextNonce requires every RPC to agree on the pending nonce and that nonce to
 // continue the ledger exactly: a gap means the key was used elsewhere or the
-// ledger is a stale copy, and either must stop the worker.
-func (w *SellerWorker) nextNonce(ctx context.Context) (uint64, error) {
+// ledger is a stale copy, and either must stop the worker. An operator nonce
+// floor (nonces consumed outside the worker) raises the expected value.
+func (w *SellerWorker) nextNonce(ctx context.Context, floor int64) (uint64, error) {
 	var chain uint64
 	for i, c := range w.cfg.RPCs {
 		id, err := c.ChainID(ctx)
@@ -593,9 +608,12 @@ func (w *SellerWorker) nextNonce(ctx context.Context) (uint64, error) {
 	if dbMax >= 0 {
 		want = uint64(dbMax) + 1
 	}
+	if floor >= 0 && uint64(floor) > want {
+		want = uint64(floor)
+	}
 	if chain != want {
 		// Either direction stalls payouts: above = key used elsewhere; below =
-		// a mined tx reorged out.
+		// nonce floor too high or a mined tx reorged out.
 		w.alertOnce("", "", dbMax, "payout_seller_nonce_mismatch", fmt.Errorf("chain pending nonce %d, ledger expects %d", chain, want), w.cfg.Now())
 		return 0, fmt.Errorf("seller worker: chain pending nonce %d, ledger expects %d", chain, want)
 	}

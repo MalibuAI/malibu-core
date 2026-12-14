@@ -141,6 +141,7 @@ type Server struct {
 	modelSlots     map[string]*modelSlots
 	modelSlotWait  time.Duration
 	routerBackend  *routerBackendManager
+	sellerMarket   atomic.Pointer[SellerMarket] // SPEC-056 /v1/seller/* API; nil = off
 	createdAt      int64
 	routedMu       sync.Mutex
 	routedInFlight map[string]struct{}
@@ -460,6 +461,7 @@ func (s *Server) Handler() http.Handler {
 	// Base USDC Affiliate Program (#2710) & Node/Affiliate USDC Withdrawals (#2709).
 	mux.Handle("/v1/affiliate/", s.withCORSMethods([]string{http.MethodGet, http.MethodPost}, http.HandlerFunc(s.handleAffiliateProxy)))
 	mux.Handle("/v1/payout/", s.withCORSMethods([]string{http.MethodGet, http.MethodPost}, http.HandlerFunc(s.handlePayoutAccountProxy)))
+	s.mountSellerRoutes(mux) // SPEC-056 seller marketplace API
 	// Malibu Wholesale Pass v3 plans surface.
 	mux.Handle("/v1/plans", s.withCORSMethods([]string{http.MethodGet}, http.HandlerFunc(s.handlePlansProxy)))
 	mux.Handle("/v1/plans/", s.withCORSMethods([]string{http.MethodGet, http.MethodPost}, http.HandlerFunc(s.handlePlansProxy)))
@@ -2598,6 +2600,13 @@ func writeJSON(w http.ResponseWriter, status int, body any) {
 // not silently reintroduce finding H2 by defaulting a transient code to
 // false just because it took the fallback path.
 var gatewayRetryableByCode = map[string]bool{
+	// SPEC-056 seller API: store, vault or identity briefly unavailable, and
+	// the per-minute probe and SIWE challenge budgets.
+	"seller_auth_unavailable": true, "seller_auth_failed": true, "seller_probe_rate_limited": true,
+	"seller_challenge_rate_limited": true, "offers_list_failed": true,
+	"offer_create_failed": true, "offer_delete_failed": true, "offer_restore_failed": true,
+	"health_log_failed": true, "vault_error": true, "offer_update_failed": true, "provider_probe_failed": true,
+	"seller_ledger_unavailable": true, "seller_transfer_verifier_unavailable": true, "seller_payout_velocity_exceeded": true,
 	// Transient availability/timeout — the buyer should retry (SPEC-006 §5.2).
 	// The buyer host's media price copy returns after a cold start or a
 	// coordinator blip, unlike the coordinator's config-state 503.
@@ -2684,6 +2693,18 @@ var gatewayRetryableByCode = map[string]bool{
 // code must be explicitly triaged into one set or the other rather than
 // silently defaulting to false.
 var gatewayPermanentCodes = map[string]bool{
+	// SPEC-056 seller API refusals.
+	"seller_marketplace_unavailable": true, "invalid_seller_key": true, "seller_console_auth_required": true,
+	"seller_management_key_forbidden": true, "siwe_verification_failed": true, "too_many_seller_keys": true,
+	"invalid_key": true, "vendor_not_supported": true, "no_servable_models": true,
+	"too_many_models": true, "invalid_offer": true, "offer_not_found": true, "invalid_payout_address": true,
+	"seller_ledger_invalid": true, "seller_auth_required": true, "payout_address_mismatch": true,
+	"payout_wallet_locked": true, "payout_wallet_signature_required": true, "too_many_offers": true,
+	"invalid_pricing": true, "model_not_supported": true, "duplicate_offer_for_credential": true,
+	"model_mismatch": true, "invalid_key_format": true, "provider_protocol_unsupported": true, "invalid_base_url": true,
+	"seller_payout_minimum_not_met": true, "seller_payout_not_found": true, "seller_payout_wallet_mismatch": true,
+	"seller_payout_self_dealing": true, "seller_payout_insufficient_available": true,
+	"seller_payout_already_in_flight": true, "seller_payout_state_invalid": true, "seller_payout_wallet_required": true,
 	// SPEC-006 §5.12 image generation refusals that a retry cannot change.
 	"image_model_not_found": true, "image_edits_unsupported": true, "image_url_delivery_unsupported": true,
 	"image_request_rejected": true, "media_model_unpriced": true, "media_billing_unsupported": true,

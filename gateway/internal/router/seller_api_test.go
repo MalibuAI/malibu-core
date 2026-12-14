@@ -3,6 +3,7 @@ package router
 import (
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -34,6 +35,7 @@ type sellerAPIEnv struct {
 	console  string // GitHub-linked console key
 	plain    string // account key without a GitHub identity
 	sm       *SellerMarket
+	smPath   string // seller store SQLite file
 	mu       sync.Mutex
 	wallet   string           // Coordinator-bound wallet
 	ledger   []map[string]any // ledger request bodies, by path suffix in "path"
@@ -95,7 +97,8 @@ func newSellerAPIEnvGitHub(t *testing.T, enabled bool, githubID string) *sellerA
 	opts := []Option{func(s *Server) { e.srv = s }}
 	if enabled {
 		ctx := context.Background()
-		store, err := sellermarket.OpenStore(ctx, filepath.Join(t.TempDir(), "seller.db"))
+		e.smPath = filepath.Join(t.TempDir(), "seller.db")
+		store, err := sellermarket.OpenStore(ctx, e.smPath)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -632,6 +635,37 @@ func TestMintSignInTicketFailureDoesNotBlockLogin(t *testing.T) {
 	_ = e.sm.Store.Close()
 	if back := oauthActionTo(t, e.h, "mint", testReturnTo); back.Query().Get("handoff") == "" || back.Fragment != "" || back.Query().Get("error") != "" {
 		t.Fatalf("mint sign-in with a failing ticket store: %s", back)
+	}
+}
+
+// A seller store held by another writer (busy, not failed) must not hold up
+// the sign-in past optionalSellerBindTimeout; the store's own busy timeout
+// is 5 s.
+func TestMintSignInLockedTicketStoreDoesNotStallLogin(t *testing.T) {
+	e := newSellerAPIEnv(t, true)
+	db, err := sql.Open("sqlite", e.smPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	conn, err := db.Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(context.Background(), `BEGIN IMMEDIATE`); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = conn.ExecContext(context.Background(), `ROLLBACK`)
+		_ = conn.Close()
+	})
+	start := time.Now()
+	back := oauthActionTo(t, e.h, "mint", testReturnTo)
+	if elapsed := time.Since(start); elapsed < optionalSellerBindTimeout || elapsed > optionalSellerBindTimeout+2*time.Second {
+		t.Fatalf("mint sign-in with a locked ticket store took %s; want about %s", elapsed, optionalSellerBindTimeout)
+	}
+	if back.Query().Get("handoff") == "" || back.Fragment != "" || back.Query().Get("error") != "" {
+		t.Fatalf("mint sign-in with a locked ticket store: %s", back)
 	}
 }
 

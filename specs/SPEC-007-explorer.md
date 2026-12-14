@@ -1234,9 +1234,13 @@ Window contract:
   prepaid `media_billing_charges`, each net of `promo_credit_charges`.
 - `balances.spent_credits` drives from `prepaid_balances` using the per-account
   indexes (`idx_routed_charges_account`, `idx_media_charges_account`,
-  `idx_pcc_account`, `idx_plan_fee_charges_account_end`) to sum
-  `prepaid_balances.spent_credits`, net-of-promo prepaid `routed_billing_charges`,
-  net-of-promo prepaid `media_billing_charges`, and `plan_fee_charges`, bounded
+  `idx_plan_fee_charges_account_end`) and the `promo_credit_charges`
+  `UNIQUE(account_id, request_id, source_type)` key to sum
+  `prepaid_balances.spent_credits`, prepaid `routed_billing_charges`, succeeded
+  prepaid `media_billing_charges`, and `plan_fee_charges`. Routed and media
+  charges MUST be netted per charge against the promo row for the same request
+  and source type (floored at 0 per charge), as in `hourly_spend`; promo on
+  allowance-funded charges MUST NOT reduce prepaid spend. Bounded
   by `explorer.query_timeout_ms`. At very large per-account request history, a
   persisted per-account rollup in `billing` would replace the per-account sum.
 - `plans` reports active `plan_subscriptions` grouped by tier.

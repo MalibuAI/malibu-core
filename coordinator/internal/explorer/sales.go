@@ -146,16 +146,21 @@ func (Store) Sales(ctx context.Context, q ReadDB, p salesParams) (map[string]any
 		       COALESCE(SUM(pb.paid_credits), 0) AS paid_credits,
 		       COALESCE(SUM(
 		           pb.spent_credits
-		         + MAX(
-		             COALESCE((SELECT SUM(gross_credits) FROM routed_billing_charges WHERE account_id = pb.account_id AND funding = 'prepaid'), 0)
-		           - COALESCE((SELECT SUM(promo_credits) FROM promo_credit_charges WHERE account_id = pb.account_id AND source_type = 'routed'), 0),
-		             0
-		           )
-		         + MAX(
-		             COALESCE((SELECT SUM(gross_credits) FROM media_billing_charges WHERE account_id = pb.account_id AND funding = 'prepaid'), 0)
-		           - COALESCE((SELECT SUM(promo_credits) FROM promo_credit_charges WHERE account_id = pb.account_id AND source_type = 'media'), 0),
-		             0
-		           )
+		         -- Net of promo per charge, joined on the request like hourly_spend,
+		         -- so promo on allowance-funded charges never reduces prepaid spend.
+		         -- promo_credit_charges is UNIQUE(account_id, request_id, source_type).
+		         + COALESCE((SELECT SUM(MAX(r.gross_credits - COALESCE(p.promo_credits, 0), 0))
+		             FROM routed_billing_charges r
+		             LEFT JOIN promo_credit_charges p
+		               ON p.account_id = r.account_id AND p.request_id = r.request_id AND p.source_type = 'routed'
+		             WHERE r.account_id = pb.account_id AND r.funding = 'prepaid'), 0)
+		         -- Failed, cancelled and timed-out media rows have gross_credits = 0
+		         -- (schema CHECKs); the outcome filter keeps this aligned with hourly_spend.
+		         + COALESCE((SELECT SUM(MAX(m.gross_credits - COALESCE(p.promo_credits, 0), 0))
+		             FROM media_billing_charges m
+		             LEFT JOIN promo_credit_charges p
+		               ON p.account_id = m.account_id AND p.request_id = m.request_id AND p.source_type = 'media'
+		             WHERE m.account_id = pb.account_id AND m.funding = 'prepaid' AND m.outcome = 'succeeded'), 0)
 		         + COALESCE((SELECT SUM(price_credits) FROM plan_fee_charges WHERE account_id = pb.account_id), 0)
 		       ), 0) AS spent_credits
 		FROM prepaid_balances pb WHERE 1 = 1`+exPB, exArgs...)

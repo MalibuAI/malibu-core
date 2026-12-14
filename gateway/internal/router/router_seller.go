@@ -44,26 +44,72 @@ type sellerRouting struct {
 	mu       sync.Mutex
 	timeouts map[string]int // consecutive non-stream timeouts per offer
 	ops      chan func()    // ordered, bounded health/spend writes
+	stopped  bool           // stop closed ops; later writes run inline
+	done     chan struct{}  // closed when the worker has drained ops
+	lateMu   sync.Mutex     // serializes writes that arrive after stop
+}
+
+// sellerWorkerDrain bounds how long a swap waits for queued writes.
+const sellerWorkerDrain = 2 * time.Second
+
+// stop ends the write worker once it has drained queued writes.
+func (sr *sellerRouting) stop() {
+	sr.mu.Lock()
+	defer sr.mu.Unlock()
+	if sr.stopped {
+		return
+	}
+	sr.stopped = true
+	if sr.ops != nil {
+		close(sr.ops)
+	}
+}
+
+// wait blocks until the worker drained its queue, at most d.
+func (sr *sellerRouting) wait(d time.Duration) {
+	sr.mu.Lock()
+	done := sr.done
+	sr.mu.Unlock()
+	if done == nil {
+		return
+	}
+	select {
+	case <-done:
+	case <-time.After(d):
+	}
 }
 
 // enqueue runs a store write on one ordered worker (dropped when full).
 func (sr *sellerRouting) enqueue(op func()) {
 	sr.mu.Lock()
+	if sr.stopped {
+		// A request that began before a swap still records its spend and
+		// health: after the old queue drained (so writes stay ordered),
+		// run it inline. It fails, logged, only once the store is closed.
+		sr.mu.Unlock()
+		sr.wait(sellerWorkerDrain)
+		sr.lateMu.Lock()
+		defer sr.lateMu.Unlock()
+		op()
+		return
+	}
 	if sr.ops == nil {
-		sr.ops = make(chan func(), 1024)
-		go func(ch chan func()) {
+		sr.ops, sr.done = make(chan func(), 1024), make(chan struct{})
+		go func(ch chan func(), done chan struct{}) {
+			defer close(done)
 			for f := range ch {
 				f()
 			}
-		}(sr.ops)
+		}(sr.ops, sr.done)
 	}
-	ch := sr.ops
-	sr.mu.Unlock()
+	// Send under the lock so stop cannot close ch mid-send.
 	select {
-	case ch <- op:
+	case sr.ops <- op:
 	default:
+		sellerMetrics.queueDropped.Add(1)
 		slog.Warn("seller order book write queue full; dropping update")
 	}
+	sr.mu.Unlock()
 }
 
 // noteNonStreamTimeout reports whether the offer hit the strike limit.
@@ -91,14 +137,26 @@ func (m *routerBackendManager) SetSellerMarketplace(book *sellermarket.OrderBook
 	if m == nil {
 		return
 	}
-	if book == nil || client == nil {
-		m.seller.Store(nil)
-		return
+	var next *sellerRouting
+	if book != nil && client != nil {
+		// No redirects: the seller key reaches only the allowlisted base URL.
+		c := *client
+		c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		next = &sellerRouting{book: book, client: &c}
 	}
-	// No redirects: the seller key reaches only the allowlisted base URL.
-	c := *client
-	c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	m.seller.Store(&sellerRouting{book: book, client: &c})
+	if old := m.seller.Swap(next); old != nil && old != next {
+		old.stop()
+		old.wait(sellerWorkerDrain) // so a store closed next sees no writes
+	}
+}
+
+// activeSellerRouting is seller routing unless it is off or the runtime
+// kill switch (kill_switch.seller_marketplace_off) is set.
+func (s *Server) activeSellerRouting() *sellerRouting {
+	if s.sellerMarketplacePaused() {
+		return nil
+	}
+	return s.routerBackend.sellerMarketplace()
 }
 
 func (m *routerBackendManager) sellerMarketplace() *sellerRouting {
@@ -238,6 +296,9 @@ func (s *Server) trySellerOffers(buyerCtx, upCtx context.Context, sr *sellerRout
 		if !ok || !spec.LiveRoutingSupported || sellermarket.ValidateAllowlistedURL(spec, o.BaseURL) != nil {
 			continue
 		}
+		if s.sellerMarketplacePaused() { // the kill switch cuts in between offers
+			return nil, false
+		}
 		lease, ok := sr.book.AcquireSlot(o.ID)
 		if !ok {
 			continue
@@ -249,6 +310,7 @@ func (s *Server) trySellerOffers(buyerCtx, upCtx context.Context, sr *sellerRout
 		}
 		sv, outcome := s.sellerAttempt(buyerCtx, upCtx, sr, lease, p, cutoff)
 		if sv != nil {
+			sellerMetrics.served.Add(1)
 			slog.Info("seller offer served routed request", "offer_id", o.ID, "model", p.modelCfg.ID)
 			return sv, false
 		}
@@ -282,6 +344,7 @@ func (s *Server) sellerAttempt(buyerCtx, upCtx context.Context, sr *sellerRoutin
 	fail := func(status int, reason string, inFlight bool) (*sellerServed, sellerAttemptOutcome) {
 		timer.Stop()
 		cancel()
+		sellerMetrics.fellThrough.Add(1)
 		slog.Info("seller offer fell through", "offer_id", o.ID, "status", status, "reason", reason)
 		// A stream timeout counts only with the full first-token cutoff.
 		live := buyerCtx.Err() == nil && upCtx.Err() == nil

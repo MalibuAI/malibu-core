@@ -148,12 +148,14 @@ PY
 install_or_reinstall_openssl3() {
   local mode_flag="$1"
   if env "${brew_env[@]}" brew list --versions openssl@3 >/dev/null 2>&1; then
-    # Unlink openssl@3 before reinstalling so Homebrew sees keg.linked? == false
-    # and runs optlink only (skipping /usr/local prefix linking, which collides
-    # with prelinked openssl@1.1 on macos-15-intel runners).
+    # brew reinstall has no --skip-link flag and preserves keg.linked? from opt_prefix
+    # (Homebrew reinstall/reinstall.rb). Unlinking openssl@3 first (idempotent, exit 0)
+    # sets link_keg=false so reinstall runs keg.optlink only and skips /usr/local linking.
     env "${brew_env[@]}" brew unlink --formula openssl@3 >&2
     env "${brew_env[@]}" brew reinstall "$mode_flag" openssl@3 >&2
   else
+    # --skip-link skips /usr/local prefix linking while still running keg.optlink
+    # (Homebrew formula_installer.rb), so brew --prefix openssl@3 resolves cleanly.
     env "${brew_env[@]}" brew install --skip-link "$mode_flag" openssl@3 >&2
   fi
 }

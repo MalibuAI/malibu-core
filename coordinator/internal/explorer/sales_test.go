@@ -68,6 +68,31 @@ func seedSales(t *testing.T, db *sql.DB, now time.Time) {
 	exec(hold, "acct_a", "r4", "gemma-4", "active", 0, stamp(time.Minute))
 	exec(hold, "acct_internal", "r5", "gemma-4", "charged", 7*usd, stamp(time.Minute))
 	exec(hold, "acct_a", "r6", "old", "charged", 9*usd, stamp(72*time.Hour))
+
+	routed := `INSERT INTO routed_billing_charges (hold_id, request_id, account_id, model, normalized_model, funding, day,
+		prompt_tokens, completion_tokens, cached_prompt_tokens, prompt_rate_per_mtok, prompt_cache_hit_rate_per_mtok,
+		completion_rate_per_mtok, global_multiplier_ppm, gross_credits, operator_credits, settle_reason, charged_at)
+		VALUES (?, ?, ?, ?, ?, 'prepaid', ?, 1000, 500, 0, 1000000, 0, 2000000, 1000000, ?, ?, 'ok', ?)`
+	exec(routed, "rh_1", "rr_1", "acct_a", "deepseek-v4.1-flash", "deepseek/deepseek-v4.1-flash",
+		now.UTC().Format("2006-01-02"), 4*usd, 4*usd, stamp(2*time.Hour))
+	exec(`INSERT INTO promo_credit_charges (account_id, request_id, source_type, gross_credits, promo_credits, usdc_credits, created_at_utc)
+		VALUES ('acct_a', 'rr_1', 'routed', ?, ?, ?, ?)`, 4*usd, usd, 3*usd, stamp(2*time.Hour))
+	exec(routed, "rh_2", "rr_2", "acct_internal", "deepseek-v4.1-flash", "deepseek/deepseek-v4.1-flash",
+		now.UTC().Format("2006-01-02"), 11*usd, 11*usd, stamp(time.Hour))
+
+	media := `INSERT INTO media_billing_charges (hold_id, request_id, account_id, model, kind, size, quality, funding, day,
+		held_units, billed_units, unit_credits, bound_credits, gross_credits, refunded_credits,
+		provider_share_bps, provider_credits, operator_credits, outcome, charged_at)
+		VALUES (?, ?, ?, 'gpt-image-2', 'image', '1024x1024', 'standard', 'prepaid', ?, 1, 1, ?, ?, ?, 0, 0, 0, ?, 'succeeded', ?)`
+	exec(media, "mh_1", "mr_1", "acct_b", now.UTC().Format("2006-01-02"), 2*usd, 2*usd, 2*usd, 2*usd, stamp(4*time.Hour))
+	exec(`INSERT INTO promo_credit_charges (account_id, request_id, source_type, gross_credits, promo_credits, usdc_credits, created_at_utc)
+		VALUES ('acct_b', 'mr_1', 'media', ?, ?, ?, ?)`, 2*usd, usd/2, usd+usd/2, stamp(4*time.Hour))
+
+	plan := `INSERT INTO plan_subscriptions (account_id, tier, price_credits, wholesale_tier, daily_bonus_tokens,
+		started_at_utc, expires_at_utc, auto_renew, status, updated_at_utc)
+		VALUES (?, ?, ?, 't1', 0, ?, ?, 0, 'active', ?)`
+	exec(plan, "acct_a", "builder", 19*usd, stamp(24*time.Hour), stamp(-29*24*time.Hour), stamp(24*time.Hour))
+	exec(plan, "acct_internal", "pro", 49*usd, stamp(24*time.Hour), stamp(-29*24*time.Hour), stamp(24*time.Hour))
 }
 
 func sumField(t *testing.T, rows []any, field string, match func(map[string]any) bool) float64 {
@@ -116,16 +141,28 @@ func TestSalesSummaryAggregatesPrepaidRails(t *testing.T) {
 		t.Fatalf("new payers=%v", got)
 	}
 	balances := body["balances"].(map[string]any)
+	// Base spent_credits (12 + 5 + 5 = 22 USD) + net routed (4 - 1 = 3 USD) + net media (2 - 0.5 = 1.5 USD) = 26.5 USD
 	if balances["accounts"] != float64(4) || balances["paying_accounts"] != float64(3) ||
-		balances["paid_credits"] != float64(85*usd) || balances["spent_credits"] != float64(22*usd) {
+		balances["paid_credits"] != float64(85*usd) || balances["spent_credits"] != float64(26*usd+usd/2) {
 		t.Fatalf("balances=%v", balances)
 	}
 	spend := body["hourly_spend"].([]any)
-	if got := sumField(t, spend, "credits", nil); got != float64(3*usd+usd/2) {
+	// Fleet holds (3.5 USD) + net routed (3 USD) + net media (1.5 USD) = 8 USD
+	if got := sumField(t, spend, "credits", nil); got != float64(8*usd) {
 		t.Fatalf("spend=%v rows=%v", got, spend)
 	}
 	if got := sumField(t, spend, "credits", func(m map[string]any) bool { return m["model"] == "qwen3-coder" }); got != float64(3*usd) {
 		t.Fatalf("qwen spend=%v", got)
+	}
+	if got := sumField(t, spend, "credits", func(m map[string]any) bool { return m["model"] == "deepseek/deepseek-v4.1-flash" }); got != float64(3*usd) {
+		t.Fatalf("routed spend=%v", got)
+	}
+	if got := sumField(t, spend, "credits", func(m map[string]any) bool { return m["model"] == "gpt-image-2" }); got != float64(usd+usd/2) {
+		t.Fatalf("media spend=%v", got)
+	}
+	plans := body["plans"].([]any)
+	if len(plans) != 1 || plans[0].(map[string]any)["tier"] != "builder" || plans[0].(map[string]any)["active"] != float64(1) || plans[0].(map[string]any)["price_credits"] != float64(19*usd) {
+		t.Fatalf("plans=%v", plans)
 	}
 	recent := body["recent_payments"].([]any)
 	if len(recent) != 5 || recent[0].(map[string]any)["rail"] != "card" {
@@ -202,7 +239,7 @@ func TestSalesEmptyDatabase(t *testing.T) {
 		t.Fatalf("status=%d body=%s", resp.Code, resp.Body.String())
 	}
 	body := decodeObject(t, resp)
-	for _, k := range []string{"daily_payments", "daily_refunds", "new_payers", "recent_payments", "top_accounts", "disputes", "hourly_spend"} {
+	for _, k := range []string{"daily_payments", "daily_refunds", "new_payers", "recent_payments", "top_accounts", "disputes", "plans", "hourly_spend"} {
 		if rows, ok := body[k].([]any); !ok || len(rows) != 0 {
 			t.Fatalf("%s=%v", k, body[k])
 		}

@@ -1229,7 +1229,13 @@ Window contract:
 - `prepaid_holds` has no time index. The `hourly_spend` scan MUST read at most
   the newest `holds_row_window` rowids before filtering on time. When the
   newest skipped row is still inside the spend window, the response MUST set
-  `spend_truncated=true` and `partial=true`.
+  `spend_truncated=true` and `partial=true`. `hourly_spend` also includes
+  prepaid `routed_billing_charges` (indexed by `charged_at`) and succeeded
+  prepaid `media_billing_charges`, each net of `promo_credit_charges`.
+- `balances.spent_credits` sums `prepaid_balances.spent_credits`, net-of-promo
+  prepaid `routed_billing_charges`, net-of-promo prepaid `media_billing_charges`,
+  and `plan_fee_charges`.
+- `plans` reports active `plan_subscriptions` grouped by tier.
 - Refunds are cumulative per payment intent and are dated to the latest refund
   (`window.refunds_dated_by = "latest_refund"`).
 Rail classification (credited `prepaid_payments` rows):
@@ -1261,6 +1267,7 @@ Response schema:
   "recent_payments": [{"ts": "string", "rail": "card|x402|usdc_direct|tron|other", "credits": 0, "account_id": "string"}],
   "top_accounts": [{"account_id": "string", "paid_credits": 0, "payments": 0, "last_paid": "string"}],
   "disputes": [{"status": "open|won|lost", "n": 0, "credits": 0, "shortfall_credits": 0}],
+  "plans": [{"tier": "starter|builder|pro|max", "active": 0, "price_credits": 0}],
   "hourly_spend": [{"hour": "string", "model": "string", "requests": 0, "credits": 0, "accounts": 0}],
   "spend_truncated": false,
   "buyers": {"active_accounts_window": 0, "new_accounts_window": 0, "active_api_keys": 0, "error": null},
@@ -1279,6 +1286,11 @@ Underlying coordinator sources:
 - `prepaid_stripe_payments`.
 - `prepaid_stripe_disputes`.
 - `prepaid_holds`.
+- `routed_billing_charges`.
+- `media_billing_charges`.
+- `promo_credit_charges`.
+- `plan_subscriptions`.
+- `plan_fee_charges`.
 Underlying gateway endpoint:
 - `GET /admin/explorer/health` (buyer counts only, as for §5.4).
 Timeout:

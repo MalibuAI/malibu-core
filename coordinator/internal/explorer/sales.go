@@ -99,8 +99,8 @@ func parseSalesParams(r *http.Request, now time.Time) (salesParams, error) {
 	return p, nil
 }
 
-// exclusion returns " AND account_id NOT IN (?,...)" and its args.
-func (p salesParams) exclusion() (string, []any) {
+// exclusionCol returns " AND <col> NOT IN (?,...)" and its args.
+func (p salesParams) exclusionCol(col string) (string, []any) {
 	if len(p.exclude) == 0 {
 		return "", nil
 	}
@@ -108,7 +108,12 @@ func (p salesParams) exclusion() (string, []any) {
 	for i, id := range p.exclude {
 		args[i] = id
 	}
-	return " AND account_id NOT IN (?" + strings.Repeat(",?", len(p.exclude)-1) + ")", args
+	return " AND " + col + " NOT IN (?" + strings.Repeat(",?", len(p.exclude)-1) + ")", args
+}
+
+// exclusion returns " AND account_id NOT IN (?,...)" and its args.
+func (p salesParams) exclusion() (string, []any) {
+	return p.exclusionCol("account_id")
 }
 
 func withArgs(head []any, tail ...any) []any {
@@ -118,6 +123,8 @@ func withArgs(head []any, tail ...any) []any {
 // Sales returns the direct-sales aggregates. Every query is a bounded SELECT.
 func (Store) Sales(ctx context.Context, q ReadDB, p salesParams) (map[string]any, error) {
 	ex, exArgs := p.exclusion()
+	exR, _ := p.exclusionCol("r.account_id")
+	exM, _ := p.exclusionCol("m.account_id")
 	sinceDay := p.now.AddDate(0, 0, -p.days).Format("2006-01-02")
 	topSince := p.now.AddDate(0, 0, -salesTopAccountsDays).Format("2006-01-02")
 	sinceHour := p.now.Add(-time.Duration(p.spendHours) * time.Hour).Format("2006-01-02T15")
@@ -126,12 +133,54 @@ func (Store) Sales(ctx context.Context, q ReadDB, p salesParams) (map[string]any
 	// query timeout bounds them. Revisit with an index if deposits grow large.
 	credited := ` FROM prepaid_payments WHERE status = 'credited'` + ex
 
+	var balArgs []any
+	balArgs = append(balArgs, exArgs...)
+	balArgs = append(balArgs, exArgs...)
+	balArgs = append(balArgs, exArgs...)
+	balArgs = append(balArgs, exArgs...)
+	// spent_credits matches billing.prepaidBalance: base prepaid_balances.spent_credits
+	// plus routed and media prepaid charges net of promo credits, plus plan fees.
 	balances, err := queryMaps(ctx, q, `
-		SELECT COUNT(*) AS accounts,
-		       COALESCE(SUM(CASE WHEN paid_credits > 0 THEN 1 ELSE 0 END), 0) AS paying_accounts,
-		       COALESCE(SUM(paid_credits), 0) AS paid_credits,
-		       COALESCE(SUM(spent_credits), 0) AS spent_credits
-		FROM prepaid_balances WHERE 1 = 1`+ex, exArgs...)
+		SELECT accounts,
+		       paying_accounts,
+		       paid_credits,
+		       base_spent
+		       + COALESCE((
+		           SELECT SUM(MAX(gross - promo, 0)) FROM (
+		               SELECT r.account_id,
+		                      SUM(r.gross_credits) AS gross,
+		                      COALESCE((
+		                          SELECT SUM(p.promo_credits) FROM promo_credit_charges p
+		                          WHERE p.account_id = r.account_id AND p.source_type = 'routed'
+		                      ), 0) AS promo
+		               FROM routed_billing_charges r
+		               WHERE r.funding = 'prepaid'`+exR+`
+		               GROUP BY r.account_id
+		           )
+		       ), 0)
+		       + COALESCE((
+		           SELECT SUM(MAX(gross - promo, 0)) FROM (
+		               SELECT m.account_id,
+		                      SUM(m.gross_credits) AS gross,
+		                      COALESCE((
+		                          SELECT SUM(p.promo_credits) FROM promo_credit_charges p
+		                          WHERE p.account_id = m.account_id AND p.source_type = 'media'
+		                      ), 0) AS promo
+		               FROM media_billing_charges m
+		               WHERE m.funding = 'prepaid'`+exM+`
+		               GROUP BY m.account_id
+		           )
+		       ), 0)
+		       + COALESCE((
+		           SELECT SUM(price_credits) FROM plan_fee_charges WHERE 1 = 1`+ex+`
+		       ), 0) AS spent_credits
+		FROM (
+			SELECT COUNT(*) AS accounts,
+			       COALESCE(SUM(CASE WHEN paid_credits > 0 THEN 1 ELSE 0 END), 0) AS paying_accounts,
+			       COALESCE(SUM(paid_credits), 0) AS paid_credits,
+			       COALESCE(SUM(spent_credits), 0) AS base_spent
+			FROM prepaid_balances WHERE 1 = 1`+ex+`
+		)`, balArgs...)
 	if err != nil {
 		return nil, err
 	}
@@ -184,13 +233,50 @@ func (Store) Sales(ctx context.Context, q ReadDB, p salesParams) (map[string]any
 	if err != nil {
 		return nil, err
 	}
+	plans, err := queryMaps(ctx, q, `
+		SELECT tier, COUNT(*) AS active, COALESCE(SUM(price_credits), 0) AS price_credits
+		FROM plan_subscriptions
+		WHERE status = 'active'`+ex+`
+		GROUP BY tier ORDER BY tier`, exArgs...)
+	if err != nil {
+		return nil, err
+	}
+	var spendArgs []any
+	spendArgs = append(spendArgs, salesHoldsRowWindow, sinceHour)
+	spendArgs = append(spendArgs, exArgs...)
+	spendArgs = append(spendArgs, sinceHour)
+	spendArgs = append(spendArgs, exArgs...)
+	spendArgs = append(spendArgs, sinceHour)
+	spendArgs = append(spendArgs, exArgs...)
 	spend, err := queryMaps(ctx, q, `
-		SELECT substr(created_at_utc, 1, 13) AS hour, model, COUNT(*) AS requests,
-		       SUM(charged_credits) AS credits, COUNT(DISTINCT account_id) AS accounts
-		FROM prepaid_holds
-		WHERE rowid > (SELECT COALESCE(MAX(rowid), 0) FROM prepaid_holds) - ?
-		  AND status = 'charged' AND charged_credits > 0 AND created_at_utc >= ?`+ex+`
-		GROUP BY 1, 2 ORDER BY 1, 2`, withArgs([]any{salesHoldsRowWindow, sinceHour}, exArgs...)...)
+		SELECT hour, model, COUNT(*) AS requests, SUM(credits) AS credits, COUNT(DISTINCT account_id) AS accounts
+		FROM (
+			SELECT substr(created_at_utc, 1, 13) AS hour, model, charged_credits AS credits, account_id
+			FROM prepaid_holds
+			WHERE rowid > (SELECT COALESCE(MAX(rowid), 0) FROM prepaid_holds) - ?
+			  AND status = 'charged' AND charged_credits > 0 AND created_at_utc >= ?`+ex+`
+			UNION ALL
+			SELECT substr(r.charged_at, 1, 13) AS hour,
+			       COALESCE(NULLIF(r.normalized_model, ''), r.model) AS model,
+			       MAX(r.gross_credits - COALESCE(p.promo_credits, 0), 0) AS credits,
+			       r.account_id
+			FROM routed_billing_charges r
+			LEFT JOIN promo_credit_charges p
+			  ON p.account_id = r.account_id AND p.request_id = r.request_id AND p.source_type = 'routed'
+			WHERE r.funding = 'prepaid' AND r.charged_at >= ?`+exR+`
+			  AND MAX(r.gross_credits - COALESCE(p.promo_credits, 0), 0) > 0
+			UNION ALL
+			SELECT substr(m.charged_at, 1, 13) AS hour,
+			       m.model AS model,
+			       MAX(m.gross_credits - COALESCE(p.promo_credits, 0), 0) AS credits,
+			       m.account_id
+			FROM media_billing_charges m
+			LEFT JOIN promo_credit_charges p
+			  ON p.account_id = m.account_id AND p.request_id = m.request_id AND p.source_type = 'media'
+			WHERE m.funding = 'prepaid' AND m.outcome = 'succeeded' AND m.charged_at >= ?`+exM+`
+			  AND MAX(m.gross_credits - COALESCE(p.promo_credits, 0), 0) > 0
+		)
+		GROUP BY 1, 2 ORDER BY 1, 2`, spendArgs...)
 	if err != nil {
 		return nil, err
 	}
@@ -230,6 +316,7 @@ func (Store) Sales(ctx context.Context, q ReadDB, p salesParams) (map[string]any
 		"recent_payments":   recent,
 		"top_accounts":      top,
 		"disputes":          disputes,
+		"plans":             plans,
 		"hourly_spend":      spend,
 	}, nil
 }

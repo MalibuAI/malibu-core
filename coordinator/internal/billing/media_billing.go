@@ -106,7 +106,7 @@ var (
 	// from the line item already stored for the hold (for example a late
 	// close after the stale-hold reaper refunded it). The caller MUST NOT
 	// deliver output it has not been charged for.
-	ErrMediaHoldSettled         = errors.New("media billing: hold already settled differently")
+	ErrMediaHoldSettled           = errors.New("media billing: hold already settled differently")
 	ErrMediaInsufficientPrepaid   = errors.New("media billing: insufficient prepaid balance")
 	ErrMediaCryptoFundingRequired = errors.New("media billing: crypto-funded prepaid balance required")
 	ErrMediaAllowanceExhausted    = errors.New("media billing: allowance exhausted")

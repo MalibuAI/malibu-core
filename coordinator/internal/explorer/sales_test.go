@@ -1,0 +1,227 @@
+package explorer
+
+import (
+	"context"
+	"database/sql"
+	"io"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/augstar/macprovider-coordinator/internal/config"
+)
+
+const usd = int64(1_000_000)
+
+func seedSales(t *testing.T, db *sql.DB, now time.Time) {
+	t.Helper()
+	ctx := context.Background()
+	stamp := func(d time.Duration) string { return now.Add(-d).UTC().Format(time.RFC3339Nano) }
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := db.ExecContext(ctx, q, args...); err != nil {
+			t.Fatalf("seed: %v\n%s", err, q)
+		}
+	}
+	pay := `INSERT INTO prepaid_payments (payer, nonce, account_id, pay_to, amount_credits, from_block, valid_before,
+		status, tx_hash, created_at_utc, checked_at_utc, closed_at_utc) VALUES (?, ?, ?, 'pay_to', ?, 0, 0, ?, ?, ?, ?, ?)`
+	for _, p := range []struct {
+		payer, nonce, account string
+		amount                int64
+		status                string
+		ago                   time.Duration
+	}{
+		{"stripe", "stripe:pi_1", "acct_a", 20 * usd, "credited", 5 * time.Minute},
+		{"0xabc", "tx:0xdead", "acct_b", 50 * usd, "credited", 48 * time.Hour},
+		{"0xabc", "0x1234", "acct_a", 10 * usd, "credited", 10 * 24 * time.Hour},
+		{"tpayer", "tron:1", "acct_c", 5 * usd, "credited", 40 * 24 * time.Hour},
+		{"stripe", "stripe:pi_2", "acct_internal", 999 * usd, "credited", time.Minute},
+		{"0xabc", "0x9999", "acct_b", 7 * usd, "pending", time.Minute},
+	} {
+		closed := any(nil)
+		if p.status == "credited" {
+			closed = stamp(p.ago)
+		}
+		exec(pay, p.payer, p.nonce, p.account, p.amount, p.status, "tx_"+p.nonce, stamp(p.ago), stamp(p.ago), closed)
+	}
+	exec(`INSERT INTO prepaid_stripe_payments (payment_intent_id, account_id, source, credited_credits,
+		refunded_credits, created_at_utc, updated_at_utc) VALUES ('pi_1', 'acct_a', 'checkout', ?, ?, ?, ?)`,
+		20*usd, 4*usd, stamp(5*time.Minute), stamp(time.Minute))
+	exec(`INSERT INTO prepaid_stripe_disputes (dispute_id, payment_intent_id, account_id, amount_credits,
+		shortfall_credits, status, created_at_utc, updated_at_utc) VALUES ('dp_1', 'pi_1', 'acct_a', ?, ?, 'open', ?, ?)`,
+		3*usd, 1*usd, stamp(0), stamp(0))
+	for _, b := range []struct {
+		account     string
+		paid, spent int64
+	}{{"acct_a", 30 * usd, 12 * usd}, {"acct_b", 50 * usd, 5 * usd}, {"acct_c", 5 * usd, 5 * usd}, {"acct_internal", 999 * usd, usd}, {"acct_free", 0, 0}} {
+		exec(`INSERT INTO prepaid_balances (account_id, paid_credits, spent_credits) VALUES (?, ?, ?)
+			ON CONFLICT(account_id) DO UPDATE SET paid_credits = excluded.paid_credits, spent_credits = excluded.spent_credits`,
+			b.account, b.paid, b.spent)
+	}
+	hold := `INSERT INTO prepaid_holds (account_id, request_id, model, bound_credits, after_credit_id, status,
+		charged_credits, created_at_utc, process_epoch) VALUES (?, ?, ?, 0, 0, ?, ?, ?, 'e')`
+	exec(hold, "acct_a", "r1", "qwen3-coder", "charged", 2*usd, stamp(30*time.Minute))
+	exec(hold, "acct_b", "r2", "qwen3-coder", "charged", usd, stamp(3*time.Hour))
+	exec(hold, "acct_b", "r3", "gemma-4", "charged", usd/2, stamp(5*time.Hour))
+	exec(hold, "acct_a", "r4", "gemma-4", "active", 0, stamp(time.Minute))
+	exec(hold, "acct_internal", "r5", "gemma-4", "charged", 7*usd, stamp(time.Minute))
+	exec(hold, "acct_a", "r6", "old", "charged", 9*usd, stamp(72*time.Hour))
+}
+
+func sumField(t *testing.T, rows []any, field string, match func(map[string]any) bool) float64 {
+	t.Helper()
+	total := 0.0
+	for _, r := range rows {
+		m := r.(map[string]any)
+		if match == nil || match(m) {
+			total += m[field].(float64)
+		}
+	}
+	return total
+}
+
+func TestSalesSummaryAggregatesPrepaidRails(t *testing.T) {
+	h, db := newTestExplorer(t, nil)
+	seedSales(t, db, time.Now())
+	resp := requestExplorer(t, h, http.MethodGet, "/admin/explorer/sales?days=30&spend_hours=24&exclude_account=acct_internal", "operator-key")
+	if resp.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", resp.Code, resp.Body.String())
+	}
+	body := decodeObject(t, resp)
+	if strings.Contains(resp.Body.String(), "acct_internal") || strings.Contains(resp.Body.String(), "tx_") {
+		t.Fatalf("excluded account or tx hash leaked: %s", resp.Body.String())
+	}
+	daily := body["daily_payments"].([]any)
+	byRail := map[string]float64{}
+	for _, r := range daily {
+		m := r.(map[string]any)
+		byRail[m["rail"].(string)] += m["credits"].(float64)
+	}
+	want := map[string]float64{"card": float64(20 * usd), "usdc_direct": float64(50 * usd), "x402": float64(10 * usd)}
+	if len(byRail) != len(want) {
+		t.Fatalf("rails=%v want %v", byRail, want)
+	}
+	for k, v := range want {
+		if byRail[k] != v {
+			t.Fatalf("rail %s=%v want %v (all %v)", k, byRail[k], v, byRail)
+		}
+	}
+	if got := sumField(t, body["daily_refunds"].([]any), "refunded_credits", nil); got != float64(4*usd) {
+		t.Fatalf("refunds=%v", got)
+	}
+	// acct_a first paid 10d ago, acct_b 2d ago; acct_c (40d) is outside the window.
+	if got := sumField(t, body["new_payers"].([]any), "new_payers", nil); got != 2 {
+		t.Fatalf("new payers=%v", got)
+	}
+	balances := body["balances"].(map[string]any)
+	if balances["accounts"] != float64(4) || balances["paying_accounts"] != float64(3) ||
+		balances["paid_credits"] != float64(85*usd) || balances["spent_credits"] != float64(22*usd) {
+		t.Fatalf("balances=%v", balances)
+	}
+	spend := body["hourly_spend"].([]any)
+	if got := sumField(t, spend, "credits", nil); got != float64(3*usd+usd/2) {
+		t.Fatalf("spend=%v rows=%v", got, spend)
+	}
+	if got := sumField(t, spend, "credits", func(m map[string]any) bool { return m["model"] == "qwen3-coder" }); got != float64(3*usd) {
+		t.Fatalf("qwen spend=%v", got)
+	}
+	recent := body["recent_payments"].([]any)
+	if len(recent) != 4 || recent[0].(map[string]any)["rail"] != "card" {
+		t.Fatalf("recent=%v", recent)
+	}
+	top := body["top_accounts"].([]any)
+	if len(top) != 2 || top[0].(map[string]any)["account_id"] != "acct_b" {
+		t.Fatalf("top=%v", top)
+	}
+	disputes := body["disputes"].([]any)
+	if len(disputes) != 1 || disputes[0].(map[string]any)["shortfall_credits"] != float64(usd) {
+		t.Fatalf("disputes=%v", disputes)
+	}
+	if body["excluded_accounts"] != float64(1) || body["partial"] != false {
+		t.Fatalf("meta: excluded=%v partial=%v", body["excluded_accounts"], body["partial"])
+	}
+}
+
+func TestSalesWithoutExclusionCountsEveryAccount(t *testing.T) {
+	h, db := newTestExplorer(t, nil)
+	seedSales(t, db, time.Now())
+	resp := requestExplorer(t, h, http.MethodGet, "/admin/explorer/sales", "operator-key")
+	if resp.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", resp.Code, resp.Body.String())
+	}
+	body := decodeObject(t, resp)
+	if got := sumField(t, body["daily_payments"].([]any), "credits", nil); got != float64(1079*usd) {
+		t.Fatalf("gross=%v", got)
+	}
+	if body["window"].(map[string]any)["days"] != float64(salesDefaultDays) {
+		t.Fatalf("window=%v", body["window"])
+	}
+}
+
+func TestSalesRequiresBearerAndRejectsBadParams(t *testing.T) {
+	h, _ := newTestExplorer(t, nil)
+	if resp := requestExplorer(t, h, http.MethodGet, "/admin/explorer/sales", ""); resp.Code != http.StatusUnauthorized {
+		t.Fatalf("no bearer status=%d", resp.Code)
+	}
+	if resp := requestExplorer(t, h, http.MethodPost, "/admin/explorer/sales", "operator-key"); resp.Code == http.StatusOK {
+		t.Fatalf("POST accepted")
+	}
+	for _, q := range []string{
+		"days=0", "days=91", "days=x", "spend_hours=169", "spend_hours=-1",
+		"exclude_account=" + "x%27)%20OR%201%3D1%20--",
+		"exclude_account=" + strings.Repeat("a", 129),
+		"exclude_account=" + manyAccounts(51),
+	} {
+		resp := requestExplorer(t, h, http.MethodGet, "/admin/explorer/sales?"+q, "operator-key")
+		if resp.Code != http.StatusBadRequest {
+			t.Fatalf("%s status=%d body=%s", q, resp.Code, resp.Body.String())
+		}
+	}
+}
+
+func manyAccounts(n int) string {
+	ids := make([]string, n)
+	for i := range ids {
+		ids[i] = "acct_" + string(rune('a'+i%26)) + string(rune('a'+i/26))
+	}
+	return strings.Join(ids, ",")
+}
+
+func TestSalesEmptyDatabase(t *testing.T) {
+	h, _ := newTestExplorer(t, nil)
+	resp := requestExplorer(t, h, http.MethodGet, "/admin/explorer/sales", "operator-key")
+	if resp.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", resp.Code, resp.Body.String())
+	}
+	body := decodeObject(t, resp)
+	for _, k := range []string{"daily_payments", "daily_refunds", "new_payers", "recent_payments", "top_accounts", "disputes", "hourly_spend"} {
+		if rows, ok := body[k].([]any); !ok || len(rows) != 0 {
+			t.Fatalf("%s=%v", k, body[k])
+		}
+	}
+}
+
+func TestSalesIncludesGatewayBuyersAndMarksPartial(t *testing.T) {
+	h, _ := newTestExplorer(t, func(cfg *config.Config) { cfg.Explorer.GatewayBaseURL = "http://gateway.test" })
+	h.client = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"gateway_health":"ok","active_accounts_window":7,"new_accounts_window":3,"active_api_keys":11}`)),
+		}, nil
+	})}
+	body := decodeObject(t, requestExplorer(t, h, http.MethodGet, "/admin/explorer/sales", "operator-key"))
+	buyers := body["buyers"].(map[string]any)
+	if buyers["new_accounts_window"] != float64(3) || body["partial"] != false {
+		t.Fatalf("buyers=%v partial=%v", buyers, body["partial"])
+	}
+
+	h.client = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusBadGateway, Body: io.NopCloser(strings.NewReader(`{}`))}, nil
+	})}
+	resp := requestExplorer(t, h, http.MethodGet, "/admin/explorer/sales", "operator-key")
+	if resp.Code != http.StatusOK || decodeObject(t, resp)["partial"] != true {
+		t.Fatalf("gateway failure should be partial: %d %s", resp.Code, resp.Body.String())
+	}
+}

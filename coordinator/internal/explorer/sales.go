@@ -1,0 +1,219 @@
+// Read-only invariant per SPEC-007 section 3.9; mutating queries MUST NOT be added to this file.
+package explorer
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Direct-sales read model: prepaid top-ups by rail, refunds, disputes, new
+// paying accounts and charged usage, for the operator sales dashboard.
+// Amounts are credits (micro-USD), aggregated per UTC day or hour.
+
+const (
+	salesDefaultDays       = 35
+	salesMaxDays           = 90
+	salesDefaultSpendHours = 49
+	salesMaxSpendHours     = 168
+	salesMaxExcluded       = 50
+	salesRecentLimit       = 50
+	salesTopAccountsLimit  = 15
+	// prepaid_holds has no time index: the charged-usage scan reads at most
+	// the newest salesHoldsRowWindow rowids, then filters on created_at_utc.
+	salesHoldsRowWindow = 300_000
+)
+
+var salesAccountIDPattern = regexp.MustCompile(`^[A-Za-z0-9_:.@-]{1,128}$`)
+
+// salesRailSQL classifies a credited prepaid_payments row. Card top-ups use
+// payer 'stripe'; EVM payers are 0x addresses (direct transfers carry a
+// 'tx:<hash>' nonce, x402 authorizations a hex nonce); other payers are Tron.
+const salesRailSQL = `CASE
+	WHEN payer = 'stripe' THEN 'card'
+	WHEN payer NOT LIKE '0x%' THEN 'tron'
+	WHEN nonce LIKE 'tx:%' THEN 'usdc_direct'
+	ELSE 'x402' END`
+
+const salesPaidAtSQL = `COALESCE(NULLIF(closed_at_utc, ''), created_at_utc)`
+
+type salesParams struct {
+	days       int
+	spendHours int
+	exclude    []string
+	now        time.Time
+}
+
+func parseSalesParams(r *http.Request, now time.Time) (salesParams, error) {
+	q := r.URL.Query()
+	p := salesParams{days: salesDefaultDays, spendHours: salesDefaultSpendHours, now: now.UTC()}
+	if raw := q.Get("days"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n <= 0 || n > salesMaxDays {
+			return p, errors.New("invalid days")
+		}
+		p.days = n
+	}
+	if raw := q.Get("spend_hours"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n <= 0 || n > salesMaxSpendHours {
+			return p, errors.New("invalid spend_hours")
+		}
+		p.spendHours = n
+	}
+	seen := map[string]bool{}
+	for _, raw := range q["exclude_account"] {
+		for _, id := range strings.Split(raw, ",") {
+			id = strings.TrimSpace(id)
+			if id == "" || seen[id] {
+				continue
+			}
+			if !salesAccountIDPattern.MatchString(id) {
+				return p, errors.New("invalid exclude_account")
+			}
+			seen[id] = true
+			p.exclude = append(p.exclude, id)
+		}
+	}
+	if len(p.exclude) > salesMaxExcluded {
+		return p, errors.New("too many exclude_account values")
+	}
+	return p, nil
+}
+
+// exclusion returns " AND account_id NOT IN (?,...)" and its args.
+func (p salesParams) exclusion() (string, []any) {
+	if len(p.exclude) == 0 {
+		return "", nil
+	}
+	args := make([]any, len(p.exclude))
+	for i, id := range p.exclude {
+		args[i] = id
+	}
+	return " AND account_id NOT IN (?" + strings.Repeat(",?", len(p.exclude)-1) + ")", args
+}
+
+func withArgs(head []any, tail ...any) []any {
+	return append(append([]any{}, head...), tail...)
+}
+
+// Sales returns the direct-sales aggregates. Every query is a bounded SELECT.
+func (Store) Sales(ctx context.Context, q ReadDB, p salesParams) (map[string]any, error) {
+	ex, exArgs := p.exclusion()
+	sinceDay := p.now.AddDate(0, 0, -p.days).Format("2006-01-02")
+	topSince := p.now.AddDate(0, 0, -30).Format("2006-01-02")
+	sinceHour := p.now.Add(-time.Duration(p.spendHours) * time.Hour).Format("2006-01-02T15")
+	credited := ` FROM prepaid_payments WHERE status = 'credited'` + ex
+
+	balances, err := queryMaps(ctx, q, `
+		SELECT COUNT(*) AS accounts,
+		       COALESCE(SUM(CASE WHEN paid_credits > 0 THEN 1 ELSE 0 END), 0) AS paying_accounts,
+		       COALESCE(SUM(paid_credits), 0) AS paid_credits,
+		       COALESCE(SUM(spent_credits), 0) AS spent_credits
+		FROM prepaid_balances WHERE 1 = 1`+ex, exArgs...)
+	if err != nil {
+		return nil, err
+	}
+	daily, err := queryMaps(ctx, q, `
+		SELECT substr(`+salesPaidAtSQL+`, 1, 10) AS day, `+salesRailSQL+` AS rail,
+		       COUNT(*) AS payments, SUM(amount_credits) AS credits, COUNT(DISTINCT account_id) AS payers`+
+		credited+` AND `+salesPaidAtSQL+` >= ?
+		GROUP BY 1, 2 ORDER BY 1, 2`, withArgs(exArgs, sinceDay)...)
+	if err != nil {
+		return nil, err
+	}
+	refunds, err := queryMaps(ctx, q, `
+		SELECT substr(updated_at_utc, 1, 10) AS day, SUM(refunded_credits) AS refunded_credits
+		FROM prepaid_stripe_payments
+		WHERE refunded_credits > 0 AND updated_at_utc >= ?`+ex+`
+		GROUP BY 1 ORDER BY 1`, withArgs([]any{sinceDay}, exArgs...)...)
+	if err != nil {
+		return nil, err
+	}
+	newPayers, err := queryMaps(ctx, q, `
+		SELECT substr(first_paid, 1, 10) AS day, COUNT(*) AS new_payers FROM (
+			SELECT account_id, MIN(`+salesPaidAtSQL+`) AS first_paid`+credited+` GROUP BY account_id
+		) WHERE first_paid >= ? GROUP BY 1 ORDER BY 1`, withArgs(exArgs, sinceDay)...)
+	if err != nil {
+		return nil, err
+	}
+	recent, err := queryMaps(ctx, q, `
+		SELECT `+salesPaidAtSQL+` AS ts, `+salesRailSQL+` AS rail, amount_credits AS credits, account_id`+
+		credited+` ORDER BY ts DESC LIMIT ?`, withArgs(exArgs, salesRecentLimit)...)
+	if err != nil {
+		return nil, err
+	}
+	top, err := queryMaps(ctx, q, `
+		SELECT account_id, SUM(amount_credits) AS paid_credits, COUNT(*) AS payments,
+		       MAX(`+salesPaidAtSQL+`) AS last_paid`+credited+` AND `+salesPaidAtSQL+` >= ?
+		GROUP BY account_id ORDER BY paid_credits DESC, account_id LIMIT ?`,
+		withArgs(exArgs, topSince, salesTopAccountsLimit)...)
+	if err != nil {
+		return nil, err
+	}
+	disputes, err := queryMaps(ctx, q, `
+		SELECT status, COUNT(*) AS n, COALESCE(SUM(amount_credits), 0) AS credits,
+		       COALESCE(SUM(shortfall_credits), 0) AS shortfall_credits
+		FROM prepaid_stripe_disputes WHERE 1 = 1`+ex+` GROUP BY status ORDER BY status`, exArgs...)
+	if err != nil {
+		return nil, err
+	}
+	spend, err := queryMaps(ctx, q, `
+		SELECT substr(created_at_utc, 1, 13) AS hour, model, COUNT(*) AS requests,
+		       SUM(charged_credits) AS credits, COUNT(DISTINCT account_id) AS accounts
+		FROM prepaid_holds
+		WHERE rowid > (SELECT COALESCE(MAX(rowid), 0) FROM prepaid_holds) - ?
+		  AND status = 'charged' AND charged_credits > 0 AND created_at_utc >= ?`+ex+`
+		GROUP BY 1, 2 ORDER BY 1, 2`, withArgs([]any{salesHoldsRowWindow, sinceHour}, exArgs...)...)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"window": map[string]any{
+			"days": p.days, "since_day_utc": sinceDay,
+			"spend_hours": p.spendHours, "since_hour_utc": sinceHour,
+			"holds_row_window": salesHoldsRowWindow,
+		},
+		"excluded_accounts": len(p.exclude),
+		"balances":          firstOrNil(balances),
+		"daily_payments":    daily,
+		"daily_refunds":     refunds,
+		"new_payers":        newPayers,
+		"recent_payments":   recent,
+		"top_accounts":      top,
+		"disputes":          disputes,
+		"hourly_spend":      spend,
+	}, nil
+}
+
+func (h *Handler) handleSales(ctx context.Context, w http.ResponseWriter, r *http.Request) {
+	params, err := parseSalesParams(r, time.Now())
+	if err != nil {
+		writeExplorerError(w, http.StatusBadRequest, "invalid_query", err.Error())
+		return
+	}
+	body, err := h.store.Sales(ctx, h.db, params)
+	if err != nil {
+		writeExplorerStorageError(w, err)
+		return
+	}
+	// Signups and active buyers live in the gateway; best effort, like /overview.
+	partial := false
+	buyers := map[string]any{}
+	if h.cfg.Explorer.GatewayBaseURL != "" && r.URL.Query().Get("include_gateway") != "false" {
+		status, httpStatus, err := h.fetchGatewayJSONStatus(r, "/admin/explorer/health")
+		if err != nil || httpStatus < 200 || httpStatus >= 300 {
+			partial = true
+		} else {
+			buyers = gatewayBuyerOverview(status)
+		}
+	}
+	body["buyers"] = buyers
+	body["checked_at_utc"] = encodeTime(params.now)
+	body["partial"] = partial
+	writeJSON(w, http.StatusOK, body)
+}

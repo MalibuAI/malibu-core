@@ -118,8 +118,11 @@ func (s *Service) serveSellerLedger(w http.ResponseWriter, r *http.Request) {
 			if q.TxNonce == nil || *q.TxNonce < 0 {
 				return nil, billing.ErrSellerLedgerInvalid
 			}
-			if err := requireOwned(q.SellerAccountID, q.PayoutID); err != nil {
+			// Sponsored rows carry treasury nonces: only the in-process worker stamps them.
+			if p, err := sl.GetSellerPayout(r.Context(), q.SellerAccountID, q.PayoutID); err != nil {
 				return nil, err
+			} else if p.Mode == "sponsored" {
+				return nil, billing.ErrSellerPayoutStateInvalid
 			}
 			return sl.MarkSellerPayoutSubmitted(r.Context(), q.PayoutID, q.TxHash, *q.TxNonce, now)
 		})

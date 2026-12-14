@@ -984,3 +984,37 @@ func (s *Store) finalizeSellerPayoutPaid(ctx context.Context, pid, expectedFrom,
 		return false, execSellerPayoutUpdate(ctx, c, `UPDATE seller_payouts SET status='paid',failure_reason=?,updated_at_utc=?,paid_at_utc=? WHERE payout_id=? AND status='submitted' AND lower(tx_hash)=?`, rsn, st, st, pid, ntx)
 	})
 }
+
+// ListSponsoredSellerPayoutsForTreasury returns sponsored payouts in status signed by treasury, oldest first.
+func (s *Store) ListSponsoredSellerPayoutsForTreasury(ctx context.Context, status, treasury string, limit int) ([]SellerPayout, error) {
+	status, treasury = strings.TrimSpace(status), strings.ToLower(strings.TrimSpace(treasury))
+	if treasury == "" || (status != SellerPayoutStatusQueued && status != SellerPayoutStatusSubmitted) {
+		return nil, ErrSellerLedgerInvalid
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT `+sellerPayoutCols+` FROM seller_payouts WHERE status=? AND mode='sponsored' AND lower(treasury_address)=? ORDER BY requested_at_utc ASC,payout_id ASC LIMIT ?`, status, treasury, clampSellerListLimit(limit))
+	if err != nil {
+		return nil, slErr("treasury payouts", err)
+	}
+	defer rows.Close()
+	out := make([]SellerPayout, 0)
+	for rows.Next() {
+		p, err := scanSellerPayoutRow(rows.Scan)
+		if err != nil {
+			return nil, slErr("scan treasury payout", err)
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+// MaxSellerTreasuryNonce returns the highest sponsored tx_nonce persisted for treasury, or -1.
+func (s *Store) MaxSellerTreasuryNonce(ctx context.Context, treasury string) (int64, error) {
+	if treasury = strings.ToLower(strings.TrimSpace(treasury)); treasury == "" {
+		return -1, ErrSellerLedgerInvalid
+	}
+	var n int64
+	if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(tx_nonce),-1) FROM seller_payouts WHERE lower(treasury_address)=? AND mode='sponsored' AND status IN ('submitted','paid','failed') AND tx_nonce>=0 AND treasury_address<>''`, treasury).Scan(&n); err != nil {
+		return -1, slErr("treasury nonce", err)
+	}
+	return n, nil
+}

@@ -185,12 +185,16 @@ type Server struct {
 	rateCardDerivedMu      sync.Mutex
 	rateCardDerived        *publicRateCardDerivedCache
 
-	publicModelsMu         sync.Mutex
-	publicModelsPayload    []byte
-	publicModelsExpiresAt  time.Time
-	publicModelsRouterSt   *routerBackendState
-	publicModelsEHBPEnable bool
-	publicModelsFlight     *publicModelsFlight
+	publicModelsMu           sync.Mutex
+	publicModelsPayload      []byte
+	publicModelsExpiresAt    time.Time
+	publicModelsRouterSt     *routerBackendState
+	publicModelsEHBPEnable   bool
+	publicModelsFlight       *publicModelsFlight
+	publicModelsHintID       string
+	publicModelsHintExpires  time.Time
+	publicModelsHintRouterSt *routerBackendState
+	publicModelsHintEHBP     bool
 }
 
 type prepaidObservation struct {
@@ -645,8 +649,10 @@ func addVaryHeaders(h http.Header, names ...string) {
 }
 
 const (
-	maxModelsUpstreamBytes = 4 << 20
-	publicModelsCacheTTL   = 5 * time.Second
+	maxModelsUpstreamBytes             = 4 << 20
+	publicModelsCacheTTL               = 5 * time.Second
+	coordinatorGenericModelNotFoundMsg = "No provider has advertised the requested model. Call GET /v1/models to list currently available models."
+	notFoundHintModelCatalogKey        = "zai-org/glm-5.3-flash-uncensored"
 )
 
 func (s *Server) coordinatorModelsTimeout() time.Duration {
@@ -654,6 +660,82 @@ func (s *Server) coordinatorModelsTimeout() time.Duration {
 		return t
 	}
 	return publicUpstreamTimeout
+}
+
+func extractNotFoundHintModelID(body map[string]any) string {
+	data, ok := body["data"].([]any)
+	if !ok {
+		return ""
+	}
+	for _, item := range data {
+		entry, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		avail, _ := entry["available"].(bool)
+		if !avail {
+			continue
+		}
+		id, _ := entry["id"].(string)
+		id = strings.TrimSpace(id)
+		if id == "" || strings.HasPrefix(strings.ToLower(id), "pool/") {
+			continue
+		}
+		if config.NormalizeModelKey(id) == notFoundHintModelCatalogKey {
+			return id
+		}
+	}
+	return ""
+}
+
+func (s *Server) recordNotFoundHintModelID(hintID string, routerSt *routerBackendState, ehbpEnabled bool) {
+	s.publicModelsMu.Lock()
+	s.publicModelsHintID = hintID
+	s.publicModelsHintExpires = s.now().Add(publicModelsCacheTTL)
+	s.publicModelsHintRouterSt = routerSt
+	s.publicModelsHintEHBP = ehbpEnabled
+	s.publicModelsMu.Unlock()
+}
+
+func (s *Server) cachedNotFoundHintModelID() string {
+	now := s.now()
+	currentRouterSt := s.routerBackend.currentState()
+	currentEHBP := s.cfg.Features.EHBP.Enabled
+	s.publicModelsMu.Lock()
+	defer s.publicModelsMu.Unlock()
+	if s.publicModelsHintID == "" || !now.Before(s.publicModelsHintExpires) {
+		return ""
+	}
+	if s.publicModelsHintRouterSt != currentRouterSt || s.publicModelsHintEHBP != currentEHBP {
+		return ""
+	}
+	return s.publicModelsHintID
+}
+
+func (s *Server) enrichModelNotFoundBody(body []byte) []byte {
+	hintID := s.cachedNotFoundHintModelID()
+	if hintID == "" {
+		return body
+	}
+	var env map[string]any
+	if err := json.Unmarshal(body, &env); err != nil || env == nil {
+		return body
+	}
+	errObj, ok := env["error"].(map[string]any)
+	if !ok || errObj == nil {
+		return body
+	}
+	code, _ := errObj["code"].(string)
+	msg, _ := errObj["message"].(string)
+	if strings.TrimSpace(code) != "model_not_found" || strings.TrimSpace(msg) != coordinatorGenericModelNotFoundMsg {
+		return body
+	}
+	errObj["message"] = "No provider has advertised the requested model. Call GET /v1/models to list currently available models, including " + hintID + "."
+	updated, err := json.Marshal(env)
+	if err != nil {
+		return body
+	}
+	return updated
 }
 
 func (s *Server) cachedPublicModelsLocked(now time.Time) ([]byte, bool) {
@@ -878,6 +960,9 @@ func (s *Server) buildModelsPayload(ctx context.Context, reqID string, r *http.R
 	}
 	if poolID == "" && s.cfg.Features.PublishPublicModelIDs() {
 		publishPublicModelIDs(body, &disclosure)
+	}
+	if poolID == "" && !authn.Demo && authn.WalletSession == nil && (authn.Bearer == nil || !s.isWholesaleAccount(authn.Bearer.AccountID)) {
+		s.recordNotFoundHintModelID(extractNotFoundHintModelID(body), s.routerBackend.currentState(), s.cfg.Features.EHBP.Enabled)
 	}
 	body["tier1_disclosure"] = disclosure
 	body["onboarding"] = modelsOnboardingMetadata()
@@ -3348,9 +3433,9 @@ func setRateLimitHeaders(w http.ResponseWriter, limit, remaining, reset int64) {
 // at X-RateLimit-Reset, so a retry cannot succeed now.
 const quotaRefusedErrorType = "insufficient_quota"
 
-// malibuPlansOffer carries the verified DeepSeek Official API market price
-// anchor and strictly uses "Malibu Plans" across quota/balance conversion copy.
-const malibuPlansOffer = "Get DeepSeek V4.1 Flash from $0.014/$0.105 per 1M (95% off DeepSeek's $0.30/$1.20 official API) on Malibu Plans (Starter $9, Builder $19, Pro $49, Max $149) at https://malibu.tech/plans - top up via card, Base USDC, or Tron USDT and keep 100% as non-expiring credits"
+// malibuPlansOffer leads with uncensored and frontier models on Malibu Plans
+// without hardcoding per-token rate-card prices or legacy plan names.
+const malibuPlansOffer = "Unlock uncensored and frontier models (GLM 5.3 Flash Uncensored, DeepSeek V4.1 Flash, and more) on Malibu Plans (Starter Plan $9, Builder Plan $19, Pro Plan $49, Max Plan $149) at https://malibu.tech/plans. Top up via card, Base USDC, or Tron USDT and keep 100% as non-expiring credits"
 
 func writeQuotaExhausted(w http.ResponseWriter, decision storage.QuotaDecision) {
 	setRateLimitHeaders(w, decision.LimitTokens, decision.RemainingTokens, decision.ResetUnix)

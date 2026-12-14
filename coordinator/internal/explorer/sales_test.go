@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/augstar/macprovider-coordinator/internal/billing"
 	"github.com/augstar/macprovider-coordinator/internal/config"
 )
 
@@ -194,6 +195,24 @@ func TestSalesSummaryAggregatesPrepaidRails(t *testing.T) {
 	if body["excluded_accounts"] != float64(1) || body["partial"] != false {
 		t.Fatalf("meta: excluded=%v partial=%v", body["excluded_accounts"], body["partial"])
 	}
+
+	// Verify Store.Sales balances.spent_credits matches billing.Store.PrepaidBalanceFor
+	// summed across all non-excluded accounts (proving zero double-counting).
+	bStore, err := billing.NewStore(db)
+	if err != nil {
+		t.Fatalf("billing.NewStore: %v", err)
+	}
+	var wantSpent int64
+	for _, acct := range []string{"acct_a", "acct_b", "acct_c", "acct_free"} {
+		bal, err := bStore.PrepaidBalanceFor(context.Background(), acct)
+		if err != nil {
+			t.Fatalf("PrepaidBalanceFor(%s): %v", acct, err)
+		}
+		wantSpent += bal.SpentCredits
+	}
+	if balances["spent_credits"] != float64(wantSpent) {
+		t.Fatalf("balances.spent_credits=%v want sum(PrepaidBalanceFor)=%v", balances["spent_credits"], wantSpent)
+	}
 }
 
 func TestSalesWithoutExclusionCountsEveryAccount(t *testing.T) {
@@ -222,8 +241,8 @@ func TestSalesRequiresBearerAndRejectsBadParams(t *testing.T) {
 	if resp := requestExplorer(t, h, http.MethodGet, "/admin/explorer/sales", ""); resp.Code != http.StatusUnauthorized {
 		t.Fatalf("no bearer status=%d", resp.Code)
 	}
-	if resp := requestExplorer(t, h, http.MethodPost, "/admin/explorer/sales", "operator-key"); resp.Code == http.StatusOK {
-		t.Fatalf("POST accepted")
+	if resp := requestExplorer(t, h, http.MethodPost, "/admin/explorer/sales", "operator-key"); resp.Code != http.StatusNotFound {
+		t.Fatalf("POST status=%d want 404", resp.Code)
 	}
 	for _, q := range []string{
 		"include_gateway=maybe",

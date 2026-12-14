@@ -632,3 +632,123 @@ func TestMediaBillingRefusesRoutedRequestID(t *testing.T) {
 		t.Fatalf("oversized list limit: %v", err)
 	}
 }
+
+func TestMediaBillingCryptoOnlyEnforcementAndHeadroom(t *testing.T) {
+	store := openMediaTestStore(t)
+	ctx := context.Background()
+	card := testMediaRateCard()
+	card["img-crypto"] = config.MediaRateCardEntry{
+		Kind:       config.MediaKindImage,
+		CryptoOnly: true,
+		Images:     []config.MediaImageRate{{Size: "1024x1024", Quality: "standard", CreditsPerImage: 100}},
+	}
+	if err := card.Validate(); err != nil {
+		t.Fatalf("validate crypto card: %v", err)
+	}
+	store.SetMediaRateCard(card)
+
+	day := mediaTestNow.Format("2006-01-02")
+
+	// 1. Daily allowance account must be rejected (both explicit allowance and auto).
+	seedAllowanceGrant(t, store, "acct-allow", day, 1_000)
+	for _, funding := range []string{RoutedFundingAllowance, RoutedFundingAuto} {
+		_, err := store.AdmitMediaHold(ctx, MediaHoldAdmission{
+			AccountID: "acct-allow", RequestID: "c-allow-" + funding, Model: "img-crypto", Kind: "image",
+			Size: "1024x1024", Quality: "standard", Units: 1, Funding: funding, Now: mediaTestNow,
+		})
+		if !errors.Is(err, ErrMediaCryptoFundingRequired) {
+			t.Fatalf("allowance (%s) on crypto_only: err = %v, want ErrMediaCryptoFundingRequired", funding, err)
+		}
+	}
+
+	// 2. Promo-only account must be rejected.
+	if err := store.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		_, err := grantPromoCreditsTx(ctx, conn, "acct-promo", "admin_grant", 1_000, "c-promo-1", "{}", mediaTestNow)
+		return err
+	}); err != nil {
+		t.Fatalf("grant promo: %v", err)
+	}
+	if _, err := store.AdmitMediaHold(ctx, MediaHoldAdmission{
+		AccountID: "acct-promo", RequestID: "c-promo", Model: "img-crypto", Kind: "image",
+		Size: "1024x1024", Quality: "standard", Units: 1, Funding: RoutedFundingPrepaid, Now: mediaTestNow,
+	}); !errors.Is(err, ErrMediaCryptoFundingRequired) {
+		t.Fatalf("promo-only on crypto_only: err = %v, want ErrMediaCryptoFundingRequired", err)
+	}
+
+	// 3. Stripe-only account must be rejected.
+	if _, err := store.BindStripeCustomer(ctx, "acct-stripe", "cus_only", mediaTestNow); err != nil {
+		t.Fatalf("BindStripeCustomer: %v", err)
+	}
+	if _, err := store.CreditStripeDeposit(ctx, StripeDepositInput{
+		EventID: "evt_stripe_only", EventType: "checkout.session.completed", PaymentIntentID: "pi_only",
+		AccountID: "acct-stripe", StripeCustomerID: "cus_only", AmountCredits: 5_000,
+	}, mediaTestNow); err != nil {
+		t.Fatalf("CreditStripeDeposit: %v", err)
+	}
+	if _, err := store.AdmitMediaHold(ctx, MediaHoldAdmission{
+		AccountID: "acct-stripe", RequestID: "c-stripe", Model: "img-crypto", Kind: "image",
+		Size: "1024x1024", Quality: "standard", Units: 1, Funding: RoutedFundingAuto, Now: mediaTestNow,
+	}); !errors.Is(err, ErrMediaCryptoFundingRequired) {
+		t.Fatalf("stripe-only on crypto_only: err = %v, want ErrMediaCryptoFundingRequired", err)
+	}
+
+	// 4. Mixed account ($5000 Stripe + $250 Crypto + $500 Promo):
+	// Only up to $250 may be held/charged on crypto_only; promo & Stripe are untouched.
+	seedPrepaidAccount(t, store, "acct-mixed", 250)
+	if _, err := store.BindStripeCustomer(ctx, "acct-mixed", "cus_mixed", mediaTestNow); err != nil {
+		t.Fatalf("BindStripeCustomer mixed: %v", err)
+	}
+	if _, err := store.CreditStripeDeposit(ctx, StripeDepositInput{
+		EventID: "evt_mixed", EventType: "checkout.session.completed", PaymentIntentID: "pi_mixed",
+		AccountID: "acct-mixed", StripeCustomerID: "cus_mixed", AmountCredits: 5_000,
+	}, mediaTestNow); err != nil {
+		t.Fatalf("CreditStripeDeposit mixed: %v", err)
+	}
+	if err := store.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		_, err := grantPromoCreditsTx(ctx, conn, "acct-mixed", "admin_grant", 500, "c-mixed-promo-1", "{}", mediaTestNow)
+		return err
+	}); err != nil {
+		t.Fatalf("grant promo mixed: %v", err)
+	}
+
+	// Two 100-credit holds consume 200 of 250 crypto headroom; a third 100-credit hold fails cleanly.
+	h1, err := store.AdmitMediaHold(ctx, MediaHoldAdmission{
+		AccountID: "acct-mixed", RequestID: "c-m1", Model: "img-crypto", Kind: "image",
+		Size: "1024x1024", Quality: "standard", Units: 1, Funding: RoutedFundingAuto, Now: mediaTestNow,
+	})
+	if err != nil || !h1.CryptoOnly || h1.Funding != RoutedFundingPrepaid {
+		t.Fatalf("mixed hold 1 = %+v, %v", h1, err)
+	}
+	h2, err := store.AdmitMediaHold(ctx, MediaHoldAdmission{
+		AccountID: "acct-mixed", RequestID: "c-m2", Model: "img-crypto", Kind: "image",
+		Size: "1024x1024", Quality: "standard", Units: 1, Funding: RoutedFundingAuto, Now: mediaTestNow,
+	})
+	if err != nil {
+		t.Fatalf("mixed hold 2 = %v", err)
+	}
+	if _, err := store.AdmitMediaHold(ctx, MediaHoldAdmission{
+		AccountID: "acct-mixed", RequestID: "c-m3", Model: "img-crypto", Kind: "image",
+		Size: "1024x1024", Quality: "standard", Units: 1, Funding: RoutedFundingAuto, Now: mediaTestNow,
+	}); !errors.Is(err, ErrMediaCryptoFundingRequired) {
+		t.Fatalf("concurrent hold over crypto headroom: err = %v, want ErrMediaCryptoFundingRequired", err)
+	}
+
+	// Settle h1 succeeded (100 debited from crypto headroom), fail h2 (0 debited).
+	if _, err := store.CloseMediaHold(ctx, MediaCloseInput{HoldID: h1.HoldID, Outcome: MediaOutcomeSucceeded, DeliveredUnits: 1, Now: mediaTestNow}); err != nil {
+		t.Fatalf("close h1: %v", err)
+	}
+	if _, err := store.CloseMediaHold(ctx, MediaCloseInput{HoldID: h2.HoldID, Outcome: MediaOutcomeFailed, Now: mediaTestNow}); err != nil {
+		t.Fatalf("close h2: %v", err)
+	}
+	var headroom int64
+	if err := store.db.QueryRowContext(ctx, `SELECT remaining_credits FROM prepaid_crypto_headroom WHERE account_id = 'acct-mixed'`).Scan(&headroom); err != nil {
+		t.Fatalf("read crypto headroom: %v", err)
+	}
+	if headroom != 150 {
+		t.Fatalf("crypto headroom after 100 charge + 100 refund = %d, want 150", headroom)
+	}
+	// Promo credits remained 100% untouched.
+	if b := mustBalance(t, store, "acct-mixed"); b.PromoAvailable() != 500 || b.PromoSpent != 0 {
+		t.Fatalf("promo balance modified by crypto_only: %+v", b)
+	}
+}

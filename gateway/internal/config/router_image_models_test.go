@@ -72,3 +72,41 @@ func TestMediaModelsRejectReservedKeys(t *testing.T) {
 		}
 	}
 }
+
+func TestMediaModelsAllowedAccountsValidationAndMatching(t *testing.T) {
+	goodImg := RouterBackendImageModelConfig{
+		ID: "partner/img", UpstreamID: "up", Sizes: []string{"1024x1024"}, Qualities: []string{"standard"}, MaxImages: 1,
+		AllowedAccounts: []string{"acct_partner_a", "acct_partner_b"},
+	}
+	if !goodImg.IsRestricted() || !goodImg.AllowsAccount("acct_partner_a") || goodImg.AllowsAccount("acct_other") || goodImg.AllowsAccount("") {
+		t.Fatalf("AllowsAccount mismatch on restricted image model")
+	}
+	unrestricted := RouterBackendImageModelConfig{ID: "pub/img", UpstreamID: "up", Sizes: []string{"1024x1024"}, Qualities: []string{"standard"}, MaxImages: 1}
+	if unrestricted.IsRestricted() || !unrestricted.AllowsAccount("") || !unrestricted.AllowsAccount("acct_other") {
+		t.Fatalf("unrestricted image model should allow all accounts")
+	}
+	if err := ValidateRouterBackendImageModels(RouterBackendConfig{ImageModels: []RouterBackendImageModelConfig{goodImg}}); err != nil {
+		t.Fatalf("valid allowed_accounts rejected: %v", err)
+	}
+	for name, bad := range map[string][]string{
+		"empty entry": {"acct_a", ""},
+		"whitespace":  {" acct_a"},
+		"duplicate":   {"acct_a", "acct_a"},
+		"too long":    {strings.Repeat("a", maxMediaAllowedAccountBytes+1)},
+	} {
+		m := goodImg
+		m.AllowedAccounts = bad
+		if err := ValidateRouterBackendImageModels(RouterBackendConfig{ImageModels: []RouterBackendImageModelConfig{m}}); err == nil {
+			t.Errorf("%s: accepted invalid allowed_accounts", name)
+		}
+	}
+	tooMany := make([]string, maxMediaAllowedAccounts+1)
+	for i := range tooMany {
+		tooMany[i] = strings.Repeat("a", 5) + string(rune('a'+i%26)) + string(rune('0'+i/26))
+	}
+	m := goodImg
+	m.AllowedAccounts = tooMany
+	if err := ValidateRouterBackendImageModels(RouterBackendConfig{ImageModels: []RouterBackendImageModelConfig{m}}); err == nil {
+		t.Fatal("accepted more than max allowed_accounts")
+	}
+}

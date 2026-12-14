@@ -326,6 +326,15 @@ func (s *Server) anyVideoInputReferenceEnabled() bool {
 	return false
 }
 
+func (s *Server) anyVideoInputReferenceEnabledForAccount(accountID string) bool {
+	for _, m := range s.routerBackend.cfg.VideoModels {
+		if m.AllowsAccount(accountID) && s.videoInputReferenceEnabled(m) {
+			return true
+		}
+	}
+	return false
+}
+
 // errCreateBodyTooLarge is returned by createBodyLimit past its limit.
 var errCreateBodyTooLarge = errors.New("request body too large")
 

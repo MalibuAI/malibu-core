@@ -167,7 +167,7 @@ type mediaRefusal struct {
 func mediaRefusalKey(code string, req mediaBillingAdmitRequest) string {
 	price := "\x00" + req.Model + "\x00" + req.Size + "\x00" + req.Quality
 	switch code {
-	case "insufficient_balance", "allowance_exhausted", "media_billing_unsupported":
+	case "insufficient_balance", "crypto_funding_required", "allowance_exhausted", "media_billing_unsupported":
 		return "acct\x00" + req.AccountID + price
 	case "key_budget_exceeded":
 		return "key\x00" + req.AccountID + "\x00" + req.KeyID + price
@@ -180,7 +180,7 @@ func mediaRefusalKey(code string, req mediaBillingAdmitRequest) string {
 // mediaRefusalNeedsUnits reports a refusal that depends on the size of the
 // hold (units x price), not only on the account or model.
 func mediaRefusalNeedsUnits(code string) bool {
-	return code == "insufficient_balance" || code == "allowance_exhausted" || code == "key_budget_exceeded"
+	return code == "insufficient_balance" || code == "crypto_funding_required" || code == "allowance_exhausted" || code == "key_budget_exceeded"
 }
 
 func (s *Server) rememberMediaRefusal(req mediaBillingAdmitRequest, berr *mediaBillingError) {
@@ -204,7 +204,7 @@ func (s *Server) rememberMediaRefusal(req mediaBillingAdmitRequest, berr *mediaB
 
 // cachedMediaRefusal returns a still-valid refusal for this admit.
 func (s *Server) cachedMediaRefusal(req mediaBillingAdmitRequest) *mediaBillingError {
-	for _, code := range []string{"insufficient_balance", "key_budget_exceeded", "media_model_unpriced"} {
+	for _, code := range []string{"insufficient_balance", "crypto_funding_required", "key_budget_exceeded", "media_model_unpriced"} {
 		key := mediaRefusalKey(code, req)
 		v, ok := s.mediaRefusals.Load(key)
 		if !ok {
@@ -228,7 +228,7 @@ func (s *Server) cachedMediaRefusal(req mediaBillingAdmitRequest) *mediaBillingE
 // the stored hold before any of these checks).
 func mediaAdmitRefusalIsFinal(code string) bool {
 	switch code {
-	case "insufficient_balance", "key_budget_exceeded", "model_not_allowed_for_key", "allowance_exhausted",
+	case "insufficient_balance", "crypto_funding_required", "key_budget_exceeded", "model_not_allowed_for_key", "allowance_exhausted",
 		"media_model_unpriced", "media_billing_unsupported", "invalid_request", "invalid_request_body":
 		return true
 	}

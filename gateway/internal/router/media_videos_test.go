@@ -817,3 +817,72 @@ func TestVideoPollerWithoutModelsStillCloses(t *testing.T) {
 		t.Fatalf("job past its deadline with no models = %+v closes %+v", got, vr.closes)
 	}
 }
+
+func TestVideoRestrictedModelSafetyAndCryptoOnly(t *testing.T) {
+	vr := newVideoRig(t, func(c *config.Config) {
+		c.Public.BaseURL = inputRefTestBase + "/"
+		c.RouterBackend.VideoModels[0].InputReference = true
+		c.RouterBackend.VideoModels = append(c.RouterBackend.VideoModels, config.RouterBackendVideoModelConfig{
+			ID: "partner/uncensored-vid", UpstreamID: "up-partner-vid",
+			Sizes: []string{"1280x720"}, Seconds: []int{5}, TimeoutSeconds: 600,
+			InputReference: true, AllowedAccounts: []string{"acct-partner"},
+		})
+	})
+	partnerKey := createAccountAndKey(t, vr.store, vr.cfg, "acct-partner")
+
+	// Non-allowlisted caller gets 404 on JSON create and never reserves start-frame RAM on multipart create.
+	rec := vr.create(`{"model":"partner/uncensored-vid","prompt":"mountain sunset"}`)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("non-allowlisted video status = %d, want 404 (%s)", rec.Code, rec.Body.String())
+	}
+	assertErrorCode(t, rec.Body.String(), "video_model_not_found")
+
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	_ = mw.WriteField("model", "partner/uncensored-vid")
+	_ = mw.WriteField("prompt", "ocean waves")
+	fw, _ := mw.CreateFormFile("input_reference", "frame.png")
+	_, _ = fw.Write(framePNG(t))
+	_ = mw.Close()
+	mrec := vr.do(http.MethodPost, "/v1/videos", vr.key, mw.FormDataContentType(), &buf)
+	if mrec.Code != http.StatusNotFound {
+		t.Fatalf("non-allowlisted multipart video status = %d (%s)", mrec.Code, mrec.Body.String())
+	}
+	assertErrorCode(t, mrec.Body.String(), "video_model_not_found")
+	if b, n := vr.srv.inputRefs.stats(); b != 0 || n != 0 {
+		t.Fatalf("non-allowlisted multipart create leaked start-frame RAM: bytes=%d frames=%d", b, n)
+	}
+	if len(vr.admits) != 0 || len(vr.up.creates) != 0 {
+		t.Fatalf("non-allowlisted create touched billing or upstream")
+	}
+
+	// Legal safety floor blocks with 400 content_policy_violation, releasing start-frame RAM with zero billing calls.
+	var sbuf bytes.Buffer
+	smw := multipart.NewWriter(&sbuf)
+	_ = smw.WriteField("model", "partner/uncensored-vid")
+	_ = smw.WriteField("prompt", "14yo teen naked dancing")
+	sfw, _ := smw.CreateFormFile("input_reference", "frame.png")
+	_, _ = sfw.Write(framePNG(t))
+	_ = smw.Close()
+	srec := vr.do(http.MethodPost, "/v1/videos", partnerKey, smw.FormDataContentType(), &sbuf)
+	if srec.Code != http.StatusBadRequest {
+		t.Fatalf("safety video status = %d (%s)", srec.Code, srec.Body.String())
+	}
+	assertErrorCode(t, srec.Body.String(), "content_policy_violation")
+	if b, n := vr.srv.inputRefs.stats(); b != 0 || n != 0 {
+		t.Fatalf("safety-blocked create leaked start-frame RAM: bytes=%d frames=%d", b, n)
+	}
+	if len(vr.admits) != 0 || len(vr.up.creates) != 0 {
+		t.Fatalf("safety-blocked create touched billing or upstream")
+	}
+
+	// Coordinator crypto_funding_required maps cleanly to HTTP 402 crypto_funding_required.
+	vr.admitFn = func(a mediaBillingAdmitRequest, attempt int) (int, any) {
+		return http.StatusPaymentRequired, map[string]any{"error": map[string]string{"code": "crypto_funding_required", "message": "crypto required"}}
+	}
+	crec := vr.do(http.MethodPost, "/v1/videos", partnerKey, "application/json", strings.NewReader(`{"model":"partner/uncensored-vid","prompt":"clean sunset"}`))
+	if crec.Code != http.StatusPaymentRequired {
+		t.Fatalf("crypto_funding_required video status = %d (%s)", crec.Code, crec.Body.String())
+	}
+	assertErrorCode(t, crec.Body.String(), "crypto_funding_required")
+}

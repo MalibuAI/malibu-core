@@ -40,9 +40,10 @@ type mediaRateCardVideoRow struct {
 }
 
 type mediaRateCardModel struct {
-	Kind   string                  `json:"kind"`
-	Images []mediaRateCardImageRow `json:"images,omitempty"`
-	Videos []mediaRateCardVideoRow `json:"videos,omitempty"`
+	Kind       string                  `json:"kind"`
+	CryptoOnly bool                    `json:"crypto_only,omitempty"`
+	Images     []mediaRateCardImageRow `json:"images,omitempty"`
+	Videos     []mediaRateCardVideoRow `json:"videos,omitempty"`
 }
 
 type mediaRateCardResponse struct {
@@ -71,7 +72,7 @@ func buildMediaRateCardResponse(card config.MediaRateCard, usdPerMillionCredits 
 		Models:               make(map[string]mediaRateCardModel, len(card)),
 	}
 	for model, e := range card {
-		m := mediaRateCardModel{Kind: e.Kind}
+		m := mediaRateCardModel{Kind: e.Kind, CryptoOnly: e.CryptoOnly}
 		switch e.Kind {
 		case config.MediaKindImage:
 			m.Images = make([]mediaRateCardImageRow, 0, len(e.Images))

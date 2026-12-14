@@ -205,6 +205,15 @@ func (s *Server) imageModels() []config.RouterBackendImageModelConfig {
 	return s.routerBackend.cfg.ImageModels
 }
 
+func (s *Server) anyVisibleImageModel(accountID string) bool {
+	for _, m := range s.imageModels() {
+		if m.AllowsAccount(accountID) {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Server) matchImageModel(model string) (config.RouterBackendImageModelConfig, bool) {
 	if config.IsPoolModelID(model) {
 		return config.RouterBackendImageModelConfig{}, false
@@ -224,6 +233,14 @@ func (s *Server) matchImageModel(model string) (config.RouterBackendImageModelCo
 		}
 	}
 	return config.RouterBackendImageModelConfig{}, false
+}
+
+func (s *Server) matchImageModelForAccount(model, accountID string) (config.RouterBackendImageModelConfig, bool) {
+	m, ok := s.matchImageModel(model)
+	if !ok || !m.AllowsAccount(accountID) {
+		return config.RouterBackendImageModelConfig{}, false
+	}
+	return m, true
 }
 
 func (s *Server) handleImageGenerations(w http.ResponseWriter, r *http.Request) {
@@ -329,7 +346,7 @@ func (s *Server) handleImages(w http.ResponseWriter, r *http.Request, edit bool)
 	if !ok {
 		return
 	}
-	if len(s.imageModels()) == 0 {
+	if !s.anyVisibleImageModel(validation.AccountID) {
 		writeError(w, http.StatusNotFound, "invalid_request_error", "image_model_not_found", "No image generation models are available")
 		return
 	}
@@ -384,9 +401,9 @@ func (s *Server) handleImages(w http.ResponseWriter, r *http.Request, edit bool)
 	var job imageJob
 	var reqErr *imageRequestError
 	if edit {
-		job, reqErr = s.parseImageEdit(w, r)
+		job, reqErr = s.parseImageEdit(w, r, validation.AccountID)
 	} else {
-		job, reqErr = s.parseImageGeneration(w, r)
+		job, reqErr = s.parseImageGeneration(w, r, validation.AccountID)
 	}
 	if reqErr != nil {
 		// Keep the read deadline and drop the connection, so an unread
@@ -434,7 +451,7 @@ type imageGenerationBody struct {
 	User              *string `json:"user"`
 }
 
-func (s *Server) parseImageGeneration(w http.ResponseWriter, r *http.Request) (imageJob, *imageRequestError) {
+func (s *Server) parseImageGeneration(w http.ResponseWriter, r *http.Request, accountID string) (imageJob, *imageRequestError) {
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, imageGenerationsMaxBody))
 	if err != nil {
 		drainIfMaxBytesExceeded(w, r, err, imageGenerationsMaxBody+1)
@@ -457,7 +474,7 @@ func (s *Server) parseImageGeneration(w http.ResponseWriter, r *http.Request) (i
 		responseFormat: body.ResponseFormat, outputFormat: body.OutputFormat, background: body.Background,
 		moderation: body.Moderation, style: body.Style,
 	}
-	return s.buildImageJob(fields, false)
+	return s.buildImageJob(fields, false, accountID)
 }
 
 type imageFields struct {
@@ -484,8 +501,8 @@ func optionalImageToken(v *string, allowed map[string]bool, name string) (string
 	return t, nil
 }
 
-func (s *Server) buildImageJob(f imageFields, edit bool) (imageJob, *imageRequestError) {
-	model, ok := s.matchImageModel(f.model)
+func (s *Server) buildImageJob(f imageFields, edit bool, accountID string) (imageJob, *imageRequestError) {
+	model, ok := s.matchImageModelForAccount(f.model, accountID)
 	if !ok {
 		return imageJob{}, &imageRequestError{status: http.StatusNotFound, typ: "invalid_request_error", code: "image_model_not_found", msg: "Unknown image model"}
 	}
@@ -498,6 +515,9 @@ func (s *Server) buildImageJob(f imageFields, edit bool) (imageJob, *imageReques
 	}
 	if len(prompt) > imagePromptMaxBytes {
 		return imageJob{}, badImageRequest(fmt.Sprintf("prompt must be at most %d bytes of UTF-8 text", imagePromptMaxBytes))
+	}
+	if safetyErr := checkMediaLegalSafetyFloor(prompt); safetyErr != nil {
+		return imageJob{}, safetyErr
 	}
 	job := imageJob{model: model, edit: edit, prompt: prompt, n: 1, size: model.Sizes[0], quality: model.Qualities[0]}
 	if f.n != nil {
@@ -543,7 +563,7 @@ func (s *Server) buildImageJob(f imageFields, edit bool) (imageJob, *imageReques
 	return job, nil
 }
 
-func (s *Server) parseImageEdit(w http.ResponseWriter, r *http.Request) (imageJob, *imageRequestError) {
+func (s *Server) parseImageEdit(w http.ResponseWriter, r *http.Request, accountID string) (imageJob, *imageRequestError) {
 	mediaType, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil || mediaType != "multipart/form-data" || params["boundary"] == "" {
 		return imageJob{}, badImageRequest("image edits must be sent as multipart/form-data")
@@ -627,7 +647,7 @@ func (s *Server) parseImageEdit(w http.ResponseWriter, r *http.Request) (imageJo
 	if len(images) == 0 {
 		return imageJob{}, badImageRequest("at least one image is required")
 	}
-	job, reqErr := s.buildImageJob(f, true)
+	job, reqErr := s.buildImageJob(f, true, accountID)
 	if reqErr != nil {
 		return imageJob{}, reqErr
 	}
@@ -757,6 +777,8 @@ func (s *Server) callMediaBilling(ctx context.Context, path string, payload any,
 		e.status, e.typ, e.code, e.msg = http.StatusBadRequest, "invalid_request_error", "media_model_unpriced", "This image model, size and quality has no active price"
 	case "insufficient_balance", "key_budget_exceeded", "allowance_exhausted":
 		e.status, e.typ, e.code, e.msg = buyerBalanceRefusal(env.Error.Code, "image generation")
+	case "crypto_funding_required":
+		e.status, e.typ, e.code, e.msg = http.StatusPaymentRequired, "insufficient_balance", "crypto_funding_required", "This model requires a crypto-funded prepaid balance; card-funded credits cannot be used"
 	case "model_not_allowed_for_key":
 		e.status, e.typ, e.code, e.msg = http.StatusForbidden, "permission_error", "model_not_allowed_for_key", keyModelNotAllowedMessage
 	case "media_billing_unsupported":

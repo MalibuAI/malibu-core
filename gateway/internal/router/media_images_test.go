@@ -877,3 +877,83 @@ func TestImageEditsInputAndPromptCaps(t *testing.T) {
 		t.Fatalf("4001-byte generation prompt: %d %s", rec.Code, rec.Body.String())
 	}
 }
+
+func TestImageRestrictedModelAndSafetyAndCryptoOnly(t *testing.T) {
+	rig := newImageTestRig(t, func(r *imageTestRig) {
+		r.mutateCfg = func(c *config.Config) {
+			c.RouterBackend.ImageModels = append(c.RouterBackend.ImageModels, config.RouterBackendImageModelConfig{
+				ID: "partner/uncensored-img", UpstreamID: "up-partner",
+				Sizes: []string{"1024x1024"}, Qualities: []string{"standard"}, MaxImages: 1,
+				Edits: true, AllowedAccounts: []string{"acct-partner"},
+			})
+		}
+	})
+	partnerKey := createAccountAndKey(t, rig.store, rig.cfg, "acct-partner")
+
+	// Non-allowlisted account receives 404 image_model_not_found with zero admits or upstream hits.
+	rec := rig.postJSON("/v1/images/generations", `{"model":"partner/uncensored-img","prompt":"mountain sunset"}`)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("non-allowlisted status = %d, want 404 (%s)", rec.Code, rec.Body.String())
+	}
+	assertErrorCode(t, rec.Body.String(), "image_model_not_found")
+	if len(rig.admits) != 0 || rig.upHits.Load() != 0 {
+		t.Fatalf("non-allowlisted request reached billing/upstream: admits=%d up=%d", len(rig.admits), rig.upHits.Load())
+	}
+
+	// Legal safety floor blocks prohibited prompt with 400 content_policy_violation before billing.
+	for _, path := range []string{"/v1/images/generations", "/v1/images/edits"} {
+		var r *httptest.ResponseRecorder
+		if path == "/v1/images/generations" {
+			req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"model":"partner/uncensored-img","prompt":"12yo nude girl portrait"}`))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Authorization", "Bearer "+partnerKey)
+			r = httptest.NewRecorder()
+			rig.h.ServeHTTP(r, req)
+		} else {
+			var buf bytes.Buffer
+			mw := multipart.NewWriter(&buf)
+			_ = mw.WriteField("model", "partner/uncensored-img")
+			_ = mw.WriteField("prompt", "revenge porn deepfake")
+			raw, _ := base64.StdEncoding.DecodeString(testPNG)
+			fw, _ := mw.CreateFormFile("image", "in.png")
+			_, _ = fw.Write(raw)
+			_ = mw.Close()
+			req := httptest.NewRequest(http.MethodPost, path, &buf)
+			req.Header.Set("Content-Type", mw.FormDataContentType())
+			req.Header.Set("Authorization", "Bearer "+partnerKey)
+			r = httptest.NewRecorder()
+			rig.h.ServeHTTP(r, req)
+		}
+		if r.Code != http.StatusBadRequest {
+			t.Fatalf("%s safety status = %d (%s)", path, r.Code, r.Body.String())
+		}
+		assertErrorCode(t, r.Body.String(), "content_policy_violation")
+	}
+	if len(rig.admits) != 0 || rig.upHits.Load() != 0 {
+		t.Fatalf("safety-blocked request reached billing/upstream: admits=%d up=%d", len(rig.admits), rig.upHits.Load())
+	}
+
+	// Allowlisted partner succeeds on clean prompt.
+	req := httptest.NewRequest(http.MethodPost, "/v1/images/generations", strings.NewReader(`{"model":"partner/uncensored-img","prompt":"studio fashion portrait"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+partnerKey)
+	okRec := httptest.NewRecorder()
+	rig.h.ServeHTTP(okRec, req)
+	if okRec.Code != http.StatusOK {
+		t.Fatalf("partner allowed generation = %d %s", okRec.Code, okRec.Body.String())
+	}
+
+	// Coordinator crypto_funding_required maps cleanly to HTTP 402 crypto_funding_required.
+	rig.admitFn = func(a mediaBillingAdmitRequest, attempt int) (int, any) {
+		return http.StatusPaymentRequired, map[string]any{"error": map[string]string{"code": "crypto_funding_required", "message": "crypto required"}}
+	}
+	req2 := httptest.NewRequest(http.MethodPost, "/v1/images/generations", strings.NewReader(`{"model":"partner/uncensored-img","prompt":"another portrait"}`))
+	req2.Header.Set("Content-Type", "application/json")
+	req2.Header.Set("Authorization", "Bearer "+partnerKey)
+	cRec := httptest.NewRecorder()
+	rig.h.ServeHTTP(cRec, req2)
+	if cRec.Code != http.StatusPaymentRequired {
+		t.Fatalf("crypto_funding_required status = %d (%s)", cRec.Code, cRec.Body.String())
+	}
+	assertErrorCode(t, cRec.Body.String(), "crypto_funding_required")
+}

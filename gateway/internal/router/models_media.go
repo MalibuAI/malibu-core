@@ -18,7 +18,7 @@ import (
 //
 // pricing, when non-nil, is called once and only when there is a media
 // model to list; its table adds `pricing` to the entries it prices.
-func (s *Server) mergeRouterMediaModels(body map[string]any, poolID string, pricing func() *mediaPricing) {
+func (s *Server) mergeRouterMediaModels(body map[string]any, poolID, viewerAccountID string, pricing func() *mediaPricing) {
 	if s.routerBackend == nil || !s.cfg.RouterBackend.Enabled || poolID != "" || body == nil {
 		return
 	}
@@ -81,6 +81,9 @@ func (s *Server) mergeRouterMediaModels(body map[string]any, poolID string, pric
 	}
 	pending := make([]mediaEntry, 0, len(images)+len(videos))
 	for _, m := range images {
+		if m.IsRestricted() && !m.AllowsAccount(viewerAccountID) {
+			continue
+		}
 		m := m
 		pending = append(pending, mediaEntry{id: m.ID, aliases: m.Aliases, build: func(aliases []string) map[string]any {
 			entry := imageModelEntry(m, created, aliases)
@@ -91,6 +94,9 @@ func (s *Server) mergeRouterMediaModels(body map[string]any, poolID string, pric
 		}})
 	}
 	for _, m := range videos {
+		if m.IsRestricted() && !m.AllowsAccount(viewerAccountID) {
+			continue
+		}
 		m := m
 		pending = append(pending, mediaEntry{id: m.ID, aliases: m.Aliases, build: func(aliases []string) map[string]any {
 			entry := videoModelEntry(m, created, aliases, s.videoInputReferenceEnabled(m))

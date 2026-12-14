@@ -943,8 +943,12 @@ func (s *Server) buildModelsPayload(ctx context.Context, reqID string, r *http.R
 	sanitizeModelsResponse(body, poolID)
 	annotateModelOutputLimits(body, s.cfg.Limits, authn.Demo)
 	if !authn.Demo && authn.WalletSession == nil && (authn.Bearer == nil || !s.isWholesaleAccount(authn.Bearer.AccountID)) {
+		viewerAccountID := ""
+		if authn.Bearer != nil {
+			viewerAccountID = authn.Bearer.AccountID
+		}
 		s.mergeRouterBackendModels(body, poolID, false)
-		s.mergeRouterMediaModels(body, poolID, s.currentMediaPricing)
+		s.mergeRouterMediaModels(body, poolID, viewerAccountID, s.currentMediaPricing)
 	}
 	// Strip/omit capabilities.ehbp after merging routed models: disabled gateways
 	// answer EHBP requests 404 ehbp_disabled, and routes without EHBP support
@@ -961,7 +965,7 @@ func (s *Server) buildModelsPayload(ctx context.Context, reqID string, r *http.R
 	if poolID == "" && s.cfg.Features.PublishPublicModelIDs() {
 		publishPublicModelIDs(body, &disclosure)
 	}
-	if poolID == "" && !authn.Demo && authn.WalletSession == nil && (authn.Bearer == nil || !s.isWholesaleAccount(authn.Bearer.AccountID)) {
+	if poolID == "" && !authn.Demo && authn.WalletSession == nil && authn.Bearer == nil {
 		s.recordNotFoundHintModelID(extractNotFoundHintModelID(body), s.routerBackend.currentState(), s.cfg.Features.EHBP.Enabled)
 	}
 	body["tier1_disclosure"] = disclosure

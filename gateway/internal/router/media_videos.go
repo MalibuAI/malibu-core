@@ -138,6 +138,15 @@ func (s *Server) videoModels() []config.RouterBackendVideoModelConfig {
 	return s.routerBackend.cfg.VideoModels
 }
 
+func (s *Server) anyVisibleVideoModel(accountID string) bool {
+	for _, m := range s.videoModels() {
+		if m.AllowsAccount(accountID) {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Server) matchVideoModel(model string) (config.RouterBackendVideoModelConfig, bool) {
 	if config.IsPoolModelID(model) {
 		return config.RouterBackendVideoModelConfig{}, false
@@ -157,6 +166,14 @@ func (s *Server) matchVideoModel(model string) (config.RouterBackendVideoModelCo
 		}
 	}
 	return config.RouterBackendVideoModelConfig{}, false
+}
+
+func (s *Server) matchVideoModelForAccount(model, accountID string) (config.RouterBackendVideoModelConfig, bool) {
+	m, ok := s.matchVideoModel(model)
+	if !ok || !m.AllowsAccount(accountID) {
+		return config.RouterBackendVideoModelConfig{}, false
+	}
+	return m, true
 }
 
 // videoModelBase is the upstream base URL a model's jobs are created at.
@@ -295,7 +312,7 @@ func (s *Server) handleVideos(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	vs, ok := s.videoStore()
-	if !ok || len(s.videoModels()) == 0 && r.Method == http.MethodPost {
+	if !ok || !s.anyVisibleVideoModel(validation.AccountID) && r.Method == http.MethodPost {
 		writeError(w, http.StatusNotFound, "invalid_request_error", "video_model_not_found", "No video generation models are available")
 		return
 	}
@@ -453,7 +470,7 @@ func (s *Server) createVideo(w http.ResponseWriter, r *http.Request, vs videoJob
 		writeError(w, ref.status, ref.typ, ref.code, ref.msg)
 		return
 	}
-	if r.ContentLength > s.videoCreateMaxDeclared(r) {
+	if r.ContentLength > s.videoCreateMaxDeclared(r, validation.AccountID) {
 		writeError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large", "Request body too large")
 		return
 	}
@@ -699,9 +716,9 @@ type videoCreateBody struct {
 // declare: a frame plus its form fields when some model takes start frames
 // and the body is multipart, else the plain create limit. The body itself
 // starts at the plain limit either way (createBodyLimit).
-func (s *Server) videoCreateMaxDeclared(r *http.Request) int64 {
+func (s *Server) videoCreateMaxDeclared(r *http.Request, accountID string) int64 {
 	ct, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
-	if ct == "multipart/form-data" && s.anyVideoInputReferenceEnabled() {
+	if ct == "multipart/form-data" && s.anyVideoInputReferenceEnabledForAccount(accountID) {
 		return config.MaxVideoInputReferenceBytes + inputRefMultipartOverhead
 	}
 	return videoCreateMaxBody
@@ -796,9 +813,9 @@ func (s *Server) parseVideoCreate(w http.ResponseWriter, r *http.Request, accoun
 				}
 				// Everything that can refuse the frame runs before memory is
 				// reserved for it, so the frame must follow the model field.
-				m, ok := s.matchVideoModel(model)
+				m, ok := s.matchVideoModelForAccount(model, accountID)
 				switch {
-				case !s.anyVideoInputReferenceEnabled():
+				case !s.anyVideoInputReferenceEnabledForAccount(accountID):
 					return videoRequest{}, badImageRequest("input_reference is not supported for this model")
 				case strings.TrimSpace(model) == "":
 					return videoRequest{}, badImageRequest("send the model field before input_reference")
@@ -868,13 +885,16 @@ func (s *Server) parseVideoCreate(w http.ResponseWriter, r *http.Request, accoun
 	default:
 		return videoRequest{}, &imageRequestError{status: http.StatusUnsupportedMediaType, typ: "invalid_request_error", code: "unsupported_media_type", msg: "Content-Type must be application/json or multipart/form-data"}
 	}
-	m, ok := s.matchVideoModel(model)
+	m, ok := s.matchVideoModelForAccount(model, accountID)
 	if !ok {
 		return videoRequest{}, &imageRequestError{status: http.StatusNotFound, typ: "invalid_request_error", code: "video_model_not_found", msg: "Unknown video model"}
 	}
 	prompt = strings.TrimSpace(prompt)
 	if prompt == "" || len(prompt) > videoPromptMaxBytes {
 		return videoRequest{}, badImageRequest(fmt.Sprintf("prompt is required and at most %d bytes of UTF-8 text", videoPromptMaxBytes))
+	}
+	if safetyErr := checkMediaLegalSafetyFloor(prompt); safetyErr != nil {
+		return videoRequest{}, safetyErr
 	}
 	if ref != nil && !s.videoInputReferenceEnabled(m) {
 		return videoRequest{}, badImageRequest("input_reference is not supported for this model")

@@ -147,8 +147,8 @@ var wholesaleRatesT1 = []WholesaleModelRate{
 	},
 	{
 		Model:                    "deepseek/deepseek-v4.1-flash-uncensored",
-		PromptCreditsPerMtok:     95000,
-		CompletionCreditsPerMtok: 440000,
+		PromptCreditsPerMtok:     135000,
+		CompletionCreditsPerMtok: 510000,
 	},
 	{
 		Model:                    "qwen-4-35b-a3b-uncensored",
@@ -165,8 +165,8 @@ var wholesaleRatesT2 = []WholesaleModelRate{
 	},
 	{
 		Model:                    "deepseek/deepseek-v4.1-flash-uncensored",
-		PromptCreditsPerMtok:     80000,
-		CompletionCreditsPerMtok: 420000,
+		PromptCreditsPerMtok:     128000,
+		CompletionCreditsPerMtok: 485000,
 	},
 	{
 		Model:                    "qwen-4-35b-a3b-uncensored",

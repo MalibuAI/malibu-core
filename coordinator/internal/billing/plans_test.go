@@ -2,7 +2,9 @@ package billing
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -177,6 +179,10 @@ func TestWholesaleRateOverrideAndRoutedBilling(t *testing.T) {
 	if !ok || p != 16000 || c != 110000 || ch != 0 {
 		t.Fatalf("starter T1 flash rate mismatch: ok=%v (%d,%d,%d)", ok, p, c, ch)
 	}
+	p, c, ch, ok = store.WholesaleRateOverride(ctx, "acct_starter", "deepseek/deepseek-v4.1-flash-uncensored", now.Add(time.Minute))
+	if !ok || p != 135000 || c != 510000 || ch != 0 {
+		t.Fatalf("starter T1 flash-uncensored rate mismatch: ok=%v (%d,%d,%d)", ok, p, c, ch)
+	}
 	p, c, ch, ok = store.WholesaleRateOverride(ctx, "acct_starter", "qwen-4-35b-a3b-uncensored", now.Add(time.Minute))
 	if !ok || p != 95000 || c != 450000 || ch != 0 {
 		t.Fatalf("starter T1 qwen rate mismatch: ok=%v (%d,%d,%d)", ok, p, c, ch)
@@ -192,7 +198,7 @@ func TestWholesaleRateOverrideAndRoutedBilling(t *testing.T) {
 		t.Fatalf("builder T2 flash rate mismatch: ok=%v (%d,%d,%d)", ok, p, c, ch)
 	}
 	p, c, ch, ok = store.WholesaleRateOverride(ctx, "acct_builder", "deepseek/deepseek-v4.1-flash-uncensored", now.Add(time.Minute))
-	if !ok || p != 80000 || c != 420000 || ch != 0 {
+	if !ok || p != 128000 || c != 485000 || ch != 0 {
 		t.Fatalf("builder T2 flash-uncensored rate mismatch: ok=%v (%d,%d,%d)", ok, p, c, ch)
 	}
 	p, c, ch, ok = store.WholesaleRateOverride(ctx, "acct_builder", "qwen-4-35b-a3b-uncensored", now.Add(time.Minute))
@@ -775,5 +781,143 @@ func TestWholesaleNeverChargesMoreThanNonMember(t *testing.T) {
 	}
 	if mSplitCharge.GrossCredits != 116_000 {
 		t.Fatalf("expected 116000 credits (14k + 102k), got %d", mSplitCharge.GrossCredits)
+	}
+}
+
+func TestWholesaleFlashUncensoredClampsToPAYGAndActivatesAfterCardUpdate(t *testing.T) {
+	store := openTestBillingStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	day := "2026-12-14"
+
+	// Load the actual signed rate-card.json row for deepseek/deepseek-v4.1-flash-uncensored
+	// so this test proves member charges never exceed the committed signed card on any funding path.
+	rawCard, err := os.ReadFile(filepath.Join("..", "..", "..", "catalog", "static", "rate-card.json"))
+	if err != nil {
+		t.Fatalf("read catalog/static/rate-card.json: %v", err)
+	}
+	var signedCard struct {
+		Rows map[string]struct {
+			PromptRatePerMtok     int64 `json:"prompt_rate_per_mtok"`
+			CompletionRatePerMtok int64 `json:"completion_rate_per_mtok"`
+		} `json:"rows"`
+	}
+	if err := json.Unmarshal(rawCard, &signedCard); err != nil {
+		t.Fatalf("parse catalog/static/rate-card.json: %v", err)
+	}
+	signedRow, ok := signedCard.Rows["deepseek/deepseek-v4.1-flash-uncensored"]
+	if !ok || signedRow.PromptRatePerMtok <= 0 || signedRow.CompletionRatePerMtok <= 0 {
+		t.Fatalf("missing or invalid signed rate-card row for deepseek/deepseek-v4.1-flash-uncensored: %+v", signedRow)
+	}
+
+	// Verify the committed signed rate-card.json row sits strictly at or above Starter (T1)
+	// and Builder (T2) Malibu Plans rates so member discounts remain active and fail loudly on drift.
+	if signedRow.PromptRatePerMtok < 135_000 || signedRow.CompletionRatePerMtok < 510_000 {
+		t.Fatalf("signed rate-card row %d/%d is below Starter Plan T1 rates 135000/510000", signedRow.PromptRatePerMtok, signedRow.CompletionRatePerMtok)
+	}
+	if signedRow.PromptRatePerMtok < 128_000 || signedRow.CompletionRatePerMtok < 485_000 {
+		t.Fatalf("signed rate-card row %d/%d is below Builder Plan T2 rates 128000/485000", signedRow.PromptRatePerMtok, signedRow.CompletionRatePerMtok)
+	}
+
+	seedAdditionalPrepaidDeposit(t, store, "acct_t1", "dep_t1", 50_000_000, now)
+	seedAdditionalPrepaidDeposit(t, store, "acct_t2", "dep_t2", 50_000_000, now)
+	seedAdditionalPrepaidDeposit(t, store, "acct_payg", "dep_payg", 50_000_000, now)
+	seedAllowanceGrant(t, store, "acct_t1_allow", day, 5_000_000)
+	seedAdditionalPrepaidDeposit(t, store, "acct_t1_allow", "dep_t1_allow", 9_000_000, now)
+	if _, err := store.SubscribePlan(ctx, "acct_t1", "starter", false, now); err != nil {
+		t.Fatalf("SubscribePlan(starter): %v", err)
+	}
+	if _, err := store.SubscribePlan(ctx, "acct_t2", "builder", false, now); err != nil {
+		t.Fatalf("SubscribePlan(builder): %v", err)
+	}
+	if _, err := store.SubscribePlan(ctx, "acct_t1_allow", "starter", false, now); err != nil {
+		t.Fatalf("SubscribePlan(starter allow): %v", err)
+	}
+
+	admitAndClose := func(acct, reqID, funding string, paygPrompt, paygComp int64) (RoutedHold, RoutedCharge) {
+		t.Helper()
+		h, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+			AccountID:           acct,
+			RequestID:           reqID,
+			Model:               "deepseek/deepseek-v4.1-flash-uncensored",
+			NormalizedModel:     "deepseek/deepseek-v4.1-flash-uncensored",
+			Funding:             funding,
+			Day:                 day,
+			MaxPromptTokens:     1_000_000,
+			MaxOutputTokens:     1_000_000,
+			PromptRatePerMtok:   paygPrompt,
+			CompletionRateMtok:  paygComp,
+			GlobalMultiplierPPM: 1_000_000,
+			Now:                 now,
+		})
+		if err != nil {
+			t.Fatalf("AdmitRoutedHold(%s, %s, %s): %v", acct, reqID, funding, err)
+		}
+		c, err := store.CloseRoutedHold(ctx, RoutedCloseInput{
+			HoldID:           h.HoldID,
+			PromptTokens:     1_000_000,
+			CompletionTokens: 1_000_000,
+			SettleReason:     "completed",
+			Now:              now.Add(time.Second),
+		})
+		if err != nil {
+			t.Fatalf("CloseRoutedHold(%s, %s): %v", acct, reqID, err)
+		}
+		return h, c
+	}
+
+	// Phase 1: PAYG (120k / 480k) below Starter (135k / 510k) and Builder (128k / 485k).
+	// Per-leg min(normal, member) clamping guarantees Malibu Plans members pay standard PAYG
+	// and never more than non-members across prepaid, auto->prepaid, and allowance paths.
+	for _, tc := range []struct {
+		acct    string
+		reqID   string
+		funding string
+	}{
+		{"acct_t1", "req_clamp_t1", RoutedFundingPrepaid},
+		{"acct_t2", "req_clamp_t2", RoutedFundingPrepaid},
+		{"acct_t2", "req_clamp_t2_auto", RoutedFundingAuto},
+		{"acct_t1_allow", "req_clamp_t1_allow", RoutedFundingAllowance},
+		{"acct_payg", "req_clamp_payg", RoutedFundingPrepaid},
+	} {
+		h, c := admitAndClose(tc.acct, tc.reqID, tc.funding, 120_000, 480_000)
+		if h.WholesaleApplied {
+			t.Fatalf("%s (%s): expected wholesale_applied=false when PAYG (120k/480k) is lower than plan rates", tc.acct, tc.funding)
+		}
+		if h.PromptRatePerMtok != 120_000 || h.CompletionRateMtok != 480_000 {
+			t.Fatalf("%s (%s): expected clamped PAYG rates 120000/480000, got %d/%d", tc.acct, tc.funding, h.PromptRatePerMtok, h.CompletionRateMtok)
+		}
+		if c.GrossCredits != 600_000 {
+			t.Fatalf("%s (%s): expected 600000 credits (120k + 480k), got %d", tc.acct, tc.funding, c.GrossCredits)
+		}
+	}
+
+	// Phase 2: v312 PAYG (150k / 550k) activates Starter T1 (135k / 510k) and Builder T2 (128k / 485k)
+	// across prepaid and auto->prepaid, while allowance and non-member prepaid settle at 150k / 550k.
+	for _, tc := range []struct {
+		acct          string
+		reqID         string
+		funding       string
+		wantWholesale bool
+		wantPrompt    int64
+		wantComp      int64
+		wantGross     int64
+	}{
+		{"acct_t1", "req_v312_t1", RoutedFundingPrepaid, true, 135_000, 510_000, 645_000},
+		{"acct_t2", "req_v312_t2", RoutedFundingPrepaid, true, 128_000, 485_000, 613_000},
+		{"acct_t2", "req_v312_t2_auto", RoutedFundingAuto, true, 128_000, 485_000, 613_000},
+		{"acct_t1_allow", "req_v312_t1_allow", RoutedFundingAllowance, false, 150_000, 550_000, 700_000},
+		{"acct_payg", "req_v312_payg", RoutedFundingPrepaid, false, 150_000, 550_000, 700_000},
+	} {
+		h, c := admitAndClose(tc.acct, tc.reqID, tc.funding, 150_000, 550_000)
+		if h.WholesaleApplied != tc.wantWholesale {
+			t.Fatalf("%s (%s): expected wholesale_applied=%v, got %v", tc.acct, tc.funding, tc.wantWholesale, h.WholesaleApplied)
+		}
+		if h.PromptRatePerMtok != tc.wantPrompt || h.CompletionRateMtok != tc.wantComp {
+			t.Fatalf("%s (%s): expected rates %d/%d, got %d/%d", tc.acct, tc.funding, tc.wantPrompt, tc.wantComp, h.PromptRatePerMtok, h.CompletionRateMtok)
+		}
+		if c.GrossCredits != tc.wantGross {
+			t.Fatalf("%s (%s): expected %d credits, got %d", tc.acct, tc.funding, tc.wantGross, c.GrossCredits)
+		}
 	}
 }

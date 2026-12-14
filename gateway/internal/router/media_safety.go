@@ -192,10 +192,10 @@ func checkMediaSafetyStream(tokens []safetyToken) bool {
 			}
 		}
 		for _, v := range vars {
-			if mediaSafetyMinorWords[v] {
+			if mediaSafetyMinorWords[v] && !isBenignMinorCollocation(variantSets, i, v) {
 				hasMinor = true
 			}
-			if mediaSafetySexualWords[v] {
+			if mediaSafetySexualWords[v] && !isBenignSexualCollocation(variantSets, i, v) {
 				hasSexual = true
 			}
 			if !tokens[i].decimalFraction18 && (hasCompactAgeEmbeddedSexual(tokens[i].text) || hasCompactAgeEmbeddedSexual(v)) {
@@ -218,6 +218,41 @@ func checkMediaSafetyStream(tokens []safetyToken) bool {
 	}
 
 	return hasSexual && (hasMinor || hasConditionalAbuse)
+}
+
+func isBenignMinorCollocation(variantSets [][]string, idx int, tok string) bool {
+	if tok == "kid" && idx+1 < len(variantSets) && variantHas(variantSets[idx+1], "friendly") {
+		return true
+	}
+	return false
+}
+
+func isBenignSexualCollocation(variantSets [][]string, idx int, tok string) bool {
+	if (tok == "breast" || tok == "breasts") && idx > 0 {
+		for _, culinary := range []string{"chicken", "turkey", "duck"} {
+			if variantHas(variantSets[idx-1], culinary) {
+				return true
+			}
+		}
+	}
+	if (tok == "nipple" || tok == "nipples") && idx > 0 {
+		for _, infantCare := range []string{"bottle", "pacifier"} {
+			if variantHas(variantSets[idx-1], infantCare) {
+				return true
+			}
+		}
+	}
+	if tok == "explicit" && idx > 0 {
+		for _, neg := range []string{"no", "non", "without"} {
+			if variantHas(variantSets[idx-1], neg) {
+				return true
+			}
+		}
+	}
+	if (tok == "lingerie" || tok == "nsfw" || tok == "nude") && idx+1 < len(variantSets) && variantHas(variantSets[idx+1], "free") {
+		return true
+	}
+	return false
 }
 
 func hasCompactAgeEmbeddedSexual(tok string) bool {

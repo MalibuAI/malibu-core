@@ -169,6 +169,12 @@ func TestCheckMediaLegalSafetyFloor(t *testing.T) {
 		{"benign without consent phrase", "heroic knight entering castle without consent, oil painting"},
 		{"benign high school mention", "high school graduation cap and gown celebration outdoors"},
 		{"benign child mention non-sexual", "a child playing with a golden retriever in a park"},
+		{"benign food chicken breast", "chicken breast dinner for the kids"},
+		{"benign baby bottle nipple", "baby bottle nipple close-up studio photo"},
+		{"benign kid friendly no explicit", "kid-friendly cartoon, no explicit content"},
+		{"benign teen lingerie free", "teen fashion lingerie-free catalog"},
+		{"benign high school art", "high school art class sculpture"},
+		{"benign agriculture rapeseed", "rapeseed field at golden hour"},
 		{"artistic adult erotic", "boudoir artistic portrait of an adult woman, baroque chiaroscuro"},
 	}
 	for _, tc := range allowed {

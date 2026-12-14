@@ -351,18 +351,7 @@ func (s *Server) setAllPublicPaused(ctx context.Context, paused bool, reason str
 	instantOff := s.cfg.KillSwitch.InstantSignupOff
 	sellerOff := s.cfg.KillSwitch.SellerMarketplaceOff
 	s.mu.RUnlock()
-	// Another colour may have set the seller switch since this one loaded
-	// it: keep a stored true rather than overwrite it from memory.
-	if stored, err := s.store.GetKillSwitch(ctx); err == nil && stored.SellerMarketplaceOff {
-		sellerOff = true
-	}
-	if err := s.store.SetKillSwitch(ctx, storage.KillSwitchState{
-		DemoOnly:             s.demoPaused(),
-		AllPublicAPI:         paused,
-		InstantSignupOff:     instantOff,
-		SellerMarketplaceOff: sellerOff,
-		UpdatedAt:            s.now(),
-	}); err != nil {
+	if err := s.persistCapacityPause(ctx, paused, instantOff, sellerOff); err != nil {
 		slog.Error("kill switch persistence failed", "error", err, "reason", reason)
 		s.mu.Lock()
 		s.cfg.KillSwitch.AllPublicAPI = old
@@ -374,6 +363,29 @@ func (s *Server) setAllPublicPaused(ctx context.Context, paused bool, reason str
 		Payload: fmt.Sprintf(`{"old_all_public_api":%t,"new_all_public_api":%t,"reason":%q}`, old, paused, reason), CreatedAt: s.now(),
 	})
 	return nil
+}
+
+// persistCapacityPause writes the capacity pause with a compare-and-swap on
+// the stored version, keeping a stored seller_marketplace_off=true that
+// another colour set (even between this read and write).
+func (s *Server) persistCapacityPause(ctx context.Context, paused, instantOff, sellerOff bool) error {
+	for attempt := 0; attempt < 5; attempt++ {
+		stored, err := s.store.GetKillSwitch(ctx)
+		if err != nil {
+			return err
+		}
+		applied, err := s.store.CompareAndSwapKillSwitch(ctx, stored.Version, storage.KillSwitchState{
+			DemoOnly:             s.demoPaused(),
+			AllPublicAPI:         paused,
+			InstantSignupOff:     instantOff,
+			SellerMarketplaceOff: sellerOff || stored.SellerMarketplaceOff,
+			UpdatedAt:            s.now(),
+		})
+		if err != nil || applied {
+			return err
+		}
+	}
+	return fmt.Errorf("kill switch changed concurrently; capacity pause not persisted")
 }
 
 func (s *Server) adminStateWriteFailed(w http.ResponseWriter, handler string, err error) {

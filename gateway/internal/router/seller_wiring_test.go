@@ -6,8 +6,11 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/augstar/macprovider-gateway/internal/config"
+	"github.com/augstar/macprovider-gateway/internal/storage"
+	"github.com/augstar/macprovider-gateway/internal/storage/sqlite"
 )
 
 func sellerMetricsBody(t *testing.T, h http.Handler) string {
@@ -116,5 +119,36 @@ func TestConfigSellerSwitchSurvivesOlderStoredRow(t *testing.T) {
 	srv.loadRuntimeKillSwitch(context.Background())
 	if !srv.sellerMarketplacePaused() {
 		t.Fatal("a stored row must not clear the config seller switch")
+	}
+}
+
+// racingKillSwitchStore sets seller_marketplace_off (as another colour
+// would) between the capacity pause's read and its first write.
+type racingKillSwitchStore struct {
+	*sqlite.Store
+	raced bool
+}
+
+func (r *racingKillSwitchStore) CompareAndSwapKillSwitch(ctx context.Context, v int64, st storage.KillSwitchState) (bool, error) {
+	if !r.raced {
+		r.raced = true
+		cur, _ := r.Store.GetKillSwitch(ctx)
+		cur.SellerMarketplaceOff, cur.UpdatedAt = true, time.Now()
+		if ok, err := r.Store.CompareAndSwapKillSwitch(ctx, cur.Version, cur); !ok || err != nil {
+			panic("race setup failed")
+		}
+	}
+	return r.Store.CompareAndSwapKillSwitch(ctx, v, st)
+}
+
+func TestCapacityPauseKeepsSellerSwitchSetMidWrite(t *testing.T) {
+	_, base, _, _ := newTestHarnessConfig(t, nil, nil)
+	store := &racingKillSwitchStore{Store: base}
+	if err := New(config.Default(), store, nil).setAllPublicPaused(context.Background(), true, "test"); err != nil {
+		t.Fatal(err)
+	}
+	state, err := base.GetKillSwitch(context.Background())
+	if err != nil || !store.raced || !state.SellerMarketplaceOff || !state.AllPublicAPI {
+		t.Fatalf("state=%+v raced=%v err=%v", state, store.raced, err)
 	}
 }

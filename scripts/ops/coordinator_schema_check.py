@@ -273,8 +273,13 @@ def classify_schema_diff(repo: Path, from_ref: str, to_ref: str) -> dict[str, ob
             "create_view",
         ):
             reasons.append(f"changed site contains non-additive DDL ({ddl.op}) in {stmt.path}: {stmt.norm}")
-        elif stmt.norm in from_norms and ddl.op != "create_index":
-            reasons.append(f"existing DDL ({ddl.op}) moved or altered caller site in {stmt.path}: {stmt.norm}")
+        elif stmt.norm in from_norms:
+            if ddl.op != "create_index":
+                reasons.append(f"existing DDL ({ddl.op}) moved or altered caller site in {stmt.path}: {stmt.norm}")
+            elif not _has_if_not_exists(stmt.tokens, "index") or (
+                ddl.table in from_tables and COMPAT.index_shape(stmt.tokens)
+            ):
+                reasons.append(f"changed site activates unsafe create_index in {stmt.path}: {stmt.norm}")
 
     # 5. New or changed row-rewriting DML on existing tables or dynamic targets.
     for dm in COMPAT.classify_data_migrations(frm, to):

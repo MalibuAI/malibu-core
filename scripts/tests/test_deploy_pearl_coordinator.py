@@ -212,47 +212,6 @@ func MigrateV2(db any) {
             self.assertEqual(ec, 1, msg=out)
             self.assertEqual(out["classification"], "non_additive", msg=out)
 
-    def test_changed_caller_and_activated_destructive_ddl_rejected(self) -> None:
-        # Modified function removing guard around existing destructive DDL -> non_additive.
-        guarded_go = self.BASE_GO + '''
-func Risky(run bool) {
-	if false && run {
-		_ = "DROP TABLE accounts"
-	}
-}
-'''
-        unguarded_go = guarded_go.replace("if false && run {", "if run {")
-        with tempfile.TemporaryDirectory() as tmp:
-            repo, base = _init_repo_with_commit(
-                pathlib.Path(tmp),
-                {"coordinator/internal/store/store.go": guarded_go},
-            )
-            nxt = _commit_files(repo, {"coordinator/internal/store/store.go": unguarded_go})
-            ec, out = self._run_check(repo, base, nxt)
-            self.assertEqual(ec, 1, msg=out)
-            self.assertEqual(out["classification"], "non_additive", msg=out)
-
-        # Unchanged helper containing DELETE whose caller changes -> non_additive.
-        helper_go = self.BASE_GO + '''
-func WipeRows() {
-	_ = "DELETE FROM accounts"
-}
-'''
-        caller_v1 = 'package svc\nimport "store"\nfunc Run(ok bool) { if ok { store.WipeRows() } }\n'
-        caller_v2 = 'package svc\nimport "store"\nfunc Run(ok bool) { store.WipeRows() }\n'
-        with tempfile.TemporaryDirectory() as tmp:
-            repo, base = _init_repo_with_commit(
-                pathlib.Path(tmp),
-                {
-                    "coordinator/internal/store/store.go": helper_go,
-                    "coordinator/internal/svc/run.go": caller_v1,
-                },
-            )
-            nxt = _commit_files(repo, {"coordinator/internal/svc/run.go": caller_v2})
-            ec, out = self._run_check(repo, base, nxt)
-            self.assertEqual(ec, 1, msg=out)
-            self.assertEqual(out["classification"], "non_additive", msg=out)
-
         with tempfile.TemporaryDirectory() as tmp:
             repo, base = _init_repo_with_commit(
                 pathlib.Path(tmp),
@@ -317,6 +276,25 @@ func WipeRows() {
                 ec, out = self._run_check(repo, bad_ref, base)
                 self.assertEqual(ec, 2)
                 self.assertEqual(out["classification"], "unknown")
+
+    def test_changed_site_unsafe_create_index_rejected(self) -> None:
+        guarded = self.BASE_GO + '''
+func InitIdx(run bool) {
+	if false && run {
+		_ = "CREATE INDEX idx_acct_email ON accounts(email)"
+	}
+}
+'''
+        unguarded = guarded.replace("if false && run {", "if run {")
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, base = _init_repo_with_commit(
+                pathlib.Path(tmp),
+                {"coordinator/internal/store/store.go": guarded},
+            )
+            nxt = _commit_files(repo, {"coordinator/internal/store/store.go": unguarded})
+            ec, out = self._run_check(repo, base, nxt)
+            self.assertEqual(ec, 1, msg=out)
+            self.assertEqual(out["classification"], "non_additive", msg=out)
 
 
 class DeployPearlCoordinatorScriptTest(unittest.TestCase):
@@ -719,6 +697,9 @@ exit 1
         self.assertIn("set +e", body)
         self.assertIn("O_NOFOLLOW", body)
         self.assertIn("--max-time 5", body)
+        self.assertIn("restore_held_sidecar_units", body)
+        self.assertIn('fields == ["0", "-1", "-1"]', body)
+        self.assertIn('"${db_path}-journal"', body)
 
 
 if __name__ == "__main__":

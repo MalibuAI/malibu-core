@@ -607,6 +607,20 @@ restore_quiesced_units() {
   done
 }
 
+restore_held_sidecar_units() {
+  local hspec h_unit h_enabled h_active
+  for hspec in "${held_sidecar_units[@]:-}"; do
+    [ -z "$hspec" ] && continue
+    IFS='|' read -r h_unit h_enabled h_active <<<"$hspec"
+    if [ "$h_enabled" = "enabled" ]; then
+      systemctl enable "$h_unit" 2>/dev/null || true
+    fi
+    if [ "$h_active" = "active" ]; then
+      systemctl start "$h_unit" 2>/dev/null || true
+    fi
+  done
+}
+
 on_exit() {
   local rc=$?
   set +e
@@ -639,7 +653,7 @@ on_exit() {
             cp -p "$db_bak" "${db_path}.restore.tmp" &&
               chown "$db_owner" "${db_path}.restore.tmp" &&
               chmod "$db_mode" "${db_path}.restore.tmp" &&
-              rm -f -- "${db_path}-wal" "${db_path}-shm" &&
+              rm -f -- "${db_path}-wal" "${db_path}-shm" "${db_path}-journal" &&
               mv -f "${db_path}.restore.tmp" "$db_path" || {
               echo "ERROR: failed restoring $db_path from $db_bak" >&2
               rm -f -- "${db_path}.restore.tmp" 2>/dev/null || true
@@ -658,23 +672,18 @@ on_exit() {
             mv -f "$bak_bin" "$live_bin" || true
           fi
         done
-        for hspec in "${held_sidecar_units[@]:-}"; do
-          [ -z "$hspec" ] && continue
-          IFS='|' read -r h_unit h_enabled h_active <<<"$hspec"
-          if [ "$h_enabled" = "enabled" ]; then
-            systemctl enable "$h_unit" 2>/dev/null || true
-          fi
-          if [ "$h_active" = "active" ]; then
-            systemctl start "$h_unit" 2>/dev/null || true
-          fi
-        done
         systemctl restart macprovider-coordinator.service || true
+        restore_held_sidecar_units
         restore_quiesced_units
       else
         echo "CRITICAL: DB rollback aborted; leaving macprovider-coordinator.service stopped to prevent split/mutated DB state" >&2
       fi
     elif [ "$stopped_service" -eq 1 ]; then
       systemctl start macprovider-coordinator.service || true
+      restore_held_sidecar_units
+      restore_quiesced_units
+    else
+      restore_held_sidecar_units
       restore_quiesced_units
     fi
   fi
@@ -871,9 +880,12 @@ import sys
 
 fields = sys.argv[1].strip().split("|")
 db_path = pathlib.Path(sys.argv[2])
-if len(fields) != 3 or not all(f.isdigit() for f in fields):
-    raise SystemExit(f"unexpected checkpoint output for {db_path}: {sys.argv[1]!r}")
-busy, log_frames, ckpt_frames = (int(x) for x in fields)
+if fields == ["0", "-1", "-1"]:
+    busy = log_frames = ckpt_frames = 0
+else:
+    if len(fields) != 3 or not all(f.isdigit() for f in fields):
+        raise SystemExit(f"unexpected checkpoint output for {db_path}: {sys.argv[1]!r}")
+    busy, log_frames, ckpt_frames = (int(x) for x in fields)
 if busy != 0 or log_frames != ckpt_frames:
     raise SystemExit(f"incomplete checkpoint on {db_path}: busy={busy} log={log_frames} ckpt={ckpt_frames}")
 wal = db_path.with_name(db_path.name + "-wal")

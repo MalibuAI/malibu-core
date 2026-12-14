@@ -218,6 +218,7 @@ x-malibu-templates:
       per_model_concurrency: 8
       breaker_failure_threshold: 5
       breaker_cooldown_s: 30
+      video_input_reference_max_total_bytes: 67108864
 
   caddyfile: &caddyfile_template |
     {
@@ -539,9 +540,9 @@ services:
       driver: none
 
   gateway:
-    # image-source-commit: 84e1c49bd06d85f76844c8bdefa99babca41e5da
-    # image-inputs-id: a02c974a3295ec3f4c2f271b64ec573570d275b2aee408079279e4157163ce6b
-    image: &gateway_image ghcr.io/malibuai/malibu-core-gateway@sha256:a925762c28977ca3b297ea05bcbe5e1d355d001b6ece749244a3219fa7665c93
+    # image-source-commit: 3d546eb7bbdd1f98f761c02b33c28ee7e37afbff
+    # image-inputs-id: a23b7cf96b79ddf6ef0161785d048b4ab67e0854bdb5048aed33b4ae222a0d7e
+    image: &gateway_image ghcr.io/malibuai/malibu-core-gateway@sha256:6253879d44042b99110317925b47cf8ad9ad38e8d7ac7e90dd0c621163e51a68
     command: ["-config", "/etc/malibu/gateway.yaml"]
     depends_on:
       config-init:
@@ -624,8 +625,8 @@ services:
       driver: none
 
   tee-router:
-    # image-source-commit: 84e1c49bd06d85f76844c8bdefa99babca41e5da
-    # image-inputs-id: a02c974a3295ec3f4c2f271b64ec573570d275b2aee408079279e4157163ce6b
+    # image-source-commit: 3d546eb7bbdd1f98f761c02b33c28ee7e37afbff
+    # image-inputs-id: a23b7cf96b79ddf6ef0161785d048b4ab67e0854bdb5048aed33b4ae222a0d7e
     image: ghcr.io/malibuai/malibu-core-tee-router@sha256:ad3750c4414f64ea0b2179413e7a2b7f9cdd06c9f37704a42f6e0edae33f35b3
     depends_on:
       netns:

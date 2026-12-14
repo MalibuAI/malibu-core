@@ -464,3 +464,34 @@ weekly cross-check + the labeled (A–F) reads.
 Update this section with your on-call rota. The PAGE-class
 events from §3 above are wired to the on-call rotation;
 WARN-class go to a slower channel.
+
+## Seller treasury worker
+
+`payout.seller_worker.enabled` signs Base USDC seller payouts from the
+dedicated treasury (`payout.security.seller_treasury_address`) and is then
+the only writer of treasury nonces (S2S submit/fail and `self_submit`
+withdrawals are refused). Encrypt its key as in §1.1 + 1.2 into
+`seller_treasury_wallet_path` under a KEK that differs from the provider KEK
+(`LoadCredential=seller-treasury-wallet-kek` or
+`MACPROVIDER_SELLER_TREASURY_WALLET_KEK`). Set `seller_worker.initial_nonce`
+to the treasury's on-chain nonce before the first payout. Before enabling,
+drain or fail queued `self_submit` rows, confirm no `self_submit` row holds
+a `tx_nonce` at or above the treasury's chain nonce, and make sure every
+coordinator colour already runs the build whose seller-ledger routes refuse
+sponsored submits. Never send treasury
+transactions outside the worker or run it on a copy of the production
+database.
+
+- `payout_seller_stuck`: unconfirmed past `stuck_threshold`. If dropped, send
+  a 0-value self-transfer at the same nonce, then
+  `OperatorReleaseDroppedSubmittedPayout` with that hash. A fee change since
+  signing prevents automatic rebroadcast after a restart.
+- `payout_seller_tx_verification_failed` (usually a revert):
+  `OperatorReleaseDroppedSubmittedPayout` without a cancel hash.
+- `payout_seller_confirm_blocked` (landed, finalization refused):
+  `OperatorReconcileSettledSelfDealingPaid` after review.
+- `payout_seller_nonce_mismatch`: key used outside the worker, stale
+  database, or another (`self_submit`) row already holds the next treasury
+  nonce. Stop the worker and reconcile the ledger before re-enabling.
+- `payout_seller_underfunded`: top up USDC or ETH.
+- `payout_seller_backlog`: resolve parked rows.

@@ -88,6 +88,14 @@ func NewBaseTransferVerifierWithConfirmations(minConfirmations uint64, clients .
 	}, nil
 }
 
+// RPCClients returns the verifier's pinned RPC clients (for the seller payout worker).
+func (v *BaseTransferVerifier) RPCClients() []RPCClient {
+	if v == nil {
+		return nil
+	}
+	return append([]RPCClient(nil), v.clients...)
+}
+
 func canonicalRPCEndpoint(rawURL string) string {
 	trimmed := strings.TrimSpace(rawURL)
 	if trimmed == "" {

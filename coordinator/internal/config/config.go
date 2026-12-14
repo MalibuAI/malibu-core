@@ -177,6 +177,20 @@ type PayoutConfig struct {
 	Enabled  bool                 `yaml:"enabled"`
 	Security PayoutSecurityConfig `yaml:"security"`
 	Tuning   PayoutTuningConfig   `yaml:"tuning"`
+	// SellerWorker is the startup-only Base USDC seller treasury payout executor.
+	SellerWorker SellerPayoutWorkerConfig `yaml:"seller_worker"`
+}
+
+// SellerPayoutWorkerConfig configures the sponsored seller payout executor.
+// Disabled by default; zero values take the worker's built-in defaults.
+type SellerPayoutWorkerConfig struct {
+	Enabled           bool          `yaml:"enabled"`
+	PollInterval      time.Duration `yaml:"poll_interval"`
+	StuckThreshold    time.Duration `yaml:"stuck_threshold"`
+	MaxPriorityFeeWei int64         `yaml:"max_priority_fee_wei"`
+	MaxFeeWei         int64         `yaml:"max_fee_wei"`
+	// InitialNonce is the treasury's on-chain nonce before its first worker payout.
+	InitialNonce int64 `yaml:"initial_nonce"`
 }
 
 // PayoutSecurityConfig holds SPEC-016 §6.5 `payout.security.*` keys
@@ -195,6 +209,11 @@ type PayoutSecurityConfig struct {
 	// SellerTreasuryAddress is the dedicated Base mainnet hot wallet for seller payouts,
 	// isolated from HotWalletAddress so provider and seller nonces never collide.
 	SellerTreasuryAddress string `yaml:"seller_treasury_address"`
+
+	// SellerTreasuryWalletPath is the AES-256-GCM encrypted secp256k1 key for
+	// SellerTreasuryAddress (same format as EncryptedWalletPath, separate KEK).
+	SellerTreasuryWalletPath      string `yaml:"seller_treasury_wallet_path"`
+	SellerTreasuryWalletOnDiskHex bool   `yaml:"seller_treasury_wallet_on_disk_hex"`
 
 	// RPCURLPrimary / RPCURLSecondary are the two Base mainnet
 	// JSON-RPC endpoints. SPEC §4.4 REQUIRES two; single-RPC is
@@ -2976,6 +2995,13 @@ func (c *Config) resolveEnv() error {
 			c.Payout.Security.SellerTreasuryAddress = strings.TrimSpace(v)
 		}
 	}
+	if strings.TrimSpace(c.Payout.Security.SellerTreasuryWalletPath) != "" {
+		if v, err := resolveEnvValue("payout.security.seller_treasury_wallet_path", c.Payout.Security.SellerTreasuryWalletPath); err != nil {
+			return err
+		} else {
+			c.Payout.Security.SellerTreasuryWalletPath = strings.TrimSpace(v)
+		}
+	}
 	if c.Payout.Enabled {
 		if v, err := resolveEnvValue("payout.security.rpc_url_primary", c.Payout.Security.RPCURLPrimary); err != nil {
 			return err
@@ -3873,6 +3899,44 @@ func (c Config) Validate() error {
 		if err := validateSPKIPin(c.Payout.Tuning.RPCURLSecondaryPinSPKI, "payout.tuning.rpc_url_secondary_pin_spki"); err != nil {
 			return err
 		}
+	}
+	return validateSellerPayoutWorker(c.Payout)
+}
+
+func validateSellerPayoutWorker(p PayoutConfig) error {
+	w := p.SellerWorker
+	if !w.Enabled {
+		return nil
+	}
+	if !p.Enabled {
+		return fmt.Errorf("payout.seller_worker.enabled requires payout.enabled=true")
+	}
+	if strings.TrimSpace(p.Security.SellerTreasuryWalletPath) == "" || strings.TrimSpace(p.Security.SellerTreasuryAddress) == "" {
+		return fmt.Errorf("payout.seller_worker.enabled requires payout.security.seller_treasury_address and seller_treasury_wallet_path")
+	}
+	if w.PollInterval != 0 && (w.PollInterval < 5*time.Second || w.PollInterval > time.Hour) {
+		return fmt.Errorf("payout.seller_worker.poll_interval must be in [5s, 1h]")
+	}
+	if w.StuckThreshold != 0 && (w.StuckThreshold < 5*time.Minute || w.StuckThreshold > 72*time.Hour) {
+		return fmt.Errorf("payout.seller_worker.stuck_threshold must be in [5m, 72h]")
+	}
+	const maxFeeCap = 100_000_000_000 // 100 gwei
+	if w.MaxPriorityFeeWei < 0 || w.MaxFeeWei < 0 || w.MaxFeeWei > maxFeeCap || w.MaxPriorityFeeWei > maxFeeCap {
+		return fmt.Errorf("payout.seller_worker fee caps must be in [0, 100 gwei]")
+	}
+	// Compare the values the worker will actually use (zero = its defaults).
+	tip, maxFee := w.MaxPriorityFeeWei, w.MaxFeeWei
+	if tip == 0 {
+		tip = 10_000_000
+	}
+	if maxFee == 0 {
+		maxFee = 1_000_000_000
+	}
+	if tip > maxFee {
+		return fmt.Errorf("payout.seller_worker.max_priority_fee_wei must be <= max_fee_wei (defaults 0.01 gwei / 1 gwei)")
+	}
+	if w.InitialNonce < 0 {
+		return fmt.Errorf("payout.seller_worker.initial_nonce must be >= 0")
 	}
 	return nil
 }

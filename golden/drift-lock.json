@@ -223,7 +223,7 @@
     },
     "seller-ledger": {
       "spec_file": "golden/specs/seller-ledger.spec.json",
-      "spec_sha256": "a33dc08275f3faf0cc46cd0f5df85f38bdc00a2483e8a340551707897f197bb7",
+      "spec_sha256": "9cce19f688d9fc33f9d5ba6f63e1478fb024e84fe38e06889810cdeb54b21545",
       "broken_config": "golden/specs/seller-ledger.broken.json",
       "broken_sha256": "42f0069d07e611d4c4266ff2ec68bfaa4493566e4d002047f9eae6ecd8a90c78",
       "modeled_files": [
@@ -233,6 +233,8 @@
         "coordinator/internal/billing/routed_billing.go",
         "coordinator/internal/eip55/eip55.go",
         "coordinator/internal/payout/base_transfer_verifier.go",
+        "coordinator/internal/payout/seller_worker.go",
+        "coordinator/cmd/coordinator/seller_payout_worker.go",
         "coordinator/internal/routedbilling/seller_ledger_http.go",
         "coordinator/internal/routedbilling/service.go"
       ]

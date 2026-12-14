@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"net"
 	"net/http"
 	"net/url"
@@ -80,9 +82,20 @@ func validSellerTreasuryAddress(raw string) string {
 	return canon
 }
 
-func resolveSellerVerifierAndTreasury(cfg *config.Config, sub zerolog.Logger) (billing.BaseTransferVerifier, string) {
+// sellerPayoutRuntime is resolved once at startup and shared by the seller
+// ledger routes and the sponsored payout worker.
+type sellerPayoutRuntime struct {
+	verifier billing.BaseTransferVerifier
+	rpcs     []payout.RPCClient
+	treasury string
+	signer   payout.Signer
+}
+
+type sellerSignerLoader func(config.PayoutConfig) (payout.Signer, error)
+
+func resolveSellerPayoutRuntime(cfg *config.Config, sub zerolog.Logger, load sellerSignerLoader) sellerPayoutRuntime {
 	if cfg == nil {
-		return nil, ""
+		return sellerPayoutRuntime{}
 	}
 	v, ls, rsn := newSellerTransferVerifier(cfg)
 	tr := validSellerTreasuryAddress(cfg.Payout.Security.SellerTreasuryAddress)
@@ -91,6 +104,7 @@ func resolveSellerVerifierAndTreasury(cfg *config.Config, sub zerolog.Logger) (b
 		tr = ""
 		rsn = "treasury_matches_provider_wallet"
 	}
+	var signer payout.Signer
 	if cfg.Payout.Enabled {
 		if tr == "" {
 			v = nil
@@ -98,28 +112,80 @@ func resolveSellerVerifierAndTreasury(cfg *config.Config, sub zerolog.Logger) (b
 				rsn = "invalid_treasury_address"
 			}
 		}
+		// A configured worker needs a signer that derives exactly the treasury
+		// address; otherwise the seller payout routes stay 503 and no worker runs.
+		if v != nil && cfg.Payout.SellerWorker.Enabled {
+			var s payout.Signer
+			err := errors.New("no seller treasury signer")
+			if load != nil {
+				if s, err = load(cfg.Payout); err == nil && s == nil {
+					err = errors.New("nil seller treasury signer")
+				}
+			}
+			switch {
+			case err != nil:
+				v, rsn = nil, "treasury_signer_unavailable"
+				sub.Error().Err(err).Msg("seller treasury signer failed to load")
+			case !strings.EqualFold(s.FromAddress(), tr):
+				v, rsn = nil, "treasury_signer_mismatch"
+			default:
+				signer = s
+			}
+		}
 		if v == nil {
 			sub.Error().Str("reason", rsn).Bool("treasury_valid", tr != "").Msg("seller verifier disabled (503 fail-closed)")
 		} else {
-			sub.Info().Strs("rpcs", ls).Int("rpc_count", len(ls)).Msg("seller verifier configured")
+			sub.Info().Strs("rpcs", ls).Int("rpc_count", len(ls)).Bool("worker_signer", signer != nil).Msg("seller verifier configured")
 		}
 	}
-	return v, tr
+	rt := sellerPayoutRuntime{verifier: v, treasury: tr, signer: signer}
+	if bv, ok := v.(*payout.BaseTransferVerifier); ok && bv != nil {
+		rt.rpcs = bv.RPCClients()
+	}
+	return rt
 }
 
-func newRoutedBillingHandler(cfg *config.Config, store *billing.Store, buyerServer *buyer.Server, logger zerolog.Logger) http.Handler {
+func newRoutedBillingHandler(cfg *config.Config, store *billing.Store, buyerServer *buyer.Server, rt sellerPayoutRuntime, logger zerolog.Logger) http.Handler {
 	if store == nil || buyerServer == nil || cfg == nil {
 		return nil
 	}
 	subLogger := logger.With().Str("subsystem", "routed_billing").Logger()
-	verifier, treasuryAddr := resolveSellerVerifierAndTreasury(cfg, subLogger)
+	verifier, treasuryAddr := rt.verifier, rt.treasury
 	return routedbilling.New(routedbilling.Config{
 		GatewayServiceToken:    cfg.Auth.GatewayServiceToken,
 		RewardsConfig:          buyerServer.CurrentRewardsConfig,
 		SellerTransferVerifier: verifier,
 		SellerTreasuryAddress:  treasuryAddr,
 		Logger:                 subLogger,
-	}, store)
+	}, sellerLedgerForRoutes(cfg, store))
+}
+
+// sellerLedgerForRoutes makes the sponsored worker the only writer of
+// treasury nonces whenever it is configured: the S2S submit/fail routes and
+// self_submit withdrawals are refused so no caller-supplied nonce or hash can
+// gate or wedge the treasury.
+func sellerLedgerForRoutes(cfg *config.Config, store *billing.Store) routedbilling.Store {
+	if cfg.Payout.Enabled && cfg.Payout.SellerWorker.Enabled {
+		return workerOwnedSellerLedger{store}
+	}
+	return store
+}
+
+type workerOwnedSellerLedger struct{ *billing.Store }
+
+func (workerOwnedSellerLedger) MarkSellerPayoutSubmitted(context.Context, string, string, int64, time.Time) (billing.SellerPayout, error) {
+	return billing.SellerPayout{}, billing.ErrSellerPayoutStateInvalid
+}
+
+func (workerOwnedSellerLedger) FailSellerPayoutAndRelease(context.Context, string, string, time.Time) (billing.SellerPayout, error) {
+	return billing.SellerPayout{}, billing.ErrSellerPayoutStateInvalid
+}
+
+func (l workerOwnedSellerLedger) RequestSellerPayout(ctx context.Context, in billing.SellerPayoutRequest) (billing.SellerPayout, error) {
+	if m := strings.TrimSpace(in.Mode); m != "" && m != "sponsored" {
+		return billing.SellerPayout{}, billing.ErrSellerLedgerInvalid
+	}
+	return l.Store.RequestSellerPayout(ctx, in)
 }
 
 func withRoutedBilling(base http.Handler, handler http.Handler) http.Handler {

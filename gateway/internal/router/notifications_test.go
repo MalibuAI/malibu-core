@@ -203,6 +203,11 @@ func TestAccountHasPaidFundingFailsClosed(t *testing.T) {
 		{"never paid", http.StatusOK, `{"paid":"0","available":"0","credit_balance":"0"}`, false, false},
 		{"paid before", http.StatusOK, `{"paid":"9.00","available":"0"}`, true, false},
 		{"credit", http.StatusOK, `{"paid":"0","available":"1.5"}`, true, false},
+		{"held credit", http.StatusOK, `{"paid":"0","available":"0","held":"0.4"}`, true, false},
+		{"disputed", http.StatusOK, `{"paid":"0","available":"0","stripe_dispute_frozen":true}`, true, false},
+		{"clawback owed", http.StatusOK, `{"paid":"0","available":"0","stripe_clawback_owed_usd":"3"}`, true, false},
+		{"unreadable", http.StatusOK, `not json`, false, true},
+		{"bad paid field", http.StatusOK, `{"paid":{"x":1},"available":"0"}`, false, true},
 		{"coordinator error", http.StatusBadGateway, `{}`, false, true},
 	}
 	for _, tc := range cases {

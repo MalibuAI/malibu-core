@@ -71,7 +71,33 @@ func (s *Server) accountHasPaidFunding(ctx context.Context, accountID string) (b
 	if err != nil {
 		return false, err
 	}
-	return hasPositivePrepaidBalance(payload), nil
+	return balanceShowsPaidFunding(payload)
+}
+
+// balanceShowsPaidFunding reads a coordinator balance answer for the
+// refill email: an account that ever paid in (cumulative paid), holds or
+// has held credit, or is in a payment dispute counts as paid. A body it
+// cannot read is an error, so the account is skipped.
+func balanceShowsPaidFunding(payload []byte) (bool, error) {
+	_, positive, ok := parsePrepaidBalance(payload)
+	if !ok {
+		return false, errors.New("coordinator balance unreadable")
+	}
+	var r struct {
+		Paid               json.RawMessage `json:"paid"`
+		StripeFrozen       json.RawMessage `json:"stripe_dispute_frozen"`
+		StripeClawbackOwed json.RawMessage `json:"stripe_clawback_owed_usd"`
+	}
+	if err := json.Unmarshal(payload, &r); err != nil {
+		return false, errors.New("coordinator balance unreadable")
+	}
+	paid, okPaid := rawDecimal(r.Paid)
+	frozen, okFrozen := rawBool(r.StripeFrozen)
+	owed, okOwed := rawDecimal(r.StripeClawbackOwed)
+	if !okPaid || !okFrozen || !okOwed {
+		return false, errors.New("coordinator balance unreadable")
+	}
+	return positive || positiveDecimal(paid) || frozen || positiveDecimal(owed), nil
 }
 
 // RunQuotaRefillNotifier runs the daily quota-refill email scheduler until

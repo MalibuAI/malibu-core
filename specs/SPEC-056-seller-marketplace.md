@@ -168,7 +168,12 @@ Contract for the public routes. On `main` since v0.2.0; no environment enables t
   dropped (a preset fragment holding one is dropped whole). The
   redirect-only codes are `seller_marketplace_unavailable` (retry later)
   and `seller_bind_ticket_failed` (sign in again). The ticket is single-use, belongs to the signed-in account,
-  expires after 10 minutes, and a newer sign-in replaces it. The bind sends
+  expires after 10 minutes, and a newer sign-in replaces it. A Console sign-in that issues a key
+  (`action=mint`, or a new account) MAY also carry `#seller_bind=<ticket>`
+  next to `?handoff=`, so a new seller signs in with GitHub once. It is best
+  effort: it is added only while the marketplace is active and `return_to`
+  has no fragment of its own, and when the ticket cannot be issued the
+  sign-in completes unchanged, without the fragment. The bind sends
   it in the `X-Malibu-Seller-Bind-Ticket` header; a missing, foreign, expired
   or spent ticket fails with `401 seller_fresh_signin_required` (a store
   failure is `503 seller_auth_unavailable`), and a failed signature check

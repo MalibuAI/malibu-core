@@ -7,6 +7,7 @@ import (
 	"html"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"time"
 
 	"github.com/augstar/macprovider-gateway/internal/auth"
@@ -39,6 +40,34 @@ func (s *Server) issueSellerBindTicket(r *http.Request, accountID string) (strin
 		return "", "seller_bind_ticket_failed"
 	}
 	return ticket, ""
+}
+
+// optionalSellerBindTimeout bounds the ticket write on the sign-in path.
+const optionalSellerBindTimeout = time.Second
+
+// optionalSellerBindFragment returns #seller_bind=<ticket> for a Console
+// sign-in that issues a key (action=mint or a new account), so a new seller
+// is not asked for a second GitHub sign-in at the payout step. Best effort:
+// with the marketplace off or paused, a ticket store failure, or a return_to
+// that has its own fragment (hash routing), it returns nil and the sign-in
+// completes unchanged (also when the write takes longer than
+// optionalSellerBindTimeout).
+func (s *Server) optionalSellerBindFragment(r *http.Request, returnTo, accountID string) url.Values {
+	if s.sellerMarket.Load() == nil || s.sellerMarketplacePaused() {
+		return nil
+	}
+	if target, _, err := returnTarget(returnTo); err != nil || target.Fragment != "" || target.RawFragment != "" {
+		return nil
+	}
+	// A slow or locked seller store must never hold up the sign-in.
+	ctx, cancel := context.WithTimeout(r.Context(), optionalSellerBindTimeout)
+	defer cancel()
+	ticket, code := s.issueSellerBindTicket(r.WithContext(ctx), accountID)
+	if code != "" {
+		slog.Warn("optional seller bind ticket skipped", "request_id", requestID(r), "code", code)
+		return nil
+	}
+	return url.Values{"seller_bind": {ticket}}
 }
 
 // writeBindTicketError: a bad ticket needs a new GitHub sign-in; a store

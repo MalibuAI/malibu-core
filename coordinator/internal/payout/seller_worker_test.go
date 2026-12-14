@@ -203,7 +203,7 @@ func newSWHarness(t *testing.T, rows ...billing.SellerPayout) *swHarness {
 	h.a, h.b = mk("a"), mk("b")
 	h.w, err = NewSellerWorker(SellerWorkerConfig{
 		Ledger: h.l, Signer: signer, TreasuryAddress: strings.ToLower(signer.FromAddress()), ProviderHotWallet: swHot,
-		RPCs: []RPCClient{h.a, h.b}, Verifier: swVerifier{}, Now: func() time.Time { return h.now }, InitialNonce: 7,
+		RPCs: []RPCClient{h.a, h.b}, Verifier: swVerifier{}, Now: func() time.Time { return h.now }, InitialNonce: 7, MinConfirmations: 2,
 		Logger: zerolog.New(h.logs),
 	})
 	if err != nil {
@@ -402,11 +402,12 @@ func TestNewSellerWorkerFailsClosed(t *testing.T) {
 	l := &swLedger{ops: &ops}
 	rpcs := []RPCClient{&swRPC{label: "a", ops: &ops}, &swRPC{label: "b", ops: &ops}}
 	base := SellerWorkerConfig{Ledger: l, Signer: signer, TreasuryAddress: signer.FromAddress(), ProviderHotWallet: swHot, RPCs: rpcs, Verifier: swVerifier{}}
-	if _, err := NewSellerWorker(base); err != nil {
-		t.Fatal(err)
+	if w, err := NewSellerWorker(base); err != nil || w.cfg.MinConfirmations != 3 {
+		t.Fatal("default depth must match config's default of 3:", err)
 	}
 	for name, mut := range map[string]func(*SellerWorkerConfig){
-		"signer_mismatch": func(c *SellerWorkerConfig) { c.TreasuryAddress = swBuyer },
+		"confs_below_floor": func(c *SellerWorkerConfig) { c.MinConfirmations = 1 },
+		"signer_mismatch":   func(c *SellerWorkerConfig) { c.TreasuryAddress = swBuyer },
 		"treasury_is_hot": func(c *SellerWorkerConfig) {
 			c.Signer, c.TreasuryAddress, c.ProviderHotWallet = hotSigner, hotSigner.FromAddress(), strings.ToLower(hotSigner.FromAddress())
 		},
@@ -634,7 +635,7 @@ func TestSellerWorkersShareOneLeaseOnRealStore(t *testing.T) {
 		}
 		c.a, c.b = rpc("a"), rpc("b")
 		c.w, err = NewSellerWorker(SellerWorkerConfig{Ledger: store, Signer: signer, TreasuryAddress: signer.FromAddress(), ProviderHotWallet: swHot,
-			RPCs: []RPCClient{c.a, c.b}, Verifier: swVerifier{}, Now: func() time.Time { return swT0 }, InitialNonce: 7, Logger: zerolog.Nop()})
+			RPCs: []RPCClient{c.a, c.b}, Verifier: swVerifier{}, Now: func() time.Time { return swT0 }, InitialNonce: 7, MinConfirmations: 2, Logger: zerolog.Nop()})
 		if err != nil {
 			t.Fatal(err)
 		}

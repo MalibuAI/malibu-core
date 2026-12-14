@@ -64,3 +64,27 @@ func TestValidateSellerPayoutWorker(t *testing.T) {
 		}
 	}
 }
+
+func TestResolveEnvSellerWorkerWithoutProviderPayouts(t *testing.T) {
+	t.Setenv("SW_TEST_RPC_A", "https://rpc-a.example")
+	t.Setenv("SW_TEST_RPC_B", "https://rpc-b.example")
+	t.Setenv("SW_TEST_WALLET", "/etc/seller.wallet")
+	t.Setenv("SW_TEST_TREASURY", "0xAb5801a7D398351b8bE11C439e05C5B3259aeC9B")
+	c := &Config{}
+	c.Payout.SellerWorker.Enabled = true
+	c.Payout.Security.RPCURLPrimary, c.Payout.Security.RPCURLSecondary = "env:SW_TEST_RPC_A", "env:SW_TEST_RPC_B"
+	c.Payout.Security.SellerTreasuryWalletPath, c.Payout.Security.SellerTreasuryAddress = "env:SW_TEST_WALLET", "env:SW_TEST_TREASURY"
+	if err := c.resolveEnv(); err != nil {
+		t.Fatal(err)
+	}
+	s := c.Payout.Security
+	if s.RPCURLPrimary != "https://rpc-a.example" || s.RPCURLSecondary != "https://rpc-b.example" || s.SellerTreasuryWalletPath != "/etc/seller.wallet" || s.SellerTreasuryAddress != "0xAb5801a7D398351b8bE11C439e05C5B3259aeC9B" {
+		t.Fatalf("worker-only env: indirection not resolved: %+v", s)
+	}
+	c = &Config{}
+	c.Payout.SellerWorker.Enabled = true
+	c.Payout.Security.EncryptedWalletPath = "env:SW_TEST_UNSET_WALLET"
+	if err := c.resolveEnv(); err == nil {
+		t.Fatal("an unresolvable provider wallet path must fail when the seller worker compares against it")
+	}
+}

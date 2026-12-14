@@ -49,6 +49,8 @@ const (
 	sellerWorkerMaxSubmittedPages     = 20
 	sellerWorkerCriticalTimeout       = 30 * time.Second
 	sellerWorkerMinLeaseStale         = 3 * time.Minute
+	// sellerWorkerDefaultMinConfirmations matches config.DefaultSellerMinConfirmations.
+	sellerWorkerDefaultMinConfirmations = 3
 )
 
 // SellerPayoutLedger is the narrow billing surface the worker drives.
@@ -169,8 +171,11 @@ func NewSellerWorker(cfg SellerWorkerConfig) (*SellerWorker, error) {
 	if cfg.MaxPerTxCredits <= 0 {
 		cfg.MaxPerTxCredits = billing.DefaultMaxSellerPayoutPerTxCredits
 	}
-	if cfg.MinConfirmations < defaultSellerTransferMinConfirmations {
-		cfg.MinConfirmations = defaultSellerTransferMinConfirmations
+	switch {
+	case cfg.MinConfirmations == 0:
+		cfg.MinConfirmations = sellerWorkerDefaultMinConfirmations
+	case cfg.MinConfirmations < defaultSellerTransferMinConfirmations:
+		return nil, sellerCfgErr("min confirmations below the verifier floor")
 	}
 	if cfg.Now == nil {
 		cfg.Now = func() time.Time { return time.Now().UTC() }

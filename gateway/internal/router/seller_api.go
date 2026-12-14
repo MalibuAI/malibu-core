@@ -45,6 +45,8 @@ type SellerMarket struct {
 
 	probeMu   sync.Mutex
 	probeHits map[string][]time.Time
+	withdraws map[string][]time.Time // withdraw budgets, apart from probes
+	verified  map[string]time.Time   // recent passing probes, by account+key+model
 }
 
 // WithSellerMarket enables the seller marketplace (see SetSellerMarket).
@@ -73,49 +75,56 @@ func (s *Server) SetSellerMarket(sm *SellerMarket) {
 // provider probes, which spend the seller's key and our egress. When the
 // table is full of live entries it refuses instead of forgetting budgets.
 func (sm *SellerMarket) allowProbe(account, ipBucket string, cost int, now time.Time) bool {
+	return sm.allowBudget(&sm.probeHits, account, ipBucket, sellerMaxProbesPerMinute, cost, now)
+}
+
+// allowBudget charges cost against per-seller and per-IP sliding-minute
+// budgets of limit, kept in table.
+func (sm *SellerMarket) allowBudget(table *map[string][]time.Time, account, ipBucket string, limit, cost int, now time.Time) bool {
 	if cost <= 0 {
 		return true
 	}
-	if cost > sellerMaxProbesPerMinute {
+	if cost > limit {
 		return false
 	}
 	cutoff := now.Add(-time.Minute)
 	sm.probeMu.Lock()
 	defer sm.probeMu.Unlock()
-	if sm.probeHits == nil {
-		sm.probeHits = make(map[string][]time.Time)
+	if *table == nil {
+		*table = make(map[string][]time.Time)
 	}
+	hits := *table
 	prune := func(k string) int {
-		kept := sm.probeHits[k][:0]
-		for _, t := range sm.probeHits[k] {
+		kept := hits[k][:0]
+		for _, t := range hits[k] {
 			if t.After(cutoff) {
 				kept = append(kept, t)
 			}
 		}
 		if len(kept) == 0 {
-			delete(sm.probeHits, k)
+			delete(hits, k)
 		} else {
-			sm.probeHits[k] = kept
+			hits[k] = kept
 		}
 		return len(kept)
 	}
 	keys := []string{"acct:" + account, "ip:" + ipBucket}
 	for _, k := range keys {
-		if prune(k)+cost > sellerMaxProbesPerMinute {
+		if prune(k)+cost > limit {
 			return false
 		}
 	}
-	if len(sm.probeHits)+len(keys) > sellerMaxProbeRateEntries {
-		for k := range sm.probeHits {
+	if len(hits)+len(keys) > sellerMaxProbeRateEntries {
+		for k := range hits {
 			prune(k)
 		}
-		if len(sm.probeHits)+len(keys) > sellerMaxProbeRateEntries {
+		if len(hits)+len(keys) > sellerMaxProbeRateEntries {
 			return false
 		}
 	}
 	for _, k := range keys {
 		for i := 0; i < cost; i++ {
-			sm.probeHits[k] = append(sm.probeHits[k], now)
+			hits[k] = append(hits[k], now)
 		}
 	}
 	return true
@@ -128,11 +137,15 @@ func (s *Server) mountSellerRoutes(mux *http.ServeMux) {
 	route("/v1/seller/providers", http.MethodGet)
 	route("/v1/seller/auth/challenge", http.MethodPost)
 	route("/v1/seller/auth/keys", http.MethodPost)
+	route("/v1/seller/discover", http.MethodPost)
 	route("/v1/seller/offers", http.MethodGet, http.MethodPost)
 	route("/v1/seller/offers/bulk", http.MethodPost)
-	route("/v1/seller/offers/", http.MethodPatch, http.MethodDelete)
+	route("/v1/seller/offers/", http.MethodPatch, http.MethodDelete, http.MethodPost)
 	route("/v1/seller/payout-wallet", http.MethodPost)
+	route("/v1/seller/earnings", http.MethodGet)
 	route("/v1/seller/health-log", http.MethodGet)
+	route("/v1/seller/payouts", http.MethodGet)
+	route("/v1/seller/payouts/withdraw", http.MethodPost)
 }
 
 // sellerAuth is an authenticated seller: a GitHub console account or the
@@ -180,6 +193,8 @@ func (s *Server) sellerRoute(methods []string) http.Handler {
 			return
 		}
 		switch {
+		case path == "discover":
+			s.handleSellerDiscover(w, r, sm, a)
 		case path == "offers" && r.Method == http.MethodGet:
 			s.handleSellerListOffers(w, r, sm, a)
 		case path == "offers" || path == "offers/bulk":
@@ -188,6 +203,8 @@ func (s *Server) sellerRoute(methods []string) http.Handler {
 			s.handleSellerOfferItem(w, r, sm, a, strings.TrimPrefix(path, "offers/"))
 		case path == "payout-wallet":
 			s.handleSellerPayoutWallet(w, r, sm, a)
+		case path == "earnings":
+			s.handleSellerEarnings(w, r, sm, a)
 		case path == "health-log":
 			events, err := sm.Store.ListHealthLog(r.Context(), a.AccountID, 50)
 			if err != nil {
@@ -198,6 +215,10 @@ func (s *Server) sellerRoute(methods []string) http.Handler {
 				events = []sellermarket.HealthLogEvent{}
 			}
 			writeJSON(w, http.StatusOK, map[string]any{"events": events})
+		case path == "payouts":
+			s.handleSellerPayouts(w, r, sm, a)
+		case path == "payouts/withdraw":
+			s.handleSellerWithdraw(w, r, sm, a)
 		default:
 			writeError(w, http.StatusNotFound, "invalid_request_error", "not_found", "Not found")
 		}
@@ -322,12 +343,17 @@ func decodeSellerJSON(w http.ResponseWriter, r *http.Request, dst any, optional 
 	return false
 }
 
-func writeSellerLedgerError(w http.ResponseWriter, err error) {
-	var le *sellermarket.LedgerError
-	if !errors.As(err, &le) {
-		le = sellermarket.ErrLedgerUnavailable.(*sellermarket.LedgerError)
+// writeSIWEError answers 401 for a bad, used, expired or mismatched
+// challenge or signature, and a retryable 503 when the store failed.
+func writeSIWEError(w http.ResponseWriter, err error) {
+	for _, e := range []error{sellermarket.ErrInvalidSIWESignature, sellermarket.ErrChallengeAddressMismatch, sellermarket.ErrInvalidSellerAddress,
+		sellermarket.ErrChallengeNotFound, sellermarket.ErrChallengeUsed, sellermarket.ErrChallengeExpired} {
+		if errors.Is(err, e) {
+			writeError(w, http.StatusUnauthorized, "authentication_error", "siwe_verification_failed", "Wallet signature verification failed")
+			return
+		}
 	}
-	writeError(w, le.Status, le.Type, le.Code, le.Message)
+	writeError(w, http.StatusServiceUnavailable, "service_unavailable", "seller_auth_unavailable", "Could not verify the wallet signature; request a new challenge and sign again")
 }
 
 func (s *Server) handleSellerChallenge(w http.ResponseWriter, r *http.Request, sm *SellerMarket) {
@@ -375,7 +401,7 @@ func (s *Server) handleSellerMintKey(w http.ResponseWriter, r *http.Request, sm 
 		return
 	}
 	if err != nil {
-		writeError(w, http.StatusUnauthorized, "authentication_error", "siwe_verification_failed", "Wallet signature verification failed")
+		writeSIWEError(w, err)
 		return
 	}
 	bound := false
@@ -413,6 +439,7 @@ type sellerOfferView struct {
 	CapDailyUSD    float64 `json:"cap_daily_usd"`
 	TodaySpentUSD  float64 `json:"today_spent_usd"`
 	PayoutAddress  string  `json:"payout_address,omitempty"`
+	UpstreamModel  string  `json:"upstream_model,omitempty"` // always empty: hides the embedded field from sellers
 }
 
 func offerView(o sellermarket.Offer, day, payout string) sellerOfferView {
@@ -421,22 +448,6 @@ func offerView(o sellermarket.Offer, day, payout string) sellerOfferView {
 		spent = 0
 	}
 	return sellerOfferView{Offer: o, CostMultiplier: bpsFactor(o.EffectiveCostBps()), CapDailyUSD: creditsUSD(o.CapDailyCredits), TodaySpentUSD: creditsUSD(spent), PayoutAddress: payout}
-}
-
-// boundWallet returns the seller's Coordinator-bound payout wallet ("" when
-// unbound). ok is false when the ledger cannot answer.
-func boundWallet(ctx context.Context, sm *SellerMarket, account string) (string, bool) {
-	if sm.Ledger == nil {
-		return "", false
-	}
-	sum, err := sm.Ledger.Summary(ctx, account, 1)
-	if err != nil {
-		return "", false
-	}
-	if sum.Wallet == nil {
-		return "", true
-	}
-	return sum.Wallet.PayoutAddress, true
 }
 
 func (s *Server) handleSellerListOffers(w http.ResponseWriter, r *http.Request, sm *SellerMarket, a sellerAuth) {
@@ -452,84 +463,6 @@ func (s *Server) handleSellerListOffers(w http.ResponseWriter, r *http.Request, 
 		views = append(views, offerView(o, day, payout))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"offers": views, "payout_address": payout})
-}
-
-// checkPayoutAddress validates a payout address for the seller: a SIWE
-// seller may use only its verified wallet, and nobody may claim the wallet
-// of another SIWE seller account.
-func checkPayoutAddress(ctx context.Context, sm *SellerMarket, a sellerAuth, raw string) (string, int, string, string) {
-	addr, err := sellermarket.ValidateBaseAddress(raw)
-	if err != nil {
-		return "", http.StatusBadRequest, "invalid_payout_address", "A valid Base payout address is required"
-	}
-	if a.Wallet != "" && !strings.EqualFold(addr, a.Wallet) {
-		return "", http.StatusForbidden, "payout_address_mismatch", "A wallet-signed seller key pays out only to its own wallet"
-	}
-	if owner := sellermarket.SellerAccountIDForWallet(addr); owner != a.AccountID {
-		keys, err := sm.Store.ListSellerAPIKeys(ctx, owner)
-		if err != nil {
-			return "", http.StatusInternalServerError, "seller_auth_failed", "Could not verify the payout wallet"
-		}
-		if len(keys) > 0 {
-			return "", http.StatusForbidden, "payout_address_mismatch", "That wallet belongs to another seller account"
-		}
-	}
-	return addr, 0, "", ""
-}
-
-// handleSellerPayoutWallet binds the seller's payout wallet once. A console
-// seller proves control of the wallet with a signed seller SIWE challenge
-// (POST /auth/challenge for that address); a wallet-signed ml_seller_ key
-// already proved its own wallet. A bound wallet is locked: an API key alone
-// can never move earnings to another wallet.
-func (s *Server) handleSellerPayoutWallet(w http.ResponseWriter, r *http.Request, sm *SellerMarket, a sellerAuth) {
-	var req struct {
-		PayoutAddress string `json:"payout_address"`
-		Nonce         string `json:"nonce,omitempty"`
-		Signature     string `json:"signature,omitempty"`
-	}
-	if !decodeSellerJSON(w, r, &req, false) {
-		return
-	}
-	if _, err := sellermarket.ValidateBaseAddress(req.PayoutAddress); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_payout_address", "A valid Base payout address is required")
-		return
-	}
-	bound, ok := boundWallet(r.Context(), sm, a.AccountID)
-	if !ok {
-		writeSellerLedgerError(w, nil)
-		return
-	}
-	if bound != "" {
-		if !strings.EqualFold(bound, strings.TrimSpace(req.PayoutAddress)) {
-			writeError(w, http.StatusConflict, "invalid_request_error", "payout_wallet_locked", "Your payout wallet is already bound and cannot be changed")
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"payout_address": bound})
-		return
-	}
-	addr, status, code, msg := checkPayoutAddress(r.Context(), sm, a, req.PayoutAddress)
-	if status != 0 {
-		writeError(w, status, sellerErrType(status), code, msg)
-		return
-	}
-	if a.Wallet == "" {
-		if strings.TrimSpace(req.Nonce) == "" || strings.TrimSpace(req.Signature) == "" {
-			writeError(w, http.StatusBadRequest, "invalid_request_error", "payout_wallet_signature_required", "Sign a seller challenge with this wallet to bind it")
-			return
-		}
-		if _, err := sellermarket.VerifySIWEChallenge(r.Context(), sm.Store, addr, req.Nonce, req.Signature, s.now().UTC()); err != nil {
-			writeError(w, http.StatusUnauthorized, "authentication_error", "siwe_verification_failed", "Wallet signature verification failed")
-			return
-		}
-	}
-	wallet, err := sm.Ledger.BindWallet(r.Context(), a.AccountID, addr)
-	if err != nil {
-		writeSellerLedgerError(w, err)
-		return
-	}
-	sm.Book.RefreshWallet(r.Context(), a.AccountID)
-	writeJSON(w, http.StatusOK, map[string]any{"payout_address": wallet.PayoutAddress, "updated_at": wallet.UpdatedAtUTC})
 }
 
 func sellerErrType(status int) string {
@@ -620,7 +553,19 @@ func (s *Server) handleSellerCreateOffers(w http.ResponseWriter, r *http.Request
 		fail(sellerFailure{Status: http.StatusBadRequest, Code: "too_many_offers", Message: fmt.Sprintf("At most %d offers per seller", sellerMaxOffersPerAccount)})
 		return
 	}
-	if !sm.allowProbe(a.AccountID, auth.NormalizeIPBucket(s.clientIP(r)), len(models), s.now().UTC()) {
+	// Decide once which models reuse a passing discover check (single use),
+	// so the budget charged here is exactly the probes run below.
+	verified := map[string]bool{}
+	for _, m := range models {
+		verified[m] = sm.takeVerified(sm.probeKey(a.AccountID, req.APIKey, tmpl.BaseURL, m), s.now().UTC())
+	}
+	probes := 0
+	for _, ok := range verified {
+		if !ok {
+			probes++
+		}
+	}
+	if !sm.allowProbe(a.AccountID, auth.NormalizeIPBucket(s.clientIP(r)), probes, s.now().UTC()) {
 		writeProbeRateLimited(w)
 		return
 	}
@@ -640,7 +585,7 @@ func (s *Server) handleSellerCreateOffers(w http.ResponseWriter, r *http.Request
 	day := s.now().UTC().Format(time.DateOnly)
 	created, failures := []sellerOfferView{}, []sellerFailure{}
 	for _, model := range models {
-		o, f := s.createSellerOffer(r.Context(), sm, tmpl, model, req.APIKey)
+		o, f := s.createSellerOffer(r.Context(), sm, tmpl, model, req.APIKey, verified[model])
 		if f != nil {
 			f.Model = model
 			failures = append(failures, *f)
@@ -737,7 +682,7 @@ func refreshSellerOffer(r *http.Request, sm *SellerMarket, id string) {
 
 // createSellerOffer probes model with the key and stores the offer. The
 // upstream model ID always comes from Malibu's catalog, never the seller.
-func (s *Server) createSellerOffer(ctx context.Context, sm *SellerMarket, t offerTmpl, model, apiKey string) (sellermarket.Offer, *sellerFailure) {
+func (s *Server) createSellerOffer(ctx context.Context, sm *SellerMarket, t offerTmpl, model, apiKey string, verified bool) (sellermarket.Offer, *sellerFailure) {
 	var pm sellermarket.ProviderModel
 	for _, m := range t.spec.SupportedModels {
 		if strings.EqualFold(m.ModelID, model) {
@@ -747,8 +692,10 @@ func (s *Server) createSellerOffer(ctx context.Context, sm *SellerMarket, t offe
 	if pm.ModelID == "" || strings.TrimSpace(pm.UpstreamModelID) == "" {
 		return sellermarket.Offer{}, &sellerFailure{Status: http.StatusBadRequest, Code: "model_not_supported", Message: "That model is not sold through this provider"}
 	}
-	if pr := sm.Prober.ProbeModel(ctx, t.spec, t.BaseURL, pm, apiKey); !pr.OK {
-		return sellermarket.Offer{}, probeFailure(pr)
+	if !verified {
+		if pr := sm.Prober.ProbeModel(ctx, t.spec, t.BaseURL, pm, apiKey); !pr.OK {
+			return sellermarket.Offer{}, probeFailure(pr)
+		}
 	}
 	id := make([]byte, 8)
 	_, _ = rand.Read(id)
@@ -771,7 +718,7 @@ func (s *Server) createSellerOffer(ctx context.Context, sm *SellerMarket, t offe
 	return created, nil
 }
 
-// handleSellerOfferItem: PATCH/DELETE /offers/{id}.
+// handleSellerOfferItem: PATCH/DELETE /offers/{id}, POST /offers/{id}/check-again.
 func (s *Server) handleSellerOfferItem(w http.ResponseWriter, r *http.Request, sm *SellerMarket, a sellerAuth, rest string) {
 	id, action, _ := strings.Cut(rest, "/")
 	notFound := func() {
@@ -779,8 +726,13 @@ func (s *Server) handleSellerOfferItem(w http.ResponseWriter, r *http.Request, s
 	}
 	day := s.now().UTC().Format(time.DateOnly)
 	switch {
-	case id == "" || action != "":
+	case id == "" || (action != "" && action != "check-again"):
 		notFound()
+	case action == "check-again" && r.Method != http.MethodPost:
+		w.Header().Set("Allow", "POST")
+		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
+	case action == "check-again":
+		s.handleSellerCheckAgain(w, r, sm, a, id)
 	case action == "" && r.Method == http.MethodPatch:
 		var req struct {
 			PricingMode    *string  `json:"pricing_mode"`

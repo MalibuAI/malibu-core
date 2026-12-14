@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -34,6 +35,7 @@ type sellerAPIEnv struct {
 	mu       sync.Mutex
 	wallet   string           // Coordinator-bound wallet
 	ledger   []map[string]any // ledger request bodies, by path suffix in "path"
+	probes   atomic.Int32     // provider calls
 	provider string
 	model    string
 }
@@ -42,6 +44,7 @@ func newSellerAPIEnv(t *testing.T, enabled bool) *sellerAPIEnv {
 	t.Helper()
 	e := &sellerAPIEnv{}
 	prov := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		e.probes.Add(1)
 		var body map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		if r.Header.Get("Authorization") != "Bearer "+sellerAPIKey && r.Header.Get("x-api-key") != sellerAPIKey {
@@ -206,22 +209,46 @@ func TestSellerAPIConsoleOfferLifecycle(t *testing.T) {
 		"provider_id": e.provider, "api_key": sellerAPIKey, "models": []string{e.model},
 		"pricing_mode": "cost_multiplier", "cost_multiplier": 0.85, "cap_daily_usd": 12.5,
 	}
-	if status, out := e.do(t, http.MethodPost, "/v1/seller/offers/bulk", e.console, bulk); status != http.StatusPreconditionFailed || errCode(out) != "seller_payout_wallet_required" {
+	status, out := e.do(t, http.MethodPost, "/v1/seller/discover", e.console, map[string]any{"provider_id": e.provider, "api_key": sellerAPIKey, "models": []string{e.model}})
+	models, _ := out["models"].([]any)
+	if raw, _ := json.Marshal(out); status != http.StatusOK || out["key_last4"] != "6789" || strings.Contains(string(raw), "upstream") ||
+		len(models) != 1 || models[0].(map[string]any)["check"].(map[string]any)["ok"] != true {
+		t.Fatalf("discover (no upstream ids): %d %s", status, raw)
+	}
+	if status, out = e.do(t, http.MethodPost, "/v1/seller/offers/bulk", e.console, bulk); status != http.StatusPreconditionFailed || errCode(out) != "seller_payout_wallet_required" {
 		t.Fatalf("offer before a signed wallet bind: %d %v", status, out)
 	}
 	wallet := e.bindConsoleWallet(t)
-	status, out := e.do(t, http.MethodPost, "/v1/seller/offers/bulk", e.console, bulk)
+	probes := e.probes.Load()
+	status, out = e.do(t, http.MethodPost, "/v1/seller/offers/bulk", e.console, bulk)
 	offers, _ := out["offers"].([]any)
 	if status != http.StatusCreated || len(offers) != 1 {
 		t.Fatalf("bulk create: %d %v", status, out)
 	}
+	if e.probes.Load() != probes {
+		t.Fatal("create right after discover must reuse the passing live check")
+	}
 	o := offers[0].(map[string]any)
-	if o["cost_multiplier"] != 0.85 || o["cap_daily_usd"] != 12.5 || o["payout_address"] != wallet || o["upstream_model"] == "" || o["seller_account_id"] != "acct_seller_console" {
+	if o["cost_multiplier"] != 0.85 || o["cap_daily_usd"] != 12.5 || o["payout_address"] != wallet || o["upstream_model"] != nil || o["seller_account_id"] != "acct_seller_console" {
 		t.Fatalf("offer view: %v", o)
 	}
 	id := o["id"].(string)
 	if status, out = e.do(t, http.MethodGet, "/v1/seller/offers", e.console, nil); status != http.StatusOK || out["payout_address"] != wallet {
 		t.Fatalf("list: %d %v", status, out)
+	}
+	if status, out = e.do(t, http.MethodPost, "/v1/seller/offers/"+id+"/check-again", e.console, nil); status != http.StatusBadRequest {
+		t.Fatalf("check-again must not reset a live offer's health: %d %v", status, out)
+	}
+	retire := func(o *sellermarket.Offer, _ int, _ time.Time) (string, time.Duration) {
+		o.Status = sellermarket.OfferStatusChronicFailure
+		return sellermarket.HealthEventRetired, time.Hour
+	}
+	if _, err := e.sm.Store.RecordOfferFailureTx(context.Background(), id, 503, "upstream_5xx", "x", time.Now().UTC(), retire); err != nil {
+		t.Fatal(err)
+	}
+	status, out = e.do(t, http.MethodPost, "/v1/seller/offers/"+id+"/check-again", e.console, nil)
+	if raw, _ := json.Marshal(out); status != http.StatusOK || out["offer"].(map[string]any)["status"] != "active" || strings.Contains(string(raw), "upstream") {
+		t.Fatalf("check-again restores a retired offer without upstream ids: %d %s", status, raw)
 	}
 	if status, out = e.do(t, http.MethodPatch, "/v1/seller/offers/"+id, e.console, map[string]any{"status": "inactive"}); status != http.StatusOK || out["status"] != "inactive" {
 		t.Fatalf("pause: %d %v", status, out)
@@ -231,6 +258,30 @@ func TestSellerAPIConsoleOfferLifecycle(t *testing.T) {
 	}
 	if status, out = e.do(t, http.MethodDelete, "/v1/seller/offers/"+id, e.console, nil); status != http.StatusOK || out["deleted"] != true {
 		t.Fatalf("delete: %d %v", status, out)
+	}
+	if status, out = e.do(t, http.MethodGet, "/v1/seller/earnings", e.console, nil); status != http.StatusOK || out["available_usdc"] != 2.5 || out["today_cap_usd"] != 0.0 || out["today_cap_unlimited"] != false || out["today_earned_partial"] != false || out["recent_requests"] != 1.0 {
+		t.Fatalf("earnings: %d %v", status, out)
+	}
+	if status, out = e.do(t, http.MethodGet, "/v1/seller/payouts", e.console, nil); status != http.StatusOK || out["min_payout_usdc"] != 1.0 || len(out["history"].([]any)) != 1 {
+		t.Fatalf("payouts: %d %v", status, out)
+	}
+	if status, out = e.do(t, http.MethodPost, "/v1/seller/payouts/withdraw", e.console, map[string]any{}); status != http.StatusBadRequest || errCode(out) != "invalid_payout_address" {
+		t.Fatalf("withdraw without a pinned destination: %d %v", status, out)
+	}
+	if status, out = e.do(t, http.MethodPost, "/v1/seller/payouts/withdraw", e.console, map[string]any{"mode": "self_submit", "payout_address": wallet}); status != http.StatusBadRequest {
+		t.Fatalf("unsupported payout mode: %d %v", status, out)
+	}
+	if status, out = e.do(t, http.MethodPost, "/v1/seller/payouts/withdraw", e.console, map[string]any{"amount_credits": 0, "payout_address": wallet}); status != http.StatusBadRequest {
+		t.Fatalf("zero withdraw must not mean withdraw everything: %d %v", status, out)
+	}
+	if status, _ = e.do(t, http.MethodPost, "/v1/seller/payouts/withdraw", e.console, map[string]any{"mode": "sponsored", "payout_address": wallet, "amount_credits": 2_010_000}); status != http.StatusOK {
+		t.Fatalf("withdraw: %d", status)
+	}
+	e.mu.Lock()
+	last := e.ledger[len(e.ledger)-1]
+	e.mu.Unlock()
+	if last["path"] != sellermarket.LedgerPathWithdraw || last["expected_payout_address"] != wallet || last["mode"] != "sponsored" || last["amount_credits"] != 2_010_000.0 {
+		t.Fatalf("withdraw must pin payout_address as expected_payout_address with the exact amount: %v", last)
 	}
 }
 
@@ -261,6 +312,9 @@ func TestSellerAPIPayoutAddressIsPinned(t *testing.T) {
 	}
 	if status, out = e.do(t, http.MethodPost, "/v1/seller/payout-wallet", e.console, map[string]any{"payout_address": sellerAPIOther}); status != http.StatusConflict || errCode(out) != "payout_wallet_locked" {
 		t.Fatalf("a bound wallet must not move: %d %v", status, out)
+	}
+	if status, out = e.do(t, http.MethodPost, "/v1/seller/payouts/withdraw", e.console, map[string]any{"payout_address": sellerAPIWallet, "expected_payout_address": sellerAPIOther}); status != http.StatusBadRequest {
+		t.Fatalf("conflicting withdraw addresses: %d %v", status, out)
 	}
 	// A wallet-signed seller pays out only to its own wallet, and nobody may
 	// claim another SIWE seller's wallet.
@@ -328,6 +382,14 @@ func TestSellerAPILedgerDownFailsClosed(t *testing.T) {
 	if status, out := e.do(t, http.MethodPost, "/v1/seller/offers", e.console, map[string]any{"provider_id": e.provider, "api_key": sellerAPIKey, "model": e.model}); status != http.StatusServiceUnavailable {
 		t.Fatalf("offer listed with no ledger to pay it: %d %v", status, out)
 	}
+	for _, tc := range []struct {
+		method, path string
+		body         any
+	}{{http.MethodGet, "/v1/seller/earnings", nil}, {http.MethodGet, "/v1/seller/payouts", nil}, {http.MethodPost, "/v1/seller/payouts/withdraw", map[string]any{"payout_address": sellerAPIWallet}}} {
+		if status, out := e.do(t, tc.method, tc.path, e.console, tc.body); status != http.StatusServiceUnavailable || errCode(out) != "seller_ledger_unavailable" {
+			t.Fatalf("%s with the ledger down: %d %v", tc.path, status, out)
+		}
+	}
 }
 
 func TestSellerProbeBudgetIsPerSellerAndIP(t *testing.T) {
@@ -350,5 +412,34 @@ func TestSellerProbeBudgetIsPerSellerAndIP(t *testing.T) {
 	}
 	if !sm.allowProbe("fresh", "ipf", 1, now.Add(61*time.Second)) {
 		t.Fatal("expired entries must make room")
+	}
+}
+
+func TestSellerSIWEErrorsSplitClientFromStore(t *testing.T) {
+	for err, want := range map[error]int{
+		sellermarket.ErrInvalidSIWESignature:                     http.StatusUnauthorized,
+		fmt.Errorf("wrap: %w", sellermarket.ErrChallengeExpired): http.StatusUnauthorized,
+		sellermarket.ErrChallengeUsed:                            http.StatusUnauthorized,
+		fmt.Errorf("database is locked"):                         http.StatusServiceUnavailable,
+	} {
+		rec := httptest.NewRecorder()
+		writeSIWEError(rec, err)
+		if rec.Code != want {
+			t.Fatalf("%v: got %d, want %d", err, rec.Code, want)
+		}
+	}
+}
+
+func TestSellerWithdrawIsRateLimited(t *testing.T) {
+	e := newSellerAPIEnv(t, true)
+	e.wallet = sellerAPIWallet
+	body := map[string]any{"payout_address": sellerAPIWallet}
+	for i := 0; i < sellerMaxWithdrawsPerMinute; i++ {
+		if status, out := e.do(t, http.MethodPost, "/v1/seller/payouts/withdraw", e.console, body); status != http.StatusOK {
+			t.Fatalf("withdraw %d: %d %v", i, status, out)
+		}
+	}
+	if status, out := e.do(t, http.MethodPost, "/v1/seller/payouts/withdraw", e.console, body); status != http.StatusTooManyRequests {
+		t.Fatalf("withdraw past the per-minute limit: %d %v", status, out)
 	}
 }

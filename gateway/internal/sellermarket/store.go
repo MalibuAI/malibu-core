@@ -672,10 +672,11 @@ func (s *Store) RestoreOfferTx(ctx context.Context, sellerAccountID, offerID str
 		if err != nil {
 			return err
 		}
-		resetOfferFailure(&o, now)
-		if o.Status == OfferStatusChronicFailure {
-			o.Status = OfferStatusActive
+		if o.Status != OfferStatusChronicFailure {
+			return fmt.Errorf("%w: only a retired offer can be restored", ErrInvalidOffer)
 		}
+		resetOfferFailure(&o, now)
+		o.Status = OfferStatusActive
 		if err := writeOfferHealth(ctx, conn, o); err != nil {
 			return err
 		}

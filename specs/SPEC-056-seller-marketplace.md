@@ -1,6 +1,6 @@
 # SPEC-056 - Seller API-Key & Quota Marketplace
 
-**Version:** 0.1.0
+**Version:** 0.2.0
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/MalibuAI/malibu-core/issues/212
@@ -9,7 +9,7 @@ Issue: https://github.com/MalibuAI/malibu-core/issues/212
 {
   "spec_id": "SPEC-056",
   "title": "Seller API-Key & Quota Marketplace",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "path": "specs/SPEC-056-seller-marketplace.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -26,7 +26,7 @@ Issue: https://github.com/MalibuAI/malibu-core/issues/212
     "verdict": "DECISION_REQUIRED",
     "owner": "@Augustas11",
     "issue": "https://github.com/Augustas11/macprovider/issues/2804",
-    "rationale": "SPEC-056 v0.1.0 documents the seller marketplace contract. The key vault, provider allowlist, prober and the Coordinator seller ledger (SPEC-005 Appendix H) are on main; the intake path, the public /v1/seller/* Gateway routes, order book, passive health machine, seller_marketplace.enabled switch and payout broadcaster are not yet implemented, and nothing is deployed."
+    "rationale": "SPEC-056 v0.2.0: the key vault, provider allowlist, prober, order book, seller routing and the public /v1/seller/* Gateway routes are on main, with the Coordinator seller ledger (SPEC-005 Appendix H). The Gateway startup wiring (seller_marketplace.enabled) and the ml_seller_ guard on buyer routes are not yet on main; the seller payout worker is on main but off, and nothing is deployed."
   }
 }
 ```
@@ -45,18 +45,20 @@ needed.
 Out of scope: Mac provider onboarding (SPEC-003), hosted connectors, and any
 change to buyer pricing.
 
-### 1.1 Implementation status (v0.1.0)
+### 1.1 Implementation status (v0.2.0)
 
 | Area | Status | Where |
 |---|---|---|
 | Envelope key vault, credential fingerprint | on `main` | `gateway/internal/sellermarket/vault.go` |
 | Provider allowlist, SSRF-guarded seller HTTP client | on `main` | `gateway/internal/sellermarket/providers.go` |
-| 1-request live probe (building block; not yet called at intake) | on `main` | `gateway/internal/sellermarket/probe.go` |
+| 1-request live probe, called by discover, create and check-again | on `main` | `gateway/internal/sellermarket/probe.go` |
 | Seller earnings and payout ledger, S2S routes | on `main` | SPEC-005 Appendix H; `coordinator/internal/billing/seller_ledger.go` |
 | Multi-RPC Base USDC transfer verifier | on `main` | `coordinator/internal/payout/base_transfer_verifier.go` |
-| Public `/v1/seller/*` routes, `ml_seller_` keys | not implemented | R003 |
-| Order book, dual pricing, passive health | not implemented | R004 |
-| `seller_marketplace.enabled`, payout broadcaster | not implemented | R006 |
+| Public `/v1/seller/*` routes, `ml_seller_` keys | on `main`, unreachable until wired | R003; `gateway/internal/router/seller_api*.go` |
+| Order book, dual pricing, passive health, seller routing | on `main`, off until wired | R004; `gateway/internal/sellermarket/orderbook.go`, `gateway/internal/router/router_seller.go` |
+| `ml_seller_` rejection on buyer routes | not implemented | R003 |
+| `seller_marketplace.enabled` wiring | not implemented | R006 |
+| Seller payout worker (broadcaster) | on `main`, off by default | R006; `coordinator/internal/payout/seller_worker.go` |
 
 ## 2. Dependencies and authority
 
@@ -116,7 +118,7 @@ change to buyer pricing.
 
 ### SPEC-056-R003 - Seller API surface and auth boundaries
 
-Contract for the public routes. Not yet implemented in v0.1.0.
+Contract for the public routes. On `main` since v0.2.0; no environment enables them yet.
 
 | Method | Path | Purpose |
 |---|---|---|
@@ -127,8 +129,8 @@ Contract for the public routes. Not yet implemented in v0.1.0.
 | `POST` | `/v1/seller/offers` | Create an offer (pricing mode, `cap_daily_usd`) |
 | `GET` | `/v1/seller/offers` | List offers with status, health and cap usage |
 | `PATCH` / `DELETE` | `/v1/seller/offers/{id}` | Reprice, change cap, pause or remove |
-| `POST` | `/v1/seller/offers/{id}/check-again` | Re-probe a retired or paused offer |
-| `POST` | `/v1/seller/payout-wallet` | Bind or change the Base payout wallet (new in v0.1.0; proxied to `/internal/seller-ledger/wallet`). A SIWE seller's verified wallet is bound automatically at key minting. |
+| `POST` | `/v1/seller/offers/{id}/check-again` | Re-probe a retired offer and reactivate it |
+| `POST` | `/v1/seller/payout-wallet` | Bind the Base payout wallet once (proxied to `/internal/seller-ledger/wallet`). A SIWE seller's verified wallet is bound automatically at key minting. |
 | `GET` | `/v1/seller/earnings` | Earnings summary and an anonymized request feed |
 | `GET` | `/v1/seller/health-log` | Recent passive failures, backoffs and recoveries |
 | `GET` | `/v1/seller/payouts` | Balances and Base payout history (proxied from SPEC-005 Appendix H) |
@@ -147,9 +149,41 @@ Contract for the public routes. Not yet implemented in v0.1.0.
 - Wallet, earnings-balance and payout routes MUST be thin proxies to
   `/internal/seller-ledger/*`. The Gateway MUST NOT keep its own earnings or
   payout balance.
-- The request feed joins Coordinator `seller_earnings` rows (offer, request,
-  amount, time) with Gateway request metadata (model, token counts, latency).
-  It is display data, not a balance.
+- The request feed lists the newest Coordinator `seller_earnings` rows (offer,
+  model, amount, time); token counts and latency are not joined yet. It is
+  display data, not a balance. `recent_requests` counts the feed (at most
+  50). `today_earned_usd` sums the feed and sets `today_earned_partial` when
+  the feed does not reach back past today. `today_cap_usd` sums the daily caps
+  of active offers; `today_cap_unlimited` is true when one has no cap.
+- **Payout wallet binding.** A Console seller's first bind MUST carry a SIWE
+  signature (`nonce`, `signature`) from the wallet being bound; an unsigned
+  bind fails with `400 payout_wallet_signature_required`. An `ml_seller_` key
+  binds only its own SIWE wallet, also automatically at key minting or its
+  first offer. The Gateway refuses a rebind: the same address answers `200`, a
+  different one `409 payout_wallet_locked`. Until the Coordinator enforces the
+  same lock, two concurrent first binds can race. A Console seller's offer
+  creation without a bound wallet fails with `412 seller_payout_wallet_required`.
+- **Withdraw pinning.** `/v1/seller/payouts/withdraw` requires `payout_address`
+  (Console) or `expected_payout_address` and forwards it to the ledger as
+  `expected_payout_address`; when both are sent they MUST match. Only the
+  `sponsored` mode (the default) is accepted. A present `amount_credits` MUST
+  be a positive integer of micro-USDC; absent means as much of the available
+  balance as the ledger's per-payout cap allows. A seller may request at most 5
+  withdrawals a minute per account and per IP.
+- **Live checks.** Discover, create and check-again share a per-seller and
+  per-IP budget of live probes a minute. Discover checks at most 20 models, a
+  few at a time under one deadline, and sets `truncated` when the provider has
+  more. Each entry of its `models` list carries `model_id`, `display_name` and
+  `check`; a `check` carries `model_id`, `ok`, `status_code`, `latency_ms` and
+  `error_code` only. A passing discover check is reused once, for a create of
+  the same key, endpoint and model within 2 minutes. Check-again applies only
+  to a retired (`system:chronic_failure`) offer whose model is still sold
+  through its provider at the same upstream model; active offers recover
+  through passive health only.
+- **No supply disclosure.** `/v1/seller/*` responses MUST NOT reveal upstream
+  model IDs or which supplier serves Malibu a model; offer views omit
+  `upstream_model`. The provider catalog is built from public model IDs and
+  aliases only.
 - Sellers MUST NOT see prompts, outputs or buyer identity.
 - Errors use `{error:{type, code, message}}`.
 
@@ -262,16 +296,18 @@ Before enabling the marketplace in an environment, the operator MUST confirm:
 
 ## 4. Implementation, tests, and journeys
 
-Mappings live in `specs/CONFORMANCE.json`. R001, R002, R005 and R006 map to code
-on `main`. R003 and R004 have no implementation mapping yet.
+Mappings live in `specs/CONFORMANCE.json`. Every requirement maps to code on
+`main`.
 
 ## 5. Open gaps
 
-- R003 and R004: intake, public seller routes, `ml_seller_` keys, order book
-  and passive health are not implemented.
+- R003: `ml_seller_` keys are not yet rejected on buyer routes; this ships with
+  the Gateway wiring, before the marketplace is enabled.
+- R003: before the marketplace is enabled, the Coordinator seller ledger MUST
+  refuse a payout-wallet rebind itself (bind once), and a Console seller's
+  first bind MUST need a fresh GitHub sign-in, not only an account API key.
 - R004: where the `buyback` factor is published is undecided.
-- R006: `seller_marketplace.enabled` and the payout broadcaster are not
-  implemented.
+- R006: the Gateway `seller_marketplace.enabled` wiring is not implemented.
 - No environment runs the marketplace. Every requirement stays `pending` until
   deployed evidence exists.
 
@@ -287,6 +323,9 @@ None yet.
 
 ## 8. Changelog and history
 
+- 0.2.0 (2026-12-14): The public `/v1/seller/*` routes, order book and seller
+  routing are on `main`. Adds the signed, locked payout-wallet binding, withdraw
+  pinning, the live-check budget and reuse, and the no-supply-disclosure rule.
 - 0.1.0 (2026-12-14): Initial draft. Records the shipped vault, allowlist, probe
   and Coordinator seller ledger, and the contract for the remaining public
   routes, order book and operator checklist.

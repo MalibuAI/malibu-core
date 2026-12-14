@@ -5,10 +5,11 @@ usage() {
   cat >&2 <<'EOF'
 usage: scripts/ops/deploy-pearl-coordinator.sh --tag vX.Y.Z --expected-commit SHA [options]
 
-Deploy a verified signed Pearl runtime coordinator release (`coordinator` and
-`coordinator-cli`) to a coordinator-only host (where buyer gateway runs
-externally on Phala TEE), skipping slow SQLite backups for unchanged/additive
-coordinator schemas and never running live online `sqlite3 .backup`.
+Deploy a verified signed Pearl runtime coordinator release (`coordinator`,
+`coordinator-cli`, and bound `stats-*` sidecars) to a coordinator-only host
+(where buyer gateway runs externally on Phala TEE), skipping slow SQLite
+backups for unchanged/additive schemas and using offline WAL-checkpointed copies
+when needed (never live online sqlite3 .backup).
 
 Options:
   --tag TAG                       Release tag, vX.Y.Z (required)
@@ -16,10 +17,9 @@ Options:
   --host TARGET                   SSH host target (default: $PEARL_SSH)
   --repository OWNER/REPO         GitHub repo (default: MalibuAI/malibu-core)
   --db-backup MODE                auto | skip-additive | offline-copy (default: auto)
-  --skip-db-backup-reason TEXT    Required if --db-backup skip-additive overrides non_additive/unknown
   --release-dir DIR               Use already-downloaded release directory
   --health-timeout SECONDS        Loopback /healthz wait timeout, 10..600 (default: 90)
-  --dry-run                       Verify release, schema diff, and print plan without changing host
+  --dry-run                       Verify release, host posture, and schema diff without mutating host
   -h, --help                      Show help
 EOF
 }
@@ -29,12 +29,18 @@ die() {
   exit 1
 }
 
+require_value() {
+  if [[ "$1" -lt 2 ]]; then
+    usage
+    die "$2 requires a value"
+  fi
+}
+
 tag=""
 expected_commit=""
 host="${PEARL_SSH:-}"
 repository="MalibuAI/malibu-core"
 db_backup="auto"
-skip_db_backup_reason=""
 release_dir=""
 health_timeout="90"
 dry_run=false
@@ -42,35 +48,38 @@ dry_run=false
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --tag)
-      tag="${2:-}"
+      require_value "$#" "$1"
+      tag="$2"
       shift 2
       ;;
     --expected-commit)
-      expected_commit="${2:-}"
+      require_value "$#" "$1"
+      expected_commit="$2"
       shift 2
       ;;
     --host)
-      host="${2:-}"
+      require_value "$#" "$1"
+      host="$2"
       shift 2
       ;;
     --repository)
-      repository="${2:-}"
+      require_value "$#" "$1"
+      repository="$2"
       shift 2
       ;;
     --db-backup)
-      db_backup="${2:-}"
-      shift 2
-      ;;
-    --skip-db-backup-reason)
-      skip_db_backup_reason="${2:-}"
+      require_value "$#" "$1"
+      db_backup="$2"
       shift 2
       ;;
     --release-dir)
-      release_dir="${2:-}"
+      require_value "$#" "$1"
+      release_dir="$2"
       shift 2
       ;;
     --health-timeout)
-      health_timeout="${2:-}"
+      require_value "$#" "$1"
+      health_timeout="$2"
       shift 2
       ;;
     --dry-run)
@@ -109,7 +118,7 @@ if [[ ! "$health_timeout" =~ ^[0-9]+$ ]] || [ "$health_timeout" -lt 10 ] || [ "$
   die "--health-timeout must be an integer between 10 and 600"
 fi
 if [[ -n "$release_dir" ]]; then
-  [[ -d "$release_dir" && ! -L "$release_dir" ]] || die "--release-dir must be an existing directory"
+  [[ -d "$release_dir" && ! -L "$release_dir" ]] || die "--release-dir must be an existing non-symlink directory"
 fi
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
@@ -123,36 +132,119 @@ command -v ssh >/dev/null 2>&1 || die "ssh is required locally"
 command -v scp >/dev/null 2>&1 || die "scp is required locally"
 
 workdir="$(mktemp -d "${TMPDIR:-/tmp}/pearl-coord-deploy.XXXXXX")"
-cleanup() {
+chmod 700 "$workdir"
+remote_stage=""
+cleanup_all() {
   rm -rf "$workdir"
+  if [[ -n "${remote_stage:-}" ]]; then
+    ssh "$host" 'bash -s --' "$remote_stage" >/dev/null 2>&1 <<'EOF' || true
+rm -rf -- "$1"
+EOF
+  fi
 }
-trap cleanup EXIT
+trap cleanup_all EXIT
+
+rel_dir="$workdir/release"
+mkdir -p "$rel_dir"
+chmod 700 "$rel_dir"
+
+known_assets=(
+  pearl-release.json
+  pearl-release.json.sig
+  checksums.txt
+  checksums.txt.sig
+  release-provenance.json
+  coordinator-linux-amd64
+  coordinator-cli-linux-amd64
+  gateway-linux-amd64
+  stats-inventory-sync-linux-amd64
+  stats-billing-mirror-linux-amd64
+  stats-hardware-verifier-linux-amd64
+)
 
 if [[ -n "$release_dir" ]]; then
-  rel_dir="$release_dir"
+  # Snapshot into private workdir to eliminate TOCTOU on shared --release-dir.
+  for name in "${known_assets[@]}"; do
+    src="$release_dir/$name"
+    if [[ -L "$src" ]]; then
+      die "refusing symlink in --release-dir: $src"
+    fi
+    if [[ -e "$src" ]]; then
+      [[ -f "$src" ]] || die "expected regular file in --release-dir: $src"
+      cp -p "$src" "$rel_dir/$name"
+    fi
+  done
 else
   command -v gh >/dev/null 2>&1 || die "gh CLI is required unless --release-dir is supplied"
-  rel_dir="$workdir/release"
-  mkdir -p "$rel_dir"
-  printf '[deploy-pearl-coordinator] Downloading signed release %s from %s...\n' "$tag" "$repository" >&2
-  gh release download "$tag" \
+  gh release view "$tag" \
     --repo "$repository" \
-    --dir "$rel_dir" \
-    --pattern "pearl-release.json" \
-    --pattern "pearl-release.json.sig" \
-    --pattern "checksums.txt" \
-    --pattern "checksums.txt.sig" \
-    --pattern "coordinator-linux-amd64" \
-    --pattern "coordinator-cli-linux-amd64" \
-    --pattern "gateway-linux-amd64"
+    --json tagName,isDraft,isPrerelease,assets >"$workdir/gh-release.json" ||
+    die "failed to inspect GitHub release $tag on $repository"
+
+  download_patterns="$(python3 - "$workdir/gh-release.json" "$tag" <<'PY'
+import json
+import sys
+
+doc = json.load(open(sys.argv[1], encoding="utf-8"))
+expected_tag = sys.argv[2]
+if doc.get("tagName") != expected_tag:
+    raise SystemExit(f"release tag mismatch: {doc.get('tagName')!r} != {expected_tag!r}")
+if doc.get("isDraft") is not False:
+    raise SystemExit(f"refusing draft release {expected_tag}")
+if doc.get("isPrerelease") is not True:
+    raise SystemExit(f"refusing non-prerelease {expected_tag} for runtime lane")
+
+asset_names = {
+    row.get("name")
+    for row in doc.get("assets", [])
+    if isinstance(row, dict) and isinstance(row.get("name"), str)
+}
+required = [
+    "pearl-release.json",
+    "pearl-release.json.sig",
+    "checksums.txt",
+    "checksums.txt.sig",
+    "coordinator-linux-amd64",
+    "coordinator-cli-linux-amd64",
+    "gateway-linux-amd64",
+]
+optional = [
+    "release-provenance.json",
+    "stats-inventory-sync-linux-amd64",
+    "stats-billing-mirror-linux-amd64",
+    "stats-hardware-verifier-linux-amd64",
+]
+missing = [name for name in required if name not in asset_names]
+if missing:
+    raise SystemExit("release missing required asset(s): " + ", ".join(missing))
+for name in required + [o for o in optional if o in asset_names]:
+    print(name)
+PY
+)"
+  dl_args=()
+  while IFS= read -r pattern; do
+    [[ -n "$pattern" ]] && dl_args+=(--pattern "$pattern")
+  done <<<"$download_patterns"
+
+  printf '[deploy-pearl-coordinator] Downloading signed release %s from %s...\n' "$tag" "$repository" >&2
+  gh release download "$tag" --repo "$repository" --dir "$rel_dir" "${dl_args[@]}"
 fi
 
+for name in "${known_assets[@]}"; do
+  if [[ -L "$rel_dir/$name" ]]; then
+    die "unexpected symlink in release snapshot: $rel_dir/$name"
+  fi
+done
+
 printf '[deploy-pearl-coordinator] Verifying release signatures and checksums...\n' >&2
-bash "$repo_root/scripts/verify-station-runtime-release.sh" \
-  --tag "$tag" \
-  --expected-commit "$expected_commit" \
-  --repository "$repository" \
-  --release-dir "$rel_dir"
+(
+  cd "$repo_root"
+  bash "$repo_root/scripts/verify-station-runtime-release.sh" \
+    --tag "$tag" \
+    --expected-commit "$expected_commit" \
+    --repository "$repository" \
+    --release-dir "$rel_dir" >&2
+)
 
 openssl dgst -sha256 -verify "$pub_key" \
   -signature "$rel_dir/pearl-release.json.sig" \
@@ -164,7 +256,8 @@ openssl dgst -sha256 -verify "$pub_key" \
   "$rel_dir/checksums.txt" >/dev/null ||
   die "checksums.txt signature verification failed"
 
-verified_vars="$(python3 - "$rel_dir" "$tag" "$expected_commit" "$repository" <<'PY'
+verified_meta="$workdir/verified-release.json"
+python3 - "$rel_dir" "$tag" "$expected_commit" "$repository" "$verified_meta" <<'PY'
 import hashlib
 import json
 import pathlib
@@ -172,95 +265,205 @@ import re
 import sys
 
 rel_dir = pathlib.Path(sys.argv[1])
-tag, commit, repo = sys.argv[2:5]
+tag, commit, repo, out_path = sys.argv[2:6]
 meta = json.loads((rel_dir / "pearl-release.json").read_text(encoding="utf-8"))
 if meta.get("tag") != tag or meta.get("commit") != commit or meta.get("repository") != repo:
     raise SystemExit("pearl-release.json identity mismatch")
-
-coord = meta["components"]["coordinator"]
-cli = meta["operator_artifacts"]["coordinator_cli"]
-coord_asset = rel_dir / "coordinator-linux-amd64"
-cli_asset = rel_dir / "coordinator-cli-linux-amd64"
-coord_sha = hashlib.sha256(coord_asset.read_bytes()).hexdigest()
-cli_sha = hashlib.sha256(cli_asset.read_bytes()).hexdigest()
-if coord.get("sha256") != coord_sha or cli.get("sha256") != cli_sha:
-    raise SystemExit("asset digest mismatch against pearl-release.json")
 
 checksums = {}
 for line in (rel_dir / "checksums.txt").read_text(encoding="utf-8").splitlines():
     parts = line.strip().split()
     if len(parts) == 2:
         checksums[parts[1].removeprefix("*")] = parts[0]
-if checksums.get("coordinator-linux-amd64") != coord_sha or checksums.get("coordinator-cli-linux-amd64") != cli_sha:
-    raise SystemExit("asset digest mismatch against checksums.txt")
+
+def verify_asset(asset_name: str, expected_sha: str) -> str:
+    path = rel_dir / asset_name
+    if path.is_symlink() or not path.is_file():
+        raise SystemExit(f"missing regular asset file: {asset_name}")
+    actual = hashlib.sha256(path.read_bytes()).hexdigest()
+    if actual != expected_sha:
+        raise SystemExit(f"{asset_name} digest mismatch against pearl-release.json")
+    if checksums.get(asset_name) != actual:
+        raise SystemExit(f"{asset_name} digest mismatch against checksums.txt")
+    return actual
+
+coord = meta["components"]["coordinator"]
+op_artifacts = meta["operator_artifacts"]
+cli = op_artifacts["coordinator_cli"]
+
+coord_sha = verify_asset("coordinator-linux-amd64", coord["sha256"])
+cli_sha = verify_asset("coordinator-cli-linux-amd64", cli["sha256"])
+
+prov_path = rel_dir / "release-provenance.json"
+if prov_path.is_file():
+    prov_sha = hashlib.sha256(prov_path.read_bytes()).hexdigest()
+    if checksums.get("release-provenance.json") != prov_sha:
+        raise SystemExit("release-provenance.json digest mismatch against checksums.txt")
+
+sidecar_map = {
+    "stats_inventory_sync": "stats-inventory-sync",
+    "stats_billing_mirror": "stats-billing-mirror",
+    "stats_hardware_verifier": "stats-hardware-verifier",
+}
+sidecars = []
+for key, install_name in sorted(sidecar_map.items()):
+    if key in op_artifacts:
+        entry = op_artifacts[key]
+        asset_name = entry["asset"]
+        sha = verify_asset(asset_name, entry["sha256"])
+        sidecars.append({"asset": asset_name, "install_name": install_name, "sha256": sha})
 
 embedded = coord.get("embedded_version") or tag
 if not isinstance(embedded, str) or not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", embedded):
     raise SystemExit(f"invalid embedded_version: {embedded!r}")
 
-print(f"{coord_sha}\t{cli_sha}\t{embedded}")
+pathlib.Path(out_path).write_text(json.dumps({
+    "coordinator_sha256": coord_sha,
+    "coordinator_cli_sha256": cli_sha,
+    "expected_embedded_version": embedded,
+    "sidecars": sidecars,
+}, indent=2, sort_keys=True), encoding="utf-8")
 PY
-)"
-IFS=$'\t' read -r coord_sha cli_sha expected_embedded_version <<<"$verified_vars"
 
-printf '[deploy-pearl-coordinator] Inspecting live host %s...\n' "$host" >&2
-preflight_json="$(ssh "$host" 'bash -s' <<'EOF'
-set -euo pipefail
-for unit in macprovider-gateway.service macprovider-gateway@blue.service macprovider-gateway@green.service; do
-  state="$(systemctl is-active "$unit" 2>/dev/null || true)"
-  if [ "$state" = "active" ] || [ "$state" = "activating" ]; then
-    printf 'gateway unit %s is %s; use blue/green updater instead of coordinator-only rollout\n' "$unit" "$state" >&2
-    exit 1
-  fi
-done
-curl -sSf http://127.0.0.1:8443/healthz
-EOF
-)"
-
-live_version="$(python3 - "$preflight_json" <<'PY'
+read -r coord_sha cli_sha expected_embedded_version <<<"$(python3 - "$verified_meta" <<'PY'
 import json
 import sys
 
-payload = json.loads(sys.argv[1])
-ver = payload.get("version")
-if not isinstance(ver, str) or not ver:
-    raise SystemExit("coordinator /healthz missing version field")
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+print(d["coordinator_sha256"], d["coordinator_cli_sha256"], d["expected_embedded_version"])
+PY
+)"
+
+printf '[deploy-pearl-coordinator] Inspecting live host %s...\n' "$host" >&2
+ssh "$host" 'bash -s --' "$tag" >"$workdir/preflight.json" <<'EOF'
+set -euo pipefail
+target_tag="$1"
+target_bare="${target_tag#v}"
+
+if sudo test -e /var/lib/malibu-station-updater/active-transaction.json; then
+  echo "active-transaction.json exists on host; reconcile or finish pending updater transaction first" >&2
+  exit 1
+fi
+
+active_updaters="$(systemctl list-units --state=active,activating,reloading,deactivating --no-legend --plain 'mp-update-*' 'malibu-station-updater*.service' 2>/dev/null || true)"
+if [ -n "${active_updaters// }" ]; then
+  printf 'active updater unit(s) detected:\n%s\n' "$active_updaters" >&2
+  exit 1
+fi
+
+for unit in macprovider-gateway.service macprovider-gateway@blue.service macprovider-gateway@green.service; do
+  state="$(systemctl is-active "$unit" 2>/dev/null || true)"
+  case "$state" in
+    active|activating|reloading|deactivating)
+      printf 'gateway unit %s is %s; use blue/green updater instead of coordinator-only rollout\n' "$unit" "$state" >&2
+      exit 1
+      ;;
+  esac
+done
+
+for rev_file in /etc/macprovider/pearl-updater.revoked /etc/macprovider/station-updater.revoked; do
+  if sudo test -f "$rev_file"; then
+    if sudo python3 - "$rev_file" "$target_tag" "$target_bare" <<'PY'
+import pathlib
+import sys
+
+rev_path, tag, bare = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+for raw in rev_path.read_text(encoding="utf-8").splitlines():
+    entry = raw.split("#", 1)[0].strip()
+    if entry in (tag, bare):
+        raise SystemExit(1)
+PY
+    then
+      :
+    else
+      printf 'target release %s is listed in revocation file %s\n' "$target_tag" "$rev_file" >&2
+      exit 1
+    fi
+  fi
+done
+
+h8444="$(curl -sSf http://127.0.0.1:8444/healthz)"
+h8443="$(curl -sSf http://127.0.0.1:8443/healthz)"
+python3 - "$h8444" "$h8443" <<'PY'
+import json
+import sys
+
+p4 = json.loads(sys.argv[1])
+p3 = json.loads(sys.argv[2])
+for port, payload in ((8444, p4), (8443, p3)):
+    if payload.get("status") != "ok":
+        raise SystemExit(f"port {port} /healthz status is {payload.get('status')!r}, expected 'ok'")
+    if not isinstance(payload.get("version"), str) or not payload.get("version"):
+        raise SystemExit(f"port {port} /healthz missing version")
+if p4.get("version") != p3.get("version"):
+    raise SystemExit(f"/healthz version mismatch between 8444 ({p4.get('version')!r}) and 8443 ({p3.get('version')!r})")
+print(sys.argv[1])
+PY
+EOF
+
+live_version="$(python3 - "$workdir/preflight.json" "$tag" <<'PY'
+import json
+import pathlib
+import re
+import sys
+
+payload = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+target_tag = sys.argv[2]
+ver = payload.get("version", "")
+if not isinstance(ver, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]*", ver):
+    raise SystemExit(f"invalid coordinator /healthz version: {ver!r}")
+
+semver_re = re.compile(r"^v([0-9]+)\.([0-9]+)\.([0-9]+)$")
+m_live = semver_re.fullmatch(ver)
+m_target = semver_re.fullmatch(target_tag)
+if m_live and m_target:
+    live_t = tuple(int(x) for x in m_live.groups())
+    target_t = tuple(int(x) for x in m_target.groups())
+    if target_t < live_t:
+        raise SystemExit(f"refusing downgrade from live {ver} to {target_tag}")
 print(ver)
 PY
 )"
 
 schema_json="$workdir/schema-check.json"
+schema_err="$workdir/schema-check.err"
 schema_ec=0
 python3 "$repo_root/scripts/ops/coordinator_schema_check.py" \
   --from "$live_version" \
   --to "$expected_commit" \
   --repo "$repo_root" \
-  --json >"$schema_json" || schema_ec=$?
+  --json >"$schema_json" 2>"$schema_err" || schema_ec=$?
+
+if [[ "$schema_ec" -ne 0 && "$schema_ec" -ne 1 && "$schema_ec" -ne 2 ]]; then
+  cat "$schema_err" >&2 || true
+  die "coordinator_schema_check.py exited unexpectedly with code $schema_ec"
+fi
+if [[ ! -s "$schema_json" ]]; then
+  cat "$schema_err" >&2 || true
+  die "coordinator_schema_check.py produced no JSON output (exit $schema_ec)"
+fi
 
 schema_cls="$(python3 - "$schema_json" <<'PY'
 import json
 import sys
 
-print(json.load(open(sys.argv[1], encoding="utf-8")).get("classification", "unknown"))
+try:
+    data = json.load(open(sys.argv[1], encoding="utf-8"))
+except json.JSONDecodeError as exc:
+    raise SystemExit(f"invalid schema check JSON: {exc}")
+print(data.get("classification", "unknown"))
 PY
-)"
+)" || die "failed to parse schema check output"
 
 db_action=""
 case "$db_backup" in
-  auto)
+  auto|skip-additive)
     if [[ "$schema_cls" == "unchanged" || "$schema_cls" == "additive" ]]; then
       db_action="skip"
     else
       cat "$schema_json" >&2
-      die "schema classification is '$schema_cls' (from $live_version to $expected_commit); re-run with --db-backup offline-copy (or --db-backup skip-additive --skip-db-backup-reason \"...\")"
+      die "schema classification is '$schema_cls' (from $live_version to $expected_commit); refusing to skip DB backup under --db-backup $db_backup, re-run with --db-backup offline-copy"
     fi
-    ;;
-  skip-additive)
-    if [[ "$schema_cls" != "unchanged" && "$schema_cls" != "additive" ]] && [[ -z "${skip_db_backup_reason// }" ]]; then
-      cat "$schema_json" >&2
-      die "--db-backup skip-additive on '$schema_cls' schema requires non-empty --skip-db-backup-reason"
-    fi
-    db_action="skip"
     ;;
   offline-copy)
     db_action="offline-copy"
@@ -268,11 +471,12 @@ case "$db_backup" in
 esac
 
 if [[ "$dry_run" == true ]]; then
-  python3 - "$tag" "$expected_commit" "$expected_embedded_version" "$live_version" "$schema_cls" "$db_action" "$coord_sha" "$cli_sha" "$host" <<'PY'
+  python3 - "$tag" "$expected_commit" "$expected_embedded_version" "$live_version" "$schema_cls" "$db_action" "$verified_meta" "$host" <<'PY'
 import json
 import sys
 
-tag, commit, embedded, live_ver, schema_cls, db_action, coord_sha, cli_sha, host = sys.argv[1:]
+tag, commit, embedded, live_ver, schema_cls, db_action, meta_path, host = sys.argv[1:]
+meta = json.load(open(meta_path, encoding="utf-8"))
 print(json.dumps({
     "dry_run": True,
     "host": host,
@@ -282,8 +486,9 @@ print(json.dumps({
     "live_version": live_ver,
     "schema_classification": schema_cls,
     "db_action": db_action,
-    "coordinator_sha256": coord_sha,
-    "coordinator_cli_sha256": cli_sha,
+    "coordinator_sha256": meta["coordinator_sha256"],
+    "coordinator_cli_sha256": meta["coordinator_cli_sha256"],
+    "sidecars": meta["sidecars"],
 }, indent=2, sort_keys=True))
 PY
   exit 0
@@ -293,105 +498,355 @@ printf '[deploy-pearl-coordinator] Staging binaries on %s (db_action=%s, schema=
   "$host" "$db_action" "$schema_cls" >&2
 
 remote_stage="$(ssh "$host" 'd=$(mktemp -d /tmp/malibu-coord-stage.XXXXXX) && chmod 700 "$d" && printf "%s\n" "$d"')"
-cleanup_remote_stage() {
-  rm -rf "$workdir"
-  if [[ -n "${remote_stage:-}" ]]; then
-    ssh "$host" 'rm -rf -- "$1"' _ "$remote_stage" >/dev/null 2>&1 || true
+
+scp_files=("$rel_dir/coordinator-linux-amd64" "$rel_dir/coordinator-cli-linux-amd64")
+sidecar_specs=""
+while IFS= read -r spec_line; do
+  [[ -z "$spec_line" ]] && continue
+  asset_file="${spec_line%%:*}"
+  scp_files+=("$rel_dir/$asset_file")
+  if [[ -z "$sidecar_specs" ]]; then
+    sidecar_specs="$spec_line"
+  else
+    sidecar_specs="${sidecar_specs},${spec_line}"
   fi
-}
-trap cleanup_remote_stage EXIT
+done < <(python3 - "$verified_meta" <<'PY'
+import json
+import sys
 
-scp -q "$rel_dir/coordinator-linux-amd64" "$rel_dir/coordinator-cli-linux-amd64" "$host:$remote_stage/"
+meta = json.load(open(sys.argv[1], encoding="utf-8"))
+for row in meta.get("sidecars", []):
+    print(f"{row['asset']}:{row['install_name']}:{row['sha256']}")
+PY
+)
 
-ssh "$host" 'bash -s --' \
-  "$remote_stage" "$tag" "$coord_sha" "$cli_sha" "$db_action" "$health_timeout" "$expected_embedded_version" <<'EOF'
+scp -q "${scp_files[@]}" "$host:$remote_stage/"
+
+ssh "$host" 'sudo bash -s --' \
+  "$remote_stage" "$tag" "$expected_commit" "$coord_sha" "$cli_sha" "$db_action" "$health_timeout" "$expected_embedded_version" "$schema_cls" "$sidecar_specs" <<'EOF'
 set -euo pipefail
 stage_dir="$1"
 tag="$2"
-coord_sha="$3"
-cli_sha="$4"
-db_action="$5"
-health_timeout="$6"
-expected_version="$7"
+expected_commit="$3"
+coord_sha="$4"
+cli_sha="$5"
+db_action="$6"
+health_timeout="$7"
+expected_version="$8"
+schema_cls="$9"
+sidecar_specs="${10:-}"
 
-cleanup() {
+deploy_ok=0
+stopped_service=0
+swapped_binaries=0
+incomplete_db_bak=""
+declare -a db_pairs=()
+declare -a bin_pairs=()
+
+probe_healthz() {
+  local h4 h3
+  h4="$(curl -sSf http://127.0.0.1:8444/healthz 2>/dev/null || true)"
+  h3="$(curl -sSf http://127.0.0.1:8443/healthz 2>/dev/null || true)"
+  if [ -z "$h4" ] || [ -z "$h3" ]; then
+    return 1
+  fi
+  python3 - "$h4" "$h3" "$1" <<'PY' 2>/dev/null
+import json
+import sys
+
+p4 = json.loads(sys.argv[1])
+p3 = json.loads(sys.argv[2])
+expected = sys.argv[3]
+for payload in (p4, p3):
+    if payload.get("status") != "ok":
+        raise SystemExit(1)
+    if expected and payload.get("version") != expected:
+        raise SystemExit(1)
+if p4.get("version") != p3.get("version"):
+    raise SystemExit(1)
+PY
+}
+
+on_exit() {
+  local rc=$?
+  if [ "$deploy_ok" -ne 1 ]; then
+    echo "[deploy-pearl-coordinator] Failure detected (rc=$rc); cleaning up / rolling back..." >&2
+    if [ -n "$incomplete_db_bak" ] && [ -e "$incomplete_db_bak" ]; then
+      rm -f -- "$incomplete_db_bak" || true
+    fi
+    if [ "$swapped_binaries" -eq 1 ]; then
+      journalctl -u macprovider-coordinator.service -n 30 --no-pager >&2 || true
+      if [ "$db_action" = "offline-copy" ] && [ "${#db_pairs[@]}" -gt 0 ]; then
+        systemctl stop macprovider-coordinator.service || true
+        for entry in "${db_pairs[@]}"; do
+          db_path="${entry%|*}"
+          db_bak="${entry#*|}"
+          qc="$(/opt/macprovider-tools/sqlite-3.53.2/bin/sqlite3 -readonly "$db_bak" 'PRAGMA quick_check;' 2>/dev/null || true)"
+          if [ "$qc" = "ok" ]; then
+            rm -f -- "${db_path}-wal" "${db_path}-shm"
+            cp -p "$db_bak" "$db_path"
+            chown macprovider:macprovider "$db_path"
+            chmod 0644 "$db_path"
+          else
+            echo "WARNING: quick_check failed for $db_bak (qc=$qc); leaving $db_bak intact for manual restore" >&2
+          fi
+        done
+      fi
+      for bpair in "${bin_pairs[@]}"; do
+        live_bin="${bpair%|*}"
+        bak_bin="${bpair#*|}"
+        if [ -f "$bak_bin" ]; then
+          mv -f "$bak_bin" "$live_bin" || true
+        fi
+      done
+      systemctl restart macprovider-coordinator.service || true
+    elif [ "$stopped_service" -eq 1 ]; then
+      systemctl start macprovider-coordinator.service || true
+    fi
+  fi
+  rm -f /opt/macprovider/coordinator.new /opt/macprovider/coordinator-cli.new
+  rm -f /opt/macprovider-stats/*.new 2>/dev/null || true
   rm -rf -- "$stage_dir"
 }
-trap cleanup EXIT
+trap on_exit EXIT
 
-chmod 0750 "$stage_dir/coordinator-linux-amd64" "$stage_dir/coordinator-cli-linux-amd64"
+mkdir -p /run/lock
+exec 8>/run/lock/malibu-station-updater.lock
+flock -n 8 || { echo "could not lock /run/lock/malibu-station-updater.lock" >&2; exit 1; }
+exec 9>/opt/macprovider/.coordinator-deploy.lock
+flock -n 9 || { echo "could not lock /opt/macprovider/.coordinator-deploy.lock" >&2; exit 1; }
+
+if [ -e /var/lib/malibu-station-updater/active-transaction.json ]; then
+  echo "active-transaction.json appeared while acquiring lock" >&2
+  exit 1
+fi
+
 printf '%s  %s/coordinator-linux-amd64\n' "$coord_sha" "$stage_dir" | sha256sum -c -
 printf '%s  %s/coordinator-cli-linux-amd64\n' "$cli_sha" "$stage_dir" | sha256sum -c -
 
-sudo /bin/sh -c 'set -a; . /etc/macprovider/coordinator.env; set +a; exec "$1" --validate-config --config /opt/macprovider/coordinator.yaml --config-overlay /etc/macprovider/coordinator.pearl-overlays.yaml' \
-  _ "$stage_dir/coordinator-linux-amd64"
+install -o root -g macprovider -m 0750 "$stage_dir/coordinator-linux-amd64" /opt/macprovider/coordinator.new
+install -o root -g macprovider -m 0750 "$stage_dir/coordinator-cli-linux-amd64" /opt/macprovider/coordinator-cli.new
+
+if [ -n "$sidecar_specs" ]; then
+  IFS=',' read -ra _specs <<<"$sidecar_specs"
+  for spec in "${_specs[@]}"; do
+    s_asset="${spec%%:*}"
+    rest="${spec#*:}"
+    s_name="${rest%%:*}"
+    s_sha="${rest#*:}"
+    printf '%s  %s/%s\n' "$s_sha" "$stage_dir" "$s_asset" | sha256sum -c -
+    if [ -d /opt/macprovider-stats ]; then
+      install -o root -g macprovider-stats -m 0750 "$stage_dir/$s_asset" "/opt/macprovider-stats/${s_name}.new"
+    fi
+  done
+fi
+
+systemd-run --quiet --wait --pipe --collect \
+  -p User=macprovider -p Group=macprovider \
+  -p EnvironmentFile=-/etc/macprovider/coordinator.env \
+  /opt/macprovider/coordinator.new --validate-config \
+  --config /opt/macprovider/coordinator.yaml \
+  --config-overlay /etc/macprovider/coordinator.pearl-overlays.yaml
 
 stamp="$(date -u +%Y%m%dT%H%M%SZ)"
 coord_bak="/opt/macprovider/coordinator.bak-pre-${tag}-${stamp}"
 cli_bak="/opt/macprovider/coordinator-cli.bak-pre-${tag}-${stamp}"
-sudo cp -p /opt/macprovider/coordinator "$coord_bak"
-sudo cp -p /opt/macprovider/coordinator-cli "$cli_bak"
+cp -p /opt/macprovider/coordinator "$coord_bak"
+cp -p /opt/macprovider/coordinator-cli "$cli_bak"
+bin_pairs+=("/opt/macprovider/coordinator|$coord_bak")
+bin_pairs+=("/opt/macprovider/coordinator-cli|$cli_bak")
 
-if [ "$db_action" = "offline-copy" ]; then
-  sudo systemctl stop macprovider-coordinator.service
-  db_path="/var/lib/macprovider/coordinator.db"
-  rollback_journal="${db_path}-journal"
-  if [ -s "$rollback_journal" ]; then
-    echo "hot rollback journal present at $rollback_journal" >&2
-    sudo systemctl start macprovider-coordinator.service || true
-    exit 1
-  fi
-  ckpt_out="$(sudo /opt/macprovider-tools/sqlite-3.53.2/bin/sqlite3 -bail -cmd '.timeout 5000' "$db_path" 'PRAGMA wal_checkpoint(TRUNCATE);')"
-  case "$ckpt_out" in
-    0\|*) ;;
-    *)
-      echo "wal_checkpoint did not return busy=0: $ckpt_out" >&2
-      sudo systemctl start macprovider-coordinator.service || true
-      exit 1
-      ;;
-  esac
-  db_bak="${db_path}.bak-pre-${tag}-${stamp}"
-  sudo cp -p "$db_path" "$db_bak"
-  sudo chmod 0600 "$db_bak"
-  sync
+if [ -n "$sidecar_specs" ] && [ -d /opt/macprovider-stats ]; then
+  IFS=',' read -ra _specs <<<"$sidecar_specs"
+  for spec in "${_specs[@]}"; do
+    rest="${spec#*:}"
+    s_name="${rest%%:*}"
+    s_live="/opt/macprovider-stats/${s_name}"
+    if [ -f "$s_live" ]; then
+      s_bak="${s_live}.bak-pre-${tag}-${stamp}"
+      cp -p "$s_live" "$s_bak"
+      bin_pairs+=("${s_live}|${s_bak}")
+    fi
+  done
 fi
 
-sudo install -o root -g macprovider -m 0750 "$stage_dir/coordinator-linux-amd64" /opt/macprovider/coordinator.new
-sudo install -o root -g macprovider -m 0750 "$stage_dir/coordinator-cli-linux-amd64" /opt/macprovider/coordinator-cli.new
-sudo mv -f /opt/macprovider/coordinator.new /opt/macprovider/coordinator
-sudo mv -f /opt/macprovider/coordinator-cli.new /opt/macprovider/coordinator-cli
+if [ "$db_action" = "offline-copy" ]; then
+  db_list="$(python3 - <<'PY'
+import pathlib
 
-sudo systemctl restart macprovider-coordinator.service
+base = pathlib.Path("/opt/macprovider/coordinator.yaml")
+overlay = pathlib.Path("/etc/macprovider/coordinator.pearl-overlays.yaml")
 
-healthy=0
-for _ in $(seq 1 "$health_timeout"); do
-  body="$(curl -sSf http://127.0.0.1:8443/healthz 2>/dev/null || true)"
-  if [ -n "$body" ] && python3 - "$body" "$expected_version" <<'PY' 2>/dev/null
-import json
+def extract_paths(path: pathlib.Path) -> list[str]:
+    found = []
+    if not path.is_file():
+        return found
+    for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        s = raw.split("#", 1)[0].strip()
+        for key in ("db_path:", "sqlite_payout_db_path:", "sqlite_path:"):
+            if s.startswith(key):
+                val = s.split(":", 1)[1].strip().strip("'\"")
+                if val.startswith("/"):
+                    found.append(val)
+    return found
+
+candidates = []
+for p in extract_paths(base) + extract_paths(overlay):
+    if p not in candidates:
+        candidates.append(p)
+main_db = pathlib.Path(candidates[0]) if candidates else pathlib.Path("/var/lib/macprovider/coordinator.db")
+if str(main_db) not in candidates:
+    candidates.insert(0, str(main_db))
+db_dir = main_db.parent
+for extra in (
+    str(main_db) + ".route-snapshots",
+    str(db_dir / "coordinator-audit.db"),
+    str(db_dir / "provider_connection_events.db"),
+    str(db_dir / "relay-blind.db"),
+):
+    if extra not in candidates:
+        candidates.append(extra)
+
+for c in candidates:
+    if pathlib.Path(c).is_file():
+        print(c)
+PY
+)"
+  if [ -z "${db_list// }" ]; then
+    echo "no coordinator SQLite database files found for offline-copy" >&2
+    exit 1
+  fi
+
+  stopped_service=1
+  systemctl stop macprovider-coordinator.service
+
+  while IFS= read -r db_path; do
+    [ -z "$db_path" ] && continue
+    rollback_journal="${db_path}-journal"
+    if [ -s "$rollback_journal" ]; then
+      echo "hot rollback journal present at $rollback_journal" >&2
+      exit 1
+    fi
+    sqlite_bin="/opt/macprovider-tools/sqlite-3.53.2/bin/sqlite3"
+    if ! ckpt_out="$("$sqlite_bin" -bail -cmd '.timeout 5000' "$db_path" 'PRAGMA wal_checkpoint(TRUNCATE);')"; then
+      echo "sqlite3 wal_checkpoint failed on $db_path" >&2
+      exit 1
+    fi
+    if ! python3 - "$ckpt_out" "$db_path" <<'PY'
+import pathlib
 import sys
 
-payload = json.loads(sys.argv[1])
-if payload.get("status") != "ok":
-    raise SystemExit(1)
-if payload.get("version") != sys.argv[2]:
-    raise SystemExit(1)
+fields = sys.argv[1].strip().split("|")
+db_path = pathlib.Path(sys.argv[2])
+if len(fields) != 3 or not all(f.isdigit() for f in fields):
+    raise SystemExit(f"unexpected checkpoint output for {db_path}: {sys.argv[1]!r}")
+busy, log_frames, ckpt_frames = (int(x) for x in fields)
+if busy != 0 or log_frames != ckpt_frames:
+    raise SystemExit(f"incomplete checkpoint on {db_path}: busy={busy} log={log_frames} ckpt={ckpt_frames}")
+wal = db_path.with_name(db_path.name + "-wal")
+if wal.exists() and wal.stat().st_size != 0:
+    raise SystemExit(f"non-empty WAL remains after checkpoint on {db_path}: {wal.stat().st_size} bytes")
 PY
-  then
-    healthy=1
-    printf '%s\n' "$body"
-    break
-  fi
-  sleep 1
-done
+    then
+      exit 1
+    fi
+
+    db_bak="${db_path}.bak-pre-${tag}-${stamp}"
+    before_stat="$(python3 - "$db_path" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+wal = p.with_name(p.name + "-wal")
+s = p.stat()
+w = wal.stat() if wal.exists() else None
+print(f"{s.st_ino}:{s.st_size}:{s.st_mtime_ns}|{(w.st_ino, w.st_size, w.st_mtime_ns) if w else 'none'}")
+PY
+)"
+    incomplete_db_bak="$db_bak"
+    cp -p "$db_path" "$db_bak"
+    chmod 0600 "$db_bak"
+    sync
+    after_stat="$(python3 - "$db_path" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+wal = p.with_name(p.name + "-wal")
+s = p.stat()
+w = wal.stat() if wal.exists() else None
+print(f"{s.st_ino}:{s.st_size}:{s.st_mtime_ns}|{(w.st_ino, w.st_size, w.st_mtime_ns) if w else 'none'}")
+PY
+)"
+    if [ "$before_stat" != "$after_stat" ]; then
+      echo "database file $db_path modified during offline copy" >&2
+      exit 1
+    fi
+    incomplete_db_bak=""
+    db_pairs+=("${db_path}|${db_bak}")
+  done <<<"$db_list"
+fi
+
+swapped_binaries=1
+mv -f /opt/macprovider/coordinator.new /opt/macprovider/coordinator
+mv -f /opt/macprovider/coordinator-cli.new /opt/macprovider/coordinator-cli
+if [ -n "$sidecar_specs" ] && [ -d /opt/macprovider-stats ]; then
+  IFS=',' read -ra _specs <<<"$sidecar_specs"
+  for spec in "${_specs[@]}"; do
+    rest="${spec#*:}"
+    s_name="${rest%%:*}"
+    if [ -f "/opt/macprovider-stats/${s_name}.new" ]; then
+      mv -f "/opt/macprovider-stats/${s_name}.new" "/opt/macprovider-stats/${s_name}"
+    fi
+  done
+fi
+
+restart_rc=0
+systemctl restart macprovider-coordinator.service || restart_rc=$?
+
+healthy=0
+if [ "$restart_rc" -eq 0 ]; then
+  for _ in $(seq 1 "$health_timeout"); do
+    if probe_healthz "$expected_version"; then
+      healthy=1
+      break
+    fi
+    sleep 1
+  done
+fi
 
 if [ "$healthy" -ne 1 ]; then
-  echo "coordinator failed health check within ${health_timeout}s; restoring binaries..." >&2
-  sudo journalctl -u macprovider-coordinator.service -n 30 --no-pager >&2 || true
-  sudo mv -f "$coord_bak" /opt/macprovider/coordinator
-  sudo mv -f "$cli_bak" /opt/macprovider/coordinator-cli
-  sudo systemctl restart macprovider-coordinator.service || true
+  echo "coordinator failed health check on :8444/:8443 within ${health_timeout}s" >&2
   exit 1
 fi
 
+if [ -d /var/lib/malibu-station-updater ]; then
+  python3 - "$tag" "$expected_commit" "$expected_version" "$coord_sha" "$cli_sha" "$schema_cls" "$db_action" <<'PY'
+import datetime
+import json
+import os
+import pathlib
+import sys
+
+tag, commit, embedded, coord_sha, cli_sha, schema_cls, db_action = sys.argv[1:]
+state_dir = pathlib.Path("/var/lib/malibu-station-updater")
+target = state_dir / "coordinator-only-release.json"
+tmp = state_dir / f".coordinator-only-release.json.tmp.{os.getpid()}"
+tmp.write_text(json.dumps({
+    "schema_version": 1,
+    "mode": "coordinator_only",
+    "tag": tag,
+    "commit": commit,
+    "embedded_version": embedded,
+    "coordinator_sha256": coord_sha,
+    "coordinator_cli_sha256": cli_sha,
+    "schema_classification": schema_cls,
+    "db_action": db_action,
+    "installed_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+}, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+os.chmod(tmp, 0o644)
+os.replace(tmp, target)
+PY
+fi
+
+deploy_ok=1
 systemctl is-active macprovider-coordinator.service
+curl -sSf http://127.0.0.1:8444/healthz
+echo ""
 EOF

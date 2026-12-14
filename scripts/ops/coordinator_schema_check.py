@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Classify coordinator SQLite DDL changes between two git refs.
+"""Classify coordinator SQLite DDL/DML/gate changes between two git refs.
 
-Determines whether `coordinator/` SQLite DDL changes from `--from` to `--to` are
+Determines whether `coordinator/` SQLite migrations from `--from` to `--to` are
 `unchanged`, strictly `additive`, or `non_additive` so a coordinator-only rollout
-can safely skip a slow live database backup when no destructive/breaking DDL
-changed. Reuses the Go/SQL parser from `scripts/station-schema-compat.py`.
+can safely skip a live database backup when no breaking DDL, row-rewriting data
+migration, or gate increase occurred. Reuses `scripts/station-schema-compat.py`.
 """
 from __future__ import annotations
 
@@ -34,9 +34,26 @@ COMPAT = _load_compat_module()
 _TABLE_NAME_RE = re.compile(r"^[a-z_][a-z0-9_$]*$")
 
 
+def _is_excluded_coordinator_path(path: str) -> bool:
+    if "/testdata/" in f"/{path}/":
+        return True
+    if COMPAT.is_postgres_path(path):
+        return True
+    # Postgres bootstrap scripts under coordinator/dist/*.sql are outside internal/stats/.
+    if path.startswith("coordinator/dist/") and path.endswith(".sql"):
+        return True
+    if path.endswith(".go") and not path.endswith("_test.go"):
+        return False
+    if path.endswith(".sql"):
+        return False
+    return True
+
+
 def _git_resolve(repo: Path, ref: str) -> str | None:
+    if not ref or ref.startswith("-"):
+        return None
     proc = subprocess.run(
-        ["git", "-C", str(repo), "rev-parse", "--verify", f"{ref}^{{commit}}"],
+        ["git", "-C", str(repo), "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}"],
         capture_output=True,
         text=True,
     )
@@ -62,12 +79,9 @@ def _load_coordinator_files(repo: Path, commit: str) -> dict[str, bytes]:
             continue
         oid = meta_parts[2]
         path = path_raw.decode("utf-8", errors="replace")
-        if "/testdata/" in f"/{path}/":
+        if _is_excluded_coordinator_path(path):
             continue
-        if COMPAT.is_postgres_path(path):
-            continue
-        if (path.endswith(".go") and not path.endswith("_test.go")) or path.endswith(".sql"):
-            wanted.append((path, oid))
+        wanted.append((path, oid))
 
     if not wanted:
         return {}
@@ -100,34 +114,6 @@ def _load_coordinator_files(repo: Path, commit: str) -> dict[str, bytes]:
     return files
 
 
-def _extract_ddl_statements(contents: dict[str, bytes]) -> tuple[Counter[str], list[tuple[str, object]], set[str]]:
-    norms: Counter[str] = Counter()
-    parsed_items: list[tuple[str, object]] = []
-    tables: set[str] = set()
-
-    for path, raw_bytes in sorted(contents.items()):
-        text = raw_bytes.decode("utf-8", errors="replace")
-        raw_texts: list[str] = []
-        if path.endswith(".sql"):
-            raw_texts.append(text)
-        else:
-            for chain_text, _line in COMPAT.go_string_chains(text):
-                raw_texts.append(chain_text)
-
-        for chain_idx, chunk in enumerate(raw_texts):
-            for stmt_toks, raw_stmt in COMPAT.split_statements(chunk):
-                if not COMPAT.is_ddl(stmt_toks, raw_stmt):
-                    continue
-                stmt = COMPAT.Stmt(stmt_toks, raw_stmt, path, chain_idx)
-                ddl = COMPAT.parse_ddl(stmt)
-                norm = stmt.norm
-                norms[norm] += 1
-                parsed_items.append((norm, ddl))
-                if ddl.op == "create_table" and ddl.table:
-                    tables.add(ddl.table)
-    return norms, parsed_items, tables
-
-
 def _has_if_not_exists(tokens: list[str], keyword: str) -> bool:
     for idx in range(len(tokens) - 3):
         if tokens[idx] == keyword and tokens[idx + 1 : idx + 4] == ["if", "not", "exists"]:
@@ -135,27 +121,18 @@ def _has_if_not_exists(tokens: list[str], keyword: str) -> bool:
     return False
 
 
-def _references_existing_table(ddl: object, from_tables: set[str]) -> str | None:
-    tdef = getattr(ddl, "tdef", None)
-    if tdef is None:
-        return None
-    for constraint in tdef.constraints:
-        ctoks = COMPAT.sql_tokens(constraint)
-        for idx, tok in enumerate(ctoks):
-            if tok == "references" and idx + 1 < len(ctoks) and ctoks[idx + 1] in from_tables:
-                return ctoks[idx + 1]
-    for col in tdef.columns.values():
-        if "references" in col.kinds:
-            ctoks = COMPAT.sql_tokens(col.text)
-            for idx, tok in enumerate(ctoks):
-                if tok == "references" and idx + 1 < len(ctoks) and ctoks[idx + 1] in from_tables:
-                    return ctoks[idx + 1]
-    return None
-
-
-def _is_additive_ddl(ddl: object, from_tables: set[str]) -> tuple[bool, str | None]:
+def _is_additive_ddl(
+    ddl: object,
+    from_tables: set[str],
+    frm: object,
+    to: object,
+) -> tuple[bool, str | None]:
     op = ddl.op
     tokens = ddl.stmt.tokens
+    if op == "schema_write":
+        return False, f"non-additive DDL (schema_write): {ddl.stmt.norm}"
+    if COMPAT.PLACEHOLDER in tokens or COMPAT.PRINTF_RE.search(ddl.stmt.raw):
+        return False, f"non-additive DDL (unanalyzable dynamic SQL): {ddl.stmt.norm}"
     if op == "create_table":
         if not ddl.table or not _TABLE_NAME_RE.fullmatch(ddl.table):
             return False, f"unparseable create_table statement: {ddl.stmt.norm}"
@@ -163,28 +140,63 @@ def _is_additive_ddl(ddl: object, from_tables: set[str]) -> tuple[bool, str | No
             return False, f"create_table modifies existing table {ddl.table!r}"
         if not _has_if_not_exists(tokens, "table"):
             return False, f"new create_table {ddl.table!r} lacks IF NOT EXISTS"
-        fk_parent = _references_existing_table(ddl, from_tables)
-        if fk_parent is not None:
-            return False, f"new table {ddl.table!r} has REFERENCES to existing table {fk_parent!r}"
+        fk_parents = sorted(COMPAT.referenced_tables(tokens) & from_tables)
+        if fk_parents:
+            return False, f"new table {ddl.table!r} has REFERENCES to existing table(s) {fk_parents}"
         return True, None
     if op == "create_index":
         if not _has_if_not_exists(tokens, "index"):
             return False, f"new create_index {ddl.name!r} lacks IF NOT EXISTS"
+        if ddl.table in from_tables:
+            shape = COMPAT.index_shape(tokens)
+            if shape:
+                return False, f"new index on existing table {ddl.table!r} has {shape}"
         return True, None
     if op == "add_column":
-        if not ddl.table or ddl.column is None:
+        if not ddl.table or ddl.table == COMPAT.PLACEHOLDER or ddl.column is None:
             return False, f"unparseable add_column statement: {ddl.stmt.norm}"
         col = ddl.column
-        if col.pk:
-            return False, f"add_column {ddl.table}.{col.name} sets PRIMARY KEY"
-        if "unique" in col.kinds:
-            return False, f"add_column {ddl.table}.{col.name} adds UNIQUE constraint"
-        if "references" in col.kinds:
-            return False, f"add_column {ddl.table}.{col.name} adds REFERENCES constraint"
-        if col.notnull and col.default is None:
-            return False, f"add_column {ddl.table}.{col.name} is NOT NULL without DEFAULT"
+        if col.notnull and col.default is not None and col.default.lower() == "default null":
+            return False, f"add_column {ddl.table}.{col.name} is NOT NULL DEFAULT NULL"
+        others = COMPAT.columns_of(frm, ddl.table) | COMPAT.columns_of(to, ddl.table)
+        col_errors = COMPAT.new_column_errors(ddl.table, col, others)
+        if col_errors:
+            return False, "; ".join(col_errors)
+        col_reviews = COMPAT.new_column_reviews(ddl.table, col)
+        if col_reviews:
+            return False, "; ".join(col_reviews)
         return True, None
     return False, f"non-additive DDL ({op}): {ddl.stmt.norm}"
+
+
+def _gate_reasons(frm: object, to: object, from_files: dict[str, bytes], to_files: dict[str, bytes]) -> list[str]:
+    reasons: list[str] = []
+    for label, model in (("FROM", frm), ("TO", to)):
+        for problem in model.gate_problems:
+            reasons.append(f"{label} version gate problem: {problem}")
+    for group, value in sorted(to.gates.items()):
+        old = frm.gates.get(group)
+        if old is not None and value > old:
+            reasons.append(f"version gate {group} increases {old} -> {value}")
+    floor_limit = frm.gate_names.get("billingCompatContract", frm.gates.get("billingCompatContract"))
+    for path, where, const in to.floor_args:
+        if from_files.get(path) == to_files.get(path):
+            continue
+        if const is None:
+            reasons.append(f"{where} ({path}): compat floor argument is not a gate constant")
+            continue
+        val = to.gate_names.get(const)
+        if val is None:
+            reasons.append(f"{where} ({path}): gate constant {const} does not resolve")
+        elif floor_limit is not None and val > floor_limit:
+            reasons.append(f"{where} ({path}): floor {const}={val} exceeds FROM contract {floor_limit}")
+    schema_limit = frm.gates.get("maxKnownSchemaVersion")
+    for stmt in to.gate_writes:
+        if from_files.get(stmt.path) == to_files.get(stmt.path):
+            continue
+        for hit in COMPAT.check_gate_write(stmt, to, floor_limit, schema_limit):
+            reasons.extend(hit.get("detail", [hit.get("statement", "gate write")]))
+    return reasons
 
 
 def classify_schema_diff(repo: Path, from_ref: str, to_ref: str) -> dict[str, object]:
@@ -210,8 +222,12 @@ def classify_schema_diff(repo: Path, from_ref: str, to_ref: str) -> dict[str, ob
     from_files = _load_coordinator_files(repo, from_commit)
     to_files = _load_coordinator_files(repo, to_commit)
 
-    from_norms, _from_items, from_tables = _extract_ddl_statements(from_files)
-    to_norms, to_items, _to_tables = _extract_ddl_statements(to_files)
+    frm = COMPAT.build_model(from_commit, from_files)
+    to = COMPAT.build_model(to_commit, to_files)
+
+    from_tables = set(frm.table_defs) | set(frm.add_columns)
+    from_norms: Counter[str] = Counter(stmt.norm for stmt, _ddl in frm.ddl_list)
+    to_norms: Counter[str] = Counter(stmt.norm for stmt, _ddl in to.ddl_list)
 
     removed_counter = from_norms - to_norms
     added_counter = to_norms - from_norms
@@ -219,11 +235,62 @@ def classify_schema_diff(repo: Path, from_ref: str, to_ref: str) -> dict[str, ob
     added = sorted(added_counter.elements())
 
     reasons: list[str] = []
-    # Fail closed if a changed coordinator Go file introduces writable_schema.
+
+    # 1. Case-insensitive writable_schema in any changed/added .go or .sql file.
     for path, raw_bytes in sorted(to_files.items()):
-        if path.endswith(".go") and from_files.get(path) != raw_bytes:
-            if b"writable_schema" in raw_bytes:
-                reasons.append(f"changed file mentions writable_schema: {path}")
+        if from_files.get(path) != raw_bytes and b"writable_schema" in raw_bytes.lower():
+            reasons.append(f"changed file mentions writable_schema: {path}")
+
+    # 2. Bare DDL fragments in changed Go functions/files.
+    for frag in COMPAT.classify_fragments(frm, to):
+        reasons.extend(frag.get("detail", [frag.get("statement", "DDL fragment")]))
+
+    # 3. Pre-existing dynamic ADD COLUMN chains whose function or backing slice changed.
+    for (path, norm), ddl in sorted(to.ddl_at.items()):
+        if not path.endswith(".go") or (path, norm) not in frm.ddl_at or not COMPAT._add_column_placeholder(ddl):
+            continue
+        if not all(COMPAT.placeholder_source_unchanged(path, off, frm, to) for off in to.ddl_offsets[(path, norm)]):
+            reasons.append(f"dynamic ADD COLUMN chain changed in {path}: {norm}")
+
+    # 4. Any dynamic DDL (placeholder or printf) in a new or changed statement site.
+    for stmt, ddl in to.ddl_list:
+        if COMPAT.is_old(stmt, frm, to):
+            continue
+        if ddl.op == "schema_write":
+            reasons.append(f"changed site writes schema table in {stmt.path}: {stmt.norm}")
+        elif COMPAT.PLACEHOLDER in stmt.tokens or COMPAT.PRINTF_RE.search(stmt.raw):
+            reasons.append(f"changed site contains dynamic DDL in {stmt.path}: {stmt.norm}")
+
+    # 5. New or changed row-rewriting DML on existing tables or dynamic targets.
+    for dm in COMPAT.classify_data_migrations(frm, to):
+        reasons.extend(dm.get("detail", [dm.get("statement", "data migration")]))
+
+    # 6. Coordinator version gates (e.g. billingCompatContract*).
+    reasons.extend(_gate_reasons(frm, to, from_files, to_files))
+
+    # 7. Removed/modified DDL and added DDL analysis.
+    for stmt_text in removed:
+        reasons.append(f"removed or modified existing DDL: {stmt_text}")
+
+    altered_tables: set[str] = set()
+    if added:
+        needed = Counter(added_counter)
+        for stmt, ddl in to.ddl_list:
+            norm = stmt.norm
+            if needed[norm] <= 0:
+                continue
+            needed[norm] -= 1
+            ok, reason = _is_additive_ddl(ddl, from_tables, frm, to)
+            if not ok and reason:
+                reasons.append(reason)
+            elif ddl.op == "add_column" and ddl.table and ddl.table in from_tables:
+                altered_tables.add(ddl.table)
+
+    # 8. Old-code lint (positional INSERT INTO VALUES, SELECT *, ambiguous columns) for altered tables.
+    if altered_tables:
+        new_cols = COMPAT.added_columns(frm, to, altered_tables)
+        for hit in COMPAT.lint_from(frm, to, altered_tables, new_cols):
+            reasons.extend(hit.get("detail", [hit.get("statement", "old-code lint")]))
 
     if not removed and not added and not reasons:
         return {
@@ -236,19 +303,6 @@ def classify_schema_diff(repo: Path, from_ref: str, to_ref: str) -> dict[str, ob
             "removed": [],
             "reasons": [],
         }
-
-    for stmt in removed:
-        reasons.append(f"removed or modified existing DDL: {stmt}")
-
-    if added:
-        needed = Counter(added_counter)
-        for norm, ddl in to_items:
-            if needed[norm] <= 0:
-                continue
-            needed[norm] -= 1
-            ok, reason = _is_additive_ddl(ddl, from_tables)
-            if not ok and reason:
-                reasons.append(reason)
 
     classification = "non_additive" if reasons else "additive"
     return {
@@ -264,7 +318,7 @@ def classify_schema_diff(repo: Path, from_ref: str, to_ref: str) -> dict[str, ob
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Classify coordinator SQLite DDL changes between two git refs.")
+    parser = argparse.ArgumentParser(description="Classify coordinator SQLite DDL/DML changes between two git refs.")
     parser.add_argument("--from", dest="from_ref", required=True, help="Currently running git tag or commit")
     parser.add_argument("--to", dest="to_ref", required=True, help="Target git tag or commit")
     parser.add_argument("--repo", default=str(Path(__file__).resolve().parents[2]), help="Git repository path")

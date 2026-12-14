@@ -190,6 +190,7 @@ class InstallSealedLinuxOpenSSLTest(unittest.TestCase):
             extra_flags=["--signer-toolchain", "--linux-runtime-toolchain"],
         )
         self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("cannot combine multiple toolchain profile flags", proc.stderr)
 
     @unittest.skipUnless(_is_ubuntu_2404_with_sudo(), "requires Ubuntu 24.04 x86_64 with passwordless sudo")
     def test_ubuntu_2404_end_to_end_seal_and_verify(self) -> None:

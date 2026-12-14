@@ -16,13 +16,14 @@ args = sys.argv[1:]
 # the Swift 6.3 build toolchain, because it compiles no Swift.
 # --linux-runtime-toolchain: Go-only Pearl runtime release built and signed on
 # the reviewed ubuntu-24.04 x86_64 runner.
-toolchain_profile = "build"
-if args[:1] == ["--signer-toolchain"]:
-    toolchain_profile = "signer"
-    args = args[1:]
-elif args[:1] == ["--linux-runtime-toolchain"]:
-    toolchain_profile = "linux_runtime"
-    args = args[1:]
+toolchain_profile: str | None = None
+while args and args[0] in ("--signer-toolchain", "--linux-runtime-toolchain"):
+    flag = args.pop(0)
+    if toolchain_profile is not None:
+        fail("cannot combine multiple toolchain profile flags")
+    toolchain_profile = "signer" if flag == "--signer-toolchain" else "linux_runtime"
+if toolchain_profile is None:
+    toolchain_profile = "build"
 if len(args) < 7:
     fail(
         "usage: [--signer-toolchain | --linux-runtime-toolchain] "

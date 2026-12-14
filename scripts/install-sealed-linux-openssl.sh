@@ -40,7 +40,7 @@ if fields.get("ID") != "ubuntu" or fields.get("VERSION_ID") != "24.04":
     )
 PY
 
-for pkg in openssl libssl3t64; do
+for pkg in openssl libssl3t64:amd64; do
   status="$(dpkg-query -W -f='${Status}\n' "$pkg" 2>/dev/null || true)"
   if [ "$status" != "install ok installed" ]; then
     echo "required package is not installed: $pkg ($status)" >&2
@@ -83,9 +83,10 @@ for path, need_exec in source_files:
         raise SystemExit(f"source OpenSSL binary is not executable: {path}")
 PY
 
-dpkg_verify="$(dpkg -V openssl libssl3t64 2>&1)"
-if [ -n "$dpkg_verify" ]; then
-  echo "dpkg verification failed for openssl/libssl3t64: $dpkg_verify" >&2
+dpkg_rc=0
+dpkg_verify="$(dpkg -V openssl libssl3t64:amd64 2>&1)" || dpkg_rc=$?
+if [ "$dpkg_rc" -ne 0 ] || [ -n "$dpkg_verify" ]; then
+  echo "dpkg verification failed for openssl/libssl3t64:amd64 (rc=$dpkg_rc): $dpkg_verify" >&2
   exit 2
 fi
 

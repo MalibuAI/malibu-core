@@ -145,6 +145,21 @@ PY
   IFS= read -r expected_artifact_sha256
 } <"$profile_out"
 
+install_or_reinstall_openssl3() {
+  local mode_flag="$1"
+  if env "${brew_env[@]}" brew list --versions openssl@3 >/dev/null 2>&1; then
+    # brew reinstall has no --skip-link flag and preserves keg.linked? from opt_prefix
+    # (Homebrew reinstall/reinstall.rb). Unlinking openssl@3 first (idempotent, exit 0)
+    # sets link_keg=false so reinstall runs keg.optlink only and skips /usr/local linking.
+    env "${brew_env[@]}" brew unlink --formula openssl@3 >&2
+    env "${brew_env[@]}" brew reinstall "$mode_flag" openssl@3 >&2
+  else
+    # --skip-link skips /usr/local prefix linking while still running keg.optlink
+    # (Homebrew formula_installer.rb), so brew --prefix openssl@3 resolves cleanly.
+    env "${brew_env[@]}" brew install --skip-link "$mode_flag" openssl@3 >&2
+  fi
+}
+
 case "$install_mode" in
   bottle)
     env "${brew_env[@]}" brew fetch --force \
@@ -159,11 +174,7 @@ case "$install_mode" in
       echo "reviewed OpenSSL bottle digest drifted" >&2
       exit 2
     fi
-    if env "${brew_env[@]}" brew list --versions openssl@3 >/dev/null 2>&1; then
-      env "${brew_env[@]}" brew reinstall --force-bottle openssl@3 >&2
-    else
-      env "${brew_env[@]}" brew install --force-bottle openssl@3 >&2
-    fi
+    install_or_reinstall_openssl3 --force-bottle
     ;;
   source)
     env "${brew_env[@]}" brew fetch --force \
@@ -185,11 +196,7 @@ case "$install_mode" in
       exit 2
     fi
     rm -f /usr/local/etc/openssl@3/openssl.cnf.dist
-    if env "${brew_env[@]}" brew list --versions openssl@3 >/dev/null 2>&1; then
-      env "${brew_env[@]}" brew reinstall --build-from-source openssl@3 >&2
-    else
-      env "${brew_env[@]}" brew install --build-from-source openssl@3 >&2
-    fi
+    install_or_reinstall_openssl3 --build-from-source
     ;;
   *)
     echo "unexpected reviewed OpenSSL install mode: $install_mode" >&2

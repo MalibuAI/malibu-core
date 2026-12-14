@@ -70,6 +70,7 @@ var (
 	ErrSellerPayoutSelfDealing           = errors.New("seller ledger: self-dealing wallet")
 	ErrSellerLedgerInvariant             = errors.New("seller ledger: invariant violation")
 	ErrSellerWorkerLeaseLost             = errors.New("seller ledger: seller worker lease not held")
+	ErrSellerWorkerPaused                = errors.New("seller ledger: seller worker paused by operator")
 )
 
 // BaseTransferVerifier queries confirmed Base mainnet block height and verifies
@@ -178,6 +179,7 @@ func (s *Store) ensureSellerLedgerTables(ctx context.Context) error {
 		q + `seller_payout_tx_attempts (payout_id TEXT NOT NULL,tx_hash TEXT NOT NULL,recorded_at_utc TEXT NOT NULL,PRIMARY KEY(payout_id,tx_hash))`,
 		uidx + `idx_seller_payout_tx_attempts_hash ON seller_payout_tx_attempts(lower(tx_hash))`,
 		q + `seller_worker_leases (treasury TEXT PRIMARY KEY CHECK(treasury=lower(treasury)),holder_token TEXT NOT NULL,holder_host TEXT NOT NULL,holder_pid INTEGER NOT NULL,heartbeat_at_utc TEXT NOT NULL,acquired_at_utc TEXT NOT NULL,takeover_count INTEGER NOT NULL DEFAULT 0)`,
+		q + `seller_worker_controls (treasury TEXT PRIMARY KEY CHECK(treasury=lower(treasury)),paused INTEGER NOT NULL DEFAULT 0 CHECK(paused IN (0,1)),nonce_floor INTEGER NOT NULL DEFAULT -1,actor TEXT NOT NULL DEFAULT '',reason TEXT NOT NULL DEFAULT '',updated_at_utc TEXT NOT NULL)`,
 	} {
 		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
 			return slErr("schema", err)
@@ -1127,12 +1129,190 @@ func (s *Store) ReleaseSellerWorkerLease(ctx context.Context, treasury, token st
 }
 
 // checkSellerWorkerLeaseTx fences a worker submit: the token must hold the
-// treasury lease, read inside the submit transaction.
+// treasury lease and the operator kill switch must be off, both read inside
+// the submit transaction.
 func checkSellerWorkerLeaseTx(ctx context.Context, c *sql.Conn, treasury, token string) error {
+	tr := strings.ToLower(strings.TrimSpace(treasury))
 	var holder string
-	err := c.QueryRowContext(ctx, `SELECT holder_token FROM seller_worker_leases WHERE treasury=?`, strings.ToLower(strings.TrimSpace(treasury))).Scan(&holder)
+	err := c.QueryRowContext(ctx, `SELECT holder_token FROM seller_worker_leases WHERE treasury=?`, tr).Scan(&holder)
 	if errors.Is(err, sql.ErrNoRows) || (err == nil && holder != token) {
 		return ErrSellerWorkerLeaseLost
 	}
-	return slErr("seller worker lease check", err)
+	if err != nil {
+		return slErr("seller worker lease check", err)
+	}
+	paused, err := txExists(ctx, c, `SELECT EXISTS(SELECT 1 FROM seller_worker_controls WHERE treasury=? AND paused=1)`, tr)
+	if err != nil {
+		return slErr("seller worker pause check", err)
+	}
+	if paused {
+		return ErrSellerWorkerPaused
+	}
+	return nil
+}
+
+// SellerWorkerControl is the operator runtime state of a treasury's worker.
+// NonceFloor (-1 = none) records nonces consumed outside the worker.
+type SellerWorkerControl struct {
+	Treasury     string `json:"treasury"`
+	Paused       bool   `json:"paused"`
+	NonceFloor   int64  `json:"nonce_floor"`
+	Actor        string `json:"actor,omitempty"`
+	Reason       string `json:"reason,omitempty"`
+	UpdatedAtUTC string `json:"updated_at_utc,omitempty"`
+}
+
+// GetSellerWorkerControl returns the control row; a missing row is the
+// default (running, no nonce floor).
+func (s *Store) GetSellerWorkerControl(ctx context.Context, treasury string) (SellerWorkerControl, error) {
+	tr := strings.ToLower(strings.TrimSpace(treasury))
+	if tr == "" {
+		return SellerWorkerControl{}, ErrSellerLedgerInvalid
+	}
+	out := SellerWorkerControl{Treasury: tr, NonceFloor: -1}
+	var paused int
+	err := s.db.QueryRowContext(ctx, `SELECT paused,nonce_floor,actor,reason,updated_at_utc FROM seller_worker_controls WHERE treasury=?`, tr).Scan(&paused, &out.NonceFloor, &out.Actor, &out.Reason, &out.UpdatedAtUTC)
+	if errors.Is(err, sql.ErrNoRows) {
+		return out, nil
+	}
+	if err != nil {
+		return SellerWorkerControl{}, slErr("seller worker control", err)
+	}
+	out.Paused = paused == 1
+	return out, nil
+}
+
+// SetSellerWorkerPaused flips the runtime kill switch; the worker checks it at
+// the start of every tick.
+func (s *Store) SetSellerWorkerPaused(ctx context.Context, treasury string, paused bool, actor, reason string, now time.Time) (SellerWorkerControl, error) {
+	v := 0
+	if paused {
+		v = 1
+	}
+	return s.updateSellerWorkerControl(ctx, treasury, actor, reason, now, `paused=?`, "", v)
+}
+
+// OpenSellerOperatorStore wraps a database the coordinator daemon already
+// migrated, for operator commands: it runs no DDL, so it never changes the
+// schema under a running (possibly older) colour, and it refuses when a
+// seller treasury table is missing (an older build, or not the live file).
+func OpenSellerOperatorStore(ctx context.Context, db *sql.DB) (*Store, error) {
+	if db == nil {
+		return nil, ErrSellerLedgerInvalid
+	}
+	for _, t := range []string{"seller_payouts", "seller_worker_controls", "seller_worker_leases"} {
+		var n int
+		if err := db.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?`, t).Scan(&n); err != nil {
+			return nil, slErr("schema check", err)
+		}
+		if n == 0 {
+			return nil, fmt.Errorf("%w: table %s is missing (not the live coordinator database, or an older build)", ErrSellerLedgerInvalid, t)
+		}
+	}
+	s := &Store{db: db, now: time.Now}
+	s.forceCreditHoldSeconds.Store(defaultForceCreditSettlementHoldSeconds)
+	return s, nil
+}
+
+// SellerWorkerLeaseHolder is the current lease row for a treasury.
+type SellerWorkerLeaseHolder struct {
+	Host           string `json:"holder_host"`
+	PID            int64  `json:"holder_pid"`
+	HeartbeatAtUTC string `json:"heartbeat_at_utc"`
+	AcquiredAtUTC  string `json:"acquired_at_utc"`
+	TakeoverCount  int64  `json:"takeover_count"`
+}
+
+// GetSellerWorkerLeaseHolder returns the treasury's lease row, or nil when no
+// worker has ever held it.
+func (s *Store) GetSellerWorkerLeaseHolder(ctx context.Context, treasury string) (*SellerWorkerLeaseHolder, error) {
+	tr := strings.ToLower(strings.TrimSpace(treasury))
+	if tr == "" {
+		return nil, ErrSellerLedgerInvalid
+	}
+	var h SellerWorkerLeaseHolder
+	err := s.db.QueryRowContext(ctx, `SELECT holder_host,holder_pid,heartbeat_at_utc,acquired_at_utc,takeover_count FROM seller_worker_leases WHERE treasury=?`, tr).Scan(&h.Host, &h.PID, &h.HeartbeatAtUTC, &h.AcquiredAtUTC, &h.TakeoverCount)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, slErr("seller worker lease", err)
+	}
+	return &h, nil
+}
+
+// SellerTreasuryWorkerHistory reports whether the treasury's worker left a
+// trace in this database: a lease (held now or crashed), a control row or
+// any worker-owned payout. Clean shutdowns delete the lease, not the rest.
+func (s *Store) SellerTreasuryWorkerHistory(ctx context.Context, treasury string) (bool, error) {
+	tr := strings.ToLower(strings.TrimSpace(treasury))
+	if tr == "" {
+		return false, ErrSellerLedgerInvalid
+	}
+	var used bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM seller_worker_leases WHERE treasury=?1) OR EXISTS(SELECT 1 FROM seller_worker_controls WHERE treasury=?1) OR EXISTS(SELECT 1 FROM seller_payouts WHERE mode='sponsored' AND lower(treasury_address)=?1)`, tr).Scan(&used)
+	if err != nil {
+		return false, slErr("treasury history", err)
+	}
+	return used, nil
+}
+
+// CountSponsoredSellerPayoutsForTreasury counts the treasury's worker-owned
+// rows in one status.
+func (s *Store) CountSponsoredSellerPayoutsForTreasury(ctx context.Context, status, treasury string) (int64, error) {
+	tr := strings.ToLower(strings.TrimSpace(treasury))
+	if tr == "" {
+		return 0, ErrSellerLedgerInvalid
+	}
+	var n int64
+	if err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM seller_payouts WHERE status=? AND mode='sponsored' AND lower(treasury_address)=?`, strings.TrimSpace(status), tr).Scan(&n); err != nil {
+		return 0, slErr("count treasury payouts", err)
+	}
+	return n, nil
+}
+
+// RaiseSellerTreasuryNonceFloor records that every treasury nonce below
+// nextNonce was consumed outside the worker. The floor only moves up and only
+// while the worker is paused; both are checked inside the write transaction,
+// and ErrSellerPayoutStateInvalid reports either refusal.
+func (s *Store) RaiseSellerTreasuryNonceFloor(ctx context.Context, treasury string, nextNonce int64, actor, reason string, now time.Time) (SellerWorkerControl, error) {
+	if nextNonce < 0 {
+		return SellerWorkerControl{}, ErrSellerLedgerInvalid
+	}
+	return s.updateSellerWorkerControl(ctx, treasury, actor, reason, now, `nonce_floor=?`, ` AND paused=1 AND nonce_floor<?`, nextNonce, nextNonce)
+}
+
+// updateSellerWorkerControl applies set (plus an optional extra where clause)
+// to the treasury's control row; a guarded update that matches nothing is
+// refused with ErrSellerPayoutStateInvalid.
+func (s *Store) updateSellerWorkerControl(ctx context.Context, treasury, actor, reason string, now time.Time, set, where string, args ...any) (SellerWorkerControl, error) {
+	tr, actor, reason := strings.ToLower(strings.TrimSpace(treasury)), strings.TrimSpace(actor), strings.TrimSpace(reason)
+	if tr == "" || actor == "" || reason == "" {
+		return SellerWorkerControl{}, ErrSellerLedgerInvalid
+	}
+	st := formatSellerLedgerTime(now)
+	if err := s.withImmediateTx(ctx, func(c *sql.Conn) error {
+		if _, err := c.ExecContext(ctx, `INSERT INTO seller_worker_controls (treasury,updated_at_utc) VALUES (?,?) ON CONFLICT(treasury) DO NOTHING`, tr, st); err != nil {
+			return err
+		}
+		q := `UPDATE seller_worker_controls SET ` + set + `,actor=?,reason=?,updated_at_utc=? WHERE treasury=?` + where
+		res, err := c.ExecContext(ctx, q, append(append(args[:1:1], actor, reason, st, tr), args[1:]...)...)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n != 1 {
+			return ErrSellerPayoutStateInvalid
+		}
+		return nil
+	}); err != nil {
+		if errors.Is(err, ErrSellerPayoutStateInvalid) {
+			return SellerWorkerControl{}, ErrSellerPayoutStateInvalid
+		}
+		return SellerWorkerControl{}, slErr("seller worker control", err)
+	}
+	return s.GetSellerWorkerControl(ctx, tr)
 }

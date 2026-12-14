@@ -35,6 +35,7 @@ type swLedger struct {
 	maxNonce int64
 	onMark   func()
 	holder   string // lease token
+	ctl      billing.SellerWorkerControl
 	lists    int
 }
 
@@ -70,6 +71,13 @@ func (l *swLedger) ReleaseSellerWorkerLease(_ context.Context, _, tok string) er
 		l.holder = ""
 	}
 	return nil
+}
+func (l *swLedger) GetSellerWorkerControl(context.Context, string) (billing.SellerWorkerControl, error) {
+	c := l.ctl
+	if c.Treasury == "" {
+		c.NonceFloor = -1
+	}
+	return c, nil
 }
 func (l *swLedger) MaxSellerTreasuryNonce(context.Context, string) (int64, error) {
 	return l.maxNonce, nil
@@ -551,6 +559,29 @@ func TestSellerWorkerTransientConfirmErrorDoesNotPark(t *testing.T) {
 	}
 }
 
+func TestSellerWorkerPausedConfirmsButNeverSigns(t *testing.T) {
+	h := newSWHarness(t, swQueued("p1", 5_000_000))
+	h.l.ctl = billing.SellerWorkerControl{Treasury: "x", Paused: true, NonceFloor: -1, Reason: "incident"}
+	h.run(t)
+	if len(h.ops) != 0 || h.l.lists == 0 || h.l.holder == "" {
+		t.Fatalf("a paused worker keeps its lease and confirm pass but never signs: ops=%v lists=%d holder=%q", h.ops, h.l.lists, h.l.holder)
+	}
+	h.l.ctl.Paused = false
+	h.run(t)
+	if got := strings.Join(h.ops, ","); got != "mark:p1,send:a,send:b" {
+		t.Fatalf("resumed ops = %s", got)
+	}
+	// Paused again: the in-flight row is still confirmed, nothing new is signed.
+	h.ops = h.ops[:0]
+	h.l.ctl.Paused = true
+	p2 := swQueued("p2", 1_000_000)
+	h.l.rows["p2"] = &p2
+	h.run(t)
+	if got := strings.Join(h.ops, ","); got != "paid?:p1" || h.l.rows["p1"].Status != billing.SellerPayoutStatusPaid {
+		t.Fatalf("paused tick ops = %s, p1 = %s", got, h.l.rows["p1"].Status)
+	}
+}
+
 func TestSellerWorkerStandsByWithoutLease(t *testing.T) {
 	h := newSWHarness(t, swQueued("p1", 5_000_000))
 	h.l.holder = "other-colour"
@@ -566,6 +597,20 @@ func TestSellerWorkerLostLeaseNeverBroadcasts(t *testing.T) {
 	h.run(t)
 	if got := strings.Join(h.ops, ","); got != "mark:p1" || h.l.rows["p1"].Status != billing.SellerPayoutStatusQueued || h.w.held {
 		t.Fatalf("fenced persist must not broadcast: %s", got)
+	}
+}
+
+func TestSellerWorkerNonceFloorAfterExternalSend(t *testing.T) {
+	h := newSWHarness(t, swQueued("p1", 5_000_000))
+	h.a.nonce, h.b.nonce = 9, 9 // two treasury txs sent outside the worker
+	h.run(t)
+	if len(h.a.sent) != 0 {
+		t.Fatal("gap without a floor must hold")
+	}
+	h.l.ctl = billing.SellerWorkerControl{Treasury: "x", NonceFloor: 9}
+	h.run(t)
+	if h.l.rows["p1"].TxNonce != 9 || len(h.a.sent) != 1 {
+		t.Fatalf("floor must resume at nonce 9: %+v", h.l.rows["p1"])
 	}
 }
 

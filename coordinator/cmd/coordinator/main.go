@@ -122,6 +122,8 @@ func runCoordinator() (exitCode int) {
 			os.Exit(runStatsMigrate(os.Args[2:]))
 		case "pool-rollback-preflight":
 			os.Exit(runPoolRollbackPreflight(os.Args[2:]))
+		case "seller-payout":
+			os.Exit(runSellerPayout(os.Args[2:]))
 		}
 		// Round-1 CODE H1 fix: a non-flag first positional that
 		// is NEITHER a known daemon flag NOR a known CLI verb is
@@ -138,6 +140,7 @@ func runCoordinator() (exitCode int) {
 			fmt.Fprintln(os.Stderr, "  coordinator --version           (print build version)")
 			fmt.Fprintln(os.Stderr, "  coordinator partner-keys <issue|revoke|list> [flags]")
 			fmt.Fprintln(os.Stderr, "  coordinator visibility revert --id <pid> --reason TEXT")
+			fmt.Fprintln(os.Stderr, "  coordinator seller-payout <status|pause|resume|raise-nonce-floor|release-dropped|reconcile-self-dealing> --config <path> [flags]")
 			fmt.Fprintln(os.Stderr, "  coordinator migrate-indexes --config <path> [--config-overlay <path>]  (one-shot operator migration)")
 			fmt.Fprintln(os.Stderr, "  coordinator backfill-attempt-n --config <path>  (one-shot attempt_n backfill)")
 			fmt.Fprintln(os.Stderr, "  coordinator stats-migrate [--admin-dsn DSN] [--check]  (SPEC-017 stats/rewards migrations)")
@@ -4238,33 +4241,7 @@ func loadPayoutSigner(cfg config.PayoutConfig, logger zerolog.Logger) (payout.Si
 // or from the MACPROVIDER_PAYOUT_WALLET_KEK env var (hex-encoded).
 // Returns exactly 32 bytes or an error.
 func resolvePayoutKEK() ([]byte, error) {
-	credDir := os.Getenv("CREDENTIALS_DIRECTORY")
-	if credDir != "" {
-		candidate := filepath.Join(credDir, "payout-wallet-kek")
-		if buf, err := os.ReadFile(candidate); err == nil {
-			// Accept both raw bytes (32 bytes) and hex (64 chars).
-			trimmed := strings.TrimSpace(string(buf))
-			if len(buf) == 32 {
-				return buf, nil
-			}
-			if decoded, decErr := hexDecode(trimmed); decErr == nil && len(decoded) == 32 {
-				return decoded, nil
-			}
-			return nil, fmt.Errorf("payout KEK at %s: unexpected format (want 32 bytes or 64 hex chars)", candidate)
-		}
-	}
-	envHex := os.Getenv("MACPROVIDER_PAYOUT_WALLET_KEK")
-	if envHex == "" {
-		return nil, fmt.Errorf("payout KEK not found: set systemd LoadCredential=payout-wallet-kek OR env MACPROVIDER_PAYOUT_WALLET_KEK (hex)")
-	}
-	decoded, err := hexDecode(strings.TrimSpace(envHex))
-	if err != nil {
-		return nil, fmt.Errorf("MACPROVIDER_PAYOUT_WALLET_KEK hex decode: %w", err)
-	}
-	if len(decoded) != 32 {
-		return nil, fmt.Errorf("MACPROVIDER_PAYOUT_WALLET_KEK must decode to 32 bytes (got %d)", len(decoded))
-	}
-	return decoded, nil
+	return resolveKEK("payout-wallet-kek", "MACPROVIDER_PAYOUT_WALLET_KEK", "payout")
 }
 
 // hexDecode is the local shim for the signer-loading path.

@@ -58,7 +58,8 @@ func loadSellerTreasurySigner(p config.PayoutConfig) (payout.Signer, error) {
 }
 
 // resolveKEK reads a 32-byte AES-256 KEK from systemd LoadCredential=<cred>
-// (raw 32 bytes or 64 hex chars) or the hex-encoded env fallback.
+// (raw 32 bytes or 64 hex chars) or the hex-encoded env fallback. It backs
+// both the provider (resolvePayoutKEK) and seller treasury signers.
 func resolveKEK(cred, env, label string) ([]byte, error) {
 	if credDir := os.Getenv("CREDENTIALS_DIRECTORY"); credDir != "" {
 		candidate := filepath.Join(credDir, cred)
@@ -162,7 +163,7 @@ func startSellerPayoutWorker(ctx context.Context, cfg *config.Config, store *bil
 }
 
 // sellerWorkerNextNonce is the first nonce the worker would sign: after the
-// ledger's highest sponsored nonce, else initial_nonce.
+// ledger's highest sponsored nonce, at least initial_nonce and the operator floor.
 func sellerWorkerNextNonce(ctx context.Context, store *billing.Store, treasury string, initial int64) (int64, error) {
 	next := initial
 	dbMax, err := store.MaxSellerTreasuryNonce(ctx, treasury)
@@ -171,6 +172,13 @@ func sellerWorkerNextNonce(ctx context.Context, store *billing.Store, treasury s
 	}
 	if dbMax >= 0 {
 		next = dbMax + 1
+	}
+	ctl, err := store.GetSellerWorkerControl(ctx, treasury)
+	if err != nil {
+		return 0, err
+	}
+	if ctl.NonceFloor > next {
+		next = ctl.NonceFloor
 	}
 	return next, nil
 }

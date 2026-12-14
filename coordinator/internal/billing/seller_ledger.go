@@ -430,12 +430,18 @@ func (s *Store) BindSellerPayoutWallet(ctx context.Context, sellerAccountID, raw
 		if err := ensureSellerPayoutWalletSafeTx(ctx, conn, sa, canon); err != nil {
 			return err
 		}
-		if _, err := conn.ExecContext(ctx, `INSERT INTO seller_payout_wallets (seller_account_id,payout_address,updated_at_utc) VALUES (?,?,?) ON CONFLICT(seller_account_id) DO UPDATE SET payout_address=excluded.payout_address,updated_at_utc=excluded.updated_at_utc WHERE seller_payout_wallets.payout_address=''`,
-			sa, canon, stamp); err != nil {
+		res, err := conn.ExecContext(ctx, `INSERT INTO seller_payout_wallets (seller_account_id,payout_address,updated_at_utc) VALUES (?,?,?) ON CONFLICT(seller_account_id) DO UPDATE SET payout_address=excluded.payout_address,updated_at_utc=excluded.updated_at_utc WHERE seller_payout_wallets.payout_address=''`,
+			sa, canon, stamp)
+		if err != nil {
 			if msg := err.Error(); strings.Contains(msg, "seller_payout_wallets.payout_address") || strings.Contains(msg, "idx_seller_payout_wallets_addr_lower") {
 				return ErrSellerPayoutSelfDealing
 			}
 			return slErr("upsert wallet", err)
+		}
+		if n, err := res.RowsAffected(); err != nil {
+			return slErr("upsert wallet", err)
+		} else if n == 0 { // a non-empty address is already stored: never report a bind that did not happen
+			return ErrSellerPayoutWalletLocked
 		}
 		if _, err := conn.ExecContext(ctx, `INSERT OR IGNORE INTO seller_payout_wallet_history (seller_account_id,payout_address_lower,recorded_at_utc) VALUES (?,?,?)`,
 			sa, strings.ToLower(canon), stamp); err != nil {

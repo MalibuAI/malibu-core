@@ -1,0 +1,1063 @@
+package sellermarket
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"net/netip"
+	"net/url"
+	"strings"
+	"time"
+
+	_ "modernc.org/sqlite"
+)
+
+// Gateway-owned seller state only: offers, health log, ml_seller_ keys and
+// SIWE challenges. Balances, payout wallets and payouts belong to Coordinator
+// /internal/seller-ledger/* (LedgerClient). Money is integer: micro-USD
+// credits for caps/spend, basis points of the buyer charge for prices.
+const (
+	PricingModeBuyback        = "buyback"
+	PricingModeCostMultiplier = "cost_multiplier"
+
+	OfferStatusActive         = "active"
+	OfferStatusInactive       = "inactive"
+	OfferStatusChronicFailure = "system:chronic_failure"
+
+	SellerKeyStatusActive  = "active"
+	SellerKeyStatusRevoked = "revoked"
+
+	HealthEventBackoff  = "backoff"
+	HealthEventRetired  = "retired"
+	HealthEventRecovery = "recovery"
+	HealthEventRestored = "restored"
+	HealthEventProbe    = "probe_failed"
+
+	BpsDenominator = 10_000
+	// DefaultBuybackBps is the seller share under buyback pricing (90%).
+	DefaultBuybackBps = 9_000
+	// Explicit undercuts: 50%..95% (the Coordinator's max seller share).
+	MinCostMultiplierBps = 5_000
+	MaxCostMultiplierBps = 9_500
+
+	// CreditsPerUSD matches the Coordinator's integer micro-USD credit unit.
+	CreditsPerUSD = 1_000_000
+	// MaxCapDailyCredits is $1,000,000/day.
+	MaxCapDailyCredits int64 = 1_000_000 * CreditsPerUSD
+
+	// MaxActiveSellerKeysPerAccount bounds ml_seller_ key growth per seller.
+	MaxActiveSellerKeysPerAccount = 20
+
+	maxHealthReasonLen = 256
+	maxLabelLen        = 64
+)
+
+var (
+	ErrDuplicateOffer       = errors.New("duplicate_offer_for_credential")
+	ErrOfferNotFound        = errors.New("offer_not_found")
+	ErrInvalidOffer         = errors.New("invalid_offer")
+	ErrChallengeRateLimited = errors.New("seller_challenge_rate_limited")
+	ErrClientIPRequired     = errors.New("seller_challenge_client_ip_required")
+	ErrChallengeNotFound    = errors.New("challenge_not_found")
+	ErrChallengeUsed        = errors.New("challenge_already_used")
+	ErrChallengeExpired     = errors.New("challenge_expired")
+	ErrTooManySellerKeys    = errors.New("too_many_seller_keys")
+	ErrSellerKeyNotFound    = errors.New("seller_key_not_found")
+)
+
+// Offer is a seller's listed API-key / quota offer. EncryptedKey and
+// KeyFingerprint are never serialized; only KeyLast4 is exposed.
+type Offer struct {
+	ID                  string    `json:"id"`
+	SellerAccountID     string    `json:"seller_account_id"`
+	ProviderID          string    `json:"provider_id"`
+	BaseURL             string    `json:"base_url"`
+	RouteKind           string    `json:"route_kind"`
+	Model               string    `json:"model"`
+	UpstreamModel       string    `json:"upstream_model"`
+	EncryptedKey        string    `json:"-"`
+	KeyFingerprint      string    `json:"-"`
+	KeyLast4            string    `json:"key_last4"`
+	PricingMode         string    `json:"pricing_mode"`
+	CostMultiplierBps   int       `json:"cost_multiplier_bps"`
+	CapDailyCredits     int64     `json:"cap_daily_credits"`
+	DailySpentCredits   int64     `json:"daily_spent_credits"`
+	DailySpentDay       string    `json:"daily_spent_day"`
+	RPMCap              int       `json:"rpm_cap,omitempty"`
+	ConcurrencyCap      int       `json:"concurrency_cap,omitempty"`
+	Status              string    `json:"status"`
+	Healthy             bool      `json:"healthy"`
+	ConsecutiveFailures int       `json:"consecutive_failures"`
+	FirstFailureAt      time.Time `json:"first_failure_at,omitzero"`
+	BackoffUntil        time.Time `json:"backoff_until,omitzero"`
+	LastErrorCode       string    `json:"last_error_code,omitempty"`
+	LastErrorStatus     int       `json:"last_error_status,omitempty"`
+	LastErrorMessage    string    `json:"last_error_message,omitempty"`
+	CreatedAt           time.Time `json:"created_at"`
+	UpdatedAt           time.Time `json:"updated_at"`
+}
+
+// RemainingDailyCapCredits returns the remaining daily cap for day in credits,
+// or -1 when the offer is uncapped.
+func (o Offer) RemainingDailyCapCredits(day string) int64 {
+	if o.CapDailyCredits <= 0 {
+		return -1
+	}
+	spent := o.DailySpentCredits
+	if o.DailySpentDay < day {
+		spent = 0
+	}
+	return max(o.CapDailyCredits-spent, 0)
+}
+
+// EffectiveCostBps is the seller share in bps and the order-book sort key
+// (cheapest effective cost first).
+func (o Offer) EffectiveCostBps() int {
+	if o.PricingMode == PricingModeCostMultiplier && o.CostMultiplierBps >= MinCostMultiplierBps && o.CostMultiplierBps <= MaxCostMultiplierBps {
+		return o.CostMultiplierBps
+	}
+	return DefaultBuybackBps
+}
+
+// SellerEarnedCredits returns the provisional seller share of a buyer gross
+// charge, rounded down. The Coordinator clamps it again at close.
+func (o Offer) SellerEarnedCredits(grossCredits int64) int64 {
+	if grossCredits <= 0 {
+		return 0
+	}
+	bps := int64(o.EffectiveCostBps())
+	return grossCredits/BpsDenominator*bps + grossCredits%BpsDenominator*bps/BpsDenominator
+}
+
+// HealthLogEvent records passive failures, backoffs, recoveries and retirements.
+type HealthLogEvent struct {
+	ID             int64     `json:"id"`
+	OfferID        string    `json:"offer_id"`
+	SellerAccount  string    `json:"-"`
+	EventType      string    `json:"event_type"`
+	StatusCode     int       `json:"status_code,omitempty"`
+	Reason         string    `json:"reason"`
+	BackoffSeconds int64     `json:"backoff_seconds,omitempty"`
+	CreatedAt      time.Time `json:"created_at"`
+}
+
+// SellerAPIKey is a scoped ml_seller_ key minted via SIWE. Only the SHA-256
+// hash of the key is stored.
+type SellerAPIKey struct {
+	ID            string    `json:"id"`
+	SellerAccount string    `json:"seller_account_id"`
+	WalletAddress string    `json:"wallet_address"`
+	KeyPrefix     string    `json:"key_prefix"`
+	KeyHash       string    `json:"-"`
+	Label         string    `json:"label,omitempty"`
+	Status        string    `json:"status"`
+	CreatedAt     time.Time `json:"created_at"`
+}
+
+// SIWEChallenge is a single-use SIWE challenge for seller key minting.
+type SIWEChallenge struct {
+	Nonce         string
+	WalletAddress string
+	Message       string
+	ClientIP      string
+	ExpiresAt     time.Time
+	Used          bool
+}
+
+// OfferPatch lists the mutable fields for PATCH /v1/seller/offers/{id}.
+type OfferPatch struct {
+	PricingMode       *string
+	CostMultiplierBps *int
+	CapDailyCredits   *int64
+	RPMCap            *int
+	ConcurrencyCap    *int
+	Status            *string
+}
+
+// FailureTransition is the OrderBook's passive-failure policy. It sees the
+// offer with counters already bumped and returns the event type and backoff;
+// the store keeps only a status change from active to retired.
+type FailureTransition func(o *Offer, statusCode int, now time.Time) (eventType string, backoff time.Duration)
+
+// Store is the SQLite persistence layer for the Gateway seller marketplace.
+type Store struct {
+	db *sql.DB
+}
+
+// storeMigrations are append-only, counted by PRAGMA user_version. Enums are
+// validated in Go (no CHECK lists) so new values never need a table rebuild.
+var storeMigrations = []string{
+	`
+CREATE TABLE seller_offers (
+	id TEXT PRIMARY KEY,
+	seller_account_id TEXT NOT NULL,
+	provider_id TEXT NOT NULL,
+	base_url TEXT NOT NULL,
+	route_kind TEXT NOT NULL,
+	model TEXT NOT NULL,
+	upstream_model TEXT NOT NULL,
+	encrypted_key TEXT NOT NULL,
+	key_fingerprint TEXT NOT NULL,
+	key_last4 TEXT NOT NULL,
+	pricing_mode TEXT NOT NULL,
+	cost_multiplier_bps INTEGER NOT NULL DEFAULT 9000 CHECK(typeof(cost_multiplier_bps) = 'integer'),
+	cap_daily_credits INTEGER NOT NULL DEFAULT 0 CHECK(typeof(cap_daily_credits) = 'integer' AND cap_daily_credits >= 0),
+	daily_spent_credits INTEGER NOT NULL DEFAULT 0 CHECK(typeof(daily_spent_credits) = 'integer' AND daily_spent_credits >= 0),
+	daily_spent_day TEXT NOT NULL DEFAULT '',
+	rpm_cap INTEGER NOT NULL DEFAULT 0 CHECK(rpm_cap >= 0),
+	concurrency_cap INTEGER NOT NULL DEFAULT 0 CHECK(concurrency_cap >= 0),
+	status TEXT NOT NULL,
+	healthy INTEGER NOT NULL DEFAULT 1,
+	consecutive_failures INTEGER NOT NULL DEFAULT 0,
+	first_failure_at TEXT NOT NULL DEFAULT '',
+	backoff_until TEXT NOT NULL DEFAULT '',
+	last_error_code TEXT NOT NULL DEFAULT '',
+	last_error_status INTEGER NOT NULL DEFAULT 0,
+	last_error_message TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX idx_seller_offers_credential ON seller_offers(key_fingerprint, base_url, model);
+CREATE INDEX idx_seller_offers_account ON seller_offers(seller_account_id);
+CREATE INDEX idx_seller_offers_active_model ON seller_offers(status, model);
+
+CREATE TABLE seller_health_log (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	offer_id TEXT NOT NULL,
+	seller_account_id TEXT NOT NULL,
+	event_type TEXT NOT NULL,
+	status_code INTEGER NOT NULL DEFAULT 0,
+	reason TEXT NOT NULL DEFAULT '',
+	backoff_seconds INTEGER NOT NULL DEFAULT 0,
+	created_at TEXT NOT NULL
+);
+CREATE INDEX idx_seller_health_account ON seller_health_log(seller_account_id, id DESC);
+
+CREATE TABLE seller_api_keys (
+	id TEXT PRIMARY KEY,
+	seller_account_id TEXT NOT NULL,
+	wallet_address TEXT NOT NULL,
+	key_prefix TEXT NOT NULL,
+	key_hash TEXT NOT NULL UNIQUE,
+	label TEXT NOT NULL DEFAULT '',
+	status TEXT NOT NULL,
+	created_at TEXT NOT NULL
+);
+CREATE INDEX idx_seller_api_keys_account ON seller_api_keys(seller_account_id, status);
+
+CREATE TABLE seller_siwe_challenges (
+	nonce TEXT PRIMARY KEY,
+	wallet_address TEXT NOT NULL,
+	message TEXT NOT NULL,
+	client_ip TEXT NOT NULL,
+	expires_at TEXT NOT NULL,
+	used INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX idx_seller_siwe_expires ON seller_siwe_challenges(expires_at);
+CREATE INDEX idx_seller_siwe_ip_expires ON seller_siwe_challenges(client_ip, expires_at);
+`,
+}
+
+func sellerSQLiteDSN(path string) string {
+	values := url.Values{}
+	for _, pragma := range []string{
+		"busy_timeout=5000",
+		"journal_mode(WAL)",
+		"synchronous(NORMAL)",
+		"secure_delete(ON)",
+		"journal_size_limit=67108864",
+	} {
+		values.Add("_pragma", pragma)
+	}
+	sep := "?"
+	if strings.Contains(path, "?") {
+		sep = "&"
+	}
+	return path + sep + values.Encode()
+}
+
+// OpenStore opens (or creates) the seller marketplace SQLite database and
+// applies pending migrations. It refuses a database written by a newer build.
+func OpenStore(ctx context.Context, path string) (*Store, error) {
+	if strings.TrimSpace(path) == "" {
+		return nil, errors.New("seller marketplace db path is required")
+	}
+	db, err := sql.Open("sqlite", sellerSQLiteDSN(path))
+	if err != nil {
+		return nil, fmt.Errorf("open seller marketplace db: %w", err)
+	}
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	s := &Store{db: db}
+	if err := s.migrate(ctx); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *Store) migrate(ctx context.Context) error {
+	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		var v int
+		if err := conn.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&v); err != nil {
+			return fmt.Errorf("read seller marketplace schema version: %w", err)
+		}
+		if v > len(storeMigrations) {
+			return fmt.Errorf("seller marketplace db schema version %d is newer than this build (%d)", v, len(storeMigrations))
+		}
+		for i := v; i < len(storeMigrations); i++ {
+			if _, err := conn.ExecContext(ctx, storeMigrations[i]); err != nil {
+				return fmt.Errorf("apply seller marketplace migration %d: %w", i+1, err)
+			}
+		}
+		if v != len(storeMigrations) {
+			if _, err := conn.ExecContext(ctx, fmt.Sprintf(`PRAGMA user_version = %d`, len(storeMigrations))); err != nil {
+				return fmt.Errorf("record seller marketplace schema version: %w", err)
+			}
+		}
+		return nil
+	})
+}
+
+// Close closes the underlying database.
+func (s *Store) Close() error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	return s.db.Close()
+}
+
+func validCapDailyCredits(v int64) bool { return v >= 0 && v <= MaxCapDailyCredits }
+
+func validPricing(mode string, bps int) error {
+	switch mode {
+	case PricingModeBuyback:
+		return nil
+	case PricingModeCostMultiplier:
+		if bps < MinCostMultiplierBps || bps > MaxCostMultiplierBps {
+			return fmt.Errorf("%w: cost_multiplier_bps must be between %d and %d", ErrInvalidOffer, MinCostMultiplierBps, MaxCostMultiplierBps)
+		}
+		return nil
+	default:
+		return fmt.Errorf("%w: invalid pricing_mode", ErrInvalidOffer)
+	}
+}
+
+// CreateOffer inserts a new offer. A credential (key fingerprint) may be
+// listed at most once per (base_url, model) across all sellers.
+func (s *Store) CreateOffer(ctx context.Context, o Offer) (Offer, error) {
+	now := time.Now().UTC()
+	if strings.TrimSpace(o.ID) == "" || strings.TrimSpace(o.SellerAccountID) == "" || o.EncryptedKey == "" || o.KeyFingerprint == "" {
+		return Offer{}, fmt.Errorf("%w: id, seller_account_id, encrypted key and fingerprint are required", ErrInvalidOffer)
+	}
+	if o.CreatedAt.IsZero() {
+		o.CreatedAt = now
+	}
+	o.UpdatedAt = now
+	if o.Status == "" {
+		o.Status = OfferStatusActive
+	}
+	if o.Status != OfferStatusActive && o.Status != OfferStatusInactive {
+		return Offer{}, fmt.Errorf("%w: status must be active or inactive", ErrInvalidOffer)
+	}
+	if o.PricingMode == "" {
+		o.PricingMode = PricingModeBuyback
+	}
+	if err := validPricing(o.PricingMode, o.CostMultiplierBps); err != nil {
+		return Offer{}, err
+	}
+	if o.PricingMode == PricingModeBuyback {
+		o.CostMultiplierBps = DefaultBuybackBps
+	}
+	if !validCapDailyCredits(o.CapDailyCredits) {
+		return Offer{}, fmt.Errorf("%w: cap_daily_credits must be between 0 and %d", ErrInvalidOffer, MaxCapDailyCredits)
+	}
+	o.RPMCap = max(o.RPMCap, 0)
+	o.ConcurrencyCap = max(o.ConcurrencyCap, 0)
+	// Offers are created only after a successful live probe.
+	o.Healthy = true
+	o.DailySpentCredits = 0
+	o.DailySpentDay = now.Format(time.DateOnly)
+	o.ConsecutiveFailures = 0
+	o.FirstFailureAt, o.BackoffUntil = time.Time{}, time.Time{}
+	o.LastErrorCode, o.LastErrorStatus, o.LastErrorMessage = "", 0, ""
+	_, err := s.db.ExecContext(ctx, `
+INSERT INTO seller_offers (
+	id, seller_account_id, provider_id, base_url, route_kind, model, upstream_model,
+	encrypted_key, key_fingerprint, key_last4, pricing_mode, cost_multiplier_bps,
+	cap_daily_credits, daily_spent_credits, daily_spent_day, rpm_cap, concurrency_cap,
+	status, healthy, consecutive_failures, first_failure_at, backoff_until,
+	last_error_code, last_error_status, last_error_message, created_at, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 1, 0, '', '', '', 0, '', ?, ?)`,
+		o.ID, o.SellerAccountID, o.ProviderID, o.BaseURL, o.RouteKind, o.Model, o.UpstreamModel,
+		o.EncryptedKey, o.KeyFingerprint, o.KeyLast4, o.PricingMode, o.CostMultiplierBps,
+		o.CapDailyCredits, o.DailySpentDay, o.RPMCap, o.ConcurrencyCap,
+		o.Status, formatFixedTime(o.CreatedAt), formatFixedTime(o.UpdatedAt),
+	)
+	if err != nil {
+		if isUniqueViolation(err, "seller_offers.key_fingerprint") {
+			return Offer{}, ErrDuplicateOffer
+		}
+		return Offer{}, fmt.Errorf("create seller offer: %w", err)
+	}
+	return o, nil
+}
+
+// GetOffer returns an offer by ID. Internal use only: seller-triggered reads
+// must use GetOfferForAccount.
+func (s *Store) GetOffer(ctx context.Context, id string) (Offer, error) {
+	o, err := scanOffer(s.db.QueryRowContext(ctx, offerSelectCols+` WHERE id = ?`, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return Offer{}, ErrOfferNotFound
+	}
+	return o, err
+}
+
+// GetOfferForAccount returns an offer only if sellerAccountID owns it.
+func (s *Store) GetOfferForAccount(ctx context.Context, sellerAccountID, id string) (Offer, error) {
+	o, err := scanOffer(s.db.QueryRowContext(ctx, offerSelectCols+` WHERE id = ? AND seller_account_id = ?`, id, sellerAccountID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return Offer{}, ErrOfferNotFound
+	}
+	return o, err
+}
+
+// ListOffersByAccount returns all offers owned by a seller account, newest first.
+func (s *Store) ListOffersByAccount(ctx context.Context, sellerAccountID string) ([]Offer, error) {
+	rows, err := s.db.QueryContext(ctx, offerSelectCols+` WHERE seller_account_id = ? ORDER BY created_at DESC, id`, sellerAccountID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanOffers(rows)
+}
+
+// ListActiveOffers returns every active offer, for order-book reloads.
+func (s *Store) ListActiveOffers(ctx context.Context) ([]Offer, error) {
+	rows, err := s.db.QueryContext(ctx, offerSelectCols+` WHERE status = ? ORDER BY created_at ASC, id`, OfferStatusActive)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanOffers(rows)
+}
+
+// UpdateOffer atomically applies patch to an offer owned by sellerAccountID.
+func (s *Store) UpdateOffer(ctx context.Context, sellerAccountID, offerID string, patch OfferPatch) (Offer, error) {
+	var updated Offer
+	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		o, err := scanOffer(conn.QueryRowContext(ctx, offerSelectCols+` WHERE id = ? AND seller_account_id = ?`, offerID, sellerAccountID))
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrOfferNotFound
+		}
+		if err != nil {
+			return err
+		}
+		if err := applyOfferPatch(&o, patch); err != nil {
+			return err
+		}
+		o.UpdatedAt = time.Now().UTC()
+		if _, err := conn.ExecContext(ctx, `
+UPDATE seller_offers
+SET pricing_mode = ?, cost_multiplier_bps = ?, cap_daily_credits = ?, rpm_cap = ?, concurrency_cap = ?, status = ?, updated_at = ?
+WHERE id = ? AND seller_account_id = ?`,
+			o.PricingMode, o.CostMultiplierBps, o.CapDailyCredits, o.RPMCap, o.ConcurrencyCap, o.Status, formatFixedTime(o.UpdatedAt),
+			offerID, sellerAccountID); err != nil {
+			return err
+		}
+		updated = o
+		return nil
+	})
+	return updated, err
+}
+
+func applyOfferPatch(o *Offer, patch OfferPatch) error {
+	mode := o.PricingMode
+	if patch.PricingMode != nil {
+		mode = strings.TrimSpace(*patch.PricingMode)
+	}
+	switch mode {
+	case PricingModeBuyback:
+		if patch.CostMultiplierBps != nil {
+			return fmt.Errorf("%w: cost_multiplier_bps applies only to cost_multiplier pricing", ErrInvalidOffer)
+		}
+		o.CostMultiplierBps = DefaultBuybackBps
+	case PricingModeCostMultiplier:
+		switch {
+		case patch.CostMultiplierBps != nil:
+			o.CostMultiplierBps = *patch.CostMultiplierBps
+		case o.PricingMode != PricingModeCostMultiplier:
+			return fmt.Errorf("%w: cost_multiplier_bps is required when switching to cost_multiplier pricing", ErrInvalidOffer)
+		}
+	}
+	if err := validPricing(mode, o.CostMultiplierBps); err != nil {
+		return err
+	}
+	o.PricingMode = mode
+	if patch.CapDailyCredits != nil {
+		if !validCapDailyCredits(*patch.CapDailyCredits) {
+			return fmt.Errorf("%w: cap_daily_credits must be between 0 and %d", ErrInvalidOffer, MaxCapDailyCredits)
+		}
+		o.CapDailyCredits = *patch.CapDailyCredits
+	}
+	if patch.RPMCap != nil {
+		o.RPMCap = max(*patch.RPMCap, 0)
+	}
+	if patch.ConcurrencyCap != nil {
+		o.ConcurrencyCap = max(*patch.ConcurrencyCap, 0)
+	}
+	if patch.Status != nil {
+		if o.Status == OfferStatusChronicFailure {
+			return fmt.Errorf("%w: retired offers must pass check-again before reactivation", ErrInvalidOffer)
+		}
+		st := strings.TrimSpace(*patch.Status)
+		if st != OfferStatusActive && st != OfferStatusInactive {
+			return fmt.Errorf("%w: status must be active or inactive", ErrInvalidOffer)
+		}
+		o.Status = st
+	}
+	return nil
+}
+
+// DeleteOffer removes an offer owned by sellerAccountID.
+func (s *Store) DeleteOffer(ctx context.Context, sellerAccountID, offerID string) error {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM seller_offers WHERE id = ? AND seller_account_id = ?`, offerID, sellerAccountID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrOfferNotFound
+	}
+	return nil
+}
+
+// AddOfferDailySpend adds deltaCredits to the daily spend, returning the stored
+// day and total. Only a later day resets it; an earlier day adds to the current one.
+func (s *Store) AddOfferDailySpend(ctx context.Context, offerID, day string, deltaCredits int64) (string, int64, error) {
+	if deltaCredits < 0 || deltaCredits > MaxCapDailyCredits {
+		return "", 0, fmt.Errorf("%w: spend delta out of range", ErrInvalidOffer)
+	}
+	if _, err := time.Parse(time.DateOnly, day); err != nil {
+		return "", 0, fmt.Errorf("%w: spend day must be YYYY-MM-DD", ErrInvalidOffer)
+	}
+	var (
+		storedDay string
+		spent     int64
+	)
+	err := s.db.QueryRowContext(ctx, `
+UPDATE seller_offers
+SET daily_spent_credits = CASE WHEN daily_spent_day >= ?1 THEN min(daily_spent_credits + ?2, ?4) ELSE ?2 END,
+    daily_spent_day = max(daily_spent_day, ?1)
+WHERE id = ?3
+RETURNING daily_spent_day, daily_spent_credits`, day, deltaCredits, offerID, MaxCapDailyCredits).Scan(&storedDay, &spent)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", 0, ErrOfferNotFound
+	}
+	return storedDay, spent, err
+}
+
+// RecordOfferFailureTx records a passive failure, applies policy, and logs it.
+func (s *Store) RecordOfferFailureTx(ctx context.Context, offerID string, statusCode int, errorCode, reason string, now time.Time, policy FailureTransition) (Offer, error) {
+	if policy == nil {
+		return Offer{}, errors.New("seller failure policy is required")
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	reason = truncateReason(reason)
+	var updated Offer
+	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		stored, err := scanOffer(conn.QueryRowContext(ctx, offerSelectCols+` WHERE id = ?`, offerID))
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrOfferNotFound
+		}
+		if err != nil {
+			return err
+		}
+		failed := stored
+		failed.Healthy = false
+		failed.ConsecutiveFailures++
+		if failed.FirstFailureAt.IsZero() {
+			failed.FirstFailureAt = now
+		}
+		failed.LastErrorStatus, failed.LastErrorCode, failed.LastErrorMessage = statusCode, errorCode, reason
+		// The policy sees a copy; only the status it sets is kept.
+		view := failed
+		eventType, backoff := policy(&view, statusCode, now)
+		if view.Status != stored.Status && (stored.Status != OfferStatusActive || view.Status != OfferStatusChronicFailure) {
+			return errors.New("seller failure policy may only retire active offers")
+		}
+		failed.Status = view.Status
+		backoff = max(backoff, 0)
+		failed.BackoffUntil = now.Add(backoff)
+		failed.UpdatedAt = now
+		if err := writeOfferHealth(ctx, conn, failed); err != nil {
+			return err
+		}
+		if err := insertHealthEvent(ctx, conn, HealthLogEvent{
+			OfferID: stored.ID, SellerAccount: stored.SellerAccountID, EventType: eventType, StatusCode: statusCode,
+			Reason: reason, BackoffSeconds: int64(backoff / time.Second), CreatedAt: now,
+		}); err != nil {
+			return err
+		}
+		updated = failed
+		return nil
+	})
+	return updated, err
+}
+
+// RecordOfferSuccessTx clears failure state after a live success (status is
+// kept); recovered reports a prior degradation. Healthy offers skip the lock.
+func (s *Store) RecordOfferSuccessTx(ctx context.Context, offerID string, now time.Time) (Offer, bool, error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	cur, err := s.GetOffer(ctx, offerID)
+	if err != nil {
+		return Offer{}, false, err
+	}
+	if !needsRecovery(cur) {
+		return cur, false, nil
+	}
+	var (
+		updated   Offer
+		recovered bool
+	)
+	err = s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		o, err := scanOffer(conn.QueryRowContext(ctx, offerSelectCols+` WHERE id = ?`, offerID))
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrOfferNotFound
+		}
+		if err != nil {
+			return err
+		}
+		updated = o
+		if !needsRecovery(o) {
+			return nil
+		}
+		recovered = true
+		resetOfferFailure(&o, now)
+		if err := writeOfferHealth(ctx, conn, o); err != nil {
+			return err
+		}
+		if err := insertHealthEvent(ctx, conn, HealthLogEvent{
+			OfferID: o.ID, SellerAccount: o.SellerAccountID, EventType: HealthEventRecovery,
+			StatusCode: 200, Reason: "live_request_succeeded", CreatedAt: now,
+		}); err != nil {
+			return err
+		}
+		updated = o
+		return nil
+	})
+	return updated, recovered, err
+}
+
+func needsRecovery(o Offer) bool {
+	return !o.Healthy || o.ConsecutiveFailures != 0 || !o.BackoffUntil.IsZero()
+}
+
+// RestoreOfferTx is the check-again transition: after a successful fresh
+// probe it clears failure state and reactivates a retired offer for its owner.
+func (s *Store) RestoreOfferTx(ctx context.Context, sellerAccountID, offerID string, now time.Time) (Offer, error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	var updated Offer
+	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		o, err := scanOffer(conn.QueryRowContext(ctx, offerSelectCols+` WHERE id = ? AND seller_account_id = ?`, offerID, sellerAccountID))
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrOfferNotFound
+		}
+		if err != nil {
+			return err
+		}
+		resetOfferFailure(&o, now)
+		if o.Status == OfferStatusChronicFailure {
+			o.Status = OfferStatusActive
+		}
+		if err := writeOfferHealth(ctx, conn, o); err != nil {
+			return err
+		}
+		if err := insertHealthEvent(ctx, conn, HealthLogEvent{
+			OfferID: o.ID, SellerAccount: o.SellerAccountID, EventType: HealthEventRestored,
+			StatusCode: 200, Reason: "check_again_probe_succeeded", CreatedAt: now,
+		}); err != nil {
+			return err
+		}
+		updated = o
+		return nil
+	})
+	return updated, err
+}
+
+// AppendProbeFailure logs a failed check-again probe for an offer owned by
+// sellerAccountID without changing offer state.
+func (s *Store) AppendProbeFailure(ctx context.Context, sellerAccountID, offerID string, statusCode int, reason string, now time.Time) error {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		var owner string
+		err := conn.QueryRowContext(ctx, `SELECT seller_account_id FROM seller_offers WHERE id = ? AND seller_account_id = ?`, offerID, sellerAccountID).Scan(&owner)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrOfferNotFound
+		}
+		if err != nil {
+			return err
+		}
+		return insertHealthEvent(ctx, conn, HealthLogEvent{
+			OfferID: offerID, SellerAccount: owner, EventType: HealthEventProbe,
+			StatusCode: statusCode, Reason: truncateReason(reason), CreatedAt: now,
+		})
+	})
+}
+
+func resetOfferFailure(o *Offer, now time.Time) {
+	o.Healthy = true
+	o.ConsecutiveFailures = 0
+	o.FirstFailureAt, o.BackoffUntil = time.Time{}, time.Time{}
+	o.LastErrorCode, o.LastErrorStatus, o.LastErrorMessage = "", 0, ""
+	o.UpdatedAt = now
+}
+
+func writeOfferHealth(ctx context.Context, conn *sql.Conn, o Offer) error {
+	_, err := conn.ExecContext(ctx, `
+UPDATE seller_offers
+SET status = ?, healthy = ?, consecutive_failures = ?, first_failure_at = ?, backoff_until = ?,
+    last_error_code = ?, last_error_status = ?, last_error_message = ?, updated_at = ?
+WHERE id = ?`,
+		o.Status, boolInt(o.Healthy), o.ConsecutiveFailures, formatFixedTime(o.FirstFailureAt), formatFixedTime(o.BackoffUntil),
+		o.LastErrorCode, o.LastErrorStatus, o.LastErrorMessage, formatFixedTime(o.UpdatedAt), o.ID)
+	return err
+}
+
+func insertHealthEvent(ctx context.Context, conn *sql.Conn, e HealthLogEvent) error {
+	_, err := conn.ExecContext(ctx, `
+INSERT INTO seller_health_log (offer_id, seller_account_id, event_type, status_code, reason, backoff_seconds, created_at)
+VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		e.OfferID, e.SellerAccount, e.EventType, e.StatusCode, e.Reason, e.BackoffSeconds, formatFixedTime(e.CreatedAt))
+	return err
+}
+
+// ListHealthLog returns recent health events for a seller account, newest first.
+func (s *Store) ListHealthLog(ctx context.Context, sellerAccountID string, limit int) ([]HealthLogEvent, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	rows, err := s.db.QueryContext(ctx, `
+SELECT id, offer_id, seller_account_id, event_type, status_code, reason, backoff_seconds, created_at
+FROM seller_health_log WHERE seller_account_id = ? ORDER BY id DESC LIMIT ?`, sellerAccountID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []HealthLogEvent{}
+	for rows.Next() {
+		var e HealthLogEvent
+		var created string
+		if err := rows.Scan(&e.ID, &e.OfferID, &e.SellerAccount, &e.EventType, &e.StatusCode, &e.Reason, &e.BackoffSeconds, &created); err != nil {
+			return nil, err
+		}
+		e.CreatedAt = parseTime(created)
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+// NormalizeClientIP canonicalizes a client IP for per-IP limits: IPv4-mapped
+// IPv6 is unmapped and IPv6 is grouped by /64. Invalid input returns "".
+func NormalizeClientIP(raw string) string {
+	addr, err := netip.ParseAddr(strings.TrimSpace(raw))
+	if err != nil {
+		return ""
+	}
+	addr = addr.Unmap().WithZone("")
+	if addr.Is6() {
+		p, err := addr.Prefix(64)
+		if err != nil {
+			return ""
+		}
+		return p.String()
+	}
+	return addr.String()
+}
+
+// SaveSIWEChallengeWithCap stores c under a per-IP cap (IP required when capped).
+func (s *Store) SaveSIWEChallengeWithCap(ctx context.Context, c SIWEChallenge, maxPerIP int, now time.Time) error {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	ip := NormalizeClientIP(c.ClientIP)
+	if maxPerIP > 0 && ip == "" {
+		return ErrClientIPRequired
+	}
+	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		nowStr := formatFixedTime(now)
+		// Consumed rows are kept until expiry so a challenge->mint loop cannot
+		// reset the per-IP window early.
+		if _, err := conn.ExecContext(ctx, `DELETE FROM seller_siwe_challenges WHERE expires_at <= ?`, nowStr); err != nil {
+			return err
+		}
+		if maxPerIP > 0 {
+			var count int
+			if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM seller_siwe_challenges WHERE client_ip = ? AND expires_at > ?`, ip, nowStr).Scan(&count); err != nil {
+				return err
+			}
+			if count >= maxPerIP {
+				return ErrChallengeRateLimited
+			}
+		}
+		_, err := conn.ExecContext(ctx, `
+INSERT INTO seller_siwe_challenges (nonce, wallet_address, message, client_ip, expires_at, used)
+VALUES (?, ?, ?, ?, ?, 0)`, c.Nonce, c.WalletAddress, c.Message, ip, formatFixedTime(c.ExpiresAt))
+		return err
+	})
+}
+
+// ConsumeSIWEChallenge marks a live challenge used only if verify accepts it,
+// so a bad signature cannot burn someone else's nonce.
+func (s *Store) ConsumeSIWEChallenge(ctx context.Context, nonce string, now time.Time, verify func(SIWEChallenge) error) (SIWEChallenge, error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	var c SIWEChallenge
+	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		var exp string
+		var used int
+		err := conn.QueryRowContext(ctx, `SELECT nonce, wallet_address, message, expires_at, used FROM seller_siwe_challenges WHERE nonce = ?`, nonce).
+			Scan(&c.Nonce, &c.WalletAddress, &c.Message, &exp, &used)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrChallengeNotFound
+		}
+		if err != nil {
+			return err
+		}
+		c.ExpiresAt = parseTime(exp)
+		if used != 0 {
+			return ErrChallengeUsed
+		}
+		if c.ExpiresAt.IsZero() || !now.Before(c.ExpiresAt) {
+			return ErrChallengeExpired
+		}
+		if err := verify(c); err != nil {
+			return err
+		}
+		res, err := conn.ExecContext(ctx, `UPDATE seller_siwe_challenges SET used = 1 WHERE nonce = ? AND used = 0`, nonce)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n != 1 {
+			return ErrChallengeUsed
+		}
+		c.Used = true
+		return nil
+	})
+	if err != nil {
+		return SIWEChallenge{}, err
+	}
+	return c, nil
+}
+
+// SaveSellerAPIKey stores a minted key hash, refusing once the account holds
+// MaxActiveSellerKeysPerAccount active keys.
+func (s *Store) SaveSellerAPIKey(ctx context.Context, k SellerAPIKey) error {
+	if k.CreatedAt.IsZero() {
+		k.CreatedAt = time.Now().UTC()
+	}
+	k.Status = SellerKeyStatusActive
+	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		var n int
+		if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM seller_api_keys WHERE seller_account_id = ? AND status = ?`, k.SellerAccount, SellerKeyStatusActive).Scan(&n); err != nil {
+			return err
+		}
+		if n >= MaxActiveSellerKeysPerAccount {
+			return ErrTooManySellerKeys
+		}
+		_, err := conn.ExecContext(ctx, `
+INSERT INTO seller_api_keys (id, seller_account_id, wallet_address, key_prefix, key_hash, label, status, created_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+			k.ID, k.SellerAccount, k.WalletAddress, k.KeyPrefix, k.KeyHash, k.Label, k.Status, formatFixedTime(k.CreatedAt))
+		return err
+	})
+}
+
+// LookupSellerAPIKeyByHash returns the active key with keyHash, if any.
+func (s *Store) LookupSellerAPIKeyByHash(ctx context.Context, keyHash string) (SellerAPIKey, bool, error) {
+	k, err := scanSellerKey(s.db.QueryRowContext(ctx, sellerKeySelectCols+` WHERE key_hash = ? AND status = ?`, keyHash, SellerKeyStatusActive))
+	if errors.Is(err, sql.ErrNoRows) {
+		return SellerAPIKey{}, false, nil
+	}
+	if err != nil {
+		return SellerAPIKey{}, false, err
+	}
+	return k, true, nil
+}
+
+// ListSellerAPIKeys returns a seller account's keys (hashes never exposed).
+func (s *Store) ListSellerAPIKeys(ctx context.Context, sellerAccountID string) ([]SellerAPIKey, error) {
+	rows, err := s.db.QueryContext(ctx, sellerKeySelectCols+` WHERE seller_account_id = ? ORDER BY created_at DESC, id LIMIT 200`, sellerAccountID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []SellerAPIKey{}
+	for rows.Next() {
+		k, err := scanSellerKey(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, k)
+	}
+	return out, rows.Err()
+}
+
+// RevokeSellerAPIKey revokes a key owned by sellerAccountID.
+func (s *Store) RevokeSellerAPIKey(ctx context.Context, sellerAccountID, keyID string) error {
+	res, err := s.db.ExecContext(ctx, `UPDATE seller_api_keys SET status = ? WHERE id = ? AND seller_account_id = ? AND status = ?`,
+		SellerKeyStatusRevoked, keyID, sellerAccountID, SellerKeyStatusActive)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrSellerKeyNotFound
+	}
+	return nil
+}
+
+const sellerKeySelectCols = `SELECT id, seller_account_id, wallet_address, key_prefix, key_hash, label, status, created_at FROM seller_api_keys`
+
+func scanSellerKey(row rowScanner) (SellerAPIKey, error) {
+	var k SellerAPIKey
+	var created string
+	if err := row.Scan(&k.ID, &k.SellerAccount, &k.WalletAddress, &k.KeyPrefix, &k.KeyHash, &k.Label, &k.Status, &created); err != nil {
+		return SellerAPIKey{}, err
+	}
+	k.CreatedAt = parseTime(created)
+	return k, nil
+}
+
+// withImmediateTx runs fn in BEGIN IMMEDIATE. COMMIT/ROLLBACK ignore ctx
+// cancellation and panics roll back, so the one pooled conn never stays in a tx.
+func (s *Store) withImmediateTx(ctx context.Context, fn func(conn *sql.Conn) error) (err error) {
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+		return err
+	}
+	finishCtx := context.WithoutCancel(ctx)
+	committed := false
+	defer func() {
+		if committed {
+			return
+		}
+		p := recover()
+		_, _ = conn.ExecContext(finishCtx, `ROLLBACK`)
+		if p != nil {
+			panic(p)
+		}
+	}()
+	if err = fn(conn); err != nil {
+		return err
+	}
+	if _, err = conn.ExecContext(finishCtx, `COMMIT`); err != nil {
+		return err
+	}
+	committed = true
+	return nil
+}
+
+const offerSelectCols = `
+SELECT id, seller_account_id, provider_id, base_url, route_kind, model, upstream_model,
+       encrypted_key, key_fingerprint, key_last4, pricing_mode, cost_multiplier_bps,
+       cap_daily_credits, daily_spent_credits, daily_spent_day, rpm_cap, concurrency_cap,
+       status, healthy, consecutive_failures, first_failure_at, backoff_until,
+       last_error_code, last_error_status, last_error_message, created_at, updated_at
+FROM seller_offers`
+
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanOffer(row rowScanner) (Offer, error) {
+	var o Offer
+	var healthy int
+	var firstFail, backoff, created, updated string
+	if err := row.Scan(
+		&o.ID, &o.SellerAccountID, &o.ProviderID, &o.BaseURL, &o.RouteKind, &o.Model, &o.UpstreamModel,
+		&o.EncryptedKey, &o.KeyFingerprint, &o.KeyLast4, &o.PricingMode, &o.CostMultiplierBps,
+		&o.CapDailyCredits, &o.DailySpentCredits, &o.DailySpentDay, &o.RPMCap, &o.ConcurrencyCap,
+		&o.Status, &healthy, &o.ConsecutiveFailures, &firstFail, &backoff,
+		&o.LastErrorCode, &o.LastErrorStatus, &o.LastErrorMessage, &created, &updated,
+	); err != nil {
+		return Offer{}, err
+	}
+	o.Healthy = healthy != 0
+	o.FirstFailureAt = parseTime(firstFail)
+	o.BackoffUntil = parseTime(backoff)
+	o.CreatedAt = parseTime(created)
+	o.UpdatedAt = parseTime(updated)
+	return o, nil
+}
+
+func scanOffers(rows *sql.Rows) ([]Offer, error) {
+	out := []Offer{}
+	for rows.Next() {
+		o, err := scanOffer(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, o)
+	}
+	return out, rows.Err()
+}
+
+// isUniqueViolation reports whether err is a UNIQUE failure naming column
+// (SQLite reports "UNIQUE constraint failed: table.col, ...").
+func isUniqueViolation(err error, column string) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	i := strings.Index(msg, "UNIQUE constraint failed:")
+	return i >= 0 && strings.Contains(msg[i:], column)
+}
+
+func boolInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+func truncateReason(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) <= maxHealthReasonLen {
+		return s
+	}
+	return strings.ToValidUTF8(s[:maxHealthReasonLen], "")
+}
+
+// formatFixedTime emits fixed-width UTC timestamps so SQLite string
+// comparisons and ORDER BY match chronological order.
+func formatFixedTime(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.UTC().Format("2006-01-02T15:04:05.000000000Z")
+}
+
+func parseTime(s string) time.Time {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return time.Time{}
+	}
+	t, err := time.Parse(time.RFC3339Nano, s)
+	if err != nil {
+		return time.Time{}
+	}
+	return t.UTC()
+}

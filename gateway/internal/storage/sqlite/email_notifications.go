@@ -59,7 +59,7 @@ func (s *Store) QuotaRefillCandidates(ctx context.Context, q storage.QuotaRefill
 		return nil, fmt.Errorf("quota refill query incomplete")
 	}
 	limit := q.Limit
-	if limit <= 0 {
+	if limit <= 0 || limit > 10000 {
 		limit = 10000
 	}
 	rows, err := s.db.QueryContext(ctx, `
@@ -94,7 +94,8 @@ func (s *Store) QuotaRefillCandidates(ctx context.Context, q storage.QuotaRefill
 			) gh
 			JOIN accounts a ON a.account_id = gh.account_id
 			LEFT JOIN email_notification_prefs p ON p.account_id = gh.account_id
-			WHERE a.status = 'active'
+			WHERE gh.account_id > ?
+			  AND a.status = 'active'
 			  AND a.quota_class = 'default'
 			  AND substr(gh.account_id, 1, 10) <> 'acct_inst_'
 			  AND substr(gh.account_id, 1, 8) <> 'prepaid_'
@@ -117,6 +118,7 @@ func (s *Store) QuotaRefillCandidates(ctx context.Context, q storage.QuotaRefill
 		LIMIT ?`,
 		q.YesterdayUTC,
 		storage.EmailTemplateQuotaRefill,
+		q.AfterAccountID,
 		q.YesterdayUTC,
 		q.PaidLookbackUTC,
 		storage.EmailTemplateQuotaRefill, q.DayUTC,

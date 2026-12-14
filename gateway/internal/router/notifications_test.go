@@ -33,41 +33,55 @@ func unsubscribeToken(t *testing.T, accountID string, issued time.Time) string {
 	return token
 }
 
-func TestNotificationsUnsubscribeGetAndOneClickPost(t *testing.T) {
+func TestNotificationsUnsubscribeGetConfirmsAndPostUnsubscribes(t *testing.T) {
 	ctx := context.Background()
 	h, store, _, _ := newTestHarnessConfig(t, fakeOAuth{}, withUnsubscribeSecret)
 	token := unsubscribeToken(t, "acct_unsub", fixedNow())
 
-	// GET from the footer link: unsubscribes and shows the page.
-	for i := 0; i < 2; i++ {
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/notifications/unsubscribe?token="+token, nil))
-		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "You&#39;re unsubscribed") && !strings.Contains(rec.Body.String(), "You're unsubscribed") {
-			t.Fatalf("GET %d status=%d body=%s", i, rec.Code, rec.Body.String())
-		}
-		if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/html") {
-			t.Fatalf("content-type = %q", ct)
-		}
-		if rec.Header().Get("Content-Security-Policy") == "" || !strings.Contains(rec.Header().Get("Cache-Control"), "no-store") {
-			t.Fatalf("missing security headers: %v", rec.Header())
-		}
-		if !strings.Contains(rec.Body.String(), "#143A45") || !strings.Contains(rec.Body.String(), "logo-mark-white.png") {
-			t.Fatal("confirmation page lost its brand card")
-		}
+	// GET (footer link, or a link scanner) shows the confirm page and
+	// changes nothing.
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/notifications/unsubscribe?token="+token, nil))
+	body := rec.Body.String()
+	if rec.Code != http.StatusOK || !strings.Contains(body, "Stop daily free-quota emails?") || !strings.Contains(body, `<form method="post" action="/v1/notifications/unsubscribe?token=`) {
+		t.Fatalf("GET status=%d body=%s", rec.Code, body)
 	}
-	prefs, err := store.GetEmailNotificationPrefs(ctx, "acct_unsub")
-	if err != nil || prefs.QuotaRefillEnabled {
-		t.Fatalf("after GET prefs=%+v err=%v", prefs, err)
+	if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/html") {
+		t.Fatalf("content-type = %q", ct)
+	}
+	csp := rec.Header().Get("Content-Security-Policy")
+	if !strings.Contains(csp, "form-action 'self'") || !strings.Contains(rec.Header().Get("Cache-Control"), "no-store") {
+		t.Fatalf("headers: %v", rec.Header())
+	}
+	if !strings.Contains(body, "#143A45") || !strings.Contains(body, "logo-mark-white.png") {
+		t.Fatal("page lost its brand card")
+	}
+	if prefs, _ := store.GetEmailNotificationPrefs(ctx, "acct_unsub"); !prefs.QuotaRefillEnabled {
+		t.Fatal("GET unsubscribed")
 	}
 
-	// RFC 8058 POST from the mail client.
+	// The page's button: a browser form POST gets the HTML result, twice.
+	for i := 0; i < 2; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/v1/notifications/unsubscribe?token="+token, strings.NewReader(""))
+		req.Header.Set("Accept", "text/html,application/xhtml+xml")
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "unsubscribed") || strings.Contains(rec.Body.String(), "<form") {
+			t.Fatalf("form POST %d status=%d body=%s", i, rec.Code, rec.Body.String())
+		}
+	}
+	if prefs, _ := store.GetEmailNotificationPrefs(ctx, "acct_unsub"); prefs.QuotaRefillEnabled {
+		t.Fatal("form POST did not unsubscribe")
+	}
+
+	// RFC 8058 POST from the mail client: plain text.
 	token2 := unsubscribeToken(t, "acct_post", fixedNow())
 	req := httptest.NewRequest(http.MethodPost, "/v1/notifications/unsubscribe?token="+token2, strings.NewReader("List-Unsubscribe=One-Click"))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	rec := httptest.NewRecorder()
+	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("POST status=%d body=%s", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusOK || !strings.HasPrefix(rec.Header().Get("Content-Type"), "text/plain") {
+		t.Fatalf("POST status=%d ct=%q", rec.Code, rec.Header().Get("Content-Type"))
 	}
 	if prefs, _ := store.GetEmailNotificationPrefs(ctx, "acct_post"); prefs.QuotaRefillEnabled {
 		t.Fatal("POST did not unsubscribe")

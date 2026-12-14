@@ -21,7 +21,9 @@ type QuotaRefillQuery struct {
 	PaidLookbackUTC         string
 	MinTokensUsedYesterday  int64
 	MaxConsecutiveUnengaged int
-	Limit                   int
+	// AfterAccountID pages the list: only accounts sorting after it.
+	AfterAccountID string
+	Limit          int
 }
 
 // QuotaRefillCandidate is one account that passed every stored eligibility

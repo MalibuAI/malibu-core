@@ -1291,7 +1291,7 @@ func (c Config) Validate() error {
 		if err := requireURL("auth.oauth.github.user_url", c.Auth.OAuth.GitHub.UserURL); err != nil {
 			return err
 		}
-		if err := requireURL("auth.oauth.github.emails_url", c.Auth.OAuth.GitHub.EmailsURL); err != nil {
+		if err := requireHTTPSURL("auth.oauth.github.emails_url", c.Auth.OAuth.GitHub.EmailsURL); err != nil {
 			return err
 		}
 	}

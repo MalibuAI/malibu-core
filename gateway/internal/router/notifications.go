@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"html"
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -142,11 +144,12 @@ const unsubscribeBodyLimit = 1 << 10
 // handleNotificationsUnsubscribe serves GET and POST
 // /v1/notifications/unsubscribe?token=...
 //
-// GET is the footer link: it unsubscribes (the email promises one click) and
-// shows a small confirmation page. POST is the RFC 8058 one-click request a
-// mail client sends from the List-Unsubscribe header. Both are idempotent. A
-// bad, tampered or expired token gets one generic 400 that says nothing
-// about the account.
+// POST unsubscribes: it is the RFC 8058 one-click request a mail client
+// sends from the List-Unsubscribe header, and the button on the GET page.
+// GET (the footer link) changes nothing: mail-security scanners and link
+// prefetchers open every link in a message, so it only shows a page whose
+// button POSTs. POST is idempotent. A bad, tampered or expired token gets one
+// generic 400 that says nothing about the account.
 func (s *Server) handleNotificationsUnsubscribe(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodPost {
 		w.Header().Set("Allow", "GET, POST")
@@ -158,32 +161,41 @@ func (s *Server) handleNotificationsUnsubscribe(w http.ResponseWriter, r *http.R
 	}
 	setNoStoreHeaders(w.Header())
 	w.Header().Set("Referrer-Policy", "no-referrer")
+	token := r.URL.Query().Get("token")
 	signer, err := notifications.NewTokenSigner(s.cfg.Notifications.UnsubscribeHMACSecret)
 	if err != nil {
-		s.writeUnsubscribeResult(w, r, http.StatusBadRequest)
+		s.writeUnsubscribeResult(w, r, http.StatusBadRequest, "")
 		return
 	}
-	accountID, err := signer.Verify(r.URL.Query().Get("token"), s.now())
+	accountID, err := signer.Verify(token, s.now())
 	if err != nil {
-		s.writeUnsubscribeResult(w, r, http.StatusBadRequest)
+		s.writeUnsubscribeResult(w, r, http.StatusBadRequest, "")
+		return
+	}
+	if r.Method == http.MethodGet {
+		s.writeUnsubscribeResult(w, r, http.StatusOK, token)
 		return
 	}
 	store, ok := s.store.(notificationPrefsStore)
 	if !ok {
-		s.writeUnsubscribeResult(w, r, http.StatusServiceUnavailable)
+		s.writeUnsubscribeResult(w, r, http.StatusServiceUnavailable, "")
 		return
 	}
 	if err := store.SetQuotaRefillEnabled(r.Context(), accountID, false, s.now()); err != nil {
 		slog.Warn("email unsubscribe failed", "error", err)
-		s.writeUnsubscribeResult(w, r, http.StatusServiceUnavailable)
+		s.writeUnsubscribeResult(w, r, http.StatusServiceUnavailable, "")
 		return
 	}
-	s.writeUnsubscribeResult(w, r, http.StatusOK)
+	s.writeUnsubscribeResult(w, r, http.StatusOK, "")
 }
 
-func (s *Server) writeUnsubscribeResult(w http.ResponseWriter, r *http.Request, status int) {
+// writeUnsubscribeResult answers a mail client's one-click POST in plain
+// text and a browser (GET, or the page's form POST, which accepts HTML) with
+// the branded page. confirmToken, set only for a valid GET, renders the
+// confirm button instead of a result.
+func (s *Server) writeUnsubscribeResult(w http.ResponseWriter, r *http.Request, status int, confirmToken string) {
 	h := w.Header()
-	if r.Method == http.MethodPost {
+	if r.Method == http.MethodPost && !strings.Contains(r.Header.Get("Accept"), "text/html") {
 		h.Set("Content-Type", "text/plain; charset=utf-8")
 		w.WriteHeader(status)
 		switch status {
@@ -197,23 +209,28 @@ func (s *Server) writeUnsubscribeResult(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	h.Set("Content-Type", "text/html; charset=utf-8")
-	h.Set("Content-Security-Policy", "default-src 'none'; img-src https://malibu.tech; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+	h.Set("Content-Security-Policy", "default-src 'none'; img-src https://malibu.tech; style-src 'unsafe-inline'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("X-Frame-Options", "DENY")
 	w.WriteHeader(status)
-	title, body := "You're unsubscribed", "You will no longer get daily free-quota emails from Malibu. Your account and API keys are unchanged."
-	switch status {
-	case http.StatusOK:
-	case http.StatusBadRequest:
-		title, body = "This link is invalid or expired", "Unsubscribe links work for 90 days. Use the link in a recent email, or turn emails off in Malibu Console settings."
+	title, body, form := "You're unsubscribed", "You will no longer get daily free-quota emails from Malibu. Your account and API keys are unchanged.", ""
+	switch {
+	case status == http.StatusOK && confirmToken != "":
+		title, body = "Stop daily free-quota emails?", "You will no longer get the email that tells you your daily free tokens are back. Your account and API keys are unchanged."
+		form = `<form method="post" action="` + html.EscapeString(notifications.UnsubscribePath+"?token="+url.QueryEscape(confirmToken)) + `" style="margin:24px 0 0 0;">` +
+			`<button type="submit" style="background-color:#F76B57;color:#FAFBFF;border:0;border-radius:10px;padding:13px 22px;font-size:14px;font-weight:700;font-family:inherit;cursor:pointer;">Unsubscribe</button></form>`
+	case status == http.StatusOK:
+	case status == http.StatusBadRequest:
+		title, body = "This link is invalid or expired", "Unsubscribe links work for 90 days. Use the link in a recent email."
 	default:
 		title, body = "Something went wrong", "We could not update your email settings. Please try the link again in a few minutes."
 	}
-	_, _ = io.WriteString(w, strings.NewReplacer("{{Title}}", title, "{{Body}}", body).Replace(unsubscribePageHTML))
+	_, _ = io.WriteString(w, strings.NewReplacer("{{Title}}", title, "{{Body}}", body, "{{Form}}", form).Replace(unsubscribePageHTML))
 }
 
-// unsubscribePageHTML is the confirmation page: an Ocean Night card on the
-// email canvas color. {{Title}} and {{Body}} are fixed server strings.
+// unsubscribePageHTML is the unsubscribe page: an Ocean Night card on the
+// email canvas color. {{Title}} and {{Body}} are fixed server strings;
+// {{Form}} is empty or the confirm button with the escaped token.
 const unsubscribePageHTML = `<!doctype html>
 <html lang="en">
 <head>
@@ -231,6 +248,7 @@ const unsubscribePageHTML = `<!doctype html>
 </div>
 <h1 style="margin:0 0 10px 0;font-size:24px;line-height:1.25;font-weight:700;color:#FAFBFF;letter-spacing:-0.02em;">{{Title}}</h1>
 <p style="margin:0;font-size:15px;line-height:1.55;color:#B8D0D8;">{{Body}}</p>
+{{Form}}
 </div>
 </div>
 </body>

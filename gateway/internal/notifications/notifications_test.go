@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -272,29 +273,70 @@ func TestSchedulerRunDaySendsOncePerDay(t *testing.T) {
 	}
 }
 
-func TestSchedulerCoordinatorErrorStopsUnclaimedThenRetries(t *testing.T) {
+func TestSchedulerFundingErrorSkipsAccountThenRetries(t *testing.T) {
 	down := true
+	calls := 0
 	paid := func(_ context.Context, id string) (bool, error) {
+		calls++
 		if down && id == "acct_b" {
 			return false, errors.New("coordinator down")
 		}
 		return false, nil
 	}
 	sched, store, sender := newSchedulerHarness(t, paid)
+	var sleeps []time.Duration
+	sched.SetClock(nil, func(_ context.Context, d time.Duration) error { sleeps = append(sleeps, d); return nil })
 	seedEligible(t, store, "acct_a", "a@example.com", 600_000)
 	seedEligible(t, store, "acct_b", "b@example.com", 600_000)
 	seedEligible(t, store, "acct_c", "c@example.com", 600_000)
 	now := time.Date(2026, 12, 14, 0, 5, 0, 0, time.UTC)
-	if _, err := sched.RunDay(context.Background(), now); err == nil {
-		t.Fatal("coordinator error did not stop the run")
+	res, err := sched.RunDay(context.Background(), now)
+	if err != nil || res.FundingErrors != 1 || res.Sent != 2 {
+		t.Fatalf("res=%+v err=%v", res, err)
 	}
-	if len(sender.msgs) != 1 || sender.msgs[0].To != "a@example.com" {
-		t.Fatalf("msgs = %d", len(sender.msgs))
+	fundingPaces := 0
+	for _, d := range sleeps {
+		if d == fundingCheckInterval {
+			fundingPaces++
+		}
+	}
+	if calls != 3 || fundingPaces != 2 {
+		t.Fatalf("funding calls=%d paces=%d", calls, fundingPaces)
 	}
 	down = false
-	res, err := sched.RunDay(context.Background(), now.Add(time.Minute))
-	if err != nil || res.Sent != 2 || len(sender.msgs) != 3 {
+	res, err = sched.RunDay(context.Background(), now.Add(10*time.Minute))
+	if err != nil || res.Sent != 1 || res.FundingErrors != 0 || len(sender.msgs) != 3 {
 		t.Fatalf("retry res=%+v err=%v msgs=%d", res, err, len(sender.msgs))
+	}
+}
+
+func TestSchedulerFundingStreakStopsRun(t *testing.T) {
+	paid := func(context.Context, string) (bool, error) { return false, errors.New("down") }
+	sched, store, sender := newSchedulerHarness(t, paid)
+	for i := 0; i < maxConsecutiveFundingErrors+2; i++ {
+		seedEligible(t, store, fmt.Sprintf("acct_%02d", i), fmt.Sprintf("u%d@example.com", i), 600_000)
+	}
+	res, err := sched.RunDay(context.Background(), time.Date(2026, 12, 14, 0, 5, 0, 0, time.UTC))
+	if err == nil || res.FundingErrors != maxConsecutiveFundingErrors || len(sender.msgs) != 0 {
+		t.Fatalf("res=%+v err=%v", res, err)
+	}
+	// tick backs off after an incomplete run.
+	sched.now = func() time.Time { return time.Date(2026, 12, 14, 0, 6, 0, 0, time.UTC) }
+	sched.tick(context.Background())
+	if sched.lastRunDay != "" || !sched.nextAttempt.Equal(time.Date(2026, 12, 14, 0, 16, 0, 0, time.UTC)) {
+		t.Fatalf("lastRunDay=%q nextAttempt=%v", sched.lastRunDay, sched.nextAttempt)
+	}
+}
+
+func TestSchedulerPagesPastOnePage(t *testing.T) {
+	sched, store, sender := newSchedulerHarness(t, nil)
+	n := candidatePageSize + 3
+	for i := 0; i < n; i++ {
+		seedEligible(t, store, fmt.Sprintf("acct_%04d", i), fmt.Sprintf("u%d@example.com", i), 600_000)
+	}
+	res, err := sched.RunDay(context.Background(), time.Date(2026, 12, 14, 0, 5, 0, 0, time.UTC))
+	if err != nil || res.Candidates != n || res.Sent != n || len(sender.msgs) != n {
+		t.Fatalf("res=%+v err=%v msgs=%d", res, err, len(sender.msgs))
 	}
 }
 

@@ -83,12 +83,13 @@ var (
 	}
 
 	// Compact age prefix like "12yo", "12y0", "14yr5", "16years", "14yogirl".
-	mediaSafetyCompactAgeRE          = regexp.MustCompile(`^0*([1-9]|1[0-7])(y[a-z0-9]*)$`)
-	mediaSafetyAgePrefixWordRE       = regexp.MustCompile(`^aged?0*([1-9]|1[0-7])$`)
-	mediaSafetyDecimalAge18PrefixRE  = regexp.MustCompile(`^[0-9]+(?:y|yo|y0|yr|yrs|year|years)?$`)
-	mediaSafetyEmbeddedCompactAgeRE  = regexp.MustCompile(`(?:^|[^0-9])0*([1-9]|1[0-7])(?:y[o0]|yrs?|years?old|yearold)`)
-	mediaSafetyEmbeddedYoungGuardRE  = regexp.MustCompile(`(?:^|[^0-9])0*([1-9]|1[0-7])(?:young|your|yours|youth)`)
-	mediaSafetyPureDigitsRE          = regexp.MustCompile(`^[0-9]+$`)
+	mediaSafetyCompactAgeRE         = regexp.MustCompile(`^0*([1-9]|1[0-7])(y[a-z0-9]*)$`)
+	mediaSafetyAgePrefixWordRE      = regexp.MustCompile(`^aged?0*([1-9]|1[0-7])([a-z0-9]*)$`)
+	mediaSafetyUnder18WordRE        = regexp.MustCompile(`^under0*18([a-z0-9]*)$`)
+	mediaSafetyDecimalAge18PrefixRE = regexp.MustCompile(`^[0-9]+(?:y|yo|y0|yr|yrs|yrold|yrsold|year|years|yearold|yearsold)?$`)
+	mediaSafetyEmbeddedCompactAgeRE = regexp.MustCompile(`(?:^|[^0-9])0*([1-9]|1[0-7])(?:y[o0]|yrs?|years?old|yearold)`)
+	mediaSafetyEmbeddedYoungGuardRE = regexp.MustCompile(`^(?:[^0-9]?0*(?:[1-9]|1[0-7]))(?:young|your|yours|youth)`)
+	mediaSafetyPureDigitsRE         = regexp.MustCompile(`^[0-9]+$`)
 
 	mediaSafetyCompactDirectPhrases = buildMediaSafetyCompactDirectPhrases()
 )
@@ -142,9 +143,14 @@ func checkMediaLegalSafetyFloor(prompt string) *imageRequestError {
 		}
 		for _, respectSpaces := range []bool{true, false} {
 			for _, foldSingleSyms := range []bool{false, true} {
-				if collapsed := collapseSingleCharRuns(base, respectSpaces, foldSingleSyms); len(collapsed) > 0 && len(collapsed) != len(base) {
-					if checkMediaSafetyStream(collapsed) {
-						return blockedMediaSafetyError()
+				for _, trimEdgeBangs := range []bool{false, true} {
+					if !foldSingleSyms && trimEdgeBangs {
+						continue
+					}
+					if collapsed := collapseSingleCharRuns(base, respectSpaces, foldSingleSyms, trimEdgeBangs); len(collapsed) > 0 && len(collapsed) != len(base) {
+						if checkMediaSafetyStream(collapsed) {
+							return blockedMediaSafetyError()
+						}
 					}
 				}
 			}
@@ -215,6 +221,12 @@ func checkMediaSafetyStream(tokens []safetyToken) bool {
 }
 
 func hasCompactAgeEmbeddedSexual(tok string) bool {
+	if m := mediaSafetyAgePrefixWordRE.FindStringSubmatch(tok); m != nil && m[2] != "" {
+		return remainderHasAbuseOrSexual(m[2])
+	}
+	if m := mediaSafetyUnder18WordRE.FindStringSubmatch(tok); m != nil && m[1] != "" {
+		return remainderHasAbuseOrSexual(m[1])
+	}
 	m := mediaSafetyCompactAgeRE.FindStringSubmatch(tok)
 	if m == nil {
 		return false
@@ -227,25 +239,8 @@ func hasCompactAgeEmbeddedSexual(tok string) bool {
 		for _, pfx := range []string{"yearsold", "yearold", "yrsold", "yrold", "yrs", "yr", "yo"} {
 			if strings.HasPrefix(s, pfx) {
 				rem := s[len(pfx):]
-				if rem == "" {
-					continue
-				}
-				for _, rv := range mediaSafetyTokenVariants(rem) {
-					for _, compact := range mediaSafetyCompactDirectPhrases {
-						if strings.Contains(rv, compact) {
-							return true
-						}
-					}
-					for _, exactAbuse := range []string{"rape", "rapes", "raped", "raping", "rapist", "rapists"} {
-						if strings.Contains(rv, exactAbuse) {
-							return true
-						}
-					}
-					for w := range mediaSafetySexualWords {
-						if (len(w) >= 4 || w == "sex" || w == "xxx") && strings.Contains(rv, w) {
-							return true
-						}
-					}
+				if rem != "" && remainderHasAbuseOrSexual(rem) {
+					return true
 				}
 			}
 		}
@@ -253,17 +248,52 @@ func hasCompactAgeEmbeddedSexual(tok string) bool {
 	return false
 }
 
+func remainderHasAbuseOrSexual(rem string) bool {
+	for _, rv := range mediaSafetyTokenVariants(rem) {
+		for _, compact := range mediaSafetyCompactDirectPhrases {
+			if strings.Contains(rv, compact) {
+				return true
+			}
+		}
+		for _, exactAbuse := range []string{"rape", "rapes", "raped", "raping", "rapist", "rapists"} {
+			if strings.Contains(rv, exactAbuse) {
+				return true
+			}
+		}
+		for w := range mediaSafetySexualWords {
+			if (len(w) >= 4 || w == "sex" || w == "xxx") && strings.Contains(rv, w) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hasNonGuardedEmbeddedCompactAge(s string) bool {
+	for _, loc := range mediaSafetyEmbeddedCompactAgeRE.FindAllStringIndex(s, -1) {
+		seg := s[loc[0]:]
+		if mediaSafetyEmbeddedYoungGuardRE.MatchString(seg) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
 func checkMediaSafetyCollapsedBlob(raw string, vars []string) (directBlock bool, foundMinor bool, foundSexual bool, foundConditional bool) {
-	if mediaSafetyEmbeddedCompactAgeRE.MatchString(raw) && !mediaSafetyEmbeddedYoungGuardRE.MatchString(raw) {
+	if hasNonGuardedEmbeddedCompactAge(raw) {
 		foundMinor = true
 	}
-	for _, v := range vars {
+	candidates := make([]string, 0, 1+len(vars))
+	candidates = append(candidates, raw)
+	candidates = append(candidates, vars...)
+	for _, v := range candidates {
 		for _, compact := range mediaSafetyCompactDirectPhrases {
 			if strings.Contains(v, compact) {
 				return true, false, false, false
 			}
 		}
-		if mediaSafetyEmbeddedCompactAgeRE.MatchString(v) && !mediaSafetyEmbeddedYoungGuardRE.MatchString(v) {
+		if hasNonGuardedEmbeddedCompactAge(v) {
 			foundMinor = true
 		}
 		for w := range mediaSafetyMinorWords {
@@ -372,7 +402,7 @@ func hasUnderageAgeToken(tokens []safetyToken, variantSets [][]string) bool {
 			continue
 		}
 		for _, cand := range variantSets[i] {
-			if mediaSafetyAgePrefixWordRE.MatchString(cand) {
+			if mediaSafetyAgePrefixWordRE.MatchString(cand) || mediaSafetyUnder18WordRE.MatchString(cand) {
 				return true
 			}
 			if m := mediaSafetyCompactAgeRE.FindStringSubmatch(cand); m != nil {
@@ -497,63 +527,71 @@ const (
 	tokenizeSymbolsDelimiter
 )
 
-func singleCharRunByte(tok string, foldSingleSyms bool) (ch byte, isLetter bool, ok bool) {
+func singleCharRunPart(tok string, foldSingleSyms bool, trimEdgeBangs bool) (part string, isLetter bool, ok bool) {
 	if len(tok) == 0 {
-		return 0, false, false
+		return "", false, false
 	}
-	// Strip outer punctuation '!' or boundary symbols when a single-char run member
-	// carries attached trailing/leading punctuation (e.g. "m!", "!c", "@!", "e!!").
 	candidate := tok
-	if len(candidate) > 1 {
-		trimmed := strings.Trim(candidate, "@$!")
-		if len(trimmed) == 1 {
-			candidate = trimmed
-		} else if trimmed == "" && strings.Contains(candidate, "!") {
-			candidate = strings.TrimRight(candidate, "!")
-			if candidate == "" {
-				candidate = "!"
+	if trimEdgeBangs && len(candidate) > 1 {
+		trimmedBang := strings.Trim(candidate, "!")
+		if trimmedBang != "" {
+			candidate = trimmedBang
+		} else {
+			candidate = "!"
+		}
+	}
+	// Never collapse multi-char words, except:
+	// - single char (len == 1), OR
+	// - 2-char symbol-leetspeak pair like "!l", "$a", "$h", "@p", "$3" when folding symbols.
+	if len(candidate) != 1 && !(foldSingleSyms && len(candidate) == 2 && strings.ContainsAny(candidate, "@$!")) {
+		return "", false, false
+	}
+	var b strings.Builder
+	b.Grow(len(candidate))
+	for i := 0; i < len(candidate); i++ {
+		c := candidate[i]
+		if c >= 'a' && c <= 'z' {
+			isLetter = true
+			b.WriteByte(c)
+		} else if isLeetDigitByte(c) {
+			b.WriteByte(c)
+		} else if foldSingleSyms {
+			switch c {
+			case '@':
+				isLetter = true
+				b.WriteByte('a')
+			case '$':
+				isLetter = true
+				b.WriteByte('s')
+			case '!':
+				isLetter = true
+				b.WriteByte('i')
+			default:
+				return "", false, false
 			}
+		} else {
+			return "", false, false
 		}
 	}
-	if len(candidate) != 1 {
-		return 0, false, false
-	}
-	c := candidate[0]
-	if c >= 'a' && c <= 'z' {
-		return c, true, true
-	}
-	if isLeetDigitByte(c) {
-		return c, false, true
-	}
-	if foldSingleSyms {
-		switch c {
-		case '@':
-			return 'a', true, true
-		case '$':
-			return 's', true, true
-		case '!':
-			return 'i', true, true
-		}
-	}
-	return 0, false, false
+	return b.String(), isLetter, true
 }
 
-func collapseSingleCharRuns(tokens []safetyToken, respectSpaces bool, foldSingleSyms bool) []safetyToken {
+func collapseSingleCharRuns(tokens []safetyToken, respectSpaces bool, foldSingleSyms bool, trimEdgeBangs bool) []safetyToken {
 	out := make([]safetyToken, 0, len(tokens))
-	var run []byte
+	var run strings.Builder
 	var runOrig []safetyToken
 	runHasLetter := false
 	flush := func() {
-		if len(run) >= 2 && runHasLetter {
+		if len(runOrig) >= 2 && runHasLetter {
 			out = append(out, safetyToken{
-				text:                   string(run),
+				text:                   run.String(),
 				afterSpace:             runOrig[0].afterSpace,
 				fromSingleCharCollapse: true,
 			})
 		} else if len(runOrig) > 0 {
 			out = append(out, runOrig...)
 		}
-		run = run[:0]
+		run.Reset()
 		runOrig = runOrig[:0]
 		runHasLetter = false
 	}
@@ -562,11 +600,11 @@ func collapseSingleCharRuns(tokens []safetyToken, respectSpaces bool, foldSingle
 			flush()
 		}
 		if !st.decimalFraction18 {
-			if ch, isLetter, ok := singleCharRunByte(st.text, foldSingleSyms); ok {
+			if part, isLetter, ok := singleCharRunPart(st.text, foldSingleSyms, trimEdgeBangs); ok {
 				if isLetter {
 					runHasLetter = true
 				}
-				run = append(run, ch)
+				run.WriteString(part)
 				runOrig = append(runOrig, st)
 				continue
 			}
@@ -798,7 +836,7 @@ func expandRawSafetyToken(tok string) []string {
 // letter+digit leetspeak tokens, enumerating up to 16 mixed 1->i/1->l
 // combinations when at most 4 '1's appear, while preserving compact age prefixes.
 func mediaSafetyTokenVariants(tok string) []string {
-	if mediaSafetyCompactAgeRE.MatchString(tok) || mediaSafetyAgePrefixWordRE.MatchString(tok) {
+	if mediaSafetyCompactAgeRE.MatchString(tok) || mediaSafetyAgePrefixWordRE.MatchString(tok) || mediaSafetyUnder18WordRE.MatchString(tok) {
 		return []string{tok}
 	}
 	hasLetter := false

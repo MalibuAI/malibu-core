@@ -244,7 +244,8 @@
         "ehbp/protocol.go",
         "ehbp/middleware.go",
         "ehbp/tdx_binding.go",
-        "gateway/internal/router/trust_tier.go"
+        "gateway/internal/router/trust_tier.go",
+        "gateway/internal/router/unlimited_plan.go"
       ],
       "formal_spec": "golden/specs/inference-loop.spec.json",
       "broken_config": "golden/specs/inference-loop.broken.json",

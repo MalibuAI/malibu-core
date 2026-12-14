@@ -108,7 +108,7 @@ func (m *routerBackendManager) sellerMarketplace() *sellerRouting {
 	return m.seller.Load()
 }
 
-// sellerRouteEligible fails closed: pool privacy, no TEE/wholesale/video/native
+// sellerRouteEligible fails closed: pool privacy, no TEE/wholesale/Unlimited/video/native
 // features, crypto-prepaid funding only (sellers are paid from crypto USDC).
 func sellerRouteEligible(r *http.Request, modelCfg config.RouterBackendModelConfig, admit routedBillingAdmitResponse, sortMode string, wholesale, hasVideo, nativeHints bool) bool {
 	if mode, ok := requestedPrivacyMode(r); !ok || mode != privacyModePool {
@@ -117,7 +117,7 @@ func sellerRouteEligible(r *http.Request, modelCfg config.RouterBackendModelConf
 	if len(r.Header.Values(privacyClassHeader)) > 0 || sortMode == sortModePrivacy || trustTierFromContext(r.Context()) != trustTierStandard {
 		return false
 	}
-	if isTEERoutedModel(modelCfg) || wholesale || admit.WholesaleApplied || hasVideo || nativeHints || admit.VideoPricingMode != "" {
+	if isTEERoutedModel(modelCfg) || wholesale || admit.WholesaleApplied || admit.UnlimitedApplied || hasVideo || nativeHints || admit.VideoPricingMode != "" {
 		return false
 	}
 	return admit.Funding == "prepaid" && admit.PromoBoundCredits == 0 && !admit.StripeFunded

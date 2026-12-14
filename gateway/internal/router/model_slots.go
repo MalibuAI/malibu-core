@@ -124,7 +124,7 @@ func (s *Server) acquireModelSlotFor(ctx context.Context, model, accountID strin
 	}
 	// slots.places sheds unfunded shared-pool queuing; funded traffic stays bounded by
 	// per-account slots.enter, coordinator pool slot/prefill capacity, and routed upstream limits.
-	if !walletSession && s.isFundedForSharedModelSlot(ctx, accountID) {
+	if !walletSession && (s.isFundedForSharedModelSlot(ctx, accountID) || s.unlimitedEntitledFor(accountID, model)) {
 		return leaveOnly, nil
 	}
 	if prepaidOnly && !walletSession && accountID != "" && !strings.HasPrefix(accountID, "demo:") {
@@ -132,7 +132,7 @@ func (s *Server) acquireModelSlotFor(ctx context.Context, model, accountID strin
 		if hint := prepaidProbeHintFromContext(ctx); hint != nil {
 			*hint = prepaidProbeHint{probed: true, funded: hasBalance, confirmedZero: confirmedZero, semSaturated: semSaturated}
 		}
-		if s.isFundedForSharedModelSlot(ctx, accountID) {
+		if s.isFundedForSharedModelSlot(ctx, accountID) || s.unlimitedEntitledFor(accountID, model) {
 			return leaveOnly, nil
 		}
 		// Only bypass shared slot queuing when the balance is confirmed zero and no

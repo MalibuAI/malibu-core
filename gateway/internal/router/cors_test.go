@@ -75,7 +75,7 @@ func TestCORSPreflight(t *testing.T) {
 		t.Fatalf("max-age=%q", got)
 	}
 	allowHeaders := resp.Header().Get("Access-Control-Allow-Headers")
-	for _, want := range []string{"Anthropic-Beta", "Anthropic-Version", "Idempotency-Key", "X-Api-Key", "X-Demo-Token", "X-MacProvider-Session-Signature", "X-MacProvider-Session-Timestamp"} {
+	for _, want := range []string{"Anthropic-Beta", "Anthropic-Version", "Idempotency-Key", "X-Api-Key", "X-Demo-Token", "X-MacProvider-Session-Signature", "X-MacProvider-Session-Timestamp", "X-Wait-For-Slot"} {
 		if !strings.Contains(allowHeaders, want) {
 			t.Fatalf("allow-headers=%q missing %s", allowHeaders, want)
 		}

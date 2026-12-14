@@ -36,6 +36,9 @@ import (
 const (
 	videoCreateMaxBody     = 64 << 10
 	videoCreateReadTimeout = 10 * time.Second
+	// videoCreateDrainTimeout bounds reading what is left of a parsed
+	// create body after the handler is done with it.
+	videoCreateDrainTimeout = 5 * time.Second
 	// videoUpstreamCreateTimeout bounds the upstream create call.
 	videoUpstreamCreateTimeout = 30 * time.Second
 	// videoCreateGrace is how long a row may lack an upstream id before
@@ -433,6 +436,9 @@ type videoRequest struct {
 	prompt  string
 	seconds int
 	size    string
+	// ref is the held start frame, or nil. createVideo owns it: it is
+	// released on every path except a successful upstream create.
+	ref *inputRefHandle
 }
 
 func (s *Server) createVideo(w http.ResponseWriter, r *http.Request, vs videoJobStore, validation storage.KeyValidation) {
@@ -447,7 +453,7 @@ func (s *Server) createVideo(w http.ResponseWriter, r *http.Request, vs videoJob
 		writeError(w, ref.status, ref.typ, ref.code, ref.msg)
 		return
 	}
-	if r.ContentLength > videoCreateMaxBody {
+	if r.ContentLength > s.videoCreateMaxDeclared(r) {
 		writeError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large", "Request body too large")
 		return
 	}
@@ -459,13 +465,54 @@ func (s *Server) createVideo(w http.ResponseWriter, r *http.Request, vs videoJob
 		return
 	}
 	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(videoCreateReadTimeout))
-	req, reqErr := s.parseVideoCreate(w, r)
+	// A refused create may leave body bytes unread: do not reuse the
+	// connection. Removed again once the body is fully parsed.
+	w.Header().Set("Connection", "close")
+	// beforeFrame runs once a frame part's model is known and before any
+	// memory is reserved for it: the cheap per-key and per-account gates,
+	// so a request that would be refused anyway never holds frame memory.
+	beforeFrame := func(m config.RouterBackendVideoModelConfig) *imageRequestError {
+		if ok, _, _ := s.enforceKeyAllowedModelFor(w, r, &validation, m.ID); !ok {
+			return &imageRequestError{written: true}
+		}
+		if s.mediaRefusalBudgetSpent(validation.AccountID) {
+			return &imageRequestError{status: http.StatusTooManyRequests, typ: "rate_limit_error", code: "rate_limited", msg: "Too many refused or cancelled video requests; retry in a minute"}
+		}
+		acct, all, err := vs.CountOpenVideoJobs(r.Context(), validation.AccountID)
+		if err != nil {
+			return &imageRequestError{status: http.StatusServiceUnavailable, typ: "server_error", code: "video_store_unavailable", msg: "Video jobs are temporarily unavailable; retry shortly"}
+		}
+		if acct >= s.routerBackend.cfg.VideoActivePerAccount() || all >= s.routerBackend.cfg.VideoActiveJobs() {
+			return &imageRequestError{status: http.StatusTooManyRequests, typ: "rate_limit_error", code: "routed_backend_busy", msg: "Too many video jobs in progress; retry when one finishes"}
+		}
+		created, cancelled, err := vs.CountRecentVideoJobs(r.Context(), validation.AccountID, s.now().UTC().Add(-time.Hour))
+		if err != nil {
+			return &imageRequestError{status: http.StatusServiceUnavailable, typ: "server_error", code: "video_store_unavailable", msg: "Video jobs are temporarily unavailable; retry shortly"}
+		}
+		if created >= s.routerBackend.cfg.VideoCreatesPerHour() || cancelled >= videoCancelsPerHour {
+			return &imageRequestError{status: http.StatusTooManyRequests, typ: "rate_limit_error", code: "rate_limited", msg: "Too many video jobs created or cancelled in the last hour; retry later"}
+		}
+		return nil
+	}
+	req, reqErr := s.parseVideoCreate(w, r, validation.AccountID, beforeFrame)
 	if reqErr != nil {
-		w.Header().Set("Connection", "close")
-		reqErr.write(w)
+		if !reqErr.written {
+			reqErr.write(w)
+		}
 		return
 	}
-	_ = http.NewResponseController(w).SetReadDeadline(time.Time{})
+	// The body is parsed; a short deadline (not none) bounds net/http's
+	// drain of any bytes a client declared but never sent.
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(videoCreateDrainTimeout))
+	w.Header().Del("Connection")
+	// A held start frame is dropped on every path but a successful
+	// upstream create, which hands it to the job.
+	keepRef := false
+	defer func() {
+		if !keepRef {
+			s.inputRefs.release(req.ref)
+		}
+	}()
 
 	// SPEC-005 §2.1e.3: media request ids are minted here, never taken
 	// from the caller.
@@ -571,6 +618,11 @@ func (s *Server) createVideo(w http.ResponseWriter, r *http.Request, vs videoJob
 
 	// The fully synced row is the job's durable record from here on.
 	s.sealMediaAdmit(validation.AccountID, requestID)
+	// Bound to the job before the upstream create, so a cancel that lands
+	// while the create runs drops the frame with the job.
+	if req.ref != nil {
+		s.inputRefs.bind(req.ref, job.JobID)
+	}
 
 	upCtx, cancelUp := context.WithTimeout(ctx, videoUpstreamCreateTimeout)
 	stopAbort := context.AfterFunc(s.imageDrain.aborted(), cancelUp)
@@ -594,6 +646,9 @@ func (s *Server) createVideo(w http.ResponseWriter, r *http.Request, vs videoJob
 	next.LeaseOwner, next.LeaseUntil = "", time.Time{}
 	ok, err := vs.UpdateVideoJob(ctx, next)
 	if err == nil && ok {
+		// The job owns its frame now; it is dropped when the job's close
+		// is decided, after its TTL, or after its fetch cap.
+		keepRef = true
 		next.Version++
 		writeVideoObject(w, http.StatusOK, next)
 		return
@@ -640,11 +695,40 @@ type videoCreateBody struct {
 	User    *string         `json:"user"`
 }
 
-func (s *Server) parseVideoCreate(w http.ResponseWriter, r *http.Request) (videoRequest, *imageRequestError) {
-	r.Body = http.MaxBytesReader(w, r.Body, videoCreateMaxBody)
+// videoCreateMaxDeclared is the largest Content-Length a create may
+// declare: a frame plus its form fields when some model takes start frames
+// and the body is multipart, else the plain create limit. The body itself
+// starts at the plain limit either way (createBodyLimit).
+func (s *Server) videoCreateMaxDeclared(r *http.Request) int64 {
+	ct, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if ct == "multipart/form-data" && s.anyVideoInputReferenceEnabled() {
+		return config.MaxVideoInputReferenceBytes + inputRefMultipartOverhead
+	}
+	return videoCreateMaxBody
+}
+
+func createTooLarge() *imageRequestError {
+	return &imageRequestError{status: http.StatusRequestEntityTooLarge, typ: "invalid_request_error", code: "request_too_large", msg: "Request body too large"}
+}
+
+func (s *Server) parseVideoCreate(w http.ResponseWriter, r *http.Request, accountID string, beforeFrame func(config.RouterBackendVideoModelConfig) *imageRequestError) (out videoRequest, reqErr *imageRequestError) {
+	// One byte over the plain limit, so a body of exactly the limit still
+	// reads to its end (createBodyLimit fails the read at its limit).
+	body := &createBodyLimit{r: r.Body, limit: videoCreateMaxBody + 1}
+	r.Body = body
 	ct, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	var model, prompt, seconds string
 	var size *string
+	var ref *inputRefHandle
+	defer func() {
+		if reqErr != nil && ref != nil {
+			s.inputRefs.release(ref)
+			// A request that reserved frame memory and then failed counts
+			// toward the account's refusal budget, so slots cannot be
+			// held by failing uploads for free.
+			s.countMediaRefusal(accountID)
+		}
+	}()
 	switch ct {
 	case "application/json":
 		var b videoCreateBody
@@ -652,6 +736,9 @@ func (s *Server) parseVideoCreate(w http.ResponseWriter, r *http.Request) (video
 		dec.DisallowUnknownFields()
 		bad := badImageRequest("request body must be one JSON object with model, prompt, and optional seconds and size")
 		if err := dec.Decode(&b); err != nil {
+			if errors.Is(err, errCreateBodyTooLarge) {
+				return videoRequest{}, createTooLarge()
+			}
 			return videoRequest{}, bad
 		}
 		if _, err := dec.Token(); !errors.Is(err, io.EOF) {
@@ -673,32 +760,109 @@ func (s *Server) parseVideoCreate(w http.ResponseWriter, r *http.Request) (video
 			}
 		}
 	case "multipart/form-data":
-		if err := r.ParseMultipartForm(videoCreateMaxBody); err != nil {
-			return videoRequest{}, badImageRequest("request body must be multipart form fields model, prompt, and optional seconds and size")
+		// Parts are read straight into memory, never through
+		// ParseMultipartForm, which spills large parts to disk.
+		mr, err := r.MultipartReader()
+		if err != nil {
+			return videoRequest{}, badImageRequest("request body must be multipart form fields model, prompt, and optional seconds, size and input_reference")
 		}
-		if r.MultipartForm != nil && len(r.MultipartForm.File) > 0 {
-			if _, ok := r.MultipartForm.File["input_reference"]; ok {
-				return videoRequest{}, badImageRequest("input_reference is not supported")
+		seen := map[string]bool{}
+		textBytes := 0
+		for {
+			part, err := mr.NextPart()
+			if errors.Is(err, io.EOF) {
+				break
 			}
-			return videoRequest{}, badImageRequest("file fields are not accepted")
-		}
-		for k, v := range r.MultipartForm.Value {
-			if len(v) != 1 {
-				return videoRequest{}, badImageRequest(k + " must be sent once")
+			if err != nil {
+				if errors.Is(err, errCreateBodyTooLarge) {
+					return videoRequest{}, createTooLarge()
+				}
+				return videoRequest{}, badImageRequest("request body must be multipart form fields model, prompt, and optional seconds, size and input_reference")
 			}
-			switch k {
+			name := part.FormName()
+			if name == "" {
+				_ = part.Close()
+				return videoRequest{}, badImageRequest("multipart parts must be named form fields")
+			}
+			if seen[name] {
+				_ = part.Close()
+				return videoRequest{}, badImageRequest(name + " must be sent once")
+			}
+			seen[name] = true
+			if part.FileName() != "" || name == "input_reference" {
+				if name != "input_reference" {
+					_ = part.Close()
+					return videoRequest{}, badImageRequest("file fields are not accepted")
+				}
+				// Everything that can refuse the frame runs before memory is
+				// reserved for it, so the frame must follow the model field.
+				m, ok := s.matchVideoModel(model)
+				switch {
+				case !s.anyVideoInputReferenceEnabled():
+					return videoRequest{}, badImageRequest("input_reference is not supported for this model")
+				case strings.TrimSpace(model) == "":
+					return videoRequest{}, badImageRequest("send the model field before input_reference")
+				case !ok:
+					return videoRequest{}, &imageRequestError{status: http.StatusNotFound, typ: "invalid_request_error", code: "video_model_not_found", msg: "Unknown video model"}
+				case !s.videoInputReferenceEnabled(m):
+					return videoRequest{}, badImageRequest("input_reference is not supported for this model")
+				}
+				if beforeFrame != nil {
+					if perr := beforeFrame(m); perr != nil {
+						return videoRequest{}, perr
+					}
+				}
+				ref = s.inputRefs.reserve(accountID, s.routerBackend.cfg.VideoInputReferenceTotalBytes(), s.now().UTC())
+				if ref == nil {
+					return videoRequest{}, &imageRequestError{status: http.StatusTooManyRequests, typ: "rate_limit_error", code: "routed_backend_busy", msg: "Too many start frames are being processed; retry shortly"}
+				}
+				// Only now may the body grow past the plain create limit.
+				body.raiseBy(config.MaxVideoInputReferenceBytes + inputRefMultipartOverhead)
+				_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(inputRefReadTimeout))
+				chunks, _, tooLarge, rerr := readInputRefChunks(part)
+				_ = part.Close()
+				if tooLarge {
+					return videoRequest{}, &imageRequestError{status: http.StatusRequestEntityTooLarge, typ: "invalid_request_error", code: "request_too_large", msg: fmt.Sprintf("input_reference must be at most %d MB", config.MaxVideoInputReferenceBytes>>20)}
+				}
+				if rerr != nil {
+					return videoRequest{}, badImageRequest("request body must be multipart form fields model, prompt, and optional seconds, size and input_reference")
+				}
+				if len(chunks) == 0 {
+					return videoRequest{}, badImageRequest("input_reference must not be empty")
+				}
+				ctype, ok := sniffImageChunks(chunks)
+				if !ok {
+					return videoRequest{}, badImageRequest("input_reference must be a valid PNG, JPEG or WebP image")
+				}
+				s.inputRefs.store(ref, chunks, ctype)
+				// The stored frame holds only its chunks; the rest of the
+				// body is back to the form-field allowance.
+				body.limit = body.read + inputRefMultipartOverhead
+				continue
+			}
+			raw, rerr := io.ReadAll(io.LimitReader(part, videoCreateMaxBody+1))
+			_ = part.Close()
+			textBytes += len(raw)
+			if errors.Is(rerr, errCreateBodyTooLarge) {
+				return videoRequest{}, createTooLarge()
+			}
+			if rerr != nil || len(raw) > videoCreateMaxBody || textBytes > videoCreateMaxBody {
+				return videoRequest{}, badImageRequest("multipart text fields are too large")
+			}
+			v := string(raw)
+			switch name {
 			case "model":
-				model = v[0]
+				model = v
 			case "prompt":
-				prompt = v[0]
+				prompt = v
 			case "seconds":
-				seconds = strings.TrimSpace(v[0])
+				seconds = strings.TrimSpace(v)
 			case "size":
-				sz := v[0]
+				sz := v
 				size = &sz
 			case "user":
 			default:
-				return videoRequest{}, badImageRequest("unknown field " + strconv.Quote(k))
+				return videoRequest{}, badImageRequest("unknown field " + strconv.Quote(name))
 			}
 		}
 	default:
@@ -712,7 +876,10 @@ func (s *Server) parseVideoCreate(w http.ResponseWriter, r *http.Request) (video
 	if prompt == "" || len(prompt) > videoPromptMaxBytes {
 		return videoRequest{}, badImageRequest(fmt.Sprintf("prompt is required and at most %d bytes of UTF-8 text", videoPromptMaxBytes))
 	}
-	out := videoRequest{model: m, prompt: prompt, seconds: m.Seconds[0], size: m.Sizes[0]}
+	if ref != nil && !s.videoInputReferenceEnabled(m) {
+		return videoRequest{}, badImageRequest("input_reference is not supported for this model")
+	}
+	out = videoRequest{model: m, prompt: prompt, seconds: m.Seconds[0], size: m.Sizes[0], ref: ref}
 	if seconds != "" {
 		n, err := strconv.Atoi(seconds)
 		if err != nil || !m.HasSeconds(n) {
@@ -786,21 +953,42 @@ func (s *Server) createUpstreamVideo(ctx context.Context, req videoRequest, base
 		return upstreamVideo{}, videoUpstreamFailed()
 	}
 	var body bytes.Buffer
-	mw := multipart.NewWriter(&body)
-	for _, kv := range [][2]string{{"model", req.model.UpstreamID}, {"prompt", req.prompt}, {"seconds", strconv.Itoa(req.seconds)}, {"size", req.size}} {
-		if err := mw.WriteField(kv[0], kv[1]); err != nil {
+	contentType := ""
+	if req.ref != nil && req.model.InputReferenceModeOrDefault() == config.InputReferenceModeMetadataContent {
+		// The upstream takes the frame as a URL inside metadata.content.
+		payload := map[string]any{
+			"model": req.model.UpstreamID, "prompt": req.prompt,
+			"seconds": strconv.Itoa(req.seconds), "size": req.size,
+			"metadata": map[string]any{"content": []any{map[string]any{
+				"type": "image_url", "image_url": map[string]any{"url": s.inputRefURL(req.ref)}, "role": "first_frame",
+			}}},
+		}
+		if err := json.NewEncoder(&body).Encode(payload); err != nil {
 			return upstreamVideo{}, videoUpstreamFailed()
 		}
-	}
-	if err := mw.Close(); err != nil {
-		return upstreamVideo{}, videoUpstreamFailed()
+		contentType = "application/json"
+	} else {
+		mw := multipart.NewWriter(&body)
+		fields := [][2]string{{"model", req.model.UpstreamID}, {"prompt", req.prompt}, {"seconds", strconv.Itoa(req.seconds)}, {"size", req.size}}
+		if req.ref != nil {
+			fields = append(fields, [2]string{"input_reference", s.inputRefURL(req.ref)})
+		}
+		for _, kv := range fields {
+			if err := mw.WriteField(kv[0], kv[1]); err != nil {
+				return upstreamVideo{}, videoUpstreamFailed()
+			}
+		}
+		if err := mw.Close(); err != nil {
+			return upstreamVideo{}, videoUpstreamFailed()
+		}
+		contentType = mw.FormDataContentType()
 	}
 	hreq, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/v1/videos", &body)
 	if err != nil {
 		return upstreamVideo{}, videoUpstreamFailed()
 	}
 	hreq.Header.Set("Authorization", "Bearer "+apiKey)
-	hreq.Header.Set("Content-Type", mw.FormDataContentType())
+	hreq.Header.Set("Content-Type", contentType)
 	hreq.Header.Set("Accept", "application/json")
 	resp, err := videoUpstreamClient().Do(hreq)
 	if err != nil {
@@ -902,6 +1090,8 @@ func (s *Server) deleteUpstreamVideo(ctx context.Context, baseURL, upstreamID st
 // outcome is already decided keeps it) and then tries to confirm it. It
 // reports false when another writer changed the row first.
 func (s *Server) decideVideoClose(ctx context.Context, vs videoJobStore, j *storage.VideoJob, outcome, errCode string) bool {
+	// A decided job no longer needs its start frame.
+	s.inputRefs.evictJob(j.JobID)
 	if j.CloseOutcome != "" {
 		s.confirmVideoClose(ctx, vs, j)
 		return true
@@ -1275,6 +1465,7 @@ func (s *Server) PollVideoJobsOnce(ctx context.Context) int {
 		return 0
 	}
 	now := s.now().UTC()
+	s.inputRefs.sweep(now)
 	s.pruneVideoJobs(ctx, vs, now)
 	// Jobs are advanced even without a configured video model: decided
 	// closes are confirmed and deadlines applied without upstream
@@ -1466,7 +1657,14 @@ func (s *Server) videoMetricsPrometheus(ctx context.Context) string {
 	if err != nil {
 		return ""
 	}
-	return fmt.Sprintf(`# HELP gateway_video_jobs_open Video jobs not yet terminal.
+	refBytes, refFrames := s.inputRefs.stats()
+	return fmt.Sprintf(`# HELP gateway_video_input_reference_bytes Memory reserved or held for video start frames.
+# TYPE gateway_video_input_reference_bytes gauge
+gateway_video_input_reference_bytes %d
+# HELP gateway_video_input_reference_frames Video start frames reserved or held.
+# TYPE gateway_video_input_reference_frames gauge
+gateway_video_input_reference_frames %d
+# HELP gateway_video_jobs_open Video jobs not yet terminal.
 # TYPE gateway_video_jobs_open gauge
 gateway_video_jobs_open %d
 # HELP gateway_video_jobs_close_pending Video jobs whose decided close is not confirmed yet.
@@ -1478,7 +1676,7 @@ gateway_video_jobs_oldest_close_pending_seconds %d
 # HELP gateway_video_jobs_overdue_seconds How far the most overdue undecided video job is past its deadline.
 # TYPE gateway_video_jobs_overdue_seconds gauge
 gateway_video_jobs_overdue_seconds %d
-`, st.Open, st.PendingClose, int64(st.OldestPendingClose.Seconds()), int64(st.Overdue.Seconds()))
+`, refBytes, refFrames, st.Open, st.PendingClose, int64(st.OldestPendingClose.Seconds()), int64(st.Overdue.Seconds()))
 }
 
 // videoPromptMaxBytes bounds a video prompt. Videos are priced per second of

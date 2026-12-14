@@ -93,7 +93,7 @@ func (s *Server) mergeRouterMediaModels(body map[string]any, poolID string, pric
 	for _, m := range videos {
 		m := m
 		pending = append(pending, mediaEntry{id: m.ID, aliases: m.Aliases, build: func(aliases []string) map[string]any {
-			entry := videoModelEntry(m, created, aliases)
+			entry := videoModelEntry(m, created, aliases, s.videoInputReferenceEnabled(m))
 			if p := prices.videoPricing(m); p != nil {
 				entry["pricing"] = p
 			}
@@ -154,7 +154,7 @@ func imageModelEntry(m config.RouterBackendImageModelConfig, created int64, alia
 	}
 }
 
-func videoModelEntry(m config.RouterBackendVideoModelConfig, created int64, aliases []string) map[string]any {
+func videoModelEntry(m config.RouterBackendVideoModelConfig, created int64, aliases []string, inputReference bool) map[string]any {
 	return map[string]any{
 		"id":                m.ID,
 		"object":            "model",
@@ -169,8 +169,10 @@ func videoModelEntry(m config.RouterBackendVideoModelConfig, created int64, alia
 			"video_generation": true,
 			"sizes":            append([]string{}, m.Sizes...),
 			"seconds":          append([]int{}, m.Seconds...),
-			// POST /v1/videos refuses input_reference uploads today.
-			"input_reference": false,
+			// True only where the model accepts a start frame and this
+			// gateway has an https public base for the upstream to fetch
+			// it from (SPEC-006-R033 item 2a).
+			"input_reference": inputReference,
 		},
 	}
 }

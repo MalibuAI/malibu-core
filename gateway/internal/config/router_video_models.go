@@ -31,6 +31,44 @@ type RouterBackendVideoModelConfig struct {
 	// stays downloadable if the upstream reports no expires_at; set it below
 	// the upstream's real retention. 0 trusts the upstream's expires_at only.
 	ContentTTLSeconds int `yaml:"content_ttl_s,omitempty" json:"content_ttl_s,omitempty"`
+	// InputReference lets a create carry a start-frame image
+	// (multipart input_reference). Default false: the upload is refused.
+	// Enable only where the upstream bills image-to-video at the same price
+	// as text-to-video, or reprice the media rate card first.
+	InputReference bool `yaml:"input_reference,omitempty" json:"input_reference,omitempty"`
+	// InputReferenceMode is how the upstream takes the start frame, always
+	// as an https URL it downloads from the gateway: "form_url" (default;
+	// multipart field input_reference=<url>) or "metadata_content" (JSON
+	// body with metadata.content [{type: image_url, role: first_frame}]).
+	InputReferenceMode string `yaml:"input_reference_mode,omitempty" json:"input_reference_mode,omitempty"`
+}
+
+// Start-frame (input_reference) memory guardrails. Uploads live only in
+// gateway memory, so their total is capped well below the TEE's RAM.
+const (
+	InputReferenceModeFormURL         = "form_url"
+	InputReferenceModeMetadataContent = "metadata_content"
+
+	MaxVideoInputReferenceBytes          = 10 << 20
+	DefaultVideoInputReferenceTotalBytes = 64 << 20
+	MaxVideoInputReferenceTotalBytes     = 128 << 20
+)
+
+// InputReferenceModeOrDefault returns the effective upstream mode.
+func (m RouterBackendVideoModelConfig) InputReferenceModeOrDefault() string {
+	if strings.TrimSpace(m.InputReferenceMode) == "" {
+		return InputReferenceModeFormURL
+	}
+	return m.InputReferenceMode
+}
+
+// VideoInputReferenceTotalBytes returns the effective memory budget for
+// held start frames across all accounts.
+func (rb RouterBackendConfig) VideoInputReferenceTotalBytes() int64 {
+	if rb.VideoInputReferenceMaxTotalBytes <= 0 {
+		return DefaultVideoInputReferenceTotalBytes
+	}
+	return rb.VideoInputReferenceMaxTotalBytes
 }
 
 // MaxVideoModelSeconds mirrors the coordinator's MaxMediaVideoSeconds.
@@ -138,6 +176,12 @@ func ValidateRouterBackendVideoModels(rb RouterBackendConfig) error {
 	if rb.VideoMaxCreatesPerHour < 0 || rb.VideoMaxCreatesPerHour > MaxVideoCreatesPerHour {
 		return fmt.Errorf("router_backend.video_max_creates_per_hour must be in [0, %d]", MaxVideoCreatesPerHour)
 	}
+	if rb.VideoInputReferenceMaxTotalBytes < 0 || rb.VideoInputReferenceMaxTotalBytes > MaxVideoInputReferenceTotalBytes {
+		return fmt.Errorf("router_backend.video_input_reference_max_total_bytes must be in [0, %d]", MaxVideoInputReferenceTotalBytes)
+	}
+	if t := rb.VideoInputReferenceTotalBytes(); t < MaxVideoInputReferenceBytes {
+		return fmt.Errorf("router_backend.video_input_reference_max_total_bytes must be at least %d (one start frame)", MaxVideoInputReferenceBytes)
+	}
 	seen := map[string]bool{}
 	for _, m := range rb.ImageModels {
 		for _, k := range append([]string{m.ID}, m.Aliases...) {
@@ -191,6 +235,11 @@ func ValidateRouterBackendVideoModels(rb RouterBackendConfig) error {
 		}
 		if err := validateImageTokens(m.Sizes, field+".sizes"); err != nil {
 			return err
+		}
+		switch m.InputReferenceMode {
+		case "", InputReferenceModeFormURL, InputReferenceModeMetadataContent:
+		default:
+			return fmt.Errorf("%s.input_reference_mode must be %s or %s", field, InputReferenceModeFormURL, InputReferenceModeMetadataContent)
 		}
 		if len(m.Seconds) == 0 {
 			return fmt.Errorf("%s.seconds must list at least one duration", field)

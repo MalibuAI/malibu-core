@@ -147,8 +147,9 @@ type mediaPricingState struct {
 
 func validMediaCredits(c int64) bool { return c > 0 && c <= mediaPricingMaxUnitCredits }
 
-// parseMediaRateCard validates a coordinator document as strictly as the
-// coordinator validates the table it came from; any doubt rejects it.
+// parseMediaRateCard validates a coordinator document. A bad envelope
+// rejects the whole document; a model entry that fails validation is left
+// out and logged, and the rest of the table applies (SPEC-006-R032 item 9).
 func parseMediaRateCard(body []byte) (*mediaPricing, bool) {
 	var doc mediaRateCardDoc
 	if err := json.Unmarshal(body, &doc); err != nil {
@@ -173,6 +174,11 @@ func parseMediaRateCard(body []byte) (*mediaPricing, bool) {
 		sort.Strings(dropped)
 		if len(dropped) > 20 {
 			dropped = dropped[:20]
+		}
+		for i, id := range dropped {
+			if len(id) > 128 {
+				dropped[i] = id[:128]
+			}
 		}
 		slog.Warn("media rate card entries failed validation; those models are listed without prices", "models", dropped)
 	}

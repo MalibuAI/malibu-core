@@ -122,6 +122,9 @@ type Server struct {
 	// journalAttempts bounds conflicted re-drives before quarantine.
 	journalAttempts *settlementJournalAttempts
 	publicFeedCache map[string]publicFeedCacheEntry
+	// inputRefs holds image-to-video start frames in memory only
+	// (video_input_reference.go).
+	inputRefs inputRefStore
 	// mediaPricing caches the parsed coordinator media rate card that
 	// GET /v1/models folds into routed media entries (media_pricing.go).
 	mediaPricing                          mediaPricingState
@@ -432,6 +435,9 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("/v1/images/edits", s.withCORS(http.MethodPost, http.HandlerFunc(s.handleImageEdits)))
 	mux.Handle("/v1/media/charges", s.withCORS(http.MethodGet, http.HandlerFunc(s.handleMediaCharges)))
 	mux.Handle("/v1/videos", s.withCORSMethods([]string{http.MethodGet, http.MethodPost}, http.HandlerFunc(s.handleVideos)))
+	// Start frames for the video upstream: unauthenticated capability URLs,
+	// matched before the generic /v1/videos/ prefix (longest pattern wins).
+	mux.Handle(inputRefPathPrefix, http.HandlerFunc(s.handleVideoInputReference))
 	mux.Handle("/v1/videos/", s.withCORSMethods([]string{http.MethodGet, http.MethodPost, http.MethodDelete}, http.HandlerFunc(s.handleVideoByID)))
 	mux.Handle("/v1/receipts/", s.withCORS(http.MethodGet, http.HandlerFunc(s.handleBuyerReceipt)))
 	mux.HandleFunc("/v1/creator/", s.handleCreatorProxy)
@@ -569,7 +575,7 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 					// streamed: let net/http drop the connection.
 					panic(recovered)
 				}
-				slog.Error("panic recovered", "panic", recovered, "request_id", requestID, "path", r.URL.Path, "stack", string(debug.Stack()))
+				slog.Error("panic recovered", "panic", recovered, "request_id", requestID, "path", logSafePath(r.URL.Path), "stack", string(debug.Stack()))
 				if (r.URL.Path == "/v1/messages" || r.URL.Path == "/v1/messages/count_tokens") && s.cfg.Features.AnthropicMessagesEnabled {
 					writeAnthropicMessagesError(w, http.StatusInternalServerError, "server_error", "internal_error", "Internal server error")
 					return

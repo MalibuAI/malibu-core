@@ -85,6 +85,9 @@ type RouterBackendConfig struct {
 	// VideoMaxCreatesPerHour caps video jobs one account may create per
 	// hour (default 30).
 	VideoMaxCreatesPerHour int `yaml:"video_max_creates_per_hour,omitempty" json:"video_max_creates_per_hour,omitempty"`
+	// VideoInputReferenceMaxTotalBytes caps the memory all held start
+	// frames may use together (default 64 MiB, at most 128 MiB).
+	VideoInputReferenceMaxTotalBytes int64 `yaml:"video_input_reference_max_total_bytes,omitempty" json:"video_input_reference_max_total_bytes,omitempty"`
 }
 
 type RouterBackendDiscoveryConfig struct {

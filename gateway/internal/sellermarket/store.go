@@ -815,8 +815,9 @@ VALUES (?, ?, ?, ?, ?, 0)`, c.Nonce, c.WalletAddress, c.Message, ip, formatFixed
 	})
 }
 
-// ConsumeSIWEChallenge atomically marks a live challenge used and returns it.
-func (s *Store) ConsumeSIWEChallenge(ctx context.Context, nonce string, now time.Time) (SIWEChallenge, error) {
+// ConsumeSIWEChallenge marks a live challenge used only if verify accepts it,
+// so a bad signature cannot burn someone else's nonce.
+func (s *Store) ConsumeSIWEChallenge(ctx context.Context, nonce string, now time.Time, verify func(SIWEChallenge) error) (SIWEChallenge, error) {
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
@@ -838,6 +839,9 @@ func (s *Store) ConsumeSIWEChallenge(ctx context.Context, nonce string, now time
 		}
 		if c.ExpiresAt.IsZero() || !now.Before(c.ExpiresAt) {
 			return ErrChallengeExpired
+		}
+		if err := verify(c); err != nil {
+			return err
 		}
 		res, err := conn.ExecContext(ctx, `UPDATE seller_siwe_challenges SET used = 1 WHERE nonce = ? AND used = 0`, nonce)
 		if err != nil {

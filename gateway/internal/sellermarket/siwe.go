@@ -115,8 +115,8 @@ func CreateSIWEChallenge(ctx context.Context, store *Store, rawAddress, clientIP
 	return ch, nil
 }
 
-// VerifySIWEAndMintKey consumes the challenge, checks the EIP-191 signature
-// over the stored message, and returns a new ml_seller_ key (hash stored only).
+// VerifySIWEAndMintKey checks the EIP-191 signature over the stored message,
+// consumes the challenge, and returns a new ml_seller_ key (hash stored only).
 func VerifySIWEAndMintKey(ctx context.Context, store *Store, rawAddress, nonce, signature, label string, now time.Time) (string, SellerAPIKey, error) {
 	if store == nil {
 		return "", SellerAPIKey{}, errors.New("seller store unavailable")
@@ -128,15 +128,17 @@ func VerifySIWEAndMintKey(ctx context.Context, store *Store, rawAddress, nonce, 
 	if err != nil {
 		return "", SellerAPIKey{}, err
 	}
-	ch, err := store.ConsumeSIWEChallenge(ctx, strings.TrimSpace(nonce), now)
+	_, err = store.ConsumeSIWEChallenge(ctx, strings.TrimSpace(nonce), now, func(ch SIWEChallenge) error {
+		if ch.WalletAddress != addr {
+			return ErrChallengeAddressMismatch
+		}
+		if auth.VerifyWalletAuthSignature(auth.WalletAuthChainEVM, addr, ch.Message, strings.TrimSpace(signature)) != nil {
+			return ErrInvalidSIWESignature
+		}
+		return nil
+	})
 	if err != nil {
 		return "", SellerAPIKey{}, err
-	}
-	if ch.WalletAddress != addr {
-		return "", SellerAPIKey{}, ErrChallengeAddressMismatch
-	}
-	if err := auth.VerifyWalletAuthSignature(auth.WalletAuthChainEVM, addr, ch.Message, strings.TrimSpace(signature)); err != nil {
-		return "", SellerAPIKey{}, ErrInvalidSIWESignature
 	}
 
 	raw := make([]byte, sellerKeyRandomBytes)

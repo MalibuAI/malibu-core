@@ -279,24 +279,20 @@ func TestSIWEChallengeMintAndValidate(t *testing.T) {
 	if _, _, err := VerifySIWEAndMintKey(ctx, s, addr, ch.Nonce, personalSign(priv, buyerMsg), "", now); !errors.Is(err, ErrInvalidSIWESignature) {
 		t.Fatalf("buyer message signature must fail, got %v", err)
 	}
-	// The failed attempt consumed the nonce.
-	if _, _, err := VerifySIWEAndMintKey(ctx, s, addr, ch.Nonce, personalSign(priv, ch.Message), "", now); !errors.Is(err, ErrChallengeUsed) {
-		t.Fatalf("nonce must be single-use, got %v", err)
-	}
-
-	ch, _ = CreateSIWEChallenge(ctx, s, addr, "", 0, now)
+	// Failed attempts (bad signature, wrong address) do not burn the nonce.
 	_, otherAddr := testWallet(t)
 	if _, _, err := VerifySIWEAndMintKey(ctx, s, otherAddr, ch.Nonce, personalSign(priv, ch.Message), "", now); !errors.Is(err, ErrChallengeAddressMismatch) {
 		t.Fatalf("address mismatch: %v", err)
 	}
-
-	ch, _ = CreateSIWEChallenge(ctx, s, addr, "", 0, now)
 	key, meta, err := VerifySIWEAndMintKey(ctx, s, addr, ch.Nonce, personalSign(priv, ch.Message), "  bot\x00 one  ", now)
 	if err != nil {
 		t.Fatalf("mint: %v", err)
 	}
 	if !IsSellerAPIKey(key) || meta.SellerAccount != SellerAccountIDForWallet(addr) || meta.Label != "bot one" || strings.Contains(meta.KeyPrefix, key[len(meta.KeyPrefix):]) {
 		t.Fatalf("bad mint: %q %+v", key, meta)
+	}
+	if _, _, err := VerifySIWEAndMintKey(ctx, s, addr, ch.Nonce, personalSign(priv, ch.Message), "", now); !errors.Is(err, ErrChallengeUsed) {
+		t.Fatalf("nonce must be single-use, got %v", err)
 	}
 	got, ok, err := ValidateSellerAPIKey(ctx, s, key)
 	if err != nil || !ok || got.ID != meta.ID {

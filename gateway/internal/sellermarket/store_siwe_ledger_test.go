@@ -651,3 +651,41 @@ func TestLedgerClientRequiresHTTPSAndListPayoutsShape(t *testing.T) {
 		t.Fatalf("redirect followed: %v", err)
 	}
 }
+
+func TestSellerBindTicketIsAccountBoundSingleUseAndShortLived(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+	now := time.Now().UTC()
+	raw, err := s.IssueBindTicket(ctx, "acct_a", now)
+	if err != nil || !strings.HasPrefix(raw, SellerBindTicketPrefix) {
+		t.Fatalf("issue: %q %v", raw, err)
+	}
+	for _, tc := range []struct {
+		raw, account string
+		at           time.Time
+	}{{raw, "acct_b", now}, {raw, "acct_a", now.Add(SellerBindTicketTTL)}, {"", "acct_a", now}, {SellerBindTicketPrefix + "zz", "acct_a", now}, {raw + "0", "acct_a", now}} {
+		if err := s.CheckBindTicket(ctx, tc.raw, tc.account, tc.at); !errors.Is(err, ErrBindTicketInvalid) {
+			t.Fatalf("check %+v: %v", tc, err)
+		}
+		if err := s.ConsumeBindTicket(ctx, tc.raw, tc.account, tc.at); !errors.Is(err, ErrBindTicketInvalid) {
+			t.Fatalf("consume %+v: %v", tc, err)
+		}
+	}
+	if err := s.CheckBindTicket(ctx, raw, "acct_a", now); err != nil {
+		t.Fatalf("live ticket: %v", err)
+	}
+	if err := s.ConsumeBindTicket(ctx, raw, "acct_a", now); err != nil {
+		t.Fatalf("consume: %v", err)
+	}
+	if err := s.ConsumeBindTicket(ctx, raw, "acct_a", now); !errors.Is(err, ErrBindTicketInvalid) {
+		t.Fatalf("second consume: %v", err)
+	}
+	old, _ := s.IssueBindTicket(ctx, "acct_a", now)
+	newer, _ := s.IssueBindTicket(ctx, "acct_a", now)
+	if err := s.CheckBindTicket(ctx, old, "acct_a", now); !errors.Is(err, ErrBindTicketInvalid) {
+		t.Fatalf("a newer sign-in must replace the old ticket: %v", err)
+	}
+	if err := s.CheckBindTicket(ctx, newer, "acct_a", now); err != nil {
+		t.Fatalf("newest ticket: %v", err)
+	}
+}

@@ -37,11 +37,14 @@ func (s *Server) handleGitHubStart(w http.ResponseWriter, r *http.Request) {
 	}
 	// `?action=mint` opts the flow into issuing a fresh API key for an
 	// existing account on callback. Without this, only a new account gets a key.
+	// `?action=seller_bind` proves a fresh GitHub sign-in for a seller's first
+	// payout wallet bind: the callback returns a short-lived seller bind
+	// ticket (SPEC-056) instead of a key.
 	// The action is bound to the OAuthState row (not a sibling cookie) so it
 	// is single-use, state-linked, and impossible to leak across parallel
 	// flows or stick around after an early callback failure.
 	action := r.URL.Query().Get("action")
-	if action != "" && action != "mint" {
+	if action != "" && action != "mint" && action != oauthActionSellerBind {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "oauth_action_unknown", "Unknown OAuth action")
 		return
 	}
@@ -155,13 +158,34 @@ func (s *Server) handleGitHubCallback(w http.ResponseWriter, r *http.Request) {
 			keyAction = "mint"
 		}
 	}
+	// The seller bind ticket rides in the URL fragment, which browsers never
+	// send to a server, so it stays out of access logs.
+	var extra, fragment url.Values
+	if action == oauthActionSellerBind {
+		ticket, code := s.issueSellerBindTicket(r, account.AccountID)
+		switch {
+		case code != "" && !issueKey:
+			s.redirectOAuthReturn(w, r, returnTo, code)
+			return
+		case code != "": // a new account still gets its first key
+			extra = url.Values{"seller_bind_error": {code}}
+		default:
+			fragment = url.Values{"seller_bind": {ticket}}
+		}
+		if !issueKey {
+			if err := redirectWithParams(w, r, returnTo, nil, fragment); err != nil {
+				s.redirectOAuthReturn(w, r, returnTo, "handoff_failed")
+			}
+			return
+		}
+	}
 	if !issueKey {
 		s.redirectOAuthReturn(w, r, returnTo, "no_key")
 		return
 	}
 	// The key is created when the console exchanges the handoff, so a failure
 	// here leaves no key behind.
-	if err := s.redirectOAuthHandoff(r.Context(), w, r, returnTo, account.AccountID, keyAction); err != nil {
+	if err := s.redirectOAuthHandoff(r.Context(), w, r, returnTo, account.AccountID, keyAction, extra, fragment); err != nil {
 		s.redirectOAuthReturn(w, r, returnTo, "handoff_failed")
 	}
 }
@@ -510,7 +534,7 @@ func (s *Server) callbackAllowed(callback string) bool {
 	return false
 }
 
-func (s *Server) redirectOAuthHandoff(ctx context.Context, w http.ResponseWriter, r *http.Request, returnTo, accountID, action string) error {
+func (s *Server) redirectOAuthHandoff(ctx context.Context, w http.ResponseWriter, r *http.Request, returnTo, accountID, action string, extra, fragment url.Values) error {
 	token, err := auth.StateToken()
 	if err != nil {
 		return err
@@ -525,13 +549,56 @@ func (s *Server) redirectOAuthHandoff(ctx context.Context, w http.ResponseWriter
 	}); err != nil {
 		return err
 	}
+	params := url.Values{"handoff": {token}}
+	for k, v := range extra {
+		params[k] = v
+	}
+	return redirectWithParams(w, r, returnTo, params, fragment)
+}
+
+// oauthReturnParams are the values only the callback may put on return_to;
+// a caller-supplied return_to never carries them through.
+var oauthReturnParams = []string{"handoff", "seller_bind", "seller_bind_error", "error"}
+
+// returnTarget parses an allowlisted return_to and drops any preset
+// oauthReturnParams from its query and fragment.
+func returnTarget(returnTo string) (*url.URL, url.Values, error) {
 	target, err := url.Parse(returnTo)
+	if err != nil {
+		return nil, nil, err
+	}
+	values := target.Query()
+	for _, k := range oauthReturnParams {
+		values.Del(k)
+	}
+	// A preset fragment carrying a callback-owned param is dropped whole;
+	// any other fragment (e.g. hash routing) is kept byte for byte.
+	if frag, err := url.ParseQuery(target.EscapedFragment()); err == nil {
+		for _, k := range oauthReturnParams {
+			if frag.Has(k) {
+				target.Fragment, target.RawFragment = "", ""
+				break
+			}
+		}
+	}
+	return target, values, nil
+}
+
+// redirectWithParams sends the browser to the allowlisted returnTo with
+// one-time secrets: the handoff as a query param, the seller bind ticket in
+// the fragment.
+func redirectWithParams(w http.ResponseWriter, r *http.Request, returnTo string, params, fragment url.Values) error {
+	target, values, err := returnTarget(returnTo)
 	if err != nil {
 		return err
 	}
-	values := target.Query()
-	values.Set("handoff", token)
+	for k, v := range params {
+		values[k] = v
+	}
 	target.RawQuery = values.Encode()
+	if len(fragment) > 0 {
+		target.Fragment, target.RawFragment = fragment.Encode(), ""
+	}
 	// The raw handoff token rides in the redirect URL as a query param, so it
 	// lands in nginx access logs and browser history. Suppress the outbound
 	// referrer from the Malibu callback page so the token does not leak to
@@ -544,12 +611,11 @@ func (s *Server) redirectOAuthHandoff(ctx context.Context, w http.ResponseWriter
 }
 
 func (s *Server) redirectOAuthReturn(w http.ResponseWriter, r *http.Request, returnTo, errCode string) {
-	target, err := url.Parse(returnTo)
+	target, values, err := returnTarget(returnTo)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "oauth_return_to_not_allowed", "OAuth return URL is not allowed")
 		return
 	}
-	values := target.Query()
 	values.Set("error", errCode)
 	target.RawQuery = values.Encode()
 	http.Redirect(w, r, target.String(), http.StatusFound)

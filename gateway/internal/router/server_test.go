@@ -7882,6 +7882,7 @@ var gatewayEmittedErrorCodes = []string{
 	"seller_payout_wallet_mismatch", "seller_payout_self_dealing", "seller_payout_insufficient_available",
 	"seller_payout_already_in_flight", "seller_payout_state_invalid", "seller_payout_wallet_required",
 	"plan_slots_busy", "unlimited_capacity_unavailable",
+	"seller_withdraw_rate_limited", "seller_key_not_for_inference", "seller_fresh_signin_required",
 	"media_billing_unavailable", "image_upstream_error", "image_upstream_timeout", "image_model_not_found",
 	"image_edits_unsupported", "image_url_delivery_unsupported", "image_request_rejected", "media_model_unpriced",
 	"media_billing_unsupported", "media_charge_unconfirmed",

@@ -1,6 +1,6 @@
 # SPEC-056 - Seller API-Key & Quota Marketplace
 
-**Version:** 0.2.1
+**Version:** 0.2.2
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/MalibuAI/malibu-core/issues/212
@@ -9,7 +9,7 @@ Issue: https://github.com/MalibuAI/malibu-core/issues/212
 {
   "spec_id": "SPEC-056",
   "title": "Seller API-Key & Quota Marketplace",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "path": "specs/SPEC-056-seller-marketplace.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -26,7 +26,7 @@ Issue: https://github.com/MalibuAI/malibu-core/issues/212
     "verdict": "DECISION_REQUIRED",
     "owner": "@Augustas11",
     "issue": "https://github.com/Augustas11/macprovider/issues/2804",
-    "rationale": "SPEC-056 v0.2.1: the key vault, provider allowlist, prober, order book, seller routing and the public /v1/seller/* Gateway routes are on main, with the Coordinator seller ledger (SPEC-005 Appendix H), which locks a bound payout wallet. The Gateway startup wiring (seller_marketplace.enabled) and the ml_seller_ guard on buyer routes are not yet on main; the seller payout worker is on main but off, and nothing is deployed."
+    "rationale": "SPEC-056 v0.2.2: the key vault, provider allowlist, prober, order book, seller routing and the public /v1/seller/* Gateway routes are on main, with the Coordinator seller ledger (SPEC-005 Appendix H), which locks a bound payout wallet. The Gateway startup wiring (seller_marketplace.enabled) is not yet on main; the seller payout worker is on main but off, and nothing is deployed."
   }
 }
 ```
@@ -155,21 +155,45 @@ Contract for the public routes. On `main` since v0.2.0; no environment enables t
   50). `today_earned_usd` sums the feed and sets `today_earned_partial` when
   the feed does not reach back past today. `today_cap_usd` sums the daily caps
   of active offers; `today_cap_unlimited` is true when one has no cap.
-- **Payout wallet binding.** A Console seller's first bind MUST carry a SIWE
-  signature (`nonce`, `signature`) from the wallet being bound; an unsigned
-  bind fails with `400 payout_wallet_signature_required`. An `ml_seller_` key
+- **Payout wallet binding.** A Console seller's first bind MUST carry a fresh
+  GitHub sign-in (a completed GitHub OAuth flow; GitHub may reuse an active
+  browser session) and a SIWE signature from the wallet being bound. The
+  sign-in is `GET /auth/github/start?action=seller_bind&return_to=...`; its
+  callback redirects to `return_to` with the ticket in the URL fragment
+  (`#seller_bind=<ticket>`, never sent to a server) and, for a new account,
+  the usual `?handoff=`. If no ticket can be issued, an existing account gets
+  `?error=<code>` and a new account still gets its `handoff` plus
+  `?seller_bind_error=<code>`. Callback-owned params (`handoff`,
+  `seller_bind`, `seller_bind_error`, `error`) preset on `return_to` are
+  dropped (a preset fragment holding one is dropped whole). The
+  redirect-only codes are `seller_marketplace_unavailable` (retry later)
+  and `seller_bind_ticket_failed` (sign in again). The ticket is single-use, belongs to the signed-in account,
+  expires after 10 minutes, and a newer sign-in replaces it. The bind sends
+  it in the `X-Malibu-Seller-Bind-Ticket` header; a missing, foreign, expired
+  or spent ticket fails with `401 seller_fresh_signin_required` (a store
+  failure is `503 seller_auth_unavailable`), and a failed signature check
+  does not spend it; it is spent before the ledger call. An unsigned bind
+  fails with `400 payout_wallet_signature_required`. Every Gateway instance
+  MUST share one seller marketplace database, or tickets and challenges
+  issued on one instance fail on another. An `ml_seller_` key
   binds only its own SIWE wallet, also automatically at key minting or its
   first offer. A bound wallet is locked: the same address answers `200`, a
   different one `409 payout_wallet_locked`. The Coordinator ledger enforces the
   lock (bind once), so concurrent first binds cannot both win. A Console seller's offer
   creation without a bound wallet fails with `412 seller_payout_wallet_required`.
+  Every new binding is recorded, and the account's GitHub email (when one is
+  on file and mail is configured) gets a notice naming the wallet.
+- **Seller keys stay scoped.** An `ml_seller_` key on any buyer route fails
+  with `403 seller_key_not_for_inference`.
 - **Withdraw pinning.** `/v1/seller/payouts/withdraw` requires `payout_address`
   (Console) or `expected_payout_address` and forwards it to the ledger as
   `expected_payout_address`; when both are sent they MUST match. Only the
   `sponsored` mode (the default) is accepted. A present `amount_credits` MUST
   be a positive integer of micro-USDC; absent means as much of the available
   balance as the ledger's per-payout cap allows. A seller may request at most 5
-  withdrawals a minute per account and per IP.
+  withdrawals a minute per account and per IP; past that the Gateway answers
+  `429 seller_withdraw_rate_limited` with `Retry-After: 60` (the ledger's 24-hour
+  caps keep `429 seller_payout_velocity_exceeded`).
 - **Live checks.** Discover, create and check-again share a per-seller and
   per-IP budget of live probes a minute. Discover checks at most 20 models, a
   few at a time under one deadline, and sets `truncated` when the provider has
@@ -301,10 +325,6 @@ Mappings live in `specs/CONFORMANCE.json`. Every requirement maps to code on
 
 ## 5. Open gaps
 
-- R003: `ml_seller_` keys are not yet rejected on buyer routes; this ships with
-  the Gateway wiring, before the marketplace is enabled.
-- R003: before the marketplace is enabled, a Console seller's first bind MUST
-  need a fresh GitHub sign-in, not only an account API key.
 - R004: where the `buyback` factor is published is undecided.
 - R006: the Gateway `seller_marketplace.enabled` wiring is not implemented.
 - No environment runs the marketplace. Every requirement stays `pending` until
@@ -322,6 +342,10 @@ None yet.
 
 ## 8. Changelog and history
 
+- 0.2.2 (2026-12-14): A Console seller's first wallet bind needs a fresh
+  GitHub sign-in (seller bind ticket); new bindings send a notice; `ml_seller_`
+  keys are refused on buyer routes; the per-minute withdraw limit has its own
+  error code.
 - 0.2.1 (2026-12-14): The Coordinator seller ledger now locks a bound payout
   wallet itself (bind once), closing the concurrent first-bind race.
 - 0.2.0 (2026-12-14): The public `/v1/seller/*` routes, order book and seller

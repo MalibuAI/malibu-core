@@ -16,6 +16,7 @@ import (
 
 	"github.com/augstar/macprovider-gateway/internal/auth"
 	"github.com/augstar/macprovider-gateway/internal/notifications"
+	"github.com/augstar/macprovider-gateway/internal/sellermarket"
 	"github.com/augstar/macprovider-gateway/internal/storage"
 )
 
@@ -706,6 +707,10 @@ func (s *Server) requireBearer(w http.ResponseWriter, r *http.Request) (storage.
 	token, ok := extractBearerToken(header)
 	if !ok || token == "" {
 		writeError(w, http.StatusUnauthorized, "authentication_error", "missing_bearer_token", "Missing bearer token")
+		return storage.KeyValidation{}, false
+	}
+	if sellermarket.IsSellerAPIKey(token) { // SPEC-056: seller keys only manage offers and payouts
+		writeError(w, http.StatusForbidden, "permission_error", "seller_key_not_for_inference", "Seller keys (ml_seller_) can only use /v1/seller/* routes; use an account API key here")
 		return storage.KeyValidation{}, false
 	}
 	validation, err := s.keyMgr.Validate(r.Context(), s.store, token)

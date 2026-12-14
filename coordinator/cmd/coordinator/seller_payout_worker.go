@@ -115,7 +115,9 @@ func startSellerPayoutWorker(ctx context.Context, cfg *config.Config, store *bil
 	}
 	wc := cfg.Payout.SellerWorker
 	// A self_submit row holding a treasury nonce the worker will use would
-	// wedge it on payout_seller_nonce_mismatch: refuse to start instead.
+	// wedge it on payout_seller_nonce_mismatch: refuse to start instead. This
+	// reads only the ledger (never the chain) and disables only the worker; a
+	// raised operator floor moves next up and so can only clear collisions.
 	next, err := sellerWorkerNextNonce(ctx, store, rt.treasury, wc.InitialNonce)
 	var n int64
 	if err == nil {

@@ -234,6 +234,9 @@ func TestSalesFlagsTruncatedSpendScan(t *testing.T) {
 		t.Fatalf("full scan flagged truncated: truncated=%v partial=%v", body["spend_truncated"], body["partial"])
 	}
 	window := body["window"].(map[string]any)
+	if window["refunds_dated_by"] != "latest_refund" {
+		t.Fatalf("window=%v", window)
+	}
 	if window["top_accounts_days"] != float64(salesTopAccountsDays) || window["recent_payments_limit"] != float64(salesRecentLimit) {
 		t.Fatalf("window=%v", window)
 	}

@@ -129,6 +129,11 @@ func (Store) Sales(ctx context.Context, q ReadDB, p salesParams) (map[string]any
 	if err != nil {
 		return nil, err
 	}
+	// refunded_credits is the cumulative refund per payment intent, and the
+	// refund handler is the only writer of updated_at_utc on this table, so a
+	// payment's total refund is dated to its latest refund. Several partial
+	// refunds on one payment all land on the last one's day; per-refund dating
+	// would need a refund event table in billing.
 	refunds, err := queryMaps(ctx, q, `
 		SELECT substr(updated_at_utc, 1, 10) AS day, SUM(refunded_credits) AS refunded_credits
 		FROM prepaid_stripe_payments
@@ -200,6 +205,7 @@ func (Store) Sales(ctx context.Context, q ReadDB, p salesParams) (map[string]any
 			// salesTopAccountsDays, recent payments are the latest N of all time.
 			"top_accounts_days":     salesTopAccountsDays,
 			"recent_payments_limit": salesRecentLimit,
+			"refunds_dated_by":      "latest_refund",
 		},
 		"spend_truncated":   spendTruncated,
 		"excluded_accounts": len(p.exclude),

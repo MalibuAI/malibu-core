@@ -1,4 +1,4 @@
-// Read-only invariant per SPEC-007 section 3.9; mutating queries MUST NOT be added to this file.
+// Read-only invariant per SPEC-007 section 3.1 (the explorer MUST be read-only); mutating queries MUST NOT be added to this file.
 package explorer
 
 import (
@@ -23,10 +23,13 @@ const (
 	salesMaxExcluded       = 50
 	salesRecentLimit       = 50
 	salesTopAccountsLimit  = 15
-	// prepaid_holds has no time index: the charged-usage scan reads at most
-	// the newest salesHoldsRowWindow rowids, then filters on created_at_utc.
-	salesHoldsRowWindow = 300_000
+	salesTopAccountsDays   = 30
 )
+
+// prepaid_holds has no time index: the charged-usage scan reads at most the
+// newest salesHoldsRowWindow rowids, then filters on created_at_utc. A var so
+// tests can exercise truncation; not configurable at runtime.
+var salesHoldsRowWindow = 300_000
 
 var salesAccountIDPattern = regexp.MustCompile(`^[A-Za-z0-9_:.@-]{1,128}$`)
 
@@ -105,7 +108,7 @@ func withArgs(head []any, tail ...any) []any {
 func (Store) Sales(ctx context.Context, q ReadDB, p salesParams) (map[string]any, error) {
 	ex, exArgs := p.exclusion()
 	sinceDay := p.now.AddDate(0, 0, -p.days).Format("2006-01-02")
-	topSince := p.now.AddDate(0, 0, -30).Format("2006-01-02")
+	topSince := p.now.AddDate(0, 0, -salesTopAccountsDays).Format("2006-01-02")
 	sinceHour := p.now.Add(-time.Duration(p.spendHours) * time.Hour).Format("2006-01-02T15")
 	credited := ` FROM prepaid_payments WHERE status = 'credited'` + ex
 
@@ -172,12 +175,33 @@ func (Store) Sales(ctx context.Context, q ReadDB, p salesParams) (map[string]any
 	if err != nil {
 		return nil, err
 	}
+	// The scan is truncated when the newest row it skipped (the boundary row)
+	// is still inside the spend window: older in-window holds were not read.
+	// The boundary lookup is a rowid seek.
+	boundary, err := queryMaps(ctx, q, `
+		SELECT created_at_utc FROM prepaid_holds
+		WHERE rowid <= (SELECT COALESCE(MAX(rowid), 0) FROM prepaid_holds) - ?
+		ORDER BY rowid DESC LIMIT 1`, salesHoldsRowWindow)
+	if err != nil {
+		return nil, err
+	}
+	spendTruncated := false
+	if len(boundary) == 1 {
+		if ts, ok := boundary[0]["created_at_utc"].(string); ok && ts >= sinceHour {
+			spendTruncated = true
+		}
+	}
 	return map[string]any{
 		"window": map[string]any{
 			"days": p.days, "since_day_utc": sinceDay,
 			"spend_hours": p.spendHours, "since_hour_utc": sinceHour,
 			"holds_row_window": salesHoldsRowWindow,
+			// These two blocks do not follow days: top accounts always cover
+			// salesTopAccountsDays, recent payments are the latest N of all time.
+			"top_accounts_days":     salesTopAccountsDays,
+			"recent_payments_limit": salesRecentLimit,
 		},
+		"spend_truncated":   spendTruncated,
 		"excluded_accounts": len(p.exclude),
 		"balances":          firstOrNil(balances),
 		"daily_payments":    daily,
@@ -214,6 +238,6 @@ func (h *Handler) handleSales(ctx context.Context, w http.ResponseWriter, r *htt
 	}
 	body["buyers"] = buyers
 	body["checked_at_utc"] = encodeTime(params.now)
-	body["partial"] = partial
+	body["partial"] = partial || body["spend_truncated"] == true
 	writeJSON(w, http.StatusOK, body)
 }

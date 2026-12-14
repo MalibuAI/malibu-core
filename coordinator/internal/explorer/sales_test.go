@@ -225,3 +225,38 @@ func TestSalesIncludesGatewayBuyersAndMarksPartial(t *testing.T) {
 		t.Fatalf("gateway failure should be partial: %d %s", resp.Code, resp.Body.String())
 	}
 }
+
+func TestSalesFlagsTruncatedSpendScan(t *testing.T) {
+	h, db := newTestExplorer(t, nil)
+	seedSales(t, db, time.Now())
+	body := decodeObject(t, requestExplorer(t, h, http.MethodGet, "/admin/explorer/sales?spend_hours=24", "operator-key"))
+	if body["spend_truncated"] != false || body["partial"] != false {
+		t.Fatalf("full scan flagged truncated: truncated=%v partial=%v", body["spend_truncated"], body["partial"])
+	}
+	window := body["window"].(map[string]any)
+	if window["top_accounts_days"] != float64(salesTopAccountsDays) || window["recent_payments_limit"] != float64(salesRecentLimit) {
+		t.Fatalf("window=%v", window)
+	}
+
+	// Seeded holds in rowid order: r1 30m, r2 3h, r3 5h, r4 1m, r5 1m, r6 72h ago.
+	// A 2-row window reads r5, r6; the boundary row r4 (1m ago) is inside 24h.
+	old := salesHoldsRowWindow
+	salesHoldsRowWindow = 2
+	t.Cleanup(func() { salesHoldsRowWindow = old })
+	body = decodeObject(t, requestExplorer(t, h, http.MethodGet, "/admin/explorer/sales?spend_hours=24", "operator-key"))
+	if body["spend_truncated"] != true || body["partial"] != true {
+		t.Fatalf("truncated scan not flagged: truncated=%v partial=%v", body["spend_truncated"], body["partial"])
+	}
+
+	// A boundary row older than the spend window means nothing in-window was skipped.
+	salesHoldsRowWindow = 1
+	if _, err := db.Exec(`UPDATE prepaid_holds SET created_at_utc = ? WHERE request_id = 'r5'`,
+		time.Now().Add(-100*time.Hour).UTC().Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
+	}
+	// Window of 1 reads r6 only; boundary r5 is now 100h old, outside 24h.
+	body = decodeObject(t, requestExplorer(t, h, http.MethodGet, "/admin/explorer/sales?spend_hours=24", "operator-key"))
+	if body["spend_truncated"] != false {
+		t.Fatalf("boundary outside window flagged truncated")
+	}
+}

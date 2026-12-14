@@ -38,7 +38,7 @@ jobs:
           set -euo pipefail
           pin_only=0
           if [ "$EVENT_NAME" = "pull_request" ] && git --no-replace-objects cat-file -e "${BASE}:scripts/ci/classify_pr_changes.py" 2>/dev/null; then
-            out="$(git --no-replace-objects show "${BASE}:scripts/ci/classify_pr_changes.py" | python3 - --base "$BASE" --head HEAD)"
+            out="$(git --no-replace-objects show "${BASE}:scripts/ci/classify_pr_changes.py" | python3 -B -I - --base "$BASE" --head HEAD)"
             if [[ "$out" =~ ^pin_only=([01])$ ]]; then
               pin_only="${BASH_REMATCH[1]}"
             else

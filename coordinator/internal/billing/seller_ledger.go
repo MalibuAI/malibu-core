@@ -589,7 +589,7 @@ func (s *Store) RequestSellerPayout(ctx context.Context, in SellerPayoutRequest)
 		return SellerPayout{}, ErrSellerLedgerInvalid
 	}
 	var out SellerPayout
-	return out, s.withImmediateTx(ctx, func(c *sql.Conn) error {
+	err = s.withImmediateTx(ctx, func(c *sql.Conn) error {
 		w, err := getSellerPayoutWalletTx(ctx, c, sa)
 		if err != nil {
 			return err
@@ -647,6 +647,7 @@ func (s *Store) RequestSellerPayout(ctx context.Context, in SellerPayoutRequest)
 		out = SellerPayout{PayoutID: pid, SellerAccountID: sa, PayoutAddress: w.PayoutAddress, TreasuryAddress: trAddr, AmountCredits: amt, MinBlockNumber: minBlk, Status: SellerPayoutStatusQueued, Mode: mode, TxNonce: -1, RequestedAtUTC: nowStamp, UpdatedAtUTC: nowStamp}
 		return nil
 	})
+	return out, err
 }
 
 func scanSellerPayoutTx(ctx context.Context, q allowanceDB, payoutID string) (SellerPayout, error) {
@@ -699,7 +700,7 @@ func checkSellerPayoutTxHashUnusedTx(ctx context.Context, c *sql.Conn, excl, ntx
 
 func (s *Store) withPayoutTx(ctx context.Context, pid string, fn func(*sql.Conn, SellerPayout) (bool, error)) (SellerPayout, error) {
 	var out SellerPayout
-	return out, s.withImmediateTx(ctx, func(c *sql.Conn) error {
+	err := s.withImmediateTx(ctx, func(c *sql.Conn) error {
 		cur, err := scanSellerPayoutTx(ctx, c, pid)
 		if err != nil {
 			return err
@@ -714,6 +715,7 @@ func (s *Store) withPayoutTx(ctx context.Context, pid string, fn func(*sql.Conn,
 		out, err = scanSellerPayoutTx(ctx, c, pid)
 		return err
 	})
+	return out, err
 }
 
 func execSellerPayoutUpdate(ctx context.Context, c *sql.Conn, q string, args ...any) error {

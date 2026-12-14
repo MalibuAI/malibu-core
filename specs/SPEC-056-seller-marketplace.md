@@ -1,6 +1,6 @@
 # SPEC-056 - Seller API-Key & Quota Marketplace
 
-**Version:** 0.2.0
+**Version:** 0.2.1
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/MalibuAI/malibu-core/issues/212
@@ -9,7 +9,7 @@ Issue: https://github.com/MalibuAI/malibu-core/issues/212
 {
   "spec_id": "SPEC-056",
   "title": "Seller API-Key & Quota Marketplace",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "path": "specs/SPEC-056-seller-marketplace.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -26,7 +26,7 @@ Issue: https://github.com/MalibuAI/malibu-core/issues/212
     "verdict": "DECISION_REQUIRED",
     "owner": "@Augustas11",
     "issue": "https://github.com/Augustas11/macprovider/issues/2804",
-    "rationale": "SPEC-056 v0.2.0: the key vault, provider allowlist, prober, order book, seller routing and the public /v1/seller/* Gateway routes are on main, with the Coordinator seller ledger (SPEC-005 Appendix H). The Gateway startup wiring (seller_marketplace.enabled) and the ml_seller_ guard on buyer routes are not yet on main; the seller payout worker is on main but off, and nothing is deployed."
+    "rationale": "SPEC-056 v0.2.1: the key vault, provider allowlist, prober, order book, seller routing and the public /v1/seller/* Gateway routes are on main, with the Coordinator seller ledger (SPEC-005 Appendix H), which locks a bound payout wallet. The Gateway startup wiring (seller_marketplace.enabled) and the ml_seller_ guard on buyer routes are not yet on main; the seller payout worker is on main but off, and nothing is deployed."
   }
 }
 ```
@@ -159,9 +159,9 @@ Contract for the public routes. On `main` since v0.2.0; no environment enables t
   signature (`nonce`, `signature`) from the wallet being bound; an unsigned
   bind fails with `400 payout_wallet_signature_required`. An `ml_seller_` key
   binds only its own SIWE wallet, also automatically at key minting or its
-  first offer. The Gateway refuses a rebind: the same address answers `200`, a
-  different one `409 payout_wallet_locked`. Until the Coordinator enforces the
-  same lock, two concurrent first binds can race. A Console seller's offer
+  first offer. A bound wallet is locked: the same address answers `200`, a
+  different one `409 payout_wallet_locked`. The Coordinator ledger enforces the
+  lock (bind once), so concurrent first binds cannot both win. A Console seller's offer
   creation without a bound wallet fails with `412 seller_payout_wallet_required`.
 - **Withdraw pinning.** `/v1/seller/payouts/withdraw` requires `payout_address`
   (Console) or `expected_payout_address` and forwards it to the ledger as
@@ -303,9 +303,8 @@ Mappings live in `specs/CONFORMANCE.json`. Every requirement maps to code on
 
 - R003: `ml_seller_` keys are not yet rejected on buyer routes; this ships with
   the Gateway wiring, before the marketplace is enabled.
-- R003: before the marketplace is enabled, the Coordinator seller ledger MUST
-  refuse a payout-wallet rebind itself (bind once), and a Console seller's
-  first bind MUST need a fresh GitHub sign-in, not only an account API key.
+- R003: before the marketplace is enabled, a Console seller's first bind MUST
+  need a fresh GitHub sign-in, not only an account API key.
 - R004: where the `buyback` factor is published is undecided.
 - R006: the Gateway `seller_marketplace.enabled` wiring is not implemented.
 - No environment runs the marketplace. Every requirement stays `pending` until
@@ -323,6 +322,8 @@ None yet.
 
 ## 8. Changelog and history
 
+- 0.2.1 (2026-12-14): The Coordinator seller ledger now locks a bound payout
+  wallet itself (bind once), closing the concurrent first-bind race.
 - 0.2.0 (2026-12-14): The public `/v1/seller/*` routes, order book and seller
   routing are on `main`. Adds the signed, locked payout-wallet binding, withdraw
   pinning, the live-check budget and reuse, and the no-supply-disclosure rule.

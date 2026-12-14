@@ -156,6 +156,7 @@ var sellerLedgerErrs = []struct {
 	{billing.ErrSellerPayoutWalletRequired, 412, sellerErrInvalid, "seller_payout_wallet_required", "Bind wallet"},
 	{billing.ErrSellerPayoutWalletMismatch, 409, sellerErrInvalid, "seller_payout_wallet_mismatch", "Wallet mismatch"},
 	{billing.ErrSellerPayoutSelfDealing, 409, sellerErrInvalid, "seller_payout_self_dealing", "Self-dealing wallet"},
+	{billing.ErrSellerPayoutWalletLocked, 409, sellerErrInvalid, "seller_payout_wallet_locked", "Payout wallet already bound"},
 	{billing.ErrSellerPayoutMinimumNotMet, 400, sellerErrInvalid, "seller_payout_minimum_not_met", "Min payout $1.00"},
 	{billing.ErrSellerPayoutInsufficientAvailable, 409, sellerErrInvalid, "seller_payout_insufficient_available", "Insufficient balance"},
 	{billing.ErrSellerPayoutAlreadyInFlight, 409, sellerErrInvalid, "seller_payout_already_in_flight", "Payout in flight"},

@@ -68,6 +68,7 @@ var (
 	ErrSellerPayoutDuplicateTxHash       = errors.New("seller ledger: duplicate tx_hash")
 	ErrSellerPayoutDuplicateNonce        = errors.New("seller ledger: duplicate tx_nonce")
 	ErrSellerPayoutSelfDealing           = errors.New("seller ledger: self-dealing wallet")
+	ErrSellerPayoutWalletLocked          = errors.New("seller ledger: payout wallet already bound")
 	ErrSellerLedgerInvariant             = errors.New("seller ledger: invariant violation")
 	ErrSellerWorkerLeaseLost             = errors.New("seller ledger: seller worker lease not held")
 	ErrSellerWorkerPaused                = errors.New("seller ledger: seller worker paused by operator")
@@ -399,6 +400,9 @@ func checkSellerNoInFlightTx(ctx context.Context, c *sql.Conn, sa string) error 
 }
 
 // BindSellerPayoutWallet validates and saves the Coordinator-authoritative Base payout wallet.
+// A wallet binds once: binding the same address again returns the stored row unchanged, and a
+// different address is refused with ErrSellerPayoutWalletLocked (a leaked seller credential
+// cannot redirect payouts). Changing a bound wallet is an operator action outside this API.
 func (s *Store) BindSellerPayoutWallet(ctx context.Context, sellerAccountID, rawPayoutAddress string, now time.Time) (SellerPayoutWallet, error) {
 	sa := strings.TrimSpace(sellerAccountID)
 	if sa == "" {
@@ -411,13 +415,22 @@ func (s *Store) BindSellerPayoutWallet(ctx context.Context, sellerAccountID, raw
 	stamp := formatSellerLedgerTime(now)
 	var out SellerPayoutWallet
 	err = s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		if cur, err := getSellerPayoutWalletTx(ctx, conn, sa); err != nil {
+			return err
+		} else if cur != nil && cur.PayoutAddress != "" {
+			if !strings.EqualFold(cur.PayoutAddress, canon) {
+				return ErrSellerPayoutWalletLocked
+			}
+			out = *cur
+			return nil
+		}
 		if err := checkSellerNoInFlightTx(ctx, conn, sa); err != nil {
 			return err
 		}
 		if err := ensureSellerPayoutWalletSafeTx(ctx, conn, sa, canon); err != nil {
 			return err
 		}
-		if _, err := conn.ExecContext(ctx, `INSERT INTO seller_payout_wallets (seller_account_id,payout_address,updated_at_utc) VALUES (?,?,?) ON CONFLICT(seller_account_id) DO UPDATE SET payout_address=excluded.payout_address,updated_at_utc=excluded.updated_at_utc`,
+		if _, err := conn.ExecContext(ctx, `INSERT INTO seller_payout_wallets (seller_account_id,payout_address,updated_at_utc) VALUES (?,?,?) ON CONFLICT(seller_account_id) DO UPDATE SET payout_address=excluded.payout_address,updated_at_utc=excluded.updated_at_utc WHERE seller_payout_wallets.payout_address=''`,
 			sa, canon, stamp); err != nil {
 			if msg := err.Error(); strings.Contains(msg, "seller_payout_wallets.payout_address") || strings.Contains(msg, "idx_seller_payout_wallets_addr_lower") {
 				return ErrSellerPayoutSelfDealing
@@ -432,6 +445,36 @@ func (s *Store) BindSellerPayoutWallet(ctx context.Context, sellerAccountID, raw
 		return nil
 	})
 	return out, err
+}
+
+// precheckSellerPayout runs the cheap read-only refusals (no wallet, wallet mismatch, payout
+// already in flight, balance under the minimum) before RequestSellerPayout pays for a Base RPC
+// call. It is advisory: the write transaction re-checks every condition.
+func (s *Store) precheckSellerPayout(ctx context.Context, sa, expAddr string, now time.Time) error {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return slErr("precheck tx", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	w, err := getSellerPayoutWalletTx(ctx, tx, sa)
+	switch {
+	case err != nil:
+		return err
+	case w == nil || w.PayoutAddress == "":
+		return ErrSellerPayoutWalletRequired
+	case expAddr != "" && !strings.EqualFold(w.PayoutAddress, expAddr):
+		return ErrSellerPayoutWalletMismatch
+	}
+	_, avail, _, inFl, _, err := sellerBalancesTx(ctx, tx, sa, now)
+	switch {
+	case err != nil:
+		return err
+	case inFl > 0:
+		return ErrSellerPayoutAlreadyInFlight
+	case avail < MinSellerPayoutCredits:
+		return ErrSellerPayoutMinimumNotMet
+	}
+	return nil
 }
 
 func getSellerPayoutWalletTx(ctx context.Context, q allowanceDB, sa string) (*SellerPayoutWallet, error) {
@@ -585,6 +628,15 @@ func (s *Store) RequestSellerPayout(ctx context.Context, in SellerPayoutRequest)
 		if expAddr, err = validateNonZeroEVMAddress(in.ExpectedPayoutAddress); err != nil {
 			return SellerPayout{}, err
 		}
+	}
+	if in.AmountCredits < 0 {
+		return SellerPayout{}, ErrSellerLedgerInvalid
+	}
+	if in.AmountCredits > 0 && in.AmountCredits < MinSellerPayoutCredits {
+		return SellerPayout{}, ErrSellerPayoutMinimumNotMet
+	}
+	if err := s.precheckSellerPayout(ctx, sa, expAddr, in.Now); err != nil {
+		return SellerPayout{}, err
 	}
 	curBlk, err := in.Verifier.CurrentBlockNumber(ctx)
 	if err != nil || curBlk == 0 {

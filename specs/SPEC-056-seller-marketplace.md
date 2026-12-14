@@ -63,7 +63,7 @@ change to buyer pricing.
 - **SPEC-006:** buyer API Gateway, buyer auth and the `router_backend` path.
 - **SPEC-005:** routed billing and **Appendix H (`seller-ledger`)**, which owns
   the seller ledger tables, S2S routes, error codes and operator runbook.
-  SPEC-056 does not restate or override Appendix H.
+  SPEC-056 does not override Appendix H; any summary of it here is informative.
 - **SPEC-052:** prepaid crypto headroom (`debitCryptoHeadroomTx`), which decides
   which buyer spend can pay a seller.
 - Model IDs and display names come from `catalog/models/**` (ADR-002). The
@@ -192,39 +192,30 @@ Contract for routing. Not yet implemented in v0.1.0.
   7 days becomes `system:chronic_failure`. Only
   `POST /v1/seller/offers/{id}/check-again` can reactivate it; `PATCH` cannot.
 
-### SPEC-056-R005 - Seller ledger, instant maturity and Base USDC payouts
+### SPEC-056-R005 - Seller ledger and payouts defer to SPEC-005 Appendix H
 
-The Coordinator ledger in SPEC-005 Appendix H is the only source of truth for
-seller earnings and payouts.
+The Coordinator ledger in SPEC-005 Appendix H is the only normative source for
+seller earnings, payout constants, caps and the payout state machine
+(ADR-002). SPEC-056 adds no ledger rules of its own.
 
-- **Crypto-only finality.** `seller_earnings` accrues only on spend that
-  `debitCryptoHeadroomTx` confirmed as crypto-funded. Stripe-funded, promo and
-  allowance credits never pay a seller. Affiliate commission is not paid on
-  seller-served charges.
-- **Seller share cap.** Seller earnings per charge are clamped to at most 95%
-  of the crypto-eligible buyer USDC (`maxSellerShareBps`), and are zero when
-  the charge is self-dealing or carries no valid seller account and payout
-  address.
-- **Instant maturity.** `SellerEarningMaturityWindow = 0` (`hold_window_hours = 0`).
-  Accrued earnings are available immediately.
-- **Minimum and caps.** A withdrawal needs at least `$1.00` available
-  (`min_payout_credits = 1000000`). Per-transaction, per-seller 24 h and global
-  24 h caps apply. One payout can be in flight per seller.
-- **States:** `queued → submitted → paid`; `queued → failed`; and
-  `submitted → failed` only through the operator runbook (R006). Modes are
-  `sponsored` (default; Malibu broadcasts the transfer from the seller treasury)
-  and `self_submit` (the seller submits a signed EIP-3009 authorization
-  themselves; not implemented). `confirm`
-  requires a matching Base USDC transfer seen by at least two HTTPS RPCs
-  (`VerifyBaseUSDCTransfer`).
-- **Wallet isolation.** `seller_payout_wallets` and
-  `seller_payout_wallet_history` MUST NOT write `account_wallet_links`. A seller
-  payout address grants no buyer login or deposit attribution. Wallet history
-  feeds self-dealing checks (`409 seller_payout_self_dealing`).
-- **Dedicated treasury.** Payouts are sent from
-  `payout.security.seller_treasury_address`, which MUST differ from the provider
-  `payout.security.hot_wallet_address`. If the treasury or verifier is missing
-  or invalid, withdraw fails closed with `503`.
+- Seller earnings and payouts MUST be recorded and settled only through
+  `/internal/seller-ledger/*` as specified in SPEC-005 Appendix H.
+- Any seller-facing surface (R003, Console) MUST read payout minimum, hold
+  window, caps and payout state from that ledger, never from its own copy.
+
+**Informative summary (non-normative; SPEC-005 Appendix H and the code win on
+any difference):** earnings accrue only on crypto-funded spend confirmed by
+`debitCryptoHeadroomTx` (never Stripe, promo or allowance credits) and are
+available immediately (`hold_window_hours = 0`); a withdrawal needs `$1.00`
+available; the seller share is clamped below the crypto-eligible buyer amount;
+per-transaction and 24 h caps apply with one payout in flight per seller;
+payouts go `queued → submitted → paid` (or `failed`) and are confirmed against
+at least two Base RPCs; seller payout wallets never become buyer wallet links;
+payouts are sent from `payout.security.seller_treasury_address`, which differs
+from the provider `payout.security.hot_wallet_address`, and withdraw fails
+closed with `503` when the treasury or verifier is missing. Payout modes are
+`sponsored` (default; Malibu broadcasts from the seller treasury) and
+`self_submit` (seller-submitted EIP-3009 authorization; not implemented).
 
 ### SPEC-056-R006 - Operator deployment checklist and runbook
 

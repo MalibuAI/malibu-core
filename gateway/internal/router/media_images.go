@@ -243,9 +243,26 @@ const mediaFundedTTL = 60 * time.Second
 // journal keeps free/unfunded accounts from holding either. Evidence of money
 // is only a coordinator balance answer, never the optimistic prepaid marker a
 // payment attempt sets. The probe caches its own negative answers.
+var errFundingProbeBusy = errors.New("funding probe busy")
+
+func (s *Server) probeMediaFunded(ctx context.Context, accountID string) (bool, error) {
+	funded, _, semSaturated := s.probePrepaidBalanceStatus(ctx, accountID)
+	if semSaturated {
+		return false, errFundingProbeBusy
+	}
+	if ctx.Err() != nil {
+		return false, ctx.Err()
+	}
+	return funded, nil
+}
+
 func (s *Server) isUnfundedMediaAccount(ctx context.Context, accountID, knownQuotaClass string) (bool, error) {
 	if isInstantSignupAccount(accountID) {
-		return s.isInstantSignupBounded(accountID) && !s.probePrepaidBalanceAndNote(ctx, accountID), nil
+		if !s.isInstantSignupBounded(accountID) {
+			return false, nil
+		}
+		funded, err := s.probeMediaFunded(ctx, accountID)
+		return err == nil && !funded, err
 	}
 	prepaid, err := s.isPrepaidOnlyQuota(ctx, accountID, knownQuotaClass)
 	if err != nil {
@@ -256,7 +273,11 @@ func (s *Server) isUnfundedMediaAccount(ctx context.Context, accountID, knownQuo
 		if v, ok := s.mediaFunded.Load(accountID); ok && now.Before(v.(time.Time)) {
 			return false, nil
 		}
-		if s.probePrepaidBalanceAndNote(ctx, accountID) {
+		funded, err := s.probeMediaFunded(ctx, accountID)
+		if err != nil {
+			return false, err
+		}
+		if funded {
 			s.mediaFunded.Store(accountID, now.Add(mediaFundedTTL))
 			if s.mediaFundedStores.Add(1)%256 == 0 {
 				s.mediaFunded.Range(func(k, v any) bool {
@@ -275,9 +296,13 @@ func (s *Server) isUnfundedMediaAccount(ctx context.Context, accountID, knownQuo
 
 // rejectUnfundedMediaAccount refuses unfunded instant-signup or prepaid-only
 // accounts before they hold job slots or write media journal records, failing
-// closed on storage lookup errors.
+// closed on storage lookup errors or busy probe semaphores.
 func (s *Server) rejectUnfundedMediaAccount(w http.ResponseWriter, r *http.Request, accountID, knownQuotaClass string) bool {
 	unfunded, err := s.isUnfundedMediaAccount(r.Context(), accountID, knownQuotaClass)
+	if errors.Is(err, errFundingProbeBusy) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		writeError(w, http.StatusServiceUnavailable, "server_error", "routed_backend_busy", "Balance verification busy; retry shortly")
+		return true
+	}
 	if err != nil {
 		writeError(w, http.StatusServiceUnavailable, "server_error", "storage_unavailable", "Could not load account quota class")
 		return true
@@ -892,6 +917,9 @@ func (s *Server) runImageJob(w http.ResponseWriter, r *http.Request, job imageJo
 	// transient failures (an identical admit returns the stored hold).
 	var hold mediaBillingHold
 	if berr := s.callMediaBillingRetrying(r.Context(), mediaBillingAdmitPath, admitReq, &hold, mediaBillingRetryWaits); berr != nil {
+		if berr.status == http.StatusPaymentRequired && job.accountID != "" {
+			s.maybeProbeAccountFundingAsync(job.accountID)
+		}
 		if mediaAdmitRefusalIsFinal(berr.coordinatorCode) {
 			s.sealMediaAdmit(job.accountID, job.mediaRequestID)
 			s.rememberMediaRefusal(admitReq, berr)

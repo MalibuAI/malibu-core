@@ -76,7 +76,8 @@ IMAGE_INPUTS = (
 )
 # A change under these paths (or to an image input) makes CI build the images.
 BUILD_TRIGGER_PATHS = (*IMAGE_INPUTS, "deploy/tee", "scripts/check_tee_compose.py", "security/confinement",
-                       ".github/workflows/ci.yml", ".github/workflows/tee-images.yml")
+                       ".github/workflows/ci.yml", ".github/workflows/tee-images.yml",
+                       "scripts/ci/classify_pr_changes.py")
 
 # 1980-01-01T00:00:00Z: a fixed, content-independent timestamp (the earliest
 # date ZIP-style formats can represent), never a commit time.

@@ -158,6 +158,8 @@ class TestGoldenGuards(unittest.TestCase):
                 ".github/workflows/ci.yml",
                 "coordinator/.golangci.yml",
                 "Makefile",
+                "scripts/ci/classify_pr_changes.py",
+                "scripts/tests/test_classify_pr_changes.py",
                 "scripts/golden/verify_specs.py",
                 "scripts/golden/check_drift_lock.py",
                 "scripts/golden/lint_guards.py",

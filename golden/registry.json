@@ -7,6 +7,8 @@
     "docs/adrs/**",
     "Makefile",
     ".github/workflows/ci.yml",
+    "scripts/ci/classify_pr_changes.py",
+    "scripts/tests/test_classify_pr_changes.py",
     "coordinator/.golangci.yml",
     "coordinator/internal/config/**",
     "coordinator/internal/sqliteutil/**",
@@ -26,7 +28,9 @@
     "docs/adrs/ADR-003-golden-paths-require-proof.md",
     "docs/adrs/ADR-004-unbypassable-guards.md",
     "coordinator/.golangci.yml",
-    ".github/workflows/ci.yml"
+    ".github/workflows/ci.yml",
+    "scripts/ci/classify_pr_changes.py",
+    "scripts/tests/test_classify_pr_changes.py"
   ],
   "paths": [
     {

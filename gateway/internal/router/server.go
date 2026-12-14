@@ -2934,10 +2934,12 @@ func gatewayRetryable(code string) bool {
 //     an operator-toggled pause that won't resolve for many seconds.
 var gatewayRetryAfterByCode = map[string]string{
 	"provisional_quota_exceeded": "3600",
-	"public_api_paused":          "30",
-	"demo_paused":                "30",
-	"capacity_signup_closed":     "30",
-	"no_provider_available":      "1",
+	// The gateway refetches media prices at most once a minute after a failure.
+	"media_rate_card_unavailable": "60",
+	"public_api_paused":           "30",
+	"demo_paused":                 "30",
+	"capacity_signup_closed":      "30",
+	"no_provider_available":       "1",
 }
 
 // gatewayTransientRetryAfterSeconds is a modest, bounded backoff hint the

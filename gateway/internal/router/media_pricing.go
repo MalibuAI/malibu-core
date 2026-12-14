@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"math"
 	"net/http"
 	"sort"
@@ -228,7 +229,8 @@ func (s *Server) currentMediaPricing() *mediaPricing {
 		// A panic in the fetch must not leave fetching set, which would
 		// stop every later refresh.
 		defer func() {
-			if recover() != nil {
+			if rec := recover(); rec != nil {
+				slog.Error("media rate card fetch panicked; keeping the last good table", "panic", rec)
 				parsed, definitive = nil, false
 			}
 		}()

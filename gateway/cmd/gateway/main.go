@@ -201,8 +201,10 @@ func main() {
 			slog.Error("CRITICAL seller marketplace startup check failed; seller API and routing stay off", "error", err)
 		} else {
 			gatewayRouter.SetSellerMarket(sm)
+			gatewayRouter.StartSellerReportWorker(ctx, sm)
 			defer func() {
 				gatewayRouter.SetSellerMarket(nil) // stop routing writes first
+				gatewayRouter.DrainSellerReports(sm, 25*time.Second)
 				stopSeller()
 			}()
 			slog.Info("seller marketplace enabled", "db_path", cfg.SellerMarketplace.DBPath, "egress_proxy", cfg.SellerMarketplace.ProxyURL != "")

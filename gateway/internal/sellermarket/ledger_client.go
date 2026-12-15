@@ -25,6 +25,7 @@ const (
 	LedgerPathWithdraw = "/internal/seller-ledger/payouts/withdraw"
 	LedgerPathAccounts = "/internal/seller-ledger/accounts"
 	LedgerPathConfig   = "/internal/seller-ledger/config"
+	LedgerPathFreeze   = "/internal/seller-ledger/freeze"
 
 	DefaultLedgerTimeout = 10 * time.Second
 	MaxLedgerListLimit   = 200
@@ -324,6 +325,61 @@ func (c *LedgerClient) Accounts(ctx context.Context) ([]LedgerAccount, error) {
 		return nil, err
 	}
 	return out.Accounts, nil
+}
+
+// ErrFreezeOperatorOnly is the Coordinator refusing a Gateway freeze of a
+// partner seller: only an operator freezes one.
+var ErrFreezeOperatorOnly = errors.New("seller freeze: partner, operator only")
+
+// FreezeError is any other refused freeze, with the Coordinator's status and
+// code. It never reaches a seller.
+type FreezeError struct {
+	Status int
+	Code   string
+}
+
+func (e *FreezeError) Error() string { return fmt.Sprintf("seller freeze: %d %s", e.Status, e.Code) }
+
+// Freeze asks the Coordinator to freeze a seller for a stolen-key report
+// case (SPEC-056 R009). It is idempotent per (seller, case_id). Its errors
+// are its own and never use the seller-facing passthrough table.
+func (c *LedgerClient) Freeze(ctx context.Context, sellerAccountID, caseID, reason string) error {
+	if c == nil {
+		return &FreezeError{Status: http.StatusServiceUnavailable, Code: "no_ledger"}
+	}
+	token := strings.TrimSpace(c.token())
+	if token == "" || strings.TrimSpace(sellerAccountID) == "" {
+		return &FreezeError{Status: http.StatusServiceUnavailable, Code: "no_token"}
+	}
+	raw, err := json.Marshal(map[string]string{"seller_account_id": sellerAccountID, "case_id": caseID, "reason": reason})
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+LedgerPathFreeze, bytes.NewReader(raw))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return &FreezeError{Status: 0, Code: "transport"}
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, maxLedgerResponseBytes))
+	if resp.StatusCode == http.StatusOK {
+		return nil
+	}
+	var env struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	_ = json.Unmarshal(body, &env)
+	if resp.StatusCode == http.StatusForbidden && env.Error.Code == "seller_freeze_operator_only" {
+		return ErrFreezeOperatorOnly
+	}
+	return &FreezeError{Status: resp.StatusCode, Code: env.Error.Code}
 }
 
 // Config reads the ledger's holds and payout caps (R006 item 7 startup gate).

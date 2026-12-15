@@ -41,6 +41,7 @@ type sellerAPIEnv struct {
 	accounts []map[string]any // GET accounts rows
 	summary  map[string]any   // extra summary fields
 	ledger   []map[string]any // ledger request bodies, by path suffix in "path"
+	freeze   map[string]int   // scripted freeze status by seller (403 = partner)
 	probes   atomic.Int32     // provider calls
 	provider string
 	model    string
@@ -94,6 +95,17 @@ func newSellerAPIEnvGitHub(t *testing.T, enabled bool, githubID string) *sellerA
 			writeJSON(w, http.StatusOK, map[string]any{"accounts": e.accounts})
 		case sellermarket.LedgerPathPayouts:
 			writeJSON(w, http.StatusOK, map[string]any{"payouts": []any{map[string]any{"payout_id": "sp_1", "seller_account_id": acct, "amount_credits": 1_000_000, "status": "paid", "tx_hash": "0xabc"}}})
+		case sellermarket.LedgerPathFreeze:
+			switch e.freeze[acct] {
+			case http.StatusForbidden:
+				writeError(w, http.StatusForbidden, "permission_error", "seller_freeze_operator_only", "partner")
+			case http.StatusConflict:
+				writeError(w, http.StatusConflict, "invalid_request_error", "seller_void_case_conflict", "conflict")
+			case http.StatusServiceUnavailable:
+				writeError(w, http.StatusServiceUnavailable, "server_error", "seller_accounts_unavailable", "not seeded")
+			default:
+				writeJSON(w, http.StatusOK, map[string]any{"seller_account_id": acct, "frozen": true})
+			}
 		case sellermarket.LedgerPathWithdraw:
 			writeJSON(w, http.StatusOK, map[string]any{"payout_id": "sp_2", "seller_account_id": acct, "amount_credits": 2_500_000, "status": "queued", "payout_address": e.wallet})
 		default:
@@ -133,6 +145,11 @@ func newSellerAPIEnvGitHub(t *testing.T, enabled bool, githubID string) *sellerA
 	}
 	h, gw, _, cfg := newTestHarnessConfig(t, fakeOAuth{identity: auth.OAuthIdentity{ProviderUserID: githubID, Scopes: []string{"read:user"}}}, testRouterBackendConfig(coord.URL, prov.URL), opts...)
 	e.h = h
+	if e.sm != nil {
+		wctx, stop := context.WithCancel(context.Background())
+		t.Cleanup(stop)
+		e.srv.StartSellerReportWorker(wctx, e.sm)
+	}
 	e.console = createAccountAndKey(t, gw, cfg, "acct_seller_console")
 	if err := gw.AddAccountIdentity(context.Background(), storage.AccountIdentity{AccountID: "acct_seller_console", Provider: "github", ProviderUserID: "777", CreatedAt: fixedNow()}); err != nil {
 		t.Fatal(err)
@@ -919,5 +936,209 @@ func TestSellerDenyListRoutes(t *testing.T) {
 	}
 	if status, out := e.do(t, http.MethodPost, "/admin/seller/denylist/remove", op, map[string]any{"key_fingerprint": fps[0], "reason": "rotated"}); status != http.StatusNotFound {
 		t.Fatalf("second remove: %d %v", status, out)
+	}
+}
+
+// SPEC-056 R008/R009 report route: no auth, bounded body, 202 whether or
+// not the key is listed; a match stops the offers, freezes the open seller
+// through the Coordinator and blocks the key on discover and create. The
+// operator deny-list routes need the operator bearer.
+func TestSellerStolenKeyReportRoute(t *testing.T) {
+	e := newSellerAPIEnv(t, true)
+	e.pickProvider(t)
+	e.bindConsoleWallet(t)
+	body := map[string]any{"provider_id": e.provider, "api_key": sellerAPIKey, "models": []string{e.model}, "pricing_mode": "cost_multiplier", "cost_multiplier": 0.9}
+	status, created := e.do(t, http.MethodPost, "/v1/seller/offers/bulk", e.console, body)
+	if status != http.StatusCreated {
+		t.Fatalf("create: %d %v", status, created)
+	}
+	offerID, _ := created["offers"].([]any)[0].(map[string]any)["id"].(string)
+
+	for _, bad := range []any{map[string]any{"provider_id": e.provider}, map[string]any{"provider_id": "nope", "api_key": sellerAPIKey}, map[string]any{"provider_id": e.provider, "api_key": sellerAPIKey, "x": 1}} {
+		if status, out := e.do(t, http.MethodPost, "/v1/seller/reports/stolen-key", "", bad); status != http.StatusBadRequest {
+			t.Fatalf("bad report %v: %d %v", bad, status, out)
+		}
+	}
+	if status, _ := e.do(t, http.MethodPost, "/v1/seller/reports/stolen-key?api_key=x", "", nil); status != http.StatusBadRequest {
+		t.Fatalf("query report: %d", status)
+	}
+	// An unknown key gets the same answer.
+	if status, out := e.do(t, http.MethodPost, "/v1/seller/reports/stolen-key", "", map[string]any{"provider_id": e.provider, "api_key": "sk-provider-other-0123456789"}); status != http.StatusAccepted || out["received"] != true {
+		t.Fatalf("unknown key report: %d %v", status, out)
+	}
+	if status, out := e.do(t, http.MethodPost, "/v1/seller/reports/stolen-key", "", map[string]any{"provider_id": e.provider, "api_key": sellerAPIKey}); status != http.StatusAccepted || out["received"] != true {
+		t.Fatalf("report: %d %v", status, out)
+	}
+	op := e.srv.cfg.Coordinator.OperatorKey
+	deadline := time.Now().Add(5 * time.Second)
+	var freeze map[string]any
+	var cases []any
+	for time.Now().Before(deadline) {
+		_, out := e.do(t, http.MethodGet, "/admin/seller/reports", op, nil)
+		cases, _ = out["cases"].([]any)
+		if len(cases) == 1 && cases[0].(map[string]any)["status"] == sellermarket.ReportActionDone {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	e.mu.Lock()
+	for _, b := range e.ledger {
+		if b["path"] == sellermarket.LedgerPathFreeze {
+			freeze = b
+		}
+	}
+	e.mu.Unlock()
+	if freeze == nil || freeze["seller_account_id"] != "acct_seller_console" || freeze["reason"] != sellerReportFreezeReason || !strings.HasPrefix(fmt.Sprint(freeze["case_id"]), "skr_") {
+		t.Fatalf("freeze call = %v", freeze)
+	}
+	if len(cases) != 1 || cases[0].(map[string]any)["status"] != sellermarket.ReportActionDone {
+		t.Fatalf("cases = %v", cases)
+	}
+	if o, _ := e.sm.Store.GetOffer(context.Background(), offerID); o.Status != sellermarket.OfferStatusReported {
+		t.Fatalf("offer status = %s", o.Status)
+	}
+	discover := map[string]any{"provider_id": e.provider, "api_key": sellerAPIKey, "models": []string{e.model}}
+	for path, b := range map[string]any{"/v1/seller/discover": discover, "/v1/seller/offers/bulk": body} {
+		if status, out := e.do(t, http.MethodPost, path, e.console, b); status != http.StatusForbidden || errCode(out) != "credential_reported" {
+			t.Fatalf("%s with reported key: %d %v", path, status, out)
+		}
+	}
+	if status, out := e.do(t, http.MethodPatch, "/v1/seller/offers/"+offerID, e.console, map[string]any{"status": "active"}); status != http.StatusForbidden || errCode(out) != "credential_reported" {
+		t.Fatalf("reactivate: %d %v", status, out)
+	}
+
+	// Operator routes.
+	if status, _ := e.do(t, http.MethodGet, "/admin/seller/reports", e.console, nil); status != http.StatusUnauthorized && status != http.StatusForbidden {
+		t.Fatalf("reports without operator auth: %d", status)
+	}
+	status, out := e.do(t, http.MethodGet, "/admin/seller/reports", op, nil)
+	cases, _ = out["cases"].([]any)
+	if status != http.StatusOK || len(cases) != 1 || cases[0].(map[string]any)["status"] != sellermarket.ReportActionDone {
+		t.Fatalf("reports: %d %v", status, out)
+	}
+	fp, _ := cases[0].(map[string]any)["key_fingerprint"].(string)
+	if status, out := e.do(t, http.MethodPost, "/admin/seller/denylist/remove", op, map[string]any{"key_fingerprint": fp, "reason": "test clear"}); status != http.StatusOK {
+		t.Fatalf("remove: %d %v", status, out)
+	}
+	if status, out := e.do(t, http.MethodPost, "/admin/seller/denylist", op, map[string]any{"api_keys": []string{"sk-leaked-key-0123456789"}}); status != http.StatusOK || out["imported"] != 1.0 {
+		t.Fatalf("import: %d %v", status, out)
+	}
+	if status, out := e.do(t, http.MethodPost, "/v1/seller/discover", e.console, map[string]any{"provider_id": e.provider, "api_key": "sk-leaked-key-0123456789", "models": []string{e.model}}); status != http.StatusForbidden || errCode(out) != "credential_reported" {
+		t.Fatalf("discover imported key: %d %v", status, out)
+	}
+
+	// Per-IP rate limit.
+	limited := false
+	for i := 0; i < sellerMaxReportsPerMinute+2; i++ {
+		if status, _ := e.do(t, http.MethodPost, "/v1/seller/reports/stolen-key", "", map[string]any{"provider_id": e.provider, "api_key": "sk-provider-other-0123456789"}); status == http.StatusTooManyRequests {
+			limited = true
+		}
+	}
+	if !limited {
+		t.Fatal("report route not rate limited")
+	}
+	// Once shutdown drains report work, new reports get 503, not a 202
+	// that could be lost.
+	e.srv.DrainSellerReports(e.sm, time.Second)
+	if status, out := e.doWith(t, http.MethodPost, "/v1/seller/reports/stolen-key", "", map[string]string{"X-Real-IP": "192.0.2.77"}, map[string]any{"provider_id": e.provider, "api_key": "sk-provider-other-0123456789"}); status != http.StatusServiceUnavailable || errCode(out) != "reports_busy" {
+		t.Fatalf("report during shutdown: %d %v", status, out)
+	}
+}
+
+// The report worker: a partner refusal and an imported key need review, a
+// failing freeze stays pending and pages an hour after the report.
+func TestSellerReportWorkerOutcomes(t *testing.T) {
+	e := newSellerAPIEnv(t, true)
+	ctx := context.Background()
+	st := e.sm.Store
+	base := time.Now().UTC()
+	e.srv.now = func() time.Time { return base }
+	e.freeze = map[string]int{"acct_partner": http.StatusForbidden, "acct_unseeded": http.StatusServiceUnavailable, "acct_conflict": http.StatusConflict}
+	mk := func(id, acct, fp string) {
+		o := sellermarket.Offer{ID: id, SellerAccountID: acct, ProviderID: "openai", BaseURL: "https://api.openai.com/v1", RouteKind: "openai", Model: "gpt-5.1", UpstreamModel: "gpt-5.1", EncryptedKey: "enc", KeyFingerprint: fp, KeyLast4: "1234"}
+		if _, err := st.CreateOffer(ctx, o); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mk("off_o", "acct_open", "fp_o")
+	mk("off_p", "acct_partner", "fp_p")
+	mk("off_u", "acct_unseeded", "fp_u")
+	mk("off_i", "acct_imported", "fp_i")
+	mk("off_c", "acct_conflict", "fp_c")
+	if _, err := st.ImportDenied(ctx, []string{"fp_i"}, base); err != nil {
+		t.Fatal(err)
+	}
+	for _, fp := range []string{"fp_o", "fp_p", "fp_u", "fp_i", "fp_c"} {
+		if _, _, err := st.RecordStolenKeyReport(ctx, "openai", fp, "203.0.113.9", base); err != nil {
+			t.Fatal(err)
+		}
+	}
+	status := func() map[string]string {
+		list, err := st.ListReportActions(ctx, "", 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := map[string]string{}
+		for _, a := range list {
+			out[a.SellerAccountID] = a.Status
+		}
+		return out
+	}
+	e.srv.workSellerReports(ctx, e.sm)
+	want := map[string]string{"acct_open": sellermarket.ReportActionDone, "acct_partner": sellermarket.ReportActionNeedsReview,
+		"acct_unseeded": sellermarket.ReportActionPending, "acct_imported": sellermarket.ReportActionNeedsReview,
+		"acct_conflict": sellermarket.ReportActionNeedsReview}
+	if got := status(); fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("after first pass = %v, want %v", got, want)
+	}
+	// Not retried within the minute.
+	e.srv.workSellerReports(ctx, e.sm)
+	list, _ := st.ListReportActions(ctx, sellermarket.ReportActionPending, 0)
+	if len(list) != 1 || list[0].Attempts != 1 {
+		t.Fatalf("pending = %+v", list)
+	}
+	// An hour on, the still-failing freeze pages.
+	e.srv.now = func() time.Time { return base.Add(sellerReportPageAfter + time.Minute) }
+	e.srv.workSellerReports(ctx, e.sm)
+	if got := status()["acct_unseeded"]; got != sellermarket.ReportActionNeedsReview {
+		t.Fatalf("failing freeze after an hour = %s", got)
+	}
+}
+
+// The report limiter: per-IP and per-net budgets, and a full table evicts
+// instead of locking every new reporter out.
+func TestSellerReportLimiter(t *testing.T) {
+	var rw reportWorker
+	now := time.Now()
+	for i := 0; i < sellerMaxReportsPerMinute; i++ {
+		if !rw.allow("203.0.113.9", now) {
+			t.Fatalf("report %d refused", i)
+		}
+	}
+	if rw.allow("203.0.113.9", now) {
+		t.Fatal("per-IP budget not enforced")
+	}
+	if !rw.allow("203.0.113.9", now.Add(61*time.Second)) {
+		t.Fatal("budget not restored after a minute")
+	}
+	var net reportWorker
+	allowed := 0
+	for i := 0; i < 40; i++ {
+		if net.allow(fmt.Sprintf("198.51.100.%d", i), now) {
+			allowed++
+		}
+	}
+	if allowed != sellerMaxReportsPerNetMinute {
+		t.Fatalf("per-net budget allowed %d", allowed)
+	}
+	var flood reportWorker
+	for i := 0; i < sellerReportLimiterEntries; i++ {
+		flood.allow(fmt.Sprintf("2001:db8:%x::1", i), now)
+	}
+	if !flood.allow("192.0.2.1", now) {
+		t.Fatal("a full table locked out a new reporter")
+	}
+	if len(flood.hits) > sellerReportLimiterEntries {
+		t.Fatalf("table grew to %d", len(flood.hits))
 	}
 }

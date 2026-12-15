@@ -17860,12 +17860,15 @@
         "gateway/internal/sellermarket/store.go:CreateOffer",
         "gateway/internal/sellermarket/store.go:UpdateOffer",
         "gateway/internal/sellermarket/store.go:ListActiveOffers",
+        "gateway/internal/sellermarket/orderbook.go:putStored",
+        "gateway/internal/sellermarket/denylist.go:ListDenied",
         "gateway/internal/router/seller_denylist.go:handleAdminSellerDenylistRemove",
         "gateway/internal/router/seller_denylist.go:sellerDenied",
         "gateway/internal/router/seller_denylist.go:handleAdminSellerDenylist"
       ],
       "tests": [
         "gateway/internal/sellermarket/denylist_test.go:TestCredentialDenyListStore",
+        "gateway/internal/sellermarket/denylist_test.go:TestOrderBookSkipsDeniedKeys",
         "gateway/internal/router/seller_api_test.go:TestSellerDenyListRoutes"
       ],
       "journeys": [],
@@ -17887,7 +17890,11 @@
         "coordinator/internal/billing/seller_freeze.go:VoidSellerEarnings",
         "coordinator/internal/billing/seller_ledger.go:sellerBalancesFullTx",
         "coordinator/internal/payout/seller_worker.go:send",
-        "gateway/internal/router/seller_api_ledger.go:frozenCode"
+        "gateway/internal/router/seller_api_ledger.go:frozenCode",
+        "gateway/internal/router/seller_reports.go:handleSellerStolenKeyReport",
+        "gateway/internal/router/seller_reports.go:workSellerReports",
+        "gateway/internal/sellermarket/reports.go:RecordStolenKeyReport",
+        "gateway/internal/sellermarket/ledger_client.go:Freeze"
       ],
       "tests": [
         "coordinator/internal/billing/seller_freeze_test.go:TestSellerFreezeSavesPreFreezeOnceAndBlocksPayouts",
@@ -17898,7 +17905,12 @@
         "coordinator/internal/payout/seller_worker_test.go:TestSellerWorkerFrozenSellerFailsQueuedWithoutBroadcast",
         "coordinator/internal/routedbilling/seller_ledger_http_test.go:TestSellerLedgerHTTPTracksAndAuth",
         "gateway/internal/router/seller_api_test.go:TestSellerAPIFrozenVisibility",
-        "gateway/internal/sellermarket/ledger_client_reads_test.go:TestLedgerClientAccountsConfigAndFrozen"
+        "gateway/internal/sellermarket/ledger_client_reads_test.go:TestLedgerClientAccountsConfigAndFrozen",
+        "gateway/internal/sellermarket/reports_test.go:TestStolenKeyReportStore",
+        "gateway/internal/sellermarket/reports_test.go:TestReportActionClaimAndFinish",
+        "gateway/internal/router/seller_api_test.go:TestSellerStolenKeyReportRoute",
+        "gateway/internal/router/seller_api_test.go:TestSellerReportWorkerOutcomes",
+        "gateway/internal/router/seller_api_test.go:TestSellerReportLimiter"
       ],
       "journeys": [],
       "evidence": [],
@@ -17906,7 +17918,7 @@
         "verdict": "DECISION_REQUIRED",
         "owner": "@Augustas11",
         "issue": "https://github.com/Augustas11/macprovider/issues/2804",
-        "rationale": "Contract added in SPEC-056 v0.4.0 with SPEC-005 Appendix H.1: the unauthenticated stolen-key report route (offers go system:reported, key deny-listed, operator case), automatic freeze for open sellers only (partners are paged to an operator), and operator-only void of unpaid earnings. The Coordinator freeze, unfreeze and void (SPEC-005 H.1 v0.6.44) are implemented; the Gateway report route and automatic freeze are not."
+        "rationale": "Contract added in SPEC-056 v0.4.0 with SPEC-005 Appendix H.1: the unauthenticated stolen-key report route (offers go system:reported, key deny-listed, operator case), automatic freeze for open sellers only (partners are paged to an operator), and operator-only void of unpaid earnings. The Coordinator freeze, unfreeze and void (SPEC-005 H.1 v0.6.44) are implemented; the Gateway report route and automatic freeze are on main, not deployed (v0.4.9). The freeze notice email is not implemented."
       }
     }
   ]

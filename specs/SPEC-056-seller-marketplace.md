@@ -1,6 +1,6 @@
 # SPEC-056 - Seller API-Key & Quota Marketplace
 
-**Version:** 0.4.8
+**Version:** 0.4.9
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/MalibuAI/malibu-core/issues/212
@@ -9,7 +9,7 @@ Issue: https://github.com/MalibuAI/malibu-core/issues/212
 {
   "spec_id": "SPEC-056",
   "title": "Seller API-Key & Quota Marketplace",
-  "version": "0.4.8",
+  "version": "0.4.9",
   "path": "specs/SPEC-056-seller-marketplace.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -26,7 +26,7 @@ Issue: https://github.com/MalibuAI/malibu-core/issues/212
     "verdict": "DECISION_REQUIRED",
     "owner": "@Augustas11",
     "issue": "https://github.com/Augustas11/macprovider/issues/2804",
-    "rationale": "SPEC-056 v0.4.8: the Gateway R008 deny list is on main, not deployed. v0.4.7 lists in GET /v1/seller/providers only providers a seller can use now (R002). v0.4.6: the vault, allowlist, prober, order book, seller routing, /v1/seller/* routes and startup wiring (seller_marketplace.enabled, seller_marketplace_off kill switch) are on main with the Coordinator seller ledger (SPEC-005 Appendix H). v0.4.1 permits self_serve: true in prod under the open-beta override. v0.4.0 adds partner and open tracks, trust levels, holds and ceilings (R007), R008 and R009. On main, not deployed: the Coordinator tracks, holds and caps (v0.4.2), freeze, unfreeze and void (v0.4.3), the moving-up job (v0.4.4), the Gateway ledger reads with the seller-facing frozen flag (v0.4.5), and the Gateway order book use of R007 with ceilings and the self_serve startup gate (v0.4.6). Not implemented: R008 provider-account binding and the R009 stolen-key report route."
+    "rationale": "SPEC-056 v0.4.9: the Gateway R009 stolen-key report route and automatic freeze are on main, not deployed. v0.4.8: the Gateway R008 deny list is on main, not deployed. v0.4.7 lists in GET /v1/seller/providers only providers a seller can use now (R002). v0.4.6: the vault, allowlist, prober, order book, seller routing, /v1/seller/* routes and startup wiring (seller_marketplace.enabled, seller_marketplace_off kill switch) are on main with the Coordinator seller ledger (SPEC-005 Appendix H). v0.4.1 permits self_serve: true in prod under the open-beta override. v0.4.0 adds partner and open tracks, trust levels, holds and ceilings (R007), R008 and R009. On main, not deployed: the Coordinator tracks, holds and caps (v0.4.2), freeze, unfreeze and void (v0.4.3), the moving-up job (v0.4.4), the Gateway ledger reads with the seller-facing frozen flag (v0.4.5), and the Gateway order book use of R007 with ceilings and the self_serve startup gate (v0.4.6). Not implemented: R008 provider-account binding and the R009 freeze notice email."
   }
 }
 ```
@@ -66,7 +66,7 @@ change to buyer pricing.
 | Leaked-key deny list (Gateway) | on `main`, not deployed (v0.4.8) | R008; `gateway/internal/sellermarket/denylist.go`, `gateway/internal/router/seller_denylist.go` |
 | Provider-account binding, credential groups by account | not implemented | R008 |
 | Seller freeze, unfreeze, void of unpaid earnings (Coordinator) | on `main`, not deployed | R009; SPEC-005 Appendix H.1; `coordinator/internal/billing/seller_freeze.go` |
-| Stolen-key report route, automatic freeze (Gateway) | not implemented | R009 |
+| Stolen-key report route, automatic freeze (Gateway) | on `main`, not deployed (v0.4.9); freeze notice email not implemented | R009; `gateway/internal/router/seller_reports.go`, `gateway/internal/sellermarket/reports.go` |
 
 ## 2. Dependencies and authority
 
@@ -585,7 +585,8 @@ fingerprint.
 ### SPEC-056-R009 - Stolen-key reports, freeze and void
 
 Contract added in v0.4.0. The Coordinator freeze, unfreeze and void are
-implemented (v0.4.3); the report route is not. The freeze and void states
+implemented (v0.4.3); the Gateway report route and automatic freeze are on
+`main`, not deployed (v0.4.9). The freeze notice email is not implemented. The freeze and void states
 are owned by SPEC-005 Appendix H.
 
 - **Case IDs.** The Gateway mints a fresh random `case_id` for each report
@@ -602,19 +603,25 @@ are owned by SPEC-005 Appendix H.
   only to compute its fingerprint and MUST then be discarded: never stored,
   logged or returned.
 - **No disclosure.** The response MUST be `202 {"received": true}` whether or
-  not the key was listed, so the route cannot be used to test keys.
+  not the key was listed, so the route cannot be used to test keys. Only
+  load, never the key, may refuse a well-formed report: `429 rate_limited`
+  over the per-IP or per-net budget and `503 reports_busy` while too many
+  reports are recording or the Gateway is shutting down; the reporter
+  retries.
 - **On a match**, within one order-book reload, for every seller: every offer
   with that fingerprint goes inactive with status `system:reported`, the
   fingerprint goes on the deny list (R008), a retained report-history record
   keyed by `(provider_id, key_fingerprint)` is written (independent of active
   deny-list membership), and an operator case is opened.
-  - **Deduplication (no repeat-freeze loop).** Before mutating any offer or
-    account state, the handler checks the retained `(provider_id, key_fingerprint)`
-    report-history record. If a prior report exists for that fingerprint (even
-    if an operator later removed it from the R008 deny list or the seller
-    deleted the old offers), the route returns `202 {"received": true}` as a
-    no-op without re-freezing the seller or opening duplicate cases, so an old
-    or previously cleared key cannot be replayed to keep an account frozen.
+  - **Deduplication (no repeat-freeze loop).** A seller gets at most one
+    case per key fingerprint, whatever `provider_id` the report names and
+    even if an operator later removed the key from the R008 deny list. A
+    replay therefore never re-freezes a cleared seller or opens duplicate
+    cases, while a different seller who later lists the same key still gets
+    a case when it is reported. A seller that deleted its offers before the
+    report still counts as a holder.
+  - A key an operator imported (R008) before any report pages an operator
+    instead of freezing, since the operator chose not to freeze for it.
   - An `open` seller's account is also frozen (SPEC-005 Appendix H) and set
     to `new` (R007) while operator review runs (intentional because possession of
     the full plaintext key proves the credential escaped private custody and
@@ -687,6 +694,15 @@ None yet.
 
 ## 8. Changelog and history
 
+- 0.4.9 (2026-12-16): The Gateway R009 report route is on `main`, not
+  deployed. It answers `202` before doing the work, rate-limited per IP and
+  per wider net. A report of a key any seller holds or once held stops every
+  offer with it, deny-lists it, keeps the history row and opens one case per
+  holder without one for that key, with its own random `case_id`. A case
+  freezes through the Coordinator (a partner is refused there and paged),
+  retries each minute and pages if the freeze still fails an hour after the
+  report; a key imported first pages. Paged cases are `needs_review` in
+  `GET /admin/seller/reports`. Dedup is per seller and key (R009).
 - 0.4.8 (2026-12-16): The Gateway R008 deny list is on `main`, not
   deployed. Discover, create and reactivation refuse a listed key with
   `403 credential_reported`; the create insert checks the list in the same

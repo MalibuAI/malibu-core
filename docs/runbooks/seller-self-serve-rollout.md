@@ -139,10 +139,52 @@ again once the new image serves (the new image already keeps them out of
 routing, but lifting the entry would let them route):
 `UPDATE seller_offers SET status = 'system:reported' WHERE status != 'system:reported' AND key_fingerprint IN (SELECT key_fingerprint FROM seller_credential_denylist WHERE removed_at = '')`.
 
-## 7. Rollback
+## 7. Stolen-key reports (R009)
+
+Anyone holding a provider key can report it with
+`POST /v1/seller/reports/stolen-key` `{"provider_id", "api_key"}`. The answer
+is `202 {"received": true}` whether or not the key is listed; the work runs
+after it. Only load refuses a well-formed report: `429` over the per-IP or
+per-net budget, `503 reports_busy` with 16 reports recording or during
+shutdown (watch `gateway_seller_key_reports_busy_total`). When any seller
+holds or once held the key (deleting the offer does not hide it), its offers
+go `system:reported`, the key is deny-listed, and each holder without a case
+for that key gets one:
+
+- The case freezes the seller through the Coordinator (log WARN
+  `seller frozen by stolen-key report`). A partner is refused there and the
+  case pages. A failing freeze retries every minute and pages an hour after
+  the report. A key an operator imported first pages instead of freezing.
+- A page logs `CRITICAL: seller stolen-key report needs operator review`
+  and sets the case to `needs_review`.
+
+`GET /admin/seller/reports?status=needs_review` (operator bearer) lists cases
+waiting for an operator; `status=pending` lists freezes still retrying.
+The list is history: there is no route to close a case, so note the outcome
+in the incident record. Each
+case shows `case_id`, seller, action, attempts, last error and the reporter
+IP bucket. A seller never gets a second case for the same key, even after its
+entry is removed. To clear a mistaken report: unfreeze in the Coordinator
+(optionally restoring the level), then remove the deny-list entry
+(section 6). Watch `gateway_seller_key_reports_record_failed_total` (reports
+lost after retries), `gateway_seller_key_report_freeze_retries_total` and
+`gateway_seller_key_reports_paged_total`.
+
+Rollout: ship the Coordinator with the freeze route to every colour first,
+and publish the route only once every Gateway colour runs this image (an
+older one answers 404). Ingress MUST NOT log the query string or body for
+`/v1/seller/reports/`: check the access log format omits `$args` and
+`$request_uri` there, or turn logging off for that location. While the
+seller kill switch is on, the route answers 503 and pending cases keep
+working.
+
+## 8. Rollback
 
 After a rollback the deny list is not enforced and sellers can reactivate
 stopped offers; run the check in section 6 once the new image serves again.
+While an older image serves, reports get 404, pending cases wait, and an
+offer deleted there leaves no holder record, so a later report of that key
+cannot reach the seller who deleted it.
 
 Repin the previous Gateway image. Older images ignore
 `open_daily_ceiling_usd` and gate by `partner_accounts` again. The new spend

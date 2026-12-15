@@ -6,6 +6,7 @@ import {
   checkFeeMultiplier,
   checkSpendableBalance,
   classifyRunnerError,
+  estimateOpenFeeWei,
   feeMultiplierToFixedU128,
   flopToWeiBigInt,
   normalizeSessionOutput,
@@ -90,27 +91,42 @@ export async function executeRunnerInput(input, deps = {}) {
     client = await sdk.FlopClient.createWithKeypair(rpc, pair, createOpts);
     const api = client.api;
 
-    const escrowFlop = Number(input.escrowFlop ?? 5);
-    const floorFlop = Number(input.balanceFloorFlop ?? 0);
-    if (api?.query?.system?.account) {
-      const accountInfo = await api.query.system.account(pair.address);
-      const spendableWei = extractSpendableWei(accountInfo);
-      const balCheck = checkSpendableBalance(spendableWei, escrowFlop, floorFlop);
-      if (!balCheck.ok) {
-        throw new BridgeStopError(
-          "insufficient_balance",
-          "FLOP buyer wallet balance is below required escrow and floor",
-          false,
-        );
-      }
-    }
-
     const maxFeeMultiplier = Number(input.maxFeeMultiplier ?? 1.5);
     if (api?.query?.transactionPayment?.nextFeeMultiplier) {
       const currentMultiplierRaw = await api.query.transactionPayment.nextFeeMultiplier();
       const feeCheck = checkFeeMultiplier(currentMultiplierRaw?.toString?.() ?? currentMultiplierRaw, maxFeeMultiplier);
       if (!feeCheck.ok) {
         throw new BridgeStopError("fee_too_high", "FLOP fee multiplier exceeds configured limit", false);
+      }
+    }
+
+    const escrowFlop = Number(input.escrowFlop ?? 5);
+    const floorFlop = Number(input.balanceFloorFlop ?? 0);
+    if (api?.query?.system?.account) {
+      // Reserve the estimated open fee too: an open that cannot cover escrow
+      // after fees fails on-chain but still pays the congestion-scaled fee.
+      // A real chain API always exposes api.tx; only bare test doubles omit it.
+      let feeReserveWei = 0n;
+      if (api?.tx) {
+        const { feeWei, failed } = await estimateOpenFeeWei(api, pair.address);
+        if (feeWei === null) {
+          throw new BridgeStopError(
+            "fee_too_high",
+            `FLOP channel open fee could not be estimated (${failed.join(", ")}); refusing to open`,
+            false,
+          );
+        }
+        feeReserveWei = feeWei;
+      }
+      const accountInfo = await api.query.system.account(pair.address);
+      const spendableWei = extractSpendableWei(accountInfo);
+      const balCheck = checkSpendableBalance(spendableWei, escrowFlop, floorFlop, feeReserveWei);
+      if (!balCheck.ok) {
+        throw new BridgeStopError(
+          "insufficient_balance",
+          "FLOP buyer wallet balance is below required escrow, floor and open fee",
+          false,
+        );
       }
     }
 

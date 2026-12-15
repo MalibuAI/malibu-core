@@ -733,11 +733,11 @@ class ProdComposeTest(unittest.TestCase):
                 errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
                 self.assertTrue(any("allow_shared_egress" in e for e in errs), errs)
 
-    def test_prod_requires_self_serve_off_and_partner_env(self) -> None:
-        target = "  self_serve: false\n"
+    def test_prod_requires_explicit_self_serve_bool_and_partner_env(self) -> None:
+        target = "  self_serve: true\n"
         for variant, want in (
-            ("  self_serve: true\n", "self_serve: false"),
-            ("", "self_serve: false"),
+            ('  self_serve: "true"\n', "explicit boolean"),
+            ("", "explicit boolean"),
         ):
             with self.subTest(variant=variant.strip() or "missing"):
                 prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()
@@ -746,6 +746,12 @@ class ProdComposeTest(unittest.TestCase):
                 prod_doc["services"]["config-init"]["environment"]["GATEWAY_YAML_TEMPLATE"] = prod_doc["x-malibu-templates"]["gateway_yaml"]
                 errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
                 self.assertTrue(any(want in e for e in errs), errs)
+
+        prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()
+        prod_doc["x-malibu-templates"]["gateway_yaml"] = prod_doc["x-malibu-templates"]["gateway_yaml"].replace(target, "  self_serve: false\n")
+        prod_doc["services"]["config-init"]["environment"]["GATEWAY_YAML_TEMPLATE"] = prod_doc["x-malibu-templates"]["gateway_yaml"]
+        errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
+        self.assertFalse(any("self_serve" in e for e in errs), errs)
 
         prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()
         del prod_doc["services"]["gateway"]["environment"]["MALIBU_SELLER_PARTNER_ACCOUNTS"]

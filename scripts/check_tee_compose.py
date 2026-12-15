@@ -1761,9 +1761,10 @@ def check_prod(
                 errors.append("docker-compose.prod.yaml: seller_marketplace must include 'proxy_url: env:MALIBU_SELLER_EGRESS_PROXY_URL'")
             if "allow_shared_egress" in sm_cfg and sm_cfg.get("allow_shared_egress") is not False:
                 errors.append("docker-compose.prod.yaml: seller_marketplace must not set allow_shared_egress: true")
-            # SPEC-056-R006 item 7: self-serve stays off in prod TEE compose.
-            if sm_cfg.get("self_serve") is not False:
-                errors.append("docker-compose.prod.yaml: seller_marketplace must include 'self_serve: false' (SPEC-056-R006 item 7)")
+            # SPEC-056-R006 item 7: prod TEE compose must set self_serve explicitly
+            # (false during partner-only mode, or true under the open-beta override).
+            if not isinstance(sm_cfg.get("self_serve"), bool):
+                errors.append("docker-compose.prod.yaml: seller_marketplace must set 'self_serve' to an explicit boolean (SPEC-056-R006 item 7)")
             if sm_cfg.get("partner_accounts") != "env:MALIBU_SELLER_PARTNER_ACCOUNTS":
                 errors.append("docker-compose.prod.yaml: seller_marketplace must include 'partner_accounts: env:MALIBU_SELLER_PARTNER_ACCOUNTS'")
 

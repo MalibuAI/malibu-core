@@ -1,6 +1,6 @@
 # SPEC-056 - Seller API-Key & Quota Marketplace
 
-**Version:** 0.4.6
+**Version:** 0.4.7
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/MalibuAI/malibu-core/issues/212
@@ -9,7 +9,7 @@ Issue: https://github.com/MalibuAI/malibu-core/issues/212
 {
   "spec_id": "SPEC-056",
   "title": "Seller API-Key & Quota Marketplace",
-  "version": "0.4.6",
+  "version": "0.4.7",
   "path": "specs/SPEC-056-seller-marketplace.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -26,7 +26,7 @@ Issue: https://github.com/MalibuAI/malibu-core/issues/212
     "verdict": "DECISION_REQUIRED",
     "owner": "@Augustas11",
     "issue": "https://github.com/Augustas11/macprovider/issues/2804",
-    "rationale": "SPEC-056 v0.4.6: the vault, allowlist, prober, order book, seller routing, /v1/seller/* routes and startup wiring (seller_marketplace.enabled, seller_marketplace_off kill switch) are on main with the Coordinator seller ledger (SPEC-005 Appendix H). v0.4.1 permits self_serve: true in prod under the open-beta override. v0.4.0 adds partner and open tracks, trust levels, holds and ceilings (R007), R008 and R009. On main, not deployed: the Coordinator tracks, holds and caps (v0.4.2), freeze, unfreeze and void (v0.4.3), the moving-up job (v0.4.4), the Gateway ledger reads with the seller-facing frozen flag (v0.4.5), and the Gateway order book use of R007 with ceilings and the self_serve startup gate (v0.4.6). Not implemented: the stolen-key report route and R008."
+    "rationale": "SPEC-056 v0.4.7 lists in GET /v1/seller/providers only providers a seller can use now (R002). v0.4.6: the vault, allowlist, prober, order book, seller routing, /v1/seller/* routes and startup wiring (seller_marketplace.enabled, seller_marketplace_off kill switch) are on main with the Coordinator seller ledger (SPEC-005 Appendix H). v0.4.1 permits self_serve: true in prod under the open-beta override. v0.4.0 adds partner and open tracks, trust levels, holds and ceilings (R007), R008 and R009. On main, not deployed: the Coordinator tracks, holds and caps (v0.4.2), freeze, unfreeze and void (v0.4.3), the moving-up job (v0.4.4), the Gateway ledger reads with the seller-facing frozen flag (v0.4.5), and the Gateway order book use of R007 with ceilings and the self_serve startup gate (v0.4.6). Not implemented: the stolen-key report route and R008."
   }
 }
 ```
@@ -45,7 +45,7 @@ needed.
 Out of scope: Mac provider onboarding (SPEC-003), hosted connectors, and any
 change to buyer pricing.
 
-### 1.1 Implementation status (v0.4.6)
+### 1.1 Implementation status (v0.4.7)
 
 | Area | Status | Where |
 |---|---|---|
@@ -116,6 +116,14 @@ change to buyer pricing.
 - Adding a provider requires an allowlist entry (host pattern, region rule,
   route kind) and a spec version bump. UI copy MUST NOT name a provider that has
   no entry.
+- `GET /v1/seller/providers` lists only allowlist entries a seller can use
+  now: `live_routing_supported: true` and at least one live catalog model.
+  Other entries, such as direct `anthropic`, stay in `CuratedProviders()` and
+  in offer validation, and are left out of the list until they qualify. Each
+  listed model carries a non-empty `display_name`: for a routed
+  `catalog/models` model, its catalog `display_name`; otherwise a readable
+  form of the model ID. `key_prefix_hint` is set only where the provider
+  documents one key prefix (since v0.4.7).
 - The probe (`ProbeModel`, on `main`) sends one minimal completion request
   (`max_tokens: 1`, 10 s timeout) with the seller's key and checks that the
   upstream answers cleanly and reports a model matching the mapped upstream or
@@ -129,7 +137,7 @@ Contract for the public routes. On `main` since v0.2.0; no environment enables t
 
 | Method | Path | Purpose |
 |---|---|---|
-| `GET` | `/v1/seller/providers` | Allowlist from R002 |
+| `GET` | `/v1/seller/providers` | Usable allowlist entries from R002, with model display names |
 | `POST` | `/v1/seller/auth/challenge` | SIWE challenge for programmatic sellers |
 | `POST` | `/v1/seller/auth/keys` | Verify SIWE, mint a scoped `ml_seller_` key |
 | `POST` | `/v1/seller/discover` | Live probe per candidate model (R002) |
@@ -671,6 +679,11 @@ None yet.
 
 ## 8. Changelog and history
 
+- 0.4.7 (2026-12-15): `GET /v1/seller/providers` lists only providers with
+  live routing and at least one live catalog model, so direct Anthropic is
+  left out; every model has a non-empty `display_name` (the catalog name
+  for routed catalog models); Fireworks gets the `fw_` key prefix hint
+  (R002, R003).
 - 0.4.6 (2026-12-15): The Gateway order book part of R007 is on `main`,
   not deployed: ledger track sync on each reload (fail closed), the partner
   track gates self-serve (`partner_accounts` deprecated), level tie-breaks,

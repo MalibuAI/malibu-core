@@ -1930,7 +1930,15 @@ PY
     verdict="$(python3 - "$WORK/unavailable-before.json" "$WORK/unavailable-now.json" "$AA_COVERAGE_OVERRIDE" "$WORK/coverage.json" <<'PY'
 import json, sys
 before_path, now_path, override_flag, coverage_path = sys.argv[1:]
-before, now = json.load(open(before_path)), json.load(open(now_path))
+before_raw, now_raw = json.load(open(before_path)), json.load(open(now_path))
+def norm_counts(d):
+    out = {}
+    for raw_k, v in d.items():
+        rid_part, sep, sha_part = raw_k.partition("|")
+        nk = f"{rid_part}|{sha_part.lower()}" if sep else raw_k
+        out[nk] = out.get(nk, 0) + v
+    return out
+before, now = norm_counts(before_raw), norm_counts(now_raw)
 overridden = {}
 if override_flag == "1":
     try:
@@ -1951,6 +1959,9 @@ if override_flag == "1":
 up, diag = [], []
 for k, n in sorted(now.items()):
     b = before.get(k, 0)
+    # autotune_window.advertised_catalogs counts all /poolz providers advertising
+    # (rid, sha) regardless of hash_status, so overridden[k] bounds total
+    # unavailable sessions (pre-existing + newly flipped), never b + overridden[k].
     ceiling = max(b, overridden.get(k, 0))
     if n > ceiling:
         up.append(f"{k} ({b}->{n})")
@@ -1967,8 +1978,12 @@ PY
     sleep "$POLL_SECONDS"
   done
   [ -z "$chronic" ] || log "evidence (d): diagnostic only, not a failure: catalog_incompatible $chronic"
-  [ -z "$overridden_unavail" ] || log "evidence (d): diagnostic only, not a failure: catalog-unavailable $overridden_unavail"
-  log "evidence (d): no catalog_incompatible for an admissible catalog and no catalog-unavailable increase for ${WATCH_SECONDS}s"
+  if [ -n "$overridden_unavail" ]; then
+    log "evidence (d): diagnostic only, not a failure: catalog-unavailable $overridden_unavail"
+    log "evidence (d): no catalog_incompatible for an admissible catalog and no unacknowledged catalog-unavailable increase for ${WATCH_SECONDS}s"
+  else
+    log "evidence (d): no catalog_incompatible for an admissible catalog and no catalog-unavailable increase for ${WATCH_SECONDS}s"
+  fi
 }
 
 # C6: keep the failed release retained ONLY if it passed integrity + (a)/(b),

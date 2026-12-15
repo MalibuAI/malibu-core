@@ -4,6 +4,8 @@ import (
 	"context"
 	"testing"
 	"time"
+
+	"github.com/augstar/macprovider-coordinator/internal/config"
 )
 
 const day = 24 * time.Hour
@@ -143,5 +145,94 @@ func TestSellerPromotionNeedsACleanWindow(t *testing.T) {
 	frz("a", "ka3", t0.Add(12*day))
 	if run := promote(t, st, t0.Add(40*day)); len(run.Promoted) != 0 {
 		t.Fatalf("frozen established promoted: %+v", run)
+	}
+}
+
+func TestSellerPromotionRestoreKeepsPreFreezeDaysForRowlessSeller(t *testing.T) {
+	st, t0 := openSLSeeded(t), allowanceTestNow
+	ctx := context.Background()
+	accrueT(t, st, "s", "o", "r1", 1_000_000, t0)
+	_, err := st.FreezeSeller(ctx, SellerFreeze{SellerAccountID: "s", CaseID: "k", Reason: "report", Actor: SellerActorGateway}, false, t0.Add(6*day))
+	nf(t, err)
+	_, err = st.UnfreezeSeller(ctx, SellerUnfreeze{SellerAccountID: "s", CaseID: "k", RestoreTrustLevel: true}, t0.Add(6*day+12*time.Hour))
+	nf(t, err)
+	if run := promote(t, st, t0.Add(7*day)); len(run.Promoted) != 1 {
+		t.Fatalf("restored seller lost its clean days: %+v", run)
+	}
+}
+
+func TestSellerTrackChangeClearsPreFreezeLevel(t *testing.T) {
+	st, t0 := openSLSeeded(t), allowanceTestNow
+	ctx := context.Background()
+	accrueT(t, st, "s", "o", "r1", 1_000_000, t0)
+	promote(t, st, t0.Add(7*day))
+	_, err := st.FreezeSeller(ctx, SellerFreeze{SellerAccountID: "s", CaseID: "k", Reason: "review", Actor: SellerActorOperator}, true, t0.Add(8*day))
+	nf(t, err)
+	for _, tr := range []string{SellerTrackPartner, SellerTrackOpen} {
+		_, err = st.SetSellerTrack(ctx, SellerTrackChange{SellerAccountID: "s", Track: tr, Reason: "x"}, t0.Add(9*day))
+		nf(t, err)
+	}
+	_, err = st.UnfreezeSeller(ctx, SellerUnfreeze{SellerAccountID: "s", CaseID: "k", RestoreTrustLevel: true}, t0.Add(10*day))
+	nf(t, err)
+	if a := acctOf(t, st, "s"); a.Level() != SellerLevelNew {
+		t.Fatalf("restore undid the operator's track change: %+v", a)
+	}
+}
+
+func TestSellerPromotionVoidRestartsWindow(t *testing.T) {
+	st, t0 := openSLSeeded(t), allowanceTestNow
+	ctx := context.Background()
+	accrueT(t, st, "s", "o1", "r1", 1_000_000, t0)
+	accrueT(t, st, "s", "o2", "r2", 1_000_000, t0)
+	_, err := st.VoidSellerEarnings(ctx, SellerVoidRequest{SellerAccountID: "s", CaseID: "k", OfferID: "o2", Reason: "stolen key"}, t0.Add(3*day))
+	nf(t, err)
+	if run := promote(t, st, t0.Add(7*day)); len(run.Promoted) != 0 {
+		t.Fatalf("void did not restart the window: %+v", run)
+	}
+	if run := promote(t, st, t0.Add(10*day)); len(run.Promoted) != 1 {
+		t.Fatalf("after restarted window: %+v", run)
+	}
+}
+
+func TestSellerPromotionCleanWindowBackstop(t *testing.T) {
+	st, t0 := openSLSeeded(t), allowanceTestNow
+	ctx := context.Background()
+	accrueT(t, st, "s", "o", "r1", 1_000_000, t0)
+	// A freeze audit inside the window that no unfreeze handled blocks a move.
+	_, err := st.db.ExecContext(ctx, `INSERT INTO seller_account_audit (seller_account_id,action,case_id,actor,reason,detail,created_at_utc) VALUES ('s','freeze','k','gateway','report','',?)`, formatSellerLedgerTime(t0.Add(day)))
+	nf(t, err)
+	if run := promote(t, st, t0.Add(8*day)); len(run.Promoted) != 0 {
+		t.Fatalf("dirty window promoted: %+v", run)
+	}
+	_, err = st.db.ExecContext(ctx, `INSERT INTO seller_account_audit (seller_account_id,action,case_id,actor,reason,detail,created_at_utc) VALUES ('s','unfreeze','k','operator','false positive',?,?)`, sellerUnfreezeRestoredDetail, formatSellerLedgerTime(t0.Add(2*day)))
+	nf(t, err)
+	if run := promote(t, st, t0.Add(8*day)); len(run.Promoted) != 1 {
+		t.Fatalf("restored freeze still dirty: %+v", run)
+	}
+}
+
+func TestSellerPromotionUsesStoredPolicyAndSkipsBadSellers(t *testing.T) {
+	st, t0 := openSLSeeded(t), allowanceTestNow
+	ctx := context.Background()
+	cfg := config.DefaultSellerLedgerConfig()
+	cfg.Promotion.EstablishedAfterDays = 2
+	_, err := st.SetSellerLedgerConfig(ctx, cfg)
+	nf(t, err)
+	for _, sa := range []string{"a", "b", "c"} {
+		accrueT(t, st, sa, "o", "r-"+sa, 1_000_000, t0)
+	}
+	// A broken row for "b" fails that seller only.
+	_, err = st.db.ExecContext(ctx, `INSERT INTO seller_accounts (seller_account_id,track,trust_level,level_changed_at_utc,level_reason,track_changed_at_utc,track_reason) VALUES ('b','open','new','not-a-time','x','x','x')`)
+	nf(t, err)
+	run, err := st.PromoteSellerLevels(ctx, t0.Add(2*day))
+	if err == nil || run.Failed != 1 || len(run.Promoted) != 2 || run.Promoted[0].SellerAccountID != "a" || run.Promoted[1].SellerAccountID != "c" {
+		t.Fatalf("pass: %+v %v", run, err)
+	}
+	// An invalid stored policy promotes nobody.
+	_, err = st.db.ExecContext(ctx, `UPDATE seller_ledger_meta SET value='{}' WHERE key='policy'`)
+	nf(t, err)
+	accrueT(t, st, "d", "o", "r-d", 1_000_000, t0)
+	if run, _ := st.PromoteSellerLevels(ctx, t0.Add(30*day)); len(run.Promoted) != 0 {
+		t.Fatalf("invalid policy promoted: %+v", run)
 	}
 }

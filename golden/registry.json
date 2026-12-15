@@ -728,7 +728,7 @@
       "formal_spec": "golden/specs/seller-ledger.spec.json",
       "broken_config": "golden/specs/seller-ledger.broken.json",
       "e2e_test": {"dir": "test/integration", "pkg": ".", "run": "^TestGoldenPath_SellerLedger_SeededDB$"},
-      "db_trace_test": {"dir": "coordinator", "pkg": "./internal/billing", "run": "^TestGoldenDBTrace_SellerLedger(Held)?$"},
+      "db_trace_test": {"dir": "coordinator", "pkg": "./internal/billing", "run": "^TestGoldenDBTrace_SellerLedger(Held|Levels)?$"},
       "fuzz_tests": [{"dir": "coordinator", "pkg": "./internal/billing", "run": "^FuzzGoldenSellerLedgerValidation"}],
       "test_files": ["coordinator/cmd/coordinator/routed_billing_test.go", "coordinator/cmd/coordinator/seller_payout_worker_test.go", "coordinator/cmd/coordinator/seller_payout_cli_test.go", "coordinator/internal/payout/seller_worker_test.go", "coordinator/internal/billing/seller_ledger_test.go", "coordinator/internal/billing/seller_accounts_test.go", "coordinator/internal/billing/seller_freeze_test.go", "coordinator/internal/billing/seller_promote_test.go", "coordinator/internal/config/seller_ledger_config_test.go", "coordinator/internal/billing/golden_db_trace_test.go", "coordinator/internal/billing/golden_fuzz_test.go", "coordinator/internal/routedbilling/seller_ledger_http_test.go", "coordinator/internal/routedbilling/service_test.go", "gateway/internal/router/seller_api_test.go", "gateway/internal/sellermarket/store_siwe_ledger_test.go", "test/integration/golden_paths_e2e_test.go"],
       "adrs": ["ADR-001", "ADR-002", "ADR-003", "ADR-004"]

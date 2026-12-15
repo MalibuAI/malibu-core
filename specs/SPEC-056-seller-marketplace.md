@@ -520,7 +520,7 @@ requirement sets the tracks, the levels and the Gateway's use of them.
   and `seller_marketplace.open_daily_ceiling_usd` (`{new, established, trusted}`,
   read at startup/reload and applied in `R004` + `R006` item 7). Coordinator owns
   `seller_ledger.hold_hours`, `seller_ledger.payout_cap_24h_credits`, and
-  the moving-up thresholds, exposing holds and payout caps to Gateway via
+  the moving-up thresholds (`seller_ledger.promotion`), exposing holds and payout caps to Gateway via
   `GET /internal/seller-ledger/config`.
 - **Visibility.** `GET /v1/seller/offers` MUST return `track`, `trust_level`
   (null for partners) and `effective_cap_usd` per offer, and

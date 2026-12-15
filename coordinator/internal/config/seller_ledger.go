@@ -37,9 +37,36 @@ type SellerLedgerConfig struct {
 	// PayoutCap24hCredits is an open seller's 24-hour payout cap per level,
 	// in micro-USD credits, unless the account carries its own override.
 	PayoutCap24hCredits SellerLevelValues `yaml:"payout_cap_24h_credits"`
+	// Promotion is the open-track moving-up policy (SPEC-056-R007).
+	Promotion SellerPromotionConfig `yaml:"promotion"`
 	// PartnerSeedAccounts: comma-separated IDs, env:NAME or "none"; applied
 	// once (SPEC-005 H.1). Empty means not configured.
 	PartnerSeedAccounts string `yaml:"partner_seed_accounts"`
+}
+
+// SellerPromotionConfig is the moving-up job's thresholds: clean days for
+// new -> established, clean days for established -> trusted, and the
+// unvoided matured earnings (micro-USD credits) trusted also needs.
+type SellerPromotionConfig struct {
+	EstablishedAfterDays     int64 `yaml:"established_after_days" json:"established_after_days"`
+	TrustedAfterDays         int64 `yaml:"trusted_after_days" json:"trusted_after_days"`
+	TrustedMinMaturedCredits int64 `yaml:"trusted_min_matured_credits" json:"trusted_min_matured_credits"`
+}
+
+// DefaultSellerPromotion returns the launch thresholds.
+func DefaultSellerPromotion() SellerPromotionConfig {
+	return SellerPromotionConfig{EstablishedAfterDays: 7, TrustedAfterDays: 14, TrustedMinMaturedCredits: 100_000_000}
+}
+
+// Validate checks the thresholds.
+func (p SellerPromotionConfig) Validate() error {
+	if p.EstablishedAfterDays < 1 || p.EstablishedAfterDays > 365 || p.TrustedAfterDays < 1 || p.TrustedAfterDays > 365 {
+		return fmt.Errorf("seller_ledger.promotion.*_after_days must be in [1, 365]")
+	}
+	if p.TrustedMinMaturedCredits < 0 || p.TrustedMinMaturedCredits > 1_000_000_000_000 {
+		return fmt.Errorf("seller_ledger.promotion.trusted_min_matured_credits must be in [0, 1000000000000]")
+	}
+	return nil
 }
 
 // Seller ledger level defaults (launch values, SPEC-056-R007).
@@ -55,6 +82,7 @@ func DefaultSellerLedgerConfig() SellerLedgerConfig {
 	return SellerLedgerConfig{
 		HoldHours:           SellerLevelValues{New: DefaultSellerHoldHoursNew, Established: DefaultSellerHoldHoursEstablished, Trusted: DefaultSellerHoldHoursTrusted},
 		PayoutCap24hCredits: SellerLevelValues{New: 25_000_000, Established: 150_000_000, Trusted: 500_000_000},
+		Promotion:           DefaultSellerPromotion(),
 	}
 }
 
@@ -97,6 +125,9 @@ func (c Config) validateSellerLedger() error {
 		if v <= 0 || v > 1_000_000_000_000 {
 			return fmt.Errorf("seller_ledger.payout_cap_24h_credits.%s must be in [1, 1000000000000]", name)
 		}
+	}
+	if err := s.Promotion.Validate(); err != nil {
+		return err
 	}
 	if strings.HasPrefix(strings.TrimSpace(s.PartnerSeedAccounts), "env:") {
 		return fmt.Errorf("seller_ledger.partner_seed_accounts env: reference was not resolved")

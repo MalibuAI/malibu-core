@@ -1431,3 +1431,56 @@ func TestGoldenDBTrace_UnlimitedPlan(t *testing.T) {
 	step("ExpireUnlimitedPeriod", now.Add(PlanDuration+time.Hour), nil)
 	verifyBillingGoldenTrace(t, "unlimited-plan.spec.json", trace)
 }
+
+// TestGoldenDBTrace_SellerLedgerLevels walks an open seller through the
+// moving-up job to trusted (whose accrual is not held), then a partner freeze.
+func TestGoldenDBTrace_SellerLedgerLevels(t *testing.T) {
+	_, st := newRequestAndBillingStores(t)
+	ctx, now := context.Background(), allowanceTestNow
+	cfg := config.DefaultSellerLedgerConfig()
+	cfg.Promotion.TrustedMinMaturedCredits = 5_000_000
+	_, err := st.SetSellerLedgerConfig(ctx, cfg)
+	nf(t, err)
+	_, err = st.SeedSellerPartnerTracks(ctx, nil, true, now)
+	nf(t, err)
+	s, b := "s_sl_levels", "b_sl_levels"
+	fundBC(t, st, tA("b")[:41]+"9", "0xn-lv", b, "0xhlv", now)
+	clock := now
+	cur := snapshotSellerLedgerDB(t, st, s, clock, false, false)
+	var trace []goldenBillingTraceStep
+	step := func(act string) {
+		after := snapshotSellerLedgerDB(t, st, s, clock, false, false)
+		trace = append(trace, goldenBillingTraceStep{Action: act, Before: cur, After: after})
+		cur = after
+	}
+	mustPromote := func(at time.Time) {
+		t.Helper()
+		run, err := st.PromoteSellerLevels(ctx, at)
+		nf(t, err)
+		if len(run.Promoted) != 1 {
+			t.Fatalf("promotion at %s: %+v", at, run)
+		}
+	}
+	settleSH(t, st, b, "rq_lv1", "of_lv", s, tA("5"), 9_500_000, clock)
+	step("AccrueHeldSellerEarning")
+	clock = now.Add(73 * time.Hour)
+	step("MatureHeldEarning")
+	clock = now.Add(7 * 24 * time.Hour)
+	mustPromote(clock)
+	step("PromoteSellerNewToEstablished")
+	clock = clock.Add(14 * 24 * time.Hour)
+	mustPromote(clock)
+	step("PromoteSellerEstablishedToTrusted")
+	settleSH(t, st, b, "rq_lv2", "of_lv", s, tA("5"), 1_000_000, clock)
+	step("AccrueSellerEarning")
+	_, err = st.SetSellerTrack(ctx, SellerTrackChange{SellerAccountID: s, Track: SellerTrackPartner, Reason: "agreement"}, clock)
+	nf(t, err)
+	step("SetSellerTrackPartner")
+	_, err = st.FreezeSeller(ctx, SellerFreeze{SellerAccountID: s, CaseID: "lv1", Reason: "review", Actor: SellerActorOperator}, true, clock)
+	nf(t, err)
+	step("FreezeSeller")
+	_, err = st.UnfreezeSeller(ctx, SellerUnfreeze{SellerAccountID: s, CaseID: "lv1"}, clock)
+	nf(t, err)
+	step("UnfreezeSeller")
+	verifyBillingGoldenTrace(t, "seller-ledger.spec.json", trace)
+}

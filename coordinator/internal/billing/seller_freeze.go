@@ -18,6 +18,10 @@ const (
 	SellerActorGateway = "gateway"
 
 	maxSellerCaseIDLen = 128
+
+	// sellerUnfreezeRestoredDetail marks an unfreeze that restored the
+	// pre-freeze level; the moving-up job reads it.
+	sellerUnfreezeRestoredDetail = "restore_trust_level=true"
 )
 
 var (
@@ -108,9 +112,9 @@ func (s *Store) FreezeSeller(ctx context.Context, in SellerFreeze, allowPartner 
 		// Before the one-time partner seed every seller reads as open, so a
 		// freeze could create an open row that the seed then never upgrades.
 		// Fail closed until the seed is applied (an operator may apply none).
-		seeded, err := txExists(ctx, c, `SELECT EXISTS(SELECT 1 FROM seller_ledger_meta WHERE key='partner_seed_applied')`)
+		seeded, err := sellerPartnerSeedAppliedTx(ctx, c)
 		if err != nil {
-			return slErr("freeze seed", err)
+			return err
 		}
 		if !seeded {
 			return ErrSellerAccountsUnavailable
@@ -132,8 +136,11 @@ func (s *Store) FreezeSeller(ctx context.Context, in SellerFreeze, allowPartner 
 				return err
 			}
 		default:
-			if err := ensureSellerAccountRowTx(ctx, c, sa, stamp, "default"); err != nil {
-				return err
+			// A seller with no row has had no level change: its row starts with
+			// an empty level_changed_at_utc, so a restoring unfreeze keeps the
+			// window counted from its first accrual.
+			if _, err := c.ExecContext(ctx, `INSERT INTO seller_accounts (seller_account_id,track,trust_level,level_changed_at_utc,level_reason,track_changed_at_utc,track_reason) VALUES (?1,'open','new','','default',?2,'default') ON CONFLICT(seller_account_id) DO NOTHING`, sa, stamp); err != nil {
+				return slErr("freeze account row", err)
 			}
 			res, err := c.ExecContext(ctx, `UPDATE seller_accounts SET pre_freeze_trust_level=CASE WHEN track='open' THEN trust_level ELSE NULL END,pre_freeze_level_changed_at_utc=CASE WHEN track='open' THEN level_changed_at_utc ELSE NULL END,trust_level=CASE WHEN track='open' THEN 'new' ELSE NULL END,level_changed_at_utc=CASE WHEN track='open' THEN ?1 ELSE level_changed_at_utc END,level_reason=CASE WHEN track='open' THEN 'freeze' ELSE level_reason END,frozen_at_utc=?1,frozen_reason=?2,frozen_case_id=?3 WHERE seller_account_id=?4 AND frozen_at_utc IS NULL`, stamp, rsn, cid, sa)
 			if err != nil {
@@ -179,7 +186,7 @@ func (s *Store) UnfreezeSeller(ctx context.Context, in SellerUnfreeze, now time.
 		if cur.Frozen {
 			lvl, at, why, detail := "'new'", "?1", "'unfreeze'", "restore_trust_level=false"
 			if in.RestoreTrustLevel {
-				lvl, at, why, detail = "COALESCE(pre_freeze_trust_level,'new')", "COALESCE(pre_freeze_level_changed_at_utc,?1)", "'unfreeze: level restored'", "restore_trust_level=true"
+				lvl, at, why, detail = "COALESCE(pre_freeze_trust_level,'new')", "COALESCE(pre_freeze_level_changed_at_utc,?1)", "'unfreeze: level restored'", sellerUnfreezeRestoredDetail
 			}
 			q := `UPDATE seller_accounts SET trust_level=CASE WHEN track='open' THEN ` + lvl + ` ELSE NULL END,level_changed_at_utc=CASE WHEN track='open' THEN ` + at + ` ELSE level_changed_at_utc END,level_reason=CASE WHEN track='open' THEN ` + why + ` ELSE level_reason END,frozen_at_utc=NULL,frozen_reason=NULL,frozen_case_id=NULL,pre_freeze_trust_level=NULL,pre_freeze_level_changed_at_utc=NULL WHERE seller_account_id=?2 AND frozen_at_utc IS NOT NULL`
 			if _, err := c.ExecContext(ctx, q, stamp, sa); err != nil {

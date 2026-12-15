@@ -301,11 +301,11 @@ type providerCandidate struct {
 
 // Compute builds a fresh anonymized Season 1 Genesis leaderboard snapshot.
 func Compute(ctx context.Context, cfg Config) (*LeaderboardPayload, error) {
-	payload, _, _, err := computeWithSnapshots(ctx, cfg)
+	payload, _, _, err := computeWithSnapshots(ctx, cfg, nil)
 	return payload, err
 }
 
-func computeWithSnapshots(ctx context.Context, cfg Config) (*LeaderboardPayload, []SnapshotEntry, time.Time, error) {
+func computeWithSnapshots(ctx context.Context, cfg Config, creditCache *billing.GenesisPaidCreditsCache) (*LeaderboardPayload, []SnapshotEntry, time.Time, error) {
 	now := time.Now().UTC()
 	if cfg.Now != nil {
 		now = cfg.Now().UTC()
@@ -474,7 +474,13 @@ func computeWithSnapshots(ctx context.Context, cfg Config) (*LeaderboardPayload,
 	// Query strictly paid, non-self-dealing, attempt-deduplicated verified credits
 	// via canonical billing owner (ADR-002) over the read-only SQLite pool.
 	if cfg.ReadDB != nil {
-		rows, err := billing.QueryGenesisPaidCredits(ctx, cfg.ReadDB, cfg.SeasonStart)
+		var rows []billing.GenesisPaidCreditRow
+		var err error
+		if creditCache != nil {
+			rows, err = creditCache.Query(ctx, cfg.ReadDB, cfg.SeasonStart)
+		} else {
+			rows, err = billing.QueryGenesisPaidCredits(ctx, cfg.ReadDB, cfg.SeasonStart)
+		}
 		if err != nil {
 			return nil, nil, now, fmt.Errorf("genesis query paid credits: %w", err)
 		}

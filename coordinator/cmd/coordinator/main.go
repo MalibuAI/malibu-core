@@ -1594,6 +1594,9 @@ func runCoordinator() (exitCode int) {
 		if err := genesis.InitSnapshotsTable(context.Background(), reqLogStore.DB()); err != nil {
 			logger.Warn().Err(err).Msg("genesis_leaderboard_snapshots table init failed")
 		}
+		if err := billing.EnsureGenesisCreditCacheTriggers(context.Background(), reqLogStore.DB()); err != nil {
+			logger.Warn().Err(err).Msg("genesis credit cache triggers init failed")
+		}
 		genesisService := genesis.NewService(genesis.Config{
 			ReadDB:      billingReadDB,
 			SlotWriteDB: reqLogStore.DB(),

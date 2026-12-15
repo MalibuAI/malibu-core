@@ -1186,3 +1186,76 @@ INSERT INTO provider_tokens (id, token_hash, token_prefix, provider_id, created_
 		t.Fatalf("Methodology.Version = %q, want genesis-s1-v4", payload.Methodology.Version)
 	}
 }
+
+func TestServiceRefreshIncrementalCreditsNoDoubleCount(t *testing.T) {
+	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	readDB, writeDB := setupTestDB(t)
+	_, err := writeDB.Exec(`
+INSERT INTO provider_tokens (id, token_hash, token_prefix, provider_id, created_at) VALUES
+  ('t1', 'h1', 'p1', 'ap1', '2026-12-01T00:00:00Z');
+INSERT INTO request_log (request_id, attempt_n, external_request_id, account_id) VALUES
+  ('req-hist', 0, 'ext-hist', 'acct_1'),
+  ('req-tail', 0, 'ext-tail', 'acct_1');
+INSERT INTO prepaid_holds (account_id, request_id, after_credit_id, status, charged_credits) VALUES
+  ('acct_1', 'ext-hist', 0, 'charged', 100000),
+  ('acct_1', 'ext-tail', 0, 'charged', 100000);
+INSERT INTO spec022_payable_request_credits (request_id, attempt_n, provider_id, ts_utc, model, prompt_tokens, charged_prompt_tokens, completion_tokens, provider_credits, fault_flag, quarantined) VALUES
+  ('req-hist', 0, 'ap1', '2026-12-14T10:00:00Z', 'qwen3-32b', 100, 100, 100, 100000, 'none', 0),
+  ('req-tail', 0, 'ap1', '2026-12-15T11:50:00Z', 'qwen3-32b', 100, 100, 100, 100000, 'none', 0);
+`)
+	if err != nil {
+		t.Fatalf("seed incremental test: %v", err)
+	}
+
+	svc := NewService(Config{
+		ReadDB:      readDB,
+		SlotWriteDB: writeDB,
+		SeasonStart: DefaultSeason1StartUTC,
+		LivePool: &stubPool{providers: []pool.Provider{
+			{
+				ProviderID: "ap1", State: pool.StateReady, AdmittedUnifiedMemoryGB: 64,
+				AttestationStatus: pool.AttestationStatusAttested, AttestationTier: pool.AttestationTierHardware,
+				AdmittedChipNormalized: "apple m4 max",
+			},
+		}},
+		Now: func() time.Time { return now },
+	})
+
+	if err := svc.Refresh(context.Background()); err != nil {
+		t.Fatalf("first Refresh: %v", err)
+	}
+	snap1, err := svc.Snapshot()
+	if err != nil || len(snap1.Nodes) != 1 {
+		t.Fatalf("snap1 = (%+v, %v), want 1 node", snap1, err)
+	}
+	if snap1.Nodes[0].RequestsTotal != 2 || snap1.Nodes[0].TokensTotal != 400 {
+		t.Fatalf("snap1 requests=%d tokens=%d, want 2 requests / 400 tokens",
+			snap1.Nodes[0].RequestsTotal, snap1.Nodes[0].TokensTotal)
+	}
+
+	// Second tick adds one hot-tail request; cached prefix must not double-count.
+	now = now.Add(20 * time.Second)
+	_, err = writeDB.Exec(`
+INSERT INTO request_log (request_id, attempt_n, external_request_id, account_id) VALUES
+  ('req-new', 0, 'ext-new', 'acct_1');
+INSERT INTO prepaid_holds (account_id, request_id, after_credit_id, status, charged_credits) VALUES
+  ('acct_1', 'ext-new', 0, 'charged', 100000);
+INSERT INTO spec022_payable_request_credits (request_id, attempt_n, provider_id, ts_utc, model, prompt_tokens, charged_prompt_tokens, completion_tokens, provider_credits, fault_flag, quarantined) VALUES
+  ('req-new', 0, 'ap1', '2026-12-15T11:55:00Z', 'qwen3-32b', 100, 100, 200, 100000, 'none', 0);
+`)
+	if err != nil {
+		t.Fatalf("seed second tick row: %v", err)
+	}
+
+	if err := svc.Refresh(context.Background()); err != nil {
+		t.Fatalf("second Refresh: %v", err)
+	}
+	snap2, err := svc.Snapshot()
+	if err != nil || len(snap2.Nodes) != 1 {
+		t.Fatalf("snap2 = (%+v, %v), want 1 node", snap2, err)
+	}
+	if snap2.Nodes[0].RequestsTotal != 3 || snap2.Nodes[0].TokensTotal != 700 {
+		t.Fatalf("snap2 requests=%d tokens=%d, want 3 requests / 700 tokens",
+			snap2.Nodes[0].RequestsTotal, snap2.Nodes[0].TokensTotal)
+	}
+}

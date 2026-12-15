@@ -1781,13 +1781,53 @@ def check_prod(
             if top_k != "seller_marketplace" and _has_nested_seller_marketplace(top_v):
                 errors.append(f"docker-compose.prod.yaml: nested seller_marketplace not allowed under {top_k!r}")
 
-    seller_env_names = (
+        auth_cfg = gw_cfg.get("auth")
+        if not isinstance(auth_cfg, dict) or auth_cfg.get("google_oauth_enabled") is not True:
+            errors.append("docker-compose.prod.yaml: gateway_yaml auth.google_oauth_enabled must be true")
+        else:
+            oauth_cfg = auth_cfg.get("oauth")
+            cb_list = oauth_cfg.get("callback_allowlist") if isinstance(oauth_cfg, dict) else None
+            want_callbacks = {
+                "https://api.malibu.tech/auth/github/callback",
+                "https://api.malibu.tech/auth/google/callback",
+            }
+            if not isinstance(cb_list, list) or len(cb_list) != len(want_callbacks) or set(cb_list) != want_callbacks:
+                errors.append(
+                    "docker-compose.prod.yaml: auth.oauth.callback_allowlist must be exactly the GitHub and Google prod callbacks"
+                )
+            want_google_cfg = {
+                "client_id": "env:GOOGLE_OAUTH_CLIENT_ID",
+                "client_secret": "env:GOOGLE_OAUTH_CLIENT_SECRET",
+                "authorize_url": "https://accounts.google.com/o/oauth2/v2/auth",
+                "token_url": "https://oauth2.googleapis.com/token",
+                "userinfo_url": "https://openidconnect.googleapis.com/v1/userinfo",
+            }
+            google_cfg = oauth_cfg.get("google") if isinstance(oauth_cfg, dict) else None
+            if google_cfg != want_google_cfg:
+                errors.append("docker-compose.prod.yaml: auth.oauth.google must match expected production OAuth config")
+
+        quotas_cfg = gw_cfg.get("quotas")
+        if not isinstance(quotas_cfg, dict):
+            errors.append("docker-compose.prod.yaml: gateway_yaml template missing 'quotas:'")
+        else:
+            for quota_key in (
+                "google_signup_accounts_per_ip_per_day",
+                "google_signup_accounts_per_subnet_per_day",
+                "google_signup_global_per_day",
+            ):
+                quota_val = quotas_cfg.get(quota_key)
+                if type(quota_val) is not int or quota_val <= 0:
+                    errors.append(f"docker-compose.prod.yaml: quotas.{quota_key} must be a positive int")
+
+    gateway_only_env_names = (
         "MALIBU_SELLER_VAULT_KEK",
         "MALIBU_SELLER_VAULT_FINGERPRINT_KEK",
         "MALIBU_SELLER_EGRESS_PROXY_URL",
         "MALIBU_SELLER_PARTNER_ACCOUNTS",
+        "GOOGLE_OAUTH_CLIENT_ID",
+        "GOOGLE_OAUTH_CLIENT_SECRET",
     )
-    for env_name in seller_env_names:
+    for env_name in gateway_only_env_names:
         want_ref = f"${{{env_name}:?required}}"
         if prod_gw_env.get(env_name) != want_ref:
             errors.append(f"docker-compose.prod.yaml: gateway: {env_name} must be {want_ref!r}")
@@ -1795,7 +1835,7 @@ def check_prod(
         if other_name == "gateway":
             continue
         other_env = _env(other_svc)
-        for env_name in seller_env_names:
+        for env_name in gateway_only_env_names:
             if env_name in other_env:
                 errors.append(f"docker-compose.prod.yaml: {other_name}: must not receive {env_name}")
     return errors

@@ -21,7 +21,13 @@ func TestKnownDemandModelIDMatchesCatalogSpellings(t *testing.T) {
 		"moonshotai/kimi-k3", "deepseek/deepseek-v4.1-flash", "deepseek/deepseek-v4.1-flash-1214", "deepseek-v4.1-flash-1214", "deepseek/deepseek-v4-pro-0813",
 		"moonshotai/kimi-k3.1-pro", "deepseek/deepseek-v4.1-flash-uncensored-tee",
 		"Qwen/Qwen3-8B", "Qwen/Qwen3-14B", "qwen/qwen3-14b", "Qwen/Qwen3-32B-FP8", "qwen3-32b-fp8",
-		"deepseek/deepseek-v4.1-flash-1214-uncensored", "deepseek-v4.1-flash-1214-uncensored", "llama", "test-model",
+		"deepseek/deepseek-v4.1-flash-1214-uncensored", "deepseek-v4.1-flash-1214-uncensored",
+		"openai/gpt-6.2-sol", "gpt-6.2-sol", "openai/gpt-6.1-sol", "gpt-6.1-sol",
+		"openai/gpt-6-astra", "gpt-6-astra", "openai/gpt-5.6-sol", "gpt-5.6-sol",
+		"anthropic/claude-sonnet-5", "anthropic/claude-fable-5.1",
+		"google/gemini-4-carbon", "gemini-4-carbon", "google/gemini-4-argon", "gemini-4-argon",
+		"x-ai/grok-4.7", "xiaomi/mimo-v2.6-pro", "moonshotai/kimi-k3.1-pro-highspeed", "deepseek/deepseek-v4-pro",
+		"llama", "test-model",
 	} {
 		if !KnownDemandModelID(model) {
 			t.Errorf("%q must be a known demand model id", model)

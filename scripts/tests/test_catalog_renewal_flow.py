@@ -224,6 +224,18 @@ PRE_ACTIVATION_NON_CANDIDATE_RATE_ROWS = {
     "z-ai/glm-5.2",
     "z-ai/glm-5.3",
     "deepseek/deepseek-v4.1-flash-1214-uncensored",
+    "gpt-6.2-sol",
+    "gpt-6.1-sol",
+    "gpt-6-astra",
+    "gpt-5.6-sol",
+    "gemini-4-carbon",
+    "gemini-4-argon",
+    "anthropic/claude-sonnet-5",
+    "anthropic/claude-fable-5.1",
+    "x-ai/grok-4.7",
+    "xiaomi/mimo-v2.6-pro",
+    "moonshotai/kimi-k3.1-pro-highspeed",
+    "deepseek/deepseek-v4-pro",
 }
 
 

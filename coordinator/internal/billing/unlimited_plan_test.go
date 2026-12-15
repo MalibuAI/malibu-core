@@ -63,6 +63,8 @@ func TestUnlimitedCoveredModelExcludesVariants(t *testing.T) {
 		"deepseek/deepseek-v4.1-flash:fast",
 		"deepseek-v4.1-flash-fast",
 		"deepseek/deepseek-v4.1-pro",
+		"deepseek/deepseek-v4-pro",
+		"deepseek-v4-pro",
 		"glm-5.3-flash",
 	} {
 		if IsUnlimitedCoveredModel(m, m) {

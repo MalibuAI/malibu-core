@@ -32,6 +32,11 @@ func TestPublicModelIDsResolveToCatalogKeys(t *testing.T) {
 		"qwen3-8b":                            "qwen3-8b",
 		"llama-3.2-3b-instruct":               "meta-llama/llama-3.2-3b-instruct",
 		"deepseek-v4.1-flash-1214-uncensored": "deepseek/deepseek-v4.1-flash-1214-uncensored",
+		"gpt-6.2-sol":                         "gpt-6.2-sol",
+		"gemini-4-carbon":                     "gemini-4-carbon",
+		"grok-4.7":                            "x-ai/grok-4.7",
+		"mimo-v2.6-pro":                       "xiaomi/mimo-v2.6-pro",
+		"glm-5.2":                             "z-ai/glm-5.2",
 	}
 	for _, spelling := range []string{"malibu/pool/abc/model", "MALIBU/pool/abc/model", "malibu/qwen/pool/abc/model", "malibu/mlx-community/pool/abc/model", "malibu/openai/pool/abc/model"} {
 		if got := NormalizeModelKey(spelling); strings.HasPrefix(got, "pool/") {

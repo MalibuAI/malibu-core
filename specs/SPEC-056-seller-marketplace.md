@@ -26,7 +26,7 @@ Issue: https://github.com/MalibuAI/malibu-core/issues/212
     "verdict": "DECISION_REQUIRED",
     "owner": "@Augustas11",
     "issue": "https://github.com/Augustas11/macprovider/issues/2804",
-    "rationale": "SPEC-056 v0.4.0: the key vault, provider allowlist, prober, order book, seller routing, the public /v1/seller/* Gateway routes and the Gateway startup wiring (seller_marketplace.enabled, off by default, with the seller_marketplace_off runtime kill switch) are on main, with the Coordinator seller ledger (SPEC-005 Appendix H), which locks a bound payout wallet. v0.4.0 adds wallet-first Console sellers (R003), partner and open seller tracks with a self_serve switch, and for open sellers trust levels, payout holds and ceilings (R007), provider-account binding and leaked-key screening (R008) and stolen-key reports (R009). Partners keep no hold. None of R007-R009 is implemented; R006 item 7 lets the marketplace run for partners while keeping self_serve off until R007-R009 are deployed."
+    "rationale": "SPEC-056 v0.4.0: the key vault, provider allowlist, prober, order book, seller routing, the public /v1/seller/* Gateway routes and the Gateway startup wiring (seller_marketplace.enabled, off by default, with the seller_marketplace_off runtime kill switch) are on main, with the Coordinator seller ledger (SPEC-005 Appendix H), which locks a bound payout wallet. v0.4.0 adds wallet-first Console sellers (R003), partner and open seller tracks with a self_serve switch, and for open sellers trust levels, payout holds and ceilings (R007), provider-account binding and leaked-key screening (R008) and stolen-key reports (R009). Partners keep no hold. R007 Coordinator tracks, holds and level caps are implemented (SPEC-005 H.1); freeze, void, moving up, the Gateway side and R008-R009 are not; R006 item 7 lets the marketplace run for partners while keeping self_serve off until R007-R009 are deployed."
   }
 }
 ```
@@ -319,9 +319,8 @@ seller earnings, payout constants, caps and the payout state machine
 **Informative summary (non-normative; SPEC-005 Appendix H and the code win on
 any difference):** earnings accrue only on crypto-funded spend confirmed by
 `debitCryptoHeadroomTx` (never Stripe, promo or allowance credits) and are
-available immediately in today's code (`hold_window_hours = 0`), which R007
-keeps for `partner` sellers and replaces with a hold per trust level
-for `open` sellers; a withdrawal needs `$1.00`
+available immediately for `partner` sellers and after a hold per trust
+level for `open` sellers (R007); a withdrawal needs `$1.00`
 available; the seller share is clamped below the crypto-eligible buyer amount;
 per-transaction and 24 h caps apply with one payout in flight per seller;
 payouts go `queued → submitted → paid` (or `failed`) and are confirmed against

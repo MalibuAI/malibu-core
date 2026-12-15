@@ -112,7 +112,8 @@ func openSL(t *testing.T, stripe bool) *Store {
 	}
 	cfg := config.DefaultSellerLedgerConfig()
 	cfg.HoldHours = config.SellerLevelValues{}
-	nf(t, st.SetSellerLedgerConfig(context.Background(), cfg))
+	_, err := st.SetSellerLedgerConfig(context.Background(), cfg)
+	nf(t, err)
 	return st
 }
 func settleH(t *testing.T, s *Store, bAcct, rID, f, oID, sAcct, sAddr string, tok, earned int64, now time.Time) RoutedCharge {

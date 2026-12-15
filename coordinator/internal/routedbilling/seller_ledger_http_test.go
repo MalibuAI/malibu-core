@@ -58,7 +58,7 @@ func TestSellerLedgerHTTPRoutesAndLifecycle(t *testing.T) {
 	a, txh, t0 := func(c string) string { return "0x" + strings.Repeat(c, 40) }, func(c string) string { return "0x" + strings.Repeat(c, 64) }, time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 	noHold := config.DefaultSellerLedgerConfig()
 	noHold.HoldHours = config.SellerLevelValues{} // payout mechanics only; holds are covered below
-	if err := store.SetSellerLedgerConfig(context.Background(), noHold); err != nil {
+	if _, err := store.SetSellerLedgerConfig(context.Background(), noHold); err != nil {
 		t.Fatal(err)
 	}
 	svc := New(Config{GatewayServiceToken: "svc-token-test", RewardsConfig: func() config.RewardsConfig { return rc }, SellerTransferVerifier: stubHTTPSTV{v: true}, SellerTreasuryAddress: a("9")}, store)
@@ -186,6 +186,11 @@ func TestSellerLedgerHTTPTracksAndAuth(t *testing.T) {
 	// track is operator-only: the Gateway service token never sets a track.
 	call(http.MethodPost, svcTok, "track", m{"seller_account_id": "p", "track": "partner", "reason": "x"}, 401)
 	call(http.MethodPost, "", "track", m{"seller_account_id": "p", "track": "partner", "reason": "x"}, 401)
+	// One route table, default deny: an unlisted sub-path never reaches a
+	// handler, and trailing-slash variants of operator routes are unknown.
+	call(http.MethodPost, svcTok, "freeze", m{"seller_account_id": "p"}, 404)
+	call(http.MethodPost, svcTok, "track/", m{"seller_account_id": "p"}, 404)
+	call(http.MethodPost, "", "freeze", m{"seller_account_id": "p"}, 401)
 	// Gateway reads refuse the operator key and need GET.
 	call(http.MethodGet, opKey, "accounts", nil, 401)
 	call(http.MethodPost, svcTok, "config", m{}, 405)

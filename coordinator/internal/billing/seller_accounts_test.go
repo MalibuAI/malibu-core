@@ -3,6 +3,7 @@ package billing
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"testing"
 	"time"
 
@@ -14,7 +15,8 @@ import (
 func openSLDefault(t *testing.T) *Store {
 	t.Helper()
 	st := newTestStripeBillingStore(t)
-	nf(t, st.SetSellerLedgerConfig(context.Background(), config.DefaultSellerLedgerConfig()))
+	_, err := st.SetSellerLedgerConfig(context.Background(), config.DefaultSellerLedgerConfig())
+	nf(t, err)
 	return st
 }
 
@@ -111,8 +113,21 @@ func TestSellerTrackChangesAndOverride(t *testing.T) {
 	t1 := t0.Add(time.Hour)
 	a, err = st.SetSellerTrack(ctx, SellerTrackChange{SellerAccountID: "s", Track: SellerTrackOpen, Reason: "ended"}, t1)
 	nf(t, err)
-	if level(a) != SellerLevelNew || a.LevelChangedAtUTC != formatSellerLedgerTime(t1) || a.PayoutCap24hCredits == nil {
-		t.Fatalf("open keeps override, level new: %+v", a)
+	// A demotion drops the partner's override unless the operator sets one.
+	if level(a) != SellerLevelNew || a.LevelChangedAtUTC != formatSellerLedgerTime(t1) || a.PayoutCap24hCredits != nil {
+		t.Fatalf("open drops override, level new: %+v", a)
+	}
+	c2 := int64(40_000_000)
+	a, err = st.SetSellerTrack(ctx, SellerTrackChange{SellerAccountID: "s", Track: SellerTrackOpen, PayoutCap24hCredits: &c2, Reason: "raise"}, t1)
+	nf(t, err)
+	if a.PayoutCap24hCredits == nil || *a.PayoutCap24hCredits != c2 {
+		t.Fatalf("open override set: %+v", a)
+	}
+	// Omitted on the same track keeps it; 0 clears it.
+	a, err = st.SetSellerTrack(ctx, SellerTrackChange{SellerAccountID: "s", Track: SellerTrackOpen, Reason: "note"}, t1)
+	nf(t, err)
+	if a.PayoutCap24hCredits == nil {
+		t.Fatalf("override kept on same track: %+v", a)
 	}
 	zero := int64(0)
 	a, err = st.SetSellerTrack(ctx, SellerTrackChange{SellerAccountID: "s", Track: SellerTrackOpen, PayoutCap24hCredits: &zero, Reason: "clear"}, t1)
@@ -122,23 +137,65 @@ func TestSellerTrackChangesAndOverride(t *testing.T) {
 	}
 }
 
+// TestSellerWithdrawLevelCapAndAllAvailable drives RequestSellerPayout into
+// the $25 level cap: "all available" pays up to what the cap leaves, and an
+// explicit amount above it is refused.
+func TestSellerWithdrawLevelCapAndAllAvailable(t *testing.T) {
+	st, t0 := openSL(t, false), allowanceTestNow
+	v := &stubSTV{block: 100}
+	req := func(sa string, amt int64, at time.Time) (SellerPayout, error) {
+		return st.RequestSellerPayout(context.Background(), SellerPayoutRequest{SellerAccountID: sa, TreasuryAddress: testTr, AmountCredits: amt, Verifier: v, Now: at})
+	}
+	accrueT(t, st, "s-new", "o", "r1", 40_000_000, t0)
+	mb(t, st, "s-new", tA("3"), t0)
+	// An explicit amount above the $25 level cap is refused.
+	_, err := req("s-new", 30_000_000, t0)
+	we(t, err, ErrSellerPayoutVelocityExceeded)
+	// "All available" pays what the cap leaves instead of refusing.
+	p, err := req("s-new", 0, t0)
+	nf(t, err)
+	if p.AmountCredits != 25_000_000 {
+		t.Fatalf("all available under the $25 cap: %+v", p)
+	}
+	mx(t, st, `UPDATE seller_payouts SET status='paid' WHERE payout_id=?`, p.PayoutID)
+	// Cap used up: "all available" is a velocity refusal, not a minimum one.
+	_, err = req("s-new", 0, t0.Add(time.Hour))
+	we(t, err, ErrSellerPayoutVelocityExceeded)
+}
+
 func TestSellerPartnerSeedAppliesOnce(t *testing.T) {
 	st, ctx, t0 := openSLDefault(t), context.Background(), allowanceTestNow
-	accrueT(t, st, "known", "o", "r1", 1_000_000, t0)
-	applied, partners, err := st.SeedSellerPartnerTracks(ctx, []string{"p1", "p2"}, t0)
+	// Unset list on an empty ledger: nothing seeded, no marker written.
+	res, err := st.SeedSellerPartnerTracks(ctx, nil, false, t0)
 	nf(t, err)
-	if !applied || len(partners) != 2 {
-		t.Fatalf("seed: %v %v", applied, partners)
+	if res.Applied {
+		t.Fatalf("unset seed applied: %+v", res)
+	}
+	accrueT(t, st, "known", "o", "r1", 1_000_000, t0)
+	accrueT(t, st, "p1", "o", "r2", 1_000_000, t0)
+	// Unset list once the ledger knows sellers refuses, so partners are never
+	// silently read as open/new.
+	if _, err := st.SeedSellerPartnerTracks(ctx, nil, false, t0); !errors.Is(err, ErrSellerPartnerSeedRequired) {
+		t.Fatalf("unset seed with sellers: %v", err)
+	}
+	// An operator track set before the seed is kept (DO NOTHING).
+	_, err = st.SetSellerTrack(ctx, SellerTrackChange{SellerAccountID: "p2", Track: SellerTrackOpen, Reason: "demoted"}, t0)
+	nf(t, err)
+	res, err = st.SeedSellerPartnerTracks(ctx, []string{"p1", "p2"}, true, t0)
+	nf(t, err)
+	if !res.Applied || len(res.LedgerPartners) != 1 || res.LedgerPartners[0] != "p1" || len(res.UnknownSeedIDs) != 1 || res.UnknownSeedIDs[0] != "p2" {
+		t.Fatalf("seed: %+v", res)
 	}
 	if a, _ := st.GetSellerAccount(ctx, "known"); a.Track != SellerTrackOpen || !a.exists || a.TrackReason == "" {
 		t.Fatalf("known seller: %+v", a)
 	}
-	_, err = st.SetSellerTrack(ctx, SellerTrackChange{SellerAccountID: "p2", Track: SellerTrackOpen, Reason: "ended"}, t0)
-	nf(t, err)
-	applied, partners, err = st.SeedSellerPartnerTracks(ctx, []string{"p1", "p2", "p3"}, t0)
-	nf(t, err)
-	if applied || len(partners) != 1 || partners[0] != "p1" {
-		t.Fatalf("reseed: %v %v", applied, partners)
+	// Applied once: later boots, configured or not, change nothing.
+	for _, configured := range []bool{true, false} {
+		res, err = st.SeedSellerPartnerTracks(ctx, []string{"p1", "p2", "p3"}, configured, t0)
+		nf(t, err)
+		if res.Applied || len(res.LedgerPartners) != 1 || res.LedgerPartners[0] != "p1" {
+			t.Fatalf("reseed configured=%v: %+v", configured, res)
+		}
 	}
 	snaps, err := st.ListSellerAccountSnapshots(ctx)
 	nf(t, err)
@@ -152,7 +209,14 @@ func TestSellerLedgerPolicyStoredInLedgerDB(t *testing.T) {
 	accrueT(t, st, "s", "o", "r1", 1_000_000, t0)
 	cfg := config.DefaultSellerLedgerConfig()
 	cfg.HoldHours.New, cfg.PayoutCap24hCredits.New = 6, 7_000_000
-	nf(t, st.SetSellerLedgerConfig(ctx, cfg))
+	w, err := st.SetSellerLedgerConfig(ctx, cfg)
+	nf(t, err)
+	if !w.Changed || w.Previous == "" || w.PreviousInvalid {
+		t.Fatalf("policy write: %+v", w)
+	}
+	if w2, err := newUnmigratedStore(st.db).SetSellerLedgerConfig(ctx, cfg); err != nil || w2.Changed {
+		t.Fatalf("same policy rewrite: %+v %v", w2, err)
+	}
 	// A second colour on the same database reads the same policy.
 	other := newUnmigratedStore(st.db)
 	pol, err := other.SellerLedgerPublicConfig(ctx)

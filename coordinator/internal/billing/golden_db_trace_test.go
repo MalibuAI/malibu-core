@@ -1190,6 +1190,34 @@ func TestGoldenDBTrace_SellerLedger(t *testing.T) {
 	verifyBillingGoldenTrace(t, "seller-ledger.spec.json", trace)
 }
 
+func TestGoldenDBTrace_SellerLedgerHeld(t *testing.T) {
+	_, st := newRequestAndBillingStores(t)
+	ctx, now := context.Background(), allowanceTestNow
+	var err error
+	// An open seller (no row, default policy: 72 h for level new): accrual
+	// leaves the earning held, a withdraw is refused, and it matures only
+	// once the hold has passed.
+	s2, b2 := "s_sl_open", "b_sl_open"
+	fundBC(t, st, tA("b")[:41]+"8", "0xn-g2", b2, "0xhg2", now)
+	clock := now
+	cur2 := snapshotSellerLedgerDB(t, st, s2, clock, false, false)
+	var held []goldenBillingTraceStep
+	step2 := func(act string) {
+		after := snapshotSellerLedgerDB(t, st, s2, clock, false, false)
+		held = append(held, goldenBillingTraceStep{Action: act, Before: cur2, After: after})
+		cur2 = after
+	}
+	settleSH(t, st, b2, "rq_h1", "of_h1", s2, tA("3"), 9_500_000, now)
+	step2("AccrueHeldSellerEarning")
+	_, err = st.BindSellerPayoutWallet(ctx, s2, tA("4"), now)
+	step2("BindSellerWallet")
+	_, err = st.RequestSellerPayout(ctx, SellerPayoutRequest{SellerAccountID: s2, TreasuryAddress: testTr, AmountCredits: 1_000_000, Verifier: &stubSTV{block: 1}, Now: now.Add(71 * time.Hour)})
+	we(t, err, ErrSellerPayoutMinimumNotMet)
+	clock = now.Add(72 * time.Hour)
+	step2("MatureHeldEarning")
+	verifyBillingGoldenTrace(t, "seller-ledger.spec.json", held)
+}
+
 // snapshotUnlimitedPlanDB maps one account's Unlimited Plan rows onto the
 // golden/specs/unlimited-plan.spec.json variables, with one unit equal to the
 // plan price. routed_hold follows the account's latest routed hold.

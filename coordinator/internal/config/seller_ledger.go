@@ -38,10 +38,11 @@ type SellerLedgerConfig struct {
 	// in micro-USD credits, unless the account carries its own override.
 	PayoutCap24hCredits SellerLevelValues `yaml:"payout_cap_24h_credits"`
 	// PartnerSeedAccounts is the operator-supplied partner list
-	// (comma-separated seller account IDs, env:NAME supported, "none" or
-	// empty = no partners). It is applied once, when the seller_accounts
-	// table is first seeded; afterwards only POST
-	// /internal/seller-ledger/track changes a track.
+	// (comma-separated seller account IDs, env:NAME supported, "none" = no
+	// partners). It is applied once, when the seller_accounts table is first
+	// seeded; afterwards only POST /internal/seller-ledger/track changes a
+	// track. Empty means not configured: nothing is seeded and no marker is
+	// written, so a later boot with the list still applies it.
 	PartnerSeedAccounts string `yaml:"partner_seed_accounts"`
 }
 
@@ -59,6 +60,12 @@ func DefaultSellerLedgerConfig() SellerLedgerConfig {
 		HoldHours:           SellerLevelValues{New: DefaultSellerHoldHoursNew, Established: DefaultSellerHoldHoursEstablished, Trusted: DefaultSellerHoldHoursTrusted},
 		PayoutCap24hCredits: SellerLevelValues{New: 25_000_000, Established: 150_000_000, Trusted: 500_000_000},
 	}
+}
+
+// PartnerSeedConfigured reports whether the operator set the partner list
+// (an explicit "none" counts as set).
+func (c SellerLedgerConfig) PartnerSeedConfigured() bool {
+	return strings.TrimSpace(c.PartnerSeedAccounts) != ""
 }
 
 // PartnerSeedList resolves PartnerSeedAccounts to a sorted, de-duplicated

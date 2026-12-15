@@ -717,9 +717,16 @@ func (s *Store) RequestSellerPayout(ctx context.Context, in SellerPayoutRequest)
 		); err != nil {
 			return err
 		}
+		if err := c.QueryRowContext(ctx, `SELECT COALESCE((SELECT SUM(amount_credits) FROM seller_payouts WHERE seller_account_id=?1 AND status IN ('queued','submitted','paid') AND requested_at_utc>=?2),0),COALESCE((SELECT SUM(amount_credits) FROM seller_payouts WHERE status IN ('queued','submitted','paid') AND requested_at_utc>=?2),0)`, sa, cutoff24h).Scan(&s24, &g24); err != nil {
+			return slErr("24h", err)
+		}
+		sellerLeft, globalLeft := sellerPayoutCap24hFor(pol, acct, lim.MaxPerSeller24hCredits)-s24, lim.MaxGlobal24hCredits-g24
 		amt := in.AmountCredits
-		if amt == 0 {
-			amt = min(avail, lim.MaxPerTxCredits)
+		if amt == 0 { // "all available": as much as the per-tx and 24-hour caps allow now
+			amt = min(avail, lim.MaxPerTxCredits, sellerLeft, globalLeft)
+			if amt < MinSellerPayoutCredits && avail >= MinSellerPayoutCredits {
+				return ErrSellerPayoutVelocityExceeded
+			}
 		}
 		if amt < 0 {
 			return ErrSellerLedgerInvalid
@@ -730,13 +737,7 @@ func (s *Store) RequestSellerPayout(ctx context.Context, in SellerPayoutRequest)
 		if amt > avail {
 			return ErrSellerPayoutInsufficientAvailable
 		}
-		if amt > lim.MaxPerTxCredits {
-			return ErrSellerPayoutVelocityExceeded
-		}
-		if err := c.QueryRowContext(ctx, `SELECT COALESCE((SELECT SUM(amount_credits) FROM seller_payouts WHERE seller_account_id=?1 AND status IN ('queued','submitted','paid') AND requested_at_utc>=?2),0),COALESCE((SELECT SUM(amount_credits) FROM seller_payouts WHERE status IN ('queued','submitted','paid') AND requested_at_utc>=?2),0)`, sa, cutoff24h).Scan(&s24, &g24); err != nil {
-			return slErr("24h", err)
-		}
-		if amt > sellerPayoutCap24hFor(pol, acct, lim.MaxPerSeller24hCredits)-s24 || amt > lim.MaxGlobal24hCredits-g24 {
+		if amt > lim.MaxPerTxCredits || amt > sellerLeft || amt > globalLeft {
 			return ErrSellerPayoutVelocityExceeded
 		}
 		pid, err := newSellerPayoutID()

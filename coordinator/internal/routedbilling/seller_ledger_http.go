@@ -218,15 +218,41 @@ func WithSellerAccounts(svc *Service, operatorKey string) http.Handler {
 	return sellerAccountsHandler{svc: svc, operatorKey: strings.TrimSpace(operatorKey)}
 }
 
+// sellerLedgerRouteAuth is the one route table under SellerLedgerPrefix:
+// every sub-path with its credential class. A sub-path missing here is 404
+// before any handler runs, so a route added to serveSellerLedger stays
+// unreachable until it is classed here (operator routes never fall through
+// to the service token).
+var sellerLedgerRouteAuth = map[string]string{
+	"wallet": "gateway", "summary": "gateway", "payouts": "gateway",
+	"payouts/withdraw": "gateway", "payouts/submit": "gateway",
+	"payouts/fail": "gateway", "payouts/confirm": "gateway",
+	"accounts": "gateway_read", "config": "gateway_read",
+	"track": "operator",
+}
+
 func (h sellerAccountsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	sub := strings.TrimPrefix(r.URL.Path, SellerLedgerPrefix)
-	isRead, isTrack := sub == "accounts" || sub == "config", sub == "track"
-	if !strings.HasPrefix(r.URL.Path, SellerLedgerPrefix) || (!isRead && !isTrack) {
+	if !strings.HasPrefix(r.URL.Path, SellerLedgerPrefix) {
 		h.svc.ServeHTTP(w, r)
 		return
 	}
+	sub := strings.TrimPrefix(r.URL.Path, SellerLedgerPrefix)
+	class, known := sellerLedgerRouteAuth[sub]
+	if class == "gateway" {
+		h.svc.ServeHTTP(w, r)
+		return
+	}
+	isTrack := class == "operator"
 	svcTok := strings.TrimSpace(h.svc.cfg.GatewayServiceToken)
 	ok := svcTok != "" && auth.GatewayInternalBearerMatches(r.Header, svcTok) != auth.BearerKindNone
+	if !known {
+		if !ok {
+			writeError(w, http.StatusUnauthorized, "authentication_error", "unauthorized", "Unauthorized")
+			return
+		}
+		writeError(w, http.StatusNotFound, "invalid_request_error", "not_found", "Not found")
+		return
+	}
 	if isTrack {
 		ok = h.operatorKey != "" && h.operatorKey != svcTok && auth.OperatorOnlyBearerMatches(r.Header, h.operatorKey)
 	}

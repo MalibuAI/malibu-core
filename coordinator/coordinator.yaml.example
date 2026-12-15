@@ -343,3 +343,14 @@ providers:
     endpoint_url: "https://m4.malibu.tech"
   - provider_id: "m1-anon"
     endpoint_url: "https://m1.malibu.tech"
+
+# Seller ledger (SPEC-005 Appendix H.1). Holds and 24-hour payout caps by
+# trust level for open sellers; partners hold nothing. Stored in the ledger
+# database at boot and on SIGHUP, so every colour must carry the same block.
+seller_ledger:
+  hold_hours: {new: 72, established: 24, trusted: 0}
+  payout_cap_24h_credits: {new: 25000000, established: 150000000, trusted: 500000000}
+  # Applied once, on the first boot that sets it. Comma-separated seller
+  # account IDs, env:NAME, or "none". Unset is refused at boot once the
+  # ledger knows any seller and the seed was never applied.
+  partner_seed_accounts: none

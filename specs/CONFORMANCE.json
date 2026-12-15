@@ -17794,6 +17794,8 @@
         "coordinator/internal/billing/seller_accounts_test.go:TestSellerTrackChangesAndOverride",
         "coordinator/internal/billing/seller_accounts_test.go:TestSellerPartnerSeedAppliesOnce",
         "coordinator/internal/billing/seller_accounts_test.go:TestSellerLedgerPolicyStoredInLedgerDB",
+        "coordinator/internal/billing/seller_accounts_test.go:TestSellerWithdrawLevelCapAndAllAvailable",
+        "coordinator/internal/billing/golden_db_trace_test.go:TestGoldenDBTrace_SellerLedgerHeld",
         "coordinator/internal/billing/golden_db_trace_test.go:TestGoldenDBTrace_SellerLedger",
         "coordinator/internal/config/seller_ledger_config_test.go:TestSellerLedgerDefaultsAndValidation",
         "coordinator/internal/routedbilling/seller_ledger_http_test.go:TestSellerLedgerHTTPTracksAndAuth"

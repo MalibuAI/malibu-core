@@ -30,6 +30,10 @@ const (
 var (
 	ErrSellerTrackInvalid        = errors.New("seller ledger: invalid track")
 	ErrSellerAccountsUnavailable = errors.New("seller ledger: seller accounts unavailable")
+	// ErrSellerPartnerSeedRequired: the ledger already knows sellers, the
+	// partner list was never applied, and seller_ledger.partner_seed_accounts
+	// is unset. Starting would read every existing partner as open/new.
+	ErrSellerPartnerSeedRequired = errors.New("seller ledger: seller_ledger.partner_seed_accounts is unset and the partner seed was never applied; set it (or \"none\")")
 )
 
 // SellerAccount is a seller's ledger track, trust level and freeze state.
@@ -98,17 +102,52 @@ func sellerAccountDDL() []string {
 	}
 }
 
+// SellerLedgerPolicyWrite reports what SetSellerLedgerConfig replaced, so
+// the caller can log a policy that another colour or an older config set.
+type SellerLedgerPolicyWrite struct {
+	Previous, Current string
+	Changed           bool
+	PreviousInvalid   bool
+}
+
 // SetSellerLedgerConfig stores the seller_ledger holds and payout caps in
 // the ledger database at boot and on reload, so every Coordinator colour
 // sharing it reads one policy inside the accrual and withdraw transactions.
 // Changing it never rewrites mature_at_utc on existing earnings.
-func (s *Store) SetSellerLedgerConfig(ctx context.Context, cfg config.SellerLedgerConfig) error {
+func (s *Store) SetSellerLedgerConfig(ctx context.Context, cfg config.SellerLedgerConfig) (SellerLedgerPolicyWrite, error) {
+	var out SellerLedgerPolicyWrite
 	raw, err := json.Marshal(SellerLedgerPublicConfig{HoldHours: cfg.HoldHours, PayoutCap24hCredits: cfg.PayoutCap24hCredits})
 	if err != nil {
-		return slErr("policy", err)
+		return out, slErr("policy", err)
 	}
-	_, err = s.db.ExecContext(ctx, `INSERT INTO seller_ledger_meta (key,value,updated_at_utc) VALUES ('policy',?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at_utc=excluded.updated_at_utc`, string(raw), formatSellerLedgerTime(time.Now()))
-	return slErr("policy", err)
+	out.Current = string(raw)
+	err = s.withImmediateTx(ctx, func(c *sql.Conn) error {
+		switch err := c.QueryRowContext(ctx, `SELECT value FROM seller_ledger_meta WHERE key='policy'`).Scan(&out.Previous); {
+		case errors.Is(err, sql.ErrNoRows):
+		case err != nil:
+			return err
+		default:
+			_, valid := parseSellerLedgerPolicy(out.Previous)
+			out.PreviousInvalid = !valid
+		}
+		out.Changed = out.Previous != out.Current
+		if !out.Changed {
+			return nil
+		}
+		_, err := c.ExecContext(ctx, `INSERT INTO seller_ledger_meta (key,value,updated_at_utc) VALUES ('policy',?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at_utc=excluded.updated_at_utc`, out.Current, formatSellerLedgerTime(time.Now()))
+		return err
+	})
+	return out, slErr("policy", err)
+}
+
+// parseSellerLedgerPolicy parses a stored policy; ok is false when it does
+// not parse or validate.
+func parseSellerLedgerPolicy(raw string) (SellerLedgerPublicConfig, bool) {
+	var p SellerLedgerPublicConfig
+	if json.Unmarshal([]byte(raw), &p) != nil || (config.Config{SellerLedger: config.SellerLedgerConfig{HoldHours: p.HoldHours, PayoutCap24hCredits: p.PayoutCap24hCredits}}).ValidateSellerLedger() != nil {
+		return p, false
+	}
+	return p, true
 }
 
 // sellerLedgerPolicyTx reads the stored policy. No row, or a row that does
@@ -123,11 +162,10 @@ func sellerLedgerPolicyTx(ctx context.Context, q allowanceDB) (SellerLedgerPubli
 	case err != nil:
 		return out, slErr("policy", err)
 	}
-	var p SellerLedgerPublicConfig
-	if json.Unmarshal([]byte(raw), &p) != nil || (config.Config{SellerLedger: config.SellerLedgerConfig{HoldHours: p.HoldHours, PayoutCap24hCredits: p.PayoutCap24hCredits}}).ValidateSellerLedger() != nil {
-		return out, nil
+	if p, ok := parseSellerLedgerPolicy(raw); ok {
+		return p, nil
 	}
-	return p, nil
+	return out, nil
 }
 
 // SellerLedgerPublicConfig returns the holds and payout caps the Gateway
@@ -192,7 +230,8 @@ func sellerHoldFor(p SellerLedgerPublicConfig, a SellerAccount) time.Duration {
 }
 
 // sellerPayoutCap24hFor is the account's 24-hour payout cap: its operator
-// override, else perSellerLimit (the ledger default, $500) for a partner,
+// override (unbounded per SPEC-005 H.1; the global 24-hour cap still
+// applies), else perSellerLimit (the ledger default, $500) for a partner,
 // else its level's cap, never above perSellerLimit.
 func sellerPayoutCap24hFor(p SellerLedgerPublicConfig, a SellerAccount, perSellerLimit int64) int64 {
 	if a.PayoutCap24hCredits != nil && *a.PayoutCap24hCredits > 0 {
@@ -204,21 +243,51 @@ func sellerPayoutCap24hFor(p SellerLedgerPublicConfig, a SellerAccount, perSelle
 	return min(p.PayoutCap24hCredits.For(a.Level()), perSellerLimit)
 }
 
+// SellerPartnerSeed reports a SeedSellerPartnerTracks call.
+type SellerPartnerSeed struct {
+	Applied        bool
+	LedgerPartners []string
+	// UnknownSeedIDs are listed partners the ledger has never seen (no
+	// earning, wallet or payout) when the seed was applied: likely typos.
+	UnknownSeedIDs []string
+}
+
 // SeedSellerPartnerTracks applies the operator partner list once, the first
 // time it runs against a database: listed accounts become partner and every
-// seller account the ledger already knows becomes open. Later calls change
-// nothing and report the diff between the list and the ledger's partners.
-func (s *Store) SeedSellerPartnerTracks(ctx context.Context, partners []string, now time.Time) (applied bool, ledgerPartners []string, err error) {
+// seller account the ledger already knows becomes open. A row an operator
+// already set through the track route is left as it is. Later calls change
+// nothing and report the ledger's partners for the caller's diff. When the
+// list is not configured nothing is seeded and no marker is written; if the
+// ledger already knows sellers that is ErrSellerPartnerSeedRequired.
+func (s *Store) SeedSellerPartnerTracks(ctx context.Context, partners []string, configured bool, now time.Time) (SellerPartnerSeed, error) {
+	var res SellerPartnerSeed
 	stamp := formatSellerLedgerTime(now)
-	err = s.withImmediateTx(ctx, func(c *sql.Conn) error {
+	err := s.withImmediateTx(ctx, func(c *sql.Conn) error {
 		done, err := txExists(ctx, c, `SELECT EXISTS(SELECT 1 FROM seller_ledger_meta WHERE key='partner_seed_applied')`)
 		if err != nil {
 			return slErr("seed marker", err)
 		}
+		if !done && !configured {
+			anySeller, err := txExists(ctx, c, `SELECT EXISTS(SELECT 1 FROM seller_earnings) OR EXISTS(SELECT 1 FROM seller_payout_wallets) OR EXISTS(SELECT 1 FROM seller_payouts)`)
+			if err != nil {
+				return slErr("seed sellers", err)
+			}
+			if anySeller {
+				return ErrSellerPartnerSeedRequired
+			}
+			return nil
+		}
 		if !done {
-			applied = true
+			res.Applied = true
 			for _, p := range partners {
-				if _, err := c.ExecContext(ctx, `INSERT INTO seller_accounts (seller_account_id,track,trust_level,track_changed_at_utc,track_reason) VALUES (?,'partner',NULL,?,'migration: operator partner list') ON CONFLICT(seller_account_id) DO UPDATE SET track='partner',trust_level=NULL,track_changed_at_utc=excluded.track_changed_at_utc,track_reason=excluded.track_reason`, p, stamp); err != nil {
+				known, err := txExists(ctx, c, `SELECT EXISTS(SELECT 1 FROM seller_earnings WHERE seller_account_id=?1) OR EXISTS(SELECT 1 FROM seller_payout_wallets WHERE seller_account_id=?1) OR EXISTS(SELECT 1 FROM seller_payouts WHERE seller_account_id=?1)`, p)
+				if err != nil {
+					return slErr("seed known", err)
+				}
+				if !known {
+					res.UnknownSeedIDs = append(res.UnknownSeedIDs, p)
+				}
+				if _, err := c.ExecContext(ctx, `INSERT INTO seller_accounts (seller_account_id,track,trust_level,track_changed_at_utc,track_reason) VALUES (?,'partner',NULL,?,'migration: operator partner list') ON CONFLICT(seller_account_id) DO NOTHING`, p, stamp); err != nil {
 					return slErr("seed partner", err)
 				}
 			}
@@ -239,11 +308,11 @@ func (s *Store) SeedSellerPartnerTracks(ctx context.Context, partners []string, 
 			if err := rows.Scan(&id); err != nil {
 				return slErr("scan partner", err)
 			}
-			ledgerPartners = append(ledgerPartners, id)
+			res.LedgerPartners = append(res.LedgerPartners, id)
 		}
 		return slErr("iter partners", rows.Err())
 	})
-	return applied, ledgerPartners, err
+	return res, err
 }
 
 // ListSellerAccountSnapshots returns every recorded account's track, level
@@ -304,6 +373,11 @@ func (s *Store) SetSellerTrack(ctx context.Context, in SellerTrackChange, now ti
 		if err != nil {
 			return err
 		}
+		capArg := in.PayoutCap24hCredits
+		if cur.Track != track && track == SellerTrackOpen && capArg == nil {
+			zero := int64(0) // a demotion drops a partner's override unless the operator sets one
+			capArg = &zero
+		}
 		if cur.Track != track {
 			if track == SellerTrackPartner {
 				_, err = c.ExecContext(ctx, `UPDATE seller_accounts SET track='partner',trust_level=NULL,track_changed_at_utc=?,track_reason=? WHERE seller_account_id=?`, stamp, rsn, sa)
@@ -314,18 +388,18 @@ func (s *Store) SetSellerTrack(ctx context.Context, in SellerTrackChange, now ti
 				return slErr("track", err)
 			}
 		}
-		if in.PayoutCap24hCredits != nil {
+		if capArg != nil {
 			var v any
-			if *in.PayoutCap24hCredits > 0 {
-				v = *in.PayoutCap24hCredits
+			if *capArg > 0 {
+				v = *capArg
 			}
 			if _, err := c.ExecContext(ctx, `UPDATE seller_accounts SET payout_cap_24h_credits=? WHERE seller_account_id=?`, v, sa); err != nil {
 				return slErr("cap", err)
 			}
 		}
 		detail := "track=" + track
-		if in.PayoutCap24hCredits != nil {
-			detail += fmt.Sprintf(" payout_cap_24h_credits=%d", *in.PayoutCap24hCredits)
+		if capArg != nil {
+			detail += fmt.Sprintf(" payout_cap_24h_credits=%d", *capArg)
 		}
 		if err := auditSellerAccountTx(ctx, c, sa, "track", "", SellerActorOperator, rsn, detail, stamp); err != nil {
 			return err

@@ -14,7 +14,9 @@ import (
 // (google/gemini-4-neon vs the gemini-4-neon row). A routed request served
 // by such an offer is admitted and closed under the prefixed ID, so admit
 // must price it with the unprefixed row, and the seller must accrue the same
-// non-zero earnings as for the unprefixed ID. Rates match the live rate card.
+// non-zero earnings as for the unprefixed ID. The rates are copied from the
+// live rate card on 2026-12-15; the test is about prefix resolution, not the
+// current prices.
 func TestRoutedBillingPrefixedSellerModelsAccrueLikeUnprefixed(t *testing.T) {
 	cases := []struct {
 		prefixed, bare string

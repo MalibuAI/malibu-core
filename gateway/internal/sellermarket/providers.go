@@ -39,7 +39,7 @@ type ProviderModel struct {
 
 // CatalogModelHint describes a live Malibu catalog model from router_backend config/discovery.
 // DisplayName is the catalog display name when the caller has one; an empty
-// DisplayName falls back to HumanizeModelID(ModelID).
+// DisplayName falls back to CatalogDisplayName(ModelID).
 type CatalogModelHint struct {
 	ModelID         string
 	UpstreamID      string
@@ -280,7 +280,7 @@ func BuildCatalogProviders(catalog []CatalogModelHint) []ProviderSpec {
 		lowerBase := strings.ToLower(strings.TrimSpace(hint.UpstreamBaseURL))
 		displayName := strings.TrimSpace(hint.DisplayName)
 		if displayName == "" {
-			displayName = HumanizeModelID(modelID)
+			displayName = CatalogDisplayName(modelID)
 		}
 		pm := ProviderModel{
 			ModelID:         modelID,

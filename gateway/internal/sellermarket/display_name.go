@@ -3,6 +3,8 @@ package sellermarket
 import (
 	"regexp"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // displayNameWords spells model family words the way the catalog does.
@@ -10,6 +12,7 @@ var displayNameWords = map[string]string{
 	"deepseek": "DeepSeek",
 	"glm":      "GLM",
 	"gpt":      "GPT",
+	"it":       "IT",
 	"lfm":      "LFM",
 	"minimax":  "MiniMax",
 	"mlx":      "MLX",
@@ -17,16 +20,34 @@ var displayNameWords = map[string]string{
 	"tee":      "TEE",
 }
 
+// catalogDisplayNameOverrides holds the catalog/models display_name of each
+// seller-listable model whose name HumanizeModelID does not reproduce.
+// TestCatalogDisplayNamesMatchCatalog fails when a routed catalog model
+// needs an entry here.
+var catalogDisplayNameOverrides = map[string]string{
+	"openai/gpt-oss-120b": "gpt-oss-120b",
+	"openai/gpt-oss-20b":  "gpt-oss-20b",
+}
+
+// CatalogDisplayName is the seller-facing name of a catalog model: its
+// catalog/models display_name. The Gateway's router_backend config carries
+// no display name, so this is the override table, else HumanizeModelID; a
+// test holds both to the catalog for every routed model sellers can list.
+func CatalogDisplayName(modelID string) string {
+	if name, ok := catalogDisplayNameOverrides[strings.ToLower(strings.TrimSpace(modelID))]; ok {
+		return name
+	}
+	return HumanizeModelID(modelID)
+}
+
 // A version or size token such as 4, v4.1, k3, 35b or a3b is upper-cased.
 var displayNameVersionRe = regexp.MustCompile(`^[a-z]?[0-9]+(\.[0-9]+)*[a-z]?$`)
 
-// HumanizeModelID turns a catalog model ID into a readable name when the
-// catalog display name is not available to the Gateway, for example
+// HumanizeModelID turns a catalog model ID into a readable name, for example
 // "google/gemini-4-neon" -> "Gemini 4 Neon",
 // "qwen/qwen-4-35b-a3b-uncensored" -> "Qwen 4 35B A3B Uncensored" and
-// "openai/gpt-6.2-astra" -> "GPT-6.2 Astra". These match the
-// catalog/models display_name of the models sellers can list today. It
-// never returns "" for a non-empty ID.
+// "openai/gpt-6.2-astra" -> "GPT-6.2 Astra". It never returns "" for a
+// non-empty ID.
 func HumanizeModelID(modelID string) string {
 	id := strings.TrimSpace(modelID)
 	if id == "" {
@@ -49,7 +70,8 @@ func HumanizeModelID(modelID string) string {
 		case displayNameVersionRe.MatchString(lower):
 			words = append(words, strings.ToUpper(lower))
 		default:
-			words = append(words, strings.ToUpper(lower[:1])+lower[1:])
+			r, size := utf8.DecodeRuneInString(lower)
+			words = append(words, string(unicode.ToUpper(r))+lower[size:])
 		}
 	}
 	out := strings.Join(words, " ")

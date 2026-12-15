@@ -56,3 +56,17 @@ func TestSellerProvidersPublicListHidesDeadEnds(t *testing.T) {
 		t.Error("anthropic dropped from the curated allowlist")
 	}
 }
+
+// A provider that has models but is not open for live routing is still left
+// out, so the listing never depends on the catalog fan-out alone.
+func TestSellerProvidersPublicListNeedsLiveRouting(t *testing.T) {
+	models := []sellermarket.ProviderModel{{ModelID: "anthropic/claude-opus-5.5", DisplayName: "Claude Opus 5.5"}}
+	specs := []sellermarket.ProviderSpec{
+		{ID: "anthropic", LiveRoutingSupported: false, SupportedModels: models},
+		{ID: "openrouter", LiveRoutingSupported: true, SupportedModels: models},
+	}
+	out := publicSellerProviders(specs)
+	if len(out) != 1 || out[0]["id"] != "openrouter" {
+		t.Fatalf("want only openrouter listed, got %v", out)
+	}
+}

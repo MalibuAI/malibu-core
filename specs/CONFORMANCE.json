@@ -17814,6 +17814,7 @@
         "coordinator/internal/config/seller_ledger_config_test.go:TestSellerLedgerDefaultsAndValidation",
         "coordinator/internal/routedbilling/seller_ledger_http_test.go:TestSellerLedgerHTTPTracksAndAuth",
         "gateway/internal/sellermarket/ledger_client_reads_test.go:TestLedgerClientAccountsConfigAndFrozen",
+        "gateway/internal/sellermarket/ledger_client_reads_test.go:TestLedgerWireContractWithCoordinator",
         "gateway/internal/router/seller_api_test.go:TestSellerAPIFrozenVisibility"
       ],
       "journeys": [],

@@ -1,4 +1,4 @@
-# Mac Provider Buyer API Gateway
+# Malibu Buyer API Gateway
 
 Phase 5 gateway implementation for SPEC-006 v0.9.13. The gateway is intentionally separate from `coordinator`: the coordinator remains router-only, while the gateway owns buyer identity, API keys, quota reservations, usage events, feedback events, audit events, status shaping, and kill switches.
 

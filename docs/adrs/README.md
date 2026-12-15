@@ -1,6 +1,6 @@
 # Architecture Decision Records (Core Laws)
 
-These ADRs state the binding architectural laws for MacProvider. Every law is
+These ADRs state the binding architectural laws for Malibu. Every law is
 enforced mechanically by `scripts/golden/lint_guards.py`,
 `scripts/golden/verify_specs.py`, `scripts/golden/check_drift_lock.py`, and the
 required `golden-paths` CI job.

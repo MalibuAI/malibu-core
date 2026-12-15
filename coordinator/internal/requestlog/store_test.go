@@ -297,6 +297,53 @@ func TestRequestLogPruneBeforeDeletesOldRowsOnly(t *testing.T) {
 	if len(remaining) != 3 || remaining[0] != "req-cutoff" || remaining[1] != "req-new" || remaining[2] != "req-old-acct" {
 		t.Fatalf("remaining=%v want [req-cutoff req-new req-old-acct]", remaining)
 	}
+
+	// Verify mixed legacy RFC3339Nano variable-width rows against a fractional
+	// cutoff: older rows delete, exact/newer variable-width rows never get
+	// prematurely deleted.
+	fracCutoff := time.Date(2026, 6, 2, 0, 0, 0, 500_000_000, time.UTC)
+	legacyRows := []struct {
+		id  string
+		ts  string
+		del bool
+	}{
+		{id: "legacy-old-sec", ts: "2026-06-01T23:59:59Z", del: true},
+		{id: "legacy-old-frac", ts: "2026-06-01T23:59:59.5Z", del: true},
+		{id: "legacy-old-subsec", ts: "2026-06-02T00:00:00.1Z", del: true},
+		{id: "legacy-eq-frac", ts: "2026-06-02T00:00:00.5Z", del: false},
+		{id: "legacy-new-subsec", ts: "2026-06-02T00:00:00.9Z", del: false},
+		{id: "legacy-new-sec", ts: "2026-06-02T00:00:01Z", del: false},
+	}
+	for _, lr := range legacyRows {
+		if _, err := store.db.ExecContext(ctx,
+			`INSERT INTO request_log (ts_utc, request_id, model, latency_ms, routing_ms, status, stream, buyer_ip) VALUES (?, ?, 'model-a', 0, 0, 200, 0, '203.0.113.20')`,
+			lr.ts, lr.id,
+		); err != nil {
+			t.Fatalf("insert legacy %s: %v", lr.id, err)
+		}
+	}
+	// Advance fracCutoff cleanup check on legacyRows (previous rows had cutoff=2026-06-01 <= 2026-06-02):
+	deleted, err = store.PruneBefore(ctx, fracCutoff)
+	if err != nil {
+		t.Fatalf("PruneBefore legacy fractional cutoff: %v", err)
+	}
+	// Deletes req-cutoff (2026-06-01T00:00:00Z), req-new (2026-06-01T00:00:01Z), + 3 old legacy rows = 5.
+	if deleted != 5 {
+		t.Fatalf("legacy PruneBefore deleted=%d want 5", deleted)
+	}
+	for _, lr := range legacyRows {
+		var count int
+		if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM request_log WHERE request_id = ?`, lr.id).Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		wantCount := 1
+		if lr.del {
+			wantCount = 0
+		}
+		if count != wantCount {
+			t.Fatalf("legacy row %s (%s) count=%d want %d", lr.id, lr.ts, count, wantCount)
+		}
+	}
 }
 
 func TestReserveIdempotencyKeyDetectsReplayConflictAndPrunes(t *testing.T) {
@@ -341,6 +388,55 @@ func TestReserveIdempotencyKeyDetectsReplayConflictAndPrunes(t *testing.T) {
 	}
 	if count != 1 {
 		t.Fatalf("new idempotency keys=%d want 1", count)
+	}
+
+	// Verify mixed legacy RFC3339Nano variable-width rows alongside sqliteTimeText
+	// rows against a fractional cutoff.
+	fracCutoff := time.Date(2026, 6, 2, 0, 0, 0, 500_000_000, time.UTC)
+	if _, _, err := store.ReserveIdempotencyKey(ctx, "", "idem-fixed-new", "hash-fn", "req-fn", fracCutoff); err != nil {
+		t.Fatalf("ReserveIdempotencyKey fixed new: %v", err)
+	}
+	legacyIdem := []struct {
+		key string
+		req string
+		ts  string
+		del bool
+	}{
+		{key: "idem-legacy-old-sec", req: "req-li-0", ts: "2026-06-01T23:59:59Z", del: true},
+		{key: "idem-legacy-old-frac", req: "req-li-1", ts: "2026-06-01T23:59:59.5Z", del: true},
+		{key: "idem-legacy-old-subsec", req: "req-li-2", ts: "2026-06-02T00:00:00.1Z", del: true},
+		{key: "idem-legacy-eq-frac", req: "req-li-3", ts: "2026-06-02T00:00:00.5Z", del: false},
+		{key: "idem-legacy-new-sec", req: "req-li-4", ts: "2026-06-02T00:00:01Z", del: false},
+	}
+	for _, li := range legacyIdem {
+		if _, err := store.db.ExecContext(ctx,
+			`INSERT INTO request_idempotency_keys (account_id, idempotency_key, body_sha256, request_id, created_at_utc) VALUES ('', ?, 'h', ?, ?)`,
+			li.key, li.req, li.ts,
+		); err != nil {
+			t.Fatalf("insert legacy idem %s: %v", li.key, err)
+		}
+	}
+	if _, err := store.PruneBefore(ctx, fracCutoff); err != nil {
+		t.Fatalf("PruneBefore mixed idem: %v", err)
+	}
+	for _, li := range legacyIdem {
+		var c int
+		if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM request_idempotency_keys WHERE idempotency_key = ?`, li.key).Scan(&c); err != nil {
+			t.Fatal(err)
+		}
+		want := 1
+		if li.del {
+			want = 0
+		}
+		if c != want {
+			t.Fatalf("legacy idem %s (%s) count=%d want %d", li.key, li.ts, c, want)
+		}
+	}
+	if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM request_idempotency_keys WHERE idempotency_key = 'idem-fixed-new'`).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 {
+		t.Fatalf("idem-fixed-new count=%d want 1", count)
 	}
 }
 

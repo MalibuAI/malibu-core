@@ -28,6 +28,11 @@ type NotificationsConfig struct {
 	MinTokensUsedYesterday  int64  `yaml:"min_tokens_used_yesterday"`
 	MaxConsecutiveUnengaged int    `yaml:"max_consecutive_unengaged"`
 	RateLimitPerSec         int    `yaml:"rate_limit_per_sec"`
+	// MaxSendsPerRun caps the send attempts in one UTC day (counted from
+	// email_notification_log, so restarts and retry runs share the cap).
+	// Once reached the day's run stops and the remaining candidates stay
+	// unclaimed. 0 means no cap.
+	MaxSendsPerRun int `yaml:"max_sends_per_run"`
 	// DryRun renders each email and logs one line per would-be send
 	// (account id only), but never calls the provider and takes no daily
 	// send lock, so a later live run the same day still sends.
@@ -135,6 +140,9 @@ func (n NotificationsConfig) validate() error {
 	}
 	if n.RateLimitPerSec <= 0 || n.RateLimitPerSec > 100 {
 		return fmt.Errorf("notifications.rate_limit_per_sec must be 1-100")
+	}
+	if n.MaxSendsPerRun < 0 {
+		return fmt.Errorf("notifications.max_sends_per_run must be 0 (no cap) or positive")
 	}
 	return nil
 }

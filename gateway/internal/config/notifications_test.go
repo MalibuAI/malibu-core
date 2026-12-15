@@ -16,7 +16,7 @@ func TestNotificationsDefaults(t *testing.T) {
 	if n.Provider != "resend" || n.APIURL != "https://api.resend.com/emails" || n.From != "Malibu <hello@mail.malibu.tech>" ||
 		n.ReplyTo != "hello@malibu.tech" || n.PublicAPIBaseURL != "https://api.malibu.tech" ||
 		n.SendHourUTC != 0 || n.SendMinuteUTC != 5 || n.MinTokensUsedYesterday != 500_000 ||
-		n.MaxConsecutiveUnengaged != 3 || n.RateLimitPerSec != 2 {
+		n.MaxConsecutiveUnengaged != 3 || n.RateLimitPerSec != 2 || n.MaxSendsPerRun != 0 {
 		t.Fatalf("defaults = %+v", n)
 	}
 	if cfg.Auth.OAuth.GitHub.EmailsURL != "https://api.github.com/user/emails" {
@@ -57,6 +57,7 @@ func TestNotificationsValidate(t *testing.T) {
 		"max unengaged":    func(n *NotificationsConfig) { n.MaxConsecutiveUnengaged = 0 },
 		"rate":             func(n *NotificationsConfig) { n.RateLimitPerSec = 0 },
 		"rate too high":    func(n *NotificationsConfig) { n.RateLimitPerSec = 1000 },
+		"negative cap":     func(n *NotificationsConfig) { n.MaxSendsPerRun = -1 },
 	}
 	for name, mutate := range cases {
 		n := enabledNotifications()

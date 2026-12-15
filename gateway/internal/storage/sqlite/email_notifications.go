@@ -217,6 +217,43 @@ func (s *Store) FinishEmailNotification(ctx context.Context, accountID, template
 	return tx.Commit()
 }
 
+// CountEmailNotificationAttempts counts the send attempts for template on
+// dayUTC: log rows with status sent or failed. A row claimed for a send still
+// in flight reads as failed, so it counts too; rows skipped before any send
+// do not.
+func (s *Store) CountEmailNotificationAttempts(ctx context.Context, template, dayUTC string) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM email_notification_log
+		 WHERE day_utc = ? AND template = ? AND status IN ('sent', 'failed')`,
+		dayUTC, template).Scan(&n)
+	return n, err
+}
+
+// EmailNotificationCounts returns log row counts grouped by day, template and
+// status for days on or after fromDayUTC, newest day first. Read-only and
+// aggregate: it selects no account id, address or provider message id.
+func (s *Store) EmailNotificationCounts(ctx context.Context, fromDayUTC string) ([]storage.EmailNotificationCount, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT day_utc, template, status, COUNT(*) FROM email_notification_log
+		 WHERE day_utc >= ?
+		 GROUP BY day_utc, template, status
+		 ORDER BY day_utc DESC, template, status`, fromDayUTC)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []storage.EmailNotificationCount
+	for rows.Next() {
+		var c storage.EmailNotificationCount
+		if err := rows.Scan(&c.DayUTC, &c.Template, &c.Status, &c.Count); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
 // PruneEmailNotificationLog deletes log rows for days before beforeDayUTC.
 func (s *Store) PruneEmailNotificationLog(ctx context.Context, beforeDayUTC string) (int64, error) {
 	res, err := s.db.ExecContext(ctx, `DELETE FROM email_notification_log WHERE day_utc < ?`, beforeDayUTC)

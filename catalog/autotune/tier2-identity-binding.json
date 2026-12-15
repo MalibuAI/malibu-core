@@ -1,6 +1,6 @@
 {
-  "autotune_candidates_sha256": "93c363aa0bc03972dd9ea1f7871cde1b28bc593c7d29f2b9db541937af824b87",
-  "generated_at": "2026-12-15T01:49:25Z",
+  "autotune_candidates_sha256": "40f4a80672e756ce0579a1ac7d16154fd6016f54e445c4d2799242c00c7b500e",
+  "generated_at": "2026-12-15T01:55:58Z",
   "models": [
     {
       "catalog_key": "deepseek/deepseek-v4-flash-abliterated",

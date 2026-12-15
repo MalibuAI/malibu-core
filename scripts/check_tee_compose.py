@@ -1707,13 +1707,36 @@ def check_prod(
     ):
         if required_gw not in gw_tmpl:
             errors.append(f"docker-compose.prod.yaml: gateway_yaml template missing {required_gw!r}")
-    # SPEC-056: the seller marketplace stays off until the PR that also
-    # passes both seller vault KEKs through as required env changes this rule.
-    gw_lines = [ln.strip() for ln in gw_tmpl.splitlines()]
-    if "seller_marketplace:" in gw_lines:
-        i = gw_lines.index("seller_marketplace:")
-        if gw_lines[i + 1 : i + 2] != ["enabled: false"]:
-            errors.append("docker-compose.prod.yaml: seller_marketplace must stay enabled: false")
+    # SPEC-056: prod seller_marketplace must be enabled with isolated egress
+    # and all three required seller secrets/config passed via encrypted env.
+    raw_gw_lines = [ln for ln in gw_tmpl.splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
+    sm_idx = next((idx for idx, ln in enumerate(raw_gw_lines) if ln.strip() == "seller_marketplace:"), None)
+    if sm_idx is None:
+        errors.append("docker-compose.prod.yaml: gateway_yaml template missing 'seller_marketplace:'")
+    else:
+        sm_indent = len(raw_gw_lines[sm_idx]) - len(raw_gw_lines[sm_idx].lstrip())
+        sm_block: list[str] = []
+        for ln in raw_gw_lines[sm_idx + 1 :]:
+            if len(ln) - len(ln.lstrip()) <= sm_indent:
+                break
+            sm_block.append(ln.strip())
+        for req_sm in (
+            "enabled: true",
+            "db_path: /var/lib/malibu-gateway/seller-market.db",
+            "proxy_url: env:MALIBU_SELLER_EGRESS_PROXY_URL",
+        ):
+            if req_sm not in sm_block:
+                errors.append(f"docker-compose.prod.yaml: seller_marketplace must include {req_sm!r}")
+        if any(ln.startswith("allow_shared_egress:") and ln.split(":", 1)[1].strip().lower() == "true" for ln in sm_block):
+            errors.append("docker-compose.prod.yaml: seller_marketplace must not set allow_shared_egress: true")
+    for env_name in (
+        "MALIBU_SELLER_VAULT_KEK",
+        "MALIBU_SELLER_VAULT_FINGERPRINT_KEK",
+        "MALIBU_SELLER_EGRESS_PROXY_URL",
+    ):
+        want_ref = f"${{{env_name}:?required}}"
+        if prod_gw_env.get(env_name) != want_ref:
+            errors.append(f"docker-compose.prod.yaml: gateway: {env_name} must be {want_ref!r}")
     return errors
 
 

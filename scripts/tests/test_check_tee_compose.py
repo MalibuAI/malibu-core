@@ -686,6 +686,37 @@ class ProdComposeTest(unittest.TestCase):
         errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
         self.assertTrue(any("disable_http_challenge" in e for e in errs), errs)
 
+    def test_prod_rejects_missing_seller_env(self) -> None:
+        for env_name in (
+            "MALIBU_SELLER_VAULT_KEK",
+            "MALIBU_SELLER_VAULT_FINGERPRINT_KEK",
+            "MALIBU_SELLER_EGRESS_PROXY_URL",
+        ):
+            with self.subTest(env_name=env_name):
+                prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()
+                prod_doc["services"]["gateway"]["environment"].pop(env_name)
+                errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
+                self.assertTrue(any(f"gateway: {env_name} must be" in e for e in errs), errs)
+
+    def test_prod_rejects_missing_seller_proxy_or_shared_egress(self) -> None:
+        prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()
+        target = "  proxy_url: env:MALIBU_SELLER_EGRESS_PROXY_URL\n"
+        self.assertIn(target, prod_doc["x-malibu-templates"]["gateway_yaml"])
+        prod_doc["x-malibu-templates"]["gateway_yaml"] = prod_doc["x-malibu-templates"]["gateway_yaml"].replace(
+            target, ""
+        )
+        errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
+        self.assertTrue(any("proxy_url: env:MALIBU_SELLER_EGRESS_PROXY_URL" in e for e in errs), errs)
+
+        prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()
+        self.assertIn(target, prod_doc["x-malibu-templates"]["gateway_yaml"])
+        prod_doc["x-malibu-templates"]["gateway_yaml"] = prod_doc["x-malibu-templates"]["gateway_yaml"].replace(
+            target,
+            target + "  allow_shared_egress: true\n",
+        )
+        errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
+        self.assertTrue(any("allow_shared_egress: true" in e for e in errs), errs)
+
     def test_prod_rejects_none_or_missing_files(self) -> None:
         _, prod_text, staging_doc, prod_phala, profile = self._load()
         errs = ctc.check_prod(None, prod_text, staging_doc, prod_phala, profile, require_pinned=True)

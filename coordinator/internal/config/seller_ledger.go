@@ -37,12 +37,8 @@ type SellerLedgerConfig struct {
 	// PayoutCap24hCredits is an open seller's 24-hour payout cap per level,
 	// in micro-USD credits, unless the account carries its own override.
 	PayoutCap24hCredits SellerLevelValues `yaml:"payout_cap_24h_credits"`
-	// PartnerSeedAccounts is the operator-supplied partner list
-	// (comma-separated seller account IDs, env:NAME supported, "none" = no
-	// partners). It is applied once, when the seller_accounts table is first
-	// seeded; afterwards only POST /internal/seller-ledger/track changes a
-	// track. Empty means not configured: nothing is seeded and no marker is
-	// written, so a later boot with the list still applies it.
+	// PartnerSeedAccounts: comma-separated IDs, env:NAME or "none"; applied
+	// once (SPEC-005 H.1). Empty means not configured.
 	PartnerSeedAccounts string `yaml:"partner_seed_accounts"`
 }
 
@@ -104,6 +100,9 @@ func (c Config) validateSellerLedger() error {
 	}
 	if strings.HasPrefix(strings.TrimSpace(s.PartnerSeedAccounts), "env:") {
 		return fmt.Errorf("seller_ledger.partner_seed_accounts env: reference was not resolved")
+	}
+	if s.PartnerSeedConfigured() && !strings.EqualFold(strings.TrimSpace(s.PartnerSeedAccounts), "none") && len(s.PartnerSeedList()) == 0 {
+		return fmt.Errorf(`seller_ledger.partner_seed_accounts lists no account; use "none" for no partners`)
 	}
 	return nil
 }

@@ -707,6 +707,9 @@ func (s *Store) RequestSellerPayout(ctx context.Context, in SellerPayoutRequest)
 		if err != nil {
 			return err
 		}
+		if pol.invalid {
+			return ErrSellerAccountsUnavailable
+		}
 		if err := sellerLedgerSteps(
 			func() error { return ensureSellerPayoutWalletSafeTx(ctx, c, sa, w.PayoutAddress) },
 			func() error { return checkSellerNoInFlightTx(ctx, c, sa) },
@@ -723,7 +726,7 @@ func (s *Store) RequestSellerPayout(ctx context.Context, in SellerPayoutRequest)
 		sellerLeft, globalLeft := sellerPayoutCap24hFor(pol, acct, lim.MaxPerSeller24hCredits)-s24, lim.MaxGlobal24hCredits-g24
 		amt := in.AmountCredits
 		if amt == 0 { // "all available": as much as the per-tx and 24-hour caps allow now
-			amt = min(avail, lim.MaxPerTxCredits, sellerLeft, globalLeft)
+			amt = max(0, min(avail, lim.MaxPerTxCredits, sellerLeft, globalLeft))
 			if amt < MinSellerPayoutCredits && avail >= MinSellerPayoutCredits {
 				return ErrSellerPayoutVelocityExceeded
 			}

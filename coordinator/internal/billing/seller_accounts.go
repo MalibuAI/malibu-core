@@ -30,10 +30,6 @@ const (
 var (
 	ErrSellerTrackInvalid        = errors.New("seller ledger: invalid track")
 	ErrSellerAccountsUnavailable = errors.New("seller ledger: seller accounts unavailable")
-	// ErrSellerPartnerSeedRequired: the ledger already knows sellers, the
-	// partner list was never applied, and seller_ledger.partner_seed_accounts
-	// is unset. Starting would read every existing partner as open/new.
-	ErrSellerPartnerSeedRequired = errors.New("seller ledger: seller_ledger.partner_seed_accounts is unset and the partner seed was never applied; set it (or \"none\")")
 )
 
 // SellerAccount is a seller's ledger track, trust level and freeze state.
@@ -80,6 +76,7 @@ type SellerAccountSnapshot struct {
 type SellerLedgerPublicConfig struct {
 	HoldHours           config.SellerLevelValues `json:"hold_hours"`
 	PayoutCap24hCredits config.SellerLevelValues `json:"payout_cap_24h_credits"`
+	invalid             bool                     // see sellerLedgerPolicyTx
 }
 
 // SellerTrackChange is POST /internal/seller-ledger/track.
@@ -110,10 +107,8 @@ type SellerLedgerPolicyWrite struct {
 	PreviousInvalid   bool
 }
 
-// SetSellerLedgerConfig stores the seller_ledger holds and payout caps in
-// the ledger database at boot and on reload, so every Coordinator colour
-// sharing it reads one policy inside the accrual and withdraw transactions.
-// Changing it never rewrites mature_at_utc on existing earnings.
+// SetSellerLedgerConfig stores the holds and caps in the ledger database
+// (boot, SIGHUP) so every colour reads one policy inside its transactions.
 func (s *Store) SetSellerLedgerConfig(ctx context.Context, cfg config.SellerLedgerConfig) (SellerLedgerPolicyWrite, error) {
 	var out SellerLedgerPolicyWrite
 	raw, err := json.Marshal(SellerLedgerPublicConfig{HoldHours: cfg.HoldHours, PayoutCap24hCredits: cfg.PayoutCap24hCredits})
@@ -150,8 +145,8 @@ func parseSellerLedgerPolicy(raw string) (SellerLedgerPublicConfig, bool) {
 	return p, true
 }
 
-// sellerLedgerPolicyTx reads the stored policy. No row, or a row that does
-// not parse or validate, reads as the launch defaults.
+// sellerLedgerPolicyTx reads the stored policy: no row is the defaults; an
+// invalid row is the strictest defaults, marked invalid (withdraw refuses).
 func sellerLedgerPolicyTx(ctx context.Context, q allowanceDB) (SellerLedgerPublicConfig, error) {
 	def := config.DefaultSellerLedgerConfig()
 	out := SellerLedgerPublicConfig{HoldHours: def.HoldHours, PayoutCap24hCredits: def.PayoutCap24hCredits}
@@ -165,7 +160,8 @@ func sellerLedgerPolicyTx(ctx context.Context, q allowanceDB) (SellerLedgerPubli
 	if p, ok := parseSellerLedgerPolicy(raw); ok {
 		return p, nil
 	}
-	return out, nil
+	h, c := def.HoldHours.New, def.PayoutCap24hCredits.New
+	return SellerLedgerPublicConfig{HoldHours: config.SellerLevelValues{New: h, Established: h, Trusted: h}, PayoutCap24hCredits: config.SellerLevelValues{New: c, Established: c, Trusted: c}, invalid: true}, nil
 }
 
 // SellerLedgerPublicConfig returns the holds and payout caps the Gateway
@@ -229,10 +225,8 @@ func sellerHoldFor(p SellerLedgerPublicConfig, a SellerAccount) time.Duration {
 	return time.Duration(p.HoldHours.For(a.Level())) * time.Hour
 }
 
-// sellerPayoutCap24hFor is the account's 24-hour payout cap: its operator
-// override (unbounded per SPEC-005 H.1; the global 24-hour cap still
-// applies), else perSellerLimit (the ledger default, $500) for a partner,
-// else its level's cap, never above perSellerLimit.
+// sellerPayoutCap24hFor: the override (unbounded, H.1), else perSellerLimit
+// for a partner, else min(level cap, perSellerLimit).
 func sellerPayoutCap24hFor(p SellerLedgerPublicConfig, a SellerAccount, perSellerLimit int64) int64 {
 	if a.PayoutCap24hCredits != nil && *a.PayoutCap24hCredits > 0 {
 		return *a.PayoutCap24hCredits
@@ -245,20 +239,17 @@ func sellerPayoutCap24hFor(p SellerLedgerPublicConfig, a SellerAccount, perSelle
 
 // SellerPartnerSeed reports a SeedSellerPartnerTracks call.
 type SellerPartnerSeed struct {
-	Applied        bool
+	Applied bool
+	// Pending: unset and never applied.
+	Pending        bool
 	LedgerPartners []string
 	// UnknownSeedIDs are listed partners the ledger has never seen (no
 	// earning, wallet or payout) when the seed was applied: likely typos.
 	UnknownSeedIDs []string
 }
 
-// SeedSellerPartnerTracks applies the operator partner list once, the first
-// time it runs against a database: listed accounts become partner and every
-// seller account the ledger already knows becomes open. A row an operator
-// already set through the track route is left as it is. Later calls change
-// nothing and report the ledger's partners for the caller's diff. When the
-// list is not configured nothing is seeded and no marker is written; if the
-// ledger already knows sellers that is ErrSellerPartnerSeedRequired.
+// SeedSellerPartnerTracks applies the partner list once (SPEC-005 H.1);
+// unconfigured, it seeds nothing and reports Pending.
 func (s *Store) SeedSellerPartnerTracks(ctx context.Context, partners []string, configured bool, now time.Time) (SellerPartnerSeed, error) {
 	var res SellerPartnerSeed
 	stamp := formatSellerLedgerTime(now)
@@ -268,13 +259,7 @@ func (s *Store) SeedSellerPartnerTracks(ctx context.Context, partners []string, 
 			return slErr("seed marker", err)
 		}
 		if !done && !configured {
-			anySeller, err := txExists(ctx, c, `SELECT EXISTS(SELECT 1 FROM seller_earnings) OR EXISTS(SELECT 1 FROM seller_payout_wallets) OR EXISTS(SELECT 1 FROM seller_payouts)`)
-			if err != nil {
-				return slErr("seed sellers", err)
-			}
-			if anySeller {
-				return ErrSellerPartnerSeedRequired
-			}
+			res.Pending = true
 			return nil
 		}
 		if !done {

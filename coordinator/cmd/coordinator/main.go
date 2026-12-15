@@ -5066,6 +5066,9 @@ func reloadCoordinatorConfig(configPath, configOverlay string, startupTier2 conf
 		billingStores[0].SetSettlementConfig(cfg.Settlement)
 		billingStores[0].SetMediaRateCard(cfg.Billing.MediaRateCard)
 		billingStores[0].SetUnlimitedPlanConfig(cfg.UnlimitedPlan)
+		if err := seedSellerPartnerTracks(billingStores[0], cfg.SellerLedger, logger); err != nil {
+			logger.Error().Err(err).Msg("SIGHUP: seller partner seed not applied")
+		}
 		if err := storeSellerLedgerPolicy(billingStores[0], cfg.SellerLedger, logger, "sighup"); err != nil {
 			logger.Error().Err(err).Msg("SIGHUP: seller ledger policy not stored; the previous policy stays in force")
 		}

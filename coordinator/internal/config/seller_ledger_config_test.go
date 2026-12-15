@@ -33,6 +33,11 @@ func TestSellerLedgerPartnerSeedList(t *testing.T) {
 			t.Fatalf("%q -> %q want %q", raw, got, want)
 		}
 	}
+	bad := validTestConfig()
+	bad.SellerLedger.PartnerSeedAccounts = " , ,"
+	if bad.validateSellerLedger() == nil {
+		t.Fatal("separator-only partner list must be refused")
+	}
 	t.Setenv("SELLER_SEED_TEST", "acct_1,acct_2")
 	cfg := validTestConfig()
 	cfg.SellerLedger.PartnerSeedAccounts = "env:SELLER_SEED_TEST"

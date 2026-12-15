@@ -199,11 +199,8 @@ func withRoutedBilling(base http.Handler, handler http.Handler) http.Handler {
 	return mux
 }
 
-// seedSellerPartnerTracks applies seller_ledger.partner_seed_accounts once
-// (SPEC-005 Appendix H.1) and logs any diff between that list and the
-// ledger's partner set, which only POST /internal/seller-ledger/track changes
-// afterwards. An error stops startup: before the first seed every existing
-// seller would read as open/new.
+// seedSellerPartnerTracks applies the partner seed (SPEC-005 H.1) and logs
+// its diff against the ledger, or ERROR while it is unset and pending.
 func seedSellerPartnerTracks(store *billing.Store, sl config.SellerLedgerConfig, logger zerolog.Logger) error {
 	if store == nil {
 		return nil
@@ -216,8 +213,8 @@ func seedSellerPartnerTracks(store *billing.Store, sl config.SellerLedgerConfig,
 	if err != nil {
 		return err
 	}
-	if !sl.PartnerSeedConfigured() && !res.Applied && len(res.LedgerPartners) == 0 {
-		sub.Warn().Msg("seller_ledger.partner_seed_accounts is unset; partner seed not applied yet")
+	if res.Pending {
+		sub.Error().Msg("seller_ledger.partner_seed_accounts is unset and the partner seed was never applied: every seller accrues as open/new (held); set the list or \"none\" and SIGHUP or restart")
 	}
 	if res.Applied {
 		sub.Warn().Int("partners", len(seed)).Strs("seed_ids_unknown_to_ledger", res.UnknownSeedIDs).Msg("seller partner seed APPLIED once: listed accounts are partner, every other known seller is open/new; later changes go through POST /internal/seller-ledger/track")

@@ -3,7 +3,6 @@ package billing
 import (
 	"context"
 	"database/sql"
-	"errors"
 	"testing"
 	"time"
 
@@ -165,23 +164,20 @@ func TestSellerWithdrawLevelCapAndAllAvailable(t *testing.T) {
 
 func TestSellerPartnerSeedAppliesOnce(t *testing.T) {
 	st, ctx, t0 := openSLDefault(t), context.Background(), allowanceTestNow
-	// Unset list on an empty ledger: nothing seeded, no marker written.
-	res, err := st.SeedSellerPartnerTracks(ctx, nil, false, t0)
-	nf(t, err)
-	if res.Applied {
-		t.Fatalf("unset seed applied: %+v", res)
-	}
-	accrueT(t, st, "known", "o", "r1", 1_000_000, t0)
-	accrueT(t, st, "p1", "o", "r2", 1_000_000, t0)
-	// Unset list once the ledger knows sellers refuses, so partners are never
-	// silently read as open/new.
-	if _, err := st.SeedSellerPartnerTracks(ctx, nil, false, t0); !errors.Is(err, ErrSellerPartnerSeedRequired) {
-		t.Fatalf("unset seed with sellers: %v", err)
+	// Unset list: nothing seeded, no marker written, before or after the
+	// ledger knows sellers, so setting the list later still applies it.
+	for i := 0; i < 2; i++ {
+		res, err := st.SeedSellerPartnerTracks(ctx, nil, false, t0)
+		nf(t, err)
+		if res.Applied || !res.Pending {
+			t.Fatalf("unset seed: %+v", res)
+		}
+		accrueT(t, st, []string{"known", "p1"}[i], "o", []string{"r0", "r1"}[i], 1_000_000, t0)
 	}
 	// An operator track set before the seed is kept (DO NOTHING).
-	_, err = st.SetSellerTrack(ctx, SellerTrackChange{SellerAccountID: "p2", Track: SellerTrackOpen, Reason: "demoted"}, t0)
+	_, err := st.SetSellerTrack(ctx, SellerTrackChange{SellerAccountID: "p2", Track: SellerTrackOpen, Reason: "demoted"}, t0)
 	nf(t, err)
-	res, err = st.SeedSellerPartnerTracks(ctx, []string{"p1", "p2"}, true, t0)
+	res, err := st.SeedSellerPartnerTracks(ctx, []string{"p1", "p2"}, true, t0)
 	nf(t, err)
 	if !res.Applied || len(res.LedgerPartners) != 1 || res.LedgerPartners[0] != "p1" || len(res.UnknownSeedIDs) != 1 || res.UnknownSeedIDs[0] != "p2" {
 		t.Fatalf("seed: %+v", res)
@@ -193,7 +189,7 @@ func TestSellerPartnerSeedAppliesOnce(t *testing.T) {
 	for _, configured := range []bool{true, false} {
 		res, err = st.SeedSellerPartnerTracks(ctx, []string{"p1", "p2", "p3"}, configured, t0)
 		nf(t, err)
-		if res.Applied || len(res.LedgerPartners) != 1 || res.LedgerPartners[0] != "p1" {
+		if res.Applied || res.Pending || len(res.LedgerPartners) != 1 || res.LedgerPartners[0] != "p1" {
 			t.Fatalf("reseed configured=%v: %+v", configured, res)
 		}
 	}
@@ -231,11 +227,15 @@ func TestSellerLedgerPolicyStoredInLedgerDB(t *testing.T) {
 	if sum.AvailableCredits != 2_000_000 || sum.PendingCredits != 1_000_000 || sum.HoldWindowHours != 6 || sum.PayoutCap24h != 7_000_000 {
 		t.Fatalf("policy summary: %+v", sum)
 	}
-	// A corrupt or invalid stored policy reads as the launch defaults.
+	// A corrupt or invalid stored policy reads as the strictest defaults
+	// and withdraw fails closed until the row is rewritten.
+	mb(t, st, "s", tA("3"), t0)
 	for _, bad := range []string{`{`, `{"hold_hours":{"new":-1,"established":24,"trusted":0},"payout_cap_24h_credits":{"new":1,"established":1,"trusted":1}}`} {
 		mx(t, st, `UPDATE seller_ledger_meta SET value=? WHERE key='policy'`, bad)
-		if pol, err := st.SellerLedgerPublicConfig(ctx); err != nil || pol.HoldHours.New != 72 || pol.PayoutCap24hCredits.Trusted != 500_000_000 {
+		if pol, err := st.SellerLedgerPublicConfig(ctx); err != nil || !pol.invalid || pol.HoldHours.Trusted != 72 || pol.PayoutCap24hCredits.Trusted != 25_000_000 {
 			t.Fatalf("bad policy %q: %+v %v", bad, pol, err)
 		}
+		_, err := st.RequestSellerPayout(ctx, SellerPayoutRequest{SellerAccountID: "s", TreasuryAddress: testTr, AmountCredits: 1_000_000, Verifier: &stubSTV{block: 1}, Now: t0.Add(100 * time.Hour)})
+		we(t, err, ErrSellerAccountsUnavailable)
 	}
 }

@@ -202,10 +202,8 @@ type sellerTrackRequest struct {
 	Reason              string `json:"reason"`
 }
 
-// sellerAccountsHandler serves the H.1 routes in front of the routed billing
-// service: GET accounts and config take the Gateway service token, POST
-// track takes only auth.operator_key. Every other path goes to the service
-// unchanged.
+// sellerAccountsHandler applies sellerLedgerRouteAuth in front of the
+// routed billing service.
 type sellerAccountsHandler struct {
 	svc         *Service
 	operatorKey string
@@ -218,11 +216,8 @@ func WithSellerAccounts(svc *Service, operatorKey string) http.Handler {
 	return sellerAccountsHandler{svc: svc, operatorKey: strings.TrimSpace(operatorKey)}
 }
 
-// sellerLedgerRouteAuth is the one route table under SellerLedgerPrefix:
-// every sub-path with its credential class. A sub-path missing here is 404
-// before any handler runs, so a route added to serveSellerLedger stays
-// unreachable until it is classed here (operator routes never fall through
-// to the service token).
+// sellerLedgerRouteAuth classes every sub-path of SellerLedgerPrefix; an
+// unlisted one is 404, so a new route is unreachable until classed here.
 var sellerLedgerRouteAuth = map[string]string{
 	"wallet": "gateway", "summary": "gateway", "payouts": "gateway",
 	"payouts/withdraw": "gateway", "payouts/submit": "gateway",

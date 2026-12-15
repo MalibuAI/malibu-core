@@ -351,6 +351,6 @@ seller_ledger:
   hold_hours: {new: 72, established: 24, trusted: 0}
   payout_cap_24h_credits: {new: 25000000, established: 150000000, trusted: 500000000}
   # Applied once, on the first boot that sets it. Comma-separated seller
-  # account IDs, env:NAME, or "none". Unset is refused at boot once the
-  # ledger knows any seller and the seed was never applied.
-  partner_seed_accounts: none
+  # account IDs, env:NAME, or "none". While unset, nothing is seeded and
+  # every boot and SIGHUP logs ERROR.
+  # partner_seed_accounts: "acct_a,acct_b"   # or "none" (final once applied)

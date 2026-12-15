@@ -1680,6 +1680,21 @@ def check_prod(
     cf_tmpl = templates.get("caddyfile", "")
     if "$" in gw_tmpl or "$" in cf_tmpl:
         errors.append("docker-compose.prod.yaml: templates must not contain '$'")
+    ci_svc = services["config-init"]
+    ci_env = _env(ci_svc)
+    if ci_env.get("GATEWAY_YAML_TEMPLATE") != gw_tmpl or ci_env.get("CADDYFILE_TEMPLATE") != cf_tmpl:
+        errors.append("docker-compose.prod.yaml: config-init templates must equal x-malibu-templates anchors")
+    ci_vols = set(ci_svc.get("volumes") or [])
+    if "prod-config:/out" not in ci_vols:
+        errors.append("docker-compose.prod.yaml: config-init must mount prod-config:/out")
+    ci_cmd = " ".join(str(x) for x in (ci_svc.get("command") or [])) if isinstance(ci_svc.get("command"), list) else str(ci_svc.get("command") or "")
+    if "$$GATEWAY_YAML_TEMPLATE" not in ci_cmd or "/gateway.yaml" not in ci_cmd:
+        errors.append("docker-compose.prod.yaml: config-init must render GATEWAY_YAML_TEMPLATE to gateway.yaml")
+    gw_vols = set(services["gateway"].get("volumes") or [])
+    if "prod-config:/etc/malibu:ro" not in gw_vols:
+        errors.append("docker-compose.prod.yaml: gateway must mount prod-config:/etc/malibu:ro")
+    if "gateway-data:/var/lib/malibu-gateway" not in gw_vols:
+        errors.append("docker-compose.prod.yaml: gateway must mount gateway-data:/var/lib/malibu-gateway rw")
     for required_cf in (
         "disable_http_challenge",
         "fallback_policy require",
@@ -1707,36 +1722,75 @@ def check_prod(
     ):
         if required_gw not in gw_tmpl:
             errors.append(f"docker-compose.prod.yaml: gateway_yaml template missing {required_gw!r}")
-    # SPEC-056: prod seller_marketplace must be enabled with isolated egress
-    # and all three required seller secrets/config passed via encrypted env.
-    raw_gw_lines = [ln for ln in gw_tmpl.splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
-    sm_idx = next((idx for idx, ln in enumerate(raw_gw_lines) if ln.strip() == "seller_marketplace:"), None)
-    if sm_idx is None:
-        errors.append("docker-compose.prod.yaml: gateway_yaml template missing 'seller_marketplace:'")
-    else:
-        sm_indent = len(raw_gw_lines[sm_idx]) - len(raw_gw_lines[sm_idx].lstrip())
-        sm_block: list[str] = []
-        for ln in raw_gw_lines[sm_idx + 1 :]:
-            if len(ln) - len(ln.lstrip()) <= sm_indent:
-                break
-            sm_block.append(ln.strip())
-        for req_sm in (
-            "enabled: true",
-            "db_path: /var/lib/malibu-gateway/seller-market.db",
-            "proxy_url: env:MALIBU_SELLER_EGRESS_PROXY_URL",
-        ):
-            if req_sm not in sm_block:
-                errors.append(f"docker-compose.prod.yaml: seller_marketplace must include {req_sm!r}")
-        if any(ln.startswith("allow_shared_egress:") and ln.split(":", 1)[1].strip().lower() == "true" for ln in sm_block):
-            errors.append("docker-compose.prod.yaml: seller_marketplace must not set allow_shared_egress: true")
-    for env_name in (
+
+    # SPEC-056: parse gateway_yaml strictly (rejecting duplicate keys and nested
+    # decoys) and enforce enabled seller_marketplace + isolated egress proxy.
+    class _NoDupSafeLoader(yaml.SafeLoader):
+        pass
+
+    def _construct_no_dup(loader: yaml.SafeLoader, node: yaml.MappingNode, deep: bool = False) -> dict[Any, Any]:
+        seen: set[Any] = set()
+        for key_node, _ in node.value:
+            key = loader.construct_object(key_node, deep=deep)
+            if key in seen:
+                raise yaml.constructor.ConstructorError(
+                    "while constructing a mapping", node.start_mark, f"duplicate key {key!r}", key_node.start_mark
+                )
+            seen.add(key)
+        return yaml.SafeLoader.construct_mapping(loader, node, deep=deep)
+
+    _NoDupSafeLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _construct_no_dup)
+
+    sanitized_gw = re.sub(r"^[ \t]*@@[A-Z0-9_]+@@[ \t]*$", "", gw_tmpl, flags=re.MULTILINE)
+    sanitized_gw = re.sub(r"@@[A-Z0-9_]+@@", "placeholder", sanitized_gw)
+    try:
+        gw_cfg = yaml.load(sanitized_gw, Loader=_NoDupSafeLoader)
+    except yaml.YAMLError as exc:
+        errors.append(f"docker-compose.prod.yaml: gateway_yaml template invalid YAML: {exc}")
+        gw_cfg = None
+    if isinstance(gw_cfg, dict):
+        sm_cfg = gw_cfg.get("seller_marketplace")
+        if not isinstance(sm_cfg, dict):
+            errors.append("docker-compose.prod.yaml: gateway_yaml template missing 'seller_marketplace:'")
+        else:
+            if sm_cfg.get("enabled") is not True:
+                errors.append("docker-compose.prod.yaml: seller_marketplace must include 'enabled: true'")
+            if sm_cfg.get("db_path") != "/var/lib/malibu-gateway/seller-market.db":
+                errors.append("docker-compose.prod.yaml: seller_marketplace must include 'db_path: /var/lib/malibu-gateway/seller-market.db'")
+            if sm_cfg.get("proxy_url") != "env:MALIBU_SELLER_EGRESS_PROXY_URL":
+                errors.append("docker-compose.prod.yaml: seller_marketplace must include 'proxy_url: env:MALIBU_SELLER_EGRESS_PROXY_URL'")
+            if "allow_shared_egress" in sm_cfg and sm_cfg.get("allow_shared_egress") is not False:
+                errors.append("docker-compose.prod.yaml: seller_marketplace must not set allow_shared_egress: true")
+
+        def _has_nested_seller_marketplace(node: Any) -> bool:
+            if isinstance(node, dict):
+                for k, v in node.items():
+                    if k == "seller_marketplace" or _has_nested_seller_marketplace(v):
+                        return True
+            elif isinstance(node, list):
+                return any(_has_nested_seller_marketplace(item) for item in node)
+            return False
+
+        for top_k, top_v in gw_cfg.items():
+            if top_k != "seller_marketplace" and _has_nested_seller_marketplace(top_v):
+                errors.append(f"docker-compose.prod.yaml: nested seller_marketplace not allowed under {top_k!r}")
+
+    seller_env_names = (
         "MALIBU_SELLER_VAULT_KEK",
         "MALIBU_SELLER_VAULT_FINGERPRINT_KEK",
         "MALIBU_SELLER_EGRESS_PROXY_URL",
-    ):
+    )
+    for env_name in seller_env_names:
         want_ref = f"${{{env_name}:?required}}"
         if prod_gw_env.get(env_name) != want_ref:
             errors.append(f"docker-compose.prod.yaml: gateway: {env_name} must be {want_ref!r}")
+    for other_name, other_svc in services.items():
+        if other_name == "gateway":
+            continue
+        other_env = _env(other_svc)
+        for env_name in seller_env_names:
+            if env_name in other_env:
+                errors.append(f"docker-compose.prod.yaml: {other_name}: must not receive {env_name}")
     return errors
 
 

@@ -181,10 +181,11 @@ x-malibu-templates:
       reconcile_request_timeout_s: 10
 
     # SPEC-056 seller marketplace: enabled. Both vault KEKs and the
-    # isolated egress proxy URL come from the encrypted env (required on
-    # the gateway service below; the gateway refuses to start without
-    # them). Never rotate MALIBU_SELLER_VAULT_FINGERPRINT_KEK after
-    # first boot. The seller DB sits next to gateway.db on gateway-data.
+    # isolated egress proxy URL come from the encrypted env (Compose
+    # refuses to start without them; proxy_url is also required at gateway
+    # startup, while malformed vault KEKs leave the seller marketplace
+    # off). Never rotate MALIBU_SELLER_VAULT_FINGERPRINT_KEK after first
+    # boot. The seller DB sits next to gateway.db on gateway-data.
     seller_marketplace:
       enabled: true
       db_path: /var/lib/malibu-gateway/seller-market.db

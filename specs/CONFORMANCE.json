@@ -17853,15 +17853,28 @@
       "requirement_id": "SPEC-056-R008",
       "spec_id": "SPEC-056",
       "state": "pending",
-      "implementation": [],
-      "tests": [],
+      "implementation": [
+        "gateway/internal/sellermarket/denylist.go:IsDenied",
+        "gateway/internal/sellermarket/denylist.go:ImportDenied",
+        "gateway/internal/sellermarket/denylist.go:RemoveDenied",
+        "gateway/internal/sellermarket/store.go:CreateOffer",
+        "gateway/internal/sellermarket/store.go:UpdateOffer",
+        "gateway/internal/sellermarket/store.go:ListActiveOffers",
+        "gateway/internal/router/seller_denylist.go:handleAdminSellerDenylistRemove",
+        "gateway/internal/router/seller_denylist.go:sellerDenied",
+        "gateway/internal/router/seller_denylist.go:handleAdminSellerDenylist"
+      ],
+      "tests": [
+        "gateway/internal/sellermarket/denylist_test.go:TestCredentialDenyListStore",
+        "gateway/internal/router/seller_api_test.go:TestSellerDenyListRoutes"
+      ],
       "journeys": [],
       "evidence": [],
       "gap": {
         "verdict": "DECISION_REQUIRED",
         "owner": "@Augustas11",
         "issue": "https://github.com/Augustas11/macprovider/issues/2804",
-        "rationale": "Contract added in SPEC-056 v0.4.0: the leaked-key deny list (403 credential_reported) ships first and is part of the R006 item 7 self-serve gate; provider-account fingerprints, credential groups and 409 provider_account_claimed follow after an audit of which providers expose a stable account ID. Not implemented."
+        "rationale": "Contract added in SPEC-056 v0.4.0: the leaked-key deny list (403 credential_reported) ships first and is part of the R006 item 7 self-serve gate; provider-account fingerprints, credential groups and 409 provider_account_claimed follow after an audit of which providers expose a stable account ID. The deny list is on main, not deployed (v0.4.8); provider-account binding is not implemented."
       }
     },
     {

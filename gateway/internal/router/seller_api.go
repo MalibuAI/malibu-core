@@ -167,6 +167,9 @@ func (s *Server) mountSellerRoutes(mux *http.ServeMux) {
 	route("/v1/seller/providers", http.MethodGet)
 	route("/v1/seller/auth/challenge", http.MethodPost)
 	route("/v1/seller/auth/keys", http.MethodPost)
+	// Operator R008 deny list (operator bearer).
+	mux.HandleFunc("/admin/seller/denylist", s.handleAdminSellerDenylist)
+	mux.HandleFunc("/admin/seller/denylist/remove", s.handleAdminSellerDenylistRemove)
 	route("/v1/seller/discover", http.MethodPost)
 	route("/v1/seller/offers", http.MethodGet, http.MethodPost)
 	route("/v1/seller/offers/bulk", http.MethodPost)
@@ -653,6 +656,10 @@ func (s *Server) handleSellerCreateOffers(w http.ResponseWriter, r *http.Request
 		writeProbeRateLimited(w)
 		return
 	}
+	// After the probe budget, as in discover; the insert re-checks.
+	if sellerDenied(w, r, sm, req.APIKey) {
+		return
+	}
 	if bound == "" {
 		addr, status, code, msg := checkPayoutAddress(r.Context(), sm, a, cmpOr(req.PayoutAddress, a.Wallet))
 		if status != 0 {
@@ -795,6 +802,10 @@ func (s *Server) createSellerOffer(ctx context.Context, sm *SellerMarket, t offe
 	switch {
 	case errors.Is(err, sellermarket.ErrDuplicateOffer):
 		return sellermarket.Offer{}, &sellerFailure{Status: http.StatusConflict, Code: "duplicate_offer_for_credential", Message: "This key already has an offer for that model"}
+	case errors.Is(err, sellermarket.ErrReportedOfferExists):
+		return sellermarket.Offer{}, &sellerFailure{Status: http.StatusConflict, Code: "duplicate_offer_for_credential", Message: "A stopped offer for this key and model still exists. Delete it, then list the key again."}
+	case errors.Is(err, sellermarket.ErrCredentialReported):
+		return sellermarket.Offer{}, &sellerFailure{Status: http.StatusForbidden, Code: "credential_reported", Message: "This key was reported and can't be listed. Create a new key with your provider."}
 	case errors.Is(err, sellermarket.ErrInvalidOffer):
 		return sellermarket.Offer{}, &sellerFailure{Status: http.StatusBadRequest, Code: "invalid_offer", Message: "Invalid offer"}
 	case err != nil:
@@ -863,6 +874,9 @@ func (s *Server) handleSellerOfferItem(w http.ResponseWriter, r *http.Request, s
 			return
 		case errors.Is(err, sellermarket.ErrInvalidOffer):
 			invalid("Invalid offer update")
+			return
+		case errors.Is(err, sellermarket.ErrCredentialReported):
+			writeCredentialReported(w)
 			return
 		case err != nil:
 			writeError(w, http.StatusInternalServerError, "server_error", "offer_update_failed", "Could not update the offer")

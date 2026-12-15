@@ -1,6 +1,6 @@
 # SPEC-056 - Seller API-Key & Quota Marketplace
 
-**Version:** 0.4.7
+**Version:** 0.4.8
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/MalibuAI/malibu-core/issues/212
@@ -9,7 +9,7 @@ Issue: https://github.com/MalibuAI/malibu-core/issues/212
 {
   "spec_id": "SPEC-056",
   "title": "Seller API-Key & Quota Marketplace",
-  "version": "0.4.7",
+  "version": "0.4.8",
   "path": "specs/SPEC-056-seller-marketplace.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -26,7 +26,7 @@ Issue: https://github.com/MalibuAI/malibu-core/issues/212
     "verdict": "DECISION_REQUIRED",
     "owner": "@Augustas11",
     "issue": "https://github.com/Augustas11/macprovider/issues/2804",
-    "rationale": "SPEC-056 v0.4.7 lists in GET /v1/seller/providers only providers a seller can use now (R002). v0.4.6: the vault, allowlist, prober, order book, seller routing, /v1/seller/* routes and startup wiring (seller_marketplace.enabled, seller_marketplace_off kill switch) are on main with the Coordinator seller ledger (SPEC-005 Appendix H). v0.4.1 permits self_serve: true in prod under the open-beta override. v0.4.0 adds partner and open tracks, trust levels, holds and ceilings (R007), R008 and R009. On main, not deployed: the Coordinator tracks, holds and caps (v0.4.2), freeze, unfreeze and void (v0.4.3), the moving-up job (v0.4.4), the Gateway ledger reads with the seller-facing frozen flag (v0.4.5), and the Gateway order book use of R007 with ceilings and the self_serve startup gate (v0.4.6). Not implemented: the stolen-key report route and R008."
+    "rationale": "SPEC-056 v0.4.8: the Gateway R008 deny list is on main, not deployed. v0.4.7 lists in GET /v1/seller/providers only providers a seller can use now (R002). v0.4.6: the vault, allowlist, prober, order book, seller routing, /v1/seller/* routes and startup wiring (seller_marketplace.enabled, seller_marketplace_off kill switch) are on main with the Coordinator seller ledger (SPEC-005 Appendix H). v0.4.1 permits self_serve: true in prod under the open-beta override. v0.4.0 adds partner and open tracks, trust levels, holds and ceilings (R007), R008 and R009. On main, not deployed: the Coordinator tracks, holds and caps (v0.4.2), freeze, unfreeze and void (v0.4.3), the moving-up job (v0.4.4), the Gateway ledger reads with the seller-facing frozen flag (v0.4.5), and the Gateway order book use of R007 with ceilings and the self_serve startup gate (v0.4.6). Not implemented: R008 provider-account binding and the R009 stolen-key report route."
   }
 }
 ```
@@ -63,7 +63,8 @@ change to buyer pricing.
 | Console seller sign-in with a wallet (SIWE `ml_seller_` key in the browser) | not implemented; the routes exist, the Console does not call them | R003; `MalibuAI/malibu` `console/views/earn.js` |
 | Partner and open ledger tracks, trust levels, payout holds, payout caps (Coordinator) | on `main`, not deployed, with the moving-up job (v0.4.4) | R007; SPEC-005 Appendix H.1; `coordinator/internal/billing/seller_accounts.go` |
 | Open-track daily ceilings, order book track sync (Gateway) | on `main`, not deployed (v0.4.6) | R004, R007; `gateway/internal/sellermarket/orderbook.go`, `gateway/internal/router/seller_api.go`, `docs/runbooks/seller-self-serve-rollout.md` |
-| Provider-account binding, leaked-key screening | not implemented | R008 |
+| Leaked-key deny list (Gateway) | on `main`, not deployed (v0.4.8) | R008; `gateway/internal/sellermarket/denylist.go`, `gateway/internal/router/seller_denylist.go` |
+| Provider-account binding, credential groups by account | not implemented | R008 |
 | Seller freeze, unfreeze, void of unpaid earnings (Coordinator) | on `main`, not deployed | R009; SPEC-005 Appendix H.1; `coordinator/internal/billing/seller_freeze.go` |
 | Stolen-key report route, automatic freeze (Gateway) | not implemented | R009 |
 
@@ -543,7 +544,8 @@ requirement sets the tracks, the levels and the Gateway's use of them.
 
 ### SPEC-056-R008 - Provider-account binding and leaked-key screening
 
-Contract added in v0.4.0. Not implemented. It ships in two parts. The deny
+Contract added in v0.4.0. The deny list is on `main`, not deployed
+(v0.4.8); the rest is not implemented. It ships in two parts. The deny
 list ships first and is part of the R006 item 7 self-serve gate. The
 provider-account fingerprint, credential groups and
 `409 provider_account_claimed` follow once an audit confirms which
@@ -572,7 +574,13 @@ fingerprint.
   operator MAY remove an erroneous or rotated entry from the deny list with a
   recorded reason so the seller can list a fresh key or recover from a cleared
   report; removing an entry does NOT delete its retained report-history record
-  used for R009 replay deduplication.
+  used for R009 replay deduplication. Offers whose key is listed get status
+  `system:reported`; a seller cannot reactivate one, and lifting the entry
+  does not reactivate it either (the seller deletes the stopped offer and
+  lists the key again). Operators
+  use `GET`/`POST /admin/seller/denylist` (list; import raw leaked keys, which
+  are fingerprinted and dropped) and `POST /admin/seller/denylist/remove`
+  `{key_fingerprint, reason}`, all behind the operator bearer.
 
 ### SPEC-056-R009 - Stolen-key reports, freeze and void
 
@@ -679,6 +687,12 @@ None yet.
 
 ## 8. Changelog and history
 
+- 0.4.8 (2026-12-16): The Gateway R008 deny list is on `main`, not
+  deployed. Discover, create and reactivation refuse a listed key with
+  `403 credential_reported`; the create insert checks the list in the same
+  statement. Listed keys' offers go `system:reported`. Operator routes under
+  `/admin/seller/` import leaked keys (fingerprinted, then dropped), list
+  and remove entries with a reason.
 - 0.4.7 (2026-12-15): `GET /v1/seller/providers` lists only providers with
   live routing and at least one live catalog model, so direct Anthropic is
   left out; every model has a non-empty `display_name` (the catalog name

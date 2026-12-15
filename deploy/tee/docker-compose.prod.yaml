@@ -180,13 +180,16 @@ x-malibu-templates:
       reconcile_batch_limit: 100
       reconcile_request_timeout_s: 10
 
-    # SPEC-056 seller marketplace: off. Turning it on is its own PR: it
-    # passes MALIBU_SELLER_VAULT_KEK and MALIBU_SELLER_VAULT_FINGERPRINT_KEK
-    # through as required encrypted env on the gateway service and sets
-    # enabled: true. The seller DB sits next to gateway.db on gateway-data.
+    # SPEC-056 seller marketplace: enabled. Both vault KEKs and the
+    # isolated egress proxy URL come from the encrypted env (Compose
+    # refuses to start without them; proxy_url is also required at gateway
+    # startup, while malformed vault KEKs leave the seller marketplace
+    # off). Never rotate MALIBU_SELLER_VAULT_FINGERPRINT_KEK after first
+    # boot. The seller DB sits next to gateway.db on gateway-data.
     seller_marketplace:
-      enabled: false
+      enabled: true
       db_path: /var/lib/malibu-gateway/seller-market.db
+      proxy_url: env:MALIBU_SELLER_EGRESS_PROXY_URL
 
     # Daily quota-refill email (malibu-core#208). The Resend key and the
     # unsubscribe HMAC secret come from the encrypted env (required on the
@@ -548,9 +551,9 @@ services:
       driver: none
 
   gateway:
-    # image-source-commit: eb0cf95e557a28599fc7b350ca032a09c1250a01
-    # image-inputs-id: af5c1098a92d72cfbce7df2b266c6f5b804a30c04bd140e009fa44d27cf6a564
-    image: &gateway_image ghcr.io/malibuai/malibu-core-gateway@sha256:58ed67cfb4efad1706659ced105ed85cdb8f19128410a75ee3152d03437526e6
+    # image-source-commit: 1f00f102329d5577ac596f70b64d49227edf5692
+    # image-inputs-id: 42f8a3de7a0629691227a7100d6e5150a5511614603294eff17f2cec920e8c37
+    image: &gateway_image ghcr.io/malibuai/malibu-core-gateway@sha256:088986f8a78882551bf5a681c8f5633026f5d540de2e8f0faeb05a430570a00e
     command: ["-config", "/etc/malibu/gateway.yaml"]
     depends_on:
       config-init:
@@ -579,6 +582,9 @@ services:
       MALIBU_EMAIL_UNSUBSCRIBE_SECRET: ${MALIBU_EMAIL_UNSUBSCRIBE_SECRET:?required}
       MALIBU_MEDIA_IMAGE_API_KEY: ${MALIBU_MEDIA_IMAGE_API_KEY:?required}
       MALIBU_MEDIA_VIDEO_API_KEY: ${MALIBU_MEDIA_VIDEO_API_KEY:?required}
+      MALIBU_SELLER_VAULT_KEK: ${MALIBU_SELLER_VAULT_KEK:?required}
+      MALIBU_SELLER_VAULT_FINGERPRINT_KEK: ${MALIBU_SELLER_VAULT_FINGERPRINT_KEK:?required}
+      MALIBU_SELLER_EGRESS_PROXY_URL: ${MALIBU_SELLER_EGRESS_PROXY_URL:?required}
       TEE_ROUTER_INBOUND_TOKEN: ${TEE_ROUTER_INBOUND_TOKEN:?required}
     volumes:
       - prod-config:/etc/malibu:ro
@@ -634,8 +640,8 @@ services:
       driver: none
 
   tee-router:
-    # image-source-commit: eb0cf95e557a28599fc7b350ca032a09c1250a01
-    # image-inputs-id: af5c1098a92d72cfbce7df2b266c6f5b804a30c04bd140e009fa44d27cf6a564
+    # image-source-commit: 1f00f102329d5577ac596f70b64d49227edf5692
+    # image-inputs-id: 42f8a3de7a0629691227a7100d6e5150a5511614603294eff17f2cec920e8c37
     image: ghcr.io/malibuai/malibu-core-tee-router@sha256:ad3750c4414f64ea0b2179413e7a2b7f9cdd06c9f37704a42f6e0edae33f35b3
     depends_on:
       netns:

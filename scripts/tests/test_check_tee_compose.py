@@ -686,6 +686,80 @@ class ProdComposeTest(unittest.TestCase):
         errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
         self.assertTrue(any("disable_http_challenge" in e for e in errs), errs)
 
+    def test_prod_rejects_missing_seller_env(self) -> None:
+        for env_name in (
+            "MALIBU_SELLER_VAULT_KEK",
+            "MALIBU_SELLER_VAULT_FINGERPRINT_KEK",
+            "MALIBU_SELLER_EGRESS_PROXY_URL",
+        ):
+            with self.subTest(env_name=env_name):
+                prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()
+                prod_doc["services"]["gateway"]["environment"].pop(env_name)
+                errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
+                self.assertTrue(any(f"gateway: {env_name} must be" in e for e in errs), errs)
+
+    def test_prod_rejects_seller_env_on_other_service(self) -> None:
+        for svc_name in ("config-init", "db-import"):
+            with self.subTest(svc_name=svc_name):
+                prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()
+                prod_doc["services"][svc_name]["environment"]["MALIBU_SELLER_VAULT_KEK"] = "${MALIBU_SELLER_VAULT_KEK:?required}"
+                errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
+                self.assertTrue(any(f"{svc_name}: must not receive MALIBU_SELLER_VAULT_KEK" in e for e in errs), errs)
+
+    def test_prod_rejects_missing_seller_proxy_or_shared_egress_variants(self) -> None:
+        target = "  proxy_url: env:MALIBU_SELLER_EGRESS_PROXY_URL\n"
+
+        prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()
+        self.assertIn(target, prod_doc["x-malibu-templates"]["gateway_yaml"])
+        prod_doc["x-malibu-templates"]["gateway_yaml"] = prod_doc["x-malibu-templates"]["gateway_yaml"].replace(
+            target, ""
+        )
+        prod_doc["services"]["config-init"]["environment"]["GATEWAY_YAML_TEMPLATE"] = prod_doc["x-malibu-templates"]["gateway_yaml"]
+        errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
+        self.assertTrue(any("proxy_url: env:MALIBU_SELLER_EGRESS_PROXY_URL" in e for e in errs), errs)
+
+        for variant in (
+            "  allow_shared_egress: true\n",
+            "  allow_shared_egress: true # temp\n",
+            '  allow_shared_egress: "true"\n',
+            "  allow_shared_egress : true\n",
+        ):
+            with self.subTest(variant=variant.strip()):
+                prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()
+                prod_doc["x-malibu-templates"]["gateway_yaml"] = prod_doc["x-malibu-templates"]["gateway_yaml"].replace(
+                    target, target + variant
+                )
+                prod_doc["services"]["config-init"]["environment"]["GATEWAY_YAML_TEMPLATE"] = prod_doc["x-malibu-templates"]["gateway_yaml"]
+                errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
+                self.assertTrue(any("allow_shared_egress" in e for e in errs), errs)
+
+    def test_prod_rejects_nested_or_duplicate_seller_marketplace(self) -> None:
+        prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()
+        prod_doc["x-malibu-templates"]["gateway_yaml"] = prod_doc["x-malibu-templates"]["gateway_yaml"].replace(
+            "features:\n",
+            "features:\n  seller_marketplace:\n    enabled: false\n",
+        )
+        prod_doc["services"]["config-init"]["environment"]["GATEWAY_YAML_TEMPLATE"] = prod_doc["x-malibu-templates"]["gateway_yaml"]
+        errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
+        self.assertTrue(any("nested seller_marketplace not allowed" in e for e in errs), errs)
+
+        prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()
+        prod_doc["x-malibu-templates"]["gateway_yaml"] += "\nseller_marketplace:\n  enabled: false\n"
+        prod_doc["services"]["config-init"]["environment"]["GATEWAY_YAML_TEMPLATE"] = prod_doc["x-malibu-templates"]["gateway_yaml"]
+        errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
+        self.assertTrue(any("duplicate key 'seller_marketplace'" in e for e in errs), errs)
+
+    def test_prod_rejects_config_init_template_drift_and_gateway_data_ro(self) -> None:
+        prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()
+        prod_doc["services"]["config-init"]["environment"]["GATEWAY_YAML_TEMPLATE"] += "\n"
+        errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
+        self.assertTrue(any("config-init templates must equal x-malibu-templates anchors" in e for e in errs), errs)
+
+        prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()
+        prod_doc["services"]["gateway"]["volumes"] = ["prod-config:/etc/malibu:ro", "gateway-data:/var/lib/malibu-gateway:ro"]
+        errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
+        self.assertTrue(any("gateway-data:/var/lib/malibu-gateway rw" in e for e in errs), errs)
+
     def test_prod_rejects_none_or_missing_files(self) -> None:
         _, prod_text, staging_doc, prod_phala, profile = self._load()
         errs = ctc.check_prod(None, prod_text, staging_doc, prod_phala, profile, require_pinned=True)

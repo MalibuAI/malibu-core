@@ -1,6 +1,6 @@
 # SPEC-056 - Seller API-Key & Quota Marketplace
 
-**Version:** 0.4.1
+**Version:** 0.4.2
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/MalibuAI/malibu-core/issues/212
@@ -9,7 +9,7 @@ Issue: https://github.com/MalibuAI/malibu-core/issues/212
 {
   "spec_id": "SPEC-056",
   "title": "Seller API-Key & Quota Marketplace",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "path": "specs/SPEC-056-seller-marketplace.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -26,7 +26,7 @@ Issue: https://github.com/MalibuAI/malibu-core/issues/212
     "verdict": "DECISION_REQUIRED",
     "owner": "@Augustas11",
     "issue": "https://github.com/Augustas11/macprovider/issues/2804",
-    "rationale": "SPEC-056 v0.4.0: the key vault, provider allowlist, prober, order book, seller routing, the public /v1/seller/* Gateway routes and the Gateway startup wiring (seller_marketplace.enabled, off by default, with the seller_marketplace_off runtime kill switch) are on main, with the Coordinator seller ledger (SPEC-005 Appendix H), which locks a bound payout wallet. v0.4.0 adds wallet-first Console sellers (R003), partner and open seller tracks with a self_serve switch, and for open sellers trust levels, payout holds and ceilings (R007), provider-account binding and leaked-key screening (R008) and stolen-key reports (R009). Partners keep no hold. R007 Coordinator tracks, holds and level caps are implemented (SPEC-005 H.1); freeze, void, moving up, the Gateway side and R008-R009 are not; R006 item 7 lets the marketplace run for partners while keeping self_serve off until R007-R009 are deployed."
+    "rationale": "SPEC-056 v0.4.2: the key vault, provider allowlist, prober, order book, seller routing, the public /v1/seller/* Gateway routes and the Gateway startup wiring (seller_marketplace.enabled, off by default, with the seller_marketplace_off runtime kill switch) are on main, with the Coordinator seller ledger (SPEC-005 Appendix H), which locks a bound payout wallet. v0.4.1 adds an operator-approved open-beta override permitting deploy/tee/docker-compose.prod.yaml to set self_serve: true while payout blast radius is bounded by an operator-managed seller treasury balance until R007-R009 ship. v0.4.0 adds wallet-first Console sellers (R003), partner and open seller tracks with a self_serve switch, and for open sellers trust levels, payout holds and ceilings (R007), provider-account binding and leaked-key screening (R008) and stolen-key reports (R009). Partners keep no hold. v0.4.2: the R007 Coordinator tracks, holds and level caps are implemented (SPEC-005 H.1); freeze, void, moving up, the Gateway side and R008-R009 are not."
   }
 }
 ```
@@ -45,7 +45,7 @@ needed.
 Out of scope: Mac provider onboarding (SPEC-003), hosted connectors, and any
 change to buyer pricing.
 
-### 1.1 Implementation status (v0.4.1)
+### 1.1 Implementation status (v0.4.2)
 
 | Area | Status | Where |
 |---|---|---|
@@ -57,8 +57,8 @@ change to buyer pricing.
 | Public `/v1/seller/*` routes, `ml_seller_` keys | on `main`, off until `seller_marketplace.enabled` | R003; `gateway/internal/router/seller_api*.go` |
 | Order book, dual pricing, passive health, seller routing | on `main`, off until `seller_marketplace.enabled` | R004; `gateway/internal/sellermarket/orderbook.go`, `gateway/internal/router/router_seller.go` |
 | `ml_seller_` rejection on buyer routes | on `main` | R003; `gateway/internal/router/auth_helpers.go` |
-| `seller_marketplace.enabled` wiring, `seller_marketplace_off` kill switch | on `main`, off by default; no environment enables it | R006; `gateway/cmd/gateway/seller_market.go`, `gateway/internal/config/seller_marketplace.go` |
-| Partner-only `self_serve` switch (`false` in prod) & `partner_accounts` | on `main` (v0.3.2); ledger track source pending | R003, R004, R006; `gateway/internal/config/seller_marketplace.go`, `gateway/internal/router/seller_api.go`, `gateway/internal/sellermarket/orderbook.go` |
+| `seller_marketplace.enabled` wiring, `seller_marketplace_off` kill switch | on `main`; enabled in `deploy/tee/docker-compose.prod.yaml` | R006; `gateway/cmd/gateway/seller_market.go`, `gateway/internal/config/seller_marketplace.go` |
+| `self_serve` switch (`true` in prod under v0.4.1 open-beta override) & `partner_accounts` | on `main` (v0.3.2); ledger track source pending | R003, R004, R006; `gateway/internal/config/seller_marketplace.go`, `gateway/internal/router/seller_api.go`, `gateway/internal/sellermarket/orderbook.go` |
 | Seller payout worker (broadcaster) | on `main`, off by default | R006; `coordinator/internal/payout/seller_worker.go` |
 | Console seller sign-in with a wallet (SIWE `ml_seller_` key in the browser) | not implemented; the routes exist, the Console does not call them | R003; `MalibuAI/malibu` `console/views/earn.js` |
 | Partner and open ledger tracks, trust levels, payout holds, payout caps (Coordinator) | on `main`, not deployed; the moving-up job is pending | R007; SPEC-005 Appendix H.1; `coordinator/internal/billing/seller_accounts.go` |
@@ -397,18 +397,29 @@ Before enabling the marketplace in an environment, the operator MUST confirm:
    `none` resolves to an empty set, required via
    `${MALIBU_SELLER_PARTNER_ACCOUNTS:?required}` on prod TEE gateway). The
    marketplace MAY be enabled for `partner` sellers on its own.
-   `seller_marketplace.self_serve` MUST NOT be set to `true` until R007, the
+   `seller_marketplace.self_serve` SHOULD NOT be set to `true` until R007, the
    R008 deny list, and R009 are deployed in the same environment so that
    open-track ceilings apply in routing, reported keys are refused, and
-   stolen-key reports stop payouts. Whenever `seller_marketplace.self_serve` is
-   `true`, Gateway startup MUST call `GET /internal/seller-ledger/config`
-   (SPEC-005 Appendix H.1) and verify that `hold_hours.new > 0` and
-   `hold_hours.established > 0`, AND verify that Gateway's configured
-   `seller_marketplace.open_daily_ceiling_usd.new > 0` and
+   stolen-key reports stop payouts. Under an explicit operator-approved
+   open-beta override while `R007-R009` are being implemented,
+   `deploy/tee/docker-compose.prod.yaml` MAY set `self_serve: true` while
+   payout blast radius is bounded by a small operator-managed seller treasury
+   balance (`MALIBU_SELLER_PARTNER_ACCOUNTS` stays required so reverting to
+   `self_serve: false` never drops partners). Once R007-R009 are deployed,
+   whenever `seller_marketplace.self_serve` is `true`, Gateway startup MUST
+   call `GET /internal/seller-ledger/config` (SPEC-005 Appendix H.1) and verify
+   that `hold_hours.new > 0` and `hold_hours.established > 0`, AND verify that
+   Gateway's configured `seller_marketplace.open_daily_ceiling_usd.new > 0` and
    `seller_marketplace.open_daily_ceiling_usd.established > 0`; if any required
    hold or ceiling is missing or `<= 0`, or if the S2S call fails, Gateway MUST
    fail closed by forcing `self_serve` off (partner-only mode) and logging
-   `CRITICAL`. Provider-account binding (the rest of R008) is not part of this
+   `CRITICAL`. Rollout order when R007 lands: deploy Coordinator Appendix H.1
+   (`GET /internal/seller-ledger/config`) before repinning an R007 Gateway image
+   to `deploy/tee/docker-compose.prod.yaml`, provide positive defaults or explicit
+   `open_daily_ceiling_usd.{new, established}` config, and tighten
+   `scripts/check_tee_compose.py` to require `open_daily_ceiling_usd.{new, established} > 0`
+   whenever `self_serve` is `true` so open-beta prod cannot silently revert to
+   partner-only mode at startup. Provider-account binding (the rest of R008) is not part of this
    gate. Only a `trusted` open seller, who reached that level through a clean
    window, may be paid with no hold.
 
@@ -610,9 +621,10 @@ Mappings live in `specs/CONFORMANCE.json`. Every requirement maps to code on
 - R006: the prod TEE vault-key passthroughs land with the PR that enables
   the marketplace there.
 - Every requirement stays `pending` until deployed evidence exists.
-- R006 item 7: the `self_serve` switch (R007, default `false`) is required
-  before inviting open self-serve sign-ups, and R007-R009 MUST be deployed in
-  an environment before `self_serve` is enabled there.
+- R006 item 7: the `self_serve` switch (R007, default `false`) SHOULD remain
+  off until R007-R009 are deployed in the environment, except under the
+  operator-approved open-beta override in `SPEC-056-R006` item 7 while
+  R007-R009 are being implemented.
 - Authority & schemas: `specs/AUTHORITY.json` (`id: "seller-marketplace"`,
   `owner_spec: "SPEC-056"`, consumers `SPEC-005`, `SPEC-006`, `SPEC-052`) is the
   domain authority entry, and `specs/CONFORMANCE.json` maps `SPEC-056-R007`
@@ -649,9 +661,14 @@ None yet.
 
 ## 8. Changelog and history
 
-- 0.4.1 (2026-12-15): The Coordinator ledger part of R007 is on `main`
+- 0.4.2 (2026-12-15): The Coordinator ledger part of R007 is on `main`
   (SPEC-005 Appendix H.1 v0.6.43): tracks, levels, holds and payout caps.
   Freeze, void, the moving-up job and the Gateway parts are pending.
+- 0.4.1 (2026-12-15): Allow operator-approved open-beta override in
+  `deploy/tee/docker-compose.prod.yaml` (`self_serve: true` while keeping
+  `MALIBU_SELLER_PARTNER_ACCOUNTS` required) so early testers can exercise
+  Earn while payout blast radius is capped by an operator-managed treasury
+  balance pending R007-R009 rollout.
 
 - 0.4.0 (2026-12-15): Wallet-first Console sellers: the Earn view signs a
   seller in with a SIWE wallet signature and needs no GitHub sign-in (R003).

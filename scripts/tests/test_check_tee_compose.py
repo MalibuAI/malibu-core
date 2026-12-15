@@ -11,6 +11,7 @@ import copy
 import hashlib
 import io
 import json
+import re
 import sys
 import tomllib
 import unittest
@@ -733,19 +734,32 @@ class ProdComposeTest(unittest.TestCase):
                 errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
                 self.assertTrue(any("allow_shared_egress" in e for e in errs), errs)
 
-    def test_prod_requires_self_serve_off_and_partner_env(self) -> None:
-        target = "  self_serve: false\n"
+    def test_prod_requires_explicit_self_serve_bool_and_partner_env(self) -> None:
+        pattern = re.compile(r"  self_serve: (?:true|false)\n")
         for variant, want in (
-            ("  self_serve: true\n", "self_serve: false"),
-            ("", "self_serve: false"),
+            ('  self_serve: "true"\n', "explicit boolean"),
+            ("  self_serve: 1\n", "explicit boolean"),
+            ("  self_serve:\n", "explicit boolean"),
+            ("", "explicit boolean"),
         ):
             with self.subTest(variant=variant.strip() or "missing"):
                 prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()
-                self.assertIn(target, prod_doc["x-malibu-templates"]["gateway_yaml"])
-                prod_doc["x-malibu-templates"]["gateway_yaml"] = prod_doc["x-malibu-templates"]["gateway_yaml"].replace(target, variant)
+                tmpl = prod_doc["x-malibu-templates"]["gateway_yaml"]
+                self.assertIsNotNone(pattern.search(tmpl))
+                prod_doc["x-malibu-templates"]["gateway_yaml"] = pattern.sub(variant, tmpl, count=1)
                 prod_doc["services"]["config-init"]["environment"]["GATEWAY_YAML_TEMPLATE"] = prod_doc["x-malibu-templates"]["gateway_yaml"]
                 errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
                 self.assertTrue(any(want in e for e in errs), errs)
+
+        for valid in ("  self_serve: false\n", "  self_serve: true\n"):
+            with self.subTest(valid=valid.strip()):
+                prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()
+                tmpl = prod_doc["x-malibu-templates"]["gateway_yaml"]
+                self.assertIsNotNone(pattern.search(tmpl))
+                prod_doc["x-malibu-templates"]["gateway_yaml"] = pattern.sub(valid, tmpl, count=1)
+                prod_doc["services"]["config-init"]["environment"]["GATEWAY_YAML_TEMPLATE"] = prod_doc["x-malibu-templates"]["gateway_yaml"]
+                errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
+                self.assertEqual(errs, [], errs)
 
         prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()
         del prod_doc["services"]["gateway"]["environment"]["MALIBU_SELLER_PARTNER_ACCOUNTS"]

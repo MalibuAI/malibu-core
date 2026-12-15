@@ -282,6 +282,9 @@ func startSellerPromotionJob(ctx context.Context, p sellerLevelPromoter, idle mo
 	sub := logger.With().Str("subsystem", "seller_ledger").Logger()
 	startStaleHoldReaper(ctx, "seller moving-up job", sellerPromotionInterval, func(runCtx context.Context, now time.Time) (int, error) {
 		run, err := p.PromoteSellerLevels(runCtx, now)
+		if run.PolicyInvalid {
+			sub.Error().Msg("seller moving-up job promoted nobody: the stored seller_ledger policy is invalid; fix seller_ledger and SIGHUP")
+		}
 		for _, ch := range run.Promoted {
 			sub.Info().Str("seller_account_id", ch.SellerAccountID).Str("from", ch.From).Str("to", ch.To).Msg("seller trust level moved up")
 		}

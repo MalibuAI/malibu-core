@@ -63,8 +63,8 @@ func (p SellerPromotionConfig) Validate() error {
 	if p.EstablishedAfterDays < 1 || p.EstablishedAfterDays > 365 || p.TrustedAfterDays < 1 || p.TrustedAfterDays > 365 {
 		return fmt.Errorf("seller_ledger.promotion.*_after_days must be in [1, 365]")
 	}
-	if p.TrustedMinMaturedCredits < 0 || p.TrustedMinMaturedCredits > 1_000_000_000_000 {
-		return fmt.Errorf("seller_ledger.promotion.trusted_min_matured_credits must be in [0, 1000000000000]")
+	if p.TrustedMinMaturedCredits < 1 || p.TrustedMinMaturedCredits > 1_000_000_000_000 {
+		return fmt.Errorf("seller_ledger.promotion.trusted_min_matured_credits must be in [1, 1000000000000]")
 	}
 	return nil
 }

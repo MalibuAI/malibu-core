@@ -184,13 +184,20 @@ func TestSellerPromotionVoidRestartsWindow(t *testing.T) {
 	ctx := context.Background()
 	accrueT(t, st, "s", "o1", "r1", 1_000_000, t0)
 	accrueT(t, st, "s", "o2", "r2", 1_000_000, t0)
-	_, err := st.VoidSellerEarnings(ctx, SellerVoidRequest{SellerAccountID: "s", CaseID: "k", OfferID: "o2", Reason: "stolen key"}, t0.Add(3*day))
+	// A void case that found nothing to void restarts the window as well.
+	accrueT(t, st, "n", "o1", "r3", 1_000_000, t0)
+	_, err := st.VoidSellerEarnings(ctx, SellerVoidRequest{SellerAccountID: "n", CaseID: "k0", OfferID: "nope", Reason: "fraud case"}, t0.Add(4*day))
+	nf(t, err)
+	_, err = st.VoidSellerEarnings(ctx, SellerVoidRequest{SellerAccountID: "s", CaseID: "k", OfferID: "o2", Reason: "stolen key"}, t0.Add(3*day))
 	nf(t, err)
 	if run := promote(t, st, t0.Add(7*day)); len(run.Promoted) != 0 {
 		t.Fatalf("void did not restart the window: %+v", run)
 	}
-	if run := promote(t, st, t0.Add(10*day)); len(run.Promoted) != 1 {
+	if run := promote(t, st, t0.Add(10*day)); len(run.Promoted) != 1 || run.Promoted[0].SellerAccountID != "s" {
 		t.Fatalf("after restarted window: %+v", run)
+	}
+	if run := promote(t, st, t0.Add(11*day)); len(run.Promoted) != 1 || run.Promoted[0].SellerAccountID != "n" {
+		t.Fatalf("empty void case: %+v", run)
 	}
 }
 
@@ -232,7 +239,7 @@ func TestSellerPromotionUsesStoredPolicyAndSkipsBadSellers(t *testing.T) {
 	_, err = st.db.ExecContext(ctx, `UPDATE seller_ledger_meta SET value='{}' WHERE key='policy'`)
 	nf(t, err)
 	accrueT(t, st, "d", "o", "r-d", 1_000_000, t0)
-	if run, _ := st.PromoteSellerLevels(ctx, t0.Add(30*day)); len(run.Promoted) != 0 {
+	if run, _ := st.PromoteSellerLevels(ctx, t0.Add(30*day)); len(run.Promoted) != 0 || !run.PolicyInvalid {
 		t.Fatalf("invalid policy promoted: %+v", run)
 	}
 }

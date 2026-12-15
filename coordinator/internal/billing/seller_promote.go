@@ -23,7 +23,10 @@ type SellerPromotionRun struct {
 	Examined int                 `json:"examined"`
 	Promoted []SellerLevelChange `json:"promoted"`
 	Failed   int                 `json:"failed"`
-	Skipped  bool                `json:"skipped"` // partner seed not applied yet
+	// PolicyInvalid: the stored seller_ledger policy is invalid, so the pass
+	// promoted nobody.
+	PolicyInvalid bool `json:"policy_invalid"`
+	Skipped       bool `json:"skipped"` // partner seed not applied yet
 }
 
 // PromoteSellerLevels is the moving-up job. It moves an unfrozen open seller
@@ -46,6 +49,12 @@ func (s *Store) PromoteSellerLevels(ctx context.Context, now time.Time) (SellerP
 	}
 	if !seeded {
 		run.Skipped = true
+		return run, nil
+	}
+	if pol, err := sellerLedgerPolicyTx(ctx, s.db); err != nil {
+		return run, err
+	} else if pol.invalid {
+		run.PolicyInvalid = true
 		return run, nil
 	}
 	rows, err := s.db.QueryContext(ctx, `SELECT seller_account_id FROM seller_accounts WHERE track='open' AND frozen_at_utc IS NULL AND trust_level IN ('new','established') UNION SELECT DISTINCT e.seller_account_id FROM seller_earnings e WHERE NOT EXISTS (SELECT 1 FROM seller_accounts a WHERE a.seller_account_id=e.seller_account_id) ORDER BY 1`)
@@ -122,9 +131,10 @@ func sellerPromotionTx(ctx context.Context, q allowanceDB, sa string, now time.T
 	} else {
 		days, to = pol.Promotion.TrustedAfterDays, SellerLevelTrusted
 	}
-	// A void of the seller's earnings restarts the window.
+	// A void case of the seller restarts the window, even one that found
+	// nothing left to void (the fraud case is the signal).
 	var lastVoid sql.NullString
-	if err := q.QueryRowContext(ctx, `SELECT MAX(created_at_utc) FROM seller_account_audit WHERE seller_account_id=? AND action='void'`, sa).Scan(&lastVoid); err != nil {
+	if err := q.QueryRowContext(ctx, `SELECT MAX(created_at_utc) FROM seller_account_audit WHERE seller_account_id=? AND action IN ('void','void_nothing')`, sa).Scan(&lastVoid); err != nil {
 		return from, "", false, slErr("promote voids", err)
 	}
 	if lastVoid.Valid {

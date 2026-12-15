@@ -263,3 +263,28 @@ func storeSellerLedgerPolicy(store *billing.Store, sl config.SellerLedgerConfig,
 	}
 	return nil
 }
+
+// sellerPromotionInterval is how often the moving-up job runs. A pass only
+// moves sellers whose window has passed, so running it hourly instead of
+// once a day changes nothing but latency.
+const sellerPromotionInterval = time.Hour
+
+type sellerLevelPromoter interface {
+	PromoteSellerLevels(context.Context, time.Time) (billing.SellerPromotionRun, error)
+}
+
+// startSellerPromotionJob runs the open-track moving-up job (SPEC-056-R007)
+// on the shared money-path maintenance loop and logs every level change.
+func startSellerPromotionJob(ctx context.Context, p sellerLevelPromoter, idle moneySQLiteIdleTracker, logger zerolog.Logger) {
+	if p == nil {
+		return
+	}
+	sub := logger.With().Str("subsystem", "seller_ledger").Logger()
+	startStaleHoldReaper(ctx, "seller moving-up job", sellerPromotionInterval, func(runCtx context.Context, now time.Time) (int, error) {
+		run, err := p.PromoteSellerLevels(runCtx, now)
+		for _, ch := range run.Promoted {
+			sub.Info().Str("seller_account_id", ch.SellerAccountID).Str("from", ch.From).Str("to", ch.To).Msg("seller trust level moved up")
+		}
+		return len(run.Promoted), err
+	}, "seller moving-up job promoted sellers", idle, sub)
+}

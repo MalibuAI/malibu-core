@@ -17786,7 +17786,9 @@
         "coordinator/internal/billing/seller_accounts.go:ListSellerAccountSnapshots",
         "coordinator/internal/config/seller_ledger.go:validateSellerLedger",
         "coordinator/internal/routedbilling/seller_ledger_http.go:WithSellerAccounts",
-        "coordinator/internal/billing/seller_accounts.go:sellerLedgerPolicyTx"
+        "coordinator/internal/billing/seller_accounts.go:sellerLedgerPolicyTx",
+        "coordinator/internal/billing/seller_promote.go:PromoteSellerLevels",
+        "coordinator/cmd/coordinator/routed_billing.go:startSellerPromotionJob"
       ],
       "tests": [
         "coordinator/internal/billing/seller_accounts_test.go:TestSellerHoldsFollowTrackAndLevelAtAccrual",
@@ -17796,6 +17798,10 @@
         "coordinator/internal/billing/seller_accounts_test.go:TestSellerLedgerPolicyStoredInLedgerDB",
         "coordinator/internal/billing/seller_accounts_test.go:TestSellerWithdrawLevelCapAndAllAvailable",
         "coordinator/internal/billing/golden_db_trace_test.go:TestGoldenDBTrace_SellerLedgerHeld",
+        "coordinator/internal/billing/seller_promote_test.go:TestSellerPromotionNewToEstablishedToTrusted",
+        "coordinator/internal/billing/seller_promote_test.go:TestSellerPromotionNeedsACleanWindow",
+        "coordinator/internal/billing/seller_promote_test.go:TestSellerPromotionWindowStartsAtLaterOfFirstAccrualAndLevelChange",
+        "coordinator/internal/billing/seller_promote_test.go:TestSellerPromotionWaitsForPartnerSeed",
         "coordinator/internal/billing/golden_db_trace_test.go:TestGoldenDBTrace_SellerLedger",
         "coordinator/internal/config/seller_ledger_config_test.go:TestSellerLedgerDefaultsAndValidation",
         "coordinator/internal/routedbilling/seller_ledger_http_test.go:TestSellerLedgerHTTPTracksAndAuth"
@@ -17806,7 +17812,7 @@
         "verdict": "DECISION_REQUIRED",
         "owner": "@Augustas11",
         "issue": "https://github.com/Augustas11/macprovider/issues/2804",
-        "rationale": "Contract added in SPEC-056 v0.4.0 with SPEC-005 Appendix H.1. The Coordinator ledger part is on main (v0.4.1, not deployed): seller_accounts tracks and levels, holds and payout caps from config seller_ledger (defaults 72 h / 24 h / 0 h and $25 / $150 / $500), the one-time partner seed, GET /internal/seller-ledger/accounts and /config, and the operator-only track route. Pending: the daily moving-up job, the Gateway order book track sync and open_daily_ceiling_usd, and the R006 item 7 startup gate."
+        "rationale": "Contract added in SPEC-056 v0.4.0 with SPEC-005 Appendix H.1. The Coordinator ledger part is on main (v0.4.1, not deployed): seller_accounts tracks and levels, holds and payout caps from config seller_ledger (defaults 72 h / 24 h / 0 h and $25 / $150 / $500), the one-time partner seed, GET /internal/seller-ledger/accounts and /config, and the operator-only track route. The moving-up job is implemented (SPEC-005 H.1 v0.6.45). Pending: the Gateway order book track sync and open_daily_ceiling_usd, and the R006 item 7 startup gate."
       }
     },
     {

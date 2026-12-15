@@ -1,6 +1,6 @@
 # SPEC-056 - Seller API-Key & Quota Marketplace
 
-**Version:** 0.4.3
+**Version:** 0.4.4
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/MalibuAI/malibu-core/issues/212
@@ -9,7 +9,7 @@ Issue: https://github.com/MalibuAI/malibu-core/issues/212
 {
   "spec_id": "SPEC-056",
   "title": "Seller API-Key & Quota Marketplace",
-  "version": "0.4.3",
+  "version": "0.4.4",
   "path": "specs/SPEC-056-seller-marketplace.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -26,7 +26,7 @@ Issue: https://github.com/MalibuAI/malibu-core/issues/212
     "verdict": "DECISION_REQUIRED",
     "owner": "@Augustas11",
     "issue": "https://github.com/Augustas11/macprovider/issues/2804",
-    "rationale": "SPEC-056 v0.4.3: the key vault, provider allowlist, prober, order book, seller routing, the public /v1/seller/* Gateway routes and the Gateway startup wiring (seller_marketplace.enabled, off by default, with the seller_marketplace_off runtime kill switch) are on main, with the Coordinator seller ledger (SPEC-005 Appendix H), which locks a bound payout wallet. v0.4.1 adds an operator-approved open-beta override permitting deploy/tee/docker-compose.prod.yaml to set self_serve: true while payout blast radius is bounded by an operator-managed seller treasury balance until R007-R009 ship. v0.4.0 adds wallet-first Console sellers (R003), partner and open seller tracks with a self_serve switch, and for open sellers trust levels, payout holds and ceilings (R007), provider-account binding and leaked-key screening (R008) and stolen-key reports (R009). Partners keep no hold. v0.4.2: the R007 Coordinator tracks, holds and level caps are implemented (SPEC-005 H.1); with v0.4.3, the Coordinator freeze, unfreeze and void (R009 ledger part) are implemented; moving up, the Gateway side, the stolen-key report route and R008 are not."
+    "rationale": "SPEC-056 v0.4.4: the key vault, provider allowlist, prober, order book, seller routing, the public /v1/seller/* Gateway routes and the Gateway startup wiring (seller_marketplace.enabled, off by default, with the seller_marketplace_off runtime kill switch) are on main, with the Coordinator seller ledger (SPEC-005 Appendix H), which locks a bound payout wallet. v0.4.1 adds an operator-approved open-beta override permitting deploy/tee/docker-compose.prod.yaml to set self_serve: true while payout blast radius is bounded by an operator-managed seller treasury balance until R007-R009 ship. v0.4.0 adds wallet-first Console sellers (R003), partner and open seller tracks with a self_serve switch, and for open sellers trust levels, payout holds and ceilings (R007), provider-account binding and leaked-key screening (R008) and stolen-key reports (R009). Partners keep no hold. v0.4.2: the R007 Coordinator tracks, holds and level caps are implemented (SPEC-005 H.1); with v0.4.3, the Coordinator freeze, unfreeze and void (R009 ledger part) are implemented; with v0.4.4, the Coordinator moving-up job; the Gateway side, the stolen-key report route and R008 are not."
   }
 }
 ```
@@ -45,7 +45,7 @@ needed.
 Out of scope: Mac provider onboarding (SPEC-003), hosted connectors, and any
 change to buyer pricing.
 
-### 1.1 Implementation status (v0.4.3)
+### 1.1 Implementation status (v0.4.4)
 
 | Area | Status | Where |
 |---|---|---|
@@ -61,7 +61,7 @@ change to buyer pricing.
 | `self_serve` switch (`true` in prod under v0.4.1 open-beta override) & `partner_accounts` | on `main` (v0.3.2); ledger track source pending | R003, R004, R006; `gateway/internal/config/seller_marketplace.go`, `gateway/internal/router/seller_api.go`, `gateway/internal/sellermarket/orderbook.go` |
 | Seller payout worker (broadcaster) | on `main`, off by default | R006; `coordinator/internal/payout/seller_worker.go` |
 | Console seller sign-in with a wallet (SIWE `ml_seller_` key in the browser) | not implemented; the routes exist, the Console does not call them | R003; `MalibuAI/malibu` `console/views/earn.js` |
-| Partner and open ledger tracks, trust levels, payout holds, payout caps (Coordinator) | on `main`, not deployed; the moving-up job is pending | R007; SPEC-005 Appendix H.1; `coordinator/internal/billing/seller_accounts.go` |
+| Partner and open ledger tracks, trust levels, payout holds, payout caps (Coordinator) | on `main`, not deployed, with the moving-up job (v0.4.4) | R007; SPEC-005 Appendix H.1; `coordinator/internal/billing/seller_accounts.go` |
 | Open-track daily ceilings, order book track sync (Gateway) | not implemented | R004, R007 |
 | Provider-account binding, leaked-key screening | not implemented | R008 |
 | Seller freeze, unfreeze, void of unpaid earnings (Coordinator) | on `main`, not deployed | R009; SPEC-005 Appendix H.1; `coordinator/internal/billing/seller_freeze.go` |
@@ -489,7 +489,7 @@ requirement sets the tracks, the levels and the Gateway's use of them.
 - **Open track: payout caps.** Per-seller 24-hour payout caps follow the level
   (SPEC-005 Appendix H). Defaults: `new` $25, `established` $150, `trusted`
   $500.
-- **Open track: moving up.** A daily Coordinator job computes each open
+- **Open track: moving up.** A Coordinator job (run hourly; SPEC-005 H.1) computes each open
   seller's `first_accrual_at_utc` from `MIN(created_at_utc)` over their
   non-voided `seller_earnings` rows. It moves `new` to `established` after 7
   clean days counted from `max(first_accrual_at_utc, level_changed_at_utc)`,
@@ -666,6 +666,8 @@ None yet.
 
 ## 8. Changelog and history
 
+- 0.4.4 (2026-12-15): The Coordinator moving-up job of R007 is on `main`
+  (SPEC-005 Appendix H.1 v0.6.45). The Gateway parts of R007 are pending.
 - 0.4.3 (2026-12-15): The Coordinator freeze, unfreeze and void of R009
   are on `main` (SPEC-005 Appendix H.1 v0.6.44). The report route and the
   Gateway automatic freeze are pending.

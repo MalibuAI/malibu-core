@@ -623,14 +623,14 @@ rewards:
       prompt_credits_per_mtok: 2490000       # $2.49/M
       prompt_cache_hit_credits_per_mtok: 150000 # $0.15/M prefix-cache hit
       completion_credits_per_mtok: 12490000  # $12.49/M
-    gemini-4-argon:                        # v316 routed catalog parity 2026-12-15 (normalized from google/gemini-4-argon)
-      prompt_credits_per_mtok: 4990000       # $4.99/M
-      prompt_cache_hit_credits_per_mtok: 250000 # $0.25/M prefix-cache hit
-      completion_credits_per_mtok: 24990000  # $24.99/M
-    x-ai/grok-4.7:                         # v316 routed catalog parity 2026-12-15
+    gemini-4-argon:                        # v317 routed catalog parity 2026-12-16
       prompt_credits_per_mtok: 2490000       # $2.49/M
-      prompt_cache_hit_credits_per_mtok: 620000 # $0.62/M prefix-cache hit
-      completion_credits_per_mtok: 7490000   # $7.49/M
+      prompt_cache_hit_credits_per_mtok: 130000 # $0.13/M prefix-cache hit
+      completion_credits_per_mtok: 12450000  # $12.45/M
+    x-ai/grok-4.7:                         # v317 routed catalog parity 2026-12-16
+      prompt_credits_per_mtok: 1490000       # $1.49/M
+      prompt_cache_hit_credits_per_mtok: 380000 # $0.38/M prefix-cache hit
+      completion_credits_per_mtok: 4490000   # $4.49/M
     xiaomi/mimo-v2.6-pro:                  # v316 routed catalog parity 2026-12-15
       prompt_credits_per_mtok: 490000        # $0.49/M
       prompt_cache_hit_credits_per_mtok: 80000 # $0.08/M prefix-cache hit

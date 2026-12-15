@@ -36,9 +36,9 @@ func (s *Store) UpdateIdentityEmailIfEmpty(ctx context.Context, provider, provid
 // QuotaRefillCandidates returns the accounts eligible for the quota-refill
 // email on q.DayUTC. An account qualifies only if all of these hold:
 //
-//   - it has a GitHub identity with a non-empty, non-noreply email (instant
-//     email, wallet and keyless prepaid accounts have no GitHub identity and
-//     are excluded by the id prefixes too);
+//   - it has a GitHub or Google identity with a non-empty, non-noreply email
+//     (instant email, wallet and keyless prepaid accounts have no OAuth identity
+//     and are excluded by the id prefixes too);
 //   - accounts.status is active and quota_class is default (prepaid-only,
 //     wholesale and other special classes are skipped);
 //   - quota-refill mail is not turned off;
@@ -87,7 +87,7 @@ func (s *Store) QuotaRefillCandidates(ctx context.Context, q storage.QuotaRefill
 			FROM (
 				SELECT i.account_id AS account_id, MIN(i.email) AS email
 				  FROM account_identities i
-				 WHERE i.provider = 'github'
+				 WHERE i.provider IN ('github', 'google')
 				   AND i.email <> ''
 				   AND lower(i.email) NOT LIKE '%@users.noreply.github.com'
 				 GROUP BY i.account_id

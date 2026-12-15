@@ -142,6 +142,9 @@ type gatewayPolicyQuotas struct {
 	GitHubSignupAccountsPerIPPerDay     *int   `json:"github_signup_accounts_per_ip_per_day,omitempty"`
 	GitHubSignupAccountsPerSubnetPerDay *int   `json:"github_signup_accounts_per_subnet_per_day,omitempty"`
 	GitHubSignupGlobalPerDay            *int   `json:"github_signup_global_per_day,omitempty"`
+	GoogleSignupAccountsPerIPPerDay     *int   `json:"google_signup_accounts_per_ip_per_day,omitempty"`
+	GoogleSignupAccountsPerSubnetPerDay *int   `json:"google_signup_accounts_per_subnet_per_day,omitempty"`
+	GoogleSignupGlobalPerDay            *int   `json:"google_signup_global_per_day,omitempty"`
 	WalletSignupAccountsPerIPPerDay     *int   `json:"wallet_signup_accounts_per_ip_per_day,omitempty"`
 	WalletSignupAccountsPerSubnetPerDay *int   `json:"wallet_signup_accounts_per_subnet_per_day,omitempty"`
 	WalletSignupGlobalPerDay            *int   `json:"wallet_signup_global_per_day,omitempty"`
@@ -759,6 +762,9 @@ func applyPolicyQuotas(q *gatewayPolicyQuotas, next *RuntimePolicy, clamped *[]s
 		{"quotas.github_signup_accounts_per_ip_per_day", q.GitHubSignupAccountsPerIPPerDay, &next.Quotas.GitHubSignupAccountsPerIPPerDay, 1, 10_000},
 		{"quotas.github_signup_accounts_per_subnet_per_day", q.GitHubSignupAccountsPerSubnetPerDay, &next.Quotas.GitHubSignupAccountsPerSubnetPerDay, 1, 100_000},
 		{"quotas.github_signup_global_per_day", q.GitHubSignupGlobalPerDay, &next.Quotas.GitHubSignupGlobalPerDay, 1, 1_000_000},
+		{"quotas.google_signup_accounts_per_ip_per_day", q.GoogleSignupAccountsPerIPPerDay, &next.Quotas.GoogleSignupAccountsPerIPPerDay, 1, 10_000},
+		{"quotas.google_signup_accounts_per_subnet_per_day", q.GoogleSignupAccountsPerSubnetPerDay, &next.Quotas.GoogleSignupAccountsPerSubnetPerDay, 1, 100_000},
+		{"quotas.google_signup_global_per_day", q.GoogleSignupGlobalPerDay, &next.Quotas.GoogleSignupGlobalPerDay, 1, 1_000_000},
 		{"quotas.wallet_signup_accounts_per_ip_per_day", q.WalletSignupAccountsPerIPPerDay, &next.Quotas.WalletSignupAccountsPerIPPerDay, 1, 10_000},
 		{"quotas.wallet_signup_accounts_per_subnet_per_day", q.WalletSignupAccountsPerSubnetPerDay, &next.Quotas.WalletSignupAccountsPerSubnetPerDay, 1, 100_000},
 		{"quotas.wallet_signup_global_per_day", q.WalletSignupGlobalPerDay, &next.Quotas.WalletSignupGlobalPerDay, 1, 1_000_000},

@@ -1,7 +1,9 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.131 (2026-12-15, reasoning-effort model suffix aliases)
+**Version:** 0.9.132 (2026-12-15, Google OAuth sign-in rail)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.33, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.132 (2026-12-15, Related: MalibuAI/malibu-core#272):** Add optional Google OAuth 2.0 / OIDC sign-in rail (§6.1a), disabled by default (`auth.google_oauth_enabled: false`). When enabled, mounts `GET /auth/google/start` and `GET /auth/google/callback` with isolated session cookie (`mp_google_oauth_session`, `Path: /auth/google`), `/auth/google/callback` allowlist path isolation (`400 oauth_callback_not_allowed`), minimal OIDC scopes (`openid email profile` checked by `GoogleScopesAllowed`, else `oauth_scope_forbidden`), immutable OIDC `sub` mapped to `provider = "google"` (`quota_class = "default"`, no email auto-merge with GitHub or instant accounts), `email_verified` gating before storing or backfilling deliverable email, GitHub-only `seller_bind` rejection (`400 oauth_action_unknown`), isolated `signup_google` / `signup_google_subnet` / `signup_google_global` signup caps (`quotas.google_signup_*`), coordinator `gateway-policy` schema parity for those three quota fields, and `auth: {github, google}` on `GET /v1/status` (§5.6).
 
 **Change log v0.9.131 (2026-12-15, Related: MalibuAI/malibu-core#251):** Add `SPEC-006-R037`, reasoning-effort model suffix aliases (`<model>-<effort>` for `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) across `POST /v1/chat/completions`, `POST /v1/responses`, `POST /v1/messages`, and `GET /v1/models`. Exact model IDs/aliases take strict precedence over suffix parsing, unsupported or non-reasoning routes fail closed without stripping, conflicting explicit reasoning parameters return `400` `invalid_request`, downstream admission/billing/slot/trust/override checks always use the canonical base model ID, `GET /v1/models` annotates `capabilities.reasoning_aliases` by default without inflating `data[]`, and `GET /v1/models?include_reasoning_aliases=true` returns additive per-effort alias entries without mutating the cached default payload.
 
@@ -3406,9 +3408,15 @@ Response shape:
       "available": true,
       "availability": "available"
     }
-  ]
+  ],
+  "auth": {
+    "github": true,
+    "google": false
+  }
 }
 ```
+
+`auth` reports which OAuth sign-in rails are enabled on the gateway so front doors only render active sign-in buttons.
 
 Allowed top-level `status` values:
 
@@ -3657,6 +3665,18 @@ Local development MUST use a separate OAuth app when using `http://localhost:{po
 The allowlist MUST be configured at `auth.oauth.callback_allowlist`, and an empty list MUST fail gateway startup.
 
 A sign-in MUST end at an address in `auth.oauth.return_to_allowlist`. A start without a `return_to` parameter MUST redirect to the console's sign-in, which shows the §12.6 disclosure; an address not in the list MUST be refused. The redirect carries a single-use handoff token, and the API key is created only when that token is exchanged.
+
+### 6.1a Google OAuth
+
+Google OAuth is an optional identity rail, disabled by default (`auth.google_oauth_enabled: false`). When disabled, `GET /auth/google/start` and `GET /auth/google/callback` are unmounted and `GET /v1/status` reports `auth.google: false`.
+
+When enabled:
+
+- Startup validation MUST require non-empty `auth.oauth.google.client_id` and `client_secret`, HTTPS URLs for `authorize_url`, `token_url`, and `userinfo_url`, and a `/auth/google/callback` entry in `auth.oauth.callback_allowlist`. When disabled, `env:` secret resolution MUST be skipped so placeholder configs can boot without credentials.
+- `GET /auth/google/start` and `GET /auth/google/callback` MUST isolate session cookies (`mp_google_oauth_session`, `Path: /auth/google`), enforce `/auth/google/callback` path isolation against cross-provider callback/state replay (`400 oauth_callback_not_allowed`), and reject GitHub-only `action=seller_bind` (`400 oauth_action_unknown`).
+- The gateway MUST request only `openid email profile` scopes and reject tokens with empty or broader scopes before fetching `/v1/userinfo` (`oauth_scope_forbidden`).
+- Accounts MUST be keyed strictly on `(provider="google", provider_user_id)` using Google's immutable OIDC `sub` (`1..255` bytes), provisioning `quota_class: "default"` without auto-merging with GitHub or instant accounts by email. `account_identities.email` MUST be stored or backfilled only when `email_verified` is `true` and the address is deliverable.
+- New Google sign-ups MUST be bounded against isolated `signup_google` (per-IP), `signup_google_subnet` (per `/24` IPv4 or `/48` IPv6), and `signup_google_global` buckets configured by `quotas.google_signup_*` (defaults `20`, `40`, `2000`).
 
 ### 6.2 Email magic link
 
@@ -4775,6 +4795,7 @@ auth:
   key_prefix: mp_
   key_hash: hmac_sha256
   github_oauth_enabled: true
+  google_oauth_enabled: false
   email_magic_link_enabled: false
   oauth:
     callback_allowlist:
@@ -4792,6 +4813,9 @@ quotas:
   github_signup_accounts_per_ip_per_day: 20
   github_signup_accounts_per_subnet_per_day: 40
   github_signup_global_per_day: 2000
+  google_signup_accounts_per_ip_per_day: 20
+  google_signup_accounts_per_subnet_per_day: 40
+  google_signup_global_per_day: 2000
   wallet_signup_accounts_per_ip_per_day: 10
   wallet_signup_accounts_per_subnet_per_day: 40
   wallet_signup_global_per_day: 1000

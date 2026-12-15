@@ -201,6 +201,13 @@ type Server struct {
 	publicModelsHintExpires  time.Time
 	publicModelsHintRouterSt *routerBackendState
 	publicModelsHintEHBP     bool
+
+	coordModelsReasoningMu        sync.RWMutex
+	coordModelsReasoningRefreshMu sync.Mutex
+	coordModelsReasoning          map[string][]string
+	coordModelsKnown              map[string]bool
+	coordModelsReasoningAt        time.Time
+	coordModelsReasoningAttemptAt time.Time
 }
 
 type prepaidObservation struct {
@@ -828,7 +835,7 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 		writeError(w, errStatus, errType, errCode, errMsg)
 		return
 	}
-	writeJSONRawBytes(w, http.StatusOK, payload)
+	writeJSONRawBytes(w, http.StatusOK, s.maybeExpandModelsPayloadForRequest(r, payload))
 }
 
 func (s *Server) servePublicModels(w http.ResponseWriter, r *http.Request, start time.Time) {
@@ -847,7 +854,7 @@ func (s *Server) servePublicModels(w http.ResponseWriter, r *http.Request, start
 	s.publicModelsMu.Lock()
 	if cached, ok := s.cachedPublicModelsLocked(start); ok {
 		s.publicModelsMu.Unlock()
-		writeJSONRawBytes(w, http.StatusOK, cached)
+		writeJSONRawBytes(w, http.StatusOK, s.maybeExpandModelsPayloadForRequest(r, cached))
 		return
 	}
 	if flight := s.publicModelsFlight; flight != nil {
@@ -858,7 +865,7 @@ func (s *Server) servePublicModels(w http.ResponseWriter, r *http.Request, start
 				writeError(w, flight.status, flight.errType, flight.errCode, flight.errMsg)
 				return
 			}
-			writeJSONRawBytes(w, http.StatusOK, flight.payload)
+			writeJSONRawBytes(w, http.StatusOK, s.maybeExpandModelsPayloadForRequest(r, flight.payload))
 		case <-r.Context().Done():
 		}
 		return
@@ -915,7 +922,7 @@ func (s *Server) servePublicModels(w http.ResponseWriter, r *http.Request, start
 		writeError(w, errStatus, errType, errCode, errMsg)
 		return
 	}
-	writeJSONRawBytes(w, http.StatusOK, payload)
+	writeJSONRawBytes(w, http.StatusOK, s.maybeExpandModelsPayloadForRequest(r, payload))
 }
 
 func (s *Server) buildModelsPayload(ctx context.Context, reqID string, r *http.Request, authn authResult, poolID, poolAccountID string, preferFreshMeta bool) ([]byte, int, string, string, string) {
@@ -953,6 +960,9 @@ func (s *Server) buildModelsPayload(ctx context.Context, reqID string, r *http.R
 		return nil, http.StatusBadGateway, "api_error", "coordinator_models_error", "Coordinator models error"
 	}
 	sanitizeModelsResponse(body, poolID)
+	if poolID == "" {
+		s.recordCoordinatorReasoningFromModelsBody(body, s.now())
+	}
 	annotateModelOutputLimits(body, s.policy().Limits, authn.Demo)
 	if !authn.Demo && authn.WalletSession == nil && (authn.Bearer == nil || !s.isWholesaleAccount(authn.Bearer.AccountID)) {
 		viewerAccountID := ""
@@ -977,6 +987,7 @@ func (s *Server) buildModelsPayload(ctx context.Context, reqID string, r *http.R
 	if poolID == "" && s.cfg.Features.PublishPublicModelIDs() {
 		publishPublicModelIDs(body, &disclosure)
 	}
+	annotateModelReasoningAliases(body)
 	if poolID == "" && !authn.Demo && authn.WalletSession == nil && authn.Bearer == nil {
 		s.recordNotFoundHintModelID(extractNotFoundHintModelID(body), s.routerBackend.currentState(), s.cfg.Features.EHBP.Enabled)
 	}

@@ -72,10 +72,11 @@ type anthropicMessagesAdapter struct {
 	streamThinkFilter
 	// thinkingRequested: the request enabled `thinking`, so provider
 	// reasoning_content is returned as thinking blocks (else dropped).
-	thinkingRequested   bool
-	thinkingOpen        bool
-	thinkingSignature   string
-	emittedContentBlock bool
+	thinkingRequested       bool
+	adaptiveEffortDefaulted bool
+	thinkingOpen            bool
+	thinkingSignature       string
+	emittedContentBlock     bool
 	// structuredThinkingAllowed: signatures and redacted/encrypted reasoning
 	// may be surfaced. Off by default (fleet/coordinator providers); set only
 	// by the routed lane when the serving upstream is a Claude model.
@@ -607,6 +608,7 @@ func (a *anthropicMessagesAdapter) translateRequest(header http.Header, body []b
 	if err := anthropicApplyOutputConfig(raw, chat, reasoningEffort, req.Thinking); err != nil {
 		return nil, err
 	}
+	a.adaptiveEffortDefaulted = anthropicIsAdaptiveWithoutExplicitEffort(req.Thinking, raw)
 	if len(req.Tools) > 0 {
 		tools, err := anthropicToolsToChatTools(req.Tools)
 		if err != nil {
@@ -789,6 +791,27 @@ func anthropicApplyOutputConfig(raw map[string]json.RawMessage, chat map[string]
 		chat["response_format"] = selectedRF
 	}
 	return nil
+}
+
+func anthropicIsAdaptiveWithoutExplicitEffort(rawThinking json.RawMessage, raw map[string]json.RawMessage) bool {
+	if len(bytes.TrimSpace(rawThinking)) == 0 || anthropicRawIsNull(rawThinking) {
+		return false
+	}
+	var t struct {
+		Type string `json:"type"`
+	}
+	if err := json.Unmarshal(rawThinking, &t); err != nil || t.Type != "adaptive" {
+		return false
+	}
+	if cfgRaw, ok := raw["output_config"]; ok && !anthropicRawIsNull(cfgRaw) {
+		var cfg map[string]json.RawMessage
+		if err := json.Unmarshal(cfgRaw, &cfg); err == nil {
+			if effRaw, hasEff := cfg["effort"]; hasEff && !anthropicRawIsNull(effRaw) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func anthropicFormatToChatResponseFormat(format map[string]any, field string) (map[string]any, *anthropicMessagesTranslationError) {

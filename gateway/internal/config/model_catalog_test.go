@@ -351,3 +351,60 @@ func TestMalibuPrefixCapabilityParity(t *testing.T) {
 		}
 	})
 }
+
+func TestParseAndSupportReasoningEffortAlias(t *testing.T) {
+	validCases := []struct {
+		in     string
+		base   string
+		effort string
+	}{
+		{"claude-opus-5.5-high", "claude-opus-5.5", "high"},
+		{"anthropic/claude-opus-5.5-low", "anthropic/claude-opus-5.5", "low"},
+		{"malibu/gpt-6.2-astra-xhigh", "malibu/gpt-6.2-astra", "xhigh"},
+		{"deepseek-v4.1-flash-uncensored-tee-max", "deepseek-v4.1-flash-uncensored-tee", "max"},
+		{"claude-opus-5.5-MEDIUM", "claude-opus-5.5", "medium"},
+	}
+	for _, tc := range validCases {
+		base, eff, ok := ParseReasoningEffortAlias(tc.in)
+		if !ok || base != tc.base || eff != tc.effort {
+			t.Errorf("ParseReasoningEffortAlias(%q) = (%q, %q, %v), want (%q, %q, true)", tc.in, base, eff, ok, tc.base, tc.effort)
+		}
+	}
+	for _, bad := range []string{
+		"",
+		"claude-opus-5.5",
+		"claude-opus-5.5 -high",
+		"claude-opus-5.5- high",
+		"gpt-6.2-astra-turbo",
+		"anthropic/-high",
+		"-low",
+		"pool/p1/claude-opus-5.5-high",
+		"malibu/pool/p1/model-low",
+	} {
+		if base, eff, ok := ParseReasoningEffortAlias(bad); ok {
+			t.Errorf("ParseReasoningEffortAlias(%q) = (%q, %q, true), want false", bad, base, eff)
+		}
+	}
+
+	m := RouterBackendModelConfig{
+		ID:                        "anthropic/claude-opus-5.5",
+		Reasoning:                 true,
+		SupportedReasoningEfforts: []string{"low", "medium", "high"},
+		ReasoningEffortMap:        map[string]string{"minimal": "low"},
+	}
+	for _, okEff := range []string{"low", "medium", "high", "MINIMAL"} {
+		if !ModelSupportsReasoningEffortAlias(m, okEff) {
+			t.Errorf("ModelSupportsReasoningEffortAlias(%q) = false, want true", okEff)
+		}
+	}
+	for _, badEff := range []string{"xhigh", "max", "none", "turbo"} {
+		if ModelSupportsReasoningEffortAlias(m, badEff) {
+			t.Errorf("ModelSupportsReasoningEffortAlias(%q) = true, want false", badEff)
+		}
+	}
+	noReasoning := m
+	noReasoning.Reasoning = false
+	if ModelSupportsReasoningEffortAlias(noReasoning, "high") {
+		t.Fatal("ModelSupportsReasoningEffortAlias must be false when Reasoning=false")
+	}
+}

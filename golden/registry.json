@@ -204,6 +204,8 @@
       "owner_files": [
         "gateway/internal/config/model_catalog.go",
         "gateway/internal/router/server.go",
+        "gateway/internal/router/reasoning_aliases.go",
+        "gateway/internal/router/routed_custom_tools.go",
         "gateway/internal/router/models_media.go",
         "gateway/internal/router/disclosure.go",
         "gateway/internal/router/chat_proxy.go",

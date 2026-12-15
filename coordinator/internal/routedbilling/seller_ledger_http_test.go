@@ -209,8 +209,19 @@ func TestSellerLedgerHTTPTracksAndAuth(t *testing.T) {
 	// Gateway reads refuse the operator key and need GET.
 	call(http.MethodGet, opKey, "accounts", nil, 401)
 	call(http.MethodPost, svcTok, "config", m{}, 405)
-	if body := call(http.MethodGet, svcTok, "config", nil, 200); !strings.Contains(body, `"hold_hours":{"new":72,"established":24,"trusted":0}`) || !strings.Contains(body, `"payout_cap_24h_credits":{"new":25000000,"established":150000000,"trusted":500000000}`) {
+	if body := call(http.MethodGet, svcTok, "config", nil, 200); !strings.Contains(body, `"hold_hours":{"new":72,"established":24,"trusted":0}`) || !strings.Contains(body, `"payout_cap_24h_credits":{"new":25000000,"established":150000000,"trusted":500000000}`) || !strings.Contains(body, `"promotion":{"established_after_days":7,"trusted_after_days":14,"trusted_min_matured_credits":100000000}`) {
 		t.Fatal(body)
+	}
+	// An invalid stored policy serves the strictest holds and caps without
+	// promotion (the moving-up job promotes nobody).
+	if _, err := rs.DB().Exec(`INSERT INTO seller_ledger_meta (key,value,updated_at_utc) VALUES ('policy','{}','x') ON CONFLICT(key) DO UPDATE SET value='{}'`); err != nil {
+		t.Fatal(err)
+	}
+	if body := call(http.MethodGet, svcTok, "config", nil, 200); strings.Contains(body, `"promotion"`) || !strings.Contains(body, `"hold_hours":{"new":72,"established":72,"trusted":72}`) {
+		t.Fatal(body)
+	}
+	if _, err := rs.DB().Exec(`DELETE FROM seller_ledger_meta WHERE key='policy'`); err != nil {
+		t.Fatal(err)
 	}
 	if body := call(http.MethodPost, opKey, "track", m{"seller_account_id": "p", "track": "gold", "reason": "x"}, 400); !strings.Contains(body, "seller_track_invalid") {
 		t.Fatal(body)

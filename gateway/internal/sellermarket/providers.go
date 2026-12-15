@@ -38,11 +38,14 @@ type ProviderModel struct {
 }
 
 // CatalogModelHint describes a live Malibu catalog model from router_backend config/discovery.
+// DisplayName is the catalog display name when the caller has one; an empty
+// DisplayName falls back to CatalogDisplayName(ModelID).
 type CatalogModelHint struct {
 	ModelID         string
 	UpstreamID      string
 	UpstreamBaseURL string
 	Aliases         []string
+	DisplayName     string
 }
 
 // ProviderSpec defines a curated, allowlisted seller upstream provider.
@@ -121,6 +124,7 @@ func CuratedProviders() []ProviderSpec {
 			BaseURL:              "https://api.z.ai/api/paas/v4",
 			RouteKind:            RouteKindOpenAI,
 			LiveRoutingSupported: true,
+			// No hint: Z.ai keys have no fixed prefix.
 		},
 
 		// Cloud & aggregator endpoints
@@ -134,6 +138,9 @@ func CuratedProviders() []ProviderSpec {
 			RequiresRegion:       true,
 			AllowedRegions:       []string{"us-east-1", "us-west-2", "eu-west-1", "eu-central-1", "ap-northeast-1"},
 			hostPattern:          bedrockHostRe,
+			// No hint: Amazon Bedrock API keys come in two forms with
+			// different prefixes (long-term "ABSK...", short-term
+			// "bedrock-api-key-..."), and both work here.
 		},
 		{
 			ID:                   "venice",
@@ -142,6 +149,8 @@ func CuratedProviders() []ProviderSpec {
 			BaseURL:              "https://api.venice.ai/api/v1",
 			RouteKind:            RouteKindOpenAI,
 			LiveRoutingSupported: true,
+			// No hint: Venice keys still in use carry different prefixes by
+			// generation and type, and the oldest have none.
 		},
 		{
 			ID:                   "openrouter",
@@ -159,6 +168,8 @@ func CuratedProviders() []ProviderSpec {
 			BaseURL:              "https://api.together.xyz/v1",
 			RouteKind:            RouteKindOpenAI,
 			LiveRoutingSupported: true,
+			// No hint: Together project keys start "tgp_v1_" and organization
+			// keys "tgo_v1_", so no single prefix covers both.
 		},
 		{
 			ID:                   "fireworks",
@@ -167,6 +178,7 @@ func CuratedProviders() []ProviderSpec {
 			BaseURL:              "https://api.fireworks.ai/inference/v1",
 			RouteKind:            RouteKindOpenAI,
 			LiveRoutingSupported: true,
+			KeyPrefixHint:        "fw_",
 		},
 		{
 			ID:                   "deepseek",
@@ -266,9 +278,14 @@ func BuildCatalogProviders(catalog []CatalogModelHint) []ProviderSpec {
 			upstreamID = modelID
 		}
 		lowerBase := strings.ToLower(strings.TrimSpace(hint.UpstreamBaseURL))
+		displayName := strings.TrimSpace(hint.DisplayName)
+		if displayName == "" {
+			displayName = CatalogDisplayName(modelID)
+		}
 		pm := ProviderModel{
 			ModelID:         modelID,
 			UpstreamModelID: upstreamID,
+			DisplayName:     displayName,
 		}
 		normalized[i] = pm
 		for _, p := range providers {

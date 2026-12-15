@@ -1,7 +1,7 @@
 # Provider Economics & Lifecycle Reference
 
 **Scope.** This document answers the questions a prospective or current provider
-needs answered before and after joining the Mac Provider network. All numbers are
+needs answered before and after joining the Malibu network. All numbers are
 extracted directly from source; none are rounded or paraphrased.
 
 Audience: Mac owners running `macprovider-cli`. For buyer-facing network limits

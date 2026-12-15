@@ -593,10 +593,10 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 		w.Header().Set("X-Request-ID", requestID)
 		if s.publicPaused(r.URL.Path) {
 			if (r.URL.Path == "/v1/messages" || r.URL.Path == "/v1/messages/count_tokens") && s.cfg.Features.AnthropicMessagesEnabled {
-				writeAnthropicMessagesError(w, http.StatusServiceUnavailable, "server_error", "public_api_paused", "Mac Provider beta is paused while capacity catches up. Please retry later.")
+				writeAnthropicMessagesError(w, http.StatusServiceUnavailable, "server_error", "public_api_paused", "Malibu beta is paused while capacity catches up. Please retry later.")
 				return
 			}
-			writeError(w, http.StatusServiceUnavailable, "server_error", "public_api_paused", "Mac Provider beta is paused while capacity catches up. Please retry later.")
+			writeError(w, http.StatusServiceUnavailable, "server_error", "public_api_paused", "Malibu beta is paused while capacity catches up. Please retry later.")
 			return
 		}
 		if s.buyerHeld(r) {

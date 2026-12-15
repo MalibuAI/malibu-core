@@ -1,6 +1,6 @@
 # Privacy and retention
 
-Mac Provider routes buyer prompts to volunteer Apple Silicon Macs. There are two modes:
+Malibu routes buyer prompts to volunteer Apple Silicon Macs. There are two modes:
 
 ## Default mode
 
@@ -32,7 +32,7 @@ Authenticated non-demo chat completions may let the serving Mac reuse an encrypt
 
 There is **no zero-data-retention (ZDR) guarantee**. The OpenRouter ingest document sets `compliance.zdr` to `false` because that is the honest answer.
 
-Mac Provider does **not** claim:
+Malibu does **not** claim:
 
 - provider-blind inference or end-to-end encryption that excludes the provider
 - hardware attestation of provider machines
@@ -40,7 +40,7 @@ Mac Provider does **not** claim:
 
 ## Training
 
-Mac Provider does not train foundation models on buyer prompts.
+Malibu does not train foundation models on buyer prompts.
 
 ## What we retain
 

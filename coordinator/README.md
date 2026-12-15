@@ -1,6 +1,6 @@
-# Mac Provider Coordinator
+# Malibu Coordinator
 
-Phase 4 coordinator — the hub of the MacProvider network. Provider Macs connect over WebSocket; buyer requests arrive over HTTP (proxied through `gateway`). The coordinator owns the provider pool, routing and failover, the request log, the billing ledger, and the explorer UI. Money math lives in `internal/billing/`; see `gateway/README.md` for buyer identity, quotas, and the public API gateway.
+Phase 4 coordinator — the hub of the Malibu network. Provider Macs connect over WebSocket; buyer requests arrive over HTTP (proxied through `gateway`). The coordinator owns the provider pool, routing and failover, the request log, the billing ledger, and the explorer UI. Money math lives in `internal/billing/`; see `gateway/README.md` for buyer identity, quotas, and the public API gateway.
 
 ## Local Development
 

@@ -4200,7 +4200,7 @@ When `kill_switch.all_public_api` is true:
 The response message SHOULD be friendly and explicit:
 
 ```text
-Mac Provider beta is paused while capacity catches up. Please retry later.
+Malibu beta is paused while capacity catches up. Please retry later.
 ```
 
 ### 9.3 Runtime toggling

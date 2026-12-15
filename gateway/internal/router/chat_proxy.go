@@ -483,12 +483,13 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	if len(candidates) == 0 && strings.TrimSpace(chat.Model) != "" {
 		candidates = []string{strings.TrimSpace(chat.Model)}
 	}
+	resolvedCandidates := s.resolveCandidateModelsWithReasoning(upCtx, candidates)
 	// Under X-Malibu-Trust: tee the trust resolution below is the stricter
 	// TEE-only filter and also maps a base model to its -tee route, so the
 	// redundant sort privacy filter must not refuse the base id first.
 	if sortMode == sortModePrivacy && trustTier != trustTierTEE {
-		candidates = s.filterPrivacyCandidates(candidates)
-		if len(candidates) == 0 {
+		resolvedCandidates = s.filterPrivacyResolvedCandidates(resolvedCandidates)
+		if len(resolvedCandidates) == 0 {
 			model = chat.Model
 			demand.markGatewayFailure(http.StatusBadRequest, privacyModeUnsatisfied)
 			writeError(w, http.StatusBadRequest, "invalid_request_error", privacyModeUnsatisfied, "X-Malibu-Sort: privacy requires an attested TEE route")
@@ -496,41 +497,54 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if trustTierRequiresRoutedTier(trustTier) {
-		candidates = s.filterTrustCandidates(candidates, trustTier)
-		if len(candidates) == 0 {
+		resolvedCandidates = s.filterTrustResolvedCandidates(resolvedCandidates, trustTier)
+		if len(resolvedCandidates) == 0 {
 			model = chat.Model
 			demand.markGatewayFailure(http.StatusBadRequest, privacyModeUnsatisfied)
 			writeError(w, http.StatusBadRequest, "invalid_request_error", privacyModeUnsatisfied, trustTierUnsatisfiedMessage(trustTier))
 			return
 		}
 	}
-	if len(candidates) > 1 {
-		candidates = s.sortCandidateModels(upCtx, candidates, sortMode)
+	if len(resolvedCandidates) > 1 {
+		resolvedCandidates = s.sortResolvedCandidateModels(upCtx, resolvedCandidates, sortMode)
 	}
 	// A buyer-supplied request identity (UUID X-Request-ID or Idempotency-Key)
 	// is a durable dedupe key for exactly one dispatch. Fallback attempts run
 	// under derived ids, so a retry of the same identity could dispatch and
 	// bill again; such requests are served by the first candidate only.
-	if len(candidates) > 1 && (requestIDClass(r) == retry503RequestIDClassClientSupplied ||
+	if len(resolvedCandidates) > 1 && (requestIDClass(r) == retry503RequestIDClassClientSupplied ||
 		strings.TrimSpace(r.Header.Get("Idempotency-Key")) != "") {
-		candidates = candidates[:1]
+		resolvedCandidates = resolvedCandidates[:1]
 	}
 	if sortMode != "" {
 		r = r.WithContext(withMalibuSortMode(r.Context(), sortMode))
 	}
 
 	origReqID := requestID(r)
-	for i, candModel := range candidates {
+	for i, cand := range resolvedCandidates {
+		candModel := cand.model
 		model = candModel
 		candChat := chat
 		candChat.Model = candModel
 		candChat.Models = nil
 		candChat.Candidates = []string{candModel}
 		candBody := body
-		if len(chat.Models) > 0 || candModel != chat.Model {
-			rewritten, rwErr := rewriteBodyForCandidateModel(body, candModel)
+		if len(chat.Models) > 0 || candModel != chat.Model || cand.aliasEffort != "" {
+			allowAliasOverride := false
+			if adapter := anthropicMessagesAdapterFromContext(r.Context()); adapter != nil && adapter.adaptiveEffortDefaulted {
+				allowAliasOverride = true
+			}
+			rewritten, rwErr := rewriteBodyForCandidateModelWithReasoning(body, candModel, cand.aliasEffort, allowAliasOverride)
 			if rwErr != nil {
-				writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", "Malformed JSON")
+				errCode := "invalid_request"
+				errMsg := "Malformed JSON"
+				var reqErr *routedClientRequestError
+				if errors.As(rwErr, &reqErr) {
+					errCode = reqErr.code
+					errMsg = reqErr.message
+				}
+				demand.markGatewayFailure(http.StatusBadRequest, errCode)
+				writeError(w, http.StatusBadRequest, "invalid_request_error", errCode, errMsg)
 				return
 			}
 			candBody = rewritten
@@ -543,7 +557,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		var attemptW *fallbackAttemptWriter
 		var ledger *fallbackAttemptLedger
 		targetW := w
-		if len(candidates) > 1 && i < len(candidates)-1 {
+		if len(resolvedCandidates) > 1 && i < len(resolvedCandidates)-1 {
 			attemptW = newFallbackAttemptWriter(w)
 			targetW = attemptW
 			var ledgerCtx context.Context

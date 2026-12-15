@@ -177,28 +177,14 @@ func (s *Server) zdrRouteFor(model string) (string, bool) {
 // filterTrustCandidates maps each candidate onto the route that serves it in
 // tier and drops candidates with none. Standard and relay-blind are unchanged.
 func (s *Server) filterTrustCandidates(candidates []string, tier string) []string {
-	var resolve func(string) (string, bool)
-	switch tier {
-	case trustTierTEE:
-		resolve = s.teeRouteFor
-	case trustTierZDR:
-		resolve = s.zdrRouteFor
-	default:
-		return candidates
+	resolved := make([]resolvedChatCandidate, len(candidates))
+	for i, cand := range candidates {
+		resolved[i] = resolvedChatCandidate{rawModel: cand, model: cand}
 	}
-	out := make([]string, 0, len(candidates))
-	seen := make(map[string]struct{}, len(candidates))
-	for _, cand := range candidates {
-		route, ok := resolve(cand)
-		if !ok {
-			continue
-		}
-		key := strings.ToLower(route)
-		if _, dup := seen[key]; dup {
-			continue
-		}
-		seen[key] = struct{}{}
-		out = append(out, route)
+	filtered := s.filterTrustResolvedCandidates(resolved, tier)
+	out := make([]string, len(filtered))
+	for i, cand := range filtered {
+		out[i] = cand.model
 	}
 	return out
 }

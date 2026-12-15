@@ -527,15 +527,19 @@ func (s *Server) executeSwarmSeat(
 
 	var price swarmSeatPrice
 	if usd.max > 0 {
+		seatBaseModel := agent.ModelName
+		if base, _, ok := s.resolveReasoningModelAlias(ctx, agent.ModelName); ok {
+			seatBaseModel = base
+		}
 		var status int
-		price, status, err = s.swarmSeatPrice(ctx, parentReq, usd, agent.ModelName)
+		price, status, err = s.swarmSeatPrice(ctx, parentReq, usd, seatBaseModel)
 		if err != nil {
 			res.HTTPStatus = status
 			res.Error = err.Error()
 			res.LatencyMS = s.now().Sub(start).Milliseconds()
 			return res, false
 		}
-		maxOutput := minInt64(int64(effectiveMaxTokens), p.Limits.MaxOutputTokensForModel(agent.ModelName))
+		maxOutput := minInt64(int64(effectiveMaxTokens), p.Limits.MaxOutputTokensForModel(seatBaseModel))
 		if price.upperBoundUSDMicro(promptCapTokens(rawBody), maxOutput) > usd.max-usd.consumed.Load() {
 			return res, true
 		}

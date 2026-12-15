@@ -111,6 +111,9 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 	}
 	adapter := newResponsesAdapter(w, requestID(r), s.now)
 	adapter.supportsCustomTools = func(model string) bool {
+		if base, _, ok := s.resolveReasoningModelAlias(r.Context(), model); ok {
+			model = base
+		}
 		modelCfg, routed, err := s.willDispatchRouted(r.Context(), r, model)
 		return err == nil && routed && modelCfg.Tools && modelCfg.EffectiveCustomTools()
 	}

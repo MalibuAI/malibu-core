@@ -1,14 +1,14 @@
 package router
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/augstar/macprovider-gateway/internal/auth"
@@ -132,7 +132,16 @@ func TestGoogleOAuthSignInHandoffMintAndScopeReject(t *testing.T) {
 		t.Fatalf("QuotaClass = %q, want default", acct.QuotaClass)
 	}
 
-	// Returning user without ?action=mint redirects with ?error=no_key.
+	// Returning user without ?action=mint redirects with ?error=no_key and backfills email.
+	// Confirm /v1/account/notifications sees email_on_file for Google identity.
+	notifReq := httptest.NewRequest(http.MethodGet, "/v1/account/notifications", nil)
+	notifReq.Header.Set("Authorization", "Bearer "+key1)
+	notifResp := httptest.NewRecorder()
+	h.ServeHTTP(notifResp, notifReq)
+	if notifResp.Code != http.StatusOK || !strings.Contains(notifResp.Body.String(), `"email_on_file":true`) {
+		t.Fatalf("/v1/account/notifications = %d body=%s", notifResp.Code, notifResp.Body.String())
+	}
+
 	state2, cookie2 := startGoogleOAuth(t, h, "")
 	cbReq2 := httptest.NewRequest(http.MethodGet, "/auth/google/callback?code=ok&state="+url.QueryEscape(state2), nil)
 	cbReq2.AddCookie(cookie2)
@@ -167,8 +176,6 @@ func TestGoogleOAuthSignInHandoffMintAndScopeReject(t *testing.T) {
 	if cbBad.Code != http.StatusFound || !strings.Contains(cbBad.Header().Get("Location"), "error=oauth_scope_forbidden") {
 		t.Fatalf("forbidden scope redirect = %d loc=%q", cbBad.Code, cbBad.Header().Get("Location"))
 	}
-	_ = bytes.NewReader
-	_ = errors.Is
 }
 
 func TestGoogleOAuthIdentityIsolationFromGitHub(t *testing.T) {
@@ -243,8 +250,7 @@ func TestGoogleOAuthRejectsSellerBindAndCrossProviderReplay(t *testing.T) {
 }
 
 func TestGoogleOAuthSignupCapsIsolatedFromGitHub(t *testing.T) {
-	var seq int
-	ggProvider := &seqGoogleOAuth{seq: &seq}
+	ggProvider := &seqGoogleOAuth{}
 	h, _, _, _ := newTestHarnessConfig(t,
 		fakeOAuth{identity: auth.OAuthIdentity{ProviderUserID: "gh-user-cap", Scopes: []string{"read:user"}}},
 		func(cfg *config.Config) {
@@ -287,16 +293,42 @@ func TestGoogleOAuthSignupCapsIsolatedFromGitHub(t *testing.T) {
 	if !strings.HasPrefix(exchangeHandoff(t, h, ghResp), "mp_") {
 		t.Fatal("github signup from same IP should not share google cap")
 	}
+
+	// /admin/signup-metrics tracks google creations, surfaces, and denials separately.
+	mReq := httptest.NewRequest(http.MethodGet, "/admin/signup-metrics", nil)
+	mReq.Header.Set("Authorization", "Bearer operator-key")
+	mResp := httptest.NewRecorder()
+	h.ServeHTTP(mResp, mReq)
+	if mResp.Code != http.StatusOK {
+		t.Fatalf("/admin/signup-metrics = %d body=%s", mResp.Code, mResp.Body.String())
+	}
+	var metrics struct {
+		Created24h map[string]int            `json:"signups_created_24h"`
+		Surfaces   map[string]map[string]any `json:"issuance_surfaces"`
+		Denials    map[string]map[string]int `json:"signup_rate_limited"`
+	}
+	if err := json.Unmarshal(mResp.Body.Bytes(), &metrics); err != nil {
+		t.Fatalf("decode signup-metrics: %v", err)
+	}
+	if metrics.Created24h["google"] != 1 || metrics.Created24h["github"] != 1 {
+		t.Fatalf("signups_created_24h = %+v, want google=1 github=1", metrics.Created24h)
+	}
+	if _, ok := metrics.Surfaces["signup_google"]; !ok {
+		t.Fatalf("missing signup_google in issuance_surfaces: %+v", metrics.Surfaces)
+	}
+	if metrics.Denials["google"]["24h"] != 1 {
+		t.Fatalf("google denials = %+v, want 24h=1", metrics.Denials["google"])
+	}
 }
 
 type seqGoogleOAuth struct {
-	seq *int
+	seq atomic.Int32
 }
 
 func (s *seqGoogleOAuth) Exchange(context.Context, string, string) (auth.OAuthIdentity, error) {
-	*s.seq++
+	n := s.seq.Add(1)
 	return auth.OAuthIdentity{
-		ProviderUserID: "gg-seq-" + string(rune('0'+*s.seq)),
+		ProviderUserID: "gg-seq-" + strconv.Itoa(int(n)),
 		Email:          "seq@example.com",
 		Scopes:         []string{"openid", "email"},
 	}, nil

@@ -57,6 +57,11 @@ func (p GoogleProvider) Exchange(ctx context.Context, code, redirectURI string) 
 	form.Set("redirect_uri", redirectURI)
 	form.Set("grant_type", "authorization_code")
 
+	client := p.client
+	if client == nil {
+		client = &http.Client{Timeout: googleDefaultTimeout}
+	}
+
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.cfg.TokenURL, strings.NewReader(form.Encode()))
 	if err != nil {
 		return OAuthIdentity{}, err
@@ -64,7 +69,7 @@ func (p GoogleProvider) Exchange(ctx context.Context, code, redirectURI string) 
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 
-	resp, err := p.client.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return OAuthIdentity{}, err
 	}
@@ -81,7 +86,8 @@ func (p GoogleProvider) Exchange(ctx context.Context, code, redirectURI string) 
 	if err := json.NewDecoder(io.LimitReader(resp.Body, googleOAuthBodyLimit)).Decode(&tokenResp); err != nil {
 		return OAuthIdentity{}, err
 	}
-	if strings.TrimSpace(tokenResp.AccessToken) == "" {
+	accessToken := strings.TrimSpace(tokenResp.AccessToken)
+	if accessToken == "" {
 		return OAuthIdentity{}, errors.New("google access_token missing")
 	}
 	scopes := splitScopes(tokenResp.Scope)
@@ -94,9 +100,9 @@ func (p GoogleProvider) Exchange(ctx context.Context, code, redirectURI string) 
 		return OAuthIdentity{}, err
 	}
 	userReq.Header.Set("Accept", "application/json")
-	userReq.Header.Set("Authorization", "Bearer "+tokenResp.AccessToken)
+	userReq.Header.Set("Authorization", "Bearer "+accessToken)
 
-	userResp, err := p.client.Do(userReq)
+	userResp, err := client.Do(userReq)
 	if err != nil {
 		return OAuthIdentity{}, err
 	}

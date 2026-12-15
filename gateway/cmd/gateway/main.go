@@ -169,7 +169,7 @@ func main() {
 		"db_path", cfg.Storage.DBPath,
 		"settlement_journal_dir", journalDir,
 		"shutdown_drain", opts.ShutdownDrain.String())
-	slog.Info("gateway oauth", "github_oauth", cfg.Auth.GitHubOAuthEnabled)
+	slog.Info("gateway oauth", "github_oauth", cfg.Auth.GitHubOAuthEnabled, "google_oauth", cfg.Auth.GoogleOAuthEnabled)
 	if *checkOnly {
 		return
 	}

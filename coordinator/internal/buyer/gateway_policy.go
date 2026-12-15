@@ -95,6 +95,9 @@ type gatewayPolicyQuotas struct {
 	GitHubSignupAccountsPerIPPerDay     *int   `json:"github_signup_accounts_per_ip_per_day,omitempty"`
 	GitHubSignupAccountsPerSubnetPerDay *int   `json:"github_signup_accounts_per_subnet_per_day,omitempty"`
 	GitHubSignupGlobalPerDay            *int   `json:"github_signup_global_per_day,omitempty"`
+	GoogleSignupAccountsPerIPPerDay     *int   `json:"google_signup_accounts_per_ip_per_day,omitempty"`
+	GoogleSignupAccountsPerSubnetPerDay *int   `json:"google_signup_accounts_per_subnet_per_day,omitempty"`
+	GoogleSignupGlobalPerDay            *int   `json:"google_signup_global_per_day,omitempty"`
 	WalletSignupAccountsPerIPPerDay     *int   `json:"wallet_signup_accounts_per_ip_per_day,omitempty"`
 	WalletSignupAccountsPerSubnetPerDay *int   `json:"wallet_signup_accounts_per_subnet_per_day,omitempty"`
 	WalletSignupGlobalPerDay            *int   `json:"wallet_signup_global_per_day,omitempty"`
@@ -389,6 +392,9 @@ func validateGatewayPolicyDocumentFields(doc *gatewayPolicyDocument) error {
 			{"quotas.github_signup_accounts_per_ip_per_day", q.GitHubSignupAccountsPerIPPerDay},
 			{"quotas.github_signup_accounts_per_subnet_per_day", q.GitHubSignupAccountsPerSubnetPerDay},
 			{"quotas.github_signup_global_per_day", q.GitHubSignupGlobalPerDay},
+			{"quotas.google_signup_accounts_per_ip_per_day", q.GoogleSignupAccountsPerIPPerDay},
+			{"quotas.google_signup_accounts_per_subnet_per_day", q.GoogleSignupAccountsPerSubnetPerDay},
+			{"quotas.google_signup_global_per_day", q.GoogleSignupGlobalPerDay},
 			{"quotas.wallet_signup_accounts_per_ip_per_day", q.WalletSignupAccountsPerIPPerDay},
 			{"quotas.wallet_signup_accounts_per_subnet_per_day", q.WalletSignupAccountsPerSubnetPerDay},
 			{"quotas.wallet_signup_global_per_day", q.WalletSignupGlobalPerDay},

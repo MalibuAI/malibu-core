@@ -42,7 +42,7 @@ func (s *Server) githubOAuthFlow() oauthFlowConfig {
 		auditActor:   "github_oauth",
 		providerImpl: s.oauth,
 		authURLFn: func(redirectURI, state string) string {
-			return auth.NewGitHubProvider(s.cfg.Auth.OAuth.GitHub, nil).AuthURL(redirectURI, state)
+			return auth.NewGitHubProvider(s.cfg.Auth.OAuth.GitHub, http.DefaultClient).AuthURL(redirectURI, state)
 		},
 		scopesValidFn: auth.ScopesAllowed,
 	}
@@ -59,7 +59,7 @@ func (s *Server) googleOAuthFlow() oauthFlowConfig {
 		auditActor:   "google_oauth",
 		providerImpl: s.googleOAuth,
 		authURLFn: func(redirectURI, state string) string {
-			return auth.NewGoogleProvider(s.cfg.Auth.OAuth.Google, nil).AuthURL(redirectURI, state)
+			return auth.NewGoogleProvider(s.cfg.Auth.OAuth.Google, http.DefaultClient).AuthURL(redirectURI, state)
 		},
 		scopesValidFn: auth.GoogleScopesAllowed,
 	}
@@ -389,19 +389,25 @@ type cappedSignupStore interface {
 func (s *Server) createSignupAccount(ctx context.Context, r *http.Request, provider string, identity auth.OAuthIdentity) (storage.Account, *signupRefusal) {
 	ip, now := s.clientIP(r), s.now()
 	q := s.policy().Quotas
-	rail := signupRailGitHub
-	caps := []storage.IssuanceCap{
-		{Surface: storage.SignupSurfaceGitHubGlobal, Key: "all", Limit: q.GitHubSignupGlobalPerDay},
-		{Surface: storage.SignupSurfaceGitHub, Key: signupIPKey(ip), Limit: q.GitHubSignupAccountsPerIPPerDay},
-		{Surface: storage.SignupSurfaceGitHubSubnet, Key: signupSubnetKey(ip), Limit: q.GitHubSignupAccountsPerSubnetPerDay},
-	}
-	if provider == "google" {
+	var rail string
+	var caps []storage.IssuanceCap
+	switch provider {
+	case "github":
+		rail = signupRailGitHub
+		caps = []storage.IssuanceCap{
+			{Surface: storage.SignupSurfaceGitHubGlobal, Key: "all", Limit: q.GitHubSignupGlobalPerDay},
+			{Surface: storage.SignupSurfaceGitHub, Key: signupIPKey(ip), Limit: q.GitHubSignupAccountsPerIPPerDay},
+			{Surface: storage.SignupSurfaceGitHubSubnet, Key: signupSubnetKey(ip), Limit: q.GitHubSignupAccountsPerSubnetPerDay},
+		}
+	case "google":
 		rail = signupRailGoogle
 		caps = []storage.IssuanceCap{
 			{Surface: storage.SignupSurfaceGoogleGlobal, Key: "all", Limit: q.GoogleSignupGlobalPerDay},
 			{Surface: storage.SignupSurfaceGoogle, Key: signupIPKey(ip), Limit: q.GoogleSignupAccountsPerIPPerDay},
 			{Surface: storage.SignupSurfaceGoogleSubnet, Key: signupSubnetKey(ip), Limit: q.GoogleSignupAccountsPerSubnetPerDay},
 		}
+	default:
+		return storage.Account{}, &signupRefusal{http.StatusInternalServerError, "server_error", "oauth_provider_unknown", "Unknown OAuth provider", nil}
 	}
 	capped, isCapped := s.store.(cappedSignupStore)
 	if isCapped {
@@ -748,7 +754,7 @@ func (s *Server) redirectOAuthReturn(w http.ResponseWriter, r *http.Request, ret
 //     `/console/auth/callback.html/other`.
 func (s *Server) returnToAllowed(returnTo string) bool {
 	target, err := url.Parse(returnTo)
-	if err != nil || target.Scheme == "" || target.Host == "" {
+	if err != nil || target.Scheme == "" || target.Host == "" || target.User != nil {
 		return false
 	}
 	if hasDotSegment(target.Path) || hasDotSegment(target.EscapedPath()) {

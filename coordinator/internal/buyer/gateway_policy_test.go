@@ -201,3 +201,16 @@ func TestInternalGatewayPolicyHandler(t *testing.T) {
 		t.Fatalf("unexpected envelope: %+v", env)
 	}
 }
+
+func TestLoadGatewayPolicyAcceptsGoogleSignupQuotas(t *testing.T) {
+	keyID, pub, priv := testGatewayPolicySigningPair(t, 43)
+	raw := []byte(`{"schema_version":"macprovider.gateway-policy.v1","version":2,"generated_at":"2026-12-15T00:00:00Z","quotas":{"google_signup_accounts_per_ip_per_day":15,"google_signup_accounts_per_subnet_per_day":30,"google_signup_global_per_day":1500}}`)
+	p, s := writeSignedGatewayPolicyFiles(t, t.TempDir(), raw, keyID, priv)
+	snap, err := LoadAndVerifyGatewayPolicy(p, s, map[string]ed25519.PublicKey{keyID: pub}, nil, time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatalf("LoadAndVerifyGatewayPolicy failed on google_signup_* quotas: %v", err)
+	}
+	if snap.Version != 2 {
+		t.Fatalf("Version = %d, want 2", snap.Version)
+	}
+}

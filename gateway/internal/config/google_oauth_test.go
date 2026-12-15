@@ -55,4 +55,39 @@ func TestGoogleOAuthDefaultsAndValidation(t *testing.T) {
 	if err := valid.Validate(); err != nil {
 		t.Fatalf("valid Google OAuth config failed: %v", err)
 	}
+
+	// Whitespace-only Google credentials fail validation.
+	ws := valid
+	ws.Auth.OAuth.Google.ClientID = "   "
+	if err := ws.Validate(); err == nil {
+		t.Fatal("whitespace-only Google ClientID must fail validation")
+	}
+
+	// Non-HTTPS Google OAuth endpoint fails validation.
+	insecure := valid
+	insecure.Auth.OAuth.Google.TokenURL = "http://oauth2.googleapis.com/token"
+	if err := insecure.Validate(); err == nil || !strings.Contains(err.Error(), "https") {
+		t.Fatalf("expected https error for token_url, got %v", err)
+	}
+}
+
+func TestGoogleOAuthResolveEnvSkipsUnsetWhenDisabled(t *testing.T) {
+	t.Setenv("GOOGLE_OAUTH_CLIENT_ID", "")
+	t.Setenv("GOOGLE_OAUTH_CLIENT_SECRET", "")
+
+	disabled := validTestConfig()
+	disabled.Auth.GoogleOAuthEnabled = false
+	disabled.Auth.OAuth.Google.ClientID = "env:GOOGLE_OAUTH_CLIENT_ID"
+	disabled.Auth.OAuth.Google.ClientSecret = "env:GOOGLE_OAUTH_CLIENT_SECRET"
+	if err := disabled.resolveEnv(); err != nil {
+		t.Fatalf("resolveEnv with google_oauth_enabled=false must not fail on unset google env placeholders: %v", err)
+	}
+
+	enabled := validTestConfig()
+	enabled.Auth.GoogleOAuthEnabled = true
+	enabled.Auth.OAuth.Google.ClientID = "env:GOOGLE_OAUTH_CLIENT_ID"
+	enabled.Auth.OAuth.Google.ClientSecret = "env:GOOGLE_OAUTH_CLIENT_SECRET"
+	if err := enabled.resolveEnv(); err == nil {
+		t.Fatal("resolveEnv with google_oauth_enabled=true must fail closed when env var is unset")
+	}
 }

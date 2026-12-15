@@ -1120,8 +1120,6 @@ func (c *Config) resolveEnv() error {
 		{"auth.key_hash_secret", &c.Auth.KeyHashSecret},
 		{"auth.oauth.github.client_id", &c.Auth.OAuth.GitHub.ClientID},
 		{"auth.oauth.github.client_secret", &c.Auth.OAuth.GitHub.ClientSecret},
-		{"auth.oauth.google.client_id", &c.Auth.OAuth.Google.ClientID},
-		{"auth.oauth.google.client_secret", &c.Auth.OAuth.Google.ClientSecret},
 		{"auth.demo.signing_secret", &c.Auth.Demo.SigningSecret},
 		{"auth.wallet_sessions.wallet_fingerprint_secret", &c.Auth.WalletSessions.WalletFingerprintSecret},
 		{"router_backend.api_key", &c.RouterBackend.APIKey},
@@ -1132,6 +1130,21 @@ func (c *Config) resolveEnv() error {
 			return err
 		}
 		*f.dst = v
+	}
+	if c.Auth.GoogleOAuthEnabled {
+		for _, f := range []struct {
+			field string
+			dst   *string
+		}{
+			{"auth.oauth.google.client_id", &c.Auth.OAuth.Google.ClientID},
+			{"auth.oauth.google.client_secret", &c.Auth.OAuth.Google.ClientSecret},
+		} {
+			v, err := resolveEnvValue(f.field, *f.dst)
+			if err != nil {
+				return err
+			}
+			*f.dst = v
+		}
 	}
 	if err := c.Notifications.resolveEnv(); err != nil {
 		return err
@@ -1347,16 +1360,16 @@ func (c Config) Validate() error {
 		}
 	}
 	if c.Auth.GoogleOAuthEnabled {
-		if c.Auth.OAuth.Google.ClientID == "" || c.Auth.OAuth.Google.ClientSecret == "" {
+		if strings.TrimSpace(c.Auth.OAuth.Google.ClientID) == "" || strings.TrimSpace(c.Auth.OAuth.Google.ClientSecret) == "" {
 			return fmt.Errorf("auth.oauth.google.client_id and client_secret must be set when Google OAuth is enabled")
 		}
-		if err := requireURL("auth.oauth.google.authorize_url", c.Auth.OAuth.Google.AuthorizeURL); err != nil {
+		if err := requireHTTPSURL("auth.oauth.google.authorize_url", c.Auth.OAuth.Google.AuthorizeURL); err != nil {
 			return err
 		}
-		if err := requireURL("auth.oauth.google.token_url", c.Auth.OAuth.Google.TokenURL); err != nil {
+		if err := requireHTTPSURL("auth.oauth.google.token_url", c.Auth.OAuth.Google.TokenURL); err != nil {
 			return err
 		}
-		if err := requireURL("auth.oauth.google.userinfo_url", c.Auth.OAuth.Google.UserInfoURL); err != nil {
+		if err := requireHTTPSURL("auth.oauth.google.userinfo_url", c.Auth.OAuth.Google.UserInfoURL); err != nil {
 			return err
 		}
 		hasGoogleCallback := false

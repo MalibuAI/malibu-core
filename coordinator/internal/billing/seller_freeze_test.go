@@ -190,6 +190,8 @@ func TestSellerGatewayFreezeWaitsForPartnerSeed(t *testing.T) {
 	st, ctx, t0 := openSLDefault(t), context.Background(), allowanceTestNow
 	_, err := st.FreezeSeller(ctx, SellerFreeze{SellerAccountID: "p1", CaseID: "c1", Reason: "report", Actor: SellerActorGateway}, false, t0)
 	we(t, err, ErrSellerAccountsUnavailable)
+	_, err = st.FreezeSeller(ctx, SellerFreeze{SellerAccountID: "p1", CaseID: "c0", Reason: "review", Actor: SellerActorOperator}, true, t0)
+	we(t, err, ErrSellerAccountsUnavailable)
 	res, err := st.SeedSellerPartnerTracks(ctx, []string{"p1"}, true, t0)
 	nf(t, err)
 	if !res.Applied {
@@ -214,4 +216,21 @@ func TestSellerFrozenQueuedPayoutRefusedAtSubmit(t *testing.T) {
 	nf(t, err)
 	_, err = st.MarkSellerPayoutSubmitted(ctx, p.PayoutID, tX("1"), 7, t0)
 	we(t, err, ErrSellerFrozen)
+}
+
+func TestSellerVoidedHeldEarningNeverShortensALaterHold(t *testing.T) {
+	st, ctx, t0 := openSLSeeded(t), context.Background(), allowanceTestNow
+	accrueT(t, st, "h", "o", "r1", 3_000_000, t0)
+	_, err := st.VoidSellerEarnings(ctx, SellerVoidRequest{SellerAccountID: "h", CaseID: "k1", Reason: "fraud"}, t0)
+	nf(t, err)
+	if sum, err := st.GetSellerEarningsSummary(ctx, "h", 5, t0); err != nil || sum.NextMatureAtUTC != nil {
+		t.Fatalf("fully voided held row reported as maturing: %+v %v", sum, err)
+	}
+	t1 := t0.Add(100 * time.Hour) // the voided earning has matured
+	accrueT(t, st, "h", "o", "r2", 2_000_000, t1)
+	sum, err := st.GetSellerEarningsSummary(ctx, "h", 5, t1)
+	nf(t, err)
+	if sum.PendingCredits != 2_000_000 || sum.AvailableCredits != 0 || sum.VoidedCredits != 3_000_000 || sum.NextMatureAtUTC == nil {
+		t.Fatalf("later held earning: %+v", sum)
+	}
 }

@@ -531,7 +531,7 @@ type sellerBalances struct {
 
 func sellerBalancesFullTx(ctx context.Context, q allowanceDB, sa string, now time.Time) (sellerBalances, error) {
 	var b sellerBalances
-	if err := q.QueryRowContext(ctx, `SELECT COALESCE(SUM(CASE WHEN e.mature_at_utc>?2 THEN e.amount_credits-COALESCE(v.amt,0) ELSE 0 END),0),COALESCE(SUM(CASE WHEN e.mature_at_utc<=?2 THEN e.amount_credits-COALESCE(v.amt,0) ELSE 0 END),0),COALESCE(SUM(e.amount_credits),0),COALESCE(SUM(COALESCE(v.amt,0)),0) FROM seller_earnings e LEFT JOIN (SELECT earning_id,SUM(amount_credits) amt FROM seller_void_allocations GROUP BY earning_id) v ON v.earning_id=e.earning_id WHERE e.seller_account_id=?1`, sa, formatSellerLedgerTime(now)).Scan(&b.Pending, &b.Matured, &b.Total, &b.Voided); err != nil {
+	if err := q.QueryRowContext(ctx, `SELECT COALESCE(SUM(CASE WHEN v.mature_at_utc>?2 THEN v.amount_credits-COALESCE(v.amt,0) ELSE 0 END),0),COALESCE(SUM(CASE WHEN v.mature_at_utc<=?2 THEN v.amount_credits-COALESCE(v.amt,0) ELSE 0 END),0),COALESCE(SUM(v.amount_credits),0),COALESCE(SUM(COALESCE(v.amt,0)),0) FROM (SELECT e.mature_at_utc,e.amount_credits,(SELECT SUM(a.amount_credits) FROM seller_void_allocations a WHERE a.earning_id=e.earning_id) amt FROM seller_earnings e WHERE e.seller_account_id=?1) v`, sa, formatSellerLedgerTime(now)).Scan(&b.Pending, &b.Matured, &b.Total, &b.Voided); err != nil {
 		return b, slErr("earnings", err)
 	}
 	if err := q.QueryRowContext(ctx, `SELECT COALESCE(SUM(CASE WHEN status IN ('queued','submitted') THEN amount_credits ELSE 0 END),0),COALESCE(SUM(CASE WHEN status='paid' THEN amount_credits ELSE 0 END),0) FROM seller_payouts WHERE seller_account_id=?1`, sa).Scan(&b.InFlight, &b.Paid); err != nil {
@@ -584,7 +584,7 @@ func (s *Store) GetSellerEarningsSummary(ctx context.Context, sa string, limit i
 		func() error { acct, err = getSellerAccountTx(ctx, tx, sa); return err },
 		func() error { pol, err = sellerLedgerPolicyTx(ctx, tx); return err },
 		func() error {
-			return slErr("next mature", tx.QueryRowContext(ctx, `SELECT MIN(mature_at_utc) FROM seller_earnings WHERE seller_account_id=? AND mature_at_utc>?`, sa, formatSellerLedgerTime(now)).Scan(&next))
+			return slErr("next mature", tx.QueryRowContext(ctx, `SELECT MIN(e.mature_at_utc) FROM seller_earnings e WHERE e.seller_account_id=? AND e.mature_at_utc>? AND e.amount_credits>COALESCE((SELECT SUM(a.amount_credits) FROM seller_void_allocations a WHERE a.earning_id=e.earning_id),0)`, sa, formatSellerLedgerTime(now)).Scan(&next))
 		},
 	); err != nil {
 		return SellerEarningsSummary{}, err

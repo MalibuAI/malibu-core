@@ -105,17 +105,15 @@ func (s *Store) FreezeSeller(ctx context.Context, in SellerFreeze, allowPartner 
 		if cur.Track == SellerTrackPartner && !allowPartner {
 			return ErrSellerFreezeOperatorOnly
 		}
-		if !allowPartner {
-			// Before the one-time partner seed every seller reads as open, so a
-			// Gateway freeze could create an open row that the seed then never
-			// upgrades. Fail closed until the seed is applied.
-			seeded, err := txExists(ctx, c, `SELECT EXISTS(SELECT 1 FROM seller_ledger_meta WHERE key='partner_seed_applied')`)
-			if err != nil {
-				return slErr("freeze seed", err)
-			}
-			if !seeded {
-				return ErrSellerAccountsUnavailable
-			}
+		// Before the one-time partner seed every seller reads as open, so a
+		// freeze could create an open row that the seed then never upgrades.
+		// Fail closed until the seed is applied (an operator may apply none).
+		seeded, err := txExists(ctx, c, `SELECT EXISTS(SELECT 1 FROM seller_ledger_meta WHERE key='partner_seed_applied')`)
+		if err != nil {
+			return slErr("freeze seed", err)
+		}
+		if !seeded {
+			return ErrSellerAccountsUnavailable
 		}
 		owner, err := caseSellerTx(ctx, c, cid)
 		if err != nil {
@@ -258,8 +256,8 @@ func (s *Store) VoidSellerEarnings(ctx context.Context, in SellerVoidRequest, no
 			return err
 		}
 		// Paid and in-flight credit is charged to the oldest unvoided matured
-		// rows first; a void takes every unvoided held row in scope, then the
-		// newest matured rows' free credit, so it never touches paid,
+		// rows first; a void takes every unvoided held row in scope, then all
+		// remaining free matured credit in scope, so it never touches paid,
 		// in-flight or another offer's credit.
 		type row struct {
 			id, free int64

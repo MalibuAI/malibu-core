@@ -161,16 +161,30 @@ var requiredGenesisCacheTriggers = []string{
 	"trg_gpc_rl_update",
 }
 
-func (s *Store) ensureGenesisCreditCacheTriggers(ctx context.Context) error {
+// EnsureGenesisCreditCacheTriggers creates the auxiliary invalidation tables
+// and triggers required for the per-hour GenesisPaidCreditsCache on writeDB.
+// Safe to call on partial schemas: triggers are created only when their target
+// tables and required columns exist, and stale triggers are dropped cleanly.
+func EnsureGenesisCreditCacheTriggers(ctx context.Context, writeDB *sql.DB) error {
+	if writeDB == nil {
+		return nil
+	}
 	return retrySQLiteBusy(ctx, "genesis credit cache trigger migration", providerEarningsRollupMigrationBudget, time.Sleep, func() error {
-		return s.ensureGenesisCreditCacheTriggersOnce(ctx)
+		return ensureGenesisCreditCacheTriggersOnce(ctx, writeDB)
 	})
 }
 
-func (s *Store) ensureGenesisCreditCacheTriggersOnce(ctx context.Context) error {
-	hasReqLogCols, err := s.hasGenesisRequestLogTriggerColumns(ctx)
+func ensureGenesisCreditCacheTriggersOnce(ctx context.Context, writeDB *sql.DB) error {
+	flags, err := inspectGenesisBillingTables(ctx, writeDB)
 	if err != nil {
 		return err
+	}
+	var hasReqLogCols bool
+	if flags.requestLog {
+		hasReqLogCols, err = hasGenesisRequestLogTriggerColumns(ctx, writeDB)
+		if err != nil {
+			return err
+		}
 	}
 
 	type triggerDef struct{ name, ddl string }
@@ -178,8 +192,9 @@ func (s *Store) ensureGenesisCreditCacheTriggersOnce(ctx context.Context) error 
 	newHour := earningsHourKeySQL("NEW.ts_utc")
 	creditHour := earningsHourKeySQL("c.ts_utc")
 
-	triggers := []triggerDef{
-		{
+	var triggers []triggerDef
+	if flags.ledgerRequestCredits {
+		triggers = append(triggers, triggerDef{
 			name: "trg_gpc_lrc_update",
 			ddl: `CREATE TRIGGER trg_gpc_lrc_update AFTER UPDATE ON ledger_request_credits
 WHEN OLD.prompt_tokens IS NOT NEW.prompt_tokens
@@ -197,20 +212,23 @@ BEGIN
      WHERE ` + newHour + ` IS NOT ` + oldHour + `
     ON CONFLICT(bucket_hour) DO UPDATE SET gen = gen + 1;
 END`,
-		},
-		{
-			name: "trg_gpc_ph_insert",
-			ddl: `CREATE TRIGGER trg_gpc_ph_insert AFTER INSERT ON prepaid_holds
+		})
+	}
+	if flags.prepaidHolds {
+		triggers = append(triggers,
+			triggerDef{
+				name: "trg_gpc_ph_insert",
+				ddl: `CREATE TRIGGER trg_gpc_ph_insert AFTER INSERT ON prepaid_holds
 BEGIN
     INSERT INTO genesis_paid_credits_ph_changes(account_id, external_request_id)
     VALUES (NEW.account_id, NEW.request_id);
     DELETE FROM genesis_paid_credits_ph_changes
      WHERE seq <= COALESCE((SELECT MAX(seq) FROM genesis_paid_credits_ph_changes), 0) - 10000;
 END`,
-		},
-		{
-			name: "trg_gpc_ph_update",
-			ddl: `CREATE TRIGGER trg_gpc_ph_update AFTER UPDATE ON prepaid_holds
+			},
+			triggerDef{
+				name: "trg_gpc_ph_update",
+				ddl: `CREATE TRIGGER trg_gpc_ph_update AFTER UPDATE ON prepaid_holds
 WHEN OLD.status IS NOT NEW.status
   OR OLD.charged_credits IS NOT NEW.charged_credits
   OR OLD.after_credit_id IS NOT NEW.after_credit_id
@@ -225,20 +243,20 @@ BEGIN
     DELETE FROM genesis_paid_credits_ph_changes
      WHERE seq <= COALESCE((SELECT MAX(seq) FROM genesis_paid_credits_ph_changes), 0) - 10000;
 END`,
-		},
-		{
-			name: "trg_gpc_ph_delete",
-			ddl: `CREATE TRIGGER trg_gpc_ph_delete AFTER DELETE ON prepaid_holds
+			},
+			triggerDef{
+				name: "trg_gpc_ph_delete",
+				ddl: `CREATE TRIGGER trg_gpc_ph_delete AFTER DELETE ON prepaid_holds
 BEGIN
     INSERT INTO genesis_paid_credits_ph_changes(account_id, external_request_id)
     VALUES (OLD.account_id, OLD.request_id);
     DELETE FROM genesis_paid_credits_ph_changes
      WHERE seq <= COALESCE((SELECT MAX(seq) FROM genesis_paid_credits_ph_changes), 0) - 10000;
 END`,
-		},
+			},
+		)
 	}
-
-	if hasReqLogCols {
+	if flags.ledgerRequestCredits && hasReqLogCols {
 		triggers = append(triggers,
 			triggerDef{
 				name: "trg_gpc_rl_delete",
@@ -276,7 +294,7 @@ END`,
 		)
 	}
 
-	return sqliteutil.Transact(ctx, s.db, func(ctx context.Context, conn *sql.Conn) error {
+	return sqliteutil.Transact(ctx, writeDB, func(ctx context.Context, conn *sql.Conn) error {
 		if _, err := conn.ExecContext(ctx, `
 CREATE TABLE IF NOT EXISTS genesis_paid_credits_aux_gen (
     bucket_hour TEXT PRIMARY KEY,
@@ -303,8 +321,8 @@ CREATE TABLE IF NOT EXISTS genesis_paid_credits_ph_changes (
 	})
 }
 
-func (s *Store) hasGenesisRequestLogTriggerColumns(ctx context.Context) (bool, error) {
-	rows, err := s.db.QueryContext(ctx, `PRAGMA table_info(request_log)`)
+func hasGenesisRequestLogTriggerColumns(ctx context.Context, q sqlQuerier) (bool, error) {
+	rows, err := q.QueryContext(ctx, `PRAGMA table_info(request_log)`)
 	if err != nil {
 		return false, err
 	}
@@ -538,7 +556,18 @@ SELECT epoch, backfill_complete
 	).Scan(&present); err != nil {
 		return false, 0, err
 	}
-	return present == len(requiredGenesisCacheTriggers), epoch, nil
+	if present != len(requiredGenesisCacheTriggers) {
+		return false, 0, nil
+	}
+	var reqLogIdx int
+	if err := q.QueryRowContext(ctx, `
+SELECT COUNT(*) FROM sqlite_master
+ WHERE type='index'
+   AND tbl_name='request_log'
+   AND name IN ('idx_request_log_account_external_request_id', 'idx_request_log_external_request_id')`).Scan(&reqLogIdx); err != nil {
+		return false, 0, err
+	}
+	return reqLogIdx > 0, epoch, nil
 }
 
 func (c *GenesisPaidCreditsCache) queryFullFallbackLocked(ctx context.Context, readDB *sql.DB, sinceUTC time.Time) ([]GenesisPaidCreditRow, error) {
@@ -679,11 +708,11 @@ SELECT COALESCE(MIN(lqr.force_credit_matures_at_utc), '')
 func (c *GenesisPaidCreditsCache) syncAuxInvalidationsLocked(ctx context.Context, q sqlQuerier, flags genesisBillingTables) error {
 	if flags.prepaidHolds && flags.genesisPHChanges {
 		var maxSeq, minSeq int64
-		if err := q.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq), 0), COALESCE(MIN(seq), 0) FROM genesis_paid_credits_ph_changes`).Scan(&maxSeq, &minSeq); err != nil {
+		if err := q.QueryRowContext(ctx, `SELECT COALESCE((SELECT MAX(seq) FROM genesis_paid_credits_ph_changes), 0), COALESCE((SELECT MIN(seq) FROM genesis_paid_credits_ph_changes), 0)`).Scan(&maxSeq, &minSeq); err != nil {
 			return err
 		}
 		if len(c.buckets) > 0 {
-			if maxSeq < c.lastPHSeq || (minSeq > 0 && c.lastPHSeq > 0 && c.lastPHSeq+1 < minSeq) {
+			if maxSeq < c.lastPHSeq || (minSeq > 0 && c.lastPHSeq+1 < minSeq) {
 				c.buckets = make(map[string]cachedGenesisHourBucket)
 			} else if maxSeq > c.lastPHSeq {
 				if err := invalidateHoursFromDeltaQuery(ctx, q, c.buckets, `

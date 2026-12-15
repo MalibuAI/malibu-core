@@ -783,9 +783,6 @@ CREATE INDEX IF NOT EXISTS idx_lqr_request_latest ON ledger_quarantine_resolutio
 	if err := s.ensureProviderEarningsRollup(ctx); err != nil {
 		return err
 	}
-	if err := s.ensureGenesisCreditCacheTriggers(ctx); err != nil {
-		return err
-	}
 	if err := s.dropRedundantEvidenceIndexes(ctx); err != nil {
 		return err
 	}

@@ -31,6 +31,9 @@ func setupRealGenesisBillingDB(t *testing.T) (*sql.DB, *sql.DB) {
 	if _, err := NewStore(reqStore.DB()); err != nil {
 		t.Fatalf("init billing store: %v", err)
 	}
+	if err := EnsureGenesisCreditCacheTriggers(context.Background(), reqStore.DB()); err != nil {
+		t.Fatalf("ensure genesis cache triggers: %v", err)
+	}
 
 	// Auth & payout address tables live in the same coordinator SQLite DB.
 	extra := []string{
@@ -1028,6 +1031,8 @@ INSERT INTO referral_redemptions (campaign, provider_id, issuer_id) VALUES
 		{30, "p_hop8_hit"},   // exactly 8 hops -> true
 		{40, "p_hop9_tail"},  // 9 hops -> fail-closed true
 		{50, "p_big_hub"},    // >256 nodes -> fail-closed true
+		{999, "p_hop9_tail"}, // 0 owned providers + unreachable/bounded check -> matches canonical
+		{999, "p_big_hub"},   // 0 owned providers + >256 hub check -> matches canonical
 		{10, "p_isolated"},   // isolated provider -> false
 	}
 
@@ -1040,5 +1045,129 @@ INSERT INTO referral_redemptions (campaign, provider_id, issuer_id) VALUES
 		if inMem != canon {
 			t.Fatalf("parity mismatch for (gid=%d, provider=%s): inMem=%v canonical=%v", tc.gid, tc.provider, inMem, canon)
 		}
+	}
+}
+
+func TestQueryGenesisPaidCreditsCache_LastPHSeqZeroPruningGapAndReadiness(t *testing.T) {
+	ctx := context.Background()
+	readDB, writeDB := setupRealGenesisBillingDB(t)
+	seasonStart := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+
+	if _, err := writeDB.Exec(`
+INSERT INTO provider_ownership (provider_id, github_user_id, claimed_at) VALUES ('prov_1', 101, '2026-12-01T00:00:00Z');
+INSERT INTO request_log (ts_utc, request_id, attempt_n, external_request_id, account_id, model, latency_ms, routing_ms, status, stream) VALUES
+  ('2026-12-08T10:00:00.000000000Z', 'req-gap', 0, 'ext-gap', 'acct_gap', 'qwen3-32b', 100, 5, 200, 0);
+INSERT INTO prepaid_holds (account_id, request_id, model, bound_credits, after_credit_id, status, open_attempts, charged_credits, created_at_utc, process_epoch) VALUES
+  ('acct_gap', 'ext-gap', 'qwen3-32b', 1000, 0, 'charged', 0, 500, '2026-12-08T10:00:00Z', 'ep1');
+INSERT INTO ledger_request_credits (request_id, attempt_n, provider_id, ts_utc, model, status, stream, prompt_tokens, charged_prompt_tokens, completion_tokens, usage_source, prompt_rate_per_mtok, completion_rate_per_mtok, global_multiplier_ppm, gross_credits, provider_share_bps, provider_credits, fault_flag, quarantined, settlement_policy_mode, created_at_utc) VALUES
+  ('req-gap', 0, 'prov_1', '2026-12-08T10:00:00.000000000Z', 'qwen3-32b', 200, 0, 100, 100, 50, 'provider_reported', 1000, 2000, 1000000, 500, 8000, 401, 'none', 0, 'legacy', '2026-12-08T10:00:01Z');
+DELETE FROM genesis_paid_credits_ph_changes;
+DELETE FROM sqlite_sequence WHERE name = 'genesis_paid_credits_ph_changes';
+`); err != nil {
+		t.Fatalf("seed rows: %v", err)
+	}
+
+	cache := NewGenesisPaidCreditsCache()
+	cache.chunkPause = 0
+
+	// Tick 1: ph_changes is empty so cache.lastPHSeq == 0 and c.buckets is populated.
+	rows, err := cache.Query(ctx, readDB, seasonStart)
+	if err != nil {
+		t.Fatalf("tick 1 Query: %v", err)
+	}
+	if len(rows) != 1 || rows[0].ProviderCredits != 401 {
+		t.Fatalf("unexpected tick 1 rows: %+v", rows)
+	}
+	if cache.lastPHSeq != 0 || len(cache.buckets) == 0 {
+		t.Fatalf("expected lastPHSeq=0 and populated buckets, got lastPHSeq=%d buckets=%d", cache.lastPHSeq, len(cache.buckets))
+	}
+
+	// Between ticks: first change closes hold-gap to 0 credits (seq=1),
+	// then >10,000 unrelated prepaid_holds inserts prune seq=1 so MIN(seq) >= 2.
+	tx, err := writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("begin tx: %v", err)
+	}
+	if _, err := tx.Exec(`
+UPDATE prepaid_holds SET status = 'closed', charged_credits = 0
+ WHERE account_id = 'acct_gap' AND request_id = 'ext-gap';
+`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("close hold-gap: %v", err)
+	}
+	stmt, err := tx.Prepare(`
+INSERT INTO prepaid_holds (account_id, request_id, model, bound_credits, after_credit_id, status, open_attempts, charged_credits, created_at_utc, process_epoch)
+VALUES ('acct_noise', ?, 'qwen3-32b', 10, 0, 'closed', 0, 0, '2026-12-08T10:00:00Z', 'ep1')`)
+	if err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("prepare noise insert: %v", err)
+	}
+	for i := 0; i < 10005; i++ {
+		rid := fmt.Sprintf("ext-noise-%d", i)
+		if _, err := stmt.Exec(rid); err != nil {
+			_ = stmt.Close()
+			_ = tx.Rollback()
+			t.Fatalf("insert noise hold %d: %v", i, err)
+		}
+	}
+	_ = stmt.Close()
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("commit tx: %v", err)
+	}
+
+	var minSeq int64
+	if err := readDB.QueryRow(`SELECT COALESCE(MIN(seq), 0) FROM genesis_paid_credits_ph_changes`).Scan(&minSeq); err != nil {
+		t.Fatalf("read min seq: %v", err)
+	}
+	if minSeq <= 1 {
+		t.Fatalf("expected seq=1 to be pruned, got minSeq=%d", minSeq)
+	}
+
+	// Tick 2: lastPHSeq==0 with minSeq >= 2 must still detect the pruning gap and reset buckets.
+	got, err := cache.Query(ctx, readDB, seasonStart)
+	if err != nil {
+		t.Fatalf("tick 2 Query: %v", err)
+	}
+	want, err := QueryGenesisPaidCredits(ctx, readDB, seasonStart)
+	if err != nil {
+		t.Fatalf("stateless Query: %v", err)
+	}
+	if len(got) != 0 || !reflect.DeepEqual(got, want) {
+		t.Fatalf("expected closed 0-credit hold to exclude req-gap after seq=1 pruning; got=%+v want=%+v", got, want)
+	}
+
+	// Dropping request_log external_request_id indexes forces isGenesisRollupCacheReady to false.
+	if _, err := writeDB.Exec(`DROP INDEX IF EXISTS idx_request_log_account_external_request_id`); err != nil {
+		t.Fatalf("drop composite index: %v", err)
+	}
+	if _, err := writeDB.Exec(`DROP INDEX IF EXISTS idx_request_log_external_request_id`); err != nil {
+		t.Fatalf("drop single index: %v", err)
+	}
+	flags, err := inspectGenesisBillingTables(ctx, readDB)
+	if err != nil {
+		t.Fatalf("inspect tables: %v", err)
+	}
+	ready, _, err := isGenesisRollupCacheReady(ctx, readDB, flags)
+	if err != nil {
+		t.Fatalf("isGenesisRollupCacheReady: %v", err)
+	}
+	if ready {
+		t.Fatal("expected rollup cache not ready when request_log external_request_id indexes are absent")
+	}
+
+	// EnsureGenesisCreditCacheTriggers handles nil DB and partial schemas without failing.
+	if err := EnsureGenesisCreditCacheTriggers(ctx, nil); err != nil {
+		t.Fatalf("EnsureGenesisCreditCacheTriggers(nil): %v", err)
+	}
+	partialDB, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "partial.db"))
+	if err != nil {
+		t.Fatalf("open partial db: %v", err)
+	}
+	defer partialDB.Close()
+	if _, err := partialDB.Exec(`CREATE TABLE request_log (request_id TEXT PRIMARY KEY)`); err != nil {
+		t.Fatalf("create partial table: %v", err)
+	}
+	if err := EnsureGenesisCreditCacheTriggers(ctx, partialDB); err != nil {
+		t.Fatalf("EnsureGenesisCreditCacheTriggers(partialDB): %v", err)
 	}
 }

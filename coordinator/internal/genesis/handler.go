@@ -5,11 +5,13 @@ import (
 	"errors"
 	"sync"
 	"time"
+
+	"github.com/augstar/macprovider-coordinator/internal/billing"
 )
 
 const (
 	defaultRefreshInterval = 20 * time.Second
-	defaultRefreshTimeout  = 15 * time.Second
+	defaultRefreshTimeout  = 60 * time.Second
 )
 
 // ErrNotReady is returned before the first background refresh completes.
@@ -20,7 +22,8 @@ var ErrNotReady = errors.New("genesis leaderboard snapshot not ready")
 // (zero DB reads or slot writes on the HTTP GET path, honoring SPEC-017 C3 / §7.2.5
 // and preventing caller request cancellations from truncating cached results).
 type Service struct {
-	cfg Config
+	cfg         Config
+	creditCache *billing.GenesisPaidCreditsCache
 
 	mu       sync.RWMutex
 	cached   *LeaderboardPayload
@@ -35,7 +38,10 @@ func NewService(cfg Config) *Service {
 	if cfg.Now == nil {
 		cfg.Now = func() time.Time { return time.Now().UTC() }
 	}
-	return &Service{cfg: cfg}
+	return &Service{
+		cfg:         cfg,
+		creditCache: billing.NewGenesisPaidCreditsCache(cfg.Now),
+	}
 }
 
 // Start launches the background refresher, running an immediate initial refresh
@@ -68,7 +74,7 @@ func (s *Service) Refresh(parent context.Context) error {
 	refreshCtx, cancel := context.WithTimeout(parent, defaultRefreshTimeout)
 	defer cancel()
 
-	fresh, ranked, now, err := computeWithSnapshots(refreshCtx, s.cfg)
+	fresh, ranked, now, err := computeWithSnapshots(refreshCtx, s.cfg, s.creditCache)
 	if err != nil {
 		return err
 	}

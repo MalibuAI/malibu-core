@@ -2,15 +2,28 @@ package billing
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
+	"fmt"
 	"math"
 	"strings"
+	"sync"
 	"time"
+)
+
+const (
+	defaultGenesisHotTailWindow        = 25 * time.Minute
+	defaultGenesisFullReconcileInterval = 15 * time.Minute
+	defaultGenesisReconcileChunkSize    = int64(5000)
+	defaultGenesisChunkPause            = 10 * time.Millisecond
+	genesisStartIDBackoff               = int64(1000)
 )
 
 // GenesisPaidCreditRow is one verified, non-self-dealing, buyer-paid credit row
 // owned by billing (ADR-002) and consumed by Season 1 Genesis Points scoring.
 type GenesisPaidCreditRow struct {
+	ID               int64
 	ProviderID       string
 	TSUTC            string
 	PromptTokens     int64
@@ -19,18 +32,252 @@ type GenesisPaidCreditRow struct {
 }
 
 type genesisBillingTables struct {
-	spec022PayableCredits  bool
-	requestLog             bool
-	prepaidHolds           bool
-	prepaidPayments        bool
-	allowanceRequestSplits bool
-	allowanceGrants        bool
-	routedBillingCharges   bool
-	providerOwnership      bool
-	providerPayoutAddrs    bool
-	referralIssuers        bool
-	referralRedemptions    bool
-	accountGithubLinks     bool
+	spec022PayableCredits         bool
+	ledgerRequestCredits          bool
+	requestLog                    bool
+	prepaidHolds                 bool
+	prepaidPayments              bool
+	allowanceRequestSplits       bool
+	allowanceGrants              bool
+	routedBillingCharges         bool
+	providerOwnership            bool
+	providerPayoutAddrs          bool
+	referralIssuers              bool
+	referralRedemptions          bool
+	accountGithubLinks           bool
+	ledgerQuarantineResolutions  bool
+	computeIntegrityEarningsHolds bool
+}
+
+type genesisRawCreditCandidate struct {
+	row    GenesisPaidCreditRow
+	acctID string
+}
+
+type genesisSelfDealContext struct {
+	providerOwners    map[string]int64
+	walletToProviders map[string]map[string]struct{}
+	buyerOwners       map[string]map[int64]struct{}
+	buyerWallets      map[string]map[string]struct{}
+}
+
+// GenesisPaidCreditsCache incrementally refreshes Genesis paid credits by
+// caching only immutable raw historical credits strictly older than the
+// hot-tail window, scanning only lrc.id > freezeBoundaryID on fast ticks, and
+// evaluating live self-dealing rules on every tick.
+type GenesisPaidCreditsCache struct {
+	mu                sync.Mutex
+	initialized       bool
+	sinceUTC          time.Time
+	freezeBoundaryID  int64
+	frozenRaw         []genesisRawCreditCandidate
+	lastReconcileAt   time.Time
+	lastOperatorFP    string
+	hotTailWindow     time.Duration
+	reconcileInterval time.Duration
+	chunkSize         int64
+	chunkPause        time.Duration
+	nowFn             func() time.Time
+}
+
+// NewGenesisPaidCreditsCache constructs a bounded incremental cache for
+// QueryGenesisPaidCredits lookups.
+func NewGenesisPaidCreditsCache(nowFn func() time.Time) *GenesisPaidCreditsCache {
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	return &GenesisPaidCreditsCache{
+		hotTailWindow:     defaultGenesisHotTailWindow,
+		reconcileInterval: defaultGenesisFullReconcileInterval,
+		chunkSize:         defaultGenesisReconcileChunkSize,
+		chunkPause:        defaultGenesisChunkPause,
+		nowFn:             nowFn,
+	}
+}
+
+func (c *GenesisPaidCreditsCache) resetLocked() {
+	c.initialized = false
+	c.sinceUTC = time.Time{}
+	c.freezeBoundaryID = 0
+	c.frozenRaw = nil
+	c.lastReconcileAt = time.Time{}
+	c.lastOperatorFP = ""
+}
+
+// Query returns verified buyer-paid credit rows using a frozen historical
+// prefix combined with a live hot-tail query and live self-dealing filtering.
+func (c *GenesisPaidCreditsCache) Query(ctx context.Context, readDB *sql.DB, sinceUTC time.Time) ([]GenesisPaidCreditRow, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if readDB == nil {
+		c.resetLocked()
+		return nil, nil
+	}
+	flags, err := inspectGenesisBillingTables(ctx, readDB)
+	if err != nil {
+		return nil, err
+	}
+	if !flags.spec022PayableCredits || !flags.requestLog ||
+		!flags.providerOwnership || !flags.providerPayoutAddrs ||
+		!flags.referralIssuers || !flags.referralRedemptions {
+		c.resetLocked()
+		return nil, nil
+	}
+
+	opFP, err := queryGenesisOperatorFingerprint(ctx, readDB, flags)
+	if err != nil {
+		return nil, err
+	}
+
+	nowFn := c.nowFn
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	now := nowFn().UTC()
+	hotTail := c.hotTailWindow
+	if hotTail <= 0 {
+		hotTail = defaultGenesisHotTailWindow
+	}
+	reconcileEvery := c.reconcileInterval
+	if reconcileEvery <= 0 {
+		reconcileEvery = defaultGenesisFullReconcileInterval
+	}
+	chunkSize := c.chunkSize
+	if chunkSize <= 0 {
+		chunkSize = defaultGenesisReconcileChunkSize
+	}
+
+	needFull := !c.initialized ||
+		!c.sinceUTC.Equal(sinceUTC) ||
+		c.lastOperatorFP != opFP ||
+		now.Sub(c.lastReconcileAt) >= reconcileEvery ||
+		now.Before(c.lastReconcileAt)
+
+	if !needFull {
+		tailRaw, err := queryGenesisRawCreditsRange(ctx, readDB, flags, sinceUTC, c.freezeBoundaryID, 0)
+		if err != nil {
+			return nil, err
+		}
+		sdCtx, err := loadGenesisSelfDealContext(ctx, readDB, flags)
+		if err != nil {
+			return nil, err
+		}
+		combined := make([]genesisRawCreditCandidate, 0, len(c.frozenRaw)+len(tailRaw))
+		combined = append(combined, c.frozenRaw...)
+		combined = append(combined, tailRaw...)
+		return filterGenesisSelfDealing(ctx, readDB, combined, sdCtx, now)
+	}
+
+	creditSourceTable := "spec022_payable_request_credits"
+	if flags.ledgerRequestCredits {
+		creditSourceTable = "ledger_request_credits"
+	}
+
+	var maxID int64
+	if err := readDB.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM `+creditSourceTable).Scan(&maxID); err != nil {
+		return nil, err
+	}
+
+	startAfterID := int64(0)
+	if !sinceUTC.IsZero() {
+		firstSeasonID, ok, err := findFirstCreditIDAtOrAfter(ctx, readDB, creditSourceTable, sinceUTC.UTC().Format(time.RFC3339))
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			c.initialized = true
+			c.sinceUTC = sinceUTC
+			c.freezeBoundaryID = maxID
+			c.frozenRaw = nil
+			c.lastReconcileAt = now
+			c.lastOperatorFP = opFP
+			return nil, nil
+		}
+		if firstSeasonID-1 > genesisStartIDBackoff {
+			startAfterID = firstSeasonID - 1 - genesisStartIDBackoff
+		}
+	}
+
+	var allRaw []genesisRawCreditCandidate
+	for lo := startAfterID; lo < maxID; {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		hi := lo + chunkSize
+		if hi > maxID {
+			hi = maxID
+		}
+		chunk, err := queryGenesisRawCreditsRange(ctx, readDB, flags, sinceUTC, lo, hi)
+		if err != nil {
+			return nil, err
+		}
+		allRaw = append(allRaw, chunk...)
+		lo = hi
+		if lo < maxID && c.chunkPause > 0 {
+			timer := time.NewTimer(c.chunkPause)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, ctx.Err()
+			case <-timer.C:
+			}
+		}
+	}
+
+	liveTail, err := queryGenesisRawCreditsRange(ctx, readDB, flags, sinceUTC, maxID, 0)
+	if err != nil {
+		return nil, err
+	}
+	allRaw = append(allRaw, liveTail...)
+
+	freezeCutoff := now.Add(-hotTail)
+	freezeBoundaryID := maxID
+	firstTailID, found, err := findFirstCreditIDAtOrAfter(ctx, readDB, creditSourceTable, freezeCutoff.UTC().Add(-time.Second).Format("2006-01-02T15:04:05"))
+	if err != nil {
+		return nil, err
+	}
+	if found && firstTailID-1 < freezeBoundaryID {
+		freezeBoundaryID = firstTailID - 1
+	}
+	for _, cand := range allRaw {
+		ts, ok := parseGenesisCreditTS(cand.row.TSUTC)
+		if !ok || !ts.Before(freezeCutoff) {
+			if cand.row.ID-1 < freezeBoundaryID {
+				freezeBoundaryID = cand.row.ID - 1
+			}
+		}
+	}
+	if freezeBoundaryID < 0 {
+		freezeBoundaryID = 0
+	}
+
+	frozenRaw := make([]genesisRawCreditCandidate, 0, len(allRaw))
+	for _, cand := range allRaw {
+		if cand.row.ID <= freezeBoundaryID {
+			frozenRaw = append(frozenRaw, cand)
+		}
+	}
+
+	sdCtx, err := loadGenesisSelfDealContext(ctx, readDB, flags)
+	if err != nil {
+		return nil, err
+	}
+	out, err := filterGenesisSelfDealing(ctx, readDB, allRaw, sdCtx, now)
+	if err != nil {
+		return nil, err
+	}
+
+	c.initialized = true
+	c.sinceUTC = sinceUTC
+	c.freezeBoundaryID = freezeBoundaryID
+	c.frozenRaw = frozenRaw
+	c.lastReconcileAt = now
+	c.lastOperatorFP = opFP
+	return out, nil
 }
 
 // QueryGenesisPaidCredits returns verified buyer-paid credit rows from
@@ -61,6 +308,58 @@ func QueryGenesisPaidCredits(ctx context.Context, readDB *sql.DB, sinceUTC time.
 		return nil, nil
 	}
 
+	scanned, err := queryGenesisRawCreditsRange(ctx, readDB, flags, sinceUTC, 0, 0)
+	if err != nil {
+		return nil, err
+	}
+	sdCtx, err := loadGenesisSelfDealContext(ctx, readDB, flags)
+	if err != nil {
+		return nil, err
+	}
+	return filterGenesisSelfDealing(ctx, readDB, scanned, sdCtx, time.Now())
+}
+
+func loadGenesisSelfDealContext(ctx context.Context, readDB *sql.DB, flags genesisBillingTables) (genesisSelfDealContext, error) {
+	sdCtx := genesisSelfDealContext{
+		providerOwners:    make(map[string]int64),
+		walletToProviders: make(map[string]map[string]struct{}),
+		buyerOwners:       make(map[string]map[int64]struct{}),
+		buyerWallets:      make(map[string]map[string]struct{}),
+	}
+	if err := loadProviderOwners(ctx, readDB, sdCtx.providerOwners); err != nil {
+		return genesisSelfDealContext{}, err
+	}
+	providerWallets := make(map[string]map[string]struct{})
+	if err := loadProviderPayoutWallets(ctx, readDB, providerWallets); err != nil {
+		return genesisSelfDealContext{}, err
+	}
+	for pid, wallets := range providerWallets {
+		for w := range wallets {
+			if sdCtx.walletToProviders[w] == nil {
+				sdCtx.walletToProviders[w] = make(map[string]struct{})
+			}
+			sdCtx.walletToProviders[w][pid] = struct{}{}
+		}
+	}
+	if flags.allowanceGrants {
+		if err := loadAccountGithubOwners(ctx, readDB, `SELECT DISTINCT account_id, github_user_id FROM allowance_grants WHERE github_user_id > 0 AND COALESCE(account_id, '') != ''`, sdCtx.buyerOwners); err != nil {
+			return genesisSelfDealContext{}, err
+		}
+	}
+	if flags.accountGithubLinks {
+		if err := loadAccountGithubOwners(ctx, readDB, `SELECT DISTINCT account_id, github_user_id FROM account_github_links WHERE github_user_id > 0 AND COALESCE(account_id, '') != ''`, sdCtx.buyerOwners); err != nil {
+			return genesisSelfDealContext{}, err
+		}
+	}
+	if flags.prepaidPayments {
+		if err := loadAccountPayerWallets(ctx, readDB, sdCtx.buyerWallets); err != nil {
+			return genesisSelfDealContext{}, err
+		}
+	}
+	return sdCtx, nil
+}
+
+func queryGenesisRawCreditsRange(ctx context.Context, readDB *sql.DB, flags genesisBillingTables, sinceUTC time.Time, afterID, maxID int64) ([]genesisRawCreditCandidate, error) {
 	var paidClauses []string
 	if flags.prepaidHolds {
 		paidClauses = append(paidClauses, `EXISTS (
@@ -119,48 +418,19 @@ func QueryGenesisPaidCredits(ctx context.Context, readDB *sql.DB, sinceUTC time.
    )`
 	}
 
-	providerOwners := make(map[string]int64)
-	if err := loadProviderOwners(ctx, readDB, providerOwners); err != nil {
-		return nil, err
-	}
-	providerWallets := make(map[string]map[string]struct{})
-	if err := loadProviderPayoutWallets(ctx, readDB, providerWallets); err != nil {
-		return nil, err
-	}
-	walletToProviders := make(map[string]map[string]struct{})
-	for pid, wallets := range providerWallets {
-		for w := range wallets {
-			if walletToProviders[w] == nil {
-				walletToProviders[w] = make(map[string]struct{})
-			}
-			walletToProviders[w][pid] = struct{}{}
-		}
-	}
-
-	buyerOwners := make(map[string]map[int64]struct{})
-	if flags.allowanceGrants {
-		if err := loadAccountGithubOwners(ctx, readDB, `SELECT DISTINCT account_id, github_user_id FROM allowance_grants WHERE github_user_id > 0 AND COALESCE(account_id, '') != ''`, buyerOwners); err != nil {
-			return nil, err
-		}
-	}
-	if flags.accountGithubLinks {
-		if err := loadAccountGithubOwners(ctx, readDB, `SELECT DISTINCT account_id, github_user_id FROM account_github_links WHERE github_user_id > 0 AND COALESCE(account_id, '') != ''`, buyerOwners); err != nil {
-			return nil, err
-		}
-	}
-
-	buyerWallets := make(map[string]map[string]struct{})
-	if flags.prepaidPayments {
-		if err := loadAccountPayerWallets(ctx, readDB, buyerWallets); err != nil {
-			return nil, err
-		}
-	}
-
 	var args []any
-	sinceFilter := ""
+	var extraFilters strings.Builder
 	if !sinceUTC.IsZero() {
-		sinceFilter = "\n   AND lrc.ts_utc >= ?"
+		extraFilters.WriteString("\n   AND lrc.ts_utc >= ?")
 		args = append(args, sinceUTC.UTC().Format(time.RFC3339))
+	}
+	if afterID > 0 {
+		extraFilters.WriteString("\n   AND lrc.id > ?")
+		args = append(args, afterID)
+	}
+	if maxID > 0 {
+		extraFilters.WriteString("\n   AND lrc.id <= ?")
+		args = append(args, maxID)
 	}
 
 	// Match each spec022_payable_request_credits row to AT MOST ONE request_log
@@ -170,7 +440,8 @@ func QueryGenesisPaidCredits(ctx context.Context, readDB *sql.DB, sinceUTC time.
 	// when present, and MIN(completion_tokens, estimated_completion_tokens) when
 	// both are present) so inflated self-reported token counts cannot farm points.
 	query := `
-SELECT lrc.provider_id,
+SELECT lrc.id,
+       lrc.provider_id,
        rl.account_id,
        lrc.ts_utc,
        CASE
@@ -196,7 +467,7 @@ SELECT lrc.provider_id,
  WHERE COALESCE(lrc.fault_flag, 'none') = 'none'
    AND COALESCE(lrc.rewards_excluded, 0) = 0
    AND COALESCE(lrc.positive_verification_excluded, 0) = 0
-   AND lrc.provider_credits > 0` + sinceFilter + `
+   AND lrc.provider_credits > 0` + extraFilters.String() + `
    AND COALESCE(rl.owner_self_test, 0) = 0
    AND COALESCE(rl.rewards_excluded, 0) = 0
    AND COALESCE(rl.account_id, '') != ''
@@ -208,16 +479,21 @@ SELECT lrc.provider_id,
 		return nil, err
 	}
 
-	type rawCandidate struct {
-		row    GenesisPaidCreditRow
-		acctID string
+	poolStrings := make(map[string]string)
+	intern := func(s string) string {
+		if existing, ok := poolStrings[s]; ok {
+			return existing
+		}
+		poolStrings[s] = s
+		return s
 	}
-	var scanned []rawCandidate
+
+	var scanned []genesisRawCreditCandidate
 	for rows.Next() {
 		var r GenesisPaidCreditRow
 		var acctID string
 		var promptTok, completionTok, provCredits sql.NullInt64
-		if err := rows.Scan(&r.ProviderID, &acctID, &r.TSUTC, &promptTok, &completionTok, &provCredits); err != nil {
+		if err := rows.Scan(&r.ID, &r.ProviderID, &acctID, &r.TSUTC, &promptTok, &completionTok, &provCredits); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -226,6 +502,8 @@ SELECT lrc.provider_id,
 		if r.ProviderID == "" || acctID == "" || !provCredits.Valid || provCredits.Int64 <= 0 {
 			continue
 		}
+		r.ProviderID = intern(r.ProviderID)
+		acctID = intern(acctID)
 		if promptTok.Valid && promptTok.Int64 > 0 {
 			r.PromptTokens = promptTok.Int64
 		}
@@ -233,7 +511,7 @@ SELECT lrc.provider_id,
 			r.CompletionTokens = completionTok.Int64
 		}
 		r.ProviderCredits = provCredits.Int64
-		scanned = append(scanned, rawCandidate{row: r, acctID: acctID})
+		scanned = append(scanned, genesisRawCreditCandidate{row: r, acctID: acctID})
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
@@ -242,20 +520,38 @@ SELECT lrc.provider_id,
 	// Release the SQLite connection BEFORE issuing nested self-dealing queries
 	// so single-connection read pools never deadlock.
 	rows.Close()
+	return scanned, nil
+}
 
+func filterGenesisSelfDealing(
+	ctx context.Context,
+	readDB *sql.DB,
+	scanned []genesisRawCreditCandidate,
+	sdCtx genesisSelfDealContext,
+	now time.Time,
+) ([]GenesisPaidCreditRow, error) {
 	// Reuse billing.Store's canonical fail-closed self-dealing engine
 	// (ownership + shared payout wallet + 8-hop referral cluster BFS) on readDB.
 	roStore := &Store{db: readDB}
-	now := time.Now()
+	pairMemo := make(map[[2]string]bool)
 
 	out := make([]GenesisPaidCreditRow, 0, len(scanned))
 	for _, cand := range scanned {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		selfDealt, err := isGenesisBuyerSelfDealing(ctx, roStore, cand.row.ProviderID, cand.acctID, buyerOwners, providerOwners, walletToProviders, buyerWallets, now)
-		if err != nil {
-			return nil, err
+		pair := [2]string{cand.row.ProviderID, cand.acctID}
+		selfDealt, ok := pairMemo[pair]
+		if !ok {
+			var err error
+			selfDealt, err = isGenesisBuyerSelfDealing(
+				ctx, roStore, cand.row.ProviderID, cand.acctID,
+				sdCtx.buyerOwners, sdCtx.providerOwners, sdCtx.walletToProviders, sdCtx.buyerWallets, now,
+			)
+			if err != nil {
+				return nil, err
+			}
+			pairMemo[pair] = selfDealt
 		}
 		if selfDealt {
 			continue
@@ -263,6 +559,69 @@ SELECT lrc.provider_id,
 		out = append(out, cand.row)
 	}
 	return out, nil
+}
+
+func queryGenesisOperatorFingerprint(ctx context.Context, readDB *sql.DB, flags genesisBillingTables) (string, error) {
+	var lqrCount, lqrMax, lqrMatured int64
+	if flags.ledgerQuarantineResolutions {
+		if err := readDB.QueryRowContext(ctx, `
+SELECT COUNT(*),
+       COALESCE(MAX(id), 0),
+       COALESCE(SUM(CASE
+           WHEN resolution_kind = 'force_credit'
+            AND force_credit_matures_at_utc IS NOT NULL
+            AND force_credit_matures_at_utc <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+           THEN 1 ELSE 0 END), 0)
+  FROM ledger_quarantine_resolutions`).Scan(&lqrCount, &lqrMax, &lqrMatured); err != nil {
+			return "", err
+		}
+	}
+	var ciehCount, ciehMax, ciehHeld int64
+	if flags.computeIntegrityEarningsHolds {
+		if err := readDB.QueryRowContext(ctx, `
+SELECT COUNT(*),
+       COALESCE(MAX(id), 0),
+       COALESCE(SUM(CASE WHEN status = 'held' THEN 1 ELSE 0 END), 0)
+  FROM compute_integrity_earnings_holds`).Scan(&ciehCount, &ciehMax, &ciehHeld); err != nil {
+			return "", err
+		}
+	}
+	sum := sha256.Sum256([]byte(fmt.Sprintf("lqr:%d:%d:%d|cieh:%d:%d:%d",
+		lqrCount, lqrMax, lqrMatured, ciehCount, ciehMax, ciehHeld)))
+	return hex.EncodeToString(sum[:]), nil
+}
+
+func findFirstCreditIDAtOrAfter(ctx context.Context, readDB *sql.DB, creditSourceTable, tsCutoff string) (int64, bool, error) {
+	var id int64
+	err := readDB.QueryRowContext(ctx,
+		`SELECT id FROM `+creditSourceTable+` WHERE ts_utc >= ? ORDER BY ts_utc ASC, id ASC LIMIT 1`,
+		tsCutoff,
+	).Scan(&id)
+	if err == sql.ErrNoRows {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	return id, true, nil
+}
+
+func parseGenesisCreditTS(raw string) (time.Time, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return time.Time{}, false
+	}
+	for _, layout := range []string{
+		time.RFC3339Nano,
+		time.RFC3339,
+		"2006-01-02 15:04:05.999999999",
+		"2006-01-02 15:04:05",
+	} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t.UTC(), true
+		}
+	}
+	return time.Time{}, false
 }
 
 // isGenesisBuyerSelfDealing delegates GitHub-owner, payout-wallet, and
@@ -425,18 +784,21 @@ func inspectGenesisBillingTables(ctx context.Context, db *sql.DB) (genesisBillin
 		return genesisBillingTables{}, err
 	}
 	return genesisBillingTables{
-		spec022PayableCredits:  present["spec022_payable_request_credits"],
-		requestLog:             present["request_log"],
-		prepaidHolds:           present["prepaid_holds"],
-		prepaidPayments:        present["prepaid_payments"],
-		allowanceRequestSplits: present["allowance_request_splits"],
-		allowanceGrants:        present["allowance_grants"],
-		routedBillingCharges:   present["routed_billing_charges"],
-		providerOwnership:      present["provider_ownership"],
-		providerPayoutAddrs:    present["provider_payout_addresses"],
-		referralIssuers:        present["referral_issuers"],
-		referralRedemptions:    present["referral_redemptions"],
-		accountGithubLinks:     present["account_github_links"],
+		spec022PayableCredits:         present["spec022_payable_request_credits"],
+		ledgerRequestCredits:          present["ledger_request_credits"],
+		requestLog:                    present["request_log"],
+		prepaidHolds:                  present["prepaid_holds"],
+		prepaidPayments:               present["prepaid_payments"],
+		allowanceRequestSplits:        present["allowance_request_splits"],
+		allowanceGrants:               present["allowance_grants"],
+		routedBillingCharges:          present["routed_billing_charges"],
+		providerOwnership:             present["provider_ownership"],
+		providerPayoutAddrs:           present["provider_payout_addresses"],
+		referralIssuers:               present["referral_issuers"],
+		referralRedemptions:           present["referral_redemptions"],
+		accountGithubLinks:            present["account_github_links"],
+		ledgerQuarantineResolutions:   present["ledger_quarantine_resolutions"],
+		computeIntegrityEarningsHolds: present["compute_integrity_earnings_holds"],
 	}, nil
 }
 

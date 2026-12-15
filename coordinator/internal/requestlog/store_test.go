@@ -261,6 +261,7 @@ func TestRequestLogPruneBeforeDeletesOldRowsOnly(t *testing.T) {
 	cutoff := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
 	rows := []Row{
 		{TSUtc: cutoff.Add(-time.Second), RequestID: "req-old", Model: "model-a", Status: 200, BuyerIP: "203.0.113.10"},
+		{TSUtc: cutoff.Add(-time.Second), RequestID: "req-old-acct", AccountID: "acct-keep", Model: "model-a", Status: 200, BuyerIP: "203.0.113.13"},
 		{TSUtc: cutoff, RequestID: "req-cutoff", Model: "model-a", Status: 200, BuyerIP: "203.0.113.11"},
 		{TSUtc: cutoff.Add(time.Second), RequestID: "req-new", Model: "model-a", Status: 200, BuyerIP: "203.0.113.12"},
 	}
@@ -293,8 +294,8 @@ func TestRequestLogPruneBeforeDeletesOldRowsOnly(t *testing.T) {
 	if err := dbRows.Err(); err != nil {
 		t.Fatalf("remaining rows: %v", err)
 	}
-	if len(remaining) != 2 || remaining[0] != "req-cutoff" || remaining[1] != "req-new" {
-		t.Fatalf("remaining=%v want [req-cutoff req-new]", remaining)
+	if len(remaining) != 3 || remaining[0] != "req-cutoff" || remaining[1] != "req-new" || remaining[2] != "req-old-acct" {
+		t.Fatalf("remaining=%v want [req-cutoff req-new req-old-acct]", remaining)
 	}
 }
 
@@ -810,37 +811,78 @@ func TestPruneBeforeNoSQLiteBusyUnderConcurrentInsert(t *testing.T) {
 	}
 }
 
-// TestPruneBeforeUsesTsUtcIndex pins the DELETE's plan to the
-// idx_request_log_ts_utc index via EXPLAIN QUERY PLAN. A regression that
-// drops the index or rewrites the WHERE clause so the planner falls
-// back to a SCAN of request_log would break this assertion.
+// TestPruneBeforeUsesTsUtcIndex pins both PruneBefore DELETE statements
+// to their dedicated indexes via EXPLAIN QUERY PLAN using the exact
+// production SQL constants so query-plan regressions fail immediately.
 func TestPruneBeforeUsesTsUtcIndex(t *testing.T) {
 	store := openTestStore(t)
 	defer store.Close()
 	ctx := context.Background()
-	rows, err := store.db.QueryContext(ctx,
-		`EXPLAIN QUERY PLAN DELETE FROM request_log WHERE rowid IN (SELECT rowid FROM request_log WHERE julianday(ts_utc) < julianday(?) LIMIT ?)`,
-		time.Now().UTC().Format(time.RFC3339Nano), pruneBatchSize)
-	if err != nil {
-		t.Fatalf("explain: %v", err)
-	}
-	defer rows.Close()
-	var combined strings.Builder
-	for rows.Next() {
-		var id, parent, notUsed int
-		var detail string
-		if err := rows.Scan(&id, &parent, &notUsed, &detail); err != nil {
-			t.Fatalf("scan plan: %v", err)
+	cutoff := sqliteTimeText(time.Now().UTC())
+
+	explain := func(t *testing.T, query, wantIndex, forbid string) {
+		t.Helper()
+		rows, err := store.db.QueryContext(ctx, "EXPLAIN QUERY PLAN "+query, cutoff, pruneBatchSize)
+		if err != nil {
+			t.Fatalf("explain: %v", err)
 		}
-		combined.WriteString(detail)
-		combined.WriteString("\n")
+		defer rows.Close()
+		var combined strings.Builder
+		for rows.Next() {
+			var id, parent, notUsed int
+			var detail string
+			if err := rows.Scan(&id, &parent, &notUsed, &detail); err != nil {
+				t.Fatalf("scan plan: %v", err)
+			}
+			combined.WriteString(detail)
+			combined.WriteString("\n")
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("plan rows: %v", err)
+		}
+		plan := combined.String()
+		if !strings.Contains(plan, wantIndex) {
+			t.Fatalf("plan does not reference %s; full plan:\n%s", wantIndex, plan)
+		}
+		if strings.Contains(plan, forbid) {
+			t.Fatalf("plan fell back to %q; full plan:\n%s", forbid, plan)
+		}
 	}
-	if err := rows.Err(); err != nil {
-		t.Fatalf("plan rows: %v", err)
+
+	// Before MigrateIndexes runs, sargable ts_utc < ? already uses the
+	// existing idx_request_log_ts_utc without a full-table SCAN.
+	t.Run("request_log_pre_migrate_indexes", func(t *testing.T) {
+		explain(t, pruneRequestLogSQL, "idx_request_log_ts_utc", "SCAN request_log")
+	})
+
+	if err := store.MigrateIndexes(ctx); err != nil {
+		t.Fatalf("MigrateIndexes: %v", err)
 	}
-	plan := combined.String()
-	if !strings.Contains(plan, "idx_request_log_ts_utc") {
-		t.Fatalf("plan does not reference idx_request_log_ts_utc; full plan:\n%s", plan)
+
+	cases := []struct {
+		name      string
+		query     string
+		wantIndex string
+		forbid    string
+	}{
+		{
+			name:      "request_log",
+			query:     pruneRequestLogSQL,
+			wantIndex: "idx_request_log_anon_ts_utc",
+			forbid:    "SCAN request_log",
+		},
+		{
+			name:      "request_idempotency_keys",
+			query:     pruneIdempotencyKeysSQL,
+			wantIndex: "idx_request_idempotency_keys_created_at_utc",
+			forbid:    "SCAN request_idempotency_keys",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			explain(t, tc.query, tc.wantIndex, tc.forbid)
+		})
 	}
 }
 

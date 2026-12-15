@@ -449,7 +449,7 @@ func (s *Store) ReserveIdempotencyKey(ctx context.Context, accountID, key, bodyS
 		if _, err := conn.ExecContext(ctx, `
 INSERT INTO request_idempotency_keys (account_id, idempotency_key, body_sha256, request_id, created_at_utc)
 VALUES (?, ?, ?, ?, ?)`,
-			accountID, key, storedBodyHash, requestID, now.UTC().Format(time.RFC3339Nano),
+			accountID, key, storedBodyHash, requestID, sqliteTimeText(now),
 		); err != nil {
 			return err
 		}
@@ -469,25 +469,28 @@ func (s *Store) ReserveIdempotencyKeyForAccount(ctx context.Context, account Aut
 
 // pruneBatchSize bounds a single retention DELETE to keep the write lock
 // short while billing's 6s hot path is sharing the same SQLite handle.
-// The pruner loops until a partial batch comes back. PERF-3 (M3-1): the
-// comparison stays on julianday() for backwards compatibility with legacy
-// variable-width ts_utc rows; new request_log writes use fixed-width UTC
-// nanosecond text for billing range scans.
-const pruneBatchSize = 500
+// The pruner loops until a partial batch comes back. Both statements use
+// sargable range predicates on fixed-width UTC timestamps (sqliteTimeText)
+// backed by dedicated prune indexes so SQLite avoids full-table scans.
+const (
+	pruneBatchSize          = 500
+	pruneIdempotencyKeysSQL = `DELETE FROM request_idempotency_keys WHERE rowid IN (SELECT rowid FROM request_idempotency_keys WHERE created_at_utc < ? LIMIT ?)`
+	pruneRequestLogSQL      = `DELETE FROM request_log WHERE rowid IN (SELECT rowid FROM request_log WHERE account_id IS NULL AND ts_utc < ? LIMIT ?)`
+)
 
 func (s *Store) PruneBefore(ctx context.Context, cutoff time.Time) (int64, error) {
 	if s == nil || s.db == nil {
 		return 0, fmt.Errorf("store is closed")
 	}
-	cutoffText := cutoff.UTC().Format(time.RFC3339Nano)
-	if err := pruneBatched(ctx, s.db, `DELETE FROM request_idempotency_keys WHERE rowid IN (SELECT rowid FROM request_idempotency_keys WHERE julianday(created_at_utc) < julianday(?) LIMIT ?)`, cutoffText); err != nil {
+	cutoffText := sqliteTimeText(cutoff)
+	if err := pruneBatched(ctx, s.db, pruneIdempotencyKeysSQL, cutoffText); err != nil {
 		return 0, err
 	}
 	// SPEC-005 §2.1b: rows with an account leave through the billing
 	// wholesale fold (billing.Store.FoldWholesaleRequestLog), a request at a
 	// time, so a D1a statement keeps their usage and no attempt ordinal
 	// shifts under a row still to be priced.
-	return pruneBatchedCounting(ctx, s.db, `DELETE FROM request_log WHERE rowid IN (SELECT rowid FROM request_log WHERE account_id IS NULL AND julianday(ts_utc) < julianday(?) LIMIT ?)`, cutoffText)
+	return pruneBatchedCounting(ctx, s.db, pruneRequestLogSQL, cutoffText)
 }
 
 // pruneBatchYieldMs is the sleep between full batches so concurrent
@@ -1198,6 +1201,27 @@ func (s *Store) MigrateIndexes(ctx context.Context) error {
 	// cannot drift on index names.
 	for _, def := range migrationKeyDefs {
 		if err := s.createIndexIfAbsent(ctx, def.IndexName, def.DDL); err != nil {
+			return err
+		}
+	}
+	// Build prune indexes (issue #185) via MigrateIndexes rather than
+	// daemon startup OpenStore/migrate so existing large deployments never
+	// hold a synchronous full-table writer lock past startup readiness.
+	pruneIndexes := []struct {
+		name string
+		ddl  string
+	}{
+		{
+			name: "idx_request_log_anon_ts_utc",
+			ddl:  `CREATE INDEX idx_request_log_anon_ts_utc ON request_log(ts_utc) WHERE account_id IS NULL`,
+		},
+		{
+			name: "idx_request_idempotency_keys_created_at_utc",
+			ddl:  `CREATE INDEX idx_request_idempotency_keys_created_at_utc ON request_idempotency_keys(created_at_utc)`,
+		},
+	}
+	for _, idx := range pruneIndexes {
+		if err := s.createIndexIfAbsent(ctx, idx.name, idx.ddl); err != nil {
 			return err
 		}
 	}

@@ -42,6 +42,11 @@ type SellerMarket struct {
 	Prober *sellermarket.Prober
 	Ledger *sellermarket.LedgerClient
 	Client *http.Client // isolated seller egress for routed requests
+	// PartnersOnly and Partners are the SPEC-056-R006 self-serve switch
+	// (PartnersOnly = !seller_marketplace.self_serve): while it is set, only
+	// accounts in Partners may list offers and have them routed.
+	PartnersOnly bool
+	Partners     map[string]struct{}
 
 	probeMu   sync.Mutex
 	probeHits map[string][]time.Time
@@ -69,6 +74,17 @@ func (s *Server) SetSellerMarket(sm *SellerMarket) {
 	}
 	s.sellerMarket.Store(sm)
 	s.routerBackend.SetSellerMarketplace(sm.Book, sm.Client)
+}
+
+// MayList reports whether a seller account may discover, list, re-check or
+// resume offers and have them routed: always when self-serve is open,
+// otherwise only partner accounts.
+func (sm *SellerMarket) MayList(sellerAccountID string) bool {
+	if !sm.PartnersOnly {
+		return true
+	}
+	_, ok := sm.Partners[sellerAccountID]
+	return ok
 }
 
 // allowProbe is a per-seller and per-IP sliding-minute budget for live
@@ -178,7 +194,7 @@ func (s *Server) sellerRoute(methods []string) http.Handler {
 			writeJSON(w, http.StatusOK, map[string]any{
 				"providers": publicSellerProviders(s.sellerProviders()), "buyback_factor": bpsFactor(sellermarket.DefaultBuybackBps),
 				"min_multiplier": bpsFactor(sellermarket.MinCostMultiplierBps), "max_multiplier": bpsFactor(sellermarket.MaxCostMultiplierBps),
-				"payout_chain_id": 8453, "payout_token": "USDC",
+				"payout_chain_id": 8453, "payout_token": "USDC", "self_serve": !sm.PartnersOnly,
 			})
 			return
 		case "auth/challenge":
@@ -190,6 +206,10 @@ func (s *Server) sellerRoute(methods []string) http.Handler {
 		}
 		a, ok := s.authenticateSeller(w, r, sm)
 		if !ok {
+			return
+		}
+		if sellerListingRequest(path, r) && !sm.MayList(a.AccountID) {
+			writeError(w, http.StatusForbidden, "permission_error", "seller_self_serve_closed", "Selling is open to invited partners only for now")
 			return
 		}
 		switch {
@@ -223,6 +243,25 @@ func (s *Server) sellerRoute(methods []string) http.Handler {
 			writeError(w, http.StatusNotFound, "invalid_request_error", "not_found", "Not found")
 		}
 	})
+}
+
+// sellerListingRequest reports whether a request unconditionally puts an offer
+// up for routing (discover, create, check-again; handleSellerOfferItem returns
+// 404 for any other sub-action and no /restore route exists). The self-serve switch
+// refuses these for non-partners; PATCH activation is checked in
+// handleSellerOfferItem after JSON decoding so whitespace-padded statuses are
+// handled identically to the store, and reads, pause, earnings and withdrawals
+// stay open so no seller is cut off from money already earned.
+func sellerListingRequest(path string, r *http.Request) bool {
+	switch {
+	case path == "discover", path == "offers/bulk":
+		return true
+	case path == "offers":
+		return r.Method == http.MethodPost
+	case strings.HasPrefix(path, "offers/"):
+		return r.Method == http.MethodPost && strings.HasSuffix(path, "/check-again")
+	}
+	return false
 }
 
 // authenticateSeller accepts only a SIWE-minted ml_seller_ key or a GitHub
@@ -745,6 +784,10 @@ func (s *Server) handleSellerOfferItem(w http.ResponseWriter, r *http.Request, s
 			Status         *string  `json:"status"`
 		}
 		if !decodeSellerJSON(w, r, &req, false) {
+			return
+		}
+		if req.Status != nil && strings.TrimSpace(*req.Status) == sellermarket.OfferStatusActive && !sm.MayList(a.AccountID) {
+			writeError(w, http.StatusForbidden, "permission_error", "seller_self_serve_closed", "Selling is open to invited partners only for now")
 			return
 		}
 		invalid := func(msg string) { writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_offer", msg) }

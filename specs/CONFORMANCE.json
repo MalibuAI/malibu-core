@@ -17746,11 +17746,18 @@
         "coordinator/internal/payout/base_transfer_verifier.go:VerifyBaseTxInvalidated",
         "gateway/cmd/gateway/seller_market.go:openSellerMarket",
         "gateway/internal/config/seller_marketplace.go:validate",
-        "gateway/internal/router/seller_metrics.go:sellerMarketplacePaused"
+        "gateway/internal/config/seller_marketplace.go:PartnerAccountSet",
+        "gateway/internal/router/seller_api.go:MayList",
+        "gateway/internal/router/seller_metrics.go:sellerMarketplacePaused",
+        "gateway/internal/sellermarket/orderbook.go:SetSellerFilter"
       ],
       "tests": [
         "gateway/cmd/gateway/seller_market_test.go:TestOpenSellerMarketFailsClosed",
         "gateway/internal/config/seller_marketplace_test.go:TestSellerMarketplaceConfigValidate",
+        "gateway/internal/config/seller_marketplace_test.go:TestSellerMarketplacePartnerAccounts",
+        "gateway/internal/router/seller_api_test.go:TestSellerAPISelfServeClosedLimitsListingToPartners",
+        "gateway/internal/router/seller_api_test.go:TestSellerAPIProvidersReportsSelfServeOpen",
+        "gateway/internal/sellermarket/orderbook_test.go:TestOrderBookSellerFilterLimitsRouting",
         "gateway/internal/router/seller_wiring_test.go:TestSellerMarketplaceRuntimeKillSwitch",
         "gateway/internal/router/seller_wiring_test.go:TestCapacityPauseKeepsSellerSwitchSetByAnotherColour",
         "coordinator/cmd/coordinator/routed_billing_test.go:TestValidSellerTreasuryAddress",

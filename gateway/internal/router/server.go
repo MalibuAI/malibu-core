@@ -2827,7 +2827,7 @@ var gatewayRetryableByCode = map[string]bool{
 // silently defaulting to false.
 var gatewayPermanentCodes = map[string]bool{
 	// SPEC-056 seller API refusals.
-	"seller_marketplace_unavailable": true, "invalid_seller_key": true, "seller_console_auth_required": true,
+	"seller_marketplace_unavailable": true, "invalid_seller_key": true, "seller_console_auth_required": true, "seller_self_serve_closed": true,
 	"seller_management_key_forbidden": true, "siwe_verification_failed": true, "too_many_seller_keys": true,
 	"invalid_key": true, "vendor_not_supported": true, "no_servable_models": true,
 	"too_many_models": true, "invalid_offer": true, "offer_not_found": true, "invalid_payout_address": true,

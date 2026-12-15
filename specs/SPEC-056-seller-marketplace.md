@@ -1,6 +1,6 @@
 # SPEC-056 - Seller API-Key & Quota Marketplace
 
-**Version:** 0.3.1
+**Version:** 0.3.2
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/MalibuAI/malibu-core/issues/212
@@ -9,7 +9,7 @@ Issue: https://github.com/MalibuAI/malibu-core/issues/212
 {
   "spec_id": "SPEC-056",
   "title": "Seller API-Key & Quota Marketplace",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "path": "specs/SPEC-056-seller-marketplace.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -215,6 +215,13 @@ Contract for the public routes. On `main` since v0.2.0; no environment enables t
   aliases only.
 - Sellers MUST NOT see prompts, outputs or buyer identity.
 - Errors use `{error:{type, code, message}}`.
+- **Self-serve gate.** `GET /v1/seller/providers` exposes `self_serve` (`bool`).
+  While `seller_marketplace.self_serve` is `false`, non-partner accounts MUST
+  be rejected with `403 seller_self_serve_closed` on `POST /v1/seller/discover`,
+  `POST /v1/seller/offers`, `POST /v1/seller/offers/bulk`,
+  `POST /v1/seller/offers/{id}/check-again`, and `PATCH /v1/seller/offers/{id}`
+  when the trimmed `status` is `active`. Listing reads, pausing or deleting
+  offers, earnings, health logs and withdrawals remain open.
 
 ### SPEC-056-R004 - Dual pricing, order book and passive health
 
@@ -230,7 +237,9 @@ Contract for routing. Not yet implemented in v0.1.0.
   takes effect in routing within one order-book reload (target 15–30 s).
 - **Order book.** `router_backend` reloads active, healthy offers into memory on
   a fixed interval and tries them in order of effective cost factor, cheapest
-  first (pricing mode only breaks ties), then Malibu's own upstreams.
+  first (pricing mode only breaks ties), then Malibu's own upstreams. When
+  `seller_marketplace.self_serve` is `false`, the order book filters out offers
+  whose `seller_account_id` is not in `seller_marketplace.partner_accounts`.
 - **Eligibility.** Seller offers MUST NOT serve privacy-class or
   privacy-sorted requests, TEE-routed models, wholesale routes, video inputs,
   or requests whose hold is not prepaid-funded or carries promo-bound or
@@ -338,6 +347,14 @@ Before enabling the marketplace in an environment, the operator MUST confirm:
    `sponsored` payouts. Of several Coordinator processes sharing a database,
    only the holder of the treasury's database lease persists or broadcasts a
    nonce, and an operator can pause it at runtime without a restart.
+7. **Partner-only self-serve switch.** `seller_marketplace.self_serve`
+   defaults to `false` and MUST stay `false` in `deploy/tee/docker-compose.prod.yaml`
+   while listing is restricted to invited partner accounts.
+   `seller_marketplace.partner_accounts` holds a comma-separated list of
+   partner seller account IDs (supporting `env:NAME`; unset or case-insensitive
+   `none` resolves to an empty set). Production TEE compose MUST require
+   `MALIBU_SELLER_PARTNER_ACCOUNTS` (`${MALIBU_SELLER_PARTNER_ACCOUNTS:?required}`)
+   so partner access is explicit on every deploy.
 
 **Runbook (store-only actions, SPEC-005 Appendix H):**
 
@@ -373,6 +390,12 @@ None yet.
 - Payout amounts use integer micro-USD credits (`1000000` = `$1.00`).
 
 ## 8. Changelog and history
+
+- 0.3.2 (2026-12-15): Add `seller_marketplace.self_serve` (default `false`) and
+  `seller_marketplace.partner_accounts` (supports `env:NAME`, `none` = empty),
+  returning `403 seller_self_serve_closed` for non-partner listing/activation
+  while filtering non-partner offers from the order book and publishing
+  `self_serve` on `GET /v1/seller/providers`.
 
 - 0.3.1 (2026-12-14): The kill switch also cuts in between seller offers; a
   runtime swap stops and drains the old seller write worker (later writes run

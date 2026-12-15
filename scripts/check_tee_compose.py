@@ -1761,6 +1761,11 @@ def check_prod(
                 errors.append("docker-compose.prod.yaml: seller_marketplace must include 'proxy_url: env:MALIBU_SELLER_EGRESS_PROXY_URL'")
             if "allow_shared_egress" in sm_cfg and sm_cfg.get("allow_shared_egress") is not False:
                 errors.append("docker-compose.prod.yaml: seller_marketplace must not set allow_shared_egress: true")
+            # SPEC-056-R006 item 7: self-serve stays off in prod TEE compose.
+            if sm_cfg.get("self_serve") is not False:
+                errors.append("docker-compose.prod.yaml: seller_marketplace must include 'self_serve: false' (SPEC-056-R006 item 7)")
+            if sm_cfg.get("partner_accounts") != "env:MALIBU_SELLER_PARTNER_ACCOUNTS":
+                errors.append("docker-compose.prod.yaml: seller_marketplace must include 'partner_accounts: env:MALIBU_SELLER_PARTNER_ACCOUNTS'")
 
         def _has_nested_seller_marketplace(node: Any) -> bool:
             if isinstance(node, dict):
@@ -1779,6 +1784,7 @@ def check_prod(
         "MALIBU_SELLER_VAULT_KEK",
         "MALIBU_SELLER_VAULT_FINGERPRINT_KEK",
         "MALIBU_SELLER_EGRESS_PROXY_URL",
+        "MALIBU_SELLER_PARTNER_ACCOUNTS",
     )
     for env_name in seller_env_names:
         want_ref = f"${{{env_name}:?required}}"

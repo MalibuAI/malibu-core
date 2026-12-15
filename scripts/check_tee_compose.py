@@ -1686,6 +1686,7 @@ def check_prod(
         "output discard",
         "/_relay/*",
         "/v1/stats/router.json",
+        "path /v1/stats/router.json /v1/verify/models.json",
         "/ws/provider",
         "tls_client_auth /etc/caddy-mtls/client.crt /etc/caddy-mtls/client.key",
     ):

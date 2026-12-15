@@ -1,0 +1,58 @@
+package router
+
+import (
+	"testing"
+
+	"github.com/augstar/macprovider-gateway/internal/sellermarket"
+)
+
+// GET /v1/seller/providers lists only providers a seller can use today:
+// open for live routing and with at least one live catalog model. Every
+// model has a display name, and no upstream model ID is exposed.
+func TestSellerProvidersPublicListHidesDeadEnds(t *testing.T) {
+	hints := []sellermarket.CatalogModelHint{
+		{ModelID: "anthropic/claude-opus-5.5"},
+		{ModelID: "google/gemini-4-neon"},
+		{ModelID: "openai/gpt-6.2-astra"},
+		{ModelID: "qwen/qwen-4-35b-a3b-uncensored"},
+	}
+	out := publicSellerProviders(sellermarket.BuildCatalogProviders(hints))
+	listed := map[string]bool{}
+	for _, p := range out {
+		id, _ := p["id"].(string)
+		listed[id] = true
+		if live, _ := p["live_routing_supported"].(bool); !live {
+			t.Errorf("%s listed without live routing", id)
+		}
+		models, _ := p["supported_models"].([]map[string]string)
+		if len(models) == 0 {
+			t.Errorf("%s listed with no models", id)
+		}
+		for _, m := range models {
+			if m["display_name"] == "" {
+				t.Errorf("%s %s: empty display_name", id, m["model_id"])
+			}
+			if _, leaked := m["upstream_model_id"]; leaked {
+				t.Errorf("%s %s: upstream model id exposed", id, m["model_id"])
+			}
+		}
+	}
+	if listed["anthropic"] {
+		t.Error("direct Anthropic is not open for live routing and must not be listed")
+	}
+	// Moonshot, Z.ai, DeepSeek and Fireworks have no model from these hints.
+	for _, id := range []string{"moonshot", "zai", "deepseek", "fireworks"} {
+		if listed[id] {
+			t.Errorf("%s listed with no live catalog model", id)
+		}
+	}
+	for _, id := range []string{"openai", "google_ai_studio", "openrouter", "aws_bedrock_mantle", "venice", "together"} {
+		if !listed[id] {
+			t.Errorf("%s missing from the public list", id)
+		}
+	}
+	// The curated allowlist itself is unchanged: Anthropic stays on it.
+	if _, ok := sellermarket.LookupProvider("anthropic"); !ok {
+		t.Error("anthropic dropped from the curated allowlist")
+	}
+}

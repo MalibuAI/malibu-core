@@ -335,10 +335,16 @@ func (s *Server) sellerProviders() []sellermarket.ProviderSpec {
 }
 
 // publicSellerProviders is the unauthenticated providers view: model IDs and
-// names only, never the upstream model IDs Malibu routes to.
+// names only, never the upstream model IDs Malibu routes to. A provider a
+// seller cannot list today (not open for live routing, such as direct
+// Anthropic, or with no live catalog model) is left out, so no seller picks
+// a dead end; it stays on the allowlist and returns once it routes.
 func publicSellerProviders(specs []sellermarket.ProviderSpec) []map[string]any {
 	out := make([]map[string]any, 0, len(specs))
 	for _, p := range specs {
+		if !p.LiveRoutingSupported || len(p.SupportedModels) == 0 {
+			continue
+		}
 		models := make([]map[string]string, 0, len(p.SupportedModels))
 		for _, m := range p.SupportedModels {
 			models = append(models, map[string]string{"model_id": m.ModelID, "display_name": m.DisplayName})

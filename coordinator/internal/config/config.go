@@ -153,6 +153,7 @@ type Config struct {
 	Prepaid                      PrepaidConfig                `yaml:"prepaid"`
 	Affiliate                    AffiliateConfig              `yaml:"affiliate"`
 	UnlimitedPlan                UnlimitedPlanConfig          `yaml:"unlimited_plan"`
+	SellerLedger                 SellerLedgerConfig           `yaml:"seller_ledger"`
 	AutotuneFeeds                AutotuneFeedsConfig          `yaml:"autotune"`
 	GatewayPolicy                GatewayPolicyConfig          `yaml:"gateway_policy"`
 	ProofOfWeights               ProofOfWeightsConfig         `yaml:"proof_of_weights"`
@@ -2384,6 +2385,7 @@ func Default() Config {
 		StakeAllowance: DefaultStakeAllowanceConfig(),
 		Affiliate:      DefaultAffiliateConfig(),
 		UnlimitedPlan:  DefaultUnlimitedPlanConfig(),
+		SellerLedger:   DefaultSellerLedgerConfig(),
 		Billing: BillingConfig{
 			Retention: BillingRetentionConfig{
 				Enabled:                     true,
@@ -2868,6 +2870,11 @@ func (c *Config) resolveEnv() error {
 		return err
 	} else {
 		c.Auth.GatewayServiceToken = v
+	}
+	if v, err := resolveEnvValue("seller_ledger.partner_seed_accounts", c.SellerLedger.PartnerSeedAccounts); err != nil {
+		return err
+	} else {
+		c.SellerLedger.PartnerSeedAccounts = v
 	}
 	if v, err := resolveEnvValue("stats.intake.policy_salt", c.Stats.Intake.PolicySalt); err != nil {
 		return err
@@ -3770,6 +3777,9 @@ func (c Config) Validate() error {
 		return err
 	}
 	if err := c.validateUnlimitedPlan(); err != nil {
+		return err
+	}
+	if err := c.validateSellerLedger(); err != nil {
 		return err
 	}
 	if err := c.validateStats(); err != nil {

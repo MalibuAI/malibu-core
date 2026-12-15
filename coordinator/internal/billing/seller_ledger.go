@@ -1,4 +1,4 @@
-// Package billing: instant-maturity crypto-headroom seller earnings and Base USDC payout ledger store.
+// Package billing: crypto-headroom seller earnings (held per track and trust level) and Base USDC payout ledger store.
 package billing
 
 import (
@@ -15,8 +15,9 @@ import (
 )
 
 const (
-	// SellerEarningMaturityWindow is 0: only irreversible debitCryptoHeadroomTx spend accrues seller_earnings.
-	SellerEarningMaturityWindow                     = 0 * time.Hour
+	// Only irreversible debitCryptoHeadroomTx spend accrues seller_earnings; each
+	// earning matures after the hold of its seller's track and level at accrual
+	// (0 for partners; seller_ledger.hold_hours for open sellers).
 	MinSellerPayoutCredits                    int64 = 1_000_000 // $1.00 in micro-USD
 	DefaultMaxSellerPayoutPerTxCredits        int64 = 250_000_000
 	DefaultMaxSellerPayoutPerSeller24hCredits int64 = 500_000_000
@@ -148,6 +149,12 @@ type SellerEarningsSummary struct {
 	MinPayoutCredits int64               `json:"min_payout_credits"`
 	HoldWindowHours  int                 `json:"hold_window_hours"`
 	RecentEarnings   []SellerEarning     `json:"recent_earnings"`
+	Track            string              `json:"track"`
+	TrustLevel       *string             `json:"trust_level"`
+	Frozen           bool                `json:"frozen"`
+	FrozenReason     string              `json:"frozen_reason,omitempty"`
+	NextMatureAtUTC  *string             `json:"next_mature_at_utc"`
+	PayoutCap24h     int64               `json:"payout_cap_24h_credits"`
 }
 
 // SellerPayoutRequest specifies payout inputs (TreasuryAddress, MinBlockNumber=0 anchor, Now MUST be server-derived).
@@ -162,7 +169,7 @@ type SellerPayoutRequest struct {
 
 func (s *Store) ensureSellerLedgerTables(ctx context.Context) error {
 	const q, idx, uidx, tr = `CREATE TABLE IF NOT EXISTS `, `CREATE INDEX IF NOT EXISTS `, `CREATE UNIQUE INDEX IF NOT EXISTS `, `CREATE TRIGGER IF NOT EXISTS `
-	for _, stmt := range []string{
+	for _, stmt := range append([]string{
 		q + `seller_payout_wallets (seller_account_id TEXT PRIMARY KEY,payout_address TEXT NOT NULL UNIQUE,updated_at_utc TEXT NOT NULL)`,
 		uidx + `idx_seller_payout_wallets_addr_lower ON seller_payout_wallets(lower(payout_address))`,
 		q + `seller_payout_wallet_history (seller_account_id TEXT NOT NULL,payout_address_lower TEXT NOT NULL,recorded_at_utc TEXT NOT NULL,PRIMARY KEY(seller_account_id,payout_address_lower))`,
@@ -181,7 +188,7 @@ func (s *Store) ensureSellerLedgerTables(ctx context.Context) error {
 		uidx + `idx_seller_payout_tx_attempts_hash ON seller_payout_tx_attempts(lower(tx_hash))`,
 		q + `seller_worker_leases (treasury TEXT PRIMARY KEY CHECK(treasury=lower(treasury)),holder_token TEXT NOT NULL,holder_host TEXT NOT NULL,holder_pid INTEGER NOT NULL,heartbeat_at_utc TEXT NOT NULL,acquired_at_utc TEXT NOT NULL,takeover_count INTEGER NOT NULL DEFAULT 0)`,
 		q + `seller_worker_controls (treasury TEXT PRIMARY KEY CHECK(treasury=lower(treasury)),paused INTEGER NOT NULL DEFAULT 0 CHECK(paused IN (0,1)),nonce_floor INTEGER NOT NULL DEFAULT -1,actor TEXT NOT NULL DEFAULT '',reason TEXT NOT NULL DEFAULT '',updated_at_utc TEXT NOT NULL)`,
-	} {
+	}, sellerAccountDDL()...) {
 		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
 			return slErr("schema", err)
 		}
@@ -382,7 +389,16 @@ func accrueSellerEarningTx(ctx context.Context, c *sql.Conn, chargeID int64, hol
 	if ts.IsZero() {
 		ts = time.Now().UTC()
 	}
-	cr, mat := formatSellerLedgerTime(ts), formatSellerLedgerTime(ts.Add(SellerEarningMaturityWindow))
+	acct, err := getSellerAccountTx(ctx, c, sa)
+	if err != nil {
+		return err
+	}
+	pol, err := sellerLedgerPolicyTx(ctx, c)
+	if err != nil {
+		return err
+	}
+	// The hold is fixed at accrual: later track, level or config changes never rewrite it.
+	cr, mat := formatSellerLedgerTime(ts), formatSellerLedgerTime(ts.Add(sellerHoldFor(pol, acct)))
 	if _, err := c.ExecContext(ctx, `INSERT INTO seller_earnings (charge_id,hold_id,offer_id,request_id,seller_account_id,amount_credits,created_at_utc,mature_at_utc) VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(hold_id) DO NOTHING`,
 		chargeID, holdID, offerID, requestID, sa, amt, cr, mat); err != nil {
 		return slErr("insert earning", err)
@@ -540,9 +556,17 @@ func (s *Store) GetSellerEarningsSummary(ctx context.Context, sa string, limit i
 	defer func() { _ = tx.Rollback() }()
 	var w *SellerPayoutWallet
 	var pend, avail, tot, inFl, paid int64
+	var acct SellerAccount
+	var pol SellerLedgerPublicConfig
+	var next sql.NullString
 	if err := sellerLedgerSteps(
 		func() error { w, err = getSellerPayoutWalletTx(ctx, tx, sa); return err },
 		func() error { pend, avail, tot, inFl, paid, err = sellerBalancesTx(ctx, tx, sa, now); return err },
+		func() error { acct, err = getSellerAccountTx(ctx, tx, sa); return err },
+		func() error { pol, err = sellerLedgerPolicyTx(ctx, tx); return err },
+		func() error {
+			return slErr("next mature", tx.QueryRowContext(ctx, `SELECT MIN(mature_at_utc) FROM seller_earnings WHERE seller_account_id=? AND mature_at_utc>?`, sa, formatSellerLedgerTime(now)).Scan(&next))
+		},
 	); err != nil {
 		return SellerEarningsSummary{}, err
 	}
@@ -565,7 +589,12 @@ func (s *Store) GetSellerEarningsSummary(ctx context.Context, sa string, limit i
 	); err != nil {
 		return SellerEarningsSummary{}, err
 	}
-	return SellerEarningsSummary{SellerAccountID: sa, Wallet: w, PendingCredits: pend, AvailableCredits: avail, TotalEarned: tot, InFlightCredits: inFl, PaidCredits: paid, MinPayoutCredits: MinSellerPayoutCredits, HoldWindowHours: int(SellerEarningMaturityWindow / time.Hour), RecentEarnings: es}, nil
+	out := SellerEarningsSummary{SellerAccountID: sa, Wallet: w, PendingCredits: pend, AvailableCredits: avail, TotalEarned: tot, InFlightCredits: inFl, PaidCredits: paid, MinPayoutCredits: MinSellerPayoutCredits, HoldWindowHours: int(sellerHoldFor(pol, acct) / time.Hour), RecentEarnings: es,
+		Track: acct.Track, TrustLevel: acct.TrustLevel, Frozen: acct.Frozen, FrozenReason: acct.FrozenReason, PayoutCap24h: sellerPayoutCap24hFor(pol, acct, DefaultMaxSellerPayoutPerSeller24hCredits)}
+	if next.Valid {
+		out.NextMatureAtUTC = strPtr(next.String)
+	}
+	return out, nil
 }
 
 const sellerPayoutCols = `payout_id,seller_account_id,payout_address,treasury_address,amount_credits,min_block_number,status,mode,tx_hash,tx_nonce,failure_reason,requested_at_utc,updated_at_utc,paid_at_utc`
@@ -670,6 +699,17 @@ func (s *Store) RequestSellerPayout(ctx context.Context, in SellerPayoutRequest)
 			return ErrSellerLedgerInvalid
 		}
 		var s24, g24, avail int64
+		acct, err := getSellerAccountTx(ctx, c, sa)
+		if err != nil {
+			return err
+		}
+		pol, err := sellerLedgerPolicyTx(ctx, c)
+		if err != nil {
+			return err
+		}
+		if pol.invalid {
+			return ErrSellerAccountsUnavailable
+		}
 		if err := sellerLedgerSteps(
 			func() error { return ensureSellerPayoutWalletSafeTx(ctx, c, sa, w.PayoutAddress) },
 			func() error { return checkSellerNoInFlightTx(ctx, c, sa) },
@@ -680,9 +720,16 @@ func (s *Store) RequestSellerPayout(ctx context.Context, in SellerPayoutRequest)
 		); err != nil {
 			return err
 		}
+		if err := c.QueryRowContext(ctx, `SELECT COALESCE((SELECT SUM(amount_credits) FROM seller_payouts WHERE seller_account_id=?1 AND status IN ('queued','submitted','paid') AND requested_at_utc>=?2),0),COALESCE((SELECT SUM(amount_credits) FROM seller_payouts WHERE status IN ('queued','submitted','paid') AND requested_at_utc>=?2),0)`, sa, cutoff24h).Scan(&s24, &g24); err != nil {
+			return slErr("24h", err)
+		}
+		sellerLeft, globalLeft := sellerPayoutCap24hFor(pol, acct, lim.MaxPerSeller24hCredits)-s24, lim.MaxGlobal24hCredits-g24
 		amt := in.AmountCredits
-		if amt == 0 {
-			amt = min(avail, lim.MaxPerTxCredits)
+		if amt == 0 { // "all available": as much as the per-tx and 24-hour caps allow now
+			amt = max(0, min(avail, lim.MaxPerTxCredits, sellerLeft, globalLeft))
+			if amt < MinSellerPayoutCredits && avail >= MinSellerPayoutCredits {
+				return ErrSellerPayoutVelocityExceeded
+			}
 		}
 		if amt < 0 {
 			return ErrSellerLedgerInvalid
@@ -693,13 +740,7 @@ func (s *Store) RequestSellerPayout(ctx context.Context, in SellerPayoutRequest)
 		if amt > avail {
 			return ErrSellerPayoutInsufficientAvailable
 		}
-		if amt > lim.MaxPerTxCredits {
-			return ErrSellerPayoutVelocityExceeded
-		}
-		if err := c.QueryRowContext(ctx, `SELECT COALESCE((SELECT SUM(amount_credits) FROM seller_payouts WHERE seller_account_id=?1 AND status IN ('queued','submitted','paid') AND requested_at_utc>=?2),0),COALESCE((SELECT SUM(amount_credits) FROM seller_payouts WHERE status IN ('queued','submitted','paid') AND requested_at_utc>=?2),0)`, sa, cutoff24h).Scan(&s24, &g24); err != nil {
-			return slErr("24h", err)
-		}
-		if amt > lim.MaxPerSeller24hCredits-s24 || amt > lim.MaxGlobal24hCredits-g24 {
+		if amt > lim.MaxPerTxCredits || amt > sellerLeft || amt > globalLeft {
 			return ErrSellerPayoutVelocityExceeded
 		}
 		pid, err := newSellerPayoutID()

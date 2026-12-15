@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/augstar/macprovider-coordinator/internal/config"
 )
 
 const (
@@ -96,12 +98,23 @@ func fundBC(t *testing.T, s *Store, payer, nonce, acct, txHash string, now time.
 	nf(t, err)
 	nf(t, s.CreditPrepaidPayment(ctx, payer, nonce, txHash, now))
 }
+
+// openSL opens a billing store whose open-track holds are zero, so the
+// payout mechanics tests below see earnings mature at accrual; the hold
+// tests in seller_accounts_test.go use the default policy.
 func openSL(t *testing.T, stripe bool) *Store {
 	t.Helper()
+	var st *Store
 	if stripe {
-		return newTestStripeBillingStore(t)
+		st = newTestStripeBillingStore(t)
+	} else {
+		st = openTestBillingStore(t)
 	}
-	return openTestBillingStore(t)
+	cfg := config.DefaultSellerLedgerConfig()
+	cfg.HoldHours = config.SellerLevelValues{}
+	_, err := st.SetSellerLedgerConfig(context.Background(), cfg)
+	nf(t, err)
+	return st
 }
 func settleH(t *testing.T, s *Store, bAcct, rID, f, oID, sAcct, sAddr string, tok, earned int64, now time.Time) RoutedCharge {
 	t.Helper()

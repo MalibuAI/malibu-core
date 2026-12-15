@@ -494,6 +494,14 @@ func runCoordinator() (exitCode int) {
 	billingStore.SetForceCreditSettlementHoldSeconds(int64(cfg.Billing.ForceCreditSettlementHoldSeconds))
 	billingStore.SetMediaRateCard(cfg.Billing.MediaRateCard)
 	billingStore.SetUnlimitedPlanConfig(cfg.UnlimitedPlan)
+	if err := storeSellerLedgerPolicy(billingStore, cfg.SellerLedger, logger, "startup"); err != nil {
+		fmt.Fprintf(os.Stderr, "seller ledger policy init: %v\n", err)
+		os.Exit(1)
+	}
+	if err := seedSellerPartnerTracks(billingStore, cfg.SellerLedger, logger); err != nil {
+		fmt.Fprintf(os.Stderr, "seller ledger partner seed: %v\n", err)
+		os.Exit(1)
+	}
 	billingStore.SetVideoInputRateCard(cfg.Billing.VideoInputRateCard)
 	billingStore.SetEvidenceRetentionOptions(billing.EvidenceRetentionOptionsFromConfig(cfg.Billing.Retention, cfg.Settlement))
 	billingStore.SetLedgerRollupOptions(billing.LedgerRollupOptionsFromConfig(cfg.Billing.LedgerRollup, cfg.Billing.Retention, cfg.Settlement, cfg.Storage.RequestLogRetentionDays))
@@ -5058,6 +5066,12 @@ func reloadCoordinatorConfig(configPath, configOverlay string, startupTier2 conf
 		billingStores[0].SetSettlementConfig(cfg.Settlement)
 		billingStores[0].SetMediaRateCard(cfg.Billing.MediaRateCard)
 		billingStores[0].SetUnlimitedPlanConfig(cfg.UnlimitedPlan)
+		if err := seedSellerPartnerTracks(billingStores[0], cfg.SellerLedger, logger); err != nil {
+			logger.Error().Err(err).Msg("SIGHUP: seller partner seed not applied")
+		}
+		if err := storeSellerLedgerPolicy(billingStores[0], cfg.SellerLedger, logger, "sighup"); err != nil {
+			logger.Error().Err(err).Msg("SIGHUP: seller ledger policy not stored; the previous policy stays in force")
+		}
 		billingStores[0].SetVideoInputRateCard(cfg.Billing.VideoInputRateCard)
 		billingStores[0].SetEvidenceRetentionOptions(billing.EvidenceRetentionOptionsFromConfig(cfg.Billing.Retention, cfg.Settlement))
 		billingStores[0].SetLedgerRollupOptions(billing.LedgerRollupOptionsFromConfig(cfg.Billing.LedgerRollup, cfg.Billing.Retention, cfg.Settlement, cfg.Storage.RequestLogRetentionDays))

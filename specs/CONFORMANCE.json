@@ -17778,15 +17778,35 @@
       "requirement_id": "SPEC-056-R007",
       "spec_id": "SPEC-056",
       "state": "pending",
-      "implementation": [],
-      "tests": [],
+      "implementation": [
+        "coordinator/internal/billing/seller_accounts.go:SetSellerTrack",
+        "coordinator/internal/billing/seller_accounts.go:SeedSellerPartnerTracks",
+        "coordinator/internal/billing/seller_accounts.go:sellerHoldFor",
+        "coordinator/internal/billing/seller_accounts.go:sellerPayoutCap24hFor",
+        "coordinator/internal/billing/seller_accounts.go:ListSellerAccountSnapshots",
+        "coordinator/internal/config/seller_ledger.go:validateSellerLedger",
+        "coordinator/internal/routedbilling/seller_ledger_http.go:WithSellerAccounts",
+        "coordinator/internal/billing/seller_accounts.go:sellerLedgerPolicyTx"
+      ],
+      "tests": [
+        "coordinator/internal/billing/seller_accounts_test.go:TestSellerHoldsFollowTrackAndLevelAtAccrual",
+        "coordinator/internal/billing/seller_accounts_test.go:TestSellerPayoutCapByLevelOverrideAndPartner",
+        "coordinator/internal/billing/seller_accounts_test.go:TestSellerTrackChangesAndOverride",
+        "coordinator/internal/billing/seller_accounts_test.go:TestSellerPartnerSeedAppliesOnce",
+        "coordinator/internal/billing/seller_accounts_test.go:TestSellerLedgerPolicyStoredInLedgerDB",
+        "coordinator/internal/billing/seller_accounts_test.go:TestSellerWithdrawLevelCapAndAllAvailable",
+        "coordinator/internal/billing/golden_db_trace_test.go:TestGoldenDBTrace_SellerLedgerHeld",
+        "coordinator/internal/billing/golden_db_trace_test.go:TestGoldenDBTrace_SellerLedger",
+        "coordinator/internal/config/seller_ledger_config_test.go:TestSellerLedgerDefaultsAndValidation",
+        "coordinator/internal/routedbilling/seller_ledger_http_test.go:TestSellerLedgerHTTPTracksAndAuth"
+      ],
       "journeys": [],
       "evidence": [],
       "gap": {
         "verdict": "DECISION_REQUIRED",
         "owner": "@Augustas11",
         "issue": "https://github.com/Augustas11/macprovider/issues/2804",
-        "rationale": "Contract added in SPEC-056 v0.4.0 with SPEC-005 Appendix H.1: partner and open seller tracks (operator-set partner track with no hold; once Coordinator seller_accounts lands it becomes authoritative and replaces the v0.3.2 partner_accounts config list, which serves only as migration seed), trust levels, per-level payout holds (default 72 h / 24 h / 0 h; enforced > 0 via GET /internal/seller-ledger/config when self_serve is true), daily ceilings per credential group, per-level payout caps and the moving-up job. Not implemented; the current ledger has no tracks or holds."
+        "rationale": "Contract added in SPEC-056 v0.4.0 with SPEC-005 Appendix H.1. The Coordinator ledger part is on main (v0.4.1, not deployed): seller_accounts tracks and levels, holds and payout caps from config seller_ledger (defaults 72 h / 24 h / 0 h and $25 / $150 / $500), the one-time partner seed, GET /internal/seller-ledger/accounts and /config, and the operator-only track route. Pending: the daily moving-up job, the Gateway order book track sync and open_daily_ceiling_usd, and the R006 item 7 startup gate."
       }
     },
     {

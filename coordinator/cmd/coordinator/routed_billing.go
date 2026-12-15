@@ -151,13 +151,13 @@ func newRoutedBillingHandler(cfg *config.Config, store *billing.Store, buyerServ
 	}
 	subLogger := logger.With().Str("subsystem", "routed_billing").Logger()
 	verifier, treasuryAddr := rt.verifier, rt.treasury
-	return routedbilling.New(routedbilling.Config{
+	return routedbilling.WithSellerAccounts(routedbilling.New(routedbilling.Config{
 		GatewayServiceToken:    cfg.Auth.GatewayServiceToken,
 		RewardsConfig:          buyerServer.CurrentRewardsConfig,
 		SellerTransferVerifier: verifier,
 		SellerTreasuryAddress:  treasuryAddr,
 		Logger:                 subLogger,
-	}, sellerLedgerForRoutes(cfg, store))
+	}, sellerLedgerForRoutes(cfg, store)), cfg.Auth.OperatorKey)
 }
 
 // sellerLedgerForRoutes makes the sponsored worker the only writer of
@@ -197,4 +197,69 @@ func withRoutedBilling(base http.Handler, handler http.Handler) http.Handler {
 	mux.Handle(routedbilling.SellerLedgerPrefix, handler)
 	mux.Handle("/", base)
 	return mux
+}
+
+// seedSellerPartnerTracks applies the partner seed (SPEC-005 H.1) and logs
+// its diff against the ledger, or ERROR while it is unset and pending.
+func seedSellerPartnerTracks(store *billing.Store, sl config.SellerLedgerConfig, logger zerolog.Logger) error {
+	if store == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	sub := logger.With().Str("subsystem", "seller_ledger").Logger()
+	seed := sl.PartnerSeedList()
+	res, err := store.SeedSellerPartnerTracks(ctx, seed, sl.PartnerSeedConfigured(), time.Now().UTC())
+	if err != nil {
+		return err
+	}
+	if res.Pending {
+		sub.Error().Msg("seller_ledger.partner_seed_accounts is unset and the partner seed was never applied: every seller accrues as open/new (held); set the list or \"none\" and SIGHUP or restart")
+	}
+	if res.Applied {
+		sub.Warn().Int("partners", len(seed)).Strs("seed_ids_unknown_to_ledger", res.UnknownSeedIDs).Msg("seller partner seed APPLIED once: listed accounts are partner, every other known seller is open/new; later changes go through POST /internal/seller-ledger/track")
+	}
+	if !sl.PartnerSeedConfigured() {
+		return nil
+	}
+	inSeed, inLedger := map[string]bool{}, map[string]bool{}
+	for _, p := range seed {
+		inSeed[p] = true
+	}
+	var onlyLedger, onlySeed []string
+	for _, p := range res.LedgerPartners {
+		inLedger[p] = true
+		if !inSeed[p] {
+			onlyLedger = append(onlyLedger, p)
+		}
+	}
+	for _, p := range seed {
+		if !inLedger[p] {
+			onlySeed = append(onlySeed, p)
+		}
+	}
+	ev := sub.Info()
+	if len(onlyLedger)+len(onlySeed) > 0 {
+		ev = sub.Warn()
+	}
+	ev.Bool("seed_applied", res.Applied).Int("ledger_partners", len(res.LedgerPartners)).Strs("partner_only_in_ledger", onlyLedger).Strs("partner_only_in_seed", onlySeed).Msg("seller ledger partner tracks")
+	return nil
+}
+
+// storeSellerLedgerPolicy writes the holds and caps to the shared ledger
+// database and logs when it replaces a different policy (another colour or
+// an older config) or an invalid stored one.
+func storeSellerLedgerPolicy(store *billing.Store, sl config.SellerLedgerConfig, logger zerolog.Logger, origin string) error {
+	w, err := store.SetSellerLedgerConfig(context.Background(), sl)
+	if err != nil {
+		return err
+	}
+	sub := logger.With().Str("subsystem", "seller_ledger").Str("origin", origin).Logger()
+	switch {
+	case w.PreviousInvalid:
+		sub.Error().Str("previous", w.Previous).Str("current", w.Current).Msg("stored seller ledger policy was invalid (read as launch defaults); replaced")
+	case w.Changed && w.Previous != "":
+		sub.Warn().Str("previous", w.Previous).Str("current", w.Current).Msg("seller ledger policy changed for every colour on this database")
+	}
+	return nil
 }

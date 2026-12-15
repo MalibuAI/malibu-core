@@ -804,6 +804,83 @@ class ProdComposeTest(unittest.TestCase):
         self.assertTrue(any("YAML mapping" in e for e in errs), errs)
         self.assertEqual(ctc.main(["--prod-compose", "/nonexistent/docker-compose.prod.yaml"]), 1)
 
+    def test_prod_google_oauth_config_matches_gateway_go_schema(self) -> None:
+        prod_doc, _, _, _, _ = self._load()
+        tmpl = prod_doc["x-malibu-templates"]["gateway_yaml"]
+        sanitized = re.sub(r"^[ \t]*@@[A-Z0-9_]+@@[ \t]*$", "", tmpl, flags=re.MULTILINE)
+        sanitized = re.sub(r"@@[A-Z0-9_]+@@", "placeholder", sanitized)
+        gw_cfg = yaml.safe_load(sanitized)
+
+        config_go = (Path(__file__).resolve().parents[2] / "gateway" / "internal" / "config" / "config.go").read_text()
+
+        def yaml_tags_for(struct_name: str) -> set[str]:
+            m = re.search(rf"^type {re.escape(struct_name)} struct \{{(.*?)^\}}", config_go, re.MULTILINE | re.DOTALL)
+            self.assertIsNotNone(m, f"missing Go struct {struct_name} in config.go")
+            code_lines = "\n".join(ln for ln in m.group(1).splitlines() if not ln.lstrip().startswith("//"))
+            return set(re.findall(r'`[^`]*\byaml:"([^",]+)', code_lines))
+
+        root_tags = yaml_tags_for("Config")
+        auth_tags = yaml_tags_for("AuthConfig")
+        oauth_tags = yaml_tags_for("OAuthConfig")
+        google_tags = yaml_tags_for("GoogleOAuthConfig")
+        quotas_tags = yaml_tags_for("QuotasConfig")
+
+        self.assertTrue({"auth", "quotas"} <= root_tags)
+        self.assertTrue({"google_oauth_enabled", "oauth"} <= auth_tags)
+        self.assertTrue({"google", "callback_allowlist"} <= oauth_tags)
+        self.assertIn("google_oauth_enabled", gw_cfg["auth"])
+        self.assertIn("callback_allowlist", gw_cfg["auth"]["oauth"])
+
+        google_cfg = gw_cfg["auth"]["oauth"]["google"]
+        expected_google_keys = {"client_id", "client_secret", "authorize_url", "token_url", "userinfo_url"}
+        self.assertEqual(set(google_cfg.keys()), expected_google_keys)
+        self.assertTrue(expected_google_keys <= google_tags, f"missing Go tags in GoogleOAuthConfig: {expected_google_keys - google_tags}")
+
+        quota_keys = {
+            "google_signup_accounts_per_ip_per_day",
+            "google_signup_accounts_per_subnet_per_day",
+            "google_signup_global_per_day",
+        }
+        self.assertTrue(quota_keys <= set(gw_cfg["quotas"].keys()))
+        self.assertTrue(quota_keys <= quotas_tags, f"missing Go tags in QuotasConfig: {quota_keys - quotas_tags}")
+
+    def test_prod_requires_google_oauth_config_and_env_isolation(self) -> None:
+        cases = (
+            ("  google_oauth_enabled: true\n", "  google_oauth_enabled: false\n", "auth.google_oauth_enabled must be true"),
+            (
+                "      - https://api.malibu.tech/auth/github/callback\n",
+                "",
+                "callback_allowlist must be exactly",
+            ),
+            (
+                "      - https://api.malibu.tech/auth/google/callback\n",
+                "      - https://api.malibu.tech/auth/google/callback\n      - https://evil.example/auth/google/callback\n",
+                "callback_allowlist must be exactly",
+            ),
+            ("      userinfo_url:", "      user_url:", "auth.oauth.google must match"),
+            ("  google_signup_global_per_day: 2000\n", "  google_signup_global_per_day: 0\n", "quotas.google_signup_global_per_day must be a positive int"),
+            ("  google_signup_global_per_day: 2000\n", "  google_signup_global_per_day: true\n", "quotas.google_signup_global_per_day must be a positive int"),
+        )
+        for old, new, want in cases:
+            with self.subTest(want=want):
+                prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()
+                tmpl = prod_doc["x-malibu-templates"]["gateway_yaml"]
+                self.assertIn(old, tmpl)
+                prod_doc["x-malibu-templates"]["gateway_yaml"] = tmpl.replace(old, new, 1)
+                prod_doc["services"]["config-init"]["environment"]["GATEWAY_YAML_TEMPLATE"] = prod_doc["x-malibu-templates"]["gateway_yaml"]
+                errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
+                self.assertTrue(any(want in e for e in errs), errs)
+
+        prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()
+        del prod_doc["services"]["gateway"]["environment"]["GOOGLE_OAUTH_CLIENT_SECRET"]
+        errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
+        self.assertTrue(any("GOOGLE_OAUTH_CLIENT_SECRET must be" in e for e in errs), errs)
+
+        prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()
+        prod_doc["services"]["db-import"]["environment"]["GOOGLE_OAUTH_CLIENT_SECRET"] = "${GOOGLE_OAUTH_CLIENT_SECRET:?required}"
+        errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
+        self.assertTrue(any("db-import: must not receive GOOGLE_OAUTH_CLIENT_SECRET" in e for e in errs), errs)
+
 
 if __name__ == "__main__":
     unittest.main()

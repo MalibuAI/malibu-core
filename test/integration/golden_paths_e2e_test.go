@@ -555,10 +555,10 @@ func TestGoldenPath_SellerLedger_SeededDB(t *testing.T) {
 	}
 	runQ(true, `INSERT INTO prepaid_balances (account_id, paid_credits) VALUES (?, 15000000)`, buyer.AccountID)
 	runQ(true, `INSERT INTO prepaid_payments (payer, nonce, account_id, pay_to, amount_credits, from_block, valid_before, status, tx_hash, created_at_utc, checked_at_utc) VALUES (?, '0xne', ?, ?, 15000000, 1, 9999999999, 'credited', ?, ?, ?)`, a("b"), buyer.AccountID, a("9"), "0x"+strings.Repeat("e", 64), ts, ts)
-	callC := func(p, pl string, w int) []byte {
+	callAs := func(method, tok, p, pl string, w int) []byte {
 		t.Helper()
-		req, _ := http.NewRequest(http.MethodPost, s.coordProvURL+p, strings.NewReader(pl))
-		req.Header.Set("Authorization", "Bearer "+s.serviceToken)
+		req, _ := http.NewRequest(method, s.coordProvURL+p, strings.NewReader(pl))
+		req.Header.Set("Authorization", "Bearer "+tok)
 		req.Header.Set("Content-Type", "application/json")
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
@@ -570,6 +570,17 @@ func TestGoldenPath_SellerLedger_SeededDB(t *testing.T) {
 			t.Fatalf("%s: %d!=%d %s", p, resp.StatusCode, w, raw)
 		}
 		return raw
+	}
+	callC := func(p, pl string, w int) []byte {
+		t.Helper()
+		return callAs(http.MethodPost, s.serviceToken, p, pl, w)
+	}
+	// SPEC-005 Appendix H.1: only the operator key sets a track; a partner holds nothing.
+	trackPL := fmt.Sprintf(`{"seller_account_id":%q,"track":"partner","reason":"e2e partner"}`, sa)
+	callC("/internal/seller-ledger/track", trackPL, http.StatusUnauthorized)
+	callAs(http.MethodPost, s.operatorKey, "/internal/seller-ledger/track", trackPL, http.StatusOK)
+	if raw := callAs(http.MethodGet, s.serviceToken, "/internal/seller-ledger/accounts", "", http.StatusOK); !strings.Contains(string(raw), fmt.Sprintf(`{"seller_account_id":%q,"track":"partner","trust_level":null,"frozen":false}`, sa)) {
+		t.Fatalf("accounts %s", raw)
 	}
 	var res struct {
 		HoldID              string `json:"hold_id"`

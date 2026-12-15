@@ -1085,7 +1085,7 @@ func TestGoldenRoutedPromptCacheDiscountInvariant(t *testing.T) {
 func snapshotSellerLedgerDB(t *testing.T, st *Store, sAcct string, now time.Time, bc, fenced bool) map[string]any {
 	t.Helper()
 	ctx := context.Background()
-	var b, e, m, i, p, mb, lh int
+	var b, e, m, i, p, mb, lh, tp int
 	var w, ps string
 	nf(t, st.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM seller_payout_wallets WHERE seller_account_id=?1),COALESCE((SELECT payout_address FROM seller_payout_wallets WHERE seller_account_id=?1),''),(SELECT COUNT(*) FROM seller_earnings WHERE seller_account_id=?1),(SELECT COUNT(*) FROM seller_earnings WHERE seller_account_id=?1 AND mature_at_utc<=?2),(SELECT COUNT(*) FROM seller_payouts WHERE seller_account_id=?1 AND status IN ('queued','submitted')),(SELECT COUNT(*) FROM seller_payouts WHERE seller_account_id=?1 AND status='paid'),COALESCE((SELECT status FROM seller_payouts WHERE seller_account_id=?1 ORDER BY rowid DESC LIMIT 1),'none'),COALESCE((SELECT min_block_number>0 AND status IN ('queued','submitted','paid') FROM seller_payouts WHERE seller_account_id=?1 ORDER BY rowid DESC LIMIT 1),0)`,
 		sAcct, formatSellerLedgerTime(now)).Scan(&b, &w, &e, &m, &i, &p, &ps, &mb))
@@ -1094,10 +1094,11 @@ func snapshotSellerLedgerDB(t *testing.T, st *Store, sAcct string, now time.Time
 		sd = st.withImmediateTx(ctx, func(c *sql.Conn) error { return ensureSellerPayoutWalletSafeTx(ctx, c, sAcct, w) }) == ErrSellerPayoutSelfDealing
 	}
 	nf(t, st.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM seller_worker_leases WHERE treasury=? AND holder_token='g')`, testTr).Scan(&lh))
+	nf(t, st.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM seller_accounts WHERE seller_account_id=? AND track='partner')`, sAcct).Scan(&tp))
 	ctl, err := st.GetSellerWorkerControl(ctx, testTr)
 	nf(t, err)
 	return map[string]any{"wallet_bound": b == 1, "earned_units": e, "matured_units": m, "in_flight_units": i, "paid_units": p, "payout_status": ps, "min_block_bound": mb == 1, "self_dealing": sd, "tx_broadcast": bc,
-		"lease_held": lh == 1, "worker_paused": ctl.Paused, "submit_fenced": fenced}
+		"lease_held": lh == 1, "worker_paused": ctl.Paused, "submit_fenced": fenced, "track_partner": tp == 1}
 }
 
 func TestGoldenDBTrace_SellerLedger(t *testing.T) {
@@ -1130,6 +1131,8 @@ func TestGoldenDBTrace_SellerLedger(t *testing.T) {
 		trace = append(trace, goldenBillingTraceStep{Action: act, Before: cur, After: after})
 		cur = after
 	}
+	_, err = st.SetSellerTrack(ctx, SellerTrackChange{SellerAccountID: s, Track: SellerTrackPartner, Reason: "partner agreement"}, now)
+	step("SetSellerTrackPartner", err)
 	for _, r := range [][2]string{{"rq_g1", "of_g1"}, {"rq_g2", "of_g2"}} {
 		settleSH(t, st, b, r[0], r[1], s, tA("2"), 9_500_000, now)
 		step("AccrueSellerEarning", nil)
@@ -1182,6 +1185,8 @@ func TestGoldenDBTrace_SellerLedger(t *testing.T) {
 	step("DetectSelfDealing", st.SyncAccountWallet(ctx, b, "evm", testBW, tm(9)))
 	_, err = op.OperatorReconcileSettledSelfDealingPaid(ctx, q4.PayoutID, tr, h4, "ops-42", tm(10), &stubSTV{verified: true})
 	step("OperatorReconcileSettledSelfDealingPaid", err)
+	_, err = st.SetSellerTrack(ctx, SellerTrackChange{SellerAccountID: s, Track: SellerTrackOpen, Reason: "agreement ended"}, tm(12))
+	step("SetSellerTrackOpen", err)
 	verifyBillingGoldenTrace(t, "seller-ledger.spec.json", trace)
 }
 

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/augstar/macprovider-coordinator/internal/auth"
 	"github.com/augstar/macprovider-coordinator/internal/billing"
 )
 
@@ -168,6 +169,7 @@ var sellerLedgerErrs = []struct {
 	{billing.ErrSellerLedgerInvariant, 500, sellerErrSrv, "seller_ledger_invariant", "Invariant violation"},
 	{billing.ErrSellerTransferVerifierUnavailable, 503, sellerErrSrv, "seller_transfer_verifier_unavailable", "Verifier unavailable"},
 	{billing.ErrSellerTransferVerificationFailed, 422, sellerErrInvalid, "seller_transfer_verification_failed", "Verification failed"},
+	{billing.ErrSellerTrackInvalid, 400, sellerErrInvalid, "seller_track_invalid", "Track must be partner or open"},
 }
 
 func (s *Service) writeSellerLedgerError(w http.ResponseWriter, err error) {
@@ -183,4 +185,82 @@ func (s *Service) writeSellerLedgerError(w http.ResponseWriter, err error) {
 	}
 	s.cfg.Logger.Error().Err(err).Msg("seller ledger internal error")
 	writeError(w, 503, sellerErrSrv, "seller_ledger_unavailable", "Seller ledger unavailable")
+}
+
+// SellerAccountStore is the SPEC-005 Appendix H.1 track and level surface,
+// implemented by *billing.Store.
+type SellerAccountStore interface {
+	ListSellerAccountSnapshots(ctx context.Context) ([]billing.SellerAccountSnapshot, error)
+	SellerLedgerPublicConfig(ctx context.Context) (billing.SellerLedgerPublicConfig, error)
+	SetSellerTrack(ctx context.Context, in billing.SellerTrackChange, now time.Time) (billing.SellerAccount, error)
+}
+
+type sellerTrackRequest struct {
+	SellerAccountID     string `json:"seller_account_id"`
+	Track               string `json:"track"`
+	PayoutCap24hCredits *int64 `json:"payout_cap_24h_credits,omitempty"`
+	Reason              string `json:"reason"`
+}
+
+// sellerAccountsHandler serves the H.1 routes in front of the routed billing
+// service: GET accounts and config take the Gateway service token, POST
+// track takes only auth.operator_key. Every other path goes to the service
+// unchanged.
+type sellerAccountsHandler struct {
+	svc         *Service
+	operatorKey string
+}
+
+// WithSellerAccounts wraps svc with the SPEC-005 Appendix H.1 routes.
+// operatorKey is auth.operator_key; empty, or equal to the Gateway service
+// token, leaves the operator-only routes refusing every caller.
+func WithSellerAccounts(svc *Service, operatorKey string) http.Handler {
+	return sellerAccountsHandler{svc: svc, operatorKey: strings.TrimSpace(operatorKey)}
+}
+
+func (h sellerAccountsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	sub := strings.TrimPrefix(r.URL.Path, SellerLedgerPrefix)
+	isRead, isTrack := sub == "accounts" || sub == "config", sub == "track"
+	if !strings.HasPrefix(r.URL.Path, SellerLedgerPrefix) || (!isRead && !isTrack) {
+		h.svc.ServeHTTP(w, r)
+		return
+	}
+	svcTok := strings.TrimSpace(h.svc.cfg.GatewayServiceToken)
+	ok := svcTok != "" && auth.GatewayInternalBearerMatches(r.Header, svcTok) != auth.BearerKindNone
+	if isTrack {
+		ok = h.operatorKey != "" && h.operatorKey != svcTok && auth.OperatorOnlyBearerMatches(r.Header, h.operatorKey)
+	}
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "authentication_error", "unauthorized", "Unauthorized")
+		return
+	}
+	as, okStore := h.svc.store.(SellerAccountStore)
+	if !okStore {
+		writeError(w, http.StatusServiceUnavailable, "server_error", "seller_ledger_unavailable", "Seller ledger unavailable")
+		return
+	}
+	if isTrack {
+		serveSellerJSON(h.svc, w, r, func(q sellerTrackRequest) (any, error) {
+			return as.SetSellerTrack(r.Context(), billing.SellerTrackChange{SellerAccountID: q.SellerAccountID, Track: q.Track, PayoutCap24hCredits: q.PayoutCap24hCredits, Reason: q.Reason}, h.svc.utcNow())
+		})
+		return
+	}
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "GET required")
+		return
+	}
+	var v any
+	var err error
+	if sub == "config" {
+		v, err = as.SellerLedgerPublicConfig(r.Context())
+	} else {
+		var accts []billing.SellerAccountSnapshot
+		accts, err = as.ListSellerAccountSnapshots(r.Context())
+		v = map[string]any{"accounts": accts}
+	}
+	if err != nil {
+		h.svc.writeSellerLedgerError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, v)
 }

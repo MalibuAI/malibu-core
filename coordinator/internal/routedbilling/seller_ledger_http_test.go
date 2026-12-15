@@ -32,7 +32,7 @@ func (s stubHTTPSTV) VerifyBaseTxInvalidated(context.Context, string, string, in
 	return s.v, s.err
 }
 
-func doSLReq(t *testing.T, svc *Service, m, tok, p string, body any) *httptest.ResponseRecorder {
+func doSLReq(t *testing.T, svc http.Handler, m, tok, p string, body any) *httptest.ResponseRecorder {
 	t.Helper()
 	raw, _ := json.Marshal(body)
 	req := httptest.NewRequest(m, SellerLedgerPrefix+p, bytes.NewReader(raw))
@@ -56,6 +56,11 @@ func TestSellerLedgerHTTPRoutesAndLifecycle(t *testing.T) {
 	}
 	rc := config.RewardsConfig{RateCard: map[string]config.RateCardEntry{"qwen-4-35b-a3b-uncensored": {PromptCreditsPerMtok: 4_000_000, CompletionCreditsPerMtok: 6_000_000}}, GlobalMultiplier: 1, ProviderShare: 0.9}
 	a, txh, t0 := func(c string) string { return "0x" + strings.Repeat(c, 40) }, func(c string) string { return "0x" + strings.Repeat(c, 64) }, time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	noHold := config.DefaultSellerLedgerConfig()
+	noHold.HoldHours = config.SellerLevelValues{} // payout mechanics only; holds are covered below
+	if err := store.SetSellerLedgerConfig(context.Background(), noHold); err != nil {
+		t.Fatal(err)
+	}
 	svc := New(Config{GatewayServiceToken: "svc-token-test", RewardsConfig: func() config.RewardsConfig { return rc }, SellerTransferVerifier: stubHTTPSTV{v: true}, SellerTreasuryAddress: a("9")}, store)
 	svc.now = func() time.Time { return t0 }
 	type m = map[string]any
@@ -153,4 +158,58 @@ func TestSellerLedgerHTTPRoutesAndLifecycle(t *testing.T) {
 	sp(pw, "s2", m{"amount_credits": 4_500_000}, 503, nil)
 	svc.cfg.SellerTransferVerifier = stubHTTPSTV{v: true}
 	sp(pc, "s2", m{"payout_id": p3.PayoutID, "tx_hash": tx3}, 200, nil)
+}
+
+func TestSellerLedgerHTTPTracksAndAuth(t *testing.T) {
+	rs, err := requestlog.OpenStore(filepath.Join(t.TempDir(), "sl2.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rs.Close() })
+	store, err := billing.NewStore(rs.DB())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const svcTok, opKey = "svc-token-test", "operator-key-test"
+	base := New(Config{GatewayServiceToken: svcTok}, store)
+	base.now = func() time.Time { return time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC) }
+	var svc http.Handler = WithSellerAccounts(base, opKey)
+	type m = map[string]any
+	call := func(method, tok, p string, body any, want int) string {
+		t.Helper()
+		rec := doSLReq(t, svc, method, tok, p, body)
+		if rec.Code != want {
+			t.Fatalf("%s %s: %d!=%d %s", method, p, rec.Code, want, rec.Body.String())
+		}
+		return rec.Body.String()
+	}
+	// track is operator-only: the Gateway service token never sets a track.
+	call(http.MethodPost, svcTok, "track", m{"seller_account_id": "p", "track": "partner", "reason": "x"}, 401)
+	call(http.MethodPost, "", "track", m{"seller_account_id": "p", "track": "partner", "reason": "x"}, 401)
+	// Gateway reads refuse the operator key and need GET.
+	call(http.MethodGet, opKey, "accounts", nil, 401)
+	call(http.MethodPost, svcTok, "config", m{}, 405)
+	if body := call(http.MethodGet, svcTok, "config", nil, 200); !strings.Contains(body, `"hold_hours":{"new":72,"established":24,"trusted":0}`) || !strings.Contains(body, `"payout_cap_24h_credits":{"new":25000000,"established":150000000,"trusted":500000000}`) {
+		t.Fatal(body)
+	}
+	if body := call(http.MethodPost, opKey, "track", m{"seller_account_id": "p", "track": "gold", "reason": "x"}, 400); !strings.Contains(body, "seller_track_invalid") {
+		t.Fatal(body)
+	}
+	if body := call(http.MethodPost, opKey, "track", m{"seller_account_id": "p", "track": "partner", "reason": "agreement", "payout_cap_24h_credits": 900_000_000}, 200); !strings.Contains(body, `"trust_level":null`) || !strings.Contains(body, `"payout_cap_24h_credits":900000000`) {
+		t.Fatal(body)
+	}
+	call(http.MethodPost, opKey, "track", m{"seller_account_id": "o", "track": "open", "reason": "self-serve"}, 200)
+	body := call(http.MethodGet, svcTok, "accounts", nil, 200)
+	for _, want := range []string{`{"seller_account_id":"o","track":"open","trust_level":"new","frozen":false}`, `{"seller_account_id":"p","track":"partner","trust_level":null,"frozen":false}`} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("accounts %s missing %s", body, want)
+		}
+	}
+	var sum billing.SellerEarningsSummary
+	if err := json.Unmarshal([]byte(call(http.MethodPost, svcTok, "summary", m{"seller_account_id": "o"}, 200)), &sum); err != nil || sum.Track != "open" || sum.HoldWindowHours != 72 || sum.PayoutCap24h != 25_000_000 || sum.NextMatureAtUTC != nil {
+		t.Fatalf("summary %+v %v", sum, err)
+	}
+	// An operator key equal to the service token authorizes nothing operator-only.
+	svc = WithSellerAccounts(base, svcTok)
+	call(http.MethodPost, svcTok, "track", m{"seller_account_id": "p", "track": "open", "reason": "x"}, 401)
 }

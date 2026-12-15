@@ -151,13 +151,13 @@ func newRoutedBillingHandler(cfg *config.Config, store *billing.Store, buyerServ
 	}
 	subLogger := logger.With().Str("subsystem", "routed_billing").Logger()
 	verifier, treasuryAddr := rt.verifier, rt.treasury
-	return routedbilling.New(routedbilling.Config{
+	return routedbilling.WithSellerAccounts(routedbilling.New(routedbilling.Config{
 		GatewayServiceToken:    cfg.Auth.GatewayServiceToken,
 		RewardsConfig:          buyerServer.CurrentRewardsConfig,
 		SellerTransferVerifier: verifier,
 		SellerTreasuryAddress:  treasuryAddr,
 		Logger:                 subLogger,
-	}, sellerLedgerForRoutes(cfg, store))
+	}, sellerLedgerForRoutes(cfg, store)), cfg.Auth.OperatorKey)
 }
 
 // sellerLedgerForRoutes makes the sponsored worker the only writer of
@@ -197,4 +197,43 @@ func withRoutedBilling(base http.Handler, handler http.Handler) http.Handler {
 	mux.Handle(routedbilling.SellerLedgerPrefix, handler)
 	mux.Handle("/", base)
 	return mux
+}
+
+// seedSellerPartnerTracks applies seller_ledger.partner_seed_accounts once
+// (SPEC-005 Appendix H.1) and logs any diff between that list and the
+// ledger's partner set, which only POST /internal/seller-ledger/track changes
+// afterwards. A failure leaves every unseeded seller open, the safe default.
+func seedSellerPartnerTracks(store *billing.Store, seed []string, logger zerolog.Logger) {
+	if store == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	sub := logger.With().Str("subsystem", "seller_ledger").Logger()
+	applied, partners, err := store.SeedSellerPartnerTracks(ctx, seed, time.Now().UTC())
+	if err != nil {
+		sub.Error().Err(err).Msg("seller partner seed failed; unseeded sellers stay on the open track")
+		return
+	}
+	inSeed, inLedger := map[string]bool{}, map[string]bool{}
+	for _, p := range seed {
+		inSeed[p] = true
+	}
+	var onlyLedger, onlySeed []string
+	for _, p := range partners {
+		inLedger[p] = true
+		if !inSeed[p] {
+			onlyLedger = append(onlyLedger, p)
+		}
+	}
+	for _, p := range seed {
+		if !inLedger[p] {
+			onlySeed = append(onlySeed, p)
+		}
+	}
+	ev := sub.Info()
+	if len(onlyLedger)+len(onlySeed) > 0 {
+		ev = sub.Warn()
+	}
+	ev.Bool("seed_applied", applied).Int("ledger_partners", len(partners)).Strs("partner_only_in_ledger", onlyLedger).Strs("partner_only_in_seed", onlySeed).Msg("seller ledger partner tracks")
 }

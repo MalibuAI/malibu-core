@@ -1,6 +1,6 @@
 # SPEC-056 - Seller API-Key & Quota Marketplace
 
-**Version:** 0.4.0
+**Version:** 0.4.1
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/MalibuAI/malibu-core/issues/212
@@ -9,7 +9,7 @@ Issue: https://github.com/MalibuAI/malibu-core/issues/212
 {
   "spec_id": "SPEC-056",
   "title": "Seller API-Key & Quota Marketplace",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "path": "specs/SPEC-056-seller-marketplace.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -45,7 +45,7 @@ needed.
 Out of scope: Mac provider onboarding (SPEC-003), hosted connectors, and any
 change to buyer pricing.
 
-### 1.1 Implementation status (v0.4.0)
+### 1.1 Implementation status (v0.4.1)
 
 | Area | Status | Where |
 |---|---|---|
@@ -61,7 +61,8 @@ change to buyer pricing.
 | Partner-only `self_serve` switch (`false` in prod) & `partner_accounts` | on `main` (v0.3.2); ledger track source pending | R003, R004, R006; `gateway/internal/config/seller_marketplace.go`, `gateway/internal/router/seller_api.go`, `gateway/internal/sellermarket/orderbook.go` |
 | Seller payout worker (broadcaster) | on `main`, off by default | R006; `coordinator/internal/payout/seller_worker.go` |
 | Console seller sign-in with a wallet (SIWE `ml_seller_` key in the browser) | not implemented; the routes exist, the Console does not call them | R003; `MalibuAI/malibu` `console/views/earn.js` |
-| Partner and open ledger tracks, trust levels, payout holds, ceilings | not implemented | R007; SPEC-005 Appendix H |
+| Partner and open ledger tracks, trust levels, payout holds, payout caps (Coordinator) | on `main`, not deployed; the moving-up job is pending | R007; SPEC-005 Appendix H.1; `coordinator/internal/billing/seller_accounts.go` |
+| Open-track daily ceilings, order book track sync (Gateway) | not implemented | R004, R007 |
 | Provider-account binding, leaked-key screening | not implemented | R008 |
 | Stolen-key reports, seller freeze, void of unpaid earnings | not implemented | R009; SPEC-005 Appendix H |
 
@@ -648,6 +649,10 @@ None yet.
 - Payout amounts use integer micro-USD credits (`1000000` = `$1.00`).
 
 ## 8. Changelog and history
+
+- 0.4.1 (2026-12-15): The Coordinator ledger part of R007 is on `main`
+  (SPEC-005 Appendix H.1 v0.6.43): tracks, levels, holds and payout caps.
+  Freeze, void, the moving-up job and the Gateway parts are pending.
 
 - 0.4.0 (2026-12-15): Wallet-first Console sellers: the Earn view signs a
   seller in with a SIWE wallet signature and needs no GitHub sign-in (R003).

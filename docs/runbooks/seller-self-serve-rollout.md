@@ -143,7 +143,10 @@ routing, but lifting the entry would let them route):
 
 Anyone holding a provider key can report it with
 `POST /v1/seller/reports/stolen-key` `{"provider_id", "api_key"}`. The answer
-is always `202 {"received": true}`; the work runs after it. When any seller
+is `202 {"received": true}` whether or not the key is listed; the work runs
+after it. Only load refuses a well-formed report: `429` over the per-IP or
+per-net budget, `503 reports_busy` with 16 reports recording or during
+shutdown (watch `gateway_seller_key_reports_busy_total`). When any seller
 holds or once held the key (deleting the offer does not hide it), its offers
 go `system:reported`, the key is deny-listed, and each holder without a case
 for that key gets one:

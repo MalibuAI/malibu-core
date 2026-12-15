@@ -44,7 +44,7 @@ const (
 
 // sellerReportMetrics count stolen-key report outcomes for /metrics.
 var sellerReportMetrics struct {
-	received, opened, frozen, paged, recordFailed, freezeRetry atomic.Int64
+	received, busy, opened, frozen, paged, recordFailed, freezeRetry atomic.Int64
 }
 
 // reportWorker runs stolen-key report work: one pass at a time, woken by
@@ -52,7 +52,8 @@ var sellerReportMetrics struct {
 type reportWorker struct {
 	mu       sync.Mutex
 	inFlight atomic.Int64
-	wg       sync.WaitGroup
+	wg       sync.WaitGroup // report recorders and worker passes
+	closing  atomic.Bool    // set by DrainSellerReports: no new work
 	once     sync.Once
 	wake     chan struct{}
 	limitMu  sync.Mutex
@@ -162,9 +163,20 @@ func (s *Server) handleSellerStolenKeyReport(w http.ResponseWriter, r *http.Requ
 	}
 	fp := sm.Vault.KeyFingerprint(req.APIKey)
 	req.APIKey = ""
+	// Load, never the key, can refuse a well-formed report: 503 while
+	// shutting down or with too many reports recording (the reporter
+	// retries).
+	busy := func() {
+		sellerReportMetrics.busy.Add(1)
+		writeError(w, http.StatusServiceUnavailable, "server_error", "reports_busy", "Too many reports in progress, try again shortly")
+	}
+	if sm.reportWork.closing.Load() {
+		busy()
+		return
+	}
 	if sm.reportWork.inFlight.Add(1) > sellerReportMaxInFlight {
 		sm.reportWork.inFlight.Add(-1)
-		writeError(w, http.StatusServiceUnavailable, "server_error", "reports_busy", "Too many reports in progress, try again shortly")
+		busy()
 		return
 	}
 	sellerReportMetrics.received.Add(1)
@@ -319,7 +331,12 @@ func (s *Server) StartSellerReportWorker(ctx context.Context, sm *SellerMarket) 
 			case <-t.C:
 			case <-wake:
 			}
+			if sm.reportWork.closing.Load() {
+				return
+			}
+			sm.reportWork.wg.Add(1)
 			func() {
+				defer sm.reportWork.wg.Done()
 				defer recoverSellerReport("worker")
 				wctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 				defer cancel()
@@ -329,12 +346,14 @@ func (s *Server) StartSellerReportWorker(ctx context.Context, sm *SellerMarket) 
 	}()
 }
 
-// DrainSellerReports waits up to timeout for report goroutines still
-// recording, so shutdown does not close the store under them.
+// DrainSellerReports stops new report work (the route answers 503) and
+// waits up to timeout for recorders and a running worker pass, so shutdown
+// does not close the store under them.
 func (s *Server) DrainSellerReports(sm *SellerMarket, timeout time.Duration) {
 	if sm == nil {
 		return
 	}
+	sm.reportWork.closing.Store(true)
 	done := make(chan struct{})
 	go func() { sm.reportWork.wg.Wait(); close(done) }()
 	select {

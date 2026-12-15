@@ -603,7 +603,11 @@ are owned by SPEC-005 Appendix H.
   only to compute its fingerprint and MUST then be discarded: never stored,
   logged or returned.
 - **No disclosure.** The response MUST be `202 {"received": true}` whether or
-  not the key was listed, so the route cannot be used to test keys.
+  not the key was listed, so the route cannot be used to test keys. Only
+  load, never the key, may refuse a well-formed report: `429 rate_limited`
+  over the per-IP or per-net budget and `503 reports_busy` while too many
+  reports are recording or the Gateway is shutting down; the reporter
+  retries.
 - **On a match**, within one order-book reload, for every seller: every offer
   with that fingerprint goes inactive with status `system:reported`, the
   fingerprint goes on the deny list (R008), a retained report-history record

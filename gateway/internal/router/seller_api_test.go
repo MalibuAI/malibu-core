@@ -1037,6 +1037,12 @@ func TestSellerStolenKeyReportRoute(t *testing.T) {
 	if !limited {
 		t.Fatal("report route not rate limited")
 	}
+	// Once shutdown drains report work, new reports get 503, not a 202
+	// that could be lost.
+	e.srv.DrainSellerReports(e.sm, time.Second)
+	if status, out := e.doWith(t, http.MethodPost, "/v1/seller/reports/stolen-key", "", map[string]string{"X-Real-IP": "192.0.2.77"}, map[string]any{"provider_id": e.provider, "api_key": "sk-provider-other-0123456789"}); status != http.StatusServiceUnavailable || errCode(out) != "reports_busy" {
+		t.Fatalf("report during shutdown: %d %v", status, out)
+	}
 }
 
 // The report worker: a partner refusal and an imported key need review, a

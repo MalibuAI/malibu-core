@@ -1891,9 +1891,11 @@ PY
 # coordinator admitted before activation (the validated `admitted` set this
 # reload was proven to keep, plus the live release) fails. Rejections of
 # catalogs that were already inadmissible are chronic: logged, not failed.
-# No catalog-unavailable increase either.
+# No catalog-unavailable increase either, except up to the acknowledged
+# uncovered provider count for catalogs explicitly covered by
+# CATALOG_WINDOW_OVERRIDE_REASON (logged for diagnostics).
 ev_d_watch() {
-  local end=$((SECONDS + WATCH_SECONDS)) verdict chronic=""
+  local end=$((SECONDS + WATCH_SECONDS)) verdict chronic="" overridden_unavail=""
   log "evidence (d): watching for ${WATCH_SECONDS}s (poll ${POLL_SECONDS}s)"
   while :; do
     journal_since "$T_HUP" "$WORK/journal-watch.txt" || { ev_fail d "cannot read the coordinator journal"; return 1; }
@@ -1925,19 +1927,63 @@ PY
     [ -z "$verdict" ] || chronic="$verdict"
     fetch_poolz "$WORK/poolz-watch.json" || { ev_fail d "coordinator /poolz unreachable during the watch"; return 1; }
     unavailable_counts "$WORK/poolz-watch.json" >"$WORK/unavailable-now.json"
-    verdict="$(python3 - "$WORK/unavailable-before.json" "$WORK/unavailable-now.json" <<'PY'
+    verdict="$(python3 - "$WORK/unavailable-before.json" "$WORK/unavailable-now.json" "$AA_COVERAGE_OVERRIDE" "$WORK/coverage.json" <<'PY'
 import json, sys
-before, now = json.load(open(sys.argv[1])), json.load(open(sys.argv[2]))
-up = sorted(k for k, n in now.items() if n > before.get(k, 0))
+before_path, now_path, override_flag, coverage_path = sys.argv[1:]
+before_raw, now_raw = json.load(open(before_path)), json.load(open(now_path))
+def norm_counts(d):
+    out = {}
+    for raw_k, v in d.items():
+        rid_part, sep, sha_part = raw_k.partition("|")
+        nk = f"{rid_part}|{sha_part.lower()}" if sep else raw_k
+        out[nk] = out.get(nk, 0) + v
+    return out
+before, now = norm_counts(before_raw), norm_counts(now_raw)
+overridden = {}
+if override_flag == "1":
+    try:
+        cov = json.load(open(coverage_path))
+    except (OSError, ValueError) as exc:
+        print(f"cannot read window coverage under override: {exc}"); raise SystemExit(1)
+    uncovered = cov.get("uncovered") if isinstance(cov, dict) else None
+    if not isinstance(uncovered, list):
+        print("malformed window coverage JSON under override"); raise SystemExit(1)
+    for entry in uncovered:
+        if not isinstance(entry, dict):
+            print("malformed uncovered entry under override"); raise SystemExit(1)
+        rid, sha, prov = entry.get("release_id"), entry.get("sha"), entry.get("providers")
+        if not isinstance(rid, str) or not rid or not isinstance(sha, str) or not sha or isinstance(prov, bool) or not isinstance(prov, int) or prov < 0:
+            print("malformed uncovered provider bound under override"); raise SystemExit(1)
+        k = f"{rid}|{sha.lower()}"
+        overridden[k] = overridden.get(k, 0) + prov
+up, diag = [], []
+for k, n in sorted(now.items()):
+    b = before.get(k, 0)
+    # autotune_window.advertised_catalogs counts all /poolz providers advertising
+    # (rid, sha) regardless of hash_status, so overridden[k] bounds total
+    # unavailable sessions (pre-existing + newly flipped), never b + overridden[k].
+    ceiling = max(b, overridden.get(k, 0))
+    if n > ceiling:
+        up.append(f"{k} ({b}->{n})")
+    elif n > b:
+        diag.append(f"{k} ({b}->{n}, allowed<={ceiling})")
 if up:
-    print("catalog-unavailable sessions increased for " + ", ".join("%s (%d->%d)" % (k, before.get(k, 0), now[k]) for k in up)); raise SystemExit(1)
+    print("catalog-unavailable sessions increased for " + ", ".join(up)); raise SystemExit(1)
+if diag:
+    print("overridden uncovered catalog(s): " + ", ".join(diag))
 PY
 )" || { ev_fail d "$verdict"; return 1; }
+    [ -z "$verdict" ] || overridden_unavail="$verdict"
     [ "$SECONDS" -lt "$end" ] || break
     sleep "$POLL_SECONDS"
   done
   [ -z "$chronic" ] || log "evidence (d): diagnostic only, not a failure: catalog_incompatible $chronic"
-  log "evidence (d): no catalog_incompatible for an admissible catalog and no catalog-unavailable increase for ${WATCH_SECONDS}s"
+  if [ -n "$overridden_unavail" ]; then
+    log "evidence (d): diagnostic only, not a failure: catalog-unavailable $overridden_unavail"
+    log "evidence (d): no catalog_incompatible for an admissible catalog and no unacknowledged catalog-unavailable increase for ${WATCH_SECONDS}s"
+  else
+    log "evidence (d): no catalog_incompatible for an admissible catalog and no catalog-unavailable increase for ${WATCH_SECONDS}s"
+  fi
 }
 
 # C6: keep the failed release retained ONLY if it passed integrity + (a)/(b),

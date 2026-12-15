@@ -497,7 +497,13 @@ def pool():
                 "catalog_candidate_sha256": cs["digest"], "hash_status": "hash_verified", "routing_eligible": True,
                 "model_id": os.environ["CCR_CANARY_KEY"], "model_hash": "cc" * 32}]
     if c("poolz-extra.json"):
-        entries += json.load(open(os.path.join(ctl, "poolz-extra.json")))
+        extra = json.load(open(os.path.join(ctl, "poolz-extra.json")))
+        if c("poolz-extra-unavailable-after-hup") and state["hups"] >= 1:
+            extra = [{**e, "hash_status": "catalog_unavailable"} for e in extra]
+        entries += extra
+    if c("poolz-extra-unavailable-extra") and state["hups"] >= 1:
+        entries.append({"provider_id": "p9-second", "catalog_release_id": "ghost-release",
+                        "catalog_candidate_sha256": "ee" * 32, "hash_status": "catalog_unavailable"})
     # A provider that connects after the preflight's two /poolz reads (the (e)
     # owed check and coverage): seen first by the deploy's reads under the lease.
     state["poolz_reads"] = state.get("poolz_reads", 0) + 1
@@ -1213,6 +1219,60 @@ assert set(rec["live"]) == {"target", "release_id"} and rec["live"]["release_id"
 assert rec["commit"], rec
 PY
 note "ok: deploy with override appends catalog-window-overrides.jsonl"
+
+# Regression: when CATALOG_WINDOW_OVERRIDE_REASON covers an uncovered catalog,
+# its providers flipping hash_verified -> catalog_unavailable after HUP must be
+# tolerated up to the acknowledged provider count; an unoverridden catalog
+# becoming unavailable or exceeding the acknowledged count must still fail (d).
+setup_env
+printf '[{"provider_id":"p9","catalog_release_id":"ghost-release","catalog_candidate_sha256":"%s","hash_status":"hash_verified"}]\n' \
+  "$(printf 'ee%.0s' $(seq 1 32))" >"$CCR_TEST_CTL/poolz-extra.json"
+touch "$CCR_TEST_CTL/poolz-extra-unavailable-after-hup"
+export CATALOG_WINDOW_OVERRIDE_REASON="ghost provider retired per ops ticket"
+run deploy
+[ "$RC" -eq 0 ] || fail "deploy with override must tolerate overridden catalog flipping catalog_unavailable (rc=$RC): $(tail -n 30 "$T/out") $(tail -n 20 "$T/err")"
+grep -q 'diagnostic only, not a failure: catalog-unavailable overridden uncovered catalog(s): ghost-release|' "$T/out" ||
+  fail "overridden catalog-unavailable flip must be logged for diagnostics: $(tail -n 20 "$T/out")"
+grep -q 'no unacknowledged catalog-unavailable increase' "$T/out" ||
+  fail "override summary log must state no unacknowledged catalog-unavailable increase: $(tail -n 20 "$T/out")"
+unset CATALOG_WINDOW_OVERRIDE_REASON
+note "ok: deploy with override tolerates acknowledged uncovered catalog flipping catalog_unavailable"
+
+setup_env
+printf '[{"provider_id":"p9a","catalog_release_id":"ghost-release","catalog_candidate_sha256":"%s","hash_status":"catalog_unavailable"},{"provider_id":"p9b","catalog_release_id":"ghost-release","catalog_candidate_sha256":"%s","hash_status":"hash_verified"}]\n' \
+  "$(printf 'ee%.0s' $(seq 1 32))" "$(printf 'EE%.0s' $(seq 1 32))" >"$CCR_TEST_CTL/poolz-extra.json"
+touch "$CCR_TEST_CTL/poolz-extra-unavailable-after-hup"
+export CATALOG_WINDOW_OVERRIDE_REASON="ghost provider retired per ops ticket"
+run deploy
+[ "$RC" -eq 0 ] || fail "deploy with pre-existing unavailable + newly flipped overridden provider must succeed (rc=$RC): $(tail -n 30 "$T/out") $(tail -n 20 "$T/err")"
+grep -q '(1->2, allowed<=2)' "$T/out" ||
+  fail "pre-existing unavailable + new flip must log (1->2, allowed<=2): $(tail -n 20 "$T/out")"
+unset CATALOG_WINDOW_OVERRIDE_REASON
+note "ok: deploy with pre-existing unavailable provider bounds total to max(before, uncovered.providers)"
+
+setup_env
+printf '[{"provider_id":"p9","catalog_release_id":"ghost-release","catalog_candidate_sha256":"%s","hash_status":"hash_verified"}]\n' \
+  "$(printf 'ee%.0s' $(seq 1 32))" >"$CCR_TEST_CTL/poolz-extra.json"
+touch "$CCR_TEST_CTL/poolz-unavailable-after-hup"
+export CATALOG_WINDOW_OVERRIDE_REASON="ghost provider retired per ops ticket"
+run deploy
+[ "$RC" -eq 4 ] && grep -q "EVIDENCE (d) FAILED" "$T/out" && grep -q "catalog-unavailable sessions increased" "$T/out" ||
+  fail "unoverridden catalog-unavailable increase under override must fail (d) (rc=$RC): $(tail -n 20 "$T/out")"
+live_unchanged "unoverridden catalog-unavailable under override"
+unset CATALOG_WINDOW_OVERRIDE_REASON
+note "ok: unoverridden catalog-unavailable increase still fails evidence (d) under override"
+
+setup_env
+printf '[{"provider_id":"p9","catalog_release_id":"ghost-release","catalog_candidate_sha256":"%s","hash_status":"hash_verified"}]\n' \
+  "$(printf 'ee%.0s' $(seq 1 32))" >"$CCR_TEST_CTL/poolz-extra.json"
+touch "$CCR_TEST_CTL/poolz-extra-unavailable-after-hup" "$CCR_TEST_CTL/poolz-extra-unavailable-extra"
+export CATALOG_WINDOW_OVERRIDE_REASON="ghost provider retired per ops ticket"
+run deploy
+[ "$RC" -eq 4 ] && grep -q "EVIDENCE (d) FAILED" "$T/out" && grep -q 'catalog-unavailable sessions increased for ghost-release|' "$T/out" ||
+  fail "overridden catalog exceeding acknowledged provider count must fail (d) (rc=$RC): $(tail -n 20 "$T/out")"
+live_unchanged "overridden catalog exceeded bound"
+unset CATALOG_WINDOW_OVERRIDE_REASON
+note "ok: overridden catalog exceeding acknowledged provider count fails evidence (d)"
 
 setup_env; printf '# pending edit\n' >>"$CCR_FAKE/opt/macprovider/coordinator.yaml"; expect_no_go "yaml content drift" config_applied
 setup_env

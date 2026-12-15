@@ -29,7 +29,8 @@ func (c *testClock) add(d time.Duration) {
 func newTestBook(t *testing.T) (*OrderBook, *Store, *testClock) {
 	t.Helper()
 	s := openTestStore(t)
-	clk := &testClock{t: time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC)}
+	now := time.Now().UTC()
+	clk := &testClock{t: time.Date(now.Year(), now.Month(), now.Day(), 10, 0, 0, 0, time.UTC)}
 	b := NewOrderBook(s, NewTestVault(t), &fakeWallets{all: testPayoutAddr, addrs: map[string]string{}}, 0)
 	b.SetClock(clk.now)
 	return b, s, clk

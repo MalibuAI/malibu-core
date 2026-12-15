@@ -200,31 +200,38 @@ func TestStoreDailySpendRollover(t *testing.T) {
 	s := openTestStore(t)
 	o := testOffer("off_1", "acct_a", "fp1")
 	o.CapDailyCredits = CreditsPerUSD
-	if _, err := s.CreateOffer(ctx, o); err != nil {
+	created, err := s.CreateOffer(ctx, o)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, got, _ := s.AddOfferDailySpend(ctx, "off_1", "2026-12-14", 400_000); got != 400_000 {
+	day1 := created.DailySpentDay
+	t1, err := time.Parse(time.DateOnly, day1)
+	if err != nil {
+		t.Fatalf("parse DailySpentDay %q: %v", day1, err)
+	}
+	day2 := t1.AddDate(0, 0, 1).Format(time.DateOnly)
+	if _, got, _ := s.AddOfferDailySpend(ctx, "off_1", day1, 400_000); got != 400_000 {
 		t.Fatalf("spend = %d", got)
 	}
-	if _, got, _ := s.AddOfferDailySpend(ctx, "off_1", "2026-12-14", 100_000); got != 500_000 {
+	if _, got, _ := s.AddOfferDailySpend(ctx, "off_1", day1, 100_000); got != 500_000 {
 		t.Fatalf("spend = %d", got)
 	}
 	got, _ := s.GetOffer(ctx, "off_1")
-	if rem := got.RemainingDailyCapCredits("2026-12-14"); rem != 500_000 {
+	if rem := got.RemainingDailyCapCredits(day1); rem != 500_000 {
 		t.Fatalf("remaining = %d", rem)
 	}
-	if rem := got.RemainingDailyCapCredits("2026-12-15"); rem != CreditsPerUSD {
+	if rem := got.RemainingDailyCapCredits(day2); rem != CreditsPerUSD {
 		t.Fatalf("remaining next day = %d", rem)
 	}
-	if _, got, _ := s.AddOfferDailySpend(ctx, "off_1", "2026-12-15", 7); got != 7 {
+	if _, got, _ := s.AddOfferDailySpend(ctx, "off_1", day2, 7); got != 7 {
 		t.Fatalf("rollover spend = %d", got)
 	}
 	// A late write for an earlier day never moves the day back or wipes spend.
-	if day, got, _ := s.AddOfferDailySpend(ctx, "off_1", "2026-12-14", 3); day != "2026-12-15" || got != 10 {
+	if day, got, _ := s.AddOfferDailySpend(ctx, "off_1", day1, 3); day != day2 || got != 10 {
 		t.Fatalf("stale-day spend = %s %d", day, got)
 	}
 	for _, bad := range []int64{-1, MaxCapDailyCredits + 1} {
-		if _, _, err := s.AddOfferDailySpend(ctx, "off_1", "2026-12-15", bad); !errors.Is(err, ErrInvalidOffer) {
+		if _, _, err := s.AddOfferDailySpend(ctx, "off_1", day2, bad); !errors.Is(err, ErrInvalidOffer) {
 			t.Fatalf("delta %d: %v", bad, err)
 		}
 	}
@@ -232,12 +239,12 @@ func TestStoreDailySpendRollover(t *testing.T) {
 		t.Fatalf("bad day: %v", err)
 	}
 	for i := 0; i < 3; i++ {
-		_, _, _ = s.AddOfferDailySpend(ctx, "off_1", "2026-12-15", MaxCapDailyCredits)
+		_, _, _ = s.AddOfferDailySpend(ctx, "off_1", day2, MaxCapDailyCredits)
 	}
 	if _, err := s.ListActiveOffers(ctx); err != nil {
 		t.Fatalf("saturated spend broke reload: %v", err)
 	}
-	if _, _, err := s.AddOfferDailySpend(ctx, "gone", "2026-12-15", 1); !errors.Is(err, ErrOfferNotFound) {
+	if _, _, err := s.AddOfferDailySpend(ctx, "gone", day2, 1); !errors.Is(err, ErrOfferNotFound) {
 		t.Fatalf("missing offer: %v", err)
 	}
 }

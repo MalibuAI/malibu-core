@@ -65,6 +65,7 @@ x-malibu-templates:
       key_hash: hmac_sha256
       key_hash_secret: env:MACPROVIDER_KEY_HASH_SECRET
       github_oauth_enabled: true
+      google_oauth_enabled: true
       email_magic_link_enabled: false
       oauth:
         return_to_allowlist:
@@ -72,6 +73,7 @@ x-malibu-templates:
           - https://www.malibu.tech/console/auth/callback.html
         callback_allowlist:
           - https://api.malibu.tech/auth/github/callback
+          - https://api.malibu.tech/auth/google/callback
         github:
           client_id: env:GITHUB_OAUTH_CLIENT_ID
           client_secret: env:GITHUB_OAUTH_CLIENT_SECRET
@@ -79,6 +81,12 @@ x-malibu-templates:
           token_url: https://github.com/login/oauth/access_token
           user_url: https://api.github.com/user
           emails_url: https://api.github.com/user/emails
+        google:
+          client_id: env:GOOGLE_OAUTH_CLIENT_ID
+          client_secret: env:GOOGLE_OAUTH_CLIENT_SECRET
+          authorize_url: https://accounts.google.com/o/oauth2/v2/auth
+          token_url: https://oauth2.googleapis.com/token
+          userinfo_url: https://openidconnect.googleapis.com/v1/userinfo
       demo:
         signing_secret: env:MACPROVIDER_DEMO_SIGNING_SECRET
       wholesale_account_ids:
@@ -99,6 +107,9 @@ x-malibu-templates:
       github_signup_accounts_per_ip_per_day: 20
       github_signup_accounts_per_subnet_per_day: 40
       github_signup_global_per_day: 2000
+      google_signup_accounts_per_ip_per_day: 20
+      google_signup_accounts_per_subnet_per_day: 40
+      google_signup_global_per_day: 2000
       wallet_signup_accounts_per_ip_per_day: 10
       wallet_signup_accounts_per_subnet_per_day: 40
       wallet_signup_global_per_day: 1000
@@ -570,9 +581,9 @@ services:
       driver: none
 
   gateway:
-    # image-source-commit: ab818eec04bfa0764a59774047206dbf3a29576c
-    # image-inputs-id: b02d920b3a4ca5571f1620414bc2150f294d3aac1e047551076d212014af87b6
-    image: &gateway_image ghcr.io/malibuai/malibu-core-gateway@sha256:49eb03d3c8a657b699981bf99b7013c4fec0bc6492e74ca67f4e234261127bed
+    # image-source-commit: 2d453d9cdfa60a8d40903f354521dbdc109c07fa
+    # image-inputs-id: a8dd143711221d2eaa11601c57211cf3c4757f395042d29ece575c77752c951c
+    image: &gateway_image ghcr.io/malibuai/malibu-core-gateway@sha256:cd378dd9bc4836d55668cbac6429b784194859d111ebbb10d9313859c61ddd70
     command: ["-config", "/etc/malibu/gateway.yaml"]
     depends_on:
       config-init:
@@ -593,6 +604,8 @@ services:
       MACPROVIDER_DEMO_SIGNING_SECRET: ${MACPROVIDER_DEMO_SIGNING_SECRET:?required}
       GITHUB_OAUTH_CLIENT_ID: ${GITHUB_OAUTH_CLIENT_ID:?required}
       GITHUB_OAUTH_CLIENT_SECRET: ${GITHUB_OAUTH_CLIENT_SECRET:?required}
+      GOOGLE_OAUTH_CLIENT_ID: ${GOOGLE_OAUTH_CLIENT_ID:?required}
+      GOOGLE_OAUTH_CLIENT_SECRET: ${GOOGLE_OAUTH_CLIENT_SECRET:?required}
       MALIBU_ROUTER_API_KEY: ${MALIBU_ROUTER_API_KEY:?required}
       MALIBU_ROUTER_CACHE_SECRET: ${MALIBU_ROUTER_CACHE_SECRET:?required}
       MALIBU_RELAY_API_KEY: ${MALIBU_RELAY_API_KEY:?required}
@@ -660,8 +673,8 @@ services:
       driver: none
 
   tee-router:
-    # image-source-commit: ab818eec04bfa0764a59774047206dbf3a29576c
-    # image-inputs-id: b02d920b3a4ca5571f1620414bc2150f294d3aac1e047551076d212014af87b6
+    # image-source-commit: 2d453d9cdfa60a8d40903f354521dbdc109c07fa
+    # image-inputs-id: a8dd143711221d2eaa11601c57211cf3c4757f395042d29ece575c77752c951c
     image: ghcr.io/malibuai/malibu-core-tee-router@sha256:ad3750c4414f64ea0b2179413e7a2b7f9cdd06c9f37704a42f6e0edae33f35b3
     depends_on:
       netns:

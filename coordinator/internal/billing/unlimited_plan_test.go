@@ -55,6 +55,8 @@ func TestUnlimitedCoveredModelExcludesVariants(t *testing.T) {
 	for _, m := range []string{
 		"deepseek/deepseek-v4.1-flash-1214",
 		"deepseek-v4.1-flash-1214",
+		"deepseek/deepseek-v4.1-flash-1214-uncensored",
+		"deepseek-v4.1-flash-1214-uncensored",
 		"deepseek/deepseek-v4.1-flash-uncensored",
 		"deepseek-v4.1-flash-uncensored",
 		"deepseek/deepseek-v4.1-flash-uncensored-tee",

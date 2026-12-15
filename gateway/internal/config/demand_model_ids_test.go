@@ -21,7 +21,7 @@ func TestKnownDemandModelIDMatchesCatalogSpellings(t *testing.T) {
 		"moonshotai/kimi-k3", "deepseek/deepseek-v4.1-flash", "deepseek/deepseek-v4.1-flash-1214", "deepseek-v4.1-flash-1214", "deepseek/deepseek-v4-pro-0813",
 		"moonshotai/kimi-k3.1-pro", "deepseek/deepseek-v4.1-flash-uncensored-tee",
 		"Qwen/Qwen3-8B", "Qwen/Qwen3-14B", "qwen/qwen3-14b", "Qwen/Qwen3-32B-FP8", "qwen3-32b-fp8",
-		"llama", "test-model",
+		"deepseek/deepseek-v4.1-flash-1214-uncensored", "deepseek-v4.1-flash-1214-uncensored", "llama", "test-model",
 	} {
 		if !KnownDemandModelID(model) {
 			t.Errorf("%q must be a known demand model id", model)

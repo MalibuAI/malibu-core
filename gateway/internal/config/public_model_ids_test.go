@@ -59,6 +59,7 @@ func TestPublicModelIDsResolveToCatalogKeys(t *testing.T) {
 		"qwen3-coder-30b":                "qwen3-coder-30b-a3b-instruct",
 		"qwen3.6-35b":                    "qwen3.6-35b-a3b",
 		"dolphin-mistral-24b-venice":     "cognitivecomputations/dolphin-mistral-24b-venice-edition",
+		"deepseek-v4.1-flash-1214-uncensored": "deepseek/deepseek-v4.1-flash-1214-uncensored",
 	}
 	for public, want := range cases {
 		for _, spelling := range []string{public, "malibu/" + public} {

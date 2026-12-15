@@ -1,0 +1,21 @@
+id = "deepseek/deepseek-v4.1-flash-1214-uncensored"
+public_id = "deepseek-v4.1-flash-1214-uncensored"
+display_name = "DeepSeek V4.1 Flash 1214 Uncensored"
+owned_by = "deepseek"
+created = 1797299297
+aliases = []
+context_window = 1000000
+max_output_tokens = 65536
+trust_tier = "routed"
+uncensored = true
+status = "active"
+
+[capabilities]
+vision = false
+tools = true
+custom_tools = false
+reasoning = true
+supported_reasoning_efforts = ["low", "medium", "high"]
+reasoning_effort_map = {}
+reasoning_field = "reasoning_content"
+response_format = true

@@ -798,7 +798,7 @@ func (b *OrderBook) RecordFailure(ctx context.Context, offerID string, statusCod
 		}
 		return Offer{}, err
 	}
-	b.putCachedIfUnchanged(o, startGen)
+	b.putStored(ctx, o, startGen)
 	return o, nil
 }
 
@@ -816,7 +816,7 @@ func (b *OrderBook) RecordSuccess(ctx context.Context, offerID string) error {
 		return err
 	}
 	if recovered || o.Status != OfferStatusActive {
-		b.putCachedIfUnchanged(o, startGen)
+		b.putStored(ctx, o, startGen)
 	}
 	return nil
 }
@@ -891,19 +891,9 @@ func (b *OrderBook) Refresh(ctx context.Context, offerID string) error {
 	if err != nil {
 		return err
 	}
-	if o.Status == OfferStatusActive {
-		// R008: a listed key never routes, even if an older image
-		// reactivated its offer.
-		denied, err := b.store.IsDenied(ctx, o.KeyFingerprint)
-		if err != nil {
-			b.dropCached(offerID) // fail closed until the next reload
-			return err
-		}
-		if denied {
-			o.Status = OfferStatusReported
-		}
+	if err := b.putStored(ctx, o, startGen); err != nil {
+		return err
 	}
-	b.putCachedIfUnchanged(o, startGen)
 	b.mu.RLock()
 	_, known := b.wallet[o.SellerAccountID]
 	b.mu.RUnlock()
@@ -927,6 +917,25 @@ func (b *OrderBook) dropCached(offerID string) {
 func (b *OrderBook) dropCachedLocked(offerID string) {
 	b.touchLocked(offerID)
 	b.removeLocked(offerID)
+}
+
+// putStored caches o, read from the Store at startGen. R008: an active
+// offer whose key is deny-listed never routes, even if an older image
+// reactivated it; a failed deny lookup drops it (fail closed) until the
+// next reload.
+func (b *OrderBook) putStored(ctx context.Context, o Offer, startGen uint64) error {
+	if o.Status == OfferStatusActive {
+		denied, err := b.store.IsDenied(ctx, o.KeyFingerprint)
+		if err != nil {
+			b.dropCached(o.ID)
+			return err
+		}
+		if denied {
+			o.Status = OfferStatusReported
+		}
+	}
+	b.putCachedIfUnchanged(o, startGen)
+	return nil
 }
 
 // putCachedIfUnchanged applies o, read from the Store at startGen. A newer

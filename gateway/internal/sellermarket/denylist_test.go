@@ -103,3 +103,37 @@ func TestCredentialDenyListStore(t *testing.T) {
 		}
 	}
 }
+
+// R008 order book: Refresh and health write-backs never cache an active
+// offer whose key is listed (an older image may have reactivated it).
+func TestOrderBookSkipsDeniedKeys(t *testing.T) {
+	ctx := context.Background()
+	b, s, clk := newTestBook(t)
+	mustCreate(t, s, testOffer("off_1", "acct_a", "fpleak"))
+	if err := b.Reload(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := ids(b.SelectOffers([]string{"gpt-5.1"}, "")); len(got) != 1 {
+		t.Fatalf("before import = %v", got)
+	}
+	if _, err := s.ImportDenied(ctx, []string{"fpleak"}, clk.now()); err != nil {
+		t.Fatal(err)
+	}
+	// An older image sets the offer back to active.
+	if _, err := s.db.ExecContext(ctx, `UPDATE seller_offers SET status = 'active' WHERE id = 'off_1'`); err != nil {
+		t.Fatal(err)
+	}
+	for name, step := range map[string]func() error{
+		"refresh": func() error { return b.Refresh(ctx, "off_1") },
+		"success": func() error { return b.RecordSuccess(ctx, "off_1") },
+		"failure": func() error { _, err := b.RecordFailure(ctx, "off_1", 500, "x"); return err },
+		"reload":  func() error { return b.Reload(ctx) },
+	} {
+		if err := step(); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if got := ids(b.SelectOffers([]string{"gpt-5.1"}, "")); len(got) != 0 {
+			t.Fatalf("after %s a listed key routes: %v", name, got)
+		}
+	}
+}

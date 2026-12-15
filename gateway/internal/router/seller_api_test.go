@@ -874,8 +874,19 @@ func TestSellerDenyListRoutes(t *testing.T) {
 
 	op := e.srv.cfg.Coordinator.OperatorKey
 	imp := map[string]any{"api_keys": []string{sellerAPIKey}}
-	if status, _ := e.do(t, http.MethodPost, "/admin/seller/denylist", e.console, imp); status != http.StatusUnauthorized && status != http.StatusForbidden {
-		t.Fatalf("import without operator auth: %d", status)
+	for _, c := range []struct {
+		method, path string
+		body         any
+	}{
+		{http.MethodPost, "/admin/seller/denylist", imp},
+		{http.MethodGet, "/admin/seller/denylist", nil},
+		{http.MethodPost, "/admin/seller/denylist/remove", map[string]any{"key_fingerprint": "x", "reason": "y"}},
+	} {
+		for _, key := range []string{"", e.console} {
+			if status, _ := e.do(t, c.method, c.path, key, c.body); status != http.StatusUnauthorized && status != http.StatusForbidden {
+				t.Fatalf("%s %s without operator auth: %d", c.method, c.path, status)
+			}
+		}
 	}
 	if status, out := e.do(t, http.MethodPost, "/admin/seller/denylist", op, map[string]any{"api_keys": []string{"short"}}); status != http.StatusBadRequest {
 		t.Fatalf("bad import: %d %v", status, out)

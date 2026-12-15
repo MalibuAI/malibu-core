@@ -179,7 +179,18 @@ func (s *Server) handleSellerEarnings(w http.ResponseWriter, r *http.Request, sm
 		"in_flight_usdc": creditsUSD(sum.InFlightCredits), "paid_usdc": creditsUSD(sum.PaidCredits),
 		"total_earned_usdc": creditsUSD(sum.TotalEarned), "today_earned_usd": creditsUSD(today), "today_earned_partial": partial,
 		"today_cap_usd": creditsUSD(capCredits), "today_cap_unlimited": uncapped, "recent_requests": len(feed), "feed": feed,
+		"hold_window_hours": sum.HoldWindowHours, "next_mature_at_utc": sum.NextMatureAtUTC, "voided_usdc": creditsUSD(sum.VoidedCredits),
+		"track": sum.Track, "trust_level": sum.TrustLevel, "frozen": sum.Frozen, "frozen_code": frozenCode(sum.Frozen),
 	})
+}
+
+// frozenCode is the only freeze detail sellers see (SPEC-056-R009): the
+// operator's free-text reason stays internal.
+func frozenCode(frozen bool) any {
+	if frozen {
+		return "seller_frozen"
+	}
+	return nil
 }
 
 func (s *Server) handleSellerPayouts(w http.ResponseWriter, r *http.Request, sm *SellerMarket, a sellerAuth) {
@@ -204,7 +215,7 @@ func (s *Server) handleSellerPayouts(w http.ResponseWriter, r *http.Request, sm 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"available_usdc": creditsUSD(sum.AvailableCredits), "in_flight_usdc": creditsUSD(sum.InFlightCredits),
 		"paid_usdc": creditsUSD(sum.PaidCredits), "min_payout_usdc": creditsUSD(sum.MinPayoutCredits),
-		"payout_address": payout, "history": history,
+		"payout_address": payout, "history": history, "frozen": sum.Frozen, "frozen_code": frozenCode(sum.Frozen),
 	})
 }
 

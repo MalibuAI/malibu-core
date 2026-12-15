@@ -38,6 +38,7 @@ type sellerAPIEnv struct {
 	smPath   string // seller store SQLite file
 	mu       sync.Mutex
 	wallet   string           // Coordinator-bound wallet
+	summary  map[string]any   // extra summary fields
 	ledger   []map[string]any // ledger request bodies, by path suffix in "path"
 	probes   atomic.Int32     // provider calls
 	provider string
@@ -82,8 +83,12 @@ func newSellerAPIEnvGitHub(t *testing.T, enabled bool, githubID string) *sellerA
 			e.wallet, _ = body["payout_address"].(string)
 			writeJSON(w, http.StatusOK, map[string]any{"seller_account_id": acct, "payout_address": e.wallet})
 		case sellermarket.LedgerPathSummary:
-			writeJSON(w, http.StatusOK, map[string]any{"seller_account_id": acct, "wallet": wallet, "available_credits": 2_500_000, "paid_credits": 1_000_000, "min_payout_credits": 1_000_000,
-				"recent_earnings": []any{map[string]any{"earning_id": 7, "offer_id": "off_x", "seller_account_id": acct, "amount_credits": 160, "created_at_utc": time.Now().UTC().Format(time.RFC3339)}}})
+			sum := map[string]any{"seller_account_id": acct, "wallet": wallet, "available_credits": 2_500_000, "paid_credits": 1_000_000, "min_payout_credits": 1_000_000,
+				"recent_earnings": []any{map[string]any{"earning_id": 7, "offer_id": "off_x", "seller_account_id": acct, "amount_credits": 160, "created_at_utc": time.Now().UTC().Format(time.RFC3339)}}}
+			for k, v := range e.summary {
+				sum[k] = v
+			}
+			writeJSON(w, http.StatusOK, sum)
 		case sellermarket.LedgerPathPayouts:
 			writeJSON(w, http.StatusOK, map[string]any{"payouts": []any{map[string]any{"payout_id": "sp_1", "seller_account_id": acct, "amount_credits": 1_000_000, "status": "paid", "tx_hash": "0xabc"}}})
 		case sellermarket.LedgerPathWithdraw:
@@ -770,5 +775,32 @@ func TestSellerAPIProvidersReportsSelfServeOpen(t *testing.T) {
 	e := newSellerAPIEnv(t, true)
 	if _, out := e.do(t, http.MethodGet, "/v1/seller/providers", "", nil); out["self_serve"] != true {
 		t.Fatalf("providers must report self_serve=true: %v", out)
+	}
+}
+
+// SPEC-056-R009 visibility: earnings and payouts report frozen with a fixed
+// code and never the operator's free-text reason; earnings carry the R007
+// hold window and next maturity.
+func TestSellerAPIFrozenVisibility(t *testing.T) {
+	e := newSellerAPIEnv(t, true)
+	const secret = "operator note: suspected stolen key"
+	e.mu.Lock()
+	e.summary = map[string]any{"frozen": true, "frozen_reason": secret, "track": "open", "trust_level": "new", "hold_window_hours": 72, "next_mature_at_utc": "2026-12-18T00:00:00Z"}
+	e.mu.Unlock()
+	for _, path := range []string{"/v1/seller/earnings", "/v1/seller/payouts"} {
+		status, raw := e.do(t, http.MethodGet, path, e.console, nil)
+		enc, _ := json.Marshal(raw)
+		if status != http.StatusOK || raw["frozen"] != true || raw["frozen_code"] != "seller_frozen" || strings.Contains(string(enc), "suspected") || strings.Contains(string(enc), "frozen_reason") {
+			t.Fatalf("%s frozen view: %d %s", path, status, enc)
+		}
+	}
+	if _, raw := e.do(t, http.MethodGet, "/v1/seller/earnings", e.console, nil); raw["hold_window_hours"] != 72.0 || raw["next_mature_at_utc"] != "2026-12-18T00:00:00Z" || raw["trust_level"] != "new" {
+		t.Fatalf("earnings standing: %v", raw)
+	}
+	e.mu.Lock()
+	e.summary = nil
+	e.mu.Unlock()
+	if _, raw := e.do(t, http.MethodGet, "/v1/seller/payouts", e.console, nil); raw["frozen"] != false || raw["frozen_code"] != nil {
+		t.Fatalf("unfrozen payouts view: %v", raw)
 	}
 }

@@ -23,12 +23,58 @@ const (
 	LedgerPathSummary  = "/internal/seller-ledger/summary"
 	LedgerPathPayouts  = "/internal/seller-ledger/payouts"
 	LedgerPathWithdraw = "/internal/seller-ledger/payouts/withdraw"
+	LedgerPathAccounts = "/internal/seller-ledger/accounts"
+	LedgerPathConfig   = "/internal/seller-ledger/config"
 
 	DefaultLedgerTimeout = 10 * time.Second
 	MaxLedgerListLimit   = 200
 
 	maxLedgerResponseBytes = 1 << 20
+	// maxLedgerAccountsBytes bounds GET accounts (about 90 bytes a seller).
+	maxLedgerAccountsBytes = 16 << 20
 )
+
+// Seller tracks and trust levels (SPEC-056-R007, SPEC-005 Appendix H.1).
+const (
+	SellerTrackPartner     = "partner"
+	SellerTrackOpen        = "open"
+	SellerLevelNew         = "new"
+	SellerLevelEstablished = "established"
+	SellerLevelTrusted     = "trusted"
+)
+
+// LedgerAccount mirrors the Coordinator SellerAccountSnapshot. A seller the
+// ledger does not list is open at level new.
+type LedgerAccount struct {
+	SellerAccountID string  `json:"seller_account_id"`
+	Track           string  `json:"track"`
+	TrustLevel      *string `json:"trust_level"`
+	Frozen          bool    `json:"frozen"`
+}
+
+// Level is the account's trust level; a partner has none ("").
+func (a LedgerAccount) Level() string {
+	if a.Track == SellerTrackPartner {
+		return ""
+	}
+	if a.TrustLevel == nil {
+		return SellerLevelNew
+	}
+	return *a.TrustLevel
+}
+
+// LedgerLevelValues is one value per open-track trust level.
+type LedgerLevelValues struct {
+	New         int64 `json:"new"`
+	Established int64 `json:"established"`
+	Trusted     int64 `json:"trusted"`
+}
+
+// LedgerConfig mirrors GET /internal/seller-ledger/config.
+type LedgerConfig struct {
+	HoldHours           LedgerLevelValues `json:"hold_hours"`
+	PayoutCap24hCredits LedgerLevelValues `json:"payout_cap_24h_credits"`
+}
 
 // LedgerWallet mirrors the Coordinator SellerPayoutWallet.
 type LedgerWallet struct {
@@ -60,6 +106,13 @@ type LedgerSummary struct {
 	MinPayoutCredits int64           `json:"min_payout_credits"`
 	HoldWindowHours  int             `json:"hold_window_hours"`
 	RecentEarnings   []LedgerEarning `json:"recent_earnings"`
+	VoidedCredits    int64           `json:"voided_credits"`
+	NextMatureAtUTC  *string         `json:"next_mature_at_utc"`
+	Track            string          `json:"track"`
+	TrustLevel       *string         `json:"trust_level"`
+	// Frozen is safe to show the seller; the Coordinator's free-text
+	// frozen_reason is operator-only and deliberately not decoded here.
+	Frozen bool `json:"frozen"`
 }
 
 // LedgerPayout mirrors the Coordinator SellerPayout.
@@ -129,6 +182,8 @@ var ledgerPassthrough = map[string]LedgerError{
 	"seller_payout_wallet_required":        {http.StatusPreconditionFailed, "invalid_request_error", "seller_payout_wallet_required", "Bind a Base payout wallet first"},
 	"seller_payout_velocity_exceeded":      {http.StatusTooManyRequests, "rate_limit_error", "seller_payout_velocity_exceeded", "Payout limit reached, try again later"},
 	"seller_transfer_verifier_unavailable": {http.StatusServiceUnavailable, "server_error", "seller_transfer_verifier_unavailable", "Payouts are temporarily unavailable"},
+	// SPEC-056-R009: a frozen seller sees only this fixed text.
+	"seller_frozen": {http.StatusLocked, "permission_error", "seller_frozen", "Payouts are paused while Malibu reviews your account; contact support to request review"},
 }
 
 // LedgerClient calls the Coordinator seller ledger with the Gateway service token.
@@ -259,6 +314,42 @@ func (c *LedgerClient) Withdraw(ctx context.Context, sellerAccountID string, req
 	return out, nil
 }
 
+// Accounts reads every seller's track, level and freeze state (Gateway
+// service token). Order book reloads call it.
+func (c *LedgerClient) Accounts(ctx context.Context) ([]LedgerAccount, error) {
+	var out struct {
+		Accounts []LedgerAccount `json:"accounts"`
+	}
+	if err := c.get(ctx, LedgerPathAccounts, maxLedgerAccountsBytes, &out); err != nil {
+		return nil, err
+	}
+	return out.Accounts, nil
+}
+
+// Config reads the ledger's holds and payout caps (R006 item 7 startup gate).
+func (c *LedgerClient) Config(ctx context.Context) (LedgerConfig, error) {
+	var out LedgerConfig
+	err := c.get(ctx, LedgerPathConfig, maxLedgerResponseBytes, &out)
+	return out, err
+}
+
+func (c *LedgerClient) get(ctx context.Context, path string, limit int64, out any) error {
+	if c == nil {
+		return unavailable()
+	}
+	token := strings.TrimSpace(c.token())
+	if token == "" {
+		return unavailable()
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+path, nil)
+	if err != nil {
+		return unavailable()
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Accept", "application/json")
+	return c.do(req, limit, out)
+}
+
 func clampLedgerLimit(limit int) int {
 	if limit <= 0 {
 		return 50
@@ -288,13 +379,17 @@ func (c *LedgerClient) post(ctx context.Context, path, sellerAccountID string, p
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
+	return c.do(req, maxLedgerResponseBytes, out)
+}
+
+func (c *LedgerClient) do(req *http.Request, limit int64, out any) error {
 	resp, err := c.client.Do(req)
 	if err != nil {
 		return unavailable()
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxLedgerResponseBytes+1))
-	if err != nil || len(body) > maxLedgerResponseBytes {
+	body, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if err != nil || int64(len(body)) > limit {
 		return unavailable()
 	}
 	if resp.StatusCode == http.StatusOK {

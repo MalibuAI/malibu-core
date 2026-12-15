@@ -321,6 +321,64 @@ func TestGoogleOAuthSignupCapsIsolatedFromGitHub(t *testing.T) {
 	}
 }
 
+func TestGoogleOAuthSubnetAndGlobalCapsEnforced(t *testing.T) {
+	ggProvider := &seqGoogleOAuth{}
+	h, _, _, _ := newTestHarnessConfig(t,
+		fakeOAuth{},
+		func(cfg *config.Config) {
+			enableGoogleTestOAuth(cfg)
+			cfg.Quotas.GoogleSignupAccountsPerIPPerDay = 5
+			cfg.Quotas.GoogleSignupAccountsPerSubnetPerDay = 1
+			cfg.Quotas.GoogleSignupGlobalPerDay = 2
+		},
+		WithGoogleOAuthProvider(ggProvider),
+	)
+
+	attempt := func(ip string) (int, string) {
+		st, ck := startGoogleOAuth(t, h, "")
+		req := httptest.NewRequest(http.MethodGet, "/auth/google/callback?code=ok&state="+url.QueryEscape(st), nil)
+		req.RemoteAddr = ip + ":1234"
+		req.AddCookie(ck)
+		resp := httptest.NewRecorder()
+		h.ServeHTTP(resp, req)
+		return resp.Code, resp.Header().Get("Location")
+	}
+
+	// First IP in /24 succeeds.
+	st1, ck1 := startGoogleOAuth(t, h, "")
+	req1 := httptest.NewRequest(http.MethodGet, "/auth/google/callback?code=ok&state="+url.QueryEscape(st1), nil)
+	req1.RemoteAddr = "198.51.100.11:1234"
+	req1.AddCookie(ck1)
+	resp1 := httptest.NewRecorder()
+	h.ServeHTTP(resp1, req1)
+	if !strings.HasPrefix(exchangeHandoff(t, h, resp1), "mp_") {
+		t.Fatal("first google signup failed")
+	}
+
+	// Distinct IP in the same /24 subnet is refused when subnet cap is 1.
+	code2, loc2 := attempt("198.51.100.12")
+	if code2 != http.StatusFound || !strings.Contains(loc2, "error=signup_rate_limited") {
+		t.Fatalf("same-subnet IP expected signup_rate_limited, got %d loc=%q", code2, loc2)
+	}
+
+	// IP in a different /24 subnet succeeds (global cap is 2).
+	st3, ck3 := startGoogleOAuth(t, h, "")
+	req3 := httptest.NewRequest(http.MethodGet, "/auth/google/callback?code=ok&state="+url.QueryEscape(st3), nil)
+	req3.RemoteAddr = "198.51.101.11:1234"
+	req3.AddCookie(ck3)
+	resp3 := httptest.NewRecorder()
+	h.ServeHTTP(resp3, req3)
+	if !strings.HasPrefix(exchangeHandoff(t, h, resp3), "mp_") {
+		t.Fatal("different-subnet google signup should succeed under global cap")
+	}
+
+	// IP in a third /24 subnet hits global cap (2).
+	code4, loc4 := attempt("198.51.102.11")
+	if code4 != http.StatusFound || !strings.Contains(loc4, "error=signup_rate_limited") {
+		t.Fatalf("third-subnet IP expected global cap signup_rate_limited, got %d loc=%q", code4, loc4)
+	}
+}
+
 type seqGoogleOAuth struct {
 	seq atomic.Int32
 }

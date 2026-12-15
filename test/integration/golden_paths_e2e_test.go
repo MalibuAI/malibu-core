@@ -10,8 +10,10 @@ import (
 	"io"
 	"math/big"
 	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -481,6 +483,115 @@ func TestGoldenPath_BillingSettlement_SeededDB(t *testing.T) {
 		t.Fatalf("unexpected clamped E2E admit: %+v", clampAdm)
 	}
 	postRB("/internal/routed-billing/close", fmt.Sprintf(`{"hold_id":%q,"settle_reason":"cancelled"}`, clampAdm.HoldID), http.StatusOK)
+
+	// Verify real Coordinator accepts all gateway pre-dispatch cancel settle_reason values at zero credits.
+	for i, reason := range []string{"admit_retry_ambiguous", "invalid_clamped_admit", "clamped_rebuild_failed"} {
+		reqID := fmt.Sprintf("00000000-0000-4000-8000-0000000091%02d", i)
+		holdID := fmt.Sprintf("rh_e2e_reason_0000%d", i)
+		postRB("/internal/routed-billing/admit", fmt.Sprintf(`{"hold_id":%q,"account_id":%q,"request_id":%q,"model":%q,"funding":"prepaid","max_prompt_tokens_bound":100,"max_output_tokens_bound":8000000,"clamp_output_tokens":true}`, holdID, clampAcct.AccountID, reqID, settlementFixtureModelID), http.StatusOK)
+		var cancelResp struct {
+			GrossCredits int64  `json:"gross_credits"`
+			SettleReason string `json:"settle_reason"`
+		}
+		if err := json.Unmarshal(postRB("/internal/routed-billing/close", fmt.Sprintf(`{"hold_id":%q,"settle_reason":%q}`, holdID, reason), http.StatusOK), &cancelResp); err != nil {
+			t.Fatalf("unmarshal close for %s: %v", reason, err)
+		}
+		if cancelResp.GrossCredits != 0 || cancelResp.SettleReason != reason {
+			t.Fatalf("cancel close(%s) expected gross_credits=0 settle_reason=%s, got %+v", reason, reason, cancelResp)
+		}
+	}
+
+	t.Run("GatewayRoutedClampRetry", func(t *testing.T) {
+		var seenMaxTokens atomic.Int64
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			raw, _ := io.ReadAll(r.Body)
+			var payload struct {
+				MaxCompletionTokens int64 `json:"max_completion_tokens"`
+			}
+			_ = json.Unmarshal(raw, &payload)
+			seenMaxTokens.Store(payload.MaxCompletionTokens)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"id":"chatcmpl-clamp-e2e","object":"chat.completion","created":1700000000,"model":"openai/gpt-6.2-astra","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":12,"total_tokens":22}}`)
+		}))
+		defer upstream.Close()
+
+		sgw := newScenario(t, scenarioOpts{
+			seedAccount:               true,
+			settlementReceiptProvider: true,
+			settlementEnforceMode:     true,
+			gatewayConfig: func(_ *scenario, cfg map[string]any) {
+				cfg["router_backend"] = map[string]any{
+					"enabled":                   true,
+					"base_url":                  upstream.URL,
+					"api_key":                   "routed-clamp-e2e-key",
+					"timeout_s":                 30,
+					"max_concurrency":           4,
+					"per_model_concurrency":     2,
+					"cache_key_secret":          "integration-cache-secret",
+					"breaker_failure_threshold": 3,
+					"breaker_cooldown_s":        30,
+					"models": []any{map[string]any{
+						"id":                "openai/gpt-6.2-astra",
+						"upstream_id":       "openai/gpt-6.2-astra",
+						"owned_by":          "OpenAI",
+						"context_window":    262144,
+						"max_output_tokens": 131072,
+					}},
+				}
+			},
+		})
+		defer sgw.shutdown()
+
+		st, _, acctRaw := sgw.jsonRequest(http.MethodPost, "/v1/balance/account", nil, "")
+		var acct struct {
+			APIKey    string `json:"api_key"`
+			AccountID string `json:"account_id"`
+		}
+		if st != http.StatusCreated || json.Unmarshal(acctRaw, &acct) != nil || acct.AccountID == "" {
+			t.Fatalf("create gateway clamp account status=%d body=%s", st, string(acctRaw))
+		}
+		db := sgw.openCoordDB()
+		defer db.Close()
+		for attempt := 0; ; attempt++ {
+			_, err := db.Exec(`INSERT INTO prepaid_balances (account_id, paid_credits) VALUES (?, 100000)`, acct.AccountID)
+			if err == nil {
+				break
+			}
+			if attempt == 40 || !strings.Contains(err.Error(), "locked") {
+				t.Fatalf("seed gateway clamp account: %v", err)
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+
+		hdr := map[string]string{
+			"Authorization": "Bearer " + acct.APIKey,
+			"X-Request-ID":  "00000000-0000-4000-8000-000000009097",
+		}
+		chatSt, _, chatBody := sgw.chatRequest(hdr, `{"model":"openai/gpt-6.2-astra","stream":false,"messages":[{"role":"user","content":"gateway-clamp-retry"}]}`)
+		if chatSt != http.StatusOK {
+			t.Fatalf("gateway routed clamp request status=%d body=%s", chatSt, string(chatBody))
+		}
+		gotMaxTok := seenMaxTokens.Load()
+		if gotMaxTok < 64 || gotMaxTok >= 131_072 {
+			t.Fatalf("upstream expected clamped max_completion_tokens in [64, 131072), got %d", gotMaxTok)
+		}
+
+		var holdMaxTok, holdBound int64
+		var holdStatus string
+		if err := db.QueryRow(`SELECT max_output_tokens, bound_credits, status FROM routed_holds WHERE account_id = ?`, acct.AccountID).Scan(&holdMaxTok, &holdBound, &holdStatus); err != nil {
+			t.Fatalf("query routed_holds: %v", err)
+		}
+		if holdStatus != "closed" || holdMaxTok != gotMaxTok || holdBound <= 0 || holdBound > 100_000 {
+			t.Fatalf("unexpected routed_holds state status=%q max_output_tokens=%d bound_credits=%d want max=%d", holdStatus, holdMaxTok, holdBound, gotMaxTok)
+		}
+		var grossCredits int64
+		if err := db.QueryRow(`SELECT gross_credits FROM routed_billing_charges WHERE account_id = ?`, acct.AccountID).Scan(&grossCredits); err != nil {
+			t.Fatalf("query routed_billing_charges: %v", err)
+		}
+		if grossCredits <= 0 || grossCredits > holdBound {
+			t.Fatalf("unexpected routed_billing_charges gross_credits=%d bound=%d", grossCredits, holdBound)
+		}
+	})
 }
 
 // TestGoldenPath_ProviderPayouts_SeededDB verifies the provider-payouts golden

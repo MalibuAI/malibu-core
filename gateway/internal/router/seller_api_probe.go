@@ -114,6 +114,10 @@ func (s *Server) handleSellerDiscover(w http.ResponseWriter, r *http.Request, sm
 		writeProbeRateLimited(w)
 		return
 	}
+	// After the probe budget, so the deny check is no free key oracle.
+	if sellerDenied(w, r, sm, req.APIKey) {
+		return
+	}
 	// Probe a few models at a time under one deadline; stop early once the
 	// provider rejects the key.
 	ctx, cancel := context.WithTimeout(r.Context(), sellerDiscoverDeadline)
@@ -181,6 +185,10 @@ func (s *Server) handleSellerCheckAgain(w http.ResponseWriter, r *http.Request, 
 	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "server_error", "offers_list_failed", "Could not load the offer")
+		return
+	}
+	if o.Status == sellermarket.OfferStatusReported {
+		writeCredentialReported(w)
 		return
 	}
 	if o.Status != sellermarket.OfferStatusChronicFailure {

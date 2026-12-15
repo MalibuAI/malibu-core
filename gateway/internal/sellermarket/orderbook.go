@@ -891,6 +891,18 @@ func (b *OrderBook) Refresh(ctx context.Context, offerID string) error {
 	if err != nil {
 		return err
 	}
+	if o.Status == OfferStatusActive {
+		// R008: a listed key never routes, even if an older image
+		// reactivated its offer.
+		denied, err := b.store.IsDenied(ctx, o.KeyFingerprint)
+		if err != nil {
+			b.dropCached(offerID) // fail closed until the next reload
+			return err
+		}
+		if denied {
+			o.Status = OfferStatusReported
+		}
+	}
 	b.putCachedIfUnchanged(o, startGen)
 	b.mu.RLock()
 	_, known := b.wallet[o.SellerAccountID]

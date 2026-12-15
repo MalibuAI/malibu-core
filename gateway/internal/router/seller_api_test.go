@@ -857,3 +857,56 @@ func TestSellerAPIFrozenVisibility(t *testing.T) {
 		t.Fatalf("unfrozen payouts view: %v", raw)
 	}
 }
+
+// SPEC-056 R008 operator deny list: operator bearer only; an imported key is
+// refused on discover and create with 403 credential_reported, its offers
+// cannot be reactivated, and removal needs a reason.
+func TestSellerDenyListRoutes(t *testing.T) {
+	e := newSellerAPIEnv(t, true)
+	e.pickProvider(t)
+	e.bindConsoleWallet(t)
+	body := map[string]any{"provider_id": e.provider, "api_key": sellerAPIKey, "models": []string{e.model}, "pricing_mode": "cost_multiplier", "cost_multiplier": 0.9}
+	status, created := e.do(t, http.MethodPost, "/v1/seller/offers/bulk", e.console, body)
+	if status != http.StatusCreated {
+		t.Fatalf("create: %d %v", status, created)
+	}
+	offerID, _ := created["offers"].([]any)[0].(map[string]any)["id"].(string)
+
+	op := e.srv.cfg.Coordinator.OperatorKey
+	imp := map[string]any{"api_keys": []string{sellerAPIKey}}
+	if status, _ := e.do(t, http.MethodPost, "/admin/seller/denylist", e.console, imp); status != http.StatusUnauthorized && status != http.StatusForbidden {
+		t.Fatalf("import without operator auth: %d", status)
+	}
+	if status, out := e.do(t, http.MethodPost, "/admin/seller/denylist", op, map[string]any{"api_keys": []string{"short"}}); status != http.StatusBadRequest {
+		t.Fatalf("bad import: %d %v", status, out)
+	}
+	status, out := e.do(t, http.MethodPost, "/admin/seller/denylist", op, imp)
+	fps, _ := out["key_fingerprints"].([]any)
+	if status != http.StatusOK || out["imported"] != 1.0 || out["sellers_stopped"] != 1.0 || len(fps) != 1 {
+		t.Fatalf("import: %d %v", status, out)
+	}
+	if o, _ := e.sm.Store.GetOffer(context.Background(), offerID); o.Status != sellermarket.OfferStatusReported {
+		t.Fatalf("offer status = %s", o.Status)
+	}
+	discover := map[string]any{"provider_id": e.provider, "api_key": sellerAPIKey, "models": []string{e.model}}
+	for path, b := range map[string]any{"/v1/seller/discover": discover, "/v1/seller/offers/bulk": body} {
+		if status, out := e.do(t, http.MethodPost, path, e.console, b); status != http.StatusForbidden || errCode(out) != "credential_reported" {
+			t.Fatalf("%s with listed key: %d %v", path, status, out)
+		}
+	}
+	if status, out := e.do(t, http.MethodPatch, "/v1/seller/offers/"+offerID, e.console, map[string]any{"status": "active"}); status != http.StatusForbidden || errCode(out) != "credential_reported" {
+		t.Fatalf("reactivate: %d %v", status, out)
+	}
+	if status, out := e.do(t, http.MethodGet, "/admin/seller/denylist", op, nil); status != http.StatusOK || len(out["entries"].([]any)) != 1 {
+		t.Fatalf("list: %d %v", status, out)
+	}
+	if status, _ := e.do(t, http.MethodPost, "/admin/seller/denylist/remove", op, map[string]any{"key_fingerprint": fps[0], "reason": ""}); status != http.StatusBadRequest {
+		t.Fatalf("remove without reason: %d", status)
+	}
+	if status, out := e.do(t, http.MethodPost, "/admin/seller/denylist/remove", op, map[string]any{"key_fingerprint": fps[0], "reason": "rotated"}); status != http.StatusOK {
+		t.Fatalf("remove: %d %v", status, out)
+	}
+	if status, out := e.do(t, http.MethodPost, "/admin/seller/denylist/remove", op, map[string]any{"key_fingerprint": fps[0], "reason": "rotated"}); status != http.StatusNotFound {
+		t.Fatalf("second remove: %d %v", status, out)
+	}
+}

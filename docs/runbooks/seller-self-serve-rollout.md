@@ -113,7 +113,36 @@ covered stay unroutable. Once it is older than 3 reload intervals (at least 5
 minutes), partners keep their track and every open seller routes at level
 `new`.
 
-## 6. Rollback
+## 6. The credential deny list (R008)
+
+A listed key is refused on discover, create and reactivation with
+`403 credential_reported`, which never says why it was listed. Its offers go
+`system:reported` and stop routing. Every route below needs the operator
+bearer:
+
+- `POST /admin/seller/denylist` `{"api_keys": [...]}` imports up to 100
+  known leaked keys. Each is fingerprinted and dropped; offers holding one
+  stop, with no freeze: at once on the colour that took the import, within
+  one reload interval (at most 30 s) on the others. The answer lists the
+  fingerprints. `GET` lists
+  entries (fingerprints only; no route ever shows a key).
+- `POST /admin/seller/denylist/remove` `{"key_fingerprint", "reason"}` lifts
+  a cleared or mistaken entry. Stopped offers stay stopped; the seller
+  deletes the stopped offer, then lists the key again.
+
+Do not import until every Gateway colour runs an image with the deny list
+(the same rule as the payout worker). The deny-list table is created outside the versioned seller DB migrations,
+so an older image ignores it, but it also does not check the list, and its
+PATCH lets a seller set a `system:reported` offer back to `active`. While an
+older colour serves seller routes, or after a rollback, stop such offers
+again once the new image serves (the new image already keeps them out of
+routing, but lifting the entry would let them route):
+`UPDATE seller_offers SET status = 'system:reported' WHERE status != 'system:reported' AND key_fingerprint IN (SELECT key_fingerprint FROM seller_credential_denylist WHERE removed_at = '')`.
+
+## 7. Rollback
+
+After a rollback the deny list is not enforced and sellers can reactivate
+stopped offers; run the check in section 6 once the new image serves again.
 
 Repin the previous Gateway image. Older images ignore
 `open_daily_ceiling_usd` and gate by `partner_accounts` again. The new spend

@@ -2768,6 +2768,7 @@ var gatewayRetryableByCode = map[string]bool{
 	// the per-minute probe and SIWE challenge budgets.
 	"seller_auth_unavailable": true, "seller_auth_failed": true, "seller_probe_rate_limited": true,
 	"seller_challenge_rate_limited": true, "seller_withdraw_rate_limited": true, "offers_list_failed": true,
+	"seller_denylist_unavailable": true, "seller_denylist_failed": true, "seller_reports_failed": true, "reports_busy": true,
 	"offer_create_failed": true, "offer_delete_failed": true, "offer_restore_failed": true,
 	"health_log_failed": true, "vault_error": true, "offer_update_failed": true, "provider_probe_failed": true,
 	"seller_ledger_unavailable": true, "seller_transfer_verifier_unavailable": true, "seller_payout_velocity_exceeded": true,
@@ -2861,6 +2862,7 @@ var gatewayRetryableByCode = map[string]bool{
 var gatewayPermanentCodes = map[string]bool{
 	// SPEC-056 seller API refusals.
 	"seller_marketplace_unavailable": true, "invalid_seller_key": true, "seller_console_auth_required": true, "seller_self_serve_closed": true,
+	"credential_reported": true, "invalid_report": true, "invalid_denylist_import": true, "invalid_denylist_remove": true, "denylist_entry_not_found": true,
 	"seller_management_key_forbidden": true, "siwe_verification_failed": true, "too_many_seller_keys": true,
 	"invalid_key": true, "vendor_not_supported": true, "no_servable_models": true,
 	"too_many_models": true, "invalid_offer": true, "offer_not_found": true, "invalid_payout_address": true,

@@ -311,6 +311,10 @@ func OpenStore(ctx context.Context, path string) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("create seller group spend table: %w", err)
 	}
+	if _, err := db.ExecContext(ctx, denySchema); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("create seller deny list table: %w", err)
+	}
 	return s, nil
 }
 
@@ -399,14 +403,17 @@ func (s *Store) CreateOffer(ctx context.Context, o Offer) (Offer, error) {
 	o.ConsecutiveFailures = 0
 	o.FirstFailureAt, o.BackoffUntil = time.Time{}, time.Time{}
 	o.LastErrorCode, o.LastErrorStatus, o.LastErrorMessage = "", 0, ""
-	_, err := s.db.ExecContext(ctx, `
+	// The deny-list check is part of the insert, so a create racing a
+	// deny-list import (or, later, a stolen-key report) never lists a key.
+	res, err := s.db.ExecContext(ctx, `
 INSERT INTO seller_offers (
 	id, seller_account_id, provider_id, base_url, route_kind, model, upstream_model,
 	encrypted_key, key_fingerprint, key_last4, pricing_mode, cost_multiplier_bps,
 	cap_daily_credits, daily_spent_credits, daily_spent_day, rpm_cap, concurrency_cap,
 	status, healthy, consecutive_failures, first_failure_at, backoff_until,
 	last_error_code, last_error_status, last_error_message, created_at, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 1, 0, '', '', '', 0, '', ?, ?)`,
+) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 1, 0, '', '', '', 0, '', ?, ?
+WHERE NOT EXISTS (SELECT 1 FROM seller_credential_denylist WHERE key_fingerprint = ?9 AND removed_at = '')`,
 		o.ID, o.SellerAccountID, o.ProviderID, o.BaseURL, o.RouteKind, o.Model, o.UpstreamModel,
 		o.EncryptedKey, o.KeyFingerprint, o.KeyLast4, o.PricingMode, o.CostMultiplierBps,
 		o.CapDailyCredits, o.DailySpentDay, o.RPMCap, o.ConcurrencyCap,
@@ -414,9 +421,19 @@ INSERT INTO seller_offers (
 	)
 	if err != nil {
 		if isUniqueViolation(err, "seller_offers.key_fingerprint") {
+			var n int
+			if s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM seller_offers WHERE key_fingerprint = ? AND base_url = ? AND model = ? AND status = ? AND seller_account_id = ?`,
+				o.KeyFingerprint, o.BaseURL, o.Model, OfferStatusReported, o.SellerAccountID).Scan(&n) == nil && n > 0 {
+				return Offer{}, ErrReportedOfferExists
+			}
 			return Offer{}, ErrDuplicateOffer
 		}
 		return Offer{}, fmt.Errorf("create seller offer: %w", err)
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return Offer{}, fmt.Errorf("create seller offer: %w", err)
+	} else if n != 1 {
+		return Offer{}, ErrCredentialReported
 	}
 	return o, nil
 }
@@ -450,9 +467,11 @@ func (s *Store) ListOffersByAccount(ctx context.Context, sellerAccountID string)
 	return scanOffers(rows)
 }
 
-// ListActiveOffers returns every active offer, for order-book reloads.
+// ListActiveOffers returns every active offer whose key is not deny-listed,
+// for order-book reloads. The deny check also covers an offer an older image
+// (no R008) set back to active.
 func (s *Store) ListActiveOffers(ctx context.Context) ([]Offer, error) {
-	rows, err := s.db.QueryContext(ctx, offerSelectCols+` WHERE status = ? ORDER BY created_at ASC, id`, OfferStatusActive)
+	rows, err := s.db.QueryContext(ctx, offerSelectCols+` WHERE status = ? AND NOT EXISTS (SELECT 1 FROM seller_credential_denylist d WHERE d.key_fingerprint = seller_offers.key_fingerprint AND d.removed_at = '') ORDER BY created_at ASC, id`, OfferStatusActive)
 	if err != nil {
 		return nil, err
 	}
@@ -527,6 +546,9 @@ func applyOfferPatch(o *Offer, patch OfferPatch) error {
 	if patch.Status != nil {
 		if o.Status == OfferStatusChronicFailure {
 			return fmt.Errorf("%w: retired offers must pass check-again before reactivation", ErrInvalidOffer)
+		}
+		if o.Status == OfferStatusReported {
+			return ErrCredentialReported
 		}
 		st := strings.TrimSpace(*patch.Status)
 		if st != OfferStatusActive && st != OfferStatusInactive {

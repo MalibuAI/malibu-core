@@ -1321,13 +1321,27 @@ func buildRoutedRequestPayloadWithHints(
 	hints *anthropicNativeHints,
 	cacheSalt string,
 ) ([]byte, error) {
+	body, _, err := buildRoutedRequestPayloadDetailed(rawBody, chat, modelCfg, upstreamID, maxCompletionTokens, cacheKey, hints, cacheSalt)
+	return body, err
+}
+
+func buildRoutedRequestPayloadDetailed(
+	rawBody []byte,
+	chat chatRequest,
+	modelCfg config.RouterBackendModelConfig,
+	upstreamID string,
+	maxCompletionTokens int64,
+	cacheKey string,
+	hints *anthropicNativeHints,
+	cacheSalt string,
+) ([]byte, map[string]bool, error) {
 	var rawMap map[string]json.RawMessage
 	if err := json.Unmarshal(rawBody, &rawMap); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	msgs, err := rebuildAllowlistedMessages(rawMap["messages"], modelCfg.Vision, modelCfg.AllowRemoteImageURLs)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if strings.TrimSpace(upstreamID) == "" {
 		upstreamID = modelCfg.UpstreamID
@@ -1347,7 +1361,10 @@ func buildRoutedRequestPayloadWithHints(
 	} else if _, ok := rawMap["stream"]; ok {
 		out["stream"] = false
 	}
-	customToolsAllowed := modelCfg.Tools && modelCfg.EffectiveCustomTools()
+	nativeCustomAllowed := modelCfg.Tools && modelCfg.EffectiveCustomTools()
+	emulateCustomTools := modelCfg.Tools && !nativeCustomAllowed
+	var emulatedCustomTools map[string]bool
+	var declaredFunctionNames map[string]bool
 	for _, key := range []string{
 		"temperature", "top_p", "stop", "presence_penalty",
 		"frequency_penalty", "seed", "response_format", "tools", "tool_choice",
@@ -1356,29 +1373,58 @@ func buildRoutedRequestPayloadWithHints(
 		if val, ok := rawMap[key]; ok && !bytes.Equal(bytes.TrimSpace(val), []byte("null")) {
 			var decoded any
 			if err := json.Unmarshal(val, &decoded); err != nil {
-				return nil, &routedClientRequestError{code: "invalid_request", message: fmt.Sprintf("invalid %s", key)}
+				return nil, nil, &routedClientRequestError{code: "invalid_request", message: fmt.Sprintf("invalid %s", key)}
 			}
 			switch key {
 			case "reasoning_effort":
 				s, ok := decoded.(string)
 				if !ok {
-					return nil, &routedClientRequestError{code: "invalid_request", message: "reasoning_effort must be a string"}
+					return nil, nil, &routedClientRequestError{code: "invalid_request", message: "reasoning_effort must be a string"}
 				}
 				norm, valid := config.NormalizeRoutedReasoningEffort(modelCfg, s)
 				if !valid {
-					return nil, &routedClientRequestError{code: "unsupported_parameter", message: fmt.Sprintf("reasoning_effort %q is not supported", strings.TrimSpace(s))}
+					return nil, nil, &routedClientRequestError{code: "unsupported_parameter", message: fmt.Sprintf("reasoning_effort %q is not supported", strings.TrimSpace(s))}
 				}
 				decoded = norm
 			case "tools":
-				normTools, err := validateAndNormalizeRoutedTools(decoded, customToolsAllowed)
+				normTools, emuNames, fnNames, err := validateAndNormalizeRoutedToolsWithEmulation(decoded, nativeCustomAllowed, emulateCustomTools)
 				if err != nil {
-					return nil, err
+					return nil, nil, err
 				}
 				decoded = normTools
+				emulatedCustomTools = emuNames
+				declaredFunctionNames = fnNames
 			case "tool_choice":
-				normChoice, err := validateAndNormalizeRoutedToolChoice(decoded, customToolsAllowed)
+				normChoice, choiceCustomName, err := validateAndNormalizeRoutedToolChoiceWithEmulation(decoded, nativeCustomAllowed, emulateCustomTools)
 				if err != nil {
-					return nil, err
+					return nil, nil, err
+				}
+				if choiceCustomName != "" {
+					if declaredFunctionNames[choiceCustomName] {
+						return nil, nil, &routedClientRequestError{
+							code:    "invalid_tool_choice",
+							message: fmt.Sprintf("tool_choice type \"custom\" cannot select function tool %q", choiceCustomName),
+						}
+					}
+					if emulateCustomTools {
+						if emulatedCustomTools == nil {
+							emulatedCustomTools = make(map[string]bool)
+						}
+						emulatedCustomTools[choiceCustomName] = true
+					}
+				} else if emulateCustomTools && len(emulatedCustomTools) > 0 {
+					if choiceMap, ok := decoded.(map[string]any); ok {
+						if typ, _ := choiceMap["type"].(string); strings.EqualFold(strings.TrimSpace(typ), "function") {
+							if fnMap, ok := choiceMap["function"].(map[string]any); ok {
+								if targetName, _ := fnMap["name"].(string); emulatedCustomTools[targetName] {
+									return nil, nil, &routedClientRequestError{
+										code:    "invalid_tool_choice",
+										message: fmt.Sprintf("tool_choice type \"function\" cannot select custom tool %q", targetName),
+									}
+								}
+							}
+						}
+					}
 				}
 				decoded = normChoice
 			}
@@ -1399,16 +1445,22 @@ func buildRoutedRequestPayloadWithHints(
 			}
 		}
 	}
-	if !customToolsAllowed {
-		if msgs, _ := out["messages"].([]map[string]any); len(msgs) > 0 {
-			for _, msg := range msgs {
-				if tcs, ok := msg["tool_calls"].([]map[string]any); ok {
-					for _, tc := range tcs {
-						if typ, _ := tc["type"].(string); typ == "custom" {
-							return nil, &routedClientRequestError{code: "unsupported_tool_type", message: "custom tool calls are not supported on this route"}
-						}
-						if _, hasCustom := tc["custom"]; hasCustom {
-							return nil, &routedClientRequestError{code: "unsupported_tool_type", message: "custom tool calls are not supported on this route"}
+	if !nativeCustomAllowed {
+		if emulateCustomTools {
+			if err := rewriteEmulatedCustomToolHistoryInMessages(msgs); err != nil {
+				return nil, nil, err
+			}
+		} else {
+			if msgs, _ := out["messages"].([]map[string]any); len(msgs) > 0 {
+				for _, msg := range msgs {
+					if tcs, ok := msg["tool_calls"].([]map[string]any); ok {
+						for _, tc := range tcs {
+							if typ, _ := tc["type"].(string); strings.EqualFold(strings.TrimSpace(typ), "custom") {
+								return nil, nil, &routedClientRequestError{code: "unsupported_tool_type", message: "custom tool calls are not supported on this route"}
+							}
+							if _, hasCustom := tc["custom"]; hasCustom {
+								return nil, nil, &routedClientRequestError{code: "unsupported_tool_type", message: "custom tool calls are not supported on this route"}
+							}
 						}
 					}
 				}
@@ -1420,7 +1472,11 @@ func buildRoutedRequestPayloadWithHints(
 	if hints != nil && !modelCfg.DisableAnthropicNative && config.IsAnthropicClaudeModel(upstreamID) {
 		applyAnthropicNativeHints(out, hints, cacheSalt)
 	}
-	return json.Marshal(out)
+	encoded, err := json.Marshal(out)
+	if err != nil {
+		return nil, nil, err
+	}
+	return encoded, emulatedCustomTools, nil
 }
 
 func (s *Server) effectiveRouterContextWindow(m config.RouterBackendModelConfig) int {
@@ -1539,15 +1595,22 @@ func stripRoutedToolCacheControl(tool map[string]any) (map[string]any, bool) {
 }
 
 func validateAndNormalizeRoutedTools(raw any, customAllowed bool) (any, error) {
+	out, _, _, err := validateAndNormalizeRoutedToolsWithEmulation(raw, customAllowed, false)
+	return out, err
+}
+
+func validateAndNormalizeRoutedToolsWithEmulation(raw any, nativeCustomAllowed, emulateCustomTools bool) (any, map[string]bool, map[string]bool, error) {
 	items, ok := raw.([]any)
 	if !ok {
-		return nil, &routedClientRequestError{code: "invalid_tools", message: "tools must be an array"}
+		return nil, nil, nil, &routedClientRequestError{code: "invalid_tools", message: "tools must be an array"}
 	}
 	if len(items) == 0 {
-		return raw, nil
+		return raw, nil, nil, nil
 	}
 	out := make([]any, len(items))
 	changed := false
+	var emulated map[string]bool
+	var declaredFunctions map[string]bool
 	for i, item := range items {
 		tool, ok := item.(map[string]any)
 		if !ok {
@@ -1557,8 +1620,25 @@ func validateAndNormalizeRoutedTools(raw any, customAllowed bool) (any, error) {
 		typ, _ := tool["type"].(string)
 		_, hasCustom := tool["custom"]
 		if !strings.EqualFold(strings.TrimSpace(typ), "custom") {
-			if hasCustom && !customAllowed {
-				return nil, &routedClientRequestError{code: "unsupported_tool_type", message: "custom tools are not supported on this route"}
+			if hasCustom && !nativeCustomAllowed {
+				return nil, nil, nil, &routedClientRequestError{code: "unsupported_tool_type", message: "custom tools are not supported on this route"}
+			}
+			if strings.EqualFold(strings.TrimSpace(typ), "function") {
+				var fnName string
+				if fnMap, ok := tool["function"].(map[string]any); ok && fnMap != nil {
+					fnName, _ = fnMap["name"].(string)
+				} else {
+					fnName, _ = tool["name"].(string)
+				}
+				if fnName != "" {
+					if emulated[fnName] {
+						return nil, nil, nil, &routedClientRequestError{code: "invalid_tools", message: fmt.Sprintf("tools contains duplicate tool name %q", fnName)}
+					}
+					if declaredFunctions == nil {
+						declaredFunctions = make(map[string]bool)
+					}
+					declaredFunctions[fnName] = true
+				}
 			}
 			// Buyer tool-level cache_control is never forwarded: tools lead
 			// the upstream prompt-cache prefix, ahead of the per-credential
@@ -1571,20 +1651,36 @@ func validateAndNormalizeRoutedTools(raw any, customAllowed bool) (any, error) {
 			out[i] = item
 			continue
 		}
-		if !customAllowed {
-			return nil, &routedClientRequestError{code: "unsupported_tool_type", message: "custom tools are not supported on this route"}
+		if !nativeCustomAllowed && !emulateCustomTools {
+			return nil, nil, nil, &routedClientRequestError{code: "unsupported_tool_type", message: "custom tools are not supported on this route"}
 		}
 		cleanCustom, err := normalizeAndValidateRoutedCustomToolEntry(tool)
 		if err != nil {
-			return nil, err
+			return nil, nil, nil, err
 		}
-		out[i] = cleanCustom
+		if emulateCustomTools {
+			customObj, _ := cleanCustom["custom"].(map[string]any)
+			name, _ := customObj["name"].(string)
+			if declaredFunctions[name] || emulated[name] {
+				return nil, nil, nil, &routedClientRequestError{code: "invalid_tools", message: fmt.Sprintf("tools contains duplicate tool name %q", name)}
+			}
+			if emulated == nil {
+				emulated = make(map[string]bool)
+			}
+			emulated[name] = true
+			out[i] = map[string]any{
+				"type":     "function",
+				"function": responsesCustomToolAsFunction(customObj),
+			}
+		} else {
+			out[i] = cleanCustom
+		}
 		changed = true
 	}
 	if !changed {
-		return raw, nil
+		return raw, emulated, declaredFunctions, nil
 	}
-	return out, nil
+	return out, emulated, declaredFunctions, nil
 }
 
 func normalizeAndValidateRoutedCustomToolEntry(tool map[string]any) (map[string]any, error) {
@@ -1697,53 +1793,64 @@ func normalizeAndValidateCustomToolFormat(raw any) (map[string]any, error) {
 }
 
 func validateAndNormalizeRoutedToolChoice(raw any, customAllowed bool) (any, error) {
+	out, _, err := validateAndNormalizeRoutedToolChoiceWithEmulation(raw, customAllowed, false)
+	return out, err
+}
+
+func validateAndNormalizeRoutedToolChoiceWithEmulation(raw any, nativeCustomAllowed, emulateCustomTools bool) (any, string, error) {
 	m, ok := raw.(map[string]any)
 	if !ok {
-		return raw, nil
+		return raw, "", nil
 	}
 	typ, _ := m["type"].(string)
 	_, hasCustom := m["custom"]
 	if !strings.EqualFold(strings.TrimSpace(typ), "custom") {
-		if hasCustom && !customAllowed {
-			return nil, &routedClientRequestError{code: "unsupported_tool_type", message: "custom tool_choice is not supported on this route"}
+		if hasCustom && !nativeCustomAllowed {
+			return nil, "", &routedClientRequestError{code: "unsupported_tool_type", message: "custom tool_choice is not supported on this route"}
 		}
-		return raw, nil
+		return raw, "", nil
 	}
-	if !customAllowed {
-		return nil, &routedClientRequestError{code: "unsupported_tool_type", message: "custom tool_choice is not supported on this route"}
+	if !nativeCustomAllowed && !emulateCustomTools {
+		return nil, "", &routedClientRequestError{code: "unsupported_tool_type", message: "custom tool_choice is not supported on this route"}
 	}
 	var name string
 	if rawCustom, hasCustom := m["custom"]; hasCustom {
 		for k := range m {
 			if k != "type" && k != "custom" {
-				return nil, &routedClientRequestError{code: "invalid_tool_choice", message: fmt.Sprintf("custom tool_choice has unexpected field %q", k)}
+				return nil, "", &routedClientRequestError{code: "invalid_tool_choice", message: fmt.Sprintf("custom tool_choice has unexpected field %q", k)}
 			}
 		}
 		cm, ok := rawCustom.(map[string]any)
 		if !ok {
-			return nil, &routedClientRequestError{code: "invalid_tool_choice", message: "tool_choice.custom must be an object"}
+			return nil, "", &routedClientRequestError{code: "invalid_tool_choice", message: "tool_choice.custom must be an object"}
 		}
 		for k := range cm {
 			if k != "name" {
-				return nil, &routedClientRequestError{code: "invalid_tool_choice", message: fmt.Sprintf("tool_choice.custom has unsupported field %q", k)}
+				return nil, "", &routedClientRequestError{code: "invalid_tool_choice", message: fmt.Sprintf("tool_choice.custom has unsupported field %q", k)}
 			}
 		}
 		name, _ = cm["name"].(string)
 	} else {
 		for k := range m {
 			if k != "type" && k != "name" {
-				return nil, &routedClientRequestError{code: "invalid_tool_choice", message: fmt.Sprintf("custom tool_choice has unsupported field %q", k)}
+				return nil, "", &routedClientRequestError{code: "invalid_tool_choice", message: fmt.Sprintf("custom tool_choice has unsupported field %q", k)}
 			}
 		}
 		name, _ = m["name"].(string)
 	}
 	if strings.TrimSpace(name) == "" {
-		return nil, &routedClientRequestError{code: "invalid_tool_choice", message: "custom tool_choice name is required"}
+		return nil, "", &routedClientRequestError{code: "invalid_tool_choice", message: "custom tool_choice name is required"}
+	}
+	if emulateCustomTools {
+		return map[string]any{
+			"type":     "function",
+			"function": map[string]any{"name": name},
+		}, name, nil
 	}
 	return map[string]any{
 		"type":   "custom",
 		"custom": map[string]any{"name": name},
-	}, nil
+	}, "", nil
 }
 
 type routedVisionBudget struct {
@@ -2633,7 +2740,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 	}
 	primaryUpstreamID := targets[0].upstreamID
 	cacheKey := s.routerBackend.cacheKeyFor(subject.CacheScope, primaryUpstreamID, now)
-	upstreamBody, err := buildRoutedRequestPayloadWithHints(rawBody, chat, modelCfg, primaryUpstreamID, effectiveMaxTokens, cacheKey, nativeHints, anthropicCacheSaltFor(subject.CacheScope, cacheKey))
+	upstreamBody, emulatedCustomTools, err := buildRoutedRequestPayloadDetailed(rawBody, chat, modelCfg, primaryUpstreamID, effectiveMaxTokens, cacheKey, nativeHints, anthropicCacheSaltFor(subject.CacheScope, cacheKey))
 	if err != nil {
 		if spillover {
 			return false
@@ -3489,7 +3596,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			writeError(w, http.StatusBadGateway, "api_error", "routed_backend_unavailable", "Routed backend response invalid")
 			return true
 		}
-		cleanBytes, pTok, cachedTok, visualTok, cTok, hasUsage, hasContent, err := normalizeRoutedCompletionJSONDetailed(respBytes, chat.Model, gatewayRespID, keepThinkingFor(servedUpstreamID))
+		cleanBytes, pTok, cachedTok, visualTok, cTok, hasUsage, hasContent, err := normalizeRoutedCompletionJSONWithCustomTools(respBytes, chat.Model, gatewayRespID, keepThinkingFor(servedUpstreamID), emulatedCustomTools)
 		if err == nil {
 			if adapter := anthropicMessagesAdapterFromContext(r.Context()); adapter != nil {
 				adapter.structuredThinkingAllowed = keepThinkingFor(servedUpstreamID)
@@ -3636,24 +3743,59 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		cTok = preTokenRes.compTok
 		sawUsage = preTokenRes.sawUsage
 		relayedContent = preTokenRes.hasContent
+		streamFilter := newRoutedCustomToolStreamFilter(emulatedCustomTools, maxStreamBytes)
+		emitFilteredChunk := func(rawChunk []byte) error {
+			if streamFilter == nil {
+				return emitNormalizedRoutedSSEChunk(r.Context(), streamWriter, keepalive, rawChunk)
+			}
+			outChunks, fErr := streamFilter.ProcessChunk(rawChunk)
+			if fErr != nil {
+				return fErr
+			}
+			for _, c := range outChunks {
+				if wErr := emitNormalizedRoutedSSEChunk(r.Context(), streamWriter, keepalive, c); wErr != nil {
+					return wErr
+				}
+			}
+			return nil
+		}
+		flushFilter := func() error {
+			if streamFilter == nil {
+				return nil
+			}
+			outChunks, fErr := streamFilter.Flush()
+			if fErr != nil {
+				return fErr
+			}
+			for _, c := range outChunks {
+				if wErr := emitNormalizedRoutedSSEChunk(r.Context(), streamWriter, keepalive, c); wErr != nil {
+					return wErr
+				}
+			}
+			return nil
+		}
 		for _, chunk := range preTokenRes.bufferedChunks {
-			if wErr := emitNormalizedRoutedSSEChunk(r.Context(), streamWriter, keepalive, chunk); wErr != nil {
+			if wErr := emitFilteredChunk(chunk); wErr != nil {
 				return pTok, cachedTok, visualTok, cTok, sawUsage, relayedContent, false, wErr
 			}
 		}
 		if len(preTokenRes.firstChunk) > 0 {
-			if wErr := emitNormalizedRoutedSSEChunk(r.Context(), streamWriter, keepalive, preTokenRes.firstChunk); wErr != nil {
+			if wErr := emitFilteredChunk(preTokenRes.firstChunk); wErr != nil {
 				return pTok, cachedTok, visualTok, cTok, sawUsage, relayedContent, false, wErr
 			}
 		}
 		if preTokenRes.overOutputCap {
+			if wErr := flushFilter(); wErr != nil {
+				return pTok, cachedTok, visualTok, cTok, sawUsage, relayedContent, false, wErr
+			}
 			return pTok, cachedTok, visualTok, cTok, sawUsage, relayedContent, true, nil
 		}
-		return relayRoutedSSEScanner(
+		return relayRoutedSSEScannerWithFilter(
 			r.Context(), streamWriter, keepalive, preTokenRes.scanner, preTokenRes.lr,
 			chat.Model, gatewayRespID, effectiveMaxTokens,
 			pTok, cachedTok, visualTok, cTok, sawUsage, relayedContent,
 			keepThinkingFor(servedUpstreamID),
+			streamFilter,
 		)
 	}
 	pTok, cachedTok, visualTok, cTok, sawUsage, relayedContent, cleanEOF, sseErr := runStreamRelay()
@@ -3825,6 +3967,10 @@ func normalizeRoutedCompletionJSON(raw []byte, canonicalModel, gatewayRespID str
 }
 
 func normalizeRoutedCompletionJSONDetailed(raw []byte, canonicalModel, gatewayRespID string, keepStructuredThinking bool) ([]byte, int64, int64, int64, int64, bool, bool, error) {
+	return normalizeRoutedCompletionJSONWithCustomTools(raw, canonicalModel, gatewayRespID, keepStructuredThinking, nil)
+}
+
+func normalizeRoutedCompletionJSONWithCustomTools(raw []byte, canonicalModel, gatewayRespID string, keepStructuredThinking bool, emulatedCustomTools map[string]bool) ([]byte, int64, int64, int64, int64, bool, bool, error) {
 	var src map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &src); err != nil {
 		return nil, 0, 0, 0, 0, false, false, err
@@ -3836,6 +3982,7 @@ func normalizeRoutedCompletionJSONDetailed(raw []byte, canonicalModel, gatewayRe
 	if err != nil {
 		return nil, 0, 0, 0, 0, false, false, err
 	}
+	rewriteEmulatedCustomToolCallsInChoices(choices, emulatedCustomTools)
 	out := map[string]any{
 		"id":      gatewayRespID,
 		"object":  "chat.completion",
@@ -3885,8 +4032,59 @@ func relayRoutedSSEScanner(
 	sawUsage, relayedContent bool,
 	keepStructuredThinking bool,
 ) (outPromptTok, outCachedPromptTok, outVisualTok, outCompTok int64, outSawUsage, outRelayedContent, cleanEOF bool, err error) {
+	return relayRoutedSSEScannerWithFilter(
+		ctx, w, flusher, scanner, lr,
+		canonicalModel, gatewayRespID, maxOutputTokens,
+		promptTok, cachedPromptTok, visualTok, compTok,
+		sawUsage, relayedContent, keepStructuredThinking, nil,
+	)
+}
+
+func relayRoutedSSEScannerWithFilter(
+	ctx context.Context,
+	w http.ResponseWriter,
+	flusher http.Flusher,
+	scanner *bufio.Scanner,
+	lr *io.LimitedReader,
+	canonicalModel, gatewayRespID string,
+	maxOutputTokens int64,
+	promptTok, cachedPromptTok, visualTok, compTok int64,
+	sawUsage, relayedContent bool,
+	keepStructuredThinking bool,
+	streamFilter *routedCustomToolStreamFilter,
+) (outPromptTok, outCachedPromptTok, outVisualTok, outCompTok int64, outSawUsage, outRelayedContent, cleanEOF bool, err error) {
 	if scanner == nil || lr == nil {
 		return promptTok, cachedPromptTok, visualTok, compTok, sawUsage, relayedContent, false, errRoutedPreTokenEOF
+	}
+	emitChunk := func(rawChunk []byte) error {
+		if streamFilter == nil {
+			return emitNormalizedRoutedSSEChunk(ctx, w, flusher, rawChunk)
+		}
+		outChunks, fErr := streamFilter.ProcessChunk(rawChunk)
+		if fErr != nil {
+			return fErr
+		}
+		for _, c := range outChunks {
+			if wErr := emitNormalizedRoutedSSEChunk(ctx, w, flusher, c); wErr != nil {
+				return wErr
+			}
+		}
+		return nil
+	}
+	flushFilter := func() error {
+		if streamFilter == nil {
+			return nil
+		}
+		outChunks, fErr := streamFilter.Flush()
+		if fErr != nil {
+			return fErr
+		}
+		for _, c := range outChunks {
+			if wErr := emitNormalizedRoutedSSEChunk(ctx, w, flusher, c); wErr != nil {
+				return wErr
+			}
+		}
+		return nil
 	}
 	var dataLines []string
 	flushEvent := func() (done bool, flushErr error) {
@@ -3899,6 +4097,9 @@ func relayRoutedSSEScanner(
 			return false, nil
 		}
 		if payload == "[DONE]" {
+			if fErr := flushFilter(); fErr != nil {
+				return false, fErr
+			}
 			cleanEOF = true
 			return true, nil
 		}
@@ -3933,10 +4134,13 @@ func relayRoutedSSEScanner(
 			}
 			sawUsage = true
 		}
-		if wErr := emitNormalizedRoutedSSEChunk(ctx, w, flusher, meta.cleanChunk); wErr != nil {
+		if wErr := emitChunk(meta.cleanChunk); wErr != nil {
 			return false, wErr
 		}
 		if meta.hasUsage && maxOutputTokens > 0 && meta.compTok > maxOutputTokens {
+			if fErr := flushFilter(); fErr != nil {
+				return false, fErr
+			}
 			cleanEOF = true
 			return true, nil
 		}
@@ -3977,6 +4181,9 @@ func relayRoutedSSEScanner(
 		return promptTok, cachedPromptTok, visualTok, compTok, sawUsage, relayedContent, false, errRoutedStreamByteCap
 	}
 	if _, fErr := flushEvent(); fErr != nil {
+		return promptTok, cachedPromptTok, visualTok, compTok, sawUsage, relayedContent, false, fErr
+	}
+	if fErr := flushFilter(); fErr != nil {
 		return promptTok, cachedPromptTok, visualTok, compTok, sawUsage, relayedContent, false, fErr
 	}
 	return promptTok, cachedPromptTok, visualTok, compTok, sawUsage, relayedContent, cleanEOF, nil

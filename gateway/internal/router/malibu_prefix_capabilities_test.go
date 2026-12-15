@@ -2,6 +2,7 @@ package router
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/augstar/macprovider-gateway/internal/config"
@@ -125,9 +126,20 @@ func TestMalibuPrefixRouterCapabilitiesParity(t *testing.T) {
 			t.Errorf("gpt-6.2-astra tools reasoning_effort = %v, want low", out["reasoning_effort"])
 		}
 
+		// Custom tools on Tools:true, CustomTools:false (malibu/gpt-6.2-astra) emulate
+		// to function(input), while Tools:false routes still reject, and custom_tools:true passes through.
 		customToolBody := []byte(`{"model":"malibu/gpt-6.2-astra","tools":[{"type":"custom","custom":{"name":"patch","description":"apply patch"}}],"messages":[{"role":"user","content":"hi"}]}`)
-		if _, err := buildRoutedRequestPayload(customToolBody, chatRequest{Model: astraModel.ID}, astraModel, astraModel.UpstreamID, 256, "rk_test"); err == nil {
-			t.Fatal("expected custom tool rejection for malibu/gpt-6.2-astra")
+		emulatedOut, emulatedNames, err := buildRoutedRequestPayloadDetailed(customToolBody, chatRequest{Model: astraModel.ID}, astraModel, astraModel.UpstreamID, 256, "rk_test", nil, "")
+		if err != nil {
+			t.Fatalf("expected custom tool emulation for malibu/gpt-6.2-astra, got %v", err)
+		}
+		if !emulatedNames["patch"] || !strings.Contains(string(emulatedOut), `"type":"function"`) || strings.Contains(string(emulatedOut), `"type":"custom"`) {
+			t.Fatalf("expected emulated function tool for malibu/gpt-6.2-astra, got emulated=%v body=%s", emulatedNames, string(emulatedOut))
+		}
+
+		noToolsModel := config.RouterBackendModelConfig{ID: "malibu/no-tools", UpstreamID: "malibu/no-tools", Tools: false}
+		if _, err := buildRoutedRequestPayload(customToolBody, chatRequest{Model: noToolsModel.ID}, noToolsModel, noToolsModel.UpstreamID, 256, "rk_test"); err == nil {
+			t.Fatal("expected custom tool rejection for Tools:false route")
 		}
 
 		gpt54Model := config.RouterBackendModelConfig{ID: "malibu/gpt-5.4", UpstreamID: "malibu/gpt-5.4", Tools: true, Reasoning: true}

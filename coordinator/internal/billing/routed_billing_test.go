@@ -2,6 +2,7 @@ package billing
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"net/http"
 	"testing"
@@ -748,5 +749,617 @@ func TestRoutedBillingPromptCacheDiscountAndFallbacks(t *testing.T) {
 	})
 	if err != nil || c4.CachedPromptTokens != 500_000 || c4.GrossCredits != 50 {
 		t.Fatalf("expected cached > prompt clamped to 500_000 (gross=50), got %+v err=%v", c4, err)
+	}
+}
+
+func TestRoutedBillingBalanceClampOutputTokens(t *testing.T) {
+	store := openTestBillingStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+
+	// 1. GPT-6.2 Astra scenario: $1.00 available (1_000_000 credits), 10k prompt bound,
+	// 128k default max output, $3.99/$19.99 per Mtok. Without ClampOutputTokens -> 402;
+	// with ClampOutputTokens=true -> admits with clamped MaxOutputTokens and BoundCredits <= 1_000_000.
+	seedPrepaidAccount(t, store, "acct-gpt", 1_000_000)
+	gptAdm := RoutedHoldAdmission{
+		AccountID:           "acct-gpt",
+		RequestID:           "req-gpt-unclamped",
+		Model:               "openai/gpt-6.2-astra",
+		NormalizedModel:     "gpt-6.2-astra",
+		Funding:             RoutedFundingPrepaid,
+		MaxPromptTokens:     10_000,
+		MaxOutputTokens:     128_000,
+		PromptRatePerMtok:   3_990_000,
+		CompletionRateMtok:  19_990_000,
+		GlobalMultiplierPPM: 1_000_000,
+		Now:                 now,
+	}
+	if _, err := store.AdmitRoutedHold(ctx, gptAdm); !errors.Is(err, ErrRoutedInsufficientPrepaid) {
+		t.Fatalf("expected ErrRoutedInsufficientPrepaid without ClampOutputTokens, got %v", err)
+	}
+
+	gptAdm.RequestID = "req-gpt-clamped"
+	gptAdm.ClampOutputTokens = true
+	hold, err := store.AdmitRoutedHold(ctx, gptAdm)
+	if err != nil {
+		t.Fatalf("AdmitRoutedHold with ClampOutputTokens: %v", err)
+	}
+	// (1_000_000 - 10_000 * 3.99) / 19.99 = 960_100 / 19.99 = 48_029.014 -> 48_029.
+	if hold.MaxOutputTokens != 48_029 {
+		t.Fatalf("clamped MaxOutputTokens=%d, want 48029", hold.MaxOutputTokens)
+	}
+	if hold.BoundCredits <= 0 || hold.BoundCredits > 1_000_000 {
+		t.Fatalf("clamped BoundCredits=%d out of range (0, 1_000_000]", hold.BoundCredits)
+	}
+	// Close with completion tokens exceeding clamped bound clamps to hold.MaxOutputTokens
+	// and caps gross_credits <= hold.BoundCredits.
+	charge, err := store.CloseRoutedHold(ctx, RoutedCloseInput{
+		HoldID:           hold.HoldID,
+		PromptTokens:     5_000,
+		CompletionTokens: 60_000,
+		SettleReason:     "completed",
+		Now:              now.Add(time.Second),
+	})
+	if err != nil {
+		t.Fatalf("CloseRoutedHold: %v", err)
+	}
+	if charge.CompletionTokens != hold.MaxOutputTokens || charge.GrossCredits > hold.BoundCredits {
+		t.Fatalf("close did not respect clamped output bound: charge=%+v hold=%+v", charge, hold)
+	}
+
+	// 2. Prompt + video alone exceeding balance still fails closed.
+	seedPrepaidAccount(t, store, "acct-prompt-over", 10_000)
+	if _, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+		AccountID:           "acct-prompt-over",
+		RequestID:           "req-prompt-over",
+		Model:               "openai/gpt-6.2-astra",
+		NormalizedModel:     "gpt-6.2-astra",
+		Funding:             RoutedFundingPrepaid,
+		MaxPromptTokens:     10_000, // costs 39_900 > 10_000 balance
+		MaxOutputTokens:     128_000,
+		ClampOutputTokens:   true,
+		PromptRatePerMtok:   3_990_000,
+		CompletionRateMtok:  19_990_000,
+		GlobalMultiplierPPM: 1_000_000,
+		Now:                 now,
+	}); !errors.Is(err, ErrRoutedInsufficientPrepaid) {
+		t.Fatalf("prompt exceeding balance must fail ErrRoutedInsufficientPrepaid, got %v", err)
+	}
+	if _, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+		AccountID:           "acct-prompt-over",
+		RequestID:           "req-video-over",
+		Model:               "google/gemini-2.5-pro",
+		NormalizedModel:     "google/gemini-2.5-pro",
+		Funding:             RoutedFundingPrepaid,
+		MaxPromptTokens:     100,
+		MaxOutputTokens:     1000,
+		ClampOutputTokens:   true,
+		PromptRatePerMtok:   1_000_000,
+		CompletionRateMtok:  1_000_000,
+		GlobalMultiplierPPM: 1_000_000,
+		VideoPricingMode:    "per_second",
+		VideoMaxUnits:       10,
+		VideoUnitRate:       1_000, // 10_000 == entire balance, leaving 0 for text
+		Now:                 now,
+	}); !errors.Is(err, ErrRoutedInsufficientPrepaid) {
+		t.Fatalf("video consuming entire balance must fail ErrRoutedInsufficientPrepaid, got %v", err)
+	}
+
+	// 3. Affordable output < minRoutedClampedOutputTokens (64) fails closed.
+	seedPrepaidAccount(t, store, "acct-below-floor", 1_000)
+	if _, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+		AccountID:           "acct-below-floor",
+		RequestID:           "req-below-floor",
+		Model:               "openai/gpt-6.2-astra",
+		NormalizedModel:     "gpt-6.2-astra",
+		Funding:             RoutedFundingPrepaid,
+		MaxPromptTokens:     10,
+		MaxOutputTokens:     128_000,
+		ClampOutputTokens:   true,
+		PromptRatePerMtok:   3_990_000,
+		CompletionRateMtok:  19_990_000, // 64 tokens = 1280 > 960 remaining
+		GlobalMultiplierPPM: 1_000_000,
+		Now:                 now,
+	}); !errors.Is(err, ErrRoutedInsufficientPrepaid) {
+		t.Fatalf("affordable < 64 output tokens must fail ErrRoutedInsufficientPrepaid, got %v", err)
+	}
+
+	// 4. Tiny explicit MaxOutputTokens <= 64 that exceeds balance is never clamped below requested.
+	seedPrepaidAccount(t, store, "acct-tiny-explicit", 500)
+	if _, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+		AccountID:           "acct-tiny-explicit",
+		RequestID:           "req-tiny-explicit",
+		Model:               "openai/gpt-6.2-astra",
+		NormalizedModel:     "gpt-6.2-astra",
+		Funding:             RoutedFundingPrepaid,
+		MaxPromptTokens:     10,
+		MaxOutputTokens:     40, // costs 40 + 800 = 840 > 500
+		ClampOutputTokens:   true,
+		PromptRatePerMtok:   3_990_000,
+		CompletionRateMtok:  19_990_000,
+		GlobalMultiplierPPM: 1_000_000,
+		Now:                 now,
+	}); !errors.Is(err, ErrRoutedInsufficientPrepaid) {
+		t.Fatalf("explicit MaxOutputTokens <= 64 over balance must fail ErrRoutedInsufficientPrepaid, got %v", err)
+	}
+
+	// 5. Zero balance or Stripe dispute-frozen account fails closed even with ClampOutputTokens=true.
+	if _, err := store.CreditStripeDeposit(ctx, StripeDepositInput{
+		EventID:          "evt_clamp_disp_credit",
+		EventType:        "payment_intent.succeeded",
+		PaymentIntentID:  "pi_clamp_disp",
+		AccountID:        "acct-clamp-frozen",
+		StripeCustomerID: "cus_clamp_disp",
+		AmountCredits:    10_000_000,
+	}, now); err != nil {
+		t.Fatalf("CreditStripeDeposit: %v", err)
+	}
+	if _, err := store.ApplyStripeDisputeCreated(ctx, "evt_clamp_disp_1", "dp_clamp_1", "pi_clamp_disp", 5_000_000, now); err != nil {
+		t.Fatalf("ApplyStripeDisputeCreated: %v", err)
+	}
+	if _, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+		AccountID:           "acct-clamp-frozen",
+		RequestID:           "req-clamp-frozen",
+		Model:               "openai/gpt-6.2-astra",
+		NormalizedModel:     "gpt-6.2-astra",
+		Funding:             RoutedFundingPrepaid,
+		MaxPromptTokens:     100,
+		MaxOutputTokens:     1000,
+		ClampOutputTokens:   true,
+		PromptRatePerMtok:   3_990_000,
+		CompletionRateMtok:  19_990_000,
+		GlobalMultiplierPPM: 1_000_000,
+		Now:                 now,
+	}); !errors.Is(err, ErrRoutedInsufficientPrepaid) {
+		t.Fatalf("dispute-frozen account must fail ErrRoutedInsufficientPrepaid, got %v", err)
+	}
+
+	// 6. Wholesale member rates + promo credits + StripeFunded recomputed from clamped bound.
+	// Deposit $9 USDC (9_000_000) to unlock starter (t1) wholesale rates, spend $8.5M via
+	// a Stripe-backed account or drain down to 100k USDC + 50k promo (150k available).
+	if _, err := store.CreditStripeDeposit(ctx, StripeDepositInput{
+		EventID:          "evt_ws_stripe",
+		EventType:        "payment_intent.succeeded",
+		PaymentIntentID:  "pi_ws_stripe",
+		AccountID:        "acct-ws-clamp",
+		StripeCustomerID: "cus_ws_clamp",
+		AmountCredits:    9_000_000,
+	}, now); err != nil {
+		t.Fatalf("CreditStripeDeposit ws: %v", err)
+	}
+	if _, err := store.SubscribePlan(ctx, "acct-ws-clamp", "starter", false, now); err != nil {
+		t.Fatalf("SubscribePlan starter: %v", err)
+	}
+	// Drain $8,900,000 of the $9M Stripe deposit so 100,000 Stripe USDC remains, plus 50,000 promo.
+	drainHold, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+		AccountID:           "acct-ws-clamp",
+		RequestID:           "req-ws-drain",
+		Model:               "other-model",
+		NormalizedModel:     "other-model",
+		Funding:             RoutedFundingPrepaid,
+		MaxPromptTokens:     8_900_000,
+		MaxOutputTokens:     0,
+		PromptRatePerMtok:   1_000_000,
+		CompletionRateMtok:  1_000_000,
+		GlobalMultiplierPPM: 1_000_000,
+		Now:                 now,
+	})
+	if err != nil {
+		t.Fatalf("drain hold: %v", err)
+	}
+	if _, err := store.CloseRoutedHold(ctx, RoutedCloseInput{
+		HoldID: drainHold.HoldID, PromptTokens: 8_900_000, SettleReason: "completed", Now: now,
+	}); err != nil {
+		t.Fatalf("drain close: %v", err)
+	}
+	if err := store.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		_, err := grantPromoCreditsTx(ctx, conn, "acct-ws-clamp", "admin_grant", 50_000, "ws-clamp-promo", "{}", now)
+		return err
+	}); err != nil {
+		t.Fatalf("grantPromoCreditsTx: %v", err)
+	}
+	// t1 wholesale rates for qwen-4-35b-a3b-uncensored: 95_000 prompt / 450_000 completion (list 120_000 / 720_000).
+	// Available = 150_000 (100k Stripe USDC + 50k promo).
+	// List rates for 100k prompt + 500k output would exceed; clamped under wholesale (95k/450k):
+	// (150_000 - 100_000 * 0.095) / 0.45 = 140_500 / 0.45 = 312_222 output tokens.
+	wsHold, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+		AccountID:           "acct-ws-clamp",
+		RequestID:           "req-ws-clamped",
+		Model:               "qwen-4-35b-a3b-uncensored",
+		NormalizedModel:     "qwen-4-35b-a3b-uncensored",
+		Funding:             RoutedFundingPrepaid,
+		MaxPromptTokens:     100_000,
+		MaxOutputTokens:     500_000,
+		ClampOutputTokens:   true,
+		PromptRatePerMtok:   120_000,
+		CompletionRateMtok:  720_000,
+		GlobalMultiplierPPM: 1_000_000,
+		Now:                 now,
+	})
+	if err != nil {
+		t.Fatalf("wholesale clamped admit: %v", err)
+	}
+	if !wsHold.WholesaleApplied || wsHold.MaxOutputTokens != 312_222 {
+		t.Fatalf("wholesale clamp mismatch: %+v (want WholesaleApplied=true MaxOutputTokens=312222)", wsHold)
+	}
+	if wsHold.BoundCredits != 150_000 || wsHold.PromoBoundCredits != 50_000 || !wsHold.StripeFunded {
+		t.Fatalf("promo/stripe recomputation mismatch: %+v", wsHold)
+	}
+}
+
+func TestRoutedBillingAutoAllowanceKeyBudgetAndCancelByRequestID(t *testing.T) {
+	store := openTestBillingStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 15, 13, 0, 0, 0, time.UTC)
+	day := now.Format("2006-01-02")
+
+	// 1. Auto funding prefers clamping within remaining stake allowance over prepaid USDC.
+	seedAllowanceGrant(t, store, "acct-auto-allow", day, 500_000)
+	seedPrepaidAccount(t, store, "acct-auto-allow", 500_000)
+	// Prompt = 10k * 1.0 = 10k; unclamped output = 100k * 10.0 = 1M (bound = 1.01M > 500k allowance).
+	// Clamped against 500k allowance: (500_000 - 10_000) / 10 = 49_000 output tokens.
+	hAuto, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+		AccountID: "acct-auto-allow", RequestID: "req-auto-allow",
+		Model: "openai/gpt-6.2-astra", NormalizedModel: "gpt-6.2-astra",
+		Funding: RoutedFundingAuto, Day: day,
+		MaxPromptTokens: 10_000, MaxOutputTokens: 100_000, ClampOutputTokens: true,
+		PromptRatePerMtok: 1_000_000, CompletionRateMtok: 10_000_000, GlobalMultiplierPPM: 1_000_000,
+		Now: now,
+	})
+	if err != nil {
+		t.Fatalf("auto allowance clamp: %v", err)
+	}
+	if hAuto.Funding != RoutedFundingAllowance || hAuto.MaxOutputTokens != 49_000 || hAuto.BoundCredits != 500_000 {
+		t.Fatalf("unexpected auto allowance hold: %+v", hAuto)
+	}
+	if bal, _ := store.PrepaidBalanceFor(ctx, "acct-auto-allow"); bal.Available() != 500_000 {
+		t.Fatalf("prepaid USDC must remain untouched, got %d", bal.Available())
+	}
+
+	// 1b. Auto + ClampOutputTokens when prepaid CAN fund the full unclamped request
+	// stays on prepaid unclamped (does not truncate into smaller stake allowance).
+	seedAllowanceGrant(t, store, "acct-auto-fullpre", day, 500_000)
+	seedPrepaidAccount(t, store, "acct-auto-fullpre", 2_000_000)
+	hAutoPre, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+		AccountID: "acct-auto-fullpre", RequestID: "req-auto-fullpre",
+		Model: "openai/gpt-6.2-astra", NormalizedModel: "gpt-6.2-astra",
+		Funding: RoutedFundingAuto, Day: day,
+		MaxPromptTokens: 10_000, MaxOutputTokens: 100_000, ClampOutputTokens: true,
+		PromptRatePerMtok: 1_000_000, CompletionRateMtok: 10_000_000, GlobalMultiplierPPM: 1_000_000,
+		Now: now,
+	})
+	if err != nil || hAutoPre.Funding != RoutedFundingPrepaid || hAutoPre.MaxOutputTokens != 100_000 || hAutoPre.BoundCredits != 1_010_000 {
+		t.Fatalf("auto should use unclamped prepaid when affordable: %+v err=%v", hAutoPre, err)
+	}
+
+	// 2. Staker with $0 prepaid (overage=true) and staker with overage=false both clamp into allowance.
+	seedAllowanceGrant(t, store, "acct-allow-nopre", day, 200_000)
+	hNoPre, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+		AccountID: "acct-allow-nopre", RequestID: "req-allow-nopre",
+		Model: "openai/gpt-6.2-astra", NormalizedModel: "gpt-6.2-astra",
+		Funding: RoutedFundingAuto, Day: day,
+		MaxPromptTokens: 10_000, MaxOutputTokens: 100_000, ClampOutputTokens: true,
+		PromptRatePerMtok: 1_000_000, CompletionRateMtok: 10_000_000, GlobalMultiplierPPM: 1_000_000,
+		Now: now,
+	})
+	if err != nil || hNoPre.Funding != RoutedFundingAllowance || hNoPre.MaxOutputTokens != 19_000 {
+		t.Fatalf("staker without prepaid failed: %+v err=%v", hNoPre, err)
+	}
+	// Remaining allowance is now 0 -> overage=false returns ErrRoutedAllowanceExhausted;
+	// exhausted allowance with prepaid balance falls through and clamps against prepaid.
+	if err := store.SetAllowanceOverage(ctx, "acct-allow-nopre", false, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+		AccountID: "acct-allow-nopre", RequestID: "req-allow-exhausted",
+		Model: "openai/gpt-6.2-astra", NormalizedModel: "gpt-6.2-astra",
+		Funding: RoutedFundingAuto, Day: day,
+		MaxPromptTokens: 10_000, MaxOutputTokens: 100_000, ClampOutputTokens: true,
+		PromptRatePerMtok: 1_000_000, CompletionRateMtok: 10_000_000, GlobalMultiplierPPM: 1_000_000,
+		Now: now,
+	}); !errors.Is(err, ErrRoutedAllowanceExhausted) {
+		t.Fatalf("expected ErrRoutedAllowanceExhausted, got %v", err)
+	}
+	// Exhausted allowance with prepaid balance (acct-auto-allow now has 0 allowance, 500k prepaid):
+	hFall, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+		AccountID: "acct-auto-allow", RequestID: "req-auto-prepaid-fallback",
+		Model: "openai/gpt-6.2-astra", NormalizedModel: "gpt-6.2-astra",
+		Funding: RoutedFundingAuto, Day: day,
+		MaxPromptTokens: 10_000, MaxOutputTokens: 100_000, ClampOutputTokens: true,
+		PromptRatePerMtok: 1_000_000, CompletionRateMtok: 10_000_000, GlobalMultiplierPPM: 1_000_000,
+		Now: now,
+	})
+	if err != nil || hFall.Funding != RoutedFundingPrepaid || hFall.MaxOutputTokens != 49_000 {
+		t.Fatalf("exhausted allowance fallback to prepaid: %+v err=%v", hFall, err)
+	}
+
+	// 3. Per-key spend budget clamps when tighter than account balance, keeps normal
+	// SPEC-052-R006 100% alert behavior on unclamped refusals (deduplicated once per period),
+	// and enforces the clamped key budget on subsequent clamped retries.
+	seedPrepaidAccount(t, store, "acct-kb-clamp", 5_000_000)
+	kb := int64(100_010) // leaves 10 credits spare after 4,500 * 20 + 10,000 = 100,000
+	if _, _, err := store.UpdateKeyBudget(ctx, "acct-kb-clamp", "key_sub", KeyBudgetUpdate{
+		SetBudgetCredits: true, BudgetCredits: &kb,
+		SetSpendAlertWebhookURL: true, SpendAlertWebhookURL: "https://hooks.example.com/key-spend",
+		SetSpendAlertThresholds: true, SpendAlertThresholdsPct: []int{100},
+	}, func() (string, error) { return "whsec_test_clamp", nil }, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+		AccountID: "acct-kb-clamp", RequestID: "req-kb-1", KeyID: "key_sub",
+		Model: "openai/gpt-6.2-astra", NormalizedModel: "gpt-6.2-astra",
+		Funding:         RoutedFundingPrepaid,
+		MaxPromptTokens: 10_000, MaxOutputTokens: 100_000, ClampOutputTokens: false,
+		PromptRatePerMtok: 1_000_000, CompletionRateMtok: 20_000_000, GlobalMultiplierPPM: 1_000_000,
+		Now: now,
+	}); !errors.Is(err, ErrKeyBudgetExceeded) {
+		t.Fatalf("unclamped over-key-budget expected ErrKeyBudgetExceeded, got %v", err)
+	}
+	if pending, err := store.PendingKeySpendAlerts(ctx, 10, now); err != nil || len(pending) != 1 || pending[0].ThresholdPct != 100 {
+		t.Fatalf("unclamped over-key-budget refusal expected 1 deduplicated 100%% alert, got %+v err=%v", pending, err)
+	}
+	hKB, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+		AccountID: "acct-kb-clamp", RequestID: "req-kb-1", KeyID: "key_sub",
+		Model: "openai/gpt-6.2-astra", NormalizedModel: "gpt-6.2-astra",
+		Funding:         RoutedFundingPrepaid,
+		MaxPromptTokens: 10_000, MaxOutputTokens: 100_000, ClampOutputTokens: true,
+		PromptRatePerMtok: 1_000_000, CompletionRateMtok: 20_000_000, GlobalMultiplierPPM: 1_000_000,
+		Now: now,
+	})
+	if err != nil || hKB.MaxOutputTokens != 4_500 || hKB.BoundCredits != 100_000 {
+		t.Fatalf("key budget clamp: %+v err=%v", hKB, err)
+	}
+	if _, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+		AccountID: "acct-kb-clamp", RequestID: "req-kb-2", KeyID: "key_sub",
+		Model: "openai/gpt-6.2-astra", NormalizedModel: "gpt-6.2-astra",
+		Funding:         RoutedFundingPrepaid,
+		MaxPromptTokens: 10_000, MaxOutputTokens: 100_000, ClampOutputTokens: true,
+		PromptRatePerMtok: 1_000_000, CompletionRateMtok: 20_000_000, GlobalMultiplierPPM: 1_000_000,
+		Now: now,
+	}); !errors.Is(err, ErrKeyBudgetExceeded) {
+		t.Fatalf("exhausted key budget expected ErrKeyBudgetExceeded, got %v", err)
+	}
+	if pending, err := store.PendingKeySpendAlerts(ctx, 10, now); err != nil || len(pending) != 1 || pending[0].ThresholdPct != 100 {
+		t.Fatalf("100%% alert must stay deduplicated at 1 row, got %+v err=%v", pending, err)
+	}
+
+	// 3b. Non-clamp prepaid with key budget + insufficient account balance preserves
+	// ErrRoutedInsufficientPrepaid precedence, and Unlimited Plan ignores ClampOutputTokens.
+	seedPrepaidAccount(t, store, "acct-nonclamp-kb", 5_000)
+	smallKB := int64(2_000)
+	if _, err := store.SetKeyBudget(ctx, "acct-nonclamp-kb", "key_sub", &smallKB, false, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+		AccountID: "acct-nonclamp-kb", RequestID: "req-nonclamp-kb", KeyID: "key_sub",
+		Model: "openai/gpt-6.2-astra", NormalizedModel: "gpt-6.2-astra", Funding: RoutedFundingPrepaid,
+		MaxPromptTokens: 10_000, MaxOutputTokens: 100_000, ClampOutputTokens: false,
+		PromptRatePerMtok: 1_000_000, CompletionRateMtok: 10_000_000, GlobalMultiplierPPM: 1_000_000, Now: now,
+	}); !errors.Is(err, ErrRoutedInsufficientPrepaid) {
+		t.Fatalf("non-clamp prepaid with insufficient account balance expected ErrRoutedInsufficientPrepaid, got %v", err)
+	}
+	enableUnlimitedSalesForTest(t, store)
+	seedPrepaidAccount(t, store, "acct-unlim-clamp", 30_000_000)
+	if _, err := store.SubscribeUnlimited(ctx, "acct-unlim-clamp", "", now); err != nil {
+		t.Fatal(err)
+	}
+	hUnlim, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+		AccountID: "acct-unlim-clamp", RequestID: "req-unlim-clamp",
+		Model: "deepseek/deepseek-v4.1-flash", NormalizedModel: "deepseek/deepseek-v4.1-flash",
+		Funding: RoutedFundingPrepaid, MaxPromptTokens: 10_000, MaxOutputTokens: 65_536, ClampOutputTokens: true,
+		PromptRatePerMtok: 1_000_000, CompletionRateMtok: 10_000_000, GlobalMultiplierPPM: 1_000_000, Now: now,
+	})
+	if err != nil || !hUnlim.UnlimitedApplied || hUnlim.BoundCredits != 0 || hUnlim.MaxOutputTokens != 65_536 {
+		t.Fatalf("unlimited clamp admit expected zero-bound unclamped hold, got %+v err=%v", hUnlim, err)
+	}
+
+	// 4. Caller-supplied HoldID admission, duplicate HoldID/invalid HoldID rejection, and HoldID-required close.
+	if _, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+		HoldID: "bad-hold-id", AccountID: "acct-kb-clamp", RequestID: "req-bad-hold",
+		Model: "openai/gpt-6.2-astra", NormalizedModel: "gpt-6.2-astra", Funding: RoutedFundingPrepaid,
+		MaxPromptTokens: 10, MaxOutputTokens: 10,
+		PromptRatePerMtok: 1_000_000, CompletionRateMtok: 20_000_000, GlobalMultiplierPPM: 1_000_000, Now: now,
+	}); !errors.Is(err, ErrRoutedInvalid) {
+		t.Fatalf("invalid hold_id expected ErrRoutedInvalid, got %v", err)
+	}
+	seedPrepaidAccount(t, store, "acct-custom-hold", 1_000_000)
+	customHoldID := "rh_0123456789abcdef0123456789abcdef"
+	hCustom, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+		HoldID: customHoldID, AccountID: "acct-custom-hold", RequestID: "req-custom-1",
+		Model: "openai/gpt-6.2-astra", NormalizedModel: "gpt-6.2-astra", Funding: RoutedFundingPrepaid,
+		MaxPromptTokens: 100, MaxOutputTokens: 100,
+		PromptRatePerMtok: 1_000_000, CompletionRateMtok: 20_000_000, GlobalMultiplierPPM: 1_000_000, Now: now,
+	})
+	if err != nil || hCustom.HoldID != customHoldID {
+		t.Fatalf("custom hold_id admit: %+v err=%v", hCustom, err)
+	}
+	if _, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+		HoldID: customHoldID, AccountID: "acct-custom-hold", RequestID: "req-custom-2",
+		Model: "openai/gpt-6.2-astra", NormalizedModel: "gpt-6.2-astra", Funding: RoutedFundingPrepaid,
+		MaxPromptTokens: 100, MaxOutputTokens: 100,
+		PromptRatePerMtok: 1_000_000, CompletionRateMtok: 20_000_000, GlobalMultiplierPPM: 1_000_000, Now: now,
+	}); !errors.Is(err, ErrRoutedHoldConflict) {
+		t.Fatalf("duplicate hold_id expected ErrRoutedHoldConflict, got %v", err)
+	}
+	if _, err := store.CloseRoutedHold(ctx, RoutedCloseInput{HoldID: "", SettleReason: "admit_retry_ambiguous"}); !errors.Is(err, ErrRoutedInvalid) {
+		t.Fatalf("empty HoldID close expected ErrRoutedInvalid, got %v", err)
+	}
+	chCancel, err := store.CloseRoutedHold(ctx, RoutedCloseInput{HoldID: customHoldID, SettleReason: "admit_retry_ambiguous", Now: now})
+	if err != nil || chCancel.HoldID != customHoldID || chCancel.GrossCredits != 0 {
+		t.Fatalf("zero-credit close by custom HoldID: %+v err=%v", chCancel, err)
+	}
+
+	// 5. Auto-funded wholesale member switching to clamped allowance restores list rates,
+	// caller GlobalMultiplierPPM, WholesaleApplied=false, and writes zero prepaid key/promo state.
+	// Seed a $9 starter deposit + promo credits, activate Starter wholesale membership, then drain
+	// prepaid down to 10_000 available so the unclamped wholesale bound exceeds prepaid while
+	// daily stake allowance covers a clamped hold at list rates.
+	seedAdditionalPrepaidDeposit(t, store, "acct-ws-switch", "nonce_ws_1", 9_000_000, now)
+	if _, err := store.SubscribePlan(ctx, "acct-ws-switch", "starter", true, now); err != nil {
+		t.Fatalf("SubscribePlan(starter): %v", err)
+	}
+	if err := store.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		_, err := grantPromoCreditsTx(ctx, conn, "acct-ws-switch", "admin_grant", 5_000, "promo_ws_switch", "{}", now)
+		return err
+	}); err != nil {
+		t.Fatalf("grantPromoCreditsTx: %v", err)
+	}
+	hDrainWS, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+		AccountID: "acct-ws-switch", RequestID: "req-ws-drain",
+		Model: "openai/gpt-6.2-astra", NormalizedModel: "gpt-6.2-astra",
+		Funding: RoutedFundingPrepaid, MaxPromptTokens: 0, MaxOutputTokens: 899_500,
+		PromptRatePerMtok: 1_000_000, CompletionRateMtok: 10_000_000, GlobalMultiplierPPM: 1_000_000,
+		Now: now,
+	})
+	if err != nil {
+		t.Fatalf("drain prepaid admit: %v", err)
+	}
+	if _, err := store.CloseRoutedHold(ctx, RoutedCloseInput{
+		HoldID: hDrainWS.HoldID, UseBound: true, SettleReason: "completed", Now: now,
+	}); err != nil {
+		t.Fatalf("drain prepaid close: %v", err)
+	}
+	seedAllowanceGrant(t, store, "acct-ws-switch", day, 500_000)
+	hWSSwitch, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+		AccountID: "acct-ws-switch", RequestID: "req-ws-switch", KeyID: "key_ws_switch",
+		Model: "deepseek/deepseek-v4.1-flash", NormalizedModel: "deepseek/deepseek-v4.1-flash",
+		Funding: RoutedFundingAuto, Day: day,
+		MaxPromptTokens: 100_000, MaxOutputTokens: 2_000_000, ClampOutputTokens: true,
+		PromptRatePerMtok: 50_000, PromptCacheHitRatePerMtok: 25_000, CompletionRateMtok: 250_000,
+		GlobalMultiplierPPM: 1_500_000, // list prompt=75_000, list completion=375_000
+		Now:                 now.Add(time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("wholesale switch to allowance: %v", err)
+	}
+	if hWSSwitch.Funding != RoutedFundingAllowance || hWSSwitch.WholesaleApplied ||
+		hWSSwitch.MaxOutputTokens >= 2_000_000 || hWSSwitch.MaxOutputTokens < minRoutedClampedOutputTokens ||
+		hWSSwitch.PromptRatePerMtok != 50_000 || hWSSwitch.PromptCacheHitRatePerMtok != 25_000 ||
+		hWSSwitch.CompletionRateMtok != 250_000 || hWSSwitch.GlobalMultiplierPPM != 1_500_000 {
+		t.Fatalf("wholesale->allowance must clamp with list rates and GlobalMultiplierPPM, got %+v", hWSSwitch)
+	}
+	var wsPromoRows, wsKeyRows int
+	if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM promo_credit_holds WHERE account_id = 'acct-ws-switch' AND source_type = 'routed' AND request_id = 'req-ws-switch'`).Scan(&wsPromoRows); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM prepaid_request_keys WHERE account_id = 'acct-ws-switch' AND request_id = 'req-ws-switch'`).Scan(&wsKeyRows); err != nil {
+		t.Fatal(err)
+	}
+	if wsPromoRows != 0 || wsKeyRows != 0 {
+		t.Fatalf("allowance switch must write zero promo/key rows, got promo=%d key=%d", wsPromoRows, wsKeyRows)
+	}
+
+	// 6. Clamped retry after an unclamped key-budget refusal fires 100% alert at most once,
+	// and exhausted or negative keyRem refuses even a 1-token clamped request before promo/hold writes.
+	seedPrepaidAccount(t, store, "acct-kb-once", 5_000_000)
+	kbOnce := int64(2_000)
+	if _, _, err := store.UpdateKeyBudget(ctx, "acct-kb-once", "key_once", KeyBudgetUpdate{
+		SetBudgetCredits: true, BudgetCredits: &kbOnce,
+		SetSpendAlertWebhookURL: true, SpendAlertWebhookURL: "https://hooks.example.com/key-spend-once",
+		SetSpendAlertThresholds: true, SpendAlertThresholdsPct: []int{100},
+	}, func() (string, error) { return "whsec_test_once", nil }, now); err != nil {
+		t.Fatal(err)
+	}
+	countAlertsFor := func(accountID string) int {
+		t.Helper()
+		pending, err := store.PendingKeySpendAlerts(ctx, 20, now)
+		if err != nil {
+			t.Fatalf("PendingKeySpendAlerts: %v", err)
+		}
+		n := 0
+		for _, a := range pending {
+			if a.AccountID == accountID && a.ThresholdPct == 100 {
+				n++
+			}
+		}
+		return n
+	}
+	if _, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+		AccountID: "acct-kb-once", RequestID: "req-kb-once-1", KeyID: "key_once",
+		Model: "openai/gpt-6.2-astra", NormalizedModel: "gpt-6.2-astra", Funding: RoutedFundingPrepaid,
+		MaxPromptTokens: 500, MaxOutputTokens: 500, ClampOutputTokens: false,
+		PromptRatePerMtok: 1_000_000, CompletionRateMtok: 20_000_000, GlobalMultiplierPPM: 1_000_000, Now: now,
+	}); !errors.Is(err, ErrKeyBudgetExceeded) {
+		t.Fatalf("attempt 1 expected ErrKeyBudgetExceeded, got %v", err)
+	}
+	if n := countAlertsFor("acct-kb-once"); n != 1 {
+		t.Fatalf("attempt 1 refusal expected 1 pending 100%% alert for acct-kb-once, got %d", n)
+	}
+	// Consume 1_500 credits on another request so only 500 remain (< 64*20 + 500),
+	// then retrying with ClampOutputTokens=true refuses without duplicating the 100% alert.
+	if _, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+		AccountID: "acct-kb-once", RequestID: "req-kb-once-fill", KeyID: "key_once",
+		Model: "openai/gpt-6.2-astra", NormalizedModel: "gpt-6.2-astra", Funding: RoutedFundingPrepaid,
+		MaxPromptTokens: 500, MaxOutputTokens: 50, ClampOutputTokens: false,
+		PromptRatePerMtok: 1_000_000, CompletionRateMtok: 20_000_000, GlobalMultiplierPPM: 1_000_000, Now: now,
+	}); err != nil {
+		t.Fatalf("consume key budget: %v", err)
+	}
+	if _, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+		AccountID: "acct-kb-once", RequestID: "req-kb-once-1", KeyID: "key_once",
+		Model: "openai/gpt-6.2-astra", NormalizedModel: "gpt-6.2-astra", Funding: RoutedFundingPrepaid,
+		MaxPromptTokens: 500, MaxOutputTokens: 500, ClampOutputTokens: true,
+		PromptRatePerMtok: 1_000_000, CompletionRateMtok: 20_000_000, GlobalMultiplierPPM: 1_000_000, Now: now,
+	}); !errors.Is(err, ErrKeyBudgetExceeded) {
+		t.Fatalf("clamped attempt 2 expected ErrKeyBudgetExceeded, got %v", err)
+	}
+	// Drain key remaining budget to zero, then verify keyRem == 0 and keyRem < 0 with
+	// positive token bounds (MaxPromptTokens=1, MaxOutputTokens=0) both refuse with ErrKeyBudgetExceeded.
+	if _, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+		AccountID: "acct-kb-once", RequestID: "req-kb-once-drain", KeyID: "key_once",
+		Model: "openai/gpt-6.2-astra", NormalizedModel: "gpt-6.2-astra", Funding: RoutedFundingPrepaid,
+		MaxPromptTokens: 500, MaxOutputTokens: 0, ClampOutputTokens: false,
+		PromptRatePerMtok: 1_000_000, CompletionRateMtok: 20_000_000, GlobalMultiplierPPM: 1_000_000, Now: now,
+	}); err != nil {
+		t.Fatalf("drain key budget to zero: %v", err)
+	}
+	if _, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+		AccountID: "acct-kb-once", RequestID: "req-kb-once-zero-rem", KeyID: "key_once",
+		Model: "openai/gpt-6.2-astra", NormalizedModel: "gpt-6.2-astra", Funding: RoutedFundingPrepaid,
+		MaxPromptTokens: 1, MaxOutputTokens: 0, ClampOutputTokens: true,
+		PromptRatePerMtok: 1_000_000, CompletionRateMtok: 20_000_000, GlobalMultiplierPPM: 1_000_000, Now: now,
+	}); !errors.Is(err, ErrKeyBudgetExceeded) {
+		t.Fatalf("clamped admit at keyRem==0 expected ErrKeyBudgetExceeded, got %v", err)
+	}
+	kbLowered := int64(1_000) // key spent is 2_000 -> keyRem = -1_000 < 0
+	if _, err := store.SetKeyBudget(ctx, "acct-kb-once", "key_once", &kbLowered, false, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+		AccountID: "acct-kb-once", RequestID: "req-kb-once-neg-rem", KeyID: "key_once",
+		Model: "openai/gpt-6.2-astra", NormalizedModel: "gpt-6.2-astra", Funding: RoutedFundingPrepaid,
+		MaxPromptTokens: 1, MaxOutputTokens: 0, ClampOutputTokens: true,
+		PromptRatePerMtok: 1_000_000, CompletionRateMtok: 20_000_000, GlobalMultiplierPPM: 1_000_000, Now: now,
+	}); !errors.Is(err, ErrKeyBudgetExceeded) {
+		t.Fatalf("clamped admit at keyRem<0 expected ErrKeyBudgetExceeded, got %v", err)
+	}
+	if n := countAlertsFor("acct-kb-once"); n != 1 {
+		t.Fatalf("100%% alert for acct-kb-once must remain deduplicated at 1 row, got %d", n)
+	}
+
+	// 7. Unlimited Plan admission with exhausted allowance and ClampOutputTokens=false
+	// still succeeds identically to main (routes to Prepaid with BoundCredits=0).
+	seedPrepaidAccount(t, store, "acct-unlim-exhausted-allow", 30_000_000)
+	if _, err := store.SubscribeUnlimited(ctx, "acct-unlim-exhausted-allow", "", now); err != nil {
+		t.Fatalf("SubscribeUnlimited: %v", err)
+	}
+	seedAllowanceGrant(t, store, "acct-unlim-exhausted-allow", day, 1_000)
+	if _, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+		AccountID: "acct-unlim-exhausted-allow", RequestID: "req-unlim-allow-drain",
+		Model: "openai/gpt-6.2-astra", NormalizedModel: "gpt-6.2-astra", Funding: RoutedFundingAllowance, Day: day,
+		MaxPromptTokens: 1_000, MaxOutputTokens: 0, ClampOutputTokens: false,
+		PromptRatePerMtok: 1_000_000, CompletionRateMtok: 10_000_000, GlobalMultiplierPPM: 1_000_000, Now: now,
+	}); err != nil {
+		t.Fatalf("drain allowance before unlimited admit: %v", err)
+	}
+	hUnlimAllow, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+		AccountID: "acct-unlim-exhausted-allow", RequestID: "req-unlim-allow-ok",
+		Model: "deepseek/deepseek-v4.1-flash", NormalizedModel: "deepseek/deepseek-v4.1-flash",
+		Funding: RoutedFundingAuto, Day: day,
+		MaxPromptTokens: 10_000, MaxOutputTokens: 65_536, ClampOutputTokens: false,
+		PromptRatePerMtok: 1_000_000, CompletionRateMtok: 10_000_000, GlobalMultiplierPPM: 1_000_000, Now: now,
+	})
+	if err != nil || !hUnlimAllow.UnlimitedApplied || hUnlimAllow.Funding != RoutedFundingPrepaid || hUnlimAllow.BoundCredits != 0 {
+		t.Fatalf("unlimited with exhausted allowance expected zero-bound prepaid admit, got %+v err=%v", hUnlimAllow, err)
 	}
 }

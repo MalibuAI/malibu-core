@@ -610,3 +610,71 @@ func mustCreditStripe(t *testing.T, store *billing.Store, acct, cus, tag string,
 		t.Fatalf("CreditStripeDeposit(%s): %v", tag, err)
 	}
 }
+
+func TestRoutedBillingServiceClampOutputTokens(t *testing.T) {
+	svc, store := newTestService(t, map[string]config.RateCardEntry{
+		"gpt-6.2-astra": {PromptCreditsPerMtok: 3_990_000, CompletionCreditsPerMtok: 19_990_000},
+	})
+	baseReq := admitRequest{
+		AccountID:            "acct-1",
+		RequestID:            "req-svc-clamp-off",
+		Model:                "openai/gpt-6.2-astra",
+		Funding:              "prepaid",
+		MaxPromptTokensBound: 10,
+		MaxOutputTokensBound: 1000,
+	}
+	if recFail := doReq(t, svc, "svc-token-test", "admit", baseReq); recFail.Code != http.StatusPaymentRequired {
+		t.Fatalf("unclamped admit expected 402, got %d body=%s", recFail.Code, recFail.Body.String())
+	}
+
+	smallReq := baseReq
+	smallReq.RequestID = "req-svc-fits"
+	smallReq.MaxOutputTokensBound = 20
+	recSmall := doReq(t, svc, "svc-token-test", "admit", smallReq)
+	if recSmall.Code != http.StatusOK {
+		t.Fatalf("small admit failed: %d body=%s", recSmall.Code, recSmall.Body.String())
+	}
+	var smallResp admitResponse
+	if err := json.Unmarshal(recSmall.Body.Bytes(), &smallResp); err != nil {
+		t.Fatal(err)
+	}
+	if smallResp.MaxOutputTokens != 20 {
+		t.Fatalf("small admit MaxOutputTokens=%d, want 20", smallResp.MaxOutputTokens)
+	}
+	if recClose := doReq(t, svc, "svc-token-test", "close", closeRequest{HoldID: smallResp.HoldID, SettleReason: "cancelled"}); recClose.Code != http.StatusOK {
+		t.Fatalf("close small hold failed: %d body=%s", recClose.Code, recClose.Body.String())
+	}
+
+	mustCreditCrypto(t, store, "acct-clamp", "0xpayerclamp", "clamp", 1_000_000, time.Date(2026, 12, 6, 15, 0, 0, 0, time.UTC))
+	customHoldID := "rh_0123456789abcdef0123456789abcdef"
+	clampReq := admitRequest{
+		HoldID:               customHoldID,
+		AccountID:            "acct-clamp",
+		RequestID:            "req-svc-clamp-on",
+		Model:                "openai/gpt-6.2-astra",
+		Funding:              "prepaid",
+		MaxPromptTokensBound: 10_000,
+		MaxOutputTokensBound: 128_000,
+		ClampOutputTokens:    true,
+	}
+	recClamp := doReq(t, svc, "svc-token-test", "admit", clampReq)
+	if recClamp.Code != http.StatusOK {
+		t.Fatalf("clamped admit expected 200, got %d body=%s", recClamp.Code, recClamp.Body.String())
+	}
+	var clampResp admitResponse
+	if err := json.Unmarshal(recClamp.Body.Bytes(), &clampResp); err != nil {
+		t.Fatal(err)
+	}
+	if clampResp.HoldID != customHoldID || clampResp.MaxOutputTokens != 48_029 || clampResp.BoundCredits > 1_000_000 || clampResp.BoundCredits <= 0 {
+		t.Fatalf("unexpected clamped admit response: %+v", clampResp)
+	}
+	if recEmpty := doReq(t, svc, "svc-token-test", "close", closeRequest{HoldID: "", SettleReason: "admit_retry_ambiguous"}); recEmpty.Code != http.StatusBadRequest {
+		t.Fatalf("close without hold_id expected 400, got %d body=%s", recEmpty.Code, recEmpty.Body.String())
+	}
+	recCancel := doReq(t, svc, "svc-token-test", "close", closeRequest{
+		HoldID: customHoldID, SettleReason: "admit_retry_ambiguous",
+	})
+	if recCancel.Code != http.StatusOK {
+		t.Fatalf("close by hold_id failed: %d body=%s", recCancel.Code, recCancel.Body.String())
+	}
+}

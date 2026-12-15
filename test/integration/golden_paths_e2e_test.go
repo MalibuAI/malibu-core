@@ -440,6 +440,47 @@ func TestGoldenPath_BillingSettlement_SeededDB(t *testing.T) {
 	if status != http.StatusServiceUnavailable || !strings.Contains(string(body), "deposits_closed") {
 		t.Fatalf("POST /v1/balance/deposit-intent status=%d body=%s, want 503 deposits_closed", status, string(body))
 	}
+
+	// Routed admit with clamp_output_tokens clamps an over-budget max_output_tokens_bound to available balance (#268).
+	_, _, clampAcctBody := s.jsonRequest(http.MethodPost, "/v1/balance/account", nil, "")
+	var clampAcct struct {
+		AccountID string `json:"account_id"`
+	}
+	if json.Unmarshal(clampAcctBody, &clampAcct) != nil || clampAcct.AccountID == "" {
+		t.Fatalf("create clamp account: %s", string(clampAcctBody))
+	}
+	if _, err := coord.Exec(`INSERT INTO prepaid_balances (account_id, paid_credits) VALUES (?, 100000)`, clampAcct.AccountID); err != nil {
+		t.Fatalf("seed clamp account: %v", err)
+	}
+	postRB := func(path, payload string, wantCode int) []byte {
+		req, _ := http.NewRequest(http.MethodPost, s.coordProvURL+path, strings.NewReader(payload))
+		req.Header.Set("Authorization", "Bearer "+s.serviceToken)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != wantCode {
+			t.Fatalf("%s status=%d want %d body=%s", path, resp.StatusCode, wantCode, raw)
+		}
+		return raw
+	}
+	// Refused unclamped admit rolls back without inserting a hold, leaving request_id free for clamped retry.
+	postRB("/internal/routed-billing/admit", fmt.Sprintf(`{"account_id":%q,"request_id":"00000000-0000-4000-8000-000000009098","model":%q,"funding":"prepaid","max_prompt_tokens_bound":100,"max_output_tokens_bound":8000000}`, clampAcct.AccountID, settlementFixtureModelID), http.StatusPaymentRequired)
+	var clampAdm struct {
+		HoldID          string `json:"hold_id"`
+		MaxOutputTokens int64  `json:"max_output_tokens"`
+		BoundCredits    int64  `json:"bound_credits"`
+	}
+	if err := json.Unmarshal(postRB("/internal/routed-billing/admit", fmt.Sprintf(`{"account_id":%q,"request_id":"00000000-0000-4000-8000-000000009098","model":%q,"funding":"prepaid","max_prompt_tokens_bound":100,"max_output_tokens_bound":8000000,"clamp_output_tokens":true}`, clampAcct.AccountID, settlementFixtureModelID), http.StatusOK), &clampAdm); err != nil {
+		t.Fatalf("unmarshal clamped E2E admit: %v", err)
+	}
+	if clampAdm.MaxOutputTokens < 64 || clampAdm.MaxOutputTokens >= 8_000_000 || clampAdm.BoundCredits <= 0 || clampAdm.BoundCredits > 100_000 {
+		t.Fatalf("unexpected clamped E2E admit: %+v", clampAdm)
+	}
+	postRB("/internal/routed-billing/close", fmt.Sprintf(`{"hold_id":%q,"settle_reason":"cancelled"}`, clampAdm.HoldID), http.StatusOK)
 }
 
 // TestGoldenPath_ProviderPayouts_SeededDB verifies the provider-payouts golden

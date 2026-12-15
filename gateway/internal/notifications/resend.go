@@ -40,6 +40,20 @@ type ResendClient struct {
 	Client  *http.Client
 }
 
+// ErrProviderStop marks a provider answer that will fail every remaining
+// send of the run: the API key is missing, invalid or revoked (401/403), or
+// the account's daily or monthly sending quota is used up. The scheduler
+// stops the day's run on it instead of trying each remaining account.
+var ErrProviderStop = errors.New("email provider refuses further sends")
+
+// resendQuotaErrorNames are the Resend error names for an exhausted sending
+// quota (https://resend.com/docs/api-reference/errors). They are not
+// retried: the quota resets at the next UTC day or month.
+var resendQuotaErrorNames = map[string]bool{
+	"daily_quota_exceeded":   true,
+	"monthly_quota_exceeded": true,
+}
+
 // DryRunMessageID is the provider id recorded for a dry-run send.
 const DryRunMessageID = "dry_run"
 
@@ -95,8 +109,10 @@ func (c ResendClient) BuildResendRequest(msg Message) ([]byte, http.Header, erro
 
 // Send posts msg to Resend. A 429 or 5xx answer is retried (at most
 // resendMaxAttempts in all, honoring a short Retry-After); the
-// Idempotency-Key makes a retry of an accepted send a no-op. Errors carry
-// only the HTTP status, never the response body or the recipient.
+// Idempotency-Key makes a retry of an accepted send a no-op. A 401, a 403 or
+// an exhausted-quota answer is not retried and wraps ErrProviderStop. Errors
+// carry only the HTTP status and, for a quota answer, the fixed Resend error
+// name; never the response body or the recipient.
 func (c ResendClient) Send(ctx context.Context, msg Message) (string, error) {
 	body, headers, err := c.BuildResendRequest(msg)
 	if err != nil {
@@ -146,6 +162,14 @@ func (c ResendClient) post(ctx context.Context, client *http.Client, body []byte
 	}
 	defer resp.Body.Close()
 	payload, _ := io.ReadAll(io.LimitReader(resp.Body, resendResponseLimit))
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return "", -1, fmt.Errorf("resend status %d: %w", resp.StatusCode, ErrProviderStop)
+	}
+	if resp.StatusCode >= 400 && resp.StatusCode <= 499 {
+		if name := resendErrorName(payload); resendQuotaErrorNames[name] {
+			return "", -1, fmt.Errorf("resend status %d %s: %w", resp.StatusCode, name, ErrProviderStop)
+		}
+	}
 	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
 		return "", retryAfterDelay(resp.Header.Get("Retry-After")), fmt.Errorf("resend status %d", resp.StatusCode)
 	}
@@ -162,6 +186,17 @@ func (c ResendClient) post(ctx context.Context, client *http.Client, body []byte
 		out.ID = out.ID[:128]
 	}
 	return out.ID, 0, nil
+}
+
+// resendErrorName returns the "name" field of a Resend error body, or "".
+func resendErrorName(payload []byte) string {
+	var body struct {
+		Name string `json:"name"`
+	}
+	if json.Unmarshal(payload, &body) != nil {
+		return ""
+	}
+	return body.Name
 }
 
 const (

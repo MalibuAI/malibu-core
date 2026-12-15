@@ -159,14 +159,20 @@ func TestResendClientErrorsAndDryRun(t *testing.T) {
 }
 
 type recordingSender struct {
-	mu   sync.Mutex
-	msgs []Message
-	fail map[string]bool
+	mu    sync.Mutex
+	msgs  []Message
+	fail  map[string]bool
+	stop  map[string]bool
+	calls int
 }
 
 func (r *recordingSender) Send(_ context.Context, m Message) (string, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.calls++
+	if r.stop[m.To] {
+		return "", fmt.Errorf("resend status 403: %w", ErrProviderStop)
+	}
 	if r.fail[m.To] {
 		return "", errors.New("boom")
 	}
@@ -443,5 +449,152 @@ func TestSchedulerTickWindowAndPause(t *testing.T) {
 	late.tick(context.Background())
 	if len(sender2.msgs) != 0 || late.lastRunDay != "2026-12-14" {
 		t.Fatalf("late run msgs=%d lastRunDay=%q", len(sender2.msgs), late.lastRunDay)
+	}
+}
+
+func countAttempts(t *testing.T, store *sqlite.Store, day string) int {
+	t.Helper()
+	n, err := store.CountEmailNotificationAttempts(context.Background(), storage.EmailTemplateQuotaRefill, day)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+func TestSchedulerStopsAtMaxSendsPerRun(t *testing.T) {
+	checks := 0
+	paid := func(context.Context, string) (bool, error) { checks++; return false, nil }
+	sched, store, sender := newSchedulerHarness(t, paid)
+	sched.cfg.MaxSendsPerRun = 2
+	for _, id := range []string{"acct_a", "acct_b", "acct_c", "acct_d"} {
+		seedEligible(t, store, id, id+"@example.com", 600_000)
+	}
+	// A failed send counts as an attempt.
+	sender.fail["acct_a@example.com"] = true
+	now := time.Date(2026, 12, 14, 0, 5, 0, 0, time.UTC)
+	res, err := sched.RunDay(context.Background(), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.CapReached || res.Sent != 1 || res.Failed != 1 || sender.calls != 2 || checks != 2 {
+		t.Fatalf("result = %+v calls=%d funding checks=%d", res, sender.calls, checks)
+	}
+	if n := countAttempts(t, store, "2026-12-14"); n != 2 {
+		t.Fatalf("attempts = %d", n)
+	}
+	// A retry run the same day (or a second gateway color) shares the cap
+	// and makes no coordinator or provider calls.
+	res, err = sched.RunDay(context.Background(), now.Add(10*time.Minute))
+	if err != nil || !res.CapReached || res.Sent != 0 || sender.calls != 2 || checks != 2 {
+		t.Fatalf("retry result = %+v err=%v calls=%d checks=%d", res, err, sender.calls, checks)
+	}
+	// The remaining candidates stay unclaimed.
+	if n := countAttempts(t, store, "2026-12-14"); n != 2 {
+		t.Fatalf("attempts after retry = %d", n)
+	}
+
+	// The tick ends the day instead of scheduling a retry.
+	tickSched, store2, sender2 := newSchedulerHarness(t, nil)
+	tickSched.cfg.MaxSendsPerRun = 1
+	seedEligible(t, store2, "acct_a", "a@example.com", 600_000)
+	seedEligible(t, store2, "acct_b", "b@example.com", 600_000)
+	tickSched.now = func() time.Time { return time.Date(2026, 12, 14, 0, 6, 0, 0, time.UTC) }
+	tickSched.tick(context.Background())
+	if len(sender2.msgs) != 1 || tickSched.lastRunDay != "2026-12-14" {
+		t.Fatalf("msgs=%d lastRunDay=%q", len(sender2.msgs), tickSched.lastRunDay)
+	}
+}
+
+func TestSchedulerZeroCapIsUnlimited(t *testing.T) {
+	sched, store, sender := newSchedulerHarness(t, nil)
+	for _, id := range []string{"acct_a", "acct_b", "acct_c"} {
+		seedEligible(t, store, id, id+"@example.com", 600_000)
+	}
+	res, err := sched.RunDay(context.Background(), time.Date(2026, 12, 14, 0, 5, 0, 0, time.UTC))
+	if err != nil || res.CapReached || res.Sent != 3 || len(sender.msgs) != 3 {
+		t.Fatalf("result = %+v err=%v", res, err)
+	}
+}
+
+func TestSchedulerDryRunHonorsCap(t *testing.T) {
+	sched, store, sender := newSchedulerHarness(t, nil)
+	sched.cfg.DryRun = true
+	sched.cfg.MaxSendsPerRun = 2
+	for _, id := range []string{"acct_a", "acct_b", "acct_c"} {
+		seedEligible(t, store, id, id+"@example.com", 600_000)
+	}
+	res, err := sched.RunDay(context.Background(), time.Date(2026, 12, 14, 0, 5, 0, 0, time.UTC))
+	if err != nil || !res.CapReached || res.DryRun != 2 || len(sender.msgs) != 0 {
+		t.Fatalf("result = %+v err=%v msgs=%d", res, err, len(sender.msgs))
+	}
+	if n := countAttempts(t, store, "2026-12-14"); n != 0 {
+		t.Fatalf("dry run wrote %d log rows", n)
+	}
+}
+
+func TestSchedulerProviderStopEndsDay(t *testing.T) {
+	sched, store, sender := newSchedulerHarness(t, nil)
+	for _, id := range []string{"acct_a", "acct_b", "acct_c"} {
+		seedEligible(t, store, id, id+"@example.com", 600_000)
+	}
+	// The key is revoked: every send would be refused.
+	sender.stop = map[string]bool{"acct_a@example.com": true, "acct_b@example.com": true, "acct_c@example.com": true}
+	sched.now = func() time.Time { return time.Date(2026, 12, 14, 0, 6, 0, 0, time.UTC) }
+	res, err := sched.RunDay(context.Background(), sched.now())
+	if !errors.Is(err, ErrProviderStop) || res.Failed != 1 || res.Sent != 0 || sender.calls != 1 {
+		t.Fatalf("result = %+v err=%v calls=%d", res, err, sender.calls)
+	}
+	// Only the account that hit the error was claimed.
+	if n := countAttempts(t, store, "2026-12-14"); n != 1 {
+		t.Fatalf("attempts = %d", n)
+	}
+	// The tick marks the day done: no retry run hammers the provider.
+	sched.tick(context.Background())
+	if sched.lastRunDay != "2026-12-14" || sender.calls != 2 {
+		t.Fatalf("lastRunDay=%q calls=%d", sched.lastRunDay, sender.calls)
+	}
+	sched.now = func() time.Time { return time.Date(2026, 12, 14, 0, 30, 0, 0, time.UTC) }
+	sched.tick(context.Background())
+	if sender.calls != 2 {
+		t.Fatalf("ran again after provider stop: calls=%d", sender.calls)
+	}
+}
+
+func TestResendClientProviderStop(t *testing.T) {
+	cases := []struct {
+		name   string
+		status int
+		body   string
+		stop   bool
+		calls  int
+	}{
+		{"unauthorized", http.StatusUnauthorized, `{"name":"missing_api_key","message":"user@example.com"}`, true, 1},
+		{"forbidden", http.StatusForbidden, `{"name":"invalid_api_key"}`, true, 1},
+		{"daily quota", http.StatusTooManyRequests, `{"statusCode":429,"name":"daily_quota_exceeded","message":"user@example.com"}`, true, 1},
+		{"monthly quota", http.StatusTooManyRequests, `{"name":"monthly_quota_exceeded"}`, true, 1},
+		{"quota as 400", http.StatusBadRequest, `{"name":"daily_quota_exceeded"}`, true, 1},
+		{"rate limit retried", http.StatusTooManyRequests, `{"name":"rate_limit_exceeded"}`, false, resendMaxAttempts},
+		{"validation", http.StatusUnprocessableEntity, `{"name":"validation_error"}`, false, 1},
+		{"server error", http.StatusInternalServerError, `not json`, false, resendMaxAttempts},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls++
+				w.Header().Set("Retry-After", "0")
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+			c := ResendClient{APIURL: srv.URL, APIKey: "k", From: "a@example.com", Client: srv.Client()}
+			_, err := c.Send(context.Background(), testMessage())
+			if err == nil || errors.Is(err, ErrProviderStop) != tc.stop || calls != tc.calls {
+				t.Fatalf("err=%v calls=%d", err, calls)
+			}
+			if strings.Contains(err.Error(), "user@example.com") {
+				t.Fatalf("error leaks body: %v", err)
+			}
+		})
 	}
 }

@@ -192,7 +192,9 @@ x-malibu-templates:
     # unsubscribe HMAC secret come from the encrypted env (required on the
     # gateway service below; the gateway refuses to start without them).
     # Rotating the HMAC secret breaks unsubscribe links in mail already sent.
-    # First run: 05:00 UTC so it lands the day it ships; move to 00:05 later.
+    # Sends at 00:05 UTC, right after the midnight quota reset.
+    # max_sends_per_run 0 = no daily cap; read the day's counts at
+    # GET /admin/notifications/stats.
     notifications:
       enabled: true
       provider: resend
@@ -202,11 +204,12 @@ x-malibu-templates:
       from: "Malibu <hello@mail.malibu.tech>"
       reply_to: hello@malibu.tech
       public_api_base_url: https://api.malibu.tech
-      send_hour_utc: 5
-      send_minute_utc: 0
+      send_hour_utc: 0
+      send_minute_utc: 5
       min_tokens_used_yesterday: 500000
       max_consecutive_unengaged: 3
       rate_limit_per_sec: 2
+      max_sends_per_run: 0
       dry_run: false
 
     retry_503:

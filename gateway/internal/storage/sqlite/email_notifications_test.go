@@ -353,3 +353,45 @@ func TestQuotaRefillStillEligible(t *testing.T) {
 		}
 	}
 }
+
+func TestEmailNotificationCountsAndAttempts(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	claim := func(id, day, status string) {
+		t.Helper()
+		if ok, err := s.ClaimEmailNotification(ctx, id, storage.EmailTemplateQuotaRefill, day, refillNow); err != nil || !ok {
+			t.Fatalf("claim %s %s: ok=%v err=%v", id, day, ok, err)
+		}
+		if status != "" {
+			if err := s.FinishEmailNotification(ctx, id, storage.EmailTemplateQuotaRefill, day, status, "", refillNow); err != nil {
+				t.Fatalf("finish %s: %v", id, err)
+			}
+		}
+	}
+	claim("acct_a", "2026-12-14", storage.EmailStatusSent)
+	claim("acct_b", "2026-12-14", storage.EmailStatusFailed)
+	claim("acct_c", "2026-12-14", storage.EmailStatusSkipped)
+	claim("acct_d", "2026-12-14", "") // in flight: reads as failed
+	claim("acct_a", "2026-12-10", storage.EmailStatusSent)
+	claim("acct_a", "2026-12-01", storage.EmailStatusSent) // before the window
+
+	if n, err := s.CountEmailNotificationAttempts(ctx, storage.EmailTemplateQuotaRefill, "2026-12-14"); err != nil || n != 3 {
+		t.Fatalf("attempts=%d err=%v", n, err)
+	}
+	if n, err := s.CountEmailNotificationAttempts(ctx, "other", "2026-12-14"); err != nil || n != 0 {
+		t.Fatalf("other template attempts=%d err=%v", n, err)
+	}
+	got, err := s.EmailNotificationCounts(ctx, "2026-12-07")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []storage.EmailNotificationCount{
+		{DayUTC: "2026-12-14", Template: storage.EmailTemplateQuotaRefill, Status: "failed", Count: 2},
+		{DayUTC: "2026-12-14", Template: storage.EmailTemplateQuotaRefill, Status: "sent", Count: 1},
+		{DayUTC: "2026-12-14", Template: storage.EmailTemplateQuotaRefill, Status: "skipped", Count: 1},
+		{DayUTC: "2026-12-10", Template: storage.EmailTemplateQuotaRefill, Status: "sent", Count: 1},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("counts = %+v", got)
+	}
+}

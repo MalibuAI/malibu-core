@@ -522,6 +522,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/admin/buyer-hold", s.handleBuyerHold)
 	mux.HandleFunc("/admin/capacity-signal", s.handleCapacitySignal)
 	mux.HandleFunc("/admin/signup-metrics", s.handleSignupMetrics)
+	mux.HandleFunc("/admin/notifications/stats", s.handleNotificationStats)
 	mux.HandleFunc("/admin/capacity-tier/evaluate", s.handleCapacityEvaluate)
 	mux.HandleFunc("/admin/settlement/reconcile", s.handleSettlementReconcile)
 	mux.HandleFunc("/admin/settlement/release-holds", s.handleSettlementReleaseHolds)
@@ -2946,6 +2947,9 @@ var gatewayPermanentCodes = map[string]bool{
 	// GET /admin/signup-metrics: operator read, nothing to auto-retry.
 	"signup_metrics_failed":      true,
 	"signup_metrics_unavailable": true,
+	// GET /admin/notifications/stats: operator read, nothing to auto-retry.
+	"notification_stats_failed":      true,
+	"notification_stats_unavailable": true,
 	// Internal-fault codes: absent Retry-After/reset header and no
 	// "retry later" wording, so the sweep's rule doesn't require true —
 	// these are ambiguous store/settlement faults, not availability

@@ -1,13 +1,12 @@
 {
   "_schema_version": "v0.1",
-  "_status": "MIRRORS PRODUCTION — derived from coord defaults",
+  "_status": "HISTORICAL TEST FIXTURE ONLY — NOT LIVE PRICING (see catalog/static/rate-card.json or GET https://api.malibu.tech/v1/rate-card)",
   "_purpose": [
-    "Per-model provider-net USD/1k token rates used by the B6 (earnings/hr)",
-    "benchmark verdict. Values mirror Pearl coordinator config defaults; this",
-    "file is NOT a source of truth — it is a snapshot for offline reproducibility.",
-    "When operators tune coordinator config (global_multiplier, usd_per_million_credits,",
-    "rate_card), this file MUST be re-derived. Issue #223 tracks the path to sourcing",
-    "B6 pricing directly from coord config so this file becomes unnecessary."
+    "Frozen June 2026 offline test fixture for",
+    "test/network-harness/internal/benchmark/pricing_manifest_smoke_test.go",
+    "(TestSmokeBenchmarkPricingV01). NOT live Malibu pricing. For live PAYG rates,",
+    "use catalog/static/rate-card.json or GET https://api.malibu.tech/v1/rate-card;",
+    "for Malibu Plans member rates, use GET https://api.malibu.tech/v1/plans."
   ],
   "_derivation": [
     "Source values (coordinator/internal/config/config.go:528-537 + stats/rollup):",

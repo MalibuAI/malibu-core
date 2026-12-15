@@ -1,0 +1,21 @@
+id = "xiaomi/mimo-v2.6-pro"
+public_id = "mimo-v2.6-pro"
+display_name = "MiMo V2.6 Pro"
+owned_by = "xiaomi"
+created = 1797342635
+aliases = []
+context_window = 1048576
+max_output_tokens = 131072
+trust_tier = "routed"
+uncensored = false
+status = "active"
+
+[capabilities]
+vision = true
+tools = true
+custom_tools = false
+reasoning = true
+supported_reasoning_efforts = ["low", "medium", "high"]
+reasoning_effort_map = {}
+reasoning_field = "reasoning_content"
+response_format = true

@@ -6,11 +6,14 @@ package billing
 // already normalize to its catalog key onto that key. Keys are matched
 // exactly (lowercased, trimmed, optional leading malibu/).
 var publicModelIDs = map[string]string{
+	"claude-fable-5.1":                    "anthropic/claude-fable-5.1",
 	"claude-fable-5.2":                    "anthropic/claude-fable-5.2",
 	"claude-opus-5.5":                     "anthropic/claude-opus-5.5",
+	"claude-sonnet-5":                     "anthropic/claude-sonnet-5",
 	"claude-sonnet-5.5":                   "anthropic/claude-sonnet-5.5",
 	"deepseek-v4-flash":                   "deepseek/deepseek-v4-flash",
 	"deepseek-v4-flash-abliterated":       "deepseek/deepseek-v4-flash-abliterated",
+	"deepseek-v4-pro":                     "deepseek/deepseek-v4-pro",
 	"deepseek-v4-pro-0813":                "deepseek/deepseek-v4-pro-0813",
 	"deepseek-v4.1-flash":                 "deepseek/deepseek-v4.1-flash",
 	"deepseek-v4.1-flash-1214":            "deepseek/deepseek-v4.1-flash-1214",
@@ -20,10 +23,13 @@ var publicModelIDs = map[string]string{
 	"dolphin-mistral-24b-venice":          "cognitivecomputations/dolphin-mistral-24b-venice-edition",
 	"gemma-4-26b":                         "google-gemma-4-26b-a4b-it",
 	"glm-5.3-uncensored":                  "zai-org/glm-5.3-uncensored",
+	"grok-4.7":                            "x-ai/grok-4.7",
 	"kimi-k3":                             "moonshotai/kimi-k3",
 	"kimi-k3.1-pro":                       "moonshotai/kimi-k3.1-pro",
+	"kimi-k3.1-pro-highspeed":             "moonshotai/kimi-k3.1-pro-highspeed",
 	"kimi-k3.1-pro-uncensored":            "moonshotai/kimi-k3.1-pro-uncensored",
 	"lfm3-1.7b":                           "liquidai/lfm3-1.7b",
+	"mimo-v2.6-pro":                       "xiaomi/mimo-v2.6-pro",
 	"minimax-m3.1-flash":                  "minimaxai/minimax-m3.1-flash",
 	"minimax-m3.1-flash-abliterated":      "minimaxai/minimax-m3.1-flash-abliterated",
 	"nemotron-3-nano-30b":                 "nemotron-3-nano-30b-a3b",

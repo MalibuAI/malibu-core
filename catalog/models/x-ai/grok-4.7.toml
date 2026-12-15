@@ -1,0 +1,21 @@
+id = "x-ai/grok-4.7"
+public_id = "grok-4.7"
+display_name = "Grok 4.7"
+owned_by = "x-ai"
+created = 1797342634
+aliases = []
+context_window = 500000
+max_output_tokens = 131072
+trust_tier = "routed"
+uncensored = false
+status = "active"
+
+[capabilities]
+vision = true
+tools = true
+custom_tools = false
+reasoning = true
+supported_reasoning_efforts = ["low", "medium", "high"]
+reasoning_effort_map = {}
+reasoning_field = "reasoning_content"
+response_format = true

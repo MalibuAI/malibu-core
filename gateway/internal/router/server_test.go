@@ -7870,7 +7870,7 @@ func TestBYOMNonSettlementUnavailableIsPermanent(t *testing.T) {
 var gatewayEmittedErrorCodes = []string{
 	// SPEC-056 seller marketplace API.
 	"seller_marketplace_unavailable", "invalid_seller_key", "seller_auth_failed", "seller_auth_unavailable",
-	"seller_console_auth_required", "seller_management_key_forbidden", "siwe_verification_failed", "too_many_seller_keys",
+	"seller_console_auth_required", "seller_self_serve_closed", "seller_management_key_forbidden", "siwe_verification_failed", "too_many_seller_keys",
 	"seller_challenge_rate_limited", "seller_probe_rate_limited", "invalid_key", "vendor_not_supported",
 	"no_servable_models", "too_many_models", "invalid_offer", "offer_not_found", "invalid_payout_address",
 	"seller_ledger_invalid", "offers_list_failed", "offer_delete_failed", "offer_restore_failed", "health_log_failed", "vault_error",

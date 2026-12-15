@@ -87,6 +87,9 @@ type OrderBook struct {
 	reloadInterval time.Duration
 	reloadMu       sync.Mutex
 	afterRead      func() // test seam: runs after Reload's store read
+	// sellerAllowed, when set, limits routing to the sellers it accepts
+	// (SPEC-056-R006 self-serve switch). Set once before Start.
+	sellerAllowed func(sellerAccountID string) bool
 
 	mu       sync.RWMutex
 	now      func() time.Time
@@ -128,6 +131,14 @@ func NewOrderBook(store *Store, vault *Vault, wallets WalletSource, reloadInterv
 		touched:        map[string]uint64{},
 		stopCh:         make(chan struct{}),
 	}
+}
+
+// SetSellerFilter limits routing to offers whose seller allowed accepts; nil
+// routes every seller. Call before Start.
+func (b *OrderBook) SetSellerFilter(allowed func(sellerAccountID string) bool) {
+	b.mu.Lock()
+	b.sellerAllowed = allowed
+	b.mu.Unlock()
 }
 
 // ReloadInterval reports the effective reload interval.
@@ -410,6 +421,9 @@ func effectiveConcurrencyCap(o Offer, now time.Time) int {
 // eligibleLocked reports whether o may take a request at now. b.mu must be held.
 func (b *OrderBook) eligibleLocked(o Offer, now time.Time) bool {
 	if o.Status != OfferStatusActive || o.RouteKind != RouteKindOpenAI {
+		return false
+	}
+	if b.sellerAllowed != nil && !b.sellerAllowed(o.SellerAccountID) {
 		return false
 	}
 	if b.wallet[o.SellerAccountID].address == "" {

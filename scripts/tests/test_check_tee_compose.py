@@ -733,6 +733,30 @@ class ProdComposeTest(unittest.TestCase):
                 errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
                 self.assertTrue(any("allow_shared_egress" in e for e in errs), errs)
 
+    def test_prod_requires_self_serve_off_and_partner_env(self) -> None:
+        target = "  self_serve: false\n"
+        for variant, want in (
+            ("  self_serve: true\n", "self_serve: false"),
+            ("", "self_serve: false"),
+        ):
+            with self.subTest(variant=variant.strip() or "missing"):
+                prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()
+                self.assertIn(target, prod_doc["x-malibu-templates"]["gateway_yaml"])
+                prod_doc["x-malibu-templates"]["gateway_yaml"] = prod_doc["x-malibu-templates"]["gateway_yaml"].replace(target, variant)
+                prod_doc["services"]["config-init"]["environment"]["GATEWAY_YAML_TEMPLATE"] = prod_doc["x-malibu-templates"]["gateway_yaml"]
+                errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
+                self.assertTrue(any(want in e for e in errs), errs)
+
+        prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()
+        del prod_doc["services"]["gateway"]["environment"]["MALIBU_SELLER_PARTNER_ACCOUNTS"]
+        errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
+        self.assertTrue(any("MALIBU_SELLER_PARTNER_ACCOUNTS must be" in e for e in errs), errs)
+
+        prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()
+        prod_doc["services"]["db-import"]["environment"]["MALIBU_SELLER_PARTNER_ACCOUNTS"] = "${MALIBU_SELLER_PARTNER_ACCOUNTS:?required}"
+        errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
+        self.assertTrue(any("db-import: must not receive MALIBU_SELLER_PARTNER_ACCOUNTS" in e for e in errs), errs)
+
     def test_prod_rejects_nested_or_duplicate_seller_marketplace(self) -> None:
         prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()
         prod_doc["x-malibu-templates"]["gateway_yaml"] = prod_doc["x-malibu-templates"]["gateway_yaml"].replace(

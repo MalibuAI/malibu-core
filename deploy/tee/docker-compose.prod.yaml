@@ -186,10 +186,17 @@ x-malibu-templates:
     # startup, while malformed vault KEKs leave the seller marketplace
     # off). Never rotate MALIBU_SELLER_VAULT_FINGERPRINT_KEK after first
     # boot. The seller DB sits next to gateway.db on gateway-data.
+    # self_serve stays off (SPEC-056-R006 item 7): only the partner seller
+    # accounts in MALIBU_SELLER_PARTNER_ACCOUNTS (encrypted env, comma-
+    # separated seller account IDs) may list offers or be routed. Compose
+    # refuses to start without it, so a deploy cannot cut partners off by
+    # accident; with no partners, set it to `none`.
     seller_marketplace:
       enabled: true
       db_path: /var/lib/malibu-gateway/seller-market.db
       proxy_url: env:MALIBU_SELLER_EGRESS_PROXY_URL
+      self_serve: false
+      partner_accounts: env:MALIBU_SELLER_PARTNER_ACCOUNTS
 
     # Daily quota-refill email (malibu-core#208). The Resend key and the
     # unsubscribe HMAC secret come from the encrypted env (required on the
@@ -588,6 +595,7 @@ services:
       MALIBU_SELLER_VAULT_KEK: ${MALIBU_SELLER_VAULT_KEK:?required}
       MALIBU_SELLER_VAULT_FINGERPRINT_KEK: ${MALIBU_SELLER_VAULT_FINGERPRINT_KEK:?required}
       MALIBU_SELLER_EGRESS_PROXY_URL: ${MALIBU_SELLER_EGRESS_PROXY_URL:?required}
+      MALIBU_SELLER_PARTNER_ACCOUNTS: ${MALIBU_SELLER_PARTNER_ACCOUNTS:?required}
       TEE_ROUTER_INBOUND_TOKEN: ${TEE_ROUTER_INBOUND_TOKEN:?required}
     volumes:
       - prod-config:/etc/malibu:ro

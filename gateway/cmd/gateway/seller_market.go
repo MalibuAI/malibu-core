@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"time"
 
@@ -71,11 +72,16 @@ func openSellerMarket(ctx context.Context, cfg config.Config, coordinatorClient 
 		return nil, nil, fmt.Errorf("coordinator seller ledger check: %w", err)
 	}
 	book := sellermarket.NewOrderBook(store, vault, ledger, time.Duration(mc.ReloadIntervalSeconds)*time.Second)
+	sm = &router.SellerMarket{Store: store, Vault: vault, Book: book, Prober: prober, Ledger: ledger, Client: routingClient,
+		PartnersOnly: !mc.SelfServe, Partners: mc.PartnerAccountSet()}
+	book.SetSellerFilter(sm.MayList)
 	if err = book.Start(ctx); err != nil {
 		book.Stop()
 		return nil, nil, fmt.Errorf("seller order book: %w", err)
 	}
-	sm = &router.SellerMarket{Store: store, Vault: vault, Book: book, Prober: prober, Ledger: ledger, Client: routingClient}
+	if sm.PartnersOnly {
+		slog.Info("seller marketplace self-serve closed; listing limited to partner accounts", "partners", len(sm.Partners))
+	}
 	stop = func() {
 		book.Stop()
 		_ = store.Close()

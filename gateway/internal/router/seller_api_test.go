@@ -688,3 +688,87 @@ func TestOAuthReturnTargetFragments(t *testing.T) {
 		}
 	}
 }
+
+// SPEC-056-R006 self-serve switch: while closed, a non-partner may read and
+// pause but not discover, list, re-check or resume (including whitespace-padded
+// status values); a partner may.
+func TestSellerAPISelfServeClosedLimitsListingToPartners(t *testing.T) {
+	e := newSellerAPIEnv(t, true)
+	e.sm.PartnersOnly = true
+	e.pickProvider(t)
+	if _, out := e.do(t, http.MethodGet, "/v1/seller/providers", "", nil); out["self_serve"] != false {
+		t.Fatalf("providers must report self_serve=false: %v", out)
+	}
+	discover := map[string]any{"provider_id": e.provider, "api_key": sellerAPIKey, "models": []string{e.model}}
+	bulk := map[string]any{"provider_id": e.provider, "api_key": sellerAPIKey, "models": []string{e.model}, "pricing_mode": "cost_multiplier", "cost_multiplier": 0.9}
+	closed := func(method, path string, body any) {
+		t.Helper()
+		if status, out := e.do(t, method, path, e.console, body); status != http.StatusForbidden || errCode(out) != "seller_self_serve_closed" {
+			t.Fatalf("%s %s while self-serve is closed: %d %v", method, path, status, out)
+		}
+	}
+	probes := e.probes.Load()
+	closed(http.MethodPost, "/v1/seller/discover", discover)
+	closed(http.MethodPost, "/v1/seller/offers/bulk", bulk)
+	closed(http.MethodPost, "/v1/seller/offers", bulk)
+	closed(http.MethodPost, "/v1/seller/offers/off_x/check-again", nil)
+	if status, out := e.do(t, http.MethodPost, "/v1/seller/offers/off_x/restore", e.console, nil); status != http.StatusNotFound || errCode(out) != "offer_not_found" {
+		t.Fatalf("unexpected /restore action response: %d %v", status, out)
+	}
+	closed(http.MethodPatch, "/v1/seller/offers/off_x", map[string]any{"status": "active"})
+	closed(http.MethodPatch, "/v1/seller/offers/off_x", map[string]any{"status": " active "})
+	closed(http.MethodPatch, "/v1/seller/offers/off_x", map[string]any{"status": "\tactive\n"})
+	if e.probes.Load() != probes {
+		t.Fatal("a refused request spent a provider probe")
+	}
+	if status, out := e.do(t, http.MethodGet, "/v1/seller/offers", e.console, nil); status != http.StatusOK {
+		t.Fatalf("list stays open: %d %v", status, out)
+	}
+	if status, out := e.do(t, http.MethodPatch, "/v1/seller/offers/off_x", e.console, map[string]any{"status": "inactive"}); errCode(out) == "seller_self_serve_closed" {
+		t.Fatalf("pause must not be refused by the switch: %d %v", status, out)
+	}
+	if status, out := e.do(t, http.MethodGet, "/v1/seller/earnings", e.console, nil); status != http.StatusOK {
+		t.Fatalf("earnings stay open: %d %v", status, out)
+	}
+
+	e.sm.Partners = map[string]struct{}{"acct_seller_console": {}}
+	if status, out := e.do(t, http.MethodPost, "/v1/seller/discover", e.console, discover); status != http.StatusOK {
+		t.Fatalf("partner discover: %d %v", status, out)
+	}
+	e.bindConsoleWallet(t)
+	status, created := e.do(t, http.MethodPost, "/v1/seller/offers/bulk", e.console, bulk)
+	if status != http.StatusCreated {
+		t.Fatalf("partner create: %d %v", status, created)
+	}
+	offers, _ := created["offers"].([]any)
+	offerID, _ := offers[0].(map[string]any)["id"].(string)
+	if status, out := e.do(t, http.MethodPatch, "/v1/seller/offers/"+offerID, e.console, map[string]any{"status": "inactive"}); status != http.StatusOK {
+		t.Fatalf("partner pause: %d %v", status, out)
+	}
+
+	// Removing partner access blocks resuming (including whitespace-padded
+	// " active "), while pausing and non-status edits stay open.
+	e.sm.Partners = nil
+	closed(http.MethodPatch, "/v1/seller/offers/"+offerID, map[string]any{"status": " active "})
+	closed(http.MethodPatch, "/v1/seller/offers/"+offerID, map[string]any{"status": "\tactive\n"})
+	if stored, err := e.sm.Store.GetOffer(context.Background(), offerID); err != nil || stored.Status != sellermarket.OfferStatusInactive {
+		t.Fatalf("offer must stay inactive after refused resume: %+v err=%v", stored, err)
+	}
+	if status, out := e.do(t, http.MethodPatch, "/v1/seller/offers/"+offerID, e.console, map[string]any{"status": " inactive "}); status != http.StatusOK {
+		t.Fatalf("non-partner pause with whitespace: %d %v", status, out)
+	}
+	if status, out := e.do(t, http.MethodPatch, "/v1/seller/offers/"+offerID, e.console, map[string]any{"cap_daily_usd": 5.0}); status != http.StatusOK {
+		t.Fatalf("non-partner cap edit: %d %v", status, out)
+	}
+	e.sm.Partners = map[string]struct{}{"acct_seller_console": {}}
+	if status, out := e.do(t, http.MethodPatch, "/v1/seller/offers/"+offerID, e.console, map[string]any{"status": " active "}); status != http.StatusOK || out["status"] != sellermarket.OfferStatusActive {
+		t.Fatalf("partner resume with whitespace: %d %v", status, out)
+	}
+}
+
+func TestSellerAPIProvidersReportsSelfServeOpen(t *testing.T) {
+	e := newSellerAPIEnv(t, true)
+	if _, out := e.do(t, http.MethodGet, "/v1/seller/providers", "", nil); out["self_serve"] != true {
+		t.Fatalf("providers must report self_serve=true: %v", out)
+	}
+}

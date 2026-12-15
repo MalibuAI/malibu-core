@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"os"
 	"strings"
 )
 
@@ -26,6 +27,30 @@ type SellerMarketplaceConfig struct {
 	// AllowSharedEgress lets seller traffic use the host's own egress when
 	// neither proxy_url nor local_egress_ip is set (dev and staging only).
 	AllowSharedEgress bool `yaml:"allow_shared_egress"`
+	// SelfServe opens listing to every seller (SPEC-056-R006 item 7). It
+	// intentionally defaults to false (fail-closed until explicitly enabled);
+	// no committed non-prod config enables seller_marketplace, prod compose pins
+	// self_serve: false, and openSellerMarket logs the partner-only mode and
+	// partner count at startup. While false, only accounts in PartnerAccounts
+	// may discover, list, re-check or resume offers, and routing skips every
+	// other seller's offers.
+	SelfServe bool `yaml:"self_serve"`
+	// PartnerAccounts is a comma-separated list of partner seller account IDs
+	// (operator-set; may be env:NAME, so IDs stay out of committed config;
+	// case-insensitive "none" is treated as empty).
+	PartnerAccounts string `yaml:"partner_accounts"`
+}
+
+// PartnerAccountSet parses PartnerAccounts (after env resolution) into a set.
+// Blank entries and the case-insensitive sentinel "none" are ignored.
+func (c SellerMarketplaceConfig) PartnerAccountSet() map[string]struct{} {
+	out := map[string]struct{}{}
+	for _, id := range strings.Split(c.PartnerAccounts, ",") {
+		if id = strings.TrimSpace(id); id != "" && !strings.EqualFold(id, "none") {
+			out[id] = struct{}{}
+		}
+	}
+	return out
 }
 
 func (c *SellerMarketplaceConfig) resolveEnv() error {
@@ -37,6 +62,11 @@ func (c *SellerMarketplaceConfig) resolveEnv() error {
 		return err
 	}
 	c.ProxyURL = v
+	// An unset partner list variable means no partners (fail closed), not a
+	// failed start: the Gateway logs the partner count at startup.
+	if name, ok := strings.CutPrefix(c.PartnerAccounts, "env:"); ok {
+		c.PartnerAccounts = os.Getenv(name)
+	}
 	return nil
 }
 
@@ -61,6 +91,11 @@ func (c SellerMarketplaceConfig) validate() error {
 	}
 	if strings.TrimSpace(c.ProxyURL) == "" && strings.TrimSpace(c.LocalEgressIP) == "" && !c.AllowSharedEgress {
 		return fmt.Errorf("seller_marketplace needs proxy_url or local_egress_ip (isolated seller egress), or allow_shared_egress: true")
+	}
+	for _, id := range strings.Split(c.PartnerAccounts, ",") {
+		if id = strings.TrimSpace(id); strings.ContainsAny(id, " \t\r\n") {
+			return fmt.Errorf("seller_marketplace.partner_accounts must be comma-separated account IDs")
+		}
 	}
 	if c.ReloadIntervalSeconds < 0 {
 		return fmt.Errorf("seller_marketplace.reload_interval_seconds must be >= 0")

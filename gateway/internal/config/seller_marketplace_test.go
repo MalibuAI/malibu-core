@@ -37,3 +37,40 @@ func TestSellerMarketplaceProxyURLFromEnv(t *testing.T) {
 		t.Fatalf("proxy=%q err=%v", c.ProxyURL, err)
 	}
 }
+
+func TestSellerMarketplacePartnerAccounts(t *testing.T) {
+	c := SellerMarketplaceConfig{Enabled: true, PartnerAccounts: " acct_a, acct_b ,,acct_a"}
+	got := c.PartnerAccountSet()
+	if _, ok := got["acct_a"]; len(got) != 2 || !ok {
+		t.Fatalf("partner set = %v", got)
+	}
+	if err := (SellerMarketplaceConfig{Enabled: true, DBPath: "s.db", AllowSharedEgress: true, PartnerAccounts: "acct a"}).validate(); err == nil || !strings.Contains(err.Error(), "partner_accounts") {
+		t.Fatalf("inner whitespace must be refused: %v", err)
+	}
+	t.Setenv("TEST_SELLER_PARTNERS", "acct_env")
+	c = SellerMarketplaceConfig{Enabled: true, PartnerAccounts: "env:TEST_SELLER_PARTNERS"}
+	if err := c.resolveEnv(); err != nil || c.PartnerAccounts != "acct_env" {
+		t.Fatalf("env partner list: %q %v", c.PartnerAccounts, err)
+	}
+	c = SellerMarketplaceConfig{Enabled: true, PartnerAccounts: "env:TEST_SELLER_PARTNERS_UNSET"}
+	if err := c.resolveEnv(); err != nil || len(c.PartnerAccountSet()) != 0 {
+		t.Fatalf("an unset partner variable means no partners, not a failed start: %q %v", c.PartnerAccounts, err)
+	}
+	for _, raw := range []string{"none", "NONE", " None "} {
+		nc := SellerMarketplaceConfig{Enabled: true, DBPath: "s.db", AllowSharedEgress: true, PartnerAccounts: raw}
+		if err := nc.validate(); err != nil {
+			t.Fatalf("%q validate: %v", raw, err)
+		}
+		if got := nc.PartnerAccountSet(); len(got) != 0 {
+			t.Fatalf("%q partner set = %v, want empty", raw, got)
+		}
+	}
+	mixed := SellerMarketplaceConfig{Enabled: true, PartnerAccounts: "none, acct_a , NONE,acct_b"}
+	got = mixed.PartnerAccountSet()
+	if _, okA := got["acct_a"]; !okA || len(got) != 2 {
+		t.Fatalf("mixed none partner set = %v", got)
+	}
+	if _, okB := got["acct_b"]; !okB {
+		t.Fatalf("mixed none partner set missing acct_b = %v", got)
+	}
+}

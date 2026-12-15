@@ -600,3 +600,26 @@ func TestOrderBookDailyCapOvershootStaysClosed(t *testing.T) {
 		t.Fatal("overshot offer acquired")
 	}
 }
+
+// SPEC-056-R006 self-serve switch: a seller filter keeps non-partner offers
+// out of selection and slot acquisition, whatever their health or wallet.
+func TestOrderBookSellerFilterLimitsRouting(t *testing.T) {
+	ctx := context.Background()
+	b, s, _ := newTestBook(t)
+	mustCreate(t, s, testOffer("off_partner", "acct_partner", "fp1"))
+	mustCreate(t, s, testOffer("off_open", "acct_open", "fp2"))
+	b.SetSellerFilter(func(sa string) bool { return sa == "acct_partner" })
+	if err := b.Reload(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := ids(b.SelectOffers([]string{"gpt-5.1"}, "")); len(got) != 1 || got[0] != "off_partner" {
+		t.Fatalf("selection = %v", got)
+	}
+	if _, ok := b.AcquireSlot("off_open"); ok {
+		t.Fatal("non-partner offer acquired a slot")
+	}
+	b.SetSellerFilter(nil)
+	if got := ids(b.SelectOffers([]string{"gpt-5.1"}, "")); len(got) != 2 {
+		t.Fatalf("selection with no filter = %v", got)
+	}
+}

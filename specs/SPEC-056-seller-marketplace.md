@@ -1,6 +1,6 @@
 # SPEC-056 - Seller API-Key & Quota Marketplace
 
-**Version:** 0.3.2
+**Version:** 0.4.0
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/MalibuAI/malibu-core/issues/212
@@ -9,7 +9,7 @@ Issue: https://github.com/MalibuAI/malibu-core/issues/212
 {
   "spec_id": "SPEC-056",
   "title": "Seller API-Key & Quota Marketplace",
-  "version": "0.3.2",
+  "version": "0.4.0",
   "path": "specs/SPEC-056-seller-marketplace.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -26,7 +26,7 @@ Issue: https://github.com/MalibuAI/malibu-core/issues/212
     "verdict": "DECISION_REQUIRED",
     "owner": "@Augustas11",
     "issue": "https://github.com/Augustas11/macprovider/issues/2804",
-    "rationale": "SPEC-056 v0.3.0: the key vault, provider allowlist, prober, order book, seller routing, the public /v1/seller/* Gateway routes and the Gateway startup wiring (seller_marketplace.enabled, off by default, with the seller_marketplace_off runtime kill switch) are on main, with the Coordinator seller ledger (SPEC-005 Appendix H), which locks a bound payout wallet. The seller payout worker is on main but off; no environment enables the marketplace and nothing is deployed."
+    "rationale": "SPEC-056 v0.4.0: the key vault, provider allowlist, prober, order book, seller routing, the public /v1/seller/* Gateway routes and the Gateway startup wiring (seller_marketplace.enabled, off by default, with the seller_marketplace_off runtime kill switch) are on main, with the Coordinator seller ledger (SPEC-005 Appendix H), which locks a bound payout wallet. v0.4.0 adds wallet-first Console sellers (R003), partner and open seller tracks with a self_serve switch, and for open sellers trust levels, payout holds and ceilings (R007), provider-account binding and leaked-key screening (R008) and stolen-key reports (R009). Partners keep no hold. None of R007-R009 is implemented; R006 item 7 lets the marketplace run for partners while keeping self_serve off until R007-R009 are deployed."
   }
 }
 ```
@@ -45,7 +45,7 @@ needed.
 Out of scope: Mac provider onboarding (SPEC-003), hosted connectors, and any
 change to buyer pricing.
 
-### 1.1 Implementation status (v0.3.0)
+### 1.1 Implementation status (v0.4.0)
 
 | Area | Status | Where |
 |---|---|---|
@@ -58,7 +58,12 @@ change to buyer pricing.
 | Order book, dual pricing, passive health, seller routing | on `main`, off until `seller_marketplace.enabled` | R004; `gateway/internal/sellermarket/orderbook.go`, `gateway/internal/router/router_seller.go` |
 | `ml_seller_` rejection on buyer routes | on `main` | R003; `gateway/internal/router/auth_helpers.go` |
 | `seller_marketplace.enabled` wiring, `seller_marketplace_off` kill switch | on `main`, off by default; no environment enables it | R006; `gateway/cmd/gateway/seller_market.go`, `gateway/internal/config/seller_marketplace.go` |
+| Partner-only `self_serve` switch (`false` in prod) & `partner_accounts` | on `main` (v0.3.2); ledger track source pending | R003, R004, R006; `gateway/internal/config/seller_marketplace.go`, `gateway/internal/router/seller_api.go`, `gateway/internal/sellermarket/orderbook.go` |
 | Seller payout worker (broadcaster) | on `main`, off by default | R006; `coordinator/internal/payout/seller_worker.go` |
+| Console seller sign-in with a wallet (SIWE `ml_seller_` key in the browser) | not implemented; the routes exist, the Console does not call them | R003; `MalibuAI/malibu` `console/views/earn.js` |
+| Partner and open ledger tracks, trust levels, payout holds, ceilings | not implemented | R007; SPEC-005 Appendix H |
+| Provider-account binding, leaked-key screening | not implemented | R008 |
+| Stolen-key reports, seller freeze, void of unpaid earnings | not implemented | R009; SPEC-005 Appendix H |
 
 ## 2. Dependencies and authority
 
@@ -135,11 +140,35 @@ Contract for the public routes. On `main` since v0.2.0; no environment enables t
 | `GET` | `/v1/seller/health-log` | Recent passive failures, backoffs and recoveries |
 | `GET` | `/v1/seller/payouts` | Balances and Base payout history (proxied from SPEC-005 Appendix H) |
 | `POST` | `/v1/seller/payouts/withdraw` | Withdraw to the bound Base wallet (proxied from SPEC-005 Appendix H) |
+| `POST` | `/v1/seller/reports/stolen-key` | Unauthenticated stolen-key leak report (R009) |
 
-- **Two auth paths, one scope.** `/v1/seller/*` MUST accept either a Console
-  session backed by a verified GitHub identity, or an `ml_seller_` key.
-  Demo, wallet-session, prepaid-only and budgeted sub-keys MUST be rejected on
-  `/v1/seller/*`.
+- **Two auth paths, one scope.** Every authenticated `/v1/seller/*` route MUST
+  accept either a Console session backed by a verified GitHub identity, or an
+  `ml_seller_` key. Demo, wallet-session, prepaid-only and budgeted sub-keys
+  MUST be rejected on all authenticated `/v1/seller/*` routes. (A SPEC-040
+  buyer wallet session stays rejected; a seller who signs in with a wallet uses
+  the SIWE seller routes below instead.) The four unauthenticated endpoints
+  (`GET /v1/seller/providers`, `POST /v1/seller/auth/challenge`,
+  `POST /v1/seller/auth/keys`, and `POST /v1/seller/reports/stolen-key`) are
+  exempt: `POST /v1/seller/reports/stolen-key` ignores any presented credentials,
+  never grants seller scope, and MUST NOT be blocked by the demo/wallet/prepaid
+  rejection rule.
+- **Wallet-first Console sellers (v0.4.0).** The Console Earn view MUST let a
+  seller sign in with a wallet alone: it calls `/v1/seller/auth/challenge`,
+  has the seller's injected Base wallet sign the SIWE message, and calls
+  `/v1/seller/auth/keys` for an `ml_seller_` key, which binds that wallet as
+  the payout wallet (the existing rule for programmatic sellers). The Console
+  MUST NOT require a GitHub sign-in to sell; GitHub stays an optional path.
+  The Console MAY keep a minted `ml_seller_` key in `sessionStorage` (one
+  tab, cleared when the tab closes) so a reload needs no new signature, and
+  MUST clear it on sign-out. It MUST NOT put the key in `localStorage`,
+  cookies or the URL. Script injected into the page could read the key from
+  memory as easily as from `sessionStorage`, and the key can only withdraw to
+  the wallet bound when it was minted, so memory-only storage would cost a
+  signature on every reload for little protection. A seller who signs up this way is on the `open`
+  track (R007), so while `seller_marketplace.self_serve` is `false` they can
+  sign in but cannot list offers. Seller abuse controls rest on R007-R009,
+  not on the sign-in method.
 - **`ml_seller_` keys are seller-only.** They MUST be rejected on every buyer
   inference and billing route. Buyer keys and Console buyer sessions MUST NOT
   gain seller powers beyond what the Console seller view exposes.
@@ -155,7 +184,9 @@ Contract for the public routes. On `main` since v0.2.0; no environment enables t
   50). `today_earned_usd` sums the feed and sets `today_earned_partial` when
   the feed does not reach back past today. `today_cap_usd` sums the daily caps
   of active offers; `today_cap_unlimited` is true when one has no cap.
-- **Payout wallet binding.** A Console seller's first bind MUST carry a fresh
+- **Payout wallet binding.** A seller signed in with a wallet has the signing
+  wallet bound when its `ml_seller_` key is minted, with no further step. A
+  Console seller signed in with GitHub binds separately: the first bind MUST carry a fresh
   GitHub sign-in (a completed GitHub OAuth flow; GitHub may reuse an active
   browser session) and a SIWE signature from the wallet being bound. The
   sign-in is `GET /auth/github/start?action=seller_bind&return_to=...`; its
@@ -215,13 +246,15 @@ Contract for the public routes. On `main` since v0.2.0; no environment enables t
   aliases only.
 - Sellers MUST NOT see prompts, outputs or buyer identity.
 - Errors use `{error:{type, code, message}}`.
-- **Self-serve gate.** `GET /v1/seller/providers` exposes `self_serve` (`bool`).
-  While `seller_marketplace.self_serve` is `false`, non-partner accounts MUST
-  be rejected with `403 seller_self_serve_closed` on `POST /v1/seller/discover`,
-  `POST /v1/seller/offers`, `POST /v1/seller/offers/bulk`,
-  `POST /v1/seller/offers/{id}/check-again`, and `PATCH /v1/seller/offers/{id}`
-  when the trimmed `status` is `active`. Listing reads, pausing or deleting
-  offers, earnings, health logs and withdrawals remain open.
+- **Self-serve gate (`v0.3.2` on `main`).** `GET /v1/seller/providers` exposes
+  `self_serve` (`bool`). While `seller_marketplace.self_serve` is `false`,
+  non-partner accounts MUST be rejected with `403 seller_self_serve_closed` on
+  `POST /v1/seller/discover`, `POST /v1/seller/offers`,
+  `POST /v1/seller/offers/bulk`, `POST /v1/seller/offers/{id}/check-again`, and
+  `PATCH /v1/seller/offers/{id}` when the trimmed `status` is `active`.
+  Listing reads, pausing or deleting offers, earnings, health logs and
+  withdrawals remain open. (Until R007 moves tracks into the Coordinator ledger,
+  partner membership comes from `seller_marketplace.partner_accounts`.)
 
 ### SPEC-056-R004 - Dual pricing, order book and passive health
 
@@ -234,12 +267,19 @@ Contract for routing. Not yet implemented in v0.1.0.
   - `cost_multiplier`: the seller sets a multiplier of Malibu's reference price
     in `[0.50, 0.95]` to rank earlier.
 - **Seller protections:** per-offer `cap_daily_usd`, and pause or delete that
-  takes effect in routing within one order-book reload (target 15–30 s).
+  takes effect in routing within one order-book reload (target 15–30 s). The
+  daily cap applied in routing is the lower of the seller's `cap_daily_usd`
+  and the trust-level ceiling of R007, counted per credential group (R008).
 - **Order book.** `router_backend` reloads active, healthy offers into memory on
   a fixed interval and tries them in order of effective cost factor, cheapest
-  first (pricing mode only breaks ties), then Malibu's own upstreams. When
+  first, then Malibu's own upstreams. Among offers with the same effective
+  cost factor, `partner` sellers go first, then open sellers by higher trust
+  level (R007), then pricing mode (spec-only target for R007; implementing
+  Gateway/Coordinator PRs update `golden/specs/seller-ledger.spec.json` and
+  `golden/drift-lock.json` alongside code per §5). While
   `seller_marketplace.self_serve` is `false`, the order book filters out offers
-  whose `seller_account_id` is not in `seller_marketplace.partner_accounts`.
+  from non-partner accounts (via `seller_marketplace.partner_accounts` until
+  R007 moves tracks to the ledger).
 - **Eligibility.** Seller offers MUST NOT serve privacy-class or
   privacy-sorted requests, TEE-routed models, wholesale routes, video inputs,
   or requests whose hold is not prepaid-funded or carries promo-bound or
@@ -278,7 +318,9 @@ seller earnings, payout constants, caps and the payout state machine
 **Informative summary (non-normative; SPEC-005 Appendix H and the code win on
 any difference):** earnings accrue only on crypto-funded spend confirmed by
 `debitCryptoHeadroomTx` (never Stripe, promo or allowance credits) and are
-available immediately (`hold_window_hours = 0`); a withdrawal needs `$1.00`
+available immediately in today's code (`hold_window_hours = 0`), which R007
+keeps for `partner` sellers and replaces with a hold per trust level
+for `open` sellers; a withdrawal needs `$1.00`
 available; the seller share is clamped below the crypto-eligible buyer amount;
 per-transaction and 24 h caps apply with one payout in flight per seller;
 payouts go `queued → submitted → paid` (or `failed`) and are confirmed against
@@ -347,14 +389,28 @@ Before enabling the marketplace in an environment, the operator MUST confirm:
    `sponsored` payouts. Of several Coordinator processes sharing a database,
    only the holder of the treasury's database lease persists or broadcasts a
    nonce, and an operator can pause it at runtime without a restart.
-7. **Partner-only self-serve switch.** `seller_marketplace.self_serve`
-   defaults to `false` and MUST stay `false` in `deploy/tee/docker-compose.prod.yaml`
-   while listing is restricted to invited partner accounts.
-   `seller_marketplace.partner_accounts` holds a comma-separated list of
-   partner seller account IDs (supporting `env:NAME`; unset or case-insensitive
-   `none` resolves to an empty set). Production TEE compose MUST require
-   `MALIBU_SELLER_PARTNER_ACCOUNTS` (`${MALIBU_SELLER_PARTNER_ACCOUNTS:?required}`)
-   so partner access is explicit on every deploy.
+7. **Partner-only self-serve switch and self-serve gate.**
+   `seller_marketplace.self_serve` defaults to `false` and MUST stay `false` in
+   `deploy/tee/docker-compose.prod.yaml` while listing is restricted to
+   invited partner accounts (`seller_marketplace.partner_accounts`, comma-separated
+   seller account IDs supporting `env:NAME`, where unset or case-insensitive
+   `none` resolves to an empty set, required via
+   `${MALIBU_SELLER_PARTNER_ACCOUNTS:?required}` on prod TEE gateway). The
+   marketplace MAY be enabled for `partner` sellers on its own.
+   `seller_marketplace.self_serve` MUST NOT be set to `true` until R007, the
+   R008 deny list, and R009 are deployed in the same environment so that
+   open-track ceilings apply in routing, reported keys are refused, and
+   stolen-key reports stop payouts. Whenever `seller_marketplace.self_serve` is
+   `true`, Gateway startup MUST call `GET /internal/seller-ledger/config`
+   (SPEC-005 Appendix H.1) and verify that `hold_hours.new > 0` and
+   `hold_hours.established > 0`, AND verify that Gateway's configured
+   `seller_marketplace.open_daily_ceiling_usd.new > 0` and
+   `seller_marketplace.open_daily_ceiling_usd.established > 0`; if any required
+   hold or ceiling is missing or `<= 0`, or if the S2S call fails, Gateway MUST
+   fail closed by forcing `self_serve` off (partner-only mode) and logging
+   `CRITICAL`. Provider-account binding (the rest of R008) is not part of this
+   gate. Only a `trusted` open seller, who reached that level through a clean
+   window, may be paid with no hold.
 
 **Runbook (store-only actions, SPEC-005 Appendix H):**
 
@@ -366,6 +422,183 @@ Before enabling the marketplace in an environment, the operator MUST confirm:
   `OperatorReconcileSettledSelfDealingPaid`. Do not re-send or claw back on chain
   from the runbook.
 
+### SPEC-056-R007 - Seller tracks, trust levels, payout holds and ceilings
+
+Contract added in v0.4.0. Not implemented. The ledger parts (tracks and
+levels table, holds, payout caps) are owned by SPEC-005 Appendix H; this
+requirement sets the tracks, the levels and the Gateway's use of them.
+
+- **Tracks.** Every seller account is on one track:
+  - `partner`: a company Malibu onboards itself under an agreement, which
+    gives Malibu recourse outside the ledger. Only an operator sets or removes
+    it, with a recorded reason; no seller action and no automatic job does.
+  - `open`: everyone else, including every account created through self-serve
+    sign-up (R003). An account with no track recorded is `open`.
+  The Coordinator seller ledger is the only authoritative source of a seller's
+  track and level once SPEC-005 Appendix H.1 lands; the Gateway reads all
+  accounts' `{track, trust_level}` snapshots on each order-book reload via
+  `GET /internal/seller-ledger/accounts` (and per-account reads on `GET
+  /v1/seller/offers` via `summary`). If `GET /internal/seller-ledger/accounts`
+  fails at reload, the Gateway MUST exclude uncached sellers from routing and
+  listing (for both `self_serve: false` and `self_serve: true`) until a
+  successful read, never routing unread sellers under a default level and never
+  falling back to `seller_marketplace.partner_accounts`, which logs a
+  deprecation warning and serves only as the one-time migration seed once
+  ledger tracks are active.
+- **Partner track.** No payout hold: earnings are available when accrued, as
+  on `main` today. No trust level and no new-seller ceiling: R004 applies the
+  seller's own `cap_daily_usd` only. The 24-hour payout cap is the one set on
+  the account by the operator, or the ledger default ($500) when none is set.
+  R008 and R009 still apply: reported or leaked keys are refused and their
+  offers stop. A stolen-key report does not freeze a partner automatically
+  (R009), but an operator freeze blocks a partner's payouts like any other
+  seller's.
+- **Open track: levels.** Each open account has one trust level: `new`,
+  `established` or `trusted`. An open account with no level recorded is
+  `new`.
+- **Open track: holds.** Each earning matures after the hold of the seller's
+  level at accrual time (SPEC-005 Appendix H). A hold may be zero hours.
+  Defaults: `new` 72 hours, `established` 24 hours, `trusted` 0 hours. A
+  level or track change MUST NOT shorten a hold already set on an earning.
+  Earnings come only from crypto-funded buyer spend, so there are no card
+  chargebacks to wait out; the hold exists to give a stolen key's real owner
+  time to notice and report it (R009), which is normally hours to two days.
+  An attacker can open new accounts and wallets cheaply, so long holds cost
+  honest sellers far more than they cost an attacker; the ceilings below
+  bound what one stolen key can earn instead.
+- **Open track: ceilings.** Gateway config
+  `seller_marketplace.open_daily_ceiling_usd` (`{new, established, trusted}`)
+  caps what a credential group (R008) earns per UTC day at the ceiling of the
+  seller's level. Launch defaults: `new: 25`, `established: 150`, `trusted: 0`
+  (no level ceiling beyond the seller's own `cap_daily_usd`; `0` in `trusted`
+  means uncapped by level, whereas `new` and `established` ceilings MUST be
+  strictly positive when `self_serve` is `true`, per R006 item 7). R004 applies
+  the lower of the seller's `cap_daily_usd` and the level ceiling.
+- **Open track: payout caps.** Per-seller 24-hour payout caps follow the level
+  (SPEC-005 Appendix H). Defaults: `new` $25, `established` $150, `trusted`
+  $500.
+- **Open track: moving up.** A daily Coordinator job computes each open
+  seller's `first_accrual_at_utc` from `MIN(created_at_utc)` over their
+  non-voided `seller_earnings` rows. It moves `new` to `established` after 7
+  clean days counted from `max(first_accrual_at_utc, level_changed_at_utc)`,
+  and `established` to `trusted` after 14 clean days counted from
+  `level_changed_at_utc` plus at least $100 of matured earnings. Either move
+  needs a clean window: no freeze, stolen-key report or (once R008
+  provider-account binding ships; ignored until then) `409 provider_account_claimed`
+  flag in that window. Each change is recorded with its reason. No level leads
+  to the `partner` track. A freeze (R009) MUST save the open seller's prior
+  `trust_level` and `level_changed_at_utc`, set `trust_level = 'new'` and
+  update `level_changed_at_utc = frozen_at_utc` at once; unfreezing without
+  `restore_trust_level` keeps `new` and sets `level_changed_at_utc = now`
+  (the unfreeze transaction timestamp) so the 7-day window restarts from
+  unfreeze, while a false-positive report unfrozen with
+  `restore_trust_level: true` restores `pre_freeze_trust_level` and
+  `pre_freeze_level_changed_at_utc` without disqualifying the clean window.
+- **Self-serve switch.** While `seller_marketplace.self_serve` (default `false`)
+  is `false`, `POST /v1/seller/discover`, `POST /v1/seller/offers`,
+  `POST /v1/seller/offers/bulk`, `POST /v1/seller/offers/{id}/check-again`, and
+  `PATCH /v1/seller/offers/{id}` with trimmed `status` `active` MUST refuse a
+  seller whose track is not `partner` with `403 seller_self_serve_closed`, and
+  the order book MUST NOT route to offers of such sellers (matching the R003 and
+  R006 item 7 gate). Listing reads, pausing or deleting offers, earnings, health
+  logs and withdrawals remain open, and partner sellers are unaffected.
+  R006 item 7 defines when `self_serve` may be enabled and the startup check.
+- **Config.** Single-owner config per ADR-002, changeable without a release
+  (values above are launch defaults). Gateway owns `seller_marketplace.self_serve`
+  and `seller_marketplace.open_daily_ceiling_usd` (`{new, established, trusted}`,
+  read at startup/reload and applied in `R004` + `R006` item 7). Coordinator owns
+  `seller_ledger.hold_hours`, `seller_ledger.payout_cap_24h_credits`, and
+  the moving-up thresholds, exposing holds and payout caps to Gateway via
+  `GET /internal/seller-ledger/config`.
+- **Visibility.** `GET /v1/seller/offers` MUST return `track`, `trust_level`
+  (null for partners) and `effective_cap_usd` per offer, and
+  `GET /v1/seller/earnings` the seller's `hold_window_hours` and
+  `next_mature_at_utc`. For open sellers, the Console MUST show the hold and
+  the ceiling before an offer goes live. `GET /v1/seller/providers` MUST
+  return `self_serve` (the switch's value), so the Console can tell visitors
+  whether self-serve selling is open before they sign in.
+
+### SPEC-056-R008 - Provider-account binding and leaked-key screening
+
+Contract added in v0.4.0. Not implemented. It ships in two parts. The deny
+list ships first and is part of the R006 item 7 self-serve gate. The
+provider-account fingerprint, credential groups and
+`409 provider_account_claimed` follow once an audit confirms which
+allowlisted providers return a stable account ID on ordinary responses; they
+are not part of the gate. Until then, every credential group is a key
+fingerprint.
+
+- **Provider account fingerprint (after the audit).** For a provider whose allowlist entry names
+  where its responses carry an organization, project or account ID, the probe
+  MUST read that ID and store only a keyed HMAC of it, `provider_account_fp`,
+  under `MALIBU_SELLER_VAULT_FINGERPRINT_KEK`, on each offer made with the key.
+  The plain ID MUST NOT be stored, logged or returned. A provider whose entry
+  names no source gets no `provider_account_fp`.
+- **Credential group.** An offer's credential group is its
+  `provider_account_fp` when present, otherwise its key fingerprint. R004 and
+  R007 count ceilings per credential group, so offers on one provider account
+  share one ceiling whichever seller accounts list them.
+- **One seller per provider account (after the audit).** Creating an offer whose
+  `provider_account_fp` already belongs to another seller account MUST fail
+  with `409 provider_account_claimed` and record a review flag for operators.
+  Offers that already exist keep serving until that review.
+- **Deny list (ships first).** Discover and create MUST refuse a key whose fingerprint is on
+  the seller credential deny list, with `403 credential_reported`. Entries come
+  from stolen-key reports (R009) and from fingerprints of known leaked keys an
+  operator imports. The error MUST NOT say which source listed the key. An
+  operator MAY remove an erroneous or rotated entry from the deny list with a
+  recorded reason so the seller can list a fresh key or recover from a cleared
+  report; removing an entry does NOT delete its retained report-history record
+  used for R009 replay deduplication.
+
+### SPEC-056-R009 - Stolen-key reports, freeze and void
+
+Contract added in v0.4.0. Not implemented. The freeze and void states are
+owned by SPEC-005 Appendix H.
+
+- **Report route.** `POST /v1/seller/reports/stolen-key` takes a bounded JSON
+  body (`<= 4 KiB`, over HTTPS only) `{provider_id, api_key}` with
+  `ValidateKeyFormat` checked and no seller auth, so the key's real owner can
+  use it. Gateway and ingress MUST NOT log request bodies or query parameters.
+  It is rate-limited per IP and records reporter IP/timestamp on the opened
+  case (never the key). Possession of the full plaintext API key is the proof
+  that this specific credential escaped private custody; an unauthenticated
+  caller without the raw key cannot match or affect any seller. The key is used
+  only to compute its fingerprint and MUST then be discarded: never stored,
+  logged or returned.
+- **No disclosure.** The response MUST be `202 {"received": true}` whether or
+  not the key was listed, so the route cannot be used to test keys.
+- **On a match**, within one order-book reload, for every seller: every offer
+  with that fingerprint goes inactive with status `system:reported`, the
+  fingerprint goes on the deny list (R008), a retained report-history record
+  keyed by `(provider_id, key_fingerprint)` is written (independent of active
+  deny-list membership), and an operator case is opened.
+  - **Deduplication (no repeat-freeze loop).** Before mutating any offer or
+    account state, the handler checks the retained `(provider_id, key_fingerprint)`
+    report-history record. If a prior report exists for that fingerprint (even
+    if an operator later removed it from the R008 deny list or the seller
+    deleted the old offers), the route returns `202 {"received": true}` as a
+    no-op without re-freezing the seller or opening duplicate cases, so an old
+    or previously cleared key cannot be replayed to keep an account frozen.
+  - An `open` seller's account is also frozen (SPEC-005 Appendix H) and set
+    to `new` (R007) while operator review runs (intentional because possession of
+    the full plaintext key proves the credential escaped private custody and
+    carries payout-drain risk).
+  - A `partner` account is not frozen automatically: one reported key must
+    not stop payouts for its other keys. The case pages an operator, who
+    reviews it and may freeze the account by hand.
+- **Frozen seller and notification.** No payout is queued or sent; earnings
+  still accrue, so nothing is lost if the freeze is lifted. Withdraw returns
+  `423 seller_frozen`. While frozen, `GET /v1/seller/earnings` and
+  `GET /v1/seller/payouts` report `frozen: true` and `frozen_reason`, and when
+  an account email is on file and mail is configured, Malibu sends a freeze
+  notice with instructions to request operator review.
+- **Operator recovery and void.** Only an operator, after reviewing the case,
+  may void the seller's unpaid earnings (SPEC-005 Appendix H). Paid earnings
+  MUST NOT be voided. On a cleared or mistaken report, an operator lifts the
+  freeze (`unfreeze`, optionally restoring the seller's pre-freeze `trust_level`)
+  and may remove the fingerprint from the deny list (R008).
+
 ## 4. Implementation, tests, and journeys
 
 Mappings live in `specs/CONFORMANCE.json`. Every requirement maps to code on
@@ -376,8 +609,33 @@ Mappings live in `specs/CONFORMANCE.json`. Every requirement maps to code on
 - R004: where the `buyback` factor is published is undecided.
 - R006: the prod TEE vault-key passthroughs land with the PR that enables
   the marketplace there.
-- No environment runs the marketplace. Every requirement stays `pending` until
-  deployed evidence exists.
+- Every requirement stays `pending` until deployed evidence exists.
+- R006 item 7: the `self_serve` switch (R007, default `false`) is required
+  before inviting open self-serve sign-ups, and R007-R009 MUST be deployed in
+  an environment before `self_serve` is enabled there.
+- Authority & schemas: `specs/AUTHORITY.json` (`id: "seller-marketplace"`,
+  `owner_spec: "SPEC-056"`, consumers `SPEC-005`, `SPEC-006`, `SPEC-052`) is the
+  domain authority entry, and `specs/CONFORMANCE.json` maps `SPEC-056-R007`
+  through `SPEC-056-R009` (covering `SPEC-005` Appendix H.1). The HTTP request
+  and response bodies for `POST /v1/seller/reports/stolen-key` and
+  `/internal/seller-ledger/*` require no JSON schema file in `schemas/`
+  (which stores only governance, journey, and compatibility-manifest schemas,
+  matching `SPEC-005` Appendix H and Appendix I). Each implementation PR
+  updates `specs/CONFORMANCE.json`, `golden/specs/seller-ledger.spec.json` (and
+  `golden/specs/inference-loop.spec.json` if modeled code changes), and
+  `golden/drift-lock.json` alongside code changes (`Augustas11/macprovider#2804`).
+- R007: the default holds, ceilings and payout caps are launch values, to be
+  tuned from real traffic.
+- R007: when the tracks table ships, which existing seller accounts become
+  `partner` comes from an operator-supplied list; every other account becomes
+  `open`. Nothing promotes an existing account to `partner` automatically.
+- R008: which allowlisted providers return an organization, project or account
+  ID on an ordinary completion response is not yet checked provider by
+  provider. The provider-account part of R008 waits on that audit; until then
+  every credential group is a key fingerprint.
+- Payouts: whether seller payout wallets need screening against sanctions lists,
+  or identity checks above some payout amount, is a legal decision not yet
+  made. If needed, it applies at payout, not at sign-in.
 
 ## 6. Evidence
 
@@ -390,6 +648,21 @@ None yet.
 - Payout amounts use integer micro-USD credits (`1000000` = `$1.00`).
 
 ## 8. Changelog and history
+
+- 0.4.0 (2026-12-15): Wallet-first Console sellers: the Earn view signs a
+  seller in with a SIWE wallet signature and needs no GitHub sign-in (R003).
+  New R007 (`partner` and `open` seller tracks; partners keep no hold;
+  open sellers get trust levels, short payout holds (default 72 h / 24 h /
+  0 h), daily ceilings and payout caps; `self_serve` gating extended to
+  Coordinator tracks), R008 (provider-account binding, credential groups,
+  leaked-key deny list; the deny list ships first, account binding after a
+  provider audit) and R009 (stolen-key reports; open sellers are frozen,
+  partners are paged to an operator; operator void of unpaid earnings). R004 applies the ceiling and breaks cost ties by
+  track, then trust level. R006 item 7: the marketplace may run for partners;
+  `self_serve` stays off until R007, the R008 deny list and R009 are
+  deployed. Console Earn may keep the `ml_seller_` key in `sessionStorage`
+  (R003). Ledger parts are in
+  SPEC-005 Appendix H v0.6.42.
 
 - 0.3.2 (2026-12-15): Add `seller_marketplace.self_serve` (default `false`) and
   `seller_marketplace.partner_accounts` (supports `env:NAME`, `none` = empty),

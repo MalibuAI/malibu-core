@@ -222,6 +222,12 @@ x-malibu-templates:
       backoff_base_ms: 100
       backoff_max_ms: 500
 
+    runtime_policy:
+      enabled: true
+      poll_interval_s: 20
+      signing_public_keys:
+        malibu-gateway-policy-v1: "8saN6VGLbc6fd0PPO/0NFvGWioItJLPFPSsM3IzJ87Y="
+
     router_backend:
       enabled: true
       base_url: "@@ROUTER_BACKEND_BASE_URL@@"

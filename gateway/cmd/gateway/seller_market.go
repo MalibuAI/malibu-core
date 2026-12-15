@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/http"
 	"time"
 
@@ -71,20 +72,51 @@ func openSellerMarket(ctx context.Context, cfg config.Config, coordinatorClient 
 	if err != nil {
 		return nil, nil, fmt.Errorf("coordinator seller ledger check: %w", err)
 	}
+	selfServe := mc.SelfServe
+	if selfServe {
+		checkCtx, cancel := context.WithTimeout(ctx, sellerStartupCheckTimeout)
+		gateErr := sellermarket.CheckSelfServe(checkCtx, ledger, mc.OpenDailyCeilingUSD.For(sellermarket.SellerLevelNew), mc.OpenDailyCeilingUSD.For(sellermarket.SellerLevelEstablished))
+		cancel()
+		if gateErr != nil {
+			// SPEC-056-R006 item 7: never open self-serve without holds and ceilings.
+			slog.Error("CRITICAL: seller_marketplace.self_serve forced off", "reason", gateErr.Error())
+			selfServe = false
+		}
+	}
 	book := sellermarket.NewOrderBook(store, vault, ledger, time.Duration(mc.ReloadIntervalSeconds)*time.Second)
+	book.SetAccountPolicy(sellermarket.AccountPolicy{Source: ledger, SelfServe: selfServe, Ceiling: func(level string) int64 {
+		return int64(math.Round(mc.OpenDailyCeilingUSD.For(level) * sellermarket.CreditsPerUSD))
+	}})
 	sm = &router.SellerMarket{Store: store, Vault: vault, Book: book, Prober: prober, Ledger: ledger, Client: routingClient,
-		PartnersOnly: !mc.SelfServe, Partners: mc.PartnerAccountSet()}
-	book.SetSellerFilter(sm.MayList)
+		PartnersOnly: !selfServe}
 	if err = book.Start(ctx); err != nil {
 		book.Stop()
 		return nil, nil, fmt.Errorf("seller order book: %w", err)
 	}
 	if sm.PartnersOnly {
-		slog.Info("seller marketplace self-serve closed; listing limited to partner accounts", "partners", len(sm.Partners))
+		slog.Info("seller marketplace self-serve closed; listing limited to the ledger partner track")
 	}
+	warnPartnerAccountsDrift(book, mc.PartnerAccountSet())
 	stop = func() {
 		book.Stop()
 		_ = store.Close()
 	}
 	return sm, stop, nil
+}
+
+// warnPartnerAccountsDrift logs when the deprecated partner_accounts list
+// disagrees with the ledger's partner track (SPEC-056-R007). Routing and the
+// self-serve switch use only the ledger.
+func warnPartnerAccountsDrift(book *sellermarket.OrderBook, listed map[string]struct{}) {
+	if len(listed) == 0 {
+		return
+	}
+	notPartner := 0
+	for id := range listed {
+		if a, ok := book.Account(id); !ok || a.Track != sellermarket.SellerTrackPartner {
+			notPartner++
+		}
+	}
+	slog.Warn("seller_marketplace.partner_accounts is deprecated; the ledger partner track decides (seed it with seller_ledger.partner_seed_accounts)",
+		"listed", len(listed), "not_on_partner_track", notPartner)
 }

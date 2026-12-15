@@ -38,6 +38,7 @@ type sellerAPIEnv struct {
 	smPath   string // seller store SQLite file
 	mu       sync.Mutex
 	wallet   string           // Coordinator-bound wallet
+	accounts []map[string]any // GET accounts rows
 	summary  map[string]any   // extra summary fields
 	ledger   []map[string]any // ledger request bodies, by path suffix in "path"
 	probes   atomic.Int32     // provider calls
@@ -89,6 +90,8 @@ func newSellerAPIEnvGitHub(t *testing.T, enabled bool, githubID string) *sellerA
 				sum[k] = v
 			}
 			writeJSON(w, http.StatusOK, sum)
+		case sellermarket.LedgerPathAccounts:
+			writeJSON(w, http.StatusOK, map[string]any{"accounts": e.accounts})
 		case sellermarket.LedgerPathPayouts:
 			writeJSON(w, http.StatusOK, map[string]any{"payouts": []any{map[string]any{"payout_id": "sp_1", "seller_account_id": acct, "amount_credits": 1_000_000, "status": "paid", "tx_hash": "0xabc"}}})
 		case sellermarket.LedgerPathWithdraw:
@@ -700,6 +703,7 @@ func TestOAuthReturnTargetFragments(t *testing.T) {
 func TestSellerAPISelfServeClosedLimitsListingToPartners(t *testing.T) {
 	e := newSellerAPIEnv(t, true)
 	e.sm.PartnersOnly = true
+	e.sm.Book.SetAccountPolicy(sellermarket.AccountPolicy{Source: e.sm.Ledger})
 	e.pickProvider(t)
 	if _, out := e.do(t, http.MethodGet, "/v1/seller/providers", "", nil); out["self_serve"] != false {
 		t.Fatalf("providers must report self_serve=false: %v", out)
@@ -736,7 +740,7 @@ func TestSellerAPISelfServeClosedLimitsListingToPartners(t *testing.T) {
 		t.Fatalf("earnings stay open: %d %v", status, out)
 	}
 
-	e.sm.Partners = map[string]struct{}{"acct_seller_console": {}}
+	e.setTrack(t, "acct_seller_console", sellermarket.SellerTrackPartner)
 	if status, out := e.do(t, http.MethodPost, "/v1/seller/discover", e.console, discover); status != http.StatusOK {
 		t.Fatalf("partner discover: %d %v", status, out)
 	}
@@ -753,7 +757,7 @@ func TestSellerAPISelfServeClosedLimitsListingToPartners(t *testing.T) {
 
 	// Removing partner access blocks resuming (including whitespace-padded
 	// " active "), while pausing and non-status edits stay open.
-	e.sm.Partners = nil
+	e.setTrack(t, "acct_seller_console", sellermarket.SellerTrackOpen)
 	closed(http.MethodPatch, "/v1/seller/offers/"+offerID, map[string]any{"status": " active "})
 	closed(http.MethodPatch, "/v1/seller/offers/"+offerID, map[string]any{"status": "\tactive\n"})
 	if stored, err := e.sm.Store.GetOffer(context.Background(), offerID); err != nil || stored.Status != sellermarket.OfferStatusInactive {
@@ -765,9 +769,24 @@ func TestSellerAPISelfServeClosedLimitsListingToPartners(t *testing.T) {
 	if status, out := e.do(t, http.MethodPatch, "/v1/seller/offers/"+offerID, e.console, map[string]any{"cap_daily_usd": 5.0}); status != http.StatusOK {
 		t.Fatalf("non-partner cap edit: %d %v", status, out)
 	}
-	e.sm.Partners = map[string]struct{}{"acct_seller_console": {}}
+	e.setTrack(t, "acct_seller_console", sellermarket.SellerTrackPartner)
 	if status, out := e.do(t, http.MethodPatch, "/v1/seller/offers/"+offerID, e.console, map[string]any{"status": " active "}); status != http.StatusOK || out["status"] != sellermarket.OfferStatusActive {
 		t.Fatalf("partner resume with whitespace: %d %v", status, out)
+	}
+}
+
+// setTrack puts one ledger account on track and reloads the order book.
+func (e *sellerAPIEnv) setTrack(t *testing.T, account, track string) {
+	t.Helper()
+	e.mu.Lock()
+	row := map[string]any{"seller_account_id": account, "track": track, "trust_level": nil, "frozen": false}
+	if track == sellermarket.SellerTrackOpen {
+		row["trust_level"] = sellermarket.SellerLevelNew
+	}
+	e.accounts = []map[string]any{row}
+	e.mu.Unlock()
+	if err := e.sm.Book.Reload(context.Background()); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -775,6 +794,40 @@ func TestSellerAPIProvidersReportsSelfServeOpen(t *testing.T) {
 	e := newSellerAPIEnv(t, true)
 	if _, out := e.do(t, http.MethodGet, "/v1/seller/providers", "", nil); out["self_serve"] != true {
 		t.Fatalf("providers must report self_serve=true: %v", out)
+	}
+}
+
+// SPEC-056-R007 visibility: offers carry track, trust level and the
+// effective cap.
+func TestSellerAPIStandingVisibility(t *testing.T) {
+	e := newSellerAPIEnv(t, true)
+	e.sm.Book.SetAccountPolicy(sellermarket.AccountPolicy{Source: e.sm.Ledger, SelfServe: true, Ceiling: func(level string) int64 {
+		if level == sellermarket.SellerLevelNew {
+			return 25 * sellermarket.CreditsPerUSD
+		}
+		return 0
+	}})
+	e.pickProvider(t)
+	e.bindConsoleWallet(t)
+	body := map[string]any{"provider_id": e.provider, "api_key": sellerAPIKey, "models": []string{e.model}, "pricing_mode": "cost_multiplier", "cost_multiplier": 0.9, "cap_daily_usd": 40.0}
+	if status, out := e.do(t, http.MethodPost, "/v1/seller/offers/bulk", e.console, body); status != http.StatusCreated {
+		t.Fatalf("create: %d %v", status, out)
+	}
+	e.setTrack(t, "acct_seller_console", sellermarket.SellerTrackOpen)
+	_, out := e.do(t, http.MethodGet, "/v1/seller/offers", e.console, nil)
+	offers, _ := out["offers"].([]any)
+	if len(offers) != 1 {
+		t.Fatalf("offers: %v", out)
+	}
+	o := offers[0].(map[string]any)
+	if o["track"] != "open" || o["trust_level"] != "new" || o["effective_cap_usd"] != 25.0 {
+		t.Fatalf("open offer standing: %v", o)
+	}
+	e.setTrack(t, "acct_seller_console", sellermarket.SellerTrackPartner)
+	_, out = e.do(t, http.MethodGet, "/v1/seller/offers", e.console, nil)
+	o = out["offers"].([]any)[0].(map[string]any)
+	if o["track"] != "partner" || o["trust_level"] != nil || o["effective_cap_usd"] != 40.0 {
+		t.Fatalf("partner offer standing: %v", o)
 	}
 }
 

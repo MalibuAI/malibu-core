@@ -1,0 +1,122 @@
+# Seller self-serve rollout (SPEC-056 R006 item 7, R007)
+
+This runbook covers turning on ledger seller tracks, trust-level ceilings and
+the `self_serve` switch. Hosts, account IDs and balances stay in the private
+operator checklist, never here.
+
+## 1. Order of rollout
+
+1. **Coordinator first.** Every Coordinator colour must run the seller ledger
+   tracks (SPEC-005 Appendix H.1: tracks and holds, freeze, unfreeze and void,
+   and the moving-up job) before any Gateway image with ledger tracks is
+   pinned. A Gateway with ledger tracks reads
+   `GET /internal/seller-ledger/accounts` on every order book reload. If the
+   Coordinator does not answer it, no seller is routable and only sellers
+   already covered by an earlier good read keep listing (fail closed).
+2. **Seed the partner track** (section 2) on the Coordinator.
+3. **Then repin the Gateway image** in the TEE compose, in its own PR.
+4. **Then decide `self_serve`** (section 4).
+
+## 2. Partner seed: set it, even to "none"
+
+The Coordinator config key `seller_ledger.partner_seed_accounts` decides which
+sellers start on the `partner` track. It is applied once, on the first boot or
+SIGHUP that sets it.
+
+- **Partners exist:** set it to a comma-separated list of seller account IDs,
+  or `env:NAME` pointing at an encrypted env var holding that list.
+- **No partners yet:** set it to the explicit empty list `none`:
+
+  ```yaml
+  seller_ledger:
+    partner_seed_accounts: none
+  ```
+
+  or set the env var it points at to `none`. A literal blank value counts as
+  unset; an `env:NAME` reference to an unset or empty variable fails
+  Coordinator config load; a list with no account ID (such as `,`) is refused
+  at startup. Only `none` means "no partners".
+
+While the key is unset, the seed never runs: the Coordinator logs an ERROR at
+every boot and SIGHUP, every seller reads as `open` at level `new`, and an
+operator freeze returns `503 seller_accounts_unavailable`. Setting `none`
+records the seed marker, so freeze works with no partners.
+
+After the seed has run, only the operator `track` route changes a track; an
+applied `none` is final.
+
+The Gateway key `seller_marketplace.partner_accounts` is deprecated. The
+Gateway no longer routes or gates by it; at startup it only logs how many listed
+IDs are not on the ledger's partner track. Keep it set until every Gateway
+colour runs ledger tracks, so a rollback to an older image keeps its partners.
+
+## 3. Open-track ceilings (Gateway)
+
+`seller_marketplace.open_daily_ceiling_usd` caps what one credential group (the
+key fingerprint, until R008 provider-account binding ships) serves to buyers
+per UTC day, by the seller's trust level:
+
+```yaml
+seller_marketplace:
+  open_daily_ceiling_usd:
+    new: 25
+    established: 150
+    trusted: 0      # 0 = no level ceiling
+```
+
+Unset levels take these launch defaults; a set value must be 0 or at least 1.
+Partners have no level ceiling. An offer's own `cap_daily_usd` still applies;
+the lower of the two wins. Spend per credential group is counted at request
+close against the leased key, so deleting and re-listing the same key, even
+mid-request, never resets it. Because spend lands at close, a ceiling-bound
+group also runs at most 4 requests at once across all its offers, per
+Gateway process (two colours in overlap allow 4 each).
+
+Until R008 provider-account binding ships, each key is its own group: an open
+seller with several keys on one provider account gets one ceiling per key.
+Payout caps still bound what can be withdrawn.
+
+## 4. The self_serve startup gate
+
+With `self_serve: true`, Gateway startup calls
+`GET /internal/seller-ledger/config` and requires:
+
+- ledger `hold_hours.new > 0` and `hold_hours.established > 0`, and
+- Gateway `open_daily_ceiling_usd.new > 0` and `.established > 0`.
+
+If the ledger does not answer or any value fails, the Gateway logs
+`CRITICAL: seller_marketplace.self_serve forced off` and runs partner-only.
+`scripts/check_tee_compose.py` also refuses a prod compose that sets
+`self_serve: true` without `new` and `established` ceilings of at least 1.
+The gate runs only at startup: after a forced-off start, fix the cause and
+restart that colour.
+
+While `self_serve` is off (configured or forced), only sellers on the ledger
+partner track may discover, create, re-check or resume offers
+(`403 seller_self_serve_closed` otherwise), and routing skips every other
+seller.
+
+## 5. Checks after a Gateway rollout
+
+- Gateway logs show no `CRITICAL: seller_marketplace.self_serve forced off`
+  unless intended.
+- `GET /v1/seller/providers` reports the expected `self_serve`.
+- A partner's `GET /v1/seller/offers` shows `"track": "partner"` and
+  `"trust_level": null`; an open seller's shows its level and
+  `effective_cap_usd`.
+- `gateway_seller_book_accounts_errors_total` is not growing and
+  `gateway_seller_book_last_accounts_age_seconds` stays near the reload
+  interval. Account read failures also log a WARN.
+
+During a Coordinator outage the last accounts snapshot stands. Sellers it never
+covered stay unroutable. Once it is older than 3 reload intervals (at least 5
+minutes), partners keep their track and every open seller routes at level
+`new`.
+
+## 6. Rollback
+
+Repin the previous Gateway image. Older images ignore
+`open_daily_ceiling_usd` and gate by `partner_accounts` again. The new spend
+table is created outside the versioned seller DB migrations, so an older image
+still opens the shared seller DB and ignores it; while an older colour serves,
+its spend is not counted toward group ceilings.

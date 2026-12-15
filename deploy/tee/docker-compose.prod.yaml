@@ -208,6 +208,14 @@ x-malibu-templates:
       proxy_url: env:MALIBU_SELLER_EGRESS_PROXY_URL
       self_serve: true
       partner_accounts: env:MALIBU_SELLER_PARTNER_ACCOUNTS
+      # SPEC-056-R007 open-track daily ceilings per credential group (USD;
+      # 0 = none). Gateway images before R007 ignore this key; newer ones
+      # force self_serve off unless the R006 item 7 gate passes (ledger
+      # holds readable and > 0, and these new and established ceilings >= 1).
+      open_daily_ceiling_usd:
+        new: 25
+        established: 150
+        trusted: 0
 
     # Daily quota-refill email (malibu-core#208). The Resend key and the
     # unsubscribe HMAC secret come from the encrypted env (required on the

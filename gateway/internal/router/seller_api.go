@@ -42,11 +42,11 @@ type SellerMarket struct {
 	Prober *sellermarket.Prober
 	Ledger *sellermarket.LedgerClient
 	Client *http.Client // isolated seller egress for routed requests
-	// PartnersOnly and Partners are the SPEC-056-R006 self-serve switch
-	// (PartnersOnly = !seller_marketplace.self_serve): while it is set, only
-	// accounts in Partners may list offers and have them routed.
+	// PartnersOnly is the SPEC-056-R006 self-serve switch (PartnersOnly =
+	// !seller_marketplace.self_serve after the startup gate): while it is
+	// set, only sellers on the ledger's partner track (R007, read through
+	// Book) may list offers and have them routed.
 	PartnersOnly bool
-	Partners     map[string]struct{}
 
 	probeMu   sync.Mutex
 	probeHits map[string][]time.Time
@@ -77,14 +77,28 @@ func (s *Server) SetSellerMarket(sm *SellerMarket) {
 }
 
 // MayList reports whether a seller account may discover, list, re-check or
-// resume offers and have them routed: always when self-serve is open,
-// otherwise only partner accounts.
+// resume offers: always when self-serve is open, otherwise only sellers the
+// last good ledger read put on the partner track (fail closed).
 func (sm *SellerMarket) MayList(sellerAccountID string) bool {
 	if !sm.PartnersOnly {
 		return true
 	}
-	_, ok := sm.Partners[sellerAccountID]
-	return ok
+	a, ok := sm.Book.Account(sellerAccountID)
+	return ok && a.Track == sellermarket.SellerTrackPartner
+}
+
+// sellerStanding is the seller's R007 track and trust level (null for a
+// partner) and the level's daily ceiling in credits (0 = none). A seller no
+// good ledger read covered has null track and level.
+func (sm *SellerMarket) sellerStanding(sellerAccountID string) (track, level *string, ceiling int64) {
+	a, ok := sm.Book.Account(sellerAccountID)
+	if !ok {
+		return nil, nil, 0
+	}
+	if l := a.Level(); l != "" {
+		level = &l
+	}
+	return &a.Track, level, sm.Book.CeilingCredits(sellerAccountID)
 }
 
 // allowProbe is a per-seller and per-IP sliding-minute budget for live
@@ -480,14 +494,38 @@ type sellerOfferView struct {
 	TodaySpentUSD  float64 `json:"today_spent_usd"`
 	PayoutAddress  string  `json:"payout_address,omitempty"`
 	UpstreamModel  string  `json:"upstream_model,omitempty"` // always empty: hides the embedded field from sellers
+	// Track, TrustLevel (null for a partner) and EffectiveCapUSD, the lower
+	// of cap_daily_usd and the level's ceiling (null = uncapped), per R007.
+	Track           *string  `json:"track"`
+	TrustLevel      *string  `json:"trust_level"`
+	EffectiveCapUSD *float64 `json:"effective_cap_usd"`
 }
 
-func offerView(o sellermarket.Offer, day, payout string) sellerOfferView {
+func offerView(sm *SellerMarket, o sellermarket.Offer, day, payout string) sellerOfferView {
 	spent := o.DailySpentCredits
 	if o.DailySpentDay != day {
 		spent = 0
 	}
-	return sellerOfferView{Offer: o, CostMultiplier: bpsFactor(o.EffectiveCostBps()), CapDailyUSD: creditsUSD(o.CapDailyCredits), TodaySpentUSD: creditsUSD(spent), PayoutAddress: payout}
+	v := sellerOfferView{Offer: o, CostMultiplier: bpsFactor(o.EffectiveCostBps()), CapDailyUSD: creditsUSD(o.CapDailyCredits), TodaySpentUSD: creditsUSD(spent), PayoutAddress: payout}
+	var ceiling int64
+	v.Track, v.TrustLevel, ceiling = sm.sellerStanding(o.SellerAccountID)
+	if c := effectiveCap(o.CapDailyCredits, ceiling); c > 0 {
+		usd := creditsUSD(c)
+		v.EffectiveCapUSD = &usd
+	}
+	return v
+}
+
+// effectiveCap is the lower positive of an offer cap and a level ceiling
+// (0 = uncapped).
+func effectiveCap(capCredits, ceiling int64) int64 {
+	switch {
+	case capCredits <= 0:
+		return max(ceiling, 0)
+	case ceiling <= 0:
+		return capCredits
+	}
+	return min(capCredits, ceiling)
 }
 
 func (s *Server) handleSellerListOffers(w http.ResponseWriter, r *http.Request, sm *SellerMarket, a sellerAuth) {
@@ -500,7 +538,7 @@ func (s *Server) handleSellerListOffers(w http.ResponseWriter, r *http.Request, 
 	day := s.now().UTC().Format(time.DateOnly)
 	views := make([]sellerOfferView, 0, len(offers))
 	for _, o := range offers {
-		views = append(views, offerView(o, day, payout))
+		views = append(views, offerView(sm, o, day, payout))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"offers": views, "payout_address": payout})
 }
@@ -633,7 +671,7 @@ func (s *Server) handleSellerCreateOffers(w http.ResponseWriter, r *http.Request
 			continue
 		}
 		refreshSellerOffer(r, sm, o.ID)
-		created = append(created, offerView(o, day, bound))
+		created = append(created, offerView(sm, o, day, bound))
 	}
 	if !bulk {
 		if len(failures) > 0 {
@@ -827,7 +865,7 @@ func (s *Server) handleSellerOfferItem(w http.ResponseWriter, r *http.Request, s
 		sm.Book.Invalidate(id)
 		refreshSellerOffer(r, sm, id)
 		payout, _ := boundWallet(r.Context(), sm, a.AccountID)
-		writeJSON(w, http.StatusOK, offerView(o, day, payout))
+		writeJSON(w, http.StatusOK, offerView(sm, o, day, payout))
 	case action == "" && r.Method == http.MethodDelete:
 		err := sm.Store.DeleteOffer(r.Context(), a.AccountID, id)
 		if errors.Is(err, sellermarket.ErrOfferNotFound) {

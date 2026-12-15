@@ -14,6 +14,7 @@ import {
   checkFeeMultiplier,
   checkSpendableBalance,
   classifyRunnerError,
+  estimateOpenFeeWei,
   feeMultiplierToFixedU128,
   flopToWeiBigInt,
   formatHashValue,
@@ -34,6 +35,79 @@ test("checkSpendableBalance enforces escrow plus safety floor", () => {
 
   const exact = checkSpendableBalance(55_000_000_000_000_000_000n, 5, 50);
   assert.equal(exact.ok, true);
+});
+
+test("checkSpendableBalance also reserves the estimated open fee", () => {
+  const ONE = 1_000_000_000_000_000_000n;
+  // 1 FLOP covers 0.3 escrow + 0.1 floor, but not a 0.9 FLOP open fee on top.
+  const withoutFee = checkSpendableBalance(ONE, 0.3, 0.1);
+  assert.equal(withoutFee.ok, true);
+  const withFee = checkSpendableBalance(ONE, 0.3, 0.1, 900_000_000_000_000_000n);
+  assert.equal(withFee.ok, false);
+  assert.equal(withFee.requiredWei, 1_300_000_000_000_000_000n);
+  assert.throws(() => checkSpendableBalance(ONE, 0.3, 0.1, -1n));
+});
+
+function feeApi(fees) {
+  const tx = {};
+  for (const [name, fee] of Object.entries(fees)) {
+    const call = () => ({
+      paymentInfo: async () => {
+        if (fee instanceof Error) throw fee;
+        return { partialFee: { toString: () => String(fee) } };
+      },
+    });
+    call.meta = { args: [{ type: { toString: () => "u128" } }] };
+    tx[name] = call;
+  }
+  return { tx: { computeChannel: tx }, createType: () => 0 };
+}
+
+test("estimateOpenFeeWei takes the worst open variant plus 20% margin", async () => {
+  const api = feeApi({ openChannel: 900n, openChannelWithOffer: 1000n, openChannelWithProfiledOffer: new Error("boom") });
+  assert.equal(await estimateOpenFeeWei(api, "5Addr"), 1200n);
+  assert.equal(await estimateOpenFeeWei(feeApi({ openChannel: new Error("x") }), "5Addr"), null);
+  assert.equal(await estimateOpenFeeWei({ tx: {} }, "5Addr"), null);
+});
+
+test("executeRunnerInput refuses to open when balance cannot cover escrow, floor and open fee", async () => {
+  let factoryCalled = false;
+  const api = {
+    ...feeApi({ openChannelWithOffer: 900_000_000_000_000_000n }),
+    query: {
+      system: { account: async () => ({ data: { free: 1_000_000_000_000_000_000n, frozen: 0n } }) },
+      transactionPayment: { nextFeeMultiplier: async () => 1_000_000_000_000_000_000n },
+    },
+  };
+  const out = await executeRunnerInput(
+    {
+      network: "testnet",
+      rpcUrl: "wss://testnet.flop.network",
+      miner: "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY",
+      endpoint: "https://miner.example.invalid",
+      model: "qwen/qwen3-14b",
+      escrowFlop: 0.3,
+      balanceFloorFlop: 0.1,
+      maxFeeMultiplier: 1.5,
+      chat: { messages: [{ role: "user", content: "hello" }] },
+    },
+    {
+      signer: { address: "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY" },
+      keyring: { Keyring: class {} },
+      utilCrypto: { cryptoWaitReady: async () => true },
+      sdk: {
+        getFlopNetworkProfile: () => ({ rpc: "wss://testnet.flop.network" }),
+        FlopClient: { createWithKeypair: async () => ({ api, disconnect: async () => {} }) },
+      },
+      runtimeFactory: async () => {
+        factoryCalled = true;
+        throw new Error("must not open a channel");
+      },
+    },
+  );
+  assert.equal(out.ok, false);
+  assert.equal(out.code, "insufficient_balance");
+  assert.equal(factoryCalled, false);
 });
 
 test("checkFeeMultiplier rejects spikes above configured threshold", () => {

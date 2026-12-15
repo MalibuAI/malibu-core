@@ -37,6 +37,12 @@ func (s *Server) sellerMetricsPrometheus() string {
 	counter("gateway_seller_routed_served_total", "Routed requests served by a seller offer.", sellerMetrics.served.Load())
 	counter("gateway_seller_routed_fallthrough_total", "Seller offer attempts that fell through to Malibu.", sellerMetrics.fellThrough.Load())
 	counter("gateway_seller_book_writes_dropped_total", "Seller health/spend writes dropped because the queue was full.", sellerMetrics.queueDropped.Load())
+	counter("gateway_seller_key_reports_received_total", "Well-formed stolen-key reports accepted (SPEC-056 R009).", sellerReportMetrics.received.Load())
+	counter("gateway_seller_key_report_cases_opened_total", "Stolen-key report cases opened, one per seller that held the key.", sellerReportMetrics.opened.Load())
+	counter("gateway_seller_key_reports_frozen_total", "Sellers frozen by a stolen-key report.", sellerReportMetrics.frozen.Load())
+	counter("gateway_seller_key_reports_paged_total", "Stolen-key report cases paged for operator review (partner, imported key, or freeze still failing after an hour).", sellerReportMetrics.paged.Load())
+	counter("gateway_seller_key_reports_record_failed_total", "Stolen-key reports that could not be recorded after retries (lost; check the log).", sellerReportMetrics.recordFailed.Load())
+	counter("gateway_seller_key_report_freeze_retries_total", "Freeze attempts that failed and will be retried.", sellerReportMetrics.freezeRetry.Load())
 	if sm == nil || sm.Book == nil {
 		return b.String()
 	}

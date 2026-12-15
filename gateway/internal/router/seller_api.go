@@ -48,10 +48,11 @@ type SellerMarket struct {
 	// Book) may list offers and have them routed.
 	PartnersOnly bool
 
-	probeMu   sync.Mutex
-	probeHits map[string][]time.Time
-	withdraws map[string][]time.Time // withdraw budgets, apart from probes
-	verified  map[string]time.Time   // recent passing probes, by account+key+model
+	probeMu    sync.Mutex
+	probeHits  map[string][]time.Time
+	withdraws  map[string][]time.Time // withdraw budgets, apart from probes
+	reportWork reportWorker
+	verified   map[string]time.Time // recent passing probes, by account+key+model
 }
 
 // WithSellerMarket enables the seller marketplace (see SetSellerMarket).
@@ -167,7 +168,9 @@ func (s *Server) mountSellerRoutes(mux *http.ServeMux) {
 	route("/v1/seller/providers", http.MethodGet)
 	route("/v1/seller/auth/challenge", http.MethodPost)
 	route("/v1/seller/auth/keys", http.MethodPost)
-	// Operator R008 deny list (operator bearer).
+	route("/v1/seller/reports/stolen-key", http.MethodPost)
+	// Operator R008 deny list and R009 report cases (operator bearer).
+	mux.HandleFunc("/admin/seller/reports", s.handleAdminSellerReports)
 	mux.HandleFunc("/admin/seller/denylist", s.handleAdminSellerDenylist)
 	mux.HandleFunc("/admin/seller/denylist/remove", s.handleAdminSellerDenylistRemove)
 	route("/v1/seller/discover", http.MethodPost)
@@ -219,6 +222,9 @@ func (s *Server) sellerRoute(methods []string) http.Handler {
 			return
 		case "auth/keys":
 			s.handleSellerMintKey(w, r, sm)
+			return
+		case "reports/stolen-key":
+			s.handleSellerStolenKeyReport(w, r, sm)
 			return
 		}
 		a, ok := s.authenticateSeller(w, r, sm)
@@ -390,8 +396,13 @@ func (s *Server) resolveSellerProvider(providerID, region string) (sellermarket.
 }
 
 func decodeSellerJSON(w http.ResponseWriter, r *http.Request, dst any, optional bool) bool {
-	raw, err := io.ReadAll(io.LimitReader(r.Body, sellerMaxBodyBytes+1))
-	if err == nil && len(raw) <= sellerMaxBodyBytes {
+	return decodeSellerJSONMax(w, r, dst, optional, sellerMaxBodyBytes)
+}
+
+// decodeSellerJSONMax decodes one strict JSON object of at most limit bytes.
+func decodeSellerJSONMax(w http.ResponseWriter, r *http.Request, dst any, optional bool, limit int) bool {
+	raw, err := io.ReadAll(io.LimitReader(r.Body, int64(limit)+1))
+	if err == nil && len(raw) <= limit {
 		if optional && len(bytes.TrimSpace(raw)) == 0 {
 			return true
 		}

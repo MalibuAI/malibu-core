@@ -90,7 +90,8 @@ RETURNING seller_account_id`, OfferStatusReported, formatFixedTime(now), fp)
 func denyTx(ctx context.Context, conn *sql.Conn, fp, source string, now time.Time) error {
 	_, err := conn.ExecContext(ctx, `
 INSERT INTO seller_credential_denylist (key_fingerprint, source, created_at) VALUES (?1, ?2, ?3)
-ON CONFLICT(key_fingerprint) DO UPDATE SET source = excluded.source, created_at = excluded.created_at, removed_at = '', removed_reason = ''`, fp, source, formatFixedTime(now))
+ON CONFLICT(key_fingerprint) DO UPDATE SET source = excluded.source, created_at = excluded.created_at, removed_at = '', removed_reason = ''
+WHERE seller_credential_denylist.removed_at != ''`, fp, source, formatFixedTime(now))
 	return err
 }
 

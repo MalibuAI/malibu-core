@@ -315,6 +315,16 @@ func OpenStore(ctx context.Context, path string) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("create seller deny list table: %w", err)
 	}
+	if _, err := db.ExecContext(ctx, reportSchema); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("create seller report tables: %w", err)
+	}
+	// Every key listed so far has a holder row, so a later delete cannot
+	// hide it from a stolen-key report (R009).
+	if _, err := db.ExecContext(ctx, `INSERT INTO seller_key_holders (key_fingerprint, seller_account_id, first_seen_at) SELECT key_fingerprint, seller_account_id, MIN(created_at) FROM seller_offers GROUP BY key_fingerprint, seller_account_id ON CONFLICT DO NOTHING`); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("backfill seller key holders: %w", err)
+	}
 	return s, nil
 }
 
@@ -559,12 +569,12 @@ func applyOfferPatch(o *Offer, patch OfferPatch) error {
 		if o.Status == OfferStatusChronicFailure {
 			return fmt.Errorf("%w: retired offers must pass check-again before reactivation", ErrInvalidOffer)
 		}
-		if o.Status == OfferStatusReported {
-			return ErrCredentialReported
-		}
 		st := strings.TrimSpace(*patch.Status)
 		if st != OfferStatusActive && st != OfferStatusInactive {
 			return fmt.Errorf("%w: status must be active or inactive", ErrInvalidOffer)
+		}
+		if o.Status == OfferStatusReported {
+			return ErrCredentialReported
 		}
 		o.Status = st
 	}
@@ -573,14 +583,23 @@ func applyOfferPatch(o *Offer, patch OfferPatch) error {
 
 // DeleteOffer removes an offer owned by sellerAccountID.
 func (s *Store) DeleteOffer(ctx context.Context, sellerAccountID, offerID string) error {
-	res, err := s.db.ExecContext(ctx, `DELETE FROM seller_offers WHERE id = ? AND seller_account_id = ?`, offerID, sellerAccountID)
-	if err != nil {
+	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		var fp string
+		err := conn.QueryRowContext(ctx, `SELECT key_fingerprint FROM seller_offers WHERE id = ? AND seller_account_id = ?`, offerID, sellerAccountID).Scan(&fp)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrOfferNotFound
+		}
+		if err != nil {
+			return err
+		}
+		// Keep who held the key: deleting an offer must not escape a later
+		// stolen-key report (R009).
+		if err := recordKeyHolderTx(ctx, conn, fp, sellerAccountID, time.Now().UTC()); err != nil {
+			return err
+		}
+		_, err = conn.ExecContext(ctx, `DELETE FROM seller_offers WHERE id = ? AND seller_account_id = ?`, offerID, sellerAccountID)
 		return err
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return ErrOfferNotFound
-	}
-	return nil
+	})
 }
 
 // AddOfferDailySpend adds deltaCredits to the daily spend, returning the stored

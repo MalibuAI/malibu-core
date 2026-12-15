@@ -267,7 +267,7 @@ func (s *Server) workSellerReports(ctx context.Context, sm *SellerMarket) {
 		if err != nil || !won {
 			continue
 		}
-		status, lastErr := sellermarket.ReportActionDone, ""
+		status, lastErr, page, frozen := sellermarket.ReportActionDone, "", "", false
 		switch a.Action {
 		case sellermarket.ReportActionFreeze:
 			fctx, cancel := context.WithTimeout(ctx, sellerReportFreezeTimeout)
@@ -276,34 +276,40 @@ func (s *Server) workSellerReports(ctx context.Context, sm *SellerMarket) {
 			created, _ := time.Parse(time.RFC3339Nano, a.CreatedAt)
 			switch {
 			case err == nil:
-				sellerReportMetrics.frozen.Add(1)
-				slog.Warn("seller frozen by stolen-key report; operator review required", "case_id", a.CaseID, "seller_account_id", a.SellerAccountID)
+				frozen = true
 			case errors.Is(err, sellermarket.ErrFreezeOperatorOnly):
-				s.pageSellerReport(a, "partner")
-				status, lastErr = sellermarket.ReportActionNeedsReview, "partner: no automatic freeze"
+				page, status, lastErr = "partner", sellermarket.ReportActionNeedsReview, "partner: no automatic freeze"
 			case permanentFreezeError(err):
-				s.pageSellerReport(a, "freeze_refused")
-				status, lastErr = sellermarket.ReportActionNeedsReview, "freeze refused: "+err.Error()
+				page, status, lastErr = "freeze_refused", sellermarket.ReportActionNeedsReview, "freeze refused: "+err.Error()
 			case !created.IsZero() && s.now().UTC().Sub(created) >= sellerReportPageAfter:
-				s.pageSellerReport(a, "freeze_failed")
-				status, lastErr = sellermarket.ReportActionNeedsReview, "freeze kept failing: "+err.Error()
+				page, status, lastErr = "freeze_failed", sellermarket.ReportActionNeedsReview, "freeze kept failing: "+err.Error()
 			default:
 				sellerReportMetrics.freezeRetry.Add(1)
 				status, lastErr = sellermarket.ReportActionPending, err.Error()
 			}
 		default:
-			s.pageSellerReport(a, "imported_key")
-			status, lastErr = sellermarket.ReportActionNeedsReview, "key was imported by an operator: no automatic freeze"
+			page, status, lastErr = "imported_key", sellermarket.ReportActionNeedsReview, "key was imported by an operator: no automatic freeze"
 		}
+		// Record the outcome before telling anyone: if the write fails the
+		// case stays pending and the next pass repeats it (the Coordinator
+		// freeze is idempotent per case_id), so nothing pages twice.
 		fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		if err := sm.Store.FinishReportAction(fctx, a.CaseID, status, lastErr); err != nil {
-			slog.Error("seller report case not recorded", "case_id", a.CaseID, "error", err)
-		}
+		err = sm.Store.FinishReportAction(fctx, a.CaseID, status, lastErr)
 		cancel()
+		if err != nil {
+			slog.Error("seller report case not recorded; it will be retried", "case_id", a.CaseID, "error", err)
+			continue
+		}
+		if frozen {
+			sellerReportMetrics.frozen.Add(1)
+			slog.Warn("seller frozen by stolen-key report; operator review required", "case_id", a.CaseID, "seller_account_id", a.SellerAccountID)
+		}
+		if page != "" {
+			s.pageSellerReport(a, page)
+		}
 	}
 }
 
-// permanentFreezeError is a Coordinator 4xx that a retry cannot fix.
 func permanentFreezeError(err error) bool {
 	var fe *sellermarket.FreezeError
 	return errors.As(err, &fe) && fe.Status >= 400 && fe.Status < 500 && fe.Status != http.StatusRequestTimeout && fe.Status != http.StatusTooManyRequests

@@ -119,17 +119,27 @@ func TestOrderBookSkipsDeniedKeys(t *testing.T) {
 	if _, err := s.ImportDenied(ctx, []string{"fpleak"}, clk.now()); err != nil {
 		t.Fatal(err)
 	}
+	// The import route reloads the book.
+	if err := b.Reload(ctx); err != nil {
+		t.Fatal(err)
+	}
 	// An older image sets the offer back to active.
 	if _, err := s.db.ExecContext(ctx, `UPDATE seller_offers SET status = 'active' WHERE id = 'off_1'`); err != nil {
 		t.Fatal(err)
 	}
-	for name, step := range map[string]func() error{
-		"refresh": func() error { return b.Refresh(ctx, "off_1") },
-		"success": func() error { return b.RecordSuccess(ctx, "off_1") },
-		"failure": func() error { _, err := b.RecordFailure(ctx, "off_1", 500, "x"); return err },
-		"reload":  func() error { return b.Reload(ctx) },
-	} {
-		if err := step(); err != nil {
+	steps := []struct {
+		name string
+		run  func() error
+	}{
+		{"success", func() error { return b.RecordSuccess(ctx, "off_1") }},
+		{"failure", func() error { _, err := b.RecordFailure(ctx, "off_1", 500, "x"); return err }},
+		{"success after failure", func() error { return b.RecordSuccess(ctx, "off_1") }},
+		{"refresh", func() error { return b.Refresh(ctx, "off_1") }},
+		{"reload", func() error { return b.Reload(ctx) }},
+	}
+	for _, st := range steps {
+		name := st.name
+		if err := st.run(); err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
 		if got := ids(b.SelectOffers([]string{"gpt-5.1"}, "")); len(got) != 0 {

@@ -3,6 +3,7 @@ package billing
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"reflect"
@@ -23,6 +24,9 @@ func setupRealGenesisBillingDB(t *testing.T) (*sql.DB, *sql.DB) {
 		t.Fatalf("open requestlog store: %v", err)
 	}
 	t.Cleanup(func() { _ = reqStore.Close() })
+	if err := reqStore.MigrateIndexes(context.Background()); err != nil {
+		t.Fatalf("migrate requestlog indexes: %v", err)
+	}
 
 	if _, err := NewStore(reqStore.DB()); err != nil {
 		t.Fatalf("init billing store: %v", err)
@@ -218,7 +222,26 @@ func TestQueryGenesisPaidCredits_PKFirstQueryPlanUnanalyzed(t *testing.T) {
 		t.Fatalf("expected rollup tables present: %+v", flags)
 	}
 
-	planQuery := `EXPLAIN QUERY PLAN
+	explain := func(label, q string, args ...any) string {
+		rows, err := readDB.QueryContext(ctx, "EXPLAIN QUERY PLAN "+q, args...)
+		if err != nil {
+			t.Fatalf("%s EXPLAIN QUERY PLAN: %v", label, err)
+		}
+		defer rows.Close()
+		var lines []string
+		for rows.Next() {
+			var id, parent, notused int
+			var detail string
+			if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+				t.Fatalf("%s scan plan: %v", label, err)
+			}
+			lines = append(lines, detail)
+		}
+		return strings.Join(lines, "\n")
+	}
+
+	// 1. Hourly window query must use MATERIALIZE target_ids -> idx_lrc_recovery_ts_id + INTEGER PRIMARY KEY.
+	windowPlan := explain("window", `
 WITH target_ids AS MATERIALIZED (
     SELECT id
       FROM ledger_request_credits
@@ -239,30 +262,92 @@ SELECT lrc.id, lrc.provider_id, rl.account_id, lrc.ts_utc, lrc.provider_credits
  WHERE COALESCE(lrc.fault_flag, 'none') = 'none'
    AND COALESCE(lrc.rewards_excluded, 0) = 0
    AND COALESCE(lrc.positive_verification_excluded, 0) = 0
-   AND lrc.provider_credits > 0`
+   AND lrc.provider_credits > 0`, "2026-12-15T00:00:00.000000000Z", "2026-12-15T01:00:00.000000000Z")
+	if !strings.Contains(windowPlan, "MATERIALIZE target_ids") ||
+		!strings.Contains(windowPlan, "idx_lrc_recovery_ts_id") ||
+		!strings.Contains(windowPlan, "INTEGER PRIMARY KEY") ||
+		strings.Contains(windowPlan, "idx_lrc_quarantine") {
+		t.Fatalf("unexpected window plan:\n%s", windowPlan)
+	}
 
-	rows, err := readDB.QueryContext(ctx, planQuery, "2026-12-15T00:00:00.000000000Z", "2026-12-15T01:00:00.000000000Z")
-	if err != nil {
-		t.Fatalf("EXPLAIN QUERY PLAN: %v", err)
+	// 2. nextMaturity must CROSS JOIN lqr via idx_lqr_request_latest without scanning idx_lqr_kind_created or auto-indexing.
+	maturityPlan := explain("nextMaturity", `
+WITH target_ids AS MATERIALIZED (
+    SELECT id
+      FROM ledger_request_credits
+     WHERE ts_utc >= ? AND ts_utc < ?
+)
+SELECT COALESCE(MIN(lqr.force_credit_matures_at_utc), '')
+  FROM target_ids t
+  CROSS JOIN ledger_quarantine_resolutions lqr
+ WHERE lqr.request_credit_id = t.id
+   AND lqr.resolution_kind = 'force_credit'
+   AND lqr.force_credit_matures_at_utc IS NOT NULL
+   AND lqr.force_credit_matures_at_utc > ?`, "2026-12-15T00:00:00.000000000Z", "2026-12-15T01:00:00.000000000Z", "2026-12-15T00:30:00.000Z")
+	if !strings.Contains(maturityPlan, "idx_lqr_request_latest") ||
+		strings.Contains(maturityPlan, "idx_lqr_kind_created") ||
+		strings.Contains(maturityPlan, "AUTOMATIC COVERING INDEX") {
+		t.Fatalf("unexpected nextMaturity plan:\n%s", maturityPlan)
 	}
-	defer rows.Close()
-	var lines []string
-	for rows.Next() {
-		var id, parent, notused int
-		var detail string
-		if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
-			t.Fatalf("scan plan: %v", err)
-		}
-		lines = append(lines, detail)
+
+	// 3. routed_billing_charges delta must materialize new_charges and seek lrc by request_id.
+	routedPlan := explain("routedDelta", `
+WITH new_charges AS MATERIALIZED (
+    SELECT request_id
+      FROM routed_billing_charges
+     WHERE charge_id > ?
+)
+SELECT DISTINCT COALESCE(`+earningsHourKeySQL("lrc.ts_utc")+`, '')
+  FROM new_charges nc
+  JOIN ledger_request_credits lrc
+    ON lrc.request_id = nc.request_id`, int64(0))
+	if !strings.Contains(routedPlan, "MATERIALIZE new_charges") ||
+		!strings.Contains(routedPlan, "sqlite_autoindex_ledger_request_credits_1") ||
+		strings.Contains(routedPlan, "SCAN lrc") {
+		t.Fatalf("unexpected routedDelta plan:\n%s", routedPlan)
 	}
-	plan := strings.Join(lines, "\n")
-	if !strings.Contains(plan, "MATERIALIZE target_ids") ||
-		!strings.Contains(plan, "idx_lrc_recovery_ts_id") ||
-		!strings.Contains(plan, "INTEGER PRIMARY KEY") {
-		t.Fatalf("expected MATERIALIZE target_ids + idx_lrc_recovery_ts_id + INTEGER PRIMARY KEY, got:\n%s", plan)
+
+	// 4. allowance_request_splits delta must materialize new_splits and seek lrc by primary key tuple.
+	allowancePlan := explain("allowanceDelta", `
+WITH new_splits AS MATERIALIZED (
+    SELECT request_id, attempt_n, provider_id
+      FROM allowance_request_splits
+     WHERE rowid > ?
+)
+SELECT DISTINCT COALESCE(`+earningsHourKeySQL("lrc.ts_utc")+`, '')
+  FROM new_splits ns
+  JOIN ledger_request_credits lrc
+    ON lrc.request_id = ns.request_id
+   AND lrc.attempt_n = ns.attempt_n
+   AND lrc.provider_id = ns.provider_id`, int64(0))
+	if !strings.Contains(allowancePlan, "MATERIALIZE new_splits") ||
+		!strings.Contains(allowancePlan, "sqlite_autoindex_ledger_request_credits_1") ||
+		strings.Contains(allowancePlan, "SCAN lrc") {
+		t.Fatalf("unexpected allowanceDelta plan:\n%s", allowancePlan)
 	}
-	if strings.Contains(plan, "idx_lrc_quarantine") {
-		t.Fatalf("planner must NOT select idx_lrc_quarantine:\n%s", plan)
+
+	// 5. prepaid_holds change-log delta must materialize changed and seek request_log + lrc without scanning either.
+	phPlan := explain("prepaidHoldsDelta", `
+WITH changed AS MATERIALIZED (
+    SELECT DISTINCT account_id, external_request_id
+      FROM genesis_paid_credits_ph_changes
+     WHERE seq > ?
+)
+SELECT DISTINCT COALESCE(`+earningsHourKeySQL("lrc.ts_utc")+`, '')
+  FROM changed ch
+  JOIN request_log rl
+    ON rl.external_request_id = ch.external_request_id
+   AND rl.account_id = ch.account_id
+   AND rl.external_request_id IS NOT NULL
+   AND rl.account_id IS NOT NULL
+  JOIN ledger_request_credits lrc
+    ON lrc.request_id = rl.request_id`, int64(0))
+	if !strings.Contains(phPlan, "MATERIALIZE changed") ||
+		!strings.Contains(phPlan, "sqlite_autoindex_ledger_request_credits_1") ||
+		strings.Contains(phPlan, "SCAN rl") ||
+		strings.Contains(phPlan, "SCAN lrc") ||
+		(!strings.Contains(phPlan, "idx_request_log_account_external_request_id") && !strings.Contains(phPlan, "idx_request_log_external_request_id")) {
+		t.Fatalf("unexpected prepaidHoldsDelta plan:\n%s", phPlan)
 	}
 }
 
@@ -296,7 +381,7 @@ INSERT INTO ledger_request_credits (request_id, attempt_n, provider_id, ts_utc, 
 		t.Fatalf("seed rows: %v", err)
 	}
 
-	cache := NewGenesisPaidCreditsCache(func() time.Time { return now })
+	cache := NewGenesisPaidCreditsCache()
 	cache.chunkPause = 0
 
 	got, err := cache.Query(ctx, readDB, seasonStart)
@@ -419,7 +504,7 @@ INSERT INTO ledger_request_credits (request_id, attempt_n, provider_id, ts_utc, 
 		t.Fatalf("seed subsecond rows: %v", err)
 	}
 
-	cache := NewGenesisPaidCreditsCache(nil)
+	cache := NewGenesisPaidCreditsCache()
 	cache.chunkPause = 0
 	got, err := cache.Query(ctx, readDB, seasonStart)
 	if err != nil {
@@ -508,7 +593,7 @@ INSERT INTO ledger_quarantine_resolutions (request_credit_id, resolution_kind, o
 		t.Fatalf("seed future force_credit: %v", err)
 	}
 
-	cache := NewGenesisPaidCreditsCache(nil)
+	cache := NewGenesisPaidCreditsCache()
 	cache.chunkPause = 0
 
 	rows, err := cache.Query(ctx, readDB, seasonStart)
@@ -621,7 +706,7 @@ INSERT INTO ledger_request_credits (request_id, attempt_n, provider_id, ts_utc, 
 		}
 	}
 
-	cache := NewGenesisPaidCreditsCache(nil)
+	cache := NewGenesisPaidCreditsCache()
 	cache.chunkPause = 0
 
 	rows, err := cache.Query(ctx, readDB, seasonStart)
@@ -686,7 +771,7 @@ INSERT INTO ledger_request_credits (request_id, attempt_n, provider_id, ts_utc, 
 		t.Fatalf("seed rows: %v", err)
 	}
 
-	cache := NewGenesisPaidCreditsCache(nil)
+	cache := NewGenesisPaidCreditsCache()
 	cache.chunkPause = 200 * time.Millisecond
 
 	// Timeout mid-bootstrap between hour 1 and hour 2: hour 1 stays cached!
@@ -724,5 +809,236 @@ INSERT INTO ledger_request_credits (request_id, attempt_n, provider_id, ts_utc, 
 	}
 	if len(cache.buckets) != 0 {
 		t.Fatalf("expected cache buckets cleared on missing core table, got %d", len(cache.buckets))
+	}
+}
+
+func TestQueryGenesisPaidCreditsCache_AdditionalAuxAndFallbackInvalidations(t *testing.T) {
+	readDB, writeDB := setupRealGenesisBillingDB(t)
+	ctx := context.Background()
+	seasonStart := time.Date(2026, 12, 7, 0, 0, 0, 0, time.UTC)
+
+	_, err := writeDB.Exec(`
+INSERT INTO provider_ownership (provider_id, github_user_id, claimed_at) VALUES
+  ('prov_1', 401, '2026-12-01T00:00:00Z');
+INSERT INTO allowance_refresh_runs (day, budget_credits, credits_per_malibu, per_account_cap_credits, stake_source, total_stake_units, total_raw_credits, total_granted_credits, scale_ppm, account_count, created_at_utc) VALUES
+  ('2026-12-10', 1000000, 1000, 250000, 'test', 1000, 1000, 1000, 1000000, 1, '2026-12-10T00:00:00Z');
+INSERT INTO request_log (ts_utc, request_id, attempt_n, external_request_id, account_id, model, latency_ms, routing_ms, status, stream) VALUES
+  ('2026-12-08T10:00:00.000000000Z', 'req-rl-del',   0, 'ext-rl-del',   'acct_1', 'qwen3-32b', 100, 5, 200, 0),
+  ('2026-12-09T10:00:00.000000000Z', 'req-rl-upd',   0, 'ext-rl-upd',   'acct_1', 'qwen3-32b', 100, 5, 200, 0),
+  ('2026-12-10T10:00:00.000000000Z', 'req-lrc-tok',  0, 'ext-lrc-tok',  'acct_1', 'qwen3-32b', 100, 5, 200, 0),
+  ('2026-12-11T10:00:00.000000000Z', 'req-ph-swap1', 0, 'ext-ph-swap1', 'acct_1', 'qwen3-32b', 100, 5, 200, 0),
+  ('2026-12-12T10:00:00.000000000Z', 'req-ph-swap2', 0, 'ext-ph-swap2', 'acct_1', 'qwen3-32b', 100, 5, 200, 0),
+  ('2026-12-13T10:00:00.000000000Z', 'req-ars',      0, 'ext-ars',      'acct_1', 'qwen3-32b', 100, 5, 200, 0),
+  ('2026-12-14T10:00:00.000000000Z', 'req-rbc',      0, 'ext-rbc',      'acct_1', 'qwen3-32b', 100, 5, 200, 0);
+INSERT INTO prepaid_holds (account_id, request_id, model, bound_credits, after_credit_id, status, open_attempts, charged_credits, created_at_utc, process_epoch) VALUES
+  ('acct_1', 'ext-rl-del',   'qwen3-32b', 1000, 0, 'charged', 0, 500, '2026-12-08T10:00:00Z', 'ep1'),
+  ('acct_1', 'ext-rl-upd',   'qwen3-32b', 1000, 0, 'charged', 0, 500, '2026-12-09T10:00:00Z', 'ep1'),
+  ('acct_1', 'ext-lrc-tok',  'qwen3-32b', 1000, 0, 'charged', 0, 500, '2026-12-10T10:00:00Z', 'ep1'),
+  ('acct_1', 'ext-ph-swap1', 'qwen3-32b', 1000, 0, 'charged', 0, 500, '2026-12-11T10:00:00Z', 'ep1'),
+  ('acct_1', 'ext-ph-swap2', 'qwen3-32b', 1000, 0, 'closed',  0,   0, '2026-12-12T10:00:00Z', 'ep1');
+INSERT INTO ledger_request_credits (request_id, attempt_n, provider_id, ts_utc, model, status, stream, prompt_tokens, charged_prompt_tokens, completion_tokens, usage_source, prompt_rate_per_mtok, completion_rate_per_mtok, global_multiplier_ppm, gross_credits, provider_share_bps, provider_credits, fault_flag, quarantined, settlement_policy_mode, created_at_utc) VALUES
+  ('req-rl-del',   0, 'prov_1', '2026-12-08T10:00:00.000000000Z', 'qwen3-32b', 200, 0, 100, 100, 50, 'provider_reported', 1000, 2000, 1000000, 500, 8000, 401, 'none', 0, 'legacy', '2026-12-08T10:00:01Z'),
+  ('req-rl-upd',   0, 'prov_1', '2026-12-09T10:00:00.000000000Z', 'qwen3-32b', 200, 0, 100, 100, 50, 'provider_reported', 1000, 2000, 1000000, 500, 8000, 402, 'none', 0, 'legacy', '2026-12-09T10:00:01Z'),
+  ('req-lrc-tok',  0, 'prov_1', '2026-12-10T10:00:00.000000000Z', 'qwen3-32b', 200, 0, 100, 100, 50, 'provider_reported', 1000, 2000, 1000000, 500, 8000, 403, 'none', 0, 'legacy', '2026-12-10T10:00:01Z'),
+  ('req-ph-swap1', 0, 'prov_1', '2026-12-11T10:00:00.000000000Z', 'qwen3-32b', 200, 0, 100, 100, 50, 'provider_reported', 1000, 2000, 1000000, 500, 8000, 404, 'none', 0, 'legacy', '2026-12-11T10:00:01Z'),
+  ('req-ph-swap2', 0, 'prov_1', '2026-12-12T10:00:00.000000000Z', 'qwen3-32b', 200, 0, 100, 100, 50, 'provider_reported', 1000, 2000, 1000000, 500, 8000, 405, 'none', 0, 'legacy', '2026-12-12T10:00:01Z'),
+  ('req-ars',      0, 'prov_1', '2026-12-13T10:00:00.000000000Z', 'qwen3-32b', 200, 0, 100, 100, 50, 'provider_reported', 1000, 2000, 1000000, 500, 8000, 406, 'none', 0, 'legacy', '2026-12-13T10:00:01Z'),
+  ('req-rbc',      0, 'prov_1', '2026-12-14T10:00:00.000000000Z', 'qwen3-32b', 200, 0, 100, 100, 50, 'provider_reported', 1000, 2000, 1000000, 500, 8000, 407, 'none', 0, 'legacy', '2026-12-14T10:00:01Z');
+`)
+	if err != nil {
+		t.Fatalf("seed aux rows: %v", err)
+	}
+
+	cache := NewGenesisPaidCreditsCache()
+	cache.chunkPause = 0
+
+	assertParity := func(label string) {
+		t.Helper()
+		got, err := cache.Query(ctx, readDB, seasonStart)
+		if err != nil {
+			t.Fatalf("%s cache.Query: %v", label, err)
+		}
+		want, err := QueryGenesisPaidCredits(ctx, readDB, seasonStart)
+		if err != nil {
+			t.Fatalf("%s stateless Query: %v", label, err)
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("%s mismatch:\ngot:  %+v\nwant: %+v", label, got, want)
+		}
+	}
+
+	assertParity("initial")
+
+	// 1. FoldWholesaleRequestLog simulation: DELETE from request_log invalidates 2026-12-08T10.
+	if _, err := writeDB.Exec(`DELETE FROM request_log WHERE request_id = 'req-rl-del'`); err != nil {
+		t.Fatalf("delete request_log: %v", err)
+	}
+	assertParity("after request_log delete")
+
+	// 2. request_log UPDATE SET rewards_excluded = 1 invalidates 2026-12-09T10.
+	if _, err := writeDB.Exec(`UPDATE request_log SET rewards_excluded = 1 WHERE request_id = 'req-rl-upd'`); err != nil {
+		t.Fatalf("update request_log: %v", err)
+	}
+	assertParity("after request_log update")
+
+	// 3. ledger_request_credits UPDATE of completion_tokens (not in earningsRollupLRCColumns) invalidates 2026-12-10T10.
+	rollupGenBefore := cache.buckets["2026-12-10T10"].rollupGen
+	if _, err := writeDB.Exec(`UPDATE ledger_request_credits SET completion_tokens = 99 WHERE request_id = 'req-lrc-tok'`); err != nil {
+		t.Fatalf("update completion_tokens: %v", err)
+	}
+	assertParity("after lrc completion_tokens update")
+	if cache.buckets["2026-12-10T10"].rollupGen != rollupGenBefore {
+		t.Fatalf("expected rollupGen unchanged (%d), auxGen should drive invalidation", rollupGenBefore)
+	}
+	if cache.buckets["2026-12-10T10"].auxGen == 0 {
+		t.Fatal("expected non-zero auxGen after trg_gpc_lrc_update")
+	}
+
+	// 4. Simultaneous reopen (charged -> active) on swap1 + charge (closed -> charged, same 500 credits) on swap2.
+	if _, err := writeDB.Exec(`UPDATE prepaid_holds SET status = 'active', charged_credits = 0, closed_at_utc = NULL WHERE request_id = 'ext-ph-swap1'`); err != nil {
+		t.Fatalf("reopen hold: %v", err)
+	}
+	if _, err := writeDB.Exec(`UPDATE prepaid_holds SET status = 'charged', charged_credits = 500, closed_at_utc = '2026-12-15T12:00:00Z' WHERE request_id = 'ext-ph-swap2'`); err != nil {
+		t.Fatalf("charge hold: %v", err)
+	}
+	assertParity("after simultaneous prepaid_holds swap")
+
+	// 5. allowance_request_splits insert invalidates 2026-12-13T10 & routed_billing_charges insert invalidates 2026-12-14T10.
+	untouchedPtr := &cache.buckets["2026-12-10T10"].raw[0]
+	if _, err := writeDB.Exec(`
+INSERT INTO allowance_request_splits (request_id, attempt_n, provider_id, account_id, external_request_id, day, funding, gross_credits, allowance_credits, paid_credits, rewards_excluded, created_at_utc) VALUES
+  ('req-ars', 0, 'prov_1', 'acct_1', 'ext-ars', '2026-12-13', 'paid', 500, 0, 500, 0, '2026-12-13T10:00:01Z')`); err != nil {
+		t.Fatalf("insert allowance_request_splits: %v", err)
+	}
+	if _, err := writeDB.Exec(`
+INSERT INTO routed_billing_charges (hold_id, request_id, account_id, model, normalized_model, funding, day, prompt_tokens, completion_tokens, cached_prompt_tokens, prompt_rate_per_mtok, completion_rate_per_mtok, global_multiplier_ppm, provider_share_bps, gross_credits, provider_credits, operator_credits, settle_reason, charged_at) VALUES
+  ('hold-rbc', 'req-rbc', 'acct_1', 'qwen3-32b', 'qwen3-32b', 'prepaid', '2026-12-14', 100, 50, 0, 100, 100, 1000000, 0, 500, 0, 500, 'completed', '2026-12-14T10:00:01Z')`); err != nil {
+		t.Fatalf("insert routed_billing_charges: %v", err)
+	}
+	assertParity("after ars + rbc inserts")
+	if &cache.buckets["2026-12-10T10"].raw[0] != untouchedPtr {
+		t.Fatal("unrelated 2026-12-10T10 bucket was recomputed on ars/rbc delta")
+	}
+
+	// 6. backfill_complete = 0 falls back cleanly to full scan matching stateless QueryGenesisPaidCredits.
+	if _, err := writeDB.Exec(`UPDATE provider_earnings_rollup_state SET backfill_complete = 0 WHERE id = 1`); err != nil {
+		t.Fatalf("set backfill_complete=0: %v", err)
+	}
+	assertParity("after backfill_complete=0 fallback")
+	if len(cache.buckets) != 0 {
+		t.Fatalf("expected cache buckets cleared in fallback mode, got %d", len(cache.buckets))
+	}
+}
+
+func TestGenesisInMemSelfDealingMatchesCanonicalStore(t *testing.T) {
+	readDB, writeDB := setupRealGenesisBillingDB(t)
+	ctx := context.Background()
+
+	// Seed rich ownership, cross-chain vs same-chain payout wallets, 'P' vs 'S'
+	// referral edges, 8-hop connected chain, 9-hop depth-exceeded chain, and >256-node component.
+	_, err := writeDB.Exec(`
+INSERT INTO provider_ownership (provider_id, github_user_id, claimed_at) VALUES
+  ('p_owned',  10, '2026-12-01T00:00:00Z'),
+  ('p_owner2', 20, '2026-12-01T00:00:00Z'),
+  ('p_chain8', 30, '2026-12-01T00:00:00Z'),
+  ('p_chain9', 40, '2026-12-01T00:00:00Z'),
+  ('p_big0',   50, '2026-12-01T00:00:00Z');
+INSERT INTO provider_payout_addresses (provider_id, chain, address) VALUES
+  ('p_owned',       'base-mainnet', '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'),
+  ('p_same_chain',  'base-mainnet', '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'),
+  ('p_diff_chain',  'ethereum',     '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
+INSERT INTO referral_issuers (issuer_id, code_type, provider_id) VALUES
+  ('iss-seed', 'S', 'p_owned');
+INSERT INTO referral_redemptions (campaign, provider_id, issuer_id) VALUES
+  ('s1', 'p_seed_other', 'iss-seed');
+`)
+	if err != nil {
+		t.Fatalf("seed canonical parity base: %v", err)
+	}
+
+	// Exact 8-hop chain: p_chain8 <-> c1 <-> ... <-> c7 <-> p_hop8_hit (distance 8 from p_hop8_hit to p_chain8).
+	prev := "p_chain8"
+	for i := 1; i <= 7; i++ {
+		cur := fmt.Sprintf("c%d", i)
+		iss := fmt.Sprintf("iss-c8-%d", i)
+		if _, err := writeDB.Exec(`INSERT INTO referral_issuers (issuer_id, code_type, provider_id) VALUES (?, 'P', ?)`, iss, prev); err != nil {
+			t.Fatalf("seed 8-hop issuer: %v", err)
+		}
+		if _, err := writeDB.Exec(`INSERT INTO referral_redemptions (campaign, provider_id, issuer_id) VALUES ('s1', ?, ?)`, cur, iss); err != nil {
+			t.Fatalf("seed 8-hop redemption: %v", err)
+		}
+		prev = cur
+	}
+	if _, err := writeDB.Exec(`INSERT INTO referral_issuers (issuer_id, code_type, provider_id) VALUES ('iss-c8-8', 'P', ?)`, prev); err != nil {
+		t.Fatalf("seed 8-hop final issuer: %v", err)
+	}
+	if _, err := writeDB.Exec(`INSERT INTO referral_redemptions (campaign, provider_id, issuer_id) VALUES ('s1', 'p_hop8_hit', 'iss-c8-8')`); err != nil {
+		t.Fatalf("seed 8-hop final redemption: %v", err)
+	}
+
+	// 9-hop chain: p_chain9 is 9 edges away from p_hop9_tail (hits depth=8 bound -> fail closed!).
+	prev = "p_chain9"
+	for i := 1; i <= 9; i++ {
+		cur := fmt.Sprintf("d%d", i)
+		if i == 9 {
+			cur = "p_hop9_tail"
+		}
+		iss := fmt.Sprintf("iss-c9-%d", i)
+		if _, err := writeDB.Exec(`INSERT INTO referral_issuers (issuer_id, code_type, provider_id) VALUES (?, 'P', ?)`, iss, prev); err != nil {
+			t.Fatalf("seed 9-hop issuer: %v", err)
+		}
+		if _, err := writeDB.Exec(`INSERT INTO referral_redemptions (campaign, provider_id, issuer_id) VALUES ('s1', ?, ?)`, cur, iss); err != nil {
+			t.Fatalf("seed 9-hop redemption: %v", err)
+		}
+		prev = cur
+	}
+
+	// >256 node fanout centered on p_big_hub (unrelated to p_big0 which owns provider 50, so BFS fails closed on node limit!).
+	for i := 1; i <= 260; i++ {
+		iss := fmt.Sprintf("iss-big-%d", i)
+		leaf := fmt.Sprintf("p_big_leaf_%d", i)
+		if _, err := writeDB.Exec(`INSERT INTO referral_issuers (issuer_id, code_type, provider_id) VALUES (?, 'P', 'p_big_hub')`, iss); err != nil {
+			t.Fatalf("seed big issuer: %v", err)
+		}
+		if _, err := writeDB.Exec(`INSERT INTO referral_redemptions (campaign, provider_id, issuer_id) VALUES ('s1', ?, ?)`, leaf, iss); err != nil {
+			t.Fatalf("seed big redemption: %v", err)
+		}
+	}
+
+	flags, err := inspectGenesisBillingTables(ctx, readDB)
+	if err != nil {
+		t.Fatalf("inspectGenesisBillingTables: %v", err)
+	}
+	sdCtx, err := loadGenesisSelfDealContext(ctx, readDB, flags)
+	if err != nil {
+		t.Fatalf("loadGenesisSelfDealContext: %v", err)
+	}
+	roStore := &Store{db: readDB}
+
+	cases := []struct {
+		gid      int64
+		provider string
+	}{
+		{999, "p_owned"},     // owner has no providers -> false
+		{10, "p_owned"},      // directly owned -> true
+		{10, "p_same_chain"}, // shared wallet same chain -> true
+		{10, "p_diff_chain"}, // same address different chain -> false
+		{10, "p_seed_other"}, // 'S' seed code does NOT link -> false
+		{20, "p_same_chain"}, // unrelated owner -> false
+		{30, "p_hop8_hit"},   // exactly 8 hops -> true
+		{40, "p_hop9_tail"},  // 9 hops -> fail-closed true
+		{50, "p_big_hub"},    // >256 nodes -> fail-closed true
+		{10, "p_isolated"},   // isolated provider -> false
+	}
+
+	for _, tc := range cases {
+		canon, err := roStore.allowanceSelfDealing(ctx, tc.gid, tc.provider)
+		if err != nil && !errors.Is(err, errSelfDealWalkLimit) {
+			t.Fatalf("canonical allowanceSelfDealing(%d, %s) err: %v", tc.gid, tc.provider, err)
+		}
+		inMem := inMemOwnerSelfDealing(sdCtx, tc.gid, tc.provider)
+		if inMem != canon {
+			t.Fatalf("parity mismatch for (gid=%d, provider=%s): inMem=%v canonical=%v", tc.gid, tc.provider, inMem, canon)
+		}
 	}
 }

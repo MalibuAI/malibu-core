@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/augstar/macprovider-coordinator/internal/sqliteutil"
 )
 
 const defaultGenesisBucketPause = 5 * time.Millisecond
@@ -41,6 +43,8 @@ type genesisBillingTables struct {
 	computeIntegrityEarningsHolds bool
 	earningsRollupBuckets         bool
 	earningsRollupState           bool
+	genesisAuxGen                 bool
+	genesisPHChanges              bool
 }
 
 type sqlQuerier interface {
@@ -68,6 +72,7 @@ type genesisSelfDealContext struct {
 type cachedGenesisHourBucket struct {
 	rollupGen      int64
 	rollupRowCount int64
+	auxGen         int64
 	staleAtUTC     string
 	raw            []genesisRawCreditCandidate
 }
@@ -79,38 +84,29 @@ type genesisHourGen struct {
 }
 
 // GenesisPaidCreditsCache incrementally refreshes Genesis paid credits on a
-// per-UTC-hour granularity backed by provider_earnings_rollup_buckets trigger
-// generations, PK-first materialized hour queries, and in-memory self-dealing
-// filtering.
+// per-UTC-hour granularity backed by provider_earnings_rollup_buckets +
+// genesis_paid_credits_aux_gen trigger generations, MATERIALIZED delta cursors,
+// PK-first hour queries, and in-memory self-dealing filtering.
 type GenesisPaidCreditsCache struct {
-	mu                     sync.Mutex
-	readDB                 *sql.DB
-	sinceUTC               time.Time
-	epoch                  int64
-	buckets                map[string]cachedGenesisHourBucket
-	lastPrepaidHoldsSig    string
-	prepaidHourSigs        map[string]string
-	lastAllowanceSplitsSig string
-	allowanceHourSigs      map[string]string
-	lastRoutedChargeID     int64
-	internPool             map[string]string
-	chunkPause             time.Duration
-	nowFn                  func() time.Time
+	mu                      sync.Mutex
+	readDB                  *sql.DB
+	sinceUTC                time.Time
+	epoch                   int64
+	buckets                 map[string]cachedGenesisHourBucket
+	lastPHSeq               int64
+	lastAllowanceSplitRowID int64
+	lastRoutedChargeID      int64
+	internPool              map[string]string
+	chunkPause              time.Duration
 }
 
 // NewGenesisPaidCreditsCache constructs a per-hour incremental cache for
 // QueryGenesisPaidCredits lookups.
-func NewGenesisPaidCreditsCache(nowFn func() time.Time) *GenesisPaidCreditsCache {
-	if nowFn == nil {
-		nowFn = time.Now
-	}
+func NewGenesisPaidCreditsCache() *GenesisPaidCreditsCache {
 	return &GenesisPaidCreditsCache{
-		buckets:           make(map[string]cachedGenesisHourBucket),
-		prepaidHourSigs:   make(map[string]string),
-		allowanceHourSigs: make(map[string]string),
-		internPool:        make(map[string]string),
-		chunkPause:        defaultGenesisBucketPause,
-		nowFn:             nowFn,
+		buckets:    make(map[string]cachedGenesisHourBucket),
+		internPool: make(map[string]string),
+		chunkPause: defaultGenesisBucketPause,
 	}
 }
 
@@ -119,20 +115,16 @@ func (c *GenesisPaidCreditsCache) resetLocked() {
 	c.sinceUTC = time.Time{}
 	c.epoch = 0
 	c.buckets = make(map[string]cachedGenesisHourBucket)
-	c.lastPrepaidHoldsSig = ""
-	c.prepaidHourSigs = make(map[string]string)
-	c.lastAllowanceSplitsSig = ""
-	c.allowanceHourSigs = make(map[string]string)
+	c.lastPHSeq = 0
+	c.lastAllowanceSplitRowID = 0
 	c.lastRoutedChargeID = 0
 	c.internPool = make(map[string]string)
 }
 
 func (c *GenesisPaidCreditsCache) clearBucketsLocked() {
 	c.buckets = make(map[string]cachedGenesisHourBucket)
-	c.lastPrepaidHoldsSig = ""
-	c.prepaidHourSigs = make(map[string]string)
-	c.lastAllowanceSplitsSig = ""
-	c.allowanceHourSigs = make(map[string]string)
+	c.lastPHSeq = 0
+	c.lastAllowanceSplitRowID = 0
 	c.lastRoutedChargeID = 0
 }
 
@@ -158,6 +150,187 @@ func hasCoreGenesisTables(flags genesisBillingTables) bool {
 		flags.providerPayoutAddrs &&
 		flags.referralIssuers &&
 		flags.referralRedemptions
+}
+
+var requiredGenesisCacheTriggers = []string{
+	"trg_gpc_lrc_update",
+	"trg_gpc_ph_insert",
+	"trg_gpc_ph_update",
+	"trg_gpc_ph_delete",
+	"trg_gpc_rl_delete",
+	"trg_gpc_rl_update",
+}
+
+func (s *Store) ensureGenesisCreditCacheTriggers(ctx context.Context) error {
+	return retrySQLiteBusy(ctx, "genesis credit cache trigger migration", providerEarningsRollupMigrationBudget, time.Sleep, func() error {
+		return s.ensureGenesisCreditCacheTriggersOnce(ctx)
+	})
+}
+
+func (s *Store) ensureGenesisCreditCacheTriggersOnce(ctx context.Context) error {
+	hasReqLogCols, err := s.hasGenesisRequestLogTriggerColumns(ctx)
+	if err != nil {
+		return err
+	}
+
+	type triggerDef struct{ name, ddl string }
+	oldHour := earningsHourKeySQL("OLD.ts_utc")
+	newHour := earningsHourKeySQL("NEW.ts_utc")
+	creditHour := earningsHourKeySQL("c.ts_utc")
+
+	triggers := []triggerDef{
+		{
+			name: "trg_gpc_lrc_update",
+			ddl: `CREATE TRIGGER trg_gpc_lrc_update AFTER UPDATE ON ledger_request_credits
+WHEN OLD.prompt_tokens IS NOT NEW.prompt_tokens
+  OR OLD.charged_prompt_tokens IS NOT NEW.charged_prompt_tokens
+  OR OLD.completion_tokens IS NOT NEW.completion_tokens
+  OR OLD.estimated_completion_tokens IS NOT NEW.estimated_completion_tokens
+  OR OLD.rewards_excluded IS NOT NEW.rewards_excluded
+  OR OLD.positive_verification_excluded IS NOT NEW.positive_verification_excluded
+BEGIN
+    INSERT INTO genesis_paid_credits_aux_gen(bucket_hour, gen)
+    VALUES (` + oldHour + `, 1)
+    ON CONFLICT(bucket_hour) DO UPDATE SET gen = gen + 1;
+    INSERT INTO genesis_paid_credits_aux_gen(bucket_hour, gen)
+    SELECT ` + newHour + `, 1
+     WHERE ` + newHour + ` IS NOT ` + oldHour + `
+    ON CONFLICT(bucket_hour) DO UPDATE SET gen = gen + 1;
+END`,
+		},
+		{
+			name: "trg_gpc_ph_insert",
+			ddl: `CREATE TRIGGER trg_gpc_ph_insert AFTER INSERT ON prepaid_holds
+BEGIN
+    INSERT INTO genesis_paid_credits_ph_changes(account_id, external_request_id)
+    VALUES (NEW.account_id, NEW.request_id);
+    DELETE FROM genesis_paid_credits_ph_changes
+     WHERE seq <= COALESCE((SELECT MAX(seq) FROM genesis_paid_credits_ph_changes), 0) - 10000;
+END`,
+		},
+		{
+			name: "trg_gpc_ph_update",
+			ddl: `CREATE TRIGGER trg_gpc_ph_update AFTER UPDATE ON prepaid_holds
+WHEN OLD.status IS NOT NEW.status
+  OR OLD.charged_credits IS NOT NEW.charged_credits
+  OR OLD.after_credit_id IS NOT NEW.after_credit_id
+  OR OLD.account_id IS NOT NEW.account_id
+  OR OLD.request_id IS NOT NEW.request_id
+BEGIN
+    INSERT INTO genesis_paid_credits_ph_changes(account_id, external_request_id)
+    VALUES (OLD.account_id, OLD.request_id);
+    INSERT INTO genesis_paid_credits_ph_changes(account_id, external_request_id)
+    SELECT NEW.account_id, NEW.request_id
+     WHERE OLD.account_id IS NOT NEW.account_id OR OLD.request_id IS NOT NEW.request_id;
+    DELETE FROM genesis_paid_credits_ph_changes
+     WHERE seq <= COALESCE((SELECT MAX(seq) FROM genesis_paid_credits_ph_changes), 0) - 10000;
+END`,
+		},
+		{
+			name: "trg_gpc_ph_delete",
+			ddl: `CREATE TRIGGER trg_gpc_ph_delete AFTER DELETE ON prepaid_holds
+BEGIN
+    INSERT INTO genesis_paid_credits_ph_changes(account_id, external_request_id)
+    VALUES (OLD.account_id, OLD.request_id);
+    DELETE FROM genesis_paid_credits_ph_changes
+     WHERE seq <= COALESCE((SELECT MAX(seq) FROM genesis_paid_credits_ph_changes), 0) - 10000;
+END`,
+		},
+	}
+
+	if hasReqLogCols {
+		triggers = append(triggers,
+			triggerDef{
+				name: "trg_gpc_rl_delete",
+				ddl: `CREATE TRIGGER trg_gpc_rl_delete AFTER DELETE ON request_log
+BEGIN
+    INSERT INTO genesis_paid_credits_aux_gen(bucket_hour, gen)
+    SELECT ` + creditHour + `, 1
+      FROM ledger_request_credits c
+     WHERE c.request_id = OLD.request_id
+    ON CONFLICT(bucket_hour) DO UPDATE SET gen = gen + 1;
+END`,
+			},
+			triggerDef{
+				name: "trg_gpc_rl_update",
+				ddl: `CREATE TRIGGER trg_gpc_rl_update AFTER UPDATE ON request_log
+WHEN OLD.attempt_n IS NOT NEW.attempt_n
+  OR OLD.owner_self_test IS NOT NEW.owner_self_test
+  OR OLD.rewards_excluded IS NOT NEW.rewards_excluded
+  OR OLD.account_id IS NOT NEW.account_id
+  OR OLD.external_request_id IS NOT NEW.external_request_id
+  OR OLD.request_id IS NOT NEW.request_id
+BEGIN
+    INSERT INTO genesis_paid_credits_aux_gen(bucket_hour, gen)
+    SELECT ` + creditHour + `, 1
+      FROM ledger_request_credits c
+     WHERE c.request_id = OLD.request_id
+    ON CONFLICT(bucket_hour) DO UPDATE SET gen = gen + 1;
+    INSERT INTO genesis_paid_credits_aux_gen(bucket_hour, gen)
+    SELECT ` + creditHour + `, 1
+      FROM ledger_request_credits c
+     WHERE c.request_id = NEW.request_id AND NEW.request_id IS NOT OLD.request_id
+    ON CONFLICT(bucket_hour) DO UPDATE SET gen = gen + 1;
+END`,
+			},
+		)
+	}
+
+	return sqliteutil.Transact(ctx, s.db, func(ctx context.Context, conn *sql.Conn) error {
+		if _, err := conn.ExecContext(ctx, `
+CREATE TABLE IF NOT EXISTS genesis_paid_credits_aux_gen (
+    bucket_hour TEXT PRIMARY KEY,
+    gen INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS genesis_paid_credits_ph_changes (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id TEXT NOT NULL,
+    external_request_id TEXT NOT NULL
+);`); err != nil {
+			return err
+		}
+		for _, name := range requiredGenesisCacheTriggers {
+			if _, err := conn.ExecContext(ctx, `DROP TRIGGER IF EXISTS "`+name+`"`); err != nil {
+				return err
+			}
+		}
+		for _, t := range triggers {
+			if _, err := conn.ExecContext(ctx, t.ddl); err != nil {
+				return fmt.Errorf("create %s: %w", t.name, err)
+			}
+		}
+		return nil
+	})
+}
+
+func (s *Store) hasGenesisRequestLogTriggerColumns(ctx context.Context) (bool, error) {
+	rows, err := s.db.QueryContext(ctx, `PRAGMA table_info(request_log)`)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	cols := make(map[string]bool)
+	for rows.Next() {
+		var cid, notNull, pk int
+		var name, typ string
+		var dflt any
+		if err := rows.Scan(&cid, &name, &typ, &notNull, &dflt, &pk); err != nil {
+			return false, err
+		}
+		cols[strings.ToLower(strings.TrimSpace(name))] = true
+	}
+	if err := rows.Err(); err != nil {
+		return false, err
+	}
+	for _, req := range []string{
+		"request_id", "attempt_n", "owner_self_test",
+		"rewards_excluded", "account_id", "external_request_id",
+	} {
+		if !cols[req] {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 // Query returns verified buyer-paid credit rows using cached immutable UTC-hour
@@ -207,26 +380,9 @@ func (c *GenesisPaidCreditsCache) Query(ctx context.Context, readDB *sql.DB, sin
 		return nil, nil
 	}
 
-	rollupReady := false
-	var epoch int64
-	if flags.ledgerRequestCredits && flags.earningsRollupBuckets && flags.earningsRollupState {
-		var backfillComplete int64
-		err := metaTx.QueryRowContext(ctx, `
-SELECT epoch, backfill_complete
-  FROM provider_earnings_rollup_state
- WHERE id = 1`).Scan(&epoch, &backfillComplete)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return nil, err
-		}
-		if err == nil && backfillComplete == 1 {
-			var emptyBuckets int64
-			if err := metaTx.QueryRowContext(ctx, `SELECT COUNT(*) FROM provider_earnings_rollup_buckets WHERE bucket_hour = ''`).Scan(&emptyBuckets); err != nil {
-				return nil, err
-			}
-			if emptyBuckets == 0 {
-				rollupReady = true
-			}
-		}
+	rollupReady, epoch, err := isGenesisRollupCacheReady(ctx, metaTx, flags)
+	if err != nil {
+		return nil, err
 	}
 
 	if !rollupReady {
@@ -262,6 +418,10 @@ SELECT epoch, backfill_complete
 	if err != nil {
 		return nil, err
 	}
+	auxHours, err := queryGenesisAuxGenMap(ctx, metaTx, startHour)
+	if err != nil {
+		return nil, err
+	}
 
 	if err := c.syncAuxInvalidationsLocked(ctx, metaTx, flags); err != nil {
 		return nil, err
@@ -273,12 +433,11 @@ SELECT epoch, backfill_complete
 	for _, h := range curHours {
 		curHourSet[h.hour] = struct{}{}
 		if !isValidEarningsHour(h.hour) {
-			rollbackMeta()
 			c.clearBucketsLocked()
 			return c.queryFullFallbackLocked(ctx, readDB, sinceUTC)
 		}
 		b, ok := c.buckets[h.hour]
-		if !ok || b.rollupGen != h.gen || b.rollupRowCount != h.cnt || (b.staleAtUTC != "" && snapshotNow >= b.staleAtUTC) {
+		if !ok || b.rollupGen != h.gen || b.rollupRowCount != h.cnt || b.auxGen != auxHours[h.hour] || (b.staleAtUTC != "" && snapshotNow >= b.staleAtUTC) {
 			dirtyHours = append(dirtyHours, h)
 		}
 	}
@@ -333,6 +492,53 @@ SELECT epoch, backfill_complete
 		sliceList = append(sliceList, c.buckets[h.hour].raw)
 	}
 	return filterGenesisSelfDealingBuckets(ctx, sliceList, sdCtx)
+}
+
+func isGenesisRollupCacheReady(ctx context.Context, q sqlQuerier, flags genesisBillingTables) (bool, int64, error) {
+	if !flags.ledgerRequestCredits || !flags.earningsRollupBuckets || !flags.earningsRollupState ||
+		!flags.genesisAuxGen || !flags.genesisPHChanges {
+		return false, 0, nil
+	}
+	var epoch, backfillComplete int64
+	err := q.QueryRowContext(ctx, `
+SELECT epoch, backfill_complete
+  FROM provider_earnings_rollup_state
+ WHERE id = 1`).Scan(&epoch, &backfillComplete)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, 0, nil
+		}
+		return false, 0, err
+	}
+	if backfillComplete != 1 {
+		return false, 0, nil
+	}
+	var emptyBuckets int64
+	if err := q.QueryRowContext(ctx, `SELECT COUNT(*) FROM provider_earnings_rollup_buckets WHERE bucket_hour = ''`).Scan(&emptyBuckets); err != nil {
+		return false, 0, err
+	}
+	if emptyBuckets > 0 {
+		return false, 0, nil
+	}
+	var emptyAuxBuckets int64
+	if err := q.QueryRowContext(ctx, `SELECT COUNT(*) FROM genesis_paid_credits_aux_gen WHERE bucket_hour = ''`).Scan(&emptyAuxBuckets); err != nil {
+		return false, 0, err
+	}
+	if emptyAuxBuckets > 0 {
+		return false, 0, nil
+	}
+	names := make([]any, 0, len(requiredGenesisCacheTriggers))
+	for _, n := range requiredGenesisCacheTriggers {
+		names = append(names, n)
+	}
+	var present int
+	if err := q.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND name IN (`+sqlPlaceholders(len(names))+`)`,
+		names...,
+	).Scan(&present); err != nil {
+		return false, 0, err
+	}
+	return present == len(requiredGenesisCacheTriggers), epoch, nil
 }
 
 func (c *GenesisPaidCreditsCache) queryFullFallbackLocked(ctx context.Context, readDB *sql.DB, sinceUTC time.Time) ([]GenesisPaidCreditRow, error) {
@@ -415,6 +621,13 @@ SELECT COALESCE(SUM(gen), 0), COUNT(*)
 			return nil, cachedGenesisHourBucket{}, false, err
 		}
 
+		var bAuxGen int64
+		err = tx.QueryRowContext(ctx, `SELECT gen FROM genesis_paid_credits_aux_gen WHERE bucket_hour = ?`, hour).Scan(&bAuxGen)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			_ = tx.Rollback()
+			return nil, cachedGenesisHourBucket{}, false, err
+		}
+
 		nextMaturity := ""
 		if flags.ledgerQuarantineResolutions {
 			if err := tx.QueryRowContext(ctx, `
@@ -425,8 +638,9 @@ WITH target_ids AS MATERIALIZED (
 )
 SELECT COALESCE(MIN(lqr.force_credit_matures_at_utc), '')
   FROM target_ids t
-  JOIN ledger_quarantine_resolutions lqr ON lqr.request_credit_id = t.id
- WHERE lqr.resolution_kind = 'force_credit'
+  CROSS JOIN ledger_quarantine_resolutions lqr
+ WHERE lqr.request_credit_id = t.id
+   AND lqr.resolution_kind = 'force_credit'
    AND lqr.force_credit_matures_at_utc IS NOT NULL
    AND lqr.force_credit_matures_at_utc > ?`, loTS, hiTS, snapNow).Scan(&nextMaturity); err != nil {
 				_ = tx.Rollback()
@@ -454,6 +668,7 @@ SELECT COALESCE(MIN(lqr.force_credit_matures_at_utc), '')
 		return rawRows, cachedGenesisHourBucket{
 			rollupGen:      bGen,
 			rollupRowCount: bCnt,
+			auxGen:         bAuxGen,
 			staleAtUTC:     nextMaturity,
 			raw:            rawRows,
 		}, true, nil
@@ -462,64 +677,63 @@ SELECT COALESCE(MIN(lqr.force_credit_matures_at_utc), '')
 }
 
 func (c *GenesisPaidCreditsCache) syncAuxInvalidationsLocked(ctx context.Context, q sqlQuerier, flags genesisBillingTables) error {
-	if flags.prepaidHolds {
-		var sig string
-		if err := q.QueryRowContext(ctx, `
-SELECT COUNT(*) || ':' ||
-       COALESCE(SUM(CASE WHEN status = 'charged' THEN 1 ELSE 0 END), 0) || ':' ||
-       COALESCE(SUM(CASE WHEN status = 'charged' THEN charged_credits ELSE 0 END), 0) || ':' ||
-       COALESCE(MAX(closed_at_utc), '')
-  FROM prepaid_holds`).Scan(&sig); err != nil {
+	if flags.prepaidHolds && flags.genesisPHChanges {
+		var maxSeq, minSeq int64
+		if err := q.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq), 0), COALESCE(MIN(seq), 0) FROM genesis_paid_credits_ph_changes`).Scan(&maxSeq, &minSeq); err != nil {
 			return err
 		}
-		if sig != c.lastPrepaidHoldsSig {
-			newHours, err := queryHourSigMap(ctx, q, `
-SELECT COALESCE(`+earningsHourKeySQL("lrc.ts_utc")+`, '') AS h,
-       COUNT(*) || ':' ||
-       COALESCE(SUM(CASE WHEN ph.status = 'charged' THEN 1 ELSE 0 END), 0) || ':' ||
-       COALESCE(SUM(CASE WHEN ph.status = 'charged' THEN ph.charged_credits ELSE 0 END), 0) || ':' ||
-       COALESCE(MAX(ph.closed_at_utc), '')
-  FROM prepaid_holds ph
+		if len(c.buckets) > 0 {
+			if maxSeq < c.lastPHSeq || (minSeq > 0 && c.lastPHSeq > 0 && c.lastPHSeq+1 < minSeq) {
+				c.buckets = make(map[string]cachedGenesisHourBucket)
+			} else if maxSeq > c.lastPHSeq {
+				if err := invalidateHoursFromDeltaQuery(ctx, q, c.buckets, `
+WITH changed AS MATERIALIZED (
+    SELECT DISTINCT account_id, external_request_id
+      FROM genesis_paid_credits_ph_changes
+     WHERE seq > ?
+)
+SELECT DISTINCT COALESCE(`+earningsHourKeySQL("lrc.ts_utc")+`, '')
+  FROM changed ch
   JOIN request_log rl
-    ON rl.account_id = ph.account_id
-   AND rl.external_request_id = ph.request_id
-   AND rl.account_id IS NOT NULL
+    ON rl.external_request_id = ch.external_request_id
+   AND rl.account_id = ch.account_id
    AND rl.external_request_id IS NOT NULL
+   AND rl.account_id IS NOT NULL
   JOIN ledger_request_credits lrc
-    ON lrc.request_id = rl.request_id
-   AND (lrc.attempt_n = rl.attempt_n OR rl.attempt_n IS NULL)
- GROUP BY h`)
-			if err != nil {
-				return err
+    ON lrc.request_id = rl.request_id`, c.lastPHSeq); err != nil {
+					return err
+				}
 			}
-			invalidateChangedHours(c.buckets, c.prepaidHourSigs, newHours)
-			c.prepaidHourSigs = newHours
-			c.lastPrepaidHoldsSig = sig
 		}
+		c.lastPHSeq = maxSeq
 	}
 
 	if flags.allowanceRequestSplits {
-		var sig string
-		if err := q.QueryRowContext(ctx, `SELECT COUNT(*) || ':' || COALESCE(MAX(rowid), 0) FROM allowance_request_splits`).Scan(&sig); err != nil {
+		var maxRowID int64
+		if err := q.QueryRowContext(ctx, `SELECT COALESCE(MAX(rowid), 0) FROM allowance_request_splits`).Scan(&maxRowID); err != nil {
 			return err
 		}
-		if sig != c.lastAllowanceSplitsSig {
-			newHours, err := queryHourSigMap(ctx, q, `
-SELECT COALESCE(`+earningsHourKeySQL("lrc.ts_utc")+`, '') AS h,
-       COUNT(*) || ':' || COALESCE(MAX(ars.rowid), 0)
-  FROM allowance_request_splits ars
+		if len(c.buckets) > 0 {
+			if maxRowID < c.lastAllowanceSplitRowID {
+				c.buckets = make(map[string]cachedGenesisHourBucket)
+			} else if maxRowID > c.lastAllowanceSplitRowID {
+				if err := invalidateHoursFromDeltaQuery(ctx, q, c.buckets, `
+WITH new_splits AS MATERIALIZED (
+    SELECT request_id, attempt_n, provider_id
+      FROM allowance_request_splits
+     WHERE rowid > ?
+)
+SELECT DISTINCT COALESCE(`+earningsHourKeySQL("lrc.ts_utc")+`, '')
+  FROM new_splits ns
   JOIN ledger_request_credits lrc
-    ON lrc.request_id = ars.request_id
-   AND lrc.attempt_n = ars.attempt_n
-   AND lrc.provider_id = ars.provider_id
- GROUP BY h`)
-			if err != nil {
-				return err
+    ON lrc.request_id = ns.request_id
+   AND lrc.attempt_n = ns.attempt_n
+   AND lrc.provider_id = ns.provider_id`, c.lastAllowanceSplitRowID); err != nil {
+					return err
+				}
 			}
-			invalidateChangedHours(c.buckets, c.allowanceHourSigs, newHours)
-			c.allowanceHourSigs = newHours
-			c.lastAllowanceSplitsSig = sig
 		}
+		c.lastAllowanceSplitRowID = maxRowID
 	}
 
 	if flags.routedBillingCharges {
@@ -527,37 +741,22 @@ SELECT COALESCE(`+earningsHourKeySQL("lrc.ts_utc")+`, '') AS h,
 		if err := q.QueryRowContext(ctx, `SELECT COALESCE(MAX(charge_id), 0) FROM routed_billing_charges`).Scan(&maxChargeID); err != nil {
 			return err
 		}
-		if maxChargeID < c.lastRoutedChargeID {
-			c.buckets = make(map[string]cachedGenesisHourBucket)
-		} else if maxChargeID > c.lastRoutedChargeID && len(c.buckets) > 0 {
-			rows, err := q.QueryContext(ctx, `
+		if len(c.buckets) > 0 {
+			if maxChargeID < c.lastRoutedChargeID {
+				c.buckets = make(map[string]cachedGenesisHourBucket)
+			} else if maxChargeID > c.lastRoutedChargeID {
+				if err := invalidateHoursFromDeltaQuery(ctx, q, c.buckets, `
+WITH new_charges AS MATERIALIZED (
+    SELECT request_id
+      FROM routed_billing_charges
+     WHERE charge_id > ?
+)
 SELECT DISTINCT COALESCE(`+earningsHourKeySQL("lrc.ts_utc")+`, '')
-  FROM routed_billing_charges rbc
-  JOIN ledger_request_credits lrc ON lrc.request_id = rbc.request_id
- WHERE rbc.charge_id > ?`, c.lastRoutedChargeID)
-			if err != nil {
-				return err
-			}
-			var hours []string
-			for rows.Next() {
-				var h string
-				if err := rows.Scan(&h); err != nil {
-					rows.Close()
+  FROM new_charges nc
+  JOIN ledger_request_credits lrc
+    ON lrc.request_id = nc.request_id`, c.lastRoutedChargeID); err != nil {
 					return err
 				}
-				hours = append(hours, h)
-			}
-			if err := rows.Err(); err != nil {
-				rows.Close()
-				return err
-			}
-			rows.Close()
-			for _, h := range hours {
-				if h == "" {
-					c.buckets = make(map[string]cachedGenesisHourBucket)
-					break
-				}
-				delete(c.buckets, h)
 			}
 		}
 		c.lastRoutedChargeID = maxChargeID
@@ -565,47 +764,60 @@ SELECT DISTINCT COALESCE(`+earningsHourKeySQL("lrc.ts_utc")+`, '')
 	return nil
 }
 
-func invalidateChangedHours(buckets map[string]cachedGenesisHourBucket, prev, next map[string]string) {
-	if len(buckets) == 0 {
-		return
+func invalidateHoursFromDeltaQuery(
+	ctx context.Context,
+	q sqlQuerier,
+	buckets map[string]cachedGenesisHourBucket,
+	query string,
+	afterID int64,
+) error {
+	rows, err := q.QueryContext(ctx, query, afterID)
+	if err != nil {
+		return err
 	}
-	for h, nv := range next {
+	var hours []string
+	for rows.Next() {
+		var h string
+		if err := rows.Scan(&h); err != nil {
+			rows.Close()
+			return err
+		}
+		hours = append(hours, h)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	for _, h := range hours {
 		if h == "" {
 			for k := range buckets {
 				delete(buckets, k)
 			}
-			return
+			return nil
 		}
-		if pv, ok := prev[h]; !ok || pv != nv {
-			delete(buckets, h)
-		}
+		delete(buckets, h)
 	}
-	for h := range prev {
-		if _, ok := next[h]; !ok {
-			if h == "" {
-				for k := range buckets {
-					delete(buckets, k)
-				}
-				return
-			}
-			delete(buckets, h)
-		}
-	}
+	return nil
 }
 
-func queryHourSigMap(ctx context.Context, q sqlQuerier, query string) (map[string]string, error) {
-	rows, err := q.QueryContext(ctx, query)
+func queryGenesisAuxGenMap(ctx context.Context, q sqlQuerier, startHour string) (map[string]int64, error) {
+	rows, err := q.QueryContext(ctx, `
+SELECT bucket_hour, gen
+  FROM genesis_paid_credits_aux_gen
+ WHERE bucket_hour >= ?`, startHour)
 	if err != nil {
 		return nil, err
 	}
-	out := make(map[string]string)
+	out := make(map[string]int64)
 	for rows.Next() {
-		var h, sig string
-		if err := rows.Scan(&h, &sig); err != nil {
+		var h string
+		var g int64
+		if err := rows.Scan(&h, &g); err != nil {
 			rows.Close()
 			return nil, err
 		}
-		out[h] = sig
+		out[h] = g
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
@@ -1151,6 +1363,8 @@ func inspectGenesisBillingTables(ctx context.Context, q sqlQuerier) (genesisBill
 		computeIntegrityEarningsHolds: present["compute_integrity_earnings_holds"],
 		earningsRollupBuckets:         present["provider_earnings_rollup_buckets"],
 		earningsRollupState:           present["provider_earnings_rollup_state"],
+		genesisAuxGen:                 present["genesis_paid_credits_aux_gen"],
+		genesisPHChanges:              present["genesis_paid_credits_ph_changes"],
 	}, nil
 }
 

@@ -11,7 +11,10 @@ import (
 
 const (
 	defaultRefreshInterval = 20 * time.Second
-	defaultRefreshTimeout  = 60 * time.Second
+	// Service.Start runs refreshes sequentially on a single goroutine (never
+	// overlapping), so a 60s timeout safely bounds cold/multi-hour bootstraps
+	// without causing concurrent refreshes; warm ticks complete in ~10-50ms.
+	defaultRefreshTimeout = 60 * time.Second
 )
 
 // ErrNotReady is returned before the first background refresh completes.
@@ -40,7 +43,7 @@ func NewService(cfg Config) *Service {
 	}
 	return &Service{
 		cfg:         cfg,
-		creditCache: billing.NewGenesisPaidCreditsCache(cfg.Now),
+		creditCache: billing.NewGenesisPaidCreditsCache(),
 	}
 }
 

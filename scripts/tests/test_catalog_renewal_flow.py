@@ -223,6 +223,7 @@ PRE_ACTIVATION_NON_CANDIDATE_RATE_ROWS = {
     "moonshotai/kimi-k3.1-pro",
     "z-ai/glm-5.2",
     "z-ai/glm-5.3",
+    "deepseek/deepseek-v4.1-flash-1214-uncensored",
 }
 
 

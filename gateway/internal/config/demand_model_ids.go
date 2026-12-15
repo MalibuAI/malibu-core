@@ -141,6 +141,7 @@ var knownDemandModelSpellings = []string{
 	"gpt-6.2-astra",
 	"z-ai/glm-5.2",
 	"z-ai/glm-5.3",
+	"deepseek/deepseek-v4.1-flash-1214-uncensored",
 }
 
 var knownDemandModelKeys = func() map[string]struct{} {

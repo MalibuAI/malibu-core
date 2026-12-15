@@ -17788,7 +17788,9 @@
         "coordinator/internal/routedbilling/seller_ledger_http.go:WithSellerAccounts",
         "coordinator/internal/billing/seller_accounts.go:sellerLedgerPolicyTx",
         "coordinator/internal/billing/seller_promote.go:PromoteSellerLevels",
-        "coordinator/cmd/coordinator/routed_billing.go:startSellerPromotionJob"
+        "coordinator/cmd/coordinator/routed_billing.go:startSellerPromotionJob",
+        "gateway/internal/sellermarket/ledger_client.go:Accounts",
+        "gateway/internal/sellermarket/ledger_client.go:Config"
       ],
       "tests": [
         "coordinator/internal/billing/seller_accounts_test.go:TestSellerHoldsFollowTrackAndLevelAtAccrual",
@@ -17810,7 +17812,11 @@
         "coordinator/internal/billing/golden_db_trace_test.go:TestGoldenDBTrace_SellerLedgerLevels",
         "coordinator/internal/billing/golden_db_trace_test.go:TestGoldenDBTrace_SellerLedger",
         "coordinator/internal/config/seller_ledger_config_test.go:TestSellerLedgerDefaultsAndValidation",
-        "coordinator/internal/routedbilling/seller_ledger_http_test.go:TestSellerLedgerHTTPTracksAndAuth"
+        "coordinator/internal/routedbilling/seller_ledger_http_test.go:TestSellerLedgerHTTPTracksAndAuth",
+        "gateway/internal/sellermarket/ledger_client_reads_test.go:TestLedgerClientAccountsConfigAndFrozen",
+        "gateway/internal/sellermarket/ledger_client_reads_test.go:TestLedgerWireContractWithCoordinator",
+        "coordinator/internal/billing/seller_wire_fixture_test.go:TestSellerLedgerWireMatchesSharedFixture",
+        "gateway/internal/router/seller_api_test.go:TestSellerAPIFrozenVisibility"
       ],
       "journeys": [],
       "evidence": [],
@@ -17845,7 +17851,8 @@
         "coordinator/internal/billing/seller_freeze.go:UnfreezeSeller",
         "coordinator/internal/billing/seller_freeze.go:VoidSellerEarnings",
         "coordinator/internal/billing/seller_ledger.go:sellerBalancesFullTx",
-        "coordinator/internal/payout/seller_worker.go:send"
+        "coordinator/internal/payout/seller_worker.go:send",
+        "gateway/internal/router/seller_api_ledger.go:frozenCode"
       ],
       "tests": [
         "coordinator/internal/billing/seller_freeze_test.go:TestSellerFreezeSavesPreFreezeOnceAndBlocksPayouts",
@@ -17854,7 +17861,9 @@
         "coordinator/internal/billing/seller_freeze_test.go:TestSellerCaseIDSharedByFreezeAndVoid",
         "coordinator/internal/billing/golden_db_trace_test.go:TestGoldenDBTrace_SellerLedgerHeld",
         "coordinator/internal/payout/seller_worker_test.go:TestSellerWorkerFrozenSellerFailsQueuedWithoutBroadcast",
-        "coordinator/internal/routedbilling/seller_ledger_http_test.go:TestSellerLedgerHTTPTracksAndAuth"
+        "coordinator/internal/routedbilling/seller_ledger_http_test.go:TestSellerLedgerHTTPTracksAndAuth",
+        "gateway/internal/router/seller_api_test.go:TestSellerAPIFrozenVisibility",
+        "gateway/internal/sellermarket/ledger_client_reads_test.go:TestLedgerClientAccountsConfigAndFrozen"
       ],
       "journeys": [],
       "evidence": [],

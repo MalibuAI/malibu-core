@@ -1,6 +1,6 @@
 # SPEC-056 - Seller API-Key & Quota Marketplace
 
-**Version:** 0.4.4
+**Version:** 0.4.5
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/MalibuAI/malibu-core/issues/212
@@ -9,7 +9,7 @@ Issue: https://github.com/MalibuAI/malibu-core/issues/212
 {
   "spec_id": "SPEC-056",
   "title": "Seller API-Key & Quota Marketplace",
-  "version": "0.4.4",
+  "version": "0.4.5",
   "path": "specs/SPEC-056-seller-marketplace.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -26,7 +26,7 @@ Issue: https://github.com/MalibuAI/malibu-core/issues/212
     "verdict": "DECISION_REQUIRED",
     "owner": "@Augustas11",
     "issue": "https://github.com/Augustas11/macprovider/issues/2804",
-    "rationale": "SPEC-056 v0.4.4: the key vault, provider allowlist, prober, order book, seller routing, the public /v1/seller/* Gateway routes and the Gateway startup wiring (seller_marketplace.enabled, off by default, with the seller_marketplace_off runtime kill switch) are on main, with the Coordinator seller ledger (SPEC-005 Appendix H), which locks a bound payout wallet. v0.4.1 adds an operator-approved open-beta override permitting deploy/tee/docker-compose.prod.yaml to set self_serve: true while payout blast radius is bounded by an operator-managed seller treasury balance until R007-R009 ship. v0.4.0 adds wallet-first Console sellers (R003), partner and open seller tracks with a self_serve switch, and for open sellers trust levels, payout holds and ceilings (R007), provider-account binding and leaked-key screening (R008) and stolen-key reports (R009). Partners keep no hold. v0.4.2: the R007 Coordinator tracks, holds and level caps are implemented (SPEC-005 H.1); with v0.4.3, the Coordinator freeze, unfreeze and void (R009 ledger part) are implemented; with v0.4.4, the Coordinator moving-up job; the Gateway side, the stolen-key report route and R008 are not."
+    "rationale": "SPEC-056 v0.4.5: the vault, allowlist, prober, order book, seller routing, /v1/seller/* routes and startup wiring (seller_marketplace.enabled, seller_marketplace_off kill switch) are on main with the Coordinator seller ledger (SPEC-005 Appendix H). v0.4.1 permits self_serve: true in prod under the open-beta override. v0.4.0 adds partner and open tracks, trust levels, holds and ceilings (R007), R008 and R009. On main, not deployed: the Coordinator tracks, holds and caps (v0.4.2), freeze, unfreeze and void (v0.4.3), the moving-up job (v0.4.4), and the Gateway ledger reads with the seller-facing frozen flag (v0.4.5). Not implemented: the Gateway order book use of R007, the stolen-key report route and R008."
   }
 }
 ```
@@ -45,7 +45,7 @@ needed.
 Out of scope: Mac provider onboarding (SPEC-003), hosted connectors, and any
 change to buyer pricing.
 
-### 1.1 Implementation status (v0.4.4)
+### 1.1 Implementation status (v0.4.5)
 
 | Area | Status | Where |
 |---|---|---|
@@ -606,7 +606,9 @@ are owned by SPEC-005 Appendix H.
 - **Frozen seller and notification.** No payout is queued or sent; earnings
   still accrue, so nothing is lost if the freeze is lifted. Withdraw returns
   `423 seller_frozen`. While frozen, `GET /v1/seller/earnings` and
-  `GET /v1/seller/payouts` report `frozen: true` and `frozen_reason`, and when
+  `GET /v1/seller/payouts` report `frozen: true` and the fixed
+  `frozen_code: "seller_frozen"`; the operator's free-text `frozen_reason`
+  stays operator-only and MUST NOT appear in seller responses. When
   an account email is on file and mail is configured, Malibu sends a freeze
   notice with instructions to request operator review.
 - **Operator recovery and void.** Only an operator, after reviewing the case,
@@ -666,6 +668,10 @@ None yet.
 
 ## 8. Changelog and history
 
+- 0.4.5 (2026-12-15): The Gateway ledger client reads accounts and config
+  (R007), passes `423 seller_frozen` through with fixed text, and earnings
+  and payouts show `frozen` with a fixed `frozen_code`, never the free-text
+  reason (R009). Earnings show the hold window and next maturity.
 - 0.4.4 (2026-12-15): The Coordinator moving-up job of R007 is on `main`
   (SPEC-005 Appendix H.1 v0.6.45). The Gateway parts of R007 are pending.
 - 0.4.3 (2026-12-15): The Coordinator freeze, unfreeze and void of R009

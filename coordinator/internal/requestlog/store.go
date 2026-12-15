@@ -294,7 +294,16 @@ CREATE INDEX IF NOT EXISTS idx_request_idempotency_request
 	if err := s.ensureColumns(ctx); err != nil {
 		return err
 	}
-	return s.ensureIdempotencyAccountScope(ctx)
+	if err := s.ensureIdempotencyAccountScope(ctx); err != nil {
+		return err
+	}
+	// Run after ensureIdempotencyAccountScope so existing v2 tables on
+	// OpenStore receive the created_at_utc prune index on this ephemeral table.
+	_, err := s.db.ExecContext(ctx, `
+CREATE INDEX IF NOT EXISTS idx_request_idempotency_keys_created_at_utc
+    ON request_idempotency_keys(created_at_utc);
+`)
+	return err
 }
 
 func (s *Store) Insert(ctx context.Context, row Row) error {
@@ -469,28 +478,118 @@ func (s *Store) ReserveIdempotencyKeyForAccount(ctx context.Context, account Aut
 
 // pruneBatchSize bounds a single retention DELETE to keep the write lock
 // short while billing's 6s hot path is sharing the same SQLite handle.
-// The pruner loops until a partial batch comes back. Both statements use
-// sargable range predicates on fixed-width UTC timestamps (sqliteTimeText)
-// backed by dedicated prune indexes so SQLite avoids full-table scans.
+// The pruner loops until a partial batch comes back. All four statements use
+// sargable range predicates on ts_utc / created_at_utc backed by dedicated
+// prune indexes so SQLite avoids full-table scans. Rows strictly before the
+// cutoff's whole second use fast lexical comparison; when cutoff has sub-second
+// nanoseconds, the 1-second boundary slice [S+"." .. S+"Z"] is scanned via the
+// same index and checked with exact time.Parse(RFC3339Nano) so legacy
+// variable-width timestamps order identically to fixed-width sqliteTimeText.
 const (
-	pruneBatchSize          = 500
-	pruneIdempotencyKeysSQL = `DELETE FROM request_idempotency_keys WHERE rowid IN (SELECT rowid FROM request_idempotency_keys WHERE created_at_utc < ? LIMIT ?)`
-	pruneRequestLogSQL      = `DELETE FROM request_log WHERE rowid IN (SELECT rowid FROM request_log WHERE account_id IS NULL AND ts_utc < ? LIMIT ?)`
+	pruneBatchSize               = 500
+	pruneIdempotencyKeysSQL      = `DELETE FROM request_idempotency_keys WHERE rowid IN (SELECT rowid FROM request_idempotency_keys WHERE created_at_utc < ? LIMIT ?)`
+	pruneRequestLogSQL           = `DELETE FROM request_log WHERE rowid IN (SELECT rowid FROM request_log WHERE account_id IS NULL AND ts_utc < ? LIMIT ?)`
+	pruneIdempotencyKeysSliceSQL = `SELECT rowid, created_at_utc FROM request_idempotency_keys WHERE created_at_utc >= ? AND created_at_utc <= ?`
+	pruneRequestLogSliceSQL      = `SELECT rowid, ts_utc FROM request_log WHERE account_id IS NULL AND ts_utc >= ? AND ts_utc <= ?`
 )
 
 func (s *Store) PruneBefore(ctx context.Context, cutoff time.Time) (int64, error) {
 	if s == nil || s.db == nil {
 		return 0, fmt.Errorf("store is closed")
 	}
-	cutoffText := sqliteTimeText(cutoff)
-	if err := pruneBatched(ctx, s.db, pruneIdempotencyKeysSQL, cutoffText); err != nil {
+	cutoffUTC := cutoff.UTC()
+	cutoffSec := cutoffUTC.Truncate(time.Second).Format("2006-01-02T15:04:05")
+	if err := pruneBatched(ctx, s.db, pruneIdempotencyKeysSQL, cutoffSec); err != nil {
 		return 0, err
+	}
+	if cutoffUTC.Nanosecond() > 0 {
+		if _, err := pruneSameSecondSlice(ctx, s.db, pruneIdempotencyKeysSliceSQL, "request_idempotency_keys", cutoffSec, cutoffUTC); err != nil {
+			return 0, err
+		}
 	}
 	// SPEC-005 §2.1b: rows with an account leave through the billing
 	// wholesale fold (billing.Store.FoldWholesaleRequestLog), a request at a
 	// time, so a D1a statement keeps their usage and no attempt ordinal
 	// shifts under a row still to be priced.
-	return pruneBatchedCounting(ctx, s.db, pruneRequestLogSQL, cutoffText)
+	deleted, err := pruneBatchedCounting(ctx, s.db, pruneRequestLogSQL, cutoffSec)
+	if err != nil {
+		return deleted, err
+	}
+	if cutoffUTC.Nanosecond() > 0 {
+		extra, err := pruneSameSecondSlice(ctx, s.db, pruneRequestLogSliceSQL, "request_log", cutoffSec, cutoffUTC)
+		deleted += extra
+		if err != nil {
+			return deleted, err
+		}
+	}
+	return deleted, nil
+}
+
+// pruneSameSecondSlice evaluates rows falling inside cutoffSec's exact 1-second
+// UTC window using an indexed range scan [cutoffSec+".", cutoffSec+"Z"] and
+// deletes those with parsed RFC3339Nano timestamps strictly before cutoffUTC.
+func pruneSameSecondSlice(ctx context.Context, db *sql.DB, selectSQL, table, cutoffSec string, cutoffUTC time.Time) (int64, error) {
+	var deletePrefix string
+	switch table {
+	case "request_log":
+		deletePrefix = "DELETE FROM request_log WHERE rowid IN ("
+	case "request_idempotency_keys":
+		deletePrefix = "DELETE FROM request_idempotency_keys WHERE rowid IN ("
+	default:
+		return 0, fmt.Errorf("unsupported prune table %q", table)
+	}
+	rows, err := db.QueryContext(ctx, selectSQL, cutoffSec+".", cutoffSec+"Z")
+	if err != nil {
+		return 0, err
+	}
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		var tsRaw string
+		if err := rows.Scan(&id, &tsRaw); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		if t, parseErr := time.Parse(time.RFC3339Nano, tsRaw); parseErr == nil && t.Before(cutoffUTC) {
+			ids = append(ids, id)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return 0, err
+	}
+	rows.Close()
+
+	var total int64
+	for start := 0; start < len(ids); start += pruneBatchSize {
+		end := start + pruneBatchSize
+		if end > len(ids) {
+			end = len(ids)
+		}
+		chunk := ids[start:end]
+		placeholders := strings.Repeat("?,", len(chunk)-1) + "?"
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			args[i] = id
+		}
+		res, err := db.ExecContext(ctx, deletePrefix+placeholders+")", args...)
+		if err != nil {
+			return total, err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return total, err
+		}
+		total += n
+		if end < len(ids) {
+			select {
+			case <-ctx.Done():
+				return total, ctx.Err()
+			case <-time.After(pruneBatchYieldMs * time.Millisecond):
+			}
+		}
+	}
+	return total, nil
 }
 
 // pruneBatchYieldMs is the sleep between full batches so concurrent
@@ -884,6 +983,9 @@ SELECT `+accountSelect+`, idempotency_key, body_sha256, request_id, created_at_u
 	if _, err := tx.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_request_idempotency_request ON request_idempotency_keys(request_id)`); err != nil {
 		return err
 	}
+	if _, err := tx.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_request_idempotency_keys_created_at_utc ON request_idempotency_keys(created_at_utc)`); err != nil {
+		return err
+	}
 	if err := tx.Commit(); err != nil {
 		return err
 	}
@@ -964,6 +1066,16 @@ var migrationKeyDefs = []struct {
 		Columns:   []string{"account_id", "id"},
 		IndexName: "idx_request_log_account_id",
 		DDL:       `CREATE INDEX idx_request_log_account_id ON request_log(account_id, id DESC) WHERE account_id IS NOT NULL`,
+	},
+	{
+		// SPEC-002 v1.6.50 / issue #185: partial-NULL anonymous prune
+		// index on request_log(ts_utc) WHERE account_id IS NULL.
+		// Not a reconciliation key; registered here so migrate-indexes
+		// builds it outside OpenStore startup and reports its state.
+		Key:       "anon_ts_utc",
+		Columns:   []string{"ts_utc", "account_id"},
+		IndexName: "idx_request_log_anon_ts_utc",
+		DDL:       `CREATE INDEX idx_request_log_anon_ts_utc ON request_log(ts_utc) WHERE account_id IS NULL`,
 	},
 }
 
@@ -1201,27 +1313,6 @@ func (s *Store) MigrateIndexes(ctx context.Context) error {
 	// cannot drift on index names.
 	for _, def := range migrationKeyDefs {
 		if err := s.createIndexIfAbsent(ctx, def.IndexName, def.DDL); err != nil {
-			return err
-		}
-	}
-	// Build prune indexes (issue #185) via MigrateIndexes rather than
-	// daemon startup OpenStore/migrate so existing large deployments never
-	// hold a synchronous full-table writer lock past startup readiness.
-	pruneIndexes := []struct {
-		name string
-		ddl  string
-	}{
-		{
-			name: "idx_request_log_anon_ts_utc",
-			ddl:  `CREATE INDEX idx_request_log_anon_ts_utc ON request_log(ts_utc) WHERE account_id IS NULL`,
-		},
-		{
-			name: "idx_request_idempotency_keys_created_at_utc",
-			ddl:  `CREATE INDEX idx_request_idempotency_keys_created_at_utc ON request_idempotency_keys(created_at_utc)`,
-		},
-	}
-	for _, idx := range pruneIndexes {
-		if err := s.createIndexIfAbsent(ctx, idx.name, idx.ddl); err != nil {
 			return err
 		}
 	}

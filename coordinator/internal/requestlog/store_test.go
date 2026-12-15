@@ -299,9 +299,9 @@ func TestRequestLogPruneBeforeDeletesOldRowsOnly(t *testing.T) {
 	}
 
 	// Verify mixed legacy RFC3339Nano variable-width rows against a fractional
-	// cutoff: older rows delete, exact/newer variable-width rows never get
-	// prematurely deleted.
-	fracCutoff := time.Date(2026, 6, 2, 0, 0, 0, 500_000_000, time.UTC)
+	// cutoff (including exact whole-second and prefix-fraction edge cases inside
+	// the cutoff second).
+	fracCutoff := time.Date(2026, 6, 2, 0, 0, 0, 500_000_001, time.UTC)
 	legacyRows := []struct {
 		id  string
 		ts  string
@@ -309,8 +309,10 @@ func TestRequestLogPruneBeforeDeletesOldRowsOnly(t *testing.T) {
 	}{
 		{id: "legacy-old-sec", ts: "2026-06-01T23:59:59Z", del: true},
 		{id: "legacy-old-frac", ts: "2026-06-01T23:59:59.5Z", del: true},
+		{id: "legacy-same-sec-zero", ts: "2026-06-02T00:00:00Z", del: true},
 		{id: "legacy-old-subsec", ts: "2026-06-02T00:00:00.1Z", del: true},
-		{id: "legacy-eq-frac", ts: "2026-06-02T00:00:00.5Z", del: false},
+		{id: "legacy-old-prefix-frac", ts: "2026-06-02T00:00:00.5Z", del: true},
+		{id: "legacy-eq-frac", ts: "2026-06-02T00:00:00.500000001Z", del: false},
 		{id: "legacy-new-subsec", ts: "2026-06-02T00:00:00.9Z", del: false},
 		{id: "legacy-new-sec", ts: "2026-06-02T00:00:01Z", del: false},
 	}
@@ -327,9 +329,9 @@ func TestRequestLogPruneBeforeDeletesOldRowsOnly(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PruneBefore legacy fractional cutoff: %v", err)
 	}
-	// Deletes req-cutoff (2026-06-01T00:00:00Z), req-new (2026-06-01T00:00:01Z), + 3 old legacy rows = 5.
-	if deleted != 5 {
-		t.Fatalf("legacy PruneBefore deleted=%d want 5", deleted)
+	// Deletes req-cutoff (2026-06-01T00:00:00Z), req-new (2026-06-01T00:00:01Z), + 5 old legacy rows = 7.
+	if deleted != 7 {
+		t.Fatalf("legacy PruneBefore deleted=%d want 7", deleted)
 	}
 	for _, lr := range legacyRows {
 		var count int
@@ -391,8 +393,8 @@ func TestReserveIdempotencyKeyDetectsReplayConflictAndPrunes(t *testing.T) {
 	}
 
 	// Verify mixed legacy RFC3339Nano variable-width rows alongside sqliteTimeText
-	// rows against a fractional cutoff.
-	fracCutoff := time.Date(2026, 6, 2, 0, 0, 0, 500_000_000, time.UTC)
+	// rows against a fractional cutoff (including exact same-second legacy rows).
+	fracCutoff := time.Date(2026, 6, 2, 0, 0, 0, 500_000_001, time.UTC)
 	if _, _, err := store.ReserveIdempotencyKey(ctx, "", "idem-fixed-new", "hash-fn", "req-fn", fracCutoff); err != nil {
 		t.Fatalf("ReserveIdempotencyKey fixed new: %v", err)
 	}
@@ -404,9 +406,11 @@ func TestReserveIdempotencyKeyDetectsReplayConflictAndPrunes(t *testing.T) {
 	}{
 		{key: "idem-legacy-old-sec", req: "req-li-0", ts: "2026-06-01T23:59:59Z", del: true},
 		{key: "idem-legacy-old-frac", req: "req-li-1", ts: "2026-06-01T23:59:59.5Z", del: true},
-		{key: "idem-legacy-old-subsec", req: "req-li-2", ts: "2026-06-02T00:00:00.1Z", del: true},
-		{key: "idem-legacy-eq-frac", req: "req-li-3", ts: "2026-06-02T00:00:00.5Z", del: false},
-		{key: "idem-legacy-new-sec", req: "req-li-4", ts: "2026-06-02T00:00:01Z", del: false},
+		{key: "idem-legacy-same-sec-zero", req: "req-li-2", ts: "2026-06-02T00:00:00Z", del: true},
+		{key: "idem-legacy-old-subsec", req: "req-li-3", ts: "2026-06-02T00:00:00.1Z", del: true},
+		{key: "idem-legacy-old-prefix-frac", req: "req-li-4", ts: "2026-06-02T00:00:00.5Z", del: true},
+		{key: "idem-legacy-eq-frac", req: "req-li-5", ts: "2026-06-02T00:00:00.500000001Z", del: false},
+		{key: "idem-legacy-new-sec", req: "req-li-6", ts: "2026-06-02T00:00:01Z", del: false},
 	}
 	for _, li := range legacyIdem {
 		if _, err := store.db.ExecContext(ctx,
@@ -907,18 +911,18 @@ func TestPruneBeforeNoSQLiteBusyUnderConcurrentInsert(t *testing.T) {
 	}
 }
 
-// TestPruneBeforeUsesTsUtcIndex pins both PruneBefore DELETE statements
+// TestPruneBeforeUsesTsUtcIndex pins all four PruneBefore statements
 // to their dedicated indexes via EXPLAIN QUERY PLAN using the exact
 // production SQL constants so query-plan regressions fail immediately.
 func TestPruneBeforeUsesTsUtcIndex(t *testing.T) {
 	store := openTestStore(t)
 	defer store.Close()
 	ctx := context.Background()
-	cutoff := sqliteTimeText(time.Now().UTC())
+	cutoffSec := time.Now().UTC().Truncate(time.Second).Format("2006-01-02T15:04:05")
 
-	explain := func(t *testing.T, query, wantIndex, forbid string) {
+	explain := func(t *testing.T, query, wantIndex, forbid string, args ...any) {
 		t.Helper()
-		rows, err := store.db.QueryContext(ctx, "EXPLAIN QUERY PLAN "+query, cutoff, pruneBatchSize)
+		rows, err := store.db.QueryContext(ctx, "EXPLAIN QUERY PLAN "+query, args...)
 		if err != nil {
 			t.Fatalf("explain: %v", err)
 		}
@@ -945,31 +949,69 @@ func TestPruneBeforeUsesTsUtcIndex(t *testing.T) {
 		}
 	}
 
-	// Before MigrateIndexes runs, sargable ts_utc < ? already uses the
-	// existing idx_request_log_ts_utc without a full-table SCAN.
-	t.Run("request_log_pre_migrate_indexes", func(t *testing.T) {
-		explain(t, pruneRequestLogSQL, "idx_request_log_ts_utc", "SCAN request_log")
+	// Before MigrateIndexes runs, sargable ts_utc predicates already use
+	// idx_request_log_ts_utc and request_idempotency_keys already uses
+	// idx_request_idempotency_keys_created_at_utc without a full-table SCAN.
+	t.Run("pre_migrate_indexes", func(t *testing.T) {
+		explain(t, pruneRequestLogSQL, "idx_request_log_ts_utc", "SCAN request_log", cutoffSec, pruneBatchSize)
+		explain(t, pruneRequestLogSliceSQL, "idx_request_log_ts_utc", "SCAN request_log", cutoffSec+".", cutoffSec+"Z")
+		explain(t, pruneIdempotencyKeysSQL, "idx_request_idempotency_keys_created_at_utc", "SCAN request_idempotency_keys", cutoffSec, pruneBatchSize)
+		explain(t, pruneIdempotencyKeysSliceSQL, "idx_request_idempotency_keys_created_at_utc", "SCAN request_idempotency_keys", cutoffSec+".", cutoffSec+"Z")
 	})
 
 	if err := store.MigrateIndexes(ctx); err != nil {
 		t.Fatalf("MigrateIndexes: %v", err)
 	}
 
+	status, err := store.MigrationState(ctx)
+	if err != nil {
+		t.Fatalf("MigrationState post-migrate: %v", err)
+	}
+	var sawAnon bool
+	for _, k := range status.Keys {
+		if k.Key == "anon_ts_utc" {
+			sawAnon = true
+			if k.State != "indexed" {
+				t.Fatalf("anon_ts_utc state=%q want indexed", k.State)
+			}
+		}
+	}
+	if !sawAnon {
+		t.Fatalf("anon_ts_utc key missing from MigrationState")
+	}
+
 	cases := []struct {
 		name      string
 		query     string
+		args      []any
 		wantIndex string
 		forbid    string
 	}{
 		{
 			name:      "request_log",
 			query:     pruneRequestLogSQL,
+			args:      []any{cutoffSec, pruneBatchSize},
+			wantIndex: "idx_request_log_anon_ts_utc",
+			forbid:    "SCAN request_log",
+		},
+		{
+			name:      "request_log_slice",
+			query:     pruneRequestLogSliceSQL,
+			args:      []any{cutoffSec + ".", cutoffSec + "Z"},
 			wantIndex: "idx_request_log_anon_ts_utc",
 			forbid:    "SCAN request_log",
 		},
 		{
 			name:      "request_idempotency_keys",
 			query:     pruneIdempotencyKeysSQL,
+			args:      []any{cutoffSec, pruneBatchSize},
+			wantIndex: "idx_request_idempotency_keys_created_at_utc",
+			forbid:    "SCAN request_idempotency_keys",
+		},
+		{
+			name:      "request_idempotency_keys_slice",
+			query:     pruneIdempotencyKeysSliceSQL,
+			args:      []any{cutoffSec + ".", cutoffSec + "Z"},
 			wantIndex: "idx_request_idempotency_keys_created_at_utc",
 			forbid:    "SCAN request_idempotency_keys",
 		},
@@ -977,7 +1019,7 @@ func TestPruneBeforeUsesTsUtcIndex(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			explain(t, tc.query, tc.wantIndex, tc.forbid)
+			explain(t, tc.query, tc.wantIndex, tc.forbid, tc.args...)
 		})
 	}
 }
@@ -1012,8 +1054,8 @@ func TestMigrationStateReportsPerKeyStatesAndAggregate(t *testing.T) {
 	if status.Aggregate != "unindexed" {
 		t.Fatalf("aggregate=%q, want unindexed (state B both keys)", status.Aggregate)
 	}
-	if len(status.Keys) != 3 {
-		t.Fatalf("len(keys)=%d, want 3: %#v", len(status.Keys), status.Keys)
+	if len(status.Keys) != 4 {
+		t.Fatalf("len(keys)=%d, want 4: %#v", len(status.Keys), status.Keys)
 	}
 	for _, k := range status.Keys {
 		if k.State != "unindexed" {
@@ -1046,16 +1088,20 @@ func TestMigrationStateReportsPerKeyStatesAndAggregate(t *testing.T) {
 		}
 	}
 
-	// Simulate a partial-rollout legacy mix: drop both indexes (their
-	// account_id reference would block DROP COLUMN), then drop the
-	// account_id column. account_external_request_id key → legacy
-	// (column absent). external_request_id key → unindexed (column
+	// Simulate a partial-rollout legacy mix: drop account_id-referencing
+	// indexes (their reference would block DROP COLUMN), then drop the
+	// account_id column. account_external_request_id and anon_ts_utc keys →
+	// legacy (column absent). external_request_id key → unindexed (column
 	// present, no index). Aggregate MUST be legacy (any-legacy wins).
-	if _, err := store.db.ExecContext(ctx, `DROP INDEX idx_request_log_account_external_request_id`); err != nil {
-		t.Fatalf("DROP INDEX composite: %v", err)
-	}
-	if _, err := store.db.ExecContext(ctx, `DROP INDEX idx_request_log_external_request_id`); err != nil {
-		t.Fatalf("DROP INDEX ext: %v", err)
+	for _, idxName := range []string{
+		"idx_request_log_account_external_request_id",
+		"idx_request_log_external_request_id",
+		"idx_request_log_account_id",
+		"idx_request_log_anon_ts_utc",
+	} {
+		if _, err := store.db.ExecContext(ctx, "DROP INDEX "+idxName); err != nil {
+			t.Fatalf("DROP INDEX %s: %v", idxName, err)
+		}
 	}
 	if _, err := store.db.ExecContext(ctx, `ALTER TABLE request_log DROP COLUMN account_id`); err != nil {
 		t.Skipf("DROP COLUMN unsupported on this sqlite build (need 3.35+): %v", err)
@@ -1067,7 +1113,7 @@ func TestMigrationStateReportsPerKeyStatesAndAggregate(t *testing.T) {
 	if status.Aggregate != "legacy" {
 		t.Fatalf("aggregate mixed=%q, want legacy (any-legacy wins)", status.Aggregate)
 	}
-	var sawLegacy, sawUnindexed bool
+	var sawLegacy, sawUnindexed, sawAnonLegacy bool
 	for _, k := range status.Keys {
 		switch k.Key {
 		case "account_external_request_id":
@@ -1075,12 +1121,20 @@ func TestMigrationStateReportsPerKeyStatesAndAggregate(t *testing.T) {
 				t.Errorf("account key state=%q, want legacy", k.State)
 			}
 			sawLegacy = true
+		case "anon_ts_utc":
+			if k.State != "legacy" {
+				t.Errorf("anon_ts_utc key state=%q, want legacy", k.State)
+			}
+			sawAnonLegacy = true
 		case "external_request_id":
 			if k.State != "unindexed" {
 				t.Errorf("ext key state=%q, want unindexed", k.State)
 			}
 			sawUnindexed = true
 		}
+	}
+	if !sawLegacy || !sawUnindexed || !sawAnonLegacy {
+		t.Fatalf("expected legacy + anon_ts_utc legacy + unindexed keys, got %+v", status.Keys)
 	}
 	if !sawLegacy || !sawUnindexed {
 		t.Fatalf("expected one legacy + one unindexed key; got %#v", status.Keys)

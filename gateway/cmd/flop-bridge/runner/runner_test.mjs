@@ -63,11 +63,57 @@ function feeApi(fees) {
   return { tx: { computeChannel: tx }, createType: () => 0 };
 }
 
-test("estimateOpenFeeWei takes the worst open variant plus 20% margin", async () => {
+test("estimateOpenFeeWei takes the worst open variant plus 20% margin and fails closed on any gap", async () => {
   const api = feeApi({ openChannel: 900n, openChannelWithOffer: 1000n, openChannelWithProfiledOffer: new Error("boom") });
-  assert.equal(await estimateOpenFeeWei(api, "5Addr"), 1200n);
-  assert.equal(await estimateOpenFeeWei(feeApi({ openChannel: new Error("x") }), "5Addr"), null);
-  assert.equal(await estimateOpenFeeWei({ tx: {} }, "5Addr"), null);
+  const all = feeApi({ openChannel: 900n, openChannelWithOffer: 1000n, openChannelWithProfiledOffer: 950n });
+  assert.deepEqual(await estimateOpenFeeWei(all, "5Addr"), { feeWei: 1200n, failed: [] });
+  // Any variant failing (it may be the one the SDK signs) fails closed.
+  assert.deepEqual(await estimateOpenFeeWei(api, "5Addr"), { feeWei: null, failed: ["openChannelWithProfiledOffer"] });
+  // A zero / missing partialFee counts as a failure, not a zero reserve.
+  assert.equal((await estimateOpenFeeWei(feeApi({ openChannel: 0n }), "5Addr")).feeWei, null);
+  assert.equal((await estimateOpenFeeWei(feeApi({}), "5Addr")).feeWei, null);
+  assert.equal((await estimateOpenFeeWei({ tx: {} }, "5Addr")).feeWei, null);
+});
+
+test("executeRunnerInput fails closed without opening when the open fee cannot be estimated", async () => {
+  let factoryCalled = false;
+  const api = {
+    ...feeApi({ openChannelWithOffer: new Error("metadata mismatch") }),
+    query: {
+      system: { account: async () => ({ data: { free: 100_000_000_000_000_000_000n, frozen: 0n } }) },
+      transactionPayment: { nextFeeMultiplier: async () => 1_000_000_000_000_000_000n },
+    },
+  };
+  const out = await executeRunnerInput(
+    {
+      network: "testnet",
+      rpcUrl: "wss://testnet.flop.network",
+      miner: "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY",
+      endpoint: "https://miner.example.invalid",
+      model: "qwen/qwen3-14b",
+      escrowFlop: 0.3,
+      balanceFloorFlop: 0.1,
+      maxFeeMultiplier: 1.5,
+      chat: { messages: [{ role: "user", content: "hello" }] },
+    },
+    {
+      signer: { address: "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY" },
+      keyring: { Keyring: class {} },
+      utilCrypto: { cryptoWaitReady: async () => true },
+      sdk: {
+        getFlopNetworkProfile: () => ({ rpc: "wss://testnet.flop.network" }),
+        FlopClient: { createWithKeypair: async () => ({ api, disconnect: async () => {} }) },
+      },
+      runtimeFactory: async () => {
+        factoryCalled = true;
+        throw new Error("must not open a channel");
+      },
+    },
+  );
+  assert.equal(out.ok, false);
+  assert.equal(out.code, "fee_too_high");
+  assert.match(out.message, /could not be estimated/);
+  assert.equal(factoryCalled, false);
 });
 
 test("executeRunnerInput refuses to open when balance cannot cover escrow, floor and open fee", async () => {

@@ -105,13 +105,18 @@ export async function executeRunnerInput(input, deps = {}) {
     if (api?.query?.system?.account) {
       // Reserve the estimated open fee too: an open that cannot cover escrow
       // after fees fails on-chain but still pays the congestion-scaled fee.
+      // A real chain API always exposes api.tx; only bare test doubles omit it.
       let feeReserveWei = 0n;
-      if (api?.tx?.computeChannel) {
-        const estimate = await estimateOpenFeeWei(api, pair.address);
-        if (estimate === null) {
-          throw new BridgeStopError("fee_too_high", "FLOP channel open fee could not be estimated", false);
+      if (api?.tx) {
+        const { feeWei, failed } = await estimateOpenFeeWei(api, pair.address);
+        if (feeWei === null) {
+          throw new BridgeStopError(
+            "fee_too_high",
+            `FLOP channel open fee could not be estimated (${failed.join(", ")}); refusing to open`,
+            false,
+          );
         }
-        feeReserveWei = estimate;
+        feeReserveWei = feeWei;
       }
       const accountInfo = await api.query.system.account(pair.address);
       const spendableWei = extractSpendableWei(accountInfo);

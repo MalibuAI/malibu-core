@@ -307,6 +307,10 @@ func OpenStore(ctx context.Context, path string) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	if _, err := db.ExecContext(ctx, groupSpendSchema); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("create seller group spend table: %w", err)
+	}
 	return s, nil
 }
 
@@ -568,6 +572,93 @@ RETURNING daily_spent_day, daily_spent_credits`, day, deltaCredits, offerID, Max
 		return "", 0, ErrOfferNotFound
 	}
 	return storedDay, spent, err
+}
+
+// groupSpendSchema is created at open, outside storeMigrations, so it never
+// bumps user_version: an older Gateway image (blue/green overlap or a
+// rollback) still opens the shared seller DB and simply ignores the table.
+// SPEC-056-R007 ceilings count buyer spend per credential group (the key
+// fingerprint until R008) per UTC day, apart from the offer rows so deleting
+// and re-listing a key never resets it.
+const groupSpendSchema = `
+CREATE TABLE IF NOT EXISTS seller_group_daily_spend (
+	key_fingerprint TEXT NOT NULL,
+	day TEXT NOT NULL,
+	spent_credits INTEGER NOT NULL,
+	PRIMARY KEY (key_fingerprint, day)
+)`
+
+// groupSpendKeepDays is how long per-group daily spend rows are kept.
+const groupSpendKeepDays = 7
+
+// AddSpend adds deltaCredits to the offer's daily spend (as
+// AddOfferDailySpend) and to credential group's spend for day, in one
+// transaction. group "" means the offer row's key fingerprint. The group row
+// is written even when the offer row is gone (deleted while serving), and
+// then ErrOfferNotFound is returned after commit.
+func (s *Store) AddSpend(ctx context.Context, offerID, group, day string, deltaCredits int64) (offerDay string, offerSpent, groupSpent int64, err error) {
+	if deltaCredits < 0 || deltaCredits > MaxCapDailyCredits {
+		return "", 0, 0, fmt.Errorf("%w: spend delta out of range", ErrInvalidOffer)
+	}
+	if _, err := time.Parse(time.DateOnly, day); err != nil {
+		return "", 0, 0, fmt.Errorf("%w: spend day must be YYYY-MM-DD", ErrInvalidOffer)
+	}
+	missing := false
+	err = s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		var fp string
+		err := conn.QueryRowContext(ctx, `
+UPDATE seller_offers
+SET daily_spent_credits = CASE WHEN daily_spent_day >= ?1 THEN min(daily_spent_credits + ?2, ?4) ELSE ?2 END,
+    daily_spent_day = max(daily_spent_day, ?1)
+WHERE id = ?3
+RETURNING daily_spent_day, daily_spent_credits, key_fingerprint`, day, deltaCredits, offerID, MaxCapDailyCredits).Scan(&offerDay, &offerSpent, &fp)
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			missing = true
+		case err != nil:
+			return err
+		}
+		if group == "" {
+			group = fp
+		}
+		if group == "" {
+			return nil
+		}
+		return conn.QueryRowContext(ctx, `
+INSERT INTO seller_group_daily_spend (key_fingerprint, day, spent_credits) VALUES (?1, ?2, ?3)
+ON CONFLICT(key_fingerprint, day) DO UPDATE SET spent_credits = min(spent_credits + excluded.spent_credits, ?4)
+RETURNING spent_credits`, group, day, deltaCredits, MaxCapDailyCredits).Scan(&groupSpent)
+	})
+	if err == nil && missing {
+		err = ErrOfferNotFound
+	}
+	return offerDay, offerSpent, groupSpent, err
+}
+
+// GroupDailySpend returns each credential group's spend for day and prunes
+// rows older than groupSpendKeepDays.
+func (s *Store) GroupDailySpend(ctx context.Context, day string) (map[string]int64, error) {
+	d, err := time.Parse(time.DateOnly, day)
+	if err != nil {
+		return nil, fmt.Errorf("%w: spend day must be YYYY-MM-DD", ErrInvalidOffer)
+	}
+	// Pruning is best effort: a busy writer must not hide today's spend.
+	_, _ = s.db.ExecContext(ctx, `DELETE FROM seller_group_daily_spend WHERE day < ?`, d.AddDate(0, 0, -groupSpendKeepDays).Format(time.DateOnly))
+	rows, err := s.db.QueryContext(ctx, `SELECT key_fingerprint, spent_credits FROM seller_group_daily_spend WHERE day = ?`, day)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]int64{}
+	for rows.Next() {
+		var g string
+		var v int64
+		if err := rows.Scan(&g, &v); err != nil {
+			return nil, err
+		}
+		out[g] = v
+	}
+	return out, rows.Err()
 }
 
 // RecordOfferFailureTx records a passive failure, applies policy, and logs it.

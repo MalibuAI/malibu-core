@@ -242,5 +242,5 @@ func (s *Server) handleSellerCheckAgain(w http.ResponseWriter, r *http.Request, 
 	sm.Book.Invalidate(id)
 	refreshSellerOffer(r, sm, id)
 	payout, _ := boundWallet(r.Context(), sm, a.AccountID)
-	writeJSON(w, http.StatusOK, map[string]any{"offer": offerView(o, now.Format(time.DateOnly), payout), "check": probeView(pr)})
+	writeJSON(w, http.StatusOK, map[string]any{"offer": offerView(sm, o, now.Format(time.DateOnly), payout), "check": probeView(pr)})
 }

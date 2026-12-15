@@ -1765,6 +1765,14 @@ def check_prod(
             # (false during partner-only mode, or true under the open-beta override).
             if not isinstance(sm_cfg.get("self_serve"), bool):
                 errors.append("docker-compose.prod.yaml: seller_marketplace must set 'self_serve' to an explicit boolean (SPEC-056-R006 item 7)")
+            # SPEC-056-R006 item 7 / R007: self_serve true needs explicit
+            # positive open-track ceilings for new and established.
+            if sm_cfg.get("self_serve") is True:
+                ceil = sm_cfg.get("open_daily_ceiling_usd")
+                for lvl in ("new", "established"):
+                    v = ceil.get(lvl) if isinstance(ceil, dict) else None
+                    if isinstance(v, bool) or not isinstance(v, (int, float)) or not v >= 1:
+                        errors.append(f"docker-compose.prod.yaml: seller_marketplace.self_serve true requires open_daily_ceiling_usd.{lvl} >= 1 (SPEC-056-R006 item 7)")
             if sm_cfg.get("partner_accounts") != "env:MALIBU_SELLER_PARTNER_ACCOUNTS":
                 errors.append("docker-compose.prod.yaml: seller_marketplace must include 'partner_accounts: env:MALIBU_SELLER_PARTNER_ACCOUNTS'")
 

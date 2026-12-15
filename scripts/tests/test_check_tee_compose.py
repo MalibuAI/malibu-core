@@ -771,6 +771,37 @@ class ProdComposeTest(unittest.TestCase):
         errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
         self.assertTrue(any("db-import: must not receive MALIBU_SELLER_PARTNER_ACCOUNTS" in e for e in errs), errs)
 
+    def test_prod_self_serve_requires_positive_ceilings(self) -> None:
+        ceil = re.compile(r"  open_daily_ceiling_usd:\n    new: 25\n    established: 150\n    trusted: 0\n")
+        for variant, ok in (
+            ("", False),
+            ("  open_daily_ceiling_usd:\n    new: 0\n    established: 150\n", False),
+            ("  open_daily_ceiling_usd:\n    new: 25\n    established: -1\n", False),
+            ("  open_daily_ceiling_usd:\n    new: true\n    established: 150\n", False),
+            ('  open_daily_ceiling_usd:\n    new: "25"\n    established: 150\n', False),
+            ("  open_daily_ceiling_usd:\n    new: 0.5\n    established: 150\n", False),
+            ("  open_daily_ceiling_usd:\n    new: 1.5\n    established: 150\n", True),
+        ):
+            with self.subTest(variant=variant.strip() or "missing"):
+                prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()
+                tmpl = prod_doc["x-malibu-templates"]["gateway_yaml"]
+                self.assertIsNotNone(ceil.search(tmpl))
+                self.assertIn("  self_serve: true\n", tmpl)
+                prod_doc["x-malibu-templates"]["gateway_yaml"] = ceil.sub(variant, tmpl, count=1)
+                prod_doc["services"]["config-init"]["environment"]["GATEWAY_YAML_TEMPLATE"] = prod_doc["x-malibu-templates"]["gateway_yaml"]
+                errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
+                if ok:
+                    self.assertEqual(errs, [], errs)
+                else:
+                    self.assertTrue(any("open_daily_ceiling_usd" in e for e in errs), errs)
+        # self_serve false needs no ceilings.
+        prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()
+        tmpl = ceil.sub("", prod_doc["x-malibu-templates"]["gateway_yaml"], count=1).replace("  self_serve: true\n", "  self_serve: false\n", 1)
+        prod_doc["x-malibu-templates"]["gateway_yaml"] = tmpl
+        prod_doc["services"]["config-init"]["environment"]["GATEWAY_YAML_TEMPLATE"] = tmpl
+        errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
+        self.assertEqual(errs, [], errs)
+
     def test_prod_rejects_nested_or_duplicate_seller_marketplace(self) -> None:
         prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()
         prod_doc["x-malibu-templates"]["gateway_yaml"] = prod_doc["x-malibu-templates"]["gateway_yaml"].replace(

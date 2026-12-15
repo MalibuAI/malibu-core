@@ -1,6 +1,6 @@
 # SPEC-056 - Seller API-Key & Quota Marketplace
 
-**Version:** 0.4.5
+**Version:** 0.4.6
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/MalibuAI/malibu-core/issues/212
@@ -9,7 +9,7 @@ Issue: https://github.com/MalibuAI/malibu-core/issues/212
 {
   "spec_id": "SPEC-056",
   "title": "Seller API-Key & Quota Marketplace",
-  "version": "0.4.5",
+  "version": "0.4.6",
   "path": "specs/SPEC-056-seller-marketplace.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -26,7 +26,7 @@ Issue: https://github.com/MalibuAI/malibu-core/issues/212
     "verdict": "DECISION_REQUIRED",
     "owner": "@Augustas11",
     "issue": "https://github.com/Augustas11/macprovider/issues/2804",
-    "rationale": "SPEC-056 v0.4.5: the vault, allowlist, prober, order book, seller routing, /v1/seller/* routes and startup wiring (seller_marketplace.enabled, seller_marketplace_off kill switch) are on main with the Coordinator seller ledger (SPEC-005 Appendix H). v0.4.1 permits self_serve: true in prod under the open-beta override. v0.4.0 adds partner and open tracks, trust levels, holds and ceilings (R007), R008 and R009. On main, not deployed: the Coordinator tracks, holds and caps (v0.4.2), freeze, unfreeze and void (v0.4.3), the moving-up job (v0.4.4), and the Gateway ledger reads with the seller-facing frozen flag (v0.4.5). Not implemented: the Gateway order book use of R007, the stolen-key report route and R008."
+    "rationale": "SPEC-056 v0.4.6: the vault, allowlist, prober, order book, seller routing, /v1/seller/* routes and startup wiring (seller_marketplace.enabled, seller_marketplace_off kill switch) are on main with the Coordinator seller ledger (SPEC-005 Appendix H). v0.4.1 permits self_serve: true in prod under the open-beta override. v0.4.0 adds partner and open tracks, trust levels, holds and ceilings (R007), R008 and R009. On main, not deployed: the Coordinator tracks, holds and caps (v0.4.2), freeze, unfreeze and void (v0.4.3), the moving-up job (v0.4.4), the Gateway ledger reads with the seller-facing frozen flag (v0.4.5), and the Gateway order book use of R007 with ceilings and the self_serve startup gate (v0.4.6). Not implemented: the stolen-key report route and R008."
   }
 }
 ```
@@ -45,7 +45,7 @@ needed.
 Out of scope: Mac provider onboarding (SPEC-003), hosted connectors, and any
 change to buyer pricing.
 
-### 1.1 Implementation status (v0.4.5)
+### 1.1 Implementation status (v0.4.6)
 
 | Area | Status | Where |
 |---|---|---|
@@ -58,11 +58,11 @@ change to buyer pricing.
 | Order book, dual pricing, passive health, seller routing | on `main`, off until `seller_marketplace.enabled` | R004; `gateway/internal/sellermarket/orderbook.go`, `gateway/internal/router/router_seller.go` |
 | `ml_seller_` rejection on buyer routes | on `main` | R003; `gateway/internal/router/auth_helpers.go` |
 | `seller_marketplace.enabled` wiring, `seller_marketplace_off` kill switch | on `main`; enabled in `deploy/tee/docker-compose.prod.yaml` | R006; `gateway/cmd/gateway/seller_market.go`, `gateway/internal/config/seller_marketplace.go` |
-| `self_serve` switch (`true` in prod under v0.4.1 open-beta override) & `partner_accounts` | on `main` (v0.3.2); ledger track source pending | R003, R004, R006; `gateway/internal/config/seller_marketplace.go`, `gateway/internal/router/seller_api.go`, `gateway/internal/sellermarket/orderbook.go` |
+| `self_serve` switch (`true` in prod under v0.4.1 open-beta override) & `partner_accounts` (deprecated) | on `main` (v0.3.2); ledger partner track and startup gate on `main`, not deployed (v0.4.6) | R003, R004, R006; `gateway/internal/config/seller_marketplace.go`, `gateway/internal/router/seller_api.go`, `gateway/internal/sellermarket/orderbook.go` |
 | Seller payout worker (broadcaster) | on `main`, off by default | R006; `coordinator/internal/payout/seller_worker.go` |
 | Console seller sign-in with a wallet (SIWE `ml_seller_` key in the browser) | not implemented; the routes exist, the Console does not call them | R003; `MalibuAI/malibu` `console/views/earn.js` |
 | Partner and open ledger tracks, trust levels, payout holds, payout caps (Coordinator) | on `main`, not deployed, with the moving-up job (v0.4.4) | R007; SPEC-005 Appendix H.1; `coordinator/internal/billing/seller_accounts.go` |
-| Open-track daily ceilings, order book track sync (Gateway) | not implemented | R004, R007 |
+| Open-track daily ceilings, order book track sync (Gateway) | on `main`, not deployed (v0.4.6) | R004, R007; `gateway/internal/sellermarket/orderbook.go`, `gateway/internal/router/seller_api.go`, `docs/runbooks/seller-self-serve-rollout.md` |
 | Provider-account binding, leaked-key screening | not implemented | R008 |
 | Seller freeze, unfreeze, void of unpaid earnings (Coordinator) | on `main`, not deployed | R009; SPEC-005 Appendix H.1; `coordinator/internal/billing/seller_freeze.go` |
 | Stolen-key report route, automatic freeze (Gateway) | not implemented | R009 |
@@ -255,8 +255,8 @@ Contract for the public routes. On `main` since v0.2.0; no environment enables t
   `POST /v1/seller/offers/bulk`, `POST /v1/seller/offers/{id}/check-again`, and
   `PATCH /v1/seller/offers/{id}` when the trimmed `status` is `active`.
   Listing reads, pausing or deleting offers, earnings, health logs and
-  withdrawals remain open. (Until R007 moves tracks into the Coordinator ledger,
-  partner membership comes from `seller_marketplace.partner_accounts`.)
+  withdrawals remain open. (Partner membership is the ledger `partner` track
+  of R007; `seller_marketplace.partner_accounts` is deprecated.)
 
 ### SPEC-056-R004 - Dual pricing, order book and passive health
 
@@ -276,12 +276,11 @@ Contract for routing. Not yet implemented in v0.1.0.
   a fixed interval and tries them in order of effective cost factor, cheapest
   first, then Malibu's own upstreams. Among offers with the same effective
   cost factor, `partner` sellers go first, then open sellers by higher trust
-  level (R007), then pricing mode (spec-only target for R007; implementing
-  Gateway/Coordinator PRs update `golden/specs/seller-ledger.spec.json` and
-  `golden/drift-lock.json` alongside code per §5). While
+  level (R007), then pricing mode (the Gateway order is tested in
+  `gateway/internal/sellermarket/ledger_tracks_test.go`; the formal ledger
+  model does not cover routing). While
   `seller_marketplace.self_serve` is `false`, the order book filters out offers
-  from non-partner accounts (via `seller_marketplace.partner_accounts` until
-  R007 moves tracks to the ledger).
+  from sellers not on the ledger `partner` track (R007).
 - **Eligibility.** Seller offers MUST NOT serve privacy-class or
   privacy-sorted requests, TEE-routed models, wholesale routes, video inputs,
   or requests whose hold is not prepaid-funded or carries promo-bound or
@@ -393,10 +392,11 @@ Before enabling the marketplace in an environment, the operator MUST confirm:
 7. **Partner-only self-serve switch and self-serve gate.**
    `seller_marketplace.self_serve` defaults to `false` and MUST stay `false` in
    `deploy/tee/docker-compose.prod.yaml` while listing is restricted to
-   invited partner accounts (`seller_marketplace.partner_accounts`, comma-separated
-   seller account IDs supporting `env:NAME`, where unset or case-insensitive
-   `none` resolves to an empty set, required via
-   `${MALIBU_SELLER_PARTNER_ACCOUNTS:?required}` on prod TEE gateway). The
+   invited partners: sellers on the ledger `partner` track (R007). The
+   deprecated `seller_marketplace.partner_accounts` (comma-separated IDs,
+   `env:NAME`, `none` = empty, required via
+   `${MALIBU_SELLER_PARTNER_ACCOUNTS:?required}` on prod TEE gateway) is kept
+   only for rollback to an older image and is drift-logged at startup. The
    marketplace MAY be enabled for `partner` sellers on its own.
    `seller_marketplace.self_serve` SHOULD NOT be set to `true` until R007, the
    R008 deny list, and R009 are deployed in the same environment so that
@@ -405,8 +405,8 @@ Before enabling the marketplace in an environment, the operator MUST confirm:
    open-beta override while `R007-R009` are being implemented,
    `deploy/tee/docker-compose.prod.yaml` MAY set `self_serve: true` while
    payout blast radius is bounded by a small operator-managed seller treasury
-   balance (`MALIBU_SELLER_PARTNER_ACCOUNTS` stays required so reverting to
-   `self_serve: false` never drops partners). Once R007-R009 are deployed,
+   balance (`MALIBU_SELLER_PARTNER_ACCOUNTS` stays required so a rollback to
+   an older image never drops partners). Once R007-R009 are deployed,
    whenever `seller_marketplace.self_serve` is `true`, Gateway startup MUST
    call `GET /internal/seller-ledger/config` (SPEC-005 Appendix H.1) and verify
    that `hold_hours.new > 0` and `hold_hours.established > 0`, AND verify that
@@ -436,7 +436,8 @@ Before enabling the marketplace in an environment, the operator MUST confirm:
 
 ### SPEC-056-R007 - Seller tracks, trust levels, payout holds and ceilings
 
-Contract added in v0.4.0. Not implemented. The ledger parts (tracks and
+Contract added in v0.4.0. On `main`, not deployed (Coordinator v0.4.2 to
+v0.4.4, Gateway v0.4.5 and v0.4.6). The ledger parts (tracks and
 levels table, holds, payout caps) are owned by SPEC-005 Appendix H; this
 requirement sets the tracks, the levels and the Gateway's use of them.
 
@@ -449,14 +450,16 @@ requirement sets the tracks, the levels and the Gateway's use of them.
   The Coordinator seller ledger is the only authoritative source of a seller's
   track and level once SPEC-005 Appendix H.1 lands; the Gateway reads all
   accounts' `{track, trust_level}` snapshots on each order-book reload via
-  `GET /internal/seller-ledger/accounts` (and per-account reads on `GET
-  /v1/seller/offers` via `summary`). If `GET /internal/seller-ledger/accounts`
+  `GET /internal/seller-ledger/accounts` (`GET /v1/seller/offers` reads the
+  same snapshot; `GET /v1/seller/earnings` reads `summary`). If `GET /internal/seller-ledger/accounts`
   fails at reload, the Gateway MUST exclude uncached sellers from routing and
   listing (for both `self_serve: false` and `self_serve: true`) until a
   successful read, never routing unread sellers under a default level and never
-  falling back to `seller_marketplace.partner_accounts`, which logs a
-  deprecation warning and serves only as the one-time migration seed once
-  ledger tracks are active.
+  falling back to `seller_marketplace.partner_accounts`, which is deprecated
+  and only compared with the ledger at startup (the seed is the Coordinator's
+  `seller_ledger.partner_seed_accounts`). A snapshot older than
+  max(3 reload intervals, 5 minutes) keeps partners and routes open sellers at
+  level `new`.
 - **Partner track.** No payout hold: earnings are available when accrued, as
   on `main` today. No trust level and no new-seller ceiling: R004 applies the
   seller's own `cap_daily_usd` only. The 24-hour payout cap is the one set on
@@ -668,6 +671,12 @@ None yet.
 
 ## 8. Changelog and history
 
+- 0.4.6 (2026-12-15): The Gateway order book part of R007 is on `main`,
+  not deployed: ledger track sync on each reload (fail closed), the partner
+  track gates self-serve (`partner_accounts` deprecated), level tie-breaks,
+  per-group open-track ceilings, the R006 item 7 startup gate and the offer
+  `track`, `trust_level` and `effective_cap_usd`. Runbook:
+  `docs/runbooks/seller-self-serve-rollout.md`.
 - 0.4.5 (2026-12-15): The Gateway ledger client reads accounts and config
   (R007), passes `423 seller_frozen` through with fixed text, and earnings
   and payouts show `frozen` with a fixed `frozen_code`, never the free-text

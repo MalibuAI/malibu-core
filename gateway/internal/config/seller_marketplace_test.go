@@ -74,3 +74,27 @@ func TestSellerMarketplacePartnerAccounts(t *testing.T) {
 		t.Fatalf("mixed none partner set missing acct_b = %v", got)
 	}
 }
+
+func TestSellerCeilingDefaultsAndBounds(t *testing.T) {
+	var c SellerCeilingUSD
+	if c.For("new") != 25 || c.For("established") != 150 || c.For("trusted") != 0 || c.For("bogus") != 25 {
+		t.Fatalf("defaults: %v %v %v", c.For("new"), c.For("established"), c.For("trusted"))
+	}
+	ten := 10.0
+	c.New = &ten
+	if c.For("new") != 10 {
+		t.Fatalf("override: %v", c.For("new"))
+	}
+	base := SellerMarketplaceConfig{Enabled: true, DBPath: "x.db", AllowSharedEgress: true}
+	if err := base.validate(); err != nil {
+		t.Fatalf("valid: %v", err)
+	}
+	for _, bad := range []float64{-1, 0.5, 2_000_000} {
+		cfg := base
+		v := bad
+		cfg.OpenDailyCeilingUSD.Established = &v
+		if err := cfg.validate(); err == nil {
+			t.Fatalf("ceiling %v must be refused", bad)
+		}
+	}
+}

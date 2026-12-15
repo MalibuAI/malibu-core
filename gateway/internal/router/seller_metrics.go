@@ -45,6 +45,13 @@ func (s *Server) sellerMetricsPrometheus() string {
 	gauge("gateway_seller_book_offers_without_wallet", "Active offers whose seller has no bound payout wallet.", st.OffersWithoutWallet)
 	counter("gateway_seller_book_reload_errors_total", "Order book reload failures.", int64(st.ReloadErrors))
 	counter("gateway_seller_book_wallet_fetch_errors_total", "Payout wallet lookups that failed.", int64(st.WalletFetchErrors))
+	counter("gateway_seller_book_accounts_errors_total", "Seller ledger accounts reads that failed (SPEC-056-R007).", int64(st.AccountsErrors))
+	counter("gateway_seller_book_group_spend_errors_total", "Credential group spend reads that failed.", int64(st.GroupSpendErrors))
+	accAge := -1.0
+	if !st.LastAccountsOK.IsZero() {
+		accAge = time.Since(st.LastAccountsOK).Seconds()
+	}
+	gauge("gateway_seller_book_last_accounts_age_seconds", "Seconds since the last good seller ledger accounts read (-1: never).", fmt.Sprintf("%.0f", accAge))
 	age := -1.0
 	if !st.LastReloadOK.IsZero() {
 		age = time.Since(st.LastReloadOK).Seconds()

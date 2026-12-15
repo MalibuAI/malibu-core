@@ -17749,7 +17749,8 @@
         "gateway/internal/config/seller_marketplace.go:PartnerAccountSet",
         "gateway/internal/router/seller_api.go:MayList",
         "gateway/internal/router/seller_metrics.go:sellerMarketplacePaused",
-        "gateway/internal/sellermarket/orderbook.go:SetSellerFilter"
+        "gateway/internal/sellermarket/selfserve_gate.go:CheckSelfServe",
+        "gateway/cmd/gateway/seller_market.go:warnPartnerAccountsDrift"
       ],
       "tests": [
         "gateway/cmd/gateway/seller_market_test.go:TestOpenSellerMarketFailsClosed",
@@ -17757,13 +17758,14 @@
         "gateway/internal/config/seller_marketplace_test.go:TestSellerMarketplacePartnerAccounts",
         "gateway/internal/router/seller_api_test.go:TestSellerAPISelfServeClosedLimitsListingToPartners",
         "gateway/internal/router/seller_api_test.go:TestSellerAPIProvidersReportsSelfServeOpen",
-        "gateway/internal/sellermarket/orderbook_test.go:TestOrderBookSellerFilterLimitsRouting",
         "gateway/internal/router/seller_wiring_test.go:TestSellerMarketplaceRuntimeKillSwitch",
         "gateway/internal/router/seller_wiring_test.go:TestCapacityPauseKeepsSellerSwitchSetByAnotherColour",
         "coordinator/cmd/coordinator/routed_billing_test.go:TestValidSellerTreasuryAddress",
         "coordinator/cmd/coordinator/routed_billing_test.go:TestNewSellerTransferVerifierFailClosedSPKIAndHTTPS",
         "coordinator/internal/billing/seller_ledger_test.go:TestSellerLedgerReleaseDropped",
-        "coordinator/internal/payout/base_transfer_verifier_test.go:TestBaseTransferVerifier_VerifyBaseTxInvalidated"
+        "coordinator/internal/payout/base_transfer_verifier_test.go:TestBaseTransferVerifier_VerifyBaseTxInvalidated",
+        "gateway/internal/sellermarket/ledger_tracks_test.go:TestCheckSelfServeGate",
+        "scripts/tests/test_check_tee_compose.py::ProdComposeTest"
       ],
       "journeys": [],
       "evidence": [],
@@ -17790,7 +17792,14 @@
         "coordinator/internal/billing/seller_promote.go:PromoteSellerLevels",
         "coordinator/cmd/coordinator/routed_billing.go:startSellerPromotionJob",
         "gateway/internal/sellermarket/ledger_client.go:Accounts",
-        "gateway/internal/sellermarket/ledger_client.go:Config"
+        "gateway/internal/sellermarket/ledger_client.go:Config",
+        "gateway/internal/sellermarket/orderbook.go:SetAccountPolicy",
+        "gateway/internal/sellermarket/orderbook.go:eligibleLocked",
+        "gateway/internal/sellermarket/orderbook.go:sellerRank",
+        "gateway/internal/sellermarket/store.go:AddSpend",
+        "gateway/internal/sellermarket/orderbook.go:RecordOfferSpend",
+        "gateway/internal/config/seller_marketplace.go:For",
+        "gateway/internal/router/seller_api.go:offerView"
       ],
       "tests": [
         "coordinator/internal/billing/seller_accounts_test.go:TestSellerHoldsFollowTrackAndLevelAtAccrual",
@@ -17816,7 +17825,14 @@
         "gateway/internal/sellermarket/ledger_client_reads_test.go:TestLedgerClientAccountsConfigAndFrozen",
         "gateway/internal/sellermarket/ledger_client_reads_test.go:TestLedgerWireContractWithCoordinator",
         "coordinator/internal/billing/seller_wire_fixture_test.go:TestSellerLedgerWireMatchesSharedFixture",
-        "gateway/internal/router/seller_api_test.go:TestSellerAPIFrozenVisibility"
+        "gateway/internal/router/seller_api_test.go:TestSellerAPIFrozenVisibility",
+        "gateway/internal/sellermarket/ledger_tracks_test.go:TestOrderBookLedgerTracksFailClosed",
+        "gateway/internal/sellermarket/ledger_tracks_test.go:TestOrderBookTieBreakByTrackAndLevel",
+        "gateway/internal/sellermarket/ledger_tracks_test.go:TestOrderBookLevelCeilingPerCredentialGroup",
+        "gateway/internal/sellermarket/ledger_tracks_test.go:TestOrderBookGroupSpendSurvivesDeleteInFlightAndBoundsConcurrency",
+        "gateway/internal/sellermarket/ledger_tracks_test.go:TestOrderBookStaleAccountsDropToNew",
+        "gateway/internal/config/seller_marketplace_test.go:TestSellerCeilingDefaultsAndBounds",
+        "gateway/internal/router/seller_api_test.go:TestSellerAPIStandingVisibility"
       ],
       "journeys": [],
       "evidence": [],

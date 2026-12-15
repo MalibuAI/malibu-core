@@ -3,6 +3,7 @@ package sellermarket
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"slices"
 	"strings"
 	"sync"
@@ -40,6 +41,31 @@ var (
 	errNoStore = errors.New("seller order book has no store")
 )
 
+// leasedKey remembers a leased offer's credential group so its spend is
+// still charged after the offer is deleted mid-request.
+type leasedKey struct {
+	fp string
+	at time.Time
+}
+
+// leasedKeyKeep bounds how long a lease's key is remembered (far longer than
+// any routed request; entries are one per leased offer).
+const leasedKeyKeep = 24 * time.Hour
+
+// AccountSource reads every seller's ledger track and level
+// (SPEC-056-R007). *LedgerClient implements it.
+type AccountSource interface {
+	Accounts(ctx context.Context) ([]LedgerAccount, error)
+}
+
+// AccountPolicy is the ledger-track routing policy: the self-serve switch and
+// the open-track daily ceiling per level, in credits (0 = none).
+type AccountPolicy struct {
+	Source    AccountSource
+	SelfServe bool
+	Ceiling   func(level string) int64
+}
+
 // WalletSource reads a seller's Coordinator-bound payout wallet.
 // *LedgerClient implements it.
 type WalletSource interface {
@@ -66,6 +92,9 @@ type Lease struct {
 type Stats struct {
 	LastReloadOK        time.Time
 	ReloadErrors        uint64
+	AccountsErrors      uint64
+	GroupSpendErrors    uint64
+	LastAccountsOK      time.Time
 	ActiveOffers        int
 	OffersWithoutWallet int
 	WalletFetchErrors   uint64
@@ -87,11 +116,17 @@ type OrderBook struct {
 	reloadInterval time.Duration
 	reloadMu       sync.Mutex
 	afterRead      func() // test seam: runs after Reload's store read
-	// sellerAllowed, when set, limits routing to the sellers it accepts
-	// (SPEC-056-R006 self-serve switch). Set once before Start.
-	sellerAllowed func(sellerAccountID string) bool
+	// policy, when its Source is set, routes by ledger track and level: a
+	// seller is routable only once a successful accounts read covered it.
+	policy AccountPolicy
 
 	mu       sync.RWMutex
+	acct     map[string]LedgerAccount // every account the last good read listed
+	covered  map[string]struct{}      // sellers with offers at the last good read
+	group    map[string]int64         // credential group spend on groupDay
+	groupIn  map[string]int           // in-flight requests per credential group
+	leasedFP map[string]leasedKey     // offer ID -> key of its last lease
+	groupDay string
 	now      func() time.Time
 	byModel  map[string][]Offer
 	byID     map[string]Offer
@@ -128,17 +163,81 @@ func NewOrderBook(store *Store, vault *Vault, wallets WalletSource, reloadInterv
 		inFlight:       map[string]int{},
 		rpm:            map[string][]time.Time{},
 		wallet:         map[string]cachedWallet{},
+		acct:           map[string]LedgerAccount{},
+		covered:        map[string]struct{}{},
+		group:          map[string]int64{},
+		groupIn:        map[string]int{},
+		leasedFP:       map[string]leasedKey{},
 		touched:        map[string]uint64{},
 		stopCh:         make(chan struct{}),
 	}
 }
 
-// SetSellerFilter limits routing to offers whose seller allowed accepts; nil
-// routes every seller. Call before Start.
-func (b *OrderBook) SetSellerFilter(allowed func(sellerAccountID string) bool) {
+// SetAccountPolicy routes by ledger tracks and levels (SPEC-056-R007).
+// Call before Start.
+func (b *OrderBook) SetAccountPolicy(p AccountPolicy) {
 	b.mu.Lock()
-	b.sellerAllowed = allowed
+	b.policy = p
 	b.mu.Unlock()
+}
+
+// Account returns the seller's cached ledger account and whether a
+// successful accounts read covered it.
+func (b *OrderBook) Account(sellerAccountID string) (LedgerAccount, bool) {
+	if b == nil {
+		return LedgerAccount{}, false
+	}
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.accountLocked(sellerAccountID)
+}
+
+// accountLocked: a seller the last good read listed has its row; one that
+// had offers then but no row is open at level new; any other seller is
+// unknown (fail closed). b.mu must be held.
+func (b *OrderBook) accountLocked(sa string) (LedgerAccount, bool) {
+	if b.accountsStaleLocked() {
+		// A snapshot too old to trust keeps partners (no payout drain: the
+		// Coordinator still gates payouts) but routes open sellers as new.
+		if a, ok := b.acct[sa]; ok && a.Track == SellerTrackPartner {
+			return a, true
+		}
+		if _, ok := b.acct[sa]; !ok {
+			if _, ok := b.covered[sa]; !ok {
+				return LedgerAccount{}, false
+			}
+		}
+		return LedgerAccount{SellerAccountID: sa, Track: SellerTrackOpen}, true
+	}
+	if a, ok := b.acct[sa]; ok {
+		return a, true
+	}
+	if _, ok := b.covered[sa]; ok {
+		return LedgerAccount{SellerAccountID: sa, Track: SellerTrackOpen}, true
+	}
+	return LedgerAccount{}, false
+}
+
+// accountsStaleAfter bounds how long a ledger snapshot is trusted for
+// trust levels after reads start failing.
+func (b *OrderBook) accountsStaleLocked() bool {
+	last := b.stats.LastAccountsOK
+	return !last.IsZero() && b.now().UTC().Sub(last) > max(3*b.reloadInterval, 5*time.Minute)
+}
+
+// CeilingCredits is the R007 daily ceiling for sa's credential groups, in
+// credits: 0 when sa is a partner or its level has none, or with no policy.
+func (b *OrderBook) CeilingCredits(sa string) int64 {
+	if b == nil {
+		return 0
+	}
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	a, ok := b.accountLocked(sa)
+	if b.policy.Ceiling == nil || (ok && a.Track == SellerTrackPartner) {
+		return 0
+	}
+	return b.policy.Ceiling(a.Level())
 }
 
 // ReloadInterval reports the effective reload interval.
@@ -243,6 +342,28 @@ func (b *OrderBook) Reload(ctx context.Context) error {
 	if b.afterRead != nil {
 		b.afterRead()
 	}
+	b.mu.RLock()
+	pol := b.policy
+	b.mu.RUnlock()
+	var accts map[string]LedgerAccount
+	if pol.Source != nil {
+		if list, aerr := pol.Source.Accounts(ctx); aerr == nil {
+			accts = make(map[string]LedgerAccount, len(list))
+			for _, a := range list {
+				accts[a.SellerAccountID] = a
+			}
+		} else {
+			b.mu.Lock()
+			b.stats.AccountsErrors++
+			n := b.stats.AccountsErrors
+			b.mu.Unlock()
+			if n == 1 || n%30 == 0 {
+				slog.Warn("seller ledger accounts read failed; sellers no good read covered stay unroutable", "failures", n, "error", aerr)
+			}
+		}
+	}
+	day := b.clock().Format(time.DateOnly)
+	groups, gerr := b.store.GroupDailySpend(ctx, day)
 	byID := make(map[string]Offer, len(offers))
 	for _, o := range offers {
 		byID[o.ID] = o
@@ -281,8 +402,25 @@ func (b *OrderBook) Reload(ctx context.Context) error {
 			sellers = append(sellers, o.SellerAccountID)
 		}
 	}
+	if accts != nil {
+		// After a failed read the last snapshot stands, and sellers it never
+		// covered stay unroutable until a read succeeds.
+		b.acct, b.covered = accts, seen
+		b.stats.LastAccountsOK = b.now().UTC()
+	}
+	if gerr == nil && day >= b.groupDay {
+		// Spend recorded after the read began is newer; keep the larger.
+		if b.groupDay == day {
+			for g, v := range b.group {
+				groups[g] = max(groups[g], v)
+			}
+		}
+		b.group, b.groupDay = groups, day
+	} else if gerr != nil {
+		b.stats.GroupSpendErrors++
+	}
 	for k := range byModel {
-		sortOffersByPrice(byModel[k])
+		b.sortOffersLocked(byModel[k])
 	}
 	b.byModel, b.byID = byModel, byID
 	for sa := range b.wallet {
@@ -298,6 +436,11 @@ func (b *OrderBook) Reload(ctx context.Context) error {
 	for id := range b.rpm {
 		if _, ok := byID[id]; !ok {
 			delete(b.rpm, id)
+		}
+	}
+	for id, lk := range b.leasedFP {
+		if b.now().Sub(lk.at) > leasedKeyKeep {
+			delete(b.leasedFP, id)
 		}
 	}
 	b.stats.LastReloadOK = b.now().UTC()
@@ -385,12 +528,46 @@ func (b *OrderBook) RefreshWallet(ctx context.Context, sellerAccountID string) {
 	b.fetchWallet(ctx, sellerAccountID, b.clock())
 }
 
-// sortOffersByPrice orders cheapest effective cost first; at equal cost an
-// explicit cost_multiplier undercut wins over buyback, then older offers.
-func sortOffersByPrice(offers []Offer) {
+// sellerRank orders sellers at equal cost (SPEC-056-R004): partners first,
+// then open sellers by higher trust level.
+func sellerRank(a LedgerAccount, known bool) int {
+	switch {
+	case !known:
+		return 4
+	case a.Track == SellerTrackPartner:
+		return 0
+	case a.Level() == SellerLevelTrusted:
+		return 1
+	case a.Level() == SellerLevelEstablished:
+		return 2
+	}
+	return 3
+}
+
+// sortOffersLocked sorts by price, with ledger ranks once a policy is set.
+// b.mu must be held.
+func (b *OrderBook) sortOffersLocked(offers []Offer) {
+	if b.policy.Source == nil {
+		sortOffersByPrice(offers, nil)
+		return
+	}
+	sortOffersByPrice(offers, func(sa string) int {
+		return sellerRank(b.accountLocked(sa))
+	})
+}
+
+// sortOffersByPrice orders cheapest effective cost first; at equal cost a
+// partner wins, then a higher trust level (when rank is set), then an
+// explicit cost_multiplier undercut over buyback, then older offers.
+func sortOffersByPrice(offers []Offer, rank func(sellerAccountID string) int) {
 	slices.SortStableFunc(offers, func(a, c Offer) int {
 		if fa, fc := a.EffectiveCostBps(), c.EffectiveCostBps(); fa != fc {
 			return fa - fc
+		}
+		if rank != nil {
+			if ra, rc := rank(a.SellerAccountID), rank(c.SellerAccountID); ra != rc {
+				return ra - rc
+			}
 		}
 		if a.PricingMode != c.PricingMode {
 			if a.PricingMode == PricingModeCostMultiplier {
@@ -423,8 +600,18 @@ func (b *OrderBook) eligibleLocked(o Offer, now time.Time) bool {
 	if o.Status != OfferStatusActive || o.RouteKind != RouteKindOpenAI {
 		return false
 	}
-	if b.sellerAllowed != nil && !b.sellerAllowed(o.SellerAccountID) {
-		return false
+	if b.policy.Source != nil {
+		a, ok := b.accountLocked(o.SellerAccountID)
+		if !ok || (!b.policy.SelfServe && a.Track != SellerTrackPartner) {
+			return false
+		}
+		if a.Track != SellerTrackPartner && b.policy.Ceiling != nil {
+			// Spend lands at close, so in-flight work across a group's offers
+			// is bounded too: overshoot stays within defaultCappedConcurrency.
+			if c := b.policy.Ceiling(a.Level()); c > 0 && (b.groupSpentLocked(o.KeyFingerprint, now) >= c || b.groupIn[o.KeyFingerprint] >= defaultCappedConcurrency) {
+				return false
+			}
+		}
 	}
 	if b.wallet[o.SellerAccountID].address == "" {
 		return false
@@ -466,8 +653,15 @@ func (b *OrderBook) SelectOffers(modelKeys []string, excludeSellerAccountID stri
 			out = append(out, o)
 		}
 	}
-	sortOffersByPrice(out)
+	b.sortOffersLocked(out)
 	return out
+}
+
+func (b *OrderBook) groupSpentLocked(group string, now time.Time) int64 {
+	if b.groupDay != now.Format(time.DateOnly) {
+		return 0
+	}
+	return b.group[group]
 }
 
 // AcquireSlot re-checks eligibility under the write lock, reserves RPM and
@@ -487,6 +681,9 @@ func (b *OrderBook) AcquireSlot(offerID string) (Lease, bool) {
 		b.rpm[offerID] = append(pruneRecent(b.rpm[offerID], now), now)
 	}
 	b.inFlight[offerID]++
+	fp := o.KeyFingerprint
+	b.groupIn[fp]++
+	b.leasedFP[offerID] = leasedKey{fp: fp, at: now}
 	var once sync.Once
 	return Lease{
 		Offer:         o,
@@ -496,6 +693,9 @@ func (b *OrderBook) AcquireSlot(offerID string) (Lease, bool) {
 				b.mu.Lock()
 				if b.inFlight[offerID] > 0 {
 					b.inFlight[offerID]--
+				}
+				if b.groupIn[fp]--; b.groupIn[fp] <= 0 {
+					delete(b.groupIn, fp)
 				}
 				b.mu.Unlock()
 			})
@@ -626,26 +826,49 @@ func (b *OrderBook) RecordSuccess(ctx context.Context, offerID string) error {
 // protects the seller's upstream quota, so it counts what the buyer used,
 // not what the seller earned.
 func (b *OrderBook) RecordSpend(ctx context.Context, offerID string, buyerGrossCredits int64) error {
+	if b == nil {
+		return errNoStore
+	}
+	b.mu.RLock()
+	o, ok := b.byID[offerID]
+	if lk, leased := b.leasedFP[offerID]; !ok && leased {
+		o.KeyFingerprint = lk.fp // deleted or dropped while serving
+	}
+	b.mu.RUnlock()
+	o.ID = offerID
+	return b.RecordOfferSpend(ctx, o, buyerGrossCredits)
+}
+
+// RecordOfferSpend is RecordSpend for a leased offer snapshot: its
+// credential group (KeyFingerprint) is charged even if the offer was deleted
+// while the request ran, so delete and re-list never escapes a ceiling.
+func (b *OrderBook) RecordOfferSpend(ctx context.Context, o Offer, buyerGrossCredits int64) error {
 	if b == nil || b.store == nil {
 		return errNoStore
 	}
 	if buyerGrossCredits <= 0 {
 		return nil
 	}
-	day, spent, err := b.store.AddOfferDailySpend(ctx, offerID, b.clock().Format(time.DateOnly), buyerGrossCredits)
-	if err != nil {
-		if errors.Is(err, ErrOfferNotFound) {
-			b.dropCached(offerID)
-		}
+	day := b.clock().Format(time.DateOnly)
+	offerDay, spent, groupSpent, err := b.store.AddSpend(ctx, o.ID, o.KeyFingerprint, day, buyerGrossCredits)
+	if err != nil && !errors.Is(err, ErrOfferNotFound) {
 		return err
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	o, ok := b.byID[offerID]
-	if !ok {
-		return nil
+	if groupSpent > 0 && o.KeyFingerprint != "" && day >= b.groupDay {
+		if day > b.groupDay {
+			b.group, b.groupDay = map[string]int64{}, day
+		}
+		b.group[o.KeyFingerprint] = max(b.group[o.KeyFingerprint], groupSpent)
 	}
-	b.updateInPlaceLocked(mergeSpend(o, Offer{DailySpentDay: day, DailySpentCredits: spent}))
+	if err != nil {
+		b.dropCachedLocked(o.ID)
+		return err
+	}
+	if cur, ok := b.byID[o.ID]; ok {
+		b.updateInPlaceLocked(mergeSpend(cur, Offer{DailySpentDay: offerDay, DailySpentCredits: spent}))
+	}
 	return nil
 }
 
@@ -686,6 +909,10 @@ func (b *OrderBook) touchLocked(id string) {
 func (b *OrderBook) dropCached(offerID string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.dropCachedLocked(offerID)
+}
+
+func (b *OrderBook) dropCachedLocked(offerID string) {
 	b.touchLocked(offerID)
 	b.removeLocked(offerID)
 }
@@ -722,7 +949,7 @@ func (b *OrderBook) putCachedIfUnchanged(o Offer, startGen uint64) {
 	} else {
 		list = append(list, o)
 	}
-	sortOffersByPrice(list)
+	b.sortOffersLocked(list)
 	b.byModel[k] = list
 }
 

@@ -30,15 +30,57 @@ type SellerMarketplaceConfig struct {
 	// SelfServe opens listing to every seller (SPEC-056-R006 item 7). It
 	// intentionally defaults to false (fail-closed until explicitly enabled);
 	// no committed non-prod config enables seller_marketplace, prod compose pins
-	// self_serve: false, and openSellerMarket logs the partner-only mode and
-	// partner count at startup. While false, only accounts in PartnerAccounts
-	// may discover, list, re-check or resume offers, and routing skips every
-	// other seller's offers.
+	// self_serve: false, and openSellerMarket logs the partner-only mode at
+	// startup. While false, only sellers on the ledger's partner track
+	// (SPEC-056-R007) may discover, list, re-check or resume offers, and
+	// routing skips every other seller's offers. When true, startup checks the
+	// ledger holds and the open ceilings (R006 item 7) and forces it off if
+	// any is missing or not positive.
 	SelfServe bool `yaml:"self_serve"`
 	// PartnerAccounts is a comma-separated list of partner seller account IDs
 	// (operator-set; may be env:NAME, so IDs stay out of committed config;
-	// case-insensitive "none" is treated as empty).
+	// case-insensitive "none" is treated as empty). Deprecated once ledger
+	// tracks are active: the Gateway only compares it with the ledger's
+	// partner track and logs the difference; it never routes by it.
 	PartnerAccounts string `yaml:"partner_accounts"`
+	// OpenDailyCeilingUSD caps what one credential group earns for buyers per
+	// UTC day at the ceiling of its seller's open-track level (SPEC-056-R007).
+	// Unset levels take the launch defaults; 0 means no level ceiling.
+	OpenDailyCeilingUSD SellerCeilingUSD `yaml:"open_daily_ceiling_usd"`
+}
+
+// SellerCeilingUSD is one daily ceiling per open-track trust level, in USD.
+type SellerCeilingUSD struct {
+	New         *float64 `yaml:"new"`
+	Established *float64 `yaml:"established"`
+	Trusted     *float64 `yaml:"trusted"`
+}
+
+// Launch default open-track daily ceilings, in USD (SPEC-056-R007).
+const (
+	DefaultSellerCeilingUSDNew         = 25
+	DefaultSellerCeilingUSDEstablished = 150
+	DefaultSellerCeilingUSDTrusted     = 0
+	maxSellerCeilingUSD                = 1_000_000
+)
+
+// For returns the ceiling of level in USD (0 = none); an unknown level reads
+// as new, the strictest.
+func (c SellerCeilingUSD) For(level string) float64 {
+	pick := func(v *float64, def float64) float64 {
+		if v == nil {
+			return def
+		}
+		return *v
+	}
+	switch level {
+	case "established":
+		return pick(c.Established, DefaultSellerCeilingUSDEstablished)
+	case "trusted":
+		return pick(c.Trusted, DefaultSellerCeilingUSDTrusted)
+	default:
+		return pick(c.New, DefaultSellerCeilingUSDNew)
+	}
 }
 
 // PartnerAccountSet parses PartnerAccounts (after env resolution) into a set.
@@ -95,6 +137,11 @@ func (c SellerMarketplaceConfig) validate() error {
 	for _, id := range strings.Split(c.PartnerAccounts, ",") {
 		if id = strings.TrimSpace(id); strings.ContainsAny(id, " \t\r\n") {
 			return fmt.Errorf("seller_marketplace.partner_accounts must be comma-separated account IDs")
+		}
+	}
+	for _, lvl := range []string{"new", "established", "trusted"} {
+		if v := c.OpenDailyCeilingUSD.For(lvl); !(v == 0 || (v >= 1 && v <= maxSellerCeilingUSD)) {
+			return fmt.Errorf("seller_marketplace.open_daily_ceiling_usd.%s must be 0 (none) or in [1, %d]", lvl, maxSellerCeilingUSD)
 		}
 	}
 	if c.ReloadIntervalSeconds < 0 {

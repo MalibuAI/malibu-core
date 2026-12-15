@@ -1732,7 +1732,7 @@
         "verdict": "DECISION_REQUIRED",
         "owner": "@Augustas11",
         "issue": "https://github.com/Augustas11/macprovider/issues/2804",
-        "rationale": "SPEC-056 v0.2.2: the key vault, provider allowlist, prober, order book, seller routing and the public /v1/seller/* Gateway routes are on main, with the Coordinator seller ledger (SPEC-005 Appendix H), which locks a bound payout wallet. The Gateway startup wiring (seller_marketplace.enabled) is not yet on main; the seller payout worker is on main but off, and nothing is deployed."
+        "rationale": "SPEC-056 v0.4.0: the key vault, provider allowlist, prober, order book, seller routing, the public /v1/seller/* Gateway routes, partner-only self_serve: false mode, and the Coordinator seller ledger (SPEC-005 Appendix H) are on main. v0.4.0 adds wallet-first Console sellers (R003), partner and open seller tracks with a self_serve switch, and for open sellers trust levels, payout holds and ceilings (R007), provider-account binding and leaked-key screening (R008) and stolen-key reports (R009). Partners keep no hold. None of R007-R009 is implemented; R006 item 7 lets the marketplace run for partners while keeping self_serve off until R007-R009 are deployed."
       }
     }
   ],
@@ -17771,7 +17771,52 @@
         "verdict": "DECISION_REQUIRED",
         "owner": "@Augustas11",
         "issue": "https://github.com/Augustas11/macprovider/issues/2804",
-        "rationale": "Treasury/verifier fail-closed startup checks, the seller payout worker, the dropped-payout runbook and the Gateway seller_marketplace wiring with its runtime kill switch are on main; no environment enables the marketplace, and the prod TEE vault-key passthroughs land with the enabling PR."
+        "rationale": "Treasury/verifier fail-closed startup checks, the seller payout worker, the dropped-payout runbook, the Gateway seller_marketplace wiring with its runtime kill switch, and the partner-only self_serve/partner_accounts switch (#264) are on main; prod compose pins self_serve: false and requires MALIBU_SELLER_PARTNER_ACCOUNTS."
+      }
+    },
+    {
+      "requirement_id": "SPEC-056-R007",
+      "spec_id": "SPEC-056",
+      "state": "pending",
+      "implementation": [],
+      "tests": [],
+      "journeys": [],
+      "evidence": [],
+      "gap": {
+        "verdict": "DECISION_REQUIRED",
+        "owner": "@Augustas11",
+        "issue": "https://github.com/Augustas11/macprovider/issues/2804",
+        "rationale": "Contract added in SPEC-056 v0.4.0 with SPEC-005 Appendix H.1: partner and open seller tracks (operator-set partner track with no hold; once Coordinator seller_accounts lands it becomes authoritative and replaces the v0.3.2 partner_accounts config list, which serves only as migration seed), trust levels, per-level payout holds (default 72 h / 24 h / 0 h; enforced > 0 via GET /internal/seller-ledger/config when self_serve is true), daily ceilings per credential group, per-level payout caps and the moving-up job. Not implemented; the current ledger has no tracks or holds."
+      }
+    },
+    {
+      "requirement_id": "SPEC-056-R008",
+      "spec_id": "SPEC-056",
+      "state": "pending",
+      "implementation": [],
+      "tests": [],
+      "journeys": [],
+      "evidence": [],
+      "gap": {
+        "verdict": "DECISION_REQUIRED",
+        "owner": "@Augustas11",
+        "issue": "https://github.com/Augustas11/macprovider/issues/2804",
+        "rationale": "Contract added in SPEC-056 v0.4.0: the leaked-key deny list (403 credential_reported) ships first and is part of the R006 item 7 self-serve gate; provider-account fingerprints, credential groups and 409 provider_account_claimed follow after an audit of which providers expose a stable account ID. Not implemented."
+      }
+    },
+    {
+      "requirement_id": "SPEC-056-R009",
+      "spec_id": "SPEC-056",
+      "state": "pending",
+      "implementation": [],
+      "tests": [],
+      "journeys": [],
+      "evidence": [],
+      "gap": {
+        "verdict": "DECISION_REQUIRED",
+        "owner": "@Augustas11",
+        "issue": "https://github.com/Augustas11/macprovider/issues/2804",
+        "rationale": "Contract added in SPEC-056 v0.4.0 with SPEC-005 Appendix H.1: the unauthenticated stolen-key report route (offers go system:reported, key deny-listed, operator case), automatic freeze for open sellers only (partners are paged to an operator), and operator-only void of unpaid earnings. Not implemented."
       }
     }
   ]

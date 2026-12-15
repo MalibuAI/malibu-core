@@ -96,6 +96,11 @@ const (
 	RoutedFundingAllowance = "allowance"
 
 	maxSellerShareBps int64 = 9500
+
+	// minRoutedClampedOutputTokens is the smallest output budget allowed when
+	// clamping an over-budget prepaid admission down to the buyer's available
+	// balance (MalibuAI/malibu-core#268).
+	minRoutedClampedOutputTokens int64 = 64
 )
 
 type RoutedHoldAdmission struct {
@@ -108,6 +113,7 @@ type RoutedHoldAdmission struct {
 	Day                       string
 	MaxPromptTokens           int64
 	MaxOutputTokens           int64
+	ClampOutputTokens         bool
 	PromptRatePerMtok         int64
 	PromptCacheHitRatePerMtok int64
 	CompletionRateMtok        int64
@@ -428,6 +434,51 @@ func ComputeRoutedBoundCredits(promptTokens, completionTokens int64, rate RateCa
 	return bound, nil
 }
 
+// clampRoutedOutputTokensForCredits computes the largest output token bound in
+// [min(maxOutputTokens, minRoutedClampedOutputTokens), maxOutputTokens] whose
+// worst-case routed hold (text + video) fits within availableCredits.
+func clampRoutedOutputTokensForCredits(promptTokens, maxOutputTokens, videoBoundCredits int64, rate RateCardEntry, multiplierPPM, availableCredits int64) (int64, int64, bool) {
+	if promptTokens < 0 || maxOutputTokens <= 0 || videoBoundCredits < 0 ||
+		rate.PromptCreditsPerMtok <= 0 || rate.CompletionCreditsPerMtok <= 0 ||
+		multiplierPPM <= 0 || availableCredits <= 0 {
+		return 0, 0, false
+	}
+	availableText := availableCredits - videoBoundCredits
+	if availableText <= 0 {
+		return 0, 0, false
+	}
+	d := big.NewInt(1_000_000_000_000)
+	rem := new(big.Int).Mul(big.NewInt(availableText), d)
+	promptNum := new(big.Int).Mul(big.NewInt(promptTokens), big.NewInt(rate.PromptCreditsPerMtok))
+	promptNum.Mul(promptNum, big.NewInt(multiplierPPM))
+	rem.Sub(rem, promptNum)
+	if rem.Sign() <= 0 {
+		return 0, 0, false
+	}
+	denom := new(big.Int).Mul(big.NewInt(rate.CompletionCreditsPerMtok), big.NewInt(multiplierPPM))
+	clampedBig := new(big.Int).Quo(rem, denom)
+	if clampedBig.Sign() <= 0 {
+		return 0, 0, false
+	}
+	clampedOut := maxOutputTokens
+	if clampedBig.Cmp(big.NewInt(maxOutputTokens)) < 0 {
+		clampedOut = clampedBig.Int64()
+	}
+	minOutput := min(maxOutputTokens, minRoutedClampedOutputTokens)
+	if clampedOut < minOutput {
+		return 0, 0, false
+	}
+	textBound, err := ComputeRoutedBoundCredits(promptTokens, clampedOut, rate, multiplierPPM)
+	if err != nil {
+		return 0, 0, false
+	}
+	totalBound, ok := checkedAdd(textBound, videoBoundCredits)
+	if !ok || totalBound <= 0 || totalBound > availableCredits {
+		return 0, 0, false
+	}
+	return clampedOut, totalBound, true
+}
+
 func scaleRateByMultiplierPPM(rate, multiplierPPM int64) int64 {
 	if rate <= 0 || multiplierPPM <= 0 {
 		return 0
@@ -443,6 +494,19 @@ func newRoutedHoldID() (string, error) {
 		return "", err
 	}
 	return "rh_" + hex.EncodeToString(buf[:]), nil
+}
+
+func isValidRoutedHoldID(id string) bool {
+	if !strings.HasPrefix(id, "rh_") || len(id) < 19 || len(id) > 64 {
+		return false
+	}
+	for i := 3; i < len(id); i++ {
+		c := id[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
+			return false
+		}
+	}
+	return true
 }
 
 // AdmitRoutedHold atomically checks joint prepaid/allowance balances and creates
@@ -513,8 +577,13 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 	if !ok || boundCredits <= 0 {
 		return RoutedHold{}, fmt.Errorf("%w: bound credits overflow", ErrRoutedInvalid)
 	}
-	holdID := strings.TrimSpace(in.HoldID)
-	if holdID == "" {
+	customHoldID := strings.TrimSpace(in.HoldID)
+	holdID := customHoldID
+	if customHoldID != "" {
+		if !isValidRoutedHoldID(customHoldID) {
+			return RoutedHold{}, fmt.Errorf("%w: invalid hold_id", ErrRoutedInvalid)
+		}
+	} else {
 		var err error
 		holdID, err = newRoutedHoldID()
 		if err != nil {
@@ -533,6 +602,15 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 		if found {
 			return fmt.Errorf("%w: request_id already admitted", ErrRoutedHoldConflict)
 		}
+		if customHoldID != "" {
+			_, foundHold, err := scanRoutedHoldByID(ctx, conn, customHoldID)
+			if err != nil {
+				return err
+			}
+			if foundHold {
+				return fmt.Errorf("%w: hold_id already admitted", ErrRoutedHoldConflict)
+			}
+		}
 		// Media jobs share the receipt lookup by request_id (SPEC-005 §2.1e).
 		var mediaTaken int
 		if err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM media_holds WHERE request_id = ?)`, in.RequestID).Scan(&mediaTaken); err != nil {
@@ -546,6 +624,7 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 		effectiveCacheRate := effectiveRoutedCacheRate(in.PromptRatePerMtok, in.PromptCacheHitRatePerMtok)
 		effectiveCompletionRate := in.CompletionRateMtok
 		effectiveMultiplierPPM := in.GlobalMultiplierPPM
+		effectiveMaxOutputTokens := in.MaxOutputTokens
 		effectiveBound := boundCredits
 		wholesaleApplied := false
 
@@ -567,14 +646,38 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 			effectiveBound = 0
 		}
 		if chosenFunding == RoutedFundingAuto {
-			chosenFunding, err = selectAutoFundingTx(ctx, conn, in.AccountID, day, boundCredits)
+			var selErr error
+			chosenFunding, selErr = selectAutoFundingTx(ctx, conn, in.AccountID, day, boundCredits)
+			// Only clamp into allowance here when overage/prepaid is unavailable;
+			// when selectAutoFundingTx picked prepaid, check whether prepaid can fund
+			// the full unclamped bound first before falling back to clamped allowance.
+			if in.ClampOutputTokens && !unlimitedApplied && effectiveMaxOutputTokens > 0 &&
+				errors.Is(selErr, errAutoAllowanceExhausted) {
+				granted, spent, held, aErr := allowanceBalance(ctx, conn, in.AccountID, day)
+				if aErr != nil {
+					return aErr
+				}
+				if remAllow := remainingAllowance(granted, spent, held); granted > 0 && remAllow > 0 {
+					if _, _, ok := clampRoutedOutputTokensForCredits(
+						in.MaxPromptTokens,
+						effectiveMaxOutputTokens,
+						videoBoundCredits,
+						rate,
+						in.GlobalMultiplierPPM,
+						remAllow,
+					); ok {
+						chosenFunding = RoutedFundingAllowance
+						selErr = nil
+					}
+				}
+			}
 			switch {
-			case errors.Is(err, errAutoAllowanceExhausted):
+			case errors.Is(selErr, errAutoAllowanceExhausted):
 				return ErrRoutedAllowanceExhausted
-			case errors.Is(err, errAutoBillingUnsupported):
+			case errors.Is(selErr, errAutoBillingUnsupported):
 				return ErrRoutedBillingUnsupported
-			case err != nil:
-				return err
+			case selErr != nil:
+				return selErr
 			}
 		}
 
@@ -642,24 +745,121 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 				if bal.StripeBlocked() {
 					return ErrRoutedInsufficientPrepaid
 				}
-			} else {
-				if bal.Available() <= 0 || effectiveBound > bal.Available() {
-					return ErrRoutedInsufficientPrepaid
-				}
-				cryptoHeadroom, hasStripe, err := unspentCryptoHeadroomTx(ctx, conn, in.AccountID)
+				ka, err = prepareKeyAdmissionTx(ctx, conn, in.AccountID, in.RequestID, in.KeyID, in.Model, in.Now)
 				if err != nil {
 					return err
 				}
-				stripeFunded = hasStripe && cryptoHeadroom < effectiveBound
-			}
-			ka, err = prepareKeyAdmissionTx(ctx, conn, in.AccountID, in.RequestID, in.KeyID, in.Model, in.Now)
-			if err != nil {
-				return err
-			}
-			if !unlimitedApplied {
-				promoBound = min(effectiveBound, bal.PromoAvailable())
-				if err := upsertPromoHoldTx(ctx, conn, in.AccountID, in.RequestID, "routed", promoBound, false, in.Now); err != nil {
-					return err
+			} else {
+				available := bal.Available()
+				if !in.ClampOutputTokens {
+					if available <= 0 || effectiveBound > available {
+						return ErrRoutedInsufficientPrepaid
+					}
+					cryptoHeadroom, hasStripe, err := unspentCryptoHeadroomTx(ctx, conn, in.AccountID)
+					if err != nil {
+						return err
+					}
+					stripeFunded = hasStripe && cryptoHeadroom < effectiveBound
+					ka, err = prepareKeyAdmissionTx(ctx, conn, in.AccountID, in.RequestID, in.KeyID, in.Model, in.Now)
+					if err != nil {
+						return err
+					}
+					promoBound = min(effectiveBound, bal.PromoAvailable())
+					if err := upsertPromoHoldTx(ctx, conn, in.AccountID, in.RequestID, "routed", promoBound, false, in.Now); err != nil {
+						return err
+					}
+				} else {
+					switchedToAllowance := false
+					if effectiveBound > available && in.Funding == RoutedFundingAuto && effectiveMaxOutputTokens > 0 {
+						granted, spent, held, aErr := allowanceBalance(ctx, conn, in.AccountID, day)
+						if aErr != nil {
+							return aErr
+						}
+						// No prepaid-side state (key attribution or promo holds) has been written
+						// yet, and `rate` still holds the list RateCardEntry prior to any wholesale
+						// override. RoutedFundingAllowance skips prepaid key admission identically
+						// to main (SPEC-052-R006).
+						if remAllow := remainingAllowance(granted, spent, held); granted > 0 && remAllow > 0 {
+							if clampedOut, clampedBound, ok := clampRoutedOutputTokensForCredits(
+								in.MaxPromptTokens,
+								effectiveMaxOutputTokens,
+								videoBoundCredits,
+								rate,
+								in.GlobalMultiplierPPM,
+								remAllow,
+							); ok {
+								chosenFunding = RoutedFundingAllowance
+								effectivePromptRate = in.PromptRatePerMtok
+								effectiveCacheRate = effectiveRoutedCacheRate(in.PromptRatePerMtok, in.PromptCacheHitRatePerMtok)
+								effectiveCompletionRate = in.CompletionRateMtok
+								effectiveMultiplierPPM = in.GlobalMultiplierPPM
+								wholesaleApplied = false
+								effectiveMaxOutputTokens = clampedOut
+								effectiveBound = clampedBound
+								switchedToAllowance = true
+							}
+						}
+					}
+					if !switchedToAllowance {
+						if available <= 0 {
+							return ErrRoutedInsufficientPrepaid
+						}
+						ka, err = prepareKeyAdmissionTx(ctx, conn, in.AccountID, in.RequestID, in.KeyID, in.Model, in.Now)
+						if err != nil {
+							return err
+						}
+						capCredits := available
+						limitedByKeyBudget := false
+						if ka.budget != nil {
+							keyRem := *ka.budget - ka.spentBefore
+							if keyRem < capCredits {
+								capCredits = keyRem
+								limitedByKeyBudget = true
+							}
+						}
+						// Fail closed immediately when the key's remaining budget is exhausted
+						// (including zero-bound requests) before touching promo holds or inserting
+						// a routed hold.
+						if limitedByKeyBudget && capCredits <= 0 {
+							return errKeyBudgetReached
+						}
+						if effectiveBound > capCredits {
+							if capCredits <= 0 || effectiveMaxOutputTokens <= 0 {
+								if limitedByKeyBudget {
+									return errKeyBudgetReached
+								}
+								return ErrRoutedInsufficientPrepaid
+							}
+							clampedOut, clampedBound, ok := clampRoutedOutputTokensForCredits(
+								in.MaxPromptTokens,
+								effectiveMaxOutputTokens,
+								videoBoundCredits,
+								RateCardEntry{
+									PromptCreditsPerMtok:     effectivePromptRate,
+									CompletionCreditsPerMtok: effectiveCompletionRate,
+								},
+								effectiveMultiplierPPM,
+								capCredits,
+							)
+							if !ok {
+								if limitedByKeyBudget {
+									return errKeyBudgetReached
+								}
+								return ErrRoutedInsufficientPrepaid
+							}
+							effectiveMaxOutputTokens = clampedOut
+							effectiveBound = clampedBound
+						}
+						cryptoHeadroom, hasStripe, err := unspentCryptoHeadroomTx(ctx, conn, in.AccountID)
+						if err != nil {
+							return err
+						}
+						stripeFunded = hasStripe && cryptoHeadroom < effectiveBound
+						promoBound = min(effectiveBound, bal.PromoAvailable())
+						if err := upsertPromoHoldTx(ctx, conn, in.AccountID, in.RequestID, "routed", promoBound, false, in.Now); err != nil {
+							return err
+						}
+					}
 				}
 			}
 		case RoutedFundingAllowance:
@@ -667,8 +867,30 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 			if err != nil {
 				return err
 			}
-			if granted <= 0 || effectiveBound > remainingAllowance(granted, spent, held) {
+			remAllow := remainingAllowance(granted, spent, held)
+			if granted <= 0 {
 				return ErrRoutedAllowanceExhausted
+			}
+			if effectiveBound > remAllow {
+				if !in.ClampOutputTokens || remAllow <= 0 || effectiveMaxOutputTokens <= 0 {
+					return ErrRoutedAllowanceExhausted
+				}
+				clampedOut, clampedBound, ok := clampRoutedOutputTokensForCredits(
+					in.MaxPromptTokens,
+					effectiveMaxOutputTokens,
+					videoBoundCredits,
+					RateCardEntry{
+						PromptCreditsPerMtok:     effectivePromptRate,
+						CompletionCreditsPerMtok: effectiveCompletionRate,
+					},
+					effectiveMultiplierPPM,
+					remAllow,
+				)
+				if !ok {
+					return ErrRoutedAllowanceExhausted
+				}
+				effectiveMaxOutputTokens = clampedOut
+				effectiveBound = clampedBound
 			}
 		}
 
@@ -702,7 +924,7 @@ INSERT INTO routed_holds (
     status, created_at
 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)`,
 			holdID, in.AccountID, in.RequestID, in.Model, in.NormalizedModel, chosenFunding, day,
-			in.MaxPromptTokens, in.MaxOutputTokens, effectiveBound, promoBound, stripeFundedInt,
+			in.MaxPromptTokens, effectiveMaxOutputTokens, effectiveBound, promoBound, stripeFundedInt,
 			effectivePromptRate, effectiveCacheRate, effectiveCompletionRate, effectiveMultiplierPPM,
 			wholesaleAppliedInt, unlimitedAppliedInt,
 			in.VideoPricingMode, in.VideoMaxUnits, in.VideoUnitRate, videoBoundCredits, in.VideoRateCardSHA256, videoVisualIncludedInt,
@@ -723,7 +945,7 @@ INSERT INTO routed_holds (
 			Funding:                     chosenFunding,
 			Day:                         day,
 			MaxPromptTokens:             in.MaxPromptTokens,
-			MaxOutputTokens:             in.MaxOutputTokens,
+			MaxOutputTokens:             effectiveMaxOutputTokens,
 			BoundCredits:                effectiveBound,
 			PromoBoundCredits:           promoBound,
 			StripeFunded:                stripeFunded,

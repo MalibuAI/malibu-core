@@ -633,6 +633,7 @@ SELECT
 type keyAdmission struct {
 	accountID, requestID string
 	keyID                string // key the request's cost is counted toward; "" for none
+	budget               *int64
 	spentBefore          int64
 	alertEnqueued        bool
 }
@@ -699,6 +700,7 @@ VALUES (?, ?, ?, ?, ?, 0, ?)`, accountID, requestID, callerKey, kr.epoch, base, 
 			return a, fmt.Errorf("key budget: attribute: %w", err)
 		}
 		a.keyID = callerKey
+		a.budget = kr.budget
 		a.spentBefore = kr.spent
 		return a, nil
 	}
@@ -715,6 +717,7 @@ VALUES (?, ?, ?, ?, ?, 0, ?)`, accountID, requestID, callerKey, kr.epoch, base, 
 			return a, err
 		}
 	}
+	a.budget = kr.budget
 	a.spentBefore = kr.spent
 	return a, nil
 }

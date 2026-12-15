@@ -55,6 +55,7 @@ func New(cfg Config, store Store) *Service {
 }
 
 type admitRequest struct {
+	HoldID               string `json:"hold_id,omitempty"`
 	AccountID            string `json:"account_id"`
 	RequestID            string `json:"request_id"`
 	Model                string `json:"model"`
@@ -62,6 +63,9 @@ type admitRequest struct {
 	Day                  string `json:"day"`
 	MaxPromptTokensBound int64  `json:"max_prompt_tokens_bound"`
 	MaxOutputTokensBound int64  `json:"max_output_tokens_bound"`
+	// ClampOutputTokens asks prepaid admission to clamp MaxOutputTokensBound
+	// down to fit available balance when the worst-case bound exceeds it.
+	ClampOutputTokens bool `json:"clamp_output_tokens,omitempty"`
 	// KeyID is the API key that started the request (SPEC-052-R006).
 	KeyID string `json:"key_id,omitempty"`
 	// VideoInput carries optional video input bounds for multimodal requests (#64).
@@ -76,6 +80,7 @@ type admitResponse struct {
 	NormalizedModel           string `json:"normalized_model"`
 	Funding                   string `json:"funding"`
 	Day                       string `json:"day"`
+	MaxOutputTokens           int64  `json:"max_output_tokens,omitempty"`
 	BoundCredits              int64  `json:"bound_credits"`
 	PromoBoundCredits         int64  `json:"promo_bound_credits,omitempty"`
 	StripeFunded              bool   `json:"stripe_funded,omitempty"`
@@ -184,6 +189,7 @@ func (s *Service) handleAdmit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	admission := billing.RoutedHoldAdmission{
+		HoldID:                    strings.TrimSpace(req.HoldID),
 		AccountID:                 req.AccountID,
 		RequestID:                 req.RequestID,
 		Model:                     req.Model,
@@ -192,6 +198,7 @@ func (s *Service) handleAdmit(w http.ResponseWriter, r *http.Request) {
 		Day:                       req.Day,
 		MaxPromptTokens:           req.MaxPromptTokensBound,
 		MaxOutputTokens:           req.MaxOutputTokensBound,
+		ClampOutputTokens:         req.ClampOutputTokens,
 		PromptRatePerMtok:         entry.PromptCreditsPerMtok,
 		PromptCacheHitRatePerMtok: entry.EffectivePromptCacheHitCreditsPerMtok(),
 		CompletionRateMtok:        entry.CompletionCreditsPerMtok,
@@ -258,6 +265,7 @@ func (s *Service) handleAdmit(w http.ResponseWriter, r *http.Request) {
 		NormalizedModel:             hold.NormalizedModel,
 		Funding:                     hold.Funding,
 		Day:                         hold.Day,
+		MaxOutputTokens:             hold.MaxOutputTokens,
 		BoundCredits:                hold.BoundCredits,
 		PromoBoundCredits:           hold.PromoBoundCredits,
 		StripeFunded:                hold.StripeFunded,

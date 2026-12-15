@@ -56,5 +56,6 @@
     "routed_hold in ['none', 'charged'] and period in ['none', 'expired'] and crypto_paid_units == 2 and (crypto_paid_units - spent_units) == 0",
     "routed_hold in ['none', 'charged'] and period == 'expired' and fee_units == 2 and crypto_paid_units == 2"
   ],
-  "related_specs": ["billing-settlement", "seller-ledger"]
+  "related_specs": ["billing-settlement", "seller-ledger"],
+  "latest_change_note": "SPEC-005 v0.6.46 (#268): balance-aware output-token clamping applies only when !unlimitedApplied and accepts optional caller HoldID; zero-bound Unlimited Plan admissions remain unchanged."
 }
